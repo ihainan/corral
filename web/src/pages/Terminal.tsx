@@ -65,7 +65,7 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { countSummaryAgents, noteSessions, paneName, sessionAgents, waitingAgents } from '../terminal/agents'
+import { countSummaryAgents, noteSessions, paneName, readAt, sessionAgents, waitingAgents } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
 import { screenReaderOn, useScreenReader } from '../terminal/screenReader'
@@ -668,10 +668,11 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       return
     }
     const gen = authGen()
-    api<SessionInfo[]>('GET', '/api/sessions')
+    let at = 0
+    api<SessionInfo[]>('GET', '/api/sessions', undefined, { onResponse: (r) => (at = readAt(r)) })
       .then((list) => {
         if (!guard.acceptFetch(seq) || gen !== authGen()) return
-        noteSessions(list)
+        noteSessions(list, at)
         const s = list.find((x) => x.id === id)
         if (s) {
           setInfo(s)
@@ -2961,18 +2962,36 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }, [ended, status, end, watch, gatewayStopped, adminEnded, goneByRestart, info?.persistence, info?.mux_session, savedChoiceKind])
   const endText = endBanner ? t(endBanner.textKey, endBanner.textParams) : ''
 
+  const sessionsMenuSeq = useRef(0)
+  const sessionsMenuCtl = useRef<AbortController | null>(null)
+  useEffect(
+    () => () => {
+      sessionsMenuSeq.current++
+      sessionsMenuCtl.current?.abort()
+      sessionsMenuCtl.current = null
+    },
+    [],
+  )
   const loadSessions = () => {
+    const seq = ++sessionsMenuSeq.current
+    sessionsMenuCtl.current?.abort()
+    const ctl = new AbortController()
+    sessionsMenuCtl.current = ctl
     setSessionsFailed(false)
     setSessions(null)
     const gen = authGen()
-    api<SessionInfo[]>('GET', '/api/sessions')
+    let at = 0
+    api<SessionInfo[]>('GET', '/api/sessions', undefined, { signal: ctl.signal, onResponse: (r) => (at = readAt(r)) })
       .then((l) => {
-        if (gen !== authGen()) return
-        noteSessions(l)
+        if (seq !== sessionsMenuSeq.current || gen !== authGen() || ctl.signal.aborted) return
+        noteSessions(l, at)
         setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)))
       })
       .catch(() => {
-        if (gen === authGen()) setSessionsFailed(true)
+        if (seq === sessionsMenuSeq.current && gen === authGen() && !ctl.signal.aborted) setSessionsFailed(true)
+      })
+      .finally(() => {
+        if (sessionsMenuCtl.current === ctl) sessionsMenuCtl.current = null
       })
   }
   // A phone's way between sessions (no tab bar there): each with what its

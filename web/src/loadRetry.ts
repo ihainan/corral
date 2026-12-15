@@ -43,6 +43,8 @@ export interface LoadRetryControllerOptions<T> extends LoadRetryTimingOptions {
   load: (signal: AbortSignal) => Promise<T>
   hasData: () => boolean
   isHidden: () => boolean
+  /** Retry existing-data refresh failures after 30s (default true; false for caller-polled streams or one-shot reloads). */
+  selfRetry?: boolean
   getAuthGen?: () => number
   onSuccess: (data: T) => void
   onError: (info: LoadRetryErrorInfo) => void
@@ -111,6 +113,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   const maxDelayMs = opts.maxDelayMs ?? globalCfg?.maxDelayMs ?? LOAD_RETRY_MAX_MS
   const jitter = opts.jitter ?? globalCfg?.jitter ?? LOAD_RETRY_JITTER
   const maxRetryAfterMs = opts.maxRetryAfterMs ?? globalCfg?.maxRetryAfterMs ?? LOAD_RETRY_AFTER_MAX_MS
+  const selfRetry = opts.selfRetry ?? true
   const now = opts.now ?? Date.now
   const random = opts.random ?? Math.random
   const setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
@@ -123,6 +126,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   let seq = 0
   let attempt = 0
   let autoRetrying = false
+  let refreshRetrying = false
   let errorRevealed = false
   let fatalStopped = false // true only on 401 unauthorized
   let failStreak = 0
@@ -161,6 +165,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
     if (disposed) return
     disposed = true
     autoRetrying = false
+    refreshRetrying = false
     queued = false
     queuedForce = false
     clearFailureState()
@@ -172,6 +177,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   const handleFailure = (err: unknown, hadQueued: boolean, hadQueuedForce: boolean) => {
     if (isBootUnauthorizedError(err)) {
       autoRetrying = false
+      refreshRetrying = false
       fatalStopped = true
       errorRevealed = true
       clearRetryTimer()
@@ -195,10 +201,22 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       attempt = 0
       errorRevealed = false
       clearRetryTimer()
-      opts.onError({ error: err, initial: false, retrying: false })
+      opts.onError({ error: err, initial: false, retrying: selfRetry })
       opts.onSettled?.()
       if (hadQueued && !disposed && (hadQueuedForce || now() >= pushUntil)) {
         runAttempt()
+        return
+      }
+      if (selfRetry && !disposed) {
+        refreshRetrying = true
+        if (!opts.isHidden()) {
+          const delay = Math.max(ra, maxDelayMs)
+          retryTimer = setTimer(() => {
+            retryTimer = null
+            if (disposed || opts.isHidden()) return
+            runAttempt()
+          }, delay)
+        }
       }
       return
     }
@@ -272,6 +290,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         inFlight = false
         activeCtl = null
         autoRetrying = false
+        refreshRetrying = false
         attempt = 0
         errorRevealed = false
         clearFailureState()
@@ -318,14 +337,15 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   }
 
   const resumeIfNeeded = () => {
+    if (fatalStopped) return
     if (opts.hasData()) {
       autoRetrying = false
       attempt = 0
       errorRevealed = false
       clearRetryTimer()
+      if (refreshRetrying && !inFlight) runAttempt()
       return
     }
-    if (fatalStopped) return
     if (autoRetrying && !inFlight) {
       clearRetryTimer()
       runAttempt()
@@ -365,6 +385,8 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         cancel()
         return
       }
+      autoRetrying = false
+      refreshRetrying = false
       clearFailureState()
       clearRetryTimer()
       if (!opts.hasData() && errorRevealed) {
@@ -400,6 +422,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       queuedForce = false
       attempt = 0
       autoRetrying = false
+      refreshRetrying = false
       errorRevealed = false
       clearFailureState()
       clearRetryTimer()
@@ -412,6 +435,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       queuedForce = false
       attempt = 0
       autoRetrying = false
+      refreshRetrying = false
       errorRevealed = false
       clearFailureState()
       if (opts.getAuthGen) startGen = opts.getAuthGen()

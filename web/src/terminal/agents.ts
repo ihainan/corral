@@ -276,11 +276,15 @@ let exitedAsking = false
 let exitedAgain = false
 let exitedCtl: AbortController | null = null
 let exitedReqSeq = 0
+let exitedBackoffUntil = 0
+const EXITED_BACKOFF_MS = 30_000
+const STALE_LIST_WINDOW_US = 60_000_000
 
 function abortExitedAgents() {
   exitedReqSeq++
   exitedAsking = false
   exitedAgain = false
+  exitedBackoffUntil = 0
   if (exitedCtl) {
     const c = exitedCtl
     exitedCtl = null
@@ -329,6 +333,7 @@ export function noteExitedAgents(items: ExitedAgentItem[], notify = false) {
 // it completely when CORRAL_EXITED_AGENTS is disabled.
 export function refreshExitedAgents(): void {
   if (!exitedAgentsEnabledFlag) return
+  if (Date.now() < exitedBackoffUntil) return
   if (exitedAsking) {
     exitedAgain = true
     return
@@ -345,6 +350,7 @@ export function refreshExitedAgents(): void {
   })
     .then((ex) => {
       if (seq !== exitedReqSeq || gen !== authGen() || ctl.signal.aborted || !ex) return
+      exitedBackoffUntil = 0
       if (ex.enabled === false) {
         setExitedAgentsEnabled(false)
         return
@@ -353,12 +359,16 @@ export function refreshExitedAgents(): void {
         noteExitedAgents(ex.agents, true)
       }
     })
-    .catch(() => {})
+    .catch(() => {
+      if (seq !== exitedReqSeq || gen !== authGen() || ctl.signal.aborted) return
+      exitedBackoffUntil = Date.now() + EXITED_BACKOFF_MS
+      exitedAgain = false
+    })
     .finally(() => {
       if (exitedCtl === ctl) exitedCtl = null
       if (seq !== exitedReqSeq) return
       exitedAsking = false
-      if (exitedAgain && exitedAgentsEnabledFlag && gen === authGen()) {
+      if (exitedAgain && exitedAgentsEnabledFlag && gen === authGen() && Date.now() >= exitedBackoffUntil) {
         exitedAgain = false
         refreshExitedAgents()
       } else {
@@ -381,6 +391,8 @@ export function forgetSessions() {
   abortExitedAgents()
   rawList = null
   lastList = null
+  lastListAt = 0
+  listUpdateSeq = 0
   lastStandaloneExited = []
   visibleHostIds = null
   herdrGens.clear()
@@ -396,20 +408,37 @@ export function forgetSessions() {
 // learns of it: one list, not a poll of its own beside each. failed: the
 // last read did not come back (what is known is no longer current).
 let listFailed = false
+let lastListAt = 0
+let listUpdateSeq = 0
 const listeners = new Set<() => void>()
 const told = () => listeners.forEach((f) => f())
 const isActiveSession = (st: SessionInfo['state']): boolean => st === 'running' || st === 'reconnecting'
 
-export function noteSessions(all: SessionInfo[] | null, at = 0) {
-  if (all === null) listFailed = true
-  else {
-    rawList = all.filter((x) => isActiveSession(x.state))
-    lastList = withExpected(rawList)
-    observeHerdrGenerations(lastList)
-    markRead(lastList, at)
-    listFailed = false
+export function sessionsUpdateSeq(): number {
+  return listUpdateSeq
+}
+
+export function noteSessions(all: SessionInfo[] | null, at = 0, reqSeq?: number): boolean {
+  if (all === null) {
+    if (reqSeq !== undefined && listUpdateSeq !== reqSeq) return false
+    listFailed = true
+    told()
+    return true
   }
+  // Ignore an older response within 60s of the latest applied gateway timestamp
+  // (>60s earlier is treated as a gateway clock adjustment and applied normally).
+  if (at > 0 && lastListAt > 0 && at < lastListAt && lastListAt - at <= STALE_LIST_WINDOW_US) {
+    return false
+  }
+  if (at > 0) lastListAt = at
+  listUpdateSeq++
+  rawList = all.filter((x) => isActiveSession(x.state))
+  lastList = withExpected(rawList)
+  observeHerdrGenerations(lastList)
+  markRead(lastList, at)
+  listFailed = false
   told()
+  return true
 }
 
 // Applies a real-time session_state push event from /api/events/ws to the cached
@@ -874,9 +903,11 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
       }, ms)
     }
     let at = 0
+    let reqSeq = 0
     const sessionsCtl = createLoadRetryController<SessionInfo[]>({
       load: (signal) => {
         at = 0
+        reqSeq = sessionsUpdateSeq()
         refreshExitedAgents()
         return api<SessionInfo[]>('GET', '/api/sessions', undefined, {
           timeoutMs: 15000,
@@ -887,6 +918,7 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
       },
       hasData: () => lastList !== null,
       isHidden: () => document.hidden,
+      selfRetry: false,
       getAuthGen: authGen,
       onStart: clearPoll,
       onSuccess: (l) => {
@@ -898,7 +930,7 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
       },
       onError: () => {
         if (stopped) return
-        noteSessions(null)
+        noteSessions(null, 0, reqSeq)
         if (lastList !== null && !sessionsCtl.isFatalStopped()) {
           schedule(sessionsCtl.nextPollDelay(nextDelay()))
         }
@@ -1124,9 +1156,11 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       }, ms)
     }
     let at = 0
+    let reqSeq = 0
     const sessionsCtl = createLoadRetryController<SessionInfo[]>({
       load: (signal) => {
         at = 0
+        reqSeq = sessionsUpdateSeq()
         refreshExitedAgents()
         return api<SessionInfo[]>('GET', '/api/sessions', undefined, {
           timeoutMs: 15000,
@@ -1137,21 +1171,22 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       },
       hasData: () => lastList !== null,
       isHidden: () => document.hidden,
+      selfRetry: false,
       getAuthGen: authGen,
       onStart: clearPoll,
       onSuccess: (l) => {
         if (stopped) return
         if (!Array.isArray(l)) throw new Error('invalid sessions payload')
-        noteSessions(l, at)
-        setSessions(lastList ? [...lastList] : lastList)
-        setFailed(false)
+        if (noteSessions(l, at)) {
+          setSessions(lastList ? [...lastList] : lastList)
+          setFailed(false)
+        }
         syncWatch()
         if (!timer) schedule(sessionsCtl.nextPollDelay(nextDelay()))
       },
       onError: () => {
         if (stopped) return
-        setFailed(true)
-        noteSessions(null)
+        if (noteSessions(null, 0, reqSeq)) setFailed(true)
         if (lastList !== null && !sessionsCtl.isFatalStopped()) {
           schedule(sessionsCtl.nextPollDelay(nextDelay()))
         }

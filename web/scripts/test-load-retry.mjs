@@ -321,7 +321,7 @@ for (const err of [
   assert.equal(reqs, 2, 'returning to visible must immediately retry once')
 }
 
-// 5. Existing data: refresh failure reports initial=false without clearing data or retrying
+// 5. Existing data: selfRetry=false reports initial=false without controller retries; selfRetry=true (default) auto-retries in 30s, pauses when hidden, and stops once recovered
 {
   const clk = makeClock()
   let reqs = 0
@@ -333,6 +333,7 @@ for (const err of [
     },
     hasData: () => true,
     isHidden: () => false,
+    selfRetry: false,
     onSuccess: () => {},
     onError: (info) => errors.push(info),
     now: clk.now,
@@ -346,7 +347,59 @@ for (const err of [
   assert.equal(errors[0].initial, false)
   assert.equal(errors[0].retrying, false)
   await clk.advance(60000)
-  assert.equal(reqs, 1, 'refresh failure with existing data must not run initial retry loop')
+  assert.equal(reqs, 1, 'selfRetry: false must not schedule controller retries when data exists')
+}
+{
+  const clk = makeClock()
+  let reqs = 0
+  let hidden = false
+  let shouldFail = true
+  let recovered = 0
+  const errors = []
+  const ctl = m.createLoadRetryController({
+    load: () => {
+      reqs++
+      if (shouldFail) return Promise.reject({ status: 500, code: 'internal' })
+      return Promise.resolve(['fresh'])
+    },
+    hasData: () => true,
+    isHidden: () => hidden,
+    onSuccess: () => recovered++,
+    onError: (info) => errors.push(info),
+    now: clk.now,
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+  })
+  ctl.trigger()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 1)
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0].initial, false)
+  assert.equal(errors[0].retrying, true, 'default selfRetry: true must auto-retry existing-data refresh failure')
+  // Pauses while hidden
+  hidden = true
+  ctl.onVisibilityChange()
+  await clk.advance(60000)
+  assert.equal(reqs, 1, 'selfRetry must pause while tab is hidden')
+  // Returning to visible retries immediately; if still failing, schedules 30s self-retry
+  hidden = false
+  ctl.onVisibilityChange()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 2, 'returning to visible must immediately retry failed existing-data refresh')
+  await clk.advance(29999)
+  assert.equal(reqs, 2, 'selfRetry must wait 30s before next automatic retry')
+  shouldFail = false
+  await clk.advance(1)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 3, 'selfRetry must fire at 30s and recover')
+  assert.equal(recovered, 1)
+  // Stops scheduling retries once recovered
+  await clk.advance(120000)
+  assert.equal(reqs, 3, 'selfRetry must stop after recovery')
+  assert.equal(clk.timers.size, 0)
 }
 
 // 6. Cancel (leave page) & authGen change (logout / account switch) stop retries & ignore late results
@@ -531,6 +584,28 @@ for (const err of [
   await Promise.resolve()
   assert.equal(reqs, 2, 'manual retryNow() must fire immediately')
   assert.equal(ctl.isFatalStopped(), false, '500 must NOT mark controller fatalStopped')
+  assert.equal(ctl.isAutoRetrying(), true, 'failed manual retry re-enters autoRetrying')
+  // Starting a manual retryNow() while autoRetrying=true must clear autoRetrying immediately while in flight
+  let resolveManual = null
+  const ctlManual = m.createLoadRetryController({
+    load: () => (resolveManual === null ? Promise.reject({ status: 500, code: 'internal' }) : new Promise((r) => (resolveManual = r))),
+    hasData: () => false,
+    isHidden: () => false,
+    onSuccess: () => {},
+    onError: () => {},
+    now: clk.now,
+    random: () => 0.5,
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+  })
+  ctlManual.trigger()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(ctlManual.isAutoRetrying(), true)
+  resolveManual = () => {}
+  ctlManual.retryNow()
+  assert.equal(ctlManual.isAutoRetrying(), false, 'retryNow() must clear autoRetrying when issuing manual request')
+  ctlManual.cancel()
   // Returning to visible or online immediately retries after 500
   failMode = 0
   ctl.onOnline()
@@ -1148,6 +1223,124 @@ for (const err of [
       assert.equal(reactMod.__getStates()[0].length, 2, 'the answer to the click must be shown')
       reactMod.__unmount()
     }
+
+    // 15e. Round 5 #2: initial 500 -> manual retryNow() in flight -> another view calls noteSessions -> manual request MUST NOT be aborted
+    {
+      let sessReqs = 0
+      let answerManual = null
+      let manualAborted = false
+      apiHandler = (_m, path, _b, opts) => {
+        if (path === '/api/hosts') return Promise.resolve([{ id: 1 }])
+        if (path !== '/api/sessions') return Promise.resolve([])
+        sessReqs++
+        if (sessReqs === 1) return Promise.reject({ status: 500, code: 'internal' })
+        opts.signal.addEventListener('abort', () => (manualAborted = true))
+        return new Promise((r) => (answerManual = r))
+      }
+      agentsMod.forgetSessions()
+      reactMod.__beginRender()
+      agentsMod.useRunningSessions(true, 3000)
+      reactMod.__flushEffects()
+      await flushMicro()
+      assert.equal(sessReqs, 1)
+      assert.equal(reactMod.__getStates()[1], true, 'initial 500 shows error')
+      agentsMod.readSessionsNow()
+      assert.equal(sessReqs, 2, 'manual retry fires immediately')
+      agentsMod.noteSessions([makeSession('s-old', 'blocked')], 1_700_000_000_100_000)
+      assert.equal(manualAborted, false, 'manual retry after initial failure must NOT be cancelled by another view')
+      answerManual([makeSession('s1', 'blocked'), makeSession('s2', 'blocked')])
+      await flushMicro()
+      assert.equal(reactMod.__getStates()[0].length, 2, 'manual retry result must be applied')
+      assert.equal(reactMod.__getStates()[1], false)
+      reactMod.__unmount()
+    }
+
+    // 15f. Round 5 #3: older list (within 60s) discarded, >60s clock jump accepted, stale failure does not mark newer list stale, forgetSessions resets
+    {
+      agentsMod.forgetSessions()
+      const t300 = 1_700_000_000_300_000
+      const t200 = 1_700_000_000_200_000
+      const tJump = t300 - 61_000_000
+      assert.equal(agentsMod.noteSessions([makeSession('s-new', 'blocked')], t300), true)
+      assert.equal(agentsMod.noteSessions([makeSession('s-old', 'blocked')], t200), false, 'older list within 60s must be discarded')
+      assert.equal(agentsMod.listAgents(agentsMod.knownSession('s-new') ? [agentsMod.knownSession('s-new')] : []).rows.length, 1)
+      assert.equal(agentsMod.knownSession('s-old'), null, 'discarded older list must not overwrite newer list')
+
+      // Gateway clock moved back > 60s -> accept normally
+      assert.equal(agentsMod.noteSessions([makeSession('s-jump', 'blocked')], tJump), true, '>60s earlier timestamp treated as clock adjustment and accepted')
+      assert.equal(agentsMod.knownSession('s-jump')?.id, 's-jump')
+
+      // Stale failure after another view updated the list must NOT mark list stale
+      let sessReqs = 0
+      let rejectPollA = null
+      apiHandler = (_m, path) => {
+        if (path === '/api/hosts') return Promise.resolve([{ id: 1 }])
+        if (path !== '/api/sessions') return Promise.resolve([])
+        sessReqs++
+        if (sessReqs === 1) return Promise.resolve([makeSession('s1', 'blocked')])
+        return new Promise((_r, rej) => (rejectPollA = rej))
+      }
+      agentsMod.forgetSessions()
+      reactMod.__beginRender()
+      agentsMod.useRunningSessions(true, 3000)
+      reactMod.__flushEffects()
+      await flushMicro()
+      await clk.advance(3000)
+      assert.equal(sessReqs, 2, 'poll A in flight')
+      // Another view succeeds with newer list while poll A is still in flight
+      agentsMod.noteSessions([makeSession('s1', 'blocked'), makeSession('s2', 'blocked')], t300)
+      // Poll A then fails -> must NOT mark the freshly updated list as stale
+      rejectPollA({ status: 500, code: 'internal' })
+      await flushMicro()
+      assert.equal(reactMod.__getStates()[1], false, 'stale poll failure must NOT mark newer list as failed/stale')
+      reactMod.__unmount()
+
+      // forgetSessions clears lastListAt so smaller timestamp after sign-out/switch is accepted
+      agentsMod.forgetSessions()
+      assert.equal(agentsMod.noteSessions([makeSession('s-after-reset', 'blocked')], t200), true)
+    }
+
+    // 15g. Round 5 #4: /api/exited-agents backs off for 30s after failure and recovers on success
+    {
+      let exitedReqs = 0
+      let exitedFail = true
+      apiHandler = async (_m, path) => {
+        if (path === '/api/exited-agents') {
+          exitedReqs++
+          if (exitedFail) throw { status: 500, code: 'internal' }
+          return { enabled: true, agents: [] }
+        }
+        return []
+      }
+      agentsMod.forgetSessions()
+      agentsMod.setExitedAgentsEnabled(true)
+      // First call fails with 500 -> enters 30s backoff
+      agentsMod.refreshExitedAgents()
+      await flushMicro()
+      assert.equal(exitedReqs, 1)
+      // 10s push storm (10/sec = 100 calls) -> ZERO additional requests during 30s backoff
+      for (let i = 0; i < 100; i++) {
+        await clk.advance(100)
+        agentsMod.refreshExitedAgents()
+        await flushMicro()
+      }
+      assert.equal(exitedReqs, 1, '/api/exited-agents must stay backed off for 30s after failure')
+      await clk.advance(19999) // total 29.999s
+      agentsMod.refreshExitedAgents()
+      await flushMicro()
+      assert.equal(exitedReqs, 1, '/api/exited-agents must not retry before 30s')
+      // At 30s -> retries and succeeds -> backoff clears
+      exitedFail = false
+      await clk.advance(1)
+      agentsMod.refreshExitedAgents()
+      await flushMicro()
+      assert.equal(exitedReqs, 2, '/api/exited-agents must retry at 30s')
+      // Immediate follow-up works once recovered
+      agentsMod.refreshExitedAgents()
+      await flushMicro()
+      assert.equal(exitedReqs, 3, '/api/exited-agents must resume normally after recovery')
+      agentsMod.setExitedAgentsEnabled(false)
+    }
   } finally {
     globalThis.setTimeout = origSetTimeout
     globalThis.clearTimeout = origClearTimeout
@@ -1181,6 +1374,7 @@ for (const err of [
     },
     hasData: () => sessLoaded,
     isHidden: () => false,
+    selfRetry: false,
     onSuccess: (x) => {
       if (!Array.isArray(x)) throw new Error('invalid sessions payload')
       sessLoaded = true
@@ -1205,6 +1399,7 @@ for (const err of [
     },
     hasData: () => sharedLoaded,
     isHidden: () => false,
+    selfRetry: false,
     onSuccess: (x) => {
       if (!Array.isArray(x)) throw new Error('invalid shared payload')
       sharedLoaded = true
@@ -1296,6 +1491,180 @@ for (const err of [
 
   sessionsCtl.cancel()
   sharedCtl.cancel()
+}
+
+// 17. Round 5 static contracts: selfRetry flags, X-Corral-Now propagation, Terminal mobile switcher & Recordings loadMore guards
+{
+  const hostsSrc = readSrc('../src/pages/Hosts.tsx')
+  const agentsSrc = readSrc('../src/terminal/agents.ts')
+  const recsSrc = readSrc('../src/pages/Recordings.tsx')
+  const termSrc = readSrc('../src/pages/Terminal.tsx')
+  const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+
+  // Item 1: caller-polled controllers & one-shot player reload disable selfRetry
+  assert.ok((hostsSrc.match(/selfRetry:\s*false/g) ?? []).length === 2, 'Hosts.tsx must set selfRetry: false on sessionsCtl and sharedCtl only')
+  assert.ok((agentsSrc.match(/selfRetry:\s*false/g) ?? []).length === 2, 'agents.ts must set selfRetry: false on useWaitingCount and useRunningSessions')
+  assert.ok((recsSrc.match(/selfRetry:\s*false/g) ?? []).length === 1, 'Recordings.tsx must set selfRetry: false on RecordingPlayer only')
+
+  // Item 3: Hosts.tsx, TerminalTabs.tsx, and Terminal.tsx pass readAt(r) to noteSessions
+  assert.ok(hostsSrc.includes('readAt(') && hostsSrc.includes('noteSessions(x,'), 'Hosts.tsx must pass X-Corral-Now at to noteSessions')
+  assert.ok(tabsSrc.includes('noteSessions(l, readAtGw)') && tabsSrc.includes('noteSessions(null, 0,'), 'TerminalTabs.tsx must pass at and reqSeq to noteSessions')
+  assert.ok((termSrc.match(/noteSessions\([^,]+,\s*[a-zA-Z_$][\w$]*\)/g) ?? []).length >= 2, 'Terminal.tsx loadInfo & loadSessions must pass X-Corral-Now at to noteSessions')
+
+  // Item 5: Terminal.tsx mobile session switcher guards against stale responses and unmount (static + behavioral on real source)
+  const loadSessStart = termSrc.indexOf('const sessionsMenuSeq = useRef(0)')
+  const loadSessEnd = termSrc.indexOf('// A phone\'s way between sessions', loadSessStart)
+  assert.ok(loadSessStart > 0 && loadSessEnd > loadSessStart, 'Terminal.tsx must define sessionsMenuSeq + loadSessions')
+  const loadSessCode = transpile(termSrc.slice(loadSessStart, loadSessEnd))
+  {
+    let unmountFn = null
+    let sessionsState = 'init'
+    let failedState = false
+    let notedCalls = 0
+    const pendingReqs = []
+    const run = new Function(
+      'useRef',
+      'useEffect',
+      'setSessionsFailed',
+      'setSessions',
+      'authGen',
+      'api',
+      'readAt',
+      'noteSessions',
+      'isActiveSessionState',
+      `${loadSessCode}\nreturn { loadSessions }`,
+    )
+    const { loadSessions } = run(
+      (v) => ({ current: v }),
+      (fn) => {
+        unmountFn = fn()
+      },
+      (v) => (failedState = v),
+      (v) => (sessionsState = v),
+      () => 1,
+      (_m, _p, _b, opts) => {
+        const rec = { aborted: false, res: null, rej: null, opts }
+        opts.signal.addEventListener('abort', () => (rec.aborted = true))
+        pendingReqs.push(rec)
+        return new Promise((res, rej) => {
+          rec.res = res
+          rec.rej = rej
+        })
+      },
+      () => 1_700_000_000_500_000,
+      () => {
+        notedCalls++
+        return true
+      },
+      (st) => st === 'running',
+    )
+    // Open menu -> Req A stalls -> reopen -> Req B succeeds -> Req A fails/resolves late -> must NOT overwrite or set failed
+    loadSessions()
+    assert.equal(pendingReqs.length, 1)
+    loadSessions()
+    assert.equal(pendingReqs.length, 2)
+    assert.equal(pendingReqs[0].aborted, true, 'reopening mobile switcher must abort prior request A')
+    pendingReqs[1].res([{ id: 's-new', state: 'running', created_at: 10 }])
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.deepEqual(
+      sessionsState.map((x) => x.id),
+      ['s-new'],
+    )
+    assert.equal(failedState, false)
+    assert.equal(notedCalls, 1)
+    // Req A fails late (even if network layer resolved/rejected after abort) -> must NOT flip sessionsFailed or overwrite
+    pendingReqs[0].rej(new Error('late 500'))
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(failedState, false, 'stale request A failure must not overwrite succeeded menu with error')
+    assert.deepEqual(
+      sessionsState.map((x) => x.id),
+      ['s-new'],
+    )
+    // Open Req C -> leave Terminal page (unmount) -> Req C resolves/fails -> must NOT touch state or noteSessions
+    loadSessions()
+    assert.equal(pendingReqs.length, 3)
+    unmountFn()
+    assert.equal(pendingReqs[2].aborted, true, 'unmounting Terminal must abort in-flight switcher request')
+    sessionsState = 'after-unmount'
+    failedState = false
+    notedCalls = 0
+    pendingReqs[2].res([{ id: 's-late', state: 'running', created_at: 20 }])
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(sessionsState, 'after-unmount', 'late switcher response after unmount must not write state')
+    assert.equal(notedCalls, 0, 'late switcher response after unmount must not call noteSessions')
+  }
+
+  // Item 6: Recordings.tsx loadMore aborts and suppresses state/toast updates after unmount (static + behavioral on real source)
+  const loadMoreStart = recsSrc.indexOf('const loadMore = async () =>')
+  const loadMoreEnd = recsSrc.indexOf('const filtered = !sameFilter', loadMoreStart)
+  assert.ok(loadMoreStart > 0 && loadMoreEnd > loadMoreStart, 'Recordings.tsx must define loadMore')
+  assert.ok(recsSrc.slice(recsSrc.indexOf('return () => {'), loadMoreStart).includes('seq.current++') && recsSrc.includes('loadMoreCtl.current?.abort()'), 'Recordings.tsx must bump seq and abort loadMoreCtl on unmount')
+  const loadMoreCode = transpile(recsSrc.slice(loadMoreStart, loadMoreEnd))
+  {
+    const seqRef = { current: 1 }
+    const loadMoreCtlRef = { current: null }
+    let listWrites = 0
+    let moreWrites = 0
+    let loadingWrites = []
+    let toasts = 0
+    let pending = null
+    const run = new Function(
+      'list',
+      'loadingMore',
+      'refreshing',
+      'seq',
+      'authGen',
+      'loadMoreCtl',
+      'setLoadingMore',
+      'query',
+      'filter',
+      'api',
+      'setList',
+      'setMore',
+      'PAGE',
+      'toast',
+      'errorText',
+      `${loadMoreCode}\nreturn { loadMore }`,
+    )
+    const { loadMore } = run(
+      { recordings: [{ id: 'r1', started_at: 100 }] },
+      false,
+      false,
+      seqRef,
+      () => 1,
+      loadMoreCtlRef,
+      (v) => loadingWrites.push(v),
+      () => new URLSearchParams(),
+      {},
+      (_m, _p, _b, opts) => {
+        pending = { aborted: false, rej: null }
+        opts.signal.addEventListener('abort', () => (pending.aborted = true))
+        return new Promise((_res, rej) => {
+          pending.rej = rej
+        })
+      },
+      () => listWrites++,
+      () => moreWrites++,
+      100,
+      () => toasts++,
+      (e) => String(e),
+    )
+    const p = loadMore()
+    assert.equal(loadingWrites.length, 1)
+    // Simulate leaving Recordings page (same cleanup as useEffect return)
+    seqRef.current++
+    loadMoreCtlRef.current?.abort()
+    assert.equal(pending.aborted, true, 'leaving Recordings page must abort in-flight loadMore')
+    pending.rej(new Error('500'))
+    await p
+    assert.equal(listWrites, 0, 'loadMore after unmount must not write list')
+    assert.equal(moreWrites, 0, 'loadMore after unmount must not write more')
+    assert.equal(loadingWrites.length, 1, 'loadMore after unmount must not write loadingMore')
+    assert.equal(toasts, 0, 'loadMore error after unmount must not show toast')
+  }
 }
 
 console.log('load-retry unit tests: all passed')

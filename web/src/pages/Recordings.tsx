@@ -115,6 +115,7 @@ export function RecordingsPage() {
   // Each reading of the list its own number: one for an older filter, or an
   // older page of one, is dropped when it comes.
   const seq = useRef(0)
+  const loadMoreCtl = useRef<AbortController | null>(null)
   const reqState = useRef<{ keep: boolean; filter: Filter }>({ keep: !!back, filter: back?.filter ?? NO_FILTER })
   const ctlRef = useRef<LoadRetryController | null>(null)
   // (Kept as it is now, whenever it changes: what leaving finds.)
@@ -175,10 +176,16 @@ export function RecordingsPage() {
     ctlRef.current = ctl
     const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
     const offAuth = onAuthChange(() => {
+      seq.current++
+      loadMoreCtl.current?.abort()
+      loadMoreCtl.current = null
       kept = null
     })
     ctl.trigger()
     return () => {
+      seq.current++
+      loadMoreCtl.current?.abort()
+      loadMoreCtl.current = null
       offAuth()
       unbind()
       if (ctlRef.current === ctl) ctlRef.current = null
@@ -190,6 +197,8 @@ export function RecordingsPage() {
   // otherwise the list starts again from the first page (refresh, a filter, a delete).
   const load = (keep = false, f = filter, resetForFilter = false) => {
     seq.current++
+    loadMoreCtl.current?.abort()
+    loadMoreCtl.current = null
     reqState.current = { keep, filter: f }
     setLoadingMore(false) // (a page asked for before is dropped when it comes: nothing waits on it)
     const ctl = ctlRef.current
@@ -230,14 +239,18 @@ export function RecordingsPage() {
     // (Not while the list is read again: its older pages would follow the old one's last — review a5cd0ee.)
     if (!list || loadingMore || refreshing) return
     const n = seq.current
+    const gen = authGen()
+    loadMoreCtl.current?.abort()
+    const ctl = new AbortController()
+    loadMoreCtl.current = ctl
     const last = list.recordings[list.recordings.length - 1]
     setLoadingMore(true)
     try {
       const q = query(filter)
       q.set('before', String(last.started_at))
       q.set('after_id', last.id)
-      const l = await api<List>('GET', '/api/recordings?' + q)
-      if (n !== seq.current) return
+      const l = await api<List>('GET', '/api/recordings?' + q, undefined, { signal: ctl.signal })
+      if (n !== seq.current || gen !== authGen() || ctl.signal.aborted) return
       setList((prev) => {
         if (!prev) return l
         const seen = new Set(prev.recordings.map((r) => r.id))
@@ -245,9 +258,10 @@ export function RecordingsPage() {
       })
       setMore(l.recordings.length === PAGE)
     } catch (e) {
-      if (n === seq.current) toast(errorText(e), true)
+      if (n === seq.current && gen === authGen() && !ctl.signal.aborted) toast(errorText(e), true)
     } finally {
-      if (n === seq.current) setLoadingMore(false)
+      if (loadMoreCtl.current === ctl) loadMoreCtl.current = null
+      if (n === seq.current && gen === authGen() && !ctl.signal.aborted) setLoadingMore(false)
     }
   }
   const filtered = !sameFilter(filter, NO_FILTER)
@@ -796,6 +810,7 @@ export function RecordingPlayerPage({ id }: { id: string }) {
       },
       hasData: () => castRef.current !== null,
       isHidden: () => document.hidden,
+      selfRetry: false,
       getAuthGen: authGen,
       onStart: () => {
         if (againRef.current) setReloading(true)

@@ -45,7 +45,7 @@ import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
 import { useCode } from '../terminal/CodeDialog'
-import { noteSessions, noteVisibleHosts, sessionAgents, waitingAgents } from '../terminal/agents'
+import { noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
 import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer } from '../terminal/pushEventsLogic'
 import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
@@ -164,28 +164,41 @@ export function HostsPage() {
         setFailed(true)
       },
     })
+    let sessAt = 0
+    let sessReqSeq = 0
     const sessionsCtl = createLoadRetryController<SessionInfo[]>({
-      load: (signal) => api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      load: (signal) => {
+        sessAt = 0
+        sessReqSeq = sessionsUpdateSeq()
+        return api<SessionInfo[]>('GET', '/api/sessions', undefined, {
+          timeoutMs: 15000,
+          signal,
+          noEarlyRetry: true,
+          onResponse: (r) => (sessAt = readAt(r)),
+        })
+      },
       hasData: () => sessLoadedRef.current,
       isHidden: () => document.hidden,
+      selfRetry: false,
       getAuthGen: authGen,
       onSuccess: (x) => {
         if (!Array.isArray(x)) throw new Error('invalid sessions payload')
-        sessLoadedRef.current = true
-        setSessions(x)
-        setSessLoaded(true)
-        setSessFailed(false)
-        noteSessions(x)
+        if (noteSessions(x, sessAt) || !sessLoadedRef.current) {
+          sessLoadedRef.current = true
+          setSessions(x)
+          setSessLoaded(true)
+          setSessFailed(false)
+        }
       },
       onError: () => {
-        setSessFailed(true)
-        noteSessions(null)
+        if (noteSessions(null, 0, sessReqSeq) || !sessLoadedRef.current) setSessFailed(true)
       },
     })
     const sharedCtl = createLoadRetryController<SharedSession[]>({
       load: (signal) => api<SharedSession[]>('GET', '/api/shared', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
       hasData: () => sharedLoadedRef.current,
       isHidden: () => document.hidden,
+      selfRetry: false,
       getAuthGen: authGen,
       onSuccess: (l) => {
         if (!Array.isArray(l)) throw new Error('invalid shared payload')
