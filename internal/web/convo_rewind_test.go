@@ -511,6 +511,48 @@ func TestClaudeRewindAlikeMessagesByPlace(t *testing.T) {
 	}
 }
 
+// A message that reads like the list's own "↑ 1 more" makes the count
+// unsure: alike messages with alike neighbours are then refused.
+func TestClaudeRewindAlikeMessagesNearACountLookalike(t *testing.T) {
+	texts := []string{"↑ 1 more", "continue", "continue", "continue", "continue", "continue"}
+	var entries []convo.Entry
+	for i, s := range texts {
+		entries = append(entries, convo.Entry{ID: fmt.Sprintf("u%d", i), Role: convo.RoleUser, Parts: []convo.Part{{Kind: convo.KindText, Text: s}}})
+	}
+	plan, perr := buildClaudeRewindPlan(entries, "u3", "")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	// (The last message was taken back in the terminal: the list is shorter.)
+	pk, ok := parseRewindPicker(ccPickerScreen("above", append(slices.Clone(texts[:5]), "(current)"), 2))
+	if !ok {
+		t.Fatal("list not read")
+	}
+	if got, _, _ := verifyPickerTarget(pk, plan, plan.displayTexts()); got {
+		t.Error("another message was taken for the target")
+	}
+}
+
+// Two messages of one very long line: the log keeps the start of the other
+// one only, so they are found alike first on the screen.
+func TestClaudeRewindAlikeLongLines(t *testing.T) {
+	long := strings.Repeat("a", 1500)
+	plan := claudeRewindPlan{Steps: 1, TargetIndex: 1, HasTargetIndex: true, TargetText: long, DisplayTexts: []string{long}, PrevDisplay: long[:1024], OtherDisplays: []string{long[:1024]}}
+	if !plan.tellsAlikeApart() {
+		t.Fatal("refused before the list was looked at")
+	}
+	row := long[:40] + "…"
+	for sel := range 2 {
+		pk, ok := parseRewindPicker(ccPickerScreen("above", []string{row, row, "(current)"}, sel))
+		if !ok {
+			t.Fatal("list not read")
+		}
+		if got, _, _ := verifyPickerTarget(pk, plan, plan.displayTexts()); got != (sel == 1) {
+			t.Errorf("selected #%d: matched=%v", sel, got)
+		}
+	}
+}
+
 func TestClaudeRewindFoldedRefill(t *testing.T) {
 	long := strings.Repeat("a row of text\n", 39) + "the last row"
 	for _, c := range []struct {
@@ -518,7 +560,7 @@ func TestClaudeRewindFoldedRefill(t *testing.T) {
 		ok              bool
 	}{
 		{"whole message", "[Pasted text #8 +39 lines]", long, true},
-		{"words before and after", "look at this: [Pasted text #2 +39 lines] thanks", "look at this: " + long + " thanks", true},
+		{"the message's own last letter typed after it", "[Pasted text #8 +39 lines]w", long, false},
 		{"picture and paste", "[Image #3] [Pasted text #2 +39 lines]", "[Image #1] " + long, true},
 		{"other size", "[Pasted text #8 +38 lines]", long, false},
 		{"something typed after it", "[Pasted text #8 +39 lines] and more", long, false},

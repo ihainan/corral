@@ -34,8 +34,6 @@ var (
 	rewindCheckingCodeRe = regexp.MustCompile(`(?i)^checking for code changes(?:…|\.\.\.)?$`)
 	rewindPrevSessionRe  = regexp.MustCompile(`(?i)\s+\(previous session\)$`)
 	rewindImageTokenRe   = regexp.MustCompile(`\[Image #\d+\]`)
-	// (A long paste folded by Claude Code, spaces squeezed out.)
-	rewindFoldRe         = regexp.MustCompile(`\[Pastedtext#\d+\+(\d+)lines\]`)
 	rewindCodeRestoredRe = regexp.MustCompile(`^The code will be restored(?: [+-][0-9]+(?:,[0-9]+)*)* in `)
 	rewindSafeShellPath  = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./~-]+$`)
 )
@@ -977,52 +975,21 @@ func matchInputRefill(boxText, targetText string) bool {
 }
 
 // matchInputRefillFolded is matchInputRefill for a long message, which Claude
-// Code puts back folded ("[Pasted text #8 +39 lines]"): what is written around
-// the one fold must be the target's beginning and end, and the part between
-// must have exactly as many newlines as the fold says. (The box was empty
-// before the rewind, so a fold of that size is the message just put back.)
+// Code puts back folded ("[Pasted text #8 +39 lines]"): the input must hold
+// that one fold and the message's pictures, nothing else, and the fold must
+// have exactly as many newlines as the message. (The box was empty before the
+// rewind, so a fold of that size is the message just put back.)
 func matchInputRefillFolded(boxText, targetText string) bool {
 	if countImageTokens(boxText) != countImageTokens(targetText) {
 		return false
 	}
-	box := squeeze(normalizeImageTokens(boxText))
-	m := rewindFoldRe.FindStringSubmatchIndex(box)
-	if m == nil || rewindFoldRe.MatchString(box[m[1]:]) {
+	m := typedPasted.FindStringSubmatch(squeeze(rewindImageTokenRe.ReplaceAllString(boxText, "")))
+	if m == nil {
 		return false
 	}
-	want := strings.ReplaceAll(normalizeImageTokens(targetText), "\r\n", "\n")
-	rest, ok := cutSqueezed(want, box[:m[0]], false)
-	if !ok {
-		return false
-	}
-	if rest, ok = cutSqueezed(rest, box[m[1]:], true); !ok {
-		return false
-	}
-	n, err := strconv.Atoi(box[m[2]:m[3]])
-	return err == nil && n > 0 && strings.Count(strings.Trim(rest, "\n"), "\n") == n
-}
-
-// cutSqueezed takes part (its white space squeezed out) off the beginning or
-// the end of s, whose white space does not count.
-func cutSqueezed(s, part string, atEnd bool) (string, bool) {
-	left, rs := []rune(part), []rune(s)
-	for len(left) > 0 {
-		if len(rs) == 0 {
-			return "", false
-		}
-		i, k := 0, 0
-		if atEnd {
-			i, k = len(rs)-1, len(left)-1
-		}
-		if squeeze(string(rs[i])) != "" {
-			if rs[i] != left[k] {
-				return "", false
-			}
-			left = slices.Delete(left, k, k+1)
-		}
-		rs = slices.Delete(rs, i, i+1)
-	}
-	return string(rs), true
+	want := strings.ReplaceAll(rewindImageTokenRe.ReplaceAllString(targetText, ""), "\r\n", "\n")
+	n, err := strconv.Atoi(m[1])
+	return err == nil && n > 0 && strings.Count(strings.TrimSpace(want), "\n") == n
 }
 
 func matchInputRefillAny(boxText string, candidates []string) bool {
@@ -1092,7 +1059,7 @@ func (p claudeRewindPlan) displayTexts() []string {
 // at all: by their neighbours, or — the whole log being loaded — by the place
 // in the list, counted from both its ends (checked by pickerDisambiguated).
 func (p claudeRewindPlan) tellsAlikeApart() bool {
-	return p.CanDisambiguate || (p.Ambiguous && p.HasTargetIndex && !p.PartialLog)
+	return p.CanDisambiguate || (p.HasTargetIndex && !p.PartialLog)
 }
 
 func (p claudeRewindPlan) otherMatchesPicker(selected string) bool {
@@ -1573,7 +1540,13 @@ func pickerDisambiguated(p rewindPicker, plan claudeRewindPlan, displayTexts []s
 	}
 	// Alike with the same neighbours ("continue" three times over): only the
 	// place tells, and only when it is known from both ends of the list, which
-	// then is as long as the log says.
+	// then is as long as the log says. (A message that reads like the list's
+	// own "↑ 3 more" would be counted as that many.)
+	for _, d := range plan.OtherDisplays {
+		if rewindMoreLineRe.MatchString(rewindNormSpace(firstNonEmptyLine(d))) {
+			return false
+		}
+	}
 	return useGlobalIndex && plan.Steps > 0 && steps == plan.Steps
 }
 
