@@ -38,27 +38,139 @@ const (
 
 // forkSource finds the log of an agent session on the host, by its id: its
 // path and the folder it began in. Not followed: links (find does not).
-func (s *Server) forkSource(ctx context.Context, sess *term.Session, kind, id string) (src, cwd string, err error) {
+func claudeForkHeadLimit() int     { return 512 << 10 }
+func claudeForkTailLimit() int     { return 64 << 10 }
+func claudeForkExtraCwdLimit() int { return 4 << 20 }
+
+// readClaudeLogCwd extracts cwd from the same head+tail window used by the history list.
+func readClaudeLogCwd(head, tail []byte) string {
+	if _, cwd := readSessionHead(head); cwd != "" {
+		return cwd
+	}
+	if len(tail) > 0 {
+		if _, cwd := readSessionHead(tail); cwd != "" {
+			return cwd
+		}
+	}
+	return ""
+}
+
+// readClaudeLogCwdFrom extracts cwd from head+tail, and if still missing, scans
+// forward from headEnd chunk-by-chunk up to +4 MiB for the first complete record
+// containing cwd (matching parse_claude_summary).
+func readClaudeLogCwdFrom(head, tail []byte, headEnd, fileSize int64, readRange func(off int64, n int) ([]byte, error)) string {
+	if cwd := readClaudeLogCwd(head, tail); cwd != "" {
+		return cwd
+	}
+	if readRange == nil || fileSize <= headEnd {
+		return ""
+	}
+	extraLim := headEnd + int64(claudeForkExtraCwdLimit())
+	if extraLim > fileSize {
+		extraLim = fileSize
+	}
+	needSync := len(head) == 0 || head[len(head)-1] != '\n'
+	var carry []byte
+	for pos := headEnd; pos < extraLim; {
+		want := 64 << 10
+		if rem := extraLim - pos; int64(want) > rem {
+			want = int(rem)
+		}
+		raw, err := readRange(pos, want)
+		if err != nil || len(raw) == 0 {
+			break
+		}
+		pos += int64(len(raw))
+		if needSync {
+			nl := bytes.IndexByte(raw, '\n')
+			if nl < 0 {
+				continue
+			}
+			raw = raw[nl+1:]
+			needSync = false
+		}
+		buf := append(carry, raw...)
+		if nl := bytes.LastIndexByte(buf, '\n'); nl >= 0 {
+			if _, cwd := readSessionHead(buf[:nl+1]); cwd != "" {
+				return cwd
+			}
+			carry = append(carry[:0], buf[nl+1:]...)
+			if len(carry) > 512<<10 {
+				carry = carry[:0]
+				needSync = true
+			}
+		} else if len(buf) > 512<<10 {
+			carry = carry[:0]
+			needSync = true
+		} else {
+			carry = buf
+		}
+	}
+	if len(carry) > 0 {
+		if _, cwd := readSessionHead(carry); cwd != "" {
+			return cwd
+		}
+	}
+	return ""
+}
+
+// pickForkSourcePath selects the newest-mtime absolute log path returned by
+// forkFindCommand ("<mtime>\t<path>" per line, with tie-break by line/home
+// priority order). Bare "/path" lines remain accepted for compatibility.
+func pickForkSourcePath(out []byte) string {
+	if bytes.IndexByte(out, '\r') >= 0 {
+		return ""
+	}
+	bestPath := ""
+	bestMtime := int64(-2)
+	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		mtime := int64(-1)
+		p := line
+		if tab := strings.IndexByte(line, '\t'); tab >= 0 {
+			if m, err := strconv.ParseInt(line[:tab], 10, 64); err == nil {
+				mtime = m
+			}
+			p = line[tab+1:]
+		}
+		if !strings.HasPrefix(p, "/") {
+			continue
+		}
+		if bestPath == "" || mtime > bestMtime {
+			bestPath = p
+			bestMtime = mtime
+		}
+	}
+	return bestPath
+}
+
+func (s *Server) findForkSourcePath(ctx context.Context, sess *term.Session, kind, id string) (string, error) {
 	if !sessionUUID.MatchString(id) {
-		return "", "", errForkNotFound
+		return "", errForkNotFound
 	}
 	if kind != "claude" && kind != "codex" {
-		return "", "", errForkNotFound
+		return "", errForkNotFound
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), forkFindCommand(kind, id), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	out := res.Out
+	if err != nil {
+		return "", err
+	}
+	src := pickForkSourcePath(res.Out)
+	if src == "" {
+		return "", errForkNotFound
+	}
+	return src, nil
+}
+
+func (s *Server) forkSource(ctx context.Context, sess *term.Session, kind, id string) (src, cwd string, err error) {
+	src, err = s.findForkSourcePath(ctx, sess, kind, id)
 	if err != nil {
 		return "", "", err
 	}
-	// (One a line: a path may have spaces in it — review b2-6.)
-	found := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-	if len(found) != 1 || found[0] == "" || !strings.HasPrefix(found[0], "/") || strings.ContainsAny(string(out), "\r") {
-		return "", "", errForkNotFound // (none, or two alike: not guessed between)
-	}
-	src = found[0]
 	err = s.withSFTP(ctx, sess, convoReadLimit, func(c *sftplite.Client) error {
-		// (Codex's first line has its instructions in it: tens of KB.)
-		n := sessionHead
+		n := claudeForkHeadLimit()
 		if kind == "codex" {
 			n = maxForkLine
 		}
@@ -67,7 +179,28 @@ func (s *Server) forkSource(ctx context.Context, sess *term.Session, kind, id st
 			return err
 		}
 		if kind == "claude" {
-			_, cwd = readSessionHead(head)
+			var tail []byte
+			var fileSize int64
+			if _, hc := readSessionHead(head); hc == "" {
+				if fi, serr := c.Stat(src); serr == nil {
+					fileSize = fi.Size()
+					if fileSize > int64(len(head)) {
+						tOff := fileSize - int64(claudeForkTailLimit())
+						if tOff < int64(len(head)) {
+							tOff = int64(len(head))
+						}
+						if t, terr := c.ReadRange(src, tOff, claudeForkTailLimit()); terr == nil {
+							if nl := bytes.IndexByte(t, '\n'); nl >= 0 && tOff > int64(len(head)) {
+								t = t[nl+1:]
+							}
+							tail = t
+						}
+					}
+				}
+			}
+			cwd = readClaudeLogCwdFrom(head, tail, int64(len(head)), fileSize, func(off int64, n int) ([]byte, error) {
+				return c.ReadRange(src, off, n)
+			})
 			return nil
 		}
 		line, _, _ := bytes.Cut(head, []byte("\n"))
@@ -169,18 +302,23 @@ func forkFindCommand(kind, id string) string {
 		// each by its real path, one home however written — review b2-5.)
 		return `nl='
 '
-homes=$(cd "${CODEX_HOME:-$HOME/.codex}" 2>/dev/null && pwd -P)
+homes=''
+for raw in "${CODEX_HOME:-}" "$HOME/.codex"; do
+  [ -n "$raw" ] || continue
+  h=$(cd "$raw" 2>/dev/null && pwd -P) || continue
+  case "$nl$homes$nl" in *"$nl$h$nl"*) ;; *) homes="${homes:+$homes$nl}$h";; esac
+done
 for d in /proc/[0-9]*; do
   [ -O "$d" ] && [ "$(cat "$d/comm" 2>/dev/null)" = codex ] || continue
   h=$(tr '\0' '\n' <"$d/environ" 2>/dev/null | sed -n 's/^CODEX_HOME=//p' | head -n 1)
   [ -n "$h" ] || continue
   h=$(cd "$h" 2>/dev/null && pwd -P) || continue
-  case "$nl$homes$nl" in *"$nl$h$nl"*) ;; *) homes="$homes$nl$h";; esac
+  case "$nl$homes$nl" in *"$nl$h$nl"*) ;; *) homes="${homes:+$homes$nl}$h";; esac
 done
-printf '%s\n' "$homes" | grep -v '^$' | head -n 8 | while IFS= read -r h; do find "$h/sessions" -mindepth 4 -maxdepth 4 -type f -name ` + sshx.QuoteShell("rollout-*-"+id+".jsonl") + ` 2>/dev/null; done | head -n 2`
+printf '%s\n' "$homes" | grep -v '^$' | head -n 8 | while IFS= read -r h; do find "$h/sessions" -mindepth 4 -maxdepth 4 -type f -name ` + sshx.QuoteShell("rollout-*-"+id+".jsonl") + ` 2>/dev/null; done | head -n 8 | while IFS= read -r p; do [ -n "$p" ] || continue; m=$(stat -c '%Y' "$p" 2>/dev/null || stat -f '%m' "$p" 2>/dev/null || echo 0); printf '%s\t%s\n' "$m" "$p"; done`
 	}
 	return claudeConfigDirsSh + `claude_cfg_dirs
-printf '%s\n' "$cldirs" | grep -v '^$' | head -n 8 | while IFS= read -r h; do find "$h/projects" -mindepth 2 -maxdepth 2 -type f -name ` + sshx.QuoteShell(id+".jsonl") + ` 2>/dev/null; done | head -n 2`
+printf '%s\n' "$cldirs" | grep -v '^$' | head -n 8 | while IFS= read -r h; do find "$h/projects" -mindepth 2 -maxdepth 2 -type f -name ` + sshx.QuoteShell(id+".jsonl") + ` 2>/dev/null; done | head -n 8 | while IFS= read -r p; do [ -n "$p" ] || continue; m=$(stat -c '%Y' "$p" 2>/dev/null || stat -f '%m' "$p" 2>/dev/null || echo 0); printf '%s\t%s\n' "$m" "$p"; done`
 }
 
 // forkCutCommand: how many bytes of log src come before the first line

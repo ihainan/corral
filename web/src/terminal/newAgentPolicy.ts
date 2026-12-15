@@ -1460,3 +1460,199 @@ export function buildTerminalNewAgentAsk(
     skipCurrentDir: true,
   }
 }
+
+// --- Historical conversation browser helpers (Resume / History tab) ---
+
+export interface HistorySessionItem {
+  id: string
+  kind: StartableAgentKind
+  dir: string
+  repo?: string
+  worktree?: string
+  modified: number
+  title?: string
+  first?: string
+  last?: string
+  auto?: boolean
+  long_first?: boolean
+}
+
+export interface HistoryBodyHit extends HistorySessionItem {
+  snippet: string
+  hit_role?: 'user' | 'assistant' | ''
+  hit_loc?: string
+}
+
+export interface HistoryProjectOption {
+  path: string
+  name: string
+  last_modified: number
+}
+
+export interface HistoryPreviewMessage {
+  role: 'user' | 'assistant'
+  text: string
+  is_hit?: boolean
+}
+
+export interface HistoryPreviewData {
+  id: string
+  kind: StartableAgentKind
+  title?: string
+  dir?: string
+  repo?: string
+  worktree?: string
+  dir_exists: boolean
+  modified?: number
+  turns?: number
+  omitted_turns?: number
+  has_gap?: boolean
+  tail_only_tools?: boolean
+  first?: HistoryPreviewMessage
+  tail?: HistoryPreviewMessage[]
+  hit_context?: HistoryPreviewMessage[]
+  found: boolean
+}
+
+export type HistoryTimePreset = 'all' | 'today' | '7d' | '30d' | 'custom'
+
+export function historyRowKey(item: { kind: string; id: string }): string {
+  return `${item.kind}:${item.id}`
+}
+
+export function canForkHistoryKind(kind: StartableAgentKind): boolean {
+  return kind === 'claude' || kind === 'codex'
+}
+
+// Formats a local YYYY-MM-DD day key in the user's timezone for stable React grouping.
+export function localDayKey(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return 'unknown'
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+export function computeHistoryTimeBounds(
+  preset: HistoryTimePreset,
+  customFrom: string,
+  customTo: string,
+  nowMs = Date.now(),
+): { since: number; until: number } {
+  if (preset === 'all') return { since: 0, until: 0 }
+  const now = new Date(nowMs)
+  if (preset === 'today') {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+    return { since: start, until: 0 }
+  }
+  if (preset === '7d') {
+    return { since: nowMs - 7 * 86400 * 1000, until: 0 }
+  }
+  if (preset === '30d') {
+    return { since: nowMs - 30 * 86400 * 1000, until: 0 }
+  }
+  // Custom date range (YYYY-MM-DD in user local timezone).
+  // Swap raw YYYY-MM-DD strings BEFORE converting to day start/end so inverted
+  // inputs still cover the full inclusive date range rather than 2 milliseconds.
+  let fromStr = /^\d{4}-\d{2}-\d{2}$/.test(customFrom) ? customFrom : ''
+  let toStr = /^\d{4}-\d{2}-\d{2}$/.test(customTo) ? customTo : ''
+  if (fromStr && toStr && fromStr > toStr) {
+    const tmp = fromStr
+    fromStr = toStr
+    toStr = tmp
+  }
+  let since = 0
+  let until = 0
+  if (fromStr) {
+    const [y, m, d] = fromStr.split('-').map(Number)
+    since = new Date(y, m - 1, d, 0, 0, 0, 0).getTime()
+  }
+  if (toStr) {
+    const [y, m, d] = toStr.split('-').map(Number)
+    until = new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
+  }
+  return { since, until }
+}
+
+// Formats project display parts so linked worktrees render as "repo / worktree"
+// and truncation always preserves the trailing leaf segment.
+export function formatHistoryProjectParts(item: { dir: string; repo?: string; worktree?: string }): {
+  repoName: string
+  worktreeName: string
+  fullLabel: string
+} {
+  const leaf = (p: string) => {
+    const clean = p.replace(/\/+$/, '')
+    if (!clean) return '/'
+    const i = clean.lastIndexOf('/')
+    return i >= 0 ? clean.slice(i + 1) : clean
+  }
+  const repoBase = item.repo ? leaf(item.repo) : leaf(item.dir)
+  const wt = (item.worktree ?? '').trim()
+  if (wt && wt !== repoBase) {
+    return { repoName: repoBase, worktreeName: wt, fullLabel: `${repoBase} / ${wt}` }
+  }
+  return { repoName: repoBase, worktreeName: '', fullLabel: repoBase }
+}
+
+// Splits text into alternating plain/highlighted segments for case-insensitive
+// token highlighting without dangerouslySetInnerHTML.
+export function splitHighlightSegments(
+  text: string,
+  query: string,
+): { text: string; hit: boolean }[] {
+  if (!text) return []
+  const tokens = query
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => tok.length > 0)
+    .sort((a, b) => b.length - a.length)
+  if (tokens.length === 0) return [{ text, hit: false }]
+  const escaped = tokens.map((tok) => tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const rx = new RegExp(`(${escaped.join('|')})`, 'gi')
+  const parts = text.split(rx)
+  const out: { text: string; hit: boolean }[] = []
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (!part) continue
+    out.push({ text: part, hit: i % 2 === 1 })
+  }
+  return out
+}
+
+// Preserves selection by stable key (`kind:id`) across list refreshes; falls back
+// to the first item only when autoPickFirst is true (desktop dual-pane).
+export function resolveHistorySelection<T extends { kind: string; id: string }>(
+  items: readonly T[],
+  currentKey: string | null,
+  autoPickFirst: boolean,
+): T | null {
+  if (items.length === 0) return null
+  if (currentKey) {
+    const hit = items.find((item) => historyRowKey(item) === currentKey)
+    if (hit) return hit
+  }
+  return autoPickFirst ? items[0] : null
+}
+
+// Resolves the Enter key action in the History tab:
+// - When focus is inside the search input, Enter ONLY triggers search (never
+//   launches a conversation, even on repeated Enter presses).
+// - Otherwise Enter opens/resumes the focused/selected conversation (or enters
+//   preview on narrow screens when in list mode).
+export function decideHistoryEnterAction(opts: {
+  inSearchInput: boolean
+  query: string
+  bodySearchDirty: boolean
+  hasSelected: boolean
+  narrowListMode: boolean
+}): 'body_search' | 'open_preview' | 'submit' | 'none' {
+  if (opts.inSearchInput) {
+    return opts.query.trim().length > 0 ? 'body_search' : 'none'
+  }
+  if (!opts.hasSelected) return 'none'
+  if (opts.narrowListMode) return 'open_preview'
+  return 'submit'
+}
+

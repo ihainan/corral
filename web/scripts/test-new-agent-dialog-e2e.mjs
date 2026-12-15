@@ -103,8 +103,8 @@ function readBody(req) {
   })
 }
 
-const LONG_DIR_PATH = '/home/ihainan/shared/projects/corral-monorepo-workspace/packages/web/src/components/terminal'
-const CUR_CONVO_DIR = '/home/ihainan/shared/projects/corral-work'
+const LONG_DIR_PATH = '/home/dev/projects/corral-monorepo-workspace/packages/web/src/components/terminal'
+const CUR_CONVO_DIR = '/home/dev/projects/corral-work'
 const BETA_DIR = '/srv/beta-service'
 const LOST_SESS_DIR = '/srv/lost-session-dir'
 
@@ -117,7 +117,7 @@ function createMockServerState() {
   let agentCount = 5 // 5 | 4 | 3
   let preflightMode = 'ok' // 'ok' | 'missing_dir' | 'missing_agent' | 'all_missing' | 'no_mux'
   let lostSessMode = 'none' // 'none' | 'active' | 'lost'
-  let host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH]
+  let host1RecentDirs = [CUR_CONVO_DIR, '/home/dev/projects/corral-api', LONG_DIR_PATH]
   let host1StaleClaudeUnknown = false
   let plainShellHost3 = false
   let betaReconnecting = false
@@ -177,7 +177,7 @@ function createMockServerState() {
         name: '101',
         address: '10.0.0.101',
         port: 22,
-        username: 'ihainan',
+        username: 'dev',
         auth: 'key',
         credential_id: 1,
         host_key_trusted: true,
@@ -263,7 +263,7 @@ function createMockServerState() {
                   status: 'idle',
                   title: 'API Cleanup',
                   since: nowMs - 60_000,
-                  cwd: host1RecentDirs[1] ?? '/home/ihainan/shared/projects/corral-api',
+                  cwd: host1RecentDirs[1] ?? '/home/dev/projects/corral-api',
                   session: 'c-a1',
                 },
               ],
@@ -445,7 +445,7 @@ function createMockServerState() {
   const makeConversation = (sid, pane) => {
     const isB = sid === 'sess-b'
     const isLost = sid === 'sess-lost'
-    const cwd = isLost ? LOST_SESS_DIR : isB ? BETA_DIR : sid === 'sess-a1' ? '/home/ihainan/shared/projects/corral-api' : CUR_CONVO_DIR
+    const cwd = isLost ? LOST_SESS_DIR : isB ? BETA_DIR : sid === 'sess-a1' ? '/home/dev/projects/corral-api' : CUR_CONVO_DIR
     return {
       available: true,
       bind: { pane: pane || 'w2:p1', pid: 4100, start: 100, session: `c-${sid}`, agent: isB ? 'codex' : 'claude' },
@@ -767,6 +767,27 @@ function createMockServerState() {
         return
       }
 
+      if (rest === 'agent-sessions/preview') {
+        const reqId = url.searchParams.get('session') || url.searchParams.get('id') || 'claude-sess-001'
+        const reqKind = url.searchParams.get('kind') || 'claude'
+        return sendJson(res, {
+          id: reqId,
+          kind: reqKind,
+          title: 'Merge Quick-New overlay into NewAgentDialog',
+          dir: CUR_CONVO_DIR,
+          repo: CUR_CONVO_DIR,
+          dir_exists: true,
+          modified: nowMs - 15 * 60_000,
+          turns: 6,
+          first: { role: 'user', text: 'Merge the Quick-New overlay into a single NewAgentDialog with clean layout' },
+          tail: [
+            { role: 'user', text: 'Also check mobile layout and keyboard navigation' },
+            { role: 'assistant', text: 'Updated layout and verified keyboard focus transitions.' },
+          ],
+          found: true,
+        })
+      }
+
       if (rest === 'agent-sessions') {
         return sendJson(res, {
           sessions: [
@@ -774,14 +795,17 @@ function createMockServerState() {
               id: 'claude-sess-001',
               kind: 'claude',
               dir: CUR_CONVO_DIR,
+              repo: CUR_CONVO_DIR,
               modified: nowMs - 15 * 60_000,
               title: 'Merge Quick-New overlay into NewAgentDialog',
               first: 'Merge the Quick-New overlay into a single NewAgentDialog with clean layout',
+              last: 'Also check mobile layout and keyboard navigation',
             },
             {
               id: 'codex-sess-002',
               kind: 'codex',
-              dir: '/home/ihainan/shared/projects/corral-api',
+              dir: '/home/dev/projects/corral-api',
+              repo: '/home/dev/projects/corral-api',
               modified: nowMs - 2 * 3600_000,
               title: 'Verify preflight agent-launch-info contract',
               first: 'Check preflight directory and agent checks on remote host',
@@ -790,17 +814,24 @@ function createMockServerState() {
               id: 'devin-sess-003',
               kind: 'devin',
               dir: LONG_DIR_PATH,
+              repo: LONG_DIR_PATH,
               modified: nowMs - 26 * 3600_000,
               title: 'Audit mobile touch target dimensions',
               first: 'Check all interactive controls are at least 44px on mobile',
             },
           ],
+          projects: [
+            { path: CUR_CONVO_DIR, name: 'corral-work', last_modified: nowMs - 15 * 60_000 },
+          ],
+          checked: 3,
+          more: false,
+          auto_count: 0,
           warnings: [],
         })
       }
 
       if (rest === 'files') {
-        const reqPath = url.searchParams.get('path') || '/home/ihainan'
+        const reqPath = url.searchParams.get('path') || '/home/dev'
         return sendJson(res, {
           path: reqPath,
           entries: [
@@ -820,7 +851,7 @@ function createMockServerState() {
           current_path: CUR_CONVO_DIR,
           worktrees: [
             { path: CUR_CONVO_DIR, branch: 'main', main: true },
-            { path: '/home/ihainan/shared/projects/corral-wt-dialog', branch: 'feat/new-agent-dialog' },
+            { path: '/home/dev/projects/corral-wt-dialog', branch: 'feat/new-agent-dialog' },
           ],
         })
       }
@@ -1124,7 +1155,7 @@ try {
     agentCount = 5,
     preflightMode = 'ok',
     lostSessMode = 'none',
-    host1RecentDirs = [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
+    host1RecentDirs = [CUR_CONVO_DIR, '/home/dev/projects/corral-api', LONG_DIR_PATH],
     host1StaleClaudeUnknown = false,
     plainShellHost3 = false,
     betaReconnecting = false,
@@ -1327,7 +1358,7 @@ try {
   })`)
   assert.ok(preLaunch.sessionText.includes('Work'), `default session must match current conversation sess-a2 (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.dirInputVal, CUR_CONVO_DIR, `real input must keep full absolute path (${JSON.stringify(preLaunch)})`)
-  assert.equal(preLaunch.dirDisplayText, '~/shared/projects/corral-work', `unfocused overlay displays ~/... (${JSON.stringify(preLaunch)})`)
+  assert.equal(preLaunch.dirDisplayText, '~/projects/corral-work', `unfocused overlay displays ~/... (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.dirTitle, CUR_CONVO_DIR, 'dir title must contain full path')
   assert.equal(preLaunch.activeRole, 'radio', `initial focus must be on selected agent radio card (${JSON.stringify(preLaunch)})`)
   assert.equal(preLaunch.activeLabel, 'Codex', `last-used agent on host 1 (Codex) must be focused (${JSON.stringify(preLaunch)})`)
@@ -1422,7 +1453,7 @@ try {
     mobile: false,
     seedStorage: {
       'corral.u.1.newAgentDirsByHost': JSON.stringify({
-        '1': [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', '~/shared/projects/corral-api'],
+        '1': [CUR_CONVO_DIR, '/home/dev/projects/corral-api', '~/projects/corral-api'],
       }),
     },
   })
@@ -1470,14 +1501,14 @@ try {
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Ctrl+Enter in Model listbox must NEVER submit')
 
   // 5d. Item 2: Recent folders <Menu> open -> Ctrl+Enter inside portaled menu NEVER submits!
-  //     AND Item 7: ~/shared/projects/corral-api and /home/ihainan/shared/projects/corral-api stay separate!
+  //     AND Item 7: ~/projects/corral-api and /home/dev/projects/corral-api stay separate!
   await evalJson(`document.querySelector('.new-agent-dir-recent').click()`)
   await waitFor(`Boolean(document.querySelector('[role="menu"] [role="menuitem"]'))`, 'recent dirs menu opened')
   const recentLabels = await evalJson(
     `[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim())`,
   )
   assert.ok(
-    recentLabels.includes('/home/ihainan/shared/projects/corral-api') && recentLabels.includes('~/shared/projects/corral-api'),
+    recentLabels.includes('/home/dev/projects/corral-api') && recentLabels.includes('~/projects/corral-api'),
     `Item 7: ~/x and /home/<user>/x must NOT be merged in recent menu (${JSON.stringify(recentLabels)})`,
   )
   await evalJson(`document.querySelector('[role="menu"] [role="menuitem"]').focus()`)
@@ -1490,19 +1521,19 @@ try {
     await waitFor(`!document.querySelector('[role="menu"]')`, 'Recent dirs menu closed')
   }
 
-  // 5e. Item 3: On Resume tab, Ctrl+Enter on filter buttons / Cancel / rows must NOT submit!
+  // 5e. Item 3: On Resume/History tab, Ctrl+Enter on filter buttons / Cancel / rows must NOT submit!
   await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
-  await waitFor(`document.querySelectorAll('.new-agent-olds [role="option"]').length >= 1`, 'Resume tab loaded')
-  await evalJson(`document.querySelector('.new-agent-olds [role="option"]').click()`)
-  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'Resume option selected')
-  await evalJson(`document.querySelector('.new-agent-chip').focus()`)
-  await waitFor(`document.activeElement?.classList?.contains('new-agent-chip')`, 'Resume filter chip focused')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on Resume filter chip!
-  await evalJson(`document.querySelector('.dialog-actions > button[type="button"]').focus()`)
-  await waitFor(`document.activeElement?.type === 'button'`, 'Resume Cancel focused')
-  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on Resume Cancel!
-  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Item 3: Ctrl+Enter on Resume tab must keep dialog open')
-  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 3: Ctrl+Enter on Resume tab must NEVER submit')
+  await waitFor(`document.querySelectorAll('.hist-list [role="option"]').length >= 1`, 'History tab loaded')
+  await evalJson(`document.querySelector('.hist-list [role="option"]').click()`)
+  await waitFor(`!document.querySelector('.new-agent-dialog button[type="submit"]').disabled`, 'History option selected')
+  await evalJson(`document.querySelector('.hist-dd').focus()`)
+  await waitFor(`document.activeElement?.classList?.contains('hist-dd')`, 'History filter button focused')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on History filter button!
+  await evalJson(`document.querySelector('.hist-foot-acts > button[type="button"]').focus()`)
+  await waitFor(`document.activeElement?.type === 'button'`, 'History Cancel focused')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 2 }) // Ctrl+Enter on History Cancel!
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Item 3: Ctrl+Enter on History tab must keep dialog open')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Item 3: Ctrl+Enter on History tab must NEVER submit')
   // Switch back to New tab
   await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
   await waitFor(`Boolean(document.getElementById('new-agent-dir-input'))`, 'back on New tab')
@@ -1518,14 +1549,14 @@ try {
   await evalJson(`(() => {
     const inp = document.getElementById('new-agent-dir-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, '/home/ihainan/my   spaced   dir');
+    setter.call(inp, '/home/dev/my   spaced   dir');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     inp.blur();
   })()`)
   await waitFor(`document.querySelector('.new-agent-dir-display-text')?.textContent === '~/my   spaced   dir'`, 'unfocused dir shows spaced path')
   const dirWhiteSpace = await evalJson(`getComputedStyle(document.querySelector('.new-agent-dir-display-text')).whiteSpace`)
   assert.equal(dirWhiteSpace, 'pre', 'Item 10: unfocused dir display must use white-space: pre to preserve space runs')
-  // Focus again, set CUR_CONVO_DIR, type '/sub' -> verify '/home/ihainan/shared/projects/corral-work/sub' is sent!
+  // Focus again, set CUR_CONVO_DIR, type '/sub' -> verify '/home/dev/projects/corral-work/sub' is sent!
   await evalJson(`(() => {
     const inp = document.getElementById('new-agent-dir-input');
     inp.focus();
@@ -1849,7 +1880,7 @@ try {
     mobile: false,
     seedStorage: {
       'corral.u.1.newAgentDirsByHost': JSON.stringify({
-        '1': [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
+        '1': [CUR_CONVO_DIR, '/home/dev/projects/corral-api', LONG_DIR_PATH],
       }),
     },
   })
@@ -1908,7 +1939,7 @@ try {
     target.click();
   })()`)
   await waitFor(
-    `document.getElementById('new-agent-dir-input')?.value === '/home/ihainan/shared/projects/corral-api'`,
+    `document.getElementById('new-agent-dir-input')?.value === '/home/dev/projects/corral-api'`,
     'recent dir menu updated folder value',
   )
 
@@ -1959,7 +1990,7 @@ try {
     agentCount: 5,
     preflightMode: 'ok',
     lostSessMode: 'none',
-    host1RecentDirs: [CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api', LONG_DIR_PATH],
+    host1RecentDirs: [CUR_CONVO_DIR, '/home/dev/projects/corral-api', LONG_DIR_PATH],
     host1StaleClaudeUnknown: false,
     plainShellHost3: false,
     extraSessionOnHost1: false,
@@ -2808,7 +2839,7 @@ try {
             height: vp.height,
             mobile: vp.mobile,
             agentCount,
-            host1RecentDirs: [LONG_DIR_PATH, CUR_CONVO_DIR, '/home/ihainan/shared/projects/corral-api'],
+            host1RecentDirs: [LONG_DIR_PATH, CUR_CONVO_DIR, '/home/dev/projects/corral-api'],
           })
           await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
           await waitForDialogOpen(`geometry ${vp.width} ${lang} ${theme} ${agentCount}`)
@@ -2877,11 +2908,14 @@ try {
     await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
     await waitForDialogOpen('5-agent model & effort audit')
 
-    // Resume tab has NO pi chip
+    // History tab Agent dropdown has 5 agents and NO pi
     await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[1].click()`)
-    await waitFor(`document.querySelectorAll('.new-agent-chips .new-agent-chip').length >= 1`, 'resume chips')
-    const resumeChips = await evalJson(`[...document.querySelectorAll('.new-agent-chips .new-agent-chip')].map((el) => el.textContent.trim().toLowerCase())`)
-    assert.ok(!resumeChips.includes('pi'), `pi must not appear in resume filter chips: ${JSON.stringify(resumeChips)}`)
+    await waitFor(`document.querySelectorAll('.hist-dd').length >= 1`, 'history filter dropdowns')
+    await evalJson(`document.querySelectorAll('.hist-dd')[0].click()`)
+    await waitFor(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 6`, 'history agent options')
+    const resumeAgents = await evalJson(`[...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent.trim().toLowerCase())`)
+    assert.ok(!resumeAgents.some((x) => x === 'pi'), `pi must not appear in history agent dropdown: ${JSON.stringify(resumeAgents)}`)
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
     await evalJson(`document.querySelectorAll('.new-agent .seg [role="tab"]')[0].click()`)
     await waitFor(`Boolean(document.getElementById('new-agent-model-select'))`, 'back on new tab')
 

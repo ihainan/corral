@@ -125,8 +125,8 @@ func TestForkFindCodexHomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	real, _ := filepath.EvalSymlinks(log)
-	if got := strings.TrimRight(string(out), "\n"); got != real {
-		t.Fatalf("%q, want %q", got, real)
+	if got := pickForkSourcePath(out); got != real {
+		t.Fatalf("%q (raw=%q), want %q", got, string(out), real)
 	}
 }
 

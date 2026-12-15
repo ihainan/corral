@@ -29,6 +29,7 @@ if (directTs.length > 0) {
 
 let passed = 0
 let skipped = 0
+const failed = []
 
 for (const name of files) {
   const need = MIN_NODE[name]
@@ -41,13 +42,20 @@ for (const name of files) {
   const res = spawnSync(process.execPath, [full], { stdio: 'inherit' })
   if (res.error) {
     console.error(`失败: ${name}: ${res.error.message}`)
-    process.exit(1)
+    failed.push(name)
+    continue
   }
   if (res.status !== 0) {
     console.error(`失败: ${name}（退出码 ${res.status ?? res.signal}）`)
-    process.exit(res.status ?? 1)
+    failed.push(name)
+    continue
   }
   passed++
 }
 
-console.log(`web tests: ${passed} passed, ${skipped} skipped`)
+console.log(`web tests: ${passed} passed, ${skipped} skipped, ${failed.length} failed`)
+// (All are run, so that one push shows every failure.)
+if (failed.length > 0) {
+  console.error(`失败的测试：${failed.join('、')}`)
+  process.exit(1)
+}

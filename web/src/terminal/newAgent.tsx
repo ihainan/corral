@@ -15,21 +15,26 @@ import { hostMuxAvailability, resolveHostNewMuxOptions } from './openPickerLogic
 import { isDuplicateMuxName, newSessionNameErrorKey, tmuxNormalizedPreview } from './sessionRenamePolicy'
 import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
 import { WorktreePickerDialog } from './WorktreePickerDialog'
-import { fetchHostWorktrees, recordCreatedWorktree } from './worktreeCache'
-import { computeScopeDirs, type RunningAgentRef } from './worktreeLogic'
+import { recordCreatedWorktree } from './worktreeCache'
+import { type RunningAgentRef } from './worktreeLogic'
 import {
   AGENT_INSTALL_GUIDES,
   agentModelFlightKey,
   AgentModelFlightTracker,
   agentSupportsStartupModel,
+  canForkHistoryKind,
   classifyNewAgentSessions,
   collectRunningAgentSessions,
   collectRunningOpenCodeDirs,
   computeHostDefaultDir,
   computeHostDirs,
+  computeHistoryTimeBounds,
+  decideHistoryEnterAction,
   dedupeHostDirs,
   formatDisplayDir,
+  formatHistoryProjectParts,
   formatShortDir,
+  historyRowKey,
   isAgentModelCacheStale,
   isBadFolderFormatError,
   isReadyHerdrMeta,
@@ -37,6 +42,7 @@ import {
   isValidAgentDir,
   isValidStartupEffort,
   isValidStartupModel,
+  localDayKey,
   matchRunningAgentSession,
   mergePreflightAgents,
   modelRefreshErrorKey,
@@ -47,16 +53,23 @@ import {
   readLastKindForHost,
   reconcileUncertainNewAgent,
   resolveEffortState,
+  resolveHistorySelection,
   resolveHostAgentKinds,
   resolveNewAgentDraft,
   resolveNewAgentLaunchParams,
   shouldAutoFetchAgentModels,
   shouldPreserveNewAgentKey,
+  splitHighlightSegments,
   STARTABLE_AGENT_KINDS,
   writeLastKindForHost,
   writeRecentDirForHost,
   type AgentLaunchInfoResponse,
   type AgentModelChoice,
+  type HistoryBodyHit,
+  type HistoryPreviewData,
+  type HistoryProjectOption,
+  type HistorySessionItem,
+  type HistoryTimePreset,
   type NewAgentCheckResult,
   type NewAgentStartMeta,
   type StartableAgentKind,
@@ -110,7 +123,27 @@ export interface NewSubagentParent {
 type Kind = StartableAgentKind
 type Placement = 'split' | 'workspace'
 type TabMode = 'new' | 'resume'
-type OldSession = { id: string; kind: Kind; dir: string; modified: number; title?: string; first?: string }
+type OldSession = HistorySessionItem
+type HistoryListResponse = {
+  sessions?: HistorySessionItem[]
+  next?: string
+  more?: boolean
+  checked?: number
+  oldest?: number
+  auto_count?: number
+  projects?: HistoryProjectOption[]
+  warnings?: { kind: string; code: string }[]
+}
+type HistoryBodyResponse = {
+  hits?: HistoryBodyHit[]
+  next?: string
+  more?: boolean
+  checked?: number
+  oldest?: number
+  bytes_read?: number
+  skipped_long?: boolean
+  warnings?: { kind: string; code: string }[]
+}
 type CachedModelChoice = AgentModelChoice
 type ModelListSource = 'detected' | 'fallback' | 'none'
 type AgentModelsResponse = {
@@ -160,31 +193,131 @@ const lastPlacement = (): Placement => (local.get(SUB_PLACEMENT) === 'workspace'
 
 const herdrOf = (s: SessionInfo) => (isReadyHerdrMeta(s) && s.meta?.t === 'herdr' ? s.meta : null)
 
-function shortDir(p: string): string {
-  const s = p.replace(/^\/(?:home|Users)\/[^/]+/, '~').replace(/\/+$/, '') || '/'
-  if (s.length <= 38) return s
-  const parts = s.split('/').filter(Boolean)
-  return parts.length >= 2 ? '…/' + parts.slice(-2).join('/') : s
+function centerHitSnippet(text: string, query: string): string {
+  const segs = splitHighlightSegments(text, query)
+  const hitIdx = segs.findIndex((s) => s.hit)
+  if (hitIdx < 0) return text
+  let beforeLen = 0
+  for (let i = 0; i < hitIdx; i++) beforeLen += segs[i].text.length
+  const maxLead = 10
+  if (beforeLen <= maxLead) return text
+  return '…' + text.slice(beforeLen - maxLead).replace(/^\s+/, '')
 }
 
-function relativeTime(ms: number): string {
+function historyLocale(): string {
+  if (typeof document !== 'undefined') {
+    const lang = (document.documentElement.lang || '').toLowerCase()
+    if (lang.startsWith('en')) return 'en-US'
+    if (lang.startsWith('zh')) return 'zh-CN'
+  }
+  return 'zh-CN'
+}
+
+function formatHistoryHHMM(ms: number): string {
   if (!ms) return ''
-  const diff = Math.max(0, Date.now() - ms)
-  const mins = Math.floor(diff / 60000)
-  if (mins < 1) return t('newAgent.justNow')
-  if (mins < 60) return t('newAgent.minsAgo', { n: mins })
-  const hrs = Math.floor(mins / 60)
-  if (hrs < 24) return t('newAgent.hoursAgo', { n: hrs })
-  const days = Math.floor(hrs / 24)
-  if (days < 7) return t('newAgent.daysAgo', { n: days })
-  return formatShortDate(ms)
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-function matchSessionTokens(s: OldSession, q: string): boolean {
-  const toks = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  if (!toks.length) return true
-  const hay = `${s.kind} ${s.dir} ${s.title ?? ''} ${s.first ?? ''} ${s.id}`.toLowerCase()
-  return toks.every((tok) => hay.includes(tok))
+function formatHistoryExactTime(ms: number): string {
+  if (!ms) return ''
+  try {
+    const d = new Date(ms)
+    const loc = historyLocale()
+    const now = new Date()
+    const todayKey = localDayKey(now.getTime())
+    const yestKey = localDayKey(now.getTime() - 86400 * 1000)
+    const dk = localDayKey(ms)
+    const hhmm = formatHistoryHHMM(ms)
+    if (dk === todayKey) return `${t('newAgent.history.today')} ${hhmm}`
+    if (dk === yestKey) return `${t('newAgent.history.yesterday')} ${hhmm}`
+    const opts: Intl.DateTimeFormatOptions =
+      d.getFullYear() === now.getFullYear()
+        ? { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }
+        : { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }
+    return new Intl.DateTimeFormat(loc, opts).format(d)
+  } catch {
+    return formatShortDate(ms)
+  }
+}
+
+function formatHistoryFullTooltipTime(ms: number): string {
+  if (!ms) return ''
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const mo = String(d.getMonth() + 1).padStart(2, '0')
+  const da = String(d.getDate()).padStart(2, '0')
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const ss = String(d.getSeconds()).padStart(2, '0')
+  return `${y}-${mo}-${da} ${hh}:${mm}:${ss}`
+}
+
+function formatHistoryDayLabel(dayKey: string, ms: number): string {
+  const nowMs = Date.now()
+  if (dayKey === localDayKey(nowMs)) return t('newAgent.history.today')
+  if (dayKey === localDayKey(nowMs - 86400 * 1000)) return t('newAgent.history.yesterday')
+  if (!ms) return dayKey
+  try {
+    const d = new Date(ms)
+    const now = new Date(nowMs)
+    const loc = historyLocale()
+    if (loc.startsWith('zh')) {
+      const wd = new Intl.DateTimeFormat('zh-CN', { weekday: 'long' }).format(d)
+      const yr = d.getFullYear() === now.getFullYear() ? '' : `${d.getFullYear()} 年 `
+      return `${yr}${d.getMonth() + 1} 月 ${d.getDate()} 日 ${wd}`
+    }
+    const opts: Intl.DateTimeFormatOptions =
+      d.getFullYear() === now.getFullYear()
+        ? { weekday: 'short', month: 'short', day: 'numeric' }
+        : { year: 'numeric', month: 'short', day: 'numeric' }
+    return new Intl.DateTimeFormat(loc, opts).format(d)
+  } catch {
+    return formatShortDate(ms)
+  }
+}
+
+function formatHistoryRowTime(ms: number, searchMode: boolean): string {
+  if (!ms) return ''
+  if (!searchMode) return formatHistoryHHMM(ms)
+  const nowMs = Date.now()
+  const dk = localDayKey(ms)
+  if (dk === localDayKey(nowMs)) return formatHistoryHHMM(ms)
+  if (dk === localDayKey(nowMs - 86400 * 1000)) return `${t('newAgent.history.yesterday')} ${formatHistoryHHMM(ms)}`
+  try {
+    const d = new Date(ms)
+    const now = new Date(nowMs)
+    const loc = historyLocale()
+    if (loc.startsWith('zh')) {
+      const yr = d.getFullYear() === now.getFullYear() ? '' : `${d.getFullYear()} 年 `
+      return `${yr}${d.getMonth() + 1} 月 ${d.getDate()} 日`
+    }
+    return new Intl.DateTimeFormat(loc, d.getFullYear() === now.getFullYear() ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' }).format(d)
+  } catch {
+    return formatShortDate(ms)
+  }
+}
+
+function formatHistorySinceDate(ms: number): string {
+  if (!ms) return ''
+  try {
+    const d = new Date(ms)
+    const now = new Date()
+    const loc = historyLocale()
+    if (loc.startsWith('zh')) {
+      const yr = d.getFullYear() === now.getFullYear() ? '' : `${d.getFullYear()} 年 `
+      return `${yr}${d.getMonth() + 1} 月 ${d.getDate()} 日`
+    }
+    return new Intl.DateTimeFormat(loc, d.getFullYear() === now.getFullYear() ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' }).format(d)
+  } catch {
+    return formatShortDate(ms)
+  }
+}
+
+function renderHighlighted(text: string, query: string) {
+  const segs = splitHighlightSegments(text, query)
+  if (segs.length <= 1 && !segs[0]?.hit) return text
+  return segs.map((seg, i) => (seg.hit ? <mark key={i} className="hist-mark">{seg.text}</mark> : <span key={i}>{seg.text}</span>))
 }
 
 export function NewAgentDialog({
@@ -654,11 +787,13 @@ export function NewAgentDialog({
       const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
       setDir(nextDefault)
-      setScopeDirCount(1)
       setFork(false)
       setWorktree(false)
       setWorktreeBranch('')
-      setPicked(null)
+      setPickedKey(null)
+      setPickedHitLoc('')
+      setProjectFilter('')
+      setProjects([])
       setPool(null)
       setPoolError(null)
       setPoolWarnings([])
@@ -1014,21 +1149,106 @@ export function NewAgentDialog({
   const [first, setFirst] = useState('')
   const [moreOpen, setMoreOpen] = useState(false)
 
-  // Search & resume closed conversations state (all folders & all agent kinds).
+  // Historical conversations browser state (paginated, filterable, full-text body search, preview).
   const [searchQ, setSearchQ] = useState('')
-  const [kindFilter, setKindFilter] = useState<'all' | Kind>('all')
-  const [scope, setScope] = useState<'all' | 'folder'>('all')
-  const [scopeDirCount, setScopeDirCount] = useState(1)
-  const [closedOnly, setClosedOnly] = useState(true)
+  const [kindFilters, setKindFilters] = useState<Kind[]>([])
+  const [projectFilter, setProjectFilter] = useState('')
+  const [timePreset, setTimePreset] = useState<HistoryTimePreset>('all')
+  const [customFrom, setCustomFrom] = useState('')
+  const [customTo, setCustomTo] = useState('')
   const [pool, setPool] = useState<OldSession[] | null>(null)
+  const [poolSyncedSig, setPoolSyncedSig] = useState('')
+  const [poolSyncedSid, setPoolSyncedSid] = useState('')
+  const [listNext, setListNext] = useState('')
+  const [listMore, setListMore] = useState(false)
+  const [listChecked, setListChecked] = useState(0)
+  const [listOldest, setListOldest] = useState(0)
+  const [autoCount, setAutoCount] = useState(0)
+  const [projects, setProjects] = useState<HistoryProjectOption[]>([])
   const [poolWarnings, setPoolWarnings] = useState<{ kind: string; code: string }[]>([])
+  const [bodyWarnings, setBodyWarnings] = useState<{ kind: string; code: string }[]>([])
   const [poolError, setPoolError] = useState<{ kind: 'no_python3' | 'failed'; text: string } | null>(null)
   const [poolRetryTick, setPoolRetryTick] = useState(0)
+  const lastRetryTickRef = useRef(0)
   const [poolBusy, setPoolBusy] = useState(false)
-  const [picked, setPicked] = useState<OldSession | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+
+  // Automated script conversations (auto=1, lazy-loaded when expanded).
+  const [autoExpanded, setAutoExpanded] = useState(false)
+  const [autoItems, setAutoItems] = useState<OldSession[]>([])
+  const [autoNext, setAutoNext] = useState('')
+  const [autoMore, setAutoMore] = useState(false)
+  const [autoBusy, setAutoBusy] = useState(false)
+
+  // Explicit full-text body search (only runs on button click or Enter in search input).
+  const [bodySearchSig, setBodySearchSig] = useState('')
+  const [bodyStatus, setBodyStatus] = useState<'idle' | 'running' | 'done' | 'stopped' | 'error'>('idle')
+  const [bodySkippedLong, setBodySkippedLong] = useState(false)
+  const [bodyHits, setBodyHits] = useState<HistoryBodyHit[]>([])
+  const [bodyNext, setBodyNext] = useState('')
+  const [bodyMore, setBodyMore] = useState(false)
+  const [bodyChecked, setBodyChecked] = useState(0)
+  const [bodyOldest, setBodyOldest] = useState(0)
+  const [bodyBusy, setBodyBusy] = useState(false)
+  const [bodyError, setBodyError] = useState('')
+
+  // Selection (by stable `kind:id` key), inline maybe-running confirm, & conversation preview.
+  const [pickedKey, setPickedKey] = useState<string | null>(null)
+  const [pickedHitLoc, setPickedHitLoc] = useState('')
+  const [maybeConfirmKey, setMaybeConfirmKey] = useState<string | null>(null)
+  const [preview, setPreview] = useState<HistoryPreviewData | null>(null)
+  const [previewBusy, setPreviewBusy] = useState(false)
+  const [previewErr, setPreviewErr] = useState(false)
+  const [dirCopied, setDirCopied] = useState(false)
   const [fork, setFork] = useState(false)
-  const asked = useRef(0)
+  const [historyView, setHistoryView] = useState<'list' | 'preview'>('list')
+  const [isNarrow, setIsNarrow] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 900px)').matches
+      : false,
+  )
+  const [isPhone, setIsPhone] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 520px)').matches
+      : false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mqNarrow = window.matchMedia('(max-width: 900px)')
+    const mqPhone = window.matchMedia('(max-width: 520px)')
+    const onChange = () => {
+      setIsNarrow(mqNarrow.matches)
+      setIsPhone(mqPhone.matches)
+      if (!mqNarrow.matches) setHistoryView('list')
+    }
+    onChange()
+    mqNarrow.addEventListener('change', onChange)
+    mqPhone.addEventListener('change', onChange)
+    return () => {
+      mqNarrow.removeEventListener('change', onChange)
+      mqPhone.removeEventListener('change', onChange)
+    }
+  }, [])
+
+  // Unified epoch counter for switching host/session/filters/tab, plus independent
+  // request sequence counters so retrying the list never discards an in-flight body search.
+  const historyGenRef = useRef(0)
+  const listReqSeqRef = useRef(0)
+  const bodyReqSeqRef = useRef(0)
+  const previewGenRef = useRef(0)
+  const listAbortRef = useRef<AbortController | null>(null)
+  const moreAbortRef = useRef<AbortController | null>(null)
+  const autoAbortRef = useRef<AbortController | null>(null)
+  const bodyAbortRef = useRef<AbortController | null>(null)
+  const bodyActiveSessRef = useRef('')
+  const previewAbortRef = useRef<AbortController | null>(null)
+  const previewCacheRef = useRef<Map<string, HistoryPreviewData>>(new Map())
+  const flushListTimerRef = useRef<(() => void) | null>(null)
   const searchInput = useRef<HTMLInputElement>(null)
+  const listScrollRef = useRef<HTMLDivElement>(null)
+  const savedListScrollTopRef = useRef(0)
+  const rowRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const forkMsgRef = useRef<HTMLTextAreaElement>(null)
   const kindRefs = useRef<(HTMLButtonElement | null)[]>([])
 
   const toast = useToast()
@@ -1055,23 +1275,15 @@ export function NewAgentDialog({
     return keyFor.key
   }
 
-  // All currently running agent session IDs across all open herdr and tmux sessions
-  // on the target host (so "closed only" accurately hides sessions already open
-  // anywhere, and selecting a running session jumps straight to its pane).
   const running = useMemo(
     () => collectRunningAgentSessions(sessions, sess?.host_id),
     [sessions, sess?.host_id],
   )
-  // Running OpenCode panes whose active conversation ID is empty/all-zeros
-  // (typical for tmux panes), indexed by normalized working directory so
-  // same-folder OpenCode history is flagged as possibly running.
   const runningOpenCodeDirs = useMemo(
     () => collectRunningOpenCodeDirs(sessions, sess?.host_id),
     [sessions, sess?.host_id],
   )
 
-  // Running agents on the selected host from already-loaded session summaries
-  // (no extra host calls), used to annotate active worktrees in the picker.
   const hostRunningAgents = useMemo<RunningAgentRef[]>(() => {
     if (!sess) return []
     const out: RunningAgentRef[] = []
@@ -1091,62 +1303,358 @@ export function NewAgentDialog({
     return out
   }, [sessions, sess])
 
-  // Load / search closed sessions whenever the Resume tab is open or filters change.
+  const timeBounds = useMemo(
+    () => computeHistoryTimeBounds(timePreset, customFrom, customTo),
+    [timePreset, customFrom, customTo],
+  )
+  const historyFilterSig = useMemo(
+    () =>
+      JSON.stringify([
+        sessId,
+        searchQ.trim(),
+        [...kindFilters].sort(),
+        projectFilter,
+        timePreset,
+        timePreset === 'custom' ? customFrom : '',
+        timePreset === 'custom' ? customTo : '',
+      ]),
+    [sessId, searchQ, kindFilters, projectFilter, timePreset, customFrom, customTo],
+  )
+
+  const buildHistoryParams = (opts?: { cursor?: string; auto?: boolean }) => {
+    const params = new URLSearchParams()
+    const q = searchQ.trim()
+    if (q) params.set('q', q)
+    for (const k of kindFilters) params.append('kind', k)
+    if (projectFilter) params.set('project', projectFilter)
+    if (timeBounds.since > 0) params.set('since', String(timeBounds.since))
+    if (timeBounds.until > 0) params.set('until', String(timeBounds.until))
+    if (opts?.auto) params.set('auto', '1')
+    if (opts?.cursor) params.set('cursor', opts.cursor)
+    return params
+  }
+
+  const cancelBodySearch = (notifyHost = true, markStopped = false) => {
+    if (bodyAbortRef.current) {
+      bodyAbortRef.current.abort()
+      bodyAbortRef.current = null
+    }
+    const activeSid = bodyActiveSessRef.current
+    bodyActiveSessRef.current = ''
+    if (mountedRef.current) {
+      setBodyBusy(false)
+      if (markStopped) {
+        setBodyStatus('stopped')
+      }
+    }
+    if (notifyHost && activeSid) {
+      void api('POST', `/api/sessions/${activeSid}/agent-sessions/search/cancel`).catch(() => {})
+    }
+  }
+
+  // Single unified epoch invalidator for switching host/session/filters/tab or unmounting:
+  // aborts ALL in-flight history requests (list, load-more, auto, body, preview) at once
+  // and clears transient busy flags so stale responses can never land or wedge pagination.
+  const invalidateHistoryEpoch = (notifyHost = true) => {
+    historyGenRef.current++
+    listReqSeqRef.current++
+    bodyReqSeqRef.current++
+    previewGenRef.current++
+    listAbortRef.current?.abort()
+    listAbortRef.current = null
+    moreAbortRef.current?.abort()
+    moreAbortRef.current = null
+    autoAbortRef.current?.abort()
+    autoAbortRef.current = null
+    previewAbortRef.current?.abort()
+    previewAbortRef.current = null
+    cancelBodySearch(notifyHost, false)
+    if (mountedRef.current) {
+      setPoolBusy(false)
+      setLoadingMore(false)
+      setAutoBusy(false)
+      setPreviewBusy(false)
+    }
+  }
+
+  // Stop any in-flight host requests when filters or session change.
+  useEffect(() => {
+    invalidateHistoryEpoch(true)
+    setListNext('')
+    setListMore(false)
+    setListChecked(0)
+    setListOldest(0)
+    setBodyHits([])
+    setBodyNext('')
+    setBodyMore(false)
+    setBodyChecked(0)
+    setBodyOldest(0)
+    setBodyError('')
+    setBodyWarnings([])
+    setBodySkippedLong(false)
+    setBodyStatus('idle')
+    setBodySearchSig('')
+    setAutoExpanded(false)
+    setAutoItems([])
+    setAutoNext('')
+    setAutoMore(false)
+    setMaybeConfirmKey(null)
+  }, [historyFilterSig])
+
+  useEffect(() => {
+    if (tab !== 'resume') {
+      invalidateHistoryEpoch(true)
+      setMaybeConfirmKey(null)
+    }
+  }, [tab])
+
+  useEffect(() => {
+    return () => {
+      invalidateHistoryEpoch(true)
+    }
+  }, [])
+
+  // Load paginated historical sessions whenever the History tab is open or filters change.
+  // Never clears previous `pool` while loading so typing never flashes "no match".
+  // Uses its own listReqSeqRef so retrying a failed list never cancels or discards an in-flight body search.
   useEffect(() => {
     if (tab !== 'resume' || !sessId) return
-    const n = ++asked.current
-    const delay = searchQ.trim() ? 240 : 0
-    const timer = window.setTimeout(async () => {
-      setPoolBusy(true)
+    const gen = historyGenRef.current
+    const listSeq = ++listReqSeqRef.current
+    const reqSid = sessId
+    const reqSig = historyFilterSig
+    moreAbortRef.current?.abort()
+    moreAbortRef.current = null
+    setLoadingMore(false)
+    // Busy from here, not from the delayed request: "load earlier" pressed in between
+    // would fetch a page that the new list then overwrites.
+    setPoolBusy(true)
+    let started = false
+    const runFetch = async () => {
+      if (started || gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
+      started = true
+      listAbortRef.current?.abort()
+      const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+      listAbortRef.current = ctl
       setPoolError(null)
       setError('')
       try {
-        const params = new URLSearchParams()
-        if (searchQ.trim()) params.set('q', searchQ.trim())
-        if (kindFilter !== 'all') params.set('kind', kindFilter)
-        if (scope === 'folder' && dir.trim()) {
-          if (!isValidAgentDir(dir.trim())) {
-            setScopeDirCount(1)
-            setPoolError({ kind: 'failed', text: t('worktree.err.badFolder') })
-            return
-          }
-          const wtRes = await fetchHostWorktrees(sessId, sessHostId, dir.trim()).catch(() => null)
-          if (n !== asked.current) return
-          const scopeDirs = computeScopeDirs(dir.trim(), wtRes)
-          setScopeDirCount(scopeDirs.length)
-          for (const d of scopeDirs) {
-            params.append('dir', d)
-          }
-        } else {
-          setScopeDirCount(1)
-        }
-        const qs = params.toString()
-        const r = await api<{ sessions: OldSession[]; warnings?: { kind: string; code: string }[] }>(
+        const qs = buildHistoryParams().toString()
+        const r = await api<HistoryListResponse>(
           'GET',
-          `/api/sessions/${sessId}/agent-sessions${qs ? '?' + qs : ''}`,
+          `/api/sessions/${reqSid}/agent-sessions${qs ? '?' + qs : ''}`,
+          undefined,
+          ctl ? { signal: ctl.signal } : {},
         )
-        if (n === asked.current) {
-          setPool(r.sessions ?? [])
-          setPoolWarnings(Array.isArray(r.warnings) ? r.warnings : [])
+        if (gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
+        setPool(r.sessions ?? [])
+        setPoolSyncedSid(reqSid)
+        setPoolSyncedSig(reqSig)
+        setListNext(r.next ?? '')
+        setListMore(!!r.more)
+        setListChecked(r.checked ?? 0)
+        setListOldest(r.oldest ?? 0)
+        setAutoCount(r.auto_count ?? 0)
+        if (Array.isArray(r.projects) && r.projects.length > 0) {
+          setProjects((prev) => {
+            const byPath = new Map<string, HistoryProjectOption>()
+            for (const p of prev) byPath.set(p.path, p)
+            for (const p of r.projects ?? []) {
+              const cur = byPath.get(p.path)
+              if (!cur || p.last_modified > cur.last_modified) byPath.set(p.path, p)
+            }
+            return [...byPath.values()].sort((a, b) => b.last_modified - a.last_modified || a.path.localeCompare(b.path))
+          })
         }
+        setPoolWarnings(Array.isArray(r.warnings) ? r.warnings : [])
       } catch (e) {
-        if (n === asked.current) {
-          if (e instanceof ApiError && e.code === 'no_python3') {
-            setPoolError({ kind: 'no_python3', text: t('newAgent.searchNoPython3') })
-          } else if (e instanceof ApiError && e.code === 'bad_folder') {
-            setPoolError({ kind: 'failed', text: t('worktree.err.badFolder') })
-          } else if (e instanceof ApiError && e.code === 'parse_failed') {
-            setPoolError({ kind: 'failed', text: t('newAgent.searchParseFailed') })
-          } else {
-            setPoolError({ kind: 'failed', text: t('newAgent.searchFailed', { why: errorText(e) }) })
-          }
+        if (gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
+        if (e instanceof ApiError && e.code === 'aborted') return
+        if (poolSyncedSig !== reqSig || poolSyncedSid !== reqSid) {
+          setPool([])
+          setListNext('')
+          setListMore(false)
+          setListChecked(0)
+          setListOldest(0)
+          setAutoCount(0)
+        }
+        if (e instanceof ApiError && e.code === 'no_python3') {
+          setPoolError({ kind: 'no_python3', text: t('newAgent.searchNoPython3') })
+        } else if (e instanceof ApiError && e.code === 'bad_folder') {
+          setPoolError({ kind: 'failed', text: t('worktree.err.badFolder') })
+        } else if (e instanceof ApiError && e.code === 'parse_failed') {
+          setPoolError({ kind: 'failed', text: t('newAgent.searchParseFailed') })
+        } else {
+          setPoolError({ kind: 'failed', text: t('newAgent.searchFailed', { why: errorText(e) }) })
         }
       } finally {
-        if (n === asked.current) setPoolBusy(false)
+        if (gen === historyGenRef.current && listSeq === listReqSeqRef.current) {
+          listAbortRef.current = null
+          setPoolBusy(false)
+        }
       }
+    }
+    const isManualRetry = poolRetryTick !== lastRetryTickRef.current
+    lastRetryTickRef.current = poolRetryTick
+    const delay = searchQ.trim() && !isManualRetry ? 220 : 0
+    const timer = window.setTimeout(() => {
+      flushListTimerRef.current = null
+      void runFetch()
     }, delay)
-    return () => window.clearTimeout(timer)
-  }, [tab, sessId, sessHostId, searchQ, kindFilter, scope, dir, poolRetryTick])
+    flushListTimerRef.current = () => {
+      window.clearTimeout(timer)
+      flushListTimerRef.current = null
+      void runFetch()
+    }
+    return () => {
+      window.clearTimeout(timer)
+      flushListTimerRef.current = null
+    }
+  }, [tab, sessId, historyFilterSig, poolRetryTick])
+
+  const loadMoreList = async () => {
+    if (tab !== 'resume' || !sessId || !historyListSynced || !listMore || !listNext || loadingMore || poolBusy) return
+    const gen = historyGenRef.current
+    const listSeq = listReqSeqRef.current
+    const reqSid = sessId
+    moreAbortRef.current?.abort()
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    moreAbortRef.current = ctl
+    setLoadingMore(true)
+    try {
+      const qs = buildHistoryParams({ cursor: listNext }).toString()
+      const r = await api<HistoryListResponse>(
+        'GET',
+        `/api/sessions/${reqSid}/agent-sessions?${qs}`,
+        undefined,
+        ctl ? { signal: ctl.signal } : {},
+      )
+      if (gen !== historyGenRef.current || listSeq !== listReqSeqRef.current) return
+      setPool((prev) => {
+        const base = prev ?? []
+        const seen = new Set(base.map(historyRowKey))
+        const added = (r.sessions ?? []).filter((item) => !seen.has(historyRowKey(item)))
+        return [...base, ...added]
+      })
+      setListNext(r.next ?? '')
+      setListMore(!!r.more)
+      if (typeof r.checked === 'number') setListChecked(r.checked)
+      if (typeof r.oldest === 'number' && r.oldest > 0) setListOldest(r.oldest)
+      if (typeof r.auto_count === 'number') setAutoCount(r.auto_count)
+      setPoolWarnings(Array.isArray(r.warnings) ? r.warnings : [])
+    } catch (e) {
+      if (gen === historyGenRef.current && listSeq === listReqSeqRef.current && !(e instanceof ApiError && e.code === 'aborted')) {
+        setPoolError({ kind: 'failed', text: t('newAgent.searchFailed', { why: errorText(e) }) })
+      }
+    } finally {
+      if (gen === historyGenRef.current && listSeq === listReqSeqRef.current) {
+        moreAbortRef.current = null
+        setLoadingMore(false)
+      }
+    }
+  }
+
+  const loadAutoPage = async (append: boolean) => {
+    if (tab !== 'resume' || !sessId || autoBusy) return
+    if (append && (!autoMore || !autoNext)) return
+    const gen = historyGenRef.current
+    const reqSid = sessId
+    autoAbortRef.current?.abort()
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    autoAbortRef.current = ctl
+    setAutoBusy(true)
+    try {
+      const qs = buildHistoryParams({ auto: true, cursor: append ? autoNext : undefined }).toString()
+      const r = await api<HistoryListResponse>(
+        'GET',
+        `/api/sessions/${reqSid}/agent-sessions?${qs}`,
+        undefined,
+        ctl ? { signal: ctl.signal } : {},
+      )
+      if (gen !== historyGenRef.current) return
+      setAutoItems((prev) => {
+        if (!append) return r.sessions ?? []
+        const seen = new Set(prev.map(historyRowKey))
+        const added = (r.sessions ?? []).filter((item) => !seen.has(historyRowKey(item)))
+        return [...prev, ...added]
+      })
+      setAutoNext(r.next ?? '')
+      setAutoMore(!!r.more)
+    } catch {
+      /* non-fatal */
+    } finally {
+      if (gen === historyGenRef.current) {
+        autoAbortRef.current = null
+        setAutoBusy(false)
+      }
+    }
+  }
+
+  const runBodySearch = async (append: boolean) => {
+    const q = searchQ.trim()
+    if (tab !== 'resume' || !sessId || !q) return
+    if (append && (!bodyMore || !bodyNext || bodyBusy)) return
+    const gen = historyGenRef.current
+    const bodySeq = ++bodyReqSeqRef.current
+    const reqSid = sessId
+    const reqSig = historyFilterSig
+    if (!append) {
+      cancelBodySearch(true, false)
+      setBodyHits([])
+      setBodyNext('')
+      setBodyMore(false)
+      setBodyChecked(0)
+      setBodyOldest(0)
+      setBodyError('')
+      setBodyWarnings([])
+      setBodySkippedLong(false)
+    }
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    bodyAbortRef.current = ctl
+    bodyActiveSessRef.current = reqSid
+    setBodyBusy(true)
+    setBodyStatus('running')
+    setBodyError('')
+    try {
+      const qs = buildHistoryParams({ cursor: append ? bodyNext : undefined }).toString()
+      const r = await api<HistoryBodyResponse>(
+        'GET',
+        `/api/sessions/${reqSid}/agent-sessions/search?${qs}`,
+        undefined,
+        ctl ? { signal: ctl.signal } : {},
+      )
+      if (gen !== historyGenRef.current || bodySeq !== bodyReqSeqRef.current || bodyAbortRef.current !== ctl) return
+      setBodyHits((prev) => {
+        const base = append ? prev : []
+        const seen = new Set(base.map(historyRowKey))
+        const added = (r.hits ?? []).filter((h) => !seen.has(historyRowKey(h)))
+        return [...base, ...added]
+      })
+      setBodyNext(r.next ?? '')
+      setBodyMore(!!r.more)
+      setBodyChecked(r.checked ?? 0)
+      setBodyOldest(r.oldest ?? 0)
+      if (r.skipped_long) setBodySkippedLong(true)
+      setBodySearchSig(reqSig)
+      setBodyStatus('done')
+      setBodyWarnings(Array.isArray(r.warnings) ? r.warnings : [])
+    } catch (e) {
+      if (gen !== historyGenRef.current || bodySeq !== bodyReqSeqRef.current || bodyAbortRef.current !== ctl) return
+      if (e instanceof ApiError && e.code === 'aborted') return
+      setBodyStatus('error')
+      if (e instanceof ApiError && e.code === 'busy') {
+        setBodyError(t('newAgent.history.bodySearchBusy'))
+      } else {
+        setBodyError(t('newAgent.history.bodySearchFailed', { why: errorText(e) }))
+      }
+    } finally {
+      if (gen === historyGenRef.current && bodySeq === bodyReqSeqRef.current && bodyAbortRef.current === ctl) {
+        bodyAbortRef.current = null
+        bodyActiveSessRef.current = ''
+        setBodyBusy(false)
+      }
+    }
+  }
 
   useEffect(() => {
     if (tab === 'resume') {
@@ -1195,29 +1703,148 @@ export function NewAgentDialog({
     }
   }, [showingMainForm, tab, noneInstalled, visibleKinds, kind, dirPickerOpen, wtPickerOpen, confirmDiscard, inlineInstallHost, recheckingAgents, activeHostId])
 
-  const visibleOlds = useMemo(() => {
-    if (!pool) return []
-    return pool.filter((o) => {
-      if (kindFilter !== 'all' && o.kind !== kindFilter) return false
-      if (closedOnly && running.has(o.id)) return false
-      return matchSessionTokens(o, searchQ)
-    })
-  }, [pool, kindFilter, closedOnly, running, searchQ])
+  const isSearchMode = searchQ.trim().length > 0
+  const bodySearchDirty = isSearchMode && (bodyStatus !== 'done' || bodySearchSig !== historyFilterSig)
+  const historyListSynced = tab !== 'resume' || (poolSyncedSid === sessId && poolSyncedSig === historyFilterSig && !poolBusy)
+  const activeWarnings = useMemo(() => {
+    if (bodyWarnings.length === 0) return poolWarnings
+    if (poolWarnings.length === 0) return bodyWarnings
+    const out = [...poolWarnings]
+    for (const w of bodyWarnings) {
+      if (!out.some((x) => x.kind === w.kind && x.code === w.code)) out.push(w)
+    }
+    return out
+  }, [poolWarnings, bodyWarnings])
+  const visibleOlds = useMemo(() => pool ?? [], [pool])
+  const dayGroups = useMemo(() => {
+    if (isSearchMode) return []
+    const groups: { dayKey: string; label: string; items: OldSession[] }[] = []
+    const byDay = new Map<string, { dayKey: string; label: string; items: OldSession[] }>()
+    for (const item of visibleOlds) {
+      const dk = localDayKey(item.modified)
+      let g = byDay.get(dk)
+      if (!g) {
+        g = { dayKey: dk, label: formatHistoryDayLabel(dk, item.modified), items: [] }
+        byDay.set(dk, g)
+        groups.push(g)
+      }
+      g.items.push(item)
+    }
+    return groups
+  }, [isSearchMode, visibleOlds])
+  const dedupedBodyHits = useMemo(() => {
+    if (!isSearchMode || bodyHits.length === 0) return []
+    const metaKeys = new Set(visibleOlds.map(historyRowKey))
+    return bodyHits.filter((h) => !metaKeys.has(historyRowKey(h)))
+  }, [isSearchMode, bodyHits, visibleOlds])
 
-  // Clear `picked` if filtered out, but never auto-select a historical
-  // conversation before the user explicitly chooses one.
+  // Flat list of selectable rows in display order (for keyboard nav & stable selection).
+  const selectableHistoryItems = useMemo<(OldSession & { hit_loc?: string; snippet?: string })[]>(() => {
+    if (isSearchMode) {
+      return [...visibleOlds, ...dedupedBodyHits]
+    }
+    return autoExpanded ? [...visibleOlds, ...autoItems] : visibleOlds
+  }, [isSearchMode, visibleOlds, dedupedBodyHits, autoExpanded, autoItems])
+
+  const picked = useMemo(
+    () => resolveHistorySelection(selectableHistoryItems, pickedKey, !isNarrow),
+    [selectableHistoryItems, pickedKey, isNarrow],
+  )
+  const resolvedPickedKey = picked ? historyRowKey(picked) : null
+
+  // Sync pickedKey when desktop auto-picks first item or selected item disappears.
   useEffect(() => {
     if (tab !== 'resume') return
-    if (picked && !visibleOlds.some((o) => o.id === picked.id && o.kind === picked.kind)) {
-      setPicked(null)
+    if (resolvedPickedKey !== pickedKey) {
+      setPickedKey(resolvedPickedKey)
+      setPickedHitLoc((picked as { hit_loc?: string } | null)?.hit_loc ?? '')
+      setFork(false)
     }
-  }, [tab, visibleOlds, picked])
+  }, [tab, resolvedPickedKey, pickedKey, picked])
+
+  // Fetch conversation preview for the currently selected item (with per-session+modified cache).
+  // Always cancels any in-flight preview and bumps previewGenRef — even on cache hit (#10).
+  useEffect(() => {
+    const pGen = ++previewGenRef.current
+    const hGen = historyGenRef.current
+    previewAbortRef.current?.abort()
+    previewAbortRef.current = null
+    if (tab !== 'resume' || !sessId || !picked) {
+      setPreview(null)
+      setPreviewBusy(false)
+      setPreviewErr(false)
+      return
+    }
+    if (isNarrow && historyView !== 'preview') return
+    const cacheKey = `${sessId}:${picked.kind}:${picked.id}:${picked.modified}:${pickedHitLoc}`
+    const cached = previewCacheRef.current.get(cacheKey)
+    if (cached) {
+      setPreview(cached)
+      setPreviewBusy(false)
+      setPreviewErr(false)
+      return
+    }
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    previewAbortRef.current = ctl
+    setPreview(null)
+    setPreviewBusy(true)
+    setPreviewErr(false)
+    const params = new URLSearchParams({ kind: picked.kind, session: picked.id, dir: picked.dir })
+    if (pickedHitLoc) params.set('hit_loc', pickedHitLoc)
+    void api<HistoryPreviewData>(
+      'GET',
+      `/api/sessions/${sessId}/agent-sessions/preview?${params.toString()}`,
+      undefined,
+      ctl ? { signal: ctl.signal } : {},
+    )
+      .then((res) => {
+        if (pGen !== previewGenRef.current || hGen !== historyGenRef.current) return
+        if (previewCacheRef.current.size > 64) {
+          const oldestKey = previewCacheRef.current.keys().next().value
+          if (oldestKey) previewCacheRef.current.delete(oldestKey)
+        }
+        previewCacheRef.current.set(cacheKey, res)
+        setPreview(res)
+        setPreviewBusy(false)
+      })
+      .catch((e) => {
+        if (pGen !== previewGenRef.current || hGen !== historyGenRef.current) return
+        if (e instanceof ApiError && e.code === 'aborted') return
+        setPreviewBusy(false)
+        setPreviewErr(true)
+      })
+  }, [tab, sessId, picked?.kind, picked?.id, picked?.dir, picked?.modified, pickedHitLoc, isNarrow, historyView, historyFilterSig, poolRetryTick])
+
+  const selectHistoryItem = (item: OldSession & { hit_loc?: string }, openPreviewOnNarrow = false) => {
+    const k = historyRowKey(item)
+    setPickedKey(k)
+    setPickedHitLoc(item.hit_loc ?? '')
+    setMaybeConfirmKey((prev) => (prev === k ? prev : null))
+    setFork(false)
+    setDirCopied(false)
+    setError('')
+    if (openPreviewOnNarrow && isNarrow) {
+      savedListScrollTopRef.current = listScrollRef.current?.scrollTop ?? 0
+      setHistoryView('preview')
+    }
+  }
+
+  const returnToHistoryList = () => {
+    setHistoryView('list')
+    setFork(false)
+    requestAnimationFrame(() => {
+      if (listScrollRef.current) {
+        listScrollRef.current.scrollTop = savedListScrollTopRef.current
+      }
+      const btn = resolvedPickedKey ? rowRefs.current.get(resolvedPickedKey) : null
+      if (btn) btn.focus({ preventScroll: true })
+      else searchInput.current?.focus({ preventScroll: true })
+    })
+  }
 
   const activeKind: Kind = tab === 'resume' && picked ? picked.kind : kind
   const activeDir = tab === 'resume' && picked ? picked.dir : dir.trim()
-  const activeResume = tab === 'resume' && picked ? picked.id : ''
-  const canFork = activeKind === 'claude' || activeKind === 'codex'
-  const copying = fork && canFork && !!activeResume
+  const canFork = canForkHistoryKind(activeKind)
   const isHerdrSess = (!!sess && !!herdrOf(sess)) || createKind === 'herdr_new'
   const canWorktree = tab === 'new' && !(parent && placement === 'split') && (isHerdrSess || (kind !== 'opencode' && kind !== 'agy' && kind !== 'devin'))
   const inWorktree = worktree && canWorktree
@@ -1270,7 +1897,23 @@ export function NewAgentDialog({
       setConfirmDiscard(true)
       return
     }
+    cancelBodySearch(true)
     onClose()
+  }
+  const handleDialogDismiss = () => {
+    if (tab === 'resume' && maybeConfirmKey) {
+      setMaybeConfirmKey(null)
+      return
+    }
+    if (tab === 'resume' && fork) {
+      setFork(false)
+      return
+    }
+    if (tab === 'resume' && isNarrow && historyView === 'preview') {
+      returnToHistoryList()
+      return
+    }
+    close()
   }
   const discardConfirmNode = confirmDiscard ? (
     <Confirm
@@ -1322,6 +1965,7 @@ export function NewAgentDialog({
                 className="btn btn-primary"
                 onClick={() => {
                   cancelPendingStart()
+                  invalidateHistoryEpoch(true)
                   setHostLock(undefined)
                   setSid(herdrs[0]?.id ?? '')
                   setNewSessionName('')
@@ -1329,7 +1973,10 @@ export function NewAgentDialog({
                   setFork(false)
                   setWorktree(false)
                   setWorktreeBranch('')
-                  setPicked(null)
+                  setPickedKey(null)
+                  setPickedHitLoc('')
+                  setProjectFilter('')
+                  setProjects([])
                   setPool(null)
                   setPoolError(null)
                   setPoolWarnings([])
@@ -1625,24 +2272,57 @@ export function NewAgentDialog({
     }
   }
 
-  const startSession = async (override?: OldSession, opts?: { confirmDuplicate?: boolean }) => {
+  const startSession = async (
+    override?: OldSession,
+    opts?: { confirmDuplicate?: boolean; forceFork?: boolean; confirmMaybeRunning?: boolean },
+  ) => {
     if (submittingRef.current || busy || waitingPreflightRef.current !== null) return
     if (terminalPending || terminalHostUnavailable) return
     if (!sess && (!createKind || !selectedNewHost)) return
     const target = override ?? (tab === 'resume' ? picked : null)
-    if (tab === 'resume' && !target) return
+    const isFreshBodyHit = (item: OldSession | null): boolean =>
+      !!item &&
+      isSearchMode &&
+      bodySearchSig === historyFilterSig &&
+      dedupedBodyHits.some((h) => historyRowKey(h) === historyRowKey(item))
+    if (tab === 'resume') {
+      if (!target) return
+      const targetKey = historyRowKey(target)
+      const stillVisible = selectableHistoryItems.some((item) => historyRowKey(item) === targetKey)
+      if (!stillVisible) return
+      // Only launch a conversation that is visibly in the current host's fresh list or
+      // fresh body-search results for the active filter (#1/#2/#9).
+      if (!isFreshBodyHit(target) && (!historyListSynced || flushListTimerRef.current !== null)) return
+    }
     if (tab === 'new' && (noneInstalled || preflightBlocksSubmit)) return
+    const wantFork = opts?.forceFork !== undefined ? opts.forceFork : fork
     if (target) {
       const open = matchRunningAgentSession(target, running, runningOpenCodeDirs)
-      if (open && !(fork && (target.kind === 'claude' || target.kind === 'codex'))) {
+      // Exact running match jumps straight to the pane (unless copying).
+      if (open && open.match === 'exact' && !(wantFork && canForkHistoryKind(target.kind))) {
         onOpen(open.s, open.pane)
+        return
+      }
+      // Uncertain OpenCode same-dir match ("可能运行中"): ask inline confirmation first (#18).
+      if (open && open.match === 'possible' && !(wantFork && canForkHistoryKind(target.kind)) && !opts?.confirmMaybeRunning) {
+        setMaybeConfirmKey(historyRowKey(target))
+        return
+      }
+      setMaybeConfirmKey(null)
+      if (
+        preview &&
+        preview.found &&
+        preview.id === target.id &&
+        preview.kind === target.kind &&
+        !preview.dir_exists
+      ) {
         return
       }
     }
     const useDir = target ? target.dir : dir.trim()
     const useKind: Kind = target ? target.kind : kind
     const useResume = target ? target.id : ''
-    const useFork = !!(target && fork && (useKind === 'claude' || useKind === 'codex'))
+    const useFork = !!(target && wantFork && canForkHistoryKind(useKind))
     const launchModelEffort = !useResume
       ? resolveNewAgentLaunchParams({
           kind: useKind,
@@ -1976,21 +2656,76 @@ export function NewAgentDialog({
     void startSession()
   }
 
+  const moveHistorySelection = (delta: number, moveDomFocus = false) => {
+    if (!selectableHistoryItems.length) return
+    const idx = resolvedPickedKey
+      ? selectableHistoryItems.findIndex((o) => historyRowKey(o) === resolvedPickedKey)
+      : -1
+    const nextIdx =
+      delta > 0
+        ? idx < 0
+          ? 0
+          : Math.min(selectableHistoryItems.length - 1, idx + 1)
+        : idx <= 0
+          ? 0
+          : idx - 1
+    const nextItem = selectableHistoryItems[nextIdx]
+    if (!nextItem) return
+    selectHistoryItem(nextItem, false)
+    const nextKey = historyRowKey(nextItem)
+    requestAnimationFrame(() => {
+      const el = rowRefs.current.get(nextKey)
+      el?.scrollIntoView?.({ block: 'nearest' })
+      if (moveDomFocus) el?.focus?.()
+    })
+  }
+
   const onSearchKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (!visibleOlds.length) return
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (e.nativeEvent?.isComposing || e.keyCode === 229) return
+    if (e.key === 'ArrowDown') {
       e.preventDefault()
-      const idx = picked ? visibleOlds.findIndex((o) => o.id === picked.id && o.kind === picked.kind) : -1
-      const next = e.key === 'ArrowDown' ? (idx + 1) % visibleOlds.length : (idx <= 0 ? visibleOlds.length - 1 : idx - 1)
-      setPicked(visibleOlds[next])
-    } else if (e.key === 'Enter' && picked) {
+      moveHistorySelection(1, false)
+    } else if (e.key === 'ArrowUp') {
       e.preventDefault()
-      void startSession(picked)
+      moveHistorySelection(-1, false)
+    } else if (e.key === 'Enter') {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) {
+        e.preventDefault()
+        return
+      }
+      e.preventDefault()
+      const act = decideHistoryEnterAction({
+        inSearchInput: true,
+        query: searchQ,
+        bodySearchDirty,
+        hasSelected: !!picked,
+        narrowListMode: isNarrow && historyView === 'list',
+      })
+      if (act === 'body_search') {
+        flushListTimerRef.current?.()
+        void runBodySearch(false)
+      }
     }
   }
 
   const pickedRunning = picked ? matchRunningAgentSession(picked, running, runningOpenCodeDirs) : undefined
+  const pickedDirMissing = !!(
+    tab === 'resume' &&
+    picked &&
+    preview &&
+    preview.found &&
+    preview.id === picked.id &&
+    preview.kind === picked.kind &&
+    !preview.dir_exists
+  )
+  const pickedExactRunning = pickedRunning?.match === 'exact'
   const customModelInvalid = modelChoice === CUSTOM_MODEL && customModel.trim() !== '' && !isValidStartupModel(customModel)
+  const pickedIsFreshBody =
+    !!picked &&
+    isSearchMode &&
+    bodySearchSig === historyFilterSig &&
+    dedupedBodyHits.some((h) => historyRowKey(h) === historyRowKey(picked))
+  const pickedCanLaunch = !!picked && (historyListSynced || pickedIsFreshBody)
   const submitDisabled =
     busy ||
     waitingPreflight ||
@@ -1998,9 +2733,8 @@ export function NewAgentDialog({
     terminalHostUnavailable ||
     (!sess && (!createKind || !selectedNewHost)) ||
     (!!createKind && !!effectiveNewNameErr) ||
-    !activeDir ||
-    (tab === 'new' && (noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
-    (tab === 'resume' && !picked)
+    (tab === 'new' && (!activeDir || noneInstalled || customModelInvalid || preflightBlocksSubmit)) ||
+    (tab === 'resume' && (!picked || !activeDir || !pickedCanLaunch || (pickedDirMissing && !pickedExactRunning)))
 
   const hasOpenFormPopup = (): boolean => {
     const form = formRef.current
@@ -2011,17 +2745,48 @@ export function NewAgentDialog({
   }
 
   const onFormKeyDown = (e: KeyboardEvent<HTMLFormElement>) => {
-    if (e.key !== 'Enter') return
     if (e.nativeEvent?.isComposing || e.keyCode === 229) {
-      e.preventDefault()
+      if (e.key === 'Enter') e.preventDefault()
       return
     }
     if (e.defaultPrevented) return
     const form = formRef.current
     const target = e.target instanceof Node ? e.target : null
-    // Events from portaled menus / mobile listbox sheets bubble through React's
-    // component tree even though they live outside the form in the DOM.
     if (form && target && !form.contains(target)) return
+    if (tab === 'resume' && !hasOpenFormPopup()) {
+      const tag = target instanceof HTMLElement ? target.tagName : ''
+      const inTextarea = tag === 'TEXTAREA'
+      const inInput = tag === 'INPUT'
+      const isRowBtn = target instanceof HTMLButtonElement && target.classList.contains('hist-row')
+      if (!inTextarea && !inInput && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        if (!isNarrow || historyView === 'list') {
+          e.preventDefault()
+          moveHistorySelection(e.key === 'ArrowDown' ? 1 : -1, isRowBtn)
+          return
+        }
+      }
+      if (
+        e.key === 'Enter' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !inTextarea &&
+        !inInput &&
+        (!(target instanceof HTMLButtonElement) || isRowBtn)
+      ) {
+        const focusedKey = isRowBtn ? target.getAttribute('data-row-key') : null
+        const targetItem =
+          (focusedKey ? selectableHistoryItems.find((item) => historyRowKey(item) === focusedKey) : null) ?? picked
+        if (targetItem && !submitDisabled) {
+          e.preventDefault()
+          if (isNarrow && historyView === 'list') selectHistoryItem(targetItem, true)
+          else void startSession(targetItem)
+          return
+        }
+      }
+    }
+    if (e.key !== 'Enter') return
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       if (tab !== 'new') return
       if (hasOpenFormPopup()) return
@@ -2776,27 +3541,452 @@ export function NewAgentDialog({
     </div>
   ) : null
 
+  const isHistoryTab = !parent && tab === 'resume'
+  const showNarrowPreview = isHistoryTab && isNarrow && historyView === 'preview'
+
+  const switchTargetSession = (nextId: string) => {
+    if (nextId === sid) return
+    cancelPendingStart()
+    setTerminalUserPicked(true)
+    if (hostScopedExisting.length === 1 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
+    invalidateHistoryEpoch(true)
+    const nextCreate = newSessionKindOf(nextId)
+    const nextSess = nextCreate ? undefined : herdrs.find((s) => s.id === nextId)
+    if (nextCreate) {
+      const fallbackNewHost = terminalHostUnavailable && newMuxOptions.length === 0 ? eligibleNewHosts[0] ?? null : null
+      const nextHost = newMuxOptions.length > 0 ? selectedNewHost : fallbackNewHost
+      if (nextHost && newHostId !== nextHost.id) {
+        setNewHostId(nextHost.id)
+      }
+    }
+    setSid(nextId)
+    setNewSessionNameErr('')
+    setPool(null)
+    setPoolSyncedSid('')
+    setPoolSyncedSig('')
+    setListNext('')
+    setListMore(false)
+    setPoolError(null)
+    setPoolWarnings([])
+    setPickedKey(null)
+    setPickedHitLoc('')
+    setMaybeConfirmKey(null)
+    setProjects([])
+    setProjectFilter('')
+    setAutoExpanded(false)
+    setAutoItems([])
+    setAutoNext('')
+    setAutoMore(false)
+    setBodyHits([])
+    setBodyNext('')
+    setBodyMore(false)
+    setBodyChecked(0)
+    setBodyOldest(0)
+    setBodyError('')
+    setBodySkippedLong(false)
+    setBodyStatus('idle')
+    setBodySearchSig('')
+    setError('')
+    if (isNarrow) setHistoryView('list')
+    if (nextSess && sess && nextSess.host_id !== sess.host_id) {
+      setFork(false)
+      setWorktree(false)
+      setWorktreeBranch('')
+    }
+  }
+
+  const renderHistoryRow = (o: OldSession & { snippet?: string; hit_loc?: string }, fromBody = false) => {
+    const rowKey = historyRowKey(o)
+    const open = matchRunningAgentSession(o, running, runningOpenCodeDirs)
+    const selected = resolvedPickedKey === rowKey && !(isNarrow && historyView === 'list')
+    const rawTitle = o.title === '(first message too long)' ? '' : (o.title || '')
+    const title = rawTitle || o.first || (o.long_first ? t('newAgent.history.longFirstTitle') : o.id.slice(0, 8))
+    const lastText = o.last && o.last !== title ? o.last : o.first && o.first !== title ? o.first : ''
+    const projParts = formatHistoryProjectParts(o)
+    const exactTip = formatHistoryFullTooltipTime(o.modified)
+    return (
+      <button
+        key={fromBody ? `body:${rowKey}` : rowKey}
+        ref={(el) => {
+          if (el) rowRefs.current.set(rowKey, el)
+          else rowRefs.current.delete(rowKey)
+        }}
+        type="button"
+        role="option"
+        data-row-key={rowKey}
+        aria-selected={resolvedPickedKey === rowKey}
+        className={'hist-row' + (selected ? ' on' : '')}
+        onFocus={() => {
+          if (resolvedPickedKey !== rowKey || pickedHitLoc !== (o.hit_loc ?? '')) {
+            selectHistoryItem(o, false)
+          }
+        }}
+        onClick={() => selectHistoryItem(o, isNarrow)}
+      >
+        <span className="hist-row-ic">
+          <AgentGlyph program={o.kind} />
+        </span>
+        <span className="hist-row-bd">
+          <span className="hist-row-t1">
+            <span className="hist-row-tt">
+              {isSearchMode ? renderHighlighted(title, searchQ) : title}
+            </span>
+            <span className="hist-row-meta">
+              {open && (
+                <span className={'hist-run-pill' + (open.match === 'possible' ? ' is-maybe' : '')}>
+                  {t(open.match === 'possible' ? 'newAgent.maybeRunning' : 'newAgent.history.runningPill')}
+                </span>
+              )}
+              <span className="hist-row-wh" title={exactTip}>
+                {formatHistoryRowTime(o.modified, isSearchMode)}
+              </span>
+            </span>
+          </span>
+          {(o.snippet || lastText) && (
+            <span className="hist-row-t2">
+              {o.snippet ? (
+                renderHighlighted(centerHitSnippet(o.snippet, searchQ), searchQ)
+              ) : (
+                <>
+                  {!isSearchMode && <span className="hist-row-k">{t('newAgent.history.lastPrefix')}</span>}
+                  {isSearchMode ? renderHighlighted(lastText, searchQ) : lastText}
+                </>
+              )}
+            </span>
+          )}
+          <span className="hist-row-t3" title={o.dir}>
+            <Folder size={12} aria-hidden="true" />
+            <span className="hist-row-proj">
+              <span className="hist-row-repo">{projParts.repoName}</span>
+              {projParts.worktreeName && (
+                <>
+                  <span className="hist-row-sep" aria-hidden="true">/</span>
+                  <span className="hist-row-wt">{projParts.worktreeName}</span>
+                </>
+              )}
+            </span>
+          </span>
+        </span>
+      </button>
+    )
+  }
+
+  const agentFilterLabel =
+    kindFilters.length === 0
+      ? t('newAgent.history.allAgents')
+      : kindFilters.length === 1
+        ? t(`newAgent.kind.${kindFilters[0]}`)
+        : t('newAgent.history.agentsCount', { n: kindFilters.length })
+
+  const selectedProjectObj = projectFilter ? projects.find((p) => p.path === projectFilter) : undefined
+  const projectFilterLabel = projectFilter
+    ? selectedProjectObj?.name || projectFilter.split('/').filter(Boolean).pop() || projectFilter
+    : t('newAgent.history.allProjects')
+
+  const timeFilterLabel =
+    timePreset === 'today'
+      ? t('newAgent.history.today')
+      : timePreset === '7d'
+        ? t('newAgent.history.last7d')
+        : timePreset === '30d'
+          ? t('newAgent.history.last30d')
+          : timePreset === 'custom'
+            ? (customFrom || customTo ? `${customFrom || '…'} ~ ${customTo || '…'}` : t('newAgent.history.customTime'))
+            : t('newAgent.history.allTime')
+
+  const buildHistoryTargetMenuItems = (): MenuItem[] => {
+    const items: MenuItem[] = hostScopedExisting.map((s) => ({
+      label: sessionOptionLabel(s),
+      icon: <MuxBadge kind={s.persistence === 'tmux' ? 'tmux' : 'herdr'} size={12} />,
+      trail: s.id === sid ? <Check size={14} /> : undefined,
+      onSelect: () => switchTargetSession(s.id),
+    }))
+    return items
+  }
+
+  const targetSessionLabel = sess
+    ? [sess.host_name, sess.display_name || sess.mux_session].filter(Boolean).join(' · ')
+    : selectedNewHost
+      ? selectedNewHost.name
+      : t('newAgent.selectSession')
+
+  const activeSearchChecked = bodySearchSig === historyFilterSig && bodyStatus === 'done' && bodyChecked > 0 ? Math.max(listChecked, bodyChecked) : listChecked
+  const activeSearchOldest = (() => {
+    const cands = [listOldest, bodySearchSig === historyFilterSig && bodyStatus === 'done' ? bodyOldest : 0].filter((x) => x > 0)
+    return cands.length > 0 ? Math.min(...cands) : 0
+  })()
+  const activeSearchMore = listMore || (bodySearchSig === historyFilterSig && bodyStatus === 'done' && bodyMore)
+
+  const handleContinueSearch = () => {
+    if (listMore && listNext && !loadingMore && !poolBusy) {
+      void loadMoreList()
+    }
+    if (bodySearchSig === historyFilterSig && bodyStatus === 'done' && bodyMore && bodyNext && !bodyBusy) {
+      void runBodySearch(true)
+    }
+  }
+
+  const renderPreviewPane = () => {
+    if (!picked) {
+      return (
+        <div className="hist-pv hist-pv-empty">
+          <p className="hint">{t('newAgent.history.selectHint')}</p>
+        </div>
+      )
+    }
+    const pv = preview && preview.id === picked.id && preview.kind === picked.kind ? preview : null
+    const rawPvTitle =
+      (pv?.title === '(first message too long)' ? '' : pv?.title) ||
+      (picked.title === '(first message too long)' ? '' : picked.title) ||
+      ''
+    const pvTitle = rawPvTitle || picked.first || (picked.long_first ? t('newAgent.history.longFirstTitle') : picked.id.slice(0, 8))
+    const pvDir = pv?.dir || picked.dir
+    const pvDisplayDir = formatDisplayDir(pvDir, currentHost?.username)
+    const pvTime = formatHistoryExactTime(pv?.modified || picked.modified)
+    const pvFullTime = formatHistoryFullTooltipTime(pv?.modified || picked.modified)
+    const pvTurns = pv?.turns && pv.turns > 0 ? t('newAgent.history.turns', { n: pv.turns }) : ''
+    const pvMeta = [t(`newAgent.kind.${picked.kind}`), pvTime, pvTurns].filter(Boolean).join(' · ')
+    const hitCtx = pv?.hit_context ?? []
+    const tailMsgs = pv?.tail ?? []
+
+    return (
+      <div className="hist-pv">
+        <div className="hist-pv-head">
+          <div className="hist-pv-title">{pvTitle}</div>
+          <div className="hist-pv-meta" title={pvFullTime}>{pvMeta}</div>
+          <div className="hist-pv-dir-row">
+            <span className="hist-pv-dir" title={pvDir}>{pvDisplayDir || pvDir}</span>
+            <button
+              type="button"
+              className="icon-btn hist-pv-copy"
+              aria-label={t('newAgent.history.copyDir')}
+              title={t('newAgent.history.copyDir')}
+              onClick={() => {
+                void copyText(pvDir).then((ok) => {
+                  if (ok) {
+                    setDirCopied(true)
+                    toast(t('newAgent.history.dirCopied'))
+                    window.setTimeout(() => setDirCopied(false), 1600)
+                  }
+                })
+              }}
+            >
+              {dirCopied ? <Check size={14} /> : <Copy size={14} />}
+            </button>
+          </div>
+        </div>
+
+        {pickedDirMissing && (
+          <div className="hist-pv-notice is-warn" role="status">
+            {t('newAgent.history.dirMissing')}
+          </div>
+        )}
+        {pickedExactRunning && (
+          <div className="hist-pv-notice" role="status">
+            {t('newAgent.history.runningNotice')}
+          </div>
+        )}
+        {pickedRunning?.match === 'possible' &&
+          (maybeConfirmKey === resolvedPickedKey ? (
+            <div className="hist-maybe-confirm" role="alert">
+              <p>{t('newAgent.history.maybeConfirmBody')}</p>
+              <div className="hist-maybe-confirm-acts">
+                {pickedRunning.s && pickedRunning.pane && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => onOpen(pickedRunning.s, pickedRunning.pane)}
+                  >
+                    {t('newAgent.history.openRunningPane')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onClick={() => void startSession(picked, { confirmMaybeRunning: true })}
+                >
+                  {t('newAgent.history.continueAnyway')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={() => setMaybeConfirmKey(null)}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="hist-pv-notice is-warn" role="status">
+              {t('newAgent.maybeRunningHint')}
+            </div>
+          ))}
+
+        <div className="hist-pv-msgs">
+          {hitCtx.length > 0 && (
+            <div className="hist-pv-hit-box">
+              <div className="hist-pv-lb">{t('newAgent.history.hitSection')}</div>
+              {hitCtx.map((m, i) => (
+                <div
+                  key={`hit-${i}`}
+                  className={(m.role === 'user' ? 'hist-pv-u' : 'hist-pv-a') + (m.is_hit ? ' is-hit' : '')}
+                >
+                  {isSearchMode ? renderHighlighted(m.text, searchQ) : m.text}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {previewBusy && !pv ? (
+            <>
+              {picked.first && (
+                <>
+                  <div className="hist-pv-lb">{t('newAgent.history.opening')}</div>
+                  <div className="hist-pv-u">{picked.first}</div>
+                </>
+              )}
+              <p className="hint hist-pv-loading">{t('newAgent.history.previewLoading')}</p>
+            </>
+          ) : previewErr && !pv ? (
+            <>
+              {picked.first && (
+                <>
+                  <div className="hist-pv-lb">{t('newAgent.history.opening')}</div>
+                  <div className="hist-pv-u">{picked.first}</div>
+                </>
+              )}
+              <p className="hint">{t('newAgent.history.previewFailed')}</p>
+            </>
+          ) : pv ? (
+            <>
+              {pv.first && (
+                <>
+                  <div className="hist-pv-lb">{t('newAgent.history.opening')}</div>
+                  <div className="hist-pv-u">
+                    {isSearchMode ? renderHighlighted(pv.first.text, searchQ) : pv.first.text}
+                  </div>
+                </>
+              )}
+              {pv.omitted_turns && pv.omitted_turns > 0 ? (
+                <div className="hist-pv-gap">{t('newAgent.history.omittedTurns', { n: pv.omitted_turns })}</div>
+              ) : pv.has_gap ? (
+                <div className="hist-pv-gap">{t('newAgent.history.omittedSome')}</div>
+              ) : null}
+              {tailMsgs.map((m, i) => (
+                <div key={`tail-${i}`} className={m.role === 'user' ? 'hist-pv-u' : 'hist-pv-a'}>
+                  {isSearchMode ? renderHighlighted(m.text, searchQ) : m.text}
+                </div>
+              ))}
+              {pv.tail_only_tools && tailMsgs.length === 0 ? (
+                <p className="hint">{t('newAgent.history.tailOnlyTools')}</p>
+              ) : !pv.first && tailMsgs.length === 0 && hitCtx.length === 0 ? (
+                <p className="hint">{t('newAgent.history.emptyPreview')}</p>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+
+        {fork && canFork && !pickedDirMissing && (
+          <div className="hist-fork-box">
+            <label className="field">
+              <span>{t('newAgent.history.copyMsgLabel')}</span>
+              <textarea
+                ref={forkMsgRef}
+                className="input"
+                rows={2}
+                value={first}
+                placeholder={t('newAgent.history.copyMsgPlaceholder')}
+                onChange={(e) => setFirst(normalizeSendText(e.target.value))}
+              />
+            </label>
+            <p className="hint">{t('fork.shared')}</p>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <>
       <Dialog
         title={t(parent ? 'newAgent.subagentTitle' : 'newAgent.title')}
-        onClose={close}
+        onClose={handleDialogDismiss}
         busy={busy}
-        className="new-agent-dialog"
+        hideTitle={isHistoryTab}
+        className={'new-agent-dialog' + (isHistoryTab ? ' is-history' : '')}
         guard={hasUnsavedInput}
-        onGuardedClose={close}
+        onGuardedClose={handleDialogDismiss}
         initialFocus='.new-agent-kinds [role="radio"][aria-checked="true"]'
         dialogProps={{ 'data-touch-nofocus': '' } as HTMLAttributes<HTMLDivElement>}
         icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}
       >
-      <form ref={formRef} className="new-agent" onSubmit={submit} onKeyDown={onFormKeyDown}>
+      <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '')} onSubmit={submit} onKeyDown={onFormKeyDown}>
         {parent && (
           <p className="new-agent-parent">
             <GitFork size={14} aria-hidden="true" />
             <span>{t('newAgent.subagentUnder', { name: parent.title })}</span>
           </p>
         )}
-        {!parent && (
+        {isHistoryTab ? (
+          <div className={'hist-head' + (showNarrowPreview ? ' is-preview' : '')}>
+            {showNarrowPreview ? (
+              <>
+                <button
+                  type="button"
+                  className="icon-btn hist-back"
+                  onClick={returnToHistoryList}
+                  aria-label={t('newAgent.history.backToList')}
+                >
+                  <ChevronDown size={18} className="hist-ic-left" aria-hidden="true" />
+                </button>
+                <h2>{t('newAgent.history.previewTitle')}</h2>
+              </>
+            ) : (
+              <>
+                <h2>{t('newAgent.title')}</h2>
+                <div className="seg hist-seg" role="tablist" aria-label={t('newAgent.title')}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={false}
+                    aria-pressed={false}
+                    onClick={() => {
+                      cancelPendingStart()
+                      setTab('new')
+                    }}
+                  >
+                    {t('newAgent.tab.new')}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={true}
+                    aria-pressed={true}
+                    onClick={() => {
+                      cancelPendingStart()
+                      setTab('resume')
+                    }}
+                  >
+                    {t('newAgent.tab.resume')}
+                  </button>
+                </div>
+              </>
+            )}
+            <button
+              type="button"
+              className="icon-btn dialog-x hist-close"
+              onClick={close}
+              disabled={busy}
+              aria-label={t('common.close')}
+              title={t('common.close')}
+            >
+              <X size={18} />
+            </button>
+          </div>
+        ) : !parent ? (
           <div className="seg" role="tablist" aria-label={t('newAgent.title')}>
             <button
               type="button"
@@ -2823,8 +4013,8 @@ export function NewAgentDialog({
               {t('newAgent.tab.resume')}
             </button>
           </div>
-        )}
-        {!parent && terminalPending && !terminalPickable && (
+        ) : null}
+        {!parent && !isHistoryTab && terminalPending && !terminalPickable && (
           <div className="field">
             <span>{t('newAgent.where')}</span>
             <div className="new-agent-session-static" role="status" aria-busy="true">
@@ -2832,7 +4022,7 @@ export function NewAgentDialog({
             </div>
           </div>
         )}
-        {!parent && (!terminalPending || terminalPickable) && (terminalPickable || sess || createKind || sessionGone || terminalHostUnavailable) && (
+        {!parent && !isHistoryTab && (!terminalPending || terminalPickable) && (terminalPickable || sess || createKind || sessionGone || terminalHostUnavailable) && (
           showStaticSession && sess && !sessionGone && !terminalHostUnavailable ? (
             <div className="field">
               <span>{t(sess.persistence === 'tmux' ? 'newAgent.whereTmux' : 'newAgent.where')}</span>
@@ -2908,32 +4098,7 @@ export function NewAgentDialog({
                     null
                   }
                   options={sessionSelectOptions}
-                  onChange={(nextId) => {
-                    cancelPendingStart()
-                    setTerminalUserPicked(true)
-                    if (hostScopedExisting.length === 1 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
-                    asked.current++
-                    const nextCreate = newSessionKindOf(nextId)
-                    const nextSess = nextCreate ? undefined : herdrs.find((s) => s.id === nextId)
-                    if (nextCreate) {
-                      const nextHost = newMuxOptions.length > 0 ? selectedNewHost : fallbackNewHost
-                      if (nextHost && newHostId !== nextHost.id) {
-                        setNewHostId(nextHost.id)
-                      }
-                    }
-                    setSid(nextId)
-                    setNewSessionNameErr('')
-                    setPool(null)
-                    setPoolError(null)
-                    setPoolWarnings([])
-                    setPicked(null)
-                    setError('')
-                    if (nextSess && sess && nextSess.host_id !== sess.host_id) {
-                      setFork(false)
-                      setWorktree(false)
-                      setWorktreeBranch('')
-                    }
-                  }}
+                  onChange={switchTargetSession}
                 />
                 {terminalHostReconnecting && (
                   <p className="hint" role="status">
@@ -3104,139 +4269,363 @@ export function NewAgentDialog({
             </>
           )
         ) : (
-          <div className="new-agent-resume">
-            <div className="new-agent-search">
-              <Search size={15} className="new-agent-search-ic" aria-hidden="true" />
-              <input
-                ref={searchInput}
-                type="text"
-                value={searchQ}
-                placeholder={t('newAgent.searchPlaceholder')}
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                onChange={(e) => setSearchQ(e.target.value)}
-                onKeyDown={onSearchKey}
-              />
-              {searchQ && (
-                <button type="button" className="icon-btn new-agent-search-clear" onClick={() => setSearchQ('')} aria-label={t('common.close')}>
-                  <X size={14} />
-                </button>
-              )}
-            </div>
-            <div className="new-agent-filters">
-              <div className="new-agent-chips" role="group" aria-label={t('newAgent.kind')}>
-                {(['all', 'claude', 'codex', 'devin', 'opencode', 'agy'] as const).map((k) => (
-                  <button key={k} type="button" className={'new-agent-chip' + (kindFilter === k ? ' is-on' : '')} onClick={() => setKindFilter(k)}>
-                    {k !== 'all' && <AgentGlyph program={k} />}
-                    <span>{k === 'all' ? t('newAgent.filterAll') : t(`newAgent.kind.${k}`)}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="new-agent-subfilters">
-                <button
-                  type="button"
-                  className={'new-agent-chip' + (scope === 'all' ? ' is-on' : '')}
-                  onClick={() => setScope(scope === 'all' ? 'folder' : 'all')}
-                  title={scope === 'folder' ? (scopeDirCount > 1 ? t('newAgent.scopeRepoTitle', { n: scopeDirCount, dir }) : dir) : undefined}
-                >
-                  <Folder size={12} aria-hidden="true" />
-                  <span>{t(scope === 'all' ? 'newAgent.scopeAll' : scopeDirCount > 1 ? 'newAgent.scopeRepo' : 'newAgent.scopeFolder')}</span>
-                </button>
-                <label className="new-agent-closed-check">
-                  <input type="checkbox" checked={closedOnly} onChange={(e) => setClosedOnly(e.target.checked)} />
-                  <span>{t('newAgent.closedOnly')}</span>
-                </label>
-              </div>
-            </div>
-            {poolWarnings.length > 0 && (
-              <div className="new-agent-warn-box" role="status">
-                {poolWarnings.map((w) => (
-                  <p key={`${w.kind}:${w.code}`}>
-                    {t(w.code === 'sqlite3_missing' ? 'newAgent.searchWarnSqlite3' : 'newAgent.searchWarnDb', {
-                      agent: t(`newAgent.kind.${w.kind}` as 'newAgent.kind.codex'),
-                    })}
-                  </p>
-                ))}
+          <div className="hist-body">
+            {!showNarrowPreview && (
+              <div className="hist-bar">
+                <div className="hist-search">
+                  <Search size={15} className="hist-search-ic" aria-hidden="true" />
+                  <input
+                    ref={searchInput}
+                    type="text"
+                    value={searchQ}
+                    placeholder={t('newAgent.searchPlaceholder')}
+                    aria-label={t('newAgent.searchPlaceholder')}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    onChange={(e) => setSearchQ(e.target.value)}
+                    onKeyDown={onSearchKey}
+                  />
+                  {searchQ && (
+                    <button
+                      type="button"
+                      className="icon-btn hist-search-clear"
+                      onClick={() => {
+                        setSearchQ('')
+                        searchInput.current?.focus()
+                      }}
+                      aria-label={t('common.close')}
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+                <div className="hist-dds">
+                  <Menu
+                    label={t('newAgent.kind')}
+                    heading={t('newAgent.kind')}
+                    button={(open, toggle) => (
+                      <button
+                        type="button"
+                        className={'hist-dd' + (kindFilters.length > 0 ? ' is-on' : '')}
+                        aria-haspopup="menu"
+                        aria-expanded={open}
+                        onClick={toggle}
+                      >
+                        <span className="hist-dd-txt">{agentFilterLabel}</span>
+                        <ChevronDown size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                    items={() => [
+                      {
+                        label: t('newAgent.history.allAgents'),
+                        trail: kindFilters.length === 0 ? <Check size={14} /> : undefined,
+                        onSelect: () => setKindFilters([]),
+                      },
+                      ...STARTABLE_AGENT_KINDS.map((k, idx) => {
+                        const on = kindFilters.includes(k)
+                        return {
+                          label: t(`newAgent.kind.${k}`),
+                          icon: <AgentGlyph program={k} />,
+                          trail: on ? <Check size={14} /> : undefined,
+                          sep: idx === 0,
+                          keepOpen: true,
+                          onSelect: () => {
+                            setKindFilters((prev) => (prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]))
+                          },
+                        }
+                      }),
+                    ]}
+                  />
+                  <Menu
+                    label={t('newAgent.history.allProjects')}
+                    heading={t('newAgent.history.allProjects')}
+                    button={(open, toggle) => (
+                      <button
+                        type="button"
+                        className={'hist-dd' + (projectFilter ? ' is-on' : '')}
+                        aria-haspopup="menu"
+                        aria-expanded={open}
+                        onClick={toggle}
+                      >
+                        <span className="hist-dd-txt">{projectFilterLabel}</span>
+                        <ChevronDown size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                    items={() => [
+                      {
+                        label: t('newAgent.history.allProjects'),
+                        trail: !projectFilter ? <Check size={14} /> : undefined,
+                        onSelect: () => setProjectFilter(''),
+                      },
+                      ...(projects.length > 0
+                        ? projects.map((p, idx) => ({
+                            label: p.name,
+                            icon: <Folder size={14} aria-hidden="true" />,
+                            trail: projectFilter === p.path ? <Check size={14} /> : undefined,
+                            sep: idx === 0,
+                            onSelect: () => setProjectFilter(p.path),
+                          }))
+                        : [
+                            {
+                              label: t('newAgent.history.noProjects'),
+                              disabled: true,
+                              sep: true,
+                              onSelect: () => {},
+                            },
+                          ]),
+                    ]}
+                  />
+                  <Menu
+                    label={t('newAgent.history.allTime')}
+                    heading={t('newAgent.history.allTime')}
+                    button={(open, toggle) => (
+                      <button
+                        type="button"
+                        className={'hist-dd' + (timePreset !== 'all' ? ' is-on' : '')}
+                        aria-haspopup="menu"
+                        aria-expanded={open}
+                        onClick={toggle}
+                      >
+                        <span className="hist-dd-txt">{timeFilterLabel}</span>
+                        <ChevronDown size={14} aria-hidden="true" />
+                      </button>
+                    )}
+                    items={() => [
+                      { label: t('newAgent.history.allTime'), trail: timePreset === 'all' ? <Check size={14} /> : undefined, onSelect: () => setTimePreset('all') },
+                      { label: t('newAgent.history.today'), trail: timePreset === 'today' ? <Check size={14} /> : undefined, onSelect: () => setTimePreset('today') },
+                      { label: t('newAgent.history.last7d'), trail: timePreset === '7d' ? <Check size={14} /> : undefined, onSelect: () => setTimePreset('7d') },
+                      { label: t('newAgent.history.last30d'), trail: timePreset === '30d' ? <Check size={14} /> : undefined, onSelect: () => setTimePreset('30d') },
+                      { label: t('newAgent.history.customTime'), sep: true, trail: timePreset === 'custom' ? <Check size={14} /> : undefined, onSelect: () => setTimePreset('custom') },
+                    ]}
+                  />
+                </div>
               </div>
             )}
-            {poolError && visibleOlds.length > 0 && searchErrorBox}
-            <div className="new-agent-olds is-search" role="listbox" aria-label={t('newAgent.tab.resume')}>
-              {!sessId ? (
-                <p className="hint new-agent-empty">{t('newAgent.resumeNeedsSession')}</p>
-              ) : poolBusy && pool === null ? (
-                <p className="hint new-agent-empty">{t('common.loading')}</p>
-              ) : visibleOlds.length === 0 && poolError ? (
-                searchErrorBox
-              ) : visibleOlds.length === 0 ? (
-                <p className="hint new-agent-empty">
-                  {t(searchQ.trim() ? 'newAgent.noMatch' : poolWarnings.length > 0 ? 'newAgent.searchNoClosedWithWarn' : 'newAgent.noClosed')}
-                </p>
-              ) : (
-                visibleOlds.map((o) => {
-                  const open = matchRunningAgentSession(o, running, runningOpenCodeDirs)
-                  const selected = picked?.id === o.id && picked?.kind === o.kind
-                  const title = o.title || o.first || o.id.slice(0, 8)
-                  const snippet = o.title && o.first && o.first !== o.title ? o.first : ''
-                  return (
+            {!showNarrowPreview && timePreset === 'custom' && (
+              <div className="hist-dates">
+                <label className="hist-date-fld">
+                  <span>{t('newAgent.history.dateFrom')}</span>
+                  <input type="date" className="input" value={customFrom} onChange={(e) => setCustomFrom(e.target.value)} />
+                </label>
+                <label className="hist-date-fld">
+                  <span>{t('newAgent.history.dateTo')}</span>
+                  <input type="date" className="input" value={customTo} onChange={(e) => setCustomTo(e.target.value)} />
+                </label>
+                {(customFrom || customTo) && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setCustomFrom('')
+                      setCustomTo('')
+                    }}
+                  >
+                    {t('newAgent.history.clearDates')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className={'hist-main' + (isNarrow ? (showNarrowPreview ? ' is-preview' : ' is-list') : '')}>
+              <div
+                ref={listScrollRef}
+                className="hist-list"
+                role="listbox"
+                aria-label={t('newAgent.tab.resume')}
+                onScroll={(e) => {
+                  const el = e.currentTarget
+                  if (!isSearchMode && listMore && !loadingMore && !poolBusy && el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+                    void loadMoreList()
+                  }
+                }}
+              >
+                {activeWarnings.length > 0 && (
+                  <div className="new-agent-warn-box hist-warn" role="status">
+                    <div className="hist-warn-body">
+                      {activeWarnings.map((w) => (
+                        <p key={`${w.kind}:${w.code}`}>
+                          {t(w.code === 'sqlite3_missing' ? 'newAgent.searchWarnSqlite3' : 'newAgent.searchWarnDb', {
+                            agent: t(`newAgent.kind.${w.kind}` as 'newAgent.kind.codex'),
+                          })}
+                        </p>
+                      ))}
+                    </div>
                     <button
-                      key={o.kind + ':' + o.id}
                       type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className={'new-agent-resrow' + (selected ? ' on' : '')}
-                      onClick={() => setPicked(o)}
-                      onDoubleClick={() => {
-                        void startSession(o)
+                      className="btn btn-sm hist-warn-reload"
+                      disabled={poolBusy || bodyBusy}
+                      onClick={() => {
+                        setListNext('')
+                        setListMore(false)
+                        setPoolRetryTick((x) => x + 1)
+                        if (isSearchMode) {
+                          void runBodySearch(false)
+                        }
                       }}
                     >
-                      <span className="new-agent-res-ic">
-                        <AgentGlyph program={o.kind} />
-                      </span>
-                      <span className="new-agent-res-body">
-                        <span className="new-agent-res-top">
-                          <span className="new-agent-oldtitle">{title}</span>
-                          <span className="new-agent-oldwhen">
-                            {open
-                              ? open.match === 'possible'
-                                ? t('newAgent.maybeRunning')
-                                : t(fork && (o.kind === 'claude' || o.kind === 'codex') ? 'newAgent.running' : 'newAgent.open')
-                              : relativeTime(o.modified)}
-                          </span>
-                        </span>
-                        {/* (Its second line: how it began, its folder at the end — doc UI item 17, 11-26.) */}
-                        <span className="new-agent-res-sub">
-                          <span className="new-agent-res-snip">{snippet}</span>
-                          <span className="new-agent-res-dir" title={o.dir}>
-                            {shortDir(o.dir)}
-                          </span>
-                        </span>
-                      </span>
+                      {t('newAgent.history.reloadWarn')}
                     </button>
-                  )
-                })
-              )}
-            </div>
-            {pickedRunning?.match === 'possible' && (
-              <p className="hint" role="status">
-                {t('newAgent.maybeRunningHint')}
-              </p>
-            )}
-            {picked && canFork && (
-              <div className="field">
-                <label className="check">
-                  <input type="checkbox" checked={fork} onChange={(e) => setFork(e.target.checked)} />
-                  <span>{t('newAgent.fork')}</span>
-                </label>
-                {fork && <p className="hint">{t('fork.shared')}</p>}
+                  </div>
+                )}
+                {poolError && (visibleOlds.length > 0 || isSearchMode) && searchErrorBox}
+                {!sessId ? (
+                  <p className="hint hist-empty">{t('newAgent.resumeNeedsSession')}</p>
+                ) : poolBusy && pool === null ? (
+                  <p className="hint hist-empty">{t('common.loading')}</p>
+                ) : !isSearchMode && visibleOlds.length === 0 && dedupedBodyHits.length === 0 && poolError ? (
+                  searchErrorBox
+                ) : isSearchMode ? (
+                  <>
+                    <div className="hist-day">{t('newAgent.history.metaHits', { n: visibleOlds.length })}</div>
+                    {visibleOlds.map((o) => renderHistoryRow(o, false))}
+                    {visibleOlds.length === 0 &&
+                      !poolBusy &&
+                      !listMore &&
+                      bodyStatus === 'done' &&
+                      bodySearchSig === historyFilterSig &&
+                      dedupedBodyHits.length === 0 &&
+                      !bodyBusy &&
+                      !bodyMore && (
+                        <p className="hint hist-empty">{t('newAgent.noMatch')}</p>
+                      )}
+                    <div className="hist-day hist-day-body">
+                      <span>{t('newAgent.history.bodyHits', { n: dedupedBodyHits.length })}</span>
+                      {bodyBusy ? (
+                        <button type="button" className="hist-lnk" onClick={() => cancelBodySearch(true, true)}>
+                          {t('newAgent.history.stopSearch')}
+                        </button>
+                      ) : bodyStatus === 'stopped' || bodyStatus === 'error' ? (
+                        <button type="button" className="hist-lnk" onClick={() => void runBodySearch(false)}>
+                          {t('newAgent.history.retrySearch')}
+                        </button>
+                      ) : bodySearchDirty ? (
+                        <button type="button" className="hist-lnk" onClick={() => void runBodySearch(false)}>
+                          {t('newAgent.history.searchBodyBtn')}
+                        </button>
+                      ) : null}
+                    </div>
+                    {bodyBusy && dedupedBodyHits.length === 0 && (
+                      <p className="hint hist-status">{t('newAgent.history.searchingBody')}</p>
+                    )}
+                    {bodyStatus === 'stopped' && !bodyBusy && (
+                      <p className="hint hist-status" role="status">{t('newAgent.history.stoppedStatus')}</p>
+                    )}
+                    {bodyError && (
+                      <p className="err hist-status" role="alert">{bodyError}</p>
+                    )}
+                    {bodySkippedLong && (
+                      <p className="hint hist-status" role="status">{t('newAgent.history.skippedLongNotice')}</p>
+                    )}
+                    {dedupedBodyHits.map((h) => renderHistoryRow(h, true))}
+                    {bodySearchDirty && !bodyBusy && (
+                      <button type="button" className="hist-body-cta" onClick={() => void runBodySearch(false)}>
+                        <Search size={14} aria-hidden="true" />
+                        <span>
+                          {t(
+                            bodyStatus === 'stopped' || bodyStatus === 'error'
+                              ? 'newAgent.history.retrySearch'
+                              : 'newAgent.history.searchBodyBtn',
+                          )}
+                        </span>
+                      </button>
+                    )}
+                    <div className="hist-foot-info" role="status">
+                      {poolBusy || loadingMore || bodyBusy ? (
+                        <span>{t(bodyBusy ? 'newAgent.history.searchingBody' : 'newAgent.history.loadingMore')}</span>
+                      ) : activeSearchMore ? (
+                        <>
+                          {(activeSearchChecked > 0 || activeSearchOldest > 0) && (
+                            <span>
+                              {activeSearchChecked > 0
+                                ? activeSearchOldest > 0
+                                  ? t('newAgent.history.checkedMore', { since: formatHistorySinceDate(activeSearchOldest), n: activeSearchChecked })
+                                  : t('newAgent.history.checkedMoreNoDate', { n: activeSearchChecked })
+                                : t('newAgent.history.checkedMoreDateOnly', { since: formatHistorySinceDate(activeSearchOldest) })}
+                            </span>
+                          )}
+                          <button type="button" className="hist-lnk" onClick={handleContinueSearch}>
+                            {t('newAgent.history.continueSearch')}
+                          </button>
+                        </>
+                      ) : bodyStatus === 'stopped' || bodyStatus === 'error' ? null : activeSearchChecked > 0 ? (
+                        <span>
+                          {activeSearchOldest > 0
+                            ? t('newAgent.history.checkedAll', { since: formatHistorySinceDate(activeSearchOldest), n: activeSearchChecked })
+                            : t('newAgent.history.checkedAllNoDate', { n: activeSearchChecked })}
+                        </span>
+                      ) : activeSearchOldest > 0 ? (
+                        <span>
+                          {t('newAgent.history.checkedAllDateOnly', { since: formatHistorySinceDate(activeSearchOldest) })}
+                        </span>
+                      ) : null}
+                    </div>
+                  </>
+                ) : visibleOlds.length === 0 && autoCount === 0 && !poolBusy && !listMore ? (
+                  <p className="hint hist-empty">
+                    {t(activeWarnings.length > 0 ? 'newAgent.searchNoClosedWithWarn' : 'newAgent.noClosed')}
+                  </p>
+                ) : (
+                  <>
+                    {dayGroups.map((g) => (
+                      <div key={g.dayKey} className="hist-group">
+                        <div className="hist-day">{g.label}</div>
+                        {g.items.map((o) => renderHistoryRow(o, false))}
+                      </div>
+                    ))}
+                    {autoCount > 0 && (
+                      <div className="hist-auto-wrap">
+                        <button
+                          type="button"
+                          className="hist-auto-btn"
+                          aria-expanded={autoExpanded}
+                          onClick={() => {
+                            const next = !autoExpanded
+                            setAutoExpanded(next)
+                            if (next && autoItems.length === 0 && !autoBusy) {
+                              void loadAutoPage(false)
+                            }
+                          }}
+                        >
+                          <ChevronDown size={14} className={'hist-auto-caret' + (autoExpanded ? ' is-open' : '')} aria-hidden="true" />
+                          <span>{t('newAgent.history.autoToggle')}</span>
+                          <span className="hist-auto-n">{autoCount}</span>
+                        </button>
+                        {autoExpanded && (
+                          <div className="hist-auto-list">
+                            {autoBusy && autoItems.length === 0 && (
+                              <p className="hint hist-status">{t('common.loading')}</p>
+                            )}
+                            {autoItems.map((o) => renderHistoryRow(o, false))}
+                            {autoMore && (
+                              <button
+                                type="button"
+                                className="hist-more-btn"
+                                disabled={autoBusy}
+                                onClick={() => void loadAutoPage(true)}
+                              >
+                                {t(autoBusy ? 'newAgent.history.loadingMore' : 'newAgent.history.loadMoreAuto')}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {listMore && (
+                      <button
+                        type="button"
+                        className="hist-more-btn"
+                        disabled={loadingMore || poolBusy}
+                        onClick={() => void loadMoreList()}
+                      >
+                        {t(loadingMore ? 'newAgent.history.loadingMore' : 'newAgent.history.loadMore')}
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
-            )}
-            {picked && copying && (
-              <label className="field">
-                <span>{t('newAgent.first')}</span>
-                <textarea className="input" rows={2} value={first} placeholder={t('newAgent.firstHint')} onChange={(e) => setFirst(normalizeSendText(e.target.value))} />
-              </label>
-            )}
+              <div className="hist-pvw">{renderPreviewPane()}</div>
+            </div>
           </div>
         )}
 
@@ -3299,36 +4688,115 @@ export function NewAgentDialog({
             </p>
           )
         )}
-        <div className="dialog-actions">
-          <button type="button" className="btn" onClick={close} disabled={busy}>
-            {t('common.cancel')}
-          </button>
-          <button
-            type="submit"
-            className="btn btn-primary"
-            aria-busy={busy || waitingPreflight || undefined}
-            disabled={submitDisabled}
-          >
-            {t(
-              checkingUncertain
-                ? 'newAgent.checking'
-                : creatingSession
-                  ? 'newAgent.creatingSession'
-                  : busy || waitingPreflight
-                    ? 'newAgent.starting'
-                    : tab === 'resume' && pickedRunning && !copying
-                      ? 'newAgent.openRunning'
-                      : copying
-                        ? 'newAgent.forkGo'
-                        : tab === 'resume' || activeResume
-                          ? 'newAgent.resume'
-                          : 'newAgent.start',
-            )}
-            {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
-              <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
-            )}
-          </button>
-        </div>
+
+        {isHistoryTab ? (
+          (!isNarrow || showNarrowPreview) && (
+            <div className="hist-foot">
+              <div className="hist-foot-target">
+                {hostScopedExisting.length > 1 ? (
+                  <Menu
+                    label={t('newAgent.history.changeTarget')}
+                    heading={t('newAgent.where')}
+                    button={(open, toggle) => (
+                      <button
+                        type="button"
+                        className="hist-target-btn"
+                        aria-haspopup="menu"
+                        aria-expanded={open}
+                        disabled={busy}
+                        onClick={toggle}
+                      >
+                        <span className="hist-target-txt">{t('newAgent.history.targetIn', { target: targetSessionLabel })}</span>
+                        <ChevronDown size={13} aria-hidden="true" />
+                      </button>
+                    )}
+                    items={buildHistoryTargetMenuItems}
+                  />
+                ) : (
+                  <span className="hist-target-static">{t('newAgent.history.targetIn', { target: targetSessionLabel })}</span>
+                )}
+              </div>
+              <div className="hist-foot-acts">
+                {!isPhone && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      if (fork) setFork(false)
+                      else close()
+                    }}
+                    disabled={busy}
+                  >
+                    {t('common.cancel')}
+                  </button>
+                )}
+                {picked && canFork && !pickedDirMissing && !fork && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => {
+                      setFork(true)
+                      requestAnimationFrame(() => forkMsgRef.current?.focus())
+                    }}
+                  >
+                    {t('newAgent.history.copyResume')}
+                  </button>
+                )}
+                {fork && isPhone && (
+                  <button type="button" className="btn" disabled={busy} onClick={() => setFork(false)}>
+                    {t('common.cancel')}
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  aria-busy={busy || waitingPreflight || undefined}
+                  disabled={submitDisabled}
+                >
+                  {t(
+                    checkingUncertain
+                      ? 'newAgent.checking'
+                      : creatingSession
+                        ? 'newAgent.creatingSession'
+                        : busy || waitingPreflight
+                          ? 'newAgent.starting'
+                          : fork && canFork
+                            ? 'newAgent.history.copyStart'
+                            : pickedExactRunning
+                              ? 'newAgent.openRunning'
+                              : 'newAgent.resume',
+                  )}
+                </button>
+              </div>
+            </div>
+          )
+        ) : (
+          <div className="dialog-actions">
+            <button type="button" className="btn" onClick={close} disabled={busy}>
+              {t('common.cancel')}
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              aria-busy={busy || waitingPreflight || undefined}
+              disabled={submitDisabled}
+            >
+              {t(
+                checkingUncertain
+                  ? 'newAgent.checking'
+                  : creatingSession
+                    ? 'newAgent.creatingSession'
+                    : busy || waitingPreflight
+                      ? 'newAgent.starting'
+                      : 'newAgent.start',
+              )}
+              {tab === 'new' && !busy && !waitingPreflight && !terminalPending && !checkingUncertain && !creatingSession && (
+                <kbd className="new-agent-start-kbd" aria-hidden="true">↵</kbd>
+              )}
+            </button>
+          </div>
+        )}
       </form>
     </Dialog>
       {dirPickerOpen && hostHelperSess && (
