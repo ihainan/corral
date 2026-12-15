@@ -1216,7 +1216,7 @@ command -v tmux >/dev/null 2>&1 || { echo missing; exit 11; }
 spid=$(tcmd display-message -p -t "$sidwant" '#{pid}' 2>/dev/null | head -c 64 | tr -d '\n')
 [ -n "$spid" ] || { echo missing; exit 11; }
 [ "$spid" = "$pidwant" ] || { echo other; exit 12; }
-gwin=$(tcmd list-panes -s -t "$sidwant" -F '#{pane_id} #{window_id}' 2>/dev/null | awk -v p="$pane" '$1 == p { print $2; exit }')
+gwin=$(tcmd list-panes -s -t "$sidwant" -F '#{pane_id} #{window_id}' 2>/dev/null | awk -v p="$pane" '($1 "") == (p "") { print $2; exit }')
 if [ -z "$gwin" ]; then
   if tcmd display-message -p -t "$pane" '#{pane_id}' >/dev/null 2>&1; then
     echo other; exit 12

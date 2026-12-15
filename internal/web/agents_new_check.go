@@ -387,13 +387,13 @@ func (s *Server) replayNewAgentRun(w http.ResponseWriter, r *http.Request, sess 
 // herdr Codex fork that originally returned 502 unknown before codexForkAfter
 // ran, using the exact same herdrRewindPaneOf + codexForkOf + codexForkAfter
 // verification path as a normal fork.
-func (s *Server) reconcileCodexForkAfter(ctx context.Context, sess *term.Session, socket, pane, agentStatus string, run *newAgentRun) (state string, rewound, named bool) {
+func (s *Server) reconcileCodexForkAfter(ctx context.Context, sess *term.Session, socket, pane, agentStatus string, run *newAgentRun) (state string, rewound, cleared, named bool) {
 	s.newAgents.mu.Lock()
 	switch run.codexAfterState {
 	case 2:
-		rw, nm := run.rewound, run.named
+		rw, cl, nm := run.rewound, run.rewoundCleared, run.named
 		s.newAgents.mu.Unlock()
-		return "done", rw, nm
+		return "done", rw, cl, nm
 	case 1:
 		ch := run.codexAfterCh
 		s.newAgents.mu.Unlock()
@@ -402,11 +402,11 @@ func (s *Server) reconcileCodexForkAfter(ctx context.Context, sess *term.Session
 		select {
 		case <-ch:
 			s.newAgents.mu.Lock()
-			rw, nm := run.rewound, run.named
+			rw, cl, nm := run.rewound, run.rewoundCleared, run.named
 			s.newAgents.mu.Unlock()
-			return "done", rw, nm
+			return "done", rw, cl, nm
 		case <-waitCtx.Done():
-			return "in_progress", false, false
+			return "in_progress", false, false, false
 		}
 	}
 	run.codexAfterState = 1
@@ -414,10 +414,11 @@ func (s *Server) reconcileCodexForkAfter(ctx context.Context, sess *term.Session
 	run.codexAfterCh = ch
 	s.newAgents.mu.Unlock()
 
-	var rwDone, nmDone bool
+	var rwDone, clDone, nmDone bool
 	defer func() {
 		s.newAgents.mu.Lock()
 		run.rewound = rwDone
+		run.rewoundCleared = clDone
 		run.named = nmDone
 		run.codexAfterState = 2
 		close(ch)
@@ -427,14 +428,16 @@ func (s *Server) reconcileCodexForkAfter(ctx context.Context, sess *term.Session
 	// Only attempt catch-up when Codex is idle and we have the source session
 	// UUID so herdrRewindPaneOf/codexForkOf can verify `codex fork <src>`.
 	if run.resume == "" || (agentStatus != "" && agentStatus != herdr.StatusIdle) {
-		return "done", false, false
+		return "done", false, false, false
 	}
 	how := agentStart{
-		resume: run.resume,
-		fork:   true,
-		back:   run.rewindBack,
-		atText: run.rewindAtText,
-		clear:  run.rewindClear,
+		resume:      run.resume,
+		fork:        true,
+		back:        run.rewindBack,
+		atText:      run.rewindAtText,
+		atImages:    run.rewindAtImages,
+		hasAtImages: run.rewindHasAtImages,
+		clear:       run.rewindClear,
 	}
 	label := run.label
 	if label == "" {
@@ -448,8 +451,9 @@ func (s *Server) reconcileCodexForkAfter(ctx context.Context, sess *term.Session
 	nmDone, _ = out["named"].(bool)
 	if run.rewindBack > 0 {
 		rwDone, _ = out["rewound"].(bool)
+		clDone, _ = out["rewound_cleared"].(bool)
 	}
-	return "done", rwDone, nmDone
+	return "done", rwDone, clDone, nmDone
 }
 
 // POST /api/sessions/{id}/agents/check
@@ -600,7 +604,7 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		"pane":      p.ID,
 	}
 	if run.codexFork && !run.isTmux {
-		st, rewound, named := s.reconcileCodexForkAfter(r.Context(), sess, socket, p.ID, p.AgentStatus, run)
+		st, rewound, cleared, named := s.reconcileCodexForkAfter(r.Context(), sess, socket, p.ID, p.AgentStatus, run)
 		if st == "in_progress" {
 			writeJSON(w, http.StatusOK, map[string]any{"status": "in_progress"})
 			return
@@ -608,6 +612,7 @@ func (s *Server) apiCheckNewAgent(w http.ResponseWriter, r *http.Request) {
 		res["named"] = named
 		if run.rewindBack > 0 {
 			res["rewound"] = rewound
+			res["rewound_cleared"] = cleared
 		}
 	}
 	s.newAgents.clearUncertainForRun(who, run)

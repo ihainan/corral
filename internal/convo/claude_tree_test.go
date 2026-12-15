@@ -500,3 +500,87 @@ func TestClaudeUserTextOfFullLength(t *testing.T) {
 		t.Fatal("tool_result row matched as user text")
 	}
 }
+
+func TestClaudeRewindMessageOfAndTagStrip(t *testing.T) {
+	// 1) StripClaudeDisplayTags rules.
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"**bold** words and `code` and <b>tag</b>", "**bold** words and `code` and "},
+		{`x <a href="u">link</a> y`, "x  y"},
+		{"a <b>one <b>two</b> three</b> z", "a  three</b> z"},
+		{"<div>block</div>\nwords after the block", "words after the block"},
+		{"<div>\n  <p>hello</p>\n</div>", "<div>\n  <p>hello</p>\n</div>"},
+		{"see <Foo>inner</Foo> after", "see <Foo>inner</Foo> after"},
+		{"an <b> tag never closed", "an <b> tag never closed"},
+		{"one <br/> two <hr /> three", "one <br/> two <hr /> three"},
+		{"use Map<string, number> and List<T> here", "use Map<string, number> and List<T> here"},
+		{"k <my_tag>v</my_tag> z", "k  z"},
+		{"k <my-tag>v</my-tag> z", "k  z"},
+		{"<system-reminder>\nhidden\n</system-reminder>\nthe real words", "the real words"},
+	} {
+		if got := StripClaudeDisplayTags(tc.in); got != tc.want {
+			t.Errorf("StripClaudeDisplayTags(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2) Image-only message returns empty RefillText, [Image #18] DisplayTexts, ImageCount=1.
+	const id = "3b080653-8e02-4583-9bfe-5500bf662fe3"
+	imgOnly := fmt.Sprintf(`{"type":"user","uuid":%q,"parentUuid":null,"message":{"role":"user","content":[{"type":"text","text":"[Image #18]"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}`, id)
+	msg, ok := ClaudeRewindMessageOf([]byte(imgOnly), id)
+	if !ok || msg.RefillText != "" || msg.ImageCount != 1 || len(msg.DisplayTexts) != 1 || msg.DisplayTexts[0] != "[Image #18]" {
+		t.Fatalf("img-only ClaudeRewindMessageOf = %+v ok=%v", msg, ok)
+	}
+
+	// 3) Array form keeps <pasted_content> in primary DisplayTexts, unwraps in RefillText, and strips paired lowercase tags.
+	imgPasted := fmt.Sprintf(`{"type":"user","uuid":%q,"parentUuid":null,"message":{"role":"user","content":[{"type":"text","text":"[Image #31] read <pasted_content id=\"9a\">\nalpha\nbeta\n</pasted_content id=\"9a\">"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}`, id)
+	msgP, ok := ClaudeRewindMessageOf([]byte(imgPasted), id)
+	if !ok || !strings.Contains(msgP.DisplayTexts[0], `<pasted_content id="9a">`) || strings.Contains(msgP.RefillText, "<pasted_content") {
+		t.Fatalf("img-pasted ClaudeRewindMessageOf = %+v ok=%v", msgP, ok)
+	}
+
+	// 4) Leading <system-reminder> followed by user text is preserved as RoleUser by Claude.Feed.
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"<system-reminder>\nhidden\n</system-reminder>\nthe real words"}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"u1","message":{"role":"user","content":"<system-reminder>purely hidden</system-reminder>"}}`,
+	))
+	got := c.Since(0)
+	if len(got) != 1 || got[0].ID != "u1" || got[0].Role != RoleUser || got[0].Parts[0].Text != "the real words" || got[0].RewindDisplay != "the real words" {
+		t.Fatalf("system-reminder feed = %+v", got)
+	}
+}
+
+func TestClaudeSystemReminderNestedAndUnclosedHidden(t *testing.T) {
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"first real"}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"u1","message":{"role":"user","content":"<system-reminder>outer <system-reminder>inner</system-reminder> remaining</system-reminder>"}}`,
+		`{"type":"user","uuid":"u3","parentUuid":"u2","message":{"role":"user","content":"<system-reminder>ok</system-reminder> stray</system-reminder>"}}`,
+		`{"type":"user","uuid":"u4","parentUuid":"u3","message":{"role":"user","content":"<system-reminder>ok</system-reminder> tail <system-reminder>unclosed"}}`,
+		`{"type":"user","uuid":"u5","parentUuid":"u4","message":{"role":"user","content":"second real"}}`,
+	))
+	got := c.Since(0)
+	if len(got) != 2 || got[0].ID != "u1" || got[1].ID != "u5" {
+		t.Fatalf("nested/unclosed system-reminder leaked user entries: %+v", got)
+	}
+}
+
+func TestClaudeImageBlockOnlyMarkedNoRewind(t *testing.T) {
+	img := `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}`
+	c := NewClaude()
+	c.Feed(lines(
+		`{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":[{"type":"text","text":"[Image #18]"},`+img+`]}}`,
+		`{"type":"user","uuid":"u2","parentUuid":"u1","message":{"role":"user","content":[`+img+`]}}`,
+	))
+	got := c.Since(0)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 entries, got %+v", got)
+	}
+	if got[0].NoRewind || got[0].RewindDisplay != "[Image #18]" {
+		t.Fatalf("real Claude image-only entry should be rewindable: %+v", got[0])
+	}
+	if !got[1].NoRewind || got[1].RewindDisplay != "" {
+		t.Fatalf("image-block-only entry without text block must be marked NoRewind: %+v", got[1])
+	}
+}

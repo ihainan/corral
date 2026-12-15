@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -325,17 +326,17 @@ var codexRewindStep = 300 * time.Millisecond
 // once its input is seen holding them. Nothing pressed where its input is not
 // seen ready; nothing more where its transcript is not seen browsed. (Not
 // done: which step, logged.)
-func codexRewind(ctx context.Context, p rewindPane, back int, at string, clear bool) bool {
-	why := codexRewindDo(ctx, p, back, at, clear)
+func codexRewind(ctx context.Context, p rewindPane, back int, at string, wantImages int, hasWantImages, clear bool) (rewound, cleared bool) {
+	rewound, cleared, why := codexRewindDo(ctx, p, back, at, wantImages, hasWantImages, clear)
 	if why != "" {
-		slog.Warn("codex fork: not rewound", "step", why)
+		slog.Warn("codex fork: not rewound", "step", why, "rewound", rewound, "cleared", cleared)
 	}
-	return why == ""
+	return rewound, cleared
 }
 
-func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, clear bool) (why string) {
+func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, wantImages int, hasWantImages, clear bool) (rewound, cleared bool, why string) {
 	if back < 1 || back > codexRewindMax || strings.TrimSpace(at) == "" {
-		return "asked"
+		return false, false, "asked"
 	}
 	// (Each key only on the screen it is for, read just before; refused
 	// before it was sent, read again and pressed once it is again: pressOn —
@@ -343,48 +344,53 @@ func codexRewindDo(ctx context.Context, p rewindPane, back int, at string, clear
 	// fork4b-1, fork8-2.)
 	// Its input in front and empty, it at rest, as it is once started: not a
 	// dialog, nor at work, nor still drawing (review fork2-7).
-	atRest := func(s string) bool { return codexIdleInput(s) == nil && !strings.Contains(s, "Browsing transcript") }
-	if err := pressOn(ctx, p, 15*time.Second, atRest, "esc", false); err != nil {
-		return "esc: " + err.Error()
+	var idle string
+	atRest := func(s string) bool {
+		if codexIdleInput(s) == nil && !strings.Contains(s, "Browsing transcript") {
+			idle = s
+			return true
+		}
+		return false
 	}
+	if err := pressOn(ctx, p, 15*time.Second, atRest, "esc", false); err != nil {
+		return false, false, "esc: " + err.Error()
+	}
+	status := codexRestStatus(idle)
 	asksAgain := func(s string) bool { return strings.Contains(s, "esc again to edit previous message") }
 	if err := pressOn(ctx, p, 3*time.Second, asksAgain, "esc", false); err != nil {
-		return "esc again: " + err.Error()
+		return false, false, "esc again: " + err.Error()
 	}
 	browsing := func(s string) bool { return strings.Contains(s, "Browsing transcript") }
 	for i := 1; i < back; i++ {
 		if err := pressOn(ctx, p, 4*time.Second, browsing, "left", false); err != nil {
-			return "left: " + err.Error()
+			return false, false, "left: " + err.Error()
 		}
 		sleepCtx(ctx, codexRewindStep/2)
 	}
 	sleepCtx(ctx, codexRewindStep)
 	if err := pressOn(ctx, p, 4*time.Second, browsing, "enter", false); err != nil {
-		return "enter: " + err.Error()
+		return false, false, "enter: " + err.Error()
 	}
-	// (Its words back in its input — the first line of them, where it may be
-	// folded or cut — the transcript no longer browsed; words there, not its
-	// placeholder, which a message of a few of its letters would match.)
-	want := []rune(squeeze(strings.SplitN(strings.TrimSpace(at), "\n", 2)[0]))
-	want = want[:min(len(want), 40)]
-	holds := func(s string) bool { return codexInputHolds(s, want) }
-	if !rewindWait(ctx, p, 5*time.Second, holds) {
-		return "not seen in its input"
+	// First confirm the rewind landed in Codex's input box (first paragraph matches,
+	// even if folded/scrolled or carrying images).
+	if !rewindWait(ctx, p, 5*time.Second, func(s string) bool { return codexInputLanded(s, at, status) }) {
+		return false, false, "not seen in its input"
 	}
 	if !clear {
-		return "" // (left in its input: a picture in it, or too long for the page's)
+		return true, false, ""
 	}
-	// (Its input emptied — Ctrl+C on words there clears them, nothing else —
-	// for the page to send to: that message is put in the page's own input,
-	// to change and send, rather than left where a message from the page
-	// would be refused as words not its own.)
-	if err := pressOn(ctx, p, 2*time.Second, holds, "ctrl+c", false); err != nil {
-		return "ctrl+c: " + err.Error()
+	// Only send Ctrl+C when the full paragraph-preserved input box (minus any
+	// confirmed footer) equals the exact target message with exact image count.
+	// If it cannot be verified whole (scrolled/folded/edited/extra images), the
+	// rewind still succeeded and leaves the message safely in Codex's input box.
+	exact := func(s string) bool { return codexInputExactForClear(s, at, wantImages, hasWantImages, status) }
+	if err := pressOn(ctx, p, 2*time.Second, exact, "ctrl+c", false); err != nil {
+		return true, false, "ctrl+c skipped: " + err.Error()
 	}
 	if !rewindWait(ctx, p, 3*time.Second, func(s string) bool { return codexIdleInput(s) == nil }) {
-		return "not emptied"
+		return true, false, "not emptied"
 	}
-	return ""
+	return true, true, ""
 }
 
 // rewindWait reads the screen now and then till ok says it shows what is
@@ -496,25 +502,105 @@ func (s *Server) codexForkAfter(ctx context.Context, out map[string]any, p rewin
 	// picture's say, that nothing is to be typed over: review fork4b-7.)
 	out["named"] = codexNameCopy(ctx, p, codexForkName(label), dir)
 	if how.back > 0 {
-		out["rewound"] = codexRewind(ctx, p, how.back, how.atText, how.clear)
+		rw, cl := codexRewind(ctx, p, how.back, how.atText, how.atImages, how.hasAtImages, how.clear)
+		out["rewound"] = rw
+		out["rewound_cleared"] = cl
 	}
 }
 
-// codexInputHolds: Codex at rest, its input in front holding words that
-// begin as want does (letters, spaces squeezed out) — words, not its
-// placeholder, which a message of a few of its letters would match; its
-// footer gone or not, as words there hide its hints and a default status
-// line has none (review fork3-9: codexIdleInput takes no footer for no
-// screen of its).
-func codexInputHolds(s string, want []rune) bool {
-	if len(want) == 0 || strings.Contains(s, "Browsing transcript") || strings.Contains(s, "esc to interrupt") {
-		return false
+// codexImageTokenRe matches Codex's squeezed image placeholders ("[Image#1]",
+// "[Image#2]", ...) that Codex keeps in its input box after rewinding a
+// message with images, whereas convo/codex.go strips them via text_elements.
+var codexImageTokenRe = regexp.MustCompile(`\[Image#\d+\]`)
+
+// normParagraphs splits s into non-empty paragraphs separated by blank lines,
+// collapsing soft wraps and whitespace within each paragraph.
+func normParagraphs(s string) []string {
+	var paras []string
+	var cur strings.Builder
+	for _, line := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			if cur.Len() > 0 {
+				paras = append(paras, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteString(squeeze(line))
 	}
-	area, _, _, ok := codexInputArea(s)
+	if cur.Len() > 0 {
+		paras = append(paras, cur.String())
+	}
+	return paras
+}
+
+func firstRunes(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
+
+func stripCodexImages(paras []string) []string {
+	return normParagraphs(codexImageTokenRe.ReplaceAllString(strings.Join(paras, "\n\n"), ""))
+}
+
+// codexInputContent returns the full text in Codex's input area, including
+// trailing blank-line paragraphs unless confirmed as a footer or idle status line.
+func codexInputContent(s, status string) (string, bool) {
+	if strings.Contains(s, "Browsing transcript") || strings.Contains(s, "esc to interrupt") {
+		return "", false
+	}
+	area, foot, known, ok := codexInputArea(s)
 	if !ok || codexEmptyInput(area) {
+		return "", false
+	}
+	if foot == "" || known || (status != "" && codexDigitless(strings.TrimSpace(foot)) == codexDigitless(status)) {
+		return area, true
+	}
+	return area + "\n\n" + foot, true
+}
+
+// codexInputLanded reports whether Codex's input box shows the first paragraph
+// of the rewound message (tolerating [Image #N] tokens and folded/long text).
+func codexInputLanded(s, at, status string) bool {
+	content, ok := codexInputContent(s, status)
+	wantParas := normParagraphs(at)
+	if !ok || len(wantParas) == 0 {
 		return false
 	}
-	return strings.HasPrefix(strings.TrimPrefix(squeeze(area), "›"), string(want))
+	gotParas := normParagraphs(content)
+	if len(gotParas) > 0 && strings.HasPrefix(gotParas[0], firstRunes(wantParas[0], 40)) {
+		return true
+	}
+	gotNoImg := stripCodexImages(gotParas)
+	wantNoImg := firstRunes(codexImageTokenRe.ReplaceAllString(wantParas[0], ""), 40)
+	return wantNoImg != "" && len(gotNoImg) > 0 && strings.HasPrefix(gotNoImg[0], wantNoImg)
+}
+
+// codexInputExactForClear is the single rule authorizing Ctrl+C: every paragraph
+// of Codex's input box (minus confirmed footer) must equal at verbatim, and extra
+// [Image #N] tokens beyond literal tokens in at must equal at_images (or 0 if omitted).
+func codexInputExactForClear(s, at string, wantImages int, hasWantImages bool, status string) bool {
+	content, ok := codexInputContent(s, status)
+	wantParas := normParagraphs(at)
+	gotParas := normParagraphs(content)
+	if !ok || len(wantParas) == 0 || len(gotParas) == 0 {
+		return false
+	}
+	wantExtra := 0
+	if hasWantImages {
+		wantExtra = wantImages
+	}
+	gotImgs := len(codexImageTokenRe.FindAllStringIndex(strings.Join(gotParas, "\n"), -1))
+	wantImgs := len(codexImageTokenRe.FindAllStringIndex(strings.Join(wantParas, "\n"), -1))
+	if gotImgs-wantImgs != wantExtra {
+		return false
+	}
+	if wantExtra == 0 {
+		return slices.Equal(gotParas, wantParas)
+	}
+	return slices.Equal(stripCodexImages(gotParas), stripCodexImages(wantParas))
 }
 
 // codexHoldsOnly: Codex at rest, its input holding typed and nothing else —

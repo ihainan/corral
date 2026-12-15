@@ -178,8 +178,8 @@ const codexArgsAwk = `BEGIN { RS = "\001" } NR == 1 { next } skip { skip = 0; ne
   END {
     s = a[1]
     if (s != "" && s !~ /^[a-z][a-z0-9-]*$/) s = ""
-    if (want == "sub") print s
-    else if (s == want && length(a[2]) == 36 && a[2] ~ /^[0-9a-fA-F-]+$/) print tolower(a[2])
+    if ((want "") == "sub") print s
+    else if ((s "") == (want "") && length(a[2]) == 36 && a[2] ~ /^[0-9a-fA-F-]+$/) print tolower(a[2])
   }`
 
 var (
@@ -622,7 +622,7 @@ rec() { # pid start fg procstart sid log agent [via]
   if [ "$times" = times ] && [ -n "$6" ] && [ "${6%.jsonl}" != "$6" ]; then
     lt=$(tail -c 262144 "$6" 2>/dev/null | grep -aEo '"(timestamp|created_at)" *: *"20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]*Z"' | cut -d'"' -f4 |
       awk -v now="$(date -u +%Y-%m-%dT%H:%M:%S).999999999" '{ t = $0; sub(/Z$/, "", t); if (t !~ /\./) t = t "."; i = index(t, "."); t = substr(t, 1, i) substr(substr(t, i + 1) "000000000", 1, 9) }
-        t <= now && t > k { k = t; m = $0 } END { print m }')
+        (t "") <= (now "") && (t "") > (k "") { k = t; m = $0 } END { print m }')
   fi
   # Where its requests go and how it signs in (see claude_ep, codex_ep):
   # read where a conversation is shown, not in the rounds the list makes,
@@ -778,7 +778,7 @@ tree:*)
     _ps=$(ps -e -o pid=,ppid= 2>/dev/null || ps -o pid,ppid 2>/dev/null)
     _tree=$(printf '%s\n' "$_ps" | awk -v root="$_shell" '
       $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
-        if ($1 == root) seen_root = 1
+        if (($1 "") == (root "")) seen_root = 1
         kids[$2] = kids[$2] " " $1
       }
       END {
@@ -1084,9 +1084,9 @@ for d in $opencodes; do
     # where it runs, which no session is told for.)
     via=service
     log=$(printf '%s\n' "$ocports" | awk -v p="$pid" -v S="$svdb" 'BEGIN { n = split(S, ls, "\n"); for (k = 1; k <= n; k++) if (split(ls[k], f, "\t") == 3) db[f[1]] = f[3] }
-      $1 == p && $2 == "C" { want[$3] = 1; next } $2 == "L" { if (($3 in at) && at[$3] != $1) two[$3] = 1; at[$3] = $1 }
-      END { for (q in want) if ((q in at) && !(q in two) && (at[q] in db)) { d = db[at[q]]; if (got != "" && got != d) { print ""; exit } got = d } print got }')
-    [ -n "$log" ] || log=$(printf '%s' "$svdb" | awk -F '\t' -v p="$pid" '$2 == p { print $3; exit }')
+      ($1 "") == (p "") && ($2 "") == "C" { want[$3] = 1; next } ($2 "") == "L" { if (($3 in at) && (at[$3] "") != ($1 "")) two[$3] = 1; at[$3] = $1 }
+      END { for (q in want) if ((q in at) && !(q in two) && (at[q] in db)) { d = db[at[q]]; if ((got "") != "" && (got "") != (d "")) { print ""; exit } got = d } print got }')
+    [ -n "$log" ] || log=$(printf '%s' "$svdb" | awk -F '\t' -v p="$pid" '($2 "") == (p "") { print $3; exit }')
   fi
   [ -n "$log" ] || [ -n "$svdb" ] || continue
   stat_of "$pid" || continue
@@ -6638,8 +6638,8 @@ palette_box_ok() {
     NR == 1 { want = $0; next }
     NR == 2 { box = $0 }
     END {
-      if (want == "" || box == "") exit 1
-      if (box == want) exit 0
+      if ((want "") == "" || (box "") == "") exit 1
+      if ((box "") == (want "")) exit 0
       if (index(box, want) == 1) {
         c = substr(box, length(want) + 1, 1)
         if (c == "[" || c == "<") exit 0
@@ -10520,7 +10520,7 @@ toml_of() {
   pv=$(awk -v s="$2" -v k="$3" '
     /^[ \t]*\[/ { sec = $0; sub(/^[ \t]*\[/, "", sec); sub(/\][ \t]*$/, "", sec); next }
     { line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line)
-      if (sec != s) next
+      if ((sec "") != (s "")) next
       if (line !~ "^" k "[ \t]*=") next
       sub(/^[^=]*=[ \t]*/, "", line); gsub(/^"|"$/, "", line); print line; exit }' "$1" 2>/dev/null | head -c 200)
 }

@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.347
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /workspace/proj
+
+
+❯ plain first message
+
+● reply 00
+
+❯ [Image #12]正常环境这个提示是什么意思。
+  ⎿  [Image #12]
+
+● reply 01
+
+❯ [Image #13] look at this one
+  ⎿  [Image #13]
+
+● reply 02
+
+❯ compare [Image #14] with the other
+  ⎿  [Image #14]
+
+● reply 03
+
+❯ the picture is here [Image #15]
+  ⎿  [Image #15]
+
+● reply 04
+
+
+
+
+
+
+
+
+
+
+
+        tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ [Image #22] [Image #23] 1. first point
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on

@@ -28,7 +28,7 @@ import { formatRewindFiles, rewindDialogState, type RewindEditedFile, type Rewin
 // A Codex's copy up to before the person's message at: how many of their
 // messages from it on its transcript goes back over, its words, whether
 // another begins alike, whether it can be taken whole to the page's input.
-export type CodexRewind = { back: number; text: string; alike: boolean; clear: boolean; at: string }
+export type CodexRewind = { back: number; text: string; alike: boolean; clear: boolean; images?: number; at: string }
 
 export function ForkDialog({
   sessionId,
@@ -55,7 +55,7 @@ export function ForkDialog({
   dir: string
   name: string
   check?: () => string // (asked again as it is sent: why not now, or '')
-  onDone: (pane: string, first: string, opened?: SessionInfo, rewound?: boolean, named?: boolean, rw?: CodexRewind) => void // (rw: as counted when sent) // (opened: from a tmux session, the terminal opened on the copy's own; rewound: false where a Codex's rewind was not seen to end there)
+  onDone: (pane: string, first: string, opened?: SessionInfo, rewound?: boolean, named?: boolean, rw?: CodexRewind, rewoundCleared?: boolean) => void // (rw: as counted when sent) // (opened: from a tmux session, the terminal opened on the copy's own; rewound: false where a Codex's rewind was not seen to end there)
   onViewList?: () => void
   onClose: () => void
 }) {
@@ -97,13 +97,16 @@ export function ForkDialog({
     else setError(errorText(new ApiError(0, err.code, err.message, err.extra)))
   }
   const finishFork = async (
-    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; named?: boolean },
+    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; rewound_cleared?: boolean; named?: boolean },
     rw?: CodexRewind,
     opts?: { fromCheck?: boolean; fromDupCheck?: boolean },
   ) => {
     setUncertainRec(null)
     setDupConfirmRec(null)
-    const said = opts?.fromDupCheck ? '' : first.trim()
+    // The message still waits in the copy's own input: not put in the page's a
+    // second time. Words changed in this dialog are the user's and are kept.
+    const leftInTerm = !!rw && r.rewound_cleared === false && first.trim() === (rewind?.text ?? '').trim()
+    const said = opts?.fromDupCheck || leftInTerm ? '' : first.trim()
     if (r.tmux) {
       // (From a tmux session: the copy in a tmux session of its own, a terminal opened on it here — as a new agent's.)
       let opened: SessionInfo
@@ -120,10 +123,10 @@ export function ForkDialog({
         setCheckingUncertain(false)
         return
       }
-      onDone('', said, opened, r.rewound, r.named, rw)
+      onDone('', said, opened, r.rewound, r.named, rw, r.rewound_cleared)
       return
     }
-    onDone(r.pane ?? '', said, undefined, r.rewound, r.named, rw)
+    onDone(r.pane ?? '', said, undefined, r.rewound, r.named, rw, r.rewound_cleared)
   }
   const recheckUncertain = async (rec: UncertainNewAgentRef, fromDup = false) => {
     if (busy || !rec.key) return
@@ -204,12 +207,12 @@ export function ForkDialog({
       resume: source,
       fork: true,
       at: at ?? '',
-      ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear } : {}),
+      ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear, at_images: rw.images ?? 0 } : {}),
       ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
     const reqKey = keyOf(JSON.stringify(body))
     try {
-      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; named?: boolean }>('POST', `/api/sessions/${sessionId}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; rewound_cleared?: boolean; named?: boolean }>('POST', `/api/sessions/${sessionId}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
       await finishFork(r, rw)
     } catch (err) {
       if (err instanceof ApiError && err.code === 'recent_uncertain') {
@@ -536,6 +539,8 @@ export function LinkParentDialog({ sessionId, child, parents, onClose, onLinked 
 
 export interface RewindTarget {
   sessionId: string
+  hostId: number
+  draftKey: string
   pane: string
   terminalId?: string
   pid: number
@@ -581,13 +586,15 @@ export function RewindDialog({
 }: {
   target: RewindTarget
   hasDraft?: boolean
-  onDone: (text: string, warning?: string, restoredFiles?: number) => void
+  onDone: (text: string, warning: string | undefined, restoredFiles: number | undefined, images: string[] | undefined, missingImages: number | undefined, origin: RewindTarget) => void
   onRefresh: () => void
   onClose: () => void
 }) {
   const [mode, setMode] = useState<RewindMode>('conversation')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const onDoneRef = useRef(onDone)
+  onDoneRef.current = onDone
   const files = target.files ?? []
   const state = rewindDialogState(mode, files.length)
   const fileSummary = formatRewindFiles(files)
@@ -596,27 +603,28 @@ export function RewindDialog({
     if (busy) return
     setBusy(true)
     setError('')
+    const pinned = target
     const restoreCode = state.mode === 'code'
     const body: Record<string, unknown> = {
-      pane: target.pane,
-      terminal_id: target.terminalId ?? '',
-      pid: target.pid,
-      start: target.start,
-      session: target.session,
-      message_id: target.messageId,
+      pane: pinned.pane,
+      terminal_id: pinned.terminalId ?? '',
+      pid: pinned.pid,
+      start: pinned.start,
+      session: pinned.session,
+      message_id: pinned.messageId,
     }
     if (restoreCode) {
       body.restore_code = true
       body.files = files.map((f) => f.path)
     }
     try {
-      const r = await api<{ ok: boolean; text?: string; warning?: string; restored_code?: boolean }>(
+      const r = await api<{ ok: boolean; text?: string; images?: string[]; missing_images?: number; warning?: string; restored_code?: boolean }>(
         'POST',
-        `/api/sessions/${encodeURIComponent(target.sessionId)}/conversation/rewind`,
+        `/api/sessions/${encodeURIComponent(pinned.sessionId)}/conversation/rewind`,
         body,
         { timeoutMs: 60000 },
       )
-      onDone(r.text ?? target.text, r.warning, restoreCode ? files.length : 0)
+      onDoneRef.current(r.text ?? pinned.text, r.warning, restoreCode ? files.length : 0, r.images, r.missing_images, pinned)
     } catch (err) {
       if (err instanceof ApiError) {
         if (isPaneOwnershipErrorCode(err.code)) {

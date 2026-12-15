@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { File as FileIcon, FileText, Image as ImageIcon, RotateCw, X } from 'lucide-react'
 import { t } from '../i18n'
-import { attachedIn, keepAttached, pastesIn, type Attached } from './drafts'
+import { attachedIn, keepAttached, keepAttachedBatch, pastesIn, type Attached } from './drafts'
 import { Dialog, DialogHead } from '../components/ui'
 import { lookAt, useObjectURL } from './picture'
+import { ATTACH_FILE_LABEL_RE } from './rewindFiles'
 
 // Files put up from a composer: a label in the draft (sent as the path),
 // and over the box a chip each — its picture small, its name, its whole
@@ -31,7 +32,7 @@ export function labelName(name: string): string {
 // (11-13: a file's label is its number alone, its name on its card — "[文件 4]"; one of
 // before, with its name, still known in a draft kept since. A picture's, "[图片 3]", as
 // the pasted picture's was: words typed so are no file lost.)
-export const ATTACH_LABEL = /\[(?:图片|文件|Attached (?:image|file)) #[0-9a-zA-Z_-]+[：:] ?[^\]\n]{1,60}\]|\[(?:文件|File) \d+(?:-[0-9a-z]+)?\]/g
+export const ATTACH_LABEL = ATTACH_FILE_LABEL_RE
 
 
 // (A picture pasted is named "image.png" by the browser, every one alike:
@@ -46,6 +47,29 @@ export function attach(f: File, path: string, quoted: string, host: number): str
   const name = labelName(f.name || (image ? 'image' : 'file'))
   const a = keepAttached({ send: quoted, path, name, image, host, size: f.size }, (n) => (image && GENERIC.test(name) ? t('attach.imageN', { n }) : t(image ? 'attach.image' : 'attach.file', { n, name })))
   return a.label
+}
+
+// attachHostImage registers an existing image file on the remote host (e.g.
+// restored by Claude Code Rewind from "[Image: source: <path>]") so it shows
+// as an attachment chip in the composer and expands to its path on send.
+export function attachHostImage(path: string, quoted: string, host: number): string {
+  return attachHostImages([{ path, quoted }], host)[0] ?? ''
+}
+
+// attachHostImages registers multiple restored host images in a single batch so
+// later items never evict earlier ones from the attachment cache before the
+// composer draft references them.
+export function attachHostImages(items: readonly { path: string; quoted: string }[], host: number): string[] {
+  if (items.length === 0) return []
+  const batch = items.map(({ path, quoted }) => {
+    const base = path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'image'
+    const name = labelName(base)
+    return {
+      item: { send: quoted, path, name, image: true, host },
+      label: (n: string | number) => (GENERIC.test(name) ? t('attach.imageN', { n }) : t('attach.image', { n, name })),
+    }
+  })
+  return keepAttachedBatch(batch).map((a) => a.label)
 }
 
 // takeOut is the draft without a file's label (and the space put after it).

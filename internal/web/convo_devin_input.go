@@ -361,10 +361,10 @@ END {
     opt_n++
   }
   if (opt_n < 2 || sel_n != 1 || !has_ad || sel_target == "") exit 1
-  if (sel_target == want) exit 0
+  if ((sel_target "") == (want "")) exit 0
   if (index(want, "\t") == 0) {
     tp = index(sel_target, "\t")
-    if (tp > 0 && substr(sel_target, 1, tp - 1) == want) {
+    if (tp > 0 && (substr(sel_target, 1, tp - 1) "") == (want "")) {
       sc = substr(sel_target, tp + 1)
       lsc = tolower(sc)
       if (index(sc, "\342\206\220") == 0 && lsc !~ /(^|[^a-z])(always|session|workspace|project|directory|permanent|forever)([^a-z]|$)/) exit 0

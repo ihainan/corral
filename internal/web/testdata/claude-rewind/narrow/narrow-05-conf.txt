@@ -1,0 +1,24 @@
+
+
+❯ the last message
+
+● reply 27
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the conversation to the point
+  before you sent this message:
+
+  │ emoji 🚀 and  zero width 　 wide space
+  │ (4h ago)
+
+  The conversation goes back to before this
+  message.
+  The code will be unchanged.
+
+  ❯ 1. Restore conversation
+    2. Summarize from here
+    3. Summarize up to here
+    4. Never mind
+
+  enter to confirm · esc to go back

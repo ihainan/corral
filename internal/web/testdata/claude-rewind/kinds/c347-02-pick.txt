@@ -1,0 +1,45 @@
+
+● reply 27
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to the point before…
+
+    ↑ 11 more
+    starts after blank lines
+    ⚠ No code restore
+
+    word00 word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 w…
+    ⚠ No code restore
+
+    这是一条很长的中文消息用来看截断的位置这是一条很长的中文消息用来看截断的位置这是一条很长的中文消息…
+    ⚠ No code restore
+
+    1. one…
+    ⚠ No code restore
+
+    look at this log 1. one…
+    ⚠ No code restore
+
+    **bold** words and `code` and
+    ⚠ No code restore
+
+    two  spaces   and       tab
+    ⚠ No code restore
+
+    emoji 🚀 and  zero width 　 wide space
+    ⚠ No code restore
+
+    /review the diff
+    ⚠ No code restore
+
+    /compact
+    ⚠ No code restore
+
+  ❯ ! ls -la
+    ⚠ No code restore
+
+
+    ↓ 2 more
+
+  ↑/↓ to navigate · enter to continue · esc to cancel

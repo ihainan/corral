@@ -1,0 +1,24 @@
+
+● reply 27
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to
+  the point before…
+
+    ↑ 19 more
+    /review the diff
+    ⚠ No code restore
+
+    /compact
+    ⚠ No code restore
+
+    ! ls -la
+    ⚠ No code restore
+
+  ❯ the last message
+    ⚠ No code restore
+
+    ↓ 1 more
+
+  enter to continue · esc to cancel

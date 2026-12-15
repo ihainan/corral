@@ -1,0 +1,45 @@
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /workspace/proj
+
+
+❯ plain first message
+
+● reply 00
+
+❯ [Image #12]正常环境这个提示是什么意思。
+  ⎿  [Image #12]
+
+● reply 01
+
+❯ [Image #13] look at this one
+  ⎿  [Image #13]
+
+● reply 02
+
+❯ compare [Image #14] with the other
+  ⎿  [Image #14]
+
+● reply 03
+
+❯ the picture is here [Image #15]
+  ⎿  [Image #15]
+
+● reply 04
+
+❯ [Image #16] [Image #17] 1. first point
+  ⎿  [Image #16]
+  ⎿  [Image #17]
+
+● reply 05
+
+❯ [Image #18]
+  ⎿  [Image #18]
+
+● reply 06
+                                                                                       ctrl+g to edit in Vim
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ [Image #22]
+
+  words on the third line
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on
