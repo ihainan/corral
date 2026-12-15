@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
-import { appBadge, applySessionStatePush, forgetSessions, useWaitingCount, useWaitingTitle } from './terminal/agents'
+import { appBadge, applySessionStatePush, forgetSessions, setExitedAgentsEnabled, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
 import { AUTH_EVENT, clearUserStorage, readLastStoredUserId, setStorageUser, storageUser } from './storage'
 import { onPushSessionState, setPushEventsActive } from './terminal/pushEvents'
@@ -106,6 +106,7 @@ export function App() {
   useEffect(() => subscribeLang(() => setLangTick((n) => n + 1)), [])
   const patchBoot = useCallback((p: Partial<Bootstrap>) => {
     if (p.default_language !== undefined) applyDefaultLanguage(p.default_language)
+    if (p.exited_agents !== undefined) setExitedAgentsEnabled(!!p.exited_agents)
     setBoot((prev) => (prev ? { ...prev, ...p } : prev))
   }, [])
   useEffect(() => {
@@ -141,6 +142,7 @@ export function App() {
     api<Bootstrap>('GET', '/api/bootstrap', undefined, { timeoutMs: 20000 })
       .then((b) => {
         applyDefaultLanguage(b.default_language)
+        setExitedAgentsEnabled(!!b.exited_agents)
         loadedVersion.current = b.version
         if (b.user) {
           const lastUid = readLastStoredUserId()

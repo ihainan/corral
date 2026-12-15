@@ -14,7 +14,9 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -26,6 +28,9 @@ type SSHServer struct {
 	ln             net.Listener
 	mu             sync.Mutex
 	conns          []net.Conn
+	closed         bool
+	pgids          map[int]struct{}
+	execWG         sync.WaitGroup
 	Execs          []string
 	cfg            *ssh.ServerConfig
 	user, pass     string
@@ -147,6 +152,11 @@ func StartSSHServer(t *testing.T, user, password, sftpRoot string) *SSHServer {
 				return
 			}
 			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				c.Close()
+				return
+			}
 			s.accepts++
 			reject := s.rejectDials
 			cfg := s.cfg
@@ -251,10 +261,55 @@ var errAuth = authErr{}
 func (s *SSHServer) Close() {
 	s.ln.Close()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, c := range s.conns {
+	s.closed = true
+	conns := s.conns
+	s.conns = nil
+	for pgid := range s.pgids {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
 		c.Close()
 	}
+	s.execWG.Wait()
+}
+
+type trackedChannel struct {
+	ssh.Channel
+	srv *SSHServer
+}
+
+func (s *SSHServer) beginExec() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.execWG.Add(1)
+	return true
+}
+
+func (s *SSHServer) endExec() {
+	s.execWG.Done()
+}
+
+func (s *SSHServer) trackPGID(pgid int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.pgids == nil {
+		s.pgids = make(map[int]struct{})
+	}
+	s.pgids[pgid] = struct{}{}
+	return true
+}
+
+func (s *SSHServer) untrackPGID(pgid int) {
+	s.mu.Lock()
+	delete(s.pgids, pgid)
+	s.mu.Unlock()
 }
 
 func (s *SSHServer) serve(c net.Conn, cfg *ssh.ServerConfig, root string) {
@@ -329,7 +384,7 @@ func (s *SSHServer) session(ch ssh.Channel, reqs <-chan *ssh.Request, root strin
 						if run := onExec(cmd); run != nil {
 							r.Reply(true, nil)
 							go ssh.DiscardRequests(reqs)
-							run(ch)
+							run(trackedChannel{Channel: ch, srv: s})
 							return
 						}
 					}
@@ -444,29 +499,60 @@ func directStreamLocal(nc ssh.NewChannel) {
 
 // ShellExec runs exec requests that match through the local sh, with HOME set
 // to home and extra environment entries, like a real host would. Others fall
-// back to the default echoing shell.
+// back to the default echoing shell. Each command runs in its own process
+// group and is killed as a whole group when the SSHServer closes.
 func ShellExec(home string, match func(cmd string) bool, env ...string) func(cmd string) func(ssh.Channel) {
 	return func(cmd string) func(ssh.Channel) {
 		if !match(cmd) {
 			return nil
 		}
 		return func(ch ssh.Channel) {
+			var srv *SSHServer
+			if tc, ok := ch.(trackedChannel); ok {
+				srv = tc.srv
+			}
+			if srv != nil {
+				if !srv.beginExec() {
+					ch.CloseWrite()
+					ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+					return
+				}
+				defer srv.endExec()
+			}
 			c := exec.Command("sh", "-c", cmd)
 			c.Dir = home
 			c.Env = append([]string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}, env...)
+			c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			c.WaitDelay = 500 * time.Millisecond
 			c.Stdout = ch
 			c.Stderr = ch.Stderr()
 			// The channel's input goes to the command, as with sshd; the copy is
 			// not waited for, so a client that never closes its input cannot hold
 			// up the command's end.
-			if in, err := c.StdinPipe(); err == nil {
+			in, inErr := c.StdinPipe()
+			if err := c.Start(); err != nil {
+				if inErr == nil {
+					in.Close()
+				}
+				ch.CloseWrite()
+				ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+				return
+			}
+			pgid := c.Process.Pid
+			if inErr == nil {
 				go func() {
 					io.Copy(in, ch)
 					in.Close()
 				}()
 			}
+			if srv != nil {
+				if !srv.trackPGID(pgid) {
+					_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				}
+				defer srv.untrackPGID(pgid)
+			}
 			status := byte(0)
-			if err := c.Run(); err != nil {
+			if err := c.Wait(); err != nil {
 				status = 1
 				var ee *exec.ExitError
 				if errors.As(err, &ee) && ee.ExitCode() > 0 {

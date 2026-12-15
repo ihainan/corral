@@ -26,6 +26,8 @@ const (
 	CodeTooLong       = "speech_too_long"
 	CodeQuotaExceeded = "speech_quota_exceeded"
 	CodeBusy          = "speech_busy"
+	CodeProviderAuth  = "speech_provider_auth"
+	CodeProviderQuota = "speech_provider_quota"
 	CodeUpstreamError = "speech_upstream_error"
 	CodeTimeout       = "speech_timeout"
 
@@ -93,7 +95,7 @@ func (e *CallError) UserMessage() string {
 		switch {
 		case e.UpstreamStatus == http.StatusUnauthorized || e.UpstreamStatus == http.StatusForbidden:
 			return "speech recognition authentication failed; contact your administrator or check your API key"
-		case e.UpstreamStatus == http.StatusPaymentRequired:
+		case e.UpstreamStatus == http.StatusPaymentRequired || e.Code == CodeProviderQuota:
 			return "speech recognition account balance or quota is insufficient; contact your administrator or check your account"
 		case e.UpstreamStatus == http.StatusTooManyRequests:
 			return "speech recognition service is rate-limited; please try again later"
@@ -437,8 +439,21 @@ func doUpstreamRequest(client *http.Client, req *http.Request) ([]byte, *CallErr
 		if len(detail) > 512 {
 			detail = detail[:512]
 		}
+		code := CodeUpstreamError
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			code = CodeProviderAuth
+		case http.StatusPaymentRequired:
+			code = CodeProviderQuota
+		case http.StatusTooManyRequests:
+			// OpenAI reports an exhausted balance as 429 with
+			// error.code "insufficient_quota"; retrying cannot help.
+			if strings.Contains(string(raw), "insufficient_quota") {
+				code = CodeProviderQuota
+			}
+		}
 		return nil, &CallError{
-			Code:           CodeUpstreamError,
+			Code:           code,
 			HTTPStatus:     http.StatusBadGateway,
 			UpstreamStatus: resp.StatusCode,
 			Kind:           "upstream_status",

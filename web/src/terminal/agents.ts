@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, type HerdrAgent, type HerdrSummary, type Host, type SessionInfo, type TmuxSummary } from '../api'
+import type { ExitedAgentItem } from '../api'
 import { getPrefs, usePrefs } from '../prefs'
 import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, watchPushHosts } from './pushEvents'
 import { agentsNextPollDelay, allVisibleHostsCovered, createAgentsHintCoalescer } from './pushEventsLogic'
@@ -122,9 +123,38 @@ function isMuxSummary(m: SessionInfo['meta']): m is HerdrSummary | TmuxSummary {
   return !!m && (m.t === 'herdr' || m.t === 'tmux')
 }
 
-export function listAgents(sessions: SessionInfo[], now = Date.now()): { rows: AgentRow[]; others: SessionInfo[] } {
+export function listAgents(
+  sessions: SessionInfo[],
+  now = Date.now(),
+  standaloneExited: readonly ExitedAgentItem[] = lastStandaloneExited,
+): { rows: AgentRow[]; others: SessionInfo[] } {
   const byKey = new Map<string, AgentRow>()
+  const seenInstances = new Set<string>()
   const others: SessionInfo[] = []
+  const putRow = (s: SessionInfo, a: HerdrAgent, wsMeta: { ws: string; wsId: string; wsNum?: number; wsAutoRename?: boolean }, m: HerdrSummary | TmuxSummary, hostReconnecting: boolean) => {
+    const baseKey = agentKey(s, a.pane_id)
+    const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
+    let key = baseKey
+    const had = byKey.get(baseKey)
+    if (had) {
+      if (a.exited && (!had.a.exited || (a.instance_id && had.a.instance_id !== a.instance_id))) {
+        key = `exited-row|${baseKey}|${a.instance_id || a.since || byKey.size}`
+      } else if (!a.exited && had.a.exited) {
+        // Live row takes the canonical pane key; shift older exited row to its instance key.
+        const movedKey = `exited-row|${baseKey}|${had.a.instance_id || had.a.since || byKey.size}`
+        byKey.set(movedKey, { ...had, key: movedKey })
+        byKey.delete(baseKey)
+      } else if (!((had.lost || had.reconnecting) && !m.lost && !hostReconnecting)) {
+        return
+      }
+    }
+    if (a.instance_id) seenInstances.add(`${s.host_id}|${a.instance_id}`)
+    if (hostReconnecting) {
+      byKey.set(key, { key, s, a, ...wsMeta, status: 'unknown', reconnecting: true, last: known === 'unknown' ? undefined : known })
+    } else {
+      byKey.set(key, m.lost ? { key, s, a, ...wsMeta, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known } : { key, s, a, ...wsMeta, ...withBg(key, a, known, now) })
+    }
+  }
   for (const s of sessions) {
     const m = s.meta
     const hasSummary = (s.persistence === 'herdr' && m?.t === 'herdr') || (s.persistence === 'tmux' && m?.t === 'tmux')
@@ -134,26 +164,62 @@ export function listAgents(sessions: SessionInfo[], now = Date.now()): { rows: A
     }
     let added = 0
     const hostReconnecting = s.state === 'reconnecting'
+    // Process live agents before exited agents so live agents always own the canonical pane key.
+    const liveItems: { w: (typeof m.workspaces)[number]; a: HerdrAgent }[] = []
+    const exitedItems: { w: (typeof m.workspaces)[number]; a: HerdrAgent }[] = []
     for (const w of m.workspaces) {
       for (const a of w.agents) {
         added++
-        const key = agentKey(s, a.pane_id)
-        const had = byKey.get(key)
-        // (Of two tabs' word, a live running summary's over one lost or reconnecting.)
-        if (had && !((had.lost || had.reconnecting) && !m.lost && !hostReconnecting)) continue
-        const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
-        const wsMeta = { ws: w.label, wsId: w.id, wsNum: w.number, wsAutoRename: w.auto_rename }
-        if (hostReconnecting) {
-          byKey.set(key, { key, s, a, ...wsMeta, status: 'unknown', reconnecting: true, last: known === 'unknown' ? undefined : known })
-        } else {
-          byKey.set(key, m.lost ? { key, s, a, ...wsMeta, status: 'unknown', lost: true, lostAt: m.lost_at, last: known === 'unknown' ? undefined : known } : { key, s, a, ...wsMeta, ...withBg(key, a, known, now) })
-        }
+        if (a.exited) exitedItems.push({ w, a })
+        else liveItems.push({ w, a })
       }
+    }
+    for (const { w, a } of liveItems) {
+      putRow(s, a, { ws: w.label, wsId: w.id, wsNum: w.number, wsAutoRename: w.auto_rename }, m, hostReconnecting)
+    }
+    for (const { w, a } of exitedItems) {
+      putRow(s, a, { ws: w.label, wsId: w.id, wsNum: w.number, wsAutoRename: w.auto_rename }, m, hostReconnecting)
     }
     // A tmux session with no agent panes stays in "others" so users can still open it.
     if (s.persistence === 'tmux' && added === 0) {
       others.push(s)
     }
+  }
+  // Merge standalone exited agents (e.g. single-pane tmux sessions that exited or
+  // records recovered after gateway restart whose session is not currently open).
+  for (const item of standaloneExited) {
+    const a = item.agent
+    if (!a || !a.exited) continue
+    const instId = a.instance_id || `${item.backend}:${item.host_id}:${a.pane_id}:${a.since ?? 0}`
+    const dedupKey = `${item.host_id}|${instId}`
+    if (seenInstances.has(dedupKey)) continue
+    seenInstances.add(dedupKey)
+    const key = `exited-inst|${item.host_id}|${instId}`
+    const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'idle'
+    const syntheticSession: SessionInfo = {
+      id: `exited:${item.host_id}:${instId}`,
+      host_id: item.host_id,
+      host_name: item.host_name,
+      state: 'running',
+      created_at: a.since ?? 0,
+      viewers: 0,
+      cols: 80,
+      rows: 24,
+      title: a.title || item.mux_session || a.agent,
+      persistence: item.backend,
+      mux_session: item.mux_session || '',
+      watching: 0,
+      standalone_exited: true,
+    }
+    byKey.set(key, {
+      key,
+      s: syntheticSession,
+      a,
+      ws: item.workspace_label || item.mux_session || '',
+      wsId: item.workspace_id || `@exited-${a.pane_id || instId}`,
+      wsNum: item.workspace_num,
+      status: known,
+    })
   }
   const rows = [...byKey.values()]
   // (Of one status, the latest to change first.)
@@ -203,6 +269,75 @@ export function markRead(list: SessionInfo[], at: number) {
 // (The last list read, for this page's life: a tab opened later starts from
 // it rather than from nothing, so its list does not appear a moment later.)
 let lastList: SessionInfo[] | null = null
+let lastStandaloneExited: ExitedAgentItem[] = []
+let exitedAgentsEnabledFlag = false
+let exitedAsking = false
+let exitedAgain = false
+
+export function setExitedAgentsEnabled(enabled: boolean) {
+  const prev = exitedAgentsEnabledFlag
+  exitedAgentsEnabledFlag = enabled
+  if (!enabled && lastStandaloneExited.length > 0) {
+    lastStandaloneExited = []
+    if (lastList) {
+      const prevAt = listReadAt.get(lastList) ?? 0
+      lastList = [...lastList]
+      markRead(lastList, prevAt)
+    }
+    told()
+  } else if (enabled && !prev && lastList !== null) {
+    refreshExitedAgents()
+  }
+}
+
+export function isExitedAgentsEnabled(): boolean {
+  return exitedAgentsEnabledFlag
+}
+
+export function noteExitedAgents(items: ExitedAgentItem[], notify = false) {
+  lastStandaloneExited = Array.isArray(items) ? items : []
+  if (notify) {
+    if (lastList) {
+      const prevAt = listReadAt.get(lastList) ?? 0
+      lastList = [...lastList]
+      markRead(lastList, prevAt)
+    }
+    told()
+  }
+}
+
+// Fetch standalone exited agents independently from /api/sessions so a slow or
+// failing /api/exited-agents call never blocks the live sessions poll, and skip
+// it completely when CORRAL_EXITED_AGENTS is disabled.
+export function refreshExitedAgents(): void {
+  if (!exitedAgentsEnabledFlag) return
+  if (exitedAsking) {
+    exitedAgain = true
+    return
+  }
+  exitedAsking = true
+  void api<{ enabled?: boolean; agents?: ExitedAgentItem[] }>('GET', '/api/exited-agents', undefined, { timeoutMs: 15000 })
+    .then((ex) => {
+      if (!ex) return
+      if (ex.enabled === false) {
+        setExitedAgentsEnabled(false)
+        return
+      }
+      if (Array.isArray(ex.agents)) {
+        noteExitedAgents(ex.agents, true)
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      exitedAsking = false
+      if (exitedAgain && exitedAgentsEnabledFlag) {
+        exitedAgain = false
+        refreshExitedAgents()
+      } else {
+        exitedAgain = false
+      }
+    })
+}
 
 let visibleHostIds: number[] | null = null
 const visibleHostListeners = new Set<() => void>()
@@ -216,6 +351,8 @@ export function noteVisibleHosts(ids: number[]) {
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetSessions() {
   lastList = null
+  lastStandaloneExited = []
+  exitedAgain = false
   visibleHostIds = null
   herdrGens.clear()
   listFailed = false
@@ -704,6 +841,7 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
       if (asking) return
       asking = true
       let at = 0
+      refreshExitedAgents()
       api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, onResponse: (r) => (at = readAt(r)) })
         .then((l) => {
           if (stopped) return
@@ -939,11 +1077,12 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       asking = true
       // (One that never comes back, as after a network change, is given up: the next goes.)
       let at = 0
+      refreshExitedAgents()
       api<SessionInfo[]>('GET', '/api/sessions', undefined, { timeoutMs: 15000, onResponse: (r) => (at = readAt(r)) })
         .then((l) => {
           if (stopped) return
           noteSessions(l, at)
-          setSessions(lastList)
+          setSessions(lastList ? [...lastList] : lastList)
           setFailed(false)
           syncWatch()
         })

@@ -256,8 +256,8 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
         )
           .filter(({ row: r }) => matchQuery(search, rowTitle(r), r.s.host_name, r.ws, r.a.cwd, r.a.agent))
           .map(({ row: r }): Item => {
-            const bgTasks = r.a.bg_agent_list?.map((x) => ({ kind: 'agent', agent: x.agent, live: true }))
-            const bgCmds = r.a.bg_cmds ? { n: r.a.bg_cmds } : undefined
+            const bgTasks = r.a.bg_agent_list?.map((x) => ({ kind: 'agent', id: x.id, agent: x.agent, task: x.task, live: true }))
+            const bgCmds = r.a.bg_cmds ? { n: r.a.bg_cmds, list: r.a.bg_cmd_list, tasks: r.a.bg_cmd_tasks } : undefined
             const st = agentPaletteStatus({
               status: r.status,
               lost: r.lost,

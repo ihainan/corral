@@ -19,7 +19,7 @@ import (
 // and success, when there is none; one that cannot be told there or not,
 // as under a folder that cannot be searched, or cannot be read, fails).
 // Fixed text.
-const KeysCommand = `sh -c 'f="${HERDR_CONFIG_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr/config.toml}"; [ -e "$f" ] && exec head -c 65536 "$f"; d=$(dirname "$f"); while [ ! -d "$d" ] && [ "$d" != / ] && [ "$d" != . ]; do d=$(dirname "$d"); done; [ -x "$d" ] || exit 1; exit 0'`
+const KeysCommand = `sh -c 'f="${HERDR_CONFIG_PATH:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr/config.toml}"; [ -e "$f" ] && exec head -c 65536 -- "$f"; d=$f; n=0; while [ -n "$d" ] && [ ! -d "$d" ] && [ "$d" != / ] && [ "$d" != . ] && [ "$n" -lt 64 ]; do p=$d; while [ "$d" != / ] && [ "${d%/}" != "$d" ]; do d=${d%/}; done; case $d in */*) d=${d%/*}; while [ "$d" != / ] && [ "${d%/}" != "$d" ]; do d=${d%/}; done; [ -n "$d" ] || d=/ ;; *) d=. ;; esac; [ "$d" = "$p" ] && break; n=$((n + 1)); done; [ -n "$d" ] && [ -d "$d" ] && [ -x "$d" ] || exit 1; exit 0'`
 
 const keysLimit = 64 << 10
 

@@ -16,7 +16,7 @@ import { ReconnectBanner } from './ReconnectBanner'
 import { asHeld, buildAgentGroups, buildHostFilterChips, dayStart, formatIdleFoldLabel, hostFilterAriaKey, IDLE_CHILDREN_KEEP, idleFoldKey, isLiveBlocked, listOrder, mergeAndSortChildren, migrateLegacyGroupIds, otherWaitingAgents, pinned, rowMatchesQuery, showWhenParentCollapsed, sliceFoldedGroup, splitIdleChildEntries, splitRowTasks, todoReasonOf, type AgentGroup, type ChildRowEntry, type ConvoListRow, type OrderOpts, type RowCmds, type RowTask, visibleChildTasks, waitingBannerTarget } from './agentOrder'
 import { attachFilterStrip, revealFocusedFilterChip } from './filterStrip'
 import { resolvePaneHeader } from './agentTabPolicy'
-import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isBgBadgeCoveredByRunningStrip, isHostTitleCut, parentChildCounts, parentToggleLabels, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, shouldKeepBgSheetOpen, shouldShowHeaderBgBadge, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
+import { buildWorkItems, collapsedParentCounts, conversationRunningItems, countBgWork, createIdleExpandedStore, createOpenTaskRegistry, filterHostCmds, formatBgRunningNote, isHostTitleCut, parentChildCounts, parentToggleLabels, reconcileBgSummaryWithRunning, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveBgCmdPanel, resolveHeaderBgBadge, shouldKeepBgSheetOpen, shouldShowHeaderBgNote, shouldShowRunningStrip, shouldSuppressHeaderBgStatus, stampAgeMs, summarizeBgTasks, type AgentBgTasks, type BgCmdExitInfo, type ParentChildCounts, type RedirectFile } from './sideState'
 import { bgTaskState, formatBgTaskTime, formatBgTaskTipTime, formatRunningWorkSummary, formatTasksSummary, formatWorkPanelKindLabel } from './bgTaskFormat'
 import { Confirm, copyText, Dialog, DialogHead, isCoarse, Menu, MenuLayer, swallowNextClick, useToast, type MenuItem } from '../components/ui'
 import { shouldCloseOnScroll } from '../components/popoverScroll'
@@ -167,7 +167,8 @@ export interface ConvoAgent {
   other?: string // the program in the pane, when it is not Claude Code
   program?: string // the program in the pane, for its icon
   interrupted?: boolean // latest ended turn was interrupted by the user
-  exited?: boolean // latest ended turn is an explicit exit (/exit, /quit, Goodbye!)
+  exited?: boolean // latest ended turn is an explicit exit (/exit, /quit, Goodbye!) or process exit
+  exitAbnormal?: boolean // process exited abnormally (non-zero exit code / signal / crash / unknown mid-work)
   since?: number // reconciled status-change timestamp (shared with sidebar row)
 }
 
@@ -1024,7 +1025,7 @@ export function ConversationView({
   // What it left running in the background: shared with the sidebar/phone list
   // via resolveAgentBgTasks/summarizeBgTasks so header badge counts, overflow,
   // and entries match the list across working, blocked, and idle states.
-  const bgSummary = useMemo(
+  const rawBgSummary = useMemo(
     () =>
       agent?.bgTasks ??
       (agent
@@ -1037,6 +1038,7 @@ export function ConversationView({
     [agent, convo.status, convo.failing, convo.running, convo.endedCmds, convo.bgCmds],
   )
   const runningItems = useMemo(() => conversationRunningItems(convo.running, agent?.tasks), [convo.running, agent?.tasks])
+  const bgSummary = useMemo(() => reconcileBgSummaryWithRunning(rawBgSummary, runningItems), [rawBgSummary, runningItems])
   const hostCmds = useMemo(
     () => (agent?.cmds && agent.status !== 'blocked' ? filterHostCmds(agent.cmds, runningItems) : undefined),
     [agent?.cmds, agent?.status, runningItems],
@@ -2236,6 +2238,18 @@ export function ConversationView({
   else if (convo.status === 'none') {
     if (shouldHideConvoNoneForAsk(convo.reason, !!ask, pending.length)) {
       body = null
+    } else if (agent?.exited) {
+      const exitedBody = agent.exitAbnormal
+        ? (agent.failed ? failedWhy(agent.failed) : '') || t('convo.failed.exit_unknown')
+        : t('agents.exitedSend')
+      body = (
+        <ConvoEmptyState
+          icon={<AgentIcon program={stateProgram} size={40} />}
+          title={t('convo.status.exited')}
+          body={exitedBody}
+          action={selfKey?.startsWith('exited-inst|') ? undefined : terminalAction}
+        />
+      )
     } else {
       const noneCopy = convoNoneCopy(convo.reason, agent, convo.bind?.agent)
       const effectiveNoneKey: I18nKey =
@@ -2400,18 +2414,17 @@ export function ConversationView({
     convoStatus: convo.status,
     runningCount: runningItems.length,
   })
-  const bgCoveredByRunningStrip = isBgBadgeCoveredByRunningStrip({
+  const headerBgBadge = resolveHeaderBgBadge({
     runningStripShown: showRunning,
     bgSummary,
     runningItems,
-  })
-  const showBgBadge = shouldShowHeaderBgBadge({
-    bgCount: bgSummary.count,
     hasStopNote: !!stop,
     hasConvo: !!convo.of,
     convoStatus: convo.status,
-    coveredByRunningStrip: bgCoveredByRunningStrip,
   })
+  const showBgBadge = headerBgBadge.mode !== 'none'
+  const showLiveBgBadge = headerBgBadge.mode === 'live'
+  const bgCoveredByRunningStrip = headerBgBadge.allLiveCoveredByStrip
   let status = ''
   if (agent && barDisplay) {
     if (answered && waits) {
@@ -2419,7 +2432,7 @@ export function ConversationView({
     } else if (barDisplay.primary === 'blocked') {
       status = t('convo.status.blocked')
     } else if (barDisplay.primary === 'failed') {
-      status = t('convo.status.failed')
+      status = agent.exited && agent.exitAbnormal ? failedWhy(agent.failed || 'exit_unknown') : t('convo.status.failed')
     } else if (barDisplay.primary === 'stale') {
       status = t('convo.status.bgStale')
     } else if (barDisplay.primary === 'done') {
@@ -2433,9 +2446,12 @@ export function ConversationView({
             : 'convo.status.working',
       )
     } else if (barDisplay.primary === 'bg') {
-      if (!showBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')
+      if (!showLiveBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')
     } else if (barDisplay.primary === 'idle') {
-      status = t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
+      status =
+        agent.exited && agent.exitAbnormal
+          ? failedWhy(agent.failed || 'exit_unknown')
+          : t(agent.exited ? 'convo.status.exited' : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
     } else {
       status = t(
         agent.exited
@@ -2447,8 +2463,8 @@ export function ConversationView({
     }
   }
   const barBgNote =
-    agent && shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
-      ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: agent.tasks, bgOverflow: agent.bgTasks?.overflowCount }), t, 'convo.status.bg')
+    agent && shouldShowHeaderBgNote({ bgBadgeShown: showLiveBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
+      ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: bgSummary.tasks ?? agent.tasks, bgOverflow: bgSummary.overflowCount }), t, 'convo.status.bg')
       : ''
   let workedFor = ''
   // (Not while compacting idle: the time since the person's last word is not how long that takes.)
@@ -2606,7 +2622,7 @@ export function ConversationView({
       setDockOpen(true)
     },
     onRunning: (id) => {
-      const taskHit = bgSummary.tasks?.find((x) => x.id === id)
+      const taskHit = bgSummary.tasks?.find((x) => x.id === id || (x.kind === 'agent' && !!x.agent && x.task === id))
       if (taskHit) {
         openBgTask(taskHit)
         return
@@ -2864,7 +2880,7 @@ export function ConversationView({
             }
             if (
               shouldSuppressHeaderBgStatus({
-                bgBadgeShown: showBgBadge,
+                bgBadgeShown: showLiveBgBadge,
                 coveredByRunningStrip: bgCoveredByRunningStrip,
                 barPrimary: barDisplay?.primary,
                 failing: convo.failing,
@@ -2910,7 +2926,8 @@ export function ConversationView({
             return <span className={cls} title={barBgNote ? `${status} · ${barBgNote}` : undefined}>{says}</span>
           })()}
           {showBgBadge && (() => {
-            const singleOnly = bgSummary.live.length === 1 && bgSummary.ended.length === 0 && bgOverflowCount === 0
+            const isEndedBadge = headerBgBadge.mode === 'ended'
+            const singleOnly = !isEndedBadge && bgSummary.live.length === 1 && bgSummary.ended.length === 0 && bgOverflowCount === 0
             const singleItem = singleOnly ? bgSummary.live[0] : null
             const expanded = singleItem
               ? singleItem.kind === 'agent'
@@ -2919,12 +2936,16 @@ export function ConversationView({
               : dockable && convo.status === 'ready'
                 ? dockInfoVisible
                 : bgSheetOpen
-            const badgeLabel = t(bgSummary.count === 1 ? 'convo.bgBadgeShow1' : 'convo.bgBadgeShow', { n: bgSummary.count })
+            const badgeCount = headerBgBadge.count
+            const badgeLabel = isEndedBadge
+              ? t(badgeCount === 1 ? 'convo.bgBadgeEndedShow1' : 'convo.bgBadgeEndedShow', { n: badgeCount })
+              : t(badgeCount === 1 ? 'convo.bgBadgeShow1' : 'convo.bgBadgeShow', { n: badgeCount })
             return (
               <button
                 type="button"
-                className="convo-bar-bg"
+                className={'convo-bar-bg' + (isEndedBadge ? ' is-ended' : '')}
                 data-bg-toggle
+                data-bg-mode={headerBgBadge.mode}
                 data-card-toggle
                 aria-haspopup="dialog"
                 aria-expanded={expanded}
@@ -2953,8 +2974,8 @@ export function ConversationView({
                   setBgSheet((open) => !open)
                 }}
               >
-                <span className="convo-bar-bg-dot" aria-hidden="true" />
-                <span>{t('convo.bgBadge', { n: bgSummary.count })}</span>
+                {!isEndedBadge && <span className="convo-bar-bg-dot" aria-hidden="true" />}
+                <span>{t(isEndedBadge ? 'convo.bgBadgeEnded' : 'convo.bgBadge', { n: badgeCount })}</span>
               </button>
             )
           })()}
@@ -6280,7 +6301,11 @@ const FAILED_KINDS: Record<string, I18nKey> = {
 }
 export const failedWhy = (kind: string) => {
   if (kind.startsWith('exit_code:')) return t('convo.failed.exit_code', { code: kind.slice('exit_code:'.length) })
-  if (kind.startsWith('exit_signal:')) return t('convo.failed.exit_signal', { signal: kind.slice('exit_signal:'.length) })
+  if (kind.startsWith('exit_signal:')) {
+    const sig = kind.slice('exit_signal:'.length)
+    return /^\d+$/.test(sig) ? t('convo.failed.exit_signal_num', { signal: sig }) : t('convo.failed.exit_signal', { signal: sig })
+  }
+  if (kind === 'exit_unknown') return t('convo.failed.exit_unknown')
   if (kind === 'crash') return t('convo.failed.crash')
   return t(FAILED_KINDS[kind] ?? 'convo.failed.unknown')
 }
@@ -7389,6 +7414,8 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
           // (Its state by one mark — shared with the top agent tabs via resolveAgentDisplayStatus.)
           const failed = display.primary === 'failed' ? r.failed : undefined
           const interrupted = !r.lost && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.interrupted
+          const exitAbnormal = !r.lost && !r.reconnecting && !!r.exited && !!r.exitAbnormal
+          const exitFailKind = exitAbnormal ? r.failed || 'exit_unknown' : undefined
           const exited = !r.lost && !r.reconnecting && !failed && !display.hasBg && !display.bgStale && r.status !== 'blocked' && r.status !== 'working' && !!r.exited
           // (At rest, nothing to say of it but when; interrupted/exited turns explicitly say so.)
           const said = (display.primary !== 'idle' && display.primary !== 'unknown') || interrupted || exited
@@ -7446,7 +7473,12 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                   </span>
                 )}
                 {exitedTag && (
-                  <span className="convo-list-exited" data-exited="">
+                  <span
+                    className={'convo-list-exited' + (exitAbnormal ? ' is-abnormal' : '')}
+                    data-exited=""
+                    data-exit-abnormal={exitAbnormal ? '1' : undefined}
+                    title={exitFailKind ? failedWhy(exitFailKind) : undefined}
+                  >
                     {t('convo.status.exited')}
                   </span>
                 )}
@@ -7635,8 +7667,8 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                   </span>
                 )}
                 {r.status === 'blocked' && r.now && <span className="convo-list-now is-blocked">{r.now}</span>}
-                {failed && <span className="convo-list-now is-failed">{failedWhy(failed)}</span>}
-                {!(r.status === 'blocked' && r.now) && !failed && r.worktree && (
+                {(failed || (exited && exitFailKind)) && <span className="convo-list-now is-failed">{failedWhy((failed || exitFailKind)!)}</span>}
+                {!(r.status === 'blocked' && r.now) && !failed && !(exited && exitFailKind) && r.worktree && (
                   <span className="convo-list-now convo-list-wt" title={r.worktree.title}>
                     <GitFork size={11} className="convo-list-wt-ic" aria-hidden="true" />
                     <span className="convo-list-wt-text">{r.worktree.label}</span>

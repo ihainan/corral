@@ -584,17 +584,28 @@ func (a *waitAlerts) resetDoneCount(tag string) {
 	delete(a.sentDone, tag)
 }
 
-// takeSentDone resets the consecutive completion counter for tag and pops the
-// last delivered completion alert (if any) so the caller can retract it on
-// other devices via a quiet "handled" replacement.
-func (a *waitAlerts) takeSentDone(tag string) *waitAlert {
+// takeSentDoneForInstance resets the consecutive completion counter for tag and
+// pops the last delivered completion alert ONLY when it matches agentInstanceID:
+//   - Viewing a historical exited record (isExited=true) NEVER cancels a newer
+//     live instance's completion notification on the same pane (only matches when
+//     both sides carry the same non-empty agentInstanceID).
+//   - Viewing a live instance (isExited=false) skips popping if both sides carry
+//     distinct non-empty agentInstanceID values.
+func (a *waitAlerts) takeSentDoneForInstance(tag, agentInstanceID string, isExited bool) *waitAlert {
 	if tag == "" {
 		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.consecutiveDones, tag)
 	al := a.sentDone[tag]
+	if isExited {
+		if al == nil || agentInstanceID == "" || al.agentInstanceID != agentInstanceID {
+			return nil
+		}
+	} else if al != nil && agentInstanceID != "" && al.agentInstanceID != "" && al.agentInstanceID != agentInstanceID {
+		return nil
+	}
+	delete(a.consecutiveDones, tag)
 	delete(a.sentDone, tag)
 	return al
 }
@@ -659,6 +670,7 @@ type waitAlert struct {
 	parentZh           string
 	subagent           bool
 	instanceID         string // resolved Claude pending tool_use / released subagent instance ID
+	agentInstanceID    string // exited-agent process instance ID (inst_*) when available
 	promptKind         string
 	promptTool         string
 	logPath            string
@@ -1160,15 +1172,36 @@ func (s *Server) notePaneInput(sessionID, paneID string) {
 // retracts any previously delivered completion notification on other devices
 // using the existing quiet "handled" replacement mechanism.
 func (s *Server) onPaneMarkedSeen(sess *term.Session, pane string) {
+	s.onInstanceMarkedSeen(sess, pane, "", false)
+}
+
+// onInstanceMarkedSeen scopes completion-notification retraction to a specific
+// agent instance so marking a historical exited record seen never retracts a
+// newer live instance's completion alert on the same pane (N13).
+func (s *Server) onInstanceMarkedSeen(sess *term.Session, pane, agentInstanceID string, isExited bool) {
 	if s == nil || sess == nil || pane == "" {
 		return
 	}
 	tag := s.paneAlertTag(sess, pane)
-	al := s.waitAlerts.takeSentDone(tag)
+	al := s.waitAlerts.takeSentDoneForInstance(tag, agentInstanceID, isExited)
 	if al == nil || (s.notifier == nil && getSendAlertHook() == nil) {
 		return
 	}
 	s.sendHandledReplacement(al, agentAddress(sess.ID, pane))
+}
+
+func (s *Server) currentPaneInstanceID(sess *term.Session, pane string) string {
+	if s == nil || sess == nil || pane == "" || !s.exitedAgentsEnabled() {
+		return ""
+	}
+	switch sess.CurrentPersistence() {
+	case store.PersistHerdr:
+		return s.herdrSocks.liveInstanceID(sess.ID, pane)
+	case store.PersistTmux:
+		return s.tmuxWatch.liveInstanceID(sess.ID, pane)
+	default:
+		return ""
+	}
 }
 
 // forgetPaneWait stops any pending wait timer and deletes per-pane input state
@@ -1185,15 +1218,22 @@ func (s *Server) forgetPaneWait(sessionID, paneID string) {
 }
 
 // noteHerdrPaneEvent inspects a herdr event envelope: only real input events
-// (pane_input / pane.input) update lastInput, and pane close events clean up
-// per-pane records. Ordinary pane_updated metadata events are ignored.
+// (pane_input / pane.input) update lastInput, pane move events migrate stable
+// instance mappings, and pane close/exit events clean up per-pane records.
+// Ordinary pane_updated metadata events are ignored.
 func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessage) {
 	isInput := false
 	isClosed := false
 	isExited := false
+	isMoved := false
 	switch event {
 	case "pane_input", "pane.input":
 		isInput = true
+	case "pane_moved", "pane.moved":
+		if !s.exitedAgentsEnabled() {
+			return
+		}
+		isMoved = true
 	case "pane_exited", "pane.exited":
 		if !s.exitedAgentsEnabled() {
 			return
@@ -1205,9 +1245,48 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	default:
 		return
 	}
-	// Decode only pane identity first (identical to 9344b4eb) so unexpected
-	// extra fields (e.g. string "exit_code":"1") on pane_closed / pane_removed
-	// or pane_exited NEVER fail unmarshaling or skip cleanup.
+	if isMoved {
+		if !s.exitedAgentsEnabled() {
+			return
+		}
+		var mv struct {
+			PreviousPaneID string `json:"previous_pane_id"`
+			OldPaneID      string `json:"old_pane_id"`
+			NewPaneID      string `json:"new_pane_id"`
+			PaneID         string `json:"pane_id"`
+			Pane           *struct {
+				PaneID string `json:"pane_id"`
+				ID     string `json:"id"`
+			} `json:"pane"`
+		}
+		if json.Unmarshal(data, &mv) != nil {
+			return
+		}
+		prevID := mv.PreviousPaneID
+		if prevID == "" {
+			prevID = mv.OldPaneID
+		}
+		newID := mv.NewPaneID
+		if newID == "" {
+			newID = mv.PaneID
+		}
+		if mv.Pane != nil && newID == "" {
+			if mv.Pane.PaneID != "" {
+				newID = mv.Pane.PaneID
+			} else {
+				newID = mv.Pane.ID
+			}
+		}
+		termID := parseHerdrTerminalID(data)
+		if prevID != "" && newID != "" {
+			s.herdrSocks.recordPaneMove(sessionID, prevID, newID, sanitizeTermID(termID))
+		}
+		return
+	}
+	// Decode only pane identity first (identical to 9344b4eb / origin/main) so
+	// unexpected extra fields (e.g. string "exit_code":"1" or numeric
+	// "terminal_id":123) on pane_closed / pane_removed / pane_exited NEVER fail
+	// unmarshaling or skip cleanup.
 	var base struct {
 		PaneID string `json:"pane_id"`
 		Pane   *struct {
@@ -1219,7 +1298,7 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 		return
 	}
 	pid := base.PaneID
-	if pid == "" && base.Pane != nil {
+	if base.Pane != nil && pid == "" {
 		if base.Pane.PaneID != "" {
 			pid = base.Pane.PaneID
 		} else {
@@ -1232,16 +1311,54 @@ func (s *Server) noteHerdrPaneEvent(sessionID, event string, data json.RawMessag
 	if isInput {
 		s.notePaneInput(sessionID, pid)
 	} else if isClosed {
-		if isExited {
-			exitCode, sigStr, reason := parseHerdrExitMetadata(data)
-			s.herdrSocks.recordExit(sessionID, pid, exitCode, sigStr, reason)
+		if s.exitedAgentsEnabled() {
+			termID := sanitizeTermID(parseHerdrTerminalID(data))
+			if isExited {
+				exitCode, sigStr, reason := parseHerdrExitMetadata(data)
+				s.herdrSocks.recordExitEvent(s, sessionID, pid, termID, exitCode, sigStr, reason)
+			} else {
+				s.herdrSocks.notePaneClosedEvent(sessionID, pid, termID)
+			}
 		}
-		// Do not clearExit on pane_closed / pane_removed: herdr emits pane_removed
-		// right after pane_exited when removing the exited pane, and decorateExits
-		// retains the exited record until seen/TTL or replaced by a new agent.
+		// Do not clear exited records on pane_closed / pane_removed: herdr emits
+		// pane_removed right after pane_exited when removing the exited pane.
 		s.forgetPaneWait(sessionID, pid)
 		s.codexPerms.forgetSessionPane(s, sessionID, pid)
 	}
+}
+
+// parseHerdrTerminalID tolerantly extracts a string terminal_id from a herdr
+// event payload (top-level or nested under "pane"), ignoring non-string types
+// (e.g. numbers) so malformed or unexpected terminal_id types never break
+// event handling or notification cleanup.
+func parseHerdrTerminalID(data json.RawMessage) string {
+	var raw struct {
+		TerminalID json.RawMessage `json:"terminal_id"`
+		Pane       *struct {
+			TerminalID json.RawMessage `json:"terminal_id"`
+		} `json:"pane"`
+	}
+	if json.Unmarshal(data, &raw) != nil {
+		return ""
+	}
+	decodeStr := func(b json.RawMessage) string {
+		b = bytes.TrimSpace(b)
+		if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+			return ""
+		}
+		var s string
+		if json.Unmarshal(b, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if s := decodeStr(raw.TerminalID); s != "" {
+		return s
+	}
+	if raw.Pane != nil {
+		return decodeStr(raw.Pane.TerminalID)
+	}
+	return ""
 }
 
 func parseTolerantExitCode(raw json.RawMessage) *int {
@@ -2020,20 +2137,21 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 					s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 				} else if sent && upgraded && doneCountN > 0 {
 					s.waitAlerts.commitDoneSent(tag, sess.ID, doneCountN, &waitAlert{
-						tag:      tag,
-						user:     sess.OwnerID,
-						session:  sess.ID,
-						pane:     tr.Pane.ID,
-						subagent: note.Subagent,
-						taskEn:   who.taskEn,
-						taskZh:   who.taskZh,
-						ctxEn:    who.ctxEn,
-						ctxZh:    who.ctxZh,
-						host:     who.host,
-						agentEn:  who.agentEn,
-						agentZh:  who.agentZh,
-						parentEn: who.parentEn,
-						parentZh: who.parentZh,
+						tag:             tag,
+						user:            sess.OwnerID,
+						session:         sess.ID,
+						pane:            tr.Pane.ID,
+						subagent:        note.Subagent,
+						agentInstanceID: s.currentPaneInstanceID(sess, tr.Pane.ID),
+						taskEn:          who.taskEn,
+						taskZh:          who.taskZh,
+						ctxEn:           who.ctxEn,
+						ctxZh:           who.ctxZh,
+						host:            who.host,
+						agentEn:         who.agentEn,
+						agentZh:         who.agentZh,
+						parentEn:        who.parentEn,
+						parentZh:        who.parentZh,
 					})
 				}
 			}()
@@ -2279,20 +2397,21 @@ func (s *Server) onHerdrTransition(sess *term.Session, h *store.Host, tr herdr.T
 				s.releaseDoneNotifyRound(sess.ID, tr.Pane.ID, watcherID, round, roundStart)
 			} else if doneCountN > 0 {
 				s.waitAlerts.commitDoneSent(tag, sess.ID, doneCountN, &waitAlert{
-					tag:      tag,
-					user:     sess.OwnerID,
-					session:  sess.ID,
-					pane:     tr.Pane.ID,
-					subagent: isSub,
-					taskEn:   who.taskEn,
-					taskZh:   who.taskZh,
-					ctxEn:    who.ctxEn,
-					ctxZh:    who.ctxZh,
-					host:     who.host,
-					agentEn:  who.agentEn,
-					agentZh:  who.agentZh,
-					parentEn: who.parentEn,
-					parentZh: who.parentZh,
+					tag:             tag,
+					user:            sess.OwnerID,
+					session:         sess.ID,
+					pane:            tr.Pane.ID,
+					subagent:        isSub,
+					agentInstanceID: s.currentPaneInstanceID(sess, tr.Pane.ID),
+					taskEn:          who.taskEn,
+					taskZh:          who.taskZh,
+					ctxEn:           who.ctxEn,
+					ctxZh:           who.ctxZh,
+					host:            who.host,
+					agentEn:         who.agentEn,
+					agentZh:         who.agentZh,
+					parentEn:        who.parentEn,
+					parentZh:        who.parentZh,
 				})
 			}
 		}()

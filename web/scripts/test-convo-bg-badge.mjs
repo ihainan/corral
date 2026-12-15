@@ -30,6 +30,11 @@ const {
   liveRowCmds,
   mergeRowTasks,
   agentStatusMark,
+  countBgWork,
+  buildWorkItems,
+  reconcileBgSummaryWithRunning,
+  countUncoveredLiveBgItems,
+  resolveHeaderBgBadge,
 } = side
 
 function makeSharedFixture() {
@@ -365,7 +370,7 @@ for (const state of ['working', 'blocked', 'idle']) {
     false,
     'header status text must not be replaced by hostCmds background command count',
   )
-  assert.ok(convoTsx.includes('className="convo-bar-bg"'), 'header must render persistent .convo-bar-bg badge')
+  assert.ok(convoTsx.includes("'convo-bar-bg' + (isEndedBadge ? ' is-ended' : '')"), 'header must render .convo-bar-bg with .is-ended variant for ended-only badge')
   assert.match(
     convoTsx,
     /const showRunning = shouldShowRunningStrip\(\{\s*termShown,\s*convoStatus:\s*convo\.status,\s*runningCount:\s*runningItems\.length,\s*\}\)/,
@@ -373,26 +378,21 @@ for (const state of ['working', 'blocked', 'idle']) {
   )
   assert.match(
     convoTsx,
-    /const bgCoveredByRunningStrip = isBgBadgeCoveredByRunningStrip\(\{\s*runningStripShown:\s*showRunning,\s*bgSummary,\s*runningItems,\s*\}\)/,
-    'Conversation.tsx must compute bgCoveredByRunningStrip via isBgBadgeCoveredByRunningStrip',
-  )
-  assert.match(
-    convoTsx,
-    /const showBgBadge = shouldShowHeaderBgBadge\(\{\s*bgCount:\s*bgSummary\.count,\s*hasStopNote:\s*!!stop,\s*hasConvo:\s*!!convo\.of,\s*convoStatus:\s*convo\.status,\s*coveredByRunningStrip:\s*bgCoveredByRunningStrip,\s*\}\)/,
-    'Conversation.tsx must compute showBgBadge via single-source shouldShowHeaderBgBadge',
+    /const headerBgBadge = resolveHeaderBgBadge\(\{\s*runningStripShown:\s*showRunning,\s*bgSummary,\s*runningItems,\s*hasStopNote:\s*!!stop,\s*hasConvo:\s*!!convo\.of,\s*convoStatus:\s*convo\.status,\s*\}\)/,
+    'Conversation.tsx must compute headerBgBadge via single-source resolveHeaderBgBadge',
   )
   assert.ok(convoTsx.includes('{showBgBadge && (() => {'), 'badge JSX must reuse showBgBadge')
   assert.ok(
-    convoTsx.includes("else if (barDisplay.primary === 'bg') {\n      if (!showBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')"),
-    'header status must omit convo.status.bg when badge or running strip covers bg work',
+    convoTsx.includes("else if (barDisplay.primary === 'bg') {\n      if (!showLiveBgBadge && !bgCoveredByRunningStrip) status = t('convo.status.bg')"),
+    'header status must omit convo.status.bg when live badge or running strip covers bg work',
   )
   assert.ok(
-    convoTsx.includes('shouldShowHeaderBgNote({ bgBadgeShown: showBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })'),
-    'barBgNote must be gated by shouldShowHeaderBgNote using showBgBadge and bgCoveredByRunningStrip',
+    convoTsx.includes('shouldShowHeaderBgNote({ bgBadgeShown: showLiveBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })'),
+    'barBgNote must be gated by shouldShowHeaderBgNote using showLiveBgBadge and bgCoveredByRunningStrip',
   )
   assert.match(
     convoTsx,
-    /shouldSuppressHeaderBgStatus\(\{\s*bgBadgeShown:\s*showBgBadge,\s*coveredByRunningStrip:\s*bgCoveredByRunningStrip,\s*barPrimary:\s*barDisplay\?\.primary,\s*failing:\s*convo\.failing,\s*hasStopNote:\s*!!stop,\s*\}\)\s*\)\s*\{\s*return null\s*\}/,
+    /shouldSuppressHeaderBgStatus\(\{\s*bgBadgeShown:\s*showLiveBgBadge,\s*coveredByRunningStrip:\s*bgCoveredByRunningStrip,\s*barPrimary:\s*barDisplay\?\.primary,\s*failing:\s*convo\.failing,\s*hasStopNote:\s*!!stop,\s*\}\)\s*\)\s*\{\s*return null\s*\}/,
     'Conversation.tsx must return null for .convo-bar-status when shouldSuppressHeaderBgStatus is true so no empty container or dot remains',
   )
   assert.ok(
@@ -407,7 +407,15 @@ for (const state of ['working', 'blocked', 'idle']) {
   assert.ok(convoTsx.includes('bgSummary.live.length === 1 && bgSummary.ended.length === 0'), 'single-item direct-open preserved')
   assert.ok(cardTsx.includes('export function BgTasksList'), 'shared BgTasksList exported from sessionCard.tsx')
   assert.ok(cardTsx.includes('splitIdleChildEntries'), 'BgTasksList must reuse list ended-command folding rule')
-  for (const key of ['convo.bgBadge', 'convo.bgBadgeShow', 'convo.bgBadgeShow1', 'convo.bgListTitle']) {
+  for (const key of [
+    'convo.bgBadge',
+    'convo.bgBadgeShow',
+    'convo.bgBadgeShow1',
+    'convo.bgBadgeEnded',
+    'convo.bgBadgeEndedShow',
+    'convo.bgBadgeEndedShow1',
+    'convo.bgListTitle',
+  ]) {
     const matches = i18nTs.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))?.length ?? 0
     assert.equal(matches, 2, `i18n key ${key} must exist in both zh and en`)
   }
@@ -679,6 +687,421 @@ for (const state of ['working', 'blocked', 'idle']) {
     assert.equal(rPartial.showRunning, true)
     assert.equal(rPartial.covered, false, 'partial strip coverage must NOT hide header badge')
     assert.equal(rPartial.showBadge, true, 'header badge must stay visible when any live subagent is missing from strip')
+  }
+}
+
+// 9. Promoted CLI subagents (Codex, Claude Code, Devin, OpenCode, Antigravity):
+//    Single-source coverage & deduplication across header badge, running strip,
+//    reconcileBgSummaryWithRunning, summarizeBgTasks, parentChildCounts,
+//    splitRowTasks, countBgWork, and buildWorkItems.
+{
+  const nowMs = Date.now()
+  const startedMs = nowMs - 7 * 60 * 1000 - 15 * 1000
+  const startedIso = new Date(startedMs).toISOString()
+  const clis = [
+    { cli: 'agy', sid: '11111111-2222-4333-8444-555555555501', cmd: 'agy --conversation 11111111-2222-4333-8444-555555555501 -p "Resume Neon with round-5"' },
+    { cli: 'codex', sid: '22222222-3333-4444-8555-666666666602', cmd: 'codex exec "Review authentication PR"' },
+    { cli: 'claude', sid: '33333333-4444-4555-8666-777777777703', cmd: 'claude -p "Audit database migrations"' },
+    { cli: 'devin', sid: '44444444-5555-4666-8777-888888888804', cmd: 'devin -p "Investigate flaky CI job"' },
+    { cli: 'opencode', sid: '55555555-6666-4777-8888-999999999905', cmd: 'opencode run "Refactor parser helpers"' },
+  ]
+
+  for (const { cli, sid, cmd } of clis) {
+    const taskId = `b-${cli}-1`
+    // Realistic server-shaped herdr bg_cmd_list before CLI promotion
+    const staleBgTasks = summarizeBgTasks(
+      rowTasks([], {
+        n: 1,
+        list: [{ task: taskId, title: cmd, desc: `Resume ${cli} subagent task`, since: startedMs, out: `/tmp/${taskId}.output` }],
+      }),
+    )
+    // Realistic agent.tasks after CLI promotion (subagent UUID id + original cmd task ID)
+    const promotedAgentTasks = rowTasks([
+      { id: sid, what: `Resume ${cli} subagent task`, since: startedMs, agent: cli, task: taskId, cmd },
+    ])
+    // Conversation log still had raw cmd, upgraded by conversationRunningItems via promotedAgentTasks
+    const runningItems = conversationRunningItems(
+      [{ id: taskId, kind: 'cmd', what: `Resume ${cli} subagent task`, cmd, ts: startedIso, out: `/tmp/${taskId}.output` }],
+      promotedAgentTasks,
+    )
+    assert.equal(runningItems.length, 1, `${cli}: runningItems must have 1 upgraded item`)
+    assert.equal(runningItems[0].kind, 'agent', `${cli}: runningItems[0] must be upgraded to kind=agent`)
+    assert.equal(runningItems[0].id, sid, `${cli}: runningItems[0] id must be CLI session id`)
+    assert.equal(runningItems[0].task, taskId, `${cli}: runningItems[0] must retain original cmd task id`)
+
+    // (a) Direct coverage check even when bgSummary.live still carries the unpromoted cmd entry
+    assert.equal(
+      isBgBadgeCoveredByRunningStrip({ runningStripShown: true, bgSummary: staleBgTasks, runningItems }),
+      true,
+      `${cli}: bgSummary.live cmd promoted to runningItems CLI subagent must be covered (hide header badge)`,
+    )
+
+    // (b) Direct coverage check when bgSummary.live carries an agent keyed by original task id
+    const taskIdKeyedSummary = {
+      ...staleBgTasks,
+      live: [{ kind: 'agent', id: taskId, name: `Resume ${cli} subagent task`, agent: cli, since: startedMs, live: true }],
+    }
+    assert.equal(
+      isBgBadgeCoveredByRunningStrip({ runningStripShown: true, bgSummary: taskIdKeyedSummary, runningItems }),
+      true,
+      `${cli}: bgSummary.live agent keyed by original task ID must match runningItems promoted CLI`,
+    )
+
+    // (c) reconcileBgSummaryWithRunning upgrades staleBgTasks to the promoted CLI subagent
+    assert.equal(typeof reconcileBgSummaryWithRunning, 'function', 'reconcileBgSummaryWithRunning must be exported')
+    const reconciled = reconcileBgSummaryWithRunning(staleBgTasks, runningItems)
+    assert.equal(reconciled.count, 1, `${cli}: reconciled count must remain 1`)
+    assert.equal(reconciled.live.length, 1, `${cli}: reconciled live must have 1 item`)
+    assert.equal(reconciled.live[0].kind, 'agent', `${cli}: reconciled item must be upgraded to kind=agent`)
+    assert.equal(reconciled.live[0].id, sid, `${cli}: reconciled item id must be CLI session id`)
+    assert.equal(reconciled.live[0].agent, cli, `${cli}: reconciled item agent must preserve CLI kind`)
+    assert.equal(reconciled.live[0].task, taskId, `${cli}: reconciled item task must preserve original cmd task id`)
+
+    // (d) Mixed with an ordinary plain background command -> NOT covered, badge count = 2 (no double count)
+    const mixedStaleBg = summarizeBgTasks(
+      rowTasks([], {
+        n: 2,
+        list: [
+          { task: taskId, title: cmd, desc: `Resume ${cli} subagent task`, since: startedMs },
+          { task: 'b-plain', title: 'pnpm run dev', desc: 'Watch dev server', since: startedMs + 1000 },
+        ],
+      }),
+    )
+    const mixedRunning = conversationRunningItems(
+      [
+        { id: taskId, kind: 'cmd', what: `Resume ${cli} subagent task`, cmd, ts: startedIso },
+        { id: 'b-plain', kind: 'cmd', what: 'Watch dev server', cmd: 'pnpm run dev', ts: new Date(startedMs + 1000).toISOString() },
+      ],
+      promotedAgentTasks,
+    )
+    assert.equal(
+      isBgBadgeCoveredByRunningStrip({ runningStripShown: true, bgSummary: mixedStaleBg, runningItems: mixedRunning }),
+      false,
+      `${cli}: mixed promoted CLI + plain cmd must NOT hide header badge`,
+    )
+    // Even if plain cmd is host-only (not in runningItems), mixed work MUST keep badge visible
+    assert.equal(
+      isBgBadgeCoveredByRunningStrip({ runningStripShown: true, bgSummary: mixedStaleBg, runningItems }),
+      false,
+      `${cli}: host-only plain cmd alongside promoted CLI must NOT hide header badge`,
+    )
+    const mixedReconciled = reconcileBgSummaryWithRunning(mixedStaleBg, mixedRunning)
+    assert.equal(mixedReconciled.count, 2, `${cli}: mixed reconciled count must be 2`)
+    assert.deepEqual(
+      mixedReconciled.live.map((x) => `${x.kind}:${x.id}`),
+      [`agent:${sid}`, 'cmd:b-plain'],
+      `${cli}: mixed reconciled live must upgrade promoted cmd and keep plain cmd`,
+    )
+
+    // (e) Overflow or ended inspectable items MUST still show header badge
+    assert.equal(
+      isBgBadgeCoveredByRunningStrip({
+        runningStripShown: true,
+        bgSummary: { ...staleBgTasks, overflowCount: 1 },
+        runningItems,
+      }),
+      false,
+      `${cli}: overflowCount > 0 must keep header badge visible`,
+    )
+    assert.equal(
+      isBgBadgeCoveredByRunningStrip({
+        runningStripShown: true,
+        bgSummary: {
+          ...staleBgTasks,
+          ended: [{ kind: 'cmd', id: 'b-ended', name: 'Confirm run started', since: startedMs - 60_000, endedAt: startedMs - 30_000, status: 'done', code: 0, live: false }],
+        },
+        runningItems,
+      }),
+      false,
+      `${cli}: ended inspectable items must keep header badge visible`,
+    )
+  }
+
+  // Anti-relaxation: equal count (1 vs 1) with DIFFERENT IDs must NEVER hide header badge!
+  {
+    const plainOnlyBg = summarizeBgTasks(
+      rowTasks([], { n: 1, list: [{ task: 'b-unrelated', title: 'sleep 300', since: startedMs }] }),
+    )
+    const unrelatedNativeRunning = [{ id: 'native-sub-1', kind: 'agent', what: 'Explore codebase', ts: startedIso }]
+    assert.equal(
+      isBgBadgeCoveredByRunningStrip({ runningStripShown: true, bgSummary: plainOnlyBg, runningItems: unrelatedNativeRunning }),
+      false,
+      'equal count (1 plain cmd vs 1 unrelated native subagent) must NEVER hide header badge',
+    )
+    const unrelatedCliRunning = [
+      { id: '99999999-aaaa-4bbb-8ccc-dddddddddddd', kind: 'agent', agent: 'agy', task: 'b-other', what: 'Other CLI', ts: startedIso },
+    ]
+    assert.equal(
+      isBgBadgeCoveredByRunningStrip({ runningStripShown: true, bgSummary: plainOnlyBg, runningItems: unrelatedCliRunning }),
+      false,
+      'equal count (1 plain cmd b-unrelated vs 1 CLI promoted from b-other) must NEVER hide header badge',
+    )
+  }
+
+  // Cross-surface deduplication when both promoted CLI and its original cmd appear together:
+  // summarizeBgTasks, parentChildCounts (sidebar fold chip), splitRowTasks (sidebar child rows),
+  // countBgWork (header status suffix / sidebar / tab / palette), buildWorkItems (panel stepper),
+  // and reconcileBgSummaryWithRunning (SessionCard / phone bgSheet).
+  {
+    const dupTasks = [
+      { kind: 'agent', id: '11111111-2222-4333-8444-555555555501', name: 'Resume Neon', agent: 'agy', task: 'b1', since: startedMs, live: true },
+      { kind: 'cmd', id: 'b1', name: 'Resume Neon', cmd: 'agy -p resume', since: startedMs, live: true },
+      { kind: 'cmd', id: 'b2', name: 'Watch tests', cmd: 'pnpm test --watch', since: startedMs + 1000, live: true },
+    ]
+    const sum = summarizeBgTasks(dupTasks)
+    assert.equal(sum.count, 2, 'summarizeBgTasks must drop live cmd superseded by promoted CLI')
+    assert.deepEqual(sum.live.map((x) => `${x.kind}:${x.id}`), ['agent:11111111-2222-4333-8444-555555555501', 'cmd:b2'])
+
+    const pCounts = parentChildCounts({ tasks: dupTasks }, [])
+    assert.equal(pCounts.count, 2, 'parentChildCounts must not double-count promoted CLI command')
+    assert.equal(pCounts.runningCliCount, 1)
+    assert.equal(pCounts.runningCmdCount, 1)
+
+    const split = splitRowTasks(dupTasks)
+    assert.equal(split.cliAgents.length, 1, 'splitRowTasks keeps promoted CLI')
+    assert.deepEqual(split.bgCmds.map((x) => x.id), ['b2'], 'splitRowTasks drops live cmd superseded by promoted CLI')
+
+    assert.deepEqual(
+      countBgWork({
+        tasks: dupTasks,
+        cmds: { n: 2, list: [{ task: 'b1', title: 'agy -p resume' }, { task: 'b2', title: 'pnpm test --watch' }] },
+      }),
+      { agents: 1, cmds: 1, total: 2 },
+      'countBgWork must not double-count promoted CLI task in tasks or cmds.list',
+    )
+    assert.deepEqual(
+      countBgWork({
+        tasks: [dupTasks[0]],
+        cmds: { n: 1, list: [{ task: 'b1', title: 'agy -p resume' }] },
+      }),
+      { agents: 1, cmds: 0, total: 1 },
+      'countBgWork must yield 1 agent and 0 cmds when sole host cmd was promoted',
+    )
+
+    const work = buildWorkItems(
+      [{ id: '11111111-2222-4333-8444-555555555501', kind: 'agent', agent: 'agy', task: 'b1', what: 'Resume Neon', ts: startedIso }],
+      { n: 2, list: [{ task: 'b1', title: 'agy -p resume' }, { task: 'b2', title: 'pnpm test --watch' }] },
+    )
+    assert.deepEqual(
+      work.map((x) => `${x.kind}:${x.id}`),
+      ['agent:11111111-2222-4333-8444-555555555501', 'cmd:b2'],
+      'buildWorkItems must not duplicate promoted CLI command in panel prev/next stepper',
+    )
+
+    const prebuiltDupSummary = { tasks: dupTasks, live: dupTasks, ended: [], overflowCount: 0, count: 3 }
+    const dedupedSummary = reconcileBgSummaryWithRunning(prebuiltDupSummary, [
+      { id: '11111111-2222-4333-8444-555555555501', kind: 'agent', agent: 'agy', task: 'b1', what: 'Resume Neon', ts: startedIso },
+    ])
+    assert.equal(dedupedSummary.count, 2, 'reconcileBgSummaryWithRunning must deduplicate prebuilt bgSummary containing both CLI and its raw cmd')
+    assert.deepEqual(dedupedSummary.live.map((x) => `${x.kind}:${x.id}`), ['agent:11111111-2222-4333-8444-555555555501', 'cmd:b2'])
+  }
+}
+
+// 10. Round 2 header badge rules (uncovered-only live count + ended-only mode):
+//     Rule 1: Live items count ONLY items NOT covered by the running strip (all live uncovered when strip hidden).
+//     Rule 2: When all live items are covered by the running strip (or 0 live) and ended items exist -> mode='ended', count=ended.length (no live dot, distinct copy/style).
+//     Rule 3: When BOTH uncovered live items AND ended items exist -> mode='live', count=uncoveredLiveCount (ended not added to number).
+//     Rule 4: When neither uncovered live nor ended items remain -> mode='none', count=0 (badge hidden).
+{
+  assert.equal(typeof countUncoveredLiveBgItems, 'function', 'countUncoveredLiveBgItems must be exported')
+  assert.equal(typeof resolveHeaderBgBadge, 'function', 'resolveHeaderBgBadge must be exported')
+
+  const nowMs = Date.now()
+  const startedMs = nowMs - 5 * 60 * 1000
+  const startedIso = new Date(startedMs).toISOString()
+  const ended3 = [1, 2, 3].map((i) => ({
+    id: `e-${i}`,
+    what: `Finished command ${i}`,
+    cmd: `check-${i}.sh`,
+    ts: new Date(startedMs - i * 60_000).toISOString(),
+    ended_at: new Date(startedMs - i * 60_000 + 5_000).toISOString(),
+    status: 'done',
+    code: 0,
+  }))
+  const clis = [
+    { cli: 'agy', sid: '11111111-2222-4333-8444-555555555501' },
+    { cli: 'codex', sid: '22222222-3333-4444-8555-666666666602' },
+    { cli: 'claude', sid: '33333333-4444-4555-8666-777777777703' },
+    { cli: 'devin', sid: '44444444-5555-4666-8777-888888888804' },
+    { cli: 'opencode', sid: '55555555-6666-4777-8888-999999999905' },
+  ]
+
+  function evalRound2({
+    herdrTasks,
+    convoRunning,
+    endedCmds,
+    termShown = false,
+    convoStatus = 'ready',
+    hasConvo = true,
+    hasStopNote = false,
+    failing = false,
+    barPrimary = 'bg',
+    hasBg = true,
+    overflowOverride,
+  }) {
+    const rawBg = resolveAgentBgTasks({ herdrTasks, convoRunning, endedCmds, lost: false })
+    const rawWithOverflow = overflowOverride !== undefined ? { ...rawBg, overflowCount: overflowOverride } : rawBg
+    const runningItems = conversationRunningItems(convoRunning, rawWithOverflow.tasks)
+    const bgSummary = reconcileBgSummaryWithRunning(rawWithOverflow, runningItems)
+    const showRunning = shouldShowRunningStrip({ termShown, convoStatus, runningCount: runningItems.length })
+    const badge = resolveHeaderBgBadge({
+      runningStripShown: showRunning,
+      bgSummary,
+      runningItems,
+      hasStopNote,
+      hasConvo,
+      convoStatus,
+    })
+    const showLiveBgBadge = badge.mode === 'live'
+    const suppressBgStatus = shouldSuppressHeaderBgStatus({
+      bgBadgeShown: showLiveBgBadge,
+      coveredByRunningStrip: badge.allLiveCoveredByStrip,
+      barPrimary,
+      failing,
+      hasStopNote,
+    })
+    const showBgNote = shouldShowHeaderBgNote({
+      bgBadgeShown: showLiveBgBadge,
+      coveredByRunningStrip: badge.allLiveCoveredByStrip,
+      barPrimary,
+      hasBg,
+    })
+    return { bgSummary, runningItems, showRunning, badge, suppressBgStatus, showBgNote }
+  }
+
+  for (const { cli, sid } of clis) {
+    const taskId = `b-${cli}-r2`
+    const herdrCliOnly = rowTasks([{ id: sid, what: `Run ${cli}`, since: startedMs, agent: cli, task: taskId, cmd: `${cli} -p work` }])
+
+    // Rule 4: 1 promoted CLI covered by running strip, 0 ended -> mode='none' (hidden)
+    {
+      const r = evalRound2({ herdrTasks: herdrCliOnly, convoRunning: [{ id: taskId, kind: 'cmd', what: `Run ${cli}`, ts: startedIso }] })
+      assert.equal(r.badge.mode, 'none', `${cli}: Rule 4 sole covered CLI must hide badge`)
+      assert.equal(r.badge.count, 0)
+      assert.equal(r.badge.allLiveCoveredByStrip, true)
+      assert.equal(r.suppressBgStatus, true, `${cli}: header bg status suppressed while strip covers live work`)
+    }
+
+    // Rule 2 (EXACT screenshot scenario): 1 promoted CLI covered by strip + 3 ended commands -> mode='ended', count=3
+    {
+      const r = evalRound2({
+        herdrTasks: herdrCliOnly,
+        convoRunning: [{ id: taskId, kind: 'cmd', what: `Run ${cli}`, ts: startedIso }],
+        endedCmds: ended3,
+        barPrimary: 'bg',
+      })
+      assert.equal(r.showRunning, true)
+      assert.equal(r.badge.mode, 'ended', `${cli}: Rule 2 all live covered + 3 ended -> mode='ended' (NOT live '后台 1')`)
+      assert.equal(r.badge.count, 3, `${cli}: Rule 2 ended badge count must equal ended.length (3)`)
+      assert.equal(r.badge.uncoveredLiveCount, 0)
+      assert.equal(r.badge.allLiveCoveredByStrip, true)
+      assert.equal(r.suppressBgStatus, true, `${cli}: header bg status must NOT repeat while strip covers live work`)
+
+      // Done header must NOT show redundant "· 1 subagent running" while strip covers it
+      const rDone = evalRound2({
+        herdrTasks: herdrCliOnly,
+        convoRunning: [{ id: taskId, kind: 'cmd', what: `Run ${cli}`, ts: startedIso }],
+        endedCmds: ended3,
+        barPrimary: 'done',
+        hasBg: true,
+      })
+      assert.equal(rDone.badge.mode, 'ended')
+      assert.equal(rDone.badge.count, 3)
+      assert.equal(rDone.showBgNote, false, `${cli}: done barBgNote suppressed because strip already covers live CLI`)
+    }
+
+    // Rule 1 + Rule 3: 1 promoted CLI (covered) + 1 plain cmd (uncovered) + 3 ended -> mode='live', count=1 (NOT 2, NOT 4!)
+    {
+      const herdrMixed = rowTasks(
+        [{ id: sid, what: `Run ${cli}`, since: startedMs, agent: cli, task: taskId, cmd: `${cli} -p work` }],
+        { n: 1, list: [{ task: 'b-plain', title: 'pnpm watch', desc: 'Watch build', since: startedMs + 5_000 }] },
+      )
+      // Host-only plain cmd + ended
+      const rHost = evalRound2({
+        herdrTasks: herdrMixed,
+        convoRunning: [{ id: taskId, kind: 'cmd', what: `Run ${cli}`, ts: startedIso }],
+        endedCmds: ended3,
+      })
+      assert.equal(rHost.badge.mode, 'live', `${cli}: Rule 3 uncovered live cmd + ended -> mode='live'`)
+      assert.equal(rHost.badge.count, 1, `${cli}: Rule 1+3 counts ONLY uncovered plain cmd (1), excluding covered CLI and ended cmds`)
+      assert.equal(rHost.badge.endedCount, 3)
+      assert.equal(rHost.bgSummary.count, 2, `${cli}: bgSummary still preserves full live count (2) for sidebar/SessionCard/sheet`)
+
+      // Log-tracked plain cmd alongside promoted CLI -> plain cmd still stays uncovered (1), CLI still covered (not double-counted)
+      const rLog = evalRound2({
+        herdrTasks: herdrMixed,
+        convoRunning: [
+          { id: taskId, kind: 'cmd', what: `Run ${cli}`, ts: startedIso },
+          { id: 'b-plain', kind: 'cmd', what: 'Watch build', cmd: 'pnpm watch', ts: startedIso },
+        ],
+        endedCmds: ended3,
+      })
+      assert.equal(rLog.badge.mode, 'live', `${cli}: mixed promoted CLI + log plain cmd keeps live badge visible`)
+      assert.equal(rLog.badge.count, 1, `${cli}: mixed badge counts only uncovered plain cmd (1), not covered CLI`)
+      assert.equal(rLog.badge.endedCount, 3)
+    }
+
+    // Rule 1 (overflow): 1 promoted CLI (covered) + overflow=2 -> mode='live', count=2 (only uncovered overflow)
+    {
+      const rOv = evalRound2({
+        herdrTasks: herdrCliOnly,
+        convoRunning: [{ id: taskId, kind: 'cmd', what: `Run ${cli}`, ts: startedIso }],
+        overflowOverride: 2,
+      })
+      assert.equal(rOv.badge.mode, 'live', `${cli}: overflow keeps live badge visible`)
+      assert.equal(rOv.badge.count, 2, `${cli}: live badge counts only uncovered overflow (2)`)
+    }
+
+    // Rule 1 (running strip hidden: terminal view or convoStatus='none'): ALL live count as uncovered!
+    {
+      const rTerm = evalRound2({
+        herdrTasks: herdrCliOnly,
+        convoRunning: [{ id: taskId, kind: 'cmd', what: `Run ${cli}`, ts: startedIso }],
+        endedCmds: ended3,
+        termShown: true,
+      })
+      assert.equal(rTerm.showRunning, false)
+      assert.equal(rTerm.badge.mode, 'live', `${cli}: terminal view hides strip -> all live count as uncovered`)
+      assert.equal(rTerm.badge.count, 1)
+      assert.equal(rTerm.badge.allLiveCoveredByStrip, false)
+    }
+  }
+
+  // Rule 2 (0 live + 3 ended): mode='ended', count=3
+  {
+    const rEndedOnly = evalRound2({ endedCmds: ended3, barPrimary: 'idle', hasBg: false })
+    assert.equal(rEndedOnly.showRunning, false)
+    assert.equal(rEndedOnly.badge.mode, 'ended', '0 live + 3 ended -> mode=ended')
+    assert.equal(rEndedOnly.badge.count, 3)
+    assert.equal(rEndedOnly.badge.allLiveCoveredByStrip, false)
+  }
+
+  // Rule 4 (0 live + 0 ended): mode='none', count=0
+  {
+    const rEmpty = evalRound2({ barPrimary: 'idle', hasBg: false })
+    assert.equal(rEmpty.badge.mode, 'none', '0 live + 0 ended -> hidden')
+    assert.equal(rEmpty.badge.count, 0)
+  }
+
+  // Partial subagent coverage: 1 CLI in strip + 1 herdr-only native subagent NOT in strip -> live count=1 (only uncovered native)
+  {
+    const herdrPartial = rowTasks([
+      { id: '22222222-3333-4444-8555-666666666602', what: 'Codex CLI', since: startedMs, agent: 'codex', task: 'b-codex' },
+      { id: 'native-herdr-only', what: 'Native subagent', since: startedMs + 1000 },
+    ])
+    const rPartial = evalRound2({ herdrTasks: herdrPartial, convoRunning: [] })
+    assert.equal(rPartial.badge.mode, 'live')
+    assert.equal(rPartial.badge.count, 1, 'only the 1 uncovered herdr-only subagent is counted in header badge')
+  }
+
+  // Loading / stop / no-convo gates hide badge even when ended or live exist
+  {
+    const rLoading = evalRound2({ endedCmds: ended3, convoStatus: 'loading', barPrimary: 'idle', hasBg: false })
+    assert.equal(rLoading.badge.mode, 'none', 'convoStatus=loading hides ended badge')
+    const rStop = evalRound2({ endedCmds: ended3, hasStopNote: true, barPrimary: 'idle', hasBg: false })
+    assert.equal(rStop.badge.mode, 'none', 'hasStopNote hides ended badge')
+    const rNoConvo = evalRound2({ endedCmds: ended3, hasConvo: false, barPrimary: 'idle', hasBg: false })
+    assert.equal(rNoConvo.badge.mode, 'none', 'hasConvo=false hides ended badge')
   }
 }
 

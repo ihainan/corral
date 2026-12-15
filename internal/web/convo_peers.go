@@ -118,6 +118,37 @@ func (c *peerLocateCache) replaceHerdrFull(sessID string, ownerID, hostID int64,
 	}
 }
 
+type herdrPaneProcInfo struct {
+	pid    int64
+	start  int64
+	termID string
+}
+
+// herdrPaneProcs returns a snapshot of the currently located OS process
+// (pid, start, termID) per pane for herdr session sessID.
+func (c *peerLocateCache) herdrPaneProcs(sessID string) map[string]herdrPaneProcInfo {
+	if c == nil || sessID == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur := c.bySess[sessID]
+	if cur == nil || len(cur.panes) == 0 {
+		return nil
+	}
+	out := make(map[string]herdrPaneProcInfo, len(cur.panes))
+	for pane, slot := range cur.panes {
+		if slot != nil && slot.has && slot.id.pid > 0 && slot.id.start > 0 {
+			out[pane] = herdrPaneProcInfo{
+				pid:    slot.id.pid,
+				start:  slot.id.start,
+				termID: slot.entry.termID,
+			}
+		}
+	}
+	return out
+}
+
 func (c *peerLocateCache) replaceHerdrPane(sessID string, ownerID, hostID int64, hostConfig, pane string, scanAt time.Time, picked *livePaneSlot) {
 	if sessID == "" || pane == "" {
 		return

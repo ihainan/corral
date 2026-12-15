@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:ab1ee717cd16 -->
+<!-- i18n-source: docs/configuration.md sha256:c8cacc13afb5 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -202,25 +202,11 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 |---|---|---|---|
 | `CORRAL_STATIC_DIR` | —（内嵌 Web 界面） | 从磁盘上的指定目录而非内置构建产物提供 Web 界面，用于前端开发调试。 | 否 |
 
-## 试验性功能
+## 已退出的智能体
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`。试验性功能：在服务端内存中分类并保留已退出的智能体行（正常退出离开「等你处理」并标为**已退出**，异常退出留在「等你处理」并带**出错**标签直至查看）。**默认关闭**，因目前存在多处时序与状态同步边界问题，将另开一批重新设计；关闭时列表、已读/未读语义及 `pane_exited`/`pane_closed` 处理与未引入该功能前的基线完全一致，界面不显示任何相关新元素。 | 否 |
-
-### 开启 `CORRAL_EXITED_AGENTS=on` 时的已知问题
-
-以下 9 项问题在当前试验性实现中暂未修复，留作下一批重新设计的参考：
-
-1. `[P1]` **herdr 旧的已读请求可以消除新一轮异常退出**：`markExitSeen` 在校验轮次/会话前执行。
-2. `[P1]` **herdr 同一 pane 内的新 agent 会继承旧 agent 的退出状态**：`decorateExits` 比较 `TerminalID` 时 `summarize` 尚未填充该字段。
-3. `[P1]` **herdr 已经取得的明确异常退出信息会被覆盖**：无退出原因的 `pane_exited` 会覆盖快照中的 `exit_code`，且 pane 移除时未把快照中的 `exit_code` 复制进保留记录。
-4. `[P1]` **herdr 的旧快照可以清除刚收到的异常退出事件**：并发抵达的旧 `working` 快照会被当作新 agent 启动并清掉刚记录的异常退出。
-5. `[P2]` **移动仍在运行的 pane 会生成虚假的退出记录**（`herdr` 与 `tmux`）：跨 workspace 或 session 移动仍在运行的 pane 时，原位置会保留一条虚假的「已退出」行。
-6. `[P2]` **后续 shell 的退出码会被归到已经结束的 Codex**（`herdr`）：Codex 正常退出返回普通 shell 后，30 分钟内该 shell 执行 `exit 7` 会复用 `old.lastAgent` 归因给旧 Codex。
-7. `[P2]` **herdr 未采样到的异常退出记录可以无限积累**：在两次扫描之间以非零退出码退出的短生命周期 pane 缺少 `lastAgent` 且 `expiresAt=0`，无法展示也无法标记已读。
-8. `[P2]` **tmux 在写入已读状态期间移除 pane，会重新显示 Error**：SQLite 写入 `/seen` 期间 pane 从 `tracker.panes` 转入 `tracker.exited`，回锁后仅查 `tracker.panes` 导致标已读返回 `false`。
-9. `[P2]` **已移除的异常退出记录无法正常重新标为未读**：`herdr` 的 `applyExitSeen` 会把 `rounds.withSeen` 恢复的 `done` 强行改回 `idle`；`tmux` 的 `markUnread` 仅查 `tracker.panes` 而遗漏 `tracker.exited`。
+| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。按需开启后，在 `herdr` 与 `tmux` 后端下按服务端 HMAC 派生的不透明实例 ID（结合用户、主机、后端、服务实例、稳定窗格 ID 与进程/会话标识）追踪已退出的智能体（Claude Code、Codex、Devin、OpenCode、Antigravity），并在 SQLite（`0054_exited_agents.sql`）中持久化。正常退出（退出码 `0`，或空闲/已完成窗格在无退出信息下关闭）离开「等你处理」并在普通列表显示**已退出**；异常退出（非零退出码、崩溃、被信号终止，或工作中/待采集启动在无退出信息下消失记为 `exit_unknown`）留在「等你处理」并带**出错**标签直至查看，查看后仍在普通列表标为**已退出**并显示原因；两者均支持按实例**标为未读**。每用户每主机最多保留 **50** 条（已读/正常 24 小时过期，未读异常 7 天过期）。默认 `tmux`（`remain-on-exit=off`、`tmux >= 3.2` 且无预置全局/会话 `remain-on-exit` 或 `pane-died` 钩子）下挂载一次性窗格级 `pane-died` 钩子，将退出码/信号写入 `~/.cache/corral/exits/` 后仅在 `#{pane_dead}` 且仍为原 `#{pane_pid}` 时关闭窗格。**开启后的已知限制**：精确采集需 `tmux >= 3.2`，且在活跃窗格 `respawn-pane` 时序、数据库写失败重试与长时运行 pending 过期、网关重启后的 `herdr` 恢复及进程信息缺失、以及个别前端历史实例选择时序上仍有边界限制。保持 `off` 时与关闭前基线行为一致（不装钩子、不请求 `/api/exited-agents`、不显示新界面、不启动后台清理、不写 `exited_agents`/`exited_pending_launches` 表）；此前已挂载到运行中窗格的钩子在退出时仍会执行一次，写入一个小退出文件并关闭窗格。注意：即使 `CORRAL_EXITED_AGENTS=off`，启动时仍会自动执行 SQLite 迁移 `0054_exited_agents.sql`；升级到本版本后，如需回滚到更早版本，必须先恢复升级前的数据库备份。 | 否 |
 
 ## `corralctl` 命令行
 

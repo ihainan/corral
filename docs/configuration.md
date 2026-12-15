@@ -201,25 +201,11 @@ See [Single Sign-On](single-sign-on.md) for setup instructions, account linking,
 |---|---|---|---|
 | `CORRAL_STATIC_DIR` | — (embedded web UI) | Serve the web interface from this directory on disk instead of the embedded build. Intended for frontend development. | No |
 
-## Experimental Features
+## Exited Agents
 
 | Variable | Default | Description | Locks Admin UI |
 |---|---|---|---|
-| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` or `off`/`false`/`0`. Experimental feature that classifies and retains exited agent rows in memory (normal exits leave **Needs you** and appear marked **Exited**; abnormal exits stay in **Needs you** with an **Error** tag until viewed). **Disabled by default** because multiple timing and state-synchronization edge cases require a redesign before enabling by default; when `off`, agent list, seen/unread, and pane-exit behavior match the pre-feature baseline with zero extra UI elements. | No |
-
-### Known Issues When `CORRAL_EXITED_AGENTS=on`
-
-The following issues remain open in the experimental implementation and are scheduled for a ground-up redesign in a future batch:
-
-1. `[P1]` (`herdr`): A stale `/seen` request can clear a newer abnormal exit (`markExitSeen` runs before checking round/session).
-2. `[P1]` (`herdr`): A new agent started in the same pane can inherit the previous agent's exit status (`summarize` does not populate `TerminalID` before `decorateExits` compares it).
-3. `[P1]` (`herdr`): Already-observed explicit abnormal exit metadata can be overwritten by a bare `pane_exited` event, and snapshot `exit_code` is not copied into the retained record upon pane removal.
-4. `[P1]` (`herdr`): A concurrent older `working` snapshot can clear a freshly received `pane_exited` abnormal exit event.
-5. `[P2]` (`herdr` & `tmux`): Moving a still-running pane across workspaces or sessions synthesizes a false `Exited` row at the previous location.
-6. `[P2]` (`herdr`): A subsequent shell's non-zero exit (e.g. `exit 7` within 30 minutes) can be attributed to a previously exited Codex agent via `old.lastAgent`.
-7. `[P2]` (`herdr`): Unsampled abnormal exit records (short-lived panes exiting with a non-zero code between snapshots, leaving `lastAgent=nil` and `expiresAt=0`) can accumulate unboundedly for the lifetime of the session.
-8. `[P2]` (`tmux`): Removing a pane while `/seen` is writing to SQLite moves the pane from `tracker.panes` to `tracker.exited`, causing the post-write lock check to miss it and `Error` to reappear.
-9. `[P2]` (`herdr` & `tmux`): Removed abnormal exit records cannot be cleanly marked unread again (`herdr` `applyExitSeen` overrides `rounds.withSeen` back to `idle`; `tmux` `markUnread` only checks `tracker.panes`).
+| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` or `off`/`false`/`0` (**experimental, disabled by default**). Opt-in tracking of exited agents across `herdr` and `tmux` (Claude Code, Codex, Devin, OpenCode, and Antigravity) keyed by opaque server-generated instance IDs (HMAC-derived from user, host, backend, server identity, stable pane ID, and process/session identity) and persisted in SQLite (`0054_exited_agents.sql`). Normal exits (exit code `0`, or idle/done panes removed without exit metadata) leave **Needs you** and appear in the regular list marked **Exited**; abnormal exits (non-zero exit code, crash, signal, or working/pending exits with unknown reason `exit_unknown`) stay in **Needs you** with an **Error** tag until viewed, then remain in the regular list marked **Exited** with the failure reason; both support per-instance **Mark as unread**. Retention is capped at **50** records per user and host (24 h TTL for seen/normal exits, 7 days TTL for unseen abnormal or unread exits). Under default `tmux` (`remain-on-exit=off`, `tmux >= 3.2`, and no pre-existing global/session `remain-on-exit` or `pane-died` hook), Corral attaches a one-shot pane-level `pane-died` hook that records exit status/signal to `~/.cache/corral/exits/` before closing the dead pane (checking `#{pane_dead}` and original `#{pane_pid}` so respawned panes are not killed). **Known limitations when enabled**: exact `tmux` capture requires `tmux >= 3.2`; edge cases remain around active-pane `respawn-pane` token reuse, SQLite write-failure/pending-TTL edges, `herdr` post-restart recovery and missing process info, and certain frontend instance-selection timings. Leaving it `off` keeps baseline behavior (no hooks installed, no `/api/exited-agents` polling or UI, no pruner goroutine, no writes to `exited_agents`/`exited_pending_launches`); hooks already attached to previously launched panes still run once on exit to write a small exit file and close the pane. Note that SQLite migration `0054_exited_agents.sql` runs automatically on startup even when `CORRAL_EXITED_AGENTS=off`, so rolling back to an earlier Corral version after upgrading requires restoring your pre-upgrade database backup first. | No |
 
 ## `corralctl` CLI
 

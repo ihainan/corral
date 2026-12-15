@@ -159,6 +159,7 @@ type Server struct {
 	turns                    turnIndexes                                                                                      // the person's turns in those logs, for the page's panel of them (convo_turns.go)
 	newAgents                newAgents                                                                                        // agents being started from the conversation page
 	agentLaunchMeta          agentLaunchMetaCache                                                                             // short-lived inferred models & preflight cache per (owner, host, session, dir)
+	exitedAgents             exitedAgentManager                                                                               // bounded, persisted exited-agent records keyed by instance ID
 	claudeLists              sessionLists                                                                                     // Claude Code's sessions of a folder, as last listed
 	histLocks                histLocks                                                                                        // one reading of a session's input history at a time
 	convoScans               convoScans                                                                                       // scans of a host's processes, shared by its panes for a moment
@@ -252,6 +253,11 @@ func New(d Deps) *Server {
 	}
 	_, _ = rand.Read(s.v1TargetFallbackKey[:])
 	s.tmuxWatch.s = s
+	s.exitedAgents.s = s
+	s.exitedAgents.onEvict = s.evictExitedRecordsFromWatchers
+	if s.exitedAgentsEnabled() {
+		s.exitedAgents.startPruner()
+	}
 	s.permHooks.signer = d.Vault
 	s.sysSettings = newSystemSettings(s.cfg, s.store, s.vault)
 	s.sysSettings.onApply = s.applySystemSettingsSnapshot
@@ -296,6 +302,7 @@ func New(d Deps) *Server {
 	go s.fwd.reap()
 	s.terms.OnAlert = s.onTerminalAlert
 	s.terms.OnLost = s.onSessionLost
+	s.terms.OnBeforeClose = s.onSessionBeforeClose
 	s.waitAlerts.isSessionEnded = func(user int64, sessionID string) bool {
 		if sessionID == "" {
 			return false
@@ -345,6 +352,7 @@ func New(d Deps) *Server {
 		s.ocBridgeNudge.forgetUser(userID)
 		s.codexPerms.forgetUser(s, userID)
 		s.agentWorktrees.forgetUser(userID)
+		s.exitedAgents.forgetOwner(userID)
 		s.invalidateNotifyPrefs(userID)
 		if s.notifier != nil {
 			s.notifier.Revoke(userID)
@@ -467,6 +475,11 @@ func (s *Server) registerRoutes() {
 	s.handle("DELETE /api/credentials/{id}", SignedIn, s.apiDeleteCredential)
 
 	s.handle("GET /api/sessions", SignedIn, s.apiListSessions)
+	if s.exitedAgentsEnabled() {
+		s.handle("GET /api/exited-agents", SignedIn, s.apiListExitedAgents)
+		s.handle("POST /api/exited-agents/seen", SignedIn, s.apiExitedAgentSeen)
+		s.handle("POST /api/exited-agents/unread", SignedIn, s.apiExitedAgentUnread)
+	}
 	s.handle("POST /api/sessions", SignedIn, s.apiOpenSession)
 	s.handle("PUT /api/sessions/{id}/name", SignedIn, s.apiRenameSession)
 	s.handle("POST /api/sessions/{id}/reconnect", SignedIn, s.apiReconnectSession)

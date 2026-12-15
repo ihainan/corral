@@ -317,10 +317,14 @@ func convoLocateTmuxAllWithSocket(tmuxSocketPath string) string {
 }
 
 func convoLocateTmuxAllWithSocketAndExits(tmuxSocketPath string, withExits bool) string {
+	return convoLocateTmuxAllWithSocketAndExitsTokens(tmuxSocketPath, withExits, nil, nil)
+}
+
+func convoLocateTmuxAllWithSocketAndExitsTokens(tmuxSocketPath string, withExits bool, readTokens, deleteTokens []string) string {
 	if !isValidTmuxSocket(tmuxSocketPath) {
 		tmuxSocketPath = ""
 	}
-	return convoLocateWithSessionExits("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits)
+	return convoLocateWithSessionExitsTokens("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readTokens, deleteTokens)
 }
 
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
@@ -499,13 +503,21 @@ func convoLocateWith(mode, tmuxName, tmuxPane, times, only string) string {
 }
 
 func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string) string {
-	return convoLocateWithSessionExits(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, false)
+	return convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, false, nil, nil)
 }
 
-func convoLocateWithSessionExits(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool) string {
+func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readTokens, deleteTokens []string) string {
 	deadFmt := `#{pane_dead}`
+	startTimeFmt := ""
+	exitsCollect := ""
+	panesKey := "tmuxpanes"
 	if withExits {
 		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
+		startTimeFmt = `${us}#{start_time}`
+		panesKey = "tmuxpanes_v2"
+		if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
+			exitsCollect = "\n" + sn
+		}
 	}
 	script := `PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
@@ -513,15 +525,15 @@ mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
 if [ "$mode" = tmux_all ]; then
   unset TMUX TMUX_PANE
   us=$(printf '\037')
-  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}${us}#{pane_title}" 2>/dev/null); then
+  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null); then
     if [ "$(printf '%s' "$tp" | wc -c)" -gt 262144 ]; then
       printf 'tmuxpanes_err=truncated\0'
     else
-      printf 'tmuxpanes=%s\0' "$tp"
+      printf '` + panesKey + `=%s\0' "$tp"
     fi
   else
     printf 'tmuxpanes_err=failed\0'
-  fi
+  fi` + exitsCollect + `
 elif [ "$mode" = tmux ]; then
   unset TMUX TMUX_PANE
   want=$sidwant
@@ -1378,19 +1390,21 @@ type convoLocated struct {
 	procs                          []convoProc
 	cands                          []convoCand
 	tmuxActive, tmuxPID, tmuxTitle string
-	tmuxTTY                        string           // (the active pane's terminal)
-	paneTTY                        string           // (the terminal of the pane asked of)
-	paneTitle                      string           // (the title of the tmux pane asked of)
-	paneOther                      bool             // (the asked tmux pane belongs to another tmux session)
-	paneMissing                    bool             // (the asked tmux pane does not exist)
-	tmuxPanesRaw                   string           // (tmux_all list-panes output)
-	tmuxPanesErr                   string           // (tmux_all list-panes error: "failed" / "truncated")
-	hasTmuxPanes                   bool             // (true when tmuxpanes= record was present)
-	noProc                         bool             // the host has no /proc
-	fastIncomplete                 bool             // pane-tree fast locate could not confirm a single candidate
-	hostNow                        int64            // the host's clock when it was looked at, unix milliseconds (0: not known)
-	bootID                         string           // Linux /proc/sys/kernel/random/boot_id when available
-	resumeOf                       map[int64]string // ("codex resume <id>": by pid, the conversation each was started at)
+	tmuxTTY                        string               // (the active pane's terminal)
+	paneTTY                        string               // (the terminal of the pane asked of)
+	paneTitle                      string               // (the title of the tmux pane asked of)
+	paneOther                      bool                 // (the asked tmux pane belongs to another tmux session)
+	paneMissing                    bool                 // (the asked tmux pane does not exist)
+	tmuxPanesRaw                   string               // (tmux_all list-panes output)
+	tmuxPanesErr                   string               // (tmux_all list-panes error: "failed" / "truncated")
+	hasTmuxPanes                   bool                 // (true when tmuxpanes= or tmuxpanes_v2= record was present)
+	tmuxPanesV2                    bool                 // (true when explicit 23-col tmuxpanes_v2= format with #{start_time} was emitted)
+	tmuxExits                      []tmuxExitFileRecord // (captured tmux launch-wrapper exit files)
+	noProc                         bool                 // the host has no /proc
+	fastIncomplete                 bool                 // pane-tree fast locate could not confirm a single candidate
+	hostNow                        int64                // the host's clock when it was looked at, unix milliseconds (0: not known)
+	bootID                         string               // Linux /proc/sys/kernel/random/boot_id when available
+	resumeOf                       map[int64]string     // ("codex resume <id>": by pid, the conversation each was started at)
 }
 
 // now: the host's clock when it was looked at (to the end of its second),
@@ -1503,9 +1517,20 @@ func parseConvoLocate(out string) (l convoLocated) {
 			l.tmuxPanesErr = v
 			continue
 		}
+		if v, ok := strings.CutPrefix(rec, "tmuxpanes_v2="); ok {
+			l.hasTmuxPanes = true
+			l.tmuxPanesV2 = true
+			l.tmuxPanesRaw = v
+			continue
+		}
 		if v, ok := strings.CutPrefix(rec, "tmuxpanes="); ok {
 			l.hasTmuxPanes = true
+			l.tmuxPanesV2 = false
 			l.tmuxPanesRaw = v
+			continue
+		}
+		if v, ok := strings.CutPrefix(rec, "tmuxexits="); ok {
+			l.tmuxExits = append(l.tmuxExits, parseTmuxExitFiles(v)...)
 			continue
 		}
 		if v, ok := strings.CutPrefix(rec, "tmux="); ok {
@@ -3372,6 +3397,10 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	perfStart := time.Now()
 	perfOutcome := "ok"
 	q := r.URL.Query()
+	var lookSnap tmuxPaneLookSnap
+	if s.exitedAgentsEnabled() && sess.CurrentPersistence() == store.PersistTmux && pane != "" && lookID.MatchString(look) {
+		lookSnap = s.tmuxWatch.snapshotPaneForLook(sess, pane)
+	}
 	perfTrigger := convoReadTrigger(q.Get("src"))
 	defer func() {
 		s.perfObserve("convo.read", perfStart, perfOutcome, sess.HostID, perfTrigger)
@@ -3851,9 +3880,16 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 			})
 		}
 		if lookID.MatchString(look) && st.reason == "" {
-			postUnlock = append(postUnlock, func() {
-				s.tmuxWatch.markSeen(sess, pane)
-			})
+			if s.exitedAgentsEnabled() {
+				snap := lookSnap
+				postUnlock = append(postUnlock, func() {
+					s.tmuxWatch.markSeenForConvoLook(sess, pane, snap)
+				})
+			} else {
+				postUnlock = append(postUnlock, func() {
+					s.tmuxWatch.markSeen(sess, pane)
+				})
+			}
 		}
 	}
 	ans.Peers = s.resolveConvoPeers(sess, st)
@@ -4438,7 +4474,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			boundID := sess.CurrentTmuxSessionID()
 			var paneMatched bool
 			if l.hasTmuxPanes && l.tmuxPanesErr == "" {
-				if rp, forbidden, found := matchPaneInListPanes(parseTmuxListPanes(l.tmuxPanesRaw), tmuxName, boundID, boundSrv, boundSock, tmuxPaneArg); found {
+				if rp, forbidden, found := matchPaneInListPanes(parseTmuxListPanesOpts(l.tmuxPanesRaw, false, l.tmuxPanesV2), tmuxName, boundID, boundSrv, boundSock, tmuxPaneArg); found {
 					paneMatched = true
 					if forbidden {
 						l.paneOther = true
