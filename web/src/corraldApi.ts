@@ -1,5 +1,6 @@
 // REST client for the host helper daemon (corrald), matching spec section 8.
-import { api, ApiError } from './api'
+import { api, ApiError, authGen, onAuthChange } from './api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from './loadRetry'
 import type {
   CorraldAdminPolicy,
   CorraldChangelog,
@@ -68,12 +69,17 @@ export interface CorraldReadme {
   format: 'markdown' | 'text'
 }
 
-// Returns null when the gateway does not expose corrald (404).
+// Returns null when the gateway reports corrald unavailable (404/403 or null body).
 export async function getHostCorrald(hostId: number, signal?: AbortSignal): Promise<CorraldStatus | null> {
   try {
-    return await api<CorraldStatus>('GET', `/api/hosts/${hostId}/corrald`, undefined, { signal })
+    const res = await api<CorraldStatus | null>('GET', `/api/hosts/${hostId}/corrald`, undefined, {
+      timeoutMs: 15000,
+      signal,
+      noEarlyRetry: true,
+    })
+    return res ?? null
   } catch (e) {
-    if (e instanceof ApiError && e.status === 404) return null
+    if (e instanceof ApiError && (e.status === 404 || e.status === 403)) return null
     throw e
   }
 }
@@ -231,8 +237,82 @@ export function readCachedCorrald(hostId: number): { status: CorraldStatus | nul
   return { status: hit.status, unavailable: hit.unavailable }
 }
 
+type FirstLoadEntry = {
+  refs: number
+  answered: boolean
+  ctl: LoadRetryController
+  unbind: () => void
+}
+const firstLoads = new Map<number, FirstLoadEntry>()
+
+// Shared ref-counted first-load retry per host using loadRetry.ts so
+// CorraldStatusBarItem and CorraldSection never double requests for the same host.
+export function acquireHostCorraldFirstLoad(
+  hostId: number,
+  opts?: { refreshIfCached?: boolean },
+): () => void {
+  const cached = readCachedCorrald(hostId)
+  if (cached?.unavailable) return () => {}
+  let entry = firstLoads.get(hostId)
+  if (entry) {
+    entry.refs++
+    if (opts?.refreshIfCached && entry.answered && !entry.ctl.isInFlight()) {
+      entry.ctl.trigger()
+    }
+  } else {
+    const created: FirstLoadEntry = {
+      refs: 1,
+      answered: cached !== undefined,
+      ctl: null as unknown as LoadRetryController,
+      unbind: () => {},
+    }
+    created.ctl = createLoadRetryController<CorraldStatus | null>({
+      load: (signal) => getHostCorrald(hostId, signal),
+      hasData: () => created.answered,
+      isHidden: () => typeof document !== 'undefined' && document.hidden,
+      selfRetry: false,
+      getAuthGen: authGen,
+      onSuccess: (s) => {
+        created.answered = true
+        publishHostCorrald(hostId, s, s === null)
+      },
+      onError: () => {},
+    })
+    created.unbind = bindLoadRetryBrowserEvents(created.ctl, (cb) =>
+      onAuthChange(() => {
+        if (firstLoads.get(hostId) === created) firstLoads.delete(hostId)
+        cb()
+        created.unbind()
+      }),
+    )
+    firstLoads.set(hostId, created)
+    entry = created
+    if (!created.answered || opts?.refreshIfCached) {
+      created.ctl.trigger()
+    }
+  }
+  const own = entry
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    const cur = firstLoads.get(hostId)
+    if (cur !== own) return
+    cur.refs--
+    if (cur.refs <= 0) {
+      firstLoads.delete(hostId)
+      cur.unbind()
+    }
+  }
+}
+
 export function publishHostCorrald(hostId: number, status: CorraldStatus | null, unavailable = false) {
   cache.set(hostId, { at: Date.now(), status, unavailable })
+  const entry = firstLoads.get(hostId)
+  if (entry && !entry.answered) {
+    entry.answered = true
+    entry.ctl.markLoaded()
+  }
   for (const fn of listeners.get(hostId) ?? []) fn(status, unavailable)
 }
 
@@ -258,4 +338,6 @@ export function subscribeAdminCorraldPolicy(fn: AdminPolicyListener): () => void
 
 export function forgetCorraldCache() {
   cache.clear()
+  for (const entry of firstLoads.values()) entry.unbind()
+  firstLoads.clear()
 }

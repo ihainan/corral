@@ -1667,4 +1667,238 @@ for (const err of [
   }
 }
 
+// 18. corraldApi.ts first-load retry: shared dedup across StatusBar + Section,
+//     external publish stops retries, unavailable (404/403/null) makes 1 req,
+//     tab hide/show pauses/resumes, unmount/host-switch aborts, auth change stops.
+{
+  const clk = makeClock()
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const origDoc = globalThis.document
+  const origWin = globalThis.window
+  const origMathRandom = Math.random
+  const origDateNow = Date.now
+
+  const docListeners = new Map()
+  const winListeners = new Map()
+  const authListeners = new Set()
+  let fakeHidden = false
+  let fakeGen = 1
+  let apiHandler = async () => null
+
+  globalThis.setTimeout = (fn, ms) => clk.setTimer(fn, ms)
+  globalThis.clearTimeout = (id) => clk.clearTimer(id)
+  Math.random = () => 0.5
+  Date.now = () => 1_700_000_000_000 + clk.now()
+  globalThis.document = {
+    get hidden() {
+      return fakeHidden
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn)
+    },
+  }
+  globalThis.window = {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set())
+      winListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn)
+    },
+    dispatchEvent() {},
+  }
+
+  try {
+    const fakeApiUrl = toDataUrl(`
+      export const api = (...args) => globalThis.__testCorraldApi(...args);
+      export const authGen = () => globalThis.__testCorraldGen();
+      export const onAuthChange = (fn) => { globalThis.__testCorraldAuth.add(fn); return () => globalThis.__testCorraldAuth.delete(fn); };
+      export class ApiError extends Error {
+        constructor(status, code, message, extra, retryAfter) {
+          super(message || code);
+          this.status = status; this.code = code; this.extra = extra; this.retryAfter = retryAfter;
+        }
+      }
+    `)
+    globalThis.__testCorraldApi = (method, path, body, opts) => apiHandler(method, path, body, opts)
+    globalThis.__testCorraldGen = () => fakeGen
+    globalThis.__testCorraldAuth = authListeners
+
+    const fakeApiMod = await import(fakeApiUrl)
+    const corraldApiSrc = readSrc('../src/corraldApi.ts')
+      .replace(/from\s+['"]\.\/api['"]/g, `from '${fakeApiUrl}'`)
+      .replace(/from\s+['"]\.\/loadRetry['"]/g, `from '${loadRetryUrl}'`)
+    const corraldMod = await import(toDataUrl(transpile(corraldApiSrc)))
+    const flushMicro = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+    }
+
+    // 18a. Both components mounted for same host share one retry series (no doubled requests)
+    {
+      corraldMod.forgetCorraldCache()
+      let reqs = 0
+      const receivedA = []
+      const receivedB = []
+      apiHandler = async (_m, path, _b, opts) => {
+        assert.equal(path, '/api/hosts/10/corrald')
+        assert.equal(opts.noEarlyRetry, true)
+        assert.equal(opts.timeoutMs, 15000)
+        reqs++
+        if (reqs <= 2) throw new fakeApiMod.ApiError(503, 'unavailable', 'restarting')
+        return { state: 'updating', version: '0.2.0', installed: true }
+      }
+      const unsubA = corraldMod.subscribeHostCorrald(10, (s) => receivedA.push(s))
+      const relA = corraldMod.acquireHostCorraldFirstLoad(10)
+      const unsubB = corraldMod.subscribeHostCorrald(10, (s) => receivedB.push(s))
+      const relB = corraldMod.acquireHostCorraldFirstLoad(10, { refreshIfCached: true })
+      await flushMicro()
+      assert.equal(reqs, 1, 'two mounted components for host 10 must share the initial request')
+      await clk.advance(500)
+      await flushMicro()
+      assert.equal(reqs, 2, 'retry #1 must not be doubled across two components')
+      await clk.advance(1500)
+      await flushMicro()
+      assert.equal(reqs, 3, 'retry #2 succeeds and delivers to both subscribers')
+      assert.equal(receivedA.length, 1)
+      assert.equal(receivedA[0]?.state, 'updating')
+      assert.equal(receivedB.length, 1)
+      assert.equal(receivedB[0]?.state, 'updating')
+      await clk.advance(60000)
+      await flushMicro()
+      assert.equal(reqs, 3, 'no further retries after answer received')
+      unsubA()
+      unsubB()
+      relA()
+      relB()
+    }
+
+    // 18b. External publishHostCorrald while retrying stops retry schedule immediately
+    {
+      corraldMod.forgetCorraldCache()
+      let reqs = 0
+      const received = []
+      apiHandler = async () => {
+        reqs++
+        throw new fakeApiMod.ApiError(503, 'unavailable', 'restarting')
+      }
+      const unsub = corraldMod.subscribeHostCorrald(11, (s) => received.push(s))
+      const rel = corraldMod.acquireHostCorraldFirstLoad(11)
+      await flushMicro()
+      assert.equal(reqs, 1)
+      corraldMod.publishHostCorrald(11, { state: 'running', version: '0.3.0', installed: true }, false)
+      await clk.advance(60000)
+      await flushMicro()
+      assert.equal(reqs, 1, 'external publish must stop pending retries')
+      assert.equal(received.length, 1)
+      assert.equal(received[0]?.state, 'running')
+      unsub()
+      rel()
+    }
+
+    // 18c. Unavailable (404 / 403 / null) makes exactly 1 request and never retries
+    for (const [hostId, mode] of [
+      [12, '404'],
+      [13, '403'],
+      [14, 'null'],
+    ]) {
+      corraldMod.forgetCorraldCache()
+      let reqs = 0
+      const seen = []
+      apiHandler = async () => {
+        reqs++
+        if (mode === '404') throw new fakeApiMod.ApiError(404, 'not_found', 'not found')
+        if (mode === '403') throw new fakeApiMod.ApiError(403, 'forbidden', 'forbidden')
+        return null
+      }
+      const unsub = corraldMod.subscribeHostCorrald(hostId, (s, unavail) => seen.push({ s, unavail }))
+      const rel = corraldMod.acquireHostCorraldFirstLoad(hostId)
+      await flushMicro()
+      await clk.advance(60000)
+      await flushMicro()
+      assert.equal(reqs, 1, `mode=${mode} must make exactly 1 request`)
+      assert.deepEqual(seen, [{ s: null, unavail: true }])
+      // Second caller after unavailable answer makes 0 requests
+      const rel2 = corraldMod.acquireHostCorraldFirstLoad(hostId, { refreshIfCached: true })
+      await flushMicro()
+      assert.equal(reqs, 1, `mode=${mode} cached unavailable must not trigger second request`)
+      unsub()
+      rel()
+      rel2()
+    }
+
+    // 18d. Tab hidden pauses retries; visible resumes immediately
+    {
+      corraldMod.forgetCorraldCache()
+      let reqs = 0
+      apiHandler = async () => {
+        reqs++
+        if (reqs === 1) throw new fakeApiMod.ApiError(503, 'unavailable', 'restarting')
+        return { state: 'running', version: '0.3.0', installed: true }
+      }
+      const rel = corraldMod.acquireHostCorraldFirstLoad(15)
+      await flushMicro()
+      assert.equal(reqs, 1)
+      fakeHidden = true
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+      await clk.advance(60000)
+      await flushMicro()
+      assert.equal(reqs, 1, 'hidden tab must pause corrald retries')
+      fakeHidden = false
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+      await flushMicro()
+      assert.equal(reqs, 2, 'returning to visible tab must retry immediately')
+      rel()
+    }
+
+    // 18e. Release (unmount / host change) aborts in-flight request; auth change stops retries and cleans up listeners
+    {
+      corraldMod.forgetCorraldCache()
+      let aborted = false
+      apiHandler = (_m, _p, _b, opts) =>
+        new Promise(() => {
+          opts.signal.addEventListener('abort', () => {
+            aborted = true
+          })
+        })
+      const rel = corraldMod.acquireHostCorraldFirstLoad(16)
+      await flushMicro()
+      rel()
+      assert.equal(aborted, true, 'releasing first-load must abort in-flight corrald request')
+
+      // Auth change stops pending retry and cleans up DOM/auth listeners
+      let reqs = 0
+      apiHandler = async () => {
+        reqs++
+        throw new fakeApiMod.ApiError(503, 'unavailable', 'restarting')
+      }
+      const rel2 = corraldMod.acquireHostCorraldFirstLoad(17)
+      await flushMicro()
+      assert.equal(reqs, 1)
+      fakeGen++
+      for (const fn of [...authListeners]) fn()
+      await clk.advance(60000)
+      await flushMicro()
+      assert.equal(reqs, 1, 'auth change must stop corrald first-load retries')
+      assert.equal(authListeners.size, 0, 'auth change must clean up auth listener without leaking')
+      assert.equal(docListeners.get('visibilitychange')?.size ?? 0, 0, 'auth change must clean up visibilitychange listener')
+      rel2()
+    }
+  } finally {
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+    globalThis.document = origDoc
+    globalThis.window = origWin
+    Math.random = origMathRandom
+    Date.now = origDateNow
+    delete globalThis.__testCorraldApi
+    delete globalThis.__testCorraldGen
+    delete globalThis.__testCorraldAuth
+  }
+}
+
 console.log('load-retry unit tests: all passed')
