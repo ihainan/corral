@@ -1045,15 +1045,23 @@ try {
             await closeAnyMenu()
           }
 
-          // 7b. Model `<Menu>` inside NewAgentDialog
-          {
-            const btnRect = await clickSelector('#new-agent-model-select', `${tag}: new agent model menu`)
-            await assertMenuGeometry({ label: `${tag}/new-agent-model`, btnRect })
+          // 7b. Model and thinking-level fields (ListboxSelect; a bottom sheet on <=520px, covered by test-new-agent-dialog-e2e)
+          if (vw > 520) {
+            const listSel = '.listbox-select-pop'
+            const modelRect = await clickSelector('#new-agent-model-select', `${tag}: new agent model list`)
+            await assertMenuGeometry({ label: `${tag}/new-agent-model`, btnRect: modelRect, menuSel: listSel, expectSide: 'left' })
             checks++
             if (lang === 'zh-CN' && vw === 1440) {
               await captureShot(`new-agent-model-${tag}`)
             }
             await closeAnyMenu()
+            const effortReady = await evalJson(`(() => { const el = document.querySelector('#new-agent-effort-select'); return Boolean(el && !el.disabled && el.getBoundingClientRect().width > 0); })()`)
+            if (effortReady) {
+              const effortRect = await clickSelector('#new-agent-effort-select', `${tag}: new agent thinking level list`)
+              await assertMenuGeometry({ label: `${tag}/new-agent-effort`, btnRect: effortRect, menuSel: listSel, expectSide: 'left' })
+              checks++
+              await closeAnyMenu()
+            }
           }
 
           // 7c. Recent folders `<Menu>` inside NewAgentDialog
