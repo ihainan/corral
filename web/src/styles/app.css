@@ -509,10 +509,15 @@ html.has-corrald-banner { scroll-padding-top: var(--corrald-banner-h, 0px); }
    far off at the right — ux1101 PG-37.) */
 .page {
   width: 100%; max-width: calc(960px + 2 * var(--pad-x)); margin-inline: auto; /* (centred in a wide window: not 400 points of nothing on its right — 11-05) */
-  padding: calc(env(safe-area-inset-top, 0px) + 24px) max(var(--pad-x), env(safe-area-inset-right, 0px)) 48px max(var(--pad-x), env(safe-area-inset-left, 0px));
+  padding: calc(env(safe-area-inset-top, 0px) + 12px) max(var(--pad-x), env(safe-area-inset-right, 0px)) 48px max(var(--pad-x), env(safe-area-inset-left, 0px));
   display: flex; flex-direction: column; gap: 24px;
 }
-@media (min-width: 1024px) { .page { padding-top: 32px; } }
+html.has-corrald-banner .page:not(.page-desk):not(.page-settings-desktop) { padding-top: 12px; }
+@media (max-width: 759.98px) {
+  .page:not(.page-desk) { padding-top: calc(env(safe-area-inset-top, 0px) + 6px); gap: 16px; }
+  html.has-corrald-banner .page:not(.page-desk) { padding-top: 6px; }
+}
+@media (min-width: 1024px) { .page:not(.page-desk):not(.page-settings-desktop) { padding-top: 16px; } }
 /* A form or the settings: narrower, but in the same column as the lists, from its left edge — the
    title where every page's is, not moved to the middle of a narrower column (11-13: 352, 492 and 586
    from the left, across the pages). */
@@ -628,7 +633,7 @@ textarea.input { height: auto; min-height: var(--h-input); padding: 8px 12px; li
 .row2 > .port { flex: 0 0 128px; }
 @media (max-width: 520px) {
   .row2 { gap: 8px; }
-  .row2 > .port { flex: 0 0 104px; }
+  .row2 > .port { flex: 0 0 80px; }
 }
 .seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--r); background: var(--bg-subtle); box-shadow: inset 0 0 0 1px var(--line); width: 100%; max-width: 100%; }
 .seg button {
@@ -5454,7 +5459,6 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 16px;
 }
 .settings-back-btn {
   flex: none;
@@ -5514,40 +5518,44 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
 .font-presets {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px 6px;
   flex-wrap: wrap;
 }
 .font-preset-chip {
+  position: relative;
   min-width: 32px;
-  height: 30px;
+  height: 26px;
   padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
-  background: var(--bg-subtle);
+  background: transparent;
   color: var(--fg-2);
   font: inherit;
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: 400;
   cursor: pointer;
+  transition: border-color 0.12s var(--ease), background 0.12s var(--ease), color 0.12s var(--ease);
 }
 .font-preset-chip:hover {
   background: var(--bg-hover);
+  border-color: var(--line-strong);
   color: var(--fg);
 }
 .font-preset-chip.is-active {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent-text);
-  font-weight: 600;
+  font-weight: 500;
 }
 .font-preset-chip:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 @media (pointer: coarse) {
-  .font-preset-chip { min-width: 44px; min-height: 44px; height: 44px; padding: 0 10px; }
+  .font-preset-chip { min-width: 32px; min-height: 28px; height: 28px; padding: 0 8px; }
+  .font-preset-chip::after { content: ''; position: absolute; inset: -4px -2px; }
 }
 
 /* Webhook allowed prefixes */
@@ -5934,27 +5942,29 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
 .ck-preset-grid {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px 6px;
 }
 .ck-preset-chip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
-  padding: 4px 10px;
+  min-height: 26px;
+  padding: 3px 10px;
   border: 1px solid var(--line);
-  border-radius: var(--r);
-  background: var(--surface);
-  color: var(--fg);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--fg-2);
   font: inherit;
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   cursor: pointer;
-  transition: border-color 0.12s var(--ease), background 0.12s var(--ease);
+  transition: border-color 0.12s var(--ease), background 0.12s var(--ease), color 0.12s var(--ease);
 }
 .ck-preset-chip:hover {
   background: var(--bg-hover);
   border-color: var(--line-strong);
+  color: var(--fg);
 }
 .ck-preset-chip.is-active {
   background: var(--accent-soft);
@@ -5967,6 +5977,10 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
 }
 .ck-preset-name {
   font-weight: 500;
+  color: var(--fg);
+}
+.ck-preset-chip.is-active .ck-preset-name {
+  color: var(--accent-text);
 }
 .ck-preset-code {
   color: var(--fg-3);
@@ -5987,7 +6001,8 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   gap: 4px;
 }
 @media (pointer: coarse) {
-  .ck-preset-chip { min-height: 44px; padding: 6px 12px; }
+  .ck-preset-chip { min-height: 28px; padding: 4px 10px; }
+  .ck-preset-chip::after { content: ''; position: absolute; inset: -4px -2px; }
   .ck-dialog .dlg-close { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .ck-dialog-foot > .btn { min-height: 44px; }
 }
@@ -5998,21 +6013,22 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
 
 /* Phase 2B: Shared preset chips, Admin System Settings polish, Users links, HostEdit presets */
 .preset-chip {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 32px;
-  height: 30px;
+  height: 26px;
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
-  background: var(--bg-subtle);
+  background: transparent;
   color: var(--fg-2);
   font: inherit;
   font-size: var(--fs-note);
   line-height: var(--lh-note);
   font-variant-numeric: tabular-nums;
-  font-weight: 500;
+  font-weight: 400;
   white-space: nowrap;
   cursor: pointer;
   transition: border-color 0.12s var(--ease), background 0.12s var(--ease), color 0.12s var(--ease);
@@ -6026,7 +6042,7 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent-text);
-  font-weight: 600;
+  font-weight: 500;
 }
 .preset-chip:disabled {
   opacity: 0.55;
@@ -6092,7 +6108,7 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px 6px;
   min-width: 0;
 }
 .admin-sys-custom-row {
@@ -6316,8 +6332,7 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin-top: 6px;
+  gap: 8px 6px;
 }
 
 @media (max-width: 759.98px) {
@@ -6328,7 +6343,7 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     width: 100%;
-    gap: 6px;
+    gap: 8px 6px;
   }
   .admin-sys-presets[data-chip-count='4'] {
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -6342,13 +6357,13 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
     display: flex;
     flex-wrap: wrap;
     width: 100%;
-    gap: 6px;
+    gap: 8px 6px;
   }
   .admin-sys-presets.is-wrap > .preset-chip {
     width: auto;
     flex: 0 1 auto;
     min-width: 0;
-    padding: 0 12px;
+    padding: 0 10px;
     white-space: nowrap;
   }
   .admin-sys-nav-row {
@@ -6405,10 +6420,15 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
 }
 @media (pointer: coarse) {
   .preset-chip {
-    min-width: 44px;
-    min-height: 44px;
-    height: 44px;
-    padding: 0 12px;
+    min-width: 32px;
+    min-height: 28px;
+    height: 28px;
+    padding: 0 10px;
+  }
+  .preset-chip::after {
+    content: '';
+    position: absolute;
+    inset: -4px -2px;
   }
   .admin-sys-presets > .preset-chip {
     padding: 0 6px;
@@ -7049,5 +7069,8 @@ html.has-corrald-banner .hosts-head { padding-top: 0; }
   .wb-status-item.is-btn:hover:where(:not(:active):not(.is-danger):not(.is-warn)) { color: inherit; }
   .nav-item:hover:where(:not(:active):not([aria-current='page'])) { background: none; color: var(--fg-2); }
   .seg button:hover:where(:not(:active):not([aria-pressed='true']):not([aria-selected='true']):not([aria-checked='true'])) { color: var(--fg-2); }
+  .preset-chip:hover:where(:not(:active):not(:disabled):not(.is-active)),
+  .font-preset-chip:hover:where(:not(:active):not(.is-active)),
+  .ck-preset-chip:hover:where(:not(:active):not(.is-active)) { background: transparent; border-color: var(--line); color: var(--fg-2); }
   .row-main:hover:where(:not(:active)) { background: none; }
 }
