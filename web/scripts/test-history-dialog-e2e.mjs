@@ -511,6 +511,21 @@ function createMockServer() {
             warnings: [{ kind: 'codex', code: 'db_error' }],
           })
         }
+        if (q === 'DEEP_NEEDLE') {
+          // Nothing in the first two parts of the search; the third has it.
+          const part = cursor === 'deep3' ? 3 : cursor === 'deep2' ? 2 : 1
+          return setTimeout(() => {
+            if (res.writableEnded) return
+            sendJson(res, {
+              hits: part === 3 ? BODY_HITS_BATCH1 : [],
+              checked: part,
+              oldest: nowMs - part * 86400_000,
+              more: true,
+              next: `deep${part + 1}`,
+              warnings: [],
+            })
+          }, part === 1 ? 0 : 600)
+        }
         const hits = cursor === 'body2' ? [] : BODY_HITS_BATCH1
         const replyBody = () => {
           if (res.writableEnded) return
@@ -1104,6 +1119,20 @@ try {
     return { fg: cs.color, bg: cs.backgroundColor };
   })()`)
   assert.notEqual(lightMarkColors.fg, lightMarkColors.bg, 'highlight fg and bg must differ in light mode')
+
+  // A part of the search that finds nothing is followed by the next one without a click,
+  // until something is found; the date and the number shown are those of the text search.
+  await setState({ clearRequests: true })
+  await setInputValue('.hist-search input', 'DEEP_NEEDLE')
+  await waitFor(`Boolean(document.querySelector('.hist-body-cta'))`, 'text search offered for DEEP_NEEDLE')
+  await evalJson(`document.querySelector('.hist-body-cta').click()`)
+  await waitFor(`/正在.*已查/.test(document.querySelector('.hist-foot-info')?.textContent || '')`, 'how far it has come is shown during the search')
+  await waitFor(`document.querySelector('.hist-foot-info')?.textContent?.includes('的 3 个对话，还有更早的')`, 'search went on by itself to the part with the hit')
+  assert.deepEqual(
+    (await getRequests()).filter((r) => r.kind === 'body-search').map((r) => r.cursor),
+    ['', 'deep2', 'deep3'],
+    'must go on while nothing is found, and stop once something is',
+  )
 
   // Round 3 New #10: When listMore=true, stopping OR failing body search must STILL
   // keep the summary list's Continue button available so summary pagination still works!

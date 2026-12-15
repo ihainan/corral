@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -697,6 +698,63 @@ func TestAgentBodySearchLargeFileCursorAndCrossChunk(t *testing.T) {
 	}
 	if !found || batches < 2 {
 		t.Fatalf("found=%v batches=%d, want found=true across >= 2 batches", found, batches)
+	}
+}
+
+// Codex keeps threads whose files are gone. Looking for each of them in every day's
+// folder used up the time of every search, so that nothing was ever found.
+func TestAgentBodySearchManyCodexThreadsWithoutFiles(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	home := t.TempDir()
+	proj := filepath.Join(home, "proj")
+	sessions := filepath.Join(home, ".codex", "sessions")
+	day := ""
+	for d := 0; d < 360; d++ {
+		day = filepath.Join(sessions, "2026", fmt.Sprintf("%02d", d/30+1), fmt.Sprintf("%02d", d%30+1))
+		if err := os.MkdirAll(day, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Its file is not where the database says: it must be found by its ID.
+	sid := "66666666-0000-4000-8000-000000000001"
+	line := `{"type":"session_meta","payload":{"id":` + jsonQuote(sid) + `,"cwd":` + jsonQuote(proj) + `}}` + "\n" +
+		`{"type":"event_msg","payload":{"type":"user_message","message":"MOVED_FILE_NEEDLE"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(day, "rollout-2026-12-30T10-00-00-"+sid+".jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A newer one is searched first: a search always gets through that much, however late it is.
+	newer := "66666666-0000-4000-8000-000000000000"
+	newerPath := filepath.Join(day, "rollout-2026-12-30T11-00-00-"+newer+".jsonl")
+	if err := os.WriteFile(newerPath, []byte(strings.NewReplacer(sid, newer, "MOVED_FILE_NEEDLE", "something else").Replace(line)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(home, ".codex", "state_5.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, first_user_message TEXT, source TEXT, archived INTEGER, updated_at INTEGER, rollout_path TEXT)`, nil},
+		{`WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+			INSERT INTO threads SELECT printf('66666666-0000-4000-8000-%012d', i), ?, 'Gone', '', 'cli', 0, 1795000000 + i, '/gone/' || i || '.jsonl' FROM n`, []any{proj}},
+		{`INSERT INTO threads VALUES (?, ?, 'Moved', '', 'cli', 0, 1795000000, '/gone/1.jsonl')`, []any{sid, proj}},
+		{`INSERT INTO threads VALUES (?, ?, 'Newer', '', 'cli', 0, 1796000000, ?)`, []any{newer, proj, newerPath}},
+	} {
+		if _, err := db.Exec(q.sql, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp := runPyBody(t, home, agentSessionsBodyParams{Query: "MOVED_FILE_NEEDLE", Kinds: []string{"codex"}, MaxHits: 40, MaxBytes: agentBodySearchMaxBytes, SoftSec: agentBodySearchSoftSec, HardAlarm: 14})
+	if len(resp.Hits) != 1 || resp.Hits[0].ID != sid || resp.More {
+		t.Fatalf("hits=%+v more=%v checked=%d, want only %s and no more", resp.Hits, resp.More, resp.Checked, sid)
 	}
 }
 

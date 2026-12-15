@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	agentBodySearchOutMax   = 384 << 10
-	agentBodySearchMaxBytes = 32 << 20
+	agentBodySearchOutMax = 384 << 10
+	// What ends a batch is agentBodySearchSoftSec: one conversation alone can be over
+	// 1 GiB, and at 32 MiB a batch no search got past it.
+	agentBodySearchMaxBytes = 1 << 30
 	agentBodySearchMaxHits  = 40
 	agentBodySearchSoftSec  = 5.5
 	agentBodySearchTimeout  = 15 * time.Second
@@ -628,14 +630,7 @@ def main():
                 for cname in ('source', 'thread_source', 'updated_at', 'updated_at_ms', 'recency_at', 'rollout_path'):
                     sel_cols.append(cname if cname in cols else 'NULL')
                 where_arch = 'WHERE COALESCE(archived, 0) = 0' if 'archived' in cols else ''
-                need_glob = 'rollout_path' not in cols
-                if need_glob and os.path.isdir(sess_root):
-                    for root, _, fnames in os.walk(sess_root):
-                        for fn in fnames:
-                            if fn.startswith('rollout-') and fn.endswith('.jsonl'):
-                                m = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$', fn, re.I)
-                                if m:
-                                    rollout_by_sid[m.group(1).lower()] = os.path.join(root, fn)
+                walked = False
                 for r in con.execute('SELECT ' + ', '.join(sel_cols) + ' FROM threads ' + where_arch):
                     sid = str(r[0] or '')
                     if not sid or not UUID_RE.match(sid):
@@ -652,12 +647,19 @@ def main():
                     repo, wt = resolve_repo(d)
                     if not dir_proj_ok(d, repo):
                         continue
-                    rp = r[7] if isinstance(r[7], str) and os.path.isfile(r[7]) else rollout_by_sid.get(sid.lower(), '')
-                    if not rp and os.path.isdir(sess_root):
-                        for cand_p in glob.glob(os.path.join(sess_root, '*', '*', '*', 'rollout-*-' + sid + '.jsonl')):
-                            if os.path.isfile(cand_p):
-                                rp = cand_p
-                                break
+                    rp = r[7] if isinstance(r[7], str) and os.path.isfile(r[7]) else ''
+                    if not rp:
+                        # One walk for all such threads: a home can hold over a thousand whose
+                        # files are gone, and looking for each alone used up the whole time limit.
+                        if not walked:
+                            walked = True
+                            for root, _, fnames in os.walk(sess_root):
+                                for fn in fnames:
+                                    if fn.startswith('rollout-') and fn.endswith('.jsonl'):
+                                        m = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$', fn, re.I)
+                                        if m:
+                                            rollout_by_sid[m.group(1).lower()] = os.path.join(root, fn)
+                        rp = rollout_by_sid.get(sid.lower(), '')
                     cmp_sec = int(ms // 1000)
                     if rp:
                         try:

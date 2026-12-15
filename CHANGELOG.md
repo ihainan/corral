@@ -10,7 +10,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 ### Added
 
 - **Past conversations are easier to find.** The **History** tab of the new-session window now lists every past conversation of all five agents, newest first and grouped by day, instead of only the most recent files.
-  - Search by title or last message, and filter by agent, project and time. If that is not enough, search the text of the conversations; Corral shows how far it has searched and lets you continue or stop.
+  - Search by title or last message, and filter by agent, project and time. If that is not enough, search the text of the conversations. While nothing is found, Corral goes on to earlier ones for a while; it shows how far it has searched and lets you continue or stop.
   - Select a conversation to see how it began and its last turns before you resume it. If its folder no longer exists, Corral says so and you can still read it.
   - A conversation that is already running is marked, and its button opens the running one. Claude Code and Codex conversations can also be copied and resumed as a separate one.
   - Conversations started by scripts are kept in a separate list, so they no longer crowd out yours.
