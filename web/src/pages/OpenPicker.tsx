@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown, CornerDownRight, Download, MoreHorizontal, Plus, Search, SquareTerminal, X } from 'lucide-react'
 import { api, type HerdrInstallStatus, type Host, type HostChoices, type OpenChoice } from '../api'
 import { joinLabel, relTime, t } from '../i18n'
@@ -58,6 +58,7 @@ export function OpenPicker(props: {
   onClearError?: () => void
   onHerdrInstalled?: (st: HerdrInstallStatus) => void
   onOpenHerdr?: () => void
+  returnFocus?: () => HTMLElement | null
   onClose: () => void
   onPick: (c: OpenChoice) => void
 }) {
@@ -66,7 +67,10 @@ export function OpenPicker(props: {
   const prefs = usePrefs()
   const last = lastChoice(host.id)
   const lastRef = useRef<HTMLButtonElement | null>(null)
+  const nameInputRef = useRef<HTMLInputElement | null>(null)
+  const focusNameOnOpenRef = useRef(false)
   const [picked, setPicked] = useState<OpenChoice | null>(null) // being opened
+  const [nameOpen, setNameOpen] = useState(() => !!props.error)
   const [newName, setNewName] = useState('')
   const [newFocusKind, setNewFocusKind] = useState<'herdr_new' | 'tmux_new' | null>(null)
   const [tmuxFilter, setTmuxFilter] = useState('')
@@ -81,6 +85,29 @@ export function OpenPicker(props: {
   }, [host.id, host.install_hints_muted, syncSeq])
   const hasTmuxNew = !!(c.tmux || c.unknown)
   const hasHerdrNew = !!c.herdr
+  const canNameNew = hasTmuxNew || hasHerdrNew
+  const showNameInput = canNameNew && (nameOpen || !!props.error)
+  useEffect(() => {
+    if (props.error && canNameNew) setNameOpen(true)
+  }, [props.error, canNameNew])
+  useLayoutEffect(() => {
+    if (showNameInput && focusNameOnOpenRef.current) {
+      focusNameOnOpenRef.current = false
+      nameInputRef.current?.focus()
+    }
+  }, [showNameInput])
+  const toggleNameInput = () => {
+    if (showNameInput) {
+      focusNameOnOpenRef.current = false
+      setNameOpen(false)
+      setNewName('')
+      setLocalErr('')
+      props.onClearError?.()
+    } else {
+      focusNameOnOpenRef.current = true
+      setNameOpen(true)
+    }
+  }
   const nameFeedback = evaluateNewSessionName(newName, {
     hasTmux: hasTmuxNew,
     hasHerdr: hasHerdrNew,
@@ -148,10 +175,26 @@ export function OpenPicker(props: {
     }
   }
   // Focus starts on the remembered choice, else the first one (not on the
-  // close button, which comes first in the dialog). After the dialog's own
-  // initial focus, which runs after this component's effects.
+  // close button, which comes first in the dialog). Keep the dialog scrolled
+  // to the top so "New" stays visible unless the focused row itself is below
+  // the fold.
   useEffect(() => {
-    const f = requestAnimationFrame(() => (lastRef.current ?? document.querySelector<HTMLButtonElement>('.picker .pick-item:not(:disabled)'))?.focus())
+    const f = requestAnimationFrame(() => {
+      if (nameInputRef.current && document.activeElement === nameInputRef.current) return
+      const dialog = document.querySelector<HTMLElement>('.dialog.picker')
+      const target = lastRef.current ?? dialog?.querySelector<HTMLButtonElement>('.pick-item:not(:disabled)') ?? null
+      if (!target) return
+      if (dialog) {
+        dialog.scrollTop = 0
+        const dRect = dialog.getBoundingClientRect()
+        const tRect = target.getBoundingClientRect()
+        const visibleAtTop = tRect.top >= dRect.top && tRect.bottom <= dRect.bottom
+        target.focus({ preventScroll: true })
+        if (!visibleAtTop) target.scrollIntoView({ block: 'nearest' })
+      } else {
+        target.focus({ preventScroll: true })
+      }
+    })
     return () => cancelAnimationFrame(f)
   }, [])
 
@@ -163,7 +206,7 @@ export function OpenPicker(props: {
 
   const pickChoice = (choice: OpenChoice) => {
     if (choice.kind === 'tmux_new' || choice.kind === 'herdr_new') {
-      const want = newName
+      const want = showNameInput ? newName : ''
       if (want) {
         const errKey = newSessionNameErrorKey(choice.kind, want)
         if (errKey) {
@@ -208,7 +251,7 @@ export function OpenPicker(props: {
     meta?: string,
     sub?: string,
     rowKey?: string,
-    extra?: { badge?: string; onFocusKind?: () => void; onBlurKind?: () => void },
+    extra?: { badge?: string; ariaTitle?: string; onFocusKind?: () => void; onBlurKind?: () => void },
   ) => {
     const isLast = same(last, choice)
     const opening = props.busy && picked?.kind === choice.kind && (choice.kind === 'tmux_new' || choice.kind === 'herdr_new' || (picked.name ?? '') === (choice.name ?? ''))
@@ -230,7 +273,14 @@ export function OpenPicker(props: {
           <span className="pick-icon">{icon}</span>
           <span className="pick-main">
             <span className="pick-title-row">
-              <span className="pick-title mux-name">{title}</span>
+              {extra?.ariaTitle ? (
+                <>
+                  <span className="sr-only">{extra.ariaTitle}</span>
+                  <span className="pick-title mux-name" aria-hidden="true">{title}</span>
+                </>
+              ) : (
+                <span className="pick-title mux-name">{title}</span>
+              )}
               {extra?.badge && <span className="pick-rec-badge">{extra.badge}</span>}
             </span>
             {sub && <span className="pick-sub">{sub}</span>}
@@ -242,7 +292,14 @@ export function OpenPicker(props: {
   }
 
   return (
-    <Dialog title={t('picker.title', { name: host.name })} hideTitle onClose={props.onClose} className="picker">
+    <Dialog
+      title={t('picker.title', { name: host.name })}
+      hideTitle
+      initialFocus=".pick-item:not(:disabled)"
+      returnFocus={props.returnFocus}
+      onClose={props.onClose}
+      className="picker"
+    >
       <div className="pick-head">
         <div className="pick-head-text">
           <div className="pick-head-row">
@@ -293,6 +350,136 @@ export function OpenPicker(props: {
           />
         </div>
       )}
+      <section className="pick-group" aria-labelledby="pick-new">
+        <div className="pick-group-head">
+          <h3 id="pick-new">{t('picker.new')}</h3>
+          {canNameNew && (
+            <button
+              type="button"
+              className="pick-name-toggle"
+              aria-expanded={showNameInput}
+              aria-controls={showNameInput ? 'pick-new-name-panel' : undefined}
+              disabled={props.busy}
+              onClick={toggleNameInput}
+            >
+              {t('picker.setName')}
+            </button>
+          )}
+        </div>
+        {showNameInput && (
+          <div id="pick-new-name-panel" className="pick-new-name">
+            <label className="sr-only" htmlFor="pick-new-name-input">
+              {t('picker.newName')}
+            </label>
+            <input
+              ref={nameInputRef}
+              id="pick-new-name-input"
+              className="input"
+              type="text"
+              maxLength={256}
+              autoComplete="off"
+              spellCheck={false}
+              disabled={props.busy}
+              value={newName}
+              placeholder={t('picker.newNamePlaceholder')}
+              aria-invalid={!!nameErr || undefined}
+              onChange={(e) => {
+                setNewName(e.target.value)
+                if (localErr) setLocalErr('')
+                props.onClearError?.()
+              }}
+            />
+            {nameErr && <p className="err">{nameErr}</p>}
+            {!nameErr && nameFeedback.tmuxOnlyCompatible && (
+              <p className="pick-name-warn">
+                {nameFeedback.tmuxPreview
+                  ? t('picker.nameTmuxOnlyWithPreview', { name: nameFeedback.tmuxPreview })
+                  : t('picker.nameTmuxOnlyNotice')}
+              </p>
+            )}
+            {tmuxSavePreview && <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxSavePreview })}</p>}
+            {!nameErr && !nameFeedback.tmuxOnlyCompatible && !tmuxSavePreview && nameFeedback.ruleHintKey && (
+              <p className="hint">{t(nameFeedback.ruleHintKey)}</p>
+            )}
+          </div>
+        )}
+        <ul className="pick-list">
+          {newOptions.map((opt) => {
+            const badge = opt.recommendedForAgents ? t('picker.recommendedForAgents') : undefined
+            if (opt.kind === 'herdr_new') {
+              return item(
+                { kind: 'herdr_new' },
+                <Plus size={16} />,
+                t('picker.herdrNewTitle'),
+                undefined,
+                t('picker.herdrNewHint'),
+                undefined,
+                {
+                  badge,
+                  ariaTitle: t('picker.herdrNew'),
+                  onFocusKind: () => setNewFocusKind('herdr_new'),
+                  onBlurKind: () => setNewFocusKind((cur) => (cur === 'herdr_new' ? null : cur)),
+                },
+              )
+            }
+            if (opt.kind === 'tmux_new') {
+              return item(
+                { kind: 'tmux_new', listed_socket: c.tmux_socket ?? '' },
+                <Plus size={16} />,
+                t('picker.tmuxNewTitle'),
+                undefined,
+                t('picker.tmuxNewHint'),
+                undefined,
+                {
+                  badge,
+                  ariaTitle: t('picker.tmuxNew'),
+                  onFocusKind: () => setNewFocusKind('tmux_new'),
+                  onBlurKind: () => setNewFocusKind((cur) => (cur === 'tmux_new' ? null : cur)),
+                },
+              )
+            }
+            return item(
+              { kind: 'shell' },
+              <SquareTerminal size={16} />,
+              t('picker.shell'),
+              undefined,
+              t('picker.shellHint'),
+              undefined,
+              { ariaTitle: t('picker.shellNew') },
+            )
+          })}
+        </ul>
+        {showHerdrSuggest && (
+          <div className={'pick-herdr-suggest' + (herdrSuggestOpen ? ' is-open' : '')}>
+            <button
+              type="button"
+              className="pick-herdr-suggest-toggle"
+              aria-expanded={herdrSuggestOpen}
+              onClick={() => setHerdrSuggestOpen((o) => !o)}
+            >
+              <span className="pick-herdr-suggest-text">{t('picker.herdrSuggest')}</span>
+              <ChevronDown size={15} className={'pick-herdr-suggest-chev' + (herdrSuggestOpen ? ' is-open' : '')} aria-hidden="true" />
+            </button>
+            {herdrSuggestOpen && (
+              <div className="pick-herdr-suggest-body">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setInstallHerdrOpen(true)}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  {t('herdrInstall.btn')}
+                </button>
+                <div className="pick-herdr-suggest-acts">
+                  <button type="button" className="link-btn" onClick={() => void muteForHost()}>
+                    {t('access.act.muteHost')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
       {found.running.length > 0 && (
         <section className="pick-group" aria-labelledby="pick-running">
           <h3 id="pick-running">{t('picker.running')}</h3>
@@ -438,111 +625,6 @@ export function OpenPicker(props: {
           )}
         </section>
       )}
-      <section className="pick-group" aria-labelledby="pick-new">
-        <h3 id="pick-new">{t('picker.new')}</h3>
-        {(c.tmux || c.unknown || c.herdr) && (
-          <div className="pick-new-name">
-            <label className="sr-only" htmlFor="pick-new-name-input">
-              {t('picker.newName')}
-            </label>
-            <input
-              id="pick-new-name-input"
-              className="input"
-              type="text"
-              maxLength={256}
-              autoComplete="off"
-              spellCheck={false}
-              disabled={props.busy}
-              value={newName}
-              placeholder={t('picker.newNamePlaceholder')}
-              aria-invalid={!!nameErr || undefined}
-              onChange={(e) => {
-                setNewName(e.target.value)
-                if (localErr) setLocalErr('')
-                props.onClearError?.()
-              }}
-            />
-            {nameErr && <p className="err">{nameErr}</p>}
-            {!nameErr && nameFeedback.tmuxOnlyCompatible && (
-              <p className="pick-name-warn">
-                {nameFeedback.tmuxPreview
-                  ? t('picker.nameTmuxOnlyWithPreview', { name: nameFeedback.tmuxPreview })
-                  : t('picker.nameTmuxOnlyNotice')}
-              </p>
-            )}
-            {tmuxSavePreview && <p className="hint">{t('sessionRename.willSaveAs', { name: tmuxSavePreview })}</p>}
-            {!nameErr && !nameFeedback.tmuxOnlyCompatible && !tmuxSavePreview && nameFeedback.ruleHintKey && (
-              <p className="hint">{t(nameFeedback.ruleHintKey)}</p>
-            )}
-          </div>
-        )}
-        <ul className="pick-list">
-          {newOptions.map((opt) => {
-            const badge = opt.recommendedForAgents ? t('picker.recommendedForAgents') : undefined
-            if (opt.kind === 'herdr_new') {
-              return item(
-                { kind: 'herdr_new' },
-                <Plus size={16} />,
-                t('picker.herdrNew'),
-                undefined,
-                t('picker.herdrNewHint'),
-                undefined,
-                {
-                  badge,
-                  onFocusKind: () => setNewFocusKind('herdr_new'),
-                  onBlurKind: () => setNewFocusKind((cur) => (cur === 'herdr_new' ? null : cur)),
-                },
-              )
-            }
-            if (opt.kind === 'tmux_new') {
-              return item(
-                { kind: 'tmux_new', listed_socket: c.tmux_socket ?? '' },
-                <Plus size={16} />,
-                t('picker.tmuxNew'),
-                undefined,
-                t('picker.tmuxNewHint'),
-                undefined,
-                {
-                  badge,
-                  onFocusKind: () => setNewFocusKind('tmux_new'),
-                  onBlurKind: () => setNewFocusKind((cur) => (cur === 'tmux_new' ? null : cur)),
-                },
-              )
-            }
-            return item({ kind: 'shell' }, <SquareTerminal size={16} />, t('picker.shell'), undefined, t('picker.shellHint'))
-          })}
-        </ul>
-        {showHerdrSuggest && (
-          <div className={'pick-herdr-suggest' + (herdrSuggestOpen ? ' is-open' : '')}>
-            <button
-              type="button"
-              className="pick-herdr-suggest-toggle"
-              aria-expanded={herdrSuggestOpen}
-              onClick={() => setHerdrSuggestOpen((o) => !o)}
-            >
-              <span className="pick-herdr-suggest-text">{t('picker.herdrSuggest')}</span>
-              <ChevronDown size={15} className={'pick-herdr-suggest-chev' + (herdrSuggestOpen ? ' is-open' : '')} aria-hidden="true" />
-            </button>
-            {herdrSuggestOpen && (
-              <div className="pick-herdr-suggest-body">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setInstallHerdrOpen(true)}
-                >
-                  <Download size={15} aria-hidden="true" />
-                  {t('herdrInstall.btn')}
-                </button>
-                <div className="pick-herdr-suggest-acts">
-                  <button type="button" className="link-btn" onClick={() => void muteForHost()}>
-                    {t('access.act.muteHost')}
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
       {c.unknown && <p className="hint">{t('picker.unknown')}</p>}
       {props.busy && (
         <p className="sr-only" role="status">
