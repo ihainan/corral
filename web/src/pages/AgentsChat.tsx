@@ -41,6 +41,15 @@ import { outcomeTextFor, StructuredPermissionStack } from '../terminal/structure
 import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
 import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
+import {
+  openQuickNew,
+  QUICK_NEW_OPEN_FULL,
+  QUICK_NEW_STARTED,
+  setQuickNewContext,
+  takeFullNewAgentDialogRequest,
+  takeQuickNewStarted,
+  type QuickNewFullDialogOpts,
+} from '../terminal/QuickNewOverlay'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
 import { isRewindIdle } from '../terminal/rewindIdle'
 import { rewindEditedFiles } from '../terminal/rewindFiles'
@@ -866,7 +875,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // A new agent (or subagent) asked from the list or row menu: once started, it
   // is gone to (or opened in split view when spawned under the active parent on desktop),
   // its first message waiting in its composer.
-  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | { hostId?: number; hostName?: string }>(false)
+  const [newAgent, setNewAgent] = useState<boolean | NewSubagentParent | QuickNewFullDialogOpts>(false)
   const [broadcastOpen, setBroadcastOpen] = useState(false)
   const liveAgentsRef = useRef(new Map<string, LiveAgentHandle>())
   const broadcastSentN = useRef(0)
@@ -934,15 +943,43 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     setHostPickerMode('herdr')
   }
   useEffect(() => {
+    const handleNewAsk = (ask: ReturnType<typeof takeNewAgentAsk>) => {
+      if (ask?.full) {
+        setNewAgent({ hostId: ask.hostId, hostName: ask.hostName, dir: ask.dir, kind: ask.kind })
+      } else {
+        openQuickNew(ask?.hostId ? { hostId: ask.hostId, hostName: ask.hostName } : undefined)
+      }
+    }
     const on = () => {
       if (!active) return
-      const ask = takeNewAgentAsk()
-      setNewAgent(ask?.hostId ? { hostId: ask.hostId, hostName: ask.hostName } : true)
+      handleNewAsk(takeNewAgentAsk())
     }
-    const pending = active ? takeNewAgentAsk() : null
-    if (pending) setNewAgent(pending.hostId ? { hostId: pending.hostId, hostName: pending.hostName } : true) // (asked before this page was there, or in front)
+    const onFull = () => {
+      if (!active) return
+      const req = takeFullNewAgentDialogRequest()
+      if (req) setNewAgent(req)
+    }
+    const onQuickStarted = () => {
+      if (!active) return
+      const p = takeQuickNewStarted()
+      if (p) startedRef.current(p.s, p.pane, p.first, undefined, p.meta)
+    }
+    if (active) {
+      const pending = takeNewAgentAsk()
+      if (pending) handleNewAsk(pending)
+      const pendingFull = takeFullNewAgentDialogRequest()
+      if (pendingFull) setNewAgent(pendingFull)
+      const pendingQuickStarted = takeQuickNewStarted()
+      if (pendingQuickStarted) startedRef.current(pendingQuickStarted.s, pendingQuickStarted.pane, pendingQuickStarted.first, undefined, pendingQuickStarted.meta)
+    }
     window.addEventListener(NEW_AGENT, on)
-    return () => window.removeEventListener(NEW_AGENT, on)
+    window.addEventListener(QUICK_NEW_OPEN_FULL, onFull)
+    window.addEventListener(QUICK_NEW_STARTED, onQuickStarted)
+    return () => {
+      window.removeEventListener(NEW_AGENT, on)
+      window.removeEventListener(QUICK_NEW_OPEN_FULL, onFull)
+      window.removeEventListener(QUICK_NEW_STARTED, onQuickStarted)
+    }
   }, [active])
   useEffect(() => {
     const on = () => {
@@ -1964,6 +2001,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const sidebarOwnerGroupId = visibleGroups.find((g) => !!groupEntries.get(g.id))?.id ?? null
   const focusedEntry = groupEntries.get(focusedGroup.id)
+  const quickCtxEntry = focusedEntry ?? cur
+  const quickCtxHostId = quickCtxEntry?.s.host_id ?? 0
+  const quickCtxHostName = quickCtxEntry?.s.host_name ?? ''
+  const quickCtxSessionId = quickCtxEntry?.s.id ?? ''
+  const quickCtxDir = quickCtxEntry?.row?.a.cwd ?? ''
+  useEffect(() => {
+    if (!active) return
+    if (quickCtxHostId > 0) {
+      setQuickNewContext({
+        hostId: quickCtxHostId,
+        hostName: quickCtxHostName,
+        sessionId: quickCtxSessionId,
+        dir: quickCtxDir || undefined,
+      })
+    } else {
+      setQuickNewContext(null)
+    }
+  }, [active, quickCtxHostId, quickCtxHostName, quickCtxSessionId, quickCtxDir])
 
   // Resizable splitter drag state for 2-group split layout (CSS Grid --split-pct).
   const groupsEl = useRef<HTMLDivElement>(null)
@@ -2751,7 +2806,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 </button>
               )}
               {canNew && (
-                <button type="button" className="btn btn-primary" onClick={() => setNewAgent(true)}>
+                <button type="button" className="btn btn-primary" onClick={() => openQuickNew()}>
                   {t('newAgent.title')}
                 </button>
               )}
@@ -3276,6 +3331,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
           initialHostId={typeof newAgent === 'object' && 'hostId' in newAgent ? newAgent.hostId : undefined}
           initialHostName={typeof newAgent === 'object' && 'hostName' in newAgent ? newAgent.hostName : undefined}
+          initialDir={typeof newAgent === 'object' && 'dir' in newAgent ? newAgent.dir : undefined}
+          initialKind={typeof newAgent === 'object' && 'kind' in newAgent ? newAgent.kind : undefined}
           onDone={started}
           onOpen={(s, pane) => (setNewAgent(false), choose({ s, pane, key: agentKey(s, pane) }, 'tab'))}
           onSessionCreated={() => {

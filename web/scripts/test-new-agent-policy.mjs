@@ -312,6 +312,8 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')
+    .replace(/^import \{[^}]+\} from '\.\/quickNewPolicy'\r?\n/m, 'const formatQuickNewModel = () => "", formatShortQuickDir = (d) => d, recordQuickNewTarget = () => {};\n')
+    .replace(/^import type \{[^}]+\} from '\.\/QuickNewOverlay'\r?\n/m, '')
 
   const naOut = ts.transpileModule(patchedNewAgent, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },

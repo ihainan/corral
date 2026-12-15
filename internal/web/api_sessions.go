@@ -967,6 +967,7 @@ func (s *Server) apiCloseSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.newAgents.forgetSession(id)
+	s.agentLaunchMeta.invalidateSession(id)
 	if s.store != nil {
 		dctx, dcancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
 		_ = s.store.DeleteApprovalReceiptsBySession(dctx, id)

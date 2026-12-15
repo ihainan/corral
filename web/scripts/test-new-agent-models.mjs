@@ -105,6 +105,8 @@ const patchedNewAgent = newAgentTsx
     /^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m,
     'const resolveInitialAgentSession = (opts) => ({ sid: opts?.herdrs?.[0]?.id || "" });\n',
   )
+  .replace(/^import \{[^}]+\} from '\.\/quickNewPolicy'\r?\n/m, 'const formatQuickNewModel = () => "", formatShortQuickDir = (d) => d, recordQuickNewTarget = () => {};\n')
+  .replace(/^import type \{[^}]+\} from '\.\/QuickNewOverlay'\r?\n/m, '')
 
 const naOut = ts.transpileModule(patchedNewAgent, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },

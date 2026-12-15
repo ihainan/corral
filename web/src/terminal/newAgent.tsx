@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { Bot, Check, ChevronDown, Copy, Download, Folder, GitFork, History, Plus, RefreshCw, RotateCw, Search, X } from 'lucide-react'
 import { api, ApiError, errorText, type Host, type SessionInfo } from '../api'
 import { createMuxSession } from '../connect'
-import { formatShortDate, t } from '../i18n'
+import { formatShortDate, t, type I18nKey } from '../i18n'
 import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../components/ui'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
@@ -54,6 +54,8 @@ import {
 import { pickInstallHerdrTarget } from './accessHint'
 import { normalizeSendText } from './sendText'
 import { resolveInitialAgentSession } from '../paletteLogic'
+import { formatQuickNewModel, formatShortQuickDir, recordQuickNewTarget } from './quickNewPolicy'
+import type { AgentLaunchInfoResponse } from './QuickNewOverlay'
 
 // A new agent from the conversation page: from a herdr session, a workspace
 // of its own in a folder, the agent started there; from a tmux session, a
@@ -64,7 +66,7 @@ import { resolveInitialAgentSession } from '../paletteLogic'
 export const NEW_AGENT = 'corral:new-agent' // (asked from the list: the page opens this)
 // Asked from elsewhere (the command palette), the agents' page perhaps not
 // there yet: kept until it is, and takes it as it comes.
-export type NewAgentAsk = { hostId?: number; hostName?: string }
+export type NewAgentAsk = { hostId?: number; hostName?: string; dir?: string; kind?: StartableAgentKind; full?: boolean }
 let newAgentAsked: NewAgentAsk | null = null
 export function askNewAgent(opts?: NewAgentAsk) {
   newAgentAsked = opts ? { ...opts } : {}
@@ -166,6 +168,8 @@ export function NewAgentDialog({
   currentSessionId,
   initialHostId,
   initialHostName,
+  initialDir,
+  initialKind,
   onDone,
   onOpen,
   onSessionCreated,
@@ -178,6 +182,8 @@ export function NewAgentDialog({
   currentSessionId?: string
   initialHostId?: number
   initialHostName?: string
+  initialDir?: string
+  initialKind?: StartableAgentKind
   onDone: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void
   onOpen: (s: SessionInfo, pane: string) => void
   onSessionCreated?: (s: SessionInfo) => void
@@ -381,7 +387,7 @@ export function NewAgentDialog({
   const dirs = useMemo(() => computeHostDirs(dirHostRef, local, parent?.dir), [dirHostRef, parent?.dir])
 
   const [tab, setTab] = useState<TabMode>('new')
-  const [defaultDir, setDefaultDir] = useState(() => computeHostDefaultDir(dirHostRef, local, parent?.dir))
+  const [defaultDir, setDefaultDir] = useState(() => initialDir?.trim() || computeHostDefaultDir(dirHostRef, local, parent?.dir))
   const [dir, setDir] = useState(() => defaultDir)
   const lastDirHostId = useRef<number | null>(activeHostId > 0 ? activeHostId : null)
   useEffect(() => {
@@ -410,14 +416,17 @@ export function NewAgentDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeHostId, parent])
   const [kind, setKind] = useState<Kind>(
-    () => pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, activeHostId || undefined)) ?? 'claude',
+    () => initialKind ?? pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, activeHostId || undefined)) ?? 'claude',
   )
-  const manualKindHost = useRef<number | null>(null)
+  const manualKindHost = useRef<number | null>(initialKind ? (activeHostId || -1) : null)
   useEffect(() => {
     const hostId = activeHostId
     if (visibleKinds.length === 0) return
-    const manualHere = manualKindHost.current === hostId && visibleKinds.includes(kind)
-    if (manualHere) return
+    const manualHere = (manualKindHost.current === hostId || manualKindHost.current === -1) && visibleKinds.includes(kind)
+    if (manualHere) {
+      if (manualKindHost.current === -1 && hostId > 0) manualKindHost.current = hostId
+      return
+    }
     const next = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
     if (next && next !== kind) setKind(next)
   }, [activeHostId, visibleKinds, unknownKinds, kind])
@@ -448,6 +457,58 @@ export function NewAgentDialog({
   }, [])
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
+  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
+  const launchInfoSeq = useRef(0)
+  useEffect(() => {
+    const seq = ++launchInfoSeq.current
+    if (!sessId || tab !== 'new') {
+      setLaunchInfo(null)
+      return
+    }
+    const checkDir = dir.trim() || '~/'
+    if (!isValidAgentDir(checkDir)) {
+      setLaunchInfo(null)
+      return
+    }
+    let alive = true
+    const timer = setTimeout(() => {
+      const qs = new URLSearchParams({ dir: checkDir }).toString()
+      void api<AgentLaunchInfoResponse>('GET', `/api/sessions/${sessId}/agent-launch-info?${qs}`, undefined, {
+        timeoutMs: 4000,
+      })
+        .then((res) => {
+          if (alive && mountedRef.current && seq === launchInfoSeq.current) {
+            setLaunchInfo(res)
+          }
+        })
+        .catch(() => {
+          // Never block dialog or launch when config/preflight lookup fails.
+        })
+    }, 180)
+    return () => {
+      alive = false
+      clearTimeout(timer)
+    }
+  }, [sessId, dir, tab])
+  const formatInferredModel = (k: Kind): string => {
+    const m = launchInfo?.models?.[k]
+    if (!m) return ''
+    return formatQuickNewModel(m.model, m.effort, (e) => {
+      const key = `convo.effort.${e}` as I18nKey
+      const tr = t(key)
+      return tr === key ? e : tr
+    })
+  }
+  const currentInferredModel = formatInferredModel(kind)
+  const preflightDirWarn = (() => {
+    const pre = launchInfo?.preflight
+    if (!pre || pre.preflight_failed || pre.dir_ok) return ''
+    const shortD = formatShortQuickDir(dir.trim() || '~/')
+    if (pre.dir_error === 'not_found') return t('newAgent.preflightDirNotFound', { dir: shortD })
+    if (pre.dir_error === 'not_dir') return t('newAgent.preflightDirNotDir', { dir: shortD })
+    if (pre.dir_error === 'not_accessible') return t('newAgent.preflightDirNotAccessible', { dir: shortD })
+    return ''
+  })()
   useEffect(() => {
     const seq = ++modelReqSeq.current
     const targetKey = `${sessId}|${sessHostId}|${kind}`
@@ -1004,6 +1065,7 @@ export function NewAgentDialog({
       recordCreatedWorktree(targetSess.host_id, r.worktree_path, useDir, r.worktree_branch)
     }
     writeRecentDirForHost(local, targetSess.host_id, useDir)
+    recordQuickNewTarget(local, { hostId: targetSess.host_id, hostName: targetSess.host_name, dir: useDir })
     keepLastSession(targetSess.id)
     writeLastKindForHost(local, targetSess.host_id, useKind)
     if (parent) local.set(SUB_PLACEMENT, placement)
@@ -1397,6 +1459,11 @@ export function NewAgentDialog({
           <option key={d} value={d} />
         ))}
       </datalist>
+      {preflightDirWarn && (
+        <p className="err new-agent-field-err" role="status">
+          {preflightDirWarn}
+        </p>
+      )}
     </div>
   )
   const selectKind = (k: Kind) => {
@@ -1479,12 +1546,15 @@ export function NewAgentDialog({
                 role="radio"
                 aria-checked={checked}
                 tabIndex={tabbable ? 0 : -1}
-                title={t(`newAgent.kind.${k}`)}
+                title={formatInferredModel(k) ? `${t(`newAgent.kind.${k}`)} · ${formatInferredModel(k)}` : t(`newAgent.kind.${k}`)}
                 onClick={() => selectKind(k)}
                 onKeyDown={(e) => onKindKey(e, idx)}
               >
                 <AgentGlyph program={k} size={20} />
                 <span className="new-agent-kind-name">{t(`newAgent.kind.${k}`)}</span>
+                {formatInferredModel(k) && (
+                  <span className="new-agent-kind-model">{formatInferredModel(k)}</span>
+                )}
                 {unchecked && <span className="new-agent-kind-unchecked">{t('newAgent.kindUnchecked')}</span>}
                 {checked && (
                   <span className="new-agent-kind-check" aria-hidden="true">
@@ -1551,11 +1621,14 @@ export function NewAgentDialog({
       setCustomModel('')
     }
   }
+  const defaultModelLabel = currentInferredModel
+    ? t('newAgent.modelFromConfig', { model: currentInferredModel })
+    : t('newAgent.modelDefault')
   const buildModelMenuItems = (): MenuItem[] => {
     const gap = hasAnyModelIcon ? <span className="menu-ic-gap" aria-hidden="true" /> : undefined
     const items: MenuItem[] = [
       {
-        label: t('newAgent.modelDefault'),
+        label: defaultModelLabel,
         icon: gap,
         trail: modelChoice === '' ? <Check size={15} /> : undefined,
         onSelect: () => selectModelValue(''),
@@ -1589,7 +1662,7 @@ export function NewAgentDialog({
     fetchingModels && modelChoice === ''
       ? t('newAgent.modelFetching')
       : modelChoice === ''
-        ? t('newAgent.modelDefault')
+        ? currentInferredModel || t('newAgent.modelDefault')
         : modelChoice === CUSTOM_MODEL
           ? customModel.trim() || t('newAgent.modelCustom')
           : selectedModelItem?.label || modelChoice

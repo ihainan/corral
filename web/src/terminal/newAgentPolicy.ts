@@ -27,8 +27,9 @@ export interface AgentInstallGuide {
 export const AGENT_INSTALL_GUIDES: readonly AgentInstallGuide[] = [
   { kind: 'claude', cmd: 'npm install -g @anthropic-ai/claude-code' },
   { kind: 'codex', cmd: 'npm install -g @openai/codex' },
-  { kind: 'opencode', cmd: 'curl -fsSL https://opencode.ai/install | bash' },
   { kind: 'devin', cmd: 'curl -fsSL https://cli.devin.ai/install.sh | bash' },
+  { kind: 'opencode', cmd: 'curl -fsSL https://opencode.ai/install | bash' },
+  { kind: 'agy', cmd: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
 ]
 
 // Filters startable agent kinds by a host's capability probe result.

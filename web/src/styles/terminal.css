@@ -4406,6 +4406,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .new-agent-kinds .agent-glyph { flex: none; width: 20px; height: 20px; }
 .new-agent-kind-name { min-width: 0; }
+.new-agent-kind-model {
+  max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); font-size: var(--fs-note); line-height: var(--lh-note);
+  color: var(--fg-3); font-weight: 400;
+}
 .new-agent-kind-unchecked {
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3); font-weight: 400;
   padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-subtle);

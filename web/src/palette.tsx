@@ -36,7 +36,7 @@ import { countBgWork, formatBgRunningNote } from './terminal/sideState'
 import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
 import { useKeptConvoVersion } from './terminal/conversation'
 import { AgentIcon } from './terminal/agentIcons'
-import { askNewAgent } from './terminal/newAgent'
+import { openQuickNew, QUICK_NEW_KEY } from './terminal/QuickNewOverlay'
 import { openSettingsModal } from './pages/Settings'
 import { readFront, readTabs } from './pages/agentTabs'
 import { toggleConvoSidebar } from './terminal/Conversation'
@@ -322,8 +322,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
       const nextLangLabel = nextLang === 'en' ? 'English' : '中文'
 
       const openNewAgent = (host?: { id: number; name: string }) => {
-        askNewAgent(host ? { hostId: host.id, hostName: host.name } : undefined)
-        if (path !== '/agents') navigate('/agents')
+        openQuickNew(host ? { hostId: host.id, hostName: host.name } : undefined)
       }
 
       const muxHosts: { id: number; name: string }[] = []
@@ -356,6 +355,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
           group: 'commands',
           icon: <Plus size={16} aria-hidden="true" />,
           title: t('palette.newAgent'),
+          shortcut: QUICK_NEW_KEY,
           keywords: 'new agent create 新建 智能体',
           go: go(() => openNewAgent()),
         },

@@ -202,7 +202,10 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 			prompt = p
 		}
 	}
-	if err != nil || !promptOK || !agentKinds[b.Kind] || !newAgentKey.MatchString(b.Key) ||
+	isTerminal := b.Kind == "terminal"
+	if err != nil || !promptOK || (!agentKinds[b.Kind] && !isTerminal) ||
+		(isTerminal && (b.Resume != "" || b.Fork || b.Worktree || b.ParentPane != "" || b.Placement != "" || model != "" || b.Prompt != "")) ||
+		!newAgentKey.MatchString(b.Key) ||
 		(b.ParentPane != "" && !herdrPaneID.MatchString(b.ParentPane)) ||
 		(b.Placement != "" && b.Placement != "workspace" && b.Placement != "split") ||
 		(b.Placement == "split" && b.ParentPane == "") ||
@@ -554,6 +557,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			return
 		}
 		out2 := map[string]any{"tmux": sessionName, "tmux_socket": tmuxSock}
+		if kind == "terminal" {
+			out2["terminal"] = true
+		}
 		if how.inSession {
 			out2["in_session"] = true
 		}
@@ -673,6 +679,15 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		startName = agentName(kind, kind)
 	}
 	s.newAgents.setRunTarget(run, ws, pane, termID, startName, wtPath, wtBranch)
+	if kind == "terminal" {
+		if fc, ferr := herdr.Dial(ctx, sess.Client(), socket); ferr == nil {
+			_ = fc.FocusWorkspace(ctx, ws)
+			fc.Close()
+		}
+		s.herdrSocks.poke(sess.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"workspace": ws, "pane": pane, "terminal": true})
+		return
+	}
 	if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
 		if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
 			OwnerID:        sess.OwnerID,
@@ -726,6 +741,15 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			if confirmedTerm != "" {
 				termID = confirmedTerm
 				s.newAgents.setRunTarget(run, ws, pane, termID, startName, wtPath, wtBranch)
+				if kind == "terminal" {
+					if fc, ferr := herdr.Dial(ctx, sess.Client(), socket); ferr == nil {
+						_ = fc.FocusWorkspace(ctx, ws)
+						fc.Close()
+					}
+					s.herdrSocks.poke(sess.ID)
+					writeJSON(w, http.StatusOK, map[string]any{"workspace": ws, "pane": pane, "terminal": true})
+					return
+				}
 			}
 			s.herdrSocks.poke(sess.ID)
 			goto startedOK
@@ -1055,6 +1079,25 @@ func agentTmuxCmd(name, dir, kind, home string, how agentStart) string {
 
 func agentTmuxCmdWithSocket(name, dir, kind, home string, how agentStart, sock string) string {
 	q := sshx.QuoteShell
+	sock = sanitizeTmuxSocketArg(sock)
+	if kind == "terminal" {
+		createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
+sid=${made%% *}
+pane_info=${made#* }`
+		if how.inSession && how.targetTmuxSession != "" {
+			createSnippet = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
+wid=${made%% *}
+rest=${made#* }
+sid=${rest%% *}
+pane_info=${rest#* }`
+		}
+		outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
+			createSnippet + `
+case $sid in '$'[0-9]*) echo "session $sid";; esac
+case $pane_info in %*' '*) echo "pane $pane_info";; esac
+echo started`
+		return "/bin/sh -c " + q(outer)
+	}
 	run := "exec " + q(kind)
 	if home != "" {
 		if kind == "claude" {

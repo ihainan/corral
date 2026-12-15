@@ -35,6 +35,7 @@ import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
 import { draftsFor } from './terminal/drafts'
 import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
 import { PaletteHost } from './palette'
+import { QuickNewHost } from './terminal/QuickNewOverlay'
 
 interface Session {
   boot: Bootstrap
@@ -243,6 +244,7 @@ export function App() {
         {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
         {activeUserId && <PaletteHost />}
+        {activeUserId && <QuickNewHost />}
         {route(path, boot, me, tabs)}
       </ToastProvider>
     </SessionCtx.Provider>

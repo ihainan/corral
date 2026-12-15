@@ -1,0 +1,990 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { AlertTriangle, Check, ChevronLeft, ChevronRight, Copy, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
+import { api, ApiError, errorText, onAuthChange, type Host, type SessionInfo } from '../api'
+import { createMuxSession, estimateSize } from '../connect'
+import { t, type I18nKey } from '../i18n'
+import { navigate, usePath } from '../router'
+import { copyText, Dialog, keysInUse, useMedia, useToast } from '../components/ui'
+import { getPrefs } from '../prefs'
+import { modalShown } from '../shown'
+import { local } from '../storage'
+import { AgentGlyph } from './agentIcons'
+import { useRunningSessions } from './agents'
+import { onMac, takenFromTerminal } from './pageKeys'
+import { resolveHostNewMuxOptions } from './openPickerLogic'
+import {
+  isBadFolderFormatError,
+  isReadyHerdrMeta,
+  isUncertainNewAgentError,
+  isValidAgentDir,
+  readLastKindForHost,
+  reconcileUncertainNewAgent,
+  shouldPreserveNewAgentKey,
+  writeLastKindForHost,
+  writeRecentDirForHost,
+  type NewAgentCheckResult,
+  type NewAgentStartMeta,
+  type StartableAgentKind,
+  type UncertainNewAgentRef,
+} from './newAgentPolicy'
+import {
+  buildQuickNewItems,
+  buildQuickNewTargets,
+  decideQuickNewKey,
+  formatQuickNewModel,
+  formatShortQuickDir,
+  pickInitialQuickNewItem,
+  quickNewAriaKeyshortcuts,
+  quickNewShortcutLabel,
+  recordQuickNewTarget,
+  stepQuickNewItem,
+  stepQuickNewTarget,
+  type QuickNewItemId,
+  type QuickNewItemRow,
+  type QuickNewModelInfo,
+} from './quickNewPolicy'
+
+export const OPEN_QUICK_NEW = 'corral:open-quick-new'
+export const QUICK_NEW_STARTED = 'corral:quick-new-started'
+export const QUICK_NEW_OPEN_FULL = 'corral:quick-new-open-full'
+
+export const QUICK_NEW_IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
+export const QUICK_NEW_KEY = quickNewShortcutLabel(QUICK_NEW_IS_MAC)
+export const QUICK_NEW_ARIA_KEY = quickNewAriaKeyshortcuts()
+
+const isStandalonePWA = () =>
+  typeof window !== 'undefined' &&
+  (window.matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true)
+
+const isTextFieldTarget = (target: EventTarget | null) =>
+  target instanceof HTMLElement &&
+  !target.classList.contains('xterm-helper-textarea') &&
+  (target.isContentEditable ||
+    target.tagName === 'TEXTAREA' ||
+    (target.tagName === 'INPUT' &&
+      !['checkbox', 'radio', 'button', 'submit', 'range', 'color', 'file'].includes((target as HTMLInputElement).type)))
+
+const isTerminalTarget = (target: EventTarget | null) => target instanceof Element && !!target.closest('.xterm')
+
+export interface QuickNewContext {
+  hostId: number
+  hostName?: string
+  dir?: string
+  sessionId?: string
+}
+
+let currentQuickNewCtx: QuickNewContext | null = null
+export function setQuickNewContext(ctx: QuickNewContext | null) {
+  currentQuickNewCtx = ctx ? { ...ctx } : null
+}
+export function getQuickNewContext(): QuickNewContext | null {
+  return currentQuickNewCtx
+}
+
+export interface QuickNewOpenOpts {
+  hostId?: number
+  hostName?: string
+}
+
+let pendingOpenOpts: QuickNewOpenOpts | null = null
+export function openQuickNew(opts?: QuickNewOpenOpts) {
+  pendingOpenOpts = opts ? { ...opts } : {}
+  window.dispatchEvent(new Event(OPEN_QUICK_NEW))
+}
+
+export interface QuickNewStartedPayload {
+  s: SessionInfo
+  pane: string
+  first: string
+  meta?: NewAgentStartMeta
+}
+
+let pendingStarted: QuickNewStartedPayload | null = null
+export function dispatchQuickNewStarted(payload: QuickNewStartedPayload) {
+  pendingStarted = payload
+  window.dispatchEvent(new Event(QUICK_NEW_STARTED))
+}
+export function takeQuickNewStarted(): QuickNewStartedPayload | null {
+  const v = pendingStarted
+  pendingStarted = null
+  return v
+}
+
+export interface QuickNewFullDialogOpts {
+  hostId?: number
+  hostName?: string
+  dir?: string
+  kind?: StartableAgentKind
+}
+
+let pendingFullOpts: QuickNewFullDialogOpts | null = null
+export function requestFullNewAgentDialog(opts?: QuickNewFullDialogOpts) {
+  pendingFullOpts = opts ? { ...opts } : {}
+  window.dispatchEvent(new Event(QUICK_NEW_OPEN_FULL))
+}
+export function takeFullNewAgentDialogRequest(): QuickNewFullDialogOpts | null {
+  const v = pendingFullOpts
+  pendingFullOpts = null
+  return v
+}
+
+export interface AgentLaunchInfoResponse {
+  models?: Record<string, QuickNewModelInfo>
+  preflight?: {
+    dir_ok: boolean
+    dir_error?: string
+    agents?: Record<string, 'installed' | 'missing' | 'broken' | 'unknown'>
+    backend?: string
+    backend_ok: boolean
+    backend_error?: string
+    preflight_failed?: boolean
+    checked_at?: number
+  }
+  inferred_from_config?: boolean
+}
+
+function formatEffortText(effort: string): string {
+  const key = `convo.effort.${effort}` as I18nKey
+  const translated = t(key)
+  return translated === key ? effort : translated
+}
+
+function preflightMessage(
+  preflight: NonNullable<AgentLaunchInfoResponse['preflight']> | undefined,
+  dir: string,
+  selectedId: QuickNewItemId,
+): string {
+  if (!preflight || preflight.preflight_failed) return ''
+  const shortD = formatShortQuickDir(dir)
+  if (!preflight.dir_ok) {
+    if (preflight.dir_error === 'not_found') return t('newAgent.preflightDirNotFound', { dir: shortD })
+    if (preflight.dir_error === 'not_dir') return t('newAgent.preflightDirNotDir', { dir: shortD })
+    if (preflight.dir_error === 'not_accessible') return t('newAgent.preflightDirNotAccessible', { dir: shortD })
+    return t('worktree.err.badFolder')
+  }
+  if (!preflight.backend_ok && selectedId !== 'terminal') {
+    if (preflight.backend_error === 'tmux_unavailable') return t('newAgent.preflightTmuxUnavailable')
+    return t('newAgent.preflightHerdrUnavailable')
+  }
+  return ''
+}
+
+export function QuickNewHost() {
+  const [openOpts, setOpenOpts] = useState<QuickNewOpenOpts | null>(null)
+  const openRef = useRef(false)
+  openRef.current = openOpts !== null
+  const toast = useToast()
+
+  useEffect(() => {
+    const onOpen = () => {
+      const opts = pendingOpenOpts ?? {}
+      pendingOpenOpts = null
+      setOpenOpts(opts)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      const decision = decideQuickNewKey(e, {
+        modalOpen: openRef.current || modalShown(),
+        mac: onMac(),
+        standalone: isStandalonePWA(),
+        inTextField: isTextFieldTarget(e.target),
+        inTerminal: isTerminalTarget(e.target),
+        keysFirst: getPrefs().keysFirst,
+      })
+      if (decision.action !== 'open') return
+      e.preventDefault()
+      e.stopPropagation()
+      if (decision.notifyTakenFromTerminal) {
+        takenFromTerminal(e, decision.shortcutLabel, (m) => toast(m), (key) => t('keys.taken', { key }))
+      }
+      setOpenOpts({})
+    }
+    const offAuth = onAuthChange(() => setOpenOpts(null))
+    window.addEventListener(OPEN_QUICK_NEW, onOpen)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      offAuth()
+      window.removeEventListener(OPEN_QUICK_NEW, onOpen)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [toast])
+
+  if (!openOpts) return null
+  return (
+    <QuickNewOverlay
+      preferredHostId={openOpts.hostId}
+      preferredHostName={openOpts.hostName}
+      onClose={() => setOpenOpts(null)}
+    />
+  )
+}
+
+export function QuickNewOverlay({
+  preferredHostId,
+  preferredHostName,
+  onClose,
+}: {
+  preferredHostId?: number
+  preferredHostName?: string
+  onClose: () => void
+}) {
+  const path = usePath()
+  const phoneSheet = useMedia('(max-width: 599.98px)')
+  const coarse = useMedia('(pointer: coarse)')
+  const showHints = !coarse || keysInUse()
+  const { sessions } = useRunningSessions(true, 10000)
+  const [hosts, setHosts] = useState<Host[] | null>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const mountedRef = useRef(true)
+  const submittingRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+    void api<Host[]>('GET', '/api/hosts')
+      .then((list) => {
+        if (alive) setHosts(list)
+      })
+      .catch(() => {
+        if (alive) setHosts([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const currentCtx = useMemo(() => getQuickNewContext(), [])
+  const targets = useMemo(
+    () =>
+      buildQuickNewTargets({
+        current: currentCtx,
+        preferredHostId,
+        preferredHostName,
+        hosts: hosts ?? [],
+        sessions: sessions ?? [],
+        store: local,
+      }),
+    [currentCtx, preferredHostId, preferredHostName, hosts, sessions],
+  )
+
+  const [selectedTargetKey, setSelectedTargetKey] = useState<string>('')
+  const activeTarget = useMemo(() => {
+    if (!targets.length) return null
+    if (selectedTargetKey) {
+      const hit = targets.find((x) => x.key === selectedTargetKey)
+      if (hit) return hit
+    }
+    return targets[0]
+  }, [targets, selectedTargetKey])
+
+  const activeHost = useMemo(
+    () => (activeTarget && hosts ? hosts.find((h) => h.id === activeTarget.hostId) ?? null : null),
+    [activeTarget, hosts],
+  )
+  const activeSession = useMemo(() => {
+    if (!activeTarget || !sessions) return null
+    if (activeTarget.sessionId) {
+      const exact = sessions.find((s) => s.id === activeTarget.sessionId)
+      if (exact) return exact
+    }
+    return (
+      sessions.find((s) => s.host_id === activeTarget.hostId && isReadyHerdrMeta(s)) ??
+      sessions.find((s) => s.host_id === activeTarget.hostId && s.persistence === 'tmux') ??
+      null
+    )
+  }, [activeTarget, sessions])
+
+  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
+  const launchInfoSeq = useRef(0)
+
+  useEffect(() => {
+    const seq = ++launchInfoSeq.current
+    setLaunchInfo(null)
+    if (!activeSession || !activeTarget) return
+    let alive = true
+    const qs = new URLSearchParams({ dir: activeTarget.dir }).toString()
+    void api<AgentLaunchInfoResponse>('GET', `/api/sessions/${activeSession.id}/agent-launch-info?${qs}`, undefined, {
+      timeoutMs: 4000,
+    })
+      .then((res) => {
+        if (!alive || !mountedRef.current || seq !== launchInfoSeq.current) return
+        setLaunchInfo(res)
+      })
+      .catch(() => {
+        // Silent degradation: never block overlay or launch when config/preflight fetch fails.
+      })
+    return () => {
+      alive = false
+    }
+  }, [activeSession?.id, activeTarget?.key])
+
+  const items = useMemo(
+    () =>
+      buildQuickNewItems({
+        hostAgents: activeHost?.capabilities?.agents,
+        preflightAgents: launchInfo?.preflight?.agents,
+        models: launchInfo?.models,
+      }),
+    [activeHost?.capabilities?.agents, launchInfo?.preflight?.agents, launchInfo?.models],
+  )
+
+  const [selectedId, setSelectedId] = useState<QuickNewItemId>(() =>
+    pickInitialQuickNewItem(items, readLastKindForHost(local, activeTarget?.hostId)),
+  )
+  const userPickedItemRef = useRef(false)
+  const prevTargetKeyRef = useRef('')
+
+  useEffect(() => {
+    const tk = activeTarget?.key ?? ''
+    if (tk !== prevTargetKeyRef.current) {
+      prevTargetKeyRef.current = tk
+      userPickedItemRef.current = false
+      setExpandedInstallId(null)
+      setError('')
+      setUncertainRec(null)
+      setSelectedId(pickInitialQuickNewItem(items, readLastKindForHost(local, activeTarget?.hostId)))
+      return
+    }
+    if (!userPickedItemRef.current) {
+      const curItem = items.find((x) => x.id === selectedId)
+      if (!curItem || !curItem.installed) {
+        setSelectedId(pickInitialQuickNewItem(items, readLastKindForHost(local, activeTarget?.hostId)))
+      }
+    }
+  }, [activeTarget?.key, activeTarget?.hostId, items, selectedId])
+
+  const [expandedInstallId, setExpandedInstallId] = useState<StartableAgentKind | null>(null)
+  const [copiedKind, setCopiedKind] = useState<string | null>(null)
+  const [busyItem, setBusyItem] = useState<QuickNewItemId | null>(null)
+  const [checkingUncertain, setCheckingUncertain] = useState(false)
+  const [uncertainRec, setUncertainRec] = useState<UncertainNewAgentRef | null>(null)
+  const [error, setError] = useState('')
+  const launchKeyRef = useRef({ sig: '', key: '' })
+
+  const keyOf = (sig: string) => {
+    if (launchKeyRef.current.sig !== sig) {
+      launchKeyRef.current.sig = sig
+      launchKeyRef.current.key = crypto.randomUUID()
+    }
+    return launchKeyRef.current.key
+  }
+
+  // Focus the listbox on desktop mount so ↑↓←→ / 1-9 / Enter work immediately.
+  useEffect(() => {
+    if (!coarse) {
+      requestAnimationFrame(() => listRef.current?.focus())
+    }
+  }, [coarse])
+
+  const preflightErr = useMemo(
+    () => (activeTarget ? preflightMessage(launchInfo?.preflight, activeTarget.dir, selectedId) : ''),
+    [launchInfo?.preflight, activeTarget, selectedId],
+  )
+  const hasAnyModel = useMemo(() => items.some((x) => !!formatQuickNewModel(x.model, x.effort)), [items])
+
+  const switchTarget = useCallback(
+    (delta: -1 | 1) => {
+      if (busyItem || targets.length <= 1 || !activeTarget) return
+      const next = stepQuickNewTarget(targets, activeTarget.key, delta)
+      if (next) setSelectedTargetKey(next.key)
+    },
+    [busyItem, targets, activeTarget],
+  )
+
+  const openMoreOptions = useCallback(() => {
+    if (busyItem) return
+    const selectedAgent = selectedId !== 'terminal' ? selectedId : undefined
+    const opts: QuickNewFullDialogOpts = {
+      ...(activeTarget ? { hostId: activeTarget.hostId, hostName: activeTarget.hostName, dir: activeTarget.dir } : {}),
+      ...(selectedAgent ? { kind: selectedAgent } : {}),
+    }
+    onClose()
+    requestFullNewAgentDialog(opts)
+    if (path !== '/agents') navigate('/agents')
+  }, [busyItem, selectedId, activeTarget, onClose, path])
+
+  const finishAgentLaunch = useCallback(
+    async (
+      r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; terminal?: boolean },
+      targetSess: SessionInfo,
+      dir: string,
+      itemId: QuickNewItemId,
+      hostName: string,
+    ) => {
+      recordQuickNewTarget(local, { hostId: targetSess.host_id, hostName, dir })
+      writeRecentDirForHost(local, targetSess.host_id, dir)
+      if (itemId !== 'terminal') {
+        writeLastKindForHost(local, targetSess.host_id, itemId)
+      }
+      if (itemId === 'terminal' || r.terminal) {
+        if (r.tmux && !r.in_session) {
+          const opened = await api<SessionInfo>('POST', '/api/sessions', {
+            host_id: targetSess.host_id,
+            ...estimateSize(),
+            open: {
+              kind: 'tmux',
+              name: r.tmux,
+              ...(r.tmux_session_id ? { session_id: r.tmux_session_id } : {}),
+              ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
+            },
+          })
+          submittingRef.current = false
+          onClose()
+          navigate('/t/' + opened.id)
+          return
+        }
+        submittingRef.current = false
+        onClose()
+        navigate('/t/' + targetSess.id)
+        return
+      }
+      if (r.tmux && !r.in_session) {
+        const opened = await api<SessionInfo>('POST', '/api/sessions', {
+          host_id: targetSess.host_id,
+          cols: 160,
+          rows: 50,
+          open: {
+            kind: 'tmux',
+            name: r.tmux,
+            ...(r.tmux_session_id ? { session_id: r.tmux_session_id } : {}),
+            ...(r.tmux_socket !== undefined ? { tmux_socket: r.tmux_socket } : {}),
+          },
+        })
+        submittingRef.current = false
+        onClose()
+        dispatchQuickNewStarted({ s: opened, pane: '', first: '', meta: { kind: itemId, dir } })
+        if (path !== '/agents') navigate('/agents')
+        return
+      }
+      submittingRef.current = false
+      onClose()
+      dispatchQuickNewStarted({ s: targetSess, pane: r.pane ?? '', first: '', meta: { kind: itemId, dir } })
+      if (path !== '/agents') navigate('/agents')
+    },
+    [onClose, path],
+  )
+
+  const launchItem = useCallback(
+    async (item: QuickNewItemRow) => {
+      if (submittingRef.current || busyItem || !activeTarget) return
+      setSelectedId(item.id)
+      userPickedItemRef.current = true
+
+      if (!item.installed && item.isAgent) {
+        const k = item.id as StartableAgentKind
+        setExpandedInstallId((cur) => (cur === k ? null : k))
+        setError('')
+        return
+      }
+
+      // Check already-loaded preflight results (never block when preflight itself failed).
+      const pre = launchInfo?.preflight
+      if (pre && !pre.preflight_failed) {
+        const msg = preflightMessage(pre, activeTarget.dir, item.id)
+        if (msg) {
+          setError(msg)
+          return
+        }
+      }
+
+      if (!isValidAgentDir(activeTarget.dir)) {
+        setError(t('worktree.err.badFolder'))
+        return
+      }
+
+      submittingRef.current = true
+      setBusyItem(item.id)
+      setError('')
+      setUncertainRec(null)
+
+      try {
+        let targetSess = activeSession
+        let createdNewTmux = false
+
+        // Plain terminal when no mux session exists on the target host: open a shell directly.
+        if (item.id === 'terminal' && !targetSess) {
+          const opened = await api<SessionInfo>('POST', '/api/sessions', {
+            host_id: activeTarget.hostId,
+            ...estimateSize(),
+            verify_first_use: true,
+            open: { kind: 'shell' },
+          })
+          if (!mountedRef.current) return
+          recordQuickNewTarget(local, { hostId: activeTarget.hostId, hostName: activeTarget.hostName, dir: activeTarget.dir })
+          submittingRef.current = false
+          onClose()
+          navigate('/t/' + opened.id)
+          return
+        }
+
+        // Agent on a host with no running mux session: create herdr/tmux session first if available.
+        if (!targetSess) {
+          if (!activeHost) {
+            setError(t('quickNew.noMuxHint'))
+            setBusyItem(null)
+            submittingRef.current = false
+            return
+          }
+          const muxOpts = resolveHostNewMuxOptions(activeHost, sessions ?? [])
+          if (muxOpts.length === 0) {
+            setError(t('quickNew.noMuxHint'))
+            setBusyItem(null)
+            submittingRef.current = false
+            return
+          }
+          const pick = muxOpts[0]
+          const created = await createMuxSession({
+            hostId: activeHost.id,
+            kind: pick.kind,
+            listedSocket: pick.kind === 'tmux_new' ? (activeHost.tmux_socket ?? '') : undefined,
+          })
+          if (!mountedRef.current) return
+          const expected = pick.kind === 'herdr_new' ? 'herdr' : 'tmux'
+          if (created.persistence !== expected) {
+            void api('DELETE', '/api/sessions/' + created.id).catch(() => {})
+            setError(
+              t(expected === 'herdr' ? 'newAgent.createHerdrFallback' : 'newAgent.createTmuxFallback', {
+                name: activeHost.name,
+              }),
+            )
+            setBusyItem(null)
+            submittingRef.current = false
+            return
+          }
+          targetSess = created
+          createdNewTmux = expected === 'tmux'
+        }
+
+        const body = {
+          dir: activeTarget.dir,
+          kind: item.id,
+          ...(createdNewTmux ? { in_session: true } : {}),
+        }
+        const reqKey = keyOf(targetSess.id + '\n' + JSON.stringify(body))
+
+        try {
+          const r = await api<{
+            pane?: string
+            tmux?: string
+            tmux_session_id?: string
+            tmux_socket?: string
+            in_session?: boolean
+            terminal?: boolean
+          }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+          if (!mountedRef.current) return
+          await finishAgentLaunch(r, targetSess, activeTarget.dir, item.id, activeTarget.hostName)
+        } catch (err) {
+          if (!mountedRef.current) return
+          const errCode = err instanceof ApiError ? err.code : undefined
+          const uncertain = isUncertainNewAgentError(errCode)
+          if (!shouldPreserveNewAgentKey(err instanceof ApiError ? err : undefined)) {
+            launchKeyRef.current.sig = ''
+          }
+          if (!uncertain && err instanceof ApiError) {
+            if (err.code === 'bad_folder') {
+              setError(
+                isBadFolderFormatError(activeTarget.dir, err)
+                  ? t('worktree.err.badFolder')
+                  : t('newAgent.preflightDirNotFound', { dir: formatShortQuickDir(activeTarget.dir) }),
+              )
+            } else if (err.code === 'herdr_unavailable') {
+              setError(t('newAgent.preflightHerdrUnavailable'))
+            } else if (err.code === 'start_failed') {
+              const why = err.message || t('error.start_failed')
+              setError(t('newAgent.failed', { why }))
+            } else {
+              setError(errorText(err))
+            }
+            setBusyItem(null)
+            submittingRef.current = false
+            return
+          }
+
+          // Reconcile uncertain outcome using the exact existing /agents/check contract.
+          if (item.id !== 'terminal') {
+            setCheckingUncertain(true)
+            const reconciled = await reconcileUncertainNewAgent({
+              maxAttempts: 4,
+              delayMs: 1200,
+              isAlive: () => mountedRef.current,
+              check: () =>
+                api<NewAgentCheckResult>(
+                  'POST',
+                  `/api/sessions/${targetSess!.id}/agents/check`,
+                  { key: reqKey },
+                  { timeoutMs: 12000 },
+                ),
+            })
+            if (!mountedRef.current) return
+            setCheckingUncertain(false)
+            if (reconciled.outcome === 'found') {
+              await finishAgentLaunch(reconciled.result, targetSess, activeTarget.dir, item.id, activeTarget.hostName)
+              return
+            }
+            if (reconciled.outcome === 'failed') {
+              if (!shouldPreserveNewAgentKey({ code: reconciled.error, extra: reconciled.extra })) {
+                launchKeyRef.current.sig = ''
+              }
+              setError(reconciled.message || t('error.start_failed'))
+              setBusyItem(null)
+              submittingRef.current = false
+              return
+            }
+            if (reconciled.outcome === 'gone') {
+              launchKeyRef.current.sig = ''
+              setError(t('newAgent.paneGone'))
+              setBusyItem(null)
+              submittingRef.current = false
+              return
+            }
+            setUncertainRec({
+              sessionId: targetSess.id,
+              dir: activeTarget.dir,
+              kind: item.id,
+              key: reqKey,
+            })
+            setError(t('newAgent.unknown'))
+            setBusyItem(null)
+            submittingRef.current = false
+            return
+          }
+
+          setError(errorText(err))
+          setBusyItem(null)
+          submittingRef.current = false
+        }
+      } catch (err) {
+        if (!mountedRef.current) return
+        setError(errorText(err))
+        setBusyItem(null)
+        submittingRef.current = false
+      }
+    },
+    [busyItem, activeTarget, launchInfo?.preflight, activeSession, activeHost, sessions, finishAgentLaunch, onClose],
+  )
+
+  const recheckUncertain = async () => {
+    if (!uncertainRec || !activeSession || !activeTarget || busyItem) return
+    submittingRef.current = true
+    setBusyItem(uncertainRec.kind)
+    setCheckingUncertain(true)
+    setError('')
+    try {
+      const res = await reconcileUncertainNewAgent({
+        maxAttempts: 2,
+        delayMs: 800,
+        isAlive: () => mountedRef.current,
+        check: () =>
+          api<NewAgentCheckResult>(
+            'POST',
+            `/api/sessions/${uncertainRec.sessionId}/agents/check`,
+            { key: uncertainRec.key },
+            { timeoutMs: 12000 },
+          ),
+      })
+      if (!mountedRef.current) return
+      if (res.outcome === 'found') {
+        await finishAgentLaunch(res.result, activeSession, uncertainRec.dir, uncertainRec.kind, activeTarget.hostName)
+        return
+      }
+      if (res.outcome === 'gone') {
+        launchKeyRef.current.sig = ''
+        setUncertainRec(null)
+        setError(t('newAgent.paneGone'))
+      } else if (res.outcome === 'failed') {
+        launchKeyRef.current.sig = ''
+        setUncertainRec(null)
+        setError(res.message || t('error.start_failed'))
+      } else {
+        setError(t('newAgent.unknown'))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setCheckingUncertain(false)
+        setBusyItem(null)
+        submittingRef.current = false
+      }
+    }
+  }
+
+  const copyInstallCmd = async (kind: string, cmd: string) => {
+    if (await copyText(cmd)) {
+      setCopiedKind(kind)
+      window.setTimeout(() => setCopiedKind((cur) => (cur === kind ? null : cur)), 1500)
+    }
+  }
+
+  const onOverlayKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+    if (busyItem) return
+
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const next = stepQuickNewItem(items, selectedId, e.key === 'ArrowDown' ? 1 : -1)
+      userPickedItemRef.current = true
+      setSelectedId(next)
+      listRef.current?.focus()
+      return
+    }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      if (targets.length > 1) {
+        e.preventDefault()
+        switchTarget(e.key === 'ArrowRight' ? 1 : -1)
+      }
+      return
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[1-9]$/.test(e.key)) {
+      const digit = Number(e.key)
+      const hit = items.find((x) => x.digit === digit)
+      if (hit) {
+        e.preventDefault()
+        void launchItem(hit)
+      }
+      return
+    }
+    if (e.key === 'Enter') {
+      const target = e.target as HTMLElement | null
+      if (target && target.closest('button') && !target.closest('.quick-new-row')) {
+        return
+      }
+      const hit = items.find((x) => x.id === selectedId)
+      if (hit) {
+        e.preventDefault()
+        void launchItem(hit)
+      }
+    }
+  }
+
+  const loadingHosts = hosts === null && sessions === null
+  const noHosts = !loadingHosts && targets.length === 0
+
+  return (
+    <Dialog
+      title={t('quickNew.title')}
+      onClose={onClose}
+      busy={!!busyItem}
+      sheet={phoneSheet}
+      hideTitle
+      className="quick-new"
+    >
+      <div className="quick-new-shell" onKeyDown={onOverlayKeyDown}>
+        <div className="quick-new-head">
+          <h2 className="quick-new-title">{t('quickNew.title')}</h2>
+          {activeTarget && (
+            <div className="quick-new-target" role="group" aria-label={t('quickNew.targetList')}>
+              {targets.length > 1 && (
+                <button
+                  type="button"
+                  className="quick-new-nav"
+                  aria-label={t('quickNew.prevTarget')}
+                  title={t('quickNew.prevTarget')}
+                  disabled={!!busyItem}
+                  onClick={() => switchTarget(-1)}
+                >
+                  <ChevronLeft size={14} aria-hidden="true" />
+                </button>
+              )}
+              <span
+                className="quick-new-target-label"
+                title={`${activeTarget.hostName} · ${activeTarget.dir}`}
+              >
+                <span className="quick-new-target-host">{activeTarget.hostName}</span>
+                <span className="quick-new-target-sep" aria-hidden="true"> · </span>
+                <span className="quick-new-target-dir">{formatShortQuickDir(activeTarget.dir)}</span>
+              </span>
+              {targets.length > 1 && (
+                <button
+                  type="button"
+                  className="quick-new-nav"
+                  aria-label={t('quickNew.nextTarget')}
+                  title={t('quickNew.nextTarget')}
+                  disabled={!!busyItem}
+                  onClick={() => switchTarget(1)}
+                >
+                  <ChevronRight size={14} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+          {phoneSheet && (
+            <button
+              type="button"
+              className="quick-new-close"
+              aria-label={t('common.close')}
+              disabled={!!busyItem}
+              onClick={onClose}
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        {(preflightErr || error) && (
+          <div className="quick-new-alert" role="alert">
+            <AlertTriangle size={15} className="quick-new-alert-ic" aria-hidden="true" />
+            <div className="quick-new-alert-body">
+              <p>{error || preflightErr}</p>
+              {uncertainRec && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!!busyItem}
+                  onClick={() => void recheckUncertain()}
+                >
+                  {t('newAgent.checkAgain')}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {loadingHosts ? (
+          <div className="quick-new-empty">
+            <p>{t('common.loading')}</p>
+          </div>
+        ) : noHosts ? (
+          <div className="quick-new-empty">
+            <p>{t('quickNew.noHosts')}</p>
+          </div>
+        ) : (
+          <div
+            ref={listRef}
+            className="quick-new-list"
+            role="listbox"
+            tabIndex={0}
+            aria-label={t('quickNew.agentList')}
+            aria-activedescendant={'qn-opt-' + selectedId}
+          >
+            {items.map((item) => {
+              const selected = selectedId === item.id
+              const launching = busyItem === item.id
+              const label = item.id === 'terminal' ? t('quickNew.terminal') : t(`newAgent.kind.${item.id}`)
+              const modelText = item.installed ? formatQuickNewModel(item.model, item.effort, formatEffortText) : ''
+              const isExpanded = !item.installed && item.isAgent && expandedInstallId === item.id
+              return (
+                <div key={item.id} className="quick-new-item-wrap">
+                  <button
+                    id={'qn-opt-' + item.id}
+                    type="button"
+                    role="option"
+                    tabIndex={-1}
+                    aria-selected={selected}
+                    aria-disabled={!item.installed || undefined}
+                    aria-expanded={!item.installed && item.isAgent ? isExpanded : undefined}
+                    disabled={!!busyItem && !launching}
+                    className={
+                      'quick-new-row' +
+                      (selected ? ' is-selected' : '') +
+                      (!item.installed ? ' is-uninstalled' : '') +
+                      (launching ? ' is-busy' : '')
+                    }
+                    onMouseEnter={() => {
+                      if (!busyItem) {
+                        userPickedItemRef.current = true
+                        setSelectedId(item.id)
+                      }
+                    }}
+                    onClick={() => void launchItem(item)}
+                  >
+                    <span className="quick-new-ic" aria-hidden="true">
+                      {item.id === 'terminal' ? (
+                        <SquareTerminal size={18} strokeWidth={1.8} />
+                      ) : (
+                        <AgentGlyph program={item.id} size={18} />
+                      )}
+                    </span>
+                    <span className="quick-new-name">{label}</span>
+                    <span className="quick-new-meta">
+                      {launching ? (
+                        <span className="quick-new-status">
+                          {checkingUncertain ? t('newAgent.checking') : t('quickNew.starting', { name: label })}
+                        </span>
+                      ) : !item.installed ? (
+                        <span className="quick-new-uninstalled">{t('quickNew.notInstalled')}</span>
+                      ) : modelText ? (
+                        <span
+                          className="quick-new-model"
+                          title={
+                            item.modelSource === 'env'
+                              ? modelText
+                              : `${modelText} · ${t('newAgent.modelInferredHint')}`
+                          }
+                        >
+                          {modelText}
+                        </span>
+                      ) : null}
+                    </span>
+                    <kbd className="quick-new-digit" aria-hidden="true">
+                      {item.digit}
+                    </kbd>
+                  </button>
+                  {isExpanded && item.installCmd && (
+                    <div className="quick-new-install" role="region" aria-label={label}>
+                      <p className="quick-new-install-msg">
+                        {t('quickNew.installMissing', { cmd: item.id })}
+                      </p>
+                      <div className="quick-new-install-cmd">
+                        <code>{item.installCmd}</code>
+                        <button
+                          type="button"
+                          className="btn btn-sm quick-new-copy"
+                          aria-label={copiedKind === item.id ? t('common.copied') : t('common.copy')}
+                          onClick={() => void copyInstallCmd(item.id, item.installCmd!)}
+                        >
+                          {copiedKind === item.id ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                        </button>
+                      </div>
+                      <p className="quick-new-install-note">{t('quickNew.installNoAuto')}</p>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        <div className="quick-new-foot">
+          <div className="quick-new-hints">
+            {showHints && (
+              <>
+                <span className="quick-new-hint">
+                  <kbd>↑↓</kbd> {t('quickNew.hintSelect')}
+                </span>
+                {targets.length > 1 && (
+                  <span className="quick-new-hint">
+                    <kbd>←→</kbd> {t('quickNew.hintTarget')}
+                  </span>
+                )}
+                <span className="quick-new-hint">
+                  <kbd>↵</kbd> {t('quickNew.hintStart')}
+                </span>
+                <span className="quick-new-hint">
+                  <kbd>Esc</kbd> {t('quickNew.hintClose')}
+                </span>
+              </>
+            )}
+            {hasAnyModel && (
+              <span className="quick-new-inferred" title={t('newAgent.modelInferredHint')}>
+                {t('quickNew.inferredNote')}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="quick-new-more"
+            disabled={!!busyItem}
+            onClick={openMoreOptions}
+          >
+            <SlidersHorizontal size={13} aria-hidden="true" />
+            <span>{t('quickNew.moreOptions')}</span>
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  )
+}
