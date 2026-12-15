@@ -47,12 +47,25 @@ let bypassNextPopstate = false
 
 // state: kept with the history entry (history.state), as the agents page
 // marks a conversation opened from its list.
-export function navigate(to: string, replace = false, state: unknown = null, bypassGuard = false) {
-  if (to === readCurrentUrl()) return
+// onCommitted: optional callback invoked only when navigation actually commits
+// (never when intercepted and cancelled by a nav guard).
+export function navigate(
+  to: string,
+  replace = false,
+  state: unknown = null,
+  bypassGuard = false,
+  onCommitted?: () => void,
+): boolean {
+  if (to === readCurrentUrl()) {
+    onCommitted?.()
+    return true
+  }
   if (!replace && !bypassGuard && navGuards.size > 0) {
-    const proceed = () => navigate(to, replace, state, true)
+    const proceed = () => {
+      navigate(to, replace, state, true, onCommitted)
+    }
     for (const guard of navGuards) {
-      if (guard(to, proceed)) return
+      if (guard(to, proceed)) return false
     }
   }
   bypassNextPopstate = false
@@ -60,7 +73,9 @@ export function navigate(to: string, replace = false, state: unknown = null, byp
   else history.pushState(state, '', to)
   currentUrl = readCurrentUrl()
   currentState = state
+  onCommitted?.()
   listeners.forEach((l) => l())
+  return true
 }
 
 window.addEventListener('popstate', () => {
