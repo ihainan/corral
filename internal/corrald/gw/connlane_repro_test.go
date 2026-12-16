@@ -26,18 +26,6 @@ import (
 	"github.com/ihainan/corral/internal/testutil"
 )
 
-// skipConnLaneStage2 skips reproduction tests for defects fixed in stage 2 so
-// the package stays green during stage 1. Flip to false to reproduce all
-// defects against the current tree.
-const skipConnLaneStage2 = true
-
-func skipIfConnLaneStage2(t *testing.T, letter string) {
-	t.Helper()
-	if skipConnLaneStage2 {
-		t.Skipf("connlane stage 2: %s", letter)
-	}
-}
-
 func randomHexToken(t *testing.T) string {
 	t.Helper()
 	var b [32]byte
@@ -138,6 +126,7 @@ type laneFakeDaemon struct {
 	helloSeq         int
 	onHello          func(ver string, rel int64, seq int) error
 	conns            map[*laneConn]struct{}
+	zeroNotify       chan struct{}
 }
 
 func startLaneFakeDaemon(t *testing.T, label, stateDir, machineID, version string, release int64, mf proto.Manifest) *laneFakeDaemon {
@@ -253,6 +242,19 @@ func (d *laneFakeDaemon) ActiveConnCount() int {
 	return len(d.conns)
 }
 
+func (d *laneFakeDaemon) WaitZeroConns(t *testing.T) {
+	t.Helper()
+	d.mu.Lock()
+	if len(d.conns) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	ch := make(chan struct{})
+	d.zeroNotify = ch
+	d.mu.Unlock()
+	waitChan(t, ch, "daemon active conns reach 0")
+}
+
 func (d *laneFakeDaemon) SendEventToAll(ev proto.Event, closeAfter bool) {
 	d.mu.Lock()
 	list := make([]*laneConn, 0, len(d.conns))
@@ -273,6 +275,10 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 		_ = lc.Close()
 		d.mu.Lock()
 		delete(d.conns, lc)
+		if len(d.conns) == 0 && d.zeroNotify != nil {
+			close(d.zeroNotify)
+			d.zeroNotify = nil
+		}
 		d.mu.Unlock()
 	}()
 	for {
@@ -681,7 +687,6 @@ func (h *connLaneHarness) resetCounts() {
 
 // a. status shows running/old version without the failure for a moment when a rollback completes
 func TestConnLane_a_RollbackNeverShowsRunningWithoutFailure(t *testing.T) {
-	skipIfConnLaneStage2(t, "a")
 
 	rbGate := newTestGate()
 	h := newConnLaneHarness(t, "a", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
@@ -750,7 +755,6 @@ func TestConnLane_a_RollbackNeverShowsRunningWithoutFailure(t *testing.T) {
 
 // b. a second real disconnect during recovery is not counted / does not reach the rollback
 func TestConnLane_b_SecondRealDisconnectDuringRecoveryReachesRollback(t *testing.T) {
-	skipIfConnLaneStage2(t, "b")
 
 	rec1Gate := newTestGate()
 	var c2Mu sync.Mutex
@@ -856,7 +860,6 @@ func TestConnLane_b_SecondRealDisconnectDuringRecoveryReachesRollback(t *testing
 // c. a new instance token (every serve makes one; the fake daemon must do so too)
 // lets an attach bypass the rollback, and the failure notice is lost
 func TestConnLane_c_NewInstanceTokenAttachBypassesRollbackAndLosesNotice(t *testing.T) {
-	skipIfConnLaneStage2(t, "c")
 
 	rbHelloGate := newTestGate()
 	h := newConnLaneHarness(t, "c", false, "0.3.2", 2000, proto.DefaultManifest(), nil)
@@ -925,7 +928,6 @@ func TestConnLane_c_NewInstanceTokenAttachBypassesRollbackAndLosesNotice(t *test
 
 // d. one daemon ends up as two shared connections, and is stopped and started twice
 func TestConnLane_d_OneDaemonSplitIntoTwoSharedConnsAndRolledBackTwice(t *testing.T) {
-	skipIfConnLaneStage2(t, "d")
 
 	recHelloGate := newTestGate()
 	var failHelloBeforeServe sync.Mutex
@@ -1035,7 +1037,6 @@ func TestConnLane_d_OneDaemonSplitIntoTwoSharedConnsAndRolledBackTwice(t *testin
 
 // e. recovery replaces a client that stays alive after Manager.Close()
 func TestConnLane_e_RecoveryLeaksReplacedClientAfterClose(t *testing.T) {
-	skipIfConnLaneStage2(t, "e")
 
 	recHelloGate := newTestGate()
 	var pauseHello sync.Mutex
@@ -1107,14 +1108,11 @@ func TestConnLane_e_RecoveryLeaksReplacedClientAfterClose(t *testing.T) {
 			t.Fatalf("replaced client c2 stayed alive after Manager.Close(): closed=%v healthOK=%v err=%v", wasClosed, health != nil, err)
 		}
 	}
-	if active := h.daemon.ActiveConnCount(); active != 0 {
-		t.Fatalf("expected 0 active daemon connections after Manager.Close(), got %d", active)
-	}
+	h.daemon.WaitZeroConns(t)
 }
 
 // f. deleting a host, closing the manager or disabling during a rollback still runs remote stop/serve
 func TestConnLane_f_LifecycleDuringRollbackStopsRemoteStopAndServe(t *testing.T) {
-	skipIfConnLaneStage2(t, "f")
 
 	rbManifest := proto.DefaultManifest()
 
@@ -1214,7 +1212,6 @@ func TestConnLane_f_LifecycleDuringRollbackStopsRemoteStopAndServe(t *testing.T)
 
 // g. an old reconnect extends permissions from an outdated manifest and writes wrong history
 func TestConnLane_g_StaleReconnectDoesNotExtendOutdatedManifestOrWriteWrongHistory(t *testing.T) {
-	skipIfConnLaneStage2(t, "g")
 
 	v033Mf := proto.DefaultManifest()
 	v033Mf.Reads = append(v033Mf.Reads, "agent-logs:stale-v033-only")
@@ -1307,7 +1304,6 @@ func TestConnLane_g_StaleReconnectDoesNotExtendOutdatedManifestOrWriteWrongHisto
 
 // h. a connection in standalone mode does not check the manifest after a rollback
 func TestConnLane_h_StandaloneRollbackReviewsManifest(t *testing.T) {
-	skipIfConnLaneStage2(t, "h")
 
 	rbManifest := proto.DefaultManifest()
 	rbManifest.Reads = append(rbManifest.Reads, "agent-logs:standalone-rb-agent")
@@ -1365,7 +1361,6 @@ func TestConnLane_h_StandaloneRollbackReviewsManifest(t *testing.T) {
 
 // i. a host deleted or paused while an attach waits is attached again
 func TestConnLane_i_DeletedOrPausedHostWhileAttachWaitsNotReattached(t *testing.T) {
-	skipIfConnLaneStage2(t, "i")
 
 	t.Run("deleted_while_attach_waits", func(t *testing.T) {
 		attachGate := newTestGate()
@@ -1566,3 +1561,422 @@ func TestConnLane_Guard_SharedTwoHostsSingleRollbackAndTruePrevVersion(t *testin
 		}
 	}
 }
+
+// Amendment 1: Recovery sleeping between tries is cancelled by attach and pause.
+func TestConnLane_Amend1_SleepingRecoveryCancelledByAttachAndPause(t *testing.T) {
+	t.Run("cancelled_by_attach", func(t *testing.T) {
+		lostCh := make(chan struct{})
+		var lostOnce sync.Once
+		h := newConnLaneHarness(t, "a1-attach", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
+			cfg.RestartBackoffs = []time.Duration{time.Hour, time.Hour, time.Hour}
+			cfg.OnCoverageChanged = func(_ []int64) {
+				lostOnce.Do(func() { close(lostCh) })
+			}
+		})
+
+		ctx := context.Background()
+		h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+		sc := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUser)
+		sc.mu.Lock()
+		c1 := sc.client
+		sc.mu.Unlock()
+
+		// Reset lostOnce after initial attach by waiting on a fresh coverage signal
+		// triggered when Step 0 releases the lane and enters the 1h backoff sleep.
+		sleepEntered := make(chan struct{})
+		var sleepOnce sync.Once
+		h.mgr.SetWatchCallbacks(nil, func(_ []int64) {
+			if ch, err := h.store.CorraldHostByID(ctx, h.hostA); err == nil && ch.State == StateLost {
+				sleepOnce.Do(func() { close(sleepEntered) })
+			}
+		})
+
+		_ = c1.Close()
+		waitChan(t, sleepEntered, "recovery entered backoff sleep")
+
+		// Attach must cancel the sleeping recovery immediately and connect without waiting 1h.
+		h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+		h.waitDisconnectReturn(t, c1, "sleeping recovery cancelled by attach")
+
+		st, err := h.mgr.Status(ctx, h.userA, h.hostA)
+		if err != nil || st.State != StateRunning || st.Running == nil {
+			t.Fatalf("expected running after attach cancelled sleeping recovery, got st=%+v err=%v", st, err)
+		}
+	})
+
+	t.Run("cancelled_by_pause", func(t *testing.T) {
+		h := newConnLaneHarness(t, "a1-pause", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
+			cfg.RestartBackoffs = []time.Duration{time.Hour, time.Hour, time.Hour}
+		})
+
+		ctx := context.Background()
+		h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+		sc := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUser)
+		sc.mu.Lock()
+		c1 := sc.client
+		sc.mu.Unlock()
+
+		sleepEntered := make(chan struct{})
+		var sleepOnce sync.Once
+		h.mgr.SetWatchCallbacks(nil, func(_ []int64) {
+			if ch, err := h.store.CorraldHostByID(ctx, h.hostA); err == nil && ch.State == StateLost {
+				sleepOnce.Do(func() { close(sleepEntered) })
+			}
+		})
+
+		_ = c1.Close()
+		waitChan(t, sleepEntered, "recovery entered backoff sleep")
+
+		if err := h.mgr.Pause(ctx, h.userA, h.hostA, "acct-u1"); err != nil {
+			t.Fatalf("Pause: %v", err)
+		}
+		h.waitDisconnectReturn(t, c1, "sleeping recovery cancelled by pause")
+
+		if h.mgr.SharedConnCount() != 0 {
+			t.Fatalf("expected 0 sharedConns after pause, got %d", h.mgr.SharedConnCount())
+		}
+	})
+}
+
+// Amendment 2: Lost connections are always recovered across all three handoff/op exits.
+func TestConnLane_Amend2_LostConnectionAlwaysRecovered(t *testing.T) {
+	t.Run("reconnect_fails_after_handover", func(t *testing.T) {
+		var failMu sync.Mutex
+		failHello := false
+		failSeen := make(chan struct{})
+		var failOnce sync.Once
+		recoveredCh := make(chan struct{})
+		var recOnce sync.Once
+
+		h := newConnLaneHarness(t, "a2-reconn", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
+			cfg.AfterManifestReview = func(_, _ string, hello *proto.HelloResult) {
+				if hello != nil && hello.Version == "0.3.3" {
+					recOnce.Do(func() { close(recoveredCh) })
+				}
+			}
+		})
+
+		ctx := context.Background()
+		h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+		sc := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUser)
+		h.armCrashWindow(sc, 1) // threshold=2: any crash count would trigger rollback!
+
+		sc.mu.Lock()
+		c1 := sc.client
+		sc.mu.Unlock()
+
+		// Make the first handover reconnect fail (and close c1), then succeed on recovery.
+		h.daemon.mu.Lock()
+		h.daemon.onHello = func(ver string, _ int64, _ int) error {
+			failMu.Lock()
+			f := failHello
+			if f {
+				failHello = false
+			}
+			failMu.Unlock()
+			if f {
+				_ = c1.Close()
+				failOnce.Do(func() { close(failSeen) })
+				return errors.New("injected handover reconnect failure")
+			}
+			return nil
+		}
+		h.daemon.mu.Unlock()
+
+		failMu.Lock()
+		failHello = true
+		failMu.Unlock()
+		v033Mf := proto.DefaultManifest()
+		h.daemon.RotateInstance(t, "0.3.3", 3000, &v033Mf)
+		h.daemon.SendEventToAll(proto.Event{Event: proto.EventDaemonReconnect}, false)
+
+		waitChan(t, failSeen, "handover reconnect failure")
+		waitChan(t, recoveredCh, "recovery after failed handover reconnect")
+
+		st, err := h.mgr.Status(ctx, h.userA, h.hostA)
+		if err != nil || st.State != StateRunning || st.Version != "0.3.3" || st.Running == nil {
+			t.Fatalf("expected running 0.3.3 after failed handover recovery, got st=%+v err=%v", st, err)
+		}
+		sc.mu.Lock()
+		cnt := sc.updateCrashCount
+		sc.mu.Unlock()
+		if cnt != 1 {
+			t.Fatalf("failed handover reconnect was counted as a crash: crashCount=%d, want 1", cnt)
+		}
+	})
+
+	t.Run("update_fails_with_dead_client", func(t *testing.T) {
+		recoveredCh := make(chan struct{})
+		var recOnce sync.Once
+		var h *connLaneHarness
+
+		h = newConnLaneHarness(t, "a2-updfail", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
+			cfg.BeforeUpdateStage = func(_ int64, _ string) {
+				// Kill the live client while update owns the account, then fail the update.
+				if sc := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUser); sc != nil {
+					sc.mu.Lock()
+					cl := sc.client
+					sc.mu.Unlock()
+					if cl != nil {
+						_ = cl.Close()
+					}
+				}
+			}
+			cfg.BeforeRecoveryDefer = func(_, _ string) {
+				recOnce.Do(func() { close(recoveredCh) })
+			}
+		})
+
+		ctx := context.Background()
+		h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+
+		// Install a newer dist with an invalid/empty binary map so StageAndInstall fails cleanly.
+		v033Mf := proto.DefaultManifest()
+		v033Hash, _ := proto.ManifestSHA256(v033Mf)
+		h.mgr.SetDist(&Dist{
+			Version:      "0.3.3",
+			Release:      3000,
+			Manifest:     v033Mf,
+			ManifestHash: v033Hash,
+			Binaries:     map[string]*ArchBinary{"amd64": {Arch: "amd64", Path: "/nonexistent/corrald-bin", SHA256: "0000"}},
+		})
+		if _, err := h.mgr.StartUpdate(ctx, h.userA, h.hostA, "acct-u1", v033Hash, false); err != nil {
+			t.Fatalf("StartUpdate: %v", err)
+		}
+		if err := h.mgr.WaitOpsIdle(ctx); err != nil {
+			t.Fatalf("WaitOpsIdle: %v", err)
+		}
+		waitChan(t, recoveredCh, "recovery after failed update with dead client")
+
+		st, err := h.mgr.Status(ctx, h.userA, h.hostA)
+		if err != nil || st.State != StateRunning || st.Running == nil {
+			t.Fatalf("expected recovered running connection after failed update, got st=%+v err=%v", st, err)
+		}
+	})
+
+	t.Run("update_cancelled_with_dead_client", func(t *testing.T) {
+		recoveredCh := make(chan struct{})
+		var recOnce sync.Once
+		var h *connLaneHarness
+
+		h = newConnLaneHarness(t, "a2-updcancel", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
+			cfg.BeforeUpdateStage = func(hostID int64, _ string) {
+				if sc := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUser); sc != nil {
+					sc.mu.Lock()
+					cl := sc.client
+					sc.mu.Unlock()
+					if cl != nil {
+						_ = cl.Close()
+					}
+				}
+				// Cancel the running update op directly (simulating cancel while client is dead).
+				h.mgr.mu.Lock()
+				if rop := h.mgr.opsByHost[hostID]; rop != nil {
+					rop.cancelled = true
+					if rop.cancel != nil {
+						rop.cancel()
+					}
+				}
+				h.mgr.mu.Unlock()
+			}
+			cfg.BeforeRecoveryDefer = func(_, _ string) {
+				recOnce.Do(func() { close(recoveredCh) })
+			}
+		})
+
+		ctx := context.Background()
+		h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+
+		v033Mf := proto.DefaultManifest()
+		v033Hash, _ := proto.ManifestSHA256(v033Mf)
+		h.mgr.SetDist(&Dist{
+			Version:      "0.3.3",
+			Release:      3000,
+			Manifest:     v033Mf,
+			ManifestHash: v033Hash,
+			Binaries:     map[string]*ArchBinary{"amd64": {Arch: "amd64", Path: "/nonexistent/corrald-bin", SHA256: "0000"}},
+		})
+		if _, err := h.mgr.StartUpdate(ctx, h.userA, h.hostA, "acct-u1", v033Hash, false); err != nil {
+			t.Fatalf("StartUpdate: %v", err)
+		}
+		if err := h.mgr.WaitOpsIdle(ctx); err != nil {
+			t.Fatalf("WaitOpsIdle: %v", err)
+		}
+		waitChan(t, recoveredCh, "recovery after cancelled update with dead client")
+
+		st, err := h.mgr.Status(ctx, h.userA, h.hostA)
+		if err != nil || st.State != StateRunning || st.Running == nil {
+			t.Fatalf("expected recovered running connection after cancelled update, got st=%+v err=%v", st, err)
+		}
+	})
+}
+
+// Amendment 3: Rollback cancelled between stop and serve by Pause leaves a clean
+// non-running state from which Resume starts the component again.
+func TestConnLane_Amend3_RollbackCancelledBetweenStopAndServeThenResume(t *testing.T) {
+	stopGate := newTestGate()
+	var stoppedMu sync.Mutex
+	daemonStopped := false
+
+	h := newConnLaneHarness(t, "a3-stop-pause", false, "0.3.2", 2000, proto.DefaultManifest(), nil)
+	t.Cleanup(stopGate.Release)
+
+	h.mu.Lock()
+	h.onStop = func(_ string) {
+		stoppedMu.Lock()
+		daemonStopped = true
+		stoppedMu.Unlock()
+		stopGate.EnterOnceAndWait()
+	}
+	h.onServe = func(_ string) {
+		stoppedMu.Lock()
+		daemonStopped = false
+		stoppedMu.Unlock()
+	}
+	h.mu.Unlock()
+
+	h.daemon.mu.Lock()
+	h.daemon.onHello = func(_ string, _ int64, _ int) error {
+		stoppedMu.Lock()
+		s := daemonStopped
+		stoppedMu.Unlock()
+		if s {
+			return errors.New("daemon stopped")
+		}
+		return nil
+	}
+	h.daemon.mu.Unlock()
+
+	ctx := context.Background()
+	h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+	sc := h.mgr.sharedConnForHost(h.hostA, h.fp, h.sshUser)
+	h.armCrashWindow(sc, 1)
+	sc.mu.Lock()
+	c1 := sc.client
+	sc.mu.Unlock()
+
+	// Trigger rollback; pause right after stop ran and before serve runs.
+	_ = c1.Close()
+	stopGate.WaitEntered(t, "rollback stop")
+
+	pauseDone := make(chan error, 1)
+	go func() {
+		pauseDone <- h.mgr.Pause(ctx, h.userA, h.hostA, "acct-u1")
+	}()
+	waitChan(t, h.laneWaitCh, "Pause waiting on rollback lane")
+	stopGate.Release()
+
+	select {
+	case err := <-pauseDone:
+		if err != nil {
+			t.Fatalf("Pause during rollback: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Pause")
+	}
+	h.waitDisconnectReturn(t, c1, "cancelled rollback")
+
+	stops, serves := h.counts()
+	if stops != 1 || serves != 0 {
+		t.Fatalf("expected stop=1 serve=0 after pause between stop and serve, got stop=%d serve=%d", stops, serves)
+	}
+	ch, err := h.store.CorraldHostByID(ctx, h.hostA)
+	if err != nil {
+		t.Fatalf("CorraldHostByID: %v", err)
+	}
+	if ch.State == StateRunning {
+		t.Fatalf("cancelled rollback must not record StateRunning, got %+v", ch)
+	}
+	if notices, _ := h.store.ListUnseenCorraldUpdateNotices(ctx, h.userA); len(notices) != 0 {
+		t.Fatalf("cancelled rollback must not record update notices, got %+v", notices)
+	}
+
+	// Resume must start the non-blacklisted old version (0.3.1) and reach running.
+	if err := h.mgr.Resume(ctx, h.userA, h.hostA, "acct-u1"); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	st, err := h.mgr.Status(ctx, h.userA, h.hostA)
+	if err != nil || st.State != StateRunning || st.Version != "0.3.1" || st.Running == nil {
+		t.Fatalf("expected running 0.3.1 after Resume, got st=%+v err=%v", st, err)
+	}
+}
+
+// Amendment 5: Attach checks hasRunningOp before queueing for the lane and does
+// not wait behind an active install/update.
+func TestConnLane_Amend5_AttachDoesNotWaitBehindRunningOp(t *testing.T) {
+	laneGate := newTestGate()
+	h := newConnLaneHarness(t, "a5-noopwait", false, "0.3.2", 2000, proto.DefaultManifest(), nil)
+	t.Cleanup(laneGate.Release)
+
+	acct := accountKey{Fingerprint: h.fp, Username: h.sshUser}
+	rop := &runningOp{opID: "op-busy", hostID: h.hostA, acct: acct, kind: OpUpdate, step: "handoff", done: make(chan struct{})}
+	if err := h.mgr.registerRunningOp(rop); err != nil {
+		t.Fatalf("registerRunningOp: %v", err)
+	}
+	t.Cleanup(func() {
+		h.mgr.clearRunningOp(rop)
+		close(rop.done)
+	})
+
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		_ = h.mgr.withLane(context.Background(), acct, laneJobOp, func(context.Context, *laneEffects) error {
+			laneGate.EnterAndWait()
+			return nil
+		})
+	}()
+	laneGate.WaitEntered(t, "op holding lane")
+
+	// OnHostConnected must return immediately without waiting on the lane.
+	attachDone := make(chan struct{})
+	go func() {
+		defer close(attachDone)
+		h.mgr.OnHostConnected(context.Background(), h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+	}()
+	waitChan(t, attachDone, "OnHostConnected skipped while op running")
+
+	select {
+	case <-h.laneWaitCh:
+		t.Fatal("OnHostConnected queued on the lane while a running op owned the account")
+	default:
+	}
+
+	laneGate.Release()
+	waitChan(t, holderDone, "op lane holder")
+}
+
+// Amendment 6: Manager.Close returns within CloseTimeout even if a lane job
+// ignores its context cancellation.
+func TestConnLane_Amend6_CloseReturnsWithinBoundOnStuckLaneJob(t *testing.T) {
+	const closeBound = 80 * time.Millisecond
+	stuckGate := newTestGate()
+
+	h := newConnLaneHarness(t, "a6-stuck", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
+		cfg.CloseTimeout = closeBound
+	})
+	t.Cleanup(stuckGate.Release)
+
+	acct := accountKey{Fingerprint: h.fp, Username: h.sshUser}
+	stuckDone := make(chan struct{})
+	go func() {
+		defer close(stuckDone)
+		_ = h.mgr.withLane(context.Background(), acct, laneJobAttach, func(context.Context, *laneEffects) error {
+			// Deliberately ignore jobCtx.Done() to simulate a wedged remote call.
+			stuckGate.EnterAndWait()
+			return nil
+		})
+	}()
+	stuckGate.WaitEntered(t, "stuck lane job")
+
+	start := time.Now()
+	h.mgr.Close()
+	elapsed := time.Since(start)
+
+	if elapsed > 2*time.Second {
+		t.Fatalf("Manager.Close took %v, expected bounded return near %v", elapsed, closeBound)
+	}
+	stuckGate.Release()
+	waitChan(t, stuckDone, "stuck lane job released")
+}
+

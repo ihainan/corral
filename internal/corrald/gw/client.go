@@ -75,6 +75,11 @@ type Client struct {
 	epoch   string
 	lastSeq uint64
 	hello   *proto.HelloResult
+
+	registered        atomic.Bool
+	closedByUs        atomic.Bool
+	handedOver        atomic.Bool
+	disconnectCounted atomic.Bool
 }
 
 // Dial opens a direct-streamlocal@openssh.com channel to socketPath over sshClient
@@ -188,6 +193,25 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
+// closeByUs closes the client as an intentional gateway action. If the client
+// already closed on its own, closedByUs stays false so a real disconnect is not
+// hidden by a later replacement.
+func (c *Client) closeByUs() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if !c.closed {
+		c.closedByUs.Store(true)
+	}
+	c.mu.Unlock()
+	return c.Close()
+}
+
+func (c *Client) markRegistered()            { c.registered.Store(true) }
+func (c *Client) markHandedOver()            { c.handedOver.Store(true) }
+func (c *Client) claimDisconnectCount() bool { return c.disconnectCounted.CompareAndSwap(false, true) }
+
 func (c *Client) fail(err error) {
 	c.mu.Lock()
 	if c.closed {
@@ -243,6 +267,9 @@ func (c *Client) readLoop() {
 		}
 		if env.IsEvent() {
 			ev := env.AsEvent()
+			if ev.Event == proto.EventDaemonReconnect {
+				c.handedOver.Store(true)
+			}
 			c.metaMu.Lock()
 			if ev.Epoch != "" && ev.Epoch != c.epoch {
 				c.epoch = ev.Epoch

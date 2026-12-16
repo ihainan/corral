@@ -8,7 +8,6 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -166,6 +165,9 @@ func (m *Manager) SetAdminDisabled(ctx context.Context, disabled bool) {
 			op.cancel()
 		}
 	}
+	for _, lane := range m.lanes {
+		m.cancelLaneLocked(lane, true, true, true)
+	}
 	conns := make([]*sharedConn, 0, len(m.conns))
 	var detachedHostIDs []int64
 	for _, sc := range m.conns {
@@ -191,10 +193,7 @@ func (m *Manager) SetAdminDisabled(ctx context.Context, disabled bool) {
 
 	go func() {
 		defer m.wg.Done()
-		bgCtx := m.bgCtx
-		if bgCtx == nil {
-			bgCtx = context.Background()
-		}
+		bgCtx := m.baseCtx()
 		sem := make(chan struct{}, adminDisableConcurrency)
 		var wg sync.WaitGroup
 		for _, sc := range conns {
@@ -219,19 +218,8 @@ func (m *Manager) isAdminDisableGen(gen uint64) bool {
 
 func (m *Manager) enforceAdminDisableOnConn(ctx context.Context, sc *sharedConn, gen uint64) {
 	sc.mu.Lock()
-	client := sc.client
-	hello := sc.hello
-	sshClient := sc.sshClient
-	refs := make([]*hostRef, 0, len(sc.hostRefs))
-	hostIDs := make([]int64, 0, len(sc.hostRefs))
-	for hid, r := range sc.hostRefs {
-		hostIDs = append(hostIDs, hid)
-		if r != nil {
-			cp := *r
-			refs = append(refs, &cp)
-		}
-	}
-	key := sc.key
+	client, hello, sshClient, key := sc.client, sc.hello, sc.sshClient, sc.key
+	refs, hostIDs := sc.snapshotRefsLocked()
 	sc.mu.Unlock()
 
 	defer func() {
@@ -244,50 +232,32 @@ func (m *Manager) enforceAdminDisableOnConn(ctx context.Context, sc *sharedConn,
 	if m.cfg.BeforeAdminDisableCheck != nil && len(hostIDs) > 0 {
 		m.cfg.BeforeAdminDisableCheck(hostIDs[0])
 	}
-
 	if !m.isAdminDisableGen(gen) {
 		return
 	}
 
-	exclusive := m.enforceAdminDisableOnClient(ctx, client, hello, refs, hostIDs, key.account(), gen, "")
-	if !exclusive {
-		return
-	}
-	if !m.isAdminDisableGen(gen) {
-		return
-	}
-
-	// Close the daemon RPC stream before uninstalling so the daemon exits cleanly.
-	if client != nil {
-		_ = client.Close()
-	}
-	if !m.isAdminDisableGen(gen) {
-		return
-	}
-
-	// Immediately borrow the existing SSH connection (sc.sshClient or pooled SSH
-	// from m.ssh) and run host-side atomic sole-gateway uninstall under lock.
-	m.tryImmediateAdminUninstall(ctx, key, refs, hostIDs, sshClient, gen, "")
+	_ = m.withLane(ctx, key.account(), laneJobLifecycle, func(jobCtx context.Context, _ *laneEffects) error {
+		if !m.isAdminDisableGen(gen) {
+			return nil
+		}
+		exclusive := m.enforceAdminDisableOnClient(jobCtx, client, hello, refs, hostIDs, key.account(), gen, "")
+		if !exclusive || !m.isAdminDisableGen(gen) {
+			return nil
+		}
+		if client != nil {
+			_ = client.closeByUs()
+		}
+		if !m.isAdminDisableGen(gen) {
+			return nil
+		}
+		m.tryImmediateAdminUninstall(jobCtx, key, refs, hostIDs, sshClient, gen, "")
+		return nil
+	})
 }
 
-// enforceAdminDisableOnClient atomically requests conditional shutdown on the
-// daemon (ShutdownParams.OnlyIfSoleGateway) ONLY after confirming the daemon
-// advertises proto.FeatureConditionalShutdown in HelloResult.Features.
-//
-//   - Before every RPC and before every DB write (under policyMu.RLock), re-verifies
-//     m.isAdminDisableGen(gen) so an obsolete disable worker superseded by a
-//     subsequent "re-allow" can never shut down a new connection or overwrite DB state.
-//   - Old daemons without FeatureConditionalShutdown: never sent unconditional
-//     Shutdown; marked stopped (files preserved).
-//   - Live Health/Hello failure: never falls back to cached health or unconditional
-//     shutdown; leaves daemon running and marks stopped.
-//   - Conditional Shutdown transport/timeout error (response lost): treated as
-//     outcome unknown — marks remove_pending + markPendingCleanup so host-side
-//     atomic retry resolves whether to clean up or preserve.
-//   - Confirmed other gateway (Health.ConnectedGateways > 1 or ShutdownResult.OtherGateways):
-//     marked stopped (files preserved).
-//   - Confirmed sole gateway (atomic ShutdownConditional OK): daemon enters
-//     shuttingDown (rejecting new Hello) and host is marked remove_pending.
+// enforceAdminDisableOnClient requests conditional sole-gateway shutdown only
+// if the daemon advertises FeatureConditionalShutdown and live health confirms
+// no other gateway is attached; re-checks gen before every RPC and DB write.
 func (m *Manager) enforceAdminDisableOnClient(ctx context.Context, client *Client, hello *proto.HelloResult, refs []*hostRef, hostIDs []int64, key accountKey, gen uint64, heldOpID string) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -304,18 +274,26 @@ func (m *Manager) enforceAdminDisableOnClient(ctx context.Context, client *Clien
 		fn()
 		return true
 	}
-
+	markPending := func() bool {
+		if !writeIfActive(func() {
+			_ = m.store.MarkCorraldHostsRemovePendingIfOp(context.Background(), hostIDs, key.Fingerprint, key.Username, heldOpID)
+		}) {
+			return false
+		}
+		m.markPendingCleanup()
+		return true
+	}
+	markPreserved := func() {
+		if writeIfActive(func() {
+			_ = m.store.MarkCorraldHostsPreservedOtherGatewayIfOp(context.Background(), hostIDs, key.Fingerprint, key.Username, heldOpID)
+		}) {
+			m.refreshPendingCleanupFlag()
+		}
+	}
 	markCheckFailed := func() {
 		if heldOpID != "" {
-			// Item #3: When called from an in-flight install/update op (holding
-			// heldOpID), never leave the host row in 'installing' with active_op_id
-			// dangling (where outer defer would reset it to 'off') or drop retry:
-			// record remove_pending and arm hasPendingCleanup.
-			if writeIfActive(func() {
-				_ = m.store.MarkCorraldHostsRemovePendingIfOp(context.Background(), hostIDs, key.Fingerprint, key.Username, heldOpID)
-			}) {
-				m.markPendingCleanup()
-			}
+			// Active op: record remove_pending rather than leaving active_op_id dangling.
+			markPending()
 			return
 		}
 		writeIfActive(func() {
@@ -331,7 +309,6 @@ func (m *Manager) enforceAdminDisableOnClient(ctx context.Context, client *Clien
 		return false
 	}
 
-	// Verify live daemon health first (never fall back to cached sc.health).
 	hctx, hcancel := context.WithTimeout(ctx, 3*time.Second)
 	h, herr := client.Health(hctx)
 	hcancel()
@@ -343,36 +320,21 @@ func (m *Manager) enforceAdminDisableOnClient(ctx context.Context, client *Clien
 		return false
 	}
 	if h.ConnectedGateways > 1 {
-		if writeIfActive(func() {
-			_ = m.store.MarkCorraldHostsPreservedOtherGatewayIfOp(context.Background(), hostIDs, key.Fingerprint, key.Username, heldOpID)
-		}) {
-			m.refreshPendingCleanupFlag()
-		}
+		markPreserved()
 		return false
 	}
 
-	// Verify daemon supports conditional shutdown via HelloResult.Features.
-	// If hello was not cached yet, fetch it once without downgrading to
-	// unconditional shutdown on older daemons.
 	if hello == nil {
 		if !m.isAdminDisableGen(gen) {
 			return false
 		}
-		var ident proto.ClientIdentity
+		var cu string
+		var hid int64
 		if len(refs) > 0 {
-			ident = proto.ClientIdentity{
-				CorralUser: refs[0].CorralUser,
-				HostID:     strconv.FormatInt(refs[0].HostID, 10),
-			}
+			cu, hid = refs[0].CorralUser, refs[0].HostID
 		}
 		helloCtx, helloCancel := context.WithTimeout(ctx, 3*time.Second)
-		freshHello, err := client.Hello(helloCtx, proto.HelloParams{
-			Gateway:        m.gatewayID,
-			GatewayVersion: m.gatewayVersion,
-			ProtoMin:       m.protoMin,
-			ProtoMax:       m.protoMax,
-			Client:         ident,
-		})
+		freshHello, err := client.Hello(helloCtx, m.helloParams(cu, hid))
 		helloCancel()
 		if !m.isAdminDisableGen(gen) {
 			return false
@@ -384,24 +346,13 @@ func (m *Manager) enforceAdminDisableOnClient(ctx context.Context, client *Clien
 		hello = freshHello
 	}
 	if !hello.HasFeature(proto.FeatureConditionalShutdown) {
-		// Older daemon cannot perform atomic sole-gateway shutdown: only
-		// disconnect, mark stopped, and preserve files.
-		if writeIfActive(func() {
-			_ = m.store.MarkCorraldHostsPreservedOtherGatewayIfOp(context.Background(), hostIDs, key.Fingerprint, key.Username, heldOpID)
-		}) {
-			m.refreshPendingCleanupFlag()
-		}
+		markPreserved()
 		return false
 	}
-
-	// Re-check policy generation right before sending conditional shutdown so an
-	// obsolete worker superseded by a re-allow never sends ShutdownConditional.
 	if !m.isAdminDisableGen(gen) {
 		return false
 	}
 
-	// Atomically check exclusivity AND enter shuttingDown inside the daemon
-	// under clientGateMu.
 	sctx, scancel := context.WithTimeout(ctx, 3*time.Second)
 	sres, serr := client.ShutdownConditional(sctx, "admin_disabled", m.gatewayID)
 	scancel()
@@ -409,33 +360,15 @@ func (m *Manager) enforceAdminDisableOnClient(ctx context.Context, client *Clien
 		return false
 	}
 	if serr != nil || sres == nil {
-		// Response lost (EOF/disconnect/timeout): the daemon may have accepted
-		// shutdown and exited before flushing the reply. Treat as unknown and
-		// record remove_pending so host-side atomic sole-gateway retry finishes
-		// cleanup (or preserves if another gateway is actually present).
-		if writeIfActive(func() {
-			_ = m.store.MarkCorraldHostsRemovePendingIfOp(context.Background(), hostIDs, key.Fingerprint, key.Username, heldOpID)
-		}) {
-			m.markPendingCleanup()
-		}
+		// Response lost; record remove_pending so host-side atomic retry resolves it.
+		markPending()
 		return false
 	}
 	if sres.OtherGateways || !sres.OK {
-		if writeIfActive(func() {
-			_ = m.store.MarkCorraldHostsPreservedOtherGatewayIfOp(context.Background(), hostIDs, key.Fingerprint, key.Username, heldOpID)
-		}) {
-			m.refreshPendingCleanupFlag()
-		}
+		markPreserved()
 		return false
 	}
-
-	if !writeIfActive(func() {
-		_ = m.store.MarkCorraldHostsRemovePendingIfOp(context.Background(), hostIDs, key.Fingerprint, key.Username, heldOpID)
-	}) {
-		return false
-	}
-	m.markPendingCleanup()
-	return true
+	return markPending()
 }
 
 // acquireCleanupOpLock registers an exclusive per-account OpRemove operation
@@ -465,11 +398,8 @@ func (m *Manager) releaseCleanupOpLock(rop *runningOp) {
 	m.clearRunningOp(rop)
 }
 
-// tryImmediateAdminUninstall borrows an existing SSH connection (preferring
-// scSSH, falling back to m.acquireMatchingSSH which reuses open terminal pool
-// sessions first) and runs host-side atomic sole-gateway uninstall under the
-// per-account operation lock. When heldOpID is non-empty, the caller already
-// holds the account's runningOp lock and this function reuses it.
+// tryImmediateAdminUninstall borrows an SSH connection and runs host-side
+// atomic sole-gateway uninstall under the per-account op lock (reusing heldOpID if set).
 func (m *Manager) tryImmediateAdminUninstall(
 	ctx context.Context,
 	key connKey,
@@ -600,10 +530,7 @@ func (m *Manager) resetHostsOffForInstance(fp, sshUser string, hostIDs []int64, 
 		return
 	}
 	ctx := context.Background()
-	// Review #11: Reset ONLY hostIDs verified to belong to this instance (plus
-	// any row explicitly owned by allowedOpID, or any remove_pending/removing
-	// sibling row carrying the exact same verified non-empty instance_id),
-	// never by shared pending_remove_account which collides across clones.
+	// Reset only hostIDs verified for this instance (or allowedOpID) so clones do not collide.
 	_ = fp
 	_ = sshUser
 	if instanceID == "" {
@@ -654,16 +581,13 @@ func (m *Manager) refreshPendingCleanupFlag() {
 	m.pendingFlagMu.Unlock()
 }
 
-// MaybeRetryPendingCleanup triggers a rate-limited background cleanup retry for
-// hostID's account when any host is still in remove_pending/removing, reusing
-// sshClient (or borrowing an open pooled SSH connection). Deduplication is
-// scoped by (fingerprint, sshUser) account and acquires the per-account op lock.
+// MaybeRetryPendingCleanup triggers a rate-limited background cleanup retry
+// for hostID's account while any host remains in remove_pending/removing.
 func (m *Manager) MaybeRetryPendingCleanup(userID, hostID int64, corralUser string, sshClient *ssh.Client) {
 	if m == nil || m.store == nil || hostID <= 0 || !m.hasPendingCleanup.Load() {
 		return
 	}
 
-	// Resolve account key for account-level dedup (fallback to hostID if unknown).
 	var acct accountKey
 	if m.ssh != nil && userID > 0 {
 		if u, fp, err := m.ssh.HostBinding(context.Background(), userID, hostID); err == nil && fp != "" && u != "" {
@@ -716,11 +640,7 @@ func (m *Manager) MaybeRetryPendingCleanup(userID, hostID int64, corralUser stri
 		defer m.wg.Done()
 		defer clearDedup()
 
-		baseCtx := m.bgCtx
-		if baseCtx == nil {
-			baseCtx = context.Background()
-		}
-		ctx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
+		ctx, cancel := context.WithTimeout(m.baseCtx(), 25*time.Second)
 		defer cancel()
 
 		ch, err := m.store.CorraldHostByID(ctx, hostID)
@@ -732,18 +652,9 @@ func (m *Manager) MaybeRetryPendingCleanup(userID, hostID int64, corralUser stri
 			return
 		}
 
-		var fp, sshUser string
-		if m.ssh != nil && userID > 0 {
-			sshUser, fp, _ = m.ssh.HostBinding(ctx, userID, hostID)
-		}
-		if fp == "" {
-			fp = ch.BoundFingerprint
-		}
-		if sshUser == "" {
-			sshUser = ch.BoundUsername
-		}
+		fp, sshUser := m.resolveHostAccount(ctx, userID, hostID, ch)
 		if !m.pendingRemoveMatchesBinding(ch, fp, sshUser) {
-			m.dropPendingRemoveOnBindingChange(ctx, hostID, ch)
+			m.dropPendingRemoveOnBindingChangeLocked(ctx, hostID, ch, nil)
 			return
 		}
 		key := accountKey{Fingerprint: fp, Username: sshUser}
@@ -770,8 +681,7 @@ func (m *Manager) MaybeRetryPendingCleanup(userID, hostID int64, corralUser stri
 				}
 				return
 			}
-			activeSSH = c
-			release = rel
+			activeSSH, release = c, rel
 		}
 		if release != nil {
 			defer release()
@@ -782,23 +692,21 @@ func (m *Manager) MaybeRetryPendingCleanup(userID, hostID int64, corralUser stri
 		if corralUser == "" && m.ssh != nil && userID > 0 {
 			corralUser = m.ssh.UserLabel(ctx, userID)
 		}
-		m.runSafeCleanupLocked(ctx, userID, hostID, corralUser, fp, sshUser, activeSSH, rop.opID, true, 0, "")
+		m.cancelLaneWork(key, true, true, false)
+		_ = m.withLane(ctx, key, laneJobLifecycle, func(jobCtx context.Context, fx *laneEffects) error {
+			m.runSafeCleanupLockedFX(jobCtx, userID, hostID, corralUser, fp, sshUser, activeSSH, rop.opID, true, 0, "", fx)
+			return nil
+		})
 	}()
 }
 
-// reconcileRemovePendingOnAllow runs in the background (concurrency cap 4)
-// after the administrator switches the policy back to "allowed": each
-// remove_pending/removing host acquires the per-account op lock and re-reads
-// DB state before touching SSH so a newly re-enabled installation is never
-// disrupted. Never auto-reinstalls.
+// reconcileRemovePendingOnAllow cleans up remove_pending/removing hosts after
+// policy returns to allowed, re-reading DB state before touching SSH.
 func (m *Manager) reconcileRemovePendingOnAllow(gen uint64) {
 	if m == nil || m.store == nil || m.ssh == nil {
 		return
 	}
-	baseCtx := m.bgCtx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
+	baseCtx := m.baseCtx()
 	items, err := m.store.ListCorraldHostsByStates(baseCtx, StateRemovePending, StateRemoving)
 	if err != nil || len(items) == 0 {
 		m.refreshPendingCleanupFlag()
@@ -837,13 +745,7 @@ func (m *Manager) reconcileRemovePendingOnAllow(gen uint64) {
 			ctx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
 			defer cancel()
 
-			sshUser, fp, _ := m.ssh.HostBinding(ctx, it.OwnerID, it.HostID)
-			if fp == "" {
-				fp = it.Host.BoundFingerprint
-			}
-			if sshUser == "" {
-				sshUser = it.Host.BoundUsername
-			}
+			fp, sshUser := m.resolveHostAccount(ctx, it.OwnerID, it.HostID, it.Host)
 			key := accountKey{Fingerprint: fp, Username: sshUser}
 			rop, ok := m.acquireCleanupOpLock(it.HostID, key)
 			if !ok {
@@ -861,7 +763,7 @@ func (m *Manager) reconcileRemovePendingOnAllow(gen uint64) {
 				return
 			}
 			if !m.pendingRemoveMatchesBinding(fresh, fp, sshUser) {
-				m.dropPendingRemoveOnBindingChange(ctx, it.HostID, fresh)
+				m.dropPendingRemoveOnBindingChangeLocked(ctx, it.HostID, fresh, nil)
 				return
 			}
 
@@ -880,23 +782,26 @@ func (m *Manager) reconcileRemovePendingOnAllow(gen uint64) {
 			if m.AdminDisabled() || m.policyGen.Load() != gen {
 				return
 			}
-			m.runSafeCleanupLocked(ctx, it.OwnerID, it.HostID, it.CorralUser, fp, sshUser, c, rop.opID, true, gen, "")
+			m.cancelLaneWork(key, true, true, false)
+			_ = m.withLane(ctx, key, laneJobLifecycle, func(jobCtx context.Context, fx *laneEffects) error {
+				m.runSafeCleanupLockedFX(jobCtx, it.OwnerID, it.HostID, it.CorralUser, fp, sshUser, c, rop.opID, true, gen, "", fx)
+				return nil
+			})
 		}(item)
 	}
 	wg.Wait()
 	m.refreshPendingCleanupFlag()
 }
 
-// handleAdminDisabledOnConnect enforces safe host-side sole-gateway cleanup
-// when an SSH connection arrives while corrald is disabled (or for a host
-// remaining in remove_pending/removing). It acquires the per-account op lock
-// and delegates to runSafeCleanupLocked.
-func (m *Manager) handleAdminDisabledOnConnect(
+// handleAdminDisabledOnConnectLocked enforces safe host-side sole-gateway cleanup
+// while holding the per-account op lock.
+func (m *Manager) handleAdminDisabledOnConnectLocked(
 	ctx context.Context,
 	userID, hostID int64,
 	corralUser, fp, sshUser string,
 	sshClient *ssh.Client,
 	ch *store.CorraldHost,
+	fx *laneEffects,
 ) {
 	if m == nil || sshClient == nil || ch == nil {
 		return
@@ -904,23 +809,16 @@ func (m *Manager) handleAdminDisabledOnConnect(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key := accountKey{Fingerprint: fp, Username: sshUser}
-	rop, ok := m.acquireCleanupOpLock(hostID, key)
+	rop, ok := m.acquireCleanupOpLock(hostID, accountKey{Fingerprint: fp, Username: sshUser})
 	if !ok {
 		return
 	}
 	defer m.releaseCleanupOpLock(rop)
-
-	requirePending := !m.AdminDisabled()
-	m.runSafeCleanupLocked(ctx, userID, hostID, corralUser, fp, sshUser, sshClient, rop.opID, requirePending, 0, "")
+	m.runSafeCleanupLockedFX(ctx, userID, hostID, corralUser, fp, sshUser, sshClient, rop.opID, !m.AdminDisabled(), 0, "", fx)
 }
 
-// handleAdminDisabledWhileHoldingOp enforces safe host-side sole-gateway
-// cleanup when admin-disable fires mid-operation (e.g. inside runInstallWithSSH
-// or attachAndHello while the caller ALREADY holds the account's runningOp lock).
-// Reusing heldOpID avoids deadlocking/skipping on acquireCleanupOpLock and
-// guarantees the host is either cleaned to off, preserved as stopped, or
-// reliably marked remove_pending + hasPendingCleanup for retry.
+// handleAdminDisabledWhileHoldingOp runs safe host-side cleanup while the
+// caller already holds heldOpID on the account.
 func (m *Manager) handleAdminDisabledWhileHoldingOp(
 	ctx context.Context,
 	userID, hostID int64,
@@ -980,7 +878,7 @@ func (m *Manager) pendingRemoveMatchesBinding(ch *store.CorraldHost, fp, sshUser
 // dropPendingRemoveOnBindingChange abandons a pending removal for hostID ONLY
 // (leaving peer host rows targeting the old machine intact) when hostID now
 // points to another machine/account, recording a leftover notice in last_error.
-func (m *Manager) dropPendingRemoveOnBindingChange(ctx context.Context, hostID int64, ch *store.CorraldHost) bool {
+func (m *Manager) dropPendingRemoveOnBindingChangeLocked(ctx context.Context, hostID int64, ch *store.CorraldHost, fx *laneEffects) bool {
 	if m == nil || m.store == nil || hostID <= 0 || ch == nil {
 		return false
 	}
@@ -990,23 +888,19 @@ func (m *Manager) dropPendingRemoveOnBindingChange(ctx context.Context, hostID i
 	})
 	dropped, err := m.store.DropPendingCorraldRemoveOnBindingChange(ctx, hostID, ch.PendingRemoveAccount, notice)
 	if err == nil && dropped {
-		m.detachHost(hostID)
+		if fx != nil {
+			m.detachHostLocked(hostID, connKey{}, false, fx)
+		} else {
+			m.detachHost(hostID)
+		}
 		m.refreshPendingCleanupFlag()
 		return true
 	}
 	return false
 }
 
-// runSafeCleanupLocked executes the host-side atomic sole-gateway uninstall
-// flow while the caller holds the per-account runningOp lock.
-//
-// Before any destructive action (including detaching a shared connection), it
-// re-reads the host row from SQLite and verifies:
-//   - binding and pending_remove_account still match (fp, sshUser, m.gatewayID),
-//   - if requirePending is true, DB state is STILL remove_pending/removing
-//     (so a concurrent explicit reinstall is never touched!),
-//   - if allowGen > 0, policyGen has not moved and admin has not re-disabled,
-//   - no other live operation owns active_op_id.
+// runSafeCleanupLocked runs host-side atomic sole-gateway uninstall under the
+// account op lock after re-verifying DB state, binding, and policy generation.
 func (m *Manager) runSafeCleanupLocked(
 	ctx context.Context,
 	userID, hostID int64,
@@ -1016,6 +910,20 @@ func (m *Manager) runSafeCleanupLocked(
 	requirePending bool,
 	allowGen uint64,
 	heldOpID string,
+) {
+	m.runSafeCleanupLockedFX(ctx, userID, hostID, corralUser, fp, sshUser, sshClient, opID, requirePending, allowGen, heldOpID, nil)
+}
+
+func (m *Manager) runSafeCleanupLockedFX(
+	ctx context.Context,
+	userID, hostID int64,
+	corralUser, fp, sshUser string,
+	sshClient *ssh.Client,
+	opID string,
+	requirePending bool,
+	allowGen uint64,
+	heldOpID string,
+	fx *laneEffects,
 ) {
 	if m == nil || sshClient == nil || m.store == nil {
 		return
@@ -1039,7 +947,7 @@ func (m *Manager) runSafeCleanupLocked(
 	}
 	if fresh.State == StateRemovePending || fresh.State == StateRemoving {
 		if !m.pendingRemoveMatchesBinding(fresh, fp, sshUser) {
-			m.dropPendingRemoveOnBindingChange(ctx, hostID, fresh)
+			m.dropPendingRemoveOnBindingChangeLocked(ctx, hostID, fresh, nil)
 			return
 		}
 	} else if !CheckBinding(toSnapshot(fresh), fp, sshUser, m.gatewayID) {
@@ -1062,7 +970,9 @@ func (m *Manager) runSafeCleanupLocked(
 		}
 		delete(m.hostConn, hostID)
 		m.mu.Unlock()
-		m.closeSharedConn(sc, false)
+		m.closeSharedConnLocked(sc, false, fx)
+	} else if fx != nil {
+		m.detachHostLocked(hostID, connKey{}, false, fx)
 	} else {
 		m.detachHost(hostID)
 	}
@@ -1078,9 +988,7 @@ func (m *Manager) runSafeCleanupLocked(
 		return
 	}
 
-	// Capture the live host's verified instance identity BEFORE uninstall removes
-	// instance-token so sibling remove_pending rows for this exact OS/daemon
-	// instance can be cleared without affecting independent clones (Review #11).
+	// Capture instance identity before uninstall removes instance-token so clones are untouched.
 	liveInstanceID := fresh.InstanceID
 	if liveInstanceID == "" && probe.StateDir != "" {
 		if tok := m.readInstanceToken(ctx, sshClient, probe.StateDir); tok != "" {
@@ -1089,9 +997,7 @@ func (m *Manager) runSafeCleanupLocked(
 	}
 
 	files := ReadHostStateFiles(ctx, sshClient, probe, "")
-	// Fix11 Item #6: Count clients.json and any corrald-owned state/lib file so
-	// hosts with leftover clients.json/locks still go through recovery instead
-	// of flipping straight to off.
+	// Count clients.json and any owned state/lib file so leftovers still go through recovery.
 	hasOnHost := probe.HasAnyOwnedFiles() || files.Install != nil || files.Meta != nil || len(files.Clients) > 0
 	if !hasOnHost {
 		m.resetHostsOffForInstance(fp, sshUser, groupHostIDs, heldOpID, liveInstanceID)
@@ -1448,12 +1354,8 @@ func (m *Manager) readBinaryManifest(ctx context.Context, sshClient *ssh.Client,
 
 var errManifestNotInstalled = errors.New("not_installed")
 
-// checkColdStartCandidateScope inspects an installed binary's manifest BEFORE
-// starting it on cold start and compares it against each host's consented
-// permission record in the sharing group (never skipping based on observed
-// release numbers). If any host has a high-risk delta, records
-// pendingColdStart, notifies consent, and returns allowed=false so the caller
-// does NOT start the binary.
+// checkColdStartCandidateScope verifies an installed binary's manifest before
+// cold-starting it; blocks and notifies if any host in the group has a high-risk delta.
 func (m *Manager) checkColdStartCandidateScope(
 	ctx context.Context,
 	sshClient *ssh.Client,
@@ -1469,10 +1371,7 @@ func (m *Manager) checkColdStartCandidateScope(
 	if len(hostIDs) == 0 {
 		return true, nil
 	}
-	// Review #5: On cold start (sc == nil, e.g. after gateway+daemon restart),
-	// no live sharing group is established yet. Check consented scope across
-	// ALL enabled unattached host records matching (fp, sshUser) and machine ID
-	// so an unconsented sibling record on the same host blocks cold start.
+	// On cold start, check unattached sibling rows on the same machine too.
 	if sc == nil && fp != "" && sshUser != "" {
 		var primaryMID string
 		if hostID > 0 {
@@ -1631,12 +1530,61 @@ func (m *Manager) recordUpdateNotices(sc *sharedConn, hostID int64, oldVer, newV
 }
 
 // postAutoScopeNotifyAndSyncPeers records the in-app update notice and fires
-// push/webhook for primaryHostID (whose manifest+audit+history were ALREADY
-// committed atomically in one transaction), and reviews every peer host
-// verified to share sc (by instance token) against actualManifest:
-//   - low-risk delta -> atomic union extend (manifest+audit+history) + notice + push
-//   - high-risk delta -> per-host consent push (banner computed live from DB)
-//   - no delta -> standard update notice (when includeStandardNotices is true)
+type scopeNotifyItem struct {
+	userID   int64
+	hostID   int64
+	hostName string
+	fromVer  string
+	added    []string
+	consent  bool
+}
+
+func (m *Manager) applyLowRiskAutoExtend(ctx context.Context, ch *store.CorraldHost, hostName, fromVer, toVer string, consented, actual proto.Manifest) ([]string, bool) {
+	next, added := proto.ExtendManifestWithLowRisk(consented, actual)
+	nextBytes, err := proto.MarshalManifest(next)
+	if err != nil || len(added) == 0 {
+		return nil, false
+	}
+	ok, _ := m.store.ApplyCorraldAutoScopeExtension(ctx, store.CorraldAutoScopeExtendParams{
+		HostID:               ch.HostID,
+		HostName:             hostName,
+		ExpectedManifestJSON: ch.ManifestJSON,
+		NextManifestJSON:     string(nextBytes),
+		BoundFingerprint:     ch.BoundFingerprint,
+		BoundUsername:        ch.BoundUsername,
+		BoundGateway:         ch.BoundGateway,
+		FromVersion:          fromVer,
+		ToVersion:            toVer,
+		Added:                added,
+	})
+	if ok {
+		m.setColdStartPending(ch.HostID, nil)
+	}
+	return added, ok
+}
+
+func (m *Manager) dispatchScopeNotifications(ctx context.Context, notices []store.CorraldUpdateNotice, items []scopeNotifyItem, toVer, targetHash string) {
+	if len(notices) > 0 {
+		_ = m.store.RecordCorraldUpdateNotices(ctx, notices)
+	}
+	if len(items) == 0 {
+		return
+	}
+	m.watchCbMu.RLock()
+	onAuto := m.onScopeAutoExtended
+	onConsent := m.onScopeConsentNeeded
+	m.watchCbMu.RUnlock()
+	for _, it := range items {
+		if it.consent {
+			if onConsent != nil {
+				go onConsent(it.userID, it.hostID, it.hostName, toVer, targetHash, it.added)
+			}
+		} else if onAuto != nil {
+			go onAuto(it.userID, it.hostID, it.hostName, it.fromVer, toVer, targetHash, it.added)
+		}
+	}
+}
+
 func (m *Manager) postAutoScopeNotifyAndSyncPeers(
 	sc *sharedConn,
 	primaryHostID int64,
@@ -1653,78 +1601,40 @@ func (m *Manager) postAutoScopeNotifyAndSyncPeers(
 	defer cancel()
 
 	actualHash, _ := proto.ManifestSHA256(actualManifest)
-
-	m.watchCbMu.RLock()
-	onAuto := m.onScopeAutoExtended
-	onConsent := m.onScopeConsentNeeded
-	m.watchCbMu.RUnlock()
-
-	type pair struct {
-		userID int64
-		hostID int64
-	}
+	type pair struct{ userID, hostID int64 }
 	seen := make(map[pair]struct{})
 	var notices []store.CorraldUpdateNotice
+	var toNotify []scopeNotifyItem
 	now := time.Now().Unix()
 
-	type notifyItem struct {
-		userID   int64
-		hostID   int64
-		hostName string
-		added    []string
-		consent  bool
+	addNotice := func(uid, hid int64, oldV string, added []string) {
+		notices = append(notices, store.CorraldUpdateNotice{
+			UserID: uid, HostID: hid, OldVersion: oldV, NewVersion: toVer,
+			NewRelease: toRel, Success: true, AddedScope: slices.Clone(added), CreatedAt: now,
+		})
 	}
-	var toNotify []notifyItem
 
-	// Primary host: manifest_json + audit + history were already committed atomically.
 	if primaryHostID > 0 {
 		if ownerID, hostName, err := m.store.HostMeta(ctx, primaryHostID); err == nil && ownerID > 0 {
-			if ch, cerr := m.store.CorraldHostByID(ctx, primaryHostID); cerr == nil {
-				if ch.State != StateOff && ch.State != StateRemoving && ch.State != StateRemovePending && ch.State != StateRebind && !slices.Contains(ch.PausedUsers, ownerID) {
-					seen[pair{userID: ownerID, hostID: primaryHostID}] = struct{}{}
-					if len(primaryAdded) > 0 {
-						notices = append(notices, store.CorraldUpdateNotice{
-							UserID:     ownerID,
-							HostID:     primaryHostID,
-							OldVersion: fromVer,
-							NewVersion: toVer,
-							NewRelease: toRel,
-							Success:    true,
-							AddedScope: slices.Clone(primaryAdded),
-							CreatedAt:  now,
-						})
-						toNotify = append(toNotify, notifyItem{
-							userID:   ownerID,
-							hostID:   primaryHostID,
-							hostName: hostName,
-							added:    slices.Clone(primaryAdded),
-						})
-					} else if includeStandardNotices {
-						notices = append(notices, store.CorraldUpdateNotice{
-							UserID:     ownerID,
-							HostID:     primaryHostID,
-							OldVersion: fromVer,
-							NewVersion: toVer,
-							NewRelease: toRel,
-							Success:    true,
-							CreatedAt:  now,
-						})
-					}
+			if ch, cerr := m.store.CorraldHostByID(ctx, primaryHostID); cerr == nil &&
+				ch.State != StateOff && ch.State != StateRemoving && ch.State != StateRemovePending && ch.State != StateRebind && !slices.Contains(ch.PausedUsers, ownerID) {
+				seen[pair{ownerID, primaryHostID}] = struct{}{}
+				if len(primaryAdded) > 0 {
+					addNotice(ownerID, primaryHostID, fromVer, primaryAdded)
+					toNotify = append(toNotify, scopeNotifyItem{userID: ownerID, hostID: primaryHostID, hostName: hostName, fromVer: fromVer, added: slices.Clone(primaryAdded)})
+				} else if includeStandardNotices {
+					addNotice(ownerID, primaryHostID, fromVer, nil)
 				}
 			}
 		}
 	}
 
-	// Peer hosts verified to share sc (same fingerprint, login, and verified instance token).
 	for _, hid := range m.sharedGroupHostIDs(sc, primaryHostID) {
 		if hid == primaryHostID {
 			continue
 		}
 		peerCH, cerr := m.store.CorraldHostByID(ctx, hid)
-		if cerr != nil {
-			continue
-		}
-		if peerCH.State == "" || peerCH.State == StateOff || peerCH.State == StateRemoving || peerCH.State == StateRemovePending || peerCH.State == StateRebind {
+		if cerr != nil || peerCH.State == "" || peerCH.State == StateOff || peerCH.State == StateRemoving || peerCH.State == StateRemovePending || peerCH.State == StateRebind {
 			continue
 		}
 		if sc != nil && !CheckBinding(toSnapshot(peerCH), sc.key.Fingerprint, sc.key.Username, m.gatewayID) {
@@ -1734,109 +1644,35 @@ func (m *Manager) postAutoScopeNotifyAndSyncPeers(
 		if merr != nil || ownerID <= 0 {
 			continue
 		}
-		paused := slices.Contains(peerCH.PausedUsers, ownerID)
-		key := pair{userID: ownerID, hostID: hid}
+		key := pair{ownerID, hid}
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
-
-		peerFromVer := peerCH.Version
-		if peerFromVer == "" {
-			peerFromVer = fromVer
-		}
+		paused := slices.Contains(peerCH.PausedUsers, ownerID)
+		peerFromVer := firstNonEmpty(peerCH.Version, fromVer)
 		peerConsented, hasPeer := parseManifestJSON(peerCH.ManifestJSON)
-		if !hasPeer {
-			if includeStandardNotices && !paused {
-				notices = append(notices, store.CorraldUpdateNotice{
-					UserID:     ownerID,
-					HostID:     hid,
-					OldVersion: peerFromVer,
-					NewVersion: toVer,
-					NewRelease: toRel,
-					Success:    true,
-					CreatedAt:  now,
-				})
-			}
-			continue
+		var peerDiff []string
+		if hasPeer {
+			peerDiff = proto.ScopeGrew(peerConsented, actualManifest)
 		}
-		peerDiff := proto.ScopeGrew(peerConsented, actualManifest)
-		if len(peerDiff) == 0 {
+		if !hasPeer || len(peerDiff) == 0 {
 			if includeStandardNotices && !paused {
-				notices = append(notices, store.CorraldUpdateNotice{
-					UserID:     ownerID,
-					HostID:     hid,
-					OldVersion: peerFromVer,
-					NewVersion: toVer,
-					NewRelease: toRel,
-					Success:    true,
-					CreatedAt:  now,
-				})
+				addNotice(ownerID, hid, peerFromVer, nil)
 			}
 			continue
 		}
 		if proto.AllScopeItemsLowRisk(peerDiff) {
-			nextPeerManifest, actualPeerAdded := proto.ExtendManifestWithLowRisk(peerConsented, actualManifest)
-			nextPeerBytes, merr := proto.MarshalManifest(nextPeerManifest)
-			if merr != nil || len(actualPeerAdded) == 0 {
-				continue
-			}
-			casOK, _ := m.store.ApplyCorraldAutoScopeExtension(ctx, store.CorraldAutoScopeExtendParams{
-				HostID:               hid,
-				HostName:             peerHostName,
-				ExpectedManifestJSON: peerCH.ManifestJSON,
-				NextManifestJSON:     string(nextPeerBytes),
-				BoundFingerprint:     peerCH.BoundFingerprint,
-				BoundUsername:        peerCH.BoundUsername,
-				BoundGateway:         peerCH.BoundGateway,
-				FromVersion:          peerFromVer,
-				ToVersion:            toVer,
-				Added:                actualPeerAdded,
-			})
-			if casOK {
-				m.setColdStartPending(hid, nil)
-				if !paused {
-					notices = append(notices, store.CorraldUpdateNotice{
-						UserID:     ownerID,
-						HostID:     hid,
-						OldVersion: peerFromVer,
-						NewVersion: toVer,
-						NewRelease: toRel,
-						Success:    true,
-						AddedScope: slices.Clone(actualPeerAdded),
-						CreatedAt:  now,
-					})
-					toNotify = append(toNotify, notifyItem{
-						userID:   ownerID,
-						hostID:   hid,
-						hostName: peerHostName,
-						added:    slices.Clone(actualPeerAdded),
-					})
-				}
+			if added, ok := m.applyLowRiskAutoExtend(ctx, peerCH, peerHostName, peerFromVer, toVer, peerConsented, actualManifest); ok && !paused {
+				addNotice(ownerID, hid, peerFromVer, added)
+				toNotify = append(toNotify, scopeNotifyItem{userID: ownerID, hostID: hid, hostName: peerHostName, fromVer: fromVer, added: slices.Clone(added)})
 			}
 		} else if !paused {
-			toNotify = append(toNotify, notifyItem{
-				userID:   ownerID,
-				hostID:   hid,
-				hostName: peerHostName,
-				added:    slices.Clone(peerDiff),
-				consent:  true,
-			})
+			toNotify = append(toNotify, scopeNotifyItem{userID: ownerID, hostID: hid, hostName: peerHostName, added: slices.Clone(peerDiff), consent: true})
 		}
 	}
 
-	if len(notices) > 0 {
-		_ = m.store.RecordCorraldUpdateNotices(ctx, notices)
-	}
-	for _, item := range toNotify {
-		if item.consent {
-			if onConsent != nil {
-				go onConsent(item.userID, item.hostID, item.hostName, toVer, actualHash, item.added)
-			}
-		} else if onAuto != nil {
-			go onAuto(item.userID, item.hostID, item.hostName, fromVer, toVer, actualHash, item.added)
-		}
-	}
+	m.dispatchScopeNotifications(ctx, notices, toNotify, toVer, actualHash)
 }
 
 // notifyScopeConsentNeededForHost triggers the Web Push / webhook consent
@@ -1902,12 +1738,9 @@ func (m *Manager) notifyScopeConsentNeededForGroup(sc *sharedConn, primaryHostID
 	}
 }
 
-// reviewRunningManifestAfterReconnect runs the same scope-growth review on
-// daemon reconnects (e.g. after another gateway hot-updated the daemon and the
-// daemon sent daemon.reconnect or reconnected after restart):
-//   - low-risk growth -> atomic union extend (manifest+audit+history) + notice + push
-//   - high-risk growth -> consent banner (via PendingScopeChanges/Status) + one push
-func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *proto.HelloResult) {
+// reviewRunningManifestLocked reviews scope growth after a reconnect or
+// rollback on sc (both shareable and standalone) and extends low-risk items.
+func (m *Manager) reviewRunningManifestLocked(ctx context.Context, sc *sharedConn, hello *proto.HelloResult, presetFromVer map[int64]string, fx *laneEffects) {
 	if m == nil || m.store == nil || sc == nil || hello == nil || m.AdminDisabled() {
 		return
 	}
@@ -1917,39 +1750,30 @@ func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *pro
 	if m.cfg.AfterManifestReview != nil {
 		defer m.cfg.AfterManifestReview(sc.key.Fingerprint, sc.key.Username, hello)
 	}
-	hostIDs := m.sharedGroupHostIDs(sc, 0)
+	var hostIDs []int64
+	if sc.key.shareable() {
+		hostIDs = m.sharedGroupHostIDs(sc, 0)
+	} else {
+		hostIDs = m.connHostIDs(sc)
+		if len(hostIDs) == 0 && sc.key.IsolatedHostID > 0 {
+			hostIDs = []int64{sc.key.IsolatedHostID}
+		}
+	}
 	if len(hostIDs) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	helloHash, _ := proto.ManifestSHA256(hello.Manifest)
 	now := time.Now().Unix()
-
-	m.watchCbMu.RLock()
-	onAuto := m.onScopeAutoExtended
-	onConsent := m.onScopeConsentNeeded
-	m.watchCbMu.RUnlock()
-
 	var notices []store.CorraldUpdateNotice
-	type notifyItem struct {
-		userID   int64
-		hostID   int64
-		hostName string
-		fromVer  string
-		added    []string
-		consent  bool
-	}
-	var toNotify []notifyItem
+	var toNotify []scopeNotifyItem
 	var evalHostID, evalOwnerID int64
 
 	for _, hid := range hostIDs {
-		ch, err := m.store.CorraldHostByID(ctx, hid)
-		if err != nil {
-			continue
-		}
-		if ch.ActiveOpID != "" {
+		ch, err := m.store.CorraldHostByID(rctx, hid)
+		if err != nil || ch.ActiveOpID != "" {
 			continue
 		}
 		switch ch.State {
@@ -1961,9 +1785,11 @@ func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *pro
 		}
 
 		fromVer := ch.Version
-		if hello.Version != "" && hello.Release > 0 && (hello.Version != ch.Version || hello.Release != ch.Release) {
+		if pv := presetFromVer[hid]; pv != "" {
+			fromVer = pv
+		} else if hello.Version != "" && hello.Release > 0 && (hello.Version != ch.Version || hello.Release != ch.Release || ch.State == StateLost) {
 			_, _ = m.store.UpdateCorraldRunningIfIdle(
-				ctx, hid, sc.key.Fingerprint, sc.key.Username, m.gatewayID,
+				rctx, hid, sc.key.Fingerprint, sc.key.Username, m.gatewayID,
 				hello.Version, hello.Release, "", "", nil, now, false, nil,
 			)
 		}
@@ -1978,79 +1804,28 @@ func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *pro
 			continue
 		}
 
-		ownerID, hostName, merr := m.store.HostMeta(ctx, hid)
+		ownerID, hostName, merr := m.store.HostMeta(rctx, hid)
 		if merr != nil || ownerID <= 0 {
 			continue
 		}
 		paused := slices.Contains(ch.PausedUsers, ownerID)
-
 		if proto.AllScopeItemsLowRisk(added) {
-			nextManifest, actualAdded := proto.ExtendManifestWithLowRisk(consented, hello.Manifest)
-			nextBytes, merr := proto.MarshalManifest(nextManifest)
-			if merr != nil || len(actualAdded) == 0 {
-				continue
-			}
-			casOK, _ := m.store.ApplyCorraldAutoScopeExtension(ctx, store.CorraldAutoScopeExtendParams{
-				HostID:               hid,
-				HostName:             hostName,
-				ExpectedManifestJSON: ch.ManifestJSON,
-				NextManifestJSON:     string(nextBytes),
-				BoundFingerprint:     ch.BoundFingerprint,
-				BoundUsername:        ch.BoundUsername,
-				BoundGateway:         ch.BoundGateway,
-				FromVersion:          fromVer,
-				ToVersion:            hello.Version,
-				Added:                actualAdded,
-			})
-			if casOK {
-				m.setColdStartPending(hid, nil)
-				if !paused && evalHostID == 0 {
-					evalHostID = hid
-					evalOwnerID = ownerID
+			if actualAdded, ok := m.applyLowRiskAutoExtend(rctx, ch, hostName, fromVer, hello.Version, consented, hello.Manifest); ok && !paused {
+				if evalHostID == 0 {
+					evalHostID, evalOwnerID = hid, ownerID
 				}
-				if !paused {
-					notices = append(notices, store.CorraldUpdateNotice{
-						UserID:     ownerID,
-						HostID:     hid,
-						OldVersion: fromVer,
-						NewVersion: hello.Version,
-						NewRelease: hello.Release,
-						Success:    true,
-						AddedScope: slices.Clone(actualAdded),
-						CreatedAt:  now,
-					})
-					toNotify = append(toNotify, notifyItem{
-						userID:   ownerID,
-						hostID:   hid,
-						hostName: hostName,
-						fromVer:  fromVer,
-						added:    slices.Clone(actualAdded),
-					})
-				}
+				notices = append(notices, store.CorraldUpdateNotice{
+					UserID: ownerID, HostID: hid, OldVersion: fromVer, NewVersion: hello.Version,
+					NewRelease: hello.Release, Success: true, AddedScope: slices.Clone(actualAdded), CreatedAt: now,
+				})
+				toNotify = append(toNotify, scopeNotifyItem{userID: ownerID, hostID: hid, hostName: hostName, fromVer: fromVer, added: slices.Clone(actualAdded)})
 			}
 		} else if !paused {
-			toNotify = append(toNotify, notifyItem{
-				userID:   ownerID,
-				hostID:   hid,
-				hostName: hostName,
-				added:    slices.Clone(added),
-				consent:  true,
-			})
+			toNotify = append(toNotify, scopeNotifyItem{userID: ownerID, hostID: hid, hostName: hostName, added: slices.Clone(added), consent: true})
 		}
 	}
 
-	if len(notices) > 0 {
-		_ = m.store.RecordCorraldUpdateNotices(ctx, notices)
-	}
-	for _, item := range toNotify {
-		if item.consent {
-			if onConsent != nil {
-				go onConsent(item.userID, item.hostID, item.hostName, hello.Version, helloHash, item.added)
-			}
-		} else if onAuto != nil {
-			go onAuto(item.userID, item.hostID, item.hostName, item.fromVer, hello.Version, helloHash, item.added)
-		}
-	}
+	m.dispatchScopeNotifications(rctx, notices, toNotify, hello.Version, helloHash)
 	if evalHostID > 0 {
 		corralUser := ""
 		sc.mu.Lock()
@@ -2058,7 +1833,7 @@ func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *pro
 			corralUser = ref.CorralUser
 		}
 		sc.mu.Unlock()
-		m.reEvaluateGroupUpdateAfterConsent(evalOwnerID, evalHostID, corralUser, sc.key.Fingerprint, sc.key.Username)
+		m.evaluateUpdateAfterConnectLocked(rctx, evalOwnerID, evalHostID, corralUser, sc.key.Fingerprint, sc.key.Username, nil, nil, fx)
 	}
 }
 
