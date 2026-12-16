@@ -14,17 +14,9 @@ const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
 const flipSrcPath = join(webDir, 'src', 'flip.ts')
 const flipTs = readFileSync(flipSrcPath, 'utf8')
-const browserOnly = process.argv.includes('--browser-only')
 
-function transpileFlipForNode(source) {
-  const js = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.ESNext,
-      target: ts.ScriptTarget.ES2022,
-    },
-  }).outputText
-  return js.replace(/import\s+\{[^}]*\}\s+from\s+['"]react['"];?\n?/, 'const useLayoutEffect = () => {}; const useRef = (v) => ({ current: v });\n')
-}
+// Guard: Round 2 simplified flip.ts without LIS/planFlipMoves.
+assert.ok(!flipTs.includes('planFlipMoves'), 'flip.ts must no longer contain planFlipMoves/LIS')
 
 function transpileFlipForBrowser(source) {
   const js = ts.transpileModule(source, {
@@ -37,163 +29,6 @@ function transpileFlipForBrowser(source) {
     .replace(/import\s+\{[^}]*\}\s+from\s+['"]react['"];?\n?/, 'const { useLayoutEffect, useRef } = window.__fakeReact;\n')
     .replace(/\bexport\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/g, '')
     + '\nwindow.__useFlip = useFlip;\n'
-}
-
-async function runUnitTests() {
-  const code = transpileFlipForNode(flipTs)
-  const mod = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
-  assert.equal(typeof mod.planFlipMoves, 'function', 'flip.ts must export planFlipMoves')
-  const { planFlipMoves } = mod
-
-  const sorted = (s) => [...s].sort()
-
-  // 1. Empty / single / no move.
-  {
-    const r0 = planFlipMoves([], 800)
-    assert.deepEqual(sorted(r0.slide), [])
-    assert.deepEqual(sorted(r0.fade), [])
-
-    const r1 = planFlipMoves([{ key: 'a', from: 0, to: 0 }], 800)
-    assert.deepEqual(sorted(r1.slide), [])
-    assert.deepEqual(sorted(r1.fade), [])
-
-    const r2 = planFlipMoves([
-      { key: 'a', from: 0, to: 0 },
-      { key: 'b', from: 50, to: 51 }, // sub-2px jitter
-    ], 800)
-    assert.deepEqual(sorted(r2.slide), [])
-    assert.deepEqual(sorted(r2.fade), [])
-  }
-
-  // 2. Single row moving to the top: that row fades in, all others slide down.
-  {
-    const r = planFlipMoves([
-      { key: 'd', from: 150, to: 0 },
-      { key: 'a', from: 0, to: 50 },
-      { key: 'b', from: 50, to: 100 },
-      { key: 'c', from: 100, to: 150 },
-    ], 800)
-    assert.deepEqual(sorted(r.slide), ['a', 'b', 'c'], 'others slide down')
-    assert.deepEqual(sorted(r.fade), ['d'], 'single row moving to top fades in')
-  }
-
-  // 3. Single row moving to the bottom: that row fades in, all others slide up.
-  {
-    const r = planFlipMoves([
-      { key: 'b', from: 50, to: 0 },
-      { key: 'c', from: 100, to: 50 },
-      { key: 'd', from: 150, to: 100 },
-      { key: 'a', from: 0, to: 150 },
-    ], 800)
-    assert.deepEqual(sorted(r.slide), ['b', 'c', 'd'], 'others slide up')
-    assert.deepEqual(sorted(r.fade), ['a'], 'single row moving to bottom fades in')
-  }
-
-  // 4. Pure shift (new row inserted at top, no relative reorder): everyone slides.
-  {
-    const r = planFlipMoves([
-      { key: 'a', from: 0, to: 60 },
-      { key: 'b', from: 60, to: 120 },
-      { key: 'c', from: 120, to: 180 },
-    ], 800)
-    assert.deepEqual(sorted(r.slide), ['a', 'b', 'c'])
-    assert.deepEqual(sorted(r.fade), [])
-  }
-
-  // 5. Equal-size group swap with data-flip-fade headings: one group slides,
-  // the other group + both headings fade.
-  {
-    const r = planFlipMoves([
-      { key: 'g:2', from: 150, to: 0, fade: true },
-      { key: 'r:p2', from: 180, to: 30 },
-      { key: 'r:c2', from: 240, to: 90 },
-      { key: 'g:1', from: 0, to: 150, fade: true },
-      { key: 'r:p1', from: 30, to: 180 },
-      { key: 'r:c1', from: 90, to: 240 },
-    ], 800)
-    assert.equal(r.slide.size, 2, 'one whole group slides')
-    assert.ok(
-      (r.slide.has('r:p1') && r.slide.has('r:c1')) || (r.slide.has('r:p2') && r.slide.has('r:c2')),
-      'the sliding pair keeps its own group together',
-    )
-    assert.ok(r.fade.has('g:1') && r.fade.has('g:2'), 'both group headings fade')
-    assert.equal(r.fade.size, 4, 'other group rows + both headings fade')
-  }
-
-  // 6. Asymmetric swap: 1-row group swaps with 3-row group -> 3-row group slides,
-  // 1-row group fades (minimum fade set); explicit fade headings must not skew LIS.
-  {
-    const r = planFlipMoves([
-      { key: 'g:small', from: 210, to: 0, fade: true },
-      { key: 'r:s1', from: 240, to: 30 },
-      { key: 'g:big', from: 0, to: 90, fade: true },
-      { key: 'r:b1', from: 30, to: 120 },
-      { key: 'r:b2', from: 90, to: 180 },
-      { key: 'r:b3', from: 150, to: 240 },
-    ], 800)
-    assert.deepEqual(sorted(r.slide), ['r:b1', 'r:b2', 'r:b3'])
-    assert.deepEqual(sorted(r.fade), ['g:big', 'g:small', 'r:s1'])
-  }
-
-  // 7. Stationary middle row must NOT be crossed by sliding rows.
-  {
-    const r = planFlipMoves([
-      { key: 'c', from: 150, to: 0 },
-      { key: 'd', from: 200, to: 50 },
-      { key: 's', from: 100, to: 100 },
-      { key: 'a', from: 0, to: 150 },
-      { key: 'b', from: 50, to: 200 },
-    ], 800)
-    assert.deepEqual(sorted(r.slide), [], 'no row may slide across stationary row s')
-    assert.deepEqual(sorted(r.fade), ['a', 'b', 'c', 'd'])
-    assert.ok(!r.fade.has('s'), 'stationary row stays untouched')
-  }
-
-  // 8. Stationary data-flip-fade heading between groups must NOT be crossed either.
-  {
-    const r = planFlipMoves([
-      { key: 'g:1', from: 0, to: 0, fade: true },
-      { key: 'r:3', from: 180, to: 30 },
-      { key: 'r:2', from: 90, to: 90 },
-      { key: 'g:2', from: 150, to: 150, fade: true },
-      { key: 'r:1', from: 30, to: 180 },
-      { key: 'r:4', from: 240, to: 240 },
-    ], 800)
-    assert.deepEqual(sorted(r.slide), [], 'rows swapped across stationary heading g:2 must not slide across it')
-    assert.deepEqual(sorted(r.fade), ['r:1', 'r:3'])
-  }
-
-  // 9. Far move (> seenHeight): in-order row snaps (neither slides nor fades),
-  // while an out-of-order row jumping from far offscreen to top still fades in
-  // so the sliding rows below do not overlap it at opacity 1.
-  {
-    const r = planFlipMoves([
-      { key: 'z', from: 1800, to: 0 },
-      { key: 'a', from: 0, to: 60 },
-      { key: 'b', from: 60, to: 120 },
-    ], 600)
-    assert.deepEqual(sorted(r.slide), ['a', 'b'])
-    assert.deepEqual(sorted(r.fade), ['z'], 'offscreen jump to top fades in instead of snapping over sliding rows')
-
-    const rAllFar = planFlipMoves([
-      { key: 'a', from: 0, to: 900 },
-      { key: 'b', from: 60, to: 960 },
-    ], 600)
-    assert.deepEqual(sorted(rAllFar.slide), [], 'in-order shift larger than viewport does not slide')
-    assert.deepEqual(sorted(rAllFar.fade), [])
-  }
-
-  // 10. Equal `from` (pathological interrupted move): strict `<` prevents both sliding.
-  {
-    const r = planFlipMoves([
-      { key: 'a', from: 100, to: 0 },
-      { key: 'b', from: 100, to: 60 },
-    ], 800)
-    assert.equal(r.slide.size, 1)
-    assert.equal(r.fade.size, 1)
-  }
-
-  console.log('unit tests: planFlipMoves passed (10 cases)')
 }
 
 function findChromium() {
@@ -383,9 +218,10 @@ async function runBrowserChecks(bin) {
   #stage { width: 100%; min-height: 100vh; display: flex; }
   .test-sidebar { width: 100%; max-width: 390px; height: 100vh; overflow-y: auto; background: var(--surface); border-right: 1px solid var(--border); }
   .test-hosts-wrap { width: 100%; max-width: 820px; height: 100vh; overflow-y: auto; }
+  .test-perf-scroller { width: 390px; height: 600px; overflow-y: auto; }
+  .test-perf-row { height: 48px; line-height: 48px; padding: 0 12px; }
 </style>
 <script>
-// Minimal faithful React hooks driver for useFlip (useRef + useLayoutEffect).
 window.__fakeReact = (() => {
   let active = null;
   return {
@@ -491,6 +327,23 @@ function sampleFrame(root) {
   return { entries, overlaps };
 }
 
+function makeAgentRowEl(r) {
+  const item = document.createElement('div');
+  item.className = 'convo-list-item is-nested' + (r.children && r.children.length ? ' has-children' : '');
+  item.dataset.flip = 'r:' + r.key;
+  item.innerHTML =
+    '<button type="button" class="convo-list-row">' +
+      '<span class="convo-list-text">' +
+        '<span class="convo-list-line">' +
+          '<span class="convo-list-title mux-name">' + r.title + '</span>' +
+          '<span class="convo-list-when"><span class="convo-list-when-t">' + r.when + '</span></span>' +
+        '</span>' +
+        '<span class="convo-list-sub"><span class="convo-list-now">' + r.sub + '</span></span>' +
+      '</span>' +
+    '</button>';
+  return item;
+}
+
 function buildAgentGroupsDom(root, groups) {
   root.innerHTML = '';
   for (const g of groups) {
@@ -509,21 +362,7 @@ function buildAgentGroupsDom(root, groups) {
     const tree = document.createElement('div');
     tree.className = 'convo-list-tree';
     for (const r of g.rows) {
-      const item = document.createElement('div');
-      item.className = 'convo-list-item is-nested' + (r.children && r.children.length ? ' has-children' : '');
-      item.dataset.flip = 'r:' + r.key;
-      item.innerHTML =
-        '<button type="button" class="convo-list-row">' +
-          '<span class="convo-list-text">' +
-            '<span class="convo-list-line">' +
-              '<span class="convo-list-title mux-name">' + r.title + '</span>' +
-              '<span class="convo-list-when"><span class="convo-list-when-t">' + r.when + '</span></span>' +
-            '</span>' +
-            '<span class="convo-list-sub"><span class="convo-list-now">' + r.sub + '</span></span>' +
-          '</span>' +
-        '</button>';
-      tree.appendChild(item);
-
+      tree.appendChild(makeAgentRowEl(r));
       if (r.children && r.children.length) {
         const kidsWrap = document.createElement('div');
         kidsWrap.className = 'convo-list-children';
@@ -595,13 +434,6 @@ function buildHostsDom(root, sessions) {
   root.appendChild(hosts);
 }
 
-// Reorder DOM nodes IN PLACE (preserving element identities, just like React
-// keyed reconciliation does!) so Web Animations and drawnOff behave identically.
-function patchOrder(root, renderFn, quiet) {
-  renderFn();
-  window.__currentFlipRun(quiet);
-}
-
 function watchFrames(root, durationMs, midAction) {
   return new Promise((resolveWatch) => {
     const start = performance.now();
@@ -647,9 +479,7 @@ function watchFrames(root, durationMs, midAction) {
   });
 }
 
-// Keep one settled FLIP container per kind so we only pay SETTLE_MS once,
-// using a quiet change between scenarios (just like switching filters).
-const __settled = { agent: null, hosts: null, seq: 0 };
+const __settled = { agent: null, hosts: null, perf: null, seq: 0 };
 
 async function getSettledRunner(kind, width) {
   let slot = __settled[kind];
@@ -667,6 +497,12 @@ async function getSettledRunner(kind, width) {
       wrap.className = 'hosts-page test-hosts-wrap';
       stage.appendChild(wrap);
       root = wrap;
+    } else if (kind === 'perf') {
+      wrap = document.createElement('div');
+      wrap.className = 'test-perf-scroller';
+      root = document.createElement('div');
+      wrap.appendChild(root);
+      stage.appendChild(wrap);
     } else {
       wrap = document.createElement('aside');
       wrap.className = 'test-sidebar';
@@ -688,7 +524,7 @@ async function getSettledRunner(kind, width) {
     slot = { wrap, root, runFlip };
     __settled[kind] = slot;
   }
-  for (const k of ['agent', 'hosts']) {
+  for (const k of ['agent', 'hosts', 'perf']) {
     if (__settled[k]) __settled[k].wrap.style.display = k === kind ? '' : 'none';
   }
   if (kind === 'agent') {
@@ -719,7 +555,8 @@ window.__runFlipScenario = async function(scenario, width) {
     return { animCount };
   }
 
-  const kind = scenario === 'hosts-reorder' || scenario === 'hosts-insert-top' ? 'hosts' : 'agent';
+  const kind = (scenario === 'hosts-reorder' || scenario === 'hosts-insert-top') ? 'hosts'
+    : (scenario === 'perf-1000-reverse' || scenario === 'perf-1000-block-swap') ? 'perf' : 'agent';
   const { root, runFlip } = await getSettledRunner(kind, width);
   const q = 'sc-' + (++__settled.seq);
 
@@ -759,13 +596,11 @@ window.__runFlipScenario = async function(scenario, width) {
       },
     ]);
     runFlip(q);
-
-    // Swap group B above group A in place (keeping existing DOM nodes!).
     const gA = root.querySelector('[data-group="proj-alpha"]');
     const gB = root.querySelector('[data-group="proj-beta"]');
     root.insertBefore(gB, gA);
     runFlip(q);
-    return await watchFrames(root, 290);
+    return await watchFrames(root, 240);
   }
 
   if (scenario === 'parent-children-swap') {
@@ -798,17 +633,18 @@ window.__runFlipScenario = async function(scenario, width) {
       },
     ]);
     runFlip(q);
-
-    // Move parent 2 + its children container before parent 1.
     const tree = root.querySelector('.convo-list-tree');
     const [p1El, p1Kids, p2El, p2Kids] = [...tree.children];
     tree.insertBefore(p2El, p1El);
     tree.insertBefore(p2Kids, p1El);
     runFlip(q);
-    return await watchFrames(root, 290);
+    return await watchFrames(root, 240);
   }
 
-  if (scenario === 'single-to-top') {
+  // Order-preserving insert of a brand-new unmarked row (Item 15):
+  // A, B, C, D keep their relative order and slide down; new row E (no data-flip-in)
+  // fades in after the slide clears so it never covers sliding row A.
+  if (scenario === 'item15-insert-unmarked-above-sliding') {
     buildAgentGroupsDom(root, [
       {
         id: 'proj-flat',
@@ -817,18 +653,41 @@ window.__runFlipScenario = async function(scenario, width) {
           { key: 'r1', title: 'agent-row-one-long-workspace-title', when: '1m', sub: '正在编译服务端代码' },
           { key: 'r2', title: 'agent-row-two-long-workspace-title', when: '2m', sub: '正在运行集成测试' },
           { key: 'r3', title: 'agent-row-three-long-workspace-title', when: '3m', sub: '等待审批执行命令' },
-          { key: 'r4', title: 'agent-row-four-jumped-to-top-now', when: '刚刚', sub: '需要立即处理的提问' },
+          { key: 'r4', title: 'agent-row-four-long-workspace-title', when: '4m', sub: '等待输入' },
         ],
       },
     ]);
     runFlip(q);
-
-    // Move r4 to top.
     const tree = root.querySelector('.convo-list-tree');
-    const r4 = root.querySelector('[data-flip="r:r4"]');
-    tree.insertBefore(r4, tree.firstElementChild);
+    const newRow = makeAgentRowEl({ key: 'e-new', title: 'brand-new-agent-without-flip-in-attr', when: '刚刚', sub: '新出现的智能体行' });
+    tree.insertBefore(newRow, tree.firstElementChild);
     runFlip(q);
     return await watchFrames(root, 290);
+  }
+
+  // Item 15 exact case: ABCD -> EABDC (new unmarked row E + D/C reorder).
+  if (scenario === 'item15-insert-and-reorder') {
+    buildAgentGroupsDom(root, [
+      {
+        id: 'proj-flat',
+        label: 'active-agents',
+        rows: [
+          { key: 'A', title: 'agent-row-A-workspace', when: '1m', sub: 'Subtitle A' },
+          { key: 'B', title: 'agent-row-B-workspace', when: '2m', sub: 'Subtitle B' },
+          { key: 'C', title: 'agent-row-C-workspace', when: '3m', sub: 'Subtitle C' },
+          { key: 'D', title: 'agent-row-D-workspace', when: '4m', sub: 'Subtitle D' },
+        ],
+      },
+    ]);
+    runFlip(q);
+    const tree = root.querySelector('.convo-list-tree');
+    const newRow = makeAgentRowEl({ key: 'E', title: 'agent-row-E-brand-new', when: '刚刚', sub: 'Subtitle E' });
+    const rowC = root.querySelector('[data-flip="r:C"]');
+    const rowD = root.querySelector('[data-flip="r:D"]');
+    tree.insertBefore(newRow, tree.firstElementChild);
+    tree.insertBefore(rowD, rowC);
+    runFlip(q);
+    return await watchFrames(root, 240);
   }
 
   if (scenario === 'hosts-reorder') {
@@ -838,13 +697,11 @@ window.__runFlipScenario = async function(scenario, width) {
       { id: 's3', title: 'dev-macbook-pro · approval-waiting', sub: '1 个智能体在等你 · 刚刚' },
     ]);
     runFlip(q);
-
-    // Move s3 to the top of running sessions.
     const ul = root.querySelector('.hosts-group');
     const s3 = root.querySelector('[data-flip="l:s3"]');
     ul.insertBefore(s3, ul.firstElementChild);
     runFlip(q);
-    return await watchFrames(root, 290);
+    return await watchFrames(root, 240);
   }
 
   if (scenario === 'hosts-insert-top') {
@@ -853,8 +710,6 @@ window.__runFlipScenario = async function(scenario, width) {
       { id: 's2', title: 'staging-builder-02 · codex-ci', sub: '空闲 · 5m' },
     ]);
     runFlip(q);
-
-    // Insert a brand-new running session at top (data-flip-in) while s1, s2, shared, hosts slide down.
     const ul = root.querySelector('.hosts-group');
     const li = document.createElement('li');
     li.className = 'hosts-item hosts-swipe-item';
@@ -872,36 +727,149 @@ window.__runFlipScenario = async function(scenario, width) {
     return await watchFrames(root, 290);
   }
 
-  if (scenario === 'interrupted-swap') {
+  // Item 12: toggle CAB <-> ACB 12 times every 100ms; row C must NEVER become
+  // invisible (minOpacity >= 0.4) and must reach full opacity during the loop.
+  if (scenario === 'item12-repeated-reorders-never-hide') {
     buildAgentGroupsDom(root, [
       {
-        id: 'proj-int',
-        label: 'interrupted-list',
+        id: 'proj-12',
+        label: 'rapid-reorders',
         rows: [
-          { key: 'i1', title: 'interrupted-row-alpha-first-item', when: '1m', sub: 'First item subtitle line' },
-          { key: 'i2', title: 'interrupted-row-beta-second-item', when: '2m', sub: 'Second item subtitle line' },
-          { key: 'i3', title: 'interrupted-row-gamma-third-item', when: '3m', sub: 'Third item subtitle line' },
-          { key: 'i4', title: 'interrupted-row-delta-fourth-item', when: '4m', sub: 'Fourth item subtitle line' },
+          { key: 'A', title: 'agent-A-title', when: '1m', sub: 'Sub A' },
+          { key: 'B', title: 'agent-B-title', when: '2m', sub: 'Sub B' },
+          { key: 'C', title: 'agent-C-title', when: '3m', sub: 'Sub C' },
         ],
       },
     ]);
     runFlip(q);
-
     const tree = root.querySelector('.convo-list-tree');
-    const i4 = root.querySelector('[data-flip="r:i4"]');
-    tree.insertBefore(i4, tree.firstElementChild);
-    runFlip(q);
+    const map = {
+      A: root.querySelector('[data-flip="r:A"]'),
+      B: root.querySelector('[data-flip="r:B"]'),
+      C: root.querySelector('[data-flip="r:C"]'),
+    };
+    let minOpC = 1;
+    let maxOpC = 0;
+    for (let step = 0; step < 12; step++) {
+      const ord = step % 2 === 0 ? ['C', 'A', 'B'] : ['A', 'C', 'B'];
+      for (const k of ord) tree.appendChild(map[k]);
+      runFlip(q);
+      const tStart = performance.now();
+      while (performance.now() - tStart < 100) {
+        await new Promise((r) => requestAnimationFrame(r));
+        const op = parseFloat(getComputedStyle(map.C).opacity);
+        if (op < minOpC) minOpC = op;
+        if (op > maxOpC) maxOpC = op;
+      }
+    }
+    return { minOpC: Number(minOpC.toFixed(3)), maxOpC: Number(maxOpC.toFixed(3)) };
+  }
 
-    // Interrupt mid-flight at ~45ms by moving i3 above i4 (so fading i4 shifts
-    // while still invisible, and i1/i2 reverse/shift mid-slide).
-    const i3 = root.querySelector('[data-flip="r:i3"]');
-    return await watchFrames(root, 340, {
-      atMs: 45,
+  // Item 13a: ABCDEFGH -> EFGHABCD -> (17ms) -> FGHEABCD.
+  if (scenario === 'item13-rapid-double-reorder') {
+    const keys = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    buildAgentGroupsDom(root, [
+      {
+        id: 'proj-13',
+        label: 'double-reorder',
+        rows: keys.map((k) => ({ key: k, title: 'agent-row-' + k + '-title', when: '1m', sub: 'Subtitle for row ' + k })),
+      },
+    ]);
+    runFlip(q);
+    const tree = root.querySelector('.convo-list-tree');
+    const map = Object.fromEntries(keys.map((k) => [k, root.querySelector('[data-flip="r:' + k + '"]')]));
+    for (const k of ['E', 'F', 'G', 'H', 'A', 'B', 'C', 'D']) tree.appendChild(map[k]);
+    runFlip(q);
+    return await watchFrames(root, 260, {
+      atMs: 17,
       fn: () => {
-        tree.insertBefore(i3, tree.firstElementChild);
+        for (const k of ['F', 'G', 'H', 'E', 'A', 'B', 'C', 'D']) tree.appendChild(map[k]);
         runFlip(q);
       },
     });
+  }
+
+  // Item 13b: Order-preserving slide (insert X at top -> A..D slide down)
+  // interrupted 17ms later by a reorder (swap C and D) -> slides cancel at once.
+  if (scenario === 'item13-slide-interrupted-by-reorder') {
+    buildAgentGroupsDom(root, [
+      {
+        id: 'proj-13b',
+        label: 'slide-then-reorder',
+        rows: ['A', 'B', 'C', 'D'].map((k) => ({ key: k, title: 'agent-row-' + k, when: '1m', sub: 'Subtitle ' + k })),
+      },
+    ]);
+    runFlip(q);
+    const tree = root.querySelector('.convo-list-tree');
+    const xRow = makeAgentRowEl({ key: 'X', title: 'inserted-row-X', when: '刚刚', sub: 'New row X' });
+    tree.insertBefore(xRow, tree.firstElementChild);
+    runFlip(q);
+    const rowC = root.querySelector('[data-flip="r:C"]');
+    const rowD = root.querySelector('[data-flip="r:D"]');
+    return await watchFrames(root, 260, {
+      atMs: 17,
+      fn: () => {
+        tree.insertBefore(rowD, rowC);
+        runFlip(q);
+      },
+    });
+  }
+
+  // Item 11: Reverse 1000 rows; measure useFlip cost and verify zero offscreen animations.
+  if (scenario === 'perf-1000-reverse' || scenario === 'perf-1000-block-swap') {
+    root.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < 1000; i++) {
+      const d = document.createElement('div');
+      d.className = 'test-perf-row';
+      d.dataset.flip = 'k' + i;
+      d.textContent = 'Agent row #' + i;
+      frag.appendChild(d);
+    }
+    root.appendChild(frag);
+    runFlip(q);
+
+    // Warm one layout + measure 3 runs and take median (layout already done before
+    // useLayoutEffect's own work, plus report total including layout).
+    const flipTimes = [];
+    let animCount = 0;
+    let offscreenAnims = 0;
+    for (let runIdx = 0; runIdx < 3; runIdx++) {
+      const kids = [...root.children];
+      const next = scenario === 'perf-1000-reverse'
+        ? kids.reverse()
+        : [...kids.slice(500), ...kids.slice(0, 500)];
+      const f = document.createDocumentFragment();
+      for (const el of next) f.appendChild(el);
+      root.appendChild(f);
+      // Let layout settle (measuring useFlip's own work cleanly).
+      void root.offsetHeight;
+      const t0 = performance.now();
+      runFlip(q);
+      flipTimes.push(performance.now() - t0);
+      if (runIdx === 0) {
+        const scrollerRect = root.parentElement.getBoundingClientRect();
+        for (const el of root.children) {
+          const anims = el.getAnimations().filter((a) => a.id === 'flip' || a.id === 'flip-emph');
+          if (anims.length > 0) {
+            animCount += anims.length;
+            const r = el.getBoundingClientRect();
+            if (r.bottom <= scrollerRect.top || r.top >= scrollerRect.bottom) {
+              offscreenAnims += anims.length;
+            }
+          }
+        }
+      }
+      // Wait for animations to finish before next iteration.
+      await new Promise((r) => setTimeout(r, 170));
+    }
+    flipTimes.sort((a, b) => a - b);
+    return {
+      medianMs: Number(flipTimes[1].toFixed(2)),
+      maxMs: Number(flipTimes[2].toFixed(2)),
+      animCount,
+      offscreenAnims,
+    };
   }
 
   if (scenario === 'quiet-and-hidden') {
@@ -916,15 +884,12 @@ window.__runFlipScenario = async function(scenario, width) {
       },
     ]);
     runFlip(q);
-
     const tree = root.querySelector('.convo-list-tree');
     const q2 = root.querySelector('[data-flip="r:q2"]');
     tree.insertBefore(q2, tree.firstElementChild);
-    // Change quiet key: must NOT animate.
     runFlip(q + '-changed');
     const quietAnims = [...root.querySelectorAll('[data-flip]')].reduce((n, el) => n + el.getAnimations().length, 0);
 
-    // Simulate document.hidden === true: must NOT animate.
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
     let hiddenAnims = -1;
     try {
@@ -1036,75 +1001,84 @@ window.__runFlipScenario = async function(scenario, width) {
       })
       await waitViewportReady(evalJson, vp.w, vp.h, { mobile: vp.mobile })
 
-      // 1. Group + parent/child swap
+      // 1. Group + parent/child swap: NO row slides, zero text overlap, never hidden.
       const gSwap = await evalJson(`window.__runFlipScenario('group-and-children-swap', ${vp.w})`)
-      assert.ok(gSwap.frameCount >= 5, `${vp.w}px group swap must sample multiple frames (got ${gSwap.frameCount})`)
-      assert.equal(
-        gSwap.overlapFrames,
-        0,
-        `${vp.w}px group+children swap had overlapping text with both opacity > 0.5: ${JSON.stringify(gSwap.firstOverlap)}`,
-      )
-      assert.ok(gSwap.slidKeys.length >= 2, `${vp.w}px group swap should slide the kept-order group (slid=${JSON.stringify(gSwap.slidKeys)})`)
-      assert.equal(gSwap.restOverlaps, 0, `${vp.w}px group swap must have 0 overlaps at rest`)
-      assert.ok(gSwap.restAllOpaque, `${vp.w}px group swap must settle to opacity 1 and transform none`)
+      assert.ok(gSwap.frameCount >= 5, `${vp.w}px group swap must sample multiple frames`)
+      assert.equal(gSwap.overlapFrames, 0, `${vp.w}px group swap overlapped: ${JSON.stringify(gSwap.firstOverlap)}`)
+      assert.equal(gSwap.slidKeys.length, 0, `${vp.w}px group swap must not slide rows on reorder (slid=${JSON.stringify(gSwap.slidKeys)})`)
+      for (const [k, op] of Object.entries(gSwap.minOpacity)) {
+        assert.ok(op >= 0.4, `${vp.w}px group swap must never hide row ${k} (minOpacity=${op})`)
+      }
+      assert.ok(gSwap.restAllOpaque, `${vp.w}px group swap must settle cleanly`)
 
-      // 2. Parent+child block swap inside same group
+      // 2. Parent+child block swap inside same group: NO slide, zero overlap.
       const pSwap = await evalJson(`window.__runFlipScenario('parent-children-swap', ${vp.w})`)
-      assert.ok(pSwap.frameCount >= 5, `${vp.w}px parent+children swap must sample multiple frames`)
-      assert.equal(
-        pSwap.overlapFrames,
-        0,
-        `${vp.w}px parent+children swap had overlapping text with both opacity > 0.5: ${JSON.stringify(pSwap.firstOverlap)}`,
-      )
-      assert.ok(pSwap.slidKeys.length >= 3, `${vp.w}px parent+children swap should slide one block of 3 rows (slid=${JSON.stringify(pSwap.slidKeys)})`)
-      assert.ok(pSwap.restAllOpaque, `${vp.w}px parent+children swap must settle cleanly`)
+      assert.equal(pSwap.overlapFrames, 0, `${vp.w}px parent swap overlapped: ${JSON.stringify(pSwap.firstOverlap)}`)
+      assert.equal(pSwap.slidKeys.length, 0, `${vp.w}px parent swap must not slide`)
+      assert.ok(pSwap.restAllOpaque, `${vp.w}px parent swap must settle cleanly`)
 
-      // 3. Single row moving to top: r1/r2/r3 slide down, r4 fades in.
-      const sTop = await evalJson(`window.__runFlipScenario('single-to-top', ${vp.w})`)
-      assert.equal(
-        sTop.overlapFrames,
-        0,
-        `${vp.w}px single-to-top had overlapping text with both opacity > 0.5: ${JSON.stringify(sTop.firstOverlap)}`,
-      )
+      // 3. Item 15a: Order-preserving insert of unmarked new row above sliding rows.
+      const insOnly = await evalJson(`window.__runFlipScenario('item15-insert-unmarked-above-sliding', ${vp.w})`)
+      assert.equal(insOnly.overlapFrames, 0, `${vp.w}px item15 insert-above-sliding overlapped: ${JSON.stringify(insOnly.firstOverlap)}`)
       assert.ok(
-        sTop.slidKeys.includes('r:r1') && sTop.slidKeys.includes('r:r2') && sTop.slidKeys.includes('r:r3'),
-        `${vp.w}px single-to-top must slide r1, r2, r3 down (slid=${JSON.stringify(sTop.slidKeys)})`,
+        insOnly.slidKeys.includes('r:r1') && insOnly.slidKeys.includes('r:r2'),
+        `${vp.w}px order-preserving insert must slide existing rows down (slid=${JSON.stringify(insOnly.slidKeys)})`,
       )
-      assert.ok(!sTop.slidKeys.includes('r:r4'), `${vp.w}px single-to-top must fade r4 instead of sliding it`)
-      assert.ok(sTop.minOpacity['r:r4'] < 0.5, `${vp.w}px single-to-top r4 must fade in from below 0.5 (got ${sTop.minOpacity['r:r4']})`)
-      assert.ok(sTop.restAllOpaque, `${vp.w}px single-to-top must settle cleanly`)
+      assert.ok(insOnly.minOpacity['r:e-new'] < 0.5, `${vp.w}px unmarked new row must fade in after slide clears (minOp=${insOnly.minOpacity['r:e-new']})`)
+      assert.ok(insOnly.restAllOpaque, `${vp.w}px item15 insert must settle cleanly`)
 
-      // 4. Hosts.tsx running sessions reorder + new session inserted at top
+      // 4. Item 15b: ABCD -> EABDC (unmarked new row + reorder).
+      const insReord = await evalJson(`window.__runFlipScenario('item15-insert-and-reorder', ${vp.w})`)
+      assert.equal(insReord.overlapFrames, 0, `${vp.w}px item15 EABDC overlapped: ${JSON.stringify(insReord.firstOverlap)}`)
+      assert.equal(insReord.slidKeys.length, 0, `${vp.w}px item15 EABDC must not slide`)
+      assert.ok(insReord.restAllOpaque, `${vp.w}px item15 EABDC must settle cleanly`)
+
+      // 5. Hosts.tsx reorder + insert-at-top.
       const hSwap = await evalJson(`window.__runFlipScenario('hosts-reorder', ${vp.w})`)
-      assert.equal(
-        hSwap.overlapFrames,
-        0,
-        `${vp.w}px hosts-reorder had overlapping text with both opacity > 0.5: ${JSON.stringify(hSwap.firstOverlap)}`,
-      )
-      assert.ok(
-        hSwap.slidKeys.includes('l:s1') && hSwap.slidKeys.includes('l:s2'),
-        `${vp.w}px hosts-reorder must slide s1, s2 down (slid=${JSON.stringify(hSwap.slidKeys)})`,
-      )
-      assert.ok(!hSwap.slidKeys.includes('l:s3'), `${vp.w}px hosts-reorder must fade s3 instead of sliding`)
-      assert.ok(hSwap.restAllOpaque, `${vp.w}px hosts-reorder must settle cleanly`)
+      assert.equal(hSwap.overlapFrames, 0, `${vp.w}px hosts-reorder overlapped: ${JSON.stringify(hSwap.firstOverlap)}`)
+      assert.equal(hSwap.slidKeys.length, 0, `${vp.w}px hosts-reorder must not slide on reorder`)
+      assert.ok(hSwap.restAllOpaque)
 
       const hIns = await evalJson(`window.__runFlipScenario('hosts-insert-top', ${vp.w})`)
-      assert.equal(
-        hIns.overlapFrames,
-        0,
-        `${vp.w}px hosts-insert-top had overlapping text with both opacity > 0.5: ${JSON.stringify(hIns.firstOverlap)}`,
-      )
+      assert.equal(hIns.overlapFrames, 0, `${vp.w}px hosts-insert-top overlapped: ${JSON.stringify(hIns.firstOverlap)}`)
       assert.ok(hIns.slidKeys.includes('l:s1') && hIns.slidKeys.includes('l:s2'), `${vp.w}px hosts-insert-top must slide existing sessions down`)
-      assert.ok(hIns.minOpacity['l:s-new'] < 0.5, `${vp.w}px hosts-insert-top new session must fade in cleanly`)
-      assert.ok(hIns.restAllOpaque, `${vp.w}px hosts-insert-top must settle cleanly`)
+      assert.ok(hIns.minOpacity['l:s-new'] < 0.5, `${vp.w}px hosts-insert-top new session must fade in after slide`)
+      assert.ok(hIns.restAllOpaque)
 
-      console.log(`browser check ${vp.w}px: PASS (groupSwap=${gSwap.frameCount}f, parentSwap=${pSwap.frameCount}f, singleTop=${sTop.frameCount}f, hosts=${hSwap.frameCount}f, hostsInsert=${hIns.frameCount}f)`)
+      console.log(`browser check ${vp.w}px: PASS (groupSwap=${gSwap.frameCount}f, parentSwap=${pSwap.frameCount}f, item15Slide=${insOnly.frameCount}f, item15Reord=${insReord.frameCount}f, hosts=${hSwap.frameCount}f/${hIns.frameCount}f)`)
     }
 
-    // 5. Interrupted move, first-second settle, quiet change, hidden page, reduced motion (at 390px).
+    // 6. Items 11, 12, 13 & guards at 390px.
     await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true })
     await waitViewportReady(evalJson, 390, 844, { mobile: true })
 
+    // Item 12: repeated reorders every 100ms must never hide row C.
+    const r12 = await evalJson(`window.__runFlipScenario('item12-repeated-reorders-never-hide', 390)`)
+    assert.ok(r12.minOpC >= 0.4, `Item 12: row C must never be hidden (minOpC=${r12.minOpC})`)
+    assert.ok(r12.maxOpC >= 0.95, `Item 12: row C emphasis must finish without restarting endlessly (maxOpC=${r12.maxOpC})`)
+
+    // Item 13a & 13b: rapid double reorder and slide interrupted by reorder.
+    const r13a = await evalJson(`window.__runFlipScenario('item13-rapid-double-reorder', 390)`)
+    assert.equal(r13a.overlapFrames, 0, `Item 13a overlapped: ${JSON.stringify(r13a.firstOverlap)}`)
+    assert.equal(r13a.slidKeys.length, 0, `Item 13a must not slide`)
+    assert.ok(r13a.restAllOpaque)
+
+    const r13b = await evalJson(`window.__runFlipScenario('item13-slide-interrupted-by-reorder', 390)`)
+    assert.equal(r13b.overlapFrames, 0, `Item 13b overlapped: ${JSON.stringify(r13b.firstOverlap)}`)
+    assert.ok(r13b.restAllOpaque)
+
+    // Item 11: 1000-row reverse & 500+500 block swap stay below 10 ms and create 0 offscreen animations.
+    const r11Rev = await evalJson(`window.__runFlipScenario('perf-1000-reverse', 390)`)
+    assert.equal(r11Rev.offscreenAnims, 0, `Item 11 reverse created offscreen animations: ${r11Rev.offscreenAnims}`)
+    assert.ok(r11Rev.animCount > 0 && r11Rev.animCount <= 25, `Item 11 reverse expected only visible row animations, got ${r11Rev.animCount}`)
+    assert.ok(r11Rev.medianMs < 10, `Item 11 reverse cost too high: median=${r11Rev.medianMs}ms (max=${r11Rev.maxMs}ms), want < 10ms`)
+
+    const r11Blk = await evalJson(`window.__runFlipScenario('perf-1000-block-swap', 390)`)
+    assert.equal(r11Blk.offscreenAnims, 0, `Item 11 block swap created offscreen animations: ${r11Blk.offscreenAnims}`)
+    assert.ok(r11Blk.animCount > 0 && r11Blk.animCount <= 25, `Item 11 block swap expected only visible animations, got ${r11Blk.animCount}`)
+    assert.ok(r11Blk.medianMs < 10, `Item 11 block swap cost too high: median=${r11Blk.medianMs}ms (max=${r11Blk.maxMs}ms), want < 10ms`)
+
+    // Guards: settle, quiet, hidden, reduced-motion.
     const settleRes = await evalJson(`window.__runFlipScenario('settle-first-second', 390)`)
     assert.equal(settleRes.animCount, 0, 'first second must not animate')
 
@@ -1112,31 +1086,23 @@ window.__runFlipScenario = async function(scenario, width) {
     assert.equal(quietRes.quietAnims, 0, 'quiet change must not animate')
     assert.equal(quietRes.hiddenAnims, 0, 'hidden page must not animate')
 
-    const intRes = await evalJson(`window.__runFlipScenario('interrupted-swap', 390)`)
-    assert.equal(
-      intRes.overlapFrames,
-      0,
-      `interrupted swap had overlapping text with both opacity > 0.5: ${JSON.stringify(intRes.firstOverlap)}`,
-    )
-    assert.ok(intRes.restAllOpaque, 'interrupted swap must settle cleanly')
-
     await cdp('Emulation.setEmulatedMedia', {
       features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
     })
-    const redRes = await evalJson(`window.__runFlipScenario('single-to-top', 390)`)
+    const redRes = await evalJson(`window.__runFlipScenario('item15-insert-unmarked-above-sliding', 390)`)
     assert.equal(redRes.slidKeys.length, 0, 'reduced motion must not slide')
-    assert.equal(redRes.minOpacity['r:r4'], 1, 'reduced motion must not fade')
-    console.log('browser check guards (settle, quiet, hidden, interrupted, reduced-motion): PASS')
+    assert.equal(redRes.minOpacity['r:e-new'], 1, 'reduced motion must not fade')
+
+    console.log(
+      `items 11-13 & guards: PASS (item12 minOpC=${r12.minOpC} maxOpC=${r12.maxOpC}, ` +
+      `item11 reverse=${r11Rev.medianMs}ms/${r11Rev.animCount}anims, blockSwap=${r11Blk.medianMs}ms/${r11Blk.animCount}anims)`,
+    )
   } finally {
     if (ws) ws.close()
     await stopProcessGroup(proc)
     server.close()
     rmSync(chromeUserDataDir, { recursive: true, force: true })
   }
-}
-
-if (!browserOnly) {
-  await runUnitTests()
 }
 
 const bin = findChromium()
