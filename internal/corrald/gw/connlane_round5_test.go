@@ -143,10 +143,10 @@ func TestConnLane_R5_03_RetryFullInstallSecondProbeFailPreservesPause(t *testing
 }
 
 // Round 5 N6:
-// 1. applyProtoMismatch seeing zero rows from UpdateCorraldHostIfOp must return
-//    errHostOrOpGone so a cold-start upgrade does not roll back for a deleted host.
-// 2. When zero-row commit happens on a sharedConn that still has peer host B,
-//    the client opened by the deleted host's op must be closed (and its SSH not kept).
+//  1. applyProtoMismatch seeing zero rows from UpdateCorraldHostIfOp must return
+//     errHostOrOpGone so a cold-start upgrade does not roll back for a deleted host.
+//  2. When zero-row commit happens on a sharedConn that still has peer host B,
+//     the client opened by the deleted host's op must be closed (and its SSH not kept).
 func TestConnLane_R5_N6_ProtoMismatchAndSharedPeerZeroRow(t *testing.T) {
 	t.Run("proto_mismatch_zero_row_no_rollback", func(t *testing.T) {
 		binFile := filepath.Join(t.TempDir(), "corrald-v2")
