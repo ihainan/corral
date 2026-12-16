@@ -110,11 +110,11 @@ export function resolveAuthoritativeCommand(input: AuthoritativeCommandInput): A
 // is supplied also requires a matching non-empty agent_session; never matches
 // by time window).
 export function receiptMatchesActivePrompt(
-  receipt: Pick<PushApprovalReceipt, 'instance_id' | 'agent_session'> | null | undefined,
+  receipt: Pick<PushApprovalReceipt, 'instance_id' | 'agent_session' | 'evidence_source'> | null | undefined,
   screenInstanceId?: string,
   agentSession?: string,
 ): boolean {
-  if (!receipt) return false
+  if (!receipt || receipt.evidence_source === 'legacy') return false
   const recInst = receipt.instance_id ?? ''
   const scrInst = screenInstanceId ?? ''
   if (!recInst || !scrInst || recInst !== scrInst) return false
@@ -127,12 +127,13 @@ export function receiptMatchesActivePrompt(
 }
 
 // Strict boundary for structured RPC approval cards: requires exact session_id,
-// pane, non-empty agent_session, and verbatim instance_id === requestId.
+// non-empty pane, non-empty agent_session, non-legacy evidence, and verbatim
+// instance_id === requestId.
 export function receiptMatchesStructuredRequest(
   receipt: PushApprovalReceipt | null | undefined,
   ctx: { sessionId: string; pane?: string; agentSession?: string; requestId: string },
 ): boolean {
-  if (!receipt || !ctx.requestId) return false
+  if (!receipt || !ctx.requestId || receipt.evidence_source === 'legacy') return false
   if (!receiptMatchesConversation(receipt, ctx)) return false
   return (receipt.instance_id ?? '') === ctx.requestId
 }
@@ -202,21 +203,37 @@ export function mergeApprovalReceipts(
   return next.length > maxItems ? next.slice(next.length - maxItems) : next
 }
 
-// Strict Corral session + agent_session boundary: a receipt only matches the
-// exact session_id, pane, and known non-empty agent_session — never leaks when
-// agent_session is unknown or across pane session switches.
+// Strict Corral session + pane + agent_session boundary: a receipt only matches
+// the exact session_id, non-empty pane, and known non-empty agent_session, and
+// excludes legacy receipts — never leaks across panes or agent sessions.
 export function receiptMatchesConversation(
   receipt: PushApprovalReceipt,
   ctx: { sessionId: string; pane?: string; agentSession?: string },
 ): boolean {
+  if (!receipt || receipt.evidence_source === 'legacy') return false
   if (!ctx.sessionId || receipt.session_id !== ctx.sessionId) return false
-  const wantPane = ctx.pane ?? ''
-  const gotPane = receipt.pane ?? ''
-  if (wantPane && gotPane && wantPane !== gotPane) return false
+  const wantPane = (ctx.pane ?? '').trim()
+  const gotPane = (receipt.pane ?? '').trim()
+  if (!wantPane || !gotPane || wantPane !== gotPane) return false
   const wantAgentSess = (ctx.agentSession ?? '').trim()
   const gotAgentSess = (receipt.agent_session ?? '').trim()
   if (!wantAgentSess || gotAgentSess !== wantAgentSess) {
     return false
   }
   return true
+}
+
+// Applies an asynchronously confirmed receipt ONLY if it still matches the
+// live conversation context at arrival time (prevents session A's slow RPC
+// response from leaking into session B after switching sessions/panes).
+export function applyConfirmedReceiptForLiveContext(
+  prev: PushApprovalReceipt[],
+  incoming: PushApprovalReceipt,
+  liveCtx: { sessionId: string; pane?: string; agentSession?: string },
+  maxItems: number = 30,
+): { accepted: boolean; next: PushApprovalReceipt[] } {
+  if (!receiptMatchesConversation(incoming, liveCtx)) {
+    return { accepted: false, next: prev }
+  }
+  return { accepted: true, next: mergeApprovalReceipts(prev, incoming, maxItems) }
 }

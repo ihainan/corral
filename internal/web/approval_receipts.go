@@ -1,38 +1,52 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/notify"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
 const approvalReceiptMaxAge = 14 * 24 * time.Hour
 
-// Package-level timing & read hook for server-side post-reply session-log
+const codexCursorSeedBytes = 64 << 10
+
+// Package-level timing & read hooks for server-side post-reply session-log
 // confirmation (overrideable in unit tests). Only hard post-cursor log evidence
 // (verbatim tool_result matching tool_use_id for Claude, or terminal
-// function_call_output / custom_tool_call_output / chained wait output matching
-// call_id for Codex) may confirm a receipt; screen scraping is never used.
+// function_call_output / custom_tool_call_output / latest-cell wait output
+// matching call_id for Codex) may confirm a receipt; screen scraping is never
+// used.
 var (
-	receiptConfirmMu      sync.RWMutex
-	receiptConfirmDelays  = []time.Duration{250 * time.Millisecond, 400 * time.Millisecond, 600 * time.Millisecond, 900 * time.Millisecond, 1200 * time.Millisecond, 1650 * time.Millisecond, 2500 * time.Millisecond, 4000 * time.Millisecond}
-	receiptLogConfirmHook func(ctx context.Context, req logReceiptConfirmReq) convo.LogCallOutcome
+	receiptConfirmMu         sync.RWMutex
+	receiptConfirmDelays     = []time.Duration{250 * time.Millisecond, 400 * time.Millisecond, 600 * time.Millisecond, 900 * time.Millisecond, 1200 * time.Millisecond, 1650 * time.Millisecond, 2500 * time.Millisecond, 4000 * time.Millisecond}
+	receiptLogConfirmHook    func(ctx context.Context, req logReceiptConfirmReq) convo.LogCallOutcome
+	receiptLiveProcCheckHook func(ctx context.Context, req logReceiptConfirmReq) bool
 )
 
-// logReceiptCursor captures the pre-submit log tail baseline so post-submit
-// verification only accepts complete terminal records written strictly AFTER
-// keys were sent (while preserving prefix metadata such as Codex cellID links).
+// logReceiptCursor captures the pre-submit log file identity (device + inode)
+// and absolute byte offset (file size) so post-submit verification reads ONLY
+// bytes appended strictly after the submit cursor, failing closed on rotation,
+// truncation, rewrite, or mid-line offset.
 type logReceiptCursor struct {
-	captured     bool
-	baselineTail []byte
+	captured    bool
+	dev         string
+	inode       string
+	offset      int64
+	atLineStart bool   // true when offset == 0 or byte[offset-1] == '\n'
+	prefixSeed  []byte // pre-cursor tail used ONLY for Codex cell metadata (or mockMode exact-prefix baseline)
+	mockMode    bool   // true only for in-memory test hooks / mock SSH servers without shell stat
 }
 
 type logReceiptConfirmReq struct {
@@ -46,9 +60,11 @@ type logReceiptConfirmReq struct {
 	toolName        string
 	command         string
 	choiceKey       string
-	choiceLabel     string // web-clicked option label used ONLY to infer intendedVerdict
+	choiceLabel     string // pre-send resolved target label used ONLY to infer intendedVerdict
 	intendedVerdict string // "allowed" | "denied" | "answered" | ""
 	cursor          logReceiptCursor
+	expectedPID     int64
+	expectedStart   int64
 	actorID         int64
 	actorUsername   string
 	isHerdr         bool
@@ -95,6 +111,22 @@ func (s *Server) screenMatchV2On() bool {
 	return s != nil && s.screenMatchV2Enabled
 }
 
+// verbatimCallIDs reports whether call/request IDs must be preserved verbatim
+// (no TrimSpace, no truncation). False when both switches are off so default
+// behavior stays identical to b2267e81.
+func (s *Server) verbatimCallIDs() bool {
+	return s.approvalReceiptsOn() || s.screenMatchV2On()
+}
+
+// normalizeInstanceID returns id verbatim when either v2 switch is enabled,
+// and trims surrounding whitespace when both switches are off (b2267e81).
+func (s *Server) normalizeInstanceID(id string) string {
+	if s.verbatimCallIDs() {
+		return id
+	}
+	return strings.TrimSpace(id)
+}
+
 // receiptLabelForVerdict maps a canonical log/RPC verdict to its standard
 // receipt display label.
 func receiptLabelForVerdict(verdict string) string {
@@ -110,14 +142,32 @@ func receiptLabelForVerdict(verdict string) string {
 	}
 }
 
+func isQuestionToolName(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "askuserquestion", "request_user_input", "question":
+		return true
+	default:
+		return false
+	}
+}
+
+var numberedOptionPrefixRe = regexp.MustCompile(`^\d+[.)]\s+`)
+
 // inferIntendedReceiptVerdict derives the intended canonical verdict from the
-// web UI click so post-submit log confirmation can verify whether the web
-// submission was actually the one that took effect before attributing an actor.
+// pre-send resolved web choice so post-submit log confirmation can verify
+// whether the web submission was actually the one that took effect before
+// attributing an actor.
 func inferIntendedReceiptVerdict(agentKind, toolName, choiceKey, choiceLabel string) string {
 	if choiceKey == "esc" {
 		return store.ReceiptVerdictDenied
 	}
+	// Question tools submitted with any non-Esc option (including an option
+	// literally titled "No") or free-text answer always intend "answered".
+	if isQuestionToolName(toolName) {
+		return store.ReceiptVerdictAnswered
+	}
 	low := strings.ToLower(strings.TrimSpace(choiceLabel))
+	low = strings.TrimSpace(numberedOptionPrefixRe.ReplaceAllString(low, ""))
 	if low != "" {
 		if low == "cancel" || low == "no" || strings.HasPrefix(low, "no,") || strings.HasPrefix(low, "no ") ||
 			low == "deny" || strings.HasPrefix(low, "deny ") ||
@@ -125,12 +175,6 @@ func inferIntendedReceiptVerdict(agentKind, toolName, choiceKey, choiceLabel str
 			low == "decline" || strings.HasPrefix(low, "don't allow") || strings.HasPrefix(low, "do not allow") {
 			return store.ReceiptVerdictDenied
 		}
-	}
-	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "askuserquestion", "request_user_input", "question":
-		return store.ReceiptVerdictAnswered
-	}
-	if low != "" {
 		if low == "yes" || strings.HasPrefix(low, "yes,") || strings.HasPrefix(low, "yes ") ||
 			low == "allow" || strings.HasPrefix(low, "allow ") ||
 			low == "always allow" || strings.HasPrefix(low, "always allow") ||
@@ -147,53 +191,147 @@ func inferIntendedReceiptVerdict(agentKind, toolName, choiceKey, choiceLabel str
 	return ""
 }
 
-// captureLogReceiptCursor snapshots the pre-submit log tail right before reply
-// keys are sent. It is ONLY called when approvalReceiptsOn() is true, keeping
-// default-off behavior identical to main with zero extra SSH reads.
+// resolveWebChoiceLabelForReceipt determines the label of the actual option
+// that keys target (e.g. "down"+"enter" lands on option 2, NOT the initially
+// selected option 1), preferring pre-send resolved targets over screen fallback.
+func resolveWebChoiceLabelForReceipt(agentKind, screenText string, keys []string, choiceKey, preResolvedTarget, clientChoice string) string {
+	if choiceKey == "esc" {
+		return "Cancel"
+	}
+	if lbl := strings.TrimSpace(preResolvedTarget); lbl != "" {
+		return lbl
+	}
+	if keysHasEnter(keys) {
+		if tgt, err := convo.ResolveMenuEnterTarget(agentKind, screenText, keys, clientChoice); err == nil && strings.TrimSpace(tgt) != "" {
+			return strings.TrimSpace(tgt)
+		}
+		// Never fall back to initial selected option when navigation keys moved focus.
+		for _, k := range keys {
+			if k != "enter" && k != "Enter" && k != "return" && k != "Return" {
+				return ""
+			}
+		}
+	}
+	return verifiedChoiceLabelFromScreen(agentKind, screenText, choiceKey, clientChoice)
+}
+
+func parseLogFileSnapshotOutput(out []byte) (cur logReceiptCursor, isRealSnap bool) {
+	const prefix = "CORRAL_LOGSNAP\t"
+	if !bytes.HasPrefix(out, []byte(prefix)) {
+		return logReceiptCursor{}, false
+	}
+	nl := bytes.IndexByte(out, '\n')
+	if nl < 0 {
+		return logReceiptCursor{}, false
+	}
+	parts := strings.Split(strings.TrimSuffix(string(out[:nl]), "\r"), "\t")
+	if len(parts) != 5 {
+		return logReceiptCursor{}, false
+	}
+	off, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || off < 0 || parts[1] == "" || parts[2] == "" {
+		return logReceiptCursor{}, false
+	}
+	seed := append([]byte(nil), out[nl+1:]...)
+	return logReceiptCursor{
+		captured:    true,
+		dev:         parts[1],
+		inode:       parts[2],
+		offset:      off,
+		atLineStart: parts[4] == "1",
+		prefixSeed:  seed,
+		mockMode:    false,
+	}, true
+}
+
+func parseLogFileDeltaOutput(out []byte) (delta []byte, ok bool) {
+	if bytes.HasPrefix(out, []byte("CORRAL_LOGDELTA_FAIL")) {
+		return nil, false
+	}
+	const prefix = "CORRAL_LOGDELTA\t"
+	if !bytes.HasPrefix(out, []byte(prefix)) {
+		return nil, false
+	}
+	nl := bytes.IndexByte(out, '\n')
+	if nl < 0 {
+		return nil, false
+	}
+	return out[nl+1:], true
+}
+
+// captureLogReceiptCursor snapshots file identity (dev + inode) and absolute
+// byte offset right before reply keys are sent. It is ONLY called when
+// approvalReceiptsOn() is true, keeping default-off behavior identical to main
+// with zero extra remote reads.
 func (s *Server) captureLogReceiptCursor(ctx context.Context, sess *term.Session, socket, pane, agentKind, logPath string, isHerdr bool) logReceiptCursor {
 	if !s.approvalReceiptsOn() || sess == nil || sess.State() != term.StateRunning {
 		return logReceiptCursor{}
 	}
 	kind := strings.ToLower(strings.TrimSpace(agentKind))
+	seedBytes := 0
 	switch kind {
 	case "claude":
 		if strings.TrimSpace(logPath) == "" || sess.Client() == nil {
 			return logReceiptCursor{}
 		}
-		raw, ok := s.readClaudeInstanceLogTail(ctx, sess, logPath)
-		if !ok {
-			return logReceiptCursor{}
-		}
-		return logReceiptCursor{captured: true, baselineTail: append([]byte(nil), raw...)}
 	case "codex":
+		seedBytes = codexCursorSeedBytes
+		codexInstanceLogMu.RLock()
+		hasHook := codexInstanceLogHook != nil
+		codexInstanceLogMu.RUnlock()
+		if hasHook {
+			raw, ok := s.readCodexInstanceLogTail(ctx, sess, pane, logPath)
+			if !ok {
+				return logReceiptCursor{}
+			}
+			return logReceiptCursor{
+				captured:    true,
+				offset:      int64(len(raw)),
+				atLineStart: len(raw) == 0 || raw[len(raw)-1] == '\n',
+				prefixSeed:  append([]byte(nil), raw...),
+				mockMode:    true,
+			}
+		}
 		lp := strings.TrimSpace(logPath)
 		if lp == "" && isHerdr {
 			lp = s.codexLogPathForHerdrPane(ctx, sess, socket, pane)
 		}
-		codexInstanceLogMu.RLock()
-		hasHook := codexInstanceLogHook != nil
-		codexInstanceLogMu.RUnlock()
-		if lp == "" && !hasHook {
+		logPath = lp
+		if logPath == "" || sess.Client() == nil {
 			return logReceiptCursor{}
 		}
-		if !hasHook && sess.Client() == nil {
-			return logReceiptCursor{}
-		}
-		raw, ok := s.readCodexInstanceLogTail(ctx, sess, pane, lp)
-		if !ok {
-			return logReceiptCursor{}
-		}
-		return logReceiptCursor{captured: true, baselineTail: append([]byte(nil), raw...)}
 	default:
 		return logReceiptCursor{}
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	res, err := sshx.Exec(tctx, sess.Client(), logFileSnapshotCommand(logPath, seedBytes), seedBytes+512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil {
+		return logReceiptCursor{}
+	}
+	if cur, isSnap := parseLogFileSnapshotOutput(res.Out); isSnap {
+		return cur
+	}
+	// Fallback for mock SSH unit-test servers that intercept logPath commands
+	// directly and return raw JSONL without running the shell script.
+	if len(bytes.TrimSpace(res.Out)) == 0 {
+		return logReceiptCursor{}
+	}
+	return logReceiptCursor{
+		captured:    true,
+		offset:      int64(len(res.Out)),
+		atLineStart: len(res.Out) == 0 || res.Out[len(res.Out)-1] == '\n',
+		prefixSeed:  append([]byte(nil), res.Out...),
+		mockMode:    true,
 	}
 }
 
 // recordApprovalReceipt persists a server-verified v2 approval receipt
-// atomically. Requires non-empty agent_session, verbatim instance_id, and valid
-// evidence_source ('log_result' or 'rpc'). Audit logging, alert retraction, and
-// WS broadcast occur ONLY when this call actually inserted the row
-// (inserted == true), preventing duplicate audit attribution on concurrent
+// atomically. Requires non-empty pane, agent_session, verbatim instance_id,
+// and valid evidence_source ('log_result' or 'rpc'). Audit logging, alert
+// retraction, and WS broadcast occur ONLY when this call actually inserted the
+// row (inserted == true), preventing duplicate audit attribution on concurrent
 // retries. When actor_source is 'external' or 'unknown', web actor attribution
 // is cleared so an external/terminal action is never misattributed.
 func (s *Server) recordApprovalReceipt(
@@ -211,11 +349,15 @@ func (s *Server) recordApprovalReceipt(
 	if !s.approvalReceiptsOn() {
 		return store.ApprovalReceipt{}, false, nil
 	}
+	receipt.Pane = strings.TrimSpace(receipt.Pane)
 	receipt.AgentSession = strings.TrimSpace(receipt.AgentSession)
-	if receipt.AgentSession == "" || receipt.InstanceID == "" {
+	if receipt.Pane == "" || receipt.AgentSession == "" || receipt.InstanceID == "" {
 		return store.ApprovalReceipt{}, false, nil
 	}
 	if receipt.EvidenceSource != store.ReceiptEvidenceLogResult && receipt.EvidenceSource != store.ReceiptEvidenceRPC {
+		return store.ApprovalReceipt{}, false, nil
+	}
+	if receipt.EvidenceSource == store.ReceiptEvidenceLogResult && sess.State() != term.StateRunning {
 		return store.ApprovalReceipt{}, false, nil
 	}
 	unattributed := receipt.ActorSource == store.ReceiptActorExternal || receipt.ActorSource == store.ReceiptActorUnknown
@@ -317,7 +459,7 @@ func (s *Server) recordApprovalReceipt(
 
 // retractPaneWaitAlertForInstance sends a quiet "handled" replacement ONLY if
 // the currently active waitAlert on (sess, pane) belongs to this session,
-// matches agentSession (when set on the alert), and BOTH sides carry a matching
+// matches non-empty agentSession on both sides, and carries a matching
 // non-empty verbatim instance ID.
 func (s *Server) retractPaneWaitAlertForInstance(sess *term.Session, pane, agentSession, instanceID string) {
 	if s == nil || sess == nil || pane == "" {
@@ -381,6 +523,21 @@ func isApprovalChoiceReply(keys []string, text string) (choiceKey string, ok boo
 	return "", false
 }
 
+// isApprovalReceiptEligibleReply reports whether a reply is eligible for
+// post-submit log receipt confirmation: either a choice submission (digit,
+// Enter, Esc) OR a free-text answer to a structured question tool
+// (AskUserQuestion / request_user_input / question). Non-question free-text
+// replies (e.g. Bash amend notes) remain ineligible.
+func isApprovalReceiptEligibleReply(agentKind, toolName string, keys []string, text string) (choiceKey string, isFreeTextAnswer bool, ok bool) {
+	if ck, ok := isApprovalChoiceReply(keys, text); ok {
+		return ck, false, true
+	}
+	if strings.TrimSpace(text) != "" && isQuestionToolName(toolName) {
+		return "text", true, true
+	}
+	return "", false, false
+}
+
 // verifiedChoiceLabelFromScreen extracts the server-verified option label from
 // the parsed on-screen menu for choiceKey, used solely to infer intendedVerdict
 // for actor attribution (never written as the receipt verdict itself).
@@ -422,11 +579,43 @@ func verifiedChoiceLabelFromScreen(agentKind, screenText, choiceKey, verifiedTar
 	return ""
 }
 
-// canConfirmApprovalFromLog reports whether req has the verbatim call/tool ID
-// and non-empty agent_session required to verify a final approval result in
-// the agent's session log.
+// logPathMatchesAgentSession verifies that when logPath encodes a session/thread
+// UUID (Claude `<uuid>.jsonl` or Codex `rollout-...-<uuid>.jsonl`), it matches
+// agentSession. Empty logPath returns true so hook-only callers still work.
+func logPathMatchesAgentSession(agentKind, logPath, agentSession string) bool {
+	sid := strings.TrimSpace(agentSession)
+	if sid == "" {
+		return false
+	}
+	lp := strings.TrimSpace(logPath)
+	if lp == "" {
+		return true
+	}
+	base := lp[strings.LastIndexByte(lp, '/')+1:]
+	switch strings.ToLower(strings.TrimSpace(agentKind)) {
+	case "codex":
+		if m := codexRolloutName.FindStringSubmatch(base); m != nil {
+			return strings.EqualFold(m[1], sid)
+		}
+	case "claude":
+		if strings.HasSuffix(base, ".jsonl") {
+			stem := strings.TrimSuffix(base, ".jsonl")
+			if convoUUID.MatchString(stem) {
+				return strings.EqualFold(stem, sid)
+			}
+		}
+	}
+	return true
+}
+
+// canConfirmApprovalFromLog reports whether req has the verbatim call/tool ID,
+// non-empty pane, and non-empty agent_session (consistent with logPath) required
+// to verify a final approval result in the agent's session log.
 func canConfirmApprovalFromLog(req logReceiptConfirmReq) bool {
-	if req.origInstID == "" || strings.TrimSpace(req.agentSession) == "" {
+	if req.origInstID == "" || strings.TrimSpace(req.agentSession) == "" || strings.TrimSpace(req.pane) == "" {
+		return false
+	}
+	if !logPathMatchesAgentSession(req.agentKind, req.logPath, req.agentSession) {
 		return false
 	}
 	if strings.HasPrefix(req.origInstID, "herdr-ambiguous:") {
@@ -443,11 +632,90 @@ func canConfirmApprovalFromLog(req logReceiptConfirmReq) bool {
 	}
 }
 
+// verifyReceiptLiveProc re-checks AFTER log reading completes that the session
+// is still running and (when expectedPID > 0) that the foreground agent process
+// PID and start time have not changed.
+func (s *Server) verifyReceiptLiveProc(ctx context.Context, req logReceiptConfirmReq) bool {
+	if s == nil || s.closed.Load() || req.sess == nil || req.sess.State() != term.StateRunning {
+		return false
+	}
+	select {
+	case <-req.sess.Finished():
+		return false
+	default:
+	}
+	receiptConfirmMu.RLock()
+	procHook := receiptLiveProcCheckHook
+	receiptConfirmMu.RUnlock()
+	if procHook != nil {
+		return procHook(ctx, req)
+	}
+	if req.expectedPID <= 0 {
+		return true
+	}
+	if req.isHerdr && req.agentKind == "codex" {
+		codexInstanceLogMu.RLock()
+		hasLogHook := codexInstanceLogHook != nil
+		hasFrontHook := codexFrontHook != nil
+		codexInstanceLogMu.RUnlock()
+		if hasLogHook && !hasFrontHook {
+			return true
+		}
+		front := s.codexFrontForHerdrPane(ctx, req.sess, req.socket, req.pane)
+		return front != nil && front.pid == req.expectedPID && front.start == req.expectedStart && strings.TrimSpace(front.sid) == req.agentSession
+	}
+	if req.isHerdr && req.agentKind == "claude" {
+		probe, ok := s.runHerdrClaudeProbe(ctx, req.sess, req.socket, req.pane, req.agentSession, 64)
+		if !ok {
+			return false
+		}
+		if probe.noProc {
+			return true
+		}
+		return probe.fgClaude != nil && probe.fgClaude.pid == req.expectedPID && probe.fgClaude.start == req.expectedStart
+	}
+	if req.sess.Client() == nil {
+		return false
+	}
+	mode := req.sess.CurrentPersistence()
+	tmuxName := req.sess.CurrentTmuxSession()
+	locCmd := convoLocateCommand(mode, tmuxName, req.pane)
+	if mode == "tmux" {
+		boundID := req.sess.CurrentTmuxSessionID()
+		boundSrv, boundSock := req.sess.CurrentTmuxServerIdentity()
+		if boundSock == "" || !isValidTmuxSocket(boundSock) {
+			boundSock = tmuxSocketOf(req.sess)
+		}
+		if req.pane != "" || boundID != "" || boundSrv != "" || boundSock != "" {
+			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, req.pane)
+		}
+	}
+	lctx, lcancel := context.WithTimeout(ctx, 3*time.Second)
+	defer lcancel()
+	res, err := sshx.Exec(lctx, req.sess.Client(), locCmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	if err != nil {
+		return false
+	}
+	l := parseConvoLocate(string(res.Out))
+	if l.noProc {
+		return true
+	}
+	if l.paneOther || l.paneMissing {
+		return false
+	}
+	for _, p := range l.procs {
+		if p.pid == req.expectedPID && p.start == req.expectedStart && p.fg {
+			return true
+		}
+	}
+	return false
+}
+
 // startLogApprovalConfirm launches background post-reply verification against
-// the agent's session log ONLY when an exact verbatim call_id / tool_use_id
-// and agent_session are bound. If no hard post-cursor final log result appears
-// within the window (or the turn aborts / process exits), it exits silently
-// without writing a receipt or emitting any error status.
+// the agent's session log ONLY when an exact verbatim call_id / tool_use_id,
+// pane, and agent_session are bound. If no hard post-cursor final log result
+// appears within the window (or the turn aborts / process exits), it exits
+// silently without writing a receipt or emitting any error status.
 func (s *Server) startLogApprovalConfirm(req logReceiptConfirmReq) {
 	if !s.approvalReceiptsOn() || req.sess == nil || s.closed.Load() {
 		return
@@ -457,6 +725,7 @@ func (s *Server) startLogApprovalConfirm(req logReceiptConfirmReq) {
 	}
 	req.agentKind = strings.ToLower(strings.TrimSpace(req.agentKind))
 	req.agentSession = strings.TrimSpace(req.agentSession)
+	req.pane = strings.TrimSpace(req.pane)
 	// Preserve req.origInstID verbatim (do NOT TrimSpace or truncate).
 	s.receiptVerifyWg.Add(1)
 	go func() {
@@ -507,13 +776,22 @@ func (s *Server) runLogApprovalConfirm(req logReceiptConfirmReq) {
 		}
 		cancel()
 		if outcome.Aborted && !outcome.Resolved {
-			// Turn aborted / interrupted without a final tool result: stop
+			// Turn aborted / user canceled without a final tool result: stop
 			// polling immediately and never fabricate a receipt.
 			return
 		}
 		if !outcome.Resolved {
 			continue
 		}
+		// Item 10: Re-verify session is still running and foreground agent PID +
+		// start time have not changed AFTER log reading returned.
+		vctx, vcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		alive := s.verifyReceiptLiveProc(vctx, req)
+		vcancel()
+		if !alive {
+			return
+		}
+
 		verdict := string(outcome.Verdict)
 		label := receiptLabelForVerdict(verdict)
 		if label == "" {
@@ -531,8 +809,8 @@ func (s *Server) runLogApprovalConfirm(req logReceiptConfirmReq) {
 			auditAction = "approval.confirmed"
 		case intended != "" && intended != verdict:
 			// Log verdict disagrees with the web choice (e.g. terminal user
-			// rejected before web Allow took effect): record the factual log
-			// outcome with NO web actor attribution.
+			// acted differently before web click took effect): record the
+			// factual log outcome with NO web actor attribution.
 			actorSource = store.ReceiptActorExternal
 		default:
 			actorSource = store.ReceiptActorUnknown
@@ -557,62 +835,100 @@ func (s *Server) runLogApprovalConfirm(req logReceiptConfirmReq) {
 }
 
 // checkLogCallOutcome checks strictly for a post-cursor final tool/call result
-// matching req.origInstID verbatim in the session log:
-//   - Claude: a complete JSONL user message with content block type=="tool_result"
-//     and verbatim tool_use_id==origInstID strictly after req.cursor.
-//   - Codex: a complete JSONL terminal execution output (function_call_output,
-//     custom_tool_call_output, or chained wait output; never Script running,
-//     turn_aborted, task_complete, thread_rolled_back, or item_completed)
-//     matching call_id==origInstID verbatim strictly after req.cursor.
-//
-// It never inspects terminal screen text.
+// matching req.origInstID verbatim in the session log. Fails closed if file
+// identity (dev+inode) changed, file shrank below cursor offset, or the byte
+// before cursor offset is not '\n'.
 func (s *Server) checkLogCallOutcome(ctx context.Context, req logReceiptConfirmReq) convo.LogCallOutcome {
 	if req.sess == nil || req.sess.State() != term.StateRunning {
 		return convo.LogCallOutcome{}
 	}
-	if !req.cursor.captured {
+	if !req.cursor.captured || !req.cursor.atLineStart {
 		return convo.LogCallOutcome{}
 	}
+	if req.cursor.mockMode {
+		return s.checkLogCallOutcomeMock(ctx, req)
+	}
+	logPath := strings.TrimSpace(req.logPath)
+	if logPath == "" || req.sess.Client() == nil {
+		return convo.LogCallOutcome{}
+	}
+	tctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	cmd := logFileReadSinceCommand(logPath, req.cursor.dev, req.cursor.inode, req.cursor.offset, claudeInstanceTailBytes)
+	res, err := sshx.Exec(tctx, req.sess.Client(), cmd, claudeInstanceTailBytes+256, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil {
+		return convo.LogCallOutcome{}
+	}
+	delta, ok := parseLogFileDeltaOutput(res.Out)
+	if !ok || len(delta) == 0 {
+		return convo.LogCallOutcome{}
+	}
+	var out convo.LogCallOutcome
+	switch req.agentKind {
+	case "claude":
+		out = convo.CheckClaudeToolResultAfter(delta, req.origInstID, 0)
+	case "codex":
+		prefix := req.cursor.prefixSeed
+		if len(prefix) > 0 && prefix[len(prefix)-1] != '\n' {
+			prefix = append(append([]byte(nil), prefix...), '\n')
+		}
+		combined := make([]byte, 0, len(prefix)+len(delta))
+		combined = append(combined, prefix...)
+		combined = append(combined, delta...)
+		out = convo.CheckCodexCallOutcomeAfter(combined, req.origInstID, len(prefix))
+	default:
+		return convo.LogCallOutcome{}
+	}
+	if out.Resolved && out.Verdict == convo.ReceiptVerdictAllowed && isQuestionToolName(req.toolName) {
+		out.Verdict = convo.ReceiptVerdictAnswered
+	}
+	return out
+}
+
+func (s *Server) checkLogCallOutcomeMock(ctx context.Context, req logReceiptConfirmReq) convo.LogCallOutcome {
+	var latest []byte
+	var ok bool
 	switch req.agentKind {
 	case "claude":
 		if strings.TrimSpace(req.logPath) == "" || req.sess.Client() == nil {
 			return convo.LogCallOutcome{}
 		}
-		latest, ok := s.readClaudeInstanceLogTail(ctx, req.sess, req.logPath)
-		if !ok {
-			return convo.LogCallOutcome{}
-		}
-		fromOffset, aligned := convo.ComputePostCursorOffset(req.cursor.baselineTail, latest)
-		if !aligned {
-			return convo.LogCallOutcome{}
-		}
-		return convo.CheckClaudeToolResultAfter(latest, req.origInstID, fromOffset)
+		latest, ok = s.readClaudeInstanceLogTail(ctx, req.sess, req.logPath)
 	case "codex":
 		logPath := strings.TrimSpace(req.logPath)
-		if logPath == "" && req.isHerdr {
-			logPath = s.codexLogPathForHerdrPane(ctx, req.sess, req.socket, req.pane)
-		}
 		codexInstanceLogMu.RLock()
 		hasHook := codexInstanceLogHook != nil
 		codexInstanceLogMu.RUnlock()
-		if logPath == "" && !hasHook {
+		if !hasHook && (logPath == "" || req.sess.Client() == nil) {
 			return convo.LogCallOutcome{}
 		}
-		if !hasHook && req.sess.Client() == nil {
-			return convo.LogCallOutcome{}
-		}
-		latest, ok := s.readCodexInstanceLogTail(ctx, req.sess, req.pane, logPath)
-		if !ok {
-			return convo.LogCallOutcome{}
-		}
-		fromOffset, aligned := convo.ComputePostCursorOffset(req.cursor.baselineTail, latest)
-		if !aligned {
-			return convo.LogCallOutcome{}
-		}
-		return convo.CheckCodexCallOutcomeAfter(latest, req.origInstID, fromOffset)
+		latest, ok = s.readCodexInstanceLogTail(ctx, req.sess, req.pane, logPath)
 	default:
 		return convo.LogCallOutcome{}
 	}
+	if !ok {
+		return convo.LogCallOutcome{}
+	}
+	fromOffset, aligned := convo.ComputePostCursorOffset(req.cursor.prefixSeed, latest)
+	if !aligned {
+		return convo.LogCallOutcome{}
+	}
+	if fromOffset > 0 && latest[fromOffset-1] != '\n' {
+		return convo.LogCallOutcome{}
+	}
+	var out convo.LogCallOutcome
+	switch req.agentKind {
+	case "claude":
+		out = convo.CheckClaudeToolResultAfter(latest, req.origInstID, fromOffset)
+	case "codex":
+		out = convo.CheckCodexCallOutcomeAfter(latest, req.origInstID, fromOffset)
+	default:
+		return convo.LogCallOutcome{}
+	}
+	if out.Resolved && out.Verdict == convo.ReceiptVerdictAllowed && isQuestionToolName(req.toolName) {
+		out.Verdict = convo.ReceiptVerdictAnswered
+	}
+	return out
 }
 
 // GET /api/sessions/{id}/approval-receipts?pane=...&agent_session=...
@@ -640,7 +956,7 @@ func (s *Server) apiListApprovalReceipts(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid pane")
 		return
 	}
-	if !s.approvalReceiptsOn() || agentSession == "" {
+	if !s.approvalReceiptsOn() || agentSession == "" || pane == "" {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{"receipts": []store.ApprovalReceipt{}})
 		return

@@ -34,7 +34,7 @@ import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
-import { formatReceiptText, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
+import { applyConfirmedReceiptForLiveContext, formatReceiptText, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
 import { onPushApprovalReceipt } from '../terminal/pushEvents'
 import type { PushApprovalReceipt } from '../terminal/pushEventsLogic'
 import { choiceText } from '../terminal/askText'
@@ -7779,14 +7779,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   useEffect(() => {
     setLiveReceipt(null)
   }, [waitSinceKey])
-  const handleReceiptConfirmed = useCallback(
-    (rec: PushApprovalReceipt) => {
-      if (!receiptMatchesConversation(rec, { sessionId: sid, pane: receiptPane, agentSession: receiptAgentSession })) return
-      setReceipts((prev) => mergeApprovalReceipts(prev, rec))
-      setLiveReceipt(rec)
-    },
-    [sid, receiptPane, receiptAgentSession],
-  )
+  const receiptCtxRef = useRef({ sessionId: sid, pane: receiptPane, agentSession: receiptAgentSession })
+  receiptCtxRef.current = { sessionId: sid, pane: receiptPane, agentSession: receiptAgentSession }
+  const handleReceiptConfirmed = useCallback((rec: PushApprovalReceipt) => {
+    if (!applyConfirmedReceiptForLiveContext([], rec, receiptCtxRef.current).accepted) return
+    setReceipts((prev) => applyConfirmedReceiptForLiveContext(prev, rec, receiptCtxRef.current).next)
+    setLiveReceipt(rec)
+  }, [])
   const recentReceiptsNode =
     receiptAgentSession && receipts.length > 0 ? (
       <div className="convo-ask-receipts" role="log" aria-label={t('reply.receiptsTitle')}>

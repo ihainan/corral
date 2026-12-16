@@ -45,7 +45,6 @@ func (s *codexScreenStore) remember(key, paneKey, screen, callID string) {
 }
 
 func (s *codexScreenStore) rememberAt(key, paneKey, screen, callID string, now time.Time) {
-	callID = strings.TrimSpace(callID)
 	if s == nil || key == "" || screen == "" || callID == "" {
 		return
 	}
@@ -90,7 +89,6 @@ func (s *codexScreenStore) rememberAt(key, paneKey, screen, callID string, now t
 }
 
 func (s *codexScreenStore) invalidateCall(paneKey, callID string) {
-	callID = strings.TrimSpace(callID)
 	if s == nil || (paneKey == "" && callID == "") {
 		return
 	}
@@ -162,8 +160,6 @@ func (s *codexScreenStore) matchesResize(key, liveScreen, wantCallID, liveCallID
 }
 
 func (s *codexScreenStore) matchesResizeAt(key, liveScreen, wantCallID, liveCallID string, now time.Time) bool {
-	wantCallID = strings.TrimSpace(wantCallID)
-	liveCallID = strings.TrimSpace(liveCallID)
 	if wantCallID == "" || liveCallID == "" || wantCallID != liveCallID {
 		return false
 	}
@@ -212,6 +208,7 @@ func codexDedupStateHash(screen string, keys []string, text string) string {
 var (
 	codexInstanceLogMu   sync.RWMutex
 	codexInstanceLogHook func(ctx context.Context, sess *term.Session, pane, logPath string) ([]byte, bool)
+	codexFrontHook       func(ctx context.Context, sess *term.Session, socket, pane string) *convoProc
 )
 
 func (s *Server) readCodexInstanceLogTail(ctx context.Context, sess *term.Session, pane, logPath string) ([]byte, bool) {
@@ -229,6 +226,9 @@ func (s *Server) resolveCodexPendingCall(ctx context.Context, sess *term.Session
 	if !ok {
 		return convo.CodexInstanceMatch{Status: convo.InstanceLogUnreadable}
 	}
+	if s.verbatimCallIDs() {
+		return convo.FindPendingCodexCallVerbatim(raw)
+	}
 	return convo.FindPendingCodexCall(raw)
 }
 
@@ -237,23 +237,37 @@ func (s *Server) verifyCodexLiveCall(ctx context.Context, sess *term.Session, pa
 	if !ok {
 		return convo.CodexInstanceMatch{Status: convo.InstanceLogUnreadable}
 	}
+	if s.verbatimCallIDs() {
+		if wantCallID != "" {
+			return convo.VerifyCodexCallPendingVerbatim(raw, wantCallID)
+		}
+		return convo.FindPendingCodexCallVerbatim(raw)
+	}
 	if strings.TrimSpace(wantCallID) != "" {
 		return convo.VerifyCodexCallPending(raw, wantCallID)
 	}
 	return convo.FindPendingCodexCall(raw)
 }
 
-func (s *Server) codexLogPathForHerdrPane(ctx context.Context, sess *term.Session, socket, pane string) string {
+func (s *Server) codexFrontForHerdrPane(ctx context.Context, sess *term.Session, socket, pane string) *convoProc {
 	codexInstanceLogMu.RLock()
-	hasHook := codexInstanceLogHook != nil
+	fhook := codexFrontHook
+	hasLogHook := codexInstanceLogHook != nil
 	codexInstanceLogMu.RUnlock()
-	if hasHook {
-		return ""
+	if fhook != nil {
+		return fhook(ctx, sess, socket, pane)
+	}
+	if hasLogHook {
+		return nil
 	}
 	if s == nil || sess == nil || socket == "" || pane == "" {
-		return ""
+		return nil
 	}
-	if front := s.codexFront(ctx, sess, socket, pane); front != nil && front.log != "" {
+	return s.codexFront(ctx, sess, socket, pane)
+}
+
+func (s *Server) codexLogPathForHerdrPane(ctx context.Context, sess *term.Session, socket, pane string) string {
+	if front := s.codexFrontForHerdrPane(ctx, sess, socket, pane); front != nil && front.log != "" {
 		return front.log
 	}
 	return ""

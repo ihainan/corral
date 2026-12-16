@@ -87,11 +87,50 @@ export function StructuredPermissionCard({
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
 }) {
+  const matchingExternalTop =
+    externalReceipt &&
+    receiptMatchesStructuredRequest(externalReceipt, {
+      sessionId,
+      pane,
+      agentSession,
+      requestId: request.id,
+    })
+      ? externalReceipt
+      : null
+  if (matchingExternalTop) {
+    return (
+      <div className="convo-ask-receipt" role="status">
+        {formatReceiptText(matchingExternalTop, Date.now(), t, choiceText, relTime)}
+      </div>
+    )
+  }
   if (isOpenCodePermissionRequest(request)) {
-    return <OpenCodePermissionCard sessionId={sessionId} pane={pane} request={request} onAct={onAct} onDone={onDone} />
+    return (
+      <OpenCodePermissionCard
+        sessionId={sessionId}
+        pane={pane}
+        agentSession={agentSession}
+        request={request}
+        externalReceipt={externalReceipt}
+        onReceiptConfirmed={onReceiptConfirmed}
+        onAct={onAct}
+        onDone={onDone}
+      />
+    )
   }
   if (isCodexPermissionRequest(request)) {
-    return <CodexPermissionCard sessionId={sessionId} pane={pane} request={request} onAct={onAct} onDone={onDone} />
+    return (
+      <CodexPermissionCard
+        sessionId={sessionId}
+        pane={pane}
+        agentSession={agentSession}
+        request={request}
+        externalReceipt={externalReceipt}
+        onReceiptConfirmed={onReceiptConfirmed}
+        onAct={onAct}
+        onDone={onDone}
+      />
+    )
   }
   const questions = parseStructuredAskQuestions(request)
   const planReq = parseStructuredPlanRequest(request)
@@ -111,6 +150,8 @@ export function StructuredPermissionCard({
   const expiredFiredRef = useRef(false)
   const onDoneRef = useRef(onDone)
   onDoneRef.current = onDone
+  const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
+  liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
 
   // Reset local card state whenever a new request id arrives.
   useEffect(() => {
@@ -211,15 +252,7 @@ export function StructuredPermissionCard({
         ...(pane ? { pane } : {}),
         ...body,
       })
-      if (
-        res.receipt &&
-        receiptMatchesStructuredRequest(res.receipt, {
-          sessionId,
-          pane,
-          agentSession,
-          requestId: request.id,
-        })
-      ) {
+      if (res.receipt && receiptMatchesStructuredRequest(res.receipt, liveReceiptCtxRef.current)) {
         setReceipt(res.receipt)
         onReceiptConfirmed?.(res.receipt)
       }

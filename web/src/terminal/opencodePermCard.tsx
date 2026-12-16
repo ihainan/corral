@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
-import { t } from '../i18n'
+import { relTime, t } from '../i18n'
+import { formatReceiptText, receiptMatchesStructuredRequest } from './approvalReceiptLogic'
+import { choiceText } from './askText'
 import type { ConvoPermissionRequest } from './conversation'
+import type { PushApprovalReceipt } from './pushEventsLogic'
 import { normalizeInlineText } from './sendText'
 import { buildApprovalField } from './structuredPermLogic'
 import {
@@ -31,6 +34,7 @@ interface PermissionDecideResponse {
   id: string
   resolved_by?: string
   behavior?: string
+  receipt?: PushApprovalReceipt
 }
 
 interface PermissionReleaseResponse {
@@ -73,13 +77,19 @@ function fieldErrorText(code: OpenCodeFieldErrorCode): string {
 export function OpenCodePermissionCard({
   sessionId,
   pane,
+  agentSession,
   request,
+  externalReceipt,
+  onReceiptConfirmed,
   onAct,
   onDone,
 }: {
   sessionId: string
   pane?: string
+  agentSession?: string
   request: ConvoPermissionRequest
+  externalReceipt?: PushApprovalReceipt | null
+  onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
 }) {
@@ -88,6 +98,9 @@ export function OpenCodePermissionCard({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [resolvedStatus, setResolvedStatus] = useState('')
+  const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
+  const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
+  liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
   const [expired, setExpired] = useState(() => {
     const dl = openCodePermDeadlineMs(request, Date.now())
     return dl > 0 && Date.now() >= dl
@@ -106,6 +119,7 @@ export function OpenCodePermissionCard({
     const alreadyExpired = dl > 0 && Date.now() >= dl
     setExpired(alreadyExpired)
     setResolvedStatus(alreadyExpired ? t('permHook.alreadyElsewhereOrExpired') : '')
+    setReceipt(null)
     setRejectNote('')
     setResourcesExpanded(false)
     setFieldErrors({})
@@ -160,6 +174,10 @@ export function OpenCodePermissionCard({
         ...(pane ? { pane } : {}),
         ...body,
       })
+      if (res.receipt && receiptMatchesStructuredRequest(res.receipt, liveReceiptCtxRef.current)) {
+        setReceipt(res.receipt)
+        onReceiptConfirmed?.(res.receipt)
+      }
       setResolvedStatus(t('permHook.answeredHere'))
       onDone?.(res.resolved_by ?? 'corral')
     } catch (e) {
@@ -190,6 +208,24 @@ export function OpenCodePermissionCard({
     } finally {
       setBusy(false)
     }
+  }
+
+  const matchingExternal =
+    externalReceipt &&
+    receiptMatchesStructuredRequest(externalReceipt, { sessionId, pane, agentSession, requestId: request.id })
+      ? externalReceipt
+      : null
+  const matchingLocal =
+    receipt && receiptMatchesStructuredRequest(receipt, { sessionId, pane, agentSession, requestId: request.id })
+      ? receipt
+      : null
+  const activeReceipt = matchingExternal ?? matchingLocal
+  if (activeReceipt) {
+    return (
+      <div className="convo-ask-receipt" role="status">
+        {formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)}
+      </div>
+    )
   }
 
   if (resolvedStatus) {

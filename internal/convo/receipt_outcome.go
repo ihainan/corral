@@ -3,6 +3,7 @@ package convo
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 )
 
 // ReceiptVerdict is the canonical outcome derived strictly from the agent's
@@ -17,10 +18,11 @@ const (
 )
 
 // LogCallOutcome describes the post-cursor log state for one tool invocation.
-// Resolved is true ONLY when a complete, verbatim-matching final result record
-// appeared strictly after the pre-submit log cursor. Aborted is true when a
-// turn-ending / interruption record appeared without any final result for the
-// call (signaling the caller to stop polling without writing a receipt).
+// Resolved is true ONLY when a complete, newline-terminated, verbatim-matching
+// final result record appeared strictly after the pre-submit log cursor.
+// Aborted is true when a turn-ending / interruption / user-cancellation record
+// appeared before any final result (signaling the caller to stop polling
+// immediately without writing a receipt).
 type LogCallOutcome struct {
 	Resolved bool
 	Aborted  bool
@@ -29,55 +31,66 @@ type LogCallOutcome struct {
 }
 
 // ComputePostCursorOffset locates the exact byte offset in latest where bytes
-// appended AFTER baseline begin.
+// appended strictly AFTER baseline begin.
 //
-//   - If latest has baseline as a prefix (normal non-rolling growth), returns
-//     (len(baseline), true).
+// Fail-closed contract:
 //   - If baseline is empty, returns (0, true).
-//   - If the tail window rolled forward past its cap, matches the trailing
-//     anchor suffix of baseline inside latest and returns the byte index right
-//     after that anchor.
-//   - If the log was truncated, rewritten, or rolled completely past baseline,
-//     returns (0, false) so callers fail closed.
+//   - If latest starts with baseline verbatim (exact prefix match), returns
+//     (len(baseline), true).
+//   - Any truncation, rewrite, rotation, or rolling tail shift returns (0, false)
+//     so callers never confirm a receipt from a non-contiguous log.
 func ComputePostCursorOffset(baseline, latest []byte) (int, bool) {
 	if len(baseline) == 0 {
 		return 0, true
 	}
-	if len(latest) == 0 {
+	if len(latest) < len(baseline) {
 		return 0, false
 	}
 	if bytes.HasPrefix(latest, baseline) {
 		return len(baseline), true
 	}
-	// Rolling tail window: the front of baseline fell off the tail cap, so a
-	// suffix of baseline forms a prefix of latest. Locate a trailing anchor
-	// from baseline inside latest and verify that every byte of latest before
-	// that anchor matches baseline immediately preceding the anchor.
-	for _, anchorLen := range []int{4096, 512, 128, 64} {
-		if len(baseline) < anchorLen {
-			continue
-		}
-		anchor := baseline[len(baseline)-anchorLen:]
-		idx := bytes.LastIndex(latest, anchor)
-		if idx < 0 {
-			continue
-		}
-		if bytes.HasSuffix(baseline[:len(baseline)-anchorLen], latest[:idx]) {
-			return idx + anchorLen, true
-		}
-	}
 	return 0, false
 }
 
+// sliceCompletePostCursorLines extracts only complete, newline-terminated JSONL
+// lines strictly after fromOffset:
+//   - If fromOffset is mid-line (fromOffset > 0 && data[fromOffset-1] != '\n'),
+//     the partial record spanning the cursor is skipped up through its '\n'.
+//   - Any trailing segment that does not end with '\n' is excluded so incomplete
+//     or mid-write JSON records are never parsed.
+func sliceCompletePostCursorLines(data []byte, fromOffset int) [][]byte {
+	if fromOffset < 0 || fromOffset >= len(data) {
+		return nil
+	}
+	start := fromOffset
+	if start > 0 && data[start-1] != '\n' {
+		nl := bytes.IndexByte(data[start:], '\n')
+		if nl < 0 {
+			return nil
+		}
+		start += nl + 1
+		if start >= len(data) {
+			return nil
+		}
+	}
+	suffix := data[start:]
+	lastNL := bytes.LastIndexByte(suffix, '\n')
+	if lastNL < 0 {
+		return nil
+	}
+	return bytes.Split(suffix[:lastNL], []byte("\n"))
+}
+
 // CheckClaudeToolResultAfter inspects jsonlData strictly from fromOffset
-// onward for a complete, non-sidechain type="user" JSONL line containing a
-// content block with exact type=="tool_result" and verbatim tool_use_id ==
-// toolUseID (no TrimSpace, no truncation).
+// onward for a complete, newline-terminated, non-sidechain type="user" JSONL
+// line containing a content block with exact type=="tool_result" and verbatim
+// tool_use_id == toolUseID (no TrimSpace, no truncation).
 //
 // If a matching tool_result already existed strictly before fromOffset, this
-// function returns Resolved=false so pre-submit results never confirm a later
-// submit. Incomplete trailing lines are ignored. Turn aborts/interrupts after
-// fromOffset without a matching tool_result return Aborted=true, Resolved=false.
+// function returns Resolved=false. Lines spanning fromOffset or lacking a
+// trailing '\n' are ignored. Scanning processes records strictly in log order:
+// if a turn abort/interruption record appears before a matching tool_result,
+// scanning stops immediately and returns Aborted=true, Resolved=false.
 func CheckClaudeToolResultAfter(jsonlData []byte, toolUseID string, fromOffset int) LogCallOutcome {
 	if toolUseID == "" || len(jsonlData) == 0 || fromOffset < 0 || fromOffset > len(jsonlData) {
 		return LogCallOutcome{}
@@ -89,13 +102,13 @@ func CheckClaudeToolResultAfter(jsonlData []byte, toolUseID string, fromOffset i
 			return LogCallOutcome{}
 		}
 	}
-	if fromOffset == len(jsonlData) {
+	lines := sliceCompletePostCursorLines(jsonlData, fromOffset)
+	if len(lines) == 0 {
 		return LogCallOutcome{}
 	}
 
-	// Pass 2: scan complete JSONL lines strictly after fromOffset.
-	aborted := false
-	for _, rawLine := range bytes.Split(jsonlData[fromOffset:], []byte("\n")) {
+	// Pass 2: scan complete post-cursor JSONL lines strictly in log order.
+	for _, rawLine := range lines {
 		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 || line[0] != '{' {
 			continue
@@ -108,8 +121,7 @@ func CheckClaudeToolResultAfter(jsonlData []byte, toolUseID string, fromOffset i
 			continue
 		}
 		if r.Type == "system" && r.Subtype == "turn_duration" {
-			aborted = true
-			continue
+			return LogCallOutcome{Aborted: true}
 		}
 		if r.Message == nil || len(r.Message.Content) == 0 {
 			continue
@@ -117,7 +129,7 @@ func CheckClaudeToolResultAfter(jsonlData []byte, toolUseID string, fromOffset i
 		switch r.Type {
 		case "user":
 			if isClaudeInterruptText(r.Message.Content) {
-				aborted = true
+				return LogCallOutcome{Aborted: true}
 			}
 			var blocks []claudeBlock
 			if json.Unmarshal(r.Message.Content, &blocks) != nil {
@@ -136,11 +148,11 @@ func CheckClaudeToolResultAfter(jsonlData []byte, toolUseID string, fromOffset i
 			}
 		case "assistant":
 			if r.Message.StopReason == "end_turn" || r.Message.StopReason == "stop_sequence" {
-				aborted = true
+				return LogCallOutcome{Aborted: true}
 			}
 		}
 	}
-	return LogCallOutcome{Aborted: aborted}
+	return LogCallOutcome{}
 }
 
 func claudeHasExactToolResultInSlice(data []byte, toolUseID string) bool {
@@ -173,26 +185,46 @@ func classifyClaudeToolResultVerdict(isError bool, text string, toolUseResult js
 	if isError && isClaudeRejectedResult(text) {
 		return ReceiptVerdictDenied
 	}
-	if !isError && len(parseAskAnswerKeys(toolUseResult)) > 0 {
+	if !isError && (len(parseAskAnswerKeys(toolUseResult)) > 0 || strings.HasPrefix(strings.TrimSpace(text), "User has answered your questions:")) {
 		return ReceiptVerdictAnswered
 	}
 	return ReceiptVerdictAllowed
 }
 
-// CheckCodexCallOutcomeAfter inspects a Codex rollout JSONL log for a terminal
-// execution output belonging verbatim to wantCallID (no TrimSpace, no 128-byte
-// truncation) that appeared strictly at or after fromOffset.
+// isCodexCanceledResult reports whether a non-executed Codex tool output
+// represents user cancellation/interruption (e.g. "aborted by user after 6.7s")
+// rather than an approval decision. Canceled calls must dismiss the card
+// without writing a receipt or confirmation audit.
+func isCodexCanceledResult(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "aborted by user") ||
+		strings.HasPrefix(low, "canceled by user") ||
+		strings.HasPrefix(low, "cancelled by user") ||
+		strings.HasPrefix(low, "interrupted by user") ||
+		strings.HasPrefix(low, "execution aborted")
+}
+
+// CheckCodexCallOutcomeAfter inspects a Codex rollout JSONL log for a complete,
+// newline-terminated terminal execution output belonging verbatim to wantCallID
+// (no TrimSpace, no 128-byte truncation) that appeared strictly after
+// fromOffset.
 //
-// Pass 1 scans [0:fromOffset] only to seed call names and code-mode
-// `cellID -> execCallID` / `waitCallID -> cellID` links (and fails closed if
-// wantCallID already had a terminal output before fromOffset).
+// Pass 1 scans [0:fromOffset] only to seed call names and code-mode active
+// cell links (`activeCell[execID] = cid`, `cellToCall[cid] = execID`,
+// `waitToCell[waitID] = cid`) and fails closed if wantCallID already had a
+// terminal output before fromOffset.
 //
-// Pass 2 scans [fromOffset:] for complete JSONL lines:
+// Pass 2 scans complete post-cursor JSONL lines strictly in log order:
 //   - Intermediate "Script running with cell ID <cellID>" outputs are NEVER
-//     terminal; they register/update cellToCall and wait for a subsequent
-//     terminal `wait` function_call_output (or direct terminal output).
-//   - `turn_aborted`, `task_complete`, and `thread_rolled_back` NEVER confirm
-//     a receipt; they set Aborted=true.
+//     terminal; they replace activeCell[execID] (retiring any older cell ID)
+//     so only the latest active cell can resolve wantCallID.
+//   - `turn_aborted`, `task_complete`, and `thread_rolled_back` stop scanning
+//     immediately and return Aborted=true, Resolved=false.
+//   - User cancellation outputs (e.g. "aborted by user after 6.7s", direct or
+//     via active wait chain) return Aborted=true, Resolved=false.
 //   - `item_completed` and `request_user_input_async` acknowledgements NEVER
 //     confirm a receipt.
 func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset int) LogCallOutcome {
@@ -201,10 +233,32 @@ func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset 
 	}
 
 	callName := make(map[string]string)
-	cellToCall := make(map[string]string)
-	waitToCell := make(map[string]string)
+	activeCell := make(map[string]string) // execCallID -> latest active cellID
+	cellToCall := make(map[string]string) // latest active cellID -> execCallID
+	waitToCell := make(map[string]string) // waitCallID -> cellID
 
-	// Pass 1: seed metadata and code-mode cell chain from pre-cursor lines.
+	setActiveCell := func(execID, newCellID string) {
+		if execID == "" || newCellID == "" {
+			return
+		}
+		if prev := activeCell[execID]; prev != "" && prev != newCellID {
+			if cellToCall[prev] == execID {
+				delete(cellToCall, prev)
+			}
+		}
+		activeCell[execID] = newCellID
+		cellToCall[newCellID] = execID
+	}
+	clearActiveCell := func(execID string) {
+		if prev := activeCell[execID]; prev != "" {
+			if cellToCall[prev] == execID {
+				delete(cellToCall, prev)
+			}
+			delete(activeCell, execID)
+		}
+	}
+
+	// Pass 1: seed metadata and active code-mode cell chain from pre-cursor lines.
 	if fromOffset > 0 {
 		for _, rawLine := range bytes.Split(jsonlData[:fromOffset], []byte("\n")) {
 			line := bytes.TrimSpace(rawLine)
@@ -236,11 +290,10 @@ func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset 
 				}
 				raw := rawOutput(p.Output)
 				if cid, running := codexExecRunningCellID(raw); running {
-					if cid != "" {
-						cellToCall[cid] = p.CallID
-					}
+					setActiveCell(p.CallID, cid)
 					continue
 				}
+				clearActiveCell(p.CallID)
 				if p.CallID == wantCallID {
 					// Already terminally resolved before the submit cursor.
 					return LogCallOutcome{}
@@ -254,21 +307,24 @@ func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset 
 					if callName[wantCallID] == "request_user_input_async" {
 						continue
 					}
-					if _, running := codexExecRunningCellID(raw); running {
+					if cid, running := codexExecRunningCellID(raw); running {
+						setActiveCell(p.CallID, cid)
 						continue
 					}
+					clearActiveCell(p.CallID)
 					// Already terminally resolved before the submit cursor.
 					return LogCallOutcome{}
 				}
 				if cid := waitToCell[p.CallID]; cid != "" {
-					if execID := cellToCall[cid]; execID != "" {
+					if execID := cellToCall[cid]; execID != "" && activeCell[execID] == cid {
 						if nextCID, running := codexExecRunningCellID(raw); running {
-							if nextCID != "" {
-								cellToCall[nextCID] = execID
+							setActiveCell(execID, nextCID)
+						} else {
+							clearActiveCell(execID)
+							if execID == wantCallID {
+								// Already terminally resolved via wait before the submit cursor.
+								return LogCallOutcome{}
 							}
-						} else if execID == wantCallID {
-							// Already terminally resolved via wait before the submit cursor.
-							return LogCallOutcome{}
 						}
 					}
 				}
@@ -276,13 +332,13 @@ func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset 
 		}
 	}
 
-	if fromOffset == len(jsonlData) {
+	lines := sliceCompletePostCursorLines(jsonlData, fromOffset)
+	if len(lines) == 0 {
 		return LogCallOutcome{}
 	}
 
-	// Pass 2: inspect post-cursor complete JSONL lines for a terminal result.
-	aborted := false
-	for _, rawLine := range bytes.Split(jsonlData[fromOffset:], []byte("\n")) {
+	// Pass 2: inspect complete post-cursor JSONL lines strictly in log order.
+	for _, rawLine := range lines {
 		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 || line[0] != '{' {
 			continue
@@ -299,7 +355,7 @@ func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset 
 		case "event_msg":
 			switch p.Type {
 			case "turn_aborted", "task_complete", "thread_rolled_back":
-				aborted = true
+				return LogCallOutcome{Aborted: true}
 			}
 		case "response_item":
 			switch p.Type {
@@ -319,18 +375,12 @@ func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset 
 				}
 				raw := rawOutput(p.Output)
 				if cid, running := codexExecRunningCellID(raw); running {
-					if cid != "" {
-						cellToCall[cid] = p.CallID
-					}
+					setActiveCell(p.CallID, cid)
 					continue
 				}
+				clearActiveCell(p.CallID)
 				if p.CallID == wantCallID {
-					verdict, isErr := classifyCodexCallVerdict(callName[wantCallID], p.Output)
-					return LogCallOutcome{
-						Resolved: true,
-						Verdict:  verdict,
-						IsError:  isErr,
-					}
+					return classifyCodexTerminalOutcome(callName[wantCallID], p.Output)
 				}
 			case "function_call_output":
 				if p.CallID == "" {
@@ -342,49 +392,40 @@ func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset 
 						continue
 					}
 					if cid, running := codexExecRunningCellID(raw); running {
-						if cid != "" {
-							cellToCall[cid] = p.CallID
-						}
+						setActiveCell(p.CallID, cid)
 						continue
 					}
-					verdict, isErr := classifyCodexCallVerdict(callName[wantCallID], p.Output)
-					return LogCallOutcome{
-						Resolved: true,
-						Verdict:  verdict,
-						IsError:  isErr,
-					}
+					clearActiveCell(p.CallID)
+					return classifyCodexTerminalOutcome(callName[wantCallID], p.Output)
 				}
 				if cid := waitToCell[p.CallID]; cid != "" {
-					if execID := cellToCall[cid]; execID != "" {
+					if execID := cellToCall[cid]; execID != "" && activeCell[execID] == cid {
 						if nextCID, running := codexExecRunningCellID(raw); running {
-							if nextCID != "" {
-								cellToCall[nextCID] = execID
-							}
+							setActiveCell(execID, nextCID)
 							continue
 						}
+						clearActiveCell(execID)
 						if execID == wantCallID {
-							verdict, isErr := classifyCodexCallVerdict(callName[wantCallID], p.Output)
-							return LogCallOutcome{
-								Resolved: true,
-								Verdict:  verdict,
-								IsError:  isErr,
-							}
+							return classifyCodexTerminalOutcome(callName[wantCallID], p.Output)
 						}
 					}
 				}
 			}
 		}
 	}
-	return LogCallOutcome{Aborted: aborted}
+	return LogCallOutcome{}
 }
 
-func classifyCodexCallVerdict(toolName string, output json.RawMessage) (ReceiptVerdict, bool) {
+func classifyCodexTerminalOutcome(toolName string, output json.RawMessage) LogCallOutcome {
 	text, failed, _, ran := codexResultInfo(output)
+	if !ran && isCodexCanceledResult(text) {
+		return LogCallOutcome{Aborted: true}
+	}
 	if !ran && isCodexRejectedResult(text) {
-		return ReceiptVerdictDenied, true
+		return LogCallOutcome{Resolved: true, Verdict: ReceiptVerdictDenied, IsError: true}
 	}
 	if toolName == "request_user_input" {
-		return ReceiptVerdictAnswered, failed
+		return LogCallOutcome{Resolved: true, Verdict: ReceiptVerdictAnswered, IsError: failed}
 	}
-	return ReceiptVerdictAllowed, failed
+	return LogCallOutcome{Resolved: true, Verdict: ReceiptVerdictAllowed, IsError: failed}
 }

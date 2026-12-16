@@ -2778,20 +2778,34 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 
 // isClaudeRejectedResult reports whether a Claude Code error tool_result came
 // from the user declining/rejecting tool execution rather than a runtime error.
+// Output starting with "Exit code N" proves the command ran and is never
+// classified as user rejection, even if command output mentions rejection words.
 func isClaudeRejectedResult(text string) bool {
-	low := strings.ToLower(strings.TrimSpace(text))
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "<tool_use_error>") && strings.HasSuffix(s, "</tool_use_error>") {
+		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "<tool_use_error>"), "</tool_use_error>"))
+	}
+	low := strings.ToLower(s)
 	if low == "" {
 		return false
 	}
-	return strings.Contains(low, "the user doesn't want to proceed with this tool use") ||
-		strings.Contains(low, "user rejected tool use") ||
-		strings.Contains(low, "user declined") ||
-		strings.Contains(low, "rejected by user") ||
-		strings.Contains(low, "rejected by the user") ||
-		strings.Contains(low, "denied by user") ||
-		strings.Contains(low, "denied by the user") ||
-		(strings.Contains(low, "permission to use ") && strings.Contains(low, "has been denied"))
+	if claudeExitCodeLineRe.MatchString(low) {
+		return false
+	}
+	return strings.HasPrefix(low, "the user doesn't want to proceed with this tool use") ||
+		strings.HasPrefix(low, "user rejected tool use") ||
+		strings.HasPrefix(low, "user declined") ||
+		strings.HasPrefix(low, "rejected by user") ||
+		strings.HasPrefix(low, "rejected by the user") ||
+		strings.HasPrefix(low, "denied by user") ||
+		strings.HasPrefix(low, "denied by the user") ||
+		(strings.HasPrefix(low, "permission to use ") && strings.Contains(low, "has been denied"))
 }
+
+var claudeExitCodeLineRe = regexp.MustCompile(`^exit code \d+\b`)
 
 // lineCount is how many lines s has ("" none; a last newline ends a line).
 func lineCount(s string) int {

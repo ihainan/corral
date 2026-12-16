@@ -3387,7 +3387,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	reqID := strings.TrimSpace(b.RequestID)
+	reqID := s.normalizeInstanceID(b.RequestID)
 	if reqID == "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "request_id is required")
 		return
@@ -3722,13 +3722,22 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		actorUsername = u.Username
 	}
 	// Record receipt directly on PermissionDecide RPC success ONLY when
-	// resolved_by == "corral" and agent_session is known (non-empty): corrald
-	// has already delivered this decision atomically and rejected any concurrent
-	// rival with ErrAlreadyResolved.
+	// resolved_by == "corral", agent_session is non-empty, and an authoritative
+	// pane is known (either from the request or the signed launch token):
+	// corrald has already delivered this decision atomically and rejected any
+	// concurrent rival with ErrAlreadyResolved.
 	var savedReceipt store.ApprovalReceipt
 	var recErr error
 	rpcAgentSession := strings.TrimSpace(lookup.req.SessionID)
-	if rpcAgentSession != "" && (resolvedBy == "" || resolvedBy == "corral") {
+	rpcPane := pane
+	if rpcPane == "" && reqAgent != proto.PermissionAgentOpenCode {
+		if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
+			rpcPane = tp
+		} else if hp := strings.TrimSpace(target.Pane); hp != "" {
+			rpcPane = hp
+		}
+	}
+	if rpcAgentSession != "" && rpcPane != "" && (resolvedBy == "" || resolvedBy == "corral") {
 		isDeny := decideParams.Behavior == proto.PermissionBehaviorDeny ||
 			decideParams.Behavior == proto.PermissionBehaviorCancel ||
 			decideParams.Behavior == proto.PermissionBehaviorReject
@@ -3744,7 +3753,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			rpcVerdict = store.ReceiptVerdictDenied
 		}
 		savedReceipt, _, recErr = s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
-			Pane:           b.Pane,
+			Pane:           rpcPane,
 			AgentSession:   rpcAgentSession,
 			InstanceID:     lookup.req.ID,
 			ToolName:       lookup.req.ToolName,
@@ -3765,7 +3774,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	if choice != "" {
 		resp["choice"] = choice
 	}
-	if recErr == nil && savedReceipt.ID > 0 {
+	if recErr == nil && savedReceipt.ID > 0 && savedReceipt.EvidenceSource != store.ReceiptEvidenceLegacy {
 		resp["receipt"] = savedReceipt
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -3789,7 +3798,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	reqID := strings.TrimSpace(b.RequestID)
+	reqID := s.normalizeInstanceID(b.RequestID)
 	if reqID == "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "request_id is required")
 		return

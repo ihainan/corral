@@ -3625,16 +3625,17 @@ type paneReplies struct {
 }
 
 type paneReply struct {
-	turn       chan struct{} // holds a token while an answer is under way
-	users      int           // holding or waiting for the turn
-	digest     string
-	digests    map[string]struct{} // every digest accepted for the last answer (requested + resized live)
-	instanceID string
-	stateHash  string // the prompt (question, tab and interaction state) answered from: its FullHash (sem gate / codex dedup)
-	at         time.Time
+	turn         chan struct{} // holds a token while an answer is under way
+	users        int           // holding or waiting for the turn
+	digest       string
+	digests      map[string]struct{} // every digest accepted for the last answer (requested + resized live)
+	agentSession string              // agent session/thread ID that was answered
+	instanceID   string
+	stateHash    string // the prompt (question, tab and interaction state) answered from: its FullHash (sem gate / codex dedup)
+	at           time.Time
 }
 
-func (r *paneReply) record(reqDigest, liveDigest, instanceID, stateHash string, at time.Time) {
+func (r *paneReply) record(reqDigest, liveDigest, agentSession, instanceID, stateHash string, at time.Time) {
 	r.digest = reqDigest
 	r.digests = make(map[string]struct{}, 2)
 	if reqDigest != "" {
@@ -3643,6 +3644,7 @@ func (r *paneReply) record(reqDigest, liveDigest, instanceID, stateHash string, 
 	if liveDigest != "" {
 		r.digests[liveDigest] = struct{}{}
 	}
+	r.agentSession = strings.TrimSpace(agentSession)
 	r.instanceID = instanceID
 	r.stateHash = stateHash
 	r.at = at
@@ -3663,8 +3665,13 @@ func (r *paneReply) hasDigest(digest string) bool {
 // answer answered: any digest accepted for that answer, or the same prompt
 // instance showing the same question in the same interaction state. The same
 // instance in another state is the next step of one answer (Enter after a
-// cursor move, the next tab, the review's Submit).
-func (r *paneReply) repeats(digest, instanceID, promptHash string) bool {
+// cursor move, the next tab, the review's Submit). Distinct agent sessions on
+// the same pane never collide.
+func (r *paneReply) repeats(digest, agentSession, instanceID, promptHash string) bool {
+	agentSession = strings.TrimSpace(agentSession)
+	if agentSession != "" && r.agentSession != "" && agentSession != r.agentSession {
+		return false
+	}
 	if instanceID != "" && r.instanceID != "" && instanceID != r.instanceID {
 		return false // (two prompts that read the same: the next one is not a repeat)
 	}
@@ -4292,7 +4299,7 @@ func (s *Server) apiHerdrReply(w http.ResponseWriter, r *http.Request) {
 	if sess == nil {
 		return
 	}
-	s.replyToPaneWithInstance(w, r, sess, socket, pane, b.Digest, b.Keys, text, b.Choice, strings.TrimSpace(b.InstanceID), nil, nil)
+	s.replyToPaneWithInstance(w, r, sess, socket, pane, b.Digest, b.Keys, text, b.Choice, s.normalizeInstanceID(b.InstanceID), nil, nil)
 }
 
 // answerSettle is how long a pane's turn is held after an answer that may
@@ -4506,20 +4513,28 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	if !agyPane && !devinPane {
 		s.countdowns.remember(shownDigest, []byte(fullShown))
 	}
-	reqInstID := strings.TrimSpace(wantInstanceID)
+	reqInstID := s.normalizeInstanceID(wantInstanceID)
 	if reqInstID == "" && alertBind != nil {
 		if alertBind.releasedSubagentID != "" {
 			reqInstID = convo.FormatReleasedSubagentInstanceID(alertBind.releasedSubagentID)
 		} else {
-			reqInstID = strings.TrimSpace(alertBind.instanceID)
+			reqInstID = s.normalizeInstanceID(alertBind.instanceID)
 		}
 	}
 	liveCodexCallID := ""
+	liveCodexToolName := ""
+	liveCodexCmd := ""
 	codexStateHash := ""
 	codexLogPath := ""
+	codexAgentSID := ""
+	var liveCodexProc *convoProc
 	if agentKind == "codex" {
 		codexStateHash = codexDedupStateHash(fullShown, keys, text)
-		codexLogPath = s.codexLogPathForHerdrPane(ctx, sess, socket, pane)
+		liveCodexProc = s.codexFrontForHerdrPane(ctx, sess, socket, pane)
+		if liveCodexProc != nil {
+			codexLogPath = liveCodexProc.log
+			codexAgentSID = strings.TrimSpace(liveCodexProc.sid)
+		}
 		cxMatch := s.verifyCodexLiveCall(ctx, sess, pane, codexLogPath, reqInstID)
 		switch cxMatch.Status {
 		case convo.InstanceAnswered:
@@ -4542,6 +4557,10 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 			if convo.CodexPendingCallMatchesScreen(cxMatch, fullShown) {
 				liveCodexCallID = cxMatch.CallID
+				liveCodexToolName = cxMatch.Name
+				if !isQuestionToolName(cxMatch.Name) {
+					liveCodexCmd = cxMatch.Cmd
+				}
 				if liveCodexCallID != "" {
 					screen["instance_id"] = liveCodexCallID
 					if cxMatch.Cmd != "" {
@@ -4580,8 +4599,12 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	if dedupInstID == "" && liveCodexCallID != "" {
 		dedupInstID = liveCodexCallID
 	}
+	dedupAgentSID := codexAgentSID
+	if dedupAgentSID == "" {
+		dedupAgentSID = strings.TrimSpace(agentSession(hp))
+	}
 	if time.Since(lock.at) < answeredFor &&
-		(lock.repeats(digest, dedupInstID, codexStateHash) || lock.repeats(shownDigest, dedupInstID, codexStateHash)) {
+		(lock.repeats(digest, dedupAgentSID, dedupInstID, codexStateHash) || lock.repeats(shownDigest, dedupAgentSID, dedupInstID, codexStateHash)) {
 		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
 		return
 	}
@@ -4983,12 +5006,12 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 						return
 					}
 					usedTail := claudeInstanceTailBytes
-					chk := convo.VerifyClaudeToolUsePending(raw, alertBind.instanceID, convo.PromptKind(alertBind.promptKind), alertBind.promptTool)
+					chk := s.verifyClaudeToolUsePendingRaw(raw, alertBind.instanceID, convo.PromptKind(alertBind.promptKind), alertBind.promptTool)
 					if chk.Status == convo.InstanceNotFound && (initSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes) {
 						usedTail = s.expandedClaudeTailSize(sess, pane, logPath, initSize)
 						if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, usedTail); expOK {
 							raw = expRaw
-							chk = convo.VerifyClaudeToolUsePending(raw, alertBind.instanceID, convo.PromptKind(alertBind.promptKind), alertBind.promptTool)
+							chk = s.verifyClaudeToolUsePendingRaw(raw, alertBind.instanceID, convo.PromptKind(alertBind.promptKind), alertBind.promptTool)
 						}
 					}
 					if exp := logExpectedFromClaudeCheck(chk); exp != nil {
@@ -5144,9 +5167,13 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		}
 		return nil
 	}
+	receiptToolName := verifiedClaude.toolName
+	if receiptToolName == "" && agentKind == "codex" {
+		receiptToolName = liveCodexToolName
+	}
 	var preSubmitCursor logReceiptCursor
-	if s.approvalReceiptsOn() && text == "" && still == nil {
-		if _, ok := isApprovalChoiceReply(keys, text); ok {
+	if s.approvalReceiptsOn() && still == nil {
+		if _, _, ok := isApprovalReceiptEligibleReply(agentKind, receiptToolName, keys, text); ok {
 			preInstID := reqInstID
 			if preInstID == "" {
 				if verifiedClaude.instID != "" {
@@ -5569,7 +5596,14 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				answeredInstID = liveCodexCallID
 			}
 		}
-		lock.record(digest, shownDigest, answeredInstID, codexStateHash, time.Now())
+		recAgentSID := strings.TrimSpace(verifiedClaude.sid)
+		if recAgentSID == "" && agentKind == "codex" {
+			recAgentSID = codexAgentSID
+		}
+		if recAgentSID == "" {
+			recAgentSID = strings.TrimSpace(agentSession(hp))
+		}
+		lock.record(digest, shownDigest, recAgentSID, answeredInstID, codexStateHash, time.Now())
 		if agentKind == "codex" {
 			if answeredInstID != "" {
 				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), answeredInstID)
@@ -5620,8 +5654,24 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	resp := map[string]any{"ok": true}
-	if choiceKey, ok := isApprovalChoiceReply(keys, text); ok && still == nil && answeredInstID != "" {
-		choiceLabel := verifiedChoiceLabelFromScreen(agentKind, fullShown, choiceKey, menuWant)
+	if choiceKey, isFreeTextAnswer, ok := isApprovalReceiptEligibleReply(agentKind, receiptToolName, keys, text); ok && still == nil && answeredInstID != "" {
+		choiceLabel := ""
+		intendedVerdict := ""
+		receiptTool := receiptToolName
+		receiptCmd := ""
+		if isFreeTextAnswer {
+			intendedVerdict = store.ReceiptVerdictAnswered
+		} else {
+			choiceLabel = resolveWebChoiceLabelForReceipt(agentKind, fullShown, keys, choiceKey, menuWant, wantChoice)
+			intendedVerdict = inferIntendedReceiptVerdict(agentKind, receiptTool, choiceKey, choiceLabel)
+			if len(verifiedClaude.toolInput) > 0 && !isQuestionToolName(verifiedClaude.toolName) {
+				if kind, primary, _ := convo.ClaudeToolInputDisplay(verifiedClaude.toolName, verifiedClaude.toolInput); kind == "run" && primary != "" {
+					receiptCmd = primary
+				}
+			} else if agentKind == "codex" && liveCodexCmd != "" {
+				receiptCmd = liveCodexCmd
+			}
+		}
 		u := currentUser(r)
 		var actorID int64
 		actorUser := ""
@@ -5629,26 +5679,34 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			actorID = u.ID
 			actorUser = u.Username
 		}
-		receiptTool := verifiedClaude.toolName
-		receiptCmd := ""
-		if len(verifiedClaude.toolInput) > 0 {
-			if kind, primary, _ := convo.ClaudeToolInputDisplay(verifiedClaude.toolName, verifiedClaude.toolInput); kind == "run" && primary != "" {
-				receiptCmd = primary
-			}
-		}
-		agentSID := verifiedClaude.sid
-		if agentSID == "" {
-			agentSID = agentSession(hp)
-		}
-		receiptLogPath := verifiedClaude.logPath
-		if receiptLogPath == "" && agentKind == "codex" {
+		// Item 7: logPath and agentSession must come from the same live probe.
+		// Never mix a live Codex rollout path with a stale herdr pane session ID.
+		receiptAgentKind := agentKind
+		agentSID := ""
+		receiptLogPath := ""
+		var expectedPID, expectedStart int64
+		switch agentKind {
+		case "codex":
+			agentSID = codexAgentSID
 			receiptLogPath = codexLogPath
+			if liveCodexProc != nil {
+				expectedPID = liveCodexProc.pid
+				expectedStart = liveCodexProc.start
+			}
+		case "claude", "":
+			if verifiedClaude.verified {
+				receiptAgentKind = "claude"
+				agentSID = strings.TrimSpace(verifiedClaude.sid)
+				receiptLogPath = verifiedClaude.logPath
+				expectedPID = verifiedClaude.pid
+				expectedStart = verifiedClaude.start
+			}
 		}
 		s.startLogApprovalConfirm(logReceiptConfirmReq{
 			sess:            sess,
 			socket:          socket,
 			pane:            pane,
-			agentKind:       agentKind,
+			agentKind:       receiptAgentKind,
 			agentSession:    agentSID,
 			logPath:         receiptLogPath,
 			origInstID:      answeredInstID,
@@ -5656,8 +5714,10 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			command:         receiptCmd,
 			choiceKey:       choiceKey,
 			choiceLabel:     choiceLabel,
-			intendedVerdict: inferIntendedReceiptVerdict(agentKind, receiptTool, choiceKey, choiceLabel),
+			intendedVerdict: intendedVerdict,
 			cursor:          preSubmitCursor,
+			expectedPID:     expectedPID,
+			expectedStart:   expectedStart,
 			actorID:         actorID,
 			actorUsername:   actorUser,
 			isHerdr:         true,

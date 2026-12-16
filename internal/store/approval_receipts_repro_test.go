@@ -172,7 +172,7 @@ func TestMigration0059ApprovalReceiptsV2UpgradeAndIdempotency(t *testing.T) {
 	}
 
 	// Insert pre-0059 legacy rows: one with agent_session, one with empty agent_session,
-	// one with empty instance_id. All satisfy 0053's schema & unique index.
+	// and TWO duplicate rows with empty instance_id (valid under 0053 partial unique index).
 	legacyTime := now.Add(-1 * time.Hour).UnixMilli()
 	oldLegacyTime := now.Add(-15 * 24 * time.Hour).UnixMilli()
 	for _, q := range []struct {
@@ -182,6 +182,7 @@ func TestMigration0059ApprovalReceiptsV2UpgradeAndIdempotency(t *testing.T) {
 		{"sess-upgrade", "w1:p1", "agent-sid-1", "toolu_legacy_1", "Yes", legacyTime},
 		{"sess-upgrade", "w1:p1", "", "toolu_legacy_untagged", "Yes", legacyTime + 1},
 		{"sess-upgrade", "w1:p1", "agent-sid-1", "", "Yes", oldLegacyTime},
+		{"sess-upgrade", "w1:p1", "agent-sid-1", "", "Yes", legacyTime + 2},
 	} {
 		if _, err := rawDB.ExecContext(ctx,
 			`INSERT INTO approval_receipts (
@@ -218,8 +219,8 @@ func TestMigration0059ApprovalReceiptsV2UpgradeAndIdempotency(t *testing.T) {
 	if err := st2.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approval_receipts WHERE evidence_source = 'legacy'`).Scan(&legacyCount); err != nil {
 		t.Fatalf("count legacy rows: %v", err)
 	}
-	if legacyCount != 3 {
-		t.Fatalf("expected 3 legacy rows after 0059 upgrade, got %d", legacyCount)
+	if legacyCount != 4 {
+		t.Fatalf("expected 4 legacy rows after 0059 upgrade, got %d", legacyCount)
 	}
 
 	// 5. ListApprovalReceipts must hide all legacy rows.

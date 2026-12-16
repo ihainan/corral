@@ -16,7 +16,6 @@ import (
 
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/config"
-	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -86,6 +85,60 @@ func TestPhase2BothSwitchesDefaultOffMatchesMain(t *testing.T) {
 	mustStatus(t, res, http.StatusOK, "GET approval-receipts while default off")
 	if arr, ok := res.json()["receipts"].([]any); !ok || len(arr) != 0 {
 		t.Fatalf("GET /approval-receipts while disabled = %v, want []", res.json())
+	}
+
+	// Real /screen + /reply path with BOTH switches OFF:
+	//   - performs ZERO snapshot/log-poll remote commands;
+	//   - preserves b2267e81 call_id whitespace trimming (" toolu_off_1 " -> "toolu_off_1");
+	//   - writes ZERO receipts even if a matching tool_result is already appended.
+	pwdScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Bash command",
+		"",
+		"  pwd",
+		"",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	logPending := `{"type":"assistant","cwd":"/home/dev/sample-project","message":{"content":[{"type":"tool_use","id":" toolu_off_1 ","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	logAnswered := logPending + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_off_1","content":"/home/dev/sample-project"}]}}` + "\n"
+	fOff := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), pwdScreen, logPending)
+	if fOff.env.srv.approvalReceiptsEnabled || fOff.env.srv.screenMatchV2Enabled {
+		t.Fatal("fixture switches must default to false")
+	}
+	var logReadsAfterScreen atomic.Int32
+	dig, instID, _ := fOff.readScreen(t)
+	if instID != "toolu_off_1" {
+		t.Fatalf("default-off screen instance_id = %q, want trimmed b2267e81 \"toolu_off_1\"", instID)
+	}
+	fOff.mu.Lock()
+	fOff.logFn = func() string {
+		logReadsAfterScreen.Add(1)
+		if fOff.paneSendCalls.Load() > 0 {
+			return logAnswered
+		}
+		return logPending
+	}
+	fOff.mu.Unlock()
+
+	p := fOff.basePayload()
+	p["digest"] = dig
+	p["instance_id"] = " toolu_off_1 " // trimmed to "toolu_off_1" when both switches are off
+	p["keys"] = []string{"1"}
+	p["choice"] = "Yes"
+	st, resp := fOff.call("reply", p)
+	if st != http.StatusOK {
+		t.Fatalf("default-off semantic reply = (%d, %+v), want 200 OK", st, resp)
+	}
+	fOff.env.srv.receiptVerifyWg.Wait()
+	if got := logReadsAfterScreen.Load(); got != 0 {
+		t.Fatalf("default-off semantic reply must perform 0 extra remote log reads (cursor/poll), got %d", got)
+	}
+	gotReceipts, err := fOff.env.srv.store.ListApprovalReceipts(ctx, fOff.env.sess.ID, "%0", fOff.sid, 30)
+	if err != nil || len(gotReceipts) != 0 {
+		t.Fatalf("default-off reply must write 0 receipts, got (%+v, %v)", gotReceipts, err)
 	}
 }
 
@@ -286,19 +339,18 @@ func TestPhase2TerminalRaceVerdictFromLogNoWebActor(t *testing.T) {
 	}
 }
 
-// TestPhase2TurnAbortAndProcessExitWriteNoReceipt verifies that a post-submit
-// turn abort stops polling early without writing any receipt, and a finished
-// session also exits cleanly without writing a receipt.
+// TestPhase2TurnAbortAndProcessExitWriteNoReceipt exercises the real
+// checkLogCallOutcome cursor path (not a fake Aborted hook) for:
+//  1. a post-submit Codex turn_aborted event stopping polling on the first tick
+//     with 0 receipts written;
+//  2. a real session close racing during log read before a terminal result
+//     returns, writing 0 receipts.
 func TestPhase2TurnAbortAndProcessExitWriteNoReceipt(t *testing.T) {
 	receiptConfirmMu.Lock()
 	origDelays := receiptConfirmDelays
 	origHook := receiptLogConfirmHook
 	receiptConfirmDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
-	var calls atomic.Int32
-	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) convo.LogCallOutcome {
-		calls.Add(1)
-		return convo.LogCallOutcome{Aborted: true}
-	}
+	receiptLogConfirmHook = nil
 	receiptConfirmMu.Unlock()
 	t.Cleanup(func() {
 		receiptConfirmMu.Lock()
@@ -325,19 +377,75 @@ func TestPhase2TurnAbortAndProcessExitWriteNoReceipt(t *testing.T) {
 		t.Fatalf("terms.Get: %v", err)
 	}
 
+	var logMu sync.Mutex
+	var codexLog []byte
+	var readCalls atomic.Int32
+	var closeOnRead atomic.Bool
+	codexInstanceLogMu.Lock()
+	origCodexHook := codexInstanceLogHook
+	codexInstanceLogHook = func(context.Context, *term.Session, string, string) ([]byte, bool) {
+		readCalls.Add(1)
+		if closeOnRead.Load() {
+			sess.Close("exit")
+		}
+		logMu.Lock()
+		defer logMu.Unlock()
+		return append([]byte(nil), codexLog...), true
+	}
+	codexInstanceLogMu.Unlock()
+	t.Cleanup(func() {
+		codexInstanceLogMu.Lock()
+		codexInstanceLogHook = origCodexHook
+		codexInstanceLogMu.Unlock()
+	})
+
+	// 1. Real turn_aborted parsed through checkLogCallOutcome stops after 1 poll.
+	pending := `{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_abort_1","arguments":"{\"cmd\":\"pwd\"}"}}` + "\n"
+	logMu.Lock()
+	codexLog = []byte(pending)
+	logMu.Unlock()
+	curAbort := h.srv.captureLogReceiptCursor(context.Background(), sess, "", "w1:p1", "codex", "/home/dev/sample-project/r-abort.jsonl", false)
+	readCalls.Store(0)
+
+	logMu.Lock()
+	codexLog = []byte(pending + `{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}` + "\n")
+	logMu.Unlock()
 	h.srv.startLogApprovalConfirm(logReceiptConfirmReq{
 		sess: sess, pane: "w1:p1", agentKind: "codex", agentSession: "codex-abort-1",
-		origInstID: "call_abort_1", choiceKey: "1", choiceLabel: "Yes",
+		origInstID: "call_abort_1", choiceKey: "1", choiceLabel: "Yes", cursor: curAbort,
 		actorID: uid, actorUsername: "admin",
 	})
 	h.srv.receiptVerifyWg.Wait()
 
-	if calls.Load() != 1 {
-		t.Fatalf("turn abort must stop polling immediately on first tick, got %d polls", calls.Load())
+	if readCalls.Load() != 1 {
+		t.Fatalf("real turn_aborted must stop polling immediately on first tick, got %d log reads", readCalls.Load())
 	}
 	list, err := h.store.ListApprovalReceipts(context.Background(), sess.ID, "w1:p1", "codex-abort-1", 30)
 	if err != nil || len(list) != 0 {
 		t.Fatalf("turn abort must write 0 receipts, got (%+v, %v)", list, err)
+	}
+
+	// 2. Session exits while log read is in flight (even though log returns a terminal result) -> 0 receipts!
+	pending2 := `{"timestamp":"2026-01-01T00:00:03Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_exit_1","arguments":"{\"cmd\":\"pwd\"}"}}` + "\n"
+	logMu.Lock()
+	codexLog = []byte(pending2)
+	logMu.Unlock()
+	curExit := h.srv.captureLogReceiptCursor(context.Background(), sess, "", "w1:p1", "codex", "/home/dev/sample-project/r-exit.jsonl", false)
+	logMu.Lock()
+	codexLog = []byte(pending2 + `{"timestamp":"2026-01-01T00:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_exit_1","output":"ok"}}` + "\n")
+	logMu.Unlock()
+	closeOnRead.Store(true)
+
+	h.srv.startLogApprovalConfirm(logReceiptConfirmReq{
+		sess: sess, pane: "w1:p1", agentKind: "codex", agentSession: "codex-exit-1",
+		origInstID: "call_exit_1", choiceKey: "1", choiceLabel: "Yes", cursor: curExit,
+		actorID: uid, actorUsername: "admin",
+	})
+	h.srv.receiptVerifyWg.Wait()
+
+	listExit, err := h.store.ListApprovalReceipts(context.Background(), sess.ID, "w1:p1", "codex-exit-1", 30)
+	if err != nil || len(listExit) != 0 {
+		t.Fatalf("session exit during log read must write 0 receipts, got (%+v, %v)", listExit, err)
 	}
 }
 

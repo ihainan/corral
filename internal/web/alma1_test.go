@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -688,7 +689,7 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	wait := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: wait, user: aliceID, session: aliceSess.ID, pane: "w1:p1",
-		instanceID: "toolu_99", taskEn: "Fix auth", taskZh: "修复认证",
+		agentSession: "claude-sid-99", instanceID: "toolu_99", taskEn: "Fix auth", taskZh: "修复认证",
 	}, func() bool { return true })
 
 	// 1. Server-side log-result verification CONFIRMS toolu_99 when exact
@@ -806,7 +807,7 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	waitB := h.srv.waitAlerts.begin(tag)
 	h.srv.waitAlerts.send(&waitAlert{
 		tag: tag, wait: waitB, user: aliceID, session: aliceSess.ID, pane: "w1:p1",
-		instanceID: "toolu_B", taskEn: "Fix auth", taskZh: "修复认证",
+		agentSession: "claude-sid-99", instanceID: "toolu_B", taskEn: "Fix auth", taskZh: "修复认证",
 	}, func() bool { return true })
 	receiptConfirmMu.Lock()
 	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) convo.LogCallOutcome {
@@ -899,25 +900,175 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	}
 }
 
-// Review #7: Verify structured AskUserQuestion / CodexToolQuestion / PermissionKindForm
-// classification treats question/form requests as question-like so free-text answers
-// never enter receipts or audit logs.
+// Review #7 / P3 #6: Exercise the real apiConversationPermission handler for
+// AskUserQuestion, CodexToolQuestion, CodexToolElicitation, and
+// PermissionKindForm to prove free-text answers never enter receipts or audits.
 func TestAlma1StructuredQuestionDoesNotLeakFreeText(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		req  proto.PermissionRequestInfo
+	ctx := context.Background()
+	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+		if req.Method == proto.MethodPermissionDecide {
+			var dp proto.PermissionDecideParams
+			_ = json.Unmarshal(req.Params, &dp)
+			resBytes, _ := json.Marshal(proto.PermissionDecideResult{
+				OK:         true,
+				ID:         dp.ID,
+				ResolvedBy: proto.PermissionReasonCorral,
+			})
+			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+		}
+	})
+	env.srv.approvalReceiptsEnabled = true
+	env.srv.verifyOCSessionLiveFn = func(context.Context, *term.Session, string, string) error { return nil }
+	env.sess.Persistence = store.PersistHerdr
+	env.srv.cfg = &config.Config{}
+	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
+	env.srv.permHooks = permHookStore{signer: testPermVault(t, 0x73)}
+	env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
+	herdrDir := t.TempDir()
+	herdrSock := filepath.Join(herdrDir, "herdr.sock")
+	env.sess.SetHerdrIdentity(herdrSock, herdrDir)
+	env.srv.herdrSocks.set(env.sess.ID, herdrSock)
+
+	permTarget := permLaunchTarget{
+		OwnerID:        env.userID,
+		HostID:         env.hostID,
+		HerdrSocket:    herdrSock,
+		HerdrWorkspace: "w1",
+		Pane:           "w1:p1",
+		WebSessionID:   env.sess.ID,
+	}
+	launchTok, err := env.srv.permHooks.mintLaunchToken(permTarget)
+	if err != nil {
+		t.Fatalf("mintLaunchToken: %v", err)
+	}
+
+	const secretText = "secret-free-text-answer-do-not-store"
+	const agentSID = "44444444-4444-4444-8444-444444444444"
+	const ocSID = "ses_sampleform01"
+	cases := []struct {
+		name      string
+		agent     string
+		sid       string
+		ocService bool
+		req       proto.PermissionRequestInfo
+		body      map[string]any
 	}{
-		{"claude_ask", proto.PermissionRequestInfo{ToolName: "AskUserQuestion"}},
-		{"codex_question", proto.PermissionRequestInfo{ToolName: proto.CodexToolQuestion}},
-		{"codex_elicitation", proto.PermissionRequestInfo{ToolName: proto.CodexToolElicitation}},
-		{"opencode_form", proto.PermissionRequestInfo{Kind: proto.PermissionKindForm}},
-	} {
-		isQuestionLike := tc.req.ToolName == "AskUserQuestion" ||
-			tc.req.ToolName == proto.CodexToolQuestion ||
-			tc.req.ToolName == proto.CodexToolElicitation ||
-			tc.req.Kind == proto.PermissionKindForm
-		if !isQuestionLike {
-			t.Fatalf("%s must be classified as question-like", tc.name)
+		{
+			name:  "claude_ask",
+			agent: proto.PermissionAgentClaude,
+			sid:   agentSID,
+			req: proto.PermissionRequestInfo{
+				ID: "req_ask_1", LaunchToken: launchTok, SessionID: agentSID,
+				ToolName:    "AskUserQuestion",
+				ToolInput:   json.RawMessage(`{"questions":[{"question":"Which env?","header":"Env","options":[{"label":"Staging"},{"label":"Prod"}]}]}`),
+				CreatedAtMs: time.Now().UnixMilli(),
+			},
+			body: map[string]any{
+				"request_id": "req_ask_1", "pane": "w1:p1", "behavior": "allow",
+				"answers": []map[string]any{{"question": "Which env?", "text": secretText}},
+			},
+		},
+		{
+			name:  "codex_question",
+			agent: proto.PermissionAgentCodex,
+			sid:   agentSID,
+			req: proto.PermissionRequestInfo{
+				ID: "req_cx_q_1", LaunchToken: launchTok, SessionID: agentSID,
+				AgentKind:   proto.PermissionAgentCodex, ToolName: proto.CodexToolQuestion,
+				ToolInput:   json.RawMessage(`{"questions":[{"id":"q1","question":"Pick color?","is_other":true,"options":[{"label":"Red"}]}]}`),
+				CreatedAtMs: time.Now().UnixMilli(),
+			},
+			body: map[string]any{
+				"request_id": "req_cx_q_1", "pane": "w1:p1", "behavior": "allow",
+				"answers": []map[string]any{{"question_id": "q1", "question": "Pick color?", "text": secretText}},
+			},
+		},
+		{
+			name:  "codex_elicitation",
+			agent: proto.PermissionAgentCodex,
+			sid:   agentSID,
+			req: proto.PermissionRequestInfo{
+				ID: "req_cx_el_1", LaunchToken: launchTok, SessionID: agentSID,
+				AgentKind:   proto.PermissionAgentCodex, ToolName: proto.CodexToolElicitation,
+				ToolInput:   json.RawMessage(`{"simple":true,"fields":[{"name":"token","type":"string","required":true}]}`),
+				CreatedAtMs: time.Now().UnixMilli(),
+			},
+			body: map[string]any{
+				"request_id": "req_cx_el_1", "pane": "w1:p1", "behavior": "allow",
+				"form_values": map[string]any{"token": secretText},
+			},
+		},
+		{
+			name:      "opencode_form",
+			agent:     proto.PermissionAgentOpenCode,
+			sid:       ocSID,
+			ocService: true,
+			req: proto.PermissionRequestInfo{
+				ID: "req_oc_form_1", LaunchToken: launchTok, SessionID: ocSID,
+				AgentKind:   proto.PermissionAgentOpenCode, Kind: proto.PermissionKindForm,
+				ToolName:    "question",
+				ToolInput:   json.RawMessage(`{"fields":[{"key":"note","type":"string","required":true}]}`),
+				CreatedAtMs: time.Now().UnixMilli(),
+			},
+			body: map[string]any{
+				"request_id": "req_oc_form_1", "pane": "w1:p1", "behavior": "answer",
+				"answer": map[string]any{"note": secretText},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		env.srv.convos.mu.Lock()
+		if env.srv.convos.m == nil {
+			env.srv.convos.m = map[string]*convoState{}
+		}
+		env.srv.convos.m[convoStateKey(env.sess, "w1:p1")] = &convoState{agent: tc.agent, sid: tc.sid, ocService: tc.ocService}
+		env.srv.convos.mu.Unlock()
+		env.srv.permHooks.upsertRequest(env.userID, env.hostID, tc.req, permTarget)
+		rawBody, _ := json.Marshal(tc.body)
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+env.sess.ID+"/conversation/permission", bytes.NewReader(rawBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.SetPathValue("id", env.sess.ID)
+		req = req.WithContext(context.WithValue(req.Context(), userKey, &store.User{ID: env.userID, Username: "alice", Role: "user"}))
+		rec := httptest.NewRecorder()
+		env.srv.apiConversationPermission(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, body = %s", tc.name, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), secretText) {
+			t.Fatalf("%s: response leaked free-text secret: %s", tc.name, rec.Body.String())
+		}
+	}
+
+	var allReceipts []store.ApprovalReceipt
+	for _, sID := range []string{agentSID, ocSID} {
+		list, err := env.srv.store.ListApprovalReceipts(ctx, env.sess.ID, "w1:p1", sID, 30)
+		if err != nil {
+			t.Fatalf("ListApprovalReceipts(%s): %v", sID, err)
+		}
+		allReceipts = append(allReceipts, list...)
+	}
+	if len(allReceipts) != len(cases) {
+		t.Fatalf("expected %d receipts, got %d (%+v)", len(cases), len(allReceipts), allReceipts)
+	}
+	for _, r := range allReceipts {
+		if r.Verdict != store.ReceiptVerdictAnswered || r.ChoiceLabel != "Answered" || r.Command != "" {
+			t.Fatalf("question receipt %q has unexpected fields: %+v", r.InstanceID, r)
+		}
+		blob, _ := json.Marshal(r)
+		if strings.Contains(string(blob), secretText) {
+			t.Fatalf("receipt %q leaked free-text secret: %s", r.InstanceID, string(blob))
+		}
+	}
+	audits, err := env.srv.store.ListAudit(ctx, store.AuditQuery{Limit: 100})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	for _, a := range audits {
+		blob, _ := json.Marshal(a)
+		if strings.Contains(string(blob), secretText) {
+			t.Fatalf("audit entry leaked free-text secret: %s", string(blob))
 		}
 	}
 }
@@ -1130,7 +1281,7 @@ func TestAlma1LogOnlyApprovalReceiptAndStrictEndIfMatch(t *testing.T) {
 	req := logReceiptConfirmReq{
 		sess: sess, pane: "w1:p1", agentKind: "codex", agentSession: "codex-sid-1",
 		origInstID: "call_target_1",
-		cursor:     logReceiptCursor{captured: true, baselineTail: pendingLine},
+		cursor:     logReceiptCursor{captured: true, atLineStart: true, prefixSeed: pendingLine, mockMode: true},
 	}
 	// Pending call with no output yet -> false.
 	logPayload = append([]byte(nil), pendingLine...)
@@ -1329,15 +1480,19 @@ func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
 		t.Fatalf("startLogApprovalConfirm invoked log hook %d times while disabled, want 0", got)
 	}
 
-	// 2. recordApprovalReceipt is a no-op when disabled (no DB row, no audit, no WS).
+	// 2. recordApprovalReceipt is a no-op when disabled (valid v2 fields still
+	//    blocked strictly by the switch, no DB row, no audit, no WS).
 	rec, inserted, err := h.srv.recordApprovalReceipt(ctx, aliceID, "admin", nil, aliceSess, store.ApprovalReceipt{
 		Pane: "w1:p1", AgentSession: "claude-off-1", InstanceID: "toolu_off_2",
-		ToolName: "Bash", Command: "npm test", ChoiceKey: "allow", ChoiceLabel: "Allow",
+		ToolName: "Bash", Command: "npm test", ChoiceKey: "allow", ChoiceLabel: "Allowed",
+		EvidenceSource: store.ReceiptEvidenceLogResult,
+		Verdict:        store.ReceiptVerdictAllowed,
+		ActorSource:    store.ReceiptActorWebKey,
 	}, "approval.confirmed")
 	if err != nil || inserted || rec.ID != 0 {
 		t.Fatalf("recordApprovalReceipt while disabled = (%+v, %v, %v), want (zero, false, nil)", rec, inserted, err)
 	}
-	if dbList, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "", 30); err != nil || len(dbList) != 0 {
+	if dbList, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "claude-off-1", 30); err != nil || len(dbList) != 0 {
 		t.Fatalf("approval_receipts table should be empty while disabled, got (%+v, %v)", dbList, err)
 	}
 	audits, err := h.store.ListAudit(ctx, store.AuditQuery{Limit: 50})

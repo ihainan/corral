@@ -953,7 +953,7 @@ func (s *Server) verifyClaudePromptLogInstance(ctx context.Context, sess *term.S
 		}
 	}
 
-	m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem)
+	m, mismatch := s.verifyClaudePromptAgainstLogRaw(raw, liveSem)
 	usedTail := claudeInstanceTailBytes
 
 	// Recovery 1: If 512 KiB tail truncated the pending tool_use line, expand
@@ -962,7 +962,7 @@ func (s *Server) verifyClaudePromptLogInstance(ctx context.Context, sess *term.S
 		usedTail = s.expandedClaudeTailSize(sess, pane, logPath, logSize)
 		if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, usedTail); expOK {
 			raw = expRaw
-			m, mismatch = convo.VerifyClaudePromptAgainstLog(raw, liveSem)
+			m, mismatch = s.verifyClaudePromptAgainstLogRaw(raw, liveSem)
 		}
 	}
 
@@ -988,7 +988,7 @@ func (s *Server) verifyClaudePromptLogInstance(ctx context.Context, sess *term.S
 		}
 		if retryRaw, retryOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, usedTail); retryOK {
 			raw = retryRaw
-			m, mismatch = convo.VerifyClaudePromptAgainstLog(raw, liveSem)
+			m, mismatch = s.verifyClaudePromptAgainstLogRaw(raw, liveSem)
 		}
 	}
 
@@ -1312,13 +1312,13 @@ func (s *Server) reverifyClaudeBeforeFinalSubmit(ctx context.Context, sess *term
 		return errClaudeFinalVerifyFailed
 	}
 	if v.instID != "" {
-		chk := convo.VerifyClaudeToolUsePending(raw, v.instID, liveSem.Kind, liveSem.ToolName)
+		chk := s.verifyClaudeToolUsePendingRaw(raw, v.instID, liveSem.Kind, liveSem.ToolName)
 		if chk.Status == convo.InstanceNotFound && tailBytes < claudeInstanceExpandedTailBytes && activeLogPath != "" &&
 			(probeLogSize > int64(tailBytes) || len(raw) >= tailBytes) {
 			expTail := s.expandedClaudeTailSize(sess, pane, activeLogPath, probeLogSize)
 			if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, activeLogPath, expTail); expOK {
 				raw = expRaw
-				chk = convo.VerifyClaudeToolUsePending(raw, v.instID, liveSem.Kind, liveSem.ToolName)
+				chk = s.verifyClaudeToolUsePendingRaw(raw, v.instID, liveSem.Kind, liveSem.ToolName)
 			}
 		}
 		if !chk.OK() || !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, liveSem) {
@@ -1327,7 +1327,7 @@ func (s *Server) reverifyClaudeBeforeFinalSubmit(ctx context.Context, sess *term
 		return nil
 	}
 	if v.ambiguous {
-		m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, liveSem)
+		m, mismatch := s.verifyClaudePromptAgainstLogRaw(raw, liveSem)
 		if mismatch || m.Status != convo.InstanceAmbiguous || !m.AllCandidatesMatch || !sameStringSet(v.candidates, m.Candidates) {
 			return errClaudeFinalVerifyFailed
 		}

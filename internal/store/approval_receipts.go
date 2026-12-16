@@ -84,8 +84,8 @@ func (s *Store) CreateApprovalReceipt(ctx context.Context, r ApprovalReceipt) (A
 	r.Pane = strings.TrimSpace(r.Pane)
 	r.AgentSession = strings.TrimSpace(r.AgentSession)
 	// Preserve r.InstanceID verbatim: do not TrimSpace or truncate.
-	if r.SessionID == "" || r.AgentSession == "" || r.InstanceID == "" {
-		return ApprovalReceipt{}, false, fmt.Errorf("approval receipt requires non-empty session_id, agent_session, and instance_id")
+	if r.SessionID == "" || r.Pane == "" || r.AgentSession == "" || r.InstanceID == "" {
+		return ApprovalReceipt{}, false, fmt.Errorf("approval receipt requires non-empty session_id, pane, agent_session, and instance_id")
 	}
 	if !validReceiptEvidenceSource(r.EvidenceSource) {
 		return ApprovalReceipt{}, false, fmt.Errorf("approval receipt requires valid evidence_source (log_result or rpc), got %q", r.EvidenceSource)
@@ -128,6 +128,7 @@ func (s *Store) CreateApprovalReceipt(ctx context.Context, r ApprovalReceipt) (A
 		        evidence_source, verdict, actor_source
 		 FROM approval_receipts
 		 WHERE session_id = ? AND pane = ? AND agent_session = ? AND instance_id = ?
+		   AND evidence_source IN ('log_result', 'rpc')
 		 LIMIT 1`,
 		r.SessionID, r.Pane, r.AgentSession, r.InstanceID,
 	).Scan(

@@ -1,7 +1,6 @@
 package convo
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 )
@@ -16,11 +15,10 @@ func TestComputePostCursorOffset(t *testing.T) {
 		t.Fatalf("prefix growth = (%d, %v), want (%d, true)", off, ok, len(base))
 	}
 
-	// Rolling tail window: drop first 32 bytes from front of base, append extra.
+	// Rolling tail window (front dropped): MUST fail closed (no anchor matching).
 	rolled := append(append([]byte(nil), base[32:]...), extra...)
-	off, ok = ComputePostCursorOffset(base, rolled)
-	if !ok || !bytes.Equal(rolled[off:], extra) {
-		t.Fatalf("rolling window = (%d, %v, tail=%q), want tail=%q", off, ok, string(rolled[off:]), string(extra))
+	if off, ok = ComputePostCursorOffset(base, rolled); ok {
+		t.Fatalf("rolling window must fail closed, got offset=%d", off)
 	}
 
 	// Truncated / rewritten log must fail closed.

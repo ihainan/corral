@@ -611,15 +611,17 @@ func (a *waitAlerts) takeSentDoneForInstance(tag, agentInstanceID string, isExit
 }
 
 // endIfMatch ends and returns the active sent waitAlert on tag ONLY when it
-// belongs to sessionID, matches agentSession (when recorded on the alert), and
-// BOTH sides carry a matching non-empty verbatim instanceID. Missing
-// instanceID on either side is always treated as a non-match so a retraction
-// can never dismiss a different prompt.
+// belongs to sessionID, BOTH sides carry a matching non-empty agentSession,
+// and BOTH sides carry a matching non-empty verbatim instanceID. Missing
+// agentSession or instanceID on either side is NEVER a wildcard.
 func (a *waitAlerts) endIfMatch(tag, sessionID, agentSession, instanceID string) *waitAlert {
 	if instanceID == "" {
 		return nil
 	}
 	agentSession = strings.TrimSpace(agentSession)
+	if agentSession == "" {
+		return nil
+	}
 	a.mu.Lock()
 	al := a.sent[tag]
 	if al == nil {
@@ -630,7 +632,7 @@ func (a *waitAlerts) endIfMatch(tag, sessionID, agentSession, instanceID string)
 		a.mu.Unlock()
 		return nil
 	}
-	if al.agentSession != "" && (agentSession == "" || al.agentSession != agentSession) {
+	if al.agentSession == "" || al.agentSession != agentSession {
 		a.mu.Unlock()
 		return nil
 	}
@@ -3093,6 +3095,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 
 	who := s.alertWhoDetail(sess, h, tr, parentPane)
 	termID, stateSeq := tr.Pane.TerminalID, tr.Pane.StateSeq
+	alAgentSession := strings.TrimSpace(agentSession(tr.Pane))
 	if hp, ok := s.herdrSocks.paneOf(sess.ID, tr.Pane.ID); ok {
 		if hp.TerminalID != "" {
 			termID = hp.TerminalID
@@ -3100,15 +3103,19 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		if hp.StateSeq > 0 {
 			stateSeq = hp.StateSeq
 		}
+		if alAgentSession == "" {
+			alAgentSession = strings.TrimSpace(agentSession(hp))
+		}
 	}
 	muxKind, muxName := sess.MuxSnapshot()
 	tmuxSock, tmuxPID, tmuxSID := tmuxAlertIdentity(sess)
 	al := &waitAlert{
-		tag:        tag,
-		wait:       wait,
-		user:       sess.OwnerID,
-		session:    sess.ID,
-		pane:       tr.Pane.ID,
+		tag:          tag,
+		wait:         wait,
+		user:         sess.OwnerID,
+		session:      sess.ID,
+		pane:         tr.Pane.ID,
+		agentSession: alAgentSession,
 		hostID:     sess.HostID,
 		mux:        muxKind,
 		muxSession: muxName,
@@ -3153,6 +3160,12 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 				al.promptTool = sem.ToolName
 				al.logPath = logPath
 				al.releasedSubagentID = relID
+				if al.agentSession == "" && logPath != "" {
+					base := logPath[strings.LastIndexByte(logPath, '/')+1:]
+					if sid := strings.TrimSuffix(base, ".jsonl"); convoUUID.MatchString(sid) {
+						al.agentSession = sid
+					}
+				}
 			}
 		}
 	}
@@ -3303,7 +3316,7 @@ func (s *Server) resolveHerdrAlertInstance(ctx context.Context, sess *term.Sessi
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, "", "", sem
 	}
 	if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
-		return convo.FindPendingClaudeToolUse(raw, sem.Kind, sem.ToolName), logPath, "", sem
+		return s.findPendingClaudeToolUseRaw(raw, sem.Kind, sem.ToolName), logPath, "", sem
 	}
 	return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, logPath, "", sem
 }
