@@ -744,7 +744,8 @@ async function run() {
     await new Promise((r) => setTimeout(r, 500))
 
     // Open a real second browser window/tab via CDP Target.createTarget.
-    const { targetId: target2Id } = await cdp1.send('Target.createTarget', { url: `${baseUrl}/hosts` })
+    // (A window of its own: a second tab in the same window puts the first in the background, where a page asks for nothing.)
+    const { targetId: target2Id } = await cdp1.send('Target.createTarget', { url: `${baseUrl}/hosts`, newWindow: true })
     assert.ok(target2Id, 'expected second browser tab target')
     cdp2 = new CDPClient(`ws://127.0.0.1:${cdpPort}/devtools/page/${target2Id}`)
     await cdp2.connect()
