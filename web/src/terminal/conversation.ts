@@ -816,9 +816,21 @@ export function keptScreen(sessionId: string, pane: string | undefined, since?: 
   return item
 }
 
+const dismissedOutcomesByKey = new Map<string, Set<string>>()
+
+function dismissedOutcomeSetForKey(key: string): Set<string> {
+  let set = dismissedOutcomesByKey.get(key)
+  if (!set) {
+    set = new Set<string>()
+    dismissedOutcomesByKey.set(key, set)
+  }
+  return set
+}
+
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetConversations() {
   pendingRenames.clear()
+  dismissedOutcomesByKey.clear()
   const had = kept.size > 0 || keptScreens.size > 0
   kept.clear()
   keptScreens.clear()
@@ -853,22 +865,35 @@ function nextPermRequests(
 function convoFromKept(key: string, was: Kept): Convo {
   const now = Date.now()
   const k = was.a
+  const dismissed = dismissedOutcomeSetForKey(key)
   const permReqs = nextPermRequests(undefined, k.permission_requests, k.permission_request)
   if (!k.available) {
-    const permOut = resolveActivePermissionOutcome(undefined, k.permission_outcome, {
-      nowMs: now,
-      agentRunning: k.agent_status === 'busy',
-    })
+    const permOut = resolveActivePermissionOutcome(
+      undefined,
+      k.permission_outcome,
+      {
+        nowMs: now,
+        agentRunning: k.agent_status === 'busy',
+      },
+      dismissed,
+    )
     return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: permOut, okAt: was.at, changedAt: was.at }
   }
   const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
   const older = !!k.older || entries.length === MAX
   const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
-  const permOut = resolveActivePermissionOutcome(undefined, k.permission_outcome, {
-    nowMs: now,
-    latestEntryMs: latestConvoEntryMs(entries),
-    agentRunning: k.agent_status === 'busy' || !!(k.running && k.running.length > 0),
-  })
+  // Only foreground agent_status === 'busy' counts as agent running; independent
+  // background tasks (`k.running`) may coexist with a foreground waiting prompt.
+  const permOut = resolveActivePermissionOutcome(
+    undefined,
+    k.permission_outcome,
+    {
+      nowMs: now,
+      latestEntryMs: latestConvoEntryMs(entries),
+      agentRunning: k.agent_status === 'busy',
+    },
+    dismissed,
+  )
   return {
     ...initial(key),
     status: 'ready',
@@ -902,6 +927,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
   const initKey = enabled ? keyOf(sessionId, pane) : ''
   const initKept = initKey ? kept.get(initKey) : undefined
   const hydratedRef = useRef<{ key: string; kept: Kept } | null>(initKept ? { key: initKey, kept: initKept } : null)
+  const dismissedOutcomesRef = useRef<Map<string, Set<string>>>(new Map())
   const [convo, setConvo] = useState<Convo>(() => (initKept ? convoFromKept(initKey, initKept) : initial()))
   const paneRef = useRef(pane)
   paneRef.current = pane
@@ -1040,10 +1066,20 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
-            const permOut = resolveActivePermissionOutcome(c.permissionOutcome, a.permission_outcome, {
-              nowMs: now,
-              agentRunning: a.agent_status === 'busy',
-            })
+            let dismissed = dismissedOutcomesRef.current.get(key)
+            if (!dismissed) {
+              dismissed = new Set<string>()
+              dismissedOutcomesRef.current.set(key, dismissed)
+            }
+            const permOut = resolveActivePermissionOutcome(
+              c.permissionOutcome,
+              a.permission_outcome,
+              {
+                nowMs: now,
+                agentRunning: a.agent_status === 'busy',
+              },
+              dismissed,
+            )
             // (A new conversation's agent says what it does too: a dialog of its own open, say, or its configured default model.)
             return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut
               ? c
@@ -1086,11 +1122,21 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
             const nextEntries = entries ?? c.entries
-            const permOut = resolveActivePermissionOutcome(c.permissionOutcome, a.permission_outcome, {
-              nowMs: now,
-              latestEntryMs: latestConvoEntryMs(nextEntries),
-              agentRunning: a.agent_status === 'busy' || !!(running && running.length > 0),
-            })
+            let dismissed = dismissedOutcomesRef.current.get(key)
+            if (!dismissed) {
+              dismissed = new Set<string>()
+              dismissedOutcomesRef.current.set(key, dismissed)
+            }
+            const permOut = resolveActivePermissionOutcome(
+              c.permissionOutcome,
+              a.permission_outcome,
+              {
+                nowMs: now,
+                latestEntryMs: latestConvoEntryMs(nextEntries),
+                agentRunning: a.agent_status === 'busy',
+              },
+              dismissed,
+            )
             const quietAt = told !== undefined && c.quietAt !== undefined && Math.abs(told - c.quietAt) < 3000 ? c.quietAt : told
             if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut && !c.failing && c.defaultChanged === a.default_changed) return c
             return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }

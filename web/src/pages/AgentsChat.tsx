@@ -38,8 +38,8 @@ import { applyConfirmedReceiptForLiveContext, formatReceiptText, mergeApprovalRe
 import { onPushApprovalReceipt } from '../terminal/pushEvents'
 import type { PushApprovalReceipt } from '../terminal/pushEventsLogic'
 import { choiceText } from '../terminal/askText'
-import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermissionStack } from '../terminal/structuredPermCard'
-import { activeHeldPermissionRequests, isFallbackOutcome, isPermissionOutcomeActive, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, PERM_OUTCOME_TTL_MS, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
+import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermissionStack, useActivePermissionOutcome } from '../terminal/structuredPermCard'
+import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
 import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
@@ -6000,25 +6000,15 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     : Infinity
   const suppressScreenCard = shouldSuppressScreenCard(structuredPerms, permNowMs)
   const latestEntryMs = useMemo(() => latestConvoEntryMs(convo.entries), [convo.entries])
-  const agentRunningForOutcome = convo.agentStatus === 'busy' || agent?.status === 'working' || (convo.running?.length ?? 0) > 0
+  // Only foreground agent_status === 'busy' counts as running; independent
+  // background tasks (`convo.running`) must never hide a fresh approval notice.
+  const agentRunningForOutcome = convo.agentStatus !== undefined ? convo.agentStatus === 'busy' : agent?.status === 'working'
   const rawPermOutcome = !suppressScreenCard ? convo.permissionOutcome : undefined
-  const [permOutcomeNowMs, setPermOutcomeNowMs] = useState(() => Date.now())
-  useEffect(() => {
-    const now = Date.now()
-    setPermOutcomeNowMs(now)
-    if (!rawPermOutcome || !rawPermOutcome.at_ms) return
-    const wait = PERM_OUTCOME_TTL_MS - (now - rawPermOutcome.at_ms)
-    if (wait <= 0) return
-    const timer = window.setTimeout(() => setPermOutcomeNowMs(Date.now()), wait + 50)
-    return () => window.clearTimeout(timer)
-  }, [rawPermOutcome?.id, rawPermOutcome?.reason, rawPermOutcome?.at_ms])
-  const permOutcome = isPermissionOutcomeActive(rawPermOutcome, {
-    nowMs: permOutcomeNowMs,
+  const permOutcome = useActivePermissionOutcome(rawPermOutcome, {
     latestEntryMs,
     agentRunning: agentRunningForOutcome,
+    resetKey: `${sid}:${receiptPane}:${receiptAgentSession}`,
   })
-    ? rawPermOutcome
-    : undefined
   const handlePermDone = useCallback(
     (requestId: string, resolvedBy?: string, doneCtx?: { sessionId: string; pane?: string; agentSession?: string }) => {
       if (doneCtx && !sameStructuredSessionCtx(doneCtx, receiptCtxRef.current)) return

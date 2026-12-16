@@ -5117,24 +5117,50 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 		}
 	}
+	// B14: When v2 switches are enabled, Esc cancellation on Claude herdr panes
+	// must also resolve the live foreground Claude session ID (never falling
+	// back to stale herdr pane cache) for 10-second dedup and lock recording.
+	escProbedSID := ""
+	if deferClaudeDedup && isEscOnly {
+		herdrSID := normalizeSessionID(agentSession(hp))
+		notifyTimingMu.RLock()
+		hasLogHook := alertInstanceLogHook != nil
+		hasProbeHook := herdrReplyProbeHook != nil
+		notifyTimingMu.RUnlock()
+		if hasProbeHook || !hasLogHook {
+			if probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, 64); probed {
+				if probe.noProc {
+					escProbedSID = strings.TrimSpace(probe.noProcSID)
+				} else if probe.fgClaude != nil {
+					escProbedSID = strings.TrimSpace(probe.fgClaude.sid)
+				}
+			}
+		}
+	}
 	if deferClaudeDedup {
 		claudeDedupSID := strings.TrimSpace(verifiedClaude.sid)
-		if claudeDedupSID == "" {
+		if claudeDedupSID == "" && isEscOnly {
+			claudeDedupSID = escProbedSID
+		} else if claudeDedupSID == "" {
 			claudeDedupSID = strings.TrimSpace(agentSession(hp))
 		}
-		claudeDedupInst := dedupInstID
-		if claudeDedupInst == "" && verifiedClaude.instID != "" {
-			claudeDedupInst = verifiedClaude.instID
-		}
-		claudeDedupState := codexStateHash
-		if verifiedClaude.sem != nil {
-			claudeDedupState = verifiedClaude.sem.FullHash
-		}
-		dedupKeySID := s.dedupAgentSession(claudeDedupSID)
-		if time.Since(lock.at) < answeredFor &&
-			(lock.repeats(digest, dedupKeySID, claudeDedupInst, claudeDedupState) || lock.repeats(shownDigest, dedupKeySID, claudeDedupInst, claudeDedupState)) {
-			writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
-			return
+		// On Esc cancellation, if the live Claude session is still unknown,
+		// do NOT fall back to stale herdr pane cache for 10-second dedup.
+		if !isEscOnly || claudeDedupSID != "" {
+			claudeDedupInst := dedupInstID
+			if claudeDedupInst == "" && verifiedClaude.instID != "" {
+				claudeDedupInst = verifiedClaude.instID
+			}
+			claudeDedupState := codexStateHash
+			if verifiedClaude.sem != nil {
+				claudeDedupState = verifiedClaude.sem.FullHash
+			}
+			dedupKeySID := s.dedupAgentSession(claudeDedupSID)
+			if time.Since(lock.at) < answeredFor &&
+				(lock.repeats(digest, dedupKeySID, claudeDedupInst, claudeDedupState) || lock.repeats(shownDigest, dedupKeySID, claudeDedupInst, claudeDedupState)) {
+				writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
+				return
+			}
 		}
 	}
 	if !menuChecked {
@@ -5628,17 +5654,24 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 		}
 		recAgentSID := strings.TrimSpace(verifiedClaude.sid)
+		if recAgentSID == "" && escProbedSID != "" {
+			recAgentSID = escProbedSID
+		}
 		if recAgentSID == "" && agentKind == "codex" {
 			recAgentSID = codexAgentSID
 		}
-		if recAgentSID == "" {
+		if recAgentSID == "" && !(deferClaudeDedup && isEscOnly) {
 			recAgentSID = strings.TrimSpace(agentSession(hp))
 		}
+		// Keep b2267e81 cross-endpoint dedup behavior when v2 switches are OFF:
+		// only record Claude semantic FullHash when verbatim/v2 switches are ON.
 		recStateHash := codexStateHash
-		if verifiedClaude.sem != nil {
+		if s.verbatimCallIDs() && verifiedClaude.sem != nil {
 			recStateHash = verifiedClaude.sem.FullHash
 		}
-		lock.record(digest, shownDigest, s.dedupAgentSession(recAgentSID), answeredInstID, recStateHash, time.Now())
+		if !(deferClaudeDedup && isEscOnly && recAgentSID == "") {
+			lock.record(digest, shownDigest, s.dedupAgentSession(recAgentSID), answeredInstID, recStateHash, time.Now())
+		}
 		if agentKind == "codex" {
 			if answeredInstID != "" {
 				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), answeredInstID)

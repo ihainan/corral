@@ -32,6 +32,7 @@ import {
   PERM_OUTCOME_TTL_MS,
   questionTabLabel,
   remainingSubagentSeconds,
+  resolveActivePermissionOutcome,
   sameStructuredCardCtx,
   setQuestionDraft,
   updateQuestionCustomDraft,
@@ -95,6 +96,38 @@ export function ApprovalStatusRow({ text, warn = false }: { text: string; warn?:
       <ApprovalStatusIcon warn={warn} />
       <span>{text}</span>
     </div>
+  )
+}
+
+export function useActivePermissionOutcome(
+  rawPermOutcome: ConvoPermissionOutcome | undefined,
+  opts: { latestEntryMs: number; agentRunning: boolean; resetKey: string },
+): ConvoPermissionOutcome | undefined {
+  const dismissedRef = useRef<Set<string>>(new Set())
+  const lastResetKeyRef = useRef(opts.resetKey)
+  if (lastResetKeyRef.current !== opts.resetKey) {
+    lastResetKeyRef.current = opts.resetKey
+    dismissedRef.current.clear()
+  }
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    const now = Date.now()
+    setNowMs(now)
+    if (!rawPermOutcome || !rawPermOutcome.at_ms) return
+    const wait = PERM_OUTCOME_TTL_MS - (now - rawPermOutcome.at_ms)
+    if (wait <= 0) return
+    const timer = window.setTimeout(() => setNowMs(Date.now()), wait + 50)
+    return () => window.clearTimeout(timer)
+  }, [rawPermOutcome?.id, rawPermOutcome?.reason, rawPermOutcome?.at_ms, opts.resetKey])
+  return resolveActivePermissionOutcome(
+    undefined,
+    rawPermOutcome,
+    {
+      nowMs: Math.max(nowMs, Date.now()),
+      latestEntryMs: opts.latestEntryMs,
+      agentRunning: opts.agentRunning,
+    },
+    dismissedRef.current,
   )
 }
 
@@ -174,6 +207,8 @@ export function StructuredPermissionCard({
   const [error, setError] = useState('')
   const [resolvedStatus, setResolvedStatus] = useState('')
   const [resolvedAtMs, setResolvedAtMs] = useState(0)
+  const [resolvedWarn, setResolvedWarn] = useState(false)
+  const dismissedResolvedAtRef = useRef(0)
   const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
   const [tab, setTab] = useState(0)
   const [preview, setPreview] = useState(-1)
@@ -192,8 +227,19 @@ export function StructuredPermissionCard({
   }, [])
   const onDoneRef = useRef(onDone)
   onDoneRef.current = onDone
+  const onReceiptConfirmedRef = useRef(onReceiptConfirmed)
+  onReceiptConfirmedRef.current = onReceiptConfirmed
   const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
   liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
+
+  const markResolved = (statusText: string, warn = false) => {
+    const at = Date.now()
+    dismissedResolvedAtRef.current = 0
+    setResolvedStatus(statusText)
+    setResolvedAtMs(at)
+    setResolvedWarn(warn)
+    setNowMs(at)
+  }
 
   // Reset local card state whenever conversation, pane, agent session, or request id changes.
   useEffect(() => {
@@ -203,6 +249,8 @@ export function StructuredPermissionCard({
     setError('')
     setResolvedStatus('')
     setResolvedAtMs(0)
+    setResolvedWarn(false)
+    dismissedResolvedAtRef.current = 0
     setReceipt(null)
     setTab(0)
     setPreview(-1)
@@ -255,11 +303,15 @@ export function StructuredPermissionCard({
       if (e instanceof ApiError && e.code === 'already_resolved') {
         const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
         if (by === 'terminal') {
-          setResolvedStatus(t('permHook.alreadyTerminal'))
-          setResolvedAtMs(Date.now())
+          markResolved(t('permHook.alreadyTerminal'), false)
         } else if (by === 'corral') {
-          setResolvedStatus(t('permHook.alreadyHere'))
-          setResolvedAtMs(Date.now())
+          markResolved(t('permHook.alreadyHere'), false)
+        } else if (by === 'timeout') {
+          markResolved(t('permHook.fallbackTimeout'), true)
+        } else if (by === 'to_terminal') {
+          markResolved(t('permHook.movedToTerminal'), true)
+        } else {
+          markResolved(t('permHook.fallbackReleased'), true)
         }
         expiredFiredRef.current = true
         onDoneRef.current?.(by || 'to_terminal')
@@ -313,25 +365,24 @@ export function StructuredPermissionCard({
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
       if (res.receipt && receiptMatchesStructuredRequest(res.receipt, liveReceiptCtxRef.current)) {
         setReceipt(res.receipt)
-        onReceiptConfirmed?.(res.receipt)
+        onReceiptConfirmedRef.current?.(res.receipt)
       }
-      setResolvedStatus(t('permHook.answeredHere'))
-      setResolvedAtMs(Date.now())
+      markResolved(t('permHook.answeredHere'), false)
       onDoneRef.current?.(res.resolved_by ?? 'corral')
     } catch (e) {
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
       if (e instanceof ApiError && e.code === 'already_resolved') {
         const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
         if (by === 'terminal') {
-          setResolvedStatus(t('permHook.alreadyTerminal'))
-          setResolvedAtMs(Date.now())
+          markResolved(t('permHook.alreadyTerminal'), false)
         } else if (by === 'corral') {
-          setResolvedStatus(t('permHook.alreadyHere'))
-          setResolvedAtMs(Date.now())
+          markResolved(t('permHook.alreadyHere'), false)
         } else if (by === 'timeout') {
-          setError(t('permHook.fallbackTimeout'))
+          markResolved(t('permHook.fallbackTimeout'), true)
+        } else if (by === 'to_terminal') {
+          markResolved(t('permHook.movedToTerminal'), true)
         } else {
-          setError(t('permHook.fallbackReleased'))
+          markResolved(t('permHook.fallbackReleased'), true)
         }
         onDoneRef.current?.(by || 'closed')
       } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
@@ -374,10 +425,14 @@ export function StructuredPermissionCard({
   }
 
   if (resolvedStatus) {
-    if (!isLocalResolvedStatusActive(resolvedAtMs, { nowMs: Math.max(nowMs, Date.now()), latestEntryMs, agentRunning })) {
+    const active =
+      dismissedResolvedAtRef.current !== resolvedAtMs &&
+      isLocalResolvedStatusActive(resolvedAtMs, { nowMs: Math.max(nowMs, Date.now()), latestEntryMs, agentRunning })
+    if (!active) {
+      if (resolvedAtMs > 0) dismissedResolvedAtRef.current = resolvedAtMs
       return null
     }
-    return <ApprovalStatusRow text={resolvedStatus} />
+    return <ApprovalStatusRow text={resolvedStatus} warn={resolvedWarn} />
   }
 
   if (planReq) {
@@ -747,24 +802,8 @@ export function StructuredPermissionStack({
     receipts?.find((r) => receiptMatchesStructuredRequest(r, { sessionId, pane, agentSession, requestId: id })) ?? null
   const cardKey = (id: string) => `${sessionId}:${pane ?? ''}:${agentSession ?? ''}:${id}`
   const doneCtx = { sessionId, pane, agentSession }
-  if (requests.length === 1) {
-    const req = requests[0]
-    return (
-      <StructuredPermissionCard
-        key={cardKey(req.id)}
-        sessionId={sessionId}
-        pane={pane}
-        agentSession={agentSession}
-        request={req}
-        externalReceipt={receiptFor(req.id)}
-        latestEntryMs={latestEntryMs}
-        agentRunning={agentRunning}
-        onReceiptConfirmed={onReceiptConfirmed}
-        onAct={onAct}
-        onDone={(resolvedBy) => onDone?.(req.id, resolvedBy, doneCtx)}
-      />
-    )
-  }
+  // Always use the same wrapper tree for 1 or N cards so adding/removing sibling
+  // cards within the same session never unmounts an in-flight card or drops its RPC.
   return (
     <div className="convo-ask-stack">
       {requests.map((req) => (

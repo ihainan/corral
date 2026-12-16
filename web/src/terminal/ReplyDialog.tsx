@@ -1117,14 +1117,17 @@ export function InlineReply({
   })
   const [sentAtMs, setSentAtMs] = useState(0)
   const [sentNowMs, setSentNowMs] = useState(() => Date.now())
+  const dismissedSentAtRef = useRef(0)
   const markSent = (digest: string) => {
     const now = Date.now()
+    dismissedSentAtRef.current = 0
     setSent(digest)
     setSentAtMs(now)
     setSentNowMs(now)
   }
   markSentRef.current = markSent
   const clearSent = () => {
+    dismissedSentAtRef.current = 0
     setSent(null)
     setSentAtMs(0)
   }
@@ -1489,7 +1492,13 @@ export function InlineReply({
     )
   }
   if (sent !== null) {
-    if (!isLocalResolvedStatusActive(sentAtMs, { nowMs: sentNowMs, latestEntryMs, agentRunning })) return null
+    const active =
+      dismissedSentAtRef.current !== sentAtMs &&
+      isLocalResolvedStatusActive(sentAtMs, { nowMs: Math.max(sentNowMs, Date.now()), latestEntryMs, agentRunning })
+    if (!active) {
+      if (sentAtMs > 0) dismissedSentAtRef.current = sentAtMs
+      return null
+    }
     return <ApprovalStatusRow text={t('convo.answeredHere')} />
   }
   if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>

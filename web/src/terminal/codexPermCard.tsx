@@ -97,6 +97,7 @@ export function CodexPermissionCard({
   const [resolvedStatus, setResolvedStatus] = useState('')
   const [resolvedAtMs, setResolvedAtMs] = useState(0)
   const [resolvedWarn, setResolvedWarn] = useState(false)
+  const dismissedResolvedAtRef = useRef(0)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
   const mountedRef = useRef(true)
@@ -108,6 +109,8 @@ export function CodexPermissionCard({
   }, [])
   const onDoneRef = useRef(onDone)
   onDoneRef.current = onDone
+  const onReceiptConfirmedRef = useRef(onReceiptConfirmed)
+  onReceiptConfirmedRef.current = onReceiptConfirmed
   const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
   liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
   const [expired, setExpired] = useState(() => {
@@ -133,6 +136,7 @@ export function CodexPermissionCard({
     setResolvedStatus(alreadyExpired ? t('permHook.alreadyElsewhereOrExpired') : '')
     setResolvedAtMs(alreadyExpired ? now : 0)
     setResolvedWarn(alreadyExpired)
+    dismissedResolvedAtRef.current = 0
     setNowMs(now)
     setReceipt(null)
     setTab(0)
@@ -182,9 +186,12 @@ export function CodexPermissionCard({
       const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
       const action = classifyCodexPermSubmitError(e.code, by)
       if (action.collapse && action.statusKey) {
+        const at = Date.now()
+        dismissedResolvedAtRef.current = 0
         setResolvedStatus(t(action.statusKey))
-        setResolvedAtMs(Date.now())
+        setResolvedAtMs(at)
         setResolvedWarn(by !== 'corral' && by !== 'terminal')
+        setNowMs(at)
         onDoneRef.current?.(action.doneReason ?? 'closed')
         return
       }
@@ -216,11 +223,14 @@ export function CodexPermissionCard({
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
       if (res.receipt && receiptMatchesStructuredRequest(res.receipt, liveReceiptCtxRef.current)) {
         setReceipt(res.receipt)
-        onReceiptConfirmed?.(res.receipt)
+        onReceiptConfirmedRef.current?.(res.receipt)
       }
+      const at = Date.now()
+      dismissedResolvedAtRef.current = 0
       setResolvedStatus(t('permHook.answeredHere'))
-      setResolvedAtMs(Date.now())
+      setResolvedAtMs(at)
       setResolvedWarn(false)
+      setNowMs(at)
       onDoneRef.current?.(res.resolved_by ?? 'corral')
     } catch (e) {
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
@@ -278,7 +288,11 @@ export function CodexPermissionCard({
   }
 
   if (resolvedStatus) {
-    if (!isLocalResolvedStatusActive(resolvedAtMs, { nowMs: Math.max(nowMs, Date.now()), latestEntryMs, agentRunning })) {
+    const active =
+      dismissedResolvedAtRef.current !== resolvedAtMs &&
+      isLocalResolvedStatusActive(resolvedAtMs, { nowMs: Math.max(nowMs, Date.now()), latestEntryMs, agentRunning })
+    if (!active) {
+      if (resolvedAtMs > 0) dismissedResolvedAtRef.current = resolvedAtMs
       return null
     }
     return (

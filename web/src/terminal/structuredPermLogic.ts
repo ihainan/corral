@@ -1095,12 +1095,32 @@ export function isPermissionOutcomeActive(
   return true
 }
 
+export function permissionOutcomeKey(
+  outcome: Pick<ConvoPermissionOutcome, 'id' | 'at_ms'> | undefined | null,
+): string {
+  if (!outcome || !outcome.id) return ''
+  return `${outcome.id}:${outcome.at_ms || 0}`
+}
+
 export function resolveActivePermissionOutcome(
   prev: ConvoPermissionOutcome | undefined,
   incoming: ConvoPermissionOutcome | undefined,
   opts: OutcomeFreshnessOpts,
+  dismissed?: Set<string>,
 ): ConvoPermissionOutcome | undefined {
-  if (!incoming || !isPermissionOutcomeActive(incoming, opts)) return undefined
+  if (!incoming) return undefined
+  const key = permissionOutcomeKey(incoming)
+  if (key && dismissed?.has(key)) return undefined
+  if (!isPermissionOutcomeActive(incoming, opts)) {
+    if (key && dismissed) {
+      dismissed.add(key)
+      if (dismissed.size > 64) {
+        const oldest = dismissed.values().next().value
+        if (oldest !== undefined) dismissed.delete(oldest)
+      }
+    }
+    return undefined
+  }
   if (prev && prev.id === incoming.id && prev.reason === incoming.reason && prev.at_ms === incoming.at_ms) {
     return prev
   }

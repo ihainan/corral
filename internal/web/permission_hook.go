@@ -22,6 +22,7 @@ import (
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/notify"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -3729,78 +3730,67 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	var savedReceipt store.ApprovalReceipt
 	var recErr error
 	rpcAgentSession := strings.TrimSpace(lookup.req.SessionID)
-	// Item 18: Authoritative pane binding for RPC receipts.
-	//   - OpenCode: pane was already verified live by authorizeOpenCodePermission.
-	//   - Codex: launch token binds TmuxPane/Pane (or verified live on tmux).
-	//   - Claude: ONLY use the signed launch token's bound pane; if the launch
-	//     token has no pane binding, never trust an unverified client-supplied
-	//     pane string unless live tmux pane access AND live pane conversation
-	//     state prove that pane belongs to this Claude session.
-	rpcPane := ""
-	switch reqAgent {
-	case proto.PermissionAgentOpenCode:
-		rpcPane = pane
-	case proto.PermissionAgentCodex:
-		if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
-			rpcPane = tp
-		} else if hp := strings.TrimSpace(target.Pane); hp != "" {
-			rpcPane = hp
-		} else if pane != "" && sess.CurrentPersistence() == "tmux" {
+	// Skip all receipt-only pane verification and persistence when the receipts
+	// switch is OFF so the default-off RPC path adds zero remote checks.
+	if s.approvalReceiptsOn() && rpcAgentSession != "" && (resolvedBy == "" || resolvedBy == "corral") {
+		// Item 18 / B18: Authoritative pane binding for RPC receipts.
+		//   - OpenCode: pane was already verified live by authorizeOpenCodePermission.
+		//   - Codex: launch token binds TmuxPane/Pane (or verified live on tmux).
+		//   - Claude: prefer the signed launch token's bound pane; if the launch
+		//     token has no pane binding, live-verify on tmux that the target pane's
+		//     foreground Claude process currently runs rpcAgentSession (never trust
+		//     stale s.convos cache or bare client-supplied pane strings).
+		rpcPane := ""
+		switch reqAgent {
+		case proto.PermissionAgentOpenCode:
 			rpcPane = pane
-		}
-	default:
-		if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
-			rpcPane = tp
-		} else if hp := strings.TrimSpace(target.Pane); hp != "" {
-			rpcPane = hp
-		} else if pane != "" && rpcAgentSession != "" && sess.CurrentPersistence() == "tmux" {
-			if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
-				st.mu.Lock()
-				stAgent := st.agent
-				if stAgent == "" && st.bind != nil {
-					stAgent = st.bind.Agent
-				}
-				stSID := strings.TrimSpace(st.sid)
-				if stSID == "" && st.bind != nil {
-					stSID = strings.TrimSpace(st.bind.Session)
-				}
-				stReason := st.reason
-				st.mu.Unlock()
-				if stReason == "" && stAgent == proto.PermissionAgentClaude && strings.EqualFold(stSID, rpcAgentSession) {
-					if s.verifyTmuxPaneAccessLive(r.Context(), sess, pane) == nil {
-						rpcPane = pane
-					}
+		case proto.PermissionAgentCodex:
+			if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
+				rpcPane = tp
+			} else if hp := strings.TrimSpace(target.Pane); hp != "" {
+				rpcPane = hp
+			} else if pane != "" && sess.CurrentPersistence() == "tmux" {
+				rpcPane = pane
+			}
+		default:
+			if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
+				rpcPane = tp
+			} else if hp := strings.TrimSpace(target.Pane); hp != "" {
+				rpcPane = hp
+			} else if pane != "" && sess.CurrentPersistence() == "tmux" {
+				if s.verifyTmuxPaneClaudeSessionLive(r.Context(), sess, pane, rpcAgentSession) {
+					rpcPane = pane
 				}
 			}
 		}
-	}
-	if rpcAgentSession != "" && rpcPane != "" && (resolvedBy == "" || resolvedBy == "corral") {
-		isDeny := decideParams.Behavior == proto.PermissionBehaviorDeny ||
-			decideParams.Behavior == proto.PermissionBehaviorCancel ||
-			decideParams.Behavior == proto.PermissionBehaviorReject
-		rpcVerdict := store.ReceiptVerdictAllowed
-		if isQuestionLike {
-			if isDeny {
+		if rpcPane != "" {
+			isDeny := decideParams.Behavior == proto.PermissionBehaviorDeny ||
+				decideParams.Behavior == proto.PermissionBehaviorCancel ||
+				decideParams.Behavior == proto.PermissionBehaviorReject
+			rpcVerdict := store.ReceiptVerdictAllowed
+			if isQuestionLike {
+				if isDeny {
+					rpcVerdict = store.ReceiptVerdictDenied
+				} else {
+					// Never store free-text user answers in receipts or audit logs.
+					rpcVerdict = store.ReceiptVerdictAnswered
+				}
+			} else if isDeny {
 				rpcVerdict = store.ReceiptVerdictDenied
-			} else {
-				// Never store free-text user answers in receipts or audit logs.
-				rpcVerdict = store.ReceiptVerdictAnswered
 			}
-		} else if isDeny {
-			rpcVerdict = store.ReceiptVerdictDenied
+			savedReceipt, _, recErr = s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
+				Pane:           rpcPane,
+				AgentSession:   rpcAgentSession,
+				InstanceID:     lookup.req.ID,
+				ToolName:       lookup.req.ToolName,
+				Command:        receiptCmd,
+				ChoiceKey:      decideParams.Behavior,
+				ChoiceLabel:    receiptLabelForVerdict(rpcVerdict),
+				EvidenceSource: store.ReceiptEvidenceRPC,
+				Verdict:        rpcVerdict,
+				ActorSource:    store.ReceiptActorRPC,
+			}, "")
 		}
-		savedReceipt, _, recErr = s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
-			Pane:           rpcPane,
-			AgentSession:   rpcAgentSession,
-			InstanceID:     lookup.req.ID,
-			ToolName:       lookup.req.ToolName,
-			Command:        receiptCmd,
-			ChoiceKey:      decideParams.Behavior,
-			ChoiceLabel:    receiptLabelForVerdict(rpcVerdict),
-			EvidenceSource: store.ReceiptEvidenceRPC,
-			Verdict:        rpcVerdict,
-			ActorSource:    store.ReceiptActorRPC,
-		}, "")
 	}
 	resp := map[string]any{
 		"ok":          true,
@@ -3815,6 +3805,40 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		resp["receipt"] = savedReceipt
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// verifyTmuxPaneClaudeSessionLive confirms over SSH that the given tmux pane
+// belongs to sess's tmux session and that its live foreground process is
+// Claude Code running wantSessionID. Used only when approvalReceiptsEnabled is
+// on and a Claude launch token lacks a bound pane.
+func (s *Server) verifyTmuxPaneClaudeSessionLive(ctx context.Context, sess *term.Session, pane, wantSessionID string) bool {
+	if s == nil || sess == nil || sess.Client() == nil || pane == "" || wantSessionID == "" {
+		return false
+	}
+	id := s.ensureTmuxTarget(ctx, sess)
+	locCmd := convoLocateTmuxWithIdentity(sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, id.SocketPath, pane)
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := sshx.Exec(cctx, sess.Client(), locCmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil {
+		return false
+	}
+	l := parseConvoLocate(string(res.Out))
+	if l.paneOther || l.paneMissing || l.noProc {
+		return false
+	}
+	paneTTY := l.paneTTY
+	if paneTTY == "" && l.tmuxActive == pane {
+		paneTTY = l.tmuxTTY
+	}
+	if paneTTY == "" || l.tmuxPID == "" {
+		return false
+	}
+	best := pickConvoProc(l.procs, "tmux", pane, "", l.tmuxPID, paneTTY, "")
+	if best == nil || !best.fg || best.agent != proto.PermissionAgentClaude {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(best.sid), wantSessionID)
 }
 
 type permissionReleaseBody struct {
