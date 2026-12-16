@@ -169,7 +169,7 @@ await check('Finding #11: Dialog supports initialFocus without pinning Tab and N
 await check('Finding #12: NewAgentDialog clears launchInfo immediately on dir/session change', () => {
   assert.match(
     newAgentSrc,
-    /useEffect\(\(\) => \{\s*const seq = \+\+launchInfoSeq\.current[\s\S]{0,160}setLaunchInfo\(null\)/,
+    /useEffect\(\(\) => \{\s*const seq = \+\+launchInfoSeq\.current[\s\S]{0,160}setLaunchInfoRec\(null\)/,
     'must clear stale launchInfo at the start of the effect before debounce/fetch on dir/session change',
   )
 })

@@ -791,6 +791,7 @@ export function NewAgentDialog({
   const lastDirHostId = useRef<number | null>(
     activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
   )
+  const hostPickedRef = useRef(false) // (the next host change comes from the user)
   const dirTouchedRef = useRef(false) // (a folder the user chose, "~/" too, is not replaced by the host's default)
   const pickDir = (d: string) => {
     cancelPendingStart()
@@ -804,7 +805,11 @@ export function NewAgentDialog({
     if (lastDirHostId.current !== null && lastDirHostId.current !== hostId) {
       const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
-      setDir(nextDefault)
+      // (The window opens on the hosts known from before; the fresh list can then settle on
+      // another host by itself. Only a host the user picked replaces a folder already typed.)
+      const userPicked = hostPickedRef.current
+      hostPickedRef.current = false
+      if (!dirTouchedRef.current || userPicked) setDir(nextDefault)
       setFork(false)
       setWorktree(false)
       setWorktreeBranch('')
@@ -3743,6 +3748,7 @@ export function NewAgentDialog({
     if (nextId === sid) return
     cancelPendingStart()
     setTerminalUserPicked(true)
+    hostPickedRef.current = true
     if (hostScopedExisting.length === 1 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
     invalidateHistoryEpoch(true)
     const nextCreate = newSessionKindOf(nextId)
@@ -4425,6 +4431,7 @@ export function NewAgentDialog({
                           onChange={(val) => {
                             cancelPendingStart()
                             setTerminalUserPicked(true)
+                            hostPickedRef.current = true
                             const nextHostId = Number(val)
                             if (nextHostId > 0) {
                               setNewHostId(nextHostId)
