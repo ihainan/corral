@@ -760,33 +760,35 @@ func TestConnLane_R3_12_RollbackOwnTimeoutFallsBackToNormalRecovery(t *testing.T
 	h := newConnLaneHarness(t, "r3-12", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
 		cfg.RestartBackoffs = []time.Duration{20 * time.Millisecond}
 	})
-	h.mgr.busyRetry = BusyRetryPolicy{Interval: 15 * time.Millisecond, MaxRetries: 20}
-	h.mgr.rollbackTimeout = 80 * time.Millisecond
+	h.mgr.busyRetry = BusyRetryPolicy{Interval: 30 * time.Millisecond, MaxRetries: 20}
+	h.mgr.rollbackTimeout = 250 * time.Millisecond
 	ctx := context.Background()
 	h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
 	sc := h.mgr.sharedConnForHost(h.hostA, "", "")
 	h.armCrashWindow(sc, 1)
 
+	var busyServeHits atomic.Int32
 	h.onExec = func(cmd string) (bool, string, uint32) {
 		if strings.Contains(cmd, " serve ") && serveBusy.Load() {
+			busyServeHits.Add(1)
 			return true, "error=busy\ndetail=lock held\n", 1
 		}
 		return false, "", 0
 	}
 
-	// Trigger rollback: stop succeeds, serve keeps returning busy until rollbackTimeout (80ms) expires.
+	// Trigger rollback: stop succeeds, serve keeps returning busy until rollbackTimeout (250ms) expires.
 	sc.mu.Lock()
 	oldCl := sc.client
 	sc.mu.Unlock()
 	h.daemon.DropAllClients()
 
-	// Wait for rollback timeout to finish (at least one stop happened and serve returned busy).
-	waitCond(t, 5*time.Second, "rollback stopped daemon and timed out on busy", func() bool {
+	// Wait for rollback to stop daemon and hit busy on serve, then let rollbackTimeout expire.
+	waitCond(t, 5*time.Second, "rollback stopped daemon and hit busy on serve", func() bool {
 		stops, _ := h.counts()
-		return stops >= 1
+		return stops >= 1 && busyServeHits.Load() >= 1
 	})
-	// Release the busy lock so normal recovery can succeed once rollback hands off to it.
-	time.Sleep(110 * time.Millisecond)
+	// Release the busy lock after rollbackTimeout expires so normal recovery succeeds.
+	time.Sleep(300 * time.Millisecond)
 	serveBusy.Store(false)
 
 	waitCond(t, 5*time.Second, "normal recovery took over after rollback timeout", func() bool {

@@ -197,20 +197,6 @@ func (m *Manager) cancelConnWork(sc *sharedConn, cancelRecovery, cancelRollback 
 	m.mu.Unlock()
 }
 
-// cancelAccountRecoveriesLocked cancels per-connection recoveries matching acct.
-// An invalid acct is a no-op so a host without a fingerprint never cancels other accounts.
-// Caller holds m.mu.
-func (m *Manager) cancelAccountRecoveriesLocked(acct accountKey) {
-	if !acct.valid() {
-		return
-	}
-	for k, sc := range m.conns {
-		if sc != nil && k.account() == acct {
-			m.cancelConnRecovery(sc)
-		}
-	}
-}
-
 // cancelAllRecoveriesLocked cancels per-connection recoveries across all accounts.
 // Caller holds m.mu.
 func (m *Manager) cancelAllRecoveriesLocked() {

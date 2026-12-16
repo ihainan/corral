@@ -34,7 +34,7 @@ func TestAccountLaneSerializesAndFlushesCallbacksOutOfLane(t *testing.T) {
 }
 
 func TestAccountLaneCancelledRecoveryWhileQueuedDoesNotRun(t *testing.T) {
-	laneWait := make(chan struct{})
+	laneWait := make(chan struct{}, 1)
 	mgr := NewManager(ManagerConfig{
 		GatewayID: "gw-lane-unit-2",
 		OnLaneWait: func(_, _ string) {

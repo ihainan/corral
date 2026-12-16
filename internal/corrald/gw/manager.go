@@ -758,7 +758,7 @@ func (m *Manager) abortConnectAdminDisabled(cl *Client, hello *proto.HelloResult
 	return ErrAdminDisabled
 }
 
-func (m *Manager) applyProtoMismatch(opID string, adopt bool, hostID int64, ch *store.CorraldHost, ver string, rel int64, detail string) {
+func (m *Manager) applyProtoMismatch(opID string, adopt bool, hostID int64, ch *store.CorraldHost, ver string, rel int64, detail string) bool {
 	lastErr := encodeLastError(&OpFailure{Code: proto.ErrProtoMismatch, Detail: detail})
 	if opID != "" {
 		ch.State = StateIncompatible
@@ -767,10 +767,12 @@ func (m *Manager) applyProtoMismatch(opID string, adopt bool, hostID int64, ch *
 			ch.Release = rel
 		}
 		ch.LastError = lastErr
-		_, _ = m.store.UpdateCorraldHostIfOp(context.Background(), ch, opID, true)
+		updated, _ := m.store.UpdateCorraldHostIfOp(context.Background(), ch, opID, true)
+		return updated
 	} else if !adopt {
 		_, _ = m.store.SetCorraldIncompatibleIfIdle(context.Background(), hostID, ver, rel, lastErr)
 	}
+	return true
 }
 
 func (m *Manager) recordFailedReleaseAll(ctx context.Context, sshClient *ssh.Client, sc *sharedConn, probe *HostProbe, hostID int64, ch *store.CorraldHost, rel int64, reason string) {
@@ -2710,11 +2712,8 @@ func (m *Manager) DeleteHostCleanup(ctx context.Context, userID, hostID int64, c
 	if removeCorrald {
 		m.cancelAndWaitOps(ctx, hostID, acct, OpInstall, OpUpdate)
 		_ = m.store.CancelActiveCorraldOps(ctx, hostID, store.CorraldAccountKey(fingerprint, sshUser), "host_deleted")
-		if acct.valid() {
-			m.mu.Lock()
-			m.cancelAccountRecoveriesLocked(acct)
-			m.cancelLaneLocked(m.lanes[acct], nil, true, true, false)
-			m.mu.Unlock()
+		if sc := m.sharedConnForHost(hostID, fingerprint, sshUser); sc != nil {
+			m.cancelConnWork(sc, true, true)
 		}
 	} else {
 		m.cancelAndWaitOps(ctx, hostID, accountKey{}, OpInstall, OpUpdate)
@@ -3217,17 +3216,6 @@ func (m *Manager) runInstallWithSSH(ctx context.Context, rop *runningOp, op *sto
 	setStep := func(step string) { m.setOpStep(rop, op, step) }
 	isCancelled := func() bool { return m.isOpCancelled(rop) }
 
-	setStep("check")
-	probe, err := m.probeHost(ctx, sshClient)
-	if err != nil {
-		if isCancelled() {
-			m.finishOpCancelled(op, ch)
-			return
-		}
-		m.finishOpFail(op, ch, &OpFailure{Code: "disconnected", Detail: err.Error()})
-		return
-	}
-	bin, vfail := ValidateProbe(probe, dist)
 	failOutsideLane := func(fail *OpFailure) {
 		if !rejectPaused {
 			m.finishOpFail(op, ch, fail)
@@ -3243,6 +3231,17 @@ func (m *Manager) runInstallWithSSH(ctx context.Context, rop *runningOp, op *sto
 			return nil
 		})
 	}
+	setStep("check")
+	probe, err := m.probeHost(ctx, sshClient)
+	if err != nil {
+		if isCancelled() {
+			m.finishOpCancelled(op, ch)
+			return
+		}
+		failOutsideLane(&OpFailure{Code: "disconnected", Detail: err.Error()})
+		return
+	}
+	bin, vfail := ValidateProbe(probe, dist)
 	if vfail != nil {
 		failOutsideLane(vfail)
 		return
@@ -4368,14 +4367,18 @@ func (m *Manager) attachAndHelloOptLocked(
 		_ = client.Close()
 		var rpcErr *proto.RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrProtoMismatch {
-			m.applyProtoMismatch(opID, adoptIfAbsent, hostID, ch, "", 0, rpcErr.Message)
+			if !m.applyProtoMismatch(opID, adoptIfAbsent, hostID, ch, "", 0, rpcErr.Message) {
+				return errHostOrOpGone
+			}
 		}
 		return err
 	}
 	if !proto.ProtocolInRange(hello.Protocol, m.protoMin, m.protoMax) {
 		_ = client.Close()
-		m.applyProtoMismatch(opID, adoptIfAbsent, hostID, ch, hello.Version, hello.Release,
-			fmt.Sprintf("protocol %d outside [%d,%d]", hello.Protocol, m.protoMin, m.protoMax))
+		if !m.applyProtoMismatch(opID, adoptIfAbsent, hostID, ch, hello.Version, hello.Release,
+			fmt.Sprintf("protocol %d outside [%d,%d]", hello.Protocol, m.protoMin, m.protoMax)) {
+			return errHostOrOpGone
+		}
 		return &proto.RPCError{Code: proto.ErrProtoMismatch, Message: "daemon protocol out of gateway range"}
 	}
 
@@ -4663,6 +4666,34 @@ func (m *Manager) attachAndHelloOptLocked(
 			fcancel()
 		}
 		m.detachHostLocked(hostID, key, true, fx)
+		if client != nil && !client.Closed() {
+			var rel func()
+			hasPeers := false
+			m.mutateWatchStateFX(sc, nil, fx, func() {
+				if sc.client == client {
+					sc.clearWatchStateLocked()
+					sc.client = nil
+					if sc.sshClient == sshClient {
+						sc.sshClient = nil
+						rel = sc.sshRelease
+						sc.sshRelease = nil
+					}
+				}
+				hasPeers = len(sc.hostRefs) > 0
+			})
+			_ = client.closeByUs()
+			if rel != nil {
+				rel()
+			}
+			if hasPeers && m.isConnRegistered(sc) {
+				if _, rerr := m.reconnectSharedConnLocked(ctx, sc, nil, nil, 0, fx); rerr != nil && m.trackBG() {
+					go func() {
+						defer m.wg.Done()
+						m.handleUnexpectedDisconnect(sc)
+					}()
+				}
+			}
+		}
 		return errHostOrOpGone
 	}
 	m.cancelConnRecovery(sc)
@@ -5279,6 +5310,8 @@ func (m *Manager) handleClientDisconnectOpt(sc *sharedConn, client *Client, requ
 		}
 
 		sc.mu.Lock()
+		// Known limitation: a second crash of the same version is not counted when a
+		// Retry restarted it and replaced sc.client while this disconnect was deferred.
 		if requireCurrent && client != nil && sc.client != client {
 			sc.mu.Unlock()
 			return nil
@@ -5412,6 +5445,8 @@ func (m *Manager) runRecoveryLoop(recCtx context.Context, sc *sharedConn, skipIf
 			// Known limitation: if a shared-conn peer starts Retry (causing recovery to
 			// exit here) and is then paused before Retry finishes, remaining peers are
 			// not automatically re-queued for recovery.
+			// Known limitation: an isolated sibling's recovery does not re-check whether
+			// an account-wide uninstall just reset its DB row to off before restarting.
 			if jobCtx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) || m.hasRunningOpForConn(sc) {
 				if recCtx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) || m.hasRunningOpForConn(sc) {
 					done = true
@@ -5465,6 +5500,9 @@ func (m *Manager) runRecoveryLoop(recCtx context.Context, sc *sharedConn, skipIf
 					return nil
 				}
 				now := time.Now().Unix()
+				// Known limitation: an uninstall op ID written across all rows of the same
+				// account blocks UpdateCorraldRunningIfIdle for an isolated sibling that
+				// recovers while that op ID remains set.
 				for _, ref := range activeRefs {
 					_, _ = m.store.UpdateCorraldRunningIfIdle(
 						context.Background(), ref.HostID, sc.key.Fingerprint, sc.key.Username, m.gatewayID,
