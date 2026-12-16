@@ -8,14 +8,19 @@ import { canEndRemoteSession } from './endSessionPolicy'
 
 // Returns the route to navigate to after closing a single tab, or null when
 // the closed tab is not the currently active tab (so the user stays put).
+// When liveTabs is provided, only neighbours still present in liveTabs are
+// considered (preserving the order captured at close-click time).
 export function nextRouteAfterClosingTab(
   tabs: ReadonlyArray<Pick<SessionInfo, 'id' | 'host_id'>>,
   closedId: string,
   currentId: string,
+  liveTabs?: ReadonlyArray<Pick<SessionInfo, 'id' | 'host_id'>>,
 ): string | null {
   if (closedId !== currentId) return null
-  const i = tabs.findIndex((s) => s.id === closedId)
-  const rest = tabs.filter((s) => s.id !== closedId && s.host_id !== 0)
+  const liveIds = liveTabs ? new Set(liveTabs.filter((s) => s.host_id !== 0).map((s) => s.id)) : null
+  const base = liveIds ? tabs.filter((s) => s.id === closedId || liveIds.has(s.id)) : tabs
+  const i = base.findIndex((s) => s.id === closedId)
+  const rest = base.filter((s) => s.id !== closedId && s.host_id !== 0)
   const next = rest[Math.min(Math.max(i, 0), rest.length - 1)]
   return next ? '/t/' + next.id : '/t'
 }

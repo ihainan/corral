@@ -45,8 +45,8 @@ import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
 import { useCode } from '../terminal/CodeDialog'
-import { noteCachedHosts, noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
-import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
+import { beginSessionsFetch, noteCachedHosts, noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
+import { onPushAgents, onPushSessionState, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer } from '../terminal/pushEventsLogic'
 import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
@@ -166,16 +166,27 @@ export function HostsPage() {
       },
     })
     let sessAt = 0
+    let sessFetchedAt = 0
+    let sessInst: string | null = null
+    let sessAuthGen = 0
+    let sessReqId = 0
     let sessReqSeq = 0
     const sessionsCtl = createLoadRetryController<SessionInfo[]>({
       load: (signal) => {
         sessAt = 0
+        sessReqId = beginSessionsFetch()
+        sessFetchedAt = Date.now()
+        sessInst = null
+        sessAuthGen = authGen()
         sessReqSeq = sessionsUpdateSeq()
         return api<SessionInfo[]>('GET', '/api/sessions', undefined, {
           timeoutMs: 15000,
           signal,
           noEarlyRetry: true,
-          onResponse: (r) => (sessAt = readAt(r)),
+          onResponse: (r) => {
+            sessAt = readAt(r)
+            sessInst = r.headers.get('X-Corral-Instance')
+          },
         })
       },
       hasData: () => sessLoadedRef.current,
@@ -184,7 +195,7 @@ export function HostsPage() {
       getAuthGen: authGen,
       onSuccess: (x) => {
         if (!Array.isArray(x)) throw new Error('invalid sessions payload')
-        if (noteSessions(x, sessAt) || !sessLoadedRef.current) {
+        if (noteSessions(x, sessAt, { reqId: sessReqId, fetchedAt: sessFetchedAt, instance: sessInst, signedIn: sessAuthGen }) || !sessLoadedRef.current) {
           sessLoadedRef.current = true
           setSessions(x)
           setSessLoaded(true)
@@ -243,11 +254,13 @@ export function HostsPage() {
       },
     })
     const offAgents = onPushAgents(() => coalescer.trigger())
+    const offSessionState = onPushSessionState(() => coalescer.trigger())
     return () => {
       document.removeEventListener('visibilitychange', onResume)
       window.removeEventListener('online', onResume)
       clearInterval(timer)
       offAgents()
+      offSessionState()
       coalescer.cancel()
       unbindHosts()
       unbindSessions()

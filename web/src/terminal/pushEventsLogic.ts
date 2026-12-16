@@ -84,8 +84,10 @@ export const CONVO_POLL_MORE = 300
 
 export const AGENTS_VISIBLE_DEFAULT = 15000
 export const AGENTS_HIDDEN_DEFAULT = 30000
+export const AGENTS_IDLE_UNCOVERED_POLL = 10000
 export const AGENTS_COVERED_POLL = 60000
 export const AGENTS_COALESCE_MS = 300
+export const AGENTS_COVER_GAIN_THROTTLE_MS = 2500
 
 export const PUSH_PING_EVERY = 30000
 export const PUSH_PONG_TIMEOUT = 10000
@@ -239,30 +241,126 @@ export function convoNextPollDelay(opts: {
   return opts.active ? CONVO_POLL_ACTIVE : CONVO_POLL_DEFAULT
 }
 
-export function agentsNextPollDelay(opts: {
-  defaultEvery: number
-  hidden: boolean
-  allCovered: boolean
-}): number {
+// Single explicit rule for slowing /api/sessions polling:
+// Slower delays (60s when every visible host is covered, or 10s when every
+// host with active sessions or exited records is covered while some idle host
+// is uncovered / host list unknown / empty) may be used ONLY while the list is
+// known to be current — i.e., the last SUCCESSFUL list request STARTED strictly
+// after the latest moment at which something could have been missed (push
+// first/re-connect, host gaining push cover, any agents/session_state hint,
+// page visible/online) and did not fail. Otherwise a catch-up read is due at
+// once (coalesced), and until it succeeds the normal fast interval applies.
+export interface SessionsFreshnessState {
+  seq: number
+  dirtySeq: number
+  lastSuccessStartSeq: number
+  lastFailed: boolean
+}
+
+export function createSessionsFreshness(): SessionsFreshnessState {
+  return { seq: 0, dirtySeq: 0, lastSuccessStartSeq: 0, lastFailed: false }
+}
+
+export function markSessionsDirty(state: SessionsFreshnessState): SessionsFreshnessState {
+  const seq = state.seq + 1
+  return { ...state, seq, dirtySeq: seq }
+}
+
+export function beginSessionsRead(state: SessionsFreshnessState): {
+  state: SessionsFreshnessState
+  startSeq: number
+} {
+  const seq = state.seq + 1
+  return { state: { ...state, seq }, startSeq: seq }
+}
+
+export function succeedSessionsRead(
+  state: SessionsFreshnessState,
+  startSeq: number,
+): SessionsFreshnessState {
+  return {
+    ...state,
+    lastSuccessStartSeq: Math.max(state.lastSuccessStartSeq, startSeq),
+    lastFailed: false,
+  }
+}
+
+export function failSessionsRead(state: SessionsFreshnessState): SessionsFreshnessState {
+  return { ...state, lastFailed: true }
+}
+
+export function isSessionsListCurrent(state: SessionsFreshnessState): boolean {
+  return state.lastSuccessStartSeq > 0 && state.lastSuccessStartSeq > state.dirtySeq && !state.lastFailed
+}
+
+export function needsSessionsCatchUp(state: SessionsFreshnessState): boolean {
+  return state.dirtySeq > 0 && state.lastSuccessStartSeq <= state.dirtySeq
+}
+
+export interface AgentsPollCoverageOpts {
+  connected: boolean
+  sessionsLoaded?: boolean
+  visibleHostsLoaded?: boolean
+  visibleHosts?: number[]
+  sessionHosts: number[]
+  exitedHosts?: number[]
+  isHostCovered: (hostId: number) => boolean
+}
+
+// Three-step polling interval for /api/sessions:
+// - 60s (AGENTS_COVERED_POLL): list current, push connected, visible hosts
+//   loaded, at least one host, and EVERY visible, session, and exited host
+//   covered (matching origin/main).
+// - 10s (AGENTS_IDLE_UNCOVERED_POLL): list current, push connected, every host
+//   with active sessions or exited records covered, while some idle visible
+//   host is uncovered (or visible hosts are not yet loaded, or there are no
+//   hosts). Never faster than defaultEvery.
+// - defaultEvery: otherwise. Hidden tabs always use AGENTS_HIDDEN_DEFAULT.
+export function agentsNextPollDelay(
+  opts:
+    | {
+        defaultEvery: number
+        hidden: boolean
+        allCovered: boolean
+        activeCovered?: boolean
+        current?: boolean
+      }
+    | ({
+        defaultEvery: number
+        hidden: boolean
+        current?: boolean
+      } & AgentsPollCoverageOpts),
+): number {
   if (opts.hidden) return AGENTS_HIDDEN_DEFAULT
-  if (opts.allCovered) return AGENTS_COVERED_POLL
+  if (opts.current === false) return opts.defaultEvery
+  if ('isHostCovered' in opts) {
+    if (!opts.connected || opts.sessionsLoaded === false) return opts.defaultEvery
+    for (const id of opts.sessionHosts) {
+      if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return opts.defaultEvery
+    }
+    if (opts.exitedHosts) {
+      for (const id of opts.exitedHosts) {
+        if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return opts.defaultEvery
+      }
+    }
+    if (allVisibleHostsCovered(opts)) return Math.max(opts.defaultEvery, AGENTS_COVERED_POLL)
+    return Math.max(opts.defaultEvery, AGENTS_IDLE_UNCOVERED_POLL)
+  }
+  if (opts.allCovered) return Math.max(opts.defaultEvery, AGENTS_COVERED_POLL)
+  if (opts.activeCovered) return Math.max(opts.defaultEvery, AGENTS_IDLE_UNCOVERED_POLL)
   return opts.defaultEvery
 }
 
 // List polling slows to 60s ONLY when the push channel is connected, the
-// visible host list has been loaded, there is at least one visible/session
-// host, and EVERY single one of them is in cover.
-export function allVisibleHostsCovered(opts: {
-  connected: boolean
-  visibleHostsLoaded: boolean
-  visibleHosts: number[]
-  sessionHosts: number[]
-  isHostCovered: (hostId: number) => boolean
-}): boolean {
-  if (!opts.connected || !opts.visibleHostsLoaded) return false
+// session list and visible host list have been loaded, there is at least one
+// visible/session/exited host, and EVERY single one of them (including idle
+// hosts) is in cover.
+export function allVisibleHostsCovered(opts: AgentsPollCoverageOpts): boolean {
+  if (!opts.connected || !opts.visibleHostsLoaded || opts.sessionsLoaded === false) return false
   const all = new Set<number>()
-  for (const id of opts.visibleHosts) if (Number.isFinite(id) && id > 0) all.add(id)
+  for (const id of opts.visibleHosts ?? []) if (Number.isFinite(id) && id > 0) all.add(id)
   for (const id of opts.sessionHosts) if (Number.isFinite(id) && id > 0) all.add(id)
+  for (const id of opts.exitedHosts ?? []) if (Number.isFinite(id) && id > 0) all.add(id)
   if (all.size === 0) return false
   for (const id of all) {
     if (!opts.isHostCovered(id)) return false

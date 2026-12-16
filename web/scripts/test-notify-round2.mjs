@@ -214,7 +214,7 @@ async function runUnitRepros() {
       `export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`,
     )
     const pushLogicStub = toDataUrl(
-      `export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ bump: () => {}, clear: () => {} })\n`,
+      `export const AGENTS_COVER_GAIN_THROTTLE_MS = 2500; export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ bump: () => {}, clear: () => {}, trigger() {}, cancel() {} }); export const createSessionsFreshness = () => ({ seq: 0, dirtySeq: 0, lastSuccessStartSeq: 0, lastFailed: false }); export const markSessionsDirty = (s) => s; export const beginSessionsRead = (s) => ({ state: s, startSeq: 1 }); export const succeedSessionsRead = (s) => s; export const failSessionsRead = (s) => s; export const isSessionsListCurrent = () => false; export const needsSessionsCatchUp = () => false\n`,
     )
     const askScreenStub = toDataUrl(`export const readAskScreen = () => null\n`)
     const menuStub = toDataUrl(`export const asksQuestion = () => false; export const choices = () => []; export const codexAsk = () => null; export const devinAsk = () => null; export const promptBlock = () => null; export const question = () => ''\n`)
@@ -495,10 +495,10 @@ async function runUnitRepros() {
       }
       return null
     }
-    const loadInit = findVarInit(compFn.body.statements, 'load')
+    const applyFeedInit = findVarInit(compFn.body.statements, 'applyFeed')
     const keepTabsInit = findVarInit(compFn.body.statements, 'keepTabs')
-    assert.ok(loadInit && keepTabsInit, 'expected load and keepTabs in TerminalTabs.tsx')
-    const js = transpile(`const load = ${loadInit}\nconst keepTabs = ${keepTabsInit}`)
+    assert.ok(applyFeedInit && keepTabsInit, 'expected applyFeed and keepTabs in TerminalTabs.tsx')
+    const js = transpile(`const applyFeed = ${applyFeedInit}\nconst keepTabs = ${keepTabsInit}`)
 
     const S1 = { id: 'aaaa1111aaaa1111aaaa1111aaaa1111', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work' }
     let serverInst = 'inst-1'
@@ -506,21 +506,23 @@ async function runUnitRepros() {
     let keptStore = null
     const postCalls = []
     let keepPromise = Promise.resolve()
+    let feedSeq = 0
 
     const env = {
       useCallback: (fn) => fn,
-      loading: { current: 'no' },
+      sessionsLoadedRef: { current: false },
       instanceRef: { current: null },
       userRef: { current: undefined },
       userGen: { current: -1 },
       reopening: { current: false },
+      leftRef: { current: false },
+      pendingKeepTabsRef: { current: null },
+      mountedReqIdRef: { current: 0 },
       endedAt: { current: new Map() },
       loadRef: { current: () => {} },
       authGen: () => 1,
-      readAt: () => 1000,
-      sessionsUpdateSeq: () => 0,
-      noteSessions: () => true, // (the list is accepted: no newer one was shown)
       isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+      isExplicitlyClosedSession: () => false,
       inPlace: (x) => x,
       markRead: () => {},
       setSessions: () => {},
@@ -550,10 +552,32 @@ async function runUnitRepros() {
         return {}
       },
     }
-    const { load, keepTabs } = new Function('env', `with (env) {\n${js}\nreturn { load, keepTabs }\n}`)(env)
-    env.loadRef.current = () => load()
+    const { applyFeed, keepTabs } = new Function('env', `with (env) {\n${js}\nreturn { applyFeed, keepTabs }\n}`)(env)
+    const poll = () => {
+      const fetchedAt = Date.now()
+      let inst = null
+      void env.api('GET', '/api/sessions', undefined, {
+        onResponse: (r) => {
+          inst = r.headers.get('X-Corral-Instance')
+        },
+      }).then((raw) => {
+        feedSeq++
+        applyFeed({
+          raw,
+          sessions: raw,
+          failed: false,
+          error: null,
+          fetchedAt,
+          readAtGw: 1000,
+          instance: inst,
+          signedIn: env.authGen(),
+          seq: feedSeq,
+        })
+      })
+    }
+    env.loadRef.current = () => poll()
     const runPoll = async () => {
-      load()
+      poll()
       await new Promise((r) => setTimeout(r, 60))
       await keepPromise
     }
@@ -869,13 +893,13 @@ async function runUnitRepros() {
       }
       return null
     }
-    const loadInit = findVarInit(compFn.body.statements, 'load')
+    const applyFeedInit = findVarInit(compFn.body.statements, 'applyFeed')
     const keepTabsInit = findVarInit(compFn.body.statements, 'keepTabs')
     const endTabInit = findVarInit(compFn.body.statements, 'endTab')
     const applyBatchClosedInit = findVarInit(compFn.body.statements, 'applyBatchClosed')
-    assert.ok(loadInit && keepTabsInit && endTabInit && applyBatchClosedInit, 'expected load, keepTabs, endTab, applyBatchClosed in TerminalTabs.tsx')
+    assert.ok(applyFeedInit && keepTabsInit && endTabInit && applyBatchClosedInit, 'expected applyFeed, keepTabs, endTab, applyBatchClosed in TerminalTabs.tsx')
     const js = transpile(
-      `const load = ${loadInit}\nconst keepTabs = ${keepTabsInit}\nconst endTab = ${endTabInit}\nconst applyBatchClosed = ${applyBatchClosedInit}`,
+      `const applyFeed = ${applyFeedInit}\nconst keepTabs = ${keepTabsInit}\nconst endTab = ${endTabInit}\nconst applyBatchClosed = ${applyBatchClosedInit}`,
     )
 
     const S1 = { id: 'aaaa1111aaaa1111aaaa1111aaaa1111', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work1' }
@@ -885,26 +909,29 @@ async function runUnitRepros() {
     let serverList = [S1, S2, S3]
     let keptStore = null
     const postCalls = []
+    let feedSeq = 0
 
     const env = {
       useCallback: (fn) => fn,
-      loading: { current: 'no' },
+      sessionsLoadedRef: { current: false },
       instanceRef: { current: null },
       userRef: { current: undefined },
       userGen: { current: -1 },
       reopening: { current: false },
+      leftRef: { current: false },
+      pendingKeepTabsRef: { current: null },
+      mountedReqIdRef: { current: 0 },
       endedAt: { current: new Map() },
       loadRef: { current: () => {} },
       tabsRef: { current: [S1, S2, S3] },
       currentRef: { current: S1.id },
+      prePushTabsRef: { current: null },
       nextRouteAfterClosingTab: () => null,
       nextRouteAfterBatchClose: () => null,
       navigate: () => {},
       authGen: () => 1,
-      readAt: () => 1000,
-      sessionsUpdateSeq: () => 0,
-      noteSessions: () => true, // (the list is accepted: no newer one was shown)
       isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+      isExplicitlyClosedSession: () => false,
       inPlace: (x) => x,
       markRead: () => {},
       setSessions: () => {},
@@ -934,12 +961,34 @@ async function runUnitRepros() {
         return {}
       },
     }
-    const { load, endTab, applyBatchClosed } = new Function('env', `with (env) {\n${js}\nreturn { load, endTab, applyBatchClosed }\n}`)(env)
-    env.loadRef.current = () => load()
+    const { applyFeed, endTab, applyBatchClosed } = new Function('env', `with (env) {\n${js}\nreturn { applyFeed, endTab, applyBatchClosed }\n}`)(env)
+    const poll = () => {
+      const fetchedAt = Date.now()
+      let inst = null
+      void env.api('GET', '/api/sessions', undefined, {
+        onResponse: (r) => {
+          inst = r.headers.get('X-Corral-Instance')
+        },
+      }).then((raw) => {
+        feedSeq++
+        applyFeed({
+          raw,
+          sessions: raw,
+          failed: false,
+          error: null,
+          fetchedAt,
+          readAtGw: 1000,
+          instance: inst,
+          signedIn: env.authGen(),
+          seq: feedSeq,
+        })
+      })
+    }
+    env.loadRef.current = () => poll()
     const settle = () => new Promise((r) => setTimeout(r, 80))
 
     // Initial poll on inst-1 records S1, S2, S3 in keptStore.
-    load()
+    poll()
     await settle()
     assert.equal(keptStore?.instance, 'inst-1')
     assert.equal(keptStore?.tabs?.length, 3)
@@ -1107,7 +1156,7 @@ async function runUnitRepros() {
     const loadRetryStub = toDataUrl(`export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, markLoaded() {}, reset() {}, cancel() {}, isAutoRetrying: () => false, isFatalStopped: () => false, isInFlight: () => false }); export const isRetryableBootError = () => false\n`)
     const prefsStub = toDataUrl(`export const getPrefs = () => ({ notifySubagents: 'needs', notifyNeeds: true }); export const usePrefs = getPrefs\n`)
     const pushStub = toDataUrl(`export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`)
-    const pushLogicStub = toDataUrl(`export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} })\n`)
+    const pushLogicStub = toDataUrl(`export const AGENTS_COVER_GAIN_THROTTLE_MS = 2500; export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ trigger() {}, cancel() {} }); export const createSessionsFreshness = () => ({ seq: 0, dirtySeq: 0, lastSuccessStartSeq: 0, lastFailed: false }); export const markSessionsDirty = (s) => s; export const beginSessionsRead = (s) => ({ state: s, startSeq: 1 }); export const succeedSessionsRead = (s) => s; export const failSessionsRead = (s) => s; export const isSessionsListCurrent = () => false; export const needsSessionsCatchUp = () => false\n`)
     const askScreenStub = toDataUrl(`export const readAskScreen = () => null\n`)
     const menuStub = toDataUrl(`export const asksQuestion = () => false; export const choices = () => []; export const codexAsk = () => null; export const devinAsk = () => null; export const promptBlock = () => null; export const question = () => ''\n`)
     const sideStateUrl = toDataUrl(transpile(readSrc('../src/terminal/sideState.ts')))
