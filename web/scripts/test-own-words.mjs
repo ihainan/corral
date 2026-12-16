@@ -354,6 +354,27 @@ await run('ownWordsPropagatesNonScreenChangedRefusals', async () => {
   }
 })
 
+await run('amendOpenedByTabThenRefusedIsFinishedInTheTerminal', async () => {
+  const { ApiError } = await import(apiURL)
+  const perm = (yes) => ['────────────────────────────────────────', ' Bash command', '   echo hi', ' Do you want to proceed?', ` ❯ 1. ${yes}`, '   2. No', ' Esc to cancel · Tab to amend'].join('\n')
+  let cur = { text: perm('Yes'), digest: 'd1' }
+  const target = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => cur,
+    reply: async () => {
+      cur = { text: perm('Yes, and tell Claude what to do next'), digest: 'd2' }
+    },
+    fill: async () => {
+      throw new ApiError(409, 'check_failed', 'x')
+    },
+  }
+  await assert.rejects(
+    () => ownWords(target, cur, permissionAmend(1, true), 'be careful', () => true),
+    (e) => e instanceof ApiError && e.code === 'partial_sent' && e.extra?.keys_sent === 1 && e.extra?.detail === 'check_failed',
+  )
+})
+
 await run('claudeApprovalAmendUsesSingleInputWithTwoButtonsAndHidesThirdForm', () => {
   const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
   const askCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/askCard.tsx', import.meta.url)), 'utf8')
@@ -468,6 +489,38 @@ await run('extractAskRegionSupportsSingleMultiAndWrappedTabBars', () => {
   // (4) Cursor symbol in header prose must reject extractAskRegion (parity with Go AskDialogBounds).
   const badHeader = wrappedTabs.replace('  │ 切换期间采用什么日志级别？', '  ❯ fake cursor in header')
   assert.equal(extractAskRegion(badHeader), null, 'cursor symbol in header must reject extractAskRegion')
+})
+
+await run('item10_checkFailedAfterClearingOldDraftThrowsFilledNotNothingSent', async () => {
+  const sWithOldDraft = [
+    '────────────────────────────────────────',
+    '  Ask · Port',
+    '',
+    '  Which port?',
+    '    1. [ ] 8080',
+    '    2. [ ] 3000',
+    '  ❯ 3. [✔] old custom draft',
+    '       Submit',
+    '',
+    '  space to toggle · esc to cancel',
+  ].join('\n')
+  const sCleared = sWithOldDraft.replace('  ❯ 3. [✔] old custom draft', '  ❯ 3. [ ] Type something else')
+  let cleared = false
+  const target = {
+    agent: 'claude',
+    screen: async () => ({ text: cleared ? sCleared : sWithOldDraft, digest: cleared ? 'd2' : 'd1' }),
+    reply: async () => {
+      cleared = true
+    },
+    fill: async () => {
+      throw new ApiError(409, 'check_failed', 'could not verify agent')
+    },
+  }
+  await assert.rejects(
+    () => ownWords(target, { text: sWithOldDraft, digest: 'd1' }, questionOwn(3, { multi: true, submit: false }), 'new custom', () => true),
+    (err) => err instanceof Filled,
+    'after clearing an existing draft, a later 409 check_failed must throw Filled instead of raw check_failed ("nothing was sent")',
+  )
 })
 
 if (failures.length) {

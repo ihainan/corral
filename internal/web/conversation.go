@@ -188,7 +188,11 @@ var (
 	errPaneUnverified = errors.New("pane ownership could not be verified")
 )
 
-const exitTmuxPaneMoved = 22
+const (
+	exitTmuxPaneMoved    = 22
+	exitCheckFailed      = 24
+	exitCheckFailedTyped = 27
+)
 
 func isPaneMovedExit(err error) bool {
 	var exitErr *sshx.ExitError
@@ -7580,7 +7584,35 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	s.convoPressWithBody(w, r, what, sess, b, err)
 }
 
+var (
+	sendCheckFailedMaxRetries  = 2
+	sendCheckFailedRetryDelay  = 300 * time.Millisecond
+	sendCheckFailedRetryWindow = 2 * time.Second
+	sendCheckFailedNow         = time.Now
+	sendCheckFailedSleep       = gatedSleep
+)
+
+// convoPressWithBody: a plain message that the host could not check (exit 24,
+// nothing written) is tried again from the start, every check made anew, at
+// most sendCheckFailedMaxRetries times within sendCheckFailedRetryWindow.
 func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
+	deadline := sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
+	tries := sendCheckFailedMaxRetries
+	if what != "send" || b.Queue || err != nil {
+		tries = 0
+	}
+	for n := 0; s.convoPressAttempt(w, r, what, sess, b, err, sendAttempt{repeat: n > 0, last: n >= tries, deadline: deadline}); n++ {
+	}
+}
+
+// sendAttempt: which try of a message this is (convoPressWithBody).
+type sendAttempt struct {
+	repeat   bool // (one was refused before this: what could not be read is no longer let pass)
+	last     bool
+	deadline time.Time
+}
+
+func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error, try sendAttempt) (retry24 bool) {
 	keys := convoKeys[what]
 	var text string
 	var textCode string
@@ -7689,6 +7721,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	replyAgentVersion := ""
 	var replyLogExpected *ReplyRefusalLogExpected
 	defer func() {
+		if retry24 {
+			return
+		}
 		s.perfRecordPress(what, perfStart, outcome, reason, modelsFastKept, sess.HostID)
 		// (Another process found in the pane, by whichever check — this
 		// one's, or a mode's, model's or effort's own on the host: the
@@ -8408,6 +8443,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	var ended sync.WaitGroup
 	answerHeld = true
 	defer func() {
+		if retry24 {
+			ended.Wait()
+			release()
+			unlockAnswer()
+			return
+		}
 		go func() {
 			ended.Wait()
 			release()
@@ -9205,6 +9246,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
 		}
+		if err != nil && try.repeat {
+			ended.Done()
+			reason = "check_failed"
+			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+			return
+		}
 		if err == nil {
 			norm := strings.ReplaceAll(string(res.Out), "\r", "")
 			plain := sgr.ReplaceAllString(norm, "")
@@ -9396,8 +9443,18 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
 		}
-		if plain := sgr.ReplaceAllString(scr, ""); ok && claudeOwner(plain, false) == "main" {
-			if ls, ok := boxDraftLines(scr); ok && len(ls) > 0 {
+		plain := sgr.ReplaceAllString(scr, "")
+		ls, read := boxDraftLines(scr)
+		main := ok && claudeOwner(plain, false) == "main"
+		// (Another thing in its place, an approval say: the host's gate tells which.)
+		if try.repeat && (!ok || (main && !read)) {
+			ended.Done()
+			reason = "check_failed"
+			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+			return
+		}
+		if main {
+			if read && len(ls) > 0 {
 				d := strings.Join(ls, " ")
 				if what == "send" && boxSame(ls, text) && boxDigest(plain) != "" {
 					inBox, gate, press = true, "box:"+boxDigest(plain), []string{"enter"}
@@ -9506,6 +9563,13 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	var outBytes []byte
 	runOnce := func(rel func()) ([]byte, error) {
 		refusalMeta = nil
+		if try.repeat && (r.Context().Err() != nil || sendCheckFailedNow().After(try.deadline)) {
+			// (Given up on, or too late by now: not sent behind the person's back.)
+			if rel != nil {
+				rel()
+			}
+			return nil, &sshx.ExitError{Status: exitCheckFailed}
+		}
 		return s.runGated(ctx, sess, gatedReq{
 			Gate:              gate,
 			Mode:              sess.CurrentPersistence(),
@@ -9644,7 +9708,16 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		if refusalMeta != nil && refusalMeta.Reason != "" {
 			detail = refusalMeta.Reason
 		}
-		writeErrorExtra(w, http.StatusConflict, "partial_sent", "some keys were already sent before the prompt changed; check the terminal", map[string]any{
+		msg := "some keys were already sent before the prompt changed; check the terminal"
+		switch detail {
+		case "check_failed":
+			msg = "some keys were already sent before the agent check failed; check the terminal"
+		case "agent_changed":
+			msg = "some keys were already sent before the agent changed; check the terminal"
+		case "pane_moved":
+			msg = "some keys were already sent before the pane moved; check the terminal"
+		}
+		writeErrorExtra(w, http.StatusConflict, "partial_sent", msg, map[string]any{
 			"keys_sent": replyKeysSent,
 			"stage":     replyStage,
 			"key_index": replyKeyIndex,
@@ -9654,6 +9727,23 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	case errors.As(err, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
 		reason = "pane_moved"
 		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == exitCheckFailed:
+		// (Not OpenCode: which conversation it shows is told by a title that may
+		// be some moments old, and it may be changing right now.)
+		if !try.last && gate != "" && press == nil && !codexQueued && front.agent != "opencode" &&
+			!sendCheckFailedNow().Add(sendCheckFailedRetryDelay).After(try.deadline) &&
+			sendCheckFailedSleep(r.Context(), sendCheckFailedRetryDelay) {
+			retry24 = true
+			return
+		}
+		reason = "check_failed"
+		writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+		return
+	case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailedTyped || (exitErr.Status == 8 && gatedErrorStage(err, refusalMeta) == "after_enter")):
+		outcome = "unknown"
+		reason = "typed_check_failed"
+		writeTypedCheckFailed(w, gatedErrorStage(err, refusalMeta), "text was typed into the pane, but the agent could not be verified before submitting; check the terminal")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		reason = "agent_changed"
@@ -9866,6 +9956,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		}
 		writeError(w, http.StatusBadGateway, "unknown", "it is not known whether the key arrived")
 	}
+	return false
 }
 
 // GET /api/sessions/{id}/conversation/subagent?pane=&agent=<id>&gen=&rev=&older=

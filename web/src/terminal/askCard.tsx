@@ -10,7 +10,7 @@ import { askOptionMatches, askQuestionMatches, readAskScreen, sameWords, type As
 import { choiceText, lasting } from './askText'
 import type { ConvoAsk, ConvoTool } from './conversation'
 import type { ReplyTarget } from './ReplyDialog'
-import { Filled, MaybeSent, NotAsShown, ownOK, ownWords, planChange, questionOwn } from './ownWords'
+import { afterMoves, Filled, MaybeSent, NotAsShown, ownOK, ownWords, planChange, questionOwn } from './ownWords'
 import { normalizeInlineText } from './sendText'
 import { withAlive } from './steadyReply'
 
@@ -215,6 +215,7 @@ export function refusalNeedsTerminal(code: string): boolean {
     case 'menu_unreadable':
     case 'partial_sent':
     case 'typed_not_sent':
+    case 'typed_check_failed':
     case 'corrald_unknown_result':
     case 'not_waiting':
       return true
@@ -285,15 +286,30 @@ export function askRefusalText(e: ApiError): string {
       const n = typeof e.extra?.keys_sent === 'number' && e.extra.keys_sent > 0 ? e.extra.keys_sent : 1
       const rawStage = typeof e.extra?.stage === 'string' ? e.extra.stage : ''
       const keyIdx = typeof e.extra?.key_index === 'number' && e.extra.key_index > 0 ? e.extra.key_index : n
+      const detail = typeof e.extra?.detail === 'string' ? e.extra.detail : ''
       let stage = t('reply.stage.pre_submit')
       if (rawStage === 'before_enter') stage = t('reply.stage.before_enter')
       else if (rawStage === 'before_key') stage = t('reply.stage.before_key', { n: keyIdx })
       else if (rawStage === 'after_key') stage = t('reply.stage.after_key', { n: keyIdx })
-      base = t(n === 1 ? 'reply.partialSentOne' : 'reply.partialSent', { n, stage })
+      if (detail === 'check_failed') {
+        base = t(n === 1 ? 'reply.partialSentCheckFailedOne' : 'reply.partialSentCheckFailed', { n, stage })
+      } else if (detail === 'agent_changed') {
+        base = t(n === 1 ? 'reply.partialSentAgentChangedOne' : 'reply.partialSentAgentChanged', { n, stage })
+      } else if (detail === 'pane_moved') {
+        base = t(n === 1 ? 'reply.partialSentPaneMovedOne' : 'reply.partialSentPaneMoved', { n, stage })
+      } else {
+        base = t(n === 1 ? 'reply.partialSentOne' : 'reply.partialSent', { n, stage })
+      }
       break
     }
     case 'typed_not_sent':
       base = t('reply.typedNotSent')
+      break
+    case 'check_failed':
+      base = t('error.check_failed')
+      break
+    case 'typed_check_failed':
+      base = t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
       break
     case 'corrald_unknown_result':
       base = t('corrald.unknownResult')
@@ -305,6 +321,10 @@ export function askRefusalText(e: ApiError): string {
     default:
       base = errorText(e)
       break
+  }
+  // (Arrow keys of this answer went before the refusal: the cursor moved, nothing chosen.)
+  if (typeof e.extra?.moved === 'number' && !['already_answered', 'not_waiting', 'typed_not_sent', 'typed_check_failed'].includes(e.code)) {
+    base += t('reply.movedNote')
   }
   return appendRefusalRecorded(base, isRefusalRecorded(e))
 }
@@ -353,7 +373,7 @@ export function useDrive(
           void reload()
           return
         }
-        if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent')) {
+        if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent' || e.code === 'typed_check_failed')) {
           setUnsureOn(callId || '?')
           setRefusalCode(e.code)
           setError(askRefusalText(e))
@@ -544,6 +564,7 @@ export async function pickWithEnter(
   let s = now
   let reflows = 0
   let moves = 0
+  let sentKeys = 0
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
     if (!isScreenChanged(e) || reflows >= MAX_REFLOW_RETRIES) return false
     reflows++
@@ -582,7 +603,7 @@ export async function pickWithEnter(
         return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw e
+        throw afterMoves(e, sentKeys)
       }
     }
     if (moves >= 4) throw new Unsure()
@@ -603,10 +624,11 @@ export async function pickWithEnter(
           return !sameQ(rx, q0, log) || !draftOK(rx)
         },
       )
+      sentKeys += keys.length
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
-      throw e
+      throw afterMoves(e, sentKeys)
     }
   }
 }
@@ -621,6 +643,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
   let s = now
   let reflows = 0
   let moves = 0
+  let sentKeys = 0
   const initOpt = q0.options.find((p) => p.n === n)
   let wantTicked: boolean | undefined = initOpt ? !initOpt.ticked : undefined
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
@@ -666,10 +689,11 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
             return !sameQ(rx, q0, log) || !sameAnswerState(rx, baseState)
           },
         )
+        sentKeys += keys.length
         moves++
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw e
+        throw afterMoves(e, sentKeys)
       }
       continue
     }
@@ -701,10 +725,11 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
             return !sameQ(rx, q0, log) || !sameAnswerState(rx, baseState)
           },
         )
+        sentKeys += keys.length
         moves++
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw e
+        throw afterMoves(e, sentKeys)
       }
       continue
     }
@@ -731,7 +756,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
       )
     } catch (e) {
       if (await rereadOnReflow(e)) continue
-      throw e
+      throw afterMoves(e, sentKeys)
     }
   }
 }
@@ -764,6 +789,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
   const total = log ? log.call.asks![log.index].options.length : 0
   // (Submit: the line after the last choice; the cursor on it already, or on a choice.)
   let subMoves = 0
+  let sentKeys = 0
   for (;;) {
     const q = at(s)
     if (!sameInst(s) || !sameQ(q, q0, log) || !sameAnswerState(q, baseState)) throw new NotAsShown()
@@ -772,7 +798,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
         return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw e
+        throw afterMoves(e, sentKeys)
       }
     }
     if (subMoves >= 4) throw new Unsure()
@@ -791,11 +817,12 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
             return !sameQ(rx, q0, log) || !sameAnswerState(rx, baseState)
           },
         )
+        sentKeys += 1
         subMoves++
         continue
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw e
+        throw afterMoves(e, sentKeys)
       }
     }
     const cur = q.options.find((o) => o.cursor)?.n
@@ -820,10 +847,11 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
           return !sameQ(rx, q0, log) || !sameAnswerState(rx, baseState)
         },
       )
+      sentKeys += stepN
       subMoves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
-      throw e
+      throw afterMoves(e, sentKeys)
     }
   }
 }
@@ -913,7 +941,17 @@ export function AskPanel({
       }
     }
     const qNow = at(s)
-    return submitMulti(withAlive(target, alive), s, edited && qNow.kind === 'question' ? qNow : shown, logRef)
+    try {
+      return await submitMulti(withAlive(target, alive), s, edited && qNow.kind === 'question' ? qNow : shown, logRef)
+    } catch (e) {
+      // Once ownWords already changed the terminal draft in this operation, a
+      // later pre-send refusal (such as 409 check_failed) must not claim that
+      // nothing was sent.
+      if (edited && !isCorraldUnknownResult(e) && refused(e)) {
+        throw new Filled()
+      }
+      throw e
+    }
   }
   // (A lone question shown whole with nothing beside: a digit answers it at once.
   // Scrolled/partial prompts navigate with ↑/↓ and Enter so off-screen choices
@@ -1290,6 +1328,7 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
   let s = now
   let reflows = 0
   let moves = 0
+  let sentKeys = 0
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
     if (!isScreenChanged(e) || reflows >= MAX_REFLOW_RETRIES) return false
     reflows++
@@ -1314,7 +1353,7 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
         return await step(target, s, ['enter'], (x) => !sameReview(x, r0), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw e
+        throw afterMoves(e, sentKeys)
       }
     }
     if (moves >= 4) throw new Unsure()
@@ -1331,10 +1370,11 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
         undefined,
         (raw) => !sameInst(raw) || !sameReview(at(raw), r0),
       )
+      sentKeys += keys.length
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
-      throw e
+      throw afterMoves(e, sentKeys)
     }
   }
 }

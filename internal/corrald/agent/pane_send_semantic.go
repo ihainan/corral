@@ -107,6 +107,9 @@ func (r *gatedRun) refusalResult(exit int, stage string, keyIndex, keysSent int,
 		LogExpected:   r.lastLogExpected,
 		Retried:       r.semRetried,
 	}
+	if reason == "check_failed" || reason == "typed_check_failed" {
+		res.CheckLookup = r.checkFailedLookup
+	}
 	if sem != nil {
 		res.PromptRegion = clipPromptRegion(sem.RegionText)
 		res.PromptSummary = sem.SummaryJSON()
@@ -253,6 +256,9 @@ func (r *gatedRun) checkSemInitialGate() int {
 			if r.paneMoved {
 				return nil, exitTmuxPaneMoved, "pane_moved"
 			}
+			if r.checkFailed {
+				return nil, exitCheckFailed, "check_failed"
+			}
 			return nil, 10, "no_screen"
 		}
 		r.recordScreenEvidence(raw)
@@ -282,7 +288,7 @@ func (r *gatedRun) checkSemInitialGate() int {
 		r.curSem = sem
 		return 0
 	}
-	if exitCode == exitTmuxPaneMoved || exitCode == 11 || reason == "prompt_content_mismatch" {
+	if exitCode == exitTmuxPaneMoved || exitCode == exitCheckFailed || exitCode == 11 || reason == "prompt_content_mismatch" {
 		r.refusalReason = reason
 		return exitCode
 	}
@@ -295,15 +301,27 @@ func (r *gatedRun) checkSemInitialGate() int {
 		r.refusalReason = reason
 		return exitCode
 	}
-	if !r.front() {
-		if r.paneMoved {
+	if fc := r.checkFront(); fc.outcome != frontSame {
+		if fc.paneMoved {
 			r.refusalReason = "pane_moved"
 			return exitTmuxPaneMoved
+		}
+		if fc.outcome == frontUnknown {
+			r.refusalReason = "check_failed"
+			return exitCheckFailed
 		}
 		r.refusalReason = "agent_changed"
 		return 3
 	}
 	r.waiting()
+	if r.paneMoved {
+		r.refusalReason = "pane_moved"
+		return exitTmuxPaneMoved
+	}
+	if r.checkFailed {
+		r.refusalReason = "check_failed"
+		return exitCheckFailed
+	}
 	if r.st != "waiting" {
 		r.refusalReason = "not_waiting"
 		return 9
@@ -355,6 +373,8 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 		switch {
 		case errors.Is(err, errMenuPaneMoved):
 			exitCode, reason = exitTmuxPaneMoved, "pane_moved"
+		case errors.Is(err, errMenuCheckFailed):
+			exitCode, reason = exitCheckFailed, "check_failed"
 		case errors.Is(err, errMenuNotInFront):
 			exitCode, reason = 3, "agent_changed"
 		case errors.Is(err, convo.ErrInstanceChanged):
@@ -400,9 +420,12 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 	}
 
 	readScreenFn := func(_ context.Context) (string, error) {
-		if !r.front() {
-			if r.paneMoved {
+		if fc := r.checkFront(); fc.outcome != frontSame {
+			if fc.paneMoved {
 				return "", errMenuPaneMoved
+			}
+			if fc.outcome == frontUnknown {
+				return "", errMenuCheckFailed
 			}
 			return "", errMenuNotInFront
 		}
@@ -411,14 +434,13 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 			if r.paneMoved {
 				return "", errMenuPaneMoved
 			}
+			if r.checkFailed {
+				return "", errMenuCheckFailed
+			}
 			return "", convo.ErrMenuUnreadable
 		}
 		r.recordScreenEvidence(raw)
 		return string(raw), nil
-	}
-
-	if len(r.p.Keys) > 0 {
-		r.typing = true
 	}
 
 	for idx, k := range r.p.Keys {
@@ -441,19 +463,24 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 		}
 
 		if r.p.Mode == "tmux" {
-			if _, ok := r.verifyTmuxOwnership(); !ok {
-				ec := exitTmuxPaneMoved
+			if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+				ec, reason := exitTmuxPaneMoved, "pane_moved"
+				if fc.outcome == frontUnknown {
+					ec, reason = exitCheckFailed, "check_failed"
+				}
 				if keysSent > 0 {
 					ec = exitPartialSent
 				}
-				return r.refusalResult(ec, preStage, keyNum, keysSent, "pane_moved", curSem)
+				return r.refusalResult(ec, preStage, keyNum, keysSent, reason, curSem)
 			}
 		}
-		if !r.front() {
+		if fc := r.checkFront(); fc.outcome != frontSame {
 			ec := 3
 			reason := "agent_changed"
-			if r.paneMoved {
+			if fc.paneMoved {
 				ec, reason = exitTmuxPaneMoved, "pane_moved"
+			} else if fc.outcome == frontUnknown {
+				ec, reason = exitCheckFailed, "check_failed"
 			}
 			if keysSent > 0 {
 				ec = exitPartialSent
@@ -473,8 +500,11 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 				readScreenFn,
 				func(ctx context.Context) error {
 					if r.p.Mode == "tmux" {
-						if _, ok := r.verifyTmuxOwnership(); !ok {
-							return errMenuPaneMoved
+						if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+							if fc.paneMoved {
+								return errMenuPaneMoved
+							}
+							return errMenuCheckFailed
 						}
 					}
 					if err := sendOneKey(ctx, k); err != nil {
@@ -516,8 +546,11 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 			readScreenFn,
 			func(ctx context.Context) error {
 				if r.p.Mode == "tmux" {
-					if _, ok := r.verifyTmuxOwnership(); !ok {
-						return errMenuPaneMoved
+					if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+						if fc.paneMoved {
+							return errMenuPaneMoved
+						}
+						return errMenuCheckFailed
 					}
 				}
 				if err := sendOneKey(ctx, k); err != nil {
@@ -547,8 +580,18 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 	}
 
 	out, rc := r.readFinalScreen()
+	stage := ""
+	if (rc == 8 || rc == exitTmuxPaneMoved) && keysSent > 0 {
+		for _, k := range r.p.Keys {
+			if strings.EqualFold(k, "enter") {
+				rc, stage = afterEnterRead(rc)
+				break
+			}
+		}
+	}
 	return proto.PaneSendResult{
 		Exit:          rc,
+		Stage:         stage,
 		Out:           out,
 		KeysSent:      keysSent,
 		ParserVersion: convo.PromptSemanticVersion,
@@ -621,6 +664,10 @@ func exitCodeToRefusalReason(code int) string {
 		return "pane_moved"
 	case exitPartialSent:
 		return "partial_sent"
+	case exitCheckFailed:
+		return "check_failed"
+	case exitCheckFailedTyped:
+		return "typed_check_failed"
 	default:
 		return "refused"
 	}

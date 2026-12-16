@@ -100,6 +100,16 @@ assert.equal(askRefusalText(new ApiError(409, 'menu_unreadable')), 'error.menu_u
 assert.equal(askRefusalText(new ApiError(409, 'not_waiting')), 'reply.notWaiting')
 assert.equal(askRefusalText(new ApiError(429, 'busy')), 'herdr.busy')
 assert.equal(askRefusalText(new ApiError(409, 'typed_not_sent')), 'reply.typedNotSent')
+assert.equal(askRefusalText(new ApiError(409, 'check_failed')), 'error.check_failed')
+assert.equal(askRefusalText(new ApiError(409, 'typed_check_failed')), 'error.typed_check_failed')
+assert.equal(
+  askRefusalText(new ApiError(409, 'partial_sent', '', { keys_sent: 1, stage: 'before_enter', key_index: 2, detail: 'check_failed' })),
+  'reply.partialSentCheckFailedOne:{"n":1,"stage":"reply.stage.before_enter"}',
+)
+assert.equal(
+  askRefusalText(new ApiError(409, 'partial_sent', '', { keys_sent: 2, stage: 'before_key', key_index: 3, detail: 'check_failed' })),
+  'reply.partialSentCheckFailed:{"n":2,"stage":"reply.stage.before_key:{\\"n\\":3}"}',
+)
 assert.equal(askRefusalText(new ApiError(409, 'corrald_unknown_result')), 'corrald.unknownResult')
 assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'clipped_unverifiable' })), 'reply.cannotVerifyClipped')
 assert.equal(askRefusalText(new ApiError(409, 'cannot_verify', '', { detail: 'multiple_candidates' })), 'reply.cannotVerifyMultiple')
@@ -118,6 +128,8 @@ assert.equal(
 assert.equal(refusalNeedsTerminal('cannot_verify'), true)
 assert.equal(refusalNeedsTerminal('menu_unreadable'), true)
 assert.equal(refusalNeedsTerminal('partial_sent'), true)
+assert.equal(refusalNeedsTerminal('typed_check_failed'), true)
+assert.equal(refusalNeedsTerminal('check_failed'), false)
 assert.equal(refusalNeedsTerminal('typed_not_sent'), true)
 assert.equal(refusalNeedsTerminal('corrald_unknown_result'), true)
 assert.equal(refusalNeedsTerminal('busy'), false)
@@ -343,7 +355,13 @@ const requiredKeys = [
   'reply.cannotVerifyClipped',
   'reply.busy',
   'reply.partialSent',
+  'reply.partialSentCheckFailed',
+  'reply.partialSentAgentChanged',
+  'reply.partialSentPaneMoved',
   'reply.typedNotSent',
+  'error.check_failed',
+  'error.typed_check_failed',
+  'error.typed_check_failed_after_enter',
   'reply.answerInTerminal',
   'admin.auditTabRefusals',
   'admin.refusals.empty',

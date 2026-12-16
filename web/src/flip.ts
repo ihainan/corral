@@ -1,60 +1,88 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react'
 
-// Rows that move by themselves (a poll regroups a list, a row comes in above
-// them) slide to where they go, so the eye can follow them; motion-1105.
-// Each element under the box marked data-flip="<a key of its own>" is
-// measured at every commit; one whose place changed since the last is drawn
-// from where it was and slid to where it is (0.15s, transform only). One new
-// to the box, marked data-flip-in too, fades in; one marked data-flip-fade
-// fades in where it now is instead of sliding there (a group's heading: it
-// would slide across the rows it passes, its words over theirs).
-// Not when: the box is new (nothing to come from), or the page still coming
-// in (its first second: one list read in after another is the page being
-// drawn, not a change to follow); quiet changed (the person
-// asked for a new order or set of rows — a search, a sort — and the change
-// is theirs); reduced motion is asked for; the page is hidden; the move is
-// longer than the box is seen high (from out of sight: no sliding past it all).
+// Rows that keep their relative order (a row added or removed, a height
+// changed) slide to their new place (0.15s, transform only, capped at the
+// visible height), while any newly inserted visible row fades in after the
+// slide clears so it never covers rows still sliding away.
+// If any slide or fade of this hook is still running when the next change
+// arrives, all running slides/fades are cancelled so every row stands at its
+// new place immediately with no stacked animation.
+// When the relative order of existing rows has changed, no row slides: running
+// slides and fades are cancelled and only visible rows whose relative order
+// changed get a brief emphasis (opacity 0.45 -> 1 in 0.15s, never hiding them
+// and not restarted while already running).
+// Nothing is animated outside the visible area, and nothing animates during
+// the first second, on a quiet change (search/sort), under reduced motion, or
+// while the page is hidden.
 
 const SETTLE_MS = 1000
 const MOVE_MS = 150
 const IN_MS = 150
+const EMPH_MS = 150
+const MIN_MOVE = 2
 const EASE = 'cubic-bezier(0.2, 0, 0, 1)'
+
+// Hold a newly inserted row invisible while existing rows slide out of its
+// slot, crossing opacity 0.5 only after the 150 ms slide has landed.
+const FADE_AFTER_SLIDE_MS = 220
+const FADE_AFTER_SLIDE_FRAMES: Keyframe[] = [
+  { opacity: 0, offset: 0 },
+  { opacity: 0, offset: 0.55, easing: 'ease-out' },
+  { opacity: 1, offset: 1 },
+]
 
 const still = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
-// (Its own animations, by their id: not the CSS transitions an element has
-// of its own, a hover's colour.)
+// Separate ids for slide/fade vs reorder emphasis so reorders cancel running
+// slides/fades without restarting an in-flight emphasis.
 const FLIP = 'flip'
-const ours = (el: HTMLElement) => el.getAnimations().filter((a) => a.id === FLIP)
+const EMPH = 'flip-emph'
 
-// How far a move may slide: as far as the box is seen — its scroller's
-// height, not its own (a long list's box is all of it, mostly out of sight).
-function seenHeight(root: HTMLElement): number {
-  for (let e: HTMLElement | null = root; e; e = e.parentElement) {
-    // (A scroller, whether it has more than it shows now or not: a list grown short is still seen through it — review2.)
-    const o = getComputedStyle(e).overflowY
-    if (o === 'auto' || o === 'scroll') return Math.min(e.clientHeight, window.innerHeight)
+function animsOf(el: HTMLElement, id?: string): Animation[] {
+  const all = el.getAnimations()
+  return id ? all.filter((a) => a.id === id) : all.filter((a) => a.id === FLIP || a.id === EMPH)
+}
+
+function hasRunning(el: HTMLElement, id: string): boolean {
+  return animsOf(el, id).some((a) => a.playState === 'running')
+}
+
+function cancelActive(active: Set<HTMLElement>, id?: string) {
+  for (const el of active) {
+    for (const a of animsOf(el, id)) a.cancel()
+    if (!id || animsOf(el).length === 0) active.delete(el)
   }
-  return window.innerHeight
 }
 
 // Where an element is laid out: by its offsets, so neither a transform (a
 // move under way) nor a scroll counts.
-function laidAt(el: HTMLElement): number {
+function laidAt(el: HTMLElement | null): number {
   let y = 0
-  for (let e: HTMLElement | null = el; e; e = e.offsetParent as HTMLElement | null) y += e.offsetTop
+  for (let e = el; e; e = e.offsetParent as HTMLElement | null) y += e.offsetTop
   return y
 }
 
-// The vertical part of its transform now (a move under way), else 0.
-function drawnOff(el: HTMLElement): number {
-  if (!ours(el).length) return 0
-  const m = getComputedStyle(el).transform
-  if (!m || m === 'none') return 0
-  try {
-    return new DOMMatrixReadOnly(m).m42
-  } catch {
-    return 0
+// Visible vertical window [top, bottom] in coordinates relative to `root`.
+function visibleBand(root: HTMLElement, base: number): { top: number; bottom: number; height: number } {
+  for (let e: HTMLElement | null = root; e; e = e.parentElement) {
+    // (A scroller, whether it has more than it shows now or not: a list grown short is still seen through it — review2.)
+    const o = getComputedStyle(e).overflowY
+    if (o === 'auto' || o === 'scroll') {
+      const height = Math.min(e.clientHeight, window.innerHeight)
+      const top = e.scrollTop - (base - laidAt(e))
+      return { top, bottom: top + height, height }
+    }
+  }
+  const height = window.innerHeight
+  const top = window.scrollY - base
+  return { top, bottom: top + height, height }
+}
+
+function fadeIn(el: HTMLElement, afterSlide: boolean) {
+  if (afterSlide) {
+    el.animate(FADE_AFTER_SLIDE_FRAMES, { duration: FADE_AFTER_SLIDE_MS, id: FLIP })
+  } else {
+    el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: IN_MS, easing: 'ease-out', id: FLIP })
   }
 }
 
@@ -62,45 +90,150 @@ export function useFlip(box: RefObject<HTMLElement | null>, quiet?: unknown) {
   const was = useRef<Map<string, number> | null>(null)
   const quietWas = useRef(quiet)
   const born = useRef(performance.now())
+  const active = useRef<Set<HTMLElement>>(new Set())
+
   useLayoutEffect(() => {
     const root = box.current
     if (!root) {
       was.current = null
+      active.current.clear()
       return
     }
-    const els = [...root.querySelectorAll<HTMLElement>('[data-flip]')]
+
+    const els = root.querySelectorAll<HTMLElement>('[data-flip]')
     const base = laidAt(root)
-    const now = new Map<string, number>()
-    for (const el of els) now.set(el.dataset.flip!, laidAt(el) - base)
+    const n = els.length
     const before = was.current
     const asked = quietWas.current !== quiet
     quietWas.current = quiet
-    was.current = now
-    if (!before || !before.size || asked || still() || document.hidden || performance.now() - born.current < SETTLE_MS) {
-      // (A slide under way, from before this: ended, its rows where they are now — not left to
-      // run on from a place that is no longer theirs, as when a search is typed mid-way.)
-      for (const el of els) ours(el).forEach((a) => a.cancel())
-      return
-    }
-    let far = -1
-    for (const el of els) {
-      const from = before.get(el.dataset.flip!)
+
+    const now = new Map<string, number>()
+    const tos = new Float64Array(n)
+    const existIdx: number[] = []
+    const existFrom: number[] = []
+    const newIdx: number[] = []
+    let lastPar: HTMLElement | null = null
+    let lastParY = 0
+    let anyMoved = false
+    let reordered = false
+    let prevFrom = -Infinity
+
+    for (let i = 0; i < n; i++) {
+      const el = els[i]
+      const par = el.offsetParent as HTMLElement | null
+      if (par !== lastPar) {
+        lastPar = par
+        lastParY = laidAt(par)
+      }
+      const y = el.offsetTop + lastParY - base
+      const key = el.getAttribute('data-flip')!
+      tos[i] = y
+      now.set(key, y)
+      if (!before) continue
+      const from = before.get(key)
       if (from === undefined) {
-        if (el.dataset.flipIn !== undefined) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: IN_MS, easing: 'ease-out', id: FLIP })
+        newIdx.push(i)
         continue
       }
-      const to = now.get(el.dataset.flip!)!
-      if (from === to) continue
-      // (Mid-way through a move already: on from where it is drawn.)
-      const d = from - to + drawnOff(el)
-      ours(el).forEach((a) => a.cancel())
-      if (far < 0) far = seenHeight(root) // (read once, and only where something moved)
-      if (Math.abs(d) < 2 || Math.abs(d) > far) continue
+      existIdx.push(i)
+      existFrom.push(from)
+      if (from !== y) anyMoved = true
+      if (from < prevFrom) reordered = true
+      else prevFrom = from
+    }
+
+    was.current = now
+
+    if (!before || !before.size || asked || still() || document.hidden || performance.now() - born.current < SETTLE_MS) {
+      cancelActive(active.current)
+      return
+    }
+
+    if (!anyMoved && newIdx.length === 0) return
+
+    let hadFlip = false
+    for (const el of active.current) {
+      if (hasRunning(el, FLIP)) {
+        hadFlip = true
+        break
+      }
+      if (!hasRunning(el, EMPH)) active.current.delete(el)
+    }
+
+    const view = visibleBand(root, base)
+    const inView = (y: number, el: HTMLElement) => y < view.bottom && (y >= view.top || y + el.offsetHeight > view.top)
+
+    if (reordered) {
+      // Cancel all running slides and fades immediately so every row stands at
+      // its new place in the same frame; keep any running emphasis intact.
+      if (hadFlip) cancelActive(active.current, FLIP)
+
+      // Mark rows whose relative order changed (pairwise inversion with any
+      // earlier or later existing row) in two O(n) passes.
+      const m = existIdx.length
+      const maxBefore = new Float64Array(m)
+      let maxV = -Infinity
+      for (let k = 0; k < m; k++) {
+        maxBefore[k] = maxV
+        if (existFrom[k] > maxV) maxV = existFrom[k]
+      }
+      let minAfter = Infinity
+      for (let k = m - 1; k >= 0; k--) {
+        const from = existFrom[k]
+        const inverted = from < maxBefore[k] || from > minAfter
+        if (from < minAfter) minAfter = from
+        if (!inverted) continue
+        const i = existIdx[k]
+        const el = els[i]
+        if (!inView(tos[i], el)) continue
+        if (active.current.has(el) && hasRunning(el, EMPH)) continue
+        el.animate([{ opacity: 0.45 }, { opacity: 1 }], { duration: EMPH_MS, easing: 'ease-out', id: EMPH })
+        active.current.add(el)
+      }
+      return
+    }
+
+    // If any slide or fade is still running when the next change arrives,
+    // cancel them all and let every row stand at its new place immediately.
+    if (hadFlip) {
+      cancelActive(active.current, FLIP)
+      return
+    }
+
+    // Relative order is unchanged and no slide/fade is running: slide visible
+    // moved rows and fade in newly inserted visible rows after the slide clears.
+    const far = view.height
+    let anySliding = false
+    const toFadeMoved: HTMLElement[] = []
+    for (let k = 0; k < existIdx.length; k++) {
+      const i = existIdx[k]
+      const from = existFrom[k]
+      const to = tos[i]
+      const d = from - to
+      if (Math.abs(d) < MIN_MOVE || Math.abs(d) > far) continue
+      const el = els[i]
+      if (!inView(to, el) && !inView(from, el)) continue
       if (el.dataset.flipFade !== undefined) {
-        el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: IN_MS, easing: 'ease-out', id: FLIP })
+        toFadeMoved.push(el)
         continue
       }
       el.animate([{ transform: `translateY(${d}px)` }, { transform: 'none' }], { duration: MOVE_MS, easing: EASE, id: FLIP })
+      active.current.add(el)
+      anySliding = true
+    }
+
+    for (const el of toFadeMoved) {
+      fadeIn(el, anySliding)
+      active.current.add(el)
+    }
+
+    for (const i of newIdx) {
+      const el = els[i]
+      if (!inView(tos[i], el)) continue
+      if (anySliding || el.dataset.flipIn !== undefined) {
+        fadeIn(el, anySliding)
+        active.current.add(el)
+      }
     }
   })
 }

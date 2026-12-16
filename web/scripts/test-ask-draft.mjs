@@ -2106,6 +2106,40 @@ await run('r5-7-oldSemanticCorraldWithDraftDisablesCard', async () => {
   assert.ok(optBtnsOldNonSem.every((b) => !b.props.disabled), 'non-semantic older corrald keeps option buttons enabled')
 })
 
+// Review2 Item 11: multi-select submitMulti already navigated cursor (e.g. two
+// Downs onto Submit), then Enter returns 409 check_failed -> must not be worded
+// "nothing was sent", and must not lock the question: the refusal, with moved=2.
+await run('r3-item11-submitMultiNavThenCheckFailedKeepsTheRefusalAndTheMoves', async () => {
+  const m4 = cap('multi-4.txt')
+  const onSubmit = m4
+    .replace('  ❯ 2. [ ] Export', '    2. [ ] Export')
+    .replace('       Submit', '  ❯    Submit')
+  let cur = m4
+  const sent = []
+  const target = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => ({ text: cur, digest: 'd-' + sent.length, instance_id: 'tu-m' }),
+    reply: async (b) => {
+      sent.push(b.keys)
+      if (b.keys?.every((k) => k === 'down')) {
+        cur = onSubmit
+        return
+      }
+      throw new ApiError(409, 'check_failed', 'could not verify the agent in this pane; nothing was sent')
+    },
+  }
+  const q0 = readAskScreen(m4)
+  await assert.rejects(
+    () => submitMulti(target, { text: m4, digest: 'd0', instance_id: 'tu-m' }, q0, { call: multiCall, index: 0 }),
+    (err) =>
+      err instanceof ApiError &&
+      err.code === 'check_failed' &&
+      err.extra?.moved === 2,
+  )
+  assert.deepEqual(sent, [['down', 'down'], ['enter']])
+})
+
 if (failures.length) {
   console.error('FAILURES:\n' + failures.join('\n\n'))
   process.exit(1)

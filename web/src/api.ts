@@ -610,6 +610,7 @@ export class ApiError extends Error {
   }
   // A sentence for the user, from the error code when we have a translation.
   get human(): string {
+    if (this.code === 'typed_check_failed' && this.extra.stage === 'after_enter') return t('error.typed_check_failed_after_enter')
     if (this.code === 'locked') return t('error.locked', { s: Number(this.extra.retry_after ?? 60) })
     if (this.code === 'bad_origin') {
       const here = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : ''

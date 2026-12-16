@@ -137,6 +137,10 @@ func gatedOutcome(err error, what string) string {
 			return "pane_moved"
 		case exitPartialSent:
 			return "partial_sent"
+		case exitCheckFailed:
+			return "check_failed"
+		case exitCheckFailedTyped:
+			return "typed_check_failed"
 		default:
 			return "exit_other"
 		}

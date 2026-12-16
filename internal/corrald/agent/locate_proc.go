@@ -5,11 +5,14 @@ package agent
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -31,12 +34,27 @@ type procStat struct {
 	fg    string // "1" or "0"
 }
 
-func (l *Locator) readProcStat(pid string) (procStat, bool) {
+var errMalformedProcStat = errors.New("malformed proc stat")
+
+func isProcGoneErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+func (l *Locator) readProcStatErr(pid string) (procStat, error) {
 	raw, err := l.rd.readFile(proto.ReadProc, filepath.Join(l.procRoot, pid, "stat"))
 	if err != nil {
-		return procStat{}, false
+		return procStat{}, err
 	}
-	return parseStatBytes(raw)
+	st, ok := parseStatBytes(raw)
+	if !ok {
+		return procStat{}, errMalformedProcStat
+	}
+	return st, nil
+}
+
+func (l *Locator) readProcStat(pid string) (procStat, bool) {
+	st, err := l.readProcStatErr(pid)
+	return st, err == nil
 }
 
 // parseStatBytes mirrors convoLocateWith's stat_of and ppid_of: joins lines
@@ -83,14 +101,21 @@ func (l *Locator) ppidOf(pid string) string {
 	return fields[1]
 }
 
+// readCommRawErr reads /proc/<pid>/comm and strips trailing newlines,
+// returning the underlying read error when the file cannot be read.
+func (l *Locator) readCommRawErr(pid string) (string, error) {
+	raw, err := l.rd.readFile(proto.ReadProc, filepath.Join(l.procRoot, pid, "comm"))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(raw), "\n"), nil
+}
+
 // readCommRaw reads /proc/<pid>/comm and strips trailing newlines (matching
 // `read_all "$d/comm" "$nl"` followed by trailing newline strip).
 func (l *Locator) readCommRaw(pid string) (string, bool) {
-	raw, err := l.rd.readFile(proto.ReadProc, filepath.Join(l.procRoot, pid, "comm"))
-	if err != nil {
-		return "", false
-	}
-	return strings.TrimRight(string(raw), "\n"), true
+	comm, err := l.readCommRawErr(pid)
+	return comm, err == nil
 }
 
 // readCommAnc reads /proc/<pid>/comm for the anc= field: joins lines with ""
@@ -132,10 +157,13 @@ func isAncCommByte(b byte) bool {
 		b == '.' || b == '_' || b == '+' || b == '-'
 }
 
-func (l *Locator) readCmdlineArgs(pid string) []string {
+func (l *Locator) readCmdlineArgsErr(pid string) ([]string, error) {
 	raw, err := l.rd.readFile(proto.ReadProc, filepath.Join(l.procRoot, pid, "cmdline"))
-	if err != nil || len(raw) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
 	}
 	// Strip a single trailing NUL (standard Linux /proc/<pid>/cmdline format) so
 	// we match awk RS="\001" behavior where a trailing record separator does not
@@ -148,6 +176,11 @@ func (l *Locator) readCmdlineArgs(pid string) []string {
 	for i, p := range parts {
 		args[i] = string(p)
 	}
+	return args, nil
+}
+
+func (l *Locator) readCmdlineArgs(pid string) []string {
+	args, _ := l.readCmdlineArgsErr(pid)
 	return args
 }
 
@@ -197,10 +230,10 @@ func (l *Locator) readClkTck() string {
 	return "100"
 }
 
-// listProcPIDs returns all numeric PID directory names from the configured PID
-// source (or /proc by default), sorted lexicographically (matching shell glob
-// /proc/[0-9]*).
-func (l *Locator) listProcPIDs() []string {
+// listProcPIDsErr returns all numeric PID directory names from the configured
+// PID source (or /proc by default), sorted lexicographically, or the
+// underlying read error if the proc directory itself could not be listed.
+func (l *Locator) listProcPIDsErr() ([]string, error) {
 	var (
 		names []string
 		err   error
@@ -211,7 +244,7 @@ func (l *Locator) listProcPIDs() []string {
 		names, err = l.rd.readDirNames(proto.ReadProc, l.procRoot)
 	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	pids := make([]string, 0, len(names))
 	for _, name := range names {
@@ -220,17 +253,26 @@ func (l *Locator) listProcPIDs() []string {
 		}
 	}
 	sort.Strings(pids)
+	return pids, nil
+}
+
+// listProcPIDs returns all numeric PID directory names from the configured PID
+// source (or /proc by default), sorted lexicographically (matching shell glob
+// /proc/[0-9]*).
+func (l *Locator) listProcPIDs() []string {
+	pids, _ := l.listProcPIDsErr()
 	return pids
 }
 
-// listFDLinks returns symlink targets for /proc/<pid>/fd/* sorted numerically
-// by FD number ascending, matching procfs directory traversal order and GNU
-// find "$1/fd/".
-func (l *Locator) listFDLinks(pidDir string) []string {
+// listFDLinksErr returns symlink targets for /proc/<pid>/fd/* sorted
+// numerically by FD number ascending. If reading the fd directory fails, or an
+// individual readlink fails with a non-ENOENT/non-ESRCH error, it returns that
+// error so callers can distinguish a real lookup failure from missing FDs.
+func (l *Locator) listFDLinksErr(pidDir string) ([]string, error) {
 	fdDir := filepath.Join(pidDir, "fd")
 	names, err := l.rd.readDirNames(proto.ReadProc, fdDir)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	sort.Slice(names, func(i, j int) bool {
 		ni, ei := strconv.Atoi(names[i])
@@ -244,10 +286,21 @@ func (l *Locator) listFDLinks(pidDir string) []string {
 	for _, name := range names {
 		target, err := l.rd.readLink(proto.ReadProc, filepath.Join(fdDir, name))
 		if err != nil {
-			continue
+			if isProcGoneErr(err) {
+				continue
+			}
+			return nil, err
 		}
 		links = append(links, target)
 	}
+	return links, nil
+}
+
+// listFDLinks returns symlink targets for /proc/<pid>/fd/* sorted numerically
+// by FD number ascending, matching procfs directory traversal order and GNU
+// find "$1/fd/".
+func (l *Locator) listFDLinks(pidDir string) []string {
+	links, _ := l.listFDLinksErr(pidDir)
 	return links
 }
 

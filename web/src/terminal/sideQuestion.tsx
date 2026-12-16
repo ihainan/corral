@@ -64,6 +64,7 @@ const whyOf: Record<string, I18nKey> = {
   timeout: 'side.err.timeout',
   busy: 'side.err.busy',
   agent_changed: 'side.err.gone',
+  check_failed: 'error.check_failed',
   pane_moved: 'error.pane_moved',
   pane_not_in_session: 'error.pane_not_in_session',
   gone: 'side.err.gone',

@@ -6559,12 +6559,19 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         // Whether it went is not known (the gateway lost the host on the way,
         // or the answer was lost on its way here): it is looked for as one
         // sent, the draft staying until it is seen.
-        if (e instanceof ApiError && (e.code === 'typed_not_sent' || e.code === 'typed_other_view' || e.code === 'enter_not_taken')) {
-          // (In its input, not sent: it came to ask first, or the terminal went
-          // to another view before Enter. Not typed again from here — sent
-          // again, it would be there twice: Enter, in the terminal. Looked for
-          // as one sent meanwhile.)
-          const msg = e.code === 'typed_not_sent' ? t('agents.typedNotSent') : e.code === 'enter_not_taken' ? t('agents.enterNotTaken') : t('convo.err.typedOtherView')
+        if (e instanceof ApiError && (e.code === 'typed_not_sent' || e.code === 'typed_other_view' || e.code === 'typed_check_failed' || e.code === 'enter_not_taken')) {
+          // (In its input, not sent: it came to ask first, the terminal went
+          // to another view before Enter, or the agent could not be verified
+          // before submitting. Not typed again from here — sent again, it would
+          // be there twice: check in the terminal. Looked for as one sent meanwhile.)
+          const msg =
+            e.code === 'typed_not_sent'
+              ? t('agents.typedNotSent')
+              : e.code === 'enter_not_taken'
+                ? t('agents.enterNotTaken')
+                : e.code === 'typed_check_failed'
+                  ? t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
+                  : t('convo.err.typedOtherView')
           reportSendError(sentBind, msg, liveHint)
           mark({ state: 'waiting', was })
           return { ok: false, status: 'rejected', error: msg, uncertain: true }

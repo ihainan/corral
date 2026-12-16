@@ -691,6 +691,22 @@ async function after(target: ReplyTarget, done: (s: Screen) => boolean, abort?: 
 const unknownResult = (e: unknown) => e instanceof ApiError && e.status === 409 && e.code === 'corrald_unknown_result'
 const refusal = (e: unknown) => e instanceof ApiError && !unknownResult(e) && [409, 429].includes(e.status)
 
+// A refusal after arrow keys of the same answer went through: the same refusal,
+// with how many moved the cursor (nothing was chosen by them, so the question
+// can still be answered). Once a key opened the row for typing (Tab), the prompt
+// is not as it was: to be finished in the terminal. Keys the host says it sent of
+// a stopped batch are counted with them.
+export function afterMoves(e: unknown, moved: number, opened = false): unknown {
+  if (!moved || !(e instanceof ApiError) || unknownResult(e)) return e
+  if (e.code !== 'partial_sent' && !opened) return new ApiError(e.status, e.code, e.message, { ...e.extra, moved })
+  if (e.code !== 'partial_sent') {
+    const detail = ['check_failed', 'agent_changed', 'pane_moved'].includes(e.code) ? { detail: e.code } : {}
+    return new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: moved, stage: 'before_key', ...detail })
+  }
+  const n = typeof e.extra?.keys_sent === 'number' ? e.extra.keys_sent : 1
+  return new ApiError(e.status, e.code, e.message, { ...e.extra, keys_sent: moved + n })
+}
+
 // (Claude Code blinks its tool's bullet while it waits: a screen read is
 // often not the one a moment later, and the press is refused (nothing
 // pressed). Read again and tried again — a few times — where the prompt is
@@ -770,6 +786,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   }
   if (!same(s) || s.cut || !sameInitialRow(s) || !alive()) throw new NotAsShown()
   // (The cursor to it: by ↑↓, four at most a step, each read again.)
+  let navSent = 0
   for (let guard = 0; guard < 4; guard++) {
     const at = cursorPos(s.text)
     if (!at || !same(s) || !sameInitialRow(s)) throw new NotAsShown()
@@ -779,29 +796,39 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     const want = at.n + (d > 0 ? keys.length : -keys.length)
     const from = at.n
     const fromKind = at.kind
-    s = await press(
-      target,
-      s,
-      keys,
-      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === want && cursorPos(x.text)?.kind === 'opt',
-      () => new NotAsShown(),
-      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === from && cursorPos(x.text)?.kind === fromKind,
-      pin,
-    )
+    try {
+      s = await press(
+        target,
+        s,
+        keys,
+        (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === want && cursorPos(x.text)?.kind === 'opt',
+        () => new NotAsShown(),
+        (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === from && cursorPos(x.text)?.kind === fromKind,
+        pin,
+      )
+      navSent += keys.length
+    } catch (e) {
+      throw afterMoves(e, navSent)
+    }
   }
   let at = cursorRow(s.text)
   if (!at || at.n !== r.n || !same(s) || !sameInitialRow(s)) throw new NotAsShown()
   if (r.keys.length) {
     const was = at.rest
-    s = await press(
-      target,
-      s,
-      r.keys,
-      (x) => same(x) && cursorRow(x.text)?.n === r.n && r.ready(cursorRow(x.text)!.rest),
-      () => new NotAsShown(),
-      (x) => same(x) && sameInitialRow(x) && cursorRow(x.text)?.n === r.n && cursorRow(x.text)!.rest === was,
-      pin,
-    )
+    try {
+      s = await press(
+        target,
+        s,
+        r.keys,
+        (x) => same(x) && cursorRow(x.text)?.n === r.n && r.ready(cursorRow(x.text)!.rest),
+        () => new NotAsShown(),
+        (x) => same(x) && sameInitialRow(x) && cursorRow(x.text)?.n === r.n && cursorRow(x.text)!.rest === was,
+        pin,
+      )
+      navSent += r.keys.length
+    } catch (e) {
+      throw afterMoves(e, navSent)
+    }
     at = cursorRow(s.text)
     if (!at || at.n !== r.n || !same(s)) throw new NotAsShown()
   }
@@ -812,6 +839,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   // so send at most ONE Ctrl+U per request (['ctrl+e', 'ctrl+u'] on round 0,
   // then ['ctrl+u'] on subsequent rounds), re-reading and verifying strict
   // prefix shortening after every single Ctrl+U up to 40 rounds.
+  let touched = false
   if (r.clearKeys?.length && (!r.ready(at.rest) || !wholeRow(s.text, r.n))) {
     let expectedParts = baseRow.parts
     const MAX_CLEAR_ROUNDS = 40
@@ -841,9 +869,10 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
           pin,
         )
       } catch (e) {
-        if (round > 0 && e instanceof NotAsShown) throw new Filled()
-        throw e
+        if (touched && (e instanceof NotAsShown || refusal(e))) throw new Filled()
+        throw afterMoves(e, navSent, r.keys.length > 0)
       }
+      touched = true
       at = cursorRow(s.text)
       if (!at || at.n !== r.n || !same(s)) throw new Filled()
       if (r.ready(at.rest) && wholeRow(s.text, r.n)) break
@@ -855,7 +884,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     if (!at || at.n !== r.n || !r.ready(at.rest) || !wholeRow(s.text, r.n) || !same(s)) throw new Filled()
     if (!text.trim() && r.submit === false) return s
   }
-  if (!at || at.n !== r.n || !r.ready(at.rest) || !same(s)) throw new NotAsShown()
+  if (!at || at.n !== r.n || !r.ready(at.rest) || !same(s)) throw touched ? new Filled() : new NotAsShown()
   if (!text.trim() && r.submit === false) return s
   // (The words: pasted, no Enter.)
   const fill = target.fill
@@ -868,8 +897,9 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     )
   } catch (e) {
     if (unknownResult(e)) throw e
+    if (touched) throw new Filled()
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
-    if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw e
+    if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw afterMoves(e, navSent, r.keys.length > 0)
     if (e instanceof NotAsShown || refusal(e)) throw new NotAsShown() // (refused before anything was typed)
     throw new Filled()
   }

@@ -367,7 +367,7 @@ export function useReply(
       if (isCorraldUnknownResult(e)) {
         setRefusalCode('corrald_unknown_result')
         setError(appendRefusalRecorded(t('corrald.unknownResult'), recorded))
-      } else if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent')) {
+      } else if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent' || e.code === 'typed_check_failed')) {
         setRefusalCode(e.code)
         setError(askRefusalText(e))
       } else if (e instanceof ApiError && e.code === 'menu_changed') {
@@ -672,6 +672,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
                 refusalCode === 'menu_unreadable' ||
                 refusalCode === 'partial_sent' ||
                 refusalCode === 'typed_not_sent' ||
+                refusalCode === 'typed_check_failed' ||
                 refusalCode === 'corrald_unknown_result') ? (
               <div className="convo-ask-conflict" role="alert">
                 <p className="convo-ask-conflict-text">{error}</p>
@@ -1470,6 +1471,7 @@ export function InlineReply({
     activeRefusalCode === 'menu_unreadable' ||
     activeRefusalCode === 'partial_sent' ||
     activeRefusalCode === 'typed_not_sent' ||
+    activeRefusalCode === 'typed_check_failed' ||
     activeRefusalCode === 'corrald_unknown_result'
   const changedMessage = (c: typeof changed) => {
     const base =

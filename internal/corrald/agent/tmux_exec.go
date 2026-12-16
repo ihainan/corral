@@ -136,6 +136,7 @@ type TmuxExecutor struct {
 	socketPath string // optional -S <absPath>
 	tmuxTmpDir string // optional TMUX_TMPDIR for isolated test servers
 	timeout    time.Duration
+	testRun    func(ctx context.Context, args []string, stdin io.Reader, maxOut int) ([]byte, error)
 }
 
 // NewTmuxExecutor constructs a TmuxExecutor searching standard fixed host paths
@@ -506,6 +507,9 @@ func (e *TmuxExecutor) run(ctx context.Context, args []string, stdin io.Reader, 
 	if err := validateTmuxArgs(args); err != nil {
 		return nil, err
 	}
+	if e.testRun != nil {
+		return e.testRun(ctx, args, stdin, maxOut)
+	}
 	binFile, err := e.openTrustedBinary()
 	if err != nil {
 		return nil, err
@@ -532,12 +536,43 @@ func (e *TmuxExecutor) run(ctx context.Context, args []string, stdin io.Reader, 
 		maxOut = maxTmuxOutputBytes
 	}
 	var stdout bytes.Buffer
+	var stderr bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &stdout, max: maxOut}
-	cmd.Stderr = io.Discard
+	cmd.Stderr = &limitedWriter{w: &stderr, max: 512}
 	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, &tmuxExecError{err: err, stderr: msg}
+		}
 		return nil, err
 	}
 	return stdout.Bytes(), nil
+}
+
+type tmuxExecError struct {
+	err    error
+	stderr string
+}
+
+func (e *tmuxExecError) Error() string {
+	return fmt.Sprintf("%v: %s", e.err, e.stderr)
+}
+
+func (e *tmuxExecError) Unwrap() error {
+	return e.err
+}
+
+// isTmuxPaneGoneErr reports whether tmux explicitly answered that the target
+// pane or tmux server does not exist (as opposed to a timeout, transient load
+// failure, or unknown exit).
+func isTmuxPaneGoneErr(err error) bool {
+	var te *tmuxExecError
+	if !errors.As(err, &te) {
+		return false
+	}
+	s := strings.ToLower(te.stderr)
+	return strings.Contains(s, "can't find pane") ||
+		strings.Contains(s, "no server running") ||
+		strings.Contains(s, "no such file or directory")
 }
 
 type limitedWriter struct {
