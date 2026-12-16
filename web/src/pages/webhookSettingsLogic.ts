@@ -257,6 +257,21 @@ export function isWebhookFormDirty(
   return Boolean(rawUrl || rawSecret || (sameSaved && form.clearSecret))
 }
 
+// Whether the active form OR any other channel's draft has real unsaved edits
+// relative to the saved config (empty drafts created by switching tabs do not count).
+export function hasAnyWebhookEdits(
+  form: WebhookFormState,
+  drafts: WebhookDraftMap,
+  saved: WebhookConfigResponse | null,
+): boolean {
+  if (isWebhookFormDirty(form, saved)) return true
+  for (const [ch, draft] of Object.entries(drafts) as [WebhookChannel, WebhookFormState | undefined][]) {
+    if (!draft || ch === form.channel) continue
+    if (isWebhookFormDirty(draft, saved)) return true
+  }
+  return false
+}
+
 export function isWebhookChannelOfficialBlocked(
   ch: WebhookChannel,
   webhooksEnabled: boolean,

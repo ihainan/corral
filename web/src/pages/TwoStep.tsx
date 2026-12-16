@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Copy, Download, ShieldCheck } from 'lucide-react'
 import { encode } from 'uqr'
-import { api, ApiError, errorText, type Me } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Me } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { t } from '../i18n'
 import { useSession } from '../app'
 import { Dialog, Field, LoadError, copyText, isCoarse, useToast } from '../components/ui'
@@ -35,18 +36,51 @@ function useStepFocus(step: unknown) {
 export function TwoStepSetting() {
   const { me, setMe } = useSession()
   const [status, setStatus] = useState<Status | null>(null)
+  const statusRef = useRef<Status | null>(null)
   const [failed, setFailed] = useState(false)
   const [dialog, setDialog] = useState<'enrol' | 'recovery' | 'disable' | null>(null)
+  const ctlRef = useRef<LoadRetryController | null>(null)
   const load = () => {
     setFailed(false)
-    api<Status>('GET', '/api/me/totp')
-      .then(setStatus)
-      .catch(() => setFailed(true))
+    ctlRef.current?.retryNow()
   }
-  useEffect(load, [])
-  const changed = (on: boolean) => {
+  const reload = () => {
+    setFailed(false)
+    ctlRef.current?.reload()
+  }
+  useEffect(() => {
+    const ctl = createLoadRetryController<Status>({
+      load: (signal) => api<Status>('GET', '/api/me/totp', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => statusRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (s) => {
+        if (!s || typeof s !== 'object' || typeof s.on !== 'boolean') throw new Error('invalid totp payload')
+        statusRef.current = s
+        setStatus(s)
+        setFailed(false)
+      },
+      onError: () => setFailed(true),
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [])
+  const changed = (on: boolean, recoveryLeft?: number) => {
     if (me) setMe({ ...me, totp: on })
-    load()
+    const prev = statusRef.current
+    const optimistic: Status = {
+      on,
+      recovery_left: on ? (typeof recoveryLeft === 'number' ? recoveryLeft : (prev?.recovery_left || 10)) : 0,
+      required: prev?.required,
+    }
+    statusRef.current = optimistic
+    setStatus(optimistic)
+    reload()
   }
   // (No password: single sign-on its only way in, the provider's own second step its second step.)
   if (me?.has_password === false && !status?.on) {
@@ -70,7 +104,7 @@ export function TwoStepSetting() {
         <span className="setting-row-ic" aria-hidden="true"><ShieldCheck size={15} strokeWidth={1.75} /></span>
         <div className="setting-label">
           <span>{t('totp.title')}</span>
-          {failed ? (
+          {failed && status === null ? (
             <LoadError onRetry={load} />
           ) : status === null ? (
             <span className="hint">{t('common.loading')}</span>
@@ -83,9 +117,10 @@ export function TwoStepSetting() {
           ) : (
             <span className="hint">{t('totp.offLead')}</span>
           )}
+          {failed && status !== null && <LoadError onRetry={load} />}
         </div>
       </div>
-      {status && !failed && (
+      {status && (
         <div className="setting-control">
           {status.on ? (
             <>
@@ -105,9 +140,9 @@ export function TwoStepSetting() {
           )}
         </div>
       )}
-      {dialog === 'enrol' && <EnrolDialog onClose={() => setDialog(null)} onDone={() => changed(true)} />}
-      {dialog === 'recovery' && <ConfirmDialog kind="recovery" onClose={() => setDialog(null)} onDone={() => changed(true)} />}
-      {dialog === 'disable' && <ConfirmDialog kind="disable" onClose={() => setDialog(null)} onDone={() => changed(false)} />}
+      {dialog === 'enrol' && <EnrolDialog onClose={() => setDialog(null)} onDone={(n) => changed(true, n)} />}
+      {dialog === 'recovery' && <ConfirmDialog kind="recovery" onClose={() => setDialog(null)} onDone={(n) => changed(true, n)} />}
+      {dialog === 'disable' && <ConfirmDialog kind="disable" onClose={() => setDialog(null)} onDone={() => changed(false, 0)} />}
     </div>
   )
 }
@@ -163,7 +198,7 @@ function RecoveryCodes({ codes, leadRef }: { codes: string[]; leadRef?: React.Re
 
 // Turning on: the password, then the QR code and a first code, then the
 // recovery codes.
-function EnrolDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+function EnrolDialog({ onClose, onDone }: { onClose: () => void; onDone: (recoveryLeft?: number) => void }) {
   const toast = useToast()
   // Not closed while a request runs: its answer (the recovery codes) is
   // shown only once.
@@ -210,7 +245,7 @@ function EnrolDialog({ onClose, onDone }: { onClose: () => void; onDone: () => v
     void run(async () => {
       const r = await api<{ recovery_codes: string[] }>('POST', '/api/me/totp/enable', { code: normCode(code) })
       setCodes(r.recovery_codes)
-      onDone()
+      onDone(Array.isArray(r.recovery_codes) ? r.recovery_codes.length : undefined)
     })
   }
   const stepRef = useStepFocus(codes ? 2 : setup ? 1 : 0)
@@ -288,7 +323,7 @@ function EnrolDialog({ onClose, onDone }: { onClose: () => void; onDone: () => v
 }
 
 // Replacing the recovery codes or turning off: the password and a code.
-function ConfirmDialog({ kind, onClose, onDone }: { kind: 'recovery' | 'disable'; onClose: () => void; onDone: () => void }) {
+function ConfirmDialog({ kind, onClose, onDone }: { kind: 'recovery' | 'disable'; onClose: () => void; onDone: (recoveryLeft?: number) => void }) {
   const toast = useToast()
   const busyRef = useRef(false) // see EnrolDialog
   const close = () => !busyRef.current && onClose()
@@ -307,7 +342,7 @@ function ConfirmDialog({ kind, onClose, onDone }: { kind: 'recovery' | 'disable'
       if (kind === 'recovery') {
         const r = await api<{ recovery_codes: string[] }>('POST', '/api/me/totp/recovery', { password, code: normCode(code) })
         setCodes(r.recovery_codes)
-        onDone()
+        onDone(Array.isArray(r.recovery_codes) ? r.recovery_codes.length : undefined)
       } else {
         await api('POST', '/api/me/totp/disable', { password, code: normCode(code) })
         toast(t('totp.offDone'))

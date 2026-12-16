@@ -623,52 +623,212 @@ export function mcpTool(name: string): { server: string; tool: string } | null {
 export const toolName = (name: string) => mcpTool(name)?.tool ?? name
 
 // The word a step's line starts with: what it did, or (live) does.
-export type Verb = Category | 'write' | 'task' | 'ask' | 'plan' | 'goal' | 'wait' | 'stop' | 'page' | 'send' | 'skill' | 'agents' | 'cron' | 'advisor' | 'browser' | 'doc' | 'mcp'
+export type Verb = Category | 'cmdOut' | 'write' | 'task' | 'taskRead' | 'ask' | 'plan' | 'goal' | 'goalRead' | 'wait' | 'stop' | 'page' | 'send' | 'skill' | 'agents' | 'cron' | 'cronRead' | 'cronDelete' | 'advisor' | 'browser' | 'doc' | 'mcp'
+
+// Single shared tool-name -> verb table covering canonical and raw tool names
+// across Claude Code, Codex, Devin, OpenCode, and Antigravity. Both the step
+// group rows and the composer-above running status bar (including its expanded
+// detail header) resolve display verbs through this table; unmapped tools fall
+// back to their raw name via toolName().
+export const TOOL_VERB_MAP: Readonly<Record<string, Verb>> = {
+  // Command execution (Claude Code, Codex, Devin, OpenCode, Antigravity)
+  Bash: 'cmd',
+  bash: 'cmd',
+  exec: 'cmd',
+  exec_command: 'cmd',
+  shell: 'cmd',
+  shell_command: 'cmd',
+  local_shell: 'cmd',
+  'container.exec': 'cmd',
+  run_command: 'cmd',
+  write_stdin: 'cmd',
+
+  // Command output inspection (not starting a command)
+  BashOutput: 'cmdOut',
+  TaskOutput: 'cmdOut',
+  get_output: 'cmdOut',
+
+  // File / directory / image reading
+  Read: 'read',
+  LS: 'read',
+  read: 'read',
+  read_file: 'read',
+  list: 'read',
+  list_dir: 'read',
+  view_image: 'read',
+
+  // File editing
+  Edit: 'edit',
+  MultiEdit: 'edit',
+  NotebookEdit: 'edit',
+  edit: 'edit',
+  multiedit: 'edit',
+  edit_file: 'edit',
+  replace_file_content: 'edit',
+  multi_replace_file_content: 'edit',
+  apply_patch: 'edit',
+  patch: 'edit',
+
+  // File writing
+  Write: 'write',
+  write: 'write',
+  write_file: 'write',
+
+  // Search (code, files, web, tools)
+  Grep: 'search',
+  Glob: 'search',
+  WebSearch: 'search',
+  ToolSearch: 'search',
+  grep: 'search',
+  grep_search: 'search',
+  glob: 'search',
+  find_by_name: 'search',
+  find_file_by_name: 'search',
+  web_search: 'search',
+  websearch: 'search',
+  search_web: 'search',
+  codesearch: 'search',
+  web__run: 'search',
+  web_run: 'search',
+
+  // Web fetch
+  WebFetch: 'web',
+  webfetch: 'web',
+  web_fetch: 'web',
+  read_url_content: 'web',
+
+  // Subagents
+  Agent: 'agent',
+  Task: 'agent',
+  task: 'agent',
+  subagent: 'agent',
+  spawn_agent: 'agent',
+  invoke_subagent: 'agent',
+
+  // Tasks / plans / todos
+  TaskCreate: 'task',
+  TaskUpdate: 'task',
+  TodoWrite: 'task',
+  todo_write: 'task',
+  todowrite: 'task',
+  update_plan: 'task',
+  TaskList: 'taskRead',
+  TaskGet: 'taskRead',
+  TodoRead: 'taskRead',
+  todoread: 'taskRead',
+
+  // Questions
+  AskUserQuestion: 'ask',
+  request_user_input: 'ask',
+  request_user_input_async: 'ask',
+  ask_question: 'ask',
+  question: 'ask',
+
+  // Plan proposal
+  ExitPlanMode: 'plan',
+
+  // Goals (Codex)
+  create_goal: 'goal',
+  update_goal: 'goal',
+  get_goal: 'goalRead',
+
+  // Waiting / monitoring
+  Monitor: 'wait',
+  Sleep: 'wait',
+  sleep: 'wait',
+  wait: 'wait',
+  wait_agent: 'wait',
+
+  // Stopping / killing
+  TaskStop: 'stop',
+  KillShell: 'stop',
+  kill_shell: 'stop',
+  close_agent: 'stop',
+
+  // Artifacts / pages
+  Artifact: 'page',
+  ArtifactData: 'page',
+
+  // Messaging
+  SendMessage: 'send',
+  send_message: 'send',
+  send_input: 'send',
+
+  // Skills
+  Skill: 'skill',
+  skill: 'skill',
+
+  // Agent listing
+  ListAgents: 'agents',
+  list_agents: 'agents',
+
+  // Scheduling / cron
+  CronCreate: 'cron',
+  CronDelete: 'cronDelete',
+  CronList: 'cronRead',
+  ScheduleWakeup: 'cron',
+  schedule: 'cron',
+
+  // Advisor
+  advisor: 'advisor',
+}
+
+// The word each verb says, done (`v`), live glance (`live`), and standalone
+// progressive running-bar label (`ing`). A table, not a name put together:
+// a verb without words of its own does not compile.
+export const VERB_SAID: Record<Verb, { v: I18nKey; live: I18nKey; ing: I18nKey }> = {
+  cmd: { v: 'convo.v.cmd', live: 'convo.live.cmd', ing: 'convo.ing.cmd' },
+  cmdOut: { v: 'convo.v.cmdOut', live: 'convo.live.cmdOut', ing: 'convo.ing.cmdOut' },
+  read: { v: 'convo.v.read', live: 'convo.live.read', ing: 'convo.ing.read' },
+  edit: { v: 'convo.v.edit', live: 'convo.live.edit', ing: 'convo.ing.edit' },
+  write: { v: 'convo.v.write', live: 'convo.live.write', ing: 'convo.ing.write' },
+  search: { v: 'convo.v.search', live: 'convo.live.search', ing: 'convo.ing.search' },
+  web: { v: 'convo.v.web', live: 'convo.live.web', ing: 'convo.ing.web' },
+  agent: { v: 'convo.v.agent', live: 'convo.live.agent', ing: 'convo.ing.agent' },
+  task: { v: 'convo.v.task', live: 'convo.live.task', ing: 'convo.ing.task' },
+  taskRead: { v: 'convo.v.taskRead', live: 'convo.live.taskRead', ing: 'convo.ing.taskRead' },
+  ask: { v: 'convo.v.ask', live: 'convo.live.ask', ing: 'convo.ing.ask' },
+  plan: { v: 'convo.v.plan', live: 'convo.live.plan', ing: 'convo.ing.plan' },
+  goal: { v: 'convo.v.goal', live: 'convo.live.goal', ing: 'convo.ing.goal' },
+  goalRead: { v: 'convo.v.goalRead', live: 'convo.live.goalRead', ing: 'convo.ing.goalRead' },
+  wait: { v: 'convo.v.wait', live: 'convo.live.wait', ing: 'convo.ing.wait' },
+  stop: { v: 'convo.v.stop', live: 'convo.live.stop', ing: 'convo.ing.stop' },
+  page: { v: 'convo.v.page', live: 'convo.live.page', ing: 'convo.ing.page' },
+  send: { v: 'convo.v.send', live: 'convo.live.send', ing: 'convo.ing.send' },
+  skill: { v: 'convo.v.skill', live: 'convo.live.skill', ing: 'convo.ing.skill' },
+  agents: { v: 'convo.v.agents', live: 'convo.live.agents', ing: 'convo.ing.agents' },
+  cron: { v: 'convo.v.cron', live: 'convo.live.cron', ing: 'convo.ing.cron' },
+  cronRead: { v: 'convo.v.cronRead', live: 'convo.live.cronRead', ing: 'convo.ing.cronRead' },
+  cronDelete: { v: 'convo.v.cronDelete', live: 'convo.live.cronDelete', ing: 'convo.ing.cronDelete' },
+  advisor: { v: 'convo.v.advisor', live: 'convo.live.advisor', ing: 'convo.ing.advisor' },
+  browser: { v: 'convo.v.browser', live: 'convo.live.browser', ing: 'convo.ing.browser' },
+  doc: { v: 'convo.v.doc', live: 'convo.live.doc', ing: 'convo.ing.doc' },
+  mcp: { v: 'convo.v.mcp', live: 'convo.live.mcp', ing: 'convo.ing.mcp' },
+  other: { v: 'convo.v.cmd', live: 'convo.live.other', ing: 'convo.ing.other' }, // (verbOf gives no "other")
+}
+
 export function verbOf(name: string): Verb | null {
-  switch (name) {
-    case 'Write':
-      return 'write'
-    case 'TaskCreate':
-    case 'TaskUpdate':
-    case 'TodoWrite':
-      return 'task'
-    case 'AskUserQuestion':
-    case 'request_user_input': // (Codex's)
-      return 'ask'
-    case 'ExitPlanMode': // (Claude Code's plan put to the person; Codex's proposed in plan mode)
-      return 'plan'
-    case 'create_goal': // (Codex's goal: set, changed, looked at)
-    case 'update_goal':
-    case 'get_goal':
-      return 'goal'
-    case 'Monitor':
-    case 'Sleep': // (Codex's clock.sleep)
-      return 'wait'
-    case 'TaskStop':
-      return 'stop'
-    case 'Artifact':
-    case 'ArtifactData':
-      return 'page'
-    case 'SendMessage':
-      return 'send'
-    case 'Skill':
-      return 'skill'
-    case 'ListAgents':
-      return 'agents'
-    case 'CronCreate':
-    case 'CronDelete':
-    case 'CronList':
-    case 'ScheduleWakeup':
-      return 'cron'
-    case 'advisor':
-      return 'advisor'
-  }
+  if (Object.hasOwn(TOOL_VERB_MAP, name)) return TOOL_VERB_MAP[name]
   const m = mcpTool(name)
   // (The browser's doings are its own word; a documents server's are a
   // document's. Any other server: a tool was called, and which.)
   if (m) return m.tool.startsWith('browser_') ? 'browser' : /notion|docs/i.test(m.server) ? 'doc' : 'mcp'
-  const c = category(name)
-  return c === 'other' ? null : c
+  if (isEditTool(name)) return 'edit'
+  return null
+}
+
+// Unified localized completed-step verb label for a tool name, falling back to
+// toolName() for any tool not present in TOOL_VERB_MAP or MCP rules.
+export function toolVerbLabel(name: string): string {
+  const v = verbOf(name)
+  return v ? t(VERB_SAID[v].v) : toolName(name)
+}
+
+// Unified localized progressive verb label for an in-progress step in the
+// running status bar and its expanded detail header.
+export function toolRunningVerbLabel(name: string): string {
+  const v = verbOf(name)
+  return v ? t(VERB_SAID[v].ing) : toolName(name)
 }
 
 export const ms = (ts?: string) => {

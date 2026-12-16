@@ -1015,6 +1015,7 @@ export interface ToastNotice {
   sticky?: boolean
   durationMs?: number
   onShown?: () => void
+  onDismiss?: () => void
 }
 
 export type ToastNoticeHandle = (() => void) & {
@@ -1268,6 +1269,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const pendingClearFocusRef = useRef<{ prev: HTMLElement | null } | null>(null)
   const itemHeightsRef = useRef<Map<number, { h: number; wKey: string }>>(new Map())
   const shownIdsRef = useRef<Set<number>>(new Set())
+  const onDismissRef = useRef<Map<number, () => void>>(new Map())
   const timerStateRef = useRef<Map<number, ToastTimerEntry>>(new Map())
   const settledVisibleIdsRef = useRef<string | null>(null)
   const debugSnapRef = useRef<() => Record<string, unknown>>(() => ({}))
@@ -1297,6 +1299,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
     timerStateRef.current.clear()
     shownIdsRef.current.clear()
+    onDismissRef.current.clear()
     itemHeightsRef.current.clear()
     prevVisibleIdsRef.current = []
     renderedVisibleIdsRef.current = []
@@ -1324,7 +1327,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
     shownIdsRef.current.delete(id)
     itemHeightsRef.current.delete(id)
+    const onDismiss = onDismissRef.current.get(id)
+    onDismissRef.current.delete(id)
     setItems((xs) => xs.filter((x) => x.id !== id))
+    onDismiss?.()
   }, [])
 
   useEffect(() => {
@@ -1355,6 +1361,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const updateNotice = useCallback((id: number, n: ToastNotice) => {
     const sticky = !!n.sticky
     const durationMs = sticky ? null : (n.durationMs ?? (n.action ? 10000 : 6000))
+    if (n.onDismiss) onDismissRef.current.set(id, n.onDismiss)
+    else onDismissRef.current.delete(id)
     itemHeightsRef.current.delete(id)
     setItems((xs) =>
       replaceToastItem(xs, id, {
@@ -1389,6 +1397,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           const id = nextId.current++
           const sticky = !!n.sticky
           const durationMs = sticky ? null : (n.durationMs ?? (n.action ? 10000 : 6000))
+          if (n.onDismiss) onDismissRef.current.set(id, n.onDismiss)
           setItems((xs) =>
             appendToastItem(
               xs,

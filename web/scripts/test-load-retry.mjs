@@ -207,16 +207,19 @@ function makeClock() {
   assert.equal(clk.timers.size, 0, 'no dangling timers after recovery')
 }
 
-// 3. Initial load: 401 stops immediately with zero auto-retries; 500/403/404 show immediately and auto-retry every 30s (with jitter)
-{
-  // 3a. 401 unauthorized stops all automatic requests
+// 3. Initial load: 401/403/404 stop immediately with zero auto-retries; 500 shows immediately and auto-retries every 30s (with jitter)
+for (const err of [
+  { status: 401, code: 'unauthorized' },
+  { status: 403, code: 'forbidden' },
+  { status: 404, code: 'not_found' },
+]) {
   const clk = makeClock()
   let reqs = 0
   const errors = []
   const ctl = m.createLoadRetryController({
     load: () => {
       reqs++
-      return Promise.reject({ status: 401, code: 'unauthorized' })
+      return Promise.reject(err)
     },
     hasData: () => false,
     isHidden: () => false,
@@ -230,20 +233,16 @@ function makeClock() {
   await Promise.resolve()
   await Promise.resolve()
   assert.equal(reqs, 1)
-  assert.equal(errors.length, 1, '401 must show immediately')
-  assert.equal(errors[0].retrying, false, '401 must not auto-retry')
-  assert.equal(ctl.isFatalStopped(), true, '401 must mark controller fatalStopped')
+  assert.equal(errors.length, 1, `status ${err.status} must show immediately`)
+  assert.equal(errors[0].retrying, false, `status ${err.status} must not auto-retry`)
+  assert.equal(ctl.isFatalStopped(), true, `status ${err.status} must mark controller fatalStopped`)
   ctl.trigger()
   ctl.onVisibilityChange()
   ctl.onOnline()
   await clk.advance(120000)
-  assert.equal(reqs, 1, '401 must never send another automatic request')
+  assert.equal(reqs, 1, `status ${err.status} must never send another automatic request`)
 }
-for (const err of [
-  { status: 403, code: 'forbidden' },
-  { status: 404, code: 'not_found' },
-  { status: 500, code: 'internal' },
-]) {
+for (const err of [{ status: 500, code: 'internal' }]) {
   const clk = makeClock()
   let reqs = 0
   let shouldFail = true
