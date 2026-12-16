@@ -620,7 +620,7 @@ func TestRound3GatewaySendRetryOnExit24(t *testing.T) {
 		}
 	})
 
-	t.Run("24_meanwhile_approval_appears_nothing_sent", func(t *testing.T) {
+	t.Run("24_meanwhile_approval_appears_says_it_waits", func(t *testing.T) {
 		withFakeClock(t)
 		var sends atomic.Int32
 		var scr atomic.Value
@@ -639,18 +639,18 @@ func TestRound3GatewaySendRetryOnExit24(t *testing.T) {
 					scr.Store(claudeApprovalScreen)
 					return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed"}
 				}
-				return proto.PaneSendResult{Exit: 0}
+				return proto.PaneSendResult{Exit: 9, Reason: "agent_waiting"} // (the gate, on that screen)
 			},
 		)
 		rec := callPress(env, lh, "send", map[string]any{
 			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello",
 		})
 		code, _, _ := decodeErrResp(t, rec)
-		if rec.Code != http.StatusConflict || code != "check_failed" {
-			t.Fatalf("status=%d code=%q body=%s, want 409 check_failed", rec.Code, code, rec.Body.String())
+		if rec.Code != http.StatusConflict || code != "agent_waiting" {
+			t.Fatalf("status=%d code=%q body=%s, want 409 agent_waiting", rec.Code, code, rec.Body.String())
 		}
-		if sends.Load() != 1 {
-			t.Fatalf("PaneSend calls=%d, want 1 (must NOT send into approval)", sends.Load())
+		if sends.Load() != 2 {
+			t.Fatalf("PaneSend calls=%d, want 2 (the gate refused the second)", sends.Load())
 		}
 	})
 

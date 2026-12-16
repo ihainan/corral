@@ -9446,7 +9446,8 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		plain := sgr.ReplaceAllString(scr, "")
 		ls, read := boxDraftLines(scr)
 		main := ok && claudeOwner(plain, false) == "main"
-		if try.repeat && (!main || !read) {
+		// (Another thing in its place, an approval say: the host's gate tells which.)
+		if try.repeat && (!ok || (main && !read)) {
 			ended.Done()
 			reason = "check_failed"
 			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")

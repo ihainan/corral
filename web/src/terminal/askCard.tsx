@@ -247,8 +247,6 @@ export function appendRefusalRecorded(text: string, recorded: boolean): string {
 // other error code explains specifically what happened and what the user can do.
 export function askRefusalText(e: ApiError): string {
   let base: string
-  // (Arrow keys of this answer went before the refusal: the cursor moved, nothing chosen.)
-  const moved = typeof e.extra?.moved === 'number' && e.extra.moved > 0
   switch (e.code) {
     case 'screen_changed':
       base = t('reply.changed')
@@ -308,7 +306,7 @@ export function askRefusalText(e: ApiError): string {
       base = t('reply.typedNotSent')
       break
     case 'check_failed':
-      base = t(moved ? 'reply.movedOnly' : 'error.check_failed')
+      base = t('error.check_failed')
       break
     case 'typed_check_failed':
       base = t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
@@ -318,11 +316,15 @@ export function askRefusalText(e: ApiError): string {
       break
     case 'herdr_busy':
     case 'busy':
-      base = t(moved ? 'reply.movedOnly' : 'herdr.busy')
+      base = t('herdr.busy')
       break
     default:
       base = errorText(e)
       break
+  }
+  // (Arrow keys of this answer went before the refusal: the cursor moved, nothing chosen.)
+  if (typeof e.extra?.moved === 'number' && !['already_answered', 'not_waiting', 'typed_not_sent', 'typed_check_failed'].includes(e.code)) {
+    base += t('reply.movedNote')
   }
   return appendRefusalRecorded(base, isRefusalRecorded(e))
 }

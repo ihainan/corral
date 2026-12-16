@@ -354,6 +354,27 @@ await run('ownWordsPropagatesNonScreenChangedRefusals', async () => {
   }
 })
 
+await run('amendOpenedByTabThenRefusedIsFinishedInTheTerminal', async () => {
+  const { ApiError } = await import(apiURL)
+  const perm = (yes) => ['────────────────────────────────────────', ' Bash command', '   echo hi', ' Do you want to proceed?', ` ❯ 1. ${yes}`, '   2. No', ' Esc to cancel · Tab to amend'].join('\n')
+  let cur = { text: perm('Yes'), digest: 'd1' }
+  const target = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => cur,
+    reply: async () => {
+      cur = { text: perm('Yes, and tell Claude what to do next'), digest: 'd2' }
+    },
+    fill: async () => {
+      throw new ApiError(409, 'check_failed', 'x')
+    },
+  }
+  await assert.rejects(
+    () => ownWords(target, cur, permissionAmend(1, true), 'be careful', () => true),
+    (e) => e instanceof ApiError && e.code === 'partial_sent' && e.extra?.keys_sent === 1 && e.extra?.detail === 'check_failed',
+  )
+})
+
 await run('claudeApprovalAmendUsesSingleInputWithTwoButtonsAndHidesThirdForm', () => {
   const replySrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
   const askCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/askCard.tsx', import.meta.url)), 'utf8')
