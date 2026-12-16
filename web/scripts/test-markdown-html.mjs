@@ -460,6 +460,12 @@ const renderMd = (text, opts = {}) =>
       mustExclude: ['data-md-slug="list-1"'],
     },
     {
+      name: 'heading slugs drop link targets, self-closing tags and comments (as GitHub)',
+      input: ['## [`foo`](guide.md)', '', '## [`Guide`](https://example.org)', '', '## A<br/>B', '', '## C<!--note-->D'].join('\n'),
+      mustInclude: ['data-md-slug="foo"', 'data-md-slug="guide"', 'data-md-slug="ab"', 'data-md-slug="cd"'],
+      mustExclude: ['data-md-slug="fooguidemd"', 'data-md-slug="guidehttpsexampleorg"', 'data-md-slug="abrb"', 'note'],
+    },
+    {
       name: 'item J: HTML inside absolute-path link renders in file preview',
       input: 'Press [<kbd>Esc</kbd>](/guide.md) now.',
       mustInclude: ['<kbd>Esc</kbd>'],

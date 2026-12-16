@@ -1172,14 +1172,18 @@ export function extractHtmlNodeText(node: HtmlNode): string {
 export function stripMarkdownForSlug(s: string): string {
   // Preserve inline backtick code spans verbatim so generics like `List<T>`
   // keep `<T>` (becoming `listt`) instead of being stripped as HTML tags.
+  // Comments, links and images first, over the whole heading: a link label
+  // may itself hold a code span ([`foo`](guide.md) -> foo, as GitHub).
+  s = s
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
   const parts: string[] = []
   let i = 0
   const n = s.length
   const cleanOutsideCode = (seg: string) =>
     seg
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-      .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*)?>/g, '')
+      .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*)?\/?>/g, '')
       .replace(/\\([!-/:-@[-`{-~])/g, '$1')
       .replace(/(\*\*\*|\*\*|~~|\*)/g, '')
   while (i < n) {
