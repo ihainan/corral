@@ -72,7 +72,7 @@ func TestPushSubscribeEncryptsKeysAtRest(t *testing.T) {
 func TestOrgTranslateQuotasAndSizeLimits(t *testing.T) {
 	h := newHarness(t)
 	var now atomic.Int64
-	baseTime := time.Now().Truncate(time.Second)
+	baseTime := clearOfMidnight(time.Now()).Truncate(time.Second)
 	now.Store(baseTime.Unix())
 	h.store.SetClock(func() time.Time { return time.Unix(now.Load(), 0) })
 

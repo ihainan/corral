@@ -38,6 +38,21 @@ func newSFTestClock(t0 time.Time) *sfTestClock {
 	return &sfTestClock{t: t0}
 }
 
+// clearOfMidnight gives a start for a test clock that moves on by minutes
+// and then reads a count kept per day: t itself, or earlier when ten
+// minutes later it would be another day, in UTC or in local time. (Not
+// much earlier: a sign-in an hour old by the real clock has lapsed.)
+func clearOfMidnight(t time.Time) time.Time {
+	sameDay := func(a, b time.Time) bool { return a.Format(time.DateOnly) == b.Format(time.DateOnly) }
+	for {
+		later := t.Add(10 * time.Minute)
+		if sameDay(t.UTC(), later.UTC()) && sameDay(t.Local(), later.Local()) {
+			return t
+		}
+		t = t.Add(-10 * time.Minute)
+	}
+}
+
 func (c *sfTestClock) now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -539,7 +554,7 @@ func TestScreenFallbackCoarseGroupingRealFixtures(t *testing.T) {
 
 func TestScreenFallbackPersistencePrivacyAndTenMinDedupCounts(t *testing.T) {
 	h := newHarness(t)
-	clk := newSFTestClock(time.Now().UTC().Truncate(time.Second))
+	clk := newSFTestClock(clearOfMidnight(time.Now()).UTC().Truncate(time.Second))
 	h.srv.screenFallbacks.setNowFn(clk.now)
 
 	admin := h.admin()
