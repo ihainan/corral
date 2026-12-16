@@ -554,6 +554,7 @@ export interface RewindTarget {
 const REWIND_ERR_KEYS: Record<string, I18nKey> = {
   terminal_changed: 'rewind.err.terminal_changed',
   pane_moved: 'rewind.err.pane_moved',
+  check_failed: 'rewind.err.check_failed',
   pane_not_in_session: 'rewind.err.pane_not_in_session',
   process_changed: 'rewind.err.process_changed',
   session_changed: 'rewind.err.session_changed',

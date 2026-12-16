@@ -492,8 +492,8 @@ func main() {
 		Keys:      []string{"Up", "Down", "Enter"},
 		Gate:      "",
 	})
-	if res.Exit != exitTmuxPaneMoved {
-		t.Fatalf("mid-sequence move exited %d, want %d; res=%+v", res.Exit, exitTmuxPaneMoved, res)
+	if res.Exit != exitPartialSent || res.Reason != "pane_moved" || res.KeysSent != 1 {
+		t.Fatalf("mid-sequence move = %+v, want Exit=%d Reason=pane_moved KeysSent=1", res, exitPartialSent)
 	}
 	loggedBytes, _ := os.ReadFile(keyLog)
 	lines := strings.Fields(string(loggedBytes))
@@ -761,13 +761,11 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 	}
 }
 
-// TestPaneSenderQueryPaneTTYTransientFailureReturnsExit3 documents the exact
-// product condition that produces exit=3 ("agent_changed") under high load even
-// when the pane process is completely ready and unchanged: if QueryPaneTTY
-// transiently fails or times out after QueryPaneIdentity succeeded, front()
-// returns false without setting paneMoved, so PaneSender.Send exits 3 and a
-// retry succeeds with exit 0.
-func TestPaneSenderQueryPaneTTYTransientFailureReturnsExit3(t *testing.T) {
+// TestPaneSenderQueryPaneTTYTransientFailureReturnsCheckFailed verifies that a
+// transient QueryPaneTTY failure under load returns exit 24 (check_failed,
+// lookup=tmux_tty) with zero keys sent instead of falsely reporting exit 3
+// (agent_changed), and a subsequent send succeeds with exit 0.
+func TestPaneSenderQueryPaneTTYTransientFailureReturnsCheckFailed(t *testing.T) {
 	home := t.TempDir()
 	defer daemon.SetTrustedTmuxCheckRootForTest(home)()
 	binDir := filepath.Join(home, ".local", "bin")
@@ -803,6 +801,7 @@ func TestPaneSenderQueryPaneTTYTransientFailureReturnsExit3(t *testing.T) {
 	if err := os.WriteFile(failOnceFlag, []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	keyLog := filepath.Join(t.TempDir(), "keys.log")
 	fakeTmux := filepath.Join(binDir, "tmux")
 	tmuxSrc := filepath.Join(t.TempDir(), "tmux.go")
 	tmuxGo := fmt.Sprintf(`package main
@@ -822,9 +821,14 @@ func main() {
 		fmt.Println(%q)
 	case strings.Contains(joined, "#{session_id}"):
 		fmt.Println("505 $1 %%1")
+	case strings.Contains(joined, "send-keys"):
+		last := os.Args[len(os.Args)-1]
+		f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		_, _ = f.WriteString(last + "\n")
+		_ = f.Close()
 	}
 }
-`, failOnceFlag, failOnceFlag, fakeTTY)
+`, failOnceFlag, failOnceFlag, fakeTTY, keyLog)
 	if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -862,12 +866,23 @@ func main() {
 		Keys:      []string{"a"},
 	}
 	first := ps.Send(context.Background(), params)
-	if first.Exit != 3 || first.Reason != "agent_changed" {
-		t.Fatalf("transient QueryPaneTTY error produced exit=%d reason=%q, want exit=3 reason=agent_changed", first.Exit, first.Reason)
+	if first.Exit != exitCheckFailed || first.Reason != "check_failed" || first.CheckLookup != "tmux_tty" {
+		t.Fatalf("transient QueryPaneTTY error produced %+v, want exit=%d reason=check_failed lookup=tmux_tty", first, exitCheckFailed)
+	}
+	if b, _ := os.ReadFile(keyLog); len(strings.Fields(string(b))) != 0 {
+		t.Fatalf("transient QueryPaneTTY failure sent keys: %q", string(b))
 	}
 	params.OpID = proto.NewOpID(time.Now())
 	retry := ps.Send(context.Background(), params)
 	if retry.Exit != 0 {
-		t.Fatalf("retry after transient QueryPaneTTY error failed: exit=%d res=%+v", retry.Exit, retry)
+		t.Fatalf("subsequent send after transient QueryPaneTTY error failed: exit=%d res=%+v", retry.Exit, retry)
+	}
+	loggedBytes, err := os.ReadFile(keyLog)
+	if err != nil {
+		t.Fatalf("read keyLog: %v", err)
+	}
+	keys := strings.Fields(string(loggedBytes))
+	if len(keys) != 1 || keys[0] != "a" {
+		t.Fatalf("sent keys = %v, want [a] exactly once", keys)
 	}
 }

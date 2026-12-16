@@ -324,6 +324,14 @@ func (s *Server) convoEffort(w http.ResponseWriter, ctx context.Context, sess *t
 	case errors.Is(err, errUnsure):
 		*outcome, *reason = "unknown", "unsure"
 		writeError(w, http.StatusBadGateway, "unsure", "it is not known whether the effort was taken")
+	case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailed || exitErr.Status == exitCheckFailedTyped || exitErr.Status == exitPartialSent):
+		if !typed && exitErr.Status == exitCheckFailed {
+			*outcome, *reason = "refused", "check_failed"
+			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+		} else {
+			*outcome, *reason = "unknown", "typed_check_failed"
+			writeTypedCheckFailed(w, gatedErrorStage(err, nil), "input was already typed into the pane, but the agent could not be verified before finishing; check the terminal")
+		}
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		*outcome, *reason = "refused", "agent_changed"
 		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")

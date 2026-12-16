@@ -18,10 +18,14 @@ assert.equal(NOTHING_PRESSED.includes('busy'), true)
 assert.equal(NOTHING_PRESSED.includes('ssh_channels_busy'), true)
 assert.equal(NOTHING_PRESSED.includes('pane_moved'), true)
 assert.equal(NOTHING_PRESSED.includes('pane_not_in_session'), true)
+assert.equal(NOTHING_PRESSED.includes('check_failed'), true)
+assert.equal(NOTHING_PRESSED.includes('typed_check_failed'), false)
 assert.equal(isNothingPressedCode('ssh_channels_busy'), true)
 assert.equal(isNothingPressedCode('busy'), true)
 assert.equal(isNothingPressedCode('pane_moved'), true)
 assert.equal(isNothingPressedCode('pane_not_in_session'), true)
+assert.equal(isNothingPressedCode('check_failed'), true)
+assert.equal(isNothingPressedCode('typed_check_failed'), false)
 assert.equal(isNothingPressedCode('unknown'), false)
 assert.equal(isNothingPressedCode(undefined), false)
 
@@ -31,7 +35,20 @@ assert.equal(isPaneOwnershipErrorCode('pane_not_in_session'), true)
 assert.equal(isPaneOwnershipErrorCode('agent_changed'), false)
 assert.equal(isPaneOwnershipErrorCode(undefined), false)
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
-for (const key of ['error.pane_moved', 'error.pane_not_in_session', 'rewind.err.pane_moved', 'rewind.err.pane_not_in_session']) {
+for (const key of [
+  'error.pane_moved',
+  'error.pane_not_in_session',
+  'error.check_failed',
+  'error.typed_check_failed',
+  'convo.err.modelCheckFailed',
+  'rewind.err.pane_moved',
+  'rewind.err.pane_not_in_session',
+  'rewind.err.check_failed',
+  'reply.partialSentCheckFailedOne',
+  'reply.partialSentCheckFailed',
+  'auditVal.reason.check_failed',
+  'auditVal.reason.typed_check_failed',
+]) {
   const hits = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
   assert.equal(hits.length, 2, `expected zh+en i18n entries for ${key}, got ${hits.length}`)
 }

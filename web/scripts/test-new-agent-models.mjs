@@ -199,7 +199,7 @@ const patchedNewAgent = newAgentTsx
   )
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
   .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p }, p.triggerContent ?? null);\n')
-  .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = { get: (k) => (globalThis.__namLocal?.get(k) ?? null), set: (k, v) => { globalThis.__namLocal?.set(k, v) } };\n')
   .replace(/^import \{ isDark \} from '\.\.\/prefs'\r?\n/m, 'const isDark = () => false;\n')
   .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = ({ model, desc }) => React.createElement("span", { "data-model-glyph": model || desc || "fallback" });\n')
   .replace(/^import \{ SafeMarkdown \} from '\.\/markdown'\r?\n/m, 'const SafeMarkdown = () => null;\n')
@@ -214,7 +214,7 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
   .replace(
     /^import \{[^}]*\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatClaudeModelDisplay, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isInteractiveEnterTarget, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveClaudeAliasModel, resolveEffortState, resolveHistorySearchRow, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__namPolicy;\n',
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatClaudeModelDisplay, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isInteractiveEnterTarget, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, normalizeLaunchInfoResponse, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveClaudeAliasModel, resolveEffortState, resolveHistorySearchRow, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__namPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
@@ -857,7 +857,7 @@ for (const [hostId, kind, refreshError, wantKey] of [
         models: [
           { value: 'opus', label: 'Opus 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
           { value: 'sonnet', label: 'Sonnet 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }] },
-          { value: 'haiku', label: 'Haiku 5.5' },
+          { value: 'haiku', label: 'Haiku 4.5', efforts: [] },
         ],
         source: 'detected',
         can_refresh: false,
@@ -930,7 +930,7 @@ for (const [hostId, kind, refreshError, wantKey] of [
           { value: 'fable', label: 'Fable', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
           { value: 'opus', label: 'Opus 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
           { value: 'sonnet', label: 'Sonnet 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }] },
-          { value: 'haiku', label: 'Haiku 5.5' },
+          { value: 'haiku', label: 'Haiku 4.5', efforts: [] },
         ],
         source: 'detected',
         can_refresh: false,
@@ -984,6 +984,926 @@ for (const [hostId, kind, refreshError, wantKey] of [
   const effAfterSonnet = dlg.effortListbox()
   assert.ok(effAfterSonnet.props.options[0].text.includes('Medium') && effAfterSonnet.props.options[0].text.includes('newAgent.effortModelDefault'))
   dlg.unmount()
+}
+
+// Case K: Shared Claude effort rule table (same JSON file tested by Go/Python).
+{
+  const sharedPath = fileURLToPath(new URL('../../internal/web/testdata/claude_effort_cases.json', import.meta.url))
+  const cases = JSON.parse(readFileSync(sharedPath, 'utf8'))
+  assert.ok(Array.isArray(cases) && cases.length >= 20, 'shared Claude effort table must have >= 20 cases')
+  for (const c of cases) {
+    const isUnsetEnv = c.env_effort === 'auto' || c.env_effort === 'unset'
+    const hostInfo = {
+      ...(c.env_effort && !isUnsetEnv ? { effort: c.env_effort, effort_env: 'CLAUDE_CODE_EFFORT_LEVEL', effort_source: 'env' } : {}),
+      ...(isUnsetEnv ? { effort_env: 'CLAUDE_CODE_EFFORT_LEVEL', effort_unset: true } : {}),
+      ...(c.model_efforts ? { model_efforts: c.model_efforts } : {}),
+      ...(c.project_effort ? { project_effort: c.project_effort } : {}),
+      ...(c.user_effort ? { top_effort: c.user_effort } : {}),
+      ...(c.max_effort ? { max_effort: c.max_effort } : {}),
+      ...(c.alias_models ? { alias_models: c.alias_models } : {}),
+      ...(c.alias_targets ? { alias_targets: c.alias_targets } : {}),
+    }
+    const got = policy.resolveClaudeEffortForModel(c.model, hostInfo)
+    const wantEffort = c.want_effort || undefined
+    const wantOrigin = c.want_origin === 'config' ? 'host' : (c.want_origin || undefined)
+    assert.equal(got.effort, wantEffort, `shared case ${c.name}: effort mismatch`)
+    assert.equal(got.origin, wantOrigin, `shared case ${c.name}: origin mismatch`)
+  }
+}
+
+// Case L: Part A UI labels for agent default ("Claude Code default" / "Codex default"),
+// OpenCode "last used", unmatched custom name, fallback "Follow host config", and
+// verifying the first row passes NO model argument on launch.
+{
+  const dlg = mountDialog(makeProps(213), async (_m, path) => {
+    if (path === '/api/hosts') return []
+    if (path.includes('/agent-launch-info')) {
+      return {
+        models: {
+          claude: {
+            model: 'claude-opus-5-5',
+            effort: 'high',
+            source: 'default',
+            effort_source: 'config',
+            top_effort: 'high',
+            model_efforts: { 'claude-opus-5-5': 'high' },
+          },
+          codex: {
+            model: 'gpt-6.3-astra',
+            effort: 'medium',
+            source: 'default',
+            effort_source: 'model',
+          },
+          opencode: {
+            model: 'anthropic/custom-unlisted-model',
+            effort: 'high',
+            source: 'recent',
+            effort_source: 'recent',
+          },
+        },
+        preflight: {
+          dir_ok: true,
+          backend: 'herdr',
+          backend_ok: true,
+          agents: { claude: 'installed', codex: 'installed', opencode: 'installed', agy: 'installed' },
+        },
+      }
+    }
+    if (path.includes('kind=claude')) {
+      return {
+        models: [
+          { value: 'opus', label: 'Opus 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'xhigh', value: 'xhigh' }, { level: 'max', value: 'max' }] },
+        ],
+        source: 'detected',
+        can_refresh: false,
+      }
+    }
+    return { models: [], source: 'detected', can_refresh: false }
+  })
+  await new Promise((r) => setTimeout(r, 260))
+  await flush()
+  dlg.render()
+
+  // Claude Code: shows Opus 5.5 + "Claude Code default", effort High + "From host config", never bare Follow host config.
+  const claudeModel = dlg.modelListbox()
+  const claudeEff = dlg.effortListbox()
+  assert.equal(claudeModel.props.value, '')
+  assert.ok(claudeModel.props.options[0].text.includes('Opus 5.5'), `claude default opt: ${claudeModel.props.options[0].text}`)
+  assert.ok(claudeModel.props.options[0].text.includes('newAgent.fromAgentDefault(newAgent.kind.claude)'), `claude origin: ${claudeModel.props.options[0].text}`)
+  assert.ok(!claudeModel.props.options[0].text.includes('newAgent.modelDefault'), 'must not show bare Follow host config when model is known')
+  assert.ok(textOf(claudeModel.props.triggerContent).includes('Opus 5.5'))
+  assert.ok(textOf(claudeModel.props.triggerContent).includes('newAgent.fromAgentDefault(newAgent.kind.claude)'))
+  assert.ok(textOf(claudeEff.props.triggerContent).includes('High'))
+  assert.ok(textOf(claudeEff.props.triggerContent).includes('newAgent.fromHostConfig'))
+  // Launching with first row selected passes NO model or effort argument.
+  const claudeParams = policy.resolveNewAgentLaunchParams({
+    kind: 'claude',
+    modelChoice: claudeModel.props.value,
+    customModel: '',
+    effortChoice: claudeEff.props.value,
+    isCustom: false,
+    cachedModels: [],
+    hostModelRaw: 'claude-opus-5-5',
+  })
+  assert.deepEqual(claudeParams, { model: '', effort: '' })
+
+  // Codex: shows gpt-6.3-astra + "Codex default", effort Medium + "Model default".
+  dlg.selectKind('codex')
+  await flush()
+  dlg.render()
+  const codexModel = dlg.modelListbox()
+  const codexEff = dlg.effortListbox()
+  assert.ok(codexModel.props.options[0].text.includes('gpt-6.3-astra'))
+  assert.ok(codexModel.props.options[0].text.includes('newAgent.fromAgentDefault(newAgent.kind.codex)'))
+  assert.ok(textOf(codexEff.props.triggerContent).includes('Medium'))
+  assert.ok(textOf(codexEff.props.triggerContent).includes('newAgent.effortModelDefault'))
+
+  // OpenCode: unmatched model still shown by name + "Last used".
+  dlg.selectKind('opencode')
+  await flush()
+  dlg.render()
+  const ocModel = dlg.modelListbox()
+  assert.ok(ocModel.props.options[0].text.includes('anthropic/custom-unlisted-model'))
+  assert.ok(ocModel.props.options[0].text.includes('newAgent.fromLastUsed'))
+
+  // Antigravity: no model in launchInfo -> falls back to "Follow host config".
+  dlg.selectKind('agy')
+  await flush()
+  dlg.render()
+  const agyModel = dlg.modelListbox()
+  assert.equal(agyModel.props.options[0].text, 'newAgent.modelDefault')
+  dlg.unmount()
+}
+
+// Case M: Round 2 Findings 1, 2, 2b, 3, 4 on mounted NewAgentDialog
+{
+  const nowSec = Math.floor(Date.now() / 1000)
+  const staleAt = nowSec - 600
+  const checkedKindOf = (dlg) => {
+    const radio = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'radio' && n.props?.['aria-checked'] === true)
+    return radio?.props?.title?.replace('newAgent.kind.', '') ?? ''
+  }
+  const visibleKindsOf = (dlg) => {
+    const out = []
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return
+      if (Array.isArray(n)) return n.forEach(walk)
+      if (n.type === 'button' && n.props?.role === 'radio' && typeof n.props?.title === 'string' && n.props.title.startsWith('newAgent.kind.')) {
+        out.push(n.props.title.replace('newAgent.kind.', ''))
+      }
+      if (n.props?.children) walk(n.props.children)
+      if (n.children) walk(n.children)
+    }
+    walk(dlg.getTree())
+    return out
+  }
+  const setDirOf = (dlg, nextDir) => {
+    const inp = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.id === 'new-agent-dir-input')
+    assert.ok(inp, 'dir input not found')
+    inp.props.onChange({ target: { value: nextDir } })
+    dlg.render()
+  }
+
+  // Finding 1: changing folder after live preflight switches Claude->Codex must NOT snap back to stale cached Claude or wipe model/effort
+  {
+    const hostCached = {
+      id: 301,
+      name: 'box-301',
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec - 10,
+      },
+    }
+    let liCalls = 0
+    const dSecond = deferred()
+    const dlg = mountDialog({ ...makeProps(301), initialHosts: [hostCached] }, async (_m, path) => {
+      if (path === '/api/hosts') return [hostCached]
+      if (path.includes('/agent-launch-info')) {
+        liCalls++
+        if (liCalls === 1) {
+          return {
+            preflight: {
+              dir_ok: true,
+              backend_ok: true,
+              agents: { claude: 'missing', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+              checked_at: nowSec,
+            },
+            inferred_from_config: true,
+          }
+        }
+        return dSecond.promise
+      }
+      if (path.includes('kind=codex')) {
+        return {
+          models: [{ value: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: [{ level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }] }],
+          source: 'detected',
+          can_refresh: false,
+        }
+      }
+      return { models: [], source: 'fallback', can_refresh: false }
+    })
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex', 'Finding 1: live preflight switched missing Claude to Codex')
+    await flush()
+    dlg.render()
+    dlg.modelListbox().props.onChange('gpt-6.3-astra')
+    dlg.render()
+    dlg.effortListbox().props.onChange('high')
+    dlg.render()
+    assert.equal(dlg.modelListbox().props.value, 'gpt-6.3-astra')
+    assert.equal(dlg.effortListbox().props.value, 'high')
+
+    // Change folder -> starts second launch-info; must NEVER go back to cached Claude or clear model/effort
+    setDirOf(dlg, '~/other-project')
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex', 'Finding 1: changing dir must keep Codex while preflight #2 is pending')
+    assert.deepEqual(visibleKindsOf(dlg), ['codex'], 'Finding 1: changing dir must keep live host agents, not stale cache')
+    assert.equal(dlg.modelListbox().props.value, 'gpt-6.3-astra', 'Finding 1: model choice must survive dir change')
+    assert.equal(dlg.effortListbox().props.value, 'high', 'Finding 1: effort choice must survive dir change')
+
+    await new Promise((r) => setTimeout(r, 240))
+    dSecond.resolve({
+      preflight: {
+        dir_ok: true,
+        backend_ok: true,
+        agents: { claude: 'missing', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec + 1,
+      },
+      inferred_from_config: true,
+    })
+    await flush()
+    dlg.render()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex')
+    assert.equal(dlg.modelListbox().props.value, 'gpt-6.3-astra', 'Finding 1: model choice must survive preflight #2')
+    assert.equal(dlg.effortListbox().props.value, 'high', 'Finding 1: effort choice must survive preflight #2')
+    dlg.unmount()
+  }
+
+  // Finding 2: failed preflight (HTTP 500) must NOT switch Codex back to uninstalled last-used Claude or drop chosen model
+  {
+    globalThis.__namLocal = new Map([['corral.newAgentKindByHost', JSON.stringify({ '302': 'claude' })]])
+    const hostStale = {
+      id: 302,
+      name: 'box-302',
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'missing', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: staleAt,
+      },
+    }
+    const dlg = mountDialog({ ...makeProps(302), initialHosts: [hostStale] }, async (_m, path) => {
+      if (path === '/api/hosts') return [hostStale]
+      if (path.includes('/agent-launch-info')) throw new Error('HTTP 500')
+      if (path.includes('kind=codex')) {
+        return {
+          models: [{ value: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: [{ level: 'high', value: 'high' }] }],
+          source: 'detected',
+          can_refresh: false,
+        }
+      }
+      return { models: [], source: 'fallback', can_refresh: false }
+    })
+    await flush()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex', 'Finding 2: opens on Codex when stale cache says Claude missing')
+    dlg.modelListbox().props.onChange('gpt-6.3-astra')
+    dlg.render()
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    dlg.render()
+    assert.equal(visibleKindsOf(dlg).length, 5, 'Finding 2: failed preflight reopens expired missing agents')
+    assert.equal(checkedKindOf(dlg), 'codex', 'Finding 2: failed preflight must NOT switch Codex back to uninstalled Claude')
+    assert.equal(dlg.modelListbox().props.value, 'gpt-6.3-astra', 'Finding 2: chosen Codex model must NOT be cleared')
+    dlg.unmount()
+
+    // Also test Finding 2 WITHOUT picking a model on Codex: failed preflight still must NOT flip Codex -> Claude
+    const dlg2 = mountDialog({ ...makeProps(302), initialHosts: [hostStale] }, async (_m, path) => {
+      if (path === '/api/hosts') return [hostStale]
+      if (path.includes('/agent-launch-info')) throw new Error('HTTP 500')
+      return { models: [], source: 'fallback', can_refresh: false }
+    })
+    await flush()
+    dlg2.render()
+    assert.equal(checkedKindOf(dlg2), 'codex')
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg2.render()
+    dlg2.render()
+    assert.equal(visibleKindsOf(dlg2).length, 5)
+    assert.equal(checkedKindOf(dlg2), 'codex', 'Finding 2: even without picking model, failed preflight must keep Codex')
+    dlg2.unmount()
+    globalThis.__namLocal = undefined
+  }
+
+  // Finding 2b: choosing model/effort on auto-selected kind counts as picking that kind by hand
+  {
+    const hostBoth = {
+      id: 303,
+      name: 'box-303',
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: staleAt,
+      },
+    }
+    const dLi = deferred()
+    const dlg = mountDialog({ ...makeProps(303), initialHosts: [hostBoth] }, async (_m, path) => {
+      if (path === '/api/hosts') return [hostBoth]
+      if (path.includes('/agent-launch-info')) return dLi.promise
+      if (path.includes('kind=claude')) {
+        return {
+          models: [{ value: 'sonnet', label: 'Sonnet 5.5', efforts: [{ level: 'high', value: 'high' }] }],
+          source: 'detected',
+          can_refresh: false,
+        }
+      }
+      return { models: [], source: 'fallback', can_refresh: false }
+    })
+    await flush()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'claude')
+    dlg.modelListbox().props.onChange('sonnet')
+    dlg.render()
+    await new Promise((r) => setTimeout(r, 240))
+    dLi.resolve({
+      preflight: {
+        dir_ok: true,
+        backend_ok: true,
+        agents: { claude: 'missing', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec,
+      },
+      inferred_from_config: true,
+    })
+    await flush()
+    dlg.render()
+    dlg.render()
+    // Once the live check confirms claude is missing and only codex is shown, the
+    // selected kind must always be one shown for the current host (codex), never an
+    // invisible missing kind leaving all cards unchecked and submit disabled.
+    assert.equal(checkedKindOf(dlg), 'codex', 'Finding 2b / Round 3-3: once check confirms claude missing, selected kind must be shown codex')
+    dlg.unmount()
+  }
+
+  // Finding 3: empty/null/malformed /agent-launch-info response (HTTP 204 or empty 200) must act as failed check
+  for (const [hid, badPayload] of [[304, null], [305, {}]]) {
+    const hostAllMissing = {
+      id: hid,
+      name: `box-${hid}`,
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'missing', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: staleAt,
+      },
+    }
+    const dlg = mountDialog({ ...makeProps(hid), initialHosts: [hostAllMissing] }, async (_m, path) => {
+      if (path === '/api/hosts') return [hostAllMissing]
+      if (path.includes('/agent-launch-info')) return badPayload
+      return { models: [], source: 'fallback', can_refresh: false }
+    })
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    assert.equal(visibleKindsOf(dlg).length, 5, `Finding 3 (${JSON.stringify(badPayload)}): stale all-missing must reopen all 5 agents`)
+    dlg.unmount()
+  }
+
+  // Finding 4: Antigravity/Devin without model must NOT render a visible <p id="new-agent-effort-hint" className="hint">;
+  // instead show concise text inside disabled effort trigger and keep sr-only description for screen readers.
+  {
+    const hostAgy = {
+      id: 306,
+      name: 'box-306',
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'missing', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'installed' },
+        checked_at: nowSec - 10,
+      },
+    }
+    const dlg = mountDialog({ ...makeProps(306), initialHosts: [hostAgy] }, async (_m, path) => {
+      if (path === '/api/hosts') return [hostAgy]
+      if (path.includes('/agent-launch-info')) {
+        return {
+          models: {},
+          preflight: {
+            dir_ok: true,
+            backend_ok: true,
+            agents: hostAgy.capabilities.agents,
+            checked_at: nowSec,
+          },
+          inferred_from_config: true,
+        }
+      }
+      return { models: [], source: 'detected', can_refresh: false }
+    })
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    const visibleHintP = findEl(dlg.getTree(), (n) => n.type === 'p' && n.props?.id === 'new-agent-effort-hint')
+    assert.equal(visibleHintP, null, 'Finding 4: must NOT render visible <p id="new-agent-effort-hint"> under form')
+    const effLb = dlg.effortListbox()
+    assert.ok(effLb && effLb.props.disabled, 'Finding 4: effort control must be disabled')
+    assert.equal(textOf(effLb.props.triggerContent), 'newAgent.effortPickModelFirst', 'Finding 4: disabled trigger shows pick-model-first text')
+    assert.equal(effLb.props.describedBy, 'new-agent-effort-hint', 'Finding 4: keeps aria-describedby for screen readers')
+    const srHint = findEl(dlg.getTree(), (n) => n.type === 'span' && n.props?.id === 'new-agent-effort-hint' && n.props?.className === 'sr-only')
+    assert.ok(srHint && textOf(srHint) === 'newAgent.effortNeedsModel', 'Finding 4: sr-only description carries full reason')
+    dlg.unmount()
+  }
+}
+
+// ============================================================================
+// Case N: Round 3 review2.md Findings 1, 2, 3, 7 mounted in NewAgentDialog
+// ============================================================================
+{
+  const checkedKindOf = (dlg) => {
+    const btn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'radio' && n.props['aria-checked'] === true)
+    return btn?.props?.title ? btn.props.title.replace('newAgent.kind.', '').split(' ')[0] : null
+  }
+  const visibleKindsOf = (dlg) => {
+    const out = []
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return
+      if (Array.isArray(n)) return n.forEach(walk)
+      if (n.type === 'button' && n.props?.role === 'radio' && typeof n.props?.title === 'string' && n.props.title.startsWith('newAgent.kind.')) {
+        out.push(n.props.title.replace('newAgent.kind.', ''))
+      }
+      if (n.props?.children) walk(n.props.children)
+      if (n.children) walk(n.children)
+    }
+    walk(dlg.getTree())
+    return out
+  }
+  const clickKindOf = (dlg, k) => {
+    const btn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'radio' && n.props?.title?.split(' ')[0] === `newAgent.kind.${k}`)
+    assert.ok(btn, `expected radio button for ${k}`)
+    btn.props.onClick()
+  }
+  const setDirOf = (dlg, nextDir) => {
+    const inp = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.id === 'new-agent-dir-input')
+    assert.ok(inp, 'expected dir input')
+    inp.props.onChange({ target: { value: nextDir } })
+    dlg.render()
+  }
+  const selectSessionOf = (dlg, nextSid) => {
+    const lb = findEl(dlg.getTree(), (n) => n.props?.id === 'new-agent-session-select' && typeof n.props?.onChange === 'function')
+    assert.ok(lb, 'expected session listbox')
+    lb.props.onChange(nextSid)
+  }
+
+  // Finding 1: out-of-order /agent-launch-info response #1 arriving AFTER #2 must be
+  // dropped before updating host capabilities or launchInfo (even if #3 then fails).
+  {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const hostCodex = {
+      id: 401,
+      name: 'box-401',
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'missing', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec - 10,
+      },
+    }
+    const d1 = deferred()
+    const d2 = deferred()
+    let liCalls = 0
+    const dlg = mountDialog({ ...makeProps(401), initialHosts: [hostCodex] }, async (_m, path) => {
+      if (path === '/api/hosts') return [hostCodex]
+      if (path.includes('/agent-launch-info')) {
+        liCalls++
+        if (liCalls === 1) return d1.promise
+        if (liCalls === 2) return d2.promise
+        throw new Error('HTTP 500')
+      }
+      return { models: [], source: 'fallback', can_refresh: false }
+    })
+    await flush()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex')
+    // Let req #1 start (180ms debounce)
+    await new Promise((r) => setTimeout(r, 240))
+    assert.equal(liCalls, 1, 'Finding 1: req #1 fired')
+    // Change dir -> triggers req #2 while #1 is still in flight
+    setDirOf(dlg, '~/dir-two')
+    dlg.render()
+    await new Promise((r) => setTimeout(r, 240))
+    assert.equal(liCalls, 2, 'Finding 1: req #2 fired')
+
+    // Req #2 returns FIRST: codex only
+    d2.resolve({
+      preflight: {
+        dir_ok: true,
+        backend_ok: true,
+        agents: { claude: 'missing', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec,
+      },
+      inferred_from_config: true,
+    })
+    await flush()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex')
+
+    // Older req #1 returns LATE: claude only!
+    d1.resolve({
+      preflight: {
+        dir_ok: true,
+        backend_ok: true,
+        agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec - 5,
+      },
+      inferred_from_config: true,
+    })
+    await flush()
+    dlg.render()
+
+    // Change dir -> req #3 fails (HTTP 500)
+    setDirOf(dlg, '~/dir-three')
+    dlg.render()
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    dlg.render()
+
+    assert.equal(checkedKindOf(dlg), 'codex', 'Finding 1: stale out-of-order response must NOT switch Codex to Claude')
+    assert.ok(visibleKindsOf(dlg).includes('codex'), 'Finding 1: Codex must stay visible, not hidden by stale response')
+    dlg.unmount()
+  }
+
+  // Finding 2: reusing cached caps (290s old) must NOT prolong TTL by 5 minutes;
+  // 20s later (310s total) a failed preflight must reopen expired 'missing' Codex.
+  {
+    const realDateNow = Date.now
+    let fakeNowMs = 1_750_000_000_000
+    Date.now = () => fakeNowMs
+    try {
+      const checkedAt = Math.floor(fakeNowMs / 1000) - 290
+      const hostOld = {
+        id: 402,
+        name: 'box-402',
+        capabilities: {
+          herdr: 'installed',
+          agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+          checked_at: checkedAt,
+        },
+      }
+      let liCalls = 0
+      const dlg = mountDialog({ ...makeProps(402), initialHosts: [hostOld] }, async (_m, path) => {
+        if (path === '/api/hosts') return [hostOld]
+        if (path.includes('/agent-launch-info')) {
+          liCalls++
+          if (liCalls === 1) {
+            // Reused host cache -> server returns the original checked_at (290s ago)
+            return {
+              preflight: {
+                dir_ok: true,
+                backend_ok: true,
+                agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+                checked_at: checkedAt,
+              },
+              inferred_from_config: true,
+            }
+          }
+          throw new Error('HTTP 500')
+        }
+        return { models: [], source: 'fallback', can_refresh: false }
+      })
+      await new Promise((r) => setTimeout(r, 240))
+      await flush()
+      dlg.render()
+      assert.deepEqual(visibleKindsOf(dlg), ['claude'], 'Finding 2: initially only Claude shown')
+
+      // Advance clock by 20s -> cached check is now 310s old (> 300s TTL)
+      fakeNowMs += 20_000
+      setDirOf(dlg, '~/after-expiry')
+      dlg.render()
+      await new Promise((r) => setTimeout(r, 240))
+      await flush()
+      dlg.render()
+      dlg.render()
+      assert.equal(visibleKindsOf(dlg).length, 5, 'Finding 2: after 310s + failed preflight, expired missing agents must reopen (all 5)')
+      dlg.unmount()
+    } finally {
+      Date.now = realDateNow
+    }
+  }
+
+  // Finding 3: Host A (Codex only) -> click Codex -> switch to Host B (Claude only) ->
+  // return to Host A -> Codex must be selected again, NO missing-agent error, submit enabled!
+  {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const hostA = {
+      id: 403,
+      name: 'host-A',
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'missing', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec - 10,
+      },
+    }
+    const hostB = {
+      id: 404,
+      name: 'host-B',
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec - 10,
+      },
+    }
+    const sessA = {
+      id: 'sess-403',
+      host_id: 403,
+      host_name: 'host-A',
+      state: 'running',
+      persistence: 'herdr',
+      meta: { t: 'herdr', workspaces: [] },
+    }
+    const sessB = {
+      id: 'sess-404',
+      host_id: 404,
+      host_name: 'host-B',
+      state: 'running',
+      persistence: 'herdr',
+      meta: { t: 'herdr', workspaces: [] },
+    }
+    let hostACodexMissing = false
+    const dlg = mountDialog(
+      {
+        sessions: [sessA, sessB],
+        initialSessionId: 'sess-403',
+        initialHosts: [hostA, hostB],
+        onDone: () => {},
+        onOpen: () => {},
+        onClose: () => {},
+      },
+      async (_m, path) => {
+        if (path === '/api/hosts') return [hostA, hostB]
+        if (path.includes('/sessions/sess-403/agent-launch-info')) {
+          return {
+            preflight: {
+              dir_ok: true,
+              backend_ok: true,
+              agents: hostACodexMissing
+                ? { claude: 'missing', codex: 'missing', devin: 'installed', opencode: 'missing', agy: 'missing' }
+                : hostA.capabilities.agents,
+              checked_at: nowSec + (hostACodexMissing ? 5 : 1),
+            },
+            inferred_from_config: true,
+          }
+        }
+        if (path.includes('/sessions/sess-404/agent-launch-info')) {
+          return {
+            preflight: {
+              dir_ok: true,
+              backend_ok: true,
+              agents: hostB.capabilities.agents,
+              checked_at: nowSec + 1,
+            },
+            inferred_from_config: true,
+          }
+        }
+        return { models: [], source: 'fallback', can_refresh: false }
+      },
+    )
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex')
+    // User explicitly clicks Codex on Host A
+    clickKindOf(dlg, 'codex')
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex')
+
+    // Switch to Host B -> auto-selects Claude
+    selectSessionOf(dlg, 'sess-404')
+    dlg.render()
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'claude', 'Finding 3: Host B auto-selected Claude')
+
+    // Return to Host A -> Codex must be restored immediately (NOT stuck on Host B's Claude!)
+    selectSessionOf(dlg, 'sess-403')
+    dlg.render()
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'codex', 'Finding 3: returning to Host A must restore Codex')
+    const kindErr = findEl(dlg.getTree(), (n) => n.type === 'p' && n.props?.className === 'err new-agent-field-err')
+    assert.equal(kindErr, null, 'Finding 3: must NOT show Claude not-installed error on Host A')
+    const submitBtn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.type === 'submit')
+    assert.ok(submitBtn && !submitBtn.props.disabled, 'Finding 3: submit button must be enabled')
+
+    // Sub-case: switch to B, then on returning to A Codex was uninstalled (only Devin left) -> auto-picks Devin!
+    selectSessionOf(dlg, 'sess-404')
+    dlg.render()
+    await flush()
+    dlg.render()
+    hostACodexMissing = true
+    selectSessionOf(dlg, 'sess-403')
+    dlg.render()
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    dlg.render()
+    assert.equal(checkedKindOf(dlg), 'devin', 'Finding 3b: if previously picked Codex is now gone on Host A, must select shown Devin')
+    dlg.unmount()
+  }
+
+  // A picked agent survives a trip to another host even when the first host offers several,
+  // and the other host's newer check never decides what this host offers.
+  {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const only = (...on) => Object.fromEntries(['claude', 'codex', 'devin', 'opencode', 'agy'].map((k) => [k, on.includes(k) ? 'installed' : 'missing']))
+    const mkHost = (id, agents, at) => ({ id, name: `box-${id}`, capabilities: { herdr: 'installed', agents, checked_at: at } })
+    const mkSess = (id) => ({ id: `sess-${id}`, host_id: id, host_name: `box-${id}`, state: 'running', persistence: 'herdr', meta: { t: 'herdr', workspaces: [] } })
+    const hosts = [mkHost(411, only('claude', 'codex'), nowSec - 60), mkHost(412, only('claude'), nowSec - 1)]
+    const dlg = mountDialog(
+      { sessions: [mkSess(411), mkSess(412)], initialSessionId: 'sess-411', initialHosts: hosts, onDone: () => {}, onOpen: () => {}, onClose: () => {} },
+      async (_m, path) => {
+        if (path === '/api/hosts') return hosts
+        if (path.includes('/agent-launch-info')) {
+          const h = path.includes('sess-411') ? hosts[0] : hosts[1]
+          return { preflight: { dir_ok: true, backend_ok: true, ...h.capabilities }, inferred_from_config: true }
+        }
+        return { models: [], source: 'fallback', can_refresh: false }
+      },
+    )
+    const settle = async () => {
+      dlg.render()
+      await new Promise((r) => setTimeout(r, 240))
+      await flush()
+      dlg.render()
+      dlg.render()
+    }
+    await settle()
+    clickKindOf(dlg, 'codex')
+    await settle()
+    selectSessionOf(dlg, 'sess-412')
+    await settle()
+    assert.equal(checkedKindOf(dlg), 'claude', 'the other host only has Claude Code')
+    selectSessionOf(dlg, 'sess-411')
+    await settle()
+    assert.deepEqual(visibleKindsOf(dlg), ['claude', 'codex'])
+    assert.equal(checkedKindOf(dlg), 'codex', 'back on the first host, the agent picked there is selected again')
+    dlg.unmount()
+  }
+
+  // A folder's answer that repeats an old check neither blocks nor replaces a picked agent:
+  // `laterFolder` says what the check in the second folder finds (null: it fails).
+  for (const laterFolder of ['installed', null]) {
+    const realDateNow = Date.now
+    let fakeNowMs = 1_750_000_000_000
+    Date.now = () => fakeNowMs
+    try {
+      const checkedAt = Math.floor(fakeNowMs / 1000) - 290
+      const agents = { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' }
+      const host = { id: 413, name: 'box-413', capabilities: { herdr: 'installed', agents, checked_at: checkedAt } }
+      const dlg = mountDialog({ ...makeProps(413), initialHosts: [host] }, async (_m, path) => {
+        if (path === '/api/hosts') return [host]
+        if (path.includes('/agent-launch-info')) {
+          if (!path.includes('folder-b')) return { preflight: { dir_ok: true, backend_ok: true, agents, checked_at: checkedAt }, inferred_from_config: true }
+          if (!laterFolder) throw new Error('HTTP 500')
+          return { preflight: { dir_ok: true, backend_ok: true, agents: { ...agents, codex: laterFolder }, checked_at: Math.floor(fakeNowMs / 1000) }, inferred_from_config: true }
+        }
+        return { models: [{ value: 'gpt-5', label: 'gpt-5', efforts: [] }], source: 'fallback', can_refresh: false }
+      })
+      const settle = async () => {
+        dlg.render()
+        await new Promise((r) => setTimeout(r, 240))
+        await flush()
+        dlg.render()
+        dlg.render()
+      }
+      await settle()
+      assert.deepEqual(visibleKindsOf(dlg), ['claude'])
+      fakeNowMs += 20_000
+      setDirOf(dlg, '~/folder-b')
+      await settle()
+      clickKindOf(dlg, 'codex')
+      await settle()
+      dlg.modelListbox().props.onChange('gpt-5')
+      dlg.render()
+      setDirOf(dlg, '~/folder-a')
+      await settle()
+      const label = `second folder: ${laterFolder ?? 'check failed'}`
+      assert.equal(checkedKindOf(dlg), 'codex', `${label}: the picked agent stays`)
+      assert.equal(dlg.modelListbox().props.value, 'gpt-5', `${label}: the picked model stays`)
+      assert.equal(findEl(dlg.getTree(), (n) => n.type === 'p' && n.props?.className === 'err new-agent-field-err'), null, `${label}: no "not installed" error`)
+      const submit = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.type === 'submit')
+      assert.ok(submit && !submit.props.disabled, `${label}: Start stays enabled`)
+      dlg.unmount()
+    } finally {
+      Date.now = realDateNow
+    }
+  }
+
+  // Finding 7 (mounted UI): 2.1.320 typing `best` in Custom model shows "Follow host config" (not Medium/Model default)
+  {
+    const prevRAF = globalThis.requestAnimationFrame
+    globalThis.requestAnimationFrame = () => 0
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const host320 = {
+        id: 405,
+        name: 'box-405',
+        capabilities: {
+          herdr: 'installed',
+          agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+          checked_at: nowSec - 10,
+        },
+      }
+      const dlg = mountDialog({ ...makeProps(405), initialHosts: [host320] }, async (_m, path) => {
+        if (path === '/api/hosts') return [host320]
+        if (path.includes('/agent-launch-info')) {
+          return {
+            models: {
+              claude: {
+                model: 'claude-opus-5-5',
+                effort: 'medium',
+                source: 'default',
+                effort_source: 'model',
+                alias_targets: {
+                  default: 'claude-opus-5-5',
+                  best: 'unknown',
+                  opus: 'claude-opus-5-5',
+                  sonnet: 'claude-sonnet-5-5',
+                  haiku: 'claude-haiku-5-5',
+                  fable: 'unknown',
+                },
+              },
+            },
+            preflight: { dir_ok: true, backend_ok: true, agents: host320.capabilities.agents, checked_at: nowSec },
+            inferred_from_config: true,
+          }
+        }
+        return { models: [{ value: 'opus', label: 'Opus 5.5' }], source: 'fallback', can_refresh: false }
+      })
+      await new Promise((r) => setTimeout(r, 240))
+      await flush()
+      dlg.render()
+      dlg.modelListbox().props.onChange('__custom__')
+      dlg.render()
+      const customInp = findEl(dlg.getTree(), (n) => n.type === 'input' && n.props?.className === 'input new-agent-model-custom')
+      assert.ok(customInp, 'expected custom model input')
+      customInp.props.onChange({ target: { value: 'best' } })
+      dlg.render()
+      const effLb = dlg.effortListbox()
+      assert.ok(effLb && !effLb.props.disabled, 'Finding 7 UI: unknown alias must not block effort choices')
+      assert.equal(textOf(effLb.props.triggerContent), 'newAgent.modelDefault', 'Finding 7 UI: unknown alias best must show Follow host config')
+      dlg.unmount()
+    } finally {
+      globalThis.requestAnimationFrame = prevRAF
+    }
+  }
+
+  // Finding 5 & 6 (mounted UI):
+  // - Opus 4.6 + raw CLAUDE_CODE_EFFORT_LEVEL=xhigh shows High on default, XHigh after picking Sonnet 5.5
+  // - Foundry 2.1.348 picking Haiku disables thinking level (Unsupported)
+  {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const host = {
+      id: 406,
+      name: 'box-406',
+      capabilities: {
+        herdr: 'installed',
+        agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' },
+        checked_at: nowSec - 10,
+      },
+    }
+    const dlg = mountDialog({ ...makeProps(406), initialHosts: [host] }, async (_m, path) => {
+      if (path === '/api/hosts') return [host]
+      if (path.includes('/agent-launch-info')) {
+        return {
+          models: {
+            claude: {
+              model: 'claude-opus-4-6',
+              effort: 'xhigh',
+              source: 'config',
+              effort_source: 'env',
+              effort_env: 'CLAUDE_CODE_EFFORT_LEVEL',
+              alias_targets: {
+                default: 'claude-opus-5-5',
+                best: 'claude-opus-5-5',
+                opus: 'claude-opus-5-5',
+                sonnet: 'claude-sonnet-5-5',
+                haiku: 'claude-haiku-4-5',
+                fable: 'claude-fable-5-2',
+              },
+            },
+          },
+          preflight: { dir_ok: true, backend_ok: true, agents: host.capabilities.agents, checked_at: nowSec },
+          inferred_from_config: true,
+        }
+      }
+      return {
+        models: [
+          { value: 'opus', label: 'Opus 5.5' },
+          { value: 'sonnet', label: 'Sonnet 5.5' },
+          { value: 'haiku', label: 'Haiku' },
+        ],
+        source: 'fallback',
+        can_refresh: false,
+      }
+    })
+    await new Promise((r) => setTimeout(r, 240))
+    await flush()
+    dlg.render()
+    assert.ok(textOf(dlg.effortListbox().props.triggerContent).includes('High'), 'Finding 5 UI: Opus 4.6 default lowers xhigh -> High')
+    dlg.modelListbox().props.onChange('sonnet')
+    dlg.render()
+    assert.ok(textOf(dlg.effortListbox().props.triggerContent).includes('Xhigh'), 'Finding 5 UI: switching to Sonnet 5.5 shows XHigh')
+    dlg.modelListbox().props.onChange('haiku')
+    dlg.render()
+    assert.equal(dlg.effortListbox().props.disabled, true, 'Finding 6 UI: Foundry Haiku disables thinking level')
+    assert.equal(textOf(dlg.effortListbox().props.triggerContent), 'newAgent.effortUnsupported', 'Finding 6 UI: Foundry Haiku shows Unsupported')
+    dlg.unmount()
+  }
 }
 
 console.log('new agent model auto-fetch & refresh tests: ok')

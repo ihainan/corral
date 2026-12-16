@@ -1294,6 +1294,14 @@ type recordedHerdrRPC struct {
 	Params map[string]any
 }
 
+// corraldOwnExits lists the cases where corrald says more than the shell script, which hosts
+// without it keep using: a lookup that failed is "could not be checked" (24), not an unread
+// title; and once Enter has gone out a refusal is "possibly submitted" (27).
+var corraldOwnExits = map[string]int{
+	"herdr_codex_title_unread_11":                      24,
+	"taken_retry_palette_reopened_no_second_escape_16": 27,
+}
+
 // TestConvoGatedHerdrParity runs both the original convoGated shell script
 // (through a thin CLI-to-JSON-RPC shim talking to a fake herdr Unix socket
 // server) and Go agent.PaneSender (talking directly to the same Unix socket)
@@ -1624,8 +1632,12 @@ time.sleep(60)`, paneID, sockPath))
 			goReqs := append([]recordedHerdrRPC(nil), recorded...)
 			mu.Unlock()
 
-			if shExit != wantExit || goRes.Exit != wantExit {
-				t.Fatalf("exit mismatch: sh=%d go=%d want=%d", shExit, goRes.Exit, wantExit)
+			wantGo := wantExit
+			if v, ok := corraldOwnExits[name]; ok {
+				wantGo = v
+			}
+			if shExit != wantExit || goRes.Exit != wantGo {
+				t.Fatalf("exit mismatch: sh=%d go=%d want sh=%d go=%d", shExit, goRes.Exit, wantExit, wantGo)
 			}
 			if !bytes.Equal(shOut, goRes.Out) {
 				t.Fatalf("stdout mismatch: sh=%q go=%q", shOut, goRes.Out)
@@ -2649,8 +2661,12 @@ if sub == "read":
 			goWrites := writeRPCsOnly(recorded)
 			mu.Unlock()
 
-			if shExit != wantExit || goRes.Exit != wantExit {
-				t.Fatalf("exit mismatch: sh=%d go=%d want=%d", shExit, goRes.Exit, wantExit)
+			wantGo := wantExit
+			if v, ok := corraldOwnExits[name]; ok {
+				wantGo = v
+			}
+			if shExit != wantExit || goRes.Exit != wantGo {
+				t.Fatalf("exit mismatch: sh=%d go=%d want sh=%d go=%d", shExit, goRes.Exit, wantExit, wantGo)
 			}
 			if !bytes.Equal(shOut, goRes.Out) {
 				t.Fatalf("stdout mismatch: sh=%q go=%q", shOut, goRes.Out)

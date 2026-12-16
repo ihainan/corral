@@ -34,10 +34,16 @@ export function SessionOpDialog({ op, name, codex, onSend, onClose, onShowTermin
     } catch (err) {
       // (Refused before anything was typed: tried again at will; else what
       // became of it is for the terminal to tell.)
-      const refused = err instanceof ApiError && err.code !== 'typed_not_sent' && err.code !== 'typed_other_view' && ([400, 403, 404, 409, 429].includes(err.status) || (err.status === 502 && (err.code === 'host_error' || err.code === 'send_failed' || err.code === 'no_screen')))
+      const refused = err instanceof ApiError && err.code !== 'typed_not_sent' && err.code !== 'typed_other_view' && err.code !== 'typed_check_failed' && ([400, 403, 404, 409, 429].includes(err.status) || (err.status === 502 && (err.code === 'host_error' || err.code === 'send_failed' || err.code === 'no_screen')))
       if (!refused) {
         setLeft(true)
-        setError(err instanceof ApiError && err.code === 'typed_other_view' ? t('convo.err.typedOtherView') : t(err instanceof ApiError && err.code === 'typed_not_sent' ? 'ops.typedNotSent' : 'ops.unsure'))
+        setError(
+          err instanceof ApiError && err.code === 'typed_other_view'
+            ? t('convo.err.typedOtherView')
+            : err instanceof ApiError && err.code === 'typed_check_failed'
+              ? t(err.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
+              : t(err instanceof ApiError && err.code === 'typed_not_sent' ? 'ops.typedNotSent' : 'ops.unsure'),
+        )
         setBusy(false)
         return
       }

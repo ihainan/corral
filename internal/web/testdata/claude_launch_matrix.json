@@ -1,0 +1,540 @@
+[
+  {
+    "name": "f5_opus46_xhigh_env_default_lowered_on_page",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "CLAUDE_CODE_EFFORT_LEVEL": "xhigh" },
+    "user_settings": { "model": "claude-opus-4-6" },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-opus-4-6",
+      "source": "config",
+      "effort": "xhigh",
+      "effort_source": "env",
+      "alias_targets": {
+        "default": "claude-opus-5-5",
+        "best": "claude-opus-5-5",
+        "opus": "claude-opus-5-5",
+        "sonnet": "claude-sonnet-5-5",
+        "haiku": "claude-haiku-5-5",
+        "fable": "claude-fable-5-2"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-opus-4-6",
+      "disabled": false,
+      "effort_count": 4,
+      "effort": "high",
+      "origin": "env"
+    }
+  },
+  {
+    "name": "f5_opus46_xhigh_env_switch_to_sonnet55_keeps_xhigh",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "CLAUDE_CODE_EFFORT_LEVEL": "xhigh" },
+    "user_settings": { "model": "claude-opus-4-6" },
+    "pick": { "mode": "list", "value": "sonnet" },
+    "want_host": {
+      "model": "claude-opus-4-6",
+      "effort": "xhigh",
+      "effort_source": "env",
+      "alias_targets": {
+        "sonnet": "claude-sonnet-5-5"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-sonnet-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "xhigh",
+      "origin": "env"
+    }
+  },
+  {
+    "name": "f6_foundry_21348_manual_haiku_unsupported",
+    "version": "2.1.348",
+    "provider": "foundry",
+    "env": {},
+    "pick": { "mode": "list", "value": "haiku" },
+    "want_host": {
+      "model": "claude-sonnet-5-5",
+      "source": "default",
+      "effort": "medium",
+      "effort_source": "model",
+      "alias_targets": {
+        "default": "claude-sonnet-5-5",
+        "best": "claude-opus-5-5",
+        "opus": "claude-opus-5-5",
+        "sonnet": "claude-sonnet-5-5",
+        "haiku": "claude-haiku-4-5",
+        "fable": "claude-fable-5-2"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-haiku-4-5",
+      "disabled": true,
+      "disabled_reason": "unsupported",
+      "effort_count": 0,
+      "effort": ""
+    }
+  },
+  {
+    "name": "f6_foundry_21348_haiku_env_override_to_haiku55",
+    "version": "2.1.348",
+    "provider": "foundry",
+    "env": { "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5" },
+    "pick": { "mode": "list", "value": "haiku" },
+    "want_host": {
+      "model": "claude-sonnet-5-5",
+      "source": "default",
+      "effort": "medium",
+      "alias_targets": {
+        "haiku": "claude-haiku-5-5"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-haiku-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "medium",
+      "origin": "model"
+    }
+  },
+  {
+    "name": "f6_anthropic_21348_manual_haiku_is_haiku55",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": {},
+    "pick": { "mode": "list", "value": "haiku" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "source": "default",
+      "effort": "medium",
+      "alias_targets": {
+        "haiku": "claude-haiku-5-5"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-haiku-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "medium",
+      "origin": "model"
+    }
+  },
+  {
+    "name": "f7_21320_custom_best_unknown_not_blocked",
+    "version": "2.1.320",
+    "provider": "anthropic",
+    "env": {},
+    "pick": { "mode": "custom", "value": "best" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "source": "default",
+      "effort": "medium",
+      "alias_targets": {
+        "default": "claude-opus-5-5",
+        "best": "unknown",
+        "fable": "unknown",
+        "opus": "claude-opus-5-5",
+        "sonnet": "claude-sonnet-5-5",
+        "haiku": "claude-haiku-5-5"
+      }
+    },
+    "want_page": {
+      "actual_model": "",
+      "unknown": true,
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "",
+      "follow_host_fallback": true
+    }
+  },
+  {
+    "name": "f7_21321_custom_best_is_opus55",
+    "version": "2.1.321",
+    "provider": "anthropic",
+    "env": {},
+    "pick": { "mode": "custom", "value": "best" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "source": "default",
+      "effort": "medium",
+      "alias_targets": {
+        "best": "claude-opus-5-5",
+        "fable": "claude-fable-5-2"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "medium",
+      "origin": "model"
+    }
+  },
+  {
+    "name": "f7_21321_custom_best_with_opus_override_opus47",
+    "version": "2.1.321",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-7" },
+    "pick": { "mode": "custom", "value": "best" },
+    "want_host": {
+      "model": "claude-opus-4-7",
+      "source": "env",
+      "model_env": "ANTHROPIC_DEFAULT_OPUS_MODEL",
+      "effort": "xhigh",
+      "alias_targets": {
+        "default": "claude-opus-4-7",
+        "best": "claude-opus-4-7",
+        "opus": "claude-opus-4-7"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-opus-4-7",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "xhigh",
+      "origin": "model"
+    }
+  },
+  {
+    "name": "f8_21270_pro_opus_override_does_not_force_default",
+    "version": "2.1.270",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-6" },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "",
+      "effort": "",
+      "alias_targets": {
+        "default": "unknown",
+        "best": "unknown",
+        "opus": "claude-opus-4-6",
+        "sonnet": "unknown",
+        "haiku": "unknown",
+        "fable": "unknown"
+      }
+    },
+    "want_page": {
+      "actual_model": "",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": ""
+    }
+  },
+  {
+    "name": "f8_21270_pro_opus_override_explicit_opus_pick_works",
+    "version": "2.1.270",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-6" },
+    "pick": { "mode": "list", "value": "opus[1m]" },
+    "want_host": {
+      "model": "",
+      "effort": "",
+      "alias_targets": {
+        "default": "unknown",
+        "opus": "claude-opus-4-6"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-opus-4-6[1m]",
+      "disabled": false,
+      "effort_count": 4,
+      "effort": "high",
+      "origin": "model"
+    }
+  },
+  {
+    "name": "f8_foundry_21331_sonnet_override_does_not_force_default",
+    "version": "2.1.331",
+    "provider": "foundry",
+    "env": { "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6" },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "",
+      "effort": "",
+      "alias_targets": {
+        "default": "unknown",
+        "sonnet": "claude-sonnet-4-6",
+        "opus": "unknown",
+        "haiku": "claude-haiku-4-5"
+      }
+    },
+    "want_page": {
+      "actual_model": "",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": ""
+    }
+  },
+  {
+    "name": "foundry_unknown_ver_default_and_aliases_unknown_except_haiku",
+    "version": "",
+    "provider": "foundry",
+    "env": {},
+    "pick": { "mode": "list", "value": "sonnet" },
+    "want_host": {
+      "model": "",
+      "effort": "",
+      "alias_targets": {
+        "default": "unknown",
+        "best": "unknown",
+        "opus": "unknown",
+        "sonnet": "unknown",
+        "haiku": "claude-haiku-4-5",
+        "fable": "claude-fable-5-2"
+      }
+    },
+    "want_page": {
+      "actual_model": "",
+      "unknown": true,
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "",
+      "follow_host_fallback": true
+    }
+  },
+  {
+    "name": "foundry_21332_default_sonnet55_with_sonnet_override",
+    "version": "2.1.332",
+    "provider": "foundry",
+    "env": { "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6" },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-sonnet-4-6",
+      "source": "env",
+      "model_env": "ANTHROPIC_DEFAULT_SONNET_MODEL",
+      "effort": "high",
+      "effort_source": "model",
+      "alias_targets": {
+        "default": "claude-sonnet-4-6",
+        "sonnet": "claude-sonnet-4-6",
+        "opus": "claude-opus-5-5",
+        "haiku": "claude-haiku-4-5"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-sonnet-4-6",
+      "disabled": false,
+      "effort_count": 4,
+      "effort": "high",
+      "origin": "model"
+    }
+  },
+  {
+    "name": "anthropic_21235_default_model_env_ignored",
+    "version": "2.1.235",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_MODEL": "claude-sonnet-5" },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "",
+      "effort": "",
+      "alias_targets": {
+        "default": "unknown"
+      }
+    },
+    "want_page": {
+      "actual_model": "",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": ""
+    }
+  },
+  {
+    "name": "anthropic_21236_default_model_env_honored",
+    "version": "2.1.236",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_MODEL": "claude-sonnet-5" },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-sonnet-5",
+      "source": "env",
+      "model_env": "ANTHROPIC_DEFAULT_MODEL",
+      "effort": "high",
+      "effort_source": "model",
+      "alias_targets": {
+        "default": "claude-sonnet-5"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-sonnet-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "high",
+      "origin": "model"
+    }
+  },
+  {
+    "name": "anthropic_21292_haiku_unknown_not_blocked",
+    "version": "2.1.292",
+    "provider": "anthropic",
+    "env": {},
+    "pick": { "mode": "list", "value": "haiku" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "effort": "medium",
+      "alias_targets": {
+        "opus": "claude-opus-5-5",
+        "sonnet": "claude-sonnet-5-5",
+        "haiku": "unknown"
+      }
+    },
+    "want_page": {
+      "actual_model": "",
+      "unknown": true,
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "",
+      "follow_host_fallback": true
+    }
+  },
+  {
+    "name": "managed_max_effort_raw_on_host_capped_on_page",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": {},
+    "managed_settings": { "maxEffortLevel": "low" },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "source": "default",
+      "effort": "medium",
+      "effort_source": "model",
+      "max_effort": "low"
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "low",
+      "origin": "host"
+    }
+  },
+  {
+    "name": "default_model_env_alias_keeps_its_own_effort",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_MODEL": "best" },
+    "user_settings": { "modelSettings": { "best": { "effortLevel": "high" } } },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "effort_source": "config"
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "high",
+      "origin": "host"
+    }
+  },
+  {
+    "name": "same_alias_typed_by_hand_shows_the_same_effort",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_MODEL": "best" },
+    "user_settings": { "modelSettings": { "best": { "effortLevel": "high" } } },
+    "pick": { "mode": "custom", "value": "best" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "effort_source": "config"
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "high",
+      "origin": "host"
+    }
+  },
+  {
+    "name": "default_model_env_1m_alias_keeps_its_own_effort",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_MODEL": "opus[1m]" },
+    "user_settings": { "modelSettings": { "opus[1m]": { "effortLevel": "high" } } },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-opus-5-5[1m]",
+      "effort": "high",
+      "effort_source": "config"
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5[1m]",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "high",
+      "origin": "host"
+    }
+  },
+  {
+    "name": "effort_auto_unset_suppresses_everywhere",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "CLAUDE_CODE_EFFORT_LEVEL": "unset" },
+    "user_settings": { "modelSettings": { "claude-opus-5-5": { "effortLevel": "high" } } },
+    "pick": { "mode": "list", "value": "opus" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "effort": "",
+      "effort_unset": true
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "",
+      "follow_host_fallback": true
+    }
+  },
+  {
+    "name": "project_effort_applies_to_opus55_user_effort_ignored",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": {},
+    "user_settings": { "effortLevel": "max" },
+    "project_settings": { "effortLevel": "high" },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "effort_source": "config"
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "high",
+      "origin": "host"
+    }
+  },
+  {
+    "name": "org_default_cache_blocks_default_but_explicit_opus_resolves",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": {},
+    "org_default_cache": { "model": "claude-sonnet-5-5" },
+    "pick": { "mode": "list", "value": "opus" },
+    "want_host": {
+      "model": "",
+      "effort": "",
+      "alias_targets": {
+        "default": "unknown",
+        "opus": "claude-opus-5-5"
+      }
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "medium",
+      "origin": "model"
+    }
+  }
+]

@@ -36,6 +36,7 @@ const TERMINAL_ACTION_CODES = new Set([
   'box_draft',
   'agent_waiting',
   'picker',
+  'typed_check_failed',
 ])
 
 export function needsTerminalActionOnSendError(code: string | undefined): boolean {

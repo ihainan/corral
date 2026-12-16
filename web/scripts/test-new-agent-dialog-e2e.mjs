@@ -681,7 +681,7 @@ function createMockServerState() {
               { value: 'opus', label: 'Opus 5.5', desc: 'Deep reasoning', efforts: claudeEffs },
               { value: 'sonnet', label: 'Sonnet 5.5', desc: 'Balanced', efforts: claudeEffs },
               { value: 'fable', label: 'Fable 5.2', desc: 'Creative', efforts: claudeEffs },
-              { value: 'haiku', label: 'Haiku 5.5', desc: 'Fast' },
+              { value: 'haiku', label: 'Haiku 4.5', desc: 'Fast', efforts: [] },
               { value: 'opus[1m]', label: 'Opus 5.5 (1M)', desc: 'Long context', efforts: claudeEffs },
             ],
             codex: [
@@ -2132,6 +2132,10 @@ try {
 
   // R3-2a. Stale /api/hosts (claude unknown, codex installed) + /agent-models returning
   //        while waiting for preflight must NOT cancel or overwrite frozen Claude start.
+  // Hold /api/hosts before navigating so the page's background host fetch does not
+  // pre-populate the cached hosts list with claude=unknown before the dialog opens.
+  await setState({ resetGates: true })
+  await setGate({ name: 'hosts', hold: true, resetArrivals: true })
   await openAgentsPage({
     lang: 'en',
     theme: 'light',
@@ -2140,8 +2144,8 @@ try {
     mobile: false,
     host1StaleClaudeUnknown: true,
     preflightMode: 'ok',
+    resetGates: false,
   })
-  await setGate({ name: 'hosts', hold: true, resetArrivals: true })
   await setGate({ name: 'models', hold: true, resetArrivals: true })
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })
@@ -2957,8 +2961,8 @@ try {
     await openModelMenu()
     const claudeRows = await auditModelIcons('claude')
     assert.ok(claudeRows.some((r) => r.text.includes('Opus 5.5') && r.family === 'claude'), 'Claude Opus must use Claude icon')
-    // Select Haiku -> effort disabled
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Haiku 5.5')).click()`)
+    // Select Haiku 4.5 (explicitly empty efforts: []) -> effort disabled
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Haiku 4.5')).click()`)
     await waitFor(`document.getElementById('new-agent-effort-select').disabled === true`, 'Haiku disables effort')
     // Select Opus 5.5 + Max -> submit
     await openModelMenu()

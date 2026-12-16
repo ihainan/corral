@@ -533,7 +533,7 @@ type PaneSendLogExpected struct {
 }
 
 // PaneSendResult is returned by pane.send.
-// Exit matches convoGated's shell exit codes (0-24) and Out holds the exact
+// Exit matches convoGated's shell exit codes (0-27) and Out holds the exact
 // stdout bytes (base64-encoded in JSON). Refusal evidence fields are populated
 // on gate/step refusals so the gateway can record the exact verification screen,
 // prompt region, and log expectation observed at refusal time.
@@ -543,6 +543,7 @@ type PaneSendResult struct {
 	Stage         string               `json:"stage,omitempty"`
 	KeyIndex      int                  `json:"key_index,omitempty"`
 	Reason        string               `json:"reason,omitempty"`
+	CheckLookup   string               `json:"check_lookup,omitempty"`
 	KeysSent      int                  `json:"keys_sent,omitempty"`
 	PromptRegion  string               `json:"prompt_region,omitempty"`
 	ScreenText    string               `json:"screen_text,omitempty"`

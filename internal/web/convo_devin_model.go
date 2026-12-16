@@ -1422,7 +1422,7 @@ func devinPreSendRefused(err error) bool {
 		return false
 	}
 	switch e.Status {
-	case 3, 4, 7, 9, 10, 11, 17:
+	case 3, 4, 7, 9, 10, 11, 17, exitCheckFailed:
 		return true
 	default:
 		return false

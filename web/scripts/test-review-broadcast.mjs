@@ -424,11 +424,13 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
     sent: 1,
     queued: 1,
     skipped: 1,
+    uncertain: 0,
     rejected: 1,
     pending: 1,
     done: 4,
     allSucceeded: false,
     hasRejected: true,
+    hasUncertain: false,
   })
   // Skipped targets (replaced agents) must NOT be auto-selected by "Retry failed".
   assert.deepEqual(broadcast.failedBroadcastKeys(results), ['c'])
@@ -564,11 +566,14 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
     'broadcast.sendingProgress',
     'broadcast.summary',
     'broadcast.summaryWithSkipped',
+    'broadcast.summaryWithUncertain',
+    'broadcast.summaryWithSkippedAndUncertain',
     'broadcast.status.pending',
     'broadcast.status.sending',
     'broadcast.status.sent',
     'broadcast.status.queued',
     'broadcast.status.skipped',
+    'broadcast.status.uncertain',
     'broadcast.status.rejected',
     'broadcast.skippedAgentChanged',
     'broadcast.retryFailed',
@@ -621,6 +626,35 @@ const broadcast = await import(toDataUrl(broadcastLogicJs))
   assert.ok(!broadcastDlgSrc.includes('/conversation/send'), 'BroadcastDialog.tsx must not issue its own send request')
   assert.ok(broadcastDlgSrc.includes('onPinTarget'), 'BroadcastDialog.tsx must pin target identities at confirmation time')
   assert.ok(broadcastDlgSrc.includes('broadcast.skippedAgentChanged'), 'BroadcastDialog.tsx must label replaced targets as skipped')
+  assert.ok(broadcastDlgSrc.includes("outcome.uncertain ? 'uncertain'"), 'BroadcastDialog.tsx must record uncertain targets separately from rejected')
+
+  // Item 9: uncertain broadcast outcomes must NOT be selected by failedBroadcastKeys ("Retry failed").
+  const mixedRes = [
+    { key: 'a', title: 'A', status: 'sent' },
+    { key: 'b', title: 'B', status: 'uncertain', reason: 'The message may have been submitted' },
+    { key: 'c', title: 'C', status: 'rejected', reason: 'Could not verify the agent' },
+    { key: 'd', title: 'D', status: 'skipped', reason: 'Skipped: agent changed' },
+  ]
+  const mixedSum = broadcast.summarizeBroadcastResults(mixedRes)
+  assert.equal(mixedSum.sent, 1)
+  assert.equal(mixedSum.uncertain, 1)
+  assert.equal(mixedSum.rejected, 1)
+  assert.equal(mixedSum.skipped, 1)
+  assert.equal(mixedSum.done, 4)
+  assert.equal(mixedSum.allSucceeded, false)
+  assert.equal(mixedSum.hasRejected, true)
+  assert.equal(mixedSum.hasUncertain, true)
+  assert.deepEqual(broadcast.failedBroadcastKeys(mixedRes), ['c'], 'uncertain targets must never be re-selected by Retry failed')
+
+  const onlyUncertain = [
+    { key: 'a', title: 'A', status: 'sent' },
+    { key: 'b', title: 'B', status: 'uncertain' },
+  ]
+  const uSum = broadcast.summarizeBroadcastResults(onlyUncertain)
+  assert.equal(uSum.hasRejected, false, 'Retry failed button must not trigger for uncertain-only outcomes')
+  assert.equal(uSum.hasUncertain, true)
+  assert.equal(uSum.allSucceeded, false)
+  assert.deepEqual(broadcast.failedBroadcastKeys(onlyUncertain), [])
   assert.ok(agentsChatSrc.includes('pinBroadcastBind'), 'AgentsChat.tsx must verify and pass pinned identity before broadcast send')
   assert.ok(agentsChatSrc.includes('pinBroadcastTarget'), 'AgentsChat.tsx must wire onPinTarget for unmounted broadcast targets')
 
