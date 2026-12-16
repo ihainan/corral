@@ -4701,16 +4701,35 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .new-agent-effort-trigger:disabled { opacity: 0.6; cursor: default; }
 .new-agent-model-val,
 .new-agent-effort-val {
-  display: inline-flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; overflow: hidden;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.new-agent-model-val:has(> :nth-child(2)) {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.new-agent-model-val:has(> .new-agent-model-origin),
+.new-agent-model-val.is-alias-mapped {
+  grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr);
+}
+.new-agent-effort-val:has(> .new-agent-model-origin) {
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
 }
 .new-agent-model-spin { flex: none; color: var(--fg-3); }
 .new-agent-model-val-text {
-  flex: 0 1 auto;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
-.new-agent-effort-val > .new-agent-model-val-text { flex: 0 0 auto; }
 .new-agent-model-origin {
-  flex: 0 99 auto; min-width: 0;
+  min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 400;
+}
+.new-agent-model-alias-target {
+  min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 400;
 }
@@ -4722,6 +4741,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   flex: 1 1 auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.new-agent-picker-row.has-alias-map > .new-agent-picker-name { flex: 0 0 auto; max-width: 55%; }
+.new-agent-picker-row.has-alias-map > .new-agent-picker-meta { flex: 1 1 auto; }
 .new-agent-picker-row.is-effort > .new-agent-picker-name { flex: 0 0 auto; }
 .new-agent-picker-meta {
   flex: 0 1 auto; min-width: 0;
@@ -4742,6 +4763,12 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .new-agent-model-trigger .new-agent-model-origin,
   .new-agent-effort-trigger .new-agent-model-origin {
     display: none;
+  }
+  .new-agent-model-trigger .new-agent-model-val:has(> .new-agent-model-origin) {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .new-agent-effort-trigger .new-agent-effort-val:has(> .new-agent-model-origin) {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 520px) {

@@ -33,6 +33,7 @@ import {
   computeHistoryTimeBounds,
   decideHistoryEnterAction,
   dedupeHostDirs,
+  formatClaudeModelDisplay,
   formatDisplayDir,
   formatShortDir,
   historyRowKey,
@@ -54,6 +55,7 @@ import {
   pickDefaultAgentKind,
   readLastKindForHost,
   reconcileUncertainNewAgent,
+  resolveClaudeAliasModel,
   resolveEffortState,
   resolveHistorySearchRow,
   resolveHistorySelection,
@@ -3094,24 +3096,72 @@ export function NewAgentDialog({
     cachedModels,
     hostModelRaw: hostConfigModelRaw,
     hostEffortRaw: hostConfigEffortRaw,
+    hostLaunchInfo: hostLaunchModel,
+    customModelRaw: customModel,
   })
   const selectedModelItem =
     modelChoice && modelChoice !== CUSTOM_MODEL ? cachedModels.find((m) => m.value === modelChoice) ?? null : null
   const matchedHostChoice = effortState.matchedHost?.choice ?? null
-  const hostModelDisplay = matchedHostChoice
-    ? kind === 'opencode'
-      ? openCodeDisplayModelName(matchedHostChoice)
-      : matchedHostChoice.label || matchedHostChoice.value
-    : hostConfigModelRaw && hostConfigModelRaw.toLowerCase() !== 'default' && hostConfigModelRaw.toLowerCase() !== 'auto'
+  const hostModelIsValid =
+    !!hostConfigModelRaw &&
+    hostConfigModelRaw.toLowerCase() !== 'default' &&
+    hostConfigModelRaw.toLowerCase() !== 'auto'
+  const hostModelDisplay =
+    kind === 'claude'
+      ? hostModelIsValid
+        ? (() => {
+            const fmt = formatClaudeModelDisplay(hostConfigModelRaw)
+            if (fmt !== hostConfigModelRaw) return fmt
+            return matchedHostChoice ? matchedHostChoice.label || matchedHostChoice.value : hostConfigModelRaw
+          })()
+        : ''
+      : matchedHostChoice
+        ? kind === 'opencode'
+          ? openCodeDisplayModelName(matchedHostChoice)
+          : matchedHostChoice.label || matchedHostChoice.value
+        : hostModelIsValid
+          ? hostConfigModelRaw
+          : ''
+  const hostModelIconArg =
+    kind === 'claude'
       ? hostConfigModelRaw
-      : ''
-  const hostModelIconArg = matchedHostChoice ? matchedHostChoice.value : hostConfigModelRaw
+      : matchedHostChoice
+        ? matchedHostChoice.value
+        : hostConfigModelRaw
+  const hostModelFromEnv = kind === 'claude' && (hostLaunchModel?.source === 'env' || !!hostLaunchModel?.model_env)
+  const hostModelOriginLabel = !hostModelDisplay
+    ? ''
+    : hostModelFromEnv
+      ? t('newAgent.fromEnvVar')
+      : t('newAgent.fromHostConfig')
+  const hostModelTooltip = (() => {
+    if (!hostModelDisplay) return undefined
+    const rawSuffix = hostConfigModelRaw && hostConfigModelRaw !== hostModelDisplay ? ` (${hostConfigModelRaw})` : ''
+    if (kind === 'claude' && hostLaunchModel?.model_env) {
+      return `${hostModelDisplay}${rawSuffix} — ${t('newAgent.fromEnvVarNamed', { name: hostLaunchModel.model_env })}`
+    }
+    return `${hostModelDisplay}${rawSuffix} — ${hostModelOriginLabel}`
+  })()
   const selectedModelDisplay = selectedModelItem
     ? kind === 'opencode'
       ? openCodeDisplayModelName(selectedModelItem)
       : selectedModelItem.label || selectedModelItem.value
     : modelChoice
-  const selectedModelIconArg = selectedModelItem ? selectedModelItem.value : modelChoice
+  const selectedAliasMap =
+    kind === 'claude' && modelChoice !== '' && modelChoice !== CUSTOM_MODEL
+      ? resolveClaudeAliasModel(modelChoice, hostLaunchModel?.alias_models)
+      : null
+  const selectedAliasMapped = !!selectedAliasMap?.mappedByEnv
+  const selectedAliasActualDisplay = selectedAliasMapped ? formatClaudeModelDisplay(selectedAliasMap!.actualModel) : ''
+  const selectedAliasRunsLabel = selectedAliasMapped
+    ? t('newAgent.modelRunsActual', { model: selectedAliasActualDisplay })
+    : ''
+  const selectedModelIconArg = selectedAliasMapped
+    ? selectedAliasMap!.actualModel
+    : selectedModelItem
+      ? selectedModelItem.value
+      : modelChoice
+  const selectedModelIconDesc = selectedAliasMapped ? selectedAliasActualDisplay : selectedModelDisplay
 
   const selectModelValue = (v: string) => {
     cancelPendingStart()
@@ -3128,6 +3178,8 @@ export function NewAgentDialog({
       cachedModels,
       hostModelRaw: hostConfigModelRaw,
       hostEffortRaw: hostConfigEffortRaw,
+      hostLaunchInfo: hostLaunchModel,
+      customModelRaw: v === CUSTOM_MODEL ? customModel : '',
     })
     if (effortChoice !== '' && (nextEffState.disabled || !nextEffState.visible || !nextEffState.efforts.some((e) => e.level === effortChoice))) {
       setEffortChoice('')
@@ -3138,13 +3190,14 @@ export function NewAgentDialog({
     const opts: ListboxOption<string>[] = [
       {
         value: '',
-        text: hostModelDisplay ? `${hostModelDisplay} ${t('newAgent.fromHostConfig')}` : t('newAgent.modelDefault'),
-        searchText: `${hostConfigModelRaw} ${t('newAgent.modelDefault')} ${t('newAgent.fromHostConfig')}`,
+        text: hostModelDisplay ? `${hostModelDisplay} ${hostModelOriginLabel}` : t('newAgent.modelDefault'),
+        title: hostModelTooltip,
+        searchText: `${hostConfigModelRaw} ${hostModelDisplay} ${hostLaunchModel?.model_env ?? ''} ${t('newAgent.modelDefault')} ${hostModelOriginLabel}`,
         render: (
           <span className="new-agent-picker-row">
             <ModelGlyph model={hostModelDisplay ? hostModelIconArg : undefined} desc={hostModelDisplay || undefined} size={15} />
             <span className="new-agent-picker-name">{hostModelDisplay || t('newAgent.modelDefault')}</span>
-            {hostModelDisplay && <span className="new-agent-picker-meta">{t('newAgent.fromHostConfig')}</span>}
+            {hostModelDisplay && hostModelOriginLabel && <span className="new-agent-picker-meta">{hostModelOriginLabel}</span>}
           </span>
         ),
       },
@@ -3212,19 +3265,33 @@ export function NewAgentDialog({
         cachedModels.forEach((m, idx) => {
           const display = m.label || m.value
           const autoNote = kind === 'devin' && m.value.toLowerCase() === 'adaptive' ? t('newAgent.modelAutoSelect') : ''
+          const aliasMap = kind === 'claude' ? resolveClaudeAliasModel(m.value, hostLaunchModel?.alias_models) : null
+          const isMapped = !!aliasMap?.mappedByEnv
+          const actualDisp = isMapped ? formatClaudeModelDisplay(aliasMap!.actualModel) : ''
+          const runsNote = isMapped ? t('newAgent.modelRunsActual', { model: actualDisp }) : ''
+          const metaNote = runsNote || autoNote
+          const optTitle = isMapped
+            ? `${display} — ${t('newAgent.modelRunsActual', { model: aliasMap!.actualModel })} (${aliasMap!.envVar})`
+            : m.label && m.label !== m.value
+              ? `${m.label} (${m.value})`
+              : display
           opts.push({
             value: m.value,
-            text: display,
-            title: m.label && m.label !== m.value ? `${m.label} (${m.value})` : display,
-            searchText: `${m.value} ${m.desc ?? ''} ${(m.aliases ?? []).join(' ')}`,
+            text: isMapped ? `${display} ${runsNote}` : display,
+            title: optTitle,
+            searchText: `${m.value} ${m.desc ?? ''} ${(m.aliases ?? []).join(' ')}${isMapped ? ` ${aliasMap!.actualModel} ${actualDisp} ${aliasMap!.envVar ?? ''}` : ''}`,
             group: fallbackGroup,
             groupKey: fallbackGroup ? 'fallback' : undefined,
             separator: idx === 0,
             render: (
-              <span className="new-agent-picker-row">
-                <ModelGlyph model={display} desc={m.value} size={15} />
+              <span className={'new-agent-picker-row' + (isMapped ? ' has-alias-map' : '')}>
+                <ModelGlyph
+                  model={isMapped ? aliasMap!.actualModel : display}
+                  desc={isMapped ? actualDisp : m.value}
+                  size={15}
+                />
                 <span className="new-agent-picker-name">{display}</span>
-                {autoNote && <span className="new-agent-picker-meta">{autoNote}</span>}
+                {metaNote && <span className="new-agent-picker-meta">{metaNote}</span>}
               </span>
             ),
           })
@@ -3247,20 +3314,32 @@ export function NewAgentDialog({
   })()
 
   const effortDefaultOriginLabel =
-    effortState.defaultOrigin === 'host'
-      ? t('newAgent.fromHostConfig')
-      : effortState.defaultOrigin === 'model'
-        ? t('newAgent.effortModelDefault')
-        : ''
+    effortState.defaultOrigin === 'env'
+      ? t('newAgent.fromEnvVar')
+      : effortState.defaultOrigin === 'host'
+        ? t('newAgent.fromHostConfig')
+        : effortState.defaultOrigin === 'model'
+          ? t('newAgent.effortModelDefault')
+          : ''
   const effortDefaultDisplay = effortState.defaultEffort
     ? effortName(effortState.defaultEffort)
     : t(modelChoice === '' ? 'newAgent.modelDefault' : 'newAgent.effortModelDefault')
+  const effortDefaultTooltip = (() => {
+    if (effortState.defaultOrigin === 'env' && effortState.defaultEnvVar) {
+      return `${effortDefaultDisplay} — ${t('newAgent.fromEnvVarNamed', { name: effortState.defaultEnvVar })}`
+    }
+    if (effortDefaultOriginLabel) {
+      return `${effortDefaultDisplay} — ${effortDefaultOriginLabel}`
+    }
+    return undefined
+  })()
 
   const effortListboxOptions: ListboxOption<string>[] = (() => {
     const opts: ListboxOption<string>[] = [
       {
         value: '',
         text: effortDefaultOriginLabel ? `${effortDefaultDisplay} ${effortDefaultOriginLabel}` : effortDefaultDisplay,
+        title: effortDefaultTooltip,
         render: (
           <span className="new-agent-picker-row is-effort">
             <span className="new-agent-picker-name">{effortDefaultDisplay}</span>
@@ -3292,6 +3371,21 @@ export function NewAgentDialog({
         ? t('newAgent.effortNeedsModel')
         : ''
 
+  const modelTriggerTitle =
+    modelChoice === ''
+      ? hostModelTooltip
+      : modelChoice === CUSTOM_MODEL
+        ? customModel.trim() || undefined
+        : selectedAliasMapped
+          ? `${selectedModelDisplay} — ${t('newAgent.modelRunsActual', { model: selectedAliasMap!.actualModel })} (${selectedAliasMap!.envVar})`
+          : selectedModelItem && selectedModelItem.label && selectedModelItem.label !== selectedModelItem.value
+            ? `${selectedModelDisplay} (${selectedModelItem.value})`
+            : selectedModelDisplay || undefined
+
+  const effortTriggerTitle =
+    effortDisabledReasonText ||
+    (effortChoice !== '' ? effortName(effortChoice) : effortDefaultTooltip)
+
   const modelTriggerContent =
     fetchingModels && modelChoice === '' && cachedModels.length === 0 ? (
       <span className="new-agent-model-val">
@@ -3302,7 +3396,7 @@ export function NewAgentDialog({
       <span className="new-agent-model-val">
         {hostModelDisplay && <ModelGlyph model={hostModelIconArg} desc={hostModelDisplay} size={16} />}
         <span className="new-agent-model-val-text">{hostModelDisplay || t('newAgent.modelDefault')}</span>
-        {hostModelDisplay && <span className="new-agent-model-origin">{t('newAgent.fromHostConfig')}</span>}
+        {hostModelDisplay && hostModelOriginLabel && <span className="new-agent-model-origin">{hostModelOriginLabel}</span>}
       </span>
     ) : modelChoice === CUSTOM_MODEL ? (
       <span className="new-agent-model-val">
@@ -3310,9 +3404,10 @@ export function NewAgentDialog({
         <span className="new-agent-model-val-text">{customModel.trim() || t('newAgent.modelCustom')}</span>
       </span>
     ) : (
-      <span className="new-agent-model-val">
-        <ModelGlyph model={selectedModelIconArg} desc={selectedModelDisplay} size={16} />
+      <span className={'new-agent-model-val' + (selectedAliasMapped ? ' is-alias-mapped' : '')}>
+        <ModelGlyph model={selectedModelIconArg} desc={selectedModelIconDesc} size={16} />
         <span className="new-agent-model-val-text">{selectedModelDisplay}</span>
+        {selectedAliasRunsLabel && <span className="new-agent-model-alias-target">{selectedAliasRunsLabel}</span>}
       </span>
     )
 
@@ -3371,13 +3466,14 @@ export function NewAgentDialog({
               id="new-agent-model-select"
               label={t('newAgent.model')}
               labelledBy="new-agent-model-label"
+              title={modelTriggerTitle}
               value={modelChoice}
               options={modelListboxOptions}
               triggerContent={modelTriggerContent}
               disabled={busy}
               className="new-agent-model-trigger"
               popClassName="new-agent-model-pop"
-              popMinWidth={280}
+              popMinWidth={340}
               searchable={cachedModels.length > 10}
               searchPlaceholder={t('convo.modelSearch')}
               emptyText={t('newAgent.modelNoMatch')}
@@ -3394,14 +3490,14 @@ export function NewAgentDialog({
                 label={t('newAgent.effort')}
                 labelledBy="new-agent-effort-label"
                 describedBy={effortDisabledReasonText ? 'new-agent-effort-hint' : undefined}
-                title={effortDisabledReasonText || undefined}
+                title={effortTriggerTitle}
                 value={effortChoice}
                 options={effortListboxOptions}
                 triggerContent={effortTriggerContent}
                 disabled={busy || effortState.disabled}
                 className="new-agent-effort-trigger"
                 popClassName="new-agent-effort-pop"
-                popMinWidth={224}
+                popMinWidth={280}
                 onChange={(v) => {
                   cancelPendingStart()
                   setEffortChoice(v)

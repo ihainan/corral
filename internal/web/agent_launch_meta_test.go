@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,32 +85,34 @@ func TestAgentConfigParsingAllCLIs(t *testing.T) {
 		}
 		// Go parser agrees
 		goRes := readLocalAgentConfigs(home, proj, nil)
-		if goRes["claude"] != got {
+		if !reflect.DeepEqual(goRes["claude"], got) {
 			t.Fatalf("go vs py mismatch: go=%+v py=%+v", goRes["claude"], got)
 		}
 
 		// Project settings.json overrides user settings.json
+		// (claude-opus-5-5 ignores top-level effortLevel -> medium model default)
 		writeTestFile(t, filepath.Join(proj, ".claude", "settings.json"), `{
 			"model": "claude-opus-5-5",
 			"effortLevel": "high"
 		}`)
 		_, info, _ = runLaunchInfoScriptLocally(t, home, proj, "", "", "", false, nil)
-		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "high" {
+		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "medium" || info.Models["claude"].EffortSource != "model" {
 			t.Fatalf("claude project override: got %+v", info.Models["claude"])
 		}
 
 		// Project settings.local.json overrides project settings.json
+		// (alias opus resolves to claude-opus-5-5, top-level effortLevel max ignored -> medium)
 		writeTestFile(t, filepath.Join(proj, ".claude", "settings.local.json"), `{
 			"model": "opus",
 			"effortLevel": "max"
 		}`)
 		_, info, _ = runLaunchInfoScriptLocally(t, home, proj, "", "", "", false, nil)
-		if info.Models["claude"].Model != "opus" || info.Models["claude"].Effort != "max" {
+		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "medium" || info.Models["claude"].EffortSource != "model" {
 			t.Fatalf("claude local override: got %+v", info.Models["claude"])
 		}
 		goRes = readLocalAgentConfigs(home, proj, nil)
-		if goRes["claude"].Model != "opus" || goRes["claude"].Effort != "max" {
-			t.Fatalf("go claude local override: got %+v", goRes["claude"])
+		if !reflect.DeepEqual(goRes["claude"], info.Models["claude"]) {
+			t.Fatalf("go claude local override mismatch: go=%+v py=%+v", goRes["claude"], info.Models["claude"])
 		}
 
 		// Env var ANTHROPIC_MODEL + CLAUDE_CODE_EFFORT_LEVEL overrides all settings files
@@ -117,14 +120,14 @@ func TestAgentConfigParsingAllCLIs(t *testing.T) {
 			"ANTHROPIC_MODEL=claude-opus-5-5",
 			"CLAUDE_CODE_EFFORT_LEVEL=low",
 		})
-		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "low" || info.Models["claude"].Source != "env" {
+		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "low" || info.Models["claude"].Source != "env" || info.Models["claude"].ModelEnv != "ANTHROPIC_MODEL" || info.Models["claude"].EffortEnv != "CLAUDE_CODE_EFFORT_LEVEL" {
 			t.Fatalf("claude env override: got %+v", info.Models["claude"])
 		}
 		goRes = readLocalAgentConfigs(home, proj, map[string]string{
 			"ANTHROPIC_MODEL":          "claude-opus-5-5",
 			"CLAUDE_CODE_EFFORT_LEVEL": "low",
 		})
-		if goRes["claude"] != info.Models["claude"] {
+		if !reflect.DeepEqual(goRes["claude"], info.Models["claude"]) {
 			t.Fatalf("go env override mismatch: go=%+v py=%+v", goRes["claude"], info.Models["claude"])
 		}
 
@@ -170,7 +173,7 @@ model_reasoning_effort = "xhigh"
 			t.Fatalf("codex secret leaked in output")
 		}
 		goRes := readLocalAgentConfigs(home, proj, nil)
-		if goRes["codex"] != got {
+		if !reflect.DeepEqual(goRes["codex"], got) {
 			t.Fatalf("go vs py mismatch: go=%+v py=%+v", goRes["codex"], got)
 		}
 
@@ -224,7 +227,7 @@ model_reasoning_effort = "high"
 			t.Fatalf("opencode secret leaked")
 		}
 		goRes := readLocalAgentConfigs(home, proj, nil)
-		if goRes["opencode"] != info.Models["opencode"] {
+		if !reflect.DeepEqual(goRes["opencode"], info.Models["opencode"]) {
 			t.Fatalf("go vs py mismatch: go=%+v py=%+v", goRes["opencode"], info.Models["opencode"])
 		}
 
@@ -264,7 +267,7 @@ model_reasoning_effort = "high"
 			t.Fatalf("devin secret leaked")
 		}
 		goRes := readLocalAgentConfigs(home, proj, nil)
-		if goRes["devin"] != info.Models["devin"] {
+		if !reflect.DeepEqual(goRes["devin"], info.Models["devin"]) {
 			t.Fatalf("go vs py mismatch: go=%+v py=%+v", goRes["devin"], info.Models["devin"])
 		}
 
@@ -295,7 +298,7 @@ model_reasoning_effort = "high"
 			t.Fatalf("agy secret leaked")
 		}
 		goRes := readLocalAgentConfigs(home, home, nil)
-		if goRes["agy"] != info.Models["agy"] {
+		if !reflect.DeepEqual(goRes["agy"], info.Models["agy"]) {
 			t.Fatalf("go vs py mismatch: go=%+v py=%+v", goRes["agy"], info.Models["agy"])
 		}
 
@@ -329,7 +332,7 @@ func TestAgentConfigSecuritySizeCapAndSymlinks(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected parse ok")
 		}
-		if got := info.Models["claude"]; got.Model != "fable" || got.Effort != "high" {
+		if got := info.Models["claude"]; got.Model != "claude-fable-5-2" || got.Effort != "medium" || got.EffortSource != "model" {
 			t.Fatalf("claude: %+v", got)
 		}
 		goRes := readLocalAgentConfigs(home, home, nil)
@@ -1427,4 +1430,288 @@ exit 0
 		"key":        idemKey,
 	})
 	mustStatus(t, r2, http.StatusGone, "replay after in_session pane closed must return 410 gone")
+}
+
+func TestClaudeLaunchModelAndEffortMatrix(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+
+	type tc struct {
+		name         string
+		global       string
+		project      string
+		local        string
+		shellEnv     map[string]string
+		wantModel    string
+		wantEff      string
+		wantSrc      string
+		wantModelEnv string
+		wantEffSrc   string
+		wantEffEnv   string
+	}
+
+	cases := []tc{
+		{
+			name:       "1. model opus + top effortLevel high -> claude-opus-5-5 medium",
+			global:     `{"model":"opus","effortLevel":"high"}`,
+			wantModel:  "claude-opus-5-5",
+			wantEff:    "medium",
+			wantSrc:    "config",
+			wantEffSrc: "model",
+		},
+		{
+			name:       "2. model opus + modelSettings.claude-opus-5-5 low",
+			global:     `{"model":"opus","effortLevel":"high","modelSettings":{"claude-opus-5-5":{"effortLevel":"low"}}}`,
+			wantModel:  "claude-opus-5-5",
+			wantEff:    "low",
+			wantSrc:    "config",
+			wantEffSrc: "config",
+		},
+		{
+			name:       "3. model fable + modelSettings.claude-fable-5-2 high",
+			global:     `{"model":"fable","effortLevel":"high","modelSettings":{"claude-fable-5-2":{"effortLevel":"high"}}}`,
+			wantModel:  "claude-fable-5-2",
+			wantEff:    "high",
+			wantSrc:    "config",
+			wantEffSrc: "config",
+		},
+		{
+			name:       "4. model fable + modelSettings.fable high",
+			global:     `{"model":"fable","effortLevel":"high","modelSettings":{"fable":{"effortLevel":"high"}}}`,
+			wantModel:  "claude-fable-5-2",
+			wantEff:    "high",
+			wantSrc:    "config",
+			wantEffSrc: "config",
+		},
+		{
+			name:       "5. model fable + modelSettings.fable low beats claude-fable-5-2 max",
+			global:     `{"model":"fable","modelSettings":{"fable":{"effortLevel":"low"},"claude-fable-5-2":{"effortLevel":"max"}}}`,
+			wantModel:  "claude-fable-5-2",
+			wantEff:    "low",
+			wantSrc:    "config",
+			wantEffSrc: "config",
+		},
+		{
+			name:         "6. settings env DEFAULT_FABLE beats shell DEFAULT_FABLE",
+			global:       `{"model":"fable","effortLevel":"high","env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-sonnet-5-5"}}`,
+			shellEnv:     map[string]string{"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-opus-5-5"},
+			wantModel:    "claude-sonnet-5-5",
+			wantEff:      "medium",
+			wantSrc:      "env",
+			wantModelEnv: "ANTHROPIC_DEFAULT_FABLE_MODEL",
+			wantEffSrc:   "model",
+		},
+		{
+			name:         "7. shell DEFAULT_FABLE non-5.5 model uses top effortLevel high",
+			global:       `{"model":"fable","effortLevel":"high"}`,
+			shellEnv:     map[string]string{"ANTHROPIC_DEFAULT_FABLE_MODEL": "gpt-6.3-astra"},
+			wantModel:    "gpt-6.3-astra",
+			wantEff:      "high",
+			wantSrc:      "env",
+			wantModelEnv: "ANTHROPIC_DEFAULT_FABLE_MODEL",
+			wantEffSrc:   "config",
+		},
+		{
+			name:         "8. shell ANTHROPIC_MODEL=fable + DEFAULT_FABLE=claude-sonnet-5-5",
+			global:       `{"model":"opus","effortLevel":"high"}`,
+			shellEnv:     map[string]string{"ANTHROPIC_MODEL": "fable", "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-sonnet-5-5"},
+			wantModel:    "claude-sonnet-5-5",
+			wantEff:      "medium",
+			wantSrc:      "env",
+			wantModelEnv: "ANTHROPIC_DEFAULT_FABLE_MODEL",
+			wantEffSrc:   "model",
+		},
+		{
+			name:       "9. shell CLAUDE_CODE_EFFORT_LEVEL=low overrides fable default",
+			global:     `{"model":"fable","effortLevel":"high"}`,
+			shellEnv:   map[string]string{"CLAUDE_CODE_EFFORT_LEVEL": "low"},
+			wantModel:  "claude-fable-5-2",
+			wantEff:    "low",
+			wantSrc:    "config",
+			wantEffSrc: "env",
+			wantEffEnv: "CLAUDE_CODE_EFFORT_LEVEL",
+		},
+		{
+			name:       "10. settings env CLAUDE_CODE_EFFORT_LEVEL=max beats shell low",
+			global:     `{"model":"fable","env":{"CLAUDE_CODE_EFFORT_LEVEL":"max"}}`,
+			shellEnv:   map[string]string{"CLAUDE_CODE_EFFORT_LEVEL": "low"},
+			wantModel:  "claude-fable-5-2",
+			wantEff:    "max",
+			wantSrc:    "config",
+			wantEffSrc: "env",
+			wantEffEnv: "CLAUDE_CODE_EFFORT_LEVEL",
+		},
+		{
+			name:         "11. settings env ANTHROPIC_MODEL=sonnet beats shell haiku",
+			global:       `{"model":"opus","effortLevel":"high","env":{"ANTHROPIC_MODEL":"sonnet"}}`,
+			shellEnv:     map[string]string{"ANTHROPIC_MODEL": "haiku"},
+			wantModel:    "claude-sonnet-5-5",
+			wantEff:      "medium",
+			wantSrc:      "env",
+			wantModelEnv: "ANTHROPIC_MODEL",
+			wantEffSrc:   "model",
+		},
+		{
+			name:       "12. full model claude-fable-5-2 unaffected by DEFAULT_FABLE",
+			global:     `{"model":"claude-fable-5-2","effortLevel":"high"}`,
+			shellEnv:   map[string]string{"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-opus-5-5"},
+			wantModel:  "claude-fable-5-2",
+			wantEff:    "medium",
+			wantSrc:    "config",
+			wantEffSrc: "model",
+		},
+		{
+			name:         "13. model opus[1m] + DEFAULT_OPUS=minimax-m4 preserves [1m] and top effort",
+			global:       `{"model":"opus[1m]","effortLevel":"high"}`,
+			shellEnv:     map[string]string{"ANTHROPIC_DEFAULT_OPUS_MODEL": "minimax-m4"},
+			wantModel:    "minimax-m4[1m]",
+			wantEff:      "high",
+			wantSrc:      "env",
+			wantModelEnv: "ANTHROPIC_DEFAULT_OPUS_MODEL",
+			wantEffSrc:   "config",
+		},
+		{
+			name:         "14. modelSettings.fable beats modelSettings.claude-opus-5-5 after DEFAULT_FABLE remap",
+			global:       `{"model":"fable","modelSettings":{"fable":{"effortLevel":"low"},"claude-opus-5-5":{"effortLevel":"max"}}}`,
+			shellEnv:     map[string]string{"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-opus-5-5"},
+			wantModel:    "claude-opus-5-5",
+			wantEff:      "low",
+			wantSrc:      "env",
+			wantModelEnv: "ANTHROPIC_DEFAULT_FABLE_MODEL",
+			wantEffSrc:   "config",
+		},
+		{
+			name:       "15. model claude-opus-5 uses top effortLevel low",
+			global:     `{"model":"claude-opus-5","effortLevel":"low"}`,
+			wantModel:  "claude-opus-5",
+			wantEff:    "low",
+			wantSrc:    "config",
+			wantEffSrc: "config",
+		},
+		{
+			name:         "16. prefixed devin/claude-opus-5-5 counts as Opus 5.5 -> medium",
+			global:       `{"model":"fable","effortLevel":"low"}`,
+			shellEnv:     map[string]string{"ANTHROPIC_DEFAULT_FABLE_MODEL": "devin/claude-opus-5-5"},
+			wantModel:    "devin/claude-opus-5-5",
+			wantEff:      "medium",
+			wantSrc:      "env",
+			wantModelEnv: "ANTHROPIC_DEFAULT_FABLE_MODEL",
+			wantEffSrc:   "model",
+		},
+		{
+			name:       "opusplan is kept as-is and not mapped by DEFAULT_OPUS",
+			global:     `{"model":"opusplan","effortLevel":"high"}`,
+			shellEnv:   map[string]string{"ANTHROPIC_DEFAULT_OPUS_MODEL": "gpt-6.3-astra"},
+			wantModel:  "opusplan",
+			wantEff:    "high",
+			wantSrc:    "config",
+			wantEffSrc: "config",
+		},
+		{
+			name:         "multi-file settings merge env per-var and modelSettings per-model before resolving",
+			global:       `{"model":"fable","effortLevel":"high","env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-opus-5-5","ANTHROPIC_DEFAULT_OPUS_MODEL":"gpt-6.3-astra"},"modelSettings":{"fable":{"effortLevel":"low"},"claude-opus-5-5":{"effortLevel":"max"}}}`,
+			project:      `{"model":"opus","modelSettings":{"claude-opus-5-5":{"effortLevel":"xhigh"}}}`,
+			local:        `{"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-sonnet-5-5"}}`,
+			wantModel:    "gpt-6.3-astra",
+			wantEff:      "high",
+			wantSrc:      "env",
+			wantModelEnv: "ANTHROPIC_DEFAULT_OPUS_MODEL",
+			wantEffSrc:   "config",
+		},
+		{
+			name:      "no model configured keeps empty model while preserving alias map",
+			global:    `{"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-opus-5-5"}}`,
+			wantModel: "",
+			wantEff:   "",
+			wantSrc:   "",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			home := t.TempDir()
+			proj := filepath.Join(home, "proj")
+			if err := os.MkdirAll(proj, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if c.global != "" {
+				writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), c.global)
+			}
+			if c.project != "" {
+				writeTestFile(t, filepath.Join(proj, ".claude", "settings.json"), c.project)
+			}
+			if c.local != "" {
+				writeTestFile(t, filepath.Join(proj, ".claude", "settings.local.json"), c.local)
+			}
+			var extraEnv []string
+			for k, v := range c.shellEnv {
+				extraEnv = append(extraEnv, k+"="+v)
+			}
+			// Also inject an unrelated secret env var to verify it never leaks.
+			extraEnv = append(extraEnv, "MY_SECRET_TOKEN=super-secret-value-99999")
+			rawOut, info, ok := runLaunchInfoScriptLocally(t, home, proj, "", "", "", false, extraEnv)
+			if !ok {
+				t.Fatalf("expected script parse ok")
+			}
+			if strings.Contains(rawOut, "MY_SECRET_TOKEN") || strings.Contains(rawOut, "super-secret-value-99999") {
+				t.Fatalf("unrelated env var leaked in script output: %s", rawOut)
+			}
+			got := info.Models["claude"]
+			if got.Model != c.wantModel || got.Effort != c.wantEff || got.Source != c.wantSrc ||
+				got.ModelEnv != c.wantModelEnv || got.EffortSource != c.wantEffSrc || got.EffortEnv != c.wantEffEnv {
+				t.Fatalf("script mismatch: got %+v, want model=%q effort=%q src=%q modelEnv=%q effSrc=%q effEnv=%q",
+					got, c.wantModel, c.wantEff, c.wantSrc, c.wantModelEnv, c.wantEffSrc, c.wantEffEnv)
+			}
+			goRes := readLocalAgentConfigs(home, proj, c.shellEnv)
+			goGot := goRes["claude"]
+			if !reflect.DeepEqual(goGot, got) {
+				t.Fatalf("go ref vs script mismatch:\ngo=%+v\npy=%+v", goGot, got)
+			}
+		})
+	}
+
+	t.Run("login shell unset clears inherited ANTHROPIC_DEFAULT_*_MODEL vars", func(t *testing.T) {
+		home := t.TempDir()
+		fakeBin := t.TempDir()
+		proj := filepath.Join(home, "proj")
+		if err := os.MkdirAll(proj, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"fable","effortLevel":"high"}`)
+		fakeBash := filepath.Join(fakeBin, "bash")
+		fakeBashScript := `#!/bin/sh
+unset ANTHROPIC_DEFAULT_FABLE_MODEL
+unset ANTHROPIC_DEFAULT_OPUS_MODEL
+unset ANTHROPIC_DEFAULT_SONNET_MODEL
+unset ANTHROPIC_DEFAULT_HAIKU_MODEL
+shift
+exec /bin/sh -c "$1"
+`
+		if err := os.WriteFile(fakeBash, []byte(fakeBashScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const nonce = "unsetdef9988"
+		cmdStr := agentLaunchInfoCommand(proj, "herdr", "", "", false, nonce)
+		c := exec.Command("/bin/sh", "-c", cmdStr)
+		c.Env = []string{
+			"HOME=" + home,
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"SHELL=" + fakeBash,
+			"ANTHROPIC_DEFAULT_FABLE_MODEL=stale-inherited-fable",
+			"ANTHROPIC_DEFAULT_OPUS_MODEL=stale-inherited-opus",
+		}
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cmd failed: %v\nout=%s", err, string(out))
+		}
+		info, ok := parseAgentLaunchInfoOutput(string(out), nonce, "herdr", nil, 1700000400)
+		if !ok {
+			t.Fatalf("parse failed: %s", string(out))
+		}
+		got := info.Models["claude"]
+		if got.Model != "claude-fable-5-2" || got.Source != "config" || got.ModelEnv != "" || len(got.AliasModels) != 0 {
+			t.Fatalf("expected inherited DEFAULT_*_MODEL cleared by login shell unset, got %+v", got)
+		}
+	})
 }

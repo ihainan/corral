@@ -299,7 +299,9 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ LlmProviderIcon \} from '\.\.\/components\/LlmProviderIcon'\r?\n/m, 'const LlmProviderIcon = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/lib\/llmProviders'\r?\n/m, 'const inferModelProvider = () => null, resolveModelProvider = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
+    .replace(/^import \{ isDark \} from '\.\.\/prefs'\r?\n/m, 'const isDark = () => false;\n')
     .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = () => null;\n')
+    .replace(/^import \{ SafeMarkdown \} from '\.\/markdown'\r?\n/m, 'const SafeMarkdown = () => null;\n')
     .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
     .replace(/^import \{[^}]*SessionOptionRow[^}]*\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, SessionOptionRow = () => null;\n')
     .replace(/^import \{ sessionOptionLabel \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionLabel = (s) => s.host_name || "";\n')
@@ -309,7 +311,7 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
-    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveEffortState, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatClaudeModelDisplay, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isInteractiveEnterTarget, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveClaudeAliasModel, resolveEffortState, resolveHistorySearchRow, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
     .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')
@@ -510,6 +512,97 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
   assert.deepEqual(
     p.resolveNewAgentLaunchParams({ kind: 'devin', modelChoice: 'swe-2.1-medium', customModel: '', effortChoice: '', isCustom: false, cachedModels: devinChoices }),
     { model: 'swe-2.1-medium', effort: '' },
+  )
+
+  // Claude 2.1.348 model/effort resolution rules:
+  // - claude-opus-5 must NOT falsely match alias choice 'opus' (Opus 5.5).
+  assert.equal(p.matchHostConfigModel(claudeChoices, 'claude-opus-5'), null)
+  assert.equal(p.matchHostConfigModel(claudeChoices, 'claude-opus-5-5')?.choice.label, 'Opus 5.5')
+  // - Alias mapping with and without [1m], opusplan untouched, full model untouched.
+  assert.deepEqual(p.resolveClaudeAliasModel('fable', { fable: 'claude-opus-5-5' }), {
+    actualModel: 'claude-opus-5-5',
+    mappedByEnv: true,
+    envVar: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+    alias: 'fable',
+  })
+  assert.deepEqual(p.resolveClaudeAliasModel('opus[1m]', { opus: 'minimax-m4' }), {
+    actualModel: 'minimax-m4[1m]',
+    mappedByEnv: true,
+    envVar: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+    alias: 'opus',
+  })
+  assert.deepEqual(p.resolveClaudeAliasModel('opusplan', { opus: 'gpt-6.3-astra' }), {
+    actualModel: 'opusplan',
+    mappedByEnv: false,
+  })
+  assert.deepEqual(p.resolveClaudeAliasModel('claude-fable-5-2', { fable: 'claude-opus-5-5' }), {
+    actualModel: 'claude-fable-5-2',
+    mappedByEnv: false,
+  })
+  // - Effort resolution for picked Claude models follows:
+  //   CLAUDE_CODE_EFFORT_LEVEL > pre-alias modelSettings > post-mapping modelSettings > 5.5/Fable 5.2 medium (model default) > top-level effortLevel.
+  const claudeChoicesWithFable = [
+    { value: 'fable', label: 'Fable', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
+    ...claudeChoices,
+  ]
+  const pickedFableMappedToGpt = p.resolveEffortState({
+    kind: 'claude',
+    modelChoice: 'fable',
+    isCustom: false,
+    cachedModels: claudeChoicesWithFable,
+    hostLaunchInfo: {
+      top_effort: 'high',
+      alias_models: { fable: 'gpt-6.3-astra' },
+    },
+  })
+  assert.equal(pickedFableMappedToGpt.defaultEffort, 'high')
+  assert.equal(pickedFableMappedToGpt.defaultOrigin, 'host')
+
+  const pickedFableDefaultMedium = p.resolveEffortState({
+    kind: 'claude',
+    modelChoice: 'fable',
+    isCustom: false,
+    cachedModels: claudeChoicesWithFable,
+    hostLaunchInfo: {
+      top_effort: 'high',
+    },
+  })
+  assert.equal(pickedFableDefaultMedium.defaultEffort, 'medium')
+  assert.equal(pickedFableDefaultMedium.defaultOrigin, 'model')
+
+  const pickedFableModelSettingsAliasBeatsActual = p.resolveEffortState({
+    kind: 'claude',
+    modelChoice: 'fable',
+    isCustom: false,
+    cachedModels: claudeChoicesWithFable,
+    hostLaunchInfo: {
+      alias_models: { fable: 'claude-opus-5-5' },
+      model_efforts: { fable: 'low', 'claude-opus-5-5': 'max' },
+    },
+  })
+  assert.equal(pickedFableModelSettingsAliasBeatsActual.defaultEffort, 'low')
+  assert.equal(pickedFableModelSettingsAliasBeatsActual.defaultOrigin, 'host')
+
+  const pickedFableEnvEffortWins = p.resolveEffortState({
+    kind: 'claude',
+    modelChoice: 'fable',
+    isCustom: false,
+    cachedModels: claudeChoicesWithFable,
+    hostLaunchInfo: {
+      effort: 'max',
+      effort_source: 'env',
+      effort_env: 'CLAUDE_CODE_EFFORT_LEVEL',
+      model_efforts: { fable: 'low' },
+    },
+  })
+  assert.equal(pickedFableEnvEffortWins.defaultEffort, 'max')
+  assert.equal(pickedFableEnvEffortWins.defaultOrigin, 'env')
+  assert.equal(pickedFableEnvEffortWins.defaultEnvVar, 'CLAUDE_CODE_EFFORT_LEVEL')
+
+  // Launch params NEVER substitute mapped model names.
+  assert.deepEqual(
+    p.resolveNewAgentLaunchParams({ kind: 'claude', modelChoice: 'fable', customModel: '', effortChoice: '', isCustom: false, cachedModels: claudeChoicesWithFable }),
+    { model: 'fable', effort: '' },
   )
 }
 

@@ -122,6 +122,7 @@ function createMockServerState() {
   let plainShellHost3 = false
   let betaReconnecting = false
   let extraSessionOnHost1 = false
+  let claudeLaunchPreview = null // null -> default unmapped sonnet config; object -> custom override
   let seq = 1
   const requests = []
 
@@ -493,6 +494,7 @@ function createMockServerState() {
         if (body.plainShellHost3 !== undefined) plainShellHost3 = body.plainShellHost3
         if (body.betaReconnecting !== undefined) betaReconnecting = body.betaReconnecting
         if (body.extraSessionOnHost1 !== undefined) extraSessionOnHost1 = body.extraSessionOnHost1
+        if (body.claudeLaunchPreview !== undefined) claudeLaunchPreview = body.claudeLaunchPreview
         if (body.resetGates) resetAllGates()
         if (body.clearRequests) requests.length = 0
         seq++
@@ -638,7 +640,7 @@ function createMockServerState() {
           }
           sendJson(res, {
             models: {
-              claude: { model: 'sonnet', effort: 'high', source: 'config' },
+              claude: claudeLaunchPreview || { model: 'claude-sonnet-5-5', effort: 'medium', source: 'config', effort_source: 'model' },
               codex: { model: 'gpt-6.3-astra', effort: 'medium', source: 'config' },
               devin: { model: 'swe-2.1-medium', source: 'config' },
               opencode: { model: 'opencode-go/deepseek-r1', source: 'config' },
@@ -3072,6 +3074,183 @@ try {
   }
 
   // =========================================================================
+  // 11b. Claude launch model & effort mapping E2E (unmapped vs mapped, zh-CN & en,
+  //      default row, dropdown alias rows, collapsed trigger, launch command args,
+  //      and responsive geometry at 390 / 820 / 1440 with long mapped model name)
+  // =========================================================================
+  {
+    const mappedPreview = {
+      model: 'gpt-6.3-astra',
+      effort: 'high',
+      source: 'env',
+      model_env: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+      effort_source: 'config',
+      top_effort: 'high',
+      alias_models: {
+        fable: 'gpt-6.3-astra',
+        opus: 'devin/claude-opus-5-5-enterprise-preview',
+      },
+      model_efforts: {
+        sonnet: 'low',
+      },
+    }
+    const unmappedPreview = {
+      model: 'claude-fable-5-2',
+      effort: 'medium',
+      source: 'config',
+      effort_source: 'model',
+      top_effort: 'high',
+    }
+
+    const assertNoOverflow = async (ctxLabel) => {
+      const check = await evalJson(`(() => {
+        const dlg = document.querySelector('.new-agent-dialog');
+        const mBtn = document.getElementById('new-agent-model-select');
+        const eBtn = document.getElementById('new-agent-effort-select');
+        const mr = mBtn.getBoundingClientRect();
+        const er = eBtn.getBoundingClientRect();
+        const pop = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
+        const popRows = pop ? [...pop.querySelectorAll('[role="option"]')].map((el) => {
+          const r = el.getBoundingClientRect();
+          return { text: el.textContent.trim(), h: Math.round(r.height), overflowX: el.scrollWidth > el.clientWidth + 1 };
+        }) : [];
+        return {
+          dlgOverflowX: dlg.scrollWidth > dlg.clientWidth + 1,
+          heightDiff: Math.abs(Math.round(mr.height) - Math.round(er.height)),
+          modelBtnOverflow: mBtn.scrollWidth > mBtn.clientWidth + 1,
+          effortBtnOverflow: eBtn.scrollWidth > eBtn.clientWidth + 1,
+          popRows,
+        };
+      })()`)
+      assert.equal(check.dlgOverflowX, false, `${ctxLabel}: dialog horizontal overflow`)
+      assert.ok(check.heightDiff <= 1, `${ctxLabel}: model & effort triggers height mismatch (${check.heightDiff}px)`)
+      assert.equal(check.modelBtnOverflow, false, `${ctxLabel}: model trigger overflow`)
+      assert.equal(check.effortBtnOverflow, false, `${ctxLabel}: effort trigger overflow`)
+      for (const r of check.popRows) {
+        assert.equal(r.overflowX, false, `${ctxLabel}: option row "${r.text}" horizontal overflow`)
+      }
+    }
+
+    // (a) Unmapped zh-CN at 1440: default row shows Fable 5.2 + 来自主机配置, effort shows 中 + 模型默认, dropdown has no "实际为"
+    await setState({ claudeLaunchPreview: unmappedPreview })
+    await openAgentsPage({ lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false, agentCount: 5, preflightMode: 'ok' })
+    await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+    await waitForDialogOpen('claude unmapped zh')
+    await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('Fable 5.2')`, 'unmapped default model Fable 5.2')
+    const unmappedState = await evalJson(`({
+      mText: document.getElementById('new-agent-model-select').textContent.trim(),
+      eText: document.getElementById('new-agent-effort-select').textContent.trim(),
+    })`)
+    assert.ok(unmappedState.mText.includes('来自主机配置'), `unmapped model must say 来自主机配置: ${unmappedState.mText}`)
+    assert.ok(unmappedState.eText.includes('中') && unmappedState.eText.includes('模型默认'), `unmapped Fable 5.2 effort must say 中 + 模型默认: ${unmappedState.eText}`)
+    await evalJson(`document.getElementById('new-agent-model-select').click()`)
+    await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'unmapped model menu opened')
+    const unmappedHasRuns = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].some((el) => el.textContent.includes('实际为'))`)
+    assert.equal(unmappedHasRuns, false, 'unmapped dropdown must not show 实际为')
+    await assertNoOverflow('unmapped-zh-1440')
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+    await waitFor(`!document.querySelector('.new-agent-dialog')`, 'close unmapped dialog')
+
+    // (b) Mapped zh-CN & en across 390 / 820 / 1440: default row shows env var label & tooltip,
+    //     dropdown Fable row shows actual model + OpenAI icon, collapsed trigger shows mapping,
+    //     picked Sonnet shows modelSettings effort 'low', launch sends raw alias 'fable' (not 'gpt-6.3-astra').
+    await setState({ claudeLaunchPreview: mappedPreview })
+    for (const langCase of [
+      { lang: 'zh-CN', envLabel: '由环境变量指定', runsPrefix: '实际为', lowLbl: '低', hostLbl: '来自主机配置', modelDefLbl: '模型默认', medLbl: '中' },
+      { lang: 'en', envLabel: 'Set by an environment variable', runsPrefix: 'runs', lowLbl: 'Low', hostLbl: 'From host config', modelDefLbl: 'Model default', medLbl: 'Medium' },
+    ]) {
+      for (const vp of viewports) {
+        await openAgentsPage({ lang: langCase.lang, theme: 'light', width: vp.width, height: vp.height, mobile: vp.mobile, agentCount: 5, preflightMode: 'ok' })
+        await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+        await waitForDialogOpen(`claude mapped ${langCase.lang} ${vp.width}`)
+        await waitFor(`document.getElementById('new-agent-model-select').textContent.includes('gpt-6.3-astra')`, `mapped default gpt-6.3-astra ${langCase.lang} ${vp.width}`)
+        const defCheck = await evalJson(`({
+          mText: document.getElementById('new-agent-model-select').textContent.trim(),
+          mTitle: document.getElementById('new-agent-model-select').getAttribute('title') || '',
+          mFamily: document.querySelector('#new-agent-model-select .convo-model-ic')?.getAttribute('data-model-family') || null,
+          eText: document.getElementById('new-agent-effort-select').textContent.trim(),
+        })`)
+        assert.equal(defCheck.mFamily, 'openai', `${langCase.lang} ${vp.width}: mapped default must use OpenAI icon`)
+        assert.ok(defCheck.mTitle.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'), `${langCase.lang} ${vp.width}: trigger title must name env var`)
+        if (vp.width >= 820) {
+          assert.ok(defCheck.mText.includes(langCase.envLabel), `${langCase.lang} ${vp.width}: expected "${langCase.envLabel}" in "${defCheck.mText}"`)
+        }
+        await assertNoOverflow(`mapped-default-${langCase.lang}-${vp.width}`)
+
+        // Open model dropdown and verify Fable (OpenAI icon + runs gpt-6.3-astra) and Opus (Claude icon + runs long model)
+        await evalJson(`document.getElementById('new-agent-model-select').click()`)
+        await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]'))`, `mapped menu open ${langCase.lang} ${vp.width}`)
+        const menuRows = await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].map((el) => ({
+          text: el.textContent.trim(),
+          title: el.getAttribute('title') || '',
+          family: el.querySelector('.convo-model-ic')?.getAttribute('data-model-family') || null,
+        }))`)
+        const fableRow = menuRows.find((r) => r.text.includes('Fable 5.2'))
+        assert.ok(fableRow, `${langCase.lang} ${vp.width}: expected Fable row`)
+        assert.equal(fableRow.family, 'openai', `${langCase.lang} ${vp.width}: Fable row must use OpenAI icon`)
+        assert.ok(fableRow.text.includes(langCase.runsPrefix) && fableRow.text.includes('gpt-6.3-astra'), `${langCase.lang} ${vp.width}: Fable row must show mapped model: ${fableRow.text}`)
+        assert.ok(fableRow.title.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'), `${langCase.lang} ${vp.width}: Fable row title must name env var`)
+        const opusRow = menuRows.find((r) => r.text.includes('Opus 5.5') && !r.text.includes('1M'))
+        assert.ok(opusRow && opusRow.title.includes('devin/claude-opus-5-5-enterprise-preview'), `${langCase.lang} ${vp.width}: Opus row title must include full long mapped model`)
+        await assertNoOverflow(`mapped-menu-${langCase.lang}-${vp.width}`)
+
+        // Select Fable -> collapsed trigger shows mapping + OpenAI icon even on 390px!
+        await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].find((el) => el.textContent.includes('Fable 5.2')).click()`)
+        await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, 'menu closed after picking Fable')
+        const afterFable = await evalJson(`({
+          mText: document.getElementById('new-agent-model-select').textContent.trim(),
+          mTitle: document.getElementById('new-agent-model-select').getAttribute('title') || '',
+          mFamily: document.querySelector('#new-agent-model-select .convo-model-ic')?.getAttribute('data-model-family') || null,
+        })`)
+        assert.equal(afterFable.mFamily, 'openai', `${langCase.lang} ${vp.width}: selected Fable trigger must keep OpenAI icon`)
+        assert.ok(afterFable.mText.includes('Fable 5.2') && afterFable.mText.includes(langCase.runsPrefix), `${langCase.lang} ${vp.width}: collapsed trigger must show mapping: ${afterFable.mText}`)
+        assert.ok(afterFable.mTitle.includes('gpt-6.3-astra') && afterFable.mTitle.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'))
+        await assertNoOverflow(`mapped-picked-${langCase.lang}-${vp.width}`)
+
+        if (vp.width === 1440 && langCase.lang === 'zh-CN') {
+          // Verify launch sends raw alias 'fable', NOT 'gpt-6.3-astra', and omits effort when unchanged.
+          await setState({ clearRequests: true })
+          await evalJson(`document.querySelector('.new-agent-dialog button[type="submit"]').click()`)
+          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'mapped fable submitted')
+          await waitForFn(async () => (await getRequests()).some((r) => r.kind === 'start-agent'), 'mapped fable request arrived')
+          const mappedReq = (await getRequests()).find((r) => r.kind === 'start-agent').body
+          assert.equal(mappedReq.kind, 'claude')
+          assert.equal(mappedReq.model, 'fable', 'must submit raw alias fable, never mapped model name')
+          assert.equal(mappedReq.effort, undefined, 'must omit effort when user left default')
+
+          // Also verify picking Sonnet uses modelSettings.sonnet = low, and picking Opus uses Rule 4 medium (model default)
+          await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+          await waitForDialogOpen('claude picked effort check')
+          await evalJson(`document.getElementById('new-agent-model-select').click()`)
+          await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'open menu for sonnet')
+          await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.trim() === 'Sonnet 5.5').click()`)
+          await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.lowLbl)})`, 'Sonnet picks modelSettings effort low')
+          await evalJson(`document.getElementById('new-agent-model-select').click()`)
+          await waitFor(`Boolean(document.querySelector('.listbox-select-pop [role="option"]'))`, 'open menu for opus')
+          await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Opus 5.5') && !el.textContent.includes('1M')).click()`)
+          await waitFor(`document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.medLbl)}) && document.getElementById('new-agent-effort-select').textContent.includes(${JSON.stringify(langCase.modelDefLbl)})`, 'Opus mapped to devin/claude-opus-5-5 picks model default medium')
+          await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+          await waitFor(`!document.querySelector('.new-agent-dialog') || document.querySelectorAll('[role="dialog"]').length > 1`, 'close or confirm picked effort dialog')
+          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)) {
+            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
+            await waitFor(`!document.querySelector('.new-agent-dialog')`, 'close picked effort dialog')
+          }
+        } else {
+          // Selecting a non-default model marks the dialog dirty; Escape opens discard confirm, so reset to default before closing or confirm discard.
+          await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+          await waitFor(`!document.querySelector('.new-agent-dialog') || document.querySelectorAll('[role="dialog"]').length > 1`, `close or discard confirm ${langCase.lang} ${vp.width}`)
+          if (await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`)) {
+            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
+            await waitFor(`!document.querySelector('.new-agent-dialog')`, `close mapped dialog ${langCase.lang} ${vp.width}`)
+          }
+        }
+      }
+    }
+    await setState({ claudeLaunchPreview: null })
+  }
+
+  // =========================================================================
   // 12. Optional screenshot capture (.brief/shots) when --shots-dir is passed
   //     5 agents x (model menu open, effort menu open) x 390/820/1440 (zh-CN light),
   //     plus en dark at 390 & 1440.
@@ -3143,6 +3322,69 @@ try {
 
     await captureSet('zh-CN', 'light', viewports)
     await captureSet('en', 'dark', [viewports[0], viewports[2]])
+
+    // Dedicated Claude launch-model shots: 390 / 820 / 1440 x zh-CN & en x unmapped & mapped (default row + model dropdown + picked mapped alias)
+    const shotUnmapped = {
+      model: 'claude-fable-5-2',
+      effort: 'medium',
+      source: 'config',
+      effort_source: 'model',
+      top_effort: 'high',
+    }
+    const shotMapped = {
+      model: 'gpt-6.3-astra',
+      effort: 'high',
+      source: 'env',
+      model_env: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+      effort_source: 'config',
+      top_effort: 'high',
+      alias_models: {
+        fable: 'gpt-6.3-astra',
+        opus: 'minimax-m4',
+        sonnet: 'devin/claude-sonnet-5-5-enterprise-preview',
+      },
+    }
+    for (const [modeSlug, preview, waitTxt] of [
+      ['unmapped', shotUnmapped, 'Fable 5.2'],
+      ['mapped', shotMapped, 'gpt-6.3-astra'],
+    ]) {
+      await setState({ claudeLaunchPreview: preview })
+      for (const lang of ['zh-CN', 'en']) {
+        for (const vp of viewports) {
+          await openAgentsPage({ lang, theme: 'light', width: vp.width, height: vp.height, mobile: vp.mobile, agentCount: 5, preflightMode: 'ok' })
+          await evalJson(`window.dispatchEvent(new CustomEvent('corral:new-agent'))`)
+          await waitForDialogOpen(`shot claude ${modeSlug} ${lang} ${vp.width}`)
+          await waitFor(
+            `document.querySelector('.new-agent-model-trigger')?.textContent?.includes(${JSON.stringify(waitTxt)})`,
+            `shot claude ${modeSlug} loaded ${lang} ${vp.width}`,
+          )
+          await shot(`claude-${modeSlug}-${lang}-${vp.width}-default`)
+          await evalJson(`document.getElementById('new-agent-model-select').click()`)
+          await waitFor(
+            `(() => {
+              const el = document.querySelector('.listbox-select-pop, .listbox-select-sheet');
+              if (!el) return false;
+              const anims = el.getAnimations ? el.getAnimations() : [];
+              return anims.every((a) => a.playState !== 'running');
+            })()`,
+            `shot claude ${modeSlug} dropdown ${lang} ${vp.width}`,
+          )
+          await shot(`claude-${modeSlug}-${lang}-${vp.width}-dropdown`)
+          if (modeSlug === 'mapped') {
+            await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"], .listbox-select-sheet [role="option"]')].find((el) => el.textContent.includes('Fable 5.2')).click()`)
+            await waitFor(`!document.querySelector('.listbox-select-pop, .listbox-select-sheet')`, 'shot picked mapped closed')
+            await shot(`claude-${modeSlug}-${lang}-${vp.width}-picked`)
+          } else {
+            await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+          }
+          await dispatchKey({ key: 'Escape', code: 'Escape', keyCode: 27 })
+          if (await evalJson(`document.querySelectorAll('[role="dialog"]').length > 1`)) {
+            await evalJson(`document.querySelectorAll('[role="dialog"]')[1]?.querySelector('.btn-primary, .btn-danger')?.click()`)
+          }
+        }
+      }
+    }
+    await setState({ claudeLaunchPreview: null })
   }
 
   console.log('test-new-agent-dialog-e2e: all tests passed')
