@@ -426,17 +426,17 @@ type connLaneHarness struct {
 	stateDir string
 	mid      string
 
-	mu            sync.Mutex
-	stopCalls     int
-	serveCalls    int
-	rollbackVer   string
-	rollbackRel   int64
-	rollbackMf    *proto.Manifest
-	onStop        func(cmd string)
-	onServe       func(cmd string)
-	disconnectCh  chan *Client
-	laneWaitCh    chan struct{}
-	laneWaitOnce  sync.Once
+	mu           sync.Mutex
+	stopCalls    int
+	serveCalls   int
+	rollbackVer  string
+	rollbackRel  int64
+	rollbackMf   *proto.Manifest
+	onStop       func(cmd string)
+	onServe      func(cmd string)
+	disconnectCh chan *Client
+	laneWaitCh   chan struct{}
+	laneWaitOnce sync.Once
 }
 
 func newConnLaneHarness(t *testing.T, label string, twoHosts bool, initVer string, initRel int64, initMf proto.Manifest, cfgMut func(*ManagerConfig, *connLaneHarness)) *connLaneHarness {
@@ -1979,4 +1979,3 @@ func TestConnLane_Amend6_CloseReturnsWithinBoundOnStuckLaneJob(t *testing.T) {
 	stuckGate.Release()
 	waitChan(t, stuckDone, "stuck lane job released")
 }
-
