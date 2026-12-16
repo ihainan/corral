@@ -626,10 +626,14 @@ function renderHtmlNode(
         rest.push(ch)
       }
     }
+    const renderedRest = rest.map((ch, idx) => renderHtmlNode(ch, idx, htmlOpts, hl, hlQuery, inLink, inCode))
+    if (!rest.some((ch) => ch.type === 'element' && ch.tag === 'img')) {
+      return <Fragment key={key}>{renderedRest}</Fragment>
+    }
     return (
       <picture key={`${key}-${scheme}`} title={attrs.title}>
         {chosenSource && <source srcSet={chosenSource.attrs.srcset} />}
-        {rest.map((ch, idx) => renderHtmlNode(ch, idx, htmlOpts, hl, hlQuery, inLink, inCode))}
+        {renderedRest}
       </picture>
     )
   }

@@ -180,10 +180,10 @@ export function sanitizeImageUrl(raw: string, resolveImageSrc?: (rel: string) =>
   const sm = SCHEME_RE.exec(compact)
   if (sm) {
     const scheme = sm[1].toLowerCase() + ':'
-    if (scheme === 'http:' || scheme === 'https:') {
+    if (scheme === 'https:') {
       try {
         const u = new URL(trimmed)
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+        if (u.protocol !== 'https:') return null
         return u.href
       } catch {
         return null
@@ -459,18 +459,21 @@ export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}
     return root
   }
 
-  const pushText = (raw: string) => {
-    if (!raw || isDropping() || nodeCount >= MAX_NODES) return
-    const decoded = decodeHtmlEntities(raw)
-    if (!decoded) return
+  const pushPlainText = (text: string) => {
+    if (!text || isDropping() || nodeCount >= MAX_NODES) return
     const list = currentChildren()
     const prev = list[list.length - 1]
     if (prev && prev.type === 'text') {
-      prev.value += decoded
+      prev.value += text
     } else {
-      list.push({ type: 'text', value: decoded })
+      list.push({ type: 'text', value: text })
       nodeCount++
     }
+  }
+
+  const pushText = (raw: string) => {
+    if (!raw || isDropping() || nodeCount >= MAX_NODES) return
+    pushPlainText(decodeHtmlEntities(raw))
   }
 
   let i = 0
@@ -561,9 +564,10 @@ export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}
     }
 
     const attrs = sanitizeAttrs(tag, parsed.attrs, opts)
-    // Drop <img> without a valid src or srcset, and <source> without valid srcset
-    // or with an unrecognised media attribute.
+    // Drop <img> without a valid src or srcset (keeping its alt text), and
+    // <source> without valid srcset or with an unrecognised media attribute.
     if (tag === 'img' && !attrs.src && !attrs.srcset) {
+      if (attrs.alt) pushPlainText(attrs.alt)
       continue
     }
     if (tag === 'source') {

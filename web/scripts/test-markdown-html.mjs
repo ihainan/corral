@@ -134,7 +134,7 @@ const renderMd = (text, opts = {}) =>
   )
   assert.equal(resolvePreviewImageApiUrl('sess-1', '/home/dev/sample-project/README.md', '/etc/passwd'), null)
   assert.equal(
-    sanitizeSrcset('docs/a.png 1x, javascript:alert(1) 2x, https://cdn.example/b.png 2x', resolveImg),
+    sanitizeSrcset('docs/a.png 1x, http://insecure.example/x.png 1.5x, javascript:alert(1) 2x, https://cdn.example/b.png 2x', resolveImg),
     '/api/sessions/sess-1/files/view?path=%2Fhome%2Fdev%2Fsample-project%2Fdocs%2Fa.png 1x, https://cdn.example/b.png 2x',
   )
 
@@ -217,11 +217,25 @@ const renderMd = (text, opts = {}) =>
       mustExclude: ['wide.png', '<source'],
     },
     {
-      name: 'data:image/* allowed for img src, rejected for data:text/html and for a href',
+      name: 'data:image/* allowed for img src, rejected for data:text/html (keeping alt text) and for a href',
       input:
         '<p><img src="data:image/png;base64,iVBORw0KGgo=" alt="Tiny"><img src="data:text/html,<script>alert(1)</script>" alt="Bad"><a href="data:image/png;base64,iVBORw0KGgo=">NoDataLink</a></p>',
-      mustInclude: ['src="data:image/png;base64,iVBORw0KGgo="', 'NoDataLink'],
+      mustInclude: ['src="data:image/png;base64,iVBORw0KGgo="', 'Bad', 'NoDataLink'],
       mustExclude: ['data:text/html', 'href="data:', 'alt="Bad"'],
+    },
+    {
+      name: 'http:// images are dropped keeping alt text while http:// link hrefs remain',
+      input:
+        '<p><a href="http://example.com/legacy"><img src="http://img.example.test/badge.svg" alt="HTTP Badge"></a> <img src="http://img.example.test/logo.png" alt="Plain HTTP Logo"></p>',
+      mustInclude: ['href="http://example.com/legacy"', '>HTTP Badge</a>', 'Plain HTTP Logo'],
+      mustExclude: ['<img', 'http://img.example.test'],
+    },
+    {
+      name: 'http:// picture source and img drop picture wrapper and keep alt text',
+      input:
+        '<picture><source media="(prefers-color-scheme: dark)" srcset="http://img.example.test/dark.png"><img src="http://img.example.test/light.png" alt="Legacy Banner"></picture>',
+      mustInclude: ['Legacy Banner'],
+      mustExclude: ['<picture', '<source', '<img', 'http://img.example.test'],
     },
     {
       name: 'forbidden script/style/iframe/object/embed dropped with content; form drops tag keeping text',
@@ -263,7 +277,7 @@ const renderMd = (text, opts = {}) =>
         '<img src="&#106;avascript:alert(1)" alt="bad-img">',
         '</p>',
       ].join(' '),
-      mustInclude: ['dec-js', 'hex-js', 'nosemi-js', 'tab-js', 'vbs', 'data-html'],
+      mustInclude: ['dec-js', 'hex-js', 'nosemi-js', 'tab-js', 'vbs', 'data-html', 'bad-img'],
       mustExclude: ['<a ', 'href=', 'javascript:', 'vbscript:', 'data:text/html', '<img'],
     },
     {
@@ -388,19 +402,47 @@ if (!bin) {
 const distDir = await appDist(webDir)
 assert.ok(existsSync(join(distDir, 'index.html')), 'web/dist/index.html must exist; run pnpm build first')
 
+// Read the exact Content-Security-Policy from internal/web/server.go so the
+// browser test enforces the real server CSP and cannot drift from Go.
+function readServerCspTemplate() {
+  const serverGoPath = resolve(webDir, '..', 'internal', 'web', 'server.go')
+  const src = readFileSync(serverGoPath, 'utf8')
+  const fnMatch = /func\s+\([^)]*\)\s+withHeaders\([^)]*\)[^{]*\{[\s\S]*?csp\s*:=\s*([\s\S]*?)\n\s*return\s+http\.HandlerFunc/.exec(src)
+  assert.ok(fnMatch, `failed to extract CSP from ${serverGoPath}`)
+  const expr = fnMatch[1]
+  const parts = []
+  const tokenRe = /"((?:\\.|[^"\\])*)"|wsOrigins\([^)]*\)/g
+  let m
+  while ((m = tokenRe.exec(expr)) !== null) {
+    parts.push(m[1] !== undefined ? m[1] : '__WS_ORIGINS__')
+  }
+  const tmpl = parts.join('')
+  assert.ok(
+    tmpl.includes("default-src 'self'") && tmpl.includes('img-src ') && tmpl.includes('__WS_ORIGINS__'),
+    `unexpected CSP template parsed from ${serverGoPath}: ${JSON.stringify(tmpl)}`,
+  )
+  return tmpl
+}
+
+const serverCspTemplate = readServerCspTemplate()
+
 let prefs = { lang: 'en', termTheme: 'ui', onboardingDismissed: true }
 let prefsSeq = 1
 const imageHits = []
+const httpsBadgeHits = []
 
-const readmeText = (baseUrl) => [
+const HTTPS_BADGE_HOST = 'https://img.example.test'
+
+const readmeText = () => [
   '<div align="center">',
   '  <img src="docs/logo.png" width="120" height="120" alt="Sample Logo">',
   '  <h1>Sample Project</h1>',
   '  <p>',
-  `    <a href="https://example.com/build" target="_self" rel="opener"><img src="${baseUrl}/ext/badge-build.svg" width="96" height="20" alt="Build"></a>`,
-  `    <a href="https://example.com/license"><img src="${baseUrl}/ext/badge-license.svg" width="96" height="20" alt="License"></a>`,
-  `    <a href="https://example.com/release"><img src="${baseUrl}/ext/badge-release.svg" width="96" height="20" alt="Release"></a>`,
-  `    <a href="https://example.com/docs"><img src="${baseUrl}/ext/badge-docs.svg" width="96" height="20" alt="Docs"></a>`,
+  `    <a href="https://example.com/build" target="_self" rel="opener"><img src="${HTTPS_BADGE_HOST}/badge-build.svg" width="96" height="20" alt="Build"></a>`,
+  `    <a href="https://example.com/license"><img src="${HTTPS_BADGE_HOST}/badge-license.svg" width="96" height="20" alt="License"></a>`,
+  `    <a href="https://example.com/release"><img src="${HTTPS_BADGE_HOST}/badge-release.svg" width="96" height="20" alt="Release"></a>`,
+  `    <a href="https://example.com/docs"><img src="${HTTPS_BADGE_HOST}/badge-docs.svg" width="96" height="20" alt="Docs"></a>`,
+  '    <a href="http://example.com/http-only"><img src="http://img.example.test/badge-http.svg" width="96" height="20" alt="HTTP Badge Alt"></a>',
   '  </p>',
   '  <picture>',
   '    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.png">',
@@ -419,12 +461,18 @@ const readmeText = (baseUrl) => [
 ].join('\n')
 
 let baseUrl = ''
+let appCsp = ''
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   const p = url.pathname
+  const secHeaders = {
+    'Content-Security-Policy': appCsp,
+    'Referrer-Policy': 'same-origin',
+    'X-Content-Type-Options': 'nosniff',
+  }
   const sendJson = (obj, code = 200) => {
     const body = JSON.stringify(obj)
-    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
+    res.writeHead(code, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' })
     res.end(body)
   }
 
@@ -483,20 +531,19 @@ const server = http.createServer((req, res) => {
     })
   }
   if (p === '/api/sessions/sess-1/files/text') {
-    const text = readmeText(baseUrl)
+    const text = readmeText()
     return sendJson({ path: '/home/dev/sample-project/README.md', size: text.length, text, cut: false, tail: false })
   }
   if (p === '/api/sessions/sess-1/files/view') {
     const fp = url.searchParams.get('path') || ''
     imageHits.push(fp)
-    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' })
+    res.writeHead(200, {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
+    })
     res.end(PNG_1X1)
-    return
-  }
-  if (p.startsWith('/ext/badge-')) {
-    const label = p.slice('/ext/badge-'.length).replace(/\.svg$/, '')
-    res.writeHead(200, { 'Content-Type': 'image/svg+xml' })
-    res.end(SVG_BADGE(label, '#2563eb'))
     return
   }
   if (p.startsWith('/api/')) {
@@ -509,12 +556,13 @@ const server = http.createServer((req, res) => {
   if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
     filePath = join(distDir, 'index.html')
   }
-  res.writeHead(200, { 'Content-Type': STATIC_MIME[extname(filePath)] || 'application/octet-stream' })
+  res.writeHead(200, { ...secHeaders, 'Content-Type': STATIC_MIME[extname(filePath)] || 'application/octet-stream' })
   res.end(readFileSync(filePath))
 })
 
 await new Promise((r) => server.listen(0, '127.0.0.1', r))
 baseUrl = `http://127.0.0.1:${server.address().port}`
+appCsp = serverCspTemplate.replace('__WS_ORIGINS__', `ws://127.0.0.1:${server.address().port}`)
 
 const cacheBase = join(webDir, 'node_modules', '.cache', 'markdown-html')
 mkdirSync(cacheBase, { recursive: true })
@@ -564,8 +612,37 @@ try {
 
   let nextId = 1
   const pending = new Map()
+  const cdp = (method, params = {}) =>
+    new Promise((res, rej) => {
+      const id = nextId++
+      pending.set(id, { res, rej })
+      ws.send(JSON.stringify({ id, method, params }))
+    })
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(String(ev.data))
+    if (msg.method === 'Fetch.requestPaused') {
+      const { requestId, request } = msg.params
+      const reqUrl = request?.url || ''
+      if (reqUrl.startsWith(`${HTTPS_BADGE_HOST}/badge-`)) {
+        httpsBadgeHits.push(reqUrl)
+        const label = reqUrl.slice(`${HTTPS_BADGE_HOST}/badge-`.length).replace(/\.svg$/, '')
+        const svg = SVG_BADGE(label, '#2563eb')
+        cdp('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [
+            { name: 'Content-Type', value: 'image/svg+xml' },
+            { name: 'Cache-Control', value: 'no-store' },
+          ],
+          body: Buffer.from(svg, 'utf8').toString('base64'),
+        }).catch((err) => {
+          console.error('[markdown-html] Fetch.fulfillRequest failed:', err)
+        })
+      } else {
+        cdp('Fetch.continueRequest', { requestId }).catch(() => {})
+      }
+      return
+    }
     if (msg.id && pending.has(msg.id)) {
       const { res, rej } = pending.get(msg.id)
       pending.delete(msg.id)
@@ -573,12 +650,6 @@ try {
       else res(msg.result)
     }
   })
-  const cdp = (method, params = {}) =>
-    new Promise((res, rej) => {
-      const id = nextId++
-      pending.set(id, { res, rej })
-      ws.send(JSON.stringify({ id, method, params }))
-    })
   const evalJson = async (expression) => {
     const r = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
     if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
@@ -595,6 +666,17 @@ try {
   }
 
   await cdp('Page.enable')
+  await cdp('Page.addScriptToEvaluateOnNewDocument', {
+    source: `
+      window.__cspViolations = [];
+      document.addEventListener('securitypolicyviolation', (e) => {
+        window.__cspViolations.push({ directive: e.violatedDirective, blockedURI: e.blockedURI });
+      });
+    `,
+  })
+  await cdp('Fetch.enable', {
+    patterns: [{ urlPattern: `${HTTPS_BADGE_HOST}/*`, requestStage: 'Request' }],
+  })
   const viewports = [
     { name: 'phone-390', w: 390, h: 844, mobile: true },
     { name: 'tablet-820', w: 820, h: 1180, mobile: true },
@@ -613,6 +695,7 @@ try {
 
     for (const vp of viewports) {
       imageHits.length = 0
+      httpsBadgeHits.length = 0
       await cdp('Emulation.setDeviceMetricsOverride', {
         width: vp.w,
         height: vp.h,
@@ -652,6 +735,15 @@ try {
         const maxRight = Math.max(logoRect.right, bannerRect.right, ...badges.map(b => b.getBoundingClientRect().right));
         const minLeft = Math.min(logoRect.left, bannerRect.left, ...badges.map(b => b.getBoundingClientRect().left));
         const badgeLinks = [...md.querySelectorAll('a')].map(a => ({ href: a.getAttribute('href'), target: a.getAttribute('target'), rel: a.getAttribute('rel') }));
+        const badgeStates = badges.map(b => ({
+          alt: b.getAttribute('alt'),
+          src: b.getAttribute('src'),
+          complete: b.complete,
+          naturalWidth: b.naturalWidth,
+          naturalHeight: b.naturalHeight,
+        }));
+        const httpLink = md.querySelector('a[href="http://example.com/http-only"]');
+        const httpImgs = [...md.querySelectorAll('img')].filter(img => (img.getAttribute('src') || '').startsWith('http://'));
         return {
           previewScrollW: preview.scrollWidth,
           previewClientW: preview.clientWidth,
@@ -662,6 +754,11 @@ try {
           logoWidth: logoRect.width,
           bannerWidth: bannerRect.width,
           badgeCount: badges.length,
+          badgeStates,
+          httpLinkText: httpLink ? httpLink.textContent : null,
+          httpLinkHasImg: httpLink ? Boolean(httpLink.querySelector('img')) : null,
+          httpImgCount: httpImgs.length,
+          cspViolations: window.__cspViolations || [],
           badgesFitInPreview: minLeft >= previewRect.left - 1 && maxRight <= previewRect.right + 1,
           logoSrc: logo.currentSrc,
           bannerCurrentSrc: banner.currentSrc,
@@ -679,7 +776,17 @@ try {
       assert.ok(geom.mdScrollW <= geom.mdClientW + 1, `${theme}/${vp.name}: .text-preview-md overflowed horizontally (${geom.mdScrollW} > ${geom.mdClientW})`)
       assert.ok(geom.logoCenterDelta <= 2, `${theme}/${vp.name}: logo not centered (delta=${geom.logoCenterDelta}px)`)
       assert.ok(geom.bannerCenterDelta <= 2, `${theme}/${vp.name}: banner not centered (delta=${geom.bannerCenterDelta}px)`)
-      assert.equal(geom.badgeCount, 4, `${theme}/${vp.name}: expected 4 badges`)
+      assert.equal(geom.badgeCount, 4, `${theme}/${vp.name}: expected 4 https badges (http badge must be dropped)`)
+      for (const bs of geom.badgeStates) {
+        assert.ok(bs.src && bs.src.startsWith(`${HTTPS_BADGE_HOST}/`), `${theme}/${vp.name}: badge must use https host, got ${JSON.stringify(bs)}`)
+        assert.equal(bs.complete, true, `${theme}/${vp.name}: badge ${bs.alt} must complete loading`)
+        assert.ok(bs.naturalWidth > 0, `${theme}/${vp.name}: badge ${bs.alt} must load with naturalWidth > 0 (got ${bs.naturalWidth})`)
+      }
+      assert.equal(httpsBadgeHits.length, 4, `${theme}/${vp.name}: expected 4 intercepted HTTPS badge requests, got ${JSON.stringify(httpsBadgeHits)}`)
+      assert.equal(geom.httpLinkText, 'HTTP Badge Alt', `${theme}/${vp.name}: http:// badge must render as alt text`)
+      assert.equal(geom.httpLinkHasImg, false, `${theme}/${vp.name}: http:// badge must not render as <img>`)
+      assert.equal(geom.httpImgCount, 0, `${theme}/${vp.name}: no http:// <img> may render`)
+      assert.deepEqual(geom.cspViolations, [], `${theme}/${vp.name}: unexpected CSP violations: ${JSON.stringify(geom.cspViolations)}`)
       assert.equal(geom.badgesFitInPreview, true, `${theme}/${vp.name}: images/badges exceeded preview bounds`)
       assert.ok(geom.logoSrc.includes('/api/sessions/sess-1/files/view?path=%2Fhome%2Fdev%2Fsample-project%2Fdocs%2Flogo.png'), `${theme}/${vp.name}: unexpected logo src ${geom.logoSrc}`)
       const wantBanner = theme === 'dark' ? 'banner-dark.png' : 'banner-light.png'

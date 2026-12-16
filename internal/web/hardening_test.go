@@ -434,3 +434,56 @@ func TestExtraOriginsAreTheSameSite(t *testing.T) {
 		t.Errorf("logout from %s: %d", extra, r.Status)
 	}
 }
+
+// Pin the app's CSP img-src directive and Referrer-Policy:
+//   - https: is allowed so external README badges and logos (e.g. shields.io)
+//     render in Markdown file previews, matching VS Code's Markdown preview
+//     default.
+//   - http: is intentionally NOT allowed to avoid mixed-content / cleartext
+//     image loads (the frontend HTML sanitiser also drops http:// images).
+//   - Referrer-Policy stays same-origin so external image hosts never see
+//     Corral's URLs.
+func TestSecurityHeadersCSPImgSrc(t *testing.T) {
+	h := newHarness(t)
+	res, err := http.Get(h.ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+
+	csp := res.Header.Get("Content-Security-Policy")
+	var imgSrc string
+	for _, part := range strings.Split(csp, ";") {
+		d := strings.TrimSpace(part)
+		if strings.HasPrefix(d, "img-src ") {
+			imgSrc = d
+			break
+		}
+	}
+	const wantImgSrc = "img-src 'self' data: blob: https:"
+	if imgSrc != wantImgSrc {
+		t.Fatalf("CSP img-src = %q, want %q (full CSP: %q)", imgSrc, wantImgSrc, csp)
+	}
+	if strings.Contains(imgSrc, "http:") {
+		t.Fatalf("CSP img-src must not allow cleartext http: (%q)", imgSrc)
+	}
+	for _, unchanged := range []string{
+		"default-src 'self'",
+		"script-src 'self'",
+		"style-src 'self' 'unsafe-inline'",
+		"font-src 'self' data:",
+		"worker-src 'self'",
+		"manifest-src 'self'",
+		"frame-ancestors 'none'",
+		"base-uri 'none'",
+		"form-action 'self'",
+		"object-src 'none'",
+	} {
+		if !strings.Contains(csp, unchanged) {
+			t.Errorf("CSP missing expected directive %q (full CSP: %q)", unchanged, csp)
+		}
+	}
+	if got := res.Header.Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("Referrer-Policy = %q, want %q", got, "same-origin")
+	}
+}
