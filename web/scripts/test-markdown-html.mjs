@@ -171,12 +171,12 @@ const renderMd = (text, opts = {}) =>
         '<div align="center" title="Header"><h1>Title</h1><h2>Sub</h2><h3>H3</h3><h4>H4</h4><h5>H5</h5><h6>H6</h6><span><b>B</b> <strong>S</strong> <i>I</i> <em>E</em><br>H<sub>2</sub>O x<sup>2</sup> <code>fn()</code> <kbd>Ctrl</kbd></span></div>',
       mustInclude: [
         '<div title="Header" style="text-align:center">',
-        '<h1>Title</h1>',
-        '<h2>Sub</h2>',
-        '<h3>H3</h3>',
-        '<h4>H4</h4>',
-        '<h5>H5</h5>',
-        '<h6>H6</h6>',
+        'data-md-slug="title">Title</h1>',
+        'data-md-slug="sub">Sub</h2>',
+        'data-md-slug="h3">H3</h3>',
+        'data-md-slug="h4">H4</h4>',
+        'data-md-slug="h5">H5</h5>',
+        'data-md-slug="h6">H6</h6>',
         '<span><b>B</b> <strong>S</strong> <i>I</i> <em>E</em><br/>H<sub>2</sub>O x<sup>2</sup> <code>fn()</code> <kbd>Ctrl</kbd></span>',
       ],
       mustExclude: [],
@@ -313,9 +313,113 @@ const renderMd = (text, opts = {}) =>
     },
     {
       name: 'unclosed tags at end of file close cleanly without crashing or leaking',
-      input: '<div align="center"><b>Still bold at EOF<img src="docs/logo.png"',
+      input: '<div align="center"><b>Still bold at EOF',
       mustInclude: ['<div style="text-align:center"><b>Still bold at EOF</b></div>'],
-      mustExclude: ['<img', 'docs/logo.png'],
+      mustExclude: [],
+    },
+    {
+      name: 'item 3: non-tags and incomplete tags stay literal text without losing trailing text',
+      input: [
+        'If x<y then run the command.',
+        '',
+        'Check a <b and c, use <file> here, heart <3, and a < b.',
+        '',
+        'Inline code `<b>not bold</b>` and `<script>nope</script>` stay literal.',
+        '',
+        '```html',
+        '<div align="center"><img src="docs/logo.png"></div>',
+        '```',
+      ].join('\n'),
+      mustInclude: [
+        'If x&lt;y then run the command.',
+        'Check a &lt;b and c, use &lt;file&gt; here, heart &lt;3, and a &lt; b.',
+        '<code>&lt;b&gt;not bold&lt;/b&gt;</code>',
+        '<code>&lt;script&gt;nope&lt;/script&gt;</code>',
+        '&lt;div align=&quot;center&quot;&gt;&lt;img src=&quot;docs/logo.png&quot;&gt;&lt;/div&gt;',
+      ],
+      mustExclude: ['<img', '<script', '<b>not bold'],
+    },
+    {
+      name: 'item 5: comment followed immediately by Markdown resumes Markdown on next line',
+      input: ['<!-- generated -->', 'Run `cmd <file>` now.', '## Next', '- Step'].join('\n'),
+      mustInclude: ['<code>cmd &lt;file&gt;</code>', '<h4', 'Next</h4>', '<ul><li>Step</li></ul>'],
+      mustExclude: ['generated'],
+    },
+    {
+      name: 'item 5: logo block followed immediately by Markdown table renders the table',
+      input: [
+        '<p align="center"><img src="docs/logo.png" width="120" alt="Logo"></p>',
+        '| Col A | Col B |',
+        '| ----- | ----- |',
+        '| 1     | 2     |',
+      ].join('\n'),
+      mustInclude: ['docs%2Flogo.png', '<table>', '<th>Col A</th>', '<td>1</td>'],
+      mustExclude: ['| Col A |'],
+    },
+    {
+      name: 'item 6: multi-line comment with blank lines stays hidden',
+      input: ['<!--', 'hidden one', '', 'hidden two', '-->', 'Visible after comment'].join('\n'),
+      mustInclude: ['<p>Visible after comment</p>'],
+      mustExclude: ['hidden one', 'hidden two', '-->'],
+    },
+    {
+      name: 'item 6: details container wraps Markdown list across blank lines',
+      input: ['<details><summary>Install steps</summary>', '', '- Step 1', '- Step 2', '', '</details>'].join('\n'),
+      mustInclude: ['<details><summary>Install steps</summary><ul><li>Step 1</li><li>Step 2</li></ul></details>'],
+      mustExclude: [],
+    },
+    {
+      name: 'item 6: div align=center wraps Markdown across blank lines (README lines 9-13)',
+      input: ['<div align="center">', '', '**English** | [简体中文](README.zh-CN.md)', '', '</div>'].join('\n'),
+      mustInclude: ['<div style="text-align:center"><p><strong>English</strong> | 简体中文</p></div>'],
+      mustExclude: [],
+    },
+    {
+      name: 'item 6: unclosed container wraps remaining Markdown and closes at EOF',
+      input: ['<div align="center">', '', 'Centered until **EOF**'].join('\n'),
+      mustInclude: ['<div style="text-align:center"><p>Centered until <strong>EOF</strong></p></div>'],
+      mustExclude: [],
+    },
+    {
+      name: 'item 7: HTML inside Markdown links and emphasis renders',
+      input: [
+        '[<img src="docs/badge.svg" alt="Build">](https://example.org)',
+        '',
+        '**Press <kbd>Esc</kbd>** and *use <code>--flag</code>* and ~~old <b>v1</b>~~.',
+      ].join('\n'),
+      mustInclude: [
+        'href="https://example.org/"',
+        'src="/api/sessions/sess-1/files/svg?path=%2Fhome%2Fdev%2Fsample-project%2Fdocs%2Fbadge.svg"',
+        '<strong>Press <kbd>Esc</kbd></strong>',
+        '<em>use <code>--flag</code></em>',
+        '<del>old <b>v1</b></del>',
+      ],
+      mustExclude: ['&lt;img', '&lt;kbd&gt;'],
+    },
+    {
+      name: 'item 8: GitHub-style slug ids on Markdown and HTML headings with duplicate suffixes',
+      input: [
+        '<h1 align="center">My Project!</h1>',
+        '',
+        '## Getting Started',
+        '',
+        '### What\'s New_1?',
+        '',
+        '## Repeat',
+        '',
+        '## Repeat',
+        '',
+        '## Repeat',
+      ].join('\n'),
+      mustInclude: [
+        'data-md-slug="my-project"',
+        'data-md-slug="getting-started"',
+        'data-md-slug="whats-new_1"',
+        'data-md-slug="repeat"',
+        'data-md-slug="repeat-1"',
+        'data-md-slug="repeat-2"',
+      ],
+      mustExclude: [],
     },
     {
       name: 'inline HTML in Markdown paragraph preserves backtick code literal',
@@ -341,6 +445,15 @@ const renderMd = (text, opts = {}) =>
       assert.ok(!html.includes(s), `[${tc.name}] expected output NOT to include ${JSON.stringify(s)}, got:\n${html}`)
     }
   }
+  // Item 8: two separate preview renders must scope heading ids differently so they never clash.
+  const hA = renderMd('## Overview')
+  const hB = renderMd('## Overview')
+  const idA = /id="([^"]+)"/.exec(hA)?.[1]
+  const idB = /id="([^"]+)"/.exec(hB)?.[1]
+  assert.ok(idA && idA.endsWith('-overview'), `expected scoped overview id in preview A, got: ${hA}`)
+  assert.ok(idB && idB.endsWith('-overview'), `expected scoped overview id in preview B, got: ${hB}`)
+  assert.notEqual(idA, idB, `two Markdown previews must not emit colliding heading ids (${idA} === ${idB})`)
+
   console.log(`[markdown-html] stage 1: all ${cases.length} table-driven cases passed`)
 }
 
@@ -430,8 +543,12 @@ let prefs = { lang: 'en', termTheme: 'ui', onboardingDismissed: true }
 let prefsSeq = 1
 const imageHits = []
 const httpsBadgeHits = []
+let activeTransfers = 0
+let maxConcurrentTransfers = 0
+let busy429Count = 0
 
 const HTTPS_BADGE_HOST = 'https://img.example.test'
+const repoReadmeText = readFileSync(resolve(webDir, '..', 'README.md'), 'utf8')
 
 const readmeText = () => [
   '<div align="center">',
@@ -450,7 +567,12 @@ const readmeText = () => [
   '  </picture>',
   '</div>',
   '',
-  '<details><summary>Quick notes</summary><p>Press <kbd>Ctrl</kbd>+<kbd>K</kbd> for palette.</p></details>',
+  '<details><summary>Quick notes</summary>',
+  '',
+  '- Press <kbd>Ctrl</kbd>+<kbd>K</kbd> for palette.',
+  '- Second list item inside details.',
+  '',
+  '</details>',
   '',
   '<script>window.__xssRan = true</script>',
   '<p onclick="window.__xssRan = true"><a href="&#106;avascript:window.__xssRan=true">SafeTextOnly</a></p>',
@@ -458,6 +580,21 @@ const readmeText = () => [
   '## Overview',
   '',
   'Standard Markdown paragraph below the README header.',
+].join('\n')
+
+const galleryMdText = () => [
+  '# Image Queue Test',
+  '',
+  '<p align="center">',
+  '  <img src="assets/icon.svg" width="48" height="48" alt="Local SVG">',
+  '  <img src="assets/shot-1.png" width="80" height="60" alt="Shot 1">',
+  '  <img src="assets/shot-2.png" width="80" height="60" alt="Shot 2">',
+  '  <img src="assets/shot-3.png" width="80" height="60" alt="Shot 3">',
+  '  <img src="assets/shot-4.png" width="80" height="60" alt="Shot 4">',
+  '  <img src="assets/shot-5.png" width="80" height="60" alt="Shot 5">',
+  '  <img src="assets/shot-6.png" width="80" height="60" alt="Shot 6">',
+  '  <img src="assets/shot-7.png" width="80" height="60" alt="Shot 7">',
+  '</p>',
 ].join('\n')
 
 let baseUrl = ''
@@ -526,24 +663,53 @@ const server = http.createServer((req, res) => {
       path: '/home/dev/sample-project',
       entries: [
         { name: 'README.md', type: 'file', size: 1024, mtime: nowSec - 50 },
+        { name: 'GALLERY.md', type: 'file', size: 1024, mtime: nowSec - 40 },
+        { name: 'REPO_README.md', type: 'file', size: repoReadmeText.length, mtime: nowSec - 30 },
       ],
       truncated: false,
     })
   }
   if (p === '/api/sessions/sess-1/files/text') {
-    const text = readmeText()
-    return sendJson({ path: '/home/dev/sample-project/README.md', size: text.length, text, cut: false, tail: false })
+    const fp = url.searchParams.get('path') || '/home/dev/sample-project/README.md'
+    const text = fp.endsWith('/GALLERY.md')
+      ? galleryMdText()
+      : fp.endsWith('/REPO_README.md')
+        ? repoReadmeText
+        : readmeText()
+    return sendJson({ path: fp, size: text.length, text, cut: false, tail: false })
   }
-  if (p === '/api/sessions/sess-1/files/view') {
+  if (p === '/api/sessions/sess-1/files/view' || p === '/api/sessions/sess-1/files/svg') {
     const fp = url.searchParams.get('path') || ''
+    // Enforce the real server's 2-concurrent-transfer limit per session (429 busy).
+    if (activeTransfers >= 2) {
+      busy429Count++
+      return sendJson({ error: 'busy', message: 'too many concurrent file transfers' }, 429)
+    }
+    activeTransfers++
+    if (activeTransfers > maxConcurrentTransfers) maxConcurrentTransfers = activeTransfers
     imageHits.push(fp)
-    res.writeHead(200, {
-      'Content-Type': 'image/png',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "sandbox; default-src 'none'",
-    })
-    res.end(PNG_1X1)
+    const isSvg = p.endsWith('/files/svg')
+    setTimeout(() => {
+      activeTransfers = Math.max(0, activeTransfers - 1)
+      if (isSvg) {
+        res.writeHead(200, {
+          'Content-Type': 'image/svg+xml',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'",
+        })
+        res.end(SVG_BADGE('icon', '#0f766e'))
+      } else {
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "sandbox; default-src 'none'",
+        })
+        res.end(PNG_1X1)
+      }
+    }, 35)
     return
   }
   if (p.startsWith('/api/')) {
@@ -623,9 +789,15 @@ try {
     if (msg.method === 'Fetch.requestPaused') {
       const { requestId, request } = msg.params
       const reqUrl = request?.url || ''
-      if (reqUrl.startsWith(`${HTTPS_BADGE_HOST}/badge-`)) {
+      if (
+        reqUrl.startsWith(`${HTTPS_BADGE_HOST}/badge-`) ||
+        reqUrl.startsWith('https://img.shields.io/') ||
+        reqUrl.startsWith('https://github.com/')
+      ) {
         httpsBadgeHits.push(reqUrl)
-        const label = reqUrl.slice(`${HTTPS_BADGE_HOST}/badge-`.length).replace(/\.svg$/, '')
+        const label = reqUrl.startsWith(`${HTTPS_BADGE_HOST}/badge-`)
+          ? reqUrl.slice(`${HTTPS_BADGE_HOST}/badge-`.length).replace(/\.svg$/, '')
+          : 'badge'
         const svg = SVG_BADGE(label, '#2563eb')
         cdp('Fetch.fulfillRequest', {
           requestId,
@@ -675,7 +847,11 @@ try {
     `,
   })
   await cdp('Fetch.enable', {
-    patterns: [{ urlPattern: `${HTTPS_BADGE_HOST}/*`, requestStage: 'Request' }],
+    patterns: [
+      { urlPattern: `${HTTPS_BADGE_HOST}/*`, requestStage: 'Request' },
+      { urlPattern: 'https://img.shields.io/*', requestStage: 'Request' },
+      { urlPattern: 'https://github.com/*/badge.svg*', requestStage: 'Request' },
+    ],
   })
   const viewports = [
     { name: 'phone-390', w: 390, h: 844, mobile: true },
@@ -711,7 +887,10 @@ try {
       await evalJson(`document.querySelector('.files-dialog [data-name="README.md"] .files-entry').click()`)
       await waitFor(`Boolean(document.querySelector('.text-preview-md picture img'))`, `${theme}/${vp.name} README preview mounted`)
       await waitFor(
-        `[...document.querySelectorAll('.text-preview-md img')].every(img => img.complete && img.naturalWidth > 0)`,
+        `(() => {
+          const imgs = [...document.querySelectorAll('.text-preview-md img')];
+          return imgs.length >= 6 && imgs.every(img => img.complete && img.naturalWidth > 0);
+        })()`,
         `${theme}/${vp.name} all README images loaded`,
       )
       await evalJson(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
@@ -744,6 +923,7 @@ try {
         }));
         const httpLink = md.querySelector('a[href="http://example.com/http-only"]');
         const httpImgs = [...md.querySelectorAll('img')].filter(img => (img.getAttribute('src') || '').startsWith('http://'));
+        const detailsListItems = md.querySelectorAll('details > ul > li').length;
         return {
           previewScrollW: preview.scrollWidth,
           previewClientW: preview.clientWidth,
@@ -760,12 +940,13 @@ try {
           httpImgCount: httpImgs.length,
           cspViolations: window.__cspViolations || [],
           badgesFitInPreview: minLeft >= previewRect.left - 1 && maxRight <= previewRect.right + 1,
-          logoSrc: logo.currentSrc,
-          bannerCurrentSrc: banner.currentSrc,
+          logoSrc: logo.getAttribute('data-preview-src') || logo.currentSrc,
+          bannerCurrentSrc: banner.getAttribute('data-preview-src') || banner.currentSrc,
           hasScript: Boolean(md.querySelector('script')),
           hasJsHref: Boolean(md.querySelector('a[href^="javascript"]')),
           xssRan: Boolean(window.__xssRan),
           hasDetails: Boolean(md.querySelector('details > summary')),
+          detailsListItems,
           hasKbd: md.querySelectorAll('kbd').length,
           badgeLinks,
           safeText: md.textContent.includes('SafeTextOnly'),
@@ -791,17 +972,103 @@ try {
       assert.ok(geom.logoSrc.includes('/api/sessions/sess-1/files/view?path=%2Fhome%2Fdev%2Fsample-project%2Fdocs%2Flogo.png'), `${theme}/${vp.name}: unexpected logo src ${geom.logoSrc}`)
       const wantBanner = theme === 'dark' ? 'banner-dark.png' : 'banner-light.png'
       assert.ok(geom.bannerCurrentSrc.includes(wantBanner), `${theme}/${vp.name}: expected Corral ${theme} theme (OS=${osScheme}) to pick ${wantBanner}, got ${geom.bannerCurrentSrc}`)
+      assert.ok(imageHits.some((fp) => fp.endsWith(wantBanner)), `${theme}/${vp.name}: server should have served ${wantBanner}, got ${JSON.stringify(imageHits)}`)
       assert.equal(geom.hasScript, false)
       assert.equal(geom.hasJsHref, false)
       assert.equal(geom.xssRan, false)
       assert.equal(geom.hasDetails, true)
+      assert.equal(geom.detailsListItems, 2, `${theme}/${vp.name}: <details> must contain the 2 Markdown list items`)
       assert.equal(geom.hasKbd, 2)
       assert.equal(geom.safeText, true)
       for (const bl of geom.badgeLinks) {
         assert.equal(bl.target, '_blank', `${theme}/${vp.name}: external badge link must open in new tab`)
         assert.equal(bl.rel, 'noopener noreferrer', `${theme}/${vp.name}: external badge link must force safe rel`)
       }
-      console.log(`[markdown-html] browser ${theme}/${vp.name}: PASS (logoDelta=${geom.logoCenterDelta.toFixed(1)}px, banner=${wantBanner}, scroll=${geom.previewScrollW}/${geom.previewClientW})`)
+
+      // Close README.md preview and open the repository's own README.md (REPO_README.md):
+      // checks zero horizontal overflow, centered lines 9-13, queued local images under 429 limit,
+      // and working TOC fragment click scrolling inside .text-preview without mutating location.hash.
+      await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+      await waitFor(`!document.querySelector('.text-preview-dialog')`, `${theme}/${vp.name} README closed`)
+      imageHits.length = 0
+      httpsBadgeHits.length = 0
+      busy429Count = 0
+      maxConcurrentTransfers = 0
+
+      await evalJson(`document.querySelector('.files-dialog [data-name="REPO_README.md"] .files-entry').click()`)
+      await waitFor(`Boolean(document.querySelector('.text-preview-md a[href="#security"]'))`, `${theme}/${vp.name} REPO_README mounted`)
+      await waitFor(
+        `(() => {
+          const imgs = [...document.querySelectorAll('.text-preview-md img')];
+          return imgs.length >= 12 && imgs.every(img => img.complete && img.naturalWidth > 0);
+        })()`,
+        `${theme}/${vp.name} all REPO_README images loaded`,
+        15000,
+      )
+      await evalJson(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      const repoGeom = await evalJson(`(async () => {
+        const preview = document.querySelector('.text-preview');
+        const md = document.querySelector('.text-preview-md');
+        const langStrong = [...md.querySelectorAll('strong')].find(el => el.textContent === 'English');
+        const langCenterDiv = langStrong ? langStrong.closest('div') : null;
+        const langAligned = langCenterDiv ? getComputedStyle(langCenterDiv).textAlign : '';
+        const scrollBefore = preview.scrollTop;
+        const pathBefore = location.pathname;
+        const hashBefore = location.hash;
+        const tocLink = md.querySelector('a[href="#security"]');
+        tocLink.click();
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const secHeading = md.querySelector('[data-md-slug="security"]');
+        const previewRect = preview.getBoundingClientRect();
+        const secRect = secHeading ? secHeading.getBoundingClientRect() : null;
+        return {
+          previewScrollW: preview.scrollWidth,
+          previewClientW: preview.clientWidth,
+          mdScrollW: md.scrollWidth,
+          mdClientW: md.clientWidth,
+          imgCount: md.querySelectorAll('img').length,
+          langAligned,
+          scrollBefore,
+          scrollAfter: preview.scrollTop,
+          secTopDelta: secRect ? Math.abs(secRect.top - previewRect.top) : 9999,
+          secInView: Boolean(secRect && secRect.top >= previewRect.top - 4 && secRect.top <= previewRect.bottom),
+          pathAfter: location.pathname,
+          hashAfter: location.hash,
+          pathBefore,
+          hashBefore,
+          cspViolations: window.__cspViolations || [],
+        };
+      })()`)
+      assert.ok(repoGeom.previewScrollW <= repoGeom.previewClientW + 1, `${theme}/${vp.name} REPO_README: preview overflowed horizontally (${repoGeom.previewScrollW} > ${repoGeom.previewClientW})`)
+      assert.ok(repoGeom.mdScrollW <= repoGeom.mdClientW + 1, `${theme}/${vp.name} REPO_README: .text-preview-md overflowed horizontally (${repoGeom.mdScrollW} > ${repoGeom.mdClientW})`)
+      assert.equal(repoGeom.langAligned, 'center', `${theme}/${vp.name} REPO_README: lines 9-13 English|中文 must be centered`)
+      assert.ok(repoGeom.scrollAfter > repoGeom.scrollBefore + 50, `${theme}/${vp.name} REPO_README: clicking #security TOC link must scroll .text-preview (${repoGeom.scrollBefore} -> ${repoGeom.scrollAfter})`)
+      assert.equal(repoGeom.secInView, true, `${theme}/${vp.name} REPO_README: #security heading must scroll into preview viewport (delta=${repoGeom.secTopDelta})`)
+      assert.equal(repoGeom.hashAfter, repoGeom.hashBefore, `${theme}/${vp.name} REPO_README: TOC click must not change location.hash (got ${repoGeom.hashAfter})`)
+      assert.equal(repoGeom.pathAfter, repoGeom.pathBefore, `${theme}/${vp.name} REPO_README: TOC click must not change app route`)
+      assert.deepEqual(repoGeom.cspViolations, [], `${theme}/${vp.name} REPO_README: unexpected CSP violations`)
+      assert.equal(busy429Count, 0, `${theme}/${vp.name} REPO_README: queued image loader must not hit 429 busy (maxConcurrent=${maxConcurrentTransfers}, 429s=${busy429Count})`)
+
+      // Item 4 dedicated test: 8 relative images (7 PNG + 1 SVG) under strict 2-concurrent-transfer 429 limit.
+      if (theme === 'light' && vp.name === 'desktop-1440') {
+        await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+        await waitFor(`!document.querySelector('.text-preview-dialog')`, 'REPO_README closed before GALLERY')
+        imageHits.length = 0
+        busy429Count = 0
+        maxConcurrentTransfers = 0
+        await evalJson(`document.querySelector('.files-dialog [data-name="GALLERY.md"] .files-entry').click()`)
+        await waitFor(`document.querySelectorAll('.text-preview-md img').length === 8`, 'GALLERY 8 images mounted')
+        await waitFor(
+          `[...document.querySelectorAll('.text-preview-md img')].every(img => img.complete && img.naturalWidth > 0)`,
+          'GALLERY all 8 relative images loaded without 429 failures',
+          15000,
+        )
+        assert.equal(busy429Count, 0, `GALLERY: 8 relative images must queue without triggering 429 busy (maxConcurrent=${maxConcurrentTransfers}, 429s=${busy429Count})`)
+        assert.ok(maxConcurrentTransfers <= 2, `GALLERY: concurrent transfers must stay within server limit (got ${maxConcurrentTransfers})`)
+        console.log(`[markdown-html] browser GALLERY 8-image 429-limit queue: PASS (hits=${imageHits.length}, maxConcurrent=${maxConcurrentTransfers}, 429s=${busy429Count})`)
+      }
+
+      console.log(`[markdown-html] browser ${theme}/${vp.name}: PASS (logoDelta=${geom.logoCenterDelta.toFixed(1)}px, banner=${wantBanner}, scroll=${geom.previewScrollW}/${geom.previewClientW}, repoTocScroll=${repoGeom.scrollBefore}->${Math.round(repoGeom.scrollAfter)})`)
     }
   }
 } finally {

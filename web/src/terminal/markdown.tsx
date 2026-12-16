@@ -1,16 +1,21 @@
-import ReactBase, { createContext, Fragment, useContext, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import ReactBase, { createContext, Fragment, useContext, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties, type MouseEvent, type ReactNode, type RefObject } from 'react'
 import { Code } from './Code'
 import { t } from '../i18n'
 import { Check } from 'lucide-react'
 import { AppLink } from '../components/AppLink'
 import { classifyLink } from '../linkPolicy'
 import {
+  classifyHtmlBlockStart,
+  createSlugger,
+  extractHtmlNodeText,
   isHtmlBlockBalanced,
-  isHtmlBlockStart,
   parseSanitizedHtml,
+  parseSanitizedHtmlBlock,
   scanInlineHtmlSpan,
+  stripMarkdownForSlug,
   type ColorScheme,
   type HtmlNode,
+  type SanitizedAttrs,
 } from './htmlSanitize'
 
 // A small Markdown renderer for an agent's answers in the conversation view:
@@ -26,11 +31,27 @@ import {
 export const HighlightOf = createContext<((text: string) => ReactNode) | undefined>(undefined)
 const HighlightQueryOf = createContext<string | undefined>(undefined)
 
+export interface PreviewImgProps {
+  src?: string
+  srcSet?: string
+  alt: string
+  title?: string
+  width?: number
+  height?: number
+  style?: CSSProperties
+}
+
 export interface HtmlRenderOptions {
   allowHtml: boolean
   dark: boolean
   resolveImageSrc?: (rawRelPath: string) => string | null
+  ImageComponent?: ComponentType<PreviewImgProps>
+  headingScope?: string
+  slugger?: (rawText: string) => string
+  onFragmentClick?: (e: MouseEvent<HTMLAnchorElement>, href: string) => void
 }
+
+let nextHeadingScope = 0
 
 // soft: a paragraph's lines are one line, as Markdown files mean them (a file
 // looked at); else each line break is kept, as an agent's words mean theirs.
@@ -47,6 +68,8 @@ export function Markdown({
   allowHtml = false,
   dark = false,
   resolveImageSrc,
+  ImageComponent,
+  scrollRef,
 }: {
   text: string
   onCopyCode?: (code: string) => void
@@ -58,11 +81,61 @@ export function Markdown({
   allowHtml?: boolean
   dark?: boolean
   resolveImageSrc?: (rawRelPath: string) => string | null
+  ImageComponent?: ComponentType<PreviewImgProps>
+  scrollRef?: RefObject<HTMLElement | null>
 }) {
+  const scopeRef = useRef<string | null>(null)
+  if (allowHtml && scopeRef.current === null) {
+    scopeRef.current = `md-${++nextHeadingScope}`
+  }
+  const headingScope = allowHtml ? scopeRef.current! : undefined
   const copy = onCopyCode ? { fn: onCopyCode, label: copyLabel } : undefined
-  const htmlOpts: HtmlRenderOptions | undefined = allowHtml ? { allowHtml: true, dark, resolveImageSrc } : undefined
+  const htmlOpts: HtmlRenderOptions | undefined = allowHtml
+    ? {
+        allowHtml: true,
+        dark,
+        resolveImageSrc,
+        ImageComponent,
+        headingScope,
+        slugger: createSlugger(),
+        onFragmentClick: (e, href) => {
+          e.preventDefault()
+          const raw = href.slice(1)
+          let slug = raw
+          try {
+            slug = decodeURIComponent(raw)
+          } catch {
+            // keep raw fragment
+          }
+          slug = slug.trim().toLowerCase()
+          if (!slug) return
+          const root = (e.currentTarget as HTMLElement).closest('[data-md-scope]')
+          const target =
+            (root &&
+              (document.getElementById(`${headingScope}-${slug}`) ??
+                [...root.querySelectorAll<HTMLElement>('[data-md-slug]')].find((el) => el.getAttribute('data-md-slug') === slug))) ||
+            null
+          if (!target) return
+          const box = scrollRef?.current ?? (target.closest('.text-preview') as HTMLElement | null)
+          if (box) {
+            const boxRect = box.getBoundingClientRect()
+            const targetRect = target.getBoundingClientRect()
+            box.scrollTop += targetRect.top - boxRect.top - 12
+          } else {
+            target.scrollIntoView({ block: 'start', inline: 'nearest' })
+          }
+        },
+      }
+    : undefined
   try {
-    const content = <>{blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, htmlOpts)}</>
+    const rendered = blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, htmlOpts)
+    const content = allowHtml ? (
+      <div className="md-doc" data-md-scope={headingScope}>
+        {rendered}
+      </div>
+    ) : (
+      <>{rendered}</>
+    )
     if (!highlight) return content
     return (
       <HighlightOf.Provider value={highlight}>
@@ -192,13 +265,13 @@ function hasTargetOnlyHit(label: string, target: string, hl?: HighlightFn, hlQue
   return hl(cleanLabel) === cleanLabel && hl(target) !== target
 }
 
-function FileLink({ label, target, rel = false }: { label: string; target: string; rel?: boolean }) {
+function FileLink({ label, target, rel = false, htmlOpts }: { label: string; target: string; rel?: boolean; htmlOpts?: HtmlRenderOptions }) {
   const draw = useContext(FileLinkOf)
   const hl = useContext(HighlightOf)
   const hlQuery = useContext(HighlightQueryOf)
   const words = label.replace(/^`(.*)`$/, '$1') // ("[`a.go`](…)": the words, not their quotes)
   // (A relative one the page cannot act on — none of a file, or no session: its words, as written.)
-  const base = draw?.(words, target) ?? (rel ? <>{inline(label, hl, hlQuery)}</> : <code title={target}>{hl ? hl(words) : words}</code>)
+  const base = draw?.(words, target) ?? (rel ? <>{inline(label, hl, hlQuery, htmlOpts, true)}</> : <code title={target}>{hl ? hl(words) : words}</code>)
   if (hl && hasTargetOnlyHit(words, target, hl, hlQuery)) {
     return (
       <>
@@ -257,6 +330,26 @@ function headingText(s: string): string {
   return s.slice(0, end)
 }
 
+function renderContainerFrame(
+  frame: { tag: string; attrs: SanitizedAttrs; children: ReactNode[] },
+  key: number,
+): ReactNode {
+  const style: CSSProperties | undefined = frame.attrs.align ? { textAlign: frame.attrs.align } : undefined
+  if (frame.tag === 'details') {
+    return (
+      <details key={key} title={frame.attrs.title} style={style}>
+        {frame.children}
+      </details>
+    )
+  }
+  // 'div' and cross-block 'p' (using <div> so wrapped block elements like <p>/<ul> are valid HTML).
+  return (
+    <div key={key} title={frame.attrs.title} style={style}>
+      {frame.children}
+    </div>
+  )
+}
+
 function blocks(
   lines: string[],
   copy: Copy,
@@ -268,10 +361,34 @@ function blocks(
   htmlOpts?: HtmlRenderOptions,
 ): ReactNode[] {
   const out: ReactNode[] = []
+  const containerStack: { tag: string; attrs: SanitizedAttrs; children: ReactNode[] }[] = []
+  const pushOut = (node: ReactNode) => {
+    if (containerStack.length > 0) containerStack[containerStack.length - 1].children.push(node)
+    else out.push(node)
+  }
+  const nextKey = () => (containerStack.length > 0 ? containerStack[containerStack.length - 1].children.length : out.length)
+  const popContainer = (closeTag?: string) => {
+    if (containerStack.length === 0) return
+    let idx = containerStack.length - 1
+    if (closeTag) {
+      idx = -1
+      for (let k = containerStack.length - 1; k >= 0; k--) {
+        if (containerStack[k].tag === closeTag) {
+          idx = k
+          break
+        }
+      }
+      if (idx < 0) return
+    }
+    while (containerStack.length > idx) {
+      const frame = containerStack.pop()!
+      pushOut(renderContainerFrame(frame, nextKey()))
+    }
+  }
   let i = 0
   let para: string[] = []
   const flush = () => {
-    if (para.length) out.push(<p key={out.length}>{inlineLines(para, soft, hl, hlQuery, htmlOpts)}</p>)
+    if (para.length) pushOut(<p key={nextKey()}>{inlineLines(para, soft, hl, hlQuery, htmlOpts)}</p>)
     para = []
   }
   while (i < lines.length) {
@@ -290,8 +407,8 @@ function blocks(
       // When a preview message was truncated by the server, an unclosed trailing
       // fenced code block holds partial code and must not offer a copy button.
       const blockCopy = truncated && !closed ? undefined : copy
-      out.push(
-        <div className="md-code" key={out.length}>
+      pushOut(
+        <div className="md-code" key={nextKey()}>
           {/* (A bar of its own: the button covers none of the code.) */}
           {(blockCopy || lang) && (
             <div className="md-code-head">
@@ -313,15 +430,40 @@ function blocks(
       i++
       continue
     }
-    if (htmlOpts?.allowHtml && isHtmlBlockStart(line)) {
+    const htmlStart = htmlOpts?.allowHtml ? classifyHtmlBlockStart(line) : null
+    if (htmlStart) {
       flush()
+      if (htmlStart.kind === 'raw') {
+        const closeRe = new RegExp(`</${htmlStart.tag}\\s*>`, 'i')
+        while (i < lines.length) {
+          const l = lines[i++]
+          if (closeRe.test(l)) break
+        }
+        continue
+      }
+      if (htmlStart.kind === 'comment') {
+        const commentLines: string[] = []
+        while (i < lines.length) {
+          const l = lines[i++]
+          commentLines.push(l)
+          if (l.includes('-->')) break
+        }
+        const rendered = renderSanitizedHtml(commentLines.join('\n'), htmlOpts!, hl, hlQuery, false)
+        if (rendered.length > 0) {
+          pushOut(<Fragment key={nextKey()}>{rendered}</Fragment>)
+        }
+        continue
+      }
+      // CommonMark Type 6 block-level HTML tag: ends at a blank line, or when a
+      // balanced HTML block is immediately followed by a Markdown block or table.
       const htmlLines: string[] = [line]
       i++
       while (i < lines.length && lines[i].trim() && !fence.test(lines[i])) {
         const nextLine = lines[i]
+        const isNextTable = nextLine.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])
         if (
-          !isHtmlBlockStart(nextLine) &&
-          (heading.test(nextLine) || rule.test(nextLine) || quote.test(nextLine) || listItem.test(nextLine)) &&
+          !classifyHtmlBlockStart(nextLine) &&
+          (heading.test(nextLine) || rule.test(nextLine) || quote.test(nextLine) || listItem.test(nextLine) || isNextTable) &&
           isHtmlBlockBalanced(htmlLines.join('\n'))
         ) {
           break
@@ -329,9 +471,16 @@ function blocks(
         htmlLines.push(nextLine)
         i++
       }
-      const rendered = renderSanitizedHtml(htmlLines.join('\n'), htmlOpts, hl, hlQuery, false)
-      if (rendered.length > 0) {
-        out.push(<Fragment key={out.length}>{rendered}</Fragment>)
+      const events = parseSanitizedHtmlBlock(htmlLines.join('\n'), { resolveImageSrc: htmlOpts!.resolveImageSrc })
+      for (const ev of events) {
+        if (ev.kind === 'open') {
+          containerStack.push({ tag: ev.tag, attrs: ev.attrs, children: [] })
+        } else if (ev.kind === 'close') {
+          popContainer(ev.tag)
+        } else {
+          const rendered = renderHtmlNode(ev.node, nextKey(), htmlOpts!, hl, hlQuery, false)
+          if (rendered !== null) pushOut(rendered)
+        }
       }
       continue
     }
@@ -339,13 +488,20 @@ function blocks(
       flush()
       const level = Math.min(m[1].length + 2, 6)
       const H = `h${level}` as 'h3'
-      out.push(<H key={out.length}>{inline(headingText(m[2]), hl, hlQuery, htmlOpts)}</H>)
+      const rawHeading = headingText(m[2])
+      const slug = htmlOpts?.slugger ? htmlOpts.slugger(stripMarkdownForSlug(rawHeading)) : ''
+      const headingId = slug && htmlOpts?.headingScope ? `${htmlOpts.headingScope}-${slug}` : undefined
+      pushOut(
+        <H key={nextKey()} id={headingId} data-md-slug={slug || undefined}>
+          {inline(rawHeading, hl, hlQuery, htmlOpts)}
+        </H>,
+      )
       i++
       continue
     }
     if (rule.test(line) && !listItem.test(line)) {
       flush()
-      out.push(<hr key={out.length} />)
+      pushOut(<hr key={nextKey()} />)
       i++
       continue
     }
@@ -353,7 +509,7 @@ function blocks(
       flush()
       const q: string[] = []
       while (i < lines.length && quote.test(lines[i])) q.push(lines[i++].replace(quote, ''))
-      out.push(<blockquote key={out.length}>{blocks(q, copy, depth + 1, soft, hl, truncated && i >= lines.length, hlQuery, htmlOpts)}</blockquote>)
+      pushOut(<blockquote key={nextKey()}>{blocks(q, copy, depth + 1, soft, hl, truncated && i >= lines.length, hlQuery, htmlOpts)}</blockquote>)
       continue
     }
     if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
@@ -364,8 +520,8 @@ function blocks(
       const rows: string[][] = []
       const maxRows = Math.floor(maxCells / head.length) - 1
       while (i < lines.length && rows.length < maxRows && lines[i].includes('|') && lines[i].trim()) rows.push(cells(lines[i++]).slice(0, maxCols))
-      out.push(
-        <div className="md-table" key={out.length}>
+      pushOut(
+        <div className="md-table" key={nextKey()}>
           <table>
             <thead>
               <tr>{head.map((c, j) => <th key={j} style={{ textAlign: align[j] }}>{inline(c, hl, hlQuery, htmlOpts)}</th>)}</tr>
@@ -410,8 +566,8 @@ function blocks(
         break
       }
       const List = ordered ? 'ol' : 'ul'
-      out.push(
-        <List key={out.length} start={ordered && items[0].start !== 1 ? items[0].start : undefined}>
+      pushOut(
+        <List key={nextKey()} start={ordered && items[0].start !== 1 ? items[0].start : undefined}>
           {items.map((it, k) => {
             let sub = dedent(it.rest)
             // (Soft: the lines right under an item's first, before a blank
@@ -443,6 +599,7 @@ function blocks(
     i++
   }
   flush()
+  while (containerStack.length > 0) popContainer()
   return out
 }
 
@@ -524,29 +681,47 @@ function inlineLines(lines: string[], soft = false, hl?: HighlightFn, hlQuery?: 
 // forward from where the text has got to, and its next match kept, so a long
 // line is not searched again from the start for every span on it.
 const wide = '\\u3000-\\u303f\\uff00-\\uffef' // full-width punctuation ends a bare address
-const spans: { re: RegExp; make: (m: RegExpExecArray, key: number, hl?: HighlightFn, hlQuery?: string) => ReactNode }[] = [
+interface SpanRule {
+  re: RegExp
+  isLink?: boolean
+  isHtmlBr?: boolean
+  htmlOnly?: boolean
+  make: (m: RegExpExecArray, key: number, hl?: HighlightFn, hlQuery?: string, htmlOpts?: HtmlRenderOptions, inLink?: boolean) => ReactNode
+}
+const spans: SpanRule[] = [
   { re: /`([^`]+)`/g, make: (m, k) => <InlineCode key={k} text={m[1]} /> },
   // (A mark written to be shown as itself — \* — not as emphasis; the backslash not shown. Not in code: that is matched first.)
   { re: /\\([!-/:-@[-`{-~])/g, make: (m, k, hl) => <Fragment key={k}>{hl ? hl(m[1]) : m[1]}</Fragment> },
   // (A line break written as HTML, as in a table's cell: the one tag taken; any other stays text.)
-  { re: /<br\s*\/?>/gi, make: (_m, k) => <br key={k} /> },
+  { re: /<br\s*\/?>/gi, isHtmlBr: true, make: (_m, k) => <br key={k} /> },
   // (A picture: never loaded from elsewhere — a link to it, by its words.)
-  { re: /!\[([^\]]{0,500})\]\((https?:\/\/[^\s)]{1,2000})\)/g, make: (m, k, hl, hlQuery) => link(m[2], hl ? hl(m[1] || m[2]) : m[1] || m[2], k, m[1] || undefined, hl, hlQuery) },
+  { re: /!\[([^\]]{0,500})\]\((https?:\/\/[^\s)]{1,2000})\)/g, isLink: true, make: (m, k, hl, hlQuery) => link(m[2], hl ? hl(m[1] || m[2]) : m[1] || m[2], k, m[1] || undefined, hl, hlQuery) },
   // (A link's words are only words: no code span in them is drawn as more — a button in a link opens both.)
-  { re: /\[([^\]]{1,500})\]\((https?:\/\/[^\s)]{1,2000})\)/g, make: (m, k, hl, hlQuery) => link(m[2], <CodeSpanOf.Provider value={undefined}>{inline(m[1], hl, hlQuery)}</CodeSpanOf.Provider>, k, m[1], hl, hlQuery) },
+  { re: /\[([^\]]{1,500})\]\((https?:\/\/[^\s)]{1,2000})\)/g, isLink: true, make: (m, k, hl, hlQuery, htmlOpts) => link(m[2], <CodeSpanOf.Provider value={undefined}>{inline(m[1], hl, hlQuery, htmlOpts, true)}</CodeSpanOf.Provider>, k, m[1], hl, hlQuery) },
+  // (Fragment link inside a Markdown file preview: scrolls to the heading in the same preview.)
+  {
+    re: /\[([^\]]{1,500})\]\((#[^\s)]{1,200})\)/g,
+    isLink: true,
+    htmlOnly: true,
+    make: (m, k, hl, hlQuery, htmlOpts) => (
+      <a key={k} href={m[2]} onClick={(e) => htmlOpts?.onFragmentClick?.(e, m[2])}>
+        {inline(m[1], hl, hlQuery, htmlOpts, true)}
+      </a>
+    ),
+  },
   // (Its words may hold one level of [brackets] — a route's [id].ts; its path one level of (parens).)
-  { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\((\/(?!\/)(?:[^\s()]|\([^\s()]{0,200}\)){1,2000})\)/g, make: (m, k) => <FileLink key={k} label={m[1]} target={m[2]} /> },
+  { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\((\/(?!\/)(?:[^\s()]|\([^\s()]{0,200}\)){1,2000})\)/g, isLink: true, make: (m, k, _hl, _hq, htmlOpts) => <FileLink key={k} label={m[1]} target={m[2]} htmlOpts={htmlOpts} /> },
   // (A file:// link to a file on the host, as Antigravity CLI writes them: "[a.go](file:///home/me/a.go#L10-L20)".)
-  { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(file:\/\/(?:localhost)?(\/(?!\/)(?:[^\s()]|\([^\s()]{0,200}\)){1,2000})\)/gi, make: (m, k) => <FileLink key={k} label={m[1]} target={decodeFileTarget(m[2])} /> },
+  { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(file:\/\/(?:localhost)?(\/(?!\/)(?:[^\s()]|\([^\s()]{0,200}\)){1,2000})\)/gi, isLink: true, make: (m, k, _hl, _hq, htmlOpts) => <FileLink key={k} label={m[1]} target={decodeFileTarget(m[2])} htmlOpts={htmlOpts} /> },
   // (A link to a file relative to the agent's folder, as Claude Code writes them: "[a.ts](src/a.ts#L42)". No scheme, no anchor alone.)
-  { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(((?![a-zA-Z][\w+.-]*:|#|\/)[^\s()<>]{1,1024})\)/g, make: (m, k) => <FileLink key={k} label={m[1]} target={m[2]} rel /> },
-  { re: new RegExp(`https?://[^\\s<>()${wide}"']{0,2000}[^\\s<>()${wide}"'.,;:!?]`, 'g'), make: (m, k, hl) => link(m[0], hl ? hl(m[0]) : m[0], k) },
+  { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(((?![a-zA-Z][\w+.-]*:|#|\/)[^\s()<>]{1,1024})\)/g, isLink: true, make: (m, k, _hl, _hq, htmlOpts) => <FileLink key={k} label={m[1]} target={m[2]} rel htmlOpts={htmlOpts} /> },
+  { re: new RegExp(`https?://[^\\s<>()${wide}"']{0,2000}[^\\s<>()${wide}"'.,;:!?]`, 'g'), isLink: true, make: (m, k, hl) => link(m[0], hl ? hl(m[0]) : m[0], k) },
   // (Its last a code span whole, or a mark that is neither a space nor a backtick: **`SKILL.md`** bold too — 11-13,
   // before, a bold ending in code kept its stars.)
-  { re: /\*\*\*(?=[^\s*])([^*]{0,1000}?[^\s*])\*\*\*/g, make: (m, k, hl, hlQuery) => <strong key={k}><em>{inline(m[1], hl, hlQuery)}</em></strong> },
-  { re: /\*\*(?=\S)((?:`[^`]{0,500}`|[^`]){0,1000}?(?:`[^`]{0,500}`|[^`\s]))\*\*/g, make: (m, k, hl, hlQuery) => <strong key={k}>{inline(m[1], hl, hlQuery)}</strong> },
-  { re: /~~(?=\S)([^~]{0,2000}?\S)~~/g, make: (m, k, hl, hlQuery) => <del key={k}>{inline(m[1], hl, hlQuery)}</del> },
-  { re: /(?<![*\w])\*(?=\S)([^*]{0,2000}?\S)\*(?![*\w])/g, make: (m, k, hl, hlQuery) => <em key={k}>{inline(m[1], hl, hlQuery)}</em> },
+  { re: /\*\*\*(?=[^\s*])([^*]{0,1000}?[^\s*])\*\*\*/g, make: (m, k, hl, hlQuery, htmlOpts, inLink) => <strong key={k}><em>{inline(m[1], hl, hlQuery, htmlOpts, inLink)}</em></strong> },
+  { re: /\*\*(?=\S)((?:`[^`]{0,500}`|[^`]){0,1000}?(?:`[^`]{0,500}`|[^`\s]))\*\*/g, make: (m, k, hl, hlQuery, htmlOpts, inLink) => <strong key={k}>{inline(m[1], hl, hlQuery, htmlOpts, inLink)}</strong> },
+  { re: /~~(?=\S)([^~]{0,2000}?\S)~~/g, make: (m, k, hl, hlQuery, htmlOpts, inLink) => <del key={k}>{inline(m[1], hl, hlQuery, htmlOpts, inLink)}</del> },
+  { re: /(?<![*\w])\*(?=\S)([^*]{0,2000}?\S)\*(?![*\w])/g, make: (m, k, hl, hlQuery, htmlOpts, inLink) => <em key={k}>{inline(m[1], hl, hlQuery, htmlOpts, inLink)}</em> },
 ]
 
 function link(
@@ -626,13 +801,27 @@ function renderHtmlNode(
         rest.push(ch)
       }
     }
-    const renderedRest = rest.map((ch, idx) => renderHtmlNode(ch, idx, htmlOpts, hl, hlQuery, inLink, inCode))
-    if (!rest.some((ch) => ch.type === 'element' && ch.tag === 'img')) {
-      return <Fragment key={key}>{renderedRest}</Fragment>
+    const hasImg = rest.some((ch) => ch.type === 'element' && ch.tag === 'img')
+    if (!hasImg) {
+      return <Fragment key={key}>{rest.map((ch, idx) => renderHtmlNode(ch, idx, htmlOpts, hl, hlQuery, inLink, inCode))}</Fragment>
     }
+    // When a custom queued ImageComponent is in use (file preview), apply a
+    // matching local <source> directly to the <img> instead of emitting a bare
+    // <source srcSet="/api/..."> that would bypass the per-session transfer queue.
+    const chosenSrcset = chosenSource?.attrs.srcset
+    const applySourceToImg = Boolean(htmlOpts.ImageComponent && chosenSrcset && chosenSrcset.includes('/api/sessions/'))
+    const chosenFirstUrl = applySourceToImg ? chosenSrcset!.split(',')[0].trim().split(/\s+/)[0] : undefined
+    const effectiveRest = applySourceToImg
+      ? rest.map((ch) =>
+          ch.type === 'element' && ch.tag === 'img'
+            ? { ...ch, attrs: { ...ch.attrs, src: chosenFirstUrl, srcset: undefined } }
+            : ch,
+        )
+      : rest
+    const renderedRest = effectiveRest.map((ch, idx) => renderHtmlNode(ch, idx, htmlOpts, hl, hlQuery, inLink, inCode))
     return (
       <picture key={`${key}-${scheme}`} title={attrs.title}>
-        {chosenSource && <source srcSet={chosenSource.attrs.srcset} />}
+        {chosenSource && !applySourceToImg && <source srcSet={chosenSource.attrs.srcset} />}
         {renderedRest}
       </picture>
     )
@@ -667,19 +856,20 @@ function renderHtmlNode(
       style.display = 'block'
       style.marginLeft = 'auto'
     }
-    return (
-      <img
-        key={key}
-        src={attrs.src}
-        srcSet={attrs.srcset}
-        alt={attrs.alt ?? ''}
-        title={attrs.title}
-        width={htmlWidth}
-        height={htmlHeight}
-        style={Object.keys(style).length ? style : undefined}
-        referrerPolicy="no-referrer"
-      />
-    )
+    const imgProps: PreviewImgProps = {
+      src: attrs.src,
+      srcSet: attrs.srcset,
+      alt: attrs.alt ?? '',
+      title: attrs.title,
+      width: htmlWidth,
+      height: htmlHeight,
+      style: Object.keys(style).length ? style : undefined,
+    }
+    if (htmlOpts.ImageComponent) {
+      const Img = htmlOpts.ImageComponent
+      return <Img key={key} {...imgProps} />
+    }
+    return <img key={key} {...imgProps} referrerPolicy="no-referrer" />
   }
 
   const nextInLink = inLink || tag === 'a'
@@ -690,7 +880,7 @@ function renderHtmlNode(
     if (!attrs.href || inLink) return <Fragment key={key}>{renderedKids}</Fragment>
     if (attrs.href.startsWith('#')) {
       return (
-        <a key={key} href={attrs.href} title={attrs.title}>
+        <a key={key} href={attrs.href} title={attrs.title} onClick={(e) => htmlOpts.onFragmentClick?.(e, attrs.href!)}>
           {renderedKids}
         </a>
       )
@@ -703,7 +893,10 @@ function renderHtmlNode(
   }
 
   const style: CSSProperties | undefined = attrs.align ? { textAlign: attrs.align } : undefined
-  const props = { key, title: attrs.title, style }
+  const isHeading = tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6'
+  const slug = isHeading && htmlOpts.slugger ? htmlOpts.slugger(extractHtmlNodeText(node)) : ''
+  const headingId = slug && htmlOpts.headingScope ? `${htmlOpts.headingScope}-${slug}` : undefined
+  const props = { key, id: headingId, 'data-md-slug': slug || undefined, title: attrs.title, style }
   switch (tag) {
     case 'p':
       return <p {...props}>{renderedKids}</p>
@@ -761,13 +954,15 @@ function inline(
   while (pos < s.length) {
     let best = -1
     for (let k = 0; k < spans.length; k++) {
-      // Skip link spans when already inside an HTML <a> to avoid nested anchors.
-      if (inLink && k >= 3 && k <= 8) continue
+      const ruleSpec = spans[k]
+      // Skip link spans when already inside an HTML/Markdown link to avoid nested anchors.
+      if (inLink && ruleSpec.isLink) continue
       // When allowHtml is enabled, let the HTML scanner handle <br> too.
-      if (htmlOpts?.allowHtml && k === 2) continue
+      if (htmlOpts?.allowHtml && ruleSpec.isHtmlBr) continue
+      if (ruleSpec.htmlOnly && !htmlOpts?.allowHtml) continue
       let m = next[k]
       if (m === undefined || (m && m.index < pos)) {
-        const re = spans[k].re
+        const re = ruleSpec.re
         re.lastIndex = pos
         m = next[k] = re.exec(s)
       }
@@ -808,7 +1003,7 @@ function inline(
       const slice = s.slice(pos, m.index)
       out.push(hl ? <Fragment key={out.length}>{hl(slice)}</Fragment> : slice)
     }
-    out.push(spans[best].make(m, out.length, hl, hlQuery))
+    out.push(spans[best].make(m, out.length, hl, hlQuery, htmlOpts, inLink))
     pos = m.index + m[0].length
   }
   if (pos < s.length) {

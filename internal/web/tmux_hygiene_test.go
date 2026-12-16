@@ -28,9 +28,11 @@ func tmuxParentWatchShell(execPrefix string) string {
 	return fmt.Sprintf("%s; exec /bin/sh -c '%s'", execPrefix, loop)
 }
 
+const testTmuxDirMarker = ".corral-go-test"
+
 // mkTestTmuxTmpDir creates an isolated 0700 TMUX_TMPDIR carrying the current
-// go test process PID (ctm-p<pid>-*) so startup cleanup can safely identify and
-// reap orphaned directories/sockets left behind by killed test runs.
+// go test process PID (ctm-p<pid>-*) and a marker file (.corral-go-test) so
+// startup cleanup only ever touches directories created by our own tests.
 func mkTestTmuxTmpDir(t *testing.T) string {
 	t.Helper()
 	prefix := fmt.Sprintf("ctm-p%d-*", os.Getpid())
@@ -45,28 +47,21 @@ func mkTestTmuxTmpDir(t *testing.T) string {
 		_ = os.RemoveAll(dir)
 		t.Fatal(err)
 	}
+	marker := filepath.Join(dir, testTmuxDirMarker)
+	if err := os.WriteFile(marker, []byte(fmt.Sprintf("pid=%d\n", os.Getpid())), 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatal(err)
+	}
 	return dir
 }
 
-// parseTestTmuxOwnerPID extracts the owner go test PID from test tmux socket
-// names (p<pid>-<n>, ct-<pid>-<n>, cr-<pid>, t<pid>-<n>) or temp dirs
-// (ctm-p<pid>-<rand>). Returns (0, false) for any non-test name.
-func parseTestTmuxOwnerPID(name string) (int, bool) {
-	var rest string
-	switch {
-	case strings.HasPrefix(name, "ctm-p"):
-		rest = strings.TrimPrefix(name, "ctm-p")
-	case strings.HasPrefix(name, "ct-"):
-		rest = strings.TrimPrefix(name, "ct-")
-	case strings.HasPrefix(name, "cr-"):
-		rest = strings.TrimPrefix(name, "cr-")
-	case strings.HasPrefix(name, "p") && len(name) > 1 && name[1] >= '0' && name[1] <= '9':
-		rest = name[1:]
-	case strings.HasPrefix(name, "t") && len(name) > 1 && name[1] >= '0' && name[1] <= '9':
-		rest = name[1:]
-	default:
+// parseTestTmuxDirOwnerPID extracts the owner go test PID from a test
+// TMUX_TMPDIR name (ctm-p<pid>-<rand>). Returns (0, false) for any other name.
+func parseTestTmuxDirOwnerPID(name string) (int, bool) {
+	if !strings.HasPrefix(name, "ctm-p") {
 		return 0, false
 	}
+	rest := strings.TrimPrefix(name, "ctm-p")
 	digits := rest
 	if idx := strings.IndexByte(rest, '-'); idx >= 0 {
 		digits = rest[:idx]
@@ -132,51 +127,37 @@ func cleanupStaleTestTmuxInBase(base string, uid int, tmuxBin string, pidAlive f
 	// servers too, and their names are free-form: never touch it. Test servers
 	// live in their own ctm-p<pid>-* TMUX_TMPDIR, cleaned below.
 
-	// Clean stale ctm-* test TMUX_TMPDIRs in <base>/.
+	// Clean stale ctm-p<pid>-* test TMUX_TMPDIRs in <base>/ ONLY when our
+	// marker file (.corral-go-test) is present AND the owner PID is dead.
+	// Unmarked ctm-* directories are never touched or signaled.
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !e.IsDir() || !strings.HasPrefix(name, "ctm-") {
+		if !e.IsDir() {
+			continue
+		}
+		pid, ok := parseTestTmuxDirOwnerPID(name)
+		if !ok {
 			continue
 		}
 		dirPath := filepath.Join(base, name)
-		if pid, ok := parseTestTmuxOwnerPID(name); ok {
-			if pidAlive(pid) {
-				continue
-			}
-			// Kill any lingering server on sockets inside before removing.
-			if socks, serr := os.ReadDir(filepath.Join(dirPath, tmuxSub)); serr == nil {
-				for _, s := range socks {
-					killTmuxSocketBestEffort(tmuxBin, filepath.Join(dirPath, tmuxSub, s.Name()))
-				}
-			}
-			_ = os.RemoveAll(dirPath)
+		fi, lerr := os.Lstat(filepath.Join(dirPath, testTmuxDirMarker))
+		if lerr != nil || !fi.Mode().IsRegular() {
 			continue
 		}
-		// Legacy ctm-* directory (without PID in dir name): inspect sockets inside
-		// <dir>/tmux-<uid>/ and only reap if every test socket has a dead owner.
-		subPath := filepath.Join(dirPath, tmuxSub)
-		socks, serr := os.ReadDir(subPath)
-		if serr != nil {
+		if pidAlive(pid) {
 			continue
 		}
-		hasDeadTestSock := false
-		hasLiveOrOther := false
-		for _, s := range socks {
-			pid, ok := parseTestTmuxOwnerPID(s.Name())
-			if !ok || pidAlive(pid) {
-				hasLiveOrOther = true
-				continue
+		// Kill any lingering server on sockets inside before removing.
+		if socks, serr := os.ReadDir(filepath.Join(dirPath, tmuxSub)); serr == nil {
+			for _, s := range socks {
+				killTmuxSocketBestEffort(tmuxBin, filepath.Join(dirPath, tmuxSub, s.Name()))
 			}
-			hasDeadTestSock = true
-			killTmuxSocketBestEffort(tmuxBin, filepath.Join(subPath, s.Name()))
 		}
-		if hasDeadTestSock && !hasLiveOrOther {
-			_ = os.RemoveAll(dirPath)
-		}
+		_ = os.RemoveAll(dirPath)
 	}
 }
 
@@ -202,24 +183,49 @@ func TestCleanupStaleTestTmuxInBase(t *testing.T) {
 	liveSock := mustWrite(filepath.Join(tmuxSub, fmt.Sprintf("p%d-100", livePID)))
 	userSock := mustWrite(filepath.Join(tmuxSub, "default"))
 
+	// Marked test dirs (created by mkTestTmuxTmpDir): dead owner is reaped, live owner is kept.
+	deadDir := filepath.Join(base, fmt.Sprintf("ctm-p%d-aaa", deadPID))
+	_ = mustWrite(filepath.Join(fmt.Sprintf("ctm-p%d-aaa", deadPID), ".corral-go-test"))
 	deadDirSock := mustWrite(filepath.Join(fmt.Sprintf("ctm-p%d-aaa", deadPID), tmuxSub, fmt.Sprintf("p%d-200", deadPID)))
-	legacyDeadSock := mustWrite(filepath.Join("ctm-legacy1", tmuxSub, fmt.Sprintf("p%d-300", deadPID)))
+
+	_ = mustWrite(filepath.Join(fmt.Sprintf("ctm-p%d-bbb", livePID), ".corral-go-test"))
 	liveDirSock := mustWrite(filepath.Join(fmt.Sprintf("ctm-p%d-bbb", livePID), tmuxSub, fmt.Sprintf("p%d-400", livePID)))
 
-	cleanupStaleTestTmuxInBase(base, uid, "", func(pid int) bool {
+	// Unmarked directories that happen to share our prefix must NEVER be touched or killed.
+	unmarkedBackup := mustWrite(filepath.Join(fmt.Sprintf("ctm-p%d-backup", deadPID), "important.txt"))
+	unmarkedWorkSock := mustWrite(filepath.Join("ctm-work", tmuxSub, fmt.Sprintf("t%d-build", deadPID)))
+
+	// Record any tmux kill-server invocations via a fake tmux binary so we also
+	// prove unmarked sockets are never signaled.
+	killLog := filepath.Join(base, "tmux-kills.log")
+	fakeTmux := filepath.Join(base, "fake-tmux")
+	if err := os.WriteFile(fakeTmux, []byte(fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\n", killLog)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cleanupStaleTestTmuxInBase(base, uid, fakeTmux, func(pid int) bool {
 		return pid == livePID
 	})
 
-	for _, gone := range []string{filepath.Dir(filepath.Dir(deadDirSock)), filepath.Dir(filepath.Dir(legacyDeadSock))} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
-			t.Fatalf("expected stale path %s to be removed, err=%v", gone, err)
+	if _, err := os.Stat(deadDir); !os.IsNotExist(err) {
+		t.Fatalf("expected marked stale dir %s to be removed, err=%v", deadDir, err)
+	}
+	// A test-looking name in the shared socket directory or an unmarked ctm-* dir may belong to the user.
+	for _, kept := range []string{deadSock, liveSock, userSock, liveDirSock, unmarkedBackup, unmarkedWorkSock} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected non-test/live path %s to be preserved, err=%v", kept, err)
 		}
 	}
-	// A test-looking name in the shared socket directory may be the user's own server.
-	for _, kept := range []string{deadSock, liveSock, userSock, liveDirSock} {
-		if _, err := os.Stat(kept); err != nil {
-			t.Fatalf("expected non-stale path %s to be preserved, err=%v", kept, err)
-		}
+	killsBytes, err := os.ReadFile(killLog)
+	if err != nil {
+		t.Fatalf("expected fake tmux kill log to record dead marked socket: %v", err)
+	}
+	kills := string(killsBytes)
+	if !strings.Contains(kills, deadDirSock) {
+		t.Fatalf("expected marked dead socket %s to be killed, log=%q", deadDirSock, kills)
+	}
+	if strings.Contains(kills, unmarkedWorkSock) {
+		t.Fatalf("unmarked socket %s must never be killed, log=%q", unmarkedWorkSock, kills)
 	}
 }
 

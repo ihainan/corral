@@ -53,12 +53,15 @@ export function useDownload() {
 }
 
 type Job = { sid: string; path: string; resolve: (b: Blob) => void; reject: (e: unknown) => void; signal?: AbortSignal; gen: number; fresh?: boolean; n: number }
+type SvgJob = { sid: string; path: string; resolve: (dataUrl: string) => void; reject: (e: unknown) => void; signal?: AbortSignal; gen: number; n: number }
+type QueueEntry = { kind: 'raster'; job: Job } | { kind: 'svg'; job: SvgJob }
 
 const KEEP = 24
 const FRESH_MS = 30_000
 const kept = new Map<string, { blob: Blob; at: number; n: number }>() // (the oldest first; n: in the order they came)
+const keptSvg = new Map<string, { url: string; at: number; n: number }>()
 let came = 0
-const queues = new Map<string, Job[]>()
+const queues = new Map<string, QueueEntry[]>()
 const running = new Set<string>()
 
 const keyOf = (sid: string, path: string) => sid + '\0' + path
@@ -69,14 +72,24 @@ function keep(key: string, blob: Blob) {
   while (kept.size > KEEP) kept.delete(kept.keys().next().value!)
 }
 
+function keepSvg(key: string, url: string) {
+  keptSvg.delete(key)
+  keptSvg.set(key, { url, at: Date.now(), n: ++came })
+  while (keptSvg.size > KEEP) keptSvg.delete(keptSvg.keys().next().value!)
+}
+
 // (Signed in or out: none of it is shown again, nor what was asked as before.)
 onAuthChange(() => {
   kept.clear()
-  for (const q of queues.values()) for (const j of q.splice(0)) j.reject(new ApiError(401, 'unauthorized', 'signed out'))
+  keptSvg.clear()
+  for (const q of queues.values()) for (const entry of q.splice(0)) entry.job.reject(new ApiError(401, 'unauthorized', 'signed out'))
 })
 
 // forgetPicture drops what is kept of one (the browser could not show it).
-export const forgetPicture = (sid: string, path: string) => void kept.delete(keyOf(sid, path))
+export const forgetPicture = (sid: string, path: string) => {
+  kept.delete(keyOf(sid, path))
+  keptSvg.delete(keyOf(sid, path))
+}
 
 // lookAt is the picture; first: put before the others waiting; fresh: not
 // what is kept of it.
@@ -85,9 +98,26 @@ export function lookAt(sid: string, path: string, opts: { first?: boolean; signa
   if (had && !opts.fresh && Date.now() - had.at < FRESH_MS) return Promise.resolve(had.blob)
   return new Promise((resolve, reject) => {
     const q = queues.get(sid) ?? []
-    const job = { sid, path, resolve, reject, signal: opts.signal, gen: authGen(), fresh: opts.fresh, n: came }
-    if (opts.first) q.unshift(job)
-    else q.push(job)
+    const entry: QueueEntry = { kind: 'raster', job: { sid, path, resolve, reject, signal: opts.signal, gen: authGen(), fresh: opts.fresh, n: came } }
+    if (opts.first) q.unshift(entry)
+    else q.push(entry)
+    queues.set(sid, q)
+    void work(sid)
+  })
+}
+
+// lookAtSvgDataUrl loads a host SVG through /files/svg using the same per-session
+// sequential queue (files/svg is also a host transfer subject to the 2-transfer
+// concurrency limit) and returns a scriptless data:image/svg+xml;base64 URL so we
+// never create a same-origin blob: URL for SVG content.
+export function lookAtSvgDataUrl(sid: string, path: string, opts: { first?: boolean; signal?: AbortSignal } = {}): Promise<string> {
+  const had = keptSvg.get(keyOf(sid, path))
+  if (had && Date.now() - had.at < FRESH_MS) return Promise.resolve(had.url)
+  return new Promise((resolve, reject) => {
+    const q = queues.get(sid) ?? []
+    const entry: QueueEntry = { kind: 'svg', job: { sid, path, resolve, reject, signal: opts.signal, gen: authGen(), n: came } }
+    if (opts.first) q.unshift(entry)
+    else q.push(entry)
     queues.set(sid, q)
     void work(sid)
   })
@@ -98,12 +128,27 @@ async function work(sid: string) {
   running.add(sid)
   try {
     for (;;) {
-      const job = queues.get(sid)?.shift()
-      if (!job) break
-      if (job.signal?.aborted) {
-        job.reject(new ApiError(0, 'aborted', 'aborted'))
+      const entry = queues.get(sid)?.shift()
+      if (!entry) break
+      if (entry.job.signal?.aborted) {
+        entry.job.reject(new ApiError(0, 'aborted', 'aborted'))
         continue
       }
+      if (entry.kind === 'svg') {
+        const { job } = entry
+        const had = keptSvg.get(keyOf(sid, job.path))
+        if (had && Date.now() - had.at < FRESH_MS) {
+          job.resolve(had.url)
+          continue
+        }
+        try {
+          job.resolve(await fetchSvgDataUrl(job))
+        } catch (e) {
+          job.reject(e)
+        }
+        continue
+      }
+      const { job } = entry
       // (Asked for twice while waiting: the second has it from the first — one asked afresh, only if it came after the asking.)
       const had = kept.get(keyOf(sid, job.path))
       if (had && (job.fresh ? had.n > job.n : Date.now() - had.at < 1000)) {
@@ -119,6 +164,46 @@ async function work(sid: string) {
   } finally {
     running.delete(sid)
     queues.delete(sid)
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
+  }
+  return btoa(bin)
+}
+
+async function fetchSvgDataUrl(job: SvgJob): Promise<string> {
+  const url = `/api/sessions/${encodeURIComponent(job.sid)}/files/svg?path=${encodeURIComponent(job.path)}`
+  for (let i = 0; ; i++) {
+    const res = await fetch(url, { credentials: 'same-origin', signal: job.signal })
+    if (job.gen !== authGen()) throw new ApiError(401, 'unauthorized', 'signed out')
+    if (res.ok) {
+      const ct = (res.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
+      if (ct !== 'image/svg+xml') throw new ApiError(415, 'not_an_image', 'unsupported image type')
+      const buf = await res.arrayBuffer()
+      if (job.gen !== authGen()) throw new ApiError(401, 'unauthorized', 'signed out')
+      const dataUrl = `data:image/svg+xml;base64,${bytesToBase64(new Uint8Array(buf))}`
+      keepSvg(keyOf(job.sid, job.path), dataUrl)
+      return dataUrl
+    }
+    let code = 'failed'
+    let message = res.statusText
+    try {
+      const j = await res.json()
+      code = j.error ?? code
+      message = j.message ?? message
+    } catch {
+      // ignore
+    }
+    if (res.status === 429 && i < 3) {
+      await new Promise((r) => setTimeout(r, 800 * 2 ** i))
+      continue
+    }
+    throw new ApiError(res.status, code, message)
   }
 }
 

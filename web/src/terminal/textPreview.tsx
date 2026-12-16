@@ -6,9 +6,9 @@ import { Dialog, DialogHead, HeadTool } from '../components/ui'
 import { isDark, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { PreviewCodeBody } from './Code'
-import { Markdown } from './markdown'
+import { Markdown, type PreviewImgProps } from './markdown'
 import { resolvePreviewImageApiUrl } from './htmlSanitize'
-import { FileTools, fileWhere, useDownload } from './picture'
+import { FileTools, fileWhere, lookAt, lookAtSvgDataUrl, useDownload, useObjectURL } from './picture'
 import { FileTypeIcon } from './fileIcons'
 import { formatSize } from './FilesDialog'
 import type { LineSpan } from './paths'
@@ -29,6 +29,90 @@ export const SVG_EXT = /\.svg$/i
 export const HTML_PREVIEW_MAX = 2 << 20 // 2 MB, matches gateway htmlMaxBytes
 // (What is surely no text: offered for download, not for a look.)
 const NOT_TEXT = /\.(zip|gz|tgz|tar|bz2|xz|7z|rar|zst|jar|war|whl|deb|rpm|dmg|iso|img|exe|dll|so|dylib|a|o|class|pyc|wasm|bin|dat|db|sqlite3?|pdf|docx?|xlsx?|pptx?|odt|ods|key|numbers|pages|ico|bmp|tiff?|psd|heic|avif|mp[34]|m4a|wav|flac|ogg|mov|avi|mkv|webm|ttf|otf|woff2?|eot|pt|pth|safetensors|onnx|gguf|parquet|npy|npz|pkl)$/i
+
+const SESSION_IMG_RE = /^\/api\/sessions\/([^/]+)\/files\/(view|svg)\?path=(.+)$/
+
+function parseSessionImageApiUrl(raw?: string): { kind: 'view' | 'svg'; sid: string; path: string } | null {
+  if (!raw) return null
+  const m = SESSION_IMG_RE.exec(raw)
+  if (!m) return null
+  try {
+    return { kind: m[2] as 'view' | 'svg', sid: decodeURIComponent(m[1]), path: decodeURIComponent(m[3]) }
+  } catch {
+    return null
+  }
+}
+
+// Loads relative README images through picture.tsx's per-session transfer queue
+// (lookAt + useObjectURL for rasters, lookAtSvgDataUrl for SVGs) so multiple
+// local images load sequentially and never hit the server's 429 busy limit.
+function QueuedPreviewImg({ src, srcSet, alt, title, width, height, style }: PreviewImgProps) {
+  const local = useMemo(() => parseSessionImageApiUrl(src), [src])
+  const [blob, setBlob] = useState<Blob | null>(null)
+  const [svgUrl, setSvgUrl] = useState<string | null>(null)
+  const objectUrl = useObjectURL(blob)
+
+  useEffect(() => {
+    if (!local) {
+      setBlob(null)
+      setSvgUrl(null)
+      return
+    }
+    const ac = new AbortController()
+    let alive = true
+    if (local.kind === 'view') {
+      setSvgUrl(null)
+      void lookAt(local.sid, local.path, { signal: ac.signal })
+        .then((b) => {
+          if (alive) setBlob(b)
+        })
+        .catch(() => {
+          if (alive) setBlob(null)
+        })
+    } else {
+      setBlob(null)
+      void lookAtSvgDataUrl(local.sid, local.path, { signal: ac.signal })
+        .then((u) => {
+          if (alive) setSvgUrl(u)
+        })
+        .catch(() => {
+          if (alive) setSvgUrl(null)
+        })
+    }
+    return () => {
+      alive = false
+      ac.abort()
+    }
+  }, [local])
+
+  if (local) {
+    const resolved = local.kind === 'view' ? objectUrl : svgUrl
+    return (
+      <img
+        src={resolved ?? undefined}
+        data-preview-src={src}
+        alt={alt}
+        title={title}
+        width={width}
+        height={height}
+        style={style}
+        referrerPolicy="no-referrer"
+      />
+    )
+  }
+  return (
+    <img
+      src={src}
+      srcSet={srcSet}
+      alt={alt}
+      title={title}
+      width={width}
+      height={height}
+      style={style}
+      referrerPolicy="no-referrer"
+    />
+  )
+}
 
 const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 
@@ -352,7 +436,15 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
           <p className="picture-note hint">{t('preview.empty')}</p>
         ) : md && !source ? (
           <div className="text-preview-md convo-md">
-            <Markdown text={read.text} soft allowHtml dark={bodyDark} resolveImageSrc={resolvePreviewImage} />
+            <Markdown
+              text={read.text}
+              soft
+              allowHtml
+              dark={bodyDark}
+              resolveImageSrc={resolvePreviewImage}
+              ImageComponent={QueuedPreviewImg}
+              scrollRef={box}
+            />
           </div>
         ) : htmlTooLarge ? (
           <div className="picture-note" role="alert">

@@ -56,6 +56,182 @@ const ALLOWED_TAGS = new Set([
 // Elements whose tags AND entire content are discarded.
 const DROP_SUBTREE_TAGS = new Set(['script', 'style', 'iframe', 'object', 'embed'])
 
+// Standard HTML tags that are recognised as HTML (not literal "<placeholder>"
+// prose) and dropped while preserving their inner text content.
+const KNOWN_DROPPED_TAGS = new Set([
+  'abbr',
+  'address',
+  'applet',
+  'area',
+  'article',
+  'aside',
+  'audio',
+  'base',
+  'bdi',
+  'bdo',
+  'big',
+  'blink',
+  'blockquote',
+  'body',
+  'button',
+  'canvas',
+  'caption',
+  'center',
+  'cite',
+  'col',
+  'colgroup',
+  'data',
+  'datalist',
+  'dd',
+  'del',
+  'dfn',
+  'dialog',
+  'dl',
+  'dt',
+  'fieldset',
+  'figcaption',
+  'figure',
+  'font',
+  'footer',
+  'form',
+  'frame',
+  'frameset',
+  'head',
+  'header',
+  'hgroup',
+  'hr',
+  'html',
+  'input',
+  'ins',
+  'label',
+  'legend',
+  'li',
+  'link',
+  'main',
+  'map',
+  'mark',
+  'marquee',
+  'math',
+  'menu',
+  'meta',
+  'meter',
+  'nav',
+  'noframes',
+  'noscript',
+  'ol',
+  'optgroup',
+  'option',
+  'output',
+  'param',
+  'pre',
+  'progress',
+  'q',
+  'rp',
+  'rt',
+  'ruby',
+  's',
+  'samp',
+  'search',
+  'section',
+  'select',
+  'small',
+  'strike',
+  'svg',
+  'table',
+  'tbody',
+  'td',
+  'template',
+  'textarea',
+  'tfoot',
+  'th',
+  'thead',
+  'time',
+  'title',
+  'tr',
+  'track',
+  'tt',
+  'u',
+  'ul',
+  'var',
+  'video',
+  'wbr',
+])
+
+const KNOWN_HTML_TAGS = new Set([...ALLOWED_TAGS, ...DROP_SUBTREE_TAGS, ...KNOWN_DROPPED_TAGS])
+
+// CommonMark Type 6 block-level HTML tags (intersected with KNOWN_HTML_TAGS).
+const BLOCK_HTML_TAGS = new Set([
+  'address',
+  'article',
+  'aside',
+  'base',
+  'blockquote',
+  'body',
+  'caption',
+  'center',
+  'col',
+  'colgroup',
+  'dd',
+  'details',
+  'dialog',
+  'div',
+  'dl',
+  'dt',
+  'embed',
+  'fieldset',
+  'figcaption',
+  'figure',
+  'footer',
+  'form',
+  'frame',
+  'frameset',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'head',
+  'header',
+  'hgroup',
+  'hr',
+  'html',
+  'iframe',
+  'legend',
+  'li',
+  'link',
+  'main',
+  'menu',
+  'nav',
+  'noframes',
+  'noscript',
+  'object',
+  'ol',
+  'optgroup',
+  'option',
+  'p',
+  'param',
+  'picture',
+  'pre',
+  'search',
+  'section',
+  'summary',
+  'table',
+  'tbody',
+  'td',
+  'tfoot',
+  'th',
+  'thead',
+  'title',
+  'tr',
+  'track',
+  'ul',
+])
+
+// Allowed container tags that can open in one HTML block, wrap Markdown blocks
+// across blank lines, and close in a later HTML block (as on GitHub).
+export const CROSS_BLOCK_CONTAINERS = new Set(['div', 'details', 'p'])
+
 // Raw-text elements scanned directly to their matching closing tag.
 const RAW_TEXT_TAGS = new Set(['script', 'style'])
 
@@ -361,10 +537,11 @@ interface ParsedTag {
   end: number
 }
 
-// Parses a tag starting at input[start] === '<'. Returns null if it is not a
-// syntactically recognisable tag (e.g. "1 < 2" or "<https://example.com>").
-// If EOF is reached mid-tag, returns { incomplete: true, end: input.length }.
-function scanTag(input: string, start: number): ParsedTag | { incomplete: true; end: number } | null {
+// Parses a tag starting at input[start] === '<'. Returns null unless it is a
+// known HTML tag name (allowed or dropped list) cleanly closed by '>' on the
+// same logical run; anything else (e.g. "x<y", "a <b and c", "<file>", "<3")
+// stays literal text and never drops following content.
+function scanTag(input: string, start: number): ParsedTag | null {
   const n = input.length
   let i = start + 1
   if (i >= n) return null
@@ -377,22 +554,23 @@ function scanTag(input: string, start: number): ParsedTag | { incomplete: true; 
   while (i < n && /[a-zA-Z0-9-]/.test(input[i])) i++
   const tag = input.slice(nameStart, i).toLowerCase()
 
+  if (!KNOWN_HTML_TAGS.has(tag)) return null
   // Do not treat autolinks like <https://example.com> or <mailto:a@b> as HTML tags.
   if (!isClose && i < n && input[i] === ':') return null
-  // A valid tag name must be followed by whitespace, '/', '>', or EOF.
-  if (i < n && !/[\s/>]/.test(input[i])) return null
+  // A valid tag name must be followed by whitespace, '/', or '>'.
+  if (i >= n || !/[\s/>]/.test(input[i])) return null
 
   const attrs = new Map<string, string>()
   if (isClose) {
-    while (i < n && input[i] !== '>') i++
-    if (i >= n) return { incomplete: true, end: n }
+    while (i < n && /\s/.test(input[i])) i++
+    if (i >= n || input[i] !== '>') return null
     return { kind: 'close', tag, attrs, selfClosing: false, end: i + 1 }
   }
 
   let selfClosing = false
   while (i < n) {
     while (i < n && /\s/.test(input[i])) i++
-    if (i >= n) return { incomplete: true, end: n }
+    if (i >= n) return null
     if (input[i] === '>') {
       return { kind: 'open', tag, attrs, selfClosing: false, end: i + 1 }
     }
@@ -400,42 +578,63 @@ function scanTag(input: string, start: number): ParsedTag | { incomplete: true; 
       selfClosing = true
       return { kind: 'open', tag, attrs, selfClosing, end: i + 2 }
     }
-    if (input[i] === '/') {
-      i++
-      continue
-    }
+    if (!/[a-zA-Z_]/.test(input[i])) return null
     const attrStart = i
-    while (i < n && !/[\s="'<>\/]/.test(input[i])) i++
-    if (i === attrStart) {
-      // Unexpected character (e.g. stray quote); advance to avoid infinite loop.
-      i++
-      continue
-    }
+    while (i < n && /[a-zA-Z0-9_.:-]/.test(input[i])) i++
     const attrName = input.slice(attrStart, i).toLowerCase()
+    if (i < n && !/[\s=/>]/.test(input[i])) return null
     while (i < n && /\s/.test(input[i])) i++
     let attrVal = ''
     if (i < n && input[i] === '=') {
       i++
       while (i < n && /\s/.test(input[i])) i++
-      if (i >= n) return { incomplete: true, end: n }
+      if (i >= n) return null
       const ch = input[i]
       if (ch === '"' || ch === "'") {
         i++
         const valStart = i
         while (i < n && input[i] !== ch) i++
+        if (i >= n) return null
         attrVal = decodeHtmlEntities(input.slice(valStart, i))
-        if (i < n) i++ // consume closing quote
-        else return { incomplete: true, end: n }
+        i++ // consume closing quote
+        if (i < n && !/[\s/>]/.test(input[i])) return null
       } else {
         const valStart = i
-        while (i < n && !/[\s>]/.test(input[i]) && !(input[i] === '/' && input[i + 1] === '>')) i++
+        while (i < n && !/[\s"'=<>`]/.test(input[i]) && !(input[i] === '/' && input[i + 1] === '>')) i++
+        if (i === valStart) return null
+        if (i < n && /["'=<>`]/.test(input[i]) && input[i] !== '>') return null
         attrVal = decodeHtmlEntities(input.slice(valStart, i))
       }
     }
     if (!attrs.has(attrName)) attrs.set(attrName, attrVal)
   }
-  return { incomplete: true, end: n }
+  return null
 }
+
+// Finds the end of a balanced inline backtick code span starting at input[pos] === '`'.
+// Returns -1 if no matching closing backtick run exists before end of input.
+function matchBacktickSpan(input: string, pos: number): number {
+  let ticks = 0
+  const n = input.length
+  while (pos + ticks < n && input[pos + ticks] === '`') ticks++
+  let i = pos + ticks
+  while (i < n) {
+    if (input[i] === '`') {
+      let run = 0
+      while (i + run < n && input[i + run] === '`') run++
+      if (run === ticks) return i + run
+      i += run
+    } else {
+      i++
+    }
+  }
+  return -1
+}
+
+export type HtmlBlockEvent =
+  | { kind: 'node'; node: HtmlNode }
+  | { kind: 'open'; tag: string; attrs: SanitizedAttrs }
+  | { kind: 'close'; tag: string }
 
 interface StackFrame {
   tag: string
@@ -445,8 +644,13 @@ interface StackFrame {
   dropSubtree: boolean
 }
 
-export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}): HtmlNode[] {
+function parseSanitizedCore(
+  input: string,
+  opts: HtmlSanitizeOptions,
+  trackBlockEvents: boolean,
+): { root: HtmlNode[]; events: HtmlBlockEvent[] } {
   const root: HtmlNode[] = []
+  const events: HtmlBlockEvent[] = []
   const stack: StackFrame[] = []
   let nodeCount = 0
 
@@ -457,6 +661,13 @@ export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}
       if (stack[k].node) return stack[k].node!.children
     }
     return root
+  }
+
+  const flushRootToEvents = () => {
+    if (!trackBlockEvents || stack.length > 0) return
+    while (root.length > 0) {
+      events.push({ kind: 'node', node: root.shift()! })
+    }
   }
 
   const pushPlainText = (text: string) => {
@@ -479,7 +690,23 @@ export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}
   let i = 0
   const n = input.length
   while (i < n) {
-    const lt = input.indexOf('<', i)
+    const nextLt = input.indexOf('<', i)
+    const nextBt = !isDropping() ? input.indexOf('`', i) : -1
+    if (nextBt >= 0 && (nextLt < 0 || nextBt < nextLt)) {
+      const btEnd = matchBacktickSpan(input, nextBt)
+      if (btEnd > nextBt) {
+        if (nextBt > i) pushText(input.slice(i, nextBt))
+        // Keep inline code span raw so markdown.tsx renders it as <code>.
+        pushPlainText(input.slice(nextBt, btEnd))
+        i = btEnd
+        continue
+      }
+      // Unmatched backtick: treat as plain text and advance past it.
+      pushText(input.slice(i, nextBt + 1))
+      i = nextBt + 1
+      continue
+    }
+    const lt = nextLt
     if (lt < 0) {
       pushText(input.slice(i))
       break
@@ -489,35 +716,52 @@ export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}
     // HTML comment: <!-- ... -->
     if (input.startsWith('<!--', lt)) {
       const end = input.indexOf('-->', lt + 4)
-      i = end >= 0 ? end + 3 : n
+      if (end >= 0) {
+        i = end + 3
+        continue
+      }
+      // Unclosed comment in block mode hides to end of block; inline stays text.
+      if (trackBlockEvents) {
+        i = n
+        break
+      }
+      pushPlainText('<')
+      i = lt + 1
       continue
     }
-    // DOCTYPE / processing instruction: <!...> or <?...>
-    if (input[lt + 1] === '!' || input[lt + 1] === '?') {
+    // DOCTYPE / processing instruction: <!DOCTYPE ...> or <?...?>
+    if (
+      (input[lt + 1] === '!' && /^<!doctype\b/i.test(input.slice(lt, lt + 12))) ||
+      input[lt + 1] === '?'
+    ) {
       const end = input.indexOf('>', lt + 2)
-      i = end >= 0 ? end + 1 : n
-      continue
+      if (end >= 0) {
+        i = end + 1
+        continue
+      }
     }
 
     const parsed = scanTag(input, lt)
     if (!parsed) {
-      pushText('<')
+      pushPlainText('<')
       i = lt + 1
       continue
-    }
-    if ('incomplete' in parsed) {
-      // Unclosed tag syntax at EOF: discard cleanly without leaking raw HTML.
-      i = parsed.end
-      break
     }
     i = parsed.end
 
     if (parsed.kind === 'close') {
+      let matched = -1
       for (let k = stack.length - 1; k >= 0; k--) {
         if (stack[k].tag === parsed.tag) {
-          stack.length = k
+          matched = k
           break
         }
+      }
+      if (matched >= 0) {
+        stack.length = matched
+      } else if (trackBlockEvents && CROSS_BLOCK_CONTAINERS.has(parsed.tag)) {
+        flushRootToEvents()
+        events.push({ kind: 'close', tag: parsed.tag })
       }
       continue
     }
@@ -556,7 +800,7 @@ export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}
 
     const allowed = ALLOWED_TAGS.has(tag) && nodeCount < MAX_NODES
     if (!allowed) {
-      // Unknown / forbidden container tag: drop the tag, keep its children/text.
+      // Known disallowed container tag: drop the tag, keep its children/text.
       if (!isVoid && stack.length < MAX_DEPTH) {
         stack.push({ tag, node: null, dropSubtree: false })
       }
@@ -597,20 +841,67 @@ export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}
     }
   }
 
-  return root
+  if (trackBlockEvents) {
+    // Identify any remaining open cross-block containers (e.g. <details>,
+    // <div align="center">) so the Markdown block parser can keep them open
+    // across blank lines and wrap subsequent Markdown blocks inside them.
+    const openElSet = new Set<HtmlNode>()
+    for (const f of stack) {
+      if (f.node && CROSS_BLOCK_CONTAINERS.has(f.tag)) {
+        openElSet.add(f.node)
+      }
+    }
+    const emitList = (list: HtmlNode[]) => {
+      for (const item of list) {
+        if (item.type === 'element' && openElSet.has(item)) {
+          events.push({ kind: 'open', tag: item.tag, attrs: item.attrs })
+          emitList(item.children)
+        } else {
+          events.push({ kind: 'node', node: item })
+        }
+      }
+    }
+    emitList(root)
+  }
+
+  return { root, events }
 }
 
-// Tests whether a Markdown line starts an HTML block (up to 3 leading spaces,
-// followed by an HTML comment or opening/closing tag, excluding autolinks).
-const HTML_BLOCK_START_RE = /^ {0,3}(?:<!--|<\/?[a-zA-Z][a-zA-Z0-9-]*(?:[\s/>]|$))/
+export function parseSanitizedHtml(input: string, opts: HtmlSanitizeOptions = {}): HtmlNode[] {
+  return parseSanitizedCore(input, opts, false).root
+}
+
+export function parseSanitizedHtmlBlock(input: string, opts: HtmlSanitizeOptions = {}): HtmlBlockEvent[] {
+  return parseSanitizedCore(input, opts, true).events
+}
+
+// Classifies a line as starting a CommonMark HTML block:
+// - 'raw':     Type 1 (<script> / <style>, ends at closing </script> / </style>)
+// - 'comment': Type 2 (<!--, ends at line containing -->)
+// - 'block':   Type 6 (known block-level HTML tag, ends at blank line)
+// - null:      Not an HTML block start (handled as normal Markdown / inline HTML)
+const RAW_BLOCK_START_RE = /^ {0,3}<(script|style)(?:[\s>]|$)/i
+const COMMENT_BLOCK_START_RE = /^ {0,3}<!--/
+const TAG_BLOCK_START_RE = /^ {0,3}<\/?([a-zA-Z][a-zA-Z0-9-]*)(?:[\s/>]|$)/
+
+export function classifyHtmlBlockStart(line: string): { kind: 'raw'; tag: string } | { kind: 'comment' } | { kind: 'block' } | null {
+  const rm = RAW_BLOCK_START_RE.exec(line)
+  if (rm) return { kind: 'raw', tag: rm[1].toLowerCase() }
+  if (COMMENT_BLOCK_START_RE.test(line)) return { kind: 'comment' }
+  const tm = TAG_BLOCK_START_RE.exec(line)
+  if (tm && BLOCK_HTML_TAGS.has(tm[1].toLowerCase())) {
+    return { kind: 'block' }
+  }
+  return null
+}
 
 export function isHtmlBlockStart(line: string): boolean {
-  return HTML_BLOCK_START_RE.test(line)
+  return classifyHtmlBlockStart(line) !== null
 }
 
 // Reports whether an accumulated HTML snippet has no open non-void tags left.
-// Used so a Markdown heading/list/fence immediately after a closed HTML block
-// (without a blank line) is not swallowed into the HTML block.
+// Used so a Markdown heading/list/fence/table immediately after a closed HTML
+// block (without a blank line) is not swallowed into the HTML block.
 export function isHtmlBlockBalanced(input: string): boolean {
   const open: string[] = []
   let i = 0
@@ -632,10 +923,11 @@ export function isHtmlBlockBalanced(input: string): boolean {
     }
     const parsed = scanTag(input, lt)
     if (!parsed) {
+      // Could be a multi-line tag still awaiting its closing '>' on a later line.
+      if (TAG_BLOCK_START_RE.test(input.slice(lt))) return false
       i = lt + 1
       continue
     }
-    if ('incomplete' in parsed) return false
     i = parsed.end
     if (parsed.kind === 'close') {
       for (let k = open.length - 1; k >= 0; k--) {
@@ -657,18 +949,17 @@ export function isHtmlBlockBalanced(input: string): boolean {
 }
 
 // Scans a single inline HTML construct (comment, void/self-closing tag, paired
-// tag with nested same-name tags, or stray close tag) starting at s[pos] === '<'.
-// Returns the end index in s, or -1 if s[pos] does not start an HTML construct.
+// known tag with nested same-name tags, or stray close tag) starting at s[pos] === '<'.
+// Returns the end index in s, or -1 if s[pos] does not start a valid HTML construct.
 export function scanInlineHtmlSpan(s: string, pos: number): number {
   const n = s.length
   if (pos >= n || s[pos] !== '<') return -1
   if (s.startsWith('<!--', pos)) {
     const end = s.indexOf('-->', pos + 4)
-    return end >= 0 ? end + 3 : n
+    return end >= 0 ? end + 3 : -1
   }
   const first = scanTag(s, pos)
   if (!first) return -1
-  if ('incomplete' in first) return first.end
   if (first.kind === 'close' || first.selfClosing || VOID_TAGS.has(first.tag)) {
     return first.end
   }
@@ -677,15 +968,23 @@ export function scanInlineHtmlSpan(s: string, pos: number): number {
     const m = closeRe.exec(s.slice(first.end))
     return m ? first.end + m.index + m[0].length : n
   }
-  // Scan forward until matching closing tag for first.tag (respecting nesting).
+  // Scan forward until matching closing tag for first.tag (respecting nesting
+  // and skipping inline backtick code spans).
   let depth = 1
   let i = first.end
   while (i < n && depth > 0) {
-    const lt = s.indexOf('<', i)
+    const nextLt = s.indexOf('<', i)
+    const nextBt = s.indexOf('`', i)
+    if (nextBt >= 0 && (nextLt < 0 || nextBt < nextLt)) {
+      const btEnd = matchBacktickSpan(s, nextBt)
+      i = btEnd > nextBt ? btEnd : nextBt + 1
+      continue
+    }
+    const lt = nextLt
     if (lt < 0) return n
     if (s.startsWith('<!--', lt)) {
       const end = s.indexOf('-->', lt + 4)
-      i = end >= 0 ? end + 3 : n
+      i = end >= 0 ? end + 3 : lt + 4
       continue
     }
     const next = scanTag(s, lt)
@@ -693,7 +992,6 @@ export function scanInlineHtmlSpan(s: string, pos: number): number {
       i = lt + 1
       continue
     }
-    if ('incomplete' in next) return n
     i = next.end
     if (next.kind === 'open' && !next.selfClosing && !VOID_TAGS.has(next.tag)) {
       if (next.tag === first.tag) depth++
@@ -702,4 +1000,50 @@ export function scanInlineHtmlSpan(s: string, pos: number): number {
     }
   }
   return i
+}
+
+// GitHub-style heading slug: lowercase, drop punctuation except '-' and '_',
+// spaces to '-', with -1 / -2 suffixes for duplicates within a document.
+export function githubSlug(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\s_-]+/gu, '')
+    .replace(/ /g, '-')
+}
+
+export function createSlugger(): (rawText: string) => string {
+  const seen = new Set<string>()
+  const counts = new Map<string, number>()
+  return (rawText: string): string => {
+    const base = githubSlug(rawText)
+    if (!base) return ''
+    let candidate = base
+    if (seen.has(candidate)) {
+      let n = counts.get(base) ?? 1
+      while (seen.has(`${base}-${n}`)) n++
+      candidate = `${base}-${n}`
+      counts.set(base, n + 1)
+    } else {
+      counts.set(base, 1)
+    }
+    seen.add(candidate)
+    return candidate
+  }
+}
+
+export function extractHtmlNodeText(node: HtmlNode): string {
+  if (node.type === 'text') return node.value
+  if (node.tag === 'img') return node.attrs.alt ?? ''
+  return node.children.map(extractHtmlNodeText).join('')
+}
+
+export function stripMarkdownForSlug(s: string): string {
+  return s
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\\([!-/:-@[-`{-~])/g, '$1')
+    .replace(/(\*\*\*|\*\*|~~|\*)/g, '')
 }
