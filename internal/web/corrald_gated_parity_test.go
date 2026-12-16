@@ -384,16 +384,7 @@ func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, ext
 	}
 	restoreTmuxRoot := daemon.SetTrustedTmuxCheckRootForTest(trustedRoot)
 	t.Cleanup(restoreTmuxRoot)
-	tmuxTmpDir, err := os.MkdirTemp("/tmp", "ctm-*")
-	if err != nil {
-		tmuxTmpDir, err = os.MkdirTemp("", "ctm-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Chmod(tmuxTmpDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	tmuxTmpDir := mkTestTmuxTmpDir(t)
 	t.Cleanup(func() { _ = os.RemoveAll(tmuxTmpDir) })
 	stateDir := filepath.Join(home, "tui-state")
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {

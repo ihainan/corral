@@ -255,6 +255,7 @@ const appLinkUrl = loadTs(
 )
 
 const sendTextUrl = loadTs('../src/terminal/sendText.ts')
+const htmlSanitizeUrl = loadTs('../src/terminal/htmlSanitize.ts')
 const markdownUrl = loadTs(
   '../src/terminal/markdown.tsx',
   {
@@ -264,6 +265,7 @@ const markdownUrl = loadTs(
     'lucide-react': lucideStubUrl,
     '../components/AppLink': appLinkUrl,
     '../linkPolicy': linkPolicyUrl,
+    './htmlSanitize': htmlSanitizeUrl,
   },
   true,
 )

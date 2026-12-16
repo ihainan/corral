@@ -606,7 +606,7 @@ func TestReview9_10_11_PendingLaunchTokenScopeAndLateUpgrade(t *testing.T) {
 // reports the pane as live (!Dead) so ZERO fake exit is generated.
 func TestReview12_TmuxDetachNotMistakenForExit(t *testing.T) {
 	sockPath, env := startIsolatedTmuxServer(t)
-	mk := exec.Command("tmux", "-S", sockPath, "new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}", "-s", "detach-test", "/bin/sh", "-c", "sleep 300")
+	mk := exec.Command("tmux", "-S", sockPath, "new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}", "-s", "detach-test", "/bin/sh", "-c", tmuxParentWatchShell(""))
 	mk.Env = env
 	out, err := mk.CombinedOutput()
 	if err != nil {

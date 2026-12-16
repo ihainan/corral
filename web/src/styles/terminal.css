@@ -2010,11 +2010,20 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-md { min-width: 0; }
 .convo-md > :first-child { margin-top: 0; }
 .convo-md > :last-child { margin-bottom: 0; }
-.convo-md p, .convo-md ul, .convo-md ol, .convo-md .md-code, .convo-md .md-table, .convo-md blockquote { margin: 0 0 12px; }
+.convo-md p, .convo-md ul, .convo-md ol, .convo-md .md-code, .convo-md .md-table, .convo-md blockquote, .convo-md details { margin: 0 0 12px; }
 /* (11-13: headings from the scale's roles — 18/26 and 15/22 — not 18, 16 and 15 at a line of 1.4: 16/22.4 sat between the body's 15 and its bold) */
-.convo-md h3, .convo-md h4, .convo-md h5, .convo-md h6 { margin: 24px 0 8px; font-weight: 600; }
+.convo-md h1, .convo-md h2, .convo-md h3, .convo-md h4, .convo-md h5, .convo-md h6 { margin: 24px 0 8px; font-weight: 600; }
+.convo-md h1 { font-size: var(--fs-title); line-height: var(--lh-title); }
+.convo-md h2 { font-size: var(--fs-head); line-height: var(--lh-head); }
 .convo-md h3 { font-size: var(--fs-head); line-height: var(--lh-head); }
 .convo-md h4, .convo-md h5, .convo-md h6 { font-size: var(--fs-h3); line-height: var(--lh-h3); }
+.convo-md img { max-width: 100%; height: auto; vertical-align: middle; }
+.convo-md a:has(> img) { display: inline-block; max-width: 100%; vertical-align: middle; }
+.convo-md summary { cursor: pointer; font-weight: 500; }
+.convo-md kbd { font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub); background: color-mix(in srgb, var(--term-fg) 6%, transparent); color: var(--term-fg); border: 1px solid var(--term-line); border-radius: var(--r-xs); padding: 1px 4px; }
+.convo-md sub, .convo-md sup { font-size: var(--fs-note); line-height: var(--lh-note); }
+.convo-md sup { vertical-align: super; }
+.convo-md sub { vertical-align: sub; }
 .convo-md ul, .convo-md ol { padding-left: 1.5em; }
 .convo-md li > ul, .convo-md li > ol, .convo-md li > p { margin: 4px 0; }
 .convo-md li + li { margin-top: 3px; }
@@ -2030,7 +2039,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 /* (Code one size wherever it stands, 13px — not 0.88em of what it is in: 13.2 in a paragraph, 12.32 in a table) */
 .convo-md code { font-family: var(--font-mono); font-size: var(--fs-sub); background: color-mix(in srgb, var(--term-fg) 8%, transparent); color: var(--term-fg); border-radius: var(--r-xs); padding: 1px 4px; }
 .convo-md .md-path > code, .convo-md a code { color: var(--term-accent-text); }
-.convo-md :is(h3, h4, h5, h6) code { font-size: inherit; }
+.convo-md :is(h1, h2, h3, h4, h5, h6) code { font-size: inherit; }
 /* A file's path in an answer: its code, underlined as something to open (a menu). */
 .md-path { display: inline; padding: 0; margin: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-align: inherit; }
 /* (A path that opens: in the link's colour, underlined when pointed at — not

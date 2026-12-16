@@ -67,6 +67,7 @@ const appLinkUrl = loadTs(
 )
 const policyUrl = loadTs('../src/terminal/newAgentPolicy.ts')
 const policy = await import(policyUrl)
+const htmlSanitizeUrl = loadTs('../src/terminal/htmlSanitize.ts')
 
 const markdownUrl = loadTs(
   '../src/terminal/markdown.tsx',
@@ -77,6 +78,7 @@ const markdownUrl = loadTs(
     'lucide-react': lucideStubUrl,
     '../components/AppLink': appLinkUrl,
     '../linkPolicy': linkPolicyUrl,
+    './htmlSanitize': htmlSanitizeUrl,
   },
   true,
 )

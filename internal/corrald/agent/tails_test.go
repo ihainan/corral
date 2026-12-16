@@ -557,7 +557,8 @@ func TestTmuxExecutorAllowlistAndIsolatedServer(t *testing.T) {
 	t.Setenv("TMUX_TMPDIR", tmuxTmp)
 
 	sockName := fmt.Sprintf("ca-%d-%d", os.Getpid(), time.Now().UnixNano()%1000000)
-	startCmd := exec.Command(tmuxBin, "-L", sockName, "-f", "/dev/null", "new-session", "-d", "-s", "corraltest", "sleep", "60")
+	watchCmd := fmt.Sprintf("while kill -0 %d 2>/dev/null; do sleep 0.2; done", os.Getpid())
+	startCmd := exec.Command(tmuxBin, "-L", sockName, "-f", "/dev/null", "new-session", "-d", "-s", "corraltest", "/bin/sh", "-c", watchCmd, ";", "set-option", "-g", "exit-empty", "on", ";", "set-option", "-g", "remain-on-exit", "off")
 	if out, err := startCmd.CombinedOutput(); err != nil {
 		t.Skipf("unable to start isolated tmux server in sandbox: %v (%s)", err, bytes.TrimSpace(out))
 	}
