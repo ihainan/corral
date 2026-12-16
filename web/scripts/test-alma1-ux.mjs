@@ -25,6 +25,7 @@ const {
   mergeApprovalReceipts,
   receiptMatchesActivePrompt,
   receiptMatchesConversation,
+  receiptMatchesStructuredRequest,
   resolveAuthoritativeCommand,
 } = receiptLogic
 const { parsePushMessage } = pushLogic
@@ -320,8 +321,14 @@ assert.equal(COMMAND_FOLD_LINES, 12)
     'AgentsChat must skip fetching and displaying receipts when agent_session is unknown',
   )
   assert.ok(
-    replyDialogSrc.includes('receiptMatchesActivePrompt(externalReceipt, screen?.instance_id)'),
-    'InlineReply must match server-confirmed receipts strictly by instance_id',
+    replyDialogSrc.includes('receiptMatchesActivePrompt(externalReceipt, screen?.instance_id, agentSession)'),
+    'InlineReply must match server-confirmed receipts strictly by instance_id and agent_session',
+  )
+  const structuredPermSrc = readFileSync(fileURLToPath(new URL('../src/terminal/structuredPermCard.tsx', import.meta.url)), 'utf8')
+  assert.ok(
+    agentsChatSrc.includes('agentSession={receiptAgentSession}') &&
+      structuredPermSrc.includes('receiptMatchesStructuredRequest('),
+    'StructuredPermissionStack/Card must isolate RPC receipts by agent_session',
   )
   assert.ok(
     !replyDialogSrc.includes('timeoutNoResponse') && !replyDialogSrc.includes('sentUnconfirmed') && !replyDialogSrc.includes('onPushApprovalReceiptStatus'),
@@ -419,4 +426,89 @@ assert.equal(COMMAND_FOLD_LINES, 12)
   console.log(
     `alma1-ux: all unit tests passed (200 sessions: legacy O(N^2) ${legacyMs.toFixed(3)} ms/iter, buildAgentGroups ${groupsOnlyMs.toFixed(3)} ms/iter, new full pass ${msPerIter.toFixed(3)} ms/iter)`,
   )
+}
+
+// ============================================================================
+// Phase 2: Receipt v2 verdict labels, verbatim instance_id, and RPC agent_session isolation
+// ============================================================================
+{
+  const dict = {
+    'reply.allowedChoice': '已允许',
+    'reply.deniedChoice': '已拒绝',
+    'reply.answeredChoice': '已回答',
+    'reply.receiptJustNow': '刚刚',
+    'reply.receiptLine': '✓ {choice} · {when} · {user}',
+    'reply.receiptLineNoUser': '✓ {choice} · {when}',
+  }
+  const tr = (k, p) => {
+    let s = dict[k] ?? k
+    if (p) {
+      for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+    }
+    return s
+  }
+  const now = Date.now()
+  assert.equal(
+    formatReceiptText({ choice_label: 'Denied', verdict: 'denied', username: '', created_at: now }, now, tr),
+    '✓ 已拒绝 · 刚刚',
+    'external/terminal denial with empty username uses verdict label and no-user format',
+  )
+  assert.equal(
+    formatReceiptText({ choice_label: 'Allowed', verdict: 'allowed', username: 'alice', created_at: now }, now, tr),
+    '✓ 已允许 · 刚刚 · alice',
+    'web-confirmed allow formats verdict label with actor',
+  )
+
+  // Verbatim instance_id matching (no trimming) and strict agent_session check.
+  assert.equal(
+    receiptMatchesActivePrompt({ instance_id: ' toolu_1 ', agent_session: 'sid-a' }, 'toolu_1', 'sid-a'),
+    false,
+    'padded instance_id must not match unpadded instance_id',
+  )
+  assert.equal(
+    receiptMatchesActivePrompt({ instance_id: 'toolu_1', agent_session: 'sid-a' }, 'toolu_1', 'sid-b'),
+    false,
+    'mismatched agent_session must not match active prompt',
+  )
+  assert.equal(
+    receiptMatchesActivePrompt({ instance_id: 'toolu_1', agent_session: 'sid-a' }, 'toolu_1', ''),
+    false,
+    'empty agent_session must not match active prompt',
+  )
+
+  // Structured RPC receipt isolation by agent_session.
+  const rpcRec = {
+    id: 42,
+    session_id: 'sess-1',
+    pane: 'w1:p1',
+    agent_session: 'sid-alpha',
+    instance_id: 'perm-1',
+    choice_label: 'Allowed',
+    verdict: 'allowed',
+    evidence_source: 'rpc',
+    actor_source: 'rpc',
+    username: 'alice',
+    created_at: now,
+  }
+  assert.equal(
+    receiptMatchesStructuredRequest(rpcRec, { sessionId: 'sess-1', pane: 'w1:p1', agentSession: 'sid-alpha', requestId: 'perm-1' }),
+    true,
+  )
+  assert.equal(
+    receiptMatchesStructuredRequest(rpcRec, { sessionId: 'sess-1', pane: 'w1:p1', agentSession: 'sid-beta', requestId: 'perm-1' }),
+    false,
+    'structured RPC receipt must not match different agent_session',
+  )
+  assert.equal(
+    receiptMatchesStructuredRequest(rpcRec, { sessionId: 'sess-1', pane: 'w1:p1', agentSession: '', requestId: 'perm-1' }),
+    false,
+    'structured RPC receipt must not match unknown/empty agent_session',
+  )
+
+  // WS approval_receipt message preserves v2 fields.
+  const parsed = parsePushMessage(JSON.stringify({ t: 'approval_receipt', receipt: rpcRec }))
+  assert.ok(parsed && parsed.t === 'approval_receipt')
+  assert.equal(parsed.receipt.evidence_source, 'rpc')
+  assert.equal(parsed.receipt.verdict, 'allowed')
+  assert.equal(parsed.receipt.actor_source, 'rpc')
 }

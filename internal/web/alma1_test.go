@@ -695,8 +695,11 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	// tool_use_id result appears in the session log.
 	origScreen := "Bash command\n\n  npm test\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
 	receiptConfirmMu.Lock()
-	receiptLogConfirmHook = func(_ context.Context, req logReceiptConfirmReq) bool {
-		return req.origInstID == "toolu_99"
+	receiptLogConfirmHook = func(_ context.Context, req logReceiptConfirmReq) convo.LogCallOutcome {
+		if req.origInstID == "toolu_99" {
+			return convo.LogCallOutcome{Resolved: true, Verdict: convo.ReceiptVerdictAllowed}
+		}
+		return convo.LogCallOutcome{}
 	}
 	receiptConfirmMu.Unlock()
 
@@ -752,24 +755,31 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	if len(aliceNewAgentList.json()["receipts"].([]any)) != 0 {
 		t.Fatalf("Item 8: new agent_session must see 0 old receipts, got %+v", aliceNewAgentList.json())
 	}
-	carolList := carol.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	carolList := carol.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1&agent_session=claude-sid-99", nil)
 	mustStatus(t, carolList, http.StatusOK, "carol granted watcher list receipts")
 	if len(carolList.json()["receipts"].([]any)) != 1 {
 		t.Fatalf("expected 1 receipt for granted watcher Carol, got %+v", carolList.json())
 	}
-	bobList := bob.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	// Querying without agent_session must return an empty list [].
+	carolNoAgent := carol.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	mustStatus(t, carolNoAgent, http.StatusOK, "carol missing agent_session returns empty")
+	if len(carolNoAgent.json()["receipts"].([]any)) != 0 {
+		t.Fatalf("missing agent_session must return 0 receipts, got %+v", carolNoAgent.json())
+	}
+	bobList := bob.do("GET", "/api/sessions/"+aliceSess.ID+"/approval-receipts?pane=w1:p1&agent_session=claude-sid-99", nil)
 	mustStatus(t, bobList, http.StatusNotFound, "bob unrelated user must get 404")
 	// Bob's own session on the SAME host/socket must see 0 receipts (never cross-session!).
-	bobOwnList := bob.do("GET", "/api/sessions/"+bobSess.ID+"/approval-receipts?pane=w1:p1", nil)
+	bobOwnList := bob.do("GET", "/api/sessions/"+bobSess.ID+"/approval-receipts?pane=w1:p1&agent_session=claude-sid-99", nil)
 	mustStatus(t, bobOwnList, http.StatusOK, "bob own session list")
 	if len(bobOwnList.json()["receipts"].([]any)) != 0 {
 		t.Fatalf("Review #1: Bob's separate session on same host must see 0 of Alice's receipts, got %+v", bobOwnList.json())
 	}
 
-	// 2. Review #5: Duplicate/retry insertion for same (session, pane, instance_id) by another actor
+	// 2. Review #5: Duplicate/retry insertion for same (session, pane, agent_session, instance_id) by another actor
 	// does NOT insert a second row and does NOT write a second audit entry!
 	_, insertedDup, err := h.srv.recordApprovalReceipt(ctx, bobID, "bob", nil, aliceSess, store.ApprovalReceipt{
-		Pane: "w1:p1", InstanceID: "toolu_99", ChoiceLabel: "No",
+		Pane: "w1:p1", AgentSession: "claude-sid-99", InstanceID: "toolu_99", ChoiceLabel: "Denied",
+		EvidenceSource: store.ReceiptEvidenceLogResult, Verdict: store.ReceiptVerdictDenied, ActorSource: store.ReceiptActorWebKey,
 	}, "approval.confirmed")
 	if err != nil || insertedDup {
 		t.Fatalf("Review #5: duplicate receipt must return inserted=false, got (%v, %v)", insertedDup, err)
@@ -799,11 +809,13 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 		instanceID: "toolu_B", taskEn: "Fix auth", taskZh: "修复认证",
 	}, func() bool { return true })
 	receiptConfirmMu.Lock()
-	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) bool { return false }
+	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) convo.LogCallOutcome {
+		return convo.LogCallOutcome{}
+	}
 	receiptConfirmMu.Unlock()
 	h.srv.startLogApprovalConfirm(logReceiptConfirmReq{
-		sess: aliceSess, pane: "w1:p1", agentKind: "claude",
-		logPath: "/tmp/claude-a.jsonl", origInstID: "toolu_A", toolName: "Bash", command: "npm test",
+		sess: aliceSess, pane: "w1:p1", agentKind: "claude", agentSession: "claude-sid-99",
+		logPath: "/home/dev/sample-project/claude-a.jsonl", origInstID: "toolu_A", toolName: "Bash", command: "npm test",
 		choiceKey: "1", choiceLabel: "Yes", actorID: aliceID, actorUsername: "admin",
 	})
 	h.srv.receiptVerifyWg.Wait()
@@ -813,10 +825,10 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	// Verify toolu_B's alert is STILL alive (was NOT retracted by toolu_A)!
-	if al := h.srv.waitAlerts.endIfMatch(tag, aliceSess.ID, "toolu_A"); al != nil {
+	if al := h.srv.waitAlerts.endIfMatch(tag, aliceSess.ID, "claude-sid-99", "toolu_A"); al != nil {
 		t.Fatalf("Review #3: endIfMatch(toolu_A) must not retract alert for toolu_B")
 	}
-	if al := h.srv.waitAlerts.endIfMatch(tag, aliceSess.ID, "toolu_B"); al == nil {
+	if al := h.srv.waitAlerts.endIfMatch(tag, aliceSess.ID, "claude-sid-99", "toolu_B"); al == nil {
 		t.Fatalf("Review #3: toolu_B alert should still be active")
 	}
 
@@ -824,16 +836,17 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	// released subagent, or non-log agent like devin), never poll or write a receipt.
 	var called atomic.Int32
 	receiptConfirmMu.Lock()
-	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) bool {
+	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) convo.LogCallOutcome {
 		called.Add(1)
-		return true
+		return convo.LogCallOutcome{Resolved: true, Verdict: convo.ReceiptVerdictAllowed}
 	}
 	receiptConfirmMu.Unlock()
 	for _, tc := range []logReceiptConfirmReq{
-		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", origInstID: "", choiceLabel: "Yes", actorID: aliceID},
-		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", origInstID: "herdr-ambiguous:abc", choiceLabel: "Yes", actorID: aliceID},
-		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", origInstID: convo.FormatReleasedSubagentInstanceID("sub-1"), choiceLabel: "Yes", actorID: aliceID},
-		{sess: aliceSess, pane: "w1:p1", agentKind: "devin", origInstID: "call_1", choiceLabel: "Yes", actorID: aliceID},
+		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", agentSession: "claude-sid-99", origInstID: "", choiceLabel: "Yes", actorID: aliceID},
+		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", agentSession: "", origInstID: "toolu_no_sess", choiceLabel: "Yes", actorID: aliceID},
+		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", agentSession: "claude-sid-99", origInstID: "herdr-ambiguous:abc", choiceLabel: "Yes", actorID: aliceID},
+		{sess: aliceSess, pane: "w1:p1", agentKind: "claude", agentSession: "claude-sid-99", origInstID: convo.FormatReleasedSubagentInstanceID("sub-1"), choiceLabel: "Yes", actorID: aliceID},
+		{sess: aliceSess, pane: "w1:p1", agentKind: "devin", agentSession: "devin-sid-1", origInstID: "call_1", choiceLabel: "Yes", actorID: aliceID},
 	} {
 		h.srv.startLogApprovalConfirm(tc)
 	}
@@ -857,13 +870,15 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	oldTime := time.Now().Add(-15 * 24 * time.Hour).UnixMilli()
 	_, _, err = h.store.CreateApprovalReceipt(ctx, store.ApprovalReceipt{
 		OwnerID: aliceID, HostID: aliceHostID, SessionID: aliceSess.ID, Pane: "w1:p1",
-		InstanceID: "toolu_old_15d", ChoiceLabel: "Yes", UserID: aliceID, Username: "admin", CreatedAt: oldTime,
+		AgentSession: "claude-sid-99", InstanceID: "toolu_old_15d", ChoiceLabel: "Allowed",
+		UserID: aliceID, Username: "admin", CreatedAt: oldTime,
+		EvidenceSource: store.ReceiptEvidenceLogResult, Verdict: store.ReceiptVerdictAllowed, ActorSource: store.ReceiptActorWebKey,
 	})
 	if err != nil {
 		t.Fatalf("seed old receipt: %v", err)
 	}
 	h.srv.pruneReplyRefusalsOnce(ctx)
-	remaining, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "", 30)
+	remaining, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "claude-sid-99", 30)
 	if err != nil {
 		t.Fatalf("ListApprovalReceipts after prune: %v", err)
 	}
@@ -875,7 +890,7 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	// Closing Alice's session cascades deletion of her session's receipts.
 	delRes := alice.do("DELETE", "/api/sessions/"+aliceSess.ID, nil)
 	mustStatus(t, delRes, http.StatusOK, "close alice session")
-	afterClose, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "", 30)
+	afterClose, err := h.store.ListApprovalReceipts(ctx, aliceSess.ID, "w1:p1", "claude-sid-99", 30)
 	if err != nil {
 		t.Fatalf("ListApprovalReceipts after close: %v", err)
 	}
@@ -1111,10 +1126,15 @@ func TestAlma1LogOnlyApprovalReceiptAndStrictEndIfMatch(t *testing.T) {
 		codexInstanceLogMu.Unlock()
 	})
 
-	req := logReceiptConfirmReq{sess: sess, pane: "w1:p1", agentKind: "codex", origInstID: "call_target_1"}
+	pendingLine := []byte(`{"timestamp":"2026-12-14T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_target_1","arguments":"{\"cmd\":\"npm test\"}"}}` + "\n")
+	req := logReceiptConfirmReq{
+		sess: sess, pane: "w1:p1", agentKind: "codex", agentSession: "codex-sid-1",
+		origInstID: "call_target_1",
+		cursor:     logReceiptCursor{captured: true, baselineTail: pendingLine},
+	}
 	// Pending call with no output yet -> false.
-	logPayload = []byte(`{"timestamp":"2026-12-14T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_target_1","arguments":"{\"cmd\":\"npm test\"}"}}` + "\n")
-	if h.srv.checkLogCallAnswered(context.Background(), req) {
+	logPayload = append([]byte(nil), pendingLine...)
+	if h.srv.checkLogCallOutcome(context.Background(), req).Resolved {
 		t.Fatal("pending Codex call without function_call_output must not confirm")
 	}
 	// Round 6 #1: turn_aborted / task_complete / thread_rolled_back / command-text item_completed -> false.
@@ -1124,40 +1144,42 @@ func TestAlma1LogOnlyApprovalReceiptAndStrictEndIfMatch(t *testing.T) {
 		`{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"thread_rolled_back"}}` + "\n",
 		`{"timestamp":"2026-12-14T01:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"item_1","type":"CommandExecution","status":"completed","command":"npm test"}}}` + "\n",
 	} {
-		logPayload = []byte(`{"timestamp":"2026-12-14T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_target_1","arguments":"{\"cmd\":\"npm test\"}"}}` + "\n" + nonExec)
-		if h.srv.checkLogCallAnswered(context.Background(), req) {
+		logPayload = append(append([]byte(nil), pendingLine...), []byte(nonExec)...)
+		if h.srv.checkLogCallOutcome(context.Background(), req).Resolved {
 			t.Fatalf("Round 6 #1: Codex non-output event must NOT confirm receipt: %s", nonExec)
 		}
 	}
 	// Output for a DIFFERENT call_id -> false.
-	logPayload = []byte(`{"timestamp":"2026-12-14T01:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_target_1","arguments":"{\"cmd\":\"npm test\"}"}}` + "\n" +
-		`{"timestamp":"2026-12-14T01:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_other_2","output":"ok"}}` + "\n")
-	if h.srv.checkLogCallAnswered(context.Background(), req) {
+	logPayload = append(append([]byte(nil), pendingLine...), []byte(`{"timestamp":"2026-12-14T01:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_other_2","output":"ok"}}`+"\n")...)
+	if h.srv.checkLogCallOutcome(context.Background(), req).Resolved {
 		t.Fatal("output for different Codex call_id must not confirm call_target_1")
 	}
 	// Exact matching function_call_output for call_target_1 -> true!
 	logPayload = append(logPayload, []byte(`{"timestamp":"2026-12-14T01:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_target_1","output":"PASS"}}`+"\n")...)
-	if !h.srv.checkLogCallAnswered(context.Background(), req) {
-		t.Fatal("exact matching Codex function_call_output must confirm")
+	if out := h.srv.checkLogCallOutcome(context.Background(), req); !out.Resolved || out.Verdict != convo.ReceiptVerdictAllowed {
+		t.Fatalf("exact matching Codex function_call_output must confirm as allowed, got %+v", out)
 	}
 
-	// 2. endIfMatch strictly rejects missing instance_id on EITHER side.
+	// 2. endIfMatch strictly rejects missing instance_id on EITHER side and mismatched agentSession.
 	var wa waitAlerts
 	w1 := wa.begin("tag-1")
-	wa.send(&waitAlert{tag: "tag-1", wait: w1, session: "s1", instanceID: "toolu_A"}, func() bool { return true })
-	if al := wa.endIfMatch("tag-1", "s1", ""); al != nil {
+	wa.send(&waitAlert{tag: "tag-1", wait: w1, session: "s1", agentSession: "as-1", instanceID: "toolu_A"}, func() bool { return true })
+	if al := wa.endIfMatch("tag-1", "s1", "as-1", ""); al != nil {
 		t.Fatalf("endIfMatch with empty caller instanceID must return nil, got %+v", al)
 	}
+	if al := wa.endIfMatch("tag-1", "s1", "as-other", "toolu_A"); al != nil {
+		t.Fatalf("endIfMatch with mismatched agentSession must return nil, got %+v", al)
+	}
 	w2 := wa.begin("tag-2")
-	wa.send(&waitAlert{tag: "tag-2", wait: w2, session: "s1", instanceID: ""}, func() bool { return true })
-	if al := wa.endIfMatch("tag-2", "s1", "toolu_A"); al != nil {
+	wa.send(&waitAlert{tag: "tag-2", wait: w2, session: "s1", agentSession: "as-1", instanceID: ""}, func() bool { return true })
+	if al := wa.endIfMatch("tag-2", "s1", "as-1", "toolu_A"); al != nil {
 		t.Fatalf("endIfMatch against alert with empty instanceID must return nil, got %+v", al)
 	}
-	if al := wa.endIfMatch("tag-2", "s1", ""); al != nil {
+	if al := wa.endIfMatch("tag-2", "s1", "as-1", ""); al != nil {
 		t.Fatalf("endIfMatch with both instanceIDs empty must return nil, got %+v", al)
 	}
-	if al := wa.endIfMatch("tag-1", "s1", "toolu_A"); al == nil {
-		t.Fatalf("endIfMatch with matching non-empty instanceID must succeed")
+	if al := wa.endIfMatch("tag-1", "s1", "as-1", "toolu_A"); al == nil {
+		t.Fatalf("endIfMatch with matching non-empty agentSession & instanceID must succeed")
 	}
 }
 
@@ -1227,8 +1249,8 @@ func TestAlma1CorraldSemanticReplyStartsLogReceiptPoll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListApprovalReceipts: %v", err)
 	}
-	if len(list) != 1 || list[0].InstanceID != "toolu_sem_1" || list[0].ChoiceLabel != "Yes" || list[0].Command != "pwd" {
-		t.Fatalf("Round 6 #3: expected 1 receipt (toolu_sem_1 / Yes / pwd) from corrald semantic path, got %+v", list)
+	if len(list) != 1 || list[0].InstanceID != "toolu_sem_1" || list[0].Verdict != store.ReceiptVerdictAllowed || list[0].ChoiceLabel != "Allowed" || list[0].EvidenceSource != store.ReceiptEvidenceLogResult || list[0].ActorSource != store.ReceiptActorWebKey || list[0].Command != "pwd" {
+		t.Fatalf("Round 6 #3: expected 1 v2 receipt (toolu_sem_1 / Allowed / log_result / web_key / pwd) from corrald semantic path, got %+v", list)
 	}
 }
 
@@ -1246,9 +1268,9 @@ func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
 	origHook := receiptLogConfirmHook
 	receiptConfirmDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
 	var hookCalls atomic.Int32
-	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) bool {
+	receiptLogConfirmHook = func(context.Context, logReceiptConfirmReq) convo.LogCallOutcome {
 		hookCalls.Add(1)
-		return true
+		return convo.LogCallOutcome{Resolved: true, Verdict: convo.ReceiptVerdictAllowed}
 	}
 	receiptConfirmMu.Unlock()
 	t.Cleanup(func() {
@@ -1338,7 +1360,8 @@ func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
 	if _, _, err := h.store.CreateApprovalReceipt(ctx, store.ApprovalReceipt{
 		SessionID: aliceSess.ID, OwnerID: aliceID, HostID: aliceHostID,
 		Pane: "w1:p1", AgentSession: "claude-off-1", InstanceID: "toolu_preexisting",
-		ChoiceLabel: "Yes", UserID: aliceID, Username: "admin", CreatedAt: time.Now().UnixMilli(),
+		ChoiceLabel: "Allowed", UserID: aliceID, Username: "admin", CreatedAt: time.Now().UnixMilli(),
+		EvidenceSource: store.ReceiptEvidenceLogResult, Verdict: store.ReceiptVerdictAllowed, ActorSource: store.ReceiptActorWebKey,
 	}); err != nil {
 		t.Fatalf("seed preexisting receipt: %v", err)
 	}

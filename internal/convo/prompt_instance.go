@@ -152,36 +152,10 @@ func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem,
 // ContainsStrictToolResult parses each complete JSONL line (ignoring empty,
 // malformed, or incomplete trailing lines) and returns true ONLY when a
 // non-sidechain type="user" message contains a content block with exact
-// type=="tool_result" and exact tool_use_id==toolUseID. Unlike
-// ContainsToolResult, it never performs raw-byte substring scans.
+// type=="tool_result" and verbatim tool_use_id==toolUseID (no TrimSpace, no
+// truncation, no raw-byte substring scans).
 func ContainsStrictToolResult(jsonlData []byte, toolUseID string) bool {
-	want := strings.TrimSpace(toolUseID)
-	if want == "" || len(jsonlData) == 0 {
-		return false
-	}
-	for _, rawLine := range bytes.Split(jsonlData, []byte("\n")) {
-		line := bytes.TrimSpace(rawLine)
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		var r claudeRow
-		if json.Unmarshal(line, &r) != nil {
-			continue
-		}
-		if r.IsSidechain || r.Type != "user" || r.Message == nil || len(r.Message.Content) == 0 {
-			continue
-		}
-		var blocks []claudeBlock
-		if json.Unmarshal(r.Message.Content, &blocks) != nil {
-			continue
-		}
-		for _, b := range blocks {
-			if b.Type == "tool_result" && strings.TrimSpace(b.ToolUseID) == want {
-				return true
-			}
-		}
-	}
-	return false
+	return CheckClaudeToolResultAfter(jsonlData, toolUseID, 0).Resolved
 }
 
 // ContainsToolResult performs a fast, allocation-light check for whether

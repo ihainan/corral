@@ -5144,6 +5144,26 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		}
 		return nil
 	}
+	var preSubmitCursor logReceiptCursor
+	if s.approvalReceiptsOn() && text == "" && still == nil {
+		if _, ok := isApprovalChoiceReply(keys, text); ok {
+			preInstID := reqInstID
+			if preInstID == "" {
+				if verifiedClaude.instID != "" {
+					preInstID = verifiedClaude.instID
+				} else if liveCodexCallID != "" {
+					preInstID = liveCodexCallID
+				}
+			}
+			if preInstID != "" {
+				preLogPath := verifiedClaude.logPath
+				if preLogPath == "" && agentKind == "codex" {
+					preLogPath = codexLogPath
+				}
+				preSubmitCursor = s.captureLogReceiptCursor(ctx, sess, socket, pane, agentKind, preLogPath, true)
+			}
+		}
+	}
 	if text != "" {
 		refStage = "before_text"
 		// Re-read the live screen right before sending text + Enter and verify
@@ -5602,42 +5622,46 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	resp := map[string]any{"ok": true}
 	if choiceKey, ok := isApprovalChoiceReply(keys, text); ok && still == nil && answeredInstID != "" {
 		choiceLabel := verifiedChoiceLabelFromScreen(agentKind, fullShown, choiceKey, menuWant)
-		if choiceLabel != "" {
-			u := currentUser(r)
-			var actorID int64
-			actorUser := ""
-			if u != nil {
-				actorID = u.ID
-				actorUser = u.Username
-			}
-			receiptTool := verifiedClaude.toolName
-			receiptCmd := ""
-			if len(verifiedClaude.toolInput) > 0 {
-				if kind, primary, _ := convo.ClaudeToolInputDisplay(verifiedClaude.toolName, verifiedClaude.toolInput); kind == "run" && primary != "" {
-					receiptCmd = primary
-				}
-			}
-			agentSID := verifiedClaude.sid
-			if agentSID == "" {
-				agentSID = agentSession(hp)
-			}
-			s.startLogApprovalConfirm(logReceiptConfirmReq{
-				sess:          sess,
-				socket:        socket,
-				pane:          pane,
-				agentKind:     agentKind,
-				agentSession:  agentSID,
-				logPath:       verifiedClaude.logPath,
-				origInstID:    answeredInstID,
-				toolName:      receiptTool,
-				command:       receiptCmd,
-				choiceKey:     choiceKey,
-				choiceLabel:   choiceLabel,
-				actorID:       actorID,
-				actorUsername: actorUser,
-				isHerdr:       true,
-			})
+		u := currentUser(r)
+		var actorID int64
+		actorUser := ""
+		if u != nil {
+			actorID = u.ID
+			actorUser = u.Username
 		}
+		receiptTool := verifiedClaude.toolName
+		receiptCmd := ""
+		if len(verifiedClaude.toolInput) > 0 {
+			if kind, primary, _ := convo.ClaudeToolInputDisplay(verifiedClaude.toolName, verifiedClaude.toolInput); kind == "run" && primary != "" {
+				receiptCmd = primary
+			}
+		}
+		agentSID := verifiedClaude.sid
+		if agentSID == "" {
+			agentSID = agentSession(hp)
+		}
+		receiptLogPath := verifiedClaude.logPath
+		if receiptLogPath == "" && agentKind == "codex" {
+			receiptLogPath = codexLogPath
+		}
+		s.startLogApprovalConfirm(logReceiptConfirmReq{
+			sess:            sess,
+			socket:          socket,
+			pane:            pane,
+			agentKind:       agentKind,
+			agentSession:    agentSID,
+			logPath:         receiptLogPath,
+			origInstID:      answeredInstID,
+			toolName:        receiptTool,
+			command:         receiptCmd,
+			choiceKey:       choiceKey,
+			choiceLabel:     choiceLabel,
+			intendedVerdict: inferIntendedReceiptVerdict(agentKind, receiptTool, choiceKey, choiceLabel),
+			cursor:          preSubmitCursor,
+			actorID:         actorID,
+			actorUsername:   actorUser,
+			isHerdr:         true,
+		})
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

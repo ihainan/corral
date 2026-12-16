@@ -9599,6 +9599,16 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			VerifyFinalScreen: sshVerifyFinal,
 		})
 	}
+	var preSubmitCursor logReceiptCursor
+	if s.approvalReceiptsOn() && what == "reply" && semInstanceID != "" {
+		if _, ok := isApprovalChoiceReply(b.Keys, text); ok {
+			receiptLogPath := front.log
+			if receiptLogPath == "" {
+				receiptLogPath = semLogPath
+			}
+			preSubmitCursor = s.captureLogReceiptCursor(ctx, sess, socket, b.Pane, front.agent, receiptLogPath, sess.CurrentPersistence() == store.PersistHerdr)
+		}
+	}
 	if strings.HasPrefix(gate, "sem:") {
 		// Defer lock release until after any single allowed 0-key retry.
 		outBytes, err = runOnce(nil)
@@ -9910,35 +9920,35 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				if choiceLabel == "" {
 					choiceLabel = semChoiceLabel
 				}
-				if choiceLabel != "" {
-					u := currentUser(r)
-					var actorID int64
-					actorUser := ""
-					if u != nil {
-						actorID = u.ID
-						actorUser = u.Username
-					}
-					receiptLogPath := front.log
-					if receiptLogPath == "" {
-						receiptLogPath = semLogPath
-					}
-					s.startLogApprovalConfirm(logReceiptConfirmReq{
-						sess:          sess,
-						socket:        socket,
-						pane:          b.Pane,
-						agentKind:     front.agent,
-						agentSession:  front.sid,
-						logPath:       receiptLogPath,
-						origInstID:    semInstanceID,
-						toolName:      semToolName,
-						command:       semCommand,
-						choiceKey:     choiceKey,
-						choiceLabel:   choiceLabel,
-						actorID:       actorID,
-						actorUsername: actorUser,
-						isHerdr:       sess.CurrentPersistence() == store.PersistHerdr,
-					})
+				u := currentUser(r)
+				var actorID int64
+				actorUser := ""
+				if u != nil {
+					actorID = u.ID
+					actorUser = u.Username
 				}
+				receiptLogPath := front.log
+				if receiptLogPath == "" {
+					receiptLogPath = semLogPath
+				}
+				s.startLogApprovalConfirm(logReceiptConfirmReq{
+					sess:            sess,
+					socket:          socket,
+					pane:            b.Pane,
+					agentKind:       front.agent,
+					agentSession:    front.sid,
+					logPath:         receiptLogPath,
+					origInstID:      semInstanceID,
+					toolName:        semToolName,
+					command:         semCommand,
+					choiceKey:       choiceKey,
+					choiceLabel:     choiceLabel,
+					intendedVerdict: inferIntendedReceiptVerdict(front.agent, semToolName, choiceKey, choiceLabel),
+					cursor:          preSubmitCursor,
+					actorID:         actorID,
+					actorUsername:   actorUser,
+					isHerdr:         sess.CurrentPersistence() == store.PersistHerdr,
+				})
 			}
 		}
 		writeJSON(w, http.StatusOK, resp)

@@ -611,14 +611,15 @@ func (a *waitAlerts) takeSentDoneForInstance(tag, agentInstanceID string, isExit
 }
 
 // endIfMatch ends and returns the active sent waitAlert on tag ONLY when it
-// belongs to sessionID and BOTH sides carry a matching non-empty instanceID.
-// Missing instanceID on either side is always treated as a non-match so a
-// retraction can never dismiss a different prompt.
-func (a *waitAlerts) endIfMatch(tag, sessionID, instanceID string) *waitAlert {
-	instanceID = strings.TrimSpace(instanceID)
+// belongs to sessionID, matches agentSession (when recorded on the alert), and
+// BOTH sides carry a matching non-empty verbatim instanceID. Missing
+// instanceID on either side is always treated as a non-match so a retraction
+// can never dismiss a different prompt.
+func (a *waitAlerts) endIfMatch(tag, sessionID, agentSession, instanceID string) *waitAlert {
 	if instanceID == "" {
 		return nil
 	}
+	agentSession = strings.TrimSpace(agentSession)
 	a.mu.Lock()
 	al := a.sent[tag]
 	if al == nil {
@@ -626,6 +627,10 @@ func (a *waitAlerts) endIfMatch(tag, sessionID, instanceID string) *waitAlert {
 		return nil
 	}
 	if sessionID != "" && al.session != "" && al.session != sessionID {
+		a.mu.Unlock()
+		return nil
+	}
+	if al.agentSession != "" && (agentSession == "" || al.agentSession != agentSession) {
 		a.mu.Unlock()
 		return nil
 	}
@@ -676,6 +681,7 @@ type waitAlert struct {
 	parentZh           string
 	subagent           bool
 	instanceID         string // resolved Claude pending tool_use / released subagent instance ID
+	agentSession       string // agent session ID at alert issuance (when available)
 	agentInstanceID    string // exited-agent process instance ID (inst_*) when available
 	promptKind         string
 	promptTool         string

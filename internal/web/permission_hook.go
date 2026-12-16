@@ -3708,20 +3708,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		lookup.req.ToolName == proto.CodexToolQuestion ||
 		lookup.req.ToolName == proto.CodexToolElicitation ||
 		lookup.req.Kind == proto.PermissionKindForm
-	receiptChoice := ""
 	receiptCmd := ""
-	if isQuestionLike {
-		if decideParams.Behavior == proto.PermissionBehaviorDeny || decideParams.Behavior == proto.PermissionBehaviorCancel || decideParams.Behavior == proto.PermissionBehaviorReject {
-			receiptChoice = "Declined"
-		} else {
-			// Never store free-text user answers in receipts or audit logs.
-			receiptChoice = "Answered"
-		}
-	} else {
-		receiptChoice = choice
-		if receiptChoice == "" {
-			receiptChoice = decideParams.Behavior
-		}
+	if !isQuestionLike {
 		if _, primary, _ := convo.ClaudeToolInputDisplay(lookup.req.ToolName, lookup.req.ToolInput); primary != "" {
 			receiptCmd = primary
 		}
@@ -3733,18 +3721,41 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		actorID = u.ID
 		actorUsername = u.Username
 	}
-	// Record receipt directly on PermissionDecide RPC success: corrald has
-	// already delivered this decision to the agent hook/app-server and rejected
-	// any concurrent rival with ErrAlreadyResolved, so no screen poll is needed.
-	savedReceipt, _, recErr := s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
-		Pane:         b.Pane,
-		AgentSession: lookup.req.SessionID,
-		InstanceID:   lookup.req.ID,
-		ToolName:     lookup.req.ToolName,
-		Command:      receiptCmd,
-		ChoiceKey:    decideParams.Behavior,
-		ChoiceLabel:  receiptChoice,
-	}, "")
+	// Record receipt directly on PermissionDecide RPC success ONLY when
+	// resolved_by == "corral" and agent_session is known (non-empty): corrald
+	// has already delivered this decision atomically and rejected any concurrent
+	// rival with ErrAlreadyResolved.
+	var savedReceipt store.ApprovalReceipt
+	var recErr error
+	rpcAgentSession := strings.TrimSpace(lookup.req.SessionID)
+	if rpcAgentSession != "" && (resolvedBy == "" || resolvedBy == "corral") {
+		isDeny := decideParams.Behavior == proto.PermissionBehaviorDeny ||
+			decideParams.Behavior == proto.PermissionBehaviorCancel ||
+			decideParams.Behavior == proto.PermissionBehaviorReject
+		rpcVerdict := store.ReceiptVerdictAllowed
+		if isQuestionLike {
+			if isDeny {
+				rpcVerdict = store.ReceiptVerdictDenied
+			} else {
+				// Never store free-text user answers in receipts or audit logs.
+				rpcVerdict = store.ReceiptVerdictAnswered
+			}
+		} else if isDeny {
+			rpcVerdict = store.ReceiptVerdictDenied
+		}
+		savedReceipt, _, recErr = s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
+			Pane:           b.Pane,
+			AgentSession:   rpcAgentSession,
+			InstanceID:     lookup.req.ID,
+			ToolName:       lookup.req.ToolName,
+			Command:        receiptCmd,
+			ChoiceKey:      decideParams.Behavior,
+			ChoiceLabel:    receiptLabelForVerdict(rpcVerdict),
+			EvidenceSource: store.ReceiptEvidenceRPC,
+			Verdict:        rpcVerdict,
+			ActorSource:    store.ReceiptActorRPC,
+		}, "")
+	}
 	resp := map[string]any{
 		"ok":          true,
 		"id":          lookup.req.ID,

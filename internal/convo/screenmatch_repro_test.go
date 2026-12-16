@@ -344,7 +344,7 @@ func TestScreenMatchRepro_DevinEnterConfirmDisplayTextReadAsApproval(t *testing.
 	}
 }
 
-// --- Additional Direction #3 receipt contract repros ---
+// --- Promoted Phase-2 receipt contract tests (run unconditionally in CI) ---
 
 // 11. Codex receipt contract: intermediate "Script running with cell ID ..."
 // custom_tool_call_output (written while still waiting for approval past
@@ -353,8 +353,6 @@ func TestScreenMatchRepro_DevinEnterConfirmDisplayTextReadAsApproval(t *testing.
 // Source version: Codex CLI v0.167.2+ / v0.177.x code-mode rollout JSONL
 // (see codex_bg_test.go and codex_instance_test.go).
 func TestScreenMatchRepro_CodexScriptRunningIntermediateOutputAcceptedAsFinalReceipt(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	rollout := strings.Join([]string{
 		`{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"call_exec_yield_1","input":"await tools.exec_command({cmd:'ls /home/dev/sample-project'})"}}`,
 		`{"timestamp":"2026-01-01T00:00:02Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_exec_yield_1","output":"Script running with cell ID cell_99"}}`,
@@ -371,8 +369,6 @@ func TestScreenMatchRepro_CodexScriptRunningIntermediateOutputAcceptedAsFinalRec
 //
 // Source version: Claude Code v2.1.34x JSONL & Codex CLI v0.177.x rollout JSONL.
 func TestScreenMatchRepro_VerbatimCallIDMismatchWithWhitespaceAccepted(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	claudeLog := `{"type":"user","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":" toolu_exact_1 ","content":"ok","is_error":false}]}}` + "\n"
 	if ContainsStrictToolResult([]byte(claudeLog), "toolu_exact_1") {
 		t.Errorf("ContainsStrictToolResult matched padded tool_use_id instead of requiring verbatim equality")

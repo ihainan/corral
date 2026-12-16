@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
 import { relTime, t } from '../i18n'
-import { formatReceiptText } from './approvalReceiptLogic'
+import { formatReceiptText, receiptMatchesStructuredRequest } from './approvalReceiptLogic'
 import { choiceText } from './askText'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { OwnBox } from './askCard'
@@ -71,6 +71,7 @@ export function outcomeTextFor(outcome: ConvoPermissionOutcome): string {
 export function StructuredPermissionCard({
   sessionId,
   pane,
+  agentSession,
   request,
   externalReceipt,
   onReceiptConfirmed,
@@ -79,6 +80,7 @@ export function StructuredPermissionCard({
 }: {
   sessionId: string
   pane?: string
+  agentSession?: string
   request: ConvoPermissionRequest
   externalReceipt?: PushApprovalReceipt | null
   onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
@@ -209,7 +211,15 @@ export function StructuredPermissionCard({
         ...(pane ? { pane } : {}),
         ...body,
       })
-      if (res.receipt) {
+      if (
+        res.receipt &&
+        receiptMatchesStructuredRequest(res.receipt, {
+          sessionId,
+          pane,
+          agentSession,
+          requestId: request.id,
+        })
+      ) {
         setReceipt(res.receipt)
         onReceiptConfirmed?.(res.receipt)
       }
@@ -240,7 +250,27 @@ export function StructuredPermissionCard({
     }
   }
 
-  const activeReceipt = externalReceipt ?? receipt
+  const matchingLocalReceipt =
+    receipt &&
+    receiptMatchesStructuredRequest(receipt, {
+      sessionId,
+      pane,
+      agentSession,
+      requestId: request.id,
+    })
+      ? receipt
+      : null
+  const matchingExternalReceipt =
+    externalReceipt &&
+    receiptMatchesStructuredRequest(externalReceipt, {
+      sessionId,
+      pane,
+      agentSession,
+      requestId: request.id,
+    })
+      ? externalReceipt
+      : null
+  const activeReceipt = matchingExternalReceipt ?? matchingLocalReceipt
   if (activeReceipt) {
     return (
       <div className="convo-ask-receipt" role="status">
@@ -599,6 +629,7 @@ export function StructuredPermissionCard({
 export function StructuredPermissionStack({
   sessionId,
   pane,
+  agentSession,
   requests,
   receipts,
   onReceiptConfirmed,
@@ -607,6 +638,7 @@ export function StructuredPermissionStack({
 }: {
   sessionId: string
   pane?: string
+  agentSession?: string
   requests: readonly ConvoPermissionRequest[]
   receipts?: readonly PushApprovalReceipt[]
   onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
@@ -614,7 +646,8 @@ export function StructuredPermissionStack({
   onDone?: (requestId: string, resolvedBy?: string) => void
 }) {
   if (requests.length === 0) return null
-  const receiptFor = (id: string) => receipts?.find((r) => r.instance_id && r.instance_id === id) ?? null
+  const receiptFor = (id: string) =>
+    receipts?.find((r) => receiptMatchesStructuredRequest(r, { sessionId, pane, agentSession, requestId: id })) ?? null
   if (requests.length === 1) {
     const req = requests[0]
     return (
@@ -622,6 +655,7 @@ export function StructuredPermissionStack({
         key={req.id}
         sessionId={sessionId}
         pane={pane}
+        agentSession={agentSession}
         request={req}
         externalReceipt={receiptFor(req.id)}
         onReceiptConfirmed={onReceiptConfirmed}
@@ -637,6 +671,7 @@ export function StructuredPermissionStack({
           key={req.id}
           sessionId={sessionId}
           pane={pane}
+          agentSession={agentSession}
           request={req}
           externalReceipt={receiptFor(req.id)}
           onReceiptConfirmed={onReceiptConfirmed}

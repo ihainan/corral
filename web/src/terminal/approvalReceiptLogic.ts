@@ -106,16 +106,35 @@ export function resolveAuthoritativeCommand(input: AuthoritativeCommandInput): A
 
 // Checks whether a server-confirmed receipt (backed by hard session-log result
 // or structured corrald RPC evidence) belongs strictly to the active prompt on
-// screen (requires matching non-empty instance_id; never matches by time window).
+// screen (requires verbatim non-empty instance_id match, and when agentSession
+// is supplied also requires a matching non-empty agent_session; never matches
+// by time window).
 export function receiptMatchesActivePrompt(
-  receipt: Pick<PushApprovalReceipt, 'instance_id'> | null | undefined,
+  receipt: Pick<PushApprovalReceipt, 'instance_id' | 'agent_session'> | null | undefined,
   screenInstanceId?: string,
+  agentSession?: string,
 ): boolean {
   if (!receipt) return false
-  const recInst = receipt.instance_id?.trim() ?? ''
-  const scrInst = screenInstanceId?.trim() ?? ''
-  if (!recInst || !scrInst) return false
-  return recInst === scrInst
+  const recInst = receipt.instance_id ?? ''
+  const scrInst = screenInstanceId ?? ''
+  if (!recInst || !scrInst || recInst !== scrInst) return false
+  if (agentSession !== undefined) {
+    const wantSess = agentSession.trim()
+    const gotSess = (receipt.agent_session ?? '').trim()
+    if (!wantSess || gotSess !== wantSess) return false
+  }
+  return true
+}
+
+// Strict boundary for structured RPC approval cards: requires exact session_id,
+// pane, non-empty agent_session, and verbatim instance_id === requestId.
+export function receiptMatchesStructuredRequest(
+  receipt: PushApprovalReceipt | null | undefined,
+  ctx: { sessionId: string; pane?: string; agentSession?: string; requestId: string },
+): boolean {
+  if (!receipt || !ctx.requestId) return false
+  if (!receiptMatchesConversation(receipt, ctx)) return false
+  return (receipt.instance_id ?? '') === ctx.requestId
 }
 
 export function formatReceiptWhen(
@@ -134,15 +153,20 @@ export function formatReceiptWhen(
 }
 
 export function formatReceiptText(
-  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'username' | 'created_at'>,
+  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'username' | 'created_at' | 'verdict'>,
   nowMs: number,
   tr: (k: I18nKey, p?: Record<string, string | number>) => string,
   translateChoice?: (label: string) => { text: string },
   rel?: (ms: number) => string,
 ): string {
+  const verdict = receipt.verdict?.trim().toLowerCase() ?? ''
   const raw = receipt.choice_label.trim()
   let label = raw
-  if (raw === 'Answered') {
+  if (verdict === 'allowed' || raw === 'Allowed') {
+    label = tr('reply.allowedChoice')
+  } else if (verdict === 'denied' || raw === 'Denied') {
+    label = tr('reply.deniedChoice')
+  } else if (verdict === 'answered' || raw === 'Answered') {
     label = tr('reply.answeredChoice')
   } else if (translateChoice) {
     label = translateChoice(raw).text

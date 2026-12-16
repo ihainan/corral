@@ -7779,10 +7779,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   useEffect(() => {
     setLiveReceipt(null)
   }, [waitSinceKey])
-  const handleReceiptConfirmed = useCallback((rec: PushApprovalReceipt) => {
-    setReceipts((prev) => mergeApprovalReceipts(prev, rec))
-    setLiveReceipt(rec)
-  }, [])
+  const handleReceiptConfirmed = useCallback(
+    (rec: PushApprovalReceipt) => {
+      if (!receiptMatchesConversation(rec, { sessionId: sid, pane: receiptPane, agentSession: receiptAgentSession })) return
+      setReceipts((prev) => mergeApprovalReceipts(prev, rec))
+      setLiveReceipt(rec)
+    },
+    [sid, receiptPane, receiptAgentSession],
+  )
   const recentReceiptsNode =
     receiptAgentSession && receipts.length > 0 ? (
       <div className="convo-ask-receipts" role="log" aria-label={t('reply.receiptsTitle')}>
@@ -7856,6 +7860,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           <StructuredPermissionStack
             sessionId={sid}
             pane={cur.pane}
+            agentSession={receiptAgentSession}
             requests={structuredPerms}
             receipts={receipts}
             onReceiptConfirmed={handleReceiptConfirmed}
@@ -7874,6 +7879,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               key={replyTo.key}
               target={replyTo}
               externalReceipt={liveReceipt}
+              agentSession={receiptAgentSession}
               resizedAt={0}
               active={kActive}
               held={() => false}

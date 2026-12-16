@@ -55,6 +55,9 @@ export interface PushApprovalReceipt {
   user_id?: number
   username: string
   created_at: number
+  evidence_source?: string
+  verdict?: string
+  actor_source?: string
 }
 
 export interface PushApprovalReceiptMsg {
@@ -205,6 +208,9 @@ export function parsePushMessage(raw: string): PushServerMsg | null {
           if (typeof rec.command === 'string' && rec.command) receipt.command = rec.command
           if (typeof rec.choice_key === 'string' && rec.choice_key) receipt.choice_key = rec.choice_key
           if (typeof rec.user_id === 'number' && Number.isFinite(rec.user_id)) receipt.user_id = rec.user_id
+          if (typeof rec.evidence_source === 'string' && rec.evidence_source) receipt.evidence_source = rec.evidence_source
+          if (typeof rec.verdict === 'string' && rec.verdict) receipt.verdict = rec.verdict
+          if (typeof rec.actor_source === 'string' && rec.actor_source) receipt.actor_source = rec.actor_source
           return { t: 'approval_receipt', receipt }
         }
         return null

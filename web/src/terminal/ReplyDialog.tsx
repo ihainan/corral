@@ -1047,6 +1047,7 @@ function useFreshAsk(id: string): boolean {
 export function InlineReply({
   target,
   externalReceipt,
+  agentSession,
   onLoaded,
   resizedAt,
   active = true,
@@ -1063,6 +1064,7 @@ export function InlineReply({
 }: {
   target: ReplyTarget
   externalReceipt?: PushApprovalReceipt | null
+  agentSession?: string
   onLoaded?: () => void
   resizedAt?: number
   active?: boolean
@@ -1113,7 +1115,7 @@ export function InlineReply({
   // structured RPC evidence) when its non-empty instance_id strictly matches
   // the currently active prompt; never infer confirmation from screen text.
   const activeReceipt =
-    externalReceipt && receiptMatchesActivePrompt(externalReceipt, screen?.instance_id)
+    externalReceipt && receiptMatchesActivePrompt(externalReceipt, screen?.instance_id, agentSession)
       ? externalReceipt
       : null
   useEffect(() => answeredRef.current?.(sent !== null || activeReceipt !== null), [sent, activeReceipt])
