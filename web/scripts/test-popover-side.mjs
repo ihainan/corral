@@ -498,14 +498,14 @@ function createMockServer() {
           models: {
             claude: {
               models: [
-                { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', current: true },
-                { id: 'claude-opus-4-1', label: 'Claude Opus 4.1 (Extended Context)' },
+                { value: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', current: true },
+                { value: 'claude-opus-4-1', label: 'Claude Opus 4.1 (Extended Context)' },
               ],
               source: 'cli',
               can_refresh: false,
             },
             codex: {
-              models: [{ id: 'gpt-5.4', label: 'GPT-5.4', current: true }],
+              models: [{ value: 'gpt-5.4', label: 'GPT-5.4', current: true }],
               source: 'cli',
               can_refresh: false,
             },
@@ -527,8 +527,8 @@ function createMockServer() {
       if (rest === 'agent-models') {
         return sendJson(res, {
           models: [
-            { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', current: true },
-            { id: 'claude-opus-4-1', label: 'Claude Opus 4.1 (Extended Context)' },
+            { value: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5', current: true },
+            { value: 'claude-opus-4-1', label: 'Claude Opus 4.1 (Extended Context)' },
           ],
           source: 'cli',
           can_refresh: false,

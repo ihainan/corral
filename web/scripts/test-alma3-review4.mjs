@@ -141,7 +141,7 @@ await check('Finding #10: sign-out clears pending new-agent ask so dialog does n
 
   try {
     // Queue a pending ask before signing out.
-    handoff.askNewAgent({ hostId: 1, hostName: '101', dir: '/srv/app' })
+    handoff.askNewAgent({ hostId: 1, hostName: 'host-a', dir: '/srv/app' })
     // Sign out via real app.tsx signOut().
     await signOut((m) => { meVal = m }, () => {})
     assert.equal(meVal, null, 'signOut must clear signed-in user')

@@ -192,7 +192,7 @@ const patchedNewAgent = newAgentTsx
     'const api = (...a) => globalThis.__namApi(...a), ApiError = globalThis.__namApiError, authGen = () => 0, errorText = (e) => String(e);\n',
   )
   .replace(/^import \{ createMuxSession \} from '\.\.\/connect'\r?\n/m, 'const createMuxSession = async () => ({});\n')
-  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const effortName = (e) => e ? e[0].toUpperCase() + e.slice(1) : "", formatShortDate = (ms) => String(ms), t = (k) => k;\n')
+  .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const effortName = (e) => e ? e[0].toUpperCase() + e.slice(1) : "", formatShortDate = (ms) => String(ms), t = (k, p) => p ? `${k}(${Object.values(p).join(",")})` : k;\n')
   .replace(
     /^import \{[^}]+\} from '\.\.\/components\/ui'\r?\n/m,
     'const Confirm = () => null, copyText = async () => true, Dialog = ({ children }) => React.createElement("div", { role: "dialog" }, children), Menu = ({ button, items }) => React.createElement("div", { "data-menu": true, "data-items": items }, button(false, () => {})), useToast = () => () => {};\n',
@@ -200,7 +200,9 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{ HerdrInstallDialog \} from '\.\.\/components\/HerdrInstallDialog'\r?\n/m, 'const HerdrInstallDialog = () => null;\n')
   .replace(/^import \{ ListboxSelect[^}]*\} from '\.\.\/components\/ListboxSelect'\r?\n/m, 'const ListboxSelect = (p) => React.createElement("div", { "data-listbox": true, ...p }, p.triggerContent ?? null);\n')
   .replace(/^import \{[^}]+\} from '\.\.\/storage'\r?\n/m, 'const local = { get: () => null, set: () => {} };\n')
+  .replace(/^import \{ isDark \} from '\.\.\/prefs'\r?\n/m, 'const isDark = () => false;\n')
   .replace(/^import \{ AgentGlyph, ModelGlyph \} from '\.\/agentIcons'\r?\n/m, 'const AgentGlyph = () => null, ModelGlyph = ({ model, desc }) => React.createElement("span", { "data-model-glyph": model || desc || "fallback" });\n')
+  .replace(/^import \{ SafeMarkdown \} from '\.\/markdown'\r?\n/m, 'const SafeMarkdown = () => null;\n')
   .replace(/^import \{ paneName \} from '\.\/agents'\r?\n/m, 'const paneName = () => "";\n')
   .replace(/^import \{[^}]*SessionOptionRow[^}]*\} from '\.\/muxIcons'\r?\n/m, 'const MuxBadge = () => null, SessionOptionRow = ({ session, hostOnly }) => React.createElement("span", null, [session.host_name, !hostOnly && (session.display_name || session.mux_session), session.persistence].filter(Boolean).join(" · "));\n')
   .replace(/^import \{ sessionOptionLabel \} from '\.\/sessionName'\r?\n/m, 'const sessionOptionLabel = (s) => [s.host_name, s.display_name || s.mux_session, s.persistence].filter(Boolean).join(" · ");\n')
@@ -211,8 +213,8 @@ const patchedNewAgent = newAgentTsx
   .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
   .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
   .replace(
-    /^import \{[\s\S]*?\} from '\.\/newAgentPolicy'\r?\n/m,
-    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveEffortState, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__namPolicy;\n',
+    /^import \{[^}]*\} from '\.\/newAgentPolicy'\r?\n/m,
+    'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatClaudeModelDisplay, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isInteractiveEnterTarget, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveClaudeAliasModel, resolveEffortState, resolveHistorySearchRow, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__namPolicy;\n',
   )
   .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
   .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
@@ -893,6 +895,94 @@ for (const [hostId, kind, refreshError, wantKey] of [
   dlg.render()
   assert.equal(dlg.modelListbox().props.value, '', 'switching agent must reset model')
   assert.equal(dlg.effortListbox().props.value, '', 'switching agent must reset effort')
+  dlg.unmount()
+}
+
+// Case J: Claude alias remapping, env origin labels/tooltips, and picked-model effort defaults.
+{
+  const dlg = mountDialog(makeProps(212), async (_m, path) => {
+    if (path === '/api/hosts') return []
+    if (path.includes('/agent-launch-info')) {
+      return {
+        models: {
+          claude: {
+            model: 'gpt-6.3-astra',
+            effort: 'high',
+            source: 'env',
+            model_env: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+            effort_source: 'config',
+            top_effort: 'high',
+            alias_models: {
+              fable: 'gpt-6.3-astra',
+              opus: 'claude-sonnet-5-5',
+            },
+            model_efforts: {
+              'claude-opus-5-5': 'low',
+            },
+          },
+        },
+        preflight: { dir_ok: true, backend: 'herdr', backend_ok: true, agents: { claude: 'installed' } },
+      }
+    }
+    if (path.includes('kind=claude')) {
+      return {
+        models: [
+          { value: 'fable', label: 'Fable', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
+          { value: 'opus', label: 'Opus 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
+          { value: 'sonnet', label: 'Sonnet 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }] },
+          { value: 'haiku', label: 'Haiku 5.5' },
+        ],
+        source: 'detected',
+        can_refresh: false,
+      }
+    }
+    return { models: [], source: 'detected', can_refresh: false }
+  })
+  // Trigger debounced agent-launch-info fetch (180ms debounce).
+  await new Promise((r) => setTimeout(r, 260))
+  await flush()
+  dlg.render()
+
+  const modelBox = dlg.modelListbox()
+  const effBox = dlg.effortListbox()
+  // Default row shows actual model (gpt-6.3-astra) + env origin + tooltip with ANTHROPIC_DEFAULT_FABLE_MODEL.
+  const defOpt = modelBox.props.options[0]
+  assert.ok(defOpt.text.includes('gpt-6.3-astra'), `default option must show actual model, got ${defOpt.text}`)
+  assert.ok(defOpt.text.includes('newAgent.fromEnvVar'), `default option must show env origin, got ${defOpt.text}`)
+  assert.ok(defOpt.title.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'), `default option tooltip must include env var name, got ${defOpt.title}`)
+  assert.ok(modelBox.props.title.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'), `model trigger title must include env var name, got ${modelBox.props.title}`)
+
+  // Fable option shows mapped actual model + actual model glyph; unmapped Sonnet has no runs note.
+  const fableOpt = modelBox.props.options.find((o) => o.value === 'fable')
+  assert.ok(fableOpt.text.includes('newAgent.modelRunsActual'), `mapped fable option must include runs note, got ${fableOpt.text}`)
+  assert.ok(fableOpt.title.includes('gpt-6.3-astra') && fableOpt.title.includes('ANTHROPIC_DEFAULT_FABLE_MODEL'))
+  const fableGlyph = findEl(fableOpt.render, (n) => n.props?.['data-model-glyph'] !== undefined)
+  assert.equal(fableGlyph?.props?.['data-model-glyph'], 'gpt-6.3-astra', 'mapped fable option must use actual model icon')
+
+  const sonnetOpt = modelBox.props.options.find((o) => o.value === 'sonnet')
+  assert.equal(sonnetOpt.text, 'Sonnet 5.5', 'unmapped sonnet option must remain unchanged')
+
+  // Selecting mapped Fable updates trigger to show actual model icon + runs note, and effort defaults to top-level high.
+  modelBox.props.onChange('fable')
+  dlg.render()
+  const modelBoxAfterFable = dlg.modelListbox()
+  const triggerGlyph = findEl(modelBoxAfterFable.props.triggerContent, (n) => n.props?.['data-model-glyph'] !== undefined)
+  assert.equal(triggerGlyph?.props?.['data-model-glyph'], 'gpt-6.3-astra', 'collapsed trigger must use actual model icon')
+  assert.ok(textOf(modelBoxAfterFable.props.triggerContent).includes('newAgent.modelRunsActual'), 'collapsed trigger must show mapped actual model')
+  const effAfterFable = dlg.effortListbox()
+  assert.ok(effAfterFable.props.options[0].text.includes('High') && effAfterFable.props.options[0].text.includes('newAgent.fromHostConfig'))
+
+  // Selecting Opus (mapped to claude-sonnet-5-5 -> Rule 4 medium, model default!)
+  modelBoxAfterFable.props.onChange('opus')
+  dlg.render()
+  const effAfterOpus = dlg.effortListbox()
+  assert.ok(effAfterOpus.props.options[0].text.includes('Medium') && effAfterOpus.props.options[0].text.includes('newAgent.effortModelDefault'))
+
+  // Selecting unmapped Sonnet (claude-sonnet-5-5 -> Rule 4 medium, model default!)
+  dlg.modelListbox().props.onChange('sonnet')
+  dlg.render()
+  const effAfterSonnet = dlg.effortListbox()
+  assert.ok(effAfterSonnet.props.options[0].text.includes('Medium') && effAfterSonnet.props.options[0].text.includes('newAgent.effortModelDefault'))
   dlg.unmount()
 }
 

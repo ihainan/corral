@@ -46,7 +46,7 @@ assert.deepEqual(parsePaletteQuery('corral'), { mode: 'all', prefix: '', query: 
 assert.deepEqual(parsePaletteQuery('>'), { mode: 'commands', prefix: '>', query: '' })
 assert.deepEqual(parsePaletteQuery('  > theme dark'), { mode: 'commands', prefix: '>', query: 'theme dark' })
 assert.deepEqual(parsePaletteQuery('＞ 主题'), { mode: 'commands', prefix: '>', query: '主题' })
-assert.deepEqual(parsePaletteQuery('@101'), { mode: 'hosts', prefix: '@', query: '101' })
+assert.deepEqual(parsePaletteQuery('@host-a'), { mode: 'hosts', prefix: '@', query: 'host-a' })
 assert.deepEqual(parsePaletteQuery('＠prod'), { mode: 'hosts', prefix: '@', query: 'prod' })
 assert.deepEqual(parsePaletteQuery('#blog'), { mode: 'agents', prefix: '#', query: 'blog' })
 assert.deepEqual(parsePaletteQuery('＃ 会话'), { mode: 'agents', prefix: '#', query: '会话' })

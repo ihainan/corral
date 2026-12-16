@@ -112,12 +112,12 @@ function findAll(node, pred, out = []) {
 
   // Named display_name MUST retain herdr / tmux type
   assert.equal(
-    sessionName.sessionOptionLabel({ host_name: '101', persistence: 'herdr', mux_session: 'default', display_name: 'ZGCAI Services' }),
-    '101 · ZGCAI Services · herdr',
+    sessionName.sessionOptionLabel({ host_name: 'host-a', persistence: 'herdr', mux_session: 'default', display_name: 'Demo Services' }),
+    'host-a · Demo Services · herdr',
   )
   assert.equal(
-    sessionName.sessionOptionLabel({ host_name: '101', persistence: 'tmux', mux_session: 'work', display_name: 'GPU Training' }),
-    '101 · GPU Training · tmux',
+    sessionName.sessionOptionLabel({ host_name: 'host-a', persistence: 'tmux', mux_session: 'work', display_name: 'GPU Training' }),
+    'host-a · GPU Training · tmux',
   )
   // Default, numbered, and named raw herdr sessions
   assert.equal(
@@ -125,29 +125,29 @@ function findAll(node, pred, out = []) {
     'Home Services · Default session · herdr',
   )
   assert.equal(
-    sessionName.sessionOptionLabel({ host_name: '101', persistence: 'herdr', mux_session: '3' }),
-    '101 · Session 3 · herdr',
+    sessionName.sessionOptionLabel({ host_name: 'host-a', persistence: 'herdr', mux_session: '3' }),
+    'host-a · Session 3 · herdr',
   )
   assert.equal(
-    sessionName.sessionOptionLabel({ host_name: '101', persistence: 'herdr', mux_session: 'corral-ihainan-3' }),
-    '101 · corral-ihainan-3 · herdr',
+    sessionName.sessionOptionLabel({ host_name: 'host-a', persistence: 'herdr', mux_session: 'corral-dev-3' }),
+    'host-a · corral-dev-3 · herdr',
   )
   // sessionWhich unifies all four session naming cases across Hosts / Tabs / dialogs
-  const sDefaultHerdr = { id: 'h-def', host_id: 1, host_name: '101', persistence: 'herdr', mux_session: 'default', created_at: 1 }
-  const sNumHerdr = { id: 'h-num', host_id: 1, host_name: '101', persistence: 'herdr', mux_session: '3', created_at: 2 }
-  const sRawHerdr = { id: 'h-raw', host_id: 1, host_name: '101', persistence: 'herdr', mux_session: 'corral-ihainan-3', created_at: 3 }
-  const sNamedHerdr = { id: 'h-named', host_id: 1, host_name: '101', persistence: 'herdr', mux_session: 'default', display_name: 'ZGCAI Services', created_at: 4 }
-  const sTmuxDefault = { id: 't-def', host_id: 1, host_name: '101', persistence: 'tmux', mux_session: 'default', created_at: 5 }
-  const sTmuxZero = { id: 't-0', host_id: 1, host_name: '101', persistence: 'tmux', mux_session: '0', created_at: 6 }
+  const sDefaultHerdr = { id: 'h-def', host_id: 1, host_name: 'host-a', persistence: 'herdr', mux_session: 'default', created_at: 1 }
+  const sNumHerdr = { id: 'h-num', host_id: 1, host_name: 'host-a', persistence: 'herdr', mux_session: '3', created_at: 2 }
+  const sRawHerdr = { id: 'h-raw', host_id: 1, host_name: 'host-a', persistence: 'herdr', mux_session: 'corral-dev-3', created_at: 3 }
+  const sNamedHerdr = { id: 'h-named', host_id: 1, host_name: 'host-a', persistence: 'herdr', mux_session: 'default', display_name: 'Demo Services', created_at: 4 }
+  const sTmuxDefault = { id: 't-def', host_id: 1, host_name: 'host-a', persistence: 'tmux', mux_session: 'default', created_at: 5 }
+  const sTmuxZero = { id: 't-0', host_id: 1, host_name: 'host-a', persistence: 'tmux', mux_session: '0', created_at: 6 }
   const allMix = [sDefaultHerdr, sNumHerdr, sRawHerdr, sNamedHerdr, sTmuxDefault, sTmuxZero]
   assert.equal(sessionName.sessionWhich(sDefaultHerdr, allMix), 'Default session')
   assert.equal(sessionName.sessionWhich(sNumHerdr, allMix), 'Session 3')
-  assert.equal(sessionName.sessionWhich(sRawHerdr, allMix), 'corral-ihainan-3')
-  assert.equal(sessionName.sessionWhich(sNamedHerdr, allMix), 'ZGCAI Services')
+  assert.equal(sessionName.sessionWhich(sRawHerdr, allMix), 'corral-dev-3')
+  assert.equal(sessionName.sessionWhich(sNamedHerdr, allMix), 'Demo Services')
   assert.equal(sessionName.sessionWhich(sTmuxDefault, allMix), 'default')
   assert.equal(sessionName.sessionWhich(sTmuxZero, allMix), '0')
   assert.equal(sessionName.legacySessionWhich(sDefaultHerdr, allMix), 'herdr')
-  assert.equal(sessionName.legacySessionWhich(sRawHerdr, allMix), 'herdr corral-ihainan-3')
+  assert.equal(sessionName.legacySessionWhich(sRawHerdr, allMix), 'herdr corral-dev-3')
   // tmux ALWAYS preserves its real remote name ("work", "default", "0")
   assert.equal(
     sessionName.sessionOptionLabel({ host_name: 'gpu-node', persistence: 'tmux', mux_session: 'work' }),
@@ -172,12 +172,12 @@ function findAll(node, pred, out = []) {
   )
   // OpenPicker running choice name & label
   assert.equal(
-    sessionName.runningChoiceName({ kind: 'herdr', name: 'default', display_name: 'ZGCAI Services' }),
-    'ZGCAI Services',
+    sessionName.runningChoiceName({ kind: 'herdr', name: 'default', display_name: 'Demo Services' }),
+    'Demo Services',
   )
   assert.equal(
-    sessionName.runningChoiceLabel({ kind: 'herdr', name: 'default', display_name: 'ZGCAI Services' }),
-    'ZGCAI Services · herdr',
+    sessionName.runningChoiceLabel({ kind: 'herdr', name: 'default', display_name: 'Demo Services' }),
+    'Demo Services · herdr',
   )
   assert.equal(
     sessionName.runningChoiceLabel({ kind: 'tmux', name: 'work' }),
@@ -195,8 +195,8 @@ function findAll(node, pred, out = []) {
     'Home Services · 默认会话 · herdr',
   )
   assert.equal(
-    sessionName.sessionOptionLabel({ host_name: '101', persistence: 'herdr', mux_session: '3' }),
-    '101 · 会话 3 · herdr',
+    sessionName.sessionOptionLabel({ host_name: 'host-a', persistence: 'herdr', mux_session: '3' }),
+    'host-a · 会话 3 · herdr',
   )
   assert.equal(
     sessionName.runningChoiceName({ kind: 'herdr', name: 'default' }),
@@ -220,11 +220,11 @@ function findAll(node, pred, out = []) {
   )
   assert.equal(
     sessionName.sessionWhich(sRawHerdr, allMix),
-    'corral-ihainan-3',
+    'corral-dev-3',
   )
   assert.equal(
     sessionName.sessionWhich(sNamedHerdr, allMix),
-    'ZGCAI Services',
+    'Demo Services',
   )
   assert.equal(
     sessionName.sessionWhich(sTmuxDefault, allMix),
@@ -245,13 +245,13 @@ function findAll(node, pred, out = []) {
     'tmux runningChoiceLabel must not translate "default" as herdr default in zh-CN',
   )
   assert.equal(
-    sessionName.sessionOptionLabel({ host_name: '101', persistence: 'tmux', mux_session: 'default' }),
-    '101 · default · tmux',
+    sessionName.sessionOptionLabel({ host_name: 'host-a', persistence: 'tmux', mux_session: 'default' }),
+    'host-a · default · tmux',
     'tmux sessionOptionLabel must keep "default" verbatim in zh-CN',
   )
   assert.equal(
-    sessionName.sessionOptionLabel({ host_name: '101', persistence: 'tmux', mux_session: '0' }),
-    '101 · 0 · tmux',
+    sessionName.sessionOptionLabel({ host_name: 'host-a', persistence: 'tmux', mux_session: '0' }),
+    'host-a · 0 · tmux',
     'tmux numeric session name "0" must stay verbatim in zh-CN',
   )
 }
@@ -289,9 +289,9 @@ function findAll(node, pred, out = []) {
   assert.ok(!axText.includes('workstationalpha'), 'host and session name must never concatenate in AX tree')
 
   const rowNamed = muxIcons.SessionOptionRow({
-    session: { host_name: '101', persistence: 'herdr', mux_session: 'default', display_name: 'ZGCAI Services' },
+    session: { host_name: 'host-a', persistence: 'herdr', mux_session: 'default', display_name: 'Demo Services' },
   })
-  assert.equal(accessibleTextOf(rowNamed), '101, ZGCAI Services, herdr')
+  assert.equal(accessibleTextOf(rowNamed), 'host-a, Demo Services, herdr')
 
   const rowHostOnly = muxIcons.SessionOptionRow({
     session: { host_name: 'gpu-node', persistence: 'tmux', mux_session: 'work' },
@@ -305,9 +305,9 @@ function findAll(node, pred, out = []) {
 {
   const opts = [
     { value: 's-home', text: 'Home Services · default session · herdr' },
-    { value: 's-zgcai', text: '101 · ZGCAI Services · herdr' },
-    { value: 's-off', text: '101 · disabled session · tmux', disabled: true },
-    { value: 's-corral', text: '101 · corral-ihainan-3 · herdr' },
+    { value: 's-demo', text: 'host-a · Demo Services · herdr' },
+    { value: 's-off', text: 'host-a · disabled session · tmux', disabled: true },
+    { value: 's-corral', text: 'host-a · corral-dev-3 · herdr' },
     { value: 's-gpu', text: 'gpu-node · work · tmux' },
   ]
   assert.equal(listboxLogic.findFirstEnabledIndex(opts), 0)
@@ -567,8 +567,11 @@ function findAll(node, pred, out = []) {
   assert.match(listboxSrc, /e\.key === 'Home'[\s\S]*?e\.key === 'End'/, 'ListboxSelect handles Home/End when closed (Finding 8)')
 
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
-  assert.match(convoSrc, /hasMixedMux/, 'Conversation sidebar checks mixed mux types before showing herdr badges')
-  assert.match(convoSrc, /MuxBadge/, 'Conversation sidebar uses MuxBadge with icon + text')
+  // (The kind took the room of the names, on every row as soon as one tmux agent was listed.)
+  const rowText = convoSrc.slice(convoSrc.indexOf('<span className="convo-list-title mux-name">{r.title}</span>'))
+  assert.ok(rowText.length > 1 && !rowText.slice(0, rowText.indexOf("{g.kind === 'session' && g.mux")).includes('MuxBadge'), 'Agent rows leave the room to the name: no mux badge')
+  assert.match(convoSrc, /\{tipRow\.mux && <MuxBadge/, 'The row\'s hover card still says herdr or tmux')
+  assert.match(convoSrc, /MuxBadge/, 'Conversation sidebar uses MuxBadge with icon + text on session groups')
   assert.match(convoSrc, /<MuxBadge kind=\{g\.mux\} size=\{12\} className="convo-list-gmux" \/>/, 'Conversation session group header uses single trailing MuxBadge')
   assert.ok(!convoSrc.includes('<MuxIcon'), 'Conversation must not duplicate a leading MuxIcon alongside trailing badges')
   assert.match(convoSrc, /migrateLegacyGroupIds/, 'Conversation migrates legacy persisted session-group fold IDs (Round 3 Item 3)')
@@ -592,7 +595,8 @@ function findAll(node, pred, out = []) {
   assert.match(terminalSrc, /<MuxBadge kind=\{mux\} size=\{12\} \/>/, 'Terminal switcher uses single trailing MuxBadge')
 
   const broadcastSrc = readSrc('../src/terminal/BroadcastDialog.tsx')
-  assert.match(broadcastSrc, /MuxBadge/, 'BroadcastDialog shows MuxBadge for tmux/mixed targets')
+  assert.ok(!broadcastSrc.includes('MuxBadge'), 'BroadcastDialog rows leave the room to the name')
+  assert.match(broadcastSrc, /item\.mux \?\? ''\)\.toLowerCase\(\)\.includes\(q\)/, 'BroadcastDialog still finds targets by herdr or tmux')
 
   // Hosts running rows: single trailing MuxBadge for both herdr & tmux, never inline leading herdr icon
   const hostsSrc = readSrc('../src/pages/Hosts.tsx')

@@ -196,8 +196,8 @@ func TestNotifySettingsTakeEffectImmediately(t *testing.T) {
 	h.srv.herdrSocks.setLineage(sessID, lt)
 	chimes := newChimeCounts()
 	h.srv.herdrSocks.setChimes(sessID, chimes)
-	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr"}
-	host := &store.Host{ID: 1, Name: "101"}
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "host-a", Persistence: "herdr"}
+	host := &store.Host{ID: 1, Name: "host-a"}
 	t.Cleanup(func() {
 		h.srv.endSessionAlerts(sess)
 		h.srv.notifyWg.Wait()
@@ -387,7 +387,7 @@ func TestTerminalAlertFormatBelAndHerdrDedup(t *testing.T) {
 		ID:          "1122334455667788",
 		OwnerID:     uid,
 		HostID:      1,
-		HostName:    "101",
+		HostName:    "host-a",
 		Persistence: "tmux",
 		TmuxSession: "deploy",
 	}
@@ -410,7 +410,7 @@ func TestTerminalAlertFormatBelAndHerdrDedup(t *testing.T) {
 	if n0.TitleZh != "终端提醒：deploy" || n0.Title != "Terminal alert: deploy" {
 		t.Fatalf("terminal alert titles = (%q, %q), want (终端提醒：deploy, Terminal alert: deploy)", n0.TitleZh, n0.Title)
 	}
-	if n0.Body != "Build finished\n101" || n0.BodyZh != "Build finished\n101" {
+	if n0.Body != "Build finished\nhost-a" || n0.BodyZh != "Build finished\nhost-a" {
 		t.Fatalf("terminal alert body = (%q, %q)", n0.Body, n0.BodyZh)
 	}
 
@@ -444,7 +444,7 @@ func TestTerminalAlertFormatBelAndHerdrDedup(t *testing.T) {
 		ID:          "aabbccddeeff0011",
 		OwnerID:     uid,
 		HostID:      1,
-		HostName:    "101",
+		HostName:    "host-a",
 		Persistence: "herdr",
 		DisplayName: "工作区",
 	}
@@ -505,8 +505,8 @@ func TestReplacementDoneUpdatesHerdrBellDedup(t *testing.T) {
 	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{pane}}
 	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr.sock"}
 	h.srv.herdrSocks.setServer(sessID, "srv1", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
-	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr", DisplayName: "工作区"}
-	host := &store.Host{ID: 1, Name: "101"}
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "host-a", Persistence: "herdr", DisplayName: "工作区"}
+	host := &store.Host{ID: 1, Name: "host-a"}
 
 	// Initial blocked wait alert.
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: pane, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})
@@ -618,8 +618,8 @@ func TestHeldWaitRemovedByReplaceAndFilteredBySettings(t *testing.T) {
 	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "w1", Label: "Proj"}}, Panes: []herdr.Pane{p1, p2, p3}}
 	h.srv.herdrSocks.path = map[string]string{sessID: "/tmp/herdr.sock"}
 	h.srv.herdrSocks.setServer(sessID, "srv1", uid, func() (*herdr.Snapshot, time.Time) { return snap, time.Now() }, nil)
-	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr"}
-	host := &store.Host{ID: 1, Name: "101"}
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "host-a", Persistence: "herdr"}
+	host := &store.Host{ID: 1, Name: "host-a"}
 
 	// Part A: p1 fills rateMax=1; p2 is held in summary; p2 recovers before window
 	// ends -> replaceAlert removes p2 from held -> NO summary delivered!
@@ -762,8 +762,8 @@ func TestHeldWaitUpgradedToFailedEndToEnd(t *testing.T) {
 		failedFresh: true,
 	}
 	h.srv.herdrSocks.setBg(sessID, bg)
-	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "101", Persistence: "herdr"}
-	host := &store.Host{ID: 1, Name: "101"}
+	sess := &term.Session{ID: sessID, OwnerID: uid, HostID: 1, HostName: "host-a", Persistence: "herdr"}
+	host := &store.Host{ID: 1, Name: "host-a"}
 
 	// p1 fills rateMax=1.
 	h.srv.onHerdrTransition(sess, host, herdr.Transition{Pane: p1, Workspace: "Proj", From: herdr.StatusWorking, To: herdr.StatusBlocked})

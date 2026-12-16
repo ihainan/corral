@@ -20,9 +20,10 @@ const (
 var previewHitLocRE = regexp.MustCompile(`^(?:off:[0-9]{1,14}|node:[0-9]{1,12}|msg:[A-Za-z0-9_.:-]{1,96})$`)
 
 type agentPreviewMessage struct {
-	Role  string `json:"role"`
-	Text  string `json:"text"`
-	IsHit bool   `json:"is_hit,omitempty"`
+	Role      string `json:"role"`
+	Text      string `json:"text"`
+	IsHit     bool   `json:"is_hit,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type agentPreviewResponse struct {
@@ -160,7 +161,9 @@ func parseAgentPreviewResult(out []byte) (agentPreviewResponse, string, error) {
 	}
 	r.Worktree = clipText(strings.TrimSpace(r.Worktree), 120)
 	if r.First != nil {
-		r.First.Text = clipPreviewText(r.First.Text, 800)
+		tx, cut := clipPreviewText(r.First.Text, 800, r.First.Truncated)
+		r.First.Text = tx
+		r.First.Truncated = r.First.Truncated || cut
 		if r.First.Text == "" {
 			r.First = nil
 		}
@@ -174,11 +177,16 @@ func parseAgentPreviewResult(out []byte) (agentPreviewResponse, string, error) {
 			if m.Role != "user" && m.Role != "assistant" {
 				continue
 			}
-			tx := clipPreviewText(m.Text, 800)
+			tx, cut := clipPreviewText(m.Text, 800, m.Truncated)
 			if tx == "" {
 				continue
 			}
-			out = append(out, agentPreviewMessage{Role: m.Role, Text: tx, IsHit: m.IsHit})
+			out = append(out, agentPreviewMessage{
+				Role:      m.Role,
+				Text:      tx,
+				IsHit:     m.IsHit,
+				Truncated: m.Truncated || cut,
+			})
 		}
 		return out
 	}
@@ -187,16 +195,19 @@ func parseAgentPreviewResult(out []byte) (agentPreviewResponse, string, error) {
 	return r, "", nil
 }
 
-func clipPreviewText(s string, maxRunes int) string {
+func clipPreviewText(s string, maxRunes int, alreadyTruncated bool) (string, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return ""
+		return "", false
 	}
 	rs := []rune(s)
-	if len(rs) > maxRunes {
-		return string(rs[:maxRunes]) + "…"
+	if alreadyTruncated && len(rs) == maxRunes+1 && rs[maxRunes] == '…' {
+		return s, true
 	}
-	return s
+	if len(rs) > maxRunes {
+		return string(rs[:maxRunes]) + "…", true
+	}
+	return s, alreadyTruncated
 }
 
 func agentSessionsPreviewCommand(params agentSessionsPreviewParams) string {
@@ -222,24 +233,53 @@ HEAD_LIMIT = 512 << 10    # 512 KiB
 TAIL_LIMIT = 1024 << 10   # 1 MiB
 HIT_WINDOW = 128 << 10    # 128 KiB before + 128 KiB after = 256 KiB
 
+def clip_multiline_flag(s, n=800):
+    if not isinstance(s, str):
+        return '', False
+    s = s.replace('\r\n', '\n').replace('\r', '\n')
+    s = CTRL_RE.sub(' ', s)
+    s = s.strip()
+    if len(s) > n:
+        return s[:n] + '…', True
+    return s, False
+
+def mk_msg(role, text, truncated=False, is_hit=None):
+    d = {'role': role, 'text': text}
+    if is_hit is not None:
+        d['is_hit'] = bool(is_hit)
+    if truncated:
+        d['truncated'] = True
+    return d
+
+def clip_preview_msg(role, text, is_hit=None, n=800):
+    t, cut = clip_multiline_flag(text, n)
+    if not t:
+        return None
+    return mk_msg(role, t, cut, is_hit)
+
 def merge_consecutive(msgs):
     out = []
     for role, text in msgs:
-        t = clean_multiline(text, 800)
+        t, t_cut = clip_multiline_flag(text, 800)
         if not t:
             continue
         if out and out[-1][0] == role:
-            combined = out[-1][1] + '\n\n' + t
-            out[-1] = (role, clean_multiline(combined, 800))
+            prev_t, prev_cut = out[-1][1], out[-1][2]
+            if prev_cut:
+                out[-1] = (role, prev_t, True)
+            else:
+                combined = prev_t + '\n\n' + t
+                c_txt, c_cut = clip_multiline_flag(combined, 800)
+                out[-1] = (role, c_txt, t_cut or c_cut)
         else:
-            out.append((role, t))
+            out.append((role, t, t_cut))
     return out
 
 def take_last_turns(msgs, n_turns=3):
     if not msgs:
         return [], 0
     # Find indices where a user turn starts
-    user_idxs = [i for i, (r, _) in enumerate(msgs) if r == 'user']
+    user_idxs = [i for i, m in enumerate(msgs) if m[0] == 'user']
     if not user_idxs:
         return msgs[-4:], 0
     if len(user_idxs) <= n_turns:
@@ -356,22 +396,25 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
                     h_idx = best_i
             if h_idx >= 0:
                 for j in range(max(0, h_idx - 1), min(len(parsed), h_idx + 2)):
-                    hit_ctx.append({'role': parsed[j][1], 'text': clean_multiline(parsed[j][2], 800), 'is_hit': (j == h_idx)})
+                    hm = clip_preview_msg(parsed[j][1], parsed[j][2], (j == h_idx))
+                    if hm:
+                        hit_ctx.append(hm)
 
         merged = merge_consecutive([(r, tx) for _, r, tx in parsed])
-        user_idxs = [i for i, (r, _) in enumerate(merged) if r == 'user']
+        user_idxs = [i for i, m in enumerate(merged) if m[0] == 'user']
         turns = len(user_idxs)
         if user_idxs:
-            first_msg = {'role': 'user', 'text': merged[user_idxs[0]][1]}
+            fm = merged[user_idxs[0]]
+            first_msg = mk_msg('user', fm[1], fm[2])
         t_slice, t_turns = take_last_turns(merged, 3)
         if turns <= 3:
             # Show from beginning without duplicating first
-            tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
+            tail_msgs = [mk_msg(r, tx, cut) for r, tx, cut in t_slice]
             first_msg = None
             has_gap = False
             omitted = 0
         else:
-            tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
+            tail_msgs = [mk_msg(r, tx, cut) for r, tx, cut in t_slice]
             omitted = max(0, turns - t_turns - (1 if first_msg else 0))
             has_gap = omitted > 0
     else:
@@ -412,13 +455,13 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
                 title = ct or at or st_t
 
         head_merged = merge_consecutive([(r, tx) for _, r, tx in head_parsed])
-        for r, tx in head_merged:
+        for r, tx, cut in head_merged:
             if r == 'user':
-                first_msg = {'role': 'user', 'text': tx}
+                first_msg = mk_msg('user', tx, cut)
                 break
         tail_merged = merge_consecutive([(r, tx) for _, r, tx in tail_parsed])
         t_slice, _ = take_last_turns(tail_merged, 3)
-        tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
+        tail_msgs = [mk_msg(r, tx, cut) for r, tx, cut in t_slice]
         has_gap = bool(first_msg and tail_msgs)
         tail_only_tools = bool(not tail_msgs and b'{' in tail_raw)
 
@@ -439,7 +482,9 @@ def preview_jsonl(fpath, ext_fn, title, cwd, modified):
                     h_idx = best_i
             if h_idx >= 0:
                 for j in range(max(0, h_idx - 1), min(len(hit_parsed), h_idx + 2)):
-                    hit_ctx.append({'role': hit_parsed[j][1], 'text': clean_multiline(hit_parsed[j][2], 800), 'is_hit': (j == h_idx)})
+                    hm = clip_preview_msg(hit_parsed[j][1], hit_parsed[j][2], (j == h_idx))
+                    if hm:
+                        hit_ctx.append(hm)
 
     if not cwd:
         cwd = hint_dir
@@ -618,7 +663,7 @@ def main():
                     break
                 ext, _ = load_devin_node(nid)
                 if ext and ext[0] == 'user':
-                    first_msg = {'role': 'user', 'text': clean_multiline(ext[1], 800)}
+                    first_msg = clip_preview_msg('user', ext[1])
                     first_nid = nid
                     break
 
@@ -683,18 +728,24 @@ def main():
                                     next_ext = ne
                                     break
                             if prev_ext:
-                                hit_ctx.append({'role': prev_ext[0], 'text': clean_multiline(prev_ext[1], 800), 'is_hit': False})
-                            hit_ctx.append({'role': hit_ext[0], 'text': clean_multiline(hit_ext[1], 800), 'is_hit': True})
+                                pm = clip_preview_msg(prev_ext[0], prev_ext[1], False)
+                                if pm:
+                                    hit_ctx.append(pm)
+                            hm = clip_preview_msg(hit_ext[0], hit_ext[1], True)
+                            if hm:
+                                hit_ctx.append(hm)
                             if next_ext:
-                                hit_ctx.append({'role': next_ext[0], 'text': clean_multiline(next_ext[1], 800), 'is_hit': False})
+                                nm = clip_preview_msg(next_ext[0], next_ext[1], False)
+                                if nm:
+                                    hit_ctx.append(nm)
 
-            turns = sum(1 for r, _ in tail_merged if r == 'user') if scanned_all else 0
+            turns = sum(1 for m in tail_merged if m[0] == 'user') if scanned_all else 0
             if scanned_all and turns <= 3:
-                tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
+                tail_msgs = [mk_msg(r, tx, cut) for r, tx, cut in t_slice]
                 first_msg = None
                 omitted, has_gap = 0, False
             else:
-                tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
+                tail_msgs = [mk_msg(r, tx, cut) for r, tx, cut in t_slice]
                 omitted = max(0, turns - t_turns - (1 if first_msg else 0)) if turns else 0
                 has_gap = bool(omitted > 0 or (not scanned_all and first_msg and tail_msgs and (first_nid not in tail_nids)))
             tail_only_tools = bool(tail_scanned > 0 and not tail_msgs)
@@ -870,7 +921,7 @@ def main():
                                 except Exception:
                                     tx = tm.group(1).strip()
                         if tx:
-                            first_msg = {'role': 'user', 'text': clean_multiline(tx, 800)}
+                            first_msg = clip_preview_msg('user', tx)
                             first_mid = str(mid)
                             break
                 finally:
@@ -938,7 +989,7 @@ def main():
                                         continue
                                     ptx, _ = extract_oc_v2(pm_id, pm_t, pm_d, PREVIEW_MAX_BYTES)
                                     if ptx:
-                                        prev_msg = {'role': pm_t, 'text': clean_multiline(ptx, 800), 'is_hit': False}
+                                        prev_msg = clip_preview_msg(pm_t, ptx, False)
                                         break
                             finally:
                                 pcur.close()
@@ -958,13 +1009,15 @@ def main():
                                         continue
                                     ntx, _ = extract_oc_v2(nm_id, nm_t, nm_d, PREVIEW_MAX_BYTES)
                                     if ntx:
-                                        next_msg = {'role': nm_t, 'text': clean_multiline(ntx, 800), 'is_hit': False}
+                                        next_msg = clip_preview_msg(nm_t, ntx, False)
                                         break
                             finally:
                                 ncur.close()
                             if prev_msg:
                                 hit_ctx.append(prev_msg)
-                            hit_ctx.append({'role': hr[1], 'text': clean_multiline(htx, 800), 'is_hit': True})
+                            hm = clip_preview_msg(hr[1], htx, True)
+                            if hm:
+                                hit_ctx.append(hm)
                             if next_msg:
                                 hit_ctx.append(next_msg)
 
@@ -985,7 +1038,7 @@ def main():
                             continue
                         role, tx, _ = extract_oc_v1(mid, mdata, 512 << 10)
                         if role == 'user' and tx:
-                            first_msg = {'role': 'user', 'text': clean_multiline(tx, 800)}
+                            first_msg = clip_preview_msg('user', tx)
                             first_mid = str(mid)
                             break
                 finally:
@@ -1051,7 +1104,7 @@ def main():
                                         continue
                                     pr, ptx, _ = extract_oc_v1(pm_id, pm_d, PREVIEW_MAX_BYTES)
                                     if pr and ptx:
-                                        prev_msg = {'role': pr, 'text': clean_multiline(ptx, 800), 'is_hit': False}
+                                        prev_msg = clip_preview_msg(pr, ptx, False)
                                         break
                             finally:
                                 pcur.close()
@@ -1071,13 +1124,15 @@ def main():
                                         continue
                                     nr, ntx, _ = extract_oc_v1(nm_id, nm_d, PREVIEW_MAX_BYTES)
                                     if nr and ntx:
-                                        next_msg = {'role': nr, 'text': clean_multiline(ntx, 800), 'is_hit': False}
+                                        next_msg = clip_preview_msg(nr, ntx, False)
                                         break
                             finally:
                                 ncur.close()
                             if prev_msg:
                                 hit_ctx.append(prev_msg)
-                            hit_ctx.append({'role': hrole, 'text': clean_multiline(htx, 800), 'is_hit': True})
+                            hm = clip_preview_msg(hrole, htx, True)
+                            if hm:
+                                hit_ctx.append(hm)
                             if next_msg:
                                 hit_ctx.append(next_msg)
 
@@ -1085,13 +1140,13 @@ def main():
             tail_merged = merge_consecutive([(r, tx) for _, r, tx in tail_rev])
             t_slice, t_turns = take_last_turns(tail_merged, 3)
             if scanned_all and turns == 0:
-                turns = sum(1 for r, _ in tail_merged if r == 'user')
+                turns = sum(1 for m in tail_merged if m[0] == 'user')
             if turns > 0 and turns <= 3 and scanned_all:
-                tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
+                tail_msgs = [mk_msg(r, tx, cut) for r, tx, cut in t_slice]
                 first_msg = None
                 omitted, has_gap = 0, False
             else:
-                tail_msgs = [{'role': r, 'text': tx} for r, tx in t_slice]
+                tail_msgs = [mk_msg(r, tx, cut) for r, tx, cut in t_slice]
                 omitted = max(0, turns - t_turns - (1 if first_msg else 0)) if turns else 0
                 has_gap = bool(omitted > 0 or (not scanned_all and first_msg and tail_msgs and (first_mid not in tail_mids)))
             tail_only_tools = bool(tail_scanned > 0 and not tail_msgs)

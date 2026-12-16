@@ -7,7 +7,9 @@ import { Confirm, copyText, Dialog, Menu, useToast, type MenuItem } from '../com
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { ListboxSelect, type ListboxOption } from '../components/ListboxSelect'
 import { local } from '../storage'
+import { isDark } from '../prefs'
 import { AgentGlyph, ModelGlyph } from './agentIcons'
+import { SafeMarkdown } from './markdown'
 import { paneName } from './agents'
 import { MuxBadge, SessionOptionRow } from './muxIcons'
 import { sessionOptionLabel } from './sessionName'
@@ -31,12 +33,13 @@ import {
   computeHistoryTimeBounds,
   decideHistoryEnterAction,
   dedupeHostDirs,
+  formatClaudeModelDisplay,
   formatDisplayDir,
-  formatHistoryProjectParts,
   formatShortDir,
   historyRowKey,
   isAgentModelCacheStale,
   isBadFolderFormatError,
+  isInteractiveEnterTarget,
   isReadyHerdrMeta,
   isUncertainNewAgentError,
   isValidAgentDir,
@@ -52,7 +55,9 @@ import {
   pickDefaultAgentKind,
   readLastKindForHost,
   reconcileUncertainNewAgent,
+  resolveClaudeAliasModel,
   resolveEffortState,
+  resolveHistorySearchRow,
   resolveHistorySelection,
   resolveHostAgentKinds,
   resolveNewAgentDraft,
@@ -194,17 +199,6 @@ const SUB_PLACEMENT = 'corral.subagentPlacement'
 const lastPlacement = (): Placement => (local.get(SUB_PLACEMENT) === 'workspace' ? 'workspace' : 'split')
 
 const herdrOf = (s: SessionInfo) => (isReadyHerdrMeta(s) && s.meta?.t === 'herdr' ? s.meta : null)
-
-function centerHitSnippet(text: string, query: string): string {
-  const segs = splitHighlightSegments(text, query)
-  const hitIdx = segs.findIndex((s) => s.hit)
-  if (hitIdx < 0) return text
-  let beforeLen = 0
-  for (let i = 0; i < hitIdx; i++) beforeLen += segs[i].text.length
-  const maxLead = 10
-  if (beforeLen <= maxLead) return text
-  return '…' + text.slice(beforeLen - maxLead).replace(/^\s+/, '')
-}
 
 function historyLocale(): string {
   if (typeof document !== 'undefined') {
@@ -2763,34 +2757,31 @@ export function NewAgentDialog({
     const target = e.target instanceof Node ? e.target : null
     if (form && target && !form.contains(target)) return
     if (tab === 'resume' && !hasOpenFormPopup()) {
-      const tag = target instanceof HTMLElement ? target.tagName : ''
-      const inTextarea = tag === 'TEXTAREA'
-      const inInput = tag === 'INPUT'
-      const isRowBtn = target instanceof HTMLButtonElement && target.classList.contains('hist-row')
-      if (!inTextarea && !inInput && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      const targetEl = target instanceof Element ? target : target?.parentElement ?? null
+      const inTextControl = Boolean(
+        targetEl?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])'),
+      )
+      const rowBtn = targetEl?.closest?.('button.hist-row') as HTMLButtonElement | null
+      if (!inTextControl && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         if (!isNarrow || historyView === 'list') {
           e.preventDefault()
-          moveHistorySelection(e.key === 'ArrowDown' ? 1 : -1, isRowBtn)
+          moveHistorySelection(e.key === 'ArrowDown' ? 1 : -1, !!rowBtn)
           return
         }
       }
-      if (
-        e.key === 'Enter' &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey &&
-        !e.shiftKey &&
-        !inTextarea &&
-        !inInput &&
-        (!(target instanceof HTMLButtonElement) || isRowBtn)
-      ) {
-        const focusedKey = isRowBtn ? target.getAttribute('data-row-key') : null
-        const targetItem =
-          (focusedKey ? selectableHistoryItems.find((item) => historyRowKey(item) === focusedKey) : null) ?? picked
-        if (targetItem && !submitDisabled) {
+      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        if (rowBtn || !isInteractiveEnterTarget(targetEl)) {
+          const focusedKey = rowBtn ? rowBtn.getAttribute('data-row-key') : null
+          const targetItem =
+            (focusedKey ? selectableHistoryItems.find((item) => historyRowKey(item) === focusedKey) : null) ?? picked
+          if (targetItem && !submitDisabled) {
+            e.preventDefault()
+            if (isNarrow && historyView === 'list') selectHistoryItem(targetItem, true)
+            else void startSession(targetItem)
+            return
+          }
+        } else if (targetEl?.closest?.('input')) {
           e.preventDefault()
-          if (isNarrow && historyView === 'list') selectHistoryItem(targetItem, true)
-          else void startSession(targetItem)
           return
         }
       }
@@ -2799,6 +2790,8 @@ export function NewAgentDialog({
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
       if (tab !== 'new') return
       if (hasOpenFormPopup()) return
+      const targetEl = target instanceof Element ? target : target?.parentElement ?? null
+      if (targetEl?.closest?.('a[href], area[href], summary, [role="link"], [role="button"], [role="tab"]')) return
       e.preventDefault()
       if (!submitDisabled) void startSession()
     }
@@ -3103,24 +3096,72 @@ export function NewAgentDialog({
     cachedModels,
     hostModelRaw: hostConfigModelRaw,
     hostEffortRaw: hostConfigEffortRaw,
+    hostLaunchInfo: hostLaunchModel,
+    customModelRaw: customModel,
   })
   const selectedModelItem =
     modelChoice && modelChoice !== CUSTOM_MODEL ? cachedModels.find((m) => m.value === modelChoice) ?? null : null
   const matchedHostChoice = effortState.matchedHost?.choice ?? null
-  const hostModelDisplay = matchedHostChoice
-    ? kind === 'opencode'
-      ? openCodeDisplayModelName(matchedHostChoice)
-      : matchedHostChoice.label || matchedHostChoice.value
-    : hostConfigModelRaw && hostConfigModelRaw.toLowerCase() !== 'default' && hostConfigModelRaw.toLowerCase() !== 'auto'
+  const hostModelIsValid =
+    !!hostConfigModelRaw &&
+    hostConfigModelRaw.toLowerCase() !== 'default' &&
+    hostConfigModelRaw.toLowerCase() !== 'auto'
+  const hostModelDisplay =
+    kind === 'claude'
+      ? hostModelIsValid
+        ? (() => {
+            const fmt = formatClaudeModelDisplay(hostConfigModelRaw)
+            if (fmt !== hostConfigModelRaw) return fmt
+            return matchedHostChoice ? matchedHostChoice.label || matchedHostChoice.value : hostConfigModelRaw
+          })()
+        : ''
+      : matchedHostChoice
+        ? kind === 'opencode'
+          ? openCodeDisplayModelName(matchedHostChoice)
+          : matchedHostChoice.label || matchedHostChoice.value
+        : hostModelIsValid
+          ? hostConfigModelRaw
+          : ''
+  const hostModelIconArg =
+    kind === 'claude'
       ? hostConfigModelRaw
-      : ''
-  const hostModelIconArg = matchedHostChoice ? matchedHostChoice.value : hostConfigModelRaw
+      : matchedHostChoice
+        ? matchedHostChoice.value
+        : hostConfigModelRaw
+  const hostModelFromEnv = kind === 'claude' && (hostLaunchModel?.source === 'env' || !!hostLaunchModel?.model_env)
+  const hostModelOriginLabel = !hostModelDisplay
+    ? ''
+    : hostModelFromEnv
+      ? t('newAgent.fromEnvVar')
+      : t('newAgent.fromHostConfig')
+  const hostModelTooltip = (() => {
+    if (!hostModelDisplay) return undefined
+    const rawSuffix = hostConfigModelRaw && hostConfigModelRaw !== hostModelDisplay ? ` (${hostConfigModelRaw})` : ''
+    if (kind === 'claude' && hostLaunchModel?.model_env) {
+      return `${hostModelDisplay}${rawSuffix} — ${t('newAgent.fromEnvVarNamed', { name: hostLaunchModel.model_env })}`
+    }
+    return `${hostModelDisplay}${rawSuffix} — ${hostModelOriginLabel}`
+  })()
   const selectedModelDisplay = selectedModelItem
     ? kind === 'opencode'
       ? openCodeDisplayModelName(selectedModelItem)
       : selectedModelItem.label || selectedModelItem.value
     : modelChoice
-  const selectedModelIconArg = selectedModelItem ? selectedModelItem.value : modelChoice
+  const selectedAliasMap =
+    kind === 'claude' && modelChoice !== '' && modelChoice !== CUSTOM_MODEL
+      ? resolveClaudeAliasModel(modelChoice, hostLaunchModel?.alias_models)
+      : null
+  const selectedAliasMapped = !!selectedAliasMap?.mappedByEnv
+  const selectedAliasActualDisplay = selectedAliasMapped ? formatClaudeModelDisplay(selectedAliasMap!.actualModel) : ''
+  const selectedAliasRunsLabel = selectedAliasMapped
+    ? t('newAgent.modelRunsActual', { model: selectedAliasActualDisplay })
+    : ''
+  const selectedModelIconArg = selectedAliasMapped
+    ? selectedAliasMap!.actualModel
+    : selectedModelItem
+      ? selectedModelItem.value
+      : modelChoice
+  const selectedModelIconDesc = selectedAliasMapped ? selectedAliasActualDisplay : selectedModelDisplay
 
   const selectModelValue = (v: string) => {
     cancelPendingStart()
@@ -3137,6 +3178,8 @@ export function NewAgentDialog({
       cachedModels,
       hostModelRaw: hostConfigModelRaw,
       hostEffortRaw: hostConfigEffortRaw,
+      hostLaunchInfo: hostLaunchModel,
+      customModelRaw: v === CUSTOM_MODEL ? customModel : '',
     })
     if (effortChoice !== '' && (nextEffState.disabled || !nextEffState.visible || !nextEffState.efforts.some((e) => e.level === effortChoice))) {
       setEffortChoice('')
@@ -3147,13 +3190,14 @@ export function NewAgentDialog({
     const opts: ListboxOption<string>[] = [
       {
         value: '',
-        text: hostModelDisplay ? `${hostModelDisplay} ${t('newAgent.fromHostConfig')}` : t('newAgent.modelDefault'),
-        searchText: `${hostConfigModelRaw} ${t('newAgent.modelDefault')} ${t('newAgent.fromHostConfig')}`,
+        text: hostModelDisplay ? `${hostModelDisplay} ${hostModelOriginLabel}` : t('newAgent.modelDefault'),
+        title: hostModelTooltip,
+        searchText: `${hostConfigModelRaw} ${hostModelDisplay} ${hostLaunchModel?.model_env ?? ''} ${t('newAgent.modelDefault')} ${hostModelOriginLabel}`,
         render: (
           <span className="new-agent-picker-row">
             <ModelGlyph model={hostModelDisplay ? hostModelIconArg : undefined} desc={hostModelDisplay || undefined} size={15} />
             <span className="new-agent-picker-name">{hostModelDisplay || t('newAgent.modelDefault')}</span>
-            {hostModelDisplay && <span className="new-agent-picker-meta">{t('newAgent.fromHostConfig')}</span>}
+            {hostModelDisplay && hostModelOriginLabel && <span className="new-agent-picker-meta">{hostModelOriginLabel}</span>}
           </span>
         ),
       },
@@ -3221,19 +3265,33 @@ export function NewAgentDialog({
         cachedModels.forEach((m, idx) => {
           const display = m.label || m.value
           const autoNote = kind === 'devin' && m.value.toLowerCase() === 'adaptive' ? t('newAgent.modelAutoSelect') : ''
+          const aliasMap = kind === 'claude' ? resolveClaudeAliasModel(m.value, hostLaunchModel?.alias_models) : null
+          const isMapped = !!aliasMap?.mappedByEnv
+          const actualDisp = isMapped ? formatClaudeModelDisplay(aliasMap!.actualModel) : ''
+          const runsNote = isMapped ? t('newAgent.modelRunsActual', { model: actualDisp }) : ''
+          const metaNote = runsNote || autoNote
+          const optTitle = isMapped
+            ? `${display} — ${t('newAgent.modelRunsActual', { model: aliasMap!.actualModel })} (${aliasMap!.envVar})`
+            : m.label && m.label !== m.value
+              ? `${m.label} (${m.value})`
+              : display
           opts.push({
             value: m.value,
-            text: display,
-            title: m.label && m.label !== m.value ? `${m.label} (${m.value})` : display,
-            searchText: `${m.value} ${m.desc ?? ''} ${(m.aliases ?? []).join(' ')}`,
+            text: isMapped ? `${display} ${runsNote}` : display,
+            title: optTitle,
+            searchText: `${m.value} ${m.desc ?? ''} ${(m.aliases ?? []).join(' ')}${isMapped ? ` ${aliasMap!.actualModel} ${actualDisp} ${aliasMap!.envVar ?? ''}` : ''}`,
             group: fallbackGroup,
             groupKey: fallbackGroup ? 'fallback' : undefined,
             separator: idx === 0,
             render: (
-              <span className="new-agent-picker-row">
-                <ModelGlyph model={display} desc={m.value} size={15} />
+              <span className={'new-agent-picker-row' + (isMapped ? ' has-alias-map' : '')}>
+                <ModelGlyph
+                  model={isMapped ? aliasMap!.actualModel : display}
+                  desc={isMapped ? actualDisp : m.value}
+                  size={15}
+                />
                 <span className="new-agent-picker-name">{display}</span>
-                {autoNote && <span className="new-agent-picker-meta">{autoNote}</span>}
+                {metaNote && <span className="new-agent-picker-meta">{metaNote}</span>}
               </span>
             ),
           })
@@ -3256,20 +3314,32 @@ export function NewAgentDialog({
   })()
 
   const effortDefaultOriginLabel =
-    effortState.defaultOrigin === 'host'
-      ? t('newAgent.fromHostConfig')
-      : effortState.defaultOrigin === 'model'
-        ? t('newAgent.effortModelDefault')
-        : ''
+    effortState.defaultOrigin === 'env'
+      ? t('newAgent.fromEnvVar')
+      : effortState.defaultOrigin === 'host'
+        ? t('newAgent.fromHostConfig')
+        : effortState.defaultOrigin === 'model'
+          ? t('newAgent.effortModelDefault')
+          : ''
   const effortDefaultDisplay = effortState.defaultEffort
     ? effortName(effortState.defaultEffort)
     : t(modelChoice === '' ? 'newAgent.modelDefault' : 'newAgent.effortModelDefault')
+  const effortDefaultTooltip = (() => {
+    if (effortState.defaultOrigin === 'env' && effortState.defaultEnvVar) {
+      return `${effortDefaultDisplay} — ${t('newAgent.fromEnvVarNamed', { name: effortState.defaultEnvVar })}`
+    }
+    if (effortDefaultOriginLabel) {
+      return `${effortDefaultDisplay} — ${effortDefaultOriginLabel}`
+    }
+    return undefined
+  })()
 
   const effortListboxOptions: ListboxOption<string>[] = (() => {
     const opts: ListboxOption<string>[] = [
       {
         value: '',
         text: effortDefaultOriginLabel ? `${effortDefaultDisplay} ${effortDefaultOriginLabel}` : effortDefaultDisplay,
+        title: effortDefaultTooltip,
         render: (
           <span className="new-agent-picker-row is-effort">
             <span className="new-agent-picker-name">{effortDefaultDisplay}</span>
@@ -3301,6 +3371,21 @@ export function NewAgentDialog({
         ? t('newAgent.effortNeedsModel')
         : ''
 
+  const modelTriggerTitle =
+    modelChoice === ''
+      ? hostModelTooltip
+      : modelChoice === CUSTOM_MODEL
+        ? customModel.trim() || undefined
+        : selectedAliasMapped
+          ? `${selectedModelDisplay} — ${t('newAgent.modelRunsActual', { model: selectedAliasMap!.actualModel })} (${selectedAliasMap!.envVar})`
+          : selectedModelItem && selectedModelItem.label && selectedModelItem.label !== selectedModelItem.value
+            ? `${selectedModelDisplay} (${selectedModelItem.value})`
+            : selectedModelDisplay || undefined
+
+  const effortTriggerTitle =
+    effortDisabledReasonText ||
+    (effortChoice !== '' ? effortName(effortChoice) : effortDefaultTooltip)
+
   const modelTriggerContent =
     fetchingModels && modelChoice === '' && cachedModels.length === 0 ? (
       <span className="new-agent-model-val">
@@ -3311,7 +3396,7 @@ export function NewAgentDialog({
       <span className="new-agent-model-val">
         {hostModelDisplay && <ModelGlyph model={hostModelIconArg} desc={hostModelDisplay} size={16} />}
         <span className="new-agent-model-val-text">{hostModelDisplay || t('newAgent.modelDefault')}</span>
-        {hostModelDisplay && <span className="new-agent-model-origin">{t('newAgent.fromHostConfig')}</span>}
+        {hostModelDisplay && hostModelOriginLabel && <span className="new-agent-model-origin">{hostModelOriginLabel}</span>}
       </span>
     ) : modelChoice === CUSTOM_MODEL ? (
       <span className="new-agent-model-val">
@@ -3319,9 +3404,10 @@ export function NewAgentDialog({
         <span className="new-agent-model-val-text">{customModel.trim() || t('newAgent.modelCustom')}</span>
       </span>
     ) : (
-      <span className="new-agent-model-val">
-        <ModelGlyph model={selectedModelIconArg} desc={selectedModelDisplay} size={16} />
+      <span className={'new-agent-model-val' + (selectedAliasMapped ? ' is-alias-mapped' : '')}>
+        <ModelGlyph model={selectedModelIconArg} desc={selectedModelIconDesc} size={16} />
         <span className="new-agent-model-val-text">{selectedModelDisplay}</span>
+        {selectedAliasRunsLabel && <span className="new-agent-model-alias-target">{selectedAliasRunsLabel}</span>}
       </span>
     )
 
@@ -3380,13 +3466,14 @@ export function NewAgentDialog({
               id="new-agent-model-select"
               label={t('newAgent.model')}
               labelledBy="new-agent-model-label"
+              title={modelTriggerTitle}
               value={modelChoice}
               options={modelListboxOptions}
               triggerContent={modelTriggerContent}
               disabled={busy}
               className="new-agent-model-trigger"
               popClassName="new-agent-model-pop"
-              popMinWidth={280}
+              popMinWidth={340}
               searchable={cachedModels.length > 10}
               searchPlaceholder={t('convo.modelSearch')}
               emptyText={t('newAgent.modelNoMatch')}
@@ -3403,14 +3490,14 @@ export function NewAgentDialog({
                 label={t('newAgent.effort')}
                 labelledBy="new-agent-effort-label"
                 describedBy={effortDisabledReasonText ? 'new-agent-effort-hint' : undefined}
-                title={effortDisabledReasonText || undefined}
+                title={effortTriggerTitle}
                 value={effortChoice}
                 options={effortListboxOptions}
                 triggerContent={effortTriggerContent}
                 disabled={busy || effortState.disabled}
                 className="new-agent-effort-trigger"
                 popClassName="new-agent-effort-pop"
-                popMinWidth={224}
+                popMinWidth={280}
                 onChange={(v) => {
                   cancelPendingStart()
                   setEffortChoice(v)
@@ -3610,8 +3697,17 @@ export function NewAgentDialog({
     const selected = resolvedPickedKey === rowKey && !(isNarrow && historyView === 'list')
     const rawTitle = o.title === '(first message too long)' ? '' : (o.title || '')
     const title = rawTitle || o.first || (o.long_first ? t('newAgent.history.longFirstTitle') : o.id.slice(0, 8))
-    const lastText = o.last && o.last !== title ? o.last : o.first && o.first !== title ? o.first : ''
-    const projParts = formatHistoryProjectParts(o)
+    const rowMatch = resolveHistorySearchRow({
+      title,
+      first: o.first,
+      last: o.last,
+      dir: o.dir,
+      repo: o.repo,
+      worktree: o.worktree,
+      id: o.id,
+      snippet: o.snippet,
+      query: isSearchMode ? searchQ : '',
+    })
     const exactTip = formatHistoryFullTooltipTime(o.modified)
     return (
       <button
@@ -3637,8 +3733,17 @@ export function NewAgentDialog({
         </span>
         <span className="hist-row-bd">
           <span className="hist-row-t1">
-            <span className="hist-row-tt">
-              {isSearchMode ? renderHighlighted(title, searchQ) : title}
+            <span className="hist-row-tt" title={title}>
+              {isSearchMode && rowMatch.titleText !== title ? (
+                <>
+                  <span aria-hidden="true">{renderHighlighted(rowMatch.titleText, searchQ)}</span>
+                  <span className="sr-only">{title}</span>
+                </>
+              ) : isSearchMode ? (
+                renderHighlighted(rowMatch.titleText, searchQ)
+              ) : (
+                title
+              )}
             </span>
             <span className="hist-row-meta">
               {open && (
@@ -3651,29 +3756,60 @@ export function NewAgentDialog({
               </span>
             </span>
           </span>
-          {(o.snippet || lastText) && (
+          {rowMatch.secondLineText && (
             <span className="hist-row-t2">
               {o.snippet ? (
-                renderHighlighted(centerHitSnippet(o.snippet, searchQ), searchQ)
+                renderHighlighted(rowMatch.secondLineText, searchQ)
+              ) : isSearchMode ? (
+                <>
+                  {rowMatch.secondLineIsFirst && (
+                    <span className="hist-row-k hist-row-k-first">{t('newAgent.history.firstPrefix')}</span>
+                  )}
+                  {renderHighlighted(rowMatch.secondLineText, searchQ)}
+                </>
               ) : (
                 <>
-                  {!isSearchMode && <span className="hist-row-k">{t('newAgent.history.lastPrefix')}</span>}
-                  {isSearchMode ? renderHighlighted(lastText, searchQ) : lastText}
+                  <span className="hist-row-k">{t('newAgent.history.lastPrefix')}</span>
+                  {rowMatch.secondLineText}
                 </>
               )}
             </span>
           )}
           <span className="hist-row-t3" title={o.dir}>
             <Folder size={12} aria-hidden="true" />
-            <span className="hist-row-proj">
-              <span className="hist-row-repo">{projParts.repoName}</span>
-              {projParts.worktreeName && (
+            <span className={'hist-row-proj' + (isSearchMode && rowMatch.dirPathSnippet && rowMatch.dirShowProj ? ' is-dual' : '')}>
+              {isSearchMode && rowMatch.dirPathSnippet && !rowMatch.dirShowProj ? (
+                <span className="hist-row-repo">{renderHighlighted(rowMatch.dirPathSnippet, searchQ)}</span>
+              ) : (
                 <>
-                  <span className="hist-row-sep" aria-hidden="true">/</span>
-                  <span className="hist-row-wt">{projParts.worktreeName}</span>
+                  {isSearchMode && rowMatch.dirPathSnippet && (
+                    <>
+                      <span className="hist-row-dir-hit">{renderHighlighted(rowMatch.dirPathSnippet, searchQ)}</span>
+                      <span className="hist-row-sep" aria-hidden="true">·</span>
+                    </>
+                  )}
+                  {rowMatch.repoText && (
+                    <span className="hist-row-repo">
+                      {isSearchMode ? renderHighlighted(rowMatch.repoText, searchQ) : rowMatch.repoText}
+                    </span>
+                  )}
+                  {rowMatch.worktreeText && (
+                    <>
+                      {rowMatch.repoText && <span className="hist-row-sep" aria-hidden="true">/</span>}
+                      <span className="hist-row-wt">
+                        {isSearchMode ? renderHighlighted(rowMatch.worktreeText, searchQ) : rowMatch.worktreeText}
+                      </span>
+                    </>
+                  )}
                 </>
               )}
             </span>
+            {isSearchMode && rowMatch.matchedIdText && (
+              <span className="hist-row-id" title={o.id}>
+                <span className="hist-row-sep" aria-hidden="true">·</span>
+                <span className="hist-row-id-txt">{renderHighlighted(rowMatch.matchedIdText, searchQ)}</span>
+              </span>
+            )}
           </span>
         </span>
       </button>
@@ -3765,6 +3901,33 @@ export function NewAgentDialog({
     const pvMeta = [t(`newAgent.kind.${picked.kind}`), pvTime, pvTurns].filter(Boolean).join(' · ')
     const hitCtx = pv?.hit_context ?? []
     const tailMsgs = pv?.tail ?? []
+    const pvThemeCls = isDark() ? 'dark' : 'light'
+    const pvHighlight = isSearchMode ? (text: string) => renderHighlighted(text, searchQ) : undefined
+    const renderPreviewMsg = (
+      m: { role: 'user' | 'assistant'; text: string; is_hit?: boolean; truncated?: boolean },
+      key: string,
+    ) => {
+      const hitCls = m.is_hit ? ' is-hit' : ''
+      if (m.role === 'assistant') {
+        return (
+          <div key={key} className={`hist-pv-a convo-md term-vars ${pvThemeCls}${hitCls}`}>
+            <SafeMarkdown
+              text={m.text}
+              highlight={pvHighlight}
+              highlightQuery={isSearchMode ? searchQ : undefined}
+              truncated={!!m.truncated}
+              onCopyCode={(c) => void copyText(c)}
+              copyLabel={t('common.copy')}
+            />
+          </div>
+        )
+      }
+      return (
+        <div key={key} className={`hist-pv-u${hitCls}`}>
+          {pvHighlight ? pvHighlight(m.text) : m.text}
+        </div>
+      )
+    }
 
     return (
       <div className="hist-pv">
@@ -3846,14 +4009,7 @@ export function NewAgentDialog({
           {hitCtx.length > 0 && (
             <div className="hist-pv-hit-box">
               <div className="hist-pv-lb">{t('newAgent.history.hitSection')}</div>
-              {hitCtx.map((m, i) => (
-                <div
-                  key={`hit-${i}`}
-                  className={(m.role === 'user' ? 'hist-pv-u' : 'hist-pv-a') + (m.is_hit ? ' is-hit' : '')}
-                >
-                  {isSearchMode ? renderHighlighted(m.text, searchQ) : m.text}
-                </div>
-              ))}
+              {hitCtx.map((m, i) => renderPreviewMsg(m, `hit-${i}`))}
             </div>
           )}
 
@@ -3882,9 +4038,7 @@ export function NewAgentDialog({
               {pv.first && (
                 <>
                   <div className="hist-pv-lb">{t('newAgent.history.opening')}</div>
-                  <div className="hist-pv-u">
-                    {isSearchMode ? renderHighlighted(pv.first.text, searchQ) : pv.first.text}
-                  </div>
+                  {renderPreviewMsg(pv.first, 'first')}
                 </>
               )}
               {pv.omitted_turns && pv.omitted_turns > 0 ? (
@@ -3892,11 +4046,7 @@ export function NewAgentDialog({
               ) : pv.has_gap ? (
                 <div className="hist-pv-gap">{t('newAgent.history.omittedSome')}</div>
               ) : null}
-              {tailMsgs.map((m, i) => (
-                <div key={`tail-${i}`} className={m.role === 'user' ? 'hist-pv-u' : 'hist-pv-a'}>
-                  {isSearchMode ? renderHighlighted(m.text, searchQ) : m.text}
-                </div>
-              ))}
+              {tailMsgs.map((m, i) => renderPreviewMsg(m, `tail-${i}`))}
               {pv.tail_only_tools && tailMsgs.length === 0 ? (
                 <p className="hint">{t('newAgent.history.tailOnlyTools')}</p>
               ) : !pv.first && tailMsgs.length === 0 && hitCtx.length === 0 ? (
@@ -4506,22 +4656,17 @@ export function NewAgentDialog({
                       !bodyMore && (
                         <p className="hint hist-empty">{t('newAgent.noMatch')}</p>
                       )}
-                    <div className="hist-day hist-day-body">
-                      <span>{t('newAgent.history.bodyHits', { n: dedupedBodyHits.length })}</span>
-                      {bodyBusy ? (
-                        <button type="button" className="hist-lnk" onClick={() => cancelBodySearch(true, true)}>
-                          {t('newAgent.history.stopSearch')}
-                        </button>
-                      ) : bodyStatus === 'stopped' || bodyStatus === 'error' ? (
-                        <button type="button" className="hist-lnk" onClick={() => void runBodySearch(false)}>
-                          {t('newAgent.history.retrySearch')}
-                        </button>
-                      ) : bodySearchDirty ? (
-                        <button type="button" className="hist-lnk" onClick={() => void runBodySearch(false)}>
-                          {t('newAgent.history.searchBodyBtn')}
-                        </button>
-                      ) : null}
-                    </div>
+                    {/* Not searched yet: no heading, as its "0" would read as "nothing found". The button below starts or repeats the search. */}
+                    {(bodyBusy || !bodySearchDirty || dedupedBodyHits.length > 0 || bodyStatus === 'stopped' || bodyStatus === 'error') && (
+                      <div className="hist-day hist-day-body">
+                        <span>{t('newAgent.history.bodyHits', { n: dedupedBodyHits.length })}</span>
+                        {bodyBusy && (
+                          <button type="button" className="hist-lnk" onClick={() => cancelBodySearch(true, true)}>
+                            {t('newAgent.history.stopSearch')}
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {bodyBusy && dedupedBodyHits.length === 0 && (
                       <p className="hint hist-status">{t('newAgent.history.searchingBody')}</p>
                     )}

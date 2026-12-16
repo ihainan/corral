@@ -10,7 +10,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { closeHttpServer, killProcessGroupSync, stopProcessGroup, testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 import { appDist } from './app-dist.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -452,9 +452,11 @@ function createMockServer() {
           if (since > 0) pool = pool.filter((x) => x.modified >= since)
           if (until > 0) pool = pool.filter((x) => x.modified <= until)
           if (q) {
-            pool = pool.filter((x) =>
-              `${x.title || ''} ${x.first || ''} ${x.last || ''} ${x.dir} ${x.id}`.toLowerCase().includes(q),
-            )
+            const toks = q.split(/\s+/).filter(Boolean)
+            pool = pool.filter((x) => {
+              const hay = `${x.title || ''} ${x.first || ''} ${x.last || ''} ${x.dir} ${x.repo || ''} ${x.worktree || ''} ${x.id}`.toLowerCase()
+              return toks.every((tok) => hay.includes(tok))
+            })
           }
 
           const hasMore = !cursor && !kindParam && !project && since === 0 && until === 0
@@ -600,7 +602,35 @@ function createMockServer() {
             first: { role: 'user', text: item.first || item.title },
             tail: [
               { role: 'user', text: '把桌面端双栏和移动端底部面板的样式都走现有主题变量。' },
-              { role: 'assistant', text: '已完成桌面 940 双栏与 900px 以下单栏预览页切换，所有颜色均使用 CSS 变量。' },
+              {
+                role: 'assistant',
+                text: [
+                  '已完成 **桌面 940 双栏** 与 900px 以下单栏预览页切换，所有颜色均使用 CSS 变量：',
+                  '',
+                  '- 浅色与深色主题共享 `term-vars` 变量',
+                  '- 超长标记测试：`' + 'very_long_identifier_segment_'.repeat(6) + 'end`',
+                  '',
+                  '```bash',
+                  'sqlite3 /home/dev/projects/corral/state_5.sqlite "PRAGMA table_info(threads);" --header --column --verbose-diagnostics-flag-for-wide-code-block-overflow-check-1234567890-abcdef',
+                  '```',
+                  '',
+                  '参考 [设计文档](https://docs.example/history) 与 ![预览截图](https://img.example/remote-should-not-load.png) [坏链接](javascript:alert(1))',
+                ].join('\n'),
+              },
+              {
+                role: 'assistant',
+                truncated: true,
+                text: [
+                  '截断消息中的代码块检查：',
+                  '',
+                  '```bash',
+                  'echo complete_cmd',
+                  '```',
+                  '',
+                  '```bash',
+                  'echo truncated_tail_without_closing_fence…',
+                ].join('\n'),
+              },
               { role: 'user', text: item.last || '确认所有 5 种智能体都可以预览和恢复。' },
             ],
             hit_context: hitLoc
@@ -608,7 +638,13 @@ function createMockServer() {
                   { role: 'user', text: '旧版 Codex 的 SQLite 表里可能没有 thread_source 字段怎么办？' },
                   {
                     role: 'assistant',
-                    text: '在旧版数据库里没有 thread_source 列，必须先执行 PRAGMA table_info(threads) 检查再拼接 SELECT 语句。',
+                    text: [
+                      '在旧版数据库里没有 **thread_source** 列，必须先执行检查再拼接 `SELECT` 语句：',
+                      '',
+                      '```sql',
+                      'PRAGMA table_info(threads); -- verify thread_source column before selecting',
+                      '```',
+                    ].join('\n'),
                     is_hit: true,
                   },
                   { role: 'user', text: '很好，顺便把单元测试里旧 schema 的用例也补上。' },
@@ -699,19 +735,18 @@ const proc = spawn(
     '--remote-debugging-port=0',
     'about:blank',
   ],
-  { stdio: ['ignore', 'ignore', 'pipe'] },
+  { stdio: ['ignore', 'ignore', 'pipe'], detached: true },
 )
 
 const endBrowser = () => {
-  try {
-    proc.kill('SIGKILL')
-  } catch {}
+  killProcessGroupSync(proc)
 }
 process.once('exit', endBrowser)
 for (const [sig, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) process.once(sig, () => process.exit(code))
 
 const pollDelay = (ms) => new Promise((r) => setTimeout(r, ms))
 let ws = null
+let closeBrowserViaCDP = null
 
 try {
   let chromeStderr = ''
@@ -777,6 +812,7 @@ try {
   await cdp('Page.enable')
   await cdp('Runtime.enable')
   await cdp('DOM.enable')
+  closeBrowserViaCDP = () => Promise.race([cdp('Browser.close').catch(() => {}), pollDelay(1000)])
 
   const evalJson = async (expr) => {
     const r = await cdp('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
@@ -870,6 +906,7 @@ try {
       const body = dlg.querySelector('.hist-body');
       const bar = dlg.querySelector('.hist-bar');
       const foot = dlg.querySelector('.hist-foot');
+      const pv = dlg.querySelector('.hist-pv');
       const overflowX = [];
       if (dlg.scrollWidth > dlg.clientWidth + 1) overflowX.push('dialog:' + dlg.scrollWidth + '>' + dlg.clientWidth);
       if (dlgRect.left < -1 || dlgRect.right > window.innerWidth + 1) {
@@ -878,6 +915,9 @@ try {
       if (body && body.scrollWidth > body.clientWidth + 1) overflowX.push('hist-body:' + body.scrollWidth + '>' + body.clientWidth);
       if (bar && bar.scrollWidth > bar.clientWidth + 1) overflowX.push('hist-bar:' + bar.scrollWidth + '>' + bar.clientWidth);
       if (foot && foot.scrollWidth > foot.clientWidth + 1) overflowX.push('hist-foot:' + foot.scrollWidth + '>' + foot.clientWidth);
+      if (pv && pv.getClientRects().length > 0 && pv.scrollWidth > pv.clientWidth + 1) {
+        overflowX.push('hist-pv:' + pv.scrollWidth + '>' + pv.clientWidth);
+      }
 
       // Equal control height in filter bar on desktop (> 900)
       let barHeightDiff = 0;
@@ -952,7 +992,36 @@ try {
   // 1. Desktop functional & keyboard walkthrough (1440x900, zh-CN, light)
   // =========================================================================
   await openHistory({ lang: 'zh-CN', theme: 'light', width: 1440, height: 900, mobile: false, warningsMode: 'none' })
+  await waitFor(`Boolean(document.querySelector('.hist-pv-a .md-code pre'))`, 'assistant markdown rendered in preview')
   await checkGeometry('1440-zh-light-list', { width: 1440, mobile: false, inPreview: true })
+  const pvMdCheck = await evalJson(`(() => {
+    const a = document.querySelector('.hist-pv-a');
+    if (!a) return { ok: false, reason: 'missing .hist-pv-a' };
+    const text = a.textContent || '';
+    const pre = a.querySelector('.md-code pre');
+    return {
+      ok: true,
+      hasStrong: Boolean(a.querySelector('strong')),
+      hasList: Boolean(a.querySelector('ul li')),
+      hasCodePre: Boolean(pre),
+      codeScrollable: Boolean(pre && pre.scrollWidth > pre.clientWidth),
+      rawStars: text.includes('**桌面'),
+      rawFence: text.includes('\`\`\`bash'),
+      imgCount: a.querySelectorAll('img').length,
+      badLinks: [...a.querySelectorAll('a')].filter((el) => (el.getAttribute('href') || '').startsWith('javascript:')).length,
+      safeLinkCount: [...a.querySelectorAll('a')].filter((el) => (el.getAttribute('href') || '').startsWith('https://')).length,
+    };
+  })()`)
+  assert.equal(pvMdCheck.ok, true)
+  assert.equal(pvMdCheck.hasStrong, true, 'preview assistant message must render bold as <strong>')
+  assert.equal(pvMdCheck.hasList, true, 'preview assistant message must render lists as <ul><li>')
+  assert.equal(pvMdCheck.hasCodePre, true, 'preview assistant message must render fenced code blocks')
+  assert.equal(pvMdCheck.codeScrollable, true, 'wide code block must scroll horizontally inside <pre> instead of expanding container')
+  assert.equal(pvMdCheck.rawStars, false, 'preview must not show raw ** Markdown markers')
+  assert.equal(pvMdCheck.rawFence, false, 'preview must not show raw ```bash fences')
+  assert.equal(pvMdCheck.imgCount, 0, 'preview must never render <img> tags (no remote image auto-load)')
+  assert.equal(pvMdCheck.badLinks, 0, 'preview must reject javascript: links')
+  assert.ok(pvMdCheck.safeLinkCount >= 2, 'preview must render safe https links and image-as-link')
   await shot('1440-zh-light-list')
 
   // Verify tab names, 5 agents (no pi), worktree formatting, running vs maybe-running pills
@@ -1069,11 +1138,19 @@ try {
   // Dedicated body CTA button must be type="button"
   await waitFor(`Boolean(document.querySelector('.hist-body-cta'))`, 'dedicated body search CTA rendered')
   assert.equal(await evalJson(`document.querySelector('.hist-body-cta').type`), 'button', 'body search CTA must be type=button (#1)')
+  assert.deepEqual(
+    await evalJson(`({
+      starts: [...document.querySelectorAll('.hist-list button')].filter((b) => b.textContent.includes('在对话正文里查找')).length,
+      heading: Boolean(document.querySelector('.hist-day-body')),
+    })`),
+    { starts: 1, heading: false },
+    'before the text search: one way to start it, and no "0 found" heading',
+  )
 
   // Rapid double Enter inside search input -> runs body search, ZERO agent launches (#9)
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
-  await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, 'body hits rendered with highlights')
+  await waitFor(`Boolean(document.querySelector('.hist-day-body')) && document.querySelectorAll('.hist-row .hist-row-t2 .hist-mark').length >= 1`, 'body hits rendered with highlights')
   assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'double Enter in search box must NEVER launch agent (#9)')
 
   // Verify E19 at 1440px: body hit <mark class="hist-mark"> inside .hist-row-t2 is completely visible (not clipped)
@@ -1096,6 +1173,82 @@ try {
   }
   await checkMarkVisible('1440px')
 
+  // Task A: search result row explains why it matched (first message, multi-token, title-all, dir, ID)
+  await setInputValue('.hist-search input', 'sdk-cli')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent === 'sdk-cli'`, 'first-message hit shown and highlighted')
+  const firstHitRow = await evalJson(`({
+    t2: document.querySelector('.hist-row .hist-row-t2')?.textContent || '',
+    prefix: document.querySelector('.hist-row .hist-row-k-first')?.textContent || '',
+    mark: document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent || '',
+  })`)
+  assert.equal(firstHitRow.prefix, '开头：', `first-message hit must show 开头： prefix, got ${JSON.stringify(firstHitRow)}`)
+  assert.equal(firstHitRow.mark, 'sdk-cli')
+  await checkMarkVisible('1440px-first-hit')
+
+  // Multi-token split across title and first message -> both highlighted
+  await setInputValue('.hist-search input', '双栏 sdk-cli')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-tt .hist-mark') && document.querySelector('.hist-row .hist-row-t2 .hist-mark')`, 'multi-token split highlights both title and first message')
+  const multiHitRow = await evalJson(`({
+    ttMark: document.querySelector('.hist-row .hist-row-tt .hist-mark')?.textContent || '',
+    t2Mark: document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent || '',
+    prefix: document.querySelector('.hist-row .hist-row-k-first')?.textContent || '',
+  })`)
+  assert.equal(multiHitRow.ttMark, '双栏')
+  assert.equal(multiHitRow.t2Mark, 'sdk-cli')
+  assert.equal(multiHitRow.prefix, '开头：')
+
+  // Title contains all tokens -> keep showing last message without 开头： prefix
+  await setInputValue('.hist-search input', '双栏 检索')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && !document.querySelector('.hist-row .hist-row-k-first') && document.querySelector('.hist-row .hist-row-t2')?.textContent?.includes('watchdog')`, 'title-all keeps last message')
+
+  // Dir parent segment hit -> dir row highlights matched directory segment
+  await setInputValue('.hist-search input', 'corral-wt')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-t3 .hist-mark')?.textContent === 'corral-wt'`, 'dir parent hit highlighted in dir row')
+
+  // Round 3 Item 1: Enter on a link inside preview must NOT launch a session
+  await setState({ clearRequests: true })
+  await waitFor(`Boolean(document.querySelector('.hist-pv-a a[href="https://docs.example/history"]'))`, 'preview link rendered')
+  await evalJson(`(() => {
+    const a = document.querySelector('.hist-pv-a a[href="https://docs.example/history"]');
+    a.addEventListener('click', (ev) => ev.preventDefault(), { once: true });
+    a.focus();
+  })()`)
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  assert.equal(await evalJson(`Boolean(document.querySelector('.new-agent-dialog'))`), true, 'Enter on preview link must keep dialog open (Item 1)')
+  assert.equal((await getRequests()).filter((r) => r.kind === 'start-agent').length, 0, 'Enter on preview link must NEVER launch session (Item 1)')
+
+  // Round 3 Item 3: Truncated assistant message hides copy button on unclosed trailing code fence
+  const truncCopyInfo = await evalJson(`(() => {
+    const boxes = [...document.querySelectorAll('.hist-pv-a')].filter((el) => el.textContent.includes('truncated_tail_without_closing_fence'));
+    if (boxes.length !== 1) return { ok: false, count: boxes.length };
+    const codeBlocks = [...boxes[0].querySelectorAll('.md-code')];
+    return {
+      ok: true,
+      blocks: codeBlocks.length,
+      firstHasCopy: Boolean(codeBlocks[0]?.querySelector('.md-code-copy')),
+      secondHasCopy: Boolean(codeBlocks[1]?.querySelector('.md-code-copy')),
+    };
+  })()`)
+  assert.equal(truncCopyInfo.ok, true, `truncated message box missing: ${JSON.stringify(truncCopyInfo)}`)
+  assert.equal(truncCopyInfo.blocks, 2)
+  assert.equal(truncCopyInfo.firstHasCopy, true, 'earlier closed code block must keep copy button (Item 3)')
+  assert.equal(truncCopyInfo.secondHasCopy, false, 'unclosed trailing code block in truncated message must hide copy button (Item 3)')
+
+  // Round 3 Item 7: Match in Markdown link URL target shows and highlights .md-link-hit in preview
+  await setInputValue('.hist-search input', 'history')
+  await waitFor(`Boolean(document.querySelector('.hist-pv-a .md-link-hit .hist-mark'))`, 'Item 7: matched link target highlighted in preview')
+  const linkHitText = await evalJson(`document.querySelector('.hist-pv-a .md-link-hit .hist-mark')?.textContent || ''`)
+  assert.equal(linkHitText.toLowerCase(), 'history', `expected history highlight in .md-link-hit, got ${linkHitText}`)
+
+  // Conversation ID hit -> dir row highlights matched ID
+  await setInputValue('.hist-search input', 'live-001')
+  await waitFor(`document.querySelectorAll('.hist-row').length === 1 && document.querySelector('.hist-row .hist-row-t3 .hist-mark')?.textContent === 'live-001'`, 'conversation ID hit highlighted in dir row')
+
+  // Restore PRAGMA query for subsequent body hit assertions
+  await setInputValue('.hist-search input', 'PRAGMA')
+  await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
+  await waitFor(`Boolean(document.querySelector('.hist-day-body')) && document.querySelectorAll('.hist-row .hist-row-t2 .hist-mark').length >= 1`, 'PRAGMA body hits restored')
+
   // Verify search progress footer says "已查 … 还有更早的" + "继续查找"
   const searchState = await evalJson(`({
     progress: document.querySelector('.hist-foot-info')?.textContent?.trim(),
@@ -1104,12 +1257,13 @@ try {
   assert.ok(searchState.progress.includes('已查') && searchState.progress.includes('还有更早'), `progress text: ${searchState.progress}`)
   assert.equal(searchState.hasContBtn, true, 'Continue searching button present')
 
-  // Click the body hit row -> preview displays hit_context
+  // Click the body hit row -> preview displays hit_context with Markdown + code-block search highlights
   await evalJson(`(() => {
     const bodyRows = [...document.querySelectorAll('.hist-row')];
     bodyRows[bodyRows.length - 1].click();
   })()`)
-  await waitFor(`Boolean(document.querySelector('.hist-pv-hit-box .is-hit'))`, 'preview renders hit_context')
+  await waitFor(`Boolean(document.querySelector('.hist-pv-hit-box .is-hit .md-code pre .hist-mark'))`, 'preview renders hit_context with highlighted code block')
+  await checkGeometry('1440-zh-light-search-preview', { width: 1440, mobile: false, inPreview: true })
   await shot('1440-zh-light-search')
 
   // Check highlight contrast in light theme
@@ -1253,6 +1407,11 @@ try {
   assert.ok(!stoppedState.listText.includes('没有匹配'), `stopped search must NOT show noMatch (#8): ${stoppedState.listText}`)
   assert.ok(!stoppedState.footText.includes('全部'), `stopped search must NOT show checkedAll (#8): ${stoppedState.footText}`)
   assert.ok(stoppedState.retryBtn.includes('重新查找'), `stopped search must offer retry CTA (#8): ${stoppedState.retryBtn}`)
+  assert.equal(
+    await evalJson(`[...document.querySelectorAll('.hist-list button')].filter((b) => b.textContent.includes('重新查找')).length`),
+    1,
+    'after a stop: one way to search again',
+  )
   assert.ok((await getRequests()).some((r) => r.kind === 'body-cancel'), 'Stop button must notify host cancel endpoint')
 
   // Finding #8 (error case): failed body search -> shows error + retry, NEVER "没有匹配" or "已查全部"
@@ -1457,11 +1616,53 @@ try {
   await checkGeometry('390-zh-light-list', { width: 390, mobile: true, inPreview: false })
   await shot('390-zh-light-list')
 
-  // Check E19 at 390px: body hit <mark> inside .hist-row-t2 is completely visible without right-edge clipping
+  // Check E19 & Task A at 390px: first-message hit & body hit <mark> inside .hist-row-t2 stay completely visible
+  await setInputValue('.hist-search input', 'sdk-cli')
+  await waitFor(`document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent === 'sdk-cli'`, '390 zh first-message hit rendered')
+  assert.equal(await evalJson(`document.querySelector('.hist-row .hist-row-k-first')?.textContent || ''`), '开头：')
+  await checkMarkVisible('390px-zh-first-hit')
+
   await setInputValue('.hist-search input', 'PRAGMA')
   await dispatchKey({ key: 'Enter', code: 'Enter', keyCode: 13 })
   await waitFor(`document.querySelectorAll('.hist-mark').length >= 2`, '390 body hits rendered')
   await checkMarkVisible('390px')
+  // Round 3 Item 5 at 390px: long title hit centered and visible, full title in tooltip & sr-only
+  const title390 = await evalJson(`(() => {
+    const tt = [...document.querySelectorAll('.hist-row .hist-row-tt')].find((el) => el.querySelector('.hist-mark'));
+    if (!tt) return { ok: false, reason: 'no highlighted title' };
+    const tr = tt.getBoundingClientRect();
+    const mr = tt.querySelector('.hist-mark').getBoundingClientRect();
+    const fullTitle = tt.getAttribute('title') || '';
+    const srText = tt.querySelector('.sr-only')?.textContent || '';
+    return {
+      ok: mr.width > 0 && mr.left >= tr.left - 1 && mr.right <= tr.right + 1,
+      fullTitle,
+      srText,
+      mr: [Math.round(mr.left), Math.round(mr.right)],
+      tr: [Math.round(tr.left), Math.round(tr.right)],
+    };
+  })()`)
+  assert.equal(title390.ok, true, `390px long title hit must be visible (Item 5): ${JSON.stringify(title390)}`)
+  assert.ok(title390.fullTitle.includes('PRAGMA'), `390px title tooltip must contain full title: ${JSON.stringify(title390)}`)
+  assert.equal(title390.srText, title390.fullTitle, `390px cropped title must preserve full title in sr-only: ${JSON.stringify(title390)}`)
+
+  // Round 3 Item 6 at 390px: simultaneous parent-dir + repo hit keeps BOTH marks visible inside .hist-row-t3
+  await setInputValue('.hist-search input', 'corral-wt monorepo')
+  await waitFor(`document.querySelectorAll('.hist-row .hist-row-t3 .hist-mark').length >= 2`, '390 dual dir+repo marks rendered')
+  const dualDir390 = await evalJson(`(() => {
+    const t3 = document.querySelector('.hist-row .hist-row-t3');
+    if (!t3) return { ok: false, reason: 'missing t3' };
+    const pr = t3.getBoundingClientRect();
+    const marks = [...t3.querySelectorAll('.hist-mark')];
+    const texts = marks.map((m) => m.textContent);
+    const clipped = marks.filter((m) => {
+      const r = m.getBoundingClientRect();
+      return r.width <= 0 || r.left < pr.left - 1 || r.right > pr.right + 1;
+    }).map((m) => m.textContent);
+    return { ok: marks.length >= 2 && clipped.length === 0, texts, clipped };
+  })()`)
+  assert.equal(dualDir390.ok, true, `390px dual parent+repo dir hit must keep both marks visible (Item 6): ${JSON.stringify(dualDir390)}`)
+
   await shot('390-zh-light-search')
   await setInputValue('.hist-search input', '')
   await waitFor(`document.querySelectorAll('.hist-row').length >= 5`, '390 list restored')
@@ -1489,6 +1690,10 @@ try {
   await openHistory({ lang: 'en', theme: 'light', width: 390, height: 844, mobile: true })
   await checkGeometry('390-en-light-list', { width: 390, mobile: true, inPreview: false })
   await shot('390-en-light-list')
+  await setInputValue('.hist-search input', 'sdk-cli')
+  await waitFor(`document.querySelector('.hist-row .hist-row-t2 .hist-mark')?.textContent === 'sdk-cli'`, '390 en first-message hit rendered')
+  assert.equal(await evalJson(`document.querySelector('.hist-row .hist-row-k-first')?.textContent || ''`), 'First: ')
+  await checkMarkVisible('390px-en-first-hit')
 
   await openHistory({ lang: 'en', theme: 'dark', width: 390, height: 844, mobile: true })
   await evalJson(`document.querySelectorAll('.hist-row')[1].click()`)
@@ -1499,12 +1704,17 @@ try {
   assert.deepEqual(pageTrouble, [], `unexpected page exceptions: ${JSON.stringify(pageTrouble)}`)
   console.log('history dialog Chromium E2E & geometry matrix (390/820/1440 x zh/en x light/dark): all checks passed')
 } finally {
+  if (closeBrowserViaCDP) {
+    try {
+      await closeBrowserViaCDP()
+    } catch {}
+  }
   if (ws) {
     try {
       ws.close()
     } catch {}
   }
-  endBrowser()
-  server.close()
+  await closeHttpServer(server)
+  await stopProcessGroup(proc)
   removeTempDir(chromeUserDataDir)
 }

@@ -4701,16 +4701,35 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .new-agent-effort-trigger:disabled { opacity: 0.6; cursor: default; }
 .new-agent-model-val,
 .new-agent-effort-val {
-  display: inline-flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; overflow: hidden;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.new-agent-model-val:has(> :nth-child(2)) {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.new-agent-model-val:has(> .new-agent-model-origin),
+.new-agent-model-val.is-alias-mapped {
+  grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr);
+}
+.new-agent-effort-val:has(> .new-agent-model-origin) {
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
 }
 .new-agent-model-spin { flex: none; color: var(--fg-3); }
 .new-agent-model-val-text {
-  flex: 0 1 auto;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
-.new-agent-effort-val > .new-agent-model-val-text { flex: 0 0 auto; }
 .new-agent-model-origin {
-  flex: 0 99 auto; min-width: 0;
+  min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 400;
+}
+.new-agent-model-alias-target {
+  min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   color: var(--fg-3); font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 400;
 }
@@ -4722,6 +4741,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   flex: 1 1 auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.new-agent-picker-row.has-alias-map > .new-agent-picker-name { flex: 0 0 auto; max-width: 55%; }
+.new-agent-picker-row.has-alias-map > .new-agent-picker-meta { flex: 1 1 auto; }
 .new-agent-picker-row.is-effort > .new-agent-picker-name { flex: 0 0 auto; }
 .new-agent-picker-meta {
   flex: 0 1 auto; min-width: 0;
@@ -4742,6 +4763,12 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .new-agent-model-trigger .new-agent-model-origin,
   .new-agent-effort-trigger .new-agent-model-origin {
     display: none;
+  }
+  .new-agent-model-trigger .new-agent-model-val:has(> .new-agent-model-origin) {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .new-agent-effort-trigger .new-agent-effort-val:has(> .new-agent-model-origin) {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 @media (max-width: 520px) {
@@ -5238,6 +5265,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   min-width: 0;
 }
 .hist-row-tt {
+  position: relative;
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -5289,6 +5317,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   color: var(--fg-3);
   margin-right: 6px;
 }
+.hist-row-k-first {
+  margin-right: 0;
+}
 .hist-row-t3 {
   display: flex;
   align-items: center;
@@ -5300,15 +5331,39 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .hist-row-t3 > svg { flex: none; }
 .hist-row-proj {
+  flex: 1 1 auto;
   display: flex;
   align-items: baseline;
   gap: 4px;
   min-width: 0;
   overflow: hidden;
 }
+.hist-row-id {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+}
+.hist-row-id-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .hist-row-sep {
   flex: none;
   color: var(--fg-3);
+}
+.hist-row-dir-hit {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .hist-row-repo {
   flex: 0 1 auto;
@@ -5323,6 +5378,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.hist-row-proj.is-dual .hist-row-wt {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
 }
 .hist-mark {
   background: color-mix(in srgb, var(--warn) 26%, transparent);
@@ -5427,6 +5487,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 
 /* Right preview pane */
 .hist-pvw {
+  min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -5435,7 +5496,9 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .hist-pv {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 16px 20px;
@@ -5534,6 +5597,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
   font-size: var(--fs-sub);
   line-height: var(--lh-sub);
 }
@@ -5541,6 +5605,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
   border-radius: var(--r);
@@ -5564,8 +5630,42 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   overflow-wrap: anywhere;
 }
 .hist-pv-a {
+  min-width: 0;
+  max-width: 100%;
   color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.hist-pv-a p,
+.hist-pv-a ul,
+.hist-pv-a ol,
+.hist-pv-a .md-code,
+.hist-pv-a .md-table,
+.hist-pv-a blockquote {
+  margin: 0 0 8px;
+}
+.hist-pv-a h3,
+.hist-pv-a h4,
+.hist-pv-a h5,
+.hist-pv-a h6 {
+  margin: 12px 0 6px;
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+}
+.hist-pv-a .md-code,
+.hist-pv-a .md-table {
+  max-width: 100%;
+  min-width: 0;
+}
+.hist-pv-a .md-code pre code {
+  white-space: pre;
+}
+.hist-pv-a .md-fallback {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.hist-pv-a .md-link-hit {
+  color: var(--fg-3);
+  font-size: var(--fs-note);
   overflow-wrap: anywhere;
 }
 .hist-pv-u.is-hit,

@@ -7033,10 +7033,6 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
     }
   }, [folded, open, groups])
   const showBar = rows.length > SEARCH_FROM || !!query || !!search || !!showSearch || searchExpanded
-  const hasMixedMux = useMemo(
-    () => rows.some((r) => r.mux === 'herdr') && rows.some((r) => r.mux === 'tmux'),
-    [rows],
-  )
   const showOrder = Math.max(rows.length, totalCount ?? 0) > 1
   const orderDisabled = rows.length <= 1
   const showSearchTrigger = !showBar && Math.max(rows.length, totalCount ?? 0) > 0
@@ -7629,9 +7625,6 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
               <span className="convo-list-text">
                 <span className="convo-list-line">
                   <span className="convo-list-title mux-name">{r.title}</span>
-                  {(r.mux === 'tmux' || (r.mux === 'herdr' && hasMixedMux)) && (
-                    <MuxBadge kind={r.mux} size={12} className="convo-list-mux" />
-                  )}
                   {r.reconnecting && (
                     <span className="convo-list-reconnecting" title={t('convo.list.reconnecting')}>
                       {t('agents.reconnecting')}

@@ -26,9 +26,15 @@ var launchInfoAgentKinds = []string{"claude", "codex", "opencode", "agy", "devin
 // AgentModelPreview is the sanitized model + reasoning effort inferred for a
 // startable agent CLI from its host config files (or shell env when available).
 type AgentModelPreview struct {
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
-	Source string `json:"source,omitempty"` // "config" or "env"
+	Model        string            `json:"model,omitempty"`
+	Effort       string            `json:"effort,omitempty"`
+	Source       string            `json:"source,omitempty"`        // "config" or "env"
+	ModelEnv     string            `json:"model_env,omitempty"`     // fixed env var name when model came from env
+	EffortSource string            `json:"effort_source,omitempty"` // "config", "env", or "model"
+	EffortEnv    string            `json:"effort_env,omitempty"`    // "CLAUDE_CODE_EFFORT_LEVEL" when effort came from env
+	TopEffort    string            `json:"top_effort,omitempty"`    // Claude top-level settings effortLevel
+	AliasModels  map[string]string `json:"alias_models,omitempty"`  // Claude alias ("fable"|"opus"|"sonnet"|"haiku") -> env-mapped model
+	ModelEfforts map[string]string `json:"model_efforts,omitempty"` // Claude merged modelSettings[k].effortLevel
 }
 
 // AgentPreflightResult summarizes pre-launch readiness for a (session, dir) pair.
@@ -80,7 +86,20 @@ func cloneAgentLaunchInfo(in AgentLaunchInfo) AgentLaunchInfo {
 	if len(in.Models) > 0 {
 		out.Models = make(map[string]AgentModelPreview, len(in.Models))
 		for k, v := range in.Models {
-			out.Models[k] = v
+			cp := v
+			if len(v.AliasModels) > 0 {
+				cp.AliasModels = make(map[string]string, len(v.AliasModels))
+				for ak, av := range v.AliasModels {
+					cp.AliasModels[ak] = av
+				}
+			}
+			if len(v.ModelEfforts) > 0 {
+				cp.ModelEfforts = make(map[string]string, len(v.ModelEfforts))
+				for mk, mv := range v.ModelEfforts {
+					cp.ModelEfforts[mk] = mv
+				}
+			}
+			out.Models[k] = cp
 		}
 	}
 	if len(in.Preflight.Agents) > 0 {
@@ -161,6 +180,17 @@ var (
 		"sk-", "sk_", "pk_", "ghp_", "gho_", "github_pat_",
 		"xox", "akia", "aiza", "eyj", "ant-", "api_", "tok_", "secret",
 	}
+	launchAllowedClaudeModelEnvVars = map[string]bool{
+		"ANTHROPIC_MODEL":                true,
+		"ANTHROPIC_DEFAULT_FABLE_MODEL":  true,
+		"ANTHROPIC_DEFAULT_OPUS_MODEL":   true,
+		"ANTHROPIC_DEFAULT_SONNET_MODEL": true,
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL":  true,
+	}
+	launchAllowedClaudeEffortEnvVars = map[string]bool{
+		"CLAUDE_CODE_EFFORT_LEVEL": true,
+	}
+	launchClaudeAliases = []string{"fable", "opus", "sonnet", "haiku"}
 )
 
 // sanitizeLaunchEffort validates a reasoning effort level against the strict
@@ -457,7 +487,29 @@ def emit(k, v):
         sys.stdout.write(f'{NONCE} {k}={v}\n')
 
 # 1. Claude Code
-cm, ce, csrc = '', '', ''
+# Built-in alias targets and models whose top-level settings effortLevel does
+# not apply (they default to medium unless overridden by CLAUDE_CODE_EFFORT_LEVEL
+# or modelSettings). Verified against Claude Code 2.1.348; update this block
+# when Claude Code bumps its default alias targets.
+CLAUDE_BUILTIN_ALIASES = {
+    'fable': 'claude-fable-5-2',
+    'opus': 'claude-opus-5-5',
+    'sonnet': 'claude-sonnet-5-5',
+    'haiku': 'claude-haiku-5-5',
+}
+CLAUDE_ALIAS_ENV_VARS = {
+    'fable': 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+    'opus': 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+    'sonnet': 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+    'haiku': 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+}
+CLAUDE_ALIAS_RE = re.compile(r'^(fable|opus|sonnet|haiku)(\[1m\])?$', re.I)
+CLAUDE_DEFAULT_MEDIUM_RE = re.compile(r'(?:^|[/.])claude-(?:(?:opus|sonnet|haiku)-5-5|fable-5-2)(?:$|\[|-|@|:)', re.I)
+
+c_top_model = ''
+c_top_effort = ''
+c_set_env = {}
+c_model_efforts = {}
 for parent, root, name in (
     (HOME, os.path.join(HOME, '.claude'), 'settings.json'),
     (DIR, os.path.join(DIR, '.claude'), 'settings.json') if DIR else (None, None, None),
@@ -469,38 +521,123 @@ for parent, root, name in (
     if not d:
         continue
     lm = clean_model('claude', d.get('model', ''))
+    if lm:
+        c_top_model = lm
     le = clean_effort(d.get('effortLevel', ''))
+    if le:
+        c_top_effort = le
     env_d = d.get('env')
     if isinstance(env_d, dict):
-        em = clean_model('claude', env_d.get('ANTHROPIC_MODEL', ''))
-        if em:
-            lm = em
+        for ek in (
+            'ANTHROPIC_MODEL',
+            'ANTHROPIC_DEFAULT_FABLE_MODEL',
+            'ANTHROPIC_DEFAULT_OPUS_MODEL',
+            'ANTHROPIC_DEFAULT_SONNET_MODEL',
+            'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+        ):
+            ev = clean_model('claude', env_d.get(ek, ''))
+            if ev:
+                c_set_env[ek] = ev
         ee = clean_effort(env_d.get('CLAUDE_CODE_EFFORT_LEVEL', ''))
         if ee:
-            le = ee
-    if lm:
-        cm, csrc = lm, 'config'
-        ms = d.get('modelSettings')
-        if isinstance(ms, dict) and isinstance(ms.get(lm), dict):
-            me = clean_effort(ms[lm].get('effortLevel', ''))
-            if me:
-                le = me
-    if le:
-        ce = le
-        if not csrc:
-            csrc = 'config'
-env_m = clean_model('claude', os.environ.get('ANTHROPIC_MODEL', ''))
-if env_m:
-    cm, csrc = env_m, 'env'
-env_e = clean_effort(os.environ.get('CLAUDE_CODE_EFFORT_LEVEL', ''))
-if env_e:
-    ce = env_e
-    if not csrc:
-        csrc = 'env'
-if cm or ce:
+            c_set_env['CLAUDE_CODE_EFFORT_LEVEL'] = ee
+    ms = d.get('modelSettings')
+    if isinstance(ms, dict):
+        for mk, mv in ms.items():
+            if not isinstance(mv, dict):
+                continue
+            cmk = clean_model('claude', mk)
+            me = clean_effort(mv.get('effortLevel', ''))
+            if cmk and me:
+                c_model_efforts[cmk.lower()] = me
+
+def claude_env_model(k):
+    return c_set_env.get(k) or clean_model('claude', os.environ.get(k, ''))
+
+def claude_env_effort(k):
+    return c_set_env.get(k) or clean_effort(os.environ.get(k, ''))
+
+c_alias_env = {}
+for ak, evar in CLAUDE_ALIAS_ENV_VARS.items():
+    av = claude_env_model(evar)
+    if av:
+        c_alias_env[ak] = av
+
+c_raw_model = ''
+c_src = ''
+c_model_env = ''
+am_env = claude_env_model('ANTHROPIC_MODEL')
+if am_env:
+    c_raw_model = am_env
+    c_src = 'env'
+    c_model_env = 'ANTHROPIC_MODEL'
+elif c_top_model:
+    c_raw_model = c_top_model
+    c_src = 'config'
+
+cm = c_raw_model
+if c_raw_model:
+    m_alias = CLAUDE_ALIAS_RE.match(c_raw_model)
+    if m_alias:
+        ak = m_alias.group(1).lower()
+        has_1m = bool(m_alias.group(2))
+        if ak in c_alias_env:
+            target = c_alias_env[ak]
+            cand_m = (target + '[1m]') if (has_1m and not target.lower().endswith('[1m]')) else target
+            cm = clean_model('claude', cand_m) or target
+            c_src = 'env'
+            c_model_env = CLAUDE_ALIAS_ENV_VARS[ak]
+        else:
+            target = CLAUDE_BUILTIN_ALIASES[ak]
+            cm = (target + '[1m]') if has_1m else target
+
+def strip_1m(s):
+    return s[:-4] if s.lower().endswith('[1m]') else s
+
+ce = ''
+c_eff_src = ''
+c_eff_env = ''
+eff_env_val = claude_env_effort('CLAUDE_CODE_EFFORT_LEVEL')
+if eff_env_val:
+    ce = eff_env_val
+    c_eff_src = 'env'
+    c_eff_env = 'CLAUDE_CODE_EFFORT_LEVEL'
+elif cm:
+    for cand in (c_raw_model, strip_1m(c_raw_model), cm, strip_1m(cm)):
+        if cand and cand.lower() in c_model_efforts:
+            ce = c_model_efforts[cand.lower()]
+            c_eff_src = 'config'
+            break
+    if not ce:
+        if CLAUDE_DEFAULT_MEDIUM_RE.search(cm):
+            ce = 'medium'
+            c_eff_src = 'model'
+        elif c_top_effort:
+            ce = c_top_effort
+            c_eff_src = 'config'
+# (No model configured: Claude Code picks one itself, and the newest models
+# ignore the top-level effortLevel, so no level is claimed here.)
+
+if cm or ce or c_top_effort or c_alias_env or c_model_efforts:
     emit('model_claude', cm)
     emit('effort_claude', ce)
-    emit('src_claude', csrc or 'config')
+    if c_src:
+        emit('src_claude', c_src)
+    elif c_eff_src in ('config', 'env'):
+        emit('src_claude', c_eff_src)
+    emit('model_env_claude', c_model_env)
+    emit('effort_src_claude', c_eff_src)
+    emit('effort_env_claude', c_eff_env)
+    emit('top_effort_claude', c_top_effort)
+    for ak in ('fable', 'opus', 'sonnet', 'haiku'):
+        if ak in c_alias_env:
+            emit('alias_claude_' + ak, c_alias_env[ak])
+    ms_idx = 0
+    for mk, me in c_model_efforts.items():
+        if ms_idx >= 32:
+            break
+        emit(f'ms_claude_{ms_idx}', f'{mk} {me}')
+        ms_idx += 1
 
 # 2. Codex
 xm, xe = '', ''
@@ -629,6 +766,10 @@ lenv_ok=0
 lpath=
 cenv_m=
 cenv_ef=
+cenv_df=
+cenv_do=
+cenv_ds=
+cenv_dh=
 case "$shbase" in
   bash|zsh|sh|dash|ksh|ash|fish)
     if command -v timeout >/dev/null 2>&1; then
@@ -646,6 +787,10 @@ if [ -n "$lenv_out" ]; then
       lpath=
       cenv_m=
       cenv_ef=
+      cenv_df=
+      cenv_do=
+      cenv_ds=
+      cenv_dh=
     elif [ "$lenv_ln" = "$lenv_e" ]; then
       if [ "$lenv_in" = 1 ]; then
         lenv_ok=1
@@ -656,6 +801,10 @@ if [ -n "$lenv_out" ]; then
         PATH=*) lpath=${lenv_ln#PATH=} ;;
         ANTHROPIC_MODEL=*) cenv_m=${lenv_ln#ANTHROPIC_MODEL=} ;;
         CLAUDE_CODE_EFFORT_LEVEL=*) cenv_ef=${lenv_ln#CLAUDE_CODE_EFFORT_LEVEL=} ;;
+        ANTHROPIC_DEFAULT_FABLE_MODEL=*) cenv_df=${lenv_ln#ANTHROPIC_DEFAULT_FABLE_MODEL=} ;;
+        ANTHROPIC_DEFAULT_OPUS_MODEL=*) cenv_do=${lenv_ln#ANTHROPIC_DEFAULT_OPUS_MODEL=} ;;
+        ANTHROPIC_DEFAULT_SONNET_MODEL=*) cenv_ds=${lenv_ln#ANTHROPIC_DEFAULT_SONNET_MODEL=} ;;
+        ANTHROPIC_DEFAULT_HAIKU_MODEL=*) cenv_dh=${lenv_ln#ANTHROPIC_DEFAULT_HAIKU_MODEL=} ;;
       esac
     fi
   done <<EOF_LENV
@@ -671,18 +820,14 @@ fi
 export PATH
 say() { printf '\n%s %s=%s\n' "$N" "$1" "$2"; }
 if [ "$lenv_ok" = 1 ]; then
-  if [ -n "$cenv_m" ]; then
-    export ANTHROPIC_MODEL="$cenv_m"
-  else
-    unset ANTHROPIC_MODEL
-  fi
-  if [ -n "$cenv_ef" ]; then
-    export CLAUDE_CODE_EFFORT_LEVEL="$cenv_ef"
-  else
-    unset CLAUDE_CODE_EFFORT_LEVEL
-  fi
+  if [ -n "$cenv_m" ]; then export ANTHROPIC_MODEL="$cenv_m"; else unset ANTHROPIC_MODEL; fi
+  if [ -n "$cenv_ef" ]; then export CLAUDE_CODE_EFFORT_LEVEL="$cenv_ef"; else unset CLAUDE_CODE_EFFORT_LEVEL; fi
+  if [ -n "$cenv_df" ]; then export ANTHROPIC_DEFAULT_FABLE_MODEL="$cenv_df"; else unset ANTHROPIC_DEFAULT_FABLE_MODEL; fi
+  if [ -n "$cenv_do" ]; then export ANTHROPIC_DEFAULT_OPUS_MODEL="$cenv_do"; else unset ANTHROPIC_DEFAULT_OPUS_MODEL; fi
+  if [ -n "$cenv_ds" ]; then export ANTHROPIC_DEFAULT_SONNET_MODEL="$cenv_ds"; else unset ANTHROPIC_DEFAULT_SONNET_MODEL; fi
+  if [ -n "$cenv_dh" ]; then export ANTHROPIC_DEFAULT_HAIKU_MODEL="$cenv_dh"; else unset ANTHROPIC_DEFAULT_HAIKU_MODEL; fi
 else
-  unset ANTHROPIC_MODEL CLAUDE_CODE_EFFORT_LEVEL
+  unset ANTHROPIC_MODEL CLAUDE_CODE_EFFORT_LEVEL ANTHROPIC_DEFAULT_FABLE_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL
   say claude_env_unknown 1
 fi
 d=$raw_dir
@@ -855,17 +1000,86 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 	for _, k := range launchInfoAgentKinds {
 		m := sanitizeLaunchModel(k, kv["model_"+k])
 		e := sanitizeLaunchEffort(kv["effort_"+k])
-		if m == "" && e == "" {
+		if k != "claude" {
+			if m == "" && e == "" {
+				continue
+			}
+			src := "config"
+			if strings.TrimSpace(kv["src_"+k]) == "env" {
+				src = "env"
+			}
+			models[k] = AgentModelPreview{
+				Model:  m,
+				Effort: e,
+				Source: src,
+			}
 			continue
 		}
-		src := "config"
-		if strings.TrimSpace(kv["src_"+k]) == "env" {
+		topEff := sanitizeLaunchEffort(kv["top_effort_claude"])
+		var aliasModels map[string]string
+		for _, ak := range launchClaudeAliases {
+			if av := sanitizeLaunchModel("claude", kv["alias_claude_"+ak]); av != "" {
+				if aliasModels == nil {
+					aliasModels = map[string]string{}
+				}
+				aliasModels[ak] = av
+			}
+		}
+		var modelEfforts map[string]string
+		for key, rawVal := range kv {
+			if !strings.HasPrefix(key, "ms_claude_") {
+				continue
+			}
+			mkRaw, meRaw, hasSp := strings.Cut(strings.TrimSpace(rawVal), " ")
+			if !hasSp {
+				continue
+			}
+			mk := sanitizeLaunchModel("claude", mkRaw)
+			me := sanitizeLaunchEffort(meRaw)
+			if mk != "" && me != "" {
+				if modelEfforts == nil {
+					modelEfforts = map[string]string{}
+				}
+				modelEfforts[strings.ToLower(mk)] = me
+			}
+		}
+		if m == "" && e == "" && topEff == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
+			continue
+		}
+		src := ""
+		switch strings.TrimSpace(kv["src_claude"]) {
+		case "env":
 			src = "env"
+		case "config":
+			src = "config"
+		default:
+			if m != "" || e != "" {
+				src = "config"
+			}
+		}
+		modelEnv := strings.TrimSpace(kv["model_env_claude"])
+		if !launchAllowedClaudeModelEnvVars[modelEnv] {
+			modelEnv = ""
+		}
+		effSrc := ""
+		switch strings.TrimSpace(kv["effort_src_claude"]) {
+		case "env", "config", "model":
+			effSrc = strings.TrimSpace(kv["effort_src_claude"])
+		}
+		effEnv := strings.TrimSpace(kv["effort_env_claude"])
+		if !launchAllowedClaudeEffortEnvVars[effEnv] {
+			effEnv = ""
 		}
 		models[k] = AgentModelPreview{
-			Model:  m,
-			Effort: e,
-			Source: src,
+			Model:        m,
+			Effort:       e,
+			Source:       src,
+			ModelEnv:     modelEnv,
+			EffortSource: effSrc,
+			EffortEnv:    effEnv,
+			TopEffort:    topEff,
+			AliasModels:  aliasModels,
+			ModelEfforts: modelEfforts,
 		}
 	}
 	if len(models) > 0 {
