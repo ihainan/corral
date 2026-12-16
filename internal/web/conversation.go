@@ -7898,7 +7898,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					wantState = se.sem.FullHash
 				}
 			}
-			dupAnswered := time.Since(lock.at) < answeredFor && lock.repeats(b.Digest, strings.TrimSpace(b.Session), wantInst, wantState)
+			dupAnswered := time.Since(lock.at) < answeredFor && lock.repeats(b.Digest, s.dedupAgentSession(b.Session), wantInst, wantState)
 			if dupAnswered {
 				reason = "already_answered"
 				writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
@@ -8466,6 +8466,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	semPromptKind := ""
 	semPromptTool := ""
 	semInstanceID := ""
+	liveCodexCellID := ""
 	semChoiceLabel := ""
 	semToolName := ""
 	semCommand := ""
@@ -8812,7 +8813,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			var initialCodexMatch convo.CodexInstanceMatch
 			if front.agent == "codex" {
 				wantCallID := s.normalizeInstanceID(b.InstanceID)
-				cxMatch := s.verifyCodexLiveCall(ctx, sess, b.Pane, front.log, wantCallID)
+				cxMatch, cxCellID := s.verifyCodexLiveCallWithCell(ctx, sess, b.Pane, front.log, wantCallID)
 				initialCodexMatch = cxMatch
 				switch cxMatch.Status {
 				case convo.InstanceAnswered:
@@ -8840,6 +8841,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						return
 					}
 					liveCodexCallID = cxMatch.CallID
+					liveCodexCellID = cxCellID
 					semInstanceID = cxMatch.CallID
 					if cxMatch.Name != "" {
 						semToolName = cxMatch.Name
@@ -8862,7 +8864,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				}
 				if answer != nil && time.Since(answer.at) < answeredFor && semInstanceID != "" {
 					candState := codexDedupStateHash(replyScreenText, b.Keys, text)
-					if answer.repeats(b.Digest, strings.TrimSpace(front.sid), semInstanceID, candState) {
+					if answer.repeats(b.Digest, s.dedupAgentSession(front.sid), semInstanceID, candState) {
 						ended.Done()
 						reason = "already_answered"
 						writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
@@ -8998,7 +9000,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					}
 					codexDedupState = codexDedupStateHash(initialReplyScreen, b.Keys, text)
 					if answer != nil && time.Since(answer.at) < answeredFor &&
-						(answer.repeats(b.Digest, strings.TrimSpace(front.sid), semInstanceID, codexDedupState) || answer.repeats(liveReplyDigest, strings.TrimSpace(front.sid), semInstanceID, codexDedupState)) {
+						(answer.repeats(b.Digest, s.dedupAgentSession(front.sid), semInstanceID, codexDedupState) || answer.repeats(liveReplyDigest, s.dedupAgentSession(front.sid), semInstanceID, codexDedupState)) {
 						ended.Done()
 						reason = "already_answered"
 						writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
@@ -9615,7 +9617,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		})
 	}
 	var preSubmitCursor logReceiptCursor
-	if s.approvalReceiptsOn() && what == "reply" && semInstanceID != "" {
+	if s.approvalReceiptsOn() && what == "reply" && !b.Fill && semInstanceID != "" {
 		if _, _, ok := isApprovalReceiptEligibleReply(front.agent, semToolName, b.Keys, text); ok {
 			receiptLogPath := front.log
 			if receiptLogPath == "" {
@@ -9888,7 +9890,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			}
 			dedupState = codexDedupState
 		}
-		answer.record(b.Digest, liveReplyDigest, strings.TrimSpace(front.sid), semInstanceID, dedupState, time.Now())
+		answer.record(b.Digest, liveReplyDigest, s.dedupAgentSession(front.sid), semInstanceID, dedupState, time.Now())
 		if front.agent == "codex" {
 			if semInstanceID != "" {
 				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), semInstanceID)
@@ -9929,7 +9931,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			s.waitAlerts.resetApprovalCount(tag)
 			s.waitAlerts.resetDoneCount(tag)
 		}
-		if what == "reply" && semInstanceID != "" {
+		if what == "reply" && !b.Fill && semInstanceID != "" {
 			if choiceKey, isFreeTextAnswer, ok := isApprovalReceiptEligibleReply(front.agent, semToolName, b.Keys, text); ok {
 				choiceLabel := ""
 				intendedVerdict := ""
@@ -9973,6 +9975,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					choiceKey:       choiceKey,
 					choiceLabel:     choiceLabel,
 					intendedVerdict: intendedVerdict,
+					initialCellID:   liveCodexCellID,
 					cursor:          preSubmitCursor,
 					expectedPID:     front.pid,
 					expectedStart:   front.start,

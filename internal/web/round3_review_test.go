@@ -209,7 +209,10 @@ func TestRound3Item6And9_DefaultOffVsEnabledVerbatimEndToEndReply(t *testing.T) 
 		h.srv.approvalReceiptsEnabled = enabled
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "session_id": codexSID}}
+		hd.agents = []any{map[string]any{
+			"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked",
+			"agent_session": map[string]any{"source": "herdr:codex", "agent": "codex", "value": codexSID},
+		}}
 		hd.setScreen(screen)
 		base, sessID := herdrReplyEnv(t, h, admin, hd)
 
@@ -222,6 +225,7 @@ func TestRound3Item6And9_DefaultOffVsEnabledVerbatimEndToEndReply(t *testing.T) 
 			if inst != "x" {
 				t.Fatalf("default-off screen instance_id = %q, want trimmed \"x\"", inst)
 			}
+			readsBeforeReply := logReads.Load()
 			rr := admin.do("POST", base+"reply", map[string]any{
 				"digest":      dig,
 				"instance_id": " x ",
@@ -229,7 +233,16 @@ func TestRound3Item6And9_DefaultOffVsEnabledVerbatimEndToEndReply(t *testing.T) 
 				"choice":      "Yes, proceed (y)",
 			})
 			mustStatus(t, rr, http.StatusOK, "default-off reply accepts trimmed call_id")
+			readsAfterReply := logReads.Load()
 			h.srv.receiptVerifyWg.Wait()
+			if gotAfterWait := logReads.Load(); gotAfterWait != readsAfterReply {
+				t.Fatalf("default-off reply must trigger 0 background log poll reads after HTTP return, got %d -> %d", readsAfterReply, gotAfterWait)
+			}
+			// Baseline b2267e81 herdr Codex reply performs 2 verifyCodexLiveCall reads
+			// (initial + pre-enter final check) and 0 cursor-snapshot reads.
+			if delta := readsAfterReply - readsBeforeReply; delta != 2 {
+				t.Fatalf("default-off reply logReads delta = %d (want exactly 2 baseline verify reads, 0 cursor reads)", delta)
+			}
 			list, err := h.store.ListApprovalReceipts(context.Background(), sessID, "w1:p1", codexSID, 30)
 			if err != nil || len(list) != 0 {
 				t.Fatalf("default-off must write 0 receipts, got (%+v, %v)", list, err)
@@ -334,10 +347,20 @@ func TestRound3Item7_HerdrCodexReceiptUsesLiveFrontSIDNotStalePane(t *testing.T)
 	h.srv.approvalReceiptsEnabled = true
 	admin := h.admin()
 	hd := newFakeHerdr(t)
-	// Stale herdr cache reports staleSID, while live front is liveSID!
-	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "session_id": staleSID}}
+	// Stale herdr cache reports staleSID via real agent_session object, while live front is liveSID!
+	hd.agents = []any{map[string]any{
+		"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked",
+		"agent_session": map[string]any{"source": "herdr:codex", "agent": "codex", "value": staleSID},
+	}}
 	hd.setScreen(screen)
 	base, sessID := herdrReplyEnv(t, h, admin, hd)
+
+	// N6: Wait for herdr watcher snapshot and assert cached herdr pane genuinely
+	// resolves to staleSID via agentSession(hp) before submit.
+	eventually(t, "herdr pane cache resolves to staleSID", func() bool {
+		hpCached, okCached := h.srv.herdrSocks.paneOf(sessID, "w1:p1")
+		return okCached && agentSession(hpCached) == staleSID
+	})
 
 	sr := admin.do("GET", base+"screen", nil)
 	mustStatus(t, sr, http.StatusOK, "screen")
@@ -522,7 +545,10 @@ func TestRound3Item10_ProcChangeAfterLogReadAbortsReceiptWrite(t *testing.T) {
 	h.srv.approvalReceiptsEnabled = true
 	admin := h.admin()
 	hd := newFakeHerdr(t)
-	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "session_id": codexSID}}
+	hd.agents = []any{map[string]any{
+		"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked",
+		"agent_session": map[string]any{"source": "herdr:codex", "agent": "codex", "value": codexSID},
+	}}
 	hd.setScreen(screen)
 	base, sessID := herdrReplyEnv(t, h, admin, hd)
 
@@ -602,7 +628,10 @@ func TestRound3Item12_FreeTextQuestionAnswerCapturesCursorAndWritesAnsweredNoBod
 	h.srv.approvalReceiptsEnabled = true
 	admin := h.admin()
 	hd := newFakeHerdr(t)
-	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "session_id": codexSID}}
+	hd.agents = []any{map[string]any{
+		"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked",
+		"agent_session": map[string]any{"source": "herdr:codex", "agent": "codex", "value": codexSID},
+	}}
 	hd.setScreen(qScreen)
 	base, sessID := herdrReplyEnv(t, h, admin, hd)
 
@@ -671,7 +700,7 @@ func TestRound3Item13_QuestionOptionNoHasAnsweredIntentNotDenied(t *testing.T) {
 		"Enter to select · ↑/↓ to navigate · Esc to cancel",
 	}, "\n")
 	logPending := `{"type":"assistant","cwd":"/home/dev/sample-project","message":{"content":[{"type":"tool_use","id":"toolu_ask_no_13","name":"AskUserQuestion","input":{"questions":[{"question":"Deploy to staging now?","header":"Deploy","options":[{"label":"Yes","description":""},{"label":"No","description":""}]}]}}]}}` + "\n"
-	logAnswered := logPending + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_ask_no_13","content":"User has answered your questions: \"Deploy to staging now?\"=\"No\""}]}}` + "\n"
+	logAnswered := logPending + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_ask_no_13","content":"User has answered your questions: \"Deploy to staging now?\"=\"No\""}]},"toolUseResult":{"answers":{"Deploy to staging now?":"No"}}}` + "\n"
 
 	fSem := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), askScreen, logPending)
 	fSem.env.srv.approvalReceiptsEnabled = true
@@ -795,7 +824,6 @@ func TestRound3Item15_AlertWaitingPopulatesAgentSessionAndEndIfMatchStrict(t *te
 	if err != nil {
 		t.Fatalf("terms.Get: %v", err)
 	}
-	sess.Persistence = store.PersistHerdr
 	h.srv.herdrSocks.set(sess.ID, hd.path)
 	// Seed convo state so resolveClaudeLogForPane resolves logPath for toolu_alert_15.
 	h.srv.convos.mu.Lock()

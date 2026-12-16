@@ -2776,11 +2776,28 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 	delete(c.tools, b.ToolUseID)
 }
 
-// isClaudeRejectedResult reports whether a Claude Code error tool_result came
-// from the user declining/rejecting tool execution rather than a runtime error.
-// Output starting with "Exit code N" proves the command ran and is never
-// classified as user rejection, even if command output mentions rejection words.
+// isClaudeRejectedResult preserves the baseline (b2267e81) conversation
+// parser rejection heuristic for Tool.Rejected display in normal chats.
 func isClaudeRejectedResult(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "the user doesn't want to proceed with this tool use") ||
+		strings.Contains(low, "user rejected tool use") ||
+		strings.Contains(low, "user declined") ||
+		strings.Contains(low, "rejected by user") ||
+		strings.Contains(low, "rejected by the user") ||
+		strings.Contains(low, "denied by user") ||
+		strings.Contains(low, "denied by the user") ||
+		(strings.Contains(low, "permission to use ") && strings.Contains(low, "has been denied"))
+}
+
+// isClaudeReceiptRejectedResult is the strict rejection predicate used ONLY by
+// v2 approval receipt classification: output starting with "Exit code N" proves
+// the command ran (never denied), and rejection text must match a fixed Claude
+// rejection prefix rather than an arbitrary substring inside command stdout.
+func isClaudeReceiptRejectedResult(text string) bool {
 	s := strings.TrimSpace(text)
 	if s == "" {
 		return false

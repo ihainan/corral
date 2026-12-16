@@ -3729,12 +3729,49 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	var savedReceipt store.ApprovalReceipt
 	var recErr error
 	rpcAgentSession := strings.TrimSpace(lookup.req.SessionID)
-	rpcPane := pane
-	if rpcPane == "" && reqAgent != proto.PermissionAgentOpenCode {
+	// Item 18: Authoritative pane binding for RPC receipts.
+	//   - OpenCode: pane was already verified live by authorizeOpenCodePermission.
+	//   - Codex: launch token binds TmuxPane/Pane (or verified live on tmux).
+	//   - Claude: ONLY use the signed launch token's bound pane; if the launch
+	//     token has no pane binding, never trust an unverified client-supplied
+	//     pane string unless live tmux pane access AND live pane conversation
+	//     state prove that pane belongs to this Claude session.
+	rpcPane := ""
+	switch reqAgent {
+	case proto.PermissionAgentOpenCode:
+		rpcPane = pane
+	case proto.PermissionAgentCodex:
 		if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
 			rpcPane = tp
 		} else if hp := strings.TrimSpace(target.Pane); hp != "" {
 			rpcPane = hp
+		} else if pane != "" && sess.CurrentPersistence() == "tmux" {
+			rpcPane = pane
+		}
+	default:
+		if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
+			rpcPane = tp
+		} else if hp := strings.TrimSpace(target.Pane); hp != "" {
+			rpcPane = hp
+		} else if pane != "" && rpcAgentSession != "" && sess.CurrentPersistence() == "tmux" {
+			if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+				st.mu.Lock()
+				stAgent := st.agent
+				if stAgent == "" && st.bind != nil {
+					stAgent = st.bind.Agent
+				}
+				stSID := strings.TrimSpace(st.sid)
+				if stSID == "" && st.bind != nil {
+					stSID = strings.TrimSpace(st.bind.Session)
+				}
+				stReason := st.reason
+				st.mu.Unlock()
+				if stReason == "" && stAgent == proto.PermissionAgentClaude && strings.EqualFold(stSID, rpcAgentSession) {
+					if s.verifyTmuxPaneAccessLive(r.Context(), sess, pane) == nil {
+						rpcPane = pane
+					}
+				}
+			}
 		}
 	}
 	if rpcAgentSession != "" && rpcPane != "" && (resolvedBy == "" || resolvedBy == "corral") {

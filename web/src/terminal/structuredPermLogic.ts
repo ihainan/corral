@@ -1035,3 +1035,83 @@ export function isFallbackOutcome(outcome: ConvoPermissionOutcome | undefined | 
   const kind = classifyPermissionOutcome(outcome)
   return kind === 'moved_to_terminal' || kind === 'fallback_timeout' || kind === 'fallback_released' || kind === 'fallback_disconnected'
 }
+
+export const PERM_OUTCOME_TTL_MS = 25_000
+
+export interface StructuredCardCtx {
+  sessionId: string
+  pane?: string
+  agentSession?: string
+  requestId: string
+}
+
+export function sameStructuredSessionCtx(
+  a: { sessionId: string; pane?: string; agentSession?: string },
+  b: { sessionId: string; pane?: string; agentSession?: string },
+): boolean {
+  return (
+    a.sessionId === b.sessionId &&
+    (a.pane ?? '') === (b.pane ?? '') &&
+    (a.agentSession ?? '') === (b.agentSession ?? '')
+  )
+}
+
+export function sameStructuredCardCtx(a: StructuredCardCtx, b: StructuredCardCtx): boolean {
+  return sameStructuredSessionCtx(a, b) && a.requestId === b.requestId
+}
+
+export function latestConvoEntryMs(entries: readonly { ts?: string; gone?: boolean }[] | undefined): number {
+  if (!entries || entries.length === 0) return 0
+  let maxMs = 0
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (!e || e.gone || !e.ts) continue
+    const ms = Date.parse(e.ts)
+    if (Number.isFinite(ms) && ms > maxMs) {
+      maxMs = ms
+    }
+  }
+  return maxMs
+}
+
+export interface OutcomeFreshnessOpts {
+  nowMs: number
+  latestEntryMs?: number
+  agentRunning?: boolean
+  ttlMs?: number
+}
+
+export function isPermissionOutcomeActive(
+  outcome: ConvoPermissionOutcome | undefined | null,
+  opts: OutcomeFreshnessOpts,
+): boolean {
+  if (!outcome || !outcome.reason) return false
+  const ttl = opts.ttlMs ?? PERM_OUTCOME_TTL_MS
+  if (outcome.at_ms > 0) {
+    if (opts.nowMs - outcome.at_ms >= ttl) return false
+    if ((opts.latestEntryMs ?? 0) > outcome.at_ms) return false
+  }
+  if (opts.agentRunning) return false
+  return true
+}
+
+export function resolveActivePermissionOutcome(
+  prev: ConvoPermissionOutcome | undefined,
+  incoming: ConvoPermissionOutcome | undefined,
+  opts: OutcomeFreshnessOpts,
+): ConvoPermissionOutcome | undefined {
+  if (!incoming || !isPermissionOutcomeActive(incoming, opts)) return undefined
+  if (prev && prev.id === incoming.id && prev.reason === incoming.reason && prev.at_ms === incoming.at_ms) {
+    return prev
+  }
+  return incoming
+}
+
+export function isLocalResolvedStatusActive(resolvedAtMs: number, opts: OutcomeFreshnessOpts): boolean {
+  if (resolvedAtMs <= 0) return false
+  const ttl = opts.ttlMs ?? PERM_OUTCOME_TTL_MS
+  if (opts.nowMs - resolvedAtMs >= ttl) return false
+  if ((opts.latestEntryMs ?? 0) > resolvedAtMs) return false
+  if (opts.agentRunning) return false
+  return true
+}

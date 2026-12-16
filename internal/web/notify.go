@@ -3160,11 +3160,22 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 				al.promptTool = sem.ToolName
 				al.logPath = logPath
 				al.releasedSubagentID = relID
-				if al.agentSession == "" && logPath != "" {
+				// Item 15: agentSession MUST come from the exact same authoritative
+				// source as instanceID. When resolved from a Claude session log,
+				// bind al.agentSession to that log's UUID (overriding stale herdr
+				// cache); if consistency cannot be proven, clear al.agentSession so
+				// receipt auto-retraction is disabled (fail closed).
+				if relID != "" {
+					al.agentSession = ""
+				} else if logPath != "" {
 					base := logPath[strings.LastIndexByte(logPath, '/')+1:]
 					if sid := strings.TrimSuffix(base, ".jsonl"); convoUUID.MatchString(sid) {
 						al.agentSession = sid
+					} else {
+						al.agentSession = ""
 					}
+				} else {
+					al.agentSession = ""
 				}
 			}
 		}

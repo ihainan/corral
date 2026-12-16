@@ -6,7 +6,7 @@ import { choiceText } from './askText'
 import type { ConvoPermissionRequest } from './conversation'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { normalizeInlineText } from './sendText'
-import { buildApprovalField } from './structuredPermLogic'
+import { buildApprovalField, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS, sameStructuredCardCtx } from './structuredPermLogic'
 import {
   buildOpenCodeFormAnswer,
   classifyOpenCodePermSubmitError,
@@ -80,6 +80,8 @@ export function OpenCodePermissionCard({
   agentSession,
   request,
   externalReceipt,
+  latestEntryMs,
+  agentRunning,
   onReceiptConfirmed,
   onAct,
   onDone,
@@ -89,6 +91,8 @@ export function OpenCodePermissionCard({
   agentSession?: string
   request: ConvoPermissionRequest
   externalReceipt?: PushApprovalReceipt | null
+  latestEntryMs?: number
+  agentRunning?: boolean
   onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
@@ -98,7 +102,19 @@ export function OpenCodePermissionCard({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [resolvedStatus, setResolvedStatus] = useState('')
+  const [resolvedAtMs, setResolvedAtMs] = useState(0)
+  const [resolvedWarn, setResolvedWarn] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const onDoneRef = useRef(onDone)
+  onDoneRef.current = onDone
   const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
   liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
   const [expired, setExpired] = useState(() => {
@@ -113,12 +129,16 @@ export function OpenCodePermissionCard({
   const [fieldErrors, setFieldErrors] = useState<Record<string, OpenCodeFieldErrorCode>>({})
 
   useEffect(() => {
+    const now = Date.now()
     setBusy(false)
     setError('')
-    const dl = openCodePermDeadlineMs(request, Date.now())
-    const alreadyExpired = dl > 0 && Date.now() >= dl
+    const dl = openCodePermDeadlineMs(request, now)
+    const alreadyExpired = dl > 0 && now >= dl
     setExpired(alreadyExpired)
     setResolvedStatus(alreadyExpired ? t('permHook.alreadyElsewhereOrExpired') : '')
+    setResolvedAtMs(alreadyExpired ? now : 0)
+    setResolvedWarn(alreadyExpired)
+    setNowMs(now)
     setReceipt(null)
     setRejectNote('')
     setResourcesExpanded(false)
@@ -126,18 +146,28 @@ export function OpenCodePermissionCard({
     const nextForm = parseOpenCodeForm(request)
     setDraft(nextForm ? createOpenCodeFormDraft(nextForm.fields) : { values: {}, rawNumbers: {}, customText: {} })
     if (alreadyExpired) {
-      onDone?.('timeout')
+      onDoneRef.current?.('timeout')
       return
     }
     if (dl <= 0) return
-    const waitMs = Math.max(0, dl - Date.now())
+    const waitMs = Math.max(0, dl - now)
     const timer = window.setTimeout(() => {
+      const expiredAt = Date.now()
       setExpired(true)
       setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
-      onDone?.('timeout')
+      setResolvedAtMs(expiredAt)
+      setResolvedWarn(true)
+      onDoneRef.current?.('timeout')
     }, waitMs)
     return () => window.clearTimeout(timer)
-  }, [request.id, request.expires_at_ms, request.remaining_ms])
+  }, [sessionId, pane, agentSession, request.id, request.expires_at_ms, request.remaining_ms])
+
+  useEffect(() => {
+    if (!resolvedStatus || resolvedAtMs <= 0) return
+    const waitMs = Math.max(0, resolvedAtMs + PERM_OUTCOME_TTL_MS - Date.now())
+    const timer = window.setTimeout(() => setNowMs(Date.now()), waitMs + 50)
+    return () => window.clearTimeout(timer)
+  }, [resolvedStatus, resolvedAtMs])
 
   const controlsDisabled = busy || expired
 
@@ -147,12 +177,14 @@ export function OpenCodePermissionCard({
       const action = classifyOpenCodePermSubmitError(e.code, by)
       if (action.collapse && action.statusKey) {
         setResolvedStatus(t(action.statusKey))
-        onDone?.(action.doneReason ?? 'closed')
+        setResolvedAtMs(Date.now())
+        setResolvedWarn(by !== 'corral' && by !== 'terminal')
+        onDoneRef.current?.(action.doneReason ?? 'closed')
         return
       }
       if (action.errorKey) {
         setError(t(action.errorKey))
-        if (action.doneReason) onDone?.(action.doneReason)
+        if (action.doneReason) onDoneRef.current?.(action.doneReason)
         return
       }
     }
@@ -165,48 +197,62 @@ export function OpenCodePermissionCard({
     answer?: Record<string, OpenCodeFormValue>
   }) => {
     if (controlsDisabled) return
+    const reqCtx = { ...liveReceiptCtxRef.current }
     onAct?.()
     setBusy(true)
     setError('')
     try {
-      const res = await api<PermissionDecideResponse>('POST', `/api/sessions/${sessionId}/conversation/permission`, {
-        request_id: request.id,
-        ...(pane ? { pane } : {}),
+      const res = await api<PermissionDecideResponse>('POST', `/api/sessions/${reqCtx.sessionId}/conversation/permission`, {
+        request_id: reqCtx.requestId,
+        ...(reqCtx.pane ? { pane: reqCtx.pane } : {}),
         ...body,
       })
+      if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
       if (res.receipt && receiptMatchesStructuredRequest(res.receipt, liveReceiptCtxRef.current)) {
         setReceipt(res.receipt)
         onReceiptConfirmed?.(res.receipt)
       }
       setResolvedStatus(t('permHook.answeredHere'))
-      onDone?.(res.resolved_by ?? 'corral')
+      setResolvedAtMs(Date.now())
+      setResolvedWarn(false)
+      onDoneRef.current?.(res.resolved_by ?? 'corral')
     } catch (e) {
+      if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
       handleActionError(e)
     } finally {
-      setBusy(false)
+      if (mountedRef.current && sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) {
+        setBusy(false)
+      }
     }
   }
 
   const releaseToTerminal = async () => {
     if (controlsDisabled) return
+    const reqCtx = { ...liveReceiptCtxRef.current }
     onAct?.()
     setBusy(true)
     setError('')
     try {
       const res = await api<PermissionReleaseResponse>(
         'POST',
-        `/api/sessions/${sessionId}/conversation/permission/release`,
+        `/api/sessions/${reqCtx.sessionId}/conversation/permission/release`,
         {
-          request_id: request.id,
-          ...(pane ? { pane } : {}),
+          request_id: reqCtx.requestId,
+          ...(reqCtx.pane ? { pane: reqCtx.pane } : {}),
         },
       )
+      if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
       setResolvedStatus(t('permHook.movedToTerminal'))
-      onDone?.(res.resolved_by ?? 'to_terminal')
+      setResolvedAtMs(Date.now())
+      setResolvedWarn(true)
+      onDoneRef.current?.(res.resolved_by ?? 'to_terminal')
     } catch (e) {
+      if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
       handleActionError(e)
     } finally {
-      setBusy(false)
+      if (mountedRef.current && sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) {
+        setBusy(false)
+      }
     }
   }
 
@@ -223,16 +269,35 @@ export function OpenCodePermissionCard({
   if (activeReceipt) {
     return (
       <div className="convo-ask-receipt" role="status">
-        {formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)}
+        <svg className="convo-ask-receipt-ic" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
+          <path d="M5.2 8.2l1.9 1.9 3.7-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <span>{formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)}</span>
       </div>
     )
   }
 
   if (resolvedStatus) {
+    if (!isLocalResolvedStatusActive(resolvedAtMs, { nowMs: Math.max(nowMs, Date.now()), latestEntryMs, agentRunning })) {
+      return null
+    }
     return (
-      <p className="convo-ask-sent" role="status">
-        {resolvedStatus}
-      </p>
+      <div className={resolvedWarn ? 'convo-ask-receipt is-warn' : 'convo-ask-receipt'} role="status">
+        {resolvedWarn ? (
+          <svg className="convo-ask-receipt-ic" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
+            <path d="M8 4.8v3.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            <circle cx="8" cy="11.2" r="0.85" fill="currentColor" />
+          </svg>
+        ) : (
+          <svg className="convo-ask-receipt-ic" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
+            <path d="M5.2 8.2l1.9 1.9 3.7-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        )}
+        <span>{resolvedStatus}</span>
+      </div>
     )
   }
 

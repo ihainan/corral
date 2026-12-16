@@ -204,7 +204,7 @@ func (r *gatedRun) verifySemInstanceFor(sem *convo.PromptSemantic) (convo.Claude
 			tool = sem.ToolName
 		}
 	}
-	chk := convo.VerifyClaudeToolUsePending(tail, r.pg.semInstanceID, kind, tool)
+	chk := convo.VerifyClaudeToolUsePendingVerbatim(tail, r.pg.semInstanceID, kind, tool)
 	r.recordLogExpected(chk)
 	switch chk.Status {
 	case convo.InstanceOK:

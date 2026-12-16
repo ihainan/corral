@@ -24,7 +24,8 @@ import { AskHookHint, asksFromScreen } from './askHook'
 import { keepShown, steadily } from './steadyReply'
 import { normalizeInlineText } from './sendText'
 import { codexAnswerWith, MaybeAnswered, NotAsShown as CodexNotAsShown } from './codexAnswer'
-import { formatScreenSubagentHeading } from './structuredPermLogic'
+import { formatScreenSubagentHeading, isLocalResolvedStatusActive, PERM_OUTCOME_TTL_MS } from './structuredPermLogic'
+import { ApprovalStatusRow } from './structuredPermCard'
 import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
 import type { PushApprovalReceipt } from './pushEventsLogic'
@@ -1048,6 +1049,8 @@ export function InlineReply({
   target,
   externalReceipt,
   agentSession,
+  latestEntryMs,
+  agentRunning,
   onLoaded,
   resizedAt,
   active = true,
@@ -1065,6 +1068,8 @@ export function InlineReply({
   target: ReplyTarget
   externalReceipt?: PushApprovalReceipt | null
   agentSession?: string
+  latestEntryMs?: number
+  agentRunning?: boolean
   onLoaded?: () => void
   resizedAt?: number
   active?: boolean
@@ -1098,17 +1103,40 @@ export function InlineReply({
     },
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
+  const markSentRef = useRef<(digest: string) => void>(() => {})
   const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
-    onSent: () => setSent(answered.current),
+    onSent: () => markSentRef.current(answered.current),
     onRefreshStatus,
     onNotWaitingDismiss: onNotWaiting,
     guard: submitGuard,
     isBusy: () => isCardBusyRef.current(),
     quiet: true,
   })
+  const [sentAtMs, setSentAtMs] = useState(0)
+  const [sentNowMs, setSentNowMs] = useState(() => Date.now())
+  const markSent = (digest: string) => {
+    const now = Date.now()
+    setSent(digest)
+    setSentAtMs(now)
+    setSentNowMs(now)
+  }
+  markSentRef.current = markSent
+  const clearSent = () => {
+    setSent(null)
+    setSentAtMs(0)
+  }
+  useEffect(() => {
+    if (sent === null || sentAtMs <= 0) return
+    const now = Date.now()
+    setSentNowMs(now)
+    const wait = PERM_OUTCOME_TTL_MS - (now - sentAtMs)
+    if (wait <= 0) return
+    const timer = window.setTimeout(() => setSentNowMs(Date.now()), wait + 50)
+    return () => window.clearTimeout(timer)
+  }, [sent, sentAtMs])
   const loadRef = useRef(load)
   loadRef.current = load
   // Only show a server-confirmed receipt (backed by hard log result or
@@ -1148,7 +1176,7 @@ export function InlineReply({
     ownWords(target, screen, permissionAmend(n, yes), words, stillHere)
       .then(() => {
         answered.current = on
-        setSent(on)
+        markSent(on)
       })
       .catch((e) => {
         submitGuard.reset?.()
@@ -1192,7 +1220,7 @@ export function InlineReply({
       .then(() => {
         clearIf(words)
         answered.current = on
-        setSent(on)
+        markSent(on)
       })
       .catch((e) => {
         submitGuard.reset?.()
@@ -1237,7 +1265,7 @@ export function InlineReply({
     screen,
     setScreen,
     load,
-    () => setSent(answered.current),
+    () => markSent(answered.current),
     logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')),
     act,
     { onNotWaiting: () => void handleNotWaiting(), onPaneOwnership: readSessionsNow, guard: submitGuard, isBusy: () => isCardBusyRef.current() },
@@ -1292,7 +1320,7 @@ export function InlineReply({
     otherReads.current = screen.digest === sent ? 0 : otherReads.current + 1
     if (otherReads.current > 0 && (opts.length > 0 || otherReads.current >= 2)) {
       otherReads.current = 0
-      setSent(null)
+      clearSent()
     }
   }, [sent, screen, opts.length])
   const pre = useRef<HTMLPreElement>(null)
@@ -1457,12 +1485,13 @@ export function InlineReply({
   if (notWaitingState === 'dismissed') return null
   if (activeReceipt) {
     return (
-      <div className="convo-ask-receipt" role="status">
-        {formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)}
-      </div>
+      <ApprovalStatusRow text={formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)} />
     )
   }
-  if (sent !== null) return <p className="convo-ask-sent" role="status">{t('convo.answeredHere')}</p>
+  if (sent !== null) {
+    if (!isLocalResolvedStatusActive(sentAtMs, { nowMs: sentNowMs, latestEntryMs, agentRunning })) return null
+    return <ApprovalStatusRow text={t('convo.answeredHere')} />
+  }
   if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
   // Errors are rendered at the top of the bottom-anchored card so option buttons
   // never shift upward underneath the pointer on failure.
@@ -1540,7 +1569,7 @@ export function InlineReply({
             note: t('panel.waiting'),
             onFull: showTerminal,
             canNotice: (target.agent ?? 'claude') === 'claude',
-            onNoticeSent: () => setSent(answered.current || 'notice'),
+            onNoticeSent: () => markSent(answered.current || 'notice'),
           }}
         />
       </div>

@@ -182,10 +182,10 @@ func claudeHasExactToolResultInSlice(data []byte, toolUseID string) bool {
 }
 
 func classifyClaudeToolResultVerdict(isError bool, text string, toolUseResult json.RawMessage) ReceiptVerdict {
-	if isError && isClaudeRejectedResult(text) {
+	if isError && isClaudeReceiptRejectedResult(text) {
 		return ReceiptVerdictDenied
 	}
-	if !isError && (len(parseAskAnswerKeys(toolUseResult)) > 0 || strings.HasPrefix(strings.TrimSpace(text), "User has answered your questions:")) {
+	if !isError && len(parseAskAnswerKeys(toolUseResult)) > 0 {
 		return ReceiptVerdictAnswered
 	}
 	return ReceiptVerdictAllowed
@@ -227,7 +227,102 @@ func isCodexCanceledResult(text string) bool {
 //     via active wait chain) return Aborted=true, Resolved=false.
 //   - `item_completed` and `request_user_input_async` acknowledgements NEVER
 //     confirm a receipt.
+// FindActiveCodexCellID scans a pre-submit Codex rollout tail and returns the
+// latest still-active code-mode cell ID and tool name bound verbatim to
+// wantCallID, so post-submit receipt confirmation never loses the call->cell
+// link even if large pre-cursor noise lines sit between the yield output and
+// the submit cursor.
+func FindActiveCodexCellID(jsonlData []byte, wantCallID string) (cellID string, toolName string) {
+	if wantCallID == "" || len(jsonlData) == 0 {
+		return "", ""
+	}
+	callName := make(map[string]string)
+	activeCell := make(map[string]string)
+	cellToCall := make(map[string]string)
+	waitToCell := make(map[string]string)
+
+	setActive := func(execID, newCellID string) {
+		if execID == "" || newCellID == "" {
+			return
+		}
+		if prev := activeCell[execID]; prev != "" && prev != newCellID {
+			if cellToCall[prev] == execID {
+				delete(cellToCall, prev)
+			}
+		}
+		activeCell[execID] = newCellID
+		cellToCall[newCellID] = execID
+	}
+	clearActive := func(execID string) {
+		if prev := activeCell[execID]; prev != "" {
+			if cellToCall[prev] == execID {
+				delete(cellToCall, prev)
+			}
+			delete(activeCell, execID)
+		}
+	}
+
+	for _, rawLine := range bytes.Split(jsonlData, []byte("\n")) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var r codexRow
+		if json.Unmarshal(line, &r) != nil || r.Type != "response_item" || len(r.Payload) == 0 {
+			continue
+		}
+		var p codexPayload
+		if json.Unmarshal(r.Payload, &p) != nil {
+			continue
+		}
+		switch p.Type {
+		case "function_call", "custom_tool_call":
+			if p.CallID == "" {
+				continue
+			}
+			callName[p.CallID] = p.Name
+			if p.Type == "function_call" && p.Name == "wait" {
+				if cid := parseCodexWaitCellID(p.Arguments); cid != "" {
+					waitToCell[p.CallID] = cid
+				}
+			}
+		case "custom_tool_call_output":
+			if p.CallID == "" {
+				continue
+			}
+			if cid, running := codexExecRunningCellID(rawOutput(p.Output)); running {
+				setActive(p.CallID, cid)
+			} else {
+				clearActive(p.CallID)
+			}
+		case "function_call_output":
+			if p.CallID == "" {
+				continue
+			}
+			raw := rawOutput(p.Output)
+			if cid, running := codexExecRunningCellID(raw); running {
+				setActive(p.CallID, cid)
+			} else if p.CallID == wantCallID && callName[wantCallID] != "request_user_input_async" {
+				clearActive(p.CallID)
+			} else if cid := waitToCell[p.CallID]; cid != "" {
+				if execID := cellToCall[cid]; execID != "" && activeCell[execID] == cid {
+					if nextCID, running := codexExecRunningCellID(raw); running {
+						setActive(execID, nextCID)
+					} else {
+						clearActive(execID)
+					}
+				}
+			}
+		}
+	}
+	return activeCell[wantCallID], callName[wantCallID]
+}
+
 func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset int) LogCallOutcome {
+	return CheckCodexCallOutcomeAfterWithSeed(jsonlData, wantCallID, fromOffset, "", "")
+}
+
+func CheckCodexCallOutcomeAfterWithSeed(jsonlData []byte, wantCallID string, fromOffset int, initialCellID, initialToolName string) LogCallOutcome {
 	if wantCallID == "" || len(jsonlData) == 0 || fromOffset < 0 || fromOffset > len(jsonlData) {
 		return LogCallOutcome{}
 	}
@@ -256,6 +351,13 @@ func CheckCodexCallOutcomeAfter(jsonlData []byte, wantCallID string, fromOffset 
 			}
 			delete(activeCell, execID)
 		}
+	}
+
+	if initialToolName != "" {
+		callName[wantCallID] = initialToolName
+	}
+	if initialCellID != "" {
+		setActiveCell(wantCallID, initialCellID)
 	}
 
 	// Pass 1: seed metadata and active code-mode cell chain from pre-cursor lines.

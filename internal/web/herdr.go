@@ -4522,6 +4522,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	liveCodexCallID := ""
+	liveCodexCellID := ""
 	liveCodexToolName := ""
 	liveCodexCmd := ""
 	codexStateHash := ""
@@ -4535,7 +4536,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			codexLogPath = liveCodexProc.log
 			codexAgentSID = strings.TrimSpace(liveCodexProc.sid)
 		}
-		cxMatch := s.verifyCodexLiveCall(ctx, sess, pane, codexLogPath, reqInstID)
+		cxMatch, cxCellID := s.verifyCodexLiveCallWithCell(ctx, sess, pane, codexLogPath, reqInstID)
 		switch cxMatch.Status {
 		case convo.InstanceAnswered:
 			if reqInstID != "" {
@@ -4557,6 +4558,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 			if convo.CodexPendingCallMatchesScreen(cxMatch, fullShown) {
 				liveCodexCallID = cxMatch.CallID
+				liveCodexCellID = cxCellID
 				liveCodexToolName = cxMatch.Name
 				if !isQuestionToolName(cxMatch.Name) {
 					liveCodexCmd = cxMatch.Cmd
@@ -4599,14 +4601,23 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	if dedupInstID == "" && liveCodexCallID != "" {
 		dedupInstID = liveCodexCallID
 	}
-	dedupAgentSID := codexAgentSID
-	if dedupAgentSID == "" {
-		dedupAgentSID = strings.TrimSpace(agentSession(hp))
-	}
-	if time.Since(lock.at) < answeredFor &&
-		(lock.repeats(digest, dedupAgentSID, dedupInstID, codexStateHash) || lock.repeats(shownDigest, dedupAgentSID, dedupInstID, codexStateHash)) {
-		writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
-		return
+	// Item 14 + N4: When v2 switches are OFF, keep exact b2267e81 dedup order
+	// and pane-wide key (empty agentSession). When enabled, Claude herdr paths
+	// defer 10-second dedup until AFTER the live foreground Claude probe resolves
+	// verifiedClaude.sid so stale herdr pane cache never blocks a newly switched
+	// Claude session.
+	deferClaudeDedup := s.verbatimCallIDs() && !agyPane && !devinPane && (agentKind == "claude" || agentKind == "")
+	if !deferClaudeDedup {
+		dedupAgentSID := codexAgentSID
+		if dedupAgentSID == "" {
+			dedupAgentSID = strings.TrimSpace(agentSession(hp))
+		}
+		dedupKeySID := s.dedupAgentSession(dedupAgentSID)
+		if time.Since(lock.at) < answeredFor &&
+			(lock.repeats(digest, dedupKeySID, dedupInstID, codexStateHash) || lock.repeats(shownDigest, dedupKeySID, dedupInstID, codexStateHash)) {
+			writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
+			return
+		}
 	}
 	if _, err := s.auth.CheckLogin(ctx, loginHash(r)); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "please sign in")
@@ -5106,6 +5117,26 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 		}
 	}
+	if deferClaudeDedup {
+		claudeDedupSID := strings.TrimSpace(verifiedClaude.sid)
+		if claudeDedupSID == "" {
+			claudeDedupSID = strings.TrimSpace(agentSession(hp))
+		}
+		claudeDedupInst := dedupInstID
+		if claudeDedupInst == "" && verifiedClaude.instID != "" {
+			claudeDedupInst = verifiedClaude.instID
+		}
+		claudeDedupState := codexStateHash
+		if verifiedClaude.sem != nil {
+			claudeDedupState = verifiedClaude.sem.FullHash
+		}
+		dedupKeySID := s.dedupAgentSession(claudeDedupSID)
+		if time.Since(lock.at) < answeredFor &&
+			(lock.repeats(digest, dedupKeySID, claudeDedupInst, claudeDedupState) || lock.repeats(shownDigest, dedupKeySID, claudeDedupInst, claudeDedupState)) {
+			writeErrorExtra(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering", screen)
+			return
+		}
+	}
 	if !menuChecked {
 		if !runMenuCheck() {
 			return
@@ -5603,7 +5634,11 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		if recAgentSID == "" {
 			recAgentSID = strings.TrimSpace(agentSession(hp))
 		}
-		lock.record(digest, shownDigest, recAgentSID, answeredInstID, codexStateHash, time.Now())
+		recStateHash := codexStateHash
+		if verifiedClaude.sem != nil {
+			recStateHash = verifiedClaude.sem.FullHash
+		}
+		lock.record(digest, shownDigest, s.dedupAgentSession(recAgentSID), answeredInstID, recStateHash, time.Now())
 		if agentKind == "codex" {
 			if answeredInstID != "" {
 				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), answeredInstID)
@@ -5715,6 +5750,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			choiceKey:       choiceKey,
 			choiceLabel:     choiceLabel,
 			intendedVerdict: intendedVerdict,
+			initialCellID:   liveCodexCellID,
 			cursor:          preSubmitCursor,
 			expectedPID:     expectedPID,
 			expectedStart:   expectedStart,

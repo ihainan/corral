@@ -20,7 +20,7 @@ import (
 
 const approvalReceiptMaxAge = 14 * 24 * time.Hour
 
-const codexCursorSeedBytes = 64 << 10
+const codexCursorSeedBytes = claudeInstanceTailBytes
 
 // Package-level timing & read hooks for server-side post-reply session-log
 // confirmation (overrideable in unit tests). Only hard post-cursor log evidence
@@ -62,6 +62,7 @@ type logReceiptConfirmReq struct {
 	choiceKey       string
 	choiceLabel     string // pre-send resolved target label used ONLY to infer intendedVerdict
 	intendedVerdict string // "allowed" | "denied" | "answered" | ""
+	initialCellID   string // pre-submit active Codex code-mode cell ID (if any)
 	cursor          logReceiptCursor
 	expectedPID     int64
 	expectedStart   int64
@@ -125,6 +126,16 @@ func (s *Server) normalizeInstanceID(id string) string {
 		return id
 	}
 	return strings.TrimSpace(id)
+}
+
+// dedupAgentSession returns the agent_session key for 10-second reply dedup:
+// empty when both switches are off (preserving b2267e81 pane-wide dedup), and
+// the trimmed session ID when either v2 switch is enabled.
+func (s *Server) dedupAgentSession(sid string) string {
+	if !s.verbatimCallIDs() {
+		return ""
+	}
+	return strings.TrimSpace(sid)
 }
 
 // receiptLabelForVerdict maps a canonical log/RPC verdict to its standard
@@ -244,19 +255,19 @@ func parseLogFileSnapshotOutput(out []byte) (cur logReceiptCursor, isRealSnap bo
 	}, true
 }
 
-func parseLogFileDeltaOutput(out []byte) (delta []byte, ok bool) {
+func parseLogFileDeltaOutput(out []byte) (delta []byte, ok bool, fatal bool) {
 	if bytes.HasPrefix(out, []byte("CORRAL_LOGDELTA_FAIL")) {
-		return nil, false
+		return nil, false, true
 	}
 	const prefix = "CORRAL_LOGDELTA\t"
 	if !bytes.HasPrefix(out, []byte(prefix)) {
-		return nil, false
+		return nil, false, false
 	}
 	nl := bytes.IndexByte(out, '\n')
 	if nl < 0 {
-		return nil, false
+		return nil, false, false
 	}
-	return out[nl+1:], true
+	return out[nl+1:], true, false
 }
 
 // captureLogReceiptCursor snapshots file identity (dev + inode) and absolute
@@ -662,7 +673,7 @@ func (s *Server) verifyReceiptLiveProc(ctx context.Context, req logReceiptConfir
 			return true
 		}
 		front := s.codexFrontForHerdrPane(ctx, req.sess, req.socket, req.pane)
-		return front != nil && front.pid == req.expectedPID && front.start == req.expectedStart && strings.TrimSpace(front.sid) == req.agentSession
+		return front != nil && front.fg && front.pid == req.expectedPID && front.start == req.expectedStart && strings.TrimSpace(front.sid) == req.agentSession
 	}
 	if req.isHerdr && req.agentKind == "claude" {
 		probe, ok := s.runHerdrClaudeProbe(ctx, req.sess, req.socket, req.pane, req.agentSession, 64)
@@ -672,7 +683,7 @@ func (s *Server) verifyReceiptLiveProc(ctx context.Context, req logReceiptConfir
 		if probe.noProc {
 			return true
 		}
-		return probe.fgClaude != nil && probe.fgClaude.pid == req.expectedPID && probe.fgClaude.start == req.expectedStart
+		return probe.fgClaude != nil && probe.fgClaude.fg && probe.fgClaude.pid == req.expectedPID && probe.fgClaude.start == req.expectedStart
 	}
 	if req.sess.Client() == nil {
 		return false
@@ -840,10 +851,10 @@ func (s *Server) runLogApprovalConfirm(req logReceiptConfirmReq) {
 // before cursor offset is not '\n'.
 func (s *Server) checkLogCallOutcome(ctx context.Context, req logReceiptConfirmReq) convo.LogCallOutcome {
 	if req.sess == nil || req.sess.State() != term.StateRunning {
-		return convo.LogCallOutcome{}
+		return convo.LogCallOutcome{Aborted: true}
 	}
 	if !req.cursor.captured || !req.cursor.atLineStart {
-		return convo.LogCallOutcome{}
+		return convo.LogCallOutcome{Aborted: true}
 	}
 	if req.cursor.mockMode {
 		return s.checkLogCallOutcomeMock(ctx, req)
@@ -859,14 +870,18 @@ func (s *Server) checkLogCallOutcome(ctx context.Context, req logReceiptConfirmR
 	if err != nil {
 		return convo.LogCallOutcome{}
 	}
-	delta, ok := parseLogFileDeltaOutput(res.Out)
+	delta, ok, fatal := parseLogFileDeltaOutput(res.Out)
+	if fatal {
+		// Truncation, file identity (dev/inode) change, or broken newline
+		// boundary: permanently terminate confirmation without further retries.
+		return convo.LogCallOutcome{Aborted: true}
+	}
 	if !ok || len(delta) == 0 {
 		return convo.LogCallOutcome{}
 	}
-	var out convo.LogCallOutcome
 	switch req.agentKind {
 	case "claude":
-		out = convo.CheckClaudeToolResultAfter(delta, req.origInstID, 0)
+		return convo.CheckClaudeToolResultAfter(delta, req.origInstID, 0)
 	case "codex":
 		prefix := req.cursor.prefixSeed
 		if len(prefix) > 0 && prefix[len(prefix)-1] != '\n' {
@@ -875,14 +890,10 @@ func (s *Server) checkLogCallOutcome(ctx context.Context, req logReceiptConfirmR
 		combined := make([]byte, 0, len(prefix)+len(delta))
 		combined = append(combined, prefix...)
 		combined = append(combined, delta...)
-		out = convo.CheckCodexCallOutcomeAfter(combined, req.origInstID, len(prefix))
+		return convo.CheckCodexCallOutcomeAfterWithSeed(combined, req.origInstID, len(prefix), req.initialCellID, req.toolName)
 	default:
 		return convo.LogCallOutcome{}
 	}
-	if out.Resolved && out.Verdict == convo.ReceiptVerdictAllowed && isQuestionToolName(req.toolName) {
-		out.Verdict = convo.ReceiptVerdictAnswered
-	}
-	return out
 }
 
 func (s *Server) checkLogCallOutcomeMock(ctx context.Context, req logReceiptConfirmReq) convo.LogCallOutcome {
@@ -911,24 +922,19 @@ func (s *Server) checkLogCallOutcomeMock(ctx context.Context, req logReceiptConf
 	}
 	fromOffset, aligned := convo.ComputePostCursorOffset(req.cursor.prefixSeed, latest)
 	if !aligned {
-		return convo.LogCallOutcome{}
+		return convo.LogCallOutcome{Aborted: true}
 	}
 	if fromOffset > 0 && latest[fromOffset-1] != '\n' {
-		return convo.LogCallOutcome{}
+		return convo.LogCallOutcome{Aborted: true}
 	}
-	var out convo.LogCallOutcome
 	switch req.agentKind {
 	case "claude":
-		out = convo.CheckClaudeToolResultAfter(latest, req.origInstID, fromOffset)
+		return convo.CheckClaudeToolResultAfter(latest, req.origInstID, fromOffset)
 	case "codex":
-		out = convo.CheckCodexCallOutcomeAfter(latest, req.origInstID, fromOffset)
+		return convo.CheckCodexCallOutcomeAfterWithSeed(latest, req.origInstID, fromOffset, req.initialCellID, req.toolName)
 	default:
 		return convo.LogCallOutcome{}
 	}
-	if out.Resolved && out.Verdict == convo.ReceiptVerdictAllowed && isQuestionToolName(req.toolName) {
-		out.Verdict = convo.ReceiptVerdictAnswered
-	}
-	return out
 }
 
 // GET /api/sessions/{id}/approval-receipts?pane=...&agent_session=...

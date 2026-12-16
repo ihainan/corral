@@ -233,20 +233,34 @@ func (s *Server) resolveCodexPendingCall(ctx context.Context, sess *term.Session
 }
 
 func (s *Server) verifyCodexLiveCall(ctx context.Context, sess *term.Session, pane, logPath, wantCallID string) convo.CodexInstanceMatch {
+	m, _ := s.verifyCodexLiveCallWithCell(ctx, sess, pane, logPath, wantCallID)
+	return m
+}
+
+func (s *Server) verifyCodexLiveCallWithCell(ctx context.Context, sess *term.Session, pane, logPath, wantCallID string) (convo.CodexInstanceMatch, string) {
 	raw, ok := s.readCodexInstanceLogTail(ctx, sess, pane, logPath)
 	if !ok {
-		return convo.CodexInstanceMatch{Status: convo.InstanceLogUnreadable}
+		return convo.CodexInstanceMatch{Status: convo.InstanceLogUnreadable}, ""
 	}
+	var m convo.CodexInstanceMatch
 	if s.verbatimCallIDs() {
 		if wantCallID != "" {
-			return convo.VerifyCodexCallPendingVerbatim(raw, wantCallID)
+			m = convo.VerifyCodexCallPendingVerbatim(raw, wantCallID)
+		} else {
+			m = convo.FindPendingCodexCallVerbatim(raw)
 		}
-		return convo.FindPendingCodexCallVerbatim(raw)
+	} else {
+		if strings.TrimSpace(wantCallID) != "" {
+			m = convo.VerifyCodexCallPending(raw, wantCallID)
+		} else {
+			m = convo.FindPendingCodexCall(raw)
+		}
 	}
-	if strings.TrimSpace(wantCallID) != "" {
-		return convo.VerifyCodexCallPending(raw, wantCallID)
+	var cellID string
+	if m.Status == convo.InstanceOK && m.CallID != "" && s.approvalReceiptsOn() {
+		cellID, _ = convo.FindActiveCodexCellID(raw, m.CallID)
 	}
-	return convo.FindPendingCodexCall(raw)
+	return m, cellID
 }
 
 func (s *Server) codexFrontForHerdrPane(ctx context.Context, sess *term.Session, socket, pane string) *convoProc {

@@ -11,6 +11,7 @@ import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } fro
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
 import { nextConvoReadAt, OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
+import { latestConvoEntryMs, resolveActivePermissionOutcome } from './structuredPermLogic'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -854,11 +855,20 @@ function convoFromKept(key: string, was: Kept): Convo {
   const k = was.a
   const permReqs = nextPermRequests(undefined, k.permission_requests, k.permission_request)
   if (!k.available) {
-    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: k.permission_outcome, okAt: was.at, changedAt: was.at }
+    const permOut = resolveActivePermissionOutcome(undefined, k.permission_outcome, {
+      nowMs: now,
+      agentRunning: k.agent_status === 'busy',
+    })
+    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: permOut, okAt: was.at, changedAt: was.at }
   }
   const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
   const older = !!k.older || entries.length === MAX
   const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
+  const permOut = resolveActivePermissionOutcome(undefined, k.permission_outcome, {
+    nowMs: now,
+    latestEntryMs: latestConvoEntryMs(entries),
+    agentRunning: k.agent_status === 'busy' || !!(k.running && k.running.length > 0),
+  })
   return {
     ...initial(key),
     status: 'ready',
@@ -880,7 +890,7 @@ function convoFromKept(key: string, was: Kept): Convo {
     peers: freshPeers,
     permissionRequest: permReqs?.[0],
     permissionRequests: permReqs,
-    permissionOutcome: k.permission_outcome,
+    permissionOutcome: permOut,
     failing: false,
     okAt: was.at,
     changedAt: was.at,
@@ -1030,7 +1040,10 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
-            const permOut = a.permission_outcome ? (c.permissionOutcome?.id === a.permission_outcome.id && c.permissionOutcome.reason === a.permission_outcome.reason ? c.permissionOutcome : a.permission_outcome) : undefined
+            const permOut = resolveActivePermissionOutcome(c.permissionOutcome, a.permission_outcome, {
+              nowMs: now,
+              agentRunning: a.agent_status === 'busy',
+            })
             // (A new conversation's agent says what it does too: a dialog of its own open, say, or its configured default model.)
             return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut
               ? c
@@ -1072,7 +1085,12 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const peers = nextConvoPeers(c.peers, a.peers)
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
-            const permOut = a.permission_outcome ? (c.permissionOutcome?.id === a.permission_outcome.id && c.permissionOutcome.reason === a.permission_outcome.reason ? c.permissionOutcome : a.permission_outcome) : undefined
+            const nextEntries = entries ?? c.entries
+            const permOut = resolveActivePermissionOutcome(c.permissionOutcome, a.permission_outcome, {
+              nowMs: now,
+              latestEntryMs: latestConvoEntryMs(nextEntries),
+              agentRunning: a.agent_status === 'busy' || !!(running && running.length > 0),
+            })
             const quietAt = told !== undefined && c.quietAt !== undefined && Math.abs(told - c.quietAt) < 3000 ? c.quietAt : told
             if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut && !c.failing && c.defaultChanged === a.default_changed) return c
             return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
