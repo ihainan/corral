@@ -7,7 +7,6 @@ import { isPushConnected, isPushHostCovered, onPushAgents, onPushStateChange, wa
 import {
   AGENTS_COVER_GAIN_THROTTLE_MS,
   agentsNextPollDelay,
-  allVisibleHostsCovered,
   beginSessionsRead,
   createAgentsHintCoalescer,
   createSessionsFreshness,
@@ -417,6 +416,8 @@ export function noteVisibleHosts(ids: number[]) {
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetSessions() {
   abortExitedAgents()
+  expects = []
+  clearExpectTimer()
   rawList = null
   serverRawList = null
   lastList = null
@@ -459,8 +460,12 @@ function trimBounded(col: Map<string, number> | Set<string>) {
 export function beginSessionsFetch(): number {
   return ++sessionsReqSeq
 }
+export function currentSessionsReqSeq(): number {
+  return sessionsReqSeq
+}
 export const isExplicitlyClosedSession = (id: string): boolean => explicitlyClosedIds.has(id)
 interface SessionsListMeta {
+  reqId: number
   fetchedAt: number
   readAtGw: number
   instance: string | null
@@ -493,6 +498,7 @@ export interface SessionsFeedSnapshot {
   sessions: SessionInfo[] | null
   failed: boolean
   error: unknown
+  reqId: number
   fetchedAt: number
   readAtGw: number
   instance: string | null
@@ -508,6 +514,7 @@ function currentFeedSnapshot(): SessionsFeedSnapshot {
     sessions: lastList,
     failed: listFailed,
     error: lastListError,
+    reqId: lastListMeta?.reqId ?? 0,
     fetchedAt: lastListMeta?.fetchedAt ?? 0,
     readAtGw: lastListMeta?.readAtGw ?? 0,
     instance: lastListMeta?.instance ?? null,
@@ -551,6 +558,7 @@ export function noteSessions(
   listFailed = false
   lastListError = null
   lastListMeta = {
+    reqId,
     fetchedAt,
     readAtGw: at,
     instance: inst,
@@ -632,14 +640,41 @@ export function applySessionStatePush(msg: {
 // is read again at once.
 type Expect = { id: string; apply: (s: SessionInfo) => SessionInfo; seen: (s: SessionInfo) => boolean; until: number }
 let expects: Expect[] = []
+let expectTimer: ReturnType<typeof setTimeout> | undefined
 let rawList: SessionInfo[] | null = null
 const EXPECT_MS = 15000
+function clearExpectTimer() {
+  if (expectTimer !== undefined) {
+    clearTimeout(expectTimer)
+    expectTimer = undefined
+  }
+}
+function syncExpectTimer() {
+  clearExpectTimer()
+  if (!expects.length) return
+  let earliest = expects[0].until
+  for (let i = 1; i < expects.length; i++) if (expects[i].until < earliest) earliest = expects[i].until
+  expectTimer = setTimeout(() => {
+    expectTimer = undefined
+    if (rawList) {
+      lastList = withExpected(rawList)
+      observeHerdrGenerations(lastList)
+      markRead(lastList, listReadAt.get(rawList) ?? 0)
+      told()
+    } else {
+      const now = Date.now()
+      expects = expects.filter((x) => x.until > now)
+      syncExpectTimer()
+    }
+  }, Math.max(0, earliest - Date.now()))
+}
 function withExpected(list: SessionInfo[]): SessionInfo[] {
   const now = Date.now()
   expects = expects.filter((x) => {
     const s = list.find((y) => y.id === x.id)
     return x.until > now && !!s && !x.seen(s)
   })
+  syncExpectTimer()
   if (!expects.length) return list
   return list.map((s) => expects.reduce((acc, x) => (x.id === s.id ? x.apply(acc) : acc), s))
 }
@@ -661,6 +696,8 @@ export function expectSession(id: string, apply: (s: SessionInfo) => SessionInfo
     lastList = withExpected(rawList)
     observeHerdrGenerations(lastList)
     markRead(lastList, listReadAt.get(rawList) ?? 0)
+  } else {
+    syncExpectTimer()
   }
   told()
   readNow.forEach((f) => f())
@@ -963,7 +1000,7 @@ export function useWaitingTitle() {
 // stale when the last read failed (the number shown is what was so then).
 // poll: read the list here too (pages where nothing else does) — every
 // VISIBLE_EVERY while in sight, HIDDEN_EVERY behind another tab (or 60s when
-// all visible session hosts are covered by corrald push).
+// every visible host is covered by corrald push).
 const VISIBLE_EVERY = 15000
 const sessionHostIds = (list: SessionInfo[] | null): number[] => {
   if (!list || !list.length) return []
@@ -981,10 +1018,10 @@ const exitedHostIds = (): number[] => {
 // Single shared /api/sessions poller shared by TerminalTabs, useRunningSessions
 // (AgentsChat & Command Palette), and useWaitingCount. Every mounted consumer
 // registers its desired fast-poll interval; one timer runs at the minimum
-// interval (or 60s only while the list is current and every host with active
-// sessions — plus exited-agent hosts when enabled — is covered by push, or
-// HIDDEN_EVERY while the tab is hidden), and unmounting any one consumer leaves
-// the remaining consumers polling uninterrupted.
+// interval (slowing to 60s when every visible host is covered by push, or 10s
+// when every active-session/exited-agent host is covered while an idle host is
+// uncovered, or HIDDEN_EVERY while the tab is hidden), and unmounting any one
+// consumer leaves the remaining consumers polling uninterrupted.
 interface SharedSessionsPoller {
   recomputeSchedule: (triggerIfEmpty?: boolean) => void
   dispose: () => void
@@ -1034,15 +1071,13 @@ function startSharedSessionsPoller(): SharedSessionsPoller {
     agentsNextPollDelay({
       defaultEvery: activeMinEvery(),
       hidden: document.hidden,
-      allCovered: allVisibleHostsCovered({
-        connected: isPushConnected(),
-        sessionsLoaded: lastList !== null,
-        visibleHostsLoaded: visibleHostIds !== null,
-        visibleHosts: visibleHostIds ?? [],
-        sessionHosts: sessionHostIds(lastList),
-        exitedHosts: exitedHostIds(),
-        isHostCovered: isPushHostCovered,
-      }),
+      connected: isPushConnected(),
+      sessionsLoaded: lastList !== null,
+      visibleHostsLoaded: visibleHostIds !== null,
+      visibleHosts: visibleHostIds ?? [],
+      sessionHosts: sessionHostIds(lastList),
+      exitedHosts: exitedHostIds(),
+      isHostCovered: isPushHostCovered,
       current: isSessionsListCurrent(freshness),
     })
   const clearPoll = () => {
@@ -1064,6 +1099,9 @@ function startSharedSessionsPoller(): SharedSessionsPoller {
       timer = undefined
       scheduledMs = null
       sessionsCtl.trigger({ source: 'poll' })
+      if (!stopped && !sessionsCtl.isFatalStopped() && !sessionsCtl.isInFlight() && !sessionsCtl.isAutoRetrying() && timer === undefined) {
+        schedule(Math.max(1000, sessionsCtl.nextPollDelay(nextDelay())))
+      }
     }, ms)
   }
 

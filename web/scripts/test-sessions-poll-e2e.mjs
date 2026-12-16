@@ -1,13 +1,13 @@
 // Real headless Chromium E2E test for:
-// 1. Idle uncovered hosts do not prevent /agents + TerminalTabs from slowing to 60s polling.
-// 2. Unified single poller across AgentsChat & TerminalTabs (zero extra polls during observation window).
+// 1. Three-step polling: 10s with 1 covered host + 2 idle uncovered hosts, and 60s when all visible hosts are covered.
+// 2. Unified single poller across AgentsChat & TerminalTabs (zero extra polls in 60s mode; 2-3 polls in 30s for 10s mode).
 // 3. Real UI session open & close via clicks on /hosts -> OpenPicker -> TerminalTabs.
 // 4. Second real browser window opens a session on an uncovered host -> appears in Window 1 (/agents)
-//    within 3 seconds via gateway session_state push (even while Window 1 is in 60s slow-poll mode).
+//    within 3 seconds via gateway session_state push (even while Window 1 is slowed down).
 // 5. Network/WS disconnect switches back to fast polling (~3s), and reconnect triggers catch-up read.
 // 6. Responsive list geometry checks at 390 (phone), 820 (tablet), and 1440 (desktop).
 // Optional CLI flags:
-//   --measure-30s        Observe 30s real wall-clock window on /agents desktop (default 7s).
+//   --measure-30s        Observe 30s real wall-clock windows on /agents desktop for both 10s and 60s cases (default 7s).
 //   --shots-dir=<dir>    Save PNG screenshots for visual inspection (390/820/1440, light/dark).
 
 import assert from 'node:assert/strict'
@@ -241,7 +241,7 @@ async function run() {
     { id: 2, name: 'idle-east', address: '10.0.0.12', port: 22, username: 'operator', auth: 'key', corrald_state: 'off' },
     { id: 3, name: 'idle-west', address: '10.0.0.13', port: 22, username: 'operator', auth: 'key', corrald_state: 'off' },
   ]
-  const coveredHostIds = [1]
+  let coveredHostIds = [1]
 
   const makeHerdrSession = (id, hostId, muxSession, agentTitle, status = 'working') => {
     const h = hosts.find((x) => x.id === hostId) || hosts[0]
@@ -531,7 +531,7 @@ async function run() {
     })
     await waitViewportReady((e) => cdp1.evalJson(e), 1440, 900)
 
-    // --- Scenario 1: Open /agents on desktop with 1 covered host (5 sessions) + 2 uncovered idle hosts ---
+    // --- Scenario 1a (10s step): Open /agents on desktop with 1 covered host (5 sessions) + 2 uncovered idle hosts ---
     await cdp1.send('Page.navigate', { url: `${baseUrl}/agents` })
     await waitFor(
       () =>
@@ -552,17 +552,45 @@ async function run() {
     )
 
     const observeMs = measure30s ? 30_000 : 7_000
-    const countBeforeWait = sessionGetTimes.length
+    const countBefore10s = sessionGetTimes.length
     await new Promise((r) => setTimeout(r, observeMs))
-    const extraReqs = sessionGetTimes.length - countBeforeWait
+    const extra10s = sessionGetTimes.length - countBefore10s
+    if (measure30s) {
+      assert.ok(
+        extra10s >= 2 && extra10s <= 4,
+        `10s step (1 covered + 2 idle uncovered) over 30s should send 2-4 extra GET /api/sessions, got ${extra10s}`,
+      )
+    } else {
+      assert.equal(
+        extra10s,
+        0,
+        `10s step (1 covered + 2 idle uncovered) must NOT trigger fast 3s/5s polling over ${observeMs}ms (got ${extra10s} extra GET /api/sessions)`,
+      )
+    }
+    console.log(
+      `PASS: Scenario 1a (10s step — 1 covered host + 2 idle uncovered hosts): initial=${initialTotalReqs}, extra in ${observeMs / 1000}s=${extra10s} (total=${sessionGetTimes.length})`,
+    )
+
+    // --- Scenario 1b (60s step): Cover all 3 visible hosts -> 0 extra GET /api/sessions over observeMs ---
+    coveredHostIds = [1, 2, 3]
+    for (const c of eventsClients) c.sendText({ t: 'cover', hosts: coveredHostIds })
+    await new Promise((r) => setTimeout(r, 200))
+    const countBefore60s = sessionGetTimes.length
+    await new Promise((r) => setTimeout(r, observeMs))
+    const extra60s = sessionGetTimes.length - countBefore60s
     assert.equal(
-      extraReqs,
+      extra60s,
       0,
-      `idle uncovered hosts must NOT trigger fast polling over ${observeMs}ms (got ${extraReqs} extra GET /api/sessions)`,
+      `60s step (all 3 visible hosts covered) must send 0 extra GET /api/sessions over ${observeMs}ms, got ${extra60s}`,
     )
     console.log(
-      `PASS: Scenario 1 (/agents desktop, 1 covered host + 2 idle uncovered hosts): initial=${initialTotalReqs}, extra in ${observeMs / 1000}s=${extraReqs} (total=${sessionGetTimes.length})`,
+      `PASS: Scenario 1b (60s step — all 3 visible hosts covered): extra in ${observeMs / 1000}s=${extra60s} (total=${sessionGetTimes.length})`,
     )
+
+    // Restore 1 covered host + 2 idle uncovered hosts for Scenarios 2-5.
+    coveredHostIds = [1]
+    for (const c of eventsClients) c.sendText({ t: 'cover', hosts: coveredHostIds })
+    await new Promise((r) => setTimeout(r, 100))
 
     // --- Scenario 2: Responsive geometry checks at 1440, 820, 390 (+ optional screenshots) ---
     const checkViewport = async (width, height, mobile, label, shotTheme = 'light') => {

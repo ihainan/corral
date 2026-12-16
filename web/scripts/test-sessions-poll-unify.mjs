@@ -1,9 +1,10 @@
 // Tests for:
-// 1. Idle hosts (no active sessions) do not prevent slowing /api/sessions polling to 60s.
+// 1. Three-step /api/sessions polling: 60s when every visible host is covered,
+//    10s when active/exited hosts are covered with idle uncovered hosts, default otherwise.
 // 2. TerminalTabs, useRunningSessions (AgentsChat), Command Palette, and useWaitingCount
 //    share a single /api/sessions poller (no duplicate requests within 30s).
 // 3. Unmounting one consumer leaves the other consumer refreshing normally.
-// 4. TerminalTabs alone slows to 60s when covered and refreshes immediately on push.
+// 4. TerminalTabs alone slows to 60s (all covered) / 10s (idle uncovered) and refreshes immediately on push.
 // 5. Cross-device session_state push triggers an immediate list refresh.
 // 6. Hidden tab preserves HIDDEN_EVERY (30s) polling and title waiting counts.
 
@@ -31,10 +32,17 @@ function toDataUrl(js) {
 
 function makeFakeClock(start = 1_700_000_000_000) {
   let now = start
+  let wallOffset = 0
   let nextId = 1
   const timers = new Map()
   return {
-    now: () => now,
+    now: () => now + wallOffset,
+    shiftWallClock(deltaMs) {
+      wallOffset += deltaMs
+    },
+    resetWallClock() {
+      wallOffset = 0
+    },
     setTimeout(fn, ms) {
       const id = nextId++
       timers.set(id, { at: now + Math.max(0, ms | 0), fn })
@@ -68,44 +76,52 @@ async function flushMicro() {
   for (let i = 0; i < 16; i++) await Promise.resolve()
 }
 
-// --- Part A: Pure allVisibleHostsCovered policy tests ---
+// --- Part A: Pure three-step polling policy tests ---
 const pushLogicSrc = readSrc('../src/terminal/pushEventsLogic.ts')
 const pushLogicUrl = toDataUrl(transpile(pushLogicSrc))
-const { allVisibleHostsCovered, agentsNextPollDelay, AGENTS_COVERED_POLL } = await import(pushLogicUrl)
+const { allVisibleHostsCovered, agentsNextPollDelay, AGENTS_COVERED_POLL, AGENTS_IDLE_UNCOVERED_POLL } = await import(pushLogicUrl)
 
-// A1: Covered host 1 has sessions + uncovered hosts 2 and 3 have NO sessions -> slows to 60s.
+// A1: Covered host 1 has sessions + uncovered hosts 2 and 3 have NO sessions -> 10s step;
+//     when all visible hosts (1, 2, 3) are covered -> 60s step.
 {
   const covered = new Set([1])
-  const allCov = allVisibleHostsCovered({
+  const covOpts = {
     connected: true,
     sessionsLoaded: true,
     visibleHostsLoaded: true,
     visibleHosts: [1, 2, 3],
     sessionHosts: [1],
     isHostCovered: (id) => covered.has(id),
-  })
-  assert.equal(allCov, true, 'idle uncovered hosts (2, 3) must NOT block 60s slowdown')
+  }
+  assert.equal(allVisibleHostsCovered(covOpts), false, 'idle uncovered hosts (2, 3) prevent 60s step')
   assert.equal(
-    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: allCov }),
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, ...covOpts }),
+    AGENTS_IDLE_UNCOVERED_POLL,
+    'next poll delay must be 10s when only idle hosts are uncovered',
+  )
+  const allCovOpts = { ...covOpts, isHostCovered: () => true }
+  assert.equal(allVisibleHostsCovered(allCovOpts), true, 'all visible and session hosts covered allows 60s step')
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, ...allCovOpts }),
     AGENTS_COVERED_POLL,
-    'next poll delay must be 60s when only idle hosts are uncovered',
+    'next poll delay must be 60s when every visible host is covered',
   )
 }
 
 // A2: Uncovered host 2 has 1 running session -> stays at 3s fast poll.
 {
   const covered = new Set([1])
-  const allCov = allVisibleHostsCovered({
+  const covOpts = {
     connected: true,
     sessionsLoaded: true,
     visibleHostsLoaded: true,
     visibleHosts: [1, 2, 3],
     sessionHosts: [1, 2],
     isHostCovered: (id) => covered.has(id),
-  })
-  assert.equal(allCov, false, 'uncovered host with running session must keep fast polling')
+  }
+  assert.equal(allVisibleHostsCovered(covOpts), false, 'uncovered host with running session must keep fast polling')
   assert.equal(
-    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: allCov }),
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, ...covOpts }),
     3000,
     'next poll delay must stay 3s when an uncovered host has a running session',
   )
@@ -114,43 +130,48 @@ const { allVisibleHostsCovered, agentsNextPollDelay, AGENTS_COVERED_POLL } = awa
 // A3: Push disconnected -> fast polling even when all session hosts were previously covered.
 {
   const covered = new Set([1])
-  const allCov = allVisibleHostsCovered({
+  const covOpts = {
     connected: false,
     sessionsLoaded: true,
     visibleHostsLoaded: true,
     visibleHosts: [1, 2, 3],
     sessionHosts: [1],
     isHostCovered: (id) => covered.has(id),
-  })
-  assert.equal(allCov, false, 'disconnected push channel must keep fast polling')
-  assert.equal(agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: allCov }), 3000)
+  }
+  assert.equal(allVisibleHostsCovered(covOpts), false, 'disconnected push channel must keep fast polling')
+  assert.equal(agentsNextPollDelay({ defaultEvery: 3000, hidden: false, ...covOpts }), 3000)
 }
 
-// A4: Zero running sessions across uncovered hosts while push WS connected -> slows to 60s
-//     (gateway pushes session_state on open regardless of corrald).
+// A4: Zero running sessions across uncovered hosts while push WS connected -> 10s step (not 60s, not 3s).
 {
-  const allCov = allVisibleHostsCovered({
+  const covOpts = {
     connected: true,
     sessionsLoaded: true,
     visibleHostsLoaded: true,
     visibleHosts: [2, 3],
     sessionHosts: [],
     isHostCovered: () => false,
-  })
-  assert.equal(allCov, true, 'no active sessions with push WS connected must slow to 60s')
+  }
+  assert.equal(allVisibleHostsCovered(covOpts), false)
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, ...covOpts }),
+    AGENTS_IDLE_UNCOVERED_POLL,
+    'no active sessions with uncovered hosts and connected push WS must use 10s step',
+  )
 }
 
 // A5: Sessions not yet loaded -> fast polling until first list returns.
 {
-  const allCov = allVisibleHostsCovered({
+  const covOpts = {
     connected: true,
     sessionsLoaded: false,
     visibleHostsLoaded: true,
     visibleHosts: [1],
     sessionHosts: [],
     isHostCovered: () => true,
-  })
-  assert.equal(allCov, false, 'before sessions load, must not slow to 60s')
+  }
+  assert.equal(allVisibleHostsCovered(covOpts), false, 'before sessions load, must not slow to 60s')
+  assert.equal(agentsNextPollDelay({ defaultEvery: 3000, hidden: false, ...covOpts }), 3000)
 }
 
 // --- Part B: Shared poller runtime tests with fake clock + multi-component mounts ---
@@ -421,15 +442,28 @@ try {
     assert.equal(feedSnap1.raw?.length, 2, 'useSessionsFeed must expose raw session list')
     assert.ok(feedSnap1.seq > 0, 'useSessionsFeed must advance seq on accepted list')
 
-    // Advance 30 seconds -> still ONLY 1 request total (next poll is at 60s)!
+    // Advance 30 seconds with 1 covered + 2 idle uncovered hosts -> 10s step (3 polls: 10s, 20s, 30s)!
     await clk.advance(30_000)
     await flushMicro()
-    assert.equal(sessReqs, 1, 'covered host + 2 idle uncovered hosts must send <= 1 GET /api/sessions in 30s')
+    assert.equal(sessReqs, 4, 'covered host + 2 idle uncovered hosts must poll at 10s step (1 initial + 3 in 30s = 4)')
 
-    // Advance another 30 seconds (60s total) -> 2nd request fires at 60s!
+    // When all 3 visible hosts are covered -> slows to 60s (0 extra polls in 30s, 1 at 60s)!
+    coveredHosts = new Set([1, 2, 3])
+    notifyPushState()
+    await flushMicro()
+    const afterAllCov = sessReqs
     await clk.advance(30_000)
     await flushMicro()
-    assert.equal(sessReqs, 2, '60s safety poll must fire at 60s')
+    assert.equal(sessReqs, afterAllCov, 'all visible hosts covered must send 0 extra GET /api/sessions in 30s')
+    await clk.advance(30_000)
+    await flushMicro()
+    assert.equal(sessReqs, afterAllCov + 1, '60s safety poll must fire at 60s when all visible hosts are covered')
+
+    // Drop cover on idle hosts 2, 3 back to [1] before B2.
+    coveredHosts = new Set([1])
+    notifyPushState()
+    await flushMicro()
+    const beforeB2 = sessReqs
 
     // B2: Cross-device session opened on uncovered host 2 -> gateway pushes session_state ->
     //     triggers immediate refresh AND switches polling to 3s because uncovered host 2 now has a session!
@@ -437,15 +471,15 @@ try {
     agentsMod.applySessionStatePush({ session: 's3', host: 2, state: 'running' })
     await clk.advance(300) // exact 300ms coalescer flush
     await flushMicro()
-    assert.equal(sessReqs, 3, 'session_state push for new session on uncovered host must immediately refresh list')
+    assert.equal(sessReqs, beforeB2 + 1, 'session_state push for new session on uncovered host must immediately refresh list')
 
     // Because uncovered host 2 now has a running session, next poll MUST fire at 3s!
     await clk.advance(2999)
     await flushMicro()
-    assert.equal(sessReqs, 3, 'should wait full 3s interval')
+    assert.equal(sessReqs, beforeB2 + 1, 'should wait full 3s interval')
     await clk.advance(1)
     await flushMicro()
-    assert.equal(sessReqs, 4, 'uncovered host with 1 running session must poll at 3s')
+    assert.equal(sessReqs, beforeB2 + 2, 'uncovered host with 1 running session must poll at 3s')
 
     // Over 30s with both AgentsChat (3s) and TerminalTabs (5s) mounted on uncovered host:
     // MUST be strictly <= 10 polls (single 3s timer, NOT 3s + 5s = 16 polls)!
@@ -463,21 +497,34 @@ try {
     await flushMicro()
     assert.equal(sessReqs, afterUnmount + 1, 'remaining TerminalTabs subscriber must keep refreshing at 5s after AgentsChat unmounts')
 
-    // B4: Session on host 2 closes -> only covered host 1 remains -> TerminalTabs alone slows to 60s!
+    // B4: Session on host 2 closes -> only covered host 1 remains while idle hosts 2, 3 are uncovered ->
+    //     TerminalTabs alone slows from 5s to 10s! And with all 3 covered -> slows to 60s!
     serverSessions = [makeSession('s1', 1, 'working')]
     agentsMod.applySessionStatePush({ session: 's3', host: 2, state: 'closed' })
-    await clk.advance(350)
+    await clk.advance(300)
     await flushMicro()
     const afterClose = sessReqs
+    await clk.advance(9_999)
+    await flushMicro()
+    assert.equal(sessReqs, afterClose, 'TerminalTabs alone must slow to 10s when idle hosts are uncovered')
+    await clk.advance(1)
+    await flushMicro()
+    assert.equal(sessReqs, afterClose + 1, 'TerminalTabs alone must fire 10s poll with idle uncovered hosts')
+
+    // All 3 visible hosts covered -> TerminalTabs alone slows to 60s!
+    coveredHosts = new Set([1, 2, 3])
+    notifyPushState()
+    await flushMicro()
+    const afterAllCovTabs = sessReqs
     await clk.advance(30_000)
     await flushMicro()
-    assert.equal(sessReqs, afterClose, 'TerminalTabs alone must slow to 60s when all active-session hosts are covered')
+    assert.equal(sessReqs, afterAllCovTabs, 'TerminalTabs alone must slow to 60s when every visible host is covered')
 
     // Push arrives while only TerminalTabs is mounted -> refreshes immediately!
     for (const fn of pushAgentListeners) fn(1)
     await clk.advance(350)
     await flushMicro()
-    assert.equal(sessReqs, afterClose + 1, 'TerminalTabs alone must refresh immediately on agents push')
+    assert.equal(sessReqs, afterAllCovTabs + 1, 'TerminalTabs alone must refresh immediately on agents push')
 
     // B5: Push disconnects -> switches back to 5s fast poll; reconnects -> catch-up read!
     pushConnected = false
@@ -508,6 +555,7 @@ try {
 
     // B6b: Reverse unmount direction: mount both TerminalTabs (5s) + AgentsChat (3s) with an
     //      uncovered session host, unmount TerminalTabs, verify AgentsChat keeps refreshing at 3s.
+    coveredHosts = new Set([1])
     serverSessions = [makeSession('s1', 1, 'working'), makeSession('s4', 2, 'working')]
     const mTabs2 = mountHook(() => agentsMod.useSessionsFeed(true, 5000))
     const mAgents2 = mountHook(() => agentsMod.useRunningSessions(true, 3000))
@@ -1085,6 +1133,8 @@ try {
       userRef: { current: undefined },
       userGen: { current: -1 },
       reopening: { current: false },
+      pendingKeepTabsRef: { current: null },
+      mountedReqIdRef: { current: 0 },
       endedAt: { current: new Map() },
       loadRef: { current: () => agentsMod.readSessionsNow() },
       tabsRef: { current: [] },
@@ -1290,6 +1340,8 @@ try {
       userRef: { current: undefined },
       userGen: { current: -1 },
       reopening: { current: false },
+      pendingKeepTabsRef: { current: null },
+      mountedReqIdRef: { current: 0 },
       endedAt: { current: new Map() },
       loadRef: { current: () => {} },
       tabsRef: { current: [S1, S2] },
@@ -1628,6 +1680,522 @@ try {
 
   if (r3Failures.length > 0) {
     throw new Error(`Round 3 checks failed (${r3Failures.length}):\n  - ${r3Failures.join('\n  - ')}`)
+  }
+
+  // --- Round 4 regression checks ---
+  const pushLogic = await import(pushLogicUrl)
+  const loadRetryMod = await import(loadRetryUrl)
+  const r4Failures = []
+  async function r4Check(name, fn) {
+    activeR2Mounts = []
+    try {
+      await fn()
+    } catch (err) {
+      r4Failures.push(`${name}: ${err?.message ?? err}`)
+    } finally {
+      for (const h of activeR2Mounts) h.unmount()
+      activeR2Mounts = []
+      clk.resetWallClock()
+      docHidden = false
+      agentsMod.setExitedAgentsEnabled(false)
+      agentsMod.noteExitedAgents([], false)
+      agentsMod.forgetSessions()
+    }
+  }
+
+  // R4-1 (3-step polling interval):
+  // - 60s ONLY when list current, push connected, visibleHostsLoaded, >=1 host, EVERY visible + session + exited host covered.
+  // - 10s (AGENTS_IDLE_UNCOVERED_POLL) when list current, push connected, every active/exited host covered,
+  //   but an idle visible host is uncovered (or visibleHosts not loaded, or 0 hosts).
+  // - default interval otherwise; hidden stays 30s.
+  await r4Check('R4-1 (3-step polling interval: 60s / 10s / default)', async () => {
+    assert.equal(pushLogic.AGENTS_IDLE_UNCOVERED_POLL, 10000, 'AGENTS_IDLE_UNCOVERED_POLL must be 10000')
+    const base = {
+      defaultEvery: 3000,
+      hidden: false,
+      connected: true,
+      sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      current: true,
+    }
+    // 1 covered host + 2 idle uncovered hosts -> 10s (NOT 60s)
+    assert.equal(
+      pushLogic.agentsNextPollDelay({
+        ...base,
+        visibleHosts: [1, 2, 3],
+        sessionHosts: [1],
+        exitedHosts: [],
+        isHostCovered: (id) => id === 1,
+      }),
+      10000,
+      'idle uncovered host must use 10s step (not 60s)',
+    )
+    // All visible + session hosts covered (>=1 host) -> 60s
+    assert.equal(
+      pushLogic.agentsNextPollDelay({
+        ...base,
+        visibleHosts: [1, 2, 3],
+        sessionHosts: [1],
+        exitedHosts: [],
+        isHostCovered: () => true,
+      }),
+      60000,
+      'all visible and session hosts covered must use 60s step',
+    )
+    // visibleHosts not loaded yet -> 10s
+    assert.equal(
+      pushLogic.agentsNextPollDelay({
+        ...base,
+        visibleHostsLoaded: false,
+        visibleHosts: [],
+        sessionHosts: [1],
+        exitedHosts: [],
+        isHostCovered: (id) => id === 1,
+      }),
+      10000,
+      'unknown visibleHosts with covered session host must use 10s step',
+    )
+    // 0 hosts -> 10s
+    assert.equal(
+      pushLogic.agentsNextPollDelay({
+        ...base,
+        visibleHosts: [],
+        sessionHosts: [],
+        exitedHosts: [],
+        isHostCovered: () => false,
+      }),
+      10000,
+      'zero hosts must use 10s step',
+    )
+    // Uncovered host with active session -> default 3s
+    assert.equal(
+      pushLogic.agentsNextPollDelay({
+        ...base,
+        visibleHosts: [1, 2],
+        sessionHosts: [2],
+        exitedHosts: [],
+        isHostCovered: (id) => id === 1,
+      }),
+      3000,
+      'uncovered active-session host must keep default 3s',
+    )
+    // Uncovered host with exited record -> default 3s
+    assert.equal(
+      pushLogic.agentsNextPollDelay({
+        ...base,
+        visibleHosts: [1, 2],
+        sessionHosts: [1],
+        exitedHosts: [2],
+        isHostCovered: (id) => id === 1,
+      }),
+      3000,
+      'uncovered exited-agent host must keep default 3s',
+    )
+    // defaultEvery > 10s (e.g. 15s waiting count) must not speed up to 10s
+    assert.equal(
+      pushLogic.agentsNextPollDelay({
+        ...base,
+        defaultEvery: 15000,
+        visibleHosts: [1, 2],
+        sessionHosts: [1],
+        exitedHosts: [],
+        isHostCovered: (id) => id === 1,
+      }),
+      15000,
+      'defaultEvery=15s must not speed up to 10s on idle uncovered host',
+    )
+
+    // Verify shared poller actually polls every 10s (not 60s, not 3s) with 1 covered + 2 idle uncovered hosts!
+    let sessReqs = 0
+    let serverNowUs = 2_000_000_000_000_000
+    pushConnected = true
+    coveredHosts = new Set([1])
+    apiHandler = async (_m, path, _b, opts) => {
+      if (path === '/api/hosts') return [{ id: 1 }, { id: 2 }, { id: 3 }]
+      if (path === '/api/sessions') {
+        sessReqs++
+        serverNowUs += 1000
+        opts?.onResponse?.({ headers: new Headers({ 'X-Corral-Now': String(serverNowUs), 'X-Corral-Instance': 'inst-10s' }) })
+        return [makeSession('s1', 1, 'working')]
+      }
+      return []
+    }
+    agentsMod.forgetSessions()
+    mountR2(() => agentsMod.useRunningSessions(true, 3000))
+    await flushMicro()
+    assert.equal(sessReqs, 1)
+    await clk.advance(9_999)
+    await flushMicro()
+    assert.equal(sessReqs, 1, 'should not poll before 10s with idle uncovered hosts')
+    await clk.advance(1)
+    await flushMicro()
+    assert.equal(sessReqs, 2, 'should poll at 10s with idle uncovered hosts')
+    await clk.advance(20_000)
+    await flushMicro()
+    assert.equal(sessReqs, 4, '30s window with idle uncovered hosts should fire 3 polls (at 10s, 20s, 30s)')
+  })
+
+  // R4-2a (P1-1: TerminalTabs.keepTabs stale cached list at mount + latest pending list during bootstrap):
+  await r4Check('R4-2a (P1-1: keepTabs skips pre-mount cache and coalesces latest pending list)', async () => {
+    const W1 = { id: '1111aaaa1111aaaa1111aaaa1111aaaa', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work1' }
+    const W2 = { id: '2222bbbb2222bbbb2222bbbb2222bbbb', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work2' }
+    const W3 = { id: '3333cccc3333cccc3333cccc3333cccc', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work3' }
+    const W4 = { id: '4444dddd4444dddd4444dddd4444dddd', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work4' }
+
+    // 1) Pre-mount cached list from Hosts page (reqId <= mountedReqId):
+    //    applyFeed shows it in UI (setSessions) but MUST NOT invoke keepTabs (no bootstrap, no writeKept, no POST).
+    agentsMod.forgetSessions()
+    const preMountReq = agentsMod.beginSessionsFetch()
+    agentsMod.noteSessions([W1, W2], 1000, { reqId: preMountReq, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 })
+
+    let keptStore = {
+      instance: 'inst-0',
+      user: 1,
+      at: clk.now(),
+      tabs: [{ id: W1.id, host_id: 1, open: { kind: 'tmux', name: 'work1' } }],
+    }
+    let shownSessions = null
+    let bootCalls = 0
+    let activeBoots = 0
+    let maxConcurrentBoots = 0
+    let releaseBoot1 = null
+    const postCalls = []
+
+    const mountReqSeq = typeof agentsMod.currentSessionsReqSeq === 'function' ? agentsMod.currentSessionsReqSeq() : preMountReq
+    const env = {
+      useCallback: (fn) => fn,
+      sessionsLoadedRef: { current: false },
+      instanceRef: { current: null },
+      userRef: { current: undefined },
+      userGen: { current: -1 },
+      reopening: { current: false },
+      pendingKeepTabsRef: { current: null },
+      mountedReqIdRef: { current: mountReqSeq },
+      endedAt: { current: new Map() },
+      loadRef: { current: () => {} },
+      tabsRef: { current: [] },
+      currentRef: { current: 'agents' },
+      prePushTabsRef: { current: null },
+      nextRouteAfterClosingTab,
+      navigate: () => {},
+      authGen: () => 1,
+      isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+      isExplicitlyClosedSession: (id) =>
+        typeof agentsMod.isExplicitlyClosedSession === 'function' ? agentsMod.isExplicitlyClosedSession(id) : false,
+      inPlace: (x) => x,
+      markRead: () => {},
+      setSessions: (next) => {
+        shownSessions = next
+      },
+      setInitialError: () => {},
+      setListAt: () => {},
+      errorText: (e) => String(e),
+      readKept: () => keptStore,
+      writeKept: (v) => {
+        keptStore = v
+      },
+      keptOpen: (k, running) => running.some((s) => s.host_id === k.host_id && s.mux_session === k.open.name),
+      choiceOf: (s) => ({ kind: s.persistence, name: s.mux_session }),
+      estimateSize: () => ({ cols: 80, rows: 24 }),
+      KEPT_FRESH: 3600_000,
+      toast: () => {},
+      t: (k) => k,
+      probeBootstrap: () => {
+        bootCalls++
+        activeBoots++
+        maxConcurrentBoots = Math.max(maxConcurrentBoots, activeBoots)
+        if (bootCalls === 1) {
+          return new Promise((res) => {
+            releaseBoot1 = () => {
+              activeBoots--
+              res({ instance: 'inst-1', user: { id: 1 } })
+            }
+          })
+        }
+        activeBoots--
+        return Promise.resolve({ instance: 'inst-1', user: { id: 1 } })
+      },
+      api: async (method, path, body) => {
+        if (method === 'POST' && path === '/api/sessions') postCalls.push(body)
+        return {}
+      },
+    }
+    const { applyFeed } = new Function('env', `with (env) {\n${tabsFnsJs}\nreturn { applyFeed }\n}`)(env)
+    const mTabs = mountR2(() => agentsMod.useSessionsFeed(false, 5000))
+
+    // Apply pre-mount cached snapshot
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.deepEqual(shownSessions?.map((x) => x.id), [W1.id, W2.id], 'cached snapshot must still be shown at mount')
+    assert.equal(bootCalls, 0, 'pre-mount cached snapshot must NOT trigger keepTabs/bootstrap')
+    assert.equal(keptStore.instance, 'inst-0', 'pre-mount cached snapshot must NOT overwrite keptStore')
+
+    // 2) Post-mount list L1 ([W1, W2]) enters keepTabs and waits for slow bootstrap.
+    //    While waiting, L2 ([W1, W3]) and L3 ([W1, W3, W4]) arrive.
+    //    Never two keepTabs at once; after L1 finishes, L3 MUST run and be what is saved at the end!
+    const rPost1 = agentsMod.beginSessionsFetch()
+    agentsMod.noteSessions([W1, W2], 2000, { reqId: rPost1, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(bootCalls, 1, 'post-mount list L1 should start keepTabs/bootstrap')
+    assert.ok(releaseBoot1, 'L1 bootstrap should be awaiting')
+
+    const rPost2 = agentsMod.beginSessionsFetch()
+    agentsMod.noteSessions([W1, W3], 3000, { reqId: rPost2, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 })
+    applyFeed(mTabs.render())
+
+    const rPost3 = agentsMod.beginSessionsFetch()
+    agentsMod.noteSessions([W1, W3, W4], 4000, { reqId: rPost3, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(maxConcurrentBoots, 1, 'must never run two keepTabs concurrently')
+
+    releaseBoot1()
+    releaseBoot1 = null
+    await flushMicro()
+    assert.equal(maxConcurrentBoots, 1, 'must still never overlap two keepTabs runs')
+    assert.deepEqual(
+      keptStore.tabs.map((x) => x.open.name),
+      ['work1', 'work3', 'work4'],
+      'newest list arriving while keepTabs waited for bootstrap must be saved at the end',
+    )
+    assert.equal(postCalls.length, 0)
+  })
+
+  // R4-2b (P1-2: clock step-back during Retry-After must not stop polling; 1-hour step-back must stay bounded):
+  await r4Check('R4-2b (P1-2: clock step-back during Retry-After keeps polling & stays bounded)', async () => {
+    let sessReqs = 0
+    let failSecond = true
+    let serverNowUs = 2_010_000_000_000_000
+    pushConnected = false
+    coveredHosts = new Set()
+    apiHandler = async (_m, path, _b, opts) => {
+      if (path === '/api/hosts') return [{ id: 1 }]
+      if (path === '/api/sessions') {
+        sessReqs++
+        if (sessReqs === 2 && failSecond) {
+          failSecond = false
+          const err = new Error('unavailable')
+          err.status = 503
+          err.code = 'unavailable'
+          err.retryAfter = '10'
+          throw err
+        }
+        serverNowUs += 1000
+        opts?.onResponse?.({ headers: new Headers({ 'X-Corral-Now': String(serverNowUs), 'X-Corral-Instance': 'inst-clk' }) })
+        return [makeSession('s1', 1, sessReqs >= 3 ? 'blocked' : 'working')]
+      }
+      return []
+    }
+    agentsMod.forgetSessions()
+    const m = mountR2(() => agentsMod.useRunningSessions(true, 3000))
+    await flushMicro()
+    assert.equal(sessReqs, 1)
+
+    // 3s -> poll #2 fails with 503 Retry-After: 10
+    await clk.advance(3_000)
+    await flushMicro()
+    assert.equal(sessReqs, 2)
+
+    // Clock steps back 1s during the 10s Retry-After wait!
+    clk.shiftWallClock(-1_000)
+    await clk.advance(10_000)
+    await flushMicro()
+    // Advance another 30s -> polling MUST NOT have stopped forever!
+    await clk.advance(30_000)
+    await flushMicro()
+    assert.ok(sessReqs >= 5, `polling must recover and continue after 1s clock step-back during Retry-After, got sessReqs=${sessReqs}`)
+    assert.equal(m.render().sessions?.[0]?.meta?.waiting, 1, 'recovered poll must observe blocked state')
+
+    // Part 2: 1-hour backward clock jump during Retry-After: 10 must NOT cause a 1-hour wait!
+    let reqs2 = 0
+    const ctl = loadRetryMod.createLoadRetryController({
+      load: () => {
+        reqs2++
+        if (reqs2 === 1) return Promise.resolve(['ok'])
+        if (reqs2 === 2) {
+          const err = new Error('unavailable')
+          err.status = 503
+          err.code = 'unavailable'
+          err.retryAfter = '10'
+          return Promise.reject(err)
+        }
+        return Promise.resolve(['ok2'])
+      },
+      hasData: () => reqs2 >= 1,
+      isHidden: () => false,
+      selfRetry: false,
+      now: clk.now,
+      setTimer: clk.setTimeout,
+      clearTimer: clk.clearTimeout,
+      onSuccess: () => {},
+      onError: () => {},
+    })
+    ctl.trigger()
+    await flushMicro()
+    ctl.trigger({ source: 'poll' })
+    await flushMicro()
+    assert.equal(reqs2, 2)
+    clk.shiftWallClock(-3_600_000) // clock jumps back 1 hour!
+    const bounded = ctl.nextPollDelay(3000)
+    assert.ok(bounded <= 10_000, `nextPollDelay after 1-hour clock jump back must stay <= original 10s Retry-After, got ${bounded}`)
+    await clk.advance(bounded)
+    ctl.trigger({ source: 'poll' })
+    await flushMicro()
+    assert.equal(reqs2, 3, 'poll after bounded Retry-After must run (not wait 1 hour)')
+    ctl.cancel()
+  })
+
+  // R4-2c (P1-3: expectSession expiry timer takes effect at `until` without waiting for next poll):
+  await r4Check('R4-2c (P1-3: expectSession expires via timer at until)', async () => {
+    let sessReqs = 0
+    let serverNowUs = 2_020_000_000_000_000
+    pushConnected = true
+    coveredHosts = new Set([1])
+    const mkBlocked = (title) => ({
+      id: 'sess-exp',
+      host_id: 1,
+      host_name: 'box1',
+      state: 'running',
+      created_at: 1000,
+      persistence: 'herdr',
+      mux_session: 'default',
+      meta: {
+        t: 'herdr',
+        waiting: 1,
+        workspaces: [
+          {
+            id: 'ws1',
+            label: 'main',
+            agents: [{ pane_id: '%1', agent: 'claude', status: 'blocked', title, cwd: '/work', since: 1000 }],
+          },
+        ],
+      },
+    })
+    let serverSessions = [mkBlocked('Question 1')]
+    apiHandler = async (_m, path, _b, opts) => {
+      if (path === '/api/hosts') return [{ id: 1 }]
+      if (path === '/api/sessions') {
+        sessReqs++
+        serverNowUs += 1000
+        opts?.onResponse?.({ headers: new Headers({ 'X-Corral-Now': String(serverNowUs), 'X-Corral-Instance': 'inst-exp' }) })
+        return serverSessions
+      }
+      return []
+    }
+    agentsMod.forgetSessions()
+    const m = mountR2(() => agentsMod.useRunningSessions(true, 3000))
+    await flushMicro()
+    assert.equal(agentsMod.waitingAgents(m.render().sessions), 1)
+
+    // User answers -> 4s expectation flips status to working immediately.
+    agentsMod.expectSession(
+      'sess-exp',
+      (s) => agentsMod.answeredHerdr(s, '%1'),
+      (s) => !agentsMod.paneWaits(s, '%1'),
+      4000,
+    )
+    await flushMicro()
+    assert.equal(agentsMod.waitingAgents(m.render().sessions), 0, 'expectSession immediately shows working (0 waiting)')
+
+    // 1s later, agent asks Question 2 (still blocked); push triggers catch-up GET.
+    await clk.advance(1_000)
+    serverSessions = [mkBlocked('Question 2')]
+    for (const fn of pushAgentListeners) fn(1)
+    await clk.advance(350)
+    await flushMicro()
+    assert.equal(agentsMod.waitingAgents(m.render().sessions), 0, 'at 1.35s expectation still active')
+    const reqsAt1350 = sessReqs
+
+    // Advance to 4.000s (well before the 60s poll, with zero further GETs!):
+    await clk.advance(2_650)
+    await flushMicro()
+    assert.equal(sessReqs, reqsAt1350, 'expiry must not require an extra GET /api/sessions')
+    assert.equal(agentsMod.waitingAgents(m.render().sessions), 1, 'at 4s expiry timer must restore blocked state and waiting count 1')
+
+    // forgetSessions must clear pending expiry timer cleanly (zero dangling timers).
+    m.unmount()
+    agentsMod.expectSession(
+      'sess-exp',
+      (s) => agentsMod.answeredHerdr(s, '%1'),
+      (s) => !agentsMod.paneWaits(s, '%1'),
+      15000,
+    )
+    assert.ok(clk.pendingCount() >= 1, 'expectSession should arm expiry timer')
+    agentsMod.forgetSessions()
+    assert.equal(clk.pendingCount(), 0, 'forgetSessions must clear expectSession expiry timer')
+    await clk.advance(20_000)
+    await flushMicro()
+    assert.equal(agentsMod.knownSession('sess-exp'), null)
+  })
+
+  // R4-2d (P2-3: closing current tab must pick a neighbour that still exists in the current list):
+  await r4Check('R4-2d (P2-3: captured tab neighbour must still be open in current list)', async () => {
+    const A = { id: 'aaaa', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'a' }
+    const B = { id: 'bbbb', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'b' }
+    const C = { id: 'cccc', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'c' }
+
+    const runWithCurrent = (liveTabs, snapTabs) => {
+      let navigatedTo = null
+      const env = {
+        useCallback: (fn) => fn,
+        sessionsLoadedRef: { current: true },
+        instanceRef: { current: 'inst-1' },
+        userRef: { current: 1 },
+        userGen: { current: 1 },
+        reopening: { current: false },
+        pendingKeepTabsRef: { current: null },
+        mountedReqIdRef: { current: 0 },
+        endedAt: { current: new Map() },
+        loadRef: { current: () => {} },
+        tabsRef: { current: liveTabs },
+        currentRef: { current: A.id },
+        prePushTabsRef: { current: null },
+        nextRouteAfterClosingTab,
+        navigate: (r) => {
+          navigatedTo = r
+        },
+        authGen: () => 1,
+        isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+        isExplicitlyClosedSession: () => false,
+        inPlace: (x) => x,
+        markRead: () => {},
+        setSessions: () => {},
+        setInitialError: () => {},
+        setListAt: () => {},
+        errorText: (e) => String(e),
+        readKept: () => null,
+        writeKept: () => {},
+        keptOpen: () => false,
+        choiceOf: () => null,
+        estimateSize: () => ({ cols: 80, rows: 24 }),
+        KEPT_FRESH: 3600_000,
+        toast: () => {},
+        t: (k) => k,
+        probeBootstrap: async () => ({ instance: 'inst-1', user: { id: 1 } }),
+        api: async () => ({}),
+      }
+      const { endTab } = new Function('env', `with (env) {\n${tabsFnsJs}\nreturn { endTab }\n}`)(env)
+      endTab(A.id, snapTabs)
+      return navigatedTo
+    }
+
+    // Window 1 clicked close on A with [A, B, C]; Window 2 closed B before DELETE A returned -> only C remains open!
+    assert.equal(
+      runWithCurrent([C, { id: A.id, host_id: 0, host_name: '', title: '' }], [A, B, C]),
+      '/t/cccc',
+      'closing A after another window closed B must navigate to still-open C (not dead B)',
+    )
+    // Both B and C closed while DELETE A was in flight -> navigates to /t
+    assert.equal(
+      runWithCurrent([{ id: A.id, host_id: 0, host_name: '', title: '' }], [A, B, C]),
+      '/t',
+      'closing A when no captured neighbours remain open must navigate to /t',
+    )
+  })
+
+  if (r4Failures.length > 0) {
+    throw new Error(`Round 4 checks failed (${r4Failures.length}):\n  - ${r4Failures.join('\n  - ')}`)
   }
 
   console.log('test-sessions-poll-unify: PASS')

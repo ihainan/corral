@@ -11,7 +11,7 @@ import { sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/se
 import { MuxIcon } from '../terminal/muxIcons'
 import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { isExplicitlyClosedSession, markRead, readSessionsNow, sessionAgents, useSessionsFeed, useWaitingCount, type SessionsFeedSnapshot } from '../terminal/agents'
+import { currentSessionsReqSeq, isExplicitlyClosedSession, markRead, readSessionsNow, sessionAgents, useSessionsFeed, useWaitingCount, type SessionsFeedSnapshot } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { formatList, joinClause, relTime, t } from '../i18n'
 import { local, onClearUserStorage } from '../storage'
@@ -224,7 +224,9 @@ export function TerminalTabs({ current }: { current: string }) {
   // A list counts from when it was asked for. Shared with AgentsChat /
   // useRunningSessions / Command Palette via useSessionsFeed(true, 5000) so
   // only one GET /api/sessions timer runs across the page, slowing to 60s when
-  // active-session hosts are covered by push and refreshing immediately on push.
+  // every visible host is covered (or 10s when active hosts are covered with
+  // idle uncovered hosts) and refreshing immediately on push.
+  const mountedReqIdRef = useRef(currentSessionsReqSeq())
   const feed = useSessionsFeed(true, 5000)
   const [listAt, setListAt] = useState(0)
   // Sessions this page ended, and when: a list asked for before that still
@@ -241,11 +243,16 @@ export function TerminalTabs({ current }: { current: string }) {
   // to open itself again yet, and the gateway gives the same tab to both).
   // Ones that need a password are said to, not asked for.
   const reopening = useRef(false)
+  const pendingKeepTabsRef = useRef<{ running: SessionInfo[]; inst: string | null; signedIn: number } | null>(null)
   const instanceRef = useRef<string | null>(null)
   const userRef = useRef<number | undefined>(undefined) // (whose tabs: as the gateway said, with its run)
   const userGen = useRef(-1) // (the sign-in userRef was told in: another since, it is asked again)
   const keepTabs = async (running: SessionInfo[], inst: string | null, signedIn: number) => {
-    if (reopening.current || authGen() !== signedIn) return
+    if (authGen() !== signedIn) return
+    if (reopening.current) {
+      pendingKeepTabsRef.current = { running, inst, signedIn }
+      return
+    }
     if (userGen.current !== signedIn) {
       userRef.current = undefined
       userGen.current = signedIn
@@ -305,6 +312,11 @@ export function TerminalTabs({ current }: { current: string }) {
       writeKept({ instance: b.instance, user, at: Date.now(), tabs })
     } finally {
       reopening.current = false
+      const next = pendingKeepTabsRef.current
+      pendingKeepTabsRef.current = null
+      if (next && authGen() === next.signedIn) {
+        void keepTabs(next.running, next.inst, next.signedIn)
+      }
     }
   }
   const loadRef = useRef<() => void>(triggerLoad)
@@ -326,7 +338,9 @@ export function TerminalTabs({ current }: { current: string }) {
     setSessions(next)
     setInitialError('')
     setListAt(at)
-    void keepTabs(serverRunning, snap.instance || instanceRef.current, snap.signedIn)
+    if (snap.reqId === undefined || snap.reqId > mountedReqIdRef.current) {
+      void keepTabs(serverRunning, snap.instance || instanceRef.current, snap.signedIn)
+    }
   }, [])
   const applyFeedRef = useRef(applyFeed)
   applyFeedRef.current = applyFeed
@@ -541,7 +555,7 @@ export function TerminalTabs({ current }: { current: string }) {
   const endTab = (id: string, snapTabs?: SessionInfo[]) => {
     const baseTabs = snapTabs ?? (prePushTabsRef.current?.id === id ? prePushTabsRef.current.tabs : tabsRef.current)
     if (prePushTabsRef.current?.id === id) prePushTabsRef.current = null
-    const nextRoute = nextRouteAfterClosingTab(baseTabs, id, currentRef.current)
+    const nextRoute = nextRouteAfterClosingTab(baseTabs, id, currentRef.current, tabsRef.current)
     endedAt.current.set(id, Date.now())
     setSessions((l) => l && l.filter((s) => s.id !== id))
     if (nextRoute !== null) navigate(nextRoute, true)

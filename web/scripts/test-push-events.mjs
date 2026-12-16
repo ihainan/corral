@@ -12,6 +12,7 @@ const {
   AGENTS_COALESCE_MS,
   AGENTS_COVERED_POLL,
   AGENTS_HIDDEN_DEFAULT,
+  AGENTS_IDLE_UNCOVERED_POLL,
   AGENTS_VISIBLE_DEFAULT,
   CONVO_POLL_ACTIVE,
   CONVO_POLL_COVERED,
@@ -531,7 +532,7 @@ function makeFakeSocket() {
     false,
   )
 
-  // Mixed environment: host 1 (has session) is covered, host 2 (no session) is NOT covered -> slows to 60s!
+  // Mixed environment: host 1 (has session) is covered, host 2 (no session) is NOT covered -> 10s step (not 60s)!
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
@@ -541,7 +542,20 @@ function makeFakeSocket() {
       sessionHosts: [1],
       isHostCovered: isCov,
     }),
-    true,
+    false,
+  )
+  assert.equal(
+    agentsNextPollDelay({
+      defaultEvery: 3000,
+      hidden: false,
+      connected: true,
+      sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      visibleHosts: [1, 2],
+      sessionHosts: [1],
+      isHostCovered: isCov,
+    }),
+    AGENTS_IDLE_UNCOVERED_POLL,
   )
 
   // Both visible hosts covered -> slows to 60s!
@@ -556,6 +570,19 @@ function makeFakeSocket() {
       isHostCovered: isCov,
     }),
     true,
+  )
+  assert.equal(
+    agentsNextPollDelay({
+      defaultEvery: 3000,
+      hidden: false,
+      connected: true,
+      sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      visibleHosts: [1, 2],
+      sessionHosts: [1],
+      isHostCovered: isCov,
+    }),
+    AGENTS_COVERED_POLL,
   )
 
   // Session on an additional uncovered host 3 -> MUST NOT slow!
@@ -708,21 +735,27 @@ function makeFakeSocket() {
   f = failSessionsRead(f)
   assert.equal(isSessionsListCurrent(f), false)
 
-  // exitedHosts: uncovered host with exited records blocks slowing down.
+  // exitedHosts: uncovered host with exited records keeps default fast poll (not 10s, not 60s).
   assert.equal(
-    allVisibleHostsCovered({
+    agentsNextPollDelay({
+      defaultEvery: 3000,
+      hidden: false,
       connected: true,
       sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      visibleHosts: [1, 2],
       sessionHosts: [1],
       exitedHosts: [2],
       isHostCovered: (id) => id === 1,
     }),
-    false,
+    3000,
   )
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
       sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      visibleHosts: [1],
       sessionHosts: [1],
       exitedHosts: [1],
       isHostCovered: (id) => id === 1,

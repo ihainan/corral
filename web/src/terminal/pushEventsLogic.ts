@@ -84,6 +84,7 @@ export const CONVO_POLL_MORE = 300
 
 export const AGENTS_VISIBLE_DEFAULT = 15000
 export const AGENTS_HIDDEN_DEFAULT = 30000
+export const AGENTS_IDLE_UNCOVERED_POLL = 10000
 export const AGENTS_COVERED_POLL = 60000
 export const AGENTS_COALESCE_MS = 300
 export const AGENTS_COVER_GAIN_THROTTLE_MS = 2500
@@ -240,13 +241,15 @@ export function convoNextPollDelay(opts: {
   return opts.active ? CONVO_POLL_ACTIVE : CONVO_POLL_DEFAULT
 }
 
-// Single explicit rule for slowing /api/sessions polling to 60s:
-// The 60s delay may be used ONLY while the list is known to be current — i.e.,
-// the last SUCCESSFUL list request STARTED strictly after the latest moment at
-// which something could have been missed (push first/re-connect, host gaining
-// push cover, any agents/session_state hint, page visible/online) and did not
-// fail. Otherwise a catch-up read is due at once (coalesced), and until it
-// succeeds the normal fast interval applies.
+// Single explicit rule for slowing /api/sessions polling:
+// Slower delays (60s when every visible host is covered, or 10s when every
+// host with active sessions or exited records is covered while some idle host
+// is uncovered / host list unknown / empty) may be used ONLY while the list is
+// known to be current — i.e., the last SUCCESSFUL list request STARTED strictly
+// after the latest moment at which something could have been missed (push
+// first/re-connect, host gaining push cover, any agents/session_state hint,
+// page visible/online) and did not fail. Otherwise a catch-up read is due at
+// once (coalesced), and until it succeeds the normal fast interval applies.
 export interface SessionsFreshnessState {
   seq: number
   dirtySeq: number
@@ -294,24 +297,7 @@ export function needsSessionsCatchUp(state: SessionsFreshnessState): boolean {
   return state.dirtySeq > 0 && state.lastSuccessStartSeq <= state.dirtySeq
 }
 
-export function agentsNextPollDelay(opts: {
-  defaultEvery: number
-  hidden: boolean
-  allCovered: boolean
-  current?: boolean
-}): number {
-  if (opts.hidden) return AGENTS_HIDDEN_DEFAULT
-  if (opts.allCovered && opts.current !== false) return AGENTS_COVERED_POLL
-  return opts.defaultEvery
-}
-
-// List polling slows to 60s when the push channel is connected, the session
-// list has been loaded, and EVERY host with at least one active session (plus
-// any host with exited-agent records when exited agents are enabled) is
-// covered by corrald push. Idle hosts (no active sessions and no exited-agent
-// records) do not block slowing down because session open/close/share changes
-// are pushed directly by the gateway over /api/events/ws regardless of corrald.
-export function allVisibleHostsCovered(opts: {
+export interface AgentsPollCoverageOpts {
   connected: boolean
   sessionsLoaded?: boolean
   visibleHostsLoaded?: boolean
@@ -319,16 +305,65 @@ export function allVisibleHostsCovered(opts: {
   sessionHosts: number[]
   exitedHosts?: number[]
   isHostCovered: (hostId: number) => boolean
-}): boolean {
-  if (!opts.connected) return false
-  if (opts.sessionsLoaded === false) return false
-  for (const id of opts.sessionHosts) {
-    if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return false
-  }
-  if (opts.exitedHosts) {
-    for (const id of opts.exitedHosts) {
-      if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return false
+}
+
+// Three-step polling interval for /api/sessions:
+// - 60s (AGENTS_COVERED_POLL): list current, push connected, visible hosts
+//   loaded, at least one host, and EVERY visible, session, and exited host
+//   covered (matching origin/main).
+// - 10s (AGENTS_IDLE_UNCOVERED_POLL): list current, push connected, every host
+//   with active sessions or exited records covered, while some idle visible
+//   host is uncovered (or visible hosts are not yet loaded, or there are no
+//   hosts). Never faster than defaultEvery.
+// - defaultEvery: otherwise. Hidden tabs always use AGENTS_HIDDEN_DEFAULT.
+export function agentsNextPollDelay(
+  opts:
+    | {
+        defaultEvery: number
+        hidden: boolean
+        allCovered: boolean
+        activeCovered?: boolean
+        current?: boolean
+      }
+    | ({
+        defaultEvery: number
+        hidden: boolean
+        current?: boolean
+      } & AgentsPollCoverageOpts),
+): number {
+  if (opts.hidden) return AGENTS_HIDDEN_DEFAULT
+  if (opts.current === false) return opts.defaultEvery
+  if ('isHostCovered' in opts) {
+    if (!opts.connected || opts.sessionsLoaded === false) return opts.defaultEvery
+    for (const id of opts.sessionHosts) {
+      if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return opts.defaultEvery
     }
+    if (opts.exitedHosts) {
+      for (const id of opts.exitedHosts) {
+        if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return opts.defaultEvery
+      }
+    }
+    if (allVisibleHostsCovered(opts)) return Math.max(opts.defaultEvery, AGENTS_COVERED_POLL)
+    return Math.max(opts.defaultEvery, AGENTS_IDLE_UNCOVERED_POLL)
+  }
+  if (opts.allCovered) return Math.max(opts.defaultEvery, AGENTS_COVERED_POLL)
+  if (opts.activeCovered) return Math.max(opts.defaultEvery, AGENTS_IDLE_UNCOVERED_POLL)
+  return opts.defaultEvery
+}
+
+// List polling slows to 60s ONLY when the push channel is connected, the
+// session list and visible host list have been loaded, there is at least one
+// visible/session/exited host, and EVERY single one of them (including idle
+// hosts) is in cover.
+export function allVisibleHostsCovered(opts: AgentsPollCoverageOpts): boolean {
+  if (!opts.connected || !opts.visibleHostsLoaded || opts.sessionsLoaded === false) return false
+  const all = new Set<number>()
+  for (const id of opts.visibleHosts ?? []) if (Number.isFinite(id) && id > 0) all.add(id)
+  for (const id of opts.sessionHosts) if (Number.isFinite(id) && id > 0) all.add(id)
+  for (const id of opts.exitedHosts ?? []) if (Number.isFinite(id) && id > 0) all.add(id)
+  if (all.size === 0) return false
+  for (const id of all) {
+    if (!opts.isHostCovered(id)) return false
   }
   return true
 }

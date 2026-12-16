@@ -141,6 +141,8 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   let failStreak = 0
   let pollUntil = 0
   let pushUntil = 0
+  let pollWaitMs = 0
+  let pushWaitMs = 0
   let startGen = opts.getAuthGen ? opts.getAuthGen() : 0
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   let activeCtl: AbortController | null = null
@@ -168,6 +170,15 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
     failStreak = 0
     pollUntil = 0
     pushUntil = 0
+    pollWaitMs = 0
+    pushWaitMs = 0
+  }
+
+  // Bound backoff deadlines so a backward wall-clock jump (e.g. NTP step)
+  // never stretches a wait beyond the original delay that was asked for.
+  const clampBackoff = (t: number) => {
+    if (pollUntil > 0 && pollUntil - t > pollWaitMs) pollUntil = t + pollWaitMs
+    if (pushUntil > 0 && pushUntil - t > pushWaitMs) pushUntil = t + pushWaitMs
   }
 
   const cancel = () => {
@@ -199,11 +210,15 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
     const retryable = isRetryableBootError(err)
     const ra = extractRetryAfterMs(err, t, maxRetryAfterMs) ?? 0
     if (!retryable) {
-      pollUntil = t + maxDelayMs
-      pushUntil = t + maxDelayMs
+      pollWaitMs = maxDelayMs
+      pushWaitMs = maxDelayMs
+      pollUntil = t + pollWaitMs
+      pushUntil = t + pushWaitMs
     } else {
-      pollUntil = ra > 0 ? t + ra : 0
-      pushUntil = Math.max(ra > 0 ? t + ra : 0, failStreak >= 2 ? t + maxDelayMs : 0)
+      pollWaitMs = ra > 0 ? ra : 0
+      pushWaitMs = Math.max(ra > 0 ? ra : 0, failStreak >= 2 ? maxDelayMs : 0)
+      pollUntil = pollWaitMs > 0 ? t + pollWaitMs : 0
+      pushUntil = pushWaitMs > 0 ? t + pushWaitMs : 0
     }
     if (opts.hasData()) {
       autoRetrying = false
@@ -212,7 +227,9 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       clearRetryTimer()
       opts.onError({ error: err, initial: false, retrying: selfRetry })
       opts.onSettled?.()
-      if (hadQueued && !disposed && (hadQueuedForce || (!opts.isHidden() && now() >= pushUntil))) {
+      const cur = now()
+      clampBackoff(cur)
+      if (hadQueued && !disposed && (hadQueuedForce || (!opts.isHidden() && cur >= pushUntil))) {
         runAttempt()
         return
       }
@@ -376,8 +393,10 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       // Do not let periodic polls or pushes cut short an active initial backoff schedule.
       if (!opts.hasData() && autoRetrying && !force) return
       if (opts.hasData() && !force) {
-        if (source === 'poll' && now() < pollUntil) return
-        if (source === 'push' && now() < pushUntil) return
+        const t = now()
+        clampBackoff(t)
+        if (source === 'poll' && t < pollUntil) return
+        if (source === 'push' && t < pushUntil) return
       }
       if (inFlight) {
         if (triggerOpts?.queueIfInFlight) {
@@ -474,7 +493,11 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       abortActive()
     },
     cancel,
-    nextPollDelay: (baseMs) => Math.max(baseMs, Math.max(0, pollUntil - now())),
+    nextPollDelay: (baseMs) => {
+      const t = now()
+      clampBackoff(t)
+      return Math.max(baseMs, Math.max(0, pollUntil - t))
+    },
     isAutoRetrying: () => autoRetrying,
     isFatalStopped: () => fatalStopped,
     isInFlight: () => inFlight,
