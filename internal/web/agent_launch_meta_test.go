@@ -2560,6 +2560,31 @@ model_reasoning_effort = "high"
 }
 
 // TestRound3ReviewFindings covers all Go/script findings from Round 3 (.brief/review2.md & .brief/round3.md).
+// A cached answer that repeats an earlier check of the installed agents expires with that check.
+func TestAgentLaunchInfoCacheEndsWithReusedCheck(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	var c agentLaunchMetaCache
+	put := func(dir string, checkedAt time.Time) agentLaunchCacheKey {
+		k := agentLaunchCacheKey{ownerID: 1, hostID: 2, sessID: "s", dir: dir}
+		info := AgentLaunchInfo{}
+		info.Preflight.CheckedAt = checkedAt.Unix()
+		info.Preflight.Agents = map[string]string{"codex": "missing"}
+		c.put(k, info, now)
+		return k
+	}
+	reused := put("~/a", now.Add(-agentCapReuseTTL+10*time.Second))
+	fresh := put("~/b", now)
+	if _, ok := c.get(reused, now.Add(9*time.Second)); !ok {
+		t.Fatal("the reused check is still valid, its answer must be too")
+	}
+	if _, ok := c.get(reused, now.Add(11*time.Second)); ok {
+		t.Fatal("the reused check has expired, its answer must not be served")
+	}
+	if _, ok := c.get(fresh, now.Add(agentLaunchInfoCacheTTL-time.Second)); !ok {
+		t.Fatal("a fresh check keeps the normal cache time")
+	}
+}
+
 func TestRound3ReviewFindings(t *testing.T) {
 	// Finding 2: reusing cached host capabilities must preserve the host cache's real CheckedAt,
 	// never stamping now.Unix() and prolonging the 5-minute TTL.

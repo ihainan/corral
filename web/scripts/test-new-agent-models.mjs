@@ -1402,7 +1402,7 @@ for (const [hostId, kind, refreshError, wantKey] of [
 {
   const checkedKindOf = (dlg) => {
     const btn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'radio' && n.props['aria-checked'] === true)
-    return btn?.props?.title ? btn.props.title.replace('newAgent.kind.', '') : null
+    return btn?.props?.title ? btn.props.title.replace('newAgent.kind.', '').split(' ')[0] : null
   }
   const visibleKindsOf = (dlg) => {
     const out = []
@@ -1419,7 +1419,7 @@ for (const [hostId, kind, refreshError, wantKey] of [
     return out
   }
   const clickKindOf = (dlg, k) => {
-    const btn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'radio' && n.props?.title === `newAgent.kind.${k}`)
+    const btn = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.role === 'radio' && n.props?.title?.split(' ')[0] === `newAgent.kind.${k}`)
     assert.ok(btn, `expected radio button for ${k}`)
     btn.props.onClick()
   }
@@ -1693,6 +1693,94 @@ for (const [hostId, kind, refreshError, wantKey] of [
     dlg.render()
     assert.equal(checkedKindOf(dlg), 'devin', 'Finding 3b: if previously picked Codex is now gone on Host A, must select shown Devin')
     dlg.unmount()
+  }
+
+  // A picked agent survives a trip to another host even when the first host offers several,
+  // and the other host's newer check never decides what this host offers.
+  {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const only = (...on) => Object.fromEntries(['claude', 'codex', 'devin', 'opencode', 'agy'].map((k) => [k, on.includes(k) ? 'installed' : 'missing']))
+    const mkHost = (id, agents, at) => ({ id, name: `box-${id}`, capabilities: { herdr: 'installed', agents, checked_at: at } })
+    const mkSess = (id) => ({ id: `sess-${id}`, host_id: id, host_name: `box-${id}`, state: 'running', persistence: 'herdr', meta: { t: 'herdr', workspaces: [] } })
+    const hosts = [mkHost(411, only('claude', 'codex'), nowSec - 60), mkHost(412, only('claude'), nowSec - 1)]
+    const dlg = mountDialog(
+      { sessions: [mkSess(411), mkSess(412)], initialSessionId: 'sess-411', initialHosts: hosts, onDone: () => {}, onOpen: () => {}, onClose: () => {} },
+      async (_m, path) => {
+        if (path === '/api/hosts') return hosts
+        if (path.includes('/agent-launch-info')) {
+          const h = path.includes('sess-411') ? hosts[0] : hosts[1]
+          return { preflight: { dir_ok: true, backend_ok: true, ...h.capabilities }, inferred_from_config: true }
+        }
+        return { models: [], source: 'fallback', can_refresh: false }
+      },
+    )
+    const settle = async () => {
+      dlg.render()
+      await new Promise((r) => setTimeout(r, 240))
+      await flush()
+      dlg.render()
+      dlg.render()
+    }
+    await settle()
+    clickKindOf(dlg, 'codex')
+    await settle()
+    selectSessionOf(dlg, 'sess-412')
+    await settle()
+    assert.equal(checkedKindOf(dlg), 'claude', 'the other host only has Claude Code')
+    selectSessionOf(dlg, 'sess-411')
+    await settle()
+    assert.deepEqual(visibleKindsOf(dlg), ['claude', 'codex'])
+    assert.equal(checkedKindOf(dlg), 'codex', 'back on the first host, the agent picked there is selected again')
+    dlg.unmount()
+  }
+
+  // A folder's answer that repeats an old check neither blocks nor replaces a picked agent:
+  // `laterFolder` says what the check in the second folder finds (null: it fails).
+  for (const laterFolder of ['installed', null]) {
+    const realDateNow = Date.now
+    let fakeNowMs = 1_750_000_000_000
+    Date.now = () => fakeNowMs
+    try {
+      const checkedAt = Math.floor(fakeNowMs / 1000) - 290
+      const agents = { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'missing' }
+      const host = { id: 413, name: 'box-413', capabilities: { herdr: 'installed', agents, checked_at: checkedAt } }
+      const dlg = mountDialog({ ...makeProps(413), initialHosts: [host] }, async (_m, path) => {
+        if (path === '/api/hosts') return [host]
+        if (path.includes('/agent-launch-info')) {
+          if (!path.includes('folder-b')) return { preflight: { dir_ok: true, backend_ok: true, agents, checked_at: checkedAt }, inferred_from_config: true }
+          if (!laterFolder) throw new Error('HTTP 500')
+          return { preflight: { dir_ok: true, backend_ok: true, agents: { ...agents, codex: laterFolder }, checked_at: Math.floor(fakeNowMs / 1000) }, inferred_from_config: true }
+        }
+        return { models: [{ value: 'gpt-5', label: 'gpt-5', efforts: [] }], source: 'fallback', can_refresh: false }
+      })
+      const settle = async () => {
+        dlg.render()
+        await new Promise((r) => setTimeout(r, 240))
+        await flush()
+        dlg.render()
+        dlg.render()
+      }
+      await settle()
+      assert.deepEqual(visibleKindsOf(dlg), ['claude'])
+      fakeNowMs += 20_000
+      setDirOf(dlg, '~/folder-b')
+      await settle()
+      clickKindOf(dlg, 'codex')
+      await settle()
+      dlg.modelListbox().props.onChange('gpt-5')
+      dlg.render()
+      setDirOf(dlg, '~/folder-a')
+      await settle()
+      const label = `second folder: ${laterFolder ?? 'check failed'}`
+      assert.equal(checkedKindOf(dlg), 'codex', `${label}: the picked agent stays`)
+      assert.equal(dlg.modelListbox().props.value, 'gpt-5', `${label}: the picked model stays`)
+      assert.equal(findEl(dlg.getTree(), (n) => n.type === 'p' && n.props?.className === 'err new-agent-field-err'), null, `${label}: no "not installed" error`)
+      const submit = findEl(dlg.getTree(), (n) => n.type === 'button' && n.props?.type === 'submit')
+      assert.ok(submit && !submit.props.disabled, `${label}: Start stays enabled`)
+      dlg.unmount()
+    } finally {
+      Date.now = realDateNow
+    }
   }
 
   // Finding 7 (mounted UI): 2.1.320 typing `best` in Custom model shows "Follow host config" (not Medium/Model default)

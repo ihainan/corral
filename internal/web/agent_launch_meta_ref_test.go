@@ -662,6 +662,13 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 		}
 	} else {
 		actualModel, src, modelEnv, resolvedAlias = resolveAlias("default")
+		if adm := envRaw("ANTHROPIC_DEFAULT_MODEL"); actualModel != "" {
+			switch low := strings.ToLower(adm); {
+			case low == "default", low == "inherit", low == "opusplan", stripClaude1M(low) == "haiku":
+			default:
+				rawModel = adm
+			}
+		}
 	}
 
 	var aliasTargets map[string]string

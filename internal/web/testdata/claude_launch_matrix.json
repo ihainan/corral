@@ -414,6 +414,66 @@
     }
   },
   {
+    "name": "default_model_env_alias_keeps_its_own_effort",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_MODEL": "best" },
+    "user_settings": { "modelSettings": { "best": { "effortLevel": "high" } } },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "effort_source": "config"
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "high",
+      "origin": "host"
+    }
+  },
+  {
+    "name": "same_alias_typed_by_hand_shows_the_same_effort",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_MODEL": "best" },
+    "user_settings": { "modelSettings": { "best": { "effortLevel": "high" } } },
+    "pick": { "mode": "custom", "value": "best" },
+    "want_host": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "effort_source": "config"
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "high",
+      "origin": "host"
+    }
+  },
+  {
+    "name": "default_model_env_1m_alias_keeps_its_own_effort",
+    "version": "2.1.348",
+    "provider": "anthropic",
+    "env": { "ANTHROPIC_DEFAULT_MODEL": "opus[1m]" },
+    "user_settings": { "modelSettings": { "opus[1m]": { "effortLevel": "high" } } },
+    "pick": { "mode": "default" },
+    "want_host": {
+      "model": "claude-opus-5-5[1m]",
+      "effort": "high",
+      "effort_source": "config"
+    },
+    "want_page": {
+      "actual_model": "claude-opus-5-5[1m]",
+      "disabled": false,
+      "effort_count": 5,
+      "effort": "high",
+      "origin": "host"
+    }
+  },
+  {
     "name": "effort_auto_unset_suppresses_everywhere",
     "version": "2.1.348",
     "provider": "anthropic",

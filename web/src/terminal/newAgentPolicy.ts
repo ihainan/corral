@@ -1663,7 +1663,8 @@ export function isHostAgentCapsFresh(
 // NewAgentDialog:
 // - If a newer host probe (e.g. clicking Recheck) has a strictly newer
 //   checked_at than the cached preflight, the newer probe wins.
-// - Otherwise live non-failed preflight results override older host caps.
+// - Otherwise live non-failed preflight results override older host caps, unless
+//   that answer repeats a check older than 5 minutes: then it counts as stale too.
 // - When host caps are stale (>5m) and a live preflight check is still in flight
 //   (`opts.preflightPending`), keep the last known set (stale 'missing' stays
 //   hidden) so the dialog does not jump when the live answer confirms it, while
@@ -1687,8 +1688,13 @@ export function mergePreflightAgents(
     hostCapsCheckedAt > 0 &&
     typeof preflight?.checked_at === 'number' &&
     hostCapsCheckedAt > preflight.checked_at
+  const preflightStale =
+    typeof preflight?.checked_at === 'number' &&
+    preflight.checked_at > 0 &&
+    !isHostAgentCapsFresh(preflight.checked_at, nowSec)
   if (
     !probeNewerThanPreflight &&
+    !preflightStale &&
     preflight &&
     !preflight.preflight_failed &&
     preflight.agents &&
@@ -1705,7 +1711,7 @@ export function mergePreflightAgents(
   const staleCaps =
     hostCapsCheckedAt !== undefined
       ? !isHostAgentCapsFresh(hostCapsCheckedAt, nowSec)
-      : !!preflight?.preflight_failed
+      : !!preflight?.preflight_failed || preflightStale
   if (staleCaps && hostAgents) {
     if (opts?.preflightPending && !preflight?.preflight_failed) {
       const keep = opts.keepKinds && opts.keepKinds.length > 0 ? opts.keepKinds : null

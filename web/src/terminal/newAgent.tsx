@@ -682,10 +682,12 @@ export function NewAgentDialog({
     () => sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
     [sess, activeHostId, herdrs],
   )
-  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
-  const [hostCapsById, setHostCapsById] = useState<
-    Record<number, { agents: NonNullable<Host['capabilities']>['agents']; checkedAt: number }>
-  >({})
+  // (Kept with the host it was asked for: for one render after a host switch it is
+  // still the other host's answer, and must not decide what this host offers.)
+  const [launchInfoRec, setLaunchInfoRec] = useState<{ hostId: number; data: AgentLaunchInfoResponse } | null>(null)
+  type HostCapsRecord = { agents: NonNullable<Host['capabilities']>['agents']; checkedAt: number }
+  const [hostCapsById, setHostCapsById] = useState<Record<number, HostCapsRecord>>({})
+  const hostCapsByIdRef = useRef<Record<number, HostCapsRecord>>({})
   const launchInfoSeq = useRef(0)
   const lastAppliedSeqByHostRef = useRef<Record<number, number>>({})
   const launchInfoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -706,11 +708,22 @@ export function NewAgentDialog({
     if (hostId <= 0 || !agents || Object.keys(agents).length === 0) return
     const nextCheckedAt = typeof checkedAt === 'number' && Number.isFinite(checkedAt) && checkedAt > 0 ? checkedAt : 0
     if (nextCheckedAt <= 0) return
-    setHostCapsById((prev) => {
-      const cur = prev[hostId]
-      if (cur && nextCheckedAt <= cur.checkedAt) return prev
-      return { ...prev, [hostId]: { agents, checkedAt: nextCheckedAt } }
-    })
+    const cur = hostCapsByIdRef.current[hostId]
+    if (cur && nextCheckedAt <= cur.checkedAt) return
+    hostCapsByIdRef.current = { ...hostCapsByIdRef.current, [hostId]: { agents, checkedAt: nextCheckedAt } }
+    setHostCapsById(hostCapsByIdRef.current)
+  }
+  // The newest check of a host: the host list's, or one made since in this window.
+  const newestHostCaps = (
+    records: Record<number, HostCapsRecord>,
+    hostId: number,
+    listed?: Host['capabilities'] | null,
+  ): { agents?: NonNullable<Host['capabilities']>['agents'] | null; checkedAt?: number } => {
+    const rec = hostId > 0 ? records[hostId] : undefined
+    const listedAt = typeof listed?.checked_at === 'number' && listed.checked_at > 0 ? listed.checked_at : 0
+    return rec && (rec.checkedAt > listedAt || !listed?.agents)
+      ? rec
+      : { agents: listed?.agents, checkedAt: listed?.checked_at }
   }
   const recheckHostAgents = async () => {
     if (!activeHostId || recheckingAgents || recheckingAgentsRef.current) return
@@ -730,7 +743,7 @@ export function NewAgentDialog({
       updateHostCapsRecord(updated.id, updated.capabilities?.agents, updated.capabilities?.checked_at)
       // Clear stale preflight and force a fresh /agent-launch-info lookup so
       // previously cached missing CLI entries do not override the fresh probe.
-      setLaunchInfo(null)
+      setLaunchInfoRec(null)
       setLaunchInfoRefreshTick((n) => n + 1)
     } catch (e) {
       if (!mountedRef.current || authGen() !== startAuthGen) return
@@ -818,6 +831,7 @@ export function NewAgentDialog({
   const lastKindAutoHostRef = useRef<number>(activeHostId)
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
+  const launchInfo = launchInfoRec && launchInfoRec.hostId === sessHostId ? launchInfoRec.data : null
   const preflightPending = !!sessId && tab === 'new' && launchInfo === null && isValidAgentDir(dir.trim() || '~/')
   const keepKinds = useMemo<StartableAgentKind[]>(() => {
     const out: StartableAgentKind[] = []
@@ -828,12 +842,11 @@ export function NewAgentDialog({
     }
     return out
   }, [pinnedInitialKind, manualKindByHost, activeHostId])
-  const propCaps = currentHost?.capabilities
-  const propCheckedAt = typeof propCaps?.checked_at === 'number' && propCaps.checked_at > 0 ? propCaps.checked_at : 0
-  const liveRec = activeHostId > 0 ? hostCapsById[activeHostId] : undefined
-  const useLiveRec = !!liveRec && (liveRec.checkedAt > propCheckedAt || !propCaps?.agents)
-  const baseHostAgents = useLiveRec ? liveRec.agents : propCaps?.agents
-  const baseHostCheckedAt = useLiveRec ? liveRec.checkedAt : propCaps?.checked_at
+  const { agents: baseHostAgents, checkedAt: baseHostCheckedAt } = newestHostCaps(
+    hostCapsById,
+    activeHostId,
+    currentHost?.capabilities,
+  )
   const effectiveHostAgents = useMemo(
     () =>
       mergePreflightAgents(
@@ -954,7 +967,7 @@ export function NewAgentDialog({
     }
     if (seq === launchInfoSeq.current) {
       launchInfoLoadedRef.current = { sig, data }
-      setLaunchInfo(data)
+      setLaunchInfoRec({ hostId: targetHostId, data })
     }
   }
   const runLaunchInfoFetch = (
@@ -993,7 +1006,7 @@ export function NewAgentDialog({
   useEffect(() => {
     const seq = ++launchInfoSeq.current
     const checkDir = dir.trim() || '~/'
-    setLaunchInfo(null)
+    setLaunchInfoRec(null)
     launchInfoLoadedRef.current = null
     if (launchInfoTimerRef.current !== null) {
       clearTimeout(launchInfoTimerRef.current)
@@ -1046,14 +1059,9 @@ export function NewAgentDialog({
   // already apply fresh-probe / live-preflight precedence and treat expired >5m
   // cache as unknown) so a missing kind can never be submitted during a forced
   // preflight refresh right after Recheck.
-  const selectedKindMissing =
+  // (Never the folder's own answer directly: it can be older than that.)
+  const preflightKindMissing =
     effectiveHostAgents?.[kind] === 'missing' || effectiveHostAgents?.[kind] === 'broken'
-  const preflightKindMissing = !!(
-    selectedKindMissing ||
-    (launchInfo?.preflight &&
-      !launchInfo.preflight.preflight_failed &&
-      (launchInfo.preflight.agents?.[kind] === 'missing' || launchInfo.preflight.agents?.[kind] === 'broken'))
-  )
   const preflightBlocksSubmit =
     tab === 'new' && (!!preflightDirWarn || !!preflightBackendWarn || preflightKindMissing)
   useEffect(() => {
@@ -2503,22 +2511,18 @@ export function NewAgentDialog({
           if (pre && !pre.preflight_failed) {
             const dirBlocked = !pre.dir_ok
             const backendBlocked = !snap.createKind && !pre.backend_ok
-            const latestHostCaps = availHostsRef.current.find((h) => h.id === snap.hostId)?.capabilities
-            const merged = mergePreflightAgents(
-              latestHostCaps?.agents,
-              pre,
-              latestHostCaps?.checked_at,
+            const latest = newestHostCaps(
+              hostCapsByIdRef.current,
+              snap.hostId,
+              availHostsRef.current.find((h) => h.id === snap.hostId)?.capabilities,
             )
-            const kindBlocked =
-              merged?.[snap.useKind] === 'missing' ||
-              merged?.[snap.useKind] === 'broken' ||
-              pre.agents?.[snap.useKind] === 'missing' ||
-              pre.agents?.[snap.useKind] === 'broken'
+            const merged = mergePreflightAgents(latest.agents ?? undefined, pre, latest.checkedAt)
+            const kindBlocked = merged?.[snap.useKind] === 'missing' || merged?.[snap.useKind] === 'broken'
             if (dirBlocked || backendBlocked || kindBlocked) {
               // Guarantee the blocking preflight result is rendered in the UI
               // even if an older in-flight promise was reused or seq changed.
               launchInfoLoadedRef.current = { sig: expectedSig, data: raced.data }
-              setLaunchInfo(raced.data)
+              setLaunchInfoRec({ hostId: snap.hostId, data: raced.data })
               if (!dirBlocked && !backendBlocked && kindBlocked) {
                 setPreflightBlockedKind(snap.useKind)
               }

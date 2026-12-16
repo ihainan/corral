@@ -152,9 +152,16 @@ func (c *agentLaunchMetaCache) put(key agentLaunchCacheKey, info AgentLaunchInfo
 	if len(c.entries) >= agentLaunchCacheMaxEnt {
 		c.entries = map[agentLaunchCacheKey]agentLaunchCacheEntry{}
 	}
+	expiresAt := now.Add(agentLaunchInfoCacheTTL)
+	// An answer that repeats an earlier check of the installed agents does not outlive that check.
+	if at := info.Preflight.CheckedAt; at > 0 && len(info.Preflight.Agents) > 0 {
+		if end := time.Unix(at, 0).Add(agentCapReuseTTL); end.Before(expiresAt) {
+			expiresAt = end
+		}
+	}
 	c.entries[key] = agentLaunchCacheEntry{
 		info:      cloneAgentLaunchInfo(info),
-		expiresAt: now.Add(agentLaunchInfoCacheTTL),
+		expiresAt: expiresAt,
 	}
 }
 
@@ -992,6 +999,11 @@ for ak, evar in CLAUDE_ALIAS_ENV_VARS.items():
 c_ver = claude_cli_version()
 c_use_foundry = is_truthy_env(claude_env_raw('CLAUDE_CODE_USE_FOUNDRY'))
 
+def claude_default_env_model():
+    raw = claude_env_raw('ANTHROPIC_DEFAULT_MODEL')
+    low = raw.lower()
+    return '' if low in ('default', 'inherit', 'opusplan') or strip_1m(low) == 'haiku' else raw
+
 def resolve_claude_alias(raw_alias):
     """Single source of truth for Claude alias and account-default resolution on this host.
     Returns (model, src, model_env, resolved_family), or ('', '', '', '') when unknown."""
@@ -1000,9 +1012,8 @@ def resolve_claude_alias(raw_alias):
     if low == 'default':
         if c_read_failed or c_org_default_blocks or c_managed_enforced:
             return '', '', '', ''
-        adm_raw = claude_env_raw('ANTHROPIC_DEFAULT_MODEL')
-        adm_low = adm_raw.lower()
-        if adm_raw and adm_low not in ('default', 'inherit', 'opusplan', 'haiku') and strip_1m(adm_low) != 'haiku':
+        adm_raw = claude_default_env_model()
+        if adm_raw:
             if not claude_ver_ok('default_model_env', c_ver):
                 return '', '', '', ''
             adm = clean_model('claude', adm_raw)
@@ -1089,6 +1100,9 @@ elif c_top_model:
         c_src = 'config'
 else:
     cm, c_src, c_model_env, c_resolved_alias = resolve_claude_alias('default')
+    if cm:
+        # Keep the name as written ("best", "opus[1m]"): modelSettings may be keyed by it.
+        c_raw_model = claude_default_env_model()
 
 c_alias_targets = {}
 if not c_read_failed:
