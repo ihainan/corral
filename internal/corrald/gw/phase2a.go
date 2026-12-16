@@ -165,7 +165,7 @@ func (m *Manager) SetAdminDisabled(ctx context.Context, disabled bool) {
 			op.cancel()
 		}
 	}
-	m.cancelAccountRecoveriesLocked(accountKey{})
+	m.cancelAllRecoveriesLocked()
 	for _, lane := range m.lanes {
 		m.cancelLaneLocked(lane, nil, true, true, true)
 	}
@@ -838,6 +838,7 @@ func (m *Manager) handleAdminDisabledWhileHoldingOp(
 	sshClient *ssh.Client,
 	ch *store.CorraldHost,
 	heldOpID string,
+	fx *laneEffects,
 ) {
 	if m == nil || m.closing.Load() {
 		return
@@ -856,7 +857,7 @@ func (m *Manager) handleAdminDisabledWhileHoldingOp(
 	if opID == "" {
 		opID = newHexID()
 	}
-	m.runSafeCleanupLocked(ctx, userID, hostID, corralUser, fp, sshUser, sshClient, opID, false, 0, heldOpID)
+	m.runSafeCleanupLockedFX(ctx, userID, hostID, corralUser, fp, sshUser, sshClient, opID, false, 0, heldOpID, fx)
 }
 
 func pendingRemoveTarget(ch *store.CorraldHost) string {
@@ -959,7 +960,7 @@ func (m *Manager) runSafeCleanupLockedFX(
 	}
 	if fresh.State == StateRemovePending || fresh.State == StateRemoving {
 		if !m.pendingRemoveMatchesBinding(fresh, fp, sshUser) {
-			m.dropPendingRemoveOnBindingChangeLocked(ctx, hostID, fresh, nil)
+			m.dropPendingRemoveOnBindingChangeLocked(ctx, hostID, fresh, fx)
 			return
 		}
 	} else if !CheckBinding(toSnapshot(fresh), fp, sshUser, m.gatewayID) {

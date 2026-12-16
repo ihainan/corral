@@ -128,6 +128,7 @@ type laneFakeDaemon struct {
 	onHelloParams    func(p proto.HelloParams)
 	onHealth         func()
 	onForget         func(p proto.ForgetParams)
+	onHandoff        func(lc *laneConn)
 	conns            map[*laneConn]struct{}
 	zeroNotify       chan struct{}
 }
@@ -388,9 +389,13 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 					d.version = "0.3.2"
 				}
 			}
+			hcb := d.onHandoff
 			d.mu.Unlock()
 			res, _ := json.Marshal(proto.HandoffResult{})
 			_ = lc.writeJSON(proto.Response{ID: req.ID, Result: res})
+			if hcb != nil {
+				hcb(lc)
+			}
 		default:
 			_ = lc.writeJSON(proto.Response{
 				ID:    req.ID,
@@ -401,17 +406,24 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 }
 
 type laneSSHProvider struct {
-	mu        sync.Mutex
-	bindings  map[int64][2]string
-	clients   map[int64]*ssh.Client
-	labels    map[int64]string
-	onAcquire func(ctx context.Context, hostID int64) error
+	mu              sync.Mutex
+	bindings        map[int64][2]string
+	clients         map[int64]*ssh.Client
+	labels          map[int64]string
+	onAcquire       func(ctx context.Context, hostID int64) error
+	onAcquireResult func(ctx context.Context, hostID int64) (bool, *ssh.Client, func(), string, string, error)
 }
 
 func (p *laneSSHProvider) AcquireSSH(ctx context.Context, _, hostID int64) (*ssh.Client, func(), string, string, error) {
 	p.mu.Lock()
+	resCB := p.onAcquireResult
 	cb := p.onAcquire
 	p.mu.Unlock()
+	if resCB != nil {
+		if ok, c, rel, fp, user, err := resCB(ctx, hostID); ok {
+			return c, rel, fp, user, err
+		}
+	}
 	if cb != nil {
 		if err := cb(ctx, hostID); err != nil {
 			return nil, nil, "", "", err
