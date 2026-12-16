@@ -857,6 +857,47 @@ await run('busyStylesUseExistingThemeVariables', () => {
   assert.match(appCss, /\.reply-dialog\[aria-busy='true'\]\s*\.reply-choice:disabled\s*\{\s*color:\s*var\(--fg-3\);\s*\}/)
 })
 
+// 7. Review2 Item 11: multi-select Continue sends navigation Downs onto Submit,
+//    then Enter fails with 409 check_failed -> card must show partial_sent, NOT "nothing was sent".
+await run('r3Item11MultiSelectNavThenCheckFailedShowsPartialSent', async () => {
+  const startScr = multiScreen({ search: true })
+  const onSubmitScr = startScr
+    .replace('❯ 1. [✔] Search', '  1. [✔] Search')
+    .replace('     Submit', '❯    Submit')
+  let cur = { text: startScr, digest: 'nav-0' }
+  const sent = []
+  const target = {
+    key: 'sess-nav11',
+    agent: 'claude',
+    screen: async () => cur,
+    reply: async (body) => {
+      sent.push(body.keys)
+      if (body.keys?.every((k) => k === 'down')) {
+        cur = { text: onSubmitScr, digest: 'nav-1' }
+        return
+      }
+      throw new ApiError(409, 'check_failed', 'could not verify the agent in this pane; nothing was sent')
+    },
+  }
+  const replyHooks = makeHooks(new Map([[2, cur]]))
+  const askHooks = makeHooks()
+  const panelHooks = makeHooks()
+  const rt = loadInlineReplyRuntime(replyHooks, askHooks)
+  const props = { target, call: featuresCall, onAnswered: () => {} }
+
+  const r0 = renderCard(rt, replyHooks, askHooks, panelHooks, props)
+  const [goBtn] = findAll(r0.panelTree, (el) => el.type === 'button' && el.props.className?.includes('convo-ask-go'))
+  goBtn.props.onClick()
+  await flush(40)
+
+  assert.deepEqual(sent, [['down', 'down', 'down', 'down'], ['enter']])
+  const rErr = renderCard(rt, replyHooks, askHooks, panelHooks, props)
+  const errEl = findAll(rErr.tree, (el) => el.props?.role === 'alert' && el.props?.className?.includes('convo-ask-err-top'))
+  assert.equal(errEl.length, 1, 'error banner must be displayed')
+  assert.notEqual(errEl[0].props.children, 'error.check_failed', 'must not claim nothing was sent after navigation keys')
+  assert.match(String(errEl[0].props.children), /reply\.partialSentCheckFailed/, 'must report partial_sent check_failed')
+})
+
 if (failures.length) {
   console.error(`askBusy: ${failures.length} test(s) failed:`)
   for (const f of failures) console.error(' -', f)

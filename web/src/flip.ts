@@ -4,11 +4,13 @@ import { useLayoutEffect, useRef, type RefObject } from 'react'
 // changed) slide to their new place (0.15s, transform only, capped at the
 // visible height), while any newly inserted visible row fades in after the
 // slide clears so it never covers rows still sliding away.
+// If any slide or fade of this hook is still running when the next change
+// arrives, all running slides/fades are cancelled so every row stands at its
+// new place immediately with no stacked animation.
 // When the relative order of existing rows has changed, no row slides: running
-// slides and fades are cancelled so every row stands at its new place in the
-// same frame, and only visible rows whose relative order changed get a brief
-// emphasis (opacity 0.45 -> 1 in 0.15s, never hiding them and not restarted
-// while one is already running).
+// slides and fades are cancelled and only visible rows whose relative order
+// changed get a brief emphasis (opacity 0.45 -> 1 in 0.15s, never hiding them
+// and not restarted while already running).
 // Nothing is animated outside the visible area, and nothing animates during
 // the first second, on a quiet change (search/sort), under reduced motion, or
 // while the page is hidden.
@@ -76,15 +78,11 @@ function visibleBand(root: HTMLElement, base: number): { top: number; bottom: nu
   return { top, bottom: top + height, height }
 }
 
-// The vertical part of its transform now (a slide under way), else 0.
-function drawnOff(el: HTMLElement): number {
-  if (!animsOf(el, FLIP).length) return 0
-  const m = getComputedStyle(el).transform
-  if (!m || m === 'none') return 0
-  try {
-    return new DOMMatrixReadOnly(m).m42
-  } catch {
-    return 0
+function fadeIn(el: HTMLElement, afterSlide: boolean) {
+  if (afterSlide) {
+    el.animate(FADE_AFTER_SLIDE_FRAMES, { duration: FADE_AFTER_SLIDE_MS, id: FLIP })
+  } else {
+    el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: IN_MS, easing: 'ease-out', id: FLIP })
   }
 }
 
@@ -153,13 +151,22 @@ export function useFlip(box: RefObject<HTMLElement | null>, quiet?: unknown) {
 
     if (!anyMoved && newIdx.length === 0) return
 
+    let hadFlip = false
+    for (const el of active.current) {
+      if (hasRunning(el, FLIP)) {
+        hadFlip = true
+        break
+      }
+      if (!hasRunning(el, EMPH)) active.current.delete(el)
+    }
+
     const view = visibleBand(root, base)
     const inView = (y: number, el: HTMLElement) => y < view.bottom && (y >= view.top || y + el.offsetHeight > view.top)
 
     if (reordered) {
       // Cancel all running slides and fades immediately so every row stands at
       // its new place in the same frame; keep any running emphasis intact.
-      cancelActive(active.current, FLIP)
+      if (hadFlip) cancelActive(active.current, FLIP)
 
       // Mark rows whose relative order changed (pairwise inversion with any
       // earlier or later existing row) in two O(n) passes.
@@ -186,34 +193,26 @@ export function useFlip(box: RefObject<HTMLElement | null>, quiet?: unknown) {
       return
     }
 
-    // Relative order is unchanged: slide visible moved rows as before f4786229,
-    // and fade in any newly inserted visible row after the slide clears.
-    const far = view.height
-    let anySliding = false
-    for (const el of active.current) {
-      if (hasRunning(el, FLIP)) {
-        anySliding = true
-        break
-      }
-      if (!hasRunning(el, EMPH)) active.current.delete(el)
+    // If any slide or fade is still running when the next change arrives,
+    // cancel them all and let every row stand at its new place immediately.
+    if (hadFlip) {
+      cancelActive(active.current, FLIP)
+      return
     }
 
+    // Relative order is unchanged and no slide/fade is running: slide visible
+    // moved rows and fade in newly inserted visible rows after the slide clears.
+    const far = view.height
+    let anySliding = false
     const toFadeMoved: HTMLElement[] = []
     for (let k = 0; k < existIdx.length; k++) {
       const i = existIdx[k]
       const from = existFrom[k]
       const to = tos[i]
-      if (from === to) continue
-      const el = els[i]
-      const off = active.current.has(el) ? drawnOff(el) : 0
-      const visualFrom = from + off
-      const d = visualFrom - to
-      if (active.current.has(el)) {
-        for (const a of animsOf(el)) a.cancel()
-        active.current.delete(el)
-      }
+      const d = from - to
       if (Math.abs(d) < MIN_MOVE || Math.abs(d) > far) continue
-      if (!inView(to, el) && !inView(visualFrom, el)) continue
+      const el = els[i]
+      if (!inView(to, el) && !inView(from, el)) continue
       if (el.dataset.flipFade !== undefined) {
         toFadeMoved.push(el)
         continue
@@ -224,24 +223,15 @@ export function useFlip(box: RefObject<HTMLElement | null>, quiet?: unknown) {
     }
 
     for (const el of toFadeMoved) {
-      if (anySliding) {
-        el.animate(FADE_AFTER_SLIDE_FRAMES, { duration: FADE_AFTER_SLIDE_MS, id: FLIP })
-      } else {
-        el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: IN_MS, easing: 'ease-out', id: FLIP })
-      }
+      fadeIn(el, anySliding)
       active.current.add(el)
     }
 
     for (const i of newIdx) {
       const el = els[i]
       if (!inView(tos[i], el)) continue
-      if (anySliding) {
-        // Any newly inserted visible row appearing while others are sliding
-        // away fades in after the slide clears — even without data-flip-in.
-        el.animate(FADE_AFTER_SLIDE_FRAMES, { duration: FADE_AFTER_SLIDE_MS, id: FLIP })
-        active.current.add(el)
-      } else if (el.dataset.flipIn !== undefined) {
-        el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: IN_MS, easing: 'ease-out', id: FLIP })
+      if (anySliding || el.dataset.flipIn !== undefined) {
+        fadeIn(el, anySliding)
         active.current.add(el)
       }
     }

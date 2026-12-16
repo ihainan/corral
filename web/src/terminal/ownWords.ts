@@ -770,6 +770,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   }
   if (!same(s) || s.cut || !sameInitialRow(s) || !alive()) throw new NotAsShown()
   // (The cursor to it: by ↑↓, four at most a step, each read again.)
+  let navSent = 0
   for (let guard = 0; guard < 4; guard++) {
     const at = cursorPos(s.text)
     if (!at || !same(s) || !sameInitialRow(s)) throw new NotAsShown()
@@ -779,29 +780,47 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     const want = at.n + (d > 0 ? keys.length : -keys.length)
     const from = at.n
     const fromKind = at.kind
-    s = await press(
-      target,
-      s,
-      keys,
-      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === want && cursorPos(x.text)?.kind === 'opt',
-      () => new NotAsShown(),
-      (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === from && cursorPos(x.text)?.kind === fromKind,
-      pin,
-    )
+    try {
+      s = await press(
+        target,
+        s,
+        keys,
+        (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === want && cursorPos(x.text)?.kind === 'opt',
+        () => new NotAsShown(),
+        (x) => same(x) && sameInitialRow(x) && cursorPos(x.text)?.n === from && cursorPos(x.text)?.kind === fromKind,
+        pin,
+      )
+      navSent += keys.length
+    } catch (e) {
+      if (navSent > 0 && !unknownResult(e) && e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) {
+        const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
+        throw new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: navSent, stage: 'before_key', ...(detail ? { detail } : {}) })
+      }
+      throw e
+    }
   }
   let at = cursorRow(s.text)
   if (!at || at.n !== r.n || !same(s) || !sameInitialRow(s)) throw new NotAsShown()
   if (r.keys.length) {
     const was = at.rest
-    s = await press(
-      target,
-      s,
-      r.keys,
-      (x) => same(x) && cursorRow(x.text)?.n === r.n && r.ready(cursorRow(x.text)!.rest),
-      () => new NotAsShown(),
-      (x) => same(x) && sameInitialRow(x) && cursorRow(x.text)?.n === r.n && cursorRow(x.text)!.rest === was,
-      pin,
-    )
+    try {
+      s = await press(
+        target,
+        s,
+        r.keys,
+        (x) => same(x) && cursorRow(x.text)?.n === r.n && r.ready(cursorRow(x.text)!.rest),
+        () => new NotAsShown(),
+        (x) => same(x) && sameInitialRow(x) && cursorRow(x.text)?.n === r.n && cursorRow(x.text)!.rest === was,
+        pin,
+      )
+      navSent += r.keys.length
+    } catch (e) {
+      if (navSent > 0 && !unknownResult(e) && e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) {
+        const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
+        throw new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: navSent, stage: 'before_key', ...(detail ? { detail } : {}) })
+      }
+      throw e
+    }
     at = cursorRow(s.text)
     if (!at || at.n !== r.n || !same(s)) throw new NotAsShown()
   }
@@ -843,6 +862,10 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
         )
       } catch (e) {
         if (touched && (e instanceof NotAsShown || refusal(e))) throw new Filled()
+        if (navSent > 0 && !unknownResult(e) && e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) {
+          const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
+          throw new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: navSent, stage: 'before_key', ...(detail ? { detail } : {}) })
+        }
         throw e
       }
       touched = true
@@ -872,6 +895,10 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     if (unknownResult(e)) throw e
     if (touched) throw new Filled()
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
+    if (navSent > 0 && e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) {
+      const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
+      throw new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: navSent, stage: 'before_key', ...(detail ? { detail } : {}) })
+    }
     if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw e
     if (e instanceof NotAsShown || refusal(e)) throw new NotAsShown() // (refused before anything was typed)
     throw new Filled()

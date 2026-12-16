@@ -2106,6 +2106,42 @@ await run('r5-7-oldSemanticCorraldWithDraftDisablesCard', async () => {
   assert.ok(optBtnsOldNonSem.every((b) => !b.props.disabled), 'non-semantic older corrald keeps option buttons enabled')
 })
 
+// Review2 Item 11: multi-select submitMulti already navigated cursor (e.g. two
+// Downs onto Submit), then Enter returns 409 check_failed -> MUST NOT report
+// check_failed ("nothing was sent"); must report partial_sent with keys_sent=2.
+await run('r3-item11-submitMultiNavThenCheckFailedReportsPartialSent', async () => {
+  const m4 = cap('multi-4.txt')
+  const onSubmit = m4
+    .replace('  ❯ 2. [ ] Export', '    2. [ ] Export')
+    .replace('       Submit', '  ❯    Submit')
+  let cur = m4
+  const sent = []
+  const target = {
+    key: 'k',
+    agent: 'claude',
+    screen: async () => ({ text: cur, digest: 'd-' + sent.length, instance_id: 'tu-m' }),
+    reply: async (b) => {
+      sent.push(b.keys)
+      if (b.keys?.every((k) => k === 'down')) {
+        cur = onSubmit
+        return
+      }
+      throw new ApiError(409, 'check_failed', 'could not verify the agent in this pane; nothing was sent')
+    },
+  }
+  const q0 = readAskScreen(m4)
+  await assert.rejects(
+    () => submitMulti(target, { text: m4, digest: 'd0', instance_id: 'tu-m' }, q0, { call: multiCall, index: 0 }),
+    (err) =>
+      err instanceof ApiError &&
+      err.code === 'partial_sent' &&
+      err.extra?.keys_sent === 2 &&
+      err.extra?.stage === 'before_enter' &&
+      err.extra?.detail === 'check_failed',
+  )
+  assert.deepEqual(sent, [['down', 'down'], ['enter']])
+})
+
 if (failures.length) {
   console.error('FAILURES:\n' + failures.join('\n\n'))
   process.exit(1)

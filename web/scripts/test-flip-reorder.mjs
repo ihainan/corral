@@ -815,6 +815,76 @@ window.__runFlipScenario = async function(scenario, width) {
     });
   }
 
+  // Review2 Item 12: AB -> insert X -> (17ms) -> insert Y must never overlap.
+  if (scenario === 'r3-item12-consecutive-inserts') {
+    buildAgentGroupsDom(root, [
+      {
+        id: 'proj-r3-12',
+        label: 'consecutive-inserts',
+        rows: [
+          { key: 'A', title: 'agent-row-A-title', when: '1m', sub: 'Subtitle for row A' },
+          { key: 'B', title: 'agent-row-B-title', when: '2m', sub: 'Subtitle for row B' },
+        ],
+      },
+    ]);
+    runFlip(q);
+    const tree = root.querySelector('.convo-list-tree');
+    const xRow = makeAgentRowEl({ key: 'X', title: 'inserted-row-X', when: '刚刚', sub: 'New row X' });
+    tree.insertBefore(xRow, tree.firstElementChild);
+    runFlip(q);
+    return await watchFrames(root, 260, {
+      atMs: 17,
+      fn: () => {
+        const yRow = makeAgentRowEl({ key: 'Y', title: 'inserted-row-Y', when: '刚刚', sub: 'New row Y' });
+        tree.insertBefore(yRow, tree.firstElementChild);
+        runFlip(q);
+      },
+    });
+  }
+
+  // Review2 Item 13: Expanding/collapsing an area above a data-flip-fade group
+  // heading every 100 ms for 1.2 s must NOT keep the heading invisible.
+  if (scenario === 'r3-item13-heading-repeated-moves') {
+    root.innerHTML = '';
+    const spacer = document.createElement('div');
+    spacer.style.height = '0px';
+    root.appendChild(spacer);
+    const sec = document.createElement('section');
+    sec.className = 'convo-list-group';
+    const head = document.createElement('div');
+    head.className = 'convo-list-ghead';
+    head.dataset.flip = 'g:r3-13';
+    head.dataset.flipFade = '';
+    head.innerHTML = '<span class="convo-list-gname">group-heading-r3-13</span>';
+    sec.appendChild(head);
+    const tree = document.createElement('div');
+    tree.className = 'convo-list-tree';
+    tree.appendChild(makeAgentRowEl({ key: 'H1', title: 'heading-child-1', when: '1m', sub: 'Sub 1' }));
+    tree.appendChild(makeAgentRowEl({ key: 'H2', title: 'heading-child-2', when: '2m', sub: 'Sub 2' }));
+    sec.appendChild(tree);
+    root.appendChild(sec);
+    runFlip(q);
+
+    let maxOp = 0;
+    let visibleSamples = 0;
+    let totalSamples = 0;
+    for (let step = 0; step < 12; step++) {
+      spacer.style.height = step % 2 === 0 ? '48px' : '0px';
+      runFlip(q);
+      for (let t = 0; t < 4; t++) {
+        await new Promise((r) => setTimeout(r, 25));
+        const op = parseFloat(getComputedStyle(head).opacity);
+        totalSamples++;
+        if (op > maxOp) maxOp = op;
+        if (op > 0.5) visibleSamples++;
+      }
+    }
+    return {
+      maxOp: Number(maxOp.toFixed(3)),
+      visibleRatio: Number((visibleSamples / Math.max(1, totalSamples)).toFixed(3)),
+    };
+  }
+
   // Item 11: Reverse 1000 rows; measure useFlip cost and verify zero offscreen animations.
   if (scenario === 'perf-1000-reverse' || scenario === 'perf-1000-block-swap') {
     root.innerHTML = '';
@@ -1066,6 +1136,16 @@ window.__runFlipScenario = async function(scenario, width) {
     const r13b = await evalJson(`window.__runFlipScenario('item13-slide-interrupted-by-reorder', 390)`)
     assert.equal(r13b.overlapFrames, 0, `Item 13b overlapped: ${JSON.stringify(r13b.firstOverlap)}`)
     assert.ok(r13b.restAllOpaque)
+
+    // Review2 Item 12: consecutive inserts 17ms apart (AB -> XAB -> YXAB) must never overlap.
+    const r3Item12 = await evalJson(`window.__runFlipScenario('r3-item12-consecutive-inserts', 390)`)
+    assert.equal(r3Item12.overlapFrames, 0, `Review2 Item 12 overlapped: ${JSON.stringify(r3Item12.firstOverlap)}`)
+    assert.ok(r3Item12.restAllOpaque, 'Review2 Item 12 must settle cleanly')
+
+    // Review2 Item 13: heading with data-flip-fade moved every 100ms for 1.2s must stay visible.
+    const r3Item13 = await evalJson(`window.__runFlipScenario('r3-item13-heading-repeated-moves', 390)`)
+    assert.ok(r3Item13.maxOp >= 0.95, `Review2 Item 13: heading stayed invisible (maxOp=${r3Item13.maxOp}, visibleRatio=${r3Item13.visibleRatio})`)
+    assert.ok(r3Item13.visibleRatio >= 0.35, `Review2 Item 13: heading visible ratio too low (${r3Item13.visibleRatio})`)
 
     // Item 11: 1000-row reverse & 500+500 block swap stay below 10 ms and create 0 offscreen animations.
     const r11Rev = await evalJson(`window.__runFlipScenario('perf-1000-reverse', 390)`)
