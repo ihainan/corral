@@ -290,7 +290,6 @@ let exitedCtl: AbortController | null = null
 let exitedReqSeq = 0
 let exitedBackoffUntil = 0
 const EXITED_BACKOFF_MS = 30_000
-const STALE_LIST_WINDOW_US = 60_000_000
 
 function abortExitedAgents() {
   exitedReqSeq++
@@ -419,16 +418,15 @@ export function noteVisibleHosts(ids: number[]) {
 export function forgetSessions() {
   abortExitedAgents()
   rawList = null
+  serverRawList = null
   lastList = null
-  lastListAt = 0
+  lastAppliedReqId = 0
   listUpdateSeq = 0
   listViewSeq = 0
   lastListError = null
   lastListMeta = null
-  lastKnownInstance = null
-  lastKnownInstanceAt = 0
-  lastKnownInstanceFetchedAt = 0
-  seenOldInstances.clear()
+  pushEndedAtReq.clear()
+  explicitlyClosedIds.clear()
   lastStandaloneExited = []
   visibleHostIds = null
   herdrGens.clear()
@@ -445,13 +443,23 @@ export function forgetSessions() {
 // last read did not come back (what is known is no longer current).
 let listFailed = false
 let lastListError: unknown = null
-let lastListAt = 0
+let sessionsReqSeq = 0
+let lastAppliedReqId = 0
 let listUpdateSeq = 0
 let listViewSeq = 0
-let lastKnownInstance: string | null = null
-let lastKnownInstanceAt = 0
-let lastKnownInstanceFetchedAt = 0
-const seenOldInstances = new Set<string>()
+let serverRawList: SessionInfo[] | null = null
+const MAX_PUSH_ENDED = 256
+const pushEndedAtReq = new Map<string, number>()
+const explicitlyClosedIds = new Set<string>()
+function trimBounded(col: Map<string, number> | Set<string>) {
+  if (col.size <= MAX_PUSH_ENDED) return
+  const oldest = col.keys().next().value
+  if (oldest !== undefined) col.delete(oldest)
+}
+export function beginSessionsFetch(): number {
+  return ++sessionsReqSeq
+}
+export const isExplicitlyClosedSession = (id: string): boolean => explicitlyClosedIds.has(id)
 interface SessionsListMeta {
   fetchedAt: number
   readAtGw: number
@@ -473,6 +481,7 @@ export function latestSessions(): SessionInfo[] | null {
 }
 
 export interface SessionsResponseMeta {
+  reqId: number
   fetchedAt: number
   instance: string | null
   signedIn?: number
@@ -480,6 +489,7 @@ export interface SessionsResponseMeta {
 
 export interface SessionsFeedSnapshot {
   raw: SessionInfo[] | null
+  serverRaw: SessionInfo[] | null
   sessions: SessionInfo[] | null
   failed: boolean
   error: unknown
@@ -494,12 +504,13 @@ export interface SessionsFeedSnapshot {
 function currentFeedSnapshot(): SessionsFeedSnapshot {
   return {
     raw: rawList ? [...rawList] : null,
+    serverRaw: serverRawList ? [...serverRawList] : null,
     sessions: lastList,
     failed: listFailed,
     error: lastListError,
     fetchedAt: lastListMeta?.fetchedAt ?? 0,
     readAtGw: lastListMeta?.readAtGw ?? 0,
-    instance: lastListMeta?.instance ?? lastKnownInstance ?? null,
+    instance: lastListMeta?.instance ?? null,
     signedIn: lastListMeta?.signedIn ?? authGen(),
     seq: lastListMeta?.seq ?? 0,
     rawSeq: listViewSeq,
@@ -523,61 +534,17 @@ export function noteSessions(
     return true
   }
   const meta = typeof reqSeqOrMeta === 'object' && reqSeqOrMeta !== null ? reqSeqOrMeta : undefined
+  const reqId = typeof meta?.reqId === 'number' ? meta.reqId : beginSessionsFetch()
+  if (reqId < lastAppliedReqId) return false
   const fetchedAt = typeof meta?.fetchedAt === 'number' && meta.fetchedAt > 0 ? meta.fetchedAt : Date.now()
   const inst = meta?.instance || null
   const signedIn = meta?.signedIn ?? authGen()
-
-  // Reject responses from any gateway instance already superseded by a newer
-  // restart incarnation, regardless of arrival order or clock skew.
-  if (inst && seenOldInstances.has(inst)) {
-    return false
-  }
-
-  let isNewerInstance = false
-  if (inst) {
-    if (lastKnownInstance === null) {
-      lastKnownInstance = inst
-      lastKnownInstanceAt = at
-      lastKnownInstanceFetchedAt = fetchedAt
-      isNewerInstance = true
-    } else if (inst !== lastKnownInstance) {
-      const olderThanKnown =
-        (lastKnownInstanceFetchedAt > 0 && fetchedAt < lastKnownInstanceFetchedAt) ||
-        (fetchedAt === lastKnownInstanceFetchedAt && at > 0 && lastKnownInstanceAt > 0 && at < lastKnownInstanceAt)
-      if (olderThanKnown) {
-        seenOldInstances.add(inst)
-        return false
-      }
-      seenOldInstances.add(lastKnownInstance)
-      lastKnownInstance = inst
-      lastKnownInstanceAt = at
-      lastKnownInstanceFetchedAt = fetchedAt
-      isNewerInstance = true
-    } else {
-      if (at > lastKnownInstanceAt) lastKnownInstanceAt = at
-      if (fetchedAt > lastKnownInstanceFetchedAt) lastKnownInstanceFetchedAt = fetchedAt
-    }
-  }
-
-  // Ignore an older response within 60s of the latest applied gateway timestamp
-  // (>60s earlier is treated as a gateway clock adjustment and applied normally).
-  // A response from a newer gateway incarnation supersedes an older instance's
-  // clock, while an older list payload behind a newer instance-less list still
-  // records the newly learned instance so keepTabs refreshes kept.instance.
-  const newerSupersedesOldGateway =
-    isNewerInstance && lastListMeta !== null && lastListMeta.instance !== null && lastListMeta.instance !== inst
-  if (!newerSupersedesOldGateway && at > 0 && lastListAt > 0 && at < lastListAt && lastListAt - at <= STALE_LIST_WINDOW_US) {
-    if (isNewerInstance && inst && lastListMeta) {
-      listUpdateSeq++
-      lastListMeta = { ...lastListMeta, instance: inst, seq: listUpdateSeq }
-      told()
-    }
-    return false
-  }
-  if (at > 0) lastListAt = at
+  lastAppliedReqId = reqId
   listUpdateSeq++
   listViewSeq++
-  rawList = all.filter((x) => isActiveSession(x.state))
+  const active = all.filter((x) => isActiveSession(x.state) && (pushEndedAtReq.get(x.id) ?? -1) < reqId)
+  serverRawList = active
+  rawList = active
   lastList = withExpected(rawList)
   observeHerdrGenerations(lastList)
   markRead(lastList, at)
@@ -610,14 +577,21 @@ export function applySessionStatePush(msg: {
   // host === 0 identifies a shared-session hint for a read-only watcher (not an
   // owned session returned by GET /api/sessions).
   if (msg.host === 0) return
-  if (!rawList) {
-    readSessionsFromPush()
-    return
+  if (msg.state === 'running') {
+    pushEndedAtReq.delete(msg.session)
+    explicitlyClosedIds.delete(msg.session)
+  } else if (msg.state !== 'reconnecting') {
+    pushEndedAtReq.delete(msg.session)
+    pushEndedAtReq.set(msg.session, sessionsReqSeq)
+    trimBounded(pushEndedAtReq)
+    if (msg.state === 'closed' && msg.reason_code !== 'server_shutdown' && msg.reason !== 'server shutting down') {
+      explicitlyClosedIds.delete(msg.session)
+      explicitlyClosedIds.add(msg.session)
+      trimBounded(explicitlyClosedIds)
+    }
   }
-  const idx = rawList.findIndex((x) => x.id === msg.session)
-  if (idx < 0) {
-    // Refresh on ANY state (including closed/exited/lost): a GET already in
-    // flight may return this session as a ghost unless we catch up after it.
+  const idx = rawList ? rawList.findIndex((x) => x.id === msg.session) : -1
+  if (!rawList || idx < 0) {
     readSessionsFromPush()
     return
   }
@@ -632,13 +606,7 @@ export function applySessionStatePush(msg: {
       reason_code: undefined,
     }
     rawList = rawList.map((x, i) => (i === idx ? next : x))
-    lastList = withExpected(rawList)
-    listViewSeq++
-    told()
-    readSessionsFromPush()
-    return
-  }
-  if (msg.state === 'running') {
+  } else if (msg.state === 'running') {
     const next: SessionInfo = {
       ...cur,
       state: 'running',
@@ -648,14 +616,9 @@ export function applySessionStatePush(msg: {
       reason_code: undefined,
     }
     rawList = rawList.map((x, i) => (i === idx ? next : x))
-    lastList = withExpected(rawList)
-    listViewSeq++
-    told()
-    readSessionsFromPush()
-    return
+  } else {
+    rawList = rawList.filter((x) => x.id !== msg.session)
   }
-  // Session reached a final state (lost / exited / closed).
-  rawList = rawList.filter((x) => x.id !== msg.session)
   lastList = withExpected(rawList)
   listViewSeq++
   told()
@@ -1108,8 +1071,10 @@ function startSharedSessionsPoller(): SharedSessionsPoller {
   let readAtGw = 0
   let respInst: string | null = null
   let reqAuthGen = 0
+  let reqId = 0
   let reqSeq = 0
   let reqStartSeq = 0
+  let inFlightStartSeq = 0
   let applyingOwn = false
 
   const sessionsCtl = createLoadRetryController<SessionInfo[]>({
@@ -1117,6 +1082,8 @@ function startSharedSessionsPoller(): SharedSessionsPoller {
       const began = beginSessionsRead(freshness)
       freshness = began.state
       reqStartSeq = began.startSeq
+      inFlightStartSeq = began.startSeq
+      reqId = beginSessionsFetch()
       fetchedAt = Date.now()
       readAtGw = 0
       respInst = null
@@ -1138,15 +1105,21 @@ function startSharedSessionsPoller(): SharedSessionsPoller {
     selfRetry: false,
     getAuthGen: authGen,
     onStart: clearPoll,
+    onSettled: () => {
+      inFlightStartSeq = 0
+    },
     onSuccess: (l) => {
       if (stopped) return
       if (!Array.isArray(l)) throw new Error('invalid sessions payload')
-      freshness = succeedSessionsRead(freshness, reqStartSeq)
       applyingOwn = true
+      let accepted = false
       try {
-        noteSessions(l, readAtGw, { fetchedAt, instance: respInst, signedIn: reqAuthGen })
+        accepted = noteSessions(l, readAtGw, { reqId, fetchedAt, instance: respInst, signedIn: reqAuthGen })
       } finally {
         applyingOwn = false
+      }
+      if (accepted) {
+        freshness = succeedSessionsRead(freshness, reqStartSeq)
       }
       syncWatch()
       snapshotHostCover()
@@ -1206,6 +1179,7 @@ function startSharedSessionsPoller(): SharedSessionsPoller {
     isHidden: () => document.hidden,
     onFlush: () => {
       if (stopped || document.hidden || sessionsCtl.isFatalStopped()) return
+      if (!needsSessionsCatchUp(freshness) || inFlightStartSeq > freshness.dirtySeq) return
       sessionsCtl.trigger({ source: 'push', queueIfInFlight: true })
     },
   })
@@ -1260,7 +1234,7 @@ function startSharedSessionsPoller(): SharedSessionsPoller {
     }
     for (const id of visibleHostIds ?? []) {
       const cov = isPushHostCovered(id)
-      if (lastList === null && sessionsCtl.isInFlight() && cov && prevHostCovered.get(id) !== true) {
+      if (sessionsCtl.isInFlight() && cov && prevHostCovered.get(id) !== true) {
         hostGainedCover = true
       }
       prevHostCovered.set(id, cov)

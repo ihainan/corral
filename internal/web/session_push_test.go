@@ -241,11 +241,12 @@ func TestPairedAgentsPushSuppression(t *testing.T) {
 	ws := &tmuxWatchedSession{sess: sess, host: host, tracker: newTmuxSessionTracker()}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &tmuxHostWatcher{
-		mgr:      &h.srv.tmuxWatch,
-		key:      tmuxHostKey{ownerID: uid, hostID: hostID, hostConfig: "cfg-pair"},
-		sessions: map[string]*tmuxWatchedSession{sess.ID: ws},
-		nudgeCh:  make(chan struct{}, 1),
-		cancel:   cancel,
+		mgr:        &h.srv.tmuxWatch,
+		key:        tmuxHostKey{ownerID: uid, hostID: hostID, hostConfig: "cfg-pair"},
+		sessions:   map[string]*tmuxWatchedSession{sess.ID: ws},
+		nudgeCh:    make(chan struct{}, 1),
+		pidNudgeCh: make(chan struct{}, 1),
+		cancel:     cancel,
 	}
 	h.srv.tmuxWatch.mu.Lock()
 	h.srv.tmuxWatch.hosts = map[tmuxHostKey]*tmuxHostWatcher{w.key: w}
@@ -394,5 +395,181 @@ func TestTmuxPIDNudgeThrottleAndBackoff(t *testing.T) {
 	time.Sleep(240 * time.Millisecond)
 	if got := scans.Load(); got != afterShutdown {
 		t.Fatalf("expected 0 scans after shutdown, got %d extra", got-afterShutdown)
+	}
+}
+
+// TestTmuxPIDNudgeQueuedDuringFailingScanRespectsBackoff verifies that a PID
+// wake-up already queued while an SSH scan is in flight does NOT bypass the
+// failure back-off when that scan fails, while user input / direct nudges
+// still scan immediately.
+func TestTmuxPIDNudgeQueuedDuringFailingScanRespectsBackoff(t *testing.T) {
+	var scans atomic.Int32
+	scanStarted := make(chan struct{}, 8)
+	releaseScan1 := make(chan struct{})
+	scanHit := make(chan int32, 16)
+
+	var m tmuxWatchManager
+	m.pidNudgeThrottle = 50 * time.Millisecond
+	m.nudgeDebounce = 10 * time.Millisecond
+	m.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		n := scans.Add(1)
+		if n == 1 {
+			scanStarted <- struct{}{}
+			<-releaseScan1
+			select {
+			case scanHit <- n:
+			default:
+			}
+			return nil, fmt.Errorf("simulated ssh failure during scan 1")
+		}
+		select {
+		case scanHit <- n:
+		default:
+		}
+		return nil, fmt.Errorf("still failing")
+	}
+	t.Cleanup(m.shutdown)
+
+	host := &store.Host{ID: 1, Name: "box"}
+	s1 := &term.Session{ID: "tmux-pid-inflight-1", OwnerID: 1, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "alpha"}
+	m.add(s1, host)
+
+	// Start scan #1 via direct session nudge and wait until it is in flight.
+	m.nudge(s1.ID)
+	select {
+	case <-scanStarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for scan #1 to start")
+	}
+
+	// While scan #1 is in flight, a PID event arrives and queues a PID wake-up.
+	m.nudgeHost(1, 1)
+
+	// Now scan #1 fails and installs failure back-off (>10s).
+	close(releaseScan1)
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for scan #1 to finish")
+	}
+
+	// The queued PID wake-up MUST NOT trigger scan #2 during failure back-off.
+	time.Sleep(180 * time.Millisecond)
+	if got := scans.Load(); got != 1 {
+		t.Fatalf("queued PID wake-up bypassed failure back-off: got %d scans, want 1", got)
+	}
+
+	// A direct session nudge (or user input) must STILL scan immediately.
+	m.nudge(s1.ID)
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("direct session nudge must still work immediately during back-off")
+	}
+}
+
+// TestTmuxPIDNudgeWorksAfterScanWithExitedAgentsEnabled verifies that enabling
+// exited-agents tracking does NOT stop the watcher or disable PID nudges after
+// a successful scan (P1-3).
+func TestTmuxPIDNudgeWorksAfterScanWithExitedAgentsEnabled(t *testing.T) {
+	h := newHarness(t)
+	h.srv.cfg.ExitedAgents = true
+	var scans atomic.Int32
+	scanHit := make(chan int32, 16)
+	nowSec := time.Now().Unix()
+	scanOut := strings.Join([]string{
+		"tmuxpanes=" + tmuxPaneLine("/tmp/tmux/default", "900", "$0", "alpha", 1, "@0", 0, "main", 1, "%0", 0, 100, "/dev/pts/1", "bash", "/home/alice/a", 1, 0, 0, "a"),
+		fmt.Sprintf("hostnow=%d", nowSec),
+	}, "\x00")
+
+	h.srv.tmuxWatch.pidNudgeThrottle = 50 * time.Millisecond
+	h.srv.tmuxWatch.nudgeDebounce = 10 * time.Millisecond
+	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		n := scans.Add(1)
+		select {
+		case scanHit <- n:
+		default:
+		}
+		return []byte(scanOut), nil
+	}
+
+	host := &store.Host{ID: 7, Name: "exited-box"}
+	s1 := &term.Session{ID: "tmux-exited-pid-1", OwnerID: 1, HostID: 7, HostName: "exited-box", HostConfig: "cfg-ex", Persistence: store.PersistTmux, TmuxSession: "alpha"}
+	s1.SetTmuxIdentity("$0", "900", "/tmp/tmux/default")
+	h.srv.tmuxWatch.add(s1, host)
+	t.Cleanup(func() { h.srv.tmuxWatch.remove(s1) })
+
+	// Wait for the initial successful scan (which runs the exited-agents preload block)
+	// and drain any add-time nudge so the next scan can only come from our PID nudge.
+	select {
+	case <-scanHit:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for initial scan with exited agents enabled")
+	}
+	time.Sleep(80 * time.Millisecond)
+	for len(scanHit) > 0 {
+		<-scanHit
+	}
+	beforePID := scans.Load()
+
+	// Now send a PID nudge -> MUST trigger a new scan!
+	h.srv.tmuxWatch.nudgeHost(1, 7)
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("PID nudge did not trigger scan after exited-agents preload (before=%d, after=%d)", beforePID, scans.Load())
+	}
+}
+
+// TestShutdownVsExplicitCloseSessionStatePush verifies that gateway shutdown
+// marks session_state closed pushes with reason_code="server_shutdown" so the
+// frontend can distinguish restart-lost sessions from explicit user closes.
+func TestShutdownVsExplicitCloseSessionStatePush(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	srv := h.sshServer(t.TempDir())
+
+	hostResp := alice.do("POST", "/api/hosts", map[string]any{
+		"name":     "shutdown-box",
+		"address":  "127.0.0.1",
+		"port":     srv.Addr.Port,
+		"username": "alice",
+		"auth":     "password",
+		"password": "alice-pass",
+	})
+	mustStatus(t, hostResp, http.StatusCreated, "create host")
+	hostID := int64(hostResp.json()["id"].(float64))
+
+	wsAlice, _, err := dialEventsWS(t, h, alice, h.cfg.Origin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsAlice.CloseNow()
+	rdAlice := startPushReader(wsAlice)
+	_ = rdAlice.next(t, 2*time.Second) // initial cover=[]
+
+	// 1. Explicit user close -> state="closed", reason="closed by user", reason_code="" (not server_shutdown).
+	open1 := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, open1, http.StatusCreated, "open sess 1")
+	sid1 := open1.json()["id"].(string)
+	_ = waitSessionStateMsg(t, rdAlice, sid1, "running", 2*time.Second)
+
+	mustStatus(t, alice.do("DELETE", "/api/sessions/"+sid1, nil), http.StatusOK, "close sess 1")
+	explicitClose := waitSessionStateMsg(t, rdAlice, sid1, "closed", 2*time.Second)
+	if explicitClose.ReasonCode == "server_shutdown" {
+		t.Fatalf("explicit user close must not have server_shutdown reason_code: %+v", explicitClose)
+	}
+
+	// 2. Gateway shutdown (terms.Shutdown()) -> state="closed", reason="server shutting down", reason_code="server_shutdown".
+	open2 := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, open2, http.StatusCreated, "open sess 2")
+	sid2 := open2.json()["id"].(string)
+	_ = waitSessionStateMsg(t, rdAlice, sid2, "running", 2*time.Second)
+
+	h.terms.Shutdown()
+	shutdownClose := waitSessionStateMsg(t, rdAlice, sid2, "closed", 2*time.Second)
+	if shutdownClose.ReasonCode != "server_shutdown" {
+		t.Fatalf("gateway shutdown close reason_code=%q, want %q (msg=%+v)", shutdownClose.ReasonCode, "server_shutdown", shutdownClose)
 	}
 }

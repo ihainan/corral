@@ -27,12 +27,14 @@ import (
 )
 
 type wsPushMsg struct {
-	T       string  `json:"t"`
-	Session string  `json:"session,omitempty"`
-	Pane    string  `json:"pane,omitempty"`
-	Host    int64   `json:"host,omitempty"`
-	Hosts   []int64 `json:"hosts,omitempty"`
-	State   string  `json:"state,omitempty"`
+	T          string  `json:"t"`
+	Session    string  `json:"session,omitempty"`
+	Pane       string  `json:"pane,omitempty"`
+	Host       int64   `json:"host,omitempty"`
+	Hosts      []int64 `json:"hosts,omitempty"`
+	State      string  `json:"state,omitempty"`
+	Reason     string  `json:"reason,omitempty"`
+	ReasonCode string  `json:"reason_code,omitempty"`
 }
 
 func dialEventsWS(t *testing.T, h *harness, c *client, origin string) (*websocket.Conn, *http.Response, error) {

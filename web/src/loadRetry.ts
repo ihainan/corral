@@ -212,7 +212,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       clearRetryTimer()
       opts.onError({ error: err, initial: false, retrying: selfRetry })
       opts.onSettled?.()
-      if (hadQueued && !disposed && (hadQueuedForce || now() >= pushUntil)) {
+      if (hadQueued && !disposed && (hadQueuedForce || (!opts.isHidden() && now() >= pushUntil))) {
         runAttempt()
         return
       }
@@ -319,9 +319,10 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
         }
         opts.onSettled?.()
         if (queued && !disposed) {
+          const wasForce = queuedForce
           queued = false
           queuedForce = false
-          runAttempt()
+          if (wasForce || !opts.isHidden()) runAttempt()
         }
       },
       (err) => {

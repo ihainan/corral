@@ -45,7 +45,7 @@ import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
 import { useCode } from '../terminal/CodeDialog'
-import { noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
+import { beginSessionsFetch, noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
 import { onPushAgents, onPushSessionState, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer } from '../terminal/pushEventsLogic'
 import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
@@ -168,10 +168,12 @@ export function HostsPage() {
     let sessFetchedAt = 0
     let sessInst: string | null = null
     let sessAuthGen = 0
+    let sessReqId = 0
     let sessReqSeq = 0
     const sessionsCtl = createLoadRetryController<SessionInfo[]>({
       load: (signal) => {
         sessAt = 0
+        sessReqId = beginSessionsFetch()
         sessFetchedAt = Date.now()
         sessInst = null
         sessAuthGen = authGen()
@@ -192,7 +194,7 @@ export function HostsPage() {
       getAuthGen: authGen,
       onSuccess: (x) => {
         if (!Array.isArray(x)) throw new Error('invalid sessions payload')
-        if (noteSessions(x, sessAt, { fetchedAt: sessFetchedAt, instance: sessInst, signedIn: sessAuthGen }) || !sessLoadedRef.current) {
+        if (noteSessions(x, sessAt, { reqId: sessReqId, fetchedAt: sessFetchedAt, instance: sessInst, signedIn: sessAuthGen }) || !sessLoadedRef.current) {
           sessLoadedRef.current = true
           setSessions(x)
           setSessLoaded(true)

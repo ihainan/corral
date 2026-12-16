@@ -650,6 +650,10 @@ func (h *eventHub) BroadcastSessionState(userID, hostID int64, sessionID string,
 	if len(subs) == 0 {
 		return
 	}
+	reasonCode := ev.ReasonCode
+	if reasonCode == "" && ev.State == term.StateClosed && ev.Reason == term.ReasonShutdown {
+		reasonCode = "server_shutdown"
+	}
 	payload, err := json.Marshal(struct {
 		T           string `json:"t"`
 		Session     string `json:"session"`
@@ -667,7 +671,7 @@ func (h *eventHub) BroadcastSessionState(userID, hostID int64, sessionID string,
 		Attempt:     ev.Attempt,
 		NextRetryAt: ev.NextRetryAt,
 		Reason:      ev.Reason,
-		ReasonCode:  ev.ReasonCode,
+		ReasonCode:  reasonCode,
 	})
 	if err != nil {
 		return

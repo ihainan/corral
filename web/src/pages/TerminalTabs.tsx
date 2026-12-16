@@ -11,7 +11,7 @@ import { sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/se
 import { MuxIcon } from '../terminal/muxIcons'
 import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { markRead, readSessionsNow, sessionAgents, useSessionsFeed, useWaitingCount, type SessionsFeedSnapshot } from '../terminal/agents'
+import { isExplicitlyClosedSession, markRead, readSessionsNow, sessionAgents, useSessionsFeed, useWaitingCount, type SessionsFeedSnapshot } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { formatList, joinClause, relTime, t } from '../i18n'
 import { local, onClearUserStorage } from '../storage'
@@ -270,7 +270,7 @@ export function TerminalTabs({ current }: { current: string }) {
       // tab may have opened them again already. Exclude tabs the user already
       // explicitly closed locally so a close before the first post-deploy poll
       // is never undone.)
-      const missing = kept ? kept.tabs.filter((k) => !endedAt.current.has(k.id) && !keptOpen(k, running)) : []
+      const missing = kept ? kept.tabs.filter((k) => !endedAt.current.has(k.id) && !isExplicitlyClosedSession(k.id) && !keptOpen(k, running)) : []
       const user = b.user.id
       // (A list of the run before, or of one not known: asked for again, so it is not kept as this run's.)
       if (b.instance !== inst) {
@@ -281,7 +281,7 @@ export function TerminalTabs({ current }: { current: string }) {
         let failed = 0
         for (const k of missing) {
           if (authGen() !== signedIn) return
-          if (endedAt.current.has(k.id)) continue
+          if (endedAt.current.has(k.id) || isExplicitlyClosedSession(k.id)) continue
           try {
             const r = await api<SessionInfo | { choices?: unknown }>('POST', '/api/sessions', { host_id: k.host_id, ...estimateSize(), open: k.open })
             if (!('id' in r)) failed++
@@ -297,6 +297,7 @@ export function TerminalTabs({ current }: { current: string }) {
         return
       }
       const tabs = running.flatMap((s) => {
+        if (isExplicitlyClosedSession(s.id)) return []
         const open = choiceOf(s)
         return open && (open.kind === 'tmux' || open.kind === 'herdr') ? [{ id: s.id, host_id: s.host_id, open }] : []
       })
@@ -318,24 +319,34 @@ export function TerminalTabs({ current }: { current: string }) {
     if (authGen() !== snap.signedIn) return
     const at = snap.fetchedAt || Date.now()
     const running = snap.raw.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+    const serverRunning = (snap.serverRaw ?? snap.raw).filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
     const next = inPlace(running)
     markRead(next, snap.readAtGw)
     sessionsLoadedRef.current = true
     setSessions(next)
     setInitialError('')
     setListAt(at)
-    void keepTabs(running, snap.instance || instanceRef.current, snap.signedIn)
+    void keepTabs(serverRunning, snap.instance || instanceRef.current, snap.signedIn)
   }, [])
   const applyFeedRef = useRef(applyFeed)
   applyFeedRef.current = applyFeed
   const lastFeedSeqRef = useRef(-1)
   const lastRawSeqRef = useRef(-1)
+  const prePushTabsRef = useRef<{ id: string; tabs: SessionInfo[] } | null>(null)
   useEffect(() => {
     if (feed.raw === null) {
       if (feed.failed && !sessionsLoadedRef.current && feed.error) {
         setInitialError(errorText(feed.error))
       }
       return
+    }
+    const cur = currentRef.current
+    if (cur && cur !== AGENTS && cur !== TERMINALS) {
+      if (feed.raw.some((x) => x.id === cur && isActiveSessionState(x.state))) {
+        if (prePushTabsRef.current?.id === cur) prePushTabsRef.current = null
+      } else if (prePushTabsRef.current?.id !== cur && tabsRef.current.some((s) => s.id === cur && s.host_id !== 0)) {
+        prePushTabsRef.current = { id: cur, tabs: tabsRef.current }
+      }
     }
     if (feed.seq !== lastFeedSeqRef.current || !sessionsLoadedRef.current) {
       lastFeedSeqRef.current = feed.seq
@@ -527,8 +538,10 @@ export function TerminalTabs({ current }: { current: string }) {
   tabsRef.current = tabs
   const currentRef = useRef(current)
   currentRef.current = current
-  const endTab = (id: string) => {
-    const nextRoute = nextRouteAfterClosingTab(tabsRef.current, id, currentRef.current)
+  const endTab = (id: string, snapTabs?: SessionInfo[]) => {
+    const baseTabs = snapTabs ?? (prePushTabsRef.current?.id === id ? prePushTabsRef.current.tabs : tabsRef.current)
+    if (prePushTabsRef.current?.id === id) prePushTabsRef.current = null
+    const nextRoute = nextRouteAfterClosingTab(baseTabs, id, currentRef.current)
     endedAt.current.set(id, Date.now())
     setSessions((l) => l && l.filter((s) => s.id !== id))
     if (nextRoute !== null) navigate(nextRoute, true)
@@ -679,8 +692,9 @@ export function TerminalTabs({ current }: { current: string }) {
             danger={pol.danger}
             onClose={() => setClosing(null)}
             onConfirm={async () => {
+              const snapTabs = tabsRef.current
               await api('DELETE', '/api/sessions/' + closing.id)
-              endTab(closing.id)
+              endTab(closing.id, snapTabs)
             }}
           />
         )

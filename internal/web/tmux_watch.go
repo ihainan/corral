@@ -2551,6 +2551,7 @@ type tmuxHostWatcher struct {
 	sessions        map[string]*tmuxWatchedSession // sess.ID → state
 	cancel          context.CancelFunc
 	nudgeCh         chan struct{}
+	pidNudgeCh      chan struct{}
 	stopped         bool
 	failCount       int
 	firstFailAt     time.Time
@@ -2882,11 +2883,12 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 		var cancel context.CancelFunc
 		loopCtx, cancel = context.WithCancel(context.Background())
 		w = &tmuxHostWatcher{
-			mgr:      m,
-			key:      key,
-			sessions: map[string]*tmuxWatchedSession{},
-			cancel:   cancel,
-			nudgeCh:  make(chan struct{}, 1),
+			mgr:        m,
+			key:        key,
+			sessions:   map[string]*tmuxWatchedSession{},
+			cancel:     cancel,
+			nudgeCh:    make(chan struct{}, 1),
+			pidNudgeCh: make(chan struct{}, 1),
 		}
 		m.hosts[key] = w
 		startLoop = true
@@ -3127,7 +3129,7 @@ func (w *tmuxHostWatcher) nudgeForPID() {
 	w.mu.Unlock()
 
 	if fireNow {
-		w.nudge()
+		w.signalPIDNudge()
 	}
 }
 
@@ -3156,8 +3158,42 @@ func (w *tmuxHostWatcher) fireTrailingPIDNudge() {
 	w.mu.Unlock()
 
 	if fire {
-		w.nudge()
+		w.signalPIDNudge()
 	}
+}
+
+func (w *tmuxHostWatcher) signalPIDNudge() {
+	if w.pidNudgeCh == nil {
+		w.nudge()
+		return
+	}
+	select {
+	case w.pidNudgeCh <- struct{}{}:
+	default:
+	}
+}
+
+// tryConsumePIDNudge re-checks failure back-off when the watcher loop wakes
+// from a PID-only signal (e.g. a PID event queued while a scan was failing).
+// If back-off is active, it re-arms the trailing PID timer and returns false.
+func (w *tmuxHostWatcher) tryConsumePIDNudge() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || len(w.sessions) == 0 {
+		return false
+	}
+	now := w.mgr.now()
+	if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
+		if !w.pidNudgePending {
+			w.pidNudgePending = true
+			wait := w.backoffUntil.Sub(now)
+			w.pidNudgeTimer = time.AfterFunc(wait, func() {
+				w.fireTrailingPIDNudge()
+			})
+		}
+		return false
+	}
+	return true
 }
 
 // nudgeForInput triggers a per-session throttled tmux scan nudge after the
@@ -4676,6 +4712,30 @@ func (w *tmuxHostWatcher) run(ctx context.Context) {
 			case <-w.nudgeCh:
 			default:
 			}
+			select {
+			case <-w.pidNudgeCh:
+			default:
+			}
+			w.scanOnce(ctx)
+		case <-w.pidNudgeCh:
+			timer.Stop()
+			if !w.tryConsumePIDNudge() {
+				continue
+			}
+			deb := time.NewTimer(w.mgr.debounce())
+			select {
+			case <-ctx.Done():
+				deb.Stop()
+				return
+			case <-deb.C:
+			}
+			select {
+			case <-w.pidNudgeCh:
+			default:
+			}
+			if !w.tryConsumePIDNudge() {
+				continue
+			}
 			w.scanOnce(ctx)
 		}
 	}
@@ -5043,8 +5103,6 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	if exitsOn && w.mgr != nil && w.mgr.s != nil {
 		var specs []preloadSpec
 		w.mu.Lock()
-		w.stopped = true
-		w.stopPIDNudgeLocked()
 		for id, ws := range w.sessions {
 			if ws == nil || ws.sess == nil || ws.tracker == nil || ws.tracker.persistedLoaded || ws.sess.OwnerID <= 0 || ws.sess.HostID <= 0 {
 				continue

@@ -313,7 +313,7 @@ const admin2Src = readSrc('../src/pages/AdminPhase2.tsx')
   assert.equal(nextRouteAfterClosingTab(tabs, 'b', 'b'), '/t/c')
   assert.equal(nextRouteAfterClosingTab(tabs, 'c', 'c'), '/t/b')
   assert.equal(nextRouteAfterClosingTab([{ id: 'a', host_id: 1 }], 'a', 'a'), '/t')
-  assert.match(tabsSrc, /nextRouteAfterClosingTab\(tabsRef\.current, id, currentRef\.current\)/)
+  assert.match(tabsSrc, /baseTabs\s*=\s*snapTabs[\s\S]*?tabsRef\.current[\s\S]*?nextRouteAfterClosingTab\(baseTabs, id, currentRef\.current\)/)
 }
 
 // --- 060: herdr/tmux dispatched vs confirmed stop feedback ---

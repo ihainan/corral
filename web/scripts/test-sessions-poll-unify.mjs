@@ -839,7 +839,7 @@ try {
     assert.ok(sessReqs > after503, `503 failure must retry within 30s (not 60s), got sessReqs=${sessReqs} (after503=${after503})`)
   })
 
-  // R2-B (Findings 3 & 4): Out-of-order instance preservation + required fetchedAt/instance in callers.
+  // R2-B (Findings 3 & 4): Out-of-order request refusal by start counter + required reqId/fetchedAt/instance in callers.
   await r2Check('R2-B (Findings 3 & 4: out-of-order instance & fetchedAt)', async () => {
     agentsMod.forgetSessions()
     const s1 = makeSession('s1', 1, 'working')
@@ -847,40 +847,46 @@ try {
     const t0 = clk.now()
 
     // Establish inst-1 first.
-    assert.equal(agentsMod.noteSessions([s1, s2], 1000, { fetchedAt: t0, instance: 'inst-1', signedIn: 1 }), true)
+    const r0 = agentsMod.beginSessionsFetch()
+    assert.equal(agentsMod.noteSessions([s1, s2], 1000, { reqId: r0, fetchedAt: t0, instance: 'inst-1', signedIn: 1 }), true)
 
-    // Gateway restarts as inst-2. A response with newer at=1050 arrives with instance:null first,
-    // then an older at=1040 response carrying instance:'inst-2' arrives second.
-    assert.equal(agentsMod.noteSessions([s1, s2], 1050, { fetchedAt: t0 + 20, instance: null, signedIn: 1 }), true)
+    // Pre-restart request r1 starts on inst-1, gateway restarts as inst-2, later request r2 (loadInfo) arrives FIRST with inst-2.
+    const r1 = agentsMod.beginSessionsFetch()
+    const r2 = agentsMod.beginSessionsFetch()
+    assert.equal(agentsMod.noteSessions([s1, s2], 1050, { reqId: r2, fetchedAt: t0 + 20, instance: 'inst-2', signedIn: 1 }), true)
     assert.equal(
-      agentsMod.noteSessions([s1], 1040, { fetchedAt: t0 + 10, instance: 'inst-2', signedIn: 1 }),
+      agentsMod.noteSessions([s1], 1060, { reqId: r1, fetchedAt: t0 + 10, instance: 'inst-1', signedIn: 1 }),
       false,
-      'older list payload must still be refused',
+      'earlier-started pre-restart response must be refused after newer-started inst-2 response',
     )
     const mTabs = mountR2(() => agentsMod.useSessionsFeed(false, 5000))
     const snap = mTabs.render()
     assert.equal(snap.raw?.length, 2, 'newer list payload must be preserved')
-    assert.equal(snap.instance, 'inst-2', 'newer instance must still be noted even when older list is refused')
+    assert.equal(snap.instance, 'inst-2', 'late inst-1 response must NOT overwrite inst-2')
 
-    // Late pre-restart response (inst-1, earlier fetchedAt) arriving AFTER inst-2 must be rejected completely.
+    // Missing instance header travels as null (does NOT stick to an older cached instance).
+    const r3 = agentsMod.beginSessionsFetch()
+    const r4 = agentsMod.beginSessionsFetch()
+    assert.equal(agentsMod.noteSessions([s1, s2], 1080, { reqId: r4, fetchedAt: t0 + 40, instance: null, signedIn: 1 }), true)
     assert.equal(
-      agentsMod.noteSessions([s1], 1060, { fetchedAt: t0 - 10, instance: 'inst-1', signedIn: 1 }),
+      agentsMod.noteSessions([s1], 1070, { reqId: r3, fetchedAt: t0 + 30, instance: 'inst-2', signedIn: 1 }),
       false,
-      'late pre-restart inst-1 response must be rejected after inst-2',
+      'older-started response must be refused when newer-started response already applied',
     )
-    assert.equal(mTabs.render().instance, 'inst-2', 'late inst-1 response must NOT overwrite inst-2')
+    assert.equal(mTabs.render().instance, null, 'missing header must stay null so keepTabs falls back to instanceRef')
 
     // Finding 4: fetchedAt passed by caller (start time before close) is preserved verbatim (not Date.now()).
     const startedBeforeClose = clk.now() - 5000
-    assert.equal(agentsMod.noteSessions([s1, s2], 2000, { fetchedAt: startedBeforeClose, instance: 'inst-2', signedIn: 1 }), true)
+    const r5 = agentsMod.beginSessionsFetch()
+    assert.equal(agentsMod.noteSessions([s1, s2], 2000, { reqId: r5, fetchedAt: startedBeforeClose, instance: 'inst-2', signedIn: 1 }), true)
     assert.equal(mTabs.render().fetchedAt, startedBeforeClose, 'noteSessions must preserve caller fetchedAt start time')
 
-    // Static check that Terminal.tsx (both loadInfo and loadSessions) and Hosts.tsx pass fetchedAt and instance.
+    // Static check that Terminal.tsx (both loadInfo and loadSessions) and Hosts.tsx pass reqId, fetchedAt, and instance.
     const termSrc = readSrc('../src/pages/Terminal.tsx')
     const hostsSrc = readSrc('../src/pages/Hosts.tsx')
-    assert.match(termSrc, /X-Corral-Instance[\s\S]*?noteSessions\(list,\s*at,\s*\{\s*fetchedAt/, 'Terminal.tsx loadInfo must pass fetchedAt and instance')
-    assert.match(termSrc, /X-Corral-Instance[\s\S]*?noteSessions\(l,\s*at,\s*\{\s*fetchedAt/, 'Terminal.tsx loadSessions must pass fetchedAt and instance')
-    assert.match(hostsSrc, /X-Corral-Instance[\s\S]*?noteSessions\(x,\s*sessAt,\s*\{\s*fetchedAt/, 'Hosts.tsx must pass fetchedAt and instance')
+    assert.match(termSrc, /beginSessionsFetch\(\)[\s\S]*?X-Corral-Instance[\s\S]*?noteSessions\(list,\s*at,\s*\{\s*reqId,\s*fetchedAt,\s*instance/, 'Terminal.tsx loadInfo must pass reqId, fetchedAt, and instance')
+    assert.match(termSrc, /beginSessionsFetch\(\)[\s\S]*?X-Corral-Instance[\s\S]*?noteSessions\(l,\s*at,\s*\{\s*reqId,\s*fetchedAt,\s*instance/, 'Terminal.tsx loadSessions must pass reqId, fetchedAt, and instance')
+    assert.match(hostsSrc, /beginSessionsFetch\(\)[\s\S]*?X-Corral-Instance[\s\S]*?noteSessions\(x,\s*sessAt,\s*\{\s*reqId:\s*sessReqId,\s*fetchedAt:\s*sessFetchedAt,\s*instance:\s*sessInst/, 'Hosts.tsx must pass reqId, fetchedAt, and instance')
   })
 
   // R2-C (Finding 8): With exited agents ON, uncovered host with only exited-agent records must keep fast poll.
@@ -960,6 +966,668 @@ try {
 
   if (r2Failures.length > 0) {
     throw new Error(`Round 2 checks failed (${r2Failures.length}):\n  - ${r2Failures.join('\n  - ')}`)
+  }
+
+  // --- Round 3 regression tests (each reproduces a review2.md finding on 5f4d904b) ---
+  const r3Failures = []
+  const r3Check = async (name, fn) => {
+    activeR2Mounts = []
+    try {
+      await fn()
+    } catch (err) {
+      r3Failures.push(`${name}: ${err?.message || err}`)
+    } finally {
+      for (const h of activeR2Mounts) h.unmount()
+      activeR2Mounts = []
+      agentsMod.setExitedAgentsEnabled(false)
+      docHidden = false
+      Date.now = () => clk.now()
+    }
+  }
+
+  // Helper to extract real keepTabs + applyFeed + endTab from TerminalTabs.tsx.
+  const extractTerminalTabsFns = () => {
+    const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+    const tabsAst = ts.createSourceFile('TerminalTabs.tsx', tabsSrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+    const compFn = tabsAst.statements.find((s) => ts.isFunctionDeclaration(s) && s.name?.text === 'TerminalTabs')
+    assert.ok(compFn && compFn.body)
+    const findVarInit = (stmts, name) => {
+      for (const st of stmts) {
+        if (!ts.isVariableStatement(st)) continue
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.name.text === name && d.initializer) return d.initializer.getText(tabsAst)
+        }
+      }
+      return null
+    }
+    const applyFeedInit = findVarInit(compFn.body.statements, 'applyFeed')
+    const keepTabsInit = findVarInit(compFn.body.statements, 'keepTabs')
+    const endTabInit = findVarInit(compFn.body.statements, 'endTab')
+    assert.ok(applyFeedInit && keepTabsInit && endTabInit)
+    return transpile(`const applyFeed = ${applyFeedInit}\nconst keepTabs = ${keepTabsInit}\nconst endTab = ${endTabInit}`)
+  }
+  const tabsFnsJs = extractTerminalTabsFns()
+  const endSessionPolicyStub = toDataUrl('export const canEndRemoteSession = () => true;')
+  const tabClosePolicyUrl = toDataUrl(
+    transpile(readSrc('../src/terminal/tabClosePolicy.ts')).replace(/from\s+['"]\.\/endSessionPolicy['"]/, `from '${endSessionPolicyStub}'`),
+  )
+  const { nextRouteAfterClosingTab } = await import(tabClosePolicyUrl)
+
+  // R3-1a (P1-2): Gateways A -> B -> A must NOT permanently reject A.
+  await r3Check('R3-1a (P1-2: gateways A -> B -> A)', async () => {
+    agentsMod.forgetSessions()
+    const sA1 = makeSession('s-a1', 1, 'working')
+    const sB1 = makeSession('s-b1', 1, 'working')
+    const sA2 = makeSession('s-a2', 1, 'working')
+    const nextReq = () => (typeof agentsMod.beginSessionsFetch === 'function' ? agentsMod.beginSessionsFetch() : undefined)
+    const r1 = nextReq()
+    assert.equal(agentsMod.noteSessions([sA1], 1000, { reqId: r1, fetchedAt: clk.now(), instance: 'gw-A', signedIn: 1 }), true)
+    const r2 = nextReq()
+    assert.equal(agentsMod.noteSessions([sB1], 2000, { reqId: r2, fetchedAt: clk.now() + 10, instance: 'gw-B', signedIn: 1 }), true)
+    const r3 = nextReq()
+    assert.equal(
+      agentsMod.noteSessions([sA2], 3000, { reqId: r3, fetchedAt: clk.now() + 20, instance: 'gw-A', signedIn: 1 }),
+      true,
+      'switching back to gw-A must be accepted (no seenOldInstances permanent reject)',
+    )
+    assert.equal(agentsMod.knownSession('s-a2')?.id, 's-a2')
+  })
+
+  // R3-1b (P1-2): Browser clock set backward must NOT permanently reject a newer gateway instance.
+  await r3Check('R3-1b (P1-2: browser clock set back)', async () => {
+    agentsMod.forgetSessions()
+    const s1 = makeSession('s-1', 1, 'working')
+    const s2 = makeSession('s-2', 1, 'working')
+    const nextReq = () => (typeof agentsMod.beginSessionsFetch === 'function' ? agentsMod.beginSessionsFetch() : undefined)
+    const tNow = clk.now()
+    const r1 = nextReq()
+    assert.equal(agentsMod.noteSessions([s1], 1000, { reqId: r1, fetchedAt: tNow, instance: 'inst-A', signedIn: 1 }), true)
+    // Browser clock jumps backward by 10s, gateway restarts as inst-B.
+    const r2 = nextReq()
+    assert.equal(
+      agentsMod.noteSessions([s2], 2000, { reqId: r2, fetchedAt: tNow - 10_000, instance: 'inst-B', signedIn: 1 }),
+      true,
+      'browser clock stepping backward must NOT reject inst-B',
+    )
+    assert.equal(agentsMod.knownSession('s-2')?.id, 's-2')
+  })
+
+  // R3-1c (P1-1): Missing X-Corral-Instance header forever must NOT cause an infinite loop over 2 simulated minutes.
+  await r3Check('R3-1c (P1-1: missing header forever over 2 min)', async () => {
+    let sessReqs = 0
+    let bootReqs = 0
+    let serverInst = 'inst-A'
+    let sendInstHeader = true
+    let serverNowUs = 1_900_000_000_000_000
+    const S1 = makeSession('aaaa1111aaaa1111aaaa1111aaaa1111', 1, 'working')
+    const S2 = makeSession('bbbb2222bbbb2222bbbb2222bbbb2222', 1, 'working')
+    let serverSessions = [S1, S2]
+    pushConnected = true
+    coveredHosts = new Set([1])
+    apiHandler = async (_m, path, _b, opts) => {
+      if (path === '/api/hosts') return [{ id: 1 }]
+      if (path === '/api/sessions') {
+        sessReqs++
+        serverNowUs += 1000
+        const hdrs = { 'X-Corral-Now': String(serverNowUs) }
+        if (sendInstHeader) hdrs['X-Corral-Instance'] = serverInst
+        opts?.onResponse?.({ headers: new Headers(hdrs) })
+        return serverSessions
+      }
+      return []
+    }
+
+    let keptStore = null
+    const env = {
+      useCallback: (fn) => fn,
+      sessionsLoadedRef: { current: false },
+      instanceRef: { current: null },
+      userRef: { current: undefined },
+      userGen: { current: -1 },
+      reopening: { current: false },
+      endedAt: { current: new Map() },
+      loadRef: { current: () => agentsMod.readSessionsNow() },
+      tabsRef: { current: [] },
+      currentRef: { current: S1.id },
+      prePushTabsRef: { current: null },
+      nextRouteAfterClosingTab,
+      navigate: () => {},
+      authGen: () => curAuthGen,
+      isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+      isExplicitlyClosedSession: (id) =>
+        typeof agentsMod.isExplicitlyClosedSession === 'function' ? agentsMod.isExplicitlyClosedSession(id) : false,
+      inPlace: (x) => x,
+      markRead: () => {},
+      setSessions: () => {},
+      setInitialError: () => {},
+      setListAt: () => {},
+      errorText: (e) => String(e),
+      readKept: () => keptStore,
+      writeKept: (v) => {
+        keptStore = v
+      },
+      keptOpen: (k, running) => running.some((s) => s.host_id === k.host_id && s.mux_session === k.open.name),
+      choiceOf: (s) => ({ kind: s.persistence, name: s.mux_session }),
+      estimateSize: () => ({ cols: 80, rows: 24 }),
+      KEPT_FRESH: 3600_000,
+      toast: () => {},
+      t: (k) => k,
+      probeBootstrap: async () => {
+        bootReqs++
+        return { instance: serverInst, user: { id: 1 } }
+      },
+      api: async () => ({}),
+    }
+    const { applyFeed } = new Function('env', `with (env) {\n${tabsFnsJs}\nreturn { applyFeed }\n}`)(env)
+
+    curAuthGen = 1
+    agentsMod.forgetSessions()
+    const mTabs = mountR2(() => agentsMod.useSessionsFeed(true, 5000))
+    await flushMicro()
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(keptStore?.instance, 'inst-A')
+
+    // Gateway restarts as inst-B and stops sending X-Corral-Instance header forever.
+    // Another device closes S2.
+    serverInst = 'inst-B'
+    sendInstHeader = false
+    serverSessions = [S1]
+    const beforeReqs = sessReqs
+    const beforeBoot = bootReqs
+    agentsMod.applySessionStatePush({ session: S2.id, host: 1, state: 'closed', reason: 'closed by user' })
+
+    // Simulate 2 full minutes feeding every new seq into applyFeed.
+    let lastSeq = mTabs.render().seq
+    for (let step = 0; step < 240; step++) {
+      await clk.advance(500)
+      await flushMicro()
+      const snap = mTabs.render()
+      if (snap.seq !== lastSeq) {
+        lastSeq = snap.seq
+        applyFeed(snap)
+        await flushMicro()
+      }
+    }
+    const reqsIn2Min = sessReqs - beforeReqs
+    const bootsIn2Min = bootReqs - beforeBoot
+    assert.ok(reqsIn2Min <= 6, `missing X-Corral-Instance must NOT loop over 2 min, got ${reqsIn2Min} GETs (boots=${bootsIn2Min})`)
+    assert.ok(bootsIn2Min <= 3, `missing X-Corral-Instance must NOT loop bootstrap probes, got ${bootsIn2Min}`)
+  })
+
+  // R3-1d (Ordering rule + refused read not treated as success in freshness):
+  await r3Check('R3-1d (start-order refusal + freshness)', async () => {
+    assert.equal(typeof agentsMod.beginSessionsFetch, 'function', 'agents.ts must export beginSessionsFetch')
+    let sessReqs = 0
+    let holdFirst = true
+    let releaseFirst = null
+    let serverNowUs = 1_910_000_000_000_000
+    pushConnected = true
+    coveredHosts = new Set([1])
+    apiHandler = (_m, path, _b, opts) => {
+      if (path === '/api/hosts') return Promise.resolve([{ id: 1 }])
+      if (path === '/api/sessions') {
+        sessReqs++
+        const reqNum = sessReqs
+        serverNowUs += 1000
+        const nowUs = serverNowUs
+        const finish = () => {
+          opts?.onResponse?.({ headers: new Headers({ 'X-Corral-Now': String(nowUs), 'X-Corral-Instance': 'inst-ord' }) })
+          return [makeSession(`s-poll-${reqNum}`, 1, 'working')]
+        }
+        if (holdFirst) {
+          holdFirst = false
+          return new Promise((res) => {
+            releaseFirst = () => res(finish())
+          })
+        }
+        return Promise.resolve(finish())
+      }
+      return Promise.resolve([])
+    }
+    agentsMod.forgetSessions()
+    mountR2(() => agentsMod.useRunningSessions(true, 3000))
+    await flushMicro()
+    assert.ok(releaseFirst, 'poller GET #1 should be in flight')
+
+    // External caller (e.g. Terminal.tsx loadInfo) starts LATER (higher reqId) and arrives FIRST!
+    const extReqId = agentsMod.beginSessionsFetch()
+    assert.equal(
+      agentsMod.noteSessions([makeSession('s-ext-newer', 1, 'working')], 500, {
+        reqId: extReqId,
+        fetchedAt: clk.now(),
+        instance: 'inst-ord',
+        signedIn: curAuthGen,
+      }),
+      true,
+    )
+
+    // Poller GET #1 (started earlier) now resolves -> MUST be refused (not overwrite s-ext-newer)
+    // AND because it was refused, freshness must NOT treat it as a successful read -> next poll is fast (3s, not 60s)!
+    releaseFirst()
+    releaseFirst = null
+    await flushMicro()
+    assert.equal(agentsMod.knownSession('s-ext-newer')?.id, 's-ext-newer', 'older poller response must not overwrite newer external response')
+    const afterRefused = sessReqs
+    await clk.advance(3_000)
+    await flushMicro()
+    assert.equal(sessReqs, afterRefused + 1, 'refused poller read must not mark freshness current (must retry at 3s, not 60s)')
+
+    // Also verify in-order arrival accepts both (rA then rB) and SessionsResponseMeta requires reqId: number.
+    const rA = agentsMod.beginSessionsFetch()
+    const rB = agentsMod.beginSessionsFetch()
+    assert.equal(agentsMod.noteSessions([makeSession('s-a-in-order', 1, 'working')], 600, { reqId: rA, fetchedAt: clk.now(), instance: 'inst-ord', signedIn: curAuthGen }), true)
+    assert.equal(agentsMod.noteSessions([makeSession('s-b-in-order', 1, 'working')], 700, { reqId: rB, fetchedAt: clk.now(), instance: 'inst-ord', signedIn: curAuthGen }), true)
+    assert.equal(agentsMod.knownSession('s-b-in-order')?.id, 's-b-in-order')
+    const agentsSrc = readSrc('../src/terminal/agents.ts')
+    assert.match(agentsSrc, /export interface SessionsResponseMeta \{\s*reqId: number\s+fetchedAt: number\s+instance: string \| null/, 'SessionsResponseMeta must require reqId, fetchedAt, and instance')
+  })
+
+  // R3-1e (P2-5): Close push while GET is in flight must NEVER bring closed session back (no A,B -> A -> A,B -> A flicker).
+  await r3Check('R3-1e (P2-5: close push blocks stale GET from resurrecting session)', async () => {
+    agentsMod.forgetSessions()
+    const sA = makeSession('sess-a', 1, 'working')
+    const sB = makeSession('sess-b', 1, 'working')
+    const nextReq = () => (typeof agentsMod.beginSessionsFetch === 'function' ? agentsMod.beginSessionsFetch() : undefined)
+    const r0 = nextReq()
+    assert.equal(agentsMod.noteSessions([sA, sB], 1000, { reqId: r0, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 }), true)
+
+    // GET #1 starts while both A and B are on server.
+    const r1 = nextReq()
+    // Before GET #1 arrives, another device closes B -> push arrives and removes B.
+    agentsMod.applySessionStatePush({ session: 'sess-b', host: 1, state: 'closed', reason: 'closed by user' })
+    const mTabs = mountR2(() => agentsMod.useSessionsFeed(false, 5000))
+    assert.deepEqual(
+      mTabs.render().raw?.map((x) => x.id),
+      ['sess-a'],
+    )
+
+    // Now GET #1 (which started BEFORE the close push!) returns [sA, sB].
+    // B MUST NOT come back in raw OR serverRaw!
+    assert.equal(agentsMod.noteSessions([sA, sB], 1010, { reqId: r1, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 }), true)
+    assert.deepEqual(
+      mTabs.render().raw?.map((x) => x.id),
+      ['sess-a'],
+      'stale GET started before close push must not resurrect sess-b',
+    )
+
+    // A LATER GET #2 started AFTER the push MAY bring sess-b back if server reports it.
+    const r2 = nextReq()
+    assert.equal(agentsMod.noteSessions([sA, sB], 1020, { reqId: r2, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 }), true)
+    assert.deepEqual(
+      mTabs.render().raw?.map((x) => x.id),
+      ['sess-a', 'sess-b'],
+      'later GET started after close push may restore sess-b',
+    )
+
+    // And a running push forgets the ended record immediately.
+    const r3 = nextReq()
+    agentsMod.applySessionStatePush({ session: 'sess-b', host: 1, state: 'closed', reason: 'closed by user' })
+    agentsMod.applySessionStatePush({ session: 'sess-b', host: 1, state: 'running' })
+    assert.equal(agentsMod.noteSessions([sA, sB], 1030, { reqId: r3, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 }), true)
+    assert.deepEqual(
+      mTabs.render().raw?.map((x) => x.id),
+      ['sess-a', 'sess-b'],
+      'running push must forget ended record',
+    )
+  })
+
+  // R3-2 (Point 3 Scenarios A & B + Gateway Shutdown Restart):
+  // Never reopen an explicitly closed session (even when bootstrap fails once or push batches with full list),
+  // while STILL reopening tabs lost in a real gateway shutdown/restart.
+  await r3Check('R3-2 (Point 3 Scenarios A, B, and shutdown restart)', async () => {
+    const S1 = { id: '1111aaaa1111aaaa1111aaaa1111aaaa', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work1' }
+    const S2 = { id: '2222bbbb2222bbbb2222bbbb2222bbbb', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'work2' }
+    const postCalls = []
+    let keptStore = null
+    let bootFail = false
+    let serverInst = 'inst-A'
+
+    const env = {
+      useCallback: (fn) => fn,
+      sessionsLoadedRef: { current: false },
+      instanceRef: { current: null },
+      userRef: { current: undefined },
+      userGen: { current: -1 },
+      reopening: { current: false },
+      endedAt: { current: new Map() },
+      loadRef: { current: () => {} },
+      tabsRef: { current: [S1, S2] },
+      currentRef: { current: S1.id },
+      prePushTabsRef: { current: null },
+      nextRouteAfterClosingTab,
+      navigate: () => {},
+      authGen: () => 1,
+      isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+      isExplicitlyClosedSession: (id) =>
+        typeof agentsMod.isExplicitlyClosedSession === 'function' ? agentsMod.isExplicitlyClosedSession(id) : false,
+      inPlace: (x) => x,
+      markRead: () => {},
+      setSessions: () => {},
+      setInitialError: () => {},
+      setListAt: () => {},
+      errorText: (e) => String(e),
+      readKept: () => keptStore,
+      writeKept: (v) => {
+        keptStore = v
+      },
+      keptOpen: (k, running) => running.some((s) => s.host_id === k.host_id && s.mux_session === k.open.name),
+      choiceOf: (s) => ({ kind: s.persistence, name: s.mux_session }),
+      estimateSize: () => ({ cols: 80, rows: 24 }),
+      KEPT_FRESH: 3600_000,
+      toast: () => {},
+      t: (k) => k,
+      probeBootstrap: async () => (bootFail ? null : { instance: serverInst, user: { id: 1 } }),
+      api: async (method, path, body) => {
+        if (method === 'POST' && path === '/api/sessions') {
+          postCalls.push(body)
+          return S2
+        }
+        return {}
+      },
+    }
+    const { applyFeed } = new Function('env', `with (env) {\n${tabsFnsJs}\nreturn { applyFeed }\n}`)(env)
+    const nextReq = () => (typeof agentsMod.beginSessionsFetch === 'function' ? agentsMod.beginSessionsFetch() : undefined)
+
+    // Initial state on inst-A with S1 and S2 saved.
+    agentsMod.forgetSessions()
+    const mTabs = mountR2(() => agentsMod.useSessionsFeed(false, 5000))
+    agentsMod.noteSessions([S1, S2], 1000, { reqId: nextReq(), fetchedAt: clk.now(), instance: 'inst-A', signedIn: 1 })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(keptStore?.instance, 'inst-A')
+    assert.equal(keptStore?.tabs?.length, 2)
+
+    // Scenario A: gateway restarts to inst-B preserving S1,S2; first bootstrap fails; Device B explicitly closes S2;
+    // then next poll + bootstrap succeeds -> MUST NOT reopen S2!
+    serverInst = 'inst-B'
+    bootFail = true
+    agentsMod.noteSessions([S1, S2], 2000, { reqId: nextReq(), fetchedAt: clk.now(), instance: 'inst-B', signedIn: 1 })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(keptStore?.instance, 'inst-A', 'failed bootstrap left keptStore on inst-A')
+
+    agentsMod.applySessionStatePush({ session: S2.id, host: 1, state: 'closed', reason: 'closed by user' })
+    bootFail = false
+    agentsMod.noteSessions([S1], 3000, { reqId: nextReq(), fetchedAt: clk.now(), instance: 'inst-B', signedIn: 1 })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(postCalls.length, 0, `Scenario A must NOT reopen explicitly closed S2, got POSTs: ${JSON.stringify(postCalls)}`)
+
+    // Scenario B: gateway restarts to inst-C preserving S1,S2; full list [S1,S2] AND close push for S2 arrive
+    // before TerminalTabs processes the render -> applyFeed MUST use serverRaw for keepTabs and NOT reopen S2!
+    keptStore = {
+      instance: 'inst-B',
+      user: 1,
+      at: clk.now(),
+      tabs: [
+        { id: S1.id, host_id: 1, open: { kind: 'tmux', name: 'work1' } },
+        { id: S2.id, host_id: 1, open: { kind: 'tmux', name: 'work2' } },
+      ],
+    }
+    env.instanceRef.current = 'inst-B'
+    serverInst = 'inst-C'
+    agentsMod.noteSessions([S1, S2], 4000, { reqId: nextReq(), fetchedAt: clk.now(), instance: 'inst-C', signedIn: 1 })
+    // Push arrives BEFORE applyFeed runs (same React batch!).
+    agentsMod.applySessionStatePush({ session: S2.id, host: 1, state: 'closed', reason: 'closed by user' })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(postCalls.length, 0, `Scenario B must NOT reopen S2 when batched with close push, got POSTs: ${JSON.stringify(postCalls)}`)
+
+    // Scenario B2: same batching with an 'exited' push (NOT explicit closed!) proves keepTabs uses serverRaw
+    // (gateway's full list [S1, S2] for inst-C2) instead of push-mutated raw ([S1]).
+    keptStore = {
+      instance: 'inst-C',
+      user: 1,
+      at: clk.now(),
+      tabs: [
+        { id: S1.id, host_id: 1, open: { kind: 'tmux', name: 'work1' } },
+        { id: S2.id, host_id: 1, open: { kind: 'tmux', name: 'work2' } },
+      ],
+    }
+    env.instanceRef.current = 'inst-C'
+    serverInst = 'inst-C2'
+    agentsMod.forgetSessions()
+    agentsMod.noteSessions([S1, S2], 4500, { reqId: nextReq(), fetchedAt: clk.now(), instance: 'inst-C2', signedIn: 1 })
+    agentsMod.applySessionStatePush({ session: S2.id, host: 1, state: 'exited', reason: 'process exited' })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(postCalls.length, 0, `Scenario B2 (exited push batched with full list) must use serverRaw and NOT reopen S2, got POSTs: ${JSON.stringify(postCalls)}`)
+
+    // Shutdown/restart test: gateway shuts down sending reason_code:'server_shutdown', then restarts as inst-D
+    // having lost S2 -> keepTabs MUST STILL reopen S2!
+    agentsMod.forgetSessions()
+    env.instanceRef.current = 'inst-C'
+    keptStore = {
+      instance: 'inst-C',
+      user: 1,
+      at: clk.now(),
+      tabs: [
+        { id: S1.id, host_id: 1, open: { kind: 'tmux', name: 'work1' } },
+        { id: S2.id, host_id: 1, open: { kind: 'tmux', name: 'work2' } },
+      ],
+    }
+    agentsMod.noteSessions([S1, S2], 5000, { reqId: nextReq(), fetchedAt: clk.now(), instance: 'inst-C', signedIn: 1 })
+    agentsMod.applySessionStatePush({
+      session: S2.id,
+      host: 1,
+      state: 'closed',
+      reason: 'server shutting down',
+      reason_code: 'server_shutdown',
+    })
+    serverInst = 'inst-D'
+    agentsMod.noteSessions([S1], 6000, { reqId: nextReq(), fetchedAt: clk.now(), instance: 'inst-D', signedIn: 1 })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.equal(postCalls.length, 1, 'tab lost during gateway server_shutdown restart MUST still be reopened by keepTabs')
+  })
+
+  // R3-3a (Point 2): Page already loaded [] (empty array, not null); session opens on uncovered host 2 -> GET in flight
+  // reading working -> host 2 gains cover while GET in flight -> old GET returns working -> MUST catch up promptly!
+  await r3Check('R3-3a (Point 2: host gains cover while GET in flight after empty list)', async () => {
+    let sessReqs = 0
+    let serverNowUs = 1_920_000_000_000_000
+    let holdNext = false
+    let releaseNext = null
+    let serverSessions = []
+    pushConnected = true
+    coveredHosts = new Set([1]) // host 2 uncovered
+    apiHandler = (_m, path, _b, opts) => {
+      if (path === '/api/hosts') return Promise.resolve([{ id: 1 }, { id: 2 }])
+      if (path === '/api/sessions') {
+        sessReqs++
+        const snap = [...serverSessions]
+        serverNowUs += 1000
+        const nowUs = serverNowUs
+        const finish = () => {
+          opts?.onResponse?.({ headers: new Headers({ 'X-Corral-Now': String(nowUs), 'X-Corral-Instance': 'inst-p2' }) })
+          return snap
+        }
+        if (holdNext) {
+          holdNext = false
+          return new Promise((res) => {
+            releaseNext = () => res(finish())
+          })
+        }
+        return Promise.resolve(finish())
+      }
+      return Promise.resolve([])
+    }
+    agentsMod.forgetSessions()
+    const m = mountR2(() => agentsMod.useRunningSessions(true, 3000))
+    await flushMicro()
+    assert.deepEqual(m.render().sessions, [], 'initial list is empty []')
+
+    // Device B opens session on host 2 -> GET #2 starts reading 'working' and stays in flight.
+    serverSessions = [makeSession('s-h2', 2, 'working')]
+    holdNext = true
+    agentsMod.applySessionStatePush({ session: 's-h2', host: 2, state: 'running' })
+    await clk.advance(300)
+    await flushMicro()
+    assert.ok(releaseNext, 'GET #2 should be in flight')
+
+    // Watcher transitions s-h2 to 'blocked' while host 2 is still uncovered, then host 2 gains cover BEFORE GET #2 returns!
+    serverSessions = [makeSession('s-h2', 2, 'blocked')]
+    coveredHosts = new Set([1, 2])
+    notifyPushState()
+
+    // Now stale GET #2 returns 'working'.
+    releaseNext()
+    releaseNext = null
+    await clk.advance(1000)
+    await flushMicro()
+    assert.equal(m.render().sessions?.[0]?.meta?.waiting, 1, 'host gaining cover during in-flight GET after [] must catch up promptly')
+  })
+
+  // R3-3b (P2-4): Closing current tab navigates to neighbor in pre-close order in BOTH arrival orders
+  // (DELETE-first AND close-push-first).
+  await r3Check('R3-3b (P2-4: close current tab order — DELETE-first and push-first)', async () => {
+    const A = { id: 'aaaa', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'a' }
+    const B = { id: 'bbbb', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'b' }
+    const C = { id: 'cccc', host_id: 1, state: 'running', persistence: 'tmux', mux_session: 'c' }
+
+    const runOrder = (pushFirst, passSnap = true) => {
+      let navigatedTo = null
+      const env = {
+        useCallback: (fn) => fn,
+        sessionsLoadedRef: { current: true },
+        instanceRef: { current: 'inst-1' },
+        userRef: { current: 1 },
+        userGen: { current: 1 },
+        reopening: { current: false },
+        endedAt: { current: new Map() },
+        loadRef: { current: () => {} },
+        tabsRef: { current: [A, B, C] },
+        currentRef: { current: A.id },
+        prePushTabsRef: { current: null },
+        nextRouteAfterClosingTab,
+        navigate: (r) => {
+          navigatedTo = r
+        },
+        authGen: () => 1,
+        isActiveSessionState: (st) => st === 'running' || st === 'reconnecting',
+        isExplicitlyClosedSession: () => false,
+        inPlace: (x) => x,
+        markRead: () => {},
+        setSessions: () => {},
+        setInitialError: () => {},
+        setListAt: () => {},
+        errorText: (e) => String(e),
+        readKept: () => null,
+        writeKept: () => {},
+        keptOpen: () => false,
+        choiceOf: () => null,
+        estimateSize: () => ({ cols: 80, rows: 24 }),
+        KEPT_FRESH: 3600_000,
+        toast: () => {},
+        t: (k) => k,
+        probeBootstrap: async () => ({ instance: 'inst-1', user: { id: 1 } }),
+        api: async () => ({}),
+      }
+      const { endTab } = new Function('env', `with (env) {\n${tabsFnsJs}\nreturn { endTab }\n}`)(env)
+      const snapAtConfirm = env.tabsRef.current
+      if (pushFirst) {
+        // Close push removes A from sessions; prePushTabsRef captures [A, B, C] before placeholder puts A at end: [B, C, A].
+        env.prePushTabsRef.current = { id: A.id, tabs: env.tabsRef.current }
+        env.tabsRef.current = [B, C, { id: A.id, host_id: 0, host_name: '', title: '' }]
+      }
+      if (passSnap) endTab(A.id, snapAtConfirm)
+      else endTab(A.id)
+      return navigatedTo
+    }
+
+    assert.equal(runOrder(false, true), '/t/bbbb', 'DELETE-first must navigate from A to B')
+    assert.equal(runOrder(true, true), '/t/bbbb', 'push-first (with snapTabs) must ALSO navigate from A to B (not C)')
+    assert.equal(runOrder(true, false), '/t/bbbb', 'push-first (1-arg endTab via prePushTabsRef) must ALSO navigate from A to B (not C)')
+    // Also check TerminalTabs.tsx actually captures tabsRef.current before await api('DELETE', ...)
+    const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+    assert.match(
+      tabsSrc,
+      /const snapTabs = tabsRef\.current[\s\S]*?await api\('DELETE'[\s\S]*?endTab\(closing\.id,\s*snapTabs\)/,
+      'TerminalTabs must capture tab order when user asks to close before awaiting DELETE',
+    )
+  })
+
+  // R3-3c (P2-6): No duplicate catch-up after resume, and queued read must NOT fire while hidden.
+  await r3Check('R3-3c (P2-6: no duplicate catch-up + no queued read while hidden)', async () => {
+    let sessReqs = 0
+    let serverNowUs = 1_930_000_000_000_000
+    let holdNext = false
+    let releaseNext = null
+    let serverSessions = [makeSession('s1', 1, 'working')]
+    pushConnected = true
+    coveredHosts = new Set([1])
+    apiHandler = (_m, path, _b, opts) => {
+      if (path === '/api/hosts') return Promise.resolve([{ id: 1 }])
+      if (path === '/api/sessions') {
+        sessReqs++
+        const snap = [...serverSessions]
+        serverNowUs += 1000
+        const nowUs = serverNowUs
+        const finish = () => {
+          opts?.onResponse?.({ headers: new Headers({ 'X-Corral-Now': String(nowUs), 'X-Corral-Instance': 'inst-p6' }) })
+          return snap
+        }
+        if (holdNext) {
+          holdNext = false
+          return new Promise((res) => {
+            releaseNext = () => res(finish())
+          })
+        }
+        return Promise.resolve(finish())
+      }
+      return Promise.resolve([])
+    }
+    agentsMod.forgetSessions()
+    mountR2(() => agentsMod.useRunningSessions(true, 3000))
+    await flushMicro()
+    assert.equal(sessReqs, 1)
+
+    // Part 1: Hidden 30s -> background poll #2 in flight -> visible -> poll #2 finishes ->
+    // MUST fire ONLY 1 catch-up read (#3), NOT a second duplicate (#4) 300ms later!
+    docHidden = true
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+    holdNext = true
+    await clk.advance(30_000)
+    await flushMicro()
+    assert.equal(sessReqs, 2)
+    docHidden = false
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+    releaseNext()
+    releaseNext = null
+    await flushMicro()
+    await clk.advance(1_000)
+    await flushMicro()
+    assert.equal(sessReqs, 3, `resume after hidden poll must send exactly 1 catch-up read (not duplicate), got sessReqs=${sessReqs}`)
+
+    // Part 2: Hidden 30s -> poll #4 in flight -> visible (queues resume) -> hidden AGAIN before poll #4 finishes ->
+    // poll #4 finishes -> MUST NOT fire queued read while hidden! Then visible later -> reads immediately!
+    docHidden = true
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+    holdNext = true
+    await clk.advance(30_000)
+    await flushMicro()
+    assert.equal(sessReqs, 4)
+    docHidden = false
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+    docHidden = true
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+    releaseNext()
+    releaseNext = null
+    await flushMicro()
+    await clk.advance(1_000)
+    await flushMicro()
+    assert.equal(sessReqs, 4, `queued resume must NOT run while page is hidden, got sessReqs=${sessReqs}`)
+
+    // Now become visible -> stale list is read immediately!
+    docHidden = false
+    for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+    await flushMicro()
+    assert.equal(sessReqs, 5, 'returning visible after skipped hidden catch-up must read immediately')
+  })
+
+  if (r3Failures.length > 0) {
+    throw new Error(`Round 3 checks failed (${r3Failures.length}):\n  - ${r3Failures.join('\n  - ')}`)
   }
 
   console.log('test-sessions-poll-unify: PASS')

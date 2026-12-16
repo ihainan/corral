@@ -1213,9 +1213,10 @@ for (const err of [{ status: 500, code: 'internal' }]) {
       agentsMod.useRunningSessions(true, 3000)
       reactMod.__flushEffects()
       await flushMicro()
+      const otherReq = agentsMod.beginSessionsFetch()
       agentsMod.readSessionsNow()
       assert.equal(sessReqs, 2)
-      agentsMod.noteSessions([makeSession('s1', 'blocked')])
+      agentsMod.noteSessions([makeSession('s1', 'blocked')], 0, { reqId: otherReq, fetchedAt: clk.now(), instance: null })
       assert.equal(aborted, false, 'the read under way must not be cancelled')
       answer([makeSession('s1', 'blocked'), makeSession('s2', 'blocked')])
       await flushMicro()
@@ -1243,9 +1244,10 @@ for (const err of [{ status: 500, code: 'internal' }]) {
       await flushMicro()
       assert.equal(sessReqs, 1)
       assert.equal(reactMod.__getStates()[1], true, 'initial 500 shows error')
+      const otherReq = agentsMod.beginSessionsFetch()
       agentsMod.readSessionsNow()
       assert.equal(sessReqs, 2, 'manual retry fires immediately')
-      agentsMod.noteSessions([makeSession('s-old', 'blocked')], 1_700_000_000_100_000)
+      agentsMod.noteSessions([makeSession('s-old', 'blocked')], 1_700_000_000_100_000, { reqId: otherReq, fetchedAt: clk.now(), instance: null })
       assert.equal(manualAborted, false, 'manual retry after initial failure must NOT be cancelled by another view')
       answerManual([makeSession('s1', 'blocked'), makeSession('s2', 'blocked')])
       await flushMicro()
@@ -1254,19 +1256,22 @@ for (const err of [{ status: 500, code: 'internal' }]) {
       reactMod.__unmount()
     }
 
-    // 15f. Round 5 #3: older list (within 60s) discarded, >60s clock jump accepted, stale failure does not mark newer list stale, forgetSessions resets
+    // 15f. Start-counter ordering: earlier-started response discarded after newer-started applied, clock jump accepted, stale failure does not mark newer list stale, forgetSessions resets
     {
       agentsMod.forgetSessions()
       const t300 = 1_700_000_000_300_000
       const t200 = 1_700_000_000_200_000
       const tJump = t300 - 61_000_000
-      assert.equal(agentsMod.noteSessions([makeSession('s-new', 'blocked')], t300), true)
-      assert.equal(agentsMod.noteSessions([makeSession('s-old', 'blocked')], t200), false, 'older list within 60s must be discarded')
+      const rOld = agentsMod.beginSessionsFetch()
+      const rNew = agentsMod.beginSessionsFetch()
+      assert.equal(agentsMod.noteSessions([makeSession('s-new', 'blocked')], t300, { reqId: rNew, fetchedAt: clk.now(), instance: null }), true)
+      assert.equal(agentsMod.noteSessions([makeSession('s-old', 'blocked')], t200, { reqId: rOld, fetchedAt: clk.now(), instance: null }), false, 'earlier-started list must be discarded')
       assert.equal(agentsMod.listAgents(agentsMod.knownSession('s-new') ? [agentsMod.knownSession('s-new')] : []).rows.length, 1)
       assert.equal(agentsMod.knownSession('s-old'), null, 'discarded older list must not overwrite newer list')
 
-      // Gateway clock moved back > 60s -> accept normally
-      assert.equal(agentsMod.noteSessions([makeSession('s-jump', 'blocked')], tJump), true, '>60s earlier timestamp treated as clock adjustment and accepted')
+      // Gateway clock moved back > 60s -> newer-started request accepted normally
+      const rJump = agentsMod.beginSessionsFetch()
+      assert.equal(agentsMod.noteSessions([makeSession('s-jump', 'blocked')], tJump, { reqId: rJump, fetchedAt: clk.now(), instance: null }), true, 'newer-started request accepted regardless of clock jump')
       assert.equal(agentsMod.knownSession('s-jump')?.id, 's-jump')
 
       // Stale failure after another view updated the list must NOT mark list stale
@@ -1287,16 +1292,18 @@ for (const err of [{ status: 500, code: 'internal' }]) {
       await clk.advance(3000)
       assert.equal(sessReqs, 2, 'poll A in flight')
       // Another view succeeds with newer list while poll A is still in flight
-      agentsMod.noteSessions([makeSession('s1', 'blocked'), makeSession('s2', 'blocked')], t300)
+      const rExt = agentsMod.beginSessionsFetch()
+      agentsMod.noteSessions([makeSession('s1', 'blocked'), makeSession('s2', 'blocked')], t300, { reqId: rExt, fetchedAt: clk.now(), instance: null })
       // Poll A then fails -> must NOT mark the freshly updated list as stale
       rejectPollA({ status: 500, code: 'internal' })
       await flushMicro()
       assert.equal(reactMod.__getStates()[1], false, 'stale poll failure must NOT mark newer list as failed/stale')
       reactMod.__unmount()
 
-      // forgetSessions clears lastListAt so smaller timestamp after sign-out/switch is accepted
+      // forgetSessions clears lastAppliedReqId so sign-out/switch starts clean
       agentsMod.forgetSessions()
-      assert.equal(agentsMod.noteSessions([makeSession('s-after-reset', 'blocked')], t200), true)
+      const rAfter = agentsMod.beginSessionsFetch()
+      assert.equal(agentsMod.noteSessions([makeSession('s-after-reset', 'blocked')], t200, { reqId: rAfter, fetchedAt: clk.now(), instance: null }), true)
     }
 
     // 15g. Round 5 #4: /api/exited-agents backs off for 30s after failure and recovers on success
@@ -1509,7 +1516,7 @@ for (const err of [{ status: 500, code: 'internal' }]) {
   assert.ok(hostsSrc.includes('readAt(') && hostsSrc.includes('noteSessions(x,'), 'Hosts.tsx must pass X-Corral-Now at to noteSessions')
   assert.ok(agentsSrc.includes('noteSessions(l, readAtGw') && agentsSrc.includes('noteSessions(null, 0, reqSeq'), 'agents.ts shared poller must pass at and reqSeq to noteSessions')
   assert.ok(tabsSrc.includes('useSessionsFeed(') && tabsSrc.includes('markRead(next, snap.readAtGw)'), 'TerminalTabs.tsx must consume shared useSessionsFeed and propagate readAtGw')
-  assert.ok((termSrc.match(/noteSessions\([^,]+,\s*[a-zA-Z_$][\w$]*,\s*\{\s*fetchedAt,\s*instance/g) ?? []).length >= 2, 'Terminal.tsx loadInfo & loadSessions must pass X-Corral-Now at, fetchedAt, and instance to noteSessions')
+  assert.ok((termSrc.match(/noteSessions\([^,]+,\s*[a-zA-Z_$][\w$]*,\s*\{\s*reqId,\s*fetchedAt,\s*instance/g) ?? []).length >= 2, 'Terminal.tsx loadInfo & loadSessions must pass X-Corral-Now at, reqId, fetchedAt, and instance to noteSessions')
 
   // Item 5: Terminal.tsx mobile session switcher guards against stale responses and unmount (static + behavioral on real source)
   const loadSessStart = termSrc.indexOf('const sessionsMenuSeq = useRef(0)')
@@ -1528,12 +1535,14 @@ for (const err of [{ status: 500, code: 'internal' }]) {
       'setSessionsFailed',
       'setSessions',
       'authGen',
+      'beginSessionsFetch',
       'api',
       'readAt',
       'noteSessions',
       'isActiveSessionState',
       `${loadSessCode}\nreturn { loadSessions }`,
     )
+    let fakeReqId = 0
     const { loadSessions } = run(
       (v) => ({ current: v }),
       (fn) => {
@@ -1542,6 +1551,7 @@ for (const err of [{ status: 500, code: 'internal' }]) {
       (v) => (failedState = v),
       (v) => (sessionsState = v),
       () => 1,
+      () => ++fakeReqId,
       (_m, _p, _b, opts) => {
         const rec = { aborted: false, res: null, rej: null, opts }
         opts.signal.addEventListener('abort', () => (rec.aborted = true))
