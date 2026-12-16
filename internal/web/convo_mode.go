@@ -190,6 +190,14 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 			*reason = "pane_moved"
 			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
+		case errors.As(err, &exitErr) && exitErr.Status == exitCheckFailed:
+			*reason = "check_failed"
+			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+			return
+		case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailedTyped || exitErr.Status == exitPartialSent):
+			*outcome, *reason = "unknown", "typed_check_failed"
+			writeError(w, http.StatusConflict, "typed_check_failed", "keys were already sent before the agent check failed; check the terminal")
+			return
 		case errors.As(err, &exitErr) && exitErr.Status == 3:
 			*reason = "agent_changed"
 			writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")

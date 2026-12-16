@@ -188,7 +188,11 @@ var (
 	errPaneUnverified = errors.New("pane ownership could not be verified")
 )
 
-const exitTmuxPaneMoved = 22
+const (
+	exitTmuxPaneMoved    = 22
+	exitCheckFailed      = 24
+	exitCheckFailedTyped = 27
+)
 
 func isPaneMovedExit(err error) bool {
 	var exitErr *sshx.ExitError
@@ -9644,7 +9648,11 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		if refusalMeta != nil && refusalMeta.Reason != "" {
 			detail = refusalMeta.Reason
 		}
-		writeErrorExtra(w, http.StatusConflict, "partial_sent", "some keys were already sent before the prompt changed; check the terminal", map[string]any{
+		msg := "some keys were already sent before the prompt changed; check the terminal"
+		if detail == "check_failed" {
+			msg = "some keys were already sent before the agent check failed; check the terminal"
+		}
+		writeErrorExtra(w, http.StatusConflict, "partial_sent", msg, map[string]any{
 			"keys_sent": replyKeysSent,
 			"stage":     replyStage,
 			"key_index": replyKeyIndex,
@@ -9654,6 +9662,15 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	case errors.As(err, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
 		reason = "pane_moved"
 		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == exitCheckFailed:
+		reason = "check_failed"
+		writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == exitCheckFailedTyped:
+		outcome = "unknown"
+		reason = "typed_check_failed"
+		writeError(w, http.StatusConflict, "typed_check_failed", "text was typed into the pane, but the agent could not be verified before submitting; check the terminal")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		reason = "agent_changed"

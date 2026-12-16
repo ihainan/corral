@@ -896,6 +896,8 @@ func mapRewindExitErr(err error) error {
 			return rwErr(http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 		case 39:
 			return rwErr(http.StatusConflict, "screen_changed", "terminal screen changed before keypress")
+		case exitCheckFailed:
+			return rwErr(http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was rewound")
 		}
 	}
 	return err
@@ -973,7 +975,7 @@ func evalCommitExec(res sshx.ExecResult, err error) (claudeRewindCommit, error) 
 		var exitErr *sshx.ExitError
 		if res.Ended && errors.As(err, &exitErr) {
 			switch exitErr.Status {
-			case 31, 32, 33, 34, 35, 37, 38, 39, 126, 127:
+			case 31, 32, 33, 34, 35, 37, 38, 39, exitCheckFailed, 126, 127:
 				return claudeRewindCommit{started: false}, mapRewindExitErr(err)
 			}
 		}

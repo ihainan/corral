@@ -13,6 +13,7 @@ export const NOTHING_PRESSED: readonly string[] = [
   'ssh_channels_busy',
   'host_error',
   'agent_changed',
+  'check_failed',
   'pane_moved',
   'pane_not_in_session',
   'not_in_front',

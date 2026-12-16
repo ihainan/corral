@@ -36,31 +36,55 @@ var (
 
 // --- Claude Code helpers (claudeConfigDirSh, emit_claude, claude_ep) ---
 
-// claudeConfigDir mirrors claude_cfg_dir <procdir> in claudeConfigDirSh.
-func (l *Locator) claudeConfigDir(pidDir string) string {
+// claudeConfigDirFromEnv resolves CLAUDE_CONFIG_DIR from already-read
+// environment entries, returning an error if reading /proc/<pid>/cwd fails for
+// a relative CLAUDE_CONFIG_DIR.
+func (l *Locator) claudeConfigDirFromEnv(pidDir string, kvs []envKV) (string, error) {
 	defaultDir := l.home + "/.claude"
 	clcfg := defaultDir
-	kvs, err := l.rd.readProcEnv(pidDir, proto.ReadEnvClaudeConfigDir)
-	if err == nil {
-		raw := firstEnvVal(kvs, "CLAUDE_CONFIG_DIR")
-		if raw != "" && !strings.ContainsRune(raw, '\x01') {
-			if strings.HasPrefix(raw, "/") {
-				clcfg = raw
-			} else {
-				cwd, err := l.rd.readLink(proto.ReadProc, filepath.Join(pidDir, "cwd"))
-				if err == nil && strings.HasPrefix(cwd, "/") {
-					clcfg = cwd + "/" + raw
-				}
+	raw := firstEnvVal(kvs, "CLAUDE_CONFIG_DIR")
+	if raw != "" && !strings.ContainsRune(raw, '\x01') {
+		if strings.HasPrefix(raw, "/") {
+			clcfg = raw
+		} else {
+			cwd, err := l.rd.readLink(proto.ReadProc, filepath.Join(pidDir, "cwd"))
+			if err != nil {
+				return "", err
 			}
-			if clcfg != defaultDir && l.rd.isDir(proto.ReadAgentLogsClaude, clcfg) {
-				if realPath, err := l.rd.evalSymlinks(proto.ReadAgentLogsClaude, clcfg); err == nil && realPath != "" {
-					clcfg = realPath
-				}
+			if strings.HasPrefix(cwd, "/") {
+				clcfg = cwd + "/" + raw
+			}
+		}
+		if clcfg != defaultDir && l.rd.isDir(proto.ReadAgentLogsClaude, clcfg) {
+			if realPath, err := l.rd.evalSymlinks(proto.ReadAgentLogsClaude, clcfg); err == nil && realPath != "" {
+				clcfg = realPath
 			}
 		}
 	}
 	for clcfg != "/" && strings.HasSuffix(clcfg, "/") {
 		clcfg = strings.TrimSuffix(clcfg, "/")
+	}
+	return clcfg, nil
+}
+
+// claudeConfigDir mirrors claude_cfg_dir <procdir> in claudeConfigDirSh.
+func (l *Locator) claudeConfigDir(pidDir string) string {
+	defaultDir := l.home + "/.claude"
+	kvs, err := l.rd.readProcEnv(pidDir, proto.ReadEnvClaudeConfigDir)
+	if err != nil {
+		clcfg := defaultDir
+		for clcfg != "/" && strings.HasSuffix(clcfg, "/") {
+			clcfg = strings.TrimSuffix(clcfg, "/")
+		}
+		return clcfg
+	}
+	clcfg, err := l.claudeConfigDirFromEnv(pidDir, kvs)
+	if err != nil {
+		clcfg = defaultDir
+		for clcfg != "/" && strings.HasSuffix(clcfg, "/") {
+			clcfg = strings.TrimSuffix(clcfg, "/")
+		}
+		return clcfg
 	}
 	return clcfg
 }
@@ -804,16 +828,24 @@ func (l *Locator) codexResumeOf(pid string) string {
 	return ""
 }
 
-func (l *Locator) codexHome(pidDir string) string {
+func (l *Locator) codexHomeErr(pidDir string) (string, error) {
 	kvs, err := l.rd.readProcEnv(pidDir, proto.ReadEnvCodexHome)
-	cxhome := ""
-	if err == nil {
-		cxhome = firstEnvVal(kvs, "CODEX_HOME")
+	if err != nil {
+		return "", err
 	}
+	cxhome := firstEnvVal(kvs, "CODEX_HOME")
 	if cxhome == "" {
 		cxhome = l.home + "/.codex"
 	}
-	return strings.TrimSuffix(cxhome, "/")
+	return strings.TrimSuffix(cxhome, "/"), nil
+}
+
+func (l *Locator) codexHome(pidDir string) string {
+	cxhome, err := l.codexHomeErr(pidDir)
+	if err != nil {
+		return strings.TrimSuffix(l.home+"/.codex", "/")
+	}
+	return cxhome
 }
 
 func (l *Locator) codexIsSubagent(logPath string) bool {
@@ -881,8 +913,12 @@ type codexFdsResult struct {
 
 // codexFds mirrors codex_fds in codexFdsSh.
 func (l *Locator) codexFds(pidDir string, nowSec int64) codexFdsResult {
-	var res codexFdsResult
 	cxhome := l.codexHome(pidDir)
+	return l.codexFdsFrom(cxhome, l.listFDLinks(pidDir), nowSec)
+}
+
+func (l *Locator) codexFdsFrom(cxhome string, links []string, nowSec int64) codexFdsResult {
+	var res codexFdsResult
 
 	type lockInfo struct {
 		id string
@@ -892,7 +928,7 @@ func (l *Locator) codexFds(pidDir string, nowSec int64) codexFdsResult {
 	var openLogs []string
 	var bestLogMtime time.Time
 
-	for _, link := range l.listFDLinks(pidDir) {
+	for _, link := range links {
 		if link == "" || strings.ContainsRune(link, '\n') {
 			continue
 		}
@@ -1134,8 +1170,7 @@ var ocNonInteractiveSubs = map[string]bool{
 	"attach": true, "api": true, "plugin": true, "service": true, "reload": true, "pair": true,
 }
 
-func (l *Locator) ocSub(pid string) string {
-	args := l.readCmdlineArgs(pid)
+func ocSubFromArgs(args []string) string {
 	skip := false
 	for i := 1; i < len(args); i++ {
 		a := args[i]
@@ -1155,6 +1190,10 @@ func (l *Locator) ocSub(pid string) string {
 		}
 	}
 	return ""
+}
+
+func (l *Locator) ocSub(pid string) string {
+	return ocSubFromArgs(l.readCmdlineArgs(pid))
 }
 
 func (l *Locator) ocDB(pidDir string) string {
@@ -1295,8 +1334,7 @@ var agyNonInteractiveSubs = map[string]bool{
 	"plugins": true, "remote-control": true, "update": true,
 }
 
-func (l *Locator) agyNonInter(pid string) bool {
-	args := l.readCmdlineArgs(pid)
+func agyNonInterFromArgs(args []string) bool {
 	skip := false
 	for i := 1; i < len(args); i++ {
 		a := args[i]
@@ -1323,8 +1361,12 @@ func (l *Locator) agyNonInter(pid string) bool {
 	return false
 }
 
-func (l *Locator) agyFds(pidDir string) (sid, logPath string) {
-	for _, link := range l.listFDLinks(pidDir) {
+func (l *Locator) agyNonInter(pid string) bool {
+	return agyNonInterFromArgs(l.readCmdlineArgs(pid))
+}
+
+func (l *Locator) agyFdsFromLinks(links []string) (sid, logPath string) {
+	for _, link := range links {
 		if strings.ContainsRune(link, '\n') {
 			continue
 		}
@@ -1351,6 +1393,10 @@ func (l *Locator) agyFds(pidDir string) (sid, logPath string) {
 	return sid, logPath
 }
 
+func (l *Locator) agyFds(pidDir string) (sid, logPath string) {
+	return l.agyFdsFromLinks(l.listFDLinks(pidDir))
+}
+
 // --- Devin helpers (devinFdsSh, devinLocateSh) ---
 
 var dvSkipValArg = map[string]bool{
@@ -1362,8 +1408,7 @@ var dvSkipOptValArg = map[string]bool{
 	"-r": true, "--resume": true, "--export": true, "--respect-workspace-trust": true,
 }
 
-func (l *Locator) dvInter(pid string) bool {
-	args := l.readCmdlineArgs(pid)
+func dvInterFromArgs(args []string) bool {
 	skip := 0
 	for i := 1; i < len(args); i++ {
 		a := args[i]
@@ -1399,9 +1444,13 @@ func (l *Locator) dvInter(pid string) bool {
 	return true
 }
 
-func (l *Locator) dvFds(pidDir string) (dvsid, dvdb, dvdir string) {
+func (l *Locator) dvInter(pid string) bool {
+	return dvInterFromArgs(l.readCmdlineArgs(pid))
+}
+
+func dvFdsFromLinks(links []string) (dvsid, dvdb, dvdir string) {
 	dvn := 0
-	for _, link := range l.listFDLinks(pidDir) {
+	for _, link := range links {
 		if strings.ContainsRune(link, '\n') {
 			continue
 		}
@@ -1428,6 +1477,10 @@ func (l *Locator) dvFds(pidDir string) (dvsid, dvdb, dvdir string) {
 		dvdir = ""
 	}
 	return dvsid, dvdb, dvdir
+}
+
+func (l *Locator) dvFds(pidDir string) (dvsid, dvdb, dvdir string) {
+	return dvFdsFromLinks(l.listFDLinks(pidDir))
 }
 
 func isDevinLockID(s string) bool {

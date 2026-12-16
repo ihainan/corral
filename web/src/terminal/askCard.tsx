@@ -215,6 +215,7 @@ export function refusalNeedsTerminal(code: string): boolean {
     case 'menu_unreadable':
     case 'partial_sent':
     case 'typed_not_sent':
+    case 'typed_check_failed':
     case 'corrald_unknown_result':
     case 'not_waiting':
       return true
@@ -285,15 +286,26 @@ export function askRefusalText(e: ApiError): string {
       const n = typeof e.extra?.keys_sent === 'number' && e.extra.keys_sent > 0 ? e.extra.keys_sent : 1
       const rawStage = typeof e.extra?.stage === 'string' ? e.extra.stage : ''
       const keyIdx = typeof e.extra?.key_index === 'number' && e.extra.key_index > 0 ? e.extra.key_index : n
+      const detail = typeof e.extra?.detail === 'string' ? e.extra.detail : ''
       let stage = t('reply.stage.pre_submit')
       if (rawStage === 'before_enter') stage = t('reply.stage.before_enter')
       else if (rawStage === 'before_key') stage = t('reply.stage.before_key', { n: keyIdx })
       else if (rawStage === 'after_key') stage = t('reply.stage.after_key', { n: keyIdx })
-      base = t(n === 1 ? 'reply.partialSentOne' : 'reply.partialSent', { n, stage })
+      if (detail === 'check_failed') {
+        base = t(n === 1 ? 'reply.partialSentCheckFailedOne' : 'reply.partialSentCheckFailed', { n, stage })
+      } else {
+        base = t(n === 1 ? 'reply.partialSentOne' : 'reply.partialSent', { n, stage })
+      }
       break
     }
     case 'typed_not_sent':
       base = t('reply.typedNotSent')
+      break
+    case 'check_failed':
+      base = t('error.check_failed')
+      break
+    case 'typed_check_failed':
+      base = t('error.typed_check_failed')
       break
     case 'corrald_unknown_result':
       base = t('corrald.unknownResult')
@@ -353,7 +365,7 @@ export function useDrive(
           void reload()
           return
         }
-        if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent')) {
+        if (e instanceof ApiError && (e.code === 'partial_sent' || e.code === 'typed_not_sent' || e.code === 'typed_check_failed')) {
           setUnsureOn(callId || '?')
           setRefusalCode(e.code)
           setError(askRefusalText(e))

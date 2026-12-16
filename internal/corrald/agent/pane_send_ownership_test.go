@@ -761,13 +761,11 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 	}
 }
 
-// TestPaneSenderQueryPaneTTYTransientFailureReturnsExit3 documents the exact
-// product condition that produces exit=3 ("agent_changed") under high load even
-// when the pane process is completely ready and unchanged: if QueryPaneTTY
-// transiently fails or times out after QueryPaneIdentity succeeded, front()
-// returns false without setting paneMoved, so PaneSender.Send exits 3 and a
-// retry succeeds with exit 0.
-func TestPaneSenderQueryPaneTTYTransientFailureReturnsExit3(t *testing.T) {
+// TestPaneSenderQueryPaneTTYTransientFailureRetriesAndSucceeds verifies that a
+// single transient QueryPaneTTY failure under load is retried read-only and
+// succeeds with exit 0 while delivering the requested key exactly once (instead
+// of falsely failing with exit 3 / agent_changed).
+func TestPaneSenderQueryPaneTTYTransientFailureRetriesAndSucceeds(t *testing.T) {
 	home := t.TempDir()
 	defer daemon.SetTrustedTmuxCheckRootForTest(home)()
 	binDir := filepath.Join(home, ".local", "bin")
@@ -803,6 +801,7 @@ func TestPaneSenderQueryPaneTTYTransientFailureReturnsExit3(t *testing.T) {
 	if err := os.WriteFile(failOnceFlag, []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	keyLog := filepath.Join(t.TempDir(), "keys.log")
 	fakeTmux := filepath.Join(binDir, "tmux")
 	tmuxSrc := filepath.Join(t.TempDir(), "tmux.go")
 	tmuxGo := fmt.Sprintf(`package main
@@ -822,9 +821,14 @@ func main() {
 		fmt.Println(%q)
 	case strings.Contains(joined, "#{session_id}"):
 		fmt.Println("505 $1 %%1")
+	case strings.Contains(joined, "send-keys"):
+		last := os.Args[len(os.Args)-1]
+		f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		_, _ = f.WriteString(last + "\n")
+		_ = f.Close()
 	}
 }
-`, failOnceFlag, failOnceFlag, fakeTTY)
+`, failOnceFlag, failOnceFlag, fakeTTY, keyLog)
 	if err := os.WriteFile(tmuxSrc, []byte(tmuxGo), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -861,13 +865,16 @@ func main() {
 		LenSpec:   "keys",
 		Keys:      []string{"a"},
 	}
-	first := ps.Send(context.Background(), params)
-	if first.Exit != 3 || first.Reason != "agent_changed" {
-		t.Fatalf("transient QueryPaneTTY error produced exit=%d reason=%q, want exit=3 reason=agent_changed", first.Exit, first.Reason)
+	res := ps.Send(context.Background(), params)
+	if res.Exit != 0 {
+		t.Fatalf("transient QueryPaneTTY error produced exit=%d reason=%q, want exit=0", res.Exit, res.Reason)
 	}
-	params.OpID = proto.NewOpID(time.Now())
-	retry := ps.Send(context.Background(), params)
-	if retry.Exit != 0 {
-		t.Fatalf("retry after transient QueryPaneTTY error failed: exit=%d res=%+v", retry.Exit, retry)
+	loggedBytes, err := os.ReadFile(keyLog)
+	if err != nil {
+		t.Fatalf("read keyLog: %v", err)
+	}
+	keys := strings.Fields(string(loggedBytes))
+	if len(keys) != 1 || keys[0] != "a" {
+		t.Fatalf("sent keys = %v, want [a] exactly once", keys)
 	}
 }

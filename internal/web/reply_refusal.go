@@ -863,6 +863,10 @@ func replyRefusalReasonDesc(reason string) (zh, en string) {
 		return "未检测到前台 Claude Code 进程", "No foreground Claude Code process found"
 	case "agent_changed":
 		return "窗格中的智能体进程或会话已变化", "The agent process or session in this pane changed"
+	case "check_failed":
+		return "未能确认窗格中的智能体状态", "Could not verify the agent in this pane"
+	case "typed_check_failed":
+		return "内容已输入但提交前未能确认智能体状态", "Input was typed, but the agent could not be verified before submitting"
 	case "not_waiting":
 		return "智能体不再等待回复", "The agent is no longer waiting for an answer"
 	case "not_in_front":

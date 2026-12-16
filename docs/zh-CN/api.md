@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/api.md sha256:bd0c4655e0a8 -->
+<!-- i18n-source: docs/api.md sha256:672f68428d8e -->
 [English](../api.md) | **简体中文**
 
 # 脚本接口（`/api/v1`）与 `corralctl`
@@ -248,6 +248,7 @@ Authorization: Bearer crl_<随机数>
 | `403` | `pane_not_in_session` | 请求的 `tmux` 窗格不属于该会话 |
 | `404` | `not_found` | 会话不存在或属于其他用户 |
 | `409` | `agent_changed` | 窗格中的智能体进程或对话相对读取 `target` / `conversation` 时已发生变化 |
+| `409` | `check_failed` | 短暂重试后仍无法确认窗格中的智能体状态，因此未发送 |
 | `409` | `unsupported` / `no_agent` / `agent_busy` / `waiting` | 会话非 `herdr`/`tmux`、窗格内无运行中的智能体，或智能体当前无法接收消息 |
 | `413` | `too_large` | 请求体超过 `/api/v1` 的 1 MiB 上限 |
 | `429` | `rate_limited` | 令牌触发每分钟 120 次限流（详见 `Retry-After` 响应头） |

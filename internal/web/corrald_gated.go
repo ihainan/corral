@@ -461,6 +461,9 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					case exitTmuxPaneMoved:
 						detail = "pane_moved"
 						knownPreEnterRefusal = true
+					case exitCheckFailed:
+						detail = "check_failed"
+						knownPreEnterRefusal = true
 					case 20:
 						detail = "menu_changed"
 						knownPreEnterRefusal = true
