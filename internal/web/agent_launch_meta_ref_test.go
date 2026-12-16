@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const agentConfigMaxBytes = 1 << 20 // 1 MiB cap per config file
+const (
+	agentConfigMaxBytes = 1 << 20 // 1 MiB cap per config file
+	agentStateMaxBytes  = 8 << 20 // for the files the CLIs keep their own state in
+)
 
 var launchProfileNameRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
@@ -901,7 +904,7 @@ func readLocalAgentConfigs(home, dir string, env map[string]string) map[string]A
 			}
 			mergeClaudeSettingsLayer(b, l.isUser, l.isManaged, &st)
 		}
-		if b, status := readSafeConfigFileEx(home, home, ".claude.json", agentConfigMaxBytes); status == safeReadError {
+		if b, status := readSafeConfigFileEx(home, home, ".claude.json", agentStateMaxBytes); status == safeReadError {
 			st.readFailed = true
 		} else if status == safeReadOK {
 			var doc map[string]json.RawMessage
@@ -953,7 +956,7 @@ func readLocalAgentConfigs(home, dir string, env map[string]string) map[string]A
 			}
 		}
 		if m == "" && !readFailed {
-			if b, status := readSafeConfigFileEx(home, codexHome, "models_cache.json", agentConfigMaxBytes); status == safeReadOK {
+			if b, status := readSafeConfigFileEx(home, codexHome, "models_cache.json", agentStateMaxBytes); status == safeReadOK {
 				var doc struct {
 					Models []struct {
 						Slug                  string `json:"slug"`
@@ -1046,7 +1049,7 @@ func readLocalAgentConfigs(home, dir string, env map[string]string) map[string]A
 					stateParent, stateRoot = xdg, filepath.Join(xdg, "opencode")
 				}
 			}
-			if b, status := readSafeConfigFileEx(stateParent, stateRoot, "model.json", agentConfigMaxBytes); status == safeReadOK {
+			if b, status := readSafeConfigFileEx(stateParent, stateRoot, "model.json", agentStateMaxBytes); status == safeReadOK {
 				var doc struct {
 					Recent []struct {
 						ProviderID string `json:"providerID"`

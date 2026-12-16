@@ -1962,6 +1962,23 @@ func TestPartADefaultModelResolution(t *testing.T) {
 		}
 	})
 
+	t.Run("state files grown past 1 MiB are still read", func(t *testing.T) {
+		home := t.TempDir()
+		pad := strings.Repeat("x", 2<<20)
+		writeTestFile(t, filepath.Join(home, ".claude.json"), `{"orgModelDefaultCache": null, "history": "`+pad+`"}`)
+		writeTestFile(t, filepath.Join(home, ".codex", "models_cache.json"), `{"models":[{"slug":"gpt-6.3-astra","visibility":"list","priority":1,"default_reasoning_level":"medium","base_instructions":"`+pad+`"}]}`)
+		_, info, ok := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, nil)
+		if !ok {
+			t.Fatal("parse failed")
+		}
+		if got := info.Models["claude"]; got.Model != "claude-opus-5-5" || got.Source != "default" {
+			t.Fatalf("claude with a 2 MiB state file: got %+v", got)
+		}
+		if got := info.Models["codex"]; got.Model != "gpt-6.3-astra" || got.Source != "default" {
+			t.Fatalf("codex with a 2 MiB models cache: got %+v", got)
+		}
+	})
+
 	t.Run("Claude ~/.claude.json orgModelDefaultCache guard and zero secret leakage", func(t *testing.T) {
 		// null orgModelDefaultCache on personal account -> shows default, never leaks account fields
 		homeNull := t.TempDir()

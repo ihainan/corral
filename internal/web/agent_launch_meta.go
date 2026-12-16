@@ -267,6 +267,8 @@ except Exception:
     tomllib = None
 
 MAX_BYTES = 1048576
+# Files the CLIs keep their own state in grow with use.
+STATE_MAX_BYTES = 8388608
 CLAUDE_MANAGED_DIR = '/etc/claude-code'
 NONCE = sys.argv[1]
 DIR = sys.argv[2] if len(sys.argv) > 2 else ''
@@ -331,7 +333,7 @@ def split_effort(model):
             return s[:-len(lvl)-1], lvl
     return s, ''
 
-def safe_read_ex(parent_root, cfg_root, rel_name):
+def safe_read_ex(parent_root, cfg_root, rel_name, limit=MAX_BYTES):
     if not cfg_root or not rel_name or '..' in rel_name or os.path.isabs(rel_name):
         return None, 'error'
     try:
@@ -354,19 +356,19 @@ def safe_read_ex(parent_root, cfg_root, rel_name):
         fd = os.open(cand_real, flags)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
                 return None, 'error'
             if st.st_size <= 0:
                 return None, 'missing'
             chunks = []
             total = 0
-            while total <= MAX_BYTES:
-                buf = os.read(fd, MAX_BYTES + 1 - total)
+            while total <= limit:
+                buf = os.read(fd, limit + 1 - total)
                 if not buf:
                     break
                 chunks.append(buf)
                 total += len(buf)
-            if total > MAX_BYTES:
+            if total > limit:
                 return None, 'error'
             return b''.join(chunks), 'ok'
         finally:
@@ -727,7 +729,7 @@ for parent, root, name, is_user, is_managed in (
                 c_model_efforts[cmk.lower()] = me
 
 c_org_default_blocks = False
-cj_raw, cj_st = safe_read_ex(HOME, HOME, '.claude.json')
+cj_raw, cj_st = safe_read_ex(HOME, HOME, '.claude.json', STATE_MAX_BYTES)
 if cj_st == 'error':
     c_read_failed = True
 elif cj_st == 'ok':
@@ -885,7 +887,7 @@ if DIR:
     if prof:
         apply_codex_file(HOME, cx_home, prof + '.config.toml')
 if not xm and not x_read_failed:
-    mc_raw, mc_st = safe_read_ex(HOME, cx_home, 'models_cache.json')
+    mc_raw, mc_st = safe_read_ex(HOME, cx_home, 'models_cache.json', STATE_MAX_BYTES)
     if mc_st == 'ok':
         mc = parse_json(mc_raw)
         if mc and isinstance(mc.get('models'), list):
@@ -990,7 +992,7 @@ if not om and not o_read_failed:
         oc_st_parent, oc_st_root = xdg_state, os.path.join(xdg_state, 'opencode')
     else:
         oc_st_parent, oc_st_root = HOME, os.path.join(HOME, '.local', 'state', 'opencode')
-    sm_raw, sm_st = safe_read_ex(oc_st_parent, oc_st_root, 'model.json')
+    sm_raw, sm_st = safe_read_ex(oc_st_parent, oc_st_root, 'model.json', STATE_MAX_BYTES)
     if sm_st == 'ok':
         sd = parse_json(sm_raw)
         if sd and isinstance(sd.get('recent'), list) and len(sd['recent']) > 0:
