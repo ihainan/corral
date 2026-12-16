@@ -20,7 +20,7 @@ func TestConvoPressRefusalsWorded(t *testing.T) {
 	// (convoPress reads the request and hands it to convoPressWithBody,
 	// which the token API's send shares: the refusals are in both.)
 	var body string
-	for _, fn := range []string{"func (s *Server) convoPress(", "func (s *Server) convoPressWithBody("} {
+	for _, fn := range []string{"func (s *Server) convoPress(", "func (s *Server) convoPressWithBody(", "func (s *Server) convoPressAttempt("} {
 		part := string(src)
 		i := strings.Index(part, fn)
 		if i < 0 {

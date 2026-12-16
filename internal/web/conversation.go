@@ -7584,7 +7584,37 @@ func (s *Server) convoPress(w http.ResponseWriter, r *http.Request, what string)
 	s.convoPressWithBody(w, r, what, sess, b, err)
 }
 
+var (
+	sendCheckFailedMaxRetries  = 2
+	sendCheckFailedRetryDelay  = 300 * time.Millisecond
+	sendCheckFailedRetryWindow = 2 * time.Second
+	sendCheckFailedNow         = time.Now
+	sendCheckFailedSleep       = gatedSleep
+)
+
 func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
+	if what != "send" || b.Queue || err != nil {
+		s.convoPressAttempt(w, r, what, sess, b, err, time.Time{})
+		return
+	}
+	started := sendCheckFailedNow()
+	deadline := started.Add(sendCheckFailedRetryWindow)
+	for attempt := 0; ; attempt++ {
+		retryUntil := time.Time{}
+		if attempt < sendCheckFailedMaxRetries {
+			retryUntil = deadline
+		}
+		if !s.convoPressAttempt(w, r, what, sess, b, err, retryUntil) {
+			return
+		}
+		if !sendCheckFailedSleep(r.Context(), sendCheckFailedRetryDelay) || sendCheckFailedNow().After(deadline) {
+			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+			return
+		}
+	}
+}
+
+func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error, retryUntil time.Time) (retry24 bool) {
 	keys := convoKeys[what]
 	var text string
 	var textCode string
@@ -7693,6 +7723,9 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	replyAgentVersion := ""
 	var replyLogExpected *ReplyRefusalLogExpected
 	defer func() {
+		if retry24 {
+			return
+		}
 		s.perfRecordPress(what, perfStart, outcome, reason, modelsFastKept, sess.HostID)
 		// (Another process found in the pane, by whichever check — this
 		// one's, or a mode's, model's or effort's own on the host: the
@@ -8412,6 +8445,12 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	var ended sync.WaitGroup
 	answerHeld = true
 	defer func() {
+		if retry24 {
+			ended.Wait()
+			release()
+			unlockAnswer()
+			return
+		}
 		go func() {
 			ended.Wait()
 			release()
@@ -9669,10 +9708,14 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitCheckFailed:
+		if !retryUntil.IsZero() && what == "send" && gate != "" && press == nil && !b.Queue && !codexQueued && !sendCheckFailedNow().Add(sendCheckFailedRetryDelay).After(retryUntil) {
+			retry24 = true
+			return
+		}
 		reason = "check_failed"
 		writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
 		return
-	case errors.As(err, &exitErr) && exitErr.Status == exitCheckFailedTyped:
+	case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailedTyped || (exitErr.Status == 8 && gatedErrorStage(err, refusalMeta) == "after_enter")):
 		outcome = "unknown"
 		reason = "typed_check_failed"
 		writeTypedCheckFailed(w, gatedErrorStage(err, refusalMeta), "text was typed into the pane, but the agent could not be verified before submitting; check the terminal")
@@ -9888,6 +9931,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 		}
 		writeError(w, http.StatusBadGateway, "unknown", "it is not known whether the key arrived")
 	}
+	return false
 }
 
 // GET /api/sessions/{id}/conversation/subagent?pane=&agent=<id>&gen=&rev=&older=

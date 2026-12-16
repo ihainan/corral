@@ -30,11 +30,6 @@ const (
 	exitCheckFailed        = 24
 	exitCheckFailedTyped   = 27
 
-	// Bounded read-only retry budget when a front/ownership check fails with an
-	// indeterminate (unknown) lookup error under load. Backoff sleeps total
-	// 820 ms across 4 retries, bounded strictly by frontRetryMaxElapsed and r.ctx.
-	frontRetryMaxElapsed = 1 * time.Second
-
 	// Timings preserved verbatim from convoGated (Claude Code, Codex, agy, and
 	// OpenCode are sensitive to paste/key/screen pacing).
 	gatedPastePause     = 300 * time.Millisecond
@@ -51,13 +46,6 @@ const (
 )
 
 var (
-	frontRetryBackoffs = []time.Duration{
-		60 * time.Millisecond,
-		120 * time.Millisecond,
-		240 * time.Millisecond,
-		400 * time.Millisecond,
-	}
-
 	claudeStatusRe     = regexp.MustCompile(`"status" *: *"([a-z]*)"`)
 	claudeWaitingForRe = regexp.MustCompile(`"waitingFor" *: *"([a-z ]*)"`)
 )
@@ -405,20 +393,18 @@ func isLowerHex(s string) bool {
 // variables so helper methods (front, waiting, owner, owned, gateEnter,
 // boxBefore, pasted, taken, readFinalScreen) mirror the script cleanly.
 type gatedRun struct {
-	ps            *PaneSender
-	tmux          *TmuxExecutor
-	baseCtx       context.Context
-	ctx           context.Context
-	retryDeadline time.Time
-	p             proto.PaneSendParams
-	pg            parsedGate
-	ls            parsedLenSpec
-	rd            int
-	actionCap     string
-	pidStr        string
-	startStr      string
-	cmd1          byte
-	partBytes     [][]byte
+	ps        *PaneSender
+	tmux      *TmuxExecutor
+	ctx       context.Context
+	p         proto.PaneSendParams
+	pg        parsedGate
+	ls        parsedLenSpec
+	rd        int
+	actionCap string
+	pidStr    string
+	startStr  string
+	cmd1      byte
+	partBytes [][]byte
 
 	clcfg string
 	kind  string
@@ -528,89 +514,39 @@ func (r *gatedRun) verifyTmuxOwnershipOnce() (string, frontCheck) {
 	return gotPID, frontCheck{outcome: frontSame}
 }
 
-// verifyTmuxOwnership runs verifyTmuxOwnershipOnce once where it stands (no
-// mid-send retry loop; pre-write retries restart the whole attempt from scratch
-// in PaneSender.Send).
+// verifyTmuxOwnership runs verifyTmuxOwnershipOnce once where it stands.
 func (r *gatedRun) verifyTmuxOwnership() (string, frontCheck) {
 	livePID, fc := r.verifyTmuxOwnershipOnce()
 	r.recordFrontCheck(fc)
 	return livePID, fc
 }
 
-func (ps *PaneSender) now() time.Time {
-	if ps != nil && ps.nowFn != nil {
-		return ps.nowFn()
-	}
-	return time.Now()
-}
-
-var errRetryBudgetExpired = errors.New("pane send retry budget expired")
-
 // beginTerminalWrite is the single boundary crossed immediately before handing
-// any byte or key to the terminal.
-//   - On a repeated attempt (retryDeadline set), it refuses to start a write if
-//     the 1 s retry budget has already elapsed (leaving wroteToTerminal false).
-//   - Otherwise it sets wroteToTerminal = true BEFORE the write executes, so no
-//     outer retry can ever start again even if the write returns an unknown
-//     error, and switches r.ctx back to r.baseCtx so post-write confirmations
-//     are not truncated by the pre-write retry deadline.
-func (r *gatedRun) beginTerminalWrite() error {
-	if !r.wroteToTerminal && !r.retryDeadline.IsZero() && (!r.now().Before(r.retryDeadline) || r.ctx.Err() != nil) {
-		return errRetryBudgetExpired
-	}
-	if r.baseCtx != nil && r.baseCtx.Err() != nil {
-		return r.baseCtx.Err()
-	}
+// any byte or key to the terminal. Setting wroteToTerminal here decides between
+// exit 24 (nothing written) and exit 27/23 (already wrote to the terminal).
+func (r *gatedRun) beginTerminalWrite() {
 	r.wroteToTerminal = true
 	r.typing = true
-	if r.baseCtx != nil {
-		r.ctx = r.baseCtx
-	}
-	return nil
 }
 
 func (r *gatedRun) tmuxSendKey(ctx context.Context, key string) error {
-	if err := r.beginTerminalWrite(); err != nil {
-		return err
-	}
-	if r.baseCtx != nil {
-		ctx = r.baseCtx
-	}
+	r.beginTerminalWrite()
 	return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, key)
 }
 
 func (r *gatedRun) tmuxPasteBuffer(ctx context.Context, bufName string) error {
-	if err := r.beginTerminalWrite(); err != nil {
-		return err
-	}
-	if r.baseCtx != nil {
-		ctx = r.baseCtx
-	}
+	r.beginTerminalWrite()
 	return r.tmux.PasteBuffer(ctx, r.actionCap, bufName, r.p.Pane)
 }
 
 func (r *gatedRun) herdrSendKeys(ctx context.Context, keys []string) error {
-	if err := r.beginTerminalWrite(); err != nil {
-		return err
-	}
-	if r.baseCtx != nil {
-		ctx = r.baseCtx
-	}
+	r.beginTerminalWrite()
 	return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, keys)
 }
 
 func (r *gatedRun) herdrSendText(ctx context.Context, text string) error {
-	if err := r.beginTerminalWrite(); err != nil {
-		return err
-	}
-	if r.baseCtx != nil {
-		ctx = r.baseCtx
-	}
+	r.beginTerminalWrite()
 	return r.ps.herdr.SendText(ctx, r.actionCap, r.p.Socket, r.p.Pane, text)
-}
-
-func (r *gatedRun) retryBudgetExpiredBeforeWrite() bool {
-	return !r.wroteToTerminal && !r.retryDeadline.IsZero() && (!r.now().Before(r.retryDeadline) || r.ctx.Err() != nil)
 }
 
 func tmuxServerPIDFromEnv(val string) string {
@@ -639,35 +575,8 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 		return proto.PaneSendResult{Exit: 4}
 	}
 
-	if !ls.isKeys {
-		if len(p.Text) != ls.wantLen {
-			return proto.PaneSendResult{Exit: 4}
-		}
-		if len(ls.parts) > 0 {
-			at := 0
-			for _, x := range ls.parts {
-				if at+x > len(p.Text) {
-					return proto.PaneSendResult{Exit: 4}
-				}
-				at += x
-			}
-		}
-	}
-
 	// Acquire per-pane host lock (shared flock in /run/user/<uid>, fallback
 	// in-process; 10s timeout -> exit 7).
-	//
-	// Lock policy across outer retries: we KEEP the pane lock across the
-	// bounded 1 s retry window rather than releasing and re-acquiring between
-	// attempts. Keeping the lock preserves strict per-pane serialization,
-	// avoids a second up-to-10s lock wait or starvation on re-acquire, and
-	// cannot delay other Corral operations by more than today + 1 s because:
-	//   - Attempt 0 uses ctx (today's limits); if it already spent >= 1 s no
-	//     retry starts at all.
-	//   - Attempts 1..N share one retryDeadline = started + 1 s as a hard
-	//     context deadline on every sleep and every read-only query, and
-	//     beginTerminalWrite refuses to start any write once retryDeadline
-	//     has elapsed.
 	release, locked := ps.acquirePaneLockWithSocket(ctx, p.Mode, p.Pane, p.TmuxSocket)
 	if !locked {
 		if ctx.Err() != nil {
@@ -686,99 +595,57 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 		}
 	}
 
-	started := ps.now()
-	retryDeadline := started.Add(frontRetryMaxElapsed)
+	r := &gatedRun{
+		ps:        ps,
+		tmux:      tmuxExec,
+		ctx:       ctx,
+		p:         p,
+		pg:        pg,
+		ls:        ls,
+		rd:        rd,
+		actionCap: ActionCapForGate(p.Gate),
+		pidStr:    strconv.FormatInt(p.PID, 10),
+		startStr:  strconv.FormatInt(p.Start, 10),
+	}
 
-	var lastRes proto.PaneSendResult
-	for attempt := 0; ; attempt++ {
-		attemptCtx := ctx
-		var cancel context.CancelFunc
-		var deadline time.Time
-		if attempt > 0 {
-			if ctx.Err() != nil {
-				return lastRes
-			}
-			now := ps.now()
-			if !now.Before(retryDeadline) {
-				return lastRes
-			}
-			deadline = retryDeadline
-			attemptCtx, cancel = context.WithTimeout(ctx, retryDeadline.Sub(now))
+	if !ls.isKeys {
+		if len(p.Text) != ls.wantLen {
+			return proto.PaneSendResult{Exit: 4}
 		}
-
-		r := &gatedRun{
-			ps:            ps,
-			tmux:          tmuxExec,
-			baseCtx:       ctx,
-			ctx:           attemptCtx,
-			retryDeadline: deadline,
-			p:             p,
-			pg:            pg,
-			ls:            ls,
-			rd:            rd,
-			actionCap:     ActionCapForGate(p.Gate),
-			pidStr:        strconv.FormatInt(p.PID, 10),
-			startStr:      strconv.FormatInt(p.Start, 10),
+		if len(p.Text) > 0 && p.Text[0] != '\n' {
+			r.cmd1 = p.Text[0]
 		}
-		if !ls.isKeys {
-			if len(p.Text) > 0 && p.Text[0] != '\n' {
-				r.cmd1 = p.Text[0]
-			}
-			if len(ls.parts) > 0 {
-				r.partBytes = make([][]byte, 0, len(ls.parts))
-				at := 0
-				for _, x := range ls.parts {
-					r.partBytes = append(r.partBytes, p.Text[at:at+x])
-					at += x
+		if len(ls.parts) > 0 {
+			r.partBytes = make([][]byte, 0, len(ls.parts))
+			at := 0
+			for _, x := range ls.parts {
+				if at+x > len(p.Text) {
+					return proto.PaneSendResult{Exit: 4}
 				}
+				r.partBytes = append(r.partBytes, p.Text[at:at+x])
+				at += x
 			}
-		}
-
-		res := r.execute()
-		if cancel != nil {
-			cancel()
-		}
-
-		// Never retry once any byte or key has been handed to the terminal,
-		// on any real change / gate refusal (Exit != exitCheckFailed), or once
-		// the caller cancelled ctx.
-		if r.wroteToTerminal || res.Exit != exitCheckFailed || ctx.Err() != nil {
-			return res
-		}
-		lastRes = res
-		if attempt >= len(frontRetryBackoffs) {
-			return lastRes
-		}
-		now := ps.now()
-		if !now.Before(retryDeadline) {
-			return lastRes
-		}
-		delay := frontRetryBackoffs[attempt]
-		if rem := retryDeadline.Sub(now); delay > rem {
-			delay = rem
-		}
-		if err := ps.sleepFn(ctx, delay); err != nil {
-			return lastRes
-		}
-		if !ps.now().Before(retryDeadline) || ctx.Err() != nil {
-			return lastRes
 		}
 	}
-}
 
-func (r *gatedRun) execute() proto.PaneSendResult {
 	// If herdr mode and socket hasn't been cached by an earlier agent.locate yet,
 	// run one host locate scan so legitimately running herdr sockets are known
 	// while still strictly rejecting any socket not observed in locate results.
-	if r.p.Mode == "herdr" && r.p.Socket != "" && r.ps.val != nil && !r.ps.val.HasHerdrSocket(r.p.Socket) {
-		_ = r.ps.locator.LocateWith(r.ctx, "", "", "", "", "")
+	if p.Mode == "herdr" && p.Socket != "" && ps.val != nil && !ps.val.HasHerdrSocket(p.Socket) {
+		_ = ps.locator.LocateWith(ctx, "", "", "", "", "")
+	}
+
+	if p.Mode == "tmux" {
+		if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+			return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
+		}
 	}
 
 	if fc := r.checkFront(); fc.outcome != frontSame {
 		return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
 	}
 
-	if r.pg.gate != "" {
+	if pg.gate != "" {
 		if code := r.checkInitialGate(); code != 0 {
 			if r.paneMoved {
 				return r.refusalResult(exitTmuxPaneMoved, "pre_submit", 0, 0, "pane_moved", nil)
@@ -798,7 +665,7 @@ func (r *gatedRun) execute() proto.PaneSendResult {
 		}
 	}
 
-	if r.p.Mode == "tmux" {
+	if p.Mode == "tmux" {
 		return r.runTmux()
 	}
 	return r.runHerdr()
@@ -1085,8 +952,7 @@ func (r *gatedRun) frontRefusalResult(fc frontCheck, stage string, keyIndex, key
 	return r.refusalResult(3, stage, keyIndex, 0, "agent_changed", sem)
 }
 
-// checkFront runs checkFrontOnce once where it stands (no mid-send retry loop;
-// pre-write retries restart the whole attempt from scratch in PaneSender.Send).
+// checkFront runs checkFrontOnce once where it stands.
 func (r *gatedRun) checkFront() frontCheck {
 	fc := r.checkFrontOnce()
 	r.recordFrontCheck(fc)
@@ -1997,11 +1863,6 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 }
 
 func (r *gatedRun) taken() int {
-	// The Enter is out: from here to a second Enter the box is only read, so a
-	// read that did not come back is simply read again at the next step. Only
-	// when none came back for a second, or the last one is still missing, does
-	// nobody know what became of it.
-	var unreadSince time.Time
 	if r.cc && r.b1 == "" {
 		for n := 0; n < gatedTakenWaitIter; n++ {
 			if !r.sleep(gatedPollStep) {
@@ -2012,17 +1873,8 @@ func (r *gatedRun) taken() int {
 				if r.paneMoved {
 					return exitTmuxPaneMoved
 				}
-				if r.checkFailed {
-					if unreadSince.IsZero() {
-						unreadSince = r.now()
-					} else if r.now().Sub(unreadSince) >= frontRetryMaxElapsed {
-						return exitCheckFailedTyped
-					}
-					continue
-				}
 				return 0
 			}
-			unreadSince = time.Time{}
 			if bx != r.b0 {
 				r.b1 = bx
 				break
@@ -2030,9 +1882,6 @@ func (r *gatedRun) taken() int {
 		}
 	}
 	if r.b1 == "" {
-		if !unreadSince.IsZero() {
-			return exitCheckFailedTyped
-		}
 		return 0
 	}
 	for k := 1; k <= 2; k++ {
@@ -2045,17 +1894,8 @@ func (r *gatedRun) taken() int {
 				if r.paneMoved {
 					return exitTmuxPaneMoved
 				}
-				if r.checkFailed {
-					if unreadSince.IsZero() {
-						unreadSince = r.now()
-					} else if r.now().Sub(unreadSince) >= frontRetryMaxElapsed {
-						return exitCheckFailedTyped
-					}
-					continue
-				}
 				return 0
 			}
-			unreadSince = time.Time{}
 			if bx != r.b1 {
 				if r.ls.haspic && claudeImageTagRe.MatchString(bx) {
 					r.b1 = bx
@@ -2063,9 +1903,6 @@ func (r *gatedRun) taken() int {
 				}
 				return 0
 			}
-		}
-		if !unreadSince.IsZero() {
-			return exitCheckFailedTyped
 		}
 		if k == 2 {
 			return 18
@@ -2092,6 +1929,15 @@ func (r *gatedRun) taken() int {
 		}
 	}
 	return 0
+}
+
+func (r *gatedRun) takenResult(code int) proto.PaneSendResult {
+	switch code {
+	case exitCheckFailedTyped, 5, 13, 14, 15, 16, 19:
+		return r.refusalResult(exitCheckFailedTyped, "after_enter", 0, 0, "typed_check_failed", nil)
+	default:
+		return proto.PaneSendResult{Exit: code}
+	}
 }
 
 func (r *gatedRun) nextBufName() string {
@@ -2177,7 +2023,7 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 		return 0
 	case errors.Is(err, errMenuPaneMoved):
 		return exitTmuxPaneMoved
-	case errors.Is(err, errMenuCheckFailed), errors.Is(err, errRetryBudgetExpired):
+	case errors.Is(err, errMenuCheckFailed):
 		return exitCheckFailed
 	case errors.Is(err, errMenuNotInFront):
 		return 3
@@ -2255,7 +2101,7 @@ func (r *gatedRun) sendReplyMenuDigit(keys []string, sendDigit func(context.Cont
 		return 0
 	case errors.Is(err, errMenuPaneMoved):
 		return exitTmuxPaneMoved
-	case errors.Is(err, errMenuCheckFailed), errors.Is(err, errRetryBudgetExpired):
+	case errors.Is(err, errMenuCheckFailed):
 		return exitCheckFailed
 	case errors.Is(err, errMenuNotInFront):
 		return 3
@@ -2315,7 +2161,7 @@ func (r *gatedRun) sendReplyClearOwn(moved bool, sendClear func(context.Context)
 		if errors.Is(err, errMenuPaneMoved) {
 			return exitTmuxPaneMoved
 		}
-		if errors.Is(err, errMenuCheckFailed) || errors.Is(err, errRetryBudgetExpired) {
+		if errors.Is(err, errMenuCheckFailed) {
 			return exitCheckFailed
 		}
 		return 6
@@ -2347,6 +2193,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		}
 		moved := false
 		keysSent := 0
+		enterSent := false
 		for idx, k := range r.p.Keys {
 			if k == "pause" {
 				if !r.sleep(gatedKeyPause) {
@@ -2370,6 +2217,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 					return r.keyStepRefusal(code, "before_enter", idx+1, keysSent)
 				}
 				keysSent++
+				enterSent = true
 				moved = true
 				continue
 			}
@@ -2412,16 +2260,20 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				continue
 			}
 			if err := r.tmuxSendKey(r.ctx, k); err != nil {
-				if errors.Is(err, errRetryBudgetExpired) {
-					return r.keyStepRefusal(exitCheckFailed, "before_key", idx+1, keysSent)
-				}
 				return r.keyStepRefusal(6, "before_key", idx+1, keysSent)
 			}
 			keysSent++
+			if strings.EqualFold(k, "enter") {
+				enterSent = true
+			}
 			moved = true
 		}
 		out, rc := r.readFinalScreen()
-		return proto.PaneSendResult{Exit: rc, Out: out, KeysSent: keysSent}
+		stage := ""
+		if rc == 8 && enterSent {
+			stage = "after_enter"
+		}
+		return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out, KeysSent: keysSent}
 	}
 
 	bufName := r.nextBufName()
@@ -2464,9 +2316,6 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				if r.wroteToTerminal {
 					return proto.PaneSendResult{Exit: 6}
 				}
-				if r.retryBudgetExpiredBeforeWrite() {
-					return r.refusalResult(exitCheckFailed, "pre_submit", 0, 0, "check_failed", nil)
-				}
 				return proto.PaneSendResult{Exit: 4}
 			}
 			bufLoaded = true
@@ -2474,9 +2323,6 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				return r.frontRefusalResult(fc, stage, 0, 0, nil)
 			}
 			if err := r.tmuxPasteBuffer(r.ctx, bufName); err != nil {
-				if errors.Is(err, errRetryBudgetExpired) {
-					return r.refusalResult(exitCheckFailed, "pre_submit", 0, 0, "check_failed", nil)
-				}
 				return proto.PaneSendResult{Exit: 6}
 			}
 			bufLoaded = false
@@ -2486,9 +2332,6 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		}
 	} else {
 		if err := r.tmux.LoadBuffer(r.ctx, r.actionCap, bufName, r.p.Text); err != nil {
-			if r.retryBudgetExpiredBeforeWrite() {
-				return r.refusalResult(exitCheckFailed, "pre_submit", 0, 0, "check_failed", nil)
-			}
 			return proto.PaneSendResult{Exit: 4}
 		}
 		bufLoaded = true
@@ -2520,9 +2363,6 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			}()
 		}
 		if err := r.tmuxPasteBuffer(r.ctx, bufName); err != nil {
-			if errors.Is(err, errRetryBudgetExpired) {
-				return r.refusalResult(exitCheckFailed, "pre_submit", 0, 0, "check_failed", nil)
-			}
 			return proto.PaneSendResult{Exit: 6}
 		}
 		bufLoaded = false
@@ -2564,13 +2404,14 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	}
 
 	if code := r.taken(); code != 0 {
-		if code == exitCheckFailedTyped {
-			return r.refusalResult(code, "after_enter", 0, 0, "typed_check_failed", nil)
-		}
-		return proto.PaneSendResult{Exit: code}
+		return r.takenResult(code)
 	}
 	out, rc := r.readFinalScreen()
-	return proto.PaneSendResult{Exit: rc, Out: out}
+	stage := ""
+	if rc == 8 {
+		stage = "after_enter"
+	}
+	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out}
 }
 
 func (r *gatedRun) runHerdr() proto.PaneSendResult {
@@ -2588,6 +2429,7 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		}
 		moved := false
 		keysSent := 0
+		enterSent := false
 		for idx, k := range r.p.Keys {
 			if k == "pause" {
 				if !r.sleep(gatedKeyPause) {
@@ -2602,6 +2444,7 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 					return r.keyStepRefusal(code, "before_enter", idx+1, keysSent)
 				}
 				keysSent++
+				enterSent = true
 				moved = true
 				continue
 			}
@@ -2633,16 +2476,10 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 			}
 			if k == "shift+tab" {
 				if err := r.herdrSendText(r.ctx, "\x1b[Z"); err != nil {
-					if errors.Is(err, errRetryBudgetExpired) {
-						return r.keyStepRefusal(exitCheckFailed, "before_key", idx+1, keysSent)
-					}
 					return r.keyStepRefusal(6, "before_key", idx+1, keysSent)
 				}
 			} else if k == "alt+enter" {
 				if err := r.herdrSendKeys(r.ctx, []string{"alt+enter"}); err != nil {
-					if errors.Is(err, errRetryBudgetExpired) {
-						return r.keyStepRefusal(exitCheckFailed, "before_key", idx+1, keysSent)
-					}
 					// Fallback to ESC+CR ONLY when herdr explicitly rejected the key name
 					// before execution (unsupported/invalid key); transport/timeout/unknown
 					// errors are uncertain and MUST NOT resend.
@@ -2658,17 +2495,21 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				}
 			} else {
 				if err := r.herdrSendKeys(r.ctx, []string{k}); err != nil {
-					if errors.Is(err, errRetryBudgetExpired) {
-						return r.keyStepRefusal(exitCheckFailed, "before_key", idx+1, keysSent)
-					}
 					return r.keyStepRefusal(6, "before_key", idx+1, keysSent)
 				}
 			}
 			keysSent++
+			if strings.EqualFold(k, "enter") {
+				enterSent = true
+			}
 			moved = true
 		}
 		out, rc := r.readFinalScreen()
-		return proto.PaneSendResult{Exit: rc, Out: out, KeysSent: keysSent}
+		stage := ""
+		if rc == 8 && enterSent {
+			stage = "after_enter"
+		}
+		return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out, KeysSent: keysSent}
 	}
 
 	if len(r.partBytes) > 0 {
@@ -2692,9 +2533,6 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		for _, part := range r.partBytes {
 			payload := "\x1b[200~" + string(part) + "\x1b[201~"
 			if err := r.herdrSendText(r.ctx, payload); err != nil {
-				if errors.Is(err, errRetryBudgetExpired) {
-					return r.refusalResult(exitCheckFailed, "pre_submit", 0, 0, "check_failed", nil)
-				}
 				return proto.PaneSendResult{Exit: 6}
 			}
 			if !r.sleep(gatedPastePause) {
@@ -2725,9 +2563,6 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		}
 		payload := "\x1b[200~" + string(r.p.Text) + "\x1b[201~"
 		if err := r.herdrSendText(r.ctx, payload); err != nil {
-			if errors.Is(err, errRetryBudgetExpired) {
-				return r.refusalResult(exitCheckFailed, "pre_submit", 0, 0, "check_failed", nil)
-			}
 			return proto.PaneSendResult{Exit: 6}
 		}
 		if !r.sleep(gatedPastePause) {
@@ -2768,13 +2603,14 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 	}
 
 	if code := r.taken(); code != 0 {
-		if code == exitCheckFailedTyped {
-			return r.refusalResult(code, "after_enter", 0, 0, "typed_check_failed", nil)
-		}
-		return proto.PaneSendResult{Exit: code}
+		return r.takenResult(code)
 	}
 	out, rc := r.readFinalScreen()
-	return proto.PaneSendResult{Exit: rc, Out: out}
+	stage := ""
+	if rc == 8 {
+		stage = "after_enter"
+	}
+	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out}
 }
 
 // isHerdrUnsupportedKeyErr reports whether err is an explicit herdr API

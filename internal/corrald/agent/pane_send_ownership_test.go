@@ -761,11 +761,11 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 	}
 }
 
-// TestPaneSenderQueryPaneTTYTransientFailureRetriesAndSucceeds verifies that a
-// single transient QueryPaneTTY failure under load is retried read-only and
-// succeeds with exit 0 while delivering the requested key exactly once (instead
-// of falsely failing with exit 3 / agent_changed).
-func TestPaneSenderQueryPaneTTYTransientFailureRetriesAndSucceeds(t *testing.T) {
+// TestPaneSenderQueryPaneTTYTransientFailureReturnsCheckFailed verifies that a
+// transient QueryPaneTTY failure under load returns exit 24 (check_failed,
+// lookup=tmux_tty) with zero keys sent instead of falsely reporting exit 3
+// (agent_changed), and a subsequent send succeeds with exit 0.
+func TestPaneSenderQueryPaneTTYTransientFailureReturnsCheckFailed(t *testing.T) {
 	home := t.TempDir()
 	defer daemon.SetTrustedTmuxCheckRootForTest(home)()
 	binDir := filepath.Join(home, ".local", "bin")
@@ -865,9 +865,17 @@ func main() {
 		LenSpec:   "keys",
 		Keys:      []string{"a"},
 	}
-	res := ps.Send(context.Background(), params)
-	if res.Exit != 0 {
-		t.Fatalf("transient QueryPaneTTY error produced exit=%d reason=%q, want exit=0", res.Exit, res.Reason)
+	first := ps.Send(context.Background(), params)
+	if first.Exit != exitCheckFailed || first.Reason != "check_failed" || first.CheckLookup != "tmux_tty" {
+		t.Fatalf("transient QueryPaneTTY error produced %+v, want exit=%d reason=check_failed lookup=tmux_tty", first, exitCheckFailed)
+	}
+	if b, _ := os.ReadFile(keyLog); len(strings.Fields(string(b))) != 0 {
+		t.Fatalf("transient QueryPaneTTY failure sent keys: %q", string(b))
+	}
+	params.OpID = proto.NewOpID(time.Now())
+	retry := ps.Send(context.Background(), params)
+	if retry.Exit != 0 {
+		t.Fatalf("subsequent send after transient QueryPaneTTY error failed: exit=%d res=%+v", retry.Exit, retry)
 	}
 	loggedBytes, err := os.ReadFile(keyLog)
 	if err != nil {

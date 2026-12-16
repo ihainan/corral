@@ -219,7 +219,7 @@ func (f *frontCheckFixture) pasteCount() int {
 	return len(strings.Fields(string(b)))
 }
 
-func TestPaneSenderCheckFailedOutcomesAndRetries(t *testing.T) {
+func TestPaneSenderCheckFailedOutcomes(t *testing.T) {
 	const sid = "33333333-4444-4555-8666-777777777777"
 	const otherSID = "99999999-4444-4555-8666-777777777777"
 
@@ -242,15 +242,12 @@ func TestPaneSenderCheckFailedOutcomesAndRetries(t *testing.T) {
 		}
 	})
 
-	t.Run("persistent_tmux_tty_failure_returns_check_failed_no_key", func(t *testing.T) {
+	t.Run("tmux_tty_failure_returns_check_failed_immediately_no_key", func(t *testing.T) {
 		f := newFrontCheckFixture(t, "claude", sid)
 		_ = os.WriteFile(filepath.Join(f.stateDir, "tty_fail_always"), []byte("1"), 0o600)
-		var sleeps []time.Duration
-		now := time.Unix(1700000000, 0)
-		f.ps.nowFn = func() time.Time { return now }
-		f.ps.sleepFn = func(_ context.Context, d time.Duration) error {
-			sleeps = append(sleeps, d)
-			now = now.Add(d)
+		sleeps := 0
+		f.ps.sleepFn = func(_ context.Context, _ time.Duration) error {
+			sleeps++
 			return nil
 		}
 		res := f.ps.Send(context.Background(), f.base)
@@ -258,10 +255,10 @@ func TestPaneSenderCheckFailedOutcomesAndRetries(t *testing.T) {
 			t.Fatalf("res = %+v, want exit=%d reason=check_failed lookup=tmux_tty", res, exitCheckFailed)
 		}
 		if len(f.sentKeys()) != 0 {
-			t.Fatalf("keys sent on persistent failure: %v", f.sentKeys())
+			t.Fatalf("keys sent on failure: %v", f.sentKeys())
 		}
-		if len(sleeps) != len(frontRetryBackoffs) {
-			t.Fatalf("sleeps = %v, want %d bounded retries", sleeps, len(frontRetryBackoffs))
+		if sleeps != 0 {
+			t.Fatalf("sleeps = %d, want 0 (no corrald retry)", sleeps)
 		}
 	})
 
@@ -277,25 +274,12 @@ func TestPaneSenderCheckFailedOutcomesAndRetries(t *testing.T) {
 		}
 	})
 
-	t.Run("tmux_identity_transient_recovers_persistent_check_failed_gone_pane_moved", func(t *testing.T) {
+	t.Run("tmux_identity_error_check_failed_gone_pane_moved", func(t *testing.T) {
 		f := newFrontCheckFixture(t, "claude", sid)
-		_ = os.WriteFile(filepath.Join(f.stateDir, "id_fail_n"), []byte("1"), 0o600)
-		res := f.ps.Send(context.Background(), f.base)
-		if res.Exit != 0 {
-			t.Fatalf("transient tmux_identity exit=%d res=%+v, want 0", res.Exit, res)
-		}
-		if keys := f.sentKeys(); len(keys) != 1 || keys[0] != "a" {
-			t.Fatalf("keys = %v, want [a]", keys)
-		}
-
-		// Persistent tmux_identity error -> check_failed, no key sent.
-		_ = os.Remove(f.keyLog)
 		_ = os.WriteFile(filepath.Join(f.stateDir, "id_fail_always"), []byte("1"), 0o600)
-		p2 := f.base
-		p2.OpID = proto.NewOpID(time.Now())
-		res2 := f.ps.Send(context.Background(), p2)
-		if res2.Exit != exitCheckFailed || res2.Reason != "check_failed" || res2.CheckLookup != "tmux_identity" {
-			t.Fatalf("persistent tmux_identity res = %+v, want check_failed/tmux_identity", res2)
+		res := f.ps.Send(context.Background(), f.base)
+		if res.Exit != exitCheckFailed || res.Reason != "check_failed" || res.CheckLookup != "tmux_identity" {
+			t.Fatalf("tmux_identity error res = %+v, want check_failed/tmux_identity", res)
 		}
 		if len(f.sentKeys()) != 0 {
 			t.Fatalf("keys sent: %v", f.sentKeys())
@@ -313,67 +297,23 @@ func TestPaneSenderCheckFailedOutcomesAndRetries(t *testing.T) {
 			t.Fatalf("gone pane res = %+v, want exit=%d pane_moved", res3, exitTmuxPaneMoved)
 		}
 		if sleeps != 0 {
-			t.Fatalf("changed/gone pane was retried (%d sleeps), want 0", sleeps)
-		}
-	})
-
-	t.Run("real_change_during_retries_returns_agent_changed_no_key", func(t *testing.T) {
-		f := newFrontCheckFixture(t, "claude", sid)
-		_ = os.WriteFile(filepath.Join(f.stateDir, "tty_fail_n"), []byte("1"), 0o600)
-		sleeps := 0
-		f.ps.sleepFn = func(_ context.Context, _ time.Duration) error {
-			sleeps++
-			// Real session change happens between attempt 1 and attempt 2.
-			_ = os.WriteFile(f.sessFile, []byte(fmt.Sprintf(`{"sessionId":%q,"procStart":%d,"status":"idle"}`, otherSID, f.start)), 0o644)
-			return nil
-		}
-		res := f.ps.Send(context.Background(), f.base)
-		if res.Exit != 3 || res.Reason != "agent_changed" {
-			t.Fatalf("change during retry res = %+v, want exit=3 agent_changed", res)
-		}
-		if sleeps != 1 {
-			t.Fatalf("expected retry loop to stop immediately on real change (sleeps=%d, want 1)", sleeps)
-		}
-		if len(f.sentKeys()) != 0 {
-			t.Fatalf("keys sent after real change during retries: %v", f.sentKeys())
-		}
-	})
-
-	t.Run("pane_moved_during_retries_returns_pane_moved_no_key", func(t *testing.T) {
-		f := newFrontCheckFixture(t, "claude", sid)
-		_ = os.WriteFile(filepath.Join(f.stateDir, "tty_fail_n"), []byte("1"), 0o600)
-		sleeps := 0
-		f.ps.sleepFn = func(_ context.Context, _ time.Duration) error {
-			sleeps++
-			_ = os.WriteFile(filepath.Join(f.stateDir, "id_moved"), []byte("1"), 0o600)
-			return nil
-		}
-		res := f.ps.Send(context.Background(), f.base)
-		if res.Exit != exitTmuxPaneMoved || res.Reason != "pane_moved" {
-			t.Fatalf("pane_moved during retry res = %+v, want exit=%d pane_moved", res, exitTmuxPaneMoved)
-		}
-		if sleeps != 1 || len(f.sentKeys()) != 0 {
-			t.Fatalf("sleeps=%d keys=%v, want sleeps=1 keys=[]", sleeps, f.sentKeys())
+			t.Fatalf("changed/gone pane slept %d times, want 0", sleeps)
 		}
 	})
 
 	t.Run("claude_session_empty_or_half_written_is_unknown_complete_other_is_changed", func(t *testing.T) {
-		// 1. Half-written JSON recovers on retry.
+		// 1. Half-written JSON -> check_failed / claude_session, 0 keys.
 		f := newFrontCheckFixture(t, "claude", sid)
 		_ = os.WriteFile(f.sessFile, []byte(`{"sessionId":"3333`), 0o644)
-		f.ps.sleepFn = func(context.Context, time.Duration) error {
-			_ = os.WriteFile(f.sessFile, []byte(fmt.Sprintf(`{"sessionId":%q,"procStart":%d,"status":"idle"}`, sid, f.start)), 0o644)
-			return nil
-		}
 		res := f.ps.Send(context.Background(), f.base)
-		if res.Exit != 0 {
-			t.Fatalf("transient half-written session json exit=%d res=%+v, want 0", res.Exit, res)
+		if res.Exit != exitCheckFailed || res.Reason != "check_failed" || res.CheckLookup != "claude_session" {
+			t.Fatalf("half-written session json res = %+v, want check_failed/claude_session", res)
 		}
-		if keys := f.sentKeys(); len(keys) != 1 {
-			t.Fatalf("keys = %v, want 1", keys)
+		if keys := f.sentKeys(); len(keys) != 0 {
+			t.Fatalf("keys = %v, want 0", keys)
 		}
 
-		// 2. Persistent empty session JSON -> check_failed / claude_session.
+		// 2. Empty session JSON -> check_failed / claude_session.
 		f2 := newFrontCheckFixture(t, "claude", sid)
 		_ = os.WriteFile(f2.sessFile, []byte(""), 0o644)
 		res2 := f2.ps.Send(context.Background(), f2.base)
@@ -381,7 +321,7 @@ func TestPaneSenderCheckFailedOutcomesAndRetries(t *testing.T) {
 			t.Fatalf("empty session json res = %+v, want check_failed/claude_session", res2)
 		}
 
-		// 3. Complete JSON with another sessionId -> agent_changed with 0 retries.
+		// 3. Complete JSON with another sessionId -> agent_changed with 0 sleeps.
 		f3 := newFrontCheckFixture(t, "claude", sid)
 		_ = os.WriteFile(f3.sessFile, []byte(fmt.Sprintf(`{"sessionId":%q,"status":"idle"}`, otherSID)), 0o644)
 		sleeps := 0
@@ -472,25 +412,6 @@ func TestPaneSenderCheckFailedOutcomesAndRetries(t *testing.T) {
 			if resFD0.Exit != exitCheckFailed || resFD0.Reason != "check_failed" || resFD0.CheckLookup != "proc_fd0" {
 				t.Fatalf("unreadable fd/0 res = %+v, want check_failed/proc_fd0", resFD0)
 			}
-		}
-	})
-
-	t.Run("retries_bounded_by_context_cancellation", func(t *testing.T) {
-		f := newFrontCheckFixture(t, "claude", sid)
-		_ = os.WriteFile(filepath.Join(f.stateDir, "tty_fail_always"), []byte("1"), 0o600)
-		ctx, cancel := context.WithCancel(context.Background())
-		attempts := 0
-		f.ps.sleepFn = func(sctx context.Context, _ time.Duration) error {
-			attempts++
-			cancel()
-			return sctx.Err()
-		}
-		res := f.ps.Send(ctx, f.base)
-		if res.Exit != exitCheckFailed || res.Reason != "check_failed" {
-			t.Fatalf("canceled during retry res = %+v, want check_failed", res)
-		}
-		if attempts != 1 {
-			t.Fatalf("expected retry loop to stop on cancel (attempts=%d, want 1)", attempts)
 		}
 	})
 

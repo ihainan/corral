@@ -2262,11 +2262,11 @@ func TestPaneSenderSlashPaletteWait(t *testing.T) {
 			wantPaletteSleeps: 3,
 		},
 		{
-			name:              "taken_retry_palette_reopened_no_second_escape_16",
+			name:              "taken_retry_palette_reopened_no_second_escape_27",
 			screenAfterPolls:  1,
 			nextScreen:        mainPastedScreen,
 			retryScreen:       paletteScreen,
-			wantExit:          16,
+			wantExit:          exitCheckFailedTyped,
 			wantEscapes:       1,
 			wantEnters:        1,
 			wantPaletteSleeps: 1,

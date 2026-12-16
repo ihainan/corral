@@ -373,7 +373,7 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 		switch {
 		case errors.Is(err, errMenuPaneMoved):
 			exitCode, reason = exitTmuxPaneMoved, "pane_moved"
-		case errors.Is(err, errMenuCheckFailed), errors.Is(err, errRetryBudgetExpired):
+		case errors.Is(err, errMenuCheckFailed):
 			exitCode, reason = exitCheckFailed, "check_failed"
 		case errors.Is(err, errMenuNotInFront):
 			exitCode, reason = 3, "agent_changed"
@@ -580,8 +580,18 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 	}
 
 	out, rc := r.readFinalScreen()
+	stage := ""
+	if rc == 8 && keysSent > 0 {
+		for _, k := range r.p.Keys {
+			if strings.EqualFold(k, "enter") {
+				stage = "after_enter"
+				break
+			}
+		}
+	}
 	return proto.PaneSendResult{
 		Exit:          rc,
+		Stage:         stage,
 		Out:           out,
 		KeysSent:      keysSent,
 		ParserVersion: convo.PromptSemanticVersion,

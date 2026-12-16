@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"golang.org/x/crypto/ssh"
+
+	"github.com/ihainan/corral/internal/auth"
+	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 )
 
 func decodeErrResp(t *testing.T, rec *httptest.ResponseRecorder) (code, msg string, extra map[string]any) {
@@ -346,6 +356,415 @@ func TestRound2Repro_Item5_And_Item8(t *testing.T) {
 		_, msgPost, bodyPost := decodeErrResp(t, recPost)
 		if ex, _ := bodyPost["extra"].(map[string]any); ex["stage"] != "after_enter" || !strings.Contains(msgPost, "may have been submitted") {
 			t.Fatalf("post-submit typed_check_failed = (%q, %v)", msgPost, bodyPost)
+		}
+	})
+}
+
+func TestRound3GatewaySendRetryOnExit24(t *testing.T) {
+	const (
+		claudeSID = "33333333-4444-4555-8666-777777777777"
+		ocSIDA    = "ses_11111111111111111111111111"
+		ocSIDB    = "ses_22222222222222222222222222"
+	)
+
+	claudeEmptyScreen := "────────────────────\n❯ \n────────────────────\n"
+	claudeDraftScreen := "────────────────────\n❯ user typed draft\n────────────────────\n"
+	ocEmptyScreen := "     Build · Mock One · 8.5s · 9.9 tok/s\n\n\n  ┃\n  ┃\n  ┃\n  ┃  Build · Mock One Mock\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  ~/proj                                1.0K (1%)  ctrl+p commands\n\n"
+	ocApprovalScreen := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ echo needs-ok\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+
+	makeEnv := func(t *testing.T, locateFn func() string, sshFn func(cmd string) (string, uint32), sendFn func(p proto.PaneSendParams) proto.PaneSendResult) (*fakeGatedEnv, string) {
+		t.Helper()
+		env := newFakeGatedEnvWithFeatures(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+			switch req.Method {
+			case proto.MethodAgentLocate:
+				resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte(locateFn())})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			case proto.MethodPaneSend:
+				var p proto.PaneSendParams
+				_ = json.Unmarshal(req.Params, &p)
+				resBytes, _ := json.Marshal(sendFn(p))
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			}
+		})
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			out, status := sshFn(cmd)
+			return sshExecReply(out, status)
+		})
+		env.sess.Persistence = "tmux"
+		env.sess.TmuxSession = "s1"
+		env.sess.SetTmuxIdentity("$0", "99", "")
+		env.srv.cfg = &config.Config{}
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
+		env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
+		_, loginHash, err := auth.NewToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.srv.store.CreateLoginSession(context.Background(), loginHash, env.userID, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		return env, loginHash
+	}
+
+	callPress := func(env *fakeGatedEnv, loginHash, action string, bodyMap map[string]any) *httptest.ResponseRecorder {
+		rawBody, _ := json.Marshal(bodyMap)
+		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+env.sess.ID+"/conversation/"+action, bytes.NewReader(rawBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.SetPathValue("id", env.sess.ID)
+		ctx := context.WithValue(req.Context(), userKey, &store.User{ID: env.userID, Username: "alice"})
+		ctx = context.WithValue(ctx, loginKey, loginHash)
+		req = req.WithContext(ctx)
+		rec := httptest.NewRecorder()
+		env.srv.convoPress(rec, req, action)
+		return rec
+	}
+
+	claudeLocate := func() string {
+		return "tmux=%0 99 /dev/pts/1\x00panetty=/dev/pts/1\x00" +
+			"pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + claudeSID + "\nlog=/tmp/c.jsonl\nagent=claude\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
+	}
+
+	ocLocate := func() string {
+		return "tmux=%0 99 /dev/pts/1\x00panetty=/dev/pts/1\x00" +
+			"pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + convoNoSession + "\ncwd=/home/alice/proj\nlog=/home/alice/.local/share/opencode/opencode.db\nagent=opencode\nvia=service\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
+	}
+
+	// Use fast deterministic clock/sleep hooks for all subtests.
+	withFakeClock := func(t *testing.T) (*sync.Mutex, *time.Time, *[]time.Duration) {
+		t.Helper()
+		origNow := sendCheckFailedNow
+		origSleep := sendCheckFailedSleep
+		t.Cleanup(func() {
+			sendCheckFailedNow = origNow
+			sendCheckFailedSleep = origSleep
+		})
+		var mu sync.Mutex
+		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		var sleeps []time.Duration
+		sendCheckFailedNow = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		sendCheckFailedSleep = func(ctx context.Context, d time.Duration) bool {
+			mu.Lock()
+			sleeps = append(sleeps, d)
+			now = now.Add(d)
+			mu.Unlock()
+			return ctx.Err() == nil
+		}
+		return &mu, &now, &sleeps
+	}
+
+	t.Run("24_then_success_sends_once", func(t *testing.T) {
+		_, _, sleeps := withFakeClock(t)
+		var sends atomic.Int32
+		env, lh := makeEnv(t, claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return claudeEmptyScreen, 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				n := sends.Add(1)
+				if n == 1 {
+					return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed", CheckLookup: "tmux_tty"}
+				}
+				return proto.PaneSendResult{Exit: 0, ParserVersion: convo.PromptSemanticVersion}
+			},
+		)
+		rec := callPress(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello",
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s, want 200 OK", rec.Code, rec.Body.String())
+		}
+		if sends.Load() != 2 {
+			t.Fatalf("PaneSend calls=%d, want 2 (1 exit-24 + 1 success)", sends.Load())
+		}
+		if len(*sleeps) != 1 || (*sleeps)[0] != 300*time.Millisecond {
+			t.Fatalf("sleeps=%v, want [300ms]", *sleeps)
+		}
+	})
+
+	t.Run("24_meanwhile_opencode_switches_conversation_nothing_sent", func(t *testing.T) {
+		withFakeClock(t)
+		var sends atomic.Int32
+		var ocCurSID atomic.Value
+		ocCurSID.Store(ocSIDA)
+
+		env, lh := makeEnv(t, ocLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return ocEmptyScreen, 0
+				}
+				return `{"k":"sid","id":"` + ocCurSID.Load().(string) + `","now":1700000000000}`, 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				n := sends.Add(1)
+				if n == 1 {
+					// OpenCode switches to session B before the gateway retries.
+					ocCurSID.Store(ocSIDB)
+					return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed"}
+				}
+				return proto.PaneSendResult{Exit: 0}
+			},
+		)
+		rec := callPress(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": ocSIDA, "text": "hello",
+		})
+		code, _, _ := decodeErrResp(t, rec)
+		if rec.Code != http.StatusConflict || code != "agent_changed" {
+			t.Fatalf("status=%d code=%q body=%s, want 409 agent_changed", rec.Code, code, rec.Body.String())
+		}
+		if sends.Load() != 1 {
+			t.Fatalf("PaneSend calls=%d, want 1 (must NOT send into switched OpenCode session B)", sends.Load())
+		}
+	})
+
+	t.Run("24_meanwhile_another_draft_in_box_nothing_sent", func(t *testing.T) {
+		withFakeClock(t)
+		var sends atomic.Int32
+		var scr atomic.Value
+		scr.Store(claudeEmptyScreen)
+
+		env, lh := makeEnv(t, claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return scr.Load().(string), 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				n := sends.Add(1)
+				if n == 1 {
+					scr.Store(claudeDraftScreen)
+					return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed"}
+				}
+				return proto.PaneSendResult{Exit: 0}
+			},
+		)
+		rec := callPress(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello",
+		})
+		code, _, _ := decodeErrResp(t, rec)
+		if rec.Code != http.StatusConflict || code != "box_draft" {
+			t.Fatalf("status=%d code=%q body=%s, want 409 box_draft", rec.Code, code, rec.Body.String())
+		}
+		if sends.Load() != 1 {
+			t.Fatalf("PaneSend calls=%d, want 1 (must NOT send onto new draft)", sends.Load())
+		}
+	})
+
+	t.Run("24_meanwhile_approval_appears_nothing_sent", func(t *testing.T) {
+		withFakeClock(t)
+		var sends atomic.Int32
+		var scr atomic.Value
+		scr.Store(ocEmptyScreen)
+
+		env, lh := makeEnv(t, ocLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return scr.Load().(string), 0
+				}
+				return `{"k":"sid","id":"` + ocSIDA + `","now":1700000000000}`, 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				n := sends.Add(1)
+				if n == 1 {
+					scr.Store(ocApprovalScreen)
+					return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed"}
+				}
+				return proto.PaneSendResult{Exit: 0}
+			},
+		)
+		rec := callPress(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": ocSIDA, "text": "hello",
+		})
+		code, _, _ := decodeErrResp(t, rec)
+		if rec.Code != http.StatusConflict || code != "agent_waiting" {
+			t.Fatalf("status=%d code=%q body=%s, want 409 agent_waiting", rec.Code, code, rec.Body.String())
+		}
+		if sends.Load() != 1 {
+			t.Fatalf("PaneSend calls=%d, want 1 (must NOT send into approval)", sends.Load())
+		}
+	})
+
+	t.Run("24_three_times_returns_plain_check_failed", func(t *testing.T) {
+		_, _, sleeps := withFakeClock(t)
+		var sends atomic.Int32
+		env, lh := makeEnv(t, claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return claudeEmptyScreen, 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				sends.Add(1)
+				return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed"}
+			},
+		)
+		rec := callPress(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello",
+		})
+		code, msg, _ := decodeErrResp(t, rec)
+		if rec.Code != http.StatusConflict || code != "check_failed" || !strings.Contains(msg, "nothing was sent") {
+			t.Fatalf("status=%d code=%q msg=%q, want 409 check_failed nothing was sent", rec.Code, code, msg)
+		}
+		if sends.Load() != 3 {
+			t.Fatalf("PaneSend calls=%d, want 3 (initial + 2 repeats)", sends.Load())
+		}
+		if len(*sleeps) != 2 {
+			t.Fatalf("sleeps=%v, want 2 sleeps of 300ms", *sleeps)
+		}
+	})
+
+	t.Run("no_repeat_after_2s_window", func(t *testing.T) {
+		mu, now, sleeps := withFakeClock(t)
+		var sends atomic.Int32
+		env, lh := makeEnv(t, claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return claudeEmptyScreen, 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				sends.Add(1)
+				mu.Lock()
+				*now = now.Add(1800 * time.Millisecond)
+				mu.Unlock()
+				return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed"}
+			},
+		)
+		rec := callPress(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello",
+		})
+		code, _, _ := decodeErrResp(t, rec)
+		if rec.Code != http.StatusConflict || code != "check_failed" {
+			t.Fatalf("status=%d code=%q, want 409 check_failed", rec.Code, code)
+		}
+		if sends.Load() != 1 || len(*sleeps) != 0 {
+			t.Fatalf("sends=%d sleeps=%v, want 1 send and 0 sleeps when 1.8s+300ms > 2s", sends.Load(), *sleeps)
+		}
+	})
+
+	t.Run("27_is_never_repeated", func(t *testing.T) {
+		_, _, sleeps := withFakeClock(t)
+		var sends atomic.Int32
+		env, lh := makeEnv(t, claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return claudeEmptyScreen, 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				sends.Add(1)
+				return proto.PaneSendResult{Exit: exitCheckFailedTyped, Stage: "after_type", Reason: "typed_check_failed"}
+			},
+		)
+		rec := callPress(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello",
+		})
+		code, _, _ := decodeErrResp(t, rec)
+		if rec.Code != http.StatusConflict || code != "typed_check_failed" {
+			t.Fatalf("status=%d code=%q, want 409 typed_check_failed", rec.Code, code)
+		}
+		if sends.Load() != 1 || len(*sleeps) != 0 {
+			t.Fatalf("exit 27 must never retry: sends=%d sleeps=%v", sends.Load(), *sleeps)
+		}
+	})
+
+	t.Run("keys_and_queue_and_sent_enter_never_repeated", func(t *testing.T) {
+		_, _, sleeps := withFakeClock(t)
+		var sends atomic.Int32
+		var scr atomic.Value
+		scr.Store(claudeDraftScreen)
+		env, lh := makeEnv(t, claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return scr.Load().(string), 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				sends.Add(1)
+				return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed"}
+			},
+		)
+		// 1. interrupt (keys)
+		rec1 := callPress(env, lh, "interrupt", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID,
+		})
+		if code, _, _ := decodeErrResp(t, rec1); rec1.Code != http.StatusConflict || code != "check_failed" {
+			t.Fatalf("interrupt: status=%d code=%q", rec1.Code, code)
+		}
+		// 2. sent_enter (press Enter again)
+		rec2 := callPress(env, lh, "sent_enter", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "user typed draft",
+		})
+		if code, _, _ := decodeErrResp(t, rec2); rec2.Code != http.StatusConflict || code != "check_failed" {
+			t.Fatalf("sent_enter: status=%d code=%q body=%s", rec2.Code, code, rec2.Body.String())
+		}
+		// 3. queue send (reaches PaneSend on empty screen, still must never retry)
+		scr.Store(claudeEmptyScreen)
+		rec3 := callPress(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello", "queue": true,
+		})
+		if code, _, _ := decodeErrResp(t, rec3); rec3.Code != http.StatusConflict || code != "check_failed" {
+			t.Fatalf("queue send: status=%d code=%q body=%s", rec3.Code, code, rec3.Body.String())
+		}
+		if sends.Load() != 3 || len(*sleeps) != 0 {
+			t.Fatalf("non-plain sends must never retry: sends=%d sleeps=%v, want 3 sends 0 sleeps", sends.Load(), *sleeps)
+		}
+	})
+
+	t.Run("exit8_after_enter_reports_may_have_been_submitted", func(t *testing.T) {
+		withFakeClock(t)
+		env, lh := makeEnv(t, claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return claudeDraftScreen, 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				return proto.PaneSendResult{Exit: 8, Stage: "after_enter", KeysSent: 1}
+			},
+		)
+		// sent_enter receiving exit 8 + Stage=after_enter + KeysSent=1 -> 409 typed_check_failed stage=after_enter.
+		rec := callPress(env, lh, "sent_enter", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "user typed draft",
+		})
+		code, msg, body := decodeErrResp(t, rec)
+		ex, _ := body["extra"].(map[string]any)
+		if rec.Code != http.StatusConflict || code != "typed_check_failed" || ex["stage"] != "after_enter" || !strings.Contains(msg, "may have been submitted") {
+			t.Fatalf("sent_enter exit 8 after_enter = (%d, %q, %q, %v)", rec.Code, code, msg, body)
+		}
+
+		// Plain text send receiving exit 8 + Stage=after_enter (KeysSent=0) -> 409 typed_check_failed stage=after_enter.
+		env2, lh2 := makeEnv(t, claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return claudeEmptyScreen, 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				return proto.PaneSendResult{Exit: 8, Stage: "after_enter"}
+			},
+		)
+		rec2 := callPress(env2, lh2, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello",
+		})
+		code2, msg2, body2 := decodeErrResp(t, rec2)
+		ex2, _ := body2["extra"].(map[string]any)
+		if rec2.Code != http.StatusConflict || code2 != "typed_check_failed" || ex2["stage"] != "after_enter" || !strings.Contains(msg2, "may have been submitted") {
+			t.Fatalf("plain send exit 8 after_enter = (%d, %q, %q, %v)", rec2.Code, code2, msg2, body2)
 		}
 	})
 }

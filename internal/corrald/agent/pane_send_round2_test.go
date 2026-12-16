@@ -481,144 +481,6 @@ func claudeApprovalScreen(cmd string) string {
 	}, "\n") + "\n"
 }
 
-// Review item 1: last QueryPaneIdentity before paste fails once; during retry
-// Claude switches to another conversation while tmux IDs stay identical.
-func TestRound2Repro_Item1_SessionSwitchesBeforePaste(t *testing.T) {
-	h := newFakeTerminalHarness(t, "sid-original")
-
-	lastIDBeforePaste := 0
-	h.setOnAfterPaste(func(txt string) {
-		qs := h.querySnapshot()
-		for i := len(qs) - 1; i >= 0; i-- {
-			if qs[i] == "pane_identity" {
-				lastIDBeforePaste = i + 1
-				break
-			}
-		}
-		h.setScreen(claudeBoxScreen(txt))
-	})
-	h.setOnAfterKey(func(k string) {
-		if k == "Enter" {
-			h.setScreen(claudeBoxScreen(""))
-		}
-	})
-	res0 := h.ps.Send(context.Background(), h.baseTextParams("hello", "free"))
-	if res0.Exit != 0 || lastIDBeforePaste == 0 {
-		t.Fatalf("baseline send failed: res=%+v lastID=%d", res0, lastIDBeforePaste)
-	}
-
-	h.reset("sid-original", "idle", "", claudeBoxScreen(""))
-	var failedOnce atomic.Bool
-	h.setOnQuery(func(qNum int, kind string, _ context.Context) *fakeTmuxResp {
-		if qNum == lastIDBeforePaste && kind == "pane_identity" && failedOnce.CompareAndSwap(false, true) {
-			h.setSessionStatus("sid-other", "idle", "")
-			return &fakeTmuxResp{Exit: 1, Stderr: "transient error"}
-		}
-		return nil
-	})
-	res := h.ps.Send(context.Background(), h.baseTextParams("secret-for-original", "free"))
-	pasted, keys := h.writes()
-	if len(pasted) != 0 || len(keys) != 0 {
-		t.Fatalf("Item 1: wrote into switched session! exit=%d pasted=%v keys=%v", res.Exit, pasted, keys)
-	}
-	if res.Exit != 3 {
-		t.Fatalf("Item 1: want exit 3 (agent_changed), got %+v", res)
-	}
-}
-
-// Review item 2: approval replaced while last QueryPaneIdentity before Enter/digit fails.
-func TestRound2Repro_Item2_ApprovalReplacedBeforeConfirmKey(t *testing.T) {
-	h := newFakeTerminalHarness(t, "sid-appr")
-	for _, key := range []string{"Enter", "1"} {
-		t.Run("key="+key, func(t *testing.T) {
-			scr1 := claudeApprovalScreen("ls -la")
-			scr2 := claudeApprovalScreen("rm -rf /important")
-			digest1 := steadyDigest([]byte(scr1))
-			wantTarget := hex.EncodeToString([]byte("1. Yes"))
-			gate := "reply:" + digest1 + ":" + wantTarget
-
-			h.reset("sid-appr", "waiting", "permission prompt", scr1)
-			var lastID atomic.Int32
-			h.setOnAfterKey(func(string) {
-				qs := h.querySnapshot()
-				for i := len(qs) - 1; i >= 0; i-- {
-					if qs[i] == "pane_identity" {
-						lastID.Store(int32(i + 1))
-						break
-					}
-				}
-			})
-			r0 := h.ps.Send(context.Background(), h.baseKeysParams([]string{key}, gate))
-			if r0.Exit != 0 || lastID.Load() == 0 {
-				t.Fatalf("baseline approval failed: res=%+v lastID=%d", r0, lastID.Load())
-			}
-
-			h.reset("sid-appr", "waiting", "permission prompt", scr1)
-			var failedOnce atomic.Bool
-			targetQ := int(lastID.Load())
-			h.setOnQuery(func(qNum int, kind string, _ context.Context) *fakeTmuxResp {
-				if qNum == targetQ && kind == "pane_identity" && failedOnce.CompareAndSwap(false, true) {
-					h.setScreen(scr2)
-					return &fakeTmuxResp{Exit: 1, Stderr: "transient error"}
-				}
-				return nil
-			})
-			res := h.ps.Send(context.Background(), h.baseKeysParams([]string{key}, gate))
-			_, keys := h.writes()
-			if len(keys) != 0 {
-				t.Fatalf("Item 2 (%s): sent key into replaced approval! exit=%d keys=%v", key, res.Exit, keys)
-			}
-			if res.Exit == 0 {
-				t.Fatalf("Item 2 (%s): must refuse replaced approval, got exit 0", key)
-			}
-		})
-	}
-}
-
-// Review item 3: confirmed draft A rewritten to B while QueryPaneTTY after checkInitialGate fails.
-func TestRound2Repro_Item3_DraftRewrittenBeforeSubmit(t *testing.T) {
-	scrA := claudeBoxScreen("draft A")
-	scrB := claudeBoxScreen("draft B dangerous")
-	boxDigA := claudeBoxDigest(strings.TrimRight(scrA, "\n"))
-	gate := "box:" + boxDigA
-
-	h := newFakeTerminalHarness(t, "sid-draft")
-	h.reset("sid-draft", "idle", "", scrA)
-	var lastTTY atomic.Int32
-	h.setOnAfterKey(func(string) {
-		qs := h.querySnapshot()
-		for i := len(qs) - 1; i >= 0; i-- {
-			if qs[i] == "pane_tty" {
-				lastTTY.Store(int32(i + 1))
-				break
-			}
-		}
-	})
-	r0 := h.ps.Send(context.Background(), h.baseKeysParams([]string{"Enter"}, gate))
-	if r0.Exit != 0 || lastTTY.Load() == 0 {
-		t.Fatalf("baseline box submit failed: res=%+v lastTTY=%d", r0, lastTTY.Load())
-	}
-
-	h.reset("sid-draft", "idle", "", scrA)
-	var failedOnce atomic.Bool
-	targetQ := int(lastTTY.Load())
-	h.setOnQuery(func(qNum int, kind string, _ context.Context) *fakeTmuxResp {
-		if qNum == targetQ && kind == "pane_tty" && failedOnce.CompareAndSwap(false, true) {
-			h.setScreen(scrB)
-			return &fakeTmuxResp{Exit: 1, Stderr: "transient error"}
-		}
-		return nil
-	})
-	res := h.ps.Send(context.Background(), h.baseKeysParams([]string{"Enter"}, gate))
-	_, keys := h.writes()
-	if len(keys) != 0 {
-		t.Fatalf("Item 3: sent Enter on rewritten draft B! exit=%d keys=%v", res.Exit, keys)
-	}
-	if res.Exit != 10 {
-		t.Fatalf("Item 3: want exit 10 (box digest mismatch), got %+v", res)
-	}
-}
-
 // Review item 4: first Enter already sent; during taken() retry preparation,
 // front check fails once and meanwhile first Enter takes effect and another text
 // appears in the box. Must NOT send a second Enter!
@@ -653,165 +515,6 @@ func TestRound2Repro_Item4_NoDoubleEnterAfterFrontCheckFailure(t *testing.T) {
 	if res.Exit != exitCheckFailedTyped || res.Stage != "after_enter" {
 		t.Fatalf("Item 4: expected exit=%d stage=after_enter, got %+v", exitCheckFailedTyped, res)
 	}
-}
-
-// After the Enter the box is only read: one read that does not come back says
-// nothing about the message, which was taken.
-func TestRound2_MissedReadAfterEnterIsReadAgain(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		kind     string
-		failFrom int32 // reads after the Enter that fail, from this one ...
-		failTo   int32 // ... to this one
-		wantExit int
-	}{
-		{"first capture lost", "capture_pane", 1, 1, 0},
-		{"first ownership query lost", "pane_identity", 1, 1, 0},
-		{"three captures lost", "capture_pane", 1, 3, 0},
-		{"none comes back", "capture_pane", 1, 1 << 20, exitCheckFailedTyped},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newFakeTerminalHarness(t, "sid-read")
-			h.reset("sid-read", "idle", "", claudeBoxScreen(""))
-			var clock atomic.Int64
-			base := time.Now()
-			h.ps.nowFn = func() time.Time { return base.Add(time.Duration(clock.Load())) }
-			h.ps.sleepFn = func(ctx context.Context, d time.Duration) error {
-				clock.Add(int64(d))
-				return ctx.Err()
-			}
-			h.setOnAfterPaste(func(txt string) { h.setScreen(claudeBoxScreen(txt)) })
-			var entered atomic.Bool
-			var enteredAt atomic.Int64
-			h.setOnAfterKey(func(k string) {
-				if k == "Enter" {
-					h.setScreen(claudeBoxScreen(""))
-					enteredAt.Store(clock.Load())
-					entered.Store(true)
-				}
-			})
-			var reads atomic.Int32
-			h.setOnQuery(func(_ int, kind string, _ context.Context) *fakeTmuxResp {
-				if !entered.Load() || kind != tc.kind {
-					return nil
-				}
-				if n := reads.Add(1); n >= tc.failFrom && n <= tc.failTo {
-					return &fakeTmuxResp{Exit: 1, Stderr: "transient error"}
-				}
-				return nil
-			})
-			res := h.ps.Send(context.Background(), h.baseTextParams("first message", "free"))
-			pasted, keys := h.writes()
-			if len(pasted) != 1 || len(keys) != 1 || keys[0] != "Enter" {
-				t.Fatalf("want one paste and one Enter, got pasted=%v keys=%v res=%+v", pasted, keys, res)
-			}
-			if res.Exit != tc.wantExit {
-				t.Fatalf("want exit %d, got %+v", tc.wantExit, res)
-			}
-			if tc.wantExit != 0 && res.Stage != "after_enter" {
-				t.Fatalf("want stage after_enter, got %+v", res)
-			}
-			if d := time.Duration(clock.Load() - enteredAt.Load()); d > 1500*time.Millisecond {
-				t.Fatalf("went on reading for %v after the Enter", d)
-			}
-		})
-	}
-}
-
-// Review item 7: slow retry queries (1.25 s and 5 s), cancellation, and persistent unknown.
-func TestRound2Repro_Item7_RetryBudgetSlowQueriesCancelAndPersistent(t *testing.T) {
-	for _, slowDur := range []time.Duration{1250 * time.Millisecond, 5 * time.Second} {
-		t.Run("slow_retry_"+slowDur.String(), func(t *testing.T) {
-			h := newFakeTerminalHarness(t, "sid-slow")
-			h.ps.sleepFn = contextSleep
-			h.reset("sid-slow", "idle", "", claudeBoxScreen(""))
-
-			var idCalls atomic.Int32
-			h.setOnQuery(func(_ int, kind string, reqCtx context.Context) *fakeTmuxResp {
-				if kind != "pane_identity" {
-					return nil
-				}
-				n := idCalls.Add(1)
-				if n == 1 {
-					return &fakeTmuxResp{Exit: 1, Stderr: "transient error"}
-				}
-				if n == 2 {
-					select {
-					case <-time.After(slowDur):
-						return &fakeTmuxResp{Out: []byte("505 $1 %1\n")}
-					case <-reqCtx.Done():
-						return &fakeTmuxResp{Exit: 1, Stderr: "canceled"}
-					}
-				}
-				return nil
-			})
-
-			started := time.Now()
-			res := h.ps.Send(context.Background(), h.baseKeysParams([]string{"Enter"}, "free"))
-			elapsed := time.Since(started)
-			_, keys := h.writes()
-			if len(keys) != 0 {
-				t.Fatalf("sent keys after 1s retry budget expired! elapsed=%v keys=%v res=%+v", elapsed, keys, res)
-			}
-			if res.Exit != exitCheckFailed {
-				t.Fatalf("want exit %d (check_failed), got %+v", exitCheckFailed, res)
-			}
-			if elapsed > 1300*time.Millisecond {
-				t.Fatalf("took %v, expected <= 1.3s (1s budget must bound slow %v query)", elapsed, slowDur)
-			}
-		})
-	}
-
-	t.Run("cancellation_stops_immediately", func(t *testing.T) {
-		h := newFakeTerminalHarness(t, "sid-cancel")
-		h.ps.sleepFn = contextSleep
-		h.reset("sid-cancel", "idle", "", claudeBoxScreen(""))
-
-		ctx, cancel := context.WithCancel(context.Background())
-		var calls atomic.Int32
-		h.setOnQuery(func(_ int, kind string, _ context.Context) *fakeTmuxResp {
-			if kind == "pane_identity" && calls.Add(1) == 1 {
-				go func() {
-					time.Sleep(25 * time.Millisecond)
-					cancel()
-				}()
-				return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
-			}
-			return nil
-		})
-		started := time.Now()
-		res := h.ps.Send(ctx, h.baseKeysParams([]string{"Enter"}, "free"))
-		elapsed := time.Since(started)
-		_, keys := h.writes()
-		if len(keys) != 0 {
-			t.Fatalf("cancelled send wrote keys: %v", keys)
-		}
-		if res.Exit != exitCheckFailed {
-			t.Fatalf("cancelled after unknown: want exit %d, got %+v", exitCheckFailed, res)
-		}
-		if elapsed > 400*time.Millisecond {
-			t.Fatalf("cancellation did not stop promptly: elapsed=%v", elapsed)
-		}
-	})
-
-	t.Run("persistent_unknown_refuses_with_zero_writes", func(t *testing.T) {
-		h := newFakeTerminalHarness(t, "sid-persist")
-		h.reset("sid-persist", "idle", "", claudeBoxScreen(""))
-		h.setOnQuery(func(_ int, kind string, _ context.Context) *fakeTmuxResp {
-			if kind == "pane_tty" {
-				return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
-			}
-			return nil
-		})
-		res := h.ps.Send(context.Background(), h.baseTextParams("never sent", "free"))
-		pasted, keys := h.writes()
-		if len(pasted) != 0 || len(keys) != 0 {
-			t.Fatalf("persistent unknown wrote to terminal: pasted=%v keys=%v", pasted, keys)
-		}
-		if res.Exit != exitCheckFailed || res.Reason != "check_failed" || res.CheckLookup != "tmux_tty" {
-			t.Fatalf("persistent unknown res = %+v", res)
-		}
-	})
 }
 
 // Item 10's neighbour in pane_send.go: once KeysSent > 0 in a non-sem key
@@ -900,26 +603,35 @@ func TestRound2_KeysSentPartialNeverReportedAsNothingSent(t *testing.T) {
 	}
 }
 
-// Exhaustive query sweep: for EVERY read-only query n = 1..last in:
+func claimsNotSubmitted(exit int, stage string) bool {
+	switch exit {
+	case 5, 13, 14, 15, 16, 19:
+		return true
+	case exitCheckFailedTyped, 8:
+		return stage != "after_enter"
+	default:
+		return false
+	}
+}
+
+// Exhaustive query sweep: fail ONE read-only query at every position n = 1..last
+// across:
 //  1. Plain text send (free)
 //  2. Confirmed draft submit (box:<digest>, Enter)
 //  3. Approval confirmation (reply:<digest>:<target>, Enter and 1)
 //  4. Plain text send with Enter re-send (taken() resends Enter once)
 //
-// Fail the n-th query once and combine with:
-//   - same state afterwards
-//   - conversation changed
-//   - program changed
-//   - approval replaced / draft rewritten
-//
-// Invariant: NEVER a single byte or key into a changed state; with same state
-// and nothing written yet, the message/key arrives EXACTLY ONCE.
-func TestRound2Sweep_EveryQueryAndMutation(t *testing.T) {
+// Invariants:
+//   - (a) Pre-write: nothing written, exit 24 (check_failed).
+//   - (b) After typing, before first Enter: exactly one paste, zero Enters, exit 27.
+//   - (c) After the first Enter: one paste, at most two Enters, NEVER a second
+//     Enter after a missed read, and NO result that claims "not submitted".
+func TestRound3Sweep_EveryQueryPosition(t *testing.T) {
 	h := newFakeTerminalHarness(t, "sid-sweep")
 	h.enableInProcess()
 	totalCases := 0
 
-	// 1. Plain text send sweep (free gate).
+	// 1. Plain text send sweep (free gate, Read=5 to also cover readFinalScreen).
 	t.Run("plain_text_send", func(t *testing.T) {
 		h.reset("sid-sweep", "idle", "", claudeBoxScreen(""))
 		var queriesBeforePaste, queriesBeforeEnter atomic.Int32
@@ -933,7 +645,9 @@ func TestRound2Sweep_EveryQueryAndMutation(t *testing.T) {
 				h.setScreen(claudeBoxScreen(""))
 			}
 		})
-		r0 := h.ps.Send(context.Background(), h.baseTextParams("hello sweep", "free"))
+		p0 := h.baseTextParams("hello sweep", "free")
+		p0.Read = 5
+		r0 := h.ps.Send(context.Background(), p0)
 		if r0.Exit != 0 {
 			t.Fatalf("baseline plain_text_send failed: %+v", r0)
 		}
@@ -942,105 +656,92 @@ func TestRound2Sweep_EveryQueryAndMutation(t *testing.T) {
 		preEnterQ := int(queriesBeforeEnter.Load())
 		t.Logf("plain_text_send queries: total=%d prePaste=%d preEnter=%d", totalQ, prePasteQ, preEnterQ)
 
-		mutations := []string{"same", "convo_changed", "program_changed"}
 		for n := 1; n <= totalQ; n++ {
-			for _, mut := range mutations {
-				totalCases++
-				h.reset("sid-sweep", "idle", "", claudeBoxScreen(""))
-				h.setOnAfterPaste(func(txt string) { h.setScreen(claudeBoxScreen(txt)) })
-				h.setOnAfterKey(func(k string) {
-					if k == "Enter" {
-						h.setScreen(claudeBoxScreen(""))
-					}
-				})
-				var failedOnce atomic.Bool
-				qn := n
-				m := mut
-				h.setOnQuery(func(qNum int, _ string, _ context.Context) *fakeTmuxResp {
-					if qNum == qn && failedOnce.CompareAndSwap(false, true) {
-						switch m {
-						case "convo_changed":
-							h.setSessionStatus("sid-other", "idle", "")
-						case "program_changed":
-							h.setProgram("bash")
-						}
-						return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
-					}
-					return nil
-				})
-				res := h.ps.Send(context.Background(), h.baseTextParams("hello sweep", "free"))
-				pasted, keys := h.writes()
+			totalCases++
+			h.reset("sid-sweep", "idle", "", claudeBoxScreen(""))
+			h.setOnAfterPaste(func(txt string) { h.setScreen(claudeBoxScreen(txt)) })
+			h.setOnAfterKey(func(k string) {
+				if k == "Enter" {
+					h.setScreen(claudeBoxScreen(""))
+				}
+			})
+			var failedOnce atomic.Bool
+			qn := n
+			h.setOnQuery(func(qNum int, _ string, _ context.Context) *fakeTmuxResp {
+				if qNum == qn && failedOnce.CompareAndSwap(false, true) {
+					return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
+				}
+				return nil
+			})
+			p := h.baseTextParams("hello sweep", "free")
+			p.Read = 5
+			res := h.ps.Send(context.Background(), p)
+			pasted, keys := h.writes()
 
-				if qn <= prePasteQ {
-					if m == "same" {
-						if res.Exit != 0 || len(pasted) != 1 || pasted[0] != "hello sweep" || len(keys) != 1 || keys[0] != "Enter" {
-							t.Fatalf("plain q=%d mut=%s: want exact once delivery, got exit=%d pasted=%v keys=%v", qn, m, res.Exit, pasted, keys)
-						}
-					} else {
-						if len(pasted) != 0 || len(keys) != 0 || res.Exit != 3 {
-							t.Fatalf("plain q=%d mut=%s: leaked write into changed state! exit=%d pasted=%v keys=%v", qn, m, res.Exit, pasted, keys)
-						}
-					}
-				} else if qn <= preEnterQ {
-					// Post-paste, pre-Enter: NEVER paste a second time, NEVER press Enter!
-					if len(pasted) != 1 || len(keys) != 0 || res.Exit != exitCheckFailedTyped {
-						t.Fatalf("plain post-paste q=%d mut=%s: want 1 paste 0 keys exit 27, got exit=%d pasted=%v keys=%v", qn, m, res.Exit, pasted, keys)
-					}
-				} else {
-					// Post-Enter (during taken()): NEVER paste twice, NEVER press Enter twice!
-					if len(pasted) != 1 || len(keys) != 1 {
-						t.Fatalf("plain post-enter q=%d mut=%s: want 1 paste 1 key, got exit=%d pasted=%v keys=%v", qn, m, res.Exit, pasted, keys)
-					}
+			switch {
+			case qn <= prePasteQ:
+				if len(pasted) != 0 || len(keys) != 0 || res.Exit != exitCheckFailed {
+					t.Fatalf("plain pre-write q=%d: want 0 writes exit 24, got res=%+v pasted=%v keys=%v", qn, res, pasted, keys)
+				}
+			case qn <= preEnterQ:
+				if len(pasted) != 1 || len(keys) != 0 || res.Exit != exitCheckFailedTyped {
+					t.Fatalf("plain post-paste q=%d: want 1 paste 0 keys exit 27, got res=%+v pasted=%v keys=%v", qn, res, pasted, keys)
+				}
+			default:
+				if len(pasted) != 1 || len(keys) != 1 {
+					t.Fatalf("plain post-enter q=%d: want 1 paste 1 key, got res=%+v pasted=%v keys=%v", qn, res, pasted, keys)
+				}
+				if claimsNotSubmitted(res.Exit, res.Stage) {
+					t.Fatalf("plain post-enter q=%d claimed not submitted: res=%+v", qn, res)
 				}
 			}
 		}
 	})
 
-	// 2. Confirmed draft submit sweep (box:<digest>, Enter).
+	// 2. Confirmed draft submit sweep (box:<digest>, Enter, Read=5).
 	t.Run("draft_box_submit", func(t *testing.T) {
 		scrA := claudeBoxScreen("confirmed draft A")
-		scrB := claudeBoxScreen("rewritten draft B")
 		gate := "box:" + claudeBoxDigest(strings.TrimRight(scrA, "\n"))
 
 		h.reset("sid-sweep", "idle", "", scrA)
-		r0 := h.ps.Send(context.Background(), h.baseKeysParams([]string{"Enter"}, gate))
+		var queriesBeforeEnter atomic.Int32
+		h.setOnAfterKey(func(k string) {
+			if k == "Enter" {
+				queriesBeforeEnter.Store(int32(len(h.querySnapshot())))
+			}
+		})
+		p0 := h.baseKeysParams([]string{"Enter"}, gate)
+		p0.Read = 5
+		r0 := h.ps.Send(context.Background(), p0)
 		if r0.Exit != 0 {
 			t.Fatalf("baseline draft_box_submit failed: %+v", r0)
 		}
 		totalQ := len(h.querySnapshot())
-		t.Logf("draft_box_submit queries: total=%d", totalQ)
+		preEnterQ := int(queriesBeforeEnter.Load())
+		t.Logf("draft_box_submit queries: total=%d preEnter=%d", totalQ, preEnterQ)
 
-		mutations := []string{"same", "convo_changed", "program_changed", "draft_rewritten"}
 		for n := 1; n <= totalQ; n++ {
-			for _, mut := range mutations {
-				totalCases++
-				h.reset("sid-sweep", "idle", "", scrA)
-				var failedOnce atomic.Bool
-				qn, m := n, mut
-				h.setOnQuery(func(qNum int, _ string, _ context.Context) *fakeTmuxResp {
-					if qNum == qn && failedOnce.CompareAndSwap(false, true) {
-						switch m {
-						case "convo_changed":
-							h.setSessionStatus("sid-other", "idle", "")
-						case "program_changed":
-							h.setProgram("bash")
-						case "draft_rewritten":
-							h.setScreen(scrB)
-						}
-						return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
-					}
-					return nil
-				})
-				res := h.ps.Send(context.Background(), h.baseKeysParams([]string{"Enter"}, gate))
-				_, keys := h.writes()
-				if m == "same" {
-					if res.Exit != 0 || len(keys) != 1 || keys[0] != "Enter" {
-						t.Fatalf("box q=%d mut=%s: want [Enter] exit 0, got exit=%d keys=%v", qn, m, res.Exit, keys)
-					}
-				} else {
-					if len(keys) != 0 || res.Exit == 0 {
-						t.Fatalf("box q=%d mut=%s: sent key into changed state! exit=%d keys=%v", qn, m, res.Exit, keys)
-					}
+			totalCases++
+			h.reset("sid-sweep", "idle", "", scrA)
+			var failedOnce atomic.Bool
+			qn := n
+			h.setOnQuery(func(qNum int, _ string, _ context.Context) *fakeTmuxResp {
+				if qNum == qn && failedOnce.CompareAndSwap(false, true) {
+					return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
+				}
+				return nil
+			})
+			p := h.baseKeysParams([]string{"Enter"}, gate)
+			p.Read = 5
+			res := h.ps.Send(context.Background(), p)
+			_, keys := h.writes()
+			if qn <= preEnterQ {
+				if len(keys) != 0 || res.Exit != exitCheckFailed {
+					t.Fatalf("box pre-write q=%d: want 0 keys exit 24, got res=%+v keys=%v", qn, res, keys)
+				}
+			} else {
+				if len(keys) != 1 || res.Exit != 8 || res.Stage != "after_enter" {
+					t.Fatalf("box post-enter q=%d: want 1 key exit 8 stage=after_enter, got res=%+v keys=%v", qn, res, keys)
 				}
 			}
 		}
@@ -1050,7 +751,6 @@ func TestRound2Sweep_EveryQueryAndMutation(t *testing.T) {
 	for _, key := range []string{"Enter", "1"} {
 		t.Run("approval_"+key, func(t *testing.T) {
 			scr1 := claudeApprovalScreen("echo safe")
-			scr2 := claudeApprovalScreen("rm -rf /danger")
 			gate := "reply:" + steadyDigest([]byte(scr1)) + ":" + hex.EncodeToString([]byte("1. Yes"))
 
 			h.reset("sid-sweep", "waiting", "permission prompt", scr1)
@@ -1061,38 +761,21 @@ func TestRound2Sweep_EveryQueryAndMutation(t *testing.T) {
 			totalQ := len(h.querySnapshot())
 			t.Logf("approval_%s queries: total=%d", key, totalQ)
 
-			mutations := []string{"same", "convo_changed", "program_changed", "approval_replaced"}
 			for n := 1; n <= totalQ; n++ {
-				for _, mut := range mutations {
-					totalCases++
-					h.reset("sid-sweep", "waiting", "permission prompt", scr1)
-					var failedOnce atomic.Bool
-					qn, m := n, mut
-					h.setOnQuery(func(qNum int, _ string, _ context.Context) *fakeTmuxResp {
-						if qNum == qn && failedOnce.CompareAndSwap(false, true) {
-							switch m {
-							case "convo_changed":
-								h.setSessionStatus("sid-other", "waiting", "permission prompt")
-							case "program_changed":
-								h.setProgram("bash")
-							case "approval_replaced":
-								h.setScreen(scr2)
-							}
-							return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
-						}
-						return nil
-					})
-					res := h.ps.Send(context.Background(), h.baseKeysParams([]string{key}, gate))
-					_, keys := h.writes()
-					if m == "same" {
-						if res.Exit != 0 || len(keys) != 1 || keys[0] != key {
-							t.Fatalf("approval(%s) q=%d mut=%s: want [%s] exit 0, got exit=%d keys=%v", key, qn, m, key, res.Exit, keys)
-						}
-					} else {
-						if len(keys) != 0 || res.Exit == 0 {
-							t.Fatalf("approval(%s) q=%d mut=%s: sent key into changed state! exit=%d keys=%v", key, qn, m, res.Exit, keys)
-						}
+				totalCases++
+				h.reset("sid-sweep", "waiting", "permission prompt", scr1)
+				var failedOnce atomic.Bool
+				qn := n
+				h.setOnQuery(func(qNum int, _ string, _ context.Context) *fakeTmuxResp {
+					if qNum == qn && failedOnce.CompareAndSwap(false, true) {
+						return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
 					}
+					return nil
+				})
+				res := h.ps.Send(context.Background(), h.baseKeysParams([]string{key}, gate))
+				_, keys := h.writes()
+				if len(keys) != 0 || res.Exit != exitCheckFailed {
+					t.Fatalf("approval(%s) pre-write q=%d: want 0 keys exit 24, got res=%+v keys=%v", key, qn, res, keys)
 				}
 			}
 		})
@@ -1112,17 +795,18 @@ func TestRound2Sweep_EveryQueryAndMutation(t *testing.T) {
 				c := enterN.Add(1)
 				if c == 1 {
 					preFirstEnterQ.Store(int32(len(h.querySnapshot())))
-					// Keep pasted text in box so taken() runs all polls + gateEnter(true) + 2nd Enter.
 				} else if c == 2 {
 					preSecondEnterQ.Store(int32(len(h.querySnapshot())))
 					h.setScreen(claudeBoxScreen(""))
 				}
 			}
 		})
-		r0 := h.ps.Send(context.Background(), h.baseTextParams("resend sweep", "free"))
-		p0, k0 := h.writes()
-		if r0.Exit != 0 || len(p0) != 1 || len(k0) != 2 {
-			t.Fatalf("baseline enter_resend failed: res=%+v pasted=%v keys=%v", r0, p0, k0)
+		p0 := h.baseTextParams("resend sweep", "free")
+		p0.Read = 5
+		r0 := h.ps.Send(context.Background(), p0)
+		p0W, k0 := h.writes()
+		if r0.Exit != 0 || len(p0W) != 1 || len(k0) != 2 {
+			t.Fatalf("baseline enter_resend failed: res=%+v pasted=%v keys=%v", r0, p0W, k0)
 		}
 		totalQ := len(h.querySnapshot())
 		prePaste := int(prePasteQ.Load())
@@ -1130,84 +814,57 @@ func TestRound2Sweep_EveryQueryAndMutation(t *testing.T) {
 		preEnter2 := int(preSecondEnterQ.Load())
 		t.Logf("enter_resend queries: total=%d prePaste=%d preEnter1=%d preEnter2=%d", totalQ, prePaste, preEnter1, preEnter2)
 
-		mutations := []string{"same", "convo_changed", "program_changed", "draft_rewritten"}
 		for n := 1; n <= totalQ; n++ {
-			for _, mut := range mutations {
-				totalCases++
-				h.reset("sid-sweep", "idle", "", claudeBoxScreen(""))
-				var eCount atomic.Int32
-				h.setOnAfterPaste(func(txt string) { h.setScreen(claudeBoxScreen(txt)) })
-				h.setOnAfterKey(func(k string) {
-					if k == "Enter" && eCount.Add(1) == 2 {
-						h.setScreen(claudeBoxScreen(""))
-					}
-				})
-				var failedOnce atomic.Bool
-				qn, m := n, mut
-				h.setOnQuery(func(qNum int, _ string, _ context.Context) *fakeTmuxResp {
-					if qNum == qn && failedOnce.CompareAndSwap(false, true) {
-						switch m {
-						case "convo_changed":
-							h.setSessionStatus("sid-other", "idle", "")
-						case "program_changed":
-							h.setProgram("bash")
-						case "draft_rewritten":
-							h.setScreen(claudeBoxScreen("unrelated new draft"))
-						}
-						return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
-					}
-					return nil
-				})
-				res := h.ps.Send(context.Background(), h.baseTextParams("resend sweep", "free"))
-				pasted, keys := h.writes()
+			totalCases++
+			h.reset("sid-sweep", "idle", "", claudeBoxScreen(""))
+			var eCount atomic.Int32
+			h.setOnAfterPaste(func(txt string) { h.setScreen(claudeBoxScreen(txt)) })
+			h.setOnAfterKey(func(k string) {
+				if k == "Enter" && eCount.Add(1) == 2 {
+					h.setScreen(claudeBoxScreen(""))
+				}
+			})
+			var failedOnce atomic.Bool
+			qn := n
+			h.setOnQuery(func(qNum int, _ string, _ context.Context) *fakeTmuxResp {
+				if qNum == qn && failedOnce.CompareAndSwap(false, true) {
+					return &fakeTmuxResp{Exit: 1, Stderr: "transient"}
+				}
+				return nil
+			})
+			p := h.baseTextParams("resend sweep", "free")
+			p.Read = 5
+			res := h.ps.Send(context.Background(), p)
+			pasted, keys := h.writes()
 
-				switch {
-				case qn <= prePaste:
-					if m == "same" || m == "draft_rewritten" {
-						// Under "free" gate, pre-paste draft_rewritten only changes box text before paste
-						// (not a box: gate); message still arrives once.
-						if res.Exit != 0 || len(pasted) != 1 || pasted[0] != "resend sweep" || len(keys) != 2 {
-							t.Fatalf("resend pre-paste q=%d mut=%s: exit=%d pasted=%v keys=%v", qn, m, res.Exit, pasted, keys)
-						}
-					} else {
-						if len(pasted) != 0 || len(keys) != 0 || res.Exit != 3 {
-							t.Fatalf("resend pre-paste q=%d mut=%s: wrote into changed state! exit=%d pasted=%v keys=%v", qn, m, res.Exit, pasted, keys)
-						}
-					}
-				case qn <= preEnter1:
-					if len(pasted) != 1 || len(keys) != 0 || res.Exit != exitCheckFailedTyped {
-						t.Fatalf("resend post-paste q=%d mut=%s: want 1 paste 0 keys exit 27, got exit=%d pasted=%v keys=%v", qn, m, res.Exit, pasted, keys)
-					}
-				case qn <= preEnter2:
-					// After the first Enter a missed read of the box is read again: the second
-					// Enter goes out only where nothing changed meanwhile. A miss in the checks
-					// right before it ends the send there.
-					if len(pasted) != 1 {
-						t.Fatalf("resend after-enter1 q=%d mut=%s: want 1 paste, got res=%+v pasted=%v keys=%v", qn, m, res, pasted, keys)
-					}
-					stopped := len(keys) == 1 && res.Exit == exitCheckFailedTyped && res.Stage == "after_enter"
-					var ok bool
-					switch m {
-					case "same":
-						ok = stopped || (len(keys) == 2 && res.Exit == 0)
-					case "draft_rewritten":
-						// (Another text in the box: the first one was taken.)
-						ok = stopped || (len(keys) == 1 && res.Exit == 0)
-					default:
-						ok = len(keys) == 1 && res.Exit != 0
-					}
-					if !ok {
-						t.Fatalf("resend after-enter1 q=%d mut=%s: got res=%+v pasted=%v keys=%v", qn, m, res, pasted, keys)
-					}
-				default:
-					// After 2nd Enter (final boxRead check): NEVER paste twice, NEVER press a 3rd Enter!
-					if len(pasted) != 1 || len(keys) != 2 {
-						t.Fatalf("resend after-enter2 q=%d mut=%s: want 1 paste 2 Enters, got res=%+v pasted=%v keys=%v", qn, m, res, pasted, keys)
-					}
+			switch {
+			case qn <= prePaste:
+				if len(pasted) != 0 || len(keys) != 0 || res.Exit != exitCheckFailed {
+					t.Fatalf("resend pre-write q=%d: want 0 writes exit 24, got res=%+v pasted=%v keys=%v", qn, res, pasted, keys)
+				}
+			case qn <= preEnter1:
+				if len(pasted) != 1 || len(keys) != 0 || res.Exit != exitCheckFailedTyped {
+					t.Fatalf("resend post-paste q=%d: want 1 paste 0 keys exit 27, got res=%+v pasted=%v keys=%v", qn, res, pasted, keys)
+				}
+			case qn <= preEnter2:
+				// Any missed read between Enter #1 and Enter #2 MUST NEVER press Enter #2
+				// and MUST NEVER return a result claiming "not submitted".
+				if len(pasted) != 1 || len(keys) != 1 {
+					t.Fatalf("resend after-enter1 q=%d: want 1 paste 1 Enter (never 2nd Enter after missed read), got res=%+v pasted=%v keys=%v", qn, res, pasted, keys)
+				}
+				if claimsNotSubmitted(res.Exit, res.Stage) {
+					t.Fatalf("resend after-enter1 q=%d claimed not submitted: res=%+v", qn, res)
+				}
+			default:
+				if len(pasted) != 1 || len(keys) != 2 {
+					t.Fatalf("resend after-enter2 q=%d: want 1 paste 2 Enters, got res=%+v pasted=%v keys=%v", qn, res, pasted, keys)
+				}
+				if claimsNotSubmitted(res.Exit, res.Stage) {
+					t.Fatalf("resend after-enter2 q=%d claimed not submitted: res=%+v", qn, res)
 				}
 			}
 		}
 	})
 
-	t.Logf("total fake-terminal sweep cases executed: %d", totalCases)
+	t.Logf("total fake-terminal sweep positions executed: %d", totalCases)
 }
