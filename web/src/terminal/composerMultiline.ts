@@ -226,7 +226,7 @@ function normalizeCommandName(raw?: string): string {
 export function normalizeKnownAgent(raw?: string): KnownAgentKind | null {
   const s = (raw ?? '').trim().toLowerCase()
   if (!s) return null
-  return KNOWN_AGENT_ALIASES[s] ?? null
+  return Object.hasOwn(KNOWN_AGENT_ALIASES, s) ? KNOWN_AGENT_ALIASES[s] : null
 }
 
 function bashVersionSupportsBracketedPaste(version?: string): boolean {

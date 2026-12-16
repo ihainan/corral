@@ -908,7 +908,7 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
                   <ul className="scard-env-list">
                     {filteredEnv.map((v) => {
                       const disp = envDisplayValue(v, revealed)
-                      const busy = !!revealing[v.name]
+                      const busy = Object.hasOwn(revealing, v.name) && !!revealing[v.name]
                       const canCopy = !disp.masked
                       return (
                         <li key={v.name} className="scard-env-item">

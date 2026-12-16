@@ -39,6 +39,7 @@ import type { ConvoTool } from './conversation'
 // One a verb, none twice: a verb without its own does not compile.
 const VERB_ICON: Record<Verb, LucideIcon> = {
   cmd: Terminal,
+  cmdOut: Eye,
   read: Eye,
   edit: SquarePen,
   write: FilePenLine, // (a file written whole: new, or over what was there)
@@ -46,9 +47,11 @@ const VERB_ICON: Record<Verb, LucideIcon> = {
   web: Globe,
   agent: Bot,
   task: ListTodo,
+  taskRead: ListTodo,
   ask: MessageCircleQuestionMark,
   plan: ListChecks,
   goal: Target,
+  goalRead: Target,
   wait: Hourglass,
   stop: CircleStop,
   page: AppWindow,
@@ -56,6 +59,8 @@ const VERB_ICON: Record<Verb, LucideIcon> = {
   skill: Sparkles,
   agents: Users,
   cron: CalendarClock,
+  cronRead: CalendarClock,
+  cronDelete: CalendarClock,
   advisor: Lightbulb,
   browser: MousePointerClick,
   doc: FileText,

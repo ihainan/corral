@@ -633,7 +633,7 @@ export function RewindDialog({
         } else if (err.code === 'terminal_changed' || err.code === 'process_changed' || err.code === 'session_changed') {
           onRefresh()
         }
-        const key = REWIND_ERR_KEYS[err.code]
+        const key = Object.hasOwn(REWIND_ERR_KEYS, err.code) ? REWIND_ERR_KEYS[err.code] : undefined
         setError(key ? t(key) : errorText(err))
       } else {
         setError(errorText(err))

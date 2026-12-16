@@ -61,6 +61,8 @@ export type LoadTriggerSource = 'poll' | 'push' | 'resume' | 'manual'
 export interface LoadRetryController {
   trigger: (opts?: { force?: boolean; queueIfInFlight?: boolean; source?: LoadTriggerSource }) => void
   retryNow: () => void
+  /** Invalidate any in-flight request (aborting and ignoring its result) and immediately fetch fresh data without clearing existing content. */
+  reload: () => void
   onVisibilityChange: () => void
   onOnline: () => void
   markLoaded: () => void
@@ -107,6 +109,13 @@ export function computeLoadRetryDelayMs(attempt: number, err?: unknown, opts: Lo
   return Math.min(maxMs, Math.max(1, Math.round(rawBase * factor)))
 }
 
+export function isLoadRetryNoRetryStatus(err: unknown): boolean {
+  if (isBootUnauthorizedError(err)) return true
+  if (typeof err !== 'object' || err === null) return false
+  const st = (err as { status?: unknown }).status
+  return st === 403 || st === 404
+}
+
 export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>): LoadRetryController {
   const globalCfg = readGlobalLoadRetryConfig()
   const silentDelaysMs = opts.silentDelaysMs ?? globalCfg?.silentDelaysMs ?? LOAD_RETRY_SILENT_DELAYS_MS
@@ -128,7 +137,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   let autoRetrying = false
   let refreshRetrying = false
   let errorRevealed = false
-  let fatalStopped = false // true only on 401 unauthorized
+  let fatalStopped = false // true on 401/403/404 (no auto-retry)
   let failStreak = 0
   let pollUntil = 0
   let pushUntil = 0
@@ -175,7 +184,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   }
 
   const handleFailure = (err: unknown, hadQueued: boolean, hadQueuedForce: boolean) => {
-    if (isBootUnauthorizedError(err)) {
+    if (isLoadRetryNoRetryStatus(err)) {
       autoRetrying = false
       refreshRetrying = false
       fatalStopped = true
@@ -392,6 +401,27 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
       if (!opts.hasData() && errorRevealed) {
         // Keep the error visible if this manual retry also fails, while restarting post-reveal backoff.
         attempt = silentDelaysMs.length
+      }
+      runAttempt()
+    },
+    reload() {
+      if (disposed) return
+      if (authChanged()) {
+        cancel()
+        return
+      }
+      seq++
+      queued = false
+      queuedForce = false
+      autoRetrying = false
+      refreshRetrying = false
+      clearFailureState()
+      clearRetryTimer()
+      abortActive()
+      if (!opts.hasData() && errorRevealed) {
+        attempt = silentDelaysMs.length
+      } else {
+        attempt = 0
       }
       runAttempt()
     },
