@@ -3,7 +3,7 @@ import { modalShown } from '../shown'
 import { ArrowLeftToLine, ArrowRightToLine, Bot, ChevronLeft, CircleHelp, ExternalLink, Link2, Plus, Power, Server, SquareTerminal, TextCursorInput, TriangleAlert, X } from 'lucide-react'
 import { AgentsChat } from './AgentsChat'
 import { api, authGen, choiceOf, errorText, isActiveSessionState, onAuthChange, probeBootstrap, type OpenChoice, type SessionInfo } from '../api'
-import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
+import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { canEndRemoteSession, endRemoteSessionKeys, sessionClosePolicy } from '../terminal/endSessionPolicy'
 import { batchClosePolicy, nextRouteAfterBatchClose, nextRouteAfterClosingTab, partitionBatchCloseResults, type BatchCloseFailure } from '../terminal/tabClosePolicy'
 import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
@@ -11,7 +11,7 @@ import { sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/se
 import { MuxIcon } from '../terminal/muxIcons'
 import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { HIDDEN_EVERY, latestSessions, markRead, noteSessions, readAt, sessionAgents, sessionsUpdateSeq, useWaitingCount } from '../terminal/agents'
+import { currentSessionsReqSeq, isExplicitlyClosedSession, markRead, readSessionsNow, sessionAgents, useSessionsFeed, useWaitingCount, type SessionsFeedSnapshot } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { formatList, joinClause, relTime, t } from '../i18n'
 import { local, onClearUserStorage } from '../storage'
@@ -54,7 +54,6 @@ export function useTabsMode(): boolean {
 
 // Terminals kept connected in the back; the one used longest ago goes first.
 const MAX_MOUNTED = 8
-const POLL_MS = 5000
 
 // An installed app's window (no tabs of the browser's) passes on the keys a
 // terminal app uses for its tabs; a browser keeps them for its own, and some
@@ -222,31 +221,47 @@ export function TerminalTabs({ current }: { current: string }) {
   const [newOpen, setNewOpen] = useState(false)
   const toast = useToast()
 
-  // A list counts from when it was asked for. One request at a time via
-  // createLoadRetryController: silent retries on transient initial failures,
-  // preserving existing sessions on subsequent refresh failures, and no
-  // auto-retry on 401/403/404.
+  // A list counts from when it was asked for. Shared with AgentsChat /
+  // useRunningSessions / Command Palette via useSessionsFeed(true, 5000) so
+  // only one GET /api/sessions timer runs across the page, slowing to 60s when
+  // every visible host is covered (or 10s when active hosts are covered with
+  // idle uncovered hosts) and refreshing immediately on push.
+  const mountedReqIdRef = useRef(currentSessionsReqSeq())
+  const feed = useSessionsFeed(true, 5000)
   const [listAt, setListAt] = useState(0)
   // Sessions this page ended, and when: a list asked for before that still
   // has them (one in flight as the tab closed) does not bring them back.
   const endedAt = useRef(new Map<string, number>())
-  const sessionsCtlRef = useRef<LoadRetryController | null>(null)
-  const triggerLoad = useCallback((source: 'manual' | 'poll' = 'manual') => {
-    sessionsCtlRef.current?.trigger({ force: source === 'manual', queueIfInFlight: true, source })
+  const triggerLoad = useCallback(() => {
+    readSessionsNow()
   }, [])
   const retrySessions = useCallback(() => {
-    sessionsCtlRef.current?.retryNow()
+    readSessionsNow()
   }, [])
   // What the tabs are, kept with the gateway's run; tabs gone with a restart
   // opened again (each asked for, shown or not: one shown may not have gone
   // to open itself again yet, and the gateway gives the same tab to both).
   // Ones that need a password are said to, not asked for.
   const reopening = useRef(false)
+  const pendingKeepTabsRef = useRef<{ running: SessionInfo[]; inst: string | null; signedIn: number } | null>(null)
+  // (Left: what this page still waits for is older than what the page opened next keeps.)
+  const leftRef = useRef(false)
+  useEffect(() => {
+    leftRef.current = false
+    return () => {
+      leftRef.current = true
+      pendingKeepTabsRef.current = null
+    }
+  }, [])
   const instanceRef = useRef<string | null>(null)
   const userRef = useRef<number | undefined>(undefined) // (whose tabs: as the gateway said, with its run)
   const userGen = useRef(-1) // (the sign-in userRef was told in: another since, it is asked again)
   const keepTabs = async (running: SessionInfo[], inst: string | null, signedIn: number) => {
-    if (reopening.current || authGen() !== signedIn) return
+    if (authGen() !== signedIn) return
+    if (reopening.current) {
+      pendingKeepTabsRef.current = { running, inst, signedIn }
+      return
+    }
     if (userGen.current !== signedIn) {
       userRef.current = undefined
       userGen.current = signedIn
@@ -271,7 +286,7 @@ export function TerminalTabs({ current }: { current: string }) {
       // tab may have opened them again already. Exclude tabs the user already
       // explicitly closed locally so a close before the first post-deploy poll
       // is never undone.)
-      const missing = kept ? kept.tabs.filter((k) => !endedAt.current.has(k.id) && !keptOpen(k, running)) : []
+      const missing = kept ? kept.tabs.filter((k) => !endedAt.current.has(k.id) && !isExplicitlyClosedSession(k.id) && !keptOpen(k, running)) : []
       const user = b.user.id
       // (A list of the run before, or of one not known: asked for again, so it is not kept as this run's.)
       if (b.instance !== inst) {
@@ -282,7 +297,7 @@ export function TerminalTabs({ current }: { current: string }) {
         let failed = 0
         for (const k of missing) {
           if (authGen() !== signedIn) return
-          if (endedAt.current.has(k.id)) continue
+          if (endedAt.current.has(k.id) || isExplicitlyClosedSession(k.id)) continue
           try {
             const r = await api<SessionInfo | { choices?: unknown }>('POST', '/api/sessions', { host_id: k.host_id, ...estimateSize(), open: k.open })
             if (!('id' in r)) failed++
@@ -298,108 +313,78 @@ export function TerminalTabs({ current }: { current: string }) {
         return
       }
       const tabs = running.flatMap((s) => {
+        if (isExplicitlyClosedSession(s.id)) return []
         const open = choiceOf(s)
         return open && (open.kind === 'tmux' || open.kind === 'herdr') ? [{ id: s.id, host_id: s.host_id, open }] : []
       })
-      if (authGen() !== signedIn) return
+      if (authGen() !== signedIn || leftRef.current) return
       writeKept({ instance: b.instance, user, at: Date.now(), tabs })
     } finally {
       reopening.current = false
+      const next = pendingKeepTabsRef.current
+      pendingKeepTabsRef.current = null
+      if (next && authGen() === next.signedIn) {
+        void keepTabs(next.running, next.inst, next.signedIn)
+      }
     }
   }
-  const load = useCallback(async (signal?: AbortSignal): Promise<SessionInfo[] | null> => {
-    const at = Date.now()
-    const inst = instanceRef.current
-    const signedIn = authGen()
-    const seq = sessionsUpdateSeq()
-    let readAtGw = 0
-    let respInst: string | null = null
-    try {
-      const l = await api<SessionInfo[]>('GET', '/api/sessions', undefined, {
-        timeoutMs: 15000,
-        signal,
-        noEarlyRetry: true,
-        onResponse: (r) => {
-          readAtGw = readAt(r)
-          respInst = r.headers.get('X-Corral-Instance')
-        },
-      })
-      if (!Array.isArray(l)) throw new Error('invalid sessions payload')
-      if (authGen() !== signedIn) return null
-      // (The rail's and the status bar's counts, from the same list — not one of a sign-in gone since.)
-      if (!noteSessions(l, readAtGw)) return null
-      const running = l.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
-      const next = inPlace(running)
-      markRead(next, readAtGw)
-      setSessions(next)
-      setInitialError('')
-      setListAt(at)
-      void keepTabs(running, respInst || inst, signedIn)
-      return l
-    } catch (e) {
-      const aborted =
-        !!signal?.aborted ||
-        (typeof e === 'object' &&
-          e !== null &&
-          (('code' in e && (e as { code?: unknown }).code === 'aborted') ||
-            ('name' in e && (e as { name?: unknown }).name === 'AbortError')))
-      if (authGen() === signedIn && !aborted) noteSessions(null, 0, seq)
-      throw e
-    }
-  }, [])
-  const fetchSessionsRef = useRef(load)
-  fetchSessionsRef.current = load
   const loadRef = useRef<() => void>(triggerLoad)
   loadRef.current = triggerLoad
-  useEffect(() => {
-    const ctl = createLoadRetryController<SessionInfo[] | null>({
-      load: (signal) => fetchSessionsRef.current(signal),
-      hasData: () => sessionsLoadedRef.current,
-      isHidden: () => document.hidden,
-      selfRetry: false,
-      getAuthGen: authGen,
-      onSuccess: (committed) => {
-        if (committed !== null) {
-          sessionsLoadedRef.current = true
-          return
-        }
-        // Our response was older than the global list rejected by noteSessions().
-        // Adopt the newer global list if we haven't rendered one yet; otherwise
-        // leave sessionsLoadedRef false so subsequent failures still surface an error.
-        if (!sessionsLoadedRef.current) {
-          const newer = latestSessions()
-          if (newer) {
-            const at = Date.now()
-            const running = newer.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
-            sessionsLoadedRef.current = true
-            setSessions(inPlace(running))
-            setInitialError('')
-            setListAt(at)
-          }
-        }
-      },
-      onError: ({ error: e }) => {
-        if (!sessionsLoadedRef.current) setInitialError(errorText(e))
-      },
-    })
-    sessionsCtlRef.current = ctl
-    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
-    ctl.trigger()
-    // (Behind another tab, now and then still: the title tells what waits.)
-    let last = Date.now()
-    const timer = window.setInterval(() => {
-      if (ctl.isFatalStopped()) return
-      if (document.visibilityState === 'visible' || Date.now() - last >= HIDDEN_EVERY) {
-        last = Date.now()
-        ctl.trigger({ source: 'poll' })
+  const applyFeed = useCallback((snap: SessionsFeedSnapshot) => {
+    if (snap.raw === null) {
+      if (snap.failed && !sessionsLoadedRef.current && snap.error) {
+        setInitialError(errorText(snap.error))
       }
-    }, POLL_MS)
-    return () => {
-      clearInterval(timer)
-      unbind()
-      if (sessionsCtlRef.current === ctl) sessionsCtlRef.current = null
+      return
+    }
+    if (authGen() !== snap.signedIn) return
+    const at = snap.fetchedAt || Date.now()
+    const running = snap.raw.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+    const serverRunning = (snap.serverRaw ?? snap.raw).filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+    const next = inPlace(running)
+    markRead(next, snap.readAtGw)
+    sessionsLoadedRef.current = true
+    setSessions(next)
+    setInitialError('')
+    setListAt(at)
+    if (snap.reqId === undefined || snap.reqId > mountedReqIdRef.current) {
+      void keepTabs(serverRunning, snap.instance || instanceRef.current, snap.signedIn)
     }
   }, [])
+  const applyFeedRef = useRef(applyFeed)
+  applyFeedRef.current = applyFeed
+  const lastFeedSeqRef = useRef(-1)
+  const lastRawSeqRef = useRef(-1)
+  const prePushTabsRef = useRef<{ id: string; tabs: SessionInfo[] } | null>(null)
+  useEffect(() => {
+    if (feed.raw === null) {
+      if (feed.failed && !sessionsLoadedRef.current && feed.error) {
+        setInitialError(errorText(feed.error))
+      }
+      return
+    }
+    const cur = currentRef.current
+    if (cur && cur !== AGENTS && cur !== TERMINALS) {
+      if (feed.raw.some((x) => x.id === cur && isActiveSessionState(x.state))) {
+        if (prePushTabsRef.current?.id === cur) prePushTabsRef.current = null
+      } else if (prePushTabsRef.current?.id !== cur && tabsRef.current.some((s) => s.id === cur && s.host_id !== 0)) {
+        prePushTabsRef.current = { id: cur, tabs: tabsRef.current }
+      }
+    }
+    if (feed.seq !== lastFeedSeqRef.current || !sessionsLoadedRef.current) {
+      lastFeedSeqRef.current = feed.seq
+      lastRawSeqRef.current = feed.rawSeq
+      applyFeedRef.current(feed)
+      return
+    }
+    if (feed.rawSeq !== lastRawSeqRef.current) {
+      lastRawSeqRef.current = feed.rawSeq
+      if (authGen() !== feed.signedIn) return
+      const at = feed.fetchedAt || Date.now()
+      const running = feed.raw.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+      setSessions(inPlace(running))
+    }
+  }, [feed])
   // (Page title and app icon badge are owned globally by App's WaitingTitleSync.)
   // A session just opened shows its tab with its name. (Not when mounted:
   // the effect above has asked already, and a second ask would be queued.)
@@ -576,8 +561,10 @@ export function TerminalTabs({ current }: { current: string }) {
   tabsRef.current = tabs
   const currentRef = useRef(current)
   currentRef.current = current
-  const endTab = (id: string) => {
-    const nextRoute = nextRouteAfterClosingTab(tabsRef.current, id, currentRef.current)
+  const endTab = (id: string, snapTabs?: SessionInfo[]) => {
+    const baseTabs = snapTabs ?? (prePushTabsRef.current?.id === id ? prePushTabsRef.current.tabs : tabsRef.current)
+    if (prePushTabsRef.current?.id === id) prePushTabsRef.current = null
+    const nextRoute = nextRouteAfterClosingTab(baseTabs, id, currentRef.current, tabsRef.current)
     endedAt.current.set(id, Date.now())
     setSessions((l) => l && l.filter((s) => s.id !== id))
     if (nextRoute !== null) navigate(nextRoute, true)
@@ -728,8 +715,9 @@ export function TerminalTabs({ current }: { current: string }) {
             danger={pol.danger}
             onClose={() => setClosing(null)}
             onConfirm={async () => {
+              const snapTabs = tabsRef.current
               await api('DELETE', '/api/sessions/' + closing.id)
-              endTab(closing.id)
+              endTab(closing.id, snapTabs)
             }}
           />
         )

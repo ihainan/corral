@@ -34,6 +34,7 @@ const (
 	tmuxFailBackoffMax     = 60 * time.Second
 	tmuxNudgeDebounce      = 300 * time.Millisecond
 	tmuxInputNudgeThrottle = 500 * time.Millisecond
+	tmuxPIDNudgeThrottle   = 5 * time.Second
 	tmuxScanTimeout        = 12 * time.Second
 	tmuxActiveWriteWindow  = 8 * time.Second
 	tmuxConvoStatusFresh   = 10 * time.Second
@@ -2546,17 +2547,23 @@ type tmuxHostWatcher struct {
 	mgr    *tmuxWatchManager
 	key    tmuxHostKey
 
-	mu            sync.Mutex
-	sessions      map[string]*tmuxWatchedSession // sess.ID → state
-	cancel        context.CancelFunc
-	nudgeCh       chan struct{}
-	failCount     int
-	firstFailAt   time.Time
-	lastSnapAt    time.Time
-	lastSnapBegan time.Time
-	snapGen       uint64 // monotonic generation incremented on confirmed pane move/disappearance
-	lastPanes     []tmuxPaneRecord
-	lastLocated   convoLocated
+	mu              sync.Mutex
+	sessions        map[string]*tmuxWatchedSession // sess.ID → state
+	cancel          context.CancelFunc
+	nudgeCh         chan struct{}
+	pidNudgeCh      chan struct{}
+	stopped         bool
+	failCount       int
+	firstFailAt     time.Time
+	backoffUntil    time.Time
+	lastPIDNudge    time.Time
+	pidNudgePending bool
+	pidNudgeTimer   *time.Timer
+	lastSnapAt      time.Time
+	lastSnapBegan   time.Time
+	snapGen         uint64 // monotonic generation incremented on confirmed pane move/disappearance
+	lastPanes       []tmuxPaneRecord
+	lastLocated     convoLocated
 	// Shared physical-pane round counter so multiple Corral sessions attached
 	// to the same tmux session assign identical round numbers to a transition.
 	physRoundSeq   int64
@@ -2658,6 +2665,7 @@ type tmuxWatchManager struct {
 	beforeUnreadPersist func()
 	beforeScanApply     func() // called in scanOnce after unlocking w.mu during DB preload (N1 test hook)
 	inputNudgeThrottle  time.Duration
+	pidNudgeThrottle    time.Duration
 	nudgeDebounce       time.Duration
 }
 
@@ -2673,6 +2681,13 @@ func (m *tmuxWatchManager) inputThrottle() time.Duration {
 		return m.inputNudgeThrottle
 	}
 	return tmuxInputNudgeThrottle
+}
+
+func (m *tmuxWatchManager) pidThrottle() time.Duration {
+	if m != nil && m.pidNudgeThrottle > 0 {
+		return m.pidNudgeThrottle
+	}
+	return tmuxPIDNudgeThrottle
 }
 
 func (m *tmuxWatchManager) debounce() time.Duration {
@@ -2868,11 +2883,12 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 		var cancel context.CancelFunc
 		loopCtx, cancel = context.WithCancel(context.Background())
 		w = &tmuxHostWatcher{
-			mgr:      m,
-			key:      key,
-			sessions: map[string]*tmuxWatchedSession{},
-			cancel:   cancel,
-			nudgeCh:  make(chan struct{}, 1),
+			mgr:        m,
+			key:        key,
+			sessions:   map[string]*tmuxWatchedSession{},
+			cancel:     cancel,
+			nudgeCh:    make(chan struct{}, 1),
+			pidNudgeCh: make(chan struct{}, 1),
 		}
 		m.hosts[key] = w
 		startLoop = true
@@ -2953,6 +2969,8 @@ func (m *tmuxWatchManager) remove(sess *term.Session) {
 	empty := len(w.sessions) == 0
 	var cancel context.CancelFunc
 	if empty {
+		w.stopped = true
+		w.stopPIDNudgeLocked()
 		cancel = w.cancel
 		delete(m.hosts, w.key)
 	}
@@ -2980,6 +2998,8 @@ func (m *tmuxWatchManager) shutdown() {
 	var forgetHosts []*tmuxHostWatcher
 	for key, w := range m.hosts {
 		w.mu.Lock()
+		w.stopped = true
+		w.stopPIDNudgeLocked()
 		for id, ws := range w.sessions {
 			ws.stopInputNudgeLocked()
 			ws.markRemoved()
@@ -3048,6 +3068,132 @@ func (m *tmuxWatchManager) nudge(sessID string) {
 	if w != nil {
 		w.nudge()
 	}
+}
+
+func (m *tmuxWatchManager) nudgeHost(ownerID, hostID int64) {
+	if m == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	var targets []*tmuxHostWatcher
+	for k, w := range m.hosts {
+		if k.ownerID == ownerID && k.hostID == hostID && w != nil {
+			targets = append(targets, w)
+		}
+	}
+	m.mu.Unlock()
+	for _, w := range targets {
+		w.nudgeForPID()
+	}
+}
+
+func (w *tmuxHostWatcher) stopPIDNudgeLocked() {
+	if w.pidNudgeTimer != nil {
+		w.pidNudgeTimer.Stop()
+		w.pidNudgeTimer = nil
+	}
+	w.pidNudgePending = false
+}
+
+// nudgeForPID throttles remote tmux scans triggered by raw corrald PID events:
+// the first PID nudge fires immediately (unless a failure back-off is active),
+// subsequent PID events within pidThrottle (5s) coalesce into a single trailing
+// scan so the final process state is never lost, and a PID nudge never fires
+// earlier than failure back-off allows.
+func (w *tmuxHostWatcher) nudgeForPID() {
+	now := w.mgr.now()
+	throttle := w.mgr.pidThrottle()
+	fireNow := false
+
+	w.mu.Lock()
+	if !w.stopped && len(w.sessions) > 0 {
+		var earliest time.Time
+		if !w.lastPIDNudge.IsZero() {
+			earliest = w.lastPIDNudge.Add(throttle)
+		}
+		if !w.backoffUntil.IsZero() && w.backoffUntil.After(earliest) {
+			earliest = w.backoffUntil
+		}
+		if earliest.IsZero() || !now.Before(earliest) {
+			w.lastPIDNudge = now
+			w.stopPIDNudgeLocked()
+			fireNow = true
+		} else if !w.pidNudgePending {
+			w.pidNudgePending = true
+			wait := earliest.Sub(now)
+			w.pidNudgeTimer = time.AfterFunc(wait, func() {
+				w.fireTrailingPIDNudge()
+			})
+		}
+	}
+	w.mu.Unlock()
+
+	if fireNow {
+		w.signalPIDNudge()
+	}
+}
+
+func (w *tmuxHostWatcher) fireTrailingPIDNudge() {
+	fire := false
+	w.mu.Lock()
+	if w.stopped || !w.pidNudgePending || len(w.sessions) == 0 {
+		w.pidNudgePending = false
+		w.pidNudgeTimer = nil
+		w.mu.Unlock()
+		return
+	}
+	now := w.mgr.now()
+	if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
+		wait := w.backoffUntil.Sub(now)
+		w.pidNudgeTimer = time.AfterFunc(wait, func() {
+			w.fireTrailingPIDNudge()
+		})
+		w.mu.Unlock()
+		return
+	}
+	w.pidNudgePending = false
+	w.pidNudgeTimer = nil
+	w.lastPIDNudge = now
+	fire = true
+	w.mu.Unlock()
+
+	if fire {
+		w.signalPIDNudge()
+	}
+}
+
+func (w *tmuxHostWatcher) signalPIDNudge() {
+	if w.pidNudgeCh == nil {
+		w.nudge()
+		return
+	}
+	select {
+	case w.pidNudgeCh <- struct{}{}:
+	default:
+	}
+}
+
+// tryConsumePIDNudge re-checks failure back-off when the watcher loop wakes
+// from a PID-only signal (e.g. a PID event queued while a scan was failing).
+// If back-off is active, it re-arms the trailing PID timer and returns false.
+func (w *tmuxHostWatcher) tryConsumePIDNudge() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || len(w.sessions) == 0 {
+		return false
+	}
+	now := w.mgr.now()
+	if !w.backoffUntil.IsZero() && now.Before(w.backoffUntil) {
+		if !w.pidNudgePending {
+			w.pidNudgePending = true
+			wait := w.backoffUntil.Sub(now)
+			w.pidNudgeTimer = time.AfterFunc(wait, func() {
+				w.fireTrailingPIDNudge()
+			})
+		}
+		return false
+	}
+	return true
 }
 
 // nudgeForInput triggers a per-session throttled tmux scan nudge after the
@@ -4508,6 +4654,10 @@ func (w *tmuxHostWatcher) hasBoundSession() bool {
 
 func (w *tmuxHostWatcher) run(ctx context.Context) {
 	defer func() {
+		w.mu.Lock()
+		w.stopped = true
+		w.stopPIDNudgeLocked()
+		w.mu.Unlock()
 		if r := recover(); r != nil {
 			if w.mgr != nil && w.mgr.s != nil && w.mgr.s.log != nil {
 				w.mgr.s.log.Error("tmux watcher panic; stopping watcher", "owner", w.key.ownerID, "host", w.key.hostID, "panic", r)
@@ -4561,6 +4711,30 @@ func (w *tmuxHostWatcher) run(ctx context.Context) {
 			select {
 			case <-w.nudgeCh:
 			default:
+			}
+			select {
+			case <-w.pidNudgeCh:
+			default:
+			}
+			w.scanOnce(ctx)
+		case <-w.pidNudgeCh:
+			timer.Stop()
+			if !w.tryConsumePIDNudge() {
+				continue
+			}
+			deb := time.NewTimer(w.mgr.debounce())
+			select {
+			case <-ctx.Done():
+				deb.Stop()
+				return
+			case <-deb.C:
+			}
+			select {
+			case <-w.pidNudgeCh:
+			default:
+			}
+			if !w.tryConsumePIDNudge() {
+				continue
 			}
 			w.scanOnce(ctx)
 		}
@@ -5042,6 +5216,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 
 	w.failCount = 0
 	w.firstFailAt = time.Time{}
+	w.backoffUntil = time.Time{}
 	w.lastSnapAt = now
 	w.lastSnapBegan = began
 	w.lastPanes = panes
@@ -5606,6 +5781,13 @@ func (w *tmuxHostWatcher) handleFailure(now time.Time) {
 	}
 	w.mu.Unlock()
 
+	backoff := w.nextInterval()
+	w.mu.Lock()
+	if w.failCount > 0 {
+		w.backoffUntil = now.Add(backoff)
+	}
+	w.mu.Unlock()
+
 	var events *eventHub
 	if w.mgr != nil && w.mgr.s != nil {
 		events = w.mgr.s.events
@@ -5637,6 +5819,13 @@ func (s *Server) nudgeTmuxWatch(sess *term.Session) {
 		return
 	}
 	s.tmuxWatch.nudge(sess.ID)
+}
+
+func (s *Server) nudgeTmuxWatchForHost(ownerID, hostID int64) {
+	if s == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	s.tmuxWatch.nudgeHost(ownerID, hostID)
 }
 
 func (s *Server) nudgeTmuxWatchForInput(sess *term.Session) {

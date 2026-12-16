@@ -12,6 +12,7 @@ const {
   AGENTS_COALESCE_MS,
   AGENTS_COVERED_POLL,
   AGENTS_HIDDEN_DEFAULT,
+  AGENTS_IDLE_UNCOVERED_POLL,
   AGENTS_VISIBLE_DEFAULT,
   CONVO_POLL_ACTIVE,
   CONVO_POLL_COVERED,
@@ -25,13 +26,20 @@ const {
   SOCKET_OPEN,
   agentsNextPollDelay,
   allVisibleHostsCovered,
+  beginSessionsRead,
   convoNextPollDelay,
   createAgentsHintCoalescer,
   createConvoScheduler,
   createSerializedRefresher,
+  createSessionsFreshness,
+  failSessionsRead,
+  isSessionsListCurrent,
+  markSessionsDirty,
   matchesConvoHint,
+  needsSessionsCatchUp,
   nextReconnectDelay,
   parsePushMessage,
+  succeedSessionsRead,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 // Deterministic fake timer clock.
@@ -504,16 +512,18 @@ function makeFakeSocket() {
   refresher.stop()
 }
 
-// 7. Regression A.6: List polling slows to 60s ONLY when ALL visible hosts
-//    (and session hosts) are covered; any single uncovered host keeps original interval.
+// 7. List polling slows to 60s when connected, sessions loaded, and every host
+//    with active sessions is covered; idle uncovered hosts do not block slowing
+//    down (session open/close/share hints are pushed directly by the gateway).
 {
   const coveredSet = new Set([1])
   const isCov = (id) => coveredSet.has(id)
 
-  // Before /api/hosts loads: never slow down even if current session host is covered.
+  // Before /api/sessions loads: never slow down.
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
+      sessionsLoaded: false,
       visibleHostsLoaded: false,
       visibleHosts: [],
       sessionHosts: [1],
@@ -522,10 +532,11 @@ function makeFakeSocket() {
     false,
   )
 
-  // Mixed environment: host 1 (has session) is covered, host 2 (no session yet) is NOT covered -> MUST NOT slow!
+  // Mixed environment: host 1 (has session) is covered, host 2 (no session) is NOT covered -> 10s step (not 60s)!
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
+      sessionsLoaded: true,
       visibleHostsLoaded: true,
       visibleHosts: [1, 2],
       sessionHosts: [1],
@@ -533,12 +544,26 @@ function makeFakeSocket() {
     }),
     false,
   )
+  assert.equal(
+    agentsNextPollDelay({
+      defaultEvery: 3000,
+      hidden: false,
+      connected: true,
+      sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      visibleHosts: [1, 2],
+      sessionHosts: [1],
+      isHostCovered: isCov,
+    }),
+    AGENTS_IDLE_UNCOVERED_POLL,
+  )
 
   // Both visible hosts covered -> slows to 60s!
   coveredSet.add(2)
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
+      sessionsLoaded: true,
       visibleHostsLoaded: true,
       visibleHosts: [1, 2],
       sessionHosts: [1],
@@ -546,11 +571,25 @@ function makeFakeSocket() {
     }),
     true,
   )
+  assert.equal(
+    agentsNextPollDelay({
+      defaultEvery: 3000,
+      hidden: false,
+      connected: true,
+      sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      visibleHosts: [1, 2],
+      sessionHosts: [1],
+      isHostCovered: isCov,
+    }),
+    AGENTS_COVERED_POLL,
+  )
 
   // Session on an additional uncovered host 3 -> MUST NOT slow!
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
+      sessionsLoaded: true,
       visibleHostsLoaded: true,
       visibleHosts: [1, 2],
       sessionHosts: [1, 3],
@@ -563,6 +602,7 @@ function makeFakeSocket() {
   assert.equal(
     allVisibleHostsCovered({
       connected: false,
+      sessionsLoaded: true,
       visibleHostsLoaded: true,
       visibleHosts: [1, 2],
       sessionHosts: [1],
@@ -638,6 +678,90 @@ function makeFakeSocket() {
   assert.deepEqual(dismissed, [{ tag: 'agent-tag-1', seq: 98765 }])
 
   client.setActive(false)
+}
+
+// 9. SessionsFreshness single-rule slow-poll state machine & exitedHosts cover rule.
+{
+  let f = createSessionsFreshness()
+  assert.equal(isSessionsListCurrent(f), false, 'initial state is not current')
+  assert.equal(needsSessionsCatchUp(f), false, 'no dirty mark yet')
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    3000,
+    'must not slow down before first successful read',
+  )
+
+  // Read #1 starts and succeeds with no dirty marks -> current -> 60s.
+  let b1 = beginSessionsRead(f)
+  f = succeedSessionsRead(b1.state, b1.startSeq)
+  assert.equal(isSessionsListCurrent(f), true)
+  assert.equal(needsSessionsCatchUp(f), false)
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    AGENTS_COVERED_POLL,
+  )
+
+  // Read #2 starts; WHILE in flight, a dirty mark arrives -> Read #2 succeeding does NOT make list current!
+  const b2 = beginSessionsRead(f)
+  f = markSessionsDirty(b2.state)
+  f = succeedSessionsRead(f, b2.startSeq)
+  assert.equal(isSessionsListCurrent(f), false, 'read started before dirty mark cannot make list current')
+  assert.equal(needsSessionsCatchUp(f), true, 'catch-up read is still due')
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    3000,
+  )
+
+  // Catch-up Read #3 starts AFTER dirty mark, but fails -> still not current (fast interval, NOT 60s).
+  const b3 = beginSessionsRead(f)
+  f = failSessionsRead(b3.state)
+  assert.equal(isSessionsListCurrent(f), false)
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    3000,
+  )
+
+  // Catch-up Read #4 starts AFTER dirty mark and succeeds -> current again -> 60s!
+  const b4 = beginSessionsRead(f)
+  f = succeedSessionsRead(b4.state, b4.startSeq)
+  assert.equal(isSessionsListCurrent(f), true)
+  assert.equal(needsSessionsCatchUp(f), false)
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    AGENTS_COVERED_POLL,
+  )
+
+  // Failure on a clean list also exits slow poll until a read succeeds.
+  f = failSessionsRead(f)
+  assert.equal(isSessionsListCurrent(f), false)
+
+  // exitedHosts: uncovered host with exited records keeps default fast poll (not 10s, not 60s).
+  assert.equal(
+    agentsNextPollDelay({
+      defaultEvery: 3000,
+      hidden: false,
+      connected: true,
+      sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      visibleHosts: [1, 2],
+      sessionHosts: [1],
+      exitedHosts: [2],
+      isHostCovered: (id) => id === 1,
+    }),
+    3000,
+  )
+  assert.equal(
+    allVisibleHostsCovered({
+      connected: true,
+      sessionsLoaded: true,
+      visibleHostsLoaded: true,
+      visibleHosts: [1],
+      sessionHosts: [1],
+      exitedHosts: [1],
+      isHostCovered: (id) => id === 1,
+    }),
+    true,
+  )
 }
 
 console.log('test-push-events.mjs: all assertions passed')

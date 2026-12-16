@@ -109,7 +109,7 @@ async function runUnitChecks() {
     `export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {}\n`,
   )
   const pushLogicStub = toDataUrl(
-    `export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ bump: () => {}, clear: () => {} })\n`,
+    `export const AGENTS_COVER_GAIN_THROTTLE_MS = 2500; export const agentsNextPollDelay = () => 3000; export const allVisibleHostsCovered = () => false; export const createAgentsHintCoalescer = () => ({ bump: () => {}, clear: () => {}, trigger() {}, cancel() {} }); export const createSessionsFreshness = () => ({ seq: 0, dirtySeq: 0, lastSuccessStartSeq: 0, lastFailed: false }); export const markSessionsDirty = (s) => s; export const beginSessionsRead = (s) => ({ state: s, startSeq: 1 }); export const succeedSessionsRead = (s) => s; export const failSessionsRead = (s) => s; export const isSessionsListCurrent = () => false; export const needsSessionsCatchUp = () => false\n`,
   )
   const askScreenStub = toDataUrl(`export const readAskScreen = () => null\n`)
   const menuStub = toDataUrl(`export const asksQuestion = () => false; export const choices = () => []; export const codexAsk = () => null; export const devinAsk = () => null; export const promptBlock = () => null; export const question = () => ''\n`)

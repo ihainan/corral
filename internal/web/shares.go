@@ -88,6 +88,7 @@ func (s *Server) apiAddShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess.Grant(u.ID)
+	s.broadcastSessionShare(sess, u.ID, true)
 	s.audit(r, "session.share", sess.HostName, map[string]any{"session": sess.ID, "with": u.Username})
 	writeJSON(w, http.StatusOK, shareView{UserID: u.ID, Username: u.Username, DisplayName: u.DisplayName})
 }
@@ -106,7 +107,11 @@ func (s *Server) apiRemoveShare(w http.ResponseWriter, r *http.Request) {
 	if u, err := s.store.UserByID(r.Context(), uid); err == nil {
 		name = u.Username
 	}
+	wasGranted := sess.Granted(uid)
 	sess.Revoke(uid)
+	if wasGranted {
+		s.broadcastSessionShare(sess, uid, false)
+	}
 	s.audit(r, "session.unshare", sess.HostName, map[string]any{"session": sess.ID, "with": name})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
