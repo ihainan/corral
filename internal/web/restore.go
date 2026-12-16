@@ -498,6 +498,7 @@ func (s *Server) restoreOne(parent context.Context, t *store.OpenTab) {
 		out.outcome = "cancelled:revoked"
 		return
 	}
+	s.broadcastSessionState(sess)
 	if sess.CurrentPersistence() == store.PersistHerdr {
 		s.startHerdrWatch(sess, h)
 	}

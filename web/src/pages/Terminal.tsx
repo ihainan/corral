@@ -65,7 +65,7 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { countSummaryAgents, noteSessions, paneName, readAt, sessionAgents, waitingAgents } from '../terminal/agents'
+import { beginSessionsFetch, countSummaryAgents, noteSessions, paneName, readAt, sessionAgents, waitingAgents } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
 import { screenReaderOn, useScreenReader } from '../terminal/screenReader'
@@ -668,11 +668,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       return
     }
     const gen = authGen()
+    const reqId = beginSessionsFetch()
+    const fetchedAt = Date.now()
     let at = 0
-    api<SessionInfo[]>('GET', '/api/sessions', undefined, { onResponse: (r) => (at = readAt(r)) })
+    let instance: string | null = null
+    api<SessionInfo[]>('GET', '/api/sessions', undefined, {
+      onResponse: (r) => {
+        at = readAt(r)
+        instance = r.headers.get('X-Corral-Instance')
+      },
+    })
       .then((list) => {
         if (!guard.acceptFetch(seq) || gen !== authGen()) return
-        noteSessions(list, at)
+        noteSessions(list, at, { reqId, fetchedAt, instance, signedIn: gen })
         const s = list.find((x) => x.id === id)
         if (s) {
           setInfo(s)
@@ -2980,11 +2988,20 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     setSessionsFailed(false)
     setSessions(null)
     const gen = authGen()
+    const reqId = beginSessionsFetch()
+    const fetchedAt = Date.now()
     let at = 0
-    api<SessionInfo[]>('GET', '/api/sessions', undefined, { signal: ctl.signal, onResponse: (r) => (at = readAt(r)) })
+    let instance: string | null = null
+    api<SessionInfo[]>('GET', '/api/sessions', undefined, {
+      signal: ctl.signal,
+      onResponse: (r) => {
+        at = readAt(r)
+        instance = r.headers.get('X-Corral-Instance')
+      },
+    })
       .then((l) => {
         if (seq !== sessionsMenuSeq.current || gen !== authGen() || ctl.signal.aborted) return
-        noteSessions(l, at)
+        noteSessions(l, at, { reqId, fetchedAt, instance, signedIn: gen })
         setSessions(l.filter((x) => isActiveSessionState(x.state)).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)))
       })
       .catch(() => {

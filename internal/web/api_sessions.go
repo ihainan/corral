@@ -716,6 +716,7 @@ func (s *Server) openSession(ctx context.Context, w http.ResponseWriter, r *http
 		writeError(w, http.StatusNotFound, "not_found", "no such host")
 		return
 	}
+	s.broadcastSessionState(sess)
 	if sess.CurrentPersistence() == store.PersistHerdr {
 		s.startHerdrWatch(sess, h)
 	}
@@ -1867,6 +1868,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 				s.audit(r, "session.rename", sess.HostName, map[string]any{
 					"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldDisplay, "to": rawName, "remote": false,
 				})
+				s.broadcastSessionState(sess)
 				writeJSON(w, http.StatusOK, sess.Info())
 				return
 			}
@@ -1985,6 +1987,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 			s.audit(r, "session.rename", sess.HostName, map[string]any{
 				"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldName, "to": finalName, "remote": true,
 			})
+			s.broadcastSessionState(sess)
 			writeJSON(w, http.StatusOK, sess.Info())
 		})
 		switch {
@@ -2013,6 +2016,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 			s.audit(r, "session.rename", sess.HostName, map[string]any{
 				"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldDisplay, "to": name, "remote": false,
 			})
+			s.broadcastSessionState(sess)
 			writeJSON(w, http.StatusOK, sess.Info())
 			return
 		}
@@ -2084,6 +2088,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "session.rename", sess.HostName, map[string]any{
 			"session": sess.ID, "persistence": sess.CurrentPersistence(), "mux_session": muxKey, "from": oldDisplay, "to": name, "remote": false,
 		})
+		s.broadcastSessionState(sess)
 		writeJSON(w, http.StatusOK, sess.Info())
 	default:
 		name := strings.TrimSpace(b.Name)
@@ -2096,6 +2101,7 @@ func (s *Server) apiRenameSession(w http.ResponseWriter, r *http.Request) {
 		s.audit(r, "session.rename", sess.HostName, map[string]any{
 			"session": sess.ID, "persistence": sess.CurrentPersistence(), "from": oldDisplay, "to": name, "remote": false,
 		})
+		s.broadcastSessionState(sess)
 		writeJSON(w, http.StatusOK, sess.Info())
 	}
 }

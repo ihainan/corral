@@ -650,6 +650,10 @@ func (h *eventHub) BroadcastSessionState(userID, hostID int64, sessionID string,
 	if len(subs) == 0 {
 		return
 	}
+	reasonCode := ev.ReasonCode
+	if reasonCode == "" && ev.State == term.StateClosed && ev.Reason == term.ReasonShutdown {
+		reasonCode = "server_shutdown"
+	}
 	payload, err := json.Marshal(struct {
 		T           string `json:"t"`
 		Session     string `json:"session"`
@@ -667,7 +671,7 @@ func (h *eventHub) BroadcastSessionState(userID, hostID int64, sessionID string,
 		Attempt:     ev.Attempt,
 		NextRetryAt: ev.NextRetryAt,
 		Reason:      ev.Reason,
-		ReasonCode:  ev.ReasonCode,
+		ReasonCode:  reasonCode,
 	})
 	if err != nil {
 		return
@@ -1434,10 +1438,15 @@ func (h *eventHub) HandleAgentChanged(hostIDs []int64, ev proto.AgentChangedEven
 	relocKeys := make(map[convoBindKey]struct{})
 	pendingHints := make(map[coalesceKey]struct{})
 	var deferredReqs []deferredWakeReq
+	type hostOwner struct {
+		ownerID int64
+		hostID  int64
+	}
+	var tmuxNudges []hostOwner
+	hasPIDChange := len(ev.AddedPIDs) > 0 || len(ev.RemovedPIDs) > 0
 
 	for hid, users := range usersByHost {
 		for uid := range users {
-			needAgents := false
 			var unmatchedLogs []string
 			var unmatchedAddedPIDs []int
 			directMatched := make(map[convoBindKey]struct{})
@@ -1459,11 +1468,8 @@ func (h *eventHub) HandleAgentChanged(hostIDs []int64, ev proto.AgentChangedEven
 						matched = true
 					}
 				}
-				if !matched {
-					needAgents = true
-					if logPath != "" {
-						unmatchedLogs = append(unmatchedLogs, logPath)
-					}
+				if !matched && logPath != "" {
+					unmatchedLogs = append(unmatchedLogs, logPath)
 				}
 			}
 
@@ -1487,7 +1493,6 @@ func (h *eventHub) HandleAgentChanged(hostIDs []int64, ev proto.AgentChangedEven
 				if !matched && pid > 0 {
 					unmatchedAddedPIDs = append(unmatchedAddedPIDs, pid)
 				}
-				needAgents = true
 			}
 
 			// An unmatched log path or unmatched added PID wakes each of this
@@ -1551,15 +1556,16 @@ func (h *eventHub) HandleAgentChanged(hostIDs []int64, ev proto.AgentChangedEven
 						relocKeys[convoBindKey{sessionID: b.sessionID, pane: b.pane}] = struct{}{}
 					}
 				}
-				needAgents = true
 			}
 
-			if needAgents {
-				pendingHints[coalesceKey{
-					kind:   "agents",
-					userID: uid,
-					hostID: hid,
-				}] = struct{}{}
+			// Do NOT emit {"t":"agents"} directly from raw corrald PID/log events:
+			// short-lived subprocesses produce 1-second AddedPIDs/RemovedPIDs pairs
+			// and streaming log writes from unopened agents do not change /api/sessions.
+			// Instead, herdr pushes semantic diffs via watchHerdr, and PID additions/
+			// removals nudge tmuxWatch so real tmux agent additions/exits still notify
+			// promptly (and only when semanticTmuxSummary actually changes).
+			if hasPIDChange {
+				tmuxNudges = append(tmuxNudges, hostOwner{ownerID: uid, hostID: hid})
 			}
 		}
 	}
@@ -1624,6 +1630,11 @@ func (h *eventHub) HandleAgentChanged(hostIDs []int64, ev proto.AgentChangedEven
 
 	for ck := range pendingHints {
 		h.enqueueHint(ck)
+	}
+	if h.s != nil {
+		for _, target := range tmuxNudges {
+			h.s.nudgeTmuxWatchForHost(target.ownerID, target.hostID)
+		}
 	}
 }
 
