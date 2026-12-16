@@ -23,11 +23,11 @@ const MIN_MOVE = 2
 const EASE = 'cubic-bezier(0.2, 0, 0, 1)'
 
 // Hold a newly inserted row invisible while existing rows slide out of its
-// slot, crossing opacity 0.5 only after the 150 ms slide has landed.
-const FADE_AFTER_SLIDE_MS = 220
+// slot, starting the fade strictly after the 150 ms slide has landed.
+const FADE_AFTER_SLIDE_MS = 230
 const FADE_AFTER_SLIDE_FRAMES: Keyframe[] = [
   { opacity: 0, offset: 0 },
-  { opacity: 0, offset: 0.55, easing: 'ease-out' },
+  { opacity: 0, offset: 0.68, easing: 'ease-out' },
   { opacity: 1, offset: 1 },
 ]
 
@@ -202,29 +202,57 @@ export function useFlip(box: RefObject<HTMLElement | null>, quiet?: unknown) {
 
     // Relative order is unchanged and no slide/fade is running: slide visible
     // moved rows and fade in newly inserted visible rows after the slide clears.
+    // Verify at t = 0 that no consecutive visible rows' boxes intersect (e.g. a
+    // parent row grew taller above a sliding child row, or one row exceeded
+    // `far` while neighbors slide); if any would overlap, skip sliding so rows
+    // never paint text over text.
     const far = view.height
-    let anySliding = false
+    const slides: { el: HTMLElement; d: number }[] = []
     const toFadeMoved: HTMLElement[] = []
+    let skipSlides = false
+    let prevStartBottom = -Infinity
     for (let k = 0; k < existIdx.length; k++) {
       const i = existIdx[k]
       const from = existFrom[k]
       const to = tos[i]
       const d = from - to
-      if (Math.abs(d) < MIN_MOVE || Math.abs(d) > far) continue
       const el = els[i]
-      if (!inView(to, el) && !inView(from, el)) continue
-      if (el.dataset.flipFade !== undefined) {
-        toFadeMoved.push(el)
-        continue
+      const vis = inView(to, el) || inView(from, el)
+      let startY = to
+      if (vis && Math.abs(d) >= MIN_MOVE) {
+        if (Math.abs(d) > far) {
+          skipSlides = true
+          break
+        }
+        if (el.dataset.flipFade !== undefined) {
+          toFadeMoved.push(el)
+        } else {
+          slides.push({ el, d })
+          startY = from
+        }
       }
-      el.animate([{ transform: `translateY(${d}px)` }, { transform: 'none' }], { duration: MOVE_MS, easing: EASE, id: FLIP })
-      active.current.add(el)
-      anySliding = true
+      if (vis && el.dataset.flipFade === undefined) {
+        if (startY < prevStartBottom - 0.5) {
+          skipSlides = true
+          break
+        }
+        const end = startY + el.offsetHeight
+        if (end > prevStartBottom) prevStartBottom = end
+      }
     }
 
-    for (const el of toFadeMoved) {
-      fadeIn(el, anySliding)
-      active.current.add(el)
+    let anySliding = false
+    if (!skipSlides) {
+      for (const s of slides) {
+        s.el.animate([{ transform: `translateY(${s.d}px)` }, { transform: 'none' }], { duration: MOVE_MS, easing: EASE, id: FLIP })
+        active.current.add(s.el)
+        anySliding = true
+      }
+
+      for (const el of toFadeMoved) {
+        fadeIn(el, anySliding)
+        active.current.add(el)
+      }
     }
 
     for (const i of newIdx) {

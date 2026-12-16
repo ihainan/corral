@@ -296,6 +296,33 @@ func summarizeLocated(l convoLocated, sock string) []locateSummary {
 func startCountingCorraldSSH(t *testing.T, extraEnv ...string) (*testutil.SSHServer, string, *atomic.Int32) {
 	t.Helper()
 	home := t.TempDir()
+	// Isolate TMUX_TMPDIR (and runtime temp dir) from the host developer machine
+	// so corrald and fallback tmux commands never connect to a real user tmux
+	// server on /tmp/tmux-<uid>/default.
+	hasEnvKey := func(k string) bool {
+		prefix := k + "="
+		for _, kv := range extraEnv {
+			if strings.HasPrefix(kv, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	env := append([]string(nil), extraEnv...)
+	if !hasEnvKey("TMUX_TMPDIR") {
+		tmuxTmp := filepath.Join(home, "tmux-tmp")
+		if err := os.MkdirAll(tmuxTmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		env = append(env, "TMUX_TMPDIR="+tmuxTmp)
+	}
+	if !hasEnvKey("XDG_RUNTIME_DIR") {
+		xdgDir := filepath.Join(home, "xdg-run")
+		if err := os.MkdirAll(xdgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		env = append(env, "XDG_RUNTIME_DIR="+xdgDir)
+	}
 	srv := testutil.StartSSHServer(t, "alice", "alice-pass", home)
 	isLocateOrTails := func(cmd string) bool {
 		return strings.Contains(cmd, "hostnow=") ||
@@ -308,7 +335,7 @@ func startCountingCorraldSSH(t *testing.T, extraEnv ...string) (*testutil.SSHSer
 	}
 	realExec := testutil.ShellExec(home, func(cmd string) bool {
 		return isCorraldLifecycle(cmd) || isLocateOrTails(cmd)
-	}, extraEnv...)
+	}, env...)
 
 	var nonCorraldExecs atomic.Int32
 	srv.HandleExec(func(cmd string) func(ch ssh.Channel) {

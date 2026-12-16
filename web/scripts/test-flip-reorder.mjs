@@ -299,9 +299,9 @@ function sampleFrame(root) {
   });
   const overlaps = [];
   for (let i = 0; i < entries.length; i++) {
-    if (entries[i].opacity <= 0.5) continue;
+    if (entries[i].opacity <= 0.01) continue;
     for (let j = i + 1; j < entries.length; j++) {
-      if (entries[j].opacity <= 0.5) continue;
+      if (entries[j].opacity <= 0.01) continue;
       let hit = false;
       for (const ra of entries[i].rects) {
         for (const rb of entries[j].rects) {
@@ -559,6 +559,105 @@ window.__runFlipScenario = async function(scenario, width) {
     : (scenario === 'perf-1000-reverse' || scenario === 'perf-1000-block-swap') ? 'perf' : 'agent';
   const { root, runFlip } = await getSettledRunner(kind, width);
   const q = 'sc-' + (++__settled.seq);
+
+  // Pinned flat list (phone/tablet/desktop) with two parent groups that each
+  // have sub-agent + background-task child rows + an idle-fold row: reorder the
+  // two parent groups and sample every frame.
+  if (scenario === 'pinned-flat-reorder-with-children') {
+    root.classList.add('is-flat');
+    root.innerHTML = '';
+    const gEl = document.createElement('div');
+    gEl.className = 'convo-list-group';
+    gEl.dataset.group = 'convo.group.pinned';
+
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.className = 'convo-list-head is-section';
+    head.dataset.flip = 'g:convo.group.pinned';
+    head.dataset.flipFade = '';
+    head.innerHTML = '<span class="convo-list-slabel">Pinned</span><span class="convo-list-gcount">2</span>';
+    gEl.appendChild(head);
+
+    const makeFlatGroup = (key, title, when, kids, foldText) => {
+      const p = makeAgentRowEl({ key, title, when, sub: 'Active workspace' });
+      const wrap = document.createElement('div');
+      wrap.className = 'convo-list-children';
+      for (const c of kids) {
+        const cEl = document.createElement('div');
+        cEl.className = 'convo-list-item is-nested is-child is-single';
+        cEl.dataset.flip = c.task ? ('m:' + key + ':' + c.key) : ('c:' + key + ':' + c.key);
+        cEl.innerHTML =
+          '<button type="button" class="convo-list-row is-nested is-child">' +
+            '<span class="convo-list-text"><span class="convo-list-line">' +
+              '<span class="convo-list-title mux-name">' + c.title + '</span>' +
+              '<span class="convo-list-when"><span class="convo-list-when-t">' + c.when + '</span></span>' +
+            '</span></span>' +
+          '</button>';
+        wrap.appendChild(cEl);
+      }
+      if (foldText) {
+        const fEl = document.createElement('div');
+        fEl.className = 'convo-list-item is-nested is-child is-single is-idle-fold';
+        fEl.dataset.flip = 'f:' + key;
+        fEl.innerHTML = '<button type="button" class="convo-list-row is-nested is-child is-idle-fold"><span class="convo-idle-fold-label">' + foldText + '</span></button>';
+        wrap.appendChild(fEl);
+      }
+      return [p, wrap];
+    };
+
+    const [pA, kidsA] = makeFlatGroup('pin-a', 'Pinned Agent Alpha', '4m', [
+      { key: 'a-sub1', title: 'subagent-inspect-layout-metrics', when: '6m' },
+      { key: 'a-cmd1', task: true, title: 'go test ./internal/web', when: '5m' },
+    ], '2 completed');
+    const [pB, kidsB] = makeFlatGroup('pin-b', 'Pinned Agent Beta', 'Just now', [
+      { key: 'b-sub1', title: 'subagent-verify-markdown-html', when: '2m' },
+      { key: 'b-sub2', title: 'subagent-check-mobile-overflow', when: '1m' },
+      { key: 'b-cmd1', task: true, title: 'pnpm --dir web build', when: '1m' },
+    ]);
+    gEl.append(pA, kidsA, pB, kidsB);
+    root.appendChild(gEl);
+    runFlip(q);
+
+    // Reorder: move Pinned Agent Beta + its children above Pinned Agent Alpha.
+    gEl.insertBefore(pB, pA);
+    gEl.insertBefore(kidsB, pA);
+    runFlip(q);
+    const res = await watchFrames(root, 260);
+    root.classList.remove('is-flat');
+    return res;
+  }
+
+  // Height growth above child rows (order-preserving): parent row grows taller
+  // (e.g. gains a blocked prompt line) while children below shift down. Must
+  // never slide child text over the parent's newly added second line.
+  if (scenario === 'parent-height-growth-above-child') {
+    buildAgentGroupsDom(root, [
+      {
+        id: 'proj-grow',
+        label: 'height-growth-check',
+        rows: [
+          {
+            key: 'grow-parent',
+            title: 'parent-row-that-gains-extra-lines',
+            when: '1m',
+            sub: 'Idle',
+            children: [
+              { key: 'grow-child-1', title: 'child-row-directly-below-parent', when: '2m', sub: 'Running background check' },
+              { key: 'grow-child-2', title: 'child-row-second-below-parent', when: '3m', sub: 'Waiting for completion' },
+            ],
+          },
+        ],
+      },
+    ]);
+    runFlip(q);
+    const parentText = root.querySelector('[data-flip="r:grow-parent"] .convo-list-text');
+    const extra = document.createElement('span');
+    extra.className = 'convo-list-now is-blocked';
+    extra.textContent = 'Needs approval: run integration verification suite on host';
+    parentText.appendChild(extra);
+    runFlip(q);
+    return await watchFrames(root, 260);
+  }
 
   if (scenario === 'group-and-children-swap') {
     buildAgentGroupsDom(root, [
@@ -1080,6 +1179,19 @@ window.__runFlipScenario = async function(scenario, width) {
         assert.ok(op >= 0.4, `${vp.w}px group swap must never hide row ${k} (minOpacity=${op})`)
       }
       assert.ok(gSwap.restAllOpaque, `${vp.w}px group swap must settle cleanly`)
+
+      // 1b. Pinned flat section reorder with two parent+child groups: zero overlap on every frame.
+      const pinSwap = await evalJson(`window.__runFlipScenario('pinned-flat-reorder-with-children', ${vp.w})`)
+      assert.ok(pinSwap.frameCount >= 5, `${vp.w}px pinned flat swap must sample multiple frames`)
+      assert.equal(pinSwap.overlapFrames, 0, `${vp.w}px pinned flat swap overlapped: ${JSON.stringify(pinSwap.firstOverlap)}`)
+      assert.equal(pinSwap.slidKeys.length, 0, `${vp.w}px pinned flat swap must not slide rows on reorder`)
+      assert.ok(pinSwap.restAllOpaque, `${vp.w}px pinned flat swap must settle cleanly`)
+
+      // 1c. Parent row height growth above child rows: zero text overlap on every frame.
+      const growRes = await evalJson(`window.__runFlipScenario('parent-height-growth-above-child', ${vp.w})`)
+      assert.ok(growRes.frameCount >= 5, `${vp.w}px parent height growth must sample multiple frames`)
+      assert.equal(growRes.overlapFrames, 0, `${vp.w}px parent height growth overlapped: ${JSON.stringify(growRes.firstOverlap)}`)
+      assert.ok(growRes.restAllOpaque, `${vp.w}px parent height growth must settle cleanly`)
 
       // 2. Parent+child block swap inside same group: NO slide, zero overlap.
       const pSwap = await evalJson(`window.__runFlipScenario('parent-children-swap', ${vp.w})`)

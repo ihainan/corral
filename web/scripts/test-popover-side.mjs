@@ -25,7 +25,7 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 import { appDist } from './app-dist.mjs'
-import { testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+import { testBrowserFlags, waitGeometryStable, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const webDir = resolve(here, '..')
@@ -559,10 +559,17 @@ if (!chromeBin || typeof WebSocket !== 'function') {
 
 const distDir = await appDist()
 const mock = createMockServer()
+const apiDelayMs = Number(process.env.CORRAL_TEST_API_DELAY_MS || '0')
 const server = http.createServer((req, res) => {
+  const url = new URL(req.url || '/', 'http://127.0.0.1')
+  if (url.pathname.startsWith('/api/') && url.pathname !== '/api/_test/state' && apiDelayMs > 0) {
+    setTimeout(() => {
+      mock.handler(req, res)
+    }, apiDelayMs)
+    return
+  }
   const handled = mock.handler(req, res)
   if (handled !== null) return
-  const url = new URL(req.url || '/', 'http://127.0.0.1')
   const rel = url.pathname === '/' ? '/index.html' : url.pathname
   const filePath = join(distDir, rel)
   const target = existsSync(filePath) && !filePath.endsWith('/') ? filePath : join(distDir, 'index.html')
@@ -621,8 +628,12 @@ try {
 
   let msgId = 1
   const pending = new Map()
+  const loadWaiters = []
   ws.addEventListener('message', (ev) => {
     const data = JSON.parse(String(ev.data))
+    if (data.method === 'Page.loadEventFired') {
+      while (loadWaiters.length) loadWaiters.shift()()
+    }
     if (data.id && pending.has(data.id)) {
       const { resolve: res, reject: rej } = pending.get(data.id)
       pending.delete(data.id)
@@ -630,6 +641,19 @@ try {
       else res(data.result)
     }
   })
+  const waitLoadEvent = (timeoutMs = 15_000) =>
+    new Promise((res, rej) => {
+      const done = () => {
+        clearTimeout(timer)
+        res()
+      }
+      const timer = setTimeout(() => {
+        const idx = loadWaiters.indexOf(done)
+        if (idx >= 0) loadWaiters.splice(idx, 1)
+        rej(new Error(`Timed out waiting for Page.loadEventFired after ${timeoutMs}ms`))
+      }, timeoutMs)
+      loadWaiters.push(done)
+    })
   const send = (method, params = {}) =>
     new Promise((res, rej) => {
       const id = msgId++
@@ -643,6 +667,10 @@ try {
   await send('Runtime.enable')
   await send('DOM.enable')
   await send('Page.bringToFront')
+  const cpuThrottle = Number(process.env.CORRAL_TEST_CPU_THROTTLE || '0')
+  if (Number.isFinite(cpuThrottle) && cpuThrottle > 1) {
+    await send('Emulation.setCPUThrottlingRate', { rate: cpuThrottle })
+  }
 
   const evalJson = async (expr) => {
     const res = await send('Runtime.evaluate', {
@@ -674,16 +702,35 @@ try {
   }
 
   const clickSelector = async (sel, label) => {
-    const rect = await waitFor(
+    await waitFor(
+      `(() => {
+        const el = document.querySelector(${JSON.stringify(sel)});
+        if (!el) return false;
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      })()`,
+      `visible ${label || sel}`,
+    )
+    // Wait for scrollIntoView's scroll event and any concurrent layout shift to settle
+    // across two animation frames before capturing coordinates and clicking.
+    const rect = await waitGeometryStable(
+      evalJson,
       `(() => {
         const el = document.querySelector(${JSON.stringify(sel)});
         if (!el) return null;
-        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) return null;
-        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+        return {
+          left: Math.round(r.left * 2) / 2,
+          right: Math.round(r.right * 2) / 2,
+          top: Math.round(r.top * 2) / 2,
+          bottom: Math.round(r.bottom * 2) / 2,
+          width: Math.round(r.width * 2) / 2,
+          height: Math.round(r.height * 2) / 2,
+        };
       })()`,
-      `visible ${label || sel}`,
+      `stable ${label || sel}`,
     )
     await realClick(rect.left + rect.width / 2, rect.top + rect.height / 2)
     return rect
@@ -755,12 +802,22 @@ try {
     })()`)
   }
 
+  const navigateAndWait = async (path, label) => {
+    const loaded = waitLoadEvent()
+    await send('Page.navigate', { url: `${baseUrl}${path}` })
+    await loaded
+    const targetPath = new URL(path, baseUrl).pathname
+    await waitFor(
+      `location.pathname === ${JSON.stringify(targetPath)} && document.readyState === 'complete' && Boolean(document.getElementById('root')?.firstElementChild)`,
+      label,
+    )
+  }
+
   const goto = async (path, { lang, theme, seedAgentTabs = false }) => {
     await setAppState({ lang, theme })
     const curOrigin = await evalJson(`location.origin`)
     if (curOrigin !== baseUrl) {
-      await send('Page.navigate', { url: `${baseUrl}${path}` })
-      await waitFor(`document.readyState === 'complete' && Boolean(document.getElementById('root')?.firstElementChild)`, `boot ${path}`)
+      await navigateAndWait(path, `boot ${path}`)
     }
     await evalJson(`(() => {
       localStorage.setItem('corral.theme', ${JSON.stringify(theme)});
@@ -770,8 +827,7 @@ try {
       return true;
     })()`)
     if (seedAgentTabs) await seedTabs()
-    await send('Page.navigate', { url: `${baseUrl}${path}` })
-    await waitFor(`document.readyState === 'complete' && Boolean(document.getElementById('root')?.firstElementChild)`, `load ${path}`)
+    await navigateAndWait(path, `load ${path}`)
   }
 
   const captureShot = async (name) => {
@@ -782,7 +838,8 @@ try {
   }
 
   const assertMenuGeometry = async ({ label, btnRect, menuSel = '.menu[role="menu"]', margin = 8, checkNotCoverRail = false, expectSide = null }) => {
-    const geom = await waitFor(
+    const geom = await waitGeometryStable(
+      evalJson,
       `(() => {
         const m = document.querySelector(${JSON.stringify(menuSel)});
         if (!m) return null;
@@ -791,7 +848,14 @@ try {
         const railEl = document.querySelector('.wb-rail');
         const rail = railEl ? railEl.getBoundingClientRect() : null;
         return {
-          menu: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+          menu: {
+            left: Math.round(r.left * 2) / 2,
+            right: Math.round(r.right * 2) / 2,
+            top: Math.round(r.top * 2) / 2,
+            bottom: Math.round(r.bottom * 2) / 2,
+            width: Math.round(r.width * 2) / 2,
+            height: Math.round(r.height * 2) / 2,
+          },
           rail: rail && rail.width > 0 ? { left: rail.left, right: rail.right, width: rail.width } : null,
           vw: window.visualViewport ? window.visualViewport.width : window.innerWidth,
           vl: window.visualViewport ? window.visualViewport.offsetLeft : 0,
@@ -799,6 +863,7 @@ try {
         };
       })()`,
       `positioned ${label} (${menuSel})`,
+      10_000,
     )
 
     const { menu, rail, vw, vl, vh } = geom
@@ -1099,7 +1164,10 @@ try {
 
         // --- B. Hosts page: help menu, sort menu (when present), and row `⋯` menu ---
         await goto('/hosts', { lang, theme })
-        await waitFor(`Boolean(document.querySelector('.hosts-help-btn'))`, `${tag}: hosts page loaded`)
+        await waitFor(
+          `Boolean(document.querySelector('.hosts-help-btn')) && Boolean(document.querySelector('.hosts-row-more:not(.is-sr-focus)'))`,
+          `${tag}: hosts page and rows loaded`,
+        )
         {
           const btnRect = await clickSelector('.hosts-help-btn', `${tag}: hosts help menu`)
           await assertMenuGeometry({ label: `${tag}/hosts-help`, btnRect })
@@ -1146,7 +1214,17 @@ try {
         // --- D. Admin users page: user row `⋯` ---
         await goto('/admin/users', { lang, theme })
         const adminRowSel = '.desk-col-menu .icon-btn, .row-actions .icon-btn'
-        await waitFor(`(() => { const el = document.querySelector(${JSON.stringify(adminRowSel)}); return Boolean(el && el.getBoundingClientRect().width > 0); })()`, `${tag}: admin users loaded`)
+        // Wait for both user rows AND the concurrent CorraldPolicyStatus banner (.admin-policy)
+        // that renders above the list; otherwise .admin-policy mounting between measurement and
+        // click shifts the row down ~90px and causes the click to miss .icon-btn.
+        await waitFor(
+          `(() => {
+            const el = document.querySelector(${JSON.stringify(adminRowSel)});
+            const policy = document.querySelector('.admin-policy');
+            return Boolean(el && el.getBoundingClientRect().width > 0 && policy && policy.getBoundingClientRect().height > 0);
+          })()`,
+          `${tag}: admin users and policy banner loaded`,
+        )
         {
           // On desktop table view, selecting a row opens the right-hand detail aside and shifts the table;
           // select the row first so the ⋯ button is visible and stationary before clicking it.
@@ -1183,6 +1261,7 @@ try {
     checks++
   }
 
+  assert.ok(checks >= 80, `popover-side: expected at least 80 geometry assertions, got ${checks}`)
   console.log(`popover-side: real Chromium E2E passed (${checks} menu geometry assertions across 390/820/1440 x zh-CN/en)`)
 } finally {
   try {

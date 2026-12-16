@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Download, Eye, FileCode2, BookOpen, RotateCw, WrapText } from 'lucide-react'
 import { api, ApiError, errorText } from '../api'
 import { t } from '../i18n'
@@ -7,6 +7,7 @@ import { isDark, usePrefs } from '../prefs'
 import { local } from '../storage'
 import { PreviewCodeBody } from './Code'
 import { Markdown } from './markdown'
+import { resolvePreviewImageApiUrl } from './htmlSanitize'
 import { FileTools, fileWhere, useDownload } from './picture'
 import { FileTypeIcon } from './fileIcons'
 import { formatSize } from './FilesDialog'
@@ -253,6 +254,7 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
   const asSource = !!read && read.text !== '' && !previewing
   const knownSize = read?.size ?? errorSize ?? size
   const bodyDark = docked ? isDark() : isDark() || (typeof document !== 'undefined' && document.documentElement.classList.contains('term-dark'))
+  const resolvePreviewImage = useCallback((rel: string) => resolvePreviewImageApiUrl(sid, path, rel), [sid, path])
   const band = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const b = box.current
@@ -349,7 +351,9 @@ export function TextPreview({ sid, path, size, tail = false, lines: at0, onClose
         ) : read.text === '' ? (
           <p className="picture-note hint">{t('preview.empty')}</p>
         ) : md && !source ? (
-          <div className="text-preview-md convo-md"><Markdown text={read.text} soft /></div>
+          <div className="text-preview-md convo-md">
+            <Markdown text={read.text} soft allowHtml dark={bodyDark} resolveImageSrc={resolvePreviewImage} />
+          </div>
         ) : htmlTooLarge ? (
           <div className="picture-note" role="alert">
             <p>{t('preview.htmlTooLarge')}</p>

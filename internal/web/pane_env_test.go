@@ -1014,14 +1014,7 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	}
 
 	// Keep the tmux socket path short (<108 bytes sun_path limit even when GOTMPDIR is long).
-	tmuxTmp, err := os.MkdirTemp("/tmp", "ctm-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(tmuxTmp, 0o700); err != nil {
-		_ = os.RemoveAll(tmuxTmp)
-		t.Fatal(err)
-	}
+	tmuxTmp := mkTestTmuxTmpDir(t)
 	sockName := fmt.Sprintf("ct-%d-%d", os.Getpid(), time.Now().UnixNano()%1000000)
 	runTmux := func(args ...string) string {
 		t.Helper()
@@ -1044,12 +1037,14 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	// 1. Session "work" with window "normal", and session "other" with a window
 	//    literally named "work" (the exact window-target trap for '=work').
 	runTmux("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "normal",
-		"sh", "-c", "export CORRAL_WORK_VAR=from-work; exec sleep 60")
+		"sh", "-c", tmuxParentWatchShell("export CORRAL_WORK_VAR=from-work"),
+		";", "set-option", "-g", "exit-empty", "on",
+		";", "set-option", "-g", "remain-on-exit", "off")
 	runTmux("new-session", "-d", "-s", "other", "-n", "work",
-		"sh", "-c", "export CORRAL_OTHER_SECRET=secret-from-other; exec sleep 60")
+		"sh", "-c", tmuxParentWatchShell("export CORRAL_OTHER_SECRET=secret-from-other"))
 	// Add a second window "shared" in "other" and link it into "work".
 	runTmux("new-window", "-d", "-t", "=other:", "-n", "shared",
-		"sh", "-c", "export CORRAL_LINKED_VAR=from-linked-win; exec sleep 60")
+		"sh", "-c", tmuxParentWatchShell("export CORRAL_LINKED_VAR=from-linked-win"))
 	runTmux("link-window", "-d", "-s", "=other:shared", "-t", "=work:")
 
 	otherID := runTmux("display-message", "-p", "-t", "=other:", "#{session_id}")
@@ -1260,7 +1255,7 @@ func TestTmuxPaneEnvAndInspectRealTmux(t *testing.T) {
 	h.srv.stopTmuxWatch(workSess)
 	runTmux("rename-session", "-t", "=work:", "archive")
 	runTmux("new-session", "-d", "-s", "work", "-n", "hijack",
-		"sh", "-c", "export CORRAL_HIJACK_SECRET=from-new-work; exec sleep 60")
+		"sh", "-c", tmuxParentWatchShell("export CORRAL_HIJACK_SECRET=from-new-work"))
 	newWorkPane := runTmux("display-message", "-p", "-t", "=work:hijack", "#{pane_id}")
 
 	// Explicit pane of the new "work" session -> refused with session_mismatch.
@@ -1379,10 +1374,7 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 		t.Skip("tmux not installed")
 	}
 
-	tmuxTmp, err := os.MkdirTemp("/tmp", "ctm-race-*")
-	if err != nil {
-		t.Fatal(err)
-	}
+	tmuxTmp := mkTestTmuxTmpDir(t)
 	sockName := fmt.Sprintf("cr-%d", os.Getpid())
 	runTmux := func(args ...string) string {
 		t.Helper()
@@ -1403,8 +1395,10 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 	})
 
 	runTmux("-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "main",
-		"sh", "-c", "export CORRAL_ORIG_WORK=from-orig-work; exec sleep 60")
-	runTmux("new-session", "-d", "-s", "keeper", "sleep 60")
+		"sh", "-c", tmuxParentWatchShell("export CORRAL_ORIG_WORK=from-orig-work"),
+		";", "set-option", "-g", "exit-empty", "on",
+		";", "set-option", "-g", "remain-on-exit", "off")
+	runTmux("new-session", "-d", "-s", "keeper", "sh", "-c", tmuxParentWatchShell(""))
 
 	home := t.TempDir()
 	bin := filepath.Join(home, ".local", "bin")
@@ -1550,7 +1544,7 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 	}
 	runTmux("rename-session", "-t", "=work:", "archive-1")
 	runTmux("new-session", "-d", "-s", "work", "-n", "hijack",
-		"sh", "-c", "export CORRAL_REPLACEMENT_SECRET=secret-in-replacement; exec sleep 60")
+		"sh", "-c", tmuxParentWatchShell("export CORRAL_REPLACEMENT_SECRET=secret-in-replacement"))
 	replacementID := runTmux("display-message", "-p", "-t", "=work:", "#{session_id}")
 
 	close(resolveResume)
@@ -1608,7 +1602,7 @@ func TestTmuxRealRenameAndFirstReadRaces(t *testing.T) {
 	}
 	// Create a brand new "work" session with a secret before the delayed unbound pane-env runs.
 	runTmux("new-session", "-d", "-s", "work", "-n", "new-hijack",
-		"sh", "-c", "export CORRAL_LATE_SECRET=must-never-leak; exec sleep 60")
+		"sh", "-c", tmuxParentWatchShell("export CORRAL_LATE_SECRET=must-never-leak"))
 	lateWorkID := runTmux("display-message", "-p", "-t", "=work:", "#{session_id}")
 	// Brief wait so `exec sleep 60` exports CORRAL_LATE_SECRET in /proc/<pid>/environ.
 	time.Sleep(100 * time.Millisecond)

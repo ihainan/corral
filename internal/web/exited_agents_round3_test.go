@@ -696,7 +696,7 @@ func mkShortSockDir(t *testing.T) string {
 // session and returns its exact server PID and a cleanup func that kills ONLY that PID.
 func startRound3IsolatedTmuxServer(t *testing.T, sockPath string, env []string) int {
 	t.Helper()
-	cmd := exec.Command("tmux", "-S", sockPath, "-f", "/dev/null", "new-session", "-d", "-s", "anchor", "sleep", "120")
+	cmd := exec.Command("tmux", "-S", sockPath, "-f", "/dev/null", "new-session", "-d", "-s", "anchor", "/bin/sh", "-c", tmuxParentWatchShell(""), ";", "set-option", "-g", "exit-empty", "on", ";", "set-option", "-g", "remain-on-exit", "off")
 	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("start isolated tmux server failed: %v\n%s", err, out)

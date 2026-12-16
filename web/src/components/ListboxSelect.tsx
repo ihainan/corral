@@ -502,6 +502,7 @@ export function ListboxSelect<T extends string = string>({
         aria-label={labelledBy ? undefined : label}
         aria-describedby={describedBy}
         aria-invalid={invalid || undefined}
+        data-option-count={options.length}
         title={title}
         disabled={disabled}
         onClick={() => (open ? close(false) : openMenu())}

@@ -2656,6 +2656,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           'mux live: NewAgentDialog ListboxSelect mounted with beta',
         )
         await waitHostsSynced()
+        await waitFor(
+          `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"]')) && document.getElementById('new-agent-session-select')?.getAttribute('data-option-count') === '4'`,
+          'mux live: NewAgentDialog hosts loaded and 4 existing options committed',
+        )
 
         // Finding 7 (desktop): aria-haspopup must be "listbox"
         assert.equal(
@@ -3378,7 +3382,10 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             if (Date.now() > deadline) throw new Error('hostsess E2E: the held host list was never served')
             await new Promise((r) => setTimeout(r, 80))
           }
-          await evalJson(`new Promise((r) => setTimeout(r, 400))`)
+          await waitFor(
+            `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"]'))`,
+            'hostsess E2E: late host list committed in NewAgentDialog',
+          )
           assert.equal(await evalJson(`document.getElementById('new-agent-dir-input')?.value || ''`), '/srv/typed-first', '[hostsess E2E] a typed folder survives the host list arriving late')
           await pressKey('Escape', 'Escape', 27)
           // (A typed folder asks first whether to discard it.)

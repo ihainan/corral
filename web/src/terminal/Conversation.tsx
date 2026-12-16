@@ -7422,7 +7422,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 split.foldedFailedCount,
               )
           return (
-            <div key={foldRowKey} className="convo-list-item is-nested is-child is-single is-idle-fold">
+            <div key={foldRowKey} data-flip={'f:' + ownerKey} className="convo-list-item is-nested is-child is-single is-idle-fold">
               <button
                 type="button"
                 className={'convo-list-row is-nested is-child is-idle-fold' + (canCollapse ? ' is-open' : '') + (hi === foldRowKey ? ' is-hi' : '')}

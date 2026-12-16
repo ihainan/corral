@@ -58,7 +58,7 @@ func startIsolatedTmuxServer(t *testing.T, extraEnv ...string) (sockPath string,
 	)
 	env = append(env, extraEnv...)
 
-	boot := exec.Command("tmux", "-L", sockName, "-f", "/dev/null", "new-session", "-d", "-s", "anchor", "/bin/sh", "-c", "sleep 300")
+	boot := exec.Command("tmux", "-L", sockName, "-f", "/dev/null", "new-session", "-d", "-s", "anchor", "/bin/sh", "-c", tmuxParentWatchShell(""), ";", "set-option", "-g", "exit-empty", "on", ";", "set-option", "-g", "remain-on-exit", "off")
 	boot.Env = env
 	if out, err := boot.CombinedOutput(); err != nil {
 		t.Fatalf("bootstrap isolated tmux failed: %v\n%s", err, out)

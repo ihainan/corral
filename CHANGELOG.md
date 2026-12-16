@@ -9,6 +9,8 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Added
 
+- **Sanitised inline HTML in Markdown file previews.** Previewing a README or Markdown file now renders common README HTML—centered logos and headers (`<p align="center">`, `<div align="center">`, `<h1>`–`<h6>`), rows of linked badges (`<a><img></a>`), theme-aware `<picture><source media="(prefers-color-scheme: dark)">` blocks that follow Corral's own light/dark theme, `<details><summary>`, `<kbd>`, `<sub>`/`<sup>`, and basic inline formatting—by parsing HTML directly into React elements from a strict allowlist (never `innerHTML`), resolving relative image paths through the existing session file preview API and stripping scripts, styles, embeds, event handlers, inline `style`, unsafe link schemes, and source `target`/`rel`.
+
 - **Past conversations are easier to find.** The **History** tab of the new-session window now lists every past conversation of all five agents, newest first and grouped by day, instead of only the most recent files.
   - Search by title or last message, and filter by agent, project and time. If that is not enough, search the text of the conversations. While nothing is found, Corral goes on to earlier ones for a while; it shows how far it has searched and lets you continue or stop.
   - Select a conversation to see how it began and its last turns before you resume it. If its folder no longer exists, Corral says so and you can still read it.

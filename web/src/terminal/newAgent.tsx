@@ -4195,7 +4195,7 @@ export function NewAgentDialog({
         dialogProps={{ 'data-touch-nofocus': '' } as HTMLAttributes<HTMLDivElement>}
         icon={parent ? <GitFork size={18} /> : tab === 'resume' ? <History size={18} /> : <Bot size={18} />}
       >
-      <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '')} onSubmit={submit} onKeyDown={onFormKeyDown}>
+      <form ref={formRef} className={'new-agent' + (isHistoryTab ? ' is-history' : '')} data-hosts-loaded={hostsLoaded ? '1' : '0'} onSubmit={submit} onKeyDown={onFormKeyDown}>
         {parent && (
           <p className="new-agent-parent">
             <GitFork size={14} aria-hidden="true" />

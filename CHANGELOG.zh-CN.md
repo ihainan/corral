@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:834f2ed5db08 -->
+<!-- i18n-source: CHANGELOG.md sha256:ca83401f38c9 -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -8,6 +8,8 @@
 ## [未发布]
 
 ### 新增
+
+- **Markdown 文件预览支持安全白名单行内 HTML。** 预览 README 或 Markdown 文件时，现可直接渲染常见 README 排版——居中 Logo 与标题（`<p align="center">`、`<div align="center">`、`<h1>`–`<h6>`）、成排徽章链接（`<a><img></a>`）、跟随 Corral 自身浅色/深色主题切换的 `<picture><source media="(prefers-color-scheme: dark)">`、`<details><summary>`、`<kbd>`、`<sub>`/`<sup>` 及常见行内格式；HTML 经纯 JS 词法与语法解析后按严格白名单直接渲染为 React 元素（不使用 `innerHTML`），相对路径图片按当前文件目录经既有文件预览接口加载，并剥离脚本、样式、嵌入元素、事件属性、行内 `style`、危险协议链接以及来源中的 `target`/`rel`。
 
 - **更容易找到以前的对话。** 新建会话窗口的**历史对话**标签现在列出五种智能体的全部历史对话，按天分组、最近的在前，不再只显示最近的一部分。
   - 可以按标题或最后一条消息搜索，并按智能体、项目和时间筛选；还找不到时可以查找对话正文。没有找到时 Corral 会接着往更早的对话查找一段时间，页面会显示已经查到哪里，可以继续或停止。

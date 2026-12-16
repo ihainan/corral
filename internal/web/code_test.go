@@ -34,6 +34,7 @@ func TestMain(m *testing.M) {
 		fakeCodeServer(os.Args[1:])
 		return
 	}
+	cleanupStaleTestTmuxSockets()
 	// Isolate per-pane flock runtime directories per test process so tests
 	// never touch the host's /run/user/<uid> or contend across parallel test
 	// shards sharing the same uid. Individual tests that test /run/user/<uid>

@@ -163,10 +163,10 @@ func TestTmuxStep2RealTmuxSendScreenAndOwnership(t *testing.T) {
 	shTmp := t.TempDir()
 	const sid = "11111111-2222-4333-8444-555555555555"
 
-	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep 60")
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "/bin/sh", "-c", tmuxParentWatchShell(""), ";", "set-option", "-g", "exit-empty", "on", ";", "set-option", "-g", "remain-on-exit", "off")
 	// Inactive pane %1 running `cat` (keeps foreground process & echoes typed keys).
 	pane1 := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "split-window", "-d", "-t", "work", "-P", "-F", "#{pane_id}", "cat")
-	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "other", "-x", "80", "-y", "24", "sleep 60")
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "other", "-x", "80", "-y", "24", "/bin/sh", "-c", tmuxParentWatchShell(""))
 
 	pane0 := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "work", "#{pane_id}")
 	meta := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", pane1, "#{socket_path} #{pid} #{session_id} #{pane_id} #{pane_pid} #{pane_tty}")
@@ -250,7 +250,7 @@ func TestTmuxStep2RealTmuxSendScreenAndOwnership(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "sleep 60")
+	runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "work", "-x", "80", "-y", "24", "/bin/sh", "-c", tmuxParentWatchShell(""), ";", "set-option", "-g", "exit-empty", "on", ";", "set-option", "-g", "remain-on-exit", "off")
 	restartedMeta := runIsolatedTmuxWeb(t, tmuxBin, socketName, tmpDir, "display-message", "-p", "-t", "work", "#{socket_path} #{pid} #{session_id} #{pane_id}")
 	rf := strings.Fields(restartedMeta)
 	if len(rf) < 4 || rf[1] == srvPID {

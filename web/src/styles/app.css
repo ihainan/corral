@@ -1817,6 +1817,7 @@ details.adv > .form { margin-top: 16px; }
 .text-preview-nums .is-marked { display: block; margin: 0 -10px 0 -16px; padding: 0 10px 0 16px; color: var(--term-accent-text); background: var(--term-accent-soft); }
 .text-preview-text code { font: inherit; background: none; padding: 0; }
 .text-preview-md { max-width: 760px; margin: 0 auto; padding: 20px 24px 32px; font-size: var(--fs-body); line-height: var(--lh-body); overflow-wrap: anywhere; }
+.text-preview-md img { max-width: 100%; height: auto; }
 .text-preview-md .md-table { max-width: 100%; overflow-x: auto; }
 .text-preview-md .md-table table { overflow-wrap: normal; }
 .text-preview-md .md-code { max-width: 100%; }

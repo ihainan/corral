@@ -732,6 +732,7 @@ async function runBrowserTests(bin) {
     await cdp('Page.enable')
     await cdp('Runtime.enable')
     const cpuThrottle = Number(process.env.CORRAL_TEST_CPU_THROTTLE || '0')
+    const longTaskScale = Number.isFinite(cpuThrottle) && cpuThrottle > 1 ? cpuThrottle : 1
     if (Number.isFinite(cpuThrottle) && cpuThrottle > 1) {
       await cdp('Emulation.setCPUThrottlingRate', { rate: cpuThrottle })
     }
@@ -894,7 +895,7 @@ async function runBrowserTests(bin) {
         setSize: firstRow?.getAttribute('aria-setsize'),
       };
     })()`)
-    assert.ok(h2Filter.maxLongTask < 350, `H2 filter max long task too high: ${h2Filter.maxLongTask}ms`)
+    assert.ok(h2Filter.maxLongTask < 350 * longTaskScale, `H2 filter max long task too high: ${h2Filter.maxLongTask}ms`)
     assert.equal(h2Filter.setSize, '245', `H2 filter expected 245 matches, got ${h2Filter.setSize}`)
 
     stage('Test A: H1 300KB TS Worker highlight')
@@ -957,7 +958,7 @@ async function runBrowserTests(bin) {
     assert.equal(h1.highlightState, 'ready', `H1: 300 KB TS highlight must reach ready state (got ${JSON.stringify(h1)})`)
     assert.ok(h1.spans > 200 && h1.spans < 5000, `H1: 300 KB TS visible chunk must be highlighted and bounded (got ${h1.spans} spans)`)
     assert.ok(h1.deepSpans > 200, `H1: scrolling down 300 KB TS must highlight deeper chunks (got ${h1.deepSpans} spans)`)
-    assert.ok(h1.maxLongTask < 500, `H1: 300 KB highlighting must not block main thread (got ${h1.maxLongTask}ms)`)
+    assert.ok(h1.maxLongTask < 500 * longTaskScale, `H1: 300 KB highlighting must not block main thread (got ${h1.maxLongTask}ms)`)
     // M3: Light UI + Dark Terminal -> preview body must ALSO be dark (matching dark dialog)!
     assert.equal(h1.previewBg, 'rgb(15, 17, 21)', `M3: preview body under light UI + dark terminal must be dark, got ${h1.previewBg}`)
     assert.equal(h1.dlgBg, 'rgb(26, 29, 35)', `M3: dialog shell under dark terminal must be dark, got ${h1.dlgBg}`)
@@ -1016,7 +1017,7 @@ async function runBrowserTests(bin) {
     assert.equal(r2SingleDesktop.highlightState, 'ready', `#2: 300 KB single-line JS highlight must reach ready state (got ${JSON.stringify(r2SingleDesktop)})`)
     assert.ok(r2SingleDesktop.spans > 50 && r2SingleDesktop.spans < 5000, `#2: 300 KB single-line JS must window highlighted spans (got ${r2SingleDesktop.spans})`)
     assert.ok(r2SingleDesktop.spansAfterScroll > 50 && r2SingleDesktop.spansAfterScroll < 5000, `#2: scrolling horizontally must keep bounded highlights (got ${r2SingleDesktop.spansAfterScroll})`)
-    assert.ok(r2SingleDesktop.maxLongTask < 100, `#2: 300 KB single-line JS max long task must be < 100ms (got ${r2SingleDesktop.maxLongTask}ms)`)
+    assert.ok(r2SingleDesktop.maxLongTask < 100 * longTaskScale, `#2: 300 KB single-line JS max long task must be < ${100 * longTaskScale}ms (got ${r2SingleDesktop.maxLongTask}ms)`)
 
     stage('Test A: #6 Worker HTTP 503 failure and backoff recovery')
     // #6: Worker script HTTP 503 failure -> stays plain text (no main-thread fallback, not cached),
@@ -1064,7 +1065,7 @@ async function runBrowserTests(bin) {
     await waitFor(`!document.querySelector('.text-preview-dialog')`, '#6 fail preview closed')
     assert.equal(r6Fail.highlightState, 'failed', `#6: failed Worker highlight must report failed state (got ${JSON.stringify(r6Fail)})`)
     assert.equal(r6Fail.spans, 0, '#6: large file must stay plain text (no main-thread fallback) when Worker fails to load')
-    assert.ok(r6Fail.maxLongTask < 100, `#6: failed Worker load must not freeze main thread (got ${r6Fail.maxLongTask}ms)`)
+    assert.ok(r6Fail.maxLongTask < 100 * longTaskScale, `#6: failed Worker load must not freeze main thread (got ${r6Fail.maxLongTask}ms)`)
 
     await fetch(`${baseUrl}/api/_test/config`, {
       method: 'POST',
@@ -1117,34 +1118,40 @@ async function runBrowserTests(bin) {
       const sendKey = (key, opts = {}) => {
         document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...opts }));
       };
+      const waitCond = async (fn, ms = 5000) => {
+        const end = performance.now() + ms;
+        while (performance.now() < end) {
+          if (fn()) return true;
+          await new Promise(r => setTimeout(r, 25));
+        }
+        return Boolean(fn());
+      };
       // ArrowDown -> beta-dir
       sendKey('ArrowDown');
-      await new Promise(r => setTimeout(r, 40));
+      await waitCond(() => document.activeElement?.closest('.files-row')?.getAttribute('data-name') === 'beta-dir');
       const afterDown = document.activeElement?.closest('.files-row')?.getAttribute('data-name');
       // ArrowUp -> alpha-dir
       sendKey('ArrowUp');
-      await new Promise(r => setTimeout(r, 40));
+      await waitCond(() => document.activeElement?.closest('.files-row')?.getAttribute('data-name') === 'alpha-dir');
       const afterUp = document.activeElement?.closest('.files-row')?.getAttribute('data-name');
       // ArrowRight -> expand alpha-dir
       sendKey('ArrowRight');
-      await new Promise(r => setTimeout(r, 150));
-      const nestedExists = !!list.querySelector('[data-row-key="/srv/sample/alpha-dir/nested.txt"]');
+      const nestedExists = await waitCond(() => !!list.querySelector('[data-row-key="/srv/sample/alpha-dir/nested.txt"]'));
       // ArrowLeft -> collapse alpha-dir
       sendKey('ArrowLeft');
-      await new Promise(r => setTimeout(r, 50));
+      await waitCond(() => !list.querySelector('[data-row-key="/srv/sample/alpha-dir/nested.txt"]'));
       const nestedAfterCollapse = !!list.querySelector('[data-row-key="/srv/sample/alpha-dir/nested.txt"]');
       // First-letter 'r' -> README.md
       sendKey('r');
-      await new Promise(r => setTimeout(r, 50));
+      await waitCond(() => document.activeElement?.closest('.files-row')?.getAttribute('data-name') === 'README.md');
       const afterR = document.activeElement?.closest('.files-row')?.getAttribute('data-name');
       // Shift+F10 -> opens row menu
       sendKey('F10', { shiftKey: true });
-      await new Promise(r => setTimeout(r, 80));
-      const menuOpen = !!document.querySelector('[role="menu"]');
+      const menuOpen = await waitCond(() => !!document.querySelector('[role="menu"]'));
       const menuItems = [...document.querySelectorAll('[role="menuitem"]')].map(el => el.textContent.trim());
       // Escape closes menu
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      await new Promise(r => setTimeout(r, 50));
+      await waitCond(() => !document.querySelector('[role="menu"]'));
       return { afterDown, afterUp, nestedExists, nestedAfterCollapse, afterR, menuOpen, menuItems };
     })()`)
     assert.equal(l1.afterDown, 'beta-dir', 'L1: ArrowDown must move to next row')
@@ -1191,8 +1198,12 @@ async function runBrowserTests(bin) {
     const hitsBeforeRetry = (await (await fetch(`${baseUrl}/api/_test/state`)).json()).forbiddenHits
     await evalJson(`document.querySelector('.files-tree-note .link-btn').focus()`)
     await sendCdpEnter()
-    await new Promise((r) => setTimeout(r, 150))
-    const hitsAfterRetry = (await (await fetch(`${baseUrl}/api/_test/state`)).json()).forbiddenHits
+    let hitsAfterRetry = hitsBeforeRetry
+    for (const retryDeadline = Date.now() + 5000; Date.now() < retryDeadline; ) {
+      hitsAfterRetry = (await (await fetch(`${baseUrl}/api/_test/state`)).json()).forbiddenHits
+      if (hitsAfterRetry > hitsBeforeRetry) break
+      await new Promise((r) => setTimeout(r, 30))
+    }
     const stayedInSample = await evalJson(`Boolean(document.querySelector('[data-name="alpha-dir"]'))`)
     assert.ok(hitsAfterRetry > hitsBeforeRetry, `#5: pressing Enter on inline Retry button must trigger subfolder retry (${hitsBeforeRetry} -> ${hitsAfterRetry})`)
     assert.equal(stayedInSample, true, '#5: Enter on inline Retry button must not navigate into another folder')
@@ -1283,7 +1294,11 @@ async function runBrowserTests(bin) {
       const sub1 = document.querySelector('.picture-dialog .dlg-sub')?.textContent || '';
       const nextBtn = document.querySelector('.picture-step.is-next');
       nextBtn?.click();
-      await new Promise(r => setTimeout(r, 120));
+      const nextDeadline = performance.now() + 5000;
+      while (performance.now() < nextDeadline) {
+        if (document.querySelector('.picture-dialog .dlg-title')?.textContent === 'shot-2.png') break;
+        await new Promise(r => setTimeout(r, 25));
+      }
       const title2 = document.querySelector('.picture-dialog .dlg-title')?.textContent || '';
       const eyebrow2 = document.querySelector('.picture-dialog .dlg-eyebrow')?.textContent || '';
       document.querySelector('.picture-dialog .dlg-close')?.click();
@@ -1487,7 +1502,7 @@ async function runBrowserTests(bin) {
         if (document.querySelector('.text-preview-wline')) break;
         await new Promise(r => setTimeout(r, 25));
       }
-      await new Promise(r => setTimeout(r, 200));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       const dlg = document.querySelector('.text-preview-dialog');
       const box = document.querySelector('.text-preview');
       const domNodes = dlg.querySelectorAll('*').length;
@@ -1511,7 +1526,7 @@ async function runBrowserTests(bin) {
     await waitFor(`!document.querySelector('.text-preview-dialog')`, '#1 phone log preview closed')
     assert.ok(r1PhoneLog.domNodes < 3000, `#1: 85k-line log on phone must virtualise DOM (got ${r1PhoneLog.domNodes} nodes)`)
     assert.ok(r1PhoneLog.wlines > 20 && r1PhoneLog.wlines < 500, `#1: 85k-line log must mount bounded wrapped lines (got ${r1PhoneLog.wlines})`)
-    assert.ok(r1PhoneLog.maxLongTask < 100, `#1: 85k-line log on phone max long task must be < 100ms (got ${r1PhoneLog.maxLongTask}ms)`)
+    assert.ok(r1PhoneLog.maxLongTask < 100 * longTaskScale, `#1: 85k-line log on phone max long task must be < ${100 * longTaskScale}ms (got ${r1PhoneLog.maxLongTask}ms)`)
     assert.ok(r1PhoneLog.maxNum > 10000, `#1: scrolling 85k-line log must render deep lines (max line num=${r1PhoneLog.maxNum})`)
 
     // #2 (phone wrap ON): 300 KB single-line minified JS splits into 2000-char virtual segments, < 100ms long task!
@@ -1541,12 +1556,16 @@ async function runBrowserTests(bin) {
     assert.equal(r2SinglePhone.highlightState, 'ready', `#2 phone wrap: highlight must reach ready state (got ${JSON.stringify(r2SinglePhone)})`)
     assert.ok(r2SinglePhone.wlines > 0 && r2SinglePhone.wlines < 50, `#2 phone wrap: single-line 300 KB JS must mount bounded segments (got ${r2SinglePhone.wlines})`)
     assert.ok(r2SinglePhone.spans > 50 && r2SinglePhone.spans < 5000, `#2 phone wrap: single-line 300 KB JS must highlight bounded spans (got ${r2SinglePhone.spans})`)
-    assert.ok(r2SinglePhone.maxLongTask < 100, `#2 phone wrap: max long task must be < 100ms (got ${r2SinglePhone.maxLongTask}ms)`)
+    assert.ok(r2SinglePhone.maxLongTask < 100 * longTaskScale, `#2 phone wrap: max long task must be < ${100 * longTaskScale}ms (got ${r2SinglePhone.maxLongTask}ms)`)
 
     const m1Touch = await evalJson(`(async () => {
       // Tap twisty button -> expands inline, stays in /srv/sample
       document.querySelector('[data-name="alpha-dir"] .files-twisty-btn').click();
-      await new Promise(r => setTimeout(r, 150));
+      const expandDeadline = performance.now() + 5000;
+      while (performance.now() < expandDeadline) {
+        if (document.querySelector('[data-row-key="/srv/sample/alpha-dir/nested.txt"]')) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
       const expandedInline = !!document.querySelector('[data-row-key="/srv/sample/alpha-dir/nested.txt"]');
       const crumbBefore = [...document.querySelectorAll('.files-crumbs .crumb')].map(c => c.textContent).join('/');
       // Tap folder entry itself -> enters /srv/sample/alpha-dir directly!
@@ -1639,7 +1658,11 @@ async function runBrowserTests(bin) {
       const moreBtn0 = document.querySelector('.convo-bar-more');
       if (!moreBtn0) return { hasFilesEntry: false, missingConvoBarMore: true, url: location.href, rowItems: [] };
       moreBtn0.click();
-      await new Promise(r => setTimeout(r, 150));
+      const menu1Deadline = performance.now() + 5000;
+      while (performance.now() < menu1Deadline) {
+        if (document.querySelector('[role="menuitem"]')) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
       const allMenu = [...document.querySelectorAll('[role="menuitem"]')].map(el => el.textContent.trim());
       const filesItem = [...document.querySelectorAll('[role="menuitem"]')].find(el => /^(文件|Files)$/.test(el.textContent.trim()));
       const hasFilesEntry = !!filesItem;
@@ -1652,7 +1675,11 @@ async function runBrowserTests(bin) {
       const moreBtn = document.querySelector('.files-dialog [data-name="README.md"] .files-more');
       if (!moreBtn) return { hasFilesEntry, allMenu, noMoreBtn: true, rowItems: [] };
       moreBtn.click();
-      await new Promise(r => setTimeout(r, 150));
+      const menu2Deadline = performance.now() + 5000;
+      while (performance.now() < menu2Deadline) {
+        if (document.querySelector('[role="menuitem"]')) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
       const rowItems = [...document.querySelectorAll('[role="menuitem"]')].map(el => el.textContent.trim());
       return { hasFilesEntry, allMenu, rowItems };
     })()`)
