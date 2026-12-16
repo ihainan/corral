@@ -7592,29 +7592,27 @@ var (
 	sendCheckFailedSleep       = gatedSleep
 )
 
+// convoPressWithBody: a plain message that the host could not check (exit 24,
+// nothing written) is tried again from the start, every check made anew, at
+// most sendCheckFailedMaxRetries times within sendCheckFailedRetryWindow.
 func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
+	deadline := sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
+	tries := sendCheckFailedMaxRetries
 	if what != "send" || b.Queue || err != nil {
-		s.convoPressAttempt(w, r, what, sess, b, err, time.Time{})
-		return
+		tries = 0
 	}
-	started := sendCheckFailedNow()
-	deadline := started.Add(sendCheckFailedRetryWindow)
-	for attempt := 0; ; attempt++ {
-		retryUntil := time.Time{}
-		if attempt < sendCheckFailedMaxRetries {
-			retryUntil = deadline
-		}
-		if !s.convoPressAttempt(w, r, what, sess, b, err, retryUntil) {
-			return
-		}
-		if !sendCheckFailedSleep(r.Context(), sendCheckFailedRetryDelay) || sendCheckFailedNow().After(deadline) {
-			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
-			return
-		}
+	for n := 0; s.convoPressAttempt(w, r, what, sess, b, err, sendAttempt{repeat: n > 0, last: n >= tries, deadline: deadline}); n++ {
 	}
 }
 
-func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error, retryUntil time.Time) (retry24 bool) {
+// sendAttempt: which try of a message this is (convoPressWithBody).
+type sendAttempt struct {
+	repeat   bool // (one was refused before this: what could not be read is no longer let pass)
+	last     bool
+	deadline time.Time
+}
+
+func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error, try sendAttempt) (retry24 bool) {
 	keys := convoKeys[what]
 	var text string
 	var textCode string
@@ -9248,6 +9246,12 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
 		}
+		if err != nil && try.repeat {
+			ended.Done()
+			reason = "check_failed"
+			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+			return
+		}
 		if err == nil {
 			norm := strings.ReplaceAll(string(res.Out), "\r", "")
 			plain := sgr.ReplaceAllString(norm, "")
@@ -9439,8 +9443,17 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 			return
 		}
-		if plain := sgr.ReplaceAllString(scr, ""); ok && claudeOwner(plain, false) == "main" {
-			if ls, ok := boxDraftLines(scr); ok && len(ls) > 0 {
+		plain := sgr.ReplaceAllString(scr, "")
+		ls, read := boxDraftLines(scr)
+		main := ok && claudeOwner(plain, false) == "main"
+		if try.repeat && (!main || !read) {
+			ended.Done()
+			reason = "check_failed"
+			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
+			return
+		}
+		if main {
+			if read && len(ls) > 0 {
 				d := strings.Join(ls, " ")
 				if what == "send" && boxSame(ls, text) && boxDigest(plain) != "" {
 					inBox, gate, press = true, "box:"+boxDigest(plain), []string{"enter"}
@@ -9549,6 +9562,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	var outBytes []byte
 	runOnce := func(rel func()) ([]byte, error) {
 		refusalMeta = nil
+		if try.repeat && (r.Context().Err() != nil || sendCheckFailedNow().After(try.deadline)) {
+			// (Given up on, or too late by now: not sent behind the person's back.)
+			if rel != nil {
+				rel()
+			}
+			return nil, &sshx.ExitError{Status: exitCheckFailed}
+		}
 		return s.runGated(ctx, sess, gatedReq{
 			Gate:              gate,
 			Mode:              sess.CurrentPersistence(),
@@ -9708,7 +9728,11 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitCheckFailed:
-		if !retryUntil.IsZero() && what == "send" && gate != "" && press == nil && !b.Queue && !codexQueued && !sendCheckFailedNow().Add(sendCheckFailedRetryDelay).After(retryUntil) {
+		// (Not OpenCode: which conversation it shows is told by a title that may
+		// be some moments old, and it may be changing right now.)
+		if !try.last && gate != "" && press == nil && !codexQueued && front.agent != "opencode" &&
+			!sendCheckFailedNow().Add(sendCheckFailedRetryDelay).After(try.deadline) &&
+			sendCheckFailedSleep(r.Context(), sendCheckFailedRetryDelay) {
 			retry24 = true
 			return
 		}

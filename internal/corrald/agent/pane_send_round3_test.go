@@ -446,6 +446,33 @@ func TestRound3Repro_Item10_Exit8AfterEnterCarriesStage(t *testing.T) {
 		}
 	})
 
+	t.Run("box_draft_enter_then_pane_moved", func(t *testing.T) {
+		scr := claudeBoxScreen("my draft")
+		h.reset(sid, "idle", "", scr)
+		dig := claudeBoxDigest(strings.TrimRight(scr, "\n"))
+		var enterSent atomic.Bool
+		h.setOnAfterKey(func(key string) {
+			if key == "Enter" {
+				enterSent.Store(true)
+			}
+		})
+		h.setOnQuery(func(_ int, kind string, _ context.Context) *fakeTmuxResp {
+			if enterSent.Load() && kind == "pane_identity" {
+				return &fakeTmuxResp{Out: []byte("505 $9 %1\n")}
+			}
+			return nil
+		})
+		p := h.baseKeysParams([]string{"Enter"}, "box:"+dig)
+		p.Read = 5
+		res := h.ps.Send(context.Background(), p)
+		if res.Exit != 8 || res.KeysSent != 1 {
+			t.Fatalf("exit=%d keysSent=%d, want exit=8 keysSent=1", res.Exit, res.KeysSent)
+		}
+		if res.Stage != "after_enter" {
+			t.Fatalf("stage=%q, want after_enter", res.Stage)
+		}
+	})
+
 	t.Run("sent_enter_read_final_fails", func(t *testing.T) {
 		scr := claudeBoxScreen("my msg")
 		h.reset(sid, "idle", "", scr)

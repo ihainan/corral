@@ -10,7 +10,7 @@ import { askOptionMatches, askQuestionMatches, readAskScreen, sameWords, type As
 import { choiceText, lasting } from './askText'
 import type { ConvoAsk, ConvoTool } from './conversation'
 import type { ReplyTarget } from './ReplyDialog'
-import { Filled, MaybeSent, NotAsShown, ownOK, ownWords, planChange, questionOwn } from './ownWords'
+import { afterMoves, Filled, MaybeSent, NotAsShown, ownOK, ownWords, planChange, questionOwn } from './ownWords'
 import { normalizeInlineText } from './sendText'
 import { withAlive } from './steadyReply'
 
@@ -247,6 +247,8 @@ export function appendRefusalRecorded(text: string, recorded: boolean): string {
 // other error code explains specifically what happened and what the user can do.
 export function askRefusalText(e: ApiError): string {
   let base: string
+  // (Arrow keys of this answer went before the refusal: the cursor moved, nothing chosen.)
+  const moved = typeof e.extra?.moved === 'number' && e.extra.moved > 0
   switch (e.code) {
     case 'screen_changed':
       base = t('reply.changed')
@@ -306,7 +308,7 @@ export function askRefusalText(e: ApiError): string {
       base = t('reply.typedNotSent')
       break
     case 'check_failed':
-      base = t('error.check_failed')
+      base = t(moved ? 'reply.movedOnly' : 'error.check_failed')
       break
     case 'typed_check_failed':
       base = t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
@@ -316,7 +318,7 @@ export function askRefusalText(e: ApiError): string {
       break
     case 'herdr_busy':
     case 'busy':
-      base = t('herdr.busy')
+      base = t(moved ? 'reply.movedOnly' : 'herdr.busy')
       break
     default:
       base = errorText(e)
@@ -561,13 +563,6 @@ export async function pickWithEnter(
   let reflows = 0
   let moves = 0
   let sentKeys = 0
-  const afterNav = (e: unknown, stage: 'before_enter' | 'before_key') => {
-    if (sentKeys > 0 && !isCorraldUnknownResult(e) && e instanceof ApiError && refused(e)) {
-      const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
-      return new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: sentKeys, stage, ...(detail ? { detail } : {}) })
-    }
-    return e
-  }
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
     if (!isScreenChanged(e) || reflows >= MAX_REFLOW_RETRIES) return false
     reflows++
@@ -606,7 +601,7 @@ export async function pickWithEnter(
         return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw afterNav(e, 'before_enter')
+        throw afterMoves(e, sentKeys)
       }
     }
     if (moves >= 4) throw new Unsure()
@@ -631,7 +626,7 @@ export async function pickWithEnter(
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
-      throw afterNav(e, 'before_key')
+      throw afterMoves(e, sentKeys)
     }
   }
 }
@@ -647,13 +642,6 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
   let reflows = 0
   let moves = 0
   let sentKeys = 0
-  const afterNav = (e: unknown) => {
-    if (sentKeys > 0 && !isCorraldUnknownResult(e) && e instanceof ApiError && refused(e)) {
-      const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
-      return new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: sentKeys, stage: 'before_key', ...(detail ? { detail } : {}) })
-    }
-    return e
-  }
   const initOpt = q0.options.find((p) => p.n === n)
   let wantTicked: boolean | undefined = initOpt ? !initOpt.ticked : undefined
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
@@ -703,7 +691,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
         moves++
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw afterNav(e)
+        throw afterMoves(e, sentKeys)
       }
       continue
     }
@@ -739,7 +727,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
         moves++
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw afterNav(e)
+        throw afterMoves(e, sentKeys)
       }
       continue
     }
@@ -766,7 +754,7 @@ export async function toggleTick(target: ReplyTarget, now: Screen, q0: Q, n: num
       )
     } catch (e) {
       if (await rereadOnReflow(e)) continue
-      throw afterNav(e)
+      throw afterMoves(e, sentKeys)
     }
   }
 }
@@ -800,13 +788,6 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
   // (Submit: the line after the last choice; the cursor on it already, or on a choice.)
   let subMoves = 0
   let sentKeys = 0
-  const afterNav = (e: unknown, stage: 'before_enter' | 'before_key') => {
-    if (sentKeys > 0 && !isCorraldUnknownResult(e) && e instanceof ApiError && refused(e)) {
-      const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
-      return new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: sentKeys, stage, ...(detail ? { detail } : {}) })
-    }
-    return e
-  }
   for (;;) {
     const q = at(s)
     if (!sameInst(s) || !sameQ(q, q0, log) || !sameAnswerState(q, baseState)) throw new NotAsShown()
@@ -815,7 +796,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
         return await step(target, s, ['enter'], (x) => !sameQ(x, q0, log), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw afterNav(e, 'before_enter')
+        throw afterMoves(e, sentKeys)
       }
     }
     if (subMoves >= 4) throw new Unsure()
@@ -839,7 +820,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
         continue
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw afterNav(e, 'before_key')
+        throw afterMoves(e, sentKeys)
       }
     }
     const cur = q.options.find((o) => o.cursor)?.n
@@ -868,7 +849,7 @@ export async function submitMulti(target: ReplyTarget, now: Screen, q0: Q, log?:
       subMoves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
-      throw afterNav(e, 'before_key')
+      throw afterMoves(e, sentKeys)
     }
   }
 }
@@ -1346,13 +1327,6 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
   let reflows = 0
   let moves = 0
   let sentKeys = 0
-  const afterNav = (e: unknown, stage: 'before_enter' | 'before_key') => {
-    if (sentKeys > 0 && !isCorraldUnknownResult(e) && e instanceof ApiError && refused(e)) {
-      const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
-      return new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: sentKeys, stage, ...(detail ? { detail } : {}) })
-    }
-    return e
-  }
   const rereadOnReflow = async (e: unknown): Promise<boolean> => {
     if (!isScreenChanged(e) || reflows >= MAX_REFLOW_RETRIES) return false
     reflows++
@@ -1377,7 +1351,7 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
         return await step(target, s, ['enter'], (x) => !sameReview(x, r0), pin)
       } catch (e) {
         if (await rereadOnReflow(e)) continue
-        throw afterNav(e, 'before_enter')
+        throw afterMoves(e, sentKeys)
       }
     }
     if (moves >= 4) throw new Unsure()
@@ -1398,7 +1372,7 @@ export async function pickReview(target: ReplyTarget, now: Screen, n: number, ex
       moves++
     } catch (e) {
       if (await rereadOnReflow(e)) continue
-      throw afterNav(e, 'before_key')
+      throw afterMoves(e, sentKeys)
     }
   }
 }

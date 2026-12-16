@@ -2107,9 +2107,9 @@ await run('r5-7-oldSemanticCorraldWithDraftDisablesCard', async () => {
 })
 
 // Review2 Item 11: multi-select submitMulti already navigated cursor (e.g. two
-// Downs onto Submit), then Enter returns 409 check_failed -> MUST NOT report
-// check_failed ("nothing was sent"); must report partial_sent with keys_sent=2.
-await run('r3-item11-submitMultiNavThenCheckFailedReportsPartialSent', async () => {
+// Downs onto Submit), then Enter returns 409 check_failed -> must not be worded
+// "nothing was sent", and must not lock the question: the refusal, with moved=2.
+await run('r3-item11-submitMultiNavThenCheckFailedKeepsTheRefusalAndTheMoves', async () => {
   const m4 = cap('multi-4.txt')
   const onSubmit = m4
     .replace('  ❯ 2. [ ] Export', '    2. [ ] Export')
@@ -2134,10 +2134,8 @@ await run('r3-item11-submitMultiNavThenCheckFailedReportsPartialSent', async () 
     () => submitMulti(target, { text: m4, digest: 'd0', instance_id: 'tu-m' }, q0, { call: multiCall, index: 0 }),
     (err) =>
       err instanceof ApiError &&
-      err.code === 'partial_sent' &&
-      err.extra?.keys_sent === 2 &&
-      err.extra?.stage === 'before_enter' &&
-      err.extra?.detail === 'check_failed',
+      err.code === 'check_failed' &&
+      err.extra?.moved === 2,
   )
   assert.deepEqual(sent, [['down', 'down'], ['enter']])
 })

@@ -691,6 +691,17 @@ async function after(target: ReplyTarget, done: (s: Screen) => boolean, abort?: 
 const unknownResult = (e: unknown) => e instanceof ApiError && e.status === 409 && e.code === 'corrald_unknown_result'
 const refusal = (e: unknown) => e instanceof ApiError && !unknownResult(e) && [409, 429].includes(e.status)
 
+// A refusal after arrow keys of the same answer went through: the same refusal,
+// with how many moved the cursor (nothing was chosen by them, so the question
+// can still be answered). Keys the host says it sent of a stopped batch are
+// counted with them.
+export function afterMoves(e: unknown, moved: number): unknown {
+  if (!moved || !(e instanceof ApiError) || unknownResult(e)) return e
+  if (e.code !== 'partial_sent') return new ApiError(e.status, e.code, e.message, { ...e.extra, moved })
+  const n = typeof e.extra?.keys_sent === 'number' ? e.extra.keys_sent : 1
+  return new ApiError(e.status, e.code, e.message, { ...e.extra, keys_sent: moved + n })
+}
+
 // (Claude Code blinks its tool's bullet while it waits: a screen read is
 // often not the one a moment later, and the press is refused (nothing
 // pressed). Read again and tried again — a few times — where the prompt is
@@ -792,11 +803,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
       )
       navSent += keys.length
     } catch (e) {
-      if (navSent > 0 && !unknownResult(e) && e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) {
-        const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
-        throw new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: navSent, stage: 'before_key', ...(detail ? { detail } : {}) })
-      }
-      throw e
+      throw afterMoves(e, navSent)
     }
   }
   let at = cursorRow(s.text)
@@ -815,11 +822,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
       )
       navSent += r.keys.length
     } catch (e) {
-      if (navSent > 0 && !unknownResult(e) && e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) {
-        const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
-        throw new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: navSent, stage: 'before_key', ...(detail ? { detail } : {}) })
-      }
-      throw e
+      throw afterMoves(e, navSent)
     }
     at = cursorRow(s.text)
     if (!at || at.n !== r.n || !same(s)) throw new NotAsShown()
@@ -862,11 +865,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
         )
       } catch (e) {
         if (touched && (e instanceof NotAsShown || refusal(e))) throw new Filled()
-        if (navSent > 0 && !unknownResult(e) && e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) {
-          const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
-          throw new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: navSent, stage: 'before_key', ...(detail ? { detail } : {}) })
-        }
-        throw e
+        throw afterMoves(e, navSent)
       }
       touched = true
       at = cursorRow(s.text)
@@ -895,11 +894,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     if (unknownResult(e)) throw e
     if (touched) throw new Filled()
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
-    if (navSent > 0 && e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) {
-      const detail = e.code === 'check_failed' || e.code === 'agent_changed' || e.code === 'pane_moved' ? e.code : ''
-      throw new ApiError(409, 'partial_sent', e.message, { ...e.extra, keys_sent: navSent, stage: 'before_key', ...(detail ? { detail } : {}) })
-    }
-    if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw e
+    if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw afterMoves(e, navSent)
     if (e instanceof NotAsShown || refusal(e)) throw new NotAsShown() // (refused before anything was typed)
     throw new Filled()
   }

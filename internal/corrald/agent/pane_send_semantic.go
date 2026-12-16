@@ -581,10 +581,10 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 
 	out, rc := r.readFinalScreen()
 	stage := ""
-	if rc == 8 && keysSent > 0 {
+	if (rc == 8 || rc == exitTmuxPaneMoved) && keysSent > 0 {
 		for _, k := range r.p.Keys {
 			if strings.EqualFold(k, "enter") {
-				stage = "after_enter"
+				rc, stage = afterEnterRead(rc)
 				break
 			}
 		}

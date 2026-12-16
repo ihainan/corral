@@ -1940,6 +1940,15 @@ func (r *gatedRun) takenResult(code int) proto.PaneSendResult {
 	}
 }
 
+// afterEnterRead words the last screen read once Enter has gone out: unread, or
+// the pane moved away, the message may have been submitted all the same.
+func afterEnterRead(rc int) (exit int, stage string) {
+	if rc == 8 || rc == exitTmuxPaneMoved {
+		return 8, "after_enter"
+	}
+	return rc, ""
+}
+
 func (r *gatedRun) nextBufName() string {
 	return fmt.Sprintf("corral-send-%d-%d", os.Getpid(), r.ps.bufSeq.Add(1))
 }
@@ -2270,8 +2279,8 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		}
 		out, rc := r.readFinalScreen()
 		stage := ""
-		if rc == 8 && enterSent {
-			stage = "after_enter"
+		if enterSent {
+			rc, stage = afterEnterRead(rc)
 		}
 		return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out, KeysSent: keysSent}
 	}
@@ -2407,10 +2416,7 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		return r.takenResult(code)
 	}
 	out, rc := r.readFinalScreen()
-	stage := ""
-	if rc == 8 {
-		stage = "after_enter"
-	}
+	rc, stage := afterEnterRead(rc)
 	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out}
 }
 
@@ -2506,8 +2512,8 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		}
 		out, rc := r.readFinalScreen()
 		stage := ""
-		if rc == 8 && enterSent {
-			stage = "after_enter"
+		if enterSent {
+			rc, stage = afterEnterRead(rc)
 		}
 		return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out, KeysSent: keysSent}
 	}
@@ -2606,10 +2612,7 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		return r.takenResult(code)
 	}
 	out, rc := r.readFinalScreen()
-	stage := ""
-	if rc == 8 {
-		stage = "after_enter"
-	}
+	rc, stage := afterEnterRead(rc)
 	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out}
 }
 

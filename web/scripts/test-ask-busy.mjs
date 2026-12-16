@@ -161,6 +161,7 @@ function loadAskCardRuntime(hooks) {
     keepDraft: () => {},
     ownOK: (s) => s.trim().length > 0,
     ownWords: async () => null,
+    afterMoves: (e, moved) => (moved && e instanceof ApiError ? new ApiError(e.status, e.code, e.message, { ...e.extra, moved }) : e),
     questionOwn: (n) => n,
     planChange: (n) => n,
     Filled: class Filled extends Error {},
@@ -858,8 +859,8 @@ await run('busyStylesUseExistingThemeVariables', () => {
 })
 
 // 7. Review2 Item 11: multi-select Continue sends navigation Downs onto Submit,
-//    then Enter fails with 409 check_failed -> card must show partial_sent, NOT "nothing was sent".
-await run('r3Item11MultiSelectNavThenCheckFailedShowsPartialSent', async () => {
+//    then Enter fails with 409 check_failed -> card says that only the cursor moved, and can still be answered.
+await run('r3Item11MultiSelectNavThenCheckFailedStaysAnswerable', async () => {
   const startScr = multiScreen({ search: true })
   const onSubmitScr = startScr
     .replace('❯ 1. [✔] Search', '  1. [✔] Search')
@@ -895,7 +896,9 @@ await run('r3Item11MultiSelectNavThenCheckFailedShowsPartialSent', async () => {
   const errEl = findAll(rErr.tree, (el) => el.props?.role === 'alert' && el.props?.className?.includes('convo-ask-err-top'))
   assert.equal(errEl.length, 1, 'error banner must be displayed')
   assert.notEqual(errEl[0].props.children, 'error.check_failed', 'must not claim nothing was sent after navigation keys')
-  assert.match(String(errEl[0].props.children), /reply\.partialSentCheckFailed/, 'must report partial_sent check_failed')
+  assert.match(String(errEl[0].props.children), /reply\.movedOnly/, 'says that only the cursor moved')
+  const [again] = findAll(rErr.panelTree, (el) => el.type === 'button' && el.props.className?.includes('convo-ask-go'))
+  assert.ok(again && !again.props.disabled, 'the question can still be answered on the card')
 })
 
 if (failures.length) {
