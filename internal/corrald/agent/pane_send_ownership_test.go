@@ -492,8 +492,8 @@ func main() {
 		Keys:      []string{"Up", "Down", "Enter"},
 		Gate:      "",
 	})
-	if res.Exit != exitTmuxPaneMoved {
-		t.Fatalf("mid-sequence move exited %d, want %d; res=%+v", res.Exit, exitTmuxPaneMoved, res)
+	if res.Exit != exitPartialSent || res.Reason != "pane_moved" || res.KeysSent != 1 {
+		t.Fatalf("mid-sequence move = %+v, want Exit=%d Reason=pane_moved KeysSent=1", res, exitPartialSent)
 	}
 	loggedBytes, _ := os.ReadFile(keyLog)
 	lines := strings.Fields(string(loggedBytes))

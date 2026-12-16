@@ -585,8 +585,8 @@ func TestDevinReplyReverifiesCursorBeforeEnterHerdrAndTmux(t *testing.T) {
 			Keys:    []string{"up", "up", "up", "enter"},
 			Gate:    wantAllowGate,
 		})
-		if res.Exit != 20 {
-			t.Fatalf("herdr moved-to-bypass exit = %d, want 20 (keys=%v)", res.Exit, sentKeys)
+		if res.Exit != exitPartialSent || res.Reason != "menu_changed" || res.KeysSent != 3 {
+			t.Fatalf("herdr moved-to-bypass = %+v, want exit=%d reason=menu_changed keysSent=3 (keys=%v)", res, exitPartialSent, sentKeys)
 		}
 		for _, k := range sentKeys {
 			if k == "enter" || k == "Enter" || k == "esc" || k == "Escape" {
@@ -739,8 +739,8 @@ func main() {
 		})
 		loggedBytes, _ := os.ReadFile(logFile)
 		logged := string(loggedBytes)
-		if res.Exit != 20 {
-			t.Fatalf("tmux moved-to-bypass exit = %d, want 20 (keys=%q)", res.Exit, logged)
+		if res.Exit != exitPartialSent || res.Reason != "menu_changed" || res.KeysSent != 3 {
+			t.Fatalf("tmux moved-to-bypass = %+v, want exit=%d reason=menu_changed keysSent=3 (keys=%q)", res, exitPartialSent, logged)
 		}
 		if strings.Contains(logged, "Enter") || strings.Contains(logged, "Escape") {
 			t.Fatalf("tmux sent Enter or Escape after cursor moved to Bypass mode: %q", logged)
@@ -1457,8 +1457,8 @@ func TestDevinReplyRefusesScopeEscalationBeforeEnter(t *testing.T) {
 			Keys:    []string{"up", "up", "enter"},
 			Gate:    gate,
 		})
-		if res.Exit != 20 {
-			t.Fatalf("scope widened Once->Always exit = %d, want 20 (keys=%v)", res.Exit, sentKeys)
+		if res.Exit != exitPartialSent || res.Reason != "menu_changed" || res.KeysSent != 2 {
+			t.Fatalf("scope widened Once->Always = %+v, want exit=%d reason=menu_changed keysSent=2 (keys=%v)", res, exitPartialSent, sentKeys)
 		}
 		for _, k := range sentKeys {
 			if k == "enter" || k == "esc" {

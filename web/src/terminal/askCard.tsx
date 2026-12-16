@@ -293,6 +293,10 @@ export function askRefusalText(e: ApiError): string {
       else if (rawStage === 'after_key') stage = t('reply.stage.after_key', { n: keyIdx })
       if (detail === 'check_failed') {
         base = t(n === 1 ? 'reply.partialSentCheckFailedOne' : 'reply.partialSentCheckFailed', { n, stage })
+      } else if (detail === 'agent_changed') {
+        base = t(n === 1 ? 'reply.partialSentAgentChangedOne' : 'reply.partialSentAgentChanged', { n, stage })
+      } else if (detail === 'pane_moved') {
+        base = t(n === 1 ? 'reply.partialSentPaneMovedOne' : 'reply.partialSentPaneMoved', { n, stage })
       } else {
         base = t(n === 1 ? 'reply.partialSentOne' : 'reply.partialSent', { n, stage })
       }
@@ -305,7 +309,7 @@ export function askRefusalText(e: ApiError): string {
       base = t('error.check_failed')
       break
     case 'typed_check_failed':
-      base = t('error.typed_check_failed')
+      base = t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
       break
     case 'corrald_unknown_result':
       base = t('corrald.unknownResult')
@@ -925,7 +929,17 @@ export function AskPanel({
       }
     }
     const qNow = at(s)
-    return submitMulti(withAlive(target, alive), s, edited && qNow.kind === 'question' ? qNow : shown, logRef)
+    try {
+      return await submitMulti(withAlive(target, alive), s, edited && qNow.kind === 'question' ? qNow : shown, logRef)
+    } catch (e) {
+      // Once ownWords already changed the terminal draft in this operation, a
+      // later pre-send refusal (such as 409 check_failed) must not claim that
+      // nothing was sent.
+      if (edited && !isCorraldUnknownResult(e) && refused(e)) {
+        throw new Filled()
+      }
+      throw e
+    }
   }
   // (A lone question shown whole with nothing beside: a digit answers it at once.
   // Scrolled/partial prompts navigate with ↑/↓ and Enter so off-screen choices

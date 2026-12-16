@@ -13,7 +13,7 @@ export type BroadcastIneligibleReason =
   | 'unsupported'
   | 'sending'
 
-export type BroadcastDeliveryStatus = 'pending' | 'sending' | 'sent' | 'queued' | 'skipped' | 'rejected'
+export type BroadcastDeliveryStatus = 'pending' | 'sending' | 'sent' | 'queued' | 'skipped' | 'uncertain' | 'rejected'
 
 export interface BroadcastTargetIdentity {
   pane?: string
@@ -72,11 +72,13 @@ export interface BroadcastSummary {
   sent: number
   queued: number
   skipped: number
+  uncertain: number
   rejected: number
   pending: number
   done: number
   allSucceeded: boolean
   hasRejected: boolean
+  hasUncertain: boolean
 }
 
 const ANSWERABLE_WAIT = new Set(['permission prompt', 'input needed', 'sandbox request', 'worker request'])
@@ -238,27 +240,31 @@ export function summarizeBroadcastResults(results: readonly BroadcastTargetResul
   let sent = 0
   let queued = 0
   let skipped = 0
+  let uncertain = 0
   let rejected = 0
   let pending = 0
   for (const r of results) {
     if (r.status === 'sent') sent++
     else if (r.status === 'queued') queued++
     else if (r.status === 'skipped') skipped++
+    else if (r.status === 'uncertain') uncertain++
     else if (r.status === 'rejected') rejected++
     else pending++
   }
   const total = results.length
-  const done = sent + queued + skipped + rejected
+  const done = sent + queued + skipped + uncertain + rejected
   return {
     total,
     sent,
     queued,
     skipped,
+    uncertain,
     rejected,
     pending,
     done,
-    allSucceeded: total > 0 && pending === 0 && rejected === 0 && skipped === 0,
+    allSucceeded: total > 0 && pending === 0 && rejected === 0 && skipped === 0 && uncertain === 0,
     hasRejected: rejected > 0,
+    hasUncertain: uncertain > 0,
   }
 }
 

@@ -18,6 +18,40 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
+// gatedStageError preserves corrald's PaneSendResult.Stage (for example
+// "after_enter" on exit 27) alongside the *sshx.ExitError so gateway handlers
+// never drop post-Enter uncertainty even when they do not pass RefusalOut.
+type gatedStageError struct {
+	err   *sshx.ExitError
+	stage string
+}
+
+func (e *gatedStageError) Error() string { return e.err.Error() }
+func (e *gatedStageError) Unwrap() error { return e.err }
+
+func gatedErrorStage(err error, meta *gatedRefusalMeta) string {
+	if meta != nil && meta.Stage != "" {
+		return meta.Stage
+	}
+	var se *gatedStageError
+	if errors.As(err, &se) {
+		return se.stage
+	}
+	return ""
+}
+
+func writeTypedCheckFailed(w http.ResponseWriter, stage, preSubmitMsg string) {
+	if stage == "after_enter" {
+		writeErrorExtra(w, http.StatusConflict, "typed_check_failed", "the message may have been submitted before the agent check failed; check the terminal before sending again", map[string]any{"stage": "after_enter"})
+		return
+	}
+	if stage != "" {
+		writeErrorExtra(w, http.StatusConflict, "typed_check_failed", preSubmitMsg, map[string]any{"stage": stage})
+		return
+	}
+	writeError(w, http.StatusConflict, "typed_check_failed", preSubmitMsg)
+}
+
 // gatedHandoffRetryBase is the initial backoff when corrald returns
 // handoff_in_progress during a hot-update drain (overridable in tests).
 var gatedHandoffRetryBase = 100 * time.Millisecond
@@ -826,7 +860,15 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				out = out[:maxOut]
 			}
 			if res.Exit != 0 {
-				return corraldDone(out, &sshx.ExitError{Status: res.Exit})
+				exitCode := res.Exit
+				if res.KeysSent > 0 && exitCode != exitPartialSent {
+					exitCode = exitPartialSent
+				}
+				var errOut error = &sshx.ExitError{Status: exitCode}
+				if res.Stage != "" {
+					errOut = &gatedStageError{err: &sshx.ExitError{Status: exitCode}, stage: res.Stage}
+				}
+				return corraldDone(out, errOut)
 			}
 			return corraldDone(out, nil)
 		}

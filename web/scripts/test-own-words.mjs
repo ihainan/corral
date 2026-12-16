@@ -470,6 +470,38 @@ await run('extractAskRegionSupportsSingleMultiAndWrappedTabBars', () => {
   assert.equal(extractAskRegion(badHeader), null, 'cursor symbol in header must reject extractAskRegion')
 })
 
+await run('item10_checkFailedAfterClearingOldDraftThrowsFilledNotNothingSent', async () => {
+  const sWithOldDraft = [
+    '────────────────────────────────────────',
+    '  Ask · Port',
+    '',
+    '  Which port?',
+    '    1. [ ] 8080',
+    '    2. [ ] 3000',
+    '  ❯ 3. [✔] old custom draft',
+    '       Submit',
+    '',
+    '  space to toggle · esc to cancel',
+  ].join('\n')
+  const sCleared = sWithOldDraft.replace('  ❯ 3. [✔] old custom draft', '  ❯ 3. [ ] Type something else')
+  let cleared = false
+  const target = {
+    agent: 'claude',
+    screen: async () => ({ text: cleared ? sCleared : sWithOldDraft, digest: cleared ? 'd2' : 'd1' }),
+    reply: async () => {
+      cleared = true
+    },
+    fill: async () => {
+      throw new ApiError(409, 'check_failed', 'could not verify agent')
+    },
+  }
+  await assert.rejects(
+    () => ownWords(target, { text: sWithOldDraft, digest: 'd1' }, questionOwn(3, { multi: true, submit: false }), 'new custom', () => true),
+    (err) => err instanceof Filled,
+    'after clearing an existing draft, a later 409 check_failed must throw Filled instead of raw check_failed ("nothing was sent")',
+  )
+})
+
 if (failures.length) {
   console.error('FAIL:\n' + failures.join('\n\n'))
   process.exit(1)

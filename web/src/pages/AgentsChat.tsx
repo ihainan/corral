@@ -6567,7 +6567,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
               : e.code === 'enter_not_taken'
                 ? t('agents.enterNotTaken')
                 : e.code === 'typed_check_failed'
-                  ? t('error.typed_check_failed')
+                  ? t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
                   : t('convo.err.typedOtherView')
           reportSendError(sentBind, msg, liveHint)
           mark({ state: 'waiting', was })

@@ -90,7 +90,7 @@ export function describeConversationRefusal(
   if (e.code === 'session_reconnecting') return t('agents.reconnectingSendBlocked')
   if (e.code === 'agent_changed') return t(opts?.forModel ? 'convo.err.modelAgentChanged' : 'convo.stopChanged')
   if (e.code === 'check_failed') return t(opts?.forModel ? 'convo.err.modelCheckFailed' : 'error.check_failed')
-  if (e.code === 'typed_check_failed') return t('error.typed_check_failed')
+  if (e.code === 'typed_check_failed') return t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
   if (e.code === 'not_in_front') return t('convo.notFront')
   if (e.code === 'agent_waiting' && opts?.hasDialog) return t('agents.dialogOpen')
   if (e.code === 'refused') return t('convo.err.refused')
@@ -136,7 +136,7 @@ export function classifyConversationSendError(
         : e.code === 'enter_not_taken'
           ? t('agents.enterNotTaken')
           : e.code === 'typed_check_failed'
-            ? t('error.typed_check_failed')
+            ? t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
             : t('convo.err.typedOtherView')
     return { message, uncertain: true }
   }

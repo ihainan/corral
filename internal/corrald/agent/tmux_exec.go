@@ -136,6 +136,7 @@ type TmuxExecutor struct {
 	socketPath string // optional -S <absPath>
 	tmuxTmpDir string // optional TMUX_TMPDIR for isolated test servers
 	timeout    time.Duration
+	testRun    func(ctx context.Context, args []string, stdin io.Reader, maxOut int) ([]byte, error)
 }
 
 // NewTmuxExecutor constructs a TmuxExecutor searching standard fixed host paths
@@ -505,6 +506,9 @@ func validateTmuxArgs(args []string) error {
 func (e *TmuxExecutor) run(ctx context.Context, args []string, stdin io.Reader, maxOut int) ([]byte, error) {
 	if err := validateTmuxArgs(args); err != nil {
 		return nil, err
+	}
+	if e.testRun != nil {
+		return e.testRun(ctx, args, stdin, maxOut)
 	}
 	binFile, err := e.openTrustedBinary()
 	if err != nil {

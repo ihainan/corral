@@ -9649,8 +9649,13 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 			detail = refusalMeta.Reason
 		}
 		msg := "some keys were already sent before the prompt changed; check the terminal"
-		if detail == "check_failed" {
+		switch detail {
+		case "check_failed":
 			msg = "some keys were already sent before the agent check failed; check the terminal"
+		case "agent_changed":
+			msg = "some keys were already sent before the agent changed; check the terminal"
+		case "pane_moved":
+			msg = "some keys were already sent before the pane moved; check the terminal"
 		}
 		writeErrorExtra(w, http.StatusConflict, "partial_sent", msg, map[string]any{
 			"keys_sent": replyKeysSent,
@@ -9670,7 +9675,7 @@ func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what
 	case errors.As(err, &exitErr) && exitErr.Status == exitCheckFailedTyped:
 		outcome = "unknown"
 		reason = "typed_check_failed"
-		writeError(w, http.StatusConflict, "typed_check_failed", "text was typed into the pane, but the agent could not be verified before submitting; check the terminal")
+		writeTypedCheckFailed(w, gatedErrorStage(err, refusalMeta), "text was typed into the pane, but the agent could not be verified before submitting; check the terminal")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		reason = "agent_changed"

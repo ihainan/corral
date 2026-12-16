@@ -1357,7 +1357,7 @@ func writeSwitchError(w http.ResponseWriter, err error, typed bool, outcome, rea
 			writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
 		} else {
 			*outcome, *reason = "unknown", "typed_check_failed"
-			writeError(w, http.StatusConflict, "typed_check_failed", "input was already typed into the pane, but the agent could not be verified before finishing; check the terminal")
+			writeTypedCheckFailed(w, gatedErrorStage(err, nil), "input was already typed into the pane, but the agent could not be verified before finishing; check the terminal")
 		}
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		*reason = "agent_changed"

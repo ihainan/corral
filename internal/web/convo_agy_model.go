@@ -1077,19 +1077,21 @@ func (s *Server) runAgySlashSwitch(
 	if resModel != "" {
 		perfWhat = "model"
 	}
+	var refusalMeta *gatedRefusalMeta
 	_, err = s.runGated(ctx, sess, gatedReq{
-		Gate:      "afree:" + digest,
-		Mode:      sess.CurrentPersistence(),
-		Session:   sess.CurrentTmuxSession(),
-		Pane:      pane,
-		Socket:    socket,
-		PID:       pid,
-		Start:     start,
-		SID:       sid,
-		Text:      slashCmd,
-		MaxOut:    sendOut,
-		AwaitSlot: pressSlotWait("model"),
-		What:      perfWhat,
+		Gate:       "afree:" + digest,
+		Mode:       sess.CurrentPersistence(),
+		Session:    sess.CurrentTmuxSession(),
+		Pane:       pane,
+		Socket:     socket,
+		PID:        pid,
+		Start:      start,
+		SID:        sid,
+		Text:       slashCmd,
+		MaxOut:     sendOut,
+		AwaitSlot:  pressSlotWait("model"),
+		RefusalOut: &refusalMeta,
+		What:       perfWhat,
 	})
 	var exitErr *sshx.ExitError
 	switch {
@@ -1115,7 +1117,12 @@ func (s *Server) runAgySlashSwitch(
 		writeError(w, http.StatusConflict, "check_failed", "could not verify the agent in this pane; nothing was sent")
 		return
 	case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailedTyped || exitErr.Status == exitPartialSent):
-		if ctx.Err() == nil {
+		stage := gatedErrorStage(err, refusalMeta)
+		// Restore Antigravity's default model ONLY if the submitting key may
+		// have been sent (stage == "after_enter" or partial_sent). Before the
+		// submitting key (after_type / before_enter), Antigravity cannot have
+		// rewritten settings.json, so skip restore just like exit 22.
+		if ctx.Err() == nil && (exitErr.Status == exitPartialSent || stage == "after_enter") {
 			if _, rerr := restore(); rerr != nil {
 				defaultChanged.Store(sess.ID, time.Now())
 				*outcome, *reason = "default_changed", "default_changed"
@@ -1124,7 +1131,7 @@ func (s *Server) runAgySlashSwitch(
 			}
 		}
 		*outcome, *reason = "unknown", "typed_check_failed"
-		writeError(w, http.StatusConflict, "typed_check_failed", "input was already typed into the pane, but the agent could not be verified before submitting; check the terminal")
+		writeTypedCheckFailed(w, stage, "input was already typed into the pane, but the agent could not be verified before submitting; check the terminal")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		*reason = "agent_changed"

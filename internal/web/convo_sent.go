@@ -243,7 +243,7 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		return
 	case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailedTyped || exitErr.Status == exitPartialSent):
 		*outcome, *reason = "unknown", "typed_check_failed"
-		writeError(w, http.StatusConflict, "typed_check_failed", "keys were already sent before the agent check failed; check the terminal")
+		writeTypedCheckFailed(w, gatedErrorStage(err, nil), "keys were already sent before the agent check failed; check the terminal")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		*outcome, *reason = "refused", "agent_changed"

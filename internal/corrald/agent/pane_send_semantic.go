@@ -314,6 +314,14 @@ func (r *gatedRun) checkSemInitialGate() int {
 		return 3
 	}
 	r.waiting()
+	if r.paneMoved {
+		r.refusalReason = "pane_moved"
+		return exitTmuxPaneMoved
+	}
+	if r.checkFailed {
+		r.refusalReason = "check_failed"
+		return exitCheckFailed
+	}
 	if r.st != "waiting" {
 		r.refusalReason = "not_waiting"
 		return 9
@@ -365,7 +373,7 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 		switch {
 		case errors.Is(err, errMenuPaneMoved):
 			exitCode, reason = exitTmuxPaneMoved, "pane_moved"
-		case errors.Is(err, errMenuCheckFailed):
+		case errors.Is(err, errMenuCheckFailed), errors.Is(err, errRetryBudgetExpired):
 			exitCode, reason = exitCheckFailed, "check_failed"
 		case errors.Is(err, errMenuNotInFront):
 			exitCode, reason = 3, "agent_changed"
@@ -433,10 +441,6 @@ func (r *gatedRun) runSemKeys(sendOneKey func(ctx context.Context, k string) err
 		}
 		r.recordScreenEvidence(raw)
 		return string(raw), nil
-	}
-
-	if len(r.p.Keys) > 0 {
-		r.typing = true
 	}
 
 	for idx, k := range r.p.Keys {

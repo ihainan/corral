@@ -1121,8 +1121,8 @@ func TestPaneSendReplyGateCtrlUVerifiesCursorOnOwnRow(t *testing.T) {
 			Keys:    []string{"ctrl+e", "ctrl+u"},
 			Gate:    "reply:" + steadyDigest([]byte(scr1)),
 		})
-		if res.Exit != 20 || res.KeysSent != 1 {
-			t.Fatalf("non-sem ctrl+e->mutated->ctrl+u = %+v, want exit=20 keysSent=1", res)
+		if res.Exit != exitPartialSent || res.Reason != "menu_changed" || res.KeysSent != 1 {
+			t.Fatalf("non-sem ctrl+e->mutated->ctrl+u = %+v, want exit=%d reason=menu_changed keysSent=1", res, exitPartialSent)
 		}
 		env.mu.Lock()
 		gotSent := append([]string(nil), (*env.sent)...)

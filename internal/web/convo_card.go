@@ -535,7 +535,7 @@ func (s *Server) cardPress(w http.ResponseWriter, ctx context.Context, sess *ter
 		refuse("check_failed", "could not verify the agent in this pane; nothing was sent")
 	case errors.As(err, &exitErr) && (exitErr.Status == exitCheckFailedTyped || exitErr.Status == exitPartialSent):
 		*outcome, *reason = "unknown", "typed_check_failed"
-		writeError(w, http.StatusConflict, "typed_check_failed", "keys were already sent before the agent check failed; check the terminal")
+		writeTypedCheckFailed(w, gatedErrorStage(err, nil), "keys were already sent before the agent check failed; check the terminal")
 	case errors.As(err, &exitErr) && exitErr.Status == 3:
 		unmark()
 		refuse("agent_changed", "that pane no longer runs this agent")

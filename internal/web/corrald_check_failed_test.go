@@ -64,15 +64,24 @@ func TestGatewayCheckFailedMappingsAndAfterTyping(t *testing.T) {
 		}
 	})
 
-	t.Run("modelFlow_and_effortFlow_escape_cleanup_matches_agent_changed", func(t *testing.T) {
+	t.Run("modelFlow_and_effortFlow_escape_cleanup_matches_exit16", func(t *testing.T) {
 		idleScreen := "────────────────────\n❯ \n────────────────────\n"
-		for _, status := range []int{3, exitCheckFailed, exitCheckFailedTyped} {
+		cases := []struct {
+			status      int
+			wantEscapes int
+		}{
+			{status: 3, wantEscapes: 1},
+			{status: exitOwnerTyped, wantEscapes: 0},       // exit 16 skips blind Escape
+			{status: exitCheckFailed, wantEscapes: 0},      // exit 24: nothing typed, no picker opened
+			{status: exitCheckFailedTyped, wantEscapes: 0}, // exit 27: matches exit 16 (item 5)
+		}
+		for _, tc := range cases {
 			escapes := 0
 			step := func(keys []string, text string, read int) (string, error) {
 				if len(keys) == 0 && text == "" {
 					return idleScreen, nil
 				}
-				return "", &sshx.ExitError{Status: status}
+				return "", &sshx.ExitError{Status: tc.status}
 			}
 			leave := func(keys []string, text string, read int) (string, error) {
 				if len(keys) == 1 && keys[0] == "esc" {
@@ -82,11 +91,11 @@ func TestGatewayCheckFailedMappingsAndAfterTyping(t *testing.T) {
 			}
 			_, err := modelFlow(step, leave, "sonnet", "")
 			var ee *sshx.ExitError
-			if !errors.As(err, &ee) || ee.Status != status {
-				t.Fatalf("modelFlow status=%d err=%v, want exit %d", status, err, status)
+			if !errors.As(err, &ee) || ee.Status != tc.status {
+				t.Fatalf("modelFlow status=%d err=%v, want exit %d", tc.status, err, tc.status)
 			}
-			if escapes != 1 {
-				t.Fatalf("modelFlow status=%d escapes=%d, want 1 (same cleanup as exit 3)", status, escapes)
+			if escapes != tc.wantEscapes {
+				t.Fatalf("modelFlow status=%d escapes=%d, want %d", tc.status, escapes, tc.wantEscapes)
 			}
 
 			effEscapes := 0
@@ -97,11 +106,11 @@ func TestGatewayCheckFailedMappingsAndAfterTyping(t *testing.T) {
 				return idleScreen, nil
 			}
 			_, eerr := effortFlow(step, effLeave, "high")
-			if !errors.As(eerr, &ee) || ee.Status != status {
-				t.Fatalf("effortFlow status=%d err=%v, want exit %d", status, eerr, status)
+			if !errors.As(eerr, &ee) || ee.Status != tc.status {
+				t.Fatalf("effortFlow status=%d err=%v, want exit %d", tc.status, eerr, tc.status)
 			}
-			if effEscapes != 1 {
-				t.Fatalf("effortFlow status=%d escapes=%d, want 1 (same cleanup as exit 3)", status, effEscapes)
+			if effEscapes != tc.wantEscapes {
+				t.Fatalf("effortFlow status=%d escapes=%d, want %d", tc.status, effEscapes, tc.wantEscapes)
 			}
 		}
 	})
@@ -257,6 +266,86 @@ func TestGatewayCorraldVersionMixesCheckFailed(t *testing.T) {
 					t.Fatalf("writeSwitchError = (%d, %q), want (%d, %q)", rec.Code, code, tc.wantHTTP, tc.wantCode)
 				}
 			})
+		}
+	})
+}
+
+func TestRound2Repro_Item5_And_Item8(t *testing.T) {
+	t.Run("item5_gateRefused_includes_exit27_like_exit16", func(t *testing.T) {
+		if !gateRefused(&sshx.ExitError{Status: exitOwnerTyped}) {
+			t.Fatal("sanity: gateRefused(16) should be true")
+		}
+		if !gateRefused(&sshx.ExitError{Status: exitCheckFailedTyped}) {
+			t.Fatal("Item 5: gateRefused(27) = false, want true (must match exit 16 and skip blind Escape)")
+		}
+	})
+
+	t.Run("item8_after_enter_stage_carried_through_gateway", func(t *testing.T) {
+		env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+			if req.Method == proto.MethodPaneSend {
+				resBytes, _ := json.Marshal(proto.PaneSendResult{
+					Exit:        exitCheckFailedTyped,
+					Stage:       "after_enter",
+					Reason:      "typed_check_failed",
+					CheckLookup: "tmux_tty",
+				})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			}
+		})
+		var meta *gatedRefusalMeta
+		_, err := env.srv.runGated(context.Background(), env.sess, gatedReq{
+			Mode:       "herdr",
+			Pane:       "w1:p1",
+			Socket:     "/tmp/h.sock",
+			PID:        100,
+			Start:      200,
+			SID:        "33333333-4444-4555-8666-777777777777",
+			Text:       "hello",
+			MaxOut:     4096,
+			RefusalOut: &meta,
+			What:       "send",
+		})
+		rec := httptest.NewRecorder()
+		outcome, reason := "refused", ""
+		writeSwitchError(rec, err, false, &outcome, &reason)
+		code, msg, body := decodeErrResp(t, rec)
+		if rec.Code != http.StatusConflict || code != "typed_check_failed" {
+			t.Fatalf("status/code = (%d, %q), want (409, typed_check_failed)", rec.Code, code)
+		}
+		extra, _ := body["extra"].(map[string]any)
+		if stage, _ := extra["stage"].(string); stage != "after_enter" {
+			t.Fatalf("Item 8: extra.stage = %q, want after_enter (body=%v)", stage, body)
+		}
+		if strings.Contains(strings.ToLower(msg), "before submitting") || strings.Contains(strings.ToLower(msg), "before finishing") {
+			t.Fatalf("Item 8: after_enter message must not claim before submitting/finishing: %q", msg)
+		}
+		if !strings.Contains(strings.ToLower(msg), "submitted") {
+			t.Fatalf("Item 8: after_enter message must warn message may have been submitted: %q", msg)
+		}
+	})
+
+	t.Run("item6_agy_restore_condition_matches_stage", func(t *testing.T) {
+		// Before submitting key (after_type / before_enter), gatedErrorStage is not after_enter.
+		errBefore := &gatedStageError{err: &sshx.ExitError{Status: exitCheckFailedTyped}, stage: "after_type"}
+		if gatedErrorStage(errBefore, nil) == "after_enter" {
+			t.Fatal("after_type must not report after_enter")
+		}
+		errAfter := &gatedStageError{err: &sshx.ExitError{Status: exitCheckFailedTyped}, stage: "after_enter"}
+		if gatedErrorStage(errAfter, nil) != "after_enter" {
+			t.Fatal("after_enter must be preserved via gatedStageError")
+		}
+		// Verify writeTypedCheckFailed carries stage and distinct wording for both stages.
+		recPre := httptest.NewRecorder()
+		writeTypedCheckFailed(recPre, "after_type", "input was already typed into the pane, but the agent could not be verified before submitting; check the terminal")
+		_, msgPre, bodyPre := decodeErrResp(t, recPre)
+		if ex, _ := bodyPre["extra"].(map[string]any); ex["stage"] != "after_type" || !strings.Contains(msgPre, "before submitting") {
+			t.Fatalf("pre-submit typed_check_failed = (%q, %v)", msgPre, bodyPre)
+		}
+		recPost := httptest.NewRecorder()
+		writeTypedCheckFailed(recPost, "after_enter", "unused")
+		_, msgPost, bodyPost := decodeErrResp(t, recPost)
+		if ex, _ := bodyPost["extra"].(map[string]any); ex["stage"] != "after_enter" || !strings.Contains(msgPost, "may have been submitted") {
+			t.Fatalf("post-submit typed_check_failed = (%q, %v)", msgPost, bodyPost)
 		}
 	})
 }

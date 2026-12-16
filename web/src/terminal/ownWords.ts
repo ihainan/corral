@@ -812,6 +812,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
   // so send at most ONE Ctrl+U per request (['ctrl+e', 'ctrl+u'] on round 0,
   // then ['ctrl+u'] on subsequent rounds), re-reading and verifying strict
   // prefix shortening after every single Ctrl+U up to 40 rounds.
+  let touched = false
   if (r.clearKeys?.length && (!r.ready(at.rest) || !wholeRow(s.text, r.n))) {
     let expectedParts = baseRow.parts
     const MAX_CLEAR_ROUNDS = 40
@@ -841,9 +842,10 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
           pin,
         )
       } catch (e) {
-        if (round > 0 && e instanceof NotAsShown) throw new Filled()
+        if (touched && (e instanceof NotAsShown || refusal(e))) throw new Filled()
         throw e
       }
+      touched = true
       at = cursorRow(s.text)
       if (!at || at.n !== r.n || !same(s)) throw new Filled()
       if (r.ready(at.rest) && wholeRow(s.text, r.n)) break
@@ -855,7 +857,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     if (!at || at.n !== r.n || !r.ready(at.rest) || !wholeRow(s.text, r.n) || !same(s)) throw new Filled()
     if (!text.trim() && r.submit === false) return s
   }
-  if (!at || at.n !== r.n || !r.ready(at.rest) || !same(s)) throw new NotAsShown()
+  if (!at || at.n !== r.n || !r.ready(at.rest) || !same(s)) throw touched ? new Filled() : new NotAsShown()
   if (!text.trim() && r.submit === false) return s
   // (The words: pasted, no Enter.)
   const fill = target.fill
@@ -868,6 +870,7 @@ export async function ownWords(target0: ReplyTarget, now: Screen, r: OwnRow, tex
     )
   } catch (e) {
     if (unknownResult(e)) throw e
+    if (touched) throw new Filled()
     if (e instanceof ApiError && (e.code === 'text_invalid' || e.code === 'text_too_long')) throw e
     if (e instanceof ApiError && e.code !== 'screen_changed' && refusal(e)) throw e
     if (e instanceof NotAsShown || refusal(e)) throw new NotAsShown() // (refused before anything was typed)
