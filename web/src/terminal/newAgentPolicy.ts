@@ -1587,14 +1587,23 @@ export function isHostAgentCapsFresh(
 // - If a newer host probe (e.g. clicking Recheck) has a strictly newer
 //   checked_at than the cached preflight, the newer probe wins.
 // - Otherwise live non-failed preflight results override older host caps.
-// - When no live preflight covers an agent and host caps are stale (>5m),
-//   cached 'missing'/'broken' entries are cleared so an expired cache never
-//   blocks launch.
+// - When host caps are stale (>5m) and a live preflight check is still in flight
+//   (`opts.preflightPending`), keep the last known set (stale 'missing' stays
+//   hidden) so the dialog does not jump when the live answer confirms it, while
+//   still keeping any already-picked or explicitly requested agent (`keepKinds`)
+//   selectable as 'unknown'.
+// - When no live preflight covers an agent and live preflight failed/timed out
+//   or is not running (`!opts.preflightPending`), stale 'missing'/'broken'
+//   entries turn into 'unknown' so an expired cache never blocks launch.
 export function mergePreflightAgents(
   hostAgents?: AgentCapMap,
   preflight?: LaunchPreflightLike | null,
   hostCapsCheckedAt?: number | null,
   nowSec = Math.floor(Date.now() / 1000),
+  opts?: {
+    preflightPending?: boolean
+    keepKinds?: readonly StartableAgentKind[]
+  },
 ): AgentCapMap | undefined {
   const probeNewerThanPreflight =
     typeof hostCapsCheckedAt === 'number' &&
@@ -1621,6 +1630,19 @@ export function mergePreflightAgents(
       ? !isHostAgentCapsFresh(hostCapsCheckedAt, nowSec)
       : !!preflight?.preflight_failed
   if (staleCaps && hostAgents) {
+    if (opts?.preflightPending && !preflight?.preflight_failed) {
+      const keep = opts.keepKinds && opts.keepKinds.length > 0 ? opts.keepKinds : null
+      if (!keep) return hostAgents
+      let changed = false
+      const out: AgentCapMap = { ...hostAgents }
+      for (const k of keep) {
+        if (out[k] === 'missing' || out[k] === 'broken') {
+          out[k] = 'unknown'
+          changed = true
+        }
+      }
+      return changed ? out : hostAgents
+    }
     const out: AgentCapMap = {}
     for (const [k, v] of Object.entries(hostAgents)) {
       out[k] = v === 'missing' || v === 'broken' ? 'unknown' : v

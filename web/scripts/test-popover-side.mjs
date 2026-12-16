@@ -1030,6 +1030,16 @@ try {
           }
           await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, `${tag}: new agent dialog open`)
           await waitFor(`Boolean(document.querySelector('#new-agent-model-select'))`, `${tag}: model select rendered`)
+          // Cached host capabilities must already show the 2 installed agents on open
+          // so the sheet never jumps when /agent-launch-info confirms them.
+          const openCheck = await evalJson(`(() => {
+            const kinds = document.querySelector('.new-agent-kinds');
+            const browse = document.querySelector('.new-agent-dir-browse');
+            const br = browse ? browse.getBoundingClientRect() : null;
+            return { count: kinds ? kinds.getAttribute('data-count') : null, top: br ? br.top : null };
+          })()`)
+          assert.equal(openCheck.count, '2', `${tag}: expected cached 2 installed agents immediately on open, got ${openCheck.count}`)
+          assert.ok(openCheck.top !== null, `${tag}: expected folder browse button immediately on open`)
 
           // 7a. Session select inside NewAgentDialog (ListboxSelect on desktop/tablet; sheet dialog on <=520px)
           const sessBtn = await waitFor(
@@ -1075,6 +1085,11 @@ try {
             checks++
             await closeAnyMenu()
           }
+          const settleTop = await evalJson(`(() => {
+            const browse = document.querySelector('.new-agent-dir-browse');
+            return browse ? browse.getBoundingClientRect().top : null;
+          })()`)
+          assert.ok(settleTop !== null && Math.abs(settleTop - openCheck.top) <= 0.5, `${tag}: folder button moved from ${openCheck.top} to ${settleTop}`)
 
           // Close NewAgentDialog
           await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })

@@ -608,4 +608,66 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
   )
 }
 
+// 10. Part B: mergePreflightAgents keeps last known set while live check is pending,
+//     preserves keepKinds (initialKind / user-picked), opens up on failure/timeout,
+//     and updates when live answer differs.
+{
+  const p = globalThis.__naPolicy
+  const nowSec = Math.floor(Date.now() / 1000)
+  const staleAt = nowSec - 600
+  const cached = { claude: 'installed', codex: 'installed', devin: 'missing', opencode: 'missing', agy: 'missing' }
+
+  // Pending live check with stale cache -> keeps stale 'missing' hidden (no 5 -> 2 jump)
+  const pending = p.mergePreflightAgents(cached, null, staleAt, nowSec, { preflightPending: true })
+  assert.deepEqual(p.resolveHostAgentKinds(pending).kinds, ['claude', 'codex'])
+
+  // Pending live check with keepKinds (e.g. initialKind='opencode' or user-picked) -> keeps opencode selectable as 'unknown'
+  const pendingKeep = p.mergePreflightAgents(cached, null, staleAt, nowSec, {
+    preflightPending: true,
+    keepKinds: ['opencode'],
+  })
+  assert.equal(pendingKeep.opencode, 'unknown')
+  assert.equal(pendingKeep.devin, 'missing')
+  assert.deepEqual(p.resolveHostAgentKinds(pendingKeep).kinds, ['claude', 'codex', 'opencode'])
+
+  // Live check confirms cached state -> identical visible set
+  const confirmed = p.mergePreflightAgents(
+    cached,
+    { dir_ok: true, backend_ok: true, agents: { ...cached }, checked_at: nowSec },
+    staleAt,
+    nowSec,
+    { preflightPending: false },
+  )
+  assert.deepEqual(p.resolveHostAgentKinds(confirmed).kinds, ['claude', 'codex'])
+
+  // Live check differs (opencode newly installed, codex removed) -> list updates
+  const differed = p.mergePreflightAgents(
+    cached,
+    { dir_ok: true, backend_ok: true, agents: { claude: 'installed', codex: 'missing', devin: 'missing', opencode: 'installed', agy: 'missing' }, checked_at: nowSec },
+    staleAt,
+    nowSec,
+    { preflightPending: false },
+  )
+  assert.deepEqual(p.resolveHostAgentKinds(differed).kinds, ['claude', 'opencode'])
+
+  // Live check fails / times out -> stale 'missing' turns into 'unknown' so all 5 become selectable
+  const failed = p.mergePreflightAgents(
+    cached,
+    { dir_ok: true, backend_ok: true, preflight_failed: true },
+    staleAt,
+    nowSec,
+    { preflightPending: false },
+  )
+  assert.deepEqual(p.resolveHostAgentKinds(failed).kinds, ['claude', 'codex', 'devin', 'opencode', 'agy'])
+
+  // No earlier knowledge -> all 5 show
+  assert.deepEqual(p.resolveHostAgentKinds(p.mergePreflightAgents(undefined, null, undefined, nowSec, { preflightPending: true })).kinds, [
+    'claude',
+    'codex',
+    'devin',
+    'opencode',
+    'agy',
+  ])
+}
+
 console.log('new agent policy tests: ok')

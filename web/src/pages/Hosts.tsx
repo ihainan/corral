@@ -45,7 +45,7 @@ import { useConnect } from '../connect'
 import { useFlip } from '../flip'
 import { useSession } from '../app'
 import { useCode } from '../terminal/CodeDialog'
-import { noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
+import { noteCachedHosts, noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
 import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer } from '../terminal/pushEventsLogic'
 import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
@@ -158,6 +158,7 @@ export function HostsPage() {
         hostsRef.current = synced
         setHosts(synced)
         setFailed(false)
+        noteCachedHosts(synced)
         noteVisibleHosts(synced.map((x) => x.id))
       },
       onError: () => {

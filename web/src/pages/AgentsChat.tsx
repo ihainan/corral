@@ -73,7 +73,7 @@ import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
-import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
@@ -1093,6 +1093,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       onSuccess: (list) => {
         if (!Array.isArray(list)) throw new Error('invalid hosts payload')
         loaded = true
+        noteCachedHosts(list)
         setEmptyHosts(list)
         setEmptyHostsLoaded(true)
       },
@@ -3613,6 +3614,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         <NewAgentDialog
           sessions={sessions ?? []}
           sessionsLoaded={sessions !== null}
+          initialHosts={emptyHosts.length > 0 ? emptyHosts : readCachedHosts()}
+          onHostsLoaded={noteCachedHosts}
           parent={typeof newAgent === 'object' && 'pane' in newAgent ? newAgent : undefined}
           currentSessionId={focusedEntry?.s.id ?? cur?.s.id}
           currentDir={typeof newAgent === 'object' && 'skipCurrentDir' in newAgent && newAgent.skipCurrentDir ? undefined : currentConvoDir}

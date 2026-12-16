@@ -2132,6 +2132,10 @@ try {
 
   // R3-2a. Stale /api/hosts (claude unknown, codex installed) + /agent-models returning
   //        while waiting for preflight must NOT cancel or overwrite frozen Claude start.
+  // Hold /api/hosts before navigating so the page's background host fetch does not
+  // pre-populate the cached hosts list with claude=unknown before the dialog opens.
+  await setState({ resetGates: true })
+  await setGate({ name: 'hosts', hold: true, resetArrivals: true })
   await openAgentsPage({
     lang: 'en',
     theme: 'light',
@@ -2140,8 +2144,8 @@ try {
     mobile: false,
     host1StaleClaudeUnknown: true,
     preflightMode: 'ok',
+    resetGates: false,
   })
-  await setGate({ name: 'hosts', hold: true, resetArrivals: true })
   await setGate({ name: 'models', hold: true, resetArrivals: true })
   await setGate({ name: 'launchInfo', hold: true, resetArrivals: true })
   await dispatchKey({ key: 'n', code: 'KeyN', keyCode: 78, modifiers: 1 })

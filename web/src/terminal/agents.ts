@@ -378,12 +378,19 @@ export function refreshExitedAgents(): void {
 }
 
 let visibleHostIds: number[] | null = null
+let cachedHosts: { gen: number; list: Host[] } | null = null
 const visibleHostListeners = new Set<() => void>()
 export function noteVisibleHosts(ids: number[]) {
   const clean = [...new Set(ids.filter((id) => Number.isFinite(id) && id > 0))].sort((a, b) => a - b)
   if (visibleHostIds && visibleHostIds.length === clean.length && visibleHostIds.every((v, i) => v === clean[i])) return
   visibleHostIds = clean
   visibleHostListeners.forEach((f) => f())
+}
+export function noteCachedHosts(list: Host[]) {
+  cachedHosts = { gen: authGen(), list }
+}
+export function readCachedHosts(): Host[] {
+  return cachedHosts && cachedHosts.gen === authGen() ? cachedHosts.list : []
 }
 
 // (Another account signed in, or none: nothing of the one before stays.)
@@ -395,6 +402,7 @@ export function forgetSessions() {
   listUpdateSeq = 0
   lastStandaloneExited = []
   visibleHostIds = null
+  cachedHosts = null
   herdrGens.clear()
   listFailed = false
   persistedTitlesCache = null
@@ -946,6 +954,7 @@ export function useWaitingCount(poll: boolean): { n: number | null; working: num
       api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, noEarlyRetry: true })
         .then((hs) => {
           if (stopped || gen !== authGen() || !Array.isArray(hs)) return
+          noteCachedHosts(hs)
           noteVisibleHosts(hs.map((h) => h.id))
         })
         .catch(() => {})
@@ -1204,6 +1213,7 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       onSuccess: (hs) => {
         if (stopped) return
         if (!Array.isArray(hs)) throw new Error('invalid hosts payload')
+        noteCachedHosts(hs)
         noteVisibleHosts(hs.map((h) => h.id))
       },
       onError: () => {},
@@ -1218,6 +1228,7 @@ export function useRunningSessions(on: boolean, every = 3000): { sessions: Sessi
       api<Host[]>('GET', '/api/hosts', undefined, { timeoutMs: 15000, noEarlyRetry: true })
         .then((hs) => {
           if (stopped || gen !== authGen() || !Array.isArray(hs)) return
+          noteCachedHosts(hs)
           noteVisibleHosts(hs.map((h) => h.id))
         })
         .catch(() => {})

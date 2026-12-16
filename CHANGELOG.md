@@ -103,6 +103,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Fixed
 
+- **The New Agent window no longer jumps on phones right after opening.** Previously, when a host's cached agent list was more than five minutes old, the window briefly showed all five agents and then shrank to only the installed ones a moment later, shifting buttons underneath your finger. Corral now keeps the last known agent list while checking the host in the background (only changing the list if something was actually installed or removed, and reopening all choices if the check fails), and keeps the folder and model fields at a steady height.
 - **Search results in past conversations show what matched.** The words you searched for are highlighted in the title, message, folder or conversation ID, and long text is shown around them, on phones too. When the opening message is the one that matched, it is shown instead of the last one and marked **First:**. Before, a result always showed the last message, often without the word you searched for.
 - **The preview of a past conversation is formatted.** The agent's replies show bold text, lists and code as the conversation itself does, with your search words highlighted. A code block cut off by the length limit has no copy button, so you cannot copy half a command.
 - **The Antigravity model list no longer loses models for a while.** Antigravity sometimes returns only part of its list. Corral now asks a second time and shortens the list only when the same models are missing both times.
