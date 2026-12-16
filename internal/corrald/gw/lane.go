@@ -19,6 +19,7 @@ const (
 	laneJobNone laneJobKind = iota
 	laneJobAttach
 	laneJobReconnect
+	laneJobDisconnect
 	laneJobRecovery
 	laneJobRollback
 	laneJobOp
@@ -30,11 +31,10 @@ const (
 // (fingerprint, SSH user) account. Lock order:
 // accountLane -> policyMu -> m.mu -> sc.eventMu -> sc.mu.
 type accountLane struct {
-	ch             chan struct{} // capacity 1
-	activeKind     laneJobKind
-	activeCancel   context.CancelFunc
-	recoveryID     uint64
-	recoveryCancel context.CancelFunc
+	ch           chan struct{} // capacity 1
+	activeKind   laneJobKind
+	activeSC     *sharedConn
+	activeCancel context.CancelFunc
 }
 
 type permSyncReq struct {
@@ -43,11 +43,16 @@ type permSyncReq struct {
 	hello  *proto.HelloResult
 }
 
+type deferredDisconnect struct {
+	ref       HostUserRef
+	attachGen uint64
+}
+
 // laneEffects collects external callbacks while a lane is held and flushes them
 // after release so synchronous callbacks cannot re-enter a lane.
 type laneEffects struct {
 	coverageIDs  []int64
-	disconnected []HostUserRef
+	disconnected []deferredDisconnect
 	watchSCs     []*sharedConn
 	permSyncs    []permSyncReq
 }
@@ -58,8 +63,23 @@ func (fx *laneEffects) addCoverage(ids ...int64) {
 	}
 }
 
-func (fx *laneEffects) addDisconnected(refs ...HostUserRef) {
-	fx.disconnected = append(fx.disconnected, refs...)
+func (fx *laneEffects) addDisconnected(attachGen uint64, refs ...HostUserRef) {
+	for _, r := range refs {
+		dup := false
+		for i := range fx.disconnected {
+			if fx.disconnected[i].ref.HostID == r.HostID {
+				fx.disconnected[i].attachGen = attachGen
+				if r.ConnectionLost {
+					fx.disconnected[i].ref.ConnectionLost = true
+				}
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			fx.disconnected = append(fx.disconnected, deferredDisconnect{ref: r, attachGen: attachGen})
+		}
+	}
 }
 
 func (fx *laneEffects) addWatch(sc *sharedConn) {
@@ -79,7 +99,22 @@ func (fx *laneEffects) flush(m *Manager) {
 		return
 	}
 	if len(fx.disconnected) > 0 {
-		m.notifyHostDisconnected(fx.disconnected)
+		if m.cfg.BeforeLaneEffectsFlush != nil {
+			m.cfg.BeforeLaneEffectsFlush(fx.disconnected[0].ref.Fingerprint, fx.disconnected[0].ref.SSHUser)
+		}
+		liveRefs := make([]HostUserRef, 0, len(fx.disconnected))
+		m.mu.Lock()
+		for _, d := range fx.disconnected {
+			// Skip if host is already served by a newer attachment.
+			if _, attached := m.hostConn[d.ref.HostID]; attached && m.hostAttachGen[d.ref.HostID] != d.attachGen {
+				continue
+			}
+			liveRefs = append(liveRefs, d.ref)
+		}
+		m.mu.Unlock()
+		if len(liveRefs) > 0 {
+			m.notifyHostDisconnected(liveRefs)
+		}
 	}
 	for _, sc := range fx.watchSCs {
 		m.scheduleWatchReconcile(sc)
@@ -104,74 +139,165 @@ func (m *Manager) laneForLocked(acct accountKey) *accountLane {
 	return lane
 }
 
-func (m *Manager) cancelLaneLocked(lane *accountLane, cancelRecovery, cancelRollback, cancelAll bool) {
-	if lane == nil {
+func (m *Manager) cancelLaneLocked(lane *accountLane, targetSC *sharedConn, cancelRecovery, cancelRollback, cancelAll bool) {
+	if lane == nil || lane.activeCancel == nil {
 		return
 	}
-	if (cancelRecovery || cancelAll) && lane.recoveryCancel != nil {
-		lane.recoveryCancel()
-		lane.recoveryCancel = nil
+	if !cancelAll && targetSC != nil && lane.activeSC != nil && lane.activeSC != targetSC {
+		return
 	}
-	if lane.activeCancel != nil && (cancelAll ||
+	if cancelAll ||
 		(cancelRecovery && lane.activeKind == laneJobRecovery) ||
-		(cancelRollback && lane.activeKind == laneJobRollback)) {
+		(cancelRollback && (lane.activeKind == laneJobRollback || lane.activeKind == laneJobDisconnect)) {
 		lane.activeCancel()
 	}
 }
 
-// cancelLaneWork cancels the registered recovery (including sleeps) and/or the
-// active lane job without blocking under m.mu.
+// cancelLaneWork cancels the active lane job matching the requested kinds
+// without blocking under m.mu.
 func (m *Manager) cancelLaneWork(acct accountKey, cancelRecovery, cancelRollback, cancelAll bool) {
 	if !acct.valid() {
 		return
 	}
 	m.mu.Lock()
-	m.cancelLaneLocked(m.lanes[acct], cancelRecovery, cancelRollback, cancelAll)
+	m.cancelLaneLocked(m.lanes[acct], nil, cancelRecovery, cancelRollback, cancelAll)
 	m.mu.Unlock()
 }
 
-// registerRecovery installs one cancellable recovery context for acct spanning
-// both lane work and backoff sleeps.
-func (m *Manager) registerRecovery(acct accountKey) (context.Context, uint64, context.CancelFunc) {
+// cancelConnRecovery cancels the registered per-connection recovery loop
+// (including backoff sleeps) on sc without affecting sibling connections.
+func (m *Manager) cancelConnRecovery(sc *sharedConn) {
+	if sc == nil {
+		return
+	}
+	sc.mu.Lock()
+	cancel := sc.recoveryCancel
+	sc.recoveryCancel = nil
+	sc.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// cancelConnWork cancels sc's registered recovery (if cancelRecovery) and any
+// active recovery/rollback lane job running for sc.
+func (m *Manager) cancelConnWork(sc *sharedConn, cancelRecovery, cancelRollback bool) {
+	if sc == nil {
+		return
+	}
+	if cancelRecovery {
+		m.cancelConnRecovery(sc)
+	}
+	acct := sc.key.account()
 	if !acct.valid() {
+		return
+	}
+	m.mu.Lock()
+	m.cancelLaneLocked(m.lanes[acct], sc, cancelRecovery, cancelRollback, false)
+	m.mu.Unlock()
+}
+
+// cancelAccountRecoveriesLocked cancels per-connection recoveries matching acct
+// (or all connections when !acct.valid()). Caller holds m.mu.
+func (m *Manager) cancelAccountRecoveriesLocked(acct accountKey) {
+	for k, sc := range m.conns {
+		if sc != nil && (!acct.valid() || k.account() == acct) {
+			m.cancelConnRecovery(sc)
+		}
+	}
+}
+
+// cancelHostConnIfLast cancels recovery/rollback for hostID's connection only
+// when no other peer host remains attached to it (or to acct when detached).
+func (m *Manager) cancelHostConnIfLast(hostID int64, acct accountKey, cancelRollback bool) accountKey {
+	var cancelSC *sharedConn
+	cancelAcctJob := false
+	m.mu.Lock()
+	if key, ok := m.hostConn[hostID]; ok {
+		if !acct.valid() {
+			acct = key.account()
+		}
+		if sc := m.conns[key]; sc != nil {
+			sc.mu.Lock()
+			if len(sc.hostRefs) <= 1 {
+				cancelSC = sc
+			}
+			sc.mu.Unlock()
+		}
+	} else if acct.valid() {
+		otherAttached := false
+		for k, sc := range m.conns {
+			if k.account() == acct && sc != nil {
+				sc.mu.Lock()
+				otherAttached = len(sc.hostRefs) > 0
+				sc.mu.Unlock()
+				if otherAttached {
+					break
+				}
+			}
+		}
+		cancelAcctJob = !otherAttached
+	}
+	m.mu.Unlock()
+	if cancelSC != nil {
+		m.cancelConnWork(cancelSC, true, cancelRollback)
+	} else if cancelAcctJob {
+		m.cancelLaneWork(acct, true, cancelRollback, false)
+	}
+	return acct
+}
+
+// registerConnRecovery installs one cancellable recovery context on sc spanning
+// both lane work and backoff sleeps without disturbing other connections.
+func (m *Manager) registerConnRecovery(sc *sharedConn) (context.Context, uint64, context.CancelFunc) {
+	if sc == nil || !sc.key.account().valid() {
 		return nil, 0, nil
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed || m.adminDisabled.Load() {
+	if m.closed || m.closing.Load() || m.adminDisabled.Load() || m.conns[sc.key] != sc {
+		m.mu.Unlock()
 		return nil, 0, nil
 	}
-	lane := m.laneForLocked(acct)
-	if lane.recoveryCancel != nil {
-		lane.recoveryCancel()
-	}
+	sc.mu.Lock()
+	prev := sc.recoveryCancel
 	recCtx, cancel := context.WithCancel(m.baseCtx())
-	lane.recoveryID++
-	lane.recoveryCancel = cancel
-	return recCtx, lane.recoveryID, cancel
+	sc.recoveryID++
+	id := sc.recoveryID
+	sc.recoveryCancel = cancel
+	sc.mu.Unlock()
+	m.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return recCtx, id, cancel
 }
 
-func (m *Manager) clearRecovery(acct accountKey, id uint64, cancel context.CancelFunc) {
-	if acct.valid() {
-		m.mu.Lock()
-		if lane := m.lanes[acct]; lane != nil && lane.recoveryID == id {
-			lane.recoveryCancel = nil
+func (m *Manager) clearConnRecovery(sc *sharedConn, id uint64, cancel context.CancelFunc) {
+	if sc != nil {
+		sc.mu.Lock()
+		if sc.recoveryID == id {
+			sc.recoveryCancel = nil
 		}
-		m.mu.Unlock()
+		sc.mu.Unlock()
 	}
 	if cancel != nil {
 		cancel()
 	}
 }
 
-func (m *Manager) setActiveLaneJob(acct accountKey, kind laneJobKind, cancel context.CancelFunc) {
+func (m *Manager) setActiveLaneJob(acct accountKey, kind laneJobKind, sc *sharedConn, cancel context.CancelFunc) {
 	if !acct.valid() {
 		return
 	}
 	m.mu.Lock()
 	if lane := m.lanes[acct]; lane != nil {
 		lane.activeKind = kind
-		lane.activeCancel = cancel
+		if sc != nil {
+			lane.activeSC = sc
+		}
+		if cancel != nil {
+			lane.activeCancel = cancel
+		}
 	}
 	m.mu.Unlock()
 }
@@ -227,11 +353,13 @@ func (m *Manager) withLane(ctx context.Context, acct accountKey, kind laneJobKin
 		return errors.New("manager closed")
 	}
 	lane.activeKind = kind
+	lane.activeSC = nil
 	lane.activeCancel = jobCancel
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
 		lane.activeKind = laneJobNone
+		lane.activeSC = nil
 		lane.activeCancel = nil
 		m.mu.Unlock()
 		jobCancel()

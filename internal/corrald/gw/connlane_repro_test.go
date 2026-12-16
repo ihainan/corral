@@ -125,6 +125,9 @@ type laneFakeDaemon struct {
 	remainingClients int
 	helloSeq         int
 	onHello          func(ver string, rel int64, seq int) error
+	onHelloParams    func(p proto.HelloParams)
+	onHealth         func()
+	onForget         func(p proto.ForgetParams)
 	conns            map[*laneConn]struct{}
 	zeroNotify       chan struct{}
 }
@@ -288,13 +291,19 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 		}
 		switch req.Method {
 		case proto.MethodDaemonHello:
+			var hp proto.HelloParams
+			_ = json.Unmarshal(req.Params, &hp)
 			d.mu.Lock()
 			d.helloSeq++
 			seq := d.helloSeq
 			ver := d.version
 			rel := d.release
 			cb := d.onHello
+			pcb := d.onHelloParams
 			d.mu.Unlock()
+			if pcb != nil {
+				pcb(hp)
+			}
 			if cb != nil {
 				if err := cb(ver, rel, seq); err != nil {
 					_ = lc.writeJSON(proto.Response{
@@ -332,6 +341,12 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 			res, _ := json.Marshal(proto.ResumeResult{Epoch: ep})
 			_ = lc.writeJSON(proto.Response{ID: req.ID, Result: res})
 		case proto.MethodDaemonHealth:
+			d.mu.Lock()
+			hcb := d.onHealth
+			d.mu.Unlock()
+			if hcb != nil {
+				hcb()
+			}
 			res, _ := json.Marshal(proto.HealthResult{
 				Caps:              map[string]string{"locate": "ok", "tails": "ok", "watch": "ok"},
 				PID:               os.Getpid(),
@@ -339,9 +354,18 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 			})
 			_ = lc.writeJSON(proto.Response{ID: req.ID, Result: res})
 		case proto.MethodDaemonForget:
+			var fp proto.ForgetParams
+			_ = json.Unmarshal(req.Params, &fp)
 			d.mu.Lock()
+			fcb := d.onForget
 			rem := d.remainingClients
 			d.mu.Unlock()
+			if fcb != nil {
+				fcb(fp)
+				d.mu.Lock()
+				rem = d.remainingClients
+				d.mu.Unlock()
+			}
 			res, _ := json.Marshal(proto.ForgetResult{RemainingClients: rem})
 			_ = lc.writeJSON(proto.Response{ID: req.ID, Result: res})
 		case proto.MethodDaemonShutdown:
@@ -354,6 +378,19 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 		case proto.MethodAgentUnwatch:
 			res, _ := json.Marshal(proto.AgentWatchResult{Watching: false})
 			_ = lc.writeJSON(proto.Response{ID: req.ID, Result: res})
+		case proto.MethodDaemonHandoff:
+			var hp proto.HandoffParams
+			_ = json.Unmarshal(req.Params, &hp)
+			d.mu.Lock()
+			if hp.Release > 0 {
+				d.release = hp.Release
+				if hp.Release == 2000 {
+					d.version = "0.3.2"
+				}
+			}
+			d.mu.Unlock()
+			res, _ := json.Marshal(proto.HandoffResult{})
+			_ = lc.writeJSON(proto.Response{ID: req.ID, Result: res})
 		default:
 			_ = lc.writeJSON(proto.Response{
 				ID:    req.ID,
@@ -364,13 +401,22 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 }
 
 type laneSSHProvider struct {
-	mu       sync.Mutex
-	bindings map[int64][2]string
-	clients  map[int64]*ssh.Client
-	labels   map[int64]string
+	mu        sync.Mutex
+	bindings  map[int64][2]string
+	clients   map[int64]*ssh.Client
+	labels    map[int64]string
+	onAcquire func(ctx context.Context, hostID int64) error
 }
 
-func (p *laneSSHProvider) AcquireSSH(_ context.Context, _, hostID int64) (*ssh.Client, func(), string, string, error) {
+func (p *laneSSHProvider) AcquireSSH(ctx context.Context, _, hostID int64) (*ssh.Client, func(), string, string, error) {
+	p.mu.Lock()
+	cb := p.onAcquire
+	p.mu.Unlock()
+	if cb != nil {
+		if err := cb(ctx, hostID); err != nil {
+			return nil, nil, "", "", err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	b, ok := p.bindings[hostID]
@@ -434,6 +480,7 @@ type connLaneHarness struct {
 	rollbackMf   *proto.Manifest
 	onStop       func(cmd string)
 	onServe      func(cmd string)
+	onExec       func(cmd string) (bool, string, uint32)
 	disconnectCh chan *Client
 	laneWaitCh   chan struct{}
 	laneWaitOnce sync.Once
@@ -477,6 +524,20 @@ func newConnLaneHarness(t *testing.T, label string, twoHosts bool, initVer strin
 
 	srv := testutil.StartSSHServer(t, h.sshUser, "testpass", home)
 	srv.HandleExec(func(cmd string) func(ch ssh.Channel) {
+		h.mu.Lock()
+		execCb := h.onExec
+		h.mu.Unlock()
+		if execCb != nil {
+			if handled, out, code := execCb(cmd); handled {
+				return func(ch ssh.Channel) {
+					defer ch.Close()
+					if out != "" {
+						_, _ = ch.Write([]byte(out))
+					}
+					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{code}))
+				}
+			}
+		}
 		if strings.Contains(cmd, " stop") {
 			h.mu.Lock()
 			h.stopCalls++
@@ -1863,16 +1924,26 @@ func TestConnLane_Amend3_RollbackCancelledBetweenStopAndServeThenResume(t *testi
 	go func() {
 		pauseDone <- h.mgr.Pause(ctx, h.userA, h.hostA, "acct-u1")
 	}()
-	waitChan(t, h.laneWaitCh, "Pause waiting on rollback lane")
+	var pauseErr error
+	var gotPause bool
+	select {
+	case <-h.laneWaitCh:
+	case pauseErr = <-pauseDone:
+		gotPause = true
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Pause waiting on rollback lane")
+	}
 	stopGate.Release()
 
-	select {
-	case err := <-pauseDone:
-		if err != nil {
-			t.Fatalf("Pause during rollback: %v", err)
+	if !gotPause {
+		select {
+		case pauseErr = <-pauseDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Pause")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for Pause")
+	}
+	if pauseErr != nil {
+		t.Fatalf("Pause during rollback: %v", pauseErr)
 	}
 	h.waitDisconnectReturn(t, c1, "cancelled rollback")
 

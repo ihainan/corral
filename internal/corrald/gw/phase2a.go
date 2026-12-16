@@ -165,8 +165,9 @@ func (m *Manager) SetAdminDisabled(ctx context.Context, disabled bool) {
 			op.cancel()
 		}
 	}
+	m.cancelAccountRecoveriesLocked(accountKey{})
 	for _, lane := range m.lanes {
-		m.cancelLaneLocked(lane, true, true, true)
+		m.cancelLaneLocked(lane, nil, true, true, true)
 	}
 	conns := make([]*sharedConn, 0, len(m.conns))
 	var detachedHostIDs []int64
@@ -223,7 +224,18 @@ func (m *Manager) enforceAdminDisableOnConn(ctx context.Context, sc *sharedConn,
 	sc.mu.Unlock()
 
 	defer func() {
-		m.closeSharedConn(sc, false)
+		// Close only the unregistered connection this worker was started for;
+		// never close a re-published live connection or its stopCh.
+		if !m.isConnRegistered(sc) {
+			m.closeSharedConn(sc, false)
+		} else if client != nil {
+			sc.mu.Lock()
+			stillSame := sc.client == client
+			sc.mu.Unlock()
+			if !stillSame {
+				_ = client.closeByUs()
+			}
+		}
 		if len(hostIDs) > 0 {
 			m.notifyCoverageChanged(hostIDs)
 		}
@@ -260,15 +272,15 @@ func (m *Manager) enforceAdminDisableOnConn(ctx context.Context, sc *sharedConn,
 // no other gateway is attached; re-checks gen before every RPC and DB write.
 func (m *Manager) enforceAdminDisableOnClient(ctx context.Context, client *Client, hello *proto.HelloResult, refs []*hostRef, hostIDs []int64, key accountKey, gen uint64, heldOpID string) bool {
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = m.baseCtx()
 	}
 	writeIfActive := func(fn func()) bool {
-		if m.store == nil {
-			return true
+		if m.store == nil || m.closing.Load() {
+			return false
 		}
 		m.policyMu.RLock()
 		defer m.policyMu.RUnlock()
-		if !m.isAdminDisableGen(gen) {
+		if m.closing.Load() || !m.isAdminDisableGen(gen) {
 			return false
 		}
 		fn()
@@ -526,10 +538,10 @@ func (m *Manager) resetHostsOff(fp, sshUser string, hostIDs []int64, allowedOpID
 }
 
 func (m *Manager) resetHostsOffForInstance(fp, sshUser string, hostIDs []int64, allowedOpID, instanceID string) {
-	if m.store == nil {
+	if m.store == nil || m.closing.Load() {
 		return
 	}
-	ctx := context.Background()
+	ctx := m.baseCtx()
 	// Reset only hostIDs verified for this instance (or allowedOpID) so clones do not collide.
 	_ = fp
 	_ = sshUser
@@ -827,15 +839,15 @@ func (m *Manager) handleAdminDisabledWhileHoldingOp(
 	ch *store.CorraldHost,
 	heldOpID string,
 ) {
-	if m == nil {
+	if m == nil || m.closing.Load() {
 		return
 	}
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = m.baseCtx()
 	}
 	if sshClient == nil || ch == nil {
-		if m.store != nil {
-			_ = m.store.MarkCorraldHostsRemovePendingIfOp(context.Background(), []int64{hostID}, fp, sshUser, heldOpID)
+		if m.store != nil && !m.closing.Load() {
+			_ = m.store.MarkCorraldHostsRemovePendingIfOp(m.baseCtx(), []int64{hostID}, fp, sshUser, heldOpID)
 			m.markPendingCleanup()
 		}
 		return

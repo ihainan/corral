@@ -78,6 +78,7 @@ type Client struct {
 
 	registered        atomic.Bool
 	closedByUs        atomic.Bool
+	sawReconnect      atomic.Bool
 	handedOver        atomic.Bool
 	disconnectCounted atomic.Bool
 }
@@ -268,7 +269,7 @@ func (c *Client) readLoop() {
 		if env.IsEvent() {
 			ev := env.AsEvent()
 			if ev.Event == proto.EventDaemonReconnect {
-				c.handedOver.Store(true)
+				c.sawReconnect.Store(true)
 			}
 			c.metaMu.Lock()
 			if ev.Epoch != "" && ev.Epoch != c.epoch {

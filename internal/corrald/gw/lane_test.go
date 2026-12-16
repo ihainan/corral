@@ -60,8 +60,13 @@ func TestAccountLaneCancelledRecoveryWhileQueuedDoesNotRun(t *testing.T) {
 	}()
 	holdGate.WaitEntered(t, "lane holder")
 
-	recCtx, recID, recCancel := mgr.registerRecovery(acct)
-	t.Cleanup(func() { mgr.clearRecovery(acct, recID, recCancel) })
+	sc := newSharedConn(connKey{Fingerprint: acct.Fingerprint, Username: acct.Username, SharedID: 1})
+	mgr.mu.Lock()
+	mgr.conns[sc.key] = sc
+	mgr.mu.Unlock()
+
+	recCtx, recID, recCancel := mgr.registerConnRecovery(sc)
+	t.Cleanup(func() { mgr.clearConnRecovery(sc, recID, recCancel) })
 
 	var ran atomic.Bool
 	recDone := make(chan error, 1)
@@ -73,8 +78,8 @@ func TestAccountLaneCancelledRecoveryWhileQueuedDoesNotRun(t *testing.T) {
 	}()
 	waitChan(t, laneWait, "recovery queued on lane")
 
-	// Cancel the registered recovery while it is still queued.
-	mgr.cancelLaneWork(acct, true, false, false)
+	// Cancel the registered per-connection recovery while it is still queued.
+	mgr.cancelConnRecovery(sc)
 	holdGate.Release()
 
 	waitChan(t, holderDone, "lane holder")
