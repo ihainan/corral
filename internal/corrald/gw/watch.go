@@ -383,7 +383,13 @@ func mergeUniqueHostIDs(lists ...[]int64) []int64 {
 // or host detachment on sc. It atomically applies mutate under sc.mu, tracks
 // previously covered host IDs so detachment of the last host never loses its
 // IDs, and guarantees OnCoverageChanged is emitted whenever coverage changes.
+// mutateWatchState updates sc's watch/degraded/hostRef fields under sc.mu,
+// recomputes watchCoveredHosts, and notifies coverage changes.
 func (m *Manager) mutateWatchState(sc *sharedConn, extraHosts []int64, mutate func()) {
+	m.mutateWatchStateFX(sc, extraHosts, nil, mutate)
+}
+
+func (m *Manager) mutateWatchStateFX(sc *sharedConn, extraHosts []int64, fx *laneEffects, mutate func()) {
 	if m == nil || sc == nil {
 		return
 	}
@@ -432,7 +438,11 @@ func (m *Manager) mutateWatchState(sc *sharedConn, extraHosts []int64, mutate fu
 		return
 	}
 	if !slices.Equal(prevCovered, nextCovered) || wasDegraded != nowDegraded || len(extraHosts) > 0 {
-		m.notifyCoverageChanged(affected)
+		if fx != nil {
+			fx.addCoverage(affected...)
+		} else {
+			m.notifyCoverageChanged(affected)
+		}
 	}
 }
 
