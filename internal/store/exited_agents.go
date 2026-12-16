@@ -20,6 +20,7 @@ type ExitedAgent struct {
 	ProcPID        int64
 	ProcStart      int64
 	PanePID        int64
+	PaneStart      int64
 	WorkspaceID    string
 	WorkspaceLabel string
 	WorkspaceNum   int
@@ -60,11 +61,11 @@ func (s *Store) UpsertExitedAgent(ctx context.Context, r ExitedAgent) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO exited_agents (
 		   owner_id, host_id, instance_id, backend, server_key, mux_session, session_id,
-		   pane_id, stable_pane_id, proc_pid, proc_start, pane_pid, workspace_id, workspace_label, workspace_num, pane_index,
+		   pane_id, stable_pane_id, proc_pid, proc_start, pane_pid, pane_start, workspace_id, workspace_label, workspace_num, pane_index,
 		   agent, name, title, thread_title, cwd, agent_session, terminal_id,
 		   exit_code, exit_signal, exit_reason, exit_abnormal, fail_kind,
 		   confidence, source, seq, round, seen, seen_at, exited_at, expires_at, updated_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(owner_id, host_id, instance_id) DO UPDATE SET
 		   backend = excluded.backend,
 		   server_key = excluded.server_key,
@@ -75,6 +76,7 @@ func (s *Store) UpsertExitedAgent(ctx context.Context, r ExitedAgent) error {
 		   proc_pid = CASE WHEN excluded.proc_pid > 0 THEN excluded.proc_pid ELSE exited_agents.proc_pid END,
 		   proc_start = CASE WHEN excluded.proc_start > 0 THEN excluded.proc_start ELSE exited_agents.proc_start END,
 		   pane_pid = CASE WHEN excluded.pane_pid > 0 THEN excluded.pane_pid ELSE exited_agents.pane_pid END,
+		   pane_start = CASE WHEN excluded.pane_start > 0 THEN excluded.pane_start ELSE exited_agents.pane_start END,
 		   workspace_id = excluded.workspace_id,
 		   workspace_label = excluded.workspace_label,
 		   workspace_num = excluded.workspace_num,
@@ -104,7 +106,7 @@ func (s *Store) UpsertExitedAgent(ctx context.Context, r ExitedAgent) error {
 		    OR (excluded.seq = exited_agents.seq AND excluded.confidence > exited_agents.confidence)
 		    OR (excluded.seq = exited_agents.seq AND excluded.confidence = exited_agents.confidence AND excluded.round >= exited_agents.round)`,
 		r.OwnerID, r.HostID, r.InstanceID, r.Backend, r.ServerKey, r.MuxSession, r.SessionID,
-		r.PaneID, r.StablePaneID, r.ProcPID, r.ProcStart, r.PanePID, r.WorkspaceID, r.WorkspaceLabel, r.WorkspaceNum, paneIdx,
+		r.PaneID, r.StablePaneID, r.ProcPID, r.ProcStart, r.PanePID, r.PaneStart, r.WorkspaceID, r.WorkspaceLabel, r.WorkspaceNum, paneIdx,
 		r.Agent, r.Name, r.Title, r.ThreadTitle, r.Cwd, r.AgentSession, r.TerminalID,
 		exitCode, r.ExitSignal, r.ExitReason, boolToInt(r.ExitAbnormal), r.FailKind,
 		r.Confidence, r.Source, r.Seq, r.Round, boolToInt(r.Seen), r.SeenAt, r.ExitedAt, r.ExpiresAt, r.UpdatedAt,
@@ -123,7 +125,7 @@ func (s *Store) ListExitedAgents(ctx context.Context, ownerID int64, nowMs int64
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT owner_id, host_id, instance_id, backend, server_key, mux_session, session_id,
-		        pane_id, stable_pane_id, proc_pid, proc_start, pane_pid, workspace_id, workspace_label, workspace_num, pane_index,
+		        pane_id, stable_pane_id, proc_pid, proc_start, pane_pid, pane_start, workspace_id, workspace_label, workspace_num, pane_index,
 		        agent, name, title, thread_title, cwd, agent_session, terminal_id,
 		        exit_code, exit_signal, exit_reason, exit_abnormal, fail_kind,
 		        confidence, source, seq, round, seen, seen_at, exited_at, expires_at, updated_at
@@ -144,7 +146,7 @@ func (s *Store) ListExitedAgents(ctx context.Context, ownerID int64, nowMs int64
 		var abnormalInt, seenInt int
 		if err := rows.Scan(
 			&r.OwnerID, &r.HostID, &r.InstanceID, &r.Backend, &r.ServerKey, &r.MuxSession, &r.SessionID,
-			&r.PaneID, &r.StablePaneID, &r.ProcPID, &r.ProcStart, &r.PanePID, &r.WorkspaceID, &r.WorkspaceLabel, &r.WorkspaceNum, &paneIdx,
+			&r.PaneID, &r.StablePaneID, &r.ProcPID, &r.ProcStart, &r.PanePID, &r.PaneStart, &r.WorkspaceID, &r.WorkspaceLabel, &r.WorkspaceNum, &paneIdx,
 			&r.Agent, &r.Name, &r.Title, &r.ThreadTitle, &r.Cwd, &r.AgentSession, &r.TerminalID,
 			&exitCode, &r.ExitSignal, &r.ExitReason, &abnormalInt, &r.FailKind,
 			&r.Confidence, &r.Source, &r.Seq, &r.Round, &seenInt, &r.SeenAt, &r.ExitedAt, &r.ExpiresAt, &r.UpdatedAt,
@@ -244,16 +246,21 @@ type ExitedPendingLaunch struct {
 	Cwd        string
 	InstanceID string
 	LaunchedAt int64
+	LastSeenAt int64
 	InferredAt int64
 }
 
 func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLaunch) error {
+	lastSeen := p.LastSeenAt
+	if lastSeen < p.LaunchedAt {
+		lastSeen = p.LaunchedAt
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO exited_pending_launches (
 		   exit_tok, owner_id, host_id, server_key, mux_session, session_id,
 		   pane_id, pane_pid, pane_start, agent, title, cwd, instance_id,
-		   launched_at, inferred_at
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		   launched_at, last_seen_at, inferred_at
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(exit_tok) DO UPDATE SET
 		   server_key = CASE WHEN excluded.server_key <> '' THEN excluded.server_key ELSE exited_pending_launches.server_key END,
 		   mux_session = CASE WHEN excluded.mux_session <> '' THEN excluded.mux_session ELSE exited_pending_launches.mux_session END,
@@ -262,10 +269,31 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 		   pane_pid = CASE WHEN excluded.pane_pid > 0 THEN excluded.pane_pid ELSE exited_pending_launches.pane_pid END,
 		   pane_start = CASE WHEN excluded.pane_start > 0 THEN excluded.pane_start ELSE exited_pending_launches.pane_start END,
 		   instance_id = CASE WHEN excluded.instance_id <> '' THEN excluded.instance_id ELSE exited_pending_launches.instance_id END,
+		   last_seen_at = CASE WHEN excluded.last_seen_at > exited_pending_launches.last_seen_at THEN excluded.last_seen_at ELSE exited_pending_launches.last_seen_at END,
 		   inferred_at = CASE WHEN excluded.inferred_at > exited_pending_launches.inferred_at THEN excluded.inferred_at ELSE exited_pending_launches.inferred_at END`,
 		p.ExitTok, p.OwnerID, p.HostID, p.ServerKey, p.MuxSession, p.SessionID,
 		p.PaneID, p.PanePID, p.PaneStart, p.Agent, p.Title, p.Cwd, p.InstanceID,
-		p.LaunchedAt, p.InferredAt,
+		p.LaunchedAt, lastSeen, p.InferredAt,
+	)
+	return err
+}
+
+func (s *Store) TouchExitedPendingLaunches(ctx context.Context, exitToks []string, lastSeenAtMs int64) error {
+	if len(exitToks) == 0 || lastSeenAtMs <= 0 {
+		return nil
+	}
+	placeholders := strings.Repeat("?,", len(exitToks))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(exitToks)+2)
+	args = append(args, lastSeenAtMs, lastSeenAtMs)
+	for _, tok := range exitToks {
+		args = append(args, tok)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE exited_pending_launches
+		 SET last_seen_at = ?
+		 WHERE last_seen_at < ? AND exit_tok IN (`+placeholders+`)`,
+		args...,
 	)
 	return err
 }
@@ -274,7 +302,7 @@ func (s *Store) ListExitedPendingLaunches(ctx context.Context, ownerID, hostID i
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT exit_tok, owner_id, host_id, server_key, mux_session, session_id,
 		        pane_id, pane_pid, pane_start, agent, title, cwd, instance_id,
-		        launched_at, inferred_at
+		        launched_at, last_seen_at, inferred_at
 		 FROM exited_pending_launches
 		 WHERE owner_id = ? AND host_id = ?
 		 ORDER BY launched_at ASC`,
@@ -290,9 +318,12 @@ func (s *Store) ListExitedPendingLaunches(ctx context.Context, ownerID, hostID i
 		if err := rows.Scan(
 			&p.ExitTok, &p.OwnerID, &p.HostID, &p.ServerKey, &p.MuxSession, &p.SessionID,
 			&p.PaneID, &p.PanePID, &p.PaneStart, &p.Agent, &p.Title, &p.Cwd, &p.InstanceID,
-			&p.LaunchedAt, &p.InferredAt,
+			&p.LaunchedAt, &p.LastSeenAt, &p.InferredAt,
 		); err != nil {
 			return nil, err
+		}
+		if p.LastSeenAt <= 0 {
+			p.LastSeenAt = p.LaunchedAt
 		}
 		out = append(out, p)
 	}
@@ -304,12 +335,13 @@ func (s *Store) DeleteExitedPendingLaunch(ctx context.Context, exitTok string) e
 	return err
 }
 
-func (s *Store) PruneExitedPendingLaunches(ctx context.Context, launchedBeforeMs, inferredBeforeMs int64) error {
+func (s *Store) PruneExitedPendingLaunches(ctx context.Context, lastSeenBeforeMs, inferredBeforeMs int64) error {
 	_, err := s.db.ExecContext(ctx,
 		`DELETE FROM exited_pending_launches
-		 WHERE (launched_at > 0 AND launched_at <= ?)
+		 WHERE (CASE WHEN last_seen_at > 0 THEN last_seen_at ELSE launched_at END > 0
+		        AND CASE WHEN last_seen_at > 0 THEN last_seen_at ELSE launched_at END <= ?)
 		    OR (inferred_at > 0 AND inferred_at <= ?)`,
-		launchedBeforeMs, inferredBeforeMs,
+		lastSeenBeforeMs, inferredBeforeMs,
 	)
 	return err
 }

@@ -73,7 +73,7 @@ import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
-import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
@@ -754,7 +754,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   pickRef.current = pick
   // The entry key of the one picked last (an address names only its session and pane).
   const pickKey = useRef<Pick | null>(pick?.key ? pick : null)
-  const keyOf = (p: Pick) => (pickKey.current && pickKey.current.s === p.s && (pickKey.current.pane ?? '') === (p.pane ?? '') ? pickKey.current.key : p.key)
+  const keyOf = (p: Pick) =>
+    p.key ??
+    (pickKey.current &&
+    pickKey.current.s === p.s &&
+    (pickKey.current.pane ?? '') === (p.pane ?? '') &&
+    (pickKey.current.inst ?? '') === (p.inst ?? '')
+      ? pickKey.current.key
+      : undefined)
   // (A phone's two screens: the address says which.)
   const stack = !bar
   // Split availability: desktops & landscape tablets (width >= 900, non-phone,
@@ -902,7 +909,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     (x.persistence === 'herdr' && (x.meta?.t !== 'herdr' || !!x.meta.lost)) ||
     (x.persistence === 'tmux' && x.meta?.t === 'tmux' && !!x.meta.lost)
   const pendingTmuxPid = !picked && !!pick && hasPendingTmuxServerIdentity(sessions ?? [], pick, !!pick.pane)
-  const unsure = (!!pickedSession && summaryMissing(pickedSession)) || pendingTmuxPid
+  // R3-8: Wait for the initial /api/exited-agents response before declaring a
+  // direct link to an exited record missing or falling back to entries[0].
+  const pendingExitedLoad =
+    exitedAgentsOn &&
+    !picked &&
+    !!pick &&
+    (!!pick.inst || (pick.s ?? '').startsWith('exited:') || !!instFromKey(pick.key, true)) &&
+    !isExitedAgentsSettled()
+  const unsure = (!!pickedSession && summaryMissing(pickedSession)) || pendingTmuxPid || pendingExitedLoad
   const kept =
     !picked &&
     pick &&
@@ -934,14 +949,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!waiting && !holding) return
     const timer = setTimeout(() => setGaveUp(true), 15000)
     return () => clearTimeout(timer)
-  }, [waiting, holding, pick?.s, pick?.pane]) // (another waited for: its own while)
+  }, [waiting, holding, pick?.s, pick?.pane, pick?.inst]) // (another waited for: its own while)
   // (The first only where no tab ever was: once there were, none open is an empty page, and one ended stays so.)
   const provisional = resolveProvisionalEntry(pick, picked, arriving) as Entry | undefined
   const cur = picked ?? provisional ?? kept ?? (sessions && !waiting && !holding && !reconnectingPick && !pick?.explicit && !hadTabs.current && !tabs.length ? entries[0] : undefined)
   // The pick not found, nor waited for: of the tab in front, it ended (said so,
   // the tab kept till closed); else (an address naming one gone) the tab in front again.
   const unresolved = !!sessions && !!pick && !cur && !waiting && !holding && !reconnectingPick
-  const pickIsFront = !!frontTab && !!pick && (keyOf(pick) === frontTab.key || (pick.s === frontTab.s && (pick.pane ?? '') === (frontTab.pane ?? '')))
+  const pickIsFront =
+    !!frontTab &&
+    !!pick &&
+    (keyOf(pick) === frontTab.key ||
+      (pick.s === frontTab.s &&
+        (pick.pane ?? '') === (frontTab.pane ?? '') &&
+        (pick.inst ?? '') === (instFromKey(frontTab.key, exitedAgentsOn) ?? '')))
   const ended = unresolved && pickIsFront
   const shownNow = useRef<string | undefined>(undefined)
   shownNow.current = cur?.key
@@ -959,10 +980,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (activeRef.current) runInternalNav(() => navigate('/agents', true, history.state))
       return
     }
-    const liveEntry = entriesRef.current.find((e) => e.key === tab.key) ?? entriesRef.current.find((e) => e.s.id === tab.s && (e.pane ?? '') === (tab.pane ?? ''))
+    const tp = tabPick(tab)
+    const liveEntry =
+      entriesRef.current.find((e) => e.key === tab.key) ??
+      (tp.inst ? undefined : entriesRef.current.find((e) => e.s.id === tab.s && (e.pane ?? '') === (tab.pane ?? '')))
     const liveSess = liveEntry?.s ?? sessions?.find((x) => x.id === tab.s)
     const p: Pick = {
-      ...tabPick(tab),
+      ...tp,
       ...sessionStablePickFields(liveSess),
     }
     setPick(p)
@@ -1012,7 +1036,9 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         const sameFront =
           !res.changed &&
           !pick?.explicit &&
-          (pick?.key ? pick.key === e.key : pick?.s === e.s.id && (pick.pane ?? '') === (e.pane ?? ''))
+          (pick?.key
+            ? pick.key === e.key
+            : pick?.s === e.s.id && (pick.pane ?? '') === (e.pane ?? '') && (pick?.inst ?? '') === (entryInst(e, exitedAgentsOn) ?? ''))
         if (!sameFront && syncedTab) return syncPickToTab(syncedTab)
         return
       }
@@ -1192,7 +1218,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       }
       return
     }
-    if (f && adoptsTab({ s: f.s, pane: f.pane, key: f.key }, { s: cur.s.id, pane: cur.pane, key: cur.key }, !!findAgentInWorkspace(ws, cur.key))) {
+    if (
+      f &&
+      (instFromKey(f.key, exitedAgentsOn) ?? '') === (entryInst(cur, exitedAgentsOn) ?? '') &&
+      adoptsTab({ s: f.s, pane: f.pane, key: f.key }, { s: cur.s.id, pane: cur.pane, key: cur.key }, !!findAgentInWorkspace(ws, cur.key))
+    ) {
       const adopted = mapWorkspaceTabs(ws, (x) => (x.id === f.id ? { ...x, key: cur.key, s: cur.s.id, pane: cur.pane } : x))
       if (adopted.changed) putWorkspace(adopted.state)
       return

@@ -24,20 +24,6 @@ import (
 
 // Round 3 N1 (P1): Deterministically reproduce concurrent tmuxWatchManager.remove(sess)
 // while scanOnce is between unlocking and re-locking w.mu, plus panic recovery in watcher.
-
-// requireExitedRealTmux skips real-tmux tests of the on-mode pane-died exit
-// hook unless CORRAL_TEST_EXITED_REALTMUX=1. Exited-agent tracking ships off
-// by default, and under load on the build server the hook was seen not to fire
-// for a killed pane (gates exitedagents6, alma3g1), leaving the pane or session
-// behind. Until that on-mode issue is fixed these tests run only on request, so
-// they cannot make CI flaky. Run them before enabling the feature by default.
-func requireExitedRealTmux(t *testing.T) {
-	t.Helper()
-	if os.Getenv("CORRAL_TEST_EXITED_REALTMUX") != "1" {
-		t.Skip("on-mode real tmux exit-hook test; set CORRAL_TEST_EXITED_REALTMUX=1 to run")
-	}
-}
-
 func TestRound3_N1_ScanOnceConcurrentRemoveNoNilDerefAndPanicRecovery(t *testing.T) {
 	t.Run("concurrent_remove_mid_scan_no_panic", func(t *testing.T) {
 		h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
@@ -431,7 +417,6 @@ func TestRound3_N9_N14_PendingLaunchPersistenceRetryAndDowngrade(t *testing.T) {
 
 // Round 3 #6, #7, #12, #21, N12, N13, N15: targeted reproducing tests.
 func TestRound3_TargetedInvariants(t *testing.T) {
-	requireExitedRealTmux(t)
 	t.Run("stale_round_watcher_sync_ignored_#6", func(t *testing.T) {
 		h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
 		sess := &term.Session{ID: "tmux-r6", OwnerID: 1, HostID: 1, Persistence: store.PersistTmux, TmuxSession: "dev"}
@@ -684,10 +669,7 @@ func TestRound3_TargetedInvariants(t *testing.T) {
 
 func mkShortSockDir(t *testing.T) string {
 	t.Helper()
-	d, err := os.MkdirTemp("", "c3-")
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := mkTestTmuxTmpDir(t)
 	t.Cleanup(func() { _ = os.RemoveAll(d) })
 	return d
 }
@@ -790,7 +772,6 @@ func main() {
 //	× {0, 7, SIGTERM, SIGKILL}
 //	× {new-session, new-window}
 func TestRound3_Tmux35aRealMatrix(t *testing.T) {
-	requireExitedRealTmux(t)
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
 	}
@@ -1060,7 +1041,6 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 //   - respawn-pane -k changes pane_pid so new process exit is not misattributed to old agent (N5)
 //   - tmux < 3.2 version gate skips hook cleanly without failing launch (N7)
 func TestRound3_Tmux35aEdgeCases(t *testing.T) {
-	requireExitedRealTmux(t)
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
 	}

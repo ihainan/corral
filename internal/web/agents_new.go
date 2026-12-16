@@ -1356,8 +1356,9 @@ use_hook=0
 if [ "$user_roe" = "0" ] && [ "$user_hook" = "0" ] && corral_tmux_ge32; then
   use_hook=1
 fi
+start_until=$(($(date +%s 2>/dev/null || echo 0) + 20))
 hook_sh="{ d=\"\${XDG_CACHE_HOME:-\$HOME/.cache}/corral/exits\"; mkdir -p \"\$d\" 2>/dev/null && chmod 700 \"\$d\" 2>/dev/null && printf \"v2 ` + exitTok + ` %s %s %s %s status=%s signal=%s ts=%s\n\" \"#{pid}\" \"#{start_time}\" \"#{pane_id}\" \"#{pane_pid}\" \"#{pane_dead_status}\" \"#{pane_dead_signal}\" \"\$(date +%s 2>/dev/null || echo 0)\" > \"\$d/.` + exitTok + `.tmp\" 2>/dev/null && mv -f \"\$d/.` + exitTok + `.tmp\" \"\$d/` + exitTok + `\" 2>/dev/null; } || true"
-hook_cmd="run-shell '$hook_sh' ; set-hook -pu pane-died ; if-shell -F '#{!:#{@corral_starting}}' 'set-option -pu remain-on-exit' ; if-shell -F '#{&&:#{&&:#{pane_dead},#{!:#{@corral_starting}}},#{==:#{pane_pid},#{@corral_orig_pid}}}' 'kill-pane'"`
+hook_cmd="if-shell -F '#{==:#{pane_pid},#{@corral_orig_pid}}' { run-shell '$hook_sh' ; set-hook -pu pane-died ; if-shell -F '#{==:#{@corral_starting},1}' { if-shell 'kill -0 #{@corral_starter_pid} 2>/dev/null && { [ ! -r /proc/#{@corral_starter_pid}/stat ] || ! grep -q \") [ZX] \" /proc/#{@corral_starter_pid}/stat 2>/dev/null; } && [ \"\$(date +%s 2>/dev/null || echo 0)\" -lt \"#{@corral_start_until}\" ]' {} { set-option -pu @corral_starting ; set-option -pu @corral_exit_tok ; set-option -pu @corral_starter_pid ; set-option -pu @corral_start_until ; set-option -pu remain-on-exit ; if-shell -F '#{&&:#{pane_dead},#{==:#{pane_pid},#{@corral_orig_pid}}}' { kill-pane } { set-option -pu @corral_orig_pid } } } { set-option -pu @corral_exit_tok ; set-option -pu @corral_starter_pid ; set-option -pu @corral_start_until ; set-option -pu remain-on-exit ; if-shell -F '#{&&:#{pane_dead},#{==:#{pane_pid},#{@corral_orig_pid}}}' { kill-pane } { set-option -pu @corral_orig_pid } } } { set-hook -pu pane-died ; set-option -pu @corral_starting ; set-option -pu @corral_orig_pid ; set-option -pu @corral_exit_tok ; set-option -pu @corral_starter_pid ; set-option -pu @corral_start_until ; set-option -pu remain-on-exit ; if-shell -F '#{pane_dead}' { kill-pane } }"`
 	} else {
 		preflightSnippet += "\nuse_hook=0"
 	}
@@ -1365,12 +1366,50 @@ hook_cmd="run-shell '$hook_sh' ; set-hook -pu pane-died ; if-shell -F '#{!:#{@co
 	cleanupStartupTok := ""
 	if exitTok != "" {
 		cleanupStartupTok = `
-  [ "$use_hook" = "1" ] && rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/` + exitTok + `" "${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/.` + exitTok + `.tmp" 2>/dev/null`
+  if [ "$use_hook" = "1" ]; then
+    rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/` + exitTok + `" "${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/.` + exitTok + `.tmp" 2>/dev/null
+    tcmd set-hook -pu -t "$pid_pane" pane-died >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_orig_pid >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_exit_tok >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_starter_pid >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_start_until >/dev/null 2>&1 || true
+  fi`
 	}
+
+	recheckUserRoeInDead := `
+  if [ "$user_roe" = "0" ]; then
+    for _rv in "$(tcmd show-options -gwv remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -gv remain-on-exit 2>/dev/null || true)"; do
+      if corral_roe_set "$_rv"; then user_roe=1; break; fi
+    done
+  fi`
+	if how.inSession && how.targetTmuxSession != "" {
+		recheckUserRoeInDead += `
+  if [ "$user_roe" = "0" ]; then
+    for _rv in "$(tcmd show-options -sv -t ` + q(how.targetTmuxSession) + ` remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -wv -t ` + q(how.targetTmuxSession) + ` remain-on-exit 2>/dev/null || true)"; do
+      if corral_roe_set "$_rv"; then user_roe=1; break; fi
+    done
+  fi`
+	}
+
+	interruptTrap := `
+corral_clear_starting() {
+  if [ "$use_hook" = "1" ] && [ -n "$pid_pane" ]; then
+    tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_starter_pid >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_start_until >/dev/null 2>&1 || true
+    if [ "$(tcmd display-message -p -t "$pid_pane" '#{&&:#{pane_dead},#{==:#{pane_pid},#{@corral_orig_pid}}}' 2>/dev/null || echo 0)" = "1" ]; then
+      tcmd set-hook -pu -t "$pid_pane" pane-died >/dev/null 2>&1 || true
+      tcmd set-option -pu -t "$pid_pane" remain-on-exit >/dev/null 2>&1 || true
+      tcmd kill-pane -t "$pid_pane" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+trap 'corral_clear_starting; exit 130' INT TERM HUP`
 
 	createSnippet := `
 if [ "$use_hook" = "1" ]; then
-  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-option -p @corral_exit_tok ` + q(exitTok) + ` \; set-option -p @corral_starter_pid "$$" \; set-option -p @corral_start_until "$start_until" \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 elif [ "$user_roe" = "1" ]; then
   made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
 else
@@ -1378,19 +1417,31 @@ else
 fi
 sid=${made%% *}
 pane_info=${made#* }
+pid_pane=${pane_info%% *}
+pane_pid=${pane_info#* }
 t="${sid}:"
-sh=$(basename "${SHELL:-/bin/sh}")
+sh=$(basename "${SHELL:-/bin/sh}")` + interruptTrap + `
 dead() {
   [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  trap - INT TERM HUP
   echo exited
-  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8` + cleanupStartupTok + `
+  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8` + cleanupStartupTok + recheckUserRoeInDead + `
+  if [ "$user_roe" = "1" ]; then
+    if [ "$use_hook" = "1" ]; then
+      tcmd set-option -pu -t "$pid_pane" remain-on-exit >/dev/null 2>&1 || true
+    fi
+    if tcmd has-session -t "$sid" 2>/dev/null; then
+      exit 4
+    fi
+    exit 3
+  fi
   tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
   exit 3
 }`
 	if how.inSession && how.targetTmuxSession != "" {
 		createSnippet = `
 if [ "$use_hook" = "1" ]; then
-  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-option -p @corral_exit_tok ` + q(exitTok) + ` \; set-option -p @corral_starter_pid "$$" \; set-option -p @corral_start_until "$start_until" \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 elif [ "$user_roe" = "1" ]; then
   made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
 else
@@ -1400,12 +1451,24 @@ wid=${made%% *}
 rest=${made#* }
 sid=${rest%% *}
 pane_info=${rest#* }
+pid_pane=${pane_info%% *}
+pane_pid=${pane_info#* }
 t="$wid"
-sh=$(basename "${SHELL:-/bin/sh}")
+sh=$(basename "${SHELL:-/bin/sh}")` + interruptTrap + `
 dead() {
   [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
+  trap - INT TERM HUP
   echo exited
-  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8` + cleanupStartupTok + `
+  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8` + cleanupStartupTok + recheckUserRoeInDead + `
+  if [ "$user_roe" = "1" ]; then
+    if [ "$use_hook" = "1" ]; then
+      tcmd set-option -pu -t "$pid_pane" remain-on-exit >/dev/null 2>&1 || true
+    fi
+    if tcmd list-panes -t "$wid" >/dev/null 2>&1; then
+      exit 4
+    fi
+    exit 3
+  fi
   tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4
   exit 3
 }`
@@ -1416,8 +1479,7 @@ dead() {
 		// wasn't loaded until new-session booted the server). Then clear @corral_starting
 		// and handle the tiny window if the pane died right after the final dead() check.
 		exitHookSnippet = `
-pid_pane=${pane_info%% *}
-pane_pid=${pane_info#* }
+trap - INT TERM HUP
 if [ "$use_hook" = "1" ]; then
   for _rv in "$(tcmd show-options -gwv remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -gv remain-on-exit 2>/dev/null || true)"; do
     if corral_roe_set "$_rv"; then user_roe=1; break; fi
@@ -1428,6 +1490,9 @@ if [ "$use_hook" = "1" ]; then
     tcmd set-option -pu -t "$pid_pane" remain-on-exit >/dev/null 2>&1 || true
     tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
     tcmd set-option -pu -t "$pid_pane" @corral_orig_pid >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_exit_tok >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_starter_pid >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" @corral_start_until >/dev/null 2>&1 || true
     use_hook=0
   fi
 fi
@@ -1441,7 +1506,11 @@ if [ "$use_hook" = "1" ]; then
     pane_start=$(awk '{s=$0; sub(/^.*\) /,"",s); split(s,a," "); print a[20]}' "/proc/$pane_pid/stat" 2>/dev/null || true)
   fi
   tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
-  if [ "$(tcmd display-message -p -t "$pid_pane" '#{pane_dead}' 2>/dev/null || echo 0)" = "1" ]; then
+  tcmd set-option -pu -t "$pid_pane" @corral_starter_pid >/dev/null 2>&1 || true
+  tcmd set-option -pu -t "$pid_pane" @corral_start_until >/dev/null 2>&1 || true
+  if [ "$(tcmd display-message -p -t "$pid_pane" '#{&&:#{pane_dead},#{==:#{pane_pid},#{@corral_orig_pid}}}' 2>/dev/null || echo 0)" = "1" ]; then
+    tcmd set-hook -pu -t "$pid_pane" pane-died >/dev/null 2>&1 || true
+    tcmd set-option -pu -t "$pid_pane" remain-on-exit >/dev/null 2>&1 || true
     tcmd kill-pane -t "$pid_pane" >/dev/null 2>&1 || true
   fi
   echo "exittok ` + exitTok + ` ${srv_pid:--} ${srv_start:--} ${pane_pid:--} ${pane_start:--}"
@@ -1450,6 +1519,7 @@ elif [ "$user_roe" = "0" ]; then
 fi`
 	} else {
 		exitHookSnippet = `
+trap - INT TERM HUP
 if [ "$user_roe" = "0" ]; then
   tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
 fi`

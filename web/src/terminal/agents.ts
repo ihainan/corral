@@ -146,16 +146,17 @@ export function listAgents(
   const putRow = (s: SessionInfo, a: HerdrAgent, wsMeta: { ws: string; wsId: string; wsNum?: number; wsAutoRename?: boolean }, m: HerdrSummary | TmuxSummary, hostReconnecting: boolean) => {
     const baseKey = agentKey(s, a.pane_id)
     const known = (STATUS_ORDER as string[]).includes(a.status) ? (a.status as AgentStatus) : 'unknown'
+    // R3-8: Exited rows ALWAYS use an instance-qualified `exited-row|...` key
+    // (never the bare pane key), so selecting a sole exited row in a pane is never
+    // overwritten if a new live agent later starts in the same pane.
     let key = baseKey
-    const had = byKey.get(baseKey)
+    if (a.exited) {
+      key = `exited-row|${baseKey}|${a.instance_id || a.since || byKey.size}`
+    }
+    const had = byKey.get(key)
     if (had) {
       if (a.exited && (!had.a.exited || (a.instance_id && had.a.instance_id !== a.instance_id))) {
         key = `exited-row|${baseKey}|${a.instance_id || a.since || byKey.size}`
-      } else if (!a.exited && had.a.exited) {
-        // Live row takes the canonical pane key; shift older exited row to its instance key.
-        const movedKey = `exited-row|${baseKey}|${had.a.instance_id || had.a.since || byKey.size}`
-        byKey.set(movedKey, { ...had, key: movedKey })
-        byKey.delete(baseKey)
       } else if (!((had.lost || had.reconnecting) && !m.lost && !hostReconnecting)) {
         return
       }
@@ -283,6 +284,7 @@ export function markRead(list: SessionInfo[], at: number) {
 let lastList: SessionInfo[] | null = null
 let lastStandaloneExited: ExitedAgentItem[] = []
 let exitedAgentsEnabledFlag = false
+let exitedAgentsSettled = false
 let exitedAsking = false
 let exitedAgain = false
 let exitedCtl: AbortController | null = null
@@ -295,6 +297,7 @@ function abortExitedAgents() {
   exitedAsking = false
   exitedAgain = false
   exitedBackoffUntil = 0
+  exitedAgentsSettled = false
   if (exitedCtl) {
     const c = exitedCtl
     exitedCtl = null
@@ -324,22 +327,33 @@ onAuthChange(() => {
 export function setExitedAgentsEnabled(enabled: boolean) {
   const prev = exitedAgentsEnabledFlag
   exitedAgentsEnabledFlag = enabled
-  if (!enabled && lastStandaloneExited.length > 0) {
-    lastStandaloneExited = []
-    if (lastList) {
-      const prevAt = listReadAt.get(lastList) ?? 0
-      lastList = [...lastList]
-      markRead(lastList, prevAt)
+  if (!enabled) {
+    const wasUnsettled = !exitedAgentsSettled
+    exitedAgentsSettled = true
+    if (lastStandaloneExited.length > 0 || wasUnsettled) {
+      lastStandaloneExited = []
+      if (lastList) {
+        const prevAt = listReadAt.get(lastList) ?? 0
+        lastList = [...lastList]
+        markRead(lastList, prevAt)
+      }
+      told()
     }
-    told()
-  } else if (enabled && !prev && lastList !== null) {
-    refreshExitedAgents()
+  } else if (enabled && !prev) {
+    exitedAgentsSettled = false
+    if (lastList !== null) {
+      refreshExitedAgents()
+    }
   }
   sharedPoller?.recomputeSchedule(false)
 }
 
 export function isExitedAgentsEnabled(): boolean {
   return exitedAgentsEnabledFlag
+}
+
+export function isExitedAgentsSettled(): boolean {
+  return !exitedAgentsEnabledFlag || exitedAgentsSettled
 }
 
 export function noteExitedAgents(items: ExitedAgentItem[], notify = false) {
@@ -382,14 +396,32 @@ export function refreshExitedAgents(): void {
         setExitedAgentsEnabled(false)
         return
       }
+      const wasSettled = exitedAgentsSettled
+      exitedAgentsSettled = true
       if (Array.isArray(ex.agents)) {
         noteExitedAgents(ex.agents, true)
+      } else if (!wasSettled) {
+        if (lastList) {
+          const prevAt = listReadAt.get(lastList) ?? 0
+          lastList = [...lastList]
+          markRead(lastList, prevAt)
+        }
+        told()
       }
     })
     .catch(() => {
       if (seq !== exitedReqSeq || gen !== authGen() || ctl.signal.aborted) return
       exitedBackoffUntil = Date.now() + EXITED_BACKOFF_MS
       exitedAgain = false
+      if (!exitedAgentsSettled) {
+        exitedAgentsSettled = true
+        if (lastList) {
+          const prevAt = listReadAt.get(lastList) ?? 0
+          lastList = [...lastList]
+          markRead(lastList, prevAt)
+        }
+        told()
+      }
     })
     .finally(() => {
       if (exitedCtl === ctl) exitedCtl = null

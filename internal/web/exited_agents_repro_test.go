@@ -32,14 +32,9 @@ func startIsolatedTmuxServer(t *testing.T, extraEnv ...string) (sockPath string,
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Short 0700 TMUX_TMPDIR under os.TempDir() keeps socket path well under Unix 108-byte sun_path limit.
-	tmuxDir, err := os.MkdirTemp("", "tx")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(tmuxDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	// Short 0700 TMUX_TMPDIR carrying the .corral-go-test marker keeps socket path
+	// well under Unix 108-byte sun_path limit while remaining safely identifiable.
+	tmuxDir := mkTestTmuxTmpDir(t)
 	t.Cleanup(func() { _ = os.RemoveAll(tmuxDir) })
 
 	sockName := fmt.Sprintf("t%d-%d", os.Getpid(), time.Now().UnixNano()%100000)
@@ -93,7 +88,6 @@ func startIsolatedTmuxServer(t *testing.T, extraEnv ...string) (sockPath string,
 // so the exit code / signal must be captured before the pane disappears and cleaned
 // up once collected by Corral.
 func TestRepro1_TmuxDefaultPathCapturesExitCodeBeforePaneDisappears(t *testing.T) {
-	requireExitedRealTmux(t)
 	sockPath, baseEnv := startIsolatedTmuxServer(t)
 	tmp := t.TempDir()
 	binDir := filepath.Join(tmp, "bin")

@@ -516,7 +516,7 @@ func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tm
 	exitsCollect := ""
 	panesKey := "tmuxpanes"
 	if withExits {
-		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
+		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal}#{?@corral_exit_tok,:#{@corral_exit_tok}:#{@corral_orig_pid}:#{@corral_starting}:#{@corral_start_until},},0}`
 		startTimeFmt = `${us}#{start_time}`
 		panesKey = "tmuxpanes_v2"
 		if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
