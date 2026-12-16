@@ -649,7 +649,7 @@ export function resolveClaudeAliasModel(
     }
   }
 
-  // No host answer yet: behave as before daa75d46 (only the 4 classic aliases).
+  // No host answer yet: only the four plain aliases are known here.
   if (key === 'default' || key === 'best') return { actualModel: s, mappedByEnv: false }
   const ak = key as ClaudeAliasKey
   const envTarget = (aliasModels?.[ak] ?? '').trim()
