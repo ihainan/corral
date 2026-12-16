@@ -1030,6 +1030,9 @@ try {
           }
           await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, `${tag}: new agent dialog open`)
           await waitFor(`Boolean(document.querySelector('#new-agent-model-select'))`, `${tag}: model select rendered`)
+          // (The host's answer cuts the agents from five to the two installed; on a phone that is a line less and
+          // everything above it moves down, so a button measured before it is not where the click lands.)
+          await waitFor(`Boolean(document.querySelector('.new-agent-kinds[data-count="2"]'))`, `${tag}: installed agents known`)
 
           // 7a. Session select inside NewAgentDialog (ListboxSelect on desktop/tablet; sheet dialog on <=520px)
           const sessBtn = await waitFor(
