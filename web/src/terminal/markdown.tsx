@@ -6,9 +6,12 @@ import { AppLink } from '../components/AppLink'
 import { classifyLink } from '../linkPolicy'
 import {
   classifyHtmlBlockStart,
+  createHtmlBalanceTracker,
   createSlugger,
   extractHtmlNodeText,
-  isHtmlBlockBalanced,
+  findUnmatchedCrossBlockCloses,
+  MAX_HTML_DEPTH,
+  parseOnlyCrossBlockCloses,
   parseSanitizedHtml,
   parseSanitizedHtmlBlock,
   scanInlineHtmlSpan,
@@ -271,7 +274,15 @@ function FileLink({ label, target, rel = false, htmlOpts }: { label: string; tar
   const hlQuery = useContext(HighlightQueryOf)
   const words = label.replace(/^`(.*)`$/, '$1') // ("[`a.go`](…)": the words, not their quotes)
   // (A relative one the page cannot act on — none of a file, or no session: its words, as written.)
-  const base = draw?.(words, target) ?? (rel ? <>{inline(label, hl, hlQuery, htmlOpts, true)}</> : <code title={target}>{hl ? hl(words) : words}</code>)
+  const base =
+    draw?.(words, target) ??
+    (rel ? (
+      <>{inline(label, hl, hlQuery, htmlOpts)}</>
+    ) : htmlOpts?.allowHtml && label.includes('<') ? (
+      <span title={target}>{inline(label, hl, hlQuery, htmlOpts)}</span>
+    ) : (
+      <code title={target}>{hl ? hl(words) : words}</code>
+    ))
   if (hl && hasTargetOnlyHit(words, target, hl, hlQuery)) {
     return (
       <>
@@ -362,12 +373,32 @@ function blocks(
 ): ReactNode[] {
   const out: ReactNode[] = []
   const containerStack: { tag: string; attrs: SanitizedAttrs; children: ReactNode[] }[] = []
+  const droppedOpens: string[] = []
   const pushOut = (node: ReactNode) => {
     if (containerStack.length > 0) containerStack[containerStack.length - 1].children.push(node)
     else out.push(node)
   }
   const nextKey = () => (containerStack.length > 0 ? containerStack[containerStack.length - 1].children.length : out.length)
+  const openContainer = (tag: string, attrs: SanitizedAttrs) => {
+    if (containerStack.length < MAX_HTML_DEPTH && droppedOpens.length === 0) {
+      containerStack.push({ tag, attrs, children: [] })
+    } else {
+      droppedOpens.push(tag)
+    }
+  }
+  const hasOpenContainer = (tag: string) =>
+    droppedOpens.includes(tag) || containerStack.some((f) => f.tag === tag)
   const popContainer = (closeTag?: string) => {
+    if (closeTag && droppedOpens.length > 0) {
+      for (let k = droppedOpens.length - 1; k >= 0; k--) {
+        if (droppedOpens[k] === closeTag) {
+          droppedOpens.length = k
+          return
+        }
+      }
+      // Do not close an outer real container while deeper unclosed opens remain
+      // unless it explicitly matches one below them; fall through to check containerStack.
+    }
     if (containerStack.length === 0) return
     let idx = containerStack.length - 1
     if (closeTag) {
@@ -379,6 +410,7 @@ function blocks(
         }
       }
       if (idx < 0) return
+      droppedOpens.length = 0
     }
     while (containerStack.length > idx) {
       const frame = containerStack.pop()!
@@ -388,8 +420,16 @@ function blocks(
   let i = 0
   let para: string[] = []
   const flush = () => {
-    if (para.length) pushOut(<p key={nextKey()}>{inlineLines(para, soft, hl, hlQuery, htmlOpts)}</p>)
-    para = []
+    if (para.length) {
+      const rawPara = para
+      para = []
+      pushOut(<p key={nextKey()}>{inlineLines(rawPara, soft, hl, hlQuery, htmlOpts)}</p>)
+      if (htmlOpts?.allowHtml && (containerStack.length > 0 || droppedOpens.length > 0)) {
+        for (const closeTag of findUnmatchedCrossBlockCloses(rawPara.join('\n'))) {
+          popContainer(closeTag)
+        }
+      }
+    }
   }
   while (i < lines.length) {
     const line = lines[i]
@@ -443,11 +483,17 @@ function blocks(
       }
       if (htmlStart.kind === 'comment') {
         const commentLines: string[] = []
+        let closed = false
         while (i < lines.length) {
           const l = lines[i++]
           commentLines.push(l)
-          if (l.includes('-->')) break
+          if (l.includes('-->')) {
+            closed = true
+            break
+          }
         }
+        // CommonMark Type 2: an unclosed `<!--` hides everything through EOF.
+        if (!closed) continue
         const rendered = renderSanitizedHtml(commentLines.join('\n'), htmlOpts!, hl, hlQuery, false)
         if (rendered.length > 0) {
           pushOut(<Fragment key={nextKey()}>{rendered}</Fragment>)
@@ -457,6 +503,8 @@ function blocks(
       // CommonMark Type 6 block-level HTML tag: ends at a blank line, or when a
       // balanced HTML block is immediately followed by a Markdown block or table.
       const htmlLines: string[] = [line]
+      const bal = createHtmlBalanceTracker()
+      bal.feed(line)
       i++
       while (i < lines.length && lines[i].trim() && !fence.test(lines[i])) {
         const nextLine = lines[i]
@@ -464,17 +512,18 @@ function blocks(
         if (
           !classifyHtmlBlockStart(nextLine) &&
           (heading.test(nextLine) || rule.test(nextLine) || quote.test(nextLine) || listItem.test(nextLine) || isNextTable) &&
-          isHtmlBlockBalanced(htmlLines.join('\n'))
+          bal.isBalanced()
         ) {
           break
         }
         htmlLines.push(nextLine)
+        bal.feed(nextLine)
         i++
       }
       const events = parseSanitizedHtmlBlock(htmlLines.join('\n'), { resolveImageSrc: htmlOpts!.resolveImageSrc })
       for (const ev of events) {
         if (ev.kind === 'open') {
-          containerStack.push({ tag: ev.tag, attrs: ev.attrs, children: [] })
+          openContainer(ev.tag, ev.attrs)
         } else if (ev.kind === 'close') {
           popContainer(ev.tag)
         } else {
@@ -541,6 +590,7 @@ function blocks(
       const base = indentOf(line)
       const ordered = /\d/.test(m[2])
       const items: { first: string; rest: string[]; start?: number }[] = []
+      const trailingListCloses: string[] = []
       while (i < lines.length) {
         const l = lines[i]
         const lm = listItem.exec(l)
@@ -554,11 +604,23 @@ function blocks(
           // A blank line ends the list unless an indented line or another item follows.
           const next = lines[i + 1]
           if (next === undefined || (!(indentOf(next) > base) && !(listItem.test(next) && indentOf(next) <= base + 1))) break
+          if (htmlOpts?.allowHtml && (containerStack.length > 0 || droppedOpens.length > 0)) {
+            const nextCloses = parseOnlyCrossBlockCloses(next)
+            if (nextCloses && nextCloses.some(hasOpenContainer)) break
+          }
           items[items.length - 1].rest.push('')
           i++
           continue
         }
         if (indentOf(l) > base) {
+          if (htmlOpts?.allowHtml && (containerStack.length > 0 || droppedOpens.length > 0)) {
+            const lineCloses = parseOnlyCrossBlockCloses(l)
+            if (lineCloses && lineCloses.some(hasOpenContainer)) {
+              trailingListCloses.push(...lineCloses)
+              i++
+              break
+            }
+          }
           items[items.length - 1].rest.push(l)
           i++
           continue
@@ -593,6 +655,16 @@ function blocks(
           })}
         </List>,
       )
+      if (htmlOpts?.allowHtml && (containerStack.length > 0 || droppedOpens.length > 0)) {
+        for (const it of items) {
+          for (const closeTag of findUnmatchedCrossBlockCloses([it.first, ...it.rest].join('\n'))) {
+            popContainer(closeTag)
+          }
+        }
+        for (const closeTag of trailingListCloses) {
+          popContainer(closeTag)
+        }
+      }
       continue
     }
     para.push(line)
@@ -648,18 +720,32 @@ const firstSeen = (l: string) => l.trimStart().replace(/^[*_~`]+/, '').slice(0, 
 
 function inlineLines(lines: string[], soft = false, hl?: HighlightFn, hlQuery?: string, htmlOpts?: HtmlRenderOptions): ReactNode {
   // When inline HTML is enabled in soft-wrapped Markdown (e.g. a README), merge
-  // continuation lines of a multi-line HTML tag (attributes split across lines)
-  // so the inline HTML scanner sees the full tag.
+  // continuation lines of a multi-line known HTML construct in O(N) linear time
+  // using an incremental balance tracker (inline code spans stay opaque so hard
+  // line breaks after `<Widget />` in backticks are preserved).
   let effective = lines
   if (htmlOpts?.allowHtml && soft && lines.length > 1 && lines.some((l) => l.includes('<'))) {
     const merged: string[] = []
+    let curGroup: string[] | null = null
+    const bal = createHtmlBalanceTracker()
     for (const raw of lines) {
-      if (merged.length > 0 && !isHtmlBlockBalanced(merged[merged.length - 1])) {
-        merged[merged.length - 1] = merged[merged.length - 1] + ' ' + raw.trim()
+      if (curGroup !== null) {
+        curGroup.push(raw.trim())
+        bal.feed(raw)
+        if (bal.isBalanced()) {
+          merged.push(curGroup.join(' '))
+          curGroup = null
+        }
       } else {
-        merged.push(raw)
+        bal.feed(raw)
+        if (bal.isBalanced()) {
+          merged.push(raw)
+        } else {
+          curGroup = [raw]
+        }
       }
     }
+    if (curGroup !== null) merged.push(curGroup.join(' '))
     effective = merged
   }
   return effective.map((l, k) => {

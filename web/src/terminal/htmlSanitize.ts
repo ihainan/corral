@@ -257,7 +257,8 @@ const ALIGN_TAGS = new Set(['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'img
 const SIZE_TAGS = new Set(['img'])
 const BLOCK_AUTOCLOSE_P = new Set(['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'details'])
 
-const MAX_DEPTH = 32
+export const MAX_HTML_DEPTH = 64
+const MAX_DEPTH = MAX_HTML_DEPTH
 const MAX_NODES = 4000
 
 const NAMED_ENTITIES: Record<string, string> = {
@@ -689,21 +690,23 @@ function parseSanitizedCore(
 
   let i = 0
   const n = input.length
+  let nextBt = input.indexOf('`', 0)
   while (i < n) {
     const nextLt = input.indexOf('<', i)
-    const nextBt = !isDropping() ? input.indexOf('`', i) : -1
-    if (nextBt >= 0 && (nextLt < 0 || nextBt < nextLt)) {
-      const btEnd = matchBacktickSpan(input, nextBt)
-      if (btEnd > nextBt) {
-        if (nextBt > i) pushText(input.slice(i, nextBt))
+    if (nextBt >= 0 && nextBt < i) nextBt = input.indexOf('`', i)
+    const btAt = !isDropping() ? nextBt : -1
+    if (btAt >= 0 && (nextLt < 0 || btAt < nextLt)) {
+      const btEnd = matchBacktickSpan(input, btAt)
+      if (btEnd > btAt) {
+        if (btAt > i) pushText(input.slice(i, btAt))
         // Keep inline code span raw so markdown.tsx renders it as <code>.
-        pushPlainText(input.slice(nextBt, btEnd))
+        pushPlainText(input.slice(btAt, btEnd))
         i = btEnd
         continue
       }
       // Unmatched backtick: treat as plain text and advance past it.
-      pushText(input.slice(i, nextBt + 1))
-      i = nextBt + 1
+      pushText(input.slice(i, btAt + 1))
+      i = btAt + 1
       continue
     }
     const lt = nextLt
@@ -899,53 +902,180 @@ export function isHtmlBlockStart(line: string): boolean {
   return classifyHtmlBlockStart(line) !== null
 }
 
-// Reports whether an accumulated HTML snippet has no open non-void tags left.
-// Used so a Markdown heading/list/fence/table immediately after a closed HTML
-// block (without a blank line) is not swallowed into the HTML block.
-export function isHtmlBlockBalanced(input: string): boolean {
+// Incremental O(line.length) HTML balance tracker for multi-line HTML blocks
+// and multi-line inline HTML. Skips balanced inline backtick code spans and
+// unknown tag names so `<Widget />` in code never breaks Markdown hard breaks,
+// and never rescans previously accumulated lines (linear time).
+export interface HtmlBalanceTracker {
+  feed(line: string): void
+  isBalanced(): boolean
+}
+
+const KNOWN_MULTILINE_OPEN_RE = /^<([a-zA-Z][a-zA-Z0-9-]*)(?:[\s/]|$)/
+
+export function createHtmlBalanceTracker(): HtmlBalanceTracker {
   const open: string[] = []
+  let inComment = false
+  let inRawTag: string | null = null
+  let pendingTag = ''
+
+  return {
+    feed(rawLine: string) {
+      const s = pendingTag ? pendingTag + ' ' + rawLine.trimStart() : rawLine
+      pendingTag = ''
+      let i = 0
+      const n = s.length
+      let nextBt = s.indexOf('`', 0)
+
+      while (i < n) {
+        if (inComment) {
+          const end = s.indexOf('-->', i)
+          if (end < 0) return
+          inComment = false
+          i = end + 3
+          continue
+        }
+        if (inRawTag) {
+          const closeRe = new RegExp(`</${inRawTag}\\s*>`, 'i')
+          const m = closeRe.exec(s.slice(i))
+          if (!m) return
+          inRawTag = null
+          i += m.index + m[0].length
+          continue
+        }
+        const nextLt = s.indexOf('<', i)
+        if (nextBt >= 0 && nextBt < i) nextBt = s.indexOf('`', i)
+        if (nextBt >= 0 && (nextLt < 0 || nextBt < nextLt)) {
+          const btEnd = matchBacktickSpan(s, nextBt)
+          i = btEnd > nextBt ? btEnd : nextBt + 1
+          continue
+        }
+        const lt = nextLt
+        if (lt < 0) break
+        if (s.startsWith('<!--', lt)) {
+          const end = s.indexOf('-->', lt + 4)
+          if (end < 0) {
+            inComment = true
+            return
+          }
+          i = end + 3
+          continue
+        }
+        const parsed = scanTag(s, lt)
+        if (!parsed) {
+          // Check for a known HTML open tag whose attributes continue on the next line
+          // (e.g. `<p\n  align="center"\n>` or `<img\n  src="..."\n/>`), only when no
+          // '>' appears later on this line and it starts cleanly at line indent.
+          if (s.indexOf('>', lt + 1) < 0 && s.slice(0, lt).trim() === '') {
+            const tm = KNOWN_MULTILINE_OPEN_RE.exec(s.slice(lt))
+            if (tm && KNOWN_HTML_TAGS.has(tm[1].toLowerCase())) {
+              pendingTag = s.slice(lt)
+              return
+            }
+          }
+          i = lt + 1
+          continue
+        }
+        i = parsed.end
+        if (parsed.kind === 'close') {
+          for (let k = open.length - 1; k >= 0; k--) {
+            if (open[k] === parsed.tag) {
+              open.length = k
+              break
+            }
+          }
+        } else if (RAW_TEXT_TAGS.has(parsed.tag) && !parsed.selfClosing) {
+          const closeRe = new RegExp(`</${parsed.tag}\\s*>`, 'i')
+          const m = closeRe.exec(s.slice(i))
+          if (!m) {
+            inRawTag = parsed.tag
+            return
+          }
+          i += m.index + m[0].length
+        } else if (!VOID_TAGS.has(parsed.tag) && !parsed.selfClosing) {
+          open.push(parsed.tag)
+        }
+      }
+    },
+    isBalanced() {
+      return open.length === 0 && !inComment && !inRawTag && pendingTag === ''
+    },
+  }
+}
+
+export function isHtmlBlockBalanced(input: string): boolean {
+  const tracker = createHtmlBalanceTracker()
+  for (const line of input.split('\n')) tracker.feed(line)
+  return tracker.isBalanced()
+}
+
+// Finds unmatched closing tags of cross-block containers (div/details/p) inside
+// an inline paragraph or list item (skipping inline backtick code spans and comments)
+// so inline closing tags like `Done.</details>` close the outer container stack.
+export function findUnmatchedCrossBlockCloses(input: string): string[] {
+  if (!input.includes('</')) return []
+  const open: string[] = []
+  const closes: string[] = []
   let i = 0
   const n = input.length
+  let nextBt = input.indexOf('`', 0)
   while (i < n) {
-    const lt = input.indexOf('<', i)
+    const nextLt = input.indexOf('<', i)
+    if (nextBt >= 0 && nextBt < i) nextBt = input.indexOf('`', i)
+    if (nextBt >= 0 && (nextLt < 0 || nextBt < nextLt)) {
+      const btEnd = matchBacktickSpan(input, nextBt)
+      i = btEnd > nextBt ? btEnd : nextBt + 1
+      continue
+    }
+    const lt = nextLt
     if (lt < 0) break
     if (input.startsWith('<!--', lt)) {
       const end = input.indexOf('-->', lt + 4)
-      if (end < 0) return false
+      if (end < 0) break
       i = end + 3
-      continue
-    }
-    if (input[lt + 1] === '!' || input[lt + 1] === '?') {
-      const end = input.indexOf('>', lt + 2)
-      if (end < 0) return false
-      i = end + 1
       continue
     }
     const parsed = scanTag(input, lt)
     if (!parsed) {
-      // Could be a multi-line tag still awaiting its closing '>' on a later line.
-      if (TAG_BLOCK_START_RE.test(input.slice(lt))) return false
       i = lt + 1
       continue
     }
     i = parsed.end
     if (parsed.kind === 'close') {
+      let matched = -1
       for (let k = open.length - 1; k >= 0; k--) {
         if (open[k] === parsed.tag) {
-          open.length = k
+          matched = k
           break
         }
+      }
+      if (matched >= 0) {
+        open.length = matched
+      } else if (CROSS_BLOCK_CONTAINERS.has(parsed.tag)) {
+        closes.push(parsed.tag)
       }
     } else if (RAW_TEXT_TAGS.has(parsed.tag) && !parsed.selfClosing) {
       const closeRe = new RegExp(`</${parsed.tag}\\s*>`, 'i')
       const m = closeRe.exec(input.slice(i))
-      if (!m) return false
-      i += m.index + m[0].length
+      i = m ? i + m.index + m[0].length : n
     } else if (!VOID_TAGS.has(parsed.tag) && !parsed.selfClosing) {
       open.push(parsed.tag)
     }
   }
-  return open.length === 0
+  return closes
+}
+
+// If a line consists exclusively of one or more cross-block closing tags
+// (e.g. `  </details>` at the end of a list), returns those tag names in order.
+const ONLY_CROSS_CLOSE_RE = /^\s*(?:<\/(?:div|details|p)\s*>\s*)+$/i
+
+export function parseOnlyCrossBlockCloses(line: string): string[] | null {
+  if (!ONLY_CROSS_CLOSE_RE.test(line)) return null
+  const out: string[] = []
+  for (const m of line.matchAll(/<\/(div|details|p)\s*>/gi)) {
+    out.push(m[1].toLowerCase())
+  }
+  return out.length > 0 ? out : null
 }
 
 // Scans a single inline HTML construct (comment, void/self-closing tag, paired
@@ -969,12 +1099,13 @@ export function scanInlineHtmlSpan(s: string, pos: number): number {
     return m ? first.end + m.index + m[0].length : n
   }
   // Scan forward until matching closing tag for first.tag (respecting nesting
-  // and skipping inline backtick code spans).
+  // and skipping inline backtick code spans in linear time).
   let depth = 1
   let i = first.end
+  let nextBt = s.indexOf('`', i)
   while (i < n && depth > 0) {
     const nextLt = s.indexOf('<', i)
-    const nextBt = s.indexOf('`', i)
+    if (nextBt >= 0 && nextBt < i) nextBt = s.indexOf('`', i)
     if (nextBt >= 0 && (nextLt < 0 || nextBt < nextLt)) {
       const btEnd = matchBacktickSpan(s, nextBt)
       i = btEnd > nextBt ? btEnd : nextBt + 1
@@ -1039,11 +1170,35 @@ export function extractHtmlNodeText(node: HtmlNode): string {
 }
 
 export function stripMarkdownForSlug(s: string): string {
-  return s
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/<[^>]+>/g, '')
-    .replace(/\\([!-/:-@[-`{-~])/g, '$1')
-    .replace(/(\*\*\*|\*\*|~~|\*)/g, '')
+  // Preserve inline backtick code spans verbatim so generics like `List<T>`
+  // keep `<T>` (becoming `listt`) instead of being stripped as HTML tags.
+  const parts: string[] = []
+  let i = 0
+  const n = s.length
+  const cleanOutsideCode = (seg: string) =>
+    seg
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*)?>/g, '')
+      .replace(/\\([!-/:-@[-`{-~])/g, '$1')
+      .replace(/(\*\*\*|\*\*|~~|\*)/g, '')
+  while (i < n) {
+    const bt = s.indexOf('`', i)
+    if (bt < 0) {
+      parts.push(cleanOutsideCode(s.slice(i)))
+      break
+    }
+    if (bt > i) parts.push(cleanOutsideCode(s.slice(i, bt)))
+    const end = matchBacktickSpan(s, bt)
+    if (end > bt) {
+      let ticks = 0
+      while (bt + ticks < n && s[bt + ticks] === '`') ticks++
+      parts.push(s.slice(bt + ticks, end - ticks))
+      i = end
+    } else {
+      parts.push('`')
+      i = bt + 1
+    }
+  }
+  return parts.join('')
 }

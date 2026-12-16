@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { saveURL, type Saved } from '../saveFile'
 import { ChevronLeft, ChevronRight, Copy, Download, FolderOpen } from 'lucide-react'
 import { ApiError, authGen, errorText, onAuthChange } from '../api'
@@ -53,7 +53,7 @@ export function useDownload() {
 }
 
 type Job = { sid: string; path: string; resolve: (b: Blob) => void; reject: (e: unknown) => void; signal?: AbortSignal; gen: number; fresh?: boolean; n: number }
-type SvgJob = { sid: string; path: string; resolve: (dataUrl: string) => void; reject: (e: unknown) => void; signal?: AbortSignal; gen: number; n: number }
+type SvgJob = { sid: string; path: string; resolve: (dataUrl: string) => void; reject: (e: unknown) => void; signal?: AbortSignal; gen: number; fresh?: boolean; n: number }
 type QueueEntry = { kind: 'raster'; job: Job } | { kind: 'svg'; job: SvgJob }
 
 const KEEP = 24
@@ -110,12 +110,12 @@ export function lookAt(sid: string, path: string, opts: { first?: boolean; signa
 // sequential queue (files/svg is also a host transfer subject to the 2-transfer
 // concurrency limit) and returns a scriptless data:image/svg+xml;base64 URL so we
 // never create a same-origin blob: URL for SVG content.
-export function lookAtSvgDataUrl(sid: string, path: string, opts: { first?: boolean; signal?: AbortSignal } = {}): Promise<string> {
+export function lookAtSvgDataUrl(sid: string, path: string, opts: { first?: boolean; signal?: AbortSignal; fresh?: boolean } = {}): Promise<string> {
   const had = keptSvg.get(keyOf(sid, path))
-  if (had && Date.now() - had.at < FRESH_MS) return Promise.resolve(had.url)
+  if (had && !opts.fresh && Date.now() - had.at < FRESH_MS) return Promise.resolve(had.url)
   return new Promise((resolve, reject) => {
     const q = queues.get(sid) ?? []
-    const entry: QueueEntry = { kind: 'svg', job: { sid, path, resolve, reject, signal: opts.signal, gen: authGen(), n: came } }
+    const entry: QueueEntry = { kind: 'svg', job: { sid, path, resolve, reject, signal: opts.signal, gen: authGen(), fresh: opts.fresh, n: came } }
     if (opts.first) q.unshift(entry)
     else q.push(entry)
     queues.set(sid, q)
@@ -137,7 +137,7 @@ async function work(sid: string) {
       if (entry.kind === 'svg') {
         const { job } = entry
         const had = keptSvg.get(keyOf(sid, job.path))
-        if (had && Date.now() - had.at < FRESH_MS) {
+        if (had && (job.fresh ? had.n > job.n : Date.now() - had.at < 1000)) {
           job.resolve(had.url)
           continue
         }
@@ -253,6 +253,116 @@ export function useObjectURL(blob: Blob | null): string | null {
     return () => URL.revokeObjectURL(u)
   }, [blob])
   return url
+}
+
+export interface PreviewImageToken {
+  loaded: Set<string>
+}
+
+export function createPreviewImageToken(): PreviewImageToken {
+  return { loaded: new Set() }
+}
+
+const SESSION_IMG_RE = /^\/api\/sessions\/([^/]+)\/files\/(view|svg)\?path=(.+)$/
+
+function parseSessionImageApiUrl(raw?: string): { kind: 'view' | 'svg'; sid: string; path: string } | null {
+  if (!raw) return null
+  const m = SESSION_IMG_RE.exec(raw)
+  if (!m) return null
+  try {
+    return { kind: m[2] as 'view' | 'svg', sid: decodeURIComponent(m[1]), path: decodeURIComponent(m[3]) }
+  } catch {
+    return null
+  }
+}
+
+export interface QueuedPreviewImgProps {
+  src?: string
+  srcSet?: string
+  alt: string
+  title?: string
+  width?: number
+  height?: number
+  style?: CSSProperties
+  freshToken?: PreviewImageToken
+}
+
+// Loads relative README images through picture.tsx's per-session transfer queue
+// (lookAt + useObjectURL for rasters, lookAtSvgDataUrl for SVGs) so multiple
+// local images load sequentially and never hit the server's 429 busy limit.
+// Each preview mount supplies its own freshToken so reopening a file within 30s
+// requests images afresh while reusing them while the same preview stays open.
+export function QueuedPreviewImg({ src, srcSet, alt, title, width, height, style, freshToken }: QueuedPreviewImgProps) {
+  const local = useMemo(() => parseSessionImageApiUrl(src), [src])
+  const [blob, setBlob] = useState<Blob | null>(null)
+  const [svgUrl, setSvgUrl] = useState<string | null>(null)
+  const objectUrl = useObjectURL(blob)
+
+  useEffect(() => {
+    if (!local) {
+      setBlob(null)
+      setSvgUrl(null)
+      return
+    }
+    const ac = new AbortController()
+    let alive = true
+    const fresh = freshToken ? !freshToken.loaded.has(local.path) : true
+    if (local.kind === 'view') {
+      setSvgUrl(null)
+      void lookAt(local.sid, local.path, { signal: ac.signal, fresh })
+        .then((b) => {
+          if (!alive) return
+          freshToken?.loaded.add(local.path)
+          setBlob(b)
+        })
+        .catch(() => {
+          if (alive) setBlob(null)
+        })
+    } else {
+      setBlob(null)
+      void lookAtSvgDataUrl(local.sid, local.path, { signal: ac.signal, fresh })
+        .then((u) => {
+          if (!alive) return
+          freshToken?.loaded.add(local.path)
+          setSvgUrl(u)
+        })
+        .catch(() => {
+          if (alive) setSvgUrl(null)
+        })
+    }
+    return () => {
+      alive = false
+      ac.abort()
+    }
+  }, [local, freshToken])
+
+  if (local) {
+    const resolved = local.kind === 'view' ? objectUrl : svgUrl
+    return (
+      <img
+        src={resolved ?? undefined}
+        data-preview-src={src}
+        alt={alt}
+        title={title}
+        width={width}
+        height={height}
+        style={style}
+        referrerPolicy="no-referrer"
+      />
+    )
+  }
+  return (
+    <img
+      src={src}
+      srcSet={srcSet}
+      alt={alt}
+      title={title}
+      width={width}
+      height={height}
+      style={style}
+      referrerPolicy="no-referrer"
+    />
+  )
 }
 
 export function pictureError(e: unknown): string {

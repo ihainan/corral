@@ -397,6 +397,75 @@ const renderMd = (text, opts = {}) =>
       mustExclude: ['&lt;img', '&lt;kbd&gt;'],
     },
     {
+      name: 'item B: inline closing </details> and indented list </details> close cross-block container; mismatched close does not',
+      input: [
+        '<details><summary>Steps</summary>',
+        '',
+        'Done.</details>',
+        '',
+        '## FAQ',
+        '',
+        'Always visible.',
+        '',
+        '<details><summary>ListSteps</summary>',
+        '',
+        '- Step 1',
+        '- Step 2',
+        '  </details>',
+        '',
+        '## AfterList',
+        '',
+        '<details><summary>KeepOpen</summary>',
+        '',
+        'Mismatch</div>',
+        '',
+        'Still inside.',
+        '',
+        '</details>',
+      ].join('\n'),
+      mustInclude: [
+        '<details><summary>Steps</summary><p>Done.</p></details><h4',
+        'data-md-slug="faq">FAQ</h4><p>Always visible.</p>',
+        '<details><summary>ListSteps</summary><ul><li>Step 1</li><li>Step 2</li></ul></details><h4',
+        'data-md-slug="afterlist">AfterList</h4>',
+        '<details><summary>KeepOpen</summary><p>Mismatch</p><p>Still inside.</p></details>',
+      ],
+      mustExclude: [],
+    },
+    {
+      name: 'item E: inline code is opaque to HTML balance so trailing two-space and backslash hard breaks stay',
+      input: [
+        'Call `<Widget />` here.  ',
+        'Now run it.',
+        '',
+        'Call `<Widget />` again.\\',
+        'Next line.',
+      ].join('\n'),
+      mustInclude: [
+        '<code>&lt;Widget /&gt;</code> here.<br/>Now run it.',
+        '<code>&lt;Widget /&gt;</code> again.<br/>Next line.',
+      ],
+      mustExclude: ['again.\\'],
+    },
+    {
+      name: 'item F: unclosed HTML comment hides everything to EOF',
+      input: ['Visible before', '', '<!-- Draft', 'This paragraph is unfinished.', '', 'Still hidden.'].join('\n'),
+      mustInclude: ['<p>Visible before</p>'],
+      mustExclude: ['Draft', 'unfinished', 'Still hidden', '&lt;!--'],
+    },
+    {
+      name: 'item G: heading slugs keep inline code verbatim (List<T> -> listt, List -> list)',
+      input: ['## `List<T>`', '', '## List'].join('\n'),
+      mustInclude: ['data-md-slug="listt"', 'data-md-slug="list"'],
+      mustExclude: ['data-md-slug="list-1"'],
+    },
+    {
+      name: 'item J: HTML inside absolute-path link renders in file preview',
+      input: 'Press [<kbd>Esc</kbd>](/guide.md) now.',
+      mustInclude: ['<kbd>Esc</kbd>'],
+      mustExclude: ['&lt;kbd&gt;'],
+    },
+    {
       name: 'item 8: GitHub-style slug ids on Markdown and HTML headings with duplicate suffixes',
       input: [
         '<h1 align="center">My Project!</h1>',
@@ -454,7 +523,38 @@ const renderMd = (text, opts = {}) =>
   assert.ok(idB && idB.endsWith('-overview'), `expected scoped overview id in preview B, got: ${hB}`)
   assert.notEqual(idA, idB, `two Markdown previews must not emit colliding heading ids (${idA} === ${idB})`)
 
-  console.log(`[markdown-html] stage 1: all ${cases.length} table-driven cases passed`)
+  // Item C: linear-time multi-line inline HTML (900 and 3,600 lines under 300ms).
+  const mkInlineIndex = (n) =>
+    '<span>\n' +
+    Array.from({ length: n }, (_, i) => `<b>item-${String(i).padStart(4, '0')}</b>: summary entry text here<br>`).join('\n') +
+    '\n</span>'
+  const t900Start = performance.now()
+  const out900 = renderMd(mkInlineIndex(900))
+  const ms900 = performance.now() - t900Start
+  assert.ok(out900.includes('<b>item-0000</b>'), 'item C: 900-line index must render')
+  const t3600Start = performance.now()
+  const out3600 = renderMd(mkInlineIndex(3600))
+  const ms3600 = performance.now() - t3600Start
+  assert.ok(out3600.includes('<b>item-0000</b>'), 'item C: 3600-line index must render')
+  assert.ok(ms3600 < 300, `item C: 3,600-line multi-line inline HTML must render in < 300ms (got ${ms3600.toFixed(1)}ms; 900 lines=${ms900.toFixed(1)}ms)`)
+
+  // Item D: 10,000 nested cross-block <div>s must cap depth (<= 64) without stack overflow.
+  const deepDivsMd = '<div>\n\n'.repeat(10_000) + 'deep leaf\n\n' + '</div>\n\n'.repeat(10_000)
+  const deepHtml = renderMd(deepDivsMd)
+  assert.ok(deepHtml.includes('deep leaf'), 'item D: deep nested divs must preserve leaf text')
+  let curDepth = 0
+  let maxDepth = 0
+  for (const m of deepHtml.matchAll(/<\/?div\b/g)) {
+    if (m[0] === '<div') {
+      curDepth++
+      if (curDepth > maxDepth) maxDepth = curDepth
+    } else {
+      curDepth--
+    }
+  }
+  assert.ok(maxDepth <= 66, `item D: cross-block container depth must be capped (got maxDepth=${maxDepth})`)
+
+  console.log(`[markdown-html] stage 1: all ${cases.length} table-driven cases + perf (${ms900.toFixed(1)}ms/900L, ${ms3600.toFixed(1)}ms/3600L) + depth-cap (${maxDepth}) passed`)
 }
 
 // ============================================================================
@@ -546,9 +646,19 @@ const httpsBadgeHits = []
 let activeTransfers = 0
 let maxConcurrentTransfers = 0
 let busy429Count = 0
+let imageVersion = 1
 
 const HTTPS_BADGE_HOST = 'https://img.example.test'
 const repoReadmeText = readFileSync(resolve(webDir, '..', 'README.md'), 'utf8')
+const deepDivsFileText = '<div>\n\n'.repeat(10_000) + 'deep leaf\n\n' + '</div>\n\n'.repeat(10_000)
+const freshMdText = () => [
+  '# Fresh Image Reopen Test',
+  '',
+  '<p align="center">',
+  '  <img src="fresh/photo.png" width="80" height="60" alt="Fresh PNG">',
+  '  <img src="fresh/badge.svg" width="96" height="20" alt="Fresh SVG">',
+  '</p>',
+].join('\n')
 
 const readmeText = () => [
   '<div align="center">',
@@ -665,6 +775,8 @@ const server = http.createServer((req, res) => {
         { name: 'README.md', type: 'file', size: 1024, mtime: nowSec - 50 },
         { name: 'GALLERY.md', type: 'file', size: 1024, mtime: nowSec - 40 },
         { name: 'REPO_README.md', type: 'file', size: repoReadmeText.length, mtime: nowSec - 30 },
+        { name: 'DEEP_DIVS.md', type: 'file', size: deepDivsFileText.length, mtime: nowSec - 20 },
+        { name: 'FRESH.md', type: 'file', size: 256, mtime: nowSec - 10 },
       ],
       truncated: false,
     })
@@ -675,7 +787,11 @@ const server = http.createServer((req, res) => {
       ? galleryMdText()
       : fp.endsWith('/REPO_README.md')
         ? repoReadmeText
-        : readmeText()
+        : fp.endsWith('/DEEP_DIVS.md')
+          ? deepDivsFileText
+          : fp.endsWith('/FRESH.md')
+            ? freshMdText()
+            : readmeText()
     return sendJson({ path: fp, size: text.length, text, cut: false, tail: false })
   }
   if (p === '/api/sessions/sess-1/files/view' || p === '/api/sessions/sess-1/files/svg') {
@@ -689,6 +805,7 @@ const server = http.createServer((req, res) => {
     if (activeTransfers > maxConcurrentTransfers) maxConcurrentTransfers = activeTransfers
     imageHits.push(fp)
     const isSvg = p.endsWith('/files/svg')
+    const ver = imageVersion
     setTimeout(() => {
       activeTransfers = Math.max(0, activeTransfers - 1)
       if (isSvg) {
@@ -699,7 +816,7 @@ const server = http.createServer((req, res) => {
           'Referrer-Policy': 'no-referrer',
           'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'",
         })
-        res.end(SVG_BADGE('icon', '#0f766e'))
+        res.end(SVG_BADGE(`v${ver}`, ver > 1 ? '#dc2626' : '#0f766e'))
       } else {
         res.writeHead(200, {
           'Content-Type': 'image/png',
@@ -1066,6 +1183,45 @@ try {
         assert.equal(busy429Count, 0, `GALLERY: 8 relative images must queue without triggering 429 busy (maxConcurrent=${maxConcurrentTransfers}, 429s=${busy429Count})`)
         assert.ok(maxConcurrentTransfers <= 2, `GALLERY: concurrent transfers must stay within server limit (got ${maxConcurrentTransfers})`)
         console.log(`[markdown-html] browser GALLERY 8-image 429-limit queue: PASS (hits=${imageHits.length}, maxConcurrent=${maxConcurrentTransfers}, 429s=${busy429Count})`)
+
+        // Item D browser test: 10,000 nested <div> blocks mount, switch to Source, and unmount without stack overflow.
+        await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+        await waitFor(`!document.querySelector('.text-preview-dialog')`, 'GALLERY closed before DEEP_DIVS')
+        await evalJson(`window.__pageErrors = []; window.addEventListener('error', (e) => window.__pageErrors.push(String(e.message || e.error)));`)
+        await evalJson(`document.querySelector('.files-dialog [data-name="DEEP_DIVS.md"] .files-entry').click()`)
+        await waitFor(`Boolean(document.querySelector('.text-preview-md')?.textContent?.includes('deep leaf'))`, 'DEEP_DIVS mounted')
+        await evalJson(`document.querySelector('.text-preview-mode').click()`)
+        await waitFor(`Boolean(document.querySelector('.text-preview-code'))`, 'DEEP_DIVS switched to source without stack overflow')
+        await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+        await waitFor(`!document.querySelector('.text-preview-dialog')`, 'DEEP_DIVS closed')
+        const deepErrors = await evalJson(`window.__pageErrors || []`)
+        assert.deepEqual(deepErrors, [], `DEEP_DIVS must mount, toggle to source, and unmount cleanly (got errors=${JSON.stringify(deepErrors)})`)
+        console.log('[markdown-html] browser DEEP_DIVS 10000-level mount/source/unmount: PASS')
+
+        // Item H browser test: reopening a document within 30s asks for its images afresh (shows changed image).
+        imageVersion = 1
+        imageHits.length = 0
+        await evalJson(`document.querySelector('.files-dialog [data-name="FRESH.md"] .files-entry').click()`)
+        await waitFor(
+          `(() => { const imgs = [...document.querySelectorAll('.text-preview-md img')]; return imgs.length === 2 && imgs.every(i => i.complete && i.naturalWidth > 0); })()`,
+          'FRESH v1 images loaded',
+        )
+        const v1SvgSrc = await evalJson(`document.querySelector('.text-preview-md img[alt="Fresh SVG"]')?.getAttribute('src') || ''`)
+        assert.equal(imageHits.length, 2, `FRESH v1 expected 2 server fetches, got ${imageHits.length}`)
+        await evalJson(`document.querySelector('.text-preview-dialog .dlg-close').click()`)
+        await waitFor(`!document.querySelector('.text-preview-dialog')`, 'FRESH v1 closed')
+
+        imageVersion = 2
+        imageHits.length = 0
+        await evalJson(`document.querySelector('.files-dialog [data-name="FRESH.md"] .files-entry').click()`)
+        await waitFor(
+          `(() => { const imgs = [...document.querySelectorAll('.text-preview-md img')]; return imgs.length === 2 && imgs.every(i => i.complete && i.naturalWidth > 0); })()`,
+          'FRESH v2 images loaded',
+        )
+        const v2SvgSrc = await evalJson(`document.querySelector('.text-preview-md img[alt="Fresh SVG"]')?.getAttribute('src') || ''`)
+        assert.equal(imageHits.length, 2, `FRESH v2 reopen within 30s must fetch both images afresh (got ${imageHits.length} hits)`)
+        assert.notEqual(v2SvgSrc, v1SvgSrc, 'FRESH v2 reopen must show the updated SVG content')
+        console.log('[markdown-html] browser FRESH reopen-within-30s reload: PASS')
       }
 
       console.log(`[markdown-html] browser ${theme}/${vp.name}: PASS (logoDelta=${geom.logoCenterDelta.toFixed(1)}px, banner=${wantBanner}, scroll=${geom.previewScrollW}/${geom.previewClientW}, repoTocScroll=${repoGeom.scrollBefore}->${Math.round(repoGeom.scrollAfter)})`)

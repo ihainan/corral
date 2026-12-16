@@ -84,6 +84,9 @@ function makeHooks() {
       }
       return memos[i].val
     },
+    useCallback(fn) {
+      return fn
+    },
     useEffect(fn, deps) {
       const i = eIdx++
       if (!fn.toString().includes('addEventListener')) return
@@ -187,6 +190,9 @@ function loadTextPreview(hooks, { initialRead = null } = {}) {
     Code: (p) => React.createElement('CodeStub', p),
     PreviewCodeBody: (p) => React.createElement('PreviewCodeBodyStub', p),
     Markdown: (p) => React.createElement('MarkdownStub', p),
+    resolvePreviewImageApiUrl: () => null,
+    createPreviewImageToken: () => ({ loaded: new Set() }),
+    QueuedPreviewImg: (p) => React.createElement('QueuedPreviewImgStub', p),
     Download: () => React.createElement('DownloadIcon'),
     Eye: () => React.createElement('EyeIcon'),
     FileCode2: () => React.createElement('FileCode2Icon'),
