@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:f86d0b07cc56 -->
+<!-- i18n-source: CHANGELOG.md sha256:f8f3de8bcc36 -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
