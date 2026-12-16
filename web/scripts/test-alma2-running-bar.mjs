@@ -84,7 +84,7 @@ const editPart = {
   tool: {
     id: 't2',
     name: 'Edit',
-    detail: '/home/ihainan/projects/corral/internal/convo/turn_summary_test.go',
+    detail: '/home/dev/projects/corral/internal/convo/turn_summary_test.go',
     done: false,
   },
 }
@@ -103,7 +103,7 @@ const editInfo = resolveRunningBarInfo({
 assert.equal(editInfo.isTool, true)
 assert.equal(editInfo.toolLabel, 'Edit')
 assert.equal(editInfo.desc, '…/internal/convo/turn_summary_test.go')
-assert.equal(editInfo.fullText, '/home/ihainan/projects/corral/internal/convo/turn_summary_test.go')
+assert.equal(editInfo.fullText, '/home/dev/projects/corral/internal/convo/turn_summary_test.go')
 
 // 4. Thinking busy part resolves to thinkingLabel + summary + full thought text.
 const thinkPart = {

@@ -373,12 +373,17 @@ func agyEffortSetResult(screen string) (setTo, unsupported string) {
 type agyModelCacheEntry struct {
 	groups []agyModelGroup
 	at     time.Time
+	gen    uint64
 }
 
 type agyModelFlightCall struct {
-	done   chan struct{}
-	groups []agyModelGroup
-	err    error
+	done       chan struct{}
+	fresh      bool
+	groups     []agyModelGroup
+	cachedAt   time.Time
+	updated    bool
+	recheckErr error
+	err        error
 }
 
 type storedAgyVariant struct {
@@ -394,10 +399,12 @@ type storedAgyGroup struct {
 }
 
 var (
-	agyModelsCacheMu sync.Mutex
-	agyModelsCache   = map[int64]agyModelCacheEntry{}
-	agyModelsFlight  = map[int64]*agyModelFlightCall{}
-	agyModelFronts   sync.Map // modelFrontKey → time.Time
+	agyModelsCacheMu     sync.Mutex
+	agyModelsCache       = map[int64]agyModelCacheEntry{}
+	agyModelsCacheGen    uint64
+	agyModelsFlight      = map[int64]*agyModelFlightCall{}
+	agyModelsRecheckDone = map[int64]chan struct{}{}
+	agyModelFronts       sync.Map // modelFrontKey → time.Time
 
 	agyModelsFetchTimeout   = 20 * time.Second
 	errAgyModelsEmpty       = errors.New("agy models returned empty output")
@@ -502,33 +509,212 @@ func (s *Server) agyCachedModels(ctx context.Context, hostID int64) ([]agyModelG
 	}
 	agyModelsCacheMu.Lock()
 	if cur, exists := agyModelsCache[hostID]; !exists || cur.at.Before(at) {
-		agyModelsCache[hostID] = agyModelCacheEntry{groups: groups, at: at}
+		agyModelsCacheGen++
+		agyModelsCache[hostID] = agyModelCacheEntry{groups: groups, at: at, gen: agyModelsCacheGen}
 	}
 	agyModelsCacheMu.Unlock()
 	return groups, at, true
 }
 
-func (s *Server) fetchAgyModels(ctx context.Context, sess *term.Session, fresh bool) ([]agyModelGroup, error) {
+func agyModelIDSet(groups []agyModelGroup) map[string]struct{} {
+	ids := make(map[string]struct{})
+	for _, g := range groups {
+		for _, v := range g.variants {
+			if v.id != "" {
+				ids[v.id] = struct{}{}
+			}
+		}
+	}
+	return ids
+}
+
+// agyIsStrictSubset reports whether candidate is a strict subset of cached
+// (some cached models are missing and no new models were added).
+func agyIsStrictSubset(candidate, cached []agyModelGroup) bool {
+	candIDs := agyModelIDSet(candidate)
+	cachedIDs := agyModelIDSet(cached)
+	if len(candIDs) == 0 || len(candIDs) >= len(cachedIDs) {
+		return false
+	}
+	for id := range candIDs {
+		if _, ok := cachedIDs[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// agySameModelIDs reports whether a and b contain the exact same model IDs.
+func agySameModelIDs(a, b []agyModelGroup) bool {
+	aIDs := agyModelIDSet(a)
+	bIDs := agyModelIDSet(b)
+	if len(aIDs) != len(bIDs) {
+		return false
+	}
+	for id := range aIDs {
+		if _, ok := bIDs[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func agyModelsFreshTotalCap() time.Duration {
+	extra := agyModelsFetchTimeout / 2
+	if extra > 5*time.Second {
+		extra = 5 * time.Second
+	}
+	return agyModelsFetchTimeout + extra
+}
+
+func execAgyModelsWithTimeout(sess *term.Session, timeout time.Duration) ([]agyModelGroup, error) {
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	mctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	res, err := sshx.Exec(mctx, sess.Client(), agyModelsCommand, 128<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	out := res.Out
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, errAgyModelsEmpty
+	}
+	groups := parseAgyModels(string(out))
+	if len(groups) == 0 {
+		return nil, errAgyModelsParseFailed
+	}
+	return groups, nil
+}
+
+func execAgyModels(sess *term.Session) ([]agyModelGroup, error) {
+	return execAgyModelsWithTimeout(sess, agyModelsFetchTimeout)
+}
+
+// agyLastCachedEntry returns the last cached Antigravity model list for hostID
+// (from memory or SQLite, regardless of TTL) for strict-subset comparison.
+func (s *Server) agyLastCachedEntry(ctx context.Context, hostID int64) (agyModelCacheEntry, bool) {
+	agyModelsCacheMu.Lock()
+	ent, ok := agyModelsCache[hostID]
+	agyModelsCacheMu.Unlock()
+	if ok && len(ent.groups) > 0 {
+		return ent, true
+	}
+	if s.store == nil {
+		return agyModelCacheEntry{}, false
+	}
+	atUnix, raw, found, err := s.store.ModelList(ctx, agyModelStoreKey(hostID))
+	if err != nil || !found {
+		return agyModelCacheEntry{}, false
+	}
+	groups, ok := unmarshalAgyGroups(raw)
+	if !ok {
+		return agyModelCacheEntry{}, false
+	}
+	at := time.Unix(atUnix, 0)
+	agyModelsCacheMu.Lock()
+	if cur, exists := agyModelsCache[hostID]; exists && len(cur.groups) > 0 {
+		agyModelsCacheMu.Unlock()
+		return cur, true
+	}
+	agyModelsCacheGen++
+	ent = agyModelCacheEntry{groups: groups, at: at, gen: agyModelsCacheGen}
+	agyModelsCache[hostID] = ent
+	agyModelsCacheMu.Unlock()
+	return ent, true
+}
+
+func (s *Server) storeAgyModels(hostID int64, groups []agyModelGroup, now time.Time) {
+	agyModelsCacheMu.Lock()
+	agyModelsCacheGen++
+	agyModelsCache[hostID] = agyModelCacheEntry{groups: groups, at: now, gen: agyModelsCacheGen}
+	agyModelsCacheMu.Unlock()
+	if s.store != nil && hostID > 0 {
+		if raw, merr := marshalAgyGroups(groups); merr == nil {
+			_ = s.store.PutModelList(context.Background(), agyModelStoreKey(hostID), now.Unix(), raw)
+		}
+	}
+}
+
+func (s *Server) storeAgyModelsIfGen(hostID int64, expectedGen uint64, groups []agyModelGroup, now time.Time) {
+	agyModelsCacheMu.Lock()
+	cur, ok := agyModelsCache[hostID]
+	if !ok || cur.gen != expectedGen {
+		agyModelsCacheMu.Unlock()
+		return
+	}
+	agyModelsCacheGen++
+	agyModelsCache[hostID] = agyModelCacheEntry{groups: groups, at: now, gen: agyModelsCacheGen}
+	agyModelsCacheMu.Unlock()
+	if s.store != nil && hostID > 0 {
+		if raw, merr := marshalAgyGroups(groups); merr == nil {
+			_ = s.store.PutModelList(context.Background(), agyModelStoreKey(hostID), now.Unix(), raw)
+		}
+	}
+}
+
+// startAgyModelsRecheck verifies a strict-subset Antigravity model list once in
+// the background without blocking the UI. The cache is updated only if the
+// re-fetch is complete / has additions (not a strict subset of cached) or if
+// both fetches are missing the exact same set of models.
+func (s *Server) startAgyModelsRecheck(hostID int64, sess *term.Session, prev agyModelCacheEntry, firstSubset []agyModelGroup) {
+	agyModelsCacheMu.Lock()
+	if agyModelsRecheckDone[hostID] != nil {
+		agyModelsCacheMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	agyModelsRecheckDone[hostID] = done
+	agyModelsCacheMu.Unlock()
+
+	go func() {
+		defer func() {
+			agyModelsCacheMu.Lock()
+			if agyModelsRecheckDone[hostID] == done {
+				delete(agyModelsRecheckDone, hostID)
+			}
+			agyModelsCacheMu.Unlock()
+			close(done)
+		}()
+		second, err := execAgyModels(sess)
+		if err != nil {
+			return
+		}
+		if !agyIsStrictSubset(second, prev.groups) || agySameModelIDs(second, firstSubset) {
+			s.storeAgyModelsIfGen(hostID, prev.gen, second, time.Now())
+		}
+	}()
+}
+
+func (s *Server) fetchAgyModelsMeta(ctx context.Context, sess *term.Session, fresh bool) ([]agyModelGroup, time.Time, bool, error, error) {
 	key := sess.HostID
 	if !fresh {
-		if groups, _, ok := s.agyCachedModels(ctx, key); ok {
-			return groups, nil
+		if groups, at, ok := s.agyCachedModels(ctx, key); ok {
+			return groups, at, false, nil, nil
 		}
 	}
 	// Singleflight per host so warm-up and concurrent UI opens share one `agy models` call.
-	agyModelsCacheMu.Lock()
-	if call, ok := agyModelsFlight[key]; ok {
-		agyModelsCacheMu.Unlock()
-		select {
-		case <-call.done:
-			return call.groups, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	var call *agyModelFlightCall
+	for {
+		agyModelsCacheMu.Lock()
+		if cur, ok := agyModelsFlight[key]; ok {
+			agyModelsCacheMu.Unlock()
+			select {
+			case <-cur.done:
+				if !fresh || cur.fresh {
+					return cur.groups, cur.cachedAt, cur.updated, cur.recheckErr, cur.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, time.Time{}, false, nil, ctx.Err()
+			}
 		}
+		call = &agyModelFlightCall{done: make(chan struct{}), fresh: fresh}
+		agyModelsFlight[key] = call
+		agyModelsCacheMu.Unlock()
+		break
 	}
-	call := &agyModelFlightCall{done: make(chan struct{})}
-	agyModelsFlight[key] = call
-	agyModelsCacheMu.Unlock()
 
 	go func() {
 		defer func() {
@@ -539,41 +725,57 @@ func (s *Server) fetchAgyModels(ctx context.Context, sess *term.Session, fresh b
 			agyModelsCacheMu.Unlock()
 			close(call.done)
 		}()
-		mctx, cancel := context.WithTimeout(context.Background(), agyModelsFetchTimeout)
-		defer cancel()
-		res, err := sshx.Exec(mctx, sess.Client(), agyModelsCommand, 128<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-		out := res.Out
+		started := time.Now()
+		groups, err := execAgyModelsWithTimeout(sess, agyModelsFetchTimeout)
 		if err != nil {
 			call.err = err
 			return
 		}
-		if len(bytes.TrimSpace(out)) == 0 {
-			call.err = errAgyModelsEmpty
-			return
-		}
-		groups := parseAgyModels(string(out))
-		if len(groups) == 0 {
-			call.err = errAgyModelsParseFailed
+		if prev, hasPrev := s.agyLastCachedEntry(context.Background(), key); hasPrev && agyIsStrictSubset(groups, prev.groups) {
+			if !fresh {
+				call.groups = prev.groups
+				call.cachedAt = prev.at
+				call.updated = false
+				s.startAgyModelsRecheck(key, sess, prev, groups)
+				return
+			}
+			rem := agyModelsFreshTotalCap() - time.Since(started)
+			if rem > agyModelsFetchTimeout {
+				rem = agyModelsFetchTimeout
+			}
+			second, err2 := execAgyModelsWithTimeout(sess, rem)
+			if err2 == nil && (!agyIsStrictSubset(second, prev.groups) || agySameModelIDs(second, groups)) {
+				now := time.Now()
+				s.storeAgyModels(key, second, now)
+				call.groups = second
+				call.cachedAt = now
+				call.updated = true
+				return
+			}
+			call.groups = prev.groups
+			call.cachedAt = prev.at
+			call.updated = false
+			call.recheckErr = err2
 			return
 		}
 		now := time.Now()
-		agyModelsCacheMu.Lock()
-		agyModelsCache[key] = agyModelCacheEntry{groups: groups, at: now}
-		agyModelsCacheMu.Unlock()
-		if s.store != nil && key > 0 {
-			if raw, merr := marshalAgyGroups(groups); merr == nil {
-				_ = s.store.PutModelList(context.Background(), agyModelStoreKey(key), now.Unix(), raw)
-			}
-		}
+		s.storeAgyModels(key, groups, now)
 		call.groups = groups
+		call.cachedAt = now
+		call.updated = true
 	}()
 
 	select {
 	case <-call.done:
-		return call.groups, call.err
+		return call.groups, call.cachedAt, call.updated, call.recheckErr, call.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, time.Time{}, false, nil, ctx.Err()
 	}
+}
+
+func (s *Server) fetchAgyModels(ctx context.Context, sess *term.Session, fresh bool) ([]agyModelGroup, error) {
+	groups, _, _, _, err := s.fetchAgyModelsMeta(ctx, sess, fresh)
+	return groups, err
 }
 
 // keptAgyModels serves cached Antigravity models immediately without any SSH

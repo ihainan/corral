@@ -172,39 +172,72 @@ func readSafeConfigFile(parentRoot, allowedRoot, relPath string, maxBytes int64)
 	return data, true
 }
 
-// parseClaudeSettingsLayer extracts only model and reasoning effort from a
-// single Claude Code settings JSON document (ignoring all keys/secrets).
-func parseClaudeSettingsLayer(raw []byte) (model, effort string) {
+var (
+	// Claude Code built-in alias targets and models whose top-level settings
+	// effortLevel does not apply (defaulting to medium). Verified against
+	// Claude Code 2.1.348; keep in sync with agentConfigReadPy and newAgentPolicy.ts.
+	claudeBuiltinAliasModels = map[string]string{
+		"fable":  "claude-fable-5-2",
+		"opus":   "claude-opus-5-5",
+		"sonnet": "claude-sonnet-5-5",
+		"haiku":  "claude-haiku-5-5",
+	}
+	claudeAliasEnvVars = map[string]string{
+		"fable":  "ANTHROPIC_DEFAULT_FABLE_MODEL",
+		"opus":   "ANTHROPIC_DEFAULT_OPUS_MODEL",
+		"sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
+		"haiku":  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+	}
+	claudeAliasRE         = regexp.MustCompile(`(?i)^(fable|opus|sonnet|haiku)(\[1m\])?$`)
+	claudeDefaultMediumRE = regexp.MustCompile(`(?i)(?:^|[/.])claude-(?:(?:opus|sonnet|haiku)-5-5|fable-5-2)(?:$|\[|-|@|:)`)
+)
+
+type claudeSettingsMerged struct {
+	topModel     string
+	topEffort    string
+	env          map[string]string
+	modelEfforts map[string]string
+}
+
+// mergeClaudeSettingsLayer merges a single Claude Code settings JSON document
+// into dst (per-variable env merge and per-model modelSettings merge).
+func mergeClaudeSettingsLayer(raw []byte, dst *claudeSettingsMerged) {
 	var doc map[string]json.RawMessage
 	if json.Unmarshal(raw, &doc) != nil || doc == nil {
-		return "", ""
+		return
 	}
-	var m string
 	if v, ok := doc["model"]; ok {
 		var s string
 		if json.Unmarshal(v, &s) == nil {
 			if clean := sanitizeLaunchModel("claude", s); clean != "" {
-				m = clean
+				dst.topModel = clean
 			}
 		}
 	}
-	var eff string
 	if v, ok := doc["effortLevel"]; ok {
 		var s string
 		if json.Unmarshal(v, &s) == nil {
 			if clean := sanitizeLaunchEffort(s); clean != "" {
-				eff = clean
+				dst.topEffort = clean
 			}
 		}
 	}
 	if v, ok := doc["env"]; ok {
 		var envMap map[string]json.RawMessage
 		if json.Unmarshal(v, &envMap) == nil && envMap != nil {
-			if mv, ok := envMap["ANTHROPIC_MODEL"]; ok {
-				var s string
-				if json.Unmarshal(mv, &s) == nil {
-					if clean := sanitizeLaunchModel("claude", s); clean != "" {
-						m = clean
+			for _, ek := range []string{
+				"ANTHROPIC_MODEL",
+				"ANTHROPIC_DEFAULT_FABLE_MODEL",
+				"ANTHROPIC_DEFAULT_OPUS_MODEL",
+				"ANTHROPIC_DEFAULT_SONNET_MODEL",
+				"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+			} {
+				if mv, ok := envMap[ek]; ok {
+					var s string
+					if json.Unmarshal(mv, &s) == nil {
+						if clean := sanitizeLaunchModel("claude", s); clean != "" {
+							dst.env[ek] = clean
+						}
 					}
 				}
 			}
@@ -212,27 +245,158 @@ func parseClaudeSettingsLayer(raw []byte) (model, effort string) {
 				var s string
 				if json.Unmarshal(ev, &s) == nil {
 					if clean := sanitizeLaunchEffort(s); clean != "" {
-						eff = clean
+						dst.env["CLAUDE_CODE_EFFORT_LEVEL"] = clean
 					}
 				}
 			}
 		}
 	}
-	if m != "" {
-		if v, ok := doc["modelSettings"]; ok {
-			var ms map[string]struct {
-				EffortLevel string `json:"effortLevel"`
-			}
-			if json.Unmarshal(v, &ms) == nil && ms != nil {
-				if entry, ok := ms[m]; ok {
-					if clean := sanitizeLaunchEffort(entry.EffortLevel); clean != "" {
-						eff = clean
-					}
+	if v, ok := doc["modelSettings"]; ok {
+		var ms map[string]struct {
+			EffortLevel string `json:"effortLevel"`
+		}
+		if json.Unmarshal(v, &ms) == nil && ms != nil {
+			for mk, entry := range ms {
+				cmk := sanitizeLaunchModel("claude", mk)
+				me := sanitizeLaunchEffort(entry.EffortLevel)
+				if cmk != "" && me != "" {
+					dst.modelEfforts[strings.ToLower(cmk)] = me
 				}
 			}
 		}
 	}
-	return m, eff
+}
+
+func stripClaude1M(s string) string {
+	if strings.HasSuffix(strings.ToLower(s), "[1m]") {
+		return s[:len(s)-4]
+	}
+	return s
+}
+
+func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (AgentModelPreview, bool) {
+	envModel := func(k string) string {
+		if v := st.env[k]; v != "" {
+			return v
+		}
+		if shellEnv != nil {
+			return sanitizeLaunchModel("claude", shellEnv[k])
+		}
+		return ""
+	}
+	envEffort := func(k string) string {
+		if v := st.env[k]; v != "" {
+			return v
+		}
+		if shellEnv != nil {
+			return sanitizeLaunchEffort(shellEnv[k])
+		}
+		return ""
+	}
+
+	var aliasModels map[string]string
+	for _, ak := range launchClaudeAliases {
+		if av := envModel(claudeAliasEnvVars[ak]); av != "" {
+			if aliasModels == nil {
+				aliasModels = map[string]string{}
+			}
+			aliasModels[ak] = av
+		}
+	}
+
+	rawModel := ""
+	src := ""
+	modelEnv := ""
+	if am := envModel("ANTHROPIC_MODEL"); am != "" {
+		rawModel = am
+		src = "env"
+		modelEnv = "ANTHROPIC_MODEL"
+	} else if st.topModel != "" {
+		rawModel = st.topModel
+		src = "config"
+	}
+
+	actualModel := rawModel
+	if rawModel != "" {
+		if m := claudeAliasRE.FindStringSubmatch(rawModel); m != nil {
+			ak := strings.ToLower(m[1])
+			has1m := m[2] != ""
+			if target := aliasModels[ak]; target != "" {
+				cand := target
+				if has1m && !strings.HasSuffix(strings.ToLower(target), "[1m]") {
+					cand = target + "[1m]"
+				}
+				if clean := sanitizeLaunchModel("claude", cand); clean != "" {
+					actualModel = clean
+				} else {
+					actualModel = target
+				}
+				src = "env"
+				modelEnv = claudeAliasEnvVars[ak]
+			} else {
+				target := claudeBuiltinAliasModels[ak]
+				if has1m {
+					actualModel = target + "[1m]"
+				} else {
+					actualModel = target
+				}
+			}
+		}
+	}
+
+	eff := ""
+	effSrc := ""
+	effEnv := ""
+	if ee := envEffort("CLAUDE_CODE_EFFORT_LEVEL"); ee != "" {
+		eff = ee
+		effSrc = "env"
+		effEnv = "CLAUDE_CODE_EFFORT_LEVEL"
+	} else if actualModel != "" {
+		for _, cand := range []string{rawModel, stripClaude1M(rawModel), actualModel, stripClaude1M(actualModel)} {
+			if cand != "" {
+				if me := st.modelEfforts[strings.ToLower(cand)]; me != "" {
+					eff = me
+					effSrc = "config"
+					break
+				}
+			}
+		}
+		if eff == "" {
+			if claudeDefaultMediumRE.MatchString(actualModel) {
+				eff = "medium"
+				effSrc = "model"
+			} else if st.topEffort != "" {
+				eff = st.topEffort
+				effSrc = "config"
+			}
+		}
+	}
+
+	var modelEfforts map[string]string
+	if len(st.modelEfforts) > 0 {
+		modelEfforts = make(map[string]string, len(st.modelEfforts))
+		for k, v := range st.modelEfforts {
+			modelEfforts[k] = v
+		}
+	}
+
+	if actualModel == "" && eff == "" && st.topEffort == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
+		return AgentModelPreview{}, false
+	}
+	if src == "" && (effSrc == "config" || effSrc == "env") {
+		src = effSrc
+	}
+	return AgentModelPreview{
+		Model:        actualModel,
+		Effort:       eff,
+		Source:       src,
+		ModelEnv:     modelEnv,
+		EffortSource: effSrc,
+		EffortEnv:    effEnv,
+		TopEffort:    st.topEffort,
+		AliasModels:  aliasModels,
+		ModelEfforts: modelEfforts,
+	}, true
 }
 
 func parseTOMLQuotedValue(v string) string {
@@ -462,45 +626,25 @@ func readLocalAgentConfigs(home, dir string, env map[string]string) map[string]A
 		dir = filepath.Clean(dir)
 	}
 
-	// 1. Claude Code: ~/.claude/settings.json -> <dir>/.claude/settings.json -> <dir>/.claude/settings.local.json -> env
+	// 1. Claude Code: merge ~/.claude/settings.json -> <dir>/.claude/settings.json -> <dir>/.claude/settings.local.json, then resolve with shell env
 	{
-		var m, e, src string
-		apply := func(data []byte) {
-			lm, le := parseClaudeSettingsLayer(data)
-			if lm != "" {
-				m, src = lm, "config"
-			}
-			if le != "" {
-				e = le
-				if src == "" {
-					src = "config"
-				}
-			}
+		st := claudeSettingsMerged{
+			env:          map[string]string{},
+			modelEfforts: map[string]string{},
 		}
 		if b, ok := readSafeConfigFile(home, filepath.Join(home, ".claude"), "settings.json", agentConfigMaxBytes); ok {
-			apply(b)
+			mergeClaudeSettingsLayer(b, &st)
 		}
 		if dir != "" {
 			if b, ok := readSafeConfigFile(dir, filepath.Join(dir, ".claude"), "settings.json", agentConfigMaxBytes); ok {
-				apply(b)
+				mergeClaudeSettingsLayer(b, &st)
 			}
 			if b, ok := readSafeConfigFile(dir, filepath.Join(dir, ".claude"), "settings.local.json", agentConfigMaxBytes); ok {
-				apply(b)
+				mergeClaudeSettingsLayer(b, &st)
 			}
 		}
-		if env != nil {
-			if em := sanitizeLaunchModel("claude", env["ANTHROPIC_MODEL"]); em != "" {
-				m, src = em, "env"
-			}
-			if ee := sanitizeLaunchEffort(env["CLAUDE_CODE_EFFORT_LEVEL"]); ee != "" {
-				e = ee
-				if src == "" {
-					src = "env"
-				}
-			}
-		}
-		if m != "" || e != "" {
-			out["claude"] = AgentModelPreview{Model: m, Effort: e, Source: src}
+		if preview, ok := resolveClaudePreview(st, env); ok {
+			out["claude"] = preview
 		}
 	}
 

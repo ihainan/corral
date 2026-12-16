@@ -3375,34 +3375,41 @@ func classifyExecModelRefreshError(err error) string {
 // refreshAgentModelsViaExec refreshes Antigravity or OpenCode model lists by
 // reusing the conversation model picker's reviewed remote commands, parsers,
 // per-host singleflight, in-memory cache, and SQLite persistence.
-func (s *Server) refreshAgentModelsViaExec(ctx context.Context, sess *term.Session, kind string) (bool, string, []agentModelChoice) {
+func (s *Server) refreshAgentModelsViaExec(ctx context.Context, sess *term.Session, kind string) (bool, string, []agentModelChoice, time.Time) {
 	if sess == nil || sess.HostID <= 0 || sess.Client() == nil || !agentKindCanExecRefresh(kind) {
-		return false, "unsupported", nil
+		return false, "unsupported", nil, time.Time{}
 	}
 	switch kind {
 	case "agy":
-		groups, err := s.fetchAgyModels(ctx, sess, true)
+		groups, cachedAt, updated, recheckErr, err := s.fetchAgyModelsMeta(ctx, sess, true)
 		if err != nil {
-			return false, classifyExecModelRefreshError(err), nil
+			return false, classifyExecModelRefreshError(err), nil, time.Time{}
 		}
 		choices := agyChoicesFromGroups(groups)
 		if len(choices) == 0 {
-			return false, "empty", nil
+			return false, "empty", nil, time.Time{}
 		}
-		return true, "", choices
+		if !updated {
+			errCode := ""
+			if recheckErr != nil {
+				errCode = classifyExecModelRefreshError(recheckErr)
+			}
+			return false, errCode, choices, cachedAt
+		}
+		return true, "", choices, cachedAt
 
 	case "opencode":
 		models, provs, err := s.ocFetchModelsFresh(ctx, sess, true)
 		if err != nil {
-			return false, classifyExecModelRefreshError(err), nil
+			return false, classifyExecModelRefreshError(err), nil, time.Time{}
 		}
 		choices := opencodeChoicesFromModels(models, provs)
 		if len(choices) == 0 {
-			return false, "empty", nil
+			return false, "empty", nil, time.Time{}
 		}
-		return true, "", choices
+		return true, "", choices, time.Now()
 	}
-	return false, "unsupported", nil
+	return false, "unsupported", nil, time.Time{}
 }
 
 // GET /api/sessions/{id}/agent-models?kind=<kind>[&refresh=1]
@@ -3430,14 +3437,17 @@ func (s *Server) apiAgentModels(w http.ResponseWriter, r *http.Request) {
 	if wantRefresh && canRefresh {
 		if agentKindCanSFTPRefresh(kind) {
 			refreshed, refreshErr, models = s.refreshAgentModelsViaSFTP(r.Context(), sess, kind)
+			if refreshed && len(models) > 0 {
+				cachedAt = time.Now()
+			}
 		} else if agentKindCanExecRefresh(kind) {
-			refreshed, refreshErr, models = s.refreshAgentModelsViaExec(r.Context(), sess, kind)
-		}
-		if refreshed && len(models) > 0 {
-			cachedAt = time.Now()
+			refreshed, refreshErr, models, cachedAt = s.refreshAgentModelsViaExec(r.Context(), sess, kind)
+			if refreshed && len(models) > 0 && cachedAt.IsZero() {
+				cachedAt = time.Now()
+			}
 		}
 	}
-	if !refreshed || len(models) == 0 {
+	if len(models) == 0 {
 		models, cachedAt = s.cachedAgentModelsWithTime(r.Context(), sess.HostID, kind)
 	}
 	source := "detected"

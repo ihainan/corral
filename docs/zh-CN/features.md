@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/features.md sha256:c61ab3d29cf4 -->
+<!-- i18n-source: docs/features.md sha256:34efdb80c173 -->
 [English](../features.md) | **简体中文**
 
 # 功能详解
@@ -26,11 +26,11 @@ Corral 在你控制的网关上保持持久化 SSH 连接，同时向浏览器�
 
 - **统一的键盘优先「新智能体」对话框**——在非文本输入处按 `Alt+N`（macOS 为 `⌥N`）即可打开，也可点击列表「+」、通过命令面板（`⌘K` / `Ctrl+K` → **新建智能体**）或在手机和平板点击现有**新建**按钮进入。由于 Chrome、Edge、Firefox 与 Safari 普通标签页均保留 `Ctrl+N` / `⌘N` 用于新建浏览器窗口，默认采用跨浏览器可用的 `Alt+N` / `⌥N`；在已安装为独立应用（PWA）时额外响应 `Ctrl+N` / `⌘N`。焦点位于终端（`.xterm`）内时遵循既有的 `takenFromTerminal` 规则，不抢占终端所需按键；已有弹窗打开时快捷键不响应。所有入口均直接打开同一个**新智能体**对话框，自动带入当前正在查看且仍存在的对话会话与目录（在终端页 `/t/:id` 触发时始终保留终端 ID 并在会话列表尚未返回时等待定位，若该主机缺少可用 `herdr`/`tmux` 则停留在该主机并说明原因，绝不静默切换到其他主机，用户仍可在会话下拉中手动改选；无当前对话时默认目录按「本机自己的历史目录 → 本机运行中智能体目录 → `~/`」优先级回填，旧版全局 `corral.newAgentDirs` 仅置于最近目录菜单末尾作手动选择，且指定主机时不会带入其他主机目录）以及该主机上次使用的智能体，打开后焦点停留在已选智能体卡片上，直接按 `Enter` 即可启动（按下启动时即固定提交字段，若当前输入的预检尚未返回，按钮显示忙碌并最多等待 2.5 秒且不受后台主机/会话/模型刷新影响；手机与平板不弹出软键盘）。在智能体卡片组（全站固定顺序：Claude Code、Codex、Devin、OpenCode、Antigravity）内，方向键或数字 `1`–`5` 可切换选中（仅选中不启动），`Enter` 启动所选智能体，在**新建对话**标签页非弹出菜单内可按 `Ctrl`/`⌘+Enter` 启动且尊重输入法组合输入。目录输入框占满整行，未聚焦时将家目录路径简写为 `~/`（聚焦编辑时始终保持真实路径），通过开头省略保证末尾可见，行内右侧提供最近目录菜单与文件夹浏览图标按钮，标签行右侧为**选择 worktree**按钮。启动成功沿用现有启动对账逻辑并自动打开新会话。
 - **实际模型与思考级别分开选择**——紧跟智能体卡片下方并排展示**模型**与**思考级别**两个选择框，直接呈现启动后实际会用的模型（含匹配后的完整名称与统一模型图标）及思考级别，读不到实际配置时显示**跟随主机配置**而非笼统的「默认」。每个模型只占一行，**思考级别**仅列出所选模型支持的级别（OpenCode 无启动级别参数，不显示级别框；Codex 与 Devin 无实测缓存时自动读取一次、缓存超过 12 小时时在后台静默刷新；OpenCode 按前缀分组为 **OpenCode Go** / **OpenCode Zen**，超过 10 项提供搜索）。主机默认配置在目标主机侧通过单次只读调用从各 CLI 固定配置路径解析：
-  - Claude Code：`~/.claude/settings.json`、`<目录>/.claude/settings.json`、`<目录>/.claude/settings.local.json`，以及登录 Shell 中可见的 `ANTHROPIC_MODEL` / `CLAUDE_CODE_EFFORT_LEVEL` 环境变量覆盖。
+  - Claude Code：先逐层合并 `~/.claude/settings.json`、`<目录>/.claude/settings.json` 与 `<目录>/.claude/settings.local.json`（`env` 按变量叠加、`modelSettings` 按模型叠加，且 settings 的 `env` 块优先于登录 Shell 环境变量），再按 `ANTHROPIC_MODEL` 优先于 `model` 取值，对 `fable`/`opus`/`sonnet`/`haiku` 别名（含 `[1m]` 后缀）应用 `ANTHROPIC_DEFAULT_*_MODEL` 映射（完整模型名与 `opusplan` 不受影响），并在下拉列表与收起按钮上显示映射后的实际模型与环境变量提示；思考级别按「`CLAUDE_CODE_EFFORT_LEVEL` → 映射前别名的 `modelSettings` → 映射后实际模型名的 `modelSettings` → Opus 5.5 / Sonnet 5.5 / Haiku 5.5 / Fable 5.2 自带默认 `medium` → 其他模型使用顶层 `effortLevel`」依次解析。
   - Codex：`~/.codex/config.toml`（`model`、`model_reasoning_effort`、当前激活的 `profile` 内联表或 `~/.codex/<profile>.config.toml`）与 `<目录>/.codex/config.toml`。
   - OpenCode：`~/.config/opencode/{config.json,opencode.jsonc,opencode.json}` 与 `<目录>/{opencode.jsonc,opencode.json}`（`model`、`variant`、`agent.build.{model,variant}`）。
   - Devin：`~/.config/devin/config.json` 与 `<目录>/.devin/{config.json,config.local.json}`（`agent.model`）。
-  - Antigravity CLI：`~/.gemini/antigravity-cli/settings.json`（`model`、`effort`）。
+  - Antigravity CLI：`~/.gemini/antigravity-cli/settings.json`（`model`、`effort`）。如果 Antigravity 返回的模型比之前少，Corral 会再查一次，两次都缺同样的模型才缩短列表。
   - **安全边界与限制**：仅以只读方式读取固定路径，单文件上限 1 MiB，拒绝指向配置根目录之外的符号链接，且仅在主机侧提取模型名与推理强度两个字段——原文配置、密钥、令牌与带凭据的 API 地址绝不传回浏览器、也不写入日志。读取结果带 60 秒短时缓存与 3 秒超时（失败或超时时静默隐藏模型，不阻塞对话框和启动）。未写入登录配置文件的临时交互 Shell 环境变量无法读取。
 - **启动前预检**——与模型读取合并为单次轻量只读远程检查：核查所选智能体命令是否已安装（优先复用未过期的主机能力检测结果，过期时自动重检）、目标目录是否存在且可进入，以及所选会话后端（`herdr` 或 `tmux`）是否可用。确认目录、智能体或后端不可用时会禁止提交并在对应字段下方给出原因；当主机未安装任何可启动的智能体命令行时，对话框内展示可复制的官方安装命令与**重新检测**按钮——**Corral 绝不代替用户安装任何软件**。若预检本身因网络或超时失败，不会阻止启动，而是按现有启动流程继续并在出错时给出常规提示。
 
@@ -42,8 +42,8 @@ Corral 面向 `herdr` 与 `tmux` 会话提供只读的已有 git worktree 识别
 - **会话信息与智能体列表展示**——当会话位于独立 worktree 中时，会话信息卡的 Git 区块会增加「独立 worktree」一行，显示主仓库路径、worktree 总数与「复制路径」按钮，`herdr` 诊断区标签也会显示主仓库名与分支名。网关还会在后台按需异步识别 `herdr` 与 `tmux` 智能体列表里新出现的工作目录（包括子目录以及由 `herdr`、Codex 或手动 `git worktree add` 创建的 worktree），按主机批量只读探测并带 30 分钟缓存、不增加常驻轮询，将识别结果随侧栏数据下发并在智能体列表第二行展示「worktree 名 · 主仓库名」（无更高优先级的审批/报错状态文字时显示，依次回退到页面缓存与 `.claude/worktrees` 路径约定），不改变分组。
 - **按项目查看历史对话**——「历史对话」标签的**项目**筛选会把同一仓库的各个 worktree 归在一起，每行显示「仓库 / worktree」。正在运行的对话标为「运行中」，按钮会直接打开它。同一目录下开着多个 OpenCode 窗格时无法确定是哪一个，会标为「可能运行中」，由你选择打开正在运行的窗口还是仍然继续。已知限制：在 Corral 之外启动、所在会话也没有在 Corral 中打开的 `tmux` 智能体，不会标为运行中。
 - **查找历史对话**——「新智能体」对话框的**历史对话**标签列出这台主机上 Claude Code、Codex、Devin、OpenCode 和 Antigravity 的全部对话，最近的在前。
-  - 可以搜索标题和最后一条消息，并按智能体、项目和时间筛选。**在对话正文里查找**会查找你和智能体写过的文字，没有找到时会自动接着往更早的对话查找，最长约半分钟；页面显示已经查到哪里，可以随时停止或继续。
-  - 选中一个对话即可查看开头消息、最后三轮，以及正文查找命中的片段。原目录已删除的对话仍可查看，但不能继续。
+  - 可以搜索标题、开头与最后一条消息、目录、项目名与对话编号，并按智能体、项目和时间筛选。每条结果都会高亮匹配的词，并显示它前后的文字；匹配的是开头消息时标上「开头：」。**在对话正文里查找**会查找你和智能体写过的文字，没有找到时会自动接着往更早的对话查找，最长约半分钟；页面显示已经查到哪里，可以随时停止或继续。
+  - 选中一个对话即可查看开头消息、最后三轮，以及正文查找命中的片段。智能体的回复按对话里的样子排版；其他网站的图片只显示为链接，不会自动加载。原目录已删除的对话仍可查看，但不能继续。
   - Claude Code 和 Codex 的对话还可以复制一份另外继续，并附上第一条消息。
   - 由脚本启动的对话和内部子任务单独放在列表末尾。
 - **只读与不删除的取舍**——Corral 有意不提供删除、移除、prune、unlock 或自动清理 worktree 的按钮，新建 worktree 也继续由智能体（`claude -w`、`codex --worktree`）或 `herdr` 完成。自动清理或远程网页删除很容易误删未提交的工作；任务结束后如需清理，可交给智能体处理，或在终端中直接执行 `git worktree remove`。

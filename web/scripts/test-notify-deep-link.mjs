@@ -150,9 +150,9 @@ async function runUnitChecks() {
         workspaces: [
           {
             id: 'w2',
-            label: 'Hainanese Model',
+            label: 'Demo Model',
             agents: [
-              { pane_id: 'w2:p1', agent: 'claude', status: 'blocked', title: 'Hainanese Model', cwd: '/work/model', since: 1000 },
+              { pane_id: 'w2:p1', agent: 'claude', status: 'blocked', title: 'Demo Model', cwd: '/work/model', since: 1000 },
             ],
           },
         ],
@@ -161,7 +161,7 @@ async function runUnitChecks() {
   ])
   assert.equal(
     ag.resolveAlertAgentTitle('/agents?s=deadbeefdeadbeefdeadbeefdeadbeef&pane=w2%3Ap1&host=2&mux=herdr&mux_session=model'),
-    'Hainanese Model',
+    'Demo Model',
   )
   assert.equal(
     ag.resolveAlertAgentTitle('/agents?s=deadbeefdeadbeefdeadbeefdeadbeef&pane=w2%3Ap1&host=9&mux=herdr&mux_session=gone'),
@@ -269,7 +269,7 @@ async function runBrowserChecks() {
                 agent: 'claude',
                 status: 'idle',
                 title: 'Corral Dev',
-                cwd: '/home/ihainan/corral',
+                cwd: '/home/dev/corral',
                 session: 'sid-corral',
                 since: (nowSec - 60) * 1000,
                 round: 1,
@@ -290,21 +290,21 @@ async function runBrowserChecks() {
       viewers: 0,
       cols: 120,
       rows: 40,
-      title: 'Hainanese Model',
+      title: 'Demo Model',
       meta: {
         t: 'herdr',
         focused_pane: 'w2:p1',
         workspaces: [
           {
             id: 'w2',
-            label: 'Hainanese Model',
+            label: 'Demo Model',
             agents: [
               {
                 pane_id: 'w2:p1',
                 agent: 'claude',
                 status: 'blocked',
-                title: 'Hainanese Model',
-                cwd: '/home/ihainan/hainanese-model',
+                title: 'Demo Model',
+                cwd: '/home/dev/demo-model',
                 session: 'sid-model',
                 since: (nowSec - 30) * 1000,
                 round: 2,
@@ -366,20 +366,20 @@ async function runBrowserChecks() {
         if (convoM) {
           const sid = convoM[1]
           const isModel = sid === sessModel
-          const label = isModel ? 'Hainanese Model response ready' : 'Corral Dev workspace active'
+          const label = isModel ? 'Demo Model response ready' : 'Corral Dev workspace active'
           return sendJson(res, {
             available: true,
             bind: {
               agent: 'claude',
               session: isModel ? 'sid-model' : 'sid-corral',
-              cwd: isModel ? '/home/ihainan/hainanese-model' : '/home/ihainan/corral',
+              cwd: isModel ? '/home/dev/demo-model' : '/home/dev/corral',
               pid: isModel ? 5200 : 4100,
               start: 100,
               pane: isModel ? 'w2:p1' : 'w1:p1',
-              title: isModel ? 'Hainanese Model' : 'Corral Dev',
+              title: isModel ? 'Demo Model' : 'Corral Dev',
             },
             entries: [
-              { id: 'u-1', seq: 1, role: 'user', ts: '2026-12-15T07:00:00Z', parts: [{ kind: 'text', text: isModel ? 'Run Hainanese Model evaluation' : 'Check Corral Dev build' }] },
+              { id: 'u-1', seq: 1, role: 'user', ts: '2026-12-15T07:00:00Z', parts: [{ kind: 'text', text: isModel ? 'Run Demo Model evaluation' : 'Check Corral Dev build' }] },
               { id: 'a-2', seq: 2, role: 'assistant', ts: '2026-12-15T07:00:05Z', parts: [{ kind: 'text', text: label }] },
             ],
             gen: 1,
@@ -519,10 +519,10 @@ async function runBrowserChecks() {
         }));
       })()`)
 
-      // --- Path 1: Direct URL with stale session ID + stable identity -> opens Hainanese Model ---
+      // --- Path 1: Direct URL with stale session ID + stable identity -> opens Demo Model ---
       const staleModelUrl = `${baseUrl}/agents?s=${staleSid}&pane=w2%3Ap1&host=2&mux=herdr&mux_session=model`
       await navigateTo(staleModelUrl)
-      await waitFor(`document.body.innerText.includes('Hainanese Model response ready')`, `${vp.name} direct stale->model`)
+      await waitFor(`document.body.innerText.includes('Demo Model response ready')`, `${vp.name} direct stale->model`)
       const afterStaleUrl = await evalJS(`location.search`)
       assert.ok(afterStaleUrl.includes(`s=${sessModel}`), `${vp.name}: URL should update to live session id, got ${afterStaleUrl}`)
       assert.ok(afterStaleUrl.includes('host=2') && afterStaleUrl.includes('mux=herdr') && afterStaleUrl.includes('mux_session=model'), `${vp.name}: URL should retain stable identity, got ${afterStaleUrl}`)
@@ -530,7 +530,7 @@ async function runBrowserChecks() {
       await saveShot(`${vp.name}-direct-recovered`)
 
       // --- Path 2: Service Worker message path ({ t: 'open', url }) ---
-      // First switch to Corral Dev via direct URL, then deliver SW message with stale ID + stable identity for Hainanese Model.
+      // First switch to Corral Dev via direct URL, then deliver SW message with stale ID + stable identity for Demo Model.
       await navigateTo(`${baseUrl}/agents?s=${sessCorral}&pane=w1%3Ap1&host=1&mux=herdr&mux_session=default`)
       await waitFor(`document.body.innerText.includes('Corral Dev workspace active')`, `${vp.name} switch to Corral Dev`)
       await evalJS(`(() => {
@@ -538,7 +538,7 @@ async function runBrowserChecks() {
           data: { t: 'open', url: ${JSON.stringify(staleModelUrl)} },
         }))
       })()`)
-      await waitFor(`document.body.innerText.includes('Hainanese Model response ready')`, `${vp.name} SW stale->model`)
+      await waitFor(`document.body.innerText.includes('Demo Model response ready')`, `${vp.name} SW stale->model`)
       const afterSwRecoverUrl = await evalJS(`location.search`)
       assert.ok(afterSwRecoverUrl.includes(`s=${sessModel}`), `${vp.name}: SW recover should update URL to live session id, got ${afterSwRecoverUrl}`)
 
@@ -562,7 +562,7 @@ async function runBrowserChecks() {
           btnVisible: !!btnRect && btnRect.width > 0 && btnRect.height > 0,
           hasActiveTab: !!document.querySelector('.term-tabs [aria-selected="true"], .agent-tabs [aria-selected="true"], .term-tab.is-front'),
           hasCorralConvo: document.body.innerText.includes('Corral Dev workspace active'),
-          hasModelConvo: document.body.innerText.includes('Hainanese Model response ready'),
+          hasModelConvo: document.body.innerText.includes('Demo Model response ready'),
         };
       })()`)
       assert.ok(swGoneCheck.boxVisible && swGoneCheck.btnVisible, `${vp.name}: session_gone box & button must be visible`)
@@ -570,7 +570,7 @@ async function runBrowserChecks() {
       assert.ok(swGoneCheck.text.includes('这个智能体所在的会话已不存在'), `${vp.name}: expected zh-CN missing session message, got ${swGoneCheck.text}`)
       assert.ok(swGoneCheck.btnText.includes('返回列表'), `${vp.name}: expected back-to-list button, got ${swGoneCheck.btnText}`)
       assert.equal(swGoneCheck.hasCorralConvo, false, `${vp.name}: must not silently show Corral Dev`)
-      assert.equal(swGoneCheck.hasModelConvo, false, `${vp.name}: must not keep showing Hainanese Model`)
+      assert.equal(swGoneCheck.hasModelConvo, false, `${vp.name}: must not keep showing Demo Model`)
       await saveShot(`${vp.name}-sw-gone-zh-light`)
 
       // --- Path 4: Direct URL for nonexistent session (?s=nonexistent) + click "Back to list" ---
@@ -584,15 +584,15 @@ async function runBrowserChecks() {
       await waitFor(`!document.querySelector('[data-missing="session-gone"]')`, `${vp.name} leave session_gone on back-to-list`)
       if (vp.mobile) {
         // On phone, back-to-list returns to the full agents list showing both agents.
-        await waitFor(`document.body.innerText.includes('Hainanese Model') && document.body.innerText.includes('Corral Dev')`, `${vp.name} phone list visible`)
+        await waitFor(`document.body.innerText.includes('Demo Model') && document.body.innerText.includes('Corral Dev')`, `${vp.name} phone list visible`)
       }
 
       // --- Path 5: Normal /agents entry (no s param) preserves "restore last opened" (desktop/tablet) or list (phone) ---
       await navigateTo(`${baseUrl}/agents`)
       if (vp.mobile) {
-        await waitFor(`document.body.innerText.includes('Hainanese Model') && document.body.innerText.includes('Corral Dev')`, `${vp.name} normal /agents phone list`)
+        await waitFor(`document.body.innerText.includes('Demo Model') && document.body.innerText.includes('Corral Dev')`, `${vp.name} normal /agents phone list`)
       } else {
-        await waitFor(`document.body.innerText.includes('Hainanese Model response ready') || document.body.innerText.includes('Corral Dev workspace active')`, `${vp.name} normal /agents restores last opened`)
+        await waitFor(`document.body.innerText.includes('Demo Model response ready') || document.body.innerText.includes('Corral Dev workspace active')`, `${vp.name} normal /agents restores last opened`)
       }
 
       // Also verify English + dark theme for session-gone state at each viewport.

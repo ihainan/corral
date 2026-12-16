@@ -493,6 +493,142 @@ export function openCodeDisplayModelName(choice: Pick<AgentModelChoice, 'value' 
   return rawLabel || choice.value
 }
 
+// Claude Code built-in alias mapping and models whose top-level settings
+// `effortLevel` does not apply (they default to `medium` unless overridden by
+// CLAUDE_CODE_EFFORT_LEVEL or `modelSettings`). Verified against Claude Code
+// 2.1.348; update this block when Claude Code bumps its default alias targets.
+export type ClaudeAliasKey = 'fable' | 'opus' | 'sonnet' | 'haiku'
+
+export const CLAUDE_BUILTIN_ALIAS_MODELS: Readonly<Record<ClaudeAliasKey, string>> = {
+  fable: 'claude-fable-5-2',
+  opus: 'claude-opus-5-5',
+  sonnet: 'claude-sonnet-5-5',
+  haiku: 'claude-haiku-5-5',
+}
+
+export const CLAUDE_ALIAS_ENV_VARS: Readonly<Record<ClaudeAliasKey, string>> = {
+  fable: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+  opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+}
+
+const CLAUDE_ALIAS_RE = /^(fable|opus|sonnet|haiku)(\[1m\])?$/i
+const CLAUDE_DEFAULT_MEDIUM_RE = /(?:^|[/.])claude-(?:(?:opus|sonnet|haiku)-5-5|fable-5-2)(?:$|\[|-|@|:)/i
+
+export function isClaudeDefaultMediumModel(model?: string): boolean {
+  const s = (model ?? '').trim()
+  return !!s && CLAUDE_DEFAULT_MEDIUM_RE.test(s)
+}
+
+export function parseClaudeAlias(raw?: string): { alias: ClaudeAliasKey; has1m: boolean } | null {
+  const s = (raw ?? '').trim().toLowerCase()
+  const m = CLAUDE_ALIAS_RE.exec(s)
+  if (!m) return null
+  return { alias: m[1] as ClaudeAliasKey, has1m: !!m[2] }
+}
+
+export interface ClaudeAliasResolution {
+  actualModel: string
+  mappedByEnv: boolean
+  envVar?: string
+  alias?: ClaudeAliasKey
+}
+
+export function resolveClaudeAliasModel(
+  raw: string | undefined,
+  aliasModels?: Readonly<Record<string, string>> | null,
+): ClaudeAliasResolution {
+  // (One entry without a name must not take the whole window down.)
+  const s = (raw ?? '').trim()
+  const parsed = parseClaudeAlias(s)
+  if (!parsed) {
+    return { actualModel: s, mappedByEnv: false }
+  }
+  const envTarget = (aliasModels?.[parsed.alias] ?? '').trim()
+  if (envTarget) {
+    const with1m = parsed.has1m && !envTarget.toLowerCase().endsWith('[1m]') ? `${envTarget}[1m]` : envTarget
+    return {
+      actualModel: with1m,
+      mappedByEnv: true,
+      envVar: CLAUDE_ALIAS_ENV_VARS[parsed.alias],
+      alias: parsed.alias,
+    }
+  }
+  const builtin = CLAUDE_BUILTIN_ALIAS_MODELS[parsed.alias]
+  return {
+    actualModel: parsed.has1m ? `${builtin}[1m]` : builtin,
+    mappedByEnv: false,
+    alias: parsed.alias,
+  }
+}
+
+export function formatClaudeModelDisplay(raw?: string): string {
+  const s = (raw ?? '').trim()
+  if (!s) return ''
+  const m = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/i.exec(s)
+  if (m) {
+    const fam = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase()
+    const ver = m[3] ? `${m[2]}.${m[3]}` : m[2]
+    return `${fam} ${ver}${m[4] ? ' (1M)' : ''}`
+  }
+  return s
+}
+
+export interface ClaudeResolvedEffort {
+  effort?: string
+  origin?: 'host' | 'env' | 'model'
+  envVar?: string
+}
+
+export function resolveClaudeEffortForModel(
+  rawModel: string,
+  hostInfo?: LaunchModelInfo | null,
+): ClaudeResolvedEffort {
+  if (hostInfo?.effort_env === 'CLAUDE_CODE_EFFORT_LEVEL' && hostInfo.effort) {
+    const clean = hostInfo.effort.trim().toLowerCase()
+    if (clean && clean !== 'default') {
+      return { effort: clean, origin: 'env', envVar: 'CLAUDE_CODE_EFFORT_LEVEL' }
+    }
+  }
+
+  const raw = rawModel.trim()
+  if (!raw) return {}
+
+  const aliasRes = resolveClaudeAliasModel(raw, hostInfo?.alias_models)
+  const actual = aliasRes.actualModel
+  const modelEfforts = hostInfo?.model_efforts
+
+  const lookup = (key: string): string => {
+    if (!modelEfforts || !key) return ''
+    const low = key.toLowerCase()
+    if (modelEfforts[low]) return modelEfforts[low].trim().toLowerCase()
+    for (const [k, v] of Object.entries(modelEfforts)) {
+      if (k.toLowerCase() === low && v) return v.trim().toLowerCase()
+    }
+    return ''
+  }
+
+  const strip1m = (v: string): string => (v.toLowerCase().endsWith('[1m]') ? v.slice(0, -4) : v)
+
+  for (const k of [raw, strip1m(raw)]) {
+    const eff = lookup(k)
+    if (eff && eff !== 'default') return { effort: eff, origin: 'host' }
+  }
+  for (const k of [actual, strip1m(actual)]) {
+    const eff = lookup(k)
+    if (eff && eff !== 'default') return { effort: eff, origin: 'host' }
+  }
+  if (isClaudeDefaultMediumModel(actual)) {
+    return { effort: 'medium', origin: 'model' }
+  }
+  const top = (hostInfo?.top_effort ?? '').trim().toLowerCase()
+  if (top && top !== 'default') {
+    return { effort: top, origin: 'host' }
+  }
+  return {}
+}
+
 export function matchHostConfigModel(
   choices: readonly AgentModelChoice[],
   rawModel?: string,
@@ -521,13 +657,17 @@ export function matchHostConfigModel(
   for (const c of choices) {
     if (c.label && c.label.toLowerCase() === low) return { choice: c }
   }
-  // Claude full ID (e.g. "claude-sonnet-5-5" or "claude-opus-5-5[1m]") matching alias choice ("sonnet", "opus[1m]").
-  const claudeAlias = /^claude-(opus|sonnet|haiku|fable)(?:-|$)/.exec(low)
-  if (claudeAlias) {
-    const want1m = low.includes('[1m]')
-    const aliasVal = want1m ? `${claudeAlias[1]}[1m]` : claudeAlias[1]
-    const hit = choices.find((c) => c.value.toLowerCase() === aliasVal)
-    if (hit) return { choice: hit }
+  // Claude full ID matches an alias choice ("sonnet", "opus[1m]", etc.) ONLY
+  // when it corresponds to that alias's current built-in target (e.g.
+  // "claude-sonnet-5-5" -> "sonnet", never "claude-opus-5" -> "Opus 5.5").
+  const want1m = low.endsWith('[1m]')
+  const baseLow = want1m ? low.slice(0, -4) : low
+  for (const [alias, builtin] of Object.entries(CLAUDE_BUILTIN_ALIAS_MODELS)) {
+    if (baseLow === builtin || (baseLow.startsWith(`${builtin}-`) && /^-\d{8}$/.test(baseLow.slice(builtin.length)))) {
+      const aliasVal = want1m ? `${alias}[1m]` : alias
+      const hit = choices.find((c) => c.value.toLowerCase() === aliasVal)
+      if (hit) return { choice: hit }
+    }
   }
   return null
 }
@@ -538,7 +678,8 @@ export interface ResolvedEffortState {
   disabledReason?: 'unsupported' | 'unmatched_host' | 'needs_model'
   efforts: AgentModelEffort[]
   defaultEffort?: string
-  defaultOrigin?: 'host' | 'model'
+  defaultOrigin?: 'host' | 'env' | 'model'
+  defaultEnvVar?: string
   matchedHost: { choice: AgentModelChoice; matchedEffort?: string } | null
 }
 
@@ -549,10 +690,13 @@ export function resolveEffortState(opts: {
   cachedModels: readonly AgentModelChoice[]
   hostModelRaw?: string
   hostEffortRaw?: string
+  hostLaunchInfo?: LaunchModelInfo | null
+  customModelRaw?: string
 }): ResolvedEffortState {
-  const { kind, modelChoice, isCustom, cachedModels, hostModelRaw, hostEffortRaw } = opts
-  const matchedHost = matchHostConfigModel(cachedModels, hostModelRaw)
-  const cleanHostEffort = (hostEffortRaw ?? '').trim().toLowerCase()
+  const { kind, modelChoice, isCustom, cachedModels, hostModelRaw, hostEffortRaw, hostLaunchInfo, customModelRaw } = opts
+  const effectiveHostModel = (hostLaunchInfo?.model ?? hostModelRaw ?? '').trim()
+  const matchedHost = matchHostConfigModel(cachedModels, effectiveHostModel)
+  const cleanHostEffort = (hostLaunchInfo?.effort ?? hostEffortRaw ?? '').trim().toLowerCase()
   const validHostEffort = cleanHostEffort && cleanHostEffort !== 'default' ? cleanHostEffort : ''
 
   if (!agentSupportsEffortPicker(kind)) {
@@ -561,10 +705,19 @@ export function resolveEffortState(opts: {
 
   if (isCustom) {
     if (kind === 'claude') {
+      const customRaw = (customModelRaw ?? '').trim()
+      const resolved = customRaw
+        ? resolveClaudeEffortForModel(customRaw, hostLaunchInfo)
+        : hostLaunchInfo?.effort_env === 'CLAUDE_CODE_EFFORT_LEVEL' && validHostEffort
+          ? { effort: validHostEffort, origin: 'env' as const, envVar: 'CLAUDE_CODE_EFFORT_LEVEL' }
+          : {}
       return {
         visible: true,
         disabled: false,
         efforts: CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
+        defaultEffort: resolved.effort,
+        defaultOrigin: resolved.origin,
+        defaultEnvVar: resolved.envVar,
         matchedHost,
       }
     }
@@ -583,6 +736,41 @@ export function resolveEffortState(opts: {
   // Explicit model picked from list.
   if (modelChoice !== '') {
     const selected = cachedModels.find((c) => c.value === modelChoice) ?? null
+    if (kind === 'claude') {
+      const aliasRes = resolveClaudeAliasModel(modelChoice, hostLaunchInfo?.alias_models)
+      let effs: AgentModelEffort[]
+      if (aliasRes.mappedByEnv) {
+        const mappedChoice = matchHostConfigModel(cachedModels, aliasRes.actualModel)?.choice ?? null
+        if (mappedChoice) {
+          effs = mappedChoice.efforts ?? []
+        } else if (CLAUDE_HAIKU_RE.test(aliasRes.actualModel)) {
+          effs = []
+        } else {
+          effs = CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l }))
+        }
+      } else {
+        effs = selected?.efforts ?? []
+      }
+      if (effs.length === 0) {
+        return {
+          visible: true,
+          disabled: true,
+          disabledReason: 'unsupported',
+          efforts: [],
+          matchedHost,
+        }
+      }
+      const resolved = resolveClaudeEffortForModel(modelChoice, hostLaunchInfo)
+      return {
+        visible: true,
+        disabled: false,
+        efforts: effs,
+        defaultEffort: resolved.effort || selected?.default_effort || undefined,
+        defaultOrigin: resolved.origin || (selected?.default_effort ? 'model' : undefined),
+        defaultEnvVar: resolved.envVar,
+        matchedHost,
+      }
+    }
     const effs = selected?.efforts ?? []
     if (effs.length === 0) {
       return {
@@ -605,29 +793,70 @@ export function resolveEffortState(opts: {
 
   // Following host config (modelChoice === '').
   if (kind === 'claude') {
+    const claudeDefaultFromHost = (): {
+      defaultEffort?: string
+      defaultOrigin?: 'host' | 'env' | 'model'
+      defaultEnvVar?: string
+    } => {
+      if (hostLaunchInfo?.effort_source) {
+        if (validHostEffort) {
+          const origin =
+            hostLaunchInfo.effort_source === 'env'
+              ? 'env'
+              : hostLaunchInfo.effort_source === 'model'
+                ? 'model'
+                : 'host'
+          return {
+            defaultEffort: validHostEffort,
+            defaultOrigin: origin,
+            defaultEnvVar: origin === 'env' ? hostLaunchInfo.effort_env || undefined : undefined,
+          }
+        }
+        return {}
+      }
+      if (validHostEffort) {
+        return {
+          defaultEffort: validHostEffort,
+          defaultOrigin: hostLaunchInfo?.source === 'env' ? 'env' : 'host',
+          defaultEnvVar: hostLaunchInfo?.effort_env || undefined,
+        }
+      }
+      if (effectiveHostModel) {
+        const res = resolveClaudeEffortForModel(effectiveHostModel, hostLaunchInfo)
+        if (res.effort) {
+          return { defaultEffort: res.effort, defaultOrigin: res.origin, defaultEnvVar: res.envVar }
+        }
+      }
+      return {}
+    }
+
     if (matchedHost) {
       const effs = matchedHost.choice.efforts ?? []
       if (effs.length === 0) {
         return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
       }
+      const def = claudeDefaultFromHost()
       return {
         visible: true,
         disabled: false,
         efforts: effs,
-        defaultEffort: validHostEffort || matchedHost.choice.default_effort || undefined,
-        defaultOrigin: validHostEffort ? 'host' : matchedHost.choice.default_effort ? 'model' : undefined,
+        defaultEffort: def.defaultEffort || matchedHost.choice.default_effort || undefined,
+        defaultOrigin: def.defaultEffort ? def.defaultOrigin : matchedHost.choice.default_effort ? 'model' : undefined,
+        defaultEnvVar: def.defaultEnvVar,
         matchedHost,
       }
     }
-    if (hostModelRaw && CLAUDE_HAIKU_RE.test(hostModelRaw)) {
+    if (effectiveHostModel && CLAUDE_HAIKU_RE.test(effectiveHostModel)) {
       return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
     }
+    const def = claudeDefaultFromHost()
     return {
       visible: true,
       disabled: false,
       efforts: CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
-      defaultEffort: validHostEffort || undefined,
-      defaultOrigin: validHostEffort ? 'host' : undefined,
+      defaultEffort: def.defaultEffort,
+      defaultOrigin: def.defaultOrigin,
+      defaultEnvVar: def.defaultEnvVar,
       matchedHost,
     }
   }
@@ -1274,6 +1503,12 @@ export interface LaunchModelInfo {
   model?: string
   effort?: string
   source?: 'config' | 'env'
+  model_env?: string
+  effort_source?: 'config' | 'env' | 'model'
+  effort_env?: string
+  top_effort?: string
+  alias_models?: Record<string, string>
+  model_efforts?: Record<string, string>
 }
 
 export interface LaunchPreflightLike {
@@ -1473,6 +1708,7 @@ export interface HistorySessionItem {
   title?: string
   first?: string
   last?: string
+  snippet?: string
   auto?: boolean
   long_first?: boolean
 }
@@ -1493,6 +1729,7 @@ export interface HistoryPreviewMessage {
   role: 'user' | 'assistant'
   text: string
   is_hit?: boolean
+  truncated?: boolean
 }
 
 export interface HistoryPreviewData {
@@ -1621,6 +1858,244 @@ export function splitHighlightSegments(
   return out
 }
 
+function visualWidthUnits(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0
+  return cp > 0xff ? 2 : 1
+}
+
+// Centers a single-line snippet around the first matched query token (preferring
+// tokens from preferQuery when provided) so the match stays visible before
+// single-line ellipsis even on 390px viewports.
+export function centerHitSnippet(text: string, query: string, preferQuery?: string, maxLeadUnits = 12): string {
+  if (!text || !query.trim()) return text
+  let segs = preferQuery?.trim() ? splitHighlightSegments(text, preferQuery) : []
+  let hitIdx = segs.findIndex((s) => s.hit)
+  if (hitIdx < 0) {
+    segs = splitHighlightSegments(text, query)
+    hitIdx = segs.findIndex((s) => s.hit)
+  }
+  if (hitIdx < 0) return text
+  let beforeLen = 0
+  for (let i = 0; i < hitIdx; i++) beforeLen += segs[i].text.length
+  const before = text.slice(0, beforeLen)
+  const chars = Array.from(before)
+  let totalUnits = 0
+  for (const ch of chars) totalUnits += visualWidthUnits(ch)
+  if (totalUnits <= maxLeadUnits) return text
+  let keepUnits = 0
+  let startIdx = chars.length
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const w = visualWidthUnits(chars[i])
+    if (keepUnits + w > maxLeadUnits) break
+    keepUnits += w
+    startIdx = i
+  }
+  const lead = chars.slice(startIdx).join('').replace(/^\s+/, '')
+  return '…' + lead + text.slice(beforeLen)
+}
+
+function uniqueLowerTokens(query: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const tok of query.trim().split(/\s+/)) {
+    const low = tok.toLowerCase()
+    if (!low || seen.has(low)) continue
+    seen.add(low)
+    out.push(low)
+  }
+  return out
+}
+
+function countMatchedTokens(text: string, tokens: readonly string[]): number {
+  if (!text || tokens.length === 0) return 0
+  const low = text.toLowerCase()
+  let n = 0
+  for (const tok of tokens) {
+    if (low.includes(tok)) n++
+  }
+  return n
+}
+
+export interface HistorySearchRowMatch {
+  titleText: string
+  secondLineText: string
+  secondLineIsFirst: boolean
+  dirPathSnippet: string
+  dirShowProj: boolean
+  repoText: string
+  worktreeText: string
+  matchedIdText: string
+}
+
+// Decides what to display on line 1, line 2, and the directory line of a History row:
+// - Outside search mode: keeps the default title, last-message preview, and repo/worktree label.
+// - In search mode:
+//   - Centers long titles around the matched token (leaving near-start matches unchanged).
+//   - Body/server snippets reuse centerHitSnippet.
+//   - Title hits keep the last message when title already matches every token.
+//   - Otherwise picks between (last, first) by: (1) count of matched tokens missing from title,
+//     (2) total matched token count, (3) prefer last on tie; centered around the hit and marked
+//     with secondLineIsFirst when showing the opening message.
+//   - Surfaces centered parent path and/or repo/worktree (keeping both when both match) or
+//     conversation ID in the dir row when those fields explain a match.
+export function resolveHistorySearchRow(opts: {
+  title: string
+  first?: string
+  last?: string
+  dir: string
+  repo?: string
+  worktree?: string
+  id: string
+  snippet?: string
+  query: string
+}): HistorySearchRowMatch {
+  const projParts = formatHistoryProjectParts({
+    dir: opts.dir,
+    repo: opts.repo,
+    worktree: opts.worktree,
+  })
+  const lastCand = opts.last && opts.last !== opts.title ? opts.last : ''
+  const firstCand = opts.first && opts.first !== opts.title ? opts.first : ''
+  const tokens = uniqueLowerTokens(opts.query)
+
+  if (tokens.length === 0) {
+    const fallback = lastCand || firstCand
+    return {
+      titleText: opts.title,
+      secondLineText: opts.snippet || fallback,
+      secondLineIsFirst: false,
+      dirPathSnippet: '',
+      dirShowProj: false,
+      repoText: projParts.repoName,
+      worktreeText: projParts.worktreeName,
+      matchedIdText: '',
+    }
+  }
+
+  const titleText = centerHitSnippet(opts.title, opts.query)
+
+  let secondLineText = ''
+  let secondLineIsFirst = false
+  let chosenSourceText = ''
+
+  const titleLowerForLine = (opts.title || '').toLowerCase()
+  const missingInTitle = tokens.filter((tok) => !titleLowerForLine.includes(tok))
+
+  if (opts.snippet) {
+    secondLineText = centerHitSnippet(opts.snippet, opts.query, missingInTitle.join(' ') || opts.query)
+    chosenSourceText = opts.snippet
+  } else {
+    if (missingInTitle.length === 0) {
+      if (lastCand) {
+        chosenSourceText = lastCand
+        secondLineText = lastCand
+        secondLineIsFirst = false
+      } else if (firstCand) {
+        chosenSourceText = firstCand
+        secondLineText = firstCand
+        secondLineIsFirst = true
+      }
+    } else {
+      const lastHits = countMatchedTokens(lastCand, tokens)
+      const firstHits = countMatchedTokens(firstCand, tokens)
+      const lastNewHits = countMatchedTokens(lastCand, missingInTitle)
+      const firstNewHits = countMatchedTokens(firstCand, missingInTitle)
+      let pickFirst = false
+      if (firstNewHits > lastNewHits) {
+        pickFirst = true
+      } else if (lastNewHits > firstNewHits) {
+        pickFirst = false
+      } else if (firstHits > lastHits) {
+        pickFirst = true
+      } else if (lastHits > firstHits) {
+        pickFirst = false
+      } else {
+        pickFirst = !lastCand && !!firstCand
+      }
+      const chosen = pickFirst ? firstCand : lastCand || firstCand
+      secondLineIsFirst = pickFirst ? !!firstCand : !lastCand && !!firstCand
+      chosenSourceText = chosen
+      const chosenHits = pickFirst ? firstHits : lastCand ? lastHits : firstHits
+      if (chosen && chosenHits > 0) {
+        const chosenLower = chosen.toLowerCase()
+        const preferTokens = missingInTitle.filter((tok) => chosenLower.includes(tok))
+        secondLineText = centerHitSnippet(chosen, opts.query, preferTokens.join(' ') || opts.query)
+      } else {
+        secondLineText = chosen
+      }
+    }
+  }
+
+  const repoHasHit = countMatchedTokens(projParts.repoName, tokens) > 0
+  const wtHasHit = countMatchedTokens(projParts.worktreeName, tokens) > 0
+  let repoText = centerHitSnippet(projParts.repoName, opts.query)
+  let worktreeText = projParts.worktreeName ? centerHitSnippet(projParts.worktreeName, opts.query) : ''
+
+  const projVisibleLower = `${projParts.repoName} ${projParts.worktreeName}`.toLowerCase()
+  const dirLower = (opts.dir || '').toLowerCase()
+  const repoLower = (opts.repo || '').toLowerCase()
+  const dirOnlyTokens = tokens.filter(
+    (tok) => !projVisibleLower.includes(tok) && (dirLower.includes(tok) || repoLower.includes(tok)),
+  )
+  let dirPathSnippet = ''
+  let dirShowProj = false
+  if (dirOnlyTokens.length > 0) {
+    const sourcePath = dirOnlyTokens.some((tok) => dirLower.includes(tok)) ? opts.dir : opts.repo || opts.dir
+    dirShowProj = repoHasHit || wtHasHit
+    if (dirShowProj) {
+      const cleanSrc = sourcePath.replace(/\/+$/, '')
+      const slashIdx = cleanSrc.lastIndexOf('/')
+      const parentPath = slashIdx > 0 ? cleanSrc.slice(0, slashIdx) : ''
+      const parentWithSlash = parentPath ? `${parentPath}/` : ''
+      let dirBase = sourcePath
+      if (parentPath && dirOnlyTokens.every((tok) => parentPath.toLowerCase().includes(tok))) {
+        dirBase = parentPath
+      } else if (parentWithSlash && dirOnlyTokens.every((tok) => parentWithSlash.toLowerCase().includes(tok))) {
+        dirBase = parentWithSlash
+      }
+      dirPathSnippet = centerHitSnippet(dirBase, opts.query, dirOnlyTokens.join(' '), 6)
+      if (repoHasHit && !wtHasHit) {
+        repoText = centerHitSnippet(projParts.repoName, opts.query, undefined, 6)
+        worktreeText = ''
+      } else if (!repoHasHit && wtHasHit) {
+        repoText = ''
+        worktreeText = centerHitSnippet(projParts.worktreeName, opts.query, undefined, 6)
+      } else {
+        repoText = centerHitSnippet(projParts.repoName, opts.query, undefined, 6)
+        worktreeText = projParts.worktreeName ? centerHitSnippet(projParts.worktreeName, opts.query, undefined, 6) : ''
+      }
+    } else {
+      dirPathSnippet = centerHitSnippet(sourcePath, opts.query, dirOnlyTokens.join(' '))
+    }
+  }
+
+  const titleLower = (opts.title || '').toLowerCase()
+  const lineLower = chosenSourceText.toLowerCase()
+  const wtLower = (opts.worktree || '').toLowerCase()
+  const idLower = (opts.id || '').toLowerCase()
+  const idOnlyTokens = tokens.filter(
+    (tok) =>
+      idLower.includes(tok) &&
+      !titleLower.includes(tok) &&
+      !lineLower.includes(tok) &&
+      !dirLower.includes(tok) &&
+      !repoLower.includes(tok) &&
+      !wtLower.includes(tok),
+  )
+  const matchedIdText = idOnlyTokens.length > 0 ? centerHitSnippet(opts.id, opts.query, idOnlyTokens.join(' ')) : ''
+
+  return {
+    titleText,
+    secondLineText,
+    secondLineIsFirst,
+    dirPathSnippet,
+    dirShowProj,
+    repoText,
+    worktreeText,
+    matchedIdText,
+  }
+}
+
 // Preserves selection by stable key (`kind:id`) across list refreshes; falls back
 // to the first item only when autoPickFirst is true (desktop dual-pane).
 export function resolveHistorySelection<T extends { kind: string; id: string }>(
@@ -1654,5 +2129,44 @@ export function decideHistoryEnterAction(opts: {
   if (!opts.hasSelected) return 'none'
   if (opts.narrowListMode) return 'open_preview'
   return 'submit'
+}
+
+// Elements that handle Enter natively (links, buttons, disclosure summaries,
+// form controls, editable regions, and ARIA interactive widgets). Form-level
+// Enter shortcuts must not hijack focus on these elements.
+export const INTERACTIVE_ENTER_SELECTOR = [
+  'a[href]',
+  'area[href]',
+  'button',
+  'summary',
+  'input',
+  'textarea',
+  'select',
+  '[contenteditable]:not([contenteditable="false"])',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="menuitemcheckbox"]',
+  '[role="menuitemradio"]',
+  '[role="checkbox"]',
+  '[role="switch"]',
+  '[role="radio"]',
+  '[role="combobox"]',
+  '[role="option"]',
+].join(', ')
+
+export function isInteractiveEnterTarget(
+  target: { parentElement?: Element | null; closest?: (sel: string) => Element | null } | null | undefined,
+): boolean {
+  if (!target) return false
+  const el =
+    typeof target.closest === 'function'
+      ? target
+      : target.parentElement && typeof target.parentElement.closest === 'function'
+        ? target.parentElement
+        : null
+  if (!el || typeof el.closest !== 'function') return false
+  return Boolean(el.closest(INTERACTIVE_ENTER_SELECTOR))
 }
 

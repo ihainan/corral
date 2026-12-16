@@ -36,6 +36,7 @@ type agentOldSession struct {
 	Title     string `json:"title,omitempty"`
 	First     string `json:"first,omitempty"`
 	Last      string `json:"last,omitempty"`
+	Snippet   string `json:"snippet,omitempty"`
 	Auto      bool   `json:"auto,omitempty"`
 	LongFirst bool   `json:"long_first,omitempty"`
 }
@@ -930,6 +931,27 @@ def match_query(kind, d, repo, wt, title, first, last, sid):
     hay = ' '.join((kind, d or '', repo or '', wt or '', title or '', first or '', last or '', sid or '')).lower()
     return all(tok in hay for tok in tokens)
 
+def hidden_hit_snippet(kind, d, repo, wt, title, first_vis, last_vis, sid, full_texts):
+    if not tokens:
+        return ''
+    vis_hay = ' '.join((kind, d or '', repo or '', wt or '', title or '', first_vis or '', last_vis or '', sid or '')).lower()
+    missing = [tok for tok in tokens if tok not in vis_hay]
+    if not missing:
+        return ''
+    best_txt = ''
+    best_cnt = 0
+    for ft in full_texts:
+        if not ft or not isinstance(ft, str):
+            continue
+        fl = ft.lower()
+        cnt = sum(1 for tok in missing if tok in fl)
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_txt = ft
+    if not best_txt:
+        return ''
+    return make_snippet(best_txt, missing, 200)
+
 warnings = []
 def add_warning(kind_name, code):
     for item in warnings:
@@ -1060,6 +1082,10 @@ if want_kind('claude'):
             continue
         repo, wt = resolve_repo(cwd)
         note_project(repo, mtime_ms)
+        # Matched on the clipped fields only: the gateway keeps no more than those,
+        # so matching the full text here would find a session once and lose it on
+        # the next search. Later words are for the text search.
+        cl_matched = match_query('claude', cwd, repo, wt, title, first, last, sid)
         if use_cache:
             rec = {'p': fpath, 'sz': sz, 'mt': mtime_ns, 'id': sid, 'd': cwd, 'ms': mtime_ms}
             if repo and repo != cwd:
@@ -1078,11 +1104,11 @@ if want_kind('claude'):
                 rec['lf'] = True
             claude_new.append(rec)
             out_bytes += len(json.dumps(rec, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 2
-            if is_auto == want_auto and dir_proj_ok(cwd, repo) and time_ok(mtime_ms) and match_query('claude', cwd, repo, wt, title, first, last, sid):
+            if is_auto == want_auto and dir_proj_ok(cwd, repo) and time_ok(mtime_ms) and cl_matched:
                 if after_cur(mtime_ms, 'claude', sid):
                     matched_after_cur += 1
         else:
-            if is_auto and dir_proj_ok(cwd, repo) and time_ok(mtime_ms) and match_query('claude', cwd, repo, wt, title, first, last, sid):
+            if is_auto and dir_proj_ok(cwd, repo) and time_ok(mtime_ms) and cl_matched:
                 claude_auto_count += 1
             if not after_cur(mtime_ms, 'claude', sid):
                 continue
@@ -1092,7 +1118,7 @@ if want_kind('claude'):
                 continue
             if not dir_proj_ok(cwd, repo) or not time_ok(mtime_ms):
                 continue
-            if not match_query('claude', cwd, repo, wt, title, first, last, sid):
+            if not cl_matched:
                 continue
             matched_after_cur += 1
             claude_sessions.append({
@@ -1214,7 +1240,36 @@ if want_kind('codex'):
                 title = name or title_col or first
                 last = prev_col if (prev_col and prev_col != first) else ''
                 sql_hits = tuple(bool(r[12 + idx]) for idx in range(tok_sql_count))
-                cx_best[sid_s] = (cmp_sec, prio, (ms, sid_s, d, repo, wt, title, first, last, is_auto, sql_hits))
+                cx_snip = ''
+                if tokens and any(sql_hits):
+                    vis_hay = ' '.join(('codex', d or '', repo or '', wt or '', title or '', first or '', last or '', sid_s)).lower()
+                    all_ok = True
+                    missing_toks = []
+                    for idx_t, tok in enumerate(tokens):
+                        if tok in vis_hay:
+                            continue
+                        if idx_t < len(sql_hits) and sql_hits[idx_t]:
+                            missing_toks.append(tok)
+                        else:
+                            all_ok = False
+                            break
+                    if all_ok and missing_toks:
+                        full_cands = []
+                        sel_full = []
+                        sel_full_params = []
+                        if 'preview' in cols:
+                            sel_full.append("CASE WHEN length(CAST(preview AS BLOB)) <= 1048576 THEN preview ELSE substr(preview, max(1, instr(lower(preview), ?) - 120), 600) END")
+                            sel_full_params.append(missing_toks[0])
+                        if 'first_user_message' in cols:
+                            sel_full.append("CASE WHEN length(CAST(first_user_message AS BLOB)) <= 1048576 THEN first_user_message ELSE substr(first_user_message, max(1, instr(lower(first_user_message), ?) - 120), 600) END")
+                            sel_full_params.append(missing_toks[0])
+                        if sel_full:
+                            sel_full_params.append(sid)
+                            frow = con.execute('SELECT ' + ', '.join(sel_full) + ' FROM threads WHERE id = ? LIMIT 1', sel_full_params).fetchone()
+                            if frow:
+                                full_cands = [v for v in frow if isinstance(v, str) and v]
+                        cx_snip = hidden_hit_snippet('codex', d, repo, wt, title, first, last, sid_s, full_cands)
+                cx_best[sid_s] = (cmp_sec, prio, (ms, sid_s, d, repo, wt, title, first, last, is_auto, sql_hits, cx_snip))
         except sqlite3.Error:
             add_warning('codex', 'db_error')
         finally:
@@ -1242,7 +1297,7 @@ if want_kind('codex'):
             return False
         return True
     cx_added = 0
-    for ms, sid, d, repo, wt, title, first, last, is_auto, sql_hits in cx_items:
+    for ms, sid, d, repo, wt, title, first, last, is_auto, sql_hits, cx_snip in cx_items:
         if is_auto and dir_proj_ok(d, repo) and time_ok(ms) and cx_match_query(d, repo, wt, title, first, last, sid, sql_hits):
             sqlite_auto_count += 1
         if not after_cur(ms, 'codex', sid):
@@ -1257,10 +1312,13 @@ if want_kind('codex'):
             sqlite_more = True
             continue
         cx_added += 1
-        sqlite_sessions.append({
+        row_cx = {
             'id': sid, 'kind': 'codex', 'dir': d, 'repo': repo, 'worktree': wt,
             'ms': ms, 'title': title, 'first': first, 'last': last, 'auto': is_auto,
-        })
+        }
+        if cx_snip:
+            row_cx['snippet'] = cx_snip
+        sqlite_sessions.append(row_cx)
 
 # 3. Antigravity CLI (~/.gemini/antigravity-cli/conversation_summaries.db)
 if want_kind('agy'):
@@ -1301,10 +1359,12 @@ if want_kind('agy'):
                 t = clean(title_raw, 120)
                 f = clean(preview_raw, 200)
                 title = t or f
-                agy_items.append((ms, str(sid), chosen_d, chosen_repo, chosen_wt, title, f))
+                t_raw = (title_raw if isinstance(title_raw, str) else '') if tokens else ''
+                p_raw = (preview_raw if isinstance(preview_raw, str) else '') if tokens else ''
+                agy_items.append((ms, str(sid), chosen_d, chosen_repo, chosen_wt, title, f, t_raw, p_raw))
             agy_items.sort(key=lambda x: (-x[0], x[1]))
             agy_added = 0
-            for ms, sid, d, repo, wt, title, f in agy_items:
+            for ms, sid, d, repo, wt, title, f, t_raw, p_raw in agy_items:
                 if not after_cur(ms, 'agy', sid):
                     continue
                 note_oldest(ms)
@@ -1312,16 +1372,20 @@ if want_kind('agy'):
                     continue
                 if not dir_proj_ok(d, repo) or not time_ok(ms):
                     continue
-                if not match_query('agy', d, repo, wt, title, f, '', sid):
+                if not match_query('agy', d, repo, wt, t_raw or title, p_raw or f, '', sid):
                     continue
                 if agy_added >= limit + 1:
                     sqlite_more = True
                     break
                 agy_added += 1
-                sqlite_sessions.append({
+                agy_snip = hidden_hit_snippet('agy', d, repo, wt, title, f, '', sid, (p_raw, t_raw)) if tokens else ''
+                row_agy = {
                     'id': sid, 'kind': 'agy', 'dir': d, 'repo': repo, 'worktree': wt,
                     'ms': ms, 'title': title, 'first': f, 'last': '', 'auto': False,
-                })
+                }
+                if agy_snip:
+                    row_agy['snippet'] = agy_snip
+                sqlite_sessions.append(row_agy)
         except sqlite3.Error:
             add_warning('agy', 'db_error')
         finally:
@@ -1363,10 +1427,13 @@ if want_kind('devin'):
                 title = t or f
                 if not (title or f):
                     continue
-                dv_items.append((ms, str(sid), d, repo, wt, title, f, l))
+                t_raw = (title_raw if isinstance(title_raw, str) else '') if tokens else ''
+                f_raw = (first_raw if isinstance(first_raw, str) else '') if tokens else ''
+                l_raw = (last_raw if isinstance(last_raw, str) else '') if tokens else ''
+                dv_items.append((ms, str(sid), d, repo, wt, title, f, l, t_raw, f_raw, l_raw))
             dv_items.sort(key=lambda x: (-x[0], x[1]))
             dv_added = 0
-            for ms, sid, d, repo, wt, title, f, l in dv_items:
+            for ms, sid, d, repo, wt, title, f, l, t_raw, f_raw, l_raw in dv_items:
                 if not after_cur(ms, 'devin', sid):
                     continue
                 note_oldest(ms)
@@ -1374,16 +1441,20 @@ if want_kind('devin'):
                     continue
                 if not dir_proj_ok(d, repo) or not time_ok(ms):
                     continue
-                if not match_query('devin', d, repo, wt, title, f, l, sid):
+                if not match_query('devin', d, repo, wt, t_raw or title, f_raw or f, l_raw or l, sid):
                     continue
                 if dv_added >= limit + 1:
                     sqlite_more = True
                     break
                 dv_added += 1
-                sqlite_sessions.append({
+                dv_snip = hidden_hit_snippet('devin', d, repo, wt, title, f, l, sid, (l_raw, f_raw, t_raw)) if tokens else ''
+                row_dv = {
                     'id': sid, 'kind': 'devin', 'dir': d, 'repo': repo, 'worktree': wt,
                     'ms': ms, 'title': title, 'first': f, 'last': l, 'auto': False,
-                })
+                }
+                if dv_snip:
+                    row_dv['snippet'] = dv_snip
+                sqlite_sessions.append(row_dv)
         except sqlite3.Error:
             add_warning('devin', 'db_error')
         finally:
@@ -1432,8 +1503,8 @@ if want_kind('opencode'):
                 oc_items.sort(key=lambda x: (-x[0], x[1]))
                 has_sm = 'session_message' in tbls
                 has_msg = 'message' in tbls and 'part' in tbls
-                def oc_first_last(sid, is_v2):
-                    first_t, last_t = '', ''
+                def oc_first_last(sid, is_v2, want_raw=False):
+                    first_t, last_t, first_raw, last_raw = '', '', '', ''
                     try:
                         if is_v2 and has_sm:
                             r1 = con.execute("SELECT CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq ASC, time_created ASC LIMIT 1", (sid,)).fetchone()
@@ -1442,11 +1513,16 @@ if want_kind('opencode'):
                                 if row_r and isinstance(row_r[0], str):
                                     obj = json.loads(row_r[0])
                                     if isinstance(obj, dict) and isinstance(obj.get('text'), str):
-                                        tx = clean(obj['text'], 200)
+                                        raw_tx = obj['text']
+                                        tx = clean(raw_tx, 200)
                                         if idx_r == 0:
                                             first_t = tx
+                                            if want_raw:
+                                                first_raw = raw_tx
                                         else:
                                             last_t = tx
+                                            if want_raw:
+                                                last_raw = raw_tx
                         elif (not is_v2) and has_msg:
                             def v1_user_text(order_dir):
                                 for mid, mdata in con.execute('SELECT id, CASE WHEN length(CAST(data AS BLOB)) <= 1048576 THEN data ELSE NULL END FROM message WHERE session_id = ? ORDER BY time_created ' + order_dir + ' LIMIT 12', (sid,)):
@@ -1461,15 +1537,16 @@ if want_kind('opencode'):
                                             except Exception:
                                                 continue
                                             if isinstance(po, dict) and po.get('type') == 'text' and isinstance(po.get('text'), str):
-                                                tx = clean(po['text'], 200)
+                                                raw_tx = po['text']
+                                                tx = clean(raw_tx, 200)
                                                 if tx:
-                                                    return tx
-                                return ''
-                            first_t = v1_user_text('ASC')
-                            last_t = v1_user_text('DESC')
+                                                    return tx, (raw_tx if want_raw else '')
+                                return '', ''
+                            first_t, first_raw = v1_user_text('ASC')
+                            last_t, last_raw = v1_user_text('DESC')
                     except Exception:
                         pass
-                    return first_t, last_t
+                    return first_t, last_t, first_raw, last_raw
                 oc_added = 0
                 for ms, sid, d, repo, wt, t, is_v2 in oc_items:
                     if not after_cur(ms, 'opencode', sid):
@@ -1480,21 +1557,25 @@ if want_kind('opencode'):
                     if not dir_proj_ok(d, repo) or not time_ok(ms):
                         continue
                     # Quick pre-check when query is present: enrich first/last if title/dir/id didn't already match
-                    f, l = '', ''
+                    f, l, f_raw, l_raw = '', '', '', ''
                     if tokens and not match_query('opencode', d, repo, wt, t, '', '', sid):
-                        f, l = oc_first_last(sid, is_v2)
-                        if not match_query('opencode', d, repo, wt, t or f, f, l, sid):
+                        f, l, f_raw, l_raw = oc_first_last(sid, is_v2, True)
+                        if not match_query('opencode', d, repo, wt, t or f_raw or f, f_raw or f, l_raw or l, sid):
                             continue
                     if oc_added >= limit + 1:
                         sqlite_more = True
                         break
                     if not f and not l:
-                        f, l = oc_first_last(sid, is_v2)
+                        f, l, f_raw, l_raw = oc_first_last(sid, is_v2, bool(tokens))
                     oc_added += 1
-                    sqlite_sessions.append({
+                    oc_snip = hidden_hit_snippet('opencode', d, repo, wt, t or f, f, l, sid, (l_raw, f_raw)) if tokens else ''
+                    row_oc = {
                         'id': sid, 'kind': 'opencode', 'dir': d, 'repo': repo, 'worktree': wt,
                         'ms': ms, 'title': t or f, 'first': f, 'last': l, 'auto': False,
-                    })
+                    }
+                    if oc_snip:
+                        row_oc['snippet'] = oc_snip
+                    sqlite_sessions.append(row_oc)
         except sqlite3.Error:
             add_warning('opencode', 'db_error')
         finally:
@@ -1624,9 +1705,9 @@ sys.stdout.buffer.flush()
 `
 
 type rawAgentOldSession struct {
-	ID, Kind, Dir, Repo, Worktree, Title, First, Last string
-	MS                                                int64
-	Auto                                              bool
+	ID, Kind, Dir, Repo, Worktree, Title, First, Last, Snippet string
+	MS                                                         int64
+	Auto                                                       bool
 }
 
 func filterAgentWarnings(raw []agentSessionWarning) []agentSessionWarning {
@@ -1680,6 +1761,7 @@ func filterAgentOldSessions(rows []rawAgentOldSession) []agentOldSession {
 			Title:    clipText(strings.TrimSpace(r.Title), 120),
 			First:    clipText(strings.TrimSpace(r.First), 200),
 			Last:     clipText(strings.TrimSpace(r.Last), 200),
+			Snippet:  clipText(strings.TrimSpace(r.Snippet), 200),
 			Auto:     r.Auto,
 		})
 	}
