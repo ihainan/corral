@@ -247,6 +247,7 @@ Errors follow Corral's standard JSON error envelope:
 | `403` | `pane_not_in_session` | Requested `tmux` pane does not belong to this session |
 | `404` | `not_found` | Session does not exist or belongs to another user |
 | `409` | `agent_changed` | Agent process or conversation in the pane changed since `target` / `conversation` was read |
+| `409` | `check_failed` | Could not verify the agent in the pane after brief retries, so nothing was sent |
 | `409` | `unsupported` / `no_agent` / `agent_busy` / `waiting` | Session is not `herdr`/`tmux`, no active agent is in the pane, or the agent cannot accept a message right now |
 | `413` | `too_large` | Request body exceeds the 1 MiB `/api/v1` limit |
 | `429` | `rate_limited` | Token exceeded 120 requests/minute (see `Retry-After` header) |

@@ -13,7 +13,7 @@ const stubModules = new Map([
   ['./markdown', 'export const Markdown = () => null;'],
   ['./showTerminal', 'export const ShowTerminal = {};'],
   ['./askText', 'export const choiceText = (s) => ({ text: s }); export const lasting = () => undefined;'],
-  ['./ownWords', 'export class Filled extends Error {}; export class MaybeSent extends Error {}; export class NotAsShown extends Error {}; export const ownOK = () => true; export const ownWords = async () => null; export const planChange = () => ({}); export const questionOwn = () => ({});'],
+  ['./ownWords', 'export class Filled extends Error {}; export class MaybeSent extends Error {}; export class NotAsShown extends Error {}; export const ownOK = () => true; export const afterMoves = (e) => e; export const ownWords = async () => null; export const planChange = () => ({}); export const questionOwn = () => ({});'],
 ])
 
 registerHooks({

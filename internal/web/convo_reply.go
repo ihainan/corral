@@ -282,11 +282,13 @@ var hexDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // gateRefused: what the gate of convoGatedCommand stopped (exit 9), or a
 // text typed and its Enter held back (5): it waits for an answer; or Claude
-// Code's input box not the conversation's (13–16, convo_view.go): nothing
-// opened there either, and an Escape would go to whatever has the keys.
+// Code's input box not the conversation's (13–16, convo_view.go), or an
+// indeterminate agent check before/after typing (24, 27): nothing opened there
+// (or the agent cannot be verified), and a blind Escape would go to whatever
+// currently has focus.
 func gateRefused(err error) bool {
 	var e *sshx.ExitError
-	return errors.As(err, &e) && (e.Status == 9 || e.Status == 5 || e.Status == exitOwnerUnread || (e.Status >= exitOwnerSubagent && e.Status <= exitOwnerLast))
+	return errors.As(err, &e) && (e.Status == 9 || e.Status == 5 || e.Status == exitOwnerUnread || e.Status == exitCheckFailed || e.Status == exitCheckFailedTyped || (e.Status >= exitOwnerSubagent && e.Status <= exitOwnerLast))
 }
 
 // replyTextCheck validates a reply (a digest plus either 1–4 replyKeys or a

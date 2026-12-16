@@ -176,7 +176,7 @@ export function BroadcastDialog({
               idx === i
                 ? outcome.ok
                   ? { ...r, status: outcome.status, reason: undefined }
-                  : { ...r, status: outcome.status, reason: outcome.error }
+                  : { ...r, status: outcome.uncertain ? 'uncertain' : outcome.status, reason: outcome.error }
                 : r,
             )
           : prev,
@@ -231,18 +231,33 @@ export function BroadcastDialog({
               <span>
                 {sending
                   ? t('broadcast.sendingProgress', { done: summary.done, total: summary.total })
-                  : summary.skipped > 0
-                    ? t('broadcast.summaryWithSkipped', {
+                  : summary.skipped > 0 && summary.uncertain > 0
+                    ? t('broadcast.summaryWithSkippedAndUncertain', {
                         sent: summary.sent,
                         queued: summary.queued,
                         skipped: summary.skipped,
+                        uncertain: summary.uncertain,
                         rejected: summary.rejected,
                       })
-                    : t('broadcast.summary', {
-                        sent: summary.sent,
-                        queued: summary.queued,
-                        rejected: summary.rejected,
-                      })}
+                    : summary.uncertain > 0
+                      ? t('broadcast.summaryWithUncertain', {
+                          sent: summary.sent,
+                          queued: summary.queued,
+                          uncertain: summary.uncertain,
+                          rejected: summary.rejected,
+                        })
+                      : summary.skipped > 0
+                        ? t('broadcast.summaryWithSkipped', {
+                            sent: summary.sent,
+                            queued: summary.queued,
+                            skipped: summary.skipped,
+                            rejected: summary.rejected,
+                          })
+                        : t('broadcast.summary', {
+                            sent: summary.sent,
+                            queued: summary.queued,
+                            rejected: summary.rejected,
+                          })}
               </span>
             </div>
             <div className="broadcast-results" role="list">
@@ -261,7 +276,7 @@ export function BroadcastDialog({
                     <span className={'broadcast-pill is-' + r.status}>
                       {r.status === 'sent' && <Check size={12} aria-hidden="true" />}
                       {r.status === 'queued' && <Clock size={12} aria-hidden="true" />}
-                      {(r.status === 'rejected' || r.status === 'skipped') && <TriangleAlert size={12} aria-hidden="true" />}
+                      {(r.status === 'rejected' || r.status === 'skipped' || r.status === 'uncertain') && <TriangleAlert size={12} aria-hidden="true" />}
                       {r.status === 'sending' && <Loader size={12} className="spin" aria-hidden="true" />}
                       <span>
                         {t(
@@ -271,16 +286,18 @@ export function BroadcastDialog({
                               ? 'broadcast.status.queued'
                               : r.status === 'skipped'
                                 ? 'broadcast.status.skipped'
-                                : r.status === 'rejected'
-                                  ? 'broadcast.status.rejected'
-                                  : r.status === 'sending'
-                                    ? 'broadcast.status.sending'
-                                    : 'broadcast.status.pending',
+                                : r.status === 'uncertain'
+                                  ? 'broadcast.status.uncertain'
+                                  : r.status === 'rejected'
+                                    ? 'broadcast.status.rejected'
+                                    : r.status === 'sending'
+                                      ? 'broadcast.status.sending'
+                                      : 'broadcast.status.pending',
                         )}
                       </span>
                     </span>
                   </div>
-                  {(r.status === 'rejected' || r.status === 'skipped') && r.reason && (
+                  {(r.status === 'rejected' || r.status === 'skipped' || r.status === 'uncertain') && r.reason && (
                     <p className="broadcast-result-reason">{r.reason}</p>
                   )}
                 </div>

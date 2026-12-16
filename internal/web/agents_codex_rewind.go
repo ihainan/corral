@@ -265,7 +265,7 @@ func (p herdrRewindPane) send(ctx context.Context, how, arg string) error {
 	switch {
 	case err == nil && strings.TrimSpace(string(out)) == "ok":
 		return nil
-	case errors.As(err, &exitErr) && exitErr.Status == 3, errors.Is(err, sshx.ErrBusy):
+	case errors.As(err, &exitErr) && (exitErr.Status == 3 || exitErr.Status == exitCheckFailed), errors.Is(err, sshx.ErrBusy):
 		return errNotSent // (refused before anything was sent: the check, or the connection busy — not herdr's own failing, which may have sent it: review fork8-1)
 	case err != nil:
 		return err
@@ -675,7 +675,7 @@ func codexRestStatus(s string) string {
 // refused it (3), or the connection was busy.
 func notSent(err error) error {
 	var exitErr *sshx.ExitError
-	if errors.As(err, &exitErr) && exitErr.Status == 3 || errors.Is(err, sshx.ErrBusy) {
+	if errors.As(err, &exitErr) && (exitErr.Status == 3 || exitErr.Status == exitCheckFailed) || errors.Is(err, sshx.ErrBusy) {
 		return errNotSent
 	}
 	return err
