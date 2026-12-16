@@ -32,6 +32,7 @@ type wsPushMsg struct {
 	Pane    string  `json:"pane,omitempty"`
 	Host    int64   `json:"host,omitempty"`
 	Hosts   []int64 `json:"hosts,omitempty"`
+	State   string  `json:"state,omitempty"`
 }
 
 func dialEventsWS(t *testing.T, h *harness, c *client, origin string) (*websocket.Conn, *http.Response, error) {
@@ -276,7 +277,8 @@ func TestEventsHintMappingCoalescingIsolationAndPerf(t *testing.T) {
 	rdBob.expectNone(t, 150*time.Millisecond)
 
 	// 2. Shared-account isolation: event affects BOTH aliceHostID and bobHostID with aliceLog.
-	// Alice gets convo(aliceSessID, w1:p1); Bob gets ONLY agents(bobHostID) — NEVER Alice's session/pane!
+	// Alice gets convo(aliceSessID, w1:p1); Bob must NEVER receive Alice's session/pane
+	// (nor a spurious agents hint from an unmatched log write).
 	time.Sleep(150 * time.Millisecond) // let previous coalesce window expire
 	h.srv.events.HandleAgentChanged([]int64{aliceHostID, bobHostID}, proto.AgentChangedEventData{
 		ChangedLogs: []string{aliceLog},
@@ -285,37 +287,27 @@ func TestEventsHintMappingCoalescingIsolationAndPerf(t *testing.T) {
 	if aMsg.T != "convo" || aMsg.Session != aliceSessID || aMsg.Pane != "w1:p1" {
 		t.Fatalf("alice shared-account msg = %+v", aMsg)
 	}
-	bMsg := rdBob.next(t, 2*time.Second)
-	if bMsg.T != "agents" || bMsg.Host != bobHostID || bMsg.Session != "" {
-		t.Fatalf("bob must only receive agents for bobHostID, got %+v", bMsg)
-	}
+	rdBob.expectNone(t, 150*time.Millisecond)
 
-	// 3. Unmatched log path on Alice's host -> {"t":"agents","host":aliceHostID}.
+	// 3. Unmatched log path on Alice's host -> does NOT spam {"t":"agents"} while Alice's
+	//    own binding is actively streaming.
 	time.Sleep(150 * time.Millisecond)
 	h.srv.events.HandleAgentChanged([]int64{aliceHostID}, proto.AgentChangedEventData{
 		ChangedLogs: []string{"/tmp/unknown-agent.jsonl"},
 	})
-	aAgents := rdAlice.next(t, 2*time.Second)
-	if aAgents.T != "agents" || aAgents.Host != aliceHostID {
-		t.Fatalf("unmatched log expected agents(%d), got %+v", aliceHostID, aAgents)
-	}
+	rdAlice.expectNone(t, 150*time.Millisecond)
 
-	// 4. Removed PID matching bound pane -> emits BOTH convo (for pane) and agents (for host).
+	// 4. Removed PID matching bound pane -> emits convo (for pane) without a redundant
+	//    raw {"t":"agents"} hint (summary watchers own semantic agents pushes).
 	time.Sleep(150 * time.Millisecond)
 	h.srv.events.HandleAgentChanged([]int64{aliceHostID}, proto.AgentChangedEventData{
 		RemovedPIDs: []int{41001},
 	})
-	gotTypes := map[string]wsPushMsg{}
-	for i := 0; i < 2; i++ {
-		m := rdAlice.next(t, 2*time.Second)
-		gotTypes[m.T] = m
+	rmMsg := rdAlice.next(t, 2*time.Second)
+	if rmMsg.T != "convo" || rmMsg.Session != aliceSessID || rmMsg.Pane != "w1:p1" {
+		t.Fatalf("expected convo hint for exited bound PID, got %+v", rmMsg)
 	}
-	if gotTypes["convo"].Session != aliceSessID || gotTypes["convo"].Pane != "w1:p1" {
-		t.Fatalf("expected convo hint for exited bound PID, got %+v", gotTypes)
-	}
-	if gotTypes["agents"].Host != aliceHostID {
-		t.Fatalf("expected agents hint for exited bound PID, got %+v", gotTypes)
-	}
+	rdAlice.expectNone(t, 150*time.Millisecond)
 
 	// 5. Coalescing: 6 rapid hints for the same pane within 120ms window ->
 	// 1 immediate leading push, 0 extra pushes during window, 1 trailing push at window end,
@@ -353,8 +345,8 @@ func TestEventsHintMappingCoalescingIsolationAndPerf(t *testing.T) {
 	if snap.Ops["push.corrald_hint"].Count < 10 {
 		t.Fatalf("expected push.corrald_hint >= 10, got %+v", snap.Ops["push.corrald_hint"])
 	}
-	if snap.Ops["push.sent"].Count < 6 {
-		t.Fatalf("expected push.sent >= 6, got %+v", snap.Ops["push.sent"])
+	if snap.Ops["push.sent"].Count < 5 {
+		t.Fatalf("expected push.sent >= 5, got %+v", snap.Ops["push.sent"])
 	}
 	if snap.Ops["push.coalesced"].Count < 4 {
 		t.Fatalf("expected push.coalesced >= 4, got %+v", snap.Ops["push.coalesced"])
@@ -640,20 +632,16 @@ func TestEventsUnmatchedLogWakesNoLogAndQuietBindingsNotActive(t *testing.T) {
 		ChangedLogs: []string{"/tmp/brand-new-first-reply.jsonl"},
 	})
 
-	// Expect exactly 3 messages: convo(w1:p_nolog), convo(w1:p_quiet), and agents(hostID).
-	// w1:p_active MUST NOT receive a convo hint!
+	// Expect exactly 2 messages: convo(w1:p_nolog) and convo(w1:p_quiet).
+	// w1:p_active MUST NOT receive a convo hint, and raw unmatched log writes
+	// must NOT emit spurious agents hints.
 	gotConvo := map[string]bool{}
-	gotAgents := false
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		m := rd.next(t, 2*time.Second)
-		switch m.T {
-		case "convo":
-			gotConvo[m.Pane] = true
-		case "agents":
-			if m.Host == hostID {
-				gotAgents = true
-			}
+		if m.T != "convo" {
+			t.Fatalf("unexpected non-convo push %+v", m)
 		}
+		gotConvo[m.Pane] = true
 	}
 	rd.expectNone(t, 160*time.Millisecond)
 
@@ -665,9 +653,6 @@ func TestEventsUnmatchedLogWakesNoLogAndQuietBindingsNotActive(t *testing.T) {
 	}
 	if gotConvo["w1:p_active"] {
 		t.Fatalf("actively streaming binding should NOT receive convo hint from unrelated log: %+v", gotConvo)
-	}
-	if !gotAgents {
-		t.Fatal("expected agents hint alongside unmatched log")
 	}
 	if stNoLog.relocAfter.Load() == 0 {
 		t.Fatal("expected relocAfter set on no-log convoState so next GET immediately locates new log")
@@ -943,8 +928,8 @@ func TestEventsUnmatchedLogAndPIDNoWakeStorm(t *testing.T) {
 	if stQuiet.relocAfter.Load() != 0 {
 		t.Fatalf("expected relocAfter to remain 0 across repeated writes of already-seen unmatched log, got %d", stQuiet.relocAfter.Load())
 	}
-	if agentsCount < 2 {
-		t.Fatalf("expected agents hints to keep firing for unmatched log activity, got %d", agentsCount)
+	if agentsCount != 0 {
+		t.Fatalf("expected zero raw agents hints for unmatched log writes, got %d", agentsCount)
 	}
 
 	// 2. A brand-new log path appears on the host -> MUST still wake once!

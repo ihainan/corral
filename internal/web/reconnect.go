@@ -297,12 +297,37 @@ func (s *Server) retryReconnectNow(ownerID, hostID int64) bool {
 	return true
 }
 
-// broadcastSessionState pushes a session's current state to /api/events/ws.
+// broadcastSessionState pushes a session's current state to /api/events/ws
+// for the owner and any users currently granted watch access (without leaking
+// the owner's private host ID to watchers).
 func (s *Server) broadcastSessionState(sess *term.Session) {
 	if s == nil || s.events == nil || sess == nil {
 		return
 	}
-	s.events.BroadcastSessionState(sess.OwnerID, sess.HostID, sess.ID, sess.StateEvent())
+	ev := sess.StateEvent()
+	s.events.BroadcastSessionState(sess.OwnerID, sess.HostID, sess.ID, ev)
+	for uid := range sess.Watchers() {
+		if uid > 0 && uid != sess.OwnerID {
+			s.events.BroadcastSessionState(uid, 0, sess.ID, ev)
+		}
+	}
+}
+
+// broadcastSessionShare notifies the owner and the affected watcher when a
+// session's read-only share grant is added or revoked.
+func (s *Server) broadcastSessionShare(sess *term.Session, watcherUID int64, granted bool) {
+	if s == nil || s.events == nil || sess == nil {
+		return
+	}
+	ev := sess.StateEvent()
+	s.events.BroadcastSessionState(sess.OwnerID, sess.HostID, sess.ID, ev)
+	if watcherUID > 0 && watcherUID != sess.OwnerID {
+		if granted {
+			s.events.BroadcastSessionState(watcherUID, 0, sess.ID, ev)
+		} else {
+			s.events.BroadcastSessionState(watcherUID, 0, sess.ID, term.Event{State: term.StateClosed})
+		}
+	}
 }
 
 // canAutoReconnect checks restore.go-equivalent preconditions for a dropped

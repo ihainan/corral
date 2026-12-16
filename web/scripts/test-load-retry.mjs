@@ -1502,12 +1502,13 @@ for (const err of [{ status: 500, code: 'internal' }]) {
 
   // Item 1: caller-polled controllers & one-shot player reload disable selfRetry
   assert.ok((hostsSrc.match(/selfRetry:\s*false/g) ?? []).length === 2, 'Hosts.tsx must set selfRetry: false on sessionsCtl and sharedCtl only')
-  assert.ok((agentsSrc.match(/selfRetry:\s*false/g) ?? []).length === 2, 'agents.ts must set selfRetry: false on useWaitingCount and useRunningSessions')
+  assert.ok((agentsSrc.match(/selfRetry:\s*false/g) ?? []).length === 1, 'agents.ts must set selfRetry: false on the shared sessions poller')
   assert.ok((recsSrc.match(/selfRetry:\s*false/g) ?? []).length === 1, 'Recordings.tsx must set selfRetry: false on RecordingPlayer only')
 
-  // Item 3: Hosts.tsx, TerminalTabs.tsx, and Terminal.tsx pass readAt(r) to noteSessions
+  // Item 3: Hosts.tsx, agents.ts (shared poller used by TerminalTabs), and Terminal.tsx pass readAt(r) to noteSessions
   assert.ok(hostsSrc.includes('readAt(') && hostsSrc.includes('noteSessions(x,'), 'Hosts.tsx must pass X-Corral-Now at to noteSessions')
-  assert.ok(tabsSrc.includes('noteSessions(l, readAtGw)') && tabsSrc.includes('noteSessions(null, 0,'), 'TerminalTabs.tsx must pass at and reqSeq to noteSessions')
+  assert.ok(agentsSrc.includes('noteSessions(l, readAtGw') && agentsSrc.includes('noteSessions(null, 0, reqSeq'), 'agents.ts shared poller must pass at and reqSeq to noteSessions')
+  assert.ok(tabsSrc.includes('useSessionsFeed(') && tabsSrc.includes('markRead(next, snap.readAtGw)'), 'TerminalTabs.tsx must consume shared useSessionsFeed and propagate readAtGw')
   assert.ok((termSrc.match(/noteSessions\([^,]+,\s*[a-zA-Z_$][\w$]*\)/g) ?? []).length >= 2, 'Terminal.tsx loadInfo & loadSessions must pass X-Corral-Now at to noteSessions')
 
   // Item 5: Terminal.tsx mobile session switcher guards against stale responses and unmount (static + behavioral on real source)

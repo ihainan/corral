@@ -504,16 +504,18 @@ function makeFakeSocket() {
   refresher.stop()
 }
 
-// 7. Regression A.6: List polling slows to 60s ONLY when ALL visible hosts
-//    (and session hosts) are covered; any single uncovered host keeps original interval.
+// 7. List polling slows to 60s when connected, sessions loaded, and every host
+//    with active sessions is covered; idle uncovered hosts do not block slowing
+//    down (session open/close/share hints are pushed directly by the gateway).
 {
   const coveredSet = new Set([1])
   const isCov = (id) => coveredSet.has(id)
 
-  // Before /api/hosts loads: never slow down even if current session host is covered.
+  // Before /api/sessions loads: never slow down.
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
+      sessionsLoaded: false,
       visibleHostsLoaded: false,
       visibleHosts: [],
       sessionHosts: [1],
@@ -522,16 +524,17 @@ function makeFakeSocket() {
     false,
   )
 
-  // Mixed environment: host 1 (has session) is covered, host 2 (no session yet) is NOT covered -> MUST NOT slow!
+  // Mixed environment: host 1 (has session) is covered, host 2 (no session) is NOT covered -> slows to 60s!
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
+      sessionsLoaded: true,
       visibleHostsLoaded: true,
       visibleHosts: [1, 2],
       sessionHosts: [1],
       isHostCovered: isCov,
     }),
-    false,
+    true,
   )
 
   // Both visible hosts covered -> slows to 60s!
@@ -539,6 +542,7 @@ function makeFakeSocket() {
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
+      sessionsLoaded: true,
       visibleHostsLoaded: true,
       visibleHosts: [1, 2],
       sessionHosts: [1],
@@ -551,6 +555,7 @@ function makeFakeSocket() {
   assert.equal(
     allVisibleHostsCovered({
       connected: true,
+      sessionsLoaded: true,
       visibleHostsLoaded: true,
       visibleHosts: [1, 2],
       sessionHosts: [1, 3],
@@ -563,6 +568,7 @@ function makeFakeSocket() {
   assert.equal(
     allVisibleHostsCovered({
       connected: false,
+      sessionsLoaded: true,
       visibleHostsLoaded: true,
       visibleHosts: [1, 2],
       sessionHosts: [1],

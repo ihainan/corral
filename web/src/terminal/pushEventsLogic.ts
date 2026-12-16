@@ -249,23 +249,23 @@ export function agentsNextPollDelay(opts: {
   return opts.defaultEvery
 }
 
-// List polling slows to 60s ONLY when the push channel is connected, the
-// visible host list has been loaded, there is at least one visible/session
-// host, and EVERY single one of them is in cover.
+// List polling slows to 60s when the push channel is connected, the session
+// list has been loaded, and EVERY host with at least one active session is
+// covered by corrald push. Idle hosts (no active sessions) do not block
+// slowing down because session open/close/share changes are pushed directly
+// by the gateway over /api/events/ws regardless of corrald.
 export function allVisibleHostsCovered(opts: {
   connected: boolean
-  visibleHostsLoaded: boolean
-  visibleHosts: number[]
+  sessionsLoaded?: boolean
+  visibleHostsLoaded?: boolean
+  visibleHosts?: number[]
   sessionHosts: number[]
   isHostCovered: (hostId: number) => boolean
 }): boolean {
-  if (!opts.connected || !opts.visibleHostsLoaded) return false
-  const all = new Set<number>()
-  for (const id of opts.visibleHosts) if (Number.isFinite(id) && id > 0) all.add(id)
-  for (const id of opts.sessionHosts) if (Number.isFinite(id) && id > 0) all.add(id)
-  if (all.size === 0) return false
-  for (const id of all) {
-    if (!opts.isHostCovered(id)) return false
+  if (!opts.connected) return false
+  if (opts.sessionsLoaded === false) return false
+  for (const id of opts.sessionHosts) {
+    if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return false
   }
   return true
 }

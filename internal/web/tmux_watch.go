@@ -3050,6 +3050,23 @@ func (m *tmuxWatchManager) nudge(sessID string) {
 	}
 }
 
+func (m *tmuxWatchManager) nudgeHost(ownerID, hostID int64) {
+	if m == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	var targets []*tmuxHostWatcher
+	for k, w := range m.hosts {
+		if k.ownerID == ownerID && k.hostID == hostID && w != nil {
+			targets = append(targets, w)
+		}
+	}
+	m.mu.Unlock()
+	for _, w := range targets {
+		w.nudge()
+	}
+}
+
 // nudgeForInput triggers a per-session throttled tmux scan nudge after the
 // browser sends foreground-changing input (Enter, Ctrl+C/D/Z). Leading nudges
 // fire immediately; additional inputs within the throttle window coalesce into
@@ -5637,6 +5654,13 @@ func (s *Server) nudgeTmuxWatch(sess *term.Session) {
 		return
 	}
 	s.tmuxWatch.nudge(sess.ID)
+}
+
+func (s *Server) nudgeTmuxWatchForHost(ownerID, hostID int64) {
+	if s == nil || ownerID <= 0 || hostID <= 0 {
+		return
+	}
+	s.tmuxWatch.nudgeHost(ownerID, hostID)
 }
 
 func (s *Server) nudgeTmuxWatchForInput(sess *term.Session) {

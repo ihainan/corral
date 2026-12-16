@@ -46,7 +46,7 @@ import { useFlip } from '../flip'
 import { useSession } from '../app'
 import { useCode } from '../terminal/CodeDialog'
 import { noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
-import { onPushAgents, watchPushHosts } from '../terminal/pushEvents'
+import { onPushAgents, onPushSessionState, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer } from '../terminal/pushEventsLogic'
 import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
@@ -242,11 +242,13 @@ export function HostsPage() {
       },
     })
     const offAgents = onPushAgents(() => coalescer.trigger())
+    const offSessionState = onPushSessionState(() => coalescer.trigger())
     return () => {
       document.removeEventListener('visibilitychange', onResume)
       window.removeEventListener('online', onResume)
       clearInterval(timer)
       offAgents()
+      offSessionState()
       coalescer.cancel()
       unbindHosts()
       unbindSessions()

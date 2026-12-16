@@ -150,18 +150,24 @@ async function main() {
     }
   }
 
-  // --- #4 & #5: TerminalTabs.tsx rejected noteSessions & abort catch ---
+  // --- #4 & #5: shared sessions poller & TerminalTabs rejected noteSessions / abort handling ---
   {
     const tabsSrc = readSrc('../src/pages/TerminalTabs.tsx')
+    const agentsSrc = readSrc('../src/terminal/agents.ts')
     assert.match(
       tabsSrc,
-      /!signal\?\.aborted[\s\S]*?noteSessions\(null/,
-      '#5: TerminalTabs load() catch must NOT call noteSessions(null, ...) on abort',
+      /useSessionsFeed\(true,\s*5000\)/,
+      '#4/#5: TerminalTabs must consume the shared sessions poller via useSessionsFeed',
+    )
+    assert.match(
+      agentsSrc,
+      /const sessionsCtl = createLoadRetryController<SessionInfo\[\]>\([\s\S]*?onError:[\s\S]*?noteSessions\(null, 0, reqSeq/,
+      '#5: shared sessions poller must only call noteSessions(null, ...) inside createLoadRetryController onError (which ignores AbortError)',
     )
     assert.match(
       tabsSrc,
-      /if \(!noteSessions\(l, readAtGw\)\) return null/,
-      '#4: TerminalTabs load() must distinguish rejected stale responses instead of blindly marking loaded',
+      /if \(feed\.raw === null\)[\s\S]*?if \(feed\.seq === lastFeedSeqRef\.current && sessionsLoadedRef\.current\) return/,
+      '#4: TerminalTabs must ignore null/stale feed updates instead of blindly marking loaded',
     )
   }
 
