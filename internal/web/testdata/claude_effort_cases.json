@@ -1,0 +1,218 @@
+[
+  {
+    "name": "env CLAUDE_CODE_EFFORT_LEVEL overrides modelSettings, project, user, and model default",
+    "model": "opus",
+    "env_effort": "low",
+    "model_efforts": { "claude-opus-5-5": "high" },
+    "project_effort": "max",
+    "user_effort": "xhigh",
+    "want_effort": "low",
+    "want_origin": "env"
+  },
+  {
+    "name": "modelSettings for alias beats resolved modelSettings and project effort",
+    "model": "fable",
+    "model_efforts": { "fable": "low", "claude-fable-5-2": "max" },
+    "project_effort": "high",
+    "user_effort": "xhigh",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "measured real-host case: Opus 5.5 with modelSettings high and user effortLevel high",
+    "model": "claude-opus-5-5",
+    "model_efforts": { "claude-opus-5-5": "high" },
+    "user_effort": "high",
+    "want_effort": "high",
+    "want_origin": "config"
+  },
+  {
+    "name": "modelSettings strips [1m] suffix on alias and full ID",
+    "model": "opus[1m]",
+    "model_efforts": { "claude-opus-5-5": "xhigh" },
+    "user_effort": "low",
+    "want_effort": "xhigh",
+    "want_origin": "config"
+  },
+  {
+    "name": "project effortLevel applies to Opus 5.5",
+    "model": "claude-opus-5-5",
+    "project_effort": "high",
+    "user_effort": "low",
+    "want_effort": "high",
+    "want_origin": "config"
+  },
+  {
+    "name": "project effortLevel applies to Sonnet 5.5",
+    "model": "sonnet",
+    "project_effort": "xhigh",
+    "want_effort": "xhigh",
+    "want_origin": "config"
+  },
+  {
+    "name": "project effortLevel applies to Haiku 5.5",
+    "model": "haiku",
+    "project_effort": "low",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "project effortLevel applies to Fable 5.2",
+    "model": "fable",
+    "project_effort": "high",
+    "want_effort": "high",
+    "want_origin": "config"
+  },
+  {
+    "name": "project effortLevel applies to newer Opus 6",
+    "model": "claude-opus-6",
+    "project_effort": "low",
+    "user_effort": "max",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "user effortLevel is ignored for Opus 5.5 -> model default medium",
+    "model": "claude-opus-5-5",
+    "user_effort": "high",
+    "want_effort": "medium",
+    "want_origin": "model"
+  },
+  {
+    "name": "user effortLevel is ignored for Sonnet 5.5 -> model default medium",
+    "model": "claude-sonnet-5-5",
+    "user_effort": "high",
+    "want_effort": "medium",
+    "want_origin": "model"
+  },
+  {
+    "name": "user effortLevel is ignored for Haiku 5.5 -> model default medium",
+    "model": "claude-haiku-5-5",
+    "user_effort": "high",
+    "want_effort": "medium",
+    "want_origin": "model"
+  },
+  {
+    "name": "user effortLevel is ignored for Fable 5.2 -> model default medium",
+    "model": "claude-fable-5-2",
+    "user_effort": "high",
+    "want_effort": "medium",
+    "want_origin": "model"
+  },
+  {
+    "name": "user effortLevel is ignored for newer Opus 5.6 and Fable 5.3 -> medium",
+    "model": "claude-opus-5-6",
+    "user_effort": "high",
+    "want_effort": "medium",
+    "want_origin": "model"
+  },
+  {
+    "name": "user effortLevel is ignored for newer Fable 5.3 -> medium",
+    "model": "claude-fable-5-3",
+    "user_effort": "high",
+    "want_effort": "medium",
+    "want_origin": "model"
+  },
+  {
+    "name": "user effortLevel applies to Opus 5",
+    "model": "claude-opus-5",
+    "user_effort": "low",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "user effortLevel applies to dated Opus 5 (8-digit date is not minor version)",
+    "model": "claude-opus-5-20261101",
+    "user_effort": "low",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "user effortLevel applies to Fable 5.1",
+    "model": "claude-fable-5-1",
+    "user_effort": "low",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "user effortLevel applies to Opus 4.7",
+    "model": "claude-opus-4-7",
+    "user_effort": "low",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "project effortLevel beats user effortLevel on Opus 4.7",
+    "model": "claude-opus-4-7",
+    "project_effort": "max",
+    "user_effort": "low",
+    "want_effort": "max",
+    "want_origin": "config"
+  },
+  {
+    "name": "Opus 4.7 model default is xhigh",
+    "model": "claude-opus-4-7",
+    "want_effort": "xhigh",
+    "want_origin": "model"
+  },
+  {
+    "name": "Bedrock prefixed Opus 4.7 model default is xhigh",
+    "model": "us.anthropic.claude-opus-4-7-v1:0",
+    "want_effort": "xhigh",
+    "want_origin": "model"
+  },
+  {
+    "name": "Opus 4.8 model default is high",
+    "model": "claude-opus-4-8",
+    "want_effort": "high",
+    "want_origin": "model"
+  },
+  {
+    "name": "Opus 5 model default is high",
+    "model": "claude-opus-5",
+    "want_effort": "high",
+    "want_origin": "model"
+  },
+  {
+    "name": "Sonnet 4.6 model default is high",
+    "model": "claude-sonnet-4-6",
+    "want_effort": "high",
+    "want_origin": "model"
+  },
+  {
+    "name": "Fable 5.1 model default is high",
+    "model": "claude-fable-5-1",
+    "want_effort": "high",
+    "want_origin": "model"
+  },
+  {
+    "name": "custom non-Claude gateway model default is high",
+    "model": "gpt-6.3-astra",
+    "want_effort": "high",
+    "want_origin": "model"
+  },
+  {
+    "name": "alias remapped to Opus 4.7 via env uses Opus 4.7 default xhigh",
+    "model": "fable",
+    "alias_models": { "fable": "claude-opus-4-7" },
+    "want_effort": "xhigh",
+    "want_origin": "model"
+  },
+  {
+    "name": "alias remapped to Opus 4.7 via env respects user effortLevel",
+    "model": "fable",
+    "alias_models": { "fable": "claude-opus-4-7" },
+    "user_effort": "low",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "alias remapped to Opus 5.5 via env respects project effortLevel over user effortLevel",
+    "model": "fable",
+    "alias_models": { "fable": "claude-opus-5-5" },
+    "project_effort": "high",
+    "user_effort": "low",
+    "want_effort": "high",
+    "want_origin": "config"
+  }
+]

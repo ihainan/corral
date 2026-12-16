@@ -514,11 +514,34 @@ export const CLAUDE_ALIAS_ENV_VARS: Readonly<Record<ClaudeAliasKey, string>> = {
 }
 
 const CLAUDE_ALIAS_RE = /^(fable|opus|sonnet|haiku)(\[1m\])?$/i
-const CLAUDE_DEFAULT_MEDIUM_RE = /(?:^|[/.])claude-(?:(?:opus|sonnet|haiku)-5-5|fable-5-2)(?:$|\[|-|@|:)/i
+const CLAUDE_VER_MODEL_RE = /(?:^|[/.])claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2})(?=$|\[|-|@|:))?(?:$|\[|-|@|:)/i
+
+function parseClaudeModelVersion(model?: string): { fam: string; maj: number; minor: number } | null {
+  const s = (model ?? '').trim()
+  if (!s) return null
+  const m = CLAUDE_VER_MODEL_RE.exec(s)
+  if (!m) return null
+  return {
+    fam: m[1].toLowerCase(),
+    maj: Number(m[2]),
+    minor: m[3] ? Number(m[3]) : 0,
+  }
+}
 
 export function isClaudeDefaultMediumModel(model?: string): boolean {
-  const s = (model ?? '').trim()
-  return !!s && CLAUDE_DEFAULT_MEDIUM_RE.test(s)
+  const v = parseClaudeModelVersion(model)
+  if (!v) return false
+  if (v.fam === 'fable') {
+    return v.maj > 5 || (v.maj === 5 && v.minor >= 2)
+  }
+  return v.maj > 5 || (v.maj === 5 && v.minor >= 5)
+}
+
+export function claudeModelDefaultEffort(model?: string): 'medium' | 'xhigh' | 'high' {
+  if (isClaudeDefaultMediumModel(model)) return 'medium'
+  const v = parseClaudeModelVersion(model)
+  if (v && v.fam === 'opus' && v.maj === 4 && v.minor === 7) return 'xhigh'
+  return 'high'
 }
 
 export function parseClaudeAlias(raw?: string): { alias: ClaudeAliasKey; has1m: boolean } | null {
@@ -619,14 +642,15 @@ export function resolveClaudeEffortForModel(
     const eff = lookup(k)
     if (eff && eff !== 'default') return { effort: eff, origin: 'host' }
   }
-  if (isClaudeDefaultMediumModel(actual)) {
-    return { effort: 'medium', origin: 'model' }
+  const proj = (hostInfo?.project_effort ?? '').trim().toLowerCase()
+  if (proj && proj !== 'default') {
+    return { effort: proj, origin: 'host' }
   }
   const top = (hostInfo?.top_effort ?? '').trim().toLowerCase()
-  if (top && top !== 'default') {
+  if (top && top !== 'default' && !isClaudeDefaultMediumModel(actual)) {
     return { effort: top, origin: 'host' }
   }
-  return {}
+  return { effort: claudeModelDefaultEffort(actual), origin: 'model' }
 }
 
 export function matchHostConfigModel(
@@ -672,13 +696,15 @@ export function matchHostConfigModel(
   return null
 }
 
+export type ResolvedEffortOrigin = 'host' | 'env' | 'model' | 'default' | 'recent'
+
 export interface ResolvedEffortState {
   visible: boolean
   disabled: boolean
   disabledReason?: 'unsupported' | 'unmatched_host' | 'needs_model'
   efforts: AgentModelEffort[]
   defaultEffort?: string
-  defaultOrigin?: 'host' | 'env' | 'model'
+  defaultOrigin?: ResolvedEffortOrigin
   defaultEnvVar?: string
   matchedHost: { choice: AgentModelChoice; matchedEffort?: string } | null
 }
@@ -743,7 +769,7 @@ export function resolveEffortState(opts: {
         const mappedChoice = matchHostConfigModel(cachedModels, aliasRes.actualModel)?.choice ?? null
         if (mappedChoice) {
           effs = mappedChoice.efforts ?? []
-        } else if (CLAUDE_HAIKU_RE.test(aliasRes.actualModel)) {
+        } else if (CLAUDE_HAIKU_RE.test(aliasRes.actualModel) && !isClaudeDefaultMediumModel(aliasRes.actualModel)) {
           effs = []
         } else {
           effs = CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l }))
@@ -792,20 +818,23 @@ export function resolveEffortState(opts: {
   }
 
   // Following host config (modelChoice === '').
+  const mapHostEffortOrigin = (src?: LaunchModelInfo['effort_source']): ResolvedEffortOrigin => {
+    if (src === 'env') return 'env'
+    if (src === 'model') return 'model'
+    if (src === 'default') return 'default'
+    if (src === 'recent') return 'recent'
+    return 'host'
+  }
+
   if (kind === 'claude') {
     const claudeDefaultFromHost = (): {
       defaultEffort?: string
-      defaultOrigin?: 'host' | 'env' | 'model'
+      defaultOrigin?: ResolvedEffortOrigin
       defaultEnvVar?: string
     } => {
       if (hostLaunchInfo?.effort_source) {
         if (validHostEffort) {
-          const origin =
-            hostLaunchInfo.effort_source === 'env'
-              ? 'env'
-              : hostLaunchInfo.effort_source === 'model'
-                ? 'model'
-                : 'host'
+          const origin = mapHostEffortOrigin(hostLaunchInfo.effort_source)
           return {
             defaultEffort: validHostEffort,
             defaultOrigin: origin,
@@ -846,7 +875,7 @@ export function resolveEffortState(opts: {
         matchedHost,
       }
     }
-    if (effectiveHostModel && CLAUDE_HAIKU_RE.test(effectiveHostModel)) {
+    if (effectiveHostModel && CLAUDE_HAIKU_RE.test(effectiveHostModel) && !isClaudeDefaultMediumModel(effectiveHostModel)) {
       return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
     }
     const def = claudeDefaultFromHost()
@@ -862,6 +891,9 @@ export function resolveEffortState(opts: {
   }
 
   if (kind === 'codex') {
+    const codexHostOrigin: ResolvedEffortOrigin | undefined = validHostEffort
+      ? mapHostEffortOrigin(hostLaunchInfo?.effort_source)
+      : undefined
     if (matchedHost) {
       const effs = matchedHost.choice.efforts ?? []
       if (effs.length > 0) {
@@ -870,7 +902,7 @@ export function resolveEffortState(opts: {
           disabled: false,
           efforts: effs,
           defaultEffort: validHostEffort || matchedHost.choice.default_effort || undefined,
-          defaultOrigin: validHostEffort ? 'host' : matchedHost.choice.default_effort ? 'model' : undefined,
+          defaultOrigin: validHostEffort ? codexHostOrigin : matchedHost.choice.default_effort ? 'model' : undefined,
           matchedHost,
         }
       }
@@ -880,7 +912,7 @@ export function resolveEffortState(opts: {
       disabled: false,
       efforts: CODEX_GENERIC_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
       defaultEffort: validHostEffort || undefined,
-      defaultOrigin: validHostEffort ? 'host' : undefined,
+      defaultOrigin: codexHostOrigin,
       matchedHost,
     }
   }
@@ -893,7 +925,13 @@ export function resolveEffortState(opts: {
       return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
     }
     const defEff = validHostEffort || matchedHost.matchedEffort || matchedHost.choice.default_effort || undefined
-    const defOrigin = validHostEffort || matchedHost.matchedEffort ? 'host' : matchedHost.choice.default_effort ? 'model' : undefined
+    const defOrigin: ResolvedEffortOrigin | undefined = validHostEffort
+      ? mapHostEffortOrigin(hostLaunchInfo?.effort_source)
+      : matchedHost.matchedEffort
+        ? 'host'
+        : matchedHost.choice.default_effort
+          ? 'model'
+          : undefined
     return {
       visible: true,
       disabled: false,
@@ -907,7 +945,7 @@ export function resolveEffortState(opts: {
   return {
     visible: true,
     disabled: true,
-    disabledReason: hostModelRaw && hostModelRaw.trim() && hostModelRaw.trim().toLowerCase() !== 'default' && hostModelRaw.trim().toLowerCase() !== 'auto'
+    disabledReason: effectiveHostModel && effectiveHostModel.toLowerCase() !== 'default' && effectiveHostModel.toLowerCase() !== 'auto'
       ? 'unmatched_host'
       : 'needs_model',
     efforts: [],
@@ -1502,11 +1540,12 @@ export function decideNewAgentKey(
 export interface LaunchModelInfo {
   model?: string
   effort?: string
-  source?: 'config' | 'env'
+  source?: 'config' | 'env' | 'default' | 'recent'
   model_env?: string
-  effort_source?: 'config' | 'env' | 'model'
+  effort_source?: 'config' | 'env' | 'model' | 'default' | 'recent'
   effort_env?: string
   top_effort?: string
+  project_effort?: string
   alias_models?: Record<string, string>
   model_efforts?: Record<string, string>
 }

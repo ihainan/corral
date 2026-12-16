@@ -26,15 +26,16 @@ var launchInfoAgentKinds = []string{"claude", "codex", "opencode", "agy", "devin
 // AgentModelPreview is the sanitized model + reasoning effort inferred for a
 // startable agent CLI from its host config files (or shell env when available).
 type AgentModelPreview struct {
-	Model        string            `json:"model,omitempty"`
-	Effort       string            `json:"effort,omitempty"`
-	Source       string            `json:"source,omitempty"`        // "config" or "env"
-	ModelEnv     string            `json:"model_env,omitempty"`     // fixed env var name when model came from env
-	EffortSource string            `json:"effort_source,omitempty"` // "config", "env", or "model"
-	EffortEnv    string            `json:"effort_env,omitempty"`    // "CLAUDE_CODE_EFFORT_LEVEL" when effort came from env
-	TopEffort    string            `json:"top_effort,omitempty"`    // Claude top-level settings effortLevel
-	AliasModels  map[string]string `json:"alias_models,omitempty"`  // Claude alias ("fable"|"opus"|"sonnet"|"haiku") -> env-mapped model
-	ModelEfforts map[string]string `json:"model_efforts,omitempty"` // Claude merged modelSettings[k].effortLevel
+	Model         string            `json:"model,omitempty"`
+	Effort        string            `json:"effort,omitempty"`
+	Source        string            `json:"source,omitempty"`         // "config", "env", "default", or "recent"
+	ModelEnv      string            `json:"model_env,omitempty"`      // fixed env var name when model came from env
+	EffortSource  string            `json:"effort_source,omitempty"`  // "config", "env", "model", "default", or "recent"
+	EffortEnv     string            `json:"effort_env,omitempty"`     // "CLAUDE_CODE_EFFORT_LEVEL" when effort came from env
+	TopEffort     string            `json:"top_effort,omitempty"`     // Claude user-level settings effortLevel
+	ProjectEffort string            `json:"project_effort,omitempty"` // Claude project/local/managed settings effortLevel
+	AliasModels   map[string]string `json:"alias_models,omitempty"`   // Claude alias ("fable"|"opus"|"sonnet"|"haiku") -> env-mapped model
+	ModelEfforts  map[string]string `json:"model_efforts,omitempty"`  // Claude merged modelSettings[k].effortLevel
 }
 
 // AgentPreflightResult summarizes pre-launch readiness for a (session, dir) pair.
@@ -182,6 +183,7 @@ var (
 	}
 	launchAllowedClaudeModelEnvVars = map[string]bool{
 		"ANTHROPIC_MODEL":                true,
+		"ANTHROPIC_DEFAULT_MODEL":        true,
 		"ANTHROPIC_DEFAULT_FABLE_MODEL":  true,
 		"ANTHROPIC_DEFAULT_OPUS_MODEL":   true,
 		"ANTHROPIC_DEFAULT_SONNET_MODEL": true,
@@ -258,13 +260,14 @@ func sanitizeLaunchModel(kind, raw string) string {
 // root directory, parses only model and reasoning effort, rejects secrets and
 // "default", and prints nonce-tagged lines to stdout. Raw config bytes and
 // secret fields never leave the host.
-const agentConfigReadPy = `import json, os, re, stat, sys
+const agentConfigReadPy = `import json, os, re, shutil, stat, sys
 try:
     import tomllib
 except Exception:
     tomllib = None
 
 MAX_BYTES = 1048576
+CLAUDE_MANAGED_DIR = '/etc/claude-code'
 NONCE = sys.argv[1]
 DIR = sys.argv[2] if len(sys.argv) > 2 else ''
 HOME = os.path.expanduser('~')
@@ -328,27 +331,33 @@ def split_effort(model):
             return s[:-len(lvl)-1], lvl
     return s, ''
 
-def safe_read(parent_root, cfg_root, rel_name):
+def safe_read_ex(parent_root, cfg_root, rel_name):
     if not cfg_root or not rel_name or '..' in rel_name or os.path.isabs(rel_name):
-        return None
+        return None, 'error'
     try:
+        if not os.path.lexists(cfg_root):
+            return None, 'missing'
         root_real = os.path.realpath(cfg_root)
         if not os.path.isdir(root_real):
-            return None
+            return None, 'error'
         if parent_root:
             p_real = os.path.realpath(parent_root)
             if root_real != p_real and not root_real.startswith(p_real + os.sep):
-                return None
+                return None, 'error'
         cand = os.path.join(cfg_root, rel_name)
+        if not os.path.lexists(cand):
+            return None, 'missing'
         cand_real = os.path.realpath(cand)
         if not cand_real.startswith(root_real + os.sep):
-            return None
+            return None, 'error'
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
         fd = os.open(cand_real, flags)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_BYTES:
-                return None
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+                return None, 'error'
+            if st.st_size <= 0:
+                return None, 'missing'
             chunks = []
             total = 0
             while total <= MAX_BYTES:
@@ -358,12 +367,16 @@ def safe_read(parent_root, cfg_root, rel_name):
                 chunks.append(buf)
                 total += len(buf)
             if total > MAX_BYTES:
-                return None
-            return b''.join(chunks)
+                return None, 'error'
+            return b''.join(chunks), 'ok'
         finally:
             os.close(fd)
     except Exception:
-        return None
+        return None, 'error'
+
+def safe_read(parent_root, cfg_root, rel_name):
+    raw, _ = safe_read_ex(parent_root, cfg_root, rel_name)
+    return raw
 
 def strip_jsonc(text):
     text = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/', lambda m: m.group(0) if m.group(0).startswith('"') else '', text)
@@ -406,33 +419,56 @@ def parse_toml_value(v):
 
 def parse_codex_toml(raw):
     if not raw:
-        return '', '', ''
+        return '', '', '', False, False
     if tomllib is not None:
         try:
             d = tomllib.loads(raw.decode('utf-8'))
             if isinstance(d, dict):
-                m = clean_model('codex', d.get('model', ''))
+                m, e, p = '', '', ''
+                reset_m, bad_m = False, False
+                raw_m = d.get('model', '')
+                if isinstance(raw_m, str) and raw_m.strip():
+                    if raw_m.strip().lower() in ('default', 'auto'):
+                        reset_m = True
+                    else:
+                        cm = clean_model('codex', raw_m)
+                        if cm:
+                            m = cm
+                        else:
+                            bad_m = True
                 e = clean_effort(d.get('model_reasoning_effort', ''))
                 p = d.get('profile', '')
                 p = p if isinstance(p, str) and PROF_RE.match(p) else ''
                 if p and isinstance(d.get('profiles'), dict) and isinstance(d['profiles'].get(p), dict):
                     pd = d['profiles'][p]
-                    pm = clean_model('codex', pd.get('model', ''))
+                    raw_pm = pd.get('model', '')
+                    if isinstance(raw_pm, str) and raw_pm.strip():
+                        if raw_pm.strip().lower() in ('default', 'auto'):
+                            m = ''
+                            reset_m = True
+                            bad_m = False
+                        else:
+                            pm = clean_model('codex', raw_pm)
+                            if pm:
+                                m = pm
+                                reset_m = False
+                                bad_m = False
+                            else:
+                                bad_m = True
                     pe = clean_effort(pd.get('model_reasoning_effort', ''))
-                    if pm:
-                        m = pm
                     if pe:
                         e = pe
-                return m, e, p
+                return m, e, p, reset_m, bad_m
         except Exception:
             pass
     m, e, prof = '', '', ''
-    pm_map, pe_map = {}, {}
+    reset_m, bad_m = False, False
+    pm_map, pe_map, pm_reset, pm_bad = {}, {}, {}, {}
     sec = ''
     try:
         lines = raw.decode('utf-8', errors='replace').splitlines()
     except Exception:
-        return '', '', ''
+        return '', '', '', False, True
     for line in lines:
         line = line.strip()
         if not line or line.startswith('#'):
@@ -454,9 +490,18 @@ def parse_codex_toml(raw):
             continue
         if sec == '':
             if k == 'model':
-                cm = clean_model('codex', val)
-                if cm:
-                    m = cm
+                if val.strip().lower() in ('default', 'auto'):
+                    m = ''
+                    reset_m = True
+                    bad_m = False
+                else:
+                    cm = clean_model('codex', val)
+                    if cm:
+                        m = cm
+                        reset_m = False
+                        bad_m = False
+                    else:
+                        bad_m = True
             elif k == 'model_reasoning_effort':
                 ce = clean_effort(val)
                 if ce:
@@ -468,9 +513,18 @@ def parse_codex_toml(raw):
             if not PROF_RE.match(pn):
                 continue
             if k == 'model':
-                cm = clean_model('codex', val)
-                if cm:
-                    pm_map[pn] = cm
+                if val.strip().lower() in ('default', 'auto'):
+                    pm_reset[pn] = True
+                    pm_map.pop(pn, None)
+                    pm_bad.pop(pn, None)
+                else:
+                    cm = clean_model('codex', val)
+                    if cm:
+                        pm_map[pn] = cm
+                        pm_reset.pop(pn, None)
+                        pm_bad.pop(pn, None)
+                    else:
+                        pm_bad[pn] = True
             elif k == 'model_reasoning_effort':
                 ce = clean_effort(val)
                 if ce:
@@ -478,19 +532,28 @@ def parse_codex_toml(raw):
     if prof:
         if prof in pm_map:
             m = pm_map[prof]
+            reset_m = False
+            bad_m = False
+        elif pm_reset.get(prof):
+            m = ''
+            reset_m = True
+            bad_m = False
+        elif pm_bad.get(prof):
+            bad_m = True
         if prof in pe_map:
             e = pe_map[prof]
-    return m, e, prof
+    return m, e, prof, reset_m, bad_m
 
 def emit(k, v):
     if v:
         sys.stdout.write(f'{NONCE} {k}={v}\n')
 
 # 1. Claude Code
-# Built-in alias targets and models whose top-level settings effortLevel does
-# not apply (they default to medium unless overridden by CLAUDE_CODE_EFFORT_LEVEL
-# or modelSettings). Verified against Claude Code 2.1.348; update this block
-# when Claude Code bumps its default alias targets.
+# Built-in alias targets and models whose user-level settings effortLevel does
+# not apply (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 and newer default to
+# medium unless overridden by CLAUDE_CODE_EFFORT_LEVEL, modelSettings, or
+# project/local/managed effortLevel). Verified against Claude Code 2.1.348;
+# keep in sync with resolveClaudeEffortForModel in web/src/terminal/newAgentPolicy.ts.
 CLAUDE_BUILTIN_ALIASES = {
     'fable': 'claude-fable-5-2',
     'opus': 'claude-opus-5-5',
@@ -504,28 +567,136 @@ CLAUDE_ALIAS_ENV_VARS = {
     'haiku': 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
 }
 CLAUDE_ALIAS_RE = re.compile(r'^(fable|opus|sonnet|haiku)(\[1m\])?$', re.I)
-CLAUDE_DEFAULT_MEDIUM_RE = re.compile(r'(?:^|[/.])claude-(?:(?:opus|sonnet|haiku)-5-5|fable-5-2)(?:$|\[|-|@|:)', re.I)
+CLAUDE_VER_MODEL_RE = re.compile(r'(?:^|[/.])claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2})(?=$|\[|-|@|:))?(?:$|\[|-|@|:)', re.I)
+SEMVER_RE = re.compile(r'^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
+
+def strip_1m(s):
+    return s[:-4] if s.lower().endswith('[1m]') else s
+
+def claude_ignores_user_effort(model):
+    m = CLAUDE_VER_MODEL_RE.search(model or '')
+    if not m:
+        return False
+    fam = m.group(1).lower()
+    maj = int(m.group(2))
+    min_v = int(m.group(3)) if m.group(3) else 0
+    if fam == 'fable':
+        return maj > 5 or (maj == 5 and min_v >= 2)
+    return maj > 5 or (maj == 5 and min_v >= 5)
+
+def claude_model_default_effort(model):
+    if claude_ignores_user_effort(model):
+        return 'medium'
+    m = CLAUDE_VER_MODEL_RE.search(model or '')
+    if m and m.group(1).lower() == 'opus' and int(m.group(2)) == 4 and (int(m.group(3)) if m.group(3) else 0) == 7:
+        return 'xhigh'
+    return 'high'
+
+def parse_semver(s):
+    if not isinstance(s, str):
+        return None
+    m = SEMVER_RE.match(s.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+def claude_cli_version():
+    cands = []
+    loc = os.path.join(HOME, '.local', 'bin', 'claude')
+    if os.path.lexists(loc):
+        cands.append(loc)
+    w = shutil.which('claude')
+    if w and w not in cands:
+        cands.append(w)
+    for p in cands:
+        try:
+            if not os.path.lexists(p):
+                continue
+            real_p = os.path.realpath(p)
+            v = parse_semver(os.path.basename(real_p))
+            if v is not None:
+                return v
+            cur = os.path.dirname(real_p)
+            for _ in range(2):
+                pkg_path = os.path.join(cur, 'package.json')
+                if os.path.isfile(pkg_path) and not os.path.islink(pkg_path):
+                    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                    fd = os.open(pkg_path, flags)
+                    try:
+                        st = os.fstat(fd)
+                        if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 65536:
+                            raw_pkg = os.read(fd, 65537)
+                            if len(raw_pkg) <= 65536:
+                                pkg = parse_json(raw_pkg)
+                                if pkg and pkg.get('name') == '@anthropic-ai/claude-code':
+                                    v = parse_semver(pkg.get('version', ''))
+                                    if v is not None:
+                                        return v
+                    finally:
+                        os.close(fd)
+                nxt = os.path.dirname(cur)
+                if nxt == cur:
+                    break
+                cur = nxt
+        except Exception:
+            continue
+    return None
+
+def is_truthy_env(v):
+    return isinstance(v, str) and v.strip().lower() in ('1', 'true', 'yes', 'on')
 
 c_top_model = ''
-c_top_effort = ''
+c_user_effort = ''
+c_proj_effort = ''
 c_set_env = {}
+c_set_env_raw = {}
 c_model_efforts = {}
-for parent, root, name in (
-    (HOME, os.path.join(HOME, '.claude'), 'settings.json'),
-    (DIR, os.path.join(DIR, '.claude'), 'settings.json') if DIR else (None, None, None),
-    (DIR, os.path.join(DIR, '.claude'), 'settings.local.json') if DIR else (None, None, None),
+c_read_failed = False
+c_managed_enforced = False
+c_dir_is_home = False
+if DIR:
+    try:
+        c_dir_is_home = os.path.realpath(DIR) == os.path.realpath(HOME)
+    except Exception:
+        c_dir_is_home = (DIR == HOME)
+for parent, root, name, is_user, is_managed in (
+    (HOME, os.path.join(HOME, '.claude'), 'settings.json', True, False),
+    (DIR, os.path.join(DIR, '.claude'), 'settings.json', False, False) if (DIR and not c_dir_is_home) else (None, None, None, False, False),
+    (DIR, os.path.join(DIR, '.claude'), 'settings.local.json', False, False) if DIR else (None, None, None, False, False),
+    (CLAUDE_MANAGED_DIR, CLAUDE_MANAGED_DIR, 'managed-settings.json', False, True),
 ):
     if not root:
         continue
-    d = parse_json(safe_read(parent, root, name))
-    if not d:
+    raw, st = safe_read_ex(parent, root, name)
+    if st == 'error':
+        c_read_failed = True
         continue
-    lm = clean_model('claude', d.get('model', ''))
-    if lm:
-        c_top_model = lm
+    if st != 'ok':
+        continue
+    d = parse_json(raw)
+    if d is None:
+        c_read_failed = True
+        continue
+    if is_managed:
+        am_list = d.get('availableModels')
+        if isinstance(am_list, list) and len(am_list) > 0 and d.get('enforceAvailableModels') is True:
+            c_managed_enforced = True
+    if 'model' in d and isinstance(d['model'], str):
+        raw_m = d['model'].strip()
+        if raw_m.lower() == 'default':
+            c_top_model = ''
+        elif raw_m:
+            lm = clean_model('claude', raw_m)
+            if lm:
+                c_top_model = lm
+            else:
+                c_read_failed = True
     le = clean_effort(d.get('effortLevel', ''))
     if le:
-        c_top_effort = le
+        if is_user:
+            c_user_effort = le
+        else:
+            c_proj_effort = le
     env_d = d.get('env')
     if isinstance(env_d, dict):
         for ek in (
@@ -538,6 +709,10 @@ for parent, root, name in (
             ev = clean_model('claude', env_d.get(ek, ''))
             if ev:
                 c_set_env[ek] = ev
+        for ek in ('ANTHROPIC_DEFAULT_MODEL', 'CLAUDE_CODE_USE_FOUNDRY'):
+            rv = env_d.get(ek)
+            if isinstance(rv, str) and rv.strip():
+                c_set_env_raw[ek] = rv.strip()
         ee = clean_effort(env_d.get('CLAUDE_CODE_EFFORT_LEVEL', ''))
         if ee:
             c_set_env['CLAUDE_CODE_EFFORT_LEVEL'] = ee
@@ -551,8 +726,24 @@ for parent, root, name in (
             if cmk and me:
                 c_model_efforts[cmk.lower()] = me
 
+c_org_default_blocks = False
+cj_raw, cj_st = safe_read_ex(HOME, HOME, '.claude.json')
+if cj_st == 'error':
+    c_read_failed = True
+elif cj_st == 'ok':
+    cj = parse_json(cj_raw)
+    if cj is None:
+        c_read_failed = True
+    elif cj.get('orgModelDefaultCache') is not None:
+        c_org_default_blocks = True
+
 def claude_env_model(k):
     return c_set_env.get(k) or clean_model('claude', os.environ.get(k, ''))
+
+def claude_env_raw(k):
+    if k in c_set_env_raw:
+        return c_set_env_raw[k]
+    return os.environ.get(k, '').strip()
 
 def claude_env_effort(k):
     return c_set_env.get(k) or clean_effort(os.environ.get(k, ''))
@@ -564,6 +755,7 @@ for ak, evar in CLAUDE_ALIAS_ENV_VARS.items():
         c_alias_env[ak] = av
 
 c_raw_model = ''
+cm = ''
 c_src = ''
 c_model_env = ''
 am_env = claude_env_model('ANTHROPIC_MODEL')
@@ -574,9 +766,29 @@ if am_env:
 elif c_top_model:
     c_raw_model = c_top_model
     c_src = 'config'
+elif not c_read_failed and not c_org_default_blocks and not c_managed_enforced:
+    adm_raw = claude_env_raw('ANTHROPIC_DEFAULT_MODEL')
+    adm_low = adm_raw.lower()
+    if adm_raw and adm_low not in ('default', 'inherit', 'opusplan', 'haiku') and strip_1m(adm_low) != 'haiku':
+        adm = clean_model('claude', adm_raw)
+        if adm:
+            c_raw_model = adm
+            c_src = 'env'
+            c_model_env = 'ANTHROPIC_DEFAULT_MODEL'
+    if not c_raw_model:
+        c_ver = claude_cli_version()
+        if c_ver is None or c_ver >= (2, 1, 280):
+            def_ak = 'sonnet' if is_truthy_env(claude_env_raw('CLAUDE_CODE_USE_FOUNDRY')) else 'opus'
+            if def_ak in c_alias_env:
+                cm = c_alias_env[def_ak]
+                c_src = 'env'
+                c_model_env = CLAUDE_ALIAS_ENV_VARS[def_ak]
+            else:
+                cm = CLAUDE_BUILTIN_ALIASES[def_ak]
+                c_src = 'default'
 
-cm = c_raw_model
 if c_raw_model:
+    cm = c_raw_model
     m_alias = CLAUDE_ALIAS_RE.match(c_raw_model)
     if m_alias:
         ak = m_alias.group(1).lower()
@@ -590,9 +802,6 @@ if c_raw_model:
         else:
             target = CLAUDE_BUILTIN_ALIASES[ak]
             cm = (target + '[1m]') if has_1m else target
-
-def strip_1m(s):
-    return s[:-4] if s.lower().endswith('[1m]') else s
 
 ce = ''
 c_eff_src = ''
@@ -609,16 +818,17 @@ elif cm:
             c_eff_src = 'config'
             break
     if not ce:
-        if CLAUDE_DEFAULT_MEDIUM_RE.search(cm):
-            ce = 'medium'
-            c_eff_src = 'model'
-        elif c_top_effort:
-            ce = c_top_effort
+        if c_proj_effort:
+            ce = c_proj_effort
             c_eff_src = 'config'
-# (No model configured: Claude Code picks one itself, and the newest models
-# ignore the top-level effortLevel, so no level is claimed here.)
+        elif c_user_effort and not claude_ignores_user_effort(cm):
+            ce = c_user_effort
+            c_eff_src = 'config'
+        else:
+            ce = claude_model_default_effort(cm)
+            c_eff_src = 'model'
 
-if cm or ce or c_top_effort or c_alias_env or c_model_efforts:
+if cm or ce or c_user_effort or c_proj_effort or c_alias_env or c_model_efforts:
     emit('model_claude', cm)
     emit('effort_claude', ce)
     if c_src:
@@ -628,7 +838,8 @@ if cm or ce or c_top_effort or c_alias_env or c_model_efforts:
     emit('model_env_claude', c_model_env)
     emit('effort_src_claude', c_eff_src)
     emit('effort_env_claude', c_eff_env)
-    emit('top_effort_claude', c_top_effort)
+    emit('top_effort_claude', c_user_effort)
+    emit('proj_effort_claude', c_proj_effort)
     for ak in ('fable', 'opus', 'sonnet', 'haiku'):
         if ak in c_alias_env:
             emit('alias_claude_' + ak, c_alias_env[ak])
@@ -641,37 +852,78 @@ if cm or ce or c_top_effort or c_alias_env or c_model_efforts:
 
 # 2. Codex
 xm, xe = '', ''
+x_src, x_eff_src = '', ''
+x_read_failed = False
 cx_home = os.path.join(HOME, '.codex')
-lm, le, prof = parse_codex_toml(safe_read(HOME, cx_home, 'config.toml'))
-if lm:
-    xm = lm
-if le:
-    xe = le
-if prof:
-    pm, pe, _ = parse_codex_toml(safe_read(HOME, cx_home, prof + '.config.toml'))
-    if pm:
-        xm = pm
-    if pe:
-        xe = pe
-if DIR:
-    lm, le, prof = parse_codex_toml(safe_read(DIR, os.path.join(DIR, '.codex'), 'config.toml'))
+def apply_codex_file(parent_root, cfg_root, rel_name):
+    global xm, xe, x_src, x_eff_src, x_read_failed
+    raw, st = safe_read_ex(parent_root, cfg_root, rel_name)
+    if st == 'error':
+        x_read_failed = True
+        return ''
+    if st != 'ok':
+        return ''
+    lm, le, prof, reset_m, bad_m = parse_codex_toml(raw)
+    if bad_m:
+        x_read_failed = True
     if lm:
         xm = lm
+        x_src = 'config'
+    elif reset_m:
+        xm = ''
+        x_src = ''
     if le:
         xe = le
+        x_eff_src = 'config'
+    return prof
+
+prof = apply_codex_file(HOME, cx_home, 'config.toml')
+if prof:
+    apply_codex_file(HOME, cx_home, prof + '.config.toml')
+if DIR:
+    prof = apply_codex_file(DIR, os.path.join(DIR, '.codex'), 'config.toml')
     if prof:
-        pm, pe, _ = parse_codex_toml(safe_read(HOME, cx_home, prof + '.config.toml'))
-        if pm:
-            xm = pm
-        if pe:
-            xe = pe
+        apply_codex_file(HOME, cx_home, prof + '.config.toml')
+if not xm and not x_read_failed:
+    mc_raw, mc_st = safe_read_ex(HOME, cx_home, 'models_cache.json')
+    if mc_st == 'ok':
+        mc = parse_json(mc_raw)
+        if mc and isinstance(mc.get('models'), list):
+            best_pri = None
+            best_slug = ''
+            best_eff = ''
+            for item in mc['models']:
+                if not isinstance(item, dict):
+                    continue
+                vis = item.get('visibility')
+                if not isinstance(vis, str) or vis.strip().lower() != 'list':
+                    continue
+                slug = clean_model('codex', item.get('slug', ''))
+                if not slug:
+                    continue
+                pri = item.get('priority')
+                if isinstance(pri, bool) or not isinstance(pri, int):
+                    pri = 1000000000
+                if best_pri is None or pri < best_pri:
+                    best_pri = pri
+                    best_slug = slug
+                    best_eff = clean_effort(item.get('default_reasoning_level', ''))
+            if best_slug:
+                xm = best_slug
+                x_src = 'default'
+                if not xe and best_eff:
+                    xe = best_eff
+                    x_eff_src = 'model'
 if xm or xe:
     emit('model_codex', xm)
     emit('effort_codex', xe)
-    emit('src_codex', 'config')
+    emit('src_codex', x_src or ('config' if xe else ''))
+    emit('effort_src_codex', x_eff_src)
 
 # 3. OpenCode
 om, oe = '', ''
+o_src, o_eff_src = '', ''
+o_read_failed = False
 oc_root = os.path.join(HOME, '.config', 'opencode')
 for parent, root, name in (
     (HOME, oc_root, 'config.json'),
@@ -682,27 +934,97 @@ for parent, root, name in (
 ):
     if not root:
         continue
-    d = parse_json(safe_read(parent, root, name), jsonc=True)
-    if not d:
+    raw, st = safe_read_ex(parent, root, name)
+    if st == 'error':
+        o_read_failed = True
         continue
-    lm = clean_model('opencode', d.get('model', ''))
+    if st != 'ok':
+        continue
+    d = parse_json(raw, jsonc=True)
+    if d is None:
+        o_read_failed = True
+        continue
+    lm, le = '', ''
+    reset_m = False
+    if 'model' in d and isinstance(d['model'], str):
+        raw_m = d['model'].strip()
+        if raw_m.lower() in ('default', 'auto'):
+            reset_m = True
+        elif raw_m:
+            cm_oc = clean_model('opencode', raw_m)
+            if cm_oc:
+                lm = cm_oc
+            else:
+                o_read_failed = True
     le = clean_effort(d.get('variant', ''))
     ag = d.get('agent')
     if isinstance(ag, dict) and isinstance(ag.get('build'), dict):
-        bm = clean_model('opencode', ag['build'].get('model', ''))
-        if bm:
-            lm = bm
-        bv = clean_effort(ag['build'].get('variant', ''))
+        b = ag['build']
+        if 'model' in b and isinstance(b['model'], str):
+            raw_bm = b['model'].strip()
+            if raw_bm.lower() in ('default', 'auto'):
+                lm = ''
+                reset_m = True
+            elif raw_bm:
+                bm = clean_model('opencode', raw_bm)
+                if bm:
+                    lm = bm
+                    reset_m = False
+                else:
+                    o_read_failed = True
+        bv = clean_effort(b.get('variant', ''))
         if bv:
             le = bv
     if lm:
         om = lm
+        o_src = 'config'
+    elif reset_m:
+        om = ''
+        o_src = ''
     if le:
         oe = le
+        o_eff_src = 'config'
+if not om and not o_read_failed:
+    xdg_state = os.environ.get('XDG_STATE_HOME', '').strip()
+    if xdg_state and os.path.isabs(xdg_state):
+        oc_st_parent, oc_st_root = xdg_state, os.path.join(xdg_state, 'opencode')
+    else:
+        oc_st_parent, oc_st_root = HOME, os.path.join(HOME, '.local', 'state', 'opencode')
+    sm_raw, sm_st = safe_read_ex(oc_st_parent, oc_st_root, 'model.json')
+    if sm_st == 'ok':
+        sd = parse_json(sm_raw)
+        if sd and isinstance(sd.get('recent'), list) and len(sd['recent']) > 0:
+            r0 = sd['recent'][0]
+            if isinstance(r0, dict):
+                pid = r0.get('providerID', '')
+                mid = r0.get('modelID', '')
+                if isinstance(pid, str) and isinstance(mid, str) and pid.strip() and mid.strip():
+                    cand = clean_model('opencode', f'{pid.strip()}/{mid.strip()}')
+                    if cand:
+                        om = cand
+                        o_src = 'recent'
+                        if not oe:
+                            vmap = sd.get('variant')
+                            rv = ''
+                            if isinstance(vmap, dict):
+                                rv = clean_effort(vmap.get(cand, ''))
+                                if not rv:
+                                    cand_low = cand.lower()
+                                    for vk, vv in vmap.items():
+                                        if isinstance(vk, str) and vk.lower() == cand_low:
+                                            rv = clean_effort(vv)
+                                            if rv:
+                                                break
+                            elif isinstance(vmap, str):
+                                rv = clean_effort(vmap)
+                            if rv:
+                                oe = rv
+                                o_eff_src = 'recent'
 if om or oe:
     emit('model_opencode', om)
     emit('effort_opencode', oe)
-    emit('src_opencode', 'config')
+    emit('src_opencode', o_src or ('config' if oe else ''))
+    emit('effort_src_opencode', o_eff_src)
 
 # 4. Devin
 dm, de = '', ''
@@ -764,7 +1086,10 @@ lenv_e="__CORRAL_LENV_E_9e4a__"
 lenv_out=
 lenv_ok=0
 lpath=
+lxdg_state=
 cenv_m=
+cenv_dm=
+cenv_fn=
 cenv_ef=
 cenv_df=
 cenv_do=
@@ -785,7 +1110,10 @@ if [ -n "$lenv_out" ]; then
     if [ "$lenv_ln" = "$lenv_b" ]; then
       lenv_in=1
       lpath=
+      lxdg_state=
       cenv_m=
+      cenv_dm=
+      cenv_fn=
       cenv_ef=
       cenv_df=
       cenv_do=
@@ -799,7 +1127,10 @@ if [ -n "$lenv_out" ]; then
     elif [ "$lenv_in" = 1 ]; then
       case "$lenv_ln" in
         PATH=*) lpath=${lenv_ln#PATH=} ;;
+        XDG_STATE_HOME=*) lxdg_state=${lenv_ln#XDG_STATE_HOME=} ;;
         ANTHROPIC_MODEL=*) cenv_m=${lenv_ln#ANTHROPIC_MODEL=} ;;
+        ANTHROPIC_DEFAULT_MODEL=*) cenv_dm=${lenv_ln#ANTHROPIC_DEFAULT_MODEL=} ;;
+        CLAUDE_CODE_USE_FOUNDRY=*) cenv_fn=${lenv_ln#CLAUDE_CODE_USE_FOUNDRY=} ;;
         CLAUDE_CODE_EFFORT_LEVEL=*) cenv_ef=${lenv_ln#CLAUDE_CODE_EFFORT_LEVEL=} ;;
         ANTHROPIC_DEFAULT_FABLE_MODEL=*) cenv_df=${lenv_ln#ANTHROPIC_DEFAULT_FABLE_MODEL=} ;;
         ANTHROPIC_DEFAULT_OPUS_MODEL=*) cenv_do=${lenv_ln#ANTHROPIC_DEFAULT_OPUS_MODEL=} ;;
@@ -820,14 +1151,17 @@ fi
 export PATH
 say() { printf '\n%s %s=%s\n' "$N" "$1" "$2"; }
 if [ "$lenv_ok" = 1 ]; then
+  if [ -n "$lxdg_state" ]; then export XDG_STATE_HOME="$lxdg_state"; else unset XDG_STATE_HOME; fi
   if [ -n "$cenv_m" ]; then export ANTHROPIC_MODEL="$cenv_m"; else unset ANTHROPIC_MODEL; fi
+  if [ -n "$cenv_dm" ]; then export ANTHROPIC_DEFAULT_MODEL="$cenv_dm"; else unset ANTHROPIC_DEFAULT_MODEL; fi
+  if [ -n "$cenv_fn" ]; then export CLAUDE_CODE_USE_FOUNDRY="$cenv_fn"; else unset CLAUDE_CODE_USE_FOUNDRY; fi
   if [ -n "$cenv_ef" ]; then export CLAUDE_CODE_EFFORT_LEVEL="$cenv_ef"; else unset CLAUDE_CODE_EFFORT_LEVEL; fi
   if [ -n "$cenv_df" ]; then export ANTHROPIC_DEFAULT_FABLE_MODEL="$cenv_df"; else unset ANTHROPIC_DEFAULT_FABLE_MODEL; fi
   if [ -n "$cenv_do" ]; then export ANTHROPIC_DEFAULT_OPUS_MODEL="$cenv_do"; else unset ANTHROPIC_DEFAULT_OPUS_MODEL; fi
   if [ -n "$cenv_ds" ]; then export ANTHROPIC_DEFAULT_SONNET_MODEL="$cenv_ds"; else unset ANTHROPIC_DEFAULT_SONNET_MODEL; fi
   if [ -n "$cenv_dh" ]; then export ANTHROPIC_DEFAULT_HAIKU_MODEL="$cenv_dh"; else unset ANTHROPIC_DEFAULT_HAIKU_MODEL; fi
 else
-  unset ANTHROPIC_MODEL CLAUDE_CODE_EFFORT_LEVEL ANTHROPIC_DEFAULT_FABLE_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL
+  unset XDG_STATE_HOME ANTHROPIC_MODEL ANTHROPIC_DEFAULT_MODEL CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_EFFORT_LEVEL ANTHROPIC_DEFAULT_FABLE_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL
   say claude_env_unknown 1
 fi
 d=$raw_dir
@@ -1005,17 +1339,25 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 				continue
 			}
 			src := "config"
-			if strings.TrimSpace(kv["src_"+k]) == "env" {
-				src = "env"
+			switch strings.TrimSpace(kv["src_"+k]) {
+			case "env", "default", "recent", "config":
+				src = strings.TrimSpace(kv["src_"+k])
+			}
+			effSrc := ""
+			switch strings.TrimSpace(kv["effort_src_"+k]) {
+			case "config", "env", "model", "default", "recent":
+				effSrc = strings.TrimSpace(kv["effort_src_"+k])
 			}
 			models[k] = AgentModelPreview{
-				Model:  m,
-				Effort: e,
-				Source: src,
+				Model:        m,
+				Effort:       e,
+				Source:       src,
+				EffortSource: effSrc,
 			}
 			continue
 		}
 		topEff := sanitizeLaunchEffort(kv["top_effort_claude"])
+		projEff := sanitizeLaunchEffort(kv["proj_effort_claude"])
 		var aliasModels map[string]string
 		for _, ak := range launchClaudeAliases {
 			if av := sanitizeLaunchModel("claude", kv["alias_claude_"+ak]); av != "" {
@@ -1043,15 +1385,13 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 				modelEfforts[strings.ToLower(mk)] = me
 			}
 		}
-		if m == "" && e == "" && topEff == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
+		if m == "" && e == "" && topEff == "" && projEff == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
 			continue
 		}
 		src := ""
 		switch strings.TrimSpace(kv["src_claude"]) {
-		case "env":
-			src = "env"
-		case "config":
-			src = "config"
+		case "env", "config", "default":
+			src = strings.TrimSpace(kv["src_claude"])
 		default:
 			if m != "" || e != "" {
 				src = "config"
@@ -1063,7 +1403,7 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 		}
 		effSrc := ""
 		switch strings.TrimSpace(kv["effort_src_claude"]) {
-		case "env", "config", "model":
+		case "env", "config", "model", "default":
 			effSrc = strings.TrimSpace(kv["effort_src_claude"])
 		}
 		effEnv := strings.TrimSpace(kv["effort_env_claude"])
@@ -1071,15 +1411,16 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 			effEnv = ""
 		}
 		models[k] = AgentModelPreview{
-			Model:        m,
-			Effort:       e,
-			Source:       src,
-			ModelEnv:     modelEnv,
-			EffortSource: effSrc,
-			EffortEnv:    effEnv,
-			TopEffort:    topEff,
-			AliasModels:  aliasModels,
-			ModelEfforts: modelEfforts,
+			Model:         m,
+			Effort:        e,
+			Source:        src,
+			ModelEnv:      modelEnv,
+			EffortSource:  effSrc,
+			EffortEnv:     effEnv,
+			TopEffort:     topEff,
+			ProjectEffort: projEff,
+			AliasModels:   aliasModels,
+			ModelEfforts:  modelEfforts,
 		}
 	}
 	if len(models) > 0 {

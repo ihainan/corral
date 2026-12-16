@@ -3128,12 +3128,16 @@ export function NewAgentDialog({
       : matchedHostChoice
         ? matchedHostChoice.value
         : hostConfigModelRaw
-  const hostModelFromEnv = kind === 'claude' && (hostLaunchModel?.source === 'env' || !!hostLaunchModel?.model_env)
+  const hostModelFromEnv = hostLaunchModel?.source === 'env' || (kind === 'claude' && !!hostLaunchModel?.model_env)
   const hostModelOriginLabel = !hostModelDisplay
     ? ''
     : hostModelFromEnv
       ? t('newAgent.fromEnvVar')
-      : t('newAgent.fromHostConfig')
+      : hostLaunchModel?.source === 'default'
+        ? t('newAgent.fromAgentDefault', { agent: t(`newAgent.kind.${kind}`) })
+        : hostLaunchModel?.source === 'recent'
+          ? t('newAgent.fromLastUsed')
+          : t('newAgent.fromHostConfig')
   const hostModelTooltip = (() => {
     if (!hostModelDisplay) return undefined
     const rawSuffix = hostConfigModelRaw && hostConfigModelRaw !== hostModelDisplay ? ` (${hostConfigModelRaw})` : ''
@@ -3320,7 +3324,11 @@ export function NewAgentDialog({
         ? t('newAgent.fromHostConfig')
         : effortState.defaultOrigin === 'model'
           ? t('newAgent.effortModelDefault')
-          : ''
+          : effortState.defaultOrigin === 'default'
+            ? t('newAgent.fromAgentDefault', { agent: t(`newAgent.kind.${kind}`) })
+            : effortState.defaultOrigin === 'recent'
+              ? t('newAgent.fromLastUsed')
+              : ''
   const effortDefaultDisplay = effortState.defaultEffort
     ? effortName(effortState.defaultEffort)
     : t(modelChoice === '' ? 'newAgent.modelDefault' : 'newAgent.effortModelDefault')

@@ -986,4 +986,128 @@ for (const [hostId, kind, refreshError, wantKey] of [
   dlg.unmount()
 }
 
+// Case K: Shared Claude effort rule table (same JSON file tested by Go/Python).
+{
+  const sharedPath = fileURLToPath(new URL('../../internal/web/testdata/claude_effort_cases.json', import.meta.url))
+  const cases = JSON.parse(readFileSync(sharedPath, 'utf8'))
+  assert.ok(Array.isArray(cases) && cases.length >= 20, 'shared Claude effort table must have >= 20 cases')
+  for (const c of cases) {
+    const hostInfo = {
+      ...(c.env_effort ? { effort: c.env_effort, effort_env: 'CLAUDE_CODE_EFFORT_LEVEL', effort_source: 'env' } : {}),
+      ...(c.model_efforts ? { model_efforts: c.model_efforts } : {}),
+      ...(c.project_effort ? { project_effort: c.project_effort } : {}),
+      ...(c.user_effort ? { top_effort: c.user_effort } : {}),
+      ...(c.alias_models ? { alias_models: c.alias_models } : {}),
+    }
+    const got = policy.resolveClaudeEffortForModel(c.model, hostInfo)
+    const wantOrigin = c.want_origin === 'config' ? 'host' : c.want_origin
+    assert.equal(got.effort, c.want_effort, `shared case ${c.name}: effort mismatch`)
+    assert.equal(got.origin, wantOrigin, `shared case ${c.name}: origin mismatch`)
+  }
+}
+
+// Case L: Part A UI labels for agent default ("Claude Code default" / "Codex default"),
+// OpenCode "last used", unmatched custom name, fallback "Follow host config", and
+// verifying the first row passes NO model argument on launch.
+{
+  const dlg = mountDialog(makeProps(213), async (_m, path) => {
+    if (path === '/api/hosts') return []
+    if (path.includes('/agent-launch-info')) {
+      return {
+        models: {
+          claude: {
+            model: 'claude-opus-5-5',
+            effort: 'high',
+            source: 'default',
+            effort_source: 'config',
+            top_effort: 'high',
+            model_efforts: { 'claude-opus-5-5': 'high' },
+          },
+          codex: {
+            model: 'gpt-6.3-astra',
+            effort: 'medium',
+            source: 'default',
+            effort_source: 'model',
+          },
+          opencode: {
+            model: 'anthropic/custom-unlisted-model',
+            effort: 'high',
+            source: 'recent',
+            effort_source: 'recent',
+          },
+        },
+        preflight: {
+          dir_ok: true,
+          backend: 'herdr',
+          backend_ok: true,
+          agents: { claude: 'installed', codex: 'installed', opencode: 'installed', agy: 'installed' },
+        },
+      }
+    }
+    if (path.includes('kind=claude')) {
+      return {
+        models: [
+          { value: 'opus', label: 'Opus 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'xhigh', value: 'xhigh' }, { level: 'max', value: 'max' }] },
+        ],
+        source: 'detected',
+        can_refresh: false,
+      }
+    }
+    return { models: [], source: 'detected', can_refresh: false }
+  })
+  await new Promise((r) => setTimeout(r, 260))
+  await flush()
+  dlg.render()
+
+  // Claude Code: shows Opus 5.5 + "Claude Code default", effort High + "From host config", never bare Follow host config.
+  const claudeModel = dlg.modelListbox()
+  const claudeEff = dlg.effortListbox()
+  assert.equal(claudeModel.props.value, '')
+  assert.ok(claudeModel.props.options[0].text.includes('Opus 5.5'), `claude default opt: ${claudeModel.props.options[0].text}`)
+  assert.ok(claudeModel.props.options[0].text.includes('newAgent.fromAgentDefault(newAgent.kind.claude)'), `claude origin: ${claudeModel.props.options[0].text}`)
+  assert.ok(!claudeModel.props.options[0].text.includes('newAgent.modelDefault'), 'must not show bare Follow host config when model is known')
+  assert.ok(textOf(claudeModel.props.triggerContent).includes('Opus 5.5'))
+  assert.ok(textOf(claudeModel.props.triggerContent).includes('newAgent.fromAgentDefault(newAgent.kind.claude)'))
+  assert.ok(textOf(claudeEff.props.triggerContent).includes('High'))
+  assert.ok(textOf(claudeEff.props.triggerContent).includes('newAgent.fromHostConfig'))
+  // Launching with first row selected passes NO model or effort argument.
+  const claudeParams = policy.resolveNewAgentLaunchParams({
+    kind: 'claude',
+    modelChoice: claudeModel.props.value,
+    customModel: '',
+    effortChoice: claudeEff.props.value,
+    isCustom: false,
+    cachedModels: [],
+    hostModelRaw: 'claude-opus-5-5',
+  })
+  assert.deepEqual(claudeParams, { model: '', effort: '' })
+
+  // Codex: shows gpt-6.3-astra + "Codex default", effort Medium + "Model default".
+  dlg.selectKind('codex')
+  await flush()
+  dlg.render()
+  const codexModel = dlg.modelListbox()
+  const codexEff = dlg.effortListbox()
+  assert.ok(codexModel.props.options[0].text.includes('gpt-6.3-astra'))
+  assert.ok(codexModel.props.options[0].text.includes('newAgent.fromAgentDefault(newAgent.kind.codex)'))
+  assert.ok(textOf(codexEff.props.triggerContent).includes('Medium'))
+  assert.ok(textOf(codexEff.props.triggerContent).includes('newAgent.effortModelDefault'))
+
+  // OpenCode: unmatched model still shown by name + "Last used".
+  dlg.selectKind('opencode')
+  await flush()
+  dlg.render()
+  const ocModel = dlg.modelListbox()
+  assert.ok(ocModel.props.options[0].text.includes('anthropic/custom-unlisted-model'))
+  assert.ok(ocModel.props.options[0].text.includes('newAgent.fromLastUsed'))
+
+  // Antigravity: no model in launchInfo -> falls back to "Follow host config".
+  dlg.selectKind('agy')
+  await flush()
+  dlg.render()
+  const agyModel = dlg.modelListbox()
+  assert.equal(agyModel.props.options[0].text, 'newAgent.modelDefault')
+  dlg.unmount()
+}
+
 console.log('new agent model auto-fetch & refresh tests: ok')
