@@ -244,6 +244,15 @@ export function TerminalTabs({ current }: { current: string }) {
   // Ones that need a password are said to, not asked for.
   const reopening = useRef(false)
   const pendingKeepTabsRef = useRef<{ running: SessionInfo[]; inst: string | null; signedIn: number } | null>(null)
+  // (Left: what this page still waits for is older than what the page opened next keeps.)
+  const leftRef = useRef(false)
+  useEffect(() => {
+    leftRef.current = false
+    return () => {
+      leftRef.current = true
+      pendingKeepTabsRef.current = null
+    }
+  }, [])
   const instanceRef = useRef<string | null>(null)
   const userRef = useRef<number | undefined>(undefined) // (whose tabs: as the gateway said, with its run)
   const userGen = useRef(-1) // (the sign-in userRef was told in: another since, it is asked again)
@@ -308,7 +317,7 @@ export function TerminalTabs({ current }: { current: string }) {
         const open = choiceOf(s)
         return open && (open.kind === 'tmux' || open.kind === 'herdr') ? [{ id: s.id, host_id: s.host_id, open }] : []
       })
-      if (authGen() !== signedIn) return
+      if (authGen() !== signedIn || leftRef.current) return
       writeKept({ instance: b.instance, user, at: Date.now(), tabs })
     } finally {
       reopening.current = false

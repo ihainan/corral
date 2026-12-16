@@ -1133,6 +1133,7 @@ try {
       userRef: { current: undefined },
       userGen: { current: -1 },
       reopening: { current: false },
+      leftRef: { current: false },
       pendingKeepTabsRef: { current: null },
       mountedReqIdRef: { current: 0 },
       endedAt: { current: new Map() },
@@ -1340,6 +1341,7 @@ try {
       userRef: { current: undefined },
       userGen: { current: -1 },
       reopening: { current: false },
+      leftRef: { current: false },
       pendingKeepTabsRef: { current: null },
       mountedReqIdRef: { current: 0 },
       endedAt: { current: new Map() },
@@ -1547,6 +1549,7 @@ try {
         userRef: { current: 1 },
         userGen: { current: 1 },
         reopening: { current: false },
+        leftRef: { current: false },
         endedAt: { current: new Map() },
         loadRef: { current: () => {} },
         tabsRef: { current: [A, B, C] },
@@ -1870,6 +1873,7 @@ try {
       userGen: { current: -1 },
       reopening: { current: false },
       pendingKeepTabsRef: { current: null },
+      leftRef: { current: false },
       mountedReqIdRef: { current: mountReqSeq },
       endedAt: { current: new Map() },
       loadRef: { current: () => {} },
@@ -1960,6 +1964,22 @@ try {
       'newest list arriving while keepTabs waited for bootstrap must be saved at the end',
     )
     assert.equal(postCalls.length, 0)
+
+    // 3) The page is left while a list still waits for bootstrap: what the page
+    //    opened next has saved meanwhile must stay.
+    bootCalls = 0
+    env.userRef.current = undefined
+    const rLeft = agentsMod.beginSessionsFetch()
+    agentsMod.noteSessions([W1], 5000, { reqId: rLeft, fetchedAt: clk.now(), instance: 'inst-1', signedIn: 1 })
+    applyFeed(mTabs.render())
+    await flushMicro()
+    assert.ok(releaseBoot1, 'the list of the page being left should be waiting for bootstrap')
+    env.leftRef.current = true
+    const savedByNext = { instance: 'inst-1', user: 1, at: clk.now(), tabs: [{ id: W3.id, host_id: 1, open: { kind: 'tmux', name: 'work3' } }] }
+    keptStore = savedByNext
+    releaseBoot1()
+    await flushMicro()
+    assert.equal(keptStore, savedByNext, 'a page already left must not overwrite the tabs saved by the next one')
   })
 
   // R4-2b (P1-2: clock step-back during Retry-After must not stop polling; 1-hour step-back must stay bounded):
@@ -2144,6 +2164,7 @@ try {
         userRef: { current: 1 },
         userGen: { current: 1 },
         reopening: { current: false },
+        leftRef: { current: false },
         pendingKeepTabsRef: { current: null },
         mountedReqIdRef: { current: 0 },
         endedAt: { current: new Map() },
