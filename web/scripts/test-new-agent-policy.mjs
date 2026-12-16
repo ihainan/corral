@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 
@@ -679,16 +682,22 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
 {
   const p = globalThis.__naPolicy
 
-  // Finding 7: best alias
-  const bestRes = p.resolveClaudeAliasModel('best', {})
+  // Finding 7: best alias resolved via host alias_targets
+  const bestRes = p.resolveClaudeAliasModel('best', {}, { best: 'claude-opus-5-5', opus: 'claude-opus-5-5' })
   assert.equal(bestRes.actualModel, 'claude-opus-5-5')
-  const bestEff = p.resolveClaudeEffortForModel('best', {})
+  const bestEff = p.resolveClaudeEffortForModel('best', { alias_targets: { best: 'claude-opus-5-5', opus: 'claude-opus-5-5' } })
   assert.equal(bestEff.effort, 'medium')
-  const bestMapped = p.resolveClaudeAliasModel('best', { opus: 'claude-opus-4-7' })
+  const bestMapped = p.resolveClaudeAliasModel('best', { opus: 'claude-opus-4-7' }, { best: 'claude-opus-4-7', opus: 'claude-opus-4-7' })
   assert.equal(bestMapped.actualModel, 'claude-opus-4-7')
   assert.equal(bestMapped.mappedByEnv, true)
   assert.equal(bestMapped.envVar, 'ANTHROPIC_DEFAULT_OPUS_MODEL')
-  assert.equal(p.resolveClaudeEffortForModel('best', { alias_models: { opus: 'claude-opus-4-7' } }).effort, 'xhigh')
+  assert.equal(
+    p.resolveClaudeEffortForModel('best', {
+      alias_models: { opus: 'claude-opus-4-7' },
+      alias_targets: { best: 'claude-opus-4-7', opus: 'claude-opus-4-7' },
+    }).effort,
+    'xhigh',
+  )
 
   // Finding 8: auto/unset, max_effort, Opus 4.6 xhigh downgrade
   const autoEff = p.resolveClaudeEffortForModel('claude-opus-5-5', {
@@ -768,6 +777,181 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     const norm = p.normalizeLaunchInfoResponse(bad)
     assert.equal(norm.preflight?.preflight_failed, true, `expected preflight_failed for ${JSON.stringify(bad)}`)
   }
+}
+
+// 19. Round 3: one place decides (host alias_targets + raw effort, page looks up and lowers)
+//     Runs internal/web/testdata/claude_launch_matrix.json through BOTH the real host Python
+//     script (agentConfigReadPy) AND newAgentPolicy.ts so both sides agree on one table.
+{
+  const p = policyMod
+  const goMetaPath = fileURLToPath(new URL('../../internal/web/agent_launch_meta.go', import.meta.url))
+  const goMetaSrc = readFileSync(goMetaPath, 'utf8')
+  const pyStart = goMetaSrc.indexOf('const agentConfigReadPy = `')
+  assert.ok(pyStart >= 0, 'could not locate agentConfigReadPy in agent_launch_meta.go')
+  const pyBodyStart = pyStart + 'const agentConfigReadPy = `'.length
+  const pyEnd = goMetaSrc.indexOf('`', pyBodyStart)
+  assert.ok(pyEnd > pyBodyStart, 'unterminated agentConfigReadPy')
+  const pySrc = goMetaSrc.slice(pyBodyStart, pyEnd)
+
+  const matrixPath = fileURLToPath(new URL('../../internal/web/testdata/claude_launch_matrix.json', import.meta.url))
+  const matrix = JSON.parse(readFileSync(matrixPath, 'utf8'))
+  assert.ok(Array.isArray(matrix) && matrix.length >= 15, 'expected non-empty claude_launch_matrix.json')
+
+  const fallbackChoices = [
+    { value: 'opus', label: 'Opus 5.5' },
+    { value: 'sonnet', label: 'Sonnet 5.5' },
+    { value: 'haiku', label: 'Haiku' },
+    { value: 'fable', label: 'Fable 5.2' },
+    { value: 'opus[1m]', label: 'Opus 5.5 (1M)' },
+  ]
+
+  const parsePyOutputToLaunchInfo = (out, nonce) => {
+    const kv = {}
+    const prefix = `${nonce} `
+    for (const rawLine of out.split('\n')) {
+      const line = rawLine.replace(/\r$/, '')
+      if (!line.startsWith(prefix)) continue
+      const rest = line.slice(prefix.length)
+      const eq = rest.indexOf('=')
+      if (eq < 0) continue
+      kv[rest.slice(0, eq)] = rest.slice(eq + 1)
+    }
+    const info = {}
+    if (kv.model_claude) info.model = kv.model_claude
+    if (kv.effort_claude) info.effort = kv.effort_claude
+    if (kv.src_claude) info.source = kv.src_claude
+    if (kv.model_env_claude) info.model_env = kv.model_env_claude
+    if (kv.effort_src_claude) info.effort_source = kv.effort_src_claude
+    if (kv.effort_env_claude) info.effort_env = kv.effort_env_claude
+    if (kv.effort_unset_claude === '1') info.effort_unset = true
+    if (kv.max_effort_claude) info.max_effort = kv.max_effort_claude
+    if (kv.top_effort_claude) info.top_effort = kv.top_effort_claude
+    if (kv.proj_effort_claude) info.project_effort = kv.proj_effort_claude
+    const aliasModels = {}
+    for (const ak of ['fable', 'opus', 'sonnet', 'haiku']) {
+      if (kv[`alias_claude_${ak}`]) aliasModels[ak] = kv[`alias_claude_${ak}`]
+    }
+    if (Object.keys(aliasModels).length > 0) info.alias_models = aliasModels
+    const aliasTargets = {}
+    for (const ak of ['default', 'best', 'opus', 'sonnet', 'haiku', 'fable']) {
+      if (kv[`alias_target_claude_${ak}`]) aliasTargets[ak] = kv[`alias_target_claude_${ak}`]
+    }
+    if (Object.keys(aliasTargets).length > 0) info.alias_targets = aliasTargets
+    const modelEfforts = {}
+    for (const [k, v] of Object.entries(kv)) {
+      if (!k.startsWith('ms_claude_')) continue
+      const sp = v.indexOf(' ')
+      if (sp > 0) modelEfforts[v.slice(0, sp).toLowerCase()] = v.slice(sp + 1)
+    }
+    if (Object.keys(modelEfforts).length > 0) info.model_efforts = modelEfforts
+    return info
+  }
+
+  for (const tc of matrix) {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'corral-r3-matrix-'))
+    try {
+      const home = path.join(tmp, 'home')
+      const proj = path.join(tmp, 'proj')
+      const managed = path.join(tmp, 'managed')
+      mkdirSync(home, { recursive: true })
+      mkdirSync(proj, { recursive: true })
+      mkdirSync(managed, { recursive: true })
+      if (tc.version) {
+        const verDir = path.join(home, '.local', 'share', 'claude', 'versions')
+        const binDir = path.join(home, '.local', 'bin')
+        mkdirSync(verDir, { recursive: true })
+        mkdirSync(binDir, { recursive: true })
+        const verBin = path.join(verDir, tc.version)
+        writeFileSync(verBin, '#!/bin/sh\n', { mode: 0o755 })
+        symlinkSync(verBin, path.join(binDir, 'claude'))
+      }
+      if (tc.user_settings) {
+        mkdirSync(path.join(home, '.claude'), { recursive: true })
+        writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify(tc.user_settings))
+      }
+      if (tc.project_settings) {
+        mkdirSync(path.join(proj, '.claude'), { recursive: true })
+        writeFileSync(path.join(proj, '.claude', 'settings.json'), JSON.stringify(tc.project_settings))
+      }
+      if (tc.managed_settings) {
+        writeFileSync(path.join(managed, 'managed-settings.json'), JSON.stringify(tc.managed_settings))
+      }
+      if (tc.org_default_cache !== undefined) {
+        writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ orgModelDefaultCache: tc.org_default_cache }))
+      }
+      const env = {
+        PATH: `${path.join(home, '.local', 'bin')}:/usr/bin:/bin`,
+        HOME: home,
+        ...(tc.provider === 'foundry' ? { CLAUDE_CODE_USE_FOUNDRY: '1' } : {}),
+        ...(tc.env || {}),
+      }
+      const nonce = 'r3mat'
+      const patchedPy = pySrc.replace("CLAUDE_MANAGED_DIR = '/etc/claude-code'", `CLAUDE_MANAGED_DIR = ${JSON.stringify(managed)}`)
+      const stdout = execFileSync('python3', ['-I', '-c', patchedPy, nonce, proj], { env, encoding: 'utf8' })
+      const hostInfo = parsePyOutputToLaunchInfo(stdout, nonce)
+
+      // Check host expectations
+      assert.equal(hostInfo.model || '', tc.want_host.model, `${tc.name}: host.model`)
+      assert.equal(hostInfo.effort || '', tc.want_host.effort, `${tc.name}: host.effort (raw)`)
+      if (tc.want_host.alias_targets) {
+        assert.ok(hostInfo.alias_targets, `${tc.name}: host must emit alias_targets`)
+        for (const [ak, wantTarget] of Object.entries(tc.want_host.alias_targets)) {
+          assert.equal(hostInfo.alias_targets[ak], wantTarget, `${tc.name}: host.alias_targets[${ak}]`)
+        }
+      }
+
+      // Feed host output directly into page policy functions
+      const pick = tc.pick || { mode: 'default' }
+      const isCustom = pick.mode === 'custom'
+      const modelChoice = pick.mode === 'list' ? pick.value : ''
+      const customModelRaw = isCustom ? pick.value : ''
+      const rawTarget = isCustom ? customModelRaw : modelChoice || hostInfo.model || ''
+      const aliasRes = rawTarget
+        ? p.resolveClaudeAliasModel(rawTarget, hostInfo.alias_models, hostInfo.alias_targets)
+        : { actualModel: '', mappedByEnv: false }
+      assert.equal(aliasRes.actualModel || '', tc.want_page.actual_model, `${tc.name}: page.actual_model`)
+      if (tc.want_page.unknown !== undefined) {
+        assert.equal(Boolean(aliasRes.unknown), tc.want_page.unknown, `${tc.name}: page.unknown`)
+      }
+
+      const effState = p.resolveEffortState({
+        kind: 'claude',
+        modelChoice,
+        isCustom,
+        cachedModels: fallbackChoices,
+        hostModelRaw: hostInfo.model || '',
+        hostEffortRaw: hostInfo.effort || '',
+        hostLaunchInfo: hostInfo,
+        customModelRaw,
+      })
+      assert.equal(effState.disabled, tc.want_page.disabled, `${tc.name}: page.disabled`)
+      if (tc.want_page.disabled_reason) {
+        assert.equal(effState.disabledReason, tc.want_page.disabled_reason, `${tc.name}: page.disabledReason`)
+      }
+      assert.equal(effState.efforts.length, tc.want_page.effort_count, `${tc.name}: page.effort_count`)
+      assert.equal(effState.defaultEffort || '', tc.want_page.effort, `${tc.name}: page.effort`)
+      if (tc.want_page.origin !== undefined) {
+        assert.equal(effState.defaultOrigin || '', tc.want_page.origin, `${tc.name}: page.origin`)
+      }
+      if (tc.want_page.follow_host_fallback !== undefined) {
+        assert.equal(Boolean(effState.followHostFallback), tc.want_page.follow_host_fallback, `${tc.name}: page.followHostFallback`)
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+
+  // Finding 7 (no host answer yet): behaves as before daa75d46 (`best` is NOT unconditionally mapped to Opus 5.5)
+  const preHostBest = p.resolveClaudeAliasModel('best', undefined, undefined)
+  assert.equal(preHostBest.actualModel, 'best', 'Finding 7: without host answer, best must not be mapped to opus')
+  const preHostBestEff = p.resolveEffortState({
+    kind: 'claude',
+    modelChoice: '',
+    isCustom: true,
+    cachedModels: [],
+    customModelRaw: 'best',
+  })
+  assert.equal(preHostBestEff.defaultEffort, 'high', 'Finding 7: without host answer, custom best matches pre-daa75d46 (high)')
 }
 
 console.log('new agent policy tests: ok')

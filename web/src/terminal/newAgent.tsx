@@ -683,8 +683,11 @@ export function NewAgentDialog({
     [sess, activeHostId, herdrs],
   )
   const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
-  const [liveHostCaps, setLiveHostCaps] = useState<{ hostId: number; agents: NonNullable<Host['capabilities']>['agents']; checkedAt: number } | null>(null)
+  const [hostCapsById, setHostCapsById] = useState<
+    Record<number, { agents: NonNullable<Host['capabilities']>['agents']; checkedAt: number }>
+  >({})
   const launchInfoSeq = useRef(0)
+  const lastAppliedSeqByHostRef = useRef<Record<number, number>>({})
   const launchInfoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const launchInfoInFlightRef = useRef<{ sig: string; authGen: number; promise: Promise<AgentLaunchInfoResponse> } | null>(null)
   const launchInfoLoadedRef = useRef<{ sig: string; data: AgentLaunchInfoResponse } | null>(null)
@@ -695,6 +698,20 @@ export function NewAgentDialog({
   const recheckingAgentsRef = useRef(false)
   const [recheckErr, setRecheckErr] = useState('')
   const [copiedGuide, setCopiedGuide] = useState<string | null>(null)
+  const updateHostCapsRecord = (
+    hostId: number,
+    agents: NonNullable<Host['capabilities']>['agents'] | null | undefined,
+    checkedAt: number | undefined,
+  ) => {
+    if (hostId <= 0 || !agents || Object.keys(agents).length === 0) return
+    const nextCheckedAt = typeof checkedAt === 'number' && Number.isFinite(checkedAt) && checkedAt > 0 ? checkedAt : 0
+    if (nextCheckedAt <= 0) return
+    setHostCapsById((prev) => {
+      const cur = prev[hostId]
+      if (cur && nextCheckedAt <= cur.checkedAt) return prev
+      return { ...prev, [hostId]: { agents, checkedAt: nextCheckedAt } }
+    })
+  }
   const recheckHostAgents = async () => {
     if (!activeHostId || recheckingAgents || recheckingAgentsRef.current) return
     cancelPendingStart()
@@ -710,13 +727,7 @@ export function NewAgentDialog({
       const nextHosts = availHostsRef.current.map((h) => (h.id === updated.id ? updated : h))
       setAvailHosts(nextHosts)
       onHostsLoaded?.(nextHosts)
-      if (updated.capabilities?.agents && Object.keys(updated.capabilities.agents).length > 0) {
-        setLiveHostCaps({
-          hostId: updated.id,
-          agents: updated.capabilities.agents,
-          checkedAt: updated.capabilities.checked_at ?? Math.floor(Date.now() / 1000),
-        })
-      }
+      updateHostCapsRecord(updated.id, updated.capabilities?.agents, updated.capabilities?.checked_at)
       // Clear stale preflight and force a fresh /agent-launch-info lookup so
       // previously cached missing CLI entries do not override the fresh probe.
       setLaunchInfo(null)
@@ -801,9 +812,9 @@ export function NewAgentDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeHostId, parent, waitingPreflight])
   const [pinnedInitialKind, setPinnedInitialKind] = useState<Kind | null>(() => initialKind ?? null)
-  const [manualPicked, setManualPicked] = useState<{ hostId: number; kind: Kind } | null>(null)
+  const [manualKindByHost, setManualKindByHost] = useState<Record<number, Kind>>({})
   const pinnedInitialKindRef = useRef<boolean>(!!initialKind)
-  const manualKindHost = useRef<number | null>(initialKind ? (activeHostId || initialHostId || -1) : null)
+  const manualKindByHostRef = useRef<Record<number, Kind>>({})
   const lastKindAutoHostRef = useRef<number>(activeHostId)
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
@@ -811,20 +822,18 @@ export function NewAgentDialog({
   const keepKinds = useMemo<StartableAgentKind[]>(() => {
     const out: StartableAgentKind[] = []
     if (pinnedInitialKind) out.push(pinnedInitialKind)
-    if (manualPicked && (manualPicked.hostId === activeHostId || manualPicked.hostId === -1) && !out.includes(manualPicked.kind)) {
-      out.push(manualPicked.kind)
+    const manualK = (activeHostId > 0 ? manualKindByHost[activeHostId] : undefined) ?? manualKindByHost[-1]
+    if (manualK && !out.includes(manualK)) {
+      out.push(manualK)
     }
     return out
-  }, [pinnedInitialKind, manualPicked, activeHostId])
-  const useLiveForHost =
-    !!liveHostCaps &&
-    liveHostCaps.hostId === activeHostId &&
-    !(
-      typeof currentHost?.capabilities?.checked_at === 'number' &&
-      currentHost.capabilities.checked_at > liveHostCaps.checkedAt
-    )
-  const baseHostAgents = useLiveForHost ? liveHostCaps.agents : currentHost?.capabilities?.agents
-  const baseHostCheckedAt = useLiveForHost ? liveHostCaps.checkedAt : currentHost?.capabilities?.checked_at
+  }, [pinnedInitialKind, manualKindByHost, activeHostId])
+  const propCaps = currentHost?.capabilities
+  const propCheckedAt = typeof propCaps?.checked_at === 'number' && propCaps.checked_at > 0 ? propCaps.checked_at : 0
+  const liveRec = activeHostId > 0 ? hostCapsById[activeHostId] : undefined
+  const useLiveRec = !!liveRec && (liveRec.checkedAt > propCheckedAt || !propCaps?.agents)
+  const baseHostAgents = useLiveRec ? liveRec.agents : propCaps?.agents
+  const baseHostCheckedAt = useLiveRec ? liveRec.checkedAt : propCaps?.checked_at
   const effectiveHostAgents = useMemo(
     () =>
       mergePreflightAgents(
@@ -848,34 +857,43 @@ export function NewAgentDialog({
   useEffect(() => {
     if (waitingPreflight || waitingPreflightRef.current !== null) return
     const hostId = activeHostId
-    const hostChanged = hostId > 0 && lastKindAutoHostRef.current !== hostId
+    const prevHostId = lastKindAutoHostRef.current
+    const hostChanged = hostId > 0 && prevHostId !== hostId
+    const switchedRealHost = hostChanged && prevHostId > 0
     if (hostId > 0) lastKindAutoHostRef.current = hostId
+    if (switchedRealHost && pinnedInitialKindRef.current) {
+      pinnedInitialKindRef.current = false
+      setPinnedInitialKind(null)
+    }
     if (visibleKinds.length === 0) return
     // An explicit initialKind passed when opening the dialog is never overwritten
-    // by default-kind selection; only an explicit user click in this dialog can change it.
+    // on the initial host; only an explicit user click or switching host clears it.
     if (pinnedInitialKindRef.current) return
-    const isManualForHost = manualKindHost.current === hostId || manualKindHost.current === -1
-    if (isManualForHost) {
-      if (manualKindHost.current === -1 && hostId > 0) manualKindHost.current = hostId
-      return
+    if (hostId > 0 && manualKindByHostRef.current[-1] && !manualKindByHostRef.current[hostId]) {
+      manualKindByHostRef.current[hostId] = manualKindByHostRef.current[-1]
+      delete manualKindByHostRef.current[-1]
     }
-    // Auto-pick once when switching to another host.
+    const manualForHost = (hostId > 0 ? manualKindByHostRef.current[hostId] : undefined) ?? manualKindByHostRef.current[-1]
+    const pickFallback = () =>
+      (manualForHost && visibleKinds.includes(manualForHost) ? manualForHost : null) ??
+      pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
     if (hostChanged) {
-      const next = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
+      const next = pickFallback()
       if (next && next !== kind) setKind(next)
       return
     }
-    // On the same host, never change the selected agent unless a confirmed
-    // (non-failed) capability check says the selected agent is missing or broken.
-    // A failed, empty, or unfinished check changes nothing.
-    const kindConfirmedGone =
-      !visibleKinds.includes(kind) &&
-      (effectiveHostAgents?.[kind] === 'missing' || effectiveHostAgents?.[kind] === 'broken')
-    if (kindConfirmedGone) {
-      const next = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
-      if (next && next !== kind) setKind(next)
+    // Once this host's check is done, the selected kind is always one that is shown.
+    // While still pending, switch away only if the selected kind is confirmed missing
+    // and wasn't picked by hand for this host.
+    if (!visibleKinds.includes(kind)) {
+      const kindConfirmedGone =
+        effectiveHostAgents?.[kind] === 'missing' || effectiveHostAgents?.[kind] === 'broken'
+      if (!preflightPending || (kindConfirmedGone && manualForHost !== kind)) {
+        const next = pickFallback()
+        if (next && next !== kind) setKind(next)
+      }
     }
-  }, [activeHostId, visibleKinds, unknownKinds, kind, effectiveHostAgents, waitingPreflight])
+  }, [activeHostId, visibleKinds, unknownKinds, kind, effectiveHostAgents, waitingPreflight, preflightPending])
   const [modelChoice, setModelChoice] = useState<string>('')
   const [customModel, setCustomModel] = useState<string>('')
   const [effortChoice, setEffortChoice] = useState<string>('')
@@ -925,13 +943,14 @@ export function NewAgentDialog({
     targetHostId: number,
   ) => {
     if (!mountedRef.current || authGen() !== startAuthGen) return
+    if (targetHostId > 0) {
+      const lastSeq = lastAppliedSeqByHostRef.current[targetHostId] ?? 0
+      if (seq < lastSeq) return
+      lastAppliedSeqByHostRef.current[targetHostId] = seq
+    }
     const pre = data.preflight
-    if (pre && !pre.preflight_failed && pre.agents && Object.keys(pre.agents).length > 0 && targetHostId > 0) {
-      setLiveHostCaps({
-        hostId: targetHostId,
-        agents: pre.agents,
-        checkedAt: pre.checked_at ?? Math.floor(Date.now() / 1000),
-      })
+    if (pre && !pre.preflight_failed) {
+      updateHostCapsRecord(targetHostId, pre.agents, pre.checked_at)
     }
     if (seq === launchInfoSeq.current) {
       launchInfoLoadedRef.current = { sig, data }
@@ -2977,8 +2996,8 @@ export function NewAgentDialog({
     pinnedInitialKindRef.current = false
     setPinnedInitialKind(null)
     const targetHostId = activeHostId || -1
-    manualKindHost.current = targetHostId
-    setManualPicked({ hostId: targetHostId, kind: k })
+    manualKindByHostRef.current[targetHostId] = k
+    setManualKindByHost((prev) => (prev[targetHostId] === k ? prev : { ...prev, [targetHostId]: k }))
   }
   const selectKind = (k: Kind) => {
     cancelPendingStart()
@@ -3216,7 +3235,7 @@ export function NewAgentDialog({
     : modelChoice
   const selectedAliasMap =
     kind === 'claude' && modelChoice !== '' && modelChoice !== CUSTOM_MODEL
-      ? resolveClaudeAliasModel(modelChoice, hostLaunchModel?.alias_models)
+      ? resolveClaudeAliasModel(modelChoice, hostLaunchModel?.alias_models, hostLaunchModel?.alias_targets)
       : null
   const selectedAliasMapped = !!selectedAliasMap?.mappedByEnv
   const selectedAliasActualDisplay = selectedAliasMapped ? formatClaudeModelDisplay(selectedAliasMap!.actualModel) : ''
@@ -3333,7 +3352,7 @@ export function NewAgentDialog({
         cachedModels.forEach((m, idx) => {
           const display = m.label || m.value
           const autoNote = kind === 'devin' && m.value.toLowerCase() === 'adaptive' ? t('newAgent.modelAutoSelect') : ''
-          const aliasMap = kind === 'claude' ? resolveClaudeAliasModel(m.value, hostLaunchModel?.alias_models) : null
+          const aliasMap = kind === 'claude' ? resolveClaudeAliasModel(m.value, hostLaunchModel?.alias_models, hostLaunchModel?.alias_targets) : null
           const isMapped = !!aliasMap?.mappedByEnv
           const actualDisp = isMapped ? formatClaudeModelDisplay(aliasMap!.actualModel) : ''
           const runsNote = isMapped ? t('newAgent.modelRunsActual', { model: actualDisp }) : ''
@@ -3395,7 +3414,7 @@ export function NewAgentDialog({
               : ''
   const effortDefaultDisplay = effortState.defaultEffort
     ? effortName(effortState.defaultEffort)
-    : t(modelChoice === '' ? 'newAgent.modelDefault' : 'newAgent.effortModelDefault')
+    : t(modelChoice === '' || effortState.followHostFallback ? 'newAgent.modelDefault' : 'newAgent.effortModelDefault')
   const effortDefaultTooltip = (() => {
     if (effortState.defaultOrigin === 'env' && effortState.defaultEnvVar) {
       return `${effortDefaultDisplay} — ${t('newAgent.fromEnvVarNamed', { name: effortState.defaultEnvVar })}`

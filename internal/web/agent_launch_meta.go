@@ -37,6 +37,7 @@ type AgentModelPreview struct {
 	MaxEffort     string            `json:"max_effort,omitempty"`     // Claude maxEffortLevel cap from settings
 	EffortUnset   bool              `json:"effort_unset,omitempty"`   // Claude CLAUDE_CODE_EFFORT_LEVEL=auto|unset
 	AliasModels   map[string]string `json:"alias_models,omitempty"`   // Claude alias ("fable"|"opus"|"sonnet"|"haiku") -> env-mapped model
+	AliasTargets  map[string]string `json:"alias_targets,omitempty"`  // Claude alias ("default"|"best"|"opus"|"sonnet"|"haiku"|"fable") -> resolved model or "unknown"
 	ModelEfforts  map[string]string `json:"model_efforts,omitempty"`  // Claude merged modelSettings[k].effortLevel
 }
 
@@ -94,6 +95,12 @@ func cloneAgentLaunchInfo(in AgentLaunchInfo) AgentLaunchInfo {
 				cp.AliasModels = make(map[string]string, len(v.AliasModels))
 				for ak, av := range v.AliasModels {
 					cp.AliasModels[ak] = av
+				}
+			}
+			if len(v.AliasTargets) > 0 {
+				cp.AliasTargets = make(map[string]string, len(v.AliasTargets))
+				for ak, av := range v.AliasTargets {
+					cp.AliasTargets[ak] = av
 				}
 			}
 			if len(v.ModelEfforts) > 0 {
@@ -194,7 +201,8 @@ var (
 	launchAllowedClaudeEffortEnvVars = map[string]bool{
 		"CLAUDE_CODE_EFFORT_LEVEL": true,
 	}
-	launchClaudeAliases = []string{"fable", "opus", "sonnet", "haiku"}
+	launchClaudeAliases         = []string{"fable", "opus", "sonnet", "haiku"}
+	launchClaudeAliasTargetKeys = []string{"default", "best", "opus", "sonnet", "haiku", "fable"}
 )
 
 // sanitizeLaunchEffort validates a reasoning effort level against the strict
@@ -450,47 +458,54 @@ def parse_toml_simple_key(k_raw):
         return '', False
     return k, True
 
+def scan_toml_array_line(s, depth):
+    """Advance bracket depth across one line of a TOML array (single-line or
+    multi-line), respecting quoted strings, nested brackets, and # comments.
+    Rejects inline tables ({}) and unterminated strings."""
+    in_q = ''
+    esc = False
+    for i, ch in enumerate(s):
+        if in_q == '"':
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_q = ''
+        elif in_q == "'":
+            if ch == "'":
+                in_q = ''
+        else:
+            if ch == '#':
+                break
+            if ch in ('"', "'"):
+                in_q = ch
+            elif ch in ('{', '}'):
+                return -1, False
+            elif ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+                if depth < 0:
+                    return -1, False
+                if depth == 0:
+                    rest = s[i+1:].strip()
+                    if rest and not rest.startswith('#'):
+                        return -1, False
+                    return 0, True
+    if in_q:
+        return -1, False
+    return depth, True
+
 def toml_value_is_simple(v):
-    """Verify an unrelated key's value at top level or in a profile table is a
-    well-formed single-line scalar or closed array (never inline table or
-    unterminated/multi-line value)."""
+    """Verify an unrelated key's scalar value at top level or in a profile table
+    is well-formed (never inline table or unterminated/multi-line value)."""
     v = v.strip()
     if not v or v.startswith('"""') or v.startswith("'''") or v.startswith('{'):
         return False
     if v[0] in ('"', "'"):
         _, ok = parse_toml_string_strict(v)
         return ok
-    if v[0] == '[':
-        # Must close on the same line, with no inline tables or unterminated strings.
-        depth = 0
-        in_q = ''
-        esc = False
-        for i, ch in enumerate(v):
-            if in_q == '"':
-                if esc:
-                    esc = False
-                elif ch == '\\':
-                    esc = True
-                elif ch == '"':
-                    in_q = ''
-            elif in_q == "'":
-                if ch == "'":
-                    in_q = ''
-            else:
-                if ch == '#':
-                    return False
-                if ch in ('"', "'"):
-                    in_q = ch
-                elif ch == '{':
-                    return False
-                elif ch == '[':
-                    depth += 1
-                elif ch == ']':
-                    depth -= 1
-                    if depth == 0:
-                        rest = v[i+1:].strip()
-                        return not rest or rest.startswith('#')
-        return False
     # Strip trailing comment on bare scalar
     body = v.split('#', 1)[0].strip()
     return bool(body and TOML_NUM_BOOL_RE.match(body))
@@ -608,8 +623,16 @@ def parse_codex_toml(raw):
     pm_map, pe_map, pm_reset, pm_bad = {}, {}, {}, {}
     seen_profiles = set()
     sec = ''
+    arr_depth = 0
     for line in text.splitlines():
         line = line.strip()
+        if arr_depth > 0:
+            if not line or line.startswith('#'):
+                continue
+            arr_depth, a_ok = scan_toml_array_line(line, arr_depth)
+            if not a_ok:
+                return '', '', '', False, True, False
+            continue
         if not line or line.startswith('#'):
             continue
         if line.startswith('['):
@@ -692,19 +715,29 @@ def parse_codex_toml(raw):
                         if ce:
                             pe_map[pn] = ce
             else:
-                if not toml_value_is_simple(v_raw):
+                vs = v_raw.strip()
+                if vs.startswith('['):
+                    arr_depth, a_ok = scan_toml_array_line(vs, 0)
+                    if not a_ok:
+                        return '', '', '', False, True, False
+                elif not toml_value_is_simple(v_raw):
                     return '', '', '', False, True, False
         else:
-            # In other tables (e.g. [projects."..."]), ignore normal lines but
-            # reject unclosed quotes or multi-line structures that could hide
-            # subsequent table headers.
+            # In other tables (e.g. [projects."..."], [mcp_servers.x]), track
+            # multi-line arrays and reject unclosed strings that could hide headers.
             if '=' in line:
                 _, v_raw = line.split('=', 1)
                 vs = v_raw.strip()
-                if vs.startswith('"') or vs.startswith("'"):
+                if vs.startswith('['):
+                    arr_depth, a_ok = scan_toml_array_line(vs, 0)
+                    if not a_ok:
+                        return '', '', '', False, True, False
+                elif vs.startswith('"') or vs.startswith("'"):
                     _, ok = parse_toml_string_strict(vs)
                     if not ok:
                         return '', '', '', False, True, False
+    if arr_depth != 0:
+        return '', '', '', False, True, False
     p_found = bool(prof and prof in seen_profiles)
     if prof:
         if prof in pm_map:
@@ -757,8 +790,7 @@ CLAUDE_VERSION_RULES = {
     'alias_fable':          ((2, 1, 321), True),
     'alias_best':           ((2, 1, 321), True),
 }
-CLAUDE_EFFORT_ORDER = ('low', 'medium', 'high', 'xhigh', 'max')
-CLAUDE_EFFORT_RANK = {lvl: i for i, lvl in enumerate(CLAUDE_EFFORT_ORDER)}
+CLAUDE_EFFORT_LEVELS = {'low', 'medium', 'high', 'xhigh', 'max'}
 CLAUDE_ALIAS_RE = re.compile(r'^(best|fable|opus|sonnet|haiku)(\[1m\])?$', re.I)
 CLAUDE_VER_MODEL_RE = re.compile(r'(?:^|[/.])claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2})(?=$|\[|-|@|:))?(?:$|\[|-|@|:)', re.I)
 SEMVER_RE = re.compile(r'^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
@@ -776,53 +808,7 @@ def clean_claude_effort(v):
     if not isinstance(v, str):
         return ''
     s = v.strip().lower()
-    return s if s in CLAUDE_EFFORT_RANK else ''
-
-def claude_supported_efforts(model):
-    m = CLAUDE_VER_MODEL_RE.search(model or '')
-    if not m:
-        return None
-    fam = m.group(1).lower()
-    maj = int(m.group(2))
-    min_v = int(m.group(3)) if m.group(3) else 0
-    if fam == 'fable':
-        return CLAUDE_EFFORT_ORDER
-    if fam == 'opus':
-        if maj > 4 or (maj == 4 and min_v >= 7):
-            return CLAUDE_EFFORT_ORDER
-        if maj == 4 and min_v == 6:
-            return ('low', 'medium', 'high', 'max')
-        return ()
-    if fam == 'sonnet':
-        if maj >= 5:
-            return CLAUDE_EFFORT_ORDER
-        if maj == 4 and min_v == 6:
-            return ('low', 'medium', 'high', 'max')
-        return ()
-    if fam == 'haiku':
-        if maj > 5 or (maj == 5 and min_v >= 5):
-            return CLAUDE_EFFORT_ORDER
-        return ()
-    return ()
-
-def clamp_claude_effort(level, max_effort, model):
-    if not level:
-        return '', False
-    capped = False
-    cur = level
-    if max_effort and cur in CLAUDE_EFFORT_RANK and max_effort in CLAUDE_EFFORT_RANK:
-        if CLAUDE_EFFORT_RANK[cur] > CLAUDE_EFFORT_RANK[max_effort]:
-            cur = max_effort
-            capped = True
-    supported = claude_supported_efforts(model)
-    if supported is not None:
-        if not supported:
-            return '', capped
-        if cur not in supported:
-            cur_rank = CLAUDE_EFFORT_RANK.get(cur, -1)
-            below = [lvl for lvl in supported if CLAUDE_EFFORT_RANK.get(lvl, -1) <= cur_rank]
-            cur = below[-1] if below else ''
-    return cur, capped
+    return s if s in CLAUDE_EFFORT_LEVELS else ''
 
 def claude_ignores_user_effort(model):
     m = CLAUDE_VER_MODEL_RE.search(model or '')
@@ -1006,83 +992,109 @@ for ak, evar in CLAUDE_ALIAS_ENV_VARS.items():
 c_ver = claude_cli_version()
 c_use_foundry = is_truthy_env(claude_env_raw('CLAUDE_CODE_USE_FOUNDRY'))
 
+def resolve_claude_alias(raw_alias):
+    """Single source of truth for Claude alias and account-default resolution on this host.
+    Returns (model, src, model_env, resolved_family), or ('', '', '', '') when unknown."""
+    s = (raw_alias or '').strip()
+    low = s.lower()
+    if low == 'default':
+        if c_read_failed or c_org_default_blocks or c_managed_enforced:
+            return '', '', '', ''
+        adm_raw = claude_env_raw('ANTHROPIC_DEFAULT_MODEL')
+        adm_low = adm_raw.lower()
+        if adm_raw and adm_low not in ('default', 'inherit', 'opusplan', 'haiku') and strip_1m(adm_low) != 'haiku':
+            if not claude_ver_ok('default_model_env', c_ver):
+                return '', '', '', ''
+            adm = clean_model('claude', adm_raw)
+            if not adm:
+                return '', '', '', ''
+            if CLAUDE_ALIAS_RE.match(adm):
+                tm, tsrc, tenv, tfam = resolve_claude_alias(adm)
+                if not tm:
+                    return '', '', '', ''
+                if tsrc == 'env' and tenv:
+                    return tm, 'env', tenv, tfam
+                return tm, 'env', 'ANTHROPIC_DEFAULT_MODEL', tfam
+            return adm, 'env', 'ANTHROPIC_DEFAULT_MODEL', ''
+        # Settle which family is the account-type default FIRST (by provider & version).
+        # ANTHROPIC_DEFAULT_<FAMILY>_MODEL overrides what a family resolves to, never which
+        # family is the default.
+        if c_use_foundry:
+            if not claude_ver_ok('default_foundry', c_ver):
+                return '', '', '', ''
+            def_fam = 'sonnet'
+        else:
+            if not claude_ver_ok('default_opus', c_ver):
+                return '', '', '', ''
+            def_fam = 'opus'
+        return resolve_claude_alias(def_fam)
+
+    if c_read_failed:
+        return '', '', '', ''
+    m_alias = CLAUDE_ALIAS_RE.match(s)
+    if not m_alias:
+        return '', '', '', ''
+    ak = m_alias.group(1).lower()
+    has_1m = bool(m_alias.group(2))
+    if ak == 'best':
+        if not claude_ver_ok('alias_best', c_ver):
+            return '', '', '', ''
+        ak = 'opus'
+    if ak in c_alias_env:
+        target = c_alias_env[ak]
+        cand_m = (target + '[1m]') if (has_1m and not target.lower().endswith('[1m]')) else target
+        return (clean_model('claude', cand_m) or target), 'env', CLAUDE_ALIAS_ENV_VARS[ak], ak
+    if c_use_foundry and ak == 'haiku':
+        target = 'claude-haiku-4-5'
+        return ((target + '[1m]') if has_1m else target), 'default', '', 'haiku'
+    rule_key = f'alias_{ak}_foundry' if (c_use_foundry and ak in ('opus', 'sonnet')) else f'alias_{ak}'
+    if claude_ver_ok(rule_key, c_ver):
+        target = CLAUDE_BUILTIN_ALIASES[ak]
+        return ((target + '[1m]') if has_1m else target), 'default', '', ak
+    return '', '', '', ''
+
 c_raw_model = ''
 cm = ''
 c_src = ''
 c_model_env = ''
+c_resolved_alias = ''
 am_env = claude_env_model('ANTHROPIC_MODEL')
 if am_env:
     c_raw_model = am_env
-    c_src = 'env'
-    c_model_env = 'ANTHROPIC_MODEL'
+    if CLAUDE_ALIAS_RE.match(am_env):
+        tm, tsrc, tenv, tfam = resolve_claude_alias(am_env)
+        if tm:
+            cm = tm
+            c_resolved_alias = tfam
+            c_src = 'env'
+            c_model_env = tenv if (tsrc == 'env' and tenv) else 'ANTHROPIC_MODEL'
+    else:
+        cm = am_env
+        c_src = 'env'
+        c_model_env = 'ANTHROPIC_MODEL'
 elif c_top_model:
     c_raw_model = c_top_model
-    c_src = 'config'
-elif not c_read_failed and not c_org_default_blocks and not c_managed_enforced:
-    adm_raw = claude_env_raw('ANTHROPIC_DEFAULT_MODEL')
-    adm_low = adm_raw.lower()
-    if adm_raw and adm_low not in ('default', 'inherit', 'opusplan', 'haiku') and strip_1m(adm_low) != 'haiku':
-        if claude_ver_ok('default_model_env', c_ver):
-            adm = clean_model('claude', adm_raw)
-            if adm:
-                c_raw_model = adm
+    if CLAUDE_ALIAS_RE.match(c_top_model):
+        tm, tsrc, tenv, tfam = resolve_claude_alias(c_top_model)
+        if tm:
+            cm = tm
+            c_resolved_alias = tfam
+            if tsrc == 'env' and tenv:
                 c_src = 'env'
-                c_model_env = 'ANTHROPIC_DEFAULT_MODEL'
-        # Otherwise version is unknown or < 2.1.236 while ANTHROPIC_DEFAULT_MODEL matters: no guess.
+                c_model_env = tenv
+            else:
+                c_src = 'config'
     else:
-        if c_use_foundry:
-            if 'sonnet' in c_alias_env:
-                cm = c_alias_env['sonnet']
-                c_src = 'env'
-                c_model_env = CLAUDE_ALIAS_ENV_VARS['sonnet']
-            elif claude_ver_ok('default_foundry', c_ver):
-                cm = CLAUDE_BUILTIN_ALIASES['sonnet']
-                c_src = 'default'
-        else:
-            if 'opus' in c_alias_env:
-                cm = c_alias_env['opus']
-                c_src = 'env'
-                c_model_env = CLAUDE_ALIAS_ENV_VARS['opus']
-            elif claude_ver_ok('default_opus', c_ver):
-                cm = CLAUDE_BUILTIN_ALIASES['opus']
-                c_src = 'default'
+        cm = c_top_model
+        c_src = 'config'
+else:
+    cm, c_src, c_model_env, c_resolved_alias = resolve_claude_alias('default')
 
-c_resolved_alias = ''
-if c_raw_model:
-    cm = c_raw_model
-    m_alias = CLAUDE_ALIAS_RE.match(c_raw_model)
-    if m_alias:
-        ak = m_alias.group(1).lower()
-        has_1m = bool(m_alias.group(2))
-        if ak == 'best':
-            if not claude_ver_ok('alias_best', c_ver):
-                cm = ''
-                c_src = ''
-                c_model_env = ''
-                ak = ''
-            else:
-                ak = 'opus'
-        if ak:
-            c_resolved_alias = ak
-            if ak in c_alias_env:
-                target = c_alias_env[ak]
-                cand_m = (target + '[1m]') if (has_1m and not target.lower().endswith('[1m]')) else target
-                cm = clean_model('claude', cand_m) or target
-                c_src = 'env'
-                c_model_env = CLAUDE_ALIAS_ENV_VARS[ak]
-            elif c_use_foundry and ak == 'haiku':
-                cm = ''
-                c_src = ''
-                c_model_env = ''
-            else:
-                rule_key = f'alias_{ak}_foundry' if (c_use_foundry and ak in ('opus', 'sonnet')) else f'alias_{ak}'
-                if claude_ver_ok(rule_key, c_ver):
-                    target = CLAUDE_BUILTIN_ALIASES[ak]
-                    cm = (target + '[1m]') if has_1m else target
-                else:
-                    cm = ''
-                    c_src = ''
-                    c_model_env = ''
+c_alias_targets = {}
+if not c_read_failed:
+    for ak in ('default', 'best', 'opus', 'sonnet', 'haiku', 'fable'):
+        tm, _, _, _ = resolve_claude_alias(ak)
+        c_alias_targets[ak] = tm if tm else 'unknown'
 
 ce = ''
 c_eff_src = ''
@@ -1117,19 +1129,7 @@ elif cm:
             ce = claude_model_default_effort(cm)
             c_eff_src = 'model'
 
-if ce and not c_eff_unset:
-    clamped, capped = clamp_claude_effort(ce, c_max_effort, cm)
-    if not clamped:
-        ce = ''
-        c_eff_src = ''
-        c_eff_env = ''
-    else:
-        ce = clamped
-        if capped:
-            c_eff_src = 'config'
-            c_eff_env = ''
-
-if cm or ce or c_eff_unset or c_max_effort or c_user_effort or c_proj_effort or c_alias_env or c_model_efforts:
+if cm or ce or c_eff_unset or c_max_effort or c_user_effort or c_proj_effort or c_alias_env or c_alias_targets or c_model_efforts:
     emit('model_claude', cm)
     emit('effort_claude', ce)
     if c_src:
@@ -1147,6 +1147,9 @@ if cm or ce or c_eff_unset or c_max_effort or c_user_effort or c_proj_effort or 
     for ak in ('fable', 'opus', 'sonnet', 'haiku'):
         if ak in c_alias_env:
             emit('alias_claude_' + ak, c_alias_env[ak])
+    for ak in ('default', 'best', 'opus', 'sonnet', 'haiku', 'fable'):
+        if ak in c_alias_targets:
+            emit('alias_target_claude_' + ak, c_alias_targets[ak])
     ms_idx = 0
     for mk, me in c_model_efforts.items():
         if ms_idx >= 32:
@@ -1636,6 +1639,8 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 	}
 	if len(agents) > 0 {
 		info.Preflight.Agents = agents
+	} else {
+		info.Preflight.CheckedAt = 0
 	}
 
 	models := map[string]AgentModelPreview{}
@@ -1677,6 +1682,25 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 				aliasModels[ak] = av
 			}
 		}
+		var aliasTargets map[string]string
+		for _, ak := range launchClaudeAliasTargetKeys {
+			rawT := strings.TrimSpace(kv["alias_target_claude_"+ak])
+			if rawT == "" {
+				continue
+			}
+			var cleanT string
+			if strings.EqualFold(rawT, "unknown") {
+				cleanT = "unknown"
+			} else {
+				cleanT = sanitizeLaunchModel("claude", rawT)
+			}
+			if cleanT != "" {
+				if aliasTargets == nil {
+					aliasTargets = map[string]string{}
+				}
+				aliasTargets[ak] = cleanT
+			}
+		}
 		var modelEfforts map[string]string
 		for key, rawVal := range kv {
 			if !strings.HasPrefix(key, "ms_claude_") {
@@ -1695,7 +1719,7 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 				modelEfforts[strings.ToLower(mk)] = me
 			}
 		}
-		if m == "" && e == "" && !effUnset && maxEff == "" && topEff == "" && projEff == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
+		if m == "" && e == "" && !effUnset && maxEff == "" && topEff == "" && projEff == "" && len(aliasModels) == 0 && len(aliasTargets) == 0 && len(modelEfforts) == 0 {
 			continue
 		}
 		src := ""
@@ -1732,6 +1756,7 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 			MaxEffort:     maxEff,
 			EffortUnset:   effUnset,
 			AliasModels:   aliasModels,
+			AliasTargets:  aliasTargets,
 			ModelEfforts:  modelEfforts,
 		}
 	}
@@ -1770,10 +1795,14 @@ func (s *Server) fetchAgentLaunchInfo(ctx context.Context, sess *term.Session, d
 
 	// Read cached host capabilities to decide whether CLI presence needs re-checking.
 	var cachedAgents map[string]string
+	var capsCheckedAt int64
 	capsFresh := false
 	if s.store != nil && sess.HostID > 0 {
 		if h, err := s.store.Host(ctx, sess.OwnerID, sess.HostID); err == nil && h != nil {
 			cachedAgents, capsFresh = hostAgentCapsFresh(h.Capabilities, now)
+			if h.Capabilities != nil && h.Capabilities.CheckedAt > 0 {
+				capsCheckedAt = h.Capabilities.CheckedAt
+			}
 		}
 	}
 
@@ -1785,14 +1814,15 @@ func (s *Server) fetchAgentLaunchInfo(ctx context.Context, sess *term.Session, d
 				Backend:         backend,
 				BackendOK:       backend != "none",
 				PreflightFailed: true,
-				CheckedAt:       now.Unix(),
 			},
 		}
 		if backend == "none" {
 			res.Preflight.BackendError = "no_mux"
 		}
-		// Never leak stale (>5m) cached "missing" states when live preflight failed.
+		// Never leak stale (>5m) cached "missing" states when live preflight failed,
+		// and preserve the cached check's real CheckedAt instead of stamping now.
 		if capsFresh && len(cachedAgents) > 0 {
+			res.Preflight.CheckedAt = capsCheckedAt
 			res.Preflight.Agents = make(map[string]string, len(cachedAgents))
 			for k, v := range cachedAgents {
 				if agentKinds[k] {
@@ -1878,10 +1908,12 @@ func (s *Server) fetchAgentLaunchInfo(ctx context.Context, sess *term.Session, d
 		return fallbackFailed()
 	}
 	var seedAgents map[string]string
+	agentsCheckedAt := now.Unix()
 	if capsFresh && !checkAgents {
 		seedAgents = cachedAgents
+		agentsCheckedAt = capsCheckedAt
 	}
-	info, ok := parseAgentLaunchInfoOutput(string(res.Out), nonce, backend, seedAgents, now.Unix())
+	info, ok := parseAgentLaunchInfoOutput(string(res.Out), nonce, backend, seedAgents, agentsCheckedAt)
 	if !ok {
 		return fallbackFailed()
 	}
