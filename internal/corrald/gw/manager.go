@@ -120,6 +120,12 @@ type ManagerConfig struct {
 	AfterRetryOpCreate       func(hostID int64)
 	AfterLiveAttachHello     func(hostID int64)
 	AfterConnectOpCheck      func(hostID int64)
+	AfterRollbackReconnect   func(fp, sshUser string)
+	BeforeRecoveryDefer      func(fp, sshUser string)
+	AfterDisconnectReturn    func(fp, sshUser string, c *Client)
+	BeforeManifestReview     func(fp, sshUser string, hello *proto.HelloResult)
+	AfterManifestReview      func(fp, sshUser string, hello *proto.HelloResult)
+	OnLaneWait               func(fp, sshUser string)
 }
 
 // API view types matching web/src/corraldLogic.ts.
@@ -5091,6 +5097,9 @@ func (m *Manager) monitorConn(sc *sharedConn, client *Client) {
 				return
 			}
 			m.handleUnexpectedDisconnect(sc)
+			if m.cfg.AfterDisconnectReturn != nil {
+				m.cfg.AfterDisconnectReturn(sc.key.Fingerprint, sc.key.Username, client)
+			}
 			return
 		case <-ticker.C:
 			sc.mu.Lock()
@@ -5283,6 +5292,9 @@ func (m *Manager) handleUnexpectedDisconnect(sc *sharedConn) {
 			m.policyMu.RUnlock()
 			m.scheduleWatchReconcile(sc)
 			m.notifyCoverageForConn(sc)
+			if m.cfg.BeforeRecoveryDefer != nil {
+				m.cfg.BeforeRecoveryDefer(sc.key.Fingerprint, sc.key.Username)
+			}
 			return
 		}
 		if m.AdminDisabled() {
@@ -5416,6 +5428,9 @@ func (m *Manager) attemptPostUpdateRollback(
 	}
 	if err := m.reconnectSharedConnForHost(rctx, sc, sshClient, own, matchedHostID); err != nil {
 		return false
+	}
+	if m.cfg.AfterRollbackReconnect != nil {
+		m.cfg.AfterRollbackReconnect(sc.key.Fingerprint, sc.key.Username)
 	}
 
 	// Use the actual running daemon's hello version/release for DB state & banner.

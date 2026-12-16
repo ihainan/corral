@@ -1911,6 +1911,12 @@ func (m *Manager) reviewRunningManifestAfterReconnect(sc *sharedConn, hello *pro
 	if m == nil || m.store == nil || sc == nil || hello == nil || m.AdminDisabled() {
 		return
 	}
+	if m.cfg.BeforeManifestReview != nil {
+		m.cfg.BeforeManifestReview(sc.key.Fingerprint, sc.key.Username, hello)
+	}
+	if m.cfg.AfterManifestReview != nil {
+		defer m.cfg.AfterManifestReview(sc.key.Fingerprint, sc.key.Username, hello)
+	}
 	hostIDs := m.sharedGroupHostIDs(sc, 0)
 	if len(hostIDs) == 0 {
 		return
