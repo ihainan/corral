@@ -292,6 +292,34 @@ func TestRound3Repro_Item6_AfterEnter5And16Become27AfterEnter(t *testing.T) {
 			t.Fatalf("exit=%d stage=%q reason=%q, want exit 27 stage=after_enter (never exit 16 not_submitted)", res.Exit, res.Stage, res.Reason)
 		}
 	})
+
+	t.Run("pane_moved_after_enter", func(t *testing.T) {
+		h.reset(sid, "idle", "", claudeBoxScreen(""))
+		h.setOnAfterPaste(func(text string) {
+			h.setScreen(claudeBoxScreen(text))
+		})
+		var enterCount atomic.Int32
+		h.setOnAfterKey(func(key string) {
+			if key == "Enter" {
+				enterCount.Add(1)
+			}
+		})
+		h.setOnQuery(func(_ int, kind string, _ context.Context) *fakeTmuxResp {
+			if enterCount.Load() == 1 && kind == "pane_identity" {
+				return &fakeTmuxResp{Out: []byte("505 $9 %1\n")}
+			}
+			return nil
+		})
+
+		res := h.ps.Send(context.Background(), h.baseTextParams("hello", "free"))
+		_, keys := h.writes()
+		if len(keys) != 1 || keys[0] != "Enter" {
+			t.Fatalf("keys=%v, want [Enter]", keys)
+		}
+		if res.Exit != exitCheckFailedTyped || res.Stage != "after_enter" {
+			t.Fatalf("exit=%d stage=%q reason=%q, want exit 27 stage=after_enter (never a plain pane_moved)", res.Exit, res.Stage, res.Reason)
+		}
+	})
 }
 
 // Review2 Item 7: After first Enter, a missed read stops immediately (returns 0,

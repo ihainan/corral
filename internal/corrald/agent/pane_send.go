@@ -1933,7 +1933,7 @@ func (r *gatedRun) taken() int {
 
 func (r *gatedRun) takenResult(code int) proto.PaneSendResult {
 	switch code {
-	case exitCheckFailedTyped, 5, 13, 14, 15, 16, 19:
+	case exitCheckFailedTyped, exitTmuxPaneMoved, 5, 13, 14, 15, 16, 19:
 		return r.refusalResult(exitCheckFailedTyped, "after_enter", 0, 0, "typed_check_failed", nil)
 	default:
 		return proto.PaneSendResult{Exit: code}
