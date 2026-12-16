@@ -16,12 +16,15 @@ import {
 } from 'lucide-react'
 import {
   api,
+  authGen,
   errorText,
+  onAuthChange,
   type Host,
   type HostCapabilities,
   type HostDiagItem,
   type HostDiagnostics,
 } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { hasKey, relTime, t, type I18nKey } from '../i18n'
 import { navigate } from '../router'
 import { AppLink } from '../components/AppLink'
@@ -503,17 +506,23 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
       const res = await api<ProbeResponse>('POST', `/api/hosts/${targetHost.id}/probe`, undefined, { timeoutMs: 60000 })
       if (reqSeqRef.current !== seq) return
       if (res.host) {
+        hostRef.current = res.host
         setHost(res.host)
+        setFailed(false)
+        hostCtlRef.current?.markLoaded()
       } else if (res.diagnostics || res.capabilities) {
-        setHost((cur) =>
-          cur
+        setHost((cur) => {
+          const next = cur
             ? {
                 ...cur,
                 capabilities: res.capabilities ?? cur.capabilities,
                 diagnostics: res.diagnostics ?? cur.diagnostics,
               }
-            : cur,
-        )
+            : cur
+          hostRef.current = next
+          return next
+        })
+        hostCtlRef.current?.markLoaded()
       }
       if (!res.ok) {
         setProbeError(checkText(res, targetHost.auth))
@@ -530,28 +539,17 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
     }
   }, [])
 
+  const hostRef = useRef<Host | null>(null)
+  const toastRef = useRef(toast)
+  toastRef.current = toast
+  const runProbeRef = useRef(runProbe)
+  runProbeRef.current = runProbe
+  const hostCtlRef = useRef<LoadRetryController | null>(null)
+
   const load = useCallback(() => {
-    const seq = ++reqSeqRef.current
-    probingRef.current = false
     setFailed(false)
-    setProbeError('')
-    setProbing(false)
-    setAutoProbing(false)
-    api<Host>('GET', '/api/hosts/' + id)
-      .then((h) => {
-        if (reqSeqRef.current !== seq) return
-        setHost(h)
-        if (autoProbedIdRef.current !== h.id && shouldAutoProbeHost(h)) {
-          autoProbedIdRef.current = h.id
-          void runProbe(h, seq, true)
-        }
-      })
-      .catch((e) => {
-        if (reqSeqRef.current !== seq) return
-        toast(errorText(e), true)
-        setFailed(true)
-      })
-  }, [id, runProbe, toast])
+    hostCtlRef.current?.retryNow()
+  }, [])
 
   useEffect(() => {
     if (!Number.isFinite(id) || id <= 0) {
@@ -559,13 +557,48 @@ export function HostDiagnosticsPage({ id }: { id: number }) {
       return
     }
     autoProbedIdRef.current = null
+    hostRef.current = null
     setHost(null)
-    load()
+    setFailed(false)
+    setProbeError('')
+    setProbing(false)
+    setAutoProbing(false)
+    probingRef.current = false
+    const seq = ++reqSeqRef.current
+    const ctl = createLoadRetryController<Host>({
+      load: (signal) => api<Host>('GET', '/api/hosts/' + id, undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => hostRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (h) => {
+        if (reqSeqRef.current !== seq) return
+        if (!h || typeof h !== 'object' || typeof h.id !== 'number') throw new Error('invalid host payload')
+        hostRef.current = h
+        setHost(h)
+        setFailed(false)
+        if (autoProbedIdRef.current !== h.id && shouldAutoProbeHost(h)) {
+          autoProbedIdRef.current = h.id
+          void runProbeRef.current(h, seq, true)
+        }
+      },
+      onError: ({ error: e, initial }) => {
+        if (reqSeqRef.current !== seq) return
+        if (initial) {
+          toastRef.current(errorText(e), true)
+          setFailed(true)
+        }
+      },
+    })
+    hostCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
     return () => {
       reqSeqRef.current++
       probingRef.current = false
+      unbind()
+      if (hostCtlRef.current === ctl) hostCtlRef.current = null
     }
-  }, [id, load])
+  }, [id])
 
   const recheck = () => {
     if (!host || probingRef.current) return

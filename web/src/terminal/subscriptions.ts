@@ -174,10 +174,11 @@ export function startSubscriptionRefreshPoll(opts: SubscriptionPollOpts): () => 
             schedule()
           }
         },
-        () => {
+        (err) => {
           inFlight = false
           if (stopped) return
-          if (now() - startedAt >= maxMs) {
+          const st = typeof err === 'object' && err !== null ? (err as { status?: unknown }).status : undefined
+          if (st === 401 || st === 403 || st === 404 || now() - startedAt >= maxMs) {
             stop(true)
           } else {
             schedule()

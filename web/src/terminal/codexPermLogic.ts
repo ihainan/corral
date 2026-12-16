@@ -169,7 +169,7 @@ function parseDecisions(raw: unknown): { decisions: CodexDecisionOption[]; fallb
   const seen = new Set<string>()
   for (const item of raw) {
     if (typeof item !== 'string') continue
-    const opt = WIRE_TO_OPTION[item]
+    const opt = Object.hasOwn(WIRE_TO_OPTION, item) ? WIRE_TO_OPTION[item] : undefined
     if (opt && !seen.has(opt.behavior)) {
       seen.add(opt.behavior)
       out.push(opt)

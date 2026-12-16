@@ -129,7 +129,7 @@ export function useClaudeCard(sid: string, key: string, turnKey: string, body: (
         if (after.pending?.id === started.pressId) looker.pressed()
       } catch (e) {
         const code = e instanceof ApiError ? e.code : ''
-        const msg = e instanceof ApiError && REFUSED[e.code] ? t(REFUSED[e.code]) : errorText(e)
+        const msg = e instanceof ApiError && Object.hasOwn(REFUSED, e.code) ? t(REFUSED[e.code]) : errorText(e)
         update((s) => failCardPress(s, started.pressId, code, msg))
         if (isPaneOwnershipErrorCode(code)) readSessionsNow()
         if (code === 'card_changed' || code === 'screen_changed') looker.look()
@@ -195,7 +195,7 @@ export function CardNotice({
     if (error) setOpen(true)
   }, [error, errorSeq])
   const busy = !!busyKey
-  const tag = card.tag ? (TAGS[card.tag] ? t(TAGS[card.tag]) : card.tag) : ''
+  const tag = card.tag ? (Object.hasOwn(TAGS, card.tag) ? t(TAGS[card.tag]) : card.tag) : ''
   const first = card.text.split('\n')[0]
   const why = stale ? t('card.stale') : !card.actionable ? t('card.unreadable') : !card.empty ? t('card.typed') : ''
   const state = card.state === 'making' ? t('card.making') : card.state === 'folded' ? t('card.folded') : ''
@@ -229,7 +229,7 @@ export function CardNotice({
                       void onPress(c.key, c.label)
                     }}
                   >
-                    {pressing ? t('card.sending') : LABELS[c.label] ? t(LABELS[c.label]) : c.label}
+                    {pressing ? t('card.sending') : Object.hasOwn(LABELS, c.label) ? t(LABELS[c.label]) : c.label}
                   </button>
                 )
               })}

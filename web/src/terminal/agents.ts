@@ -418,6 +418,10 @@ export function sessionsUpdateSeq(): number {
   return listUpdateSeq
 }
 
+export function latestSessions(): SessionInfo[] | null {
+  return rawList ? [...rawList] : null
+}
+
 export function noteSessions(all: SessionInfo[] | null, at = 0, reqSeq?: number): boolean {
   if (all === null) {
     if (reqSeq !== undefined && listUpdateSeq !== reqSeq) return false

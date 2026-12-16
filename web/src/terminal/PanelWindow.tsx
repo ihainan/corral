@@ -41,12 +41,12 @@ function keyOf(e: React.KeyboardEvent): string | null {
   if (e.altKey || e.metaKey || e.ctrlKey || e.nativeEvent.isComposing || e.keyCode === 229) return null
   const named: Record<string, string> = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Enter: 'enter', Escape: 'esc', Backspace: 'backspace', ' ': 'space' }
   if (e.key === 'Tab') return e.shiftKey ? 'shift+tab' : 'tab'
-  if (named[e.key]) return named[e.key]
+  if (Object.hasOwn(named, e.key)) return named[e.key]
   return /^[A-Za-z0-9._/]$/.test(e.key) ? e.key : null
 }
 
 const KEY_WORD: Record<string, string> = Object.fromEntries([...TOUCH_KEYS.map((k) => [k.id, k.label]), ['shift+tab', 'Shift+Tab'], ['backspace', 'Backspace']])
-const keyWord = (k: string) => KEY_WORD[k] ?? k
+const keyWord = (k: string) => (Object.hasOwn(KEY_WORD, k) ? KEY_WORD[k] : k)
 const NOTICE_LABELS: Record<string, I18nKey> = {
   continue: 'notice.act.continue',
   confirm: 'notice.act.confirm',
@@ -56,7 +56,8 @@ const NOTICE_LABELS: Record<string, I18nKey> = {
   'leave for accept edits mode and stop': 'notice.act.leaveAuto',
 }
 const noticeLabel = (a: NoticeAction) => {
-  const k = NOTICE_LABELS[a.hint.toLowerCase()]
+  const lower = a.hint.toLowerCase()
+  const k = Object.hasOwn(NOTICE_LABELS, lower) ? NOTICE_LABELS[lower] : undefined
   return k ? t(k) : a.hint.charAt(0).toUpperCase() + a.hint.slice(1)
 }
 const URL_PART = /(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g

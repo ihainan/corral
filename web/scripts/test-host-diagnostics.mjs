@@ -55,7 +55,15 @@ export const Zap = mk('zap')
 
 const apiStubUrl = `data:text/javascript;base64,${Buffer.from(
   `export const api = async () => ({})
+export const authGen = () => 0
 export const errorText = (e) => String(e)
+export const onAuthChange = () => () => {}
+`,
+).toString('base64')}`
+
+const loadRetryStubUrl = `data:text/javascript;base64,${Buffer.from(
+  `export const bindLoadRetryBrowserEvents = () => () => {}
+export const createLoadRetryController = () => ({ trigger() {}, retryNow() {}, onVisibilityChange() {}, onOnline() {}, markLoaded() {}, reset() {}, cancel() {}, nextPollDelay: (ms) => ms, isAutoRetrying: () => false, isFatalStopped: () => false, isInFlight: () => false })
 `,
 ).toString('base64')}`
 
@@ -102,6 +110,7 @@ const pageUrl = loadTs(
     react: reactStubUrl,
     'lucide-react': lucideStubUrl,
     '../api': apiStubUrl,
+    '../loadRetry': loadRetryStubUrl,
     '../i18n': i18nUrl,
     '../router': routerStubUrl,
     '../components/AppLink': appLinkStubUrl,

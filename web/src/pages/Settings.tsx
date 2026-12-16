@@ -69,7 +69,8 @@ import {
   XCircle,
 } from 'lucide-react'
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
-import { api, ApiError, authGen, errorText, type Me, type PersonalAccessToken } from '../api'
+import { api, ApiError, authGen, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
+import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
 import { registerDraftCheck, reloadPage } from '../leaveGuard'
 import { setPrefs, setPrefsNow, syncUserLang, usePrefs } from '../prefs'
@@ -118,6 +119,7 @@ import {
   formatWebhookChannelLabel,
   formatWebhookEntrySummary,
   getWebhookChannelMeta,
+  hasAnyWebhookEdits,
   isWebhookChannelOfficialBlocked,
   isWebhookFormDirty,
   resolveChannelFillUrl,
@@ -138,7 +140,7 @@ import { ssoErrorText } from './Auth'
 import { CustomKeysSection } from './CustomKeys'
 import { playChime } from '../terminal/chime'
 import { setScreenReader, useScreenReader } from '../terminal/screenReader'
-import { fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, translateDisclosureHost, useTranslateConfig, type TranslateConfig, type TranslateMode } from '../terminal/thoughtTranslate'
+import { applyTranslateConfig, beginTranslateConfigFetch, fetchUserTranslateModels, saveTranslateConfig, testTranslateConfig, TRANSLATE_LANGS, translateDisclosureHost, useTranslateConfig, type TranslateConfig, type TranslateFetchToken, type TranslateMode } from '../terminal/thoughtTranslate'
 import { refreshSpeechConfig } from '../speech/api'
 import {
   buildUserConnectionModelsPayload,
@@ -276,37 +278,62 @@ type PushView = PushState | 'loading' | 'load-failed' | 'unregistered'
 
 function usePushInfo() {
   const [info, setInfo] = useState<PushInfo | null>(null)
+  const infoRef = useRef<PushInfo | null>(null)
   const [view, setView] = useState<PushView>('loading')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const ctlRef = useRef<LoadRetryController | null>(null)
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(() => {
     setError('')
-    let i: PushInfo
-    try {
-      i = await api<PushInfo>('GET', '/api/push')
-    } catch {
-      setView('load-failed')
-      return
-    }
-    setInfo(i)
-    if (!i.enabled) {
-      setView('off')
-      return
-    }
-    const st = await pushState().catch((): PushState => 'unsupported')
-    // A subscription that exists in the browser but not on the server for
-    // this account would never deliver, so confirm it before saying "on".
-    if (st === 'on' && !(await syncPush())) {
-      setView('unregistered')
-      return
-    }
-    setView(st)
+    ctlRef.current?.retryNow()
+  }, [])
+  const reload = useCallback(() => {
+    setError('')
+    ctlRef.current?.reload()
   }, [])
 
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    let alive = true
+    const ctl = createLoadRetryController<PushInfo>({
+      load: (signal) => api<PushInfo>('GET', '/api/push', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => infoRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (i) => {
+        if (!i || typeof i !== 'object' || typeof i.enabled !== 'boolean') throw new Error('invalid push payload')
+        infoRef.current = i
+        setInfo(i)
+        if (!i.enabled) {
+          setView('off')
+          return
+        }
+        void pushState()
+          .catch((): PushState => 'unsupported')
+          .then(async (st) => {
+            if (!alive) return
+            // A subscription that exists in the browser but not on the server for
+            // this account would never deliver, so confirm it before saying "on".
+            if (st === 'on' && !(await syncPush())) {
+              if (alive) setView('unregistered')
+              return
+            }
+            if (alive) setView(st)
+          })
+      },
+      onError: ({ initial }) => {
+        if (initial) setView('load-failed')
+      },
+    })
+    ctlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      alive = false
+      unbind()
+      if (ctlRef.current === ctl) ctlRef.current = null
+    }
+  }, [])
 
   const run = useCallback(async (fn: () => Promise<unknown>, failText: string) => {
     if (busy) return
@@ -321,7 +348,7 @@ function usePushInfo() {
     }
   }, [busy])
 
-  return { info, view, busy, error, refresh, run }
+  return { info, view, busy, error, refresh, reload, run }
 }
 
 function useSearchItemFocus(
@@ -386,7 +413,7 @@ type ImmediateTranslatePatch = {
 
 function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
   const toast = useToast()
-  const { config, refresh } = useTranslateConfig()
+  const { config, refresh } = useTranslateConfig({ autoFetch: false })
   const [enabled, setEnabled] = useState<boolean>(() => Boolean(config?.enabled))
   const [mode, setMode] = useState<TranslateMode>(() => (config?.mode === 'summarize' ? 'summarize' : 'translate'))
   const [targetLang, setTargetLang] = useState<string>(() => config?.target_lang || 'zh-CN')
@@ -469,9 +496,29 @@ function TranslateSettingsCard({ onDirty }: { onDirty: (d: boolean) => void }) {
 
   useEffect(() => onDirty(connDirty), [connDirty, onDirty])
   useEffect(() => () => onDirty(false), [onDirty])
+  const translateLoadedRef = useRef(config !== null)
+  translateLoadedRef.current = config !== null
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    let reqToken: TranslateFetchToken = beginTranslateConfigFetch()
+    const ctl = createLoadRetryController<TranslateConfig>({
+      load: (signal) => {
+        reqToken = beginTranslateConfigFetch()
+        return api<TranslateConfig>('GET', '/api/me/translate', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true })
+      },
+      hasData: () => translateLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (c) => {
+        if (!c || typeof c !== 'object') throw new Error('invalid translate payload')
+        translateLoadedRef.current = true
+        applyTranslateConfig(c, reqToken)
+      },
+      onError: () => {},
+    })
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => unbind()
+  }, [])
   useEffect(() => () => queueRef.current?.reset(), [])
 
   useEffect(() => {
@@ -736,16 +783,44 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
     setDraftSource(merged.draftSource)
   }, [])
 
+  const configRef = useRef<UserSpeechConfig | null>(null)
+  configRef.current = config
+  const termsDirtyRef = useRef(false)
+  const applyConfigRef = useRef(applyConfig)
+  applyConfigRef.current = applyConfig
+  const speechCtlRef = useRef<LoadRetryController | null>(null)
+
   const load = useCallback(() => {
     setFailed(false)
-    api<UserSpeechConfig>('GET', '/api/speech/user-connection')
-      .then((res) => applyConfig(res))
-      .catch(() => setFailed(true))
-  }, [applyConfig])
+    speechCtlRef.current?.retryNow()
+  }, [])
 
   useEffect(() => {
-    load()
-  }, [load])
+    const ctl = createLoadRetryController<UserSpeechConfig>({
+      load: (signal) => api<UserSpeechConfig>('GET', '/api/speech/user-connection', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => configRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (res) => {
+        if (!res || typeof res !== 'object') throw new Error('invalid speech payload')
+        configRef.current = res
+        if (termsDirtyRef.current) {
+          setConfig(res)
+          setFailed(false)
+        } else {
+          applyConfigRef.current(res)
+        }
+      },
+      onError: () => setFailed(true),
+    })
+    speechCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (speechCtlRef.current === ctl) speechCtlRef.current = null
+    }
+  }, [])
 
   const ui = resolveSpeechUiState(config, draftSource)
   const personalConfigured = hasPersonalSpeechConnection(config)
@@ -761,6 +836,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
   const termsCount = countSpeechTermsChars(terms)
   const termsOverLimit = termsCount > SPEECH_TERMS_MAX_CHARS
   const termsDirty = config !== null && terms.trim() !== (config.terms || '').trim()
+  termsDirtyRef.current = termsDirty
 
   useEffect(() => {
     onDirty?.(termsDirty || connDirty)
@@ -775,7 +851,9 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
     setSavingSource(true)
     try {
       const saved = await api<UserSpeechConfig>('PUT', '/api/speech/user-connection', { source: next })
+      configRef.current = saved
       applyConnectionConfig(saved)
+      speechCtlRef.current?.markLoaded()
       void refreshSpeechConfig({ broadcast: true })
     } catch (err) {
       toast(errorText(err), true)
@@ -791,7 +869,9 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
       '/api/speech/user-connection',
       buildUserSpeechConnSavePayload(val),
     )
+    configRef.current = saved
     applyConnectionConfig(saved)
+    speechCtlRef.current?.markLoaded()
     void refreshSpeechConfig({ broadcast: true })
     toast(t('settings.saved'))
   }
@@ -819,7 +899,9 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
     setClearingConn(true)
     try {
       const saved = await api<UserSpeechConfig>('DELETE', '/api/speech/user-connection')
+      configRef.current = saved
       applyConnectionConfig(saved)
+      speechCtlRef.current?.markLoaded()
       void refreshSpeechConfig({ broadcast: true })
       toast(formatClearPersonalSpeechResult(saved))
     } catch (err) {
@@ -838,7 +920,12 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
       const res = await api<{ language: SpeechLanguage; terms: string }>('PUT', '/api/speech/prefs', {
         language: next,
       })
-      setConfig((c) => (c ? { ...c, language: res.language } : c))
+      setConfig((c) => {
+        const updated = c ? { ...c, language: res.language } : c
+        configRef.current = updated
+        return updated
+      })
+      speechCtlRef.current?.markLoaded()
       void refreshSpeechConfig({ broadcast: true })
       toast(t('settings.speech.langSaved'))
     } catch (err) {
@@ -863,7 +950,12 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
         terms: check.value,
       })
       setTerms(res.terms)
-      setConfig((c) => (c ? { ...c, language: res.language, terms: res.terms } : c))
+      setConfig((c) => {
+        const updated = c ? { ...c, language: res.language, terms: res.terms } : c
+        configRef.current = updated
+        return updated
+      })
+      speechCtlRef.current?.markLoaded()
       void refreshSpeechConfig({ broadcast: true })
       toast(t('settings.speech.prefsSaved'))
     } catch (err) {
@@ -886,6 +978,7 @@ function SpeechSubpage({ onDirty }: { onDirty?: (dirty: boolean) => void }) {
 
   return (
     <>
+      {failed && <LoadError onRetry={load} />}
       <section className="section" data-settings-speech="">
         <div className="sm-sec-head">
           <h2>{t('settings.speech.title')}</h2>
@@ -1145,24 +1238,51 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
   const [deleteAsk, setDeleteAsk] = useState(false)
   const [err, setErr] = useState('')
 
-  const loadConfig = useCallback(async () => {
-    setLoading(true)
+  const savedRef = useRef<WebhookConfigResponse | null>(null)
+  savedRef.current = saved
+  const hasEditsRef = useRef(false)
+  const webhookCtlRef = useRef<LoadRetryController | null>(null)
+
+  const loadConfig = useCallback(() => {
+    if (savedRef.current === null) setLoading(true)
     setLoadFailed(false)
-    try {
-      const cfg = await api<WebhookConfigResponse>('GET', '/api/push/webhook')
-      setSaved(cfg)
-      setForm(createInitialWebhookForm(cfg))
-      setDrafts({})
-    } catch {
-      setLoadFailed(true)
-    } finally {
-      setLoading(false)
-    }
+    webhookCtlRef.current?.retryNow()
+  }, [])
+  const reloadConfig = useCallback(() => {
+    setLoadFailed(false)
+    webhookCtlRef.current?.reload()
   }, [])
 
   useEffect(() => {
-    void loadConfig()
-  }, [loadConfig])
+    const ctl = createLoadRetryController<WebhookConfigResponse>({
+      load: (signal) => api<WebhookConfigResponse>('GET', '/api/push/webhook', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => savedRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (cfg) => {
+        if (!cfg || typeof cfg !== 'object') throw new Error('invalid webhook payload')
+        savedRef.current = cfg
+        setSaved(cfg)
+        if (!hasEditsRef.current) {
+          setForm(createInitialWebhookForm(cfg))
+          setDrafts({})
+        }
+        setLoadFailed(false)
+        setLoading(false)
+      },
+      onError: () => {
+        setLoadFailed(true)
+        setLoading(false)
+      },
+    })
+    webhookCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
+    return () => {
+      unbind()
+      if (webhookCtlRef.current === ctl) webhookCtlRef.current = null
+    }
+  }, [])
 
   const info = push.info
   const origins = saved?.webhook_origins ?? info?.webhook_origins ?? []
@@ -1178,12 +1298,14 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
   const hasSavedSecret = Boolean(sameSavedChannel && saved?.has_secret)
   const prefixCheck = checkWebhookFormPrefix(form, saved, origins, channelAllowed)
   const formDirty = isWebhookFormDirty(form, saved)
+  const anyDirty = hasAnyWebhookEdits(form, drafts, saved)
+  hasEditsRef.current = anyDirty
   const saveBlocked = prefixCheck.checked && !prefixCheck.allowed
   const currentChannelOfficialBlocked = isWebhookChannelOfficialBlocked(form.channel, webhooksEnabled, origins, channelAllowed)
 
   useEffect(() => {
-    onDirty?.(formDirty)
-  }, [formDirty, onDirty])
+    onDirty?.(anyDirty)
+  }, [anyDirty, onDirty])
   useEffect(() => () => onDirty?.(false), [onDirty])
 
   const selectChannel = (ch: WebhookChannel) => {
@@ -1226,6 +1348,7 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
     setErr('')
     try {
       const next = await api<WebhookConfigResponse>('PUT', '/api/push/webhook', res.payload)
+      savedRef.current = next
       setSaved(next)
       setForm(createInitialWebhookForm(next))
       setDrafts((prev) => {
@@ -1233,7 +1356,9 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
         delete copy[form.channel]
         return copy
       })
-      void push.refresh()
+      setLoadFailed(false)
+      webhookCtlRef.current?.markLoaded()
+      void push.reload()
       toast(t('push.webhookSaved'))
     } catch (e) {
       if (e instanceof ApiError) {
@@ -1258,8 +1383,27 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
     setErr('')
     try {
       await api('DELETE', '/api/push/webhook', buildWebhookDeletePayload(saved))
-      await loadConfig()
-      void push.refresh()
+      const cleared: WebhookConfigResponse = {
+        ...(saved ?? {}),
+        enabled: saved?.enabled ?? webhooksEnabled,
+        configured: false,
+        channel: 'generic',
+        webhook_origins: saved?.webhook_origins ?? [],
+        masked_url: '',
+        server_url: '',
+        chat_id: '',
+        has_url: false,
+        has_secret: false,
+        has_topic: false,
+        legacy: false,
+        version: 0,
+      }
+      savedRef.current = cleared
+      setSaved(cleared)
+      setForm(createInitialWebhookForm(cleared))
+      setDrafts({})
+      reloadConfig()
+      void push.reload()
       toast(t('push.webhookCleared'))
     } catch (e) {
       setErr(errorText(e))
@@ -1290,7 +1434,7 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
       </section>
     )
   }
-  if (loadFailed || push.view === 'load-failed') {
+  if ((loadFailed && saved === null) || (push.view === 'load-failed' && push.info === null)) {
     return (
       <section className="section">
         <p className="inline-error" role="alert">
@@ -1303,6 +1447,14 @@ function WebhookSubpage({ push, onDirty }: { push: ReturnType<typeof usePushInfo
 
   return (
     <>
+      {loadFailed && saved !== null && (
+        <section className="section">
+          <p className="inline-error" role="alert">
+            <span>{t('common.loadFailed')}</span>
+            <button type="button" className="link-btn" onClick={() => { void push.refresh(); void loadConfig() }}>{t('common.retry')}</button>
+          </p>
+        </section>
+      )}
       {webhooksEnabled && saved?.configured && (
         <section className="section">
           <h2>{t('push.webhookSavedCardTitle')}</h2>
@@ -1709,25 +1861,46 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
   const [testBusy, setTestBusy] = useState(false)
   const timersRef = useRef<number[]>([])
 
-  const loadDeliveries = useCallback(async () => {
+  const deliveriesLoadedRef = useRef(false)
+  const deliveriesCtlRef = useRef<LoadRetryController | null>(null)
+
+  const loadDeliveries = useCallback(() => {
     setLoadFailed(false)
-    try {
-      const res = await api<{ items: PushDeliveryItem[] }>('GET', '/api/push/deliveries')
-      setItems(Array.isArray(res.items) ? res.items : [])
-    } catch {
-      setLoadFailed(true)
-    } finally {
-      setLoading(false)
-    }
+    deliveriesCtlRef.current?.retryNow()
+  }, [])
+  const reloadDeliveries = useCallback(() => {
+    setLoadFailed(false)
+    deliveriesCtlRef.current?.reload()
   }, [])
 
   useEffect(() => {
-    void loadDeliveries()
+    const ctl = createLoadRetryController<{ items: PushDeliveryItem[] }>({
+      load: (signal) => api<{ items: PushDeliveryItem[] }>('GET', '/api/push/deliveries', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => deliveriesLoadedRef.current,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (res) => {
+        if (!res || typeof res !== 'object') throw new Error('invalid deliveries payload')
+        deliveriesLoadedRef.current = true
+        setItems(Array.isArray(res.items) ? res.items : [])
+        setLoadFailed(false)
+        setLoading(false)
+      },
+      onError: () => {
+        setLoadFailed(true)
+        setLoading(false)
+      },
+    })
+    deliveriesCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
     return () => {
+      unbind()
+      if (deliveriesCtlRef.current === ctl) deliveriesCtlRef.current = null
       for (const id of timersRef.current) window.clearTimeout(id)
       timersRef.current = []
     }
-  }, [loadDeliveries])
+  }, [])
 
   const sendTest = async () => {
     if (testBusy) return
@@ -1736,7 +1909,7 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
       const res = await api<PushTestResponse>('POST', '/api/push/test', { target: 'all' })
       const outcome = formatPushTestOutcome(res, 'all')
       toast(outcome.text, outcome.error)
-      void loadDeliveries()
+      reloadDeliveries()
     } catch (e) {
       toast(t('push.testFailed') + ' ' + errorText(e), true)
     } finally {
@@ -1752,7 +1925,7 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
           <div className="delivery-toolbar">
             <span className="hint">{t('push.delivery.hint')}</span>
             <div className="delivery-toolbar-acts">
-              <button type="button" className="btn" onClick={() => void loadDeliveries()} disabled={loading}>
+              <button type="button" className="btn" onClick={() => reloadDeliveries()} disabled={loading}>
                 <RefreshCw size={14} aria-hidden="true" />
                 <span>{t('push.delivery.refresh')}</span>
               </button>
@@ -1769,9 +1942,17 @@ function DeliveriesSubpage({ push }: { push: ReturnType<typeof usePushInfo> }) {
           </div>
         </div>
 
+        {loadFailed && deliveriesLoadedRef.current && (
+          <div className="setting">
+            <p className="inline-error" role="alert">
+              <span>{t('common.loadFailed')}</span>
+              <button type="button" className="link-btn" onClick={() => void loadDeliveries()}>{t('common.retry')}</button>
+            </p>
+          </div>
+        )}
         {loading ? (
           <div className="setting"><p className="loading">{t('common.loading')}</p></div>
-        ) : loadFailed ? (
+        ) : loadFailed && !deliveriesLoadedRef.current ? (
           <div className="setting">
             <p className="inline-error" role="alert">
               <span>{t('common.loadFailed')}</span>
@@ -1890,7 +2071,7 @@ function NotificationsHome({
             void push.run(async () => {
               if (checked) await enablePush(push.info!.public_key!)
               else await disablePush()
-              await push.refresh()
+              push.reload()
             }, checked ? t('push.failed') : t('push.disableFailed'))
           }
         />
@@ -3612,6 +3793,25 @@ export function SettingsPage() {
   const liveDesktop = useDesktopSettings()
   const [desktop, setDesktop] = useState(liveDesktop)
   const [workbenchDirty, setWorkbenchDirty] = useState(false)
+  const [mobileDirty, setMobileDirty] = useState(false)
+  const anyDirty = desktop ? workbenchDirty : mobileDirty
+  useEffect(() => {
+    if (!anyDirty && desktop !== liveDesktop) {
+      setDesktop(liveDesktop)
+    }
+  }, [anyDirty, desktop, liveDesktop])
+
+  if (desktop) {
+    return (
+      <main className="page page-settings-desktop">
+        <SettingsWorkbench onDirtyChange={setWorkbenchDirty} />
+      </main>
+    )
+  }
+  return <MobileSettingsPage onDirtyChange={setMobileDirty} />
+}
+
+function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
   const path = usePath()
   const { me, setMe, boot } = useSession()
   const toast = useToast()
@@ -3635,34 +3835,29 @@ export function SettingsPage() {
   const hasDirty = profileDirty || translateDirty || speechDirty || webhookDirty || sysconfDirty
   const hasDirtyRef = useRef(hasDirty)
   hasDirtyRef.current = hasDirty
-  const anyDirty = desktop ? workbenchDirty : hasDirty
   useEffect(() => {
-    if (!anyDirty && desktop !== liveDesktop) {
-      setDesktop(liveDesktop)
-    }
-  }, [anyDirty, desktop, liveDesktop])
+    onDirtyChange(hasDirty)
+  }, [hasDirty, onDirtyChange])
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange])
   const routeState = useMemo(() => parseSettingsPath(path), [path])
   const summaries = useCategorySummaries(push, lang)
 
   useEffect(() => {
-    if (desktop) return
     const f = new URLSearchParams(location.search).get('focus')
     if (f) setFocusItemId(f)
-  }, [desktop, path])
+  }, [path])
 
-  useEffect(() => {
-    if (desktop) return
-    return registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true })
-  }, [desktop])
+  useEffect(() => registerDraftCheck(() => hasDirtyRef.current, { alwaysConfirm: true }), [])
 
-  useEffect(() => {
-    if (desktop) return
-    return registerNavGuard((_to, proceed) => {
-      if (!hasDirtyRef.current) return false
-      setLeaveAction(() => proceed)
-      return true
-    })
-  }, [desktop])
+  useEffect(
+    () =>
+      registerNavGuard((_to, proceed) => {
+        if (!hasDirtyRef.current) return false
+        setLeaveAction(() => proceed)
+        return true
+      }),
+    [],
+  )
 
   const switchLang = (v: Lang) => {
     setLang(v)
@@ -3684,19 +3879,18 @@ export function SettingsPage() {
 
   // OIDC callback lands on /settings?sso=linked or ?sso_error=... — jump to account so SSOSetting handles it.
   useEffect(() => {
-    if (desktop) return
     const q = new URLSearchParams(location.search)
     if ((q.has('sso') || q.has('sso_error')) && routeState.cat !== 'account') {
       navigate('/settings/account' + location.search, true)
     }
-  }, [desktop, routeState.cat])
+  }, [routeState.cat])
 
   // Back from a page opened here (phones): restore home scroll.
   useLayoutEffect(() => {
-    if (desktop || routeState.cat !== null) return
+    if (routeState.cat !== null) return
     const y = takeSettingsScroll()
     if (y) window.scrollTo(0, y)
-  }, [desktop, routeState.cat])
+  }, [routeState.cat])
 
   useSearchItemFocus(pageRef, focusItemId, () => setFocusItemId(null), [routeState.cat, routeState.sub])
 
@@ -3723,14 +3917,6 @@ export function SettingsPage() {
     () => filterSettingsNav({ query, isAdmin, hasRecordings, visibility }),
     [query, isAdmin, hasRecordings, visibility],
   )
-
-  if (desktop) {
-    return (
-      <main className="page page-settings-desktop">
-        <SettingsWorkbench onDirtyChange={setWorkbenchDirty} />
-      </main>
-    )
-  }
 
   const pageSections = fullPageSettingsSections({ isAdmin, hasRecordings })
   const searching = query.trim().length > 0
@@ -4077,15 +4263,40 @@ function SSOSetting() {
   const [asking, setAsking] = useState(false)
   const [err, setErr] = useState(() => new URLSearchParams(location.search).get('sso_error') ?? '')
   const [failed, setFailed] = useState(false)
+  const meRef = useRef<Me | null>(null)
+  const ssoCtlRef = useRef<LoadRetryController | null>(null)
   const load = () => {
     setFailed(false)
-    return api<Me>('GET', '/api/me').then(setMe, () => setFailed(true))
+    ssoCtlRef.current?.retryNow()
+  }
+  const reload = () => {
+    setFailed(false)
+    ssoCtlRef.current?.reload()
   }
   useEffect(() => {
-    void load()
+    const ctl = createLoadRetryController<Me>({
+      load: (signal) => api<Me>('GET', '/api/me', undefined, { timeoutMs: 15000, signal, noEarlyRetry: true }),
+      hasData: () => meRef.current !== null,
+      isHidden: () => document.hidden,
+      getAuthGen: authGen,
+      onSuccess: (u) => {
+        if (!u || typeof u !== 'object' || typeof u.id !== 'number') throw new Error('invalid me payload')
+        meRef.current = u
+        setMe(u)
+        setFailed(false)
+      },
+      onError: () => setFailed(true),
+    })
+    ssoCtlRef.current = ctl
+    const unbind = bindLoadRetryBrowserEvents(ctl, onAuthChange)
+    ctl.trigger()
     const q = new URLSearchParams(location.search)
     if (q.get('sso') === 'linked') toast(t('sso.linked'))
     if (q.has('sso') || q.has('sso_error')) history.replaceState(history.state, '', location.pathname)
+    return () => {
+      unbind()
+      if (ssoCtlRef.current === ctl) ssoCtlRef.current = null
+    }
   }, [toast])
   const id = me?.sso?.[0]
   const link = async () => {
@@ -4102,13 +4313,18 @@ function SSOSetting() {
   }
   const unlink = async () => {
     await api('DELETE', '/api/me/oidc')
+    if (meRef.current) {
+      const next = { ...meRef.current, sso: [] }
+      meRef.current = next
+      setMe(next)
+    }
     toast(t('sso.unlinked'))
-    await load()
+    reload()
   }
   const pwOK = !!me?.has_password && (boot?.local_login === 'all' || !boot?.local_login || (boot.local_login === 'admins' && me?.role === 'admin'))
   const who = id ? id.username_hint || id.email || id.subject : ''
   const host = id ? (() => { try { return new URL(id.issuer).host } catch { return id.issuer } })() : ''
-  if (failed) {
+  if (failed && me === null) {
     return (
       <Setting label={t('sso.row')} icon={<Link2 {...ROW_ICON} />} itemId="sso">
         <LoadError text={t('sso.loadFailed')} onRetry={() => void load()} />
@@ -4129,6 +4345,7 @@ function SSOSetting() {
             </span>
           )}
           {err && <span className="err hint-block" role="alert">{ssoErrorText(err)}</span>}
+          {failed && me !== null && <LoadError text={t('sso.loadFailed')} onRetry={load} />}
         </>
       }
     >

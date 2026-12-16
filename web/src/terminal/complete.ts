@@ -174,7 +174,8 @@ export function suggest(tok: Token, data: Completions | null, agent: Agent | nul
   const first = tok.query ? [] : COMMON.filter((n) => owners.has(n))
   const rest = rank(names.filter((n) => !first.includes(n)), (n) => n.slice(1))
   return [...first, ...rest].slice(0, MAX_SHOWN).map((n) => {
-    const d = SAID[getLang()][n]
+    const langSaid = SAID[getLang()]
+    const d = Object.hasOwn(langSaid, n) ? langSaid[n] : undefined
     const who = hint(n)
     return { insert: n, label: n, hint: d ? (who ? d + ' · ' + who : d) : who }
   })

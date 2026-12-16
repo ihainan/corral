@@ -33,6 +33,85 @@ func isCodexSpinnerRune(r rune) bool {
 	return (r >= 0x2800 && r <= 0x28ff) || strings.ContainsRune("·✢✳✶✻✽*◐◑◒◓○●◌", r)
 }
 
+// canonicalSpinnerRune is the single placeholder rune that leading spinner
+// animation frames normalize to when diffing summaries for push notifications.
+// Presence vs absence of a leading spinner prefix is preserved so busy->idle
+// prefix disappearance still notifies immediately.
+const canonicalSpinnerRune = '⠋'
+
+// normalizeSpinnerTitle replaces a single leading spinner animation rune
+// (after optional leading whitespace) with canonicalSpinnerRune only when it
+// is followed by whitespace or the end of the string. Consecutive symbol
+// prefixes such as "** 项目" or glued words like "*foo" are left untouched so
+// real renames still trigger notifications.
+func normalizeSpinnerTitle(s string) string {
+	if s == "" {
+		return ""
+	}
+	i := 0
+	for i < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		i += sz
+	}
+	if i >= len(s) {
+		return s
+	}
+	r, sz := utf8.DecodeRuneInString(s[i:])
+	if !isCodexSpinnerRune(r) {
+		return s
+	}
+	j := i + sz
+	if j < len(s) {
+		next, _ := utf8.DecodeRuneInString(s[j:])
+		if !unicode.IsSpace(next) {
+			return s
+		}
+	}
+	return s[:i] + string(canonicalSpinnerRune) + s[j:]
+}
+
+// semanticWorkspaces returns a deep copy of workspaces with leading spinner
+// animation frames normalized on workspace/tab/pane title fields. The input
+// slice and its nested Agents slices are never mutated.
+func semanticWorkspaces(ws []herdrWorkspace) []herdrWorkspace {
+	if ws == nil {
+		return nil
+	}
+	out := make([]herdrWorkspace, len(ws))
+	for i, w := range ws {
+		w.Label = normalizeSpinnerTitle(w.Label)
+		if w.Agents != nil {
+			agents := make([]herdrAgent, len(w.Agents))
+			for j, a := range w.Agents {
+				a.Title = normalizeSpinnerTitle(a.Title)
+				a.TabLabel = normalizeSpinnerTitle(a.TabLabel)
+				a.Label = normalizeSpinnerTitle(a.Label)
+				agents[j] = a
+			}
+			w.Agents = agents
+		}
+		out[i] = w
+	}
+	return out
+}
+
+func semanticHerdrSummary(sum herdrSummary) herdrSummary {
+	sum.ScanSeq = 0
+	sum.FGInputSeq = 0
+	sum.Workspaces = semanticWorkspaces(sum.Workspaces)
+	return sum
+}
+
+func semanticTmuxSummary(sum tmuxSummary) tmuxSummary {
+	sum.ScanSeq = 0
+	sum.FGInputSeq = 0
+	sum.Workspaces = semanticWorkspaces(sum.Workspaces)
+	return sum
+}
+
 // isCodexStatusSegment reports whether seg (a leading " | "-delimited item of
 // a Codex terminal title) is a Codex 0.177 status segment: exactly
 // "[ ! ] Action Required" or "[ . ] Action Required", or only spinner frames.

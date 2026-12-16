@@ -82,11 +82,11 @@ function ask(sid: string, b: SideBind, model: string | undefined, q: string, aga
   api<{ ok: boolean; answer?: string; reason?: string; duration_ms?: number; cost_usd?: number }>('POST', `/api/sessions/${sid}/conversation/side`, body, { timeoutMs: ASK_MS }).then(
     (r) => {
       if (r.ok) put(key, { ...a, state: 'ok', answer: r.answer ?? '', ms: r.duration_ms, cost: r.cost_usd })
-      else put(key, { ...a, state: 'failed', why: (r.reason && whyOf[r.reason]) || (r.answer ? 'side.err.said' : 'side.err.failed'), said: r.answer, ms: r.duration_ms, cost: r.cost_usd })
+      else put(key, { ...a, state: 'failed', why: (r.reason && Object.hasOwn(whyOf, r.reason) ? whyOf[r.reason] : undefined) || (r.answer ? 'side.err.said' : 'side.err.failed'), said: r.answer, ms: r.duration_ms, cost: r.cost_usd })
     },
     (e) => {
       if (e instanceof ApiError && isPaneOwnershipErrorCode(e.code)) readSessionsNow()
-      put(key, { ...a, state: 'failed', why: (e instanceof ApiError && whyOf[e.code]) || 'side.err.failed' })
+      put(key, { ...a, state: 'failed', why: (e instanceof ApiError && Object.hasOwn(whyOf, e.code) ? whyOf[e.code] : undefined) || 'side.err.failed' })
     },
   )
 }

@@ -1054,7 +1054,7 @@ window.__measureToastStack = function(lang, mode, count) {
     : 'Corral 已更新，刷新后使用新版本。';
   const linkTxt = lang === 'en' ? 'Changelog' : '更新日志';
   const actTxt = lang === 'en' ? 'Reload' : '刷新';
-  const noticeTitle = lang === 'en' ? 'Helper updated to 0.2.0' : '辅助进程已更新到 0.2.0';
+  const noticeTitle = lang === 'en' ? 'Helper daemon updated' : '辅助进程已更新';
   const noticeBody = lang === 'en' ? '1 host' : '1 台主机';
   const noticeAct = lang === 'en' ? "What's new" : '更新内容';
   const plainMsg = lang === 'en' ? 'Copied to clipboard' : '已复制到剪贴板';
@@ -5780,12 +5780,12 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
       // Dismiss ONLY ONE filler toast: rebuilt success notice MUST promote ahead of prod-gamma-later!
       await evalJson(`document.querySelector('.toasts > .toast .toast-close').click()`)
       await waitFor(
-        `[...document.querySelectorAll('.toasts > .toast')].some((el) => /updated to 0\.2\.0|已更新到 0\.2\.0/.test(el.textContent || ''))`,
+        `[...document.querySelectorAll('.toasts > .toast')].some((el) => /Helper daemon updated|辅助进程已更新/.test(el.textContent || ''))`,
         'R9-3b rebuilt success notice promoted ahead of later queued failure notice',
       )
       const rebuiltSuccessInfo = await evalJson(`(async () => {
         const cards = [...document.querySelectorAll('.toasts > .toast')];
-        const card = cards.find((el) => /updated to 0\.2\.0|已更新到 0\.2\.0/.test(el.textContent || ''));
+        const card = cards.find((el) => /Helper daemon updated|辅助进程已更新/.test(el.textContent || ''));
         const gammaShown = cards.some((el) => /prod-gamma-later/.test(el.textContent || ''));
         const seen = await (await fetch('/api/_test/seen-corrald-notices')).json();
         return {
@@ -5794,7 +5794,7 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           seenIds: seen.ids,
         };
       })()`)
-      assert.equal(rebuiltSuccessInfo.body, 'prod-beta', `[R9-3b] partially confirmed grouped notice must rebuild to remaining host (got ${JSON.stringify(rebuiltSuccessInfo)})`)
+      assert.equal(rebuiltSuccessInfo.body, 'prod-beta · 0.2.0', `[R9-3b] partially confirmed grouped notice must rebuild to remaining host (got ${JSON.stringify(rebuiltSuccessInfo)})`)
       assert.equal(rebuiltSuccessInfo.gammaShown, false, `[R9-3b] partial confirmation must keep queue order ahead of prod-gamma-later (${JSON.stringify(rebuiltSuccessInfo)})`)
       await waitFor(`(await (await fetch('/api/_test/seen-corrald-notices')).json()).ids.includes(232)`, 'R9-3b remaining id 232 marked seen')
       const finalSeen231 = await evalJson(`(async () => (await (await fetch('/api/_test/seen-corrald-notices')).json()).ids)()`)

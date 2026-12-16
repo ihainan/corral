@@ -272,13 +272,14 @@ function herdrChord(b: string): { keys: string; label: string } | null {
   if (/^[A-Z]$/.test(name)) (shift = true), (name = name.toLowerCase())
   const mods = (ctrl ? 'C-' : '') + (alt ? 'M-' : '')
   const shown = (ctrl ? '^' : '') + (alt ? '⌥' : '')
-  const named = keyNames[name.toLowerCase()]
+  const lower = name.toLowerCase()
+  const named = Object.hasOwn(keyNames, lower) ? keyNames[lower] : undefined
   if (named) {
     if (named.key === 'Tab') return ctrl || alt ? null : shift ? { keys: 'BTab', label: '⇧Tab' } : { keys: 'Tab', label: 'Tab' }
     if (named.key === 'Enter' || named.key === 'Esc' || named.key === 'BSpace') return ctrl || alt || shift ? null : { keys: named.key, label: named.label }
     return { keys: mods + (shift ? 'S-' : '') + named.key, label: shown + (shift ? '⇧' : '') + named.label }
   }
-  const ch = charNames[name.toLowerCase()] ?? name
+  const ch = Object.hasOwn(charNames, lower) ? charNames[lower] : name
   if ([...ch].length !== 1 || /[\x00-\x20\x7f]/.test(ch)) return ch === ' ' && !ctrl && !alt && !shift ? { keys: '\\ ', label: '␣' } : null
   if (shift && !/^[a-z]$/.test(ch)) return null
   const c = shift ? ch.toUpperCase() : ch

@@ -295,6 +295,34 @@ onClearUserStorage(() => {
   notify()
 })
 
+export interface TranslateFetchToken {
+  gen: number
+  seq: number
+}
+
+// Acquire a monotonic fetch token at request start so a response that resolves
+// after a newer PUT (saveTranslateConfig) or invalidation is discarded.
+export function beginTranslateConfigFetch(): TranslateFetchToken {
+  return { gen: storeGen, seq: ++configReqSeq }
+}
+
+export function applyTranslateConfig(c: TranslateConfig, token?: TranslateFetchToken): boolean {
+  if (token) {
+    if (token.gen !== storeGen || token.seq < latestAppliedSeq) return false
+    latestAppliedSeq = token.seq
+  } else {
+    latestAppliedSeq = ++configReqSeq
+  }
+  if (config && connTagOf(config) !== connTagOf(c)) {
+    invalidateConnectionCache()
+  }
+  config = c
+  configLoaded = true
+  configStale = false
+  notify()
+  return true
+}
+
 export function ensureTranslateConfig(force = false): Promise<TranslateConfig | null> {
   if (!force && configLoaded && !configStale) return Promise.resolve(config)
   if (configPromise) return configPromise
@@ -624,11 +652,12 @@ async function sendBatch(
   notify()
 }
 
-export function useTranslateConfig(): { config: TranslateConfig | null; loaded: boolean; refresh: () => Promise<TranslateConfig | null> } {
+export function useTranslateConfig(opts?: { autoFetch?: boolean }): { config: TranslateConfig | null; loaded: boolean; refresh: () => Promise<TranslateConfig | null> } {
   useSyncExternalStore(subscribe, () => storeVer)
+  const autoFetch = opts?.autoFetch !== false
   useEffect(() => {
-    void ensureTranslateConfig()
-  }, [])
+    if (autoFetch) void ensureTranslateConfig()
+  }, [autoFetch])
   return { config, loaded: configLoaded, refresh: refreshTranslateConfig }
 }
 

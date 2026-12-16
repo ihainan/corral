@@ -66,7 +66,7 @@ export function specialKey(key: SpecialKey, m: Mods, appCursor: boolean, keysApa
       return hasMods(m) ? `\x1b[1;${p}${c}` : '\x1bO' + c
     }
     default: {
-      const n = tilde[key]
+      const n = Object.hasOwn(tilde, key) ? tilde[key] : undefined
       if (n === undefined) return ''
       return hasMods(m) ? `\x1b[${n};${p}~` : `\x1b[${n}~`
     }

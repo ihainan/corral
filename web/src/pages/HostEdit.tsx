@@ -286,6 +286,7 @@ export function HostEditPage({ id }: { id?: number }) {
     try {
       const hintSeq = installHintSyncSeq()
       fill(await api<Host>('GET', '/api/hosts/' + id), hintSeq)
+      hostCtlRef.current?.markLoaded()
       setErrors({})
       setStale(false)
     } catch (e) {
@@ -302,6 +303,7 @@ export function HostEditPage({ id }: { id?: number }) {
     try {
       const k = await api<KeyCred>('POST', '/api/credentials', { name: generatedKeyName(name), mode: 'generate' })
       localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
+      keysCtlRef.current?.reload()
       setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
       setGeneratedKeyIds((ids) => (ids.includes(k.id) ? ids : [...ids, k.id]))
       formRev.current++ // (now, not after the render: a check answering meanwhile is of the key before)
@@ -1102,6 +1104,7 @@ export function HostEditPage({ id }: { id?: number }) {
           onDone={(k) => {
             localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
             setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
+            keysCtlRef.current?.reload()
             formRev.current++
             setCredentialId(k.id)
             clearErr('credential_id')
@@ -1146,6 +1149,7 @@ export function HostEditPage({ id }: { id?: number }) {
           onKeyCreated={(k) => {
             localAddedKeysRef.current = [...localAddedKeysRef.current.filter((x) => x.id !== k.id), k]
             setKeys((ks) => [...ks.filter((x) => x.id !== k.id), k])
+            keysCtlRef.current?.reload()
             setGeneratedKeyIds((ids) => (ids.includes(k.id) ? ids : [...ids, k.id]))
           }}
           onSwitched={(keyId, r) => {
@@ -1160,6 +1164,7 @@ export function HostEditPage({ id }: { id?: number }) {
             setInstalledKeyTargets((prev) => ({ ...prev, [keyId]: `${username}@${address}` }))
             if (editing && r.switched && r.host) {
               fill(r.host)
+              hostCtlRef.current?.markLoaded()
               toast(t(r.installed === 'present' ? 'host.switchKey.donePresent' : 'host.switchKey.doneAdded'))
             } else {
               setAuth('key')

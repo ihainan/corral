@@ -69,7 +69,7 @@ const MARKS: Record<string, Mark> = {
 export function agentMark(program?: string): Mark | undefined {
   if (!program) return undefined
   const p = program.toLowerCase().trim()
-  if (MARKS[p]) return MARKS[p]
+  if (Object.hasOwn(MARKS, p)) return MARKS[p]
   if (p.includes('antigravity')) return MARKS.agy
   if (/^pi(?:[-_]|$)/.test(p)) return MARKS.pi
   const k = Object.keys(MARKS).find((m) => m !== 'pi' && p.includes(m))

@@ -2902,9 +2902,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		s.agentWorktrees.decorateWorkspaces(sess.OwnerID, sess.HostID, told.Workspaces)
 		if b, err := json.Marshal(told); err == nil {
 			sess.PublishMeta(b)
-			semantic := told
-			semantic.ScanSeq = 0
-			semantic.FGInputSeq = 0
+			semantic := semanticHerdrSummary(told)
 			if sb, serr := json.Marshal(semantic); serr == nil && !bytes.Equal(sb, lastPublished) {
 				lastPublished = append(lastPublished[:0], sb...)
 				s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
