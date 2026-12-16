@@ -567,8 +567,11 @@ function findAll(node, pred, out = []) {
   assert.match(listboxSrc, /e\.key === 'Home'[\s\S]*?e\.key === 'End'/, 'ListboxSelect handles Home/End when closed (Finding 8)')
 
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
-  assert.match(convoSrc, /hasMixedMux/, 'Conversation sidebar checks mixed mux types before showing herdr badges')
-  assert.match(convoSrc, /MuxBadge/, 'Conversation sidebar uses MuxBadge with icon + text')
+  // (The kind took the room of the names, on every row as soon as one tmux agent was listed.)
+  const rowText = convoSrc.slice(convoSrc.indexOf('<span className="convo-list-title mux-name">{r.title}</span>'))
+  assert.ok(rowText.length > 1 && !rowText.slice(0, rowText.indexOf("{g.kind === 'session' && g.mux")).includes('MuxBadge'), 'Agent rows leave the room to the name: no mux badge')
+  assert.match(convoSrc, /\{tipRow\.mux && <MuxBadge/, 'The row\'s hover card still says herdr or tmux')
+  assert.match(convoSrc, /MuxBadge/, 'Conversation sidebar uses MuxBadge with icon + text on session groups')
   assert.match(convoSrc, /<MuxBadge kind=\{g\.mux\} size=\{12\} className="convo-list-gmux" \/>/, 'Conversation session group header uses single trailing MuxBadge')
   assert.ok(!convoSrc.includes('<MuxIcon'), 'Conversation must not duplicate a leading MuxIcon alongside trailing badges')
   assert.match(convoSrc, /migrateLegacyGroupIds/, 'Conversation migrates legacy persisted session-group fold IDs (Round 3 Item 3)')
@@ -592,7 +595,8 @@ function findAll(node, pred, out = []) {
   assert.match(terminalSrc, /<MuxBadge kind=\{mux\} size=\{12\} \/>/, 'Terminal switcher uses single trailing MuxBadge')
 
   const broadcastSrc = readSrc('../src/terminal/BroadcastDialog.tsx')
-  assert.match(broadcastSrc, /MuxBadge/, 'BroadcastDialog shows MuxBadge for tmux/mixed targets')
+  assert.ok(!broadcastSrc.includes('MuxBadge'), 'BroadcastDialog rows leave the room to the name')
+  assert.match(broadcastSrc, /item\.mux \?\? ''\)\.toLowerCase\(\)\.includes\(q\)/, 'BroadcastDialog still finds targets by herdr or tmux')
 
   // Hosts running rows: single trailing MuxBadge for both herdr & tmux, never inline leading herdr icon
   const hostsSrc = readSrc('../src/pages/Hosts.tsx')
