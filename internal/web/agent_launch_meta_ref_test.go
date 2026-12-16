@@ -224,10 +224,125 @@ var (
 		"sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
 		"haiku":  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
 	}
-	claudeAliasRE    = regexp.MustCompile(`(?i)^(fable|opus|sonnet|haiku)(\[1m\])?$`)
+	claudeAliasRE    = regexp.MustCompile(`(?i)^(best|fable|opus|sonnet|haiku)(\[1m\])?$`)
 	claudeVerModelRE = regexp.MustCompile(`(?i)(?:^|[/.])claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:$|\[|-|@|:)`)
 	claudeSemverRE   = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$`)
+	claudeEffortRank = map[string]int{
+		"low":    0,
+		"medium": 1,
+		"high":   2,
+		"xhigh":  3,
+		"max":    4,
+	}
+	claudeVersionRules = map[string]struct {
+		min       [3]int
+		allowNone bool
+	}{
+		"default_model_env":    {min: [3]int{2, 1, 236}, allowNone: false},
+		"default_opus":         {min: [3]int{2, 1, 280}, allowNone: true},
+		"default_foundry":      {min: [3]int{2, 1, 332}, allowNone: false},
+		"alias_opus":           {min: [3]int{2, 1, 280}, allowNone: true},
+		"alias_opus_foundry":   {min: [3]int{2, 1, 332}, allowNone: false},
+		"alias_sonnet":         {min: [3]int{2, 1, 284}, allowNone: true},
+		"alias_sonnet_foundry": {min: [3]int{2, 1, 332}, allowNone: false},
+		"alias_haiku":          {min: [3]int{2, 1, 293}, allowNone: true},
+		"alias_fable":          {min: [3]int{2, 1, 321}, allowNone: true},
+		"alias_best":           {min: [3]int{2, 1, 321}, allowNone: true},
+	}
 )
+
+func claudeVerRuleOK(ruleKey string, ver [3]int, hasVer bool) bool {
+	r := claudeVersionRules[ruleKey]
+	if !hasVer {
+		return r.allowNone
+	}
+	return claudeVerAtLeast(ver, r.min)
+}
+
+func cleanClaudeEffort(s string) string {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if _, ok := claudeEffortRank[low]; ok {
+		return low
+	}
+	return ""
+}
+
+func claudeSupportedEfforts(model string) ([]string, bool) {
+	fam, maj, minor, ok := parseClaudeModelVersion(model)
+	if !ok {
+		return nil, false
+	}
+	all5 := []string{"low", "medium", "high", "xhigh", "max"}
+	four := []string{"low", "medium", "high", "max"}
+	switch fam {
+	case "fable":
+		return all5, true
+	case "opus":
+		if maj > 4 || (maj == 4 && minor >= 7) {
+			return all5, true
+		}
+		if maj == 4 && minor == 6 {
+			return four, true
+		}
+		return []string{}, true
+	case "sonnet":
+		if maj >= 5 {
+			return all5, true
+		}
+		if maj == 4 && minor == 6 {
+			return four, true
+		}
+		return []string{}, true
+	case "haiku":
+		if maj > 5 || (maj == 5 && minor >= 5) {
+			return all5, true
+		}
+		return []string{}, true
+	}
+	return []string{}, true
+}
+
+func clampClaudeEffort(level, maxEffort, model string) (string, bool) {
+	if level == "" {
+		return "", false
+	}
+	capped := false
+	cur := level
+	if maxEffort != "" {
+		cr, ok1 := claudeEffortRank[cur]
+		mr, ok2 := claudeEffortRank[maxEffort]
+		if ok1 && ok2 && cr > mr {
+			cur = maxEffort
+			capped = true
+		}
+	}
+	if supported, known := claudeSupportedEfforts(model); known {
+		if len(supported) == 0 {
+			return "", capped
+		}
+		found := false
+		for _, s := range supported {
+			if s == cur {
+				found = true
+				break
+			}
+		}
+		if !found {
+			curRank, ok := claudeEffortRank[cur]
+			if !ok {
+				return "", capped
+			}
+			best := ""
+			for _, s := range supported {
+				if r, ok2 := claudeEffortRank[s]; ok2 && r <= curRank {
+					best = s
+				}
+			}
+			cur = best
+		}
+	}
+	return cur, capped
+}
 
 func parseClaudeModelVersion(model string) (fam string, maj, minor int, ok bool) {
 	m := claudeVerModelRE.FindStringSubmatch(model)
@@ -331,6 +446,7 @@ type claudeSettingsMerged struct {
 	topModel        string
 	userEffort      string
 	projectEffort   string
+	maxEffort       string
 	env             map[string]string
 	envRaw          map[string]string
 	modelEfforts    map[string]string
@@ -389,6 +505,14 @@ func mergeClaudeSettingsLayer(raw []byte, isUser, isManaged bool, dst *claudeSet
 			}
 		}
 	}
+	if v, ok := doc["maxEffortLevel"]; ok {
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			if clean := cleanClaudeEffort(s); clean != "" {
+				dst.maxEffort = clean
+			}
+		}
+	}
 	if v, ok := doc["env"]; ok {
 		var envMap map[string]json.RawMessage
 		if json.Unmarshal(v, &envMap) == nil && envMap != nil {
@@ -408,19 +532,11 @@ func mergeClaudeSettingsLayer(raw []byte, isUser, isManaged bool, dst *claudeSet
 					}
 				}
 			}
-			for _, ek := range []string{"ANTHROPIC_DEFAULT_MODEL", "CLAUDE_CODE_USE_FOUNDRY"} {
+			for _, ek := range []string{"ANTHROPIC_DEFAULT_MODEL", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_EFFORT_LEVEL"} {
 				if mv, ok := envMap[ek]; ok {
 					var s string
 					if json.Unmarshal(mv, &s) == nil && strings.TrimSpace(s) != "" {
 						dst.envRaw[ek] = strings.TrimSpace(s)
-					}
-				}
-			}
-			if ev, ok := envMap["CLAUDE_CODE_EFFORT_LEVEL"]; ok {
-				var s string
-				if json.Unmarshal(ev, &s) == nil {
-					if clean := sanitizeLaunchEffort(s); clean != "" {
-						dst.env["CLAUDE_CODE_EFFORT_LEVEL"] = clean
 					}
 				}
 			}
@@ -477,15 +593,6 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 		}
 		return ""
 	}
-	envEffort := func(k string) string {
-		if v := st.env[k]; v != "" {
-			return v
-		}
-		if shellEnv != nil {
-			return sanitizeLaunchEffort(shellEnv[k])
-		}
-		return ""
-	}
 
 	var aliasModels map[string]string
 	for _, ak := range launchClaudeAliases {
@@ -496,6 +603,8 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 			aliasModels[ak] = av
 		}
 	}
+
+	useFoundry := isTruthyEnvVal(envRaw("CLAUDE_CODE_USE_FOUNDRY"))
 
 	rawModel := ""
 	actualModel := ""
@@ -512,53 +621,87 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 		admRaw := envRaw("ANTHROPIC_DEFAULT_MODEL")
 		admLow := strings.ToLower(admRaw)
 		if admRaw != "" && admLow != "default" && admLow != "inherit" && admLow != "opusplan" && admLow != "haiku" && stripClaude1M(admLow) != "haiku" {
-			if adm := sanitizeLaunchModel("claude", admRaw); adm != "" {
-				rawModel = adm
-				src = "env"
-				modelEnv = "ANTHROPIC_DEFAULT_MODEL"
-			}
-		}
-		if rawModel == "" {
-			if !st.hasCliVer || claudeVerAtLeast(st.cliVer, [3]int{2, 1, 280}) {
-				defAk := "opus"
-				if isTruthyEnvVal(envRaw("CLAUDE_CODE_USE_FOUNDRY")) {
-					defAk = "sonnet"
+			if claudeVerRuleOK("default_model_env", st.cliVer, st.hasCliVer) {
+				if adm := sanitizeLaunchModel("claude", admRaw); adm != "" {
+					rawModel = adm
+					src = "env"
+					modelEnv = "ANTHROPIC_DEFAULT_MODEL"
 				}
-				if target := aliasModels[defAk]; target != "" {
+			}
+		} else {
+			if useFoundry {
+				if target := aliasModels["sonnet"]; target != "" {
 					actualModel = target
 					src = "env"
-					modelEnv = claudeAliasEnvVars[defAk]
-				} else {
-					actualModel = claudeBuiltinAliasModels[defAk]
+					modelEnv = claudeAliasEnvVars["sonnet"]
+				} else if claudeVerRuleOK("default_foundry", st.cliVer, st.hasCliVer) {
+					actualModel = claudeBuiltinAliasModels["sonnet"]
+					src = "default"
+				}
+			} else {
+				if target := aliasModels["opus"]; target != "" {
+					actualModel = target
+					src = "env"
+					modelEnv = claudeAliasEnvVars["opus"]
+				} else if claudeVerRuleOK("default_opus", st.cliVer, st.hasCliVer) {
+					actualModel = claudeBuiltinAliasModels["opus"]
 					src = "default"
 				}
 			}
 		}
 	}
 
+	resolvedAlias := ""
 	if rawModel != "" {
 		actualModel = rawModel
 		if m := claudeAliasRE.FindStringSubmatch(rawModel); m != nil {
 			ak := strings.ToLower(m[1])
 			has1m := m[2] != ""
-			if target := aliasModels[ak]; target != "" {
-				cand := target
-				if has1m && !strings.HasSuffix(strings.ToLower(target), "[1m]") {
-					cand = target + "[1m]"
-				}
-				if clean := sanitizeLaunchModel("claude", cand); clean != "" {
-					actualModel = clean
+			if ak == "best" {
+				if !claudeVerRuleOK("alias_best", st.cliVer, st.hasCliVer) {
+					actualModel = ""
+					src = ""
+					modelEnv = ""
+					ak = ""
 				} else {
-					actualModel = target
+					ak = "opus"
 				}
-				src = "env"
-				modelEnv = claudeAliasEnvVars[ak]
-			} else {
-				target := claudeBuiltinAliasModels[ak]
-				if has1m {
-					actualModel = target + "[1m]"
+			}
+			if ak != "" {
+				resolvedAlias = ak
+				if target := aliasModels[ak]; target != "" {
+					cand := target
+					if has1m && !strings.HasSuffix(strings.ToLower(target), "[1m]") {
+						cand = target + "[1m]"
+					}
+					if clean := sanitizeLaunchModel("claude", cand); clean != "" {
+						actualModel = clean
+					} else {
+						actualModel = target
+					}
+					src = "env"
+					modelEnv = claudeAliasEnvVars[ak]
+				} else if useFoundry && ak == "haiku" {
+					actualModel = ""
+					src = ""
+					modelEnv = ""
 				} else {
-					actualModel = target
+					ruleKey := "alias_" + ak
+					if useFoundry && (ak == "opus" || ak == "sonnet") {
+						ruleKey += "_foundry"
+					}
+					if claudeVerRuleOK(ruleKey, st.cliVer, st.hasCliVer) {
+						target := claudeBuiltinAliasModels[ak]
+						if has1m {
+							actualModel = target + "[1m]"
+						} else {
+							actualModel = target
+						}
+					} else {
+						actualModel = ""
+						src = ""
+						modelEnv = ""
+					}
 				}
 			}
 		}
@@ -567,12 +710,22 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 	eff := ""
 	effSrc := ""
 	effEnv := ""
-	if ee := envEffort("CLAUDE_CODE_EFFORT_LEVEL"); ee != "" {
+	effUnset := false
+	effEnvRaw := strings.ToLower(envRaw("CLAUDE_CODE_EFFORT_LEVEL"))
+	if effEnvRaw == "auto" || effEnvRaw == "unset" {
+		effUnset = true
+		effEnv = "CLAUDE_CODE_EFFORT_LEVEL"
+	} else if ee := sanitizeLaunchEffort(effEnvRaw); ee != "" {
 		eff = ee
 		effSrc = "env"
 		effEnv = "CLAUDE_CODE_EFFORT_LEVEL"
 	} else if actualModel != "" {
-		for _, cand := range []string{rawModel, stripClaude1M(rawModel), actualModel, stripClaude1M(actualModel)} {
+		cands := []string{rawModel, stripClaude1M(rawModel)}
+		if resolvedAlias != "" {
+			cands = append(cands, resolvedAlias)
+		}
+		cands = append(cands, actualModel, stripClaude1M(actualModel))
+		for _, cand := range cands {
 			if cand != "" {
 				if me := st.modelEfforts[strings.ToLower(cand)]; me != "" {
 					eff = me
@@ -595,6 +748,21 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 		}
 	}
 
+	if eff != "" && !effUnset {
+		clamped, capped := clampClaudeEffort(eff, st.maxEffort, actualModel)
+		if clamped == "" {
+			eff = ""
+			effSrc = ""
+			effEnv = ""
+		} else {
+			eff = clamped
+			if capped {
+				effSrc = "config"
+				effEnv = ""
+			}
+		}
+	}
+
 	var modelEfforts map[string]string
 	if len(st.modelEfforts) > 0 {
 		modelEfforts = make(map[string]string, len(st.modelEfforts))
@@ -603,7 +771,7 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 		}
 	}
 
-	if actualModel == "" && eff == "" && st.userEffort == "" && st.projectEffort == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
+	if actualModel == "" && eff == "" && !effUnset && st.maxEffort == "" && st.userEffort == "" && st.projectEffort == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
 		return AgentModelPreview{}, false
 	}
 	if src == "" && (effSrc == "config" || effSrc == "env") {
@@ -618,6 +786,8 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 		EffortEnv:     effEnv,
 		TopEffort:     st.userEffort,
 		ProjectEffort: st.projectEffort,
+		MaxEffort:     st.maxEffort,
+		EffortUnset:   effUnset,
 		AliasModels:   aliasModels,
 		ModelEfforts:  modelEfforts,
 	}, true

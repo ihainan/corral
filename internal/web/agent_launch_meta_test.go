@@ -1778,6 +1778,7 @@ func TestClaudeEffortSharedTable(t *testing.T) {
 		ModelEfforts  map[string]string `json:"model_efforts"`
 		ProjectEffort string            `json:"project_effort"`
 		UserEffort    string            `json:"user_effort"`
+		MaxEffort     string            `json:"max_effort"`
 		AliasModels   map[string]string `json:"alias_models"`
 		WantEffort    string            `json:"want_effort"`
 		WantOrigin    string            `json:"want_origin"`
@@ -1817,8 +1818,15 @@ func TestClaudeEffortSharedTable(t *testing.T) {
 			ub, _ := json.Marshal(userDoc)
 			writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), string(ub))
 
-			if c.ProjectEffort != "" {
-				pb, _ := json.Marshal(map[string]any{"effortLevel": c.ProjectEffort})
+			if c.ProjectEffort != "" || c.MaxEffort != "" {
+				pdoc := map[string]any{}
+				if c.ProjectEffort != "" {
+					pdoc["effortLevel"] = c.ProjectEffort
+				}
+				if c.MaxEffort != "" {
+					pdoc["maxEffortLevel"] = c.MaxEffort
+				}
+				pb, _ := json.Marshal(pdoc)
 				writeTestFile(t, filepath.Join(proj, ".claude", "settings.json"), string(pb))
 			}
 
@@ -1898,6 +1906,7 @@ func TestPartADefaultModelResolution(t *testing.T) {
 
 	t.Run("Claude ANTHROPIC_DEFAULT_MODEL precedence, settings env win, and ignored values", func(t *testing.T) {
 		home := t.TempDir()
+		installFakeClaudeVersion(t, home, "2.1.348")
 		// Shell ANTHROPIC_DEFAULT_MODEL applies when no model in settings
 		_, info, _ := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{
 			"ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5",
@@ -1922,6 +1931,7 @@ func TestPartADefaultModelResolution(t *testing.T) {
 		// Ignored values (default, inherit, opusplan, haiku) fall back to account default Opus 5.5
 		for _, ignored := range []string{"default", "inherit", "opusplan", "haiku", "haiku[1m]"} {
 			h2 := t.TempDir()
+			installFakeClaudeVersion(t, h2, "2.1.348")
 			_, info2, _ := runLaunchInfoScriptLocally(t, h2, h2, "", "", "", false, []string{
 				"ANTHROPIC_DEFAULT_MODEL=" + ignored,
 			})
@@ -1934,6 +1944,7 @@ func TestPartADefaultModelResolution(t *testing.T) {
 
 	t.Run("Claude Microsoft Foundry and ANTHROPIC_DEFAULT_OPUS/SONNET_MODEL", func(t *testing.T) {
 		home := t.TempDir()
+		installFakeClaudeVersion(t, home, "2.1.348")
 		_, info, _ := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{
 			"CLAUDE_CODE_USE_FOUNDRY=1",
 		})
@@ -2224,6 +2235,316 @@ func TestPartADefaultModelResolution(t *testing.T) {
 		}
 		if _, exists := info.Models["agy"]; exists {
 			t.Fatalf("agy without model should remain omitted, got %+v", info.Models["agy"])
+		}
+	})
+}
+
+func runConfigPyNoTomllib(t *testing.T, home, dir string, extraEnv []string) (string, AgentLaunchInfo, bool) {
+	t.Helper()
+	nonce := "deadbeef76543210"
+	patchedPy := strings.Replace(agentConfigReadPy, "import tomllib\nexcept Exception:\n    tomllib = None", "import tomllib\nexcept Exception:\n    tomllib = None\ntomllib = None", 1)
+	if patchedPy == agentConfigReadPy {
+		t.Fatalf("failed to patch tomllib = None in agentConfigReadPy")
+	}
+	cmd := exec.Command("python3", "-I", "-c", patchedPy, nonce, dir)
+	env := []string{
+		"HOME=" + home,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+	}
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3 no-tomllib failed: %v\nout=%s", err, string(out))
+	}
+	full := string(out) + "\n" + nonce + " dir=ok\n" + nonce + " done=1\n"
+	info, ok := parseAgentLaunchInfoOutput(full, nonce, "", nil, 1700000000)
+	return string(out), info, ok
+}
+
+func installFakeClaudeVersion(t *testing.T, home, ver string) {
+	t.Helper()
+	vBin := filepath.Join(home, ".local", "share", "claude", "versions", ver)
+	writeTestFile(t, vBin, "#!/bin/sh\n")
+	if err := os.Chmod(vBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(home, ".local", "bin", "claude")
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(linkPath)
+	if err := os.Symlink(vBin, linkPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRound2ReviewFindings(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+
+	// Finding 5: Codex fallback parser (without tomllib) must reject anything it cannot understand
+	// (inline tables, dotted keys, multi-line/unterminated strings, missing profile table, odd lines)
+	// and never fall back to models_cache.json.
+	t.Run("Finding 5: Codex fallback parser without tomllib never guesses", func(t *testing.T) {
+		cacheJSON := `{"models":[{"slug":"gpt-cache-top","visibility":"list","priority":0,"default_reasoning_level":"medium"}]}`
+		badConfigs := []struct {
+			name string
+			toml string
+		}{
+			{
+				name: "inline profile table via dotted key",
+				toml: "profile = \"work\"\nprofiles.work = { model = \"gpt-5\", model_reasoning_effort = \"high\" }\n",
+			},
+			{
+				name: "inline profile table under [profiles]",
+				toml: "profile = \"work\"\n[profiles]\nwork = { model = \"gpt-5\", model_reasoning_effort = \"high\" }\n",
+			},
+			{
+				name: "dotted key profiles.work.model",
+				toml: "profile = \"work\"\nprofiles.work.model = \"gpt-5\"\n",
+			},
+			{
+				name: "profile table not found anywhere",
+				toml: "profile = \"work\"\napproval_policy = \"on-request\"\n",
+			},
+			{
+				name: "unterminated string on model",
+				toml: "model = \"truncated\n",
+			},
+			{
+				name: "multi-line basic string",
+				toml: "description = \"\"\"\nline 2\n\"\"\"\n",
+			},
+			{
+				name: "multi-line literal string",
+				toml: "description = '''\nline 2\n'''\n",
+			},
+			{
+				name: "odd line without equals at top level",
+				toml: "something_weird_without_equals\n",
+			},
+			{
+				name: "odd line inside profile table",
+				toml: "profile = \"work\"\n[profiles.work]\nweird_line\n",
+			},
+			{
+				name: "trailing garbage after quoted string",
+				toml: "model = \"gpt-5\" trailing_junk\n",
+			},
+		}
+		for _, tc := range badConfigs {
+			t.Run(tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				writeTestFile(t, filepath.Join(home, ".codex", "models_cache.json"), cacheJSON)
+				writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), tc.toml)
+				_, info, ok := runConfigPyNoTomllib(t, home, home, nil)
+				if !ok {
+					t.Fatalf("parse failed")
+				}
+				if got, exists := info.Models["codex"]; exists && (got.Model != "" || got.Effort != "") {
+					t.Fatalf("no-tomllib %s must emit no guess, got %+v", tc.name, got)
+				}
+			})
+		}
+
+		// Also with real tomllib: malformed unterminated string must NOT fall back to models_cache.json
+		homeBad := t.TempDir()
+		writeTestFile(t, filepath.Join(homeBad, ".codex", "models_cache.json"), cacheJSON)
+		writeTestFile(t, filepath.Join(homeBad, ".codex", "config.toml"), "model = \"truncated\n")
+		_, infoBad, ok := runLaunchInfoScriptLocally(t, homeBad, homeBad, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got, exists := infoBad.Models["codex"]; exists && (got.Model != "" || got.Effort != "") {
+			t.Fatalf("tomllib unterminated string must emit no guess, got %+v", got)
+		}
+
+		// Sanity: valid simple config with [projects."..."] and [profiles.work] STILL works without tomllib
+		homeOk := t.TempDir()
+		writeTestFile(t, filepath.Join(homeOk, ".codex", "models_cache.json"), cacheJSON)
+		writeTestFile(t, filepath.Join(homeOk, ".codex", "config.toml"), `
+approval_policy = "on-request"
+profile = "work" # active profile
+
+[projects."/home/dev/repo"]
+trust_level = "trusted"
+
+[profiles.work]
+model = "gpt-5"
+model_reasoning_effort = "high"
+`)
+		_, infoOk, ok := runConfigPyNoTomllib(t, homeOk, homeOk, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got := infoOk.Models["codex"]; got.Model != "gpt-5" || got.Effort != "high" {
+			t.Fatalf("no-tomllib valid profile config mismatch: got %+v", got)
+		}
+	})
+
+	// Finding 6: Claude Code version threshold table (ANTHROPIC_DEFAULT_MODEL >= 2.1.236,
+	// Foundry default & sonnet/opus aliases >= 2.1.332, unknown version -> no model for either,
+	// fable >= 2.1.321, sonnet >= 2.1.284, haiku >= 2.1.293, opus >= 2.1.280).
+	t.Run("Finding 6: Claude Code version threshold table", func(t *testing.T) {
+		// Foundry on 2.1.300 (< 2.1.332) -> no model
+		h300 := t.TempDir()
+		installFakeClaudeVersion(t, h300, "2.1.300")
+		_, inf, _ := runLaunchInfoScriptLocally(t, h300, h300, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "" || got.Effort != "" {
+			t.Fatalf("Foundry 2.1.300 default must emit no model/effort, got %+v", got)
+		}
+
+		// Foundry on unknown version (None) -> no model (both default and sonnet/opus aliases)
+		hNone := t.TempDir()
+		_, inf, _ = runLaunchInfoScriptLocally(t, hNone, hNone, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("Foundry unknown version default must emit no model, got %+v", got)
+		}
+		writeTestFile(t, filepath.Join(hNone, ".claude", "settings.json"), `{"model":"sonnet"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, hNone, hNone, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("Foundry unknown version sonnet alias must emit no model, got %+v", got)
+		}
+		writeTestFile(t, filepath.Join(hNone, ".claude", "settings.json"), `{"model":"opus"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, hNone, hNone, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("Foundry unknown version opus alias must emit no model, got %+v", got)
+		}
+
+		// Foundry on 2.1.332 -> Sonnet 5.5 default, Opus 5.5 for opus alias
+		h332 := t.TempDir()
+		installFakeClaudeVersion(t, h332, "2.1.332")
+		_, inf, _ = runLaunchInfoScriptLocally(t, h332, h332, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "claude-sonnet-5-5" || got.Source != "default" || got.Effort != "medium" {
+			t.Fatalf("Foundry 2.1.332 default mismatch: got %+v", got)
+		}
+
+		// ANTHROPIC_DEFAULT_MODEL on 2.1.235 (< 2.1.236) and unknown version -> no model
+		h235 := t.TempDir()
+		installFakeClaudeVersion(t, h235, "2.1.235")
+		_, inf, _ = runLaunchInfoScriptLocally(t, h235, h235, "", "", "", false, []string{"ANTHROPIC_DEFAULT_MODEL=sonnet"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL on 2.1.235 must emit no model, got %+v", got)
+		}
+		hAdmNone := t.TempDir()
+		_, inf, _ = runLaunchInfoScriptLocally(t, hAdmNone, hAdmNone, "", "", "", false, []string{"ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL on unknown version must emit no model, got %+v", got)
+		}
+
+		// ANTHROPIC_DEFAULT_MODEL on 2.1.236 with explicit ID -> works
+		h236 := t.TempDir()
+		installFakeClaudeVersion(t, h236, "2.1.236")
+		_, inf, _ = runLaunchInfoScriptLocally(t, h236, h236, "", "", "", false, []string{"ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5"})
+		if got := inf.Models["claude"]; got.Model != "claude-sonnet-5" || got.ModelEnv != "ANTHROPIC_DEFAULT_MODEL" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL on 2.1.236 mismatch: got %+v", got)
+		}
+
+		// fable alias on 2.1.320 (< 2.1.321) -> no guess; on 2.1.321 -> claude-fable-5-2
+		h320 := t.TempDir()
+		installFakeClaudeVersion(t, h320, "2.1.320")
+		writeTestFile(t, filepath.Join(h320, ".claude", "settings.json"), `{"model":"fable"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, h320, h320, "", "", "", false, nil)
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("fable on 2.1.320 must emit no model, got %+v", got)
+		}
+		h321 := t.TempDir()
+		installFakeClaudeVersion(t, h321, "2.1.321")
+		writeTestFile(t, filepath.Join(h321, ".claude", "settings.json"), `{"model":"fable"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, h321, h321, "", "", "", false, nil)
+		if got := inf.Models["claude"]; got.Model != "claude-fable-5-2" || got.Effort != "medium" {
+			t.Fatalf("fable on 2.1.321 mismatch: got %+v", got)
+		}
+	})
+
+	// Finding 7: best alias == opus from 2.1.321 (including ANTHROPIC_DEFAULT_OPUS_MODEL); older -> no guess.
+	t.Run("Finding 7: Claude best alias", func(t *testing.T) {
+		h348 := t.TempDir()
+		installFakeClaudeVersion(t, h348, "2.1.348")
+		_, inf, _ := runLaunchInfoScriptLocally(t, h348, h348, "", "", "", false, []string{"ANTHROPIC_DEFAULT_MODEL=best"})
+		if got := inf.Models["claude"]; got.Model != "claude-opus-5-5" || got.Effort != "medium" || got.Source != "env" || got.ModelEnv != "ANTHROPIC_DEFAULT_MODEL" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL=best on 2.1.348 mismatch: got %+v", got)
+		}
+
+		// best + ANTHROPIC_DEFAULT_OPUS_MODEL on 2.1.321
+		h321 := t.TempDir()
+		installFakeClaudeVersion(t, h321, "2.1.321")
+		writeTestFile(t, filepath.Join(h321, ".claude", "settings.json"), `{"model":"best"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, h321, h321, "", "", "", false, []string{"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-7"})
+		if got := inf.Models["claude"]; got.Model != "claude-opus-4-7" || got.Effort != "xhigh" || got.ModelEnv != "ANTHROPIC_DEFAULT_OPUS_MODEL" {
+			t.Fatalf("best + ANTHROPIC_DEFAULT_OPUS_MODEL on 2.1.321 mismatch: got %+v", got)
+		}
+
+		// best on 2.1.320 (< 2.1.321) -> no guess even with ANTHROPIC_DEFAULT_OPUS_MODEL
+		h320 := t.TempDir()
+		installFakeClaudeVersion(t, h320, "2.1.320")
+		writeTestFile(t, filepath.Join(h320, ".claude", "settings.json"), `{"model":"best"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, h320, h320, "", "", "", false, []string{"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-7"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("best on 2.1.320 must emit no model, got %+v", got)
+		}
+	})
+
+	// Finding 8: managed maxEffortLevel and settings env CLAUDE_CODE_EFFORT_LEVEL=auto|unset
+	t.Run("Finding 8: managed maxEffortLevel and settings env auto/unset", func(t *testing.T) {
+		home := t.TempDir()
+		managedDir := t.TempDir()
+		installFakeClaudeVersion(t, home, "2.1.348")
+		writeTestFile(t, filepath.Join(managedDir, "managed-settings.json"), `{"maxEffortLevel":"low"}`)
+		_, inf, ok := runConfigPyWithManagedDir(t, home, home, managedDir, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got := inf.Models["claude"]; got.Model != "claude-opus-5-5" || got.Effort != "low" {
+			t.Fatalf("managed maxEffortLevel=low must cap Opus 5.5 default to low, got %+v", got)
+		}
+
+		// settings env CLAUDE_CODE_EFFORT_LEVEL=auto overrides user modelSettings and shell effort
+		hAuto := t.TempDir()
+		installFakeClaudeVersion(t, hAuto, "2.1.348")
+		writeTestFile(t, filepath.Join(hAuto, ".claude", "settings.json"), `{
+			"modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}},
+			"env": {"CLAUDE_CODE_EFFORT_LEVEL": "auto"}
+		}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, hAuto, hAuto, "", "", "", false, []string{"CLAUDE_CODE_EFFORT_LEVEL=xhigh"})
+		if got := inf.Models["claude"]; got.Model != "claude-opus-5-5" || got.Effort != "" {
+			t.Fatalf("settings env CLAUDE_CODE_EFFORT_LEVEL=auto must suppress effort, got %+v", got)
+		}
+	})
+
+	// Finding 9: fallbackAgentModels("claude") JSON omits efforts on haiku (unknown),
+	// whereas confirmed unsupported Haiku 4.5 serializes explicit "efforts":[] and Haiku 5.5 gets 5 levels.
+	t.Run("Finding 9: agentModelChoice JSON distinguishes missing vs empty efforts", func(t *testing.T) {
+		fb := fallbackAgentModels("claude")
+		var haikuRaw map[string]any
+		for _, m := range fb {
+			if m.Value == "haiku" {
+				b, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(b, &haikuRaw); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if haikuRaw == nil {
+			t.Fatalf("expected haiku in fallbackAgentModels")
+		}
+		if _, hasKey := haikuRaw["efforts"]; hasKey {
+			t.Fatalf("fallback haiku must omit efforts (unknown), got %v", haikuRaw)
+		}
+
+		// Explicitly empty efforts must serialize as "efforts":[]
+		unsupported := agentModelChoice{Value: "claude-haiku-4-5", Label: "Haiku 4.5", Efforts: []agentModelEffort{}}
+		b, err := json.Marshal(unsupported)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), `"efforts":[]`) {
+			t.Fatalf("explicitly empty efforts must serialize as \"efforts\":[], got %s", string(b))
 		}
 	})
 }

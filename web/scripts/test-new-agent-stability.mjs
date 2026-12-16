@@ -72,13 +72,13 @@ function createMockServer(distDir) {
   const nowSec = Math.floor(nowMs / 1000)
   const staleAt = nowSec - 600 // 10 minutes old (> 5 minute freshness TTL)
   let lang = 'zh-CN'
-  let mode = 'confirm' // 'confirm' | 'differs' | 'fail'
+  let mode = 'confirm' // 'confirm' | 'confirm_none' | 'differs' | 'fail' | 'empty200'
   let launchInfoDelayMs = 600
   let hostsCalls = 0
   let launchInfoResolvedCount = 0
   let lastLaunchInfoResolvedAt = 0
 
-  const cachedAgents = {
+  const defaultCachedAgents = {
     claude: 'installed',
     codex: 'installed',
     devin: 'missing',
@@ -86,6 +86,7 @@ function createMockServer(distDir) {
     agy: 'missing',
     pi: 'missing',
   }
+  let cachedAgents = { ...defaultCachedAgents }
 
   const hosts = [
     {
@@ -206,30 +207,41 @@ function createMockServer(distDir) {
           lastLaunchInfoResolvedAt = Date.now()
           return sendJson(res, { error: 'timeout', message: 'host check failed' }, 500)
         }
+        if (mode === 'empty200') {
+          launchInfoResolvedCount++
+          lastLaunchInfoResolvedAt = Date.now()
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end('')
+          return
+        }
         const liveAgents =
           mode === 'differs'
             ? { claude: 'installed', codex: 'installed', devin: 'installed', opencode: 'installed', agy: 'missing', pi: 'missing' }
             : { ...cachedAgents }
+        const modelsPayload =
+          mode === 'confirm_none'
+            ? {}
+            : {
+                claude: {
+                  model: 'claude-opus-5-5',
+                  effort: 'high',
+                  source: 'default',
+                  effort_source: 'config',
+                  top_effort: 'high',
+                  model_efforts: { 'claude-opus-5-5': 'high' },
+                },
+                codex: {
+                  model: 'gpt-6.3-astra',
+                  effort: 'medium',
+                  source: 'default',
+                  effort_source: 'model',
+                },
+              }
         launchInfoResolvedCount++
         lastLaunchInfoResolvedAt = Date.now()
         return sendJson(res, {
           inferred_from_config: true,
-          models: {
-            claude: {
-              model: 'claude-opus-5-5',
-              effort: 'high',
-              source: 'default',
-              effort_source: 'config',
-              top_effort: 'high',
-              model_efforts: { 'claude-opus-5-5': 'high' },
-            },
-            codex: {
-              model: 'gpt-6.3-astra',
-              effort: 'medium',
-              source: 'default',
-              effort_source: 'model',
-            },
-          },
+          models: modelsPayload,
           preflight: {
             dir_ok: true,
             backend: 'herdr',
@@ -277,6 +289,19 @@ function createMockServer(distDir) {
     },
     setMode(m) {
       mode = m
+    },
+    setDelay(ms) {
+      launchInfoDelayMs = ms
+    },
+    setCachedAgents(nextAgents, checkedAt = staleAt) {
+      cachedAgents = { ...nextAgents }
+      hosts[0].capabilities.agents = cachedAgents
+      hosts[0].capabilities.checked_at = checkedAt
+    },
+    resetCachedAgents() {
+      cachedAgents = { ...defaultCachedAgents }
+      hosts[0].capabilities.agents = cachedAgents
+      hosts[0].capabilities.checked_at = staleAt
     },
     getHostsCalls() {
       return hostsCalls
@@ -586,6 +611,112 @@ try {
   }
 
   // --------------------------------------------------------------------------
+  // 1b. All five agents with NONE configured at 390, 820, 1440 px x zh-CN, en:
+  //     - Opening (cached all 5 installed, stale) -> live answer equal to cache -> 0 px
+  //     - Also HTTP 500 and empty HTTP 200 -> 0 px and selected agent unchanged
+  // --------------------------------------------------------------------------
+  const allFiveAgents = {
+    claude: 'installed',
+    codex: 'installed',
+    devin: 'installed',
+    opencode: 'installed',
+    agy: 'installed',
+    pi: 'missing',
+  }
+  const allKinds = ['claude', 'codex', 'devin', 'opencode', 'agy']
+  const kindDisplay = {
+    claude: 'Claude Code',
+    codex: 'Codex',
+    devin: 'Devin',
+    opencode: 'OpenCode',
+    agy: 'Antigravity',
+  }
+  mock.setDelay(250)
+  for (const lang of ['zh-CN', 'en']) {
+    for (const [vw, vh] of viewports) {
+      mock.setCachedAgents(allFiveAgents)
+      await gotoAgents(lang, vw, vh)
+      for (const targetKind of allKinds) {
+        const modesToCheck = targetKind === 'agy' ? ['confirm_none', 'fail', 'empty200'] : ['confirm_none']
+        for (const runMode of modesToCheck) {
+          const tag = `${targetKind}/${runMode}@${lang}@${vw}x${vh}`
+          mock.setMode(runMode)
+          mock.resetLaunchInfoState()
+          await evalJson(`localStorage.setItem('corral.u.1.newAgentKindByHost', JSON.stringify({ '1': ${JSON.stringify(targetKind)} }))`)
+          await evalJson(`(() => {
+            window.__stabSamples = [];
+            window.__stabDone = false;
+            const step = () => {
+              const dlg = document.querySelector('.new-agent-dialog');
+              const browse = dlg ? dlg.querySelector('.new-agent-dir-browse') : null;
+              const modelBtn = dlg ? dlg.querySelector('#new-agent-model-select') : null;
+              const effBtn = dlg ? dlg.querySelector('#new-agent-effort-select') : null;
+              const checked = dlg ? dlg.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]') : null;
+              if (browse) {
+                const br = browse.getBoundingClientRect();
+                const mr = modelBtn ? modelBtn.getBoundingClientRect() : null;
+                const er = effBtn ? effBtn.getBoundingClientRect() : null;
+                window.__stabSamples.push({
+                  browseTop: br.top,
+                  modelH: mr ? mr.height : null,
+                  effortH: er ? er.height : null,
+                  checkedText: checked ? checked.textContent.trim() : '',
+                });
+              }
+              if (!window.__stabDone) requestAnimationFrame(step);
+            };
+            requestAnimationFrame(step);
+          })()`)
+
+          await openDialog()
+          await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, `${tag}: dialog open`)
+          const deadline = Date.now() + 5000
+          while (mock.getLaunchInfoState().count === 0 && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 20))
+          }
+          assert.ok(mock.getLaunchInfoState().count >= 1, `${tag}: /agent-launch-info never fired`)
+          await new Promise((r) => setTimeout(r, 300))
+          const samples = await evalJson(`(() => { window.__stabDone = true; return window.__stabSamples; })()`)
+          assert.ok(samples.length >= 10, `${tag}: expected >= 10 sampled frames, got ${samples.length}`)
+          const tops = samples.map((s) => s.browseTop)
+          const topDelta = Math.max(...tops) - Math.min(...tops)
+          assert.ok(
+            topDelta <= 0.5,
+            `${tag}: folder button moved by ${topDelta.toFixed(2)}px (min=${Math.min(...tops).toFixed(1)}, max=${Math.max(...tops).toFixed(1)})`,
+          )
+          const checkedSet = [...new Set(samples.map((s) => s.checkedText).filter(Boolean))]
+          assert.deepEqual(checkedSet, [kindDisplay[targetKind]], `${tag}: selected agent must stay ${kindDisplay[targetKind]}, saw ${JSON.stringify(checkedSet)}`)
+
+          if (targetKind === 'devin' || targetKind === 'agy') {
+            const effCheck = await evalJson(`(() => {
+              const effBtn = document.querySelector('#new-agent-effort-select');
+              const hintP = document.querySelector('p#new-agent-effort-hint');
+              const hintSr = document.querySelector('span#new-agent-effort-hint.sr-only');
+              return {
+                disabled: effBtn ? effBtn.disabled : false,
+                text: effBtn ? effBtn.textContent.trim() : '',
+                hasVisibleP: Boolean(hintP),
+                hasSr: Boolean(hintSr && hintSr.textContent.trim().length > 0),
+                describedBy: effBtn ? effBtn.getAttribute('aria-describedby') : null,
+              };
+            })()`)
+            const wantPick = lang === 'zh-CN' ? '先选模型' : 'Pick a model first'
+            assert.equal(effCheck.disabled, true, `${tag}: effort button must be disabled`)
+            assert.equal(effCheck.text, wantPick, `${tag}: disabled effort text mismatch: ${JSON.stringify(effCheck)}`)
+            assert.equal(effCheck.hasVisibleP, false, `${tag}: must NOT render visible <p id="new-agent-effort-hint">`)
+            assert.equal(effCheck.hasSr, true, `${tag}: must keep sr-only effort hint`)
+            assert.equal(effCheck.describedBy, 'new-agent-effort-hint', `${tag}: must keep aria-describedby`)
+          }
+          await closeDialog()
+        }
+      }
+      console.log(`PASS all-5-agents + HTTP 500 + empty 200 stability: ${lang}@${vw}x${vh} (0.00px)`)
+    }
+  }
+  mock.resetCachedAgents()
+  mock.setDelay(600)
+
+  // --------------------------------------------------------------------------
   // 2. Differs case at 390 px: stale cache has 2 installed, live answer returns 4
   // --------------------------------------------------------------------------
   {
@@ -604,22 +735,38 @@ try {
   }
 
   // --------------------------------------------------------------------------
-  // 3. Failure case at 390 px: /agent-launch-info returns 500 -> stale missing opens to 5
+  // 3. Failure cases at 390 px (HTTP 500 and empty HTTP 200):
+  //    stale cache has claude=missing, codex=installed while lastKind=claude ->
+  //    opens up to all 5 agents AND selected choice stays Codex (never flips back to Claude).
   // --------------------------------------------------------------------------
-  {
-    mock.setMode('fail')
+  for (const failMode of ['fail', 'empty200']) {
+    mock.setCachedAgents({
+      claude: 'missing',
+      codex: 'installed',
+      devin: 'missing',
+      opencode: 'missing',
+      agy: 'missing',
+      pi: 'missing',
+    })
+    mock.setMode(failMode)
     mock.resetLaunchInfoState()
     await gotoAgents('en', 390, 844)
+    await evalJson(`localStorage.setItem('corral.u.1.newAgentKindByHost', JSON.stringify({ '1': 'claude' }))`)
     await openDialog()
-    await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, 'fail: dialog open')
+    await waitFor(`Boolean(document.querySelector('.new-agent-dialog'))`, `${failMode}: dialog open`)
 
     const initialCount = await evalJson(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count')`)
-    assert.equal(initialCount, '2', `fail: while pending must keep cached count 2, got ${initialCount}`)
+    assert.equal(initialCount, '1', `${failMode}: while pending must keep cached count 1, got ${initialCount}`)
+    const initialChecked = await evalJson(`document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim()`)
+    assert.equal(initialChecked, 'Codex', `${failMode}: initial choice must be Codex, got ${initialChecked}`)
 
-    await waitFor(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count') === '5'`, 'fail: opened up to all 5 agents', 4000)
+    await waitFor(`document.querySelector('.new-agent-kinds')?.getAttribute('data-count') === '5'`, `${failMode}: opened up to all 5 agents`, 4000)
+    const afterChecked = await evalJson(`document.querySelector('.new-agent-kinds [role="radio"][aria-checked="true"]')?.textContent?.trim()`)
+    assert.equal(afterChecked, 'Codex', `${failMode}: choice must stay Codex after failure, got ${afterChecked}`)
     await closeDialog()
-    console.log('PASS fail case: 390px opened up from cached 2 to all 5 when live preflight failed')
+    console.log(`PASS ${failMode} case: 390px reopened all 5 agents while keeping Codex selected`)
   }
+  mock.resetCachedAgents()
 
   console.log('new-agent stability browser tests: all passed')
 } finally {

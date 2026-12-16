@@ -406,7 +406,6 @@ export const CLAUDE_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as
 export const CODEX_GENERIC_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const
 export const AGENT_MODEL_STALE_MS = 12 * 60 * 60 * 1000
 
-const CLAUDE_HAIKU_RE = /(?:^|[^a-z0-9])haiku(?:$|[^a-z0-9])/i
 const STARTUP_EFFORT_RE = /^[a-z]{1,32}$/
 
 export function agentSupportsStandaloneEffort(kind: StartableAgentKind | null | undefined): boolean {
@@ -513,8 +512,16 @@ export const CLAUDE_ALIAS_ENV_VARS: Readonly<Record<ClaudeAliasKey, string>> = {
   haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
 }
 
-const CLAUDE_ALIAS_RE = /^(fable|opus|sonnet|haiku)(\[1m\])?$/i
+const CLAUDE_ALIAS_RE = /^(best|fable|opus|sonnet|haiku)(\[1m\])?$/i
 const CLAUDE_VER_MODEL_RE = /(?:^|[/.])claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2})(?=$|\[|-|@|:))?(?:$|\[|-|@|:)/i
+const CLAUDE_EFFORT_RANK: Readonly<Record<string, number>> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+  xhigh: 3,
+  max: 4,
+}
+const CLAUDE_FOUR_EFFORT_LEVELS = ['low', 'medium', 'high', 'max'] as const
 
 function parseClaudeModelVersion(model?: string): { fam: string; maj: number; minor: number } | null {
   const s = (model ?? '').trim()
@@ -526,6 +533,64 @@ function parseClaudeModelVersion(model?: string): { fam: string; maj: number; mi
     maj: Number(m[2]),
     minor: m[3] ? Number(m[3]) : 0,
   }
+}
+
+// Returns the documented supported effort levels for a versioned Claude model:
+// - non-empty array when supported (5 levels for Fable / Opus 4.7+ / Sonnet 5+ / Haiku 5.5+;
+//   4 levels without xhigh for Opus 4.6 / Sonnet 4.6)
+// - empty array [] when confirmed unsupported (older Claude models such as Haiku 4.5, Sonnet 4.5)
+// - null when the model string is not a recognized versioned Claude model ID (unknown)
+export function claudeModelSupportedEffortLevels(model?: string): readonly string[] | null {
+  const v = parseClaudeModelVersion(model)
+  if (!v) return null
+  if (v.fam === 'fable') return CLAUDE_EFFORT_LEVELS
+  if (v.fam === 'opus') {
+    if (v.maj > 4 || (v.maj === 4 && v.minor >= 7)) return CLAUDE_EFFORT_LEVELS
+    if (v.maj === 4 && v.minor === 6) return CLAUDE_FOUR_EFFORT_LEVELS
+    return []
+  }
+  if (v.fam === 'sonnet') {
+    if (v.maj >= 5) return CLAUDE_EFFORT_LEVELS
+    if (v.maj === 4 && v.minor === 6) return CLAUDE_FOUR_EFFORT_LEVELS
+    return []
+  }
+  if (v.fam === 'haiku') {
+    if (v.maj > 5 || (v.maj === 5 && v.minor >= 5)) return CLAUDE_EFFORT_LEVELS
+    return []
+  }
+  return []
+}
+
+function clampClaudeEffort(
+  level: string,
+  maxEffort: string | undefined,
+  actualModel: string,
+): { effort: string; capped: boolean } {
+  if (!level) return { effort: '', capped: false }
+  let cur = level
+  let capped = false
+  const cleanMax = (maxEffort ?? '').trim().toLowerCase()
+  if (cleanMax && cur in CLAUDE_EFFORT_RANK && cleanMax in CLAUDE_EFFORT_RANK) {
+    if (CLAUDE_EFFORT_RANK[cur] > CLAUDE_EFFORT_RANK[cleanMax]) {
+      cur = cleanMax
+      capped = true
+    }
+  }
+  const supported = claudeModelSupportedEffortLevels(actualModel)
+  if (supported !== null) {
+    if (supported.length === 0) return { effort: '', capped }
+    if (!supported.includes(cur)) {
+      const curRank = CLAUDE_EFFORT_RANK[cur]
+      if (curRank === undefined) return { effort: '', capped }
+      let best = ''
+      for (const lvl of supported) {
+        const r = CLAUDE_EFFORT_RANK[lvl]
+        if (r !== undefined && r <= curRank) best = lvl
+      }
+      cur = best
+    }
+  }
+  return { effort: cur, capped }
 }
 
 export function isClaudeDefaultMediumModel(model?: string): boolean {
@@ -548,7 +613,8 @@ export function parseClaudeAlias(raw?: string): { alias: ClaudeAliasKey; has1m: 
   const s = (raw ?? '').trim().toLowerCase()
   const m = CLAUDE_ALIAS_RE.exec(s)
   if (!m) return null
-  return { alias: m[1] as ClaudeAliasKey, has1m: !!m[2] }
+  const key = m[1] === 'best' ? 'opus' : (m[1] as ClaudeAliasKey)
+  return { alias: key, has1m: !!m[2] }
 }
 
 export interface ClaudeAliasResolution {
@@ -608,18 +674,34 @@ export function resolveClaudeEffortForModel(
   rawModel: string,
   hostInfo?: LaunchModelInfo | null,
 ): ClaudeResolvedEffort {
+  if (hostInfo?.effort_unset) {
+    return {}
+  }
+  const raw = rawModel.trim()
+  const aliasRes = raw ? resolveClaudeAliasModel(raw, hostInfo?.alias_models) : { actualModel: '', mappedByEnv: false }
+  const actual = aliasRes.actualModel
+
+  const finalize = (
+    effort: string,
+    origin: 'host' | 'env' | 'model',
+    envVar?: string,
+  ): ClaudeResolvedEffort => {
+    const { effort: clamped, capped } = clampClaudeEffort(effort, hostInfo?.max_effort, actual)
+    if (!clamped) return {}
+    if (capped) return { effort: clamped, origin: 'host' }
+    return envVar ? { effort: clamped, origin, envVar } : { effort: clamped, origin }
+  }
+
   if (hostInfo?.effort_env === 'CLAUDE_CODE_EFFORT_LEVEL' && hostInfo.effort) {
     const clean = hostInfo.effort.trim().toLowerCase()
+    if (clean === 'auto' || clean === 'unset') return {}
     if (clean && clean !== 'default') {
-      return { effort: clean, origin: 'env', envVar: 'CLAUDE_CODE_EFFORT_LEVEL' }
+      return finalize(clean, 'env', 'CLAUDE_CODE_EFFORT_LEVEL')
     }
   }
 
-  const raw = rawModel.trim()
   if (!raw) return {}
 
-  const aliasRes = resolveClaudeAliasModel(raw, hostInfo?.alias_models)
-  const actual = aliasRes.actualModel
   const modelEfforts = hostInfo?.model_efforts
 
   const lookup = (key: string): string => {
@@ -634,23 +716,27 @@ export function resolveClaudeEffortForModel(
 
   const strip1m = (v: string): string => (v.toLowerCase().endsWith('[1m]') ? v.slice(0, -4) : v)
 
-  for (const k of [raw, strip1m(raw)]) {
+  const preKeys = [raw, strip1m(raw)]
+  if (aliasRes.alias && !preKeys.some((k) => k.toLowerCase() === aliasRes.alias)) {
+    preKeys.push(aliasRes.alias)
+  }
+  for (const k of preKeys) {
     const eff = lookup(k)
-    if (eff && eff !== 'default') return { effort: eff, origin: 'host' }
+    if (eff && eff !== 'default') return finalize(eff, 'host')
   }
   for (const k of [actual, strip1m(actual)]) {
     const eff = lookup(k)
-    if (eff && eff !== 'default') return { effort: eff, origin: 'host' }
+    if (eff && eff !== 'default') return finalize(eff, 'host')
   }
   const proj = (hostInfo?.project_effort ?? '').trim().toLowerCase()
   if (proj && proj !== 'default') {
-    return { effort: proj, origin: 'host' }
+    return finalize(proj, 'host')
   }
   const top = (hostInfo?.top_effort ?? '').trim().toLowerCase()
   if (top && top !== 'default' && !isClaudeDefaultMediumModel(actual)) {
-    return { effort: top, origin: 'host' }
+    return finalize(top, 'host')
   }
-  return { effort: claudeModelDefaultEffort(actual), origin: 'model' }
+  return finalize(claudeModelDefaultEffort(actual), 'model')
 }
 
 export function matchHostConfigModel(
@@ -760,6 +846,28 @@ export function resolveEffortState(opts: {
   }
 
   // Explicit model picked from list.
+  const resolveClaudeChoiceEfforts = (
+    choice: AgentModelChoice | null | undefined,
+    exactModel: string,
+  ): AgentModelEffort[] => {
+    const knownForExact = claudeModelSupportedEffortLevels(exactModel)
+    if (knownForExact !== null) {
+      if (knownForExact.length === 0) return []
+      // Only trust choice.efforts when it is explicitly non-empty and matches an
+      // exact choice (not an alias fallback missing efforts).
+      if (choice && Array.isArray(choice.efforts) && choice.efforts.length > 0 && choice.value.toLowerCase() === exactModel.toLowerCase()) {
+        return choice.efforts
+      }
+      return knownForExact.map((l) => ({ level: l, value: l }))
+    }
+    // Missing `efforts` means unknown (offer generic levels); ONLY an explicitly
+    // empty array `[]` means no effort levels are supported.
+    if (choice && Array.isArray(choice.efforts)) {
+      return choice.efforts
+    }
+    return CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l }))
+  }
+
   if (modelChoice !== '') {
     const selected = cachedModels.find((c) => c.value === modelChoice) ?? null
     if (kind === 'claude') {
@@ -767,15 +875,11 @@ export function resolveEffortState(opts: {
       let effs: AgentModelEffort[]
       if (aliasRes.mappedByEnv) {
         const mappedChoice = matchHostConfigModel(cachedModels, aliasRes.actualModel)?.choice ?? null
-        if (mappedChoice) {
-          effs = mappedChoice.efforts ?? []
-        } else if (CLAUDE_HAIKU_RE.test(aliasRes.actualModel) && !isClaudeDefaultMediumModel(aliasRes.actualModel)) {
-          effs = []
-        } else {
-          effs = CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l }))
-        }
+        effs = resolveClaudeChoiceEfforts(mappedChoice, aliasRes.actualModel)
+      } else if (selected && Array.isArray(selected.efforts)) {
+        effs = selected.efforts
       } else {
-        effs = selected?.efforts ?? []
+        effs = resolveClaudeChoiceEfforts(selected, parseClaudeAlias(modelChoice) ? modelChoice : aliasRes.actualModel)
       }
       if (effs.length === 0) {
         return {
@@ -787,13 +891,37 @@ export function resolveEffortState(opts: {
         }
       }
       const resolved = resolveClaudeEffortForModel(modelChoice, hostLaunchInfo)
+      const fallbackDef = hostLaunchInfo?.effort_unset ? undefined : selected?.default_effort || undefined
       return {
         visible: true,
         disabled: false,
         efforts: effs,
-        defaultEffort: resolved.effort || selected?.default_effort || undefined,
-        defaultOrigin: resolved.origin || (selected?.default_effort ? 'model' : undefined),
+        defaultEffort: resolved.effort || fallbackDef,
+        defaultOrigin: resolved.effort ? resolved.origin : fallbackDef ? 'model' : undefined,
         defaultEnvVar: resolved.envVar,
+        matchedHost,
+      }
+    }
+    if (kind === 'codex') {
+      const effs =
+        selected && Array.isArray(selected.efforts)
+          ? selected.efforts
+          : CODEX_GENERIC_EFFORT_LEVELS.map((l) => ({ level: l, value: l }))
+      if (effs.length === 0) {
+        return {
+          visible: true,
+          disabled: true,
+          disabledReason: 'unsupported',
+          efforts: [],
+          matchedHost,
+        }
+      }
+      return {
+        visible: true,
+        disabled: false,
+        efforts: effs,
+        defaultEffort: selected?.default_effort || undefined,
+        defaultOrigin: selected?.default_effort ? 'model' : undefined,
         matchedHost,
       }
     }
@@ -832,6 +960,9 @@ export function resolveEffortState(opts: {
       defaultOrigin?: ResolvedEffortOrigin
       defaultEnvVar?: string
     } => {
+      if (hostLaunchInfo?.effort_unset) {
+        return {}
+      }
       if (hostLaunchInfo?.effort_source) {
         if (validHostEffort) {
           const origin = mapHostEffortOrigin(hostLaunchInfo.effort_source)
@@ -859,32 +990,18 @@ export function resolveEffortState(opts: {
       return {}
     }
 
-    if (matchedHost) {
-      const effs = matchedHost.choice.efforts ?? []
-      if (effs.length === 0) {
-        return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
-      }
-      const def = claudeDefaultFromHost()
-      return {
-        visible: true,
-        disabled: false,
-        efforts: effs,
-        defaultEffort: def.defaultEffort || matchedHost.choice.default_effort || undefined,
-        defaultOrigin: def.defaultEffort ? def.defaultOrigin : matchedHost.choice.default_effort ? 'model' : undefined,
-        defaultEnvVar: def.defaultEnvVar,
-        matchedHost,
-      }
-    }
-    if (effectiveHostModel && CLAUDE_HAIKU_RE.test(effectiveHostModel) && !isClaudeDefaultMediumModel(effectiveHostModel)) {
+    const effs = resolveClaudeChoiceEfforts(matchedHost?.choice, effectiveHostModel)
+    if (effs.length === 0) {
       return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
     }
     const def = claudeDefaultFromHost()
+    const fallbackDef = hostLaunchInfo?.effort_unset ? undefined : matchedHost?.choice.default_effort || undefined
     return {
       visible: true,
       disabled: false,
-      efforts: CLAUDE_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
-      defaultEffort: def.defaultEffort,
-      defaultOrigin: def.defaultOrigin,
+      efforts: effs,
+      defaultEffort: def.defaultEffort || fallbackDef,
+      defaultOrigin: def.defaultEffort ? def.defaultOrigin : fallbackDef ? 'model' : undefined,
       defaultEnvVar: def.defaultEnvVar,
       matchedHost,
     }
@@ -895,12 +1012,14 @@ export function resolveEffortState(opts: {
       ? mapHostEffortOrigin(hostLaunchInfo?.effort_source)
       : undefined
     if (matchedHost) {
-      const effs = matchedHost.choice.efforts ?? []
-      if (effs.length > 0) {
+      if (Array.isArray(matchedHost.choice.efforts)) {
+        if (matchedHost.choice.efforts.length === 0) {
+          return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
+        }
         return {
           visible: true,
           disabled: false,
-          efforts: effs,
+          efforts: matchedHost.choice.efforts,
           defaultEffort: validHostEffort || matchedHost.choice.default_effort || undefined,
           defaultOrigin: validHostEffort ? codexHostOrigin : matchedHost.choice.default_effort ? 'model' : undefined,
           matchedHost,
@@ -1546,6 +1665,8 @@ export interface LaunchModelInfo {
   effort_env?: string
   top_effort?: string
   project_effort?: string
+  max_effort?: string
+  effort_unset?: boolean
   alias_models?: Record<string, string>
   model_efforts?: Record<string, string>
 }
@@ -1565,6 +1686,34 @@ export interface AgentLaunchInfoResponse {
   models?: Record<string, LaunchModelInfo>
   preflight?: LaunchPreflightLike
   inferred_from_config?: boolean
+}
+
+// Normalizes a raw /agent-launch-info response in one place: any empty, null,
+// or malformed payload (such as HTTP 204 or an empty/invalid 200 body) becomes
+// a failed preflight so nothing stays pending and expired 'missing' caps reopen.
+export function normalizeLaunchInfoResponse(raw: unknown): AgentLaunchInfoResponse {
+  const failed = (): AgentLaunchInfoResponse => ({
+    preflight: { dir_ok: true, backend_ok: true, preflight_failed: true },
+    inferred_from_config: true,
+  })
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return failed()
+  }
+  const obj = raw as Record<string, unknown>
+  const pre = obj.preflight
+  if (!pre || typeof pre !== 'object' || Array.isArray(pre)) {
+    return failed()
+  }
+  const preObj = pre as Record<string, unknown>
+  const hasKnownField =
+    typeof preObj.preflight_failed === 'boolean' ||
+    typeof preObj.dir_ok === 'boolean' ||
+    typeof preObj.backend_ok === 'boolean' ||
+    (preObj.agents !== undefined && preObj.agents !== null && typeof preObj.agents === 'object' && !Array.isArray(preObj.agents))
+  if (!hasKnownField) {
+    return failed()
+  }
+  return raw as AgentLaunchInfoResponse
 }
 
 // Host capability cache freshness TTL (5 minutes, matching backend hostAgentCapsFreshTTL).

@@ -214,5 +214,79 @@
     "user_effort": "low",
     "want_effort": "high",
     "want_origin": "config"
+  },
+  {
+    "name": "best alias resolves to opus (Opus 5.5 -> medium default)",
+    "model": "best",
+    "want_effort": "medium",
+    "want_origin": "model"
+  },
+  {
+    "name": "best alias respects ANTHROPIC_DEFAULT_OPUS_MODEL (Opus 4.7 -> xhigh default)",
+    "model": "best",
+    "alias_models": { "opus": "claude-opus-4-7" },
+    "want_effort": "xhigh",
+    "want_origin": "model"
+  },
+  {
+    "name": "CLAUDE_CODE_EFFORT_LEVEL=auto suppresses effort even with settings configured",
+    "model": "claude-opus-5-5",
+    "env_effort": "auto",
+    "model_efforts": { "claude-opus-5-5": "high" },
+    "project_effort": "high",
+    "user_effort": "high",
+    "want_effort": "",
+    "want_origin": ""
+  },
+  {
+    "name": "CLAUDE_CODE_EFFORT_LEVEL=unset suppresses effort even with maxEffortLevel",
+    "model": "claude-opus-5-5",
+    "env_effort": "unset",
+    "max_effort": "low",
+    "want_effort": "",
+    "want_origin": ""
+  },
+  {
+    "name": "maxEffortLevel caps model default medium down to low",
+    "model": "claude-opus-5-5",
+    "max_effort": "low",
+    "want_effort": "low",
+    "want_origin": "config"
+  },
+  {
+    "name": "maxEffortLevel caps CLAUDE_CODE_EFFORT_LEVEL=xhigh down to medium",
+    "model": "claude-opus-5-5",
+    "env_effort": "xhigh",
+    "max_effort": "medium",
+    "want_effort": "medium",
+    "want_origin": "config"
+  },
+  {
+    "name": "Opus 4.6 downgrades xhigh to highest supported level below it (high)",
+    "model": "claude-opus-4-6",
+    "env_effort": "xhigh",
+    "want_effort": "high",
+    "want_origin": "env"
+  },
+  {
+    "name": "Sonnet 4.6 downgrades xhigh from project effortLevel to high",
+    "model": "claude-sonnet-4-6",
+    "project_effort": "xhigh",
+    "want_effort": "high",
+    "want_origin": "config"
+  },
+  {
+    "name": "Opus 4.6 allows max directly",
+    "model": "claude-opus-4-6",
+    "env_effort": "max",
+    "want_effort": "max",
+    "want_origin": "env"
+  },
+  {
+    "name": "Haiku 4.5 does not support effort (emits none)",
+    "model": "claude-haiku-4-5",
+    "user_effort": "high",
+    "want_effort": "",
+    "want_origin": ""
   }
 ]

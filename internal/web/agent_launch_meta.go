@@ -34,6 +34,8 @@ type AgentModelPreview struct {
 	EffortEnv     string            `json:"effort_env,omitempty"`     // "CLAUDE_CODE_EFFORT_LEVEL" when effort came from env
 	TopEffort     string            `json:"top_effort,omitempty"`     // Claude user-level settings effortLevel
 	ProjectEffort string            `json:"project_effort,omitempty"` // Claude project/local/managed settings effortLevel
+	MaxEffort     string            `json:"max_effort,omitempty"`     // Claude maxEffortLevel cap from settings
+	EffortUnset   bool              `json:"effort_unset,omitempty"`   // Claude CLAUDE_CODE_EFFORT_LEVEL=auto|unset
 	AliasModels   map[string]string `json:"alias_models,omitempty"`   // Claude alias ("fable"|"opus"|"sonnet"|"haiku") -> env-mapped model
 	ModelEfforts  map[string]string `json:"model_efforts,omitempty"`  // Claude merged modelSettings[k].effortLevel
 }
@@ -396,141 +398,314 @@ def parse_json(raw, jsonc=False):
     except Exception:
         return None
 
-def parse_toml_value(v):
+def parse_toml_string_strict(v):
+    """Parse a single-line TOML string with only optional trailing # comment.
+    Returns (value, ok). Multi-line strings, unterminated strings, or trailing
+    non-comment text return ('', False)."""
     v = v.strip()
     if not v:
-        return ''
+        return '', False
+    if v.startswith('"""') or v.startswith("'''"):
+        return '', False
     if v[0] == '"':
         out = []
         esc = False
-        for ch in v[1:]:
+        for i in range(1, len(v)):
+            ch = v[i]
             if esc:
                 out.append(ch)
                 esc = False
             elif ch == '\\':
                 esc = True
             elif ch == '"':
-                return ''.join(out)
+                rest = v[i+1:].strip()
+                if rest and not rest.startswith('#'):
+                    return '', False
+                return ''.join(out), True
             else:
                 out.append(ch)
-        return ''
+        return '', False
     if v[0] == "'":
         end = v.find("'", 1)
-        return v[1:end] if end > 0 else ''
-    return ''
+        if end < 0:
+            return '', False
+        rest = v[end+1:].strip()
+        if rest and not rest.startswith('#'):
+            return '', False
+        return v[1:end], True
+    return '', False
+
+TOML_BARE_KEY_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+TOML_NUM_BOOL_RE = re.compile(r'^(?:true|false|[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?|inf|nan)|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?)$')
+
+def parse_toml_simple_key(k_raw):
+    """Accept a single bare or quoted key; reject dotted keys or odd syntax."""
+    k = k_raw.strip()
+    if not k:
+        return '', False
+    if k[0] in ('"', "'"):
+        val, ok = parse_toml_string_strict(k)
+        return (val, True) if ok else ('', False)
+    if not TOML_BARE_KEY_RE.match(k):
+        return '', False
+    return k, True
+
+def toml_value_is_simple(v):
+    """Verify an unrelated key's value at top level or in a profile table is a
+    well-formed single-line scalar or closed array (never inline table or
+    unterminated/multi-line value)."""
+    v = v.strip()
+    if not v or v.startswith('"""') or v.startswith("'''") or v.startswith('{'):
+        return False
+    if v[0] in ('"', "'"):
+        _, ok = parse_toml_string_strict(v)
+        return ok
+    if v[0] == '[':
+        # Must close on the same line, with no inline tables or unterminated strings.
+        depth = 0
+        in_q = ''
+        esc = False
+        for i, ch in enumerate(v):
+            if in_q == '"':
+                if esc:
+                    esc = False
+                elif ch == '\\':
+                    esc = True
+                elif ch == '"':
+                    in_q = ''
+            elif in_q == "'":
+                if ch == "'":
+                    in_q = ''
+            else:
+                if ch == '#':
+                    return False
+                if ch in ('"', "'"):
+                    in_q = ch
+                elif ch == '{':
+                    return False
+                elif ch == '[':
+                    depth += 1
+                elif ch == ']':
+                    depth -= 1
+                    if depth == 0:
+                        rest = v[i+1:].strip()
+                        return not rest or rest.startswith('#')
+        return False
+    # Strip trailing comment on bare scalar
+    body = v.split('#', 1)[0].strip()
+    return bool(body and TOML_NUM_BOOL_RE.match(body))
+
+def parse_toml_header(line):
+    """Parse [section] or [[array]]. Returns (kind, name, ok)."""
+    is_arr = line.startswith('[[')
+    start = 2 if is_arr else 1
+    end_tok = ']]' if is_arr else ']'
+    in_q = ''
+    esc = False
+    i = start
+    end_idx = -1
+    while i < len(line):
+        ch = line[i]
+        if in_q == '"':
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_q = ''
+        elif in_q == "'":
+            if ch == "'":
+                in_q = ''
+        else:
+            if ch in ('"', "'"):
+                in_q = ch
+            elif is_arr and line[i:i+2] == ']]':
+                end_idx = i
+                break
+            elif not is_arr and ch == ']':
+                end_idx = i
+                break
+        i += 1
+    if end_idx < 0 or in_q:
+        return '', '', False
+    rest = line[end_idx + len(end_tok):].strip()
+    if rest and not rest.startswith('#'):
+        return '', '', False
+    name = line[start:end_idx].strip()
+    if not name:
+        return '', '', False
+    return ('arr' if is_arr else 'tbl'), name, True
 
 def parse_codex_toml(raw):
+    # Returns (model, effort, profile, reset_model, read_failed, profile_found_in_file)
     if not raw:
-        return '', '', '', False, False
+        return '', '', '', False, False, False
     if tomllib is not None:
         try:
             d = tomllib.loads(raw.decode('utf-8'))
-            if isinstance(d, dict):
-                m, e, p = '', '', ''
-                reset_m, bad_m = False, False
-                raw_m = d.get('model', '')
-                if isinstance(raw_m, str) and raw_m.strip():
-                    if raw_m.strip().lower() in ('default', 'auto'):
-                        reset_m = True
-                    else:
-                        cm = clean_model('codex', raw_m)
-                        if cm:
-                            m = cm
-                        else:
-                            bad_m = True
-                e = clean_effort(d.get('model_reasoning_effort', ''))
-                p = d.get('profile', '')
-                p = p if isinstance(p, str) and PROF_RE.match(p) else ''
-                if p and isinstance(d.get('profiles'), dict) and isinstance(d['profiles'].get(p), dict):
-                    pd = d['profiles'][p]
-                    raw_pm = pd.get('model', '')
-                    if isinstance(raw_pm, str) and raw_pm.strip():
-                        if raw_pm.strip().lower() in ('default', 'auto'):
-                            m = ''
-                            reset_m = True
-                            bad_m = False
-                        else:
-                            pm = clean_model('codex', raw_pm)
-                            if pm:
-                                m = pm
-                                reset_m = False
-                                bad_m = False
-                            else:
-                                bad_m = True
-                    pe = clean_effort(pd.get('model_reasoning_effort', ''))
-                    if pe:
-                        e = pe
-                return m, e, p, reset_m, bad_m
         except Exception:
-            pass
-    m, e, prof = '', '', ''
-    reset_m, bad_m = False, False
-    pm_map, pe_map, pm_reset, pm_bad = {}, {}, {}, {}
-    sec = ''
-    try:
-        lines = raw.decode('utf-8', errors='replace').splitlines()
-    except Exception:
-        return '', '', '', False, True
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith('#'):
-            continue
-        if line.startswith('['):
-            if line.startswith('[['):
-                sec = '__arr__'
-            elif ']' in line:
-                sec = line[1:line.index(']')].strip()
+            return '', '', '', False, True, False
+        if not isinstance(d, dict):
+            return '', '', '', False, True, False
+        m, e, p = '', '', ''
+        reset_m, bad_m, p_found = False, False, False
+        raw_m = d.get('model', '')
+        if isinstance(raw_m, str) and raw_m.strip():
+            if raw_m.strip().lower() in ('default', 'auto'):
+                reset_m = True
             else:
-                sec = '__bad__'
-            continue
-        if '=' not in line:
-            continue
-        k, v = line.split('=', 1)
-        k = k.strip().strip('"\'')
-        val = parse_toml_value(v)
-        if not val:
-            continue
-        if sec == '':
-            if k == 'model':
-                if val.strip().lower() in ('default', 'auto'):
+                cm = clean_model('codex', raw_m)
+                if cm:
+                    m = cm
+                else:
+                    bad_m = True
+        elif 'model' in d and raw_m is not None:
+            bad_m = True
+        e = clean_effort(d.get('model_reasoning_effort', ''))
+        raw_p = d.get('profile', '')
+        if isinstance(raw_p, str) and raw_p.strip():
+            if PROF_RE.match(raw_p.strip()):
+                p = raw_p.strip()
+            else:
+                bad_m = True
+        elif 'profile' in d and raw_p is not None:
+            bad_m = True
+        if p and isinstance(d.get('profiles'), dict) and isinstance(d['profiles'].get(p), dict):
+            p_found = True
+            pd = d['profiles'][p]
+            raw_pm = pd.get('model', '')
+            if isinstance(raw_pm, str) and raw_pm.strip():
+                if raw_pm.strip().lower() in ('default', 'auto'):
                     m = ''
                     reset_m = True
                     bad_m = False
                 else:
-                    cm = clean_model('codex', val)
-                    if cm:
-                        m = cm
+                    pm = clean_model('codex', raw_pm)
+                    if pm:
+                        m = pm
                         reset_m = False
                         bad_m = False
                     else:
                         bad_m = True
-            elif k == 'model_reasoning_effort':
-                ce = clean_effort(val)
-                if ce:
-                    e = ce
-            elif k == 'profile' and PROF_RE.match(val):
-                prof = val
-        elif sec.startswith('profiles.'):
-            pn = sec[9:].strip('"\'')
-            if not PROF_RE.match(pn):
+            elif 'model' in pd and raw_pm is not None:
+                bad_m = True
+            pe = clean_effort(pd.get('model_reasoning_effort', ''))
+            if pe:
+                e = pe
+        return m, e, p, reset_m, bad_m, p_found
+
+    # Fallback parser when tomllib is unavailable (Python < 3.11): understand
+    # only simple single-line top-level keys and [profiles.<name>] tables; mark
+    # read_failed on anything we cannot reliably parse so we never guess.
+    try:
+        text = raw.decode('utf-8')
+    except Exception:
+        return '', '', '', False, True, False
+    if '"""' in text or "'''" in text:
+        return '', '', '', False, True, False
+    m, e, prof = '', '', ''
+    reset_m, bad_m = False, False
+    pm_map, pe_map, pm_reset, pm_bad = {}, {}, {}, {}
+    seen_profiles = set()
+    sec = ''
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('['):
+            kind, hname, ok = parse_toml_header(line)
+            if not ok:
+                return '', '', '', False, True, False
+            if kind == 'arr':
+                if hname == 'profiles' or hname.startswith('profiles.'):
+                    return '', '', '', False, True, False
+                sec = '__arr__'
                 continue
-            if k == 'model':
-                if val.strip().lower() in ('default', 'auto'):
-                    pm_reset[pn] = True
-                    pm_map.pop(pn, None)
-                    pm_bad.pop(pn, None)
+            if hname == 'profiles':
+                sec = '__profiles_root__'
+                continue
+            if hname.startswith('profiles.'):
+                pn_raw = hname[9:].strip()
+                pn, pn_ok = parse_toml_simple_key(pn_raw)
+                if not pn_ok or not PROF_RE.match(pn):
+                    return '', '', '', False, True, False
+                sec = 'profiles.' + pn
+                seen_profiles.add(pn)
+                continue
+            sec = '__other__'
+            continue
+        if sec == '__profiles_root__':
+            # Any entry directly under [profiles] (inline table or dotted key)
+            # cannot be parsed reliably without tomllib.
+            return '', '', '', False, True, False
+        if sec in ('', ) or sec.startswith('profiles.'):
+            if '=' not in line:
+                return '', '', '', False, True, False
+            k_raw, v_raw = line.split('=', 1)
+            k, k_ok = parse_toml_simple_key(k_raw)
+            if not k_ok:
+                return '', '', '', False, True, False
+            if k in ('model', 'model_reasoning_effort', 'profile'):
+                val, v_ok = parse_toml_string_strict(v_raw)
+                if not v_ok:
+                    return '', '', '', False, True, False
+                if sec == '':
+                    if k == 'model':
+                        if val.strip().lower() in ('default', 'auto'):
+                            m = ''
+                            reset_m = True
+                            bad_m = False
+                        elif val.strip():
+                            cm = clean_model('codex', val)
+                            if cm:
+                                m = cm
+                                reset_m = False
+                                bad_m = False
+                            else:
+                                bad_m = True
+                    elif k == 'model_reasoning_effort':
+                        ce = clean_effort(val)
+                        if ce:
+                            e = ce
+                    elif k == 'profile':
+                        if val.strip() and PROF_RE.match(val.strip()):
+                            prof = val.strip()
+                        elif val.strip():
+                            return '', '', '', False, True, False
                 else:
-                    cm = clean_model('codex', val)
-                    if cm:
-                        pm_map[pn] = cm
-                        pm_reset.pop(pn, None)
-                        pm_bad.pop(pn, None)
-                    else:
-                        pm_bad[pn] = True
-            elif k == 'model_reasoning_effort':
-                ce = clean_effort(val)
-                if ce:
-                    pe_map[pn] = ce
+                    pn = sec[9:]
+                    if k == 'model':
+                        if val.strip().lower() in ('default', 'auto'):
+                            pm_reset[pn] = True
+                            pm_map.pop(pn, None)
+                            pm_bad.pop(pn, None)
+                        elif val.strip():
+                            cm = clean_model('codex', val)
+                            if cm:
+                                pm_map[pn] = cm
+                                pm_reset.pop(pn, None)
+                                pm_bad.pop(pn, None)
+                            else:
+                                pm_bad[pn] = True
+                    elif k == 'model_reasoning_effort':
+                        ce = clean_effort(val)
+                        if ce:
+                            pe_map[pn] = ce
+            else:
+                if not toml_value_is_simple(v_raw):
+                    return '', '', '', False, True, False
+        else:
+            # In other tables (e.g. [projects."..."]), ignore normal lines but
+            # reject unclosed quotes or multi-line structures that could hide
+            # subsequent table headers.
+            if '=' in line:
+                _, v_raw = line.split('=', 1)
+                vs = v_raw.strip()
+                if vs.startswith('"') or vs.startswith("'"):
+                    _, ok = parse_toml_string_strict(vs)
+                    if not ok:
+                        return '', '', '', False, True, False
+    p_found = bool(prof and prof in seen_profiles)
     if prof:
         if prof in pm_map:
             m = pm_map[prof]
@@ -544,7 +719,7 @@ def parse_codex_toml(raw):
             bad_m = True
         if prof in pe_map:
             e = pe_map[prof]
-    return m, e, prof, reset_m, bad_m
+    return m, e, prof, reset_m, bad_m, p_found
 
 def emit(k, v):
     if v:
@@ -568,12 +743,86 @@ CLAUDE_ALIAS_ENV_VARS = {
     'sonnet': 'ANTHROPIC_DEFAULT_SONNET_MODEL',
     'haiku': 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
 }
-CLAUDE_ALIAS_RE = re.compile(r'^(fable|opus|sonnet|haiku)(\[1m\])?$', re.I)
+# Version thresholds from Claude Code model configuration docs (v2.1.348):
+# key -> (min_version, allow_when_version_unknown).
+CLAUDE_VERSION_RULES = {
+    'default_model_env':    ((2, 1, 236), False),
+    'default_opus':         ((2, 1, 280), True),
+    'default_foundry':      ((2, 1, 332), False),
+    'alias_opus':           ((2, 1, 280), True),
+    'alias_opus_foundry':   ((2, 1, 332), False),
+    'alias_sonnet':         ((2, 1, 284), True),
+    'alias_sonnet_foundry': ((2, 1, 332), False),
+    'alias_haiku':          ((2, 1, 293), True),
+    'alias_fable':          ((2, 1, 321), True),
+    'alias_best':           ((2, 1, 321), True),
+}
+CLAUDE_EFFORT_ORDER = ('low', 'medium', 'high', 'xhigh', 'max')
+CLAUDE_EFFORT_RANK = {lvl: i for i, lvl in enumerate(CLAUDE_EFFORT_ORDER)}
+CLAUDE_ALIAS_RE = re.compile(r'^(best|fable|opus|sonnet|haiku)(\[1m\])?$', re.I)
 CLAUDE_VER_MODEL_RE = re.compile(r'(?:^|[/.])claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2})(?=$|\[|-|@|:))?(?:$|\[|-|@|:)', re.I)
 SEMVER_RE = re.compile(r'^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
 
 def strip_1m(s):
     return s[:-4] if s.lower().endswith('[1m]') else s
+
+def claude_ver_ok(rule_key, ver):
+    min_ver, allow_none = CLAUDE_VERSION_RULES[rule_key]
+    if ver is None:
+        return allow_none
+    return ver >= min_ver
+
+def clean_claude_effort(v):
+    if not isinstance(v, str):
+        return ''
+    s = v.strip().lower()
+    return s if s in CLAUDE_EFFORT_RANK else ''
+
+def claude_supported_efforts(model):
+    m = CLAUDE_VER_MODEL_RE.search(model or '')
+    if not m:
+        return None
+    fam = m.group(1).lower()
+    maj = int(m.group(2))
+    min_v = int(m.group(3)) if m.group(3) else 0
+    if fam == 'fable':
+        return CLAUDE_EFFORT_ORDER
+    if fam == 'opus':
+        if maj > 4 or (maj == 4 and min_v >= 7):
+            return CLAUDE_EFFORT_ORDER
+        if maj == 4 and min_v == 6:
+            return ('low', 'medium', 'high', 'max')
+        return ()
+    if fam == 'sonnet':
+        if maj >= 5:
+            return CLAUDE_EFFORT_ORDER
+        if maj == 4 and min_v == 6:
+            return ('low', 'medium', 'high', 'max')
+        return ()
+    if fam == 'haiku':
+        if maj > 5 or (maj == 5 and min_v >= 5):
+            return CLAUDE_EFFORT_ORDER
+        return ()
+    return ()
+
+def clamp_claude_effort(level, max_effort, model):
+    if not level:
+        return '', False
+    capped = False
+    cur = level
+    if max_effort and cur in CLAUDE_EFFORT_RANK and max_effort in CLAUDE_EFFORT_RANK:
+        if CLAUDE_EFFORT_RANK[cur] > CLAUDE_EFFORT_RANK[max_effort]:
+            cur = max_effort
+            capped = True
+    supported = claude_supported_efforts(model)
+    if supported is not None:
+        if not supported:
+            return '', capped
+        if cur not in supported:
+            cur_rank = CLAUDE_EFFORT_RANK.get(cur, -1)
+            below = [lvl for lvl in supported if CLAUDE_EFFORT_RANK.get(lvl, -1) <= cur_rank]
+            cur = below[-1] if below else ''
+    return cur, capped
 
 def claude_ignores_user_effort(model):
     m = CLAUDE_VER_MODEL_RE.search(model or '')
@@ -650,6 +899,7 @@ def is_truthy_env(v):
 c_top_model = ''
 c_user_effort = ''
 c_proj_effort = ''
+c_max_effort = ''
 c_set_env = {}
 c_set_env_raw = {}
 c_model_efforts = {}
@@ -699,6 +949,9 @@ for parent, root, name, is_user, is_managed in (
             c_user_effort = le
         else:
             c_proj_effort = le
+    me_cap = clean_claude_effort(d.get('maxEffortLevel', ''))
+    if me_cap:
+        c_max_effort = me_cap
     env_d = d.get('env')
     if isinstance(env_d, dict):
         for ek in (
@@ -711,13 +964,10 @@ for parent, root, name, is_user, is_managed in (
             ev = clean_model('claude', env_d.get(ek, ''))
             if ev:
                 c_set_env[ek] = ev
-        for ek in ('ANTHROPIC_DEFAULT_MODEL', 'CLAUDE_CODE_USE_FOUNDRY'):
+        for ek in ('ANTHROPIC_DEFAULT_MODEL', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_EFFORT_LEVEL'):
             rv = env_d.get(ek)
             if isinstance(rv, str) and rv.strip():
                 c_set_env_raw[ek] = rv.strip()
-        ee = clean_effort(env_d.get('CLAUDE_CODE_EFFORT_LEVEL', ''))
-        if ee:
-            c_set_env['CLAUDE_CODE_EFFORT_LEVEL'] = ee
     ms = d.get('modelSettings')
     if isinstance(ms, dict):
         for mk, mv in ms.items():
@@ -747,14 +997,14 @@ def claude_env_raw(k):
         return c_set_env_raw[k]
     return os.environ.get(k, '').strip()
 
-def claude_env_effort(k):
-    return c_set_env.get(k) or clean_effort(os.environ.get(k, ''))
-
 c_alias_env = {}
 for ak, evar in CLAUDE_ALIAS_ENV_VARS.items():
     av = claude_env_model(evar)
     if av:
         c_alias_env[ak] = av
+
+c_ver = claude_cli_version()
+c_use_foundry = is_truthy_env(claude_env_raw('CLAUDE_CODE_USE_FOUNDRY'))
 
 c_raw_model = ''
 cm = ''
@@ -772,49 +1022,86 @@ elif not c_read_failed and not c_org_default_blocks and not c_managed_enforced:
     adm_raw = claude_env_raw('ANTHROPIC_DEFAULT_MODEL')
     adm_low = adm_raw.lower()
     if adm_raw and adm_low not in ('default', 'inherit', 'opusplan', 'haiku') and strip_1m(adm_low) != 'haiku':
-        adm = clean_model('claude', adm_raw)
-        if adm:
-            c_raw_model = adm
-            c_src = 'env'
-            c_model_env = 'ANTHROPIC_DEFAULT_MODEL'
-    if not c_raw_model:
-        c_ver = claude_cli_version()
-        if c_ver is None or c_ver >= (2, 1, 280):
-            def_ak = 'sonnet' if is_truthy_env(claude_env_raw('CLAUDE_CODE_USE_FOUNDRY')) else 'opus'
-            if def_ak in c_alias_env:
-                cm = c_alias_env[def_ak]
+        if claude_ver_ok('default_model_env', c_ver):
+            adm = clean_model('claude', adm_raw)
+            if adm:
+                c_raw_model = adm
                 c_src = 'env'
-                c_model_env = CLAUDE_ALIAS_ENV_VARS[def_ak]
-            else:
-                cm = CLAUDE_BUILTIN_ALIASES[def_ak]
+                c_model_env = 'ANTHROPIC_DEFAULT_MODEL'
+        # Otherwise version is unknown or < 2.1.236 while ANTHROPIC_DEFAULT_MODEL matters: no guess.
+    else:
+        if c_use_foundry:
+            if 'sonnet' in c_alias_env:
+                cm = c_alias_env['sonnet']
+                c_src = 'env'
+                c_model_env = CLAUDE_ALIAS_ENV_VARS['sonnet']
+            elif claude_ver_ok('default_foundry', c_ver):
+                cm = CLAUDE_BUILTIN_ALIASES['sonnet']
+                c_src = 'default'
+        else:
+            if 'opus' in c_alias_env:
+                cm = c_alias_env['opus']
+                c_src = 'env'
+                c_model_env = CLAUDE_ALIAS_ENV_VARS['opus']
+            elif claude_ver_ok('default_opus', c_ver):
+                cm = CLAUDE_BUILTIN_ALIASES['opus']
                 c_src = 'default'
 
+c_resolved_alias = ''
 if c_raw_model:
     cm = c_raw_model
     m_alias = CLAUDE_ALIAS_RE.match(c_raw_model)
     if m_alias:
         ak = m_alias.group(1).lower()
         has_1m = bool(m_alias.group(2))
-        if ak in c_alias_env:
-            target = c_alias_env[ak]
-            cand_m = (target + '[1m]') if (has_1m and not target.lower().endswith('[1m]')) else target
-            cm = clean_model('claude', cand_m) or target
-            c_src = 'env'
-            c_model_env = CLAUDE_ALIAS_ENV_VARS[ak]
-        else:
-            target = CLAUDE_BUILTIN_ALIASES[ak]
-            cm = (target + '[1m]') if has_1m else target
+        if ak == 'best':
+            if not claude_ver_ok('alias_best', c_ver):
+                cm = ''
+                c_src = ''
+                c_model_env = ''
+                ak = ''
+            else:
+                ak = 'opus'
+        if ak:
+            c_resolved_alias = ak
+            if ak in c_alias_env:
+                target = c_alias_env[ak]
+                cand_m = (target + '[1m]') if (has_1m and not target.lower().endswith('[1m]')) else target
+                cm = clean_model('claude', cand_m) or target
+                c_src = 'env'
+                c_model_env = CLAUDE_ALIAS_ENV_VARS[ak]
+            elif c_use_foundry and ak == 'haiku':
+                cm = ''
+                c_src = ''
+                c_model_env = ''
+            else:
+                rule_key = f'alias_{ak}_foundry' if (c_use_foundry and ak in ('opus', 'sonnet')) else f'alias_{ak}'
+                if claude_ver_ok(rule_key, c_ver):
+                    target = CLAUDE_BUILTIN_ALIASES[ak]
+                    cm = (target + '[1m]') if has_1m else target
+                else:
+                    cm = ''
+                    c_src = ''
+                    c_model_env = ''
 
 ce = ''
 c_eff_src = ''
 c_eff_env = ''
-eff_env_val = claude_env_effort('CLAUDE_CODE_EFFORT_LEVEL')
-if eff_env_val:
-    ce = eff_env_val
+c_eff_unset = False
+eff_env_raw = claude_env_raw('CLAUDE_CODE_EFFORT_LEVEL').lower()
+if eff_env_raw in ('auto', 'unset'):
+    c_eff_unset = True
+    c_eff_env = 'CLAUDE_CODE_EFFORT_LEVEL'
+elif clean_effort(eff_env_raw):
+    ce = clean_effort(eff_env_raw)
     c_eff_src = 'env'
     c_eff_env = 'CLAUDE_CODE_EFFORT_LEVEL'
 elif cm:
-    for cand in (c_raw_model, strip_1m(c_raw_model), cm, strip_1m(cm)):
+    cands = [c_raw_model, strip_1m(c_raw_model)]
+    if c_resolved_alias:
+        cands.append(c_resolved_alias)
+    cands.extend([cm, strip_1m(cm)])
+    for cand in cands:
         if cand and cand.lower() in c_model_efforts:
             ce = c_model_efforts[cand.lower()]
             c_eff_src = 'config'
@@ -830,7 +1117,19 @@ elif cm:
             ce = claude_model_default_effort(cm)
             c_eff_src = 'model'
 
-if cm or ce or c_user_effort or c_proj_effort or c_alias_env or c_model_efforts:
+if ce and not c_eff_unset:
+    clamped, capped = clamp_claude_effort(ce, c_max_effort, cm)
+    if not clamped:
+        ce = ''
+        c_eff_src = ''
+        c_eff_env = ''
+    else:
+        ce = clamped
+        if capped:
+            c_eff_src = 'config'
+            c_eff_env = ''
+
+if cm or ce or c_eff_unset or c_max_effort or c_user_effort or c_proj_effort or c_alias_env or c_model_efforts:
     emit('model_claude', cm)
     emit('effort_claude', ce)
     if c_src:
@@ -840,6 +1139,9 @@ if cm or ce or c_user_effort or c_proj_effort or c_alias_env or c_model_efforts:
     emit('model_env_claude', c_model_env)
     emit('effort_src_claude', c_eff_src)
     emit('effort_env_claude', c_eff_env)
+    if c_eff_unset:
+        emit('effort_unset_claude', '1')
+    emit('max_effort_claude', c_max_effort)
     emit('top_effort_claude', c_user_effort)
     emit('proj_effort_claude', c_proj_effort)
     for ak in ('fable', 'opus', 'sonnet', 'haiku'):
@@ -862,10 +1164,10 @@ def apply_codex_file(parent_root, cfg_root, rel_name):
     raw, st = safe_read_ex(parent_root, cfg_root, rel_name)
     if st == 'error':
         x_read_failed = True
-        return ''
+        return '', False, False
     if st != 'ok':
-        return ''
-    lm, le, prof, reset_m, bad_m = parse_codex_toml(raw)
+        return '', False, False
+    lm, le, prof, reset_m, bad_m, p_found = parse_codex_toml(raw)
     if bad_m:
         x_read_failed = True
     if lm:
@@ -877,15 +1179,19 @@ def apply_codex_file(parent_root, cfg_root, rel_name):
     if le:
         xe = le
         x_eff_src = 'config'
-    return prof
+    return prof, p_found, True
 
-prof = apply_codex_file(HOME, cx_home, 'config.toml')
+prof, p_found, _ = apply_codex_file(HOME, cx_home, 'config.toml')
 if prof:
-    apply_codex_file(HOME, cx_home, prof + '.config.toml')
+    _, _, prof_file_ok = apply_codex_file(HOME, cx_home, prof + '.config.toml')
+    if not p_found and not prof_file_ok:
+        x_read_failed = True
 if DIR:
-    prof = apply_codex_file(DIR, os.path.join(DIR, '.codex'), 'config.toml')
+    prof, p_found, _ = apply_codex_file(DIR, os.path.join(DIR, '.codex'), 'config.toml')
     if prof:
-        apply_codex_file(HOME, cx_home, prof + '.config.toml')
+        _, _, prof_file_ok = apply_codex_file(HOME, cx_home, prof + '.config.toml')
+        if not p_found and not prof_file_ok:
+            x_read_failed = True
 if not xm and not x_read_failed:
     mc_raw, mc_st = safe_read_ex(HOME, cx_home, 'models_cache.json', STATE_MAX_BYTES)
     if mc_st == 'ok':
@@ -916,7 +1222,7 @@ if not xm and not x_read_failed:
                 if not xe and best_eff:
                     xe = best_eff
                     x_eff_src = 'model'
-if xm or xe:
+if not x_read_failed and (xm or xe):
     emit('model_codex', xm)
     emit('effort_codex', xe)
     emit('src_codex', x_src or ('config' if xe else ''))
@@ -1360,6 +1666,8 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 		}
 		topEff := sanitizeLaunchEffort(kv["top_effort_claude"])
 		projEff := sanitizeLaunchEffort(kv["proj_effort_claude"])
+		maxEff := sanitizeLaunchEffort(kv["max_effort_claude"])
+		effUnset := strings.TrimSpace(kv["effort_unset_claude"]) == "1"
 		var aliasModels map[string]string
 		for _, ak := range launchClaudeAliases {
 			if av := sanitizeLaunchModel("claude", kv["alias_claude_"+ak]); av != "" {
@@ -1387,7 +1695,7 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 				modelEfforts[strings.ToLower(mk)] = me
 			}
 		}
-		if m == "" && e == "" && topEff == "" && projEff == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
+		if m == "" && e == "" && !effUnset && maxEff == "" && topEff == "" && projEff == "" && len(aliasModels) == 0 && len(modelEfforts) == 0 {
 			continue
 		}
 		src := ""
@@ -1421,6 +1729,8 @@ func parseAgentLaunchInfoOutput(out, nonce, backend string, cachedAgents map[str
 			EffortEnv:     effEnv,
 			TopEffort:     topEff,
 			ProjectEffort: projEff,
+			MaxEffort:     maxEff,
+			EffortUnset:   effUnset,
 			AliasModels:   aliasModels,
 			ModelEfforts:  modelEfforts,
 		}

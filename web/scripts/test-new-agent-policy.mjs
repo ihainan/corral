@@ -311,7 +311,7 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     .replace(/^import \{ WorktreePickerDialog \} from '\.\/WorktreePickerDialog'\r?\n/m, 'const WorktreePickerDialog = () => null;\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeCache'\r?\n/m, 'const fetchHostWorktrees = async () => null, recordCreatedWorktree = () => {};\n')
     .replace(/^import \{[^}]+\} from '\.\/worktreeLogic'\r?\n/m, 'const computeScopeDirs = (d) => [d];\n')
-    .replace(/^import \{[^}]*\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatClaudeModelDisplay, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isInteractiveEnterTarget, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveClaudeAliasModel, resolveEffortState, resolveHistorySearchRow, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
+    .replace(/^import \{[^}]*\} from '\.\/newAgentPolicy'\r?\n/m, 'const { AGENT_INSTALL_GUIDES, agentModelFlightKey, AgentModelFlightTracker, agentSupportsStartupModel, canForkHistoryKind, classifyNewAgentSessions, collectRunningAgentSessions, collectRunningOpenCodeDirs, computeHostDefaultDir, computeHostDirs, computeHistoryTimeBounds, decideHistoryEnterAction, dedupeHostDirs, formatClaudeModelDisplay, formatDisplayDir, formatHistoryProjectParts, formatShortDir, historyRowKey, isAgentModelCacheStale, isBadFolderFormatError, isInteractiveEnterTarget, isReadyHerdrMeta, isUncertainNewAgentError, isValidAgentDir, isValidStartupEffort, isValidStartupModel, localDayKey, matchRunningAgentSession, mergePreflightAgents, modelRefreshErrorKey, normalizeLaunchDir, normalizeLaunchInfoResponse, openCodeDisplayModelName, openCodeGroupInfo, pickDefaultAgentKind, readLastKindForHost, reconcileUncertainNewAgent, resolveClaudeAliasModel, resolveEffortState, resolveHistorySearchRow, resolveHistorySelection, resolveHostAgentKinds, resolveNewAgentDraft, resolveNewAgentLaunchParams, shouldAutoFetchAgentModels, shouldPreserveNewAgentKey, splitHighlightSegments, STARTABLE_AGENT_KINDS, writeLastKindForHost, writeRecentDirForHost } = globalThis.__naPolicy;\n')
     .replace(/^import \{ pickInstallHerdrTarget \} from '\.\/accessHint'\r?\n/m, 'const pickInstallHerdrTarget = (list) => list.find((h) => h.capabilities?.herdr !== "installed") ?? null;\n')
     .replace(/^import \{ normalizeSendText \} from '\.\/sendText'\r?\n/m, 'const normalizeSendText = (s) => s;\n')
     .replace(/^import \{ resolveInitialAgentSession \} from '\.\.\/paletteLogic'\r?\n/m, 'const resolveInitialAgentSession = (opts) => { const { herdrs = [], initialHostId } = opts ?? {}; if (initialHostId !== undefined) { const m = herdrs.find((s) => s.host_id === initialHostId); return { sid: m ? m.id : "" }; } return { sid: herdrs[0]?.id || "" }; };\n')
@@ -448,7 +448,7 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
   const claudeChoices = [
     { value: 'opus', label: 'Opus 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }, { level: 'max', value: 'max' }] },
     { value: 'sonnet', label: 'Sonnet 5.5', efforts: [{ level: 'low', value: 'low' }, { level: 'high', value: 'high' }] },
-    { value: 'haiku', label: 'Haiku 5.5' },
+    { value: 'haiku', label: 'Haiku 4.5', efforts: [] },
   ]
   assert.equal(p.matchHostConfigModel(claudeChoices, 'sonnet')?.choice.label, 'Sonnet 5.5')
   assert.equal(p.matchHostConfigModel(claudeChoices, 'claude-sonnet-5-5')?.choice.label, 'Sonnet 5.5')
@@ -668,6 +668,106 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     'opencode',
     'agy',
   ])
+}
+
+// 11. Round 2 findings 7, 8, 9, 3 (unit level):
+//     - Finding 7: best alias -> claude-opus-5-5 (medium) and honors ANTHROPIC_DEFAULT_OPUS_MODEL
+//     - Finding 8: CLAUDE_CODE_EFFORT_LEVEL=auto|unset, max_effort cap, Opus/Sonnet 4.6 xhigh downgrade
+//     - Finding 9: exact claude-haiku-5-5 never inherits "no levels" from fallback haiku without efforts;
+//       missing efforts means unknown (enabled), only explicit efforts: [] means unsupported
+//     - Finding 3: normalizeLaunchInfoResponse turns null/empty/malformed into preflight_failed
+{
+  const p = globalThis.__naPolicy
+
+  // Finding 7: best alias
+  const bestRes = p.resolveClaudeAliasModel('best', {})
+  assert.equal(bestRes.actualModel, 'claude-opus-5-5')
+  const bestEff = p.resolveClaudeEffortForModel('best', {})
+  assert.equal(bestEff.effort, 'medium')
+  const bestMapped = p.resolveClaudeAliasModel('best', { opus: 'claude-opus-4-7' })
+  assert.equal(bestMapped.actualModel, 'claude-opus-4-7')
+  assert.equal(bestMapped.mappedByEnv, true)
+  assert.equal(bestMapped.envVar, 'ANTHROPIC_DEFAULT_OPUS_MODEL')
+  assert.equal(p.resolveClaudeEffortForModel('best', { alias_models: { opus: 'claude-opus-4-7' } }).effort, 'xhigh')
+
+  // Finding 8: auto/unset, max_effort, Opus 4.6 xhigh downgrade
+  const autoEff = p.resolveClaudeEffortForModel('claude-opus-5-5', {
+    effort_env: 'CLAUDE_CODE_EFFORT_LEVEL',
+    effort_unset: true,
+    model_efforts: { 'claude-opus-5-5': 'high' },
+    project_effort: 'high',
+  })
+  assert.equal(autoEff.effort, undefined)
+  const cappedEff = p.resolveClaudeEffortForModel('claude-opus-5-5', {
+    max_effort: 'low',
+    model_efforts: { 'claude-opus-5-5': 'high' },
+  })
+  assert.equal(cappedEff.effort, 'low')
+  const opus46Eff = p.resolveClaudeEffortForModel('claude-opus-4-6', {
+    effort: 'xhigh',
+    effort_env: 'CLAUDE_CODE_EFFORT_LEVEL',
+    effort_source: 'env',
+  })
+  assert.equal(opus46Eff.effort, 'high')
+
+  // Finding 9: claude-haiku-5-5 with fallback haiku entry missing efforts MUST be enabled with 5 levels, medium default
+  const fallbackClaude = [
+    { value: 'opus', label: 'Opus', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'xhigh', value: 'xhigh' }, { level: 'max', value: 'max' }] },
+    { value: 'sonnet', label: 'Sonnet', efforts: [{ level: 'low', value: 'low' }, { level: 'medium', value: 'medium' }, { level: 'high', value: 'high' }, { level: 'xhigh', value: 'xhigh' }, { level: 'max', value: 'max' }] },
+    { value: 'haiku', label: 'Haiku' },
+  ]
+  const haiku55Host = p.resolveEffortState({
+    kind: 'claude',
+    modelChoice: '',
+    isCustom: false,
+    cachedModels: fallbackClaude,
+    hostModelRaw: 'claude-haiku-5-5',
+    hostLaunchInfo: { model: 'claude-haiku-5-5', effort: 'medium', source: 'env', effort_source: 'model' },
+  })
+  assert.equal(haiku55Host.disabled, false, 'claude-haiku-5-5 must NOT be disabled by fallback haiku without efforts')
+  assert.equal(haiku55Host.efforts.length, 5)
+  assert.equal(haiku55Host.defaultEffort, 'medium')
+
+  // Missing efforts on bare haiku alias = unknown (enabled), explicit efforts: [] = unsupported (disabled)
+  const bareHaikuUnknown = p.resolveEffortState({
+    kind: 'claude',
+    modelChoice: 'haiku',
+    isCustom: false,
+    cachedModels: fallbackClaude,
+  })
+  assert.equal(bareHaikuUnknown.disabled, false, 'missing efforts means unknown, not unsupported')
+  const explicitNone = p.resolveEffortState({
+    kind: 'claude',
+    modelChoice: 'claude-haiku-4-5',
+    isCustom: false,
+    cachedModels: [{ value: 'claude-haiku-4-5', label: 'Haiku 4.5', efforts: [] }],
+  })
+  assert.equal(explicitNone.disabled, true)
+  assert.equal(explicitNone.disabledReason, 'unsupported')
+
+  // Codex: missing efforts = unknown (generic levels), explicit efforts: [] = unsupported
+  const codexUnknown = p.resolveEffortState({
+    kind: 'codex',
+    modelChoice: 'gpt-6',
+    isCustom: false,
+    cachedModels: [{ value: 'gpt-6', label: 'GPT-6' }],
+  })
+  assert.equal(codexUnknown.disabled, false)
+  assert.ok(codexUnknown.efforts.length > 0)
+  const codexNone = p.resolveEffortState({
+    kind: 'codex',
+    modelChoice: 'gpt-no-effort',
+    isCustom: false,
+    cachedModels: [{ value: 'gpt-no-effort', label: 'GPT No Effort', efforts: [] }],
+  })
+  assert.equal(codexNone.disabled, true)
+  assert.equal(codexNone.disabledReason, 'unsupported')
+
+  // Finding 3: normalizeLaunchInfoResponse
+  for (const bad of [null, undefined, '', {}, [], { preflight: null }, { preflight: {} }]) {
+    const norm = p.normalizeLaunchInfoResponse(bad)
+    assert.equal(norm.preflight?.preflight_failed, true, `expected preflight_failed for ${JSON.stringify(bad)}`)
+  }
 }
 
 console.log('new agent policy tests: ok')

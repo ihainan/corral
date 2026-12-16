@@ -681,7 +681,7 @@ function createMockServerState() {
               { value: 'opus', label: 'Opus 5.5', desc: 'Deep reasoning', efforts: claudeEffs },
               { value: 'sonnet', label: 'Sonnet 5.5', desc: 'Balanced', efforts: claudeEffs },
               { value: 'fable', label: 'Fable 5.2', desc: 'Creative', efforts: claudeEffs },
-              { value: 'haiku', label: 'Haiku 5.5', desc: 'Fast' },
+              { value: 'haiku', label: 'Haiku 4.5', desc: 'Fast', efforts: [] },
               { value: 'opus[1m]', label: 'Opus 5.5 (1M)', desc: 'Long context', efforts: claudeEffs },
             ],
             codex: [
@@ -2961,8 +2961,8 @@ try {
     await openModelMenu()
     const claudeRows = await auditModelIcons('claude')
     assert.ok(claudeRows.some((r) => r.text.includes('Opus 5.5') && r.family === 'claude'), 'Claude Opus must use Claude icon')
-    // Select Haiku -> effort disabled
-    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Haiku 5.5')).click()`)
+    // Select Haiku 4.5 (explicitly empty efforts: []) -> effort disabled
+    await evalJson(`[...document.querySelectorAll('.listbox-select-pop [role="option"]')].find((el) => el.textContent.includes('Haiku 4.5')).click()`)
     await waitFor(`document.getElementById('new-agent-effort-select').disabled === true`, 'Haiku disables effort')
     // Select Opus 5.5 + Max -> submit
     await openModelMenu()
