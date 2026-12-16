@@ -86,6 +86,7 @@ export const AGENTS_VISIBLE_DEFAULT = 15000
 export const AGENTS_HIDDEN_DEFAULT = 30000
 export const AGENTS_COVERED_POLL = 60000
 export const AGENTS_COALESCE_MS = 300
+export const AGENTS_COVER_GAIN_THROTTLE_MS = 2500
 
 export const PUSH_PING_EVERY = 30000
 export const PUSH_PONG_TIMEOUT = 10000
@@ -239,33 +240,95 @@ export function convoNextPollDelay(opts: {
   return opts.active ? CONVO_POLL_ACTIVE : CONVO_POLL_DEFAULT
 }
 
+// Single explicit rule for slowing /api/sessions polling to 60s:
+// The 60s delay may be used ONLY while the list is known to be current — i.e.,
+// the last SUCCESSFUL list request STARTED strictly after the latest moment at
+// which something could have been missed (push first/re-connect, host gaining
+// push cover, any agents/session_state hint, page visible/online) and did not
+// fail. Otherwise a catch-up read is due at once (coalesced), and until it
+// succeeds the normal fast interval applies.
+export interface SessionsFreshnessState {
+  seq: number
+  dirtySeq: number
+  lastSuccessStartSeq: number
+  lastFailed: boolean
+}
+
+export function createSessionsFreshness(): SessionsFreshnessState {
+  return { seq: 0, dirtySeq: 0, lastSuccessStartSeq: 0, lastFailed: false }
+}
+
+export function markSessionsDirty(state: SessionsFreshnessState): SessionsFreshnessState {
+  const seq = state.seq + 1
+  return { ...state, seq, dirtySeq: seq }
+}
+
+export function beginSessionsRead(state: SessionsFreshnessState): {
+  state: SessionsFreshnessState
+  startSeq: number
+} {
+  const seq = state.seq + 1
+  return { state: { ...state, seq }, startSeq: seq }
+}
+
+export function succeedSessionsRead(
+  state: SessionsFreshnessState,
+  startSeq: number,
+): SessionsFreshnessState {
+  return {
+    ...state,
+    lastSuccessStartSeq: Math.max(state.lastSuccessStartSeq, startSeq),
+    lastFailed: false,
+  }
+}
+
+export function failSessionsRead(state: SessionsFreshnessState): SessionsFreshnessState {
+  return { ...state, lastFailed: true }
+}
+
+export function isSessionsListCurrent(state: SessionsFreshnessState): boolean {
+  return state.lastSuccessStartSeq > 0 && state.lastSuccessStartSeq > state.dirtySeq && !state.lastFailed
+}
+
+export function needsSessionsCatchUp(state: SessionsFreshnessState): boolean {
+  return state.dirtySeq > 0 && state.lastSuccessStartSeq <= state.dirtySeq
+}
+
 export function agentsNextPollDelay(opts: {
   defaultEvery: number
   hidden: boolean
   allCovered: boolean
+  current?: boolean
 }): number {
   if (opts.hidden) return AGENTS_HIDDEN_DEFAULT
-  if (opts.allCovered) return AGENTS_COVERED_POLL
+  if (opts.allCovered && opts.current !== false) return AGENTS_COVERED_POLL
   return opts.defaultEvery
 }
 
 // List polling slows to 60s when the push channel is connected, the session
-// list has been loaded, and EVERY host with at least one active session is
-// covered by corrald push. Idle hosts (no active sessions) do not block
-// slowing down because session open/close/share changes are pushed directly
-// by the gateway over /api/events/ws regardless of corrald.
+// list has been loaded, and EVERY host with at least one active session (plus
+// any host with exited-agent records when exited agents are enabled) is
+// covered by corrald push. Idle hosts (no active sessions and no exited-agent
+// records) do not block slowing down because session open/close/share changes
+// are pushed directly by the gateway over /api/events/ws regardless of corrald.
 export function allVisibleHostsCovered(opts: {
   connected: boolean
   sessionsLoaded?: boolean
   visibleHostsLoaded?: boolean
   visibleHosts?: number[]
   sessionHosts: number[]
+  exitedHosts?: number[]
   isHostCovered: (hostId: number) => boolean
 }): boolean {
   if (!opts.connected) return false
   if (opts.sessionsLoaded === false) return false
   for (const id of opts.sessionHosts) {
     if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return false
+  }
+  if (opts.exitedHosts) {
+    for (const id of opts.exitedHosts) {
+      if (Number.isFinite(id) && id > 0 && !opts.isHostCovered(id)) return false
+    }
   }
   return true
 }

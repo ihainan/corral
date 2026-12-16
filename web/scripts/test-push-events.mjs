@@ -25,13 +25,20 @@ const {
   SOCKET_OPEN,
   agentsNextPollDelay,
   allVisibleHostsCovered,
+  beginSessionsRead,
   convoNextPollDelay,
   createAgentsHintCoalescer,
   createConvoScheduler,
   createSerializedRefresher,
+  createSessionsFreshness,
+  failSessionsRead,
+  isSessionsListCurrent,
+  markSessionsDirty,
   matchesConvoHint,
+  needsSessionsCatchUp,
   nextReconnectDelay,
   parsePushMessage,
+  succeedSessionsRead,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 // Deterministic fake timer clock.
@@ -644,6 +651,84 @@ function makeFakeSocket() {
   assert.deepEqual(dismissed, [{ tag: 'agent-tag-1', seq: 98765 }])
 
   client.setActive(false)
+}
+
+// 9. SessionsFreshness single-rule slow-poll state machine & exitedHosts cover rule.
+{
+  let f = createSessionsFreshness()
+  assert.equal(isSessionsListCurrent(f), false, 'initial state is not current')
+  assert.equal(needsSessionsCatchUp(f), false, 'no dirty mark yet')
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    3000,
+    'must not slow down before first successful read',
+  )
+
+  // Read #1 starts and succeeds with no dirty marks -> current -> 60s.
+  let b1 = beginSessionsRead(f)
+  f = succeedSessionsRead(b1.state, b1.startSeq)
+  assert.equal(isSessionsListCurrent(f), true)
+  assert.equal(needsSessionsCatchUp(f), false)
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    AGENTS_COVERED_POLL,
+  )
+
+  // Read #2 starts; WHILE in flight, a dirty mark arrives -> Read #2 succeeding does NOT make list current!
+  const b2 = beginSessionsRead(f)
+  f = markSessionsDirty(b2.state)
+  f = succeedSessionsRead(f, b2.startSeq)
+  assert.equal(isSessionsListCurrent(f), false, 'read started before dirty mark cannot make list current')
+  assert.equal(needsSessionsCatchUp(f), true, 'catch-up read is still due')
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    3000,
+  )
+
+  // Catch-up Read #3 starts AFTER dirty mark, but fails -> still not current (fast interval, NOT 60s).
+  const b3 = beginSessionsRead(f)
+  f = failSessionsRead(b3.state)
+  assert.equal(isSessionsListCurrent(f), false)
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    3000,
+  )
+
+  // Catch-up Read #4 starts AFTER dirty mark and succeeds -> current again -> 60s!
+  const b4 = beginSessionsRead(f)
+  f = succeedSessionsRead(b4.state, b4.startSeq)
+  assert.equal(isSessionsListCurrent(f), true)
+  assert.equal(needsSessionsCatchUp(f), false)
+  assert.equal(
+    agentsNextPollDelay({ defaultEvery: 3000, hidden: false, allCovered: true, current: isSessionsListCurrent(f) }),
+    AGENTS_COVERED_POLL,
+  )
+
+  // Failure on a clean list also exits slow poll until a read succeeds.
+  f = failSessionsRead(f)
+  assert.equal(isSessionsListCurrent(f), false)
+
+  // exitedHosts: uncovered host with exited records blocks slowing down.
+  assert.equal(
+    allVisibleHostsCovered({
+      connected: true,
+      sessionsLoaded: true,
+      sessionHosts: [1],
+      exitedHosts: [2],
+      isHostCovered: (id) => id === 1,
+    }),
+    false,
+  )
+  assert.equal(
+    allVisibleHostsCovered({
+      connected: true,
+      sessionsLoaded: true,
+      sessionHosts: [1],
+      exitedHosts: [1],
+      isHostCovered: (id) => id === 1,
+    }),
+    true,
+  )
 }
 
 console.log('test-push-events.mjs: all assertions passed')

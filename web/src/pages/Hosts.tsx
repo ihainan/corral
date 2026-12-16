@@ -165,16 +165,25 @@ export function HostsPage() {
       },
     })
     let sessAt = 0
+    let sessFetchedAt = 0
+    let sessInst: string | null = null
+    let sessAuthGen = 0
     let sessReqSeq = 0
     const sessionsCtl = createLoadRetryController<SessionInfo[]>({
       load: (signal) => {
         sessAt = 0
+        sessFetchedAt = Date.now()
+        sessInst = null
+        sessAuthGen = authGen()
         sessReqSeq = sessionsUpdateSeq()
         return api<SessionInfo[]>('GET', '/api/sessions', undefined, {
           timeoutMs: 15000,
           signal,
           noEarlyRetry: true,
-          onResponse: (r) => (sessAt = readAt(r)),
+          onResponse: (r) => {
+            sessAt = readAt(r)
+            sessInst = r.headers.get('X-Corral-Instance')
+          },
         })
       },
       hasData: () => sessLoadedRef.current,
@@ -183,7 +192,7 @@ export function HostsPage() {
       getAuthGen: authGen,
       onSuccess: (x) => {
         if (!Array.isArray(x)) throw new Error('invalid sessions payload')
-        if (noteSessions(x, sessAt) || !sessLoadedRef.current) {
+        if (noteSessions(x, sessAt, { fetchedAt: sessFetchedAt, instance: sessInst, signedIn: sessAuthGen }) || !sessLoadedRef.current) {
           sessLoadedRef.current = true
           setSessions(x)
           setSessLoaded(true)

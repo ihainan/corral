@@ -166,8 +166,8 @@ async function main() {
     )
     assert.match(
       tabsSrc,
-      /if \(feed\.raw === null\)[\s\S]*?if \(feed\.seq === lastFeedSeqRef\.current && sessionsLoadedRef\.current\) return/,
-      '#4: TerminalTabs must ignore null/stale feed updates instead of blindly marking loaded',
+      /if \(feed\.raw === null\)[\s\S]*?if \(feed\.seq !== lastFeedSeqRef\.current \|\| !sessionsLoadedRef\.current\)[\s\S]*?if \(feed\.rawSeq !== lastRawSeqRef\.current\)/,
+      '#4: TerminalTabs must ignore null/stale feed updates and follow rawSeq push updates without running keepTabs',
     )
   }
 

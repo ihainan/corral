@@ -1509,7 +1509,7 @@ for (const err of [{ status: 500, code: 'internal' }]) {
   assert.ok(hostsSrc.includes('readAt(') && hostsSrc.includes('noteSessions(x,'), 'Hosts.tsx must pass X-Corral-Now at to noteSessions')
   assert.ok(agentsSrc.includes('noteSessions(l, readAtGw') && agentsSrc.includes('noteSessions(null, 0, reqSeq'), 'agents.ts shared poller must pass at and reqSeq to noteSessions')
   assert.ok(tabsSrc.includes('useSessionsFeed(') && tabsSrc.includes('markRead(next, snap.readAtGw)'), 'TerminalTabs.tsx must consume shared useSessionsFeed and propagate readAtGw')
-  assert.ok((termSrc.match(/noteSessions\([^,]+,\s*[a-zA-Z_$][\w$]*\)/g) ?? []).length >= 2, 'Terminal.tsx loadInfo & loadSessions must pass X-Corral-Now at to noteSessions')
+  assert.ok((termSrc.match(/noteSessions\([^,]+,\s*[a-zA-Z_$][\w$]*,\s*\{\s*fetchedAt,\s*instance/g) ?? []).length >= 2, 'Terminal.tsx loadInfo & loadSessions must pass X-Corral-Now at, fetchedAt, and instance to noteSessions')
 
   // Item 5: Terminal.tsx mobile session switcher guards against stale responses and unmount (static + behavioral on real source)
   const loadSessStart = termSrc.indexOf('const sessionsMenuSeq = useRef(0)')

@@ -329,6 +329,7 @@ export function TerminalTabs({ current }: { current: string }) {
   const applyFeedRef = useRef(applyFeed)
   applyFeedRef.current = applyFeed
   const lastFeedSeqRef = useRef(-1)
+  const lastRawSeqRef = useRef(-1)
   useEffect(() => {
     if (feed.raw === null) {
       if (feed.failed && !sessionsLoadedRef.current && feed.error) {
@@ -336,9 +337,19 @@ export function TerminalTabs({ current }: { current: string }) {
       }
       return
     }
-    if (feed.seq === lastFeedSeqRef.current && sessionsLoadedRef.current) return
-    lastFeedSeqRef.current = feed.seq
-    applyFeedRef.current(feed)
+    if (feed.seq !== lastFeedSeqRef.current || !sessionsLoadedRef.current) {
+      lastFeedSeqRef.current = feed.seq
+      lastRawSeqRef.current = feed.rawSeq
+      applyFeedRef.current(feed)
+      return
+    }
+    if (feed.rawSeq !== lastRawSeqRef.current) {
+      lastRawSeqRef.current = feed.rawSeq
+      if (authGen() !== feed.signedIn) return
+      const at = feed.fetchedAt || Date.now()
+      const running = feed.raw.filter((x) => isActiveSessionState(x.state) && !((endedAt.current.get(x.id) ?? -1) >= at))
+      setSessions(inPlace(running))
+    }
   }, [feed])
   // (Page title and app icon badge are owned globally by App's WaitingTitleSync.)
   // A session just opened shows its tab with its name. (Not when mounted:

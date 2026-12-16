@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,6 +230,7 @@ func TestPairedAgentsPushSuppression(t *testing.T) {
 		return strings.Join(parts, "\x00")
 	}
 	currentScan := makeScan("◐ Working", false)
+	h.srv.tmuxWatch.pidNudgeThrottle = 500 * time.Millisecond
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
 		scanMu.Lock()
 		s := currentScan
@@ -282,5 +284,115 @@ func TestPairedAgentsPushSuppression(t *testing.T) {
 	// Verify cover is still intact.
 	if !slices.Equal(h.srv.events.computeCover(&eventSub{userID: uid, watchedHosts: map[int64]struct{}{hostID: {}}}), []int64{hostID}) {
 		t.Fatalf("expected host %d to remain covered", hostID)
+	}
+}
+
+// TestTmuxPIDNudgeThrottleAndBackoff verifies that raw PID events per tmux host
+// watcher fire the first scan immediately, then throttle subsequent PID events
+// with a single trailing scan so the final change is never lost, never fire
+// earlier than failure back-off allows, and shut down cleanly with no stray timers.
+func TestTmuxPIDNudgeThrottleAndBackoff(t *testing.T) {
+	var scans atomic.Int32
+	var failMode atomic.Bool
+	scanHit := make(chan int32, 32)
+	nowSec := time.Now().Unix()
+	scanOut := strings.Join([]string{
+		"tmuxpanes=" + tmuxPaneLine("/tmp/tmux/default", "900", "$0", "alpha", 1, "@0", 0, "main", 1, "%0", 0, 100, "/dev/pts/1", "bash", "/home/alice/a", 1, 0, 0, "a"),
+		fmt.Sprintf("hostnow=%d", nowSec),
+	}, "\x00")
+
+	var m tmuxWatchManager
+	m.pidNudgeThrottle = 180 * time.Millisecond
+	m.nudgeDebounce = 10 * time.Millisecond
+	m.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {
+		n := scans.Add(1)
+		select {
+		case scanHit <- n:
+		default:
+		}
+		if failMode.Load() {
+			return nil, fmt.Errorf("simulated ssh failure")
+		}
+		return []byte(scanOut), nil
+	}
+	t.Cleanup(m.shutdown)
+
+	host := &store.Host{ID: 1, Name: "box"}
+	s1 := &term.Session{ID: "tmux-pid-throttle-1", OwnerID: 1, HostID: 1, HostName: "box", HostConfig: "cfg1", Persistence: store.PersistTmux, TmuxSession: "alpha"}
+	m.add(s1, host)
+
+	// 1. Send 6 PID nudges spaced 20ms apart (120ms total, well above 10ms debounce
+	//    and below 180ms pidNudgeThrottle): leading scan fires immediately, and
+	//    the remaining 5 coalesce into exactly 1 trailing scan after 180ms (total=2).
+	for i := 0; i < 6; i++ {
+		m.nudgeHost(1, 1)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := scans.Load(); got != 1 {
+		t.Fatalf("expected 1 leading scan during PID burst (throttled), got %d", got)
+	}
+	// Wait for the single trailing scan.
+	select {
+	case <-scanHit: // leading scan #1
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for leading PID scan")
+	}
+	select {
+	case <-scanHit: // trailing scan #2
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for trailing PID scan")
+	}
+	select {
+	case n := <-scanHit:
+		t.Fatalf("unexpected extra scan #%d after throttled PID burst (total=%d)", n, scans.Load())
+	case <-time.After(120 * time.Millisecond):
+	}
+	if got := scans.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 scans (1 leading + 1 trailing) for 6 PID nudges, got %d", got)
+	}
+
+	// 2. Direct session nudge and user input nudge are NOT throttled by PID cooldown.
+	m.nudgeHost(1, 1) // starts a fresh 180ms PID throttle window (leading scan #3)
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for fresh leading PID scan")
+	}
+	s1.NoteForegroundInput()
+	m.nudgeForInput(s1.ID) // must fire promptly even during PID throttle window
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for input nudge during PID throttle window")
+	}
+
+	// 3. Failure back-off: force a scan failure, then verify PID nudges do NOT bypass back-off.
+	failMode.Store(true)
+	m.nudge(s1.ID) // direct session nudge triggers failing scan
+	select {
+	case <-scanHit:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for failing scan")
+	}
+	// Drain any earlier notifications.
+	for len(scanHit) > 0 {
+		<-scanHit
+	}
+	beforeBackoff := scans.Load()
+	m.nudgeHost(1, 1)
+	m.nudgeHost(1, 1)
+	time.Sleep(240 * time.Millisecond) // longer than 180ms pidNudgeThrottle, still inside failure back-off
+	if got := scans.Load(); got != beforeBackoff {
+		t.Fatalf("PID nudge bypassed failure back-off: scans=%d, want %d", got, beforeBackoff)
+	}
+
+	// 4. Clean shutdown: pending trailing PID timer is stopped and never fires after shutdown.
+	failMode.Store(false)
+	m.shutdown()
+	afterShutdown := scans.Load()
+	m.nudgeHost(1, 1)
+	time.Sleep(240 * time.Millisecond)
+	if got := scans.Load(); got != afterShutdown {
+		t.Fatalf("expected 0 scans after shutdown, got %d extra", got-afterShutdown)
 	}
 }
