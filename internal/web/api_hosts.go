@@ -904,6 +904,17 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Deleted first, then closed: a connect finishing now fails its host re-check.
+	if s.corrald != nil {
+		detachFP := acct.fingerprint
+		if detachFP == "" {
+			detachFP = fp
+		}
+		detachUser := acct.username
+		if detachUser == "" {
+			detachUser = h.Username
+		}
+		s.corrald.DetachHostAccount(h.ID, detachFP, detachUser)
+	}
 	s.exitedAgents.forgetHost(u.ID, h.ID)
 	s.onCorraldHostRemoved(r.Context(), u.ID, acct)
 	s.cancelPendingForHost(u.ID, h.ID)

@@ -444,7 +444,7 @@ func TestWatchResubscribesOnHandoffReconnectAndUnexpectedDrop(t *testing.T) {
 	// still reporting covered before the swap finishes).
 	waitCond(t, 5*time.Second, "handoff switched to ep-2 client and covered", func() bool {
 		sc.mu.Lock()
-		switched := sc.client != nil && sc.client != firstClient && !sc.reconnecting && sc.epoch == "ep-2"
+		switched := sc.client != nil && sc.client != firstClient && !sc.client.Closed() && sc.epoch == "ep-2"
 		sc.mu.Unlock()
 		return switched && mgr.IsWatchCovered(uid, hid)
 	})
@@ -477,7 +477,7 @@ func TestWatchResubscribesOnHandoffReconnectAndUnexpectedDrop(t *testing.T) {
 	}
 	waitCond(t, 5*time.Second, "reconnected to new client and covered", func() bool {
 		sc.mu.Lock()
-		reconnected := sc.client != nil && sc.client != secondClient && !sc.reconnecting
+		reconnected := sc.client != nil && sc.client != secondClient && !sc.client.Closed()
 		sc.mu.Unlock()
 		return reconnected && mgr.IsWatchCovered(uid, hid)
 	})
@@ -753,17 +753,13 @@ func TestWatchMutateAfterClientAlreadyClosedNotifiesCoverage(t *testing.T) {
 	if sc == nil {
 		t.Fatal("expected sharedConn")
 	}
-	// Mark an in-progress update so monitorConn treats the disconnect as
-	// intentional and returns right after mutateWatchState without triggering
-	// handleUnexpectedDisconnect.
+	// Mark the client handed over so monitorConn returns right after
+	// mutateWatchState without triggering disconnect recovery.
 	sc.mu.Lock()
-	sc.updating = true
+	if sc.client != nil {
+		sc.client.markHandedOver()
+	}
 	sc.mu.Unlock()
-	t.Cleanup(func() {
-		sc.mu.Lock()
-		sc.updating = false
-		sc.mu.Unlock()
-	})
 
 	// Close the client so client.Closed() is already true when monitorConn
 	// enters mutateWatchState.
