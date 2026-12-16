@@ -67,8 +67,7 @@ func TestConnLane_R4_N2_UninstallSiblingIsolatedHostDoesNotCancelDisconnect(t *t
 	disconnGate := newTestGate()
 	t.Cleanup(disconnGate.Release)
 
-	var h *connLaneHarness
-	h = newConnLaneHarness(t, "r4-n2", true, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
+	h := newConnLaneHarness(t, "r4-n2", true, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
 		cfg.RestartBackoffs = []time.Duration{20 * time.Millisecond}
 		cfg.AfterDisconnectCrashCount = func(_, _ string) {
 			disconnGate.EnterOnceAndWait()
@@ -186,8 +185,7 @@ func TestConnLane_R4_N4_DeferredOldClientDisconnectDoesNotCountAgainstNewVersion
 	sum := sha256.Sum256(binData)
 
 	var installedV2 atomic.Bool
-	var h *connLaneHarness
-	h = newConnLaneHarness(t, "r4-n4", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+	h := newConnLaneHarness(t, "r4-n4", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 		cfg.Dist = round3Dist("0.3.1", 1000, proto.DefaultManifest())
 		cfg.RestartBackoffs = []time.Duration{20 * time.Millisecond}
 		cfg.ProbeOverride = func(context.Context, *ssh.Client) (*HostProbe, error) {
@@ -310,8 +308,7 @@ func TestConnLane_R4_N5_OpCompletedHandoverMarksOldClientHandedOver(t *testing.T
 	}
 	sum := sha256.Sum256(binData)
 
-	var h *connLaneHarness
-	h = newConnLaneHarness(t, "r4-n5", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+	h := newConnLaneHarness(t, "r4-n5", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 		cfg.Dist = round3Dist("0.3.1", 1000, proto.DefaultManifest())
 		cfg.RestartBackoffs = []time.Duration{200 * time.Millisecond}
 		cfg.BeforeClearRunningOp = func(hostID int64, _ string) {
@@ -409,8 +406,7 @@ func TestConnLane_R4_N6_2_ZeroRowCommitForgetsRemoteAndNeverServesOrRollsBack(t 
 
 		var deleted atomic.Bool
 		var forgetCount atomic.Int32
-		var h *connLaneHarness
-		h = newConnLaneHarness(t, "r4-n6-inst", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+		h := newConnLaneHarness(t, "r4-n6-inst", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 			dist := round3Dist("0.3.2", 2000, proto.DefaultManifest())
 			dist.Binaries["amd64"] = &ArchBinary{Arch: "amd64", Path: binFile, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(binData))}
 			cfg.Dist = dist
@@ -483,8 +479,7 @@ func TestConnLane_R4_N6_2_ZeroRowCommitForgetsRemoteAndNeverServesOrRollsBack(t 
 		var deletedOnce sync.Once
 		var forgetCount atomic.Int32
 		var installedV2 atomic.Bool
-		var h *connLaneHarness
-		h = newConnLaneHarness(t, "r4-n6-cold", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+		h := newConnLaneHarness(t, "r4-n6-cold", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 			cfg.Dist = round3Dist("0.3.1", 1000, proto.DefaultManifest())
 			cfg.AfterAttachHello = func(hostID int64) {
 				if hostID == ch.hostA {
@@ -653,8 +648,7 @@ func TestConnLane_R4_03_RetryFailAndFullInstallPreservePause(t *testing.T) {
 		sum := sha256.Sum256(binData)
 
 		var installed atomic.Bool
-		var h *connLaneHarness
-		h = newConnLaneHarness(t, "r4-03-inst", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+		h := newConnLaneHarness(t, "r4-03-inst", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 			dist := round3Dist("0.3.2", 2000, proto.DefaultManifest())
 			dist.Binaries["amd64"] = &ArchBinary{Arch: "amd64", Path: binFile, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(binData))}
 			cfg.Dist = dist
@@ -728,8 +722,7 @@ func TestConnLane_R4_06_CancelledRecoveryAttemptDoesNotConsumeQuota(t *testing.T
 
 	var probeShouldFail atomic.Bool
 	var acquireCalls atomic.Int32
-	var h *connLaneHarness
-	h = newConnLaneHarness(t, "r4-06", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+	h := newConnLaneHarness(t, "r4-06", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 		cfg.RestartBackoffs = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
 		baseProbe := cfg.ProbeOverride
 		cfg.ProbeOverride = func(ctx context.Context, c *ssh.Client) (*HostProbe, error) {

@@ -157,8 +157,7 @@ func TestConnLane_R5_N6_ProtoMismatchAndSharedPeerZeroRow(t *testing.T) {
 		sum := sha256.Sum256(binData)
 
 		var installedV2 atomic.Bool
-		var h *connLaneHarness
-		h = newConnLaneHarness(t, "r5-n6-proto", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+		h := newConnLaneHarness(t, "r5-n6-proto", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 			cfg.Dist = round3Dist("0.3.1", 1000, proto.DefaultManifest())
 			cfg.ProbeOverride = func(context.Context, *ssh.Client) (*HostProbe, error) {
 				vers := []string{"corrald-0.3.1-1000"}
@@ -235,8 +234,7 @@ func TestConnLane_R5_N6_ProtoMismatchAndSharedPeerZeroRow(t *testing.T) {
 	t.Run("shared_peer_zero_row_closes_op_client", func(t *testing.T) {
 		var deletedOnce sync.Once
 		var forgetCount atomic.Int32
-		var h *connLaneHarness
-		h = newConnLaneHarness(t, "r5-n6-peer", true, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+		h := newConnLaneHarness(t, "r5-n6-peer", true, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 			baseProbe := cfg.ProbeOverride
 			cfg.ProbeOverride = func(pctx context.Context, c *ssh.Client) (*HostProbe, error) {
 				p, err := baseProbe(pctx, c)

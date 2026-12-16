@@ -43,8 +43,7 @@ func TestConnLane_R3_01_InstallAfterHostDeletedDoesNotServeOrAttach(t *testing.T
 	t.Cleanup(beforeStartGate.Release)
 
 	var installed atomic.Bool
-	var h *connLaneHarness
-	h = newConnLaneHarness(t, "r3-01", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
+	h := newConnLaneHarness(t, "r3-01", false, "0.3.2", 2000, proto.DefaultManifest(), func(cfg *ManagerConfig, ch *connLaneHarness) {
 		binFile := filepath.Join(t.TempDir(), "corrald-bin")
 		binData := []byte("#!/bin/sh\nexit 0\n")
 		if err := os.WriteFile(binFile, binData, 0o755); err != nil {
