@@ -1997,6 +1997,11 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 }
 
 func (r *gatedRun) taken() int {
+	// The Enter is out: from here to a second Enter the box is only read, so a
+	// read that did not come back is simply read again at the next step. Only
+	// when none came back for a second, or the last one is still missing, does
+	// nobody know what became of it.
+	var unreadSince time.Time
 	if r.cc && r.b1 == "" {
 		for n := 0; n < gatedTakenWaitIter; n++ {
 			if !r.sleep(gatedPollStep) {
@@ -2008,10 +2013,16 @@ func (r *gatedRun) taken() int {
 					return exitTmuxPaneMoved
 				}
 				if r.checkFailed {
-					return exitCheckFailedTyped
+					if unreadSince.IsZero() {
+						unreadSince = r.now()
+					} else if r.now().Sub(unreadSince) >= frontRetryMaxElapsed {
+						return exitCheckFailedTyped
+					}
+					continue
 				}
 				return 0
 			}
+			unreadSince = time.Time{}
 			if bx != r.b0 {
 				r.b1 = bx
 				break
@@ -2019,6 +2030,9 @@ func (r *gatedRun) taken() int {
 		}
 	}
 	if r.b1 == "" {
+		if !unreadSince.IsZero() {
+			return exitCheckFailedTyped
+		}
 		return 0
 	}
 	for k := 1; k <= 2; k++ {
@@ -2032,10 +2046,16 @@ func (r *gatedRun) taken() int {
 					return exitTmuxPaneMoved
 				}
 				if r.checkFailed {
-					return exitCheckFailedTyped
+					if unreadSince.IsZero() {
+						unreadSince = r.now()
+					} else if r.now().Sub(unreadSince) >= frontRetryMaxElapsed {
+						return exitCheckFailedTyped
+					}
+					continue
 				}
 				return 0
 			}
+			unreadSince = time.Time{}
 			if bx != r.b1 {
 				if r.ls.haspic && claudeImageTagRe.MatchString(bx) {
 					r.b1 = bx
@@ -2043,6 +2063,9 @@ func (r *gatedRun) taken() int {
 				}
 				return 0
 			}
+		}
+		if !unreadSince.IsZero() {
+			return exitCheckFailedTyped
 		}
 		if k == 2 {
 			return 18

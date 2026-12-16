@@ -655,6 +655,69 @@ func TestRound2Repro_Item4_NoDoubleEnterAfterFrontCheckFailure(t *testing.T) {
 	}
 }
 
+// After the Enter the box is only read: one read that does not come back says
+// nothing about the message, which was taken.
+func TestRound2_MissedReadAfterEnterIsReadAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     string
+		failFrom int32 // reads after the Enter that fail, from this one ...
+		failTo   int32 // ... to this one
+		wantExit int
+	}{
+		{"first capture lost", "capture_pane", 1, 1, 0},
+		{"first ownership query lost", "pane_identity", 1, 1, 0},
+		{"three captures lost", "capture_pane", 1, 3, 0},
+		{"none comes back", "capture_pane", 1, 1 << 20, exitCheckFailedTyped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeTerminalHarness(t, "sid-read")
+			h.reset("sid-read", "idle", "", claudeBoxScreen(""))
+			var clock atomic.Int64
+			base := time.Now()
+			h.ps.nowFn = func() time.Time { return base.Add(time.Duration(clock.Load())) }
+			h.ps.sleepFn = func(ctx context.Context, d time.Duration) error {
+				clock.Add(int64(d))
+				return ctx.Err()
+			}
+			h.setOnAfterPaste(func(txt string) { h.setScreen(claudeBoxScreen(txt)) })
+			var entered atomic.Bool
+			var enteredAt atomic.Int64
+			h.setOnAfterKey(func(k string) {
+				if k == "Enter" {
+					h.setScreen(claudeBoxScreen(""))
+					enteredAt.Store(clock.Load())
+					entered.Store(true)
+				}
+			})
+			var reads atomic.Int32
+			h.setOnQuery(func(_ int, kind string, _ context.Context) *fakeTmuxResp {
+				if !entered.Load() || kind != tc.kind {
+					return nil
+				}
+				if n := reads.Add(1); n >= tc.failFrom && n <= tc.failTo {
+					return &fakeTmuxResp{Exit: 1, Stderr: "transient error"}
+				}
+				return nil
+			})
+			res := h.ps.Send(context.Background(), h.baseTextParams("first message", "free"))
+			pasted, keys := h.writes()
+			if len(pasted) != 1 || len(keys) != 1 || keys[0] != "Enter" {
+				t.Fatalf("want one paste and one Enter, got pasted=%v keys=%v res=%+v", pasted, keys, res)
+			}
+			if res.Exit != tc.wantExit {
+				t.Fatalf("want exit %d, got %+v", tc.wantExit, res)
+			}
+			if tc.wantExit != 0 && res.Stage != "after_enter" {
+				t.Fatalf("want stage after_enter, got %+v", res)
+			}
+			if d := time.Duration(clock.Load() - enteredAt.Load()); d > 1500*time.Millisecond {
+				t.Fatalf("went on reading for %v after the Enter", d)
+			}
+		})
+	}
+}
+
 // Review item 7: slow retry queries (1.25 s and 5 s), cancellation, and persistent unknown.
 func TestRound2Repro_Item7_RetryBudgetSlowQueriesCancelAndPersistent(t *testing.T) {
 	for _, slowDur := range []time.Duration{1250 * time.Millisecond, 5 * time.Second} {
@@ -1116,9 +1179,25 @@ func TestRound2Sweep_EveryQueryAndMutation(t *testing.T) {
 						t.Fatalf("resend post-paste q=%d mut=%s: want 1 paste 0 keys exit 27, got exit=%d pasted=%v keys=%v", qn, m, res.Exit, pasted, keys)
 					}
 				case qn <= preEnter2:
-					// After 1st Enter, before 2nd Enter: NEVER paste twice, NEVER press 2nd Enter!
-					if len(pasted) != 1 || len(keys) != 1 || res.Exit != exitCheckFailedTyped || res.Stage != "after_enter" {
-						t.Fatalf("resend after-enter1 q=%d mut=%s: want 1 paste 1 Enter exit 27 after_enter, got res=%+v pasted=%v keys=%v", qn, m, res, pasted, keys)
+					// After the first Enter a missed read of the box is read again: the second
+					// Enter goes out only where nothing changed meanwhile. A miss in the checks
+					// right before it ends the send there.
+					if len(pasted) != 1 {
+						t.Fatalf("resend after-enter1 q=%d mut=%s: want 1 paste, got res=%+v pasted=%v keys=%v", qn, m, res, pasted, keys)
+					}
+					stopped := len(keys) == 1 && res.Exit == exitCheckFailedTyped && res.Stage == "after_enter"
+					var ok bool
+					switch m {
+					case "same":
+						ok = stopped || (len(keys) == 2 && res.Exit == 0)
+					case "draft_rewritten":
+						// (Another text in the box: the first one was taken.)
+						ok = stopped || (len(keys) == 1 && res.Exit == 0)
+					default:
+						ok = len(keys) == 1 && res.Exit != 0
+					}
+					if !ok {
+						t.Fatalf("resend after-enter1 q=%d mut=%s: got res=%+v pasted=%v keys=%v", qn, m, res, pasted, keys)
 					}
 				default:
 					// After 2nd Enter (final boxRead check): NEVER paste twice, NEVER press a 3rd Enter!
