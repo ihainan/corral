@@ -536,10 +536,11 @@ export interface ClaudeAliasResolution {
 }
 
 export function resolveClaudeAliasModel(
-  raw: string,
+  raw: string | undefined,
   aliasModels?: Readonly<Record<string, string>> | null,
 ): ClaudeAliasResolution {
-  const s = raw.trim()
+  // (One entry without a name must not take the whole window down.)
+  const s = (raw ?? '').trim()
   const parsed = parseClaudeAlias(s)
   if (!parsed) {
     return { actualModel: s, mappedByEnv: false }

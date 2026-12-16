@@ -525,6 +525,8 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
     envVar: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
     alias: 'fable',
   })
+  // A list entry without a name must not take the window down.
+  assert.deepEqual(p.resolveClaudeAliasModel(undefined, { opus: 'minimax-m4' }), { actualModel: '', mappedByEnv: false })
   assert.deepEqual(p.resolveClaudeAliasModel('opus[1m]', { opus: 'minimax-m4' }), {
     actualModel: 'minimax-m4[1m]',
     mappedByEnv: true,
