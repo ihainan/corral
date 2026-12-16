@@ -1620,6 +1620,20 @@ func TestClaudeLaunchModelAndEffortMatrix(t *testing.T) {
 			wantEffSrc:   "config",
 		},
 		{
+			// (Claude Code then picks the model itself, and the newest ones ignore this setting: no level is claimed.)
+			name:   "no model configured leaves the top effortLevel out",
+			global: `{"effortLevel":"high","modelSettings":{"claude-opus-5-5":{"effortLevel":"low"}}}`,
+		},
+		{
+			name:       "no model configured keeps the level of the environment variable",
+			global:     `{"effortLevel":"high"}`,
+			shellEnv:   map[string]string{"CLAUDE_CODE_EFFORT_LEVEL": "max"},
+			wantEff:    "max",
+			wantSrc:    "env",
+			wantEffSrc: "env",
+			wantEffEnv: "CLAUDE_CODE_EFFORT_LEVEL",
+		},
+		{
 			name:      "no model configured keeps empty model while preserving alias map",
 			global:    `{"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-opus-5-5"}}`,
 			wantModel: "",

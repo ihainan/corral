@@ -615,9 +615,8 @@ elif cm:
         elif c_top_effort:
             ce = c_top_effort
             c_eff_src = 'config'
-elif c_top_effort:
-    ce = c_top_effort
-    c_eff_src = 'config'
+# (No model configured: Claude Code picks one itself, and the newest models
+# ignore the top-level effortLevel, so no level is claimed here.)
 
 if cm or ce or c_top_effort or c_alias_env or c_model_efforts:
     emit('model_claude', cm)

@@ -370,9 +370,6 @@ func resolveClaudePreview(st claudeSettingsMerged, shellEnv map[string]string) (
 				effSrc = "config"
 			}
 		}
-	} else if st.topEffort != "" {
-		eff = st.topEffort
-		effSrc = "config"
 	}
 
 	var modelEfforts map[string]string
