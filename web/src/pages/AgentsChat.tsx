@@ -973,6 +973,24 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       noteRecentAgent(cur.key)
     }
   })
+  const resolveTabEntry = (
+    tab: { key: string; s: string; pane?: string },
+    list: readonly Entry[] = entriesRef.current,
+  ): Entry | undefined => {
+    const exact = list.find((e) => e.key === tab.key)
+    if (exact) return exact
+    const tabInst = instFromKey(tab.key, exitedAgentsOn)
+    if (tabInst) {
+      return (
+        list.find((e) => entryInst(e, exitedAgentsOn) === tabInst && (e.s.id === tab.s || e.s.standalone_exited)) ??
+        list.find((e) => entryInst(e, exitedAgentsOn) === tabInst)
+      )
+    }
+    return tab.s
+      ? list.find((e) => !e.row?.a.exited && !e.s.standalone_exited && e.s.id === tab.s && (e.pane ?? '') === (tab.pane ?? '')) ??
+          list.find((e) => e.s.id === tab.s && (e.pane ?? '') === (tab.pane ?? ''))
+      : undefined
+  }
   const syncPickToTab = (tab: AgentTab | null) => {
     if (!tab) {
       setPick(null)
@@ -981,9 +999,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return
     }
     const tp = tabPick(tab)
-    const liveEntry =
-      entriesRef.current.find((e) => e.key === tab.key) ??
-      (tp.inst ? undefined : entriesRef.current.find((e) => e.s.id === tab.s && (e.pane ?? '') === (tab.pane ?? '')))
+    const liveEntry = resolveTabEntry(tab, entriesRef.current)
     const liveSess = liveEntry?.s ?? sessions?.find((x) => x.id === tab.s)
     const p: Pick = {
       ...tp,
@@ -2195,6 +2211,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
             })()
           : { mark: '' }
     const tabReconnecting = !e && isTabReconnecting(x)
+    const tabInst = instFromKey(x.key, exitedAgentsOn)
+    const exitedInstGone = !!tabInst && isExitedAgentsSettled()
     return {
       tab: x,
       title: title || t('nav.agents'),
@@ -2202,7 +2220,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       status,
       mark: tabReconnecting ? resolveAgentDisplayStatus({ status: 'unknown', reconnecting: true }).mark : tabDisplay.mark,
       bgNote: tabDisplay.bgNote,
-      ended: isArrivingTab || tabReconnecting ? false : inFront ? ended : !e && !!sessions && !summariesMissing && longMissing(x.key),
+      ended: isArrivingTab || tabReconnecting ? false : inFront ? ended : !e && !!sessions && !summariesMissing && (exitedInstGone || longMissing(x.key)),
       address: chatAddress(e ?? x, exitedAgentsOn, e ? undefined : sessionById.get(x.s)),
     }
   }
@@ -2262,12 +2280,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (g.id === focusedGroup.id) return cur
     const gFront = g.tabs.find((x) => x.id === g.front)
     if (!gFront) return undefined
-    const exact =
-      entries.find((e) => e.key === gFront.key) ??
-      (gFront.s ? entries.find((e) => e.s.id === gFront.s && (e.pane ?? '') === (gFront.pane ?? '')) : undefined)
+    const exact = resolveTabEntry(gFront, entries)
     if (exact) return exact
-    const prov = resolveProvisionalEntry({ s: gFront.s, pane: gFront.pane, key: gFront.key }, undefined, arriving) as Entry | undefined
-    if (prov) return prov
+    const tabInst = instFromKey(gFront.key, exitedAgentsOn)
+    if (!tabInst) {
+      const prov = resolveProvisionalEntry({ s: gFront.s, pane: gFront.pane, key: gFront.key }, undefined, arriving) as Entry | undefined
+      if (prov) return prov
+    }
     const prev = lastGroupEntries.current.get(g.id)
     if (prev && prev.key === gFront.key && summariesMissing && !gone.has(prev.key)) return prev
     return undefined

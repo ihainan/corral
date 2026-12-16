@@ -315,20 +315,23 @@ func TestV2_08_N5_RespawnPaneKDoesNotReuseOldToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Wait for the pane to close cleanly.
-	closeDeadline := time.Now().Add(8 * time.Second)
-	closed := false
-	for time.Now().Before(closeDeadline) {
-		lp, lerr := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}").CombinedOutput()
-		if lerr == nil && !strings.Contains("\n"+string(lp)+"\n", "\n"+paneID+"\n") {
-			closed = true
+	// Review #10: Wait for the respawned process to die (dead=1, status=9) and
+	// confirm Corral's old hook cleared its stale @corral_* metadata without
+	// killing the respawned pane and without writing the old exit token file.
+	deadDeadline := time.Now().Add(8 * time.Second)
+	var lastDiag string
+	sawCleared := false
+	for time.Now().Before(deadDeadline) {
+		diag, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id} dead=#{pane_dead} status=#{pane_dead_status} pid=#{pane_pid} orig=#{@corral_orig_pid} tok=#{@corral_exit_tok}").CombinedOutput()
+		lastDiag = string(diag)
+		if strings.Contains(lastDiag, fmt.Sprintf("%s dead=1 status=9 pid=%d orig= tok=", paneID, newPID)) {
+			sawCleared = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !closed {
-		diag, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} dead=#{pane_dead} status=#{pane_dead_status} pid=#{pane_pid} orig=#{@corral_orig_pid}").CombinedOutput()
-		t.Fatalf("respawned dead pane %s was not cleaned up:\n%s", paneID, string(diag))
+	if !sawCleared {
+		t.Fatalf("Review #10: expected respawned dead pane %s (pid=%d) preserved with stale @corral_* cleared, got:\n%s", paneID, newPID, lastDiag)
 	}
 
 	// Critical N5 assertion: the old launch's exit token file MUST NOT exist!
@@ -830,12 +833,25 @@ func TestV2_03_R3_5_ProcessIdentityStability(t *testing.T) {
 		sess.SetTmuxIdentity("$1", "900", sock)
 
 		us := "\x1f"
-		// Scan 1: watcher discovers child codex (pid=605, start=20010) under Node parent panePID=600 BEFORE pending token is registered.
+		// Scan 1: watcher discovers child codex (pid=605, start=20010) under Node parent panePID=600
+		// BEFORE pending token is registered, using the real newline-delimited parseConvoLocate format
+		// including procstart (Review #19).
 		scan1 := []byte(fmt.Sprintf(
-			"hostnow=%d\x00tmuxpanes_v2=%s\x00proc=pid=605\tstart=20010\tsid=22222222-2222-4222-8222-222222222222\tagent=codex\tTMUX=%s,900,0\tTMUX_PANE=%%1\ttty=/dev/pts/1\tcwd=/home/dev/sample-project\twrote=%s\x00",
+			"hostnow=%d\x00tmuxpanes_v2=%s\x00%s",
 			now.Unix(),
 			strings.Join([]string{sock, "900", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "600", "/dev/pts/1", "node", "/home/dev/sample-project", "1", "0", "0", "devbox", "1700000000", "codex"}, us),
-			sock, now.UTC().Format(time.RFC3339Nano),
+			convoRec(
+				"pid=605",
+				"start=20010",
+				"procstart=20010",
+				"sid=22222222-2222-4222-8222-222222222222",
+				"agent=codex",
+				"TMUX="+sock+",900,0",
+				"TMUX_PANE=%1",
+				"tty=/dev/pts/1",
+				"cwd=/home/dev/sample-project",
+				fmt.Sprintf("wrote=%d", now.UnixMilli()),
+			),
 		))
 		// Scan 2: pane %1 disappeared (only anchor %0 left) AND exit file arrived for Node parent panePID=600 with status=7.
 		scan2 := []byte(fmt.Sprintf(
@@ -869,6 +885,23 @@ func TestV2_03_R3_5_ProcessIdentityStability(t *testing.T) {
 		h.srv.tmuxWatch.mu.Unlock()
 
 		w.scanOnce(context.Background())
+
+		// Review #19: explicitly assert scan 1 discovered the Node child codex (pid=605, start=20010, panePID=600)
+		// BEFORE scan 2 runs, so deduplication is genuinely exercised.
+		w.mu.Lock()
+		stAfterScan1 := tr.panes["%1"]
+		var gotChildPID, gotChildStart, gotPanePID int64
+		var gotChildInst string
+		if stAfterScan1 != nil {
+			gotChildPID = stAfterScan1.pid
+			gotChildStart = stAfterScan1.start
+			gotPanePID = stAfterScan1.panePID
+			gotChildInst = stAfterScan1.instanceID
+		}
+		w.mu.Unlock()
+		if stAfterScan1 == nil || gotChildPID != 605 || gotChildStart != 20010 || gotPanePID != 600 || gotChildInst == "" {
+			t.Fatalf("Review #19: scan 1 did not discover child codex under Node parent: st=%+v", stAfterScan1)
+		}
 
 		// Register pending launch for Node parent (panePID=600, paneStart=20000) AFTER scan 1, then exit before scan 2.
 		h.srv.tmuxWatch.registerPendingLaunch(context.Background(), tmuxPendingLaunch{
@@ -1007,22 +1040,28 @@ func TestV2_03_R3_5_ProcessIdentityStability(t *testing.T) {
 		hid := mustCreateTestHost(t, me, "devbox", "10.0.3.4")
 		now := exitedTestNow()
 
-		// Record Process A: pane=%1, panePID=777, paneStart=50000, exit_code=0 (seen).
-		c0 := 0
+		// Review #19: Record Process A as an INFERRED exit (Confidence=exitConfInferred)
+		// so findMatchingRecentForPane actually exercises PID/start-time/server matching
+		// instead of skipping early on exitConfExplicit.
 		instA := exitedAgentInstanceID(h.srv, uid, hid, store.PersistTmux, "100:1700000000", "%1", tmuxProcIdentityKey(777, 50000, 777, 50000))
 		h.srv.exitedAgents.recordExit(context.Background(), store.ExitedAgent{
 			OwnerID: uid, HostID: hid, InstanceID: instA, Backend: store.PersistTmux,
 			ServerKey: "100:1700000000", PaneID: "%1", StablePaneID: "tmux:100:1700000000:%1",
 			ProcPID: 777, ProcStart: 50000, PanePID: 777, PaneStart: 50000,
-			Agent: "codex", ExitCode: &c0, ExitAbnormal: false, Confidence: exitConfExplicit,
-			Source: "tmux:hook", Seq: 1, Round: 1, Seen: true, ExitedAt: now.UnixMilli(),
+			Agent: "codex", ExitAbnormal: true, FailKind: "exit_unknown", Confidence: exitConfInferred,
+			Source: "tmux:inferred", Seq: 1, Round: 1, Seen: false, ExitedAt: now.UnixMilli(),
 		})
 
-		// Process B reuses PID 777 with a DIFFERENT start time (50500) shortly after!
+		// Positive control (Review #19): SAME server, pane, PID, and start time MUST match instA!
+		if matchedID, found := h.srv.exitedAgents.findMatchingRecentForPane(uid, hid, store.PersistTmux, "100:1700000000", "%1", 777, 50000, now.UnixMilli()-5000); !found || matchedID != instA {
+			t.Fatalf("Review #19: positive control with identical server/pane/PID/start failed to match %s (got found=%v matchedID=%q)", instA, found, matchedID)
+		}
+
+		// Process B reuses PID 777 with a DIFFERENT start time (50500) shortly after -> MUST NOT match!
 		if matchedID, found := h.srv.exitedAgents.findMatchingRecentForPane(uid, hid, store.PersistTmux, "100:1700000000", "%1", 777, 50500, now.UnixMilli()-5000); found {
 			t.Fatalf("R3-5/#4: PID reuse with different start time (50500 vs 50000) wrongly matched old record %s", matchedID)
 		}
-		// Different tmux server with same panePID & paneID must also NOT match!
+		// Different tmux server with same panePID & paneID -> MUST NOT match!
 		if matchedID, found := h.srv.exitedAgents.findMatchingRecentForPane(uid, hid, store.PersistTmux, "200:1700000500", "%1", 777, 50000, now.UnixMilli()-5000); found {
 			t.Fatalf("R3-5/#4: different tmux server wrongly matched old record %s", matchedID)
 		}
@@ -1453,16 +1492,28 @@ func TestV2_10_PreloadServerLossRecoveryAndProbeSafety(t *testing.T) {
 		}
 		// Part 2: when tmux binary fails with non-server-gone error (e.g. missing binary / permission denied),
 		// command MUST NOT emit tmuxlive_ok=1!
-		fakeEmptyPathDir := t.TempDir()
-		brokenTmux := filepath.Join(fakeEmptyPathDir, "tmux")
-		if err := os.WriteFile(brokenTmux, []byte("#!/bin/sh\necho 'permission denied' >&2\nexit 1\n"), 0o755); err != nil {
+		// Review #19: place the spy inside isolated $HOME/.local/bin so agentExtraPathSh
+		// always resolves it ahead of /usr/bin/tmux regardless of login shell PATH ordering,
+		// and explicitly assert the spy was invoked.
+		fakeHome := t.TempDir()
+		fakeBin := filepath.Join(fakeHome, ".local", "bin")
+		if err := os.MkdirAll(fakeBin, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cmdProbe := tmuxCheckLiveAndReadExitTokensCommand(filepath.Join(fakeEmptyPathDir, "s.sock"), "$1", nil, nil)
+		spyLog := filepath.Join(fakeHome, "tmux-spy.log")
+		brokenTmux := filepath.Join(fakeBin, "tmux")
+		spyScript := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\necho 'permission denied' >&2\nexit 1\n", spyLog)
+		if err := os.WriteFile(brokenTmux, []byte(spyScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmdProbe := tmuxCheckLiveAndReadExitTokensCommand(filepath.Join(fakeHome, "s.sock"), "$1", nil, nil)
 		run := exec.Command("/bin/sh", "-c", cmdProbe)
-		// Put brokenTmux FIRST in PATH; also override HOME so agentExtraPathSh doesn't find another tmux first.
-		run.Env = []string{"PATH=" + fakeEmptyPathDir + ":/usr/bin:/bin", "HOME=" + fakeEmptyPathDir}
+		run.Env = []string{"PATH=" + fakeBin + ":/usr/bin:/bin", "HOME=" + fakeHome, "SHELL=/bin/sh"}
 		out, _ := run.CombinedOutput()
+		logBytes, _ := os.ReadFile(spyLog)
+		if len(strings.TrimSpace(string(logBytes))) == 0 {
+			t.Fatalf("Review #19: fake tmux spy at %s was never invoked! out=%q", brokenTmux, string(out))
+		}
 		if strings.Contains(string(out), "tmuxlive_ok=1") {
 			t.Fatalf("#12: failed tmux probe ('permission denied') wrongly emitted tmuxlive_ok=1:\n%s", string(out))
 		}

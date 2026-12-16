@@ -258,12 +258,26 @@ func (m *herdrStatusMonitor) fetchSnapshot(ctx context.Context, sockPath string)
 	}
 	defer c.Close()
 	var res struct {
-		Snapshot herdrSnapshot `json:"snapshot"`
+		Snapshot json.RawMessage `json:"snapshot"`
 	}
 	if err := c.CallWithin(ctx, m.herdr.callTimeoutDur(), "session.snapshot", nil, &res); err != nil {
 		return nil, err
 	}
-	snap := &res.Snapshot
+	if len(res.Snapshot) == 0 {
+		return nil, errors.New("herdr snapshot missing snapshot field")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(res.Snapshot, &fields); err != nil {
+		return nil, err
+	}
+	if _, hasPanes := fields["panes"]; !hasPanes {
+		return nil, errors.New("herdr snapshot missing panes field")
+	}
+	var snapObj herdrSnapshot
+	if err := json.Unmarshal(res.Snapshot, &snapObj); err != nil {
+		return nil, err
+	}
+	snap := &snapObj
 	mergeHerdrAgentInfo(snap)
 	return snap, nil
 }

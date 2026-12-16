@@ -405,3 +405,69 @@ func TestPaneWorkCwd(t *testing.T) {
 		t.Fatalf("panes[2].WorkCwd() = %q, want fallback cwd", got)
 	}
 }
+
+// Review R1 #16: A partial JSON snapshot missing the "panes" field (e.g. only
+// {"version":"0.8.0","server_id":"svc-1"}) must return an error instead of
+// decoding as empty Panes and causing all live agents to be inferred exited;
+// an explicit empty "panes":[] must still succeed.
+func TestR2_16_HerdrSnapshotMissingPanesRejected(t *testing.T) {
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	var respPayload string
+	srv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != streamLocal {
+			return false
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			r := bufio.NewReader(ch)
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			if req.Method == "session.snapshot" {
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":` + respPayload + `}` + "\n"))
+			}
+		}()
+		return true
+	})
+	c := dialTest(t, srv)
+
+	// Case 1: missing "panes" field -> MUST error!
+	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1"}}`
+	cli, err := Dial(context.Background(), c, "/run/herdr-test.sock")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	if snap, err := cli.Snapshot(context.Background()); err == nil {
+		cli.Close()
+		t.Fatalf("Review #16: expected error for snapshot missing 'panes' field, got snap=%+v", snap)
+	}
+	cli.Close()
+
+	// Case 2: explicit "panes": [] -> MUST succeed!
+	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","panes":[]}}`
+	cli2, err := Dial(context.Background(), c, "/run/herdr-test.sock")
+	if err != nil {
+		t.Fatalf("Dial 2: %v", err)
+	}
+	defer cli2.Close()
+	snap2, err := cli2.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Review #16: explicit empty panes:[] must succeed, got err=%v", err)
+	}
+	if snap2 == nil || snap2.Panes == nil || len(snap2.Panes) != 0 {
+		t.Fatalf("expected non-nil empty Panes slice, got %+v", snap2)
+	}
+}

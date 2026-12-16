@@ -573,19 +573,20 @@ type herdrExitScope struct {
 }
 
 type herdrActiveInst struct {
-	instanceID   string
-	stablePaneID string
-	procPID      int64
-	procStart    int64
-	paneID       string
-	terminalID   string
-	agent        string
-	status       string
-	round        int64
-	wsID         string
-	wsLabel      string
-	wsNum        int
-	lastAgent    herdrAgent
+	instanceID    string
+	stablePaneID  string
+	serviceBootID string
+	procPID       int64
+	procStart     int64
+	paneID        string
+	terminalID    string
+	agent         string
+	status        string
+	round         int64
+	wsID          string
+	wsLabel       string
+	wsNum         int
+	lastAgent     herdrAgent
 }
 
 type herdrExitedInst struct {
@@ -637,7 +638,8 @@ type herdrExitTracker struct {
 	returnedToShell map[string]bool
 	exited          map[string]*herdrExitedInst
 	evicted         map[string]int64  // instanceID -> evictedAtMs tombstones (R3-7)
-	runSeq          map[string]uint64 // stablePaneID -> fallback run counter when PID & session absent (R3-5/N13)
+	suppressedDead  map[string]string // serviceBootID+"\x00"+stablePaneID -> evicted instanceID (Review #8)
+	runSeq          map[string]uint64 // stablePaneID -> fallback run counter when PID absent (R3-5, Review #6)
 	pending         map[string]*herdrPendingExit
 	scope           herdrExitScope
 }
@@ -650,9 +652,38 @@ func newHerdrExitTracker() *herdrExitTracker {
 		returnedToShell: map[string]bool{},
 		exited:          map[string]*herdrExitedInst{},
 		evicted:         map[string]int64{},
+		suppressedDead:  map[string]string{},
 		runSeq:          map[string]uint64{},
 		pending:         map[string]*herdrPendingExit{},
 	}
+}
+
+func herdrDeadSuppressKey(serviceBootID, stablePaneID string) string {
+	return serviceBootID + "\x00" + stablePaneID
+}
+
+func (t *herdrExitTracker) suppressDeadLocked(serviceBootID, stablePaneID, instID string) {
+	if stablePaneID == "" || instID == "" {
+		return
+	}
+	if t.suppressedDead == nil {
+		t.suppressedDead = map[string]string{}
+	}
+	t.suppressedDead[herdrDeadSuppressKey(serviceBootID, stablePaneID)] = instID
+}
+
+func (t *herdrExitTracker) isDeadSuppressedLocked(serviceBootID, stablePaneID string) bool {
+	if stablePaneID == "" || len(t.suppressedDead) == 0 {
+		return false
+	}
+	return t.suppressedDead[herdrDeadSuppressKey(serviceBootID, stablePaneID)] != ""
+}
+
+func (t *herdrExitTracker) clearDeadSuppressedLocked(serviceBootID, stablePaneID string) {
+	if stablePaneID == "" || len(t.suppressedDead) == 0 {
+		return
+	}
+	delete(t.suppressedDead, herdrDeadSuppressKey(serviceBootID, stablePaneID))
 }
 
 func (t *herdrExitTracker) markEvictedLocked(instID string, nowMs int64) {
@@ -778,6 +809,9 @@ func (t *herdrExitTracker) pruneAndCapLocked(nowMs int64) {
 			return all[i].id < all[j].id
 		})
 		for i := 0; i < len(all)-exitedAgentMaxPerHost; i++ {
+			if ex := t.exited[all[i].id]; ex != nil {
+				t.suppressDeadLocked(ex.serviceBootID, ex.stablePaneID, ex.instanceID)
+			}
 			delete(t.exited, all[i].id)
 			t.markEvictedLocked(all[i].id, nowMs)
 		}
@@ -803,21 +837,26 @@ func (t *herdrExitTracker) computeInstanceIDLocked(s *Server, sessionID, stable 
 }
 
 // computeLiveInstanceIDLocked derives an instance ID for a live herdr agent.
-// When neither /proc PID nor agentSession is available, it ensures a newly live
-// run on stable never reuses an already-exited or evicted fallback "agent:<kind>"
-// ID (preventing R3-5 exit swallowing and N13 notification retraction).
+// When /proc PID+start is unavailable (whether AgentSession is present or not),
+// a newly live run on stable NEVER reuses an already-exited or evicted ID
+// (Review #6: resuming the same Codex session must create a new instance so a
+// delayed /seen from Crash 1 can never swallow Crash 2).
 func (t *herdrExitTracker) computeLiveInstanceIDLocked(s *Server, sessionID, stable string, procPID, procStart int64, agent, agentSession string, act *herdrActiveInst) string {
 	if procPID > 0 && procStart > 0 {
 		return t.computeInstanceIDLocked(s, sessionID, stable, procPID, procStart, agent, agentSession)
 	}
-	if normalizeSessionID(agentSession) != "" {
-		return t.computeInstanceIDLocked(s, sessionID, stable, 0, 0, agent, agentSession)
+	normSess := normalizeSessionID(agentSession)
+	// Keep the active run's ID if it is still the same live PID-less run under
+	// the exact same service lifecycle (Review #6, #7b).
+	if act != nil && act.agent == agent && act.procPID == 0 && act.instanceID != "" && act.serviceBootID == t.scope.serviceBootID {
+		actSess := normalizeSessionID(act.lastAgent.Session)
+		if normSess == "" || actSess == "" || actSess == normSess {
+			if t.exited[act.instanceID] == nil && t.evicted[act.instanceID] == 0 {
+				return act.instanceID
+			}
+		}
 	}
-	// No PID and no AgentSession: if we are already tracking the same live run, keep its ID.
-	if act != nil && act.agent == agent && act.procPID == 0 && act.instanceID != "" {
-		return act.instanceID
-	}
-	base := t.computeInstanceIDLocked(s, sessionID, stable, 0, 0, agent, "")
+	base := t.computeInstanceIDLocked(s, sessionID, stable, 0, 0, agent, agentSession)
 	if t.exited[base] == nil && t.evicted[base] == 0 {
 		return base
 	}
@@ -825,11 +864,15 @@ func (t *herdrExitTracker) computeLiveInstanceIDLocked(s *Server, sessionID, sta
 		t.runSeq = map[string]uint64{}
 	}
 	effSrv := t.effectiveServerKeyLocked(sessionID)
+	prefix := "agent:" + agent
+	if normSess != "" {
+		prefix = "sess:" + normSess
+	}
 	for {
 		t.runSeq[stable]++
 		cand := exitedAgentInstanceID(
 			s, t.scope.ownerID, t.scope.hostID, store.PersistHerdr,
-			effSrv, stable, fmt.Sprintf("agent:%s:run:%d", agent, t.runSeq[stable]),
+			effSrv, stable, fmt.Sprintf("%s:run:%d", prefix, t.runSeq[stable]),
 		)
 		if t.exited[cand] == nil && t.evicted[cand] == 0 {
 			return cand
@@ -851,7 +894,7 @@ func (t *herdrExitTracker) findExitedForStableLocked(stable, agent, agentSession
 		if ex == nil || ex.returnedToShell || ex.stablePaneID != stable {
 			continue
 		}
-		if t.scope.serviceBootID != "" && ex.serviceBootID != "" && ex.serviceBootID != t.scope.serviceBootID {
+		if t.scope.serviceBootID != "" && ex.serviceBootID != t.scope.serviceBootID {
 			continue
 		}
 		if agent != "" && ex.agent.Agent != "" && ex.agent.Agent != agent {
@@ -877,6 +920,7 @@ func (t *herdrExitTracker) toStoreRecordLocked(ex *herdrExitedInst) store.Exited
 		InstanceID:     ex.instanceID,
 		Backend:        store.PersistHerdr,
 		ServerKey:      t.scope.serverKey,
+		ServiceBootID:  ex.serviceBootID,
 		MuxSession:     t.scope.muxSession,
 		SessionID:      t.scope.muxSession,
 		PaneID:         ex.paneID,
@@ -1456,7 +1500,10 @@ func (h *herdrSockets) evictExitedInstances(ownerID, hostID int64, evicted []str
 		removed := false
 		for _, id := range evicted {
 			t.markEvictedLocked(id, nowMs)
-			if _, ok := t.exited[id]; ok {
+			if ex, ok := t.exited[id]; ok {
+				if ex != nil {
+					t.suppressDeadLocked(ex.serviceBootID, ex.stablePaneID, ex.instanceID)
+				}
 				delete(t.exited, id)
 				removed = true
 			}
@@ -1560,19 +1607,11 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 	var peerSessions []string
 	h.mu.Lock()
 	t := h.trackerLocked(sessionID)
-	if sum.serverLifecycle != "" {
-		t.scope.serviceBootID = sum.serverLifecycle
-	} else if t.scope.serviceBootID == "" && h.bootID != nil && h.bootID[sessionID] != "" {
-		t.scope.serviceBootID = "host:" + h.bootID[sessionID]
-	}
-	if s != nil && !t.scope.persistedLoaded && t.scope.ownerID > 0 && t.scope.hostID > 0 {
-		sc := t.scope
-		loadScope = &sc
-	}
 	curOwner, curHost, curSrv := t.scope.ownerID, t.scope.hostID, t.scope.serverKey
 	if curSrv == "" {
 		curSrv = h.server[sessionID].key
 	}
+	var peerTrackers []*herdrExitTracker
 	if curSrv != "" {
 		for sid, other := range h.exitTrack {
 			if sid == sessionID || other == nil {
@@ -1584,9 +1623,68 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			}
 			if otherSrv == curSrv && (curOwner == 0 || other.scope.ownerID == curOwner) && (curHost == 0 || other.scope.hostID == curHost) {
 				peerSessions = append(peerSessions, sid)
+				peerTrackers = append(peerTrackers, other)
 			}
 		}
 		sort.Strings(peerSessions)
+	}
+	// Review #7b/#7c: Reconcile herdr service lifecycle consistently across peer
+	// watchers on the same server (preferring explicit ServerID/StartedAt over
+	// host bootID) and reset active/pending state whenever lifecycle changes!
+	prevLife := t.scope.serviceBootID
+	nextLife := prevLife
+	if sum.serverLifecycle != "" {
+		nextLife = sum.serverLifecycle
+	} else {
+		// Check peer trackers for an explicit lifecycle first, then any host bootID.
+		for _, pt := range peerTrackers {
+			if pt.scope.serviceBootID != "" && !strings.HasPrefix(pt.scope.serviceBootID, "host:") {
+				nextLife = pt.scope.serviceBootID
+				break
+			}
+		}
+		if nextLife == "" {
+			if h.bootID != nil && h.bootID[sessionID] != "" {
+				nextLife = "host:" + h.bootID[sessionID]
+			} else {
+				for _, psid := range peerSessions {
+					if h.bootID != nil && h.bootID[psid] != "" {
+						nextLife = "host:" + h.bootID[psid]
+						break
+					}
+				}
+			}
+			if nextLife == "" {
+				for _, pt := range peerTrackers {
+					if pt.scope.serviceBootID != "" {
+						nextLife = pt.scope.serviceBootID
+						break
+					}
+				}
+			}
+		}
+	}
+	if nextLife != "" && nextLife != prevLife {
+		t.scope.serviceBootID = nextLife
+		if prevLife != "" {
+			// Service lifecycle changed on this watcher (e.g. ServerID svc-1 -> svc-2):
+			// clear active/returned/pending maps from the old service lifecycle (Review #7b).
+			t.active = map[string]*herdrActiveInst{}
+			t.paneToStable = map[string]string{}
+			t.returnedToShell = map[string]bool{}
+			t.pending = map[string]*herdrPendingExit{}
+		}
+		// Share learned lifecycle with peer watchers lacking a stronger lifecycle (Review #7c).
+		for _, pt := range peerTrackers {
+			if pt.scope.serviceBootID == "" ||
+				(strings.HasPrefix(pt.scope.serviceBootID, "host:") && !strings.HasPrefix(nextLife, "host:")) {
+				pt.scope.serviceBootID = nextLife
+			}
+		}
+	}
+	if s != nil && !t.scope.persistedLoaded && t.scope.ownerID > 0 && t.scope.hostID > 0 {
+		sc := t.scope
+		loadScope = &sc
 	}
 	h.mu.Unlock()
 
@@ -1608,30 +1706,31 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 				}
 				ag := exitedRecordToHerdrAgent(rec)
 				t.exited[rec.InstanceID] = &herdrExitedInst{
-					instanceID:   rec.InstanceID,
-					stablePaneID: rec.StablePaneID,
-					procPID:      rec.ProcPID,
-					procStart:    rec.ProcStart,
-					paneID:       rec.PaneID,
-					terminalID:   rec.TerminalID,
-					wsID:         rec.WorkspaceID,
-					wsLabel:      rec.WorkspaceLabel,
-					wsNum:        rec.WorkspaceNum,
-					agent:        ag,
-					code:         cloneIntPtr(rec.ExitCode),
-					signal:       rec.ExitSignal,
-					reason:       rec.ExitReason,
-					abnormal:     rec.ExitAbnormal,
-					failKind:     rec.FailKind,
-					confidence:   rec.Confidence,
-					source:       rec.Source,
-					seq:          uint64(rec.Seq),
-					lifecycleID:  0, // prior gateway lifecycle: never compare against current watcher's eventSeq (R3-4)
-					round:        rec.Round,
-					seen:         rec.Seen,
-					seenAt:       rec.SeenAt,
-					exitedAt:     rec.ExitedAt,
-					expiresAt:    rec.ExpiresAt,
+					instanceID:    rec.InstanceID,
+					stablePaneID:  rec.StablePaneID,
+					procPID:       rec.ProcPID,
+					procStart:     rec.ProcStart,
+					paneID:        rec.PaneID,
+					terminalID:    rec.TerminalID,
+					wsID:          rec.WorkspaceID,
+					wsLabel:       rec.WorkspaceLabel,
+					wsNum:         rec.WorkspaceNum,
+					agent:         ag,
+					code:          cloneIntPtr(rec.ExitCode),
+					signal:        rec.ExitSignal,
+					reason:        rec.ExitReason,
+					abnormal:      rec.ExitAbnormal,
+					failKind:      rec.FailKind,
+					confidence:    rec.Confidence,
+					source:        rec.Source,
+					seq:           uint64(rec.Seq),
+					lifecycleID:   0, // prior gateway lifecycle: never compare against current watcher's eventSeq (R3-4)
+					serviceBootID: rec.ServiceBootID,
+					round:         rec.Round,
+					seen:          rec.Seen,
+					seenAt:        rec.SeenAt,
+					exitedAt:      rec.ExitedAt,
+					expiresAt:     rec.ExpiresAt,
 				}
 			}
 		}
@@ -1833,6 +1932,12 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			}
 
 			if a.Exited {
+				// Review #8: If a PID-based exited record on this (serviceBootID, stable)
+				// was already evicted and no new live process ran on stable since, suppress
+				// PID-less dead-pane snapshots from recreating it under a fallback ID!
+				if t.active[stable] == nil && t.isDeadSuppressedLocked(t.scope.serviceBootID, stable) {
+					continue
+				}
 				// Snapshot explicitly marks this pane/agent as exited.
 				var instID string
 				var procPID, procStart int64
@@ -1925,6 +2030,7 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 			// (owner, host, backend, server+lifecycle, stablePane, process/session/agent).
 			liveStable[stable] = true
 			delete(t.returnedToShell, stable)
+			t.clearDeadSuppressedLocked(t.scope.serviceBootID, stable)
 			procPID, procStart := lookupProc(a.PaneID, a.TerminalID)
 			act := t.active[stable]
 			nextInstID := t.computeLiveInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session, act)
@@ -1976,13 +2082,14 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 					nextInstID = t.computeLiveInstanceIDLocked(s, sessionID, stable, procPID, procStart, a.Agent, a.Session, nil)
 				}
 				act = &herdrActiveInst{
-					instanceID:   nextInstID,
-					stablePaneID: stable,
-					procPID:      procPID,
-					procStart:    procStart,
-					paneID:       a.PaneID,
-					terminalID:   sanitizeTermID(a.TerminalID),
-					agent:        a.Agent,
+					instanceID:    nextInstID,
+					stablePaneID:  stable,
+					serviceBootID: t.scope.serviceBootID,
+					procPID:       procPID,
+					procStart:     procStart,
+					paneID:        a.PaneID,
+					terminalID:    sanitizeTermID(a.TerminalID),
+					agent:         a.Agent,
 				}
 				t.active[stable] = act
 			} else {

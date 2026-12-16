@@ -712,6 +712,107 @@ async function runR38BrowserChecks(bin) {
         },
       ]
     }
+    if (mode === 'r17_split_before' || mode === 'r17_split_after') {
+      const paneAgents =
+        mode === 'r17_split_before'
+          ? [
+              {
+                pane_id: 'w1:p1',
+                instance_id: exitedInstSole,
+                agent: 'claude',
+                status: 'idle',
+                title: 'Old Crashed Run',
+                cwd: '/home/dev/sample-project',
+                session: 'sid-old',
+                since: (nowSec - 60) * 1000,
+                round: 1,
+                exited: true,
+                exit_code: 1,
+                exit_abnormal: true,
+                failed: 'exit_code:1',
+              },
+            ]
+          : [
+              {
+                pane_id: 'w1:p1',
+                instance_id: 'inst_live_r17',
+                agent: 'claude',
+                status: 'idle',
+                title: 'Fresh Live Replacement',
+                cwd: '/home/dev/sample-project',
+                session: 'sid-new-b',
+                since: (nowSec - 5) * 1000,
+                round: 1,
+              },
+            ]
+      return [
+        {
+          id: sessDefault,
+          host_id: 1,
+          host_name: 'devbox',
+          state: 'running',
+          persistence: 'herdr',
+          mux_session: 'default',
+          created_at: nowSec - 400,
+          viewers: 1,
+          cols: 120,
+          rows: 40,
+          title: 'default',
+          meta: {
+            t: 'herdr',
+            session: 'default',
+            version: '0.9.5',
+            waiting: 0,
+            workspaces: [
+              {
+                id: 'w1',
+                label: 'main-ws',
+                number: 1,
+                agents: [
+                  {
+                    pane_id: 'w1:p1',
+                    agent: 'claude',
+                    status: 'idle',
+                    title: 'First Default Agent',
+                    cwd: '/home/dev/sample-project',
+                    session: 'sid-first-1',
+                    since: (nowSec - 100) * 1000,
+                    round: 1,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          id: sessPane,
+          host_id: 1,
+          host_name: 'devbox',
+          state: 'running',
+          persistence: 'herdr',
+          mux_session: 'work',
+          created_at: nowSec - 300,
+          viewers: 1,
+          cols: 120,
+          rows: 40,
+          title: 'work',
+          meta: {
+            t: 'herdr',
+            session: 'work',
+            version: '0.9.5',
+            waiting: 0,
+            workspaces: [
+              {
+                id: 'w1',
+                label: 'work-ws',
+                number: 1,
+                agents: paneAgents,
+              },
+            ],
+          },
+        },
+      ]
+    }
     return [
       {
         id: sessDefault,
@@ -1020,7 +1121,73 @@ async function runR38BrowserChecks(bin) {
       )
     }
 
-    console.log('alma2 exited R3-8 browser checks: passed (phone-390 / tablet-820 / desktop-1440)')
+    // Review #17 (desktop-1440): non-focused split group showing exited instance A
+    // MUST NOT hijack to live instance B in the same pane when A is evicted/expired
+    // while focus remains in group 1; group 2 must show the ended state instead.
+    {
+      mode = 'r17_split_before'
+      exitedDelayMs = 0
+      convoRequests.length = 0
+      await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+      await send('Page.navigate', { url: 'about:blank' })
+      await new Promise((r) => setTimeout(r, 80))
+      await send('Page.navigate', { url: `${baseUrl}/` })
+      await waitFor(`document.readyState === 'complete'`, 'r17 origin')
+      await evalJson(`(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+        const ws = {
+          v: 2,
+          user: 1,
+          groups: [
+            {
+              id: 'g-1',
+              front: 't-1',
+              tabs: [{ id: 't-1', key: '1|default|w1:p1', s: '${sessDefault}', pane: 'w1:p1', title: 'First Default Agent' }],
+            },
+            {
+              id: 'g-2',
+              front: 't-2',
+              tabs: [{ id: 't-2', key: 'exited-row|1|work|w1:p1|${exitedInstSole}', s: '${sessPane}', pane: 'w1:p1', title: 'Old Crashed Run' }],
+            },
+          ],
+          focusedGroupId: 'g-1',
+          direction: 'row',
+          ratioRow: 50,
+          ratioCol: 50,
+        };
+        localStorage.setItem('corral.u.1.agentTabs', JSON.stringify(ws));
+      })()`)
+      await send('Page.navigate', { url: `${baseUrl}/agents` })
+      await waitFor(
+        `(document.body?.innerText || '').includes('Hello from default') && ((document.body?.innerText || '').includes('Exited abnormally (code 1)') || (document.body?.innerText || '').includes('This agent has exited'))`,
+        'r17 split groups loaded with group 1 live and group 2 exited A',
+      )
+
+      // Now exited instance A is evicted and live instance B starts in the exact same pane w1:p1.
+      mode = 'r17_split_after'
+      convoRequests.length = 0
+      await evalJson(`window.dispatchEvent(new Event('focus'))`)
+      await waitFor(`(document.body?.innerText || '').includes('Fresh Live Replacement')`, 'r17 live B appeared in sidebar')
+      await new Promise((r) => setTimeout(r, 500))
+
+      const stR17 = await evalJson(`({ href: location.href, text: document.body?.innerText || '' })`)
+      assert.equal(
+        convoRequests.filter((r) => r.sid === sessPane).length,
+        0,
+        `Review #17: non-focused split group 2 must NOT request conversation for replacement live instance B! convoRequests=${JSON.stringify(convoRequests)}`,
+      )
+      assert.ok(
+        !stR17.text.includes('Hello from fresh live replacement'),
+        `Review #17: non-focused split group 2 displayed live instance B content after exited instance A was evicted! text=${stR17.text.slice(0, 600)}`,
+      )
+      assert.ok(
+        stR17.text.includes('The agent in this tab has ended.') || stR17.text.includes('This agent has ended') || stR17.text.includes('已结束'),
+        `Review #17: non-focused split group 2 must show ended state after exited instance A disappeared! text=${stR17.text.slice(0, 600)}`,
+      )
+    }
+
+    console.log('alma2 exited R3-8 + R17 browser checks: passed (phone-390 / tablet-820 / desktop-1440)')
   } finally {
     try {
       ws?.close()

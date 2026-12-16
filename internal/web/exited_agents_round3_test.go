@@ -879,8 +879,12 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 						}
 					}
 
-					// Trigger exit!
-					if err := os.WriteFile(trigger, []byte(ex.action+"\n"), 0o600); err != nil {
+					// Trigger exit atomically so the fake agent never observes a partial write.
+					trigTmp := trigger + ".tmp"
+					if err := os.WriteFile(trigTmp, []byte(ex.action+"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(trigTmp, trigger); err != nil {
 						t.Fatal(err)
 					}
 
@@ -899,13 +903,42 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 						}
 						deadline := time.Now().Add(20 * time.Second)
 						var lastPanes string
+						var stalledSince time.Time
 						for time.Now().Before(deadline) {
-							chk := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}")
+							chk := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}|#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}")
 							chk.Env = env
 							b, err := chk.CombinedOutput()
 							lastPanes = string(b)
-							if err == nil && !hasPaneID(lastPanes, paneID) {
-								break
+							if err == nil {
+								found := false
+								deadEmpty := false
+								for _, ln := range strings.Split(lastPanes, "\n") {
+									parts := strings.Split(strings.TrimSpace(ln), "|")
+									if len(parts) == 4 && parts[0] == paneID {
+										found = true
+										if parts[1] == "1" && parts[2] == "" && parts[3] == "" {
+											deadEmpty = true
+										}
+										break
+									}
+								}
+								if !found {
+									break
+								}
+								if deadEmpty {
+									if stalledSince.IsZero() {
+										stalledSince = time.Now()
+									} else if time.Since(stalledSince) >= 300*time.Millisecond {
+										// Same SIGCHLD reap nudge production performs in convoLocateTmuxAllWithSocketAndExits
+										// for tmux 3.4 + libutempter zombie-reap stalls.
+										nudge := exec.Command("tmux", "-S", sockPath, "run-shell", ":")
+										nudge.Env = env
+										_ = nudge.Run()
+										stalledSince = time.Now()
+									}
+								} else {
+									stalledSince = time.Time{}
+								}
 							}
 							time.Sleep(50 * time.Millisecond)
 						}
@@ -919,7 +952,8 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 							hk := exec.Command("tmux", "-S", sockPath, "show-hooks", "-p", "-t", paneID, "pane-died")
 							hk.Env = env
 							hb, _ := hk.CombinedOutput()
-							t.Fatalf("default cfg left dead pane %s behind! panes=%q\ndiag:\n%s\nhooks:\n%s", paneID, string(b), string(db), string(hb))
+							procStat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", tokInfo.panePID))
+							t.Fatalf("default cfg left dead pane %s behind! panes=%q\ndiag:\n%s\nhooks:\n%s\nproc_stat=%q", paneID, string(b), string(db), string(hb), strings.TrimSpace(string(procStat)))
 						}
 						// Also wait for the exit file if run-shell finished slightly asynchronously.
 						var loc convoLocated
@@ -962,13 +996,23 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 							probe := exec.Command("/bin/sh", "-c", tmuxCheckLiveAndReadExitTokensCommand(sockPath, "$0", nil, nil))
 							probe.Env = env
 							po, _ := probe.CombinedOutput()
-							lp = map[string]tmuxLivePaneCheck{}
+							probeOK := false
+							curLP := map[string]tmuxLivePaneCheck{}
+							curRaw := ""
 							for _, field := range strings.Split(string(po), "\x00") {
-								if raw, ok := strings.CutPrefix(field, "tmuxlive="); ok {
-									lastLiveRaw = raw
-									lp = parseTmuxLiveCheck(raw)
+								if field == "tmuxlive_ok=1" {
+									probeOK = true
+								} else if raw, ok := strings.CutPrefix(field, "tmuxlive="); ok {
+									curRaw = raw
+									curLP = parseTmuxLiveCheck(raw)
 								}
 							}
+							if !probeOK {
+								time.Sleep(50 * time.Millisecond)
+								continue
+							}
+							lp = curLP
+							lastLiveRaw = curRaw
 							p, exists := lp[paneID]
 							if expectDeadPane && exists && p.Dead && (p.DeadStatus != nil || p.DeadSignal != "") {
 								break
@@ -1164,10 +1208,20 @@ func TestRound3_Tmux35aEdgeCases(t *testing.T) {
 		}
 		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
-			chk := exec.Command("tmux", "-S", sockPath, "has-session", "-t", "resp1")
+			chk := exec.Command("tmux", "-S", sockPath, "list-panes", "-t", paneID, "-F", "#{pane_dead}|#{pane_dead_status}")
 			chk.Env = env
-			if chk.Run() != nil {
+			b, err := chk.CombinedOutput()
+			if err != nil {
 				break
+			}
+			line := strings.TrimSpace(string(b))
+			if strings.HasPrefix(line, "1|") && line != "1|" {
+				break
+			}
+			if line == "1|" {
+				nudge := exec.Command("tmux", "-S", sockPath, "run-shell", ":")
+				nudge.Env = env
+				_ = nudge.Run()
 			}
 			time.Sleep(50 * time.Millisecond)
 		}

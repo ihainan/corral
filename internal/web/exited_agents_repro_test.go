@@ -227,11 +227,25 @@ func main() {
 
 			// Wait for the pane-died hook to write the exit file AND kill the pane/session.
 			deadline := time.Now().Add(8 * time.Second)
+			var stalledSince time.Time
 			for time.Now().Before(deadline) {
-				chk := exec.Command("tmux", "-S", sockPath, "has-session", "-t", tc.sessName)
+				chk := exec.Command("tmux", "-S", sockPath, "list-panes", "-t", tc.sessName, "-F", "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}")
 				chk.Env = env
-				if chk.Run() != nil {
+				b, err := chk.CombinedOutput()
+				if err != nil {
 					break
+				}
+				if strings.TrimSpace(string(b)) == "1||" {
+					if stalledSince.IsZero() {
+						stalledSince = time.Now()
+					} else if time.Since(stalledSince) >= 300*time.Millisecond {
+						nudge := exec.Command("tmux", "-S", sockPath, "run-shell", ":")
+						nudge.Env = env
+						_ = nudge.Run()
+						stalledSince = time.Now()
+					}
+				} else {
+					stalledSince = time.Time{}
 				}
 				time.Sleep(100 * time.Millisecond)
 			}

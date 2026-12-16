@@ -233,12 +233,15 @@ func (c *Client) CallWithin(ctx context.Context, within time.Duration, method st
 
 func (c *Client) Snapshot(ctx context.Context) (*Snapshot, error) {
 	var res struct {
-		Snapshot Snapshot `json:"snapshot"`
+		Snapshot *Snapshot `json:"snapshot"`
 	}
 	if err := c.Call(ctx, "session.snapshot", nil, &res); err != nil {
 		return nil, err
 	}
-	return &res.Snapshot, nil
+	if res.Snapshot == nil || res.Snapshot.Panes == nil {
+		return nil, errors.New("herdr snapshot missing panes field")
+	}
+	return res.Snapshot, nil
 }
 
 // ReadPane returns the visible text of a pane (ANSI stripped), used to confirm
