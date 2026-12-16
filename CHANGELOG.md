@@ -44,6 +44,7 @@ before 1.0, a minor version may change configuration or behaviour (said here whe
 
 ### Changed
 
+- Rows in the agent list and in **Broadcast to multiple agents** no longer carry a herdr or tmux label, so more of each name fits. Before, one tmux agent was enough to put a label on every row. On larger screens the label is still in a row's details card and the status bar, and typing `tmux` or `herdr` in the filter still finds those agents.
 - **One wording for the same step.** The bar above the message box now says what the agent is doing ("Running", "Editing", "Reading"), matching the words of the steps in the conversation, instead of raw tool names such as `Bash` or `Edit`.
 - **Helper update notices say what changed.** They name the host and the date of the build (for example, `host-a · Dec 16 build`) instead of the same version number every time, and several updates of one host within a day show as one notice.
 - **The running step is shown once, and it is the right one.** When an agent starts several steps together, Corral now shows the first unfinished one as running and counts the rest as "+N queued"; an opened group says which steps are running and which are queued. While the bar above the message box shows the running step, the conversation no longer repeats it, and a group with a single step shows just that step.

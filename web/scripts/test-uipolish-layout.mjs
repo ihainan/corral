@@ -1351,7 +1351,6 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
             '<button type="button" class="convo-list-row is-working">' +
               '<span class="convo-list-text"><span class="convo-list-line">' +
                 '<span class="convo-list-title mux-name">corral-frontend-long-workspace-title</span>' +
-                '<span class="convo-list-mux" data-mux="herdr">' + HERDR_SM + '<span class="mux-badge-text">herdr</span></span>' +
               '</span></span>' +
             '</button>' +
           '</div>' +
@@ -1366,7 +1365,6 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
             '<button type="button" class="convo-list-row is-idle">' +
               '<span class="convo-list-text"><span class="convo-list-line">' +
                 '<span class="convo-list-title mux-name">train-model</span>' +
-                '<span class="convo-list-mux" data-mux="tmux">' + TMUX_SM + '<span class="mux-badge-text">tmux</span></span>' +
               '</span></span>' +
             '</button>' +
           '</div>' +
@@ -1448,11 +1446,6 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
     };
   });
 
-  const sideBadges = [...document.querySelectorAll('.convo-list-mux')].map((b) => {
-    const ic = rect(b.querySelector('svg'));
-    const tx = rect(b.querySelector('.mux-badge-text'));
-    return Math.abs((ic.top + ic.height / 2) - (tx.top + tx.height / 2));
-  });
   const groupHeads = [...document.querySelectorAll('.convo-list-head')].map((h) => {
     const ic = rect(h.querySelector('.convo-list-gic'));
     const tx = rect(h.querySelector('.convo-list-gname'));
@@ -1470,7 +1463,6 @@ window.__measureMuxSessionPicker = function(lang, sheetMode) {
     triggerKindVisible: trKind.width >= 24 && trKind.right <= trR.right + 1,
     optCount: optStats.length,
     optStats,
-    sideBadges,
     groupHeads,
   };
 };
@@ -2227,9 +2219,6 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
               assert.equal(o.mainOverflow, 'hidden', `${ctx} opt[${idx}] long name hides overflow`)
               assert.ok(o.mainScrollW > o.mainClientW, `${ctx} opt[${idx}] long name actually truncates (${o.mainScrollW} > ${o.mainClientW})`)
             }
-          }
-          for (const d of m.sideBadges) {
-            assert.ok(d <= 1.5, `${ctx} sidebar mux badge icon & text vertically centered (delta=${d.toFixed(2)})`)
           }
           for (const d of m.groupHeads) {
             assert.ok(d <= 1.5, `${ctx} session group header icon & label vertically centered (delta=${d.toFixed(2)})`)

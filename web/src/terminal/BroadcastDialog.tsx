@@ -3,7 +3,6 @@ import { Check, Clock, Loader, Send, TriangleAlert } from 'lucide-react'
 import { Dialog, DialogHead } from '../components/ui'
 import { t, type I18nKey } from '../i18n'
 import { AgentIcon } from './agentIcons'
-import { MuxBadge } from './muxIcons'
 import type { MuxKind } from './sessionName'
 import {
   broadcastIdentityHasProcess,
@@ -69,11 +68,6 @@ export function BroadcastDialog({
       return filtered.size === prev.size ? prev : filtered
     })
   }, [targets, results])
-
-  const hasMixedMux = useMemo(
-    () => targets.some((item) => item.mux === 'herdr') && targets.some((item) => item.mux === 'tmux'),
-    [targets],
-  )
 
   const shownTargets = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -259,9 +253,6 @@ export function BroadcastDialog({
                     <div className="broadcast-row-text">
                       <span className="broadcast-row-head">
                         <span className="broadcast-row-title">{r.title}</span>
-                        {(r.mux === 'tmux' || (r.mux === 'herdr' && hasMixedMux)) && (
-                          <MuxBadge kind={r.mux} size={12} />
-                        )}
                       </span>
                       {r.where && r.where !== r.title && (
                         <span className="broadcast-row-where">{r.where}</span>
@@ -363,9 +354,6 @@ export function BroadcastDialog({
                       <span className="broadcast-row-text">
                         <span className="broadcast-row-head">
                           <span className="broadcast-row-title">{item.title}</span>
-                          {(item.mux === 'tmux' || (item.mux === 'herdr' && hasMixedMux)) && (
-                            <MuxBadge kind={item.mux} size={12} />
-                          )}
                         </span>
                         {item.where && item.where !== item.title && (
                           <span className="broadcast-row-where">{item.where}</span>
