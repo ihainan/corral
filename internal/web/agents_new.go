@@ -2434,10 +2434,96 @@ type agentModelChoice struct {
 	Aliases       []string           `json:"aliases,omitempty"`
 }
 
+// MarshalJSON preserves the distinction between unknown efforts (nil -> omitted)
+// and explicitly unsupported efforts (non-nil empty slice -> "efforts":[]).
+func (c agentModelChoice) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Value         string              `json:"value"`
+		Label         string              `json:"label"`
+		Desc          string              `json:"desc,omitempty"`
+		Provider      string              `json:"provider,omitempty"`
+		Efforts       *[]agentModelEffort `json:"efforts,omitempty"`
+		DefaultEffort string              `json:"default_effort,omitempty"`
+		Aliases       []string            `json:"aliases,omitempty"`
+	}
+	w := wire{
+		Value:         c.Value,
+		Label:         c.Label,
+		Desc:          c.Desc,
+		Provider:      c.Provider,
+		DefaultEffort: c.DefaultEffort,
+		Aliases:       c.Aliases,
+	}
+	if c.Efforts != nil {
+		e := c.Efforts
+		w.Efforts = &e
+	}
+	return json.Marshal(w)
+}
+
 const agentModelStaleAfter = 12 * time.Hour
 
-func claudeModelSupportsEffort(val, label string) bool {
-	return !reClaudeHaiku.MatchString(strings.ToLower(val)) && !reClaudeHaiku.MatchString(strings.ToLower(label))
+var reClaudeChoiceVer = regexp.MustCompile(`(?i)\b(?:claude-)?(opus|sonnet|haiku|fable)[-\s]+(\d+)(?:[-.](\d{1,2}))?\b`)
+
+// claudeModelKnownEfforts returns the documented effort choices for a Claude
+// model entry: non-empty slice when supported, non-nil empty slice when
+// confirmed unsupported (e.g. Haiku 4.5, Sonnet 4.5, Opus 4.5), and nil when
+// unknown (e.g. bare "haiku" alias whose version depends on provider/CLI).
+func claudeModelKnownEfforts(val, label string) []agentModelEffort {
+	for _, s := range []string{strings.TrimSpace(val), strings.TrimSpace(label)} {
+		m := reClaudeChoiceVer.FindStringSubmatch(s)
+		if m == nil {
+			continue
+		}
+		fam := strings.ToLower(m[1])
+		maj, _ := strconv.Atoi(m[2])
+		minor := 0
+		if m[3] != "" {
+			minor, _ = strconv.Atoi(m[3])
+		}
+		switch fam {
+		case "fable":
+			return claudeEffortChoices()
+		case "opus":
+			if maj > 4 || (maj == 4 && minor >= 7) {
+				return claudeEffortChoices()
+			}
+			if maj == 4 && minor == 6 {
+				return claudeFourEffortChoices()
+			}
+			return []agentModelEffort{}
+		case "sonnet":
+			if maj >= 5 {
+				return claudeEffortChoices()
+			}
+			if maj == 4 && minor == 6 {
+				return claudeFourEffortChoices()
+			}
+			return []agentModelEffort{}
+		case "haiku":
+			if maj > 5 || (maj == 5 && minor >= 5) {
+				return claudeEffortChoices()
+			}
+			return []agentModelEffort{}
+		}
+	}
+	lowVal := strings.ToLower(strings.TrimSpace(val))
+	lowLbl := strings.ToLower(strings.TrimSpace(label))
+	if reClaudeHaiku.MatchString(lowVal) || reClaudeHaiku.MatchString(lowLbl) {
+		// Bare "haiku" alias without version: unknown (Haiku 5.5 supports 5 levels,
+		// Haiku 4.5 does not) — omit efforts rather than claiming unsupported.
+		return nil
+	}
+	return claudeEffortChoices()
+}
+
+func claudeFourEffortChoices() []agentModelEffort {
+	return []agentModelEffort{
+		{Level: "low", Value: "low"},
+		{Level: "medium", Value: "medium"},
+		{Level: "high", Value: "high"},
+		{Level: "max", Value: "max"},
+	}
 }
 
 func claudeEffortChoices() []agentModelEffort {
@@ -2576,8 +2662,8 @@ func fallbackAgentModels(kind string) []agentModelChoice {
 			continue
 		}
 		m.Provider = inferModelProvider(m.Value, m.Label)
-		if kind == "claude" && claudeModelSupportsEffort(m.Value, m.Label) {
-			m.Efforts = claudeEffortChoices()
+		if kind == "claude" {
+			m.Efforts = claudeModelKnownEfforts(m.Value, m.Label)
 		}
 		out = append(out, m)
 	}
@@ -2998,8 +3084,8 @@ func (s *Server) cachedAgentModelsWithTime(ctx context.Context, hostID int64, ki
 						efforts = append(efforts, agentModelEffort{Level: lvl, Value: lvl})
 					}
 				}
-			} else if claudeModelSupportsEffort(arg, label) {
-				efforts = claudeEffortChoices()
+			} else {
+				efforts = claudeModelKnownEfforts(arg, label)
 			}
 			out = append(out, agentModelChoice{
 				Value:    arg,

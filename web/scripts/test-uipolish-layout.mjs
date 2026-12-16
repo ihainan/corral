@@ -402,6 +402,8 @@ function createMockApiHandler() {
   let sessionsGen = 0
   let servedSessionsGen = 0
   let hostsGen = 0
+  let hostsHeld = false
+  const heldHostsQueue = []
   let servedHostsGen = 0
   const sysSettings = {
     settings: [
@@ -513,7 +515,7 @@ function createMockApiHandler() {
       req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')))
       req.on('error', () => resolveBody(''))
     })
-  return (req, res, url) => {
+  return function mockApi(req, res, url) {
     const p = url.pathname
     if (p === '/api/_test/emit-corrald-notices') {
       corraldNoticesPayload = {
@@ -664,6 +666,18 @@ function createMockApiHandler() {
       })
       return
     }
+    if (p === '/api/_test/hold-hosts') {
+      void readBody(req).then((raw) => {
+        let hold = false
+        try {
+          hold = JSON.parse(raw || '{}').hold === true
+        } catch {}
+        hostsHeld = hold
+        if (!hold) heldHostsQueue.splice(0).forEach((f) => f())
+        sendJson(res, { ok: true })
+      })
+      return
+    }
     if (p === '/api/_test/sync-state') {
       return sendJson(res, { sessionsGen, servedSessionsGen, hostsGen, servedHostsGen })
     }
@@ -711,6 +725,11 @@ function createMockApiHandler() {
       })
     }
     if (p === '/api/me/tokens') return sendJson(res, [])
+    if (p === '/api/hosts' && hostsHeld && !req.__released) {
+      req.__released = true
+      heldHostsQueue.push(() => mockApi(req, res, url))
+      return
+    }
     if (p === '/api/hosts') {
       const gen = hostsGen
       res.once('finish', () => { servedHostsGen = Math.max(servedHostsGen, gen) }) // (the page has it, not just asked for it)
@@ -3329,6 +3348,43 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           assert.equal(tmuxOps.creates[0].open?.name, 'gpu-run')
           assert.equal(tmuxOps.launches.length, 1)
           assert.equal(tmuxOps.launches[0].body.in_session, true, 'tmux_new launch must pass in_session=true')
+
+          // 4b) The window opens on the hosts it knew before; when the fresh list answers late with
+          // another host, a folder already typed stays (only a host the user picks replaces it).
+          await setSessionOps({ reset: true, behavior: { mode: 'ok', delayMs: 0 } })
+          const holdHosts = async (hold) => {
+            const r = await fetch(`${appBaseUrl}/api/_test/hold-hosts`, { method: 'POST', body: JSON.stringify({ hold }) })
+            if (!r.ok) throw new Error(`hold-hosts failed: ${r.status}`)
+          }
+          await setLiveSessions([])
+          await triggerSessionsRefresh()
+          await holdHosts(true)
+          try {
+            await setLiveHosts([hostBoth])
+            await openFullNewAgentDialog('hostsess E2E late host list')
+            await waitFor(`Boolean(document.getElementById('new-agent-dir-input'))`, 'hostsess E2E: late-list dialog ready on the known host')
+            await evalJson(`(() => {
+              const el = document.getElementById('new-agent-dir-input');
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+              setter.call(el, '/srv/typed-first');
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            })()`)
+          } finally {
+            await holdHosts(false)
+          }
+          for (const deadline = Date.now() + CHECK_TIMEOUT_MS; ; ) {
+            const st = await getSyncState()
+            if (st.servedHostsGen >= st.hostsGen) break
+            if (Date.now() > deadline) throw new Error('hostsess E2E: the held host list was never served')
+            await new Promise((r) => setTimeout(r, 80))
+          }
+          await evalJson(`new Promise((r) => setTimeout(r, 400))`)
+          assert.equal(await evalJson(`document.getElementById('new-agent-dir-input')?.value || ''`), '/srv/typed-first', '[hostsess E2E] a typed folder survives the host list arriving late')
+          await pressKey('Escape', 'Escape', 27)
+          // (A typed folder asks first whether to discard it.)
+          await waitFor(`[...document.querySelectorAll('.dialog')].some((d) => d.querySelector('.btn-danger, button.danger'))`, 'hostsess E2E: discard prompt shown')
+          await evalJson(`[...document.querySelectorAll('.dialog')].map((d) => d.querySelector('.btn-danger, button.danger')).find(Boolean).click()`)
+          await waitFor(`!document.querySelector('.new-agent-dialog')`, 'hostsess E2E: late-list dialog closed')
 
           // 5) Create failure shows error AND preserves all user inputs
           await setSessionOps({ reset: true, behavior: { mode: 'fail', delayMs: 0 } })

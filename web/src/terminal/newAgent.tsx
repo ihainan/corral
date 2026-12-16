@@ -50,6 +50,7 @@ import {
   mergePreflightAgents,
   modelRefreshErrorKey,
   normalizeLaunchDir,
+  normalizeLaunchInfoResponse,
   openCodeDisplayModelName,
   openCodeGroupInfo,
   pickDefaultAgentKind,
@@ -319,6 +320,8 @@ function renderHighlighted(text: string, query: string) {
 export function NewAgentDialog({
   sessions,
   sessionsLoaded = true,
+  initialHosts,
+  onHostsLoaded,
   parent,
   currentSessionId,
   currentDir,
@@ -338,6 +341,8 @@ export function NewAgentDialog({
 }: {
   sessions: SessionInfo[]
   sessionsLoaded?: boolean
+  initialHosts?: Host[]
+  onHostsLoaded?: (hosts: Host[]) => void
   parent?: NewSubagentParent
   currentSessionId?: string
   currentDir?: string
@@ -374,8 +379,8 @@ export function NewAgentDialog({
     )
     return extra.length ? [...classifiedHerdrs, ...extra] : classifiedHerdrs
   }, [classifiedHerdrs, createdSessions, parent])
-  const [availHosts, setAvailHosts] = useState<Host[]>([])
-  const availHostsRef = useRef<Host[]>([])
+  const [availHosts, setAvailHosts] = useState<Host[]>(() => (initialHosts && initialHosts.length > 0 ? initialHosts : []))
+  const availHostsRef = useRef<Host[]>(availHosts)
   availHostsRef.current = availHosts
   const [hostsLoaded, setHostsLoaded] = useState(false)
   const [waitingPreflight, setWaitingPreflight] = useState(false)
@@ -387,10 +392,12 @@ export function NewAgentDialog({
   const [inlineInstallHost, setInlineInstallHost] = useState<Host | null>(null)
   useEffect(() => {
     let alive = true
+    const startAuthGen = authGen()
     void api<Host[]>('GET', '/api/hosts')
       .then((list) => {
-        if (!alive) return
+        if (!alive || authGen() !== startAuthGen) return
         setAvailHosts(list)
+        onHostsLoaded?.(list)
         if (herdrs.length === 0 && !parent) {
           const preferred = pickInstallHerdrTarget(list, allSessions)
           if (preferred) setInstallHostId(preferred.id)
@@ -675,33 +682,49 @@ export function NewAgentDialog({
     () => sess ?? (activeHostId > 0 ? herdrs.find((s) => s.host_id === activeHostId) : undefined),
     [sess, activeHostId, herdrs],
   )
-  const [launchInfo, setLaunchInfo] = useState<AgentLaunchInfoResponse | null>(null)
+  // (Kept with the host it was asked for: for one render after a host switch it is
+  // still the other host's answer, and must not decide what this host offers.)
+  const [launchInfoRec, setLaunchInfoRec] = useState<{ hostId: number; data: AgentLaunchInfoResponse } | null>(null)
+  type HostCapsRecord = { agents: NonNullable<Host['capabilities']>['agents']; checkedAt: number }
+  const [hostCapsById, setHostCapsById] = useState<Record<number, HostCapsRecord>>({})
+  const hostCapsByIdRef = useRef<Record<number, HostCapsRecord>>({})
   const launchInfoSeq = useRef(0)
+  const lastAppliedSeqByHostRef = useRef<Record<number, number>>({})
   const launchInfoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const launchInfoInFlightRef = useRef<{ sig: string; authGen: number; promise: Promise<AgentLaunchInfoResponse> } | null>(null)
   const launchInfoLoadedRef = useRef<{ sig: string; data: AgentLaunchInfoResponse } | null>(null)
   const recheckAgentsBtnRef = useRef<HTMLButtonElement>(null)
   const noneBoxRef = useRef<HTMLDivElement>(null)
   const [launchInfoRefreshTick, setLaunchInfoRefreshTick] = useState(0)
-  const effectiveHostAgents = useMemo(
-    () =>
-      mergePreflightAgents(
-        currentHost?.capabilities?.agents,
-        launchInfo?.preflight,
-        currentHost?.capabilities?.checked_at,
-      ),
-    [currentHost?.capabilities?.agents, currentHost?.capabilities?.checked_at, launchInfo?.preflight],
-  )
-  const { kinds: visibleKinds, known: kindsKnown, unknownKinds, piInstalled } = useMemo(
-    () => resolveHostAgentKinds(effectiveHostAgents),
-    [effectiveHostAgents],
-  )
-  const unknownKindSet = useMemo(() => new Set(unknownKinds), [unknownKinds])
-  const noneInstalled = kindsKnown && visibleKinds.length === 0
   const [recheckingAgents, setRecheckingAgents] = useState(false)
   const recheckingAgentsRef = useRef(false)
   const [recheckErr, setRecheckErr] = useState('')
   const [copiedGuide, setCopiedGuide] = useState<string | null>(null)
+  const updateHostCapsRecord = (
+    hostId: number,
+    agents: NonNullable<Host['capabilities']>['agents'] | null | undefined,
+    checkedAt: number | undefined,
+  ) => {
+    if (hostId <= 0 || !agents || Object.keys(agents).length === 0) return
+    const nextCheckedAt = typeof checkedAt === 'number' && Number.isFinite(checkedAt) && checkedAt > 0 ? checkedAt : 0
+    if (nextCheckedAt <= 0) return
+    const cur = hostCapsByIdRef.current[hostId]
+    if (cur && nextCheckedAt <= cur.checkedAt) return
+    hostCapsByIdRef.current = { ...hostCapsByIdRef.current, [hostId]: { agents, checkedAt: nextCheckedAt } }
+    setHostCapsById(hostCapsByIdRef.current)
+  }
+  // The newest check of a host: the host list's, or one made since in this window.
+  const newestHostCaps = (
+    records: Record<number, HostCapsRecord>,
+    hostId: number,
+    listed?: Host['capabilities'] | null,
+  ): { agents?: NonNullable<Host['capabilities']>['agents'] | null; checkedAt?: number } => {
+    const rec = hostId > 0 ? records[hostId] : undefined
+    const listedAt = typeof listed?.checked_at === 'number' && listed.checked_at > 0 ? listed.checked_at : 0
+    return rec && (rec.checkedAt > listedAt || !listed?.agents)
+      ? rec
+      : { agents: listed?.agents, checkedAt: listed?.checked_at }
+  }
   const recheckHostAgents = async () => {
     if (!activeHostId || recheckingAgents || recheckingAgentsRef.current) return
     cancelPendingStart()
@@ -712,16 +735,15 @@ export function NewAgentDialog({
     try {
       const r = await api<{ ok: boolean; host?: Host }>('POST', `/api/hosts/${activeHostId}/probe`, undefined, { timeoutMs: 60000 })
       if (!mountedRef.current || authGen() !== startAuthGen) return
-      if (r.host) {
-        setAvailHosts((prev) => prev.map((h) => (h.id === r.host!.id ? r.host! : h)))
-      } else {
-        const fresh = await api<Host>('GET', `/api/hosts/${activeHostId}`)
-        if (!mountedRef.current || authGen() !== startAuthGen) return
-        setAvailHosts((prev) => prev.map((h) => (h.id === fresh.id ? fresh : h)))
-      }
+      const updated = r.host ?? (await api<Host>('GET', `/api/hosts/${activeHostId}`))
+      if (!mountedRef.current || authGen() !== startAuthGen) return
+      const nextHosts = availHostsRef.current.map((h) => (h.id === updated.id ? updated : h))
+      setAvailHosts(nextHosts)
+      onHostsLoaded?.(nextHosts)
+      updateHostCapsRecord(updated.id, updated.capabilities?.agents, updated.capabilities?.checked_at)
       // Clear stale preflight and force a fresh /agent-launch-info lookup so
       // previously cached missing CLI entries do not override the fresh probe.
-      setLaunchInfo(null)
+      setLaunchInfoRec(null)
       setLaunchInfoRefreshTick((n) => n + 1)
     } catch (e) {
       if (!mountedRef.current || authGen() !== startAuthGen) return
@@ -769,6 +791,7 @@ export function NewAgentDialog({
   const lastDirHostId = useRef<number | null>(
     activeHostId > 0 ? activeHostId : initialHostId && initialHostId > 0 ? initialHostId : null,
   )
+  const hostPickedRef = useRef(false) // (the next host change comes from the user)
   const dirTouchedRef = useRef(false) // (a folder the user chose, "~/" too, is not replaced by the host's default)
   const pickDir = (d: string) => {
     cancelPendingStart()
@@ -782,7 +805,11 @@ export function NewAgentDialog({
     if (lastDirHostId.current !== null && lastDirHostId.current !== hostId) {
       const nextDefault = computeHostDefaultDir(dirHostRef, local)
       setDefaultDir(nextDefault)
-      setDir(nextDefault)
+      // (The window opens on the hosts known from before; the fresh list can then settle on
+      // another host by itself. Only a host the user picked replaces a folder already typed.)
+      const userPicked = hostPickedRef.current
+      hostPickedRef.current = false
+      if (!dirTouchedRef.current || userPicked) setDir(nextDefault)
       setFork(false)
       setWorktree(false)
       setWorktreeBranch('')
@@ -802,32 +829,89 @@ export function NewAgentDialog({
     lastDirHostId.current = hostId
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeHostId, parent, waitingPreflight])
-  const [kind, setKind] = useState<Kind>(
-    () => initialKind ?? pickDefaultAgentKind(STARTABLE_AGENT_KINDS, readLastKindForHost(local, activeHostId || undefined)) ?? 'claude',
-  )
+  const [pinnedInitialKind, setPinnedInitialKind] = useState<Kind | null>(() => initialKind ?? null)
+  const [manualKindByHost, setManualKindByHost] = useState<Record<number, Kind>>({})
   const pinnedInitialKindRef = useRef<boolean>(!!initialKind)
-  const manualKindHost = useRef<number | null>(initialKind ? (activeHostId || initialHostId || -1) : null)
+  const manualKindByHostRef = useRef<Record<number, Kind>>({})
+  const lastKindAutoHostRef = useRef<number>(activeHostId)
   const sessId = sess?.id ?? hostHelperSess?.id ?? ''
   const sessHostId = sess?.host_id ?? activeHostId
-  const preflightPending = !!sessId && tab === 'new' && launchInfo === null
+  const launchInfo = launchInfoRec && launchInfoRec.hostId === sessHostId ? launchInfoRec.data : null
+  const preflightPending = !!sessId && tab === 'new' && launchInfo === null && isValidAgentDir(dir.trim() || '~/')
+  const keepKinds = useMemo<StartableAgentKind[]>(() => {
+    const out: StartableAgentKind[] = []
+    if (pinnedInitialKind) out.push(pinnedInitialKind)
+    const manualK = (activeHostId > 0 ? manualKindByHost[activeHostId] : undefined) ?? manualKindByHost[-1]
+    if (manualK && !out.includes(manualK)) {
+      out.push(manualK)
+    }
+    return out
+  }, [pinnedInitialKind, manualKindByHost, activeHostId])
+  const { agents: baseHostAgents, checkedAt: baseHostCheckedAt } = newestHostCaps(
+    hostCapsById,
+    activeHostId,
+    currentHost?.capabilities,
+  )
+  const effectiveHostAgents = useMemo(
+    () =>
+      mergePreflightAgents(
+        baseHostAgents,
+        launchInfo?.preflight,
+        baseHostCheckedAt,
+        undefined,
+        { preflightPending, keepKinds },
+      ),
+    [baseHostAgents, baseHostCheckedAt, launchInfo?.preflight, preflightPending, keepKinds],
+  )
+  const { kinds: visibleKinds, known: kindsKnown, unknownKinds, piInstalled } = useMemo(
+    () => resolveHostAgentKinds(effectiveHostAgents),
+    [effectiveHostAgents],
+  )
+  const unknownKindSet = useMemo(() => new Set(unknownKinds), [unknownKinds])
+  const noneInstalled = kindsKnown && visibleKinds.length === 0
+  const [kind, setKind] = useState<Kind>(
+    () => initialKind ?? pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, activeHostId || undefined), unknownKinds) ?? 'claude',
+  )
   useEffect(() => {
     if (waitingPreflight || waitingPreflightRef.current !== null) return
     const hostId = activeHostId
+    const prevHostId = lastKindAutoHostRef.current
+    const hostChanged = hostId > 0 && prevHostId !== hostId
+    const switchedRealHost = hostChanged && prevHostId > 0
+    if (hostId > 0) lastKindAutoHostRef.current = hostId
+    if (switchedRealHost && pinnedInitialKindRef.current) {
+      pinnedInitialKindRef.current = false
+      setPinnedInitialKind(null)
+    }
     if (visibleKinds.length === 0) return
     // An explicit initialKind passed when opening the dialog is never overwritten
-    // by default-kind selection; only an explicit user click in this dialog can change it.
+    // on the initial host; only an explicit user click or switching host clears it.
     if (pinnedInitialKindRef.current) return
-    const isManualForHost = manualKindHost.current === hostId || manualKindHost.current === -1
-    if (isManualForHost && visibleKinds.includes(kind)) {
-      if (manualKindHost.current === -1 && hostId > 0) manualKindHost.current = hostId
+    if (hostId > 0 && manualKindByHostRef.current[-1] && !manualKindByHostRef.current[hostId]) {
+      manualKindByHostRef.current[hostId] = manualKindByHostRef.current[-1]
+      delete manualKindByHostRef.current[-1]
+    }
+    const manualForHost = (hostId > 0 ? manualKindByHostRef.current[hostId] : undefined) ?? manualKindByHostRef.current[-1]
+    const pickFallback = () =>
+      (manualForHost && visibleKinds.includes(manualForHost) ? manualForHost : null) ??
+      pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
+    if (hostChanged) {
+      const next = pickFallback()
+      if (next && next !== kind) setKind(next)
       return
     }
-    // Preserve an explicit user selection while live preflight is still in flight
-    // so stale cached host capabilities never overwrite a newly installed CLI.
-    if (isManualForHost && preflightPending) return
-    const next = pickDefaultAgentKind(visibleKinds, readLastKindForHost(local, hostId), unknownKinds)
-    if (next && next !== kind) setKind(next)
-  }, [activeHostId, visibleKinds, unknownKinds, kind, preflightPending, waitingPreflight])
+    // Once this host's check is done, the selected kind is always one that is shown.
+    // While still pending, switch away only if the selected kind is confirmed missing
+    // and wasn't picked by hand for this host.
+    if (!visibleKinds.includes(kind)) {
+      const kindConfirmedGone =
+        effectiveHostAgents?.[kind] === 'missing' || effectiveHostAgents?.[kind] === 'broken'
+      if (!preflightPending || (kindConfirmedGone && manualForHost !== kind)) {
+        const next = pickFallback()
+        if (next && next !== kind) setKind(next)
+      }
+    }
+  }, [activeHostId, visibleKinds, unknownKinds, kind, effectiveHostAgents, waitingPreflight, preflightPending])
   const [modelChoice, setModelChoice] = useState<string>('')
   const [customModel, setCustomModel] = useState<string>('')
   const [effortChoice, setEffortChoice] = useState<string>('')
@@ -874,14 +958,26 @@ export function NewAgentDialog({
     data: AgentLaunchInfoResponse,
     seq: number,
     startAuthGen: number,
+    targetHostId: number,
   ) => {
-    if (mountedRef.current && authGen() === startAuthGen && seq === launchInfoSeq.current) {
+    if (!mountedRef.current || authGen() !== startAuthGen) return
+    if (targetHostId > 0) {
+      const lastSeq = lastAppliedSeqByHostRef.current[targetHostId] ?? 0
+      if (seq < lastSeq) return
+      lastAppliedSeqByHostRef.current[targetHostId] = seq
+    }
+    const pre = data.preflight
+    if (pre && !pre.preflight_failed) {
+      updateHostCapsRecord(targetHostId, pre.agents, pre.checked_at)
+    }
+    if (seq === launchInfoSeq.current) {
       launchInfoLoadedRef.current = { sig, data }
-      setLaunchInfo(data)
+      setLaunchInfoRec({ hostId: targetHostId, data })
     }
   }
   const runLaunchInfoFetch = (
     targetSessId: string,
+    targetHostId: number,
     checkDir: string,
     refreshTick: number,
     seq: number,
@@ -897,12 +993,8 @@ export function NewAgentDialog({
       const fetched = api<AgentLaunchInfoResponse>('GET', `/api/sessions/${targetSessId}/agent-launch-info?${params.toString()}`, undefined, {
         timeoutMs: 4000,
       })
-        .catch((): AgentLaunchInfoResponse => ({
-          // Never block dialog or launch when config/preflight lookup fails;
-          // mark preflight_failed so stale cached missing caps (>5m) don't block.
-          preflight: { dir_ok: true, backend_ok: true, preflight_failed: true },
-          inferred_from_config: true,
-        }))
+        .then((res) => normalizeLaunchInfoResponse(res))
+        .catch(() => normalizeLaunchInfoResponse(null))
         .finally(() => {
           if (launchInfoInFlightRef.current?.promise === fetched) {
             launchInfoInFlightRef.current = null
@@ -912,14 +1004,14 @@ export function NewAgentDialog({
       rawPromise = fetched
     }
     return rawPromise.then((res) => {
-      applyLaunchInfoResult(sig, res, seq, startAuthGen)
+      applyLaunchInfoResult(sig, res, seq, startAuthGen, targetHostId)
       return res
     })
   }
   useEffect(() => {
     const seq = ++launchInfoSeq.current
     const checkDir = dir.trim() || '~/'
-    setLaunchInfo(null)
+    setLaunchInfoRec(null)
     launchInfoLoadedRef.current = null
     if (launchInfoTimerRef.current !== null) {
       clearTimeout(launchInfoTimerRef.current)
@@ -932,11 +1024,12 @@ export function NewAgentDialog({
       return
     }
     const startAuthGen = authGen()
+    const targetHostId = sessHostId
     let alive = true
     const timer = setTimeout(() => {
       launchInfoTimerRef.current = null
       if (!alive) return
-      void runLaunchInfoFetch(sessId, checkDir, launchInfoRefreshTick, seq, startAuthGen)
+      void runLaunchInfoFetch(sessId, targetHostId, checkDir, launchInfoRefreshTick, seq, startAuthGen)
     }, 180)
     launchInfoTimerRef.current = timer
     return () => {
@@ -944,7 +1037,7 @@ export function NewAgentDialog({
       clearTimeout(timer)
       if (launchInfoTimerRef.current === timer) launchInfoTimerRef.current = null
     }
-  }, [sessId, dir, tab, launchInfoRefreshTick])
+  }, [sessId, sessHostId, dir, tab, launchInfoRefreshTick])
   const hostLaunchModel = launchInfo?.models?.[kind]
   const hostConfigModelRaw = (hostLaunchModel?.model ?? '').trim()
   const hostConfigEffortRaw = (hostLaunchModel?.effort ?? '').trim()
@@ -971,14 +1064,9 @@ export function NewAgentDialog({
   // already apply fresh-probe / live-preflight precedence and treat expired >5m
   // cache as unknown) so a missing kind can never be submitted during a forced
   // preflight refresh right after Recheck.
-  const selectedKindMissing =
+  // (Never the folder's own answer directly: it can be older than that.)
+  const preflightKindMissing =
     effectiveHostAgents?.[kind] === 'missing' || effectiveHostAgents?.[kind] === 'broken'
-  const preflightKindMissing = !!(
-    selectedKindMissing ||
-    (launchInfo?.preflight &&
-      !launchInfo.preflight.preflight_failed &&
-      (launchInfo.preflight.agents?.[kind] === 'missing' || launchInfo.preflight.agents?.[kind] === 'broken'))
-  )
   const preflightBlocksSubmit =
     tab === 'new' && (!!preflightDirWarn || !!preflightBackendWarn || preflightKindMissing)
   useEffect(() => {
@@ -2404,6 +2492,7 @@ export function NewAgentDialog({
         }
         const preflightPromise = runLaunchInfoFetch(
           snap.preflightSessId,
+          snap.hostId,
           snap.useDir,
           snap.refreshTick,
           launchInfoSeq.current,
@@ -2427,22 +2516,18 @@ export function NewAgentDialog({
           if (pre && !pre.preflight_failed) {
             const dirBlocked = !pre.dir_ok
             const backendBlocked = !snap.createKind && !pre.backend_ok
-            const latestHostCaps = availHostsRef.current.find((h) => h.id === snap.hostId)?.capabilities
-            const merged = mergePreflightAgents(
-              latestHostCaps?.agents,
-              pre,
-              latestHostCaps?.checked_at,
+            const latest = newestHostCaps(
+              hostCapsByIdRef.current,
+              snap.hostId,
+              availHostsRef.current.find((h) => h.id === snap.hostId)?.capabilities,
             )
-            const kindBlocked =
-              merged?.[snap.useKind] === 'missing' ||
-              merged?.[snap.useKind] === 'broken' ||
-              pre.agents?.[snap.useKind] === 'missing' ||
-              pre.agents?.[snap.useKind] === 'broken'
+            const merged = mergePreflightAgents(latest.agents ?? undefined, pre, latest.checkedAt)
+            const kindBlocked = merged?.[snap.useKind] === 'missing' || merged?.[snap.useKind] === 'broken'
             if (dirBlocked || backendBlocked || kindBlocked) {
               // Guarantee the blocking preflight result is rendered in the UI
               // even if an older in-flight promise was reused or seq changed.
               launchInfoLoadedRef.current = { sig: expectedSig, data: raced.data }
-              setLaunchInfo(raced.data)
+              setLaunchInfoRec({ hostId: snap.hostId, data: raced.data })
               if (!dirBlocked && !backendBlocked && kindBlocked) {
                 setPreflightBlockedKind(snap.useKind)
               }
@@ -2916,10 +3001,16 @@ export function NewAgentDialog({
       )}
     </div>
   )
+  const markKindPickedManually = (k: Kind) => {
+    pinnedInitialKindRef.current = false
+    setPinnedInitialKind(null)
+    const targetHostId = activeHostId || -1
+    manualKindByHostRef.current[targetHostId] = k
+    setManualKindByHost((prev) => (prev[targetHostId] === k ? prev : { ...prev, [targetHostId]: k }))
+  }
   const selectKind = (k: Kind) => {
     cancelPendingStart()
-    pinnedInitialKindRef.current = false
-    manualKindHost.current = activeHostId || -1
+    markKindPickedManually(k)
     setKind(k)
   }
   const onKindKey = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -3128,12 +3219,16 @@ export function NewAgentDialog({
       : matchedHostChoice
         ? matchedHostChoice.value
         : hostConfigModelRaw
-  const hostModelFromEnv = kind === 'claude' && (hostLaunchModel?.source === 'env' || !!hostLaunchModel?.model_env)
+  const hostModelFromEnv = hostLaunchModel?.source === 'env' || (kind === 'claude' && !!hostLaunchModel?.model_env)
   const hostModelOriginLabel = !hostModelDisplay
     ? ''
     : hostModelFromEnv
       ? t('newAgent.fromEnvVar')
-      : t('newAgent.fromHostConfig')
+      : hostLaunchModel?.source === 'default'
+        ? t('newAgent.fromAgentDefault', { agent: t(`newAgent.kind.${kind}`) })
+        : hostLaunchModel?.source === 'recent'
+          ? t('newAgent.fromLastUsed')
+          : t('newAgent.fromHostConfig')
   const hostModelTooltip = (() => {
     if (!hostModelDisplay) return undefined
     const rawSuffix = hostConfigModelRaw && hostConfigModelRaw !== hostModelDisplay ? ` (${hostConfigModelRaw})` : ''
@@ -3149,7 +3244,7 @@ export function NewAgentDialog({
     : modelChoice
   const selectedAliasMap =
     kind === 'claude' && modelChoice !== '' && modelChoice !== CUSTOM_MODEL
-      ? resolveClaudeAliasModel(modelChoice, hostLaunchModel?.alias_models)
+      ? resolveClaudeAliasModel(modelChoice, hostLaunchModel?.alias_models, hostLaunchModel?.alias_targets)
       : null
   const selectedAliasMapped = !!selectedAliasMap?.mappedByEnv
   const selectedAliasActualDisplay = selectedAliasMapped ? formatClaudeModelDisplay(selectedAliasMap!.actualModel) : ''
@@ -3165,6 +3260,7 @@ export function NewAgentDialog({
 
   const selectModelValue = (v: string) => {
     cancelPendingStart()
+    if (v !== '') markKindPickedManually(kind)
     setModelChoice(v)
     if (v === CUSTOM_MODEL) {
       requestAnimationFrame(() => customModelInput.current?.focus())
@@ -3265,7 +3361,7 @@ export function NewAgentDialog({
         cachedModels.forEach((m, idx) => {
           const display = m.label || m.value
           const autoNote = kind === 'devin' && m.value.toLowerCase() === 'adaptive' ? t('newAgent.modelAutoSelect') : ''
-          const aliasMap = kind === 'claude' ? resolveClaudeAliasModel(m.value, hostLaunchModel?.alias_models) : null
+          const aliasMap = kind === 'claude' ? resolveClaudeAliasModel(m.value, hostLaunchModel?.alias_models, hostLaunchModel?.alias_targets) : null
           const isMapped = !!aliasMap?.mappedByEnv
           const actualDisp = isMapped ? formatClaudeModelDisplay(aliasMap!.actualModel) : ''
           const runsNote = isMapped ? t('newAgent.modelRunsActual', { model: actualDisp }) : ''
@@ -3320,10 +3416,14 @@ export function NewAgentDialog({
         ? t('newAgent.fromHostConfig')
         : effortState.defaultOrigin === 'model'
           ? t('newAgent.effortModelDefault')
-          : ''
+          : effortState.defaultOrigin === 'default'
+            ? t('newAgent.fromAgentDefault', { agent: t(`newAgent.kind.${kind}`) })
+            : effortState.defaultOrigin === 'recent'
+              ? t('newAgent.fromLastUsed')
+              : ''
   const effortDefaultDisplay = effortState.defaultEffort
     ? effortName(effortState.defaultEffort)
-    : t(modelChoice === '' ? 'newAgent.modelDefault' : 'newAgent.effortModelDefault')
+    : t(modelChoice === '' || effortState.followHostFallback ? 'newAgent.modelDefault' : 'newAgent.effortModelDefault')
   const effortDefaultTooltip = (() => {
     if (effortState.defaultOrigin === 'env' && effortState.defaultEnvVar) {
       return `${effortDefaultDisplay} — ${t('newAgent.fromEnvVarNamed', { name: effortState.defaultEnvVar })}`
@@ -3414,7 +3514,9 @@ export function NewAgentDialog({
   const effortTriggerContent = effortState.disabled ? (
     <span className="new-agent-effort-val">
       <span className="new-agent-model-val-text">
-        {effortState.disabledReason === 'unsupported' ? t('newAgent.effortUnsupported') : t('newAgent.modelDefault')}
+        {effortState.disabledReason === 'unsupported'
+          ? t('newAgent.effortUnsupported')
+          : t('newAgent.effortPickModelFirst')}
       </span>
     </span>
   ) : effortChoice !== '' ? (
@@ -3500,6 +3602,7 @@ export function NewAgentDialog({
                 popMinWidth={280}
                 onChange={(v) => {
                   cancelPendingStart()
+                  if (v !== '') markKindPickedManually(kind)
                   setEffortChoice(v)
                 }}
               />
@@ -3522,6 +3625,7 @@ export function NewAgentDialog({
               placeholder={t('newAgent.modelInputPlaceholder')}
               onChange={(e) => {
                 cancelPendingStart()
+                if (e.target.value.trim()) markKindPickedManually(kind)
                 setCustomModel(e.target.value)
               }}
             />
@@ -3533,7 +3637,7 @@ export function NewAgentDialog({
           </>
         )}
         {effortDisabledReasonText && (
-          <p id="new-agent-effort-hint" className="hint">{effortDisabledReasonText}</p>
+          <span id="new-agent-effort-hint" className="sr-only">{effortDisabledReasonText}</span>
         )}
         {refreshNotice && (
           <p className="hint new-agent-model-notice" role="status">
@@ -3644,6 +3748,7 @@ export function NewAgentDialog({
     if (nextId === sid) return
     cancelPendingStart()
     setTerminalUserPicked(true)
+    hostPickedRef.current = true
     if (hostScopedExisting.length === 1 && newMuxOptions.length === 0) recoverSessionFocusRef.current = true
     invalidateHistoryEpoch(true)
     const nextCreate = newSessionKindOf(nextId)
@@ -4326,6 +4431,7 @@ export function NewAgentDialog({
                           onChange={(val) => {
                             cancelPendingStart()
                             setTerminalUserPicked(true)
+                            hostPickedRef.current = true
                             const nextHostId = Number(val)
                             if (nextHostId > 0) {
                               setNewHostId(nextHostId)

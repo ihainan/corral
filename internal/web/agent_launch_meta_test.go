@@ -90,24 +90,24 @@ func TestAgentConfigParsingAllCLIs(t *testing.T) {
 		}
 
 		// Project settings.json overrides user settings.json
-		// (claude-opus-5-5 ignores top-level effortLevel -> medium model default)
+		// (project effortLevel applies to claude-opus-5-5; only user-level effortLevel is ignored)
 		writeTestFile(t, filepath.Join(proj, ".claude", "settings.json"), `{
 			"model": "claude-opus-5-5",
 			"effortLevel": "high"
 		}`)
 		_, info, _ = runLaunchInfoScriptLocally(t, home, proj, "", "", "", false, nil)
-		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "medium" || info.Models["claude"].EffortSource != "model" {
+		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "high" || info.Models["claude"].EffortSource != "config" || info.Models["claude"].ProjectEffort != "high" {
 			t.Fatalf("claude project override: got %+v", info.Models["claude"])
 		}
 
 		// Project settings.local.json overrides project settings.json
-		// (alias opus resolves to claude-opus-5-5, top-level effortLevel max ignored -> medium)
+		// (local effortLevel max also applies to claude-opus-5-5)
 		writeTestFile(t, filepath.Join(proj, ".claude", "settings.local.json"), `{
 			"model": "opus",
 			"effortLevel": "max"
 		}`)
 		_, info, _ = runLaunchInfoScriptLocally(t, home, proj, "", "", "", false, nil)
-		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "medium" || info.Models["claude"].EffortSource != "model" {
+		if info.Models["claude"].Model != "claude-opus-5-5" || info.Models["claude"].Effort != "max" || info.Models["claude"].EffortSource != "config" || info.Models["claude"].ProjectEffort != "max" {
 			t.Fatalf("claude local override: got %+v", info.Models["claude"])
 		}
 		goRes = readLocalAgentConfigs(home, proj, nil)
@@ -131,15 +131,16 @@ func TestAgentConfigParsingAllCLIs(t *testing.T) {
 			t.Fatalf("go env override mismatch: go=%+v py=%+v", goRes["claude"], info.Models["claude"])
 		}
 
-		// "default" model must not be shown
+		// "model": "default" means the same as not set -> resolves to account-type default Opus 5.5
 		homeDef := t.TempDir()
 		writeTestFile(t, filepath.Join(homeDef, ".claude", "settings.json"), `{"model": "default", "effortLevel": "default"}`)
 		_, info, _ = runLaunchInfoScriptLocally(t, homeDef, homeDef, "", "", "", false, nil)
-		if _, exists := info.Models["claude"]; exists {
-			t.Fatalf("default model/effort should be omitted, got %+v", info.Models["claude"])
+		gotDef := info.Models["claude"]
+		if gotDef.Model != "claude-opus-5-5" || gotDef.Source != "default" || gotDef.Effort != "medium" || gotDef.EffortSource != "model" {
+			t.Fatalf("default model/effort should resolve to account-type default, got %+v", gotDef)
 		}
-		if _, exists := readLocalAgentConfigs(homeDef, homeDef, nil)["claude"]; exists {
-			t.Fatalf("go parser should omit default model/effort")
+		if goDef := readLocalAgentConfigs(homeDef, homeDef, nil)["claude"]; !reflect.DeepEqual(goDef, gotDef) {
+			t.Fatalf("go parser default mismatch: go=%+v py=%+v", goDef, gotDef)
 		}
 	})
 
@@ -1620,25 +1621,32 @@ func TestClaudeLaunchModelAndEffortMatrix(t *testing.T) {
 			wantEffSrc:   "config",
 		},
 		{
-			// (Claude Code then picks the model itself, and the newest ones ignore this setting: no level is claimed.)
-			name:   "no model configured leaves the top effortLevel out",
-			global: `{"effortLevel":"high","modelSettings":{"claude-opus-5-5":{"effortLevel":"low"}}}`,
+			// Real-host case: no model configured -> account-type default Opus 5.5,
+			// with modelSettings["claude-opus-5-5"] overriding user effortLevel.
+			name:       "no model configured resolves to Opus 5.5 default with modelSettings effort",
+			global:     `{"effortLevel":"high","modelSettings":{"claude-opus-5-5":{"effortLevel":"low"}}}`,
+			wantModel:  "claude-opus-5-5",
+			wantEff:    "low",
+			wantSrc:    "default",
+			wantEffSrc: "config",
 		},
 		{
-			name:       "no model configured keeps the level of the environment variable",
+			name:       "no model configured keeps the level of the environment variable on Opus 5.5 default",
 			global:     `{"effortLevel":"high"}`,
 			shellEnv:   map[string]string{"CLAUDE_CODE_EFFORT_LEVEL": "max"},
+			wantModel:  "claude-opus-5-5",
 			wantEff:    "max",
-			wantSrc:    "env",
+			wantSrc:    "default",
 			wantEffSrc: "env",
 			wantEffEnv: "CLAUDE_CODE_EFFORT_LEVEL",
 		},
 		{
-			name:      "no model configured keeps empty model while preserving alias map",
-			global:    `{"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-opus-5-5"}}`,
-			wantModel: "",
-			wantEff:   "",
-			wantSrc:   "",
+			name:       "no model configured resolves default Opus 5.5 while preserving alias map",
+			global:     `{"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-opus-5-5"}}`,
+			wantModel:  "claude-opus-5-5",
+			wantEff:    "medium",
+			wantSrc:    "default",
+			wantEffSrc: "model",
 		},
 	}
 
@@ -1728,4 +1736,1151 @@ exec /bin/sh -c "$1"
 			t.Fatalf("expected inherited DEFAULT_*_MODEL cleared by login shell unset, got %+v", got)
 		}
 	})
+}
+
+func runConfigPyWithManagedDir(t *testing.T, home, dir, managedDir string, extraEnv []string) (string, AgentLaunchInfo, bool) {
+	t.Helper()
+	nonce := "managedtest98765"
+	pySrc := strings.Replace(agentConfigReadPy, "CLAUDE_MANAGED_DIR = '/etc/claude-code'", "CLAUDE_MANAGED_DIR = "+strconvQuotePy(managedDir), 1)
+	cmd := exec.Command("python3", "-I", "-c", pySrc, nonce, dir)
+	env := []string{
+		"HOME=" + home,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+	}
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3 -I failed: %v\nout=%s", err, string(out))
+	}
+	fullOut := nonce + " dir=ok\n" + string(out) + "\n" + nonce + " done=1\n"
+	info, ok := parseAgentLaunchInfoOutput(fullOut, nonce, "", nil, 1700000500)
+	return string(out), info, ok
+}
+
+func strconvQuotePy(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestClaudeEffortSharedTable(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	raw, err := os.ReadFile(filepath.Join("testdata", "claude_effort_cases.json"))
+	if err != nil {
+		t.Fatalf("read shared effort table: %v", err)
+	}
+	var cases []struct {
+		Name           string            `json:"name"`
+		Model          string            `json:"model"`
+		EnvEffort      string            `json:"env_effort"`
+		ModelEfforts   map[string]string `json:"model_efforts"`
+		ProjectEffort  string            `json:"project_effort"`
+		UserEffort     string            `json:"user_effort"`
+		MaxEffort      string            `json:"max_effort"`
+		AliasModels    map[string]string `json:"alias_models"`
+		WantHostEffort string            `json:"want_host_effort"`
+		WantHostOrigin string            `json:"want_host_origin"`
+		WantEffort     string            `json:"want_effort"`
+		WantOrigin     string            `json:"want_origin"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("unmarshal shared effort table: %v", err)
+	}
+	if len(cases) < 20 {
+		t.Fatalf("expected rich shared effort table, got %d cases", len(cases))
+	}
+
+	aliasEnvMap := map[string]string{
+		"fable":  "ANTHROPIC_DEFAULT_FABLE_MODEL",
+		"opus":   "ANTHROPIC_DEFAULT_OPUS_MODEL",
+		"sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
+		"haiku":  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+	}
+
+	for _, c := range cases {
+		t.Run(c.Name, func(t *testing.T) {
+			home := t.TempDir()
+			proj := filepath.Join(home, "proj")
+			if err := os.MkdirAll(proj, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			userDoc := map[string]any{"model": c.Model}
+			if c.UserEffort != "" {
+				userDoc["effortLevel"] = c.UserEffort
+			}
+			if len(c.ModelEfforts) > 0 {
+				ms := map[string]any{}
+				for mk, me := range c.ModelEfforts {
+					ms[mk] = map[string]any{"effortLevel": me}
+				}
+				userDoc["modelSettings"] = ms
+			}
+			ub, _ := json.Marshal(userDoc)
+			writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), string(ub))
+
+			if c.ProjectEffort != "" || c.MaxEffort != "" {
+				pdoc := map[string]any{}
+				if c.ProjectEffort != "" {
+					pdoc["effortLevel"] = c.ProjectEffort
+				}
+				if c.MaxEffort != "" {
+					pdoc["maxEffortLevel"] = c.MaxEffort
+				}
+				pb, _ := json.Marshal(pdoc)
+				writeTestFile(t, filepath.Join(proj, ".claude", "settings.json"), string(pb))
+			}
+
+			shellEnv := map[string]string{}
+			var extraEnv []string
+			if c.EnvEffort != "" {
+				shellEnv["CLAUDE_CODE_EFFORT_LEVEL"] = c.EnvEffort
+				extraEnv = append(extraEnv, "CLAUDE_CODE_EFFORT_LEVEL="+c.EnvEffort)
+			}
+			for ak, av := range c.AliasModels {
+				if ek, ok := aliasEnvMap[ak]; ok {
+					shellEnv[ek] = av
+					extraEnv = append(extraEnv, ek+"="+av)
+				}
+			}
+
+			_, info, ok := runLaunchInfoScriptLocally(t, home, proj, "", "", "", false, extraEnv)
+			if !ok {
+				t.Fatalf("script parse failed")
+			}
+			got := info.Models["claude"]
+			wantEff := c.WantEffort
+			if c.WantHostEffort != "" {
+				wantEff = c.WantHostEffort
+			}
+			wantOrg := c.WantOrigin
+			if c.WantHostOrigin != "" {
+				wantOrg = c.WantHostOrigin
+			}
+			if got.Effort != wantEff || got.EffortSource != wantOrg {
+				t.Fatalf("py mismatch: got effort=%q origin=%q, want effort=%q origin=%q (full=%+v)",
+					got.Effort, got.EffortSource, wantEff, wantOrg, got)
+			}
+			goGot := readLocalAgentConfigs(home, proj, shellEnv)["claude"]
+			if !reflect.DeepEqual(goGot, got) {
+				t.Fatalf("go ref vs py mismatch:\ngo=%+v\npy=%+v", goGot, got)
+			}
+		})
+	}
+}
+
+func TestPartADefaultModelResolution(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+
+	t.Run("Claude measured real-host case: no model + modelSettings high + user effortLevel high", func(t *testing.T) {
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{
+			"effortLevel": "high",
+			"modelSettings": {
+				"claude-opus-5-5": { "effortLevel": "high" }
+			}
+		}`)
+		_, info, ok := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		got := info.Models["claude"]
+		if got.Model != "claude-opus-5-5" || got.Source != "default" || got.Effort != "high" || got.EffortSource != "config" {
+			t.Fatalf("real-host case mismatch: got %+v", got)
+		}
+		if goGot := readLocalAgentConfigs(home, home, nil)["claude"]; !reflect.DeepEqual(goGot, got) {
+			t.Fatalf("go vs py mismatch: go=%+v py=%+v", goGot, got)
+		}
+	})
+
+	t.Run("Claude project model=default clears user model and falls back to account default", func(t *testing.T) {
+		home := t.TempDir()
+		proj := filepath.Join(home, "proj")
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model":"sonnet"}`)
+		writeTestFile(t, filepath.Join(proj, ".claude", "settings.json"), `{"model":"default"}`)
+		_, info, ok := runLaunchInfoScriptLocally(t, home, proj, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		got := info.Models["claude"]
+		if got.Model != "claude-opus-5-5" || got.Source != "default" || got.Effort != "medium" || got.EffortSource != "model" {
+			t.Fatalf("project model=default mismatch: got %+v", got)
+		}
+		if goGot := readLocalAgentConfigs(home, proj, nil)["claude"]; !reflect.DeepEqual(goGot, got) {
+			t.Fatalf("go vs py mismatch: go=%+v py=%+v", goGot, got)
+		}
+	})
+
+	t.Run("Claude ANTHROPIC_DEFAULT_MODEL precedence, settings env win, and ignored values", func(t *testing.T) {
+		home := t.TempDir()
+		installFakeClaudeVersion(t, home, "2.1.348")
+		// Shell ANTHROPIC_DEFAULT_MODEL applies when no model in settings
+		_, info, _ := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{
+			"ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5",
+		})
+		got := info.Models["claude"]
+		if got.Model != "claude-sonnet-5" || got.Source != "env" || got.ModelEnv != "ANTHROPIC_DEFAULT_MODEL" || got.Effort != "high" || got.EffortSource != "model" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL shell mismatch: got %+v", got)
+		}
+
+		// Settings env ANTHROPIC_DEFAULT_MODEL beats shell env
+		writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), `{
+			"env": {"ANTHROPIC_DEFAULT_MODEL": "sonnet"}
+		}`)
+		_, info, _ = runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{
+			"ANTHROPIC_DEFAULT_MODEL=claude-opus-4-7",
+		})
+		got = info.Models["claude"]
+		if got.Model != "claude-sonnet-5-5" || got.Source != "env" || got.ModelEnv != "ANTHROPIC_DEFAULT_MODEL" || got.Effort != "medium" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL settings env mismatch: got %+v", got)
+		}
+
+		// Ignored values (default, inherit, opusplan, haiku) fall back to account default Opus 5.5
+		for _, ignored := range []string{"default", "inherit", "opusplan", "haiku", "haiku[1m]"} {
+			h2 := t.TempDir()
+			installFakeClaudeVersion(t, h2, "2.1.348")
+			_, info2, _ := runLaunchInfoScriptLocally(t, h2, h2, "", "", "", false, []string{
+				"ANTHROPIC_DEFAULT_MODEL=" + ignored,
+			})
+			g2 := info2.Models["claude"]
+			if g2.Model != "claude-opus-5-5" || g2.Source != "default" || g2.ModelEnv != "" {
+				t.Fatalf("ANTHROPIC_DEFAULT_MODEL=%q should be ignored and fall back to Opus 5.5 default, got %+v", ignored, g2)
+			}
+		}
+	})
+
+	t.Run("Claude Microsoft Foundry and ANTHROPIC_DEFAULT_OPUS/SONNET_MODEL", func(t *testing.T) {
+		home := t.TempDir()
+		installFakeClaudeVersion(t, home, "2.1.348")
+		_, info, _ := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{
+			"CLAUDE_CODE_USE_FOUNDRY=1",
+		})
+		got := info.Models["claude"]
+		if got.Model != "claude-sonnet-5-5" || got.Source != "default" || got.Effort != "medium" || got.EffortSource != "model" {
+			t.Fatalf("Foundry default mismatch: got %+v", got)
+		}
+
+		// Foundry + ANTHROPIC_DEFAULT_SONNET_MODEL
+		_, info, _ = runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{
+			"CLAUDE_CODE_USE_FOUNDRY=1",
+			"ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5",
+		})
+		got = info.Models["claude"]
+		if got.Model != "claude-sonnet-5" || got.Source != "env" || got.ModelEnv != "ANTHROPIC_DEFAULT_SONNET_MODEL" {
+			t.Fatalf("Foundry + DEFAULT_SONNET mismatch: got %+v", got)
+		}
+
+		// Standard account + ANTHROPIC_DEFAULT_OPUS_MODEL
+		_, info, _ = runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{
+			"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-7",
+		})
+		got = info.Models["claude"]
+		if got.Model != "claude-opus-4-7" || got.Source != "env" || got.ModelEnv != "ANTHROPIC_DEFAULT_OPUS_MODEL" || got.Effort != "xhigh" || got.EffortSource != "model" {
+			t.Fatalf("Standard + DEFAULT_OPUS mismatch: got %+v", got)
+		}
+	})
+
+	t.Run("state files grown past 1 MiB are still read", func(t *testing.T) {
+		home := t.TempDir()
+		pad := strings.Repeat("x", 2<<20)
+		writeTestFile(t, filepath.Join(home, ".claude.json"), `{"orgModelDefaultCache": null, "history": "`+pad+`"}`)
+		writeTestFile(t, filepath.Join(home, ".codex", "models_cache.json"), `{"models":[{"slug":"gpt-6.3-astra","visibility":"list","priority":1,"default_reasoning_level":"medium","base_instructions":"`+pad+`"}]}`)
+		_, info, ok := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, nil)
+		if !ok {
+			t.Fatal("parse failed")
+		}
+		if got := info.Models["claude"]; got.Model != "claude-opus-5-5" || got.Source != "default" {
+			t.Fatalf("claude with a 2 MiB state file: got %+v", got)
+		}
+		if got := info.Models["codex"]; got.Model != "gpt-6.3-astra" || got.Source != "default" {
+			t.Fatalf("codex with a 2 MiB models cache: got %+v", got)
+		}
+	})
+
+	t.Run("Claude ~/.claude.json orgModelDefaultCache guard and zero secret leakage", func(t *testing.T) {
+		// null orgModelDefaultCache on personal account -> shows default, never leaks account fields
+		homeNull := t.TempDir()
+		writeTestFile(t, filepath.Join(homeNull, ".claude.json"), `{
+			"orgModelDefaultCache": null,
+			"oauthAccount": {
+				"accountUuid": "acct-secret-uuid-999",
+				"emailAddress": "private-user@example.com",
+				"organizationUuid": "org-secret-123"
+			}
+		}`)
+		rawOut, info, ok := runLaunchInfoScriptLocally(t, homeNull, homeNull, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		for _, secret := range []string{"acct-secret-uuid-999", "private-user@example.com", "org-secret-123", "oauthAccount", "orgModelDefaultCache"} {
+			if strings.Contains(rawOut, secret) {
+				t.Fatalf("~/.claude.json secret %q leaked to stdout: %s", secret, rawOut)
+			}
+		}
+		if got := info.Models["claude"]; got.Model != "claude-opus-5-5" || got.Source != "default" {
+			t.Fatalf("personal null orgModelDefaultCache should show Opus 5.5 default, got %+v", got)
+		}
+
+		// non-null orgModelDefaultCache -> do not guess (Follow host config), blocks ANTHROPIC_DEFAULT_MODEL too
+		homeOrg := t.TempDir()
+		writeTestFile(t, filepath.Join(homeOrg, ".claude.json"), `{
+			"orgModelDefaultCache": {"model": "claude-org-secret-9", "fetchedAt": 1700000000},
+			"oauthAccount": {"emailAddress": "enterprise-secret@corp.example"}
+		}`)
+		rawOut, info, ok = runLaunchInfoScriptLocally(t, homeOrg, homeOrg, "", "", "", false, []string{
+			"ANTHROPIC_DEFAULT_MODEL=claude-opus-4-7",
+		})
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		for _, secret := range []string{"enterprise-secret@corp.example", "orgModelDefaultCache", "claude-org-secret-9"} {
+			if strings.Contains(rawOut, secret) {
+				t.Fatalf("~/.claude.json org data %q leaked to stdout: %s", secret, rawOut)
+			}
+		}
+		if got := info.Models["claude"]; got.Model != "" || got.Effort != "" {
+			t.Fatalf("non-null orgModelDefaultCache must not guess model, got %+v", got)
+		}
+		if goGot := readLocalAgentConfigs(homeOrg, homeOrg, map[string]string{"ANTHROPIC_DEFAULT_MODEL": "claude-opus-4-7"})["claude"]; goGot.Model != "" {
+			t.Fatalf("go ref non-null orgModelDefaultCache must not guess model, got %+v", goGot)
+		}
+
+		// Explicit model in settings still works even when orgModelDefaultCache is non-null
+		writeTestFile(t, filepath.Join(homeOrg, ".claude", "settings.json"), `{"model":"sonnet"}`)
+		_, info, _ = runLaunchInfoScriptLocally(t, homeOrg, homeOrg, "", "", "", false, nil)
+		if got := info.Models["claude"]; got.Model != "claude-sonnet-5-5" || got.Source != "config" {
+			t.Fatalf("explicit settings model should still apply with orgModelDefaultCache, got %+v", got)
+		}
+	})
+
+	t.Run("Claude managed-settings.json availableModels + enforceAvailableModels and managed effortLevel", func(t *testing.T) {
+		home := t.TempDir()
+		managedDir := t.TempDir()
+		writeTestFile(t, filepath.Join(managedDir, "managed-settings.json"), `{
+			"availableModels": ["sonnet", "haiku"],
+			"enforceAvailableModels": true
+		}`)
+		_, info, ok := runConfigPyWithManagedDir(t, home, home, managedDir, []string{"ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5"})
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got := info.Models["claude"]; got.Model != "" {
+			t.Fatalf("enforced availableModels must keep Follow host config, got %+v", got)
+		}
+		goRes := readLocalAgentConfigs(home, home, map[string]string{
+			"__TEST_CLAUDE_MANAGED_DIR": managedDir,
+			"ANTHROPIC_DEFAULT_MODEL":   "claude-sonnet-5",
+		})
+		if goRes["claude"].Model != "" {
+			t.Fatalf("go ref enforced availableModels must keep Follow host config, got %+v", goRes["claude"])
+		}
+
+		// Without enforceAvailableModels: true, default still shows, and managed effortLevel applies to Opus 5.5
+		writeTestFile(t, filepath.Join(managedDir, "managed-settings.json"), `{
+			"availableModels": ["sonnet", "haiku"],
+			"effortLevel": "low"
+		}`)
+		_, info, ok = runConfigPyWithManagedDir(t, home, home, managedDir, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		got := info.Models["claude"]
+		if got.Model != "claude-opus-5-5" || got.Source != "default" || got.Effort != "low" || got.EffortSource != "config" || got.ProjectEffort != "low" {
+			t.Fatalf("managed effortLevel without enforce mismatch: got %+v", got)
+		}
+		goRes = readLocalAgentConfigs(home, home, map[string]string{"__TEST_CLAUDE_MANAGED_DIR": managedDir})
+		if !reflect.DeepEqual(goRes["claude"], got) {
+			t.Fatalf("go vs py managed mismatch: go=%+v py=%+v", goRes["claude"], got)
+		}
+	})
+
+	t.Run("Claude version check from symlink and npm package.json without running claude", func(t *testing.T) {
+		// Symlink target 2.1.279 (< 2.1.280) -> do not claim default
+		homeOld := t.TempDir()
+		oldBin := filepath.Join(homeOld, ".local", "share", "claude", "versions", "2.1.279")
+		writeTestFile(t, oldBin, "#!/bin/sh\nexit 99\n")
+		if err := os.MkdirAll(filepath.Join(homeOld, ".local", "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(oldBin, filepath.Join(homeOld, ".local", "bin", "claude")); err != nil {
+			t.Fatal(err)
+		}
+		_, infoOld, ok := runLaunchInfoScriptLocally(t, homeOld, homeOld, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got := infoOld.Models["claude"]; got.Model != "" {
+			t.Fatalf("Claude < 2.1.280 must not claim account default, got %+v", got)
+		}
+
+		// Symlink target 2.1.280 -> claims default Opus 5.5
+		homeNew := t.TempDir()
+		newBin := filepath.Join(homeNew, ".local", "share", "claude", "versions", "2.1.280")
+		writeTestFile(t, newBin, "#!/bin/sh\nexit 99\n")
+		if err := os.MkdirAll(filepath.Join(homeNew, ".local", "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(newBin, filepath.Join(homeNew, ".local", "bin", "claude")); err != nil {
+			t.Fatal(err)
+		}
+		_, infoNew, _ := runLaunchInfoScriptLocally(t, homeNew, homeNew, "", "", "", false, nil)
+		if got := infoNew.Models["claude"]; got.Model != "claude-opus-5-5" || got.Source != "default" {
+			t.Fatalf("Claude 2.1.280 should claim Opus 5.5 default, got %+v", got)
+		}
+
+		// npm package.json 2.1.279 -> do not claim; 2.1.348 -> claim
+		for _, tc := range []struct {
+			ver       string
+			wantModel string
+		}{
+			{"2.1.279", ""},
+			{"2.1.348", "claude-opus-5-5"},
+		} {
+			hNpm := t.TempDir()
+			pkgDir := filepath.Join(hNpm, "npm", "node_modules", "@anthropic-ai", "claude-code")
+			cliJS := filepath.Join(pkgDir, "cli.js")
+			writeTestFile(t, cliJS, "#!/usr/bin/env node\nprocess.exit(99)\n")
+			writeTestFile(t, filepath.Join(pkgDir, "package.json"), `{"name":"@anthropic-ai/claude-code","version":"`+tc.ver+`"}`)
+			if err := os.MkdirAll(filepath.Join(hNpm, ".local", "bin"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(cliJS, filepath.Join(hNpm, ".local", "bin", "claude")); err != nil {
+				t.Fatal(err)
+			}
+			_, inf, _ := runLaunchInfoScriptLocally(t, hNpm, hNpm, "", "", "", false, nil)
+			if got := inf.Models["claude"]; got.Model != tc.wantModel {
+				t.Fatalf("npm version %s: got model %q, want %q", tc.ver, got.Model, tc.wantModel)
+			}
+		}
+	})
+
+	t.Run("Codex models_cache.json default by priority and visibility=list", func(t *testing.T) {
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(home, ".codex", "models_cache.json"), `{
+			"fetched_at": "2026-12-16T00:00:00Z",
+			"models": [
+				{"slug": "gpt-hidden-0", "visibility": "hide", "priority": 0, "default_reasoning_level": "high"},
+				{"slug": "gpt-6.1-sol", "visibility": "list", "priority": 5, "default_reasoning_level": "low"},
+				{"slug": "gpt-6.3-astra", "visibility": "list", "priority": 1, "default_reasoning_level": "medium"},
+				{"slug": "gpt-6.3-tie", "visibility": "list", "priority": 1, "default_reasoning_level": "high"}
+			]
+		}`)
+		_, info, ok := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		got := info.Models["codex"]
+		if got.Model != "gpt-6.3-astra" || got.Source != "default" || got.Effort != "medium" || got.EffortSource != "model" {
+			t.Fatalf("codex models_cache default mismatch: got %+v", got)
+		}
+		if goGot := readLocalAgentConfigs(home, home, nil)["codex"]; !reflect.DeepEqual(goGot, got) {
+			t.Fatalf("go vs py codex mismatch: go=%+v py=%+v", goGot, got)
+		}
+
+		// config.toml effort without model keeps config effort while taking models_cache default model
+		writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), "model_reasoning_effort = \"xhigh\"\n")
+		_, info, _ = runLaunchInfoScriptLocally(t, home, home, "", "", "", false, nil)
+		got = info.Models["codex"]
+		if got.Model != "gpt-6.3-astra" || got.Source != "default" || got.Effort != "xhigh" || got.EffortSource != "config" {
+			t.Fatalf("codex effort override with models_cache default mismatch: got %+v", got)
+		}
+	})
+
+	t.Run("OpenCode model.json recent[0] + variant and XDG_STATE_HOME", func(t *testing.T) {
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(home, ".local", "state", "opencode", "model.json"), `{
+			"recent": [
+				{"providerID": "anthropic", "modelID": "claude-sonnet-5-5"},
+				{"providerID": "openai", "modelID": "gpt-6.1-sol"}
+			],
+			"variant": {
+				"anthropic/claude-sonnet-5-5": "high"
+			}
+		}`)
+		_, info, ok := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		got := info.Models["opencode"]
+		if got.Model != "anthropic/claude-sonnet-5-5" || got.Source != "recent" || got.Effort != "high" || got.EffortSource != "recent" {
+			t.Fatalf("opencode recent[0] mismatch: got %+v", got)
+		}
+		if goGot := readLocalAgentConfigs(home, home, nil)["opencode"]; !reflect.DeepEqual(goGot, got) {
+			t.Fatalf("go vs py opencode mismatch: go=%+v py=%+v", goGot, got)
+		}
+
+		// XDG_STATE_HOME overrides ~/.local/state
+		xdgState := t.TempDir()
+		writeTestFile(t, filepath.Join(xdgState, "opencode", "model.json"), `{
+			"recent": [{"providerID": "opencode-go", "modelID": "kimi-k3"}],
+			"variant": {"opencode-go/kimi-k3": "medium"}
+		}`)
+		_, info, _ = runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{"XDG_STATE_HOME=" + xdgState})
+		got = info.Models["opencode"]
+		if got.Model != "opencode-go/kimi-k3" || got.Source != "recent" || got.Effort != "medium" || got.EffortSource != "recent" {
+			t.Fatalf("opencode XDG_STATE_HOME mismatch: got %+v", got)
+		}
+		if goGot := readLocalAgentConfigs(home, home, map[string]string{"XDG_STATE_HOME": xdgState})["opencode"]; !reflect.DeepEqual(goGot, got) {
+			t.Fatalf("go vs py opencode XDG mismatch: go=%+v py=%+v", goGot, got)
+		}
+
+		// Explicit opencode.json model beats model.json
+		writeTestFile(t, filepath.Join(home, ".config", "opencode", "opencode.json"), `{"model":"openai/gpt-6.3-astra"}`)
+		_, info, _ = runLaunchInfoScriptLocally(t, home, home, "", "", "", false, []string{"XDG_STATE_HOME=" + xdgState})
+		got = info.Models["opencode"]
+		if got.Model != "openai/gpt-6.3-astra" || got.Source != "config" {
+			t.Fatalf("opencode config model should beat recent[0], got %+v", got)
+		}
+	})
+
+	t.Run("Antigravity without model in settings.json stays omitted (Follow host config)", func(t *testing.T) {
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), `{"colorScheme":"dark"}`)
+		_, info, ok := runLaunchInfoScriptLocally(t, home, home, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if _, exists := info.Models["agy"]; exists {
+			t.Fatalf("agy without model should remain omitted, got %+v", info.Models["agy"])
+		}
+	})
+}
+
+func runConfigPyNoTomllib(t *testing.T, home, dir string, extraEnv []string) (string, AgentLaunchInfo, bool) {
+	t.Helper()
+	nonce := "deadbeef76543210"
+	patchedPy := strings.Replace(agentConfigReadPy, "import tomllib\nexcept Exception:\n    tomllib = None", "import tomllib\nexcept Exception:\n    tomllib = None\ntomllib = None", 1)
+	if patchedPy == agentConfigReadPy {
+		t.Fatalf("failed to patch tomllib = None in agentConfigReadPy")
+	}
+	cmd := exec.Command("python3", "-I", "-c", patchedPy, nonce, dir)
+	env := []string{
+		"HOME=" + home,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+	}
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3 no-tomllib failed: %v\nout=%s", err, string(out))
+	}
+	full := string(out) + "\n" + nonce + " dir=ok\n" + nonce + " done=1\n"
+	info, ok := parseAgentLaunchInfoOutput(full, nonce, "", nil, 1700000000)
+	return string(out), info, ok
+}
+
+func installFakeClaudeVersion(t *testing.T, home, ver string) {
+	t.Helper()
+	vBin := filepath.Join(home, ".local", "share", "claude", "versions", ver)
+	writeTestFile(t, vBin, "#!/bin/sh\n")
+	if err := os.Chmod(vBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(home, ".local", "bin", "claude")
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(linkPath)
+	if err := os.Symlink(vBin, linkPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRound2ReviewFindings(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+
+	// Finding 5: Codex fallback parser (without tomllib) must reject anything it cannot understand
+	// (inline tables, dotted keys, multi-line/unterminated strings, missing profile table, odd lines)
+	// and never fall back to models_cache.json.
+	t.Run("Finding 5: Codex fallback parser without tomllib never guesses", func(t *testing.T) {
+		cacheJSON := `{"models":[{"slug":"gpt-cache-top","visibility":"list","priority":0,"default_reasoning_level":"medium"}]}`
+		badConfigs := []struct {
+			name string
+			toml string
+		}{
+			{
+				name: "inline profile table via dotted key",
+				toml: "profile = \"work\"\nprofiles.work = { model = \"gpt-5\", model_reasoning_effort = \"high\" }\n",
+			},
+			{
+				name: "inline profile table under [profiles]",
+				toml: "profile = \"work\"\n[profiles]\nwork = { model = \"gpt-5\", model_reasoning_effort = \"high\" }\n",
+			},
+			{
+				name: "dotted key profiles.work.model",
+				toml: "profile = \"work\"\nprofiles.work.model = \"gpt-5\"\n",
+			},
+			{
+				name: "profile table not found anywhere",
+				toml: "profile = \"work\"\napproval_policy = \"on-request\"\n",
+			},
+			{
+				name: "unterminated string on model",
+				toml: "model = \"truncated\n",
+			},
+			{
+				name: "multi-line basic string",
+				toml: "description = \"\"\"\nline 2\n\"\"\"\n",
+			},
+			{
+				name: "multi-line literal string",
+				toml: "description = '''\nline 2\n'''\n",
+			},
+			{
+				name: "odd line without equals at top level",
+				toml: "something_weird_without_equals\n",
+			},
+			{
+				name: "odd line inside profile table",
+				toml: "profile = \"work\"\n[profiles.work]\nweird_line\n",
+			},
+			{
+				name: "trailing garbage after quoted string",
+				toml: "model = \"gpt-5\" trailing_junk\n",
+			},
+		}
+		for _, tc := range badConfigs {
+			t.Run(tc.name, func(t *testing.T) {
+				home := t.TempDir()
+				writeTestFile(t, filepath.Join(home, ".codex", "models_cache.json"), cacheJSON)
+				writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), tc.toml)
+				_, info, ok := runConfigPyNoTomllib(t, home, home, nil)
+				if !ok {
+					t.Fatalf("parse failed")
+				}
+				if got, exists := info.Models["codex"]; exists && (got.Model != "" || got.Effort != "") {
+					t.Fatalf("no-tomllib %s must emit no guess, got %+v", tc.name, got)
+				}
+			})
+		}
+
+		// Also with real tomllib: malformed unterminated string must NOT fall back to models_cache.json
+		homeBad := t.TempDir()
+		writeTestFile(t, filepath.Join(homeBad, ".codex", "models_cache.json"), cacheJSON)
+		writeTestFile(t, filepath.Join(homeBad, ".codex", "config.toml"), "model = \"truncated\n")
+		_, infoBad, ok := runLaunchInfoScriptLocally(t, homeBad, homeBad, "", "", "", false, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got, exists := infoBad.Models["codex"]; exists && (got.Model != "" || got.Effort != "") {
+			t.Fatalf("tomllib unterminated string must emit no guess, got %+v", got)
+		}
+
+		// Sanity: valid simple config with [projects."..."] and [profiles.work] STILL works without tomllib
+		homeOk := t.TempDir()
+		writeTestFile(t, filepath.Join(homeOk, ".codex", "models_cache.json"), cacheJSON)
+		writeTestFile(t, filepath.Join(homeOk, ".codex", "config.toml"), `
+approval_policy = "on-request"
+profile = "work" # active profile
+
+[projects."/home/dev/repo"]
+trust_level = "trusted"
+
+[profiles.work]
+model = "gpt-5"
+model_reasoning_effort = "high"
+`)
+		_, infoOk, ok := runConfigPyNoTomllib(t, homeOk, homeOk, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got := infoOk.Models["codex"]; got.Model != "gpt-5" || got.Effort != "high" {
+			t.Fatalf("no-tomllib valid profile config mismatch: got %+v", got)
+		}
+	})
+
+	// Finding 6: Claude Code version threshold table (ANTHROPIC_DEFAULT_MODEL >= 2.1.236,
+	// Foundry default & sonnet/opus aliases >= 2.1.332, unknown version -> no model for either,
+	// fable >= 2.1.321, sonnet >= 2.1.284, haiku >= 2.1.293, opus >= 2.1.280).
+	t.Run("Finding 6: Claude Code version threshold table", func(t *testing.T) {
+		// Foundry on 2.1.300 (< 2.1.332) -> no model
+		h300 := t.TempDir()
+		installFakeClaudeVersion(t, h300, "2.1.300")
+		_, inf, _ := runLaunchInfoScriptLocally(t, h300, h300, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "" || got.Effort != "" {
+			t.Fatalf("Foundry 2.1.300 default must emit no model/effort, got %+v", got)
+		}
+
+		// Foundry on unknown version (None) -> no model (both default and sonnet/opus aliases)
+		hNone := t.TempDir()
+		_, inf, _ = runLaunchInfoScriptLocally(t, hNone, hNone, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("Foundry unknown version default must emit no model, got %+v", got)
+		}
+		writeTestFile(t, filepath.Join(hNone, ".claude", "settings.json"), `{"model":"sonnet"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, hNone, hNone, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("Foundry unknown version sonnet alias must emit no model, got %+v", got)
+		}
+		writeTestFile(t, filepath.Join(hNone, ".claude", "settings.json"), `{"model":"opus"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, hNone, hNone, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("Foundry unknown version opus alias must emit no model, got %+v", got)
+		}
+
+		// Foundry on 2.1.332 -> Sonnet 5.5 default, Opus 5.5 for opus alias
+		h332 := t.TempDir()
+		installFakeClaudeVersion(t, h332, "2.1.332")
+		_, inf, _ = runLaunchInfoScriptLocally(t, h332, h332, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if got := inf.Models["claude"]; got.Model != "claude-sonnet-5-5" || got.Source != "default" || got.Effort != "medium" {
+			t.Fatalf("Foundry 2.1.332 default mismatch: got %+v", got)
+		}
+
+		// ANTHROPIC_DEFAULT_MODEL on 2.1.235 (< 2.1.236) and unknown version -> no model
+		h235 := t.TempDir()
+		installFakeClaudeVersion(t, h235, "2.1.235")
+		_, inf, _ = runLaunchInfoScriptLocally(t, h235, h235, "", "", "", false, []string{"ANTHROPIC_DEFAULT_MODEL=sonnet"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL on 2.1.235 must emit no model, got %+v", got)
+		}
+		hAdmNone := t.TempDir()
+		_, inf, _ = runLaunchInfoScriptLocally(t, hAdmNone, hAdmNone, "", "", "", false, []string{"ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL on unknown version must emit no model, got %+v", got)
+		}
+
+		// ANTHROPIC_DEFAULT_MODEL on 2.1.236 with explicit ID -> works
+		h236 := t.TempDir()
+		installFakeClaudeVersion(t, h236, "2.1.236")
+		_, inf, _ = runLaunchInfoScriptLocally(t, h236, h236, "", "", "", false, []string{"ANTHROPIC_DEFAULT_MODEL=claude-sonnet-5"})
+		if got := inf.Models["claude"]; got.Model != "claude-sonnet-5" || got.ModelEnv != "ANTHROPIC_DEFAULT_MODEL" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL on 2.1.236 mismatch: got %+v", got)
+		}
+
+		// fable alias on 2.1.320 (< 2.1.321) -> no guess; on 2.1.321 -> claude-fable-5-2
+		h320 := t.TempDir()
+		installFakeClaudeVersion(t, h320, "2.1.320")
+		writeTestFile(t, filepath.Join(h320, ".claude", "settings.json"), `{"model":"fable"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, h320, h320, "", "", "", false, nil)
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("fable on 2.1.320 must emit no model, got %+v", got)
+		}
+		h321 := t.TempDir()
+		installFakeClaudeVersion(t, h321, "2.1.321")
+		writeTestFile(t, filepath.Join(h321, ".claude", "settings.json"), `{"model":"fable"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, h321, h321, "", "", "", false, nil)
+		if got := inf.Models["claude"]; got.Model != "claude-fable-5-2" || got.Effort != "medium" {
+			t.Fatalf("fable on 2.1.321 mismatch: got %+v", got)
+		}
+	})
+
+	// Finding 7: best alias == opus from 2.1.321 (including ANTHROPIC_DEFAULT_OPUS_MODEL); older -> no guess.
+	t.Run("Finding 7: Claude best alias", func(t *testing.T) {
+		h348 := t.TempDir()
+		installFakeClaudeVersion(t, h348, "2.1.348")
+		_, inf, _ := runLaunchInfoScriptLocally(t, h348, h348, "", "", "", false, []string{"ANTHROPIC_DEFAULT_MODEL=best"})
+		if got := inf.Models["claude"]; got.Model != "claude-opus-5-5" || got.Effort != "medium" || got.Source != "env" || got.ModelEnv != "ANTHROPIC_DEFAULT_MODEL" {
+			t.Fatalf("ANTHROPIC_DEFAULT_MODEL=best on 2.1.348 mismatch: got %+v", got)
+		}
+
+		// best + ANTHROPIC_DEFAULT_OPUS_MODEL on 2.1.321
+		h321 := t.TempDir()
+		installFakeClaudeVersion(t, h321, "2.1.321")
+		writeTestFile(t, filepath.Join(h321, ".claude", "settings.json"), `{"model":"best"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, h321, h321, "", "", "", false, []string{"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-7"})
+		if got := inf.Models["claude"]; got.Model != "claude-opus-4-7" || got.Effort != "xhigh" || got.ModelEnv != "ANTHROPIC_DEFAULT_OPUS_MODEL" {
+			t.Fatalf("best + ANTHROPIC_DEFAULT_OPUS_MODEL on 2.1.321 mismatch: got %+v", got)
+		}
+
+		// best on 2.1.320 (< 2.1.321) -> no guess even with ANTHROPIC_DEFAULT_OPUS_MODEL
+		h320 := t.TempDir()
+		installFakeClaudeVersion(t, h320, "2.1.320")
+		writeTestFile(t, filepath.Join(h320, ".claude", "settings.json"), `{"model":"best"}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, h320, h320, "", "", "", false, []string{"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-7"})
+		if got := inf.Models["claude"]; got.Model != "" {
+			t.Fatalf("best on 2.1.320 must emit no model, got %+v", got)
+		}
+	})
+
+	// Finding 8: managed maxEffortLevel and settings env CLAUDE_CODE_EFFORT_LEVEL=auto|unset
+	t.Run("Finding 8: managed maxEffortLevel and settings env auto/unset", func(t *testing.T) {
+		home := t.TempDir()
+		managedDir := t.TempDir()
+		installFakeClaudeVersion(t, home, "2.1.348")
+		writeTestFile(t, filepath.Join(managedDir, "managed-settings.json"), `{"maxEffortLevel":"low"}`)
+		_, inf, ok := runConfigPyWithManagedDir(t, home, home, managedDir, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got := inf.Models["claude"]; got.Model != "claude-opus-5-5" || got.Effort != "medium" || got.MaxEffort != "low" {
+			t.Fatalf("managed maxEffortLevel=low must emit raw effort=medium + max_effort=low, got %+v", got)
+		}
+
+		// settings env CLAUDE_CODE_EFFORT_LEVEL=auto overrides user modelSettings and shell effort
+		hAuto := t.TempDir()
+		installFakeClaudeVersion(t, hAuto, "2.1.348")
+		writeTestFile(t, filepath.Join(hAuto, ".claude", "settings.json"), `{
+			"modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}},
+			"env": {"CLAUDE_CODE_EFFORT_LEVEL": "auto"}
+		}`)
+		_, inf, _ = runLaunchInfoScriptLocally(t, hAuto, hAuto, "", "", "", false, []string{"CLAUDE_CODE_EFFORT_LEVEL=xhigh"})
+		if got := inf.Models["claude"]; got.Model != "claude-opus-5-5" || got.Effort != "" {
+			t.Fatalf("settings env CLAUDE_CODE_EFFORT_LEVEL=auto must suppress effort, got %+v", got)
+		}
+	})
+
+	// Finding 9: fallbackAgentModels("claude") JSON omits efforts on haiku (unknown),
+	// whereas confirmed unsupported Haiku 4.5 serializes explicit "efforts":[] and Haiku 5.5 gets 5 levels.
+	t.Run("Finding 9: agentModelChoice JSON distinguishes missing vs empty efforts", func(t *testing.T) {
+		fb := fallbackAgentModels("claude")
+		var haikuRaw map[string]any
+		for _, m := range fb {
+			if m.Value == "haiku" {
+				b, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(b, &haikuRaw); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if haikuRaw == nil {
+			t.Fatalf("expected haiku in fallbackAgentModels")
+		}
+		if _, hasKey := haikuRaw["efforts"]; hasKey {
+			t.Fatalf("fallback haiku must omit efforts (unknown), got %v", haikuRaw)
+		}
+
+		// Explicitly empty efforts must serialize as "efforts":[]
+		unsupported := agentModelChoice{Value: "claude-haiku-4-5", Label: "Haiku 4.5", Efforts: []agentModelEffort{}}
+		b, err := json.Marshal(unsupported)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), `"efforts":[]`) {
+			t.Fatalf("explicitly empty efforts must serialize as \"efforts\":[], got %s", string(b))
+		}
+	})
+}
+
+// TestRound3ReviewFindings covers all Go/script findings from Round 3 (.brief/review2.md & .brief/round3.md).
+// A cached answer that repeats an earlier check of the installed agents expires with that check.
+func TestAgentLaunchInfoCacheEndsWithReusedCheck(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	var c agentLaunchMetaCache
+	put := func(dir string, checkedAt time.Time) agentLaunchCacheKey {
+		k := agentLaunchCacheKey{ownerID: 1, hostID: 2, sessID: "s", dir: dir}
+		info := AgentLaunchInfo{}
+		info.Preflight.CheckedAt = checkedAt.Unix()
+		info.Preflight.Agents = map[string]string{"codex": "missing"}
+		c.put(k, info, now)
+		return k
+	}
+	reused := put("~/a", now.Add(-agentCapReuseTTL+10*time.Second))
+	fresh := put("~/b", now)
+	if _, ok := c.get(reused, now.Add(9*time.Second)); !ok {
+		t.Fatal("the reused check is still valid, its answer must be too")
+	}
+	if _, ok := c.get(reused, now.Add(11*time.Second)); ok {
+		t.Fatal("the reused check has expired, its answer must not be served")
+	}
+	if _, ok := c.get(fresh, now.Add(agentLaunchInfoCacheTTL-time.Second)); !ok {
+		t.Fatal("a fresh check keeps the normal cache time")
+	}
+}
+
+func TestRound3ReviewFindings(t *testing.T) {
+	// Finding 2: reusing cached host capabilities must preserve the host cache's real CheckedAt,
+	// never stamping now.Unix() and prolonging the 5-minute TTL.
+	t.Run("Finding 2: reused cached caps keep real CheckedAt", func(t *testing.T) {
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		root := t.TempDir()
+
+		sessID := herdrExecEnv(t, h, adm, hd, root, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "raw_dir=$2") {
+				idx := strings.Index(cmd, " corral '")
+				n := ""
+				if idx >= 0 {
+					rest := cmd[idx+len(" corral '"):]
+					if end := strings.IndexByte(rest, '\''); end > 0 {
+						n = rest[:end]
+					}
+				}
+				return sshExecReply(n+" dir=ok\n"+n+" backend=ok\n"+n+" done=1\n", 0)
+			}
+			return nil
+		})
+		rHosts := adm.do("GET", "/api/hosts", nil)
+		mustStatus(t, rHosts, http.StatusOK, "hosts")
+		var hostList []struct {
+			ID int64 `json:"id"`
+		}
+		if err := json.Unmarshal(rHosts.Body, &hostList); err != nil || len(hostList) == 0 {
+			t.Fatalf("hosts list: %v", err)
+		}
+		hostID := hostList[0].ID
+		rMe := adm.do("GET", "/api/me", nil)
+		mustStatus(t, rMe, http.StatusOK, "me")
+		ownerID := int64(rMe.json()["id"].(float64))
+
+		cachedAt := time.Now().Add(-290 * time.Second).Unix()
+		caps := &store.HostCapabilities{
+			Herdr:     store.CapInstalled,
+			CheckedAt: cachedAt,
+			Agents: map[string]string{
+				"claude":   store.CapInstalled,
+				"codex":    store.CapMissing,
+				"opencode": store.CapMissing,
+				"agy":      store.CapMissing,
+				"devin":    store.CapMissing,
+			},
+		}
+		if err := h.srv.store.SaveHostCapabilities(t.Context(), ownerID, hostID, caps); err != nil {
+			t.Fatal(err)
+		}
+
+		r := adm.do("GET", "/api/sessions/"+sessID+"/agent-launch-info?dir=%2Fwork", nil)
+		mustStatus(t, r, http.StatusOK, "reused caps launch-info")
+		var got AgentLaunchInfo
+		if err := json.Unmarshal(r.Body, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Preflight.PreflightFailed {
+			t.Fatalf("expected non-failed preflight, got %+v", got.Preflight)
+		}
+		if got.Preflight.CheckedAt != cachedAt {
+			t.Fatalf("reused cached caps must keep CheckedAt=%d, got %d (diff=%ds)", cachedAt, got.Preflight.CheckedAt, got.Preflight.CheckedAt-cachedAt)
+		}
+	})
+
+	// Finding 4: small Codex TOML fallback parser (no tomllib) must skip multi-line
+	// arrays on unrelated keys (respecting strings, nested brackets, comments), and
+	// mark read_failed if an array never closes.
+	t.Run("Finding 4: Codex fallback parser multi-line TOML arrays", func(t *testing.T) {
+		cacheJSON := `{"models":[{"slug":"gpt-6.3-astra","visibility":"list","priority":1,"default_reasoning_level":"medium"}]}`
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(home, ".codex", "models_cache.json"), cacheJSON)
+		writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), `
+model = "gpt-5"
+model_reasoning_effort = "high"
+
+notify = [ # opening comment
+  "python3", # comment with ] inside
+  "/opt/[weird]/notify.py",
+  ["nested", 'single ] quote'],
+]
+
+[mcp_servers.x]
+command = "node"
+args = [
+  "-y",
+  "[profiles.fake]",
+]
+
+[projects."/path"]
+trust_level = "trusted"
+`)
+		_, info, ok := runConfigPyNoTomllib(t, home, home, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got := info.Models["codex"]; got.Model != "gpt-5" || got.Effort != "high" {
+			t.Fatalf("no-tomllib multi-line array config must parse gpt-5/high, got %+v", got)
+		}
+
+		// Unclosed multi-line array -> must fail (read_failed, no guess from models_cache.json)
+		homeUnclosed := t.TempDir()
+		writeTestFile(t, filepath.Join(homeUnclosed, ".codex", "models_cache.json"), cacheJSON)
+		writeTestFile(t, filepath.Join(homeUnclosed, ".codex", "config.toml"), `
+model = "gpt-5"
+notify = [
+  "python3",
+  "/opt/notify.py",
+`)
+		_, infoBad, ok := runConfigPyNoTomllib(t, homeUnclosed, homeUnclosed, nil)
+		if !ok {
+			t.Fatalf("parse failed")
+		}
+		if got, exists := infoBad.Models["codex"]; exists && (got.Model != "" || got.Effort != "") {
+			t.Fatalf("unclosed multi-line array must emit no guess, got %+v", got)
+		}
+	})
+
+	// Finding 5: host script sends raw configured effort + max_effort cap (NOT lowered
+	// for the default model); lowering happens in one place on the page.
+	t.Run("Finding 5: host sends raw effort without lowering for default model", func(t *testing.T) {
+		h := t.TempDir()
+		installFakeClaudeVersion(t, h, "2.1.348")
+		writeTestFile(t, filepath.Join(h, ".claude", "settings.json"), `{"model":"claude-opus-4-6"}`)
+		_, inf, _ := runLaunchInfoScriptLocally(t, h, h, "", "", "", false, []string{"CLAUDE_CODE_EFFORT_LEVEL=xhigh"})
+		got := inf.Models["claude"]
+		if got.Model != "claude-opus-4-6" || got.Effort != "xhigh" || got.EffortSource != "env" || got.EffortEnv != "CLAUDE_CODE_EFFORT_LEVEL" {
+			t.Fatalf("host must send raw effort=xhigh (not lowered to high), got %+v", got)
+		}
+	})
+
+	// Finding 6: host emits alias_target_claude_haiku=claude-haiku-4-5 on Foundry 2.1.348.
+	t.Run("Finding 6: Foundry haiku alias target is claude-haiku-4-5", func(t *testing.T) {
+		h := t.TempDir()
+		installFakeClaudeVersion(t, h, "2.1.348")
+		raw, inf, _ := runLaunchInfoScriptLocally(t, h, h, "", "", "", false, []string{"CLAUDE_CODE_USE_FOUNDRY=1"})
+		if !strings.Contains(raw, " alias_target_claude_haiku=claude-haiku-4-5\n") {
+			t.Fatalf("expected alias_target_claude_haiku=claude-haiku-4-5 in output, got:\n%s", raw)
+		}
+		if got := inf.Models["claude"].AliasTargets["haiku"]; got != "claude-haiku-4-5" {
+			t.Fatalf("parsed AliasTargets[haiku]=%q, want claude-haiku-4-5", got)
+		}
+	})
+
+	// Finding 7: host emits alias_target_claude_best=unknown on Claude Code 2.1.320.
+	t.Run("Finding 7: Claude 2.1.320 best alias target is unknown", func(t *testing.T) {
+		h := t.TempDir()
+		installFakeClaudeVersion(t, h, "2.1.320")
+		raw, inf, _ := runLaunchInfoScriptLocally(t, h, h, "", "", "", false, nil)
+		if !strings.Contains(raw, " alias_target_claude_best=unknown\n") {
+			t.Fatalf("expected alias_target_claude_best=unknown in output, got:\n%s", raw)
+		}
+		if got := inf.Models["claude"].AliasTargets["best"]; got != "unknown" {
+			t.Fatalf("parsed AliasTargets[best]=%q, want unknown", got)
+		}
+	})
+
+	// Finding 8: ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL must NEVER
+	// decide which family is the account default when the version threshold fails.
+	t.Run("Finding 8: family env override does not override account default version gate", func(t *testing.T) {
+		h270 := t.TempDir()
+		installFakeClaudeVersion(t, h270, "2.1.270")
+		_, inf, _ := runLaunchInfoScriptLocally(t, h270, h270, "", "", "", false, []string{"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-6"})
+		if got := inf.Models["claude"]; got.Model != "" || got.AliasTargets["default"] != "unknown" || got.AliasTargets["opus"] != "claude-opus-4-6" {
+			t.Fatalf("2.1.270 Pro + ANTHROPIC_DEFAULT_OPUS_MODEL mismatch, got %+v", got)
+		}
+
+		hF331 := t.TempDir()
+		installFakeClaudeVersion(t, hF331, "2.1.331")
+		_, inf, _ = runLaunchInfoScriptLocally(t, hF331, hF331, "", "", "", false, []string{
+			"CLAUDE_CODE_USE_FOUNDRY=1",
+			"ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-4-6",
+		})
+		if got := inf.Models["claude"]; got.Model != "" || got.AliasTargets["default"] != "unknown" || got.AliasTargets["sonnet"] != "claude-sonnet-4-6" {
+			t.Fatalf("Foundry 2.1.331 + ANTHROPIC_DEFAULT_SONNET_MODEL mismatch, got %+v", got)
+		}
+	})
+}
+
+// TestClaudeLaunchMatrixSharedJSON runs the shared cross-layer JSON matrix
+// (version x provider x override x alias x level) through both the host Python
+// script and the Go reference parser; the web test runs the exact same JSON
+// through the host script + newAgentPolicy.ts.
+func TestClaudeLaunchMatrixSharedJSON(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	raw, err := os.ReadFile(filepath.Join("testdata", "claude_launch_matrix.json"))
+	if err != nil {
+		t.Fatalf("read claude_launch_matrix.json: %v", err)
+	}
+	var cases []struct {
+		Name            string            `json:"name"`
+		Version         string            `json:"version"`
+		Provider        string            `json:"provider"`
+		Env             map[string]string `json:"env"`
+		UserSettings    map[string]any    `json:"user_settings"`
+		ProjectSettings map[string]any    `json:"project_settings"`
+		ManagedSettings map[string]any    `json:"managed_settings"`
+		OrgDefaultCache any               `json:"org_default_cache"`
+		WantHost        struct {
+			Model        string            `json:"model"`
+			Source       string            `json:"source"`
+			ModelEnv     string            `json:"model_env"`
+			Effort       string            `json:"effort"`
+			EffortSource string            `json:"effort_source"`
+			MaxEffort    string            `json:"max_effort"`
+			EffortUnset  bool              `json:"effort_unset"`
+			AliasTargets map[string]string `json:"alias_targets"`
+		} `json:"want_host"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("unmarshal claude_launch_matrix.json: %v", err)
+	}
+	if len(cases) < 15 {
+		t.Fatalf("expected >= 15 matrix cases, got %d", len(cases))
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			home := t.TempDir()
+			proj := filepath.Join(home, "proj")
+			managed := t.TempDir()
+			if err := os.MkdirAll(proj, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.Version != "" {
+				installFakeClaudeVersion(t, home, tc.Version)
+			}
+			if tc.UserSettings != nil {
+				b, _ := json.Marshal(tc.UserSettings)
+				writeTestFile(t, filepath.Join(home, ".claude", "settings.json"), string(b))
+			}
+			if tc.ProjectSettings != nil {
+				b, _ := json.Marshal(tc.ProjectSettings)
+				writeTestFile(t, filepath.Join(proj, ".claude", "settings.json"), string(b))
+			}
+			if tc.ManagedSettings != nil {
+				b, _ := json.Marshal(tc.ManagedSettings)
+				writeTestFile(t, filepath.Join(managed, "managed-settings.json"), string(b))
+			}
+			if tc.OrgDefaultCache != nil {
+				b, _ := json.Marshal(map[string]any{"orgModelDefaultCache": tc.OrgDefaultCache})
+				writeTestFile(t, filepath.Join(home, ".claude.json"), string(b))
+			}
+			var extraEnv []string
+			shellEnv := map[string]string{}
+			if tc.Provider == "foundry" {
+				extraEnv = append(extraEnv, "CLAUDE_CODE_USE_FOUNDRY=1")
+				shellEnv["CLAUDE_CODE_USE_FOUNDRY"] = "1"
+			}
+			for k, v := range tc.Env {
+				extraEnv = append(extraEnv, k+"="+v)
+				shellEnv[k] = v
+			}
+
+			_, info, ok := runConfigPyWithManagedDir(t, home, proj, managed, extraEnv)
+			if !ok {
+				t.Fatalf("python script failed")
+			}
+			got := info.Models["claude"]
+			if got.Model != tc.WantHost.Model {
+				t.Fatalf("model=%q, want %q (full=%+v)", got.Model, tc.WantHost.Model, got)
+			}
+			if tc.WantHost.Source != "" && got.Source != tc.WantHost.Source {
+				t.Fatalf("source=%q, want %q (full=%+v)", got.Source, tc.WantHost.Source, got)
+			}
+			if tc.WantHost.ModelEnv != "" && got.ModelEnv != tc.WantHost.ModelEnv {
+				t.Fatalf("model_env=%q, want %q (full=%+v)", got.ModelEnv, tc.WantHost.ModelEnv, got)
+			}
+			if got.Effort != tc.WantHost.Effort {
+				t.Fatalf("effort=%q, want %q (full=%+v)", got.Effort, tc.WantHost.Effort, got)
+			}
+			if tc.WantHost.EffortSource != "" && got.EffortSource != tc.WantHost.EffortSource {
+				t.Fatalf("effort_source=%q, want %q (full=%+v)", got.EffortSource, tc.WantHost.EffortSource, got)
+			}
+			if tc.WantHost.MaxEffort != "" && got.MaxEffort != tc.WantHost.MaxEffort {
+				t.Fatalf("max_effort=%q, want %q (full=%+v)", got.MaxEffort, tc.WantHost.MaxEffort, got)
+			}
+			if tc.WantHost.EffortUnset && !got.EffortUnset {
+				t.Fatalf("expected effort_unset=true, got %+v", got)
+			}
+			for ak, wantT := range tc.WantHost.AliasTargets {
+				if got.AliasTargets[ak] != wantT {
+					t.Fatalf("alias_targets[%q]=%q, want %q (all=%+v)", ak, got.AliasTargets[ak], wantT, got.AliasTargets)
+				}
+			}
+
+			// Verify Go reference parser matches Python script when no managed dir override is used.
+			if tc.ManagedSettings == nil {
+				goGot := readLocalAgentConfigs(home, proj, shellEnv)["claude"]
+				if !reflect.DeepEqual(goGot, got) {
+					t.Fatalf("go ref vs py mismatch:\ngo=%+v\npy=%+v", goGot, got)
+				}
+			}
+		})
+	}
 }

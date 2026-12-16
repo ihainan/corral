@@ -4519,6 +4519,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   line-height: var(--lh-sub);
   font-weight: 500;
   color: var(--fg-2);
+  white-space: nowrap;
 }
 .new-agent-label-link {
   position: relative;
@@ -4695,7 +4696,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .new-agent-model-trigger,
 .new-agent-effort-trigger {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  width: 100%; text-align: left; cursor: pointer;
+  width: 100%; min-height: var(--h-input); text-align: left; cursor: pointer;
 }
 .new-agent-model-trigger:disabled,
 .new-agent-effort-trigger:disabled { opacity: 0.6; cursor: default; }
@@ -4707,6 +4708,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   gap: 8px;
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 20px;
   overflow: hidden;
 }
 .new-agent-model-val:has(> :nth-child(2)) {
@@ -4933,6 +4935,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .new-agent-dir-recent,
   .new-agent-dir-browse,
   .new-agent-model-trigger,
+  .new-agent-effort-trigger,
   .dir-picker-tool,
   .dir-picker-crumb,
   .dir-picker-row,
@@ -4940,6 +4943,8 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
   .dir-picker-actions > .btn { min-height: 44px; }
   .new-agent-dir-recent,
   .new-agent-dir-browse { min-width: 44px; }
+  .new-agent-model-trigger,
+  .new-agent-effort-trigger { height: 44px; }
   .new-agent-field-head { min-height: 28px; }
   .new-agent-label-link::after { content: ''; position: absolute; inset: -12px -6px; }
   .new-agent-model-refresh::after { content: ''; position: absolute; inset: -12px; }
