@@ -625,17 +625,21 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`web/herdr.go: return typer.SendKeys(pctx, pane, keys)`:                       true,
 		`web/herdr.go: err = typer.SendKeys(ctx, pane, keys)`:                         true,
 		// corrald/agent/pane_send.go: Esc/Enter for message paste/taken, Enter inside sendReplyMenuEnter (PressMenuEnter), and non-reply keys
-		`corrald/agent/pane_send.go: if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Escape"); err != nil {`:                               true,
-		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"esc"}); err != nil {`:       true,
-		`corrald/agent/pane_send.go: if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, "Enter"); err != nil {`:                                true,
-		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"enter"}); err != nil {`:     true,
-		`corrald/agent/pane_send.go: return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, k)`:                                                         true,
-		`corrald/agent/pane_send.go: if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, k); err != nil {`:                                      true,
-		`corrald/agent/pane_send.go: if err := r.tmux.SendKey(r.ctx, r.actionCap, r.p.Pane, submitKey); err != nil {`:                              true,
-		`corrald/agent/pane_send.go: return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k})`:                              true,
-		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"alt+enter"}); err != nil {`: true,
-		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{k}); err != nil {`:           true,
-		`corrald/agent/pane_send.go: if err := r.ps.herdr.SendKeys(r.ctx, r.actionCap, r.p.Socket, r.p.Pane, []string{"alt+m"}); err != nil {`:     true,
+		`corrald/agent/pane_send.go: func (r *gatedRun) tmuxSendKey(ctx context.Context, key string) error {`:      true,
+		`corrald/agent/pane_send.go: return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, key)`:                       true,
+		`corrald/agent/pane_send.go: func (r *gatedRun) herdrSendKeys(ctx context.Context, keys []string) error {`: true,
+		`corrald/agent/pane_send.go: return r.ps.herdr.SendKeys(ctx, r.actionCap, r.p.Socket, r.p.Pane, keys)`:     true,
+		`corrald/agent/pane_send.go: if err := r.tmuxSendKey(r.ctx, "Escape"); err != nil {`:                       true,
+		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{"esc"}); err != nil {`:              true,
+		`corrald/agent/pane_send.go: if err := r.tmuxSendKey(r.ctx, "Enter"); err != nil {`:                        true,
+		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{"enter"}); err != nil {`:            true,
+		`corrald/agent/pane_send.go: return r.tmuxSendKey(ctx, k)`:                                                 true,
+		`corrald/agent/pane_send.go: if err := r.tmuxSendKey(r.ctx, k); err != nil {`:                              true,
+		`corrald/agent/pane_send.go: if err := r.tmuxSendKey(r.ctx, submitKey); err != nil {`:                      true,
+		`corrald/agent/pane_send.go: return r.herdrSendKeys(ctx, []string{k})`:                                     true,
+		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{"alt+enter"}); err != nil {`:        true,
+		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{k}); err != nil {`:                  true,
+		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{"alt+m"}); err != nil {`:            true,
 		// convo_panel.go: live terminal panel key passthrough (not approval card)
 		`web/convo_panel.go: serr = c.SendKeys(ctx, pane, []string{key})`: true,
 		// low-level transport declarations themselves
@@ -665,7 +669,8 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+m >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}m" >/dev/null 2>&1 9>&- || exit 5`:             true,
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 5`:                                                                                                true,
 	}
-	keyRe := regexp.MustCompile(`\bSendKeys?\(|tmux send-keys|herdr pane send-keys`)
+	// (tmuxSendKey and herdrSendKeys are corrald's own wrappers: their callers are the sites to review.)
+	keyRe := regexp.MustCompile(`\bSendKeys?\(|\btmuxSendKey\(|\bherdrSendKeys\(|tmux send-keys|herdr pane send-keys`)
 	mustUsePressMenuEnter := map[string]bool{
 		"web/herdr.go":               false,
 		"web/corrald_gated.go":       false,
