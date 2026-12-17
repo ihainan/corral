@@ -323,6 +323,12 @@ try {
   const pending = new Map()
   ws.addEventListener('message', (ev) => {
     const msg = JSON.parse(ev.data)
+    // The add-host form now guards unsaved drafts, so leaving it after the
+    // paste-split check opens a beforeunload dialog; accept it like a person would.
+    if (msg.method === 'Page.javascriptDialogOpening') {
+      ws.send(JSON.stringify({ id: nextId++, method: 'Page.handleJavaScriptDialog', params: { accept: true } }))
+      return
+    }
     if (msg.id && pending.has(msg.id)) {
       const { res, rej } = pending.get(msg.id)
       pending.delete(msg.id)
