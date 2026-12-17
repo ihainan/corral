@@ -313,25 +313,38 @@ echo started`
 	})
 }
 
-// Round 5 F2 (Flag ON): Because Flag-ON retains outer `exec /bin/sh -c` for exact
-// pane_pid and SIGTERM/SIGKILL capture under dash /bin/sh, verify on real isolated
-// tmux 3.5a with SHELL=/bin/sh that agents exiting at 4s or receiving SIGTERM at 3s
-// are still caught as startup failures (exit code 3, "exited") rather than "started".
+// Round 5 F2 (updated for v9 wrapper): Under v9, startup check confirms the
+// launched child promptly via .cpid (instead of blocking 11.5s polling
+// pane_current_command == sh). Verify on real isolated tmux with SHELL=/bin/sh:
+//   - immediate exit (0.1s) reports startup failure (exit 3, "exited")
+//   - delayed exit (1.5s exit 7 / SIGTERM) returns "started" promptly AND
+//     captures exact exit code (7 / 143) into the wrapper's .exit file.
 func TestRound5_F2_FlagOnShStartupDelayedExitAndSigtermReportFailure(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
 	}
 	cases := []struct {
-		name   string
-		script string
+		name         string
+		script       string
+		wantFail     bool
+		wantExitCode int
 	}{
 		{
-			name:   "sh_exit7_after_4s",
-			script: "#!/bin/sh\nsleep 4\nexit 7\n",
+			name:     "sh_immediate_exit7_reports_startup_failure",
+			script:   "#!/bin/sh\nsleep 0.1\nexit 7\n",
+			wantFail: true,
 		},
 		{
-			name:   "sh_sigterm_after_3s",
-			script: "#!/bin/sh\nsleep 3\nkill -TERM $$\nsleep 2\n",
+			name:         "sh_exit7_after_1500ms_captured_by_wrapper",
+			script:       "#!/bin/sh\nsleep 1.5\nexit 7\n",
+			wantFail:     false,
+			wantExitCode: 7,
+		},
+		{
+			name:         "sh_sigterm_after_1500ms_captured_by_wrapper",
+			script:       "#!/bin/sh\nsleep 1.5\nkill -TERM $$\nsleep 2\n",
+			wantFail:     false,
+			wantExitCode: 143,
 		},
 	}
 	for _, tc := range cases {
@@ -352,11 +365,35 @@ func TestRound5_F2_FlagOnShStartupDelayedExitAndSigtermReportFailure(t *testing.
 			run := exec.Command("/bin/sh", "-c", cmdStr)
 			run.Env = env
 			out, err := run.CombinedOutput()
-			if err == nil {
-				t.Fatalf("%s: expected startup failure (exit 3), got success:\n%s", tc.name, out)
+			if tc.wantFail {
+				if err == nil {
+					t.Fatalf("%s: expected startup failure, got success:\n%s", tc.name, out)
+				}
+				if !strings.HasPrefix(strings.TrimSpace(string(out)), "exited") {
+					t.Fatalf("%s: expected output starting with 'exited', got err=%v out=%q", tc.name, err, string(out))
+				}
+				return
 			}
-			if !strings.HasPrefix(strings.TrimSpace(string(out)), "exited") {
-				t.Fatalf("%s: expected output starting with 'exited', got err=%v out=%q", tc.name, err, string(out))
+			if err != nil || !strings.Contains(string(out), "started") {
+				t.Fatalf("%s: expected prompt 'started', got err=%v out=%q", tc.name, err, string(out))
+			}
+			created, ok := tmuxMadeWrapperCreated(string(out))
+			if !ok || created.Token == "" {
+				t.Fatalf("%s: missing v9 created receipt:\n%s", tc.name, out)
+			}
+			exitPath := filepath.Join(cacheDir, "corral", "exits", created.Token+".exit")
+			deadline := time.Now().Add(8 * time.Second)
+			var raw []byte
+			for time.Now().Before(deadline) {
+				if b, rerr := os.ReadFile(exitPath); rerr == nil {
+					raw = b
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			rec, ok := parseWrapperExitLine(string(raw))
+			if !ok || rec.Code != tc.wantExitCode {
+				t.Fatalf("%s: expected wrapper .exit code=%d, got %+v raw=%q", tc.name, tc.wantExitCode, rec, string(raw))
 			}
 		})
 	}

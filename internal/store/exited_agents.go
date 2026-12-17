@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"strings"
+	"time"
 )
 
 // ExitedAgent is a persisted exited-agent record keyed by (OwnerID, HostID, InstanceID).
@@ -232,26 +233,54 @@ func (s *Store) PruneExitedAgents(ctx context.Context, nowMs int64) error {
 	return err
 }
 
-// ExitedPendingLaunch persists an unconsumed tmux pane-died exit token so a
-// gateway restart or pre-scan fast exit never loses its remote exit file.
+// Pending launch lifecycle states (wrapper-shell design v3–v9).
+const (
+	PendingStateRequested = "requested"
+	PendingStateBound     = "bound"
+	PendingStateEnded     = "ended"
+)
+
+// ExitedPendingLaunch persists an unconsumed wrapper-shell launch token so a
+// gateway restart, SSH disconnect before receipt, or pre-scan fast exit never
+// loses its identity, Path-R verification, or invalidation state.
 type ExitedPendingLaunch struct {
-	ExitTok    string
-	OwnerID    int64
-	HostID     int64
-	ServerKey  string
-	MuxSession string
-	SessionID  string
-	PaneID     string
-	PanePID    int64
-	PaneStart  int64
-	Agent      string
-	Title      string
-	Cwd        string
-	InstanceID string
-	LaunchedAt int64
-	LastSeenAt int64
-	InferredAt int64
-	NeedsProbe bool
+	ExitTok      string
+	OwnerID      int64
+	HostID       int64
+	ServerKey    string
+	MuxSession   string
+	SessionID    string
+	PaneID       string
+	PanePID      int64
+	PaneStart    int64
+	Agent        string
+	Title        string
+	Cwd          string
+	InstanceID   string
+	LaunchedAt   int64
+	LastSeenAt   int64
+	InferredAt   int64
+	NeedsProbe   bool
+	State        string
+	CacheDir     string
+	BootID       string
+	ShellPID     int64
+	ShellStart   int64
+	ChildPID     int64
+	ChildStart   int64
+	VerifiedKind string
+	Invalidated  bool
+}
+
+func normalizePendingState(state string, shellPID, panePID int64) string {
+	switch state {
+	case PendingStateRequested, PendingStateBound, PendingStateEnded:
+		return state
+	}
+	if shellPID > 0 || panePID > 0 {
+		return PendingStateBound
+	}
+	return PendingStateRequested
 }
 
 func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLaunch) error {
@@ -259,12 +288,23 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 	if lastSeen < p.LaunchedAt {
 		lastSeen = p.LaunchedAt
 	}
+	shellPID := p.ShellPID
+	if shellPID <= 0 {
+		shellPID = p.PanePID
+	}
+	shellStart := p.ShellStart
+	if shellStart <= 0 {
+		shellStart = p.PaneStart
+	}
+	state := normalizePendingState(p.State, shellPID, p.PanePID)
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO exited_pending_launches (
 		   exit_tok, owner_id, host_id, server_key, mux_session, session_id,
 		   pane_id, pane_pid, pane_start, agent, title, cwd, instance_id,
-		   launched_at, last_seen_at, inferred_at, needs_probe
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		   launched_at, last_seen_at, inferred_at, needs_probe,
+		   state, cache_dir, boot_id, shell_pid, shell_start,
+		   child_pid, child_start, verified_kind, invalidated
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(exit_tok) DO UPDATE SET
 		   server_key = CASE WHEN excluded.server_key <> '' THEN excluded.server_key ELSE exited_pending_launches.server_key END,
 		   mux_session = CASE WHEN excluded.mux_session <> '' THEN excluded.mux_session ELSE exited_pending_launches.mux_session END,
@@ -275,10 +315,25 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 		   instance_id = CASE WHEN excluded.instance_id <> '' THEN excluded.instance_id ELSE exited_pending_launches.instance_id END,
 		   last_seen_at = CASE WHEN excluded.last_seen_at > exited_pending_launches.last_seen_at THEN excluded.last_seen_at ELSE exited_pending_launches.last_seen_at END,
 		   inferred_at = CASE WHEN excluded.inferred_at > exited_pending_launches.inferred_at THEN excluded.inferred_at ELSE exited_pending_launches.inferred_at END,
-		   needs_probe = CASE WHEN excluded.last_seen_at > exited_pending_launches.last_seen_at THEN 0 ELSE exited_pending_launches.needs_probe END`,
+		   needs_probe = CASE WHEN excluded.last_seen_at > exited_pending_launches.last_seen_at THEN 0 ELSE exited_pending_launches.needs_probe END,
+		   state = CASE
+		     WHEN exited_pending_launches.state = 'ended' OR excluded.state = 'ended' THEN 'ended'
+		     WHEN exited_pending_launches.state = 'bound' OR excluded.state = 'bound' THEN 'bound'
+		     ELSE 'requested'
+		   END,
+		   cache_dir = CASE WHEN excluded.cache_dir <> '' THEN excluded.cache_dir ELSE exited_pending_launches.cache_dir END,
+		   boot_id = CASE WHEN excluded.boot_id <> '' THEN excluded.boot_id ELSE exited_pending_launches.boot_id END,
+		   shell_pid = CASE WHEN excluded.shell_pid > 0 THEN excluded.shell_pid ELSE exited_pending_launches.shell_pid END,
+		   shell_start = CASE WHEN excluded.shell_start > 0 THEN excluded.shell_start ELSE exited_pending_launches.shell_start END,
+		   child_pid = CASE WHEN excluded.child_pid > 0 THEN excluded.child_pid ELSE exited_pending_launches.child_pid END,
+		   child_start = CASE WHEN excluded.child_start > 0 THEN excluded.child_start ELSE exited_pending_launches.child_start END,
+		   verified_kind = CASE WHEN excluded.verified_kind <> '' THEN excluded.verified_kind ELSE exited_pending_launches.verified_kind END,
+		   invalidated = CASE WHEN exited_pending_launches.invalidated <> 0 OR excluded.invalidated <> 0 THEN 1 ELSE 0 END`,
 		p.ExitTok, p.OwnerID, p.HostID, p.ServerKey, p.MuxSession, p.SessionID,
 		p.PaneID, p.PanePID, p.PaneStart, p.Agent, p.Title, p.Cwd, p.InstanceID,
 		p.LaunchedAt, lastSeen, p.InferredAt, boolToInt(p.NeedsProbe),
+		state, p.CacheDir, p.BootID, shellPID, shellStart,
+		p.ChildPID, p.ChildStart, p.VerifiedKind, boolToInt(p.Invalidated),
 	)
 	return err
 }
@@ -308,7 +363,9 @@ func (s *Store) ListExitedPendingLaunches(ctx context.Context, ownerID, hostID i
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT exit_tok, owner_id, host_id, server_key, mux_session, session_id,
 		        pane_id, pane_pid, pane_start, agent, title, cwd, instance_id,
-		        launched_at, last_seen_at, inferred_at, needs_probe
+		        launched_at, last_seen_at, inferred_at, needs_probe,
+		        state, cache_dir, boot_id, shell_pid, shell_start,
+		        child_pid, child_start, verified_kind, invalidated
 		 FROM exited_pending_launches
 		 WHERE owner_id = ? AND host_id = ?
 		 ORDER BY launched_at ASC`,
@@ -321,15 +378,19 @@ func (s *Store) ListExitedPendingLaunches(ctx context.Context, ownerID, hostID i
 	var out []ExitedPendingLaunch
 	for rows.Next() {
 		var p ExitedPendingLaunch
-		var needsProbe int
+		var needsProbe, invalidated int
 		if err := rows.Scan(
 			&p.ExitTok, &p.OwnerID, &p.HostID, &p.ServerKey, &p.MuxSession, &p.SessionID,
 			&p.PaneID, &p.PanePID, &p.PaneStart, &p.Agent, &p.Title, &p.Cwd, &p.InstanceID,
 			&p.LaunchedAt, &p.LastSeenAt, &p.InferredAt, &needsProbe,
+			&p.State, &p.CacheDir, &p.BootID, &p.ShellPID, &p.ShellStart,
+			&p.ChildPID, &p.ChildStart, &p.VerifiedKind, &invalidated,
 		); err != nil {
 			return nil, err
 		}
 		p.NeedsProbe = needsProbe != 0
+		p.Invalidated = invalidated != 0
+		p.State = normalizePendingState(p.State, p.ShellPID, p.PanePID)
 		if p.LastSeenAt <= 0 {
 			p.LastSeenAt = p.LaunchedAt
 		}
@@ -343,14 +404,27 @@ func (s *Store) DeleteExitedPendingLaunch(ctx context.Context, exitTok string) e
 	return err
 }
 
+// PruneExitedPendingLaunches removes expired pending launches:
+//   - bound rows past lastSeenBeforeMs or inferredBeforeMs (when needs_probe=0)
+//   - requested rows past 7 days (requestedBeforeMs = lastSeenBeforeMs - 6 days,
+//     never creating an exited record per v3 §3)
 func (s *Store) PruneExitedPendingLaunches(ctx context.Context, lastSeenBeforeMs, inferredBeforeMs int64) error {
+	requestedBeforeMs := lastSeenBeforeMs - int64(6*24*time.Hour/time.Millisecond)
+	if requestedBeforeMs < 0 {
+		requestedBeforeMs = 0
+	}
 	_, err := s.db.ExecContext(ctx,
 		`DELETE FROM exited_pending_launches
 		 WHERE needs_probe = 0
-		   AND ((CASE WHEN last_seen_at > 0 THEN last_seen_at ELSE launched_at END > 0
-		         AND CASE WHEN last_seen_at > 0 THEN last_seen_at ELSE launched_at END <= ?)
-		     OR (inferred_at > 0 AND inferred_at <= ?))`,
-		lastSeenBeforeMs, inferredBeforeMs,
+		   AND (
+		     (state = 'requested' AND launched_at > 0 AND launched_at <= ?)
+		     OR (state <> 'requested' AND (
+		       (CASE WHEN last_seen_at > 0 THEN last_seen_at ELSE launched_at END > 0
+		        AND CASE WHEN last_seen_at > 0 THEN last_seen_at ELSE launched_at END <= ?)
+		       OR (inferred_at > 0 AND inferred_at <= ?)
+		     ))
+		   )`,
+		requestedBeforeMs, lastSeenBeforeMs, inferredBeforeMs,
 	)
 	return err
 }

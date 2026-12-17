@@ -18,9 +18,10 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
-// Review R1 #9: Cleanup command must evaluate dead/pid/ownership/starting and
-// kill-pane atomically inside tmux (if-shell -F), never killing a pane respawned
-// between check and kill or clearing the new pane's options/hooks.
+// Review R1 #9 (updated for v9 wrapper): Under v9, Corral never sets
+// remain-on-exit, never installs pane-died hooks, and never runs kill-pane /
+// kill-window / kill-session cleanup, so respawned live panes and their custom
+// user options/hooks are inherently untouched.
 func TestR2_09_CleanupAtomicNeverKillsRespawnedLivePane(t *testing.T) {
 	realTmux, err := exec.LookPath("tmux")
 	if err != nil {
@@ -29,108 +30,61 @@ func TestR2_09_CleanupAtomicNeverKillsRespawnedLivePane(t *testing.T) {
 	sockDir := mkV2TmuxDir(t)
 	sockPath := filepath.Join(sockDir, "r2-09.sock")
 	baseDir := t.TempDir()
-	fakeHome := filepath.Join(baseDir, "home")
-	fakeBin := filepath.Join(fakeHome, ".local", "bin")
-	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	env := []string{
-		"HOME=" + fakeHome,
-		"PATH=" + fakeBin + ":/usr/local/bin:/usr/bin:/bin",
-		"SHELL=/bin/sh",
-	}
+	cacheDir := filepath.Join(baseDir, "cache")
+	fakeBin, env := makeRound3FakeEnv(t, baseDir, cacheDir, "")
+	buildRound3FakeAgent(t, filepath.Join(fakeBin, "codex"))
 	startRound3IsolatedTmuxServer(t, sockPath, env)
 
-	const tok = "c9000111122223333"
-	mk := exec.Command(realTmux, "-S", sockPath,
-		"new-session", "-d", "-P", "-F", "#{session_id} #{pane_id} #{pane_pid}", "-s", "r2-atomic",
-		"/bin/sh", "-c", "exit 7",
-		";", "set-option", "-p", "@corral_exit_tok", tok,
-		";", "set-option", "-pF", "@corral_orig_pid", "#{pane_pid}",
-		";", "set-option", "-p", "remain-on-exit", "on")
-	mk.Env = env
-	out, err := mk.CombinedOutput()
-	if err != nil {
-		t.Fatalf("create dead pane: %v\n%s", err, out)
-	}
-	f := strings.Fields(strings.TrimSpace(string(out)))
-	paneID := f[1]
-	var origPID int64
-	fmt.Sscanf(f[2], "%d", &origPID)
-
-	// Wait deterministically until pane is dead=1 with status=7.
-	deadWait := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadWait) {
-		po, _ := exec.Command(realTmux, "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{pane_dead_status}").CombinedOutput()
-		if strings.Contains(string(po), paneID+" 1 7") {
-			break
+	// Verify generated launch & scan commands contain ZERO remain-on-exit, pane-died, @corral_*, or kill-pane!
+	launchCmd := agentTmuxCmdWithSocket("r2-09-sess", baseDir, "codex", "", agentStart{}, sockPath)
+	scanCmd := convoLocateTmuxAllWithSocketAndExitsTokens(sockPath, true, []string{"c9000111122223333"}, nil)
+	for _, forbidden := range []string{"remain-on-exit", "pane-died", "@corral_exit_tok", "@corral_orig_pid", "@corral_starting", "@corral_start_until", "kill-pane", "kill-session", "kill-window", "run-shell ':'"} {
+		if strings.Contains(launchCmd, forbidden) {
+			t.Fatalf("v9 launchCmd must NOT contain %q", forbidden)
 		}
-		time.Sleep(25 * time.Millisecond)
+		if strings.Contains(scanCmd, forbidden) {
+			t.Fatalf("v9 scanCmd must NOT contain %q", forbidden)
+		}
 	}
 
-	// Build a tmux spy in $HOME/.local/bin that logs every invocation. If the
-	// cleanup script separates check (display-message) from kill-pane, the spy
-	// respawns the pane right after display-message succeeds, reproducing the race.
-	// Also test atomic refusal when the pane has already been respawned before
-	// the single if-shell -F runs: new live process + its custom option/hook must survive.
-	spyLog := filepath.Join(baseDir, "tmux-spy.log")
-	respawnedFlag := filepath.Join(baseDir, "respawned")
-	spyScript := fmt.Sprintf(`#!/bin/sh
-echo "$*" >> %q
-if printf '%%s' "$*" | grep -q "display-message" && [ ! -f %q ]; then
-  out=$(%q "$@")
-  rc=$?
-  : > %q
-  %q -S %q respawn-pane -k -t %q /bin/sh -c 'sleep 30' >/dev/null 2>&1
-  %q -S %q set-option -p -t %q @user_keep live_ok >/dev/null 2>&1
-  printf '%%s\n' "$out"
-  exit $rc
-fi
-exec %q "$@"
-`, spyLog, respawnedFlag, realTmux, respawnedFlag, realTmux, sockPath, paneID, realTmux, sockPath, paneID, realTmux)
-	if err := os.WriteFile(filepath.Join(fakeBin, "tmux"), []byte(spyScript), 0o755); err != nil {
-		t.Fatal(err)
+	// Launch agent, respawn the pane with custom user option & hook, run scanCmd,
+	// and verify the live respawned pane and its user options/hooks are completely untouched!
+	run := exec.Command("/bin/sh", "-c", launchCmd)
+	run.Env = env
+	out, err := run.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "started") {
+		t.Fatalf("launch failed: %v\n%s", err, out)
 	}
-
-	cleanCmd := tmuxCleanupLeakedDeadPanesCommand(sockPath, []tmuxLeakedDeadPane{{
-		PaneID:  paneID,
-		PanePID: origPID,
-		ExitTok: tok,
-	}})
-	if cleanCmd == "" {
-		t.Fatal("expected non-empty cleanup command")
+	var paneID string
+	for _, ln := range strings.Split(string(out), "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(ln), "pane "); ok {
+			if f := strings.Fields(rest); len(f) >= 1 {
+				paneID = f[0]
+			}
+		}
 	}
-	// Verify cleanup command does NOT split check (display-message) and kill-pane across commands.
-	if strings.Contains(cleanCmd, "display-message") {
-		t.Fatalf("Review #9: cleanup command still uses separate display-message check before kill-pane:\n%s", cleanCmd)
+	if paneID == "" {
+		t.Fatalf("missing pane id in output:\n%s", out)
 	}
-
-	// Respawn the pane into a new live process with a custom user option/hook BEFORE
-	// running cleanCmd, then run cleanCmd through the spy and verify BOTH the spy
-	// ran AND the live respawned pane + its options/hooks are completely untouched!
 	if ro, rerr := exec.Command(realTmux, "-S", sockPath,
 		"respawn-pane", "-k", "-t", paneID, "/bin/sh", "-c", "sleep 30",
 		";", "set-option", "-p", "-t", paneID, "@user_keep", "live_ok",
 		";", "set-hook", "-p", "-t", paneID, "pane-died", "display-message kept").CombinedOutput(); rerr != nil {
 		t.Fatalf("respawn-pane failed: %v\n%s", rerr, ro)
 	}
-	run := exec.Command("/bin/sh", "-c", cleanCmd)
-	run.Env = env
-	if co, cerr := run.CombinedOutput(); cerr != nil {
-		t.Fatalf("cleanup command failed: %v\n%s", cerr, co)
-	}
-	logBytes, err := os.ReadFile(spyLog)
-	if err != nil || len(logBytes) == 0 {
-		t.Fatalf("expected tmux spy to be invoked, got err=%v log=%q", err, string(logBytes))
+	scanRun := exec.Command("/bin/sh", "-c", scanCmd)
+	scanRun.Env = env
+	if so, serr := scanRun.CombinedOutput(); serr != nil {
+		t.Fatalf("scanCmd failed: %v\n%s", serr, so)
 	}
 	chk, _ := exec.Command(realTmux, "-S", sockPath, "display-message", "-p", "-t", paneID, "#{pane_dead} #{@user_keep} #{pane_pid}").CombinedOutput()
 	got := strings.TrimSpace(string(chk))
 	if !strings.HasPrefix(got, "0 live_ok ") {
-		t.Fatalf("Review #9: cleanup harmed respawned live pane or wiped its options: %q", got)
+		t.Fatalf("Review #9: scan harmed respawned live pane or wiped its options: %q", got)
 	}
 	hk, _ := exec.Command(realTmux, "-S", sockPath, "show-hooks", "-p", "-t", paneID, "pane-died").CombinedOutput()
 	if !strings.Contains(string(hk), "kept") {
-		t.Fatalf("Review #9: cleanup cleared respawned pane's pane-died hook: %q", string(hk))
+		t.Fatalf("Review #9: scan cleared respawned pane's pane-died hook: %q", string(hk))
 	}
 }
 
@@ -193,17 +147,8 @@ func TestR2_10_RespawnedPaneNotAttributedToOldAgentAndNotCleaned(t *testing.T) {
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
 		return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\n%s\x00", now.Unix(), pane1, pane2)), nil
 	}
-	var cleanedCmds []string
-	h.srv.tmuxWatch.cleanupDeadPanesFn = func(ctx context.Context, client *ssh.Client, cmd string) error {
-		cleanedCmds = append(cleanedCmds, cmd)
-		return nil
-	}
-
 	w.scanOnce(context.Background())
 
-	if len(cleanedCmds) != 0 {
-		t.Fatalf("Review #10: must NOT clean up respawned (%s) or missing-orig-pid (%s) panes, got cleanup cmds: %v", "%1", "%2", cleanedCmds)
-	}
 	for _, r := range h.srv.exitedAgents.listForOwner(context.Background(), uid) {
 		if r.InstanceID == oldInst && r.ExitCode != nil && *r.ExitCode == 9 {
 			t.Fatalf("Review #10: respawned PID 701's exit_code=9 was misattributed to old child 605 instance %s: %+v", oldInst, r)
@@ -211,10 +156,11 @@ func TestR2_10_RespawnedPaneNotAttributedToOldAgentAndNotCleaned(t *testing.T) {
 	}
 }
 
-// Review R1 #11: Fallback cleanup must NEVER run unless the corresponding exit
-// instance is positively confirmed persisted in SQLite.
+// Review R1 #11 (updated for v9 wrapper): Pending launch & remote token file
+// cleanup must NEVER run unless the corresponding exit instance is positively
+// confirmed persisted in SQLite.
 func TestR2_11_FallbackCleanupRequiresPositivePersistenceConfirmation(t *testing.T) {
-	t.Run("sqlite_failure_blocks_cleanup_even_with_exit_file", func(t *testing.T) {
+	t.Run("sqlite_failure_retains_pending_launch_and_blocks_token_delete", func(t *testing.T) {
 		h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
 		me := h.admin()
 		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
@@ -222,6 +168,7 @@ func TestR2_11_FallbackCleanupRequiresPositivePersistenceConfirmation(t *testing
 		now := exitedTestNow()
 		sock := filepath.Join(t.TempDir(), "r2-11a.sock")
 		const tok = "c11a11a11a11a11a1"
+		const bootID = "boot-r2-11"
 
 		sess := &term.Session{ID: "tmux-r2-11a", OwnerID: uid, HostID: hid, Persistence: store.PersistTmux, TmuxSession: "dev", HostConfig: "devbox"}
 		sess.SetTmuxIdentity("$1", "910", sock)
@@ -240,6 +187,8 @@ func TestR2_11_FallbackCleanupRequiresPositivePersistenceConfirmation(t *testing
 			ownerID: uid, hostID: hid, serverKey: "910:1700000000", muxSession: "dev", sessionID: "$1",
 			paneID: "%1", panePID: 911, paneStart: 1000, agent: "codex", title: "fail-persist",
 			cwd: "/home/dev/sample-project", exitTok: tok, launchedAt: now.UnixMilli(),
+			state: store.PendingStateBound, bootID: bootID, shellPID: 911, shellStart: 1000,
+			childPID: 912, childStart: 1005, verifiedKind: string(wrapperBodyNative),
 		})
 		// Pre-load exitedAgents so ensureLoadedLocked succeeded before we close SQLite.
 		_ = h.srv.exitedAgents.listForOwner(context.Background(), uid)
@@ -247,78 +196,36 @@ func TestR2_11_FallbackCleanupRequiresPositivePersistenceConfirmation(t *testing
 		_ = h.srv.store.Close()
 
 		us := "\x1f"
-		deadField := fmt.Sprintf("1:7::%s:911:0:0", tok)
-		pane := strings.Join([]string{sock, "910", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "911", "/dev/pts/1", "codex", "/home/dev/sample-project", "1", deadField, "0", "devbox", "1700000000", "fail-persist"}, us)
+		anchor := strings.Join([]string{sock, "910", "$0", "anchor", "1", "@0", "0", "sh", "1", "0", "0", "%0", "0", "100", "/dev/pts/0", "sh", "/home/dev", "1", "0", "0", "devbox", "1700000000", "sh"}, us)
+		exitLine := fmt.Sprintf("v9\texit\t%s\t911\t1000\t%s\t912\t7\t0\t%d\n", tok, bootID, now.Unix())
 		h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
-			return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00tmuxexits=v2 %s 910 1700000000 %%1 911 status=7 signal= ts=%d\n\x00", now.Unix(), pane, tok, now.Unix())), nil
-		}
-		var cleanedCmds []string
-		h.srv.tmuxWatch.cleanupDeadPanesFn = func(ctx context.Context, client *ssh.Client, cmd string) error {
-			cleanedCmds = append(cleanedCmds, cmd)
-			return nil
+			return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00tmuxwrap=%s\x00", now.Unix(), anchor, exitLine)), nil
 		}
 		w.pendingLoaded = true
 		w.scanOnce(context.Background())
 
-		if len(cleanedCmds) != 0 {
-			t.Fatalf("Review #11: cleaned up dead pane even though SQLite persistence failed! cmds=%v", cleanedCmds)
-		}
-	})
-
-	t.Run("unmatched_corral_dead_pane_with_no_record_blocks_cleanup", func(t *testing.T) {
-		h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
-		me := h.admin()
-		uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
-		hid := mustCreateTestHost(t, me, "devbox", "10.20.11.2")
-		now := exitedTestNow()
-		sock := filepath.Join(t.TempDir(), "r2-11b.sock")
-
-		sess := &term.Session{ID: "tmux-r2-11b", OwnerID: uid, HostID: hid, Persistence: store.PersistTmux, TmuxSession: "dev", HostConfig: "devbox"}
-		sess.SetTmuxIdentity("$1", "912", sock)
-		tr := newTmuxSessionTracker()
-		tr.exitedAgentsEnabled = true
-		tr.ownerID, tr.hostID, tr.srv = uid, hid, h.srv
-		w := &tmuxHostWatcher{
-			mgr: &h.srv.tmuxWatch,
-			key: tmuxHostKey{ownerID: uid, hostID: hid, hostConfig: "devbox"},
-			sessions: map[string]*tmuxWatchedSession{
-				sess.ID: {sess: sess, tracker: tr, removed: make(chan struct{})},
-			},
-		}
-		h.srv.tmuxWatch.nowFn = func() time.Time { return now }
-
-		us := "\x1f"
-		// Dead pane with @corral_exit_tok but NO matching pending launch and NO tracked pane!
-		deadField := "1:7::c11b11b11b11b11b1:913:0:0"
-		pane := strings.Join([]string{sock, "912", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "913", "/dev/pts/1", "codex", "/home/dev/sample-project", "1", deadField, "0", "devbox", "1700000000", "orphan"}, us)
-		h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
-			return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00", now.Unix(), pane)), nil
-		}
-		var cleanedCmds []string
-		h.srv.tmuxWatch.cleanupDeadPanesFn = func(ctx context.Context, client *ssh.Client, cmd string) error {
-			cleanedCmds = append(cleanedCmds, cmd)
-			return nil
-		}
-		w.pendingLoaded = true
-		w.scanOnce(context.Background())
-
-		if len(cleanedCmds) != 0 {
-			t.Fatalf("Review #11: cleaned up orphan dead pane with zero exit records saved! cmds=%v", cleanedCmds)
+		// Token must NOT be queued for remote deletion while SQLite persistence failed!
+		w.mgr.mu.Lock()
+		_, stillPending := w.mgr.pendingLaunches[tok]
+		w.mgr.mu.Unlock()
+		queuedDel := len(w.mgr.takeDeleteTokens(w.key)) > 0
+		if !stillPending || queuedDel {
+			t.Fatalf("Review #11: SQLite failure must retain pending launch and NOT queue remote token deletion! stillPending=%v queuedDel=%v", stillPending, queuedDel)
 		}
 	})
 }
 
-// Review R1 #12: @corral_start_until is computed on the remote host's clock, so
-// startup protection must compare against remote hostnow (and preserve protection
-// when hostnow is absent), never the gateway's local clock.
+// Review R1 #12 (updated for v9 wrapper): Under v9 there is no @corral_start_until
+// or kill-pane startup guard; remote clock skew relative to gateway clock must
+// never drop an active bound pending launch.
 func TestR2_12_StartupGuardUsesRemoteHostClockNotGatewayClock(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
-		hostNowDelta int64 // seconds relative to gateway now; 0 means omit hostnow
+		hostNowDelta int64
 		omitHostNow  bool
 	}{
 		{"remote_clock_120s_behind_gateway", -120, false},
-		{"missing_remote_hostnow_preserves_protection", 0, true},
+		{"missing_remote_hostnow_preserves_pending", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
@@ -327,11 +234,6 @@ func TestR2_12_StartupGuardUsesRemoteHostClockNotGatewayClock(t *testing.T) {
 			hid := mustCreateTestHost(t, me, "devbox", "10.20.12.1")
 			gwNow := exitedTestNow()
 			remoteNowSec := gwNow.Unix() + tc.hostNowDelta
-			startUntil := remoteNowSec + 20 // 20s in remote future, but 100s in gateway past!
-			if tc.omitHostNow {
-				// Even if @corral_start_until appears past gateway clock, missing hostnow must keep protection!
-				startUntil = gwNow.Unix() - 10
-			}
 			sock := filepath.Join(t.TempDir(), "r2-12.sock")
 			const tok = "c1212121212121212"
 
@@ -352,27 +254,25 @@ func TestR2_12_StartupGuardUsesRemoteHostClockNotGatewayClock(t *testing.T) {
 				ownerID: uid, hostID: hid, serverKey: "920:1700000000", muxSession: "dev", sessionID: "$1",
 				paneID: "%1", panePID: 921, paneStart: 1000, agent: "codex", title: "starting-agent",
 				cwd: "/home/dev/sample-project", exitTok: tok, launchedAt: gwNow.UnixMilli(),
+				state: store.PendingStateBound, bootID: "boot-r2-12", shellPID: 921, shellStart: 1000,
 			})
 
 			us := "\x1f"
-			deadField := fmt.Sprintf("1:7::%s:921:1:%d", tok, startUntil)
-			pane := strings.Join([]string{sock, "920", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "921", "/dev/pts/1", "codex", "/home/dev/sample-project", "1", deadField, "0", "devbox", "1700000000", "starting-agent"}, us)
+			pane := strings.Join([]string{sock, "920", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "921", "/dev/pts/1", "sh", "/home/dev/sample-project", "1", "0", "0", "devbox", "1700000000", "starting-agent"}, us)
 			h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
 				if tc.omitHostNow {
 					return []byte(fmt.Sprintf("tmuxpanes_v2=%s\x00", pane)), nil
 				}
 				return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00", remoteNowSec, pane)), nil
 			}
-			var cleanedCmds []string
-			h.srv.tmuxWatch.cleanupDeadPanesFn = func(ctx context.Context, client *ssh.Client, cmd string) error {
-				cleanedCmds = append(cleanedCmds, cmd)
-				return nil
-			}
 			w.pendingLoaded = true
 			w.scanOnce(context.Background())
 
-			if len(cleanedCmds) != 0 {
-				t.Fatalf("Review #12 (%s): cleaned up pane while still within remote startup window! cmds=%v", tc.name, cleanedCmds)
+			w.mgr.mu.Lock()
+			_, stillPending := w.mgr.pendingLaunches[tok]
+			w.mgr.mu.Unlock()
+			if !stillPending {
+				t.Fatalf("Review #12 (%s): pending launch was dropped under remote clock skew!", tc.name)
 			}
 		})
 	}
@@ -518,7 +418,6 @@ func TestR2_04_NodeParentChildExplicitDeadPaneAndHookDedupSingleRecord(t *testin
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
 		return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00tmuxexits=v2 %s 940 1700000000 %%1 600 status=7 signal= ts=%d\n\x00", now.Unix()+2, deadPane, tok, now.Unix()+1)), nil
 	}
-	h.srv.tmuxWatch.cleanupDeadPanesFn = func(ctx context.Context, client *ssh.Client, cmd string) error { return nil }
 	w.pendingLoaded = true
 	w.scanOnce(context.Background())
 
@@ -1236,10 +1135,10 @@ exec %q "$@"
 	}
 }
 
-// Stress-R1 production check: When tmux marks pane_dead=1 before populating
-// pane_dead_status/pane_dead_signal (tmux 3.4/3.5a PTY-EOF vs SIGCHLD race),
-// applyScanFull must wait until status arrives (or grace elapses) instead of
-// immediately classifying as exit_unknown on the first scan!
+// Stress-R1 (updated for v9): When a user remain-on-exit pane is observed dead
+// before tmux populates pane_dead_status, v9 classifies missing metadata as
+// non-abnormal exit_unknown (never false-alerting) and upgrades monotonically
+// once explicit status arrives.
 func TestR2_Stress_DeadPaneWaitsForStatusReadyBeforeUnknown(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
 	now := exitedTestNow()
@@ -1264,7 +1163,7 @@ func TestR2_Stress_DeadPaneWaitsForStatusReadyBeforeUnknown(t *testing.T) {
 		lastCwd:     "/home/dev/sample-project",
 	}
 
-	// Scan 1 (t=0): pane_dead=1, DeadStatus=nil, DeadSignal="" (PANE_STATUSREADY not ready yet!).
+	// Scan 1 (t=0): pane_dead=1, DeadStatus=nil, DeadSignal="" -> non-abnormal exit_unknown (NO alert).
 	deadNoMeta := tmuxPaneRecord{
 		SocketPath: "/home/dev/t.sock", ServerPID: "970", ServerStart: "1700000000",
 		SessionID: "$1", SessionName: "dev", WindowID: "@1", WindowIndex: 0, WindowName: "main",
@@ -1272,11 +1171,12 @@ func TestR2_Stress_DeadPaneWaitsForStatusReadyBeforeUnknown(t *testing.T) {
 		CurrentPath: "/home/dev/sample-project", PaneDead: true,
 	}
 	tr.applyScanFull("dev", "$1", "970", "/home/dev/t.sock", []tmuxPaneRecord{deadNoMeta}, map[string]*convoProc{}, nil, now.UnixMilli(), now, nil, nil, nil, nil)
-	if ex := tr.exited[inst]; ex != nil {
-		t.Fatalf("Stress-R1: dead pane with empty status/signal was prematurely classified as %+v before grace/status arrived!", ex)
+	ex1 := tr.exited[inst]
+	if ex1 == nil || ex1.exitAbnormal || ex1.failed != "" {
+		t.Fatalf("v9: dead pane without status must degrade to non-abnormal exit_unknown (no alert), got %+v", ex1)
 	}
 
-	// Scan 2 (t=+1s): PANE_STATUSREADY arrives with DeadStatus=0 (normal exit!).
+	// Scan 2 (t=+1s): explicit DeadStatus=0 arrives -> monotonic merge upgrades to exit_code=0 (normal).
 	c0 := 0
 	deadWithCode0 := deadNoMeta
 	deadWithCode0.DeadStatus = &c0
@@ -1284,7 +1184,7 @@ func TestR2_Stress_DeadPaneWaitsForStatusReadyBeforeUnknown(t *testing.T) {
 	tr.applyScanFull("dev", "$1", "970", "/home/dev/t.sock", []tmuxPaneRecord{deadWithCode0}, map[string]*convoProc{}, nil, t2.UnixMilli(), t2, nil, nil, nil, nil)
 	ex := tr.exited[inst]
 	if ex == nil || ex.exitCode == nil || *ex.exitCode != 0 || ex.exitAbnormal {
-		t.Fatalf("Stress-R1: expected clean exit_code=0 once PANE_STATUSREADY arrived, got %+v", ex)
+		t.Fatalf("expected monotonic upgrade to exit_code=0 once explicit status arrived, got %+v", ex)
 	}
 }
 

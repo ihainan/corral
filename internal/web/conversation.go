@@ -514,21 +514,11 @@ func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tm
 	deadFmt := `#{pane_dead}`
 	startTimeFmt := ""
 	exitsCollect := ""
-	reapNudge := ""
 	panesKey := "tmuxpanes"
 	if withExits {
-		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal}#{?@corral_exit_tok,:#{@corral_exit_tok}:#{@corral_orig_pid}:#{@corral_starting}:#{@corral_start_until},},0}`
+		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
 		startTimeFmt = `${us}#{start_time}`
 		panesKey = "tmuxpanes_v2"
-		reapNudge = `
-    case "$tp" in
-      *"${us}1::${us}"*|*"${us}1:::"*|*'\0371::\037'*|*'\0371:::'*)
-        tcmd run-shell ':' >/dev/null 2>&1 || true
-        if tp2=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null); then
-          tp=$tp2
-        fi
-        ;;
-    esac`
 		if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
 			exitsCollect = "\n" + sn
 		}
@@ -539,7 +529,7 @@ mode=$1 times=$4 only=$5 sidwant=$6 pidwant=$7 tsock=$8
 if [ "$mode" = tmux_all ]; then
   unset TMUX TMUX_PANE
   us=$(printf '\037')
-  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null); then` + reapNudge + `
+  if tp=$(tcmd list-panes -a -F "#{socket_path}${us}#{pid}${us}#{session_id}${us}#{session_name}${us}#{session_attached}${us}#{window_id}${us}#{window_index}${us}#{window_name}${us}#{window_active}${us}#{window_zoomed_flag}${us}#{?automatic-rename,1,0}${us}#{pane_id}${us}#{pane_index}${us}#{pane_pid}${us}#{pane_tty}${us}#{pane_current_command}${us}#{pane_current_path}${us}#{pane_active}${us}` + deadFmt + `${us}#{?@corral_ephemeral,1,0}${us}#{host_short}` + startTimeFmt + `${us}#{pane_title}" 2>/dev/null); then
     if [ "$(printf '%s' "$tp" | wc -c)" -gt 262144 ]; then
       printf 'tmuxpanes_err=truncated\0'
     else
@@ -1404,21 +1394,22 @@ type convoLocated struct {
 	procs                          []convoProc
 	cands                          []convoCand
 	tmuxActive, tmuxPID, tmuxTitle string
-	tmuxTTY                        string               // (the active pane's terminal)
-	paneTTY                        string               // (the terminal of the pane asked of)
-	paneTitle                      string               // (the title of the tmux pane asked of)
-	paneOther                      bool                 // (the asked tmux pane belongs to another tmux session)
-	paneMissing                    bool                 // (the asked tmux pane does not exist)
-	tmuxPanesRaw                   string               // (tmux_all list-panes output)
-	tmuxPanesErr                   string               // (tmux_all list-panes error: "failed" / "truncated")
-	hasTmuxPanes                   bool                 // (true when tmuxpanes= or tmuxpanes_v2= record was present)
-	tmuxPanesV2                    bool                 // (true when explicit 23-col tmuxpanes_v2= format with #{start_time} was emitted)
-	tmuxExits                      []tmuxExitFileRecord // (captured tmux launch-wrapper exit files)
-	noProc                         bool                 // the host has no /proc
-	fastIncomplete                 bool                 // pane-tree fast locate could not confirm a single candidate
-	hostNow                        int64                // the host's clock when it was looked at, unix milliseconds (0: not known)
-	bootID                         string               // Linux /proc/sys/kernel/random/boot_id when available
-	resumeOf                       map[int64]string     // ("codex resume <id>": by pid, the conversation each was started at)
+	tmuxTTY                        string                         // (the active pane's terminal)
+	paneTTY                        string                         // (the terminal of the pane asked of)
+	paneTitle                      string                         // (the title of the tmux pane asked of)
+	paneOther                      bool                           // (the asked tmux pane belongs to another tmux session)
+	paneMissing                    bool                           // (the asked tmux pane does not exist)
+	tmuxPanesRaw                   string                         // (tmux_all list-panes output)
+	tmuxPanesErr                   string                         // (tmux_all list-panes error: "failed" / "truncated")
+	hasTmuxPanes                   bool                           // (true when tmuxpanes= or tmuxpanes_v2= record was present)
+	tmuxPanesV2                    bool                           // (true when explicit 23-col tmuxpanes_v2= format with #{start_time} was emitted)
+	tmuxExits                      []tmuxExitFileRecord           // (legacy v2 tmux exit files)
+	tmuxWraps                      map[string]*wrapperTokenBundle // (v9 wrapper-shell files & live /proc child probes)
+	noProc                         bool                           // the host has no /proc
+	fastIncomplete                 bool                           // pane-tree fast locate could not confirm a single candidate
+	hostNow                        int64                          // the host's clock when it was looked at, unix milliseconds (0: not known)
+	bootID                         string                         // Linux /proc/sys/kernel/random/boot_id when available
+	resumeOf                       map[int64]string               // ("codex resume <id>": by pid, the conversation each was started at)
 }
 
 // now: the host's clock when it was looked at (to the end of its second),
@@ -1545,6 +1536,43 @@ func parseConvoLocate(out string) (l convoLocated) {
 		}
 		if v, ok := strings.CutPrefix(rec, "tmuxexits="); ok {
 			l.tmuxExits = append(l.tmuxExits, parseTmuxExitFiles(v)...)
+			continue
+		}
+		if v, ok := strings.CutPrefix(rec, "tmuxwrap="); ok {
+			if bundles := parseWrapperBundles(v); len(bundles) > 0 {
+				if l.tmuxWraps == nil {
+					l.tmuxWraps = bundles
+				} else {
+					for tok, b := range bundles {
+						dst := l.tmuxWraps[tok]
+						if dst == nil {
+							l.tmuxWraps[tok] = b
+							continue
+						}
+						if b.Created != nil {
+							dst.Created = b.Created
+						}
+						if b.Claimed != nil {
+							dst.Claimed = b.Claimed
+						}
+						if b.ChildMeta != nil {
+							dst.ChildMeta = b.ChildMeta
+						}
+						if b.ChildPID > 0 {
+							dst.ChildPID = b.ChildPID
+						}
+						if b.ChildProbe != nil {
+							dst.ChildProbe = b.ChildProbe
+						}
+						if b.LaunchFail != nil {
+							dst.LaunchFail = b.LaunchFail
+						}
+						if b.Exit != nil {
+							dst.Exit = b.Exit
+						}
+					}
+				}
+			}
 			continue
 		}
 		if v, ok := strings.CutPrefix(rec, "tmux="); ok {

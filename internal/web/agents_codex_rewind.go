@@ -56,16 +56,31 @@ type tmuxRewindPane struct {
 
 // tmuxCopyCodexSh: the script printing "<pid> <start> <fork argument>" of
 // the Codex of the pane whose process is pp (see tmuxRewindPane).
+// Walks up to 4 levels of descendant processes so wrapper-shell structures
+// (sh -> codex or sh -> node -> codex) are handled identically to direct exec,
+// while still refusing ambiguity if multiple codex processes exist in the subtree.
 func tmuxCopyCodexSh(pp string) string {
 	return `pp=` + sshx.QuoteShell(pp) + `
 start_of() { s=$(tr '\n' ' ' <"/proc/$1/stat" 2>/dev/null) || return 1; r=${s##*) }; printf '%s' "$r" | cut -d' ' -f20; }
 pid=
 if [ "$(head -c 16 "/proc/$pp/comm" 2>/dev/null)" = codex ]; then pid=$pp
 else
-  for c in $(cat /proc/$pp/task/*/children 2>/dev/null); do
-    [ "$(head -c 16 "/proc/$c/comm" 2>/dev/null)" = codex ] || continue
-    [ -z "$pid" ] || exit 3 # (two: not guessed between)
-    pid=$c
+  frontier=$pp
+  depth=0
+  while [ -n "$frontier" ] && [ "$depth" -lt 4 ]; do
+    next=
+    for p in $frontier; do
+      for c in $(cat /proc/$p/task/*/children 2>/dev/null); do
+        if [ "$(head -c 16 "/proc/$c/comm" 2>/dev/null)" = codex ]; then
+          [ -z "$pid" ] || exit 3 # (two: not guessed between)
+          pid=$c
+        else
+          next="$next $c"
+        fi
+      done
+    done
+    frontier=$next
+    depth=$((depth + 1))
   done
 fi
 [ -n "$pid" ] || exit 3

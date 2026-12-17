@@ -75,11 +75,6 @@ var (
 
 	// exitedPendingTouchInterval throttles DB updates to exited_pending_launches.last_seen_at.
 	exitedPendingTouchInterval = 15 * time.Minute
-
-	// tmuxDeadHookFallbackGrace gives tmux 3.5a's SIGCHLD/PANE_STATUSREADY loop a short
-	// window to populate pane_dead_status/signal and fire pane-died before periodic
-	// scan fallback records and cleans up a leaked Corral-owned dead pane (Item 11).
-	tmuxDeadHookFallbackGrace = 3 * time.Second
 )
 
 func exitedNow() time.Time {
@@ -208,11 +203,8 @@ func posixSignalName(sig int) string {
 //   - explicit non-zero exit code -> abnormal ("exit_code:<N>"), exitConfExplicit
 //   - explicit exit code 0 -> normal (""), exitConfExplicit
 //   - explicit fatal reason -> abnormal ("crash"), exitConfReason
-//   - missing code, signal, and fatal reason:
-//   - wasActive=true (agent was working/blocked, or an unobserved pending launch) ->
-//     abnormal ("exit_unknown"), exitConfInferred
-//   - wasActive=false (agent was idle/done, e.g. user closed pane) ->
-//     normal (""), exitConfInferred
+//   - missing code, signal, and fatal reason -> exited with unknown code, NOT abnormal
+//     (no alert, per pivot-v2 §2.4 & pivot-v9 §1).
 func classifyAgentExitDetailed(code *int, signal, reason string, wasActive bool) (abnormal bool, failKind string, conf int) {
 	sig := strings.TrimSpace(signal)
 	if sig != "" && sig != "0" {
@@ -239,7 +231,7 @@ func classifyAgentExitDetailed(code *int, signal, reason string, wasActive bool)
 		return true, "crash", exitConfReason
 	}
 	if wasActive {
-		return true, "exit_unknown", exitConfInferred
+		return false, "exit_unknown", exitConfInferred
 	}
 	return false, "", exitConfInferred
 }
@@ -283,56 +275,18 @@ func sanitizeExitTokens(tokens []string) []string {
 	return out
 }
 
-// tmuxReadExitTokensSnippet returns a POSIX sh snippet that:
-//  1. Deletes ONLY deleteTokens (already durably persisted in SQLite).
-//  2. Reads ONLY readTokens (owned by the querying host/session) WITHOUT deleting them.
-//  3. Opportunistically removes stale orphaned token files matching Corral's token
-//     format (c[0-9a-f]{16}) older than 7 days inside that directory only.
+// tmuxReadExitTokensSnippet returns a POSIX sh snippet reading ONLY readTokens
+// (both v9 wrapper files + live /proc/<cpid> probes and legacy v2 exit files),
+// deleting ONLY deleteTokens, and pruning 7-day stale orphaned diagnostic files.
 func tmuxReadExitTokensSnippet(readTokens, deleteTokens []string) string {
-	reads := sanitizeExitTokens(readTokens)
-	dels := sanitizeExitTokens(deleteTokens)
-	if len(reads) == 0 && len(dels) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("_corral_edir=\"${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits\"\n")
-	b.WriteString("if [ -d \"$_corral_edir\" ]; then\n")
-	if len(dels) > 0 {
-		b.WriteString("  for _corral_dt in")
-		for _, tok := range dels {
-			b.WriteByte(' ')
-			b.WriteString(tok)
-		}
-		b.WriteString("; do\n")
-		b.WriteString("    rm -f \"$_corral_edir/$_corral_dt\" \"$_corral_edir/.$_corral_dt.tmp\" 2>/dev/null\n")
-		b.WriteString("  done\n")
-	}
-	if len(reads) > 0 {
-		b.WriteString("  _corral_ex=\"\"\n")
-		b.WriteString("  for _corral_rt in")
-		for _, tok := range reads {
-			b.WriteByte(' ')
-			b.WriteString(tok)
-		}
-		b.WriteString("; do\n")
-		b.WriteString("    _corral_ef=\"$_corral_edir/$_corral_rt\"\n")
-		b.WriteString("    [ -f \"$_corral_ef\" ] && [ ! -L \"$_corral_ef\" ] || continue\n")
-		b.WriteString("    if _corral_ln=$(head -n 1 \"$_corral_ef\" 2>/dev/null); then\n")
-		b.WriteString("      _corral_ex=\"${_corral_ex}${_corral_ln}\n\"\n")
-		b.WriteString("    fi\n")
-		b.WriteString("  done\n")
-		b.WriteString("  [ -n \"$_corral_ex\" ] && printf 'tmuxexits=%s\\0' \"$_corral_ex\"\n")
-	}
-	b.WriteString("  find \"$_corral_edir\" -maxdepth 1 -type f -name 'c[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]' -mmin +10080 -delete 2>/dev/null || true\n")
-	b.WriteString("fi")
-	return b.String()
+	return wrapperReadAndProbeTokensSnippet(readTokens, deleteTokens)
 }
 
 // tmuxCheckLiveAndReadExitTokensCommand builds a single read-only SSH command
 // run in onSessionBeforeClose (before the SSH transport closes on StateExited):
 //   - Lists ALL panes on the tmux server (`list-panes -a`) with \x1f separators
 //     so neither a client detach nor a cross-session pane move is mistaken for
-//     an exit, and empty #{pane_dead_status} never shifts #{pane_dead_signal}.
+//     an exit.
 //   - Reads ONLY readTokens (never deleting before SQLite persistence succeeds).
 //   - Deletes ONLY deleteTokens (already persisted).
 func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteTokens []string) string {
@@ -348,15 +302,6 @@ func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteT
 	b.WriteString("_corral_lp=\"\"\n")
 	b.WriteString("_corral_lp_rc=0\n")
 	b.WriteString("_corral_lp=$(tcmd list-panes -a -F \"#{pane_id}${_corral_us}#{pane_dead}${_corral_us}#{pane_dead_status}${_corral_us}#{pane_dead_signal}${_corral_us}#{pane_pid}${_corral_us}#{session_id}\" 2>&1) || _corral_lp_rc=$?\n")
-	b.WriteString("if [ \"$_corral_lp_rc\" -eq 0 ]; then\n")
-	b.WriteString("  case \"$_corral_lp\" in\n")
-	b.WriteString("    *\"${_corral_us}1${_corral_us}${_corral_us}${_corral_us}\"*|*'\\0371\\037\\037\\037'*)\n")
-	b.WriteString("      tcmd run-shell ':' >/dev/null 2>&1 || true\n")
-	b.WriteString("      _corral_lp_rc=0\n")
-	b.WriteString("      _corral_lp=$(tcmd list-panes -a -F \"#{pane_id}${_corral_us}#{pane_dead}${_corral_us}#{pane_dead_status}${_corral_us}#{pane_dead_signal}${_corral_us}#{pane_pid}${_corral_us}#{session_id}\" 2>&1) || _corral_lp_rc=$?\n")
-	b.WriteString("      ;;\n")
-	b.WriteString("  esac\n")
-	b.WriteString("fi\n")
 	b.WriteString("if [ \"$_corral_lp_rc\" -eq 0 ]; then\n")
 	b.WriteString("  printf 'tmuxlive_ok=1\\0'\n")
 	b.WriteString("  [ -n \"$_corral_lp\" ] && printf 'tmuxlive=%s\\0' \"$_corral_lp\"\n")
@@ -395,58 +340,6 @@ func tmuxDeleteExitTokensCommand(deleteTokens []string) string {
 	}
 	sn := tmuxReadExitTokensSnippet(nil, dels)
 	return "/bin/sh -c " + quoteShellFixed(sn)
-}
-
-type tmuxLeakedDeadPane struct {
-	PaneID  string
-	PanePID int64
-	ExitTok string
-}
-
-// tmuxCleanupLeakedDeadPanesCommand builds a guarded cleanup script for
-// Corral-owned dead panes whose pane-died hook failed to fire under load
-// (Item 11, Review #9/#10/#12). Each pane is closed via a single atomic tmux
-// server-side `if-shell -F` verifying pane_dead, pane_pid == @corral_orig_pid,
-// @corral_exit_tok ownership, and non-starting state (using the remote host's
-// own clock when available); when any condition fails, tmux performs no action
-// and leaves any live/respawned pane's options and hooks completely untouched.
-func tmuxCleanupLeakedDeadPanesCommand(sock string, panes []tmuxLeakedDeadPane) string {
-	if len(panes) == 0 {
-		return ""
-	}
-	sock = sanitizeTmuxSocketArg(sock)
-	var b strings.Builder
-	b.WriteString(agentExtraPathSh)
-	b.WriteString("\nexport PATH\nunset TMUX TMUX_PANE\ntsock=")
-	b.WriteString(quoteShellFixed(sock))
-	b.WriteByte('\n')
-	b.WriteString(tmuxCmdHelperSh)
-	b.WriteString("\n_corral_now=$(date +%s 2>/dev/null || echo 0)\ncase \"$_corral_now\" in ''|*[!0-9]*) _corral_now=0 ;; esac\n")
-	emitted := 0
-	for _, p := range panes {
-		if !tmuxPane.MatchString(p.PaneID) || p.PanePID <= 0 || !exitedTokenRE.MatchString(p.ExitTok) {
-			continue
-		}
-		emitted++
-		// Single atomic tmux if-shell -F wrapping kill-pane: if the pane was
-		// respawned, became live, changed PID/token, or is still within its
-		// remote startup window, nothing is killed and no options/hooks are cleared.
-		fmt.Fprintf(&b,
-			"if [ \"$_corral_now\" -gt 0 ]; then\n"+
-				"  _corral_cond=\"#{&&:#{&&:#{pane_dead},#{==:#{pane_pid},%d}},#{&&:#{==:#{@corral_orig_pid},%d},#{&&:#{==:#{@corral_exit_tok},%s},#{||:#{!=:#{@corral_starting},1},#{&&:#{!=:#{@corral_start_until},},#{e|<|:#{@corral_start_until},$_corral_now}}}}}}\"\n"+
-				"else\n"+
-				"  _corral_cond='#{&&:#{&&:#{pane_dead},#{==:#{pane_pid},%d}},#{&&:#{==:#{@corral_orig_pid},%d},#{&&:#{==:#{@corral_exit_tok},%s},#{!=:#{@corral_starting},1}}}}'\n"+
-				"fi\n"+
-				"tcmd if-shell -t %s -F \"$_corral_cond\" %s >/dev/null 2>&1 || true\n",
-			p.PanePID, p.PanePID, p.ExitTok,
-			p.PanePID, p.PanePID, p.ExitTok,
-			quoteShellFixed(p.PaneID), quoteShellFixed("kill-pane -t "+p.PaneID),
-		)
-	}
-	if emitted == 0 {
-		return ""
-	}
-	return "/bin/sh -c " + quoteShellFixed(b.String())
 }
 
 func parseTmuxExitFiles(raw string) []tmuxExitFileRecord {
@@ -646,7 +539,9 @@ func exitedRecordToHerdrAgent(r store.ExitedAgent) herdrAgent {
 		ExitAbnormal: r.ExitAbnormal,
 	}
 	if r.ExitAbnormal {
-		if r.FailKind != "" {
+		if r.FailKind == "launch_failed" && r.ExitReason != "" {
+			ag.Failed = "launch_failed:" + r.ExitReason
+		} else if r.FailKind != "" {
 			ag.Failed = r.FailKind
 		} else {
 			ag.Failed = "exit_unknown"

@@ -456,7 +456,19 @@ func TestR2_16_HerdrSnapshotMissingPanesRejected(t *testing.T) {
 	}
 	cli.Close()
 
-	// Case 2: explicit "panes": [] -> MUST succeed!
+	// Case 2: explicit "panes": null -> MUST error!
+	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","panes":null}}`
+	cliNull, err := Dial(context.Background(), c, "/run/herdr-test.sock")
+	if err != nil {
+		t.Fatalf("Dial null: %v", err)
+	}
+	if snap, err := cliNull.Snapshot(context.Background()); err == nil {
+		cliNull.Close()
+		t.Fatalf("Review #16: expected error for snapshot with panes:null, got snap=%+v", snap)
+	}
+	cliNull.Close()
+
+	// Case 3: explicit "panes": [] -> MUST succeed!
 	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","panes":[]}}`
 	cli2, err := Dial(context.Background(), c, "/run/herdr-test.sock")
 	if err != nil {

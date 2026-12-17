@@ -1536,6 +1536,25 @@ async function main() {
     'AgentsChat /unread must omit instance_id and round when exited_agents is off (F7)',
   )
 
+  // v9 wrapper UI: 128+N signal hint, explicit launch_failed display, and non-abnormal unknown exit.
+  const convoSrc = readFileSync(new URL('../src/terminal/Conversation.tsx', import.meta.url), 'utf8')
+  const i18nSrc = readFileSync(new URL('../src/i18n.ts', import.meta.url), 'utf8')
+  assert.match(convoSrc, /EXIT_CODE_SIGNAL_NAMES/, 'Conversation.tsx must map 128+N exit codes to signal hints')
+  assert.match(convoSrc, /convo\.failed\.exit_code_sig/, 'Conversation.tsx must render 128+N signal hint i18n key')
+  assert.match(convoSrc, /kind === 'launch_failed'/, 'Conversation.tsx must render explicit launch_failed')
+  assert.match(convoSrc, /kind\.startsWith\('launch_failed:'\)/, 'Conversation.tsx must render launch_failed detail')
+  assert.match(convoSrc, /convo\.status\.exitedUnknown/, 'Conversation.tsx must render non-abnormal exit code unknown status')
+  for (const key of [
+    'convo.failed.exit_code_sig',
+    'convo.failed.launch_failed',
+    'convo.failed.launch_failed_detail',
+    'convo.status.exitedUnknown',
+    'agents.exitedUnknownSend',
+  ]) {
+    const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) || []
+    assert.equal(matches.length, 2, `i18n.ts must define both ZH and EN entries for ${key}`)
+  }
+
   const chromeBin = findChromium()
   if (chromeBin && typeof WebSocket === 'function') {
     await runFlagOffBrowserChecks(chromeBin)

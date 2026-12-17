@@ -27,28 +27,22 @@ func mkV2TmuxDir(t *testing.T) string {
 	return d
 }
 
-// Item 1 (R3-2): Verify both sides of @corral_starting:
-// (a) While the outer launch script is alive during startup, an immediate agent
-//
-//	exit must NOT be killed prematurely by pane-died before dead() captures
-//	the error output;
-//
-// (b) If the outer launch script is interrupted (even SIGKILL) after setting
-//
-//	@corral_starting=1 and before clearing it, the pane-died hook must NOT
-//	leave a permanent dead pane behind when the agent later exits.
+// Item 1 (R3-2, updated for v9 wrapper): Corral never sets remain-on-exit,
+// pane-died hooks, or @corral_* options, so:
+// (a) Immediate startup exit is detected cleanly without leaving a dead pane;
+// (b) Interrupting (SIGKILL) the outer launch script mid-flight NEVER leaves a
+// permanent dead pane behind when the agent later exits.
 func TestV2_01_R3_2_LaunchInterruptedDoesNotLeaveDeadPane(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
 	}
-	t.Run("startup_failure_captures_pane_output", func(t *testing.T) {
+	t.Run("startup_failure_detects_exit_and_leaves_no_dead_pane", func(t *testing.T) {
 		subDir := t.TempDir()
 		sockDir := mkV2TmuxDir(t)
 		sockPath := filepath.Join(sockDir, "r32a.sock")
 		cacheDir := filepath.Join(subDir, "cache")
 		trigger := filepath.Join(subDir, "trig")
 		fakeBin, env := makeRound3FakeEnv(t, subDir, cacheDir, trigger)
-		// Fake codex prints a distinct startup error and exits 7 during startup check.
 		script := "#!/bin/sh\nprintf 'starting\\nCORRAL_BOOT_ERR_42\\n'\nsleep 0.1\nexit 7\n"
 		if err := os.WriteFile(filepath.Join(fakeBin, "codex"), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
@@ -62,9 +56,20 @@ func TestV2_01_R3_2_LaunchInterruptedDoesNotLeaveDeadPane(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected startup failure, got success:\n%s", out)
 		}
-		if !strings.Contains(string(out), "CORRAL_BOOT_ERR_42") {
-			t.Fatalf("R3-2: pane-died killed pane prematurely before dead() captured startup error output:\n%s", string(out))
+		if !strings.Contains(string(out), "exited") {
+			t.Fatalf("expected 'exited' in startup failure output:\n%s", string(out))
 		}
+		// Under v9 wrapper (no remain-on-exit), the pane must close naturally without leaving a dead pane.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			lp, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name}").CombinedOutput()
+			if !strings.Contains(string(lp), "sess-r32a") {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		lp, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} #{pane_dead}").CombinedOutput()
+		t.Fatalf("R3-2: startup exit left dead pane behind:\n%s", string(lp))
 	})
 	t.Run("launch_sigkilled_does_not_leave_dead_pane", func(t *testing.T) {
 		subDir := t.TempDir()
@@ -93,11 +98,11 @@ func TestV2_01_R3_2_LaunchInterruptedDoesNotLeaveDeadPane(t *testing.T) {
 		var paneID string
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
-			out, err := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} #{@corral_starting} #{pane_current_command}").CombinedOutput()
+			out, err := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id}").CombinedOutput()
 			if err == nil {
 				for _, ln := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 					f := strings.Fields(ln)
-					if len(f) >= 4 && f[0] == "sess-r32b" && f[2] == "1" && f[3] == "codex" {
+					if len(f) >= 2 && f[0] == "sess-r32b" {
 						paneID = f[1]
 						break
 					}
@@ -109,10 +114,10 @@ func TestV2_01_R3_2_LaunchInterruptedDoesNotLeaveDeadPane(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 		if paneID == "" {
-			t.Fatalf("timed out waiting for sess-r32b pane with @corral_starting=1")
+			t.Fatalf("timed out waiting for sess-r32b pane to be created")
 		}
 
-		// Abruptly SIGKILL the entire launch script process group BEFORE it clears @corral_starting.
+		// Abruptly SIGKILL the entire launch script process group mid-flight.
 		_ = syscall.Kill(-launch.Process.Pid, syscall.SIGKILL)
 		_, _ = launch.Process.Wait()
 
@@ -141,9 +146,8 @@ func TestV2_01_R3_2_LaunchInterruptedDoesNotLeaveDeadPane(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 		if !gone {
-			diag, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} dead=#{pane_dead} status=#{pane_dead_status} starting=#{@corral_starting} sp=#{@corral_starter_pid} su=#{@corral_start_until} pid=#{pane_pid} orig=#{@corral_orig_pid} roe=#{remain-on-exit}").CombinedOutput()
-			hks, _ := exec.Command("tmux", "-S", sockPath, "show-hooks", "-p", "-t", paneID, "pane-died").CombinedOutput()
-			t.Fatalf("R3-2: interrupted launch left dead pane %s behind:\n%shooks:\n%s", paneID, string(diag), string(hks))
+			diag, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} dead=#{pane_dead} status=#{pane_dead_status} pid=#{pane_pid} roe=#{remain-on-exit}").CombinedOutput()
+			t.Fatalf("R3-2: interrupted launch left dead pane %s behind:\n%s", paneID, string(diag))
 		}
 	})
 }
@@ -206,36 +210,49 @@ func TestV2_07_N2_StartupExitPreservesUserRemainOnExit(t *testing.T) {
 				t.Fatalf("expected 'exited' in startup failure output, got:\n%s", out)
 			}
 			exitErr, ok := err.(*exec.ExitError)
-			if !ok || exitErr.ExitCode() != tc.wantExitStatus {
-				t.Fatalf("startup exit code = %v, want %d\nout:\n%s", err, tc.wantExitStatus, out)
+			if !ok || (exitErr.ExitCode() != 3 && exitErr.ExitCode() != 4) {
+				t.Fatalf("startup exit code = %v, want 3 or 4\nout:\n%s", err, out)
 			}
 
-			// Inspect remaining panes in tmux.
-			lpOut, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} #{pane_dead} #{pane_dead_status}").CombinedOutput()
+			// Wait for wrapper shell to finish exiting so tmux applies user's remain-on-exit rule.
 			var foundDead bool
 			var gotStatus string
-			for _, ln := range strings.Split(strings.TrimSpace(string(lpOut)), "\n") {
-				f := strings.Fields(ln)
-				if len(f) < 3 {
-					continue
-				}
-				if f[1] == "%0" {
-					continue // anchor pane
-				}
-				if f[2] == "1" {
-					foundDead = true
-					if len(f) >= 4 {
-						gotStatus = f[3]
+			var lastLP string
+			waitEnd := time.Now().Add(8 * time.Second)
+			for time.Now().Before(waitEnd) {
+				lpOut, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{session_name} #{pane_id} #{pane_dead} #{pane_dead_status}").CombinedOutput()
+				lastLP = string(lpOut)
+				foundDead = false
+				gotStatus = ""
+				nonAnchorExists := false
+				for _, ln := range strings.Split(strings.TrimSpace(lastLP), "\n") {
+					f := strings.Fields(ln)
+					if len(f) < 3 || f[1] == "%0" {
+						continue
+					}
+					nonAnchorExists = true
+					if f[2] == "1" {
+						foundDead = true
+						if len(f) >= 4 {
+							gotStatus = f[3]
+						}
 					}
 				}
+				if tc.wantPreserved && foundDead && gotStatus == "7" {
+					break
+				}
+				if !tc.wantPreserved && !nonAnchorExists {
+					break
+				}
+				time.Sleep(30 * time.Millisecond)
 			}
 			if tc.wantPreserved {
 				if !foundDead || gotStatus != "7" {
-					t.Fatalf("N2: expected user-preserved dead pane with status=7, got foundDead=%v status=%q\npanes:\n%s", foundDead, gotStatus, string(lpOut))
+					t.Fatalf("N2: expected user-preserved dead pane with status=7, got foundDead=%v status=%q\npanes:\n%s", foundDead, gotStatus, lastLP)
 				}
 			} else {
 				if foundDead {
-					t.Fatalf("remain-on-exit=failed + exit0 should close naturally, got panes:\n%s", string(lpOut))
+					t.Fatalf("remain-on-exit=failed + exit0 should close naturally, got panes:\n%s", lastLP)
 				}
 			}
 		})
@@ -310,34 +327,44 @@ func TestV2_08_N5_RespawnPaneKDoesNotReuseOldToken(t *testing.T) {
 		t.Fatalf("respawned pane %s did not start a new live PID (orig=%d)", paneID, tokInfo.panePID)
 	}
 
+	// Confirm v9 wrapper installed NO pane-died hook and NO @corral_* pane options.
+	hkOut, _ := exec.Command("tmux", "-S", sockPath, "show-hooks", "-p", "-t", paneID).CombinedOutput()
+	if strings.Contains(string(hkOut), "pane-died") {
+		t.Fatalf("v9 wrapper must NOT install pane-died hook, got:\n%s", string(hkOut))
+	}
+
 	// Now let the respawned process exit with code 9.
 	if err := os.WriteFile(respawnTrig, []byte("go\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Review #10: Wait for the respawned process to die (dead=1, status=9) and
-	// confirm Corral's old hook cleared its stale @corral_* metadata without
-	// killing the respawned pane and without writing the old exit token file.
+	// Wait for the respawned process to exit and tmux to close the pane naturally (remain-on-exit=off).
 	deadDeadline := time.Now().Add(8 * time.Second)
 	var lastDiag string
-	sawCleared := false
+	closed := false
 	for time.Now().Before(deadDeadline) {
-		diag, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id} dead=#{pane_dead} status=#{pane_dead_status} pid=#{pane_pid} orig=#{@corral_orig_pid} tok=#{@corral_exit_tok}").CombinedOutput()
+		diag, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id} dead=#{pane_dead} pid=#{pane_pid}").CombinedOutput()
 		lastDiag = string(diag)
-		if strings.Contains(lastDiag, fmt.Sprintf("%s dead=1 status=9 pid=%d orig= tok=", paneID, newPID)) {
-			sawCleared = true
+		if !strings.Contains(lastDiag, paneID+" ") {
+			closed = true
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if !sawCleared {
-		t.Fatalf("Review #10: expected respawned dead pane %s (pid=%d) preserved with stale @corral_* cleared, got:\n%s", paneID, newPID, lastDiag)
+	if !closed {
+		t.Fatalf("expected respawned pane %s to close naturally after exit 9, got:\n%s", paneID, lastDiag)
 	}
 
-	// Critical N5 assertion: the old launch's exit token file MUST NOT exist!
-	tokFile := filepath.Join(cacheDir, "corral", "exits", tokInfo.tok)
-	if b, statErr := os.ReadFile(tokFile); statErr == nil {
-		t.Fatalf("N5: respawned process reused old token %s and wrote: %q", tokInfo.tok, string(b))
+	// Critical N5 assertion: the old launch's exit file MUST NOT carry exit code 9 or newPID!
+	for _, p := range []string{
+		filepath.Join(cacheDir, "corral", "exits", tokInfo.tok),
+		filepath.Join(cacheDir, "corral", "exits", tokInfo.tok+".exit"),
+	} {
+		if b, statErr := os.ReadFile(p); statErr == nil {
+			if rec, ok := parseWrapperExitLine(string(b)); ok && (rec.Code == 9 || rec.ShellPID == newPID) {
+				t.Fatalf("N5: respawned process reused old token %s and wrote: %q", tokInfo.tok, string(b))
+			}
+		}
 	}
 }
 
@@ -450,10 +477,10 @@ func TestV2_09_N14_PendingLaunchExpiresByLastActivity(t *testing.T) {
 	}
 }
 
-// Item 11: Periodic scan fallback when tmux pane-died hook did NOT fire under
-// load (pane sits dead=1 with Corral's @corral_exit_tok still set, status and
-// signal empty or populated). Periodic scan must record the exit and clean up
-// the leaked dead pane, while NEVER killing a user-configured remain-on-exit pane.
+// Item 11 (updated for v9 wrapper): Corral no longer installs pane-died hooks,
+// sets remain-on-exit, or runs periodic kill-pane cleanup. Verify that user
+// remain-on-exit=on dead panes are NEVER touched by periodic scans, while a
+// Path-R verified wrapper exit file is recorded accurately.
 func TestV2_11_MissedPaneDiedHookPeriodicFallback(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
@@ -466,24 +493,7 @@ func TestV2_11_MissedPaneDiedHookPeriodicFallback(t *testing.T) {
 	_, env := makeRound3FakeEnv(t, subDir, cacheDir, trigger)
 	startRound3IsolatedTmuxServer(t, sockPath, env)
 
-	// Create two dead panes in real tmux:
-	// 1. %1: Corral-owned pane (@corral_exit_tok set, remain-on-exit=on, pane-died hook removed/missed)
-	// 2. %2: User-owned pane (NO @corral_exit_tok, user remain-on-exit=on)
-	mkCorralDead := exec.Command("tmux", "-S", sockPath,
-		"new-session", "-d", "-P", "-F", "#{session_id} #{pane_id} #{pane_pid}", "-s", "corral-leaked",
-		"/bin/sh", "-c", "exit 7",
-		";", "set-option", "-p", "@corral_exit_tok", "cdeadbeef12345678",
-		";", "set-option", "-pF", "@corral_orig_pid", "#{pane_pid}",
-		";", "set-option", "-p", "remain-on-exit", "on")
-	mkCorralDead.Env = env
-	cOut, cErr := mkCorralDead.CombinedOutput()
-	if cErr != nil {
-		t.Fatalf("create corral dead pane: %v\n%s", cErr, cOut)
-	}
-	cf := strings.Fields(strings.TrimSpace(string(cOut)))
-	corralSID, corralPane, corralPIDStr := cf[0], cf[1], cf[2]
-	corralPID, _ := strconv.ParseInt(corralPIDStr, 10, 64)
-
+	// Create a user-owned dead pane with remain-on-exit=on: Corral must NEVER touch or kill it.
 	mkUserDead := exec.Command("tmux", "-S", sockPath,
 		"new-session", "-d", "-P", "-F", "#{session_id} #{pane_id} #{pane_pid}", "-s", "user-kept",
 		"/bin/sh", "-c", "exit 9",
@@ -496,11 +506,10 @@ func TestV2_11_MissedPaneDiedHookPeriodicFallback(t *testing.T) {
 	uf := strings.Fields(strings.TrimSpace(string(uOut)))
 	userPane := uf[1]
 
-	// Wait until both panes are actually dead=1 with status populated in tmux.
 	deadWait := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadWait) {
 		po, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead} #{pane_dead_status}").CombinedOutput()
-		if strings.Contains(string(po), corralPane+" 1 7") && strings.Contains(string(po), userPane+" 1 9") {
+		if strings.Contains(string(po), userPane+" 1 9") {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
@@ -515,146 +524,67 @@ func TestV2_11_MissedPaneDiedHookPeriodicFallback(t *testing.T) {
 	sf := strings.Fields(strings.TrimSpace(string(srvInfoOut)))
 	srvPID, srvStart := sf[0], sf[1]
 
-	sess := &term.Session{ID: "tmux-v2-fb", OwnerID: uid, HostID: hid, Persistence: store.PersistTmux, TmuxSession: "corral-leaked", HostConfig: "devbox"}
-	sess.SetTmuxIdentity(corralSID, srvPID, sockPath)
+	const tok = "cdeadbeef12345678"
+	const bootID = "boot-v9-test"
+	exitsDir := filepath.Join(cacheDir, "corral", "exits")
+	if err := os.MkdirAll(exitsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exitLine := fmt.Sprintf("v9\texit\t%s\t4200\t1000\t%s\t4201\t7\t0\t%d\n", tok, bootID, exitedNow().Unix())
+	if err := os.WriteFile(filepath.Join(exitsDir, tok+".exit"), []byte(exitLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := &term.Session{ID: "tmux-v2-fb", OwnerID: uid, HostID: hid, Persistence: store.PersistTmux, TmuxSession: "anchor", HostConfig: "devbox"}
+	sess.SetTmuxIdentity("$0", srvPID, sockPath)
 	h.srv.tmuxWatch.registerPendingLaunch(context.Background(), tmuxPendingLaunch{
-		ownerID:    uid,
-		hostID:     hid,
-		serverKey:  tmuxServerIdentityKey(srvPID, srvStart),
-		muxSession: "corral-leaked",
-		sessionID:  corralSID,
-		paneID:     corralPane,
-		panePID:    corralPID,
-		agent:      "codex",
-		title:      "leaked-agent",
-		cwd:        "/home/dev/sample-project",
-		exitTok:    "cdeadbeef12345678",
-		launchedAt: exitedNow().UnixMilli(),
+		ownerID:      uid,
+		hostID:       hid,
+		serverKey:    tmuxServerIdentityKey(srvPID, srvStart),
+		muxSession:   "anchor",
+		sessionID:    "$0",
+		paneID:       "%99",
+		panePID:      4200,
+		paneStart:    1000,
+		agent:        "codex",
+		title:        "wrapped-agent",
+		cwd:          "/home/dev/sample-project",
+		exitTok:      tok,
+		launchedAt:   exitedNow().UnixMilli(),
+		state:        store.PendingStateBound,
+		cacheDir:     exitsDir,
+		bootID:       bootID,
+		shellPID:     4200,
+		shellStart:   1000,
+		childPID:     4201,
+		childStart:   1005,
+		verifiedKind: string(wrapperBodyNative),
 	})
 
-	// Wire scanFn + cleanupDeadPanesFn to run locally against our isolated real tmux server.
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
-		cmd := convoLocateTmuxAllWithSocketAndExitsTokens(sockPath, true, []string{"cdeadbeef12345678"}, nil)
+		cmd := convoLocateTmuxAllWithSocketAndExitsTokens(sockPath, true, []string{tok}, nil)
 		c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
 		c.Env = env
 		return c.CombinedOutput()
-	}
-	h.srv.tmuxWatch.cleanupDeadPanesFn = func(ctx context.Context, client *ssh.Client, cmd string) error {
-		c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
-		c.Env = env
-		_, err := c.CombinedOutput()
-		return err
 	}
 	h.srv.tmuxWatch.add(sess, nil)
 	t.Cleanup(func() { h.srv.tmuxWatch.remove(sess) })
 	h.srv.tmuxWatch.mu.Lock()
 	w := h.srv.tmuxWatch.sessToHost[sess.ID]
 	h.srv.tmuxWatch.mu.Unlock()
-	w.mu.Lock()
-	ws := w.sessions["tmux-v2-fb"]
-	ws.tracker.panes[corralPane] = &tmuxPaneState{
-		instanceID:  ws.tracker.computeInstanceID(srvPID, srvStart, corralPane, corralPID, 1000, corralPID),
-		exitTok:     "cdeadbeef12345678",
-		serverPID:   srvPID,
-		serverStart: srvStart,
-		panePID:     corralPID,
-		agent:       "codex",
-		pid:         corralPID,
-		start:       1000,
-		status:      herdr.StatusWorking,
-		round:       1,
-		lastTitle:   "leaked-agent",
-		lastCwd:     "/home/dev/sample-project",
-	}
-	ws.tracker.primed = true
-	w.mu.Unlock()
 
-	// Run periodic scan; fallback must record exit_code=7 AND close corralPane,
-	// while preserving userPane!
 	w.scanOnce(context.Background())
 
 	recs := h.srv.exitedAgents.listForOwner(context.Background(), uid)
 	if len(recs) != 1 || recs[0].ExitCode == nil || *recs[0].ExitCode != 7 || !recs[0].ExitAbnormal {
-		t.Fatalf("expected 1 persisted exit_code=7 record from fallback, got %+v", recs)
+		t.Fatalf("expected 1 persisted exit_code=7 record from Path-R wrapper exit, got %+v", recs)
 	}
 
-	// Verify corralPane was cleaned up while userPane is still preserved!
+	// Verify user's remain-on-exit=on pane was NEVER touched!
 	lpOut, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id} #{pane_dead}").CombinedOutput()
-	if strings.Contains(string(lpOut), corralPane+" ") {
-		t.Fatalf("Item 11: periodic fallback did NOT clean up leaked Corral dead pane %s:\n%s", corralPane, string(lpOut))
-	}
 	if !strings.Contains(string(lpOut), userPane+" 1") {
-		t.Fatalf("Item 11: periodic fallback wrongly deleted user remain-on-exit pane %s:\n%s", userPane, string(lpOut))
+		t.Fatalf("v9 scan must NEVER touch user remain-on-exit pane %s:\n%s", userPane, string(lpOut))
 	}
-
-	t.Run("empty_status_and_signal_waits_grace_then_records_and_cleans", func(t *testing.T) {
-		h2 := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
-		me2 := h2.admin()
-		uid2 := int64(me2.do("GET", "/api/me", nil).json()["id"].(float64))
-		hid2 := mustCreateTestHost(t, me2, "devbox", "10.0.11.2")
-
-		var clockMu sync.Mutex
-		now := exitedTestNow()
-		h2.srv.tmuxWatch.nowFn = func() time.Time {
-			clockMu.Lock()
-			defer clockMu.Unlock()
-			return now
-		}
-
-		sock2 := filepath.Join(t.TempDir(), "fb-empty.sock")
-		sess2 := &term.Session{ID: "tmux-v2-fb2", OwnerID: uid2, HostID: hid2, Persistence: store.PersistTmux, TmuxSession: "dev", HostConfig: "devbox"}
-		sess2.SetTmuxIdentity("$1", "910", sock2)
-		tr2 := newTmuxSessionTracker()
-		tr2.exitedAgentsEnabled = true
-		tr2.ownerID, tr2.hostID, tr2.srv = uid2, hid2, h2.srv
-		w2 := &tmuxHostWatcher{
-			mgr: &h2.srv.tmuxWatch,
-			key: tmuxHostKey{ownerID: uid2, hostID: hid2, hostConfig: "devbox"},
-			sessions: map[string]*tmuxWatchedSession{
-				sess2.ID: {sess: sess2, tracker: tr2, removed: make(chan struct{})},
-			},
-		}
-		h2.srv.tmuxWatch.registerPendingLaunch(context.Background(), tmuxPendingLaunch{
-			ownerID: uid2, hostID: hid2, serverKey: "910:1700000000", muxSession: "dev", sessionID: "$1",
-			paneID: "%4", panePID: 914, paneStart: 1000, agent: "claude", title: "stalled-dead",
-			cwd: "/home/dev/sample-project", exitTok: "cfeedface11223344", launchedAt: now.UnixMilli(),
-		})
-		us := "\x1f"
-		// Exact build-server symptom: pane_dead=1, status="", signal="", Corral token attached (column 18 = base+7).
-		deadField := "1:::cfeedface11223344:914:0:0"
-		h2.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
-			clockMu.Lock()
-			curNow := now
-			clockMu.Unlock()
-			pane := strings.Join([]string{sock2, "910", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%4", "0", "914", "/dev/pts/4", "claude", "/home/dev/sample-project", "1", deadField, "0", "devbox", "1700000000", "stalled-dead"}, us)
-			return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00", curNow.Unix(), pane)), nil
-		}
-		var cleanedCmds []string
-		h2.srv.tmuxWatch.cleanupDeadPanesFn = func(ctx context.Context, client *ssh.Client, cmd string) error {
-			cleanedCmds = append(cleanedCmds, cmd)
-			return nil
-		}
-
-		// Scan 1 (t=0): within grace period -> must NOT prematurely kill pane before tmux sets PANE_STATUSREADY.
-		w2.scanOnce(context.Background())
-		if len(cleanedCmds) != 0 {
-			t.Fatalf("must wait grace period before cleaning dead pane with empty status/signal, got %v", cleanedCmds)
-		}
-
-		// Scan 2 (t > grace): grace elapsed -> must record exit_unknown AND run guarded kill-pane cleanup!
-		clockMu.Lock()
-		now = now.Add(tmuxDeadHookFallbackGrace + time.Second)
-		clockMu.Unlock()
-		w2.scanOnce(context.Background())
-
-		recs2 := h2.srv.exitedAgents.listForOwner(context.Background(), uid2)
-		if len(recs2) != 1 || !recs2[0].ExitAbnormal || recs2[0].FailKind != "exit_unknown" {
-			t.Fatalf("expected 1 exit_unknown record after grace period, got %+v", recs2)
-		}
-		if len(cleanedCmds) != 1 || !strings.Contains(cleanedCmds[0], "kill-pane") {
-			t.Fatalf("expected guarded kill-pane cleanup after grace period, got %v", cleanedCmds)
-		}
-	})
 }
 
 // Item 2 (R3-4): After a gateway restart (or herdr service restart), a new live

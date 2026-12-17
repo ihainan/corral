@@ -501,8 +501,13 @@ func TestRound4_1_TmuxListPanesFormatMatches9344b4ebWhenFlagOff(t *testing.T) {
 	}
 
 	onCmd := convoLocateTmuxAllWithSocketAndExits("", true)
-	if !strings.Contains(onCmd, `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal}#{?@corral_exit_tok,:#{@corral_exit_tok}:#{@corral_orig_pid}:#{@corral_starting}:#{@corral_start_until},},0}`) {
-		t.Fatalf("flag ON list-panes must query pane_dead_status/pane_dead_signal and Corral dead-pane metadata:\n%s", onCmd)
+	if !strings.Contains(onCmd, `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`) {
+		t.Fatalf("flag ON list-panes must query pane_dead_status/pane_dead_signal:\n%s", onCmd)
+	}
+	for _, removed := range []string{"@corral_exit_tok", "@corral_orig_pid", "@corral_starting", "@corral_start_until", "run-shell ':'"} {
+		if strings.Contains(onCmd, removed) {
+			t.Fatalf("v9 flag ON list-panes must NOT contain removed hook/option %q:\n%s", removed, onCmd)
+		}
 	}
 }
 
