@@ -103,12 +103,6 @@ export function useActivePermissionOutcome(
   rawPermOutcome: ConvoPermissionOutcome | undefined,
   opts: { latestEntryMs: number; agentRunning: boolean; resetKey: string },
 ): ConvoPermissionOutcome | undefined {
-  const dismissedRef = useRef<Set<string>>(new Set())
-  const lastResetKeyRef = useRef(opts.resetKey)
-  if (lastResetKeyRef.current !== opts.resetKey) {
-    lastResetKeyRef.current = opts.resetKey
-    dismissedRef.current.clear()
-  }
   const [nowMs, setNowMs] = useState(() => Date.now())
   useEffect(() => {
     const now = Date.now()
@@ -127,8 +121,21 @@ export function useActivePermissionOutcome(
       latestEntryMs: opts.latestEntryMs,
       agentRunning: opts.agentRunning,
     },
-    dismissedRef.current,
+    opts.resetKey,
   )
+}
+
+interface StructuredPermissionCardProps {
+  sessionId: string
+  pane?: string
+  agentSession?: string
+  request: ConvoPermissionRequest
+  externalReceipt?: PushApprovalReceipt | null
+  latestEntryMs?: number
+  agentRunning?: boolean
+  onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
+  onAct?: () => void
+  onDone?: (resolvedBy?: string) => void
 }
 
 export function StructuredPermissionCard({
@@ -142,31 +149,7 @@ export function StructuredPermissionCard({
   onReceiptConfirmed,
   onAct,
   onDone,
-}: {
-  sessionId: string
-  pane?: string
-  agentSession?: string
-  request: ConvoPermissionRequest
-  externalReceipt?: PushApprovalReceipt | null
-  latestEntryMs?: number
-  agentRunning?: boolean
-  onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
-  onAct?: () => void
-  onDone?: (resolvedBy?: string) => void
-}) {
-  const matchingExternalTop =
-    externalReceipt &&
-    receiptMatchesStructuredRequest(externalReceipt, {
-      sessionId,
-      pane,
-      agentSession,
-      requestId: request.id,
-    })
-      ? externalReceipt
-      : null
-  if (matchingExternalTop) {
-    return <ApprovalStatusRow text={formatReceiptText(matchingExternalTop, Date.now(), t, choiceText, relTime)} />
-  }
+}: StructuredPermissionCardProps) {
   if (isOpenCodePermissionRequest(request)) {
     return (
       <OpenCodePermissionCard
@@ -269,10 +252,32 @@ export function StructuredPermissionCard({
     return () => window.clearTimeout(timer)
   }, [resolvedStatus, resolvedAtMs])
 
+  const matchingLocalReceipt =
+    receipt &&
+    receiptMatchesStructuredRequest(receipt, {
+      sessionId,
+      pane,
+      agentSession,
+      requestId: request.id,
+    })
+      ? receipt
+      : null
+  const matchingExternalReceipt =
+    externalReceipt &&
+    receiptMatchesStructuredRequest(externalReceipt, {
+      sessionId,
+      pane,
+      agentSession,
+      requestId: request.id,
+    })
+      ? externalReceipt
+      : null
+  const activeReceipt = matchingExternalReceipt ?? matchingLocalReceipt
+
   const remainingSec = isSubagent && deadlineMs > 0 ? remainingSubagentSeconds(deadlineMs, nowMs) : 0
 
   useEffect(() => {
-    if (!isSubagent || deadlineMs <= 0 || resolvedStatus) return
+    if (!isSubagent || deadlineMs <= 0 || resolvedStatus || activeReceipt) return
     const timer = window.setInterval(() => {
       const cur = Date.now()
       setNowMs(cur)
@@ -282,7 +287,7 @@ export function StructuredPermissionCard({
       }
     }, 250)
     return () => window.clearInterval(timer)
-  }, [isSubagent, deadlineMs, resolvedStatus])
+  }, [isSubagent, deadlineMs, resolvedStatus, activeReceipt])
 
   const releaseToTerminal = async () => {
     if (busy) return
@@ -367,6 +372,7 @@ export function StructuredPermissionCard({
         setReceipt(res.receipt)
         onReceiptConfirmedRef.current?.(res.receipt)
       }
+      expiredFiredRef.current = true
       markResolved(t('permHook.answeredHere'), false)
       onDoneRef.current?.(res.resolved_by ?? 'corral')
     } catch (e) {
@@ -384,6 +390,7 @@ export function StructuredPermissionCard({
         } else {
           markResolved(t('permHook.fallbackReleased'), true)
         }
+        expiredFiredRef.current = true
         onDoneRef.current?.(by || 'closed')
       } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
         setError(t('permHook.unavailable'))
@@ -399,27 +406,6 @@ export function StructuredPermissionCard({
     }
   }
 
-  const matchingLocalReceipt =
-    receipt &&
-    receiptMatchesStructuredRequest(receipt, {
-      sessionId,
-      pane,
-      agentSession,
-      requestId: request.id,
-    })
-      ? receipt
-      : null
-  const matchingExternalReceipt =
-    externalReceipt &&
-    receiptMatchesStructuredRequest(externalReceipt, {
-      sessionId,
-      pane,
-      agentSession,
-      requestId: request.id,
-    })
-      ? externalReceipt
-      : null
-  const activeReceipt = matchingExternalReceipt ?? matchingLocalReceipt
   if (activeReceipt) {
     return <ApprovalStatusRow text={formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)} />
   }

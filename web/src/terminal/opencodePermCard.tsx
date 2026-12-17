@@ -105,6 +105,7 @@ export function OpenCodePermissionCard({
   const [resolvedAtMs, setResolvedAtMs] = useState(0)
   const [resolvedWarn, setResolvedWarn] = useState(false)
   const dismissedResolvedAtRef = useRef(0)
+  const doneFiredRef = useRef(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
   const mountedRef = useRef(true)
@@ -142,6 +143,7 @@ export function OpenCodePermissionCard({
     setResolvedAtMs(alreadyExpired ? now : 0)
     setResolvedWarn(alreadyExpired)
     dismissedResolvedAtRef.current = 0
+    doneFiredRef.current = false
     setNowMs(now)
     setReceipt(null)
     setRejectNote('')
@@ -150,13 +152,16 @@ export function OpenCodePermissionCard({
     const nextForm = parseOpenCodeForm(request)
     setDraft(nextForm ? createOpenCodeFormDraft(nextForm.fields) : { values: {}, rawNumbers: {}, customText: {} })
     if (alreadyExpired) {
+      doneFiredRef.current = true
       onDoneRef.current?.('timeout')
       return
     }
     if (dl <= 0) return
     const waitMs = Math.max(0, dl - now)
     const timer = window.setTimeout(() => {
+      if (doneFiredRef.current) return
       const expiredAt = Date.now()
+      doneFiredRef.current = true
       setExpired(true)
       setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
       setResolvedAtMs(expiredAt)
@@ -221,6 +226,7 @@ export function OpenCodePermissionCard({
       }
       const at = Date.now()
       dismissedResolvedAtRef.current = 0
+      doneFiredRef.current = true
       setResolvedStatus(t('permHook.answeredHere'))
       setResolvedAtMs(at)
       setResolvedWarn(false)

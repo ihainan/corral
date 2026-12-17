@@ -3753,13 +3753,28 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 				rpcPane = pane
 			}
 		default:
-			if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
-				rpcPane = tp
-			} else if hp := strings.TrimSpace(target.Pane); hp != "" {
-				rpcPane = hp
-			} else if pane != "" && sess.CurrentPersistence() == "tmux" {
-				if s.verifyTmuxPaneClaudeSessionLive(r.Context(), sess, pane, rpcAgentSession) {
-					rpcPane = pane
+			// Even when the launch token bound a pane at startup (TmuxPane or
+			// Herdr Pane), live-verify that the pane's current foreground
+			// Claude process still matches rpcAgentSession before writing or
+			// broadcasting a receipt. When mismatched or unverifiable, keep
+			// the RPC decision success (200 OK) and skip the receipt.
+			candPane := strings.TrimSpace(target.TmuxPane)
+			if candPane == "" {
+				candPane = strings.TrimSpace(target.Pane)
+			}
+			if candPane == "" && sess.CurrentPersistence() == "tmux" {
+				candPane = pane
+			}
+			if candPane != "" {
+				switch sess.CurrentPersistence() {
+				case "tmux":
+					if s.verifyTmuxPaneClaudeSessionLive(r.Context(), sess, candPane, rpcAgentSession) {
+						rpcPane = candPane
+					}
+				case "herdr":
+					if s.verifyHerdrPaneClaudeSessionLive(r.Context(), sess, candPane, rpcAgentSession) {
+						rpcPane = candPane
+					}
 				}
 			}
 		}
@@ -3839,6 +3854,27 @@ func (s *Server) verifyTmuxPaneClaudeSessionLive(ctx context.Context, sess *term
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(best.sid), wantSessionID)
+}
+
+// verifyHerdrPaneClaudeSessionLive confirms via a live foreground Claude probe
+// that the given Herdr pane currently runs wantSessionID in the foreground.
+// Used only when approvalReceiptsEnabled is on.
+func (s *Server) verifyHerdrPaneClaudeSessionLive(ctx context.Context, sess *term.Session, pane, wantSessionID string) bool {
+	if s == nil || sess == nil || pane == "" || wantSessionID == "" {
+		return false
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		socket, _ = sess.CurrentHerdrIdentity()
+	}
+	if socket == "" {
+		return false
+	}
+	probe, ok := s.runHerdrClaudeProbe(ctx, sess, socket, pane, wantSessionID, 64)
+	if !ok || probe.noProc || probe.fgClaude == nil || !probe.fgClaude.fg {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(probe.fgClaude.sid), wantSessionID)
 }
 
 type permissionReleaseBody struct {

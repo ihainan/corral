@@ -1095,6 +1095,31 @@ export function isPermissionOutcomeActive(
   return true
 }
 
+const MAX_DISMISSED_OUTCOME_SCOPES = 256
+const MAX_DISMISSED_OUTCOMES_PER_SCOPE = 64
+const dismissedOutcomesByScope = new Map<string, Set<string>>()
+
+function scopeDismissedSet(scopeKey: string): Set<string> {
+  const existing = dismissedOutcomesByScope.get(scopeKey)
+  if (existing) {
+    // Refresh insertion order for bounded LRU eviction.
+    dismissedOutcomesByScope.delete(scopeKey)
+    dismissedOutcomesByScope.set(scopeKey, existing)
+    return existing
+  }
+  const created = new Set<string>()
+  dismissedOutcomesByScope.set(scopeKey, created)
+  if (dismissedOutcomesByScope.size > MAX_DISMISSED_OUTCOME_SCOPES) {
+    const oldestScope = dismissedOutcomesByScope.keys().next().value
+    if (oldestScope !== undefined) dismissedOutcomesByScope.delete(oldestScope)
+  }
+  return created
+}
+
+export function clearDismissedPermissionOutcomes(): void {
+  dismissedOutcomesByScope.clear()
+}
+
 export function permissionOutcomeKey(
   outcome: Pick<ConvoPermissionOutcome, 'id' | 'at_ms'> | undefined | null,
 ): string {
@@ -1106,15 +1131,21 @@ export function resolveActivePermissionOutcome(
   prev: ConvoPermissionOutcome | undefined,
   incoming: ConvoPermissionOutcome | undefined,
   opts: OutcomeFreshnessOpts,
-  dismissed?: Set<string>,
+  dismissedOrScope?: Set<string> | string,
 ): ConvoPermissionOutcome | undefined {
   if (!incoming) return undefined
+  const dismissed =
+    typeof dismissedOrScope === 'string'
+      ? dismissedOrScope
+        ? scopeDismissedSet(dismissedOrScope)
+        : undefined
+      : dismissedOrScope
   const key = permissionOutcomeKey(incoming)
   if (key && dismissed?.has(key)) return undefined
   if (!isPermissionOutcomeActive(incoming, opts)) {
     if (key && dismissed) {
       dismissed.add(key)
-      if (dismissed.size > 64) {
+      if (dismissed.size > MAX_DISMISSED_OUTCOMES_PER_SCOPE) {
         const oldest = dismissed.values().next().value
         if (oldest !== undefined) dismissed.delete(oldest)
       }

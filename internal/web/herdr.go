@@ -5129,9 +5129,11 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		notifyTimingMu.RUnlock()
 		if hasProbeHook || !hasLogHook {
 			if probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, 64); probed {
-				if probe.noProc {
-					escProbedSID = strings.TrimSpace(probe.noProcSID)
-				} else if probe.fgClaude != nil {
+				// Only trust a live foreground Claude process from /proc; on
+				// no-/proc hosts (macOS/BSD), probe.noProcSID is merely the
+				// stale cached herdrSID echoed back after locating an old log
+				// file on disk and MUST NOT be used to block Esc via dedup.
+				if !probe.noProc && probe.fgClaude != nil && probe.fgClaude.fg {
 					escProbedSID = strings.TrimSpace(probe.fgClaude.sid)
 				}
 			}

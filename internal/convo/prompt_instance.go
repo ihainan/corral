@@ -156,13 +156,43 @@ func parseClaudePendingToolUsesMode(jsonlData []byte, verbatim bool) (pending []
 	return pending, answered
 }
 
-// ContainsStrictToolResult parses each complete JSONL line (ignoring empty,
-// malformed, or incomplete trailing lines) and returns true ONLY when a
-// non-sidechain type="user" message contains a content block with exact
-// type=="tool_result" and verbatim tool_use_id==toolUseID (no TrimSpace, no
-// truncation, no raw-byte substring scans).
+// ContainsStrictToolResult parses each complete, newline-terminated JSONL line
+// (ignoring empty, malformed, or incomplete trailing lines) and returns true
+// ONLY when a non-sidechain type="user" message contains a content block with
+// exact type=="tool_result" and verbatim tool_use_id==toolUseID (no TrimSpace,
+// no truncation, no raw-byte substring scans). Unlike post-cursor confirmation
+// (CheckClaudeToolResultAfter), this scans the full tail across earlier turns'
+// system/turn_duration boundaries so an answered call from the current turn is
+// still detected as already_answered even when a previous turn ended earlier in
+// the same tail window.
 func ContainsStrictToolResult(jsonlData []byte, toolUseID string) bool {
-	return CheckClaudeToolResultAfter(jsonlData, toolUseID, 0).Resolved
+	if toolUseID == "" || len(jsonlData) == 0 {
+		return false
+	}
+	lines := sliceCompletePostCursorLines(jsonlData, 0)
+	for _, rawLine := range lines {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var r claudePermRow
+		if json.Unmarshal(line, &r) != nil {
+			continue
+		}
+		if r.IsSidechain || r.Type != "user" || r.Message == nil || len(r.Message.Content) == 0 {
+			continue
+		}
+		var blocks []claudeBlock
+		if json.Unmarshal(r.Message.Content, &blocks) != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if b.Type == "tool_result" && b.ToolUseID == toolUseID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ContainsToolResult performs a fast, allocation-light check for whether

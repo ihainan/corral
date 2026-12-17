@@ -946,6 +946,20 @@ func TestAlma1StructuredQuestionDoesNotLeakFreeText(t *testing.T) {
 	const secretText = "secret-free-text-answer-do-not-store"
 	const agentSID = "44444444-4444-4444-8444-444444444444"
 	const ocSID = "ses_sampleform01"
+	notifyTimingMu.Lock()
+	origProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:   true,
+			fgClaude: &convoProc{pid: 444, start: 1444, fg: true, sid: agentSID, agent: "claude"},
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = origProbe
+		notifyTimingMu.Unlock()
+	})
 	cases := []struct {
 		name      string
 		agent     string

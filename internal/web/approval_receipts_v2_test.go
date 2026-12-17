@@ -479,6 +479,21 @@ func TestPhase2StructuredRPCAgentSessionIsolation(t *testing.T) {
 	env.sess.SetHerdrIdentity(herdrSock, herdrDir)
 	env.srv.herdrSocks.set(env.sess.ID, herdrSock)
 
+	notifyTimingMu.Lock()
+	origProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, wantSID string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:   true,
+			fgClaude: &convoProc{pid: 511, start: 1511, fg: true, sid: wantSID, agent: "claude"},
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = origProbe
+		notifyTimingMu.Unlock()
+	})
+
 	permTarget := permLaunchTarget{
 		OwnerID:        env.userID,
 		HostID:         env.hostID,

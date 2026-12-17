@@ -907,6 +907,18 @@ func TestRound3Item18_RPCPaneHandlingAndNoEmptyPaneWildcard(t *testing.T) {
 	env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
 
 	const sid = "66666666-6666-4666-8666-666666666666"
+	env.sess.SetTmuxIdentity("$1", "99", "/tmp/tmux-1000/default")
+	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			out := "tmux=%0 99 /dev/pts/0 ✳ devbox\x00panetty=/dev/pts/0\x00" +
+				"pid=406\nstart=9006\nprocstart=9006\nfg=1\nagent=claude\nsid=" + sid +
+				"\nlog=/home/dev/.claude/projects/-home-dev-sample-project/" + sid +
+				".jsonl\nTMUX=/tmp/tmux-1000/default,99,0\nTMUX_PANE=%0\ntty=/dev/pts/0\x00"
+			_, _ = ch.Write([]byte(out))
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
 
 	runDecide := func(reqID string, tgt permLaunchTarget, bodyPane string) (int, map[string]any) {
 		tok, err := env.srv.permHooks.mintLaunchToken(tgt)
@@ -1006,6 +1018,20 @@ func TestRound3Item19_RPCConflictWithLegacyRowWritesFreshV2Receipt(t *testing.T)
 	env.srv.herdrSocks.set(env.sess.ID, herdrSock)
 
 	const sid = "77777777-7777-4777-8777-777777777777"
+	notifyTimingMu.Lock()
+	origProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:   true,
+			fgClaude: &convoProc{pid: 719, start: 1719, fg: true, sid: sid, agent: "claude"},
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = origProbe
+		notifyTimingMu.Unlock()
+	})
 	// Seed a legacy row directly in SQLite (simulating pre-0059 upgraded data).
 	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(dbDir, "corral.db"))
 	if err != nil {

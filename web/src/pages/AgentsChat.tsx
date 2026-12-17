@@ -6007,7 +6007,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const permOutcome = useActivePermissionOutcome(rawPermOutcome, {
     latestEntryMs,
     agentRunning: agentRunningForOutcome,
-    resetKey: `${sid}:${receiptPane}:${receiptAgentSession}`,
+    resetKey: `${sid} ${receiptPane}`,
   })
   const handlePermDone = useCallback(
     (requestId: string, resolvedBy?: string, doneCtx?: { sessionId: string; pane?: string; agentSession?: string }) => {
