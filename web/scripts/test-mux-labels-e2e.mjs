@@ -848,29 +848,29 @@ async function run() {
 
     // --- 3. Quick Switcher (palette.tsx) search by tmux and herdr ---
     await cdp.evalJson(`window.dispatchEvent(new Event('corral:open-palette'))`)
-    await waitFor(() => cdp.evalJson(`!!document.querySelector('.palette-input')`), 'palette input')
-    await setInputValue('.palette-input', 'tmux')
+    await waitFor(() => cdp.evalJson(`!!document.querySelector('.dialog.palette input[role="combobox"]')`), 'palette input')
+    await setInputValue('.dialog.palette input[role="combobox"]', 'tmux')
     await waitFor(
       () =>
         cdp.evalJson(`(() => {
-          const items = [...document.querySelectorAll('.palette-item')].map((el) => (el.innerText || '').trim());
+          const items = [...document.querySelectorAll('.dialog.palette [role="option"]')].map((el) => (el.innerText || '').trim());
           return items.some((t) => t.includes('Inspect queue backlog worker')) && !items.some((t) => t.includes('Review request routing policy'));
         })()`),
       'palette tmux search matches only tmux agent',
     )
-    assert.equal(await cdp.evalJson(`document.querySelectorAll('.palette-item [data-mux]').length`), 0, 'palette items must have 0 [data-mux]')
+    assert.equal(await cdp.evalJson(`document.querySelectorAll('.dialog.palette [role="option"] [data-mux]').length`), 0, 'palette items must have 0 [data-mux]')
 
-    await setInputValue('.palette-input', 'herdr')
+    await setInputValue('.dialog.palette input[role="combobox"]', 'herdr')
     await waitFor(
       () =>
         cdp.evalJson(`(() => {
-          const items = [...document.querySelectorAll('.palette-item')].map((el) => (el.innerText || '').trim());
+          const items = [...document.querySelectorAll('.dialog.palette [role="option"]')].map((el) => (el.innerText || '').trim());
           return items.some((t) => t.includes('Review request routing policy')) && !items.some((t) => t.includes('Inspect queue backlog worker'));
         })()`),
       'palette herdr search matches only herdr agents',
     )
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
-    await waitFor(() => cdp.evalJson(`!document.querySelector('.palette-input')`), 'palette closed')
+    await waitFor(() => cdp.evalJson(`!document.querySelector('.dialog.palette input[role="combobox"]')`), 'palette closed')
     console.log('PASS: Quick Switcher searches by tmux and herdr with 0 badges')
 
     // --- 4. New Agent History "Import into" target menu deduplication ---
@@ -983,7 +983,7 @@ async function run() {
     await setInputValue('.composer textarea', '')
     await cdp.evalJson(`document.querySelector('.toasts .toast.is-sticky .toast-close').click()`)
     await cdp.evalJson(`window.dispatchEvent(new Event('corral:open-palette'))`)
-    await waitFor(() => cdp.evalJson(`!!document.querySelector('.palette-input')`), 'palette open for dialog guard')
+    await waitFor(() => cdp.evalJson(`!!document.querySelector('.dialog.palette input[role="combobox"]')`), 'palette open for dialog guard')
     const bootBeforeDialog = bootstrapCount
     await cdp.evalJson(`(() => {
       window.__testUpdateCtl.setVis('hidden');
@@ -997,7 +997,7 @@ async function run() {
     await new Promise((r) => setTimeout(r, 200))
     assert.equal(bootstrapCount, bootBeforeDialog, 'must NOT reload when a dialog is open')
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
-    await waitFor(() => cdp.evalJson(`!document.querySelector('.palette-input')`), 'palette closed before auto-reload')
+    await waitFor(() => cdp.evalJson(`!document.querySelector('.dialog.palette input[role="combobox"]')`), 'palette closed before auto-reload')
 
     // 5e. No draft, no dialog, >= 30 min background -> auto-reloads and logs both pre- and post-reload versions!
     const bootBeforeAuto = bootstrapCount
