@@ -865,7 +865,7 @@ async function run() {
       () =>
         cdp.evalJson(`(() => {
           const items = [...document.querySelectorAll('.dialog.palette [role="option"]')].map((el) => (el.innerText || '').trim());
-          return items.some((t) => t.includes('Review request routing policy')) && !items.some((t) => t.includes('Inspect queue backlog worker'));
+          return items.some((t) => t.includes('api-gateway')) && !items.some((t) => t.includes('Inspect queue backlog worker'));
         })()`),
       'palette herdr search matches only herdr agents',
     )
