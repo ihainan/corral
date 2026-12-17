@@ -328,6 +328,55 @@ export function hasUnsavedHostConnectionChanges(
   return false
 }
 
+// Reports whether the Add/Edit Host full-page form currently has unsaved edits
+// (or newly generated keys not yet bound to a saved host). Used to register the
+// form with registerDraftCheck so accidental leaves and automatic stale-page
+// reloads never discard half-entered host settings.
+export function hasUnsavedHostFormChanges(input: {
+  editing: boolean
+  loaded: boolean
+  savedName?: string
+  savedConn: SavedHostConnSnapshot | null | undefined
+  name: string
+  address: string
+  port: string
+  username: string
+  auth: 'password' | 'key' | 'ask'
+  credentialId: number | null
+  jumpId: number | null
+  tmuxSocket?: string
+  password?: string
+  generatedKeyCount?: number
+}): boolean {
+  if (!input.loaded) return false
+  if ((input.generatedKeyCount ?? 0) > 0) return true
+  if (input.editing) {
+    if (!input.savedConn) return false
+    if ((input.savedName ?? '').trim() !== input.name.trim()) return true
+    return hasUnsavedHostConnectionChanges(input.savedConn, {
+      address: input.address,
+      port: input.port,
+      username: input.username,
+      auth: input.auth,
+      credentialId: input.credentialId,
+      jumpId: input.jumpId,
+      tmuxSocket: input.tmuxSocket,
+      password: input.password,
+    })
+  }
+  const normPort = input.port.trim()
+  return (
+    input.name.trim() !== '' ||
+    input.address.trim() !== '' ||
+    (normPort !== '' && normPort !== '22') ||
+    input.username.trim() !== '' ||
+    input.auth !== 'key' ||
+    !!input.password ||
+    input.jumpId !== null ||
+    (input.tmuxSocket ?? '').trim() !== ''
+  )
+}
+
 // Secondary status text for a connection check whose SSH login succeeded but
 // whose remote environment probe timed out, failed, or only completed partially (B23).
 export function probeStatusText(c: HostCheck): string | null {

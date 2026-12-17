@@ -8,13 +8,14 @@ import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { corralChangelogUrl } from './lib/docLinks'
 import { Bot, Film, KeyRound, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
-import { api, ApiError, authGen, bumpAuthGen, clearEarly, errorText, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
+import { api, ApiError, authGen, bumpAuthGen, clearEarly, errorText, hasActiveUploads, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { BOOT_TIMEOUT_MS, createBootRetryRunner, type BootErrorState } from './bootRetry'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
-import { allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
+import { activeReloadBlocker, allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
+import { hasActiveDownloads } from './saveFile'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
 import { isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
-import { BackButton, BrandMark, clearAllToasts, Confirm, ToastProvider, useToast } from './components/ui'
+import { BackButton, BrandMark, clearAllToasts, Confirm, onClearToasts, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
 import { AppLink } from './components/AppLink'
@@ -40,6 +41,7 @@ import { modalShown } from './shown'
 import { onMac, takenFromTerminal } from './terminal/pageKeys'
 import { buildTerminalNewAgentAsk, decideNewAgentKey } from './terminal/newAgentPolicy'
 import { askNewAgent, clearNewAgentAsk } from './terminal/newAgent'
+import { consumeAutoReloadRecord, createUpdateNoticeController, saveAutoReloadRecord, type UpdateNoticeController } from './updateNotice'
 
 interface Session {
   boot: Bootstrap
@@ -866,17 +868,28 @@ export function AdminBack({ size }: { size?: number }) {
   )
 }
 
-// A home-screen app comes back from the background without reloading, so
-// after a deploy it keeps running the old code. A newer gateway, seen when
-// the page becomes visible again, an authenticated API response arrives, or
-// a terminal reconnects (VERSION_EVENT), offers a reload, once.
+// A home-screen app or long-lived tab comes back from the background without
+// reloading, so after a deploy it keeps running old code. When a newer gateway
+// version is detected (via VERSION_EVENT or visibilitychange /api/bootstrap):
+// - dismissing the sticky prompt re-prompts on the next return to foreground;
+// - returning after >= 30 minutes in the background auto-reloads when no unsent
+//   drafts and no dialogs are open (otherwise prompts instead);
+// - both old and new versions are logged to the console for verification.
 function UpdateNotice({ loaded }: { loaded: string }) {
   const toast = useToast()
   const [reloadAsk, setReloadAsk] = useState(false)
-  const showToastRef = useRef<() => void>(() => {})
+  const reloadAskRef = useRef(false)
+  reloadAskRef.current = reloadAsk
+  const ctlRef = useRef<UpdateNoticeController | null>(null)
   useEffect(() => {
-    let told = false
-    let pending = false // seen while hidden: told once visible
+    const cfg = (
+      globalThis as {
+        __corralUpdateNotice?: {
+          autoReloadHiddenMs?: number
+          now?: () => number
+        }
+      }
+    ).__corralUpdateNotice
     const showUpdateToast = () => {
       toast(
         t('app.updated'),
@@ -888,6 +901,7 @@ function UpdateNotice({ loaded }: { loaded: string }) {
               setReloadAsk(true)
               return
             }
+            ctlRef.current?.onManualReload()
             reloadPage()
           },
         },
@@ -897,29 +911,35 @@ function UpdateNotice({ loaded }: { loaded: string }) {
             label: () => t('app.changelog'),
             href: () => corralChangelogUrl(getLang()),
           },
+          onDismiss: () => ctlRef.current?.onToastDismiss(),
         },
       )
     }
-    showToastRef.current = showUpdateToast
-    const tell = () => {
-      if (told) return
-      if (document.visibilityState !== 'visible') return void (pending = true)
-      told = true
-      showUpdateToast()
-    }
-    const seen = (v: string) => {
-      if (loaded && v && v !== loaded) tell()
-    }
-    const onVersion = (e: Event) => seen((e as CustomEvent<string>).detail)
-    const onVisible = () => {
-      if (document.visibilityState !== 'visible') return
-      if (pending) tell()
-      if (told) return
-      api<Bootstrap>('GET', '/api/bootstrap').then((b) => seen(b.version)).catch(() => {})
-    }
+    const ctl = createUpdateNoticeController({
+      loaded,
+      autoReloadHiddenMs: cfg?.autoReloadHiddenMs,
+      now: cfg?.now,
+      isHidden: () => document.visibilityState !== 'visible',
+      hasDrafts: () => hasTrackedDrafts(),
+      hasOpenDialog: () => modalShown('[aria-modal="true"], [role="dialog"]') || document.documentElement.classList.contains('modal-open'),
+      activeBlocker: () => activeReloadBlocker() ?? (hasActiveUploads() || hasActiveDownloads() ? 'transfer' : null),
+      isReloadConfirmOpen: () => reloadAskRef.current,
+      fetchVersion: () => api<Bootstrap>('GET', '/api/bootstrap').then((b) => b?.version),
+      showToast: showUpdateToast,
+      reload: () => reloadPage(),
+      saveReloadRecord: saveAutoReloadRecord,
+      consumeReloadRecord: consumeAutoReloadRecord,
+    })
+    ctlRef.current = ctl
+    const onVersion = (e: Event) => ctl.onVersion((e as CustomEvent<string>).detail)
+    const onVisible = () => ctl.onVisibilityChange()
+    const offClear = onClearToasts(() => ctl.onToastsCleared())
     window.addEventListener(VERSION_EVENT, onVersion)
     document.addEventListener('visibilitychange', onVisible)
     return () => {
+      ctl.dispose()
+      ctlRef.current = null
+      offClear()
       window.removeEventListener(VERSION_EVENT, onVersion)
       document.removeEventListener('visibilitychange', onVisible)
     }
@@ -933,10 +953,11 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       danger
       onClose={() => {
         setReloadAsk(false)
-        showToastRef.current()
+        ctlRef.current?.onReloadConfirmCancel()
       }}
       onConfirm={() => {
         setReloadAsk(false)
+        ctlRef.current?.onManualReload()
         reloadPage()
       }}
     />

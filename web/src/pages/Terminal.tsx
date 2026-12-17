@@ -9,6 +9,7 @@ import { openTerminalLink } from '../components/AppLink'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { ArrowUp, Bot, Check, ChevronDown, ChevronLeft, CircleDot, CircleStop, Clipboard, Code2, Copy, CornerDownLeft, Eye, FolderOpen, Globe, History, ImagePlus, MessageCircleReply, MessagesSquare, MoreVertical, Minus, Palette, Paperclip, Plus, TextCursorInput, TextSelect, Keyboard as KeyboardIcon, Power, RotateCw, Server, SquarePen, SquareTerminal, X } from 'lucide-react'
 import { api, ApiError, authGen, choiceOf, errorText, isActiveSessionState, uploadFile, VERSION_EVENT, type HerdrAgent, type HerdrSummary, type Host, type OpenChoice, type SessionInfo, type TmuxSummary, probeBootstrap } from '../api'
+import { isActiveTerminalStatus, registerReloadBlocker } from '../leaveGuard'
 import { joinClause, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { getPrefs, prefsConfirmed, setChromeColor, setPrefs, termScheme, usePrefs } from '../prefs'
@@ -283,6 +284,23 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const lastWheelHintRef = useRef(0)
   const lastKey = useRef(0)
   const [status, setStatus] = useState<Status>('connecting')
+  const statusRef = useRef(status)
+  statusRef.current = status
+  const uploadPendingRef = useRef(0)
+  useEffect(() => {
+    const offPlain = registerReloadBlocker(
+      'plain-terminal',
+      () =>
+        !watch &&
+        isActiveTerminalStatus(statusRef.current) &&
+        (sessionPersistenceRef.current === 'none' || !!infoRef.current?.no_mux || !!connRef.current?.isPlainShell()),
+    )
+    const offUpload = registerReloadBlocker('transfer', () => uploadPendingRef.current > 0)
+    return () => {
+      offPlain()
+      offUpload()
+    }
+  }, [watch])
   const [wsProxyHint, setWsProxyHint] = useState(false)
   const [latency, setLatency] = useState<number | null>(null)
   const [end, setEnd] = useState<EndInfo | null>(null)
@@ -2197,11 +2215,12 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       // have changed, so the path is shown instead of pasted).
       const toDraft = !paste && !toTerm && !!composerRef.current
       const opens = connRef.current?.opens
+      uploadPendingRef.current++
       const before = uploadTurn.current
       let done = () => {}
       uploadTurn.current = new Promise<void>((r) => (done = r))
-      await before
       try {
+        await before
         for (const f of files) {
           if (!uploadsLive.current) break
           const abort = new AbortController()
@@ -2241,6 +2260,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           }
         }
       } finally {
+        uploadPendingRef.current = Math.max(0, uploadPendingRef.current - 1)
         done()
       }
       if (!uploadsLive.current) return

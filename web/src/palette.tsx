@@ -31,7 +31,7 @@ import { match, navigate, usePath } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
 import { knownSession, listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
-import { buildAgentAddress } from './terminal/sessionName'
+import { buildAgentAddress, sessionMuxKind } from './terminal/sessionName'
 import { rowFailedOf } from './terminal/agentOrder'
 import { countBgWork, formatBgRunningNote } from './terminal/sideState'
 import { dedupeRowSubtitle, tmuxSingleSubtitle } from './terminal/tmuxRow'
@@ -256,7 +256,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
             ws: r.ws,
           })),
         )
-          .filter(({ row: r }) => matchQuery(search, rowTitle(r), r.s.host_name, r.ws, r.a.cwd, r.a.agent))
+          .filter(({ row: r }) => matchQuery(search, rowTitle(r), r.s.host_name, r.ws, r.a.cwd, r.a.agent, sessionMuxKind(r.s)))
           .map(({ row: r }): Item => {
             const bgTasks = r.a.bg_agent_list?.map((x) => ({ kind: 'agent', id: x.id, agent: x.agent, task: x.task, live: true }))
             const bgCmds = r.a.bg_cmds ? { n: r.a.bg_cmds, list: r.a.bg_cmd_list, tasks: r.a.bg_cmd_tasks } : undefined

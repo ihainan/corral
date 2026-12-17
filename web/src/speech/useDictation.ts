@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { ApiError } from '../api'
-import { registerDraftCheck } from '../leaveGuard'
+import { registerDraftCheck, registerReloadBlocker } from '../leaveGuard'
 import { useSpeechConfig, transcribeAudio, type SpeechConfig } from './api'
 import {
   CaptureError,
@@ -120,14 +120,20 @@ export function useDictation(opts: UseDictationOptions): DictationController {
   }, [state.phase, state.phase === 'pending' ? state.text : ''])
 
   // Register unsaved dictation (recording/transcribing/interrupted/pending/retryable error)
-  // with the app's leave guard so leaving or closing the page warns before dropping audio.
+  // with the app's leave guard so leaving or closing the page warns before dropping audio,
+  // and block automatic stale-page reload across all active dictation/recording phases.
   useEffect(() => {
     const check = () => hasUnsavedDictation(stateRef.current)
     unsavedDictationChecks.add(check)
     const offDraft = registerDraftCheck(check)
+    const offReload = registerReloadBlocker(
+      'dictation',
+      () => isDictationActive(stateRef.current) || hasUnsavedDictation(stateRef.current),
+    )
     return () => {
       unsavedDictationChecks.delete(check)
       offDraft()
+      offReload()
     }
   }, [])
 

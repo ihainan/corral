@@ -798,38 +798,49 @@ export async function uploadFile(sessionId: string, file: Blob, onProgress?: (p:
   return postFile(`/api/sessions/${sessionId}/upload`, file, onProgress, signal)
 }
 
+let activePostFiles = 0
+export function hasActiveUploads(): boolean {
+  return activePostFiles > 0
+}
+
 // postFile sends one file as a multipart upload, reporting progress; aborting
 // the signal stops it (and rejects with code 'aborted').
 export async function postFile<T = { path: string }>(url: string, file: Blob, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<T> {
   const sentAt = authGeneration
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    xhr.open('POST', url)
-    xhr.withCredentials = true
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total)
-    }
-    xhr.onload = () => {
-      noteGatewayVersion(xhr.getResponseHeader?.('X-Corral-Version'))
-      let data: any = null
-      try {
-        data = JSON.parse(xhr.responseText)
-      } catch {
-        /* ignore */
+  if (signal?.aborted) throw new ApiError(0, 'aborted', '')
+  activePostFiles++
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', url)
+      xhr.withCredentials = true
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total)
       }
-      if (xhr.status >= 200 && xhr.status < 300) return resolve(data)
-      if (xhr.status === 401) unauthorized(sentAt)
-      if (xhr.status === 403 && data?.error === 'mfa_required') mfaRequired(sentAt)
-      reject(new ApiError(xhr.status, fallbackErrorCode(xhr.status, data), data?.message ?? '', data?.extra, xhr.getResponseHeader?.('Retry-After')))
-    }
-    xhr.onerror = () => reject(new ApiError(0, 'network', t('error.network')))
-    xhr.onabort = () => reject(new ApiError(0, 'aborted', ''))
-    if (signal?.aborted) return reject(new ApiError(0, 'aborted', ''))
-    signal?.addEventListener('abort', () => xhr.abort(), { once: true })
-    const fd = new FormData()
-    fd.append('file', file, 'upload')
-    xhr.send(fd)
-  })
+      xhr.onload = () => {
+        noteGatewayVersion(xhr.getResponseHeader?.('X-Corral-Version'))
+        let data: any = null
+        try {
+          data = JSON.parse(xhr.responseText)
+        } catch {
+          /* ignore */
+        }
+        if (xhr.status >= 200 && xhr.status < 300) return resolve(data)
+        if (xhr.status === 401) unauthorized(sentAt)
+        if (xhr.status === 403 && data?.error === 'mfa_required') mfaRequired(sentAt)
+        reject(new ApiError(xhr.status, fallbackErrorCode(xhr.status, data), data?.message ?? '', data?.extra, xhr.getResponseHeader?.('Retry-After')))
+      }
+      xhr.onerror = () => reject(new ApiError(0, 'network', t('error.network')))
+      xhr.onabort = () => reject(new ApiError(0, 'aborted', ''))
+      if (signal?.aborted) return reject(new ApiError(0, 'aborted', ''))
+      signal?.addEventListener('abort', () => xhr.abort(), { once: true })
+      const fd = new FormData()
+      fd.append('file', file, 'upload')
+      xhr.send(fd)
+    })
+  } finally {
+    activePostFiles = Math.max(0, activePostFiles - 1)
+  }
 }
 
 export function fallbackErrorCode(status: number, data: { error?: string; code?: string } | null | undefined): string {

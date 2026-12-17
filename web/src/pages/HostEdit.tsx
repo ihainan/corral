@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, authGen, errorText, isActiveSessionState, onAuthChange, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
+import { registerDraftCheck } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { useSession } from '../app'
@@ -8,7 +9,7 @@ import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
-import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
+import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hasUnsavedHostFormChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
 import { hasDuplicateHostName, hostDisambiguationText, mergeHostKeys, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
 import { sessionAgents } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
@@ -599,6 +600,25 @@ export function HostEditPage({ id }: { id?: number }) {
       tmuxSocket,
       password,
     })
+  const hasUnsavedForm = hasUnsavedHostFormChanges({
+    editing,
+    loaded,
+    savedName: savedHost?.name,
+    savedConn: orig.current,
+    name,
+    address,
+    port,
+    username,
+    auth,
+    credentialId,
+    jumpId,
+    tmuxSocket,
+    password,
+    generatedKeyCount: generatedKeyIds.length,
+  })
+  const hasUnsavedFormRef = useRef(hasUnsavedForm)
+  hasUnsavedFormRef.current = hasUnsavedForm
+  useEffect(() => registerDraftCheck(() => hasUnsavedFormRef.current, { alwaysConfirm: true }), [])
   const savedTarget = savedHost
     ? `${savedHost.username}@${savedHost.address}${savedHost.port && savedHost.port !== 22 ? ':' + savedHost.port : ''}`
     : orig.current

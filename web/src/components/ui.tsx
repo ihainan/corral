@@ -1000,6 +1000,7 @@ export interface ToastOptions {
   link?: ToastLink
   durationMs?: number
   onShown?: () => void
+  onDismiss?: () => void
 }
 
 // Structured notice variant (title + optional body + optional action/link +
@@ -1384,6 +1385,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         const id = nextId.current++
         const sticky = !!opts?.sticky
         const durationMs = sticky ? null : (opts?.durationMs ?? (action ? 12000 : error ? 5000 : 2600))
+        if (opts?.onDismiss) onDismissRef.current.set(id, opts.onDismiss)
         setItems((xs) =>
           appendToastItem(
             xs,

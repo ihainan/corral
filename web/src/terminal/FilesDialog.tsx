@@ -3,6 +3,7 @@ import { useEffectOnChange, useWhenGone } from '../shown'
 import { ArrowUp, Check, ChevronRight, Clock, Copy, Download, Eye, FileQuestion, Folder, FolderPlus, House, Image as ImageIcon, LocateFixed, MoreHorizontal, Pencil, PencilLine, RotateCw, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
 import { FileTypeIcon } from './fileIcons'
 import { api, ApiError, errorText, postFile, type FileEntry, type FileListing } from '../api'
+import { registerReloadBlocker } from '../leaveGuard'
 import { getLang, t } from '../i18n'
 import { Confirm, Dialog, Field, LoadError, Menu, MenuLayer, copyText, isCoarse, useToast, type MenuItem } from '../components/ui'
 import { local } from '../storage'
@@ -261,9 +262,13 @@ function FilesPanel({
   const focusListOnLoadRef = useRef(false)
   const typeAhead = useRef<{ buf: string; at: number }>({ buf: '', at: 0 })
 
+  const offTransferRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     alive.current = true
     kept.back()
+    if (!offTransferRef.current) {
+      offTransferRef.current = registerReloadBlocker('transfer', () => working.current || queue.current.length > 0)
+    }
     // (Sent to a tab behind: kept — its uploads go on to their end, the queue with them; shown again, as left.
     // Let go from there, they stop then.)
     return () =>
@@ -275,6 +280,8 @@ function FilesPanel({
         uploadsRef.current.forEach((u) => u.abort.abort())
         queue.current = []
         pendingAsk.current?.(false)
+        offTransferRef.current?.()
+        offTransferRef.current = null
       })
   }, [])
 
