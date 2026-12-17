@@ -121,6 +121,7 @@ export function OpenCodePermissionCard({
   onReceiptConfirmedRef.current = onReceiptConfirmed
   const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
   liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
+  const [deadlineMs, setDeadlineMs] = useState(() => openCodePermDeadlineMs(request, Date.now()))
   const [expired, setExpired] = useState(() => {
     const dl = openCodePermDeadlineMs(request, Date.now())
     return dl > 0 && Date.now() >= dl
@@ -132,16 +133,27 @@ export function OpenCodePermissionCard({
   )
   const [fieldErrors, setFieldErrors] = useState<Record<string, OpenCodeFieldErrorCode>>({})
 
+  const matchingExternal =
+    externalReceipt &&
+    receiptMatchesStructuredRequest(externalReceipt, { sessionId, pane, agentSession, requestId: request.id })
+      ? externalReceipt
+      : null
+  const matchingLocal =
+    receipt && receiptMatchesStructuredRequest(receipt, { sessionId, pane, agentSession, requestId: request.id })
+      ? receipt
+      : null
+  const activeReceipt = matchingExternal ?? matchingLocal
+
   useEffect(() => {
     const now = Date.now()
     setBusy(false)
     setError('')
     const dl = openCodePermDeadlineMs(request, now)
-    const alreadyExpired = dl > 0 && now >= dl
-    setExpired(alreadyExpired)
-    setResolvedStatus(alreadyExpired ? t('permHook.alreadyElsewhereOrExpired') : '')
-    setResolvedAtMs(alreadyExpired ? now : 0)
-    setResolvedWarn(alreadyExpired)
+    setDeadlineMs(dl)
+    setExpired(false)
+    setResolvedStatus('')
+    setResolvedAtMs(0)
+    setResolvedWarn(false)
     dismissedResolvedAtRef.current = 0
     doneFiredRef.current = false
     setNowMs(now)
@@ -151,14 +163,13 @@ export function OpenCodePermissionCard({
     setFieldErrors({})
     const nextForm = parseOpenCodeForm(request)
     setDraft(nextForm ? createOpenCodeFormDraft(nextForm.fields) : { values: {}, rawNumbers: {}, customText: {} })
-    if (alreadyExpired) {
-      doneFiredRef.current = true
-      onDoneRef.current?.('timeout')
-      return
-    }
-    if (dl <= 0) return
-    const waitMs = Math.max(0, dl - now)
-    const timer = window.setTimeout(() => {
+  }, [sessionId, pane, agentSession, request.id, request.expires_at_ms, request.remaining_ms])
+
+  useEffect(() => {
+    if (deadlineMs <= 0 || expired || resolvedStatus || activeReceipt || busy || doneFiredRef.current) return
+    const now = Date.now()
+    const waitMs = deadlineMs - now
+    const fireTimeout = () => {
       if (doneFiredRef.current) return
       const expiredAt = Date.now()
       doneFiredRef.current = true
@@ -166,10 +177,16 @@ export function OpenCodePermissionCard({
       setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
       setResolvedAtMs(expiredAt)
       setResolvedWarn(true)
+      setNowMs(expiredAt)
       onDoneRef.current?.('timeout')
-    }, waitMs)
+    }
+    if (waitMs <= 0) {
+      fireTimeout()
+      return
+    }
+    const timer = window.setTimeout(fireTimeout, waitMs)
     return () => window.clearTimeout(timer)
-  }, [sessionId, pane, agentSession, request.id, request.expires_at_ms, request.remaining_ms])
+  }, [deadlineMs, expired, resolvedStatus, activeReceipt, busy])
 
   useEffect(() => {
     if (!resolvedStatus || resolvedAtMs <= 0) return
@@ -187,6 +204,7 @@ export function OpenCodePermissionCard({
       if (action.collapse && action.statusKey) {
         const at = Date.now()
         dismissedResolvedAtRef.current = 0
+        doneFiredRef.current = true
         setResolvedStatus(t(action.statusKey))
         setResolvedAtMs(at)
         setResolvedWarn(by !== 'corral' && by !== 'terminal')
@@ -196,7 +214,10 @@ export function OpenCodePermissionCard({
       }
       if (action.errorKey) {
         setError(t(action.errorKey))
-        if (action.doneReason) onDoneRef.current?.(action.doneReason)
+        if (action.doneReason) {
+          doneFiredRef.current = true
+          onDoneRef.current?.(action.doneReason)
+        }
         return
       }
     }
@@ -260,6 +281,7 @@ export function OpenCodePermissionCard({
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
       const at = Date.now()
       dismissedResolvedAtRef.current = 0
+      doneFiredRef.current = true
       setResolvedStatus(t('permHook.movedToTerminal'))
       setResolvedAtMs(at)
       setResolvedWarn(true)
@@ -275,16 +297,6 @@ export function OpenCodePermissionCard({
     }
   }
 
-  const matchingExternal =
-    externalReceipt &&
-    receiptMatchesStructuredRequest(externalReceipt, { sessionId, pane, agentSession, requestId: request.id })
-      ? externalReceipt
-      : null
-  const matchingLocal =
-    receipt && receiptMatchesStructuredRequest(receipt, { sessionId, pane, agentSession, requestId: request.id })
-      ? receipt
-      : null
-  const activeReceipt = matchingExternal ?? matchingLocal
   if (activeReceipt) {
     return (
       <div className="convo-ask-receipt" role="status">

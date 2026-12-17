@@ -11,7 +11,7 @@ import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } fro
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
 import { nextConvoReadAt, OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
-import { clearDismissedPermissionOutcomes, latestConvoEntryMs, resolveActivePermissionOutcome } from './structuredPermLogic'
+import { carryDismissedPermissionOutcomes, clearDismissedPermissionOutcomes, latestConvoEntryMs, resolveActivePermissionOutcome } from './structuredPermLogic'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -852,6 +852,15 @@ function nextPermRequests(
 }
 
 function convoFromKept(key: string, was: Kept): Convo {
+  const sp = key.indexOf(' ')
+  if (sp > 0 && sp < key.length - 1) {
+    const from = key.slice(0, sp + 1)
+    const pane = key.slice(sp + 1)
+    const fromKept = kept.get(from)
+    if (fromKept && shouldCarryConvo(undefined, pane, fromKept.a.bind?.pane)) {
+      carryDismissedPermissionOutcomes(from, key)
+    }
+  }
   const now = Date.now()
   const k = was.a
   const permReqs = nextPermRequests(undefined, k.permission_requests, k.permission_request)
@@ -1267,19 +1276,23 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
   useEffect(() => {
     const was = paneSeen.current
     paneSeen.current = pane
-    if (was === null || was === pane) return
-    if (was === undefined && pane) {
+    if (was === pane) return
+    if ((was === undefined || was === null) && pane) {
       const from = keyOf(sessionId, undefined)
       const to = keyOf(sessionId, pane)
       const k = kept.get(from)
-      if (k && !kept.has(to) && shouldCarryConvo(was, pane, k.a.bind?.pane)) {
-        kept.set(to, k)
-        const pr = pendingRenames.get(from)
-        if (pr && !pendingRenames.has(to)) pendingRenames.set(to, pr)
-        const sc = keptScreens.get(from)
-        if (sc && !keptScreens.has(to)) keptScreens.set(to, sc)
+      if (k && shouldCarryConvo(undefined, pane, k.a.bind?.pane)) {
+        carryDismissedPermissionOutcomes(from, to)
+        if (was === undefined && !kept.has(to)) {
+          kept.set(to, k)
+          const pr = pendingRenames.get(from)
+          if (pr && !pendingRenames.has(to)) pendingRenames.set(to, pr)
+          const sc = keptScreens.get(from)
+          if (sc && !keptScreens.has(to)) keptScreens.set(to, sc)
+        }
       }
     }
+    if (was === null) return
     poke.current()
   }, [pane])
 

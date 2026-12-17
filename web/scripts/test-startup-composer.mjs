@@ -432,6 +432,7 @@ assert.match(agentsChatSrc, /<MicButton dictation=\{dictation\} isTouch=\{isTouc
     convoNonePollDelay: () => 1000,
     nextPermRequests: () => undefined,
     resolveActivePermissionOutcome: (_prev, next) => next,
+    carryDismissedPermissionOutcomes: () => {},
     latestConvoEntryMs: () => undefined,
     sameBind: (a, b) => a === b,
     remember: () => {},

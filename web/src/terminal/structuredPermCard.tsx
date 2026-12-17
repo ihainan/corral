@@ -277,7 +277,13 @@ export function StructuredPermissionCard({
   const remainingSec = isSubagent && deadlineMs > 0 ? remainingSubagentSeconds(deadlineMs, nowMs) : 0
 
   useEffect(() => {
-    if (!isSubagent || deadlineMs <= 0 || resolvedStatus || activeReceipt) return
+    if (!isSubagent || deadlineMs <= 0 || resolvedStatus || activeReceipt || busy || expiredFiredRef.current) return
+    const cur0 = Date.now()
+    if (remainingSubagentSeconds(deadlineMs, cur0) <= 0) {
+      expiredFiredRef.current = true
+      onDoneRef.current?.('timeout')
+      return
+    }
     const timer = window.setInterval(() => {
       const cur = Date.now()
       setNowMs(cur)
@@ -287,7 +293,7 @@ export function StructuredPermissionCard({
       }
     }, 250)
     return () => window.clearInterval(timer)
-  }, [isSubagent, deadlineMs, resolvedStatus, activeReceipt])
+  }, [isSubagent, deadlineMs, resolvedStatus, activeReceipt, busy])
 
   const releaseToTerminal = async () => {
     if (busy) return

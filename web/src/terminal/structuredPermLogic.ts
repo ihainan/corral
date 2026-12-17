@@ -1120,6 +1120,20 @@ export function clearDismissedPermissionOutcomes(): void {
   dismissedOutcomesByScope.clear()
 }
 
+export function carryDismissedPermissionOutcomes(fromScope: string, toScope: string): void {
+  if (!fromScope || !toScope || fromScope === toScope) return
+  const src = dismissedOutcomesByScope.get(fromScope)
+  if (!src || src.size === 0) return
+  const dst = scopeDismissedSet(toScope)
+  for (const key of src) {
+    dst.add(key)
+    if (dst.size > MAX_DISMISSED_OUTCOMES_PER_SCOPE) {
+      const oldest = dst.values().next().value
+      if (oldest !== undefined) dst.delete(oldest)
+    }
+  }
+}
+
 export function permissionOutcomeKey(
   outcome: Pick<ConvoPermissionOutcome, 'id' | 'at_ms'> | undefined | null,
 ): string {

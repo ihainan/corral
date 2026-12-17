@@ -44,7 +44,7 @@ func TestRound4Item6A_CorraldVerifySemInstanceUsesVerbatimID(t *testing.T) {
 			ps: &PaneSender{
 				val: NewPathValidator(home, uint32(os.Getuid()), ""),
 			},
-			p:      proto.PaneSendParams{LogPath: logPath, SID: sid, PromptKind: string(pwdSem.Kind), PromptTool: pwdSem.ToolName},
+			p:      proto.PaneSendParams{LogPath: logPath, SID: sid, PromptKind: string(pwdSem.Kind), PromptTool: pwdSem.ToolName, VerbatimCallID: true},
 			pg:     pg,
 			curSem: pwdSem,
 		}
