@@ -177,15 +177,25 @@ func (s *Server) verifyClaudePromptAgainstLogWithWant(ctx context.Context, sess 
 	if !ok {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, false
 	}
-	m, mismatch := convo.VerifyClaudePromptAgainstLog(raw, sem)
-	if m.Status == convo.InstanceNotFound && strings.TrimSpace(wantInst) != "" && convo.ContainsToolResult(raw, strings.TrimSpace(wantInst)) {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceAnswered}, false
+	wantInst = s.normalizeInstanceID(wantInst)
+	var m convo.ClaudeInstanceMatch
+	var mismatch bool
+	if s.verbatimCallIDs() {
+		m, mismatch = convo.VerifyClaudePromptAgainstLogVerbatim(raw, sem)
+		if m.Status == convo.InstanceNotFound && wantInst != "" && convo.ContainsStrictToolResult(raw, wantInst) {
+			return convo.ClaudeInstanceMatch{Status: convo.InstanceAnswered}, false
+		}
+	} else {
+		m, mismatch = convo.VerifyClaudePromptAgainstLog(raw, sem)
+		if m.Status == convo.InstanceNotFound && wantInst != "" && convo.ContainsToolResult(raw, wantInst) {
+			return convo.ClaudeInstanceMatch{Status: convo.InstanceAnswered}, false
+		}
 	}
 	return m, mismatch
 }
 
 func (s *Server) claudeInstanceAlreadyAnsweredInLog(ctx context.Context, sess *term.Session, logPath, wantInst string) bool {
-	wantInst = strings.TrimSpace(wantInst)
+	wantInst = s.normalizeInstanceID(wantInst)
 	if wantInst == "" || strings.TrimSpace(logPath) == "" || sess == nil {
 		return false
 	}
@@ -195,6 +205,9 @@ func (s *Server) claudeInstanceAlreadyAnsweredInLog(ctx context.Context, sess *t
 	raw, ok := s.readClaudeInstanceLogTail(ctx, sess, logPath)
 	if !ok {
 		return false
+	}
+	if s.verbatimCallIDs() {
+		return convo.FindAnyPendingClaudeToolUse(raw).Status == convo.InstanceNotFound && convo.ContainsStrictToolResult(raw, wantInst)
 	}
 	return convo.FindAnyPendingClaudeToolUse(raw).Status == convo.InstanceNotFound && convo.ContainsToolResult(raw, wantInst)
 }
@@ -247,6 +260,27 @@ func (s *Server) readClaudeInstanceLogTailBytes(ctx context.Context, sess *term.
 	return res.Out, true
 }
 
+func (s *Server) verifyClaudePromptAgainstLogRaw(raw []byte, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, bool) {
+	if s.verbatimCallIDs() {
+		return convo.VerifyClaudePromptAgainstLogVerbatim(raw, sem)
+	}
+	return convo.VerifyClaudePromptAgainstLog(raw, sem)
+}
+
+func (s *Server) verifyClaudeToolUsePendingRaw(raw []byte, wantID string, kind convo.PromptKind, toolName string) convo.ClaudeInstanceCheck {
+	if s.verbatimCallIDs() {
+		return convo.VerifyClaudeToolUsePendingVerbatim(raw, wantID, kind, toolName)
+	}
+	return convo.VerifyClaudeToolUsePending(raw, wantID, kind, toolName)
+}
+
+func (s *Server) findPendingClaudeToolUseRaw(raw []byte, kind convo.PromptKind, toolName string) convo.ClaudeInstanceMatch {
+	if s.verbatimCallIDs() {
+		return convo.FindPendingClaudeToolUseVerbatim(raw, kind, toolName)
+	}
+	return convo.FindPendingClaudeToolUse(raw, kind, toolName)
+}
+
 func (s *Server) resolveClaudePromptInstance(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic) convo.ClaudeInstanceMatch {
 	if sem == nil {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}
@@ -258,7 +292,7 @@ func (s *Server) resolveClaudePromptInstance(ctx context.Context, sess *term.Ses
 	if !ok {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}
 	}
-	return convo.FindPendingClaudeToolUse(raw, sem.Kind, sem.ToolName)
+	return s.findPendingClaudeToolUseRaw(raw, sem.Kind, sem.ToolName)
 }
 
 // screenOf: a screen as read (convoScreenCommand's output) as it is shown
@@ -589,6 +623,71 @@ func claudeInstanceTailBytesCommand(logPath string, tailBytes int) string {
 		tailBytes = claudeInstanceTailBytes
 	}
 	return "sh -c " + sshx.QuoteShell(`[ -f "$1" ] && [ ! -L "$1" ] && [ ! -L "${1%/*}" ] && tail -c `+strconv.Itoa(tailBytes)+` "$1" 2>/dev/null; exit 0`) + " corral " + sshx.QuoteShell(logPath)
+}
+
+// logFileSnapshotCommand captures file identity (dev + inode), exact byte size
+// (absolute offset), whether the byte immediately preceding size is '\n', and
+// an optional prefix seed tail (used only for Codex pre-cursor cell metadata)
+// in one remote shell call, refusing symlinks.
+func logFileSnapshotCommand(logPath string, seedTailBytes int) string {
+	if seedTailBytes < 0 {
+		seedTailBytes = 0
+	}
+	script := `f=$1; seed=$2
+[ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] || exit 0
+meta=$(stat -c '%d %i %s' "$f" 2>/dev/null || stat -f '%d %i %z' "$f" 2>/dev/null) || exit 0
+set -- $meta
+[ $# -eq 3 ] || exit 0
+dev=$1; ino=$2; sz=$3
+prevnl=1
+if [ "$sz" -gt 0 ]; then
+  b=$(tail -c 1 "$f" 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \t\r\n')
+  [ "$b" = "10" ] && prevnl=1 || prevnl=0
+fi
+printf 'CORRAL_LOGSNAP\t%s\t%s\t%s\t%s\n' "$dev" "$ino" "$sz" "$prevnl"
+if [ "$seed" -gt 0 ] && [ "$sz" -gt 0 ]; then
+  tail -c "$seed" "$f" 2>/dev/null
+fi
+exit 0`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(logPath) + " " + strconv.Itoa(seedTailBytes)
+}
+
+// logFileReadSinceCommand verifies file identity (dev + inode), verifies size
+// >= offset and (when offset > 0) that the byte at offset-1 is '\n', then reads
+// ONLY bytes strictly at or after offset up to maxBytes. Any mismatch prints
+// CORRAL_LOGDELTA_FAIL so callers fail closed.
+func logFileReadSinceCommand(logPath, wantDev, wantInode string, offset int64, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = claudeInstanceTailBytes
+	}
+	script := `f=$1; wdev=$2; wino=$3; off=$4; lim=$5
+[ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] || { printf 'CORRAL_LOGDELTA_FAIL\n'; exit 0; }
+meta=$(stat -c '%d %i %s' "$f" 2>/dev/null || stat -f '%d %i %z' "$f" 2>/dev/null) || { printf 'CORRAL_LOGDELTA_FAIL\n'; exit 0; }
+set -- $meta
+if [ $# -ne 3 ] || [ "$1" != "$wdev" ] || [ "$2" != "$wino" ] || [ "$3" -lt "$off" ]; then
+  printf 'CORRAL_LOGDELTA_FAIL\n'
+  exit 0
+fi
+sz=$3
+if [ "$off" -gt 0 ]; then
+  b=$(tail -c +"$off" "$f" 2>/dev/null | head -c 1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \t\r\n')
+  if [ "$b" != "10" ]; then
+    printf 'CORRAL_LOGDELTA_FAIL\n'
+    exit 0
+  fi
+fi
+printf 'CORRAL_LOGDELTA\t%s\n' "$sz"
+if [ "$sz" -gt "$off" ]; then
+  start=$((off + 1))
+  tail -c +"$start" "$f" 2>/dev/null | head -c "$lim" 2>/dev/null
+fi
+exit 0`
+	return "sh -c " + sshx.QuoteShell(script) + " corral " +
+		sshx.QuoteShell(logPath) + " " +
+		sshx.QuoteShell(wantDev) + " " +
+		sshx.QuoteShell(wantInode) + " " +
+		strconv.FormatInt(offset, 10) + " " +
+		strconv.Itoa(maxBytes)
 }
 
 // semScreenKey: what a screen read is cached under. Two panes can show the

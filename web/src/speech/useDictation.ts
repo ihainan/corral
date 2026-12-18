@@ -3,7 +3,8 @@
 
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { ApiError } from '../api'
-import { registerDraftCheck } from '../leaveGuard'
+import { registerDraftCheck, registerReloadBlocker } from '../leaveGuard'
+import { useWhenGone } from '../shown'
 import { useSpeechConfig, transcribeAudio, type SpeechConfig } from './api'
 import {
   CaptureError,
@@ -119,17 +120,42 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     setConfirmDiscard(false)
   }, [state.phase, state.phase === 'pending' ? state.text : ''])
 
-  // Register unsaved dictation (recording/transcribing/interrupted/pending/retryable error)
-  // with the app's leave guard so leaving or closing the page warns before dropping audio.
+  // Track unsaved dictation in the currently visible composer for single-tab
+  // close confirmation. Cleared on React <Activity mode="hidden"> cleanup so a
+  // hidden tab's dictation never blocks closing an unrelated visible tab.
   useEffect(() => {
     const check = () => hasUnsavedDictation(stateRef.current)
     unsavedDictationChecks.add(check)
-    const offDraft = registerDraftCheck(check)
     return () => {
       unsavedDictationChecks.delete(check)
-      offDraft()
     }
   }, [])
+
+  // Register page-level unsaved dictation guard (beforeunload) and automatic
+  // stale-page reload blocker with useWhenGone() so hiding an agent tab under
+  // React <Activity mode="hidden"> keeps page-wide protection active until the
+  // tab is truly disposed.
+  const kept = useWhenGone()
+  const offGuardRef = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    kept.back()
+    if (!offGuardRef.current) {
+      const offDraft = registerDraftCheck(() => hasUnsavedDictation(stateRef.current))
+      const offReload = registerReloadBlocker(
+        'dictation',
+        () => isDictationActive(stateRef.current) || hasUnsavedDictation(stateRef.current),
+      )
+      offGuardRef.current = () => {
+        offDraft()
+        offReload()
+      }
+    }
+    return () =>
+      kept.gone(() => {
+        offGuardRef.current?.()
+        offGuardRef.current = null
+      })
+  }, [kept])
 
   // Always read latest props from async callbacks without stale closures.
   const latest = useRef({ config, userId, draftKey, draft, setDraft, onBeforeInsert, onToast })

@@ -31,9 +31,12 @@ export function shouldConfirmLeave(input: LeaveGuardInput): boolean {
   return input.openTerminals > 0 || input.hasDrafts
 }
 
+export type ReloadBlockerKind = 'plain-terminal' | 'transfer' | 'dictation'
+
 const activeTerminals = new Set<symbol>()
 const draftChecks = new Set<() => boolean>()
 const mandatoryDraftChecks = new Set<() => boolean>()
+const reloadBlockers = new Set<{ kind: ReloadBlockerKind; check: () => boolean }>()
 let bypassUntil = 0
 
 export function setLeaveGuardTerminal(token: symbol, active: boolean) {
@@ -56,6 +59,28 @@ export function hasTrackedDrafts(): boolean {
 export function hasMandatoryDrafts(): boolean {
   for (const check of mandatoryDraftChecks) if (check()) return true
   return false
+}
+
+// Register an active non-recoverable connection or operation that would be lost
+// on an automatic page reload (unpersisted plain shell, active file upload/download
+// or transfer queue, active dictation/recording).
+export function registerReloadBlocker(kind: ReloadBlockerKind, check: () => boolean): () => void {
+  const entry = { kind, check }
+  reloadBlockers.add(entry)
+  return () => {
+    reloadBlockers.delete(entry)
+  }
+}
+
+export function activeReloadBlocker(): ReloadBlockerKind | null {
+  for (const entry of reloadBlockers) {
+    if (entry.check()) return entry.kind
+  }
+  return null
+}
+
+export function hasReloadBlockers(): boolean {
+  return activeReloadBlocker() !== null
 }
 
 // Mark an intentional page reload or navigation so beforeunload does not prompt.

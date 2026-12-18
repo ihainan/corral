@@ -501,25 +501,26 @@ type AgentStatusEventData struct {
 // Text is base64-encoded in JSON ([]byte) so arbitrary input bytes survive
 // wire framing verbatim.
 type PaneSendParams struct {
-	OpID       string   `json:"op_id"`
-	Mode       string   `json:"mode"`
-	Session    string   `json:"session,omitempty"`
-	SessionID  string   `json:"session_id,omitempty"`
-	ServerPID  string   `json:"server_pid,omitempty"`
-	TmuxSocket string   `json:"tmux_socket,omitempty"`
-	Pane       string   `json:"pane"`
-	Socket     string   `json:"socket,omitempty"`
-	PID        int64    `json:"pid"`
-	Start      int64    `json:"start"`
-	SID        string   `json:"sid"`
-	LenSpec    string   `json:"len_spec"`
-	Keys       []string `json:"keys,omitempty"`
-	Read       int      `json:"read,omitempty"`
-	Gate       string   `json:"gate,omitempty"`
-	Text       []byte   `json:"text,omitempty"`
-	LogPath    string   `json:"log_path,omitempty"`
-	PromptKind string   `json:"prompt_kind,omitempty"`
-	PromptTool string   `json:"prompt_tool,omitempty"`
+	OpID           string   `json:"op_id"`
+	Mode           string   `json:"mode"`
+	Session        string   `json:"session,omitempty"`
+	SessionID      string   `json:"session_id,omitempty"`
+	ServerPID      string   `json:"server_pid,omitempty"`
+	TmuxSocket     string   `json:"tmux_socket,omitempty"`
+	Pane           string   `json:"pane"`
+	Socket         string   `json:"socket,omitempty"`
+	PID            int64    `json:"pid"`
+	Start          int64    `json:"start"`
+	SID            string   `json:"sid"`
+	LenSpec        string   `json:"len_spec"`
+	Keys           []string `json:"keys,omitempty"`
+	Read           int      `json:"read,omitempty"`
+	Gate           string   `json:"gate,omitempty"`
+	Text           []byte   `json:"text,omitempty"`
+	LogPath        string   `json:"log_path,omitempty"`
+	PromptKind     string   `json:"prompt_kind,omitempty"`
+	PromptTool     string   `json:"prompt_tool,omitempty"`
+	VerbatimCallID bool     `json:"verbatim_call_id,omitempty"`
 }
 
 // PaneSendLogExpected carries the log-side pending tool_use call that corrald

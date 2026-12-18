@@ -193,11 +193,17 @@ func parseCodexWaitCellID(args string) string {
 	return strings.TrimSpace(a.CellID)
 }
 
-// parseCodexPendingCalls scans Codex rollout JSONL bytes (full file or tail
+// parseCodexPendingCallsMode scans Codex rollout JSONL bytes (full file or tail
 // slice; truncated/malformed lines are safely skipped) and returns all
 // currently pending calls in the active turn along with the set of completed
 // call IDs.
-func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, completed map[string]bool) {
+func parseCodexPendingCallsMode(jsonlData []byte, verbatim bool) (pending []CodexPendingCall, completed map[string]bool) {
+	normID := func(s string) string {
+		if verbatim {
+			return s
+		}
+		return clip(strings.TrimSpace(s), maxID)
+	}
 	completed = make(map[string]bool)
 	seen := make(map[string]int)
 	cellToCall := make(map[string]string)
@@ -259,7 +265,7 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 				if p.Item.Status == "in_progress" {
 					continue
 				}
-				if id := clip(strings.TrimSpace(p.Item.ID), maxID); id != "" {
+				if id := normID(p.Item.ID); id != "" {
 					completed[id] = true
 				}
 				if p.Item.Type == "CommandExecution" {
@@ -284,14 +290,14 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 					}
 				}
 			case "web_search_end", "view_image_tool_call", "mcp_tool_call_end":
-				if id := clip(strings.TrimSpace(p.CallID), maxID); id != "" {
+				if id := normID(p.CallID); id != "" {
 					completed[id] = true
 				}
 			}
 		case "response_item":
 			switch p.Type {
 			case "function_call", "custom_tool_call":
-				id := clip(strings.TrimSpace(p.CallID), maxID)
+				id := normID(p.CallID)
 				if id == "" {
 					continue
 				}
@@ -353,7 +359,7 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 					})
 				}
 			case "function_call_output":
-				if id := clip(strings.TrimSpace(p.CallID), maxID); id != "" {
+				if id := normID(p.CallID); id != "" {
 					completed[id] = true
 					if cellID := waitToCell[id]; cellID != "" {
 						if execID := cellToCall[cellID]; execID != "" {
@@ -368,7 +374,7 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 					}
 				}
 			case "custom_tool_call_output":
-				id := clip(strings.TrimSpace(p.CallID), maxID)
+				id := normID(p.CallID)
 				if id == "" {
 					continue
 				}
@@ -400,7 +406,17 @@ func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, compl
 // InstanceAmbiguous when multiple calls are simultaneously pending, and
 // InstanceNotFound when none are pending.
 func FindPendingCodexCall(jsonlData []byte) CodexInstanceMatch {
-	pending, _ := parseCodexPendingCalls(jsonlData)
+	return findPendingCodexCallMode(jsonlData, false)
+}
+
+// FindPendingCodexCallVerbatim behaves like FindPendingCodexCall while
+// preserving call_id verbatim (no TrimSpace, no 128-byte truncation).
+func FindPendingCodexCallVerbatim(jsonlData []byte) CodexInstanceMatch {
+	return findPendingCodexCallMode(jsonlData, true)
+}
+
+func findPendingCodexCallMode(jsonlData []byte, verbatim bool) CodexInstanceMatch {
+	pending, _ := parseCodexPendingCallsMode(jsonlData, verbatim)
 	switch len(pending) {
 	case 0:
 		return CodexInstanceMatch{Status: InstanceNotFound}
@@ -427,41 +443,14 @@ func FindPendingCodexCall(jsonlData []byte) CodexInstanceMatch {
 }
 
 // HasStrictCodexCallOutput reports whether jsonlData contains a complete,
-// well-formed response_item execution output (`function_call_output` or
-// `custom_tool_call_output`) whose `call_id` matches wantCallID verbatim.
-// Unlike VerifyCodexCallPending (which also ends pending cards on turn_aborted,
-// task_complete, thread_rolled_back, or command-text item_completed), this
-// function ONLY accepts direct call_id execution outputs suitable as hard
-// evidence for an approval receipt. Incomplete trailing JSON lines are ignored.
+// well-formed terminal response_item execution output (`function_call_output`
+// or `custom_tool_call_output`, or a terminal `wait` output chained via cellID)
+// whose `call_id` matches wantCallID verbatim (no TrimSpace, no truncation).
+// Intermediate "Script running with cell ID ..." outputs, turn_aborted,
+// task_complete, thread_rolled_back, item_completed, and incomplete trailing
+// JSON lines never match.
 func HasStrictCodexCallOutput(jsonlData []byte, wantCallID string) bool {
-	wantCallID = clip(strings.TrimSpace(wantCallID), maxID)
-	if wantCallID == "" || len(jsonlData) == 0 {
-		return false
-	}
-	for _, rawLine := range bytes.Split(jsonlData, []byte("\n")) {
-		line := bytes.TrimSpace(rawLine)
-		if len(line) == 0 || line[0] != '{' {
-			continue
-		}
-		var r codexRow
-		if json.Unmarshal(line, &r) != nil {
-			continue
-		}
-		if r.Type != "response_item" || len(r.Payload) == 0 {
-			continue
-		}
-		var p codexPayload
-		if json.Unmarshal(r.Payload, &p) != nil {
-			continue
-		}
-		if p.Type != "function_call_output" && p.Type != "custom_tool_call_output" {
-			continue
-		}
-		if clip(strings.TrimSpace(p.CallID), maxID) == wantCallID {
-			return true
-		}
-	}
-	return false
+	return CheckCodexCallOutcomeAfter(jsonlData, wantCallID, 0).Resolved
 }
 
 // VerifyCodexCallPending verifies that wantCallID is still the unique pending
@@ -472,11 +461,23 @@ func HasStrictCodexCallOutput(jsonlData []byte, wantCallID string) bool {
 //   - InstanceAmbiguous if multiple calls are concurrently pending;
 //   - InstanceNotFound otherwise (e.g. call absent and no pending calls).
 func VerifyCodexCallPending(jsonlData []byte, wantCallID string) CodexInstanceMatch {
-	wantCallID = clip(strings.TrimSpace(wantCallID), maxID)
+	return verifyCodexCallPendingMode(jsonlData, wantCallID, false)
+}
+
+// VerifyCodexCallPendingVerbatim verifies wantCallID verbatim (no TrimSpace,
+// no 128-byte truncation).
+func VerifyCodexCallPendingVerbatim(jsonlData []byte, wantCallID string) CodexInstanceMatch {
+	return verifyCodexCallPendingMode(jsonlData, wantCallID, true)
+}
+
+func verifyCodexCallPendingMode(jsonlData []byte, wantCallID string, verbatim bool) CodexInstanceMatch {
+	if !verbatim {
+		wantCallID = clip(strings.TrimSpace(wantCallID), maxID)
+	}
 	if wantCallID == "" {
 		return CodexInstanceMatch{Status: InstanceNotFound}
 	}
-	pending, completed := parseCodexPendingCalls(jsonlData)
+	pending, completed := parseCodexPendingCallsMode(jsonlData, verbatim)
 	if completed[wantCallID] {
 		return CodexInstanceMatch{Status: InstanceAnswered, CallID: wantCallID}
 	}

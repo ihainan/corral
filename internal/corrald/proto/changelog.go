@@ -34,6 +34,15 @@ var defaultChangelog = []ChangelogEntry{
 		},
 	},
 	{
+		Version: "2026-12-18",
+		Zh: []string{
+			"启用审批回执或新版屏幕核对时，主机辅助进程改为按原样精确比对审批调用编号，避免空白字符差异导致误判；未开启相关开关时保持既有核对行为不变。",
+		},
+		En: []string{
+			"When approval receipts or the updated screen verification are enabled, the host helper now matches approval call IDs verbatim so whitespace differences cannot cause misreads; when those switches are off, existing verification behavior is unchanged.",
+		},
+	},
+	{
 		Version: "2026-12-16",
 		Zh: []string{
 			"向 Claude Code 发送斜杠命令后，若终端画面正好处于重绘中途、命令补全面板尚未画完，主机组件不再只读一帧就放弃发送，而会在短时间内复看画面（最多约 300 毫秒），待面板出现后正常关闭并发送命令；复看期间每次仍会核对窗格归属且绝不误发给审批或提问界面。",

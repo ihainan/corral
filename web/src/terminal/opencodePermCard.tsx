@@ -1,9 +1,23 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, ApiError, errorText } from '../api'
-import { t } from '../i18n'
+import { relTime, t } from '../i18n'
+import { formatReceiptText, receiptMatchesStructuredRequest } from './approvalReceiptLogic'
+import { choiceText } from './askText'
 import type { ConvoPermissionRequest } from './conversation'
+import type { PushApprovalReceipt } from './pushEventsLogic'
 import { normalizeInlineText } from './sendText'
-import { buildApprovalField } from './structuredPermLogic'
+import {
+  beginStructuredPermSubmit,
+  buildApprovalField,
+  claimStructuredPermTimeout,
+  isLocalResolvedStatusActive,
+  isStructuredPermSubmitting,
+  PERM_OUTCOME_TTL_MS,
+  sameStructuredCardCtx,
+  settleStructuredPermDeadline,
+  structuredPermSubmitKey,
+  subscribeStructuredPermSubmitting,
+} from './structuredPermLogic'
 import {
   buildOpenCodeFormAnswer,
   classifyOpenCodePermSubmitError,
@@ -31,6 +45,7 @@ interface PermissionDecideResponse {
   id: string
   resolved_by?: string
   behavior?: string
+  receipt?: PushApprovalReceipt
 }
 
 interface PermissionReleaseResponse {
@@ -73,13 +88,23 @@ function fieldErrorText(code: OpenCodeFieldErrorCode): string {
 export function OpenCodePermissionCard({
   sessionId,
   pane,
+  agentSession,
   request,
+  externalReceipt,
+  latestEntryMs,
+  agentRunning,
+  onReceiptConfirmed,
   onAct,
   onDone,
 }: {
   sessionId: string
   pane?: string
+  agentSession?: string
   request: ConvoPermissionRequest
+  externalReceipt?: PushApprovalReceipt | null
+  latestEntryMs?: number
+  agentRunning?: boolean
+  onReceiptConfirmed?: (receipt: PushApprovalReceipt) => void
   onAct?: () => void
   onDone?: (resolvedBy?: string) => void
 }) {
@@ -88,6 +113,38 @@ export function OpenCodePermissionCard({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [resolvedStatus, setResolvedStatus] = useState('')
+  const [resolvedAtMs, setResolvedAtMs] = useState(0)
+  const [resolvedWarn, setResolvedWarn] = useState(false)
+  const dismissedResolvedAtRef = useRef(0)
+  const doneFiredRef = useRef(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
+  const mountedRef = useRef(true)
+  const activeSubmitReleasesRef = useRef<Set<() => void>>(new Set())
+  const submitKey = structuredPermSubmitKey(sessionId, request.id)
+  const [sharedSubmitting, setSharedSubmitting] = useState(() => isStructuredPermSubmitting(submitKey))
+  useEffect(() => {
+    setSharedSubmitting(isStructuredPermSubmitting(submitKey))
+    return subscribeStructuredPermSubmitting(submitKey, () => {
+      setSharedSubmitting(isStructuredPermSubmitting(submitKey))
+    })
+  }, [submitKey])
+  const anySubmitting = busy || sharedSubmitting
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      for (const rel of activeSubmitReleasesRef.current) rel()
+      activeSubmitReleasesRef.current.clear()
+    }
+  }, [])
+  const onDoneRef = useRef(onDone)
+  onDoneRef.current = onDone
+  const onReceiptConfirmedRef = useRef(onReceiptConfirmed)
+  onReceiptConfirmedRef.current = onReceiptConfirmed
+  const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
+  liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
+  const [deadlineMs, setDeadlineMs] = useState(() => openCodePermDeadlineMs(request, Date.now()))
   const [expired, setExpired] = useState(() => {
     const dl = openCodePermDeadlineMs(request, Date.now())
     return dl > 0 && Date.now() >= dl
@@ -99,46 +156,103 @@ export function OpenCodePermissionCard({
   )
   const [fieldErrors, setFieldErrors] = useState<Record<string, OpenCodeFieldErrorCode>>({})
 
+  const matchingExternal =
+    externalReceipt &&
+    receiptMatchesStructuredRequest(externalReceipt, { sessionId, pane, agentSession, requestId: request.id })
+      ? externalReceipt
+      : null
+  const matchingLocal =
+    receipt && receiptMatchesStructuredRequest(receipt, { sessionId, pane, agentSession, requestId: request.id })
+      ? receipt
+      : null
+  const activeReceipt = matchingExternal ?? matchingLocal
+
   useEffect(() => {
+    for (const rel of activeSubmitReleasesRef.current) rel()
+    activeSubmitReleasesRef.current.clear()
+    const now = Date.now()
     setBusy(false)
     setError('')
-    const dl = openCodePermDeadlineMs(request, Date.now())
-    const alreadyExpired = dl > 0 && Date.now() >= dl
-    setExpired(alreadyExpired)
-    setResolvedStatus(alreadyExpired ? t('permHook.alreadyElsewhereOrExpired') : '')
+    const dl = openCodePermDeadlineMs(request, now)
+    setDeadlineMs(dl)
+    setExpired(false)
+    setResolvedStatus('')
+    setResolvedAtMs(0)
+    setResolvedWarn(false)
+    dismissedResolvedAtRef.current = 0
+    doneFiredRef.current = false
+    setNowMs(now)
+    setReceipt(null)
     setRejectNote('')
     setResourcesExpanded(false)
     setFieldErrors({})
     const nextForm = parseOpenCodeForm(request)
     setDraft(nextForm ? createOpenCodeFormDraft(nextForm.fields) : { values: {}, rawNumbers: {}, customText: {} })
-    if (alreadyExpired) {
-      onDone?.('timeout')
+  }, [sessionId, pane, agentSession, request.id, request.expires_at_ms, request.remaining_ms])
+
+  const fireTimeout = () => {
+    if (doneFiredRef.current || isStructuredPermSubmitting(submitKey)) return
+    const expiredAt = Date.now()
+    doneFiredRef.current = true
+    setExpired(true)
+    setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
+    setResolvedAtMs(expiredAt)
+    setResolvedWarn(true)
+    setNowMs(expiredAt)
+    if (claimStructuredPermTimeout(submitKey, deadlineMs)) {
+      onDoneRef.current?.('timeout')
+    }
+  }
+
+  useEffect(() => {
+    if (deadlineMs <= 0) return
+    if (resolvedStatus || activeReceipt) {
+      settleStructuredPermDeadline(submitKey, deadlineMs)
       return
     }
-    if (dl <= 0) return
-    const waitMs = Math.max(0, dl - Date.now())
-    const timer = window.setTimeout(() => {
-      setExpired(true)
-      setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
-      onDone?.('timeout')
-    }, waitMs)
+    if (expired || anySubmitting || doneFiredRef.current) return
+    const now = Date.now()
+    const waitMs = deadlineMs - now
+    if (waitMs <= 0) {
+      fireTimeout()
+      return
+    }
+    const timer = window.setTimeout(fireTimeout, waitMs)
     return () => window.clearTimeout(timer)
-  }, [request.id, request.expires_at_ms, request.remaining_ms])
+  }, [deadlineMs, expired, resolvedStatus, activeReceipt, anySubmitting, submitKey])
+
+  useEffect(() => {
+    if (!resolvedStatus || resolvedAtMs <= 0) return
+    const waitMs = Math.max(0, resolvedAtMs + PERM_OUTCOME_TTL_MS - Date.now())
+    const timer = window.setTimeout(() => setNowMs(Date.now()), waitMs + 50)
+    return () => window.clearTimeout(timer)
+  }, [resolvedStatus, resolvedAtMs])
 
   const controlsDisabled = busy || expired
 
-  const handleActionError = (e: unknown) => {
+  const handleActionError = (e: unknown, reqSubmitKey?: string) => {
     if (e instanceof ApiError) {
       const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
       const action = classifyOpenCodePermSubmitError(e.code, by)
       if (action.collapse && action.statusKey) {
+        const at = Date.now()
+        dismissedResolvedAtRef.current = 0
+        if (reqSubmitKey) settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
+        doneFiredRef.current = true
         setResolvedStatus(t(action.statusKey))
-        onDone?.(action.doneReason ?? 'closed')
+        setResolvedAtMs(at)
+        setResolvedWarn(by !== 'corral' && by !== 'terminal')
+        setNowMs(at)
+        onDoneRef.current?.(action.doneReason ?? 'closed')
         return
       }
       if (action.errorKey) {
         setError(t(action.errorKey))
-        if (action.doneReason) onDone?.(action.doneReason)
+        if (action.doneReason) {
+          if (reqSubmitKey) settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
+          doneFiredRef.current = true
+          onDoneRef.current?.(action.doneReason)
+        }
         return
       }
     }
@@ -151,52 +265,129 @@ export function OpenCodePermissionCard({
     answer?: Record<string, OpenCodeFormValue>
   }) => {
     if (controlsDisabled) return
+    if (deadlineMs > 0 && Date.now() >= deadlineMs) {
+      fireTimeout()
+      return
+    }
+    const reqCtx = { ...liveReceiptCtxRef.current }
+    const reqSubmitKey = structuredPermSubmitKey(reqCtx.sessionId, reqCtx.requestId)
+    const releaseSubmit = beginStructuredPermSubmit(reqSubmitKey)
+    activeSubmitReleasesRef.current.add(releaseSubmit)
     onAct?.()
     setBusy(true)
     setError('')
     try {
-      const res = await api<PermissionDecideResponse>('POST', `/api/sessions/${sessionId}/conversation/permission`, {
-        request_id: request.id,
-        ...(pane ? { pane } : {}),
+      const res = await api<PermissionDecideResponse>('POST', `/api/sessions/${reqCtx.sessionId}/conversation/permission`, {
+        request_id: reqCtx.requestId,
+        ...(reqCtx.pane ? { pane: reqCtx.pane } : {}),
         ...body,
       })
+      if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
+      settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
+      if (res.receipt && receiptMatchesStructuredRequest(res.receipt, liveReceiptCtxRef.current)) {
+        setReceipt(res.receipt)
+        onReceiptConfirmedRef.current?.(res.receipt)
+      }
+      const at = Date.now()
+      dismissedResolvedAtRef.current = 0
+      doneFiredRef.current = true
       setResolvedStatus(t('permHook.answeredHere'))
-      onDone?.(res.resolved_by ?? 'corral')
+      setResolvedAtMs(at)
+      setResolvedWarn(false)
+      setNowMs(at)
+      onDoneRef.current?.(res.resolved_by ?? 'corral')
     } catch (e) {
-      handleActionError(e)
+      if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
+      handleActionError(e, reqSubmitKey)
     } finally {
-      setBusy(false)
+      activeSubmitReleasesRef.current.delete(releaseSubmit)
+      releaseSubmit()
+      if (mountedRef.current && sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) {
+        setBusy(false)
+      }
     }
   }
 
   const releaseToTerminal = async () => {
     if (controlsDisabled) return
+    if (deadlineMs > 0 && Date.now() >= deadlineMs) {
+      fireTimeout()
+      return
+    }
+    const reqCtx = { ...liveReceiptCtxRef.current }
+    const reqSubmitKey = structuredPermSubmitKey(reqCtx.sessionId, reqCtx.requestId)
+    const releaseSubmit = beginStructuredPermSubmit(reqSubmitKey)
+    activeSubmitReleasesRef.current.add(releaseSubmit)
     onAct?.()
     setBusy(true)
     setError('')
     try {
       const res = await api<PermissionReleaseResponse>(
         'POST',
-        `/api/sessions/${sessionId}/conversation/permission/release`,
+        `/api/sessions/${reqCtx.sessionId}/conversation/permission/release`,
         {
-          request_id: request.id,
-          ...(pane ? { pane } : {}),
+          request_id: reqCtx.requestId,
+          ...(reqCtx.pane ? { pane: reqCtx.pane } : {}),
         },
       )
+      if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
+      settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
+      const at = Date.now()
+      dismissedResolvedAtRef.current = 0
+      doneFiredRef.current = true
       setResolvedStatus(t('permHook.movedToTerminal'))
-      onDone?.(res.resolved_by ?? 'to_terminal')
+      setResolvedAtMs(at)
+      setResolvedWarn(true)
+      setNowMs(at)
+      onDoneRef.current?.(res.resolved_by ?? 'to_terminal')
     } catch (e) {
-      handleActionError(e)
+      if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
+      handleActionError(e, reqSubmitKey)
     } finally {
-      setBusy(false)
+      activeSubmitReleasesRef.current.delete(releaseSubmit)
+      releaseSubmit()
+      if (mountedRef.current && sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) {
+        setBusy(false)
+      }
     }
   }
 
-  if (resolvedStatus) {
+  if (activeReceipt) {
     return (
-      <p className="convo-ask-sent" role="status">
-        {resolvedStatus}
-      </p>
+      <div className="convo-ask-receipt" role="status">
+        <svg className="convo-ask-receipt-ic" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
+          <path d="M5.2 8.2l1.9 1.9 3.7-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <span>{formatReceiptText(activeReceipt, Date.now(), t, choiceText, relTime)}</span>
+      </div>
+    )
+  }
+
+  if (resolvedStatus) {
+    const active =
+      dismissedResolvedAtRef.current !== resolvedAtMs &&
+      isLocalResolvedStatusActive(resolvedAtMs, { nowMs: Math.max(nowMs, Date.now()), latestEntryMs, agentRunning })
+    if (!active) {
+      if (resolvedAtMs > 0) dismissedResolvedAtRef.current = resolvedAtMs
+      return null
+    }
+    return (
+      <div className={resolvedWarn ? 'convo-ask-receipt is-warn' : 'convo-ask-receipt'} role="status">
+        {resolvedWarn ? (
+          <svg className="convo-ask-receipt-ic" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
+            <path d="M8 4.8v3.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            <circle cx="8" cy="11.2" r="0.85" fill="currentColor" />
+          </svg>
+        ) : (
+          <svg className="convo-ask-receipt-ic" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.5" />
+            <path d="M5.2 8.2l1.9 1.9 3.7-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        )}
+        <span>{resolvedStatus}</span>
+      </div>
     )
   }
 

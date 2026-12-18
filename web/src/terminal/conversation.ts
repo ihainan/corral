@@ -11,6 +11,7 @@ import { isPushHostCovered, onPushConvo, onPushStateChange, watchPushHosts } fro
 import { CONVO_POLL_COVERED, convoNextPollDelay, matchesConvoHint, type ConvoRequestSource } from './pushEventsLogic'
 import { convoNonePollDelay } from './convoLocateState'
 import { nextConvoReadAt, OPTIMISTIC_RENAME_TTL_MS, resolveKeptLogTitle, resolveWorkingSince, shouldKeepReadForSidebar, type PendingRenameTitle } from './sideState'
+import { carryDismissedPermissionOutcomes, clearDismissedPermissionOutcomes, latestConvoEntryMs, resolveActivePermissionOutcome } from './structuredPermLogic'
 
 // The conversation view's data: the agent's own log of the session in the
 // focused (herdr) or active (tmux) pane, as the gateway reads it
@@ -818,6 +819,7 @@ export function keptScreen(sessionId: string, pane: string | undefined, since?: 
 // (Another account signed in, or none: nothing of the one before stays.)
 export function forgetConversations() {
   pendingRenames.clear()
+  clearDismissedPermissionOutcomes()
   const had = kept.size > 0 || keptScreens.size > 0
   kept.clear()
   keptScreens.clear()
@@ -850,15 +852,45 @@ function nextPermRequests(
 }
 
 function convoFromKept(key: string, was: Kept): Convo {
+  const sp = key.indexOf(' ')
+  if (sp > 0 && sp < key.length - 1) {
+    const from = key.slice(0, sp + 1)
+    const pane = key.slice(sp + 1)
+    const fromKept = kept.get(from)
+    if (fromKept && shouldCarryConvo(undefined, pane, fromKept.a.bind?.pane)) {
+      carryDismissedPermissionOutcomes(from, key)
+    }
+  }
   const now = Date.now()
   const k = was.a
   const permReqs = nextPermRequests(undefined, k.permission_requests, k.permission_request)
   if (!k.available) {
-    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: k.permission_outcome, okAt: was.at, changedAt: was.at }
+    const permOut = resolveActivePermissionOutcome(
+      undefined,
+      k.permission_outcome,
+      {
+        nowMs: now,
+        agentRunning: k.agent_status === 'busy',
+      },
+      key,
+    )
+    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: permOut, okAt: was.at, changedAt: was.at }
   }
   const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
   const older = !!k.older || entries.length === MAX
   const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
+  // Only foreground agent_status === 'busy' counts as agent running; independent
+  // background tasks (`k.running`) may coexist with a foreground waiting prompt.
+  const permOut = resolveActivePermissionOutcome(
+    undefined,
+    k.permission_outcome,
+    {
+      nowMs: now,
+      latestEntryMs: latestConvoEntryMs(entries),
+      agentRunning: k.agent_status === 'busy',
+    },
+    key,
+  )
   return {
     ...initial(key),
     status: 'ready',
@@ -880,7 +912,7 @@ function convoFromKept(key: string, was: Kept): Convo {
     peers: freshPeers,
     permissionRequest: permReqs?.[0],
     permissionRequests: permReqs,
-    permissionOutcome: k.permission_outcome,
+    permissionOutcome: permOut,
     failing: false,
     okAt: was.at,
     changedAt: was.at,
@@ -1030,7 +1062,15 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
-            const permOut = a.permission_outcome ? (c.permissionOutcome?.id === a.permission_outcome.id && c.permissionOutcome.reason === a.permission_outcome.reason ? c.permissionOutcome : a.permission_outcome) : undefined
+            const permOut = resolveActivePermissionOutcome(
+              c.permissionOutcome,
+              a.permission_outcome,
+              {
+                nowMs: now,
+                agentRunning: a.agent_status === 'busy',
+              },
+              key,
+            )
             // (A new conversation's agent says what it does too: a dialog of its own open, say, or its configured default model.)
             return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut
               ? c
@@ -1072,7 +1112,17 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             const peers = nextConvoPeers(c.peers, a.peers)
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
-            const permOut = a.permission_outcome ? (c.permissionOutcome?.id === a.permission_outcome.id && c.permissionOutcome.reason === a.permission_outcome.reason ? c.permissionOutcome : a.permission_outcome) : undefined
+            const nextEntries = entries ?? c.entries
+            const permOut = resolveActivePermissionOutcome(
+              c.permissionOutcome,
+              a.permission_outcome,
+              {
+                nowMs: now,
+                latestEntryMs: latestConvoEntryMs(nextEntries),
+                agentRunning: a.agent_status === 'busy',
+              },
+              key,
+            )
             const quietAt = told !== undefined && c.quietAt !== undefined && Math.abs(told - c.quietAt) < 3000 ? c.quietAt : told
             if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut && !c.failing && c.defaultChanged === a.default_changed) return c
             return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
@@ -1226,19 +1276,23 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
   useEffect(() => {
     const was = paneSeen.current
     paneSeen.current = pane
-    if (was === null || was === pane) return
-    if (was === undefined && pane) {
+    if (was === pane) return
+    if ((was === undefined || was === null) && pane) {
       const from = keyOf(sessionId, undefined)
       const to = keyOf(sessionId, pane)
       const k = kept.get(from)
-      if (k && !kept.has(to) && shouldCarryConvo(was, pane, k.a.bind?.pane)) {
-        kept.set(to, k)
-        const pr = pendingRenames.get(from)
-        if (pr && !pendingRenames.has(to)) pendingRenames.set(to, pr)
-        const sc = keptScreens.get(from)
-        if (sc && !keptScreens.has(to)) keptScreens.set(to, sc)
+      if (k && shouldCarryConvo(undefined, pane, k.a.bind?.pane)) {
+        carryDismissedPermissionOutcomes(from, to)
+        if (was === undefined && !kept.has(to)) {
+          kept.set(to, k)
+          const pr = pendingRenames.get(from)
+          if (pr && !pendingRenames.has(to)) pendingRenames.set(to, pr)
+          const sc = keptScreens.get(from)
+          if (sc && !keptScreens.has(to)) keptScreens.set(to, sc)
+        }
       }
     }
+    if (was === null) return
     poke.current()
   }, [pane])
 

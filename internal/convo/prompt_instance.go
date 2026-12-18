@@ -65,6 +65,10 @@ type pendingToolUseItem struct {
 // claudeRow and claudeBlock from claude.go. It returns all unanswered tool_use
 // calls in log order together with the set of answered tool_use_ids.
 func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem, answered map[string]bool) {
+	return parseClaudePendingToolUsesMode(jsonlData, false)
+}
+
+func parseClaudePendingToolUsesMode(jsonlData []byte, verbatim bool) (pending []pendingToolUseItem, answered map[string]bool) {
 	answered = make(map[string]bool)
 	seenTool := make(map[string]int) // tool_use id -> index in allTools
 	var allTools []pendingToolUseItem
@@ -106,7 +110,10 @@ func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem,
 			for _, b := range blocks {
 				switch b.Type {
 				case "tool_use", "server_tool_use":
-					id := strings.TrimSpace(b.ID)
+					id := b.ID
+					if !verbatim {
+						id = strings.TrimSpace(id)
+					}
 					if id == "" {
 						continue
 					}
@@ -149,22 +156,26 @@ func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem,
 	return pending, answered
 }
 
-// ContainsStrictToolResult parses each complete JSONL line (ignoring empty,
-// malformed, or incomplete trailing lines) and returns true ONLY when a
-// non-sidechain type="user" message contains a content block with exact
-// type=="tool_result" and exact tool_use_id==toolUseID. Unlike
-// ContainsToolResult, it never performs raw-byte substring scans.
+// ContainsStrictToolResult parses each complete, newline-terminated JSONL line
+// (ignoring empty, malformed, or incomplete trailing lines) and returns true
+// ONLY when a non-sidechain type="user" message contains a content block with
+// exact type=="tool_result" and verbatim tool_use_id==toolUseID (no TrimSpace,
+// no truncation, no raw-byte substring scans). Unlike post-cursor confirmation
+// (CheckClaudeToolResultAfter), this scans the full tail across earlier turns'
+// system/turn_duration boundaries so an answered call from the current turn is
+// still detected as already_answered even when a previous turn ended earlier in
+// the same tail window.
 func ContainsStrictToolResult(jsonlData []byte, toolUseID string) bool {
-	want := strings.TrimSpace(toolUseID)
-	if want == "" || len(jsonlData) == 0 {
+	if toolUseID == "" || len(jsonlData) == 0 {
 		return false
 	}
-	for _, rawLine := range bytes.Split(jsonlData, []byte("\n")) {
+	lines := sliceCompletePostCursorLines(jsonlData, 0)
+	for _, rawLine := range lines {
 		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
-		var r claudeRow
+		var r claudePermRow
 		if json.Unmarshal(line, &r) != nil {
 			continue
 		}
@@ -176,7 +187,7 @@ func ContainsStrictToolResult(jsonlData []byte, toolUseID string) bool {
 			continue
 		}
 		for _, b := range blocks {
-			if b.Type == "tool_result" && strings.TrimSpace(b.ToolUseID) == want {
+			if b.Type == "tool_result" && b.ToolUseID == toolUseID {
 				return true
 			}
 		}
@@ -217,7 +228,17 @@ func ContainsToolResult(jsonlData []byte, toolUseID string) bool {
 //   - >1 matching pending calls -> InstanceAmbiguous (refuse rather than guess)
 //   - exactly 1 matching pending call -> InstanceOK
 func FindPendingClaudeToolUse(jsonlData []byte, kind PromptKind, screenToolName string) ClaudeInstanceMatch {
-	pending, _ := parseClaudePendingToolUses(jsonlData)
+	return findPendingClaudeToolUseMode(jsonlData, kind, screenToolName, false)
+}
+
+// FindPendingClaudeToolUseVerbatim behaves like FindPendingClaudeToolUse while
+// preserving tool_use IDs verbatim without TrimSpace.
+func FindPendingClaudeToolUseVerbatim(jsonlData []byte, kind PromptKind, screenToolName string) ClaudeInstanceMatch {
+	return findPendingClaudeToolUseMode(jsonlData, kind, screenToolName, true)
+}
+
+func findPendingClaudeToolUseMode(jsonlData []byte, kind PromptKind, screenToolName string, verbatim bool) ClaudeInstanceMatch {
+	pending, _ := parseClaudePendingToolUsesMode(jsonlData, verbatim)
 	var matches []pendingToolUseItem
 	for _, item := range pending {
 		if claudeToolMatchesPrompt(item.name, kind, screenToolName) {
@@ -285,10 +306,20 @@ func FindAnyPendingClaudeToolUse(jsonlData []byte) ClaudeInstanceMatch {
 // contentMismatch=true) so callers refuse with prompt_content_mismatch rather
 // than falling through on InstanceNotFound.
 func VerifyClaudePromptAgainstLog(jsonlData []byte, sem *PromptSemantic) (ClaudeInstanceMatch, bool) {
+	return verifyClaudePromptAgainstLogMode(jsonlData, sem, false)
+}
+
+// VerifyClaudePromptAgainstLogVerbatim behaves like VerifyClaudePromptAgainstLog
+// while preserving tool_use IDs verbatim without TrimSpace.
+func VerifyClaudePromptAgainstLogVerbatim(jsonlData []byte, sem *PromptSemantic) (ClaudeInstanceMatch, bool) {
+	return verifyClaudePromptAgainstLogMode(jsonlData, sem, true)
+}
+
+func verifyClaudePromptAgainstLogMode(jsonlData []byte, sem *PromptSemantic, verbatim bool) (ClaudeInstanceMatch, bool) {
 	if sem == nil {
 		return ClaudeInstanceMatch{Status: InstanceNotFound}, false
 	}
-	pending, _ := parseClaudePendingToolUses(jsonlData)
+	pending, _ := parseClaudePendingToolUsesMode(jsonlData, verbatim)
 	switch len(pending) {
 	case 0:
 		return ClaudeInstanceMatch{Status: InstanceNotFound}, false
@@ -362,14 +393,30 @@ func VerifyClaudePromptAgainstLog(jsonlData []byte, sem *PromptSemantic) (Claude
 // jsonlData AND remains the sole (and therefore last) pending tool_use call
 // matching (kind, screenToolName).
 func VerifyClaudeToolUsePending(jsonlData []byte, wantID string, kind PromptKind, screenToolName string) ClaudeInstanceCheck {
-	wantID = strings.TrimSpace(wantID)
+	return verifyClaudeToolUsePendingMode(jsonlData, wantID, kind, screenToolName, false)
+}
+
+// VerifyClaudeToolUsePendingVerbatim verifies wantID verbatim (without
+// TrimSpace) and checks answered state using strict parsed tool_result rows.
+func VerifyClaudeToolUsePendingVerbatim(jsonlData []byte, wantID string, kind PromptKind, screenToolName string) ClaudeInstanceCheck {
+	return verifyClaudeToolUsePendingMode(jsonlData, wantID, kind, screenToolName, true)
+}
+
+func verifyClaudeToolUsePendingMode(jsonlData []byte, wantID string, kind PromptKind, screenToolName string, verbatim bool) ClaudeInstanceCheck {
+	if !verbatim {
+		wantID = strings.TrimSpace(wantID)
+	}
 	if wantID == "" {
 		return ClaudeInstanceCheck{Status: InstanceNotFound}
 	}
-	if ContainsToolResult(jsonlData, wantID) {
+	if verbatim {
+		if ContainsStrictToolResult(jsonlData, wantID) {
+			return ClaudeInstanceCheck{Status: InstanceAnswered, WantID: wantID}
+		}
+	} else if ContainsToolResult(jsonlData, wantID) {
 		return ClaudeInstanceCheck{Status: InstanceAnswered, WantID: wantID}
 	}
-	m := FindPendingClaudeToolUse(jsonlData, kind, screenToolName)
+	m := findPendingClaudeToolUseMode(jsonlData, kind, screenToolName, verbatim)
 	switch m.Status {
 	case InstanceOK:
 		if m.ID != wantID {

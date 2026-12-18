@@ -7,6 +7,7 @@ import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKe
 import { formatComposerSendTip, resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
+import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
@@ -34,12 +35,12 @@ import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
-import { formatReceiptText, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
+import { applyConfirmedReceiptForLiveContext, formatReceiptText, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
 import { onPushApprovalReceipt } from '../terminal/pushEvents'
 import type { PushApprovalReceipt } from '../terminal/pushEventsLogic'
 import { choiceText } from '../terminal/askText'
-import { outcomeTextFor, StructuredPermissionStack } from '../terminal/structuredPermCard'
-import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, mergeSubagentPermRequests, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
+import { ApprovalStatusIcon, ApprovalStatusRow, outcomeTextFor, StructuredPermissionStack, useActivePermissionOutcome } from '../terminal/structuredPermCard'
+import { activeHeldPermissionRequests, isFallbackOutcome, isSubagentPermissionRequest, latestConvoEntryMs, mergeSubagentPermRequests, sameStructuredSessionCtx, shouldSuppressScreenCard } from '../terminal/structuredPermLogic'
 import { SessionOpDialog, type SessionOp } from '../terminal/sessionOps'
 import { askNewAgent, NEW_AGENT, NewAgentDialog, takeNewAgentAsk, type NewAgentAsk, type NewSubagentParent } from '../terminal/newAgent'
 import { type CodexRewind, ForkDialog, LinkParentDialog, type LinkPane, RenameDialog, type RenameTarget, RewindDialog, type RewindTarget } from '../terminal/agentOps'
@@ -5756,6 +5757,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // be tried again or taken out — not a line of its own, nor "wait" for a
   // second file.
   const [ups, setUps] = useState<(Going & { file: File; forKey: string; abort?: AbortController })[]>([])
+  const upsRef = useRef(ups)
+  upsRef.current = ups
   const up = ups.find((u) => u.state !== 'failed') ?? null // (still to go up: sending waits)
   const upN = useRef(0)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -5763,14 +5766,20 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const alive = useRef(true)
   const upAbort = useRef<AbortController | null>(null)
   const kept = useWhenGone()
+  const offTransferRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     alive.current = true
     kept.back()
+    if (!offTransferRef.current) {
+      offTransferRef.current = registerReloadBlocker('transfer', () => upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+    }
     // (Sent to a tab behind: what is going goes on up, the next after it — review 7; let go from there, stopped.)
     return () =>
       kept.gone(() => {
         alive.current = false
         upAbort.current?.abort()
+        offTransferRef.current?.()
+        offTransferRef.current = null
       })
   }, [])
   const upload = (files: File[]) => {
@@ -6007,9 +6016,16 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       gone.abort()
     }
   }, [lookPlan, bindKey, sid])
+  const receiptPane = cur.pane ?? ''
+  const receiptAgentSession = convo.bind?.session || cur.row?.a.session || ''
+  const receiptCtxRef = useRef({ sessionId: sid, pane: receiptPane, agentSession: receiptAgentSession })
+  receiptCtxRef.current = { sessionId: sid, pane: receiptPane, agentSession: receiptAgentSession }
   const rawStructuredPerms = convo.permissionRequests ?? (convo.permissionRequest ? [convo.permissionRequest] : [])
   const [releasedPermIds, setReleasedPermIds] = useState<Set<string>>(() => new Set())
   const [permNowMs, setPermNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    setReleasedPermIds(new Set())
+  }, [sid, receiptPane, receiptAgentSession])
   useEffect(() => {
     setReleasedPermIds((prev) => {
       if (prev.size === 0) return prev
@@ -6043,9 +6059,19 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     ? mainStructuredPerms.reduce((min, r) => (r.created_at_ms > 0 && r.created_at_ms < min ? r.created_at_ms : min), Infinity)
     : Infinity
   const suppressScreenCard = shouldSuppressScreenCard(structuredPerms, permNowMs)
-  const permOutcome = !suppressScreenCard ? convo.permissionOutcome : undefined
+  const latestEntryMs = useMemo(() => latestConvoEntryMs(convo.entries), [convo.entries])
+  // Only foreground agent_status === 'busy' counts as running; independent
+  // background tasks (`convo.running`) must never hide a fresh approval notice.
+  const agentRunningForOutcome = convo.agentStatus !== undefined ? convo.agentStatus === 'busy' : agent?.status === 'working'
+  const rawPermOutcome = !suppressScreenCard ? convo.permissionOutcome : undefined
+  const permOutcome = useActivePermissionOutcome(rawPermOutcome, {
+    latestEntryMs,
+    agentRunning: agentRunningForOutcome,
+    resetKey: `${sid} ${receiptPane}`,
+  })
   const handlePermDone = useCallback(
-    (requestId: string, resolvedBy?: string) => {
+    (requestId: string, resolvedBy?: string, doneCtx?: { sessionId: string; pane?: string; agentSession?: string }) => {
+      if (doneCtx && !sameStructuredSessionCtx(doneCtx, receiptCtxRef.current)) return
       setReleasedPermIds((prev) => {
         if (prev.has(requestId)) return prev
         const next = new Set(prev)
@@ -7793,8 +7819,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const [receipts, setReceipts] = useState<PushApprovalReceipt[]>([])
   const [liveReceipt, setLiveReceipt] = useState<PushApprovalReceipt | null>(null)
   const [receiptNow, setReceiptNow] = useState(() => Date.now())
-  const receiptPane = cur.pane ?? ''
-  const receiptAgentSession = convo.bind?.session || cur.row?.a.session || ''
   useEffect(() => {
     setLiveReceipt(null)
     setReceipts([])
@@ -7831,7 +7855,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     setLiveReceipt(null)
   }, [waitSinceKey])
   const handleReceiptConfirmed = useCallback((rec: PushApprovalReceipt) => {
-    setReceipts((prev) => mergeApprovalReceipts(prev, rec))
+    if (!applyConfirmedReceiptForLiveContext([], rec, receiptCtxRef.current).accepted) return
+    setReceipts((prev) => applyConfirmedReceiptForLiveContext(prev, rec, receiptCtxRef.current).next)
     setLiveReceipt(rec)
   }, [])
   const recentReceiptsNode =
@@ -7839,7 +7864,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       <div className="convo-ask-receipts" role="log" aria-label={t('reply.receiptsTitle')}>
         {receipts.slice(-3).map((rec, idx) => (
           <div key={rec.id || `${rec.agent_session ?? ''}-${rec.instance_id}-${rec.created_at}-${idx}`} className="convo-ask-receipt">
-            {formatReceiptText(rec, receiptNow, t, choiceText, relTime)}
+            <ApprovalStatusIcon />
+            <span>{formatReceiptText(rec, receiptNow, t, choiceText, relTime)}</span>
           </div>
         ))}
       </div>
@@ -7907,8 +7933,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           <StructuredPermissionStack
             sessionId={sid}
             pane={cur.pane}
+            agentSession={receiptAgentSession}
             requests={structuredPerms}
             receipts={receipts}
+            latestEntryMs={latestEntryMs}
+            agentRunning={agentRunningForOutcome}
             onReceiptConfirmed={handleReceiptConfirmed}
             onAct={onInteract}
             onDone={handlePermDone}
@@ -7916,15 +7945,16 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         ) : waits && replyTo ? (
           <>
             {permOutcome && isFallbackOutcome(permOutcome) && (
-              <p className="reply-changed" role="status">
-                {outcomeTextFor(permOutcome)}
-              </p>
+              <ApprovalStatusRow text={outcomeTextFor(permOutcome)} warn />
             )}
             {/* (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.) */}
             <InlineReply
               key={replyTo.key}
               target={replyTo}
               externalReceipt={liveReceipt}
+              agentSession={receiptAgentSession}
+              latestEntryMs={latestEntryMs}
+              agentRunning={agentRunningForOutcome}
               resizedAt={0}
               active={kActive}
               held={() => false}
@@ -7956,9 +7986,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         ) : permOutcome && !isFallbackOutcome(permOutcome) ? (
           <>
             {recentReceiptsNode ?? (
-              <p className="convo-ask-sent" role="status">
-                {outcomeTextFor(permOutcome)}
-              </p>
+              <ApprovalStatusRow text={outcomeTextFor(permOutcome)} />
             )}
           </>
         ) : recentReceiptsNode ?? undefined
@@ -7970,7 +7998,12 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           <StructuredPermissionStack
             sessionId={sid}
             pane={cur.pane}
+            agentSession={receiptAgentSession}
             requests={merged}
+            receipts={receipts}
+            latestEntryMs={latestEntryMs}
+            agentRunning={agentRunningForOutcome}
+            onReceiptConfirmed={handleReceiptConfirmed}
             onAct={onInteract}
             onDone={handlePermDone}
           />

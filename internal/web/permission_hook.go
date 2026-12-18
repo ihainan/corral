@@ -22,6 +22,7 @@ import (
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/notify"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -3387,7 +3388,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	reqID := strings.TrimSpace(b.RequestID)
+	reqID := s.normalizeInstanceID(b.RequestID)
 	if reqID == "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "request_id is required")
 		return
@@ -3708,20 +3709,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		lookup.req.ToolName == proto.CodexToolQuestion ||
 		lookup.req.ToolName == proto.CodexToolElicitation ||
 		lookup.req.Kind == proto.PermissionKindForm
-	receiptChoice := ""
 	receiptCmd := ""
-	if isQuestionLike {
-		if decideParams.Behavior == proto.PermissionBehaviorDeny || decideParams.Behavior == proto.PermissionBehaviorCancel || decideParams.Behavior == proto.PermissionBehaviorReject {
-			receiptChoice = "Declined"
-		} else {
-			// Never store free-text user answers in receipts or audit logs.
-			receiptChoice = "Answered"
-		}
-	} else {
-		receiptChoice = choice
-		if receiptChoice == "" {
-			receiptChoice = decideParams.Behavior
-		}
+	if !isQuestionLike {
 		if _, primary, _ := convo.ClaudeToolInputDisplay(lookup.req.ToolName, lookup.req.ToolInput); primary != "" {
 			receiptCmd = primary
 		}
@@ -3733,18 +3722,91 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		actorID = u.ID
 		actorUsername = u.Username
 	}
-	// Record receipt directly on PermissionDecide RPC success: corrald has
-	// already delivered this decision to the agent hook/app-server and rejected
-	// any concurrent rival with ErrAlreadyResolved, so no screen poll is needed.
-	savedReceipt, _, recErr := s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
-		Pane:         b.Pane,
-		AgentSession: lookup.req.SessionID,
-		InstanceID:   lookup.req.ID,
-		ToolName:     lookup.req.ToolName,
-		Command:      receiptCmd,
-		ChoiceKey:    decideParams.Behavior,
-		ChoiceLabel:  receiptChoice,
-	}, "")
+	// Record receipt directly on PermissionDecide RPC success ONLY when
+	// resolved_by == "corral", agent_session is non-empty, and an authoritative
+	// pane is known (either from the request or the signed launch token):
+	// corrald has already delivered this decision atomically and rejected any
+	// concurrent rival with ErrAlreadyResolved.
+	var savedReceipt store.ApprovalReceipt
+	var recErr error
+	rpcAgentSession := strings.TrimSpace(lookup.req.SessionID)
+	// Skip all receipt-only pane verification and persistence when the receipts
+	// switch is OFF so the default-off RPC path adds zero remote checks.
+	if s.approvalReceiptsOn() && rpcAgentSession != "" && (resolvedBy == "" || resolvedBy == "corral") {
+		// Item 18 / B18: Authoritative pane binding for RPC receipts.
+		//   - OpenCode: pane was already verified live by authorizeOpenCodePermission.
+		//   - Codex: launch token binds TmuxPane/Pane (or verified live on tmux).
+		//   - Claude: prefer the signed launch token's bound pane; if the launch
+		//     token has no pane binding, live-verify on tmux that the target pane's
+		//     foreground Claude process currently runs rpcAgentSession (never trust
+		//     stale s.convos cache or bare client-supplied pane strings).
+		rpcPane := ""
+		switch reqAgent {
+		case proto.PermissionAgentOpenCode:
+			rpcPane = pane
+		case proto.PermissionAgentCodex:
+			if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
+				rpcPane = tp
+			} else if hp := strings.TrimSpace(target.Pane); hp != "" {
+				rpcPane = hp
+			} else if pane != "" && sess.CurrentPersistence() == "tmux" {
+				rpcPane = pane
+			}
+		default:
+			// Even when the launch token bound a pane at startup (TmuxPane or
+			// Herdr Pane), live-verify that the pane's current foreground
+			// Claude process still matches rpcAgentSession before writing or
+			// broadcasting a receipt. When mismatched or unverifiable, keep
+			// the RPC decision success (200 OK) and skip the receipt.
+			candPane := strings.TrimSpace(target.TmuxPane)
+			if candPane == "" {
+				candPane = strings.TrimSpace(target.Pane)
+			}
+			if candPane == "" && sess.CurrentPersistence() == "tmux" {
+				candPane = pane
+			}
+			if candPane != "" {
+				switch sess.CurrentPersistence() {
+				case "tmux":
+					if s.verifyTmuxPaneClaudeSessionLive(r.Context(), sess, candPane, rpcAgentSession) {
+						rpcPane = candPane
+					}
+				case "herdr":
+					if s.verifyHerdrPaneClaudeSessionLive(r.Context(), sess, candPane, rpcAgentSession) {
+						rpcPane = candPane
+					}
+				}
+			}
+		}
+		if rpcPane != "" {
+			isDeny := decideParams.Behavior == proto.PermissionBehaviorDeny ||
+				decideParams.Behavior == proto.PermissionBehaviorCancel ||
+				decideParams.Behavior == proto.PermissionBehaviorReject
+			rpcVerdict := store.ReceiptVerdictAllowed
+			if isQuestionLike {
+				if isDeny {
+					rpcVerdict = store.ReceiptVerdictDenied
+				} else {
+					// Never store free-text user answers in receipts or audit logs.
+					rpcVerdict = store.ReceiptVerdictAnswered
+				}
+			} else if isDeny {
+				rpcVerdict = store.ReceiptVerdictDenied
+			}
+			savedReceipt, _, recErr = s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
+				Pane:           rpcPane,
+				AgentSession:   rpcAgentSession,
+				InstanceID:     lookup.req.ID,
+				ToolName:       lookup.req.ToolName,
+				Command:        receiptCmd,
+				ChoiceKey:      decideParams.Behavior,
+				ChoiceLabel:    receiptLabelForVerdict(rpcVerdict),
+				EvidenceSource: store.ReceiptEvidenceRPC,
+				Verdict:        rpcVerdict,
+				ActorSource:    store.ReceiptActorRPC,
+			}, "")
+		}
+	}
 	resp := map[string]any{
 		"ok":          true,
 		"id":          lookup.req.ID,
@@ -3754,10 +3816,65 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	if choice != "" {
 		resp["choice"] = choice
 	}
-	if recErr == nil && savedReceipt.ID > 0 {
+	if recErr == nil && savedReceipt.ID > 0 && savedReceipt.EvidenceSource != store.ReceiptEvidenceLegacy {
 		resp["receipt"] = savedReceipt
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// verifyTmuxPaneClaudeSessionLive confirms over SSH that the given tmux pane
+// belongs to sess's tmux session and that its live foreground process is
+// Claude Code running wantSessionID. Used only when approvalReceiptsEnabled is
+// on and a Claude launch token lacks a bound pane.
+func (s *Server) verifyTmuxPaneClaudeSessionLive(ctx context.Context, sess *term.Session, pane, wantSessionID string) bool {
+	if s == nil || sess == nil || sess.Client() == nil || pane == "" || wantSessionID == "" {
+		return false
+	}
+	id := s.ensureTmuxTarget(ctx, sess)
+	locCmd := convoLocateTmuxWithIdentity(sess.CurrentTmuxSession(), id.SessionID, id.ServerPID, id.SocketPath, pane)
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := sshx.Exec(cctx, sess.Client(), locCmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil {
+		return false
+	}
+	l := parseConvoLocate(string(res.Out))
+	if l.paneOther || l.paneMissing || l.noProc {
+		return false
+	}
+	paneTTY := l.paneTTY
+	if paneTTY == "" && l.tmuxActive == pane {
+		paneTTY = l.tmuxTTY
+	}
+	if paneTTY == "" || l.tmuxPID == "" {
+		return false
+	}
+	best := pickConvoProc(l.procs, "tmux", pane, "", l.tmuxPID, paneTTY, "")
+	if best == nil || !best.fg || best.agent != proto.PermissionAgentClaude {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(best.sid), wantSessionID)
+}
+
+// verifyHerdrPaneClaudeSessionLive confirms via a live foreground Claude probe
+// that the given Herdr pane currently runs wantSessionID in the foreground.
+// Used only when approvalReceiptsEnabled is on.
+func (s *Server) verifyHerdrPaneClaudeSessionLive(ctx context.Context, sess *term.Session, pane, wantSessionID string) bool {
+	if s == nil || sess == nil || pane == "" || wantSessionID == "" {
+		return false
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		socket, _ = sess.CurrentHerdrIdentity()
+	}
+	if socket == "" {
+		return false
+	}
+	probe, ok := s.runHerdrClaudeProbe(ctx, sess, socket, pane, wantSessionID, 64)
+	if !ok || probe.noProc || probe.fgClaude == nil || !probe.fgClaude.fg {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(probe.fgClaude.sid), wantSessionID)
 }
 
 type permissionReleaseBody struct {
@@ -3778,7 +3895,7 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	reqID := strings.TrimSpace(b.RequestID)
+	reqID := s.normalizeInstanceID(b.RequestID)
 	if reqID == "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "request_id is required")
 		return

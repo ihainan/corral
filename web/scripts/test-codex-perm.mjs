@@ -368,6 +368,7 @@ export const createContext = React.createContext
 export const Fragment = React.Fragment
 export const useContext = React.useContext
 export const useEffect = React.useEffect
+export const useRef = React.useRef
 export const useState = React.useState
 export default React
 `,
@@ -388,6 +389,16 @@ const showTerminalStubUrl = `data:text/javascript;base64,${Buffer.from(
 export const ShowTerminal = React.createContext(null)
 `,
 ).toString('base64')}`
+// (The card's receipt and choice-text helpers, loaded from source: askText inlines its JSON the way test-ask-text.mjs does.)
+const receiptLogicUrl = toDataUrl(
+  readFileSync(fileURLToPath(new URL('../src/terminal/approvalReceiptLogic.ts', import.meta.url)), 'utf8').replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`),
+)
+const askTextDataJson = readFileSync(fileURLToPath(new URL('../src/terminal/askTextData.json', import.meta.url)), 'utf8')
+const askTextUrl = toDataUrl(
+  readFileSync(fileURLToPath(new URL('../src/terminal/askText.ts', import.meta.url)), 'utf8')
+    .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
+    .replace("import askTextData from './askTextData.json'", `const askTextData = ${askTextDataJson};`),
+)
 const codexCardRewritten =
   `import React from '${reactStubUrl}'\n` +
   cardSrc
@@ -398,6 +409,8 @@ const codexCardRewritten =
     .replace(/from '\.\/showTerminal'/g, `from '${showTerminalStubUrl}'`)
     .replace(/from '\.\/codexPermLogic'/g, `from '${codexLogicUrl}'`)
     .replace(/from '\.\/structuredPermLogic'/g, `from '${permLogicUrl}'`)
+    .replace(/from '\.\/approvalReceiptLogic'/g, `from '${receiptLogicUrl}'`)
+    .replace(/from '\.\/askText'/g, `from '${askTextUrl}'`)
 const { CodexPermissionCard } = await import(toDataUrl(codexCardRewritten, true))
 
 const omittedReqObj = {

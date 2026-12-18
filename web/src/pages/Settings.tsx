@@ -69,7 +69,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
-import { api, ApiError, authGen, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
+import { api, ApiError, authGen, beginActiveUpload, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
 import { registerDraftCheck, reloadPage } from '../leaveGuard'
@@ -4137,6 +4137,7 @@ function AvatarSetting({ preview }: { preview: boolean }) {
   const send = async (f: File | undefined) => {
     if (!f || busy) return
     setBusy(true)
+    const endUpload = beginActiveUpload()
     try {
       const gen = authGen()
       let pic: Blob
@@ -4154,6 +4155,7 @@ function AvatarSetting({ preview }: { preview: boolean }) {
     } catch (err) {
       toast(errorText(err), true)
     } finally {
+      endUpload()
       setBusy(false)
       if (input.current) input.current.value = ''
     }

@@ -8,6 +8,7 @@ import { useSession } from '../app'
 import { Dialog, Field, LoadError, copyText, isCoarse, useToast } from '../components/ui'
 import { saveFile } from '../saveFile'
 import { syncPrefsFromServer } from '../prefs'
+import { registerDraftCheck } from '../leaveGuard'
 import { AuthFrame } from './Auth'
 
 type Status = { on: boolean; recovery_left: number; required?: boolean }
@@ -403,6 +404,9 @@ export function RequireTwoStepPage() {
   const [codes, setCodes] = useState<string[] | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const hasUnsavedTwoStepRef = useRef(false)
+  hasUnsavedTwoStepRef.current = !!(password || code.trim() || setup || codes)
+  useEffect(() => registerDraftCheck(() => hasUnsavedTwoStepRef.current, { alwaysConfirm: true }), [])
 
   const run = async (f: () => Promise<void>) => {
     if (busyRef.current) return

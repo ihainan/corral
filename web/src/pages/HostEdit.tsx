@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { CheckCircle2, ChevronRight, FileKey, KeyRound, PlugZap, TriangleAlert, Upload } from 'lucide-react'
 import { api, ApiError, authGen, errorText, isActiveSessionState, onAuthChange, type Host, type HostCapabilities, type HostDiagnostics, type KeyCred, type SessionInfo } from '../api'
+import { registerDraftCheck } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { useSession } from '../app'
@@ -8,7 +9,7 @@ import { formatList, hasKey, relTime, t } from '../i18n'
 import { navigate, onNavigate } from '../router'
 import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast } from '../components/ui'
 import { AppLink } from '../components/AppLink'
-import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
+import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hasUnsavedHostFormChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
 import { hasDuplicateHostName, hostDisambiguationText, mergeHostKeys, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
 import { sessionAgents } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
@@ -37,7 +38,14 @@ export function HostEditPage({ id }: { id?: number }) {
   const [auth, setAuth] = useState<Auth>('key')
   const [password, setPassword] = useState('')
   const [hadPassword, setHadPassword] = useState(false)
-  const [credentialId, setCredentialId] = useState<number | null>(null)
+  const initialNewKeyParam = (): number | null => {
+    if (editing || typeof window === 'undefined') return null
+    const keyParam = new URLSearchParams(window.location.search).get('key')
+    const parsedKey = keyParam ? Number(keyParam) : NaN
+    return Number.isInteger(parsedKey) && parsedKey > 0 ? parsedKey : null
+  }
+  const [initialCredentialId, setInitialCredentialId] = useState<number | null>(initialNewKeyParam)
+  const [credentialId, setCredentialId] = useState<number | null>(initialNewKeyParam)
   const [keys, setKeys] = useState<KeyCred[]>([])
   const [keysFailed, setKeysFailed] = useState(false)
   const [jumpId, setJumpId] = useState<number | null>(null)
@@ -215,14 +223,17 @@ export function HostEditPage({ id }: { id?: number }) {
     hostsCtl.trigger()
 
     if (!editing) {
+      let initKey: number | null = null
       if (typeof window !== 'undefined') {
         const keyParam = new URLSearchParams(window.location.search).get('key')
         const parsedKey = keyParam ? Number(keyParam) : NaN
         if (Number.isInteger(parsedKey) && parsedKey > 0) {
+          initKey = parsedKey
           setAuth('key')
           setCredentialId(parsedKey)
         }
       }
+      setInitialCredentialId(initKey)
       return () => {
         for (const fn of cleanups) fn()
         if (keysCtlRef.current === keysCtl) keysCtlRef.current = null
@@ -599,6 +610,26 @@ export function HostEditPage({ id }: { id?: number }) {
       tmuxSocket,
       password,
     })
+  const hasUnsavedForm = hasUnsavedHostFormChanges({
+    editing,
+    loaded,
+    savedName: savedHost?.name,
+    savedConn: orig.current,
+    initialCredentialId,
+    name,
+    address,
+    port,
+    username,
+    auth,
+    credentialId,
+    jumpId,
+    tmuxSocket,
+    password,
+    generatedKeyIds,
+  })
+  const hasUnsavedFormRef = useRef(hasUnsavedForm)
+  hasUnsavedFormRef.current = hasUnsavedForm
+  useEffect(() => registerDraftCheck(() => hasUnsavedFormRef.current, { alwaysConfirm: true }), [])
   const savedTarget = savedHost
     ? `${savedHost.username}@${savedHost.address}${savedHost.port && savedHost.port !== 22 ? ':' + savedHost.port : ''}`
     : orig.current
@@ -1163,6 +1194,8 @@ export function HostEditPage({ id }: { id?: number }) {
             }
             setInstalledKeyTargets((prev) => ({ ...prev, [keyId]: `${username}@${address}` }))
             if (editing && r.switched && r.host) {
+              const boundId = r.host.credential_id
+              setGeneratedKeyIds((ids) => ids.filter((kid) => kid !== keyId && kid !== boundId))
               fill(r.host)
               hostCtlRef.current?.markLoaded()
               toast(t(r.installed === 'present' ? 'host.switchKey.donePresent' : 'host.switchKey.doneAdded'))
