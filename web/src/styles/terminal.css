@@ -7320,6 +7320,16 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
   font-weight: 500;
   overflow-wrap: anywhere;
 }
+.convo-ask-receipt.is-warn {
+  border-color: color-mix(in srgb, var(--term-warn-text) 32%, var(--term-line));
+  background: color-mix(in srgb, var(--term-warn-text) 10%, var(--term-chrome));
+  color: var(--term-warn-text);
+}
+.convo-ask-receipt-ic {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
 
 /* Alma batch 2: turn-end summary badges, inline diff, duration divider, rejected/ok tool markers */
 .convo-rejected {

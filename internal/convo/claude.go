@@ -2776,8 +2776,8 @@ func (c *Claude) result(b claudeBlock, account json.RawMessage) {
 	delete(c.tools, b.ToolUseID)
 }
 
-// isClaudeRejectedResult reports whether a Claude Code error tool_result came
-// from the user declining/rejecting tool execution rather than a runtime error.
+// isClaudeRejectedResult preserves the baseline (b2267e81) conversation
+// parser rejection heuristic for Tool.Rejected display in normal chats.
 func isClaudeRejectedResult(text string) bool {
 	low := strings.ToLower(strings.TrimSpace(text))
 	if low == "" {
@@ -2792,6 +2792,37 @@ func isClaudeRejectedResult(text string) bool {
 		strings.Contains(low, "denied by the user") ||
 		(strings.Contains(low, "permission to use ") && strings.Contains(low, "has been denied"))
 }
+
+// isClaudeReceiptRejectedResult is the strict rejection predicate used ONLY by
+// v2 approval receipt classification: output starting with "Exit code N" proves
+// the command ran (never denied), and rejection text must match a fixed Claude
+// rejection prefix rather than an arbitrary substring inside command stdout.
+func isClaudeReceiptRejectedResult(text string) bool {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "<tool_use_error>") && strings.HasSuffix(s, "</tool_use_error>") {
+		s = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(s, "<tool_use_error>"), "</tool_use_error>"))
+	}
+	low := strings.ToLower(s)
+	if low == "" {
+		return false
+	}
+	if claudeExitCodeLineRe.MatchString(low) {
+		return false
+	}
+	return strings.HasPrefix(low, "the user doesn't want to proceed with this tool use") ||
+		strings.HasPrefix(low, "user rejected tool use") ||
+		strings.HasPrefix(low, "user declined") ||
+		strings.HasPrefix(low, "rejected by user") ||
+		strings.HasPrefix(low, "rejected by the user") ||
+		strings.HasPrefix(low, "denied by user") ||
+		strings.HasPrefix(low, "denied by the user") ||
+		(strings.HasPrefix(low, "permission to use ") && strings.Contains(low, "has been denied"))
+}
+
+var claudeExitCodeLineRe = regexp.MustCompile(`^exit code \d+\b`)
 
 // lineCount is how many lines s has ("" none; a last newline ends a line).
 func lineCount(s string) int {

@@ -526,7 +526,7 @@ func TestPaneReplyRepeatsOnlySameInstanceAndState(t *testing.T) {
 		{"another prompt with a byte-identical screen", "d1", "toolu_2", "s-cursor-on-2", false},
 	}
 	for _, c := range cases {
-		if got := last.repeats(c.digest, c.inst, c.state); got != c.want {
+		if got := last.repeats(c.digest, "", c.inst, c.state); got != c.want {
 			t.Errorf("%s: repeats=%v, want %v", c.name, got, c.want)
 		}
 	}
