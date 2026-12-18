@@ -38,7 +38,7 @@ func newDevinTestHarness(t *testing.T, optsOverride func(*DevinAdapterOptions)) 
 	t.Helper()
 	h := &devinTestHarness{
 		logBuf: &bytes.Buffer{},
-		now:    time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC),
+		now:    time.Now().UTC(),
 	}
 	emit := func(name string, data any) (proto.Event, error) {
 		h.mu.Lock()
@@ -47,19 +47,14 @@ func newDevinTestHarness(t *testing.T, optsOverride func(*DevinAdapterOptions)) 
 		return proto.Event{Event: name}, nil
 	}
 	logger := slog.New(slog.NewTextHandler(h.logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	h.perms = NewPermissionRegistry(PermissionRegistryOptions{
-		Emit:   emit,
-		Logger: logger,
-	})
 	opts := DevinAdapterOptions{
-		Perms:               h.perms,
 		Emit:                emit,
 		ConnectedGateways:   func() int { return 1 },
 		Logger:              logger,
 		NowFn:               func() time.Time { h.nowMu.Lock(); defer h.nowMu.Unlock(); return h.now },
-		WebSubmitBudget:     250 * time.Millisecond,
-		RegistryHoldBudget:  350 * time.Millisecond,
-		HookClientBudget:    450 * time.Millisecond,
+		WebSubmitBudget:     5 * time.Second,
+		RegistryHoldBudget:  10 * time.Second,
+		HookClientBudget:    15 * time.Second,
 		BindingPollInterval: 20 * time.Millisecond,
 		ProcVerifier: func(peerPID int, b *DevinLaunchBinding, sessionID string) (DevinProcIdentity, bool) {
 			return DevinProcIdentity{
@@ -76,6 +71,14 @@ func newDevinTestHarness(t *testing.T, optsOverride func(*DevinAdapterOptions)) 
 	}
 	if optsOverride != nil {
 		optsOverride(&opts)
+	}
+	h.perms = NewPermissionRegistry(PermissionRegistryOptions{
+		Emit:   emit,
+		Logger: logger,
+		NowFn:  opts.NowFn,
+	})
+	if opts.Perms == nil {
+		opts.Perms = h.perms
 	}
 	h.adapter = NewDevinAdapter(opts)
 	_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{

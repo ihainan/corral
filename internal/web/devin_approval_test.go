@@ -313,6 +313,7 @@ con.close()
 	// 1) Submission recorded (RPC ok) WITHOUT delivery ack -> delivery is NOT confirmed yet!
 	hostID := int64(42)
 	ownerID := int64(1)
+	baseMs := time.Now().UnixMilli()
 	if _, _, err := s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
 		SessionID:     "web-sess-1",
 		OwnerID:       ownerID,
@@ -326,7 +327,7 @@ con.close()
 		Behavior:      "allow",
 		UserID:        ownerID,
 		Username:      "alice",
-		SubmittedAt:   1000,
+		SubmittedAt:   baseMs,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +361,7 @@ con.close()
 		SessionID:   "dv-1",
 		ToolUseID:   "call-allow-ok",
 		Delivered:   true,
-		AtMs:        1005,
+		AtMs:        baseMs + 5,
 	})
 	if recSpoof, _ := s.store.GetDevinApprovalRecord(ctx, hostID, "req-1", "dv-1", "call-allow-ok"); recSpoof.Delivery != nil {
 		t.Fatalf("spoofed launch token must NOT record delivery!")
@@ -373,7 +374,7 @@ con.close()
 		SessionID:   "dv-1",
 		ToolUseID:   "call-allow-ok",
 		Delivered:   true,
-		AtMs:        1010,
+		AtMs:        baseMs + 10,
 	})
 	// 3) PostToolUse arrives with exit code 0 -> allow receipt with execution result, NEVER attributed to web operator!
 	zero := 0
@@ -388,7 +389,7 @@ con.close()
 		ToolInputSHA: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"echo ok"}`)),
 		OutcomeKind:  store.DevinOutcomeCompleted,
 		ExitCode:     &zero,
-		AtMs:         1020,
+		AtMs:         baseMs + 20,
 	})
 	rec, _ = s.store.GetDevinApprovalRecord(ctx, hostID, "req-1", "dv-1", "call-allow-ok")
 	r1 := rec.ToApprovalReceipt()
@@ -402,7 +403,7 @@ con.close()
 		SessionID:   "dv-1",
 		ToolUseID:   "call-mismatch",
 		Reason:      "post_tool_use_input_mismatch",
-		AtMs:        1050,
+		AtMs:        baseMs + 50,
 	})
 	hst, found, err := s.store.GetHostDevinApprovalState(ctx, ownerID, hostID)
 	if err != nil || !found || !hst.CircuitBroken {
@@ -513,7 +514,7 @@ func TestDevinApprovalRound2_TimeoutClockSkewMarkerCoordinatorAndSessionsDB(t *t
 		}
 		t.Cleanup(func() { _ = st.Close() })
 
-		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		now := time.Now().UTC().Truncate(time.Second)
 		s := &Server{store: st}
 		s.permHooks.nowFn = func() time.Time { return now }
 
@@ -865,6 +866,7 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 		s := h.srv
 		ctx := context.Background()
 		const ownerID, hostID int64 = 1, 88
+		baseMs := time.Now().UnixMilli()
 
 		var winners atomic.Int32
 		var wg sync.WaitGroup
@@ -876,7 +878,7 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 					SessionID: "ws-r3-8", OwnerID: ownerID, HostID: hostID, Pane: "p1",
 					AgentSession: "dv-r3-8", RequestID: "req-race-8", ToolUseID: "call-race-8",
 					Behavior: "allow", UserID: int64(idx + 1), Username: fmt.Sprintf("u%d", idx+1),
-					SubmitState: store.DevinSubmitPending, SubmittedAt: 1000,
+					SubmitState: store.DevinSubmitPending, SubmittedAt: baseMs,
 				})
 				if err == nil && inserted {
 					winners.Add(1)
@@ -892,7 +894,7 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
-			HostID: hostID, RequestID: "req-race-8", Status: store.DevinDeliveryDelivered, DeliveredAt: 1010,
+			HostID: hostID, RequestID: "req-race-8", Status: store.DevinDeliveryDelivered, DeliveredAt: baseMs + 10,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -918,15 +920,16 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 			t.Fatal(err)
 		}
 		refs := []gw.HostUserRef{{UserID: ownerID, HostID: hostID}}
+		baseMs := time.Now().UnixMilli()
 
 		_, _, _ = s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
 			SessionID: "ws-12", OwnerID: ownerID, HostID: hostID, Pane: "p1",
 			AgentSession: "dv-12", RequestID: "req-wl-allow", ToolUseID: "call-wl-allow",
 			Behavior: "allow", ToolInputHash: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"ls"}`)),
-			SubmittedAt: 1000,
+			SubmittedAt: baseMs,
 		})
 		_ = s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
-			HostID: hostID, RequestID: "req-wl-allow", Status: store.DevinDeliveryDelivered, DeliveredAt: 1005,
+			HostID: hostID, RequestID: "req-wl-allow", Status: store.DevinDeliveryDelivered, DeliveredAt: baseMs + 5,
 		})
 		zero := 0
 		s.onCorraldPermissionPostToolUse(refs, proto.PermissionPostToolUseEventData{
@@ -934,18 +937,18 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 			SessionID: "dv-12", ToolUseID: "call-wl-allow", ToolName: "exec",
 			ToolInput:    json.RawMessage(`{"command":"ls"}`),
 			ToolInputSHA: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"ls"}`)),
-			OutcomeKind:  store.DevinOutcomeCompleted, ExitCode: &zero, AtMs: 1010,
+			OutcomeKind:  store.DevinOutcomeCompleted, ExitCode: &zero, AtMs: baseMs + 10,
 		})
 		recAllow, _ := s.store.GetDevinApprovalRecord(ctx, hostID, "req-wl-allow", "", "")
-		if recAllow.Execution == nil || recAllow.Execution.Outcome != store.DevinOutcomeUnknown {
-			t.Fatalf("unwhitelisted host must NOT adopt completed outcome (fail-closed -> unknown): %+v", recAllow.Execution)
+		if recAllow == nil || recAllow.Execution == nil || recAllow.Execution.Outcome != store.DevinOutcomeUnknown {
+			t.Fatalf("unwhitelisted host must NOT adopt completed outcome (fail-closed -> unknown): %+v", recAllow)
 		}
 
 		// Rejection adoption must also NOT trigger when wl=false!
 		_, _, _ = s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
 			SessionID: "ws-12", OwnerID: ownerID, HostID: hostID, Pane: "p1",
 			AgentSession: "dv-12", RequestID: "req-wl-deny", ToolUseID: "call-wl-deny",
-			Behavior: "deny", UserID: 1, Username: "alice", SubmittedAt: 1020,
+			Behavior: "deny", UserID: 1, Username: "alice", SubmittedAt: baseMs + 20,
 		})
 		var verifyCalls atomic.Int32
 		devinVerifyMu.Lock()
@@ -976,14 +979,15 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 		s := h.srv
 		ctx := context.Background()
 		const ownerID, hostID int64 = 1, 92
+		baseMs := time.Now().UnixMilli()
 		_ = s.store.SetHostDevinEnabled(ctx, ownerID, hostID, true, true, false, devinhook.BaselineWhitelistedVersion)
 		_, _, _ = s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
 			SessionID: "ws-14", OwnerID: ownerID, HostID: hostID, Pane: "p1",
 			AgentSession: "dv-14", RequestID: "req-retry-14", ToolUseID: "call-retry-14",
-			Behavior: "deny", UserID: 1, Username: "alice", SubmittedAt: 1000,
+			Behavior: "deny", UserID: 1, Username: "alice", SubmittedAt: baseMs,
 		})
 		_ = s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
-			HostID: hostID, RequestID: "req-retry-14", Status: store.DevinDeliveryDelivered, DeliveredAt: 1005,
+			HostID: hostID, RequestID: "req-retry-14", Status: store.DevinDeliveryDelivered, DeliveredAt: baseMs + 5,
 		})
 
 		var attempts atomic.Int32
@@ -1021,24 +1025,25 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 		s := h.srv
 		ctx := context.Background()
 		const ownerID, hostID int64 = 1, 93
+		baseMs := time.Now().UnixMilli()
 		_ = s.store.SetHostDevinEnabled(ctx, ownerID, hostID, true, true, false, devinhook.BaselineWhitelistedVersion)
 		if _, _, err := s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
 			SessionID: "ws-15", OwnerID: ownerID, HostID: hostID, Pane: "p1",
 			DBPath:       "/home/dev/.local/share/devin/cli/sessions/sessions.db",
 			AgentSession: "dv-15", RequestID: "req-pool-15", ToolUseID: "call-pool-15",
-			Behavior: "allow", SubmittedAt: 1000,
+			Behavior: "allow", SubmittedAt: baseMs,
 		}); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
-			HostID: hostID, RequestID: "req-pool-15", Status: store.DevinDeliveryDelivered, DeliveredAt: 1005,
+			HostID: hostID, RequestID: "req-pool-15", Status: store.DevinDeliveryDelivered, DeliveredAt: baseMs + 5,
 		}); err != nil {
 			t.Fatal(err)
 		}
 		exit0 := 0
 		if err := s.store.UpsertDevinExecution(ctx, store.DevinApprovalExecution{
 			HostID: hostID, RequestID: "req-pool-15", AgentSession: "dv-15", ToolUseID: "call-pool-15",
-			Outcome: store.DevinOutcomeCompleted, ExitCode: &exit0, UpdatedAt: 1010,
+			Outcome: store.DevinOutcomeCompleted, ExitCode: &exit0, UpdatedAt: baseMs + 10,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1065,7 +1070,7 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 			dbPath:    "/home/dev/.local/share/devin/cli/sessions/sessions.db",
 			requestID: "req-pool-15", agentSession: "dv-15", toolUseID: "call-pool-15",
 			parsed: devinhook.PostToolUseOutcome{Kind: store.DevinOutcomeCompleted, ExitCode: &exit0},
-			atMs:   1010,
+			atMs:   baseMs + 10,
 		})
 		select {
 		case <-doneCh:
@@ -1087,7 +1092,7 @@ func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
 	// 8. Round 3 §16: Reconnect sync does NOT double-subtract elapsed time from RemainingSubmitMs,
 	// and explicit HasSubmitDeadline=true with RemainingSubmitMs=0 stays expired (never resets to 600s).
 	t.Run("r3_16_reconnect_remaining_ms_no_double_subtract_and_zero_expired", func(t *testing.T) {
-		curNow := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+		curNow := time.Now().UTC().Truncate(time.Second)
 		ps := &permHookStore{nowFn: func() time.Time { return curNow }}
 
 		herdrSock := "/home/dev/.local/state/herdr/default.sock"
