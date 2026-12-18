@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, errorText, type Me } from '../api'
 import { hasKey, t } from '../i18n'
 import { allowLeave, registerDraftCheck } from '../leaveGuard'
+import { isPlainPrimaryClick } from '../linkPolicy'
 import { isServerRoute, navigate, safeNextPath } from '../router'
 import { syncPrefsFromServer } from '../prefs'
 import { useSession } from '../app'
@@ -127,7 +128,9 @@ export function LoginPage() {
     <a
       className={'btn btn-block auth-sso' + (localOff ? ' btn-primary' : '')}
       href={'/api/auth/oidc/start?next=' + encodeURIComponent(nextPath())}
-      onClick={() => allowLeave()}
+      onClick={(e) => {
+        if (isPlainPrimaryClick(e)) allowLeave()
+      }}
     >
       <KeyRound size={16} aria-hidden="true" />
       {sso.button || t('sso.button')}

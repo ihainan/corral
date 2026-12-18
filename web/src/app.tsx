@@ -8,7 +8,7 @@ import { forgetColours } from './terminal/Code'
 import { forgetCorraldCache } from './corraldApi'
 import { corralChangelogUrl } from './lib/docLinks'
 import { Bot, Film, KeyRound, LogOut, Server, Settings, SquareTerminal } from 'lucide-react'
-import { api, ApiError, authGen, bumpAuthGen, clearEarly, errorText, hasActiveUploads, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, VERSION_EVENT, type Bootstrap, type Me } from './api'
+import { api, ApiError, authGen, bumpAuthGen, clearEarly, errorText, hasActiveUploads, onAuthChange, setMFARequiredHandler, setUnauthorizedHandler, syncGatewayVersion, VERSION_EVENT, type Bootstrap, type Me } from './api'
 import { BOOT_TIMEOUT_MS, createBootRetryRunner, type BootErrorState } from './bootRetry'
 import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i18n'
 import { activeReloadBlocker, allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
@@ -945,7 +945,10 @@ function UpdateNotice({ loaded }: { loaded: string }) {
           timeoutMs: returnWindowMs,
           signal,
           noEarlyRetry: true,
-        }).then((b) => b?.version),
+        }).then((b) => {
+          if (b?.version) syncGatewayVersion(b.version)
+          return b?.version
+        }),
       showToast: showUpdateToast,
       hideToast: hideUpdateToast,
       reload: () => reloadPage(),
@@ -964,6 +967,7 @@ function UpdateNotice({ loaded }: { loaded: string }) {
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('pointerdown', onInteract, { capture: true, passive: true })
     window.addEventListener('keydown', onInteract, { capture: true, passive: true })
+    window.addEventListener('wheel', onInteract, { capture: true, passive: true })
     return () => {
       ctl.dispose()
       ctlRef.current = null
@@ -973,6 +977,7 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('pointerdown', onInteract, true)
       window.removeEventListener('keydown', onInteract, true)
+      window.removeEventListener('wheel', onInteract, true)
     }
   }, [loaded, toast])
   if (!reloadAsk) return null

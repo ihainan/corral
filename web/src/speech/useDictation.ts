@@ -120,25 +120,32 @@ export function useDictation(opts: UseDictationOptions): DictationController {
     setConfirmDiscard(false)
   }, [state.phase, state.phase === 'pending' ? state.text : ''])
 
-  // Register unsaved dictation (recording/transcribing/interrupted/pending/retryable error)
-  // with the app's leave guard so leaving or closing the page warns before dropping audio,
-  // and block automatic stale-page reload across all active dictation/recording phases.
-  // Tied to useWhenGone() so hiding an agent tab under React <Activity mode="hidden">
-  // does not drop protection while interrupted/pending dictation state is still held.
+  // Track unsaved dictation in the currently visible composer for single-tab
+  // close confirmation. Cleared on React <Activity mode="hidden"> cleanup so a
+  // hidden tab's dictation never blocks closing an unrelated visible tab.
+  useEffect(() => {
+    const check = () => hasUnsavedDictation(stateRef.current)
+    unsavedDictationChecks.add(check)
+    return () => {
+      unsavedDictationChecks.delete(check)
+    }
+  }, [])
+
+  // Register page-level unsaved dictation guard (beforeunload) and automatic
+  // stale-page reload blocker with useWhenGone() so hiding an agent tab under
+  // React <Activity mode="hidden"> keeps page-wide protection active until the
+  // tab is truly disposed.
   const kept = useWhenGone()
   const offGuardRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     kept.back()
     if (!offGuardRef.current) {
-      const check = () => hasUnsavedDictation(stateRef.current)
-      unsavedDictationChecks.add(check)
-      const offDraft = registerDraftCheck(check)
+      const offDraft = registerDraftCheck(() => hasUnsavedDictation(stateRef.current))
       const offReload = registerReloadBlocker(
         'dictation',
         () => isDictationActive(stateRef.current) || hasUnsavedDictation(stateRef.current),
       )
       offGuardRef.current = () => {
-        unsavedDictationChecks.delete(check)
         offDraft()
         offReload()
       }

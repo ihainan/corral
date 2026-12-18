@@ -774,28 +774,38 @@ function makeHarness(overrides = {}) {
   const hooksModSrc = `
     let hookSlots = []
     let hookIdx = 0
-    let pendingEffects = []
+    let effectSlots = []
     let currentContextValues = new Map()
     export function __resetHooks() {
       hookSlots = []
       hookIdx = 0
-      pendingEffects = []
+      effectSlots = []
     }
     export function __beginRender() {
       hookIdx = 0
-      pendingEffects = []
     }
     export function __setContext(ctx, val) {
       currentContextValues.set(ctx, val)
     }
     export function __flushEffects() {
-      const cleanups = []
-      for (const eff of pendingEffects) {
-        const c = eff()
-        if (typeof c === 'function') cleanups.push(c)
+      for (const slot of effectSlots) {
+        if (!slot.shouldRun) continue
+        slot.shouldRun = false
+        if (typeof slot.cleanup === 'function') {
+          slot.cleanup()
+          slot.cleanup = undefined
+        }
+        slot.cleanup = slot.fn()
       }
-      pendingEffects = []
-      return cleanups
+    }
+    export function __cleanupEffects() {
+      for (const slot of effectSlots) {
+        if (typeof slot.cleanup === 'function') {
+          slot.cleanup()
+          slot.cleanup = undefined
+        }
+        slot.mounted = false
+      }
     }
     export function createContext(defaultValue) {
       return { defaultValue }
@@ -828,11 +838,33 @@ function makeHarness(overrides = {}) {
       hookSlots[i] = fn
       return fn
     }
-    export function useEffect(fn) {
-      pendingEffects.push(fn)
+    function scheduleEffect(fn, deps) {
+      const i = hookIdx++
+      const prev = hookSlots[i]
+      const changed =
+        !prev ||
+        !prev.mounted ||
+        deps === undefined ||
+        prev.deps === undefined ||
+        deps.length !== prev.deps.length ||
+        deps.some((d, k) => !Object.is(d, prev.deps[k]))
+      const slot = prev ?? { fn, deps, cleanup: undefined, mounted: false, shouldRun: false }
+      slot.fn = fn
+      slot.deps = deps
+      if (changed) {
+        slot.mounted = true
+        slot.shouldRun = true
+      }
+      if (!prev) {
+        hookSlots[i] = slot
+        effectSlots.push(slot)
+      }
     }
-    export function useLayoutEffect(fn) {
-      pendingEffects.push(fn)
+    export function useEffect(fn, deps) {
+      scheduleEffect(fn, deps)
+    }
+    export function useLayoutEffect(fn, deps) {
+      scheduleEffect(fn, deps)
     }
   `
   const reactStubUrl = `data:text/javascript;base64,${Buffer.from(hooksModSrc).toString('base64')}`
@@ -877,15 +909,15 @@ function makeHarness(overrides = {}) {
         setDraft: () => {},
         fieldRef: { current: null },
       })
-      const cleanups = reactMod.__flushEffects()
-      return { ctl, cleanups }
+      reactMod.__flushEffects()
+      return ctl
     }
-    let { ctl, cleanups } = renderDict()
+    let ctl = renderDict()
     // Start recording and freeze it into 'interrupted' state (unsaved audio in memory).
     ctl.toggle()
     await flush()
     captureMod.__triggerInterrupt({ blob: new Blob(['wav']), durationMs: 2500 })
-    ;({ ctl, cleanups } = renderDict())
+    ctl = renderDict()
     assert.equal(ctl.state.phase, 'interrupted')
     assert.equal(dictMod.hasActiveUnsavedDictation(), true)
     assert.equal(leaveGuard.hasTrackedDrafts(), true)
@@ -893,11 +925,11 @@ function makeHarness(overrides = {}) {
 
     // Hide the agent tab under <Activity mode="hidden">: hideBox(box, true) then run effect cleanups.
     shownMod.hideBox(box, true)
-    for (const c of cleanups) c()
+    reactMod.__cleanupEffects()
     await flush()
 
-    assert.equal(dictMod.hasActiveUnsavedDictation(), true, 'hidden Activity tab must keep unsaved dictation check')
-    assert.equal(leaveGuard.hasTrackedDrafts(), true, 'hidden Activity tab must keep draft guard')
+    assert.equal(dictMod.hasActiveUnsavedDictation(), false, 'hidden Activity tab must NOT block closing an unrelated visible tab')
+    assert.equal(leaveGuard.hasTrackedDrafts(), true, 'hidden Activity tab must keep page-level draft guard')
     assert.equal(leaveGuard.activeReloadBlocker(), 'dictation', 'hidden Activity tab must keep dictation reload blocker')
 
     // Returning after >= 30 min while tab is hidden MUST NOT auto-reload (prompt only).
@@ -916,11 +948,13 @@ function makeHarness(overrides = {}) {
     assert.equal(h.toastCount, 1, 'hidden tab with interrupted dictation must prompt instead')
     assert.equal(h.logs.at(-1)?.action, 'defer-dictation')
 
-    // Re-show tab, then hide again, then actually close tab via letGoBox(box) -> zero leaked guards.
+    // Re-show tab -> active-tab unsaved dictation check resumes; then hide again and close via letGoBox(box) -> zero leaked guards.
     shownMod.hideBox(box, false)
-    ;({ cleanups } = renderDict())
+    renderDict()
+    assert.equal(dictMod.hasActiveUnsavedDictation(), true, 're-shown Activity tab must re-register active unsaved dictation check')
     shownMod.hideBox(box, true)
-    for (const c of cleanups) c()
+    reactMod.__cleanupEffects()
+    assert.equal(dictMod.hasActiveUnsavedDictation(), false, 're-hidden Activity tab clears active unsaved dictation check again')
     assert.equal(leaveGuard.activeReloadBlocker(), 'dictation', 'still protected while hidden after re-hide')
     shownMod.letGoBox(box)
     assert.equal(dictMod.hasActiveUnsavedDictation(), false, 'letGoBox must release unsavedDictationChecks')
@@ -930,13 +964,13 @@ function makeHarness(overrides = {}) {
     // 18b. Normal unmount outside KeptView (box = null) -> releases cleanly via microtask.
     reactMod.__resetHooks()
     reactMod.__setContext(shownMod.KeptView, null)
-    ;({ ctl, cleanups } = renderDict())
+    ctl = renderDict()
     ctl.toggle()
     await flush()
     captureMod.__triggerInterrupt({ blob: new Blob(['wav']), durationMs: 2500 })
-    ;({ cleanups } = renderDict())
+    renderDict()
     assert.equal(leaveGuard.activeReloadBlocker(), 'dictation')
-    for (const c of cleanups) c()
+    reactMod.__cleanupEffects()
     await flush()
     assert.equal(dictMod.hasActiveUnsavedDictation(), false, 'normal unmount must release unsavedDictationChecks')
     assert.equal(leaveGuard.hasTrackedDrafts(), false, 'normal unmount must release draft check')
@@ -1234,12 +1268,150 @@ function makeHarness(overrides = {}) {
   const uiSrc = readSrc('../src/components/ui.tsx')
   assert.match(uiSrc, /aria-label=\{item\.ariaLabel\}/, 'MenuEntry must pass ariaLabel to button/link')
   const authSrc = readSrc('../src/pages/Auth.tsx')
-  assert.match(authSrc, /href=\{'\/api\/auth\/oidc\/start\?next='[\s\S]*?onClick=\{\(\) => allowLeave\(\)\}/, 'LoginPage SSO link must call allowLeave()')
+  assert.match(authSrc, /href=\{'\/api\/auth\/oidc\/start\?next='[\s\S]*?isPlainPrimaryClick\(e\)\)\s*allowLeave\(\)/, 'LoginPage SSO link must only call allowLeave() on plain primary click')
   const appSrc = readSrc('../src/app.tsx')
   assert.match(appSrc, /addEventListener\('pointerdown',\s*onInteract/, 'app.tsx listens for pointerdown interaction')
   assert.match(appSrc, /addEventListener\('keydown',\s*onInteract/, 'app.tsx listens for keydown interaction')
+  assert.match(appSrc, /addEventListener\('wheel',\s*onInteract/, 'app.tsx listens for wheel interaction')
+  assert.match(appSrc, /removeEventListener\('wheel',\s*onInteract/, 'app.tsx removes wheel listener on cleanup')
+  assert.match(appSrc, /syncGatewayVersion/, 'app.tsx syncs gateway version after /api/bootstrap check')
   assert.match(appSrc, /hideToast:\s*hideUpdateToast/, 'app.tsx wires hideToast for version rollback')
   assert.match(appSrc, /confirmedReloadRef/, 'app.tsx avoids re-popping toast after Confirm reload')
+}
+
+// --- Round 4 final polish regression tests ---
+
+// 24. Round 4 #1: wheel interaction during >= 30m return check revokes auto-reload (prompt only).
+{
+  let resolveWheelCheck
+  const h = makeHarness({
+    onFetch: () => new Promise((resolve) => { resolveWheelCheck = resolve }),
+  })
+  const onWheel = () => h.ctl.onUserInteraction()
+  globalThis.window.addEventListener('wheel', onWheel, { capture: true, passive: true })
+  try {
+    h.setHidden(true)
+    h.ctl.onVisibilityChange()
+    h.advance(35 * 60 * 1000)
+    h.setHidden(false)
+    h.ctl.onVisibilityChange()
+    h.advance(1500)
+    globalThis.window.dispatchEvent(new Event('wheel'))
+    resolveWheelCheck('0.5.0')
+    await flush()
+    assert.equal(h.reloadCount, 0, 'wheel interaction during return check must revoke auto-reload')
+    assert.equal(h.toastCount, 1, 'wheel interaction during return check falls back to prompt')
+  } finally {
+    globalThis.window.removeEventListener('wheel', onWheel, true)
+  }
+}
+
+// 25. Round 4 #2: A -> B -> A (via /api/bootstrap syncGatewayVersion) -> B re-deploy prompts again;
+//     passive A rollback during in-flight check clears stale state and prevents late B from auto-reloading.
+{
+  // 25a. API dedup reset via syncGatewayVersion on A -> B -> A -> B.
+  assert.equal(typeof apiMod.syncGatewayVersion, 'function', 'api.ts must export syncGatewayVersion')
+  const origFetch = globalThis.fetch
+  const h = makeHarness({ loaded: '0.5.0' })
+  const onVer = (e) => h.ctl.onVersion(e.detail)
+  globalThis.window.addEventListener(apiMod.VERSION_EVENT, onVer)
+  try {
+    // Deploy B (0.5.1): normal API response header triggers VERSION_EVENT -> prompt #1.
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'X-Corral-Version': '0.5.1' } })
+    await apiMod.api('GET', '/api/sessions')
+    assert.equal(h.toastCount, 1, 'first deploy B must prompt')
+
+    // Rollback to A (0.5.0): /api/bootstrap JSON confirms 0.5.0 (even without X-Corral-Version header) -> syncGatewayVersion('0.5.0').
+    h.setHidden(true)
+    h.ctl.onVisibilityChange()
+    h.advance(35 * 60 * 1000)
+    h.setNextFetched('0.5.0')
+    h.setHidden(false)
+    h.ctl.onVisibilityChange()
+    await flush()
+    apiMod.syncGatewayVersion('0.5.0')
+    assert.equal(h.reloadCount, 0, 'rollback to A must not reload')
+    assert.equal(h.hideToastCount, 1, 'rollback to A must hide stale toast')
+
+    // Re-deploy B (0.5.1): normal API response header must NOT be swallowed by API dedup -> prompt #2!
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'X-Corral-Version': '0.5.1' } })
+    await apiMod.api('GET', '/api/sessions')
+    assert.equal(h.toastCount, 2, 're-deploying B after A->B->A rollback must prompt again')
+  } finally {
+    globalThis.window.removeEventListener(apiMod.VERSION_EVENT, onVer)
+    globalThis.fetch = origFetch
+  }
+
+  // 25b. Passive rollback event (v === loaded) arriving while foreground check is in flight.
+  let resolveStaleCheck
+  const h2 = makeHarness({
+    loaded: '0.5.0',
+    onFetch: () => new Promise((resolve) => { resolveStaleCheck = resolve }),
+  })
+  h2.ctl.onVersion('0.5.1')
+  assert.equal(h2.toastCount, 1)
+  h2.setHidden(true)
+  h2.ctl.onVisibilityChange()
+  h2.advance(35 * 60 * 1000)
+  h2.setHidden(false)
+  h2.ctl.onVisibilityChange()
+  // Server rolls back to 0.5.0 and another API response delivers passive VERSION_EVENT('0.5.0') mid-check.
+  h2.ctl.onVersion('0.5.0')
+  assert.equal(h2.hideToastCount, 1, 'passive rollback during in-flight check must immediately hide stale toast')
+  // Late /api/bootstrap response from before rollback arrives with '0.5.1' -> must NOT reload or re-prompt!
+  resolveStaleCheck('0.5.1')
+  await flush()
+  assert.equal(h2.reloadCount, 0, 'late check returning B after passive A rollback must NOT auto-reload')
+  assert.equal(h2.toastCount, 1, 'late check returning B after passive A rollback must NOT re-prompt')
+}
+
+// 26. Round 4 #3: Dismissing visible B toast while a foreground return check is in flight does not immediately re-pop B.
+{
+  let resolveCheck
+  const h = makeHarness({
+    loaded: '0.6.0',
+    onFetch: () => new Promise((resolve) => { resolveCheck = resolve }),
+  })
+  h.ctl.onVersion('0.6.1')
+  assert.equal(h.toastCount, 1)
+
+  h.setHidden(true)
+  h.ctl.onVisibilityChange()
+  h.advance(5 * 60 * 1000)
+  h.setHidden(false)
+  h.ctl.onVisibilityChange()
+  // User manually dismisses the visible toast while the return check is still in flight.
+  h.ctl.onToastDismiss()
+  // Same check resolves with '0.6.1' -> must respect dismissal and NOT immediately re-pop!
+  resolveCheck('0.6.1')
+  await flush()
+  assert.equal(h.toastCount, 1, 'dismissing toast during in-flight check must not immediately re-pop for same version')
+  assert.equal(h.reloadCount, 0)
+
+  // Next hide + return foreground check DOES re-prompt as expected.
+  h.setHidden(true)
+  h.ctl.onVisibilityChange()
+  h.advance(5 * 60 * 1000)
+  h.setHidden(false)
+  h.ctl.onVisibilityChange()
+  resolveCheck('0.6.1')
+  await flush()
+  assert.equal(h.toastCount, 2, 'subsequent return to foreground re-prompts after earlier dismissal')
+}
+
+// 27. Round 4 #5: LoginPage SSO link calls allowLeave() only on plain primary click (not Ctrl/Cmd+click).
+{
+  const linkPolicyMod = await loadTs('../src/linkPolicy.ts')
+  let bypassCount = 0
+  const handleSsoClick = (e) => {
+    if (linkPolicyMod.isPlainPrimaryClick(e)) bypassCount++
+  }
+  handleSsoClick({ button: 0, ctrlKey: true, metaKey: false, shiftKey: false, altKey: false })
+  handleSsoClick({ button: 0, ctrlKey: false, metaKey: true, shiftKey: false, altKey: false })
+  handleSsoClick({ button: 1, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false })
+  assert.equal(bypassCount, 0, 'Ctrl/Cmd/middle click on SSO link must NOT bypass leave guard')
+  handleSsoClick({ button: 0, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false })
+  assert.equal(bypassCount, 1, 'plain primary click on SSO link must bypass leave guard')
 }
 
 console.log('update-notice: all tests passed')

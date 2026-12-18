@@ -145,6 +145,9 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
     expiresAt: number
     autoReloadEligible: boolean
     fallbackVersion: string
+    rolledBackDuringCheck: boolean
+    dismissedDuringCheck: boolean
+    dismissedVersion: string
   } | null = null
   let activeAbort: AbortController | null = null
   let checkSeq = 0
@@ -225,6 +228,11 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
       clearStaleVersion()
       return
     }
+    if (pending?.rolledBackDuringCheck) return
+    if (pending?.dismissedDuringCheck && (!pending.dismissedVersion || pending.dismissedVersion === v)) {
+      latestVersion = v
+      return
+    }
     latestVersion = v
     const allowAutoReload = canAutoReloadFor(pending)
     tryHandleUpdate('return', pending?.hiddenMs ?? 0, allowAutoReload)
@@ -234,21 +242,26 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
     if (disposed || !loaded) return
     const v = (raw ?? '').trim()
     if (!v) return
+    if (v === loaded) {
+      if (pendingReturnCheck) {
+        pendingReturnCheck.autoReloadEligible = false
+        pendingReturnCheck.rolledBackDuringCheck = true
+        pendingReturnCheck.fallbackVersion = ''
+      }
+      clearStaleVersion()
+      return
+    }
     if (pendingReturnCheck) {
       if (now() <= pendingReturnCheck.expiresAt) {
         // A fresh foreground check is still within its short return window:
         // never let a passive API version event trigger auto-reload or flash a
         // toast before the fresh check confirms the live gateway version.
-        if (v !== loaded) pendingReturnCheck.fallbackVersion = v
+        pendingReturnCheck.fallbackVersion = v
         return
       }
       // Return check hung past its short validity window: revoke auto-reload
       // eligibility permanently for this return and fall back to prompt only.
       pendingReturnCheck.autoReloadEligible = false
-    }
-    if (v === loaded) {
-      clearStaleVersion()
-      return
     }
     latestVersion = v
     tryHandleUpdate('event', 0, false)
@@ -276,6 +289,9 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
       expiresAt: now() + returnWindowMs,
       autoReloadEligible: hiddenMs >= threshold,
       fallbackVersion: '',
+      rolledBackDuringCheck: false,
+      dismissedDuringCheck: false,
+      dismissedVersion: '',
     }
     void deps.fetchVersion(ctl?.signal).then(
       (v) => {
@@ -286,11 +302,15 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
         const pending = pendingReturnCheck && pendingReturnCheck.token === token ? pendingReturnCheck : null
         pendingReturnCheck = null
         activeAbort = null
+        if (pending?.rolledBackDuringCheck) return
         const known =
           (pending?.fallbackVersion && pending.fallbackVersion !== loaded ? pending.fallbackVersion : '') ||
           (latestVersion && latestVersion !== loaded ? latestVersion : '')
         if (known) {
           latestVersion = known
+          if (pending?.dismissedDuringCheck && (!pending.dismissedVersion || pending.dismissedVersion === known)) {
+            return
+          }
           // Never auto-reload when the fresh version check failed; prompt only.
           tryHandleUpdate('return', pending?.hiddenMs ?? 0, false)
         }
@@ -308,6 +328,11 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
     onToastDismiss: () => {
       toastVisible = false
       dismissed = true
+      if (pendingReturnCheck) {
+        pendingReturnCheck.autoReloadEligible = false
+        pendingReturnCheck.dismissedDuringCheck = true
+        pendingReturnCheck.dismissedVersion = latestVersion
+      }
     },
     onToastsCleared: () => {
       toastVisible = false

@@ -721,6 +721,10 @@ export function mfaRequired(sentAt: number) {
 export const VERSION_EVENT = 'corral.gatewayVersion'
 
 let lastDispatchedVersion = ''
+export function syncGatewayVersion(raw: string | null | undefined) {
+  const v = raw?.trim() ?? ''
+  if (v) lastDispatchedVersion = v
+}
 function noteGatewayVersion(raw: string | null | undefined) {
   const v = raw?.trim() ?? ''
   if (!v || v === lastDispatchedVersion) return
