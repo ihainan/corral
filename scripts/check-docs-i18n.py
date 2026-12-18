@@ -23,6 +23,7 @@ INTERNAL_REMOTE_ENV_VARS = frozenset(
         "CORRAL_PARENT_SESSION",
         "CORRAL_PARENT_TERM",
         "CORRAL_SIDE_COPY",
+        "CORRAL_LOGDELTA_FAIL",
     }
 )
 
