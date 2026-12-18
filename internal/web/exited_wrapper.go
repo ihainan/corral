@@ -10,13 +10,16 @@ import (
 )
 
 // exitedWrapperChildScript is the exact inner POSIX sh script invoked after
-// preflight passes (pivot-v8 §2, pivot-v9 §1).
+// preflight passes (pivot-v8 §2, pivot-v9 §1, Review P1-3).
 //
-// Its three-step text is locked by TestWrapperV9_ChildScriptLocked:
-//  1. echo $$ > "$1" — non-special builtin; redirection failure does not abort sh
-//  2. shift          — drops the PID file path
-//  3. exec "$@"      — replaces inner sh with the preflight-verified external path
-const exitedWrapperChildScript = `echo $$ > "$1"; shift; exec "$@"`
+// Its text is locked by TestWrapperV9_ChildScriptLocked:
+//  1. Read own /proc/$$/stat field 22 (kernel starttime) inside a subshell so
+//     outer positional args ($1, "$@") are untouched; $$ stays the inner sh PID,
+//     and execve preserves both PID and kernel starttime.
+//  2. printf '%s\t%s\n' "$$" "${_t:-0}" > "$1" 2>/dev/null || true — non-special
+//     builtin; write/redirection failure never aborts sh.
+//  3. shift; exec "$@" — replaces inner sh with the preflight-verified binary.
+const exitedWrapperChildScript = `_t=$(set -f; IFS=' '; _s=$(tr '\n' ' ' < "/proc/$$/stat" 2>/dev/null) && case "$_s" in *') '*) set -- ${_s##*) }; shift 19 2>/dev/null && printf '%s' "$1" ;; esac); printf '%s\t%s\n' "$$" "${_t:-0}" > "$1" 2>/dev/null || true; shift; exec "$@"`
 
 // wrapperSamplingBudgetMs is the maximum elapsed time allowed between tmux
 // returning pane_pid and the creation script finishing /proc/<pane_pid>/stat
@@ -326,15 +329,20 @@ if [ "$own" = "1" ]; then
   corral_scan_survivors
   _post=$(corral_now_ticks || echo 0)
   cpid=0
+  cstart=0
   if [ "$cpidfile" != "/dev/null" ] && [ -r "$cpidfile" ]; then
-    _rawcp=$(head -n 1 "$cpidfile" 2>/dev/null | tr -d ' \t\r\n')
+    IFS='	 ' read -r _rawcp _rawcs < "$cpidfile" 2>/dev/null || true
     case "$_rawcp" in
       ""|*[!0-9]*) cpid=0 ;;
       *) cpid=$_rawcp ;;
     esac
+    case "$_rawcs" in
+      ""|*[!0-9]*) cstart=0 ;;
+      *) cstart=$_rawcs ;;
+    esac
   fi
   _ts=$(date +%s 2>/dev/null || echo 0)
-  corral_atomic_pub "$dir" "$tok.exit" "$(printf 'v9\texit\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$tok" "$$" "$wstart" "$bootid" "$cpid" "$code" "$surv" "$_ts" "$_post")" || true
+  corral_atomic_pub "$dir" "$tok.exit" "$(printf 'v9\texit\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$tok" "$$" "$wstart" "$bootid" "$cpid" "$code" "$surv" "$_ts" "$_post" "$cstart")" || true
 fi
 exit "$code"
 `)
@@ -394,6 +402,7 @@ type wrapperExitRecord struct {
 	ShellStart int64
 	BootID     string
 	ChildPID   int64
+	ChildStart int64 // independent child kernel starttime recorded in .cpid before exec (P1-3)
 	Code       int
 	Survivors  string // "0" | "1" | "?"
 	TS         int64
@@ -420,6 +429,7 @@ type wrapperTokenBundle struct {
 	Claimed    *wrapperClaimedRecord
 	ChildMeta  *wrapperChildMetaRecord
 	ChildPID   int64
+	ChildStart int64 // independent child starttime from .cpid (P1-3)
 	ChildProbe *wrapperChildLiveProbe
 	LaunchFail *wrapperLaunchFailRecord
 	Exit       *wrapperExitRecord
@@ -631,12 +641,17 @@ func parseWrapperExitLine(line string) (wrapperExitRecord, bool) {
 	if len(f) >= 11 {
 		postStart, _ = strconv.ParseInt(cleanWrapperOptField(f[10]), 10, 64)
 	}
+	var childStart int64
+	if len(f) >= 12 {
+		childStart, _ = strconv.ParseInt(cleanWrapperOptField(f[11]), 10, 64)
+	}
 	return wrapperExitRecord{
 		Token:      f[2],
 		ShellPID:   pid,
 		ShellStart: start,
 		BootID:     cleanWrapperOptField(f[5]),
 		ChildPID:   cpid,
+		ChildStart: childStart,
 		Code:       code,
 		Survivors:  surv,
 		TS:         ts,
@@ -787,8 +802,8 @@ func evaluateWrapperExit(
 		return unknown
 	}
 
-	// Child PID AND starttime must match the Path-R verified child identity (Review P1-3).
-	if childPID <= 0 || childStart <= 0 || exitRec.ChildPID != childPID {
+	// Child PID AND independent starttime must match the Path-R verified child identity (Review P1-3).
+	if childPID <= 0 || childStart <= 0 || exitRec.ChildPID != childPID || exitRec.ChildStart != childStart {
 		return unknown
 	}
 	if childStart < shellStart {
@@ -907,6 +922,10 @@ func wrapperReadAndProbeTokensSnippet(readTokens, deleteTokens []string) string 
 //  4. Prune >7-day orphan token files ONLY when their token is NOT in activeKeepTokens
 //     (Review P1-9: never deletes active long-running instances' .cpid/.child/.created!).
 func wrapperReadAndProbeTokenSpecsSnippet(readSpecs, deleteSpecs []wrapperTokenSpec, activeKeepTokens []string) string {
+	return wrapperReadAndProbeTokenSpecsSnippetWithCleanup(readSpecs, deleteSpecs, activeKeepTokens, true)
+}
+
+func wrapperReadAndProbeTokenSpecsSnippetWithCleanup(readSpecs, deleteSpecs []wrapperTokenSpec, activeKeepTokens []string, allowOrphanCleanup bool) string {
 	reads := sanitizeWrapperTokenSpecs(readSpecs)
 	dels := sanitizeWrapperTokenSpecs(deleteSpecs)
 	keeps := sanitizeExitTokens(activeKeepTokens)
@@ -1038,11 +1057,12 @@ func wrapperReadAndProbeTokenSpecsSnippet(readSpecs, deleteSpecs []wrapperTokenS
 			b.WriteString("      _corral_wo=\"${_corral_wo}v9\tclaimed\t${_rtok}\t${_cp}\t${_cs}\n\"\n")
 			b.WriteString("    done\n")
 			b.WriteString("    if [ -f \"$_corral_xd/$_rtok.cpid\" ]; then\n")
-			b.WriteString("      _cpid=$(head -n 1 \"$_corral_xd/$_rtok.cpid\" 2>/dev/null | tr -d ' \\t\\r\\n')\n")
+			b.WriteString("      IFS='\t ' read -r _cpid _cstart < \"$_corral_xd/$_rtok.cpid\" 2>/dev/null || true\n")
+			b.WriteString("      case \"$_cstart\" in ''|*[!0-9]*) _cstart=0 ;; esac\n")
 			b.WriteString("      case \"$_cpid\" in\n")
 			b.WriteString("        ''|*[!0-9]*) ;;\n")
 			b.WriteString("        *)\n")
-			b.WriteString("          _corral_wo=\"${_corral_wo}v9\tcpid\t${_rtok}\t${_cpid}\n\"\n")
+			b.WriteString("          _corral_wo=\"${_corral_wo}v9\tcpid\t${_rtok}\t${_cpid}\t${_cstart}\n\"\n")
 			b.WriteString("          _cpr=$(_corral_cprobe \"$_rtok\" \"$_cpid\")\n")
 			b.WriteString("          [ -n \"$_cpr\" ] && _corral_wo=\"${_corral_wo}${_cpr}\n\"\n")
 			b.WriteString("          ;;\n")
@@ -1050,13 +1070,16 @@ func wrapperReadAndProbeTokenSpecsSnippet(readSpecs, deleteSpecs []wrapperTokenS
 			b.WriteString("    fi\n")
 			b.WriteString("  done\n")
 		}
-		// 7-day orphan cleanup: NEVER delete any file whose token is in $_corral_keep (Review P1-9)!
-		b.WriteString("  find \"$_corral_xd\" -maxdepth 1 -type f \\( -name 'c[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]' -o -name 'c[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].*' \\) -mmin +10080 2>/dev/null | while IFS= read -r _of; do\n")
-		b.WriteString("    _ob=${_of##*/}\n")
-		b.WriteString("    _ot=${_ob%%.*}\n")
-		b.WriteString("    case \"$_corral_keep\" in *\" $_ot \"*) continue ;; esac\n")
-		b.WriteString("    rm -f \"$_of\" 2>/dev/null || true\n")
-		b.WriteString("  done\n")
+		if allowOrphanCleanup {
+			// 7-day orphan cleanup: ONLY runs when SQLite pending-launch loading succeeded
+			// so activeKeepTokens is complete (Review P1-9).
+			b.WriteString("  find \"$_corral_xd\" -maxdepth 1 -type f \\( -name 'c[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]' -o -name 'c[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].*' \\) -mmin +10080 2>/dev/null | while IFS= read -r _of; do\n")
+			b.WriteString("    _ob=${_of##*/}\n")
+			b.WriteString("    _ot=${_ob%%.*}\n")
+			b.WriteString("    case \"$_corral_keep\" in *\" $_ot \"*) continue ;; esac\n")
+			b.WriteString("    rm -f \"$_of\" 2>/dev/null || true\n")
+			b.WriteString("  done\n")
+		}
 		b.WriteString("fi\n")
 	}
 	if len(reads) > 0 {
@@ -1107,7 +1130,13 @@ func parseWrapperBundles(raw string) map[string]*wrapperTokenBundle {
 			f := strings.Split(line, "\t")
 			if len(f) >= 4 && exitedTokenRE.MatchString(f[2]) {
 				if pid, err := strconv.ParseInt(f[3], 10, 64); err == nil && pid > 0 {
-					get(f[2]).ChildPID = pid
+					b := get(f[2])
+					b.ChildPID = pid
+					if len(f) >= 5 {
+						if cs, err := strconv.ParseInt(strings.TrimSpace(f[4]), 10, 64); err == nil && cs > 0 {
+							b.ChildStart = cs
+						}
+					}
 				}
 			}
 		case strings.HasPrefix(line, "v9\tcprobe\t"):

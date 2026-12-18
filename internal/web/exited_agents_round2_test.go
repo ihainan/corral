@@ -448,17 +448,21 @@ func TestReview7_ConvoLookDoesNotClearNewCrash(t *testing.T) {
 		t.Fatalf("expected valid live lookSnap, got %+v", snap)
 	}
 
-	// Mid-request: agent crashes with exit_code=7!
+	// Mid-request: agent crashes with explicit exit_code=7 (v9 explicit exit record, not bare pane_dead_status)!
 	c7 := 7
 	nowMu.Lock()
 	now = now.Add(time.Second)
 	t2 := now
 	nowMu.Unlock()
 	w.mu.Lock()
+	tr.panes["%0"].exitTok = "cr7crash000000000"
 	paneDead := paneLive
 	paneDead.PaneDead = true
 	paneDead.DeadStatus = &c7
-	tr.applyScan("dev", "$0", "777", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, t2.UnixMilli(), t2, nil)
+	efCrash := map[string]tmuxExitFileRecord{
+		"tok:cr7crash000000000": {Token: "cr7crash000000000", ServerPID: "777", PaneID: "%0", PanePID: 400, ExitCode: &c7},
+	}
+	tr.applyScanFull("dev", "$0", "777", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, t2.UnixMilli(), t2, nil, nil, nil, efCrash)
 	w.mu.Unlock()
 
 	// Conversation GET finishes and runs postUnlock markSeenForConvoLook -> MUST NOT clear crash!
@@ -649,14 +653,27 @@ func TestReview15_RemainOnExitOnDeadPanePersistedAcrossRestart(t *testing.T) {
 
 	sess := &term.Session{ID: "tmux-r15-sess", OwnerID: uid, HostID: hid, Persistence: store.PersistTmux, TmuxSession: "dev"}
 	sess.SetTmuxIdentity("$0", "915", "/tmp/tmux-1000/default")
+	const tokR15 = "cr15dead000000001"
+	const bootR15 = "boot-r15"
+	// Under v9, explicit exit_code=7 is adopted via verified Path-R wrapper .exit
+	// even when user remain-on-exit=on keeps the dead pane visible.
+	h.srv.tmuxWatch.registerPendingLaunch(context.Background(), tmuxPendingLaunch{
+		ownerID: uid, hostID: hid, serverKey: "915:1700000000", muxSession: "dev", sessionID: "$0",
+		paneID: "%0", panePID: 499, paneStart: 90, shellPID: 499, shellStart: 90,
+		childPID: 500, childStart: 100, bootID: bootR15, state: store.PendingStateBound,
+		verifiedKind: string(wrapperBodyNative), agent: "codex", title: "dev", cwd: "/repo",
+		exitTok: tokR15, launchedAt: now.UnixMilli(),
+	})
 	liveOut := []byte(strings.Join([]string{
-		"tmuxpanes=/tmp/tmux-1000/default\x1f915\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fwork\x1f1\x1f0\x1f1\x1f%0\x1f0\x1f500\x1f/dev/pts/1\x1fcodex\x1f/repo\x1f1\x1f0\x1f0\x1fh\x1ft",
+		"tmuxpanes_v2=/tmp/tmux-1000/default\x1f915\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fwork\x1f1\x1f0\x1f1\x1f%0\x1f0\x1f499\x1f/dev/pts/1\x1fcodex\x1f/repo\x1f1\x1f0\x1f0\x1fh\x1f1700000000\x1ft",
 		fmt.Sprintf("hostnow=%d", now.Unix()),
 		fmt.Sprintf("pid=500\nstart=100\nbtime=1700000000\nhz=100\nfg=1\nprocstart=100\nsid=22222222-2222-2222-2222-222222222222\nlog=\nlogmtime=%d\nlogts=\ntty=/dev/pts/1\ncwd=/repo\nanc=\nagent=codex\nvia=\nep=\nauth=\nac=\nprocstatus=idle\nwaitingfor=\nTMUX=/tmp/tmux-1000/default,915,0\nTMUX_PANE=%%0", now.Unix()),
 	}, "\x00"))
+	wrapExit := fmt.Sprintf("v9\texit\t%s\t499\t90\t%s\t500\t7\t0\t%d\t150\t100\n", tokR15, bootR15, now.Unix()+1)
 	deadOut := []byte(strings.Join([]string{
-		"tmuxpanes=/tmp/tmux-1000/default\x1f915\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fwork\x1f1\x1f0\x1f1\x1f%0\x1f0\x1f500\x1f/dev/pts/1\x1fcodex\x1f/repo\x1f1\x1f1:7:\x1f0\x1fh\x1ft",
+		"tmuxpanes_v2=/tmp/tmux-1000/default\x1f915\x1f$0\x1fdev\x1f1\x1f@0\x1f0\x1fwork\x1f1\x1f0\x1f1\x1f%0\x1f0\x1f499\x1f/dev/pts/1\x1fcodex\x1f/repo\x1f1\x1f1:7:\x1f0\x1fh\x1f1700000000\x1ft",
 		fmt.Sprintf("hostnow=%d", now.Unix()+1),
+		"tmuxwrap=" + wrapExit,
 	}, "\x00"))
 	curOut := liveOut
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, _ *ssh.Client) ([]byte, error) {

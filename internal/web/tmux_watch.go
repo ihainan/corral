@@ -1832,24 +1832,30 @@ func (tr *tmuxSessionTracker) applyScanFull(
 					})
 				}
 				if tr.primed && tr.exitedAgentsEnabled && prev.agent != "" {
-					if prev.instanceID == "" {
-						prev.instanceID = tr.computeInstanceID(prev.serverPID, prev.serverStart, pane.PaneID, prev.pid, prev.start, prev.panePID)
-					}
-					var efPtr *tmuxExitFileRecord
-					consumedTok := ""
-					if ef, ok := matchExitFile(prev.serverPID, pane.PaneID, prev.exitTok, prev.panePID); ok {
-						efCopy := ef
-						efPtr = &efCopy
-						consumedTok = ef.Token
-						if ef.Token != "" {
-							res.consumedTokens = append(res.consumedTokens, ef.Token)
+					// P1-7: If the previous wrapper's bound child agent is still alive
+					// (e.g. wrapper exited or pane respawned while child survived), do
+					// NOT emit a premature exit; the invalidated pending launch will
+					// record the exit once the surviving child actually terminates.
+					if !matchBoundMap(boundChildAlive, prev.serverPID, prev.serverStart, pane.PaneID) {
+						if prev.instanceID == "" {
+							prev.instanceID = tr.computeInstanceID(prev.serverPID, prev.serverStart, pane.PaneID, prev.pid, prev.start, prev.panePID)
 						}
+						var efPtr *tmuxExitFileRecord
+						consumedTok := ""
+						if ef, ok := matchExitFile(prev.serverPID, pane.PaneID, prev.exitTok, prev.panePID); ok {
+							efCopy := ef
+							efPtr = &efCopy
+							consumedTok = ef.Token
+							if ef.Token != "" {
+								res.consumedTokens = append(res.consumedTokens, ef.Token)
+							}
+						}
+						exRec := tr.buildExitedRecordLocked(pane.PaneID, prev, now.UnixMilli(), allocRound, efPtr, true)
+						exRec.consumedTok = consumedTok
+						merged := tr.mergeExitedLocked(exRec, now.UnixMilli())
+						merged.consumedTok = consumedTok
+						res.exitedPersists = append(res.exitedPersists, merged)
 					}
-					exRec := tr.buildExitedRecordLocked(pane.PaneID, prev, now.UnixMilli(), allocRound, efPtr, true)
-					exRec.consumedTok = consumedTok
-					merged := tr.mergeExitedLocked(exRec, now.UnixMilli())
-					merged.consumedTok = consumedTok
-					res.exitedPersists = append(res.exitedPersists, merged)
 				}
 			}
 			nextStatus = rawStatus
@@ -2034,7 +2040,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 		if st.status == herdr.StatusBlocked {
 			waiting++
 		}
-		if pane.PaneID == focusedPane && (!tr.exitedAgentsEnabled || !proc.fgKnown || proc.fg) {
+		if pane.PaneID == focusedPane && (!tr.exitedAgentsEnabled || (proc.fgKnown && proc.fg)) {
 			focusedAgent = proc.agent
 		}
 
@@ -2913,6 +2919,19 @@ type tmuxPendingLaunch struct {
 	verifiedKind        string
 	invalidated         bool
 	invalidatedDirty    bool
+	invalidatedGen      uint64 // monotonic generation guarding invalidatedDirty clears (P1-新5)
+}
+
+type endedTombstone struct {
+	ownerID   int64
+	hostID    int64
+	endedAtMs int64
+}
+
+type pendingPersistReq struct {
+	rec         store.ExitedPendingLaunch
+	invalidated bool
+	invGen      uint64
 }
 
 func (pl *tmuxPendingLaunch) effectiveLastSeenAt() int64 {
@@ -2942,6 +2961,7 @@ type tmuxWatchManager struct {
 	notified           map[tmuxNotifyDedupKey]time.Time
 	pendingLaunches    map[string]*tmuxPendingLaunch      // exitTok -> pending launch metadata (#9)
 	endedToks          map[string]int64                   // exitTok -> endedAtMs tombstone preventing late resurrection (P1-10)
+	endedDirtyToks     map[string]endedTombstone          // exitTok -> failed SQLite ended tombstone awaiting retry (P1-新6)
 	tokensToDelete     map[tmuxHostKey][]string           // legacy wrapper for delete tokens
 	tokenSpecsToDelete map[tmuxHostKey][]wrapperTokenSpec // tokens + saved cache_dir persisted in SQLite, safe to remove (P1-9)
 
@@ -4136,17 +4156,29 @@ func (m *tmuxWatchManager) registerPendingLaunch(ctx context.Context, pl tmuxPen
 		if prev.shellStart > 0 {
 			pl.shellStart = prev.shellStart
 		}
+		shellMatchesPrev := prev.shellPID == 0 || (pl.shellPID == prev.shellPID && (prev.shellStart == 0 || pl.shellStart == prev.shellStart))
 		if prev.childPID > 0 {
 			pl.childPID = prev.childPID
 			if prev.childStart > 0 {
 				pl.childStart = prev.childStart
 			}
+		} else if !shellMatchesPrev {
+			pl.childPID = 0
+			pl.childStart = 0
+			pl.verifiedKind = ""
 		}
-		if prev.verifiedKind != "" {
+		// P1-新2: Preserve verified kinds monotonically, while allowing '' or
+		// 'unknown' to upgrade to a verified kind for the same child identity.
+		if prev.verifiedKind != "" && prev.verifiedKind != string(wrapperBodyUnknown) {
+			pl.verifiedKind = prev.verifiedKind
+		} else if prev.verifiedKind == string(wrapperBodyUnknown) && (pl.verifiedKind == "" || pl.verifiedKind == string(wrapperBodyUnknown)) {
 			pl.verifiedKind = prev.verifiedKind
 		}
+		pl.invalidatedGen = prev.invalidatedGen
 		if prev.invalidated {
 			pl.invalidated = true
+		} else if pl.invalidated {
+			pl.invalidatedGen++
 		}
 		if prev.invalidatedDirty {
 			pl.invalidatedDirty = true
@@ -4179,12 +4211,70 @@ func (m *tmuxWatchManager) registerPendingLaunch(ctx context.Context, pl tmuxPen
 	}
 }
 
+// snapshotPendingLaunch returns a copy of an active in-memory pending launch
+// (used by apiNewAgent before Path Q fallback to honor Path R evidence, P1-新1).
+func (m *tmuxWatchManager) snapshotPendingLaunch(exitTok string) (tmuxPendingLaunch, bool) {
+	if m == nil || exitTok == "" {
+		return tmuxPendingLaunch{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if pl := m.pendingLaunches[exitTok]; pl != nil {
+		return *pl, true
+	}
+	return tmuxPendingLaunch{}, false
+}
+
+// flushEndedDirtyToks retries persisting any failed SQLite 'ended' tombstones
+// for (ownerID, hostID) (P1-新6).
+func (m *tmuxWatchManager) flushEndedDirtyToks(ctx context.Context, ownerID, hostID int64) {
+	if m == nil || m.s == nil || m.s.store == nil {
+		return
+	}
+	var toRetry []struct {
+		tok string
+		tb  endedTombstone
+	}
+	m.mu.Lock()
+	for tok, tb := range m.endedDirtyToks {
+		if ownerID > 0 && tb.ownerID > 0 && tb.ownerID != ownerID {
+			continue
+		}
+		if hostID > 0 && tb.hostID > 0 && tb.hostID != hostID {
+			continue
+		}
+		toRetry = append(toRetry, struct {
+			tok string
+			tb  endedTombstone
+		}{tok: tok, tb: tb})
+	}
+	m.mu.Unlock()
+	if len(toRetry) == 0 {
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	for _, it := range toRetry {
+		dctx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+		err := m.s.store.MarkExitedPendingLaunchEndedScoped(dctx, it.tb.ownerID, it.tb.hostID, it.tok, it.tb.endedAtMs)
+		cancel()
+		if err == nil {
+			m.mu.Lock()
+			delete(m.endedDirtyToks, it.tok)
+			m.mu.Unlock()
+		}
+	}
+}
+
 // loadPendingLaunchesFromStore restores persisted pending launches for
 // (ownerID, hostID) after a gateway restart so remote exit files stay readable (N14).
 func (m *tmuxWatchManager) loadPendingLaunchesFromStore(ctx context.Context, ownerID, hostID int64) bool {
 	if m == nil || m.s == nil || m.s.store == nil || ownerID <= 0 || hostID <= 0 {
 		return true
 	}
+	m.flushEndedDirtyToks(ctx, ownerID, hostID)
 	baseCtx := context.Background()
 	if ctx != nil {
 		baseCtx = context.WithoutCancel(ctx)
@@ -4202,6 +4292,11 @@ func (m *tmuxWatchManager) loadPendingLaunchesFromStore(ctx context.Context, own
 		m.pendingLaunches = map[string]*tmuxPendingLaunch{}
 	}
 	for _, r := range rows {
+		// P1-新6: Never let an in-flight SQLite load resurrect a token that was
+		// ended in memory while the query was running.
+		if m.endedToks != nil && m.endedToks[r.ExitTok] > 0 {
+			continue
+		}
 		effLast := r.LastSeenAt
 		if effLast <= 0 {
 			effLast = r.LaunchedAt
@@ -4254,12 +4349,27 @@ func (m *tmuxWatchManager) loadPendingLaunchesFromStore(ctx context.Context, own
 
 // endPendingLaunch transitions exitTok to monotonic terminal state='ended'
 // in memory and SQLite so late out-of-order UPSERTs can never resurrect it (P1-10).
-func (m *tmuxWatchManager) endPendingLaunch(ctx context.Context, exitTok string) {
+func (m *tmuxWatchManager) endPendingLaunch(ctx context.Context, exitTok string) bool {
+	return m.endPendingLaunchScoped(ctx, 0, 0, exitTok)
+}
+
+// endPendingLaunchScoped guarantees an UPSERT-backed SQLite tombstone when
+// (ownerID, hostID) are available, and returns false if the SQLite tombstone
+// write failed so callers keep remote evidence files and retry later (P1-新6).
+func (m *tmuxWatchManager) endPendingLaunchScoped(ctx context.Context, ownerID, hostID int64, exitTok string) bool {
 	if m == nil || exitTok == "" {
-		return
+		return true
 	}
 	nowMs := exitedNow().UnixMilli()
 	m.mu.Lock()
+	if prev := m.pendingLaunches[exitTok]; prev != nil {
+		if ownerID <= 0 {
+			ownerID = prev.ownerID
+		}
+		if hostID <= 0 {
+			hostID = prev.hostID
+		}
+	}
 	delete(m.pendingLaunches, exitTok)
 	if m.endedToks == nil {
 		m.endedToks = map[string]int64{}
@@ -4285,9 +4395,22 @@ func (m *tmuxWatchManager) endPendingLaunch(ctx context.Context, exitTok string)
 			baseCtx = context.WithoutCancel(ctx)
 		}
 		dctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
-		_ = st.MarkExitedPendingLaunchEnded(dctx, exitTok, nowMs)
+		err := st.MarkExitedPendingLaunchEndedScoped(dctx, ownerID, hostID, exitTok, nowMs)
 		cancel()
+		if err != nil {
+			m.mu.Lock()
+			if m.endedDirtyToks == nil {
+				m.endedDirtyToks = map[string]endedTombstone{}
+			}
+			m.endedDirtyToks[exitTok] = endedTombstone{ownerID: ownerID, hostID: hostID, endedAtMs: nowMs}
+			m.mu.Unlock()
+			return false
+		}
+		m.mu.Lock()
+		delete(m.endedDirtyToks, exitTok)
+		m.mu.Unlock()
 	}
+	return true
 }
 
 func (m *tmuxWatchManager) deletePendingLaunch(ctx context.Context, exitTok string) {
@@ -5327,16 +5450,23 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	exitsOn := w.mgr != nil && w.mgr.s.exitedAgentsEnabled()
 	var readSpecs, deleteSpecs []wrapperTokenSpec
 	var activeKeepTokens []string
+	allowOrphanCleanup := false
 	if exitsOn {
 		w.mu.Lock()
 		needPendingLoad := !w.pendingLoaded
 		w.mu.Unlock()
+		if w.mgr != nil {
+			w.mgr.flushEndedDirtyToks(ctx, w.key.ownerID, w.key.hostID)
+		}
 		if needPendingLoad && w.mgr != nil {
 			if w.mgr.loadPendingLaunchesFromStore(ctx, w.key.ownerID, w.key.hostID) {
 				w.mu.Lock()
 				w.pendingLoaded = true
 				w.mu.Unlock()
+				allowOrphanCleanup = true
 			}
+		} else {
+			allowOrphanCleanup = true
 		}
 		w.mu.Lock()
 		for _, ws := range w.sessions {
@@ -5377,18 +5507,21 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 					activeKeepTokens = append(activeKeepTokens, tok)
 				}
 			}()
+			var confirmedExpired []wrapperTokenSpec
 			for _, sp := range expiredSpecs {
-				w.mgr.endPendingLaunch(ctx, sp.Token)
+				if w.mgr.endPendingLaunchScoped(ctx, w.key.ownerID, w.key.hostID, sp.Token) {
+					confirmedExpired = append(confirmedExpired, sp)
+				}
 			}
-			if len(expiredSpecs) > 0 {
-				w.mgr.queueDeleteTokenSpecs(w.key, expiredSpecs)
+			if len(confirmedExpired) > 0 {
+				w.mgr.queueDeleteTokenSpecs(w.key, confirmedExpired)
 			}
 			deleteSpecs = w.mgr.takeDeleteTokenSpecs(w.key)
 		}
 		readSpecs = sanitizeWrapperTokenSpecs(readSpecs)
 		activeKeepTokens = sanitizeExitTokens(activeKeepTokens)
 	}
-	cmd := convoLocateTmuxAllWithSocketAndExitsTokenSpecs(sock, exitsOn, readSpecs, deleteSpecs, activeKeepTokens)
+	cmd := convoLocateTmuxAllWithSocketAndExitsTokenSpecsCleanup(sock, exitsOn, readSpecs, deleteSpecs, activeKeepTokens, allowOrphanCleanup)
 	rctx, cancel := context.WithTimeout(ctx, tmuxScanTimeout)
 	var out []byte
 	var err error
@@ -5426,9 +5559,9 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	located := parseConvoLocate(string(out))
 	if located.tmuxPanesErr != "" || !located.hasTmuxPanes || len(located.tmuxPanesRaw) >= tmuxListPanesMaxBytes {
 		// #9: When the tmux server itself exited (e.g. last session closed), list-panes
-		// fails with tmuxPanesErr=="failed", yet wrapper exit/launchfail files (v9) or
-		// legacy exit files were still collected. Persist those before handling scan failure.
-		if exitsOn && located.tmuxPanesErr == "failed" && (len(located.tmuxExits) > 0 || len(located.tmuxWraps) > 0) && w.mgr != nil && w.mgr.s != nil {
+		// fails with tmuxPanesErr=="failed", yet wrapper exit/launchfail files (v9),
+		// surviving-child probes, or legacy exit files may still be present.
+		if exitsOn && located.tmuxPanesErr == "failed" && w.mgr != nil && w.mgr.s != nil {
 			exitFiles := make(map[string]tmuxExitFileRecord, len(located.tmuxExits)*2)
 			for _, ef := range located.tmuxExits {
 				if ef.Token != "" {
@@ -5436,51 +5569,123 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				}
 				exitFiles[tmuxPaneMatchKey(ef.ServerPID, ef.PaneID)] = ef
 			}
-			var hostPending []*tmuxPendingLaunch
-			w.mgr.mu.Lock()
-			for _, pl := range w.mgr.pendingLaunches {
-				if pl.ownerID == w.key.ownerID && pl.hostID == w.key.hostID {
-					cp := *pl
-					hostPending = append(hostPending, &cp)
+			// P1-8: Collect known server identities watched on THIS socket so a
+			// failed scan on socket A never consumes or invalidates server B's tokens.
+			var sockServerKeys []string
+			func() {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				for _, ws := range w.sessions {
+					if ws == nil || ws.sess == nil {
+						continue
+					}
+					if tmuxSocketOf(ws.sess) != sock {
+						continue
+					}
+					srvPID, _ := ws.sess.CurrentTmuxServerIdentity()
+					srvStart := ""
+					if ws.tracker != nil {
+						if srvPID == "" {
+							srvPID = ws.tracker.serverPID
+						}
+						srvStart = ws.tracker.serverStart
+					}
+					if sk := tmuxServerIdentityKey(srvPID, srvStart); sk != "" {
+						sockServerKeys = append(sockServerKeys, sk)
+					}
 				}
+			}()
+			belongsToFailedSock := func(srvKey string) bool {
+				if srvKey == "" || len(sockServerKeys) == 0 {
+					return true
+				}
+				for _, sk := range sockServerKeys {
+					if tmuxServerIdentitiesMatch(srvKey, sk) {
+						return true
+					}
+				}
+				return false
 			}
-			w.mgr.mu.Unlock()
+			var hostPending []*tmuxPendingLaunch
+			func() {
+				w.mgr.mu.Lock()
+				defer w.mgr.mu.Unlock()
+				for _, pl := range w.mgr.pendingLaunches {
+					if pl.ownerID == w.key.ownerID && pl.hostID == w.key.hostID {
+						cp := *pl
+						hostPending = append(hostPending, &cp)
+					}
+				}
+			}()
 			var confirmedDelSpecs []wrapperTokenSpec
 			var synced []store.ExitedAgent
-			var invUpdates []store.ExitedPendingLaunch
+			var invUpdates []pendingPersistReq
 			notified := false
 			for _, pl := range hostPending {
-				if wb := located.tmuxWraps[pl.exitTok]; wb != nil && (wb.LaunchFail != nil || wb.Exit != nil) {
-					// Bind requested -> bound via .created + .claimed if needed (v6 §1, P1-3).
-					if pl.state == store.PendingStateRequested && wrapperBindingMatchesCreatedAndClaimed(pl.exitTok, wb.Created, wb.Claimed) {
-						pl.state = store.PendingStateBound
-						pl.paneID = wb.Created.PaneID
-						pl.panePID = wb.Created.PanePID
-						pl.paneStart = wb.Created.ShellStart
-						pl.shellPID = wb.Created.PanePID
-						pl.shellStart = wb.Created.ShellStart
-						pl.bootID = wb.Created.BootID
-						pl.cacheDir = wb.Created.CacheDir
-						pl.serverKey = tmuxServerIdentityKey(wb.Created.ServerPID, wb.Created.ServerStart)
-					}
-					if pl.state != store.PendingStateBound {
-						continue
-					}
-					// P1-7: Even when list-panes fails (tmux server gone), if the bound
-					// child agent is still alive, mark invalidated and do NOT emit exit.
-					if isWrapperChildAliveInScan(pl, wb, located.procs) {
-						func() {
-							w.mgr.mu.Lock()
-							defer w.mgr.mu.Unlock()
-							if livePL := w.mgr.pendingLaunches[pl.exitTok]; livePL != nil {
+				wb := located.tmuxWraps[pl.exitTok]
+				// Bind requested -> bound via .created + .claimed if needed (v6 §1, P1-3).
+				if pl.state == store.PendingStateRequested && wb != nil && wrapperBindingMatchesCreatedAndClaimed(pl.exitTok, wb.Created, wb.Claimed) {
+					pl.state = store.PendingStateBound
+					pl.paneID = wb.Created.PaneID
+					pl.panePID = wb.Created.PanePID
+					pl.paneStart = wb.Created.ShellStart
+					pl.shellPID = wb.Created.PanePID
+					pl.shellStart = wb.Created.ShellStart
+					pl.bootID = wb.Created.BootID
+					pl.cacheDir = wb.Created.CacheDir
+					pl.serverKey = tmuxServerIdentityKey(wb.Created.ServerPID, wb.Created.ServerStart)
+				}
+				if pl.state != store.PendingStateBound {
+					continue
+				}
+				if !belongsToFailedSock(pl.serverKey) {
+					continue
+				}
+				// P1-7: Even when list-panes fails (tmux server gone) and there is NO
+				// .exit file (e.g. wrapper SIGKILLed), if the bound child is still alive,
+				// mark invalidated and do NOT emit exit.
+				if isWrapperChildAliveInScan(pl, wb, located.procs) {
+					func() {
+						w.mgr.mu.Lock()
+						defer w.mgr.mu.Unlock()
+						if livePL := w.mgr.pendingLaunches[pl.exitTok]; livePL != nil {
+							if livePL.childPID == 0 && wb != nil && wb.ChildPID > 0 && wb.ChildProbe != nil && wb.ChildProbe.ChildPID == wb.ChildPID {
+								livePL.childPID = wb.ChildPID
+								livePL.childStart = wb.ChildProbe.ChildStart
+							}
+							livePL.lastSeenAt = now.UnixMilli()
+							if !livePL.invalidated || !livePL.invalidatedDirty {
 								livePL.invalidated = true
 								livePL.invalidatedDirty = true
-								invUpdates = append(invUpdates, livePL.toStoreRecord())
+								livePL.invalidatedGen++
 							}
-						}()
-						continue
+							invUpdates = append(invUpdates, pendingPersistReq{
+								rec:         livePL.toStoreRecord(),
+								invalidated: true,
+								invGen:      livePL.invalidatedGen,
+							})
+						}
+					}()
+					continue
+				}
+				hasTermFile := wb != nil && (wb.LaunchFail != nil || wb.Exit != nil)
+				invalidatedChildGone := !hasTermFile && pl.invalidated && pl.childPID > 0
+				if hasTermFile || invalidatedChildGone {
+					var dec wrapperDecision
+					if hasTermFile {
+						dec = evaluateWrapperExit(pl.shellPID, pl.shellStart, pl.bootID, pl.childPID, pl.childStart, wrapperBodyClass(pl.verifiedKind), pl.invalidated, wb.LaunchFail, wb.Exit)
+					} else {
+						// P1-7: Wrapper died earlier without .exit while child lived;
+						// child has now finally exited -> unknown, non-abnormal exit.
+						dec = wrapperDecision{
+							Ready:        true,
+							ExitAbnormal: false,
+							FailKind:     "exit_unknown",
+							ExitReason:   "wrapper_invalidated",
+							Confidence:   exitConfInferred,
+							Source:       "wrapper:unknown",
+						}
 					}
-					dec := evaluateWrapperExit(pl.shellPID, pl.shellStart, pl.bootID, pl.childPID, pl.childStart, wrapperBodyClass(pl.verifiedKind), pl.invalidated, wb.LaunchFail, wb.Exit)
 					if !dec.Ready {
 						continue
 					}
@@ -5492,6 +5697,10 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 							w.mgr.s, pl.ownerID, pl.hostID, store.PersistTmux,
 							srv, pl.paneID, tmuxProcIdentityKey(pl.childPID, pl.childStart, pl.panePID, pl.paneStart),
 						)
+					}
+					exitSig := ""
+					if dec.ExitCode != nil {
+						exitSig = wrapperSignalHintForExitCode(*dec.ExitCode)
 					}
 					rec := store.ExitedAgent{
 						OwnerID:        pl.ownerID,
@@ -5513,6 +5722,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 						Title:          pl.title,
 						Cwd:            pl.cwd,
 						ExitCode:       cloneIntPtr(dec.ExitCode),
+						ExitSignal:     exitSig,
 						ExitReason:     dec.ExitReason,
 						ExitAbnormal:   dec.ExitAbnormal,
 						FailKind:       dec.FailKind,
@@ -5524,8 +5734,9 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 						ExitedAt:       now.UnixMilli(),
 					}
 					if mergedRec, changed, persisted := w.mgr.s.exitedAgents.recordExit(context.Background(), rec); persisted {
-						w.mgr.endPendingLaunch(context.Background(), pl.exitTok)
-						confirmedDelSpecs = append(confirmedDelSpecs, wrapperTokenSpec{Token: pl.exitTok, CacheDir: pl.cacheDir})
+						if w.mgr.endPendingLaunchScoped(context.Background(), pl.ownerID, pl.hostID, pl.exitTok) {
+							confirmedDelSpecs = append(confirmedDelSpecs, wrapperTokenSpec{Token: pl.exitTok, CacheDir: pl.cacheDir})
+						}
 						notified = true
 						if changed {
 							synced = append(synced, mergedRec)
@@ -5584,8 +5795,9 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 					ExitedAt:       now.UnixMilli(),
 				}
 				if mergedRec, changed, persisted := w.mgr.s.exitedAgents.recordExit(context.Background(), rec); persisted {
-					w.mgr.endPendingLaunch(context.Background(), pl.exitTok)
-					confirmedDelSpecs = append(confirmedDelSpecs, wrapperTokenSpec{Token: pl.exitTok, CacheDir: pl.cacheDir})
+					if w.mgr.endPendingLaunchScoped(context.Background(), pl.ownerID, pl.hostID, pl.exitTok) {
+						confirmedDelSpecs = append(confirmedDelSpecs, wrapperTokenSpec{Token: pl.exitTok, CacheDir: pl.cacheDir})
+					}
 					notified = true
 					if changed {
 						synced = append(synced, mergedRec)
@@ -5593,16 +5805,18 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				}
 			}
 			if len(invUpdates) > 0 && w.mgr.s.store != nil {
-				for _, sp := range invUpdates {
+				for _, req := range invUpdates {
 					uctx, ucancel := context.WithTimeout(context.Background(), 2*time.Second)
-					uerr := w.mgr.s.store.UpsertExitedPendingLaunch(uctx, sp)
+					uerr := w.mgr.s.store.UpsertExitedPendingLaunch(uctx, req.rec)
 					ucancel()
-					if uerr == nil {
-						w.mgr.mu.Lock()
-						if livePL := w.mgr.pendingLaunches[sp.ExitTok]; livePL != nil {
-							livePL.invalidatedDirty = false
-						}
-						w.mgr.mu.Unlock()
+					if uerr == nil && req.invalidated {
+						func() {
+							w.mgr.mu.Lock()
+							defer w.mgr.mu.Unlock()
+							if livePL := w.mgr.pendingLaunches[req.rec.ExitTok]; livePL != nil && livePL.invalidatedGen == req.invGen {
+								livePL.invalidatedDirty = false
+							}
+						}()
 					}
 				}
 			}
@@ -5753,17 +5967,19 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	var hostPending []*tmuxPendingLaunch
 	var beforeScanApply func()
 	if w.mgr != nil {
-		w.mgr.mu.Lock()
-		beforeScanApply = w.mgr.beforeScanApply
-		if exitsOn {
-			for _, pl := range w.mgr.pendingLaunches {
-				if pl.ownerID == w.key.ownerID && pl.hostID == w.key.hostID {
-					cp := *pl
-					hostPending = append(hostPending, &cp)
+		func() {
+			w.mgr.mu.Lock()
+			defer w.mgr.mu.Unlock()
+			beforeScanApply = w.mgr.beforeScanApply
+			if exitsOn {
+				for _, pl := range w.mgr.pendingLaunches {
+					if pl.ownerID == w.key.ownerID && pl.hostID == w.key.hostID {
+						cp := *pl
+						hostPending = append(hostPending, &cp)
+					}
 				}
 			}
-		}
-		w.mgr.mu.Unlock()
+		}()
 	}
 
 	// Precompute scanned server identities for strict multi-server isolation (P1-8):
@@ -5800,7 +6016,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	boundWrapperAliveByKey := map[string]bool{}
 	boundChildAliveByKey := map[string]bool{}
 	tokCacheDir := map[string]string{}
-	var wrapperStateUpdates []store.ExitedPendingLaunch
+	var wrapperStateUpdates []pendingPersistReq
 	if exitsOn && len(hostPending) > 0 && w.mgr != nil {
 		for _, pl := range hostPending {
 			if pl.cacheDir != "" {
@@ -5859,24 +6075,32 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 						}
 						boundWrapperAliveByKey[tmuxPaneMatchKey(boundSrvKey, pl.paneID)] = true
 					}
-					if !pl.invalidated && wb != nil && wb.ChildMeta != nil && wb.ChildPID > 0 && wb.ChildProbe != nil {
+					if !pl.invalidated && wb != nil && wb.ChildMeta != nil && wb.ChildPID > 0 && wb.ChildStart > 0 && wb.ChildProbe != nil {
 						cp := wb.ChildProbe
 						cm := wb.ChildMeta
 						shellMetaOK := wrapperShellIdentityMatches(pl.shellPID, pl.shellStart, pl.bootID, cm.ShellPID, cm.ShellStart, cm.BootID)
 						probeShellOK := pl.shellPID > 0 && cp.PPID == pl.shellPID &&
 							pl.shellStart > 0 && cp.ShellStart > 0 && cp.ShellStart == pl.shellStart &&
 							pl.bootID != "" && cp.HostBootID == pl.bootID
+						// P1-3: Independent child starttime equality against .cpid (pivot-v9 §1).
 						childIdentityOK := cp.ChildPID == wb.ChildPID &&
-							cp.ChildStart > 0 && cp.ChildStart >= pl.shellStart &&
+							cp.ChildStart > 0 && cp.ChildStart == wb.ChildStart &&
+							cp.ChildStart >= pl.shellStart &&
 							(cm.PreStart <= 0 || cp.ChildStart >= cm.PreStart) &&
 							len(cp.Cmdline) > 0
 						if shellMetaOK && probeShellOK && childIdentityOK {
 							if pl.childPID == 0 || (pl.childPID == cp.ChildPID && (pl.childStart == 0 || pl.childStart == cp.ChildStart)) {
 								cls := string(verifyWrapperChildBodyWithMeta(pl.agent, cp, cm))
-								if pl.childPID != cp.ChildPID || pl.childStart != cp.ChildStart || pl.verifiedKind != cls {
+								// P1-新2: Allow verifiedKind to upgrade from '' or 'unknown'
+								// to a verified class for the SAME (childPID, childStart).
+								canUpgradeKind := pl.verifiedKind == "" ||
+									(pl.verifiedKind == string(wrapperBodyUnknown) && cls != "" && cls != string(wrapperBodyUnknown))
+								if pl.childPID != cp.ChildPID || pl.childStart != cp.ChildStart || (canUpgradeKind && pl.verifiedKind != cls) {
 									pl.childPID = cp.ChildPID
 									pl.childStart = cp.ChildStart
-									pl.verifiedKind = cls
+									if canUpgradeKind {
+										pl.verifiedKind = cls
+									}
 									dirty = true
 								}
 							}
@@ -5887,7 +6111,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 						boundChildAliveByKey[tmuxPaneMatchKey(boundSrvKey, pl.paneID)] = true
 						// If wrapper died before first Path-R scan but .cpid + live probe proved
 						// child is alive, record childPID/childStart so subsequent scans keep tracking it.
-						if pl.childPID == 0 && wb != nil && wb.ChildPID > 0 && wb.ChildProbe != nil && wb.ChildProbe.ChildPID == wb.ChildPID {
+						if pl.childPID == 0 && wb != nil && wb.ChildPID > 0 && wb.ChildProbe != nil && wb.ChildProbe.ChildPID == wb.ChildPID && (wb.ChildStart <= 0 || wb.ChildProbe.ChildStart == wb.ChildStart) {
 							pl.childPID = wb.ChildPID
 							pl.childStart = wb.ChildProbe.ChildStart
 							dirty = true
@@ -5934,38 +6158,51 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 							if livePL.instanceID == "" {
 								livePL.instanceID = pl.instanceID
 							}
-							if livePL.childPID <= 0 && pl.childPID > 0 {
+							if livePL.childPID <= 0 && pl.childPID > 0 && pl.childStart > 0 {
 								livePL.childPID = pl.childPID
 								livePL.childStart = pl.childStart
 							}
-							if livePL.verifiedKind == "" && pl.verifiedKind != "" {
+							// P1-新2: Allow verifiedKind upgrade from '' or 'unknown' -> verified
+							// for the SAME child identity; never downgrade or overwrite verified.
+							if pl.verifiedKind != "" &&
+								(livePL.childPID == 0 || (livePL.childPID == pl.childPID && (livePL.childStart == 0 || livePL.childStart == pl.childStart))) &&
+								(livePL.verifiedKind == "" || (livePL.verifiedKind == string(wrapperBodyUnknown) && pl.verifiedKind != string(wrapperBodyUnknown))) {
 								livePL.verifiedKind = pl.verifiedKind
 							}
 							if pl.invalidated {
-								livePL.invalidated = true
+								if !livePL.invalidated || pl.invalidatedDirty {
+									livePL.invalidated = true
+									livePL.invalidatedDirty = true
+									livePL.invalidatedGen++
+								}
 							}
-							if pl.invalidatedDirty {
-								livePL.invalidatedDirty = true
-							}
-							wrapperStateUpdates = append(wrapperStateUpdates, livePL.toStoreRecord())
+							wrapperStateUpdates = append(wrapperStateUpdates, pendingPersistReq{
+								rec:         livePL.toStoreRecord(),
+								invalidated: livePL.invalidated,
+								invGen:      livePL.invalidatedGen,
+							})
 						}
 					}
 				}
 			}
 		}()
 		if len(wrapperStateUpdates) > 0 && w.mgr.s != nil && w.mgr.s.store != nil {
-			for _, sp := range wrapperStateUpdates {
+			for _, req := range wrapperStateUpdates {
 				uctx, ucancel := context.WithTimeout(context.Background(), 2*time.Second)
-				uerr := w.mgr.s.store.UpsertExitedPendingLaunch(uctx, sp)
+				uerr := w.mgr.s.store.UpsertExitedPendingLaunch(uctx, req.rec)
 				ucancel()
 				if uerr == nil {
-					w.mgr.mu.Lock()
-					if livePL := w.mgr.pendingLaunches[sp.ExitTok]; livePL != nil {
-						livePL.invalidatedDirty = false
+					if req.invalidated {
+						func() {
+							w.mgr.mu.Lock()
+							defer w.mgr.mu.Unlock()
+							if livePL := w.mgr.pendingLaunches[req.rec.ExitTok]; livePL != nil && livePL.invalidatedGen == req.invGen {
+								livePL.invalidatedDirty = false
+							}
+						}()
 					}
-					w.mgr.mu.Unlock()
 				} else if w.mgr.s.log != nil {
-					w.mgr.s.log.Warn("exited pending launch update failed", "tok", sp.ExitTok, "err", uerr)
+					w.mgr.s.log.Warn("exited pending launch update failed", "tok", req.rec.ExitTok, "err", uerr)
 				}
 			}
 		}
@@ -6327,18 +6564,22 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			lookupWorktree,
 			exitFiles,
 		)
-		// Bind pending launch tokens to live panes seen in this session using the
-		// shared identity matcher without mutating st.instanceID (N10, Review #5).
+		// Bind BOUND pending launch tokens to live panes seen in this session using
+		// the shared identity matcher without mutating st.instanceID (N10, P1-6, P1-新4).
 		if exitsOn && len(hostPending) > 0 {
 			for _, pl := range hostPending {
+				if pl.state != store.PendingStateBound {
+					continue
+				}
 				if st := ws.tracker.panes[pl.paneID]; st != nil && st.exitTok == "" {
 					if tmuxPendingMatchesIdentity(tmuxPendingIdentity{
-						ServerKey:  pl.serverKey,
-						PaneID:     pl.paneID,
-						PanePID:    pl.panePID,
-						PaneStart:  pl.paneStart,
-						ChildPID:   pl.childPID,
-						ChildStart: pl.childStart,
+						ServerKey:       pl.serverKey,
+						PaneID:          pl.paneID,
+						PanePID:         pl.panePID,
+						PaneStart:       pl.paneStart,
+						ChildPID:        pl.childPID,
+						ChildStart:      pl.childStart,
+						AllowDescendant: pl.verifiedKind == string(wrapperBodyLauncher),
 					}, tmuxRecordIdentity{
 						ServerKey: tmuxServerIdentityKey(st.serverPID, st.serverStart),
 						PaneID:    pl.paneID,
@@ -6574,33 +6815,62 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		}
 	}
 
-	// Evaluate v9 wrapper-shell terminal results (.launchfail / .exit) for bound
-	// launches whose wrapper shell AND bound child agent are no longer alive.
-	if exitsOn && len(hostPending) > 0 && len(located.tmuxWraps) > 0 && w.mgr != nil && w.mgr.s != nil {
+	// Evaluate v9 wrapper-shell terminal results (.launchfail / .exit) AND
+	// invalidated surviving children that have now finally exited without .exit
+	// for bound launches belonging to the tmux server(s) scanned in this pass (P1-7, P1-8, P1-新4).
+	if exitsOn && len(hostPending) > 0 && w.mgr != nil && w.mgr.s != nil {
 		for _, pl := range hostPending {
 			if pl.state != store.PendingStateBound {
 				continue
 			}
-			wb := located.tmuxWraps[pl.exitTok]
-			if wb == nil || (wb.LaunchFail == nil && wb.Exit == nil) {
+			// P1-8: Never consume another tmux server's pending launch using this socket's scan.
+			if !serverWasScannedExact(pl.serverKey) {
 				continue
 			}
+			wb := located.tmuxWraps[pl.exitTok]
 			srv := pl.serverKey
 			srvPID, _, _ := strings.Cut(srv, ":")
 			if boundWrapperAliveByKey[tmuxPaneMatchKey(srv, pl.paneID)] || isWrapperChildAliveInScan(pl, wb, located.procs) {
 				continue
 			}
-			dec := evaluateWrapperExit(pl.shellPID, pl.shellStart, pl.bootID, pl.childPID, pl.childStart, wrapperBodyClass(pl.verifiedKind), pl.invalidated, wb.LaunchFail, wb.Exit)
+			hasTermFile := wb != nil && (wb.LaunchFail != nil || wb.Exit != nil)
+			invalidatedChildGone := !hasTermFile && pl.invalidated && pl.childPID > 0
+			if !hasTermFile && !invalidatedChildGone {
+				continue
+			}
+			var dec wrapperDecision
+			if hasTermFile {
+				dec = evaluateWrapperExit(pl.shellPID, pl.shellStart, pl.bootID, pl.childPID, pl.childStart, wrapperBodyClass(pl.verifiedKind), pl.invalidated, wb.LaunchFail, wb.Exit)
+			} else {
+				dec = wrapperDecision{
+					Ready:        true,
+					ExitAbnormal: false,
+					FailKind:     "exit_unknown",
+					ExitReason:   "wrapper_invalidated",
+					Confidence:   exitConfInferred,
+					Source:       "wrapper:unknown",
+				}
+			}
 			if !dec.Ready {
 				continue
 			}
+			exitSig := ""
+			if dec.ExitCode != nil {
+				exitSig = wrapperSignalHintForExitCode(*dec.ExitCode)
+			}
+			// P1-新4: For forwarding launchers (e.g. npm Codex sh -> node -> codex)
+			// where no exit code is adopted (dec.ExitCode == nil), allow matching the
+			// tracker's descendant agent record on the same (server, pane, shellPID)
+			// so only a single non-abnormal unknown exit record is persisted.
+			allowDesc := pl.verifiedKind == string(wrapperBodyLauncher) && dec.ExitCode == nil
 			plIdent := tmuxPendingIdentity{
-				ServerKey:  srv,
-				PaneID:     pl.paneID,
-				PanePID:    pl.panePID,
-				PaneStart:  pl.paneStart,
-				ChildPID:   pl.childPID,
-				ChildStart: pl.childStart,
+				ServerKey:       srv,
+				PaneID:          pl.paneID,
+				PanePID:         pl.panePID,
+				PaneStart:       pl.paneStart,
+				ChildPID:        pl.childPID,
+				ChildStart:      pl.childStart,
+				AllowDescendant: allowDesc,
 			}
 			upgradedQueued := false
 			for idx := range exitedPersistJobs {
@@ -6624,7 +6894,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				}
 				wasAbnormal := qr.ExitAbnormal
 				qr.ExitCode = cloneIntPtr(dec.ExitCode)
-				qr.ExitSignal = ""
+				qr.ExitSignal = exitSig
 				qr.ExitReason = dec.ExitReason
 				qr.ExitAbnormal = dec.ExitAbnormal
 				qr.FailKind = dec.FailKind
@@ -6649,7 +6919,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				continue
 			}
 			instID := pl.instanceID
-			if recentID, found := w.mgr.s.exitedAgents.findMatchingRecentForPaneWithChild(pl.ownerID, pl.hostID, store.PersistTmux, srv, pl.paneID, pl.panePID, pl.paneStart, pl.childPID, pl.childStart, pl.launchedAt-5000); found {
+			if recentID, found := w.mgr.s.exitedAgents.findMatchingRecentForPaneWithIdentity(pl.ownerID, pl.hostID, store.PersistTmux, plIdent, pl.launchedAt-5000); found {
 				instID = recentID
 			}
 			if instID == "" {
@@ -6678,6 +6948,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				Title:          pl.title,
 				Cwd:            pl.cwd,
 				ExitCode:       cloneIntPtr(dec.ExitCode),
+				ExitSignal:     exitSig,
 				ExitReason:     dec.ExitReason,
 				ExitAbnormal:   dec.ExitAbnormal,
 				FailKind:       dec.FailKind,
@@ -6852,8 +7123,9 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		for _, job := range exitedPersistJobs {
 			if mergedRec, changed, persisted := w.mgr.s.exitedAgents.recordExit(context.Background(), job.rec); persisted {
 				if job.tok != "" {
-					w.mgr.endPendingLaunch(context.Background(), job.tok)
-					confirmedDeleteSpecs = append(confirmedDeleteSpecs, wrapperTokenSpec{Token: job.tok, CacheDir: tokCacheDir[job.tok]})
+					if w.mgr.endPendingLaunchScoped(context.Background(), job.rec.OwnerID, job.rec.HostID, job.tok) {
+						confirmedDeleteSpecs = append(confirmedDeleteSpecs, wrapperTokenSpec{Token: job.tok, CacheDir: tokCacheDir[job.tok]})
+					}
 				}
 				if changed {
 					upgradedRecs = append(upgradedRecs, mergedRec)
@@ -7119,9 +7391,10 @@ func (m *tmuxWatchManager) syncExitedRecord(ownerID, hostID int64, rec store.Exi
 			if ex := ws.tracker.exited[rec.InstanceID]; ex != nil {
 				metaUpgraded := rec.Confidence > ex.confidence ||
 					(rec.Confidence == ex.confidence && rec.Seq > ex.seq && (rec.ExitCode != nil || rec.ExitSignal != ""))
+				reasonUpgraded := rec.Confidence == ex.confidence && rec.ExitReason != "" && ex.exitReason == ""
 				// Enforce monotonic round ordering (#6): never regress a watcher
 				// to an older round or revert seen within the same round.
-				if !metaUpgraded {
+				if !metaUpgraded && !reasonUpgraded {
 					if rec.Round > 0 && rec.Round < ex.round {
 						continue
 					}
@@ -7140,6 +7413,13 @@ func (m *tmuxWatchManager) syncExitedRecord(ownerID, hostID int64, rec store.Exi
 					ex.source = rec.Source
 					if rec.Seq > ex.seq {
 						ex.seq = rec.Seq
+					}
+				} else if reasonUpgraded {
+					// N3: Sync specific diagnostic unknown reason (e.g. npm_launcher,
+					// fast_exit, survivors) into watcher summary even on same confidence/seq.
+					ex.exitReason = rec.ExitReason
+					if rec.Source != "" && (ex.source == "" || ex.source == "tmux:inferred") {
+						ex.source = rec.Source
 					}
 				}
 				upgradedToAbnormal := metaUpgraded && rec.ExitAbnormal && !wasAbnormal
@@ -7265,7 +7545,7 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 		st     tmuxPaneState
 	}
 	var snaps []paneSnap
-	var serverPID, socketPath, sessionName, sessionID, hostCfg string
+	var serverPID, serverStart, socketPath, sessionName, sessionID, hostCfg string
 	var hostKey tmuxHostKey
 	seenPane := map[string]bool{}
 	if w != nil {
@@ -7285,6 +7565,7 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 				}
 			}
 			serverPID = ws.tracker.serverPID
+			serverStart = ws.tracker.serverStart
 			socketPath = ws.tracker.socketPath
 			sessionName = ws.tracker.sessionName
 			sessionID = ws.tracker.sessionID
@@ -7309,86 +7590,99 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 	if socketPath == "" {
 		socketPath = sess.CurrentTmuxSocket()
 	}
+	closeSrvKey := tmuxServerIdentityKey(serverPID, serverStart)
 
-	// Ensure persisted pending launches are loaded before checking them (N14).
-	s.tmuxWatch.loadPendingLaunchesFromStore(context.Background(), sess.OwnerID, sess.HostID)
+	// Ensure persisted pending launches are loaded before checking them (N14, P1-9).
+	loadOK := s.tmuxWatch.loadPendingLaunchesFromStore(context.Background(), sess.OwnerID, sess.HostID)
 
-	// Also include any BOUND pending launches for this session that exited before
-	// the first watcher scan observed them (#9, P1-6: never synthesize from requested
-	// or unrelated empty-sessionID pending launches).
+	// Also include ONLY BOUND pending launches matching this exact tmux server
+	// identity and session (#9, P1-6, P1-8, P1-新3).
 	pendingByTok := map[string]*tmuxPendingLaunch{}
 	var keepTokens []string
-	s.tmuxWatch.mu.Lock()
-	for _, pl := range s.tmuxWatch.pendingLaunches {
-		if pl.ownerID != sess.OwnerID || pl.hostID != sess.HostID {
-			continue
-		}
-		if pl.state != store.PendingStateEnded {
-			keepTokens = append(keepTokens, pl.exitTok)
-		}
-		if pl.state != store.PendingStateBound || pl.paneID == "" {
-			continue
-		}
-		if sessionID != "" {
-			if pl.sessionID != sessionID {
+	func() {
+		s.tmuxWatch.mu.Lock()
+		defer s.tmuxWatch.mu.Unlock()
+		for _, pl := range s.tmuxWatch.pendingLaunches {
+			if pl.ownerID != sess.OwnerID || pl.hostID != sess.HostID {
 				continue
 			}
-		} else {
-			if sessionName == "" || pl.muxSession != sessionName {
+			if pl.state != store.PendingStateEnded {
+				keepTokens = append(keepTokens, pl.exitTok)
+			}
+			if pl.state != store.PendingStateBound || pl.paneID == "" {
 				continue
 			}
-		}
-		cp := *pl
-		pendingByTok[pl.exitTok] = &cp
-		if seenPane[pl.paneID] {
-			// Attach token to matching snapshot if missing.
-			for i := range snaps {
-				if snaps[i].paneID == pl.paneID && snaps[i].st.exitTok == "" {
-					snaps[i].st.exitTok = pl.exitTok
+			// P1-新3 / P1-8: Strict multi-server isolation by full serverKey (pid:start).
+			if closeSrvKey != "" && pl.serverKey != "" && !tmuxServerIdentitiesMatch(pl.serverKey, closeSrvKey) {
+				continue
+			}
+			if closeSrvKey == "" && pl.serverKey != "" {
+				// Cannot prove this bound launch belongs to the closing server: skip.
+				continue
+			}
+			if sessionID != "" {
+				if pl.sessionID != sessionID {
+					continue
+				}
+			} else {
+				if sessionName == "" || pl.muxSession != sessionName {
+					continue
 				}
 			}
-			continue
-		}
-		instID := pl.instanceID
-		if instID == "" {
-			srv := pl.serverKey
-			if srv == "" {
-				srv = serverPID
+			cp := *pl
+			pendingByTok[pl.exitTok] = &cp
+			if seenPane[pl.paneID] {
+				// Attach token to matching snapshot if missing.
+				for i := range snaps {
+					if snaps[i].paneID == pl.paneID && snaps[i].st.exitTok == "" {
+						snaps[i].st.exitTok = pl.exitTok
+					}
+				}
+				continue
 			}
-			instID = exitedAgentInstanceID(
-				s, sess.OwnerID, sess.HostID, store.PersistTmux,
-				srv, pl.paneID, tmuxProcIdentityKey(pl.childPID, pl.childStart, pl.panePID, pl.paneStart),
-			)
+			instID := pl.instanceID
+			if instID == "" {
+				srv := pl.serverKey
+				if srv == "" {
+					srv = serverPID
+				}
+				instID = exitedAgentInstanceID(
+					s, sess.OwnerID, sess.HostID, store.PersistTmux,
+					srv, pl.paneID, tmuxProcIdentityKey(pl.childPID, pl.childStart, pl.panePID, pl.paneStart),
+				)
+			}
+			snaps = append(snaps, paneSnap{
+				paneID: pl.paneID,
+				st: tmuxPaneState{
+					instanceID: instID,
+					exitTok:    pl.exitTok,
+					serverPID:  pl.serverKey,
+					panePID:    pl.panePID,
+					pid:        pl.childPID,
+					start:      pl.childStart,
+					agent:      pl.agent,
+					lastTitle:  pl.title,
+					lastCwd:    pl.cwd,
+					lastWindow: pl.muxSession,
+					round:      1,
+				},
+			})
+			seenPane[pl.paneID] = true
 		}
-		snaps = append(snaps, paneSnap{
-			paneID: pl.paneID,
-			st: tmuxPaneState{
-				instanceID: instID,
-				exitTok:    pl.exitTok,
-				serverPID:  pl.serverKey,
-				panePID:    pl.panePID,
-				pid:        pl.childPID,
-				start:      pl.childStart,
-				agent:      pl.agent,
-				lastTitle:  pl.title,
-				lastCwd:    pl.cwd,
-				lastWindow: pl.muxSession,
-				round:      1,
-			},
-		})
-		seenPane[pl.paneID] = true
-	}
-	// Also populate pendingByTok for any tracker snap that already had an exitTok
-	// attached (even if its sessionID differed slightly after a rename).
-	for _, ps := range snaps {
-		if ps.st.exitTok != "" && pendingByTok[ps.st.exitTok] == nil {
-			if pl := s.tmuxWatch.pendingLaunches[ps.st.exitTok]; pl != nil && pl.ownerID == sess.OwnerID && pl.hostID == sess.HostID {
-				cp := *pl
-				pendingByTok[ps.st.exitTok] = &cp
+		// P1-6 / P1-新3: Only hydrate pendingByTok for tracker snaps whose token is
+		// BOUND and belongs to the same tmux server (never bypassing bound/server filters).
+		for _, ps := range snaps {
+			if ps.st.exitTok != "" && pendingByTok[ps.st.exitTok] == nil {
+				if pl := s.tmuxWatch.pendingLaunches[ps.st.exitTok]; pl != nil &&
+					pl.ownerID == sess.OwnerID && pl.hostID == sess.HostID &&
+					pl.state == store.PendingStateBound &&
+					(closeSrvKey == "" || pl.serverKey == "" || tmuxServerIdentitiesMatch(pl.serverKey, closeSrvKey)) {
+					cp := *pl
+					pendingByTok[ps.st.exitTok] = &cp
+				}
 			}
 		}
-	}
-	s.tmuxWatch.mu.Unlock()
+	}()
 
 	if len(snaps) == 0 {
 		return
@@ -7414,7 +7708,8 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 	exitFiles := map[string]tmuxExitFileRecord{}
 	wrapBundles := map[string]*wrapperTokenBundle{}
 	liveCheckOK := false
-	checkCmd := tmuxCheckLiveAndReadExitTokenSpecsCommand(socketPath, sessionID, readSpecs, nil, keepTokens)
+	probedSrvKey := ""
+	checkCmd := tmuxCheckLiveAndReadExitTokenSpecsCommandWithCleanup(socketPath, sessionID, readSpecs, nil, keepTokens, loadOK)
 	cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	res, err := sshx.Exec(cctx, client, checkCmd, 64<<10, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})
 	cancel()
@@ -7426,6 +7721,10 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 		for _, field := range strings.Split(string(res.Out), "\x00") {
 			if field == "tmuxlive_ok=1" {
 				liveCheckOK = true
+			} else if raw, ok := strings.CutPrefix(field, "tmuxlive_srv="); ok {
+				if p, st, ok2 := strings.Cut(strings.TrimSpace(raw), ":"); ok2 && isDigits(p) {
+					probedSrvKey = tmuxServerIdentityKey(p, st)
+				}
 			} else if raw, ok := strings.CutPrefix(field, "tmuxlive="); ok {
 				livePanes = parseTmuxLiveCheck(raw)
 			} else if raw, ok := strings.CutPrefix(field, "tmuxexits="); ok {
@@ -7442,9 +7741,16 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 			}
 		}
 	}
-	if !liveCheckOK && len(exitFiles) == 0 && len(wrapBundles) == 0 {
+	hasTerminalWrap := false
+	for _, wb := range wrapBundles {
+		if wb != nil && (wb.LaunchFail != nil || wb.Exit != nil) {
+			hasTerminalWrap = true
+			break
+		}
+	}
+	if !liveCheckOK && len(exitFiles) == 0 && !hasTerminalWrap {
 		// Could not confirm pane disappearance (e.g. unresolved sessionID or failed
-		// tmux probe): treat as unknown rather than assuming exit (#12).
+		// tmux probe) and no explicit terminal files exist: treat as unknown (#12, P1-新3).
 		return
 	}
 
@@ -7466,28 +7772,46 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 		pl := pendingByTok[st.exitTok]
 		wb := wrapBundles[st.exitTok]
 
-		// P1-7: If the wrapper shell exited early while the bound child agent is
-		// still alive, mark invalidated and do NOT emit a premature exit record.
+		// P1-新3 / P1-8: If the live probe reported the actual server identity and
+		// it does not match pl.serverKey, skip to avoid touching another server's launch.
+		if pl != nil && probedSrvKey != "" && pl.serverKey != "" && !tmuxServerIdentitiesMatch(pl.serverKey, probedSrvKey) {
+			continue
+		}
+
+		// P1-7 / P1-新3: If the bound child agent is still alive, ONLY mark
+		// invalidated when liveCheckOK actually proved the pane vanished on the
+		// target server; if liveCheckOK is false, do NOT invalidate or emit exit!
 		if pl != nil && isWrapperChildAliveInScan(pl, wb, nil) {
-			var invRec *store.ExitedPendingLaunch
-			s.tmuxWatch.mu.Lock()
-			if livePL := s.tmuxWatch.pendingLaunches[pl.exitTok]; livePL != nil {
-				livePL.invalidated = true
-				livePL.invalidatedDirty = true
-				r := livePL.toStoreRecord()
-				invRec = &r
+			if !liveCheckOK {
+				continue
 			}
-			s.tmuxWatch.mu.Unlock()
-			if invRec != nil && s.store != nil {
+			var invReq *pendingPersistReq
+			func() {
+				s.tmuxWatch.mu.Lock()
+				defer s.tmuxWatch.mu.Unlock()
+				if livePL := s.tmuxWatch.pendingLaunches[pl.exitTok]; livePL != nil {
+					livePL.invalidated = true
+					livePL.invalidatedDirty = true
+					livePL.invalidatedGen++
+					invReq = &pendingPersistReq{
+						rec:         livePL.toStoreRecord(),
+						invalidated: true,
+						invGen:      livePL.invalidatedGen,
+					}
+				}
+			}()
+			if invReq != nil && s.store != nil {
 				uctx, ucancel := context.WithTimeout(context.Background(), 2*time.Second)
-				uerr := s.store.UpsertExitedPendingLaunch(uctx, *invRec)
+				uerr := s.store.UpsertExitedPendingLaunch(uctx, invReq.rec)
 				ucancel()
 				if uerr == nil {
-					s.tmuxWatch.mu.Lock()
-					if livePL := s.tmuxWatch.pendingLaunches[pl.exitTok]; livePL != nil {
-						livePL.invalidatedDirty = false
-					}
-					s.tmuxWatch.mu.Unlock()
+					func() {
+						s.tmuxWatch.mu.Lock()
+						defer s.tmuxWatch.mu.Unlock()
+						if livePL := s.tmuxWatch.pendingLaunches[pl.exitTok]; livePL != nil && livePL.invalidatedGen == invReq.invGen {
+							livePL.invalidatedDirty = false
+						}
+					}()
 				}
 			}
 			continue
@@ -7512,6 +7836,10 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 				winName = fmt.Sprintf("window %d", st.lastWinIdx)
 			}
 			pIdx := st.lastPaneIdx
+			exitSig := ""
+			if dec.ExitCode != nil {
+				exitSig = wrapperSignalHintForExitCode(*dec.ExitCode)
+			}
 			rec := store.ExitedAgent{
 				OwnerID:        sess.OwnerID,
 				HostID:         sess.HostID,
@@ -7536,6 +7864,7 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 				AgentSession:   st.sid,
 				TerminalID:     tmuxTerminalID(srv, ps.paneID, &convoProc{agent: st.agent, pid: pl.childPID, start: pl.childStart}),
 				ExitCode:       cloneIntPtr(dec.ExitCode),
+				ExitSignal:     exitSig,
 				ExitReason:     dec.ExitReason,
 				ExitAbnormal:   dec.ExitAbnormal,
 				FailKind:       dec.FailKind,
@@ -7548,8 +7877,9 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 			}
 			if _, _, persisted := s.exitedAgents.recordExit(context.Background(), rec); persisted {
 				recordedAny = true
-				s.tmuxWatch.endPendingLaunch(context.Background(), pl.exitTok)
-				persistedSpecs = append(persistedSpecs, wrapperTokenSpec{Token: pl.exitTok, CacheDir: pl.cacheDir})
+				if s.tmuxWatch.endPendingLaunchScoped(context.Background(), sess.OwnerID, sess.HostID, pl.exitTok) {
+					persistedSpecs = append(persistedSpecs, wrapperTokenSpec{Token: pl.exitTok, CacheDir: pl.cacheDir})
+				}
 			}
 			continue
 		}
@@ -7708,7 +8038,7 @@ func isWrapperChildAliveInScan(pl *tmuxPendingLaunch, wb *wrapperTokenBundle, pr
 		return false
 	}
 	if wb != nil && wb.ChildPID > 0 && wb.ChildProbe != nil && wb.ChildProbe.ChildPID == wb.ChildPID {
-		if wb.ChildProbe.ChildStart > 0 && (pl.shellStart <= 0 || wb.ChildProbe.ChildStart >= pl.shellStart) {
+		if wb.ChildProbe.ChildStart > 0 && (wb.ChildStart <= 0 || wb.ChildProbe.ChildStart == wb.ChildStart) && (pl.shellStart <= 0 || wb.ChildProbe.ChildStart >= pl.shellStart) {
 			if pl.bootID == "" || wb.ChildProbe.HostBootID == "" || wb.ChildProbe.HostBootID == pl.bootID {
 				return true
 			}

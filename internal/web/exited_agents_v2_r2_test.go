@@ -197,7 +197,7 @@ func TestR2_11_FallbackCleanupRequiresPositivePersistenceConfirmation(t *testing
 
 		us := "\x1f"
 		anchor := strings.Join([]string{sock, "910", "$0", "anchor", "1", "@0", "0", "sh", "1", "0", "0", "%0", "0", "100", "/dev/pts/0", "sh", "/home/dev", "1", "0", "0", "devbox", "1700000000", "sh"}, us)
-		exitLine := fmt.Sprintf("v9\texit\t%s\t911\t1000\t%s\t912\t7\t0\t%d\n", tok, bootID, now.Unix())
+		exitLine := fmt.Sprintf("v9\texit\t%s\t911\t1000\t%s\t912\t7\t0\t%d\t1050\t1005\n", tok, bootID, now.Unix())
 		h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
 			return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00tmuxwrap=%s\x00", now.Unix(), anchor, exitLine)), nil
 		}

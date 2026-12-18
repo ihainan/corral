@@ -278,6 +278,7 @@ func (s *Server) verifyCompletedNewAgentRun(ctx context.Context, sess *term.Sess
 			return "gone", res
 		case "found":
 			s.newAgents.clearUncertainForRun(who, run)
+			delete(out, "unconfirmed")
 			if ps, ok := out["prompt_sent"].(bool); ok && !ps && run.prompt != "" {
 				out["prompt"] = run.prompt
 			}

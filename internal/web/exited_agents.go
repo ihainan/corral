@@ -305,6 +305,10 @@ func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteT
 }
 
 func tmuxCheckLiveAndReadExitTokenSpecsCommand(sock, sid string, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
+	return tmuxCheckLiveAndReadExitTokenSpecsCommandWithCleanup(sock, sid, readSpecs, deleteSpecs, keepTokens, true)
+}
+
+func tmuxCheckLiveAndReadExitTokenSpecsCommandWithCleanup(sock, sid string, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string, allowOrphanCleanup bool) string {
 	sock = sanitizeTmuxSocketArg(sock)
 	var b strings.Builder
 	b.WriteString(agentExtraPathSh)
@@ -319,6 +323,8 @@ func tmuxCheckLiveAndReadExitTokenSpecsCommand(sock, sid string, readSpecs, dele
 	b.WriteString("_corral_lp=$(tcmd list-panes -a -F \"#{pane_id}${_corral_us}#{pane_dead}${_corral_us}#{pane_dead_status}${_corral_us}#{pane_dead_signal}${_corral_us}#{pane_pid}${_corral_us}#{session_id}\" 2>&1) || _corral_lp_rc=$?\n")
 	b.WriteString("if [ \"$_corral_lp_rc\" -eq 0 ]; then\n")
 	b.WriteString("  printf 'tmuxlive_ok=1\\0'\n")
+	b.WriteString("  _corral_srv=$(tcmd display-message -p '#{pid}:#{start_time}' 2>/dev/null || true)\n")
+	b.WriteString("  [ -n \"$_corral_srv\" ] && printf 'tmuxlive_srv=%s\\0' \"$_corral_srv\"\n")
 	b.WriteString("  [ -n \"$_corral_lp\" ] && printf 'tmuxlive=%s\\0' \"$_corral_lp\"\n")
 	b.WriteString("elif [ \"$_corral_lp_rc\" -eq 1 ]; then\n")
 	b.WriteString("  case \"$_corral_lp\" in\n")
@@ -333,6 +339,8 @@ func tmuxCheckLiveAndReadExitTokenSpecsCommand(sock, sid string, readSpecs, dele
 		b.WriteString(quoteShellFixed(sid))
 		b.WriteString("; then\n")
 		b.WriteString("        printf 'tmuxlive_ok=1\\0'\n")
+		b.WriteString("        _corral_srv=$(tcmd display-message -p '#{pid}:#{start_time}' 2>/dev/null || true)\n")
+		b.WriteString("        [ -n \"$_corral_srv\" ] && printf 'tmuxlive_srv=%s\\0' \"$_corral_srv\"\n")
 		b.WriteString("      fi\n")
 	} else {
 		b.WriteString("      :\n")
@@ -340,7 +348,7 @@ func tmuxCheckLiveAndReadExitTokenSpecsCommand(sock, sid string, readSpecs, dele
 	b.WriteString("      ;;\n")
 	b.WriteString("  esac\n")
 	b.WriteString("fi\n")
-	if sn := tmuxReadExitTokenSpecsSnippet(readSpecs, deleteSpecs, keepTokens); sn != "" {
+	if sn := wrapperReadAndProbeTokenSpecsSnippetWithCleanup(readSpecs, deleteSpecs, keepTokens, allowOrphanCleanup); sn != "" {
 		b.WriteString(sn)
 		b.WriteByte('\n')
 	}
@@ -361,7 +369,8 @@ func tmuxDeleteExitTokenSpecsCommand(deleteSpecs []wrapperTokenSpec, keepTokens 
 	if len(dels) == 0 {
 		return ""
 	}
-	sn := tmuxReadExitTokenSpecsSnippet(nil, dels, keepTokens)
+	// Delete-only commands never run 7-day orphan pruning (Review P1-9).
+	sn := wrapperReadAndProbeTokenSpecsSnippetWithCleanup(nil, dels, keepTokens, false)
 	return "/bin/sh -c " + quoteShellFixed(sn)
 }
 
@@ -1051,6 +1060,14 @@ func (m *exitedAgentManager) recordExit(ctx context.Context, in store.ExitedAgen
 				}
 			} else if in.ExitAbnormal && !r.ExitAbnormal {
 				shouldReplaceExit = true
+			} else if r.ExitReason == "" && in.ExitReason != "" {
+				// N3: Enrich same-confidence inferred unknown exits with specific
+				// diagnostic reason (e.g. npm_launcher, fast_exit, survivors).
+				r.ExitReason = in.ExitReason
+				if in.Source != "" && (r.Source == "" || r.Source == "tmux:inferred") {
+					r.Source = in.Source
+				}
+				changed = true
 			}
 		}
 
@@ -1472,12 +1489,13 @@ func (m *exitedAgentManager) keptIDsForHost(ownerID, hostID int64) map[string]bo
 
 // tmuxPendingIdentity represents a pending tmux launch's process & server identity.
 type tmuxPendingIdentity struct {
-	ServerKey  string // "<serverPID>" or "<serverPID>:<serverStart>"
-	PaneID     string
-	PanePID    int64
-	PaneStart  int64
-	ChildPID   int64
-	ChildStart int64
+	ServerKey       string // "<serverPID>" or "<serverPID>:<serverStart>"
+	PaneID          string
+	PanePID         int64
+	PaneStart       int64
+	ChildPID        int64
+	ChildStart      int64
+	AllowDescendant bool // ONLY true for forwarding launchers (e.g. npm_launcher) deduplicating non-abnormal unknown exits (P1-新4)
 }
 
 // tmuxRecordIdentity represents a tracked live pane, queued exit, or persisted
@@ -1557,7 +1575,7 @@ func tmuxPendingMatchesIdentity(pl tmuxPendingIdentity, cand tmuxRecordIdentity)
 			}
 		}
 	}
-	if pl.ChildPID > 0 && cand.ProcPID > 0 {
+	if !pl.AllowDescendant && pl.ChildPID > 0 && cand.ProcPID > 0 {
 		if cand.ProcPID != pl.ChildPID {
 			return false
 		}
@@ -1579,16 +1597,19 @@ func (m *exitedAgentManager) findMatchingRecentForPane(ownerID, hostID int64, ba
 }
 
 func (m *exitedAgentManager) findMatchingRecentForPaneWithChild(ownerID, hostID int64, backend, serverKey, paneID string, panePID, paneStart, childPID, childStart, sinceMs int64) (string, bool) {
-	if m == nil || ownerID <= 0 || hostID <= 0 || paneID == "" {
-		return "", false
-	}
-	plID := tmuxPendingIdentity{
+	return m.findMatchingRecentForPaneWithIdentity(ownerID, hostID, backend, tmuxPendingIdentity{
 		ServerKey:  serverKey,
 		PaneID:     paneID,
 		PanePID:    panePID,
 		PaneStart:  paneStart,
 		ChildPID:   childPID,
 		ChildStart: childStart,
+	}, sinceMs)
+}
+
+func (m *exitedAgentManager) findMatchingRecentForPaneWithIdentity(ownerID, hostID int64, backend string, plID tmuxPendingIdentity, sinceMs int64) (string, bool) {
+	if m == nil || ownerID <= 0 || hostID <= 0 || plID.PaneID == "" {
+		return "", false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -2503,6 +2503,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         herdrFresh: herdrFreshRef.current && isMuxForegroundFresh(herdrFgFreshRef.current),
         tmux: tmuxMetaRef.current,
         tmuxFresh: tmuxFreshRef.current && isMuxForegroundFresh(tmuxFgFreshRef.current),
+        exitedAgentsEnabled: !!boot.exited_agents,
       })
     const plan = planComposerSend(text, submit, !!term.modes.bracketedPasteMode, currentMultilineCtx())
     if (new TextEncoder().encode(plan.payload).length > 4 << 20) {

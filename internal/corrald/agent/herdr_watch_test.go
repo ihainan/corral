@@ -1651,3 +1651,96 @@ func TestP1_11_HerdrWatchRejectsIncompleteSnapshot(t *testing.T) {
 		t.Fatalf("expected non-nil Panes and Workspaces slices, got %+v", snap)
 	}
 }
+
+// P1-新8: Repeated incomplete snapshots (missing/null panes or workspaces)
+// persisting past snapshotFailGrace (30s) must NEVER trigger emitAllGone; the
+// monitor preserves the last trusted snapshot and resumes normal diffing once
+// valid snapshots return.
+func TestP1New8_RepeatedIncompleteSnapshotsNeverEmitAllGone(t *testing.T) {
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "sample-project"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude", Label: "alpha", TerminalID: "t-1", StateSeq: 1},
+		},
+	})
+	uid := uint32(os.Geteuid())
+	val := NewPathValidator(t.TempDir(), uid, "/proc")
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader("/proc")
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	var clockMu sync.Mutex
+	curNow := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nowFn, 5*time.Millisecond, 10*time.Millisecond)
+	mon.safetyTick = 15 * time.Millisecond
+	mon.snapshotFailGrace = 40 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Switch fake herdr to return incomplete snapshots (missing workspaces) AND
+	// close the event stream so both in-loop safetyTick and watchSocket reconnect
+	// paths encounter errIncompleteHerdrSnapshot across > 60s of clock time.
+	fh.mu.Lock()
+	fh.rawSnapshot = json.RawMessage(`{"panes":[]}`)
+	for _, c := range fh.subConn {
+		_ = c.Close()
+	}
+	fh.subConn = nil
+	fh.mu.Unlock()
+
+	for i := 0; i < 6; i++ {
+		time.Sleep(20 * time.Millisecond)
+		clockMu.Lock()
+		curNow = curNow.Add(15 * time.Second) // total +90s >> 30s default and 40ms custom grace
+		clockMu.Unlock()
+	}
+
+	// Must NOT have emitted any "gone" event.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("P1-新8: repeated incomplete snapshots must NOT emit gone/status event, got %+v", ev)
+	default:
+	}
+
+	// Restore valid snapshot with pane transitioned to blocked: prev was preserved,
+	// so the monitor must diff working -> blocked cleanly.
+	fh.mu.Lock()
+	fh.rawSnapshot = nil
+	fh.mu.Unlock()
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "sample-project"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "blocked", Agent: "claude", Label: "alpha", TerminalID: "t-1", StateSeq: 2},
+		},
+	}, "Approve?")
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.From != "working" || ev.To != "blocked" {
+			t.Fatalf("expected working->blocked after recovery from incomplete snapshots, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for transition after recovery from incomplete snapshots")
+	}
+}

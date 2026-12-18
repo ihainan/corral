@@ -13,45 +13,70 @@ function transpileToDataUrl(relPath, replacements = []) {
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
 
-// 1. P1-12: composerMultiline fail-closed on empty tmux focused_cmd, wrapper sh + verified fg agent allowed.
+// 1. P1-12 & P1-新7: composerMultiline Flag-ON wrapper rules + Flag-OFF exact baseline b2267e81 parity.
 {
   const sendTextUrl = transpileToDataUrl('../src/terminal/sendText.ts')
   const { planComposerSend, composerMultilineContext } = await import(
     transpileToDataUrl('../src/terminal/composerMultiline.ts', [[/['"]\.\/sendText['"]/, JSON.stringify(sendTextUrl)]])
   )
 
-  const emptyCmdWithAgent = composerMultilineContext({
+  // Flag ON (exitedAgentsEnabled: true): fail-closed on empty tmux focused_cmd, allow wrapper sh + verified fg agent.
+  const emptyCmdWithAgentOn = composerMultilineContext({
     persistence: 'tmux',
     tmux: { t: 'tmux', focused_cmd: '', focused_agent: 'claude' },
     tmuxFresh: true,
+    exitedAgentsEnabled: true,
   })
   assert.equal(
-    planComposerSend('line 1\nline 2', true, true, emptyCmdWithAgent).needsConfirm,
+    planComposerSend('line 1\nline 2', true, true, emptyCmdWithAgentOn).needsConfirm,
     true,
-    'P1-12: tmux empty focused_cmd MUST require confirmation even if focused_agent is set',
+    'P1-12 (Flag ON): tmux empty focused_cmd MUST require confirmation even if focused_agent is set',
   )
 
-  const bareSh = composerMultilineContext({
+  const bareShOn = composerMultilineContext({
     persistence: 'tmux',
     tmux: { t: 'tmux', focused_cmd: 'sh', focused_agent: '' },
     tmuxFresh: true,
+    exitedAgentsEnabled: true,
   })
   assert.equal(
-    planComposerSend('line 1\nline 2', true, true, bareSh).needsConfirm,
+    planComposerSend('line 1\nline 2', true, true, bareShOn).needsConfirm,
     true,
-    'P1-12: bare tmux sh without verified foreground agent MUST require confirmation',
+    'P1-12 (Flag ON): bare tmux sh without verified foreground agent MUST require confirmation',
   )
 
-  const wrappedFgAgent = composerMultilineContext({
+  const wrappedFgAgentOn = composerMultilineContext({
     persistence: 'tmux',
     tmux: { t: 'tmux', focused_cmd: 'sh', focused_agent: 'codex' },
     tmuxFresh: true,
+    exitedAgentsEnabled: true,
   })
   assert.equal(
-    planComposerSend('line 1\nline 2', true, true, wrappedFgAgent).needsConfirm,
+    planComposerSend('line 1\nline 2', true, true, wrappedFgAgentOn).needsConfirm,
     false,
-    'P1-12: tmux wrapper sh with verified foreground agent codex does not require confirmation',
+    'P1-12 (Flag ON): tmux wrapper sh with verified foreground agent codex does not require confirmation',
   )
+
+  // Flag OFF (default, exitedAgentsEnabled: false/omitted): MUST match baseline b2267e81 row-for-row!
+  for (const tc of [
+    { cmd: 'sh', agent: 'codex', wantConfirm: true },
+    { cmd: '', agent: 'codex', wantConfirm: false },
+    { cmd: 'codex', agent: '', wantConfirm: false },
+    { cmd: 'node', agent: '', wantConfirm: true },
+    { cmd: 'sh', agent: '', wantConfirm: true },
+  ]) {
+    const ctxOff = composerMultilineContext({
+      persistence: 'tmux',
+      tmux: { t: 'tmux', focused_cmd: tc.cmd, focused_agent: tc.agent },
+      tmuxFresh: true,
+      exitedAgentsEnabled: false,
+    })
+    assert.equal(
+      planComposerSend('line 1\nline 2', true, true, ctxOff).needsConfirm,
+      tc.wantConfirm,
+      `P1-新7 (Flag OFF baseline): cmd=${JSON.stringify(tc.cmd)} agent=${JSON.stringify(tc.agent)} must have needsConfirm=${tc.wantConfirm}`,
+    )
+  }
 }
 
 // 2. N2: reconcileAgentStatus must treat backend herdrExited=true, herdrExitAbnormal=false as authoritative,
@@ -116,7 +141,10 @@ function transpileToDataUrl(relPath, replacements = []) {
   assert.match(convoSrc, /7:\s*'SIGBUS'/, 'N3: EXIT_CODE_SIGNAL_NAMES must include 7: SIGBUS (exit code 135)')
   assert.match(convoSrc, /unknownExitWhy\(agent\.exitUnknownReason\)/, 'N3: unknown exit reason must be rendered visibly in Conversation.tsx')
 
-  // N3: Verify all unknown exit reason i18n keys exist in BOTH zh-CN and en.
+  // N3 & P2-新1: Verify all unknown exit reason & fast-exit i18n keys exist in BOTH zh-CN and en.
+  const newAgentSrc = readFileSync(fileURLToPath(new URL('../src/terminal/newAgent.tsx', import.meta.url)), 'utf8')
+  assert.match(newAgentSrc, /if \(r\.unconfirmed\)/, 'P2-新1: newAgent.tsx must handle r.unconfirmed without clearing uncertainRec')
+  assert.match(newAgentSrc, /if \(r\.exited\)/, 'P2-新1: newAgent.tsx must handle r.exited without trying to open a vanished session')
   for (const key of [
     'agents.exitedUnknownSendWithReason',
     'convo.status.exitedUnknownWithReason',
@@ -126,6 +154,8 @@ function transpileToDataUrl(relPath, replacements = []) {
     'convo.exitUnknownReason.survivors',
     'convo.exitUnknownReason.wrapper_invalidated',
     'convo.exitUnknownReason.default',
+    'newAgent.exitedFast',
+    'newAgent.exitedAbnormal',
   ]) {
     const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) || []
     assert.equal(matches.length, 2, `N3: i18n key ${key} must exist in both zh-CN and en (found ${matches.length})`)

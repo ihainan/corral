@@ -418,6 +418,11 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 			paneFgCwd[p.ID] = p.ForegroundCwd
 		}
 		if trackExits {
+			if p.WorkspaceID != "" {
+				if _, ok := idx[p.WorkspaceID]; !ok {
+					out.incompleteSnap = true
+				}
+			}
 			if p.TerminalID != "" {
 				paneTermID[p.ID] = p.TerminalID
 			}
@@ -440,6 +445,9 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 	for _, p := range agents {
 		i, ok := idx[p.WorkspaceID]
 		if !ok {
+			if trackExits && p.WorkspaceID != "" {
+				out.incompleteSnap = true
+			}
 			continue
 		}
 		if p.ForegroundCwd == "" {

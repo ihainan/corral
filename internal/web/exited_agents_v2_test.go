@@ -530,7 +530,7 @@ func TestV2_11_MissedPaneDiedHookPeriodicFallback(t *testing.T) {
 	if err := os.MkdirAll(exitsDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	exitLine := fmt.Sprintf("v9\texit\t%s\t4200\t1000\t%s\t4201\t7\t0\t%d\n", tok, bootID, exitedNow().Unix())
+	exitLine := fmt.Sprintf("v9\texit\t%s\t4200\t1000\t%s\t4201\t7\t0\t%d\t1050\t1005\n", tok, bootID, exitedNow().Unix())
 	if err := os.WriteFile(filepath.Join(exitsDir, tok+".exit"), []byte(exitLine), 0o600); err != nil {
 		t.Fatal(err)
 	}

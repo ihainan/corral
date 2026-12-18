@@ -69,14 +69,72 @@ func cleanSlashPath(p string) string {
 	return filepath.ToSlash(filepath.Clean(p))
 }
 
-func hasPathSuffix(p string, suffixes ...string) bool {
+// stripTrustedHomePrefix checks whether clean lies directly under a standard
+// user home root (/home/<user>/..., /Users/<user>/..., or /root/...) and
+// returns the home-relative path starting with "/". Rejects arbitrary prefixes
+// such as /tmp/fake/.local/bin/... (Review P1-4).
+func stripTrustedHomePrefix(p string) (string, bool) {
 	clean := cleanSlashPath(p)
-	for _, s := range suffixes {
-		if strings.HasSuffix(clean, s) {
+	if strings.HasPrefix(clean, "/root/") {
+		return clean[len("/root"):], true
+	}
+	for _, root := range []string{"/home/", "/Users/"} {
+		if !strings.HasPrefix(clean, root) {
+			continue
+		}
+		rest := clean[len(root):]
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 {
+			return "", false
+		}
+		user := rest[:slash]
+		if user == "." || user == ".." {
+			return "", false
+		}
+		return rest[slash:], true
+	}
+	return "", false
+}
+
+// isTrustedSystemOrHomeRoot rejects temporary/untrusted root prefixes like
+// /tmp, /var/tmp, /dev/shm when checking system or user package trees.
+func isTrustedSystemOrHomeRoot(p string) bool {
+	clean := cleanSlashPath(p)
+	if _, ok := stripTrustedHomePrefix(clean); ok {
+		return true
+	}
+	return strings.HasPrefix(clean, "/usr/") || strings.HasPrefix(clean, "/opt/")
+}
+
+func isExactPath(p string, candidates ...string) bool {
+	clean := cleanSlashPath(p)
+	for _, c := range candidates {
+		if clean == c {
 			return true
 		}
 	}
 	return false
+}
+
+func isTrustedHomeExact(p string, relCandidates ...string) bool {
+	rel, ok := stripTrustedHomePrefix(p)
+	if !ok {
+		return false
+	}
+	for _, c := range relCandidates {
+		if rel == c {
+			return true
+		}
+	}
+	return false
+}
+
+func isTrustedHomeUnderDir(p string, relDir string) bool {
+	rel, ok := stripTrustedHomePrefix(p)
+	if !ok || !strings.HasPrefix(relDir, "/") || !strings.HasSuffix(relDir, "/") {
+		return false
+	}
+	return strings.HasPrefix(rel, relDir) && len(rel) > len(relDir)
 }
 
 // hasPathDirSegments checks strict slash-delimited directory boundaries inside
@@ -180,15 +238,9 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if isNodeExe(exeReal) || isDisallowedShellExe(exeReal) {
 				return false
 			}
-			return hasPathDirSegments(exeReal, "/.local/share/claude/versions/") ||
-				hasPathDirSegments(exeReal, "/claude/versions/") ||
-				hasPathSuffix(exeReal,
-					"/.local/bin/claude",
-					"/.claude/local/claude",
-					"/usr/local/bin/claude",
-					"/opt/homebrew/bin/claude",
-					"/usr/bin/claude",
-				)
+			return isTrustedHomeUnderDir(exeReal, "/.local/share/claude/versions/") ||
+				isTrustedHomeExact(exeReal, "/.local/bin/claude", "/.claude/local/claude") ||
+				isExactPath(exeReal, "/usr/local/bin/claude", "/opt/homebrew/bin/claude", "/usr/bin/claude")
 		},
 	},
 	{
@@ -201,11 +253,12 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 				return false
 			}
 			entry := nodeEntryScript(cmdline)
-			if entry == "" {
+			if entry == "" || !isTrustedSystemOrHomeRoot(entry) {
 				return false
 			}
-			return strings.HasSuffix(entry, "/@anthropic-ai/claude-code/cli.js") ||
-				strings.HasSuffix(entry, "/@anthropic-ai/claude-code/bin/claude.js")
+			return hasPathDirSegments(entry, "/node_modules/@anthropic-ai/claude-code/") &&
+				(strings.HasSuffix(entry, "/@anthropic-ai/claude-code/cli.js") ||
+					strings.HasSuffix(entry, "/@anthropic-ai/claude-code/bin/claude.js"))
 		},
 	},
 	{
@@ -220,15 +273,10 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if filepath.Base(exeReal) != "codex" {
 				return false
 			}
-			return hasPathDirSegments(exeReal, "/@openai/codex/") ||
-				hasPathDirSegments(exeReal, "/codex/versions/") ||
-				hasPathSuffix(exeReal,
-					"/.local/bin/codex",
-					"/.cargo/bin/codex",
-					"/usr/local/bin/codex",
-					"/opt/homebrew/bin/codex",
-					"/usr/bin/codex",
-				)
+			return (isTrustedSystemOrHomeRoot(exeReal) && hasPathDirSegments(exeReal, "/node_modules/@openai/codex/")) ||
+				isTrustedHomeUnderDir(exeReal, "/.local/share/codex/versions/") ||
+				isTrustedHomeExact(exeReal, "/.local/bin/codex", "/.cargo/bin/codex") ||
+				isExactPath(exeReal, "/usr/local/bin/codex", "/opt/homebrew/bin/codex", "/usr/bin/codex")
 		},
 	},
 	{
@@ -243,16 +291,9 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if filepath.Base(exeReal) != "opencode" {
 				return false
 			}
-			return hasPathDirSegments(exeReal, "/.opencode/bin/") ||
-				hasPathDirSegments(exeReal, "/.local/share/opencode/versions/") ||
-				hasPathDirSegments(exeReal, "/opencode/versions/") ||
-				hasPathSuffix(exeReal,
-					"/.opencode/bin/opencode",
-					"/.local/bin/opencode",
-					"/usr/local/bin/opencode",
-					"/opt/homebrew/bin/opencode",
-					"/usr/bin/opencode",
-				)
+			return isTrustedHomeExact(exeReal, "/.opencode/bin/opencode", "/.local/bin/opencode") ||
+				isTrustedHomeUnderDir(exeReal, "/.local/share/opencode/versions/") ||
+				isExactPath(exeReal, "/usr/local/bin/opencode", "/opt/homebrew/bin/opencode", "/usr/bin/opencode")
 		},
 	},
 	{
@@ -267,14 +308,9 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if filepath.Base(exeReal) != "devin" {
 				return false
 			}
-			return hasPathDirSegments(exeReal, "/.local/share/devin/") ||
-				hasPathDirSegments(exeReal, "/devin/versions/") ||
-				hasPathSuffix(exeReal,
-					"/.local/bin/devin",
-					"/usr/local/bin/devin",
-					"/opt/homebrew/bin/devin",
-					"/usr/bin/devin",
-				)
+			return isTrustedHomeUnderDir(exeReal, "/.local/share/devin/") ||
+				isTrustedHomeExact(exeReal, "/.local/bin/devin") ||
+				isExactPath(exeReal, "/usr/local/bin/devin", "/opt/homebrew/bin/devin", "/usr/bin/devin")
 		},
 	},
 	{
@@ -290,16 +326,12 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if base != "agy" && base != "antigravity" {
 				return false
 			}
-			return hasPathDirSegments(exeReal, "/antigravity/") ||
-				hasPathDirSegments(exeReal, "/agy/versions/") ||
-				hasPathSuffix(exeReal,
-					"/.local/bin/agy",
-					"/.local/bin/antigravity",
-					"/usr/local/bin/agy",
-					"/usr/local/bin/antigravity",
-					"/opt/homebrew/bin/agy",
-					"/usr/bin/agy",
-				)
+			return isTrustedHomeUnderDir(exeReal, "/.local/share/antigravity/") ||
+				isTrustedHomeUnderDir(exeReal, "/.gemini/antigravity/") ||
+				isTrustedHomeUnderDir(exeReal, "/.local/share/agy/versions/") ||
+				isTrustedHomeExact(exeReal, "/.local/bin/agy", "/.local/bin/antigravity") ||
+				strings.HasPrefix(cleanSlashPath(exeReal), "/opt/antigravity/") ||
+				isExactPath(exeReal, "/usr/local/bin/agy", "/usr/local/bin/antigravity", "/opt/homebrew/bin/agy", "/usr/bin/agy")
 		},
 	},
 }
@@ -454,42 +486,51 @@ func verifyWrapperChildBodyWithMeta(agent string, probe *wrapperChildLiveProbe, 
 	if ver == "" {
 		ver = inferWrapperVersionFromPaths(exeReal, probe.Cmdline)
 	}
-	if ver == "" {
+	if ver == "" && !isNodeExe(exeReal) {
 		ver = inferWrapperVersionFromPath(metaReal)
 	}
 	return classifyWrapperChildBody(agent, exeReal, probe.Cmdline, ver)
 }
 
-// inferWrapperVersionFromPaths extracts a semver segment from exeReal or a Node
-// entrypoint script path (scanning all path segments, not just basename).
+// inferWrapperVersionFromPaths extracts a semver segment ONLY from a trusted
+// versioned installation leaf (versions/<ver> or versions/<ver>/<bin> or
+// versions/<ver>/bin/<bin>), never from arbitrary ancestor directories such as
+// /tmp/v2.1.348/... or nvm's /versions/node/v22.x/... (Review P1-4).
 func inferWrapperVersionFromPaths(exeReal string, cmdline []string) string {
-	if v := inferWrapperVersionFromPath(exeReal); v != "" {
-		return v
-	}
 	if isNodeExe(exeReal) {
-		if entry := nodeEntryScript(cmdline); entry != "" {
-			if v := inferWrapperVersionFromPath(entry); v != "" {
-				return v
-			}
-		}
+		// Node scripts must supply their package.json version (probe.PkgVersion or
+		// meta.Version); never infer agent version from Node's own install path.
+		return ""
 	}
-	return ""
+	return inferWrapperVersionFromPath(exeReal)
 }
 
-// inferWrapperVersionFromPath scans path segments from right to left for an
-// explicit semver segment (e.g. ".../claude/versions/2.1.76",
-// ".../codex/0.98.0/bin/codex", ".../devin/v1.4.0/devin").
+// inferWrapperVersionFromPath accepts ONLY an explicit `versions/<semver>` leaf
+// structure (`.../versions/<ver>`, `.../versions/<ver>/<bin>`, or
+// `.../versions/<ver>/bin/<bin>`). Arbitrary ancestor directory versions (such
+// as `/tmp/v2.1.348/fake/usr/bin/codex`) are strictly rejected (Review P1-4).
 func inferWrapperVersionFromPath(p string) string {
 	clean := cleanSlashPath(p)
 	if clean == "" {
 		return ""
 	}
 	segs := strings.Split(clean, "/")
-	for i := len(segs) - 1; i >= 0; i-- {
-		seg := segs[i]
-		if seg == "" {
+	n := len(segs)
+	// Candidate positions for <ver> immediately preceded by "versions":
+	//   n-1: .../versions/<ver>              (e.g. ~/.local/share/claude/versions/2.1.76)
+	//   n-2: .../versions/<ver>/<bin>        (e.g. ~/.local/share/codex/versions/0.118.0/codex)
+	//   n-3: .../versions/<ver>/bin/<bin>    (when segs[n-2] == "bin")
+	for _, idx := range []int{n - 1, n - 2, n - 3} {
+		if idx < 2 {
 			continue
 		}
+		if idx == n-3 && segs[n-2] != "bin" {
+			continue
+		}
+		if segs[idx-1] != "versions" {
+			continue
+		}
+		seg := segs[idx]
 		if _, _, _, ok := parseSemverTriple(seg); ok {
 			return strings.TrimPrefix(seg, "v")
 		}

@@ -73,7 +73,7 @@ func TestFix1_P0_1_EmptyCmdlineNoPanicAndWatcherLockSafety(t *testing.T) {
 	paneLine := strings.Join([]string{sock, "910", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "5100", "/dev/pts/1", "node", "/home/dev/sample-project", "1", "0", "0", "devbox", "1700000000", "p01-claude"}, us)
 	wrapRaw := strings.Join([]string{
 		fmt.Sprintf("v9\tchild\t%s\t5100\t20000\t%s\tclaude\t/usr/bin/claude\t/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js\t23212f75\t#!/usr/bin/env node\t%d\t20005\t2.1.76", tok, bootID, now.Unix()),
-		fmt.Sprintf("v9\tcpid\t%s\t5101", tok),
+		fmt.Sprintf("v9\tcpid\t%s\t5101\t20010", tok),
 		// Empty cmdline encoded as "-" (exact race when process exits between reading exe and cmdline).
 		fmt.Sprintf("v9\tcprobe\t%s\t5101\t5100\t20010\t/usr/bin/node\t-\t20000\t%s\t2.1.76", tok, bootID),
 	}, "\n") + "\n"
@@ -235,20 +235,32 @@ func TestFix1_P1_1_P1_2_JointHTTPLaunchWatcherSQLite(t *testing.T) {
 	})
 
 	// Subtest 3 (P1-2): Strict protocol channel parser rejects forged launchfail outside
-	// sentinel or with wrong token / wrong shell identity, and preserves unconfirmed outcome.
+	// sentinel, wrong token, missing created receipt, or duplicate outcome lines.
 	t.Run("strict_proto_rejects_forged_lines_and_handles_unconfirmed", func(t *testing.T) {
 		const tok = "c9012011122223333"
-		// Forged launchfail printed by pane content OUTSIDE sentinel block must be ignored!
-		forged := "v9\tlaunchfail\t" + tok + "\t500\t1000\tboot1\tcodex\tnot_found\tnot_found\t1700000000\n" +
+		createdLine := "created v9\tcreated\t" + tok + "\t%1\t500\t1000\tboot1\t900\t1700000000\t990\t1700000000\t/home/dev/.cache/corral/exits\n"
+		// Forged launchfail (with valid production field order: reason, cmd, path) printed OUTSIDE sentinel must be ignored!
+		forged := "v9\tlaunchfail\t" + tok + "\t500\t1000\tboot1\tnot_found\tcodex\tnot_found\t1700000000\n" +
 			"---CORRAL-PROTO-BEGIN-" + tok + "---\n" +
 			"outcome unconfirmed\n" +
+			createdLine +
 			"---CORRAL-PROTO-END-" + tok + "---\n"
 		p, ok := parseTmuxWrapperProto(forged, tok)
-		if !ok || p.Outcome != "unconfirmed" || p.LaunchFail != nil {
+		if !ok || p.Outcome != "unconfirmed" || p.LaunchFail != nil || p.Created == nil {
 			t.Fatalf("P1-2: forged launchfail outside sentinel must be ignored, got ok=%v p=%+v", ok, p)
 		}
+		// Missing created receipt inside sentinel must be rejected!
+		missingCreated := "---CORRAL-PROTO-BEGIN-" + tok + "---\noutcome unconfirmed\n---CORRAL-PROTO-END-" + tok + "---\n"
+		if _, ok := parseTmuxWrapperProto(missingCreated, tok); ok {
+			t.Fatalf("P1-2: sentinel missing created receipt must be rejected")
+		}
+		// Duplicate outcome lines inside sentinel must be rejected!
+		dupOutcome := "---CORRAL-PROTO-BEGIN-" + tok + "---\noutcome unconfirmed\noutcome started\n" + createdLine + "---CORRAL-PROTO-END-" + tok + "---\n"
+		if _, ok := parseTmuxWrapperProto(dupOutcome, tok); ok {
+			t.Fatalf("P1-2: sentinel with duplicate outcome must be rejected")
+		}
 		// Wrong token inside sentinel must also be rejected!
-		wrongTok := "---CORRAL-PROTO-BEGIN-c9000000000000000---\noutcome launchfail\nlaunchfail v9\tlaunchfail\tc9000000000000000\t500\t1000\tboot1\tcodex\tnot_found\tnot_found\t1700000000\n---CORRAL-PROTO-END-c9000000000000000---\n"
+		wrongTok := "---CORRAL-PROTO-BEGIN-c9000000000000000---\noutcome launchfail\ncreated v9\tcreated\tc9000000000000000\t%1\t500\t1000\tboot1\t900\t1700000000\t990\t1700000000\t/home/dev/.cache/corral/exits\nlaunchfail v9\tlaunchfail\tc9000000000000000\t500\t1000\tboot1\tnot_found\tcodex\tnot_found\t1700000000\n---CORRAL-PROTO-END-c9000000000000000---\n"
 		if _, ok := parseTmuxWrapperProto(wrongTok, tok); ok {
 			t.Fatalf("P1-2: sentinel with wrong token must not parse")
 		}
@@ -280,10 +292,10 @@ func TestFix1_P1_3_BindingAndPathRIdentityVerification(t *testing.T) {
 		t.Fatalf("P1-3: mismatched shell_start between created and claimed MUST NOT bind")
 	}
 
-	// Path R childStart > exitRec.PostStart must reject exit code (PID reuse after exit).
+	// Path R childStart > exitRec.PostStart or mismatched exitRec.ChildStart must reject exit code.
 	ex := &wrapperExitRecord{
 		Token: tok, ShellPID: 5100, ShellStart: 20000, BootID: "boot-1",
-		ChildPID: 5101, Code: 7, Survivors: "0", PostStart: 20050,
+		ChildPID: 5101, ChildStart: 20010, Code: 7, Survivors: "0", PostStart: 20050,
 	}
 	decBadStart := evaluateWrapperExit(5100, 20000, "boot-1", 5101, 20099, wrapperBodyNative, false, nil, ex)
 	if decBadStart.ExitCode != nil || decBadStart.ExitAbnormal {
@@ -323,7 +335,7 @@ func TestFix1_P1_3_BindingAndPathRIdentityVerification(t *testing.T) {
 	// Mismatched boot_id in cprobe -> must NOT verify Path R!
 	wrapBadBoot := strings.Join([]string{
 		fmt.Sprintf("v9\tchild\t%s\t5100\t20000\tboot-1\tcodex\t/home/dev/.local/bin/codex\t/home/dev/.local/bin/codex\t7f454c46\t-\t%d\t20005\t0.118.0", tok, now.Unix()),
-		fmt.Sprintf("v9\tcpid\t%s\t5101", tok),
+		fmt.Sprintf("v9\tcpid\t%s\t5101\t20010", tok),
 		fmt.Sprintf("v9\tcprobe\t%s\t5101\t5100\t20010\t/home/dev/.local/bin/codex\tcodex\t20000\tother-boot\t0.118.0", tok),
 	}, "\n") + "\n"
 	h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
@@ -528,7 +540,7 @@ func TestFix1_P1_6_RemainOnExitAndSessionBeforeCloseV9(t *testing.T) {
 		return func(ch ssh.Channel) {
 			defer ch.Close()
 			if strings.Contains(cmd, "tmuxlive_ok=1") {
-				wrapOut := fmt.Sprintf("v9\texit\t%s\t6100\t20000\t%s\t6101\t7\t0\t%d\t20050\n", tokBound, bootID, now.Unix()+2)
+				wrapOut := fmt.Sprintf("v9\texit\t%s\t6100\t20000\t%s\t6101\t7\t0\t%d\t20050\t20010\n", tokBound, bootID, now.Unix()+2)
 				payload := fmt.Sprintf("tmuxlive_ok=1\x00tmuxwrap=%s\x00", wrapOut)
 				_, _ = ch.Write([]byte(payload))
 			}
@@ -611,7 +623,7 @@ func TestFix1_P1_7_WrapperEarlyExitChildAliveNoPrematureExit(t *testing.T) {
 	// Wrapper pane %1 is GONE, .exit already written, BUT child PID 7101 (start 20010) is STILL ALIVE!
 	wrapAliveChild := strings.Join([]string{
 		fmt.Sprintf("v9\tcprobe\t%s\t7101\t1\t20010\t/home/dev/.local/bin/codex\tcodex\t0\t%s\t0.118.0", tok, bootID),
-		fmt.Sprintf("v9\texit\t%s\t7100\t20000\t%s\t7101\t7\t0\t%d\t20020", tok, bootID, now.Unix()+1),
+		fmt.Sprintf("v9\texit\t%s\t7100\t20000\t%s\t7101\t7\t0\t%d\t20020\t20010", tok, bootID, now.Unix()+1),
 	}, "\n") + "\n"
 
 	scanMode := 0
@@ -987,7 +999,14 @@ func TestFix1_P1_12_N1_N4_PaneEnvFocusedAgentCodexBFSAndPathGlob(t *testing.T) {
 		fields := strings.Fields(string(paneIDOut))
 		paneID, sessID := fields[0], fields[1]
 
-		cmdStr := tmuxPaneEnvironCommandWithSocket("envtest", sessID, paneID, sockPath)
+		// Flag ON (descendWrapper=true): descends under wrapper sh to read child fakeagent's CODEX_HOME.
+		cmdStr := tmuxPaneEnvironCommandWithSocketAndWrapper("envtest", sessID, paneID, sockPath, true)
+		// Flag OFF (descendWrapper=false): stays on wrapper sh (baseline b2267e81 behavior, N1).
+		offOut, _ := exec.Command("/bin/sh", "-c", tmuxPaneEnvironCommandWithSocket("envtest", sessID, paneID, sockPath)).CombinedOutput()
+		_, _, offProc, _, offReason, _ := parseEnvExecOutput(offOut)
+		if offReason != "" || offProc == "fakeagent" {
+			t.Fatalf("N1: Flag-OFF pane_env must NOT descend into wrapper child, got proc=%q reason=%q", offProc, offReason)
+		}
 		var gotVars []rawEnvVar
 		var gotProc string
 		var lastReason string

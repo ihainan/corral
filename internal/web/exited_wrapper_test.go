@@ -15,19 +15,20 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/config"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
 // pivot-v8 §2 / pivot-v9 §1: Lock the exact inner sh handoff script text so no
-// extra logic can creep in between PID recording and exec "$@".
+// extra logic can creep in between PID+starttime recording and exec "$@".
 func TestWrapperV9_ChildScriptLocked(t *testing.T) {
-	const want = `echo $$ > "$1"; shift; exec "$@"`
+	const want = `_t=$(set -f; IFS=' '; _s=$(tr '\n' ' ' < "/proc/$$/stat" 2>/dev/null) && case "$_s" in *') '*) set -- ${_s##*) }; shift 19 2>/dev/null && printf '%s' "$1" ;; esac); printf '%s\t%s\n' "$$" "${_t:-0}" > "$1" 2>/dev/null || true; shift; exec "$@"`
 	if exitedWrapperChildScript != want {
 		t.Fatalf("exitedWrapperChildScript drifted:\ngot:  %q\nwant: %q", exitedWrapperChildScript, want)
 	}
 	wrapper := buildExitedWrapperScript("")
-	if !strings.Contains(wrapper, want) {
+	if !strings.Contains(wrapper, sshx.QuoteShell(want)) {
 		t.Fatalf("buildExitedWrapperScript does not embed locked inner child script %q", want)
 	}
 	for _, forbidden := range []string{"remain-on-exit", "pane-died", "@corral_", "kill-pane", "set -m"} {
@@ -208,6 +209,7 @@ func TestWrapperV9_PathRVsPathQAdoptionMatrix(t *testing.T) {
 			Code:       code,
 			Survivors:  survivors,
 			ChildPID:   childPID,
+			ChildStart: shellStart + 10,
 			ShellPID:   shellPID,
 			ShellStart: shellStart,
 			BootID:     bootID,
@@ -249,9 +251,12 @@ func TestWrapperV9_PathRVsPathQAdoptionMatrix(t *testing.T) {
 			{"path_r_survivors_qmark_unknown", wrapperBodyNative, false, mkExit(7, "?"), nil, false, "exit_unknown"},
 			// Persisted invalidation (wrapper exited while agent still ran) -> ALWAYS unknown, NO alert!
 			{"path_r_invalidated_unknown", wrapperBodyNative, true, mkExit(7, "0"), nil, false, "exit_unknown"},
-			// Identity mismatch (wrong bootID / shellStart / shellPID) -> ALWAYS unknown, NO alert!
+			// Identity mismatch (wrong bootID / shellStart / shellPID / childStart) -> ALWAYS unknown, NO alert!
 			{"mismatched_boot_id_unknown", wrapperBodyNative, false, &wrapperExitRecord{
-				Token: tok, Code: 7, Survivors: "0", ChildPID: childPID, ShellPID: shellPID, ShellStart: shellStart, BootID: "other-boot",
+				Token: tok, Code: 7, Survivors: "0", ChildPID: childPID, ChildStart: shellStart + 10, ShellPID: shellPID, ShellStart: shellStart, BootID: "other-boot",
+			}, nil, false, "exit_unknown"},
+			{"mismatched_child_start_unknown", wrapperBodyNative, false, &wrapperExitRecord{
+				Token: tok, Code: 7, Survivors: "0", ChildPID: childPID, ChildStart: shellStart + 999, ShellPID: shellPID, ShellStart: shellStart, BootID: bootID,
 			}, nil, false, "exit_unknown"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -347,7 +352,7 @@ func TestWrapperV9_WatcherEndToEndLifecycle(t *testing.T) {
 			fmt.Sprintf("v9\tcreated\t%s\t%%1\t5100\t20000\t%s\t910\t1700000000\t19990\t%d\t/home/dev/.cache/corral/exits", tok, bootID, now.Unix()),
 			fmt.Sprintf("v9\tclaimed\t%s\t5100\t20000", tok),
 			fmt.Sprintf("v9\tchild\t%s\t5100\t20000\t%s\tcodex\t/home/dev/.local/bin/codex\t/home/dev/.local/bin/codex\t7f454c46\t-\t%d\t20005\t0.118.0", tok, bootID, now.Unix()),
-			fmt.Sprintf("v9\tcpid\t%s\t5101", tok),
+			fmt.Sprintf("v9\tcpid\t%s\t5101\t20010", tok),
 			fmt.Sprintf("v9\tcprobe\t%s\t5101\t5100\t20010\t/home/dev/.local/bin/codex\tcodex\t20000\t%s\t0.118.0", tok, bootID),
 		}, "\n") + "\n"
 		scanIdx := 0
@@ -358,7 +363,7 @@ func TestWrapperV9_WatcherEndToEndLifecycle(t *testing.T) {
 			}
 			// Scan 2: pane gone, .exit written with code=7, survivors=0.
 			anchor := strings.Join([]string{sock, "910", "$0", "anchor", "1", "@0", "0", "sh", "1", "0", "0", "%0", "0", "100", "/dev/pts/0", "sh", "/home/dev", "1", "0", "0", "devbox", "1700000000", "sh"}, us)
-			wrap2 := fmt.Sprintf("v9\texit\t%s\t5100\t20000\t%s\t5101\t7\t0\t%d\n", tok, bootID, now.Unix()+2)
+			wrap2 := fmt.Sprintf("v9\texit\t%s\t5100\t20000\t%s\t5101\t7\t0\t%d\t20050\t20010\n", tok, bootID, now.Unix()+2)
 			return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00tmuxwrap=%s\x00", now.Unix()+2, anchor, wrap2)), nil
 		}
 		w.pendingLoaded = true
@@ -450,7 +455,7 @@ func TestWrapperV9_WatcherEndToEndLifecycle(t *testing.T) {
 		}
 		srv2.tmuxWatch.nowFn = func() time.Time { return now.Add(5 * time.Second) }
 		// Now child is finally gone AND a .exit file with code=7 appears.
-		wrapExit := fmt.Sprintf("v9\texit\t%s\t5200\t20000\t%s\t5201\t7\t0\t%d\n", tok, bootID, now.Unix()+5)
+		wrapExit := fmt.Sprintf("v9\texit\t%s\t5200\t20000\t%s\t5201\t7\t0\t%d\t20050\t20010\n", tok, bootID, now.Unix()+5)
 		srv2.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
 			return []byte(fmt.Sprintf("hostnow=%d\x00tmuxpanes_v2=%s\x00tmuxwrap=%s\x00", now.Unix()+5, anchor, wrapExit)), nil
 		}
@@ -774,7 +779,7 @@ func TestWrapperV9_RealTmuxAllFiveAgentsAndSurvivors(t *testing.T) {
 		if exRec.Survivors != "1" {
 			t.Fatalf("expected survivors=1 when foreground-group child survived, got %+v raw=%q", exRec, string(exBytes))
 		}
-		dec := evaluateWrapperExit(exRec.ShellPID, exRec.ShellStart, exRec.BootID, exRec.ChildPID, exRec.ShellStart+1, wrapperBodyNative, false, nil, &exRec)
+		dec := evaluateWrapperExit(exRec.ShellPID, exRec.ShellStart, exRec.BootID, exRec.ChildPID, exRec.ChildStart, wrapperBodyNative, false, nil, &exRec)
 		if dec.ExitAbnormal || dec.ExitCode != nil || dec.FailKind != "exit_unknown" {
 			t.Fatalf("survivors=1 MUST downgrade to unknown non-abnormal exit, got %+v", dec)
 		}

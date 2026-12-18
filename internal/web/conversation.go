@@ -332,10 +332,14 @@ func convoLocateTmuxAllWithSocketAndExitsTokens(tmuxSocketPath string, withExits
 }
 
 func convoLocateTmuxAllWithSocketAndExitsTokenSpecs(tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
+	return convoLocateTmuxAllWithSocketAndExitsTokenSpecsCleanup(tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens, true)
+}
+
+func convoLocateTmuxAllWithSocketAndExitsTokenSpecsCleanup(tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string, allowOrphanCleanup bool) string {
 	if !isValidTmuxSocket(tmuxSocketPath) {
 		tmuxSocketPath = ""
 	}
-	return convoLocateWithSessionExitsTokenSpecs("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens)
+	return convoLocateWithSessionExitsTokenSpecsCleanup("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens, allowOrphanCleanup)
 }
 
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
@@ -529,6 +533,10 @@ func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tm
 }
 
 func convoLocateWithSessionExitsTokenSpecs(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
+	return convoLocateWithSessionExitsTokenSpecsCleanup(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens, true)
+}
+
+func convoLocateWithSessionExitsTokenSpecsCleanup(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string, allowOrphanCleanup bool) string {
 	deadFmt := `#{pane_dead}`
 	startTimeFmt := ""
 	exitsCollect := ""
@@ -537,7 +545,7 @@ func convoLocateWithSessionExitsTokenSpecs(mode, tmuxName, tmuxPane, times, only
 		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
 		startTimeFmt = `${us}#{start_time}`
 		panesKey = "tmuxpanes_v2"
-		if sn := wrapperReadAndProbeTokenSpecsSnippet(readSpecs, deleteSpecs, keepTokens); sn != "" {
+		if sn := wrapperReadAndProbeTokenSpecsSnippetWithCleanup(readSpecs, deleteSpecs, keepTokens, allowOrphanCleanup); sn != "" {
 			exitsCollect = "\n" + sn
 		}
 	}

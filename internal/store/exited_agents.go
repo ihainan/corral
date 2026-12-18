@@ -297,6 +297,14 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 		shellStart = p.PaneStart
 	}
 	state := normalizePendingState(p.State, shellPID, p.PanePID)
+	// P1-10 / P1-新2: Keep shell identity, child identity, and verified_kind
+	// mutually consistent in SQLite:
+	//   - Once shell_pid/shell_start/boot_id are recorded, updates from a different
+	//     shell/boot cannot inject child_pid/child_start/verified_kind.
+	//   - (child_pid, child_start) are bound atomically as a pair.
+	//   - verified_kind may upgrade from '' or 'unknown' to a verified class for
+	//     the SAME (shell, child) identity, but a verified class is never
+	//     downgraded or overwritten.
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO exited_pending_launches (
 		   exit_tok, owner_id, host_id, server_key, mux_session, session_id,
@@ -309,6 +317,7 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 		   server_key = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.server_key
 		     WHEN exited_pending_launches.server_key <> '' THEN exited_pending_launches.server_key
+		     WHEN exited_pending_launches.shell_pid > 0 AND excluded.shell_pid > 0 AND excluded.shell_pid <> exited_pending_launches.shell_pid THEN exited_pending_launches.server_key
 		     ELSE excluded.server_key
 		   END,
 		   mux_session = CASE
@@ -319,11 +328,13 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 		   session_id = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.session_id
 		     WHEN exited_pending_launches.session_id <> '' THEN exited_pending_launches.session_id
+		     WHEN exited_pending_launches.shell_pid > 0 AND excluded.shell_pid > 0 AND excluded.shell_pid <> exited_pending_launches.shell_pid THEN exited_pending_launches.session_id
 		     ELSE excluded.session_id
 		   END,
 		   pane_id = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.pane_id
 		     WHEN exited_pending_launches.pane_id <> '' THEN exited_pending_launches.pane_id
+		     WHEN exited_pending_launches.shell_pid > 0 AND excluded.shell_pid > 0 AND excluded.shell_pid <> exited_pending_launches.shell_pid THEN exited_pending_launches.pane_id
 		     ELSE excluded.pane_id
 		   END,
 		   pane_pid = CASE
@@ -334,11 +345,13 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 		   pane_start = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.pane_start
 		     WHEN exited_pending_launches.pane_start > 0 THEN exited_pending_launches.pane_start
+		     WHEN exited_pending_launches.pane_pid > 0 AND excluded.pane_pid <> exited_pending_launches.pane_pid THEN exited_pending_launches.pane_start
 		     ELSE excluded.pane_start
 		   END,
 		   instance_id = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.instance_id
 		     WHEN exited_pending_launches.instance_id <> '' THEN exited_pending_launches.instance_id
+		     WHEN exited_pending_launches.shell_pid > 0 AND excluded.shell_pid > 0 AND excluded.shell_pid <> exited_pending_launches.shell_pid THEN exited_pending_launches.instance_id
 		     ELSE excluded.instance_id
 		   END,
 		   last_seen_at = CASE WHEN excluded.last_seen_at > exited_pending_launches.last_seen_at THEN excluded.last_seen_at ELSE exited_pending_launches.last_seen_at END,
@@ -365,6 +378,7 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 		   boot_id = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.boot_id
 		     WHEN exited_pending_launches.boot_id <> '' THEN exited_pending_launches.boot_id
+		     WHEN exited_pending_launches.shell_pid > 0 AND excluded.shell_pid <> exited_pending_launches.shell_pid THEN exited_pending_launches.boot_id
 		     ELSE excluded.boot_id
 		   END,
 		   shell_pid = CASE
@@ -375,22 +389,39 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 		   shell_start = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.shell_start
 		     WHEN exited_pending_launches.shell_start > 0 THEN exited_pending_launches.shell_start
+		     WHEN exited_pending_launches.shell_pid > 0 AND excluded.shell_pid <> exited_pending_launches.shell_pid THEN exited_pending_launches.shell_start
 		     ELSE excluded.shell_start
 		   END,
 		   child_pid = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.child_pid
 		     WHEN exited_pending_launches.child_pid > 0 THEN exited_pending_launches.child_pid
-		     ELSE excluded.child_pid
+		     WHEN (exited_pending_launches.shell_pid = 0 OR (excluded.shell_pid = exited_pending_launches.shell_pid AND (exited_pending_launches.shell_start = 0 OR excluded.shell_start = exited_pending_launches.shell_start)))
+		      AND (exited_pending_launches.boot_id = '' OR excluded.boot_id = '' OR excluded.boot_id = exited_pending_launches.boot_id)
+		      AND excluded.child_pid > 0 AND excluded.child_start > 0
+		       THEN excluded.child_pid
+		     ELSE exited_pending_launches.child_pid
 		   END,
 		   child_start = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.child_start
-		     WHEN exited_pending_launches.child_start > 0 THEN exited_pending_launches.child_start
-		     ELSE excluded.child_start
+		     WHEN exited_pending_launches.child_pid > 0 AND exited_pending_launches.child_start > 0 THEN exited_pending_launches.child_start
+		     WHEN (exited_pending_launches.shell_pid = 0 OR (excluded.shell_pid = exited_pending_launches.shell_pid AND (exited_pending_launches.shell_start = 0 OR excluded.shell_start = exited_pending_launches.shell_start)))
+		      AND (exited_pending_launches.boot_id = '' OR excluded.boot_id = '' OR excluded.boot_id = exited_pending_launches.boot_id)
+		      AND excluded.child_pid > 0 AND excluded.child_start > 0
+		      AND (exited_pending_launches.child_pid = 0 OR excluded.child_pid = exited_pending_launches.child_pid)
+		       THEN excluded.child_start
+		     ELSE exited_pending_launches.child_start
 		   END,
 		   verified_kind = CASE
 		     WHEN exited_pending_launches.state = 'ended' THEN exited_pending_launches.verified_kind
-		     WHEN exited_pending_launches.verified_kind <> '' THEN exited_pending_launches.verified_kind
-		     ELSE excluded.verified_kind
+		     WHEN exited_pending_launches.verified_kind NOT IN ('', 'unknown') THEN exited_pending_launches.verified_kind
+		     WHEN excluded.verified_kind = '' THEN exited_pending_launches.verified_kind
+		     WHEN exited_pending_launches.verified_kind = 'unknown' AND excluded.verified_kind = 'unknown' THEN exited_pending_launches.verified_kind
+		     WHEN (exited_pending_launches.shell_pid = 0 OR (excluded.shell_pid = exited_pending_launches.shell_pid AND (exited_pending_launches.shell_start = 0 OR excluded.shell_start = exited_pending_launches.shell_start)))
+		      AND (exited_pending_launches.boot_id = '' OR excluded.boot_id = '' OR excluded.boot_id = exited_pending_launches.boot_id)
+		      AND excluded.child_pid > 0 AND excluded.child_start > 0
+		      AND (exited_pending_launches.child_pid = 0 OR (excluded.child_pid = exited_pending_launches.child_pid AND (exited_pending_launches.child_start = 0 OR excluded.child_start = exited_pending_launches.child_start)))
+		       THEN excluded.verified_kind
+		     ELSE exited_pending_launches.verified_kind
 		   END,
 		   invalidated = CASE WHEN exited_pending_launches.invalidated <> 0 OR excluded.invalidated <> 0 THEN 1 ELSE 0 END`,
 		p.ExitTok, p.OwnerID, p.HostID, p.ServerKey, p.MuxSession, p.SessionID,
@@ -406,11 +437,31 @@ func (s *Store) UpsertExitedPendingLaunch(ctx context.Context, p ExitedPendingLa
 // 'ended' (rather than hard-deleting immediately) so late stale UPSERTs cannot
 // resurrect the token or clear sticky invalidation (Review P1-10).
 func (s *Store) MarkExitedPendingLaunchEnded(ctx context.Context, exitTok string, endedAtMs int64) error {
+	return s.MarkExitedPendingLaunchEndedScoped(ctx, 0, 0, exitTok, endedAtMs)
+}
+
+// MarkExitedPendingLaunchEndedScoped guarantees a terminal 'ended' tombstone row
+// exists in SQLite via UPSERT when ownerID and hostID are known (P1-新6),
+// preventing a race where ending happens before the initial INSERT commits.
+func (s *Store) MarkExitedPendingLaunchEndedScoped(ctx context.Context, ownerID, hostID int64, exitTok string, endedAtMs int64) error {
 	if exitTok == "" {
 		return nil
 	}
 	if endedAtMs <= 0 {
 		endedAtMs = time.Now().UnixMilli()
+	}
+	if ownerID > 0 && hostID > 0 {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO exited_pending_launches (
+			   exit_tok, owner_id, host_id, launched_at, last_seen_at, needs_probe, state
+			 ) VALUES (?, ?, ?, ?, ?, 0, 'ended')
+			 ON CONFLICT(exit_tok) DO UPDATE SET
+			   state = 'ended',
+			   needs_probe = 0,
+			   last_seen_at = CASE WHEN exited_pending_launches.last_seen_at < excluded.last_seen_at THEN excluded.last_seen_at ELSE exited_pending_launches.last_seen_at END`,
+			exitTok, ownerID, hostID, endedAtMs, endedAtMs,
+		)
+		return err
 	}
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE exited_pending_launches
