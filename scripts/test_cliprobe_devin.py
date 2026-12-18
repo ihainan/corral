@@ -27,14 +27,15 @@ def healthy_observation(version: str = "3000.17.20") -> dict:
         "post_tool_use": {
             "session_id": "sess-probe-1",
             "tool_use_id": "call_probe_001",
-            "tool_response": {"output": "ok\nExit code: 0", "success": True},
+            "tool_response": {"output": "ok\n\nExit code: 0", "success": True},
         },
         "post_tool_use_nonzero": {
             "session_id": "sess-probe-1",
             "tool_use_id": "call_probe_002",
-            "tool_response": {"output": "boom\nExit code: 2", "success": True},
+            "tool_response": {"output": "boom\n\nExit code: 2", "success": True},
         },
         "sessions_db_tool_record": {
+            "session_id": "sess-probe-1",
             "tool_call_id": "call_probe_001",
         },
         "approve_accepted": True,
@@ -43,6 +44,8 @@ def healthy_observation(version: str = "3000.17.20") -> dict:
         "delivery_ack_supported": True,
         "rejection_record": {
             "role": "tool",
+            "session_id": "sess-probe-1",
+            "tool_call_id": "call_probe_001",
             "content": "Tool execution was rejected: blocked in web [corral:0123456789abcdef0123456789abcdef]",
             "expected_marker": "0123456789abcdef0123456789abcdef",
         },
@@ -108,7 +111,7 @@ class CliprobeDevinTests(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            url = f"http://127.0.0.1:{srv.server_port}/api/admin/devin-capabilities/degrade"
+            url = f"http://127.0.0.1:{srv.server_port}/api/v1/admin/devin-capabilities/degrade"
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
                 json.dump(obs, tf)
                 fixture_path = tf.name
@@ -128,10 +131,41 @@ class CliprobeDevinTests(unittest.TestCase):
         posted_caps = {r["body"]["capabilities"][0] for r in received}
         self.assertEqual(posted_caps, {"execution_result", "rejection_adoption"})
         for r in received:
-            self.assertEqual(r["path"], "/api/admin/devin-capabilities/degrade")
+            self.assertEqual(r["path"], "/api/v1/admin/devin-capabilities/degrade")
             self.assertEqual(r["auth"], "Bearer crl_test_tok")
             self.assertEqual(r["body"]["version"], "3000.17.20")
             self.assertEqual(r["body"]["source"], "cliprobe")
+            # P3-02: reason must be a fixed structured error code, never raw output or markers.
+            self.assertNotIn("output without footer", r["body"]["reason"])
+            self.assertNotIn("[corral:", r["body"]["reason"])
+
+    def test_exact_version_non_truncation_and_strict_parity(self) -> None:
+        # P2-10: 4-part, build, and prerelease versions MUST NOT be truncated to 3000.17.20!
+        for raw_ver in ("devin 3000.17.20.1", "devin 3000.17.20+build.7", "devin 3000.17.20-rc1"):
+            outcome = cliprobe_devin.evaluate_probe(raw_ver, healthy_observation(raw_ver))
+            self.assertFalse(outcome.whitelisted, f"{raw_ver} must not match 3000.17.20")
+            self.assertEqual(outcome.degraded, [])
+
+        # P2-10: Single-newline Exit code must NOT pass execution_result (matches Go result.go).
+        obs_single_nl = healthy_observation("3000.17.20")
+        obs_single_nl["post_tool_use"]["tool_response"]["output"] = "body\nExit code: 0"
+        out_single = cliprobe_devin.evaluate_probe("3000.17.20", obs_single_nl)
+        self.assertFalse(out_single.capabilities["execution_result"])
+
+        # P2-10: Missing PostToolUse.tool_use_id must fail native_id check.
+        obs_no_pt_id = healthy_observation("3000.17.20")
+        obs_no_pt_id["post_tool_use"]["tool_use_id"] = ""
+        out_no_pt = cliprobe_devin.evaluate_probe("3000.17.20", obs_no_pt_id)
+        self.assertFalse(out_no_pt.capabilities["native_id"])
+
+        # P3-02: Even if raw output contains a [corral:<hex>] marker, reason never carries it.
+        obs_secret = healthy_observation("3000.17.20")
+        obs_secret["post_tool_use"]["tool_response"]["output"] = "secret [corral:0123456789abcdef0123456789abcdef]"
+        out_sec = cliprobe_devin.evaluate_probe("3000.17.20", obs_secret)
+        self.assertTrue(out_sec.degraded)
+        for item in out_sec.degraded:
+            self.assertNotIn("0123456789abcdef", item["reason"])
+            self.assertNotIn("secret", item["reason"])
 
 
 if __name__ == "__main__":

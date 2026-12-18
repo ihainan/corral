@@ -231,7 +231,7 @@ func (c *Devin) line(raw []byte) {
 	}
 	switch r.K {
 	case "s":
-		if t := clip(firstLineOf(strings.TrimSpace(r.Title)), maxTitle); t != "" {
+		if t := clip(firstLineOf(strings.TrimSpace(devinhook.StripRejectMarker(r.Title))), maxTitle); t != "" {
 			c.title, c.named = t, true
 		}
 		if r.Model != "" {
@@ -313,7 +313,7 @@ func (c *Devin) user(r dvRow) {
 		c.lastUserID = uid
 	}
 	c.canceledUserID = ""
-	text := strings.TrimSpace(r.C)
+	text := strings.TrimSpace(devinhook.StripRejectMarker(r.C))
 	if text == "" {
 		return
 	}
@@ -347,10 +347,10 @@ func (c *Devin) answer(r dvRow) {
 		c.meta.Answer = &Answer{Out: r.Out, Ms: max(r.Ms, 0)}
 	}
 	var parts []Part
-	if th := strings.TrimSpace(r.Th); th != "" {
+	if th := strings.TrimSpace(devinhook.StripRejectMarker(r.Th)); th != "" {
 		parts = append(parts, textPart(KindThinking, th))
 	}
-	if tx := strings.TrimSpace(r.C); tx != "" {
+	if tx := strings.TrimSpace(devinhook.StripRejectMarker(r.C)); tx != "" {
 		parts = append(parts, textPart(KindText, dvRefs(tx)))
 	}
 	e := &Entry{ID: clip(r.ID, maxID), Role: RoleAssistant, Time: clip(r.T, 64)}
@@ -454,7 +454,7 @@ func (c *Devin) result(r dvRow) {
 func (c *Devin) summary(r dvRow) {
 	c.mark("sum", "")
 	c.add(&Entry{ID: clip(r.ID, maxID) + "-ev", Role: RoleNote, Time: clip(r.T, 64), Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventCompact}}}})
-	if t := strings.TrimSpace(r.C); t != "" {
+	if t := strings.TrimSpace(devinhook.StripRejectMarker(r.C)); t != "" {
 		c.add(&Entry{ID: clip(r.ID, maxID), Role: RoleSummary, Time: clip(r.T, 64), Parts: []Part{textPart(KindText, t)}})
 	}
 }

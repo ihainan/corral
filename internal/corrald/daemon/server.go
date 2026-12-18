@@ -206,10 +206,12 @@ type Server struct {
 	clientGateMu sync.Mutex
 	shuttingDown bool
 
-	connMu      sync.Mutex
-	conns       map[*Conn]struct{}
-	idleTimer   *time.Timer
-	idleStopped bool
+	connMu              sync.Mutex
+	conns               map[*Conn]struct{}
+	nextConnID          uint64
+	onGatewayDisconnect []func(*Conn)
+	idleTimer           *time.Timer
+	idleStopped         bool
 
 	sockMu  sync.Mutex
 	sockDev uint64
@@ -845,18 +847,46 @@ func (s *Server) removeConn(c *Conn) {
 	s.connMu.Lock()
 	delete(s.conns, c)
 	needIdle := len(s.conns) == 0 && !s.idleStopped
+	var cbs []func(*Conn)
+	if c != nil && !c.IsHook() && c.HasHello() && len(s.onGatewayDisconnect) > 0 {
+		cbs = make([]func(*Conn), len(s.onGatewayDisconnect))
+		copy(cbs, s.onGatewayDisconnect)
+	}
 	s.connMu.Unlock()
+	for _, fn := range cbs {
+		fn(c)
+	}
 	if needIdle {
 		s.armIdleTimer()
 	}
 }
 
-// ConnectedGateways returns the number of currently connected non-hook gateway clients.
+// OnGatewayDisconnect registers a callback invoked whenever a gateway
+// connection that completed daemon.hello disconnects (P1-06).
+func (s *Server) OnGatewayDisconnect(fn func(*Conn)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.connMu.Lock()
+	s.onGatewayDisconnect = append(s.onGatewayDisconnect, fn)
+	s.connMu.Unlock()
+}
+
+// ConnectedGateways returns the number of currently connected gateway clients
+// that have completed daemon.hello (excluding hooks and unauthenticated sockets, P1-06).
 func (s *Server) ConnectedGateways() int {
 	if s == nil {
 		return 0
 	}
-	return s.connectedCount()
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	n := 0
+	for c := range s.conns {
+		if !c.IsHook() && c.HasHello() {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Server) connectedCount() int {
@@ -904,6 +934,7 @@ func (s *Server) broadcastControlEvent(ev proto.Event) {
 // Conn represents one authenticated Unix socket client connection.
 type Conn struct {
 	server  *Server
+	id      uint64
 	raw     *net.UnixConn
 	peerPID int
 
@@ -916,6 +947,14 @@ type Conn struct {
 	user         string
 	hasHello     bool
 	isHook       bool
+}
+
+// ID returns the daemon-unique monotonic identifier for this connection.
+func (c *Conn) ID() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.id
 }
 
 // PeerPID returns the kernel-verified SO_PEERCRED PID of the connected local peer.
@@ -960,8 +999,13 @@ func (c *Conn) HasHello() bool {
 }
 
 func (s *Server) newConn(raw *net.UnixConn, peerPID int) *Conn {
+	s.connMu.Lock()
+	s.nextConnID++
+	id := s.nextConnID
+	s.connMu.Unlock()
 	return &Conn{
 		server:       s,
+		id:           id,
 		raw:          raw,
 		peerPID:      peerPID,
 		outCh:        make(chan []byte, connOutboundQueueSize),

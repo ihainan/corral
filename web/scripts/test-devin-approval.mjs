@@ -35,7 +35,7 @@ const receiptLogicSrc = readRel('../src/terminal/approvalReceiptLogic.ts')
   .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
   .replace(/from '\.\/pushEventsLogic'/g, `from '${pushUrl}'`)
 const receiptLogicUrl = transpileSrc(receiptLogicSrc)
-const { formatReceiptText } = await import(receiptLogicUrl)
+const { formatReceiptText, mergeApprovalReceipts, mergeApprovalReceiptList } = await import(receiptLogicUrl)
 
 const devinPermSrc = readRel('../src/terminal/devinPermLogic.ts')
   .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
@@ -46,6 +46,11 @@ const {
   isDevinPermissionRequest,
   stripDevinRejectMarker,
   devinPermDeadlineMs,
+  resolveDevinPermDeadlineMs,
+  resetDevinPermDeadlineCacheForTest,
+  createDevinTransientNotice,
+  isDevinTransientNoticeActive,
+  DEVIN_TRANSIENT_NOTICE_TTL_MS,
   isDevinReceipt,
   formatDevinReceiptText,
   formatDevinOutcomeText,
@@ -217,5 +222,91 @@ assert.equal(
   formatDevinReceiptText({ verdict: 'delivery_failed', choice_label: 'delivery_failed', username: '', created_at: now }, tZh),
   '未送达，请在终端核对',
 )
+
+// 4. Round-2 regression tests (Group 8: P2-08, P2-09, P3-01):
+// 4a. P2-09: input_mismatch has HIGHEST priority even over delivery_unknown / delivery_failed!
+assert.equal(
+  formatDevinReceiptText(
+    { verdict: 'delivery_unknown', choice_label: 'input_mismatch', choice_key: 'input_mismatch', username: '', created_at: now },
+    tZh,
+  ),
+  '执行内容与审批时不同',
+)
+assert.equal(
+  formatDevinReceiptText(
+    { verdict: 'delivery_failed', choice_label: 'input_mismatch', choice_key: 'input_mismatch', username: '', created_at: now },
+    tZh,
+  ),
+  '执行内容与审批时不同',
+)
+
+// 4b. P2-09: Out-of-order stale POST delivery_unknown MUST NOT overwrite newer WS allow_delivered:completed!
+const wsCompleted = {
+  id: 10,
+  session_id: 's1',
+  pane: 'p1',
+  agent_session: 'dv-1',
+  instance_id: 'req-r2-1',
+  choice_label: 'allow_delivered:completed',
+  choice_key: 'completed',
+  username: '',
+  created_at: now,
+  evidence_source: 'devin_hook',
+  verdict: 'allow_delivered',
+  receipt_version: 6000001020,
+}
+const stalePostUnknown = {
+  id: 10,
+  session_id: 's1',
+  pane: 'p1',
+  agent_session: 'dv-1',
+  instance_id: 'req-r2-1',
+  choice_label: 'delivery_unknown',
+  choice_key: 'delivery_unknown',
+  username: '',
+  created_at: now,
+  evidence_source: 'devin_hook',
+  verdict: 'delivery_unknown',
+  receipt_version: 1000001000,
+}
+let merged = mergeApprovalReceipts([], wsCompleted)
+merged = mergeApprovalReceipts(merged, stalePostUnknown)
+assert.equal(merged.length, 1)
+assert.equal(merged[0].choice_label, 'allow_delivered:completed', 'stale POST delivery_unknown must not downgrade WS completed receipt')
+
+// 4c. P2-09: Stale historical GET batch MUST NOT overwrite newer WS receipt!
+const wsMismatch = {
+  ...wsCompleted,
+  choice_label: 'input_mismatch',
+  choice_key: 'input_mismatch',
+  verdict: 'input_mismatch',
+  receipt_version: 9000001050,
+}
+merged = mergeApprovalReceipts(merged, wsMismatch)
+merged = mergeApprovalReceiptList(merged, [stalePostUnknown, wsCompleted])
+assert.equal(merged.length, 1)
+assert.equal(merged[0].verdict, 'input_mismatch', 'historical GET must not downgrade WS input_mismatch')
+
+// 4d. P2-08: Remounting DevinPermissionCard with stale remaining_ms NEVER extends initial 600s deadline!
+resetDevinPermDeadlineCacheForTest()
+const reqWithRem = {
+  ...devinReq,
+  id: 'req-remount-1',
+  remaining_ms: 600_000,
+}
+const firstDeadline = resolveDevinPermDeadlineMs(reqWithRem, 1_000_000)
+assert.equal(firstDeadline, 1_600_000)
+const remountDeadline = resolveDevinPermDeadlineMs(reqWithRem, 1_200_000)
+assert.equal(remountDeadline, 1_600_000, 'remounting card must not extend countdown')
+const tighterDeadline = resolveDevinPermDeadlineMs({ ...reqWithRem, remaining_ms: 350_000 }, 1_200_000)
+assert.equal(tighterDeadline, 1_550_000)
+
+// 4e. P3-01: Parent-held transient notice survives card unmount for timeout / release / circuit_breaker.
+const notice = createDevinTransientNotice('s1 p1', 'req-timeout-1', 'circuit_breaker', 2_000_000)
+assert.ok(notice)
+assert.equal(isDevinTransientNoticeActive(notice, 's1 p1', 2_010_000), true)
+assert.equal(isDevinTransientNoticeActive(notice, 's1 p2', 2_010_000), false)
+assert.equal(isDevinTransientNoticeActive(notice, 's1 p1', 2_000_000 + DEVIN_TRANSIENT_NOTICE_TTL_MS + 1), false)
+assert.equal(createDevinTransientNotice('s1 p1', 'req-ok', 'corral', 2_000_000), null)
 
 console.log('test-devin-approval.mjs: ALL PASS')

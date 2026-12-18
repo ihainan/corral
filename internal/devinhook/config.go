@@ -104,27 +104,73 @@ func BuildHookCommand(binPath, subcommand string) (string, error) {
 	), nil
 }
 
-// IsCorralHookCommand reports whether a Devin hook command string unambiguously
-// belongs to Corral's Devin approval integration.
-func IsCorralHookCommand(cmd string) bool {
-	if !strings.Contains(cmd, EnvLaunchToken) {
+// IsCorralHookCommandForEvent reports whether a Devin hook command string
+// verbatim-matches Corral's exact generated command template for eventName
+// (P1-09: never matches user-customized commands that merely embed substrings).
+func IsCorralHookCommandForEvent(cmd, eventName string) bool {
+	var subcmd string
+	switch eventName {
+	case EventPermissionRequest:
+		subcmd = SubcommandPermissionRequest
+	case EventPostToolUse:
+		subcmd = SubcommandPostToolUse
+	default:
 		return false
 	}
-	return strings.Contains(cmd, "hook "+SubcommandPermissionRequest) ||
-		strings.Contains(cmd, "hook "+SubcommandPostToolUse)
+	binPath := extractBinPathFromCommand(cmd)
+	if binPath == "" {
+		return false
+	}
+	expected, err := BuildHookCommand(binPath, subcmd)
+	if err != nil {
+		return false
+	}
+	return cmd == expected
+}
+
+// IsCorralHookCommand reports whether a Devin hook command string verbatim-matches
+// Corral's exact generated command template for either PermissionRequest or PostToolUse.
+func IsCorralHookCommand(cmd string) bool {
+	return IsCorralHookCommandForEvent(cmd, EventPermissionRequest) ||
+		IsCorralHookCommandForEvent(cmd, EventPostToolUse)
 }
 
 // IsKnownNonRewritingHookCommand reports whether a third-party PermissionRequest
-// hook command is a known read-only/non-rewriting hook (currently Orca's
-// devin-hook.sh, which observes events without modifying tool_input).
+// hook command verbatim-matches Orca's verified read-only devin-hook.sh template
+// (P1-09: rejects any modified or chained script so web Allow is never opened
+// alongside potentially input-rewriting hooks).
 func IsKnownNonRewritingHookCommand(cmd string) bool {
-	if strings.Contains(cmd, "ORCA_PANE_KEY") && strings.Contains(cmd, "devin-hook.sh") {
-		return true
+	const prefix = `if [ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] && [ -f `
+	if !strings.HasPrefix(cmd, prefix) {
+		return false
 	}
-	if strings.Contains(cmd, "ORCA_AGENT_PANE") && strings.Contains(cmd, "devin-hook.sh") {
-		return true
+	rest := cmd[len(prefix):]
+	if len(rest) == 0 || rest[0] != '\'' {
+		return false
 	}
-	return false
+	// Extract single-quoted POSIX path.
+	end := strings.Index(rest[1:], "' ]")
+	if end <= 0 {
+		return false
+	}
+	rawQuoted := rest[:end+2]
+	hookPath := strings.ReplaceAll(rest[1:end+1], `'\''`, `'`)
+	cleanPath, err := ValidateBinPath(hookPath)
+	if err != nil {
+		return false
+	}
+	if !strings.HasSuffix(cleanPath, "/.orca/agent-hooks/devin-hook.sh") &&
+		!strings.HasSuffix(cleanPath, "/devin-hook.sh") {
+		return false
+	}
+	if quotePOSIXSingle(cleanPath) != rawQuoted {
+		return false
+	}
+	expected := fmt.Sprintf(
+		`if [ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] && [ -f %s ] && [ -r %s ] && [ -x %s ]; then /bin/sh %s; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi`,
+		rawQuoted, rawQuoted, rawQuoted, rawQuoted,
+	)
+	return cmd == expected
 }
 
 // Snippet returns the human-readable JSON snippet shown in the consent dialog.
@@ -171,10 +217,15 @@ func Snippet(binPath string) (string, error) {
 }
 
 // parseRootObject parses raw config.json into a top-level map while preserving
-// unknown keys verbatim. Empty or nil raw means no file exists yet (empty object).
-func parseRootObject(raw []byte) (map[string]json.RawMessage, error) {
+// unknown keys verbatim. When exists is false and raw is empty/nil, returns an
+// empty object; when exists is true and raw is empty/whitespace, returns
+// ErrInvalidConfig (P2-02: never silently overwrite a truncated/empty existing file).
+func parseRootObject(raw []byte, exists bool) (map[string]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
+		if exists {
+			return nil, fmt.Errorf("%w: existing config.json is empty", ErrInvalidConfig)
+		}
 		return make(map[string]json.RawMessage), nil
 	}
 	if trimmed[0] != '{' {
@@ -247,23 +298,40 @@ func extractGroupHooks(rawGroup json.RawMessage) (map[string]json.RawMessage, []
 	return grp, inner, true
 }
 
-func parseHookCommand(rawItem json.RawMessage) (string, int, bool) {
+func parseHookItem(rawItem json.RawMessage) (hookType, cmd string, timeout int, ok bool) {
 	var item struct {
 		Type    string `json:"type"`
 		Command string `json:"command"`
 		Timeout int    `json:"timeout"`
 	}
 	if err := json.Unmarshal(rawItem, &item); err != nil {
-		return "", 0, false
+		return "", "", 0, false
 	}
-	return item.Command, item.Timeout, true
+	return strings.TrimSpace(item.Type), item.Command, item.Timeout, true
 }
 
-// Inspect reads raw config.json bytes (nil/empty if file does not exist) and
-// reports Corral hook installation state, Orca coexistence, and whether any
-// other potentially input-rewriting PermissionRequest hooks exist (v4 二.7).
+func isConfirmedCorralItem(rawItem json.RawMessage, eventName string) (cmd string, timeout int, ok bool) {
+	ht, c, to, parsed := parseHookItem(rawItem)
+	if !parsed || ht != "command" {
+		return "", 0, false
+	}
+	if !IsCorralHookCommandForEvent(c, eventName) {
+		return "", 0, false
+	}
+	return c, to, true
+}
+
+// Inspect reads raw config.json bytes (nil means file does not exist; non-nil
+// empty/whitespace bytes means an existing empty file and returns StateInvalid).
 func Inspect(raw []byte) InspectResult {
-	root, err := parseRootObject(raw)
+	return InspectFile(raw, raw != nil)
+}
+
+// InspectFile reads raw config.json bytes with explicit file-existence flag and
+// reports Corral hook installation state, Orca coexistence, and whether any
+// other potentially input-rewriting PermissionRequest hooks exist (v4 二.7, P1-09, P2-02).
+func InspectFile(raw []byte, exists bool) InspectResult {
+	root, err := parseRootObject(raw, exists)
 	if err != nil {
 		return InspectResult{State: StateInvalid, ParseError: err.Error()}
 	}
@@ -286,12 +354,13 @@ func Inspect(raw []byte) InspectResult {
 			continue
 		}
 		for _, item := range inner {
-			cmd, _, ok := parseHookCommand(item)
-			if !ok {
+			ht, cmd, timeout, ok := parseHookItem(item)
+			if !ok || ht != "command" {
+				// Non-command or unparseable PermissionRequest hook fails closed (P1-09).
 				res.HasOtherPermissionHooks = true
 				continue
 			}
-			if IsCorralHookCommand(cmd) {
+			if IsCorralHookCommandForEvent(cmd, EventPermissionRequest) && timeout == HookTimeoutSec {
 				res.PermissionRequestHasOwn = true
 				if res.BinPath == "" {
 					res.BinPath = extractBinPathFromCommand(cmd)
@@ -321,11 +390,11 @@ func Inspect(raw []byte) InspectResult {
 			continue
 		}
 		for _, item := range inner {
-			cmd, _, ok := parseHookCommand(item)
-			if !ok {
+			ht, cmd, timeout, ok := parseHookItem(item)
+			if !ok || ht != "command" {
 				continue
 			}
-			if IsCorralHookCommand(cmd) {
+			if IsCorralHookCommandForEvent(cmd, EventPostToolUse) && timeout == HookTimeoutSec {
 				res.PostToolUseHasOwn = true
 				continue
 			}
@@ -386,9 +455,10 @@ func buildCorralGroup(cmd string) (json.RawMessage, error) {
 	return json.RawMessage(b), nil
 }
 
-// filterOutCorralFromEvent removes ONLY confirmed Corral hook entries from an
-// event's group list while preserving all user and Orca entries verbatim.
-func filterOutCorralFromEvent(groups []json.RawMessage) ([]json.RawMessage, bool, error) {
+// filterOutCorralFromEvent removes ONLY confirmed Corral hook entries (exact
+// template match + type=="command") for eventName while preserving all user,
+// customized, and Orca entries verbatim (P1-09).
+func filterOutCorralFromEvent(groups []json.RawMessage, eventName string) ([]json.RawMessage, bool, error) {
 	out := make([]json.RawMessage, 0, len(groups))
 	removedAny := false
 	for _, rawGrp := range groups {
@@ -400,8 +470,7 @@ func filterOutCorralFromEvent(groups []json.RawMessage) ([]json.RawMessage, bool
 		keptInner := make([]json.RawMessage, 0, len(inner))
 		groupModified := false
 		for _, item := range inner {
-			cmd, _, itemOK := parseHookCommand(item)
-			if itemOK && IsCorralHookCommand(cmd) {
+			if _, _, isOwn := isConfirmedCorralItem(item, eventName); isOwn {
 				removedAny = true
 				groupModified = true
 				continue
@@ -430,15 +499,15 @@ func filterOutCorralFromEvent(groups []json.RawMessage) ([]json.RawMessage, bool
 	return out, removedAny, nil
 }
 
-func isExactCorralEntryPresent(groups []json.RawMessage, wantCmd string) (exactCount int, otherCorralCount int) {
+func isExactCorralEntryPresent(groups []json.RawMessage, eventName, wantCmd string) (exactCount int, otherCorralCount int) {
 	for _, rawGrp := range groups {
 		grpMap, inner, ok := extractGroupHooks(rawGrp)
 		if !ok {
 			continue
 		}
 		for _, item := range inner {
-			cmd, timeout, itemOK := parseHookCommand(item)
-			if !itemOK || !IsCorralHookCommand(cmd) {
+			cmd, timeout, isOwn := isConfirmedCorralItem(item, eventName)
+			if !isOwn {
 				continue
 			}
 			if cmd == wantCmd && timeout == HookTimeoutSec && len(grpMap) == 1 && len(inner) == 1 {
@@ -452,13 +521,15 @@ func isExactCorralEntryPresent(groups []json.RawMessage, wantCmd string) (exactC
 }
 
 // Install merges Corral's PermissionRequest and PostToolUse hooks into raw
-// ~/.config/devin/config.json bytes.
-//
-// Invariants:
-//   - Fails with ErrInvalidConfig if raw is non-empty and unparseable.
-//   - Preserves all unrelated top-level keys and all user/Orca hook entries.
-//   - Idempotent: returns changed=false when the exact Corral entries are already present.
+// ~/.config/devin/config.json bytes (nil means file does not exist; non-nil
+// empty/whitespace bytes fails with ErrInvalidConfig).
 func Install(raw []byte, binPath string) (out []byte, changed bool, err error) {
+	return InstallFile(raw, raw != nil, binPath)
+}
+
+// InstallFile merges Corral's PermissionRequest and PostToolUse hooks with an
+// explicit file-existence flag (P2-02).
+func InstallFile(raw []byte, exists bool, binPath string) (out []byte, changed bool, err error) {
 	prCmd, err := BuildHookCommand(binPath, SubcommandPermissionRequest)
 	if err != nil {
 		return nil, false, err
@@ -468,7 +539,7 @@ func Install(raw []byte, binPath string) (out []byte, changed bool, err error) {
 		return nil, false, err
 	}
 
-	root, err := parseRootObject(raw)
+	root, err := parseRootObject(raw, exists)
 	if err != nil {
 		return nil, false, err
 	}
@@ -486,17 +557,17 @@ func Install(raw []byte, binPath string) (out []byte, changed bool, err error) {
 		return nil, false, err
 	}
 
-	prExact, prOther := isExactCorralEntryPresent(prGroups, prCmd)
-	ptExact, ptOther := isExactCorralEntryPresent(ptGroups, ptCmd)
+	prExact, prOther := isExactCorralEntryPresent(prGroups, EventPermissionRequest, prCmd)
+	ptExact, ptOther := isExactCorralEntryPresent(ptGroups, EventPostToolUse, ptCmd)
 	if prExact == 1 && prOther == 0 && ptExact == 1 && ptOther == 0 {
 		return raw, false, nil
 	}
 
-	prClean, _, err := filterOutCorralFromEvent(prGroups)
+	prClean, _, err := filterOutCorralFromEvent(prGroups, EventPermissionRequest)
 	if err != nil {
 		return nil, false, err
 	}
-	ptClean, _, err := filterOutCorralFromEvent(ptGroups)
+	ptClean, _, err := filterOutCorralFromEvent(ptGroups, EventPostToolUse)
 	if err != nil {
 		return nil, false, err
 	}
@@ -538,14 +609,19 @@ func Install(raw []byte, binPath string) (out []byte, changed bool, err error) {
 }
 
 // Uninstall removes ONLY confirmed Corral hook entries from raw
-// ~/.config/devin/config.json bytes, preserving all user and Orca entries and
-// all unrelated top-level keys. Returns changed=false when no Corral entry existed.
+// ~/.config/devin/config.json bytes (nil means file does not exist; non-nil
+// empty/whitespace bytes fails with ErrInvalidConfig).
 func Uninstall(raw []byte) (out []byte, changed bool, err error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	return UninstallFile(raw, raw != nil)
+}
+
+// UninstallFile removes ONLY confirmed Corral hook entries with an explicit
+// file-existence flag (P2-02).
+func UninstallFile(raw []byte, exists bool) (out []byte, changed bool, err error) {
+	if !exists && len(bytes.TrimSpace(raw)) == 0 {
 		return raw, false, nil
 	}
-	root, err := parseRootObject(raw)
+	root, err := parseRootObject(raw, exists)
 	if err != nil {
 		return nil, false, err
 	}
@@ -556,15 +632,15 @@ func Uninstall(raw []byte) (out []byte, changed bool, err error) {
 
 	anyRemoved := false
 	for _, ev := range []string{EventPermissionRequest, EventPostToolUse} {
-		rawEv, exists := hooks[ev]
-		if !exists {
+		rawEv, hasEv := hooks[ev]
+		if !hasEv {
 			continue
 		}
 		groups, err := parseEventGroups(rawEv)
 		if err != nil {
 			return nil, false, err
 		}
-		kept, removed, err := filterOutCorralFromEvent(groups)
+		kept, removed, err := filterOutCorralFromEvent(groups, ev)
 		if err != nil {
 			return nil, false, err
 		}

@@ -31,6 +31,7 @@ export interface DevinHookInfo {
   has_other_permission_hooks?: boolean
   circuit_broken?: boolean
   circuit_reason?: string
+  circuit_gen?: number
 }
 
 export interface DevinHookRowModel {

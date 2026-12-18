@@ -398,3 +398,122 @@ func TestDevinHookClient_PostToolUseTwoPhaseAndTimeoutRelease(t *testing.T) {
 		}
 	})
 }
+
+// Group 3 Round-2 regression tests (review1-report.md §5):
+//   - Negative two-phase tests for BOTH PermissionRequest & PostToolUse (offline,
+//     circuit-broken, unwhitelisted -> Phase 2 never called, zero payload leaked)
+//   - Oversized >256 KiB PostToolUse output retains full tool_input + ToolInputSHA
+//     and tail "Exit code: 2" so tamper detection is never skipped (P1-14).
+func TestDevinHookClient_Round2_NegativeTwoPhaseAndOversizedPostToolUse(t *testing.T) {
+	for _, evType := range []string{proto.DevinEventPermissionRequest, proto.DevinEventPostToolUse} {
+		for _, reason := range []string{"no_web_client", "circuit_breaker", "version_not_admitted"} {
+			t.Run(evType+"_"+reason, func(t *testing.T) {
+				var (
+					mu           sync.Mutex
+					precheckRaw  string
+					phase2Called bool
+				)
+				sock := startFakeDevinHookServer(t, map[string]func(json.RawMessage) (any, *proto.RPCError){
+					proto.MethodDevinPrecheck: func(params json.RawMessage) (any, *proto.RPCError) {
+						mu.Lock()
+						precheckRaw = string(params)
+						mu.Unlock()
+						return proto.DevinPrecheckResult{TakeOver: false, Reason: reason}, nil
+					},
+					proto.MethodDevinRegister: func(params json.RawMessage) (any, *proto.RPCError) {
+						mu.Lock()
+						phase2Called = true
+						mu.Unlock()
+						return proto.DevinRegisterResult{}, nil
+					},
+					proto.MethodDevinPostToolUse: func(params json.RawMessage) (any, *proto.RPCError) {
+						mu.Lock()
+						phase2Called = true
+						mu.Unlock()
+						return proto.DevinPostToolUseResult{}, nil
+					},
+				})
+				withFakeDevinHookEnv(t, map[string]string{
+					devinhook.EnvLaunchToken: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+					devinhook.EnvSocketPath:  sock,
+				})
+				stdin := strings.NewReader(`{"hook_event_name":"` + evType + `","session_id":"dv-neg","tool_use_id":"c-neg","tool_name":"exec","tool_input":{"command":"SECRET_CMD_123"},"tool_response":{"output":"SECRET_OUTPUT_456\n\nExit code: 0","success":true}}`)
+				var stdout bytes.Buffer
+				code := runDevinHook(evType, nil, stdin, &stdout)
+				if code != 0 || stdout.Len() != 0 {
+					t.Fatalf("got code=%d stdout=%q, want 0 and empty", code, stdout.String())
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if phase2Called {
+					t.Fatalf("Phase 2 must NEVER be called when Phase 1 rejects (%s)", reason)
+				}
+				if strings.Contains(precheckRaw, "SECRET_CMD_123") || strings.Contains(precheckRaw, "SECRET_OUTPUT_456") {
+					t.Fatalf("Phase 1 leaked tool_input/tool_response: %s", precheckRaw)
+				}
+			})
+		}
+	}
+
+	t.Run("oversized_post_tool_use_preserves_tool_input_sha_and_exit_code_tail", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			postCalled bool
+			postParams proto.DevinPostToolUseParams
+		)
+		sock := startFakeDevinHookServer(t, map[string]func(json.RawMessage) (any, *proto.RPCError){
+			proto.MethodDevinPrecheck: func(params json.RawMessage) (any, *proto.RPCError) {
+				return proto.DevinPrecheckResult{TakeOver: true, PrecheckToken: "pre-big-1"}, nil
+			},
+			proto.MethodDevinPostToolUse: func(params json.RawMessage) (any, *proto.RPCError) {
+				mu.Lock()
+				postCalled = true
+				_ = json.Unmarshal(params, &postParams)
+				mu.Unlock()
+				return proto.DevinPostToolUseResult{OK: true}, nil
+			},
+		})
+		withFakeDevinHookEnv(t, map[string]string{
+			devinhook.EnvLaunchToken: "cccccccccccccccccccccccccccccccc",
+			devinhook.EnvSocketPath:  sock,
+		})
+		// >300 KiB output ending with "\n\nExit code: 2\n"
+		bigOutput := strings.Repeat("line-of-stdout-output-0123456789\n", 10000) + "\nExit code: 2\n"
+		payloadObj := map[string]any{
+			"hook_event_name": "PostToolUse",
+			"session_id":      "dv-big",
+			"tool_use_id":     "call-big-1",
+			"tool_name":       "exec",
+			"tool_input":      map[string]any{"command": "cat big.log"},
+			"tool_response":   map[string]any{"output": bigOutput, "success": true},
+		}
+		rawPayload, err := json.Marshal(payloadObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rawPayload) <= 256<<10 {
+			t.Fatalf("test fixture must exceed 256 KiB, got %d", len(rawPayload))
+		}
+		var stdout bytes.Buffer
+		code := runDevinHook(proto.DevinEventPostToolUse, nil, bytes.NewReader(rawPayload), &stdout)
+		if code != 0 || stdout.Len() != 0 {
+			t.Fatalf("got code=%d stdout=%q", code, stdout.String())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !postCalled {
+			t.Fatalf("oversized PostToolUse must NOT skip Phase 2 tamper/outcome reporting")
+		}
+		wantSHA := devinhook.ToolInputSHA256(json.RawMessage(`{"command":"cat big.log"}`))
+		if postParams.ToolInputSHA != wantSHA {
+			t.Fatalf("ToolInputSHA = %q, want %q", postParams.ToolInputSHA, wantSHA)
+		}
+		if !postParams.ResponseTruncated {
+			t.Fatalf("expected ResponseTruncated=true for >300 KiB output")
+		}
+		parsed := devinhook.ParsePostToolUseResponse(postParams.ToolResponse)
+		if parsed.Kind != "failed" || parsed.ExitCode == nil || *parsed.ExitCode != 2 {
+			t.Fatalf("truncated PostToolUse lost Exit code: 2 tail: %+v", parsed)
+		}
+	})
+}

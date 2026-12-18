@@ -23,9 +23,9 @@ const (
 )
 
 var (
-	// rejectMarkerRE matches one or more internal [corral:<hex>] markers so UI
-	// cards and conversation displays strip them without leaking the token.
-	rejectMarkerRE = regexp.MustCompile(`\s*\[corral:[0-9a-fA-F]{16,128}\]`)
+	// rejectMarkerRE matches one or more internal [corral:<hex>] markers (>= 128-bit = 32 hex chars)
+	// using horizontal whitespace only so multi-line messages keep their line breaks (P3-02).
+	rejectMarkerRE = regexp.MustCompile(`[ \t]*\[corral:[0-9a-fA-F]{32,128}\]`)
 
 	// backgroundOutputRE matches Devin CLI's verified background exec PostToolUse
 	// output: "Command running in background with ID: <shell id>" (v5 §5.1).

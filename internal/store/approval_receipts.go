@@ -45,6 +45,7 @@ type ApprovalReceipt struct {
 	EvidenceSource string `json:"evidence_source,omitempty"`
 	Verdict        string `json:"verdict,omitempty"`
 	ActorSource    string `json:"actor_source,omitempty"`
+	ReceiptVersion int64  `json:"receipt_version,omitempty"`
 }
 
 func validReceiptEvidenceSource(src string) bool {

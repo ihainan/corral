@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ihainan/corral/internal/corrald/gw"
@@ -24,6 +25,7 @@ import (
 // (mode=ro) and checks whether message_nodes has a role='tool' row with exact
 // tool_call_id whose content starts with "Tool execution was rejected: " AND
 // contains the exact per-request marker read from stdin (NEVER argv).
+// Uses SQLite instr() prefilter across the full session (no 256-row truncation, P2-06).
 // Outputs ONLY {"found":bool,"matched":bool,"tool_call_state":str} — never echoes the marker.
 const dvRejectionVerifyScript = `import sys, json, os
 try:
@@ -55,7 +57,7 @@ try:
     prefix = 'Tool execution was rejected: '
     found = False
     matched = False
-    for (raw_msg,) in c.execute('select chat_message from message_nodes where session_id = ? order by node_id desc limit 256', (sid,)):
+    for (raw_msg,) in c.execute('select chat_message from message_nodes where session_id = ? and instr(chat_message, ?) > 0 order by node_id desc', (sid, call_id)):
         if not isinstance(raw_msg, str) or len(raw_msg) > (2 << 20):
             continue
         try:
@@ -129,6 +131,7 @@ exec python3 -I -c ` + sshx.QuoteShell(dvToolCallStateScript) + ` "$@"`
 }
 
 type devinPendingRejectMarker struct {
+	requestID    string
 	marker       string
 	hostID       int64
 	ownerID      int64
@@ -140,51 +143,147 @@ type devinPendingRejectMarker struct {
 	createdAt    time.Time
 }
 
-type devinRejectMarkerStore struct {
-	mu      sync.Mutex
-	markers map[string]*devinPendingRejectMarker // key: requestID
+type devinRejectSlot struct {
+	pm        *devinPendingRejectMarker
+	delivered bool
+	failed    bool
+	started   bool
+	createdAt time.Time
 }
 
-func (m *devinRejectMarkerStore) put(reqID string, entry *devinPendingRejectMarker) {
+// devinRejectMarkerStore coordinates per-request 128-bit rejection markers with
+// independent hook delivery confirmations without race conditions (P1-11):
+// whichever of registerMarker() or markDelivered(true) arrives second atomically
+// claims and returns the marker exactly once to trigger sessions.db verification.
+type devinRejectMarkerStore struct {
+	mu    sync.Mutex
+	slots map[string]*devinRejectSlot // key: requestID
+}
+
+func (m *devinRejectMarkerStore) pruneLocked(now time.Time) {
+	for k, v := range m.slots {
+		if now.Sub(v.createdAt) > 10*time.Minute {
+			if v.pm != nil {
+				v.pm.marker = ""
+			}
+			delete(m.slots, k)
+		}
+	}
+}
+
+func (m *devinRejectMarkerStore) registerMarker(reqID string, entry *devinPendingRejectMarker) *devinPendingRejectMarker {
 	if reqID == "" || entry == nil || entry.marker == "" {
-		return
+		return nil
 	}
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.markers == nil {
-		m.markers = make(map[string]*devinPendingRejectMarker)
+	if m.slots == nil {
+		m.slots = make(map[string]*devinRejectSlot)
 	}
-	// Prune stale markers older than 5 minutes.
-	for k, v := range m.markers {
-		if now.Sub(v.createdAt) > 5*time.Minute {
-			v.marker = ""
-			delete(m.markers, k)
-		}
+	m.pruneLocked(now)
+	slot, ok := m.slots[reqID]
+	if !ok {
+		m.slots[reqID] = &devinRejectSlot{pm: entry, createdAt: now}
+		return nil
 	}
-	m.markers[reqID] = entry
+	if slot.failed {
+		entry.marker = ""
+		delete(m.slots, reqID)
+		return nil
+	}
+	if slot.delivered && !slot.started {
+		slot.started = true
+		delete(m.slots, reqID)
+		return entry
+	}
+	slot.pm = entry
+	return nil
 }
 
-func (m *devinRejectMarkerStore) take(reqID string) *devinPendingRejectMarker {
+func (m *devinRejectMarkerStore) markDelivered(reqID string, delivered bool) *devinPendingRejectMarker {
+	if reqID == "" {
+		return nil
+	}
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.markers == nil {
-		return nil
+	if m.slots == nil {
+		m.slots = make(map[string]*devinRejectSlot)
 	}
-	v, ok := m.markers[reqID]
+	m.pruneLocked(now)
+	slot, ok := m.slots[reqID]
 	if !ok {
+		m.slots[reqID] = &devinRejectSlot{
+			delivered: delivered,
+			failed:    !delivered,
+			createdAt: now,
+		}
 		return nil
 	}
-	delete(m.markers, reqID)
-	return v
+	if !delivered {
+		slot.failed = true
+		if slot.pm != nil {
+			slot.pm.marker = ""
+			slot.pm = nil
+		}
+		return nil
+	}
+	slot.delivered = true
+	if slot.pm != nil && !slot.started {
+		slot.started = true
+		pm := slot.pm
+		delete(m.slots, reqID)
+		return pm
+	}
+	return nil
 }
 
-// Test hooks for read-only sessions.db rejection & tool_call_state verification.
+func (m *devinRejectMarkerStore) cancel(reqID string) {
+	if reqID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if slot, ok := m.slots[reqID]; ok {
+		if slot.pm != nil {
+			slot.pm.marker = ""
+		}
+		delete(m.slots, reqID)
+	}
+}
+
+type devinToolStateTask struct {
+	ownerID      int64
+	hostID       int64
+	webSessionID string
+	pane         string
+	dbPath       string
+	requestID    string
+	agentSession string
+	toolUseID    string
+	parsed       devinhook.PostToolUseOutcome
+	atMs         int64
+}
+
+// Test hooks and bounded backoff delays for read-only sessions.db verification.
 var (
-	devinVerifyMu              sync.RWMutex
-	devinRejectionVerifyHook   func(ctx context.Context, hostID int64, sid, callID, marker string) (found, matched bool, toolCallState string)
-	devinToolCallStateHook     func(ctx context.Context, hostID int64, sid, callID string) string
-	devinRejectionVerifyDelays = []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, 1 * time.Second, 2 * time.Second, 3 * time.Second}
+	devinVerifyMu            sync.RWMutex
+	devinRejectionVerifyHook func(ctx context.Context, hostID int64, sid, callID, marker string) (found, matched bool, toolCallState string)
+	devinToolCallStateHook   func(ctx context.Context, hostID int64, sid, callID string) string
+	// P2-06: Bounded backoff spanning >60s to cover slow parallel hooks delaying sessions.db writes.
+	devinRejectionVerifyDelays = []time.Duration{
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		1 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		6 * time.Second,
+		10 * time.Second,
+		15 * time.Second,
+		25 * time.Second,
+	}
+	devinPolicySeqCounter atomic.Uint64
 )
 
 func hashLaunchInstance(tok string) string {
@@ -212,19 +311,31 @@ func (s *Server) devinApprovalAcceptanceOpen() bool {
 	return true
 }
 
-func (s *Server) isHostDevinApprovalEnabled(ctx context.Context, ownerID, hostID int64) (bool, store.HostDevinApprovalState) {
+// effectiveHostDevinCaps loads the host's Devin version and disabled capability
+// overrides fail-closed (P1-15: any DB error returns empty/disabled CapabilitySet).
+func (s *Server) effectiveHostDevinCaps(ctx context.Context, ownerID, hostID int64) (devinhook.CapabilitySet, store.HostDevinApprovalState, bool) {
 	if s == nil || s.store == nil || ownerID <= 0 || hostID <= 0 {
-		return false, store.HostDevinApprovalState{}
+		return devinhook.CapabilitySet{}, store.HostDevinApprovalState{}, false
 	}
 	st, ok, err := s.store.GetHostDevinApprovalState(ctx, ownerID, hostID)
 	if err != nil || !ok {
-		return false, store.HostDevinApprovalState{}
+		return devinhook.CapabilitySet{}, store.HostDevinApprovalState{}, false
 	}
-	return st.Enabled && st.HookInstalled && !st.CircuitBroken, st
+	if st.DevinVersion == "" {
+		return devinhook.CapabilitySet{}, st, false
+	}
+	disabled, derr := s.store.ListDisabledDevinCapabilities(ctx, st.DevinVersion)
+	if derr != nil {
+		// P1-15: fail closed when capability overrides cannot be read.
+		return devinhook.CapabilitySet{}, st, false
+	}
+	caps, wl := devinhook.EffectiveCapabilities(st.DevinVersion, disabled)
+	return caps, st, wl
 }
 
-// syncHostDevinPolicy computes the current Devin admission verdict and online
-// web client presence for (ownerID, hostID) and pushes it to corrald.
+// syncHostDevinPolicy computes the current scoped Devin admission verdict,
+// effective capability set, and online web client presence for (ownerID, hostID)
+// and pushes it to corrald with a monotonic PolicySeq (P1-06, P1-07, P1-15).
 func (s *Server) syncHostDevinPolicy(ctx context.Context, ownerID, hostID int64, revokeReason string) {
 	if s == nil || s.corrald == nil || s.store == nil || ownerID <= 0 || hostID <= 0 {
 		return
@@ -237,8 +348,14 @@ func (s *Server) syncHostDevinPolicy(ctx context.Context, ownerID, hostID int64,
 		return
 	}
 	var disabledCaps map[string]bool
+	capErr := false
 	if st.DevinVersion != "" {
-		disabledCaps, _ = s.store.ListDisabledDevinCapabilities(ctx, st.DevinVersion)
+		var derr error
+		disabledCaps, derr = s.store.ListDisabledDevinCapabilities(ctx, st.DevinVersion)
+		if derr != nil {
+			// P1-15: fail closed if disabled capability table query fails.
+			capErr = true
+		}
 	}
 	adm := devinhook.EvaluateAdmission(devinhook.AdmissionInput{
 		HostEnabled:      st.Enabled,
@@ -247,26 +364,96 @@ func (s *Server) syncHostDevinPolicy(ctx context.Context, ownerID, hostID int64,
 		DevinVersion:     st.DevinVersion,
 		DisabledCaps:     disabledCaps,
 		OtherPermHooks:   st.OtherHooksDetected,
-		CircuitBroken:    st.CircuitBroken,
+		CircuitBroken:    st.CircuitBroken || capErr,
 		AcceptanceOpen:   s.devinApprovalAcceptanceOpen(),
 	})
 	webOnline := s.events != nil && s.events.HasOnlineWebClient(ownerID)
+	seq := devinPolicySeqCounter.Add(1)
 	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	_, _ = s.corrald.DevinPolicy(pctx, ownerID, hostID, proto.DevinPolicyParams{
-		Enabled:         st.Enabled && st.HookInstalled,
+		Scope:           proto.DevinScopeKey(ownerID, hostID),
+		PolicySeq:       seq,
+		Enabled:         st.Enabled && st.HookInstalled && !capErr,
 		WebOnline:       webOnline,
 		DevinVersion:    st.DevinVersion,
 		VersionAdmitted: adm.Allowed,
 		AllowPermitted:  adm.AllowPermitted,
+		Capabilities:    adm.Capabilities,
 		CircuitBroken:   st.CircuitBroken,
 		RevokeReason:    revokeReason,
 	})
 }
 
+// resyncDevinOnCorraldConnect pushes current scoped Devin policies (including
+// live online web client status) and re-registers recent durable launch bindings
+// whenever a gateway connects or reconnects to corrald (P1-06, P2-04).
+func (s *Server) resyncDevinOnCorraldConnect(ctx context.Context, refs []gw.HostUserRef) {
+	if s == nil || s.store == nil || s.corrald == nil || len(refs) == 0 {
+		return
+	}
+	for _, ref := range refs {
+		if ref.UserID <= 0 || ref.HostID <= 0 {
+			continue
+		}
+		if !s.corrald.SupportsDevinPermission(ref.UserID, ref.HostID) {
+			continue
+		}
+		// Always sync policy first so corrald has current online/enabled/capability state.
+		s.syncHostDevinPolicy(ctx, ref.UserID, ref.HostID, "")
+		// Re-register recent durable Devin launch bindings so running Devin sessions survive corrald restart (P2-04).
+		bindings, err := s.store.ListDevinLaunchBindingsForHost(ctx, ref.UserID, ref.HostID, 24*time.Hour)
+		if err != nil {
+			continue
+		}
+		scope := proto.DevinScopeKey(ref.UserID, ref.HostID)
+		for _, b := range bindings {
+			s.permHooks.restoreDevinLaunch(b)
+			bctx, bcancel := context.WithTimeout(ctx, 2*time.Second)
+			_, _ = s.corrald.DevinBind(bctx, ref.UserID, ref.HostID, proto.DevinBindParams{
+				LaunchToken:    b.LaunchToken,
+				Scope:          scope,
+				PinNow:         true,
+				Mode:           b.Mode,
+				HerdrSocket:    b.HerdrSocket,
+				HerdrWorkspace: b.HerdrWorkspace,
+				Pane:           b.Pane,
+				TmuxSocket:     b.TmuxSocket,
+				TmuxSessionID:  b.TmuxSessionID,
+				TmuxPane:       b.TmuxPane,
+				WebSessionID:   b.WebSessionID,
+				DevinVersion:   b.DevinVersion,
+				ConfigHash:     b.ConfigHash,
+			})
+			bcancel()
+		}
+	}
+}
+
+// lookupDevinLaunch resolves a Devin launch token from in-memory permHooks
+// first, falling back to SQLite devin_launch_bindings so gateway restarts or
+// cache evictions never strand running Devin sessions (P2-04).
+func (s *Server) lookupDevinLaunch(ctx context.Context, tok string) (permLaunchTarget, bool) {
+	if s == nil || strings.TrimSpace(tok) == "" {
+		return permLaunchTarget{}, false
+	}
+	if tgt, ok := s.permHooks.lookupLaunch(tok); ok {
+		return tgt, true
+	}
+	if s.store != nil {
+		rec, err := s.store.GetDevinLaunchBinding(ctx, tok)
+		if err == nil && rec != nil {
+			if tgt, ok := s.permHooks.restoreDevinLaunch(*rec); ok {
+				return tgt, true
+			}
+		}
+	}
+	return permLaunchTarget{}, false
+}
+
 // onWebClientPresenceChanged notifies connected corrald daemons whenever a user's
 // browser client count transitions between 0 and >=1 so Devin hooks immediately
-// release when no web client is online (v4 三).
+// release when no web client is online (v4 三, P1-06).
 func (s *Server) onWebClientPresenceChanged(userID int64, online bool) {
 	if s == nil || s.store == nil || s.corrald == nil || s.closed.Load() || userID <= 0 {
 		return
@@ -294,7 +481,7 @@ func (s *Server) onWebClientPresenceChanged(userID int64, online bool) {
 // broadcastDevinApprovalReceipt sends the reconciled Devin receipt to authorized
 // viewers of the matching Corral session (if running).
 func (s *Server) broadcastDevinApprovalReceipt(ctx context.Context, hostID int64, reqID, agentSession, toolUseID string) {
-	if s == nil || s.store == nil || s.events == nil {
+	if s == nil || s.store == nil || s.events == nil || reqID == "" {
 		return
 	}
 	rec, err := s.store.GetDevinApprovalRecord(ctx, hostID, reqID, agentSession, toolUseID)
@@ -318,7 +505,10 @@ func (s *Server) onCorraldPermissionDelivered(refs []gw.HostUserRef, ev proto.Pe
 	if s == nil || len(refs) == 0 || ev.ID == "" {
 		return
 	}
-	tgt, ok := s.permHooks.lookupLaunch(ev.LaunchToken)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tgt, ok := s.lookupDevinLaunch(ctx, ev.LaunchToken)
 	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
 		return
 	}
@@ -327,8 +517,7 @@ func (s *Server) onCorraldPermissionDelivered(refs []gw.HostUserRef, ev proto.Pe
 		status = store.DevinDeliveryDelivered
 	}
 	if s.store != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
+		if err := s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
 			HostID:         tgt.HostID,
 			RequestID:      ev.ID,
 			AgentSession:   ev.SessionID,
@@ -337,28 +526,30 @@ func (s *Server) onCorraldPermissionDelivered(refs []gw.HostUserRef, ev proto.Pe
 			Status:         status,
 			ErrorDetail:    ev.Error,
 			DeliveredAt:    ev.AtMs,
-		})
+		}); err != nil && s.log != nil {
+			s.log.Warn("record devin delivery failed", "request_id", ev.ID, "err", err)
+		}
 		s.broadcastDevinApprovalReceipt(ctx, tgt.HostID, ev.ID, ev.SessionID, ev.ToolUseID)
-		cancel()
 	}
 	s.wakeMatchingPermissionSessions(tgt)
 
-	// If a web deny decision was confirmed delivered, start read-only sessions.db
-	// verification for the per-request 128-bit marker (v5 §2).
-	if ev.Delivered {
-		if pm := s.devinRejectMarkers.take(ev.ID); pm != nil {
-			s.startDevinRejectionVerify(pm)
-		}
-	} else {
-		// Delivery explicitly failed: drop marker immediately.
-		if pm := s.devinRejectMarkers.take(ev.ID); pm != nil {
-			pm.marker = ""
-		}
+	// P1-11: Race-free coordination with Decide(deny). Whichever finishes second
+	// claims the marker once and starts read-only sessions.db verification.
+	if pm := s.devinRejectMarkers.markDelivered(ev.ID, ev.Delivered); pm != nil {
+		s.startDevinRejectionVerify(pm)
 	}
 }
 
 func (s *Server) startDevinRejectionVerify(pm *devinPendingRejectMarker) {
-	if s == nil || pm == nil || pm.marker == "" || s.closed.Load() {
+	if s == nil || pm == nil || pm.marker == "" || pm.requestID == "" || s.closed.Load() {
+		return
+	}
+	// P1-15: Do not perform or record rejection_adoption when that capability is degraded.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	caps, _, wl := s.effectiveHostDevinCaps(ctx, pm.ownerID, pm.hostID)
+	cancel()
+	if wl && !caps.RejectionAdoption {
+		pm.marker = ""
 		return
 	}
 	s.receiptVerifyWg.Add(1)
@@ -386,6 +577,14 @@ func (s *Server) runDevinRejectionVerify(pm *devinPendingRejectMarker) {
 		if s.closed.Load() {
 			return
 		}
+		// Re-check rejection_adoption capability before each probe (P1-15).
+		cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+		caps, _, wl := s.effectiveHostDevinCaps(cctx, pm.ownerID, pm.hostID)
+		ccancel()
+		if wl && !caps.RejectionAdoption {
+			return
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		var (
 			found, matched bool
@@ -406,6 +605,7 @@ func (s *Server) runDevinRejectionVerify(pm *devinPendingRejectMarker) {
 			if matched {
 				_ = s.store.UpsertDevinExecution(uctx, store.DevinApprovalExecution{
 					HostID:           pm.hostID,
+					RequestID:        pm.requestID,
 					AgentSession:     pm.agentSession,
 					ToolUseID:        pm.toolUseID,
 					Outcome:          store.DevinOutcomeRejectedWeb,
@@ -416,13 +616,14 @@ func (s *Server) runDevinRejectionVerify(pm *devinPendingRejectMarker) {
 			} else if tcState != "" {
 				_ = s.store.UpsertDevinExecution(uctx, store.DevinApprovalExecution{
 					HostID:        pm.hostID,
+					RequestID:     pm.requestID,
 					AgentSession:  pm.agentSession,
 					ToolUseID:     pm.toolUseID,
 					ToolCallState: tcState,
 					UpdatedAt:     time.Now().UnixMilli(),
 				})
 			}
-			s.broadcastDevinApprovalReceipt(uctx, pm.hostID, "", pm.agentSession, pm.toolUseID)
+			s.broadcastDevinApprovalReceipt(uctx, pm.hostID, pm.requestID, pm.agentSession, pm.toolUseID)
 			ucancel()
 		}
 		return
@@ -472,7 +673,7 @@ func (s *Server) queryDevinRejectionRecord(ctx context.Context, pm *devinPending
 	return parsed.Found, parsed.Matched, parsed.ToolCallState
 }
 
-func (s *Server) queryDevinToolCallState(ctx context.Context, ownerID, hostID int64, sid, callID string) string {
+func (s *Server) queryDevinToolCallState(ctx context.Context, ownerID, hostID int64, webSessionID, dbPath, sid, callID string) string {
 	devinVerifyMu.RLock()
 	hook := devinToolCallStateHook
 	devinVerifyMu.RUnlock()
@@ -482,11 +683,11 @@ func (s *Server) queryDevinToolCallState(ctx context.Context, ownerID, hostID in
 	if !devinSessionID.MatchString(sid) {
 		return ""
 	}
-	sess := s.findRunningSessionSSH(ownerID, hostID, "")
+	sess := s.findRunningSessionSSH(ownerID, hostID, webSessionID)
 	if sess == nil || sess.Client() == nil {
 		return ""
 	}
-	res, err := sshx.Exec(ctx, sess.Client(), dvToolCallStateCommand("", sid, callID), 2048, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(ctx, sess.Client(), dvToolCallStateCommand(dbPath, sid, callID), 2048, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil || len(bytes.TrimSpace(res.Out)) == 0 {
 		return ""
 	}
@@ -499,50 +700,150 @@ func (s *Server) queryDevinToolCallState(ctx context.Context, ownerID, hostID in
 	return strings.TrimSpace(parsed.State)
 }
 
-func (s *Server) onCorraldPermissionPostToolUse(refs []gw.HostUserRef, ev proto.PermissionPostToolUseEventData) {
-	if s == nil || len(refs) == 0 || ev.ToolUseID == "" {
+// enqueueDevinToolStateCheck runs tool_call_state cross-checking asynchronously
+// off corrald's synchronous event dispatch path (P2-07).
+func (s *Server) enqueueDevinToolStateCheck(task devinToolStateTask) {
+	if s == nil || s.closed.Load() || s.store == nil || task.requestID == "" {
 		return
 	}
-	tgt, ok := s.permHooks.lookupLaunch(ev.LaunchToken)
-	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
-		return
-	}
+	s.receiptVerifyWg.Add(1)
+	go func() {
+		defer s.receiptVerifyWg.Done()
+		if s.closed.Load() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		tcState := s.queryDevinToolCallState(ctx, task.ownerID, task.hostID, task.webSessionID, task.dbPath, task.agentSession, task.toolUseID)
+		cancel()
+		if tcState == "" || s.closed.Load() {
+			return
+		}
+		reconciled := devinhook.ReconcileOutcomeWithToolCallState(task.parsed, tcState)
+		uctx, ucancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer ucancel()
+		_ = s.store.UpsertDevinExecution(uctx, store.DevinApprovalExecution{
+			HostID:        task.hostID,
+			RequestID:     task.requestID,
+			AgentSession:  task.agentSession,
+			ToolUseID:     task.toolUseID,
+			Outcome:       reconciled.Kind,
+			ExitCode:      reconciled.ExitCode,
+			BackgroundID:  reconciled.BackgroundID,
+			ToolCallState: tcState,
+			UpdatedAt:     task.atMs + 1,
+		})
+		s.broadcastDevinApprovalReceipt(uctx, task.hostID, task.requestID, task.agentSession, task.toolUseID)
+	}()
+}
 
+func (s *Server) onCorraldPermissionPostToolUse(refs []gw.HostUserRef, ev proto.PermissionPostToolUseEventData) {
+	if s == nil || len(refs) == 0 || ev.ToolUseID == "" || ev.ID == "" {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Cross-check PostToolUse outcome with sessions.db tool_call_state (v5 §1.3, §2).
-	tcState := s.queryDevinToolCallState(ctx, tgt.OwnerID, tgt.HostID, ev.SessionID, ev.ToolUseID)
+	tgt, ok := s.lookupDevinLaunch(ctx, ev.LaunchToken)
+	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
+		return
+	}
+	if s.store == nil {
+		return
+	}
+
+	// P1-01: Only record execution outcomes for managed web-submitted approval instances.
+	existingRec, err := s.store.GetDevinApprovalRecord(ctx, tgt.HostID, ev.ID, ev.SessionID, ev.ToolUseID)
+	if err != nil || existingRec == nil {
+		return
+	}
+
+	// P1-14: Secondary gateway-side tamper verification using persisted tool_input_hash
+	// even if corrald's in-memory decided cache evicted the entry.
+	inputMismatch := ev.InputMismatch
+	if !inputMismatch && existingRec.Submission.ToolInputHash != "" {
+		gotSHA := strings.TrimSpace(ev.ToolInputSHA)
+		if gotSHA == "" && len(ev.ToolInput) > 0 {
+			gotSHA = devinhook.ToolInputSHA256(ev.ToolInput)
+		}
+		if gotSHA == "" || gotSHA != existingRec.Submission.ToolInputHash {
+			inputMismatch = true
+		}
+	}
+
+	// P1-15: Check effective execution_result capability; when degraded, do not claim completed/failed.
+	caps, _, wl := s.effectiveHostDevinCaps(ctx, tgt.OwnerID, tgt.HostID)
+	execResultEnabled := !wl || caps.ExecutionResult
+
 	parsed := devinhook.PostToolUseOutcome{
 		Kind:         ev.OutcomeKind,
 		ExitCode:     ev.ExitCode,
 		BackgroundID: ev.BackgroundID,
 	}
-	reconciled := devinhook.ReconcileOutcomeWithToolCallState(parsed, tcState)
-	outcome := reconciled.Kind
-	if ev.InputMismatch {
+	outcome := parsed.Kind
+	if inputMismatch {
 		outcome = store.DevinOutcomeInputMismatch
+		parsed.ExitCode = nil
+		parsed.BackgroundID = ""
+	} else if !execResultEnabled {
+		outcome = store.DevinOutcomeUnknown
+		parsed.ExitCode = nil
+		parsed.BackgroundID = ""
 	}
 
-	if s.store != nil {
-		_ = s.store.UpsertDevinExecution(ctx, store.DevinApprovalExecution{
-			HostID:        tgt.HostID,
-			AgentSession:  ev.SessionID,
-			ToolUseID:     ev.ToolUseID,
-			RequestID:     ev.ID,
-			Outcome:       outcome,
-			ExitCode:      reconciled.ExitCode,
-			BackgroundID:  reconciled.BackgroundID,
-			ToolCallState: tcState,
-			InputMismatch: ev.InputMismatch,
-			UpdatedAt:     ev.AtMs,
-		})
-		if ev.InputMismatch {
-			_ = s.store.TripHostDevinCircuitBreaker(ctx, tgt.OwnerID, tgt.HostID, "tool_input_mismatch")
-		}
-		s.broadcastDevinApprovalReceipt(ctx, tgt.HostID, ev.ID, ev.SessionID, ev.ToolUseID)
+	if err := s.store.UpsertDevinExecution(ctx, store.DevinApprovalExecution{
+		HostID:        tgt.HostID,
+		RequestID:     ev.ID,
+		AgentSession:  ev.SessionID,
+		ToolUseID:     ev.ToolUseID,
+		Outcome:       outcome,
+		ExitCode:      parsed.ExitCode,
+		BackgroundID:  parsed.BackgroundID,
+		InputMismatch: inputMismatch,
+		UpdatedAt:     ev.AtMs,
+	}); err != nil && s.log != nil {
+		s.log.Warn("upsert devin execution failed", "request_id", ev.ID, "err", err)
 	}
+
+	if inputMismatch {
+		// P1-07: Trip circuit breaker across ALL shared host records on this corrald daemon!
+		for _, ref := range refs {
+			if ref.UserID <= 0 || ref.HostID <= 0 {
+				continue
+			}
+			_ = s.store.TripHostDevinCircuitBreaker(ctx, ref.UserID, ref.HostID, "tool_input_mismatch")
+			s.syncHostDevinPolicy(ctx, ref.UserID, ref.HostID, proto.PermissionReasonCircuitBreaker)
+		}
+	}
+
+	s.broadcastDevinApprovalReceipt(ctx, tgt.HostID, ev.ID, ev.SessionID, ev.ToolUseID)
 	s.wakeMatchingPermissionSessions(tgt)
+
+	// P2-07: Run sessions.db tool_call_state cross-check asynchronously using the
+	// instance's actual located dbPath & session, never blocking corrald's event dispatcher.
+	if !inputMismatch && execResultEnabled && (outcome == store.DevinOutcomeCompleted || outcome == store.DevinOutcomeFailed) {
+		dbPath := ""
+		if sess := s.findRunningSessionSSH(tgt.OwnerID, tgt.HostID, existingRec.Submission.SessionID); sess != nil {
+			if st := s.convos.peek(convoStateKey(sess, existingRec.Submission.Pane)); st != nil {
+				st.mu.Lock()
+				if st.agent == "devin" {
+					dbPath = st.log
+				}
+				st.mu.Unlock()
+			}
+		}
+		s.enqueueDevinToolStateCheck(devinToolStateTask{
+			ownerID:      tgt.OwnerID,
+			hostID:       tgt.HostID,
+			webSessionID: existingRec.Submission.SessionID,
+			pane:         existingRec.Submission.Pane,
+			dbPath:       dbPath,
+			requestID:    ev.ID,
+			agentSession: ev.SessionID,
+			toolUseID:    ev.ToolUseID,
+			parsed:       parsed,
+			atMs:         ev.AtMs,
+		})
+	}
 }
 
 func (s *Server) onCorraldDevinCircuitBreak(refs []gw.HostUserRef, ev proto.DevinCircuitBreakEventData) {
@@ -556,14 +857,9 @@ func (s *Server) onCorraldDevinCircuitBreak(refs []gw.HostUserRef, ev proto.Devi
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if tgt, ok := s.permHooks.lookupLaunch(ev.LaunchToken); ok && hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
-		if s.store != nil {
-			_ = s.store.TripHostDevinCircuitBreaker(ctx, tgt.OwnerID, tgt.HostID, reason)
-		}
-		s.syncHostDevinPolicy(ctx, tgt.OwnerID, tgt.HostID, proto.PermissionReasonCircuitBreaker)
-		s.wakeMatchingPermissionSessions(tgt)
-		return
-	}
+	// P1-07: Remote ~/.config/devin/config.json is shared across all host records
+	// pointing at this remote account/corrald, so persist circuit break & sync
+	// policy across EVERY matching ref.
 	for _, ref := range refs {
 		if ref.UserID <= 0 || ref.HostID <= 0 {
 			continue
@@ -573,14 +869,106 @@ func (s *Server) onCorraldDevinCircuitBreak(refs []gw.HostUserRef, ev proto.Devi
 		}
 		s.syncHostDevinPolicy(ctx, ref.UserID, ref.HostID, proto.PermissionReasonCircuitBreaker)
 	}
+	if tgt, ok := s.lookupDevinLaunch(ctx, ev.LaunchToken); ok {
+		s.wakeMatchingPermissionSessions(tgt)
+	}
 }
 
-// GET /api/admin/devin-capabilities
+// registerDevinLaunchBinding persists the Devin launch token routing metadata
+// in SQLite (P2-04) and pushes the scoped binding + latest policy to corrald
+// (P1-05, P1-07). When pinNow is true, corrald immediately pins the live
+// (DevinPID, DevinStart, ACPPID, ACPStart) so later manual relaunches in the
+// same pane can never inherit the token.
+func (s *Server) registerDevinLaunchBinding(
+	ctx context.Context,
+	sess *term.Session,
+	how agentStart,
+	mode, herdrSocket, herdrWS, pane, tmuxSock, tmuxSess, tmuxSID, tmuxPane string,
+	pinNow bool,
+) {
+	if s == nil || sess == nil || strings.TrimSpace(how.permHookLaunch) == "" {
+		return
+	}
+	scope := proto.DevinScopeKey(sess.OwnerID, sess.HostID)
+	if s.store != nil {
+		bctx, bcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.store.SaveDevinLaunchBinding(bctx, store.DevinLaunchBindingRecord{
+			LaunchToken:    how.permHookLaunch,
+			OwnerID:        sess.OwnerID,
+			HostID:         sess.HostID,
+			Mode:           mode,
+			HerdrSocket:    herdrSocket,
+			HerdrWorkspace: herdrWS,
+			Pane:           pane,
+			TmuxSocket:     tmuxSock,
+			TmuxSessionID:  tmuxSID,
+			TmuxPane:       tmuxPane,
+			WebSessionID:   sess.ID,
+			DevinVersion:   how.devinLiveVersion,
+			ConfigHash:     how.devinConfigHash,
+			CreatedAt:      time.Now().UnixMilli(),
+		})
+		bcancel()
+	}
+	if s.corrald != nil {
+		pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer pcancel()
+		_, _ = s.corrald.DevinBind(pctx, sess.OwnerID, sess.HostID, proto.DevinBindParams{
+			LaunchToken:    how.permHookLaunch,
+			Scope:          scope,
+			Mode:           mode,
+			HerdrSocket:    herdrSocket,
+			HerdrWorkspace: herdrWS,
+			Pane:           pane,
+			TmuxSocket:     tmuxSock,
+			TmuxSessionID:  tmuxSID,
+			TmuxPane:       tmuxPane,
+			WebSessionID:   sess.ID,
+			PinNow:         pinNow,
+			DevinVersion:   how.devinLiveVersion,
+			ConfigHash:     how.devinConfigHash,
+		})
+		s.syncHostDevinPolicy(pctx, sess.OwnerID, sess.HostID, "")
+	}
+}
+
+// cleanupDevinLaunch revokes a launch token from in-memory routing, SQLite,
+// and corrald when agent startup fails (P1-05).
+func (s *Server) cleanupDevinLaunch(ctx context.Context, ownerID, hostID int64, kind, tok string) {
+	if s == nil {
+		return
+	}
+	s.permHooks.removeLaunch(tok)
+	if kind != "devin" || strings.TrimSpace(tok) == "" {
+		return
+	}
+	if s.store != nil {
+		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.store.DeleteDevinLaunchBinding(dctx, tok)
+		dcancel()
+	}
+	if s.corrald != nil {
+		uctx, ucancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = s.corrald.DevinBind(uctx, ownerID, hostID, proto.DevinBindParams{
+			LaunchToken: tok,
+			Scope:       proto.DevinScopeKey(ownerID, hostID),
+			Unbind:      true,
+		})
+		ucancel()
+	}
+}
+
+// GET /api/admin/devin-capabilities and GET /api/v1/admin/devin-capabilities
 func (s *Server) apiAdminGetDevinCapabilities(w http.ResponseWriter, r *http.Request) {
 	versions := devinhook.WhitelistedVersions()
 	var overrides []store.DevinCapabilityOverride
 	if s.store != nil {
-		overrides, _ = s.store.ListAllDevinCapabilityOverrides(r.Context())
+		var err error
+		overrides, err = s.store.ListAllDevinCapabilityOverrides(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to load capability overrides")
+			return
+		}
 	}
 	effective := make(map[string]devinhook.CapabilitySet, len(versions))
 	for _, ver := range versions {
@@ -610,20 +998,19 @@ type degradeDevinCapBody struct {
 	Source       string   `json:"source,omitempty"`
 }
 
-// POST /api/admin/devin-capabilities/degrade
-// Degrade-only endpoint called by cliprobe daily probes or administrators (v4 §3 二.9, task §4).
-// It can ONLY disable failing capabilities and revoke in-flight pending Devin cards;
-// it NEVER adds or auto-opens an unwhitelisted Devin version.
+// POST /api/admin/devin-capabilities/degrade and POST /api/v1/admin/devin-capabilities/degrade
+// Degrade-only endpoint called by cliprobe daily probes (via admin Bearer PAT) or
+// browser administrators (v4 §3 二.9, task §4, P1-16, P2-10).
+// It can ONLY disable failing capabilities on an exact whitelisted version and
+// revoke in-flight pending Devin cards; it NEVER adds or auto-opens new versions.
 func (s *Server) apiAdminDegradeDevinCapabilities(w http.ResponseWriter, r *http.Request) {
 	var b degradeDevinCapBody
 	if err := readJSON(r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	ver := devinhook.ParseVersion(b.Version)
-	if ver == "" {
-		ver = strings.TrimSpace(b.Version)
-	}
+	// P2-10: Exact raw version validation (never truncate 3000.17.20.1 / +build / -rc1).
+	ver := strings.TrimSpace(b.Version)
 	targetCaps := append([]string(nil), b.Capabilities...)
 	if strings.TrimSpace(b.Capability) != "" {
 		targetCaps = append(targetCaps, strings.TrimSpace(b.Capability))
@@ -646,7 +1033,7 @@ func (s *Server) apiAdminDegradeDevinCapabilities(w http.ResponseWriter, r *http
 	if source == "" {
 		source = "cliprobe"
 	}
-	reason := strings.TrimSpace(b.Reason)
+	reason := devinhook.StripRejectMarker(strings.TrimSpace(b.Reason))
 	if reason == "" {
 		reason = "probe_degraded"
 	}
@@ -676,7 +1063,12 @@ func (s *Server) apiAdminDegradeDevinCapabilities(w http.ResponseWriter, r *http
 	})
 	var disabled map[string]bool
 	if s.store != nil {
-		disabled, _ = s.store.ListDisabledDevinCapabilities(r.Context(), ver)
+		var derr error
+		disabled, derr = s.store.ListDisabledDevinCapabilities(r.Context(), ver)
+		if derr != nil {
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to verify updated capability state")
+			return
+		}
 	}
 	caps, whitelisted := devinhook.EffectiveCapabilities(ver, disabled)
 	writeJSON(w, http.StatusOK, map[string]any{

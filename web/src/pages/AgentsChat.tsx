@@ -36,7 +36,8 @@ import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
 import { resolveOpenTerminalPane } from '../terminal/readonlyApprovalLogic'
-import { applyConfirmedReceiptForLiveContext, formatReceiptText, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
+import { applyConfirmedReceiptForLiveContext, formatReceiptText, mergeApprovalReceiptList, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
+import { createDevinTransientNotice, DEVIN_TRANSIENT_NOTICE_TTL_MS, formatDevinOutcomeText, isDevinTransientNoticeActive, type DevinTransientNotice } from '../terminal/devinPermLogic'
 import { onPushApprovalReceipt } from '../terminal/pushEvents'
 import type { PushApprovalReceipt } from '../terminal/pushEventsLogic'
 import { choiceText } from '../terminal/askText'
@@ -6070,9 +6071,38 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     agentRunning: agentRunningForOutcome,
     resetKey: `${sid} ${receiptPane}`,
   })
+  const devinNoticeScope = `${sid} ${receiptPane}`
+  const [devinNotice, setDevinNotice] = useState<DevinTransientNotice | null>(null)
+  const [devinNoticeNow, setDevinNoticeNow] = useState(() => Date.now())
+  useEffect(() => {
+    setDevinNotice(null)
+  }, [devinNoticeScope])
+  useEffect(() => {
+    if (!devinNotice) return
+    const rem = DEVIN_TRANSIENT_NOTICE_TTL_MS - (Date.now() - devinNotice.atMs)
+    if (rem <= 0) {
+      setDevinNotice(null)
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setDevinNoticeNow(Date.now())
+      setDevinNotice((cur) => (cur && cur.requestId === devinNotice.requestId ? null : cur))
+    }, rem + 50)
+    return () => window.clearTimeout(timer)
+  }, [devinNotice])
+  const activeDevinNotice = isDevinTransientNoticeActive(devinNotice, devinNoticeScope, devinNoticeNow) ? devinNotice : null
   const handlePermDone = useCallback(
     (requestId: string, resolvedBy?: string, doneCtx?: { sessionId: string; pane?: string; agentSession?: string }) => {
       if (doneCtx && !sameStructuredSessionCtx(doneCtx, receiptCtxRef.current)) return
+      const finishedReq = structuredPerms.find((r) => r.id === requestId)
+      if (finishedReq?.agent_kind === 'devin' && resolvedBy && resolvedBy !== 'corral') {
+        const now = Date.now()
+        const nextNotice = createDevinTransientNotice(devinNoticeScope, requestId, resolvedBy, now)
+        if (nextNotice) {
+          setDevinNoticeNow(now)
+          setDevinNotice(nextNotice)
+        }
+      }
       setReleasedPermIds((prev) => {
         if (prev.has(requestId)) return prev
         const next = new Set(prev)
@@ -6097,7 +6127,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         }, 900)
       }
     },
-    [structuredPerms, cur.pane, cur.s.id, convo],
+    [structuredPerms, devinNoticeScope, cur.pane, cur.s.id, convo],
   )
   const waits = waitsFor || (lookPlan && planAsked) || suppressScreenCard
   if (answered && !waits && agent?.status !== 'blocked') setAnswered(false)
@@ -7839,7 +7869,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     qs.set('agent_session', receiptAgentSession)
     void api<{ receipts?: PushApprovalReceipt[] }>('GET', `/api/sessions/${encodeURIComponent(sid)}/approval-receipts?${qs.toString()}`)
       .then((res) => {
-        if (!cancelled && Array.isArray(res?.receipts)) setReceipts(res.receipts)
+        if (!cancelled && Array.isArray(res?.receipts)) {
+          setReceipts((prev) => mergeApprovalReceiptList(prev, res.receipts ?? []))
+        }
       })
       .catch(() => {})
     return () => {
@@ -7952,9 +7984,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           />
         ) : waits && replyTo ? (
           <>
-            {permOutcome && isFallbackOutcome(permOutcome) && (
+            {permOutcome && isFallbackOutcome(permOutcome) ? (
               <ApprovalStatusRow text={outcomeTextFor(permOutcome)} warn />
-            )}
+            ) : activeDevinNotice ? (
+              <ApprovalStatusRow text={formatDevinOutcomeText({ reason: activeDevinNotice.reason, behavior: activeDevinNotice.behavior }, t)} warn />
+            ) : null}
             {/* (One a pane, and a process in it: nothing of another's carries over. Not tied to a terminal: no size to wait for.) */}
             <InlineReply
               key={replyTo.key}
@@ -7996,6 +8030,18 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             {recentReceiptsNode ?? (
               <ApprovalStatusRow text={outcomeTextFor(permOutcome)} />
             )}
+          </>
+        ) : (permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)) || activeDevinNotice ? (
+          <>
+            <ApprovalStatusRow
+              text={
+                permOutcome && permOutcome.agent_kind === 'devin' && isFallbackOutcome(permOutcome)
+                  ? outcomeTextFor(permOutcome)
+                  : formatDevinOutcomeText({ reason: activeDevinNotice!.reason, behavior: activeDevinNotice!.behavior }, t)
+              }
+              warn
+            />
+            {recentReceiptsNode}
           </>
         ) : recentReceiptsNode ?? undefined
       }

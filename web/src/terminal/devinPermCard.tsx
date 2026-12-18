@@ -5,8 +5,8 @@ import { receiptMatchesStructuredRequest } from './approvalReceiptLogic'
 import type { ConvoPermissionRequest } from './conversation'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import {
-  devinPermDeadlineMs,
   formatDevinReceiptText,
+  resolveDevinPermDeadlineMs,
   stripDevinRejectMarker,
 } from './devinPermLogic'
 import {
@@ -73,7 +73,7 @@ export function DevinPermissionCard({
   const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
   const [denyNote, setDenyNote] = useState('')
   const [expandedFields, setExpandedFields] = useState<Set<number>>(() => new Set())
-  const [deadlineMs, setDeadlineMs] = useState(() => devinPermDeadlineMs(request, Date.now()))
+  const [deadlineMs, setDeadlineMs] = useState(() => resolveDevinPermDeadlineMs(request, Date.now()))
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const expiredFiredRef = useRef(false)
@@ -117,7 +117,7 @@ export function DevinPermissionCard({
     setReceipt(null)
     setDenyNote('')
     setExpandedFields(new Set())
-    setDeadlineMs(devinPermDeadlineMs(request, now))
+    setDeadlineMs(resolveDevinPermDeadlineMs(request, now))
     setNowMs(now)
     expiredFiredRef.current = false
   }, [sessionId, pane, agentSession, request.id])

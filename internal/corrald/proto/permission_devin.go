@@ -91,11 +91,13 @@ type DevinDeliveredResult struct {
 }
 
 // DevinPostToolUseParams is Phase 2 for PostToolUse after precheck verified this
-// is a Corral-owned Devin session.
+// is a Corral-owned managed Devin approval instance (P1-01, P1-14).
 type DevinPostToolUseParams struct {
-	PrecheckToken string          `json:"precheck_token"`
-	ToolInput     json.RawMessage `json:"tool_input,omitempty"`
-	ToolResponse  json.RawMessage `json:"tool_response,omitempty"`
+	PrecheckToken     string          `json:"precheck_token"`
+	ToolInput         json.RawMessage `json:"tool_input,omitempty"`
+	ToolInputSHA      string          `json:"tool_input_sha,omitempty"`
+	ToolResponse      json.RawMessage `json:"tool_response,omitempty"`
+	ResponseTruncated bool            `json:"response_truncated,omitempty"`
 }
 
 // DevinPostToolUseResult acknowledges processing of a Devin PostToolUse hook.
@@ -104,11 +106,15 @@ type DevinPostToolUseResult struct {
 	InputMismatch bool `json:"input_mismatch,omitempty"`
 }
 
-// DevinBindParams registers an authoritative launch-token binding inside corrald
-// when Corral launches a Devin session in a herdr or tmux pane (v4 二.6.1).
+// DevinBindParams registers (or unregisters when Unbind=true) an authoritative
+// launch-token binding inside corrald when Corral launches a Devin session in a
+// herdr or tmux pane (v4 二.6.1, P1-05, P1-07).
 type DevinBindParams struct {
 	LaunchToken    string `json:"launch_token"`
-	Mode           string `json:"mode"` // "herdr" or "tmux"
+	Scope          string `json:"scope,omitempty"`
+	Unbind         bool   `json:"unbind,omitempty"`
+	PinNow         bool   `json:"pin_now,omitempty"`
+	Mode           string `json:"mode,omitempty"` // "herdr" or "tmux"
 	HerdrSocket    string `json:"herdr_socket,omitempty"`
 	HerdrWorkspace string `json:"herdr_workspace,omitempty"`
 	Pane           string `json:"pane,omitempty"`
@@ -116,6 +122,8 @@ type DevinBindParams struct {
 	TmuxSessionID  string `json:"tmux_session_id,omitempty"`
 	TmuxPane       string `json:"tmux_pane,omitempty"`
 	WebSessionID   string `json:"web_session_id,omitempty"`
+	DevinVersion   string `json:"devin_version,omitempty"`
+	ConfigHash     string `json:"config_hash,omitempty"`
 }
 
 // DevinBindResult acknowledges launch binding registration.
@@ -123,29 +131,35 @@ type DevinBindResult struct {
 	OK bool `json:"ok"`
 }
 
-// DevinPolicyParams pushes host-level Devin structured approval policy, online
-// web client presence, and circuit-breaker/capability state from gateway to corrald.
+// DevinPolicyParams pushes scoped host-level Devin structured approval policy,
+// online web client presence, effective capability set, and circuit-breaker
+// state from gateway to corrald (P1-06, P1-07, P1-15).
 type DevinPolicyParams struct {
-	Enabled         bool   `json:"enabled"`
-	WebOnline       bool   `json:"web_online"`
-	DevinVersion    string `json:"devin_version,omitempty"`
-	VersionAdmitted bool   `json:"version_admitted"`
-	AllowPermitted  bool   `json:"allow_permitted"`
-	CircuitBroken   bool   `json:"circuit_broken"`
-	RevokeReason    string `json:"revoke_reason,omitempty"`
+	Scope           string                  `json:"scope,omitempty"`
+	PolicySeq       uint64                  `json:"policy_seq,omitempty"`
+	Enabled         bool                    `json:"enabled"`
+	WebOnline       bool                    `json:"web_online"`
+	DevinVersion    string                  `json:"devin_version,omitempty"`
+	VersionAdmitted bool                    `json:"version_admitted"`
+	AllowPermitted  bool                    `json:"allow_permitted"`
+	Capabilities    devinhook.CapabilitySet `json:"capabilities"`
+	CircuitBroken   bool                    `json:"circuit_broken"`
+	RevokeReason    string                  `json:"revoke_reason,omitempty"`
 }
 
-// DevinPolicyResult returns corrald's current Devin runtime state after applying policy.
+// DevinPolicyResult returns corrald's current scoped Devin runtime state after applying policy.
 type DevinPolicyResult struct {
-	OK            bool `json:"ok"`
-	CircuitBroken bool `json:"circuit_broken"`
-	RevokedCount  int  `json:"revoked_count,omitempty"`
+	OK            bool   `json:"ok"`
+	PolicyGen     uint64 `json:"policy_gen,omitempty"`
+	CircuitBroken bool   `json:"circuit_broken"`
+	RevokedCount  int    `json:"revoked_count,omitempty"`
 }
 
 // PermissionDeliveredEventData is pushed to gateways when a Devin hook confirms
 // (or reports failure of) stdout write+close delivery (v4 二.4.2).
 type PermissionDeliveredEventData struct {
 	ID          string `json:"id"`
+	Scope       string `json:"scope,omitempty"`
 	AgentKind   string `json:"agent_kind"`
 	LaunchToken string `json:"launch_token,omitempty"`
 	SessionID   string `json:"session_id"`
@@ -156,31 +170,42 @@ type PermissionDeliveredEventData struct {
 }
 
 // PermissionPostToolUseEventData is pushed to gateways when a Corral-owned Devin
-// session finishes a tool call and fires PostToolUse.
+// session finishes a managed tool call and fires PostToolUse.
 type PermissionPostToolUseEventData struct {
-	ID            string          `json:"id,omitempty"`
-	AgentKind     string          `json:"agent_kind"`
-	LaunchToken   string          `json:"launch_token,omitempty"`
-	SessionID     string          `json:"session_id"`
-	PromptID      string          `json:"prompt_id,omitempty"`
-	ToolUseID     string          `json:"tool_use_id"`
-	ToolName      string          `json:"tool_name"`
-	ToolInput     json.RawMessage `json:"tool_input,omitempty"`
-	InputMismatch bool            `json:"input_mismatch,omitempty"`
-	OutcomeKind   string          `json:"outcome_kind"` // "completed" | "failed" | "background" | "unknown"
-	ExitCode      *int            `json:"exit_code,omitempty"`
-	BackgroundID  string          `json:"background_id,omitempty"`
-	AtMs          int64           `json:"at_ms"`
+	ID                string          `json:"id,omitempty"`
+	Scope             string          `json:"scope,omitempty"`
+	AgentKind         string          `json:"agent_kind"`
+	LaunchToken       string          `json:"launch_token,omitempty"`
+	SessionID         string          `json:"session_id"`
+	PromptID          string          `json:"prompt_id,omitempty"`
+	ToolUseID         string          `json:"tool_use_id"`
+	ToolName          string          `json:"tool_name"`
+	ToolInput         json.RawMessage `json:"tool_input,omitempty"`
+	ToolInputSHA      string          `json:"tool_input_sha,omitempty"`
+	InputMismatch     bool            `json:"input_mismatch,omitempty"`
+	OutcomeKind       string          `json:"outcome_kind"` // "completed" | "failed" | "background" | "unknown"
+	ExitCode          *int            `json:"exit_code,omitempty"`
+	BackgroundID      string          `json:"background_id,omitempty"`
+	ResponseTruncated bool            `json:"response_truncated,omitempty"`
+	AtMs              int64           `json:"at_ms"`
 }
 
 // DevinCircuitBreakEventData is pushed to gateways when corrald trips the host
 // Devin structured-approval circuit breaker (e.g. PostToolUse tool_input mismatch).
 type DevinCircuitBreakEventData struct {
+	Scope       string `json:"scope,omitempty"`
 	LaunchToken string `json:"launch_token,omitempty"`
 	SessionID   string `json:"session_id,omitempty"`
 	ToolUseID   string `json:"tool_use_id,omitempty"`
 	Reason      string `json:"reason"`
 	AtMs        int64  `json:"at_ms"`
+}
+
+// DevinScopeKey builds the canonical per-host-record policy scope key shared
+// between gateway and corrald so distinct host records sharing one remote
+// corrald daemon never clobber each other's policy or online state (P1-07).
+func DevinScopeKey(ownerID, hostID int64) string {
+	return fmt.Sprintf("u:%d:h:%d", ownerID, hostID)
 }
 
 type devinApproveOutput struct {

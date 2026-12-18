@@ -71,18 +71,27 @@ var exactVersionWhitelist = map[string]CapabilitySet{
 	},
 }
 
-// devinVersionRE extracts a normalized dotted version like "3000.17.20" from
-// `devin --version` output (e.g. "devin 3000.17.20" or "3000.17.20 (abc123)").
-var devinVersionRE = regexp.MustCompile(`\b(\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)\b`)
+// devinVersionTokenRE matches a complete semantic/dotted version token preserving
+// all extra numeric segments (e.g. 3000.17.20.1), prerelease (-rc1), and build
+// metadata (+build) so unwhitelisted variants are NEVER truncated into "3000.17.20" (P2-10).
+var devinVersionTokenRE = regexp.MustCompile(`^\d+\.\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?(?:\+[A-Za-z0-9._-]+)?$`)
 
-// ParseVersion extracts the normalized Devin version token from CLI output.
+// ParseVersion extracts the complete Devin version token from `devin --version`
+// output (e.g. "devin 3000.17.20 (abc123)" -> "3000.17.20",
+// "devin 3000.17.20.1" -> "3000.17.20.1", "3000.17.20+build" -> "3000.17.20+build").
 func ParseVersion(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if m := devinVersionRE.FindStringSubmatch(s); len(m) == 2 {
-		return m[1]
+	for _, field := range strings.Fields(s) {
+		tok := strings.Trim(field, "()[]{},;:\"'")
+		if len(tok) > 1 && (tok[0] == 'v' || tok[0] == 'V') && tok[1] >= '0' && tok[1] <= '9' {
+			tok = tok[1:]
+		}
+		if devinVersionTokenRE.MatchString(tok) {
+			return tok
+		}
 	}
 	return ""
 }

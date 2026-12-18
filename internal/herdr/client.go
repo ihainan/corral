@@ -427,6 +427,12 @@ type WorktreeListResult struct {
 // without stealing focus, returning workspace id, root pane id, terminal id,
 // checkout path, and branch name.
 func (c *Client) CreateWorktree(ctx context.Context, cwd, branch, label string) (workspace, pane, terminalID, wtPath, wtBranch string, err error) {
+	return c.CreateWorktreeWithEnv(ctx, cwd, branch, label, nil)
+}
+
+// CreateWorktreeWithEnv creates a Git worktree-backed workspace via worktree.create
+// passing optional process environment variables (P2-03).
+func (c *Client) CreateWorktreeWithEnv(ctx context.Context, cwd, branch, label string, env map[string]string) (workspace, pane, terminalID, wtPath, wtBranch string, err error) {
 	var res struct {
 		Workspace struct {
 			ID string `json:"workspace_id"`
@@ -443,6 +449,9 @@ func (c *Client) CreateWorktree(ctx context.Context, cwd, branch, label string) 
 	}
 	if label != "" {
 		params["label"] = label
+	}
+	if len(env) > 0 {
+		params["env"] = env
 	}
 	// Creating a git worktree can take a few seconds on large repos.
 	if err := c.CallWithin(ctx, 30*time.Second, "worktree.create", params, &res); err != nil {

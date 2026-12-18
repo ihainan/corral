@@ -479,7 +479,7 @@ func (s *Server) authenticateBearer(w http.ResponseWriter, r *http.Request, acce
 		writeError(w, http.StatusForbidden, "mfa_required", "two-step sign-in is required by your administrator")
 		return nil, nil, false
 	}
-	if access == TokenWrite && tok.Scope != store.TokenScopeWrite {
+	if (access == TokenWrite || access == TokenAdminWrite) && tok.Scope != store.TokenScopeWrite {
 		s.auditV1Denied(r, u, tok, http.StatusForbidden, "insufficient_scope")
 		writeError(w, http.StatusForbidden, "insufficient_scope", "this token does not have write scope")
 		return nil, nil, false

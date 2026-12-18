@@ -422,6 +422,8 @@ type agentStart struct {
 	permHookLaunch       string // random URL-safe launch token routing hook requests back to this owner/session/pane
 	permHookSubagent     bool   // host corrald advertises permission_hook_subagent
 	permHookSubagentHold int    // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
+	devinLiveVersion     string // live-probed Devin CLI version right before launch (P1-02)
+	devinConfigHash      string // live-probed ~/.config/devin/config.json hash right before launch
 	inSession            bool   // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
 	targetTmuxSession    string // validated tmux session ID or name when inSession is true
 }
@@ -545,10 +547,12 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 		}
 	} else if kind == "devin" && s.corrald != nil {
-		if enabled, _ := s.isHostDevinApprovalEnabled(ctx, sess.OwnerID, sess.HostID); enabled {
+		if admitted, liveVer, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
 			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
 				how.permHookBin = tgt.BinPath
 				how.permHookSocket = tgt.SocketPath
+				how.devinLiveVersion = liveVer
+				how.devinConfigHash = cfgHash
 			}
 		}
 	}
@@ -606,7 +610,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		out := res.Out
 		if errors.Is(err, sshx.ErrBusy) {
 			keep = false
-			s.permHooks.removeLaunch(how.permHookLaunch)
+			s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 			if how.exitTok != "" {
 				s.tmuxWatch.endPendingLaunch(ctx, how.exitTok)
 			}
@@ -620,7 +624,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				// Creation command failed before emitting our token-scoped protocol block
 				// (e.g. tmux new-session/new-window returned exit 1 or SSH dropped).
 				keep = false
-				s.permHooks.removeLaunch(how.permHookLaunch)
+				s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 				trimmed := strings.TrimSpace(string(out))
 				why := trimmed
 				if why == "" && err != nil {
@@ -750,7 +754,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					return
 				}
 				keep = false
-				s.permHooks.removeLaunch(how.permHookLaunch)
+				s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 				detail := fmt.Sprintf("%s (%s)", lf.Cmd, lf.Reason)
 				if lf.Path != "" && lf.Path != "not_found" {
 					detail = fmt.Sprintf("%s (%s: %s)", lf.Cmd, lf.Path, lf.Reason)
@@ -1001,16 +1005,8 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				}
 				if how.permHookLaunch != "" {
 					s.permHooks.updateTmuxLaunch(how.permHookLaunch, tmuxSID, paneID)
-					if kind == "devin" && s.corrald != nil {
-						_, _ = s.corrald.DevinBind(ctx, sess.OwnerID, sess.HostID, corraldproto.DevinBindParams{
-							LaunchToken:   how.permHookLaunch,
-							Mode:          "tmux",
-							TmuxSocket:    tmuxSock,
-							TmuxSessionID: tmuxSID,
-							TmuxPane:      paneID,
-							WebSessionID:  sess.ID,
-						})
-						s.syncHostDevinPolicy(ctx, sess.OwnerID, sess.HostID, "")
+					if kind == "devin" {
+						s.registerDevinLaunchBinding(ctx, sess, how, "tmux", "", "", "", tmuxSock, sessionName, tmuxSID, paneID, true)
 					}
 				}
 				if kind == "codex" && how.fork {
@@ -1045,7 +1041,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "started") {
 			keep = false
-			s.permHooks.removeLaunch(how.permHookLaunch)
+			s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 			trimmed := strings.TrimSpace(string(out))
 			why := strings.TrimSpace(strings.TrimPrefix(trimmed, "exited"))
 			if why == "" && err != nil {
@@ -1095,16 +1091,8 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				tmuxPaneID = tp.pane
 			}
 			s.permHooks.updateTmuxLaunch(how.permHookLaunch, tmuxSID, tmuxPaneID)
-			if kind == "devin" && s.corrald != nil {
-				_, _ = s.corrald.DevinBind(ctx, sess.OwnerID, sess.HostID, corraldproto.DevinBindParams{
-					LaunchToken:   how.permHookLaunch,
-					Mode:          "tmux",
-					TmuxSocket:    tmuxSock,
-					TmuxSessionID: tmuxSID,
-					TmuxPane:      tmuxPaneID,
-					WebSessionID:  sess.ID,
-				})
-				s.syncHostDevinPolicy(ctx, sess.OwnerID, sess.HostID, "")
+			if kind == "devin" {
+				s.registerDevinLaunchBinding(ctx, sess, how, "tmux", "", "", "", tmuxSock, sessionName, tmuxSID, tmuxPaneID, true)
 			}
 		}
 		if kind == "codex" && how.fork {
@@ -1184,7 +1172,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			_ = c.RenamePane(ctx, pane, rawLabel)
 		}
 	} else if useHerdrWorktree {
-		ws, pane, termID, wtPath, wtBranch, err = c.CreateWorktree(ctx, dir, how.worktreeBranch, label)
+		ws, pane, termID, wtPath, wtBranch, err = c.CreateWorktreeWithEnv(ctx, dir, how.worktreeBranch, label, spawnEnv)
 		if err == nil {
 			how.herdrWorktree = true
 		}
@@ -1196,6 +1184,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	switch {
 	case errors.As(err, &apiErr):
 		keep = false
+		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", apiErr.Message, map[string]any{"closed": true})
 		return
@@ -1203,6 +1192,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		// (Made or not, or made in part, it cannot be told: not closed on a
 		// guess. No agent was started: no copy for one.)
 		keep = false
+		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		writeErrorExtra(w, http.StatusBadGateway, "unknown", "herdr did not say what it made", map[string]any{"workspace": ws})
 		return
 	}
@@ -1234,23 +1224,13 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 	} else if kind == "devin" && how.permHookLaunch != "" {
 		s.permHooks.bindHerdrLaunch(how.permHookLaunch, socket, ws, pane)
-		if s.corrald != nil {
-			_, _ = s.corrald.DevinBind(ctx, sess.OwnerID, sess.HostID, corraldproto.DevinBindParams{
-				LaunchToken:    how.permHookLaunch,
-				Mode:           "herdr",
-				HerdrSocket:    socket,
-				HerdrWorkspace: ws,
-				Pane:           pane,
-				WebSessionID:   sess.ID,
-			})
-			s.syncHostDevinPolicy(ctx, sess.OwnerID, sess.HostID, "")
-		}
+		s.registerDevinLaunchBinding(ctx, sess, how, "herdr", socket, ws, pane, "", "", "", "", false)
 	}
 	failed, busy, why := s.startAgent(ctx, sess, socket, pane, startName, kind, how)
 	switch {
 	case busy:
 		keep = false
-		s.permHooks.removeLaunch(how.permHookLaunch)
+		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		if how.placement == "split" {
 			_ = s.closePane(sess, socket, pane)
@@ -1265,7 +1245,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		return
 	case failed:
 		keep = false
-		s.permHooks.removeLaunch(how.permHookLaunch)
+		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		var closed bool
 		if how.placement == "split" {
@@ -1306,6 +1286,12 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		return
 	}
 startedOK:
+	if kind == "devin" && how.permHookLaunch != "" {
+		// Immediately pin the launched Devin + devin acp process pair so that
+		// if this process later exits without firing a hook, a manually
+		// restarted `devin` in the same herdr pane cannot inherit the token (P1-05).
+		s.registerDevinLaunchBinding(ctx, sess, how, "herdr", socket, ws, pane, "", "", "", "", true)
+	}
 	if hasParent && pane != how.parentPane {
 		tokens := map[string]string{"corral_parent_pane": how.parentPane}
 		if parentTerm != "" {

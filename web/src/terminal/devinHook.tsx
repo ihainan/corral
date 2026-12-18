@@ -83,10 +83,15 @@ export function DevinHookRow({
     try {
       const next = await api<DevinHookInfo>('POST', `/api/hosts/${hostId}/devin-hook`, {
         reset_breaker: true,
+        ...(typeof info?.circuit_gen === 'number' ? { expected_gen: info.circuit_gen } : {}),
       })
       setInfo(next)
       toast(t('devinHook.breakerResetToast'))
     } catch (e) {
+      if (e instanceof ApiError) {
+        const extraInfo = e.extra?.info as DevinHookInfo | undefined
+        if (extraInfo) setInfo(extraInfo)
+      }
       toast(errorText(e), true)
     } finally {
       setBusy(false)

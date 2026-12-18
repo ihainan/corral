@@ -17,8 +17,15 @@ import (
 )
 
 const (
-	// maxDevinHookStdinBytes bounds Devin hook stdin JSON (tool_input + tool_response + headroom).
+	// maxDevinHookStdinBytes bounds Devin PermissionRequest stdin JSON.
 	maxDevinHookStdinBytes = proto.MaxPermissionToolInputBytes + proto.MaxDevinPostToolResponseBytes + (32 << 10)
+
+	// maxDevinPostToolStdinBytes allows large PostToolUse command outputs to be
+	// decoded and truncated without ever skipping tool_input tamper verification (P1-14).
+	maxDevinPostToolStdinBytes = 16 << 20
+
+	postToolHeadKeepBytes = 4 << 10
+	postToolTailKeepBytes = 16 << 10
 
 	devinHookPrecheckTimeout  = 2 * time.Second
 	devinHookPostToolTimeout  = 2 * time.Second
@@ -75,7 +82,7 @@ func runDevinHook(eventType string, args []string, stdin io.Reader, stdout io.Wr
 	if launchToken == "" {
 		launchToken = strings.TrimSpace(devinHookEnvReader(devinhook.EnvLaunchToken))
 	}
-	// Non-Corral Devin sessions exit immediately with empty stdout, exit 0 (v4 二.6.2).
+	// Non-Corral Devin sessions stream-drain stdin and exit 0 with empty stdout (v4 二.6.2, P3-03).
 	if launchToken == "" || !proto.ValidPermissionLaunchToken(launchToken) {
 		drainHookStdin(stdin)
 		return 0
@@ -98,13 +105,10 @@ func runDevinHook(eventType string, args []string, stdin io.Reader, stdout io.Wr
 	if stdin == nil {
 		return 0
 	}
-	raw, err := io.ReadAll(io.LimitReader(stdin, maxDevinHookStdinBytes+1))
-	if err != nil || len(raw) == 0 || len(raw) > maxDevinHookStdinBytes {
-		return 0
-	}
 
-	var in devinHookStdin
-	if err := json.Unmarshal(raw, &in); err != nil {
+	in, respTruncated, ok := parseDevinHookPayload(eventType, stdin)
+	if !ok {
+		drainHookStdin(stdin)
 		return 0
 	}
 	if in.HookEventName != "" && in.HookEventName != eventType {
@@ -145,7 +149,7 @@ func runDevinHook(eventType string, args []string, stdin io.Reader, stdout io.Wr
 		return 0
 	}
 
-	// Phase 1 (v4 二.6.2): send ONLY minimal identity metadata (NO tool_input or tool_response).
+	// Phase 1 (v4 二.6.2, P1-01): send ONLY minimal identity metadata (NO tool_input or tool_response).
 	precheckParams := proto.DevinPrecheckParams{
 		EventType:   eventType,
 		StartedAtMs: startedAt.UnixMilli(),
@@ -171,17 +175,23 @@ func runDevinHook(eventType string, args []string, stdin io.Reader, stdout io.Wr
 	// Phase 2: only reached after corrald confirmed takeover eligibility.
 	if eventType == proto.DevinEventPostToolUse {
 		compactInput := compactRaw(in.ToolInput)
+		var inputSHA string
+		if len(compactInput) > 0 {
+			inputSHA = devinhook.ToolInputSHA256(compactInput)
+		}
 		if len(compactInput) > proto.MaxPermissionToolInputBytes {
-			return 0
+			// Preserve canonical hash even if raw tool_input exceeds wire cap so
+			// tamper detection still runs on corrald and gateway (P1-14).
+			compactInput = nil
 		}
-		compactResp := compactRaw(in.ToolResponse)
-		if len(compactResp) > proto.MaxDevinPostToolResponseBytes {
-			return 0
-		}
+		compactResp, tr := boundedPostToolResponse(in.ToolResponse)
+		respTruncated = respTruncated || tr
 		postParams := proto.DevinPostToolUseParams{
-			PrecheckToken: precheckRes.PrecheckToken,
-			ToolInput:     compactInput,
-			ToolResponse:  compactResp,
+			PrecheckToken:     precheckRes.PrecheckToken,
+			ToolInput:         compactInput,
+			ToolInputSHA:      inputSHA,
+			ToolResponse:      compactResp,
+			ResponseTruncated: respTruncated,
 		}
 		var postRes proto.DevinPostToolUseResult
 		_ = callDevinHookRPC(conn, 2, proto.MethodDevinPostToolUse, postParams, time.Now().Add(devinHookPostToolTimeout), &postRes)
@@ -240,11 +250,73 @@ func runDevinHook(eventType string, args []string, stdin io.Reader, stdout io.Wr
 	return 0
 }
 
+// parseDevinHookPayload decodes stdin JSON for PermissionRequest or PostToolUse.
+// For PostToolUse, it accepts up to 16 MiB and truncates oversized tool_response
+// while preserving full tool_input so tamper-detection circuit breaking is NEVER
+// bypassed by a large command output (P1-14).
+func parseDevinHookPayload(eventType string, stdin io.Reader) (devinHookStdin, bool, bool) {
+	limit := int64(maxDevinHookStdinBytes)
+	if eventType == proto.DevinEventPostToolUse {
+		limit = maxDevinPostToolStdinBytes
+	}
+	raw, err := io.ReadAll(io.LimitReader(stdin, limit+1))
+	if err != nil || len(raw) == 0 || int64(len(raw)) > limit {
+		return devinHookStdin{}, false, false
+	}
+	var in devinHookStdin
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return devinHookStdin{}, false, false
+	}
+	return in, false, true
+}
+
+// boundedPostToolResponse returns a compact tool_response JSON guaranteed to fit
+// within proto.MaxDevinPostToolResponseBytes. If raw exceeds the cap, it preserves
+// the head and tail (at least 16 KiB tail) of tool_response.output so trailing
+// "Exit code: N" and background ID lines remain parseable (P1-14).
+func boundedPostToolResponse(raw json.RawMessage) (json.RawMessage, bool) {
+	compact := compactRaw(raw)
+	if len(compact) <= proto.MaxDevinPostToolResponseBytes {
+		return compact, false
+	}
+	var obj struct {
+		Output  string          `json:"output"`
+		Error   json.RawMessage `json:"error,omitempty"`
+		Success *bool           `json:"success,omitempty"`
+	}
+	if err := json.Unmarshal(compact, &obj); err != nil {
+		return json.RawMessage(`{}`), true
+	}
+	out := obj.Output
+	if len(out) > postToolHeadKeepBytes+postToolTailKeepBytes {
+		out = out[:postToolHeadKeepBytes] + "\n...[truncated]...\n" + out[len(out)-postToolTailKeepBytes:]
+	}
+	trimmed := map[string]any{
+		"output": out,
+	}
+	if obj.Success != nil {
+		trimmed["success"] = *obj.Success
+	}
+	if len(obj.Error) > 0 && len(obj.Error) <= 8192 {
+		trimmed["error"] = obj.Error
+	}
+	b, err := json.Marshal(trimmed)
+	if err != nil || len(b) > proto.MaxDevinPostToolResponseBytes {
+		// Last resort: keep only the tail so trailing Exit code: N survives.
+		tail := out
+		if len(tail) > postToolTailKeepBytes {
+			tail = tail[len(tail)-postToolTailKeepBytes:]
+		}
+		b, _ = json.Marshal(map[string]any{"output": tail})
+	}
+	return json.RawMessage(b), true
+}
+
 func drainHookStdin(stdin io.Reader) {
 	if stdin == nil {
 		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(stdin, maxDevinHookStdinBytes))
+	_, _ = io.Copy(io.Discard, stdin)
 }
 
 func writeAndCloseHookStdout(w io.Writer, data []byte) error {

@@ -183,6 +183,7 @@ type PermissionRequestInfo struct {
 	CreatedAtMs           int64           `json:"created_at_ms"`
 	ExpiresAtMs           int64           `json:"expires_at_ms"`
 	WebSubmitDeadlineMs   int64           `json:"web_submit_deadline_ms,omitempty"`
+	RemainingSubmitMs     int64           `json:"remaining_submit_ms,omitempty"`
 }
 
 // PermissionListParams optionally paginates permission.list so no single wire

@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/devinhook"
@@ -52,7 +55,7 @@ func TestDevinHookScripts_AtomicMergeOrcaPreservationAndSafetyGuards(t *testing.
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -f '/home/dev/.orca/agent-hooks/devin-hook.sh' ]; then /bin/sh '/home/dev/.orca/agent-hooks/devin-hook.sh'; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi",
+            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -f '/home/dev/.orca/agent-hooks/devin-hook.sh' ] && [ -r '/home/dev/.orca/agent-hooks/devin-hook.sh' ] && [ -x '/home/dev/.orca/agent-hooks/devin-hook.sh' ]; then /bin/sh '/home/dev/.orca/agent-hooks/devin-hook.sh'; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi",
             "timeout": 10
           }
         ]
@@ -63,7 +66,7 @@ func TestDevinHookScripts_AtomicMergeOrcaPreservationAndSafetyGuards(t *testing.
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -f '/home/dev/.orca/agent-hooks/devin-hook.sh' ]; then /bin/sh '/home/dev/.orca/agent-hooks/devin-hook.sh'; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi",
+            "command": "if [ -n \"${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}\" ] && [ -f '/home/dev/.orca/agent-hooks/devin-hook.sh' ] && [ -r '/home/dev/.orca/agent-hooks/devin-hook.sh' ] && [ -x '/home/dev/.orca/agent-hooks/devin-hook.sh' ]; then /bin/sh '/home/dev/.orca/agent-hooks/devin-hook.sh'; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi",
             "timeout": 10
           }
         ]
@@ -368,15 +371,17 @@ con.close()
 	// 3) PostToolUse arrives with exit code 0 -> allow receipt with execution result, NEVER attributed to web operator!
 	zero := 0
 	s.onCorraldPermissionPostToolUse(refs, proto.PermissionPostToolUseEventData{
-		ID:          "req-1",
-		AgentKind:   proto.PermissionAgentDevin,
-		LaunchToken: launchTok,
-		SessionID:   "dv-1",
-		ToolUseID:   "call-allow-ok",
-		ToolName:    "exec",
-		OutcomeKind: store.DevinOutcomeCompleted,
-		ExitCode:    &zero,
-		AtMs:        1020,
+		ID:           "req-1",
+		AgentKind:    proto.PermissionAgentDevin,
+		LaunchToken:  launchTok,
+		SessionID:    "dv-1",
+		ToolUseID:    "call-allow-ok",
+		ToolName:     "exec",
+		ToolInput:    json.RawMessage(`{"command":"echo ok"}`),
+		ToolInputSHA: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"echo ok"}`)),
+		OutcomeKind:  store.DevinOutcomeCompleted,
+		ExitCode:     &zero,
+		AtMs:         1020,
 	})
 	rec, _ = s.store.GetDevinApprovalRecord(ctx, hostID, "req-1", "dv-1", "call-allow-ok")
 	r1 := rec.ToApprovalReceipt()
@@ -483,5 +488,281 @@ func TestDevinApprovalReceipt_TimeoutReleaseWritesNoReceiptAndAcceptanceGateEnv(
 	t.Setenv("CORRAL_DEVIN_APPROVAL_OPEN", "1")
 	if !srv.devinApprovalAcceptanceOpen() {
 		t.Fatalf("expected acceptance gate open when CORRAL_DEVIN_APPROVAL_OPEN=1")
+	}
+}
+
+// Group 5, 6, 7 Round-2 regression tests (review1-report.md §5):
+//   - Group 5: real Devin pending timeout writes 0 receipts + clock-skew immunity via RemainingSubmitMs (P2-08)
+//   - Group 6: realistic 3000.17.20 sessions.db (>300 message_nodes rows, tool_call_state, stdin marker),
+//     delivery-before-marker & marker-before-delivery race-free coordinator (P1-11),
+//     GET probe preserving circuit_broken + CAS expected_gen breaker reset (P1-08),
+//     empty existing config.json refusal (P2-02), and assistant/summary marker stripping (P3-02)
+//   - Group 7: real Bearer PAT middleware auth on /api/v1/admin/devin-capabilities/degrade (P1-16, P2-10)
+func TestDevinApprovalRound2_TimeoutClockSkewMarkerCoordinatorAndSessionsDB(t *testing.T) {
+	t.Run("p2_08_real_timeout_writes_zero_receipts_and_clock_skew_immune", func(t *testing.T) {
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+		s := &Server{store: st}
+		s.permHooks.nowFn = func() time.Time { return now }
+
+		tok, err := s.permHooks.mintDevinPreLaunchToken(1, 10, "/home/dev/.local/state/herdr/default.sock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.permHooks.bindHerdrLaunch(tok, "/home/dev/.local/state/herdr/default.sock", "ws-1", "pane-1")
+
+		// Remote wall clock is 1 hour behind gateway clock, yet RemainingSubmitMs is 300s!
+		req := proto.PermissionRequestInfo{
+			ID:                  "req-skew-1",
+			AgentKind:           proto.PermissionAgentDevin,
+			LaunchToken:         tok,
+			SessionID:           "dv-skew-1",
+			ToolUseID:           "call-skew-1",
+			ToolName:            "exec",
+			ToolInput:           json.RawMessage(`{"command":"ls"}`),
+			CreatedAtMs:         now.Add(-time.Hour).UnixMilli(),
+			WebSubmitDeadlineMs: now.Add(-50 * time.Minute).UnixMilli(),
+			ExpiresAtMs:         now.Add(-49 * time.Minute).UnixMilli(),
+			RemainingSubmitMs:   300_000,
+		}
+		tgt, _ := s.permHooks.lookupLaunch(tok)
+		s.permHooks.upsertRequest(1, 10, req, tgt)
+
+		pctx := permSessionCtx{
+			OwnerID:        1,
+			HostID:         10,
+			WebSessionID:   "web-1",
+			Persistence:    store.PersistHerdr,
+			HerdrSocket:    "/home/dev/.local/state/herdr/default.sock",
+			HerdrWorkspace: "ws-1",
+			Pane:           "pane-1",
+			DevinSessionID: "dv-skew-1",
+		}
+		// At T+100s: must STILL be active with ~200s remaining despite skewed wall clock!
+		now = now.Add(100 * time.Second)
+		matched, _ := s.permHooks.matchAllForConversation(pctx, proto.PermissionAgentDevin, "")
+		if len(matched) != 1 || matched[0].RemainingMs == nil || *matched[0].RemainingMs != 200_000 {
+			t.Fatalf("clock-skewed Devin request should still be active with 200000ms remaining, got %+v", matched)
+		}
+
+		// Advance clock past RemainingSubmitMs (T+301s): must expire & write ZERO receipts!
+		now = now.Add(201 * time.Second)
+		matched, _ = s.permHooks.matchAllForConversation(pctx, proto.PermissionAgentDevin, "")
+		if len(matched) != 0 {
+			t.Fatalf("expired Devin request should not match pending: %+v", matched)
+		}
+		recs, err := st.ListDevinApprovalReceipts(context.Background(), "web-1", "pane-1", "dv-skew-1", 20)
+		if err != nil || len(recs) != 0 {
+			t.Fatalf("timeout must write 0 receipts, got %d (err=%v)", len(recs), err)
+		}
+	})
+
+	t.Run("p1_11_marker_delivery_coordinator_both_orders_fire_once", func(t *testing.T) {
+		var coord devinRejectMarkerStore
+		pm1 := &devinPendingRejectMarker{requestID: "req-m1", marker: "0123456789abcdef0123456789abcdef", createdAt: time.Now()}
+		// Order 1: delivery arrives BEFORE Decide RPC returns and registers marker.
+		if ready := coord.markDelivered("req-m1", true); ready != nil {
+			t.Fatalf("delivery before marker should wait, got %+v", ready)
+		}
+		ready := coord.registerMarker("req-m1", pm1)
+		if ready == nil || ready.requestID != "req-m1" {
+			t.Fatalf("registerMarker after delivery must trigger verification immediately, got %+v", ready)
+		}
+		// Duplicate delivery must NOT fire a second time.
+		if dup := coord.markDelivered("req-m1", true); dup != nil {
+			t.Fatalf("duplicate delivery must not re-trigger verification")
+		}
+
+		// Order 2: marker registered BEFORE delivery arrives.
+		pm2 := &devinPendingRejectMarker{requestID: "req-m2", marker: "fedcba9876543210fedcba9876543210", createdAt: time.Now()}
+		if ready := coord.registerMarker("req-m2", pm2); ready != nil {
+			t.Fatalf("marker before delivery should wait, got %+v", ready)
+		}
+		ready = coord.markDelivered("req-m2", true)
+		if ready == nil || ready.requestID != "req-m2" {
+			t.Fatalf("delivery after marker must trigger verification immediately, got %+v", ready)
+		}
+
+		// Order 3: delivery failed destroys pending marker without verifying.
+		pm3 := &devinPendingRejectMarker{requestID: "req-m3", marker: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", createdAt: time.Now()}
+		_ = coord.registerMarker("req-m3", pm3)
+		if ready := coord.markDelivered("req-m3", false); ready != nil {
+			t.Fatalf("failed delivery must not trigger verification")
+		}
+		if ready := coord.markDelivered("req-m3", true); ready != nil {
+			t.Fatalf("canceled slot must remain empty after failed delivery")
+		}
+	})
+
+	t.Run("p2_06_sessions_db_over_300_nodes_and_tool_call_state", func(t *testing.T) {
+		home := t.TempDir()
+		dbDir := filepath.Join(home, ".local", "share", "devin", "cli", "sessions")
+		if err := os.MkdirAll(dbDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(dbDir, "sessions.db")
+		marker := "0123456789abcdef0123456789abcdef"
+		seedPy := `import json, sqlite3, sys
+db_path, marker = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(db_path)
+con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, main_chain_id INTEGER, working_directory TEXT, title TEXT, last_activity_at INTEGER)")
+con.execute("CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, node_id INTEGER, parent_node_id INTEGER, created_at INTEGER, metadata TEXT, chat_message TEXT)")
+con.execute("CREATE TABLE tool_call_state (session_id TEXT, tool_call_id TEXT, state TEXT, updated_at INTEGER)")
+con.execute("INSERT INTO sessions VALUES ('dv-300', 320, '/home/dev/app', 'test', 1700000000)")
+# Put the rejected tool record at node_id=5, followed by >310 later nodes!
+rej_msg = json.dumps({"role": "tool", "tool_call_id": "call-early-5", "content": "Tool execution was rejected: blocked in web [corral:" + marker + "]"})
+con.execute("INSERT INTO message_nodes (session_id, node_id, parent_node_id, created_at, metadata, chat_message) VALUES ('dv-300', 5, 4, 1700000005, '{}', ?)", (rej_msg,))
+# Real Devin 3000.17.20 stores tool call lifecycle states in table tool_call_state.
+con.execute("INSERT INTO tool_call_state VALUES ('dv-300', 'call-done-6', 'completed', 1700000006)")
+done_msg = json.dumps({"role": "tool", "tool_call_id": "call-done-6", "content": "ok\n\nExit code: 0"})
+con.execute("INSERT INTO message_nodes (session_id, node_id, parent_node_id, created_at, metadata, chat_message) VALUES ('dv-300', 6, 5, 1700000006, '{}', ?)", (done_msg,))
+for i in range(7, 325):
+    m = json.dumps({"role": "assistant", "content": "filler message " + str(i)})
+    con.execute("INSERT INTO message_nodes (session_id, node_id, parent_node_id, created_at, metadata, chat_message) VALUES ('dv-300', ?, ?, ?, '{}', ?)", (i, i-1, 1700000000+i, m))
+con.commit()
+con.close()
+`
+		if out, err := exec.Command("python3", "-I", "-c", seedPy, dbPath, marker).CombinedOutput(); err != nil {
+			t.Fatalf("seed sessions.db: %v\n%s", err, string(out))
+		}
+		cmd := dvRejectionVerifyCommand(dbPath, "dv-300", "call-early-5")
+		if strings.Contains(cmd, marker) {
+			t.Fatalf("reject marker leaked into command argv!")
+		}
+		out, code := runDevinHookScript(t, home, cmd, []byte(marker+"\n"))
+		if code != 0 || !strings.Contains(out, `"matched":true`) {
+			t.Fatalf("expected early node (>300 behind tip) to match rejection, code=%d out=%q", code, out)
+		}
+		out2, code2 := runDevinHookScript(t, home, dvToolCallStateCommand(dbPath, "dv-300", "call-done-6"), nil)
+		if code2 != 0 || !strings.Contains(out2, `"state":"completed"`) {
+			t.Fatalf("expected tool_call_state=completed for early node, code=%d out=%q", code2, out2)
+		}
+	})
+
+	t.Run("p1_08_probe_preserves_circuit_breaker_and_p2_02_empty_file_rejected", func(t *testing.T) {
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		ctx := context.Background()
+
+		if err := st.SetHostDevinEnabled(ctx, 1, 77, true, true, false, "3000.17.20"); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.TripHostDevinCircuitBreaker(ctx, 1, 77, "tool_input_mismatch"); err != nil {
+			t.Fatal(err)
+		}
+		// Ordinary GET probe refresh MUST NOT clear circuit_broken!
+		if err := st.UpdateHostDevinProbeState(ctx, 1, 77, "3000.17.20", true, false); err != nil {
+			t.Fatal(err)
+		}
+		hst, ok, err := st.GetHostDevinApprovalState(ctx, 1, 77)
+		if err != nil || !ok || !hst.CircuitBroken || hst.CircuitGen != 1 {
+			t.Fatalf("probe refresh wiped circuit breaker: ok=%v st=%+v err=%v", ok, hst, err)
+		}
+		// Stale expected_gen MUST fail CAS reset.
+		if reset, _, err := st.ResetHostDevinCircuitBreaker(ctx, 1, 77, 999); err != nil || reset {
+			t.Fatalf("stale expected_gen should fail reset: reset=%v err=%v", reset, err)
+		}
+		// Matching expected_gen succeeds.
+		if reset, _, err := st.ResetHostDevinCircuitBreaker(ctx, 1, 77, hst.CircuitGen); err != nil || !reset {
+			t.Fatalf("matching expected_gen should reset breaker: reset=%v err=%v", reset, err)
+		}
+
+		// P2-02: Existing empty config.json MUST be rejected as invalid_config.
+		if _, _, err := devinhook.InstallFile([]byte("   \n"), true, "/home/dev/.local/lib/corral/corrald"); !errors.Is(err, devinhook.ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for existing empty config.json, got %v", err)
+		}
+	})
+
+	t.Run("p3_02_convo_strips_reject_marker_across_all_roles", func(t *testing.T) {
+		marker := "0123456789abcdef0123456789abcdef"
+		var dv convo.Devin
+		lines := strings.Join([]string{
+			`{"k":"s","title":"Title [corral:` + marker + `]"}`,
+			`{"k":"u","id":"u1","c":"User asks [corral:` + marker + `]"}`,
+			`{"k":"a","id":"a1","th":"Thinking [corral:` + marker + `]","c":"Assistant quoted [corral:` + marker + `]"}`,
+			`{"k":"sum","id":"s1","c":"Compacted summary [corral:` + marker + `]"}`,
+		}, "\n") + "\n"
+		dv.Feed([]byte(lines))
+		raw, err := json.Marshal(dv.Since(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), marker) || strings.Contains(dv.Title(), marker) {
+			t.Fatalf("reject marker leaked into convo entries or title: title=%q entries=%s", dv.Title(), string(raw))
+		}
+	})
+}
+
+// Group 7 Round-2 regression test: real Bearer PAT admin middleware auth on
+// /api/v1/admin/devin-capabilities and /api/v1/admin/devin-capabilities/degrade (P1-16, P2-10).
+func TestDevinCapabilitiesV1AdminPATMiddlewareAuth(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+
+	// Mint admin read PAT, admin write PAT, and non-admin member write PAT.
+	r := admin.do("POST", "/api/me/tokens", map[string]any{"name": "cliprobe-read", "scope": "read"})
+	mustStatus(t, r, http.StatusCreated, "admin read token")
+	adminReadTok := r.json()["token"].(string)
+
+	r = admin.do("POST", "/api/me/tokens", map[string]any{"name": "cliprobe-write", "scope": "write"})
+	mustStatus(t, r, http.StatusCreated, "admin write token")
+	adminWriteTok := r.json()["token"].(string)
+
+	r = alice.do("POST", "/api/me/tokens", map[string]any{"name": "alice-write", "scope": "write"})
+	mustStatus(t, r, http.StatusCreated, "alice write token")
+	aliceWriteTok := r.json()["token"].(string)
+
+	// 1. Missing/invalid Bearer token -> 401.
+	res, _ := h.bearerDo("GET", "/api/v1/admin/devin-capabilities", "", nil, nil)
+	mustStatus(t, res, http.StatusUnauthorized, "missing bearer -> 401")
+	res, _ = h.bearerDo("POST", "/api/v1/admin/devin-capabilities/degrade", "crl_invalid_token", map[string]any{
+		"version": devinhook.BaselineWhitelistedVersion, "capabilities": []string{"execution_result"},
+	}, nil)
+	mustStatus(t, res, http.StatusUnauthorized, "invalid bearer -> 401")
+
+	// 2. Non-admin member PAT -> 403 on both GET and POST.
+	res, _ = h.bearerDo("GET", "/api/v1/admin/devin-capabilities", aliceWriteTok, nil, nil)
+	mustStatus(t, res, http.StatusForbidden, "non-admin PAT GET -> 403")
+	res, _ = h.bearerDo("POST", "/api/v1/admin/devin-capabilities/degrade", aliceWriteTok, map[string]any{
+		"version": devinhook.BaselineWhitelistedVersion, "capabilities": []string{"execution_result"},
+	}, nil)
+	mustStatus(t, res, http.StatusForbidden, "non-admin PAT POST -> 403")
+
+	// 3. Admin read-only PAT -> 200 on GET, 403 on POST degrade.
+	res, _ = h.bearerDo("GET", "/api/v1/admin/devin-capabilities", adminReadTok, nil, nil)
+	mustStatus(t, res, http.StatusOK, "admin read PAT GET -> 200")
+	res, _ = h.bearerDo("POST", "/api/v1/admin/devin-capabilities/degrade", adminReadTok, map[string]any{
+		"version": devinhook.BaselineWhitelistedVersion, "capabilities": []string{"execution_result"},
+	}, nil)
+	mustStatus(t, res, http.StatusForbidden, "admin read PAT POST -> 403")
+
+	// 4. P2-10: Unwhitelisted 4-part / build / prerelease versions rejected with 400 (never truncated!).
+	for _, badVer := range []string{"3000.17.20.1", "3000.17.20+build.9", "3000.17.20-rc1", "3000.17.21"} {
+		res, _ = h.bearerDo("POST", "/api/v1/admin/devin-capabilities/degrade", adminWriteTok, map[string]any{
+			"version": badVer, "capabilities": []string{"execution_result"}, "reason": "probe_failed",
+		}, nil)
+		mustStatus(t, res, http.StatusBadRequest, "non-exact version rejected: "+badVer)
+	}
+
+	// 5. Admin write PAT -> 200 degrades whitelisted 3000.17.20 capability!
+	res, _ = h.bearerDo("POST", "/api/v1/admin/devin-capabilities/degrade", adminWriteTok, map[string]any{
+		"version":      devinhook.BaselineWhitelistedVersion,
+		"capabilities": []string{string(devinhook.CapExecutionResult)},
+		"reason":       "execution_result_tail_format_changed",
+		"source":       "cliprobe",
+	}, nil)
+	mustStatus(t, res, http.StatusOK, "admin write PAT degrade -> 200")
+	capsMap, _ := res.json()["capabilities"].(map[string]any)
+	if capsMap["execution_result"] != false {
+		t.Fatalf("expected execution_result=false in degrade response: %v", res.json())
 	}
 }

@@ -7,8 +7,9 @@ Implements the degrade-only daily probe required by:
 
 Hard safety invariant:
   Probe results may ONLY disable degraded capabilities on an already-whitelisted
-  Devin CLI version (via POST /api/admin/devin-capabilities/degrade). They NEVER
-  open or admit any new or unwhitelisted version automatically.
+  Devin CLI version (via POST /api/v1/admin/devin-capabilities/degrade using an
+  admin Bearer PAT). They NEVER open or admit any new or unwhitelisted version
+  automatically.
 
 Standard-library only.
 """
@@ -48,10 +49,20 @@ ALL_CAPABILITIES = (
     "decision_adoption",
 )
 
-VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+)\b")
-EXIT_CODE_LINE_RE = re.compile(r"^Exit code:\s*(-?\d+)\s*$")
-BG_LINE_RE = re.compile(r"^Command running in background with ID:\s*(\S+)\s*$")
+# P2-10: Keep full version token (4th numeric segment, prerelease, build metadata)
+# so 3000.17.20.1 / 3000.17.20+build / 3000.17.20-rc1 are NEVER truncated to 3000.17.20.
+VERSION_RE = re.compile(r"(?<![0-9A-Za-z._+-])(\d+\.\d+\.\d+(?:[.\-+][0-9A-Za-z._+-]+)?)(?![0-9A-Za-z._+-])")
+# P2-10: Match Go internal/devinhook/result.go tail rules (must be start or preceded by blank line).
+EXIT_CODE_TAIL_RE = re.compile(r"(?:^|\n\n)Exit code:\s*(-?\d+)\s*$")
+BG_TAIL_RE = re.compile(r"(?:^|\n\n)Command running in background with ID:\s*(\S+)\s*$")
+REJECT_MARKER_RE = re.compile(r"[ \t]*\[corral:[0-9a-fA-F]{32,128}\]")
 REJECT_PREFIX = "Tool execution was rejected: "
+
+
+def strip_reject_marker(text: str) -> str:
+    if not text or "[corral:" not in text:
+        return text
+    return REJECT_MARKER_RE.sub("", text).strip()
 
 
 @dataclass
@@ -96,82 +107,100 @@ def detect_local_version(devin_bin: str) -> str:
     return parse_version(combined)
 
 
-def _check_native_id(obs: dict[str, Any]) -> tuple[bool, str]:
+def _check_native_id(obs: dict[str, Any]) -> tuple[bool, str, str]:
     pr = obs.get("permission_request") or {}
-    pt = obs.get("post_tool_use") or {}
-    db = obs.get("sessions_db_tool_record") or {}
+    pt = obs.get("post_tool_use")
+    db = obs.get("sessions_db_tool_record")
     pr_id = str(pr.get("tool_use_id") or "").strip()
+    pr_sid = str(pr.get("session_id") or "").strip()
     if not pr_id:
-        return False, "PermissionRequest payload missing non-empty tool_use_id"
-    if not str(pr.get("session_id") or "").strip():
-        return False, "PermissionRequest payload missing session_id"
-    if pt:
-        pt_id = str(pt.get("tool_use_id") or "").strip()
-        if pt_id and pt_id != pr_id:
-            return False, f"PostToolUse tool_use_id ({pt_id}) != PermissionRequest ({pr_id})"
-    if db:
+        return False, "native_id_missing_permission_request_id", "PermissionRequest payload missing non-empty tool_use_id"
+    if not pr_sid:
+        return False, "native_id_missing_session_id", "PermissionRequest payload missing session_id"
+    if not isinstance(pt, dict):
+        return False, "native_id_missing_post_tool_use", "PostToolUse payload missing"
+    # P2-10: PostToolUse.tool_use_id is mandatory and must match PermissionRequest.
+    pt_id = str(pt.get("tool_use_id") or "").strip()
+    if not pt_id:
+        return False, "native_id_missing_post_tool_use_id", "PostToolUse payload missing non-empty tool_use_id"
+    if pt_id != pr_id:
+        return False, "native_id_post_tool_use_mismatch", "PostToolUse tool_use_id does not match PermissionRequest"
+    if isinstance(db, dict):
         db_id = str(db.get("tool_call_id") or "").strip()
-        if db_id and db_id != pr_id:
-            return False, f"sessions.db tool_call_id ({db_id}) != PermissionRequest ({pr_id})"
-    return True, "native tool_use_id present and consistent"
+        if not db_id or db_id != pr_id:
+            return False, "native_id_sessions_db_mismatch", "sessions.db tool_call_id missing or mismatched"
+        db_sid = str(db.get("session_id") or "").strip()
+        if db_sid and db_sid != pr_sid:
+            return False, "native_id_sessions_db_session_mismatch", "sessions.db session_id does not match PermissionRequest"
+    return True, "ok", "native tool_use_id present and consistent"
 
 
-def _check_structured_approval(obs: dict[str, Any]) -> tuple[bool, str]:
+def _check_structured_approval(obs: dict[str, Any]) -> tuple[bool, str, str]:
     approve_ok = obs.get("approve_accepted")
     block_ok = obs.get("block_accepted")
     release_ok = obs.get("empty_release_fallback")
     if approve_ok is not True:
-        return False, "approve decision JSON was not accepted by Devin CLI"
+        return False, "structured_approval_approve_failed", "approve decision JSON was not accepted by Devin CLI"
     if block_ok is not True:
-        return False, "block decision JSON was not accepted by Devin CLI"
+        return False, "structured_approval_block_failed", "block decision JSON was not accepted by Devin CLI"
     if release_ok is not True:
-        return False, "empty stdout exit-0 release did not fall back to terminal prompt"
-    return True, "approve, block, and empty-output release verified"
+        return False, "structured_approval_release_failed", "empty stdout exit-0 release did not fall back to terminal prompt"
+    return True, "ok", "approve, block, and empty-output release verified"
 
 
-def _check_delivery_ack(obs: dict[str, Any]) -> tuple[bool, str]:
+def _check_delivery_ack(obs: dict[str, Any]) -> tuple[bool, str, str]:
     if obs.get("delivery_ack_supported") is not True:
-        return False, "hook stdout close / delivery acknowledgement check failed"
-    return True, "delivery acknowledgement verified"
+        return False, "delivery_ack_failed", "hook stdout close / delivery acknowledgement check failed"
+    return True, "ok", "delivery acknowledgement verified"
 
 
-def _check_execution_result(obs: dict[str, Any]) -> tuple[bool, str]:
+def _normalize_output(raw: Any) -> str:
+    return str(raw or "").replace("\r\n", "\n").rstrip("\n\r \t")
+
+
+def _check_execution_result(obs: dict[str, Any]) -> tuple[bool, str, str]:
     pt = obs.get("post_tool_use") or {}
     resp = pt.get("tool_response")
     if not isinstance(resp, dict):
-        return False, "PostToolUse missing tool_response object"
-    output = str(resp.get("output") or "")
-    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
-    if not lines:
-        return False, "PostToolUse tool_response.output is empty"
-    last_line = lines[-1]
-    if not (EXIT_CODE_LINE_RE.match(last_line) or BG_LINE_RE.match(last_line)):
-        return False, f"PostToolUse output tail lost Exit code / background format: {last_line!r}"
+        return False, "execution_result_missing_response", "PostToolUse missing tool_response object"
+    output = _normalize_output(resp.get("output"))
+    if not output:
+        return False, "execution_result_empty_output", "PostToolUse tool_response.output is empty"
+    if not (EXIT_CODE_TAIL_RE.search(output) or BG_TAIL_RE.search(output)):
+        return False, "execution_result_tail_format_changed", "PostToolUse output tail lost double-newline Exit code / background format"
     # Verify failed-command case if provided (v5 §1.4: success can still be true on exit != 0).
     failed_case = obs.get("post_tool_use_nonzero")
     if isinstance(failed_case, dict):
-        f_out = str((failed_case.get("tool_response") or {}).get("output") or "")
-        f_lines = [ln.strip() for ln in f_out.splitlines() if ln.strip()]
-        if not f_lines:
-            return False, "PostToolUse non-zero exit fixture output is empty"
-        m = EXIT_CODE_LINE_RE.match(f_lines[-1])
+        f_out = _normalize_output((failed_case.get("tool_response") or {}).get("output"))
+        if not f_out:
+            return False, "execution_result_nonzero_empty", "PostToolUse non-zero exit fixture output is empty"
+        m = EXIT_CODE_TAIL_RE.search(f_out)
         if not m or int(m.group(1)) == 0:
-            return False, f"PostToolUse non-zero exit tail missing non-zero Exit code: {f_lines[-1]!r}"
-    return True, "PostToolUse execution result format verified"
+            return False, "execution_result_nonzero_missing_code", "PostToolUse non-zero exit tail missing non-zero Exit code"
+    return True, "ok", "PostToolUse execution result format verified"
 
 
-def _check_rejection_adoption(obs: dict[str, Any]) -> tuple[bool, str]:
+def _check_rejection_adoption(obs: dict[str, Any]) -> tuple[bool, str, str]:
+    pr = obs.get("permission_request") or {}
+    pr_sid = str(pr.get("session_id") or "").strip()
+    pr_id = str(pr.get("tool_use_id") or "").strip()
     rej = obs.get("rejection_record") or {}
     role = str(rej.get("role") or "").strip()
     content = str(rej.get("content") or "")
     marker = str(rej.get("expected_marker") or "").strip()
+    rej_sid = str(rej.get("session_id") or "").strip()
+    rej_id = str(rej.get("tool_call_id") or "").strip()
     if role != "tool":
-        return False, f"rejection record role={role!r}, expected 'tool'"
+        return False, "rejection_adoption_wrong_role", "rejection record role is not 'tool'"
+    if rej_sid and pr_sid and rej_sid != pr_sid:
+        return False, "rejection_adoption_session_mismatch", "rejection record session_id mismatch"
+    if rej_id and pr_id and rej_id != pr_id:
+        return False, "rejection_adoption_tool_call_id_mismatch", "rejection record tool_call_id mismatch"
     if not content.startswith(REJECT_PREFIX):
-        return False, "rejection record content lost 'Tool execution was rejected: ' prefix"
+        return False, "rejection_adoption_missing_prefix", "rejection record content lost 'Tool execution was rejected: ' prefix"
     if not marker or f"[corral:{marker}]" not in content:
-        return False, "rejection record content missing Corral block marker"
-    return True, "sessions.db rejection record prefix and marker verified"
+        return False, "rejection_adoption_missing_marker", "rejection record content missing Corral block marker"
+    return True, "ok", "sessions.db rejection record prefix and marker verified"
 
 
 def evaluate_probe(version: str, observation: dict[str, Any]) -> ProbeOutcome:
@@ -195,12 +224,13 @@ def evaluate_probe(version: str, observation: dict[str, Any]) -> ProbeOutcome:
 
     observed_caps: dict[str, bool] = {}
     for cap, fn in check_fns.items():
-        ok, detail = fn(observation)
-        checks[cap] = {"ok": ok, "detail": detail}
+        ok, code, detail = fn(observation)
+        checks[cap] = {"ok": ok, "code": code, "detail": strip_reject_marker(detail)}
         observed_caps[cap] = ok
     # decision_adoption is always false unless proven AND manually added to code whitelist.
     checks["decision_adoption"] = {
         "ok": False,
+        "code": "not_supported_by_cli",
         "detail": "allow attribution is not persisted by Devin CLI (v5 §2)",
     }
     observed_caps["decision_adoption"] = False
@@ -219,11 +249,12 @@ def evaluate_probe(version: str, observation: dict[str, Any]) -> ProbeOutcome:
 
     for cap in ALL_CAPABILITIES:
         if baseline.get(cap, False) and not observed_caps.get(cap, False):
+            # P3-02: Emit ONLY structured error codes in reason (never raw output or markers).
             outcome.degraded.append(
                 {
                     "version": ver,
                     "capability": cap,
-                    "reason": checks[cap]["detail"],
+                    "reason": str(checks[cap]["code"]),
                 }
             )
     return outcome
@@ -300,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--degrade-url",
         default="",
-        help="Optional Corral degrade-only endpoint (e.g. http://127.0.0.1:8080/api/admin/devin-capabilities/degrade).",
+        help="Optional Corral degrade-only endpoint (e.g. http://127.0.0.1:8080/api/v1/admin/devin-capabilities/degrade).",
     )
     ap.add_argument("--token", default="", help="Bearer PAT for --degrade-url (falls back to CORRAL_TOKEN).")
     args = ap.parse_args(argv)

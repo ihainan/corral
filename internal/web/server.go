@@ -50,6 +50,10 @@ const (
 	// Authorization: Bearer personal access tokens (no cookie, no Origin check).
 	TokenRead
 	TokenWrite
+	// TokenAdminRead and TokenAdminWrite: /api/v1/admin machine routes
+	// authenticated strictly by Bearer PAT belonging to an admin user (P1-16).
+	TokenAdminRead
+	TokenAdminWrite
 )
 
 type Route struct {
@@ -674,6 +678,9 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/v1/sessions", TokenRead, s.apiV1ListSessions)
 	s.handle("GET /api/v1/sessions/{id}/conversation", TokenRead, s.apiV1Conversation)
 	s.handle("POST /api/v1/sessions/{id}/send", TokenWrite, s.apiV1Send)
+	// Machine-auth admin routes for cliprobe daily probes (Bearer PAT + admin role, degrade-only, P1-16).
+	s.handle("GET /api/v1/admin/devin-capabilities", TokenAdminRead, s.apiAdminGetDevinCapabilities)
+	s.handle("POST /api/v1/admin/devin-capabilities/degrade", TokenAdminWrite, s.apiAdminDegradeDevinCapabilities)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -721,10 +728,15 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 			h(w, r)
 			return
 		}
-		if access == TokenRead || access == TokenWrite {
+		if access == TokenRead || access == TokenWrite || access == TokenAdminRead || access == TokenAdminWrite {
 			r.Body = http.MaxBytesReader(w, r.Body, s.bodyLimit(r))
 			u, tok, ok := s.authenticateBearer(w, r, access)
 			if !ok {
+				return
+			}
+			if (access == TokenAdminRead || access == TokenAdminWrite) && u.Role != "admin" {
+				s.auditV1Denied(r, u, tok, http.StatusForbidden, "admin_required")
+				writeError(w, http.StatusForbidden, "forbidden", "admin privileges required")
 				return
 			}
 			ctx := context.WithValue(r.Context(), userKey, u)

@@ -255,6 +255,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	srv.RegisterHealthCheck("pane.answer", svc.healthPaneSend)
 	srv.RegisterStateProvider("agent", svc)
 	srv.RegisterCloser(svc.close)
+	srv.OnGatewayDisconnect(devinAdapter.OnGatewayDisconnect)
 
 	return svc, nil
 }
@@ -378,7 +379,7 @@ func (s *Service) handleDevinBind(_ context.Context, _ *daemon.Conn, raw json.Ra
 	return s.devin.HandleBind(p)
 }
 
-func (s *Service) handleDevinPolicy(_ context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+func (s *Service) handleDevinPolicy(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
 	if s.devin == nil {
 		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "devin adapter unavailable"}
 	}
@@ -386,7 +387,7 @@ func (s *Service) handleDevinPolicy(_ context.Context, _ *daemon.Conn, raw json.
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
 	}
-	return s.devin.HandlePolicy(p)
+	return s.devin.HandlePolicy(c, p)
 }
 
 func (s *Service) handleCodexWatchThreads(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {

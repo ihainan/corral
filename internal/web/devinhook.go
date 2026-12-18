@@ -42,11 +42,14 @@ true`
 // devinHookWrite atomically updates ~/.config/devin/config.json under a host-side
 // lock directory, verifying the prior sha256 ($1: hex or "none"), writing the
 // new content from stdin to a 0600 same-directory temp file, verifying the new
-// sha256 ($2), keeping a .corral-bak backup, and renaming atomically.
+// sha256 ($2), keeping a .corral-bak backup, re-checking dev:inode + nlink + sha256
+// immediately before swap (and using atomic ln for new files so concurrent creation
+// is never clobbered, P2-01).
 // Exit codes: 3=changed concurrently, 4=unsafe file type/symlink/hardlink, 5=write error, 6=lock busy.
 const devinHookWrite = `set -u
 d="$HOME/.config/devin"; f="$d/config.json"; b="$f.corral-bak"; lk="$d/.config.json.corral-lock"; was="$1"; new="$2"
 sum() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null; } | cut -c1-64; }
+idof() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null || echo ""; }
 if [ -L "$f" ]; then exit 4; fi
 if [ -e "$f" ]; then
   [ -f "$f" ] || exit 4
@@ -79,18 +82,26 @@ cat > "$tmp" || exit 5
 [ -n "$new" ] && [ "$(sum "$tmp")" = "$new" ] || exit 5
 if [ "$was" = none ]; then
   [ -e "$f" ] && exit 3
-else
-  [ -f "$f" ] && [ ! -L "$f" ] && [ "$(sum "$f")" = "$was" ] || exit 3
+  ln "$tmp" "$f" 2>/dev/null || { [ -e "$f" ] && exit 3; exit 5; }
+  rm -f "$tmp"
+  tmp=""
+  echo done
+  exit 0
 fi
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(ls -ldn "$f" | awk '{print $2}')" = 1 ] || exit 4
+[ "$(sum "$f")" = "$was" ] || exit 3
+orig_id=$(idof "$f")
 if [ -L "$b" ]; then rm -f "$b" || exit 5
 elif [ -e "$b" ] && [ ! -f "$b" ]; then exit 4; fi
-if [ -e "$f" ]; then
-  tb=$(mktemp "$d/.config.json.corral-bak.XXXXXX") || exit 5
-  chmod 600 "$tb" || exit 5
-  cp "$f" "$tb" || exit 5
-  mv -f "$tb" "$b" || exit 5
-  tb=""
-fi
+tb=$(mktemp "$d/.config.json.corral-bak.XXXXXX") || exit 5
+chmod 600 "$tb" || exit 5
+cp "$f" "$tb" || exit 5
+mv -f "$tb" "$b" || exit 5
+tb=""
+# Second CAS check immediately before atomic rename (P2-01).
+[ -f "$f" ] && [ ! -L "$f" ] && [ "$(ls -ldn "$f" | awk '{print $2}')" = 1 ] || exit 4
+[ -z "$orig_id" ] || [ "$(idof "$f")" = "$orig_id" ] || exit 3
+[ "$(sum "$f")" = "$was" ] || exit 3
 mv -f "$tmp" "$f" || exit 5
 tmp=""
 echo done`
@@ -124,6 +135,7 @@ type devinHookInfo struct {
 	HasOtherPermissionHooks bool                    `json:"has_other_permission_hooks"`
 	CircuitBroken           bool                    `json:"circuit_broken"`
 	CircuitReason           string                  `json:"circuit_reason,omitempty"`
+	CircuitGen              int64                   `json:"circuit_gen,omitempty"`
 }
 
 type devinHooks struct {
@@ -227,13 +239,13 @@ func (s *Server) buildDevinHookInfo(ctx context.Context, h *store.Host, fr *devi
 	info.Enabled = persisted.Enabled
 	info.CircuitBroken = persisted.CircuitBroken
 	info.CircuitReason = persisted.CircuitReason
+	info.CircuitGen = persisted.CircuitGen
 	info.DevinVersion = persisted.DevinVersion
 	info.HasOtherPermissionHooks = persisted.OtherHooksDetected
 
 	if fr != nil {
-		if fr.devinVersion != "" {
-			info.DevinVersion = fr.devinVersion
-		}
+		// Always reflect live detected version (clearing stale cached version on failure, P1-02).
+		info.DevinVersion = fr.devinVersion
 		switch fr.kind {
 		case "link":
 			info.Cannot = "link"
@@ -251,7 +263,7 @@ func (s *Server) buildDevinHookInfo(ctx context.Context, h *store.Host, fr *devi
 			info.Cannot = "no_sum"
 		}
 		if info.Cannot == "" || info.Cannot == "no_sum" {
-			insp := devinhook.Inspect(fr.config)
+			insp := devinhook.InspectFile(fr.config, fr.kind == "file")
 			info.State = insp.State
 			info.HasOrcaHook = insp.HasOrcaHook
 			info.HasOtherPermissionHooks = insp.HasOtherPermissionHooks
@@ -265,8 +277,14 @@ func (s *Server) buildDevinHookInfo(ctx context.Context, h *store.Host, fr *devi
 	}
 
 	var disabledCaps map[string]bool
+	capQueryFailed := false
 	if s.store != nil && info.DevinVersion != "" {
-		disabledCaps, _ = s.store.ListDisabledDevinCapabilities(ctx, info.DevinVersion)
+		var derr error
+		disabledCaps, derr = s.store.ListDisabledDevinCapabilities(ctx, info.DevinVersion)
+		if derr != nil {
+			// P1-15: fail closed when capability overrides cannot be read.
+			capQueryFailed = true
+		}
 	}
 	adm := devinhook.EvaluateAdmission(devinhook.AdmissionInput{
 		HostEnabled:      info.Enabled,
@@ -275,7 +293,7 @@ func (s *Server) buildDevinHookInfo(ctx context.Context, h *store.Host, fr *devi
 		DevinVersion:     info.DevinVersion,
 		DisabledCaps:     disabledCaps,
 		OtherPermHooks:   info.HasOtherPermissionHooks,
-		CircuitBroken:    info.CircuitBroken,
+		CircuitBroken:    info.CircuitBroken || capQueryFailed,
 		AcceptanceOpen:   s.devinApprovalAcceptanceOpen(),
 	})
 	info.VersionWhitelisted = adm.Whitelisted
@@ -313,20 +331,15 @@ func (s *Server) apiGetDevinHook(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		if err == nil {
 			fr = got
-			// Persist refreshed version & hook detection when readable.
+			// P1-02 & P1-08: Persist ONLY probe columns (never touch enabled or circuit_broken!).
 			if s.store != nil {
-				st, _, _ := s.store.GetHostDevinApprovalState(r.Context(), h.OwnerID, h.ID)
-				insp := devinhook.Inspect(got.config)
-				st.OwnerID = h.OwnerID
-				st.HostID = h.ID
-				st.HookInstalled = insp.State == devinhook.StateOn
-				if got.devinVersion != "" {
-					st.DevinVersion = got.devinVersion
+				insp := devinhook.InspectFile(got.config, got.kind == "file")
+				hookInstalled := insp.State == devinhook.StateOn
+				otherHooks := insp.HasOtherPermissionHooks
+				if insp.State == devinhook.StateInvalid {
+					otherHooks = true
 				}
-				if insp.State != devinhook.StateInvalid {
-					st.OtherHooksDetected = insp.HasOtherPermissionHooks
-				}
-				_ = s.store.UpsertHostDevinApprovalState(r.Context(), st)
+				_ = s.store.UpdateHostDevinProbeState(r.Context(), h.OwnerID, h.ID, got.devinVersion, hookInstalled, otherHooks)
 				s.syncHostDevinPolicy(r.Context(), h.OwnerID, h.ID, "")
 			}
 		}
@@ -340,6 +353,7 @@ type setDevinHookBody struct {
 	Confirmed    bool   `json:"confirmed,omitempty"`
 	Seen         string `json:"seen,omitempty"`
 	ResetBreaker bool   `json:"reset_breaker,omitempty"`
+	ExpectedGen  int64  `json:"expected_gen,omitempty"`
 }
 
 // POST /api/hosts/{id}/devin-hook
@@ -359,18 +373,16 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 
 	if b.ResetBreaker {
 		if s.store != nil {
-			st, _, err := s.store.GetHostDevinApprovalState(r.Context(), h.OwnerID, h.ID)
+			resetOK, curGen, err := s.store.ResetHostDevinCircuitBreaker(r.Context(), h.OwnerID, h.ID, b.ExpectedGen)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, "store_error", "failed to read host state")
+				writeError(w, http.StatusInternalServerError, "store_error", "failed to update host state")
 				return
 			}
-			st.OwnerID = h.OwnerID
-			st.HostID = h.ID
-			st.CircuitBroken = false
-			st.CircuitReason = ""
-			st.CircuitAt = 0
-			if err := s.store.UpsertHostDevinApprovalState(r.Context(), st); err != nil {
-				writeError(w, http.StatusInternalServerError, "store_error", "failed to update host state")
+			if b.ExpectedGen > 0 && !resetOK {
+				writeErrorExtra(w, http.StatusConflict, "circuit_gen_mismatch", "a newer circuit break occurred; refresh before resetting", map[string]any{
+					"circuit_gen": curGen,
+					"info":        s.buildDevinHookInfo(r.Context(), h, nil),
+				})
 				return
 			}
 			s.syncHostDevinPolicy(r.Context(), h.OwnerID, h.ID, "reset_breaker")
@@ -453,9 +465,9 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 			mergeErr  error
 		)
 		if wantOn {
-			nextBytes, changed, mergeErr = devinhook.Install(fr.config, binPath)
+			nextBytes, changed, mergeErr = devinhook.InstallFile(fr.config, fr.kind == "file", binPath)
 		} else {
-			nextBytes, changed, mergeErr = devinhook.Uninstall(fr.config)
+			nextBytes, changed, mergeErr = devinhook.UninstallFile(fr.config, fr.kind == "file")
 		}
 		if mergeErr != nil {
 			writeErrorExtra(w, http.StatusUnprocessableEntity, "invalid_config", mergeErr.Error(), map[string]any{
@@ -480,6 +492,10 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 				// File changed between read and write: re-read and re-merge latest user/Orca edits!
 				continue
 			}
+			if exitCode == 3 {
+				writeError(w, http.StatusConflict, "concurrent_modification", "config.json changed concurrently; please retry")
+				return
+			}
 			if exitCode == 6 {
 				writeError(w, http.StatusConflict, "busy", "remote config lock is busy; try again")
 				return
@@ -494,33 +510,44 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Read back the live file to confirm final state.
+		// P2-02: Read back the live file and verify the target state before updating DB or returning 200.
 		vctx, vcancel := context.WithTimeout(r.Context(), 10*time.Second)
 		after, aerr := readDevinHookFile(vctx, c)
 		vcancel()
-		if aerr == nil {
-			finalRead = after
-		} else {
-			finalRead = fr
+		if aerr != nil || after == nil {
+			writeError(w, http.StatusBadGateway, "verify_failed", "wrote ~/.config/devin/config.json but could not verify the resulting file; refresh to check")
+			return
 		}
+		finalRead = after
 		break
 	}
 
+	insp := devinhook.InspectFile(finalRead.config, finalRead.kind == "file")
+	if wantOn && insp.State != devinhook.StateOn {
+		writeErrorExtra(w, http.StatusBadGateway, "verify_failed", "Devin hook was not active after writing config.json", map[string]any{
+			"info": s.buildDevinHookInfo(r.Context(), h, finalRead),
+		})
+		return
+	}
+	if !wantOn && insp.State != devinhook.StateOff {
+		writeErrorExtra(w, http.StatusBadGateway, "verify_failed", "Devin hook remained present after uninstall", map[string]any{
+			"info": s.buildDevinHookInfo(r.Context(), h, finalRead),
+		})
+		return
+	}
+
 	if s.store != nil {
-		st, _, _ := s.store.GetHostDevinApprovalState(r.Context(), h.OwnerID, h.ID)
-		insp := devinhook.Inspect(nil)
-		if finalRead != nil {
-			insp = devinhook.Inspect(finalRead.config)
-			if finalRead.devinVersion != "" {
-				st.DevinVersion = finalRead.devinVersion
-			}
+		// P1-08: Column-specific update preserves circuit_broken / circuit_gen.
+		if err := s.store.SetHostDevinEnabled(
+			r.Context(), h.OwnerID, h.ID,
+			wantOn && insp.State == devinhook.StateOn,
+			insp.State == devinhook.StateOn,
+			insp.HasOtherPermissionHooks,
+			finalRead.devinVersion,
+		); err != nil {
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to save host Devin approval state")
+			return
 		}
-		st.OwnerID = h.OwnerID
-		st.HostID = h.ID
-		st.Enabled = wantOn && insp.State == devinhook.StateOn
-		st.HookInstalled = insp.State == devinhook.StateOn
-		st.OtherHooksDetected = insp.HasOtherPermissionHooks
-		_ = s.store.UpsertHostDevinApprovalState(r.Context(), st)
 		revokeReason := ""
 		if !wantOn {
 			revokeReason = "host_disabled"
@@ -534,6 +561,58 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, action, h.Name, map[string]any{"host_id": h.ID, "file": devinHookFile})
 	writeJSON(w, http.StatusOK, s.buildDevinHookInfo(r.Context(), h, finalRead))
+}
+
+// probeLiveDevinForLaunch performs a live read-only check of `devin --version`
+// and `~/.config/devin/config.json` right before launching Devin (P1-02).
+// Updates only probe columns (clearing stale version on failure, preserving
+// circuit_broken), syncs policy to corrald, and returns whether structured
+// approval is currently admitted along with the live version and config hash.
+func (s *Server) probeLiveDevinForLaunch(ctx context.Context, ownerID, hostID int64, c *ssh.Client) (admitted bool, liveVer, cfgHash string) {
+	if s == nil || s.store == nil || ownerID <= 0 || hostID <= 0 {
+		return false, "", ""
+	}
+	st, ok, err := s.store.GetHostDevinApprovalState(ctx, ownerID, hostID)
+	if err != nil || !ok || !st.Enabled || st.CircuitBroken {
+		return false, "", ""
+	}
+	if c == nil {
+		// Cannot verify live version/config -> fail closed (stay on A+).
+		return false, "", ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	fr, rerr := readDevinHookFile(pctx, c)
+	cancel()
+	if rerr != nil || fr == nil {
+		// P1-02: Failed live probe clears stale version & refuses structured takeover.
+		_ = s.store.UpdateHostDevinProbeState(ctx, ownerID, hostID, "", false, true)
+		s.syncHostDevinPolicy(ctx, ownerID, hostID, "probe_failed")
+		return false, "", ""
+	}
+	insp := devinhook.InspectFile(fr.config, fr.kind == "file")
+	hookInstalled := fr.kind == "file" && insp.State == devinhook.StateOn
+	otherHooks := insp.HasOtherPermissionHooks || insp.State == devinhook.StateInvalid
+	_ = s.store.UpdateHostDevinProbeState(ctx, ownerID, hostID, fr.devinVersion, hookInstalled, otherHooks)
+	s.syncHostDevinPolicy(ctx, ownerID, hostID, "")
+
+	disabledCaps, derr := s.store.ListDisabledDevinCapabilities(ctx, fr.devinVersion)
+	if derr != nil {
+		return false, fr.devinVersion, ""
+	}
+	adm := devinhook.EvaluateAdmission(devinhook.AdmissionInput{
+		HostEnabled:      st.Enabled,
+		HookInstalled:    hookInstalled,
+		CorraldSupported: s.corrald != nil && s.corrald.SupportsDevinPermission(ownerID, hostID),
+		DevinVersion:     fr.devinVersion,
+		DisabledCaps:     disabledCaps,
+		OtherPermHooks:   otherHooks,
+		CircuitBroken:    st.CircuitBroken,
+		AcceptanceOpen:   s.devinApprovalAcceptanceOpen(),
+	})
+	if fr.kind == "file" {
+		cfgHash = sha256HexBytes(fr.config)
+	}
+	return adm.Allowed, fr.devinVersion, cfgHash
 }
 
 // bestEffortUninstallDevinHook removes Corral's Devin hook entry when a host
@@ -557,7 +636,7 @@ func (s *Server) bestEffortUninstallDevinHook(ctx context.Context, ownerID, host
 	if err != nil || fr == nil || fr.kind != "file" {
 		return
 	}
-	nextBytes, changed, err := devinhook.Uninstall(fr.config)
+	nextBytes, changed, err := devinhook.UninstallFile(fr.config, true)
 	if err != nil || !changed {
 		return
 	}

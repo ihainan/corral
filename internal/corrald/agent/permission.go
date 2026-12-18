@@ -73,6 +73,8 @@ var errExternalAlreadyTerminal = errors.New("already answered in the terminal")
 type pendingPermEntry struct {
 	info              proto.PermissionRequestInfo
 	conn              *daemon.Conn
+	scope             string
+	policyGen         uint64
 	expiresAt         time.Time
 	webSubmitDeadline time.Time
 	resCh             chan proto.PermissionRegisterResult
@@ -593,7 +595,15 @@ func (r *PermissionRegistry) List() []proto.PermissionRequestInfo {
 			expired = append(expired, info)
 			continue
 		}
-		out = append(out, e.info)
+		infoCopy := e.info
+		if !e.webSubmitDeadline.IsZero() {
+			rem := e.webSubmitDeadline.Sub(now).Milliseconds()
+			if rem < 0 {
+				rem = 0
+			}
+			infoCopy.RemainingSubmitMs = rem
+		}
+		out = append(out, infoCopy)
 	}
 	r.mu.Unlock()
 	for _, info := range expired {
@@ -820,6 +830,28 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 			}
 			r.mu.Unlock()
 			return nil, rpcErr
+		}
+		// P2-08: Re-check authoritative deadlines AFTER customDecide (which may have
+		// performed /proc verification) and immediately before committing the decision.
+		nowAfter := r.nowFn()
+		if connIsDead(entry.conn) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonClosed,
+			}, proto.PermissionReasonClosed, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, proto.PermissionReasonClosed, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonClosed)
+		}
+		if (!entry.webSubmitDeadline.IsZero() && !nowAfter.Before(entry.webSubmitDeadline)) ||
+			(!entry.expiresAt.IsZero() && !nowAfter.Before(entry.expiresAt)) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTimeout,
+			}, proto.PermissionReasonTimeout, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
 		}
 		behavior := strings.TrimSpace(params.Behavior)
 		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
@@ -1589,13 +1621,18 @@ func (r *PermissionRegistry) readTranscriptTailCached(transcriptPath, sessionID 
 // Claude-specific output formatting.
 type DevinHookRegistration struct {
 	Info              proto.PermissionRequestInfo
+	Scope             string
+	PolicyGen         uint64
 	DedupKey          string
 	WebSubmitDeadline time.Time
 	HoldDeadline      time.Time
 	PollInterval      time.Duration
-	CheckBinding      func() bool
-	CustomDecide      func(params proto.PermissionDecideParams) (out json.RawMessage, marker string, rpcErr *proto.RPCError)
-	OnResolved        func(info proto.PermissionRequestInfo, reason, behavior string)
+	// BeforeInsert runs atomically under r.mu right before inserting into r.pending
+	// (P1-03: eliminates race between policy disable/revoke and pending insertion).
+	BeforeInsert func(reqID string) (bool, string)
+	CheckBinding func() bool
+	CustomDecide func(params proto.PermissionDecideParams) (out json.RawMessage, marker string, rpcErr *proto.RPCError)
+	OnResolved   func(info proto.PermissionRequestInfo, reason, behavior string)
 }
 
 // RegisterDevinHook registers a pending Devin PermissionRequest hook in the
@@ -1619,6 +1656,9 @@ func (r *PermissionRegistry) RegisterDevinHook(ctx context.Context, conn *daemon
 	info.CreatedAtMs = now.UnixMilli()
 	info.WebSubmitDeadlineMs = reg.WebSubmitDeadline.UnixMilli()
 	info.ExpiresAtMs = reg.HoldDeadline.UnixMilli()
+	if rem := reg.WebSubmitDeadline.Sub(now).Milliseconds(); rem > 0 {
+		info.RemainingSubmitMs = rem
+	}
 
 	id := daemon.RandomHex(16)
 	info.ID = id
@@ -1626,6 +1666,8 @@ func (r *PermissionRegistry) RegisterDevinHook(ctx context.Context, conn *daemon
 	entry := &pendingPermEntry{
 		info:              info,
 		conn:              conn,
+		scope:             reg.Scope,
+		policyGen:         reg.PolicyGen,
 		expiresAt:         reg.HoldDeadline,
 		webSubmitDeadline: reg.WebSubmitDeadline,
 		resCh:             make(chan proto.PermissionRegisterResult, 1),
@@ -1653,6 +1695,15 @@ func (r *PermissionRegistry) RegisterDevinHook(ctx context.Context, conn *daemon
 			r.log.Warn("devin permission request rejected: pending cap reached", "tool", info.ToolName, "cap", r.maxPending)
 		}
 		return "", proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.ErrCapacityFull}
+	}
+	if reg.BeforeInsert != nil {
+		if ok, reason := reg.BeforeInsert(id); !ok {
+			r.mu.Unlock()
+			if reason == "" {
+				reason = proto.PermissionReasonClosed
+			}
+			return "", proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: reason}
+		}
 	}
 	r.pending[id] = entry
 	r.byExternalKey[reg.DedupKey] = id
@@ -1735,6 +1786,35 @@ func (r *PermissionRegistry) RevokeByAgentKind(agentKind, reason string) int {
 	var infos []proto.PermissionRequestInfo
 	for id, e := range r.pending {
 		if proto.NormalizePermissionAgentKind(e.info.AgentKind) != norm {
+			continue
+		}
+		info := r.finishLocked(id, e, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: reason,
+		}, reason, "")
+		infos = append(infos, info)
+	}
+	r.mu.Unlock()
+	for _, info := range infos {
+		r.logAndEmitResolved(info, reason, "")
+	}
+	return len(infos)
+}
+
+// RevokeByScope releases all currently pending requests matching agentKind and
+// scope with the given reason and emits permission.resolved events (P1-07).
+func (r *PermissionRegistry) RevokeByScope(agentKind, scope, reason string) int {
+	if r == nil || agentKind == "" {
+		return 0
+	}
+	norm := proto.NormalizePermissionAgentKind(agentKind)
+	r.mu.Lock()
+	var infos []proto.PermissionRequestInfo
+	for id, e := range r.pending {
+		if proto.NormalizePermissionAgentKind(e.info.AgentKind) != norm {
+			continue
+		}
+		if scope != "" && e.scope != scope {
 			continue
 		}
 		info := r.finishLocked(id, e, proto.PermissionRegisterResult{

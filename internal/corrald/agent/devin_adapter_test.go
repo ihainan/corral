@@ -78,7 +78,7 @@ func newDevinTestHarness(t *testing.T, optsOverride func(*DevinAdapterOptions)) 
 		optsOverride(&opts)
 	}
 	h.adapter = NewDevinAdapter(opts)
-	_, _ = h.adapter.HandlePolicy(proto.DevinPolicyParams{
+	_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
 		Enabled:         true,
 		WebOnline:       true,
 		DevinVersion:    devinhook.BaselineWhitelistedVersion,
@@ -442,7 +442,7 @@ func TestDevinAdapter_OnlinePresenceDisconnectAndCircuitBreakerOnInputMismatch(t
 	h.bindLaunch(tok, "pane-4")
 
 	// 1) No online web client -> Phase 1 rejects immediately.
-	_, _ = h.adapter.HandlePolicy(proto.DevinPolicyParams{
+	_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
 		Enabled: true, WebOnline: false, DevinVersion: devinhook.BaselineWhitelistedVersion, VersionAdmitted: true, AllowPermitted: true,
 	})
 	preOffline, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
@@ -454,7 +454,7 @@ func TestDevinAdapter_OnlinePresenceDisconnectAndCircuitBreakerOnInputMismatch(t
 	}
 
 	// 2) Online -> pending card -> web disconnects mid-wait -> revokes pending card immediately.
-	_, _ = h.adapter.HandlePolicy(proto.DevinPolicyParams{
+	_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
 		Enabled: true, WebOnline: true, DevinVersion: devinhook.BaselineWhitelistedVersion, VersionAdmitted: true, AllowPermitted: true,
 	})
 	preMid, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
@@ -471,7 +471,7 @@ func TestDevinAdapter_OnlinePresenceDisconnectAndCircuitBreakerOnInputMismatch(t
 	for i := 0; i < 100 && len(h.perms.List()) == 0; i++ {
 		time.Sleep(5 * time.Millisecond)
 	}
-	_, _ = h.adapter.HandlePolicy(proto.DevinPolicyParams{
+	_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
 		Enabled: true, WebOnline: false, DevinVersion: devinhook.BaselineWhitelistedVersion, VersionAdmitted: true, AllowPermitted: true,
 	})
 	midRes := <-midCh
@@ -480,7 +480,7 @@ func TestDevinAdapter_OnlinePresenceDisconnectAndCircuitBreakerOnInputMismatch(t
 	}
 
 	// 3) PostToolUse tool_input mismatch -> trips circuit breaker, revokes another pending card, blocks future prechecks!
-	_, _ = h.adapter.HandlePolicy(proto.DevinPolicyParams{
+	_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
 		Enabled: true, WebOnline: true, DevinVersion: devinhook.BaselineWhitelistedVersion, VersionAdmitted: true, AllowPermitted: true,
 	})
 	preOk, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
@@ -554,12 +554,17 @@ func TestDevinAdapter_ProcTreeACPVerificationAndBindingLossRevocation(t *testing
 	root := t.TempDir()
 	procRoot := filepath.Join(root, "proc")
 	home := filepath.Join(root, "home", "dev")
-	sessDir := filepath.Join(home, ".local", "share", "devin", "cli", "sessions")
-	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+	sessDir := filepath.Join(home, ".local", "share", "devin", "cli")
+	lockDir := filepath.Join(sessDir, "session_locks")
+	if err := os.MkdirAll(lockDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sessDB := filepath.Join(sessDir, "sessions.db")
 	if err := os.WriteFile(sessDB, []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sessLock := filepath.Join(lockDir, "dv-resumed-1.lock")
+	if err := os.WriteFile(sessLock, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -603,7 +608,7 @@ func TestDevinAdapter_ProcTreeACPVerificationAndBindingLossRevocation(t *testing
 	paneEnv := fmt.Sprintf("HERDR_PANE_ID=pane-acp\x00HERDR_SOCKET_PATH=%s\x00", herdrSock)
 	writeFakeProc(100, 1, 100, 200, "sh", "/bin/sh\x00", paneEnv, "1000", nil)
 	writeFakeProc(200, 100, 200, 200, "devin", "devin\x00-r\x00dv-resumed-1\x00", paneEnv, "2000", nil)
-	writeFakeProc(201, 200, 200, 200, "devin", "devin\x00acp\x00", paneEnv, "2005", map[string]string{"4": sessDB})
+	writeFakeProc(201, 200, 200, 200, "devin", "devin\x00acp\x00", paneEnv, "2005", map[string]string{"4": sessDB, "5": sessLock})
 	writeFakeProc(202, 201, 200, 200, "corrald", "/home/dev/.local/lib/corral/corrald\x00devin-permission-request\x00", paneEnv, "2010", nil)
 
 	loc, err := NewLocator(LocatorOptions{Home: home, ProcRoot: procRoot})
@@ -666,5 +671,350 @@ func TestDevinAdapter_ProcTreeACPVerificationAndBindingLossRevocation(t *testing
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatalf("pending request was not revoked after binding loss")
+	}
+}
+
+// Group 1 & 2 Round-2 regression tests (review1-report.md §5):
+//   - P1-03 deterministic concurrency race between HandleRegister and HandlePolicy disable/revoke
+//   - P1-01 PostToolUse Phase 1 admission gating (unmanaged/offline/disabled never enter Phase 2)
+//   - P1-06 gateway disconnect revocation
+//   - P1-07 multi-scope policy isolation
+//   - P1-15 degraded execution_result capability protection
+//   - P2-05 HandleDelivered peer/metadata binding
+func TestDevinAdapter_Round2_ConcurrencyScopeGatingAndDeliveryBinding(t *testing.T) {
+	t.Run("p1_03_concurrent_policy_disable_never_leaks_pending", func(t *testing.T) {
+		h := newDevinTestHarness(t, nil)
+		tok := "70000000000000000000000000000001"
+		_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: tok, Scope: "u1:h1", Mode: "herdr", HerdrSocket: "/home/dev/.local/state/herdr/default.sock", Pane: "pane-race",
+		})
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "u1:h1", Enabled: true, WebOnline: true, DevinVersion: "3000.17.20", VersionAdmitted: true, AllowPermitted: true,
+		})
+		pre, err := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+			SessionID: "dv-race", ToolUseID: "call-race-1", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if err != nil || !pre.TakeOver {
+			t.Fatalf("Precheck failed: %+v err=%v", pre, err)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		h.adapter.beforeRegisterHook = func() {
+			close(entered)
+			<-release
+		}
+
+		resCh := make(chan proto.DevinRegisterResult, 1)
+		go func() {
+			r, _ := h.adapter.HandleRegister(context.Background(), nil, proto.DevinRegisterParams{
+				PrecheckToken: pre.PrecheckToken, ToolInput: json.RawMessage(`{"command":"echo race"}`),
+			})
+			resCh <- r
+		}()
+
+		<-entered
+		// Disable policy while HandleRegister is paused right before insertion.
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "u1:h1", Enabled: false, WebOnline: true, DevinVersion: "3000.17.20", VersionAdmitted: true,
+			RevokeReason: proto.PermissionReasonClosed,
+		})
+		close(release)
+
+		select {
+		case r := <-resCh:
+			if r.Action != "release" || len(r.Output) != 0 {
+				t.Fatalf("expected atomic release after concurrent policy disable, got %+v", r)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("HandleRegister hung after concurrent policy disable")
+		}
+		if got := len(h.perms.List()); got != 0 {
+			t.Fatalf("leaked %d pending request(s) after concurrent policy disable", got)
+		}
+	})
+
+	t.Run("p1_07_multi_scope_policy_isolation_and_p1_01_post_tool_use_gating", func(t *testing.T) {
+		h := newDevinTestHarness(t, nil)
+		tokA := "7000000000000000000000000000000a"
+		tokB := "7000000000000000000000000000000b"
+		_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: tokA, Scope: "u1:h1", Mode: "herdr", HerdrSocket: "/home/dev/.local/state/herdr/default.sock", Pane: "pane-a",
+		})
+		_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: tokB, Scope: "u1:h2", Mode: "herdr", HerdrSocket: "/home/dev/.local/state/herdr/default.sock", Pane: "pane-b",
+		})
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "u1:h1", Enabled: true, WebOnline: true, DevinVersion: "3000.17.20", VersionAdmitted: true, AllowPermitted: true,
+		})
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "u1:h2", Enabled: false, WebOnline: true, DevinVersion: "3000.17.20", VersionAdmitted: true, AllowPermitted: true,
+		})
+
+		// Scope B disabled -> rejected.
+		preB, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPermissionRequest, LaunchToken: tokB,
+			SessionID: "dv-b", ToolUseID: "call-b", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if preB.TakeOver {
+			t.Fatalf("disabled scope B should not take over: %+v", preB)
+		}
+		// Scope A enabled -> accepted.
+		preA, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPermissionRequest, LaunchToken: tokA,
+			SessionID: "dv-a", ToolUseID: "call-a", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if !preA.TakeOver {
+			t.Fatalf("enabled scope A should take over: %+v", preA)
+		}
+
+		// P1-01: Unmanaged PostToolUse (no web-decided approval instance) MUST be rejected in Phase 1.
+		preUnmanaged, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPostToolUse, LaunchToken: tokA,
+			SessionID: "dv-a", ToolUseID: "call-terminal-only", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if preUnmanaged.TakeOver {
+			t.Fatalf("unmanaged PostToolUse must be rejected in Phase 1: %+v", preUnmanaged)
+		}
+	})
+
+	t.Run("p1_15_degraded_execution_result_and_p2_05_delivery_binding", func(t *testing.T) {
+		h := newDevinTestHarness(t, nil)
+		tok := "7000000000000000000000000000000c"
+		_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: tok, Scope: "u1:h1", Mode: "herdr", HerdrSocket: "/home/dev/.local/state/herdr/default.sock", Pane: "pane-c",
+		})
+		degradedCaps := devinhook.CapabilitySet{
+			NativeID: true, StructuredApproval: true, DeliveryAck: true,
+			ExecutionResult: false, RejectionAdoption: true, DecisionAdoption: false,
+		}
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "u1:h1", Enabled: true, WebOnline: true, DevinVersion: "3000.17.20",
+			VersionAdmitted: true, AllowPermitted: true, Capabilities: degradedCaps,
+		})
+
+		pre, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+			SessionID: "dv-c", ToolUseID: "call-c1", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if !pre.TakeOver {
+			t.Fatalf("Precheck failed: %+v", pre)
+		}
+		resCh := make(chan proto.DevinRegisterResult, 1)
+		go func() {
+			r, _ := h.adapter.HandleRegister(context.Background(), nil, proto.DevinRegisterParams{
+				PrecheckToken: pre.PrecheckToken, ToolInput: json.RawMessage(`{"command":"echo ok"}`),
+			})
+			resCh <- r
+		}()
+		for i := 0; i < 100 && len(h.perms.List()) == 0; i++ {
+			time.Sleep(5 * time.Millisecond)
+		}
+		reqID := h.perms.List()[0].ID
+		if _, err := h.perms.Decide(proto.PermissionDecideParams{ID: reqID, Behavior: proto.PermissionBehaviorAllow}); err != nil {
+			t.Fatalf("Decide allow: %v", err)
+		}
+		regRes := <-resCh
+		if regRes.RequestID != reqID {
+			t.Fatalf("regRes = %+v", regRes)
+		}
+
+		// P2-05: Spoofed launchToken or toolUseID in HandleDelivered MUST be rejected.
+		if _, rpcErr := h.adapter.HandleDelivered(nil, proto.DevinDeliveredParams{
+			RequestID: reqID, LaunchToken: "wrong000000000000000000000000000", SessionID: "dv-c", ToolUseID: "call-c1", Delivered: true,
+		}); rpcErr == nil {
+			t.Fatalf("expected HandleDelivered with wrong launchToken to fail")
+		}
+		if _, rpcErr := h.adapter.HandleDelivered(nil, proto.DevinDeliveredParams{
+			RequestID: reqID, LaunchToken: tok, SessionID: "dv-c", ToolUseID: "call-c1", Delivered: true,
+		}); rpcErr != nil {
+			t.Fatalf("legitimate HandleDelivered failed: %v", rpcErr)
+		}
+		// One-shot idempotent consumption: exact matching replay returns OK without emitting a second event.
+		countDelivered := func() int {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			n := 0
+			for _, ev := range h.events {
+				if ev.name == proto.EventPermissionDelivered {
+					n++
+				}
+			}
+			return n
+		}
+		beforeReplay := countDelivered()
+		if res2, rpcErr := h.adapter.HandleDelivered(nil, proto.DevinDeliveredParams{
+			RequestID: reqID, LaunchToken: tok, SessionID: "dv-c", ToolUseID: "call-c1", Delivered: true,
+		}); rpcErr != nil || !res2.OK {
+			t.Fatalf("idempotent HandleDelivered replay failed: res=%+v err=%v", res2, rpcErr)
+		}
+		if afterReplay := countDelivered(); afterReplay != beforeReplay {
+			t.Fatalf("duplicate HandleDelivered must not emit a second event (before=%d after=%d)", beforeReplay, afterReplay)
+		}
+
+		// P1-15: PostToolUse with matching tool_input under ExecutionResult=false must NOT claim "completed".
+		prePost, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPostToolUse, LaunchToken: tok,
+			SessionID: "dv-c", ToolUseID: "call-c1", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if !prePost.TakeOver {
+			t.Fatalf("managed PostToolUse should still pass Phase 1 for tamper check: %+v", prePost)
+		}
+		if _, rpcErr := h.adapter.HandlePostToolUse(nil, proto.DevinPostToolUseParams{
+			PrecheckToken: prePost.PrecheckToken,
+			ToolInput:     json.RawMessage(`{"command":"echo ok"}`),
+			ToolResponse:  json.RawMessage(`{"output":"ok\n\nExit code: 0","success":true}`),
+		}); rpcErr != nil {
+			t.Fatalf("HandlePostToolUse failed: %v", rpcErr)
+		}
+		h.mu.Lock()
+		var lastPost *proto.PermissionPostToolUseEventData
+		for _, ev := range h.events {
+			if ev.name == proto.EventPermissionPostToolUse {
+				if p, ok := ev.data.(proto.PermissionPostToolUseEventData); ok {
+					cp := p
+					lastPost = &cp
+				}
+			}
+		}
+		h.mu.Unlock()
+		if lastPost == nil || lastPost.OutcomeKind != "unknown" || lastPost.InputMismatch {
+			t.Fatalf("degraded execution_result must report unknown outcome without mismatch, got %+v", lastPost)
+		}
+	})
+}
+
+// Group 2 Round-2 regression tests: strict /proc identity verification (P1-04, P1-05):
+// missing devin acp, missing session lock, multiple session locks, and PinNow tombstone
+// preventing a manually restarted devin in the same pane from inheriting the token.
+func TestDevinAdapter_Round2_StrictProcACPAndManualRelaunchIsolation(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home", "dev")
+	procRoot := filepath.Join(t.TempDir(), "proc")
+	sessDir := filepath.Join(home, ".local", "share", "devin", "cli", "sessions")
+	lockDir := filepath.Join(home, ".local", "share", "devin", "cli", "session_locks")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessDB := filepath.Join(sessDir, "sessions.db")
+	lock1 := filepath.Join(lockDir, "dv-strict-1.lock")
+	lock2 := filepath.Join(lockDir, "dv-strict-2.lock")
+	for _, f := range []string{sessDB, lock1, lock2} {
+		if err := os.WriteFile(f, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFakeProc := func(pid, ppid, pgrp, tpgid int, comm, cmdline, env, startTicks string, fdTargets map[string]string) {
+		pdir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+		_ = os.RemoveAll(pdir)
+		if err := os.MkdirAll(filepath.Join(pdir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fields := []string{
+			fmt.Sprintf("%d", pid), "(" + comm + ")", "S",
+			fmt.Sprintf("%d", ppid), fmt.Sprintf("%d", pgrp), fmt.Sprintf("%d", ppid),
+			"34816", fmt.Sprintf("%d", tpgid),
+		}
+		for len(fields) < 21 {
+			fields = append(fields, "0")
+		}
+		fields = append(fields, startTicks)
+		_ = os.WriteFile(filepath.Join(pdir, "stat"), []byte(strings.Join(fields, " ")+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(pdir, "comm"), []byte(comm+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(pdir, "cmdline"), []byte(cmdline), 0o644)
+		_ = os.WriteFile(filepath.Join(pdir, "environ"), []byte(env), 0o644)
+		for fd, target := range fdTargets {
+			_ = os.Symlink(target, filepath.Join(pdir, "fd", fd))
+		}
+	}
+
+	herdrSock := filepath.Join(home, ".local", "state", "herdr", "default.sock")
+	paneEnv := fmt.Sprintf("HERDR_PANE_ID=pane-strict\x00HERDR_SOCKET_PATH=%s\x00", herdrSock)
+	writeFakeProc(100, 1, 100, 200, "sh", "/bin/sh\x00", paneEnv, "1000", nil)
+	writeFakeProc(200, 100, 200, 200, "devin", "devin\x00", paneEnv, "2000", nil)
+	// Case A: devin acp missing -> MUST fail.
+	writeFakeProc(202, 200, 200, 200, "corrald", "/home/dev/.local/lib/corral/corrald\x00", paneEnv, "2010", nil)
+
+	loc, err := NewLocator(LocatorOptions{Home: home, ProcRoot: procRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adapterRef *DevinAdapter
+	var currentPeerPID = 202
+	h := newDevinTestHarness(t, func(o *DevinAdapterOptions) {
+		o.Locator = loc
+		o.ProcVerifier = func(_ int, b *DevinLaunchBinding, sid string) (DevinProcIdentity, bool) {
+			return adapterRef.verifyDevinProcIdentity(currentPeerPID, b, sid)
+		}
+	})
+	adapterRef = h.adapter
+
+	tok := "80000000000000000000000000000001"
+	_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+		LaunchToken: tok, Mode: "herdr", HerdrSocket: herdrSock, Pane: "pane-strict",
+	})
+
+	preNoACP, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+		EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+		SessionID: "dv-strict-1", ToolUseID: "call-no-acp", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+	})
+	if preNoACP.TakeOver {
+		t.Fatalf("must reject when devin acp child is absent: %+v", preNoACP)
+	}
+
+	// Case B: devin acp exists, but NO session lock fd -> MUST fail (P1-04).
+	writeFakeProc(201, 200, 200, 200, "devin", "devin\x00acp\x00", paneEnv, "2005", map[string]string{"4": sessDB})
+	writeFakeProc(202, 201, 200, 200, "corrald", "/home/dev/.local/lib/corral/corrald\x00", paneEnv, "2010", nil)
+	preNoLock, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+		EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+		SessionID: "dv-strict-1", ToolUseID: "call-no-lock", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+	})
+	if preNoLock.TakeOver {
+		t.Fatalf("must reject when session lock fd is absent: %+v", preNoLock)
+	}
+
+	// Case C: devin acp holds TWO distinct session locks -> MUST fail (ambiguous lock, P1-04).
+	writeFakeProc(201, 200, 200, 200, "devin", "devin\x00acp\x00", paneEnv, "2005", map[string]string{"4": sessDB, "5": lock1, "6": lock2})
+	preMultiLock, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+		EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+		SessionID: "dv-strict-1", ToolUseID: "call-multi-lock", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+	})
+	if preMultiLock.TakeOver {
+		t.Fatalf("must reject when multiple distinct session locks are held: %+v", preMultiLock)
+	}
+
+	// Case D: Valid devin + devin acp + unique lock -> PinNow locks (200, 201).
+	writeFakeProc(201, 200, 200, 200, "devin", "devin\x00acp\x00", paneEnv, "2005", map[string]string{"4": sessDB, "5": lock1})
+	_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+		LaunchToken: tok, Mode: "herdr", HerdrSocket: herdrSock, Pane: "pane-strict", PinNow: true,
+	})
+	preOK, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+		EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+		SessionID: "dv-strict-1", ToolUseID: "call-ok", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+	})
+	if !preOK.TakeOver {
+		t.Fatalf("valid devin + devin acp + unique lock should succeed: %+v", preOK)
+	}
+
+	// Case E (P1-05): Original devin (200/201) exits, user manually runs a NEW devin (300/301)
+	// in the same pane inheriting CORRAL_DEVIN_LAUNCH -> MUST be rejected!
+	_ = os.RemoveAll(filepath.Join(procRoot, "200"))
+	_ = os.RemoveAll(filepath.Join(procRoot, "201"))
+	_ = os.RemoveAll(filepath.Join(procRoot, "202"))
+	writeFakeProc(300, 100, 300, 300, "devin", "devin\x00", paneEnv, "3000", nil)
+	writeFakeProc(301, 300, 300, 300, "devin", "devin\x00acp\x00", paneEnv, "3005", map[string]string{"4": sessDB, "5": lock1})
+	writeFakeProc(302, 301, 300, 300, "corrald", "/home/dev/.local/lib/corral/corrald\x00", paneEnv, "3010", nil)
+	currentPeerPID = 302
+
+	preRelaunch, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+		EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+		SessionID: "dv-strict-1", ToolUseID: "call-relaunch", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+	})
+	if preRelaunch.TakeOver {
+		t.Fatalf("manually restarted devin PID must NOT inherit pinned launch token: %+v", preRelaunch)
 	}
 }

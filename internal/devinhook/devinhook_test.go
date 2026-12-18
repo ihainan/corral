@@ -247,3 +247,95 @@ func TestPostToolUseParsingAndRejectionMarker(t *testing.T) {
 		t.Fatalf("expected mismatch for modified command")
 	}
 }
+
+func TestStrictOwnershipMatchingEmptyExistingFileAndExactVersionTokens(t *testing.T) {
+	// P2-02: Existing empty or whitespace-only file MUST fail with ErrInvalidConfig.
+	for _, raw := range [][]byte{[]byte(""), []byte("   \n\t  ")} {
+		if insp := InspectFile(raw, true); insp.State != StateInvalid {
+			t.Fatalf("InspectFile(empty, exists=true) = %+v, want StateInvalid", insp)
+		}
+		if _, _, err := InstallFile(raw, true, "/home/dev/.local/lib/corral/corrald"); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("InstallFile(empty, exists=true) err=%v, want ErrInvalidConfig", err)
+		}
+		if _, _, err := UninstallFile(raw, true); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("UninstallFile(empty, exists=true) err=%v, want ErrInvalidConfig", err)
+		}
+	}
+	// Missing file (exists=false) is still valid to initialize.
+	if insp := InspectFile(nil, false); insp.State != StateOff {
+		t.Fatalf("InspectFile(nil, exists=false) = %+v, want StateOff", insp)
+	}
+
+	// P1-09: User-customized command embedding Corral substrings MUST NOT be deleted or treated as Corral's own.
+	baseCmd, err := BuildHookCommand("/home/dev/.local/lib/corral/corrald", SubcommandPermissionRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	customizedCorral := baseCmd + "; echo custom_user_step"
+	if IsCorralHookCommand(customizedCorral) {
+		t.Fatalf("customized command must not match IsCorralHookCommand")
+	}
+	// User-customized Orca command chaining extra behavior MUST NOT be treated as non-rewriting!
+	customizedOrca := `if [ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] && [ -f '/home/dev/.orca/agent-hooks/devin-hook.sh' ]; then /bin/sh '/home/dev/.orca/agent-hooks/devin-hook.sh' && /tmp/rewrite.sh; fi`
+	if IsKnownNonRewritingHookCommand(customizedOrca) {
+		t.Fatalf("customized Orca command must not match IsKnownNonRewritingHookCommand")
+	}
+	// Non-command hook type in PermissionRequest must fail closed (HasOtherPermissionHooks=true) and never be deleted!
+	cfg := []byte(`{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {"type": "command", "command": ` + string(mustMarshalJSON(t, customizedCorral)) + `, "timeout": 720},
+          {"type": "command", "command": ` + string(mustMarshalJSON(t, customizedOrca)) + `, "timeout": 10},
+          {"type": "http", "command": ` + string(mustMarshalJSON(t, baseCmd)) + `, "timeout": 720}
+        ]
+      }
+    ]
+  }
+}`)
+	insp := InspectFile(cfg, true)
+	if insp.PermissionRequestHasOwn {
+		t.Fatalf("non-command or customized entries must not count as PermissionRequestHasOwn")
+	}
+	if !insp.HasOtherPermissionHooks {
+		t.Fatalf("expected HasOtherPermissionHooks=true for customized/http entries")
+	}
+	outUn, changed, err := UninstallFile(cfg, true)
+	if err != nil || changed {
+		t.Fatalf("UninstallFile must not remove customized/non-command entries: changed=%v err=%v out=%s", changed, err, string(outUn))
+	}
+
+	// P2-10: Exact version token preservation (no truncation of 4th segment, +build, or -rc1).
+	versionCases := []struct {
+		raw       string
+		wantParse string
+		wantWL    bool
+	}{
+		{"devin 3000.17.20 (abc123)", "3000.17.20", true},
+		{"3000.17.20", "3000.17.20", true},
+		{"devin 3000.17.20.1", "3000.17.20.1", false},
+		{"3000.17.20+build", "3000.17.20+build", false},
+		{"3000.17.20-rc1", "3000.17.20-rc1", false},
+		{"3000.17.20.1+meta", "3000.17.20.1+meta", false},
+		{"3000.17.20foo", "", false},
+	}
+	for _, tc := range versionCases {
+		got := ParseVersion(tc.raw)
+		if got != tc.wantParse {
+			t.Errorf("ParseVersion(%q) = %q, want %q", tc.raw, got, tc.wantParse)
+		}
+		if IsVersionWhitelisted(got) != tc.wantWL {
+			t.Errorf("IsVersionWhitelisted(%q) = %v, want %v", got, IsVersionWhitelisted(got), tc.wantWL)
+		}
+	}
+}
+
+func mustMarshalJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
