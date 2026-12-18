@@ -523,16 +523,20 @@ func TestBrowserTakeoverBeforeRestorePreservesSessionIDAndReceipts(t *testing.T)
 
 	// Record an approval receipt tied to origID before restart.
 	if _, _, err := h.store.CreateApprovalReceipt(context.Background(), store.ApprovalReceipt{
-		SessionID:   origID,
-		OwnerID:     ownerID,
-		HostID:      int64(id),
-		Pane:        "%0",
-		InstanceID:  "inst-p23",
-		ToolName:    "Bash",
-		ChoiceKey:   "1",
-		ChoiceLabel: "Allow",
-		UserID:      ownerID,
-		Username:    "admin",
+		SessionID:      origID,
+		OwnerID:        ownerID,
+		HostID:         int64(id),
+		Pane:           "%0",
+		AgentSession:   "agent-sid-p23",
+		InstanceID:     "inst-p23",
+		ToolName:       "Bash",
+		ChoiceKey:      "1",
+		ChoiceLabel:    "Allowed",
+		UserID:         ownerID,
+		Username:       "admin",
+		EvidenceSource: store.ReceiptEvidenceLogResult,
+		Verdict:        store.ReceiptVerdictAllowed,
+		ActorSource:    store.ReceiptActorWebKey,
 	}); err != nil {
 		t.Fatalf("CreateApprovalReceipt: %v", err)
 	}
@@ -555,7 +559,7 @@ func TestBrowserTakeoverBeforeRestorePreservesSessionIDAndReceipts(t *testing.T)
 	h.restoreNow(kept)
 
 	// Approval receipts queried against the session must still be present.
-	rc := admin.do("GET", "/api/sessions/"+gotID+"/approval-receipts?pane=%250", nil)
+	rc := admin.do("GET", "/api/sessions/"+gotID+"/approval-receipts?pane=%250&agent_session=agent-sid-p23", nil)
 	mustStatus(t, rc, 200, "list approval receipts")
 	rawList, _ := rc.json()["receipts"].([]any)
 	if len(rawList) != 1 {

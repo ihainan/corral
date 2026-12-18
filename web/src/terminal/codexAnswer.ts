@@ -37,7 +37,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
   const q0 = qOf(from.text)
   if (!q0) throw new NotAsShown()
   const sameQ = (text: string) => qOf(text) === q0 || codexSameQuestion(from.text, text)
-  const inst0 = from.instance_id?.trim() || ''
+  const inst0 = from.instance_id ?? ''
   let s = from
   let pressed = false
   // (One key at a time, each read back before the next: a key never goes to
@@ -71,7 +71,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
       } catch {
         continue
       }
-      if ((x.instance_id?.trim() || '') !== inst0) {
+      if ((x.instance_id ?? '') !== inst0) {
         throw new NotAsShown()
       }
       if (sameQ(x.text) && codexCursor(x.text) === want) {
@@ -82,7 +82,7 @@ export async function codexAnswerWith(target: ReplyTarget, from: Screen, n: numb
     if (!got) throw new Unsure()
     s = got
   }
-  if ((s.instance_id?.trim() || '') !== inst0) throw new NotAsShown()
+  if ((s.instance_id ?? '') !== inst0) throw new NotAsShown()
   if (codexCursor(s.text) !== n || !sameQ(s.text)) throw pressed ? new Unsure() : new NotAsShown()
   if (!alive()) throw pressed ? new Unsure() : new NotAsShown()
   try {

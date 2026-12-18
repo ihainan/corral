@@ -148,22 +148,26 @@ func TestCodexTwoTabDedupUnit(t *testing.T) {
 
 	// Tab A submits pre-resize digA, accepted on live digB for call_1.
 	pr := &paneReply{}
-	pr.record(digA, digB, "call_1", state, time.Now())
+	pr.record(digA, digB, "sid-1", "call_1", state, time.Now())
 
 	// Tab B submits digB (same call_1, or even without call_1) -> must repeat.
-	if !pr.repeats(digB, "call_1", state) {
+	if !pr.repeats(digB, "sid-1", "call_1", state) {
 		t.Fatal("Tab B with live digest digB and call_1 must be flagged as repeat")
 	}
-	if !pr.repeats(digB, "", state) {
+	if !pr.repeats(digB, "sid-1", "", state) {
 		t.Fatal("Tab B with live digest digB (no call_id) must be flagged as repeat")
 	}
 	// Tab C submits a third resized digest digC for same call_1 -> must repeat via (call_1, state).
-	if !pr.repeats("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "call_1", state) {
+	if !pr.repeats("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "sid-1", "call_1", state) {
 		t.Fatal("Tab C with third digest for same call_1 must be flagged as repeat")
 	}
 	// A brand new call_2 with the same screen text is NOT a repeat.
-	if pr.repeats(digB, "call_2", state) {
+	if pr.repeats(digB, "sid-1", "call_2", state) {
 		t.Fatal("new call_2 must not be blocked by call_1 dedup")
+	}
+	// A different agent_session on the same pane is NOT a repeat even with same digest/call_1/state.
+	if pr.repeats(digB, "sid-2", "call_1", state) {
+		t.Fatal("distinct agent_session sid-2 must not be blocked by sid-1 dedup")
 	}
 
 	// Multi-step Codex request_user_input: arrow nav -> text submit -> question 2/2.
@@ -173,15 +177,15 @@ func TestCodexTwoTabDedupUnit(t *testing.T) {
 	sub1State := codexDedupStateHash(q1, nil, "my note")
 	sub2State := codexDedupStateHash(q2, nil, "other note")
 	prQ := &paneReply{}
-	prQ.record("d-nav", "d-nav", "call_q", navState, time.Now())
-	if prQ.repeats("d-after-down", "call_q", sub1State) {
+	prQ.record("d-nav", "d-nav", "sid-q", "call_q", navState, time.Now())
+	if prQ.repeats("d-after-down", "sid-q", "call_q", sub1State) {
 		t.Fatal("text submit after arrow nav on Questions 1/2 must not be blocked")
 	}
-	prQ.record("d-after-down", "d-after-down", "call_q", sub1State, time.Now())
-	if !prQ.repeats("d-other-tab", "call_q", sub1State) {
+	prQ.record("d-after-down", "d-after-down", "sid-q", "call_q", sub1State, time.Now())
+	if !prQ.repeats("d-other-tab", "sid-q", "call_q", sub1State) {
 		t.Fatal("second tab submitting Questions 1/2 for same call_q must be blocked")
 	}
-	if prQ.repeats("d-q2", "call_q", sub2State) {
+	if prQ.repeats("d-q2", "sid-q", "call_q", sub2State) {
 		t.Fatal("advancing to Questions 2/2 for same call_q must not be blocked")
 	}
 }

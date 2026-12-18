@@ -611,12 +611,15 @@ func (a *waitAlerts) takeSentDoneForInstance(tag, agentInstanceID string, isExit
 }
 
 // endIfMatch ends and returns the active sent waitAlert on tag ONLY when it
-// belongs to sessionID and BOTH sides carry a matching non-empty instanceID.
-// Missing instanceID on either side is always treated as a non-match so a
-// retraction can never dismiss a different prompt.
-func (a *waitAlerts) endIfMatch(tag, sessionID, instanceID string) *waitAlert {
-	instanceID = strings.TrimSpace(instanceID)
+// belongs to sessionID, BOTH sides carry a matching non-empty agentSession,
+// and BOTH sides carry a matching non-empty verbatim instanceID. Missing
+// agentSession or instanceID on either side is NEVER a wildcard.
+func (a *waitAlerts) endIfMatch(tag, sessionID, agentSession, instanceID string) *waitAlert {
 	if instanceID == "" {
+		return nil
+	}
+	agentSession = strings.TrimSpace(agentSession)
+	if agentSession == "" {
 		return nil
 	}
 	a.mu.Lock()
@@ -626,6 +629,10 @@ func (a *waitAlerts) endIfMatch(tag, sessionID, instanceID string) *waitAlert {
 		return nil
 	}
 	if sessionID != "" && al.session != "" && al.session != sessionID {
+		a.mu.Unlock()
+		return nil
+	}
+	if al.agentSession == "" || al.agentSession != agentSession {
 		a.mu.Unlock()
 		return nil
 	}
@@ -676,6 +683,7 @@ type waitAlert struct {
 	parentZh           string
 	subagent           bool
 	instanceID         string // resolved Claude pending tool_use / released subagent instance ID
+	agentSession       string // agent session ID at alert issuance (when available)
 	agentInstanceID    string // exited-agent process instance ID (inst_*) when available
 	promptKind         string
 	promptTool         string
@@ -3087,6 +3095,7 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 
 	who := s.alertWhoDetail(sess, h, tr, parentPane)
 	termID, stateSeq := tr.Pane.TerminalID, tr.Pane.StateSeq
+	alAgentSession := strings.TrimSpace(agentSession(tr.Pane))
 	if hp, ok := s.herdrSocks.paneOf(sess.ID, tr.Pane.ID); ok {
 		if hp.TerminalID != "" {
 			termID = hp.TerminalID
@@ -3094,36 +3103,40 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 		if hp.StateSeq > 0 {
 			stateSeq = hp.StateSeq
 		}
+		if alAgentSession == "" {
+			alAgentSession = strings.TrimSpace(agentSession(hp))
+		}
 	}
 	muxKind, muxName := sess.MuxSnapshot()
 	tmuxSock, tmuxPID, tmuxSID := tmuxAlertIdentity(sess)
 	al := &waitAlert{
-		tag:        tag,
-		wait:       wait,
-		user:       sess.OwnerID,
-		session:    sess.ID,
-		pane:       tr.Pane.ID,
-		hostID:     sess.HostID,
-		mux:        muxKind,
-		muxSession: muxName,
-		tmuxSock:   tmuxSock,
-		tmuxPID:    tmuxPID,
-		tmuxSID:    tmuxSID,
-		agent:      tr.Pane.Agent,
-		taskEn:     who.taskEn,
-		taskZh:     who.taskZh,
-		ctxEn:      who.ctxEn,
-		ctxZh:      who.ctxZh,
-		host:       who.host,
-		agentEn:    who.agentEn,
-		agentZh:    who.agentZh,
-		parentEn:   who.parentEn,
-		parentZh:   who.parentZh,
-		subagent:   isSub,
-		terminalID: termID,
-		stateSeq:   stateSeq,
-		round:      s.paneRound(sess.ID, tr.Pane.ID),
-		waitRound:  s.paneWaitRound(sess.ID, tr.Pane.ID),
+		tag:          tag,
+		wait:         wait,
+		user:         sess.OwnerID,
+		session:      sess.ID,
+		pane:         tr.Pane.ID,
+		agentSession: alAgentSession,
+		hostID:       sess.HostID,
+		mux:          muxKind,
+		muxSession:   muxName,
+		tmuxSock:     tmuxSock,
+		tmuxPID:      tmuxPID,
+		tmuxSID:      tmuxSID,
+		agent:        tr.Pane.Agent,
+		taskEn:       who.taskEn,
+		taskZh:       who.taskZh,
+		ctxEn:        who.ctxEn,
+		ctxZh:        who.ctxZh,
+		host:         who.host,
+		agentEn:      who.agentEn,
+		agentZh:      who.agentZh,
+		parentEn:     who.parentEn,
+		parentZh:     who.parentZh,
+		subagent:     isSub,
+		terminalID:   termID,
+		stateSeq:     stateSeq,
+		round:        s.paneRound(sess.ID, tr.Pane.ID),
+		waitRound:    s.paneWaitRound(sess.ID, tr.Pane.ID),
 	}
 	// Resolve Claude log instance up front so the notification title can use
 	// the authoritative command from the session log ONLY after confirming it
@@ -3147,6 +3160,23 @@ func (s *Server) alertWaiting(sess *term.Session, h *store.Host, tr herdr.Transi
 				al.promptTool = sem.ToolName
 				al.logPath = logPath
 				al.releasedSubagentID = relID
+				// Item 15: agentSession MUST come from the exact same authoritative
+				// source as instanceID. When resolved from a Claude session log,
+				// bind al.agentSession to that log's UUID (overriding stale herdr
+				// cache); if consistency cannot be proven, clear al.agentSession so
+				// receipt auto-retraction is disabled (fail closed).
+				if relID != "" {
+					al.agentSession = ""
+				} else if logPath != "" {
+					base := logPath[strings.LastIndexByte(logPath, '/')+1:]
+					if sid := strings.TrimSuffix(base, ".jsonl"); convoUUID.MatchString(sid) {
+						al.agentSession = sid
+					} else {
+						al.agentSession = ""
+					}
+				} else {
+					al.agentSession = ""
+				}
 			}
 		}
 	}
@@ -3297,7 +3327,7 @@ func (s *Server) resolveHerdrAlertInstance(ctx context.Context, sess *term.Sessi
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, "", "", sem
 	}
 	if raw, ok := s.readClaudeLogTailForAlert(ctx, sess, logPath); ok {
-		return convo.FindPendingClaudeToolUse(raw, sem.Kind, sem.ToolName), logPath, "", sem
+		return s.findPendingClaudeToolUseRaw(raw, sem.Kind, sem.ToolName), logPath, "", sem
 	}
 	return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, logPath, "", sem
 }

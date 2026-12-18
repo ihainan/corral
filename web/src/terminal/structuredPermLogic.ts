@@ -1035,3 +1035,246 @@ export function isFallbackOutcome(outcome: ConvoPermissionOutcome | undefined | 
   const kind = classifyPermissionOutcome(outcome)
   return kind === 'moved_to_terminal' || kind === 'fallback_timeout' || kind === 'fallback_released' || kind === 'fallback_disconnected'
 }
+
+export const PERM_OUTCOME_TTL_MS = 25_000
+
+export interface StructuredCardCtx {
+  sessionId: string
+  pane?: string
+  agentSession?: string
+  requestId: string
+}
+
+export function sameStructuredSessionCtx(
+  a: { sessionId: string; pane?: string; agentSession?: string },
+  b: { sessionId: string; pane?: string; agentSession?: string },
+): boolean {
+  return (
+    a.sessionId === b.sessionId &&
+    (a.pane ?? '') === (b.pane ?? '') &&
+    (a.agentSession ?? '') === (b.agentSession ?? '')
+  )
+}
+
+export function sameStructuredCardCtx(a: StructuredCardCtx, b: StructuredCardCtx): boolean {
+  return sameStructuredSessionCtx(a, b) && a.requestId === b.requestId
+}
+
+export function latestConvoEntryMs(entries: readonly { ts?: string; gone?: boolean }[] | undefined): number {
+  if (!entries || entries.length === 0) return 0
+  let maxMs = 0
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (!e || e.gone || !e.ts) continue
+    const ms = Date.parse(e.ts)
+    if (Number.isFinite(ms) && ms > maxMs) {
+      maxMs = ms
+    }
+  }
+  return maxMs
+}
+
+export interface OutcomeFreshnessOpts {
+  nowMs: number
+  latestEntryMs?: number
+  agentRunning?: boolean
+  ttlMs?: number
+}
+
+export function isPermissionOutcomeActive(
+  outcome: ConvoPermissionOutcome | undefined | null,
+  opts: OutcomeFreshnessOpts,
+): boolean {
+  if (!outcome || !outcome.reason) return false
+  const ttl = opts.ttlMs ?? PERM_OUTCOME_TTL_MS
+  if (outcome.at_ms > 0) {
+    if (opts.nowMs - outcome.at_ms >= ttl) return false
+    if ((opts.latestEntryMs ?? 0) > outcome.at_ms) return false
+  }
+  if (opts.agentRunning) return false
+  return true
+}
+
+const MAX_DISMISSED_OUTCOME_SCOPES = 256
+const MAX_DISMISSED_OUTCOMES_PER_SCOPE = 64
+const MAX_SETTLED_PERM_DEADLINES = 256
+const dismissedOutcomesByScope = new Map<string, Set<string>>()
+const activePermSubmitCounts = new Map<string, number>()
+const activePermSubmitListeners = new Map<string, Set<() => void>>()
+const settledPermDeadlines = new Set<string>()
+
+export function structuredPermSubmitKey(sessionId: string, requestId: string): string {
+  if (!requestId) return ''
+  return `${sessionId || ''}\0${requestId}`
+}
+
+function notifyPermSubmitKey(key: string): void {
+  const listeners = activePermSubmitListeners.get(key)
+  if (!listeners || listeners.size === 0) return
+  for (const fn of [...listeners]) {
+    try {
+      fn()
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+export function isStructuredPermSubmitting(key: string): boolean {
+  if (!key) return false
+  return (activePermSubmitCounts.get(key) ?? 0) > 0
+}
+
+export function beginStructuredPermSubmit(key: string): () => void {
+  if (!key) return () => {}
+  let released = false
+  const prev = activePermSubmitCounts.get(key) ?? 0
+  activePermSubmitCounts.set(key, prev + 1)
+  if (prev === 0) notifyPermSubmitKey(key)
+  return () => {
+    if (released) return
+    released = true
+    const cur = activePermSubmitCounts.get(key) ?? 0
+    if (cur <= 1) {
+      activePermSubmitCounts.delete(key)
+      if (cur > 0) notifyPermSubmitKey(key)
+    } else {
+      activePermSubmitCounts.set(key, cur - 1)
+    }
+  }
+}
+
+export function subscribeStructuredPermSubmitting(key: string, listener: () => void): () => void {
+  if (!key) return () => {}
+  let set = activePermSubmitListeners.get(key)
+  if (!set) {
+    set = new Set()
+    activePermSubmitListeners.set(key, set)
+  }
+  set.add(listener)
+  return () => {
+    const cur = activePermSubmitListeners.get(key)
+    if (!cur) return
+    cur.delete(listener)
+    if (cur.size === 0) activePermSubmitListeners.delete(key)
+  }
+}
+
+export function clearStructuredPermSubmitting(): void {
+  settledPermDeadlines.clear()
+  if (activePermSubmitCounts.size === 0) return
+  const keys = [...activePermSubmitCounts.keys()]
+  activePermSubmitCounts.clear()
+  for (const key of keys) notifyPermSubmitKey(key)
+}
+
+function deadlineSettleKey(submitKey: string, deadlineMs: number): string {
+  if (!submitKey || deadlineMs <= 0) return ''
+  return `${submitKey}\0${deadlineMs}`
+}
+
+export function settleStructuredPermDeadline(submitKey: string, deadlineMs: number): void {
+  const dk = deadlineSettleKey(submitKey, deadlineMs)
+  if (!dk) return
+  settledPermDeadlines.add(dk)
+  if (settledPermDeadlines.size > MAX_SETTLED_PERM_DEADLINES) {
+    const oldest = settledPermDeadlines.values().next().value
+    if (oldest !== undefined) settledPermDeadlines.delete(oldest)
+  }
+}
+
+export function claimStructuredPermTimeout(submitKey: string, deadlineMs: number): boolean {
+  const dk = deadlineSettleKey(submitKey, deadlineMs)
+  if (!dk) return true
+  if (settledPermDeadlines.has(dk)) return false
+  settleStructuredPermDeadline(submitKey, deadlineMs)
+  return true
+}
+
+function scopeDismissedSet(scopeKey: string): Set<string> {
+  const existing = dismissedOutcomesByScope.get(scopeKey)
+  if (existing) {
+    // Refresh insertion order for bounded LRU eviction.
+    dismissedOutcomesByScope.delete(scopeKey)
+    dismissedOutcomesByScope.set(scopeKey, existing)
+    return existing
+  }
+  const created = new Set<string>()
+  dismissedOutcomesByScope.set(scopeKey, created)
+  if (dismissedOutcomesByScope.size > MAX_DISMISSED_OUTCOME_SCOPES) {
+    const oldestScope = dismissedOutcomesByScope.keys().next().value
+    if (oldestScope !== undefined) dismissedOutcomesByScope.delete(oldestScope)
+  }
+  return created
+}
+
+export function clearDismissedPermissionOutcomes(): void {
+  dismissedOutcomesByScope.clear()
+  clearStructuredPermSubmitting()
+}
+
+export function carryDismissedPermissionOutcomes(fromScope: string, toScope: string): void {
+  if (!fromScope || !toScope || fromScope === toScope) return
+  const src = dismissedOutcomesByScope.get(fromScope)
+  if (!src || src.size === 0) return
+  const dst = scopeDismissedSet(toScope)
+  if (dst.size >= MAX_DISMISSED_OUTCOMES_PER_SCOPE) return
+  const existing = [...dst]
+  const missingFromSrc: string[] = []
+  for (const key of src) {
+    if (!dst.has(key)) missingFromSrc.push(key)
+  }
+  if (missingFromSrc.length === 0) return
+  const keepFromSrc = Math.max(0, MAX_DISMISSED_OUTCOMES_PER_SCOPE - existing.length)
+  const carried = keepFromSrc > 0 ? missingFromSrc.slice(-keepFromSrc) : []
+  dst.clear()
+  for (const key of carried) dst.add(key)
+  for (const key of existing) dst.add(key)
+}
+
+export function permissionOutcomeKey(
+  outcome: Pick<ConvoPermissionOutcome, 'id' | 'at_ms'> | undefined | null,
+): string {
+  if (!outcome || !outcome.id) return ''
+  return `${outcome.id}:${outcome.at_ms || 0}`
+}
+
+export function resolveActivePermissionOutcome(
+  prev: ConvoPermissionOutcome | undefined,
+  incoming: ConvoPermissionOutcome | undefined,
+  opts: OutcomeFreshnessOpts,
+  dismissedOrScope?: Set<string> | string,
+): ConvoPermissionOutcome | undefined {
+  if (!incoming) return undefined
+  const dismissed =
+    typeof dismissedOrScope === 'string'
+      ? dismissedOrScope
+        ? scopeDismissedSet(dismissedOrScope)
+        : undefined
+      : dismissedOrScope
+  const key = permissionOutcomeKey(incoming)
+  if (key && dismissed?.has(key)) return undefined
+  if (!isPermissionOutcomeActive(incoming, opts)) {
+    if (key && dismissed) {
+      dismissed.add(key)
+      if (dismissed.size > MAX_DISMISSED_OUTCOMES_PER_SCOPE) {
+        const oldest = dismissed.values().next().value
+        if (oldest !== undefined) dismissed.delete(oldest)
+      }
+    }
+    return undefined
+  }
+  if (prev && prev.id === incoming.id && prev.reason === incoming.reason && prev.at_ms === incoming.at_ms) {
+    return prev
+  }
+  return incoming
+}
+
+export function isLocalResolvedStatusActive(resolvedAtMs: number, opts: OutcomeFreshnessOpts): boolean {
+  if (resolvedAtMs <= 0) return false
+  const ttl = opts.ttlMs ?? PERM_OUTCOME_TTL_MS
+  if (opts.nowMs - resolvedAtMs >= ttl) return false
+  if ((opts.latestEntryMs ?? 0) > resolvedAtMs) return false
+  if (opts.agentRunning) return false
+  return true
+}
