@@ -227,6 +227,7 @@ func isCodexCanceledResult(text string) bool {
 //     via active wait chain) return Aborted=true, Resolved=false.
 //   - `item_completed` and `request_user_input_async` acknowledgements NEVER
 //     confirm a receipt.
+//
 // FindActiveCodexCellID scans a pre-submit Codex rollout tail and returns the
 // latest still-active code-mode cell ID and tool name bound verbatim to
 // wantCallID, so post-submit receipt confirmation never loses the call->cell

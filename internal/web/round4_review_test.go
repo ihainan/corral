@@ -481,6 +481,7 @@ func TestRound4Item1_CursorFailureTerminatesPollingPermanently(t *testing.T) {
 //     changes from true to false -> MUST abort receipt write.
 //   - N7: after terminal log read returns, PID=501 and fg=true unchanged, only
 //     start changes from 7001 to 7002 (PID reuse) -> MUST abort receipt write.
+//
 // Both subtests assert that both the terminal log read AND post-read live proc
 // re-check actually executed.
 func TestRound4Item10_NonForegroundProcAndPIDReuseAbortReceiptWrite(t *testing.T) {

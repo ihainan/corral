@@ -989,7 +989,7 @@ func TestAlma1StructuredQuestionDoesNotLeakFreeText(t *testing.T) {
 			sid:   agentSID,
 			req: proto.PermissionRequestInfo{
 				ID: "req_cx_q_1", LaunchToken: launchTok, SessionID: agentSID,
-				AgentKind:   proto.PermissionAgentCodex, ToolName: proto.CodexToolQuestion,
+				AgentKind: proto.PermissionAgentCodex, ToolName: proto.CodexToolQuestion,
 				ToolInput:   json.RawMessage(`{"questions":[{"id":"q1","question":"Pick color?","is_other":true,"options":[{"label":"Red"}]}]}`),
 				CreatedAtMs: time.Now().UnixMilli(),
 			},
@@ -1004,7 +1004,7 @@ func TestAlma1StructuredQuestionDoesNotLeakFreeText(t *testing.T) {
 			sid:   agentSID,
 			req: proto.PermissionRequestInfo{
 				ID: "req_cx_el_1", LaunchToken: launchTok, SessionID: agentSID,
-				AgentKind:   proto.PermissionAgentCodex, ToolName: proto.CodexToolElicitation,
+				AgentKind: proto.PermissionAgentCodex, ToolName: proto.CodexToolElicitation,
 				ToolInput:   json.RawMessage(`{"simple":true,"fields":[{"name":"token","type":"string","required":true}]}`),
 				CreatedAtMs: time.Now().UnixMilli(),
 			},
@@ -1020,7 +1020,7 @@ func TestAlma1StructuredQuestionDoesNotLeakFreeText(t *testing.T) {
 			ocService: true,
 			req: proto.PermissionRequestInfo{
 				ID: "req_oc_form_1", LaunchToken: launchTok, SessionID: ocSID,
-				AgentKind:   proto.PermissionAgentOpenCode, Kind: proto.PermissionKindForm,
+				AgentKind: proto.PermissionAgentOpenCode, Kind: proto.PermissionKindForm,
 				ToolName:    "question",
 				ToolInput:   json.RawMessage(`{"fields":[{"key":"note","type":"string","required":true}]}`),
 				CreatedAtMs: time.Now().UnixMilli(),
