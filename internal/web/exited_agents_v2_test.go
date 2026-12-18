@@ -82,7 +82,7 @@ func TestV2_01_R3_2_LaunchInterruptedDoesNotLeaveDeadPane(t *testing.T) {
 		buildRound3FakeAgent(t, filepath.Join(fakeBin, "codex"))
 		startRound3IsolatedTmuxServer(t, sockPath, env)
 
-		cmdStr := agentTmuxCmdWithSocket("sess-r32b", subDir, "codex", "", agentStart{}, sockPath)
+		cmdStr := agentTmuxCmdWithSocket("sess-r32b", subDir, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 		launch := exec.Command("/bin/sh", "-c", cmdStr)
 		launch.Env = env
 		launch.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -195,10 +195,10 @@ func TestV2_07_N2_StartupExitPreservesUserRemainOnExit(t *testing.T) {
 			}
 
 			sessName := "sess-n2"
-			how := agentStart{}
+			how := agentStart{exitTok: newExitToken()}
 			if tc.mode == "new_window" {
 				sessName = "anchor"
-				how = agentStart{inSession: true, targetTmuxSession: "anchor"}
+				how = agentStart{inSession: true, targetTmuxSession: "anchor", exitTok: newExitToken()}
 			}
 			cmdStr := agentTmuxCmdWithSocket(sessName, subDir, "codex", "", how, sockPath)
 			run := exec.Command("/bin/sh", "-c", cmdStr)
@@ -275,7 +275,7 @@ func TestV2_08_N5_RespawnPaneKDoesNotReuseOldToken(t *testing.T) {
 	buildRound3FakeAgent(t, filepath.Join(fakeBin, "codex"))
 	startRound3IsolatedTmuxServer(t, sockPath, env)
 
-	cmdStr := agentTmuxCmdWithSocket("sess-n5", subDir, "codex", "", agentStart{}, sockPath)
+	cmdStr := agentTmuxCmdWithSocket("sess-n5", subDir, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 	run := exec.Command("/bin/sh", "-c", cmdStr)
 	run.Env = env
 	out, err := run.CombinedOutput()

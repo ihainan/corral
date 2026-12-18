@@ -664,10 +664,10 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				s.permHooks.removeLaunch(how.permHookLaunch)
 				lf := proto.LaunchFail
 				// Strict token + shell identity verification for launchfail (P1-2, P1-3).
-				lfValid := lf != nil && lf.Token == how.exitTok &&
-					(created == nil || lf.ShellPID == created.PanePID) &&
-					(created == nil || created.ShellStart <= 0 || lf.ShellStart == created.ShellStart) &&
-					(created == nil || created.BootID == "" || lf.BootID == created.BootID)
+				lfValid := lf != nil && created != nil && created.Token == how.exitTok && lf.Token == how.exitTok &&
+					lf.ShellPID == created.PanePID &&
+					(created.ShellStart <= 0 || lf.ShellStart == created.ShellStart) &&
+					created.BootID != "" && lf.BootID == created.BootID
 				if !lfValid {
 					// Forged or mismatched launchfail -> do NOT treat as explicit launch failure.
 					writeError(w, http.StatusUnprocessableEntity, "start_failed", "launch status unconfirmed")
@@ -721,6 +721,15 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					if s.events != nil {
 						s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 					}
+				} else if boundOK {
+					s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
+						ownerID: sess.OwnerID, hostID: sess.HostID, serverKey: srvKey,
+						muxSession: sessionName, sessionID: tmuxSID, paneID: paneID,
+						panePID: panePID, paneStart: shellStart, shellPID: panePID,
+						shellStart: shellStart, bootID: bootID, cacheDir: cacheDir,
+						state: store.PendingStateBound, agent: kind, title: label, cwd: dir,
+						exitTok: how.exitTok, instanceID: instID, launchedAt: nowMs,
+					})
 				}
 				s.newAgents.markDefiniteFail(run)
 				writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(detail), 600), map[string]any{"closed": true, "launch_failed": true})
@@ -772,7 +781,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					if s.events != nil {
 						s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 					}
-				} else if created != nil && boundOK {
+				} else if boundOK {
 					// Keep bound row so watcher retries persistence on next scan.
 					s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
 						ownerID: sess.OwnerID, hostID: sess.HostID, serverKey: srvKey,
@@ -1510,15 +1519,12 @@ echo started`
 	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
 
 	exitTok := ""
-	if !how.noExitRecord {
+	if !how.noExitRecord && how.exitTok != "" && exitedTokenRE.MatchString(how.exitTok) {
 		exitTok = how.exitTok
-		if !exitedTokenRE.MatchString(exitTok) {
-			exitTok = newExitToken()
-		}
 	}
 
-	// When CORRAL_EXITED_AGENTS is off (noExitRecord=true), emit the exact
-	// baseline launch script (byte-for-byte identical to origin/main).
+	// When CORRAL_EXITED_AGENTS is off (noExitRecord=true or no exitTok requested),
+	// emit the exact baseline launch script (byte-for-byte identical to origin/main).
 	if exitTok == "" {
 		createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sid=${made%% *}

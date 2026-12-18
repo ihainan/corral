@@ -99,8 +99,10 @@ echo started`
 			sock string
 		}{
 			{"new_session", agentStart{noExitRecord: true}, ""},
+			{"new_session_zero_default", agentStart{}, ""},
 			{"new_session_custom_sock", agentStart{noExitRecord: true}, "/tmp/tmux-1000/alt"},
 			{"new_window", agentStart{noExitRecord: true, inSession: true, targetTmuxSession: "$0"}, ""},
+			{"new_window_zero_default", agentStart{inSession: true, targetTmuxSession: "$0"}, ""},
 		}
 		for _, tc := range cases {
 			got := agentTmuxCmdWithSocket("dev", "/work/dir 'a'", "codex", "/home/u/.codex", tc.how, tc.sock)
@@ -361,7 +363,7 @@ func TestRound5_F2_FlagOnShStartupDelayedExitAndSigtermReportFailure(t *testing.
 			}
 			startRound3IsolatedTmuxServer(t, sockPath, env)
 
-			cmdStr := agentTmuxCmdWithSocket("f2sess", subDir, "codex", "", agentStart{}, sockPath)
+			cmdStr := agentTmuxCmdWithSocket("f2sess", subDir, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 			run := exec.Command("/bin/sh", "-c", cmdStr)
 			run.Env = env
 			out, err := run.CombinedOutput()

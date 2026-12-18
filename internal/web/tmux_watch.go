@@ -1296,6 +1296,21 @@ func (tr *tmuxSessionTracker) applyScanFull(
 	tr.boundWrapperAlive = nil
 	boundChildAlive := tr.boundChildAlive
 	tr.boundChildAlive = nil
+	matchBoundMap := func(m map[string]bool, srvPID, srvStart, paneID string) bool {
+		if len(m) == 0 {
+			return false
+		}
+		if srvStart != "" {
+			if m[tmuxPaneMatchKey(tmuxServerIdentityKey(srvPID, srvStart), paneID)] {
+				return true
+			}
+			// Never match another server lifecycle that collided on bare srvPID when
+			// both sides carry server_start; fall back to bare srvPID only for legacy
+			// records without server_start.
+			return m[tmuxPaneMatchKey(srvPID, paneID)]
+		}
+		return m[tmuxPaneMatchKey(srvPID, paneID)]
+	}
 
 	wantServerPID := boundServerPID
 	if wantServerPID == "" && !tr.serverLost {
@@ -1576,7 +1591,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 				if prev := tr.panes[pane.PaneID]; prev != nil && prev.agent != "" {
 					// P1-7: If the bound agent child process is still alive after the
 					// wrapper shell exited early, do NOT emit a premature exit record.
-					if boundChildAlive != nil && boundChildAlive[tmuxPaneMatchKey(pane.ServerPID, pane.PaneID)] {
+					if matchBoundMap(boundChildAlive, pane.ServerPID, pane.ServerStart, pane.PaneID) {
 						presentAgents[pane.PaneID] = true
 						continue
 					}
@@ -1681,7 +1696,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 				// a spurious exit_unknown record for a still-running agent.
 				if prev := tr.panes[pane.PaneID]; prev != nil && prev.agent != "" && prev.panePID > 0 && pane.PanePID == prev.panePID {
 					sameRootAgent := prev.pid > 0 && prev.pid == prev.panePID
-					wrapperAlive := boundWrapperAlive != nil && boundWrapperAlive[tmuxPaneMatchKey(pane.ServerPID, pane.PaneID)]
+					wrapperAlive := matchBoundMap(boundWrapperAlive, pane.ServerPID, pane.ServerStart, pane.PaneID)
 					if scanProcIncomplete || wrapperAlive || sameRootAgent || (!isPlainShellCmd(pane.CurrentCmd) && prev.missingProcScans < 2) {
 						if !scanProcIncomplete && !wrapperAlive {
 							prev.missingProcScans++
@@ -2103,7 +2118,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 		prev := tr.panes[paneID]
 		// P1-7: If the wrapper shell exited early while the bound agent child is
 		// still alive, keep the tracked pane and do NOT emit a premature exit.
-		if tr.exitedAgentsEnabled && boundChildAlive != nil && boundChildAlive[tmuxPaneMatchKey(prev.serverPID, paneID)] {
+		if tr.exitedAgentsEnabled && matchBoundMap(boundChildAlive, prev.serverPID, prev.serverStart, paneID) {
 			continue
 		}
 		delete(tr.panes, paneID)
@@ -5802,7 +5817,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				}
 				srvKey := tmuxServerIdentityKey(p.ServerPID, p.ServerStart)
 				if tmuxServerIdentitiesMatch(pl.serverKey, srvKey) && p.PanePID == pl.shellPID {
-					return p.ServerPID, true
+					return srvKey, true
 				}
 			}
 			return "", false
@@ -5836,13 +5851,13 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 					dirty = true
 				}
 				if pl.state == store.PendingStateBound {
-					srvPID, _, _ := strings.Cut(pl.serverKey, ":")
-					matchedSrvPID, wrapAlive := isWrapperPaneAlive(pl)
+					boundSrvKey := pl.serverKey
+					matchedSrvKey, wrapAlive := isWrapperPaneAlive(pl)
 					if wrapAlive {
-						if matchedSrvPID != "" {
-							srvPID = matchedSrvPID
+						if matchedSrvKey != "" {
+							boundSrvKey = matchedSrvKey
 						}
-						boundWrapperAliveByKey[tmuxPaneMatchKey(srvPID, pl.paneID)] = true
+						boundWrapperAliveByKey[tmuxPaneMatchKey(boundSrvKey, pl.paneID)] = true
 					}
 					if !pl.invalidated && wb != nil && wb.ChildMeta != nil && wb.ChildPID > 0 && wb.ChildProbe != nil {
 						cp := wb.ChildProbe
@@ -5869,7 +5884,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 					}
 					childAlive := isWrapperChildAliveInScan(pl, wb, located.procs)
 					if childAlive {
-						boundChildAliveByKey[tmuxPaneMatchKey(srvPID, pl.paneID)] = true
+						boundChildAliveByKey[tmuxPaneMatchKey(boundSrvKey, pl.paneID)] = true
 						// If wrapper died before first Path-R scan but .cpid + live probe proved
 						// child is alive, record childPID/childStart so subsequent scans keep tracking it.
 						if pl.childPID == 0 && wb != nil && wb.ChildPID > 0 && wb.ChildProbe != nil && wb.ChildProbe.ChildPID == wb.ChildPID {
@@ -6572,7 +6587,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			}
 			srv := pl.serverKey
 			srvPID, _, _ := strings.Cut(srv, ":")
-			if boundWrapperAliveByKey[tmuxPaneMatchKey(srvPID, pl.paneID)] || isWrapperChildAliveInScan(pl, wb, located.procs) {
+			if boundWrapperAliveByKey[tmuxPaneMatchKey(srv, pl.paneID)] || isWrapperChildAliveInScan(pl, wb, located.procs) {
 				continue
 			}
 			dec := evaluateWrapperExit(pl.shellPID, pl.shellStart, pl.bootID, pl.childPID, pl.childStart, wrapperBodyClass(pl.verifiedKind), pl.invalidated, wb.LaunchFail, wb.Exit)

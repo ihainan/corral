@@ -36,7 +36,7 @@ func TestR2_09_CleanupAtomicNeverKillsRespawnedLivePane(t *testing.T) {
 	startRound3IsolatedTmuxServer(t, sockPath, env)
 
 	// Verify generated launch & scan commands contain ZERO remain-on-exit, pane-died, @corral_*, or kill-pane!
-	launchCmd := agentTmuxCmdWithSocket("r2-09-sess", baseDir, "codex", "", agentStart{}, sockPath)
+	launchCmd := agentTmuxCmdWithSocket("r2-09-sess", baseDir, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 	scanCmd := convoLocateTmuxAllWithSocketAndExitsTokens(sockPath, true, []string{"c9000111122223333"}, nil)
 	for _, forbidden := range []string{"remain-on-exit", "pane-died", "@corral_exit_tok", "@corral_orig_pid", "@corral_starting", "@corral_start_until", "kill-pane", "kill-session", "kill-window", "run-shell ':'"} {
 		if strings.Contains(launchCmd, forbidden) {
@@ -1120,7 +1120,7 @@ exec %q "$@"
 		t.Fatal(err)
 	}
 
-	cmdStr := agentTmuxCmdWithSocket("r2-15-sess", base, "codex", "", agentStart{}, sockPath)
+	cmdStr := agentTmuxCmdWithSocket("r2-15-sess", base, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 	run := exec.Command("/bin/sh", "-c", cmdStr)
 	run.Env = env
 	out, rerr := run.CombinedOutput()

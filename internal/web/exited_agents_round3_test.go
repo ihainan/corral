@@ -838,10 +838,10 @@ func TestRound3_Tmux35aRealMatrix(t *testing.T) {
 					}
 
 					targetSess := "sess1"
-					how := agentStart{}
+					how := agentStart{exitTok: newExitToken()}
 					if mode == "new_window" {
 						targetSess = "anchor"
-						how = agentStart{inSession: true, targetTmuxSession: "anchor"}
+						how = agentStart{inSession: true, targetTmuxSession: "anchor", exitTok: newExitToken()}
 					}
 					cmdStr := agentTmuxCmdWithSocket(targetSess, subDir, "codex", "", how, sockPath)
 					run := exec.Command("/bin/sh", "-c", cmdStr)
@@ -1014,7 +1014,7 @@ func TestRound3_Tmux35aEdgeCases(t *testing.T) {
 					t.Fatalf("set-environment PATH=/bin failed: %v %s", err, out)
 				}
 
-				cmdStr := agentTmuxCmdWithSocket("edge1", base, "codex", "", agentStart{}, sockPath)
+				cmdStr := agentTmuxCmdWithSocket("edge1", base, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 				run := exec.Command("/bin/sh", "-c", cmdStr)
 				run.Env = env
 				out, err := run.CombinedOutput()
@@ -1068,7 +1068,7 @@ func TestRound3_Tmux35aEdgeCases(t *testing.T) {
 		sockPath := filepath.Join(sockDir, "respawn.sock")
 		startRound3IsolatedTmuxServer(t, sockPath, env)
 
-		cmdStr := agentTmuxCmdWithSocket("resp1", base, "codex", "", agentStart{}, sockPath)
+		cmdStr := agentTmuxCmdWithSocket("resp1", base, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 		run := exec.Command("/bin/sh", "-c", cmdStr)
 		run.Env = env
 		out, err := run.CombinedOutput()
@@ -1148,7 +1148,7 @@ func TestRound3_Tmux35aEdgeCases(t *testing.T) {
 		sockPath := filepath.Join(sockDir, "old.sock")
 		startRound3IsolatedTmuxServer(t, sockPath, env)
 
-		cmdStr := agentTmuxCmdWithSocket("old31", base, "codex", "", agentStart{}, sockPath)
+		cmdStr := agentTmuxCmdWithSocket("old31", base, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 		run := exec.Command("/bin/sh", "-c", cmdStr)
 		run.Env = env
 		out, err := run.CombinedOutput()

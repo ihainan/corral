@@ -187,7 +187,7 @@ func main() {
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			launchStart := time.Now()
-			launchCmd := agentTmuxCmdWithSocket(tc.sessName, tmp, tc.kind, "", agentStart{}, sockPath)
+			launchCmd := agentTmuxCmdWithSocket(tc.sessName, tmp, tc.kind, "", agentStart{exitTok: newExitToken()}, sockPath)
 			cmd := exec.Command("/bin/sh", "-c", launchCmd)
 			cmd.Env = env
 			out, err := cmd.CombinedOutput()

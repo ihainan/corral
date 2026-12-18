@@ -98,7 +98,11 @@ func (f *fakeHerdr) serve(c net.Conn) {
 				c.Write(append(b, '\n'))
 				return
 			}
-			result = map[string]any{"snapshot": map[string]any{"version": "0.9.5", "focused_workspace_id": "w1", "workspaces": []any{}, "panes": f.panes, "agents": f.agents, "tabs": f.tabs}}
+			panes := f.panes
+			if panes == nil {
+				panes = []any{}
+			}
+			result = map[string]any{"snapshot": map[string]any{"version": "0.9.5", "focused_workspace_id": "w1", "workspaces": []any{}, "panes": panes, "agents": f.agents, "tabs": f.tabs}}
 		case "pane.read":
 			src, _ := req.Params["source"].(string)
 			text := f.screen

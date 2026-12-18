@@ -346,7 +346,7 @@ func TestWrapperV9_WatcherEndToEndLifecycle(t *testing.T) {
 		wrap1 := strings.Join([]string{
 			fmt.Sprintf("v9\tcreated\t%s\t%%1\t5100\t20000\t%s\t910\t1700000000\t19990\t%d\t/home/dev/.cache/corral/exits", tok, bootID, now.Unix()),
 			fmt.Sprintf("v9\tclaimed\t%s\t5100\t20000", tok),
-			fmt.Sprintf("v9\tchild\t%s\t5100\t20000\t%s\tcodex\t/home/dev/.local/bin/codex\t/home/dev/.local/bin/codex\t7f454c46\t-\t20005\t0.118.0", tok, bootID),
+			fmt.Sprintf("v9\tchild\t%s\t5100\t20000\t%s\tcodex\t/home/dev/.local/bin/codex\t/home/dev/.local/bin/codex\t7f454c46\t-\t%d\t20005\t0.118.0", tok, bootID, now.Unix()),
 			fmt.Sprintf("v9\tcpid\t%s\t5101", tok),
 			fmt.Sprintf("v9\tcprobe\t%s\t5101\t5100\t20010\t/home/dev/.local/bin/codex\tcodex\t20000\t%s\t0.118.0", tok, bootID),
 		}, "\n") + "\n"

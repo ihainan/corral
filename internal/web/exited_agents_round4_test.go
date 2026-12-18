@@ -108,7 +108,7 @@ func TestRound4_R3_1_RespawnDuringSlowHookSurvivesOnRealTmux35a(t *testing.T) {
 		t.Fatalf("set remain-on-exit on: %v %s", err, out)
 	}
 
-	cmdStr := agentTmuxCmdWithSocket("r31sess", subDir, "codex", "", agentStart{}, sockPath)
+	cmdStr := agentTmuxCmdWithSocket("r31sess", subDir, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 	run := exec.Command("/bin/sh", "-c", cmdStr)
 	run.Env = env
 	out, err := run.CombinedOutput()

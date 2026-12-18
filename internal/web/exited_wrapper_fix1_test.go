@@ -72,7 +72,7 @@ func TestFix1_P0_1_EmptyCmdlineNoPanicAndWatcherLockSafety(t *testing.T) {
 	us := "\x1f"
 	paneLine := strings.Join([]string{sock, "910", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "5100", "/dev/pts/1", "node", "/home/dev/sample-project", "1", "0", "0", "devbox", "1700000000", "p01-claude"}, us)
 	wrapRaw := strings.Join([]string{
-		fmt.Sprintf("v9\tchild\t%s\t5100\t20000\t%s\tclaude\t/usr/bin/claude\t/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js\t23212f75\t#!/usr/bin/env node\t20005\t2.1.76", tok, bootID),
+		fmt.Sprintf("v9\tchild\t%s\t5100\t20000\t%s\tclaude\t/usr/bin/claude\t/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js\t23212f75\t#!/usr/bin/env node\t%d\t20005\t2.1.76", tok, bootID, now.Unix()),
 		fmt.Sprintf("v9\tcpid\t%s\t5101", tok),
 		// Empty cmdline encoded as "-" (exact race when process exits between reading exe and cmdline).
 		fmt.Sprintf("v9\tcprobe\t%s\t5101\t5100\t20010\t/usr/bin/node\t-\t20000\t%s\t2.1.76", tok, bootID),
@@ -322,7 +322,7 @@ func TestFix1_P1_3_BindingAndPathRIdentityVerification(t *testing.T) {
 	paneLine := strings.Join([]string{sock, "913", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "5100", "/dev/pts/1", "codex", "/home/dev/sample-project", "1", "0", "0", "devbox", "1700000000", "p13"}, us)
 	// Mismatched boot_id in cprobe -> must NOT verify Path R!
 	wrapBadBoot := strings.Join([]string{
-		fmt.Sprintf("v9\tchild\t%s\t5100\t20000\tboot-1\tcodex\t/home/dev/.local/bin/codex\t/home/dev/.local/bin/codex\t7f454c46\t-\t20005\t0.118.0", tok),
+		fmt.Sprintf("v9\tchild\t%s\t5100\t20000\tboot-1\tcodex\t/home/dev/.local/bin/codex\t/home/dev/.local/bin/codex\t7f454c46\t-\t%d\t20005\t0.118.0", tok, now.Unix()),
 		fmt.Sprintf("v9\tcpid\t%s\t5101", tok),
 		fmt.Sprintf("v9\tcprobe\t%s\t5101\t5100\t20010\t/home/dev/.local/bin/codex\tcodex\t20000\tother-boot\t0.118.0", tok),
 	}, "\n") + "\n"
