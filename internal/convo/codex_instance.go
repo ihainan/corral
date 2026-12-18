@@ -193,14 +193,10 @@ func parseCodexWaitCellID(args string) string {
 	return strings.TrimSpace(a.CellID)
 }
 
-// parseCodexPendingCalls scans Codex rollout JSONL bytes (full file or tail
+// parseCodexPendingCallsMode scans Codex rollout JSONL bytes (full file or tail
 // slice; truncated/malformed lines are safely skipped) and returns all
 // currently pending calls in the active turn along with the set of completed
 // call IDs.
-func parseCodexPendingCalls(jsonlData []byte) (pending []CodexPendingCall, completed map[string]bool) {
-	return parseCodexPendingCallsMode(jsonlData, false)
-}
-
 func parseCodexPendingCallsMode(jsonlData []byte, verbatim bool) (pending []CodexPendingCall, completed map[string]bool) {
 	normID := func(s string) string {
 		if verbatim {
