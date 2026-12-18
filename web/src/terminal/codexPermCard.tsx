@@ -31,19 +31,25 @@ import {
   type CodexDecisionOption,
 } from './codexPermLogic'
 import {
+  beginStructuredPermSubmit,
   buildApprovalField,
   buildQuestionActionView,
+  claimStructuredPermTimeout,
   createQuestionDrafts,
   findInvalidQuestionCustomDraft,
   findNextUnansweredQuestion,
   getQuestionDraft,
   isLocalResolvedStatusActive,
+  isStructuredPermSubmitting,
   MAX_OWN_ANSWER_RUNES,
   MAX_SECRET_ANSWER_RUNES,
   PERM_OUTCOME_TTL_MS,
   questionTabLabel,
   sameStructuredCardCtx,
   setQuestionDraft,
+  settleStructuredPermDeadline,
+  structuredPermSubmitKey,
+  subscribeStructuredPermSubmitting,
   updateQuestionCustomDraft,
   type QuestionAnswerDraft,
 } from './structuredPermLogic'
@@ -102,10 +108,22 @@ export function CodexPermissionCard({
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [receipt, setReceipt] = useState<PushApprovalReceipt | null>(null)
   const mountedRef = useRef(true)
+  const activeSubmitReleasesRef = useRef<Set<() => void>>(new Set())
+  const submitKey = structuredPermSubmitKey(sessionId, request.id)
+  const [sharedSubmitting, setSharedSubmitting] = useState(() => isStructuredPermSubmitting(submitKey))
+  useEffect(() => {
+    setSharedSubmitting(isStructuredPermSubmitting(submitKey))
+    return subscribeStructuredPermSubmitting(submitKey, () => {
+      setSharedSubmitting(isStructuredPermSubmitting(submitKey))
+    })
+  }, [submitKey])
+  const anySubmitting = busy || sharedSubmitting
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      for (const rel of activeSubmitReleasesRef.current) rel()
+      activeSubmitReleasesRef.current.clear()
     }
   }, [])
   const onDoneRef = useRef(onDone)
@@ -140,6 +158,8 @@ export function CodexPermissionCard({
   const activeReceipt = matchingExternal ?? matchingLocal
 
   useEffect(() => {
+    for (const rel of activeSubmitReleasesRef.current) rel()
+    activeSubmitReleasesRef.current.clear()
     const now = Date.now()
     setBusy(false)
     setError('')
@@ -162,28 +182,36 @@ export function CodexPermissionCard({
     setFormValues(ev?.simple ? initialElicitationFormValues(ev.fields) : {})
   }, [sessionId, pane, agentSession, request.id, request.expires_at_ms, request.remaining_ms])
 
-  useEffect(() => {
-    if (deadlineMs <= 0 || expired || resolvedStatus || activeReceipt || busy || doneFiredRef.current) return
-    const now = Date.now()
-    const waitMs = deadlineMs - now
-    const fireTimeout = () => {
-      if (doneFiredRef.current) return
-      const expiredAt = Date.now()
-      doneFiredRef.current = true
-      setExpired(true)
-      setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
-      setResolvedAtMs(expiredAt)
-      setResolvedWarn(true)
-      setNowMs(expiredAt)
+  const fireTimeout = () => {
+    if (doneFiredRef.current || isStructuredPermSubmitting(submitKey)) return
+    const expiredAt = Date.now()
+    doneFiredRef.current = true
+    setExpired(true)
+    setResolvedStatus(t('permHook.alreadyElsewhereOrExpired'))
+    setResolvedAtMs(expiredAt)
+    setResolvedWarn(true)
+    setNowMs(expiredAt)
+    if (claimStructuredPermTimeout(submitKey, deadlineMs)) {
       onDoneRef.current?.('timeout')
     }
+  }
+
+  useEffect(() => {
+    if (deadlineMs <= 0) return
+    if (resolvedStatus || activeReceipt) {
+      settleStructuredPermDeadline(submitKey, deadlineMs)
+      return
+    }
+    if (expired || anySubmitting || doneFiredRef.current) return
+    const now = Date.now()
+    const waitMs = deadlineMs - now
     if (waitMs <= 0) {
       fireTimeout()
       return
     }
     const timer = window.setTimeout(fireTimeout, waitMs)
     return () => window.clearTimeout(timer)
-  }, [deadlineMs, expired, resolvedStatus, activeReceipt, busy])
+  }, [deadlineMs, expired, resolvedStatus, activeReceipt, anySubmitting, submitKey])
 
   useEffect(() => {
     if (!resolvedStatus || resolvedAtMs <= 0) return
@@ -203,13 +231,14 @@ export function CodexPermissionCard({
     })
   }
 
-  const handleActionError = (e: unknown) => {
+  const handleActionError = (e: unknown, reqSubmitKey?: string) => {
     if (e instanceof ApiError) {
       const by = typeof e.extra?.resolved_by === 'string' ? e.extra.resolved_by : ''
       const action = classifyCodexPermSubmitError(e.code, by)
       if (action.collapse && action.statusKey) {
         const at = Date.now()
         dismissedResolvedAtRef.current = 0
+        if (reqSubmitKey) settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
         doneFiredRef.current = true
         setResolvedStatus(t(action.statusKey))
         setResolvedAtMs(at)
@@ -221,6 +250,7 @@ export function CodexPermissionCard({
       if (action.errorKey) {
         setError(t(action.errorKey))
         if (action.doneReason) {
+          if (reqSubmitKey) settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
           doneFiredRef.current = true
           onDoneRef.current?.(action.doneReason)
         }
@@ -236,7 +266,14 @@ export function CodexPermissionCard({
     form_values?: Record<string, unknown>
   }) => {
     if (controlsDisabled) return
+    if (deadlineMs > 0 && Date.now() >= deadlineMs) {
+      fireTimeout()
+      return
+    }
     const reqCtx = { ...liveReceiptCtxRef.current }
+    const reqSubmitKey = structuredPermSubmitKey(reqCtx.sessionId, reqCtx.requestId)
+    const releaseSubmit = beginStructuredPermSubmit(reqSubmitKey)
+    activeSubmitReleasesRef.current.add(releaseSubmit)
     onAct?.()
     setBusy(true)
     setError('')
@@ -247,6 +284,7 @@ export function CodexPermissionCard({
         ...body,
       })
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
+      settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
       if (res.receipt && receiptMatchesStructuredRequest(res.receipt, liveReceiptCtxRef.current)) {
         setReceipt(res.receipt)
         onReceiptConfirmedRef.current?.(res.receipt)
@@ -261,8 +299,10 @@ export function CodexPermissionCard({
       onDoneRef.current?.(res.resolved_by ?? 'corral')
     } catch (e) {
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
-      handleActionError(e)
+      handleActionError(e, reqSubmitKey)
     } finally {
+      activeSubmitReleasesRef.current.delete(releaseSubmit)
+      releaseSubmit()
       if (mountedRef.current && sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) {
         setBusy(false)
       }
@@ -271,7 +311,14 @@ export function CodexPermissionCard({
 
   const releaseToTerminal = async () => {
     if (controlsDisabled) return
+    if (deadlineMs > 0 && Date.now() >= deadlineMs) {
+      fireTimeout()
+      return
+    }
     const reqCtx = { ...liveReceiptCtxRef.current }
+    const reqSubmitKey = structuredPermSubmitKey(reqCtx.sessionId, reqCtx.requestId)
+    const releaseSubmit = beginStructuredPermSubmit(reqSubmitKey)
+    activeSubmitReleasesRef.current.add(releaseSubmit)
     onAct?.()
     setBusy(true)
     setError('')
@@ -281,12 +328,15 @@ export function CodexPermissionCard({
         ...(reqCtx.pane ? { pane: reqCtx.pane } : {}),
       })
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
+      settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
       doneFiredRef.current = true
       onDoneRef.current?.(res.resolved_by ?? 'to_terminal')
     } catch (e) {
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
-      handleActionError(e)
+      handleActionError(e, reqSubmitKey)
     } finally {
+      activeSubmitReleasesRef.current.delete(releaseSubmit)
+      releaseSubmit()
       if (mountedRef.current && sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) {
         setBusy(false)
       }

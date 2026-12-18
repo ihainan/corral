@@ -15,8 +15,10 @@ import { StructuredPlanCard } from './structuredPlanCard'
 import { parseStructuredPlanRequest, type ExitPlanApproveMode } from './structuredPlanLogic'
 import {
   areAllQuestionsAnswered,
+  beginStructuredPermSubmit,
   buildQuestionActionView,
   buildQuestionAnswersPayload,
+  claimStructuredPermTimeout,
   classifyPermissionOutcome,
   createQuestionDrafts,
   findInvalidQuestionCustomDraft,
@@ -27,6 +29,7 @@ import {
   initialSubagentDeadlineMs,
   isLocalResolvedStatusActive,
   isQuestionAnswered,
+  isStructuredPermSubmitting,
   isSubagentPermissionRequest,
   parseStructuredAskQuestions,
   PERM_OUTCOME_TTL_MS,
@@ -35,6 +38,9 @@ import {
   resolveActivePermissionOutcome,
   sameStructuredCardCtx,
   setQuestionDraft,
+  settleStructuredPermDeadline,
+  structuredPermSubmitKey,
+  subscribeStructuredPermSubmitting,
   updateQuestionCustomDraft,
   type QuestionAnswerDraft,
 } from './structuredPermLogic'
@@ -202,10 +208,22 @@ export function StructuredPermissionCard({
   const [nowMs, setNowMs] = useState(() => Date.now())
   const expiredFiredRef = useRef(false)
   const mountedRef = useRef(true)
+  const activeSubmitReleasesRef = useRef<Set<() => void>>(new Set())
+  const submitKey = structuredPermSubmitKey(sessionId, request.id)
+  const [sharedSubmitting, setSharedSubmitting] = useState(() => isStructuredPermSubmitting(submitKey))
+  useEffect(() => {
+    setSharedSubmitting(isStructuredPermSubmitting(submitKey))
+    return subscribeStructuredPermSubmitting(submitKey, () => {
+      setSharedSubmitting(isStructuredPermSubmitting(submitKey))
+    })
+  }, [submitKey])
+  const anySubmitting = busy || sharedSubmitting
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      for (const rel of activeSubmitReleasesRef.current) rel()
+      activeSubmitReleasesRef.current.clear()
     }
   }, [])
   const onDoneRef = useRef(onDone)
@@ -226,6 +244,8 @@ export function StructuredPermissionCard({
 
   // Reset local card state whenever conversation, pane, agent session, or request id changes.
   useEffect(() => {
+    for (const rel of activeSubmitReleasesRef.current) rel()
+    activeSubmitReleasesRef.current.clear()
     const now = Date.now()
     setBusy(false)
     setSendingBehavior(null)
@@ -275,29 +295,76 @@ export function StructuredPermissionCard({
   const activeReceipt = matchingExternalReceipt ?? matchingLocalReceipt
 
   const remainingSec = isSubagent && deadlineMs > 0 ? remainingSubagentSeconds(deadlineMs, nowMs) : 0
+  const subagentExpired = isSubagent && deadlineMs > 0 && !anySubmitting && remainingSec <= 0
+  const controlsDisabled = busy || subagentExpired
+
+  const fireSubagentTimeout = () => {
+    if (expiredFiredRef.current) return
+    expiredFiredRef.current = true
+    if (claimStructuredPermTimeout(submitKey, deadlineMs)) {
+      onDoneRef.current?.('timeout')
+    }
+  }
 
   useEffect(() => {
-    if (!isSubagent || deadlineMs <= 0 || resolvedStatus || activeReceipt || busy || expiredFiredRef.current) return
-    const cur0 = Date.now()
-    if (remainingSubagentSeconds(deadlineMs, cur0) <= 0) {
-      expiredFiredRef.current = true
-      onDoneRef.current?.('timeout')
+    if (!isSubagent || deadlineMs <= 0) return
+    if (resolvedStatus || activeReceipt) {
+      settleStructuredPermDeadline(submitKey, deadlineMs)
       return
+    }
+    if (expiredFiredRef.current) return
+    const cur0 = Date.now()
+    setNowMs(cur0)
+    if (!anySubmitting && !isStructuredPermSubmitting(submitKey) && remainingSubagentSeconds(deadlineMs, cur0) <= 0) {
+      fireSubagentTimeout()
+      return
+    }
+    let exactTimer: number | undefined
+    if (!anySubmitting) {
+      const waitMs = deadlineMs - cur0
+      if (waitMs > 0) {
+        exactTimer = window.setTimeout(() => {
+          const cur = Date.now()
+          setNowMs(cur)
+          if (!isStructuredPermSubmitting(submitKey) && remainingSubagentSeconds(deadlineMs, cur) <= 0) {
+            fireSubagentTimeout()
+          }
+        }, waitMs)
+      }
     }
     const timer = window.setInterval(() => {
       const cur = Date.now()
       setNowMs(cur)
-      if (remainingSubagentSeconds(deadlineMs, cur) <= 0 && !expiredFiredRef.current) {
-        expiredFiredRef.current = true
-        onDoneRef.current?.('timeout')
+      if (!anySubmitting && !isStructuredPermSubmitting(submitKey) && remainingSubagentSeconds(deadlineMs, cur) <= 0 && !expiredFiredRef.current) {
+        fireSubagentTimeout()
       }
     }, 250)
-    return () => window.clearInterval(timer)
-  }, [isSubagent, deadlineMs, resolvedStatus, activeReceipt, busy])
+    return () => {
+      if (exactTimer !== undefined) window.clearTimeout(exactTimer)
+      window.clearInterval(timer)
+    }
+  }, [isSubagent, deadlineMs, resolvedStatus, activeReceipt, anySubmitting, submitKey])
+
+  const checkSubagentExpiredBeforeSubmit = (): boolean => {
+    if (!isSubagent || deadlineMs <= 0) return false
+    const now = Date.now()
+    setNowMs(now)
+    if (remainingSubagentSeconds(deadlineMs, now) <= 0) {
+      if (!isStructuredPermSubmitting(submitKey)) {
+        fireSubagentTimeout()
+      }
+      return true
+    }
+    return false
+  }
 
   const releaseToTerminal = async () => {
     if (busy) return
+    if (checkSubagentExpiredBeforeSubmit()) return
     const reqCtx = { ...liveReceiptCtxRef.current }
+    const reqSubmitKey = structuredPermSubmitKey(reqCtx.sessionId, reqCtx.requestId)
+    const releaseSubmit = beginStructuredPermSubmit(reqSubmitKey)
+    activeSubmitReleasesRef.current.add(releaseSubmit)
     onAct?.()
     setBusy(true)
     setError('')
@@ -307,6 +374,7 @@ export function StructuredPermissionCard({
         ...(reqCtx.pane ? { pane: reqCtx.pane } : {}),
       })
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
+      settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
       expiredFiredRef.current = true
       onDoneRef.current?.(res.resolved_by ?? 'to_terminal')
     } catch (e) {
@@ -324,17 +392,22 @@ export function StructuredPermissionCard({
         } else {
           markResolved(t('permHook.fallbackReleased'), true)
         }
+        settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
         expiredFiredRef.current = true
         onDoneRef.current?.(by || 'to_terminal')
       } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
         setError(t('permHook.unavailable'))
+        settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
         onDoneRef.current?.('disconnected')
       } else {
         setError(errorText(e))
       }
     } finally {
+      activeSubmitReleasesRef.current.delete(releaseSubmit)
+      releaseSubmit()
       if (mountedRef.current && sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) {
         setBusy(false)
+        setNowMs(Date.now())
       }
     }
   }
@@ -347,7 +420,7 @@ export function StructuredPermissionCard({
       <button
         type="button"
         className="btn btn-ghost btn-sm convo-ask-to-term"
-        disabled={busy}
+        disabled={controlsDisabled}
         onClick={() => void releaseToTerminal()}
       >
         {t('permHook.moveToTerminal')}
@@ -362,7 +435,11 @@ export function StructuredPermissionCard({
     mode?: ExitPlanApproveMode
   }) => {
     if (busy) return
+    if (checkSubagentExpiredBeforeSubmit()) return
     const reqCtx = { ...liveReceiptCtxRef.current }
+    const reqSubmitKey = structuredPermSubmitKey(reqCtx.sessionId, reqCtx.requestId)
+    const releaseSubmit = beginStructuredPermSubmit(reqSubmitKey)
+    activeSubmitReleasesRef.current.add(releaseSubmit)
     onAct?.()
     setBusy(true)
     setSendingBehavior(body.behavior)
@@ -374,6 +451,7 @@ export function StructuredPermissionCard({
         ...body,
       })
       if (!mountedRef.current || !sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) return
+      settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
       if (res.receipt && receiptMatchesStructuredRequest(res.receipt, liveReceiptCtxRef.current)) {
         setReceipt(res.receipt)
         onReceiptConfirmedRef.current?.(res.receipt)
@@ -396,18 +474,23 @@ export function StructuredPermissionCard({
         } else {
           markResolved(t('permHook.fallbackReleased'), true)
         }
+        settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
         expiredFiredRef.current = true
         onDoneRef.current?.(by || 'closed')
       } else if (e instanceof ApiError && e.code === 'hook_unavailable') {
         setError(t('permHook.unavailable'))
+        settleStructuredPermDeadline(reqSubmitKey, deadlineMs)
         onDoneRef.current?.('disconnected')
       } else {
         setError(errorText(e))
       }
     } finally {
+      activeSubmitReleasesRef.current.delete(releaseSubmit)
+      releaseSubmit()
       if (mountedRef.current && sameStructuredCardCtx(reqCtx, liveReceiptCtxRef.current)) {
         setBusy(false)
         setSendingBehavior(null)
+        setNowMs(Date.now())
       }
     }
   }
@@ -432,7 +515,7 @@ export function StructuredPermissionCard({
       <StructuredPlanCard
         request={request}
         planReq={planReq}
-        busy={busy}
+        busy={controlsDisabled}
         error={error}
         onAct={onAct}
         onSubmit={submitDecision}
@@ -454,7 +537,7 @@ export function StructuredPermissionCard({
     }
 
     const pickSingle = (label: string) => {
-      if (busy) return
+      if (controlsDisabled) return
       const nextDrafts = setQuestionDraft(drafts, safeIdx, { selected: [label], text: '' })
       setDrafts(nextDrafts)
       if (!multiQuestion) {
@@ -554,7 +637,7 @@ export function StructuredPermissionCard({
                   <button
                     type="button"
                     className={'convo-ask-opt' + (selected ? ' is-ticked' : '')}
-                    disabled={busy}
+                    disabled={controlsDisabled}
                     aria-pressed={curQ.multiSelect || multiQuestion ? selected : undefined}
                     onClick={() => (curQ.multiSelect ? toggleMulti(o.label) : pickSingle(o.label))}
                   >
@@ -581,7 +664,7 @@ export function StructuredPermissionCard({
             defaultValue={curDraft.text}
             label={t('own.answer')}
             goLabel={t('own.useThis')}
-            busy={busy}
+            busy={controlsDisabled}
             onTyped={onAct}
             onChange={
               multiQuestion || curQ.multiSelect
@@ -600,9 +683,9 @@ export function StructuredPermissionCard({
               type="button"
               className="btn btn-primary convo-ask-go"
               title={action.kind === 'next' ? action.label : undefined}
-              disabled={busy || action.disabledWhenIdle}
+              disabled={controlsDisabled || action.disabledWhenIdle}
               onClick={() => {
-                if (busy) return
+                if (controlsDisabled) return
                 if (action.kind === 'next' && action.targetIndex >= 0) {
                   onAct?.()
                   setTab(action.targetIndex)
@@ -631,7 +714,7 @@ export function StructuredPermissionCard({
           <button
             type="button"
             className="btn btn-ghost btn-sm convo-ask-act"
-            disabled={busy}
+            disabled={controlsDisabled}
             onClick={() => void submitDecision({ behavior: 'deny' })}
           >
             {t('permHook.declineAnswer')}
@@ -710,7 +793,7 @@ export function StructuredPermissionCard({
         <button
           type="button"
           className={'convo-ask-opt' + (busy && sendingBehavior === 'allow' ? ' is-sending' : '')}
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => void submitDecision({ behavior: 'allow' })}
         >
           <span className="convo-ask-key is-num" aria-hidden="true">1</span>
@@ -722,7 +805,7 @@ export function StructuredPermissionCard({
         <button
           type="button"
           className={'convo-ask-opt' + (busy && sendingBehavior === 'deny' ? ' is-sending' : '')}
-          disabled={busy}
+          disabled={controlsDisabled}
           onClick={() => void submitDecision({ behavior: 'deny', ...(cleanNote ? { message: cleanNote } : {}) })}
         >
           <span className="convo-ask-key is-num" aria-hidden="true">2</span>
@@ -736,7 +819,7 @@ export function StructuredPermissionCard({
         className="convo-ask-text convo-ask-own convo-ask-amend"
         onSubmit={(e) => {
           e.preventDefault()
-          if (!busy && cleanNote) {
+          if (!controlsDisabled && cleanNote) {
             void submitDecision({ behavior: 'deny', message: cleanNote })
           }
         }}
@@ -745,7 +828,7 @@ export function StructuredPermissionCard({
           className="input"
           value={denyNote}
           maxLength={2000}
-          disabled={busy}
+          disabled={controlsDisabled}
           placeholder={t('permHook.denyNotePlaceholder')}
           aria-label={t('permHook.denyNotePlaceholder')}
           autoCapitalize="none"
@@ -757,7 +840,7 @@ export function StructuredPermissionCard({
           }}
         />
         <div className="convo-ask-amend-acts">
-          <button type="submit" className="btn" disabled={busy || !cleanNote}>
+          <button type="submit" className="btn" disabled={controlsDisabled || !cleanNote}>
             {t('permHook.denyWithNote')}
           </button>
         </div>
