@@ -8,6 +8,7 @@
 //    both versions).
 
 export const AUTO_RELOAD_HIDDEN_MS = 30 * 60 * 1000
+export const AUTO_RELOAD_RETURN_WINDOW_MS = 10 * 1000
 export const AUTO_RELOAD_LOG_KEY = 'corral.updateAutoReload'
 
 export type UpdateReloadBlocker = 'plain-terminal' | 'transfer' | 'dictation'
@@ -42,14 +43,16 @@ export interface AutoReloadRecord {
 export interface UpdateNoticeDeps {
   loaded: string
   autoReloadHiddenMs?: number
+  autoReloadReturnWindowMs?: number
   now?: () => number
   isHidden: () => boolean
   hasDrafts: () => boolean
   hasOpenDialog: () => boolean
   activeBlocker?: () => UpdateReloadBlocker | null
   isReloadConfirmOpen?: () => boolean
-  fetchVersion: () => Promise<string | null | undefined>
+  fetchVersion: (signal?: AbortSignal) => Promise<string | null | undefined>
   showToast: () => void
+  hideToast?: () => void
   reload: () => void
   log?: (entry: UpdateLogEntry) => void
   saveReloadRecord?: (record: AutoReloadRecord) => void
@@ -59,6 +62,7 @@ export interface UpdateNoticeDeps {
 export interface UpdateNoticeController {
   onVersion: (raw: string | null | undefined) => void
   onVisibilityChange: () => void
+  onUserInteraction: () => void
   onToastDismiss: () => void
   onToastsCleared: () => void
   onReloadConfirmCancel: () => void
@@ -116,6 +120,7 @@ export function consumeAutoReloadRecord(): AutoReloadRecord | null {
 export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoticeController {
   const loaded = deps.loaded.trim()
   const threshold = deps.autoReloadHiddenMs ?? AUTO_RELOAD_HIDDEN_MS
+  const returnWindowMs = deps.autoReloadReturnWindowMs ?? AUTO_RELOAD_RETURN_WINDOW_MS
   const now = deps.now ?? (() => Date.now())
   const log = deps.log ?? defaultUpdateLog
 
@@ -134,16 +139,45 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
   let toastVisible = false
   let dismissed = false
   let hiddenSince: number | null = deps.isHidden() ? now() : null
-  let pendingReturnCheck: { token: number; hiddenMs: number } | null = null
+  let pendingReturnCheck: {
+    token: number
+    hiddenMs: number
+    expiresAt: number
+    autoReloadEligible: boolean
+    fallbackVersion: string
+  } | null = null
+  let activeAbort: AbortController | null = null
   let checkSeq = 0
   let reloading = false
   let disposed = false
 
-  const tryHandleUpdate = (mode: 'event' | 'return', hiddenMs: number) => {
+  const abortActiveCheck = () => {
+    if (activeAbort) {
+      activeAbort.abort()
+      activeAbort = null
+    }
+  }
+
+  const clearStaleVersion = () => {
+    const hadUpdate = !!latestVersion || toastVisible || !!deps.isReloadConfirmOpen?.()
+    latestVersion = ''
+    dismissed = false
+    toastVisible = false
+    if (hadUpdate) deps.hideToast?.()
+  }
+
+  const canAutoReloadFor = (
+    pending: { hiddenMs: number; expiresAt: number; autoReloadEligible: boolean } | null,
+  ): boolean => {
+    if (!pending) return false
+    return pending.autoReloadEligible && pending.hiddenMs >= threshold && now() <= pending.expiresAt
+  }
+
+  const tryHandleUpdate = (mode: 'event' | 'return', hiddenMs: number, allowAutoReload: boolean) => {
     if (disposed || reloading || !loaded || !latestVersion || latestVersion === loaded) return
     if (deps.isHidden()) return
 
-    if (mode === 'return' && hiddenMs >= threshold) {
+    if (mode === 'return' && allowAutoReload && hiddenMs >= threshold) {
       const blocker = deps.activeBlocker?.() ?? null
       const draft = deps.hasDrafts()
       const dialog = deps.hasOpenDialog()
@@ -178,56 +212,99 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
     deps.showToast()
   }
 
-  const handleVersion = (raw: string | null | undefined, checkToken?: number) => {
+  const handleCheckResult = (raw: string | null | undefined, checkToken: number) => {
     if (disposed || !loaded) return
+    if (checkToken !== checkSeq) return
+    const pending = pendingReturnCheck && pendingReturnCheck.token === checkToken ? pendingReturnCheck : null
+    pendingReturnCheck = null
+    activeAbort = null
+
     const v = (raw ?? '').trim()
-    if (!v || v === loaded) return
-    latestVersion = v
-    if (pendingReturnCheck && (checkToken === undefined || checkToken === pendingReturnCheck.token)) {
-      const hiddenMs = pendingReturnCheck.hiddenMs
-      pendingReturnCheck = null
-      tryHandleUpdate('return', hiddenMs)
+    if (!v) return
+    if (v === loaded) {
+      clearStaleVersion()
       return
     }
-    tryHandleUpdate('event', 0)
+    latestVersion = v
+    const allowAutoReload = canAutoReloadFor(pending)
+    tryHandleUpdate('return', pending?.hiddenMs ?? 0, allowAutoReload)
+  }
+
+  const handleEventVersion = (raw: string | null | undefined) => {
+    if (disposed || !loaded) return
+    const v = (raw ?? '').trim()
+    if (!v) return
+    if (pendingReturnCheck) {
+      if (now() <= pendingReturnCheck.expiresAt) {
+        // A fresh foreground check is still within its short return window:
+        // never let a passive API version event trigger auto-reload or flash a
+        // toast before the fresh check confirms the live gateway version.
+        if (v !== loaded) pendingReturnCheck.fallbackVersion = v
+        return
+      }
+      // Return check hung past its short validity window: revoke auto-reload
+      // eligibility permanently for this return and fall back to prompt only.
+      pendingReturnCheck.autoReloadEligible = false
+    }
+    if (v === loaded) {
+      clearStaleVersion()
+      return
+    }
+    latestVersion = v
+    tryHandleUpdate('event', 0, false)
   }
 
   const onVisibilityChange = () => {
-    if (disposed) return
+    if (disposed || !loaded) return
     if (deps.isHidden()) {
       if (hiddenSince === null) hiddenSince = now()
+      checkSeq++
+      abortActiveCheck()
       pendingReturnCheck = null
       return
     }
     const hiddenMs = hiddenSince !== null ? Math.max(0, now() - hiddenSince) : 0
     hiddenSince = null
 
-    if (latestVersion && latestVersion !== loaded) {
-      tryHandleUpdate('return', hiddenMs)
-      return
-    }
-
     const token = ++checkSeq
-    pendingReturnCheck = { token, hiddenMs }
-    void deps.fetchVersion().then(
+    abortActiveCheck()
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null
+    activeAbort = ctl
+    pendingReturnCheck = {
+      token,
+      hiddenMs,
+      expiresAt: now() + returnWindowMs,
+      autoReloadEligible: hiddenMs >= threshold,
+      fallbackVersion: '',
+    }
+    void deps.fetchVersion(ctl?.signal).then(
       (v) => {
-        if (disposed) return
-        const next = (v ?? '').trim()
-        if (next && next !== loaded) {
-          handleVersion(next, token)
-        } else if (pendingReturnCheck?.token === token) {
-          pendingReturnCheck = null
-        }
+        handleCheckResult(v, token)
       },
       () => {
-        if (pendingReturnCheck?.token === token) pendingReturnCheck = null
+        if (disposed || token !== checkSeq) return
+        const pending = pendingReturnCheck && pendingReturnCheck.token === token ? pendingReturnCheck : null
+        pendingReturnCheck = null
+        activeAbort = null
+        const known =
+          (pending?.fallbackVersion && pending.fallbackVersion !== loaded ? pending.fallbackVersion : '') ||
+          (latestVersion && latestVersion !== loaded ? latestVersion : '')
+        if (known) {
+          latestVersion = known
+          // Never auto-reload when the fresh version check failed; prompt only.
+          tryHandleUpdate('return', pending?.hiddenMs ?? 0, false)
+        }
       },
     )
   }
 
   return {
-    onVersion: (raw) => handleVersion(raw),
+    onVersion: (raw) => handleEventVersion(raw),
     onVisibilityChange,
+    onUserInteraction: () => {
+      if (disposed || !pendingReturnCheck) return
+      pendingReturnCheck.autoReloadEligible = false
+    },
     onToastDismiss: () => {
       toastVisible = false
       dismissed = true
@@ -236,18 +313,21 @@ export function createUpdateNoticeController(deps: UpdateNoticeDeps): UpdateNoti
       toastVisible = false
     },
     onReloadConfirmCancel: () => {
-      if (disposed || toastVisible || !loaded || !latestVersion || latestVersion === loaded) return
+      if (disposed || reloading || toastVisible || !loaded || !latestVersion || latestVersion === loaded) return
       toastVisible = true
       dismissed = false
       deps.showToast()
     },
     onManualReload: () => {
+      reloading = true
       if (loaded && latestVersion && latestVersion !== loaded) {
         log({ action: 'manual-reload', from: loaded, to: latestVersion })
       }
     },
     dispose: () => {
       disposed = true
+      checkSeq++
+      abortActiveCheck()
       pendingReturnCheck = null
     },
   }

@@ -802,13 +802,22 @@ let activePostFiles = 0
 export function hasActiveUploads(): boolean {
   return activePostFiles > 0
 }
+export function beginActiveUpload(): () => void {
+  activePostFiles++
+  let done = false
+  return () => {
+    if (done) return
+    done = true
+    activePostFiles = Math.max(0, activePostFiles - 1)
+  }
+}
 
 // postFile sends one file as a multipart upload, reporting progress; aborting
 // the signal stops it (and rejects with code 'aborted').
 export async function postFile<T = { path: string }>(url: string, file: Blob, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<T> {
   const sentAt = authGeneration
   if (signal?.aborted) throw new ApiError(0, 'aborted', '')
-  activePostFiles++
+  const endUpload = beginActiveUpload()
   try {
     return await new Promise<T>((resolve, reject) => {
       const xhr = new XMLHttpRequest()
@@ -839,7 +848,7 @@ export async function postFile<T = { path: string }>(url: string, file: Blob, on
       xhr.send(fd)
     })
   } finally {
-    activePostFiles = Math.max(0, activePostFiles - 1)
+    endUpload()
   }
 }
 

@@ -124,7 +124,11 @@ export function LoginPage() {
   }
   // (Off to the provider, by a plain link: it is a page of its own, and back to the callback.)
   const ssoButton = sso && (
-    <a className={'btn btn-block auth-sso' + (localOff ? ' btn-primary' : '')} href={'/api/auth/oidc/start?next=' + encodeURIComponent(nextPath())}>
+    <a
+      className={'btn btn-block auth-sso' + (localOff ? ' btn-primary' : '')}
+      href={'/api/auth/oidc/start?next=' + encodeURIComponent(nextPath())}
+      onClick={() => allowLeave()}
+    >
       <KeyRound size={16} aria-hidden="true" />
       {sso.button || t('sso.button')}
     </a>

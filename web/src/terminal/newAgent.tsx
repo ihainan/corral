@@ -3951,6 +3951,7 @@ export function NewAgentDialog({
       return {
         label: [parts.host, parts.name].filter(Boolean).join(' · '),
         labelClassName: 'mux-name',
+        ariaLabel: parts.fullText,
         title: parts.fullText,
         trail: (
           <span className="term-switcher-trail">

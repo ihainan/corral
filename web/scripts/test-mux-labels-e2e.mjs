@@ -465,6 +465,57 @@ async function run() {
               },
             ],
           },
+          {
+            id: 'ws-doc-2',
+            label: 'docs-lint',
+            number: 2,
+            status: 'idle',
+            focused: false,
+            agents: [
+              {
+                pane_id: 'ws-doc:p2',
+                agent: 'codex',
+                status: 'idle',
+                title: 'Check markdown references',
+                cwd: '/srv/projects/docs-sync',
+                since: nowMs - 55_000,
+              },
+            ],
+          },
+          {
+            id: 'ws-doc-3',
+            label: 'docs-build',
+            number: 3,
+            status: 'idle',
+            focused: false,
+            agents: [
+              {
+                pane_id: 'ws-doc:p3',
+                agent: 'claude',
+                status: 'idle',
+                title: 'Build release archive',
+                cwd: '/srv/projects/docs-sync',
+                since: nowMs - 50_000,
+              },
+            ],
+          },
+          {
+            id: 'ws-doc-4',
+            label: 'docs-check',
+            number: 4,
+            status: 'idle',
+            focused: false,
+            agents: [
+              {
+                pane_id: 'ws-doc:p4',
+                agent: 'codex',
+                status: 'idle',
+                title: 'Validate sitemap index',
+                cwd: '/srv/projects/docs-sync',
+                since: nowMs - 45_000,
+              },
+            ],
+          },
         ],
       },
     },
@@ -472,6 +523,7 @@ async function run() {
 
   let gatewayVersion = '0.3.1'
   let bootstrapCount = 0
+  let docLoadCount = 0
   let prefs = {
     lang: 'en',
     onboardingDismissed: true,
@@ -583,6 +635,7 @@ async function run() {
     let rel = p === '/' ? 'index.html' : p.replace(/^\/+/, '')
     let fp = join(distDir, rel)
     if (!existsSync(fp) || statSync(fp).isDirectory()) fp = join(distDir, 'index.html')
+    if (fp.endsWith('index.html')) docLoadCount++
     res.writeHead(200, { 'Content-Type': MIME[extname(fp)] || 'application/octet-stream' })
     res.end(readFileSync(fp))
   })
@@ -707,7 +760,7 @@ async function run() {
       await openListOnViewport({ ...vp, group: 'status' })
       const base = await cdp.evalJson(`(() => {
         const rows = [...document.querySelectorAll('.convo-list-row')].filter((el) => el.getBoundingClientRect().width > 0);
-        const subRows = [...document.querySelectorAll('.convo-list-subrow, .convo-list-child')].filter((el) => el.getBoundingClientRect().width > 0);
+        const subRows = [...document.querySelectorAll('.convo-list-row.is-child')].filter((el) => el.getBoundingClientRect().width > 0);
         const rowTexts = rows.map((el) => (el.innerText || '').trim());
         return {
           rowCount: rows.length,
@@ -717,14 +770,17 @@ async function run() {
           hasTmux: rowTexts.some((t) => t.includes('Inspect queue backlog worker')),
           rowDataMux: document.querySelectorAll('.convo-list-row [data-mux]').length,
           rowMuxBadge: document.querySelectorAll('.convo-list-row .mux-badge').length,
-          subDataMux: document.querySelectorAll('.convo-list-subrow [data-mux], .convo-list-child [data-mux]').length,
+          subDataMux: document.querySelectorAll('.convo-list-row.is-child [data-mux]').length,
+          subMuxBadge: document.querySelectorAll('.convo-list-row.is-child .mux-badge').length,
         };
       })()`)
-      assert.ok(base.rowCount >= 4, `${vp.label}: expected >= 4 mixed rows, got ${base.rowCount}`)
+      assert.ok(base.rowCount >= 7, `${vp.label}: expected >= 7 mixed rows, got ${base.rowCount}`)
+      assert.ok(base.subRowCount > 0, `${vp.label}: expected rendered .convo-list-row.is-child sub-rows > 0, got ${base.subRowCount}`)
       assert.ok(base.hasHerdr && base.hasWaiting && base.hasTmux, `${vp.label}: missing mixed herdr/waiting/tmux rows: ${JSON.stringify(base)}`)
       assert.equal(base.rowDataMux, 0, `${vp.label}: .convo-list-row [data-mux] must be 0`)
       assert.equal(base.rowMuxBadge, 0, `${vp.label}: .convo-list-row .mux-badge must be 0`)
-      assert.equal(base.subDataMux, 0, `${vp.label}: child/sub rows [data-mux] must be 0`)
+      assert.equal(base.subDataMux, 0, `${vp.label}: .convo-list-row.is-child [data-mux] must be 0`)
+      assert.equal(base.subMuxBadge, 0, `${vp.label}: .convo-list-row.is-child .mux-badge must be 0`)
 
       // B. Filter by "tmux" -> only tmux agent remains, still 0 [data-mux] in rows
       await ensureSearchOpen()
@@ -831,22 +887,44 @@ async function run() {
       await verifyViewport(vp)
     }
 
-    // --- 2. BroadcastDialog real render check (desktop 1440x900) ---
+    // --- 2. BroadcastDialog real render & tmux filter check (desktop 1440x900) ---
     await openListOnViewport({ width: 1440, height: 900, touch: false, label: 'desktop-dialogs', group: 'status' })
     await cdp.evalJson(`document.querySelector('.list-broadcast-btn').click()`)
-    await waitFor(() => cdp.evalJson(`document.querySelectorAll('.broadcast-row').length >= 3`), 'BroadcastDialog rows')
+    await waitFor(
+      () => cdp.evalJson(`document.querySelectorAll('.broadcast-row').length >= 7 && !!document.querySelector('.broadcast-search')`),
+      'BroadcastDialog rows (> 6) and search box',
+    )
     const bcCheck = await cdp.evalJson(`({
+      rows: document.querySelectorAll('.broadcast-row').length,
+      hasSearch: !!document.querySelector('.broadcast-search'),
+      rowMux: document.querySelectorAll('.broadcast-row [data-mux]').length,
+      rowBadge: document.querySelectorAll('.broadcast-row .mux-badge').length,
+    })`)
+    assert.ok(bcCheck.rows >= 7, `expected >= 7 BroadcastDialog rows, got ${bcCheck.rows}`)
+    assert.equal(bcCheck.hasSearch, true, 'BroadcastDialog must render .broadcast-search when targets > 6')
+    assert.equal(bcCheck.rowMux, 0, 'BroadcastDialog rows must have 0 [data-mux]')
+    assert.equal(bcCheck.rowBadge, 0, 'BroadcastDialog rows must have 0 .mux-badge')
+    await setInputValue('.broadcast-search', 'tmux')
+    await waitFor(
+      () =>
+        cdp.evalJson(`(() => {
+          const rows = [...document.querySelectorAll('.broadcast-row')];
+          return rows.length === 1 && (rows[0].innerText || '').includes('Inspect queue backlog worker');
+        })()`),
+      'BroadcastDialog tmux filter narrows to only tmux target',
+    )
+    const bcFiltered = await cdp.evalJson(`({
       rows: document.querySelectorAll('.broadcast-row').length,
       rowMux: document.querySelectorAll('.broadcast-row [data-mux]').length,
       rowBadge: document.querySelectorAll('.broadcast-row .mux-badge').length,
     })`)
-    assert.ok(bcCheck.rows >= 3)
-    assert.equal(bcCheck.rowMux, 0, 'BroadcastDialog rows must have 0 [data-mux]')
-    assert.equal(bcCheck.rowBadge, 0, 'BroadcastDialog rows must have 0 .mux-badge')
+    assert.equal(bcFiltered.rows, 1, 'BroadcastDialog tmux filter must leave only tmux target')
+    assert.equal(bcFiltered.rowMux, 0, 'BroadcastDialog filtered rows must have 0 [data-mux]')
+    assert.equal(bcFiltered.rowBadge, 0, 'BroadcastDialog filtered rows must have 0 .mux-badge')
     // Close BroadcastDialog via Escape
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
     await waitFor(() => cdp.evalJson(`!document.querySelector('.broadcast-row')`), 'BroadcastDialog closed')
-    console.log('PASS: BroadcastDialog rows have 0 mux badges')
+    console.log('PASS: BroadcastDialog rows (> 6) & tmux filter have 0 mux badges')
 
     // --- 3. Quick Switcher (palette.tsx) search by tmux and herdr ---
     await cdp.evalJson(`window.dispatchEvent(new Event('corral:open-palette'))`)
@@ -890,9 +968,10 @@ async function run() {
     const menuItems = await cdp.evalJson(`(() => {
       return [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => {
         const label = (el.querySelector('.menu-item-label')?.textContent || '').trim();
+        const ariaLabel = (el.getAttribute('aria-label') || '').trim();
         const badges = [...el.querySelectorAll('[data-mux]')].map((b) => b.getAttribute('data-mux'));
         const inTrail = el.querySelectorAll('.menu-trail [data-mux]').length;
-        return { label, badges, inTrail };
+        return { label, ariaLabel, badges, inTrail };
       });
     })()`)
     assert.ok(menuItems.length >= 2, `expected >= 2 target sessions, got ${menuItems.length}`)
@@ -900,6 +979,7 @@ async function run() {
       assert.equal(it.badges.length, 1, `Import-into menu item must have exactly 1 MuxBadge: ${JSON.stringify(it)}`)
       assert.equal(it.inTrail, 1, `Import-into MuxBadge must be in trailing slot: ${JSON.stringify(it)}`)
       assert.ok(!/\b(?:herdr|tmux)\b/i.test(it.label), `Import-into label must not repeat herdr/tmux: ${JSON.stringify(it)}`)
+      assert.ok(it.ariaLabel.toLowerCase().includes(it.badges[0]), `Import-into aria-label must include mux kind: ${JSON.stringify(it)}`)
     }
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
     await new Promise((r) => setTimeout(r, 80))
@@ -967,7 +1047,7 @@ async function run() {
     await waitFor(() => cdp.evalJson(`document.querySelectorAll('.toasts .toast.is-sticky').length === 0`), 'toast dismissed before draft check')
     await waitFor(() => cdp.evalJson(`!!document.querySelector('.composer textarea')`), 'composer textarea present')
     await setInputValue('.composer textarea', 'unsent message draft')
-    const bootBeforeDraft = bootstrapCount
+    const docBeforeDraft = docLoadCount
     await cdp.evalJson(`(() => {
       window.__testUpdateCtl.setVis('hidden');
       window.__testUpdateCtl.advance(35 * 60 * 1000);
@@ -975,7 +1055,7 @@ async function run() {
     })()`)
     await waitFor(() => cdp.evalJson(`document.querySelectorAll('.toasts .toast.is-sticky').length === 1`), 'draft defers reload and prompts')
     await new Promise((r) => setTimeout(r, 200))
-    assert.equal(bootstrapCount, bootBeforeDraft, 'must NOT reload when unsent draft is present')
+    assert.equal(docLoadCount, docBeforeDraft, 'must NOT reload when unsent draft is present')
     assert.ok(
       consoleLogs.some((l) => l.includes('[corral-update] defer-draft') && l.includes('from=0.3.1') && l.includes('to=0.3.2')),
       `expected defer-draft log, got: ${JSON.stringify(consoleLogs)}`,
@@ -986,7 +1066,7 @@ async function run() {
     await cdp.evalJson(`document.querySelector('.toasts .toast.is-sticky .toast-close').click()`)
     await cdp.evalJson(`window.dispatchEvent(new Event('corral:open-palette'))`)
     await waitFor(() => cdp.evalJson(`!!document.querySelector('.dialog.palette input[role="combobox"]')`), 'palette open for dialog guard')
-    const bootBeforeDialog = bootstrapCount
+    const docBeforeDialog = docLoadCount
     await cdp.evalJson(`(() => {
       window.__testUpdateCtl.setVis('hidden');
       window.__testUpdateCtl.advance(35 * 60 * 1000);
@@ -997,27 +1077,33 @@ async function run() {
       'defer-dialog log',
     )
     await new Promise((r) => setTimeout(r, 200))
-    assert.equal(bootstrapCount, bootBeforeDialog, 'must NOT reload when a dialog is open')
+    assert.equal(docLoadCount, docBeforeDialog, 'must NOT reload when a dialog is open')
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
     await waitFor(() => cdp.evalJson(`!document.querySelector('.dialog.palette input[role="combobox"]')`), 'palette closed before auto-reload')
 
     // 5e. No draft, no dialog, >= 30 min background -> auto-reloads and logs both pre- and post-reload versions!
+    const docBeforeAuto = docLoadCount
     const bootBeforeAuto = bootstrapCount
     await cdp.evalJson(`(() => {
       window.__testUpdateCtl.setVis('hidden');
       window.__testUpdateCtl.advance(35 * 60 * 1000);
       window.__testUpdateCtl.setVis('visible');
     })()`)
-    await waitFor(() => bootstrapCount > bootBeforeAuto, 'page auto-reloaded after >=30m hidden')
+    await waitFor(() => docLoadCount > docBeforeAuto && bootstrapCount > bootBeforeAuto, 'page auto-reloaded after >=30m hidden')
     await waitFor(
       () =>
-        consoleLogs.some((l) => l.includes('[corral-update] auto-reloaded') && l.includes('from=0.3.1') && l.includes('to=0.3.2')),
+        consoleLogs.some((l) => l.includes('[corral-update] auto-reloaded ') && l.includes('from=0.3.1') && l.includes('to=0.3.2')),
       'post-reload console log with before and after versions',
     )
-    assert.ok(
-      consoleLogs.some((l) => l.includes('[corral-update] auto-reload') && l.includes('from=0.3.1') && l.includes('to=0.3.2')),
-      'pre-reload console log with before and after versions',
+    const preReloadIdx = consoleLogs.findIndex(
+      (l) => l.includes('[corral-update] auto-reload ') && l.includes('from=0.3.1') && l.includes('to=0.3.2'),
     )
+    const postReloadIdx = consoleLogs.findIndex(
+      (l) => l.includes('[corral-update] auto-reloaded ') && l.includes('from=0.3.1') && l.includes('to=0.3.2'),
+    )
+    assert.ok(preReloadIdx >= 0, `expected pre-reload "[corral-update] auto-reload " log, got: ${JSON.stringify(consoleLogs)}`)
+    assert.ok(postReloadIdx >= 0, `expected post-reload "[corral-update] auto-reloaded " log, got: ${JSON.stringify(consoleLogs)}`)
+    assert.ok(preReloadIdx < postReloadIdx, `expected auto-reload (${preReloadIdx}) before auto-reloaded (${postReloadIdx})`)
     console.log('PASS: UpdateNotice re-prompt, draft/dialog guard, auto-reload, and version logging verified')
 
     console.log('test-mux-labels-e2e: ALL PASS')

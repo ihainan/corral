@@ -26,9 +26,18 @@ let activeDownloads = 0
 export function hasActiveDownloads(): boolean {
   return activeDownloads > 0
 }
+export function beginActiveDownload(): () => void {
+  activeDownloads++
+  let done = false
+  return () => {
+    if (done) return
+    done = true
+    activeDownloads = Math.max(0, activeDownloads - 1)
+  }
+}
 
 export async function saveFile(name: string, blob: Blob): Promise<Saved> {
-  activeDownloads++
+  const endDownload = beginActiveDownload()
   try {
     const picker = (window as { showSaveFilePicker?: SavePicker }).showSaveFilePicker
     if (picker) {
@@ -69,7 +78,7 @@ export async function saveFile(name: string, blob: Blob): Promise<Saved> {
     setTimeout(() => URL.revokeObjectURL(url), 60000)
     return { how: 'started' }
   } finally {
-    activeDownloads = Math.max(0, activeDownloads - 1)
+    endDownload()
   }
 }
 
@@ -80,7 +89,7 @@ export async function saveFile(name: string, blob: Blob): Promise<Saved> {
 // a host file's download was the bare link, and did nothing to be seen in
 // Chrome's installed app; the export had been moved off it, this had not).
 export async function saveURL(name: string, url: string): Promise<Saved> {
-  activeDownloads++
+  const endDownload = beginActiveDownload()
   try {
     const picker = (window as { showSaveFilePicker?: SavePicker }).showSaveFilePicker
     if (picker) {
@@ -111,6 +120,6 @@ export async function saveURL(name: string, url: string): Promise<Saved> {
     a.remove()
     return { how: 'started' }
   } finally {
-    activeDownloads = Math.max(0, activeDownloads - 1)
+    endDownload()
   }
 }

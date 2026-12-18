@@ -655,6 +655,7 @@ export function Alert(props: {
 export interface MenuItem {
   label: string
   labelClassName?: string
+  ariaLabel?: string
   icon?: ReactNode
   onSelect?: () => void
   href?: string
@@ -821,6 +822,7 @@ export function MenuEntry({ item, close, onSub }: { item: MenuItem; close: () =>
           className={cls}
           role="menuitem"
           href={item.href}
+          aria-label={item.ariaLabel}
           onClick={(e) => {
             close()
             if (item.onSelect && isPlainPrimaryClick(e)) {
@@ -837,6 +839,7 @@ export function MenuEntry({ item, close, onSub }: { item: MenuItem; close: () =>
           role={item.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
           aria-checked={item.checked}
           aria-haspopup={hasSub ? 'menu' : undefined}
+          aria-label={item.ariaLabel}
           disabled={item.disabled}
           title={item.title}
           onClick={() => {
@@ -1024,7 +1027,7 @@ export type ToastNoticeHandle = (() => void) & {
 }
 
 export type ToastFn = {
-  (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions): void
+  (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions): () => void
   notice: (n: ToastNotice) => ToastNoticeHandle
   clear: () => void
 }
@@ -1233,7 +1236,7 @@ export function clearAllToasts(): void {
   for (const fn of [...toastClearListeners]) fn()
 }
 
-const noopToast: ToastFn = Object.assign((() => {}) as (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => void, {
+const noopToast: ToastFn = Object.assign((() => () => {}) as (text: string, error?: boolean, action?: ToastAction, opts?: ToastOptions) => () => void, {
   notice: (): ToastNoticeHandle => Object.assign(() => {}, { update: () => {} }),
   clear: () => {},
 })
@@ -1320,7 +1323,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => subscribeLang(() => setLangTick((n) => n + 1)), [])
 
-  const drop = useCallback((id: number) => {
+  const drop = useCallback((id: number, silent = false) => {
     const st = timerStateRef.current.get(id)
     if (st) {
       if (st.timer !== null) clearTimeout(st.timer)
@@ -1331,7 +1334,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     const onDismiss = onDismissRef.current.get(id)
     onDismissRef.current.delete(id)
     setItems((xs) => xs.filter((x) => x.id !== id))
-    onDismiss?.()
+    if (!silent) onDismiss?.()
   }, [])
 
   useEffect(() => {
@@ -1393,6 +1396,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             new Set([...prevVisibleIdsRef.current, ...renderedVisibleIdsRef.current]),
           ),
         )
+        return () => drop(id, true)
       },
       {
         notice: (n: ToastNotice): ToastNoticeHandle => {

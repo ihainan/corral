@@ -41,7 +41,7 @@ import { modalShown } from './shown'
 import { onMac, takenFromTerminal } from './terminal/pageKeys'
 import { buildTerminalNewAgentAsk, decideNewAgentKey } from './terminal/newAgentPolicy'
 import { askNewAgent, clearNewAgentAsk } from './terminal/newAgent'
-import { consumeAutoReloadRecord, createUpdateNoticeController, saveAutoReloadRecord, type UpdateNoticeController } from './updateNotice'
+import { AUTO_RELOAD_RETURN_WINDOW_MS, consumeAutoReloadRecord, createUpdateNoticeController, saveAutoReloadRecord, type UpdateNoticeController } from './updateNotice'
 
 interface Session {
   boot: Bootstrap
@@ -880,24 +880,36 @@ function UpdateNotice({ loaded }: { loaded: string }) {
   const [reloadAsk, setReloadAsk] = useState(false)
   const reloadAskRef = useRef(false)
   reloadAskRef.current = reloadAsk
+  const confirmedReloadRef = useRef(false)
   const ctlRef = useRef<UpdateNoticeController | null>(null)
   useEffect(() => {
     const cfg = (
       globalThis as {
         __corralUpdateNotice?: {
           autoReloadHiddenMs?: number
+          autoReloadReturnWindowMs?: number
           now?: () => number
         }
       }
     ).__corralUpdateNotice
+    const returnWindowMs = cfg?.autoReloadReturnWindowMs ?? AUTO_RELOAD_RETURN_WINDOW_MS
+    let closeUpdateToast: (() => void) | null = null
+    const hideUpdateToast = () => {
+      closeUpdateToast?.()
+      closeUpdateToast = null
+      confirmedReloadRef.current = false
+      setReloadAsk(false)
+    }
     const showUpdateToast = () => {
-      toast(
+      closeUpdateToast?.()
+      closeUpdateToast = toast(
         t('app.updated'),
         false,
         {
           label: t('app.reload'),
           run: () => {
             if (hasTrackedDrafts()) {
+              confirmedReloadRef.current = false
               setReloadAsk(true)
               return
             }
@@ -911,21 +923,31 @@ function UpdateNotice({ loaded }: { loaded: string }) {
             label: () => t('app.changelog'),
             href: () => corralChangelogUrl(getLang()),
           },
-          onDismiss: () => ctlRef.current?.onToastDismiss(),
+          onDismiss: () => {
+            closeUpdateToast = null
+            ctlRef.current?.onToastDismiss()
+          },
         },
       )
     }
     const ctl = createUpdateNoticeController({
       loaded,
       autoReloadHiddenMs: cfg?.autoReloadHiddenMs,
+      autoReloadReturnWindowMs: returnWindowMs,
       now: cfg?.now,
       isHidden: () => document.visibilityState !== 'visible',
       hasDrafts: () => hasTrackedDrafts(),
       hasOpenDialog: () => modalShown('[aria-modal="true"], [role="dialog"]') || document.documentElement.classList.contains('modal-open'),
       activeBlocker: () => activeReloadBlocker() ?? (hasActiveUploads() || hasActiveDownloads() ? 'transfer' : null),
       isReloadConfirmOpen: () => reloadAskRef.current,
-      fetchVersion: () => api<Bootstrap>('GET', '/api/bootstrap').then((b) => b?.version),
+      fetchVersion: (signal) =>
+        api<Bootstrap>('GET', '/api/bootstrap', undefined, {
+          timeoutMs: returnWindowMs,
+          signal,
+          noEarlyRetry: true,
+        }).then((b) => b?.version),
       showToast: showUpdateToast,
+      hideToast: hideUpdateToast,
       reload: () => reloadPage(),
       saveReloadRecord: saveAutoReloadRecord,
       consumeReloadRecord: consumeAutoReloadRecord,
@@ -933,15 +955,24 @@ function UpdateNotice({ loaded }: { loaded: string }) {
     ctlRef.current = ctl
     const onVersion = (e: Event) => ctl.onVersion((e as CustomEvent<string>).detail)
     const onVisible = () => ctl.onVisibilityChange()
-    const offClear = onClearToasts(() => ctl.onToastsCleared())
+    const onInteract = () => ctl.onUserInteraction()
+    const offClear = onClearToasts(() => {
+      closeUpdateToast = null
+      ctl.onToastsCleared()
+    })
     window.addEventListener(VERSION_EVENT, onVersion)
     document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('pointerdown', onInteract, { capture: true, passive: true })
+    window.addEventListener('keydown', onInteract, { capture: true, passive: true })
     return () => {
       ctl.dispose()
       ctlRef.current = null
+      closeUpdateToast = null
       offClear()
       window.removeEventListener(VERSION_EVENT, onVersion)
       document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('pointerdown', onInteract, true)
+      window.removeEventListener('keydown', onInteract, true)
     }
   }, [loaded, toast])
   if (!reloadAsk) return null
@@ -953,9 +984,11 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       danger
       onClose={() => {
         setReloadAsk(false)
-        ctlRef.current?.onReloadConfirmCancel()
+        if (!confirmedReloadRef.current) ctlRef.current?.onReloadConfirmCancel()
+        confirmedReloadRef.current = false
       }}
       onConfirm={() => {
+        confirmedReloadRef.current = true
         setReloadAsk(false)
         ctlRef.current?.onManualReload()
         reloadPage()

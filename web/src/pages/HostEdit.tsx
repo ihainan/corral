@@ -38,7 +38,14 @@ export function HostEditPage({ id }: { id?: number }) {
   const [auth, setAuth] = useState<Auth>('key')
   const [password, setPassword] = useState('')
   const [hadPassword, setHadPassword] = useState(false)
-  const [credentialId, setCredentialId] = useState<number | null>(null)
+  const initialNewKeyParam = (): number | null => {
+    if (editing || typeof window === 'undefined') return null
+    const keyParam = new URLSearchParams(window.location.search).get('key')
+    const parsedKey = keyParam ? Number(keyParam) : NaN
+    return Number.isInteger(parsedKey) && parsedKey > 0 ? parsedKey : null
+  }
+  const [initialCredentialId, setInitialCredentialId] = useState<number | null>(initialNewKeyParam)
+  const [credentialId, setCredentialId] = useState<number | null>(initialNewKeyParam)
   const [keys, setKeys] = useState<KeyCred[]>([])
   const [keysFailed, setKeysFailed] = useState(false)
   const [jumpId, setJumpId] = useState<number | null>(null)
@@ -216,14 +223,17 @@ export function HostEditPage({ id }: { id?: number }) {
     hostsCtl.trigger()
 
     if (!editing) {
+      let initKey: number | null = null
       if (typeof window !== 'undefined') {
         const keyParam = new URLSearchParams(window.location.search).get('key')
         const parsedKey = keyParam ? Number(keyParam) : NaN
         if (Number.isInteger(parsedKey) && parsedKey > 0) {
+          initKey = parsedKey
           setAuth('key')
           setCredentialId(parsedKey)
         }
       }
+      setInitialCredentialId(initKey)
       return () => {
         for (const fn of cleanups) fn()
         if (keysCtlRef.current === keysCtl) keysCtlRef.current = null
@@ -605,6 +615,7 @@ export function HostEditPage({ id }: { id?: number }) {
     loaded,
     savedName: savedHost?.name,
     savedConn: orig.current,
+    initialCredentialId,
     name,
     address,
     port,
@@ -614,7 +625,7 @@ export function HostEditPage({ id }: { id?: number }) {
     jumpId,
     tmuxSocket,
     password,
-    generatedKeyCount: generatedKeyIds.length,
+    generatedKeyIds,
   })
   const hasUnsavedFormRef = useRef(hasUnsavedForm)
   hasUnsavedFormRef.current = hasUnsavedForm
@@ -1183,6 +1194,8 @@ export function HostEditPage({ id }: { id?: number }) {
             }
             setInstalledKeyTargets((prev) => ({ ...prev, [keyId]: `${username}@${address}` }))
             if (editing && r.switched && r.host) {
+              const boundId = r.host.credential_id
+              setGeneratedKeyIds((ids) => ids.filter((kid) => kid !== keyId && kid !== boundId))
               fill(r.host)
               hostCtlRef.current?.markLoaded()
               toast(t(r.installed === 'present' ? 'host.switchKey.donePresent' : 'host.switchKey.doneAdded'))
