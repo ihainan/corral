@@ -49,12 +49,12 @@ ALL_CAPABILITIES = (
     "decision_adoption",
 )
 
-# P2-10: Keep full version token (4th numeric segment, prerelease, build metadata)
-# so 3000.17.20.1 / 3000.17.20+build / 3000.17.20-rc1 are NEVER truncated to 3000.17.20.
-VERSION_RE = re.compile(r"(?<![0-9A-Za-z._+-])(\d+\.\d+\.\d+(?:[.\-+][0-9A-Za-z._+-]+)?)(?![0-9A-Za-z._+-])")
-# P2-10: Match Go internal/devinhook/result.go tail rules (must be start or preceded by blank line).
+# Round 3 §18 / P2-10: Match Go internal/devinhook/admission.go ParseVersion exactly
+# (supports optional leading v/V, preserves 4th numeric segment, prerelease, build).
+VERSION_TOKEN_RE = re.compile(r"^\d+\.\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?(?:\+[A-Za-z0-9._-]+)?$")
+# Round 3 §18 / P2-10: Match Go internal/devinhook/result.go tail & exact background rules.
 EXIT_CODE_TAIL_RE = re.compile(r"(?:^|\n\n)Exit code:\s*(-?\d+)\s*$")
-BG_TAIL_RE = re.compile(r"(?:^|\n\n)Command running in background with ID:\s*(\S+)\s*$")
+BG_EXACT_RE = re.compile(r"^Command running in background with ID:\s*([^\s\r\n]+)$")
 REJECT_MARKER_RE = re.compile(r"[ \t]*\[corral:[0-9a-fA-F]{32,128}\]")
 REJECT_PREFIX = "Tool execution was rejected: "
 
@@ -88,8 +88,16 @@ class ProbeOutcome:
 
 
 def parse_version(raw: str) -> str:
-    m = VERSION_RE.search(raw or "")
-    return m.group(1) if m else ""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    for field in s.split():
+        tok = field.strip("()[]{},;:\"'")
+        if len(tok) > 1 and tok[0] in ("v", "V") and tok[1].isdigit():
+            tok = tok[1:]
+        if VERSION_TOKEN_RE.match(tok):
+            return tok
+    return ""
 
 
 def detect_local_version(devin_bin: str) -> str:
@@ -119,12 +127,17 @@ def _check_native_id(obs: dict[str, Any]) -> tuple[bool, str, str]:
         return False, "native_id_missing_session_id", "PermissionRequest payload missing session_id"
     if not isinstance(pt, dict):
         return False, "native_id_missing_post_tool_use", "PostToolUse payload missing"
-    # P2-10: PostToolUse.tool_use_id is mandatory and must match PermissionRequest.
+    # P2-10 / Round 3 §18: PostToolUse.tool_use_id AND session_id are mandatory and must match.
     pt_id = str(pt.get("tool_use_id") or "").strip()
     if not pt_id:
         return False, "native_id_missing_post_tool_use_id", "PostToolUse payload missing non-empty tool_use_id"
     if pt_id != pr_id:
         return False, "native_id_post_tool_use_mismatch", "PostToolUse tool_use_id does not match PermissionRequest"
+    pt_sid = str(pt.get("session_id") or "").strip()
+    if not pt_sid:
+        return False, "native_id_missing_post_tool_use_session_id", "PostToolUse payload missing non-empty session_id"
+    if pt_sid != pr_sid:
+        return False, "native_id_post_tool_use_session_mismatch", "PostToolUse session_id does not match PermissionRequest"
     if isinstance(db, dict):
         db_id = str(db.get("tool_call_id") or "").strip()
         if not db_id or db_id != pr_id:
@@ -166,8 +179,8 @@ def _check_execution_result(obs: dict[str, Any]) -> tuple[bool, str, str]:
     output = _normalize_output(resp.get("output"))
     if not output:
         return False, "execution_result_empty_output", "PostToolUse tool_response.output is empty"
-    if not (EXIT_CODE_TAIL_RE.search(output) or BG_TAIL_RE.search(output)):
-        return False, "execution_result_tail_format_changed", "PostToolUse output tail lost double-newline Exit code / background format"
+    if not (BG_EXACT_RE.match(output.strip()) or EXIT_CODE_TAIL_RE.search(output)):
+        return False, "execution_result_tail_format_changed", "PostToolUse output tail lost double-newline Exit code / exact background format"
     # Verify failed-command case if provided (v5 §1.4: success can still be true on exit != 0).
     failed_case = obs.get("post_tool_use_nonzero")
     if isinstance(failed_case, dict):
@@ -192,10 +205,11 @@ def _check_rejection_adoption(obs: dict[str, Any]) -> tuple[bool, str, str]:
     rej_id = str(rej.get("tool_call_id") or "").strip()
     if role != "tool":
         return False, "rejection_adoption_wrong_role", "rejection record role is not 'tool'"
-    if rej_sid and pr_sid and rej_sid != pr_sid:
-        return False, "rejection_adoption_session_mismatch", "rejection record session_id mismatch"
-    if rej_id and pr_id and rej_id != pr_id:
-        return False, "rejection_adoption_tool_call_id_mismatch", "rejection record tool_call_id mismatch"
+    # Round 3 §18: Both session_id and tool_call_id must be non-empty and match PermissionRequest.
+    if not rej_sid or not pr_sid or rej_sid != pr_sid:
+        return False, "rejection_adoption_session_mismatch", "rejection record missing or mismatched session_id"
+    if not rej_id or not pr_id or rej_id != pr_id:
+        return False, "rejection_adoption_tool_call_id_mismatch", "rejection record missing or mismatched tool_call_id"
     if not content.startswith(REJECT_PREFIX):
         return False, "rejection_adoption_missing_prefix", "rejection record content lost 'Tool execution was rejected: ' prefix"
     if not marker or f"[corral:{marker}]" not in content:

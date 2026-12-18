@@ -287,14 +287,14 @@ function shouldReplaceReceipt(existing: PushApprovalReceipt, incoming: PushAppro
   const prevVer = typeof existing.receipt_version === 'number' && Number.isFinite(existing.receipt_version) ? existing.receipt_version : 0
   const nextVer = typeof incoming.receipt_version === 'number' && Number.isFinite(incoming.receipt_version) ? incoming.receipt_version : 0
   if (prevVer > 0 || nextVer > 0) {
-    if (nextVer < prevVer) return false
-    if (nextVer > prevVer) return true
+    // Round 3 §17: DB-backed monotonic revision is authoritative; equal or older
+    // revision (e.g. stale snapshot or duplicate replay) must NOT overwrite existing.
+    return nextVer > prevVer
   }
   if (isDevinReceipt(existing) || isDevinReceipt(incoming)) {
     const prevRank = devinReceiptLifecycleRank(existing)
     const nextRank = devinReceiptLifecycleRank(incoming)
-    if (nextRank < prevRank) return false
-    if (nextRank > prevRank) return true
+    return nextRank > prevRank
   }
   return true
 }

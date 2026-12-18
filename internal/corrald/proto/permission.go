@@ -166,6 +166,8 @@ type PermissionRequestInfo struct {
 	ID                    string          `json:"id"`
 	AgentKind             string          `json:"agent_kind,omitempty"`
 	Kind                  string          `json:"kind,omitempty"`
+	Scope                 string          `json:"scope,omitempty"`
+	GatewayInstanceID     string          `json:"gateway_instance_id,omitempty"`
 	LaunchToken           string          `json:"launch_token,omitempty"`
 	SessionID             string          `json:"session_id"`
 	TranscriptPath        string          `json:"transcript_path,omitempty"`
@@ -184,6 +186,8 @@ type PermissionRequestInfo struct {
 	ExpiresAtMs           int64           `json:"expires_at_ms"`
 	WebSubmitDeadlineMs   int64           `json:"web_submit_deadline_ms,omitempty"`
 	RemainingSubmitMs     int64           `json:"remaining_submit_ms,omitempty"`
+	HasSubmitDeadline     bool            `json:"has_submit_deadline,omitempty"`
+	WebSubmitExpired      bool            `json:"web_submit_expired,omitempty"`
 }
 
 // PermissionListParams optionally paginates permission.list so no single wire
@@ -222,7 +226,9 @@ type PermissionDecideResult struct {
 // PermissionReleaseParams are sent by the gateway to release a pending
 // PermissionRequest immediately so Claude Code falls back to its terminal dialog.
 type PermissionReleaseParams struct {
-	ID string `json:"id"`
+	ID                string `json:"id"`
+	Scope             string `json:"scope,omitempty"`
+	GatewayInstanceID string `json:"gateway_instance_id,omitempty"`
 }
 
 // PermissionReleaseResult is returned by permission.release on success.

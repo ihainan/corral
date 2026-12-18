@@ -208,6 +208,21 @@ func (m *Manager) SupportsDevinPermission(userID, hostID int64) bool {
 	return sc.hello != nil && sc.hello.HasFeature(proto.FeaturePermissionDevin)
 }
 
+// SharedHostRefsForHost returns all (UserID, HostID) host records currently
+// attached to the same underlying corrald connection as (userID, hostID) (Round 3 §5).
+func (m *Manager) SharedHostRefsForHost(userID, hostID int64) []HostUserRef {
+	if m == nil || userID <= 0 || hostID <= 0 {
+		return nil
+	}
+	_, sc, ok := m.clientAndConnForCap(userID, hostID, proto.ActionAnswerCard)
+	if !ok || sc == nil {
+		return nil
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.hostRefsSnapshotLocked(false)
+}
+
 // DevinBind forwards a Devin launch binding to corrald for (userID, hostID).
 func (m *Manager) DevinBind(ctx context.Context, userID, hostID int64, params proto.DevinBindParams) (*proto.DevinBindResult, error) {
 	client, sc, ok := m.clientAndConnForCap(userID, hostID, proto.ActionAnswerCard)

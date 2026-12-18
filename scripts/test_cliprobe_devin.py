@@ -167,6 +167,64 @@ class CliprobeDevinTests(unittest.TestCase):
             self.assertNotIn("0123456789abcdef", item["reason"])
             self.assertNotIn("secret", item["reason"])
 
+    def test_round3_four_parity_rules_with_go(self) -> None:
+        # 1. Rejection record MUST carry BOTH non-empty session_id and tool_call_id matching permission_request.
+        for missing_field in ("session_id", "tool_call_id"):
+            obs = healthy_observation("3000.17.20")
+            obs["rejection_record"].pop(missing_field, None)
+            out = cliprobe_devin.evaluate_probe("3000.17.20", obs)
+            self.assertFalse(
+                out.capabilities["rejection_adoption"],
+                f"missing rejection_record.{missing_field} must fail rejection_adoption",
+            )
+            obs_empty = healthy_observation("3000.17.20")
+            obs_empty["rejection_record"][missing_field] = ""
+            out_empty = cliprobe_devin.evaluate_probe("3000.17.20", obs_empty)
+            self.assertFalse(
+                out_empty.capabilities["rejection_adoption"],
+                f"empty rejection_record.{missing_field} must fail rejection_adoption",
+            )
+
+        # 2. PostToolUse.session_id MUST be non-empty and equal to PermissionRequest.session_id.
+        for bad_sid in ("", "other-session-id"):
+            obs = healthy_observation("3000.17.20")
+            obs["post_tool_use"]["session_id"] = bad_sid
+            out = cliprobe_devin.evaluate_probe("3000.17.20", obs)
+            self.assertFalse(
+                out.capabilities["native_id"],
+                f"post_tool_use.session_id={bad_sid!r} must fail native_id",
+            )
+
+        # 3. Background output MUST match exact single-line pattern (compound output + trailing bg line MUST fail!).
+        obs_bg_compound = healthy_observation("3000.17.20")
+        obs_bg_compound["post_tool_use"]["tool_response"]["output"] = (
+            "hello world\n\nCommand running in background with ID: bg-1"
+        )
+        out_bg_bad = cliprobe_devin.evaluate_probe("3000.17.20", obs_bg_compound)
+        self.assertFalse(
+            out_bg_bad.capabilities["execution_result"],
+            "compound text ending with background phrase must NOT pass execution_result",
+        )
+        obs_bg_exact = healthy_observation("3000.17.20")
+        obs_bg_exact["post_tool_use"]["tool_response"]["output"] = (
+            "  Command running in background with ID: bg-1  \n"
+        )
+        out_bg_ok = cliprobe_devin.evaluate_probe("3000.17.20", obs_bg_exact)
+        self.assertTrue(
+            out_bg_ok.capabilities["execution_result"],
+            "exact single-line background output must pass execution_result",
+        )
+
+        # 4. Version parsing supports optional leading v/V matching Go ParseVersion while rejecting non-exact tokens.
+        self.assertEqual(cliprobe_devin.parse_version("devin v3000.17.20"), "3000.17.20")
+        self.assertEqual(cliprobe_devin.parse_version("devin V3000.17.20 (abc)"), "3000.17.20")
+        out_v_ok = cliprobe_devin.evaluate_probe("devin v3000.17.20", healthy_observation("devin v3000.17.20"))
+        self.assertTrue(out_v_ok.whitelisted)
+        self.assertEqual(out_v_ok.degraded, [])
+        for bad_v in ("devin v3000.17.20.1", "devin v3000.17.20+build.1", "devin v3000.17.20-rc1"):
+            out_bad = cliprobe_devin.evaluate_probe(bad_v, healthy_observation(bad_v))
+            self.assertFalse(out_bad.whitelisted, f"{bad_v} must not be whitelisted")
+
 
 if __name__ == "__main__":
     unittest.main()

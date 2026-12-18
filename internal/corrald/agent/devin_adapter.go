@@ -67,23 +67,24 @@ type DevinProcIdentity struct {
 
 // DevinLaunchBinding is the authoritative per-launch identity binding held by corrald (v4 二.6.1).
 type DevinLaunchBinding struct {
-	LaunchToken     string
-	Scope           string
-	Mode            string // "herdr" or "tmux"
-	HerdrSocket     string
-	HerdrWorkspace  string
-	Pane            string
-	TmuxSocket      string
-	TmuxSessionID   string
-	TmuxPane        string
-	WebSessionID    string
-	DevinVersion    string
-	ConfigHash      string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-	UnboundDeadline time.Time
+	LaunchToken       string
+	Scope             string
+	GatewayInstanceID string
+	Mode              string // "herdr" or "tmux"
+	HerdrSocket       string
+	HerdrWorkspace    string
+	Pane              string
+	TmuxSocket        string
+	TmuxSessionID     string
+	TmuxPane          string
+	WebSessionID      string
+	DevinVersion      string
+	ConfigHash        string
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	UnboundDeadline   time.Time
 
-	// Pinned once verified against live /proc on first hook invocation.
+	// Pinned once verified against live /proc on first hook invocation or PinNow.
 	// Once ProcBound is true, if the process later exits the binding is permanently
 	// tombstoned so a manually restarted devin in the same pane cannot reclaim it (P1-05).
 	ProcBound      bool
@@ -100,6 +101,7 @@ type devinPrecheckEntry struct {
 	peerPID           int
 	eventType         string
 	scope             string
+	gatewayInstanceID string
 	policyGen         uint64
 	startedAt         time.Time
 	launchToken       string
@@ -112,10 +114,16 @@ type devinPrecheckEntry struct {
 	webSubmitDeadline time.Time
 	holdDeadline      time.Time
 	expiresAt         time.Time
+	// Round 3 §9: For PostToolUse, Phase 1 pins the unique active decided request_id
+	// and approved input snapshot so Phase 2 never re-queries by reusable native key.
+	matchedReqID    string
+	matchedInput    json.RawMessage
+	matchedInputSHA string
 }
 
 type devinDecidedRecord struct {
 	requestID    string
+	dedupKey     string
 	scope        string
 	launchToken  string
 	sessionID    string
@@ -124,6 +132,7 @@ type devinDecidedRecord struct {
 	toolInput    json.RawMessage
 	toolInputSHA string
 	behavior     string
+	postConsumed bool
 	at           time.Time
 }
 
@@ -139,17 +148,19 @@ type devinPendingDelivery struct {
 }
 
 type devinScopedPolicy struct {
-	scope           string
-	policyGen       uint64
-	policySeq       uint64
-	gatewayConnID   uint64
-	enabled         bool
-	webOnline       bool
-	devinVersion    string
-	versionAdmitted bool
-	allowPermitted  bool
-	capabilities    devinhook.CapabilitySet
-	circuitBroken   bool
+	scope             string
+	policyGen         uint64
+	policySeq         uint64
+	gatewayConnID     uint64
+	gatewayInstanceID string
+	enabled           bool
+	webOnline         bool
+	devinVersion      string
+	versionAdmitted   bool
+	allowPermitted    bool
+	capabilities      devinhook.CapabilitySet
+	circuitBroken     bool
+	circuitGen        int64
 }
 
 // DevinAdapter implements the AgentKind=devin structured approval pipeline on
@@ -171,9 +182,9 @@ type DevinAdapter struct {
 	unboundClaimTTL     time.Duration
 	procVerifier        func(peerPID int, b *DevinLaunchBinding, sessionID string) (DevinProcIdentity, bool)
 
-	// Optional test seam invoked inside HandleRegister BEFORE entering
-	// PermissionRegistry.RegisterDevinHook (enables deterministic P1-03 race tests).
-	beforeRegisterHook func()
+	// Optional deterministic test seams for concurrency regression tests.
+	beforeRegisterHook     func()
+	beforeDecideCommitHook func()
 
 	mu                sync.Mutex
 	closed            bool
@@ -181,8 +192,9 @@ type DevinAdapter struct {
 	policies          map[string]*devinScopedPolicy
 	bindings          map[string]*DevinLaunchBinding
 	prechecks         map[string]*devinPrecheckEntry
-	decided           map[string]*devinDecidedRecord
-	decidedOrder      []string // FIFO eviction queue (P1-14)
+	decidedByReq      map[string]*devinDecidedRecord
+	decidedByKey      map[string][]string // dedupKey -> active requestIDs (Round 3 §9)
+	decidedOrder      []string            // FIFO eviction queue of requestIDs (P1-14)
 	pendingDeliveries map[string]*devinPendingDelivery
 	recentDedup       map[string]time.Time
 }
@@ -232,7 +244,8 @@ func NewDevinAdapter(opts DevinAdapterOptions) *DevinAdapter {
 		policies:            make(map[string]*devinScopedPolicy),
 		bindings:            make(map[string]*DevinLaunchBinding),
 		prechecks:           make(map[string]*devinPrecheckEntry),
-		decided:             make(map[string]*devinDecidedRecord),
+		decidedByReq:        make(map[string]*devinDecidedRecord),
+		decidedByKey:        make(map[string][]string),
 		pendingDeliveries:   make(map[string]*devinPendingDelivery),
 		recentDedup:         make(map[string]time.Time),
 	}
@@ -387,7 +400,22 @@ func (a *DevinAdapter) HandleBind(p proto.DevinBindParams) (proto.DevinBindResul
 	}
 
 	scope := normalizeDevinScope(p.Scope)
+	gwID := strings.TrimSpace(p.GatewayInstanceID)
 	now := a.nowFn()
+
+	// Round 3 §3: When restoring a previously pinned launch binding after corrald
+	// restart, strictly verify the exact original (DevinPID, DevinStart, ACPPID, ACPStart)
+	// is still alive in /proc; NEVER re-PinNow a newly started manual devin in that pane!
+	if p.RequirePinned {
+		if p.PinnedDevinPID <= 0 || strings.TrimSpace(p.PinnedDevinStart) == "" ||
+			p.PinnedACPPID <= 0 || strings.TrimSpace(p.PinnedACPStart) == "" {
+			return proto.DevinBindResult{OK: false}, nil
+		}
+		if !a.verifyPinnedProcAlive(p.PinnedDevinPID, strings.TrimSpace(p.PinnedDevinStart), p.PinnedACPPID, strings.TrimSpace(p.PinnedACPStart)) {
+			return proto.DevinBindResult{OK: false, ProcBound: false}, nil
+		}
+	}
+
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -402,6 +430,9 @@ func (a *DevinAdapter) HandleBind(p proto.DevinBindParams) (proto.DevinBindResul
 			return proto.DevinBindResult{}, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "launch_token is tombstoned"}
 		}
 		existing.Scope = scope
+		if gwID != "" {
+			existing.GatewayInstanceID = gwID
+		}
 		existing.Mode = mode
 		existing.HerdrSocket = strings.TrimSpace(p.HerdrSocket)
 		existing.HerdrWorkspace = strings.TrimSpace(p.HerdrWorkspace)
@@ -416,14 +447,21 @@ func (a *DevinAdapter) HandleBind(p proto.DevinBindParams) (proto.DevinBindResul
 		if h := strings.TrimSpace(p.ConfigHash); h != "" {
 			existing.ConfigHash = h
 		}
+		if p.RequirePinned && !existing.ProcBound {
+			existing.ProcBound = true
+			existing.DevinPID = p.PinnedDevinPID
+			existing.DevinStart = strings.TrimSpace(p.PinnedDevinStart)
+			existing.ACPPID = p.PinnedACPPID
+			existing.ACPStart = strings.TrimSpace(p.PinnedACPStart)
+		}
 		existing.UpdatedAt = now
-		needPin := p.PinNow && !existing.ProcBound
+		needPin := p.PinNow && !p.RequirePinned && !existing.ProcBound
 		bc := *existing
 		a.mu.Unlock()
 		if needPin {
 			a.tryPinLiveDevinByPane(tok, &bc)
 		}
-		return proto.DevinBindResult{OK: true}, nil
+		return a.bindResultForToken(tok), nil
 	}
 	// Hard cap enforcement after pruning (P3-03): evict oldest unbound/inactive entry or reject.
 	if len(a.bindings) >= maxDevinBindings {
@@ -433,29 +471,84 @@ func (a *DevinAdapter) HandleBind(p proto.DevinBindParams) (proto.DevinBindResul
 		}
 	}
 	nb := &DevinLaunchBinding{
-		LaunchToken:     tok,
-		Scope:           scope,
-		Mode:            mode,
-		HerdrSocket:     strings.TrimSpace(p.HerdrSocket),
-		HerdrWorkspace:  strings.TrimSpace(p.HerdrWorkspace),
-		Pane:            strings.TrimSpace(p.Pane),
-		TmuxSocket:      strings.TrimSpace(p.TmuxSocket),
-		TmuxSessionID:   strings.TrimSpace(p.TmuxSessionID),
-		TmuxPane:        strings.TrimSpace(p.TmuxPane),
-		WebSessionID:    strings.TrimSpace(p.WebSessionID),
-		DevinVersion:    strings.TrimSpace(p.DevinVersion),
-		ConfigHash:      strings.TrimSpace(p.ConfigHash),
-		CreatedAt:       now,
-		UpdatedAt:       now,
-		UnboundDeadline: now.Add(a.unboundClaimTTL),
+		LaunchToken:       tok,
+		Scope:             scope,
+		GatewayInstanceID: gwID,
+		Mode:              mode,
+		HerdrSocket:       strings.TrimSpace(p.HerdrSocket),
+		HerdrWorkspace:    strings.TrimSpace(p.HerdrWorkspace),
+		Pane:              strings.TrimSpace(p.Pane),
+		TmuxSocket:        strings.TrimSpace(p.TmuxSocket),
+		TmuxSessionID:     strings.TrimSpace(p.TmuxSessionID),
+		TmuxPane:          strings.TrimSpace(p.TmuxPane),
+		WebSessionID:      strings.TrimSpace(p.WebSessionID),
+		DevinVersion:      strings.TrimSpace(p.DevinVersion),
+		ConfigHash:        strings.TrimSpace(p.ConfigHash),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		UnboundDeadline:   now.Add(a.unboundClaimTTL),
+	}
+	if p.RequirePinned {
+		nb.ProcBound = true
+		nb.DevinPID = p.PinnedDevinPID
+		nb.DevinStart = strings.TrimSpace(p.PinnedDevinStart)
+		nb.ACPPID = p.PinnedACPPID
+		nb.ACPStart = strings.TrimSpace(p.PinnedACPStart)
 	}
 	a.bindings[tok] = nb
 	bc := *nb
 	a.mu.Unlock()
-	if p.PinNow {
+	if p.PinNow && !p.RequirePinned {
 		a.tryPinLiveDevinByPane(tok, &bc)
 	}
-	return proto.DevinBindResult{OK: true}, nil
+	return a.bindResultForToken(tok), nil
+}
+
+func (a *DevinAdapter) bindResultForToken(tok string) proto.DevinBindResult {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b, ok := a.bindings[tok]
+	if !ok || b.Tombstoned {
+		return proto.DevinBindResult{OK: false}
+	}
+	return proto.DevinBindResult{
+		OK:         true,
+		ProcBound:  b.ProcBound,
+		DevinPID:   b.DevinPID,
+		DevinStart: b.DevinStart,
+		ACPPID:     b.ACPPID,
+		ACPStart:   b.ACPStart,
+	}
+}
+
+// verifyPinnedProcAlive checks /proc directly for the exact previously pinned
+// (DevinPID, DevinStart, ACPPID, ACPStart) pair so restored bindings after
+// corrald restart can never attach to a manually restarted devin (Round 3 §3).
+func (a *DevinAdapter) verifyPinnedProcAlive(devinPID int, devinStart string, acpPID int, acpStart string) bool {
+	if a.locator == nil {
+		// Unit tests without a /proc locator still allow explicit pinned restoration.
+		return true
+	}
+	l := a.locator
+	dStr := strconv.Itoa(devinPID)
+	aStr := strconv.Itoa(acpPID)
+	dComm, ok := l.readCommRaw(dStr)
+	if !ok || dComm != "devin" {
+		return false
+	}
+	dSt, ok := l.readProcStat(dStr)
+	if !ok || dSt.start != devinStart {
+		return false
+	}
+	aComm, ok := l.readCommRaw(aStr)
+	if !ok || aComm != "devin" {
+		return false
+	}
+	aSt, ok := l.readProcStat(aStr)
+	if !ok || aSt.start != acpStart || aSt.ppid != dStr {
+		return false
+	}
+	return isDevinACPArgs(l.readCmdlineArgs(aStr))
 }
 
 // tryPinLiveDevinByPane scans /proc immediately after Corral launches Devin so
@@ -550,6 +643,7 @@ func (a *DevinAdapter) tryPinLiveDevinByPane(launchToken string, b *DevinLaunchB
 // (P1-03, P1-06, P1-07, P1-15).
 func (a *DevinAdapter) HandlePolicy(conn *daemon.Conn, p proto.DevinPolicyParams) (proto.DevinPolicyResult, *proto.RPCError) {
 	scope := normalizeDevinScope(p.Scope)
+	gwID := strings.TrimSpace(p.GatewayInstanceID)
 	var connID uint64
 	if conn != nil {
 		connID = conn.ID()
@@ -561,7 +655,14 @@ func (a *DevinAdapter) HandlePolicy(conn *daemon.Conn, p proto.DevinPolicyParams
 		sp = &devinScopedPolicy{scope: scope}
 		a.policies[scope] = sp
 	}
-	// Reject out-of-order policy updates carrying an older PolicySeq (P1-06).
+	// Round 3 §4: PolicySeq is only comparable within the SAME gateway instance /
+	// connection generation. If the gateway restarted (new GatewayInstanceID) or
+	// connected on a new daemon connection, reset policySeq so seq=1 is accepted.
+	newGen := (gwID != "" && sp.gatewayInstanceID != "" && gwID != sp.gatewayInstanceID) ||
+		(connID > 0 && sp.gatewayConnID > 0 && connID != sp.gatewayConnID)
+	if newGen {
+		sp.policySeq = 0
+	}
 	if p.PolicySeq > 0 && sp.policySeq > 0 && p.PolicySeq < sp.policySeq {
 		res := proto.DevinPolicyResult{
 			OK:            true,
@@ -577,39 +678,70 @@ func (a *DevinAdapter) HandlePolicy(conn *daemon.Conn, p proto.DevinPolicyParams
 	if connID > 0 {
 		sp.gatewayConnID = connID
 	}
+	if gwID != "" {
+		sp.gatewayInstanceID = gwID
+	}
 
 	prevAllow := sp.allowPermitted
-	prevBroken := sp.circuitBroken
 	sp.enabled = p.Enabled
 	sp.webOnline = p.WebOnline
 	sp.devinVersion = strings.TrimSpace(p.DevinVersion)
 	sp.versionAdmitted = p.VersionAdmitted
 	sp.allowPermitted = p.AllowPermitted
 	sp.capabilities = p.Capabilities
+	revokeReason := strings.TrimSpace(p.RevokeReason)
+
+	// Round 3 §6: Ordinary policy syncs MUST NEVER clear a tripped local circuit
+	// breaker; ONLY an explicit RevokeReason == "reset_breaker" with an advancing
+	// positive CircuitGen may clear it.
 	if p.CircuitBroken {
 		sp.circuitBroken = true
+		if p.CircuitGen > sp.circuitGen {
+			sp.circuitGen = p.CircuitGen
+		}
 		a.hostCircuitBroken = true
-	} else {
+	} else if revokeReason == "reset_breaker" && p.CircuitGen > 0 && p.CircuitGen >= sp.circuitGen {
 		sp.circuitBroken = false
-		if prevBroken {
-			// Explicit reset clears host breaker if no other scope remains broken.
-			anyOtherBroken := false
-			for otherScope, other := range a.policies {
-				if otherScope != scope && other.circuitBroken {
-					anyOtherBroken = true
-					break
-				}
-			}
-			if !anyOtherBroken {
-				a.hostCircuitBroken = false
+		sp.circuitGen = p.CircuitGen
+		anyOtherBroken := false
+		for otherScope, other := range a.policies {
+			if otherScope != scope && other.circuitBroken {
+				anyOtherBroken = true
+				break
 			}
 		}
+		if !anyOtherBroken {
+			a.hostCircuitBroken = false
+		}
+	}
+
+	// Round 3 §11: Hydrate in-flight managed decisions (minimal non-sensitive
+	// metadata + tool_input_hash) so PostToolUse after corrald restart still
+	// passes Phase 1 and verifies tamper integrity.
+	now := a.nowFn()
+	for _, md := range p.ManagedDecisions {
+		if strings.TrimSpace(md.RequestID) == "" || !proto.ValidPermissionLaunchToken(md.LaunchToken) ||
+			strings.TrimSpace(md.SessionID) == "" || strings.TrimSpace(md.ToolUseID) == "" ||
+			strings.TrimSpace(md.ToolInputHash) == "" {
+			continue
+		}
+		if _, exists := a.decidedByReq[md.RequestID]; exists {
+			continue
+		}
+		a.recordDecidedLocked(
+			md.RequestID, scope, md.LaunchToken, md.SessionID, md.ToolUseID, md.ToolName,
+			nil, md.ToolInputHash, md.Behavior, now,
+		)
 	}
 
 	eligible, defaultReason := a.scopeEligibleLocked(sp)
 	narrowedAllow := prevAllow && !sp.allowPermitted
-	needRevoke := !eligible || narrowedAllow || strings.TrimSpace(p.RevokeReason) != ""
-	revokeReason := strings.TrimSpace(p.RevokeReason)
+	// Explicit "reset_breaker" is a recovery event, not a revocation trigger.
+	explicitRevoke := revokeReason != "" && revokeReason != "reset_breaker"
+	needRevoke := !eligible || narrowedAllow || explicitRevoke
+	if revokeReason == "reset_breaker" {
+		revokeReason = ""
+	}
 	if revokeReason == "" {
 		if !eligible {
 			revokeReason = defaultReason
@@ -697,12 +829,23 @@ func (a *DevinAdapter) HandlePrecheck(conn *daemon.Conn, p proto.DevinPrecheckPa
 		a.mu.Unlock()
 		return proto.DevinPrecheckResult{TakeOver: false, Reason: reason}, nil
 	}
+	var (
+		matchedReqID    string
+		matchedInput    json.RawMessage
+		matchedInputSHA string
+	)
 	if evType == proto.DevinEventPostToolUse {
-		// P1-01: PostToolUse only transfers Phase 2 payload for managed web-decided instances.
-		if _, managed := a.decided[dedupKey]; !managed {
+		// P1-01 & Round 3 §9: PostToolUse only transfers Phase 2 payload when
+		// there is a UNIQUE unconsumed web-decided approval instance; pin its
+		// request_id right here in Phase 1 so Phase 2 never mis-attributes on key reuse.
+		rec, rsn := a.findUniqueActiveDecidedLocked(dedupKey, now)
+		if rec == nil {
 			a.mu.Unlock()
-			return proto.DevinPrecheckResult{TakeOver: false, Reason: "unmanaged_call"}, nil
+			return proto.DevinPrecheckResult{TakeOver: false, Reason: rsn}, nil
 		}
+		matchedReqID = rec.requestID
+		matchedInput = append(json.RawMessage(nil), rec.toolInput...)
+		matchedInputSHA = rec.toolInputSHA
 	} else {
 		// P1-12: Reject duplicate re-delivery for recently completed calls too.
 		if exp, recent := a.recentDedup[dedupKey]; recent && now.Before(exp) {
@@ -712,6 +855,10 @@ func (a *DevinAdapter) HandlePrecheck(conn *daemon.Conn, p proto.DevinPrecheckPa
 	}
 	policyGen := sp.policyGen
 	allowPermitted := sp.allowPermitted
+	gwID := binding.GatewayInstanceID
+	if gwID == "" {
+		gwID = sp.gatewayInstanceID
+	}
 	bindingCopy := *binding
 	a.mu.Unlock()
 
@@ -803,6 +950,7 @@ func (a *DevinAdapter) HandlePrecheck(conn *daemon.Conn, p proto.DevinPrecheckPa
 		peerPID:           peerPID,
 		eventType:         evType,
 		scope:             scope,
+		gatewayInstanceID: gwID,
 		policyGen:         policyGen,
 		startedAt:         origin,
 		launchToken:       tok,
@@ -815,6 +963,9 @@ func (a *DevinAdapter) HandlePrecheck(conn *daemon.Conn, p proto.DevinPrecheckPa
 		webSubmitDeadline: webSubmitDeadline,
 		holdDeadline:      holdDeadline,
 		expiresAt:         now.Add(devinPrecheckTTL),
+		matchedReqID:      matchedReqID,
+		matchedInput:      matchedInput,
+		matchedInputSHA:   matchedInputSHA,
 	}
 	a.mu.Unlock()
 
@@ -858,16 +1009,18 @@ func (a *DevinAdapter) HandleRegister(ctx context.Context, conn *daemon.Conn, p 
 
 	var reqIDHolder string
 	info := proto.PermissionRequestInfo{
-		AgentKind:     proto.PermissionAgentDevin,
-		Kind:          proto.PermissionKindPermission,
-		LaunchToken:   pre.launchToken,
-		SessionID:     pre.sessionID,
-		CWD:           pre.cwd,
-		PromptID:      pre.promptID,
-		ToolUseID:     pre.toolUseID,
-		ToolName:      pre.toolName,
-		ToolInput:     toolInput,
-		AllowDisabled: pre.allowDisabled,
+		AgentKind:         proto.PermissionAgentDevin,
+		Kind:              proto.PermissionKindPermission,
+		Scope:             pre.scope,
+		GatewayInstanceID: pre.gatewayInstanceID,
+		LaunchToken:       pre.launchToken,
+		SessionID:         pre.sessionID,
+		CWD:               pre.cwd,
+		PromptID:          pre.promptID,
+		ToolUseID:         pre.toolUseID,
+		ToolName:          pre.toolName,
+		ToolInput:         toolInput,
+		AllowDisabled:     pre.allowDisabled,
 	}
 	dedupKey := devinDedupKey(pre.launchToken, pre.sessionID, pre.toolUseID)
 
@@ -903,7 +1056,9 @@ func (a *DevinAdapter) HandleRegister(ctx context.Context, conn *daemon.Conn, p 
 		CheckBinding: func() bool {
 			return a.isBindingAndPolicyStillLive(pre.scope, pre.policyGen, pre.launchToken, pre.sessionID)
 		},
-		// CustomDecide runs under PermissionRegistry.mu -> a.mu (strict lock order).
+		// Round 3 §1: CustomDecide runs WITHOUT holding r.mu and WITHOUT writing
+		// a.decidedByReq / a.pendingDeliveries. All authoritative writes happen in
+		// OnCommitDecision under r.mu -> a.mu right before waking the hook.
 		CustomDecide: func(dp proto.PermissionDecideParams) (json.RawMessage, string, *proto.RPCError) {
 			behavior := strings.TrimSpace(dp.Behavior)
 			if behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
@@ -929,6 +1084,9 @@ func (a *DevinAdapter) HandleRegister(ctx context.Context, conn *daemon.Conn, p 
 			if !a.isBindingStillLive(pre.launchToken, pre.sessionID) {
 				return nil, "", &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: proto.PermissionReasonBindingLost}
 			}
+			if a.beforeDecideCommitHook != nil {
+				a.beforeDecideCommitHook()
+			}
 
 			var marker string
 			if behavior == proto.PermissionBehaviorDeny {
@@ -939,11 +1097,41 @@ func (a *DevinAdapter) HandleRegister(ctx context.Context, conn *daemon.Conn, p 
 			if err != nil {
 				return nil, "", &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
 			}
-			a.recordDecidedAndDelivery(
-				dp.ID, pre.scope, pre.peerPID, pre.launchToken, pre.sessionID,
-				pre.toolUseID, pre.toolName, toolInput, toolInputSHA, behavior,
-			)
 			return out, marker, nil
+		},
+		// Round 3 §1: Runs atomically under PermissionRegistry.mu -> a.mu right before
+		// finishLocked wakes resCh. Re-verifies full policy/gen/binding/allow eligibility
+		// and ONLY writes decided/pendingDeliveries on commit success.
+		OnCommitDecision: func(dp proto.PermissionDecideParams, behavior string) *proto.RPCError {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			sp := a.policies[pre.scope]
+			if ok, rsn := a.scopeEligibleLocked(sp); !ok {
+				return &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: rsn}
+			}
+			if sp.policyGen != pre.policyGen {
+				return &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: proto.PermissionReasonClosed}
+			}
+			if behavior == proto.PermissionBehaviorAllow && (pre.allowDisabled || !sp.allowPermitted) {
+				return &proto.RPCError{Code: proto.ErrNotSupported, Message: "web allow is disabled while other PermissionRequest hooks are configured"}
+			}
+			b, has := a.bindings[pre.launchToken]
+			if !has || b.Tombstoned {
+				return &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: proto.PermissionReasonBindingLost}
+			}
+			now := a.nowFn()
+			if (!pre.webSubmitDeadline.IsZero() && !now.Before(pre.webSubmitDeadline)) ||
+				(!pre.holdDeadline.IsZero() && !now.Before(pre.holdDeadline)) {
+				return &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: proto.PermissionReasonTimeout}
+			}
+			a.recordDecidedLocked(
+				dp.ID, pre.scope, pre.launchToken, pre.sessionID,
+				pre.toolUseID, pre.toolName, toolInput, toolInputSHA, behavior, now,
+			)
+			a.recordDeliveryLocked(
+				dp.ID, pre.scope, pre.peerPID, pre.launchToken, pre.sessionID, pre.toolUseID, now,
+			)
+			return nil
 		},
 		OnResolved: func(resInfo proto.PermissionRequestInfo, resReason, resBehavior string) {
 			if reqIDHolder == "" {
@@ -1063,22 +1251,34 @@ func (a *DevinAdapter) HandlePostToolUse(conn *daemon.Conn, p proto.DevinPostToo
 		toolResp = nil
 	}
 
-	key := devinDedupKey(pre.launchToken, pre.sessionID, pre.toolUseID)
+	// Round 3 §9: Use the exact unique request_id pinned during Phase 1 precheck;
+	// never re-lookup by reusable native call key in Phase 2.
+	reqID := strings.TrimSpace(pre.matchedReqID)
+	if reqID == "" {
+		return proto.DevinPostToolUseResult{OK: false}, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "unmanaged_call"}
+	}
 	a.mu.Lock()
 	sp := a.policies[pre.scope]
 	if ok, rsn := a.scopeEligibleLocked(sp); !ok {
 		a.mu.Unlock()
 		return proto.DevinPostToolUseResult{OK: false}, &proto.RPCError{Code: proto.ErrAlreadyResolved, Message: rsn}
 	}
-	dec, hasDec := a.decided[key]
-	if !hasDec {
-		a.mu.Unlock()
-		return proto.DevinPostToolUseResult{OK: false}, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "unmanaged_call"}
+	dec, hasDec := a.decidedByReq[reqID]
+	var decInput json.RawMessage
+	var decInputSHA string
+	if hasDec {
+		if dec.postConsumed {
+			a.mu.Unlock()
+			return proto.DevinPostToolUseResult{OK: false}, &proto.RPCError{Code: proto.ErrInvalidParams, Message: "duplicate_post_tool_use"}
+		}
+		dec.postConsumed = true
+		decInput = dec.toolInput
+		decInputSHA = dec.toolInputSHA
+	} else {
+		decInput = pre.matchedInput
+		decInputSHA = pre.matchedInputSHA
 	}
 	caps := effectiveScopeCaps(sp)
-	reqID := dec.requestID
-	decInput := dec.toolInput
-	decInputSHA := dec.toolInputSHA
 	a.mu.Unlock()
 
 	// Verify tool_input integrity (both raw JSON and canonical SHA-256 fallback for oversized inputs, P1-14).
@@ -1195,31 +1395,66 @@ func (a *DevinAdapter) consumePrecheck(conn *daemon.Conn, token, wantEvent strin
 	return pre, ""
 }
 
-func (a *DevinAdapter) recordDecidedAndDelivery(
-	reqID, scope string,
-	peerPID int,
-	launchToken, sessionID, toolUseID, toolName string,
+// findUniqueActiveDecidedLocked returns the unique unconsumed, unexpired
+// decided record for dedupKey. Returns nil with "unmanaged_call" if none exist,
+// or "ambiguous_call" if multiple active instances share the same native call key
+// (Round 3 §9).
+func (a *DevinAdapter) findUniqueActiveDecidedLocked(dedupKey string, now time.Time) (*devinDecidedRecord, string) {
+	ids := a.decidedByKey[dedupKey]
+	if len(ids) == 0 {
+		return nil, "unmanaged_call"
+	}
+	var active []*devinDecidedRecord
+	kept := ids[:0]
+	for _, id := range ids {
+		rec, ok := a.decidedByReq[id]
+		if !ok || now.Sub(rec.at) > devinDecidedRecordTTL {
+			continue
+		}
+		kept = append(kept, id)
+		if !rec.postConsumed {
+			active = append(active, rec)
+		}
+	}
+	if len(kept) == 0 {
+		delete(a.decidedByKey, dedupKey)
+	} else {
+		a.decidedByKey[dedupKey] = kept
+	}
+	if len(active) == 0 {
+		return nil, "unmanaged_call"
+	}
+	if len(active) > 1 {
+		return nil, "ambiguous_call"
+	}
+	return active[0], ""
+}
+
+func (a *DevinAdapter) recordDecidedLocked(
+	reqID, scope, launchToken, sessionID, toolUseID, toolName string,
 	toolInput json.RawMessage,
 	toolInputSHA, behavior string,
+	now time.Time,
 ) {
-	now := a.nowFn()
-	key := devinDedupKey(launchToken, sessionID, toolUseID)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.decided) >= maxDevinDecidedCache || len(a.pendingDeliveries) >= maxDevinDeliveries {
+	if reqID == "" {
+		return
+	}
+	if len(a.decidedByReq) >= maxDevinDecidedCache {
 		a.pruneLocked(now)
 	}
-	// Deterministic FIFO eviction if decided cache is still at cap (P1-14).
-	for len(a.decided) >= maxDevinDecidedCache && len(a.decidedOrder) > 0 {
-		oldest := a.decidedOrder[0]
+	for len(a.decidedByReq) >= maxDevinDecidedCache && len(a.decidedOrder) > 0 {
+		oldestID := a.decidedOrder[0]
 		a.decidedOrder = a.decidedOrder[1:]
-		delete(a.decided, oldest)
+		a.deleteDecidedByReqLocked(oldestID)
 	}
-	if _, existed := a.decided[key]; !existed {
-		a.decidedOrder = append(a.decidedOrder, key)
+	key := devinDedupKey(launchToken, sessionID, toolUseID)
+	if _, existed := a.decidedByReq[reqID]; !existed {
+		a.decidedOrder = append(a.decidedOrder, reqID)
+		a.decidedByKey[key] = append(a.decidedByKey[key], reqID)
 	}
-	a.decided[key] = &devinDecidedRecord{
+	a.decidedByReq[reqID] = &devinDecidedRecord{
 		requestID:    reqID,
+		dedupKey:     key,
 		scope:        scope,
 		launchToken:  launchToken,
 		sessionID:    sessionID,
@@ -1230,16 +1465,51 @@ func (a *DevinAdapter) recordDecidedAndDelivery(
 		behavior:     behavior,
 		at:           now,
 	}
-	if reqID != "" {
-		a.pendingDeliveries[reqID] = &devinPendingDelivery{
-			requestID:   reqID,
-			scope:       scope,
-			peerPID:     peerPID,
-			launchToken: launchToken,
-			sessionID:   sessionID,
-			toolUseID:   toolUseID,
-			at:          now,
+}
+
+func (a *DevinAdapter) deleteDecidedByReqLocked(reqID string) {
+	rec, ok := a.decidedByReq[reqID]
+	if !ok {
+		return
+	}
+	delete(a.decidedByReq, reqID)
+	ids := a.decidedByKey[rec.dedupKey]
+	if len(ids) == 0 {
+		return
+	}
+	kept := ids[:0]
+	for _, id := range ids {
+		if id != reqID {
+			kept = append(kept, id)
 		}
+	}
+	if len(kept) == 0 {
+		delete(a.decidedByKey, rec.dedupKey)
+	} else {
+		a.decidedByKey[rec.dedupKey] = kept
+	}
+}
+
+func (a *DevinAdapter) recordDeliveryLocked(
+	reqID, scope string,
+	peerPID int,
+	launchToken, sessionID, toolUseID string,
+	now time.Time,
+) {
+	if reqID == "" {
+		return
+	}
+	if len(a.pendingDeliveries) >= maxDevinDeliveries {
+		a.pruneLocked(now)
+	}
+	a.pendingDeliveries[reqID] = &devinPendingDelivery{
+		requestID:   reqID,
+		scope:       scope,
+		peerPID:     peerPID,
+		launchToken: launchToken,
+		sessionID:   sessionID,
+		toolUseID:   toolUseID,
+		at:          now,
 	}
 }
 
@@ -1281,16 +1551,16 @@ func (a *DevinAdapter) evictOldestBindingLocked() bool {
 func (a *DevinAdapter) pruneLocked(now time.Time) {
 	a.prunePrechecksLocked(now)
 	keptOrder := a.decidedOrder[:0]
-	for _, k := range a.decidedOrder {
-		v, ok := a.decided[k]
+	for _, id := range a.decidedOrder {
+		v, ok := a.decidedByReq[id]
 		if !ok {
 			continue
 		}
 		if now.Sub(v.at) > devinDecidedRecordTTL {
-			delete(a.decided, k)
+			a.deleteDecidedByReqLocked(id)
 			continue
 		}
-		keptOrder = append(keptOrder, k)
+		keptOrder = append(keptOrder, id)
 	}
 	a.decidedOrder = keptOrder
 

@@ -22,7 +22,9 @@ CREATE TABLE IF NOT EXISTS devin_approval_submissions (
     tool_input_hash TEXT NOT NULL DEFAULT '',
     command_summary TEXT NOT NULL DEFAULT '',
     behavior        TEXT NOT NULL,
-    submit_state    TEXT NOT NULL DEFAULT 'accepted', -- 'pending' | 'accepted' | 'failed'
+    submit_state    TEXT NOT NULL DEFAULT 'accepted', -- 'pending' | 'accepted' | 'unknown' | 'failed'
+    db_path         TEXT NOT NULL DEFAULT '',
+    revision        INTEGER NOT NULL DEFAULT 1,
     user_id         INTEGER NOT NULL DEFAULT 0,
     username        TEXT NOT NULL DEFAULT '',
     submitted_at    INTEGER NOT NULL
@@ -57,7 +59,7 @@ CREATE TABLE IF NOT EXISTS devin_approval_executions (
     request_id        TEXT NOT NULL,
     agent_session     TEXT NOT NULL DEFAULT '',
     tool_use_id       TEXT NOT NULL DEFAULT '',
-    outcome           TEXT NOT NULL DEFAULT '', -- 'completed' | 'failed' | 'background' | 'input_mismatch' | 'rejected_web' | 'unknown'
+    outcome           TEXT NOT NULL DEFAULT '', -- 'completed' | 'failed' | 'background' | 'state_conflict' | 'input_mismatch' | 'rejected_web' | 'unknown'
     exit_code         INTEGER,
     background_id     TEXT NOT NULL DEFAULT '',
     tool_call_state   TEXT NOT NULL DEFAULT '',
@@ -109,6 +111,11 @@ CREATE TABLE IF NOT EXISTS devin_launch_bindings (
     web_session_id  TEXT NOT NULL DEFAULT '',
     devin_version   TEXT NOT NULL DEFAULT '',
     config_hash     TEXT NOT NULL DEFAULT '',
+    proc_bound      INTEGER NOT NULL DEFAULT 0,
+    devin_pid       INTEGER NOT NULL DEFAULT 0,
+    devin_start     TEXT NOT NULL DEFAULT '',
+    acp_pid         INTEGER NOT NULL DEFAULT 0,
+    acp_start       TEXT NOT NULL DEFAULT '',
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
 );

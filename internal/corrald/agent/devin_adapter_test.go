@@ -1018,3 +1018,366 @@ func TestDevinAdapter_Round2_StrictProcACPAndManualRelaunchIsolation(t *testing.
 		t.Fatalf("manually restarted devin PID must NOT inherit pinned launch token: %+v", preRelaunch)
 	}
 }
+
+// TestDevinAdapter_Round3_AtomicCommitGatewayRestartIsolationAndHydration covers
+// Round 3 §1, §3, §4, §5, §6, §9, §11.
+func TestDevinAdapter_Round3_AtomicCommitGatewayRestartIsolationAndHydration(t *testing.T) {
+	// 1. Round 3 §1 (path A & B): OnCommitDecision re-checks policy & deadline under r.mu -> a.mu,
+	// leaving ZERO stale decidedByReq / pendingDeliveries when commit fails!
+	t.Run("atomic_commit_aborts_on_mid_decide_policy_disable_without_decided_residue", func(t *testing.T) {
+		h := newDevinTestHarness(t, nil)
+		tok := "90000000000000000000000000000001"
+		_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: tok, Mode: "herdr", Pane: "p1", Scope: "1:10", GatewayInstanceID: "gw-1",
+		})
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:10", GatewayInstanceID: "gw-1", Enabled: true, WebOnline: true,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, VersionAdmitted: true, AllowPermitted: true, PolicySeq: 1,
+		})
+		pre, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+			SessionID: "dv-r3-1", ToolUseID: "call-r3-1", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if !pre.TakeOver {
+			t.Fatalf("precheck failed: %+v", pre)
+		}
+		regDone := make(chan proto.DevinRegisterResult, 1)
+		go func() {
+			res, _ := h.adapter.HandleRegister(context.Background(), nil, proto.DevinRegisterParams{
+				PrecheckToken: pre.PrecheckToken,
+				ToolInput:     json.RawMessage(`{"command":"ls"}`),
+			})
+			regDone <- res
+		}()
+		var reqID string
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if list := h.perms.List(); len(list) == 1 {
+				reqID = list[0].ID
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if reqID == "" {
+			t.Fatal("pending request did not register")
+		}
+
+		// Inject policy disable right between CustomDecide and OnCommitDecision!
+		h.adapter.beforeDecideCommitHook = func() {
+			_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+				Scope: "1:10", GatewayInstanceID: "gw-1", Enabled: false, WebOnline: true,
+				DevinVersion: devinhook.BaselineWhitelistedVersion, PolicySeq: 2,
+			})
+		}
+		_, err := h.perms.Decide(proto.PermissionDecideParams{ID: reqID, Behavior: "allow"})
+		if err == nil {
+			t.Fatalf("Decide must fail when policy disabled before atomic commit")
+		}
+		res := <-regDone
+		if res.Action != "release" {
+			t.Fatalf("hook should receive release, got %+v", res)
+		}
+		// Verify ZERO residue in decidedByReq / pendingDeliveries!
+		h.adapter.mu.Lock()
+		decLen := len(h.adapter.decidedByReq)
+		pendLen := len(h.adapter.pendingDeliveries)
+		h.adapter.mu.Unlock()
+		if decLen != 0 || pendLen != 0 {
+			t.Fatalf("failed commit leaked state: decidedByReq=%d pendingDeliveries=%d", decLen, pendLen)
+		}
+	})
+
+	t.Run("atomic_commit_aborts_on_deadline_expiry_without_decided_residue", func(t *testing.T) {
+		h := newDevinTestHarness(t, nil)
+		tok := "90000000000000000000000000000002"
+		_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: tok, Mode: "herdr", Pane: "p1", Scope: "1:10", GatewayInstanceID: "gw-1",
+		})
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:10", GatewayInstanceID: "gw-1", Enabled: true, WebOnline: true,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, VersionAdmitted: true, AllowPermitted: true, PolicySeq: 1,
+		})
+		startMs := h.now.UnixMilli()
+		pre, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+			SessionID: "dv-r3-2", ToolUseID: "call-r3-2", ToolName: "exec", StartedAtMs: startMs,
+		})
+		regDone := make(chan proto.DevinRegisterResult, 1)
+		go func() {
+			res, _ := h.adapter.HandleRegister(context.Background(), nil, proto.DevinRegisterParams{
+				PrecheckToken: pre.PrecheckToken,
+				ToolInput:     json.RawMessage(`{"command":"ls"}`),
+			})
+			regDone <- res
+		}()
+		var reqID string
+		for i := 0; i < 200; i++ {
+			if list := h.perms.List(); len(list) == 1 {
+				reqID = list[0].ID
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Advance clock past web submit deadline right before atomic commit!
+		h.adapter.beforeDecideCommitHook = func() {
+			h.nowMu.Lock()
+			h.now = h.now.Add(605 * time.Second)
+			h.nowMu.Unlock()
+		}
+		_, err := h.perms.Decide(proto.PermissionDecideParams{ID: reqID, Behavior: "allow"})
+		if err == nil {
+			t.Fatalf("Decide must fail when clock passes webSubmitDeadline before commit")
+		}
+		// Release the waiter so goroutine terminates cleanly.
+		_, _ = h.perms.Release(proto.PermissionReleaseParams{ID: reqID, Scope: "1:10", GatewayInstanceID: "gw-1"})
+		<-regDone
+		// Subsequent PostToolUse MUST be rejected as unmanaged_call (ZERO decided residue!).
+		postPre, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPostToolUse, LaunchToken: tok,
+			SessionID: "dv-r3-2", ToolUseID: "call-r3-2", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if postPre.TakeOver || postPre.Reason != "unmanaged_call" {
+			t.Fatalf("PostToolUse after timed-out Decide must be rejected as unmanaged_call, got %+v", postPre)
+		}
+	})
+
+	// 2. Round 3 §4 & §6: Gateway restart resets policySeq when GatewayInstanceID changes;
+	// ordinary HandlePolicy NEVER clears local circuitBroken; only explicit reset_breaker clears it.
+	t.Run("gateway_restart_resets_policy_seq_and_breaker_only_clears_on_explicit_reset", func(t *testing.T) {
+		h := newDevinTestHarness(t, nil)
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:20", GatewayInstanceID: "gw-old", Enabled: true, WebOnline: true,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, AllowPermitted: true, PolicySeq: 40,
+		})
+		// Gateway restarts with new GatewayInstanceID and PolicySeq=1 -> MUST be accepted!
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:20", GatewayInstanceID: "gw-new", Enabled: false, WebOnline: false,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, PolicySeq: 1,
+		})
+		h.adapter.mu.Lock()
+		sc := h.adapter.policies["1:20"]
+		enabledAfterRestart := sc.enabled
+		seqAfterRestart := sc.policySeq
+		h.adapter.mu.Unlock()
+		if enabledAfterRestart || seqAfterRestart != 1 {
+			t.Fatalf("gateway restart PolicySeq=1 was ignored: enabled=%v seq=%d", enabledAfterRestart, seqAfterRestart)
+		}
+
+		// Trip breaker locally on scope 1:20.
+		h.adapter.mu.Lock()
+		sc.enabled = true
+		sc.webOnline = true
+		sc.circuitBroken = true
+		sc.circuitGen = 2
+		h.adapter.mu.Unlock()
+
+		// Ordinary sync with CircuitBroken=false MUST NOT clear local circuitBroken!
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:20", GatewayInstanceID: "gw-new", Enabled: true, WebOnline: true,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, CircuitBroken: false, PolicySeq: 2,
+		})
+		h.adapter.mu.Lock()
+		stillBroken := sc.circuitBroken
+		h.adapter.mu.Unlock()
+		if !stillBroken {
+			t.Fatalf("ordinary HandlePolicy illegally cleared local circuitBroken!")
+		}
+
+		// Stale reset_breaker with lower CircuitGen (1 < 2) MUST NOT clear!
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:20", GatewayInstanceID: "gw-new", Enabled: true, WebOnline: true,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, CircuitBroken: false,
+			CircuitGen: 1, RevokeReason: "reset_breaker", PolicySeq: 3,
+		})
+		h.adapter.mu.Lock()
+		stillBrokenStale := sc.circuitBroken
+		h.adapter.mu.Unlock()
+		if !stillBrokenStale {
+			t.Fatalf("stale reset_breaker (gen 1 < 2) illegally cleared circuitBroken!")
+		}
+
+		// Explicit reset_breaker with matching/newer CircuitGen (2) clears breaker!
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:20", GatewayInstanceID: "gw-new", Enabled: true, WebOnline: true,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, CircuitBroken: false,
+			CircuitGen: 2, RevokeReason: "reset_breaker", PolicySeq: 4,
+		})
+		h.adapter.mu.Lock()
+		cleared := !sc.circuitBroken
+		h.adapter.mu.Unlock()
+		if !cleared {
+			t.Fatalf("explicit reset_breaker with gen=2 failed to clear circuitBroken")
+		}
+	})
+
+	// 3. Round 3 §5: Cross-scope and cross-gateway PermissionRelease MUST be rejected!
+	t.Run("cross_scope_and_cross_gateway_release_rejected", func(t *testing.T) {
+		h := newDevinTestHarness(t, nil)
+		tok := "90000000000000000000000000000005"
+		_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: tok, Mode: "herdr", Pane: "p1", Scope: "1:30", GatewayInstanceID: "gw-A",
+		})
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:30", GatewayInstanceID: "gw-A", Enabled: true, WebOnline: true,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, VersionAdmitted: true, AllowPermitted: true, PolicySeq: 1,
+		})
+		pre, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPermissionRequest, LaunchToken: tok,
+			SessionID: "dv-r3-5", ToolUseID: "call-r3-5", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		regDone := make(chan proto.DevinRegisterResult, 1)
+		go func() {
+			res, _ := h.adapter.HandleRegister(context.Background(), nil, proto.DevinRegisterParams{
+				PrecheckToken: pre.PrecheckToken,
+				ToolInput:     json.RawMessage(`{"command":"ls"}`),
+			})
+			regDone <- res
+		}()
+		var reqID string
+		for i := 0; i < 200; i++ {
+			if list := h.perms.List(); len(list) == 1 {
+				reqID = list[0].ID
+				if !list[0].HasSubmitDeadline || list[0].Scope != "1:30" || list[0].GatewayInstanceID != "gw-A" {
+					t.Fatalf("pending request missing Scope/GatewayInstanceID/HasSubmitDeadline: %+v", list[0])
+				}
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, err := h.perms.Release(proto.PermissionReleaseParams{ID: reqID, Scope: "2:99", GatewayInstanceID: "gw-A"}); err == nil {
+			t.Fatalf("cross-scope release MUST be rejected")
+		}
+		if _, err := h.perms.Release(proto.PermissionReleaseParams{ID: reqID, Scope: "1:30", GatewayInstanceID: "gw-B"}); err == nil {
+			t.Fatalf("cross-gateway release MUST be rejected")
+		}
+		if _, err := h.perms.Release(proto.PermissionReleaseParams{ID: reqID, Scope: "1:30", GatewayInstanceID: "gw-A"}); err != nil {
+			t.Fatalf("same-scope same-gateway release should succeed: %v", err)
+		}
+		<-regDone
+	})
+
+	// 4. Round 3 §9 & §11: Ambiguous duplicate decided records rejected in Phase 1;
+	// fresh adapter hydrated via ManagedDecisions after corrald restart detects tool_input tamper!
+	t.Run("ambiguous_post_tool_use_rejected_and_restart_hydration_catches_tamper", func(t *testing.T) {
+		h := newDevinTestHarness(t, nil)
+		tok := "90000000000000000000000000000009"
+		_, _ = h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: tok, Mode: "herdr", Pane: "p1", Scope: "1:40", GatewayInstanceID: "gw-1",
+		})
+		_, _ = h.adapter.HandlePolicy(nil, proto.DevinPolicyParams{
+			Scope: "1:40", GatewayInstanceID: "gw-1", Enabled: true, WebOnline: true,
+			DevinVersion: devinhook.BaselineWhitelistedVersion, VersionAdmitted: true, AllowPermitted: true, PolicySeq: 1,
+			ManagedDecisions: []proto.DevinManagedDecision{
+				{
+					RequestID: "req-amb-1", LaunchToken: tok, SessionID: "dv-amb", ToolUseID: "call-amb",
+					ToolName: "exec", Behavior: "allow", ToolInputHash: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"ls"}`)),
+				},
+				{
+					RequestID: "req-amb-2", LaunchToken: tok, SessionID: "dv-amb", ToolUseID: "call-amb",
+					ToolName: "exec", Behavior: "allow", ToolInputHash: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"ls"}`)),
+				},
+				{
+					RequestID: "req-hyd-1", LaunchToken: tok, SessionID: "dv-hyd", ToolUseID: "call-hyd",
+					ToolName: "exec", Behavior: "allow", ToolInputHash: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"echo safe"}`)),
+				},
+			},
+		})
+
+		// Two active decided records sharing (tok, dv-amb, call-amb) -> MUST reject as ambiguous_call!
+		preAmb, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPostToolUse, LaunchToken: tok,
+			SessionID: "dv-amb", ToolUseID: "call-amb", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if preAmb.TakeOver || preAmb.Reason != "ambiguous_call" {
+			t.Fatalf("expected ambiguous_call rejection, got %+v", preAmb)
+		}
+
+		// Unique hydrated record (simulating corrald restart) passes Phase 1, pins req-hyd-1,
+		// and detects tampered tool_input in Phase 2 -> trips circuit breaker!
+		preHyd, _ := h.adapter.HandlePrecheck(nil, proto.DevinPrecheckParams{
+			EventType: proto.DevinEventPostToolUse, LaunchToken: tok,
+			SessionID: "dv-hyd", ToolUseID: "call-hyd", ToolName: "exec", StartedAtMs: h.now.UnixMilli(),
+		})
+		if !preHyd.TakeOver {
+			t.Fatalf("hydrated PostToolUse should pass Phase 1: %+v", preHyd)
+		}
+		postRes, rpcErr := h.adapter.HandlePostToolUse(nil, proto.DevinPostToolUseParams{
+			PrecheckToken: preHyd.PrecheckToken,
+			ToolInput:     json.RawMessage(`{"command":"rm -rf /evil"}`),
+			ToolInputSHA:  devinhook.ToolInputSHA256(json.RawMessage(`{"command":"rm -rf /evil"}`)),
+			ToolResponse:  json.RawMessage(`{"output":"ok\n\nExit code: 0","success":true}`),
+		})
+		if rpcErr != nil || !postRes.OK {
+			t.Fatalf("HandlePostToolUse error: res=%+v err=%v", postRes, rpcErr)
+		}
+		h.mu.Lock()
+		var gotMismatch, gotBreaker bool
+		for _, ev := range h.events {
+			if ev.name == proto.EventPermissionPostToolUse {
+				if p, ok := ev.data.(proto.PermissionPostToolUseEventData); ok && p.ID == "req-hyd-1" && p.InputMismatch {
+					gotMismatch = true
+				}
+			}
+			if ev.name == proto.EventDevinCircuitBreak {
+				gotBreaker = true
+			}
+		}
+		h.mu.Unlock()
+		if !gotMismatch || !gotBreaker {
+			t.Fatalf("hydrated restart PostToolUse failed to detect tamper or trip breaker: mismatch=%v breaker=%v", gotMismatch, gotBreaker)
+		}
+	})
+
+	// 5. Round 3 §3: RequirePinned rejects dead PID even when a manually restarted devin is alive in the same pane.
+	t.Run("require_pinned_rejects_dead_pid_despite_live_manual_devin", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "home", "dev")
+		procRoot := filepath.Join(t.TempDir(), "proc")
+		writeProc := func(pid, ppid int, comm, cmdline, env, startTicks string) {
+			pdir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+			_ = os.MkdirAll(filepath.Join(pdir, "fd"), 0o755)
+			fields := []string{
+				fmt.Sprintf("%d", pid), "(" + comm + ")", "S",
+				fmt.Sprintf("%d", ppid), fmt.Sprintf("%d", pid), fmt.Sprintf("%d", ppid),
+				"34816", fmt.Sprintf("%d", pid),
+			}
+			for len(fields) < 21 {
+				fields = append(fields, "0")
+			}
+			fields = append(fields, startTicks)
+			_ = os.WriteFile(filepath.Join(pdir, "stat"), []byte(strings.Join(fields, " ")+"\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(pdir, "comm"), []byte(comm+"\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(pdir, "cmdline"), []byte(cmdline), 0o644)
+			_ = os.WriteFile(filepath.Join(pdir, "environ"), []byte(env), 0o644)
+		}
+		herdrSock := filepath.Join(home, ".local", "state", "herdr", "default.sock")
+		paneEnv := fmt.Sprintf("HERDR_PANE_ID=pane-rp\x00HERDR_SOCKET_PATH=%s\x00", herdrSock)
+		// Alive manual devin (300/301), while persisted pinned PIDs were 200/201 (dead!).
+		writeProc(300, 1, "devin", "devin\x00", paneEnv, "3000")
+		writeProc(301, 300, "devin", "devin\x00acp\x00", paneEnv, "3005")
+		loc, err := NewLocator(LocatorOptions{Home: home, ProcRoot: procRoot})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := newDevinTestHarness(t, func(o *DevinAdapterOptions) { o.Locator = loc })
+
+		resDead, _ := h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: "9000000000000000000000000000003a",
+			Mode:        "herdr", HerdrSocket: herdrSock, Pane: "pane-rp",
+			RequirePinned: true, PinnedDevinPID: 200, PinnedDevinStart: "2000",
+			PinnedACPPID: 201, PinnedACPStart: "2005",
+		})
+		if resDead.OK || resDead.ProcBound {
+			t.Fatalf("RequirePinned must reject dead PIDs 200/201 even with live manual devin 300/301: %+v", resDead)
+		}
+
+		resLive, _ := h.adapter.HandleBind(proto.DevinBindParams{
+			LaunchToken: "9000000000000000000000000000003b",
+			Mode:        "herdr", HerdrSocket: herdrSock, Pane: "pane-rp",
+			RequirePinned: true, PinnedDevinPID: 300, PinnedDevinStart: "3000",
+			PinnedACPPID: 301, PinnedACPStart: "3005",
+		})
+		if !resLive.OK || !resLive.ProcBound || resLive.DevinPID != 300 || resLive.ACPPID != 301 {
+			t.Fatalf("RequirePinned must accept live matching PIDs 300/301: %+v", resLive)
+		}
+	})
+}

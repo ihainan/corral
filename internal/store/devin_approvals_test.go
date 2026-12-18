@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/ihainan/corral/internal/devinhook"
 )
@@ -361,5 +362,182 @@ func TestDevinApprovalRound2_InstanceIsolationAtomicMergeAndCircuitGen(t *testin
 	}
 	if gone, _ := s.GetDevinLaunchBinding(ctx, "tok-durable-1"); gone != nil {
 		t.Fatalf("expected deleted binding to be nil")
+	}
+}
+
+// TestDevinApprovalRound3_SQLMonotonicityRevisionsAndStrictBreakerReset covers
+// Round 3 §3, §6, §8, §10, §11, §13, §17.
+func TestDevinApprovalRound3_SQLMonotonicityRevisionsAndStrictBreakerReset(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	exit0, exit2 := 0, 2
+
+	// 1. Round 3 §10 Sequence A: completed@200 -> state_conflict@201 (failed) overwrites & renders allow_delivered:unknown!
+	_, _, err = s.RecordDevinSubmission(ctx, DevinApprovalSubmission{
+		SessionID: "ws-r3", OwnerID: 1, HostID: 55, Pane: "p1", DBPath: "/home/dev/.local/share/devin/cli/sessions/sessions.db",
+		AgentSession: "sess-r3", RequestID: "req-seq-a", ToolUseID: "call-a",
+		Behavior: "allow", ToolInputHash: "sha-a", SubmittedAt: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.RecordDevinDelivery(ctx, DevinApprovalDelivery{HostID: 55, RequestID: "req-seq-a", Status: DevinDeliveryDelivered, DeliveredAt: 150})
+	_ = s.UpsertDevinExecution(ctx, DevinApprovalExecution{
+		HostID: 55, RequestID: "req-seq-a", AgentSession: "sess-r3", ToolUseID: "call-a",
+		Outcome: DevinOutcomeCompleted, ExitCode: &exit0, UpdatedAt: 200,
+	})
+	_ = s.UpsertDevinExecution(ctx, DevinApprovalExecution{
+		HostID: 55, RequestID: "req-seq-a", AgentSession: "sess-r3", ToolUseID: "call-a",
+		Outcome: DevinOutcomeStateConflict, ToolCallState: "failed", UpdatedAt: 201,
+	})
+	recA, err := s.GetDevinApprovalRecord(ctx, 55, "req-seq-a", "", "")
+	if err != nil || recA == nil || recA.Execution == nil {
+		t.Fatalf("GetDevinApprovalRecord seq-a: %+v err=%v", recA, err)
+	}
+	if recA.Execution.Outcome != DevinOutcomeStateConflict || recA.Execution.ExitCode != nil || recA.Execution.ToolCallState != "failed" {
+		t.Fatalf("seq A must overwrite completed with state_conflict: %+v", recA.Execution)
+	}
+	if rA := recA.ToApprovalReceipt(); rA.Verdict != "allow_delivered" || rA.ChoiceLabel != "allow_delivered:unknown" {
+		t.Fatalf("state_conflict must render as allow_delivered:unknown, got %+v", rA)
+	}
+	if recA.Submission.DBPath != "/home/dev/.local/share/devin/cli/sessions/sessions.db" {
+		t.Fatalf("DBPath not persisted on submission: %q", recA.Submission.DBPath)
+	}
+
+	// 2. Round 3 §10 Sequence B: completed@100 -> unknown@300 -> failed@200.
+	// Low-rank unknown@300 MUST NOT advance updated_at to 300 or overwrite tool_call_state,
+	// so failed@200 (200 >= 100) MUST still win!
+	_, _, _ = s.RecordDevinSubmission(ctx, DevinApprovalSubmission{
+		SessionID: "ws-r3", OwnerID: 1, HostID: 55, Pane: "p1",
+		AgentSession: "sess-r3", RequestID: "req-seq-b", ToolUseID: "call-b",
+		Behavior: "allow", SubmittedAt: 50,
+	})
+	_ = s.UpsertDevinExecution(ctx, DevinApprovalExecution{
+		HostID: 55, RequestID: "req-seq-b", AgentSession: "sess-r3", ToolUseID: "call-b",
+		Outcome: DevinOutcomeCompleted, ExitCode: &exit0, ToolCallState: "completed", UpdatedAt: 100,
+	})
+	_ = s.UpsertDevinExecution(ctx, DevinApprovalExecution{
+		HostID: 55, RequestID: "req-seq-b", AgentSession: "sess-r3", ToolUseID: "call-b",
+		Outcome: DevinOutcomeUnknown, ToolCallState: "stale_unknown", UpdatedAt: 300,
+	})
+	recBMid, _ := s.GetDevinApprovalRecord(ctx, 55, "req-seq-b", "", "")
+	if recBMid.Execution.UpdatedAt != 100 || recBMid.Execution.ToolCallState != "completed" {
+		t.Fatalf("losing unknown@300 polluted updated_at or tool_call_state: %+v", recBMid.Execution)
+	}
+	_ = s.UpsertDevinExecution(ctx, DevinApprovalExecution{
+		HostID: 55, RequestID: "req-seq-b", AgentSession: "sess-r3", ToolUseID: "call-b",
+		Outcome: DevinOutcomeFailed, ExitCode: &exit2, ToolCallState: "failed", UpdatedAt: 200,
+	})
+	recBEnd, _ := s.GetDevinApprovalRecord(ctx, 55, "req-seq-b", "", "")
+	if recBEnd.Execution.Outcome != DevinOutcomeFailed || recBEnd.Execution.ExitCode == nil || *recBEnd.Execution.ExitCode != 2 || recBEnd.Execution.UpdatedAt != 200 {
+		t.Fatalf("seq B failed@200 must win over completed@100 after losing unknown@300: %+v", recBEnd.Execution)
+	}
+
+	// 3. Round 3 §10 Sequence C: input_mismatch@300 -> input_mismatch@100 keeps updated_at=300 (no backward timestamp).
+	_, _, _ = s.RecordDevinSubmission(ctx, DevinApprovalSubmission{
+		SessionID: "ws-r3", OwnerID: 1, HostID: 55, Pane: "p1",
+		AgentSession: "sess-r3", RequestID: "req-seq-c", ToolUseID: "call-c",
+		Behavior: "allow", SubmittedAt: 50,
+	})
+	_ = s.UpsertDevinExecution(ctx, DevinApprovalExecution{
+		HostID: 55, RequestID: "req-seq-c", AgentSession: "sess-r3", ToolUseID: "call-c",
+		Outcome: DevinOutcomeInputMismatch, InputMismatch: true, UpdatedAt: 300,
+	})
+	_ = s.UpsertDevinExecution(ctx, DevinApprovalExecution{
+		HostID: 55, RequestID: "req-seq-c", AgentSession: "sess-r3", ToolUseID: "call-c",
+		Outcome: DevinOutcomeInputMismatch, InputMismatch: true, UpdatedAt: 100,
+	})
+	recC, _ := s.GetDevinApprovalRecord(ctx, 55, "req-seq-c", "", "")
+	if !recC.Execution.InputMismatch || recC.Execution.UpdatedAt != 300 {
+		t.Fatalf("seq C input_mismatch timestamp regressed: %+v", recC.Execution)
+	}
+
+	// 4. Round 3 §17: Strict monotonic Revision increment on every layer mutation.
+	_, _, _ = s.RecordDevinSubmission(ctx, DevinApprovalSubmission{
+		SessionID: "ws-r3", OwnerID: 1, HostID: 55, Pane: "p1",
+		AgentSession: "sess-r3", RequestID: "req-rev", ToolUseID: "call-rev",
+		Behavior: "allow", SubmitState: DevinSubmitPending, SubmittedAt: 10,
+	})
+	r1, _ := s.GetDevinApprovalRecord(ctx, 55, "req-rev", "", "")
+	if r1.Submission.Revision != 1 || r1.ToApprovalReceipt().ReceiptVersion != 1 {
+		t.Fatalf("initial revision = %d / receiptVersion=%d, want 1", r1.Submission.Revision, r1.ToApprovalReceipt().ReceiptVersion)
+	}
+	_ = s.FinalizeDevinSubmission(ctx, 55, "req-rev", DevinSubmitUnknown)
+	r2, _ := s.GetDevinApprovalRecord(ctx, 55, "req-rev", "", "")
+	if r2.Submission.Revision != 2 || r2.Submission.SubmitState != DevinSubmitUnknown {
+		t.Fatalf("after FinalizeDevinSubmission(unknown): rev=%d state=%q", r2.Submission.Revision, r2.Submission.SubmitState)
+	}
+	_ = s.RecordDevinDelivery(ctx, DevinApprovalDelivery{HostID: 55, RequestID: "req-rev", Status: DevinDeliveryDelivered, DeliveredAt: 12})
+	r3, _ := s.GetDevinApprovalRecord(ctx, 55, "req-rev", "", "")
+	if r3.Submission.Revision != 3 || r3.ToApprovalReceipt().ReceiptVersion != 3 {
+		t.Fatalf("after RecordDevinDelivery: rev=%d receiptVer=%d, want 3", r3.Submission.Revision, r3.ToApprovalReceipt().ReceiptVersion)
+	}
+	_ = s.UpsertDevinExecution(ctx, DevinApprovalExecution{
+		HostID: 55, RequestID: "req-rev", AgentSession: "sess-r3", ToolUseID: "call-rev",
+		Outcome: DevinOutcomeCompleted, ExitCode: &exit0, UpdatedAt: 13,
+	})
+	r4, _ := s.GetDevinApprovalRecord(ctx, 55, "req-rev", "", "")
+	if r4.Submission.Revision != 4 || r4.ToApprovalReceipt().ReceiptVersion != 4 {
+		t.Fatalf("after UpsertDevinExecution: rev=%d receiptVer=%d, want 4", r4.Submission.Revision, r4.ToApprovalReceipt().ReceiptVersion)
+	}
+
+	// 5. Round 3 §6: ResetHostDevinCircuitBreaker strictly rejects expectedGen <= 0!
+	_ = s.SetHostDevinEnabled(ctx, 1, 56, true, true, false, "3000.17.20")
+	_ = s.TripHostDevinCircuitBreaker(ctx, 1, 56, "tamper")
+	okZero, curGen, err := s.ResetHostDevinCircuitBreaker(ctx, 1, 56, 0)
+	if err == nil || okZero || curGen != 1 {
+		t.Fatalf("expectedGen=0 must return error and refuse reset: ok=%v curGen=%d err=%v", okZero, curGen, err)
+	}
+	stStillBroken, _, _ := s.GetHostDevinApprovalState(ctx, 1, 56)
+	if !stStillBroken.CircuitBroken {
+		t.Fatalf("expectedGen=0 illegally cleared circuit_broken!")
+	}
+	okMatch, _, err := s.ResetHostDevinCircuitBreaker(ctx, 1, 56, 1)
+	if err != nil || !okMatch {
+		t.Fatalf("matching expectedGen=1 must succeed: ok=%v err=%v", okMatch, err)
+	}
+
+	// 6. Round 3 §3, §11, §13: Persisted proc pinning, touch renewal, and in-flight managed decisions query.
+	if err := s.SaveDevinLaunchBinding(ctx, DevinLaunchBindingRecord{
+		LaunchToken: "tok-pin-r3", OwnerID: 1, HostID: 55, Mode: "herdr", Pane: "p1", WebSessionID: "ws-r3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateDevinLaunchBindingProc(ctx, "tok-pin-r3", 200, "2000", 201, "2005"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TouchDevinLaunchBinding(ctx, "tok-pin-r3"); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := s.GetDevinLaunchBinding(ctx, "tok-pin-r3")
+	if err != nil || pinned == nil || !pinned.ProcBound || pinned.DevinPID != 200 || pinned.ACPPID != 201 {
+		t.Fatalf("persisted proc pin mismatch: %+v err=%v", pinned, err)
+	}
+	// In-flight submission (no execution row yet) returned for corrald restart hydration.
+	_, _, _ = s.RecordDevinSubmission(ctx, DevinApprovalSubmission{
+		SessionID: "ws-r3", OwnerID: 1, HostID: 55, Pane: "p1",
+		AgentSession: "sess-r3", RequestID: "req-inflight", ToolUseID: "call-inflight",
+		Behavior: "allow", ToolInputHash: "sha-inflight", SubmitState: DevinSubmitAccepted,
+		SubmittedAt: time.Now().UnixMilli(),
+	})
+	inFlight, err := s.ListInFlightDevinSubmissionsForHost(ctx, 1, 55, time.Now().Add(-time.Hour).UnixMilli(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundInFlight := false
+	for _, sub := range inFlight {
+		if sub.RequestID == "req-inflight" {
+			foundInFlight = true
+		}
+		if sub.RequestID == "req-seq-a" {
+			t.Fatalf("already-executed submission req-seq-a must not appear in ListInFlightDevinSubmissionsForHost")
+		}
+	}
+	if !foundInFlight {
+		t.Fatalf("expected req-inflight in ListInFlightDevinSubmissionsForHost, got %+v", inFlight)
 	}
 }

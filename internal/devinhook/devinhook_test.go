@@ -331,6 +331,86 @@ func TestStrictOwnershipMatchingEmptyExistingFileAndExactVersionTokens(t *testin
 	}
 }
 
+func TestRound3_HookOwnershipTimeoutOrcaPathStateConflictAndVersionParity(t *testing.T) {
+	// Round 3 §7: Customized timeout on Corral hook command is NOT owned by Corral,
+	// MUST NOT be removed on Uninstall, and MUST disable web Allow (HasOtherPermissionHooks=true).
+	binPath := "/home/dev/.local/lib/corral/corrald"
+	permCmd, err := BuildHookCommand(binPath, SubcommandPermissionRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postCmd, err := BuildHookCommand(binPath, SubcommandPostToolUse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Raw type with surrounding spaces (" command ") MUST be rejected as non-command.
+	// Arbitrary user path /tmp/devin-hook.sh or /home/dev/custom/devin-hook.sh MUST NOT be treated as safe Orca hook.
+	fakeOrcaNonStd := `if [ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] && [ -f '/home/dev/custom/devin-hook.sh' ] && [ -r '/home/dev/custom/devin-hook.sh' ] && [ -x '/home/dev/custom/devin-hook.sh' ]; then /bin/sh '/home/dev/custom/devin-hook.sh'; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi`
+	if IsKnownNonRewritingHookCommand(fakeOrcaNonStd) {
+		t.Fatalf("non-standard path /home/dev/custom/devin-hook.sh must NOT match IsKnownNonRewritingHookCommand")
+	}
+	realOrca := `if [ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] && [ -f '/home/dev/.orca/agent-hooks/devin-hook.sh' ] && [ -r '/home/dev/.orca/agent-hooks/devin-hook.sh' ] && [ -x '/home/dev/.orca/agent-hooks/devin-hook.sh' ]; then /bin/sh '/home/dev/.orca/agent-hooks/devin-hook.sh'; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi`
+	if !IsKnownNonRewritingHookCommand(realOrca) {
+		t.Fatalf("standard /home/dev/.orca/agent-hooks/devin-hook.sh must match IsKnownNonRewritingHookCommand")
+	}
+
+	cfg := []byte(`{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {"type": "command", "command": ` + string(mustMarshalJSON(t, permCmd)) + `, "timeout": 60},
+          {"type": " command ", "command": ` + string(mustMarshalJSON(t, permCmd)) + `, "timeout": 720},
+          {"type": "command", "command": ` + string(mustMarshalJSON(t, fakeOrcaNonStd)) + `, "timeout": 10}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {"type": "command", "command": ` + string(mustMarshalJSON(t, postCmd)) + `, "timeout": 120}
+        ]
+      }
+    ]
+  }
+}`)
+	insp := InspectFile(cfg, true)
+	if insp.PermissionRequestHasOwn || insp.PostToolUseHasOwn {
+		t.Fatalf("modified timeout or padded type must not be classified as Corral-owned: %+v", insp)
+	}
+	if !insp.HasOtherPermissionHooks {
+		t.Fatalf("expected HasOtherPermissionHooks=true for modified timeout / padded type / custom devin-hook.sh")
+	}
+	if outUn, changed, err := UninstallFile(cfg, true); err != nil || changed {
+		t.Fatalf("UninstallFile must preserve modified-timeout and padded-type entries: changed=%v err=%v out=%s", changed, err, string(outUn))
+	}
+
+	// Round 3 §10: ReconcileOutcomeWithToolCallState converts completed + failed -> state_conflict!
+	exit0 := 0
+	rec := ReconcileOutcomeWithToolCallState(PostToolUseOutcome{Kind: "completed", ExitCode: &exit0}, "failed")
+	if rec.Kind != "state_conflict" || rec.ExitCode != nil {
+		t.Fatalf("completed + tool_call_state=failed must yield state_conflict with nil ExitCode, got %+v", rec)
+	}
+
+	// Round 3 §18: Shared version parsing parity (including optional leading v/V).
+	for _, tc := range []struct {
+		raw       string
+		wantParse string
+		wantWL    bool
+	}{
+		{"devin v3000.17.20", "3000.17.20", true},
+		{"devin V3000.17.20 (abc)", "3000.17.20", true},
+		{"devin v3000.17.20.1", "3000.17.20.1", false},
+		{"devin v3000.17.20+build.1", "3000.17.20+build.1", false},
+		{"devin v3000.17.20-rc1", "3000.17.20-rc1", false},
+	} {
+		got := ParseVersion(tc.raw)
+		if got != tc.wantParse || IsVersionWhitelisted(got) != tc.wantWL {
+			t.Errorf("ParseVersion(%q)=%q wl=%v, want %q wl=%v", tc.raw, got, IsVersionWhitelisted(got), tc.wantParse, tc.wantWL)
+		}
+	}
+}
+
 func mustMarshalJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)

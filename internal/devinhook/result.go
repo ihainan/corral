@@ -161,7 +161,9 @@ func ReconcileOutcomeWithToolCallState(parsed PostToolUseOutcome, toolCallState 
 	}
 	if parsed.Kind == "completed" {
 		if state == "failed" || state == "canceled" || state == "cancelled" || state == "rejected" {
-			return PostToolUseOutcome{Kind: "unknown", ExitCode: parsed.ExitCode}
+			// Round 3 §10: explicit conflict state with higher priority than completed
+			// so authoritative sessions.db failure/cancel revokes an earlier completed claim.
+			return PostToolUseOutcome{Kind: "state_conflict"}
 		}
 		return parsed
 	}

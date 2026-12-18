@@ -111,6 +111,11 @@ type Server struct {
 	hostKeyTokens            pendingHostKeys                                                           // short-lived verified host keys from test/install-key to pin on host save
 	devinHooks               devinHooks
 	devinRejectMarkers       devinRejectMarkerStore
+	devinGatewayIDOnce       sync.Once
+	devinGatewayID           string
+	devinPolicyMu            sync.Mutex
+	devinPolicyScopeLocks    map[[2]int64]*sync.Mutex
+	devinToolStatePool       devinToolStatePool
 	devinAcceptOverride      *bool
 	recentTestCaps           recentTestCapsCache // short-lived verified capability results from POST /api/hosts/test (B19)
 	opening                  openSlots           // opens connecting or asking a host, per user

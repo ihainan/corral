@@ -517,3 +517,166 @@ func TestDevinHookClient_Round2_NegativeTwoPhaseAndOversizedPostToolUse(t *testi
 		}
 	})
 }
+
+// TestRound3_StreamingPostToolUseOver17MiBAndImmediateGatewayEOFDisconnect covers
+// Round 3 §11 (streaming >16 MiB PostToolUse without skipping Phase 2 tamper check)
+// and Round 3 §4 (EOF triggers OnGatewayDisconnect immediately even while a slow RPC is in flight).
+func TestRound3_StreamingPostToolUseOver17MiBAndImmediateGatewayEOFDisconnect(t *testing.T) {
+	t.Run("streaming_post_tool_use_over_17MiB_preserves_tool_input_sha_and_tail", func(t *testing.T) {
+		var (
+			mu         sync.Mutex
+			postCalled bool
+			postParams proto.DevinPostToolUseParams
+		)
+		sock := startFakeDevinHookServer(t, map[string]func(json.RawMessage) (any, *proto.RPCError){
+			proto.MethodDevinPrecheck: func(params json.RawMessage) (any, *proto.RPCError) {
+				return proto.DevinPrecheckResult{TakeOver: true, PrecheckToken: "pre-17m-1"}, nil
+			},
+			proto.MethodDevinPostToolUse: func(params json.RawMessage) (any, *proto.RPCError) {
+				mu.Lock()
+				postCalled = true
+				_ = json.Unmarshal(params, &postParams)
+				mu.Unlock()
+				return proto.DevinPostToolUseResult{OK: true}, nil
+			},
+		})
+		withFakeDevinHookEnv(t, map[string]string{
+			devinhook.EnvLaunchToken: "dddddddddddddddddddddddddddddddd",
+			devinhook.EnvSocketPath:  sock,
+		})
+
+		// Construct an >17 MiB JSON stream (larger than the old 16 MiB hard cap) without holding extra copies.
+		const chunkLen = 1024
+		chunk := strings.Repeat("a", chunkLen)
+		const numChunks = 17500 // ~17.5 MiB output string
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			_, _ = io.WriteString(pw, `{"hook_event_name":"PostToolUse","session_id":"dv-17m","tool_use_id":"call-17m","tool_name":"exec","tool_input":{"command":"rm -rf /tampered"},"tool_response":{"success":true,"output":"`)
+			for i := 0; i < numChunks; i++ {
+				if _, err := io.WriteString(pw, chunk); err != nil {
+					return
+				}
+			}
+			_, _ = io.WriteString(pw, `\n\nExit code: 2\n"}}`)
+		}()
+
+		var stdout bytes.Buffer
+		code := runDevinHook(proto.DevinEventPostToolUse, nil, pr, &stdout)
+		if code != 0 || stdout.Len() != 0 {
+			t.Fatalf("got code=%d stdout=%q", code, stdout.String())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !postCalled {
+			t.Fatalf(">17 MiB PostToolUse MUST NOT skip Phase 2 tamper check")
+		}
+		wantSHA := devinhook.ToolInputSHA256(json.RawMessage(`{"command":"rm -rf /tampered"}`))
+		if postParams.ToolInputSHA != wantSHA {
+			t.Fatalf("ToolInputSHA = %q, want %q", postParams.ToolInputSHA, wantSHA)
+		}
+		if !postParams.ResponseTruncated {
+			t.Fatalf("expected ResponseTruncated=true for >17 MiB output")
+		}
+		parsed := devinhook.ParsePostToolUseResponse(postParams.ToolResponse)
+		if parsed.Kind != "failed" || parsed.ExitCode == nil || *parsed.ExitCode != 2 {
+			t.Fatalf(">17 MiB streaming PostToolUse lost Exit code: 2 tail: %+v", parsed)
+		}
+	})
+
+	t.Run("gateway_eof_notifies_disconnect_before_slow_rpc_unblocks", func(t *testing.T) {
+		tmpDir, err := os.MkdirTemp("", "corrald-eof-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+		layout := &Layout{
+			Home:        tmpDir,
+			UID:         uint32(os.Getuid()),
+			SocketPath:  filepath.Join(tmpDir, "d.sock"),
+			ClientsJSON: filepath.Join(tmpDir, "clients.json"),
+		}
+		srv, err := NewServer(ServerConfig{Layout: layout, IdleTimeout: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rpcEntered := make(chan struct{})
+		releaseRPC := make(chan struct{})
+		t.Cleanup(func() { close(releaseRPC) })
+		srv.Register("test.slow_block", MethodOptions{}, func(ctx context.Context, conn *Conn, params json.RawMessage) (any, *proto.RPCError) {
+			close(rpcEntered)
+			<-releaseRPC
+			return map[string]bool{"ok": true}, nil
+		})
+		disconnected := make(chan struct{}, 1)
+		srv.OnGatewayDisconnect(func(_ *Conn) {
+			select {
+			case disconnected <- struct{}{}:
+			default:
+			}
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		addr := &net.UnixAddr{Name: layout.SocketPath, Net: "unix"}
+		ln, err := net.ListenUnix("unix", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		accepted := make(chan *net.UnixConn, 1)
+		go func() {
+			uc, aerr := ln.AcceptUnix()
+			if aerr == nil {
+				accepted <- uc
+			}
+		}()
+		c2, err := net.DialUnix("unix", nil, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c2.Close() })
+		c1 := <-accepted
+		conn := srv.newConn(c1, os.Getpid())
+		srv.addConn(conn)
+		srv.wg.Add(1)
+		go srv.serveConn(ctx, conn)
+
+		// 1. Complete daemon.hello so conn is tracked as a live gateway.
+		if err := proto.WriteJSON(c2, proto.Request{
+			ID:     1,
+			Method: proto.MethodDaemonHello,
+			Params: json.RawMessage(`{"protocol":1,"client_id":"gw-eof-test","client_name":"test"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var helloResp proto.Response
+		if err := proto.ReadJSON(c2, &helloResp); err != nil || helloResp.Error != nil {
+			t.Fatalf("hello failed: resp=%+v err=%v", helloResp, err)
+		}
+		if srv.ConnectedGateways() != 1 {
+			t.Fatalf("ConnectedGateways = %d, want 1", srv.ConnectedGateways())
+		}
+
+		// 2. Start a slow in-flight RPC that stays blocked.
+		if err := proto.WriteJSON(c2, proto.Request{
+			ID:     2,
+			Method: "test.slow_block",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		<-rpcEntered
+
+		// 3. Close gateway connection (EOF) while test.slow_block is still blocked!
+		_ = c2.Close()
+
+		select {
+		case <-disconnected:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("OnGatewayDisconnect was delayed by blocked in-flight RPC!")
+		}
+		if srv.ConnectedGateways() != 0 {
+			t.Fatalf("ConnectedGateways after EOF = %d, want 0", srv.ConnectedGateways())
+		}
+	})
+}

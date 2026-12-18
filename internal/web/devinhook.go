@@ -22,17 +22,27 @@ import (
 const devinHookFile = "~/.config/devin/config.json"
 
 // devinHookRead inspects the remote OS user's ~/.config/devin/config.json,
-// sha256 tool availability, and installed `devin --version` strictly read-only.
-const devinHookRead = `f="$HOME/.config/devin/config.json"
+// sha256 tool availability, and the exact `devin` binary resolved under the
+// SAME login-shell + supplemented PATH rules used when launching Devin (Round 3 §2).
+var devinHookRead = `f="$HOME/.config/devin/config.json"
 if [ -L "$f" ]; then echo kind=link
 elif [ ! -e "$f" ]; then echo kind=none
 elif [ -f "$f" ]; then echo kind=file; echo "links=$(ls -ldn "$f" | awk '{print $2}')"; printf 'config='; base64 < "$f" | tr -d '\n'; echo
 else echo kind=other; fi
 if command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1; then echo sum=1; fi
-PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-if command -v devin >/dev/null 2>&1; then
+` + agentSupplementPathBody + `
+export PATH
+_dbin=$(command -v devin 2>/dev/null || true)
+if [ -n "$_dbin" ]; then
+  case "$_dbin" in
+    /*) ;;
+    *) _dbin="" ;;
+  esac
+fi
+if [ -n "$_dbin" ] && [ -x "$_dbin" ]; then
+  printf 'devin_bin=%s\n' "$_dbin"
   to=""; command -v timeout >/dev/null 2>&1 && to="timeout 5"
-  if dv=$($to devin --version </dev/null 2>/dev/null); then
+  if dv=$($to "$_dbin" --version </dev/null 2>/dev/null); then
     dv=$(printf '%s\n' "$dv" | head -n 1 | tr -d '\r')
     [ -n "$dv" ] && printf 'devin_version=%s\n' "$dv"
   fi
@@ -112,6 +122,7 @@ type devinHookFileRead struct {
 	sum          bool
 	config       []byte
 	devinVersion string
+	devinBin     string
 }
 
 type devinHookInfo struct {
@@ -180,6 +191,10 @@ func parseDevinHookRead(out []byte) *devinHookFileRead {
 			}
 		case "devin_version":
 			f.devinVersion = devinhook.ParseVersion(v)
+		case "devin_bin":
+			if clean, err := devinhook.ValidateBinPath(v); err == nil {
+				f.devinBin = clean
+			}
 		}
 	}
 	return f
@@ -372,13 +387,21 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if b.ResetBreaker {
+		// Round 3 §6: Resetting a tripped circuit breaker MUST carry an explicit
+		// positive expected_gen; zero/missing expected_gen is rejected (never unconditional).
+		if b.ExpectedGen <= 0 {
+			writeErrorExtra(w, http.StatusBadRequest, "expected_gen_required", "expected_gen is required to reset the circuit breaker", map[string]any{
+				"info": s.buildDevinHookInfo(r.Context(), h, nil),
+			})
+			return
+		}
 		if s.store != nil {
 			resetOK, curGen, err := s.store.ResetHostDevinCircuitBreaker(r.Context(), h.OwnerID, h.ID, b.ExpectedGen)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "store_error", "failed to update host state")
 				return
 			}
-			if b.ExpectedGen > 0 && !resetOK {
+			if !resetOK {
 				writeErrorExtra(w, http.StatusConflict, "circuit_gen_mismatch", "a newer circuit break occurred; refresh before resetting", map[string]any{
 					"circuit_gen": curGen,
 					"info":        s.buildDevinHookInfo(r.Context(), h, nil),
@@ -387,7 +410,7 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 			}
 			s.syncHostDevinPolicy(r.Context(), h.OwnerID, h.ID, "reset_breaker")
 		}
-		s.audit(r, "host.devin_hook_reset_breaker", h.Name, map[string]any{"host_id": h.ID})
+		s.audit(r, "host.devin_hook_reset_breaker", h.Name, map[string]any{"host_id": h.ID, "expected_gen": b.ExpectedGen})
 		writeJSON(w, http.StatusOK, s.buildDevinHookInfo(r.Context(), h, nil))
 		return
 	}
@@ -409,6 +432,30 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+
+	// Round 3 §5: When turning OFF one host record on a remote account shared with
+	// other still-enabled host records on the same corrald connection, only disable
+	// this host record's DB flag & scope policy — do NOT uninstall the shared
+	// ~/.config/devin/config.json hook out from under sibling enabled records.
+	if !wantOn && s.hasOtherEnabledSharedDevinHost(r.Context(), h.OwnerID, h.ID) {
+		if s.store != nil {
+			st, _, _ := s.store.GetHostDevinApprovalState(r.Context(), h.OwnerID, h.ID)
+			if err := s.store.SetHostDevinEnabled(
+				r.Context(), h.OwnerID, h.ID,
+				false,
+				st.HookInstalled,
+				st.OtherHooksDetected,
+				st.DevinVersion,
+			); err != nil {
+				writeError(w, http.StatusInternalServerError, "store_error", "failed to save host Devin approval state")
+				return
+			}
+			s.syncHostDevinPolicy(r.Context(), h.OwnerID, h.ID, "host_disabled")
+		}
+		s.audit(r, "host.devin_hook_disable_scoped", h.Name, map[string]any{"host_id": h.ID, "shared_hook_kept": true})
+		writeJSON(w, http.StatusOK, s.buildDevinHookInfo(r.Context(), h, nil))
+		return
+	}
 
 	c := s.askHookClient(h)
 	if c == nil {
@@ -563,41 +610,65 @@ func (s *Server) apiSetDevinHook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.buildDevinHookInfo(r.Context(), h, finalRead))
 }
 
-// probeLiveDevinForLaunch performs a live read-only check of `devin --version`
-// and `~/.config/devin/config.json` right before launching Devin (P1-02).
+// hasOtherEnabledSharedDevinHost reports whether any other host record sharing
+// the same corrald connection as (ownerID, hostID) still has Devin approval
+// enabled in the database (Round 3 §5).
+func (s *Server) hasOtherEnabledSharedDevinHost(ctx context.Context, ownerID, hostID int64) bool {
+	if s == nil || s.store == nil || s.corrald == nil || ownerID <= 0 || hostID <= 0 {
+		return false
+	}
+	for _, ref := range s.corrald.SharedHostRefsForHost(ownerID, hostID) {
+		if ref.UserID == ownerID && ref.HostID == hostID {
+			continue
+		}
+		st, ok, err := s.store.GetHostDevinApprovalState(ctx, ref.UserID, ref.HostID)
+		if err == nil && ok && st.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// probeLiveDevinForLaunch performs a live read-only check of the exact `devin`
+// binary resolved under the launch PATH and `~/.config/devin/config.json` right
+// before launching Devin (P1-02, Round 3 §2).
 // Updates only probe columns (clearing stale version on failure, preserving
-// circuit_broken), syncs policy to corrald, and returns whether structured
-// approval is currently admitted along with the live version and config hash.
-func (s *Server) probeLiveDevinForLaunch(ctx context.Context, ownerID, hostID int64, c *ssh.Client) (admitted bool, liveVer, cfgHash string) {
+// circuit_broken); if persisting the probe result fails, fails closed (returns
+// admitted=false -> falls back to A+).
+func (s *Server) probeLiveDevinForLaunch(ctx context.Context, ownerID, hostID int64, c *ssh.Client) (admitted bool, liveVer, liveBin, cfgHash string) {
 	if s == nil || s.store == nil || ownerID <= 0 || hostID <= 0 {
-		return false, "", ""
+		return false, "", "", ""
 	}
 	st, ok, err := s.store.GetHostDevinApprovalState(ctx, ownerID, hostID)
 	if err != nil || !ok || !st.Enabled || st.CircuitBroken {
-		return false, "", ""
+		return false, "", "", ""
 	}
 	if c == nil {
 		// Cannot verify live version/config -> fail closed (stay on A+).
-		return false, "", ""
+		return false, "", "", ""
 	}
 	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	fr, rerr := readDevinHookFile(pctx, c)
 	cancel()
-	if rerr != nil || fr == nil {
-		// P1-02: Failed live probe clears stale version & refuses structured takeover.
+	if rerr != nil || fr == nil || fr.devinBin == "" {
+		// P1-02 / Round 3 §2: Failed live probe or unresolved binary clears stale version & falls back to A+.
 		_ = s.store.UpdateHostDevinProbeState(ctx, ownerID, hostID, "", false, true)
 		s.syncHostDevinPolicy(ctx, ownerID, hostID, "probe_failed")
-		return false, "", ""
+		return false, "", "", ""
 	}
 	insp := devinhook.InspectFile(fr.config, fr.kind == "file")
 	hookInstalled := fr.kind == "file" && insp.State == devinhook.StateOn
 	otherHooks := insp.HasOtherPermissionHooks || insp.State == devinhook.StateInvalid
-	_ = s.store.UpdateHostDevinProbeState(ctx, ownerID, hostID, fr.devinVersion, hookInstalled, otherHooks)
+	if uerr := s.store.UpdateHostDevinProbeState(ctx, ownerID, hostID, fr.devinVersion, hookInstalled, otherHooks); uerr != nil {
+		// Round 3 §2: Never ignore probe DB write failure — fail closed to A+.
+		s.syncHostDevinPolicy(ctx, ownerID, hostID, "probe_store_error")
+		return false, fr.devinVersion, "", ""
+	}
 	s.syncHostDevinPolicy(ctx, ownerID, hostID, "")
 
 	disabledCaps, derr := s.store.ListDisabledDevinCapabilities(ctx, fr.devinVersion)
 	if derr != nil {
-		return false, fr.devinVersion, ""
+		return false, fr.devinVersion, "", ""
 	}
 	adm := devinhook.EvaluateAdmission(devinhook.AdmissionInput{
 		HostEnabled:      st.Enabled,
@@ -612,15 +683,16 @@ func (s *Server) probeLiveDevinForLaunch(ctx context.Context, ownerID, hostID in
 	if fr.kind == "file" {
 		cfgHash = sha256HexBytes(fr.config)
 	}
-	return adm.Allowed, fr.devinVersion, cfgHash
+	return adm.Allowed, fr.devinVersion, fr.devinBin, cfgHash
 }
 
 // bestEffortUninstallDevinHook removes Corral's Devin hook entry when a host
 // removes corrald while an SSH connection is already available. It re-reads
 // and merges the file safely, never failing host deletion if the file is
-// missing, invalid, or locked.
+// missing, invalid, or locked, and preserves the shared config when another
+// host record on the same corrald still has Devin approval enabled (Round 3 §5).
 func (s *Server) bestEffortUninstallDevinHook(ctx context.Context, ownerID, hostID int64, c *ssh.Client) {
-	if c == nil {
+	if c == nil || s.hasOtherEnabledSharedDevinHost(ctx, ownerID, hostID) {
 		return
 	}
 	key := [2]int64{ownerID, hostID}

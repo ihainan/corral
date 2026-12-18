@@ -110,41 +110,69 @@ type DevinPostToolUseResult struct {
 // launch-token binding inside corrald when Corral launches a Devin session in a
 // herdr or tmux pane (v4 二.6.1, P1-05, P1-07).
 type DevinBindParams struct {
-	LaunchToken    string `json:"launch_token"`
-	Scope          string `json:"scope,omitempty"`
-	Unbind         bool   `json:"unbind,omitempty"`
-	PinNow         bool   `json:"pin_now,omitempty"`
-	Mode           string `json:"mode,omitempty"` // "herdr" or "tmux"
-	HerdrSocket    string `json:"herdr_socket,omitempty"`
-	HerdrWorkspace string `json:"herdr_workspace,omitempty"`
-	Pane           string `json:"pane,omitempty"`
-	TmuxSocket     string `json:"tmux_socket,omitempty"`
-	TmuxSessionID  string `json:"tmux_session_id,omitempty"`
-	TmuxPane       string `json:"tmux_pane,omitempty"`
-	WebSessionID   string `json:"web_session_id,omitempty"`
-	DevinVersion   string `json:"devin_version,omitempty"`
-	ConfigHash     string `json:"config_hash,omitempty"`
+	LaunchToken       string `json:"launch_token"`
+	Scope             string `json:"scope,omitempty"`
+	GatewayInstanceID string `json:"gateway_instance_id,omitempty"`
+	Unbind            bool   `json:"unbind,omitempty"`
+	PinNow            bool   `json:"pin_now,omitempty"`
+	RequirePinned     bool   `json:"require_pinned,omitempty"`
+	PinnedDevinPID    int    `json:"pinned_devin_pid,omitempty"`
+	PinnedDevinStart  string `json:"pinned_devin_start,omitempty"`
+	PinnedACPPID      int    `json:"pinned_acp_pid,omitempty"`
+	PinnedACPStart    string `json:"pinned_acp_start,omitempty"`
+	Mode              string `json:"mode,omitempty"` // "herdr" or "tmux"
+	HerdrSocket       string `json:"herdr_socket,omitempty"`
+	HerdrWorkspace    string `json:"herdr_workspace,omitempty"`
+	Pane              string `json:"pane,omitempty"`
+	TmuxSocket        string `json:"tmux_socket,omitempty"`
+	TmuxSessionID     string `json:"tmux_session_id,omitempty"`
+	TmuxPane          string `json:"tmux_pane,omitempty"`
+	WebSessionID      string `json:"web_session_id,omitempty"`
+	DevinVersion      string `json:"devin_version,omitempty"`
+	ConfigHash        string `json:"config_hash,omitempty"`
 }
 
-// DevinBindResult acknowledges launch binding registration.
+// DevinBindResult acknowledges launch binding registration and returns any
+// newly pinned or verified process identity so the gateway can persist it (Round 3 §3).
 type DevinBindResult struct {
-	OK bool `json:"ok"`
+	OK         bool   `json:"ok"`
+	ProcBound  bool   `json:"proc_bound,omitempty"`
+	DevinPID   int    `json:"devin_pid,omitempty"`
+	DevinStart string `json:"devin_start,omitempty"`
+	ACPPID     int    `json:"acp_pid,omitempty"`
+	ACPStart   string `json:"acp_start,omitempty"`
+}
+
+// DevinManagedDecision carries minimal non-sensitive metadata for an in-flight
+// web-allowed Devin tool call synchronized back to corrald after daemon restart
+// so PostToolUse still passes Phase 1 and verifies tool_input_sha (Round 3 §11).
+type DevinManagedDecision struct {
+	RequestID     string `json:"request_id"`
+	LaunchToken   string `json:"launch_token"`
+	SessionID     string `json:"session_id"`
+	ToolUseID     string `json:"tool_use_id"`
+	ToolName      string `json:"tool_name"`
+	ToolInputHash string `json:"tool_input_hash"`
+	Behavior      string `json:"behavior"`
 }
 
 // DevinPolicyParams pushes scoped host-level Devin structured approval policy,
 // online web client presence, effective capability set, and circuit-breaker
-// state from gateway to corrald (P1-06, P1-07, P1-15).
+// state from gateway to corrald (P1-06, P1-07, P1-15, Round 3 §4/§6/§11).
 type DevinPolicyParams struct {
-	Scope           string                  `json:"scope,omitempty"`
-	PolicySeq       uint64                  `json:"policy_seq,omitempty"`
-	Enabled         bool                    `json:"enabled"`
-	WebOnline       bool                    `json:"web_online"`
-	DevinVersion    string                  `json:"devin_version,omitempty"`
-	VersionAdmitted bool                    `json:"version_admitted"`
-	AllowPermitted  bool                    `json:"allow_permitted"`
-	Capabilities    devinhook.CapabilitySet `json:"capabilities"`
-	CircuitBroken   bool                    `json:"circuit_broken"`
-	RevokeReason    string                  `json:"revoke_reason,omitempty"`
+	Scope             string                  `json:"scope,omitempty"`
+	GatewayInstanceID string                  `json:"gateway_instance_id,omitempty"`
+	PolicySeq         uint64                  `json:"policy_seq,omitempty"`
+	Enabled           bool                    `json:"enabled"`
+	WebOnline         bool                    `json:"web_online"`
+	DevinVersion      string                  `json:"devin_version,omitempty"`
+	VersionAdmitted   bool                    `json:"version_admitted"`
+	AllowPermitted    bool                    `json:"allow_permitted"`
+	Capabilities      devinhook.CapabilitySet `json:"capabilities"`
+	CircuitBroken     bool                    `json:"circuit_broken"`
+	CircuitGen        int64                   `json:"circuit_gen,omitempty"`
+	RevokeReason      string                  `json:"revoke_reason,omitempty"`
+	ManagedDecisions  []DevinManagedDecision  `json:"managed_decisions,omitempty"`
 }
 
 // DevinPolicyResult returns corrald's current scoped Devin runtime state after applying policy.

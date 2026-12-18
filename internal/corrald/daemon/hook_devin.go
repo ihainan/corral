@@ -3,14 +3,18 @@
 package daemon
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"flag"
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/devinhook"
@@ -19,10 +23,6 @@ import (
 const (
 	// maxDevinHookStdinBytes bounds Devin PermissionRequest stdin JSON.
 	maxDevinHookStdinBytes = proto.MaxPermissionToolInputBytes + proto.MaxDevinPostToolResponseBytes + (32 << 10)
-
-	// maxDevinPostToolStdinBytes allows large PostToolUse command outputs to be
-	// decoded and truncated without ever skipping tool_input tamper verification (P1-14).
-	maxDevinPostToolStdinBytes = 16 << 20
 
 	postToolHeadKeepBytes = 4 << 10
 	postToolTailKeepBytes = 16 << 10
@@ -251,14 +251,14 @@ func runDevinHook(eventType string, args []string, stdin io.Reader, stdout io.Wr
 }
 
 // parseDevinHookPayload decodes stdin JSON for PermissionRequest or PostToolUse.
-// For PostToolUse, it accepts up to 16 MiB and truncates oversized tool_response
-// while preserving full tool_input so tamper-detection circuit breaking is NEVER
-// bypassed by a large command output (P1-14).
+// For PostToolUse, it uses a streaming parser with O(1) memory for tool_response.output
+// so arbitrarily large outputs (>16 MiB) NEVER bypass Phase 1/2 tamper detection
+// while keeping full tool_input and head/tail of output intact (P1-14, Round 3 §11).
 func parseDevinHookPayload(eventType string, stdin io.Reader) (devinHookStdin, bool, bool) {
-	limit := int64(maxDevinHookStdinBytes)
 	if eventType == proto.DevinEventPostToolUse {
-		limit = maxDevinPostToolStdinBytes
+		return parseDevinPostToolStreaming(stdin)
 	}
+	limit := int64(maxDevinHookStdinBytes)
 	raw, err := io.ReadAll(io.LimitReader(stdin, limit+1))
 	if err != nil || len(raw) == 0 || int64(len(raw)) > limit {
 		return devinHookStdin{}, false, false
@@ -268,6 +268,551 @@ func parseDevinHookPayload(eventType string, stdin io.Reader) (devinHookStdin, b
 		return devinHookStdin{}, false, false
 	}
 	return in, false, true
+}
+
+const (
+	maxStreamingPostToolMetaBytes  = 64 << 10
+	maxStreamingPostToolInputBytes = 4 << 20
+	maxStreamingPostToolErrorBytes = 8 << 10
+)
+
+func parseDevinPostToolStreaming(stdin io.Reader) (devinHookStdin, bool, bool) {
+	br := bufio.NewReaderSize(stdin, 64<<10)
+	if err := skipJSONWS(br); err != nil {
+		return devinHookStdin{}, false, false
+	}
+	b, err := br.ReadByte()
+	if err != nil || b != '{' {
+		return devinHookStdin{}, false, false
+	}
+	var in devinHookStdin
+	truncated := false
+	first := true
+	for {
+		if err := skipJSONWS(br); err != nil {
+			return devinHookStdin{}, false, false
+		}
+		b, err := br.Peek(1)
+		if err != nil {
+			return devinHookStdin{}, false, false
+		}
+		if b[0] == '}' {
+			_, _ = br.ReadByte()
+			break
+		}
+		if !first {
+			c, err := br.ReadByte()
+			if err != nil || c != ',' {
+				return devinHookStdin{}, false, false
+			}
+			if err := skipJSONWS(br); err != nil {
+				return devinHookStdin{}, false, false
+			}
+		}
+		first = false
+		key, err := readBoundedJSONString(br, 256)
+		if err != nil {
+			return devinHookStdin{}, false, false
+		}
+		if err := skipJSONWS(br); err != nil {
+			return devinHookStdin{}, false, false
+		}
+		c, err := br.ReadByte()
+		if err != nil || c != ':' {
+			return devinHookStdin{}, false, false
+		}
+		if err := skipJSONWS(br); err != nil {
+			return devinHookStdin{}, false, false
+		}
+		switch key {
+		case "hook_event_name":
+			v, err := readOptionalJSONString(br, maxStreamingPostToolMetaBytes)
+			if err != nil {
+				return devinHookStdin{}, false, false
+			}
+			in.HookEventName = v
+		case "session_id":
+			v, err := readOptionalJSONString(br, maxStreamingPostToolMetaBytes)
+			if err != nil {
+				return devinHookStdin{}, false, false
+			}
+			in.SessionID = v
+		case "prompt_id":
+			v, err := readOptionalJSONString(br, maxStreamingPostToolMetaBytes)
+			if err != nil {
+				return devinHookStdin{}, false, false
+			}
+			in.PromptID = v
+		case "cwd":
+			v, err := readOptionalJSONString(br, maxStreamingPostToolMetaBytes)
+			if err != nil {
+				return devinHookStdin{}, false, false
+			}
+			in.CWD = v
+		case "tool_use_id":
+			v, err := readOptionalJSONString(br, maxStreamingPostToolMetaBytes)
+			if err != nil {
+				return devinHookStdin{}, false, false
+			}
+			in.ToolUseID = v
+		case "tool_name":
+			v, err := readOptionalJSONString(br, maxStreamingPostToolMetaBytes)
+			if err != nil {
+				return devinHookStdin{}, false, false
+			}
+			in.ToolName = v
+		case "tool_input":
+			raw, _, err := readBoundedJSONValue(br, maxStreamingPostToolInputBytes)
+			if err != nil {
+				return devinHookStdin{}, false, false
+			}
+			in.ToolInput = raw
+		case "tool_response":
+			resp, tr, err := readStreamingToolResponse(br)
+			if err != nil {
+				return devinHookStdin{}, false, false
+			}
+			in.ToolResponse = resp
+			truncated = truncated || tr
+		default:
+			if err := skipJSONValue(br); err != nil {
+				return devinHookStdin{}, false, false
+			}
+		}
+	}
+	return in, truncated, true
+}
+
+func readStreamingToolResponse(br *bufio.Reader) (json.RawMessage, bool, error) {
+	pb, err := br.Peek(1)
+	if err != nil {
+		return nil, false, err
+	}
+	if pb[0] != '{' {
+		raw, over, err := readBoundedJSONValue(br, proto.MaxDevinPostToolResponseBytes)
+		if err != nil {
+			return nil, false, err
+		}
+		if over {
+			return json.RawMessage(`{}`), true, nil
+		}
+		return raw, false, nil
+	}
+	_, _ = br.ReadByte()
+	var (
+		hasOutput bool
+		outHead   string
+		outTail   string
+		outTrunc  bool
+		hasSucc   bool
+		succVal   bool
+		errRaw    json.RawMessage
+		truncated bool
+	)
+	first := true
+	for {
+		if err := skipJSONWS(br); err != nil {
+			return nil, false, err
+		}
+		b, err := br.Peek(1)
+		if err != nil {
+			return nil, false, err
+		}
+		if b[0] == '}' {
+			_, _ = br.ReadByte()
+			break
+		}
+		if !first {
+			c, err := br.ReadByte()
+			if err != nil || c != ',' {
+				return nil, false, io.ErrUnexpectedEOF
+			}
+			if err := skipJSONWS(br); err != nil {
+				return nil, false, err
+			}
+		}
+		first = false
+		key, err := readBoundedJSONString(br, 256)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := skipJSONWS(br); err != nil {
+			return nil, false, err
+		}
+		c, err := br.ReadByte()
+		if err != nil || c != ':' {
+			return nil, false, io.ErrUnexpectedEOF
+		}
+		if err := skipJSONWS(br); err != nil {
+			return nil, false, err
+		}
+		switch key {
+		case "output":
+			p, err := br.Peek(1)
+			if err != nil {
+				return nil, false, err
+			}
+			if p[0] == '"' {
+				h, t, tr, err := readStreamingJSONStringHeadTail(br, postToolHeadKeepBytes, postToolTailKeepBytes)
+				if err != nil {
+					return nil, false, err
+				}
+				hasOutput = true
+				outHead, outTail, outTrunc = h, t, tr
+				truncated = truncated || tr
+			} else {
+				if err := skipJSONValue(br); err != nil {
+					return nil, false, err
+				}
+			}
+		case "success":
+			raw, over, err := readBoundedJSONValue(br, 32)
+			if err != nil {
+				return nil, false, err
+			}
+			if !over {
+				var bv bool
+				if json.Unmarshal(raw, &bv) == nil {
+					hasSucc = true
+					succVal = bv
+				}
+			}
+		case "error":
+			raw, over, err := readBoundedJSONValue(br, maxStreamingPostToolErrorBytes)
+			if err != nil {
+				return nil, false, err
+			}
+			if over {
+				truncated = true
+			} else if len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+				errRaw = raw
+			}
+		default:
+			if err := skipJSONValue(br); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	obj := map[string]any{}
+	if hasOutput {
+		if outTrunc {
+			obj["output"] = outHead + "\n...[truncated]...\n" + outTail
+		} else {
+			obj["output"] = outHead
+		}
+	}
+	if hasSucc {
+		obj["success"] = succVal
+	}
+	if len(errRaw) > 0 {
+		obj["error"] = errRaw
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return json.RawMessage(`{}`), true, nil
+	}
+	return json.RawMessage(b), truncated, nil
+}
+
+func skipJSONWS(br *bufio.Reader) error {
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return err
+		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			return br.UnreadByte()
+		}
+	}
+}
+
+func readOptionalJSONString(br *bufio.Reader, maxLen int) (string, error) {
+	p, err := br.Peek(1)
+	if err != nil {
+		return "", err
+	}
+	if p[0] == 'n' {
+		if err := skipJSONValue(br); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+	return readBoundedJSONString(br, maxLen)
+}
+
+func readBoundedJSONString(br *bufio.Reader, maxLen int) (string, error) {
+	raw, over, err := readBoundedJSONValue(br, maxLen*2+64)
+	if err != nil || over {
+		if err == nil {
+			err = io.ErrShortBuffer
+		}
+		return "", err
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", err
+	}
+	if len(s) > maxLen {
+		return "", io.ErrShortBuffer
+	}
+	return s, nil
+}
+
+// readStreamingJSONStringHeadTail streams an arbitrarily large JSON string in
+// O(headKeep + tailKeep) memory, decoding escapes while preserving head and tail.
+func readStreamingJSONStringHeadTail(br *bufio.Reader, headKeep, tailKeep int) (head, tail string, truncated bool, err error) {
+	b, err := br.ReadByte()
+	if err != nil || b != '"' {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return "", "", false, err
+	}
+	var headBuf bytes.Buffer
+	tailRing := make([]byte, tailKeep)
+	tailPos := 0
+	totalLen := 0
+	appendBytes := func(p []byte) {
+		for _, ch := range p {
+			if totalLen < headKeep+tailKeep {
+				headBuf.WriteByte(ch)
+			} else {
+				truncated = true
+			}
+			if tailKeep > 0 {
+				tailRing[tailPos] = ch
+				tailPos = (tailPos + 1) % tailKeep
+			}
+			totalLen++
+		}
+	}
+	var runeBuf [utf8.UTFMax]byte
+	for {
+		ch, err := br.ReadByte()
+		if err != nil {
+			return "", "", false, err
+		}
+		if ch == '"' {
+			break
+		}
+		if ch != '\\' {
+			appendBytes([]byte{ch})
+			continue
+		}
+		esc, err := br.ReadByte()
+		if err != nil {
+			return "", "", false, err
+		}
+		switch esc {
+		case '"', '\\', '/':
+			appendBytes([]byte{esc})
+		case 'b':
+			appendBytes([]byte{'\b'})
+		case 'f':
+			appendBytes([]byte{'\f'})
+		case 'n':
+			appendBytes([]byte{'\n'})
+		case 'r':
+			appendBytes([]byte{'\r'})
+		case 't':
+			appendBytes([]byte{'\t'})
+		case 'u':
+			var hex4 [4]byte
+			if _, err := io.ReadFull(br, hex4[:]); err != nil {
+				return "", "", false, err
+			}
+			u, perr := strconv.ParseUint(string(hex4[:]), 16, 32)
+			if perr != nil {
+				return "", "", false, perr
+			}
+			r := rune(u)
+			if utf16.IsSurrogate(r) {
+				if next2, err := br.Peek(2); err == nil && next2[0] == '\\' && next2[1] == 'u' {
+					_, _ = br.Discard(2)
+					var hex4b [4]byte
+					if _, err := io.ReadFull(br, hex4b[:]); err != nil {
+						return "", "", false, err
+					}
+					if u2, perr2 := strconv.ParseUint(string(hex4b[:]), 16, 32); perr2 == nil {
+						r = utf16.DecodeRune(r, rune(u2))
+					}
+				}
+			}
+			n := utf8.EncodeRune(runeBuf[:], r)
+			appendBytes(runeBuf[:n])
+		default:
+			return "", "", false, io.ErrUnexpectedEOF
+		}
+	}
+	if !truncated {
+		return headBuf.String(), "", false, nil
+	}
+	headStr := string(headBuf.Bytes()[:headKeep])
+	tailOut := make([]byte, 0, tailKeep)
+	tailOut = append(tailOut, tailRing[tailPos:]...)
+	tailOut = append(tailOut, tailRing[:tailPos]...)
+	return headStr, string(tailOut), true, nil
+}
+
+// readBoundedJSONValue reads one complete JSON value into memory up to maxBytes;
+// if it exceeds maxBytes it finishes streaming/skipping the value and returns over=true.
+func readBoundedJSONValue(br *bufio.Reader, maxBytes int) (json.RawMessage, bool, error) {
+	var buf bytes.Buffer
+	over := false
+	emit := func(b byte) {
+		if !over {
+			if buf.Len() >= maxBytes {
+				over = true
+				buf.Reset()
+				return
+			}
+			buf.WriteByte(b)
+		}
+	}
+	if err := walkJSONValue(br, emit, 0); err != nil {
+		return nil, false, err
+	}
+	if over {
+		return nil, true, nil
+	}
+	return json.RawMessage(bytes.TrimSpace(buf.Bytes())), false, nil
+}
+
+func skipJSONValue(br *bufio.Reader) error {
+	return walkJSONValue(br, nil, 0)
+}
+
+func walkJSONValue(br *bufio.Reader, emit func(byte), depth int) error {
+	if depth > 128 {
+		return io.ErrShortBuffer
+	}
+	if err := skipJSONWS(br); err != nil {
+		return err
+	}
+	b, err := br.ReadByte()
+	if err != nil {
+		return err
+	}
+	if emit != nil {
+		emit(b)
+	}
+	switch b {
+	case '"':
+		for {
+			ch, err := br.ReadByte()
+			if err != nil {
+				return err
+			}
+			if emit != nil {
+				emit(ch)
+			}
+			if ch == '\\' {
+				esc, err := br.ReadByte()
+				if err != nil {
+					return err
+				}
+				if emit != nil {
+					emit(esc)
+				}
+				continue
+			}
+			if ch == '"' {
+				return nil
+			}
+		}
+	case '{':
+		first := true
+		for {
+			if err := skipJSONWS(br); err != nil {
+				return err
+			}
+			pb, err := br.Peek(1)
+			if err != nil {
+				return err
+			}
+			if pb[0] == '}' {
+				c, _ := br.ReadByte()
+				if emit != nil {
+					emit(c)
+				}
+				return nil
+			}
+			if !first {
+				c, err := br.ReadByte()
+				if err != nil || c != ',' {
+					return io.ErrUnexpectedEOF
+				}
+				if emit != nil {
+					emit(c)
+				}
+			}
+			first = false
+			if err := walkJSONValue(br, emit, depth+1); err != nil {
+				return err
+			}
+			if err := skipJSONWS(br); err != nil {
+				return err
+			}
+			c, err := br.ReadByte()
+			if err != nil || c != ':' {
+				return io.ErrUnexpectedEOF
+			}
+			if emit != nil {
+				emit(c)
+			}
+			if err := walkJSONValue(br, emit, depth+1); err != nil {
+				return err
+			}
+		}
+	case '[':
+		first := true
+		for {
+			if err := skipJSONWS(br); err != nil {
+				return err
+			}
+			pb, err := br.Peek(1)
+			if err != nil {
+				return err
+			}
+			if pb[0] == ']' {
+				c, _ := br.ReadByte()
+				if emit != nil {
+					emit(c)
+				}
+				return nil
+			}
+			if !first {
+				c, err := br.ReadByte()
+				if err != nil || c != ',' {
+					return io.ErrUnexpectedEOF
+				}
+				if emit != nil {
+					emit(c)
+				}
+			}
+			first = false
+			if err := walkJSONValue(br, emit, depth+1); err != nil {
+				return err
+			}
+		}
+	default:
+		// Primitive literal (number, true, false, null).
+		for {
+			ch, err := br.ReadByte()
+			if err != nil {
+				if err == io.EOF {
+					return nil
+				}
+				return err
+			}
+			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ',' || ch == '}' || ch == ']' {
+				return br.UnreadByte()
+			}
+			if emit != nil {
+				emit(ch)
+			}
+		}
+	}
 }
 
 // boundedPostToolResponse returns a compact tool_response JSON guaranteed to fit

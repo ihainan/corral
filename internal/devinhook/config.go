@@ -135,10 +135,32 @@ func IsCorralHookCommand(cmd string) bool {
 		IsCorralHookCommandForEvent(cmd, EventPostToolUse)
 }
 
+// isStandardOrcaHookPath checks that p is an absolute path ending strictly in
+// ~/.orca/agent-hooks/devin-hook.sh under a standard home directory
+// (/home/<user>, /Users/<user>, or /root), never an arbitrary user directory (P1-09).
+func isStandardOrcaHookPath(p string) bool {
+	if !strings.HasSuffix(p, "/.orca/agent-hooks/devin-hook.sh") {
+		return false
+	}
+	home := strings.TrimSuffix(p, "/.orca/agent-hooks/devin-hook.sh")
+	if home == "/root" {
+		return true
+	}
+	for _, base := range []string{"/home/", "/Users/"} {
+		if strings.HasPrefix(home, base) {
+			user := strings.TrimPrefix(home, base)
+			if user != "" && !strings.Contains(user, "/") && user != "." && user != ".." {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // IsKnownNonRewritingHookCommand reports whether a third-party PermissionRequest
 // hook command verbatim-matches Orca's verified read-only devin-hook.sh template
-// (P1-09: rejects any modified or chained script so web Allow is never opened
-// alongside potentially input-rewriting hooks).
+// (P1-09: rejects any modified, chained, or non-standard-path script so web Allow
+// is never opened alongside potentially input-rewriting hooks).
 func IsKnownNonRewritingHookCommand(cmd string) bool {
 	const prefix = `if [ -n "${ORCA_PANE_KEY-}${ORCA_AGENT_PANE-}" ] && [ -f `
 	if !strings.HasPrefix(cmd, prefix) {
@@ -159,8 +181,7 @@ func IsKnownNonRewritingHookCommand(cmd string) bool {
 	if err != nil {
 		return false
 	}
-	if !strings.HasSuffix(cleanPath, "/.orca/agent-hooks/devin-hook.sh") &&
-		!strings.HasSuffix(cleanPath, "/devin-hook.sh") {
+	if !isStandardOrcaHookPath(cleanPath) {
 		return false
 	}
 	if quotePOSIXSingle(cleanPath) != rawQuoted {
@@ -307,12 +328,17 @@ func parseHookItem(rawItem json.RawMessage) (hookType, cmd string, timeout int, 
 	if err := json.Unmarshal(rawItem, &item); err != nil {
 		return "", "", 0, false
 	}
-	return strings.TrimSpace(item.Type), item.Command, item.Timeout, true
+	// Strict raw type match without TrimSpace (Round 3 §7 / P1-09).
+	return item.Type, item.Command, item.Timeout, true
 }
 
+// isConfirmedCorralItem unifies Inspect, Install, and Uninstall ownership checks:
+// requires raw type == "command", verbatim BuildHookCommand match, AND standard
+// timeout == HookTimeoutSec (720) so customized entries are preserved and treated
+// as unknown hooks (Round 3 §7 / P1-09).
 func isConfirmedCorralItem(rawItem json.RawMessage, eventName string) (cmd string, timeout int, ok bool) {
 	ht, c, to, parsed := parseHookItem(rawItem)
-	if !parsed || ht != "command" {
+	if !parsed || ht != "command" || to != HookTimeoutSec {
 		return "", 0, false
 	}
 	if !IsCorralHookCommandForEvent(c, eventName) {
@@ -354,17 +380,17 @@ func InspectFile(raw []byte, exists bool) InspectResult {
 			continue
 		}
 		for _, item := range inner {
-			ht, cmd, timeout, ok := parseHookItem(item)
-			if !ok || ht != "command" {
-				// Non-command or unparseable PermissionRequest hook fails closed (P1-09).
-				res.HasOtherPermissionHooks = true
-				continue
-			}
-			if IsCorralHookCommandForEvent(cmd, EventPermissionRequest) && timeout == HookTimeoutSec {
+			if cmd, _, isOwn := isConfirmedCorralItem(item, EventPermissionRequest); isOwn {
 				res.PermissionRequestHasOwn = true
 				if res.BinPath == "" {
 					res.BinPath = extractBinPathFromCommand(cmd)
 				}
+				continue
+			}
+			ht, cmd, _, ok := parseHookItem(item)
+			if !ok || ht != "command" {
+				// Non-command or unparseable PermissionRequest hook fails closed (P1-09).
+				res.HasOtherPermissionHooks = true
 				continue
 			}
 			if IsKnownNonRewritingHookCommand(cmd) {
@@ -390,12 +416,12 @@ func InspectFile(raw []byte, exists bool) InspectResult {
 			continue
 		}
 		for _, item := range inner {
-			ht, cmd, timeout, ok := parseHookItem(item)
-			if !ok || ht != "command" {
+			if _, _, isOwn := isConfirmedCorralItem(item, EventPostToolUse); isOwn {
+				res.PostToolUseHasOwn = true
 				continue
 			}
-			if IsCorralHookCommandForEvent(cmd, EventPostToolUse) && timeout == HookTimeoutSec {
-				res.PostToolUseHasOwn = true
+			ht, cmd, _, ok := parseHookItem(item)
+			if !ok || ht != "command" {
 				continue
 			}
 			if IsKnownNonRewritingHookCommand(cmd) {

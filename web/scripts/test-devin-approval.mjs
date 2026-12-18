@@ -298,6 +298,55 @@ const firstDeadline = resolveDevinPermDeadlineMs(reqWithRem, 1_000_000)
 assert.equal(firstDeadline, 1_600_000)
 const remountDeadline = resolveDevinPermDeadlineMs(reqWithRem, 1_200_000)
 assert.equal(remountDeadline, 1_600_000, 'remounting card must not extend countdown')
+
+// 5. Round-3 §17: Strictly monotonic receipt_version — equal revision MUST NOT overwrite existing receipt!
+const wsFailedRev5 = {
+  id: 20,
+  session_id: 's1',
+  pane: 'p1',
+  agent_session: 'dv-1',
+  instance_id: 'req-r3-17',
+  choice_label: 'allow_delivered:failed:2',
+  choice_key: 'failed',
+  username: '',
+  created_at: now,
+  evidence_source: 'devin_hook',
+  verdict: 'allow_delivered',
+  receipt_version: 5,
+}
+const staleCompletedSameRev5 = {
+  ...wsFailedRev5,
+  choice_label: 'allow_delivered:completed',
+  choice_key: 'completed',
+  receipt_version: 5,
+}
+let mergedR3 = mergeApprovalReceipts([], wsFailedRev5)
+mergedR3 = mergeApprovalReceipts(mergedR3, staleCompletedSameRev5)
+assert.equal(mergedR3.length, 1)
+assert.equal(
+  mergedR3[0].choice_label,
+  'allow_delivered:failed:2',
+  'equal receipt_version must NOT overwrite newer existing receipt',
+)
+mergedR3 = mergeApprovalReceiptList(mergedR3, [staleCompletedSameRev5])
+assert.equal(
+  mergedR3[0].choice_label,
+  'allow_delivered:failed:2',
+  'historical GET batch with equal receipt_version must NOT overwrite existing receipt',
+)
+// Strictly newer DB revision (rev=6, e.g. state_conflict -> allow_delivered:unknown) DOES replace rev=5!
+const wsConflictRev6 = {
+  ...wsFailedRev5,
+  choice_label: 'allow_delivered:unknown',
+  choice_key: 'unknown',
+  receipt_version: 6,
+}
+mergedR3 = mergeApprovalReceipts(mergedR3, wsConflictRev6)
+assert.equal(
+  mergedR3[0].choice_label,
+  'allow_delivered:unknown',
+  'strictly higher DB revision (6 > 5) must replace existing receipt',
+)
 const tighterDeadline = resolveDevinPermDeadlineMs({ ...reqWithRem, remaining_ms: 350_000 }, 1_200_000)
 assert.equal(tighterDeadline, 1_550_000)
 

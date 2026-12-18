@@ -13,6 +13,7 @@ import (
 const (
 	DevinSubmitPending  = "pending"
 	DevinSubmitAccepted = "accepted"
+	DevinSubmitUnknown  = "unknown"
 	DevinSubmitFailed   = "failed"
 
 	DevinDeliveryDelivered = "delivered"
@@ -22,6 +23,7 @@ const (
 	DevinOutcomeCompleted     = "completed"
 	DevinOutcomeFailed        = "failed"
 	DevinOutcomeBackground    = "background"
+	DevinOutcomeStateConflict = "state_conflict"
 	DevinOutcomeInputMismatch = "input_mismatch"
 	DevinOutcomeRejectedWeb   = "rejected_web"
 	DevinOutcomeUnknown       = "unknown"
@@ -30,7 +32,7 @@ const (
 )
 
 // DevinApprovalSubmission records the web submission audit keyed strictly by
-// unified approval instance (host_id, request_id) (P1-10, P1-12).
+// unified approval instance (host_id, request_id) (P1-10, P1-12, Round 3 §15/§17).
 type DevinApprovalSubmission struct {
 	ID             int64  `json:"id"`
 	SessionID      string `json:"session_id"`
@@ -47,6 +49,8 @@ type DevinApprovalSubmission struct {
 	CommandSummary string `json:"command_summary,omitempty"`
 	Behavior       string `json:"behavior"` // "allow" | "deny"
 	SubmitState    string `json:"submit_state,omitempty"`
+	DBPath         string `json:"db_path,omitempty"`
+	Revision       int64  `json:"revision,omitempty"`
 	UserID         int64  `json:"user_id,omitempty"`
 	Username       string `json:"username,omitempty"`
 	SubmittedAt    int64  `json:"submitted_at"`
@@ -114,8 +118,11 @@ func (r DevinApprovalRecord) ToApprovalReceipt() ApprovalReceipt {
 	}
 
 	makeVersion := func(rank int64) int64 {
-		// Monotonic lifecycle version: higher rank ALWAYS beats lower rank,
-		// and within the same rank a newer timestamp wins (P2-09).
+		// Round 3 §17: Use strictly monotonic DB revision (independent of host
+		// clock skew) when persisted; fall back to rank+timestamp for in-memory structs.
+		if sub.Revision > 0 {
+			return sub.Revision
+		}
 		return rank*1_000_000_000_000 + latestTs
 	}
 
@@ -195,10 +202,10 @@ func (r DevinApprovalRecord) ToApprovalReceipt() ApprovalReceipt {
 				rec.ChoiceLabel = "allow_delivered:failed"
 			}
 			rec.ReceiptVersion = makeVersion(5)
-		case DevinOutcomeUnknown:
+		case DevinOutcomeStateConflict, DevinOutcomeUnknown:
 			rec.ChoiceKey = DevinOutcomeUnknown
 			rec.ChoiceLabel = "allow_delivered:unknown"
-			rec.ReceiptVersion = makeVersion(4)
+			rec.ReceiptVersion = makeVersion(6)
 		}
 	}
 	return rec
@@ -246,6 +253,11 @@ type DevinLaunchBindingRecord struct {
 	WebSessionID   string `json:"web_session_id,omitempty"`
 	DevinVersion   string `json:"devin_version,omitempty"`
 	ConfigHash     string `json:"config_hash,omitempty"`
+	ProcBound      bool   `json:"proc_bound,omitempty"`
+	DevinPID       int    `json:"devin_pid,omitempty"`
+	DevinStart     string `json:"devin_start,omitempty"`
+	ACPPID         int    `json:"acp_pid,omitempty"`
+	ACPStart       string `json:"acp_start,omitempty"`
 	CreatedAt      int64  `json:"created_at"`
 	UpdatedAt      int64  `json:"updated_at"`
 }
@@ -276,11 +288,11 @@ func (s *Store) RecordDevinSubmission(ctx context.Context, sub DevinApprovalSubm
 	res, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO devin_approval_submissions
 			(session_id, owner_id, host_id, pane, agent_session, prompt_id, request_id, tool_use_id,
-			 launch_instance, tool_name, tool_input_hash, command_summary, behavior, submit_state, user_id, username, submitted_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 launch_instance, tool_name, tool_input_hash, command_summary, behavior, submit_state, db_path, revision, user_id, username, submitted_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
 	`, sub.SessionID, sub.OwnerID, sub.HostID, sub.Pane, sub.AgentSession, sub.PromptID,
 		sub.RequestID, sub.ToolUseID, sub.LaunchInstance, sub.ToolName, sub.ToolInputHash,
-		sub.CommandSummary, sub.Behavior, sub.SubmitState, sub.UserID, sub.Username, sub.SubmittedAt)
+		sub.CommandSummary, sub.Behavior, sub.SubmitState, strings.TrimSpace(sub.DBPath), sub.UserID, sub.Username, sub.SubmittedAt)
 	if err != nil {
 		return DevinApprovalSubmission{}, false, err
 	}
@@ -297,28 +309,32 @@ func (s *Store) RecordDevinSubmission(ctx context.Context, sub DevinApprovalSubm
 		return DevinApprovalSubmission{}, false, err
 	}
 	sub.ID = id
+	sub.Revision = 1
 	return sub, true, nil
 }
 
-// FinalizeDevinSubmission updates a pre-RPC pending submission to accepted or failed (P1-10).
+// FinalizeDevinSubmission updates a pre-RPC pending submission to accepted,
+// unknown (indeterminate RPC outcome), or failed, bumping revision monotonically (P1-10, Round 3 §8/§17).
 func (s *Store) FinalizeDevinSubmission(ctx context.Context, hostID int64, requestID, state string) error {
 	requestID = strings.TrimSpace(requestID)
 	if hostID <= 0 || requestID == "" {
 		return fmt.Errorf("host_id and request_id are required")
 	}
-	if state != DevinSubmitAccepted && state != DevinSubmitFailed && state != DevinSubmitPending {
+	if state != DevinSubmitAccepted && state != DevinSubmitUnknown && state != DevinSubmitFailed && state != DevinSubmitPending {
 		return fmt.Errorf("invalid submit_state %q", state)
 	}
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE devin_approval_submissions
-		   SET submit_state = ?
+		   SET submit_state = ?,
+		       revision = revision + 1
 		 WHERE host_id = ? AND request_id = ?
 	`, state, hostID, requestID)
 	return err
 }
 
 // DeletePendingDevinSubmission removes a pre-RPC pending draft when the RPC
-// failed with already_resolved/error and no delivery exists (P1-10).
+// failed with a deterministic business error (already_resolved/not_found/invalid)
+// and no delivery exists (P1-10, Round 3 §8).
 func (s *Store) DeletePendingDevinSubmission(ctx context.Context, hostID int64, requestID string) error {
 	requestID = strings.TrimSpace(requestID)
 	if hostID <= 0 || requestID == "" {
@@ -340,19 +356,20 @@ func (s *Store) getDevinSubmissionByReq(ctx context.Context, hostID int64, reque
 	var sub DevinApprovalSubmission
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, session_id, owner_id, host_id, pane, agent_session, prompt_id, request_id, tool_use_id,
-		       launch_instance, tool_name, tool_input_hash, command_summary, behavior, submit_state, user_id, username, submitted_at
+		       launch_instance, tool_name, tool_input_hash, command_summary, behavior, submit_state, db_path, revision, user_id, username, submitted_at
 		  FROM devin_approval_submissions
 		 WHERE host_id = ? AND request_id = ?
 	`, hostID, requestID).Scan(
 		&sub.ID, &sub.SessionID, &sub.OwnerID, &sub.HostID, &sub.Pane, &sub.AgentSession, &sub.PromptID,
 		&sub.RequestID, &sub.ToolUseID, &sub.LaunchInstance, &sub.ToolName, &sub.ToolInputHash,
-		&sub.CommandSummary, &sub.Behavior, &sub.SubmitState, &sub.UserID, &sub.Username, &sub.SubmittedAt,
+		&sub.CommandSummary, &sub.Behavior, &sub.SubmitState, &sub.DBPath, &sub.Revision, &sub.UserID, &sub.Username, &sub.SubmittedAt,
 	)
 	return sub, err
 }
 
 // RecordDevinDelivery atomically records or monotonically upgrades the hook
-// delivery confirmation for (host_id, request_id) via SQL ON CONFLICT (P1-13).
+// delivery confirmation for (host_id, request_id) via SQL ON CONFLICT and
+// bumps the approval instance's monotonic DB revision (P1-13, Round 3 §17).
 // Precedence: delivered (3) > failed (2) > unknown (1).
 func (s *Store) RecordDevinDelivery(ctx context.Context, d DevinApprovalDelivery) error {
 	if d.DeliveredAt <= 0 {
@@ -367,7 +384,13 @@ func (s *Store) RecordDevinDelivery(ctx context.Context, d DevinApprovalDelivery
 		return fmt.Errorf("invalid devin delivery status %q", d.Status)
 	}
 
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO devin_approval_deliveries
 			(host_id, request_id, agent_session, tool_use_id, launch_instance, status, error_detail, delivered_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -398,17 +421,29 @@ func (s *Store) RecordDevinDelivery(ctx context.Context, d DevinApprovalDelivery
 				ELSE devin_approval_deliveries.delivered_at
 			END
 	`, d.HostID, d.RequestID, d.AgentSession, d.ToolUseID, d.LaunchInstance, d.Status, d.ErrorDetail, d.DeliveredAt)
-	return err
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `
+		UPDATE devin_approval_submissions
+		   SET revision = revision + 1
+		 WHERE host_id = ? AND request_id = ?
+	`, d.HostID, d.RequestID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpsertDevinExecution atomically merges execution and/or rejection-adoption
-// evidence for one approval instance (host_id, request_id) via SQL ON CONFLICT (P1-12, P1-13):
+// evidence for one approval instance (host_id, request_id) via SQL ON CONFLICT
+// and bumps the instance's monotonic DB revision (P1-12, P1-13, Round 3 §10/§17):
 //   - input_mismatch & rejection_adopted are monotonically preserved via MAX.
-//   - Grouped (outcome, exit_code, background_id, tool_call_state, updated_at)
-//     are replaced together ONLY when the incoming event has strictly higher
-//     outcome rank OR (same rank AND updated_at >= existing.updated_at), so an
-//     older event NEVER overwrites a newer result and background_id never leaks
-//     across foreground results.
+//   - Outcome precedence: input_mismatch (9) > state_conflict (7) >
+//     background/completed/failed/rejected_web (5) > unknown (1) > ” (0).
+//   - Only a winning event (higher rank OR same rank with updated_at >= existing)
+//     replaces the grouped (outcome, exit_code, background_id, tool_call_state, updated_at).
+//   - Losing low-rank events NEVER advance updated_at and NEVER graft mismatched tool_call_state.
+//   - Same-rank input_mismatch events preserve MAX(updated_at) without timestamp regression.
 func (s *Store) UpsertDevinExecution(ctx context.Context, e DevinApprovalExecution) error {
 	if e.UpdatedAt <= 0 {
 		e.UpdatedAt = time.Now().UnixMilli()
@@ -437,24 +472,26 @@ func (s *Store) UpsertDevinExecution(ctx context.Context, e DevinApprovalExecuti
 		misInt = 1
 	}
 
-	// Outcome precedence rank expression used consistently in SQL:
-	//   input_mismatch=5, background/completed/failed/rejected_web=3, unknown=1, ''=0.
+	const newRank = `(CASE excluded.outcome WHEN 'input_mismatch' THEN 9 WHEN 'state_conflict' THEN 7 WHEN 'background' THEN 5 WHEN 'completed' THEN 5 WHEN 'failed' THEN 5 WHEN 'rejected_web' THEN 5 WHEN 'unknown' THEN 1 ELSE 0 END)`
+	const oldRank = `(CASE devin_approval_executions.outcome WHEN 'input_mismatch' THEN 9 WHEN 'state_conflict' THEN 7 WHEN 'background' THEN 5 WHEN 'completed' THEN 5 WHEN 'failed' THEN 5 WHEN 'rejected_web' THEN 5 WHEN 'unknown' THEN 1 ELSE 0 END)`
 	const incomingWins = `(
-		excluded.input_mismatch = 1
+		(excluded.input_mismatch = 1 AND (devin_approval_executions.input_mismatch = 0 OR excluded.updated_at >= devin_approval_executions.updated_at))
 		OR (
-			devin_approval_executions.input_mismatch = 0
+			excluded.input_mismatch = 0
+			AND devin_approval_executions.input_mismatch = 0
 			AND excluded.outcome != ''
 			AND (
-				(CASE excluded.outcome WHEN 'input_mismatch' THEN 5 WHEN 'background' THEN 3 WHEN 'completed' THEN 3 WHEN 'failed' THEN 3 WHEN 'rejected_web' THEN 3 WHEN 'unknown' THEN 1 ELSE 0 END)
-				> (CASE devin_approval_executions.outcome WHEN 'input_mismatch' THEN 5 WHEN 'background' THEN 3 WHEN 'completed' THEN 3 WHEN 'failed' THEN 3 WHEN 'rejected_web' THEN 3 WHEN 'unknown' THEN 1 ELSE 0 END)
-				OR (
-					(CASE excluded.outcome WHEN 'input_mismatch' THEN 5 WHEN 'background' THEN 3 WHEN 'completed' THEN 3 WHEN 'failed' THEN 3 WHEN 'rejected_web' THEN 3 WHEN 'unknown' THEN 1 ELSE 0 END)
-					= (CASE devin_approval_executions.outcome WHEN 'input_mismatch' THEN 5 WHEN 'background' THEN 3 WHEN 'completed' THEN 3 WHEN 'failed' THEN 3 WHEN 'rejected_web' THEN 3 WHEN 'unknown' THEN 1 ELSE 0 END)
-					AND excluded.updated_at >= devin_approval_executions.updated_at
-				)
+				` + newRank + ` > ` + oldRank + `
+				OR (` + newRank + ` = ` + oldRank + ` AND excluded.updated_at >= devin_approval_executions.updated_at)
 			)
 		)
 	)`
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 
 	q := `
 		INSERT INTO devin_approval_executions
@@ -471,15 +508,27 @@ func (s *Store) UpsertDevinExecution(ctx context.Context, e DevinApprovalExecuti
 			background_id = CASE WHEN ` + incomingWins + ` THEN excluded.background_id ELSE devin_approval_executions.background_id END,
 			tool_call_state = CASE
 				WHEN ` + incomingWins + ` THEN CASE WHEN excluded.tool_call_state != '' THEN excluded.tool_call_state ELSE devin_approval_executions.tool_call_state END
-				WHEN excluded.tool_call_state != '' AND devin_approval_executions.tool_call_state = '' THEN excluded.tool_call_state
 				ELSE devin_approval_executions.tool_call_state
 			END,
-			updated_at = CASE WHEN ` + incomingWins + ` THEN excluded.updated_at ELSE MAX(devin_approval_executions.updated_at, excluded.updated_at) END
+			updated_at = CASE
+				WHEN ` + incomingWins + ` THEN excluded.updated_at
+				WHEN excluded.input_mismatch = 1 AND devin_approval_executions.input_mismatch = 1 THEN MAX(devin_approval_executions.updated_at, excluded.updated_at)
+				ELSE devin_approval_executions.updated_at
+			END
 	`
-	_, err := s.db.ExecContext(ctx, q,
+	if _, err = tx.ExecContext(ctx, q,
 		e.HostID, e.RequestID, e.AgentSession, e.ToolUseID, e.Outcome, exitCode,
-		e.BackgroundID, e.ToolCallState, rejInt, misInt, e.UpdatedAt)
-	return err
+		e.BackgroundID, e.ToolCallState, rejInt, misInt, e.UpdatedAt); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `
+		UPDATE devin_approval_submissions
+		   SET revision = revision + 1
+		 WHERE host_id = ? AND request_id = ?
+	`, e.HostID, e.RequestID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetDevinApprovalRecord fetches the merged view strictly for one approval
@@ -570,7 +619,7 @@ func (s *Store) ListDevinApprovalReceipts(ctx context.Context, sessionID, pane, 
 		SELECT
 			s.id, s.session_id, s.owner_id, s.host_id, s.pane, s.agent_session, s.prompt_id,
 			s.request_id, s.tool_use_id, s.launch_instance, s.tool_name, s.tool_input_hash,
-			s.command_summary, s.behavior, s.submit_state, s.user_id, s.username, s.submitted_at,
+			s.command_summary, s.behavior, s.submit_state, s.db_path, s.revision, s.user_id, s.username, s.submitted_at,
 			d.status, d.error_detail, d.delivered_at,
 			e.outcome, e.exit_code, e.background_id, e.tool_call_state, e.rejection_adopted, e.input_mismatch, e.updated_at
 		FROM devin_approval_submissions s
@@ -604,14 +653,14 @@ func (s *Store) ListDevinApprovalReceipts(ctx context.Context, sessionID, pane, 
 		if err := rows.Scan(
 			&sub.ID, &sub.SessionID, &sub.OwnerID, &sub.HostID, &sub.Pane, &sub.AgentSession, &sub.PromptID,
 			&sub.RequestID, &sub.ToolUseID, &sub.LaunchInstance, &sub.ToolName, &sub.ToolInputHash,
-			&sub.CommandSummary, &sub.Behavior, &sub.SubmitState, &sub.UserID, &sub.Username, &sub.SubmittedAt,
+			&sub.CommandSummary, &sub.Behavior, &sub.SubmitState, &sub.DBPath, &sub.Revision, &sub.UserID, &sub.Username, &sub.SubmittedAt,
 			&dStatus, &dErr, &dAt,
 			&eOutcome, &eExit, &eBg, &eTCState, &eRej, &eMis, &eAt,
 		); err != nil {
 			return nil, err
 		}
-		// Only surface pending submissions once delivery or execution evidence arrives.
-		if sub.SubmitState == DevinSubmitPending && !dStatus.Valid && !eOutcome.Valid {
+		// Only surface pending/unknown submissions once delivery or execution evidence arrives.
+		if (sub.SubmitState == DevinSubmitPending || sub.SubmitState == DevinSubmitUnknown) && !dStatus.Valid && !eOutcome.Valid {
 			continue
 		}
 		rec := DevinApprovalRecord{Submission: sub}
@@ -795,25 +844,23 @@ func (s *Store) TripHostDevinCircuitBreaker(ctx context.Context, ownerID, hostID
 	return err
 }
 
-// ResetHostDevinCircuitBreaker clears circuit_broken ONLY if expectedGen matches
-// the current circuit_gen (when expectedGen > 0), preventing a stale reset
-// click from wiping a newer concurrent circuit break (P1-08).
+// ResetHostDevinCircuitBreaker clears circuit_broken ONLY if expectedGen > 0,
+// circuit_broken = 1, AND circuit_gen = expectedGen (Round 3 §6 / P1-08).
+// Never performs an unconditional reset when expectedGen <= 0.
 func (s *Store) ResetHostDevinCircuitBreaker(ctx context.Context, ownerID, hostID, expectedGen int64) (reset bool, currentGen int64, err error) {
-	now := time.Now().UnixMilli()
-	var res sql.Result
-	if expectedGen > 0 {
-		res, err = s.db.ExecContext(ctx, `
-			UPDATE host_devin_approval_state
-			   SET circuit_broken = 0, circuit_reason = '', circuit_at = 0, updated_at = ?
-			 WHERE owner_id = ? AND host_id = ? AND circuit_gen = ?
-		`, now, ownerID, hostID, expectedGen)
-	} else {
-		res, err = s.db.ExecContext(ctx, `
-			UPDATE host_devin_approval_state
-			   SET circuit_broken = 0, circuit_reason = '', circuit_at = 0, updated_at = ?
-			 WHERE owner_id = ? AND host_id = ?
-		`, now, ownerID, hostID)
+	if expectedGen <= 0 {
+		st, _, gerr := s.GetHostDevinApprovalState(ctx, ownerID, hostID)
+		if gerr != nil {
+			return false, 0, gerr
+		}
+		return false, st.CircuitGen, fmt.Errorf("positive expected_gen is required to reset circuit breaker")
 	}
+	now := time.Now().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE host_devin_approval_state
+		   SET circuit_broken = 0, circuit_reason = '', circuit_at = 0, updated_at = ?
+		 WHERE owner_id = ? AND host_id = ? AND circuit_broken = 1 AND circuit_gen = ?
+	`, now, ownerID, hostID, expectedGen)
 	if err != nil {
 		return false, 0, err
 	}
@@ -931,8 +978,8 @@ func (s *Store) ListEnabledHostDevinStates(ctx context.Context) ([]HostDevinAppr
 	return out, rows.Err()
 }
 
-// SaveDevinLaunchBinding persists a Corral-launched Devin binding for recovery
-// across gateway restarts and corrald reconnects (P2-04).
+// SaveDevinLaunchBinding persists a Corral-launched Devin binding (and optional
+// pinned process identity) for recovery across gateway/corrald restarts (P2-04, Round 3 §3).
 func (s *Store) SaveDevinLaunchBinding(ctx context.Context, b DevinLaunchBindingRecord) error {
 	now := time.Now().UnixMilli()
 	if b.CreatedAt <= 0 {
@@ -945,11 +992,16 @@ func (s *Store) SaveDevinLaunchBinding(ctx context.Context, b DevinLaunchBinding
 	if b.LaunchToken == "" || b.OwnerID <= 0 || b.HostID <= 0 || b.Mode == "" {
 		return fmt.Errorf("invalid devin launch binding")
 	}
+	pbInt := 0
+	if b.ProcBound {
+		pbInt = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO devin_launch_bindings
 			(launch_token, owner_id, host_id, mode, herdr_socket, herdr_workspace, pane,
-			 tmux_socket, tmux_session_id, tmux_pane, web_session_id, devin_version, config_hash, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 tmux_socket, tmux_session_id, tmux_pane, web_session_id, devin_version, config_hash,
+			 proc_bound, devin_pid, devin_start, acp_pid, acp_start, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(launch_token) DO UPDATE SET
 			mode = excluded.mode,
 			herdr_socket = excluded.herdr_socket,
@@ -961,9 +1013,50 @@ func (s *Store) SaveDevinLaunchBinding(ctx context.Context, b DevinLaunchBinding
 			web_session_id = excluded.web_session_id,
 			devin_version = CASE WHEN excluded.devin_version != '' THEN excluded.devin_version ELSE devin_launch_bindings.devin_version END,
 			config_hash = CASE WHEN excluded.config_hash != '' THEN excluded.config_hash ELSE devin_launch_bindings.config_hash END,
+			proc_bound = CASE WHEN excluded.proc_bound = 1 THEN 1 ELSE devin_launch_bindings.proc_bound END,
+			devin_pid = CASE WHEN excluded.proc_bound = 1 THEN excluded.devin_pid ELSE devin_launch_bindings.devin_pid END,
+			devin_start = CASE WHEN excluded.proc_bound = 1 THEN excluded.devin_start ELSE devin_launch_bindings.devin_start END,
+			acp_pid = CASE WHEN excluded.proc_bound = 1 THEN excluded.acp_pid ELSE devin_launch_bindings.acp_pid END,
+			acp_start = CASE WHEN excluded.proc_bound = 1 THEN excluded.acp_start ELSE devin_launch_bindings.acp_start END,
 			updated_at = excluded.updated_at
 	`, b.LaunchToken, b.OwnerID, b.HostID, b.Mode, b.HerdrSocket, b.HerdrWorkspace, b.Pane,
-		b.TmuxSocket, b.TmuxSessionID, b.TmuxPane, b.WebSessionID, b.DevinVersion, b.ConfigHash, b.CreatedAt, b.UpdatedAt)
+		b.TmuxSocket, b.TmuxSessionID, b.TmuxPane, b.WebSessionID, b.DevinVersion, b.ConfigHash,
+		pbInt, b.DevinPID, strings.TrimSpace(b.DevinStart), b.ACPPID, strings.TrimSpace(b.ACPStart),
+		b.CreatedAt, b.UpdatedAt)
+	return err
+}
+
+// UpdateDevinLaunchBindingProc persists the pinned (DevinPID, DevinStart, ACPPID, ACPStart)
+// identity once corrald locks onto the newly launched Devin process (Round 3 §3).
+func (s *Store) UpdateDevinLaunchBindingProc(ctx context.Context, launchToken string, devinPID int, devinStart string, acpPID int, acpStart string) error {
+	tok := strings.TrimSpace(launchToken)
+	if tok == "" || devinPID <= 0 || strings.TrimSpace(devinStart) == "" || acpPID <= 0 || strings.TrimSpace(acpStart) == "" {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE devin_launch_bindings
+		   SET proc_bound = 1,
+		       devin_pid = ?,
+		       devin_start = ?,
+		       acp_pid = ?,
+		       acp_start = ?,
+		       updated_at = ?
+		 WHERE launch_token = ?
+	`, devinPID, strings.TrimSpace(devinStart), acpPID, strings.TrimSpace(acpStart), now, tok)
+	return err
+}
+
+// TouchDevinLaunchBinding refreshes updated_at for a live Devin launch binding
+// so sessions running >24 hours are not pruned (Round 3 §13).
+func (s *Store) TouchDevinLaunchBinding(ctx context.Context, launchToken string) error {
+	tok := strings.TrimSpace(launchToken)
+	if tok == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE devin_launch_bindings SET updated_at = ? WHERE launch_token = ?
+	`, time.Now().UnixMilli(), tok)
 	return err
 }
 
@@ -974,14 +1067,17 @@ func (s *Store) GetDevinLaunchBinding(ctx context.Context, launchToken string) (
 		return nil, nil
 	}
 	var b DevinLaunchBindingRecord
+	var pbInt int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT launch_token, owner_id, host_id, mode, herdr_socket, herdr_workspace, pane,
-		       tmux_socket, tmux_session_id, tmux_pane, web_session_id, devin_version, config_hash, created_at, updated_at
+		       tmux_socket, tmux_session_id, tmux_pane, web_session_id, devin_version, config_hash,
+		       proc_bound, devin_pid, devin_start, acp_pid, acp_start, created_at, updated_at
 		  FROM devin_launch_bindings
 		 WHERE launch_token = ?
 	`, tok).Scan(
 		&b.LaunchToken, &b.OwnerID, &b.HostID, &b.Mode, &b.HerdrSocket, &b.HerdrWorkspace, &b.Pane,
-		&b.TmuxSocket, &b.TmuxSessionID, &b.TmuxPane, &b.WebSessionID, &b.DevinVersion, &b.ConfigHash, &b.CreatedAt, &b.UpdatedAt,
+		&b.TmuxSocket, &b.TmuxSessionID, &b.TmuxPane, &b.WebSessionID, &b.DevinVersion, &b.ConfigHash,
+		&pbInt, &b.DevinPID, &b.DevinStart, &b.ACPPID, &b.ACPStart, &b.CreatedAt, &b.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -989,6 +1085,7 @@ func (s *Store) GetDevinLaunchBinding(ctx context.Context, launchToken string) (
 	if err != nil {
 		return nil, err
 	}
+	b.ProcBound = pbInt != 0
 	return &b, nil
 }
 
@@ -1002,20 +1099,22 @@ func (s *Store) DeleteDevinLaunchBinding(ctx context.Context, launchToken string
 	return err
 }
 
-// ListDevinLaunchBindingsForHost lists recent bindings for (owner_id, host_id)
-// so corrald reconnects can re-register live Devin sessions (P2-04).
+// ListDevinLaunchBindingsForHost lists persisted bindings for (owner_id, host_id)
+// without a small 128-row cap so long-running hosts recover all active sessions
+// across corrald reconnects (P2-04, Round 3 §13).
 func (s *Store) ListDevinLaunchBindingsForHost(ctx context.Context, ownerID, hostID int64, maxAge time.Duration) ([]DevinLaunchBindingRecord, error) {
 	if maxAge <= 0 {
-		maxAge = 24 * time.Hour
+		maxAge = 7 * 24 * time.Hour
 	}
 	cutoff := time.Now().Add(-maxAge).UnixMilli()
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT launch_token, owner_id, host_id, mode, herdr_socket, herdr_workspace, pane,
-		       tmux_socket, tmux_session_id, tmux_pane, web_session_id, devin_version, config_hash, created_at, updated_at
+		       tmux_socket, tmux_session_id, tmux_pane, web_session_id, devin_version, config_hash,
+		       proc_bound, devin_pid, devin_start, acp_pid, acp_start, created_at, updated_at
 		  FROM devin_launch_bindings
 		 WHERE owner_id = ? AND host_id = ? AND updated_at >= ?
 		 ORDER BY updated_at DESC
-		 LIMIT 128
+		 LIMIT 4096
 	`, ownerID, hostID, cutoff)
 	if err != nil {
 		return nil, err
@@ -1024,19 +1123,64 @@ func (s *Store) ListDevinLaunchBindingsForHost(ctx context.Context, ownerID, hos
 	var out []DevinLaunchBindingRecord
 	for rows.Next() {
 		var b DevinLaunchBindingRecord
+		var pbInt int
 		if err := rows.Scan(
 			&b.LaunchToken, &b.OwnerID, &b.HostID, &b.Mode, &b.HerdrSocket, &b.HerdrWorkspace, &b.Pane,
-			&b.TmuxSocket, &b.TmuxSessionID, &b.TmuxPane, &b.WebSessionID, &b.DevinVersion, &b.ConfigHash, &b.CreatedAt, &b.UpdatedAt,
+			&b.TmuxSocket, &b.TmuxSessionID, &b.TmuxPane, &b.WebSessionID, &b.DevinVersion, &b.ConfigHash,
+			&pbInt, &b.DevinPID, &b.DevinStart, &b.ACPPID, &b.ACPStart, &b.CreatedAt, &b.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		b.ProcBound = pbInt != 0
 		out = append(out, b)
 	}
 	return out, rows.Err()
 }
 
+// ListInFlightDevinSubmissionsForHost returns recent web-allowed submissions
+// that have not yet recorded a PostToolUse execution outcome so corrald can
+// re-hydrate its managed decision index after a daemon restart (Round 3 §11).
+func (s *Store) ListInFlightDevinSubmissionsForHost(ctx context.Context, ownerID, hostID int64, sinceMs int64, limit int) ([]DevinApprovalSubmission, error) {
+	if limit <= 0 || limit > 2048 {
+		limit = 512
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT s.id, s.session_id, s.owner_id, s.host_id, s.pane, s.agent_session, s.prompt_id,
+		       s.request_id, s.tool_use_id, s.launch_instance, s.tool_name, s.tool_input_hash,
+		       s.command_summary, s.behavior, s.submit_state, s.db_path, s.revision, s.user_id, s.username, s.submitted_at
+		  FROM devin_approval_submissions s
+		  LEFT JOIN devin_approval_executions e
+		    ON e.host_id = s.host_id AND e.request_id = s.request_id
+		 WHERE s.owner_id = ? AND s.host_id = ?
+		   AND s.behavior = 'allow'
+		   AND s.submit_state IN ('accepted', 'unknown')
+		   AND s.submitted_at >= ?
+		   AND s.tool_input_hash != ''
+		   AND (e.outcome IS NULL OR e.outcome = '')
+		 ORDER BY s.submitted_at DESC
+		 LIMIT ?
+	`, ownerID, hostID, sinceMs, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DevinApprovalSubmission
+	for rows.Next() {
+		var sub DevinApprovalSubmission
+		if err := rows.Scan(
+			&sub.ID, &sub.SessionID, &sub.OwnerID, &sub.HostID, &sub.Pane, &sub.AgentSession, &sub.PromptID,
+			&sub.RequestID, &sub.ToolUseID, &sub.LaunchInstance, &sub.ToolName, &sub.ToolInputHash,
+			&sub.CommandSummary, &sub.Behavior, &sub.SubmitState, &sub.DBPath, &sub.Revision, &sub.UserID, &sub.Username, &sub.SubmittedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, sub)
+	}
+	return out, rows.Err()
+}
+
 // PruneDevinApprovals removes old Devin approval lifecycle rows and stale launch
-// bindings older than maxAge (P3-03).
+// bindings older than maxAge (P3-03, Round 3 §13: retains active pinned bindings up to 7d).
 func (s *Store) PruneDevinApprovals(ctx context.Context, now time.Time, maxAge time.Duration) error {
 	if maxAge <= 0 {
 		maxAge = 14 * 24 * time.Hour
@@ -1051,7 +1195,7 @@ func (s *Store) PruneDevinApprovals(ctx context.Context, now time.Time, maxAge t
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM devin_approval_executions WHERE updated_at < ?`, cutoff); err != nil {
 		return err
 	}
-	bindingCutoff := now.Add(-24 * time.Hour).UnixMilli()
+	bindingCutoff := now.Add(-7 * 24 * time.Hour).UnixMilli()
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM devin_launch_bindings WHERE updated_at < ?`, bindingCutoff); err != nil {
 		return err
 	}

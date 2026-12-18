@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,6 +339,11 @@ con.close()
 	}
 	if rBefore := rec.ToApprovalReceipt(); rBefore.Verdict != "delivery_unknown" {
 		t.Fatalf("before delivery ack, verdict = %q, want delivery_unknown", rBefore.Verdict)
+	}
+
+	// 0) Seed whitelisted Devin host state so execution_result & rejection_adoption are active (Round 3 §12).
+	if err := s.store.SetHostDevinEnabled(ctx, ownerID, hostID, true, true, false, devinhook.BaselineWhitelistedVersion); err != nil {
+		t.Fatal(err)
 	}
 
 	// 2) Mint a valid Devin launch binding so spoofed events are rejected and bound events are accepted.
@@ -765,4 +772,381 @@ func TestDevinCapabilitiesV1AdminPATMiddlewareAuth(t *testing.T) {
 	if capsMap["execution_result"] != false {
 		t.Fatalf("expected execution_result=false in degrade response: %v", res.json())
 	}
+}
+
+// TestDevinApprovalRound3_AllWebFixes covers Round 3 §2, §5, §6, §8, §12, §14, §15, §16.
+func TestDevinApprovalRound3_AllWebFixes(t *testing.T) {
+	// 1. Round 3 §2: devinHookRead resolves devin_bin=<abs> via agentSupplementPathBody.
+	t.Run("r3_02_devin_hook_read_resolves_devin_bin", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		binDir := filepath.Join(tmpHome, ".local", "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeDevin := filepath.Join(binDir, "devin")
+		if err := os.WriteFile(fakeDevin, []byte("#!/bin/sh\necho 'devin 3000.17.20'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", "-c", devinHookRead)
+		cmd.Env = []string{"HOME=" + tmpHome, "PATH=/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("devinHookRead failed: %v\n%s", err, string(out))
+		}
+		res := parseDevinHookRead(out)
+		if res.devinVersion != "3000.17.20" || res.devinBin != fakeDevin {
+			t.Fatalf("parseDevinHookRead = %+v, want version=3000.17.20 bin=%q", res, fakeDevin)
+		}
+	})
+
+	// 2. Round 3 §5: orphanDevinReleaseRef refuses foreign gateway / foreign scope.
+	t.Run("r3_05_orphan_release_ref_guards_shared_corrald", func(t *testing.T) {
+		h := newHarness(t)
+		s := h.srv
+		myGW := s.devinGatewayInstanceID()
+		refs := []gw.HostUserRef{{UserID: 1, HostID: 10}, {UserID: 2, HostID: 20}}
+
+		if _, ok := s.orphanDevinReleaseRef(refs, proto.PermissionRequestInfo{
+			ID: "r1", Scope: proto.DevinScopeKey(1, 10), GatewayInstanceID: "other-gw",
+		}); ok {
+			t.Fatalf("must NOT release request owned by another gateway instance")
+		}
+		if _, ok := s.orphanDevinReleaseRef(refs, proto.PermissionRequestInfo{
+			ID: "r2", Scope: proto.DevinScopeKey(9, 99), GatewayInstanceID: myGW,
+		}); ok {
+			t.Fatalf("must NOT release request owned by non-matching scope")
+		}
+		if _, ok := s.orphanDevinReleaseRef(refs, proto.PermissionRequestInfo{
+			ID: "r3", Scope: "", GatewayInstanceID: myGW,
+		}); ok {
+			t.Fatalf("must NOT release request with empty scope")
+		}
+		ref, ok := s.orphanDevinReleaseRef(refs, proto.PermissionRequestInfo{
+			ID: "r4", Scope: proto.DevinScopeKey(2, 20), GatewayInstanceID: myGW,
+		})
+		if !ok || ref.UserID != 2 || ref.HostID != 20 {
+			t.Fatalf("expected owned ref (2, 20), got ok=%v ref=%+v", ok, ref)
+		}
+	})
+
+	// 3. Round 3 §6: POST /api/hosts/{id}/devin-hook reset_breaker requires expected_gen > 0.
+	t.Run("r3_06_reset_breaker_requires_positive_expected_gen", func(t *testing.T) {
+		h := newHarness(t)
+		admin := h.admin()
+		srv := h.sshServer(t.TempDir())
+		hostID := h.hostFor(admin, srv.Addr.Port)
+		ctx := context.Background()
+		_ = h.srv.store.SetHostDevinEnabled(ctx, 1, hostID, true, true, false, devinhook.BaselineWhitelistedVersion)
+		_ = h.srv.store.TripHostDevinCircuitBreaker(ctx, 1, hostID, "tamper")
+
+		// Missing expected_gen -> 400 expected_gen_required
+		r := admin.do("POST", fmt.Sprintf("/api/hosts/%d/devin-hook", hostID), map[string]any{
+			"reset_breaker": true,
+		})
+		mustStatus(t, r, http.StatusBadRequest, "missing expected_gen rejected")
+		if r.json()["error"] != "expected_gen_required" {
+			t.Fatalf("expected error=expected_gen_required, got %v", r.json())
+		}
+		// Zero expected_gen -> 400 expected_gen_required
+		r = admin.do("POST", fmt.Sprintf("/api/hosts/%d/devin-hook", hostID), map[string]any{
+			"reset_breaker": true,
+			"expected_gen":  0,
+		})
+		mustStatus(t, r, http.StatusBadRequest, "zero expected_gen rejected")
+		st, _, _ := h.srv.store.GetHostDevinApprovalState(ctx, 1, hostID)
+		if !st.CircuitBroken {
+			t.Fatalf("invalid reset_breaker cleared circuit_broken!")
+		}
+	})
+
+	// 4. Round 3 §8: Concurrent duplicate submissions grant unique ownership; indeterminate RPC keeps row for late delivery.
+	t.Run("r3_08_concurrent_submission_unique_owner_and_unknown_rpc_reconciles", func(t *testing.T) {
+		h := newHarness(t)
+		s := h.srv
+		ctx := context.Background()
+		const ownerID, hostID int64 = 1, 88
+
+		var winners atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, inserted, err := s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
+					SessionID: "ws-r3-8", OwnerID: ownerID, HostID: hostID, Pane: "p1",
+					AgentSession: "dv-r3-8", RequestID: "req-race-8", ToolUseID: "call-race-8",
+					Behavior: "allow", UserID: int64(idx + 1), Username: fmt.Sprintf("u%d", idx+1),
+					SubmitState: store.DevinSubmitPending, SubmittedAt: 1000,
+				})
+				if err == nil && inserted {
+					winners.Add(1)
+				}
+			}(i)
+		}
+		wg.Wait()
+		if winners.Load() != 1 {
+			t.Fatalf("expected exactly 1 submission winner, got %d", winners.Load())
+		}
+		// Indeterminate RPC outcome marks SubmitState=unknown (preserves row), and late delivery still merges!
+		if err := s.store.FinalizeDevinSubmission(ctx, hostID, "req-race-8", store.DevinSubmitUnknown); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
+			HostID: hostID, RequestID: "req-race-8", Status: store.DevinDeliveryDelivered, DeliveredAt: 1010,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := s.store.GetDevinApprovalRecord(ctx, hostID, "req-race-8", "", "")
+		if err != nil || rec == nil || rec.Delivery == nil {
+			t.Fatalf("unknown submission failed to reconcile late delivery: %+v err=%v", rec, err)
+		}
+		if rec.Submission.SubmitState != store.DevinSubmitUnknown || rec.Delivery.Status != store.DevinDeliveryDelivered {
+			t.Fatalf("unexpected reconciled state: sub=%+v del=%+v", rec.Submission, rec.Delivery)
+		}
+	})
+
+	// 5. Round 3 §12: !wl boolean inversion fixed — unwhitelisted host fails closed on execution_result & rejection_adoption!
+	t.Run("r3_12_unwhitelisted_host_fails_closed_on_execution_and_rejection_adoption", func(t *testing.T) {
+		h := newHarness(t)
+		s := h.srv
+		ctx := context.Background()
+		const ownerID, hostID int64 = 1, 91
+		// Explicitly non-whitelisted version (wl=false).
+		_ = s.store.SetHostDevinEnabled(ctx, ownerID, hostID, true, true, false, "3000.99.99")
+		launchTok, err := s.permHooks.mintDevinPreLaunchToken(ownerID, hostID, "/home/dev/.local/state/herdr/default.sock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs := []gw.HostUserRef{{UserID: ownerID, HostID: hostID}}
+
+		_, _, _ = s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
+			SessionID: "ws-12", OwnerID: ownerID, HostID: hostID, Pane: "p1",
+			AgentSession: "dv-12", RequestID: "req-wl-allow", ToolUseID: "call-wl-allow",
+			Behavior: "allow", ToolInputHash: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"ls"}`)),
+			SubmittedAt: 1000,
+		})
+		_ = s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
+			HostID: hostID, RequestID: "req-wl-allow", Status: store.DevinDeliveryDelivered, DeliveredAt: 1005,
+		})
+		zero := 0
+		s.onCorraldPermissionPostToolUse(refs, proto.PermissionPostToolUseEventData{
+			ID: "req-wl-allow", AgentKind: proto.PermissionAgentDevin, LaunchToken: launchTok,
+			SessionID: "dv-12", ToolUseID: "call-wl-allow", ToolName: "exec",
+			ToolInput:    json.RawMessage(`{"command":"ls"}`),
+			ToolInputSHA: devinhook.ToolInputSHA256(json.RawMessage(`{"command":"ls"}`)),
+			OutcomeKind:  store.DevinOutcomeCompleted, ExitCode: &zero, AtMs: 1010,
+		})
+		recAllow, _ := s.store.GetDevinApprovalRecord(ctx, hostID, "req-wl-allow", "", "")
+		if recAllow.Execution == nil || recAllow.Execution.Outcome != store.DevinOutcomeUnknown {
+			t.Fatalf("unwhitelisted host must NOT adopt completed outcome (fail-closed -> unknown): %+v", recAllow.Execution)
+		}
+
+		// Rejection adoption must also NOT trigger when wl=false!
+		_, _, _ = s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
+			SessionID: "ws-12", OwnerID: ownerID, HostID: hostID, Pane: "p1",
+			AgentSession: "dv-12", RequestID: "req-wl-deny", ToolUseID: "call-wl-deny",
+			Behavior: "deny", UserID: 1, Username: "alice", SubmittedAt: 1020,
+		})
+		var verifyCalls atomic.Int32
+		devinVerifyMu.Lock()
+		origHook := devinRejectionVerifyHook
+		devinRejectionVerifyHook = func(_ context.Context, _ int64, _, _, _ string) (bool, bool, string) {
+			verifyCalls.Add(1)
+			return true, true, "rejected"
+		}
+		devinVerifyMu.Unlock()
+		t.Cleanup(func() {
+			devinVerifyMu.Lock()
+			devinRejectionVerifyHook = origHook
+			devinVerifyMu.Unlock()
+		})
+		s.startDevinRejectionVerify(&devinPendingRejectMarker{
+			ownerID: ownerID, hostID: hostID, requestID: "req-wl-deny",
+			agentSession: "dv-12", toolUseID: "call-wl-deny", marker: "0123456789abcdef0123456789abcdef",
+		})
+		time.Sleep(50 * time.Millisecond)
+		if verifyCalls.Load() != 0 {
+			t.Fatalf("rejection verify must NOT run when wl=false, got %d calls", verifyCalls.Load())
+		}
+	})
+
+	// 6. Round 3 §14: runDevinRejectionVerify retries past (found=true, matched=false) until matched=true!
+	t.Run("r3_14_rejection_verify_continues_after_found_unmatched", func(t *testing.T) {
+		h := newHarness(t)
+		s := h.srv
+		ctx := context.Background()
+		const ownerID, hostID int64 = 1, 92
+		_ = s.store.SetHostDevinEnabled(ctx, ownerID, hostID, true, true, false, devinhook.BaselineWhitelistedVersion)
+		_, _, _ = s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
+			SessionID: "ws-14", OwnerID: ownerID, HostID: hostID, Pane: "p1",
+			AgentSession: "dv-14", RequestID: "req-retry-14", ToolUseID: "call-retry-14",
+			Behavior: "deny", UserID: 1, Username: "alice", SubmittedAt: 1000,
+		})
+		_ = s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
+			HostID: hostID, RequestID: "req-retry-14", Status: store.DevinDeliveryDelivered, DeliveredAt: 1005,
+		})
+
+		var attempts atomic.Int32
+		devinVerifyMu.Lock()
+		origHook := devinRejectionVerifyHook
+		devinRejectionVerifyHook = func(_ context.Context, _ int64, _, _, _ string) (bool, bool, string) {
+			if attempts.Add(1) == 1 {
+				return true, false, "completed" // older row with same tool_call_id!
+			}
+			return true, true, "rejected" // new row flushed on attempt 2!
+		}
+		devinVerifyMu.Unlock()
+		t.Cleanup(func() {
+			devinVerifyMu.Lock()
+			devinRejectionVerifyHook = origHook
+			devinVerifyMu.Unlock()
+		})
+
+		s.runDevinRejectionVerify(&devinPendingRejectMarker{
+			ownerID: ownerID, hostID: hostID, requestID: "req-retry-14",
+			agentSession: "dv-14", toolUseID: "call-retry-14", marker: "0123456789abcdef0123456789abcdef",
+		})
+		if attempts.Load() < 2 {
+			t.Fatalf("expected >= 2 attempts after found&&!matched, got %d", attempts.Load())
+		}
+		rec, _ := s.store.GetDevinApprovalRecord(ctx, hostID, "req-retry-14", "", "")
+		if rec.Execution == nil || !rec.Execution.RejectionAdopted {
+			t.Fatalf("expected RejectionAdopted=true on retry 2, got %+v", rec.Execution)
+		}
+	})
+
+	// 7. Round 3 §15: Bounded tool_call_state worker pool reconciles completed + failed -> state_conflict!
+	t.Run("r3_15_bounded_tool_state_worker_pool_reconciles_state_conflict", func(t *testing.T) {
+		h := newHarness(t)
+		s := h.srv
+		ctx := context.Background()
+		const ownerID, hostID int64 = 1, 93
+		_ = s.store.SetHostDevinEnabled(ctx, ownerID, hostID, true, true, false, devinhook.BaselineWhitelistedVersion)
+		if _, _, err := s.store.RecordDevinSubmission(ctx, store.DevinApprovalSubmission{
+			SessionID: "ws-15", OwnerID: ownerID, HostID: hostID, Pane: "p1",
+			DBPath:       "/home/dev/.local/share/devin/cli/sessions/sessions.db",
+			AgentSession: "dv-15", RequestID: "req-pool-15", ToolUseID: "call-pool-15",
+			Behavior: "allow", SubmittedAt: 1000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.store.RecordDevinDelivery(ctx, store.DevinApprovalDelivery{
+			HostID: hostID, RequestID: "req-pool-15", Status: store.DevinDeliveryDelivered, DeliveredAt: 1005,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		exit0 := 0
+		if err := s.store.UpsertDevinExecution(ctx, store.DevinApprovalExecution{
+			HostID: hostID, RequestID: "req-pool-15", AgentSession: "dv-15", ToolUseID: "call-pool-15",
+			Outcome: store.DevinOutcomeCompleted, ExitCode: &exit0, UpdatedAt: 1010,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		doneCh := make(chan struct{}, 1)
+		devinVerifyMu.Lock()
+		origStateHook := devinToolCallStateHook
+		devinToolCallStateHook = func(_ context.Context, _ int64, _, _ string) string {
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+			return "failed"
+		}
+		devinVerifyMu.Unlock()
+		t.Cleanup(func() {
+			devinVerifyMu.Lock()
+			devinToolCallStateHook = origStateHook
+			devinVerifyMu.Unlock()
+		})
+
+		s.enqueueDevinToolStateCheck(devinToolStateTask{
+			ownerID: ownerID, hostID: hostID, webSessionID: "ws-15",
+			dbPath:    "/home/dev/.local/share/devin/cli/sessions/sessions.db",
+			requestID: "req-pool-15", agentSession: "dv-15", toolUseID: "call-pool-15",
+			parsed: devinhook.PostToolUseOutcome{Kind: store.DevinOutcomeCompleted, ExitCode: &exit0},
+			atMs:   1010,
+		})
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("tool_call_state worker pool did not execute task")
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			rec, _ := s.store.GetDevinApprovalRecord(ctx, hostID, "req-pool-15", "", "")
+			if rec != nil && rec.Execution != nil && rec.Execution.Outcome == store.DevinOutcomeStateConflict {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		rec, err := s.store.GetDevinApprovalRecord(ctx, hostID, "req-pool-15", "", "")
+		t.Fatalf("worker pool did not reconcile completed+failed to state_conflict: rec=%+v err=%v", rec, err)
+	})
+
+	// 8. Round 3 §16: Reconnect sync does NOT double-subtract elapsed time from RemainingSubmitMs,
+	// and explicit HasSubmitDeadline=true with RemainingSubmitMs=0 stays expired (never resets to 600s).
+	t.Run("r3_16_reconnect_remaining_ms_no_double_subtract_and_zero_expired", func(t *testing.T) {
+		curNow := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+		ps := &permHookStore{nowFn: func() time.Time { return curNow }}
+
+		herdrSock := "/home/dev/.local/state/herdr/default.sock"
+		tgt := permLaunchTarget{
+			OwnerID:         1,
+			HostID:          94,
+			HerdrSocket:     herdrSock,
+			HerdrSocketHash: herdrSocketHash(herdrSock),
+			Pane:            "pane-16",
+		}
+		sessCtx := permSessionCtx{
+			OwnerID:        1,
+			HostID:         94,
+			WebSessionID:   "ws-16",
+			Persistence:    store.PersistHerdr,
+			HerdrSocket:    herdrSock,
+			Pane:           "pane-16",
+			DevinSessionID: "dv-16",
+		}
+		// Initial arrival at T0 with 600s remaining.
+		req0 := proto.PermissionRequestInfo{
+			ID: "req-reconn-16", AgentKind: proto.PermissionAgentDevin,
+			SessionID: "dv-16", ToolUseID: "call-16", ToolName: "exec",
+			RemainingSubmitMs: 600_000, HasSubmitDeadline: true,
+		}
+		if !ps.upsertRequest(1, 94, req0, tgt) {
+			t.Fatal("upsertRequest failed")
+		}
+
+		// Advance clock 400s; reconnect sync arrives carrying fresh RemainingSubmitMs=200_000.
+		// Must preserve exact 200_000ms (NOT 200_000 - 400_000 = 0!).
+		curNow = curNow.Add(400 * time.Second)
+		reqSync := req0
+		reqSync.RemainingSubmitMs = 200_000
+		ps.syncHostWithOverflow(1, 94, []resolvedLaunchReq{{req: reqSync, target: tgt}}, 0)
+
+		reqs, _ := ps.matchAllForConversation(sessCtx, proto.PermissionAgentDevin, "")
+		if len(reqs) != 1 {
+			t.Fatalf("expected 1 active Devin request after reconnect sync, got %d", len(reqs))
+		}
+		if reqs[0].RemainingMs == nil || *reqs[0].RemainingMs != 200_000 {
+			t.Fatalf("reconnect sync double-subtracted RemainingMs: got %v, want 200000", reqs[0].RemainingMs)
+		}
+
+		// Explicit expired request (HasSubmitDeadline=true, RemainingSubmitMs=0, WebSubmitExpired=true)
+		// MUST be filtered out immediately as expired (never fall back to 600_000!).
+		reqExp := proto.PermissionRequestInfo{
+			ID: "req-exp-16", AgentKind: proto.PermissionAgentDevin,
+			SessionID: "dv-16", ToolUseID: "call-exp-16", ToolName: "exec",
+			RemainingSubmitMs: 0, HasSubmitDeadline: true, WebSubmitExpired: true,
+		}
+		if !ps.upsertRequest(1, 94, reqExp, tgt) {
+			t.Fatal("upsertRequest(expired) failed")
+		}
+		reqsAfter, _ := ps.matchAllForConversation(sessCtx, proto.PermissionAgentDevin, "")
+		for _, item := range reqsAfter {
+			if item.ID == "req-exp-16" {
+				t.Fatalf("expired Devin request fell back to active card with RemainingMs=%d, want filtered out", item.RemainingMs)
+			}
+		}
+	})
 }

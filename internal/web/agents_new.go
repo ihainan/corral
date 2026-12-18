@@ -423,6 +423,7 @@ type agentStart struct {
 	permHookSubagent     bool   // host corrald advertises permission_hook_subagent
 	permHookSubagentHold int    // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
 	devinLiveVersion     string // live-probed Devin CLI version right before launch (P1-02)
+	devinLiveBin         string // exact resolved Devin CLI absolute path probed right before launch (Round 3 §2)
 	devinConfigHash      string // live-probed ~/.config/devin/config.json hash right before launch
 	inSession            bool   // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
 	targetTmuxSession    string // validated tmux session ID or name when inSession is true
@@ -547,11 +548,12 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 		}
 	} else if kind == "devin" && s.corrald != nil {
-		if admitted, liveVer, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
+		if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
 			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
 				how.permHookBin = tgt.BinPath
 				how.permHookSocket = tgt.SocketPath
 				how.devinLiveVersion = liveVer
+				how.devinLiveBin = liveBin
 				how.devinConfigHash = cfgHash
 			}
 		}
@@ -1665,7 +1667,11 @@ case $pane_info in %*' '*) echo "pane $pane_info";; esac
 echo started`
 		return "/bin/sh -c " + q(outer)
 	}
-	run := "exec " + q(kind)
+	cmdBin := kind
+	if kind == "devin" && how.devinLiveBin != "" {
+		cmdBin = how.devinLiveBin
+	}
+	run := "exec " + q(cmdBin)
 	if kind == "devin" && how.permHookLaunch != "" && how.permHookSocket != "" {
 		run = devinhook.EnvLaunchToken + "=" + q(how.permHookLaunch) + " " + devinhook.EnvSocketPath + "=" + q(how.permHookSocket) + " " + run
 	}
@@ -1780,7 +1786,7 @@ echo started`
 	setArgs.WriteString("set -- ")
 	setArgs.WriteString(q(exitTok))
 	setArgs.WriteString(` "$_corral_dir" `)
-	setArgs.WriteString(q(kind))
+	setArgs.WriteString(q(cmdBin))
 	for _, a := range agentArgs(kind, how) {
 		setArgs.WriteByte(' ')
 		setArgs.WriteString(q(a))
