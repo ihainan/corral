@@ -72,19 +72,14 @@ func newDiskHarness(t *testing.T, opts ...harnessOpt) (*harness, string) {
 	return h, filepath.Join(dataDir, "corral.db")
 }
 
-// Round 4 R3-1 (P1): Reproduces review3's exact real tmux 3.5a scenario where
-// the exit-file write (`mv`) is delayed by 1s (simulating slow/network storage)
-// and another tmux client executes `respawn-pane` before the hook finishes.
-// The old hook MUST NOT kill the newly respawned live process, while still
-// recording the previous process's exit code 7.
+// Round 4 R3-1 (updated for v9 wrapper): With v9 wrapper (no remain-on-exit,
+// no pane-died hook, no kill-pane), respawning a pane with `respawn-pane -k`
+// (either to a new command OR re-running the exact same wrapper command without
+// arguments) NEVER kills the respawned pane and NEVER overwrites the original
+// launch's .exit file (one-time .ticket claim prevents token reuse).
 func TestRound4_R3_1_RespawnDuringSlowHookSurvivesOnRealTmux35a(t *testing.T) {
-	requireExitedRealTmux(t)
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
-	}
-	realMv, err := exec.LookPath("mv")
-	if err != nil {
-		t.Skip("mv not found")
 	}
 
 	fakeAgentBin := filepath.Join(t.TempDir(), "codex-r31")
@@ -95,7 +90,6 @@ func TestRound4_R3_1_RespawnDuringSlowHookSurvivesOnRealTmux35a(t *testing.T) {
 	sockPath := filepath.Join(sockDir, "r31.sock")
 	cacheDir := filepath.Join(subDir, "cache")
 	trigger := filepath.Join(subDir, "trig")
-	mvStarted := filepath.Join(subDir, "mv-started")
 	fakeBin, env := makeRound3FakeEnv(t, subDir, cacheDir, trigger)
 	if err := os.Link(fakeAgentBin, filepath.Join(fakeBin, "codex")); err != nil {
 		b, rerr := os.ReadFile(fakeAgentBin)
@@ -106,22 +100,15 @@ func TestRound4_R3_1_RespawnDuringSlowHookSurvivesOnRealTmux35a(t *testing.T) {
 			t.Fatal(werr)
 		}
 	}
-	// Wrap `mv` in fakeBin so the pane-died hook's `mv` pauses 1.2s (after touching mvStarted)
-	// to deterministically open the respawn window described in review3 R3-1.
-	slowMv := fmt.Sprintf("#!/bin/sh\necho 1 > %s\nsleep 1.2\nexec %s \"$@\"\n", quoteShellFixed(mvStarted), quoteShellFixed(realMv))
-	if err := os.WriteFile(filepath.Join(fakeBin, "mv"), []byte(slowMv), 0o755); err != nil {
-		t.Fatal(err)
-	}
 
 	startRound3IsolatedTmuxServer(t, sockPath, env)
-	// Ensure the tmux server's run-shell sees our slow `mv` wrapper first in PATH.
-	setPath := exec.Command("tmux", "-S", sockPath, "set-environment", "-g", "PATH", fakeBin+":/usr/local/bin:/usr/bin:/bin")
-	setPath.Env = env
-	if out, err := setPath.CombinedOutput(); err != nil {
-		t.Fatalf("set-environment PATH failed: %v %s", err, out)
+	// Enable user remain-on-exit=on so we can also test `respawn-pane -k` (no args)
+	// re-running the exact same wrapper command in-place!
+	if out, err := exec.Command("tmux", "-S", sockPath, "set-option", "-g", "remain-on-exit", "on").CombinedOutput(); err != nil {
+		t.Fatalf("set remain-on-exit on: %v %s", err, out)
 	}
 
-	cmdStr := agentTmuxCmdWithSocket("r31sess", subDir, "codex", "", agentStart{}, sockPath)
+	cmdStr := agentTmuxCmdWithSocket("r31sess", subDir, "codex", "", agentStart{exitTok: newExitToken()}, sockPath)
 	run := exec.Command("/bin/sh", "-c", cmdStr)
 	run.Env = env
 	out, err := run.CombinedOutput()
@@ -130,7 +117,7 @@ func TestRound4_R3_1_RespawnDuringSlowHookSurvivesOnRealTmux35a(t *testing.T) {
 	}
 	tokInfo, hasTok := tmuxMadeExitToken(string(out))
 	if !hasTok || tokInfo.tok == "" {
-		t.Fatalf("expected exittok, got:\n%s", out)
+		t.Fatalf("expected v9 created token, got:\n%s", out)
 	}
 	paneID := ""
 	for _, ln := range strings.Split(string(out), "\n") {
@@ -144,68 +131,66 @@ func TestRound4_R3_1_RespawnDuringSlowHookSurvivesOnRealTmux35a(t *testing.T) {
 		t.Fatalf("missing pane id in output:\n%s", out)
 	}
 
-	// 1. Trigger exit code 7 on the original agent.
+	// 1. Trigger exit code 7 on the original agent and wait for .exit file.
 	if err := os.WriteFile(trigger, []byte("code7\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	// 2. Wait until the pane-died hook has entered our delayed `mv`.
+	exitFilePath := filepath.Join(cacheDir, "corral", "exits", tokInfo.tok+".exit")
 	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, statErr := os.Stat(mvStarted); statErr == nil {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if _, statErr := os.Stat(mvStarted); statErr != nil {
-		t.Fatal("timed out waiting for pane-died hook to enter delayed mv")
-	}
-
-	// 3. While the old hook's run-shell is still in flight, respawn the pane with a new 20s process!
-	rs := exec.Command("tmux", "-S", sockPath, "respawn-pane", "-t", paneID, "sleep 20")
-	rs.Env = env
-	if ro, re := rs.CombinedOutput(); re != nil {
-		t.Fatalf("respawn-pane during slow hook failed: %v %s", re, ro)
-	}
-
-	// Confirm the respawned process is alive while the hook is still running.
-	chkDuring := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}:#{pane_dead}:#{pane_pid}")
-	chkDuring.Env = env
-	duringOut, _ := chkDuring.CombinedOutput()
-	if !strings.Contains(string(duringOut), paneID+":0:") {
-		t.Fatalf("expected respawned pane %s alive during hook, got:\n%s", paneID, string(duringOut))
-	}
-
-	// 4. Wait until the delayed exit file appears (meaning run-shell + subsequent hook commands finished).
-	exitFilePath := filepath.Join(cacheDir, "corral", "exits", tokInfo.tok)
-	deadline = time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, statErr := os.Stat(exitFilePath); statErr == nil {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 	}
-	// Give tmux a brief beat to run the trailing if-shell command after run-shell completes.
-	time.Sleep(300 * time.Millisecond)
+	origExitBytes, err := os.ReadFile(exitFilePath)
+	if err != nil {
+		t.Fatalf("timed out waiting for original .exit file: %v", err)
+	}
+	origExit, ok := parseWrapperExitLine(string(origExitBytes))
+	if !ok || origExit.Code != 7 || origExit.ShellPID != tokInfo.panePID {
+		t.Fatalf("unexpected original .exit: %q parsed=%+v", string(origExitBytes), origExit)
+	}
 
-	// 5. Verify the respawned pane SURVIVED and is still alive (pane_dead == 0)!
+	// 2. Respawn the pane with the EXACT SAME wrapper command (`respawn-pane -k` with no command args),
+	// letting the respawned fake codex exit with code 0!
+	if err := os.WriteFile(trigger, []byte("code0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rsSame := exec.Command("tmux", "-S", sockPath, "respawn-pane", "-k", "-t", paneID)
+	rsSame.Env = env
+	if ro, re := rsSame.CombinedOutput(); re != nil {
+		t.Fatalf("respawn-pane -k (same command) failed: %v %s", re, ro)
+	}
+	// Wait for the respawned process to finish (pane_dead=1 with new PID and status=0).
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		lp, _ := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}:#{pane_dead}:#{pane_dead_status}:#{pane_pid}").CombinedOutput()
+		if strings.Contains(string(lp), paneID+":1:0:") && !strings.Contains(string(lp), fmt.Sprintf(":%d\n", tokInfo.panePID)) {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	// Original .exit MUST remain untouched (code=7, original ShellPID) — second wrapper did NOT win .ticket!
+	afterSameBytes, err := os.ReadFile(exitFilePath)
+	if err != nil {
+		t.Fatalf("original .exit file disappeared after respawn: %v", err)
+	}
+	if string(afterSameBytes) != string(origExitBytes) {
+		t.Fatalf("R3-1/v9 REGRESSION: respawned wrapper overwrote original .exit!\nbefore: %q\nafter:  %q", string(origExitBytes), string(afterSameBytes))
+	}
+
+	// 3. Respawn with a live 20s process and confirm it stays alive (never killed by any hook).
+	rs := exec.Command("tmux", "-S", sockPath, "respawn-pane", "-k", "-t", paneID, "sleep 20")
+	rs.Env = env
+	if ro, re := rs.CombinedOutput(); re != nil {
+		t.Fatalf("respawn-pane sleep 20 failed: %v %s", re, ro)
+	}
 	chkAfter := exec.Command("tmux", "-S", sockPath, "list-panes", "-a", "-F", "#{pane_id}:#{pane_dead}:#{pane_current_command}:#{pane_pid}")
 	chkAfter.Env = env
 	afterOut, _ := chkAfter.CombinedOutput()
 	if !strings.Contains(string(afterOut), paneID+":0:") {
-		t.Fatalf("R3-1 REGRESSION: old pane-died hook killed respawned pane %s! panes after hook:\n%s", paneID, string(afterOut))
-	}
-
-	// 6. Verify the old process's exit code 7 was still captured cleanly in the exit file.
-	rc := exec.Command("/bin/sh", "-c", tmuxCheckLiveAndReadExitTokensCommand(sockPath, "", []string{tokInfo.tok}, nil))
-	rc.Env = env
-	co, ce := rc.CombinedOutput()
-	if ce != nil {
-		t.Fatalf("read exit file failed: %v %s", ce, co)
-	}
-	loc := parseConvoLocate(string(co))
-	if len(loc.tmuxExits) != 1 || loc.tmuxExits[0].ExitCode == nil || *loc.tmuxExits[0].ExitCode != 7 {
-		t.Fatalf("expected captured exit_code=7 from old process, got %+v raw=%q", loc.tmuxExits, string(co))
+		t.Fatalf("R3-1 REGRESSION: respawned live pane %s did not survive! panes:\n%s", paneID, string(afterOut))
 	}
 }
 
@@ -436,20 +421,19 @@ func TestRound4_FlagOffMatchesMainBaselineComprehensive(t *testing.T) {
 	}
 }
 
-// Round 4 §3.2: Unknown exit metadata (no code, no signal, no fatal reason) MUST distinguish:
-//   - idle / done agent removed without exit metadata -> normal exit (Exited, idle, not in Needs you)
-//   - working / blocked agent disappeared without exit metadata -> exit_unknown (abnormal, Needs you)
-//   - unobserved pending launch exited without exit metadata -> exit_unknown (abnormal, Needs you)
+// pivot-v2 §2.4 / pivot-v9 §1: Unknown exit metadata (no code, no signal, no
+// explicit fatal reason) ALWAYS degrades to non-abnormal exit_unknown (never alerts),
+// whether the pane was idle, working, or an unobserved pending launch.
 func TestRound4_UnknownExitDistinguishesIdleVsWorkingAndPending(t *testing.T) {
-	// 1. Direct classifyAgentExitDetailed contract.
+	// 1. Direct classifyAgentExitDetailed contract: missing exit metadata NEVER alerts!
 	if abn, fk, _ := classifyAgentExitDetailed(nil, "", "", false); abn || fk != "" {
 		t.Fatalf("idle unknown exit = (%v, %q), want (false, '')", abn, fk)
 	}
-	if abn, fk, _ := classifyAgentExitDetailed(nil, "", "", true); !abn || fk != "exit_unknown" {
-		t.Fatalf("working/pending unknown exit = (%v, %q), want (true, 'exit_unknown')", abn, fk)
+	if abn, fk, _ := classifyAgentExitDetailed(nil, "", "", true); abn || fk != "exit_unknown" {
+		t.Fatalf("working/pending unknown exit = (%v, %q), want (false, 'exit_unknown')", abn, fk)
 	}
 
-	// 2. tmux: idle pane disappears -> normal; working pane disappears -> exit_unknown.
+	// 2. tmux: both idle and working panes disappearing without exit metadata -> non-abnormal exited (no alert).
 	now := exitedTestNow()
 	tr := newTmuxSessionTracker()
 	tr.exitedAgentsEnabled = true
@@ -467,13 +451,13 @@ func TestRound4_UnknownExitDistinguishesIdleVsWorkingAndPending(t *testing.T) {
 		byPane[a.PaneID] = a
 	}
 	if got := byPane["%1"]; !got.Exited || got.ExitAbnormal || got.Status != herdr.StatusIdle || got.Failed != "" {
-		t.Fatalf("idle disappeared pane %%1 = %+v, want normal exited idle", got)
+		t.Fatalf("idle disappeared pane %%1 = %+v, want non-abnormal exited idle", got)
 	}
-	if got := byPane["%2"]; !got.Exited || !got.ExitAbnormal || got.Status != herdr.StatusDone || got.Failed != "exit_unknown" {
-		t.Fatalf("working disappeared pane %%2 = %+v, want abnormal exit_unknown done", got)
+	if got := byPane["%2"]; !got.Exited || got.ExitAbnormal || got.Status != herdr.StatusIdle || got.Failed != "" {
+		t.Fatalf("working disappeared pane %%2 = %+v, want non-abnormal exited idle (pivot-v2 §2.4)", got)
 	}
 
-	// 3. tmux unobserved pending launch exiting without code/signal -> exit_unknown (abnormal).
+	// 3. tmux unobserved pending launch exiting without code/signal -> non-abnormal unknown (no alert).
 	h := newHarness(t, func(c *config.Config) { c.ExitedAgents = true })
 	me := h.admin()
 	uid := int64(me.do("GET", "/api/me", nil).json()["id"].(float64))
@@ -506,7 +490,7 @@ func TestRound4_UnknownExitDistinguishesIdleVsWorkingAndPending(t *testing.T) {
 		t.Fatalf("expected 1 exited pending launch, got %d", len(items))
 	}
 	ag := items[0].(map[string]any)["agent"].(map[string]any)
-	if ag["exit_abnormal"] != true || ag["failed"] != "exit_unknown" || ag["status"] != herdr.StatusDone {
-		t.Fatalf("unobserved pending launch with no code/signal = %+v, want abnormal exit_unknown done", ag)
+	if ag["exit_abnormal"] == true || ag["status"] != herdr.StatusIdle {
+		t.Fatalf("unobserved pending launch with no code/signal = %+v, want non-abnormal exited idle", ag)
 	}
 }

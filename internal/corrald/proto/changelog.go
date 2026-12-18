@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-19",
+		Zh: []string{
+			"主机辅助进程在收到缺少窗格或工作区列表的不完整 herdr 会话快照时，会直接忽略该次异常快照并保留原有状态，避免将仍在运行的智能体误判为已退出。",
+		},
+		En: []string{
+			"When the host helper receives an incomplete herdr session snapshot missing the panes or workspaces list, it now ignores that malformed snapshot and preserves the previous state so running agents are not falsely marked as exited.",
+		},
+	},
+	{
 		Version: "2026-12-18",
 		Zh: []string{
 			"启用审批回执或新版屏幕核对时，主机辅助进程改为按原样精确比对审批调用编号，避免空白字符差异导致误判；未开启相关开关时保持既有核对行为不变。",

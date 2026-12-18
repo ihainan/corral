@@ -32,14 +32,9 @@ func startIsolatedTmuxServer(t *testing.T, extraEnv ...string) (sockPath string,
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Short 0700 TMUX_TMPDIR under os.TempDir() keeps socket path well under Unix 108-byte sun_path limit.
-	tmuxDir, err := os.MkdirTemp("", "tx")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(tmuxDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	// Short 0700 TMUX_TMPDIR carrying the .corral-go-test marker keeps socket path
+	// well under Unix 108-byte sun_path limit while remaining safely identifiable.
+	tmuxDir := mkTestTmuxTmpDir(t)
 	t.Cleanup(func() { _ = os.RemoveAll(tmuxDir) })
 
 	sockName := fmt.Sprintf("t%d-%d", os.Getpid(), time.Now().UnixNano()%100000)
@@ -93,7 +88,6 @@ func startIsolatedTmuxServer(t *testing.T, extraEnv ...string) (sockPath string,
 // so the exit code / signal must be captured before the pane disappears and cleaned
 // up once collected by Corral.
 func TestRepro1_TmuxDefaultPathCapturesExitCodeBeforePaneDisappears(t *testing.T) {
-	requireExitedRealTmux(t)
 	sockPath, baseEnv := startIsolatedTmuxServer(t)
 	tmp := t.TempDir()
 	binDir := filepath.Join(tmp, "bin")
@@ -177,24 +171,23 @@ func main() {
 		t.Fatalf("tmux set-environment failed: %v\n%s", serr, sout)
 	}
 
-	intPtr := func(v int) *int { return &v }
 	for _, tc := range []struct {
 		sessName string
 		kind     string
 		trigger  string
 		action   string
-		wantCode *int
-		wantSig  string
+		wantCode int
+		wantHint string
 	}{
-		{"repro-exit0", "opencode", trigNorm, "0", intPtr(0), ""},
-		{"repro-exit7", "codex", trigCodex, "7", intPtr(7), ""},
-		{"repro-exit143", "devin", trigCode143, "143", intPtr(143), ""},
-		{"repro-sigkill", "claude", trigClaude, "sig:9", nil, "SIGKILL"},
-		{"repro-sigterm", "agy", trigAgy, "sig:15", nil, "SIGTERM"},
+		{"repro-exit0", "opencode", trigNorm, "0", 0, ""},
+		{"repro-exit7", "codex", trigCodex, "7", 7, ""},
+		{"repro-exit143", "devin", trigCode143, "143", 143, "SIGTERM"},
+		{"repro-sigkill", "claude", trigClaude, "sig:9", 137, "SIGKILL"},
+		{"repro-sigterm", "agy", trigAgy, "sig:15", 143, "SIGTERM"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			launchStart := time.Now()
-			launchCmd := agentTmuxCmdWithSocket(tc.sessName, tmp, tc.kind, "", agentStart{}, sockPath)
+			launchCmd := agentTmuxCmdWithSocket(tc.sessName, tmp, tc.kind, "", agentStart{exitTok: newExitToken()}, sockPath)
 			cmd := exec.Command("/bin/sh", "-c", launchCmd)
 			cmd.Env = env
 			out, err := cmd.CombinedOutput()
@@ -204,34 +197,26 @@ func main() {
 			if !strings.Contains(string(out), "started") {
 				t.Fatalf("expected started output, got:\n%s", out)
 			}
-			// Review #25: startup with SHELL=/bin/sh must finish promptly (~2s, not ~11.5s).
 			if elapsed := time.Since(launchStart); elapsed > 6*time.Second {
-				t.Fatalf("startup took %v with SHELL=/bin/sh (expected <6s, no sh wrapper delay)", elapsed)
+				t.Fatalf("startup took %v with SHELL=/bin/sh (expected <6s)", elapsed)
 			}
 			tokInfo, _ := tmuxMadeExitToken(string(out))
 			tok := tokInfo.tok
 			if tok == "" {
-				t.Fatalf("expected exittok in launch output, got:\n%s", out)
+				t.Fatalf("expected v9 created token in launch output, got:\n%s", out)
 			}
-			// Verify Review #14/#25: pane_current_command is the fake agent name, NOT sh!
-			pCmd := exec.Command("tmux", "-S", sockPath, "display-message", "-p", "-t", tc.sessName+":", "#{pane_current_command}")
-			pCmd.Env = env
-			curCmdBytes, err := pCmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("query pane_current_command failed: %v\n%s", err, curCmdBytes)
-			}
-			curCmd := strings.TrimSpace(string(curCmdBytes))
-			if curCmd == "sh" || curCmd != tc.kind {
-				t.Fatalf("pane_current_command = %q, want %q (must NOT be sh wrapper)", curCmd, tc.kind)
-			}
+			// Verify v9 wrapper installed NO pane-died hook and NO remain-on-exit!
 			hooksOut, _ := exec.Command("tmux", "-S", sockPath, "show-hooks", "-p", "-t", tc.sessName+":").CombinedOutput()
+			if strings.Contains(string(hooksOut), "pane-died") {
+				t.Fatalf("v9 wrapper must NOT install pane-died hook, got %q", string(hooksOut))
+			}
 
 			// Trigger agent exit by writing its action to its FIFO!
 			if err := os.WriteFile(tc.trigger, []byte(tc.action+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 
-			// Wait for the pane-died hook to write the exit file AND kill the pane/session.
+			// Wait for the wrapper shell to write .exit and tmux to close the session naturally (no remain-on-exit).
 			deadline := time.Now().Add(8 * time.Second)
 			for time.Now().Before(deadline) {
 				chk := exec.Command("tmux", "-S", sockPath, "has-session", "-t", tc.sessName)
@@ -239,12 +224,12 @@ func main() {
 				if chk.Run() != nil {
 					break
 				}
-				time.Sleep(100 * time.Millisecond)
+				time.Sleep(50 * time.Millisecond)
 			}
 			chk := exec.Command("tmux", "-S", sockPath, "has-session", "-t", tc.sessName)
 			chk.Env = env
 			if chk.Run() == nil {
-				t.Fatalf("session %s still exists after agent exit (pane-died hook should clean up); hooks=%q", tc.sessName, string(hooksOut))
+				t.Fatalf("session %s still exists after agent exit (should close naturally without remain-on-exit)", tc.sessName)
 			}
 
 			// Token-scoped read WITHOUT deleting yet (#10).
@@ -256,17 +241,20 @@ func main() {
 				t.Fatalf("tmuxCheckLiveAndReadExitTokensCommand failed: %v\n%s", cerr, cout)
 			}
 			loc := parseConvoLocate(string(cout))
-			if len(loc.tmuxExits) != 1 {
+			wb := loc.tmuxWraps[tok]
+			if wb == nil || wb.Created == nil || wb.Claimed == nil || wb.Exit == nil {
 				entries, _ := os.ReadDir(filepath.Join(cacheDir, "corral", "exits"))
-				t.Fatalf("expected 1 captured exit record for token %s from %s (entries=%d hooks=%q), got %d raw=%q", tok, cacheDir, len(entries), string(hooksOut), len(loc.tmuxExits), string(cout))
+				t.Fatalf("expected v9 wrapper bundle (created+claimed+exit) for tok=%s (entries=%d), got %+v raw=%q", tok, len(entries), wb, string(cout))
 			}
-			got := loc.tmuxExits[0]
-			if (got.ExitCode == nil) != (tc.wantCode == nil) || (got.ExitCode != nil && *got.ExitCode != *tc.wantCode) || got.Signal != tc.wantSig {
-				t.Fatalf("captured exit = %+v (code=%v sig=%q), want code=%v sig=%q", got, got.ExitCode, got.Signal, tc.wantCode, tc.wantSig)
+			if wb.Exit.Code != tc.wantCode || wb.Exit.Survivors != "0" {
+				t.Fatalf("captured wrapper exit = %+v, want code=%d survivors=0", wb.Exit, tc.wantCode)
 			}
-			// Verify file STILL exists before explicit delete (not deleted prematurely before persist!).
+			if gotHint := wrapperSignalHintForExitCode(wb.Exit.Code); gotHint != tc.wantHint {
+				t.Fatalf("signal hint for code %d = %q, want %q", wb.Exit.Code, gotHint, tc.wantHint)
+			}
+			// Verify .exit file STILL exists before explicit delete (not deleted prematurely before persist!).
 			exitsDir := filepath.Join(cacheDir, "corral", "exits")
-			if _, statErr := os.Stat(filepath.Join(exitsDir, tok)); statErr != nil {
+			if _, statErr := os.Stat(filepath.Join(exitsDir, tok+".exit")); statErr != nil {
 				t.Fatalf("exit file should remain until explicitly deleted after persistence: %v", statErr)
 			}
 			// Now delete the persisted token and verify cleanup.
@@ -275,8 +263,8 @@ func main() {
 			if dout, derr := delCmd.CombinedOutput(); derr != nil {
 				t.Fatalf("tmuxDeleteExitTokensCommand failed: %v\n%s", derr, dout)
 			}
-			if _, statErr := os.Stat(filepath.Join(exitsDir, tok)); !os.IsNotExist(statErr) {
-				t.Fatalf("expected token file %s deleted, statErr=%v", tok, statErr)
+			if _, statErr := os.Stat(filepath.Join(exitsDir, tok+".exit")); !os.IsNotExist(statErr) {
+				t.Fatalf("expected token exit file %s.exit deleted, statErr=%v", tok, statErr)
 			}
 		})
 	}
@@ -677,9 +665,11 @@ func TestRepro7_MarkUnreadWorksOnExitedRecords(t *testing.T) {
 		tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneLive}, map[string]*convoProc{tmuxPaneMatchKey("1234", "%5"): proc}, nil, now.UnixMilli(), now, nil)
 		paneDead := paneLive
 		paneDead.PaneDead = true
-		paneDead.DeadStatus = intPtr(7)
 		now = now.Add(time.Second)
-		tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, now.UnixMilli(), now, nil)
+		ef := map[string]tmuxExitFileRecord{
+			tmuxPaneMatchKey("1234", "%5"): {ServerPID: "1234", PaneID: "%5", PanePID: 100, ExitCode: intPtr(7)},
+		}
+		tr.applyScanFull("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, now.UnixMilli(), now, nil, nil, nil, ef)
 		now = now.Add(time.Second)
 		resGone := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", nil, nil, nil, now.UnixMilli(), now, nil)
 		instID := resGone.summary.Workspaces[0].Agents[0].InstanceID
@@ -761,9 +751,11 @@ func TestRepro8_TmuxPaneRemovedDuringSeenWriteStillMarksSeen(t *testing.T) {
 	tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneLive, paneAnchor}, map[string]*convoProc{tmuxPaneMatchKey("1234", "%5"): proc}, nil, now.UnixMilli(), now, nil)
 	paneDead := paneLive
 	paneDead.PaneDead = true
-	paneDead.DeadStatus = intPtr(7)
 	now = now.Add(time.Second)
-	resDead := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead, paneAnchor}, nil, nil, now.UnixMilli(), now, nil)
+	ef8 := map[string]tmuxExitFileRecord{
+		tmuxPaneMatchKey("1234", "%5"): {ServerPID: "1234", PaneID: "%5", PanePID: 100, ExitCode: intPtr(7)},
+	}
+	resDead := tr.applyScanFull("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead, paneAnchor}, nil, nil, now.UnixMilli(), now, nil, nil, nil, ef8)
 	targetRound := resDead.summary.Workspaces[0].Agents[0].Round
 	targetInst := resDead.summary.Workspaces[0].Agents[0].InstanceID
 

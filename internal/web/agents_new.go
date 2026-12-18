@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -137,6 +139,9 @@ type newAgentRun struct {
 	isTmux            bool
 	paneAttempted     bool
 	definiteFail      bool
+	unconfirmed       bool
+	panePID           int64
+	exitTok           string
 	codexFork         bool
 	resume            string
 	label             string
@@ -409,6 +414,7 @@ type agentStart struct {
 	effort               string // (optional validated startup effort for claude/codex)
 	key                  string // (idempotency key, reused as spawn evidence_key)
 	noExitRecord         bool   // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
+	exitTok              string // (pre-generated launch token when CORRAL_EXITED_AGENTS=on)
 	claudeVersion        string // host's Claude Code version (empty: unknown -> keep inline ask hook)
 	permHookBin          string // absolute host corrald binary path when host advertises permission_hook
 	permHookSocket       string // host corrald unix socket path when host advertises permission_hook
@@ -570,6 +576,22 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if !s.exitedAgentsEnabled() {
 			how.noExitRecord = true
+		} else if kind != "terminal" {
+			how.exitTok = newExitToken()
+			// Pre-register the launch token in SQLite (state="requested") BEFORE
+			// running the remote creation script so an SSH disconnect before receipt
+			// can still bind via .created + .claimed on the next scan (v2 §2.3, v6 §1).
+			s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
+				ownerID:    sess.OwnerID,
+				hostID:     sess.HostID,
+				muxSession: sessionName,
+				agent:      kind,
+				title:      label,
+				cwd:        dir,
+				exitTok:    how.exitTok,
+				launchedAt: exitedNow().UnixMilli(),
+				state:      store.PendingStateRequested,
+			})
 		}
 		s.newAgents.markPaneAttempted(run)
 		res, err := sshx.Exec(ctx, sess.Client(), agentTmuxCmdWithSocket(name, dir, kind, home, how, tmuxSock), 8<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
@@ -577,9 +599,430 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		if errors.Is(err, sshx.ErrBusy) {
 			keep = false
 			s.permHooks.removeLaunch(how.permHookLaunch)
+			if how.exitTok != "" {
+				s.tmuxWatch.endPendingLaunch(ctx, how.exitTok)
+			}
 			s.newAgents.markDefiniteFail(run)
 			writeSSHChannelsBusy(w)
 			return
+		}
+		if s.exitedAgentsEnabled() && kind != "terminal" {
+			proto, hasProto := parseTmuxWrapperProto(string(out), how.exitTok)
+			if !hasProto {
+				// Creation command failed before emitting our token-scoped protocol block
+				// (e.g. tmux new-session/new-window returned exit 1 or SSH dropped).
+				keep = false
+				s.permHooks.removeLaunch(how.permHookLaunch)
+				trimmed := strings.TrimSpace(string(out))
+				why := trimmed
+				if why == "" && err != nil {
+					why = err.Error()
+				}
+				var exitErr *sshx.ExitError
+				if res.Ended && errors.As(err, &exitErr) && exitErr.Status == 1 {
+					if how.exitTok != "" {
+						s.tmuxWatch.endPendingLaunchScoped(ctx, sess.OwnerID, sess.HostID, how.exitTok)
+					}
+					s.newAgents.markDefiniteFail(run)
+					writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600), map[string]any{"closed": true})
+					return
+				}
+				// Uncertain (e.g. SSH disconnect before protocol receipt): keep state="requested"
+				// so the watcher can bind via .created + .claimed on the next scan!
+				writeError(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(why), 600))
+				return
+			}
+			// Valid token-scoped protocol block received (P1-1, P1-2, P1-3).
+			created := proto.Created
+			tmuxSID := proto.SessionID
+			srvKey := ""
+			var paneID string
+			var panePID, shellStart int64
+			var bootID, cacheDir string
+			if created != nil {
+				srvKey = tmuxServerIdentityKey(created.ServerPID, created.ServerStart)
+				paneID = created.PaneID
+				panePID = created.PanePID
+				shellStart = created.ShellStart
+				bootID = created.BootID
+				cacheDir = created.CacheDir
+			}
+			if paneID == "" && proto.PaneID != "" {
+				paneID = proto.PaneID
+				panePID = proto.PanePID
+			}
+			if created != nil && created.PanePID > 0 {
+				s.newAgents.setRunTmuxIdentity(run, created.PanePID, how.exitTok)
+			} else if how.exitTok != "" {
+				s.newAgents.setRunTmuxIdentity(run, 0, how.exitTok)
+			}
+			srvPID, _, _ := strings.Cut(srvKey, ":")
+			boundOK := wrapperBindingMatchesCreatedAndClaimed(how.exitTok, created, proto.Claimed)
+			instID := ""
+			if srvKey != "" && paneID != "" && panePID > 0 {
+				instID = exitedAgentInstanceID(
+					s, sess.OwnerID, sess.HostID, store.PersistTmux,
+					srvKey, paneID, tmuxProcIdentityKey(0, 0, panePID, shellStart),
+				)
+			}
+			nowMs := exitedNow().UnixMilli()
+			// Helper to emit a unified unconfirmed response (P1-2, P2-新1, P2-新2):
+			// keeps pending launch registered for watcher, preserves the uncertain
+			// dedup guard in newAgents, and NEVER sends Devin initial prompt or runs
+			// codex fork mutations against a potentially respawned pane.
+			respondUnconfirmed := func() {
+				state := store.PendingStateRequested
+				if boundOK {
+					state = store.PendingStateBound
+				}
+				if created != nil {
+					s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
+						ownerID:    sess.OwnerID,
+						hostID:     sess.HostID,
+						serverKey:  srvKey,
+						muxSession: sessionName,
+						sessionID:  tmuxSID,
+						paneID:     paneID,
+						panePID:    panePID,
+						paneStart:  shellStart,
+						shellPID:   panePID,
+						shellStart: shellStart,
+						bootID:     bootID,
+						cacheDir:   cacheDir,
+						state:      state,
+						agent:      kind,
+						title:      label,
+						cwd:        dir,
+						exitTok:    how.exitTok,
+						instanceID: instID,
+						launchedAt: nowMs,
+					})
+				}
+				s.newAgents.setRunTarget(run, sessionName, paneID, "", "", "", "")
+				s.newAgents.markUnconfirmed(run)
+				out2 := map[string]any{
+					"tmux":        sessionName,
+					"tmux_socket": tmuxSock,
+					"unconfirmed": true,
+				}
+				if how.inSession {
+					out2["in_session"] = true
+					if paneID != "" {
+						out2["pane"] = paneID
+					}
+				}
+				if tmuxSID != "" {
+					out2["tmux_session_id"] = tmuxSID
+				}
+				if kind == "devin" && how.resume == "" && how.prompt != "" {
+					out2["prompt_sent"] = false
+					out2["prompt"] = how.prompt
+				}
+				if how.worktree {
+					out2["worktree_path"] = dir
+					out2["worktree_branch"] = how.worktreeBranch
+				}
+				if how.inSession {
+					s.tmuxWatch.nudge(sess.ID)
+				}
+				writeJSON(w, http.StatusOK, out2)
+			}
+			switch proto.Outcome {
+			case "launchfail":
+				lf := proto.LaunchFail
+				// Strict token + full shell identity verification for launchfail (P1-2, P1-3, P2-新2):
+				// require ShellPID, ShellStart (>0), AND BootID to all match .created.
+				lfValid := lf != nil && created != nil && created.Token == how.exitTok && lf.Token == how.exitTok &&
+					wrapperShellIdentityMatches(created.PanePID, created.ShellStart, created.BootID, lf.ShellPID, lf.ShellStart, lf.BootID)
+				if !lfValid {
+					// P2-新2: Incomplete identity (e.g. missing boot_id or shellStart) or
+					// mismatched launchfail degrades uniformly to unconfirmed rather than
+					// returning 422 start_failed + "launch status unconfirmed".
+					respondUnconfirmed()
+					return
+				}
+				keep = false
+				s.permHooks.removeLaunch(how.permHookLaunch)
+				detail := fmt.Sprintf("%s (%s)", lf.Cmd, lf.Reason)
+				if lf.Path != "" && lf.Path != "not_found" {
+					detail = fmt.Sprintf("%s (%s: %s)", lf.Cmd, lf.Path, lf.Reason)
+				}
+				if instID == "" {
+					instID = exitedAgentInstanceID(
+						s, sess.OwnerID, sess.HostID, store.PersistTmux,
+						srvKey, paneID, "tok:"+how.exitTok,
+					)
+				}
+				rec := store.ExitedAgent{
+					OwnerID:        sess.OwnerID,
+					HostID:         sess.HostID,
+					InstanceID:     instID,
+					Backend:        store.PersistTmux,
+					ServerKey:      tmuxSeenServerKey(sess.HostConfig, tmuxSock, srvPID),
+					MuxSession:     sessionName,
+					SessionID:      tmuxSID,
+					PaneID:         paneID,
+					StablePaneID:   fmt.Sprintf("tmux:%s:%s", srvKey, paneID),
+					PanePID:        panePID,
+					PaneStart:      shellStart,
+					WorkspaceID:    "@exited-" + paneID,
+					WorkspaceLabel: sessionName,
+					Agent:          kind,
+					Title:          label,
+					Cwd:            dir,
+					ExitAbnormal:   true,
+					FailKind:       "launch_failed",
+					ExitReason:     truncate(detail, 240),
+					Confidence:     exitConfExplicit,
+					Source:         "wrapper:launch_failed",
+					Seq:            1,
+					Round:          1,
+					Seen:           false,
+					ExitedAt:       nowMs,
+				}
+				// P1-1 & P1-新6: Persist explicit preflight launch_failed so it stays in "Needs you"
+				// with Error tag; only queue remote file delete after SQLite tombstone succeeds.
+				if mergedRec, changed, persisted := s.exitedAgents.recordExit(ctx, rec); persisted {
+					if s.tmuxWatch.endPendingLaunchScoped(ctx, sess.OwnerID, sess.HostID, how.exitTok) {
+						s.tmuxWatch.queueDeleteTokenSpecs(tmuxHostKey{ownerID: sess.OwnerID, hostID: sess.HostID, hostConfig: sess.HostConfig}, []wrapperTokenSpec{{Token: how.exitTok, CacheDir: cacheDir}})
+					}
+					if changed {
+						s.tmuxWatch.syncExitedRecord(mergedRec.OwnerID, mergedRec.HostID, mergedRec)
+					}
+					if s.events != nil {
+						s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+					}
+				} else if boundOK {
+					s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
+						ownerID: sess.OwnerID, hostID: sess.HostID, serverKey: srvKey,
+						muxSession: sessionName, sessionID: tmuxSID, paneID: paneID,
+						panePID: panePID, paneStart: shellStart, shellPID: panePID,
+						shellStart: shellStart, bootID: bootID, cacheDir: cacheDir,
+						state: store.PendingStateBound, agent: kind, title: label, cwd: dir,
+						exitTok: how.exitTok, instanceID: instID, launchedAt: nowMs,
+					})
+				}
+				s.newAgents.markDefiniteFail(run)
+				writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", truncate(maskSecrets(detail), 600), map[string]any{"closed": true, "launch_failed": true})
+				return
+
+			case "exited_fast":
+				// P1-新1 & P1-1: Fast exit during startup poll MUST check whether the
+				// watcher already observed & verified the child body (Path R) during
+				// the startup window before falling back to Path Q unknown!
+				existingPL, hasExisting := s.tmuxWatch.snapshotPendingLaunch(how.exitTok)
+				if hasExisting && existingPL.verifiedKind != "" && proto.Exit == nil {
+					// Watcher already observed child body, but protocol receipt did not
+					// carry .exit yet: defer final classification to watcher instead of
+					// overwriting Path R with Path Q!
+					respondUnconfirmed()
+					return
+				}
+				s.permHooks.removeLaunch(how.permHookLaunch)
+				if instID == "" {
+					if hasExisting && existingPL.instanceID != "" {
+						instID = existingPL.instanceID
+					} else {
+						instID = exitedAgentInstanceID(
+							s, sess.OwnerID, sess.HostID, store.PersistTmux,
+							srvKey, paneID, "tok:"+how.exitTok,
+						)
+					}
+				}
+				dec := wrapperDecision{
+					Ready:        true,
+					ExitAbnormal: false,
+					FailKind:     "exit_unknown",
+					ExitReason:   "fast_exit",
+					Confidence:   exitConfInferred,
+					Source:       "wrapper:path_q_unknown",
+				}
+				if hasExisting && (existingPL.verifiedKind != "" || existingPL.invalidated) {
+					effShellPID, effShellStart, effBoot := panePID, shellStart, bootID
+					if effShellPID <= 0 {
+						effShellPID = existingPL.shellPID
+					}
+					if effShellStart <= 0 {
+						effShellStart = existingPL.shellStart
+					}
+					if effBoot == "" {
+						effBoot = existingPL.bootID
+					}
+					dec = evaluateWrapperExit(
+						effShellPID, effShellStart, effBoot,
+						existingPL.childPID, existingPL.childStart,
+						wrapperBodyClass(existingPL.verifiedKind),
+						existingPL.invalidated,
+						nil, proto.Exit,
+					)
+				}
+				var exitSig string
+				if dec.ExitCode != nil {
+					exitSig = wrapperSignalHintForExitCode(*dec.ExitCode)
+				}
+				rec := store.ExitedAgent{
+					OwnerID:        sess.OwnerID,
+					HostID:         sess.HostID,
+					InstanceID:     instID,
+					Backend:        store.PersistTmux,
+					ServerKey:      tmuxSeenServerKey(sess.HostConfig, tmuxSock, srvPID),
+					MuxSession:     sessionName,
+					SessionID:      tmuxSID,
+					PaneID:         paneID,
+					StablePaneID:   fmt.Sprintf("tmux:%s:%s", srvKey, paneID),
+					PanePID:        panePID,
+					PaneStart:      shellStart,
+					WorkspaceID:    "@exited-" + paneID,
+					WorkspaceLabel: sessionName,
+					Agent:          kind,
+					Title:          label,
+					Cwd:            dir,
+					ExitCode:       dec.ExitCode,
+					ExitSignal:     exitSig,
+					ExitAbnormal:   dec.ExitAbnormal,
+					FailKind:       dec.FailKind,
+					ExitReason:     dec.ExitReason,
+					Confidence:     dec.Confidence,
+					Source:         dec.Source,
+					Seq:            1,
+					Round:          1,
+					Seen:           !dec.ExitAbnormal,
+					ExitedAt:       nowMs,
+				}
+				if hasExisting && existingPL.childPID > 0 {
+					rec.ProcPID = existingPL.childPID
+					rec.ProcStart = existingPL.childStart
+				}
+				respAbnormal := dec.ExitAbnormal
+				respCode := dec.ExitCode
+				if mergedRec, changed, persisted := s.exitedAgents.recordExit(ctx, rec); persisted {
+					if mergedRec.InstanceID != "" {
+						respAbnormal = mergedRec.ExitAbnormal
+						respCode = mergedRec.ExitCode
+					}
+					if s.tmuxWatch.endPendingLaunchScoped(ctx, sess.OwnerID, sess.HostID, how.exitTok) {
+						s.tmuxWatch.queueDeleteTokenSpecs(tmuxHostKey{ownerID: sess.OwnerID, hostID: sess.HostID, hostConfig: sess.HostConfig}, []wrapperTokenSpec{{Token: how.exitTok, CacheDir: cacheDir}})
+					}
+					if changed {
+						s.tmuxWatch.syncExitedRecord(mergedRec.OwnerID, mergedRec.HostID, mergedRec)
+					}
+					if s.events != nil {
+						s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+					}
+				} else if boundOK {
+					// Keep bound row so watcher retries persistence on next scan.
+					s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
+						ownerID: sess.OwnerID, hostID: sess.HostID, serverKey: srvKey,
+						muxSession: sessionName, sessionID: tmuxSID, paneID: paneID,
+						panePID: panePID, paneStart: shellStart, shellPID: panePID,
+						shellStart: shellStart, bootID: bootID, cacheDir: cacheDir,
+						state: store.PendingStateBound, agent: kind, title: label, cwd: dir,
+						exitTok: how.exitTok, instanceID: instID, launchedAt: nowMs,
+					})
+				}
+				out2 := map[string]any{
+					"tmux":          sessionName,
+					"tmux_socket":   tmuxSock,
+					"exited":        true,
+					"exit_abnormal": respAbnormal,
+					"instance_id":   instID,
+				}
+				if respCode != nil {
+					out2["exit_code"] = *respCode
+				} else {
+					out2["exit_unknown"] = true
+				}
+				if how.inSession {
+					out2["in_session"] = true
+					if paneID != "" {
+						out2["pane"] = paneID
+					}
+				}
+				if tmuxSID != "" {
+					out2["tmux_session_id"] = tmuxSID
+				}
+				if how.inSession {
+					s.tmuxWatch.nudge(sess.ID)
+				}
+				writeJSON(w, http.StatusOK, out2)
+				return
+
+			case "unconfirmed":
+				respondUnconfirmed()
+				return
+
+			case "started":
+				// P1-2 & P1-3: Only transition to PendingStateBound when .claimed matched .created!
+				// Otherwise stay PendingStateRequested so the watcher binds once .claimed arrives.
+				state := store.PendingStateRequested
+				if boundOK {
+					state = store.PendingStateBound
+				}
+				if created != nil {
+					s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
+						ownerID:    sess.OwnerID,
+						hostID:     sess.HostID,
+						serverKey:  srvKey,
+						muxSession: sessionName,
+						sessionID:  tmuxSID,
+						paneID:     paneID,
+						panePID:    panePID,
+						paneStart:  shellStart,
+						shellPID:   panePID,
+						shellStart: shellStart,
+						bootID:     bootID,
+						cacheDir:   cacheDir,
+						state:      state,
+						agent:      kind,
+						title:      label,
+						cwd:        dir,
+						exitTok:    how.exitTok,
+						instanceID: instID,
+						launchedAt: nowMs,
+					})
+				}
+				out2 := map[string]any{"tmux": sessionName, "tmux_socket": tmuxSock}
+				if how.inSession {
+					out2["in_session"] = true
+					if paneID != "" {
+						out2["pane"] = paneID
+					}
+				}
+				if tmuxSID != "" {
+					out2["tmux_session_id"] = tmuxSID
+				}
+				if how.permHookLaunch != "" {
+					s.permHooks.updateTmuxLaunch(how.permHookLaunch, tmuxSID, paneID)
+				}
+				if kind == "codex" && how.fork {
+					tp := tmuxRewindPane{sess: sess, tmuxSock: tmuxSock, pane: paneID, panePID: strconv.FormatInt(panePID, 10)}
+					ok := paneID != "" && panePID > 0 && tmuxCopyCodex(ctx, &tp, how.resume, true)
+					s.codexForkAfter(ctx, out2, tp, ok, how, label, dir)
+					rwDone, _ := out2["rewound"].(bool)
+					clDone, _ := out2["rewound_cleared"].(bool)
+					nmDone, _ := out2["named"].(bool)
+					s.newAgents.setCodexAfterResult(run, rwDone, clDone, nmDone)
+				}
+				if kind == "devin" && how.resume == "" && how.prompt != "" {
+					sent := paneID != "" && tmuxSID != "" && s.devinSendInitialPrompt(ctx, sess, "tmux", sessionName, tmuxSID, tmuxSock, paneID, "", how.prompt)
+					out2["prompt_sent"] = sent
+					if !sent {
+						out2["prompt"] = how.prompt
+					}
+				}
+				if how.worktree {
+					out2["worktree_path"] = dir
+					out2["worktree_branch"] = how.worktreeBranch
+				}
+				if how.inSession {
+					s.tmuxWatch.nudge(sess.ID)
+				}
+				writeJSON(w, http.StatusOK, out2)
+				return
+			default:
+				respondUnconfirmed()
+				return
+			}
 		}
 		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "started") {
 			keep = false
@@ -627,40 +1070,6 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				out2["pane"] = tp.pane
 			}
 		}
-		if s.exitedAgentsEnabled() {
-			if tokInfo, ok := tmuxMadeExitToken(string(out)); ok {
-				if tp, ok := tmuxMadePane(sess, string(out)); ok && tp.pane != "" {
-					panePID := tokInfo.panePID
-					if panePID <= 0 && tp.panePID != "" {
-						panePID, _ = strconv.ParseInt(tp.panePID, 10, 64)
-					}
-					srvKey := tmuxServerIdentityKey(tokInfo.srvPID, tokInfo.srvStart)
-					instID := ""
-					if srvKey != "" && panePID > 0 {
-						instID = exitedAgentInstanceID(
-							s, sess.OwnerID, sess.HostID, "tmux",
-							srvKey, tp.pane, tmuxProcIdentityKey(0, 0, panePID, tokInfo.paneStart),
-						)
-					}
-					s.tmuxWatch.registerPendingLaunch(ctx, tmuxPendingLaunch{
-						ownerID:    sess.OwnerID,
-						hostID:     sess.HostID,
-						serverKey:  srvKey,
-						muxSession: sessionName,
-						sessionID:  tmuxSID,
-						paneID:     tp.pane,
-						panePID:    panePID,
-						paneStart:  tokInfo.paneStart,
-						agent:      kind,
-						title:      label,
-						cwd:        dir,
-						exitTok:    tokInfo.tok,
-						instanceID: instID,
-						launchedAt: exitedNow().UnixMilli(),
-					})
-				}
-			}
-		}
 		if how.permHookLaunch != "" {
 			var tmuxPaneID string
 			if tp, ok := tmuxMadePane(sess, string(out)); ok {
@@ -671,7 +1080,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		if kind == "codex" && how.fork {
 			tp, ok := tmuxMadePane(sess, string(out))
 			// (Its Codex, started as the copy — review fork6-1, fork7-2.)
-			ok = ok && tmuxCopyCodex(ctx, &tp, how.resume)
+			ok = ok && tmuxCopyCodex(ctx, &tp, how.resume, s.exitedAgentsEnabled())
 			s.codexForkAfter(ctx, out2, tp, ok, how, label, dir)
 			rwDone, _ := out2["rewound"].(bool)
 			clDone, _ := out2["rewound_cleared"].(bool)
@@ -1242,13 +1651,12 @@ echo started`
 	inner := `/bin/sh -c 'export _corral_run="$1"; exec "${SHELL:-/bin/sh}" -lc "$2"' corral ` + q(postProfile) + ` 'exec /bin/sh -c "$_corral_run"'`
 
 	exitTok := ""
-	if !how.noExitRecord {
-		exitTok = newExitToken()
+	if !how.noExitRecord && how.exitTok != "" && exitedTokenRE.MatchString(how.exitTok) {
+		exitTok = how.exitTok
 	}
 
-	// When CORRAL_EXITED_AGENTS is off (noExitRecord=true), emit the exact
-	// baseline launch script (byte-for-byte identical to origin/main) without
-	// outer exec or any tmux version/option/hook probing.
+	// When CORRAL_EXITED_AGENTS is off (noExitRecord=true or no exitTok requested),
+	// emit the exact baseline launch script (byte-for-byte identical to origin/main).
 	if exitTok == "" {
 		createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
 sid=${made%% *}
@@ -1300,186 +1708,196 @@ echo started`
 		return "/bin/sh -c " + q(outer)
 	}
 
-	// When CORRAL_EXITED_AGENTS is on, prepend outer `exec` so dash /bin/sh
-	// does not stay as a wrapper parent (preserving pane_pid == agent and real
-	// pane_dead_signal on SIGTERM/SIGKILL). The startup dead-check below extends
-	// its wait for POSIX sh so agents that exit or receive SIGTERM within ~4s
-	// of launch are still caught as startup failures.
-	inner = `exec ` + inner
+	// When CORRAL_EXITED_AGENTS is on, launch via the v9 POSIX /bin/sh wrapper
+	// shell (pivot-v6..v9):
+	//   - NO remain-on-exit, NO pane-died hook, NO @corral_* options, NO kill-pane.
+	//   - Creation script records t0, creates one-time .ticket, spawns pane using
+	//     tmux multi-arg exec, samples /proc/<pane_pid>/stat within 500ms budget,
+	//     and atomically publishes .created.
+	//   - Outer wrapper claims .ticket atomically, runs external-file preflight
+	//     (writing .launchfail on failure without invoking inner sh), writes
+	//     .child/.cpid, runs locked inner sh `echo $$ > "$1"; shift; exec "$@"`,
+	//     scans foreground pgrp survivors, and atomically writes .exit.
+	envPrefix := ""
+	if home != "" {
+		if kind == "claude" {
+			envPrefix = "export CLAUDE_CONFIG_DIR=" + q(home)
+		} else {
+			envPrefix = "export CODEX_HOME=" + q(home)
+		}
+	}
+	var setArgs strings.Builder
+	setArgs.WriteString("set -- ")
+	setArgs.WriteString(q(exitTok))
+	setArgs.WriteString(` "$_corral_dir" `)
+	setArgs.WriteString(q(kind))
+	for _, a := range agentArgs(kind, how) {
+		setArgs.WriteByte(' ')
+		setArgs.WriteString(q(a))
+	}
+	setArgs.WriteString("\nunset _corral_dir\n")
+	wrapperWithArgs := setArgs.String() + buildExitedWrapperScript(envPrefix)
 
-	// Pre-flight check: inspect tmux version (>= 3.2 required for pane-level
-	// pane-died hooks) and user-configured remain-on-exit / pane-died hooks
-	// (global and target session for in-session launches). Whenever the user
-	// already configures non-off remain-on-exit (on, 1, failed, ...) or any
-	// pane-died hook, Corral does NOT install its own hook or alter pane options.
-	preflightSnippet := `
-corral_tmux_ge32() {
-  _v=$(tmux -V 2>/dev/null || true)
-  _v=${_v#tmux }
-  _v=${_v#next-}
-  _maj=${_v%%.*}
-  _rest=${_v#*.}
-  _min=""
-  while [ -n "$_rest" ]; do
-    case $_rest in
-      [0-9]*) _c=${_rest%"${_rest#?}"}; _min="${_min}${_c}"; _rest=${_rest#?} ;;
-      *) break ;;
-    esac
-  done
-  case $_maj:$_min in
-    ''|*:|*[!0-9:]*) return 1 ;;
-  esac
-  [ "$_maj" -gt 3 ] || { [ "$_maj" -eq 3 ] && [ "$_min" -ge 2 ]; }
-}
-corral_roe_set() {
-  case "$1" in
-    ""|off|0) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-user_roe=0
-for _rv in "$(tcmd show-options -gwv remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -gv remain-on-exit 2>/dev/null || true)"; do
-  if corral_roe_set "$_rv"; then user_roe=1; break; fi
-done
-user_hook=0
-if tcmd show-hooks -g pane-died 2>/dev/null | grep -q '^pane-died\[' || tcmd show-hooks -gw pane-died 2>/dev/null | grep -q '^pane-died\['; then user_hook=1; fi`
+	var createCmd string
 	if how.inSession && how.targetTmuxSession != "" {
-		preflightSnippet += `
-for _rv in "$(tcmd show-options -sv -t ` + q(how.targetTmuxSession) + ` remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -wv -t ` + q(how.targetTmuxSession) + ` remain-on-exit 2>/dev/null || true)"; do
-  if corral_roe_set "$_rv"; then user_roe=1; break; fi
-done
-if tcmd show-hooks -t ` + q(how.targetTmuxSession) + ` pane-died 2>/dev/null | grep -q '^pane-died\[' || tcmd show-hooks -w -t ` + q(how.targetTmuxSession) + ` pane-died 2>/dev/null | grep -q '^pane-died\['; then user_hook=1; fi`
-	}
-	if exitTok != "" {
-		preflightSnippet += `
-use_hook=0
-if [ "$user_roe" = "0" ] && [ "$user_hook" = "0" ] && corral_tmux_ge32; then
-  use_hook=1
-fi
-hook_sh="{ d=\"\${XDG_CACHE_HOME:-\$HOME/.cache}/corral/exits\"; mkdir -p \"\$d\" 2>/dev/null && chmod 700 \"\$d\" 2>/dev/null && printf \"v2 ` + exitTok + ` %s %s %s %s status=%s signal=%s ts=%s\n\" \"#{pid}\" \"#{start_time}\" \"#{pane_id}\" \"#{pane_pid}\" \"#{pane_dead_status}\" \"#{pane_dead_signal}\" \"\$(date +%s 2>/dev/null || echo 0)\" > \"\$d/.` + exitTok + `.tmp\" 2>/dev/null && mv -f \"\$d/.` + exitTok + `.tmp\" \"\$d/` + exitTok + `\" 2>/dev/null; } || true"
-hook_cmd="run-shell '$hook_sh' ; set-hook -pu pane-died ; if-shell -F '#{!:#{@corral_starting}}' 'set-option -pu remain-on-exit' ; if-shell -F '#{&&:#{&&:#{pane_dead},#{!:#{@corral_starting}}},#{==:#{pane_pid},#{@corral_orig_pid}}}' 'kill-pane'"`
+		createCmd = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid} #{pid} #{start_time}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` /bin/sh -c 'export _corral_run="$1" _corral_dir="$2"; exec "${SHELL:-/bin/sh}" -lc "$3"' corral ` + q(wrapperWithArgs) + ` "$cdir" 'exec /bin/sh -c "$_corral_run"' 2>&1) || { printf '%s\n' "$made"; exit 1; }
+set -- $made
+wid=$1; sid=$2; pid_pane=$3; pane_pid=$4; srv_pid=$5; srv_start=$6`
 	} else {
-		preflightSnippet += "\nuse_hook=0"
+		createCmd = `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid} #{pid} #{start_time}' -s ` + q(name) + ` -c ` + q(dir) + ` /bin/sh -c 'export _corral_run="$1" _corral_dir="$2"; exec "${SHELL:-/bin/sh}" -lc "$3"' corral ` + q(wrapperWithArgs) + ` "$cdir" 'exec /bin/sh -c "$_corral_run"' 2>&1) || { printf '%s\n' "$made"; exit 1; }
+set -- $made
+sid=$1; pid_pane=$2; pane_pid=$3; srv_pid=$4; srv_start=$5`
 	}
 
-	cleanupStartupTok := ""
-	if exitTok != "" {
-		cleanupStartupTok = `
-  [ "$use_hook" = "1" ] && rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/` + exitTok + `" "${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits/.` + exitTok + `.tmp" 2>/dev/null`
-	}
-
-	createSnippet := `
-if [ "$use_hook" = "1" ]; then
-  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
-elif [ "$user_roe" = "1" ]; then
-  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
-else
-  made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
-fi
-sid=${made%% *}
-pane_info=${made#* }
-t="${sid}:"
-sh=$(basename "${SHELL:-/bin/sh}")
-dead() {
-  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
-  echo exited
-  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8` + cleanupStartupTok + `
-  tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
-  exit 3
-}`
-	if how.inSession && how.targetTmuxSession != "" {
-		createSnippet = `
-if [ "$use_hook" = "1" ]; then
-  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -p @corral_starting 1 \; set-option -pF @corral_orig_pid '#{pane_pid}' \; set-hook -p pane-died "$hook_cmd" \; set-option -p remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
-elif [ "$user_roe" = "1" ]; then
-  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` 2>&1) || { printf '%s\n' "$made"; exit 1; }
-else
-  made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
-fi
-wid=${made%% *}
-rest=${made#* }
-sid=${rest%% *}
-pane_info=${rest#* }
-t="$wid"
-sh=$(basename "${SHELL:-/bin/sh}")
-dead() {
-  [ "$(tcmd list-panes -t "$t" -F '#{pane_dead}' 2>/dev/null | head -n 1)" != 0 ] || return 1
-  echo exited
-  tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8` + cleanupStartupTok + `
-  tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4
-  exit 3
-}`
-	}
-	exitHookSnippet := ""
-	if exitTok != "" {
-		// Re-check global config after cold tmux server start (when ~/.tmux.conf
-		// wasn't loaded until new-session booted the server). Then clear @corral_starting
-		// and handle the tiny window if the pane died right after the final dead() check.
-		exitHookSnippet = `
-pid_pane=${pane_info%% *}
-pane_pid=${pane_info#* }
-if [ "$use_hook" = "1" ]; then
-  for _rv in "$(tcmd show-options -gwv remain-on-exit 2>/dev/null || true)" "$(tcmd show-options -gv remain-on-exit 2>/dev/null || true)"; do
-    if corral_roe_set "$_rv"; then user_roe=1; break; fi
-  done
-  if tcmd show-hooks -g pane-died 2>/dev/null | grep -q '^pane-died\[' || tcmd show-hooks -gw pane-died 2>/dev/null | grep -q '^pane-died\['; then user_hook=1; fi
-  if [ "$user_roe" = "1" ] || [ "$user_hook" = "1" ]; then
-    tcmd set-hook -pu -t "$pid_pane" pane-died >/dev/null 2>&1 || true
-    tcmd set-option -pu -t "$pid_pane" remain-on-exit >/dev/null 2>&1 || true
-    tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
-    tcmd set-option -pu -t "$pid_pane" @corral_orig_pid >/dev/null 2>&1 || true
-    use_hook=0
-  fi
-fi
-if [ "$use_hook" = "1" ]; then
-  srv_info=$(tcmd display-message -p '#{pid} #{start_time}' 2>/dev/null || true)
-  srv_pid=${srv_info%% *}
-  srv_start=${srv_info#* }
-  [ "$srv_start" = "$srv_info" ] && srv_start=""
-  pane_start=""
-  if [ -r "/proc/$pane_pid/stat" ]; then
-    pane_start=$(awk '{s=$0; sub(/^.*\) /,"",s); split(s,a," "); print a[20]}' "/proc/$pane_pid/stat" 2>/dev/null || true)
-  fi
-  tcmd set-option -pu -t "$pid_pane" @corral_starting >/dev/null 2>&1 || true
-  if [ "$(tcmd display-message -p -t "$pid_pane" '#{pane_dead}' 2>/dev/null || echo 0)" = "1" ]; then
-    tcmd kill-pane -t "$pid_pane" >/dev/null 2>&1 || true
-  fi
-  echo "exittok ` + exitTok + ` ${srv_pid:--} ${srv_start:--} ${pane_pid:--} ${pane_start:--}"
-elif [ "$user_roe" = "0" ]; then
-  tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
-fi`
-	} else {
-		exitHookSnippet = `
-if [ "$user_roe" = "0" ]; then
-  tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
-fi`
-	}
 	outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
-		preflightSnippet + createSnippet + `
-# (Its login shell's profile read first, however long that takes (10 s
-# at most): the agent in its place, then a moment for it to fail at once
-# — review b2b-4.)
+		wrapperDirVerifySh + "\n" + wrapperReadStartSh + "\n" + wrapperAtomicWriteSh + `
+corral_now_ms() {
+  if [ -r /proc/uptime ]; then
+    _u=$(awk '{printf "%d", $1 * 1000}' /proc/uptime 2>/dev/null || true)
+    case "$_u" in ''|*[!0-9]*) ;; *) printf '%s' "$_u"; return ;; esac
+  fi
+  _d=$(date +%s%3N 2>/dev/null || true)
+  case "$_d" in ''|*[!0-9]*) printf '0' ;; *) printf '%s' "$_d" ;; esac
+}
+tok=` + q(exitTok) + `
+cdir="${XDG_CACHE_HOME:-$HOME/.cache}/corral/exits"
+if [ -e "$cdir" ] || [ -L "$cdir" ]; then
+  if ! corral_dir_safe "$cdir"; then
+    cdir="-"
+  fi
+else
+  ( umask 077; mkdir -p "$cdir" ) 2>/dev/null || true
+  if ! corral_dir_safe "$cdir"; then
+    cdir="-"
+  fi
+fi
+t0=$(corral_proc_start "$$" 2>/dev/null || echo 0)
+if [ "$cdir" != "-" ]; then
+  ( umask 077; set -C; : > "$cdir/$tok.ticket" ) 2>/dev/null || cdir="-"
+fi
+` + createCmd + `
+s=""
+t0_ms=$(corral_now_ms)
+if _raw_s=$(corral_proc_start "$pane_pid" 2>/dev/null); then
+  t1_ms=$(corral_now_ms)
+  if [ "$t0_ms" -gt 0 ] && [ "$t1_ms" -ge "$t0_ms" ] && [ "$t0" -gt 0 ]; then
+    _dt=$((t1_ms - t0_ms))
+    if [ "$_dt" -le ` + strconv.Itoa(wrapperSamplingBudgetMs) + ` ] && [ "$_raw_s" -ge "$t0" ]; then
+      s=$_raw_s
+    fi
+  fi
+fi
+bootid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d ' \t\r\n' || true)
+[ -n "$bootid" ] || bootid="-"
+ts=$(date +%s 2>/dev/null || echo 0)
+created_line=$(printf 'v9\tcreated\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$tok" "$pid_pane" "$pane_pid" "${s:--}" "$bootid" "${srv_pid:--}" "${srv_start:--}" "$t0" "$ts" "$cdir")
+if [ "$cdir" != "-" ]; then
+  corral_atomic_pub "$cdir" "$tok.created" "$created_line" || true
+fi
+_outcome="unconfirmed"
+_lf=""
+_ex=""
+_cp_ok=0
 i=0
-while [ $i -lt 20 ]; do
-  sleep 0.5; dead
-  [ "$(tcmd list-panes -t "$t" -F '#{pane_current_command}' 2>/dev/null | head -n 1)" = "$sh" ] || break
+while [ $i -lt 35 ]; do
+  if [ "$cdir" != "-" ] && [ -f "$cdir/$tok.launchfail" ]; then
+    _lf=$(head -n 1 "$cdir/$tok.launchfail" 2>/dev/null || true)
+    _outcome="launchfail"
+    break
+  fi
+  if [ "$cdir" != "-" ] && [ -f "$cdir/$tok.exit" ]; then
+    _ex=$(head -n 1 "$cdir/$tok.exit" 2>/dev/null || true)
+    _outcome="exited_fast"
+    break
+  fi
+  _lp_rc=0
+  _lp=$(tcmd list-panes -a -F '#{pane_id} #{pane_pid} #{pane_dead}' 2>/dev/null) || _lp_rc=$?
+  _lp_alive=0
+  if [ "$_lp_rc" -eq 0 ]; then
+    _pinfo=$(printf '%s\n' "$_lp" | awk -v p="$pid_pane" '$1 == p {print $2, $3; exit}')
+    if [ -z "$_pinfo" ]; then
+      if [ "$cdir" != "-" ] && [ -f "$cdir/$tok.launchfail" ]; then
+        _lf=$(head -n 1 "$cdir/$tok.launchfail" 2>/dev/null || true)
+        _outcome="launchfail"
+      elif [ "$cdir" != "-" ] && [ -f "$cdir/$tok.exit" ]; then
+        _ex=$(head -n 1 "$cdir/$tok.exit" 2>/dev/null || true)
+        _outcome="exited_fast"
+      else
+        # P1-新1 / P1-7: Pane vanished without .exit or .launchfail (e.g. wrapper
+        # SIGKILLed while child may still be alive) -> report unconfirmed so
+        # watcher probes child liveness instead of recording a premature exit.
+        _outcome="unconfirmed"
+      fi
+      break
+    fi
+    _cur_pid=${_pinfo%% *}
+    _cur_dead=${_pinfo#* }
+    if [ "$_cur_pid" != "$pane_pid" ]; then
+      _outcome="unconfirmed"
+      break
+    fi
+    if [ "$_cur_dead" = "1" ]; then
+      if [ "$cdir" != "-" ] && [ -f "$cdir/$tok.launchfail" ]; then
+        _lf=$(head -n 1 "$cdir/$tok.launchfail" 2>/dev/null || true)
+        _outcome="launchfail"
+      elif [ "$cdir" != "-" ] && [ -f "$cdir/$tok.exit" ]; then
+        _ex=$(head -n 1 "$cdir/$tok.exit" 2>/dev/null || true)
+        _outcome="exited_fast"
+      else
+        _outcome="unconfirmed"
+      fi
+      break
+    fi
+    _lp_alive=1
+  fi
+  _cp_live=0
+  if [ "$_lp_alive" -eq 1 ] && [ "$cdir" != "-" ] && [ -s "$cdir/$tok.cpid" ] && [ ! -f "$cdir/$tok.exit" ] && [ ! -f "$cdir/$tok.launchfail" ]; then
+    IFS='	 ' read -r _cp _cs < "$cdir/$tok.cpid" 2>/dev/null || _cp=""
+    case "$_cp" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ -r "/proc/$_cp/stat" ]; then
+          _cst=$(tr '\n' ' ' < "/proc/$_cp/stat" 2>/dev/null || true)
+          case "$_cst" in
+            *') '[ZX]*|*') '|'') ;;
+            *') '*) _cp_live=1 ;;
+          esac
+        elif kill -0 "$_cp" 2>/dev/null; then
+          _cp_live=1
+        fi
+        ;;
+    esac
+  fi
+  if [ "$_cp_live" -eq 1 ]; then
+    _cp_ok=$((_cp_ok + 1))
+    if [ "$_cp_ok" -ge 3 ]; then
+      _outcome="started"
+      break
+    fi
+  else
+    _cp_ok=0
+  fi
+  sleep 0.1
   i=$((i + 1))
 done
-if [ "$sh" = "sh" ]; then
-  j=0
-  while [ $j -lt 9 ]; do
-    sleep 0.5; dead
-    j=$((j + 1))
-  done
-else
-  sleep 1.5; dead
-fi` + exitHookSnippet + `
-# (The pane it was made with, as tmux said on making it: the one the agent
-# runs in, whichever is active there later. Not split by the shell: zsh
-# does not split words — review fork4b-4.)
+claimed_line=""
+if [ "$cdir" != "-" ] && [ -n "$s" ] && [ -f "$cdir/$tok.claimed.$pane_pid.$s" ]; then
+  claimed_line=$(printf 'v9\tclaimed\t%s\t%s\t%s' "$tok" "$pane_pid" "$s")
+fi
+printf '%s\n' "---CORRAL-PROTO-BEGIN-$tok---"
+printf 'outcome %s\n' "$_outcome"
+printf 'created %s\n' "$created_line"
+[ -n "$claimed_line" ] && printf 'claimed %s\n' "$claimed_line"
+[ -n "$_lf" ] && printf 'launchfail %s\n' "$_lf"
+[ -n "$_ex" ] && printf 'exit %s\n' "$_ex"
 case $sid in '$'[0-9]*) echo "session $sid";; esac
-case $pane_info in %*' '*) echo "pane $pane_info";; esac
-echo started`
+case "$pid_pane $pane_pid" in %*' '*) echo "pane $pid_pane $pane_pid";; esac
+printf '%s\n' "---CORRAL-PROTO-END-$tok---"
+printf '%s\n' "$_outcome"
+if [ "$_outcome" = "launchfail" ]; then
+  exit 3
+fi
+exit 0`
 	return "/bin/sh -c " + q(outer)
 }
 
@@ -1491,9 +1909,129 @@ type tmuxExitTokenInfo struct {
 	paneStart int64
 }
 
-// tmuxMadeExitToken extracts ("exittok <token> <srv_pid> <srv_start> <pane_pid> <pane_start>")
-// printed by agentTmuxCmdWithSocket when the pane-level pane-died hook was installed.
+type tmuxWrapperProtoResult struct {
+	Token      string
+	Outcome    string // "started" | "exited_fast" | "launchfail" | "unconfirmed"
+	Created    *wrapperCreatedRecord
+	Claimed    *wrapperClaimedRecord
+	LaunchFail *wrapperLaunchFailRecord
+	Exit       *wrapperExitRecord
+	SessionID  string
+	PaneID     string
+	PanePID    int64
+}
+
+// parseTmuxWrapperProto parses ONLY lines inside the strict sentinel block
+// `---CORRAL-PROTO-BEGIN-<tok>---` .. `---CORRAL-PROTO-END-<tok>---`, ignoring
+// any surrounding profile/terminal output and requiring an exact unique outcome,
+// valid matching created receipt, and end sentinel (P1-2).
+func parseTmuxWrapperProto(out, expectedTok string) (tmuxWrapperProtoResult, bool) {
+	lines := strings.Split(out, "\n")
+	var tok string
+	inBlock := false
+	foundEnd := false
+	outcomeCount := 0
+	createdCount := 0
+	var res tmuxWrapperProtoResult
+	for _, raw := range lines {
+		line := strings.TrimSuffix(raw, "\r")
+		if !inBlock {
+			if rest, ok := strings.CutPrefix(line, "---CORRAL-PROTO-BEGIN-"); ok {
+				if cand, ok2 := strings.CutSuffix(rest, "---"); ok2 && exitedTokenRE.MatchString(cand) {
+					if expectedTok != "" && cand != expectedTok {
+						continue
+					}
+					tok = cand
+					res.Token = cand
+					inBlock = true
+				}
+			}
+			continue
+		}
+		if line == "---CORRAL-PROTO-END-"+tok+"---" {
+			foundEnd = true
+			break
+		}
+		switch {
+		case strings.HasPrefix(line, "outcome "):
+			outcomeCount++
+			if outcomeCount > 1 {
+				return tmuxWrapperProtoResult{}, false
+			}
+			oc := strings.TrimSpace(strings.TrimPrefix(line, "outcome "))
+			switch oc {
+			case "started", "exited_fast", "launchfail", "unconfirmed":
+				res.Outcome = oc
+			default:
+				return tmuxWrapperProtoResult{}, false
+			}
+		case strings.HasPrefix(line, "created v9\tcreated\t"):
+			createdCount++
+			if createdCount > 1 {
+				return tmuxWrapperProtoResult{}, false
+			}
+			if rec, ok := parseWrapperCreatedLine(line); ok && rec.Token == tok {
+				cp := rec
+				res.Created = &cp
+			} else {
+				return tmuxWrapperProtoResult{}, false
+			}
+		case strings.HasPrefix(line, "claimed v9\tclaimed\t"):
+			if rec, ok := parseWrapperClaimedLine(line); ok && rec.Token == tok {
+				cp := rec
+				res.Claimed = &cp
+			}
+		case strings.HasPrefix(line, "launchfail v9\tlaunchfail\t"):
+			if rec, ok := parseWrapperLaunchFailLine(line); ok && rec.Token == tok {
+				cp := rec
+				res.LaunchFail = &cp
+			}
+		case strings.HasPrefix(line, "exit v9\texit\t"):
+			if rec, ok := parseWrapperExitLine(strings.TrimPrefix(line, "exit ")); ok && rec.Token == tok {
+				cp := rec
+				res.Exit = &cp
+			}
+		case strings.HasPrefix(line, "session "):
+			if sid := strings.TrimSpace(strings.TrimPrefix(line, "session ")); tmuxSessionIDRE.MatchString(sid) {
+				res.SessionID = sid
+			}
+		case strings.HasPrefix(line, "pane "):
+			f := strings.Fields(strings.TrimPrefix(line, "pane "))
+			if len(f) >= 2 && tmuxPane.MatchString(f[0]) {
+				if pid, err := strconv.ParseInt(f[1], 10, 64); err == nil && pid > 0 {
+					res.PaneID = f[0]
+					res.PanePID = pid
+				}
+			}
+		}
+	}
+	if !inBlock || !foundEnd || outcomeCount != 1 || res.Outcome == "" || createdCount != 1 || res.Created == nil || res.Created.Token != tok {
+		return tmuxWrapperProtoResult{}, false
+	}
+	return res, true
+}
+
+// tmuxMadeWrapperCreated extracts the v9 creation receipt from the strict
+// sentinel block printed by agentTmuxCmdWithSocket.
+func tmuxMadeWrapperCreated(out string) (wrapperCreatedRecord, bool) {
+	if proto, ok := parseTmuxWrapperProto(out, ""); ok && proto.Created != nil {
+		return *proto.Created, true
+	}
+	return wrapperCreatedRecord{}, false
+}
+
+// tmuxMadeExitToken extracts launch token metadata from either a v9 creation
+// receipt ("created v9\tcreated\t...") or legacy "exittok ..." output.
 func tmuxMadeExitToken(out string) (tmuxExitTokenInfo, bool) {
+	if created, ok := tmuxMadeWrapperCreated(out); ok {
+		return tmuxExitTokenInfo{
+			tok:       created.Token,
+			srvPID:    created.ServerPID,
+			srvStart:  created.ServerStart,
+			panePID:   created.PanePID,
+			paneStart: created.ShellStart,
+		}, true
+	}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
 		if len(f) >= 2 && f[0] == "exittok" && exitedTokenRE.MatchString(f[1]) {
@@ -1959,6 +2497,38 @@ func (a *newAgents) markDefiniteFail(r *newAgentRun) {
 	r.definiteFail = true
 }
 
+func (a *newAgents) markUnconfirmed(r *newAgentRun) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.unconfirmed = true
+}
+
+func (a *newAgents) setRunTmuxIdentity(r *newAgentRun, panePID int64, exitTok string) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if panePID > 0 {
+		r.panePID = panePID
+	}
+	if exitTok != "" {
+		r.exitTok = exitTok
+	}
+}
+
+func (a *newAgents) runTmuxIdentity(r *newAgentRun) (panePID int64, exitTok string, unconfirmed bool) {
+	if r == nil {
+		return 0, "", false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return r.panePID, r.exitTok, r.unconfirmed
+}
+
 func (a *newAgents) setCodexAfterResult(r *newAgentRun, rewound, cleared, named bool) {
 	if r == nil {
 		return
@@ -2064,7 +2634,7 @@ func (a *newAgents) finishRun(key, who string, r *newAgentRun, status int, body 
 		r.definiteFail = true
 	}
 	switch {
-	case status == http.StatusOK && clientLost:
+	case status == http.StatusOK && (clientLost || r.unconfirmed):
 		a.recordUncertainLocked(who, r, now)
 	case status == http.StatusOK:
 		a.clearUncertainByKeyLocked(who, r.reqKey)

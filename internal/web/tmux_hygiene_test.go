@@ -21,7 +21,7 @@ import (
 // then `exec /bin/sh -c ...` so exported variables appear in /proc/<pane_pid>/environ.
 func tmuxParentWatchShell(execPrefix string) string {
 	pid := os.Getpid()
-	loop := fmt.Sprintf("while kill -0 %d 2>/dev/null; do sleep 0.2; done", pid)
+	loop := fmt.Sprintf("while kill -0 %d 2>/dev/null; do sleep 1; done", pid)
 	if execPrefix == "" {
 		return loop
 	}

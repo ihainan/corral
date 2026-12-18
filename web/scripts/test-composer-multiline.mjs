@@ -402,8 +402,41 @@ const {
 }
 
 // 5. Terminal.tsx and connection.ts wire freshness tracking + composerMultilineContext + planComposerSend.
+// Also verify P1-新7: Flag-OFF (default) matches baseline b2267e81 row-for-row while Terminal.tsx threads exitedAgentsEnabled.
+{
+  for (const tc of [
+    { cmd: 'sh', agent: 'codex', offConfirm: true, onConfirm: false },
+    { cmd: '', agent: 'codex', offConfirm: false, onConfirm: true },
+    { cmd: 'codex', agent: '', offConfirm: false, onConfirm: false },
+    { cmd: 'node', agent: '', offConfirm: true, onConfirm: true },
+    { cmd: 'sh', agent: '', offConfirm: true, onConfirm: true },
+  ]) {
+    const ctxOff = composerMultilineContext({
+      persistence: 'tmux',
+      tmux: { t: 'tmux', focused_cmd: tc.cmd, focused_agent: tc.agent },
+      tmuxFresh: true,
+    })
+    assert.equal(
+      planComposerSend('a\nb', true, true, ctxOff).needsConfirm,
+      tc.offConfirm,
+      `Flag-OFF baseline mismatch for cmd=${JSON.stringify(tc.cmd)} agent=${JSON.stringify(tc.agent)}`,
+    )
+    const ctxOn = composerMultilineContext({
+      persistence: 'tmux',
+      tmux: { t: 'tmux', focused_cmd: tc.cmd, focused_agent: tc.agent },
+      tmuxFresh: true,
+      exitedAgentsEnabled: true,
+    })
+    assert.equal(
+      planComposerSend('a\nb', true, true, ctxOn).needsConfirm,
+      tc.onConfirm,
+      `Flag-ON wrapper rule mismatch for cmd=${JSON.stringify(tc.cmd)} agent=${JSON.stringify(tc.agent)}`,
+    )
+  }
+}
 const termSrc = readFileSync(fileURLToPath(new URL('../src/pages/Terminal.tsx', import.meta.url)), 'utf8')
 assert.match(termSrc, /composerMultilineContext\(/, 'Terminal.tsx must derive multiline context via composerMultilineContext')
+assert.match(termSrc, /exitedAgentsEnabled:\s*!!boot\.exited_agents/, 'Terminal.tsx must pass boot.exited_agents into composerMultilineContext')
 assert.match(termSrc, /planComposerSend\(/, 'Terminal.tsx must use planComposerSend in sendComposer')
 assert.match(termSrc, /onInputSent:/, 'Terminal.tsx must hook TermConnection.onInputSent to invalidate stale mux foreground info')
 assert.match(termSrc, /containsForegroundChangeInput\(/, 'Terminal.tsx must detect Enter/Ctrl+C/D/Z via containsForegroundChangeInput')

@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:c8cacc13afb5 -->
+<!-- i18n-source: docs/configuration.md sha256:23ea868565c0 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -206,7 +206,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
-| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。按需开启后，在 `herdr` 与 `tmux` 后端下按服务端 HMAC 派生的不透明实例 ID（结合用户、主机、后端、服务实例、稳定窗格 ID 与进程/会话标识）追踪已退出的智能体（Claude Code、Codex、Devin、OpenCode、Antigravity），并在 SQLite（`0054_exited_agents.sql`）中持久化。正常退出（退出码 `0`，或空闲/已完成窗格在无退出信息下关闭）离开「等你处理」并在普通列表显示**已退出**；异常退出（非零退出码、崩溃、被信号终止，或工作中/待采集启动在无退出信息下消失记为 `exit_unknown`）留在「等你处理」并带**出错**标签直至查看，查看后仍在普通列表标为**已退出**并显示原因；两者均支持按实例**标为未读**。每用户每主机最多保留 **50** 条（已读/正常 24 小时过期，未读异常 7 天过期）。默认 `tmux`（`remain-on-exit=off`、`tmux >= 3.2` 且无预置全局/会话 `remain-on-exit` 或 `pane-died` 钩子）下挂载一次性窗格级 `pane-died` 钩子，将退出码/信号写入 `~/.cache/corral/exits/` 后仅在 `#{pane_dead}` 且仍为原 `#{pane_pid}` 时关闭窗格。**开启后的已知限制**：精确采集需 `tmux >= 3.2`，且在活跃窗格 `respawn-pane` 时序、数据库写失败重试与长时运行 pending 过期、网关重启后的 `herdr` 恢复及进程信息缺失、以及个别前端历史实例选择时序上仍有边界限制。保持 `off` 时与关闭前基线行为一致（不装钩子、不请求 `/api/exited-agents`、不显示新界面、不启动后台清理、不写 `exited_agents`/`exited_pending_launches` 表）；此前已挂载到运行中窗格的钩子在退出时仍会执行一次，写入一个小退出文件并关闭窗格。注意：即使 `CORRAL_EXITED_AGENTS=off`，启动时仍会自动执行 SQLite 迁移 `0054_exited_agents.sql`；升级到本版本后，如需回滚到更早版本，必须先恢复升级前的数据库备份。 | 否 |
+| `CORRAL_EXITED_AGENTS` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。按需开启后，在 `herdr` 与 `tmux` 后端下按服务端 HMAC 派生的不透明实例 ID（结合用户、主机、后端、服务实例、稳定窗格 ID 与进程/会话标识）追踪已退出的智能体（Claude Code、Codex、Devin、OpenCode、Antigravity），并在 SQLite（`0054_exited_agents.sql`、`0058_exited_agents_v2.sql`）中持久化。正常退出（退出码 `0`）与退出码未知的退出离开「等你处理」并在普通列表显示**已退出**；异常退出（经核验的非零退出码，带 `128+N` 信号提示；明确信号/崩溃；或外壳预检报出的**启动失败**）留在「等你处理」并带**出错**标签直至查看，查看后仍在普通列表标为**已退出**并显示原因；两者均支持按实例**标为未读**。每用户每主机最多保留 **50** 条（已读/正常 24 小时过期，未读异常 7 天过期）。在 `tmux` 下，Corral 通过一层普通 POSIX `sh` 启动外壳将状态文件原子写入 `~/.cache/corral/exits/`，**不再**设置 `remain-on-exit`，**不再**挂载 `pane-died` 钩子或 `@corral_*` 窗格选项，也**绝不**主动关闭用户窗格。仅在路径 R（网关某轮扫描观测到存活子进程、核对 `/proc/<pid>/exe` 与 `cmdline` 命中带版本范围的「本体」白名单、且前台进程组存活子进程数为 `0`）下才采信退出码；**启动失败**只来自外壳预检（找不到命令或文件不可执行），不再从 `126`/`127` 退出码推断。**以下情况一律记为「已退出（退出码未知）」且不提醒**：首轮扫描前即结束的极快退出（路径 Q）、经 npm 转发启动器运行的 Codex（`node .../@openai/codex/bin/codex.js`）、未登记版本或自定义包装脚本、退出时仍有同前台组存活子进程、外壳先于智能体结束、主机重启，以及 `herdr` 未上报退出码的退出（`herdr` 保持原生 `herdr agent start`，不包外壳）。保持 `off` 时与关闭前基线行为一致（不包启动外壳、不请求 `/api/exited-agents`、不显示新界面、不启动后台清理、不写 `exited_agents`/`exited_pending_launches` 表）。注意：即使 `CORRAL_EXITED_AGENTS=off`，启动时仍会自动执行 SQLite 迁移 `0054_exited_agents.sql` 与 `0058_exited_agents_v2.sql`；升级到本版本后，如需回滚到更早版本，必须先恢复升级前的数据库备份。 | 否 |
 
 ## `corralctl` 命令行
 

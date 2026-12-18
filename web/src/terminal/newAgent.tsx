@@ -2227,13 +2227,29 @@ export function NewAgentDialog({
   }
 
   const finishLaunch = async (
-    r: { pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string },
+    r: {
+      pane?: string
+      tmux?: string
+      tmux_session_id?: string
+      tmux_socket?: string
+      in_session?: boolean
+      prompt_sent?: boolean
+      prompt?: string
+      worktree_path?: string
+      worktree_branch?: string
+      exited?: boolean
+      exit_unknown?: boolean
+      exit_abnormal?: boolean
+      exit_code?: number
+      instance_id?: string
+      unconfirmed?: boolean
+    },
     targetSess: SessionInfo,
     useDir: string,
     useKind: Kind,
     useResume: string,
     useFork: boolean,
-    opts?: { fromCheck?: boolean; fromDupCheck?: boolean; startAuthGen?: number; label?: string; first?: string; placement?: Placement },
+    opts?: { fromCheck?: boolean; fromDupCheck?: boolean; startAuthGen?: number; label?: string; first?: string; placement?: Placement; reqKey?: string },
   ) => {
     const isStale = () =>
       !mountedRef.current || (opts?.startAuthGen !== undefined && authGen() !== opts.startAuthGen)
@@ -2241,6 +2257,26 @@ export function NewAgentDialog({
     const launchLabel = opts?.label !== undefined ? opts.label : label.trim()
     const launchFirst = opts?.first !== undefined ? opts.first : first
     const launchPlacement = opts?.placement !== undefined ? opts.placement : placement
+    // P2-新1: When gateway reports unconfirmed (e.g. slow shell / PID changed /
+    // incomplete identity), preserve the uncertain check UX & duplicate guard
+    // rather than clearing uncertainRec and opening an unverified pane.
+    if (r.unconfirmed) {
+      if (opts?.reqKey) {
+        setUncertainRec({
+          sessionId: targetSess.id,
+          dir: useDir,
+          kind: useKind,
+          key: opts.reqKey,
+          workspace: r.tmux || undefined,
+          pane: r.pane || undefined,
+        })
+      }
+      setError(t('newAgent.unknown') + (r.tmux ? ' ' + t('newAgent.which', { w: r.tmux }) : ''))
+      setBusy(false)
+      setCheckingUncertain(false)
+      submittingRef.current = false
+      return
+    }
     setUncertainRec(null)
     setDupConfirmRec(null)
     if (r.worktree_path) {
@@ -2250,6 +2286,21 @@ export function NewAgentDialog({
     keepLastSession(targetSess.id)
     writeLastKindForHost(local, targetSess.host_id, useKind)
     if (parent) local.set(SUB_PLACEMENT, launchPlacement)
+    // P2-新1: When the agent already exited during startup (Path Q or fast Path R),
+    // do not try to open a vanished standalone tmux session; toast and close back to the list.
+    if (r.exited) {
+      keyFor.sig = ''
+      setBusy(false)
+      setCheckingUncertain(false)
+      submittingRef.current = false
+      if (r.exit_abnormal && typeof r.exit_code === 'number') {
+        toast(t('newAgent.exitedAbnormal', { code: r.exit_code }))
+      } else {
+        toast(t('newAgent.exitedFast'))
+      }
+      onClose()
+      return
+    }
     // (Devin's initial prompt is delivered by the gateway via gated pane paste
     // after startup, never CLI args; if delivery did not complete, keep the
     // server-returned original prompt in the composer draft and notify the user.)
@@ -2629,13 +2680,30 @@ export function NewAgentDialog({
     }
     const reqKey = keyOf(targetSess.id + '\n' + JSON.stringify(body))
     try {
-      const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; in_session?: boolean; prompt_sent?: boolean; prompt?: string; worktree_path?: string; worktree_branch?: string }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
+      const r = await api<{
+        pane?: string
+        tmux?: string
+        tmux_session_id?: string
+        tmux_socket?: string
+        in_session?: boolean
+        prompt_sent?: boolean
+        prompt?: string
+        worktree_path?: string
+        worktree_branch?: string
+        exited?: boolean
+        exit_unknown?: boolean
+        exit_abnormal?: boolean
+        exit_code?: number
+        instance_id?: string
+        unconfirmed?: boolean
+      }>('POST', `/api/sessions/${targetSess.id}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
       if (isStale()) return
       await finishLaunch(r, targetSess, snap.useDir, snap.useKind, snap.useResume, snap.useFork, {
         startAuthGen,
         label: snap.useLabel,
         first: snap.useFirst,
         placement: snap.usePlacement,
+        reqKey,
       })
     } catch (err) {
       if (isStale()) return

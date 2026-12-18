@@ -63,6 +63,8 @@ func Discover(ctx context.Context, c *ssh.Client) ([]SessionInfo, error) {
 // Snapshot is the subset of `session.snapshot` the gateway uses.
 type Snapshot struct {
 	Version          string      `json:"version"`
+	ServerID         string      `json:"server_id,omitempty"`
+	StartedAt        int64       `json:"started_at,omitempty"`
 	FocusedWorkspace string      `json:"focused_workspace_id"`
 	FocusedTab       string      `json:"focused_tab_id"` // (not from herdr 0.8: its workspace's active tab then)
 	FocusedPane      string      `json:"focused_pane_id"`
@@ -231,12 +233,15 @@ func (c *Client) CallWithin(ctx context.Context, within time.Duration, method st
 
 func (c *Client) Snapshot(ctx context.Context) (*Snapshot, error) {
 	var res struct {
-		Snapshot Snapshot `json:"snapshot"`
+		Snapshot *Snapshot `json:"snapshot"`
 	}
 	if err := c.Call(ctx, "session.snapshot", nil, &res); err != nil {
 		return nil, err
 	}
-	return &res.Snapshot, nil
+	if res.Snapshot == nil || res.Snapshot.Panes == nil || res.Snapshot.Workspaces == nil {
+		return nil, errors.New("herdr snapshot missing panes or workspaces field")
+	}
+	return res.Snapshot, nil
 }
 
 // ReadPane returns the visible text of a pane (ANSI stripped), used to confirm

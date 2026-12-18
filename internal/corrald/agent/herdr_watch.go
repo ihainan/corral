@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"sort"
 	"sync"
@@ -24,6 +25,12 @@ const (
 	defaultHerdrSnapshotFailGrace = 30 * time.Second
 	maxHerdrAlertScreenSize       = 16 << 10
 )
+
+// errIncompleteHerdrSnapshot marks a malformed/partial session.snapshot response
+// (e.g. missing or null panes/workspaces). The herdr server is still reachable,
+// so the monitor must ignore this snapshot without accumulating fail-grace time
+// or emitting spurious "gone" events (P1-新8).
+var errIncompleteHerdrSnapshot = errors.New("herdr snapshot incomplete")
 
 type herdrSnapshot struct {
 	Workspaces []herdrWorkspace `json:"workspaces"`
@@ -192,7 +199,7 @@ func (m *herdrStatusMonitor) watchSocket(parent, ctx context.Context, sockPath s
 		if ctx.Err() != nil {
 			return
 		}
-		if hadSnapOK {
+		if hadSnapOK || errors.Is(err, errIncompleteHerdrSnapshot) {
 			snapshotFailSince = time.Time{}
 		}
 		if err == nil || m.nowFn().Sub(began) > 30*time.Second {
@@ -201,9 +208,10 @@ func (m *herdrStatusMonitor) watchSocket(parent, ctx context.Context, sockPath s
 		if err != nil {
 			// Emit "gone" for all panes ONLY when the socket file is missing,
 			// or session.snapshot has failed continuously for snapshotFailGrace
-			// (30 s). Transient snapshot errors and closed events.subscribe
-			// streams keep prev and retry, diffing against prev on recovery.
-			if snapshotFailed && prev != nil {
+			// (30 s). Transient snapshot errors, incomplete/malformed snapshots,
+			// and closed events.subscribe streams keep prev and retry, diffing
+			// against prev on recovery.
+			if snapshotFailed && !errors.Is(err, errIncompleteHerdrSnapshot) && prev != nil {
 				now := m.nowFn()
 				if m.socketMissing(sockPath, err) {
 					if len(prev.Panes) > 0 {
@@ -258,12 +266,58 @@ func (m *herdrStatusMonitor) fetchSnapshot(ctx context.Context, sockPath string)
 	}
 	defer c.Close()
 	var res struct {
-		Snapshot herdrSnapshot `json:"snapshot"`
+		Snapshot json.RawMessage `json:"snapshot"`
 	}
 	if err := c.CallWithin(ctx, m.herdr.callTimeoutDur(), "session.snapshot", nil, &res); err != nil {
 		return nil, err
 	}
-	snap := &res.Snapshot
+	if len(res.Snapshot) == 0 {
+		return nil, fmt.Errorf("%w: missing snapshot field", errIncompleteHerdrSnapshot)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(res.Snapshot, &fields); err != nil {
+		return nil, fmt.Errorf("%w: invalid snapshot object: %v", errIncompleteHerdrSnapshot, err)
+	}
+	if _, hasPanes := fields["panes"]; !hasPanes {
+		return nil, fmt.Errorf("%w: missing panes field", errIncompleteHerdrSnapshot)
+	}
+	if _, hasWS := fields["workspaces"]; !hasWS {
+		return nil, fmt.Errorf("%w: missing workspaces field", errIncompleteHerdrSnapshot)
+	}
+	var snapObj herdrSnapshot
+	if err := json.Unmarshal(res.Snapshot, &snapObj); err != nil {
+		return nil, fmt.Errorf("%w: decode snapshot: %v", errIncompleteHerdrSnapshot, err)
+	}
+	if snapObj.Panes == nil || snapObj.Workspaces == nil {
+		return nil, fmt.Errorf("%w: null panes or workspaces field", errIncompleteHerdrSnapshot)
+	}
+	wsIDs := make(map[string]struct{}, len(snapObj.Workspaces))
+	for _, ws := range snapObj.Workspaces {
+		if ws.ID != "" {
+			wsIDs[ws.ID] = struct{}{}
+		}
+	}
+	for _, p := range snapObj.Panes {
+		if p.ID != "" {
+			if p.WorkspaceID == "" {
+				return nil, fmt.Errorf("%w: pane %s missing workspace_id", errIncompleteHerdrSnapshot, p.ID)
+			}
+			if _, ok := wsIDs[p.WorkspaceID]; !ok {
+				return nil, fmt.Errorf("%w: pane %s references unknown workspace_id %s", errIncompleteHerdrSnapshot, p.ID, p.WorkspaceID)
+			}
+		}
+	}
+	for _, a := range snapObj.Agents {
+		if a.ID != "" {
+			if a.WorkspaceID == "" {
+				return nil, fmt.Errorf("%w: agent %s missing workspace_id", errIncompleteHerdrSnapshot, a.ID)
+			}
+			if _, ok := wsIDs[a.WorkspaceID]; !ok {
+				return nil, fmt.Errorf("%w: agent %s references unknown workspace_id %s", errIncompleteHerdrSnapshot, a.ID, a.WorkspaceID)
+			}
+		}
+	}
+	snap := &snapObj
 	mergeHerdrAgentInfo(snap)
 	return snap, nil
 }
@@ -326,6 +380,9 @@ func herdrPaneSetKey(snap *herdrSnapshot) string {
 func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, prev *herdrSnapshot) (*herdrSnapshot, bool, bool, error) {
 	snap, err := m.fetchSnapshot(ctx, sockPath)
 	if err != nil {
+		if errors.Is(err, errIncompleteHerdrSnapshot) {
+			return prev, false, false, err
+		}
 		return prev, false, true, err
 	}
 	prev = m.diffAndEmit(ctx, sockPath, prev, snap)
@@ -351,6 +408,9 @@ func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, pre
 		}
 		next, serr := m.fetchSnapshot(ctx, sockPath)
 		if serr != nil {
+			if errors.Is(serr, errIncompleteHerdrSnapshot) {
+				return prev, true, false, serr
+			}
 			return prev, true, true, serr
 		}
 		// Server is still alive; only the events.subscribe stream closed.
@@ -429,6 +489,10 @@ func (m *herdrStatusMonitor) watchOnce(ctx context.Context, sockPath string, pre
 
 		next, err := m.fetchSnapshot(ctx, sockPath)
 		if err != nil {
+			if errors.Is(err, errIncompleteHerdrSnapshot) {
+				// Ignore incomplete snapshot and preserve last trusted prev state.
+				continue
+			}
 			return prev, true, true, err
 		}
 		prev = m.diffAndEmit(ctx, sockPath, prev, next)

@@ -771,6 +771,56 @@ case "$fg" in
         fi
       done
     fi
+    # P1-12 / N1: Only when exited-agents wrapper mode is enabled ($5 == "1"),
+    # descend within pgrp == fg from the wrapper shell (sh/dash/ash/bash) to
+    # find the agent process's environ (CODEX_HOME, CLAUDE_CONFIG_DIR, etc.).
+    # For forwarding launchers (sh -> node -> codex), keep descending past node
+    # so we prefer the real agent child while falling back to node if it runs
+    # in-process (e.g. Claude Code Node). When $5 != "1" (Flag OFF), preserve
+    # exact baseline behavior without descending.
+    if [ "$5" = "1" ] && [ "$pid" = "$pane_pid" ] && [ "$pid" = "$fg" ]; then
+      pcomm=$(tr -d '\n\r' <"/proc/$pid/comm" 2>/dev/null | head -c 32)
+      case "$pcomm" in
+        sh|dash|ash|bash)
+          frontier=$pid
+          depth=0
+          found_child=""
+          fallback_node=""
+          while [ -n "$frontier" ] && [ "$depth" -lt 4 ] && [ -z "$found_child" ]; do
+            next=""
+            for p in $frontier; do
+              for c in $(cat /proc/$p/task/*/children 2>/dev/null); do
+                [ -e "/proc/$c/environ" ] || continue
+                cpg=$(sed 's/.*) //' "/proc/$c/stat" 2>/dev/null | cut -d' ' -f3)
+                [ "$cpg" = "$fg" ] || continue
+                ccomm=$(tr -d '\n\r' <"/proc/$c/comm" 2>/dev/null | head -c 32)
+                case "$ccomm" in
+                  sh|dash|ash|bash)
+                    next="$next $c"
+                    ;;
+                  node|nodejs)
+                    [ -z "$fallback_node" ] && fallback_node=$c
+                    next="$next $c"
+                    ;;
+                  *)
+                    found_child=$c
+                    break
+                    ;;
+                esac
+              done
+              [ -n "$found_child" ] && break
+            done
+            frontier=$next
+            depth=$((depth + 1))
+          done
+          if [ -n "$found_child" ]; then
+            pid=$found_child
+          elif [ -n "$fallback_node" ]; then
+            pid=$fallback_node
+          fi
+          ;;
+      esac
+    fi
     ;;
 esac
 if [ ! -e "/proc/$pid/environ" ]; then
@@ -794,11 +844,19 @@ func tmuxPaneEnvironCommand(tmuxSession, tmuxSessionID, pane string) string {
 }
 
 func tmuxPaneEnvironCommandWithSocket(tmuxSession, tmuxSessionID, pane, sock string) string {
+	return tmuxPaneEnvironCommandWithSocketAndWrapper(tmuxSession, tmuxSessionID, pane, sock, false)
+}
+
+func tmuxPaneEnvironCommandWithSocketAndWrapper(tmuxSession, tmuxSessionID, pane, sock string, descendWrapper bool) string {
 	if !tmuxSessionIDRE.MatchString(tmuxSessionID) {
 		tmuxSessionID = ""
 	}
 	sock = sanitizeTmuxSocketArg(sock)
-	return "sh -c " + sshx.QuoteShell(tmuxPaneEnvironScript) + " corral " + sshx.QuoteShell(tmuxSession) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(tmuxSessionID) + " " + sshx.QuoteShell(sock)
+	wrapArg := "0"
+	if descendWrapper {
+		wrapArg = "1"
+	}
+	return "sh -c " + sshx.QuoteShell(tmuxPaneEnvironScript) + " corral " + sshx.QuoteShell(tmuxSession) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(tmuxSessionID) + " " + sshx.QuoteShell(sock) + " " + wrapArg
 }
 
 func parseEnvExecOutput(out []byte) (sessionID string, pid int, procName string, vars []rawEnvVar, reason string, truncated bool) {
@@ -869,7 +927,7 @@ func (s *Server) readPaneEnviron(ctx context.Context, sess *term.Session, pane s
 			return 0, "", nil, "bad_pane", false, nil
 		}
 		boundID := sess.CurrentTmuxSessionID()
-		res, execErr := sshx.Exec(ctx, sess.Client(), tmuxPaneEnvironCommandWithSocket(sess.CurrentTmuxSession(), boundID, pane, tmuxSocketOf(sess)), paneEnvReadMax+512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+		res, execErr := sshx.Exec(ctx, sess.Client(), tmuxPaneEnvironCommandWithSocketAndWrapper(sess.CurrentTmuxSession(), boundID, pane, tmuxSocketOf(sess), s.exitedAgentsEnabled()), paneEnvReadMax+512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 		if execErr != nil {
 			return 0, "", nil, "", false, execErr
 		}

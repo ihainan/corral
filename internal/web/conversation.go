@@ -331,6 +331,13 @@ func convoLocateTmuxAllWithSocketAndExitsTokens(tmuxSocketPath string, withExits
 	return convoLocateWithSessionExitsTokens("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readTokens, deleteTokens)
 }
 
+func convoLocateTmuxAllWithSocketAndExitsTokenSpecsCleanup(tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string, allowOrphanCleanup bool) string {
+	if !isValidTmuxSocket(tmuxSocketPath) {
+		tmuxSocketPath = ""
+	}
+	return convoLocateWithSessionExitsTokenSpecsCleanup("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens, allowOrphanCleanup)
+}
+
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
 // pane's server PID, session ID, TTY, and title without scanning /proc.
 func tmuxCheckPaneCommand(socketPath, tmuxName, boundID, boundServerPID, pane string) string {
@@ -511,6 +518,21 @@ func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID
 }
 
 func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readTokens, deleteTokens []string) string {
+	var rSpecs, dSpecs []wrapperTokenSpec
+	for _, t := range readTokens {
+		rSpecs = append(rSpecs, wrapperTokenSpec{Token: t})
+	}
+	for _, t := range deleteTokens {
+		dSpecs = append(dSpecs, wrapperTokenSpec{Token: t})
+	}
+	return convoLocateWithSessionExitsTokenSpecs(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, withExits, rSpecs, dSpecs, readTokens)
+}
+
+func convoLocateWithSessionExitsTokenSpecs(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
+	return convoLocateWithSessionExitsTokenSpecsCleanup(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens, true)
+}
+
+func convoLocateWithSessionExitsTokenSpecsCleanup(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string, allowOrphanCleanup bool) string {
 	deadFmt := `#{pane_dead}`
 	startTimeFmt := ""
 	exitsCollect := ""
@@ -519,7 +541,7 @@ func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tm
 		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
 		startTimeFmt = `${us}#{start_time}`
 		panesKey = "tmuxpanes_v2"
-		if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
+		if sn := wrapperReadAndProbeTokenSpecsSnippetWithCleanup(readSpecs, deleteSpecs, keepTokens, allowOrphanCleanup); sn != "" {
 			exitsCollect = "\n" + sn
 		}
 	}
@@ -1250,6 +1272,7 @@ exit 0`
 type convoProc struct {
 	pid, start  int64
 	fg          bool  // in front on its terminal: what is typed there reaches it
+	fgKnown     bool  // true when /proc scan explicitly reported fg=0 or fg=1 (P1-12)
 	started     int64 // when it started, unix milliseconds (0 when not known; within the second the host's boot time is known to)
 	wrote       int64 // when its log was last written, unix milliseconds (0: not known)
 	wroteTold   bool  // wrote is its last record's time (not the file's)
@@ -1394,21 +1417,22 @@ type convoLocated struct {
 	procs                          []convoProc
 	cands                          []convoCand
 	tmuxActive, tmuxPID, tmuxTitle string
-	tmuxTTY                        string               // (the active pane's terminal)
-	paneTTY                        string               // (the terminal of the pane asked of)
-	paneTitle                      string               // (the title of the tmux pane asked of)
-	paneOther                      bool                 // (the asked tmux pane belongs to another tmux session)
-	paneMissing                    bool                 // (the asked tmux pane does not exist)
-	tmuxPanesRaw                   string               // (tmux_all list-panes output)
-	tmuxPanesErr                   string               // (tmux_all list-panes error: "failed" / "truncated")
-	hasTmuxPanes                   bool                 // (true when tmuxpanes= or tmuxpanes_v2= record was present)
-	tmuxPanesV2                    bool                 // (true when explicit 23-col tmuxpanes_v2= format with #{start_time} was emitted)
-	tmuxExits                      []tmuxExitFileRecord // (captured tmux launch-wrapper exit files)
-	noProc                         bool                 // the host has no /proc
-	fastIncomplete                 bool                 // pane-tree fast locate could not confirm a single candidate
-	hostNow                        int64                // the host's clock when it was looked at, unix milliseconds (0: not known)
-	bootID                         string               // Linux /proc/sys/kernel/random/boot_id when available
-	resumeOf                       map[int64]string     // ("codex resume <id>": by pid, the conversation each was started at)
+	tmuxTTY                        string                         // (the active pane's terminal)
+	paneTTY                        string                         // (the terminal of the pane asked of)
+	paneTitle                      string                         // (the title of the tmux pane asked of)
+	paneOther                      bool                           // (the asked tmux pane belongs to another tmux session)
+	paneMissing                    bool                           // (the asked tmux pane does not exist)
+	tmuxPanesRaw                   string                         // (tmux_all list-panes output)
+	tmuxPanesErr                   string                         // (tmux_all list-panes error: "failed" / "truncated")
+	hasTmuxPanes                   bool                           // (true when tmuxpanes= or tmuxpanes_v2= record was present)
+	tmuxPanesV2                    bool                           // (true when explicit 23-col tmuxpanes_v2= format with #{start_time} was emitted)
+	tmuxExits                      []tmuxExitFileRecord           // (legacy v2 tmux exit files)
+	tmuxWraps                      map[string]*wrapperTokenBundle // (v9 wrapper-shell files & live /proc child probes)
+	noProc                         bool                           // the host has no /proc
+	fastIncomplete                 bool                           // pane-tree fast locate could not confirm a single candidate
+	hostNow                        int64                          // the host's clock when it was looked at, unix milliseconds (0: not known)
+	bootID                         string                         // Linux /proc/sys/kernel/random/boot_id when available
+	resumeOf                       map[int64]string               // ("codex resume <id>": by pid, the conversation each was started at)
 }
 
 // now: the host's clock when it was looked at (to the end of its second),
@@ -1537,6 +1561,43 @@ func parseConvoLocate(out string) (l convoLocated) {
 			l.tmuxExits = append(l.tmuxExits, parseTmuxExitFiles(v)...)
 			continue
 		}
+		if v, ok := strings.CutPrefix(rec, "tmuxwrap="); ok {
+			if bundles := parseWrapperBundles(v); len(bundles) > 0 {
+				if l.tmuxWraps == nil {
+					l.tmuxWraps = bundles
+				} else {
+					for tok, b := range bundles {
+						dst := l.tmuxWraps[tok]
+						if dst == nil {
+							l.tmuxWraps[tok] = b
+							continue
+						}
+						if b.Created != nil {
+							dst.Created = b.Created
+						}
+						if b.Claimed != nil {
+							dst.Claimed = b.Claimed
+						}
+						if b.ChildMeta != nil {
+							dst.ChildMeta = b.ChildMeta
+						}
+						if b.ChildPID > 0 {
+							dst.ChildPID = b.ChildPID
+						}
+						if b.ChildProbe != nil {
+							dst.ChildProbe = b.ChildProbe
+						}
+						if b.LaunchFail != nil {
+							dst.LaunchFail = b.LaunchFail
+						}
+						if b.Exit != nil {
+							dst.Exit = b.Exit
+						}
+					}
+				}
+			}
+			continue
+		}
 		if v, ok := strings.CutPrefix(rec, "tmux="); ok {
 			// One query, so the pane, its server, its terminal and its title go together.
 			f := strings.SplitN(v, " ", 4)
@@ -1573,6 +1634,7 @@ func parseConvoLocate(out string) (l convoLocated) {
 				p.start, _ = strconv.ParseInt(v, 10, 64)
 			case "fg":
 				p.fg = v == "1"
+				p.fgKnown = true
 			case "btime":
 				btime, _ = strconv.ParseInt(v, 10, 64)
 			case "hz":

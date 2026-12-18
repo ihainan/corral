@@ -24,6 +24,7 @@ type fakeLocalHerdr struct {
 
 	mu             sync.Mutex
 	snap           herdrSnapshot
+	rawSnapshot    json.RawMessage
 	failSnapshot   bool
 	onSnapshotFail func()
 	screen         string
@@ -90,6 +91,7 @@ func (f *fakeLocalHerdr) handleConn(c net.Conn) {
 		case "session.snapshot":
 			f.mu.Lock()
 			snap := f.snap
+			rawSnap := f.rawSnapshot
 			failSnap := f.failSnapshot
 			failHook := f.onSnapshotFail
 			f.mu.Unlock()
@@ -103,6 +105,20 @@ func (f *fakeLocalHerdr) handleConn(c net.Conn) {
 					failHook()
 				}
 				continue
+			}
+			if len(rawSnap) > 0 {
+				resp, _ := json.Marshal(map[string]any{
+					"id":     req.ID,
+					"result": map[string]any{"snapshot": rawSnap},
+				})
+				_, _ = c.Write(append(resp, '\n'))
+				continue
+			}
+			if snap.Workspaces == nil {
+				snap.Workspaces = []herdrWorkspace{}
+			}
+			if snap.Panes == nil {
+				snap.Panes = []herdrPane{}
 			}
 			resp, _ := json.Marshal(map[string]any{
 				"id":     req.ID,
@@ -1585,5 +1601,186 @@ func TestHerdrStatusMonitorBlockedIncludesLiveAgentPanes(t *testing.T) {
 	}
 	if len(gotChildBlocked.LivePanes) != 1 || gotChildBlocked.LivePanes[0].PaneID != "w1:p2" {
 		t.Fatalf("expected LivePanes=[w1:p2] after parent closed, got %+v", gotChildBlocked.LivePanes)
+	}
+}
+
+func TestP1_11_HerdrWatchRejectsIncompleteSnapshot(t *testing.T) {
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "ws"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude"},
+		},
+	})
+	uid := uint32(os.Geteuid())
+	val := NewPathValidator(t.TempDir(), uid, "/proc")
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader("/proc")
+	exec := NewHerdrExecutor(uid, rd, val)
+	mon := newHerdrStatusMonitor(exec, rd, nil, nil, nil, 10*time.Millisecond, 10*time.Millisecond)
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"panes_null", `{"workspaces":[],"panes":null}`},
+		{"missing_panes", `{"workspaces":[]}`},
+		{"workspaces_null", `{"workspaces":null,"panes":[]}`},
+		{"missing_workspaces", `{"panes":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fh.mu.Lock()
+			fh.rawSnapshot = json.RawMessage(tc.raw)
+			fh.mu.Unlock()
+			snap, err := mon.fetchSnapshot(context.Background(), fh.sockPath)
+			if err == nil {
+				t.Fatalf("P1-11: expected error for %s, got snap=%+v", tc.name, snap)
+			}
+		})
+	}
+
+	// Valid empty workspaces + panes must succeed.
+	fh.mu.Lock()
+	fh.rawSnapshot = json.RawMessage(`{"workspaces":[],"panes":[]}`)
+	fh.mu.Unlock()
+	snap, err := mon.fetchSnapshot(context.Background(), fh.sockPath)
+	if err != nil {
+		t.Fatalf("P1-11: valid empty snapshot must succeed, got err=%v", err)
+	}
+	if snap == nil || snap.Panes == nil || snap.Workspaces == nil {
+		t.Fatalf("expected non-nil Panes and Workspaces slices, got %+v", snap)
+	}
+}
+
+// P1-新8: Repeated incomplete snapshots (missing/null panes or workspaces)
+// persisting past snapshotFailGrace (30s) must NEVER trigger emitAllGone; the
+// monitor preserves the last trusted snapshot and resumes normal diffing once
+// valid snapshots return.
+func TestP1New8_RepeatedIncompleteSnapshotsNeverEmitAllGone(t *testing.T) {
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "sample-project"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude", Label: "alpha", TerminalID: "t-1", StateSeq: 1},
+		},
+	})
+	uid := uint32(os.Geteuid())
+	val := NewPathValidator(t.TempDir(), uid, "/proc")
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader("/proc")
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+
+	var clockMu sync.Mutex
+	curNow := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	statusCh := make(chan proto.AgentStatusEventData, 16)
+	mon := newHerdrStatusMonitor(herdrExec, rd, func(eventName string, data any) (proto.Event, error) {
+		if eventName == proto.EventAgentStatus {
+			if ev, ok := data.(proto.AgentStatusEventData); ok {
+				statusCh <- ev
+			}
+		}
+		return proto.Event{Event: eventName}, nil
+	}, nil, nowFn, 5*time.Millisecond, 10*time.Millisecond)
+	mon.safetyTick = 15 * time.Millisecond
+	mon.snapshotFailGrace = 40 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		mon.stopAll()
+	}()
+
+	mon.sync(ctx, []string{fh.sockPath})
+	fh.waitSubscriber(t, 3*time.Second)
+
+	// Switch fake herdr to return incomplete snapshots (missing workspaces) AND
+	// close the event stream so both in-loop safetyTick and watchSocket reconnect
+	// paths encounter errIncompleteHerdrSnapshot across > 60s of clock time.
+	fh.mu.Lock()
+	fh.rawSnapshot = json.RawMessage(`{"panes":[]}`)
+	for _, c := range fh.subConn {
+		_ = c.Close()
+	}
+	fh.subConn = nil
+	fh.mu.Unlock()
+
+	for i := 0; i < 6; i++ {
+		time.Sleep(20 * time.Millisecond)
+		clockMu.Lock()
+		curNow = curNow.Add(15 * time.Second) // total +90s >> 30s default and 40ms custom grace
+		clockMu.Unlock()
+	}
+
+	// Must NOT have emitted any "gone" event.
+	select {
+	case ev := <-statusCh:
+		t.Fatalf("P1-新8: repeated incomplete snapshots must NOT emit gone/status event, got %+v", ev)
+	default:
+	}
+
+	// Restore valid snapshot with pane transitioned to blocked: prev was preserved,
+	// so the monitor must diff working -> blocked cleanly.
+	fh.mu.Lock()
+	fh.rawSnapshot = nil
+	fh.mu.Unlock()
+	fh.update(herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "sample-project"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "blocked", Agent: "claude", Label: "alpha", TerminalID: "t-1", StateSeq: 2},
+		},
+	}, "Approve?")
+
+	select {
+	case ev := <-statusCh:
+		if ev.PaneID != "w1:p1" || ev.From != "working" || ev.To != "blocked" {
+			t.Fatalf("expected working->blocked after recovery from incomplete snapshots, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for transition after recovery from incomplete snapshots")
+	}
+}
+
+// Round 4 Item 5.2: A pane or agent entry with ID != "" whose workspace_id is
+// empty or missing from snapObj.Workspaces must be rejected as
+// errIncompleteHerdrSnapshot (never triggering emitAllGone).
+func TestFix4_Item5_EmptyOrMissingWorkspaceIDReturnsIncomplete(t *testing.T) {
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "sample-project"}},
+		Panes:      []herdrPane{},
+	})
+	uid := uint32(os.Geteuid())
+	val := NewPathValidator(t.TempDir(), uid, "/proc")
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader("/proc")
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+	mon := newHerdrStatusMonitor(herdrExec, rd, nil, nil, nil, 5*time.Millisecond, 10*time.Millisecond)
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"pane_empty_ws", `{"workspaces":[{"workspace_id":"w1","label":"sample-project"}],"panes":[{"pane_id":"w1:p1","workspace_id":"","agent":"claude","agent_status":"working"}]}`},
+		{"pane_unknown_ws", `{"workspaces":[{"workspace_id":"w1","label":"sample-project"}],"panes":[{"pane_id":"w2:p1","workspace_id":"w2","agent":"claude","agent_status":"working"}]}`},
+		{"agent_empty_ws", `{"workspaces":[{"workspace_id":"w1","label":"sample-project"}],"panes":[],"agents":[{"pane_id":"w1:p1","workspace_id":"","agent":"claude","agent_status":"working"}]}`},
+		{"agent_unknown_ws", `{"workspaces":[{"workspace_id":"w1","label":"sample-project"}],"panes":[],"agents":[{"pane_id":"w2:p1","workspace_id":"w2","agent":"claude","agent_status":"working"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fh.mu.Lock()
+			fh.rawSnapshot = json.RawMessage(tc.raw)
+			fh.mu.Unlock()
+			snap, err := mon.fetchSnapshot(context.Background(), fh.sockPath)
+			if err == nil || snap != nil {
+				t.Fatalf("Item 5.2 (%s): expected errIncompleteHerdrSnapshot, got snap=%+v err=%v", tc.name, snap, err)
+			}
+			if !strings.Contains(err.Error(), errIncompleteHerdrSnapshot.Error()) {
+				t.Fatalf("Item 5.2 (%s): expected wrapped errIncompleteHerdrSnapshot, got %v", tc.name, err)
+			}
+		})
 	}
 }

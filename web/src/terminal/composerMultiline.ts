@@ -18,6 +18,9 @@ export interface ComposerMultilineContext {
   // leaves bracketed paste disabled by default; when version is unavailable,
   // bash is treated as bracketed-paste enabled.
   bashVersion?: string
+  // True only when CORRAL_EXITED_AGENTS is enabled on the server. When false
+  // (default), behavior matches baseline b2267e81 exactly (Review P1-新7).
+  exitedAgentsEnabled?: boolean
 }
 
 export interface ComposerPayloadPlan {
@@ -161,6 +164,7 @@ export function composerMultilineContext(opts: {
   herdrFresh?: boolean
   tmux?: MuxSummaryLike | null
   tmuxFresh?: boolean
+  exitedAgentsEnabled?: boolean
 }): ComposerMultilineContext {
   const persistence = opts.persistence ?? (opts.herdr ? 'herdr' : opts.tmux ? 'tmux' : undefined)
   if (persistence === 'tmux') {
@@ -171,6 +175,7 @@ export function composerMultilineContext(opts: {
       metaFresh: fresh,
       focusedCmd: fresh ? sum.focused_cmd : undefined,
       focusedAgent: fresh ? sum.focused_agent : undefined,
+      exitedAgentsEnabled: !!opts.exitedAgentsEnabled,
     }
   }
   if (persistence === 'herdr') {
@@ -181,9 +186,10 @@ export function composerMultilineContext(opts: {
       metaFresh: fresh,
       focusedCmd: fresh ? sum.focused_cmd : undefined,
       focusedAgent: fresh ? sum.focused_agent : undefined,
+      exitedAgentsEnabled: !!opts.exitedAgentsEnabled,
     }
   }
-  return { persistence }
+  return { persistence, exitedAgentsEnabled: !!opts.exitedAgentsEnabled }
 }
 
 const KNOWN_AGENT_ALIASES: Record<string, KnownAgentKind> = {
@@ -260,6 +266,10 @@ function isAgentRuntimeCmd(cmd: string, agent: KnownAgentKind): boolean {
   return false
 }
 
+function isWrapperShellCmd(cmd: string): boolean {
+  return cmd === 'sh' || cmd === 'dash' || cmd === 'ash'
+}
+
 // Returns true when gateway metadata for a tmux/herdr session proves the
 // focused pane is running an interactive shell (bash/zsh/fish) or a known
 // agent CLI that enables bracketed paste. Unknown, missing, or stale metadata
@@ -271,9 +281,21 @@ export function muxForegroundSupportsBracketedPaste(ctx?: ComposerMultilineConte
   if (cmd) {
     if (isInteractiveSafeShell(cmd, ctx.bashVersion)) return true
     if (normalizeKnownAgent(cmd) !== null) return true
-    if (agent !== null && isAgentRuntimeCmd(cmd, agent)) return true
+    if (agent !== null) {
+      if (isAgentRuntimeCmd(cmd, agent)) return true
+      // P1-新7 / P1-12: Only allow wrapper shell (sh/dash/ash) pass-through when
+      // CORRAL_EXITED_AGENTS is explicitly enabled (where backend only publishes
+      // focusedAgent after verifying foreground membership on this scan).
+      if (ctx.exitedAgentsEnabled && ctx.persistence === 'tmux' && isWrapperShellCmd(cmd)) {
+        return true
+      }
+    }
     return false
   }
+  // P1-新7: When CORRAL_EXITED_AGENTS is OFF (default), preserve exact baseline
+  // b2267e81 behavior (empty focused_cmd falls back to agent !== null). When ON,
+  // fail closed for empty focused_cmd in tmux.
+  if (ctx.exitedAgentsEnabled && ctx.persistence === 'tmux') return false
   return agent !== null
 }
 

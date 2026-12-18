@@ -625,11 +625,11 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
       if (ts.isIdentifier(d.name) && d.initializer) decls.set(d.name.text, d.initializer.getText(agentsChatFile))
     }
   }
-  for (const name of ['syncPickToTab', 'pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']) {
+  for (const name of ['resolveTabEntry', 'syncPickToTab', 'pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']) {
     assert.ok(decls.has(name), `expected ${name} in AgentsChat`)
   }
 
-  const bundle = ['syncPickToTab', 'pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']
+  const bundle = ['resolveTabEntry', 'syncPickToTab', 'pinTab', 'pinTabByKey', 'choose', 'goTab', 'expandSplit']
     .map((n) => `const ${n} = ${decls.get(n)}`)
     .join('\n')
   const js = ts.transpileModule(bundle, {
@@ -670,6 +670,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     history: { state: null },
     FROM_LIST: {},
     newTabId: () => `t-new-${++idSeq}`,
+    instFromKey: () => undefined,
     entryInst: () => undefined,
     tabPick: (x) => ({ s: x.s, pane: x.pane, key: x.key }),
     chatAddress: (x, _exitedOn) => `/agents?s=${'s' in x && typeof x.s === 'object' ? x.s.id : x.s}&pane=${x.pane ?? ''}`,

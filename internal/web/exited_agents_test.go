@@ -210,6 +210,8 @@ func TestParseTmuxDeadFieldAndDeadAgentRetention(t *testing.T) {
 					CurrentPath: "/work", PaneActive: false, PaneDead: true, DeadStatus: intPtr(0),
 				},
 			}
+			// P1-6 (v9 §1/§2): A bare remain-on-exit dead pane WITHOUT wrapper exit
+			// evidence must NEVER be adopted as an explicit abnormal exit code!
 			res := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", panes, nil, nil, now.Unix(), now, nil)
 			if len(res.summary.Workspaces) != 1 || len(res.summary.Workspaces[0].Agents) != 2 {
 				t.Fatalf("expected 2 exited agents, got %+v", res.summary.Workspaces)
@@ -218,20 +220,57 @@ func TestParseTmuxDeadFieldAndDeadAgentRetention(t *testing.T) {
 			for _, a := range res.summary.Workspaces[0].Agents {
 				byPane[a.PaneID] = a
 			}
-			abn := byPane["%1"]
+			abnBare := byPane["%1"]
 			norm := byPane["%2"]
-			if !abn.Exited || !abn.ExitAbnormal || abn.Status != herdr.StatusDone || abn.Failed != "exit_code:1" {
-				t.Fatalf("%s abnormal dead pane = %+v", ag, abn)
+			if !abnBare.Exited || abnBare.ExitAbnormal || abnBare.Status != herdr.StatusIdle || abnBare.Failed != "" {
+				t.Fatalf("%s bare dead pane without wrapper exit must be non-abnormal inferred idle, got %+v", ag, abnBare)
 			}
 			if !norm.Exited || norm.ExitAbnormal || norm.Status != herdr.StatusIdle || norm.Failed != "" {
 				t.Fatalf("%s normal dead pane = %+v", ag, norm)
 			}
 
-			// Mark abnormal pane as seen -> moves from done (Needs you) to idle (normal list, still marked Exited).
-			if _, ok := tr.markSeenInst("%1", abn.InstanceID); !ok {
+			// Now deliver explicit exit_code=1 for %1 (simulating verified explicit exit) ->
+			// transitions to abnormal done ("Needs you"), then markSeenInst moves to idle.
+			tr2 := &tmuxSessionTracker{
+				primed:              true,
+				exitedAgentsEnabled: true,
+				sessionID:           "$0",
+				sessionName:         "dev",
+				serverPID:           "1234",
+				panes: map[string]*tmuxPaneState{
+					"%1": {
+						occupantID: ag + ":100:200",
+						serverPID:  "1234",
+						panePID:    5000,
+						agent:      ag,
+						pid:        100,
+						start:      200,
+						status:     herdr.StatusWorking,
+						round:      1,
+						exitTok:    "cexit100000000001",
+						lastTitle:  "Fix bug",
+						lastCwd:    "/work",
+						lastWindow: "work",
+					},
+				},
+			}
+			explicitEF := map[string]tmuxExitFileRecord{
+				"tok:cexit100000000001": {Token: "cexit100000000001", ServerPID: "1234", PaneID: "%1", PanePID: 5000, ExitCode: intPtr(1)},
+			}
+			resExp := tr2.applyScanFull("dev", "$0", "1234", "/tmp/tmux-1000/default", panes[:1], nil, nil, now.Unix(), now, nil, nil, nil, explicitEF)
+			if len(resExp.summary.Workspaces) != 1 || len(resExp.summary.Workspaces[0].Agents) != 1 {
+				t.Fatalf("%s expected 1 explicit exited agent, got %+v", ag, resExp.summary.Workspaces)
+			}
+			abn := resExp.summary.Workspaces[0].Agents[0]
+			if !abn.Exited || !abn.ExitAbnormal || abn.Status != herdr.StatusDone || abn.Failed != "exit_code:1" {
+				t.Fatalf("%s explicit abnormal exit = %+v", ag, abn)
+			}
+
+			// Mark abnormal exit as seen -> moves from done (Needs you) to idle (normal list, still marked Exited).
+			if _, ok := tr2.markSeenInst("%1", abn.InstanceID); !ok {
 				t.Fatalf("%s markSeenInst(%q) failed", ag, abn.InstanceID)
 			}
-			res2 := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", panes, nil, nil, now.Add(time.Second).Unix(), now.Add(time.Second), nil)
+			res2 := tr2.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", panes[:1], nil, nil, now.Add(time.Second).Unix(), now.Add(time.Second), nil)
 			var abnAfter herdrAgent
 			for _, a := range res2.summary.Workspaces[0].Agents {
 				if a.PaneID == "%1" {
@@ -239,7 +278,7 @@ func TestParseTmuxDeadFieldAndDeadAgentRetention(t *testing.T) {
 				}
 			}
 			if !abnAfter.Exited || !abnAfter.ExitAbnormal || abnAfter.Status != herdr.StatusIdle {
-				t.Fatalf("%s abnormal dead pane after seen = %+v, want Status=idle Exited=true", ag, abnAfter)
+				t.Fatalf("%s abnormal exit after seen = %+v, want Status=idle Exited=true", ag, abnAfter)
 			}
 		})
 	}
@@ -377,11 +416,17 @@ func TestTmuxDefaultRemainOnExitOffRetainsExitedAgent(t *testing.T) {
 	tr2 := newTmuxSessionTracker()
 	tr2.exitedAgentsEnabled = true
 	tr2.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneLive}, map[string]*convoProc{tmuxPaneMatchKey("1234", "%5"): proc}, nil, now.UnixMilli(), now, nil)
+	tr2.panes["%5"].exitTok = "crem7000000000005"
 	paneDead := paneLive
 	paneDead.PaneDead = true
 	paneDead.DeadStatus = &code7
 	now = now.Add(2 * time.Second)
-	tr2.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, now.UnixMilli(), now, nil)
+	// P1-6 (v9): Explicit abnormal exit arrives via verified exit token record
+	// (not bare remain-on-exit pane_dead_status), then survives pane close.
+	ef7 := map[string]tmuxExitFileRecord{
+		"tok:crem7000000000005": {Token: "crem7000000000005", ServerPID: "1234", PaneID: "%5", PanePID: 100, ExitCode: &code7},
+	}
+	tr2.applyScanFull("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, now.UnixMilli(), now, nil, nil, nil, ef7)
 	now = now.Add(2 * time.Second)
 	resClosed := tr2.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", nil, nil, nil, now.UnixMilli(), now, nil)
 	if len(resClosed.summary.Workspaces) != 1 || len(resClosed.summary.Workspaces[0].Agents) != 1 {
@@ -502,7 +547,12 @@ func TestRound4_1_TmuxListPanesFormatMatches9344b4ebWhenFlagOff(t *testing.T) {
 
 	onCmd := convoLocateTmuxAllWithSocketAndExits("", true)
 	if !strings.Contains(onCmd, `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`) {
-		t.Fatalf("flag ON list-panes must query pane_dead_status/pane_dead_signal")
+		t.Fatalf("flag ON list-panes must query pane_dead_status/pane_dead_signal:\n%s", onCmd)
+	}
+	for _, removed := range []string{"@corral_exit_tok", "@corral_orig_pid", "@corral_starting", "@corral_start_until", "run-shell ':'"} {
+		if strings.Contains(onCmd, removed) {
+			t.Fatalf("v9 flag ON list-panes must NOT contain removed hook/option %q:\n%s", removed, onCmd)
+		}
 	}
 }
 
