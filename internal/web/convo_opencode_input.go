@@ -179,17 +179,27 @@ func ocScreenAsks(screen string) bool {
 }
 
 // ocWaitStatus returns the "waiting:..." conversation status for an OpenCode 2
-// session on a plain tmux host when it has an unfinished tool in the current
-// turn (OpenCode 2.5+) and screenAsks reports its live screen showing a prompt
-// in place of the input box. screenAsks is only called when a tool is open.
-// Returns "" when waiting is not indicated (1.x, 2.2.x without open tools,
-// idle turns, or a normal running command whose input box is still visible).
+// session on a plain tmux host when either:
+//   - OpenCode 2.5+: it has an unfinished tool in the current turn, or
+//   - OpenCode 2.0-2.4 (schema "v20_24"): no session_part table exists so
+//     OpenTool() is nil while awaiting approval,
+//
+// and screenAsks reports its live screen showing a prompt in place of the
+// input box. Returns "" when waiting is not indicated (1.x, 2.5+ with no open
+// tools, idle turns, or a normal running command whose input box is still
+// visible).
 func ocWaitStatus(oc *convo.OpenCode, status string, screenAsks func() bool) string {
 	if oc == nil || !oc.IsV2() || (status != "busy" && status != "") {
 		return ""
 	}
 	open := oc.OpenTool()
-	if open == nil || !screenAsks() {
+	if open == nil {
+		if oc.Schema() == "v20_24" && screenAsks() {
+			return "waiting:permission prompt"
+		}
+		return ""
+	}
+	if !screenAsks() {
 		return ""
 	}
 	if open.Name == "AskUserQuestion" {

@@ -78,6 +78,15 @@ function makeHooks(initialStates = new Map()) {
 
 const askCardFile = parseTsx('../src/terminal/askCard.tsx')
 const replyFile = parseTsx('../src/terminal/ReplyDialog.tsx')
+const readonlyLogicFile = parseTsx('../src/terminal/readonlyApprovalLogic.ts')
+const readonlyCardFile = parseTsx('../src/terminal/ReadonlyApprovalCard.tsx')
+const { shouldShowReadonlyApproval, normalizeReadonlySummary } = new Function(
+  `${transpileDecl(readonlyLogicFile, 'shouldShowReadonlyApproval')}\n${transpileDecl(readonlyLogicFile, 'normalizeReadonlySummary')}\nreturn { shouldShowReadonlyApproval, normalizeReadonlySummary }`,
+)()
+const { ReadonlyApprovalCard } = new Function(
+  'env',
+  `with (env) {\n${transpileDecl(readonlyCardFile, 'ReadonlyApprovalCard')}\nreturn { ReadonlyApprovalCard }\n}`,
+)({ React, t: (k) => k, agentName: (a) => a || 'Agent', normalizeReadonlySummary })
 
 const fmtT = (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k)
 
@@ -251,6 +260,8 @@ async function runInlineRefusalScenario(errToThrow) {
     isSolidPureRule: (l) => /^─{3,}\s*$/.test(l),
     document: { visibilityState: 'visible', hidden: false, activeElement: null },
     window: { setTimeout, clearTimeout },
+    shouldShowReadonlyApproval,
+    ReadonlyApprovalCard,
   }
   const { InlineReply } = new Function('env', `with (env) {\n${code}\nreturn { InlineReply }\n}`)(env)
 

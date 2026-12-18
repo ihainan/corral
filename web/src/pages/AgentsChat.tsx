@@ -35,6 +35,7 @@ import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
+import { resolveOpenTerminalPane } from '../terminal/readonlyApprovalLogic'
 import { applyConfirmedReceiptForLiveContext, formatReceiptText, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
 import { onPushApprovalReceipt } from '../terminal/pushEvents'
 import type { PushApprovalReceipt } from '../terminal/pushEventsLogic'
@@ -6762,7 +6763,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const sendKey = composerEnter === 'send' ? enterKey : modEnter
   const sendNowKey = sendNowShortcutLabel(isMac, composerEnter)
   const terminalOf = (e: Entry) => () =>
-    navigate(buildTerminalUrlFromChat(e.s.id, { pane: e.pane, isHerdr: e.s.persistence === 'herdr', isTmux: e.s.persistence === 'tmux', returnTo: chatAddress(e, exitedAgentsOn) }))
+    navigate(
+      buildTerminalUrlFromChat(e.s.id, {
+        pane: resolveOpenTerminalPane(e.pane, e.key === cur.key ? convo.bind?.pane : undefined),
+        isHerdr: e.s.persistence === 'herdr',
+        isTmux: e.s.persistence === 'tmux',
+        returnTo: chatAddress(e, exitedAgentsOn),
+      }),
+    )
   const openTerminal = terminalOf(cur)
   const composer = pi ? (
     <div className="composer is-readonly">

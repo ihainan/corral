@@ -210,4 +210,434 @@ assert.match(replyDialogSrc, /ReadonlyApprovalCard/, 'ReplyDialog must wire Read
 assert.match(replyDialogSrc, /shouldShowReadonlyApproval/, 'ReplyDialog must gate on shouldShowReadonlyApproval')
 assert.match(replyDialogSrc, /'approval_terminal_only'/, 'ReplyDialog must handle legacy approval_terminal_only errors')
 
+// 7. Round 2: Real mounted InlineReply & ReplyDialog behavioral verification:
+//    (a) continuous approval A -> B reloads and never leaves stale command A;
+//    (b) 409 approval_terminal_only immediately switches to ReadonlyApprovalCard & removes option buttons;
+//    (c) read-only mode does NOT schedule settlingAsk 250/600/1100/1800/2600ms timers;
+//    (d) tmux empty entry pane bound to %3 opens terminal at pane=%3.
+const viewSwitchSrc = readFileSync(fileURLToPath(new URL('../src/terminal/viewSwitch.ts', import.meta.url)), 'utf8').replace(
+  /import\s*\{[^}]*\}\s*from\s*'\.\/agents'/,
+  'const readsLog = () => true',
+)
+const viewSwitchUrl = toDataUrl(viewSwitchSrc)
+const viewSwitch = await import(viewSwitchUrl)
+
+assert.equal(typeof logic.resolveOpenTerminalPane, 'function', 'readonlyApprovalLogic must export resolveOpenTerminalPane')
+const resolvedPane = logic.resolveOpenTerminalPane('', '%3')
+assert.equal(resolvedPane, '%3', 'empty tmux entry pane must fall back to bound pane %3')
+const termUrl = viewSwitch.buildTerminalUrlFromChat('sess-tmux-1', {
+  pane: resolvedPane,
+  isTmux: true,
+  isHerdr: false,
+  returnTo: '/agents?s=sess-tmux-1',
+})
+assert.equal(termUrl, '/t/sess-tmux-1?pane=%253&from=%2Fagents%3Fs%3Dsess-tmux-1', 'Open terminal URL must target bound pane %3')
+const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+assert.match(agentsChatSrc, /resolveOpenTerminalPane/, 'AgentsChat.tsx must resolve bound pane for Open terminal')
+
+class TestApiError extends Error {
+  constructor(status, code, message, extra = {}) {
+    super(message)
+    this.status = status
+    this.code = code
+    this.extra = extra
+  }
+}
+
+function makeStatefulRunner() {
+  let states = []
+  let refs = []
+  let effects = []
+  let si = 0
+  let ri = 0
+  let ei = 0
+  let dirty = false
+  const hooks = {
+    useState(init) {
+      const idx = si++
+      if (states.length <= idx) states[idx] = typeof init === 'function' ? init() : init
+      const set = (v) => {
+        const next = typeof v === 'function' ? v(states[idx]) : v
+        if (!Object.is(next, states[idx])) {
+          states[idx] = next
+          dirty = true
+        }
+      }
+      return [states[idx], set]
+    },
+    useRef(init) {
+      const idx = ri++
+      if (refs.length <= idx) refs[idx] = { current: init }
+      return refs[idx]
+    },
+    useEffect(fn, deps) {
+      const idx = ei++
+      const prev = effects[idx]
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps[j]))
+      effects[idx] = { fn, deps, changed, cleanup: prev?.cleanup }
+    },
+    useLayoutEffect() {},
+    useContext(ctx) {
+      return ctx?._currentValue
+    },
+  }
+  function renderOnce(renderFn) {
+    let tree
+    for (let pass = 0; pass < 8; pass++) {
+      si = 0
+      ri = 0
+      ei = 0
+      dirty = false
+      tree = renderFn()
+      for (const eff of effects) {
+        if (eff && eff.changed) {
+          eff.changed = false
+          if (typeof eff.cleanup === 'function') eff.cleanup()
+          eff.cleanup = eff.fn()
+        }
+      }
+      if (!dirty) break
+    }
+    return tree
+  }
+  function cleanup() {
+    for (const eff of effects) {
+      if (eff && typeof eff.cleanup === 'function') eff.cleanup()
+    }
+  }
+  return { hooks, renderOnce, cleanup }
+}
+
+function extractDecl(src, name) {
+  const sf = ts.createSourceFile('ReplyDialog.tsx', src, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+  for (const st of sf.statements) {
+    if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name?.text === name) {
+      const raw = src.slice(st.getStart(sf), st.getEnd()).replace(/^export\s+/, '')
+      return ts.transpileModule(raw, {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+      }).outputText
+    }
+  }
+  throw new Error(`decl not found: ${name}`)
+}
+
+function loadReplyComponents(hooks, extraEnv) {
+  const code = [
+    extractDecl(replyDialogSrc, 'useReply'),
+    extractDecl(replyDialogSrc, 'useConfirm'),
+    extractDecl(replyDialogSrc, 'InlineReply'),
+    extractDecl(replyDialogSrc, 'ReplyDialog'),
+  ].join('\n')
+  return new Function(
+    'env',
+    `with (env) {\n${code}\nreturn { useReply, InlineReply, ReplyDialog }\n}`,
+  )({
+    React,
+    Fragment: React.Fragment,
+    ...hooks,
+    t: i18n.t,
+    relTime: () => '',
+    ApiError: TestApiError,
+    errorText: (e) => (e instanceof TestApiError ? i18n.t(`error.${e.code}`) : String(e)),
+    isCorraldUnknownResult: () => false,
+    isPaneOwnershipErrorCode: () => false,
+    readSessionsNow: () => {},
+    useToast: () => () => {},
+    useWhenGone: () => ({ back() {}, gone() {} }),
+    getReplyDraft: () => '',
+    keepReplyDraft: () => {},
+    normalizeInlineText: (s) => s,
+    keepShown: (s) => s,
+    choices: (text) => (text.includes('Allow once') ? [{ key: '1', label: 'Allow once', rawLabel: 'Allow once' }, { key: '2', label: 'Reject', rawLabel: 'Reject' }] : []),
+    asksQuestion: () => false,
+    question: () => '',
+    promptBlock: () => null,
+    promptRegion: (text) => ({ lines: text.split('\n'), found: true }),
+    trimPlainLines: (lines) => lines,
+    screenColsOf: () => 80,
+    ScreenText: ({ lines }) => React.createElement('span', null, lines.join('\n')),
+    shownLines: 40,
+    isTouchOnly: false,
+    folds: () => false,
+    isNonToolStartupMenu: () => false,
+    terminalOnlyStartupReason: () => null,
+    escActionOf: () => 'cancel',
+    escLabelKey: () => 'convo.pressEscCancel',
+    codexAsk: () => null,
+    codexMenu: () => null,
+    codexOptions: () => [],
+    codexQuestionKey: () => null,
+    devinAsk: () => null,
+    readAskScreen: () => ({ kind: 'unknown' }),
+    askLead: () => undefined,
+    reviewAsDrawn: () => false,
+    readNoticeDialog: () => false,
+    reportScreenFallback: () => {},
+    PanelWindow: () => React.createElement('div', { 'data-panel': '1' }),
+    Dialog: ({ children }) => React.createElement('div', { 'data-dialog': '1' }, children),
+    LoadError: () => React.createElement('div', { 'data-load-err': '1' }),
+    MessageCircleReply: () => null,
+    RotateCw: () => null,
+    AskHookHint: () => null,
+    asksFromScreen: () => false,
+    AskPanel: () => null,
+    PlanPanel: () => null,
+    ReviewPanel: () => null,
+    AmendBox: () => null,
+    ApprovalStatusRow: ({ text }) => React.createElement('div', null, text),
+    askOn: () => -1,
+    planOn: () => false,
+    screenCall: () => undefined,
+    useDrive: () => ({ busy: false, inFlight: () => false, error: '', unsure: false, refusalCode: '', drive: async () => {} }),
+    askRefusalText: (e) => (e instanceof TestApiError && e.code === 'approval_terminal_only' ? i18n.t('error.approval_terminal_only') : String(e)),
+    isRefusalRecorded: () => false,
+    appendRefusalRecorded: (s) => s,
+    useFreshAsk: () => false,
+    useAnswerKeys: () => {},
+    isAskCooldownActive: () => false,
+    classifyNotWaitingScreen: () => 'dismissed',
+    agentName: (a) => a || 'Agent',
+    choiceText: (l) => ({ text: l }),
+    lasting: () => '',
+    questionText: (q) => q,
+    formatScreenSubagentHeading: () => '',
+    isLocalResolvedStatusActive: () => false,
+    PERM_OUTCOME_TTL_MS: 25000,
+    resolveAuthoritativeCommand: () => ({ lines: null, fromLog: false }),
+    foldCommandLines: (lines) => ({ lines, clipped: false }),
+    formatReceiptText: () => '',
+    receiptMatchesActivePrompt: () => false,
+    shouldShowReadonlyApproval: logic.shouldShowReadonlyApproval,
+    ReadonlyApprovalCard,
+    document: { hidden: false, visibilityState: 'visible', activeElement: null },
+    window: { setTimeout: extraEnv.setTimeout, clearTimeout: extraEnv.clearTimeout },
+    ...extraEnv,
+  })
+}
+
+const flushMicrotasks = async () => {
+  for (let i = 0; i < 6; i++) await Promise.resolve()
+}
+
+// 7a + 7c. Continuous approval A -> B reloads without stale command A, and readonly mode schedules ZERO settlingAsk timers.
+{
+  i18n.setLang('zh-CN')
+  const scheduledDelays = []
+  let nextTimerId = 1
+  const fakeSetTimeout = (_fn, ms) => {
+    scheduledDelays.push(ms)
+    return nextTimerId++
+  }
+  const fakeClearTimeout = () => {}
+  const ShowTerminal = { _currentValue: () => {} }
+  const runner = makeStatefulRunner()
+  const { InlineReply } = loadReplyComponents(runner.hooks, {
+    ShowTerminal,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+  })
+  const screens = [
+    {
+      text: 'blank screen without footer',
+      digest: 'dig-a',
+      approval_readonly: true,
+      approval_readonly_reason: 'agy',
+      approval_summary: { complete: true, tool_name: 'Bash', command: 'echo approval-A', cwd: '/repo', source: 'agy_log' },
+    },
+    {
+      text: 'blank screen without footer 2',
+      digest: 'dig-b',
+      approval_readonly: true,
+      approval_readonly_reason: 'agy',
+      approval_summary: { complete: true, tool_name: 'Bash', command: 'echo approval-B', cwd: '/repo', source: 'agy_log' },
+    },
+  ]
+  let screenCalls = 0
+  let resolveSecond = null
+  const target = {
+    key: 'sess-1 w1:p1',
+    agent: 'agy',
+    screen: () => {
+      const idx = screenCalls++
+      if (idx === 0) return Promise.resolve(screens[0])
+      return new Promise((res) => {
+        resolveSecond = () => res(screens[1])
+      })
+    },
+    reply: async () => {
+      throw new Error('must not reply')
+    },
+  }
+
+  let waitSince = 1000
+  const render = () =>
+    runner.renderOnce(() =>
+      InlineReply({
+        target,
+        active: true,
+        held: () => false,
+        waitSince,
+      }),
+    )
+
+  render()
+  await flushMicrotasks()
+  const treeA = render()
+  const htmlA = renderToStaticMarkup(treeA)
+  assert.match(htmlA, /echo approval-A/, 'first approval shows command A')
+  // 7c: settlingAsk delays (250/600/1100/1800/2600) must NOT be scheduled in read-only mode.
+  for (const d of [250, 600, 1100, 1800, 2600]) {
+    assert.ok(!scheduledDelays.includes(d), `readonly mode must not schedule settlingAsk timer ${d}ms (got ${scheduledDelays})`)
+  }
+
+  // Switch to approval B (same target.key, new waitSince): while B is loading, stale command A must disappear immediately!
+  waitSince = 2000
+  const treeTransition = render()
+  const htmlTransition = renderToStaticMarkup(treeTransition)
+  assert.doesNotMatch(htmlTransition, /echo approval-A/, 'switching from approval A to B must clear stale command A immediately')
+  assert.equal(screenCalls, 2, 'switching from approval A to B must trigger fresh screen load')
+
+  resolveSecond()
+  await flushMicrotasks()
+  const treeB = render()
+  const htmlB = renderToStaticMarkup(treeB)
+  assert.match(htmlB, /echo approval-B/, 'after B finishes loading, card shows command B')
+  assert.doesNotMatch(htmlB, /echo approval-A/, 'command A must not reappear')
+  runner.cleanup()
+}
+
+// 7b. Receiving 409 approval_terminal_only in InlineReply immediately switches to ReadonlyApprovalCard & removes option buttons.
+{
+  i18n.setLang('zh-CN')
+  const ShowTerminal = { _currentValue: () => {} }
+  const runner = makeStatefulRunner()
+  const { InlineReply } = loadReplyComponents(runner.hooks, {
+    ShowTerminal,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  })
+  let loadCalls = 0
+  let resolveReload = null
+  const target = {
+    key: 'sess-oc w1:p1',
+    agent: 'opencode',
+    screen: () => {
+      const idx = loadCalls++
+      if (idx === 0) {
+        return Promise.resolve({
+          text: 'Allow once\nReject\nenter confirm',
+          digest: 'dig-oc-1',
+          approval_readonly: false,
+        })
+      }
+      return new Promise((res) => {
+        resolveReload = () =>
+          res({
+            text: 'Allow once\nReject\nenter confirm',
+            digest: 'dig-oc-1',
+            approval_readonly: true,
+            approval_readonly_reason: 'opencode_standalone_v20_24',
+            approval_summary: { complete: false, source: 'none' },
+          })
+      })
+    },
+    reply: async () => {
+      throw new TestApiError(409, 'approval_terminal_only', 'This agent requires approving prompts in the terminal.', {
+        detail: 'approval_terminal_only',
+        message_zh: '请在终端处理',
+      })
+    },
+  }
+  const render = () =>
+    runner.renderOnce(() =>
+      InlineReply({
+        target,
+        active: true,
+        held: () => false,
+      }),
+    )
+  render()
+  await flushMicrotasks()
+  const treeBefore = render()
+  const btnsBefore = findButtons(treeBefore)
+  const allowBtn = btnsBefore.find((b) => renderToStaticMarkup(b).includes('Allow once'))
+  assert.ok(allowBtn, 'initial non-readonly OpenCode card shows Allow once button')
+
+  allowBtn.props.onClick()
+  await flushMicrotasks()
+  const treeAfter409 = render()
+  const htmlAfter409 = renderToStaticMarkup(treeAfter409)
+  assert.equal((htmlAfter409.match(/<button\b/g) ?? []).length, 1, 'after 409 approval_terminal_only, card must switch to single Open terminal button immediately')
+  assert.match(htmlAfter409, /打开终端/, 'switched card shows Open terminal')
+  assert.doesNotMatch(htmlAfter409, /Allow once|Reject/, 'option buttons must be removed immediately after 409 approval_terminal_only')
+  assert.equal(loadCalls, 2, '409 approval_terminal_only must trigger reload for latest readonly summary')
+  resolveReload?.()
+  await flushMicrotasks()
+  runner.cleanup()
+}
+
+// 7d. Receiving 409 approval_terminal_only in ReplyDialog (Terminal page) also switches immediately to ReadonlyApprovalCard.
+{
+  i18n.setLang('zh-CN')
+  const ShowTerminal = { _currentValue: () => {} }
+  const runner = makeStatefulRunner()
+  let loadCalls = 0
+  const { ReplyDialog } = loadReplyComponents(runner.hooks, {
+    ShowTerminal,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    herdrTarget: (sessionId, agent) => ({
+      key: sessionId + ' ' + agent.pane_id,
+      agent: agent.agent,
+      screen: () => {
+        const idx = loadCalls++
+        if (idx === 0) {
+          return Promise.resolve({
+            text: 'Allow once\nReject\nenter confirm',
+            digest: 'dig-dlg-1',
+            approval_readonly: false,
+          })
+        }
+        return Promise.resolve({
+          text: 'Allow once\nReject\nenter confirm',
+          digest: 'dig-dlg-1',
+          approval_readonly: true,
+          approval_readonly_reason: 'opencode_standalone_v20_24',
+          approval_summary: { complete: false, source: 'none' },
+        })
+      },
+      reply: async () => {
+        throw new TestApiError(409, 'approval_terminal_only', 'This agent requires approving prompts in the terminal.', {
+          detail: 'approval_terminal_only',
+          message_zh: '请在终端处理',
+        })
+      },
+    }),
+  })
+  const render = () =>
+    runner.renderOnce(() =>
+      ReplyDialog({
+        sessionId: 'sess-dlg',
+        agent: { pane_id: 'w1:p1', agent: 'opencode', title: 'demo' },
+        onClose: () => {},
+        onOpenTerminal: () => {},
+      }),
+    )
+  render()
+  await flushMicrotasks()
+  const treeBefore = render()
+  const allowBtn = findButtons(treeBefore).find((b) => renderToStaticMarkup(b).includes('Allow once'))
+  assert.ok(allowBtn, 'ReplyDialog shows Allow once before 409')
+  allowBtn.props.onClick()
+  await flushMicrotasks()
+  const treeAfter = render()
+  const htmlAfter = renderToStaticMarkup(treeAfter)
+  assert.equal((htmlAfter.match(/<button\b/g) ?? []).length, 2, 'ReplyDialog after 409 must only have Open terminal card button + dialog Close button')
+  assert.match(htmlAfter, /打开终端/, 'switched ReplyDialog shows Open terminal')
+  assert.match(htmlAfter, /关闭/, 'switched ReplyDialog keeps dialog Close button')
+  assert.doesNotMatch(htmlAfter, /Allow once|Reject|发送回车|发送 Esc/)
+  assert.equal(loadCalls, 2)
+  runner.cleanup()
+}
+
 console.log('test-readonly-approval-card.mjs: all assertions passed')

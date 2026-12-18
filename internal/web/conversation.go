@@ -8245,6 +8245,12 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// told for sure (a daemon's Codex is often bound weakly, 11-15); one told
 	// to be another is not this conversation's.)
 	lookOnly := what == "suggest" && front != nil && front.agent == "codex"
+	if what == "reply" && front != nil && front.pid == b.PID && front.start == b.Start &&
+		(front.agent == "agy" || front.agent == "devin" || front.agent == "opencode") {
+		reason = errCodeApprovalTerminalOnly
+		writeApprovalTerminalOnly(w)
+		return
+	}
 	if front == nil || front.pid != b.PID || front.start != b.Start || (front.sid != b.Session && !(lookOnly && front.sid == "")) {
 		reason = "agent_changed"
 		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
@@ -8437,7 +8443,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	if what == "screen" {
 		release := turn
 		turn = func() {} // (the screen read gives it back, once it has ended on the host)
-		s.convoScreen(w, ctx, sess, b.Pane, socket, front.agent, front.log, front.sid, front.cwd, &outcome, &reason, release)
+		s.convoScreen(w, ctx, sess, b.Pane, socket, front.agent, front.log, front.sid, front.cwd, front.pid, front.start, &outcome, &reason, release)
 		return
 	}
 	if what == "panel_screen" {

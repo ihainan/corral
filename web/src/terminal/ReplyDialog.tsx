@@ -225,6 +225,8 @@ export function useReply(
   const [text, setTextState] = useState(() => getReplyDraft(draftKey))
   const [refusalCode, setRefusalCode] = useState('')
   const [refusalRecorded, setRefusalRecorded] = useState(false)
+  const [forcedReadonly, setForcedReadonly] = useState(false)
+  const prevBaseRef = useRef(base)
   const setText = (v: string) => {
     setTextState(v)
     keepReplyDraft(draftKey, v)
@@ -285,6 +287,11 @@ export function useReply(
     }
   }
   useEffect(() => {
+    if (prevBaseRef.current !== base) {
+      prevBaseRef.current = base
+      setScreen(null)
+      setForcedReadonly(false)
+    }
     setNotWaitingState('')
     void load()
     return () => {
@@ -438,8 +445,16 @@ export function useReply(
         setRefusalCode('cannot_verify')
         setError(askRefusalText(e))
       } else if (e instanceof ApiError && e.code === 'approval_terminal_only') {
+        setForcedReadonly(true)
         setRefusalCode('approval_terminal_only')
         setError(askRefusalText(e))
+        setScreen((prev) => ({
+          ...(prev ?? { text: '', digest: '' }),
+          approval_readonly: true,
+          approval_readonly_reason: 'approval_terminal_only',
+          approval_summary: null,
+        }))
+        void load()
       } else if (e instanceof ApiError && (e.code === 'herdr_busy' || e.code === 'busy')) {
         setRefusalCode(e.code)
         setError(appendRefusalRecorded(t('reply.busy'), recorded))
@@ -462,7 +477,7 @@ export function useReply(
     if (v) void send({ text: v })
   }
   const opts = screen ? choices(screen.text, target.agent) : []
-  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
+  return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
 }
 
 
@@ -481,7 +496,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     },
   }
   const isDialogBusyRef = useRef<() => boolean>(() => false)
-  const { screen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
+  const { screen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, forcedReadonly, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
     onLoaded,
     resizedAt,
     onSent: onClose,
@@ -519,7 +534,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
   const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const title = agent.agent || t('reply.terminal')
-  const readonlyApproval = shouldShowReadonlyApproval(agent.agent, screen)
+  const readonlyApproval = forcedReadonly || refusalCode === 'approval_terminal_only' || shouldShowReadonlyApproval(agent.agent, screen)
   const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
   // (Only a question of Claude Code's is all its choices: anything else, what
   // it asks to be allowed shows first, as read, else the screen.)
@@ -1125,7 +1140,7 @@ export function InlineReply({
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
   const markSentRef = useRef<(digest: string) => void>(() => {})
-  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
+  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
@@ -1163,6 +1178,16 @@ export function InlineReply({
   }, [sent, sentAtMs])
   const loadRef = useRef(load)
   loadRef.current = load
+  const approvalRefreshKey = [target.key, agentSession ?? '', waitSince ? `@${waitSince}` : '', call?.id ?? '', pending?.id ?? ''].join('|')
+  const prevApprovalKeyRef = useRef(approvalRefreshKey)
+  useEffect(() => {
+    if (prevApprovalKeyRef.current === approvalRefreshKey) return
+    prevApprovalKeyRef.current = approvalRefreshKey
+    setForcedReadonly?.(false)
+    setScreen(null)
+    void loadRef.current()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [approvalRefreshKey])
   // Only show a server-confirmed receipt (backed by hard log result or
   // structured RPC evidence) when its non-empty instance_id strictly matches
   // the currently active prompt; never infer confirmation from screen text.
@@ -1400,12 +1425,18 @@ export function InlineReply({
     // (Its end: what it asks is drawn last, at the bottom of the screen.)
     if (pre.current) pre.current.scrollTop = pre.current.scrollHeight
   }, [screen, shown, !block])
+  const readonlyApproval =
+    Boolean(forcedReadonly) ||
+    sendRefusalCode === 'approval_terminal_only' ||
+    driven.refusalCode === 'approval_terminal_only' ||
+    shouldShowReadonlyApproval(target.agent, screen)
   // While an approval/question/trust dialog is first opening, the agent's
   // session file or herdr status may flip to waiting before the terminal screen
   // has finished painting the prompt and its choices. Hold off showing raw
   // terminal fallback (and dangerous bare "Press Enter" buttons) briefly while
   // fast-polling until choices or a settled dialog footer appear.
   const waitingPaint =
+    !readonlyApproval &&
     !!screen &&
     !structured &&
     !block &&
@@ -1421,7 +1452,7 @@ export function InlineReply({
   useEffect(() => {
     setPaintGaveUp(false)
   }, [paintKey])
-  const settlingAsk = waitingPaint && !paintGaveUp
+  const settlingAsk = !readonlyApproval && waitingPaint && !paintGaveUp
   const loadNow = useRef(load)
   loadNow.current = load
   useEffect(() => {
@@ -1442,7 +1473,6 @@ export function InlineReply({
   }, [settlingAsk, active])
   // (Shown as the terminal: read quickly at first, then every 3s, so a screen
   // half drawn when first read turns back into the card without a 3s lag.)
-  const readonlyApproval = shouldShowReadonlyApproval(target.agent, screen)
   const liveNow = !readonlyApproval && needScreen && !!target.live && !structured && !failed && sent === null && !settlingAsk
   useEffect(() => {
     if (!liveNow || !active) return

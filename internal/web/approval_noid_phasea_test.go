@@ -536,6 +536,7 @@ c.commit()
 			st.mu.Lock()
 			st.agent = "opencode"
 			st.sid = "ses_schema1234"
+			st.bind = &convoBind{Pane: "w1:p1", PID: 100, Start: 200, Session: "ses_schema1234", Agent: "opencode"}
 			st.parser = oc
 			st.mu.Unlock()
 			ro, reason := srv.readonlyApprovalPolicy(sess, "w1:p1", "opencode", "ses_schema1234")
@@ -567,6 +568,7 @@ func TestNoIDPhaseAOpenCodeBridgeStructuredRPCUnchanged(t *testing.T) {
 	st.agent = "opencode"
 	st.sid = "ses_bridgekeep1"
 	st.ocService = true
+	st.bind = &convoBind{Pane: "w1:p1", PID: 100, Start: 200, Session: "ses_bridgekeep1", Agent: "opencode"}
 	oc := convo.NewOpenCode()
 	oc.Feed([]byte(`{"k":"s","title":"demo","busy":true,"sc":"v20_24"}` + "\n"))
 	st.parser = oc

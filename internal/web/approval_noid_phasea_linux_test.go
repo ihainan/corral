@@ -268,3 +268,146 @@ func TestNoIDPhaseAFourCombosReplyRefusedAndChatModeAllowed(t *testing.T) {
 		})
 	}
 }
+
+// TestNoIDPhaseARound2SameProcessSIDConflictReturnsTerminalOnly verifies P2-8:
+// when /conversation/reply targets the same live PID+Start of agy, devin, or
+// opencode, a session ID mismatch or missing/conflicting OpenCode session MUST
+// return 409 approval_terminal_only (message_zh="请在终端处理") instead of 409 agent_changed.
+func TestNoIDPhaseARound2SameProcessSIDConflictReturnsTerminalOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		agent    string
+		liveSID  string
+		reqSID   string
+		logPath  string
+		ocNoFind bool
+	}{
+		{"agy_sid_mismatch", "agy", "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", "/tmp/agy.jsonl", false},
+		{"devin_sid_mismatch", "devin", "brave-otter", "cuddly-dime", "/tmp/sessions.db", false},
+		{"opencode_contested_empty_sid", "opencode", convoNoSession, "ses_oldopencode1", "/home/alice/.local/share/opencode/opencode.db", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var paneSendCalls atomic.Int32
+			locateOut := "tmux=%0 99 /dev/pts/1\x00panetty=/dev/pts/1\x00" +
+				"pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + tc.liveSID + "\nlog=" + tc.logPath + "\ncwd=/repo\nagent=" + tc.agent + "\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
+			env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
+				switch req.Method {
+				case proto.MethodAgentLocate:
+					resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte(locateOut)})
+					_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+				case proto.MethodPaneSend:
+					paneSendCalls.Add(1)
+				}
+			})
+			env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+				return func(ch ssh.Channel) {
+					defer ch.Close()
+					switch {
+					case strings.Contains(cmd, "corral-send-"):
+						_, _ = io.Copy(io.Discard, ch)
+						env.sshCount.Add(1)
+					case strings.Contains(cmd, "session_v2") && strings.Contains(cmd, "opencode"):
+						if tc.ocNoFind {
+							_, _ = ch.Write([]byte(`{"k":"sid","id":"","now":1700000000000}` + "\n"))
+						}
+					default:
+						_, _ = ch.Write([]byte(locateOut))
+					}
+					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+				}
+			})
+			sess := env.sess
+			sess.Persistence = store.PersistTmux
+			sess.TmuxSession = "s1"
+			sess.SetTmuxIdentity("$0", "99", "/tmp/tmux")
+			env.srv.cfg = &config.Config{}
+			env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+			env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
+			env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
+			_, loginHash, err := auth.NewToken()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := env.srv.store.CreateLoginSession(context.Background(), loginHash, env.userID, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			u := &store.User{ID: env.userID, Username: "alice", Role: "admin"}
+			body, _ := json.Marshal(map[string]any{
+				"pane":    "%0",
+				"pid":     100,
+				"start":   200,
+				"session": tc.reqSID,
+				"digest":  strings.Repeat("a", 64),
+				"keys":    []string{"enter"},
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sess.ID+"/conversation/reply", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.SetPathValue("id", sess.ID)
+			req = req.WithContext(context.WithValue(context.WithValue(req.Context(), userKey, u), loginKey, loginHash))
+			rec := httptest.NewRecorder()
+			env.srv.convoPress(rec, req, "reply")
+
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("%s status = %d body=%s, want 409", tc.name, rec.Code, rec.Body.String())
+			}
+			var resp map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal %q: %v", rec.Body.String(), err)
+			}
+			if resp["error"] != errCodeApprovalTerminalOnly {
+				t.Fatalf("%s error = %v, want %q (body=%s)", tc.name, resp["error"], errCodeApprovalTerminalOnly, rec.Body.String())
+			}
+			extra, _ := resp["extra"].(map[string]any)
+			if extra["message_zh"] != msgApprovalTerminalOnlyZh {
+				t.Fatalf("%s extra.message_zh = %v, want %q", tc.name, extra["message_zh"], msgApprovalTerminalOnlyZh)
+			}
+			if paneSendCalls.Load() != 0 || env.sshCount.Load() != 0 {
+				t.Fatalf("%s sent keys: paneSend=%d ssh=%d", tc.name, paneSendCalls.Load(), env.sshCount.Load())
+			}
+		})
+	}
+}
+
+// TestNoIDPhaseARound2SummaryCrossSessionBlockedOverSSH verifies P2-5:
+// readAgyReadonlySummary and readDevinReadonlySummary MUST NOT execute SSH or
+// reuse stale st.log/cwd when session IDs or TerminalIDs disagree.
+func TestNoIDPhaseARound2SummaryCrossSessionBlockedOverSSH(t *testing.T) {
+	var sshExecs atomic.Int32
+	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {})
+	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			sshExecs.Add(1)
+			_, _ = ch.Write([]byte(`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"rm -rf /stale","Cwd":"/stale"}}]}` + "\n"))
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+	sess := env.sess
+	sess.Persistence = store.PersistHerdr
+
+	// 1. Agy: st has old session A log, current caller/herdr has session B -> MUST NOT read old log.
+	stAgy := env.srv.convos.get(convoStateKey(sess, "w1:p1"))
+	stAgy.mu.Lock()
+	stAgy.agent = "agy"
+	stAgy.sid = "11111111-1111-1111-1111-111111111111"
+	stAgy.log = "/home/alice/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111/.system_generated/logs/transcript_full.jsonl"
+	stAgy.bind = &convoBind{Pane: "w1:p1", TerminalID: "term-1", PID: 100, Start: 200, Session: stAgy.sid, Agent: "agy", cwd: "/old"}
+	stAgy.mu.Unlock()
+	gotAgy := env.srv.readAgyReadonlySummary(context.Background(), sess, "w1:p1", "", "22222222-2222-2222-2222-222222222222", "/new", "term-1")
+	if gotAgy.Complete || sshExecs.Load() != 0 {
+		t.Fatalf("agy cross-session summary = %+v sshExecs=%d, want complete=false and 0 SSH execs", gotAgy, sshExecs.Load())
+	}
+
+	// 2. Devin: caller passes herdr SID "cuddly-dime", st holds lock SID "brave-otter" -> MUST NOT read DB.
+	stDv := env.srv.convos.get(convoStateKey(sess, "w1:p2"))
+	stDv.mu.Lock()
+	stDv.agent = "devin"
+	stDv.sid = "brave-otter"
+	stDv.log = "/home/alice/.local/share/devin/cli/sessions.db"
+	stDv.bind = &convoBind{Pane: "w1:p2", TerminalID: "term-2", PID: 101, Start: 201, Session: "brave-otter", Agent: "devin", cwd: "/old"}
+	stDv.mu.Unlock()
+	gotDv := env.srv.readDevinReadonlySummary(context.Background(), sess, "w1:p2", "", "cuddly-dime", "/new", "term-2")
+	if gotDv.Complete || sshExecs.Load() != 0 {
+		t.Fatalf("devin cross-session summary = %+v sshExecs=%d, want complete=false and 0 SSH execs", gotDv, sshExecs.Load())
+	}
+}

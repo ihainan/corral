@@ -73,7 +73,16 @@ function makeHooks() {
 
 const askCardFile = parseTsx('../src/terminal/askCard.tsx')
 const replyFile = parseTsx('../src/terminal/ReplyDialog.tsx')
+const readonlyLogicFile = parseTsx('../src/terminal/readonlyApprovalLogic.ts')
+const readonlyCardFile = parseTsx('../src/terminal/ReadonlyApprovalCard.tsx')
 const agentsChatFile = parseTsx('../src/pages/AgentsChat.tsx')
+const { shouldShowReadonlyApproval, normalizeReadonlySummary } = new Function(
+  `const exports = {};\n${transpileFn(readonlyLogicFile, 'shouldShowReadonlyApproval')}\n${transpileFn(readonlyLogicFile, 'normalizeReadonlySummary')}\nreturn { shouldShowReadonlyApproval, normalizeReadonlySummary }`,
+)()
+const { ReadonlyApprovalCard } = new Function(
+  'env',
+  `with (env) {\n${transpileFn(readonlyCardFile, 'ReadonlyApprovalCard')}\nreturn { ReadonlyApprovalCard }\n}`,
+)({ React, t: (k) => k, agentName: (a) => a || 'Agent', normalizeReadonlySummary })
 
 // Build real transpiled OwnBox, AskPanel, PlanPanel, ReviewPanel, Choices, useDrive from askCard.tsx
 function loadAskCardFns(hooks) {
@@ -357,6 +366,8 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     },
     document: { visibilityState: 'visible', hidden: false },
     window: { setTimeout, clearTimeout },
+    shouldShowReadonlyApproval,
+    ReadonlyApprovalCard,
   }
   const fns = new Function(
     'env',

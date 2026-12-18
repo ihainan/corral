@@ -498,7 +498,8 @@ func TestHerdrDirectReplyUnifiedMenuEnter(t *testing.T) {
 		)
 		allowAlways := strings.Replace(allowOnce, "→ Once", "→ Always", 1)
 
-		// 1a. Normal navigation Deny -> Allow Once must succeed with 200 and send Enter!
+		// 1a. Phase A: Devin approval cards are read-only (A+) and /reply is
+		// unconditionally refused with 409 approval_terminal_only (0 keys).
 		hd.mu.Lock()
 		hd.sent = nil
 		hd.screen = denySelected
@@ -510,11 +511,17 @@ func TestHerdrDirectReplyUnifiedMenuEnter(t *testing.T) {
 		hd.mu.Unlock()
 		r := admin.do("GET", base+"screen", nil)
 		mustStatus(t, r, 200, "get deny-selected screen")
+		if ro, _ := r.json()["approval_readonly"].(bool); !ro {
+			t.Fatalf("devin screen must set approval_readonly=true, got %v", r.json()["approval_readonly"])
+		}
 		dig1, _ := r.json()["digest"].(string)
 		r = admin.do("POST", base+"reply", map[string]any{"digest": dig1, "keys": []string{"up", "up", "enter"}})
-		mustStatus(t, r, 200, "normal Deny->Allow Once navigation must succeed")
+		mustStatus(t, r, 409, "devin approval reply must refuse in phase A")
+		if r.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("devin reply = (%q, typed=%v), want %s and 0 keys", r.code(), hd.typed(), errCodeApprovalTerminalOnly)
+		}
 
-		// 1b. Scope widened Once -> Always between nav and Enter -> 409 menu_changed, NO Enter!
+		// 1b. Scope-escalation screen is likewise read-only and refused with 0 keys.
 		denySelected2 := "step 2\n" + denySelected
 		hd.mu.Lock()
 		hd.sent = nil
@@ -529,14 +536,9 @@ func TestHerdrDirectReplyUnifiedMenuEnter(t *testing.T) {
 		mustStatus(t, r, 200, "get deny screen for escalation")
 		dig2, _ := r.json()["digest"].(string)
 		r = admin.do("POST", base+"reply", map[string]any{"digest": dig2, "keys": []string{"up", "up", "enter"}})
-		mustStatus(t, r, 409, "Once->Always scope escalation must return 409")
-		if r.code() != "menu_changed" {
-			t.Fatalf("scope escalation code = %q, want menu_changed (%s)", r.code(), r.Body)
-		}
-		for _, call := range hd.typed() {
-			if strings.Contains(fmt.Sprint(call["keys"]), "enter") {
-				t.Fatalf("Enter MUST NOT be sent after scope escalation: %v", hd.typed())
-			}
+		mustStatus(t, r, 409, "devin escalation reply must return 409")
+		if r.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("devin escalation reply = (%q, typed=%v), want %s and 0 keys", r.code(), hd.typed(), errCodeApprovalTerminalOnly)
 		}
 	})
 

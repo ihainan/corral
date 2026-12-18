@@ -33,6 +33,21 @@ type readonlyApprovalSummary struct {
 	Source   string `json:"source"`
 }
 
+// readonlyApprovalIdentity carries live pane/process/session identity used to
+// validate cached conversation state and prevent cross-session or cross-pane
+// reuse of version evidence or approval summaries.
+type readonlyApprovalIdentity struct {
+	SID        string
+	PID        int64
+	Start      int64
+	TerminalID string
+	// ForScreen is true on screen-only endpoints (such as /herdr/.../screen
+	// and /conversation/screen) that cannot render structured OpenCode Bridge
+	// RPC cards; an active Bridge request therefore renders A+ read-only so
+	// users never see clickable buttons that /reply would reject with 409.
+	ForScreen bool
+}
+
 func writeApprovalTerminalOnly(w http.ResponseWriter) {
 	writeErrorExtra(w, http.StatusConflict, errCodeApprovalTerminalOnly, msgApprovalTerminalOnlyEn, map[string]any{
 		"detail":     errCodeApprovalTerminalOnly,
@@ -44,14 +59,57 @@ func isDisabledApprovalGate(gate string) bool {
 	return strings.HasPrefix(gate, "areply:") || strings.HasPrefix(gate, "dreply:")
 }
 
-func (s *Server) hasActiveOpenCodeBridgeRequest(sess *term.Session, pane string, ocService bool, ocSID string) bool {
-	if s == nil || sess == nil || !ocService || ocSID == "" || ocSID == convoNoSession {
+func normalizeRealSID(sid string) string {
+	sid = strings.TrimSpace(sid)
+	if sid == "" || sid == convoNoSession {
+		return ""
+	}
+	return sid
+}
+
+// peekConvoStateForPane looks up the cached conversation state for (sess, pane).
+// For tmux sessions opened without an explicit ?pane=, falls back to the legacy
+// sess.ID+"\x00" key ONLY when its binding explicitly matches pane.
+func (s *Server) peekConvoStateForPane(sess *term.Session, pane string) *convoState {
+	if s == nil || sess == nil {
+		return nil
+	}
+	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+		return st
+	}
+	if sess.CurrentPersistence() == "tmux" && pane != "" {
+		if legacy := s.convos.peek(sess.ID + "\x00"); legacy != nil {
+			legacy.mu.Lock()
+			ok := legacy.bind != nil && legacy.bind.Pane == pane
+			legacy.mu.Unlock()
+			if ok {
+				return legacy
+			}
+		}
+	}
+	return nil
+}
+
+// hasActiveOpenCodeBridgeRequestForState checks whether (sess, pane, st) has an
+// answerable structured OpenCode Bridge permission request, matching
+// attachConversationPermission's live-state requirements (st.reason == "",
+// ocService == true, openCodePermissionAllowed, valid session/process context).
+func (s *Server) hasActiveOpenCodeBridgeRequestForState(sess *term.Session, pane string, st *convoState, bind *convoBind, stReason string, ocService bool, ocSID string) bool {
+	if s == nil || sess == nil || st == nil || bind == nil || stReason != "" || !ocService {
+		return false
+	}
+	ocSID = normalizeRealSID(ocSID)
+	if ocSID == "" {
 		return false
 	}
 	if !s.openCodePermissionAllowed(sess.OwnerID, sess.HostID) {
 		return false
 	}
 	pctx := s.permSessionCtx(sess, pane)
+	if bind.PID > 0 && bind.Start > 0 {
+		pctx.ProcPID = bind.PID
+		pctx.ProcStart = bind.Start
+	}
 	pctx.OCService = true
 	pctx.OCSessionID = ocSID
 	reqs, _ := s.permHooks.matchAllForConversation(pctx, proto.PermissionAgentOpenCode, "")
@@ -59,49 +117,47 @@ func (s *Server) hasActiveOpenCodeBridgeRequest(sess *term.Session, pane string,
 }
 
 func (s *Server) shouldRefuseOpenCodeHerdrReply(sess *term.Session, pane, sid string) bool {
-	if ro, _ := s.readonlyApprovalPolicy(sess, pane, "opencode", sid); ro {
-		return true
-	}
-	if s == nil || sess == nil {
-		return false
-	}
-	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
-		st.mu.Lock()
-		stService := st.ocService
-		stSID := strings.TrimSpace(st.sid)
-		if stSID == "" && st.bind != nil {
-			stSID = strings.TrimSpace(st.bind.Session)
-		}
-		st.mu.Unlock()
-		if s.hasActiveOpenCodeBridgeRequest(sess, pane, stService, stSID) {
-			return true
-		}
-	}
-	return false
+	return s.shouldRefuseOpenCodeHerdrReplyWithIdentity(sess, pane, readonlyApprovalIdentity{SID: sid})
+}
+
+func (s *Server) shouldRefuseOpenCodeHerdrReplyWithIdentity(sess *term.Session, pane string, id readonlyApprovalIdentity) bool {
+	// For /herdr/.../reply, raw terminal keys are refused both whenever A+
+	// read-only policy applies AND whenever an active Bridge request exists
+	// (Bridge requests must be answered via structured RPC, never raw keys).
+	id.ForScreen = true
+	ro, _ := s.readonlyApprovalPolicyWithIdentity(sess, pane, "opencode", id)
+	return ro
 }
 
 // readonlyApprovalPolicy determines whether approval cards for (sess, pane, agent)
 // must be rendered as read-only A+ cards and refused for server-side key
 // submission.
-//
-// Scope (screenmatch-no-id-agents-decision-v4 §2):
+func (s *Server) readonlyApprovalPolicy(sess *term.Session, pane, agent, sid string) (readonly bool, reason string) {
+	return s.readonlyApprovalPolicyWithIdentity(sess, pane, agent, readonlyApprovalIdentity{SID: sid})
+}
+
+// readonlyApprovalPolicyWithIdentity enforces screenmatch-no-id-agents-decision-v4 §2:
 //   - Antigravity (agy): always A+.
 //   - Devin (devin): always A+ in Phase A.
 //   - OpenCode:
-//   - with an active answerable Bridge structured request -> structured RPC (handled separately, never terminal key replay);
-//   - 2.0-2.4 standalone (or lacking Bridge) -> A+;
-//   - 2.5+ or 1.x standalone (verified schema "v25" or "v1") -> out of scope, unchanged;
+//   - cached version evidence MUST be bound to the current pane, process
+//     identity (PID/Start/TerminalID), and session ID (st.bind != nil);
+//   - with an active answerable Bridge structured request -> structured RPC
+//     in conversation view (ForScreen=false), or A+ read-only on screen-only
+//     endpoints (ForScreen=true) that cannot render Bridge RPC cards;
+//   - 2.0-2.4 standalone (or lacking answerable Bridge) -> A+;
+//   - 2.5+ or 1.x standalone (verified bound schema "v25" or "v1") -> unchanged;
 //   - unverified version or evidence conflict -> A+.
 //   - Claude Code / Codex: unchanged unless explicit conflict.
 //   - Unknown / unverified agent: A+.
-func (s *Server) readonlyApprovalPolicy(sess *term.Session, pane, agent, sid string) (readonly bool, reason string) {
+func (s *Server) readonlyApprovalPolicyWithIdentity(sess *term.Session, pane, agent string, id readonlyApprovalIdentity) (readonly bool, reason string) {
 	kind := canonicalAgentKind(agent)
 	switch kind {
 	case "agy":
 		return true, "agy"
 	case "devin":
 		if sess != nil && pane != "" {
-			if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+			if st := s.peekConvoStateForPane(sess, pane); st != nil {
 				st.mu.Lock()
 				stReason := st.reason
 				st.mu.Unlock()
@@ -115,7 +171,7 @@ func (s *Server) readonlyApprovalPolicy(sess *term.Session, pane, agent, sid str
 		if s == nil || sess == nil {
 			return true, "unverified_version"
 		}
-		st := s.convos.peek(convoStateKey(sess, pane))
+		st := s.peekConvoStateForPane(sess, pane)
 		if st == nil {
 			return true, "unverified_version"
 		}
@@ -123,22 +179,88 @@ func (s *Server) readonlyApprovalPolicy(sess *term.Session, pane, agent, sid str
 		stAgent := st.agent
 		stReason := st.reason
 		stService := st.ocService
-		stSID := strings.TrimSpace(st.sid)
-		if stSID == "" && st.bind != nil {
-			stSID = strings.TrimSpace(st.bind.Session)
+		stSID := normalizeRealSID(st.sid)
+		var bindCopy convoBind
+		hasBind := st.bind != nil
+		if hasBind {
+			bindCopy = *st.bind
+			if stSID == "" {
+				stSID = normalizeRealSID(bindCopy.Session)
+			}
 		}
 		var ocSchema string
 		if oc, ok := st.parser.(*convo.OpenCode); ok && oc != nil {
 			ocSchema = oc.Schema()
 		}
 		st.mu.Unlock()
-		if stAgent != "" && stAgent != "opencode" {
+		if !hasBind {
+			return true, "unverified_version"
+		}
+		if (stAgent != "" && stAgent != "opencode") || (bindCopy.Agent != "" && bindCopy.Agent != "opencode") {
 			return true, "evidence_conflict"
 		}
 		if stReason != "" && stReason != convoNoLog {
 			return true, "evidence_conflict"
 		}
-		if stService && s.hasActiveOpenCodeBridgeRequest(sess, pane, stService, stSID) {
+		// Pane binding check.
+		if pane != "" {
+			if bindCopy.Pane != "" && bindCopy.Pane != pane {
+				return true, "evidence_conflict"
+			}
+			if sess.CurrentPersistence() == "tmux" && bindCopy.Pane != pane {
+				return true, "evidence_conflict"
+			}
+		}
+		// Caller SID check.
+		wantSID := normalizeRealSID(id.SID)
+		if wantSID != "" {
+			if stSID == "" || stSID != wantSID {
+				return true, "evidence_conflict"
+			}
+		}
+		// Caller PID/Start/TerminalID check.
+		if id.PID > 0 {
+			if bindCopy.PID <= 0 {
+				return true, "unverified_version"
+			}
+			if bindCopy.PID != id.PID || (id.Start > 0 && bindCopy.Start > 0 && bindCopy.Start != id.Start) {
+				return true, "evidence_conflict"
+			}
+		}
+		if wantTerm := sanitizeTermID(id.TerminalID); wantTerm != "" && bindCopy.TerminalID != "" && sanitizeTermID(bindCopy.TerminalID) != wantTerm {
+			return true, "evidence_conflict"
+		}
+		// Cross-check against live herdr pane metadata & located process tracking.
+		if sess.CurrentPersistence() == "herdr" && pane != "" {
+			if hp, hasHP := s.herdrSocks.paneOf(sess.ID, pane); hasHP {
+				if hpAgent := canonicalAgentKind(hp.Agent); hpAgent != "" && hpAgent != "opencode" {
+					return true, "evidence_conflict"
+				}
+				if hpTerm := sanitizeTermID(hp.TerminalID); hpTerm != "" && bindCopy.TerminalID != "" && sanitizeTermID(bindCopy.TerminalID) != hpTerm {
+					return true, "evidence_conflict"
+				}
+				if hpSID := normalizeRealSID(agentSession(hp)); hpSID != "" {
+					if stSID == "" || stSID != hpSID {
+						return true, "evidence_conflict"
+					}
+				}
+			}
+			if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+				if loc.agent != "" && loc.agent != "opencode" {
+					return true, "evidence_conflict"
+				}
+				if loc.pid > 0 && bindCopy.PID > 0 && (loc.pid != bindCopy.PID || (loc.start > 0 && bindCopy.Start > 0 && loc.start != bindCopy.Start)) {
+					return true, "evidence_conflict"
+				}
+				if loc.termID != "" && bindCopy.TerminalID != "" && sanitizeTermID(loc.termID) != sanitizeTermID(bindCopy.TerminalID) {
+					return true, "evidence_conflict"
+				}
+			}
+		}
+		if stService && s.hasActiveOpenCodeBridgeRequestForState(sess, pane, st, &bindCopy, stReason, stService, stSID) {
+			if id.ForScreen {
+				return true, "opencode_bridge_in_convo"
+			}
 			return false, ""
 		}
 		switch ocSchema {
@@ -168,27 +290,80 @@ func agyReadonlyTailCommand(logPath string, tailBytes int) string {
 	return "sh -c " + sshx.QuoteShell(`[ -f "$1" ] && [ ! -L "$1" ] && [ ! -L "${1%/*}" ] && tail -c `+strconv.Itoa(tailBytes)+` "$1" 2>/dev/null; exit 0`) + " corral " + sshx.QuoteShell(logPath)
 }
 
-func (s *Server) readAgyReadonlySummary(ctx context.Context, sess *term.Session, pane, logPath, cwd string) readonlyApprovalSummary {
+func (s *Server) readAgyReadonlySummary(ctx context.Context, sess *term.Session, pane, logPath, sid, cwd, termID string) readonlyApprovalSummary {
 	empty := readonlyApprovalSummary{Complete: false, Source: "none"}
 	if s == nil || sess == nil {
 		return empty
 	}
-	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
-		st.mu.Lock()
-		if st.agent == "agy" {
-			if logPath == "" {
-				logPath = st.log
+	wantSID := normalizeRealSID(sid)
+	wantTerm := sanitizeTermID(termID)
+	hpCWD := ""
+	if sess.CurrentPersistence() == "herdr" && pane != "" {
+		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+			hpCWD = strings.TrimSpace(hp.WorkCwd())
+			if hpTerm := sanitizeTermID(hp.TerminalID); hpTerm != "" {
+				if wantTerm != "" && wantTerm != hpTerm {
+					return empty
+				}
+				wantTerm = hpTerm
 			}
-			if cwd == "" && st.bind != nil {
-				cwd = st.bind.cwd
+			if hpSID := normalizeRealSID(agentSession(hp)); hpSID != "" {
+				if wantSID != "" && wantSID != hpSID {
+					return empty
+				}
+				wantSID = hpSID
+			}
+		}
+	}
+	if st := s.peekConvoStateForPane(sess, pane); st != nil {
+		st.mu.Lock()
+		stAgent := st.agent
+		stLog := st.log
+		stSID := normalizeRealSID(st.sid)
+		var bindCopy convoBind
+		hasBind := st.bind != nil
+		if hasBind {
+			bindCopy = *st.bind
+			if stSID == "" {
+				stSID = normalizeRealSID(bindCopy.Session)
 			}
 		}
 		st.mu.Unlock()
-	}
-	if cwd == "" && sess.CurrentPersistence() == "herdr" && pane != "" {
-		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
-			cwd = hp.WorkCwd()
+		if stAgent == "agy" {
+			mismatch := false
+			if wantSID != "" && stSID != wantSID {
+				mismatch = true
+			}
+			if !mismatch && hasBind {
+				if wantTerm != "" && bindCopy.TerminalID != "" && sanitizeTermID(bindCopy.TerminalID) != wantTerm {
+					mismatch = true
+				}
+				if !mismatch && sess.CurrentPersistence() == "herdr" && pane != "" {
+					if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+						if (loc.agent != "" && loc.agent != "agy") ||
+							(loc.pid > 0 && bindCopy.PID > 0 && (loc.pid != bindCopy.PID || (loc.start > 0 && bindCopy.Start > 0 && loc.start != bindCopy.Start))) ||
+							(loc.termID != "" && bindCopy.TerminalID != "" && sanitizeTermID(loc.termID) != sanitizeTermID(bindCopy.TerminalID)) {
+							mismatch = true
+						}
+					}
+				}
+			}
+			if mismatch {
+				if strings.TrimSpace(logPath) == "" {
+					return empty
+				}
+			} else {
+				if strings.TrimSpace(logPath) == "" {
+					logPath = stLog
+				}
+				if strings.TrimSpace(cwd) == "" && hasBind {
+					cwd = bindCopy.cwd
+				}
+			}
 		}
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd = hpCWD
 	}
 	logPath = strings.TrimSpace(logPath)
 	if logPath == "" || sess.Client() == nil {
@@ -218,8 +393,10 @@ func (s *Server) readAgyReadonlySummary(ctx context.Context, sess *term.Session,
 
 // dvPendingToolQueryScript opens Devin CLI's sessions.db strictly read-only
 // (mode=ro) and inspects ONLY the latest assistant message's pending tool_calls
-// on sessions.main_chain_id. Returns {"complete":true,...} ONLY when exactly
-// one unfinished tool_call exists and carries a non-empty command/target.
+// on sessions.main_chain_id. Returns {"complete":true,...} ONLY when:
+//   - every tool result node along the tail carries a non-empty tool_call_id,
+//   - exactly one unfinished tool_call exists, and
+//   - its command/target is non-empty and <= 65536 characters (never truncated).
 const dvPendingToolQueryScript = `import sys
 try:
     import sqlite3
@@ -304,8 +481,9 @@ try:
         role = m.get('role')
         if role == 'tool':
             cid = m.get('tool_call_id')
-            if isinstance(cid, str) and cid:
-                done_ids.add(cid)
+            if not isinstance(cid, str) or not cid.strip():
+                out({'complete': False}); sys.exit(0)
+            done_ids.add(cid)
             n = nodes[n]
             continue
         if role == 'assistant':
@@ -355,9 +533,9 @@ try:
         cmd = pick('pattern')
     else:
         cmd = pick('command', 'path', 'file_path', 'query', 'pattern', 'url')
-    if not cmd.strip():
+    if not cmd.strip() or len(cmd) > 65536:
         out({'complete': False}); sys.exit(0)
-    out({'complete': True, 'tool_name': name[:128], 'command': cmd[:65536], 'cwd': cwd[:4096]})
+    out({'complete': True, 'tool_name': name[:128], 'command': cmd, 'cwd': cwd[:4096]})
 except sqlite3.Error:
     out({'complete': False})
 `
@@ -368,52 +546,97 @@ exec python3 -I -c ` + sshx.QuoteShell(dvPendingToolQueryScript) + ` "$@"`
 	return "sh -c " + sshx.QuoteShell(sh) + " corral " + sshx.QuoteShell(db) + " " + sshx.QuoteShell(sid)
 }
 
-func (s *Server) readDevinReadonlySummary(ctx context.Context, sess *term.Session, pane, dbPath, sid, cwd string) readonlyApprovalSummary {
+func (s *Server) readDevinReadonlySummary(ctx context.Context, sess *term.Session, pane, dbPath, callerSID, cwd, termID string) readonlyApprovalSummary {
 	empty := readonlyApprovalSummary{Complete: false, Source: "none"}
 	if s == nil || sess == nil {
 		return empty
 	}
-	if st := s.convos.peek(convoStateKey(sess, pane)); st != nil {
+	normCaller := normalizeRealSID(callerSID)
+	wantTerm := sanitizeTermID(termID)
+	var normStSID, normHerdrSID string
+	var stDB, stCWD, hpCWD string
+
+	if sess.CurrentPersistence() == "herdr" && pane != "" {
+		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+			hpCWD = strings.TrimSpace(hp.WorkCwd())
+			if hpTerm := sanitizeTermID(hp.TerminalID); hpTerm != "" {
+				if wantTerm != "" && wantTerm != hpTerm {
+					return empty
+				}
+				wantTerm = hpTerm
+			}
+			if hsid := normalizeRealSID(agentSession(hp)); devinSessionID.MatchString(hsid) {
+				normHerdrSID = hsid
+			}
+		}
+	}
+	if st := s.peekConvoStateForPane(sess, pane); st != nil {
 		st.mu.Lock()
-		if st.agent == "devin" {
-			if st.reason == convoNotTold {
-				st.mu.Unlock()
-				return empty
-			}
-			if dbPath == "" {
-				dbPath = st.log
-			}
-			if sid == "" {
-				sid = st.sid
-			}
-			if cwd == "" && st.bind != nil {
-				cwd = st.bind.cwd
+		stAgent := st.agent
+		stReason := st.reason
+		stLog := st.log
+		stSIDRaw := normalizeRealSID(st.sid)
+		var bindCopy convoBind
+		hasBind := st.bind != nil
+		if hasBind {
+			bindCopy = *st.bind
+			if stSIDRaw == "" {
+				stSIDRaw = normalizeRealSID(bindCopy.Session)
 			}
 		}
 		st.mu.Unlock()
-	}
-	if sess.CurrentPersistence() == "herdr" && pane != "" {
-		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
-			if cwd == "" {
-				cwd = hp.WorkCwd()
+		if stAgent == "devin" {
+			if stReason == convoNotTold {
+				return empty
 			}
-			if herdrSID := strings.TrimSpace(agentSession(hp)); devinSessionID.MatchString(herdrSID) {
-				if sid != "" && sid != convoNoSession && sid != herdrSID {
-					// Evidence conflict between located session lock and herdr metadata.
-					return empty
+			if hasBind && wantTerm != "" && bindCopy.TerminalID != "" && sanitizeTermID(bindCopy.TerminalID) != wantTerm {
+				return empty
+			}
+			if hasBind && sess.CurrentPersistence() == "herdr" && pane != "" {
+				if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+					if (loc.agent != "" && loc.agent != "devin") ||
+						(loc.pid > 0 && bindCopy.PID > 0 && (loc.pid != bindCopy.PID || (loc.start > 0 && bindCopy.Start > 0 && loc.start != bindCopy.Start))) ||
+						(loc.termID != "" && bindCopy.TerminalID != "" && sanitizeTermID(loc.termID) != sanitizeTermID(bindCopy.TerminalID)) {
+						return empty
+					}
 				}
-				if sid == "" || sid == convoNoSession {
-					sid = herdrSID
-				}
+			}
+			normStSID = stSIDRaw
+			stDB = stLog
+			if hasBind {
+				stCWD = bindCopy.cwd
 			}
 		}
 	}
-	if !devinSessionID.MatchString(sid) || sess.Client() == nil {
+
+	// Three-way SID consistency check: callerSID, lock-cached stSID, and herdrSID.
+	// Any disagreement between two non-empty sources fails closed to incomplete.
+	resolvedSID := ""
+	for _, cand := range []string{normCaller, normStSID, normHerdrSID} {
+		if cand == "" {
+			continue
+		}
+		if resolvedSID == "" {
+			resolvedSID = cand
+		} else if resolvedSID != cand {
+			return empty
+		}
+	}
+	if dbPath == "" {
+		dbPath = stDB
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd = stCWD
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd = hpCWD
+	}
+	if !devinSessionID.MatchString(resolvedSID) || sess.Client() == nil {
 		return empty
 	}
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	res, err := sshx.Exec(qctx, sess.Client(), dvPendingToolCommand(dbPath, sid), dvPendingReadMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	res, err := sshx.Exec(qctx, sess.Client(), dvPendingToolCommand(dbPath, resolvedSID), dvPendingReadMax, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil || len(bytes.TrimSpace(res.Out)) == 0 {
 		return empty
 	}
@@ -439,17 +662,18 @@ func (s *Server) readDevinReadonlySummary(ctx context.Context, sess *term.Sessio
 	}
 }
 
-func (s *Server) attachReadonlyApprovalFields(ctx context.Context, sess *term.Session, pane, agent, logPath, sid, cwd string, resp map[string]any) bool {
-	readonly, reason := s.readonlyApprovalPolicy(sess, pane, agent, sid)
+func (s *Server) attachReadonlyApprovalFieldsWithIdentity(ctx context.Context, sess *term.Session, pane, agent, logPath, cwd string, id readonlyApprovalIdentity, resp map[string]any) bool {
+	id.ForScreen = true
+	readonly, reason := s.readonlyApprovalPolicyWithIdentity(sess, pane, agent, id)
 	if !readonly {
 		return false
 	}
 	var summary readonlyApprovalSummary
 	switch reason {
 	case "agy":
-		summary = s.readAgyReadonlySummary(ctx, sess, pane, logPath, cwd)
+		summary = s.readAgyReadonlySummary(ctx, sess, pane, logPath, id.SID, cwd, id.TerminalID)
 	case "devin":
-		summary = s.readDevinReadonlySummary(ctx, sess, pane, logPath, sid, cwd)
+		summary = s.readDevinReadonlySummary(ctx, sess, pane, logPath, id.SID, cwd, id.TerminalID)
 	default:
 		summary = readonlyApprovalSummary{Complete: false, Source: "none"}
 	}

@@ -75,3 +75,16 @@ export function normalizeReadonlySummary(
     source: summary.source ?? 'none',
   }
 }
+
+// Resolves the pane target when jumping from chat to the terminal view:
+// prefers the entry's own pane, and falls back to the conversation's live
+// bound pane (e.g. tmux sessions opened without ?pane= that later bound to %3).
+export function resolveOpenTerminalPane(
+  entryPane: string | undefined,
+  boundPane: string | undefined,
+): string | undefined {
+  const ep = typeof entryPane === 'string' ? entryPane.trim() : ''
+  if (ep) return ep
+  const bp = typeof boundPane === 'string' ? boundPane.trim() : ''
+  return bp || undefined
+}

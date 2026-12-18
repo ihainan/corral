@@ -106,6 +106,15 @@ function makeHooks(initialStates = new Map()) {
 
 const askCardFile = parseTsx('../src/terminal/askCard.tsx')
 const replyFile = parseTsx('../src/terminal/ReplyDialog.tsx')
+const readonlyLogicFile = parseTsx('../src/terminal/readonlyApprovalLogic.ts')
+const readonlyCardFile = parseTsx('../src/terminal/ReadonlyApprovalCard.tsx')
+const { shouldShowReadonlyApproval, normalizeReadonlySummary } = new Function(
+  `${transpileDecl(readonlyLogicFile, 'shouldShowReadonlyApproval')}\n${transpileDecl(readonlyLogicFile, 'normalizeReadonlySummary')}\nreturn { shouldShowReadonlyApproval, normalizeReadonlySummary }`,
+)()
+const { ReadonlyApprovalCard } = new Function(
+  'env',
+  `with (env) {\n${transpileDecl(readonlyCardFile, 'ReadonlyApprovalCard')}\nreturn { ReadonlyApprovalCard }\n}`,
+)({ React, t: (k) => k, agentName: (a) => a || 'Agent', normalizeReadonlySummary })
 
 function loadAskCardRuntime(hooks) {
   const code = [
@@ -258,6 +267,8 @@ function loadInlineReplyRuntime(replyHooks, askHooks, { opts = [], onPaneRefresh
     Filled: class Filled extends Error {},
     MaybeSent: class MaybeSent extends Error {},
     CodexNotAsShown: class CodexNotAsShown extends Error {},
+    shouldShowReadonlyApproval,
+    ReadonlyApprovalCard,
     MaybeAnswered: class MaybeAnswered extends Error {},
     keepShown: (s) => s,
     promptRegionLines: (t) => t.split('\n'), promptRegion: (t) => ({ lines: t.split('\n'), found: false }),
@@ -803,6 +814,8 @@ await run('replyDialogDisablesWhilePendingAndRecoversOnError', async () => {
     ApiError,
     errorText: (e) => (e instanceof ApiError ? `error.${e.code}` : e?.message || 'error.internal'),
     CodexNotAsShown: class CodexNotAsShown extends Error {},
+    shouldShowReadonlyApproval,
+    ReadonlyApprovalCard,
     MaybeAnswered: class MaybeAnswered extends Error {},
     keepShown: (s) => s,
     promptRegionLines: (t) => t.split('\n'), promptRegion: (t) => ({ lines: t.split('\n'), found: false }),
@@ -811,6 +824,8 @@ await run('replyDialogDisablesWhilePendingAndRecoversOnError', async () => {
     isSolidPureRule: (l) => /^─{3,}\s*$/.test(l),
     document: { visibilityState: 'visible', hidden: false },
     window: { setTimeout, clearTimeout },
+    shouldShowReadonlyApproval,
+    ReadonlyApprovalCard,
   }
   const { ReplyDialog } = new Function('env', `with (env) {\n${dlgCode}\nreturn { ReplyDialog }\n}`)(dlgEnv)
   const dlgProps = { sessionId: 's1', agent: { pane_id: 'p1', agent: 'claude' }, onClose: () => {} }

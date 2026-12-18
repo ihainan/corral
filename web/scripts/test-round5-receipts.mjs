@@ -906,6 +906,23 @@ for (const kind of ['claude', 'codex', 'opencode']) {
 
 // Item 7B (ReplyDialog.tsx InlineReply `sentAtMs` expiry timer + monotonic busy -> idle):
 {
+  const roLogicSrc = readFileSync(join(srcDir, 'terminal', 'readonlyApprovalLogic.ts'), 'utf8')
+  const roLogicJs = ts.transpileModule(roLogicSrc, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const roLogicMod = { exports: {} }
+  new Function('exports', 'module', roLogicJs)(roLogicMod.exports, roLogicMod)
+  const { shouldShowReadonlyApproval, normalizeReadonlySummary } = roLogicMod.exports
+  const roCardSrc = readFileSync(join(srcDir, 'terminal', 'ReadonlyApprovalCard.tsx'), 'utf8')
+  const roCardStart = roCardSrc.indexOf('export function ReadonlyApprovalCard(')
+  const roCardJs = ts.transpileModule(roCardSrc.slice(roCardStart).replace(/^export /, ''), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText
+  const ReadonlyApprovalCard = new Function(
+    'env',
+    `with (env) {\n${roCardJs}\nreturn ReadonlyApprovalCard;\n}`,
+  )({ React: stateful.ReactShim, t: (k) => k, agentName: (a) => a || 'Agent', normalizeReadonlySummary })
+
   const replySrc = readFileSync(join(srcDir, 'terminal', 'ReplyDialog.tsx'), 'utf8')
   const start = replySrc.indexOf('export function InlineReply(')
   assert.ok(start >= 0, 'Item 7B (ReplyDialog): must locate InlineReply in ReplyDialog.tsx')
@@ -922,6 +939,8 @@ for (const kind of ['claude', 'codex', 'opencode']) {
     'env',
     `with (env) {\n${fnJs}\nreturn InlineReply;\n}`,
   )({
+    shouldShowReadonlyApproval,
+    ReadonlyApprovalCard,
     React: stateful.ReactShim,
     Fragment: stateful.ReactShim.Fragment,
     useState: stateful.ReactShim.useState,
