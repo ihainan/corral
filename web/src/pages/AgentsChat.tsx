@@ -4207,11 +4207,12 @@ function buildAgentListRows(opts: {
         lostAt: r.lost ? r.lostAt : undefined,
         bg: bg,
         bgN: r.lost ? undefined : r.a.bg_n,
-        failed: failedOf(r, st) || (exitedAgentsOn && rec.exitAbnormal ? (r.a.failed || overlay.exitReason || 'exit_unknown') : undefined),
+        failed: failedOf(r, st) || (exitedAgentsOn && rec.exitAbnormal ? (r.a.failed || (!r.a.exited ? overlay.exitReason : undefined) || 'exit_unknown') : undefined),
         exited: exitedAgentsOn ? (rec.exited || undefined) : undefined,
         exitAbnormal: exitedAgentsOn ? (rec.exitAbnormal || undefined) : undefined,
         exitCode: exitedAgentsOn ? r.a.exit_code : undefined,
         exitSignal: exitedAgentsOn ? r.a.exit_signal : undefined,
+        exitUnknownReason: exitedAgentsOn ? r.a.exit_unknown_reason : undefined,
         interrupted,
         model: r.lost ? undefined : r.a.model,
         glance: r.lost || bg === 'stale' || (bg === 'running' && st !== 'done') ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since) || (st === 'blocked' ? (waitNow ?? '') : ''),
@@ -4625,8 +4626,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row) ?? tmuxFallbackCmds, endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: rowUnavailable })
     const failed = failedOf(row, viewStatus) || (exitedAgentsOn && reconciled.exitAbnormal ? (row.a.failed || 'exit_unknown') : undefined)
-    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting || sessReconnecting, interrupted, exited: reconciled.exited, exitAbnormal: reconciled.exitAbnormal, exitCode: exitedAgentsOn ? row.a.exit_code : undefined, exitSignal: exitedAgentsOn ? row.a.exit_signal : undefined, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
-  }, [cur.s.host_id, latestSession.state, cur.pane, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince])
+    const exitUnknown = exitedAgentsOn && !!reconciled.exited && !reconciled.exitAbnormal && row.a.exit_code === undefined && !row.a.exit_signal
+    return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting || sessReconnecting, interrupted, exited: reconciled.exited, exitAbnormal: reconciled.exitAbnormal, exitUnknown: exitUnknown || undefined, exitUnknownReason: exitUnknown ? row.a.exit_unknown_reason : undefined, exitCode: exitedAgentsOn ? row.a.exit_code : undefined, exitSignal: exitedAgentsOn ? row.a.exit_signal : undefined, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
+  }, [cur.s.host_id, latestSession.state, cur.pane, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince, exitedAgentsOn])
   // (The tab of the agents' page says which conversation is in front.)
   useEffect(() => {
     if (!agent) {

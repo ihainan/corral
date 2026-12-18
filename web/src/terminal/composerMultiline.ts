@@ -260,6 +260,10 @@ function isAgentRuntimeCmd(cmd: string, agent: KnownAgentKind): boolean {
   return false
 }
 
+function isWrapperShellCmd(cmd: string): boolean {
+  return cmd === 'sh' || cmd === 'dash' || cmd === 'ash'
+}
+
 // Returns true when gateway metadata for a tmux/herdr session proves the
 // focused pane is running an interactive shell (bash/zsh/fish) or a known
 // agent CLI that enables bracketed paste. Unknown, missing, or stale metadata
@@ -271,9 +275,14 @@ export function muxForegroundSupportsBracketedPaste(ctx?: ComposerMultilineConte
   if (cmd) {
     if (isInteractiveSafeShell(cmd, ctx.bashVersion)) return true
     if (normalizeKnownAgent(cmd) !== null) return true
-    if (agent !== null && isAgentRuntimeCmd(cmd, agent)) return true
+    if (agent !== null && (isAgentRuntimeCmd(cmd, agent) || (ctx.persistence === 'tmux' && isWrapperShellCmd(cmd)))) {
+      return true
+    }
     return false
   }
+  // P1-12: In tmux, an empty focused_cmd indicates a dead or unreadable
+  // foreground command; never bypass multiline confirmation from focusedAgent alone.
+  if (ctx.persistence === 'tmux') return false
   return agent !== null
 }
 

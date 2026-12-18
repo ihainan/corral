@@ -273,9 +273,15 @@ func (m *herdrStatusMonitor) fetchSnapshot(ctx context.Context, sockPath string)
 	if _, hasPanes := fields["panes"]; !hasPanes {
 		return nil, errors.New("herdr snapshot missing panes field")
 	}
+	if _, hasWS := fields["workspaces"]; !hasWS {
+		return nil, errors.New("herdr snapshot missing workspaces field")
+	}
 	var snapObj herdrSnapshot
 	if err := json.Unmarshal(res.Snapshot, &snapObj); err != nil {
 		return nil, err
+	}
+	if snapObj.Panes == nil || snapObj.Workspaces == nil {
+		return nil, errors.New("herdr snapshot has null panes or workspaces field")
 	}
 	snap := &snapObj
 	mergeHerdrAgentInfo(snap)

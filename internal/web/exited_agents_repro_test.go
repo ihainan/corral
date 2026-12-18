@@ -665,9 +665,11 @@ func TestRepro7_MarkUnreadWorksOnExitedRecords(t *testing.T) {
 		tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneLive}, map[string]*convoProc{tmuxPaneMatchKey("1234", "%5"): proc}, nil, now.UnixMilli(), now, nil)
 		paneDead := paneLive
 		paneDead.PaneDead = true
-		paneDead.DeadStatus = intPtr(7)
 		now = now.Add(time.Second)
-		tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, now.UnixMilli(), now, nil)
+		ef := map[string]tmuxExitFileRecord{
+			tmuxPaneMatchKey("1234", "%5"): {ServerPID: "1234", PaneID: "%5", PanePID: 100, ExitCode: intPtr(7)},
+		}
+		tr.applyScanFull("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead}, nil, nil, now.UnixMilli(), now, nil, nil, nil, ef)
 		now = now.Add(time.Second)
 		resGone := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", nil, nil, nil, now.UnixMilli(), now, nil)
 		instID := resGone.summary.Workspaces[0].Agents[0].InstanceID
@@ -749,9 +751,11 @@ func TestRepro8_TmuxPaneRemovedDuringSeenWriteStillMarksSeen(t *testing.T) {
 	tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneLive, paneAnchor}, map[string]*convoProc{tmuxPaneMatchKey("1234", "%5"): proc}, nil, now.UnixMilli(), now, nil)
 	paneDead := paneLive
 	paneDead.PaneDead = true
-	paneDead.DeadStatus = intPtr(7)
 	now = now.Add(time.Second)
-	resDead := tr.applyScan("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead, paneAnchor}, nil, nil, now.UnixMilli(), now, nil)
+	ef8 := map[string]tmuxExitFileRecord{
+		tmuxPaneMatchKey("1234", "%5"): {ServerPID: "1234", PaneID: "%5", PanePID: 100, ExitCode: intPtr(7)},
+	}
+	resDead := tr.applyScanFull("dev", "$0", "1234", "/tmp/tmux-1000/default", []tmuxPaneRecord{paneDead, paneAnchor}, nil, nil, now.UnixMilli(), now, nil, nil, nil, ef8)
 	targetRound := resDead.summary.Workspaces[0].Agents[0].Round
 	targetInst := resDead.summary.Workspaces[0].Agents[0].InstanceID
 

@@ -198,7 +198,7 @@ func TestSnapshotTokensAndReportMetadata(t *testing.T) {
 			}
 			switch req.Method {
 			case "session.snapshot":
-				resp := `{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1","agent":"claude","name":"worker-1","terminal_id":"term-2","agent_session":{"source":"hook","agent":"claude","kind":"id","value":"sess-2"},"tokens":{"corral_parent_pane":"w1:p1"}}],"agents":[{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1","agent":"claude","name":"worker-1","terminal_id":"term-2","agent_session":{"source":"hook","agent":"claude","kind":"id","value":"sess-2"},"tokens":{"corral_parent_pane":"w1:p1"}}]}}}` + "\n"
+				resp := `{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1","agent":"claude","name":"worker-1","terminal_id":"term-2","agent_session":{"source":"hook","agent":"claude","kind":"id","value":"sess-2"},"tokens":{"corral_parent_pane":"w1:p1"}}],"agents":[{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1","agent":"claude","name":"worker-1","terminal_id":"term-2","agent_session":{"source":"hook","agent":"claude","kind":"id","value":"sess-2"},"tokens":{"corral_parent_pane":"w1:p1"}}]}}}` + "\n"
 				_, _ = ch.Write([]byte(resp))
 			case "workspace.create":
 				var p struct {
@@ -312,7 +312,7 @@ func TestWatcherLegacySubscribeFallbackAndOnEvent(t *testing.T) {
 			}
 			switch req.Method {
 			case "session.snapshot":
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.7.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.7.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 			case "events.subscribe":
 				n := subCalls.Add(1)
 				if n == 1 && strings.Contains(string(req.Params), "pane.moved") {
@@ -445,7 +445,7 @@ func TestR2_16_HerdrSnapshotMissingPanesRejected(t *testing.T) {
 	c := dialTest(t, srv)
 
 	// Case 1: missing "panes" field -> MUST error!
-	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1"}}`
+	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","workspaces":[]}}`
 	cli, err := Dial(context.Background(), c, "/run/herdr-test.sock")
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
@@ -457,7 +457,7 @@ func TestR2_16_HerdrSnapshotMissingPanesRejected(t *testing.T) {
 	cli.Close()
 
 	// Case 2: explicit "panes": null -> MUST error!
-	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","panes":null}}`
+	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","workspaces":[],"panes":null}}`
 	cliNull, err := Dial(context.Background(), c, "/run/herdr-test.sock")
 	if err != nil {
 		t.Fatalf("Dial null: %v", err)
@@ -468,8 +468,32 @@ func TestR2_16_HerdrSnapshotMissingPanesRejected(t *testing.T) {
 	}
 	cliNull.Close()
 
-	// Case 3: explicit "panes": [] -> MUST succeed!
+	// Case 3 (P1-11): missing "workspaces" field -> MUST error!
 	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","panes":[]}}`
+	cliNoWS, err := Dial(context.Background(), c, "/run/herdr-test.sock")
+	if err != nil {
+		t.Fatalf("Dial no workspaces: %v", err)
+	}
+	if snap, err := cliNoWS.Snapshot(context.Background()); err == nil {
+		cliNoWS.Close()
+		t.Fatalf("P1-11: expected error for snapshot missing 'workspaces' field, got snap=%+v", snap)
+	}
+	cliNoWS.Close()
+
+	// Case 4 (P1-11): explicit "workspaces": null -> MUST error!
+	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","workspaces":null,"panes":[]}}`
+	cliNullWS, err := Dial(context.Background(), c, "/run/herdr-test.sock")
+	if err != nil {
+		t.Fatalf("Dial null workspaces: %v", err)
+	}
+	if snap, err := cliNullWS.Snapshot(context.Background()); err == nil {
+		cliNullWS.Close()
+		t.Fatalf("P1-11: expected error for snapshot with workspaces:null, got snap=%+v", snap)
+	}
+	cliNullWS.Close()
+
+	// Case 5: explicit "workspaces": [] and "panes": [] -> MUST succeed!
+	respPayload = `{"snapshot":{"version":"0.8.0","server_id":"svc-1","workspaces":[],"panes":[]}}`
 	cli2, err := Dial(context.Background(), c, "/run/herdr-test.sock")
 	if err != nil {
 		t.Fatalf("Dial 2: %v", err)
@@ -477,9 +501,9 @@ func TestR2_16_HerdrSnapshotMissingPanesRejected(t *testing.T) {
 	defer cli2.Close()
 	snap2, err := cli2.Snapshot(context.Background())
 	if err != nil {
-		t.Fatalf("Review #16: explicit empty panes:[] must succeed, got err=%v", err)
+		t.Fatalf("Review #16 / P1-11: explicit empty workspaces:[] + panes:[] must succeed, got err=%v", err)
 	}
-	if snap2 == nil || snap2.Panes == nil || len(snap2.Panes) != 0 {
-		t.Fatalf("expected non-nil empty Panes slice, got %+v", snap2)
+	if snap2 == nil || snap2.Panes == nil || len(snap2.Panes) != 0 || snap2.Workspaces == nil || len(snap2.Workspaces) != 0 {
+		t.Fatalf("expected non-nil empty Panes and Workspaces slices, got %+v", snap2)
 	}
 }

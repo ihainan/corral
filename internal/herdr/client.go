@@ -238,8 +238,8 @@ func (c *Client) Snapshot(ctx context.Context) (*Snapshot, error) {
 	if err := c.Call(ctx, "session.snapshot", nil, &res); err != nil {
 		return nil, err
 	}
-	if res.Snapshot == nil || res.Snapshot.Panes == nil {
-		return nil, errors.New("herdr snapshot missing panes field")
+	if res.Snapshot == nil || res.Snapshot.Panes == nil || res.Snapshot.Workspaces == nil {
+		return nil, errors.New("herdr snapshot missing panes or workspaces field")
 	}
 	return res.Snapshot, nil
 }

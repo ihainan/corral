@@ -61,8 +61,16 @@ func isDisallowedShellExe(exeReal string) bool {
 	return strings.HasPrefix(base, "python3.")
 }
 
+func cleanSlashPath(p string) string {
+	p = strings.TrimSpace(strings.TrimSuffix(p, " (deleted)"))
+	if p == "" {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(p))
+}
+
 func hasPathSuffix(p string, suffixes ...string) bool {
-	clean := filepath.ToSlash(filepath.Clean(p))
+	clean := cleanSlashPath(p)
 	for _, s := range suffixes {
 		if strings.HasSuffix(clean, s) {
 			return true
@@ -71,17 +79,97 @@ func hasPathSuffix(p string, suffixes ...string) bool {
 	return false
 }
 
-func hasPathSegment(p string, sub string) bool {
-	return strings.Contains(filepath.ToSlash(filepath.Clean(p)), sub)
+// hasPathDirSegments checks strict slash-delimited directory boundaries inside
+// clean's directory portion (never matching a bare filename).
+// Example: dirNeedle "/.local/share/claude/versions/" matches
+// "/home/dev/.local/share/claude/versions/2.1.76" but NOT "/tmp/opencode".
+func hasPathDirSegments(p string, dirNeedle string) bool {
+	clean := cleanSlashPath(p)
+	if clean == "" || !strings.HasPrefix(dirNeedle, "/") || !strings.HasSuffix(dirNeedle, "/") {
+		return false
+	}
+	dir := filepath.ToSlash(filepath.Dir(clean))
+	if !strings.HasSuffix(dir, "/") {
+		dir += "/"
+	}
+	return strings.Contains(dir, dirNeedle)
+}
+
+// nodeFlagsWithArg are standard Node.js CLI options that consume the next argv
+// element before the entrypoint script path.
+var nodeFlagsWithArg = map[string]bool{
+	"-r":                                  true,
+	"--require":                           true,
+	"--import":                            true,
+	"--loader":                            true,
+	"--experimental-loader":               true,
+	"-C":                                  true,
+	"--conditions":                        true,
+	"--env-file":                          true,
+	"--env-file-if-exists":                true,
+	"--inspect":                           true,
+	"--inspect-brk":                       true,
+	"--inspect-port":                      true,
+	"--max-old-space-size":                true,
+	"--redirect-warnings":                 true,
+	"--diagnostic-dir":                    true,
+	"--cpu-prof-dir":                      true,
+	"--heap-prof-dir":                     true,
+	"--openssl-config":                    true,
+	"--title":                             true,
+	"--unhandled-rejections":              true,
+	"--input-type":                        true,
+	"--experimental-default-type":         true,
+	"--experimental-specifier-resolution": true,
+}
+
+// nodeEntryScript parses a Node process's argv (`cmdline`) and returns ONLY the
+// actual entrypoint script path passed to node, never scanning arguments after
+// the entrypoint (P1-4). Returns "" for `-e`/`--eval`/`-p`/`--print`, REPL, or
+// empty/incomplete cmdline (P0-1).
+func nodeEntryScript(cmdline []string) string {
+	if len(cmdline) < 2 {
+		return ""
+	}
+	for i := 1; i < len(cmdline); i++ {
+		arg := cmdline[i]
+		if arg == "" {
+			continue
+		}
+		if arg == "--" {
+			if i+1 < len(cmdline) {
+				return cleanSlashPath(cmdline[i+1])
+			}
+			return ""
+		}
+		if arg == "-e" || arg == "--eval" || arg == "-p" || arg == "--print" {
+			return ""
+		}
+		if strings.HasPrefix(arg, "-") {
+			if strings.Contains(arg, "=") {
+				continue
+			}
+			if nodeFlagsWithArg[arg] {
+				i++
+			}
+			continue
+		}
+		return cleanSlashPath(arg)
+	}
+	return ""
 }
 
 // wrapperNativeWhitelist registers the verified native body forms for all five
 // supported agents (pivot-v7 §1 & §3, pivot-v8 §1, pivot-v9 §1).
 //
-// New major versions outside [MinVersion, MaxVersion] default to "unknown"
-// until verified and added here. Forwarding launchers (specifically Codex's
-// npm launcher `node .../@openai/codex/bin/codex.js`) are deliberately NOT
-// whitelisted and are explicitly classified as wrapperBodyLauncher.
+// Strict rules (P1-4):
+//   - Directory boundaries are strictly slash-delimited (no bare substring match).
+//   - Node entrypoints inspect ONLY nodeEntryScript(cmdline), never arbitrary args.
+//   - New major versions outside [MinVersion, MaxVersion] or missing versions
+//     ALWAYS default to wrapperBodyUnknown until verified and registered.
+//   - Forwarding launchers (specifically Codex's npm launcher
+//     `node .../@openai/codex/bin/codex.js`) are deliberately NOT whitelisted
+//     and are explicitly classified as wrapperBodyLauncher.
 var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 	{
 		Agent:      "claude",
@@ -92,7 +180,8 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if isNodeExe(exeReal) || isDisallowedShellExe(exeReal) {
 				return false
 			}
-			return hasPathSegment(exeReal, "/.local/share/claude/versions/") ||
+			return hasPathDirSegments(exeReal, "/.local/share/claude/versions/") ||
+				hasPathDirSegments(exeReal, "/claude/versions/") ||
 				hasPathSuffix(exeReal,
 					"/.local/bin/claude",
 					"/.claude/local/claude",
@@ -111,14 +200,12 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if !isNodeExe(exeReal) {
 				return false
 			}
-			for _, arg := range cmdline[1:] {
-				clean := filepath.ToSlash(filepath.Clean(arg))
-				if strings.HasSuffix(clean, "/@anthropic-ai/claude-code/cli.js") ||
-					strings.HasSuffix(clean, "/@anthropic-ai/claude-code/bin/claude.js") {
-					return true
-				}
+			entry := nodeEntryScript(cmdline)
+			if entry == "" {
+				return false
 			}
-			return false
+			return strings.HasSuffix(entry, "/@anthropic-ai/claude-code/cli.js") ||
+				strings.HasSuffix(entry, "/@anthropic-ai/claude-code/bin/claude.js")
 		},
 	},
 	{
@@ -133,7 +220,8 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if filepath.Base(exeReal) != "codex" {
 				return false
 			}
-			return hasPathSegment(exeReal, "/@openai/codex") ||
+			return hasPathDirSegments(exeReal, "/@openai/codex/") ||
+				hasPathDirSegments(exeReal, "/codex/versions/") ||
 				hasPathSuffix(exeReal,
 					"/.local/bin/codex",
 					"/.cargo/bin/codex",
@@ -155,7 +243,9 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if filepath.Base(exeReal) != "opencode" {
 				return false
 			}
-			return hasPathSegment(exeReal, "/opencode") ||
+			return hasPathDirSegments(exeReal, "/.opencode/bin/") ||
+				hasPathDirSegments(exeReal, "/.local/share/opencode/versions/") ||
+				hasPathDirSegments(exeReal, "/opencode/versions/") ||
 				hasPathSuffix(exeReal,
 					"/.opencode/bin/opencode",
 					"/.local/bin/opencode",
@@ -174,7 +264,11 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if isNodeExe(exeReal) || isDisallowedShellExe(exeReal) {
 				return false
 			}
-			return hasPathSegment(exeReal, "/.local/share/devin/") ||
+			if filepath.Base(exeReal) != "devin" {
+				return false
+			}
+			return hasPathDirSegments(exeReal, "/.local/share/devin/") ||
+				hasPathDirSegments(exeReal, "/devin/versions/") ||
 				hasPathSuffix(exeReal,
 					"/.local/bin/devin",
 					"/usr/local/bin/devin",
@@ -196,7 +290,8 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if base != "agy" && base != "antigravity" {
 				return false
 			}
-			return hasPathSegment(exeReal, "/antigravity") ||
+			return hasPathDirSegments(exeReal, "/antigravity/") ||
+				hasPathDirSegments(exeReal, "/agy/versions/") ||
 				hasPathSuffix(exeReal,
 					"/.local/bin/agy",
 					"/.local/bin/antigravity",
@@ -218,7 +313,7 @@ var (
 )
 
 func registerWrapperWhitelistTestDir(dir string) func() {
-	clean := filepath.ToSlash(filepath.Clean(dir))
+	clean := cleanSlashPath(dir)
 	if !strings.HasSuffix(clean, "/") {
 		clean += "/"
 	}
@@ -236,7 +331,7 @@ func isWrapperTestAllowedNative(agent, exeReal string) bool {
 	if isNodeExe(exeReal) || isDisallowedShellExe(exeReal) {
 		return false
 	}
-	clean := filepath.ToSlash(filepath.Clean(exeReal))
+	clean := cleanSlashPath(exeReal)
 	base := filepath.Base(clean)
 	want := agent
 	if agent == "agy" && base == "antigravity" {
@@ -262,29 +357,27 @@ func isCodexNPMLauncher(exeReal string, cmdline []string) bool {
 	if !isNodeExe(exeReal) {
 		return false
 	}
-	for _, arg := range cmdline[1:] {
-		clean := filepath.ToSlash(filepath.Clean(arg))
-		if strings.HasSuffix(clean, "/@openai/codex/bin/codex.js") ||
-			strings.HasSuffix(clean, "/codex/bin/codex.js") ||
-			strings.HasSuffix(clean, "/bin/codex.js") {
-			return true
-		}
+	entry := nodeEntryScript(cmdline)
+	if entry == "" {
+		return false
 	}
-	return false
+	return strings.HasSuffix(entry, "/@openai/codex/bin/codex.js") ||
+		strings.HasSuffix(entry, "/codex/bin/codex.js")
 }
 
 // classifyWrapperChildBody determines whether a live child process observed via
 // /proc/<child>/exe and /proc/<child>/cmdline is a verified native body, a
 // known forwarding launcher, or an unknown/unverified form.
 //
-// Rules (pivot-v7 §1 & §3, pivot-v8 §1, pivot-v9 §1):
-//   - Only /proc/<child>/exe + cmdline are consulted (never scanner heuristics).
+// Strict rules (pivot-v7 §1 & §3, pivot-v8 §1, pivot-v9 §1, Review P0-1 & P1-4):
+//   - Incomplete probe (empty exeReal or empty cmdline) is ALWAYS unknown (never panics).
 //   - Shell/script interpreters (sh, dash, bash, zsh, python, etc.) are ALWAYS unknown.
 //   - npm Codex launcher is ALWAYS wrapperBodyLauncher (exit code unknown, never alerts).
-//   - If version is known and falls outside [MinVersion, MaxVersion], ALWAYS unknown.
+//   - Version MUST be resolved (from caller, package.json probe, or path segments)
+//     and MUST fall within [MinVersion, MaxVersion]; missing/unverified version is ALWAYS unknown.
 func classifyWrapperChildBody(agent, exeReal string, cmdline []string, version string) wrapperBodyClass {
-	exeReal = strings.TrimSpace(strings.TrimSuffix(exeReal, " (deleted)"))
-	if exeReal == "" || !strings.HasPrefix(exeReal, "/") {
+	exeReal = cleanSlashPath(exeReal)
+	if exeReal == "" || !strings.HasPrefix(exeReal, "/") || len(cmdline) == 0 {
 		return wrapperBodyUnknown
 	}
 	if isDisallowedShellExe(exeReal) {
@@ -293,14 +386,14 @@ func classifyWrapperChildBody(agent, exeReal string, cmdline []string, version s
 	if agent == "codex" && isCodexNPMLauncher(exeReal, cmdline) {
 		return wrapperBodyLauncher
 	}
+	if version == "" {
+		version = inferWrapperVersionFromPaths(exeReal, cmdline)
+	}
 	if isWrapperTestAllowedNative(agent, exeReal) {
-		if version != "" && !wrapperVersionInRange(version, "0.1.0", "2.99.99") {
+		if version == "" || !wrapperVersionInRange(version, "0.1.0", "2.99.99") {
 			return wrapperBodyUnknown
 		}
 		return wrapperBodyNative
-	}
-	if version == "" {
-		version = inferWrapperVersionFromPath(exeReal)
 	}
 	for _, entry := range wrapperNativeWhitelist {
 		if entry.Agent != agent {
@@ -309,7 +402,7 @@ func classifyWrapperChildBody(agent, exeReal string, cmdline []string, version s
 		if !entry.Match(exeReal, cmdline) {
 			continue
 		}
-		if version != "" && !wrapperVersionInRange(version, entry.MinVersion, entry.MaxVersion) {
+		if version == "" || !wrapperVersionInRange(version, entry.MinVersion, entry.MaxVersion) {
 			return wrapperBodyUnknown
 		}
 		return wrapperBodyNative
@@ -317,12 +410,89 @@ func classifyWrapperChildBody(agent, exeReal string, cmdline []string, version s
 	return wrapperBodyUnknown
 }
 
-// inferWrapperVersionFromPath extracts an explicit semver segment from an
-// executable path when present (e.g. ".../claude/versions/9.0.0").
-func inferWrapperVersionFromPath(exeReal string) string {
-	base := filepath.Base(exeReal)
-	if _, _, _, ok := parseSemverTriple(base); ok {
-		return base
+// verifyWrapperChildBodyWithMeta performs the full Path R classification
+// cross-checking live /proc/<child> probe data against the preflight `.child`
+// metadata (RealPath, Magic, Shebang) per Review P1-3 & P1-4.
+func verifyWrapperChildBodyWithMeta(agent string, probe *wrapperChildLiveProbe, meta *wrapperChildMetaRecord) wrapperBodyClass {
+	if probe == nil || meta == nil || len(probe.Cmdline) == 0 {
+		return wrapperBodyUnknown
+	}
+	exeReal := cleanSlashPath(probe.ExeReal)
+	metaReal := cleanSlashPath(meta.RealPath)
+	metaResolved := cleanSlashPath(meta.Resolved)
+	if exeReal == "" || metaReal == "" {
+		return wrapperBodyUnknown
+	}
+	// Cross-check preflight file magic + realpath + shebang against live /proc/<child>.
+	magic := strings.ToLower(strings.TrimSpace(meta.Magic))
+	switch {
+	case magic == "7f454c46":
+		// Native ELF binary: live /proc/<child>/exe must equal preflight realpath.
+		if exeReal != metaReal {
+			return wrapperBodyUnknown
+		}
+	case strings.HasPrefix(magic, "2321"):
+		// Script with shebang: only Node entry scripts are eligible for whitelist classification
+		// (Claude in-process cli.js -> native; Codex npm codex.js -> launcher).
+		if !isNodeExe(exeReal) {
+			return wrapperBodyUnknown
+		}
+		if !strings.Contains(strings.ToLower(meta.Shebang), "node") {
+			return wrapperBodyUnknown
+		}
+		entry := nodeEntryScript(probe.Cmdline)
+		if entry == "" || (entry != metaReal && entry != metaResolved) {
+			return wrapperBodyUnknown
+		}
+	default:
+		return wrapperBodyUnknown
+	}
+	ver := strings.TrimSpace(probe.PkgVersion)
+	if ver == "" {
+		ver = strings.TrimSpace(meta.Version)
+	}
+	if ver == "" {
+		ver = inferWrapperVersionFromPaths(exeReal, probe.Cmdline)
+	}
+	if ver == "" {
+		ver = inferWrapperVersionFromPath(metaReal)
+	}
+	return classifyWrapperChildBody(agent, exeReal, probe.Cmdline, ver)
+}
+
+// inferWrapperVersionFromPaths extracts a semver segment from exeReal or a Node
+// entrypoint script path (scanning all path segments, not just basename).
+func inferWrapperVersionFromPaths(exeReal string, cmdline []string) string {
+	if v := inferWrapperVersionFromPath(exeReal); v != "" {
+		return v
+	}
+	if isNodeExe(exeReal) {
+		if entry := nodeEntryScript(cmdline); entry != "" {
+			if v := inferWrapperVersionFromPath(entry); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// inferWrapperVersionFromPath scans path segments from right to left for an
+// explicit semver segment (e.g. ".../claude/versions/2.1.76",
+// ".../codex/0.98.0/bin/codex", ".../devin/v1.4.0/devin").
+func inferWrapperVersionFromPath(p string) string {
+	clean := cleanSlashPath(p)
+	if clean == "" {
+		return ""
+	}
+	segs := strings.Split(clean, "/")
+	for i := len(segs) - 1; i >= 0; i-- {
+		seg := segs[i]
+		if seg == "" {
+			continue
+		}
+		if _, _, _, ok := parseSemverTriple(seg); ok {
+			return strings.TrimPrefix(seg, "v")
+		}
 	}
 	return ""
 }

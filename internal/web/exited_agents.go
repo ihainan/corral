@@ -282,6 +282,10 @@ func tmuxReadExitTokensSnippet(readTokens, deleteTokens []string) string {
 	return wrapperReadAndProbeTokensSnippet(readTokens, deleteTokens)
 }
 
+func tmuxReadExitTokenSpecsSnippet(readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
+	return wrapperReadAndProbeTokenSpecsSnippet(readSpecs, deleteSpecs, keepTokens)
+}
+
 // tmuxCheckLiveAndReadExitTokensCommand builds a single read-only SSH command
 // run in onSessionBeforeClose (before the SSH transport closes on StateExited):
 //   - Lists ALL panes on the tmux server (`list-panes -a`) with \x1f separators
@@ -290,6 +294,17 @@ func tmuxReadExitTokensSnippet(readTokens, deleteTokens []string) string {
 //   - Reads ONLY readTokens (never deleting before SQLite persistence succeeds).
 //   - Deletes ONLY deleteTokens (already persisted).
 func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteTokens []string) string {
+	var rSpecs, dSpecs []wrapperTokenSpec
+	for _, tok := range readTokens {
+		rSpecs = append(rSpecs, wrapperTokenSpec{Token: tok})
+	}
+	for _, tok := range deleteTokens {
+		dSpecs = append(dSpecs, wrapperTokenSpec{Token: tok})
+	}
+	return tmuxCheckLiveAndReadExitTokenSpecsCommand(sock, sid, rSpecs, dSpecs, nil)
+}
+
+func tmuxCheckLiveAndReadExitTokenSpecsCommand(sock, sid string, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
 	sock = sanitizeTmuxSocketArg(sock)
 	var b strings.Builder
 	b.WriteString(agentExtraPathSh)
@@ -325,7 +340,7 @@ func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteT
 	b.WriteString("      ;;\n")
 	b.WriteString("  esac\n")
 	b.WriteString("fi\n")
-	if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
+	if sn := tmuxReadExitTokenSpecsSnippet(readSpecs, deleteSpecs, keepTokens); sn != "" {
 		b.WriteString(sn)
 		b.WriteByte('\n')
 	}
@@ -334,11 +349,19 @@ func tmuxCheckLiveAndReadExitTokensCommand(sock, sid string, readTokens, deleteT
 
 // tmuxDeleteExitTokensCommand deletes ONLY the specified persisted exit token files.
 func tmuxDeleteExitTokensCommand(deleteTokens []string) string {
-	dels := sanitizeExitTokens(deleteTokens)
+	var dSpecs []wrapperTokenSpec
+	for _, tok := range deleteTokens {
+		dSpecs = append(dSpecs, wrapperTokenSpec{Token: tok})
+	}
+	return tmuxDeleteExitTokenSpecsCommand(dSpecs, nil)
+}
+
+func tmuxDeleteExitTokenSpecsCommand(deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
+	dels := sanitizeWrapperTokenSpecs(deleteSpecs)
 	if len(dels) == 0 {
 		return ""
 	}
-	sn := tmuxReadExitTokensSnippet(nil, dels)
+	sn := tmuxReadExitTokenSpecsSnippet(nil, dels, keepTokens)
 	return "/bin/sh -c " + quoteShellFixed(sn)
 }
 
@@ -512,31 +535,55 @@ func exitedRecordStatus(r store.ExitedAgent) string {
 	return herdr.StatusIdle
 }
 
+func normalizeExitUnknownReason(r store.ExitedAgent) string {
+	if r.ExitAbnormal || r.ExitCode != nil || r.ExitSignal != "" {
+		return ""
+	}
+	switch r.Source {
+	case "wrapper:path_q_unknown":
+		return "fast_exit"
+	case "wrapper:forwarder_unknown":
+		return "npm_launcher"
+	case "wrapper:unverified_unknown":
+		return "unverified_body"
+	case "wrapper:survivors_unknown":
+		return "survivors"
+	case "wrapper:invalidated_unknown":
+		return "wrapper_invalidated"
+	}
+	switch strings.TrimSpace(r.ExitReason) {
+	case "fast_exit", "npm_launcher", "unverified_body", "survivors", "wrapper_invalidated", "unknown":
+		return strings.TrimSpace(r.ExitReason)
+	}
+	return ""
+}
+
 func exitedRecordToHerdrAgent(r store.ExitedAgent) herdrAgent {
 	thread, bare := codexTitleParts(r.Agent, r.Title, r.Cwd)
 	if r.ThreadTitle != "" {
 		thread = r.ThreadTitle
 	}
 	ag := herdrAgent{
-		PaneID:       r.PaneID,
-		PaneIndex:    cloneIntPtr(r.PaneIndex),
-		InstanceID:   r.InstanceID,
-		Agent:        r.Agent,
-		Name:         r.Name,
-		Status:       exitedRecordStatus(r),
-		Title:        r.Title,
-		ThreadTitle:  truncate(thread, 120),
-		BareTitle:    bare,
-		Cwd:          r.Cwd,
-		Session:      r.AgentSession,
-		Since:        r.ExitedAt,
-		Round:        r.Round,
-		TerminalID:   r.TerminalID,
-		Exited:       true,
-		ExitCode:     cloneIntPtr(r.ExitCode),
-		ExitSignal:   r.ExitSignal,
-		ExitReason:   r.ExitReason,
-		ExitAbnormal: r.ExitAbnormal,
+		PaneID:            r.PaneID,
+		PaneIndex:         cloneIntPtr(r.PaneIndex),
+		InstanceID:        r.InstanceID,
+		Agent:             r.Agent,
+		Name:              r.Name,
+		Status:            exitedRecordStatus(r),
+		Title:             r.Title,
+		ThreadTitle:       truncate(thread, 120),
+		BareTitle:         bare,
+		Cwd:               r.Cwd,
+		Session:           r.AgentSession,
+		Since:             r.ExitedAt,
+		Round:             r.Round,
+		TerminalID:        r.TerminalID,
+		Exited:            true,
+		ExitCode:          cloneIntPtr(r.ExitCode),
+		ExitSignal:        r.ExitSignal,
+		ExitReason:        r.ExitReason,
+		ExitUnknownReason: normalizeExitUnknownReason(r),
+		ExitAbnormal:      r.ExitAbnormal,
 	}
 	if r.ExitAbnormal {
 		if r.FailKind == "launch_failed" && r.ExitReason != "" {
@@ -1425,10 +1472,12 @@ func (m *exitedAgentManager) keptIDsForHost(ownerID, hostID int64) map[string]bo
 
 // tmuxPendingIdentity represents a pending tmux launch's process & server identity.
 type tmuxPendingIdentity struct {
-	ServerKey string // "<serverPID>" or "<serverPID>:<serverStart>"
-	PaneID    string
-	PanePID   int64
-	PaneStart int64
+	ServerKey  string // "<serverPID>" or "<serverPID>:<serverStart>"
+	PaneID     string
+	PanePID    int64
+	PaneStart  int64
+	ChildPID   int64
+	ChildStart int64
 }
 
 // tmuxRecordIdentity represents a tracked live pane, queued exit, or persisted
@@ -1508,6 +1557,14 @@ func tmuxPendingMatchesIdentity(pl tmuxPendingIdentity, cand tmuxRecordIdentity)
 			}
 		}
 	}
+	if pl.ChildPID > 0 && cand.ProcPID > 0 {
+		if cand.ProcPID != pl.ChildPID {
+			return false
+		}
+		if pl.ChildStart > 0 && cand.ProcStart > 0 && cand.ProcStart != pl.ChildStart {
+			return false
+		}
+	}
 	return true
 }
 
@@ -1518,14 +1575,20 @@ func tmuxPendingMatchesIdentity(pl tmuxPendingIdentity, cand tmuxRecordIdentity)
 // exit file arrived (N10, Review #4/#5), while strictly rejecting PID reuse
 // with a different start time or different server (R3-5 / #4).
 func (m *exitedAgentManager) findMatchingRecentForPane(ownerID, hostID int64, backend, serverKey, paneID string, panePID, paneStart, sinceMs int64) (string, bool) {
+	return m.findMatchingRecentForPaneWithChild(ownerID, hostID, backend, serverKey, paneID, panePID, paneStart, 0, 0, sinceMs)
+}
+
+func (m *exitedAgentManager) findMatchingRecentForPaneWithChild(ownerID, hostID int64, backend, serverKey, paneID string, panePID, paneStart, childPID, childStart, sinceMs int64) (string, bool) {
 	if m == nil || ownerID <= 0 || hostID <= 0 || paneID == "" {
 		return "", false
 	}
 	plID := tmuxPendingIdentity{
-		ServerKey: serverKey,
-		PaneID:    paneID,
-		PanePID:   panePID,
-		PaneStart: paneStart,
+		ServerKey:  serverKey,
+		PaneID:     paneID,
+		PanePID:    panePID,
+		PaneStart:  paneStart,
+		ChildPID:   childPID,
+		ChildStart: childStart,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

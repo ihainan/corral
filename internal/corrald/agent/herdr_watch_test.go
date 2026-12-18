@@ -24,6 +24,7 @@ type fakeLocalHerdr struct {
 
 	mu             sync.Mutex
 	snap           herdrSnapshot
+	rawSnapshot    json.RawMessage
 	failSnapshot   bool
 	onSnapshotFail func()
 	screen         string
@@ -90,6 +91,7 @@ func (f *fakeLocalHerdr) handleConn(c net.Conn) {
 		case "session.snapshot":
 			f.mu.Lock()
 			snap := f.snap
+			rawSnap := f.rawSnapshot
 			failSnap := f.failSnapshot
 			failHook := f.onSnapshotFail
 			f.mu.Unlock()
@@ -103,6 +105,20 @@ func (f *fakeLocalHerdr) handleConn(c net.Conn) {
 					failHook()
 				}
 				continue
+			}
+			if len(rawSnap) > 0 {
+				resp, _ := json.Marshal(map[string]any{
+					"id":     req.ID,
+					"result": map[string]any{"snapshot": rawSnap},
+				})
+				_, _ = c.Write(append(resp, '\n'))
+				continue
+			}
+			if snap.Workspaces == nil {
+				snap.Workspaces = []herdrWorkspace{}
+			}
+			if snap.Panes == nil {
+				snap.Panes = []herdrPane{}
 			}
 			resp, _ := json.Marshal(map[string]any{
 				"id":     req.ID,
@@ -1585,5 +1601,53 @@ func TestHerdrStatusMonitorBlockedIncludesLiveAgentPanes(t *testing.T) {
 	}
 	if len(gotChildBlocked.LivePanes) != 1 || gotChildBlocked.LivePanes[0].PaneID != "w1:p2" {
 		t.Fatalf("expected LivePanes=[w1:p2] after parent closed, got %+v", gotChildBlocked.LivePanes)
+	}
+}
+
+func TestP1_11_HerdrWatchRejectsIncompleteSnapshot(t *testing.T) {
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "ws"}},
+		Panes: []herdrPane{
+			{ID: "w1:p1", WorkspaceID: "w1", AgentStatus: "working", Agent: "claude"},
+		},
+	})
+	uid := uint32(os.Geteuid())
+	val := NewPathValidator(t.TempDir(), uid, "/proc")
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader("/proc")
+	exec := NewHerdrExecutor(uid, rd, val)
+	mon := newHerdrStatusMonitor(exec, rd, nil, nil, nil, 10*time.Millisecond, 10*time.Millisecond)
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"panes_null", `{"workspaces":[],"panes":null}`},
+		{"missing_panes", `{"workspaces":[]}`},
+		{"workspaces_null", `{"workspaces":null,"panes":[]}`},
+		{"missing_workspaces", `{"panes":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fh.mu.Lock()
+			fh.rawSnapshot = json.RawMessage(tc.raw)
+			fh.mu.Unlock()
+			snap, err := mon.fetchSnapshot(context.Background(), fh.sockPath)
+			if err == nil {
+				t.Fatalf("P1-11: expected error for %s, got snap=%+v", tc.name, snap)
+			}
+		})
+	}
+
+	// Valid empty workspaces + panes must succeed.
+	fh.mu.Lock()
+	fh.rawSnapshot = json.RawMessage(`{"workspaces":[],"panes":[]}`)
+	fh.mu.Unlock()
+	snap, err := mon.fetchSnapshot(context.Background(), fh.sockPath)
+	if err != nil {
+		t.Fatalf("P1-11: valid empty snapshot must succeed, got err=%v", err)
+	}
+	if snap == nil || snap.Panes == nil || snap.Workspaces == nil {
+		t.Fatalf("expected non-nil Panes and Workspaces slices, got %+v", snap)
 	}
 }

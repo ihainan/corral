@@ -112,7 +112,7 @@ func TestWrapperV9_PreflightAndBashExportedFunction(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(exitsDir, tok+".exit")); !os.IsNotExist(err) {
 					t.Fatalf("preflight failure must NOT write .exit")
 				}
-				dec := evaluateWrapperExit(lf.ShellPID, lf.ShellStart, lf.BootID, 0, "", false, &lf, nil)
+				dec := evaluateWrapperExit(lf.ShellPID, lf.ShellStart, lf.BootID, 0, 0, "", false, &lf, nil)
 				if !dec.Ready || !dec.ExitAbnormal || dec.FailKind != "launch_failed" || !strings.Contains(dec.ExitReason, "nonexistent_corral_agent") {
 					t.Fatalf("unexpected evaluateWrapperExit for launchfail: %+v", dec)
 				}
@@ -255,7 +255,7 @@ func TestWrapperV9_PathRVsPathQAdoptionMatrix(t *testing.T) {
 			}, nil, false, "exit_unknown"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				dec := evaluateWrapperExit(shellPID, shellStart, bootID, childPID, tc.verifiedKind, tc.invalidated, nil, tc.exitRec)
+				dec := evaluateWrapperExit(shellPID, shellStart, bootID, childPID, shellStart+10, tc.verifiedKind, tc.invalidated, nil, tc.exitRec)
 				if !dec.Ready {
 					t.Fatalf("expected Ready=true, got %+v", dec)
 				}
@@ -276,23 +276,27 @@ func TestWrapperV9_PathRVsPathQAdoptionMatrix(t *testing.T) {
 			agent   string
 			exe     string
 			cmdline string
+			ver     string
 			want    wrapperBodyClass
 		}{
-			{"claude_native_v2", "claude", "/home/dev/.local/share/claude/versions/2.1.76", "claude\x1f--model\x1fsonnet", wrapperBodyNative},
-			{"claude_unverified_v9_unknown", "claude", "/home/dev/.local/share/claude/versions/9.0.0", "claude", wrapperBodyUnknown},
-			{"claude_node_inprocess_cli_js", "claude", "/usr/bin/node", "node\x1f/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js", wrapperBodyNative},
-			{"codex_native_elf", "codex", "/home/dev/.local/bin/codex", "codex", wrapperBodyNative},
-			{"codex_npm_forwarding_launcher", "codex", "/usr/bin/node", "node\x1f/usr/lib/node_modules/@openai/codex/bin/codex.js", wrapperBodyLauncher},
-			{"codex_custom_shell_wrapper", "codex", "/usr/bin/dash", "/bin/sh\x1f/home/dev/bin/codex", wrapperBodyUnknown},
-			{"opencode_native", "opencode", "/home/dev/.local/bin/opencode", "opencode", wrapperBodyNative},
-			{"devin_native", "devin", "/home/dev/.local/bin/devin", "devin", wrapperBodyNative},
-			{"agy_native", "agy", "/home/dev/.local/bin/agy", "agy", wrapperBodyNative},
-			{"shell_interpreter_never_native", "claude", "/bin/bash", "bash\x1f-c\x1fclaude", wrapperBodyUnknown},
+			{"claude_native_v2", "claude", "/home/dev/.local/share/claude/versions/2.1.76", "claude\x1f--model\x1fsonnet", "", wrapperBodyNative},
+			{"claude_unverified_v9_unknown", "claude", "/home/dev/.local/share/claude/versions/9.0.0", "claude", "", wrapperBodyUnknown},
+			{"claude_node_inprocess_cli_js", "claude", "/usr/bin/node", "node\x1f/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js", "2.1.76", wrapperBodyNative},
+			{"claude_node_missing_ver_unknown", "claude", "/usr/bin/node", "node\x1f/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js", "", wrapperBodyUnknown},
+			{"codex_native_elf_versioned", "codex", "/home/dev/.local/bin/codex", "codex", "0.118.0", wrapperBodyNative},
+			{"codex_native_elf_no_ver_unknown", "codex", "/home/dev/.local/bin/codex", "codex", "", wrapperBodyUnknown},
+			{"codex_npm_forwarding_launcher", "codex", "/usr/bin/node", "node\x1f/usr/lib/node_modules/@openai/codex/bin/codex.js", "0.118.0", wrapperBodyLauncher},
+			{"codex_custom_shell_wrapper", "codex", "/usr/bin/dash", "/bin/sh\x1f/home/dev/bin/codex", "0.118.0", wrapperBodyUnknown},
+			{"opencode_native_versioned", "opencode", "/home/dev/.local/bin/opencode", "opencode", "0.9.0", wrapperBodyNative},
+			{"opencode_tmp_path_rejected", "opencode", "/tmp/opencode", "opencode", "0.9.0", wrapperBodyUnknown},
+			{"devin_native_versioned", "devin", "/home/dev/.local/bin/devin", "devin", "1.2.0", wrapperBodyNative},
+			{"agy_native_versioned", "agy", "/home/dev/.local/bin/agy", "agy", "1.2.0", wrapperBodyNative},
+			{"shell_interpreter_never_native", "claude", "/bin/bash", "bash\x1f-c\x1fclaude", "2.1.76", wrapperBodyUnknown},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				got := classifyWrapperChildBody(tc.agent, tc.exe, strings.Split(tc.cmdline, "\x1f"), "")
+				got := classifyWrapperChildBody(tc.agent, tc.exe, strings.Split(tc.cmdline, "\x1f"), tc.ver)
 				if got != tc.want {
-					t.Fatalf("classifyWrapperChildBody(%q, %q, %q) = %q, want %q", tc.agent, tc.exe, tc.cmdline, got, tc.want)
+					t.Fatalf("classifyWrapperChildBody(%q, %q, %q, %q) = %q, want %q", tc.agent, tc.exe, tc.cmdline, tc.ver, got, tc.want)
 				}
 			})
 		}
@@ -337,12 +341,14 @@ func TestWrapperV9_WatcherEndToEndLifecycle(t *testing.T) {
 			launchedAt: now.UnixMilli(), state: store.PendingStateRequested,
 		})
 
-		// Scan 1: sees .created + .claimed + live child probe (Path R native ELF codex).
+		// Scan 1: sees .created + .claimed + .child + .cpid + live child probe (Path R native ELF codex).
 		paneLine := strings.Join([]string{sock, "910", "$1", "dev", "1", "@1", "0", "main", "1", "0", "0", "%1", "0", "5100", "/dev/pts/1", "codex", "/home/dev/sample-project", "1", "0", "0", "devbox", "1700000000", "req-codex"}, us)
 		wrap1 := strings.Join([]string{
 			fmt.Sprintf("v9\tcreated\t%s\t%%1\t5100\t20000\t%s\t910\t1700000000\t19990\t%d\t/home/dev/.cache/corral/exits", tok, bootID, now.Unix()),
 			fmt.Sprintf("v9\tclaimed\t%s\t5100\t20000", tok),
-			fmt.Sprintf("v9\tcprobe\t%s\t5101\t5100\t20010\t/home/dev/.local/bin/codex\tcodex", tok),
+			fmt.Sprintf("v9\tchild\t%s\t5100\t20000\t%s\tcodex\t/home/dev/.local/bin/codex\t/home/dev/.local/bin/codex\t7f454c46\t-\t20005\t0.118.0", tok, bootID),
+			fmt.Sprintf("v9\tcpid\t%s\t5101", tok),
+			fmt.Sprintf("v9\tcprobe\t%s\t5101\t5100\t20010\t/home/dev/.local/bin/codex\tcodex\t20000\t%s\t0.118.0", tok, bootID),
 		}, "\n") + "\n"
 		scanIdx := 0
 		h.srv.tmuxWatch.scanFn = func(ctx context.Context, client *ssh.Client) ([]byte, error) {
@@ -452,7 +458,7 @@ func TestWrapperV9_WatcherEndToEndLifecycle(t *testing.T) {
 
 		// Because invalidated=true survived restart, exit MUST be unknown & non-abnormal (NO alert)!
 		recs := srv2.exitedAgents.listForOwner(context.Background(), uid)
-		if len(recs) != 1 || recs[0].ExitAbnormal || recs[0].ExitCode != nil || recs[0].Source != "wrapper:unknown" {
+		if len(recs) != 1 || recs[0].ExitAbnormal || recs[0].ExitCode != nil || recs[0].Source != "wrapper:unknown" || recs[0].ExitReason != "wrapper_invalidated" {
 			t.Fatalf("invalidated launch must record unknown non-abnormal exit after restart, got %+v", recs)
 		}
 	})
@@ -532,18 +538,28 @@ func TestWrapperV9_RealTmuxAllFiveAgentsAndSurvivors(t *testing.T) {
 	cacheDir := filepath.Join(subDir, "cache")
 	trigBase := filepath.Join(subDir, "trig")
 	fakeBin, env := makeRound3FakeEnv(t, subDir, cacheDir, trigBase)
-	t.Cleanup(registerWrapperWhitelistTestDir(fakeBin))
+	// Place native ELF test binaries under a versioned directory (like
+	// ~/.local/share/claude/versions/2.1.76) and symlink from fakeBin so P1-4
+	// strict version + realpath cross-checking exercises the real production path.
+	verDir := filepath.Join(subDir, "versions", "1.0.0")
+	if err := os.MkdirAll(verDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(registerWrapperWhitelistTestDir(verDir))
 
 	for _, kind := range []string{"claude", "codex", "devin", "opencode", "agy"} {
-		dst := filepath.Join(fakeBin, kind)
-		if err := os.Link(fakeAgentBin, dst); err != nil {
+		realDst := filepath.Join(verDir, kind)
+		if err := os.Link(fakeAgentBin, realDst); err != nil {
 			b, rerr := os.ReadFile(fakeAgentBin)
 			if rerr != nil {
 				t.Fatal(rerr)
 			}
-			if werr := os.WriteFile(dst, b, 0o755); werr != nil {
+			if werr := os.WriteFile(realDst, b, 0o755); werr != nil {
 				t.Fatal(werr)
 			}
+		}
+		if err := os.Symlink(realDst, filepath.Join(fakeBin, kind)); err != nil {
+			t.Fatal(err)
 		}
 	}
 	startRound3IsolatedTmuxServer(t, sockPath, env)
@@ -576,15 +592,17 @@ func TestWrapperV9_RealTmuxAllFiveAgentsAndSurvivors(t *testing.T) {
 			_ = setTrig.Run()
 
 			sessName := "v9-" + tc.kind
-			cmdStr := agentTmuxCmdWithSocket(sessName, subDir, tc.kind, "", agentStart{}, sockPath)
+			tok := fmt.Sprintf("c9all5%011d", len(tc.kind)*1000+tc.wantCode)
+			cmdStr := agentTmuxCmdWithSocket(sessName, subDir, tc.kind, "", agentStart{exitTok: tok}, sockPath)
 			run := exec.Command("/bin/sh", "-c", cmdStr)
 			run.Env = agentEnv
 			out, err := run.CombinedOutput()
-			if err != nil || !strings.Contains(string(out), "started") {
-				t.Fatalf("launch %s failed: %v\n%s", tc.kind, err, out)
+			proto, okP := parseTmuxWrapperProto(string(out), tok)
+			if err != nil || !okP || proto.Outcome != "started" {
+				t.Fatalf("launch %s failed: err=%v okP=%v proto=%+v\n%s", tc.kind, err, okP, proto, out)
 			}
 			created, ok := tmuxMadeWrapperCreated(string(out))
-			if !ok || created.Token == "" || created.ShellStart <= 0 || created.BootID == "" {
+			if !ok || created.Token != tok || created.ShellStart <= 0 || created.BootID == "" {
 				t.Fatalf("expected valid v9 created receipt for %s, got %+v\n%s", tc.kind, created, out)
 			}
 
@@ -608,15 +626,18 @@ func TestWrapperV9_RealTmuxAllFiveAgentsAndSurvivors(t *testing.T) {
 			if wb == nil || wb.Claimed == nil || wb.ChildProbe == nil {
 				t.Fatalf("%s: Path R cprobe did not observe live child, wb=%+v", tc.kind, wb)
 			}
-			if !wrapperBindingMatchesCreatedAndClaimed(&created, wb.Claimed) {
+			if !wrapperBindingMatchesCreatedAndClaimed(created.Token, &created, wb.Claimed) {
 				t.Fatalf("%s: created/claimed binding mismatch: created=%+v claimed=%+v", tc.kind, created, wb.Claimed)
 			}
 			if wb.ChildProbe.PPID != created.PanePID {
 				t.Fatalf("%s: expected cprobe ppid=%d (shell), got %d", tc.kind, created.PanePID, wb.ChildProbe.PPID)
 			}
-			cls := classifyWrapperChildBody(tc.kind, wb.ChildProbe.ExeReal, wb.ChildProbe.Cmdline, "")
+			if wb.ChildMeta == nil {
+				t.Fatalf("%s: expected .child metadata alongside live cprobe", tc.kind)
+			}
+			cls := verifyWrapperChildBodyWithMeta(tc.kind, wb.ChildProbe, wb.ChildMeta)
 			if cls != wrapperBodyNative {
-				t.Fatalf("%s: expected Path R native body, got %q (exe=%q cmd=%q)", tc.kind, cls, wb.ChildProbe.ExeReal, wb.ChildProbe.Cmdline)
+				t.Fatalf("%s: expected Path R native body, got %q (exe=%q cmd=%q meta=%+v)", tc.kind, cls, wb.ChildProbe.ExeReal, wb.ChildProbe.Cmdline, wb.ChildMeta)
 			}
 
 			// Verify live agent recognition via matchTmuxPaneProcs finds the agent under sh wrapper!
@@ -698,7 +719,7 @@ func TestWrapperV9_RealTmuxAllFiveAgentsAndSurvivors(t *testing.T) {
 			if finalWB == nil || finalWB.Exit == nil {
 				t.Fatalf("%s: timed out waiting for .exit file", tc.kind)
 			}
-			dec := evaluateWrapperExit(created.PanePID, created.ShellStart, created.BootID, wb.ChildProbe.ChildPID, cls, false, finalWB.LaunchFail, finalWB.Exit)
+			dec := evaluateWrapperExit(created.PanePID, created.ShellStart, created.BootID, wb.ChildProbe.ChildPID, wb.ChildProbe.ChildStart, cls, false, finalWB.LaunchFail, finalWB.Exit)
 			if !dec.Ready || dec.ExitCode == nil || *dec.ExitCode != tc.wantCode || dec.ExitAbnormal != tc.wantAbn {
 				t.Fatalf("%s: Path R evaluateWrapperExit = %+v, want code=%d abnormal=%v (exit=%+v)",
 					tc.kind, dec, tc.wantCode, tc.wantAbn, finalWB.Exit)
@@ -753,7 +774,7 @@ func TestWrapperV9_RealTmuxAllFiveAgentsAndSurvivors(t *testing.T) {
 		if exRec.Survivors != "1" {
 			t.Fatalf("expected survivors=1 when foreground-group child survived, got %+v raw=%q", exRec, string(exBytes))
 		}
-		dec := evaluateWrapperExit(exRec.ShellPID, exRec.ShellStart, exRec.BootID, exRec.ChildPID, wrapperBodyNative, false, nil, &exRec)
+		dec := evaluateWrapperExit(exRec.ShellPID, exRec.ShellStart, exRec.BootID, exRec.ChildPID, exRec.ShellStart+1, wrapperBodyNative, false, nil, &exRec)
 		if dec.ExitAbnormal || dec.ExitCode != nil || dec.FailKind != "exit_unknown" {
 			t.Fatalf("survivors=1 MUST downgrade to unknown non-abnormal exit, got %+v", dec)
 		}

@@ -331,6 +331,13 @@ func convoLocateTmuxAllWithSocketAndExitsTokens(tmuxSocketPath string, withExits
 	return convoLocateWithSessionExitsTokens("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readTokens, deleteTokens)
 }
 
+func convoLocateTmuxAllWithSocketAndExitsTokenSpecs(tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
+	if !isValidTmuxSocket(tmuxSocketPath) {
+		tmuxSocketPath = ""
+	}
+	return convoLocateWithSessionExitsTokenSpecs("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens)
+}
+
 // tmuxCheckPaneCommand performs a lightweight read-only check of one tmux
 // pane's server PID, session ID, TTY, and title without scanning /proc.
 func tmuxCheckPaneCommand(socketPath, tmuxName, boundID, boundServerPID, pane string) string {
@@ -511,6 +518,17 @@ func convoLocateWithSession(mode, tmuxName, tmuxPane, times, only, tmuxSessionID
 }
 
 func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readTokens, deleteTokens []string) string {
+	var rSpecs, dSpecs []wrapperTokenSpec
+	for _, t := range readTokens {
+		rSpecs = append(rSpecs, wrapperTokenSpec{Token: t})
+	}
+	for _, t := range deleteTokens {
+		dSpecs = append(dSpecs, wrapperTokenSpec{Token: t})
+	}
+	return convoLocateWithSessionExitsTokenSpecs(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath, withExits, rSpecs, dSpecs, readTokens)
+}
+
+func convoLocateWithSessionExitsTokenSpecs(mode, tmuxName, tmuxPane, times, only, tmuxSessionID, tmuxServerPID, tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
 	deadFmt := `#{pane_dead}`
 	startTimeFmt := ""
 	exitsCollect := ""
@@ -519,7 +537,7 @@ func convoLocateWithSessionExitsTokens(mode, tmuxName, tmuxPane, times, only, tm
 		deadFmt = `#{?pane_dead,1:#{pane_dead_status}:#{pane_dead_signal},0}`
 		startTimeFmt = `${us}#{start_time}`
 		panesKey = "tmuxpanes_v2"
-		if sn := tmuxReadExitTokensSnippet(readTokens, deleteTokens); sn != "" {
+		if sn := wrapperReadAndProbeTokenSpecsSnippet(readSpecs, deleteSpecs, keepTokens); sn != "" {
 			exitsCollect = "\n" + sn
 		}
 	}
@@ -1250,6 +1268,7 @@ exit 0`
 type convoProc struct {
 	pid, start  int64
 	fg          bool  // in front on its terminal: what is typed there reaches it
+	fgKnown     bool  // true when /proc scan explicitly reported fg=0 or fg=1 (P1-12)
 	started     int64 // when it started, unix milliseconds (0 when not known; within the second the host's boot time is known to)
 	wrote       int64 // when its log was last written, unix milliseconds (0: not known)
 	wroteTold   bool  // wrote is its last record's time (not the file's)
@@ -1611,6 +1630,7 @@ func parseConvoLocate(out string) (l convoLocated) {
 				p.start, _ = strconv.ParseInt(v, 10, 64)
 			case "fg":
 				p.fg = v == "1"
+				p.fgKnown = true
 			case "btime":
 				btime, _ = strconv.ParseInt(v, 10, 64)
 			case "hz":

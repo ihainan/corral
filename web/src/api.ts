@@ -867,6 +867,7 @@ export interface HerdrAgent {
   exited?: boolean
   exit_code?: number
   exit_signal?: string
+  exit_unknown_reason?: string
   exit_abnormal?: boolean
   // Claude Code: the model its last turn read was answered by (once one has been read).
   model?: string

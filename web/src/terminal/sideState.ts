@@ -141,7 +141,10 @@ export function reconcileAgentStatus(input: ReconcileStatusInput): ReconcileStat
   const defaultSince = input.bg ? (input.bgSince ?? input.herdrSince) : input.herdrSince
 
   if (input.herdrExited) {
-    const abnormal = !!input.herdrExitAbnormal || !!input.convoExitAbnormal
+    // N2: When the backend explicitly classifies the exited instance, treat its
+    // normal/unknown vs abnormal verdict as authoritative; never OR-merge stale
+    // conversation-log abnormal state onto a backend-confirmed non-abnormal exit.
+    const abnormal = !!input.herdrExitAbnormal
     if (abnormal) {
       // Abnormal exit stays in "Needs you" ('done') with Error tag until viewed/marked read ('idle').
       const seen = input.herdrRawStatus === 'idle' || input.herdrStatus === 'idle' || !!input.abnormalExitSeen

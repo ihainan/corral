@@ -52,6 +52,7 @@ export interface ConvoListRow {
   exitAbnormal?: boolean // (abnormal exit: non-zero exit code / signal / crash -> stays in Needs you with Error tag until read)
   exitCode?: number
   exitSignal?: string
+  exitUnknownReason?: string
   interrupted?: boolean // (latest ended turn was interrupted by the user: show "已中断" instead of "已完成")
   glance?: () => string // (what it is at — the step under way, or how its answer begins —, read only when its card is shown: doc UI item 9, 11-24)
   cmds?: RowCmds // (its turn over: commands it left running in the background)

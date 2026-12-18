@@ -133,7 +133,7 @@ func TestWatcherLogsFailuresAndRecovery(t *testing.T) {
 					// Fail snapshot by closing without reply.
 					return
 				}
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 			case "events.subscribe":
 				cur := attempt.Load()
 				if cur == 2 || cur == 3 {
@@ -283,7 +283,7 @@ func TestWatcherLogsBusyOnPostSubscribeRefresh(t *testing.T) {
 			}
 			switch req.Method {
 			case "session.snapshot":
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
 				select {
@@ -409,7 +409,7 @@ func TestWatcherLogsStreamBreak(t *testing.T) {
 			}
 			switch req.Method {
 			case "session.snapshot":
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
 				if subCalls.Add(1) == 1 {
@@ -509,9 +509,9 @@ func TestWatcherPaneSetChangeDoesNotLog(t *testing.T) {
 			switch req.Method {
 			case "session.snapshot":
 				if snapCalls.Add(1) == 1 {
-					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 				} else {
-					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"},{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"},{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 				}
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
@@ -602,7 +602,7 @@ func TestWatcherPaneSetChangeFastBackoffDoesNotLog(t *testing.T) {
 				var b strings.Builder
 				b.WriteString(`{"id":"`)
 				b.WriteString(req.ID)
-				b.WriteString(`","result":{"snapshot":{"version":"0.8.0","panes":[`)
+				b.WriteString(`","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[`)
 				for i := 1; i <= paneCount; i++ {
 					if i > 1 {
 						b.WriteByte(',')
@@ -710,7 +710,7 @@ func TestWatcherPaneSetChangeLegacyFallbackFastBackoffDoesNotLog(t *testing.T) {
 				var b strings.Builder
 				b.WriteString(`{"id":"`)
 				b.WriteString(req.ID)
-				b.WriteString(`","result":{"snapshot":{"version":"0.7.0","panes":[`)
+				b.WriteString(`","result":{"snapshot":{"version":"0.7.0","workspaces":[{"workspace_id":"w1"}],"panes":[`)
 				for i := 1; i <= paneCount; i++ {
 					if i > 1 {
 						b.WriteByte(',')
@@ -819,9 +819,9 @@ func TestWatcherPaneSetChangeAwaitTimeoutReportsBusy(t *testing.T) {
 			switch req.Method {
 			case "session.snapshot":
 				if desiredPanes.Load() == 1 {
-					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 				} else {
-					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"},{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"},{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 				}
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
@@ -975,9 +975,9 @@ func TestWatcherPaneSetChangeCancelStopsAwait(t *testing.T) {
 			switch req.Method {
 			case "session.snapshot":
 				if desiredPanes.Load() == 1 {
-					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 				} else {
-					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"},{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"},{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 				}
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
@@ -1104,7 +1104,7 @@ func TestWatcherReconnectAfterStreamBreakDoesNotAwaitSlot(t *testing.T) {
 			}
 			switch req.Method {
 			case "session.snapshot":
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
 				if subCalls.Add(1) == 1 {
@@ -1312,7 +1312,7 @@ func TestWatcherNotBlockedWhenAuxQuotaFull(t *testing.T) {
 				if snapCalls.Add(1) >= 2 {
 					status = StatusBlocked
 				}
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1","agent_status":"` + status + `"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1","agent_status":"` + status + `"}]}}}` + "\n"))
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
 				subOnce.Do(func() { close(subReady) })
@@ -1424,14 +1424,14 @@ func TestWatcherRefreshTransientFailureRecoversWithoutLost(t *testing.T) {
 			case "session.snapshot":
 				n := snapCalls.Add(1)
 				if n == 1 {
-					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1","agent_status":"working"}]}}}` + "\n"))
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1","agent_status":"working"}]}}}` + "\n"))
 					return
 				}
 				if fc.now().Sub(t0) < 5*time.Second {
 					// Fail refresh for the first 5 simulated seconds.
 					return
 				}
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1","agent_status":"blocked"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1","agent_status":"blocked"}]}}}` + "\n"))
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
 				subOnce.Do(func() { close(subReady) })
@@ -1565,7 +1565,7 @@ func TestWatcherRefreshFailsPast20sTriggersLost(t *testing.T) {
 			case "session.snapshot":
 				n := snapCalls.Add(1)
 				if n == 1 || lostCalls.Load() > 0 {
-					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+					_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 					return
 				}
 				// Keep failing refresh until OnLost has fired.
@@ -1711,7 +1711,7 @@ func TestWatcherStreamBreakDuringRefreshRetryTriggersLostImmediately(t *testing.
 					// Fail the first post-subscribe refresh so watcher enters retry wait.
 					return
 				}
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
 				if subCalls.Add(1) == 1 {
@@ -1817,7 +1817,7 @@ func TestWatcherDisconnectAndReconnectHooks(t *testing.T) {
 			}
 			switch req.Method {
 			case "session.snapshot":
-				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"snapshot":{"version":"0.8.0","workspaces":[{"workspace_id":"w1"}],"panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"t1"}]}}}` + "\n"))
 			case "events.subscribe":
 				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"ok":true}}` + "\n"))
 				_, _ = io.Copy(io.Discard, r)

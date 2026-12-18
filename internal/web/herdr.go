@@ -121,12 +121,13 @@ type herdrAgent struct {
 	// leaves "Needs you", marked "Exited" in normal list; abnormal exit -> stays
 	// in "Needs you" with "Error" tag until viewed/marked read, then stays in
 	// normal list marked "Exited" with abnormal detail).
-	InstanceID   string `json:"instance_id,omitempty"`
-	Exited       bool   `json:"exited,omitempty"`
-	ExitCode     *int   `json:"exit_code,omitempty"`
-	ExitSignal   string `json:"exit_signal,omitempty"`
-	ExitReason   string `json:"-"` // server-internal exit reason preserved across summarize -> decorateExits
-	ExitAbnormal bool   `json:"exit_abnormal,omitempty"`
+	InstanceID        string `json:"instance_id,omitempty"`
+	Exited            bool   `json:"exited,omitempty"`
+	ExitCode          *int   `json:"exit_code,omitempty"`
+	ExitSignal        string `json:"exit_signal,omitempty"`
+	ExitReason        string `json:"-"` // server-internal exit reason preserved across summarize -> decorateExits
+	ExitUnknownReason string `json:"exit_unknown_reason,omitempty"`
+	ExitAbnormal      bool   `json:"exit_abnormal,omitempty"`
 	// Tmux-only metadata (omitted for herdr panes): pane index inside its
 	// window and the pane's foreground command (`pane_current_command`).
 	PaneIndex  *int   `json:"pane_index,omitempty"`
@@ -195,6 +196,7 @@ type herdrSummary struct {
 	// reconciliation (never serialized).
 	snapEventSeq    uint64
 	hasSnapEventSeq bool
+	incompleteSnap  bool // true when snapshot lacked panes or workspaces (P1-11)
 	serverLifecycle string
 	shellPanes      map[string]string // paneID -> terminalID for live panes with no running agent
 }
@@ -388,6 +390,7 @@ func summarize(session string, s *herdr.Snapshot, times *agentTimes, old bool, e
 		Workspaces:      []herdrWorkspace{},
 		snapEventSeq:    s.EventSeq,
 		hasSnapEventSeq: s.HasEventSeq || s.EventSeq > 0,
+		incompleteSnap:  s.Panes == nil || s.Workspaces == nil,
 		serverLifecycle: srvLife,
 	}
 	idx := map[string]int{}
@@ -2121,26 +2124,29 @@ func (h *herdrSockets) decorateExitsWithServer(s *Server, sessionID string, sum 
 
 	// Any previously active instance whose stable pane is no longer live in this snapshot
 	// transitions to exited (pane moves kept the same stable pane in liveStable, so zero false exits).
-	for stable, act := range t.active {
-		if liveStable[stable] {
-			continue
-		}
-		delete(t.active, stable)
-		retShell := shellStable[stable] || shellStable["pane:"+act.paneID]
-		if retShell {
-			t.returnedToShell[stable] = true
-		}
-		wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
-		abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
-		agCopy := act.lastAgent
-		ex, changed := t.mergeExitLocked(
-			act.instanceID, stable, act.procPID, act.procStart, act.paneID, act.terminalID,
-			act.wsID, act.wsLabel, act.wsNum, &agCopy,
-			nil, "", "", abnormal, failKind, conf, "herdr:inferred",
-			t.eventSeq, paneMinRound(act.paneID, act.round), nowMs, retShell,
-		)
-		if changed && t.scope.ownerID > 0 && t.scope.hostID > 0 {
-			toPersist = append(toPersist, t.toStoreRecordLocked(ex))
+	// P1-11: Never infer exits from an incomplete snapshot missing panes or workspaces.
+	if !sum.incompleteSnap {
+		for stable, act := range t.active {
+			if liveStable[stable] {
+				continue
+			}
+			delete(t.active, stable)
+			retShell := shellStable[stable] || shellStable["pane:"+act.paneID]
+			if retShell {
+				t.returnedToShell[stable] = true
+			}
+			wasActive := act.status == herdr.StatusWorking || act.status == herdr.StatusBlocked
+			abnormal, failKind, conf := classifyAgentExitDetailed(nil, "", "", wasActive)
+			agCopy := act.lastAgent
+			ex, changed := t.mergeExitLocked(
+				act.instanceID, stable, act.procPID, act.procStart, act.paneID, act.terminalID,
+				act.wsID, act.wsLabel, act.wsNum, &agCopy,
+				nil, "", "", abnormal, failKind, conf, "herdr:inferred",
+				t.eventSeq, paneMinRound(act.paneID, act.round), nowMs, retShell,
+			)
+			if changed && t.scope.ownerID > 0 && t.scope.hostID > 0 {
+				toPersist = append(toPersist, t.toStoreRecordLocked(ex))
+			}
 		}
 	}
 

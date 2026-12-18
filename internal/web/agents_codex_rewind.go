@@ -56,10 +56,29 @@ type tmuxRewindPane struct {
 
 // tmuxCopyCodexSh: the script printing "<pid> <start> <fork argument>" of
 // the Codex of the pane whose process is pp (see tmuxRewindPane).
-// Walks up to 4 levels of descendant processes so wrapper-shell structures
-// (sh -> codex or sh -> node -> codex) are handled identically to direct exec,
-// while still refusing ambiguity if multiple codex processes exist in the subtree.
-func tmuxCopyCodexSh(pp string) string {
+// When exitedAgentsOn is false (N1: Flag-OFF parity), keeps the baseline 1-level
+// child scan. When exitedAgentsOn is true, walks up to 4 levels of descendants
+// so v9 wrapper-shell trees (sh -> codex or sh -> node -> codex) are handled
+// identically while refusing ambiguity if multiple codex processes exist.
+func tmuxCopyCodexSh(pp string, exitedAgentsOn bool) string {
+	if !exitedAgentsOn {
+		return `pp=` + sshx.QuoteShell(pp) + `
+start_of() { s=$(tr '\n' ' ' <"/proc/$1/stat" 2>/dev/null) || return 1; r=${s##*) }; printf '%s' "$r" | cut -d' ' -f20; }
+pid=
+if [ "$(head -c 16 "/proc/$pp/comm" 2>/dev/null)" = codex ]; then pid=$pp
+else
+  for c in $(cat /proc/$pp/task/*/children 2>/dev/null); do
+    if [ "$(head -c 16 "/proc/$c/comm" 2>/dev/null)" = codex ]; then
+      [ -z "$pid" ] || exit 3 # (two: not guessed between)
+      pid=$c
+    fi
+  done
+fi
+[ -n "$pid" ] || exit 3
+st=$(start_of "$pid") || exit 3
+printf '%s %s ' "$pid" "$st"
+tr '\0' '\001' <"/proc/$pid/cmdline" 2>/dev/null | awk -v want=fork '` + codexArgsAwk + `'`
+	}
 	return `pp=` + sshx.QuoteShell(pp) + `
 start_of() { s=$(tr '\n' ' ' <"/proc/$1/stat" 2>/dev/null) || return 1; r=${s##*) }; printf '%s' "$r" | cut -d' ' -f20; }
 pid=
@@ -91,8 +110,8 @@ tr '\0' '\001' <"/proc/$pid/cmdline" 2>/dev/null | awk -v want=fork '` + codexAr
 
 // tmuxCopyCodex: the pane's Codex (see tmuxRewindPane), started as the copy
 // of src ("codex fork <src>"): set in p; false where not found so.
-func tmuxCopyCodex(ctx context.Context, p *tmuxRewindPane, src string) bool {
-	cmd := tmuxCopyCodexSh(p.panePID)
+func tmuxCopyCodex(ctx context.Context, p *tmuxRewindPane, src string, exitedAgentsOn bool) bool {
+	cmd := tmuxCopyCodexSh(p.panePID, exitedAgentsOn)
 	var out []byte
 	var err error
 	for i := 0; i < 10 && ctx.Err() == nil; i++ {

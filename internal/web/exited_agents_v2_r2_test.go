@@ -1176,15 +1176,17 @@ func TestR2_Stress_DeadPaneWaitsForStatusReadyBeforeUnknown(t *testing.T) {
 		t.Fatalf("v9: dead pane without status must degrade to non-abnormal exit_unknown (no alert), got %+v", ex1)
 	}
 
-	// Scan 2 (t=+1s): explicit DeadStatus=0 arrives -> monotonic merge upgrades to exit_code=0 (normal).
+	// Scan 2 (t=+1s): user remain-on-exit populates DeadStatus=0; per P1-6 (v9 §1/§2),
+	// pane_dead_status is the wrapper shell's exit code and MUST NOT upgrade tmux:dead_pane
+	// to an explicit exit code (only verified wrapper Path R / legacy hook files may).
 	c0 := 0
 	deadWithCode0 := deadNoMeta
 	deadWithCode0.DeadStatus = &c0
 	t2 := now.Add(time.Second)
 	tr.applyScanFull("dev", "$1", "970", "/home/dev/t.sock", []tmuxPaneRecord{deadWithCode0}, map[string]*convoProc{}, nil, t2.UnixMilli(), t2, nil, nil, nil, nil)
 	ex := tr.exited[inst]
-	if ex == nil || ex.exitCode == nil || *ex.exitCode != 0 || ex.exitAbnormal {
-		t.Fatalf("expected monotonic upgrade to exit_code=0 once explicit status arrived, got %+v", ex)
+	if ex == nil || ex.exitCode != nil || ex.exitAbnormal || ex.confidence >= exitConfExplicit {
+		t.Fatalf("P1-6: remain-on-exit pane_dead_status must NOT upgrade dead_pane to explicit exit, got %+v", ex)
 	}
 }
 

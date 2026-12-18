@@ -366,11 +366,14 @@ func TestRound5_F2_FlagOnShStartupDelayedExitAndSigtermReportFailure(t *testing.
 			run.Env = env
 			out, err := run.CombinedOutput()
 			if tc.wantFail {
-				if err == nil {
-					t.Fatalf("%s: expected startup failure, got success:\n%s", tc.name, out)
+				// P1-1 (v9 §1): Path Q immediate exit 7 exits 0 with strict protocol
+				// outcome=exited_fast (unknown exit, no alert), NOT start_failed!
+				if err != nil {
+					t.Fatalf("%s: P1-1 Path Q fast exit must exit 0 with exited_fast, got err=%v:\n%s", tc.name, err, out)
 				}
-				if !strings.HasPrefix(strings.TrimSpace(string(out)), "exited") {
-					t.Fatalf("%s: expected output starting with 'exited', got err=%v out=%q", tc.name, err, string(out))
+				proto, ok := parseTmuxWrapperProto(string(out), "")
+				if !ok || proto.Outcome != "exited_fast" {
+					t.Fatalf("%s: expected strict protocol outcome=exited_fast, got ok=%v proto=%+v out=%q", tc.name, ok, proto, string(out))
 				}
 				return
 			}

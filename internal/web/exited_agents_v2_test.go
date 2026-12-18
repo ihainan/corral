@@ -49,15 +49,16 @@ func TestV2_01_R3_2_LaunchInterruptedDoesNotLeaveDeadPane(t *testing.T) {
 		}
 		startRound3IsolatedTmuxServer(t, sockPath, env)
 
-		cmdStr := agentTmuxCmdWithSocket("sess-r32a", subDir, "codex", "", agentStart{}, sockPath)
+		cmdStr := agentTmuxCmdWithSocket("sess-r32a", subDir, "codex", "", agentStart{exitTok: "c9r32a11122233344"}, sockPath)
 		run := exec.Command("/bin/sh", "-c", cmdStr)
 		run.Env = env
 		out, err := run.CombinedOutput()
-		if err == nil {
-			t.Fatalf("expected startup failure, got success:\n%s", out)
+		if err != nil {
+			t.Fatalf("P1-1: Path Q fast exit 7 must exit 0 with exited_fast protocol receipt (not start_failed), got err=%v:\n%s", err, out)
 		}
-		if !strings.Contains(string(out), "exited") {
-			t.Fatalf("expected 'exited' in startup failure output:\n%s", string(out))
+		proto, ok := parseTmuxWrapperProto(string(out), "c9r32a11122233344")
+		if !ok || proto.Outcome != "exited_fast" {
+			t.Fatalf("P1-1: expected strict protocol outcome=exited_fast, got ok=%v proto=%+v\n%s", ok, proto, string(out))
 		}
 		// Under v9 wrapper (no remain-on-exit), the pane must close naturally without leaving a dead pane.
 		deadline := time.Now().Add(5 * time.Second)
@@ -203,15 +204,14 @@ func TestV2_07_N2_StartupExitPreservesUserRemainOnExit(t *testing.T) {
 			run := exec.Command("/bin/sh", "-c", cmdStr)
 			run.Env = env
 			out, err := run.CombinedOutput()
-			if err == nil {
-				t.Fatalf("expected startup failure, got success:\n%s", out)
+			// P1-1 (v9 §1): Path Q fast exit exits 0 with strict protocol outcome=exited_fast
+			// while NEVER touching or killing the user's remain-on-exit dead pane.
+			if err != nil {
+				t.Fatalf("P1-1: Path Q fast exit must exit 0 with exited_fast, got err=%v:\n%s", err, out)
 			}
-			if !strings.Contains(string(out), "exited") {
-				t.Fatalf("expected 'exited' in startup failure output, got:\n%s", out)
-			}
-			exitErr, ok := err.(*exec.ExitError)
-			if !ok || (exitErr.ExitCode() != 3 && exitErr.ExitCode() != 4) {
-				t.Fatalf("startup exit code = %v, want 3 or 4\nout:\n%s", err, out)
+			proto, ok := parseTmuxWrapperProto(string(out), "")
+			if !ok || proto.Outcome != "exited_fast" {
+				t.Fatalf("P1-1: expected strict protocol outcome=exited_fast, got ok=%v proto=%+v\n%s", ok, proto, out)
 			}
 
 			// Wait for wrapper shell to finish exiting so tmux applies user's remain-on-exit rule.
@@ -1160,12 +1160,14 @@ func TestV2_04_R3_6_StaleSeenDoesNotClearNewDeadPaneCrash(t *testing.T) {
 				}
 			}
 
-			// Scan 3: pane becomes dead with exit code 7!
+			// Scan 3: pane becomes dead with explicit exit code 7 (via exit file, P1-6)!
 			c7 := 7
 			deadPane := livePane
 			deadPane.PaneDead = true
-			deadPane.DeadStatus = &c7
-			resDead := tr.applyScanFull("dev", "$1", "600", sock, []tmuxPaneRecord{deadPane}, map[string]*convoProc{}, nil, now.Unix()+25, now.Add(25*time.Second), alloc, nil, nil, nil)
+			ef := map[string]tmuxExitFileRecord{
+				tmuxPaneMatchKey("600", "%1"): {ServerPID: "600", PaneID: "%1", PanePID: 6001, ExitCode: &c7},
+			}
+			resDead := tr.applyScanFull("dev", "$1", "600", sock, []tmuxPaneRecord{deadPane}, map[string]*convoProc{}, nil, now.Unix()+25, now.Add(25*time.Second), alloc, nil, nil, ef)
 			if len(resDead.exitedPersists) != 1 {
 				t.Fatalf("expected 1 exited persist from dead pane, got %d", len(resDead.exitedPersists))
 			}

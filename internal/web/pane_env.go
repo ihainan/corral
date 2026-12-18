@@ -771,6 +771,45 @@ case "$fg" in
         fi
       done
     fi
+    # P1-12: Under the v9 wrapper shell, the wrapper sh is the foreground
+    # process group leader (pid == pane_pid == fg) and the agent runs as its
+    # child/descendant in the same foreground process group. Descend within
+    # pgrp == fg to prefer the non-shell agent child's environ (CODEX_HOME,
+    # CLAUDE_CONFIG_DIR, etc.), while leaving interactive bash at prompt intact.
+    if [ "$pid" = "$pane_pid" ] && [ "$pid" = "$fg" ]; then
+      pcomm=$(tr -d '\n\r' <"/proc/$pid/comm" 2>/dev/null | head -c 32)
+      case "$pcomm" in
+        sh|dash|ash|bash)
+          frontier=$pid
+          depth=0
+          found_child=""
+          while [ -n "$frontier" ] && [ "$depth" -lt 4 ] && [ -z "$found_child" ]; do
+            next=""
+            for p in $frontier; do
+              for c in $(cat /proc/$p/task/*/children 2>/dev/null); do
+                [ -e "/proc/$c/environ" ] || continue
+                cpg=$(sed 's/.*) //' "/proc/$c/stat" 2>/dev/null | cut -d' ' -f3)
+                [ "$cpg" = "$fg" ] || continue
+                ccomm=$(tr -d '\n\r' <"/proc/$c/comm" 2>/dev/null | head -c 32)
+                case "$ccomm" in
+                  sh|dash|ash|bash)
+                    next="$next $c"
+                    ;;
+                  *)
+                    found_child=$c
+                    break
+                    ;;
+                esac
+              done
+              [ -n "$found_child" ] && break
+            done
+            frontier=$next
+            depth=$((depth + 1))
+          done
+          [ -n "$found_child" ] && pid=$found_child
+          ;;
+      esac
+    fi
     ;;
 esac
 if [ ! -e "/proc/$pid/environ" ]; then

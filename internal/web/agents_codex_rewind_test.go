@@ -136,7 +136,7 @@ func TestTmuxCopyCodexSh(t *testing.T) {
 	}
 	const id = "01a1e301-0b3e-7b40-8617-af7d350a7eb7"
 	run := func(pp int) string {
-		out, _ := exec.Command("sh", "-c", tmuxCopyCodexSh(strconv.Itoa(pp))).Output()
+		out, _ := exec.Command("sh", "-c", tmuxCopyCodexSh(strconv.Itoa(pp), false)).Output()
 		return strings.TrimSpace(string(out))
 	}
 	// Itself: codex -c 'sleep 5' fork <id> (sh takes "fork" and id as $0, $1).

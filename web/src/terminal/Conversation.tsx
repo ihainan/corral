@@ -171,6 +171,8 @@ export interface ConvoAgent {
   interrupted?: boolean // latest ended turn was interrupted by the user
   exited?: boolean // latest ended turn is an explicit exit (/exit, /quit, Goodbye!) or process exit
   exitAbnormal?: boolean // process exited abnormally (non-zero exit code / signal / crash / launch failed)
+  exitUnknown?: boolean // exited-agents flag ON and exit code/signal unavailable (never set when flag OFF)
+  exitUnknownReason?: string // structured unknown exit reason (fast_exit / npm_launcher / unverified_body / survivors / wrapper_invalidated)
   exitCode?: number
   exitSignal?: string
   since?: number // reconciled status-change timestamp (shared with sidebar row)
@@ -2261,10 +2263,12 @@ export function ConversationView({
     if (shouldHideConvoNoneForAsk(convo.reason, !!ask, pending.length)) {
       body = null
     } else if (agent?.exited) {
-      const exitedUnknown = !agent.exitAbnormal && agent.exitCode === undefined && !agent.exitSignal
+      const exitedUnknown = !!agent.exitUnknown
       const exitedBody = agent.exitAbnormal
         ? (agent.failed ? failedWhy(agent.failed) : '') || t('convo.failed.exit_unknown')
-        : t(exitedUnknown ? 'agents.exitedUnknownSend' : 'agents.exitedSend')
+        : exitedUnknown
+          ? t('agents.exitedUnknownSendWithReason', { reason: unknownExitWhy(agent.exitUnknownReason) })
+          : t('agents.exitedSend')
       body = (
         <ConvoEmptyState
           icon={<AgentIcon program={stateProgram} size={40} />}
@@ -2450,10 +2454,9 @@ export function ConversationView({
   const bgCoveredByRunningStrip = headerBgBadge.allLiveCoveredByStrip
   let status = ''
   if (agent && barDisplay) {
-    const exitedStatusKey: I18nKey =
-      !agent.exitAbnormal && agent.exitCode === undefined && !agent.exitSignal
-        ? 'convo.status.exitedUnknown'
-        : 'convo.status.exited'
+    const exitedLabel = agent.exitUnknown
+      ? t('convo.status.exitedUnknownWithReason', { reason: unknownExitWhy(agent.exitUnknownReason) })
+      : t('convo.status.exited')
     if (answered && waits) {
       status = t('convo.answered')
     } else if (barDisplay.primary === 'blocked') {
@@ -2463,7 +2466,7 @@ export function ConversationView({
     } else if (barDisplay.primary === 'stale') {
       status = t('convo.status.bgStale')
     } else if (barDisplay.primary === 'done') {
-      status = t(agent.exited ? exitedStatusKey : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.done')
+      status = agent.exited ? exitedLabel : t(agent.interrupted ? 'convo.status.interrupted' : 'convo.status.done')
     } else if (barDisplay.primary === 'working') {
       status = t(
         compacting && working
@@ -2478,15 +2481,13 @@ export function ConversationView({
       status =
         agent.exited && agent.exitAbnormal
           ? failedWhy(agent.failed || 'exit_unknown')
-          : t(agent.exited ? exitedStatusKey : agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
+          : agent.exited
+            ? exitedLabel
+            : t(agent.interrupted ? 'convo.status.interrupted' : 'convo.status.idle')
     } else {
-      status = t(
-        agent.exited
-          ? exitedStatusKey
-          : agent.interrupted
-            ? 'convo.status.interrupted'
-            : (`convo.status.${effectiveStatus}` as I18nKey),
-      )
+      status = agent.exited
+        ? exitedLabel
+        : t(agent.interrupted ? 'convo.status.interrupted' : (`convo.status.${effectiveStatus}` as I18nKey))
     }
   }
   const barBgNote =
@@ -6361,12 +6362,24 @@ const EXIT_CODE_SIGNAL_NAMES: Record<number, string> = {
   3: 'SIGQUIT',
   4: 'SIGILL',
   6: 'SIGABRT',
+  7: 'SIGBUS',
   8: 'SIGFPE',
   9: 'SIGKILL',
   11: 'SIGSEGV',
   13: 'SIGPIPE',
   14: 'SIGALRM',
   15: 'SIGTERM',
+}
+const UNKNOWN_EXIT_REASON_KEYS: Record<string, I18nKey> = {
+  fast_exit: 'convo.exitUnknownReason.fast_exit',
+  npm_launcher: 'convo.exitUnknownReason.npm_launcher',
+  unverified_body: 'convo.exitUnknownReason.unverified_body',
+  survivors: 'convo.exitUnknownReason.survivors',
+  wrapper_invalidated: 'convo.exitUnknownReason.wrapper_invalidated',
+}
+export const unknownExitWhy = (reason?: string) => {
+  const k = reason && Object.hasOwn(UNKNOWN_EXIT_REASON_KEYS, reason) ? UNKNOWN_EXIT_REASON_KEYS[reason] : 'convo.exitUnknownReason.default'
+  return t(k)
 }
 export const failedWhy = (kind: string) => {
   if (kind.startsWith('exit_code:')) {
@@ -7559,7 +7572,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                       exitFailKind
                         ? failedWhy(exitFailKind)
                         : !exitAbnormal && r.exitCode === undefined && !r.exitSignal
-                          ? t('convo.status.exitedUnknown')
+                          ? t('convo.status.exitedUnknownWithReason', { reason: unknownExitWhy(r.exitUnknownReason) })
                           : undefined
                     }
                   >
