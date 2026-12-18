@@ -1,6 +1,70 @@
 import type { I18nKey } from '../i18n'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 
+export function isDevinReceipt(
+  receipt: Pick<PushApprovalReceipt, 'evidence_source' | 'verdict'> | null | undefined,
+): boolean {
+  if (!receipt) return false
+  if (receipt.evidence_source === 'devin_hook') return true
+  const v = (receipt.verdict ?? '').trim()
+  return (
+    v === 'rejected_web' ||
+    v === 'deny_delivered' ||
+    v === 'allow_delivered' ||
+    v === 'delivery_failed' ||
+    v === 'delivery_unknown'
+  )
+}
+
+export function formatDevinReceiptText(
+  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'choice_key' | 'username' | 'created_at' | 'verdict'>,
+  tr: (k: I18nKey, p?: Record<string, string | number>) => string,
+): string {
+  const verdict = (receipt.verdict ?? '').trim()
+  const label = (receipt.choice_label ?? '').trim()
+  const user = (receipt.username ?? '').trim()
+
+  if (verdict === 'delivery_failed' || label === 'delivery_failed') {
+    return tr('permHook.devin.deliveryFailed')
+  }
+  if (verdict === 'delivery_unknown' || label === 'delivery_unknown') {
+    return tr('permHook.devin.deliveryUnknown')
+  }
+  if (verdict === 'rejected_web' || label === 'rejected_web') {
+    if (user) {
+      return tr('permHook.devin.rejectedWebBy', { user })
+    }
+    return tr('permHook.devin.rejectedWeb')
+  }
+  if (verdict === 'deny_delivered' || label === 'deny_delivered') {
+    return tr('permHook.devin.denyDelivered')
+  }
+  if (label === 'input_mismatch' || receipt.choice_key === 'input_mismatch') {
+    return tr('permHook.devin.inputMismatch')
+  }
+  if (verdict === 'allow_delivered' || label.startsWith('allow_delivered')) {
+    const base = tr('permHook.devin.allowDelivered')
+    if (label === 'allow_delivered:background' || receipt.choice_key === 'background') {
+      return `${base} · ${tr('permHook.devin.execBackground')}`
+    }
+    if (label === 'allow_delivered:completed' || receipt.choice_key === 'completed') {
+      return `${base} · ${tr('permHook.devin.execCompleted')}`
+    }
+    if (label.startsWith('allow_delivered:failed:')) {
+      const code = label.slice('allow_delivered:failed:'.length)
+      return `${base} · ${tr('permHook.devin.execFailedCode', { code })}`
+    }
+    if (label === 'allow_delivered:failed' || receipt.choice_key === 'failed') {
+      return `${base} · ${tr('permHook.devin.execFailed')}`
+    }
+    if (label === 'allow_delivered:unknown' || receipt.choice_key === 'unknown') {
+      return `${base} · ${tr('permHook.devin.execUnknown')}`
+    }
+    return base
+  }
+  return tr('permHook.devin.deliveryUnknown')
+}
+
 // Maximum lines shown inline on an approval card command/diff block before
 // folding with a "Show all (N lines)" toggle (C3).
 export const COMMAND_FOLD_LINES = 12
@@ -154,12 +218,15 @@ export function formatReceiptWhen(
 }
 
 export function formatReceiptText(
-  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'username' | 'created_at' | 'verdict'>,
+  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'choice_key' | 'username' | 'created_at' | 'verdict' | 'evidence_source'>,
   nowMs: number,
   tr: (k: I18nKey, p?: Record<string, string | number>) => string,
   translateChoice?: (label: string) => { text: string },
   rel?: (ms: number) => string,
 ): string {
+  if (isDevinReceipt(receipt)) {
+    return formatDevinReceiptText(receipt, tr)
+  }
   const verdict = receipt.verdict?.trim().toLowerCase() ?? ''
   const raw = receipt.choice_label.trim()
   let label = raw

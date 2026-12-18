@@ -105,12 +105,15 @@ type Server struct {
 	tmuxCmds                 sync.Map                                                                  // tmux session id → *cmdProber: commands its Claude Code left running (see convo_tmux_cmds.go)
 	picks                    pendingConns                                                              // connections kept while the user picks what to open
 	hostKeyTokens            pendingHostKeys                                                           // short-lived verified host keys from test/install-key to pin on host save
-	recentTestCaps           recentTestCapsCache                                                       // short-lived verified capability results from POST /api/hosts/test (B19)
-	opening                  openSlots                                                                 // opens connecting or asking a host, per user
-	files                    *sftpPool                                                                 // shared SFTP channels of the file panel
-	rec                      *recState                                                                 // recordings being made, and their pruning
-	notifier                 *notify.Notifier                                                          // nil disables push
-	doneSettleDelay          time.Duration                                                             // quiet settle delay before sending turn-done notifications (0 uses default 5s)
+	devinHooks               devinHooks
+	devinRejectMarkers       devinRejectMarkerStore
+	devinAcceptOverride      *bool
+	recentTestCaps           recentTestCapsCache // short-lived verified capability results from POST /api/hosts/test (B19)
+	opening                  openSlots           // opens connecting or asking a host, per user
+	files                    *sftpPool           // shared SFTP channels of the file panel
+	rec                      *recState           // recordings being made, and their pruning
+	notifier                 *notify.Notifier    // nil disables push
+	doneSettleDelay          time.Duration       // quiet settle delay before sending turn-done notifications (0 uses default 5s)
 	fwd                      *forwarder
 	code                     codeServers
 	vis                      visibility
@@ -590,6 +593,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/hosts/{id}/ports", SignedIn, s.apiHostPorts)
 	s.handle("GET /api/hosts/{id}/ask-hook", SignedIn, s.apiAskHook)
 	s.handle("POST /api/hosts/{id}/ask-hook", SignedIn, s.apiSetAskHook)
+	s.handle("GET /api/hosts/{id}/devin-hook", SignedIn, s.apiGetDevinHook)
+	s.handle("POST /api/hosts/{id}/devin-hook", SignedIn, s.apiSetDevinHook)
 	s.handle("GET /fwd/{id}", Public, s.handleForwardOpen)
 
 	s.handle("GET /api/hosts/{id}/code", SignedIn, s.apiCodeStatus)
@@ -649,6 +654,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/admin/screen-fallbacks/{hash}/export", AdminOnly, s.apiAdminExportScreenFallback)
 	s.handle("GET /api/admin/corrald", AdminOnly, s.apiAdminGetCorrald)
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
+	s.handle("GET /api/admin/devin-capabilities", AdminOnly, s.apiAdminGetDevinCapabilities)
+	s.handle("POST /api/admin/devin-capabilities/degrade", AdminOnly, s.apiAdminDegradeDevinCapabilities)
 	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)
 	s.handle("PUT /api/admin/security-policy", AdminOnly, s.apiAdminPutSecurityPolicy)
 	s.handle("GET /api/admin/settings", AdminOnly, s.apiAdminGetSettings)

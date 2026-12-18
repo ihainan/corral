@@ -579,8 +579,23 @@ function rewriteCardImports(src) {
 const codexCardUrl = toDataUrl(rewriteCardImports(readFileSync(join(srcDir, 'terminal', 'codexPermCard.tsx'), 'utf8')), true)
 const opencodeCardUrl = toDataUrl(rewriteCardImports(readFileSync(join(srcDir, 'terminal', 'opencodePermCard.tsx'), 'utf8')), true)
 
+const devinPermLogicUrl = toDataUrl(
+  readFileSync(join(srcDir, 'terminal', 'devinPermLogic.ts'), 'utf8')
+    .replace(/from '\.\.\/i18n'/g, `from '${i18nUrl}'`)
+    .replace(/from '\.\/approvalReceiptLogic'/g, `from '${approvalReceiptLogicUrl}'`),
+)
+const devinCardUrl = toDataUrl(
+  rewriteCardImports(readFileSync(join(srcDir, 'terminal', 'devinPermCard.tsx'), 'utf8')).replace(
+    /from '\.\/devinPermLogic'/g,
+    `from '${devinPermLogicUrl}'`,
+  ),
+  true,
+)
+
 const structuredCardSrc = rewriteCardImports(readFileSync(join(srcDir, 'terminal', 'structuredPermCard.tsx'), 'utf8'))
   .replace(/from '\.\/codexPermCard'/g, `from '${codexCardUrl}'`)
+  .replace(/from '\.\/devinPermCard'/g, `from '${devinCardUrl}'`)
+  .replace(/from '\.\/devinPermLogic'/g, `from '${devinPermLogicUrl}'`)
   .replace(/from '\.\/opencodePermCard'/g, `from '${opencodeCardUrl}'`)
 const structuredCardUrl = toDataUrl(structuredCardSrc, true)
 const { StructuredPermissionCard, StructuredPermissionStack, useActivePermissionOutcome } = await import(structuredCardUrl)

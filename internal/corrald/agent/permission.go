@@ -71,16 +71,19 @@ type permTranscriptCache struct {
 var errExternalAlreadyTerminal = errors.New("already answered in the terminal")
 
 type pendingPermEntry struct {
-	info             proto.PermissionRequestInfo
-	conn             *daemon.Conn
-	expiresAt        time.Time
-	resCh            chan proto.PermissionRegisterResult
-	tracker          convo.ClaudePermissionTracker
-	txCache          *permTranscriptCache
-	externalKey      string
-	externalValidate func(params proto.PermissionDecideParams) error
-	externalRespond  func(params proto.PermissionDecideParams) error
-	expireTimer      *time.Timer
+	info              proto.PermissionRequestInfo
+	conn              *daemon.Conn
+	expiresAt         time.Time
+	webSubmitDeadline time.Time
+	resCh             chan proto.PermissionRegisterResult
+	tracker           convo.ClaudePermissionTracker
+	txCache           *permTranscriptCache
+	externalKey       string
+	externalValidate  func(params proto.PermissionDecideParams) error
+	externalRespond   func(params proto.PermissionDecideParams) error
+	customDecide      func(params proto.PermissionDecideParams) (out json.RawMessage, marker string, rpcErr *proto.RPCError)
+	onResolved        func(info proto.PermissionRequestInfo, reason, behavior string)
+	expireTimer       *time.Timer
 }
 
 type resolvedPermRecord struct {
@@ -779,6 +782,62 @@ func (r *PermissionRegistry) Decide(params proto.PermissionDecideParams) (*proto
 		}, nil
 	}
 
+	if entry.customDecide != nil {
+		if connIsDead(entry.conn) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonClosed,
+			}, proto.PermissionReasonClosed, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, proto.PermissionReasonClosed, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonClosed)
+		}
+		now := r.nowFn()
+		if (!entry.webSubmitDeadline.IsZero() && !now.Before(entry.webSubmitDeadline)) ||
+			(!entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)) {
+			info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+				Action: proto.PermissionActionRelease,
+				Reason: proto.PermissionReasonTimeout,
+			}, proto.PermissionReasonTimeout, "")
+			r.mu.Unlock()
+			r.logAndEmitResolved(info, proto.PermissionReasonTimeout, "")
+			return nil, alreadyResolvedRPCError(proto.PermissionReasonTimeout)
+		}
+		out, marker, rpcErr := entry.customDecide(params)
+		if rpcErr != nil {
+			if rpcErr.Code == proto.ErrAlreadyResolved {
+				reason := strings.TrimSpace(rpcErr.Message)
+				if reason == "" {
+					reason = proto.PermissionReasonClosed
+				}
+				info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+					Action: proto.PermissionActionRelease,
+					Reason: reason,
+				}, reason, "")
+				r.mu.Unlock()
+				r.logAndEmitResolved(info, reason, "")
+				return nil, alreadyResolvedRPCError(reason)
+			}
+			r.mu.Unlock()
+			return nil, rpcErr
+		}
+		behavior := strings.TrimSpace(params.Behavior)
+		info := r.finishLocked(id, entry, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionDecision,
+			Output: out,
+			Reason: proto.PermissionReasonCorral,
+		}, proto.PermissionReasonCorral, behavior)
+		r.mu.Unlock()
+
+		r.logAndEmitDecided(info, behavior)
+		return &proto.PermissionDecideResult{
+			OK:           true,
+			ID:           id,
+			ResolvedBy:   proto.PermissionReasonCorral,
+			RejectMarker: marker,
+		}, nil
+	}
+
 	out, err := proto.BuildPermissionHookOutputWithPermissions(entry.info.ToolName, params.Behavior, params.Message, params.UpdatedInput, params.UpdatedPermissions)
 	if err != nil {
 		r.mu.Unlock()
@@ -878,6 +937,7 @@ func (r *PermissionRegistry) logAndEmitDecided(info proto.PermissionRequestInfo,
 			LaunchToken:    info.LaunchToken,
 			SessionID:      info.SessionID,
 			TranscriptPath: info.TranscriptPath,
+			ToolUseID:      info.ToolUseID,
 			ToolName:       info.ToolName,
 			AgentID:        info.AgentID,
 			AgentType:      info.AgentType,
@@ -976,6 +1036,9 @@ func (r *PermissionRegistry) finishLocked(id string, entry *pendingPermEntry, re
 	r.recordReleasedSubagentLocked(entry.info, reason)
 	if entry.resCh != nil {
 		entry.resCh <- res
+	}
+	if entry.onResolved != nil {
+		entry.onResolved(entry.info, reason, behavior)
 	}
 	return entry.info
 }
@@ -1344,6 +1407,7 @@ func (r *PermissionRegistry) logAndEmitResolved(info proto.PermissionRequestInfo
 			LaunchToken:    info.LaunchToken,
 			SessionID:      info.SessionID,
 			TranscriptPath: info.TranscriptPath,
+			ToolUseID:      info.ToolUseID,
 			ToolName:       info.ToolName,
 			AgentID:        info.AgentID,
 			AgentType:      info.AgentType,
@@ -1518,4 +1582,196 @@ func (r *PermissionRegistry) readTranscriptTailCached(transcriptPath, sessionID 
 		return tail, true
 	}
 	return nil, false
+}
+
+// DevinHookRegistration configures one Devin PermissionRequest held inside
+// PermissionRegistry without touching Claude Code's transcript tracker or
+// Claude-specific output formatting.
+type DevinHookRegistration struct {
+	Info              proto.PermissionRequestInfo
+	DedupKey          string
+	WebSubmitDeadline time.Time
+	HoldDeadline      time.Time
+	PollInterval      time.Duration
+	CheckBinding      func() bool
+	CustomDecide      func(params proto.PermissionDecideParams) (out json.RawMessage, marker string, rpcErr *proto.RPCError)
+	OnResolved        func(info proto.PermissionRequestInfo, reason, behavior string)
+}
+
+// RegisterDevinHook registers a pending Devin PermissionRequest hook in the
+// shared PermissionRegistry and blocks until decided, released, timed out,
+// disconnected, or invalidated by binding loss.
+func (r *PermissionRegistry) RegisterDevinHook(ctx context.Context, conn *daemon.Conn, reg DevinHookRegistration) (string, proto.PermissionRegisterResult) {
+	if conn != nil {
+		conn.MarkHook()
+	}
+	if r == nil || reg.CustomDecide == nil || reg.DedupKey == "" {
+		return "", proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: "invalid_params"}
+	}
+	now := r.nowFn()
+	if !now.Before(reg.HoldDeadline) || !now.Before(reg.WebSubmitDeadline) {
+		return "", proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonTimeout}
+	}
+
+	info := reg.Info
+	info.AgentKind = proto.PermissionAgentDevin
+	info.Kind = proto.PermissionKindPermission
+	info.CreatedAtMs = now.UnixMilli()
+	info.WebSubmitDeadlineMs = reg.WebSubmitDeadline.UnixMilli()
+	info.ExpiresAtMs = reg.HoldDeadline.UnixMilli()
+
+	id := daemon.RandomHex(16)
+	info.ID = id
+
+	entry := &pendingPermEntry{
+		info:              info,
+		conn:              conn,
+		expiresAt:         reg.HoldDeadline,
+		webSubmitDeadline: reg.WebSubmitDeadline,
+		resCh:             make(chan proto.PermissionRegisterResult, 1),
+		externalKey:       reg.DedupKey,
+		customDecide:      reg.CustomDecide,
+		onResolved:        reg.OnResolved,
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return "", proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonShutdown}
+	}
+	if connIsDead(conn) {
+		r.mu.Unlock()
+		return "", proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonClosed}
+	}
+	if _, dup := r.byExternalKey[reg.DedupKey]; dup {
+		r.mu.Unlock()
+		return "", proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.PermissionReasonDuplicateCall}
+	}
+	if len(r.pending)+r.admitted >= r.maxPending {
+		r.mu.Unlock()
+		if r.log != nil {
+			r.log.Warn("devin permission request rejected: pending cap reached", "tool", info.ToolName, "cap", r.maxPending)
+		}
+		return "", proto.PermissionRegisterResult{Action: proto.PermissionActionRelease, Reason: proto.ErrCapacityFull}
+	}
+	r.pending[id] = entry
+	r.byExternalKey[reg.DedupKey] = id
+	r.mu.Unlock()
+
+	if r.log != nil {
+		// Never log tool_input, launch_token, or reject markers.
+		r.log.Info("permission request registered", "id", id, "agent_kind", proto.PermissionAgentDevin, "tool", info.ToolName)
+	}
+	if r.emit != nil {
+		_, _ = r.emit(proto.EventPermissionRequest, info)
+	}
+
+	var connDone <-chan struct{}
+	var connReadClosed <-chan struct{}
+	if conn != nil {
+		connDone = conn.Done()
+		connReadClosed = conn.ReadClosed()
+	}
+
+	holdWait := reg.HoldDeadline.Sub(r.nowFn())
+	if holdWait < 0 {
+		holdWait = 0
+	}
+	timer := time.NewTimer(holdWait)
+	defer timer.Stop()
+
+	var pollC <-chan time.Time
+	var ticker *time.Ticker
+	if reg.CheckBinding != nil {
+		pi := reg.PollInterval
+		if pi <= 0 {
+			pi = r.pollInterval
+		}
+		ticker = time.NewTicker(pi)
+		defer ticker.Stop()
+		pollC = ticker.C
+	}
+
+	for {
+		select {
+		case res := <-entry.resCh:
+			return id, res
+		case <-connDone:
+			return id, r.releaseAndRecv(id, entry, proto.PermissionReasonClosed)
+		case <-connReadClosed:
+			return id, r.releaseAndRecv(id, entry, proto.PermissionReasonClosed)
+		case <-ctx.Done():
+			return id, r.releaseAndRecv(id, entry, proto.PermissionReasonShutdown)
+		case <-timer.C:
+			return id, r.releaseAndRecv(id, entry, proto.PermissionReasonTimeout)
+		case <-pollC:
+			if !reg.CheckBinding() {
+				return id, r.releaseAndRecv(id, entry, proto.PermissionReasonBindingLost)
+			}
+		}
+	}
+}
+
+// HasPendingExternalKey reports whether an active pending entry already exists
+// for key (e.g., to reject duplicate Devin hook registrations during Phase 1).
+func (r *PermissionRegistry) HasPendingExternalKey(key string) bool {
+	if r == nil || key == "" {
+		return false
+	}
+	r.mu.Lock()
+	_, exists := r.byExternalKey[key]
+	r.mu.Unlock()
+	return exists
+}
+
+// RevokeByAgentKind releases all currently pending requests for agentKind with
+// the given reason and emits permission.resolved events.
+func (r *PermissionRegistry) RevokeByAgentKind(agentKind, reason string) int {
+	if r == nil || agentKind == "" {
+		return 0
+	}
+	norm := proto.NormalizePermissionAgentKind(agentKind)
+	r.mu.Lock()
+	var infos []proto.PermissionRequestInfo
+	for id, e := range r.pending {
+		if proto.NormalizePermissionAgentKind(e.info.AgentKind) != norm {
+			continue
+		}
+		info := r.finishLocked(id, e, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: reason,
+		}, reason, "")
+		infos = append(infos, info)
+	}
+	r.mu.Unlock()
+	for _, info := range infos {
+		r.logAndEmitResolved(info, reason, "")
+	}
+	return len(infos)
+}
+
+// RevokeByLaunchToken releases all currently pending requests matching both
+// agentKind and launchToken with the given reason.
+func (r *PermissionRegistry) RevokeByLaunchToken(agentKind, launchToken, reason string) int {
+	if r == nil || launchToken == "" {
+		return 0
+	}
+	norm := proto.NormalizePermissionAgentKind(agentKind)
+	r.mu.Lock()
+	var infos []proto.PermissionRequestInfo
+	for id, e := range r.pending {
+		if proto.NormalizePermissionAgentKind(e.info.AgentKind) != norm || e.info.LaunchToken != launchToken {
+			continue
+		}
+		info := r.finishLocked(id, e, proto.PermissionRegisterResult{
+			Action: proto.PermissionActionRelease,
+			Reason: reason,
+		}, reason, "")
+		infos = append(infos, info)
+	}
+	r.mu.Unlock()
+	for _, info := range infos {
+		r.logAndEmitResolved(info, reason, "")
+	}
+	return len(infos)
 }

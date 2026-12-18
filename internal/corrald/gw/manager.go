@@ -528,18 +528,21 @@ type Manager struct {
 	distMu sync.RWMutex
 	dist   *Dist
 
-	watchCbMu             sync.RWMutex
-	onAgentChanged        func(hostIDs []int64, ev proto.AgentChangedEventData)
-	onCoverageChanged     func(hostIDs []int64)
-	onAgentStatus         func(refs []HostUserRef, ev proto.AgentStatusEventData)
-	onHostDisconnected    func(refs []HostUserRef)
-	onPermissionRequest   func(refs []HostUserRef, req proto.PermissionRequestInfo)
-	onPermissionResolved  func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
-	onPermissionSyncBegin func() uint64
-	onPermissionSync      func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
-	hasNotifyDemand       func(userID, hostID int64) bool
-	onScopeAutoExtended   func(userID, hostID int64, hostName, fromVer, toVer, manifestHash string, added []string)
-	onScopeConsentNeeded  func(userID, hostID int64, hostName, targetVer, manifestHash string, added []string)
+	watchCbMu               sync.RWMutex
+	onAgentChanged          func(hostIDs []int64, ev proto.AgentChangedEventData)
+	onCoverageChanged       func(hostIDs []int64)
+	onAgentStatus           func(refs []HostUserRef, ev proto.AgentStatusEventData)
+	onHostDisconnected      func(refs []HostUserRef)
+	onPermissionRequest     func(refs []HostUserRef, req proto.PermissionRequestInfo)
+	onPermissionResolved    func(refs []HostUserRef, ev proto.PermissionResolvedEventData)
+	onPermissionDelivered   func(refs []HostUserRef, ev proto.PermissionDeliveredEventData)
+	onPermissionPostToolUse func(refs []HostUserRef, ev proto.PermissionPostToolUseEventData)
+	onDevinCircuitBreak     func(refs []HostUserRef, ev proto.DevinCircuitBreakEventData)
+	onPermissionSyncBegin   func() uint64
+	onPermissionSync        func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64)
+	hasNotifyDemand         func(userID, hostID int64) bool
+	onScopeAutoExtended     func(userID, hostID int64, hostName, fromVer, toVer, manifestHash string, added []string)
+	onScopeConsentNeeded    func(userID, hostID int64, hostName, targetVer, manifestHash string, added []string)
 
 	mu               sync.Mutex
 	lanes            map[accountKey]*accountLane
@@ -4758,6 +4761,12 @@ func (m *Manager) handleDaemonEvent(sc *sharedConn, src *Client, ev proto.Event)
 		m.handlePermissionRequestEvent(sc, ev)
 	case proto.EventPermissionResolved:
 		m.handlePermissionResolvedEvent(sc, ev)
+	case proto.EventPermissionDelivered:
+		m.handlePermissionDeliveredEvent(sc, ev)
+	case proto.EventPermissionPostToolUse:
+		m.handlePermissionPostToolUseEvent(sc, ev)
+	case proto.EventDevinCircuitBreak:
+		m.handleDevinCircuitBreakEvent(sc, ev)
 	}
 }
 

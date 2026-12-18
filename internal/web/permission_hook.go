@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -21,6 +22,7 @@ import (
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/devinhook"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
@@ -50,16 +52,19 @@ type convoPermissionRequest struct {
 	ID                    string          `json:"id"`
 	AgentKind             string          `json:"agent_kind,omitempty"`
 	Kind                  string          `json:"kind,omitempty"`
+	ToolUseID             string          `json:"tool_use_id,omitempty"`
 	ToolName              string          `json:"tool_name"`
 	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
 	PermissionMode        string          `json:"permission_mode,omitempty"`
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
 	AvailableModes        []string        `json:"available_modes,omitempty"`
 	PlanTruncated         bool            `json:"plan_truncated,omitempty"`
+	AllowDisabled         bool            `json:"allow_disabled,omitempty"`
 	AgentID               string          `json:"agent_id,omitempty"`
 	AgentType             string          `json:"agent_type,omitempty"`
 	CreatedAtMs           int64           `json:"created_at_ms"`
 	ExpiresAtMs           int64           `json:"expires_at_ms"`
+	WebSubmitDeadlineMs   int64           `json:"web_submit_deadline_ms,omitempty"`
 	RemainingMs           *int64          `json:"remaining_ms,omitempty"`
 }
 
@@ -170,6 +175,7 @@ type permSessionCtx struct {
 	ThreadID         string   // active Codex thread ID (strictly matched for Codex requests)
 	OCSessionID      string   // active OpenCode session ID (strictly matched for OpenCode requests)
 	OCService        bool     // true only for service-backed OpenCode 2.x panes (false for --standalone / 1.x)
+	DevinSessionID   string   // active Devin native session_id (strictly matched for Devin requests)
 	HostConfig       string   // concrete host endpoint/auth config for the active terminal session
 	HostFingerprint  string   // verified SSH host key fingerprint for the active backend
 	SSHUser          string   // SSH login username on the active backend
@@ -978,6 +984,56 @@ func (p *permHookStore) mintLaunchToken(target permLaunchTarget) (string, error)
 	}
 	p.cacheLaunch(tok, target)
 	return tok, nil
+}
+
+// mintDevinPreLaunchToken creates a high-entropy launch token for a Devin herdr
+// launch before the workspace/pane IDs are returned by herdr; the caller binds
+// the exact (HerdrSocket, HerdrWorkspace, Pane) immediately via bindLaunchTarget.
+func (p *permHookStore) mintDevinPreLaunchToken(ownerID, hostID int64, herdrSocket string) (string, error) {
+	if ownerID <= 0 || hostID <= 0 {
+		return "", errors.New("devin pre-launch token requires positive owner and host")
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(raw[:])
+	if !proto.ValidPermissionLaunchToken(tok) {
+		return "", errors.New("invalid generated devin launch token")
+	}
+	p.cacheLaunch(tok, permLaunchTarget{
+		OwnerID:         ownerID,
+		HostID:          hostID,
+		HerdrSocket:     herdrSocket,
+		HerdrSocketHash: herdrSocketHash(herdrSocket),
+		CreatedAt:       p.now(),
+	})
+	return tok, nil
+}
+
+// bindHerdrLaunch completes a pre-minted Devin launch token with its herdr
+// workspace and pane IDs once herdr creates the pane.
+func (p *permHookStore) bindHerdrLaunch(token, herdrSocket, ws, pane string) {
+	token = strings.TrimSpace(token)
+	if token == "" || pane == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.launches == nil {
+		return
+	}
+	tgt, ok := p.launches[token]
+	if !ok {
+		return
+	}
+	if herdrSocket != "" {
+		tgt.HerdrSocket = herdrSocket
+		tgt.HerdrSocketHash = herdrSocketHash(herdrSocket)
+	}
+	tgt.HerdrWorkspace = ws
+	tgt.Pane = pane
+	p.launches[token] = tgt
 }
 
 func (p *permHookStore) verifyLaunchToken(token string) (permLaunchTarget, bool) {
@@ -2007,7 +2063,7 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" {
 		return nil, nil
 	}
-	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode {
+	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode && agent != proto.PermissionAgentDevin {
 		return nil, nil
 	}
 	now := p.now()
@@ -2063,6 +2119,28 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 			})
 			continue
 		}
+		if reqAgent == proto.PermissionAgentDevin {
+			submitDeadline := ent.req.WebSubmitDeadlineMs
+			if submitDeadline <= 0 {
+				submitDeadline = ent.req.ExpiresAtMs
+			}
+			if submitDeadline > 0 && now.UnixMilli() >= submitDeadline {
+				continue
+			}
+			if strings.TrimSpace(ctx.DevinSessionID) == "" || strings.TrimSpace(ent.req.SessionID) == "" || strings.TrimSpace(ctx.DevinSessionID) != strings.TrimSpace(ent.req.SessionID) {
+				continue
+			}
+			tgt := p.targetForEntryLocked(ent.req.LaunchToken, ent.target)
+			if !matchesLaunchTarget(ctx, tgt) {
+				continue
+			}
+			matches = append(matches, matchedEntry{
+				req:        ent.req,
+				addedSeq:   ent.addedSeq,
+				receivedAt: ent.receivedAt,
+			})
+			continue
+		}
 		if ent.req.ExpiresAtMs > 0 && now.UnixMilli() > ent.req.ExpiresAtMs+5000 {
 			continue
 		}
@@ -2091,18 +2169,27 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 				ID:                    m.req.ID,
 				AgentKind:             m.req.AgentKind,
 				Kind:                  m.req.Kind,
+				ToolUseID:             m.req.ToolUseID,
 				ToolName:              m.req.ToolName,
 				ToolInput:             m.req.ToolInput,
 				PermissionMode:        m.req.PermissionMode,
 				PermissionSuggestions: m.req.PermissionSuggestions,
 				PlanTruncated:         m.req.PlanTruncated,
+				AllowDisabled:         m.req.AllowDisabled,
 				AgentID:               m.req.AgentID,
 				AgentType:             m.req.AgentType,
 				CreatedAtMs:           m.req.CreatedAtMs,
 				ExpiresAtMs:           m.req.ExpiresAtMs,
+				WebSubmitDeadlineMs:   m.req.WebSubmitDeadlineMs,
 			}
 			normAgent := proto.NormalizePermissionAgentKind(m.req.AgentKind)
-			if (m.req.AgentID != "" || normAgent == proto.PermissionAgentCodex || normAgent == proto.PermissionAgentOpenCode) && m.req.ExpiresAtMs > 0 {
+			if normAgent == proto.PermissionAgentDevin && m.req.WebSubmitDeadlineMs > 0 {
+				remMs := m.req.WebSubmitDeadlineMs - now.UnixMilli()
+				if remMs < 0 {
+					remMs = 0
+				}
+				item.RemainingMs = &remMs
+			} else if (m.req.AgentID != "" || normAgent == proto.PermissionAgentCodex || normAgent == proto.PermissionAgentOpenCode) && m.req.ExpiresAtMs > 0 {
 				var remMs int64
 				if m.req.CreatedAtMs > 0 && m.req.ExpiresAtMs > m.req.CreatedAtMs && !m.receivedAt.IsZero() {
 					holdMs := m.req.ExpiresAtMs - m.req.CreatedAtMs
@@ -2144,6 +2231,10 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 			tgt := p.targetForEntryLocked(rec.req.LaunchToken, rec.target)
 			if reqAgent == proto.PermissionAgentCodex {
 				if !codexThreadMatches(ctx.ThreadID, rec.req.SessionID) || !matchesCodexLaunchTarget(ctx, tgt) {
+					continue
+				}
+			} else if reqAgent == proto.PermissionAgentDevin {
+				if strings.TrimSpace(ctx.DevinSessionID) == "" || strings.TrimSpace(ctx.DevinSessionID) != strings.TrimSpace(rec.req.SessionID) || !matchesLaunchTarget(ctx, tgt) {
 					continue
 				}
 			} else if !matchesLaunchTarget(ctx, tgt) {
@@ -2630,7 +2721,7 @@ func (s *Server) hasPendingOpenCodeForPane(sess *term.Session, pane string) bool
 
 func isStrictPanePermissionAgent(agentKind string) bool {
 	a := proto.NormalizePermissionAgentKind(agentKind)
-	return a == proto.PermissionAgentCodex || a == proto.PermissionAgentOpenCode
+	return a == proto.PermissionAgentCodex || a == proto.PermissionAgentOpenCode || a == proto.PermissionAgentDevin
 }
 
 func hasStrictPanePermissionRequests(reqs []convoPermissionRequest) bool {
@@ -2672,7 +2763,7 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 	if st.bind != nil && agent == "" {
 		agent = st.bind.Agent
 	}
-	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode {
+	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode && agent != proto.PermissionAgentDevin {
 		return
 	}
 	subagentID := ""
@@ -2701,6 +2792,15 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 			if sess.CurrentPersistence() == "tmux" {
 				s.nudgeOpenCodeBridge(sess.OwnerID, sess.HostID)
 			}
+		}
+	}
+	if agent == proto.PermissionAgentDevin && st.reason == "" {
+		dvSID := strings.TrimSpace(st.sid)
+		if dvSID == "" && st.bind != nil {
+			dvSID = strings.TrimSpace(st.bind.Session)
+		}
+		if devinSessionID.MatchString(dvSID) {
+			pctx.DevinSessionID = dvSID
 		}
 	}
 	reqs, outcome := s.permHooks.matchAllForConversation(pctx, agent, subagentID)
@@ -3225,6 +3325,31 @@ type permissionAnswerBody struct {
 // corrald PermissionDecideParams (including exact updatedInput with preserved
 // tool_input.questions and ", "-joined multi-select labels for AskUserQuestion).
 // Never sends updatedInput for any tool other than AskUserQuestion.
+func formatDevinPermissionDecision(req proto.PermissionRequestInfo, behavior, message string) (proto.PermissionDecideParams, error) {
+	behavior = strings.TrimSpace(behavior)
+	if behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
+		return proto.PermissionDecideParams{}, fmt.Errorf("behavior must be allow or deny")
+	}
+	if behavior == proto.PermissionBehaviorDeny {
+		if !utf8.ValidString(message) {
+			return proto.PermissionDecideParams{}, fmt.Errorf("invalid message encoding")
+		}
+		msg := strings.TrimSpace(message)
+		if utf8.RuneCountInString(msg) > maxPermDenyMessage {
+			return proto.PermissionDecideParams{}, fmt.Errorf("deny message too long")
+		}
+		return proto.PermissionDecideParams{
+			ID:       req.ID,
+			Behavior: proto.PermissionBehaviorDeny,
+			Message:  msg,
+		}, nil
+	}
+	return proto.PermissionDecideParams{
+		ID:       req.ID,
+		Behavior: proto.PermissionBehaviorAllow,
+	}, nil
+}
+
 func formatPermissionDecision(req proto.PermissionRequestInfo, behavior, message string, answers []permissionQuestionAnswer) (proto.PermissionDecideParams, error) {
 	behavior = strings.TrimSpace(behavior)
 	if behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
@@ -3415,6 +3540,14 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow or deny")
 		return
 	}
+	if reqAgent == proto.PermissionAgentDevin && behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
+		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow or deny")
+		return
+	}
+	if reqAgent == proto.PermissionAgentDevin && behavior == proto.PermissionBehaviorAllow && lookup.req.AllowDisabled {
+		writeError(w, http.StatusConflict, "allow_disabled", "web allow is disabled while other PermissionRequest hooks are configured")
+		return
+	}
 	if reqAgent == proto.PermissionAgentCodex && !isCodexDecisionBehavior(behavior) {
 		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow, allow_session, deny, or cancel")
 		return
@@ -3465,6 +3598,11 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			st.mu.Unlock()
 			if reqAgent == proto.PermissionAgentCodex {
 				if convReason != "" || convAgent != proto.PermissionAgentCodex || !codexThreadMatches(convSID, lookup.req.SessionID) {
+					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+					return
+				}
+			} else if reqAgent == proto.PermissionAgentDevin {
+				if convReason != "" || convAgent != proto.PermissionAgentDevin || strings.TrimSpace(convSID) == "" || strings.TrimSpace(convSID) != strings.ToLower(strings.TrimSpace(lookup.req.SessionID)) {
 					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 					return
 				}
@@ -3520,6 +3658,9 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		if reqAgent == proto.PermissionAgentOpenCode {
 			return "OpenCode disconnected. Please answer in the terminal."
 		}
+		if reqAgent == proto.PermissionAgentDevin {
+			return "Devin approval timed out or disconnected. Handle in Devin."
+		}
 		return "Codex disconnected. Please answer in the terminal."
 	}
 
@@ -3536,7 +3677,11 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	if isStrictPanePermissionAgent(reqAgent) && lookup.req.ExpiresAtMs > 0 && s.permHooks.now().UnixMilli() >= lookup.req.ExpiresAtMs {
+	deadlineCheckMs := lookup.req.ExpiresAtMs
+	if reqAgent == proto.PermissionAgentDevin && lookup.req.WebSubmitDeadlineMs > 0 {
+		deadlineCheckMs = lookup.req.WebSubmitDeadlineMs
+	}
+	if isStrictPanePermissionAgent(reqAgent) && deadlineCheckMs > 0 && s.permHooks.now().UnixMilli() >= deadlineCheckMs {
 		s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 			ID:             lookup.req.ID,
 			AgentKind:      lookup.req.AgentKind,
@@ -3570,6 +3715,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		decideParams, err = formatOpenCodePermissionDecision(lookup.req, b)
 	} else if reqAgent == proto.PermissionAgentCodex {
 		decideParams, err = formatCodexPermissionDecision(lookup.req, b)
+	} else if reqAgent == proto.PermissionAgentDevin {
+		decideParams, err = formatDevinPermissionDecision(lookup.req, behavior, b.Message)
 	} else if lookup.req.ToolName == "ExitPlanMode" {
 		decideParams, choice, err = formatExitPlanDecision(lookup.req, behavior, b.Message, b.Mode, sessionModes)
 	} else {
@@ -3730,6 +3877,92 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	var savedReceipt store.ApprovalReceipt
 	var recErr error
 	rpcAgentSession := strings.TrimSpace(lookup.req.SessionID)
+	// Devin structured approval (v4 二.4.1/二.4.2, v5 §2):
+	// NEVER generate a confirmed receipt from PermissionDecide RPC success!
+	// Record submission audit separately in devin_approval_submissions and wait
+	// for independent hook delivery confirmation (EventPermissionDelivered) and
+	// read-only sessions.db / PostToolUse evidence.
+	if reqAgent == proto.PermissionAgentDevin {
+		devinPane := pane
+		if devinPane == "" {
+			if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
+				devinPane = tp
+			} else if hp := strings.TrimSpace(target.Pane); hp != "" {
+				devinPane = hp
+			}
+		}
+		devinDBPath := ""
+		if st := s.convos.peek(convoStateKey(sess, devinPane)); st != nil {
+			st.mu.Lock()
+			if st.agent == "devin" {
+				devinDBPath = st.log
+			}
+			st.mu.Unlock()
+		}
+		if s.store != nil && rpcAgentSession != "" && lookup.req.ToolUseID != "" {
+			_, _, _ = s.store.RecordDevinSubmission(r.Context(), store.DevinApprovalSubmission{
+				SessionID:      sess.ID,
+				OwnerID:        sess.OwnerID,
+				HostID:         sess.HostID,
+				Pane:           devinPane,
+				AgentSession:   rpcAgentSession,
+				PromptID:       lookup.req.PromptID,
+				RequestID:      lookup.req.ID,
+				ToolUseID:      lookup.req.ToolUseID,
+				LaunchInstance: hashLaunchInstance(lookup.req.LaunchToken),
+				ToolName:       lookup.req.ToolName,
+				ToolInputHash:  devinhook.ToolInputSHA256(lookup.req.ToolInput),
+				CommandSummary: clipWords(maskSecrets(normalizeSpace(receiptCmd)), 200),
+				Behavior:       decideParams.Behavior,
+				UserID:         actorID,
+				Username:       actorUsername,
+				SubmittedAt:    time.Now().UnixMilli(),
+			})
+		}
+		// Keep the >=128-bit reject marker ONLY in ephemeral memory for read-only
+		// sessions.db verification after delivery confirmation — never logged or returned.
+		if decideParams.Behavior == proto.PermissionBehaviorDeny && res != nil && len(res.RejectMarker) >= 32 {
+			pm := &devinPendingRejectMarker{
+				marker:       res.RejectMarker,
+				hostID:       sess.HostID,
+				ownerID:      sess.OwnerID,
+				webSessionID: sess.ID,
+				pane:         devinPane,
+				agentSession: rpcAgentSession,
+				toolUseID:    lookup.req.ToolUseID,
+				dbPath:       devinDBPath,
+				createdAt:    time.Now(),
+			}
+			// Check if delivery confirmation already arrived before RPC returned!
+			alreadyDelivered := false
+			if s.store != nil {
+				if existingRec, err := s.store.GetDevinApprovalRecord(r.Context(), sess.HostID, lookup.req.ID, "", ""); err == nil && existingRec != nil && existingRec.Delivery != nil {
+					if existingRec.Delivery.Status == store.DevinDeliveryDelivered {
+						alreadyDelivered = true
+					}
+				}
+			}
+			if alreadyDelivered {
+				s.startDevinRejectionVerify(pm)
+			} else {
+				s.devinRejectMarkers.put(lookup.req.ID, pm)
+			}
+		}
+		resp := map[string]any{
+			"ok":          true,
+			"id":          lookup.req.ID,
+			"resolved_by": resolvedBy,
+			"behavior":    decideParams.Behavior,
+		}
+		if s.store != nil {
+			if rec, err := s.store.GetDevinApprovalRecord(r.Context(), sess.HostID, lookup.req.ID, "", ""); err == nil && rec != nil {
+				resp["receipt"] = rec.ToApprovalReceipt()
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
 	// Skip all receipt-only pane verification and persistence when the receipts
 	// switch is OFF so the default-off RPC path adds zero remote checks.
 	if s.approvalReceiptsOn() && rpcAgentSession != "" && (resolvedBy == "" || resolvedBy == "corral") {
@@ -3945,6 +4178,11 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 			st.mu.Unlock()
 			if reqAgent == proto.PermissionAgentCodex {
 				if convReason != "" || convAgent != proto.PermissionAgentCodex || !codexThreadMatches(convSID, lookup.req.SessionID) {
+					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+					return
+				}
+			} else if reqAgent == proto.PermissionAgentDevin {
+				if convReason != "" || convAgent != proto.PermissionAgentDevin || strings.TrimSpace(convSID) == "" || strings.TrimSpace(convSID) != strings.ToLower(strings.TrimSpace(lookup.req.SessionID)) {
 					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 					return
 				}

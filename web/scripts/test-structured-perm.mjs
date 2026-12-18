@@ -1018,9 +1018,12 @@ export function errorText(e) { return String(e) }
   ).toString('base64')}`
   const noopCompUrl = `data:text/javascript;base64,${Buffer.from(
     `export function CodexPermissionCard() { return null }
+export function DevinPermissionCard() { return null }
 export function OpenCodePermissionCard() { return null }
 export function StructuredPlanCard() { return null }
 export function isCodexPermissionRequest() { return false }
+export function isDevinPermissionRequest() { return false }
+export function formatDevinOutcomeText() { return '' }
 export function isOpenCodePermissionRequest() { return false }
 export function parseStructuredPlanRequest() { return null }
 export function normalizeInlineText(s) { return s }
@@ -1054,7 +1057,7 @@ export function normalizeInlineText(s) { return s }
       .replace(/from '\.\/askText'/g, `from '${askTextUrl}'`)
       .replace(/from '\.\/structuredPermLogic'/g, `from '${logicUrl}'`)
       .replace(/from '\.\/approvalReceiptLogic'/g, `from '${receiptLogicUrl}'`)
-      .replace(/from '\.\/(?:codexPermCard|codexPermLogic|opencodePermCard|opencodePermLogic|sendText|structuredPlanCard|structuredPlanLogic)'/g, `from '${noopCompUrl}'`)
+      .replace(/from '\.\/(?:codexPermCard|codexPermLogic|devinPermCard|devinPermLogic|opencodePermCard|opencodePermLogic|sendText|structuredPlanCard|structuredPlanLogic)'/g, `from '${noopCompUrl}'`)
   const { StructuredPermissionCard } = await import(toDataUrl(cardRewritten, true))
 
   function createHarness() {

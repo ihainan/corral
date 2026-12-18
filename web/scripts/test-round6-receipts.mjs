@@ -472,6 +472,21 @@ const opencodePermCardUrl = transpileFile(join(srcDir, 'terminal', 'opencodePerm
   "'./showTerminal'": `'${showTerminalUrl}'`,
   "'./structuredPermLogic'": `'${structuredPermLogicUrl}'`,
 })
+const devinPermLogicUrl = transpileFile(join(srcDir, 'terminal', 'devinPermLogic.ts'), {
+  "'../i18n'": `'${i18nUrl}'`,
+  "'./approvalReceiptLogic'": `'${approvalReceiptLogicUrl}'`,
+})
+const devinPermCardUrl = transpileFile(join(srcDir, 'terminal', 'devinPermCard.tsx'), {
+  "'../api'": `'${apiStubUrl}'`,
+  "'../i18n'": `'${i18nUrl}'`,
+  "'./approvalReceiptLogic'": `'${approvalReceiptLogicUrl}'`,
+  "'./askText'": `'${askTextUrl}'`,
+  "'./devinPermLogic'": `'${devinPermLogicUrl}'`,
+  "'./pushEventsLogic'": `'${pushEventsLogicUrl}'`,
+  "'./sendText'": `'${sendTextUrl}'`,
+  "'./showTerminal'": `'${showTerminalUrl}'`,
+  "'./structuredPermLogic'": `'${structuredPermLogicUrl}'`,
+})
 const structuredPermCardUrl = transpileFile(join(srcDir, 'terminal', 'structuredPermCard.tsx'), {
   "'../api'": `'${apiStubUrl}'`,
   "'../i18n'": `'${i18nUrl}'`,
@@ -481,6 +496,8 @@ const structuredPermCardUrl = transpileFile(join(srcDir, 'terminal', 'structured
   "'./askCard'": `'${ownBoxUrl}'`,
   "'./codexPermCard'": `'${codexPermCardUrl}'`,
   "'./codexPermLogic'": `'${codexPermLogicUrl}'`,
+  "'./devinPermCard'": `'${devinPermCardUrl}'`,
+  "'./devinPermLogic'": `'${devinPermLogicUrl}'`,
   "'./opencodePermCard'": `'${opencodePermCardUrl}'`,
   "'./opencodePermLogic'": `'${opencodePermLogicUrl}'`,
   "'./sendText'": `'${sendTextUrl}'`,

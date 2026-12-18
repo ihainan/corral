@@ -962,15 +962,22 @@ func (s *Server) apiListApprovalReceipts(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid pane")
 		return
 	}
-	if !s.approvalReceiptsOn() || agentSession == "" || pane == "" {
+	if agentSession == "" || pane == "" {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{"receipts": []store.ApprovalReceipt{}})
 		return
 	}
-	list, err := s.store.ListApprovalReceipts(r.Context(), sess.ID, pane, agentSession, 30)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "failed to load approval receipts")
-		return
+	list := make([]store.ApprovalReceipt, 0)
+	if s.approvalReceiptsOn() {
+		v2List, err := s.store.ListApprovalReceipts(r.Context(), sess.ID, pane, agentSession, 30)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "failed to load approval receipts")
+			return
+		}
+		list = append(list, v2List...)
+	}
+	if devinList, err := s.store.ListDevinApprovalReceipts(r.Context(), sess.ID, pane, agentSession, 30); err == nil && len(devinList) > 0 {
+		list = append(list, devinList...)
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"receipts": list})

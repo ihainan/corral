@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/ihainan/corral/internal/devinhook"
 )
 
 // Devin reads Devin CLI's conversation, as the gateway's query of its
@@ -564,6 +566,7 @@ func dvApply(t *Tool, r dvRow) {
 	if f := strings.TrimSpace(r.Fail); f != "" && failed && !strings.Contains(text, f) {
 		text = strings.TrimSpace(f + "\n" + text)
 	}
+	text = devinhook.StripRejectMarker(text)
 	text = clean(text)
 	t.setResult(text)
 	t.ResultLines = lineCount(text)

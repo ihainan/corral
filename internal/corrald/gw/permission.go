@@ -16,6 +16,7 @@ type PermissionHookTarget struct {
 	BinPath          string
 	SocketPath       string
 	SupportsSubagent bool
+	SupportsDevin    bool
 }
 
 const maxPermissionListPages = 64
@@ -135,6 +136,7 @@ func (m *Manager) PermissionHookTargetForHost(userID, hostID int64) (PermissionH
 		BinPath:          binPath,
 		SocketPath:       sockPath,
 		SupportsSubagent: sc.hello.HasFeature(proto.FeaturePermissionHookSubagent),
+		SupportsDevin:    sc.hello.HasFeature(proto.FeaturePermissionDevin),
 	}, true
 }
 
@@ -171,6 +173,146 @@ func (m *Manager) PermissionRelease(ctx context.Context, userID, hostID int64, p
 		return nil, ErrNotConnected
 	}
 	return client.PermissionRelease(ctx, params)
+}
+
+// DevinBind registers an authoritative Devin launch-token binding on corrald.
+func (c *Client) DevinBind(ctx context.Context, params proto.DevinBindParams) (*proto.DevinBindResult, error) {
+	var res proto.DevinBindResult
+	if err := c.Call(ctx, proto.MethodDevinBind, params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// DevinPolicy pushes host-level Devin approval policy & online-client presence to corrald.
+func (c *Client) DevinPolicy(ctx context.Context, params proto.DevinPolicyParams) (*proto.DevinPolicyResult, error) {
+	var res proto.DevinPolicyResult
+	if err := c.Call(ctx, proto.MethodDevinPolicy, params, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// SupportsDevinPermission reports whether (userID, hostID) has an active
+// corrald connection advertising FeaturePermissionDevin with ActionAnswerCard consent.
+func (m *Manager) SupportsDevinPermission(userID, hostID int64) bool {
+	if m == nil {
+		return false
+	}
+	_, sc, ok := m.clientAndConnForCap(userID, hostID, proto.ActionAnswerCard)
+	if !ok || sc == nil {
+		return false
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.hello != nil && sc.hello.HasFeature(proto.FeaturePermissionDevin)
+}
+
+// DevinBind forwards a Devin launch binding to corrald for (userID, hostID).
+func (m *Manager) DevinBind(ctx context.Context, userID, hostID int64, params proto.DevinBindParams) (*proto.DevinBindResult, error) {
+	client, sc, ok := m.clientAndConnForCap(userID, hostID, proto.ActionAnswerCard)
+	if !ok || client == nil || sc == nil {
+		return nil, ErrNotConnected
+	}
+	sc.mu.Lock()
+	hasFeature := sc.hello != nil && sc.hello.HasFeature(proto.FeaturePermissionDevin)
+	sc.mu.Unlock()
+	if !hasFeature {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "corrald lacks permission_devin"}
+	}
+	return client.DevinBind(ctx, params)
+}
+
+// DevinPolicy forwards a Devin runtime policy update to corrald for (userID, hostID).
+func (m *Manager) DevinPolicy(ctx context.Context, userID, hostID int64, params proto.DevinPolicyParams) (*proto.DevinPolicyResult, error) {
+	client, sc, ok := m.clientAndConnForCap(userID, hostID, proto.ActionAnswerCard)
+	if !ok || client == nil || sc == nil {
+		return nil, ErrNotConnected
+	}
+	sc.mu.Lock()
+	hasFeature := sc.hello != nil && sc.hello.HasFeature(proto.FeaturePermissionDevin)
+	sc.mu.Unlock()
+	if !hasFeature {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "corrald lacks permission_devin"}
+	}
+	return client.DevinPolicy(ctx, params)
+}
+
+// SetDevinPermissionCallbacks registers gateway callbacks for Devin delivery
+// confirmations, PostToolUse outcomes, and circuit-breaker trips.
+func (m *Manager) SetDevinPermissionCallbacks(
+	onDelivered func(refs []HostUserRef, ev proto.PermissionDeliveredEventData),
+	onPostToolUse func(refs []HostUserRef, ev proto.PermissionPostToolUseEventData),
+	onCircuitBreak func(refs []HostUserRef, ev proto.DevinCircuitBreakEventData),
+) {
+	if m == nil {
+		return
+	}
+	m.watchCbMu.Lock()
+	m.onPermissionDelivered = onDelivered
+	m.onPermissionPostToolUse = onPostToolUse
+	m.onDevinCircuitBreak = onCircuitBreak
+	m.watchCbMu.Unlock()
+}
+
+func (m *Manager) handlePermissionDeliveredEvent(sc *sharedConn, ev proto.Event) {
+	if len(ev.Data) == 0 {
+		return
+	}
+	var data proto.PermissionDeliveredEventData
+	if err := json.Unmarshal(ev.Data, &data); err != nil || data.ID == "" {
+		return
+	}
+	refs := m.connHostRefs(sc)
+	if len(refs) == 0 {
+		return
+	}
+	m.watchCbMu.RLock()
+	fn := m.onPermissionDelivered
+	m.watchCbMu.RUnlock()
+	if fn != nil {
+		fn(refs, data)
+	}
+}
+
+func (m *Manager) handlePermissionPostToolUseEvent(sc *sharedConn, ev proto.Event) {
+	if len(ev.Data) == 0 {
+		return
+	}
+	var data proto.PermissionPostToolUseEventData
+	if err := json.Unmarshal(ev.Data, &data); err != nil || data.ToolUseID == "" {
+		return
+	}
+	refs := m.connHostRefs(sc)
+	if len(refs) == 0 {
+		return
+	}
+	m.watchCbMu.RLock()
+	fn := m.onPermissionPostToolUse
+	m.watchCbMu.RUnlock()
+	if fn != nil {
+		fn(refs, data)
+	}
+}
+
+func (m *Manager) handleDevinCircuitBreakEvent(sc *sharedConn, ev proto.Event) {
+	if len(ev.Data) == 0 {
+		return
+	}
+	var data proto.DevinCircuitBreakEventData
+	if err := json.Unmarshal(ev.Data, &data); err != nil {
+		return
+	}
+	refs := m.connHostRefs(sc)
+	if len(refs) == 0 {
+		return
+	}
+	m.watchCbMu.RLock()
+	fn := m.onDevinCircuitBreak
+	m.watchCbMu.RUnlock()
+	if fn != nil {
+		fn(refs, data)
+	}
 }
 
 func isCleanHostPath(p string) bool {
@@ -244,7 +386,7 @@ func (m *Manager) handlePermissionResolvedEvent(sc *sharedConn, ev proto.Event) 
 
 func (m *Manager) syncPermissionsAsync(sc *sharedConn, client *Client, hello *proto.HelloResult) {
 	if m == nil || sc == nil || client == nil || hello == nil ||
-		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode)) {
+		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode) && !hello.HasFeature(proto.FeaturePermissionDevin)) {
 		return
 	}
 	m.watchCbMu.RLock()
@@ -320,7 +462,7 @@ func (m *Manager) runOnePermissionSync(
 	fn func(refs []HostUserRef, reqs []proto.PermissionRequestInfo, syncSeq uint64),
 ) {
 	if hello == nil ||
-		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode)) {
+		(!hello.HasFeature(proto.FeaturePermissionHook) && !hello.HasFeature(proto.FeatureCodexAppServer) && !hello.HasFeature(proto.FeaturePermissionOpenCode) && !hello.HasFeature(proto.FeaturePermissionDevin)) {
 		return
 	}
 	var syncSeq uint64

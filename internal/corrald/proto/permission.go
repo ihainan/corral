@@ -114,6 +114,7 @@ const (
 // codex_app_server.go).
 const (
 	PermissionAgentOpenCode = "opencode"
+	PermissionAgentDevin    = "devin"
 
 	PermissionKindPermission = "permission"
 	PermissionKindForm       = "form"
@@ -171,14 +172,17 @@ type PermissionRequestInfo struct {
 	CWD                   string          `json:"cwd,omitempty"`
 	PromptID              string          `json:"prompt_id,omitempty"`
 	PermissionMode        string          `json:"permission_mode,omitempty"`
+	ToolUseID             string          `json:"tool_use_id,omitempty"`
 	ToolName              string          `json:"tool_name"`
 	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
 	PlanTruncated         bool            `json:"plan_truncated,omitempty"`
+	AllowDisabled         bool            `json:"allow_disabled,omitempty"`
 	AgentID               string          `json:"agent_id,omitempty"`
 	AgentType             string          `json:"agent_type,omitempty"`
 	CreatedAtMs           int64           `json:"created_at_ms"`
 	ExpiresAtMs           int64           `json:"expires_at_ms"`
+	WebSubmitDeadlineMs   int64           `json:"web_submit_deadline_ms,omitempty"`
 }
 
 // PermissionListParams optionally paginates permission.list so no single wire
@@ -208,9 +212,10 @@ type PermissionDecideParams struct {
 
 // PermissionDecideResult is returned by permission.decide on success.
 type PermissionDecideResult struct {
-	OK         bool   `json:"ok"`
-	ID         string `json:"id"`
-	ResolvedBy string `json:"resolved_by,omitempty"`
+	OK           bool   `json:"ok"`
+	ID           string `json:"id"`
+	ResolvedBy   string `json:"resolved_by,omitempty"`
+	RejectMarker string `json:"reject_marker,omitempty"`
 }
 
 // PermissionReleaseParams are sent by the gateway to release a pending
@@ -234,6 +239,7 @@ type PermissionResolvedEventData struct {
 	LaunchToken    string `json:"launch_token,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
 	TranscriptPath string `json:"transcript_path,omitempty"`
+	ToolUseID      string `json:"tool_use_id,omitempty"`
 	ToolName       string `json:"tool_name,omitempty"`
 	AgentID        string `json:"agent_id,omitempty"`
 	AgentType      string `json:"agent_type,omitempty"`

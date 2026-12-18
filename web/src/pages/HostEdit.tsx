@@ -14,6 +14,7 @@ import { hasDuplicateHostName, hostDisambiguationText, mergeHostKeys, rememberJu
 import { sessionAgents } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
+import { DevinHookRow } from '../terminal/devinHook'
 import { HostCapabilitiesSection } from '../components/AccessTierBadge'
 import { HostKeyConfirmBody, HostKeyDialog } from '../components/HostKeyDialog'
 import { ImportDialog } from './Keys'
@@ -1281,6 +1282,9 @@ export function HostEditPage({ id }: { id?: number }) {
           />
           {editing && loaded && !hasUnsavedConnChanges && <AskHookRow hostId={id} hostName={savedHost?.name || name} />}
           {editing && loaded && !hasUnsavedConnChanges && <BellHookRow hostId={id} hostName={savedHost?.name || name} />}
+          {editing && loaded && !hasUnsavedConnChanges && (
+            <DevinHookRow hostId={id} hostName={savedHost?.name || name} hostUser={savedHost?.username || username} />
+          )}
         </div>
       )}
       {hostKeyPrompt && (

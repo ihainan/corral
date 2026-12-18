@@ -851,6 +851,14 @@ func (s *Server) removeConn(c *Conn) {
 	}
 }
 
+// ConnectedGateways returns the number of currently connected non-hook gateway clients.
+func (s *Server) ConnectedGateways() int {
+	if s == nil {
+		return 0
+	}
+	return s.connectedCount()
+}
+
 func (s *Server) connectedCount() int {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
@@ -908,6 +916,14 @@ type Conn struct {
 	user         string
 	hasHello     bool
 	isHook       bool
+}
+
+// PeerPID returns the kernel-verified SO_PEERCRED PID of the connected local peer.
+func (c *Conn) PeerPID() int {
+	if c == nil {
+		return 0
+	}
+	return c.peerPID
 }
 
 // MarkHook marks this connection as a local hook invocation rather than a

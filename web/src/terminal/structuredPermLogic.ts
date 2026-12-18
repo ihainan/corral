@@ -132,14 +132,15 @@ export function isPermissionRequestHeld(
   if (!req || !req.id || !req.tool_name) return false
   if (releasedIds?.has(req.id)) return false
   if (
-    (isSubagentPermissionRequest(req) || req.agent_kind === 'codex' || req.agent_kind === 'opencode') &&
+    (isSubagentPermissionRequest(req) || req.agent_kind === 'codex' || req.agent_kind === 'opencode' || req.agent_kind === 'devin') &&
     nowMs !== undefined &&
-    req.expires_at_ms > 0
+    (req.web_submit_deadline_ms || req.expires_at_ms > 0)
   ) {
     if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
       return req.remaining_ms > 0
     }
-    return req.expires_at_ms > nowMs
+    const deadline = req.agent_kind === 'devin' && req.web_submit_deadline_ms ? req.web_submit_deadline_ms : req.expires_at_ms
+    return deadline > nowMs
   }
   return true
 }

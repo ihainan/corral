@@ -1146,29 +1146,52 @@ func (h *eventHub) forgetWakePIDs(uid, hid int64, pids []int) {
 	h.mu.Unlock()
 }
 
+// HasOnlineWebClient reports whether userID currently has at least one connected
+// /api/events/ws browser client.
+func (h *eventHub) HasOnlineWebClient(userID int64) bool {
+	if h == nil || userID <= 0 {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	return len(h.byUser[userID]) > 0
+}
+
 func (h *eventHub) addSub(sub *eventSub) {
 	h.mu.Lock()
 	h.subs[sub] = struct{}{}
+	wasEmpty := len(h.byUser[sub.userID]) == 0
 	if h.byUser[sub.userID] == nil {
 		h.byUser[sub.userID] = make(map[*eventSub]struct{})
 	}
 	h.byUser[sub.userID][sub] = struct{}{}
 	h.mu.Unlock()
+	if wasEmpty && h.s != nil {
+		h.s.onWebClientPresenceChanged(sub.userID, true)
+	}
 }
 
 func (h *eventHub) removeSub(sub *eventSub) {
 	h.mu.Lock()
 	delete(h.subs, sub)
+	becameEmpty := false
 	if us := h.byUser[sub.userID]; us != nil {
 		delete(us, sub)
 		if len(us) == 0 {
 			delete(h.byUser, sub.userID)
+			becameEmpty = true
 		}
 	}
 	h.cancelDeferredWakesForUnwatchedLocked(sub.userID)
 	h.mu.Unlock()
 	if h.s != nil && h.s.corrald != nil {
 		h.s.corrald.RemoveWatcher(sub)
+	}
+	if becameEmpty && h.s != nil {
+		h.s.onWebClientPresenceChanged(sub.userID, false)
 	}
 }
 

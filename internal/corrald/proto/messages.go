@@ -28,17 +28,26 @@ const (
 	MethodPermissionList     = "permission.list"
 	MethodPermissionDecide   = "permission.decide"
 	MethodPermissionRelease  = "permission.release"
+	MethodDevinPrecheck      = "permission.devin_precheck"
+	MethodDevinRegister      = "permission.devin_register"
+	MethodDevinDelivered     = "permission.devin_delivered"
+	MethodDevinPostToolUse   = "permission.devin_post_tool_use"
+	MethodDevinBind          = "permission.devin_bind"
+	MethodDevinPolicy        = "permission.devin_policy"
 	MethodCodexWatchThreads  = "codex.watch_threads"
 )
 
 // Server-pushed event names.
 const (
-	EventDaemonReconnect    = "daemon.reconnect"
-	EventAgentStatus        = "agent.status"
-	EventAgentChanged       = "agent.changed"
-	EventConvoDelta         = "convo.delta"
-	EventPermissionRequest  = "permission.request"
-	EventPermissionResolved = "permission.resolved"
+	EventDaemonReconnect       = "daemon.reconnect"
+	EventAgentStatus           = "agent.status"
+	EventAgentChanged          = "agent.changed"
+	EventConvoDelta            = "convo.delta"
+	EventPermissionRequest     = "permission.request"
+	EventPermissionResolved    = "permission.resolved"
+	EventPermissionDelivered   = "permission.delivered"
+	EventPermissionPostToolUse = "permission.post_tool_use"
+	EventDevinCircuitBreak     = "permission.devin_circuit_break"
 )
 
 // Structured RPC error codes.
@@ -132,6 +141,10 @@ const (
 	// OpenCode 2.x shared-service permission requests and forms over the
 	// structured permission pipeline.
 	FeaturePermissionOpenCode = "permission_opencode"
+	// FeaturePermissionDevin indicates the daemon supports structured Devin CLI
+	// PermissionRequest / PostToolUse hooks with two-phase handshake, identity
+	// binding, delivery confirmation, and circuit-breaker enforcement.
+	FeaturePermissionDevin = "permission_devin"
 	// FeatureCodexAppServer indicates the daemon supports bridging structured
 	// approval and question requests from the local Codex app-server daemon
 	// control socket for Corral-known Codex threads (`codex.watch_threads`).
@@ -148,7 +161,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeatureReplyOwnDraft}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that
