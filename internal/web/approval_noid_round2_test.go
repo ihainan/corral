@@ -333,5 +333,165 @@ func TestNoIDPhaseARound2SummaryIsolationAndDevinQueryHardening(t *testing.T) {
 		if gotMissingID.Complete {
 			t.Fatalf("tool node with empty tool_call_id got Complete=true (%+v), want Complete=false", gotMissingID)
 		}
+
+		// 3. Single tool_call with a preceding role == "tool" node lacking tool_call_id MUST also return complete=false.
+		gotSingleMissingID := runQuery(t, []dvNode{
+			sys0(0, -1),
+			user(1, 0, "run one"),
+			asst(2, 1, "", "tool_calls", call("c1", "exec", map[string]any{"command": "echo single"})),
+			result(3, 2, "", "finished without id", nil),
+		}, 3)
+		if gotSingleMissingID.Complete {
+			t.Fatalf("single tool_call + tool node missing tool_call_id got Complete=true (%+v), want Complete=false", gotSingleMissingID)
+		}
 	})
+}
+
+// TestNoIDPhaseARound3OpenCodeHerdrRestartedPIDRefused verifies Round 3 Item 2:
+// when a herdr pane labeled opencode restarts from cached v25 PID 100 to a new
+// OpenCode process PID 200 (TerminalID unchanged, st.bind not refreshed yet),
+// live probe detects PID 200 != bind.PID 100 and refuses /herdr/.../reply with
+// 409 approval_terminal_only and 0 keys.
+func TestNoIDPhaseARound3OpenCodeHerdrRestartedPIDRefused(t *testing.T) {
+	ocPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ echo restarted\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+	ocAnsi := strings.Replace(ocPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
+
+	h := newHarness(t)
+	admin := h.admin()
+	hd := newFakeHerdr(t)
+	hd.setScreen(ocAnsi)
+	hd.setRecent(ocAnsi)
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-restart", "agent_session": map[string]any{"agent": "opencode", "value": "ses_ocrestart1"}}}
+	hd.agents = hd.panes
+	base, id := herdrReplyEnv(t, h, admin, hd)
+	pane := herdr.Pane{
+		ID:           "w1:p1",
+		Agent:        "opencode",
+		AgentStatus:  herdr.StatusBlocked,
+		TerminalID:   "term-oc-restart",
+		AgentSession: &herdr.AgentSessionInfo{Agent: "opencode", Value: "ses_ocrestart1"},
+	}
+	h.srv.herdrSocks.setServer(id, "noid-r3-oc-restart", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
+	}, nil)
+
+	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	sess, err := h.srv.terms.Get(me, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := h.srv.convos.get(convoStateKey(sess, "w1:p1"))
+	st.mu.Lock()
+	st.agent = "opencode"
+	st.sid = "ses_ocrestart1"
+	st.bind = &convoBind{Pane: "w1:p1", TerminalID: "term-oc-restart", PID: 100, Start: 200, Session: "ses_ocrestart1", Agent: "opencode"}
+	oc := convo.NewOpenCode()
+	oc.Feed([]byte(`{"k":"s","title":"demo","busy":true,"sc":"v25"}` + "\n"))
+	st.parser = oc
+	st.mu.Unlock()
+
+	notifyTimingMu.Lock()
+	prevProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		// Pane restarted to a brand-new OpenCode process (PID 200, Start 300).
+		return herdrClaudeProbeResult{
+			probed:       true,
+			scanAt:       time.Now(),
+			otherFGAgent: "opencode",
+			otherFGPID:   200,
+			otherFGStart: 300,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevProbe
+		notifyTimingMu.Unlock()
+	})
+
+	scr := admin.do("GET", base+"screen", nil).json()
+	dig, _ := scr["digest"].(string)
+	rep := admin.do("POST", base+"reply", map[string]any{
+		"digest": dig,
+		"keys":   []string{"enter"},
+		"choice": "Allow once",
+	})
+	mustStatus(t, rep, 409, "restarted opencode PID must refuse")
+	if rep.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+		t.Fatalf("restarted opencode reply = (%q, typed=%v), want %s and 0 keys", rep.code(), hd.typed(), errCodeApprovalTerminalOnly)
+	}
+}
+
+// TestNoIDPhaseARound3OpenCodeV25BridgeHerdrScreenLabeledAndUnlabeled verifies
+// Round 3 Item 3: OpenCode v25 with an active Bridge request returns
+// approval_readonly=true, approval_readonly_reason="opencode_bridge_in_convo"
+// on /herdr/.../screen both when hp.Agent=="opencode" and when hp.Agent=="".
+func TestNoIDPhaseARound3OpenCodeV25BridgeHerdrScreenLabeledAndUnlabeled(t *testing.T) {
+	ocPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ git diff\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+	ocAnsi := strings.Replace(ocPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
+
+	for _, tc := range []struct {
+		name    string
+		hpAgent string
+	}{
+		{"labeled_opencode_v25_bridge", "opencode"},
+		{"unlabeled_hp_agent_v25_bridge", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			admin := h.admin()
+			hd := newFakeHerdr(t)
+			hd.setScreen(ocAnsi)
+			hd.setRecent(ocAnsi)
+			hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": tc.hpAgent, "agent_status": "blocked", "terminal_id": "term-br-v25", "agent_session": map[string]any{"agent": "opencode", "value": "ses_brv25test1"}}}
+			hd.agents = hd.panes
+			base, id := herdrReplyEnv(t, h, admin, hd)
+			pane := herdr.Pane{
+				ID:           "w1:p1",
+				Agent:        tc.hpAgent,
+				AgentStatus:  herdr.StatusBlocked,
+				TerminalID:   "term-br-v25",
+				AgentSession: &herdr.AgentSessionInfo{Agent: "opencode", Value: "ses_brv25test1"},
+			}
+			h.srv.herdrSocks.setServer(id, "noid-r3-"+tc.name, 1, func() (*herdr.Snapshot, time.Time) {
+				return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
+			}, nil)
+
+			me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+			sess, err := h.srv.terms.Get(me, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := h.srv.convos.get(convoStateKey(sess, "w1:p1"))
+			st.mu.Lock()
+			st.agent = "opencode"
+			st.sid = "ses_brv25test1"
+			st.ocService = true
+			st.bind = &convoBind{Pane: "w1:p1", TerminalID: "term-br-v25", PID: 310, Start: 410, Session: "ses_brv25test1", Agent: "opencode"}
+			oc := convo.NewOpenCode()
+			oc.Feed([]byte(`{"k":"s","title":"demo","busy":true,"sc":"v25"}` + "\n"))
+			st.parser = oc
+			st.mu.Unlock()
+
+			h.srv.onCorraldPermissionRequest([]gw.HostUserRef{{UserID: sess.OwnerID, HostID: sess.HostID}}, proto.PermissionRequestInfo{
+				ID:          "oc:perm:bridge-v25-" + tc.name,
+				AgentKind:   proto.PermissionAgentOpenCode,
+				Kind:        proto.PermissionKindPermission,
+				SessionID:   "ses_brv25test1",
+				ToolName:    "shell",
+				ToolInput:   json.RawMessage(`{"request_id":"bridge-v25-1","action":"shell","resources":["git diff"]}`),
+				CreatedAtMs: time.Now().UnixMilli(),
+			})
+
+			scrResp := admin.do("GET", base+"screen", nil)
+			mustStatus(t, scrResp, 200, tc.name+" GET screen")
+			scr := scrResp.json()
+			if ro, _ := scr["approval_readonly"].(bool); !ro {
+				t.Fatalf("%s approval_readonly = %v, want true (body=%v)", tc.name, scr["approval_readonly"], scr)
+			}
+			if reason, _ := scr["approval_readonly_reason"].(string); reason != "opencode_bridge_in_convo" {
+				t.Fatalf("%s approval_readonly_reason = %q, want opencode_bridge_in_convo", tc.name, reason)
+			}
+		})
+	}
 }

@@ -410,4 +410,24 @@ func TestNoIDPhaseARound2SummaryCrossSessionBlockedOverSSH(t *testing.T) {
 	if gotDv.Complete || sshExecs.Load() != 0 {
 		t.Fatalf("devin cross-session summary = %+v sshExecs=%d, want complete=false and 0 SSH execs", gotDv, sshExecs.Load())
 	}
+
+	// 3. Round 3 Item 4a: Agy mismatch with NON-EMPTY caller logPath MUST still short-circuit (0 SSH).
+	gotAgyNonEmpty := env.srv.readAgyReadonlySummary(context.Background(), sess, "w1:p1", stAgy.log, "22222222-2222-2222-2222-222222222222", "/new", "term-1")
+	if gotAgyNonEmpty.Complete || sshExecs.Load() != 0 {
+		t.Fatalf("agy mismatch with explicit logPath = %+v sshExecs=%d, want complete=false and 0 SSH execs", gotAgyNonEmpty, sshExecs.Load())
+	}
+
+	// 4. Round 3 Item 4b: Agy and Devin with conflicting locatedProc loc.sid MUST short-circuit (0 SSH).
+	env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/h.sock"}}
+	env.srv.herdrSocks.setLocatedProc(sess.ID, "w1:p1", 100, 200, "agy", "33333333-3333-3333-3333-333333333333", "", "term-1", time.Now())
+	gotAgyLoc := env.srv.readAgyReadonlySummary(context.Background(), sess, "w1:p1", stAgy.log, stAgy.sid, "/old", "term-1")
+	if gotAgyLoc.Complete || sshExecs.Load() != 0 {
+		t.Fatalf("agy conflicting loc.sid = %+v sshExecs=%d, want complete=false and 0 SSH execs", gotAgyLoc, sshExecs.Load())
+	}
+
+	env.srv.herdrSocks.setLocatedProc(sess.ID, "w1:p2", 101, 201, "devin", "other-session", "", "term-2", time.Now())
+	gotDvLoc := env.srv.readDevinReadonlySummary(context.Background(), sess, "w1:p2", stDv.log, "brave-otter", "/old", "term-2")
+	if gotDvLoc.Complete || sshExecs.Load() != 0 {
+		t.Fatalf("devin conflicting loc.sid = %+v sshExecs=%d, want complete=false and 0 SSH execs", gotDvLoc, sshExecs.Load())
+	}
 }

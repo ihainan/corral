@@ -106,6 +106,10 @@ func TestNoIDPhaseAHerdrReplyRefusesAgyDevinAndOpenCodeStandalone(t *testing.T) 
 			hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": tc.agent, "agent_status": "blocked"}}
 			base, id := herdrReplyEnv(t, h, admin, hd)
 			pane := herdr.Pane{ID: "w1:p1", Agent: tc.agent, AgentStatus: herdr.StatusBlocked}
+			if tc.agent == "opencode" && tc.ocSchema != "" {
+				pane.TerminalID = "term-oc-2024"
+				pane.AgentSession = &herdr.AgentSessionInfo{Agent: "opencode", Value: "ses_oc2024test"}
+			}
 			h.srv.herdrSocks.setServer(id, "noid-phasea-"+tc.name, 1, func() (*herdr.Snapshot, time.Time) {
 				return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
 			}, nil)
@@ -119,7 +123,16 @@ func TestNoIDPhaseAHerdrReplyRefusesAgyDevinAndOpenCodeStandalone(t *testing.T) 
 				st := h.srv.convos.get(convoStateKey(sess, "w1:p1"))
 				st.mu.Lock()
 				st.agent = "opencode"
+				st.sid = "ses_oc2024test"
 				st.ocService = tc.ocService
+				st.bind = &convoBind{
+					Pane:       "w1:p1",
+					TerminalID: "term-oc-2024",
+					PID:        400,
+					Start:      500,
+					Session:    "ses_oc2024test",
+					Agent:      "opencode",
+				}
 				oc := convo.NewOpenCode()
 				if tc.ocSchema == "v20_24" {
 					oc.Feed([]byte(`{"k":"s","title":"demo","busy":true,"sc":"v20_24"}` + "\n"))

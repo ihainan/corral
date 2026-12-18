@@ -1630,6 +1630,24 @@ func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
 	stOC.parser = ocParser
 	stOC.mu.Unlock()
 
+	notifyTimingMu.Lock()
+	prevProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:       true,
+			scanAt:       time.Now(),
+			otherFGAgent: "opencode",
+			otherFGPID:   500,
+			otherFGStart: 600,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevProbe
+		notifyTimingMu.Unlock()
+	})
+
 	// 1. Plain screen with NO ANSI highlight -> GET screen omits focused_choice and POST Enter refuses 409 menu_unreadable, 0 keys.
 	shownPlain := admin.do("GET", base+"screen", nil).json()
 	digPlain, _ := shownPlain["digest"].(string)
@@ -1696,12 +1714,20 @@ func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
 	}
 
 	// 7. Mid-flight TerminalID change invalidates bound v25 evidence before Enter -> 409 approval_terminal_only, 0 extra keys.
+	ocAllowOnceAnsi2 := strings.Replace(ocAllowOnceAnsi, "echo needs-ok", "echo needs-ok-2", 1)
+	switchedPane := pane
+	switchedPane.TerminalID = "term-oc-switched"
 	hd.mu.Lock()
 	hd.sent = nil
-	hd.screen = ocAllowOnceAnsi
+	hd.screen = ocAllowOnceAnsi2
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-switched", "agent_session": map[string]any{"agent": "opencode", "value": "ses_v25horiz12"}}}
+	hd.agents = hd.panes
 	hd.mu.Unlock()
-	pane.TerminalID = "term-oc-switched"
-	rSwitched := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}, "choice": focused})
+	h.srv.herdrSocks.setServer(id, "review4-opencode-switched", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{switchedPane}}, time.Now()
+	}, nil)
+	dig2, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	rSwitched := admin.do("POST", base+"reply", map[string]any{"digest": dig2, "keys": []string{"enter"}, "choice": focused})
 	mustStatus(t, rSwitched, 409, "OpenCode switched TerminalID must refuse")
 	if rSwitched.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
 		t.Fatalf("OpenCode switched TerminalID = (%q, typed=%v), want %s and 0 keys", rSwitched.code(), hd.typed(), errCodeApprovalTerminalOnly)

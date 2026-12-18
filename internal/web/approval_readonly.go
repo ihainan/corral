@@ -152,6 +152,35 @@ func (s *Server) readonlyApprovalPolicy(sess *term.Session, pane, agent, sid str
 //   - Unknown / unverified agent: A+.
 func (s *Server) readonlyApprovalPolicyWithIdentity(sess *term.Session, pane, agent string, id readonlyApprovalIdentity) (readonly bool, reason string) {
 	kind := canonicalAgentKind(agent)
+	// When a herdr snapshot has not labeled hp.Agent yet on a screen-only
+	// endpoint (ForScreen=true), recover the bound agent kind (agy, devin,
+	// opencode) from cached conversation state when its TerminalID matches.
+	if kind == "" && id.ForScreen && s != nil && sess != nil {
+		if st := s.peekConvoStateForPane(sess, pane); st != nil {
+			st.mu.Lock()
+			stAgent := canonicalAgentKind(st.agent)
+			var bindTerm string
+			hasBind := st.bind != nil
+			if hasBind {
+				if stAgent == "" {
+					stAgent = canonicalAgentKind(st.bind.Agent)
+				}
+				bindTerm = sanitizeTermID(st.bind.TerminalID)
+			}
+			st.mu.Unlock()
+			if hasBind && (stAgent == "agy" || stAgent == "devin" || stAgent == "opencode") {
+				wantTerm := sanitizeTermID(id.TerminalID)
+				if wantTerm == "" && sess.CurrentPersistence() == "herdr" && pane != "" {
+					if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+						wantTerm = sanitizeTermID(hp.TerminalID)
+					}
+				}
+				if wantTerm == "" || bindTerm == "" || wantTerm == bindTerm {
+					kind = stAgent
+				}
+			}
+		}
+	}
 	switch kind {
 	case "agy":
 		return true, "agy"
@@ -338,27 +367,35 @@ func (s *Server) readAgyReadonlySummary(ctx context.Context, sess *term.Session,
 				if wantTerm != "" && bindCopy.TerminalID != "" && sanitizeTermID(bindCopy.TerminalID) != wantTerm {
 					mismatch = true
 				}
-				if !mismatch && sess.CurrentPersistence() == "herdr" && pane != "" {
-					if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
-						if (loc.agent != "" && loc.agent != "agy") ||
-							(loc.pid > 0 && bindCopy.PID > 0 && (loc.pid != bindCopy.PID || (loc.start > 0 && bindCopy.Start > 0 && loc.start != bindCopy.Start))) ||
-							(loc.termID != "" && bindCopy.TerminalID != "" && sanitizeTermID(loc.termID) != sanitizeTermID(bindCopy.TerminalID)) {
-							mismatch = true
-						}
+			}
+			if !mismatch && sess.CurrentPersistence() == "herdr" && pane != "" {
+				if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+					locSID := normalizeRealSID(loc.sid)
+					if (loc.agent != "" && loc.agent != "agy") ||
+						(locSID != "" && ((wantSID != "" && locSID != wantSID) || (stSID != "" && locSID != stSID))) ||
+						(hasBind && loc.pid > 0 && bindCopy.PID > 0 && (loc.pid != bindCopy.PID || (loc.start > 0 && bindCopy.Start > 0 && loc.start != bindCopy.Start))) ||
+						(hasBind && loc.termID != "" && bindCopy.TerminalID != "" && sanitizeTermID(loc.termID) != sanitizeTermID(bindCopy.TerminalID)) {
+						mismatch = true
 					}
 				}
 			}
 			if mismatch {
-				if strings.TrimSpace(logPath) == "" {
-					return empty
-				}
-			} else {
-				if strings.TrimSpace(logPath) == "" {
-					logPath = stLog
-				}
-				if strings.TrimSpace(cwd) == "" && hasBind {
-					cwd = bindCopy.cwd
-				}
+				return empty
+			}
+			if strings.TrimSpace(logPath) == "" {
+				logPath = stLog
+			}
+			if strings.TrimSpace(cwd) == "" && hasBind {
+				cwd = bindCopy.cwd
+			}
+		}
+	} else if sess.CurrentPersistence() == "herdr" && pane != "" {
+		if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+			locSID := normalizeRealSID(loc.sid)
+			if (loc.agent != "" && loc.agent != "agy") ||
+				(locSID != "" && wantSID != "" && locSID != wantSID) ||
+				(wantTerm != "" && loc.termID != "" && sanitizeTermID(loc.termID) != wantTerm) {
+				return empty
 			}
 		}
 	}
@@ -553,7 +590,7 @@ func (s *Server) readDevinReadonlySummary(ctx context.Context, sess *term.Sessio
 	}
 	normCaller := normalizeRealSID(callerSID)
 	wantTerm := sanitizeTermID(termID)
-	var normStSID, normHerdrSID string
+	var normStSID, normHerdrSID, normLocSID string
 	var stDB, stCWD, hpCWD string
 
 	if sess.CurrentPersistence() == "herdr" && pane != "" {
@@ -592,13 +629,15 @@ func (s *Server) readDevinReadonlySummary(ctx context.Context, sess *term.Sessio
 			if hasBind && wantTerm != "" && bindCopy.TerminalID != "" && sanitizeTermID(bindCopy.TerminalID) != wantTerm {
 				return empty
 			}
-			if hasBind && sess.CurrentPersistence() == "herdr" && pane != "" {
+			if sess.CurrentPersistence() == "herdr" && pane != "" {
 				if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
 					if (loc.agent != "" && loc.agent != "devin") ||
-						(loc.pid > 0 && bindCopy.PID > 0 && (loc.pid != bindCopy.PID || (loc.start > 0 && bindCopy.Start > 0 && loc.start != bindCopy.Start))) ||
-						(loc.termID != "" && bindCopy.TerminalID != "" && sanitizeTermID(loc.termID) != sanitizeTermID(bindCopy.TerminalID)) {
+						(wantTerm != "" && loc.termID != "" && sanitizeTermID(loc.termID) != wantTerm) ||
+						(hasBind && loc.pid > 0 && bindCopy.PID > 0 && (loc.pid != bindCopy.PID || (loc.start > 0 && bindCopy.Start > 0 && loc.start != bindCopy.Start))) ||
+						(hasBind && loc.termID != "" && bindCopy.TerminalID != "" && sanitizeTermID(loc.termID) != sanitizeTermID(bindCopy.TerminalID)) {
 						return empty
 					}
+					normLocSID = normalizeRealSID(loc.sid)
 				}
 			}
 			normStSID = stSIDRaw
@@ -607,12 +646,20 @@ func (s *Server) readDevinReadonlySummary(ctx context.Context, sess *term.Sessio
 				stCWD = bindCopy.cwd
 			}
 		}
+	} else if sess.CurrentPersistence() == "herdr" && pane != "" {
+		if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+			if (loc.agent != "" && loc.agent != "devin") ||
+				(wantTerm != "" && loc.termID != "" && sanitizeTermID(loc.termID) != wantTerm) {
+				return empty
+			}
+			normLocSID = normalizeRealSID(loc.sid)
+		}
 	}
 
-	// Three-way SID consistency check: callerSID, lock-cached stSID, and herdrSID.
+	// Multi-way SID consistency check: callerSID, lock-cached stSID, herdrSID, and locatedProc SID.
 	// Any disagreement between two non-empty sources fails closed to incomplete.
 	resolvedSID := ""
-	for _, cand := range []string{normCaller, normStSID, normHerdrSID} {
+	for _, cand := range []string{normCaller, normStSID, normHerdrSID, normLocSID} {
 		if cand == "" {
 			continue
 		}

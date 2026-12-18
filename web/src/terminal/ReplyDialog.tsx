@@ -496,7 +496,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     },
   }
   const isDialogBusyRef = useRef<() => boolean>(() => false)
-  const { screen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, forcedReadonly, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
+  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
     onLoaded,
     resizedAt,
     onSent: onClose,
@@ -580,6 +580,18 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
         if (e instanceof ApiError && e.code === 'not_waiting') {
           setOwn({ busy: false, error: '', stuck: '' })
           void handleNotWaiting()
+          return
+        }
+        if (e instanceof ApiError && e.code === 'approval_terminal_only') {
+          setForcedReadonly?.(true)
+          setScreen((prev) => ({
+            ...(prev ?? { text: '', digest: '' }),
+            approval_readonly: true,
+            approval_readonly_reason: 'approval_terminal_only',
+            approval_summary: null,
+          }))
+          setOwn({ busy: false, error: askRefusalText(e), stuck: '' })
+          void load()
           return
         }
         if (isCorraldUnknownResult(e)) {
@@ -1233,6 +1245,18 @@ export function InlineReply({
           void handleNotWaiting()
           return
         }
+        if (e instanceof ApiError && e.code === 'approval_terminal_only') {
+          setForcedReadonly?.(true)
+          setScreen((prev) => ({
+            ...(prev ?? { text: '', digest: '' }),
+            approval_readonly: true,
+            approval_readonly_reason: 'approval_terminal_only',
+            approval_summary: null,
+          }))
+          setAmendError(askRefusalText(e))
+          void load()
+          return
+        }
         if (isCorraldUnknownResult(e)) {
           setAmendStuck(on)
           setAmendError(t('corrald.unknownResult'))
@@ -1275,6 +1299,18 @@ export function InlineReply({
         submitGuard.reset?.()
         if (e instanceof ApiError && e.code === 'not_waiting') {
           void handleNotWaiting()
+          return
+        }
+        if (e instanceof ApiError && e.code === 'approval_terminal_only') {
+          setForcedReadonly?.(true)
+          setScreen((prev) => ({
+            ...(prev ?? { text: '', digest: '' }),
+            approval_readonly: true,
+            approval_readonly_reason: 'approval_terminal_only',
+            approval_summary: null,
+          }))
+          setAmendError(askRefusalText(e))
+          void load()
           return
         }
         if (isCorraldUnknownResult(e)) {

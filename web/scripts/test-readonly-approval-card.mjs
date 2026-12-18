@@ -640,4 +640,94 @@ const flushMicrotasks = async () => {
   runner.cleanup()
 }
 
+// 7e. Round 3 Item 5: Custom-text answer paths (ReplyDialog codexOwn & InlineReply ownWords/codexOwn)
+//     receiving 409 approval_terminal_only immediately switch to ReadonlyApprovalCard before load() settles.
+{
+  i18n.setLang('zh-CN')
+  const ShowTerminal = { _currentValue: () => {} }
+  const runner = makeStatefulRunner()
+  let loadCalls = 0
+  let resolveReload = null
+  const { ReplyDialog } = loadReplyComponents(runner.hooks, {
+    ShowTerminal,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    codexAsk: () => ({ kind: 'question', question: 'Pick one', lines: [], scrolled: false }),
+    codexQuestionKey: () => 'q1',
+    choices: () => [
+      { key: '1', label: 'Option A', rawLabel: 'Option A' },
+      { key: '2', label: 'None of the above', rawLabel: 'None of the above' },
+    ],
+    codexAnswerWith: async () => {
+      throw new TestApiError(409, 'approval_terminal_only', 'This agent requires approving prompts in the terminal.', {
+        detail: 'approval_terminal_only',
+        message_zh: '请在终端处理',
+      })
+    },
+    herdrTarget: (sessionId, agent) => ({
+      key: sessionId + ' ' + agent.pane_id,
+      agent: agent.agent,
+      screen: () => {
+        const idx = loadCalls++
+        if (idx === 0) {
+          return Promise.resolve({
+            text: 'Pick one\n1. Option A\n2. None of the above',
+            digest: 'dig-cx-own-1',
+            approval_readonly: false,
+          })
+        }
+        return new Promise((res) => {
+          resolveReload = () =>
+            res({
+              text: 'Pick one\n1. Option A\n2. None of the above',
+              digest: 'dig-cx-own-1',
+              approval_readonly: true,
+              approval_readonly_reason: 'approval_terminal_only',
+              approval_summary: { complete: false, source: 'none' },
+            })
+        })
+      },
+      reply: async () => {},
+    }),
+  })
+  const render = () =>
+    runner.renderOnce(() =>
+      ReplyDialog({
+        sessionId: 'sess-cx-own',
+        agent: { pane_id: 'w1:p1', agent: 'codex', title: 'demo' },
+        onClose: () => {},
+        onOpenTerminal: () => {},
+      }),
+    )
+  render()
+  await flushMicrotasks()
+  const tree0 = render()
+  function findNodes(node, pred, acc = []) {
+    if (!node || typeof node !== 'object') return acc
+    if (Array.isArray(node)) {
+      for (const item of node) findNodes(item, pred, acc)
+      return acc
+    }
+    if (pred(node)) acc.push(node)
+    if (node.props?.children) findNodes(node.props.children, pred, acc)
+    return acc
+  }
+  const [inputEl] = findNodes(tree0, (n) => n.type === 'input')
+  assert.ok(inputEl, 'custom text input present before 409')
+  inputEl.props.onChange({ target: { value: 'custom answer' } })
+  const treeTyped = render()
+  const [formEl] = findNodes(treeTyped, (n) => n.type === 'form')
+  assert.ok(formEl, 'custom text form present before 409')
+  formEl.props.onSubmit({ preventDefault() {} })
+  await flushMicrotasks()
+  const treeAfter409 = render()
+  const htmlAfter409 = renderToStaticMarkup(treeAfter409)
+  assert.match(htmlAfter409, /打开终端/, 'codexOwn 409 switches immediately to ReadonlyApprovalCard before reload settles')
+  assert.doesNotMatch(htmlAfter409, /<input\b|Option A|None of the above/, 'custom input and options removed immediately on 409')
+  assert.equal(loadCalls, 2, 'codexOwn 409 triggers reload')
+  resolveReload?.()
+  await flushMicrotasks()
+  runner.cleanup()
+}
+
 console.log('test-readonly-approval-card.mjs: all assertions passed')
