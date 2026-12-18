@@ -4055,6 +4055,11 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	agentKind := canonicalAgentKind(hp.Agent)
+	if s.isDevinHerdrPane(sess.ID, pane) {
+		agentKind = "devin"
+	} else if agyPane && agentKind == "" {
+		agentKind = "agy"
+	}
 	var full, text, digest string
 	var cut bool
 	var err error
@@ -4101,6 +4106,11 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		text = s.herdrJoined(ctx, sess, pane, text)
 	}
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
+	if s.attachReadonlyApprovalFields(ctx, sess, pane, agentKind, "", agentSession(hp), hp.WorkCwd(), resp) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	if agentKind == "codex" {
 		cxLog := s.codexLogPathForHerdrPane(ctx, sess, s.herdrSocks.get(sess.ID), pane)
 		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, cxLog)
@@ -4777,7 +4787,26 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			cachedAgyHint = true
 		}
 	}
-	readAsAgy := agyPane || cachedAgyHint
+	if agyPane || cachedAgyHint || devinPane {
+		reader.Close()
+		refReason = errCodeApprovalTerminalOnly
+		writeApprovalTerminalOnly(w)
+		return
+	}
+	if agentKind == "opencode" {
+		if s.shouldRefuseOpenCodeHerdrReply(sess, pane, agentSession(hp)) {
+			reader.Close()
+			refReason = errCodeApprovalTerminalOnly
+			writeApprovalTerminalOnly(w)
+			return
+		}
+	} else if agentKind != "" && agentKind != "claude" && agentKind != "codex" {
+		reader.Close()
+		refReason = errCodeApprovalTerminalOnly
+		writeApprovalTerminalOnly(w)
+		return
+	}
+	readAsAgy := false
 	readAsOCAnsi := agentKind == "opencode"
 	var fullShown, menuInitScreen, shown, shownDigest string
 	var shownCut bool
@@ -5056,12 +5085,23 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			} else {
 				s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
 				if agentKind == "" && probe.otherFGAgent != "" {
-					agentKind = probe.otherFGAgent
-					if agentKind == "devin" {
-						devinPane = true
-					} else if agentKind == "agy" {
-						agyPane = true
-						readAsAgy = true
+					agentKind = canonicalAgentKind(probe.otherFGAgent)
+					refAgent = agentKind
+					if agentKind == "devin" || agentKind == "agy" {
+						refReason = errCodeApprovalTerminalOnly
+						writeApprovalTerminalOnly(w)
+						return
+					}
+					if agentKind == "opencode" {
+						if s.shouldRefuseOpenCodeHerdrReply(sess, pane, agentSession(hp)) {
+							refReason = errCodeApprovalTerminalOnly
+							writeApprovalTerminalOnly(w)
+							return
+						}
+					} else if agentKind != "" && agentKind != "codex" && agentKind != "claude" {
+						refReason = errCodeApprovalTerminalOnly
+						writeApprovalTerminalOnly(w)
+						return
 					}
 				}
 			}
@@ -5730,9 +5770,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				enterTyper.Close()
 			}
 			if errors.Is(err, errHerdrAlertGone) {
-				if devinPane {
-					s.devinPressed(sess, pane)
-				}
 				writeError(w, http.StatusGone, "alert_gone", "the agent no longer waits as the alert said")
 				return
 			}
@@ -5755,16 +5792,10 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 				return
 			}
 			if errors.Is(err, convo.ErrMenuUnreadable) {
-				if devinPane {
-					s.devinPressed(sess, pane)
-				}
 				writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
 				return
 			}
 			if errors.Is(err, convo.ErrMenuChanged) {
-				if devinPane {
-					s.devinPressed(sess, pane)
-				}
 				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 				return
 			}
@@ -5928,12 +5959,6 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 		err = typer.SendKeys(ctx, pane, keys)
 	} else {
 		err = typer.SendKeys(ctx, pane, keys)
-	}
-	if agyPane {
-		s.agyPressed(sess, pane)
-	}
-	if devinPane {
-		s.devinPressed(sess, pane)
 	}
 	// Whether it was typed: herdr said so, herdr refused, or the answer was
 	// lost on the way (then it may have been typed). Every attempt is

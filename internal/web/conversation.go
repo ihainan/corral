@@ -6090,28 +6090,19 @@ oc=
 case $gate in ofree:*) oc=${gate#ofree:} gate=free ;; esac
 # ("afree:<sha256>": a message or command to agy — input box present and
 # unchanged; "amode": input box present for Shift+Tab / Enter;
-# "areply:<sha256>": an answer to a tmux agy — input box absent and screen
-# digest unchanged.)
+# "areply:*" is disabled — approvals must be handled in the terminal.)
 agy=
 case $gate in
   afree:*) agy=${gate#afree:} gate=free ;;
   amode) agy=present gate=free ;;
-  areply:*) agy=reply gate=reply:${gate#areply:} ;;
+  areply:*) exit 28 ;;
 esac
 # ("dfree:<sha256>": a message to Devin — input box present and unchanged;
-# Devin CLI: "dfree:<sha256>" checks input box present and digest unchanged;
-# "dreply:<sha256>[:<hex-label>]" checks an approval answer — input box absent,
-# screen digest unchanged, and right before Enter the highlighted option label
-# still matches <hex-label> (exit 20 without Enter/Esc on mismatch).
+# "dreply:*" is disabled — approvals must be handled in the terminal.)
 dv= dvwant=
 case $gate in
   dfree:*) dv=${gate#dfree:} gate=free ;;
-  dreply:*)
-    dv=reply _dr=${gate#dreply:}
-    case $_dr in
-      *:*) gate=reply:${_dr%%:*} dvwant=${_dr#*:} ;;
-      *)   gate=reply:$_dr dvwant= ;;
-    esac ;;
+  dreply:*) exit 28 ;;
 esac
 case $rd in ''|*[!0-9]*) rd=0;; esac
 # (A message to Codex queued after its turn, its length ending "~": Tab in
@@ -6491,10 +6482,6 @@ waiting() {
     else ags=$(` + herdrTailSh(`"$p"`, false) + `) || return 0; fi
     [ -n "$ags" ] || return 0
     box=$(printf '%s\n' "$ags" | AGYBOXPIPE 2>/dev/null)
-    if [ "$agy" = reply ]; then
-      if [ -z "$box" ]; then st=waiting wf='permission prompt'; else st=idle; fi
-      return 0
-    fi
     st=waiting
     [ -n "$box" ] || return 0
     if [ "$agy" = present ]; then
@@ -6512,14 +6499,9 @@ waiting() {
       check_tmux_pane || exit 22
       dvs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
       check_tmux_pane || exit 22
-    elif [ "$dv" = reply ]; then dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 0
     else dvs=$(` + herdrTailSh(`"$p"`, false) + `) || return 0; fi
     [ -n "$dvs" ] || return 0
     box=$(printf '%s\n' "$dvs" | DVBOXPIPE 2>/dev/null)
-    if [ "$dv" = reply ]; then
-      if [ -z "$box" ]; then st=waiting wf='permission prompt'; else st=idle; fi
-      return 0
-    fi
     st=waiting
     [ -n "$box" ] || return 0
     command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
@@ -8243,7 +8225,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// Before the first message (sid == convoNoSession), model listing/switching
 	// is allowed when herdr does not report a conflicting session ID (every
 	// keypress is still verified against PID/start/no-lock + screen digest).
-	if front != nil && front.agent == "devin" && what != "panel_screen" {
+	if front != nil && front.agent == "devin" && what != "panel_screen" && what != "reply" {
 		if (what == "models" || what == "model" || what == "effort") && front.sid == convoNoSession {
 			if sess != nil && sess.CurrentPersistence() == "herdr" && b.Pane != "" {
 				if herdrSID := s.herdrSocks.sid(sess.ID, b.Pane); herdrSID != "" {
@@ -8292,7 +8274,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// (OpenCode's terminal, shown here as it is where a message to it was
 	// refused: its screen, and keys pressed there only on the screen shown —
 	// the "look" gate, whoever's the screen is.)
-	agyAnswer := front.agent == "agy" && sess.CurrentPersistence() == "tmux" && (what == "screen" || what == "reply")
+	agyScreen := front.agent == "agy" && sess.CurrentPersistence() == "tmux" && what == "screen"
 	agyCommand := front.agent == "agy" && what == "command" && (text == "/compact" || text == "/clear")
 	agyMode := front.agent == "agy" && what == "mode" && agyModes[b.Mode]
 	agyModel := front.agent == "agy" && (what == "models" || what == "model" || what == "effort")
@@ -8300,7 +8282,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	ocMode := front.agent == "opencode" && what == "mode" && ocModes[b.Mode]
 	ocModel := front.agent == "opencode" && (what == "models" || what == "model" || what == "effort")
 	ocScreen := front.agent == "opencode" && sess.CurrentPersistence() == "tmux" && what == "screen"
-	devinAnswer := front.agent == "devin" && (what == "screen" || what == "reply")
+	devinScreen := front.agent == "devin" && what == "screen"
 	devinModel := front.agent == "devin" && (what == "models" || what == "model" || what == "effort")
 	devinLook := front.agent == "devin" && (what == "sent_missing" || what == "sent_enter")
 	ocLive := (front.agent == "opencode" || front.agent == "codex" || front.agent == "agy" || front.agent == "devin") && (what == "panel_screen" || (what == "panel" && b.Live)) // (and Codex's / Agy's / Devin's: terminal as it is, a key only on the screen shown)
@@ -8309,7 +8291,12 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusConflict, "unsupported", "pi is read-only")
 		return
 	}
-	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !ocScreen && !agyAnswer && !agyCommand && !agyMode && !agyModel && !agyLook && !devinAnswer && !devinModel && !devinLook {
+	if what == "reply" && (front.agent == "agy" || front.agent == "devin" || front.agent == "opencode") {
+		reason = errCodeApprovalTerminalOnly
+		writeApprovalTerminalOnly(w)
+		return
+	}
+	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !ocScreen && !agyScreen && !agyCommand && !agyMode && !agyModel && !agyLook && !devinScreen && !devinModel && !devinLook {
 		reason = "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")
 		return
@@ -8450,7 +8437,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	if what == "screen" {
 		release := turn
 		turn = func() {} // (the screen read gives it back, once it has ended on the host)
-		s.convoScreen(w, ctx, sess, b.Pane, socket, front.agent, front.log, &outcome, &reason, release)
+		s.convoScreen(w, ctx, sess, b.Pane, socket, front.agent, front.log, front.sid, front.cwd, &outcome, &reason, release)
 		return
 	}
 	if what == "panel_screen" {
@@ -8944,16 +8931,11 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				if s.codexPlanAsked(ctx, sess, b.Pane, socket, b.Digest) {
 					gate = "p" + gate[1:] // (but not for "Implement this plan?": its screen does — codexPlanAsked)
 				}
-			} else if front.agent == "agy" {
-				gate = "a" + gate // (its input box is absent while it waits for an answer)
-			} else if front.agent == "devin" {
-				if len(b.Keys) == 0 {
-					ended.Done()
-					reason = "bad_request"
-					writeError(w, http.StatusBadRequest, "bad_request", "Devin approval replies require option keys or esc")
-					return
-				}
-				gate = "d" + gate // (dreply:<digest>[:<hex-target>]: input box absent, screen digest unchanged, cursor re-checked before Enter)
+			} else {
+				ended.Done()
+				reason = errCodeApprovalTerminalOnly
+				writeApprovalTerminalOnly(w)
+				return
 			}
 			replyGateForLog = gate
 			// Any approval/choice-menu Enter reply, single-digit reply, or Devin
@@ -9812,6 +9794,10 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			"key_index": replyKeyIndex,
 			"detail":    detail,
 		})
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == exitApprovalTerminalOnly:
+		reason = errCodeApprovalTerminalOnly
+		writeApprovalTerminalOnly(w)
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == exitTmuxPaneMoved:
 		reason = "pane_moved"

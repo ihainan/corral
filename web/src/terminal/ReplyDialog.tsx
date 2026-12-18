@@ -28,6 +28,8 @@ import { formatScreenSubagentHeading, isLocalResolvedStatusActive, PERM_OUTCOME_
 import { ApprovalStatusRow } from './structuredPermCard'
 import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
+import { ReadonlyApprovalCard } from './ReadonlyApprovalCard'
+import { shouldShowReadonlyApproval, type ReadonlyApprovalSummary } from './readonlyApprovalLogic'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
 
@@ -61,6 +63,9 @@ interface Screen {
   own_draft_corrald_outdated?: boolean
   own_draft_corrald_sem_outdated?: boolean
   focused_choice?: string // (option highlighted in ANSI when screen was read, e.g. OpenCode horizontal bar)
+  approval_readonly?: boolean
+  approval_readonly_reason?: string
+  approval_summary?: ReadonlyApprovalSummary | null
 }
 
 // folds: the screen may go behind a button, its choices all there is to
@@ -432,6 +437,9 @@ export function useReply(
       } else if (e instanceof ApiError && e.code === 'cannot_verify') {
         setRefusalCode('cannot_verify')
         setError(askRefusalText(e))
+      } else if (e instanceof ApiError && e.code === 'approval_terminal_only') {
+        setRefusalCode('approval_terminal_only')
+        setError(askRefusalText(e))
       } else if (e instanceof ApiError && (e.code === 'herdr_busy' || e.code === 'busy')) {
         setRefusalCode(e.code)
         setError(appendRefusalRecorded(t('reply.busy'), recorded))
@@ -511,6 +519,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
   const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const title = agent.agent || t('reply.terminal')
+  const readonlyApproval = shouldShowReadonlyApproval(agent.agent, screen)
   const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
   // (Only a question of Claude Code's is all its choices: anything else, what
   // it asks to be allowed shows first, as read, else the screen.)
@@ -572,7 +581,18 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   return (
     <Dialog title={t('reply.title', { agent: title })} onClose={onClose} className="reply-dialog" icon={<MessageCircleReply size={18} />} dialogProps={{ 'aria-busy': busy }}>
       {agent.title && <p className="hint reply-sub">{agent.title}</p>}
-      {failed ? (
+      {readonlyApproval ? (
+        !screen && !failed ? (
+          <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+        ) : (
+          <ReadonlyApprovalCard
+            agent={agent.agent}
+            summary={failed ? null : screen?.approval_summary}
+            onOpenTerminal={openTerminal}
+            inDialog
+          />
+        )
+      ) : failed ? (
         <LoadError onRetry={() => void load()} />
       ) : (
         <>
@@ -669,7 +689,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               </div>
             ) : !own.error &&
               openTerminal &&
-              (refusalCode === 'cannot_verify' ||
+              (refusalCode === 'approval_terminal_only' ||
+                refusalCode === 'cannot_verify' ||
                 refusalCode === 'menu_unreadable' ||
                 refusalCode === 'partial_sent' ||
                 refusalCode === 'typed_not_sent' ||
@@ -1421,7 +1442,8 @@ export function InlineReply({
   }, [settlingAsk, active])
   // (Shown as the terminal: read quickly at first, then every 3s, so a screen
   // half drawn when first read turns back into the card without a 3s lag.)
-  const liveNow = needScreen && !!target.live && !structured && !failed && sent === null && !settlingAsk
+  const readonlyApproval = shouldShowReadonlyApproval(target.agent, screen)
+  const liveNow = !readonlyApproval && needScreen && !!target.live && !structured && !failed && sent === null && !settlingAsk
   useEffect(() => {
     if (!liveNow || !active) return
     // (One at a time: a slow host's each read would end the one before it, and none be seen.)
@@ -1459,7 +1481,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !readonlyApproval && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -1468,7 +1490,7 @@ export function InlineReply({
     reportScreenFallback(target.agent, screen.text, target.live.sid)
   }, [shownLive, target.live, target.agent, screen, active])
   useAnswerKeys(
-    active && !structured && !shownLive && !settlingAsk,
+    active && !readonlyApproval && !structured && !shownLive && !settlingAsk,
     ready,
     opts.filter((o) => !o.truncated).map((o) => o.key),
     held,
@@ -1501,12 +1523,24 @@ export function InlineReply({
     }
     return <ApprovalStatusRow text={t('convo.answeredHere')} />
   }
+  if (readonlyApproval) {
+    if (!screen && !failed) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+    return (
+      <ReadonlyApprovalCard
+        agent={target.agent}
+        summary={failed ? null : screen?.approval_summary}
+        onOpenTerminal={showTerminal}
+        fresh={fresh}
+      />
+    )
+  }
   if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
   // Errors are rendered at the top of the bottom-anchored card so option buttons
   // never shift upward underneath the pointer on failure.
   const activeRefusalCode = sendRefusalCode || driven.refusalCode || ''
   const needsTerminal =
     notWaitingState === 'in_terminal' ||
+    activeRefusalCode === 'approval_terminal_only' ||
     activeRefusalCode === 'cannot_verify' ||
     activeRefusalCode === 'menu_unreadable' ||
     activeRefusalCode === 'partial_sent' ||

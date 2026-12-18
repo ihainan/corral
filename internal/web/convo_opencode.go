@@ -222,7 +222,7 @@ else:
         r = c.execute('select title, null from session where id = ?', (sid,)).fetchone()
 if not r:
     out.write(line({'k': 'none'})); sys.exit()
-s = {'k': 's', 'title': r[0]}
+s = {'k': 's', 'title': r[0], 'sc': ('v25' if P2 else 'v20_24') if V2 else 'v1'}
 try:
     rv = json.loads(r[1]) if r[1] else None
 except ValueError:

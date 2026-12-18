@@ -505,16 +505,6 @@ func TestDevinReplyReverifiesCursorBeforeEnterHerdrAndTmux(t *testing.T) {
 		"❭ Deny",
 		"↑↓ select · ↵ confirm · esc cancel",
 	}, "\n") + "\n"
-	allowScreen := strings.Join([]string{
-		" ● Editing ./a.txt",
-		" │ 1 -  hello",
-		" └ 1 +  world",
-		"❭ Allow  Write(~/projects/demo)",
-		"  Accept edits mode",
-		"  Bypass mode",
-		"  Deny",
-		"↑↓ select · ↵ confirm · esc cancel",
-	}, "\n") + "\n"
 	bypassScreen := strings.Join([]string{
 		" ● Editing ./a.txt",
 		" │ 1 -  hello",
@@ -585,58 +575,8 @@ func TestDevinReplyReverifiesCursorBeforeEnterHerdrAndTmux(t *testing.T) {
 			Keys:    []string{"up", "up", "up", "enter"},
 			Gate:    wantAllowGate,
 		})
-		if res.Exit != exitPartialSent || res.Reason != "menu_changed" || res.KeysSent != 3 {
-			t.Fatalf("herdr moved-to-bypass = %+v, want exit=%d reason=menu_changed keysSent=3 (keys=%v)", res, exitPartialSent, sentKeys)
-		}
-		for _, k := range sentKeys {
-			if k == "enter" || k == "Enter" || k == "esc" || k == "Escape" {
-				t.Fatalf("forbidden key %q sent after cursor moved to Bypass mode (keys=%v)", k, sentKeys)
-			}
-		}
-
-		// Happy path: cursor lands on Allow before Enter -> exit 0 and Enter sent.
-		mu.Lock()
-		curScreen = denyScreen
-		sentKeys = nil
-		mu.Unlock()
-		sockOK := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
-			mu.Lock()
-			defer mu.Unlock()
-			switch method {
-			case "pane.read":
-				return map[string]any{"read": map[string]any{"text": curScreen}}, nil
-			case "pane.send_keys":
-				if ks, ok := params["keys"].([]any); ok {
-					for _, k := range ks {
-						sentKeys = append(sentKeys, fmt.Sprint(k))
-					}
-				}
-				if len(sentKeys) >= 3 {
-					curScreen = allowScreen
-				}
-				return map[string]any{"ok": true}, nil
-			default:
-				return map[string]any{"ok": true}, nil
-			}
-		})
-		val.UpdateHerdrSockets(LocateScopeFull, []string{sockOK})
-		resOK := ps.Send(context.Background(), proto.PaneSendParams{
-			OpID:    proto.NewOpID(time.Now()),
-			Mode:    "herdr",
-			Pane:    "w1:p1",
-			Socket:  sockOK,
-			PID:     pid,
-			Start:   start,
-			SID:     "cuddly-dime",
-			LenSpec: "keys",
-			Keys:    []string{"up", "up", "up", "enter"},
-			Gate:    wantAllowGate,
-		})
-		if resOK.Exit != 0 {
-			t.Fatalf("herdr happy-path exit = %d, want 0 (keys=%v)", resOK.Exit, sentKeys)
-		}
-		if len(sentKeys) != 4 || sentKeys[3] != "enter" {
-			t.Fatalf("herdr happy-path keys = %v, want [up up up enter]", sentKeys)
+		if res.Exit != exitApprovalTerminalOnly || res.Reason != "approval_terminal_only" || res.KeysSent != 0 || len(sentKeys) != 0 {
+			t.Fatalf("herdr dreply = %+v, want exit=%d reason=approval_terminal_only keysSent=0 (keys=%v)", res, exitApprovalTerminalOnly, sentKeys)
 		}
 	})
 
@@ -739,11 +679,8 @@ func main() {
 		})
 		loggedBytes, _ := os.ReadFile(logFile)
 		logged := string(loggedBytes)
-		if res.Exit != exitPartialSent || res.Reason != "menu_changed" || res.KeysSent != 3 {
-			t.Fatalf("tmux moved-to-bypass = %+v, want exit=%d reason=menu_changed keysSent=3 (keys=%q)", res, exitPartialSent, logged)
-		}
-		if strings.Contains(logged, "Enter") || strings.Contains(logged, "Escape") {
-			t.Fatalf("tmux sent Enter or Escape after cursor moved to Bypass mode: %q", logged)
+		if res.Exit != exitApprovalTerminalOnly || res.Reason != "approval_terminal_only" || res.KeysSent != 0 || logged != "" {
+			t.Fatalf("tmux dreply = %+v, want exit=%d reason=approval_terminal_only keysSent=0 (keys=%q)", res, exitApprovalTerminalOnly, logged)
 		}
 	})
 }
@@ -1457,13 +1394,8 @@ func TestDevinReplyRefusesScopeEscalationBeforeEnter(t *testing.T) {
 			Keys:    []string{"up", "up", "enter"},
 			Gate:    gate,
 		})
-		if res.Exit != exitPartialSent || res.Reason != "menu_changed" || res.KeysSent != 2 {
-			t.Fatalf("scope widened Once->Always = %+v, want exit=%d reason=menu_changed keysSent=2 (keys=%v)", res, exitPartialSent, sentKeys)
-		}
-		for _, k := range sentKeys {
-			if k == "enter" || k == "esc" {
-				t.Fatalf("must not send %q after scope widened to Always (keys=%v)", k, sentKeys)
-			}
+		if res.Exit != exitApprovalTerminalOnly || res.Reason != "approval_terminal_only" || res.KeysSent != 0 || len(sentKeys) != 0 {
+			t.Fatalf("dreply = %+v, want exit=%d reason=approval_terminal_only keysSent=0 (keys=%v)", res, exitApprovalTerminalOnly, sentKeys)
 		}
 	})
 }
@@ -1539,10 +1471,16 @@ func TestDevinLocateCustomDataDirDoesNotFallBackToDefaultDB(t *testing.T) {
 func TestParseGateUnifiedReplyMenuTargetAllAgents(t *testing.T) {
 	want := "2. Back to Agent Command Center"
 	wantHex := hex.EncodeToString([]byte(want))
-	for _, prefix := range []string{"reply", "creply", "preply", "areply", "dreply"} {
+	for _, prefix := range []string{"reply", "creply", "preply"} {
 		g := parseGate(prefix + ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:" + wantHex)
-		if g.menuWantBad || g.menuWant != want || g.gate != "reply:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+		if g.menuWantBad || g.approvalDisabled || g.menuWant != want || g.gate != "reply:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
 			t.Fatalf("parseGate(%s) = %+v, want menuWant=%q", prefix, g, want)
+		}
+	}
+	for _, prefix := range []string{"areply", "dreply"} {
+		g := parseGate(prefix + ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:" + wantHex)
+		if !g.approvalDisabled {
+			t.Fatalf("parseGate(%s) = %+v, want approvalDisabled=true", prefix, g)
 		}
 	}
 	bad := parseGate("creply:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:not-hex")
@@ -1558,7 +1496,11 @@ func TestPaneSendReplyEnterEmptyTargetFailsClosed(t *testing.T) {
 
 	home := t.TempDir()
 	uid := uint32(os.Geteuid())
-	procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+	sid := "11111111-2222-4333-8444-555555555501"
+	procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
+	if err := os.WriteFile(filepath.Join(home, ".claude", "sessions", "5151.json"), []byte(fmt.Sprintf(`{"sessionId":"%s","status":"waiting","waitingFor":"permission prompt"}`, sid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
 	if err != nil {
 		t.Fatal(err)
@@ -1601,10 +1543,10 @@ func TestPaneSendReplyEnterEmptyTargetFailsClosed(t *testing.T) {
 		Pane:    "w1:p1",
 		PID:     pid,
 		Start:   start,
-		SID:     "cuddly-dime",
+		SID:     sid,
 		LenSpec: "keys",
 		Keys:    []string{"enter"},
-		Gate:    "areply:" + dig,
+		Gate:    "reply:" + dig,
 	})
 	if res.Exit != 21 {
 		t.Fatalf("empty-target reply Enter exit = %d, want 21 (ErrMenuUnreadable)", res.Exit)
@@ -1833,7 +1775,11 @@ func TestCorraldReview1208TitledBorder(t *testing.T) {
 func TestLegacyDigitReplyWithoutTargetStillVerifiesLiveMenu(t *testing.T) {
 	home := t.TempDir()
 	uid := uint32(os.Geteuid())
-	procRoot, pid, start := makeFakeDevinProcRoot(t, home, "herdr", "w1:p1", "cuddly-dime", "")
+	sid := "11111111-2222-4333-8444-555555555502"
+	procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
+	if err := os.WriteFile(filepath.Join(home, ".claude", "sessions", "5151.json"), []byte(fmt.Sprintf(`{"sessionId":"%s","status":"waiting","waitingFor":"permission prompt"}`, sid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
 	if err != nil {
 		t.Fatal(err)
@@ -1856,7 +1802,7 @@ func TestLegacyDigitReplyWithoutTargetStillVerifiesLiveMenu(t *testing.T) {
 			case "pane.read":
 				reads++
 				text := screenA
-				if reads > 2 {
+				if reads > 1 {
 					text = finalScreen
 				}
 				return map[string]any{"read": map[string]any{"text": text}}, nil
@@ -1870,8 +1816,8 @@ func TestLegacyDigitReplyWithoutTargetStillVerifiesLiveMenu(t *testing.T) {
 		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
 		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
 		ps.SetRuntimeDirForTest(t.TempDir())
-		// Legacy gateway format: "areply:<digest>" with NO ":<hex-target>" suffix.
-		gate := "areply:" + steadyDigest([]byte(screenA))
+		// Legacy gateway format: "reply:<digest>" with NO ":<hex-target>" suffix.
+		gate := "reply:" + steadyDigest([]byte(screenA))
 		res := ps.Send(context.Background(), proto.PaneSendParams{
 			OpID:    proto.NewOpID(time.Now()),
 			Mode:    "herdr",
@@ -1879,7 +1825,7 @@ func TestLegacyDigitReplyWithoutTargetStillVerifiesLiveMenu(t *testing.T) {
 			Pane:    "w1:p1",
 			PID:     pid,
 			Start:   start,
-			SID:     "cuddly-dime",
+			SID:     sid,
 			LenSpec: "keys",
 			Keys:    keys,
 			Gate:    gate,

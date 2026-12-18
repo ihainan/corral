@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -230,6 +229,20 @@ var gatedSleep = func(ctx context.Context, d time.Duration) bool {
 //     write, or method_not_found/not_supported) falls back to the original SSH
 //     convoGated script.
 func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq) ([]byte, error) {
+	if isDisabledApprovalGate(req.Gate) {
+		if req.RefusalOut != nil {
+			*req.RefusalOut = &gatedRefusalMeta{
+				Stage:    "pre_submit",
+				KeyIndex: 1,
+				Reason:   errCodeApprovalTerminalOnly,
+				KeysSent: 0,
+			}
+		}
+		if req.Release != nil {
+			req.Release()
+		}
+		return nil, &sshx.ExitError{Status: exitApprovalTerminalOnly}
+	}
 	t0 := time.Now()
 	lenSpec := req.LenSpec
 	if lenSpec == "" {
@@ -371,13 +384,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			var finalOut []byte
 			agentKind := req.Agent
 			if agentKind == "" {
-				switch {
-				case strings.HasPrefix(req.Gate, "dreply:"):
-					agentKind = "devin"
-				case strings.HasPrefix(req.Gate, "creply:"), strings.HasPrefix(req.Gate, "preply:"):
+				if strings.HasPrefix(req.Gate, "creply:") || strings.HasPrefix(req.Gate, "preply:") {
 					agentKind = "codex"
-				case strings.HasPrefix(req.Gate, "areply:"):
-					agentKind = "agy"
 				}
 			}
 			readLiveScreen := func(pctx context.Context) (string, error) {
@@ -415,9 +423,6 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 						if cdGate, ok := countdownGateFromRaw(freshScreen); ok {
 							finalGate = cdGate
 						}
-					}
-					if strings.HasPrefix(req.Gate, "dreply:") && req.MenuWant != "" {
-						finalGate += ":" + hex.EncodeToString([]byte(req.MenuWant))
 					}
 				}
 				cmd := convoGatedWithTmuxAndInstance(finalGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", finalKeys, readLines, tmuxTarget, hostInst)

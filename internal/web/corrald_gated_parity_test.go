@@ -1271,13 +1271,13 @@ func TestConvoGatedTmuxParityCodexOpenCodeAgy(t *testing.T) {
 
 	ag.setScreen(agyAsk, "")
 	_, agAskDig, _ := screenOf(ag.capture(false))
-	ag.assertParity("agy_areply_match_0", func() {
+	ag.assertParity("agy_areply_disabled_28", func() {
 		ag.setScreen(agyAsk, "")
-	}, "areply:"+agAskDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"1"}, 0, "", 0)
+	}, "areply:"+agAskDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"1"}, 0, "", 28)
 
-	ag.assertParity("agy_areply_box_present_9", func() {
+	ag.assertParity("agy_areply_box_present_disabled_28", func() {
 		ag.setScreen(agyEmpty, "")
-	}, "areply:"+agAskDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"1"}, 0, "", 9)
+	}, "areply:"+agAskDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"1"}, 0, "", 28)
 }
 
 type recordedHerdrRPC struct {

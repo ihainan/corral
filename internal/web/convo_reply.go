@@ -58,7 +58,7 @@ func (s *Server) execConvoScreenJoined(ctx context.Context, sess *term.Session, 
 	return shown, joined, nil
 }
 
-func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath string, outcome, reason *string, release func()) {
+func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath, sid, cwd string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	shown, joined, err := s.execConvoScreenJoined(ctx, sess, pane, socket, release)
@@ -84,6 +84,11 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	s.countdowns.remember(digest, shown)
 	text, _, cut := screenOf([]byte(joined))
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
+	if s.attachReadonlyApprovalFields(ctx, sess, pane, agent, logPath, sid, cwd, resp) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	if agent == "codex" {
 		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, logPath)
 		switch cxMatch.Status {

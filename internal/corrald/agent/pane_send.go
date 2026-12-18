@@ -25,10 +25,11 @@ import (
 )
 
 const (
-	defaultPaneLockTimeout = 10 * time.Second
-	exitTmuxPaneMoved      = 22
-	exitCheckFailed        = 24
-	exitCheckFailedTyped   = 27
+	defaultPaneLockTimeout   = 10 * time.Second
+	exitTmuxPaneMoved        = 22
+	exitCheckFailed          = 24
+	exitCheckFailedTyped     = 27
+	exitApprovalTerminalOnly = 28
 
 	// Timings preserved verbatim from convoGated (Claude Code, Codex, agy, and
 	// OpenCode are sensitive to paste/key/screen pacing).
@@ -268,23 +269,24 @@ func allCharsIn(s string, fn func(byte) bool) bool {
 }
 
 type parsedGate struct {
-	gate          string
-	cx            bool
-	cxplan        bool
-	oc            string
-	agy           string
-	dv            string
-	menuWant      string
-	menuWantBad   bool
-	cdMasked      string
-	cdMin         int
-	cdMax         int
-	cdBad         bool
-	sem           bool
-	semContent    string
-	semState      string
-	semInstanceID string
-	semBad        bool
+	gate             string
+	cx               bool
+	cxplan           bool
+	oc               string
+	agy              string
+	dv               string
+	menuWant         string
+	menuWantBad      bool
+	cdMasked         string
+	cdMin            int
+	cdMax            int
+	cdBad            bool
+	sem              bool
+	semContent       string
+	semState         string
+	semInstanceID    string
+	semBad           bool
+	approvalDisabled bool
 }
 
 func parseGate(raw string) parsedGate {
@@ -310,14 +312,12 @@ func parseGate(raw string) parsedGate {
 		g.agy = "present"
 		g.gate = "free"
 	case strings.HasPrefix(g.gate, "areply:"):
-		g.agy = "reply"
-		g.gate = "reply:" + strings.TrimPrefix(g.gate, "areply:")
+		g.approvalDisabled = true
 	case strings.HasPrefix(g.gate, "dfree:"):
 		g.dv = strings.TrimPrefix(g.gate, "dfree:")
 		g.gate = "free"
 	case strings.HasPrefix(g.gate, "dreply:"):
-		g.dv = "reply"
-		g.gate = "reply:" + strings.TrimPrefix(g.gate, "dreply:")
+		g.approvalDisabled = true
 	}
 	if strings.HasPrefix(g.gate, "reply:") {
 		rest := strings.TrimPrefix(g.gate, "reply:")
@@ -561,6 +561,9 @@ func tmuxServerPIDFromEnv(val string) string {
 // Send executes a single gated pane send/key/answer operation.
 func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.PaneSendResult {
 	pg := parseGate(p.Gate)
+	if pg.approvalDisabled {
+		return proto.PaneSendResult{Exit: exitApprovalTerminalOnly, Stage: "pre_submit", Reason: "approval_terminal_only", ParserVersion: convo.PromptSemanticVersion}
+	}
 	if pg.menuWantBad || pg.semBad {
 		return proto.PaneSendResult{Exit: 4, Stage: "pre_submit", Reason: "bad_gate", ParserVersion: convo.PromptSemanticVersion}
 	}
@@ -1304,14 +1307,6 @@ func (r *gatedRun) waiting() {
 			return
 		}
 		d, hasBox := agyBoxDigest(ags)
-		if r.pg.agy == "reply" {
-			if !hasBox {
-				r.st, r.wf = "waiting", "permission prompt"
-			} else {
-				r.st = "idle"
-			}
-			return
-		}
 		r.st = "waiting"
 		if !hasBox {
 			return
@@ -1329,7 +1324,7 @@ func (r *gatedRun) waiting() {
 	}
 	if r.pg.dv != "" {
 		r.st, r.wf = "title-unread", ""
-		raw, ok := r.readPlainScreen(r.pg.dv != "reply")
+		raw, ok := r.readPlainScreen(true)
 		if !ok {
 			return
 		}
@@ -1338,14 +1333,6 @@ func (r *gatedRun) waiting() {
 			return
 		}
 		d, hasBox := devinBoxDigest(dvs)
-		if r.pg.dv == "reply" {
-			if !hasBox {
-				r.st, r.wf = "waiting", "permission prompt"
-			} else {
-				r.st = "idle"
-			}
-			return
-		}
 		r.st = "waiting"
 		if !hasBox {
 			return
@@ -1984,13 +1971,8 @@ func (r *gatedRun) matchesLookCD(raw []byte) bool {
 // sendEnter.
 func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context) error) int {
 	agentKind := ""
-	switch {
-	case r.pg.dv == "reply":
-		agentKind = "devin"
-	case r.pg.cx || r.pg.cxplan:
+	if r.pg.cx || r.pg.cxplan {
 		agentKind = "codex"
-	case r.pg.agy == "reply":
-		agentKind = "agy"
 	}
 	err := convo.PressMenuEnterFor(
 		r.ctx,
@@ -2049,13 +2031,8 @@ func (r *gatedRun) sendReplyMenuEnter(moved bool, sendEnter func(context.Context
 
 func (r *gatedRun) sendReplyMenuDigit(keys []string, sendDigit func(context.Context) error) int {
 	agentKind := ""
-	switch {
-	case r.pg.dv == "reply":
-		agentKind = "devin"
-	case r.pg.cx || r.pg.cxplan:
+	if r.pg.cx || r.pg.cxplan {
 		agentKind = "codex"
-	case r.pg.agy == "reply":
-		agentKind = "agy"
 	}
 	wantTarget := strings.TrimSpace(r.pg.menuWant)
 	if wantTarget == "" {

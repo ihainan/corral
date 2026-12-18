@@ -1536,6 +1536,20 @@ func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
 	h.srv.herdrSocks.setServer(id, "review4-opencode", 1, func() (*herdr.Snapshot, time.Time) {
 		return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
 	}, nil)
+	// Mark verified OpenCode 2.5+ schema (out of Phase A A+ scope; 2.0-2.4 and
+	// unverified versions are covered by TestNoIDPhaseA*).
+	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	sessOC, err := h.srv.terms.Get(me, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stOC := h.srv.convos.get(convoStateKey(sessOC, "w1:p1"))
+	stOC.mu.Lock()
+	stOC.agent = "opencode"
+	ocParser := convo.NewOpenCode()
+	ocParser.Feed([]byte(`{"k":"s","title":"demo","busy":true,"sc":"v25"}` + "\n"))
+	stOC.parser = ocParser
+	stOC.mu.Unlock()
 
 	// 1. Plain screen with NO ANSI highlight -> GET screen omits focused_choice and POST Enter refuses 409 menu_unreadable, 0 keys.
 	shownPlain := admin.do("GET", base+"screen", nil).json()

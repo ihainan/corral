@@ -28,9 +28,11 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-19",
 		Zh: []string{
 			"主机辅助进程在收到缺少窗格或工作区列表的不完整 herdr 会话快照时，会直接忽略该次异常快照并保留原有状态，避免将仍在运行的智能体误判为已退出。",
+			"主机辅助进程不再代为向 Antigravity 和 Devin 的终端发送审批菜单按键，此类审批需在终端内完成；普通对话发送与模式切换保持不变。",
 		},
 		En: []string{
 			"When the host helper receives an incomplete herdr session snapshot missing the panes or workspaces list, it now ignores that malformed snapshot and preserves the previous state so running agents are not falsely marked as exited.",
+			"The host helper no longer sends approval-menu keys to Antigravity or Devin terminals—those approvals must be completed directly in the terminal—while normal chat input and mode switching remain unchanged.",
 		},
 	},
 	{

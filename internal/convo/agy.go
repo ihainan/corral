@@ -1203,3 +1203,110 @@ func agyParseAnswers(body string, count int) []string {
 	}
 	return ans
 }
+
+// AgyPendingApproval holds the single trustworthy pending tool call extracted
+// from Antigravity CLI's transcript_full.jsonl for an A+ read-only approval
+// card. Complete is true only when exactly one pending tool call remains in the
+// latest PLANNER_RESPONSE and its tool name and full command/target payload are
+// present and untruncated.
+type AgyPendingApproval struct {
+	Complete bool
+	ToolName string
+	Command  string
+	CWD      string
+}
+
+// ExtractAgyPendingApproval inspects transcript_full.jsonl tail bytes and
+// returns the sole pending tool call from the latest turn, if any. It never
+// guesses or backfills from other calls when multiple calls are pending, when
+// the JSONL is malformed/partial, or when the payload is empty.
+func ExtractAgyPendingApproval(raw []byte) AgyPendingApproval {
+	lines := bytes.Split(raw, []byte("\n"))
+	var pending []agyToolCall
+	sawPlanner := false
+	for i, line := range lines {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var r agyRow
+		if json.Unmarshal(line, &r) != nil || r.Type == "" {
+			// Ignore a potentially sliced first line when reading from tail -c;
+			// any malformed line after a PLANNER_RESPONSE invalidates trust.
+			if i == 0 && !sawPlanner {
+				continue
+			}
+			if sawPlanner {
+				return AgyPendingApproval{}
+			}
+			continue
+		}
+		switch r.Type {
+		case "USER_INPUT", "ERROR_MESSAGE":
+			pending = nil
+		case "PLANNER_RESPONSE":
+			sawPlanner = true
+			if len(r.ToolCalls) > 0 {
+				pending = append([]agyToolCall(nil), r.ToolCalls...)
+			} else {
+				pending = nil
+			}
+		case "GENERIC":
+			if len(pending) > 0 {
+				pending = pending[1:]
+			}
+		}
+	}
+	if len(pending) != 1 {
+		return AgyPendingApproval{}
+	}
+	tc := pending[0]
+	var args map[string]any
+	if len(tc.Args) == 0 || json.Unmarshal(tc.Args, &args) != nil || args == nil {
+		return AgyPendingApproval{}
+	}
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	name := agyTools[tc.Name]
+	if name == "" {
+		name = strings.TrimSpace(tc.Name)
+	}
+	if name == "" {
+		return AgyPendingApproval{}
+	}
+	cwd := strings.TrimSpace(str("Cwd", "cwd", "WorkingDirectory", "working_directory", "DirectoryPath", "SearchDirectory"))
+	var cmd string
+	switch name {
+	case "Bash":
+		cmd = str("CommandLine", "command")
+	case "Read", "Write", "Edit", "MultiEdit":
+		cmd = str("Path", "TargetFile", "AbsolutePath", "file_path", "path")
+	case "LS":
+		cmd = str("DirectoryPath", "path")
+	case "Grep":
+		cmd = str("Query", "pattern", "query")
+	case "Glob":
+		cmd = str("Pattern", "pattern")
+	case "WebSearch":
+		cmd = str("query", "Query")
+	case "WebFetch":
+		cmd = str("Url", "url")
+	default:
+		cmd = str("CommandLine", "command", "Path", "TargetFile", "file_path", "path", "Url", "url", "Prompt", "prompt")
+	}
+	if strings.TrimSpace(cmd) == "" {
+		return AgyPendingApproval{}
+	}
+	return AgyPendingApproval{
+		Complete: true,
+		ToolName: clip(clean(name), 128),
+		Command:  clean(cmd),
+		CWD:      clip(clean(cwd), 4096),
+	}
+}
