@@ -314,10 +314,10 @@ export function DevinPermissionCard({
 
   return (
     <div className="convo-ask" role="group" aria-label={heading}>
-      <div className="convo-ask-q">
-        <span>{heading}</span>
+      <div className="convo-ask-field-head">
+        <span className="convo-ask-q">{heading}</span>
         {deadlineMs > 0 && remainingSec > 0 && (
-          <span className="convo-ask-timer">
+          <span className="convo-ask-sub-countdown" aria-live="off">
             {t('permHook.devin.countdown', { sec: remainingSec })}
           </span>
         )}

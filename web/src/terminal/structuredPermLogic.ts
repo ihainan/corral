@@ -545,6 +545,24 @@ export function formatToolApprovalView(
       return finalizeToolView(req.tool_name, 'Bash', description, fields, rawJson)
     }
 
+    case 'exec': {
+      const description = extractSubtitle(input, consumed)
+      pushOrderedFields(
+        input,
+        [
+          { key: 'command', labelKey: 'permHook.field.command', code: true },
+          { key: 'cwd', labelKey: 'permHook.field.path', code: true },
+          { key: 'description', labelKey: 'permHook.field.description', code: false },
+          { key: 'timeout', labelKey: 'permHook.field.timeout', code: true },
+        ],
+        fields,
+        consumed,
+        tr,
+      )
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'exec', description, fields, rawJson)
+    }
+
     case 'Edit': {
       const description = extractSubtitle(input, consumed)
       pushOrderedFields(
