@@ -535,17 +535,19 @@ async function run() {
         sessions: [
           {
             id: 'hist-1',
-            agent: 'claude',
+            kind: 'claude',
             title: 'Previous audit task',
-            cwd: '/srv/projects/api-gateway',
-            updated_at: nowSec - 300,
-            last_message: 'Completed verification',
+            dir: '/srv/projects/api-gateway',
+            repo: '/srv/projects/api-gateway',
+            modified: nowMs - 300_000,
+            first: 'Audit gateway routes',
+            last: 'Completed verification',
           },
         ],
-        projects: [{ path: '/srv/projects/api-gateway', name: 'api-gateway' }],
-        has_more: false,
+        projects: [{ path: '/srv/projects/api-gateway', name: 'api-gateway', last_modified: nowMs - 300_000 }],
+        more: false,
         checked: 1,
-        oldest: nowSec - 300,
+        oldest: nowMs - 300_000,
       })
     }
     const convoM = /^\/api\/sessions\/([^/]+)\/conversation$/.exec(p)
@@ -882,7 +884,7 @@ async function run() {
       if (!histTab) throw new Error('missing History tab');
       histTab.click();
     })()`)
-    await waitFor(() => cdp.evalJson(`!!document.querySelector('.hist-target-btn')`), 'hist-target-btn rendered')
+    await waitFor(() => cdp.evalJson(`document.querySelectorAll('.hist-row').length >= 1 && !!document.querySelector('.hist-target-btn')`), 'hist-target-btn and history rows rendered')
     await cdp.evalJson(`document.querySelector('.hist-target-btn').click()`)
     await waitFor(() => cdp.evalJson(`document.querySelectorAll('[role="menu"] [role="menuitem"]').length >= 2`), 'Import into menu open')
     const menuItems = await cdp.evalJson(`(() => {
