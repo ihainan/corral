@@ -137,6 +137,38 @@ func isTrustedHomeUnderDir(p string, relDir string) bool {
 	return strings.HasPrefix(rel, relDir) && len(rel) > len(relDir)
 }
 
+// isTrustedHomeVersionsLeaf validates exact versioned installation leaf shapes
+// under a trusted home versions/ directory:
+//   - <relVersionsDir><ver>                (only when allowBareVer is true, e.g. claude/versions/2.1.76)
+//   - <relVersionsDir><ver>/<binName>
+//   - <relVersionsDir><ver>/bin/<binName>
+//
+// Extra intermediate segments such as versions/archive/versions/<ver>/<bin> are rejected.
+func isTrustedHomeVersionsLeaf(p, relVersionsDir, binName string, allowBareVer bool) bool {
+	rel, ok := stripTrustedHomePrefix(p)
+	if !ok || !strings.HasPrefix(relVersionsDir, "/") || !strings.HasSuffix(relVersionsDir, "/") {
+		return false
+	}
+	rest, ok := strings.CutPrefix(rel, relVersionsDir)
+	if !ok || rest == "" {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	if _, _, _, semOK := parseSemverTriple(parts[0]); !semOK {
+		return false
+	}
+	switch len(parts) {
+	case 1:
+		return allowBareVer
+	case 2:
+		return binName != "" && parts[1] == binName
+	case 3:
+		return binName != "" && parts[1] == "bin" && parts[2] == binName
+	default:
+		return false
+	}
+}
+
 // hasPathDirSegments checks strict slash-delimited directory boundaries inside
 // clean's directory portion (never matching a bare filename).
 // Example: dirNeedle "/.local/share/claude/versions/" matches
@@ -186,8 +218,13 @@ var nodeFlagsWithArg = map[string]bool{
 // the entrypoint (P1-4). Returns "" for `-e`/`--eval`/`-p`/`--print`, REPL, or
 // empty/incomplete cmdline (P0-1).
 func nodeEntryScript(cmdline []string) string {
+	_, entry := nodeEntryScriptIndex(cmdline)
+	return entry
+}
+
+func nodeEntryScriptIndex(cmdline []string) (int, string) {
 	if len(cmdline) < 2 {
-		return ""
+		return -1, ""
 	}
 	for i := 1; i < len(cmdline); i++ {
 		arg := cmdline[i]
@@ -196,12 +233,12 @@ func nodeEntryScript(cmdline []string) string {
 		}
 		if arg == "--" {
 			if i+1 < len(cmdline) {
-				return cleanSlashPath(cmdline[i+1])
+				return i + 1, cleanSlashPath(cmdline[i+1])
 			}
-			return ""
+			return -1, ""
 		}
 		if arg == "-e" || arg == "--eval" || arg == "-p" || arg == "--print" {
-			return ""
+			return -1, ""
 		}
 		if strings.HasPrefix(arg, "-") {
 			if strings.Contains(arg, "=") {
@@ -212,9 +249,9 @@ func nodeEntryScript(cmdline []string) string {
 			}
 			continue
 		}
-		return cleanSlashPath(arg)
+		return i, cleanSlashPath(arg)
 	}
-	return ""
+	return -1, ""
 }
 
 // wrapperNativeWhitelist registers the verified native body forms for all five
@@ -238,7 +275,7 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 			if isNodeExe(exeReal) || isDisallowedShellExe(exeReal) {
 				return false
 			}
-			return isTrustedHomeUnderDir(exeReal, "/.local/share/claude/versions/") ||
+			return isTrustedHomeVersionsLeaf(exeReal, "/.local/share/claude/versions/", "claude", true) ||
 				isTrustedHomeExact(exeReal, "/.local/bin/claude", "/.claude/local/claude") ||
 				isExactPath(exeReal, "/usr/local/bin/claude", "/opt/homebrew/bin/claude", "/usr/bin/claude")
 		},
@@ -274,7 +311,7 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 				return false
 			}
 			return (isTrustedSystemOrHomeRoot(exeReal) && hasPathDirSegments(exeReal, "/node_modules/@openai/codex/")) ||
-				isTrustedHomeUnderDir(exeReal, "/.local/share/codex/versions/") ||
+				isTrustedHomeVersionsLeaf(exeReal, "/.local/share/codex/versions/", "codex", false) ||
 				isTrustedHomeExact(exeReal, "/.local/bin/codex", "/.cargo/bin/codex") ||
 				isExactPath(exeReal, "/usr/local/bin/codex", "/opt/homebrew/bin/codex", "/usr/bin/codex")
 		},
@@ -292,7 +329,7 @@ var wrapperNativeWhitelist = []nativeBodyWhitelistEntry{
 				return false
 			}
 			return isTrustedHomeExact(exeReal, "/.opencode/bin/opencode", "/.local/bin/opencode") ||
-				isTrustedHomeUnderDir(exeReal, "/.local/share/opencode/versions/") ||
+				isTrustedHomeVersionsLeaf(exeReal, "/.local/share/opencode/versions/", "opencode", false) ||
 				isExactPath(exeReal, "/usr/local/bin/opencode", "/opt/homebrew/bin/opencode", "/usr/bin/opencode")
 		},
 	},
@@ -456,6 +493,7 @@ func verifyWrapperChildBodyWithMeta(agent string, probe *wrapperChildLiveProbe, 
 		return wrapperBodyUnknown
 	}
 	// Cross-check preflight file magic + realpath + shebang against live /proc/<child>.
+	classifyCmd := probe.Cmdline
 	magic := strings.ToLower(strings.TrimSpace(meta.Magic))
 	switch {
 	case magic == "7f454c46":
@@ -472,9 +510,16 @@ func verifyWrapperChildBodyWithMeta(agent string, probe *wrapperChildLiveProbe, 
 		if !strings.Contains(strings.ToLower(meta.Shebang), "node") {
 			return wrapperBodyUnknown
 		}
-		entry := nodeEntryScript(probe.Cmdline)
+		idx, entry := nodeEntryScriptIndex(probe.Cmdline)
 		if entry == "" || (entry != metaReal && entry != metaResolved) {
 			return wrapperBodyUnknown
+		}
+		// Normalize symlinked npm entrypoints (e.g. /usr/local/bin/codex ->
+		// .../node_modules/@openai/codex/bin/codex.js) using the verified
+		// preflight realpath before classifying.
+		if metaReal != "" && idx > 0 && idx < len(probe.Cmdline) && entry != metaReal {
+			classifyCmd = append([]string(nil), probe.Cmdline...)
+			classifyCmd[idx] = metaReal
 		}
 	default:
 		return wrapperBodyUnknown
@@ -484,12 +529,12 @@ func verifyWrapperChildBodyWithMeta(agent string, probe *wrapperChildLiveProbe, 
 		ver = strings.TrimSpace(meta.Version)
 	}
 	if ver == "" {
-		ver = inferWrapperVersionFromPaths(exeReal, probe.Cmdline)
+		ver = inferWrapperVersionFromPaths(exeReal, classifyCmd)
 	}
 	if ver == "" && !isNodeExe(exeReal) {
 		ver = inferWrapperVersionFromPath(metaReal)
 	}
-	return classifyWrapperChildBody(agent, exeReal, probe.Cmdline, ver)
+	return classifyWrapperChildBody(agent, exeReal, classifyCmd, ver)
 }
 
 // inferWrapperVersionFromPaths extracts a semver segment ONLY from a trusted

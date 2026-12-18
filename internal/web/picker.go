@@ -199,6 +199,15 @@ var tmuxPaneLiveIDRE = regexp.MustCompile(`^%[0-9]+$`)
 // (%N) still exists (and is not dead) inside the expected tmux session on sock,
 // returning the session identity line on match or "missing" (exit 11) otherwise.
 func tmuxResolvePaneInSessionCommandWithSocket(paneID, sessionID, sessionName, sock string) string {
+	return tmuxResolvePaneInSessionWithPIDCommandWithSocket(paneID, sessionID, sessionName, sock, 0)
+}
+
+// tmuxResolvePaneInSessionWithPIDCommandWithSocket extends
+// tmuxResolvePaneInSessionCommandWithSocket with an optional wantPanePID check:
+// when wantPanePID > 0, the target pane's current #{pane_pid} must equal
+// wantPanePID or the command reports "missing" (exit 11), preventing an
+// unconfirmed launch check from misidentifying a respawned pane.
+func tmuxResolvePaneInSessionWithPIDCommandWithSocket(paneID, sessionID, sessionName, sock string, wantPanePID int64) string {
 	if !tmuxPaneLiveIDRE.MatchString(paneID) {
 		paneID = ""
 	}
@@ -209,22 +218,27 @@ func tmuxResolvePaneInSessionCommandWithSocket(paneID, sessionID, sessionName, s
 		sessionName = ""
 	}
 	sock = sanitizeTmuxSocketArg(sock)
+	wantPPIDStr := ""
+	if wantPanePID > 0 {
+		wantPPIDStr = strconv.FormatInt(wantPanePID, 10)
+	}
 	script := sshx.LoginShellPathSh +
 		`unset TMUX TMUX_PANE; ` +
-		`pane="$1"; want_sid="$2"; want_name="$3"; tsock="$4"; ` +
+		`pane="$1"; want_sid="$2"; want_name="$3"; tsock="$4"; want_ppid="$5"; ` +
 		tmuxCmdHelperSh + `; ` +
 		`command -v tmux >/dev/null 2>&1 || { echo no_tmux; exit 13; }; ` +
 		`[ -n "$pane" ] || { echo missing; exit 11; }; ` +
 		`found_sid=""; ` +
-		`while IFS=$(printf '\t') read -r pid sid pdead sname; do ` +
+		`while IFS=$(printf '\t') read -r pid sid pdead sname ppid; do ` +
 		`  if [ "$pid" = "$pane" ]; then ` +
 		`    [ "$pdead" = "1" ] && { echo missing; exit 11; }; ` +
 		`    if [ -n "$want_sid" ] && [ "$sid" != "$want_sid" ]; then echo missing; exit 11; fi; ` +
 		`    if [ -z "$want_sid" ] && [ -n "$want_name" ] && [ "$sname" != "$want_name" ]; then echo missing; exit 11; fi; ` +
+		`    if [ -n "$want_ppid" ] && [ "$ppid" != "$want_ppid" ]; then echo missing; exit 11; fi; ` +
 		`    found_sid="$sid"; break; ` +
 		`  fi; ` +
 		`done <<EOF_PANES
-$(tcmd list-panes -a -F '#{pane_id}	#{session_id}	#{pane_dead}	#{session_name}' 2>/dev/null)
+$(tcmd list-panes -a -F '#{pane_id}	#{session_id}	#{pane_dead}	#{session_name}	#{pane_pid}' 2>/dev/null)
 EOF_PANES
 ` +
 		`[ -n "$found_sid" ] || { echo missing; exit 11; }; ` +
@@ -232,7 +246,7 @@ EOF_PANES
 		`actual=$(tcmd display-message -p -t "$found_sid" '#{session_name}' 2>/dev/null || true); ` +
 		`if [ -n "$srv" ]; then printf '%s %s\n' "$found_sid" "$srv"; else printf '%s\n' "$found_sid"; fi; ` +
 		`[ -n "$actual" ] && printf '%s\n' "$actual"; exit 0`
-	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(paneID) + " " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(sessionName) + " " + sshx.QuoteShell(sock)
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(paneID) + " " + sshx.QuoteShell(sessionID) + " " + sshx.QuoteShell(sessionName) + " " + sshx.QuoteShell(sock) + " " + sshx.QuoteShell(wantPPIDStr)
 }
 
 // parseTmuxSessionIdentity parses the output of tmuxResolveSessionIDCommand:

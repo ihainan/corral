@@ -291,6 +291,32 @@ func (m *herdrStatusMonitor) fetchSnapshot(ctx context.Context, sockPath string)
 	if snapObj.Panes == nil || snapObj.Workspaces == nil {
 		return nil, fmt.Errorf("%w: null panes or workspaces field", errIncompleteHerdrSnapshot)
 	}
+	wsIDs := make(map[string]struct{}, len(snapObj.Workspaces))
+	for _, ws := range snapObj.Workspaces {
+		if ws.ID != "" {
+			wsIDs[ws.ID] = struct{}{}
+		}
+	}
+	for _, p := range snapObj.Panes {
+		if p.ID != "" {
+			if p.WorkspaceID == "" {
+				return nil, fmt.Errorf("%w: pane %s missing workspace_id", errIncompleteHerdrSnapshot, p.ID)
+			}
+			if _, ok := wsIDs[p.WorkspaceID]; !ok {
+				return nil, fmt.Errorf("%w: pane %s references unknown workspace_id %s", errIncompleteHerdrSnapshot, p.ID, p.WorkspaceID)
+			}
+		}
+	}
+	for _, a := range snapObj.Agents {
+		if a.ID != "" {
+			if a.WorkspaceID == "" {
+				return nil, fmt.Errorf("%w: agent %s missing workspace_id", errIncompleteHerdrSnapshot, a.ID)
+			}
+			if _, ok := wsIDs[a.WorkspaceID]; !ok {
+				return nil, fmt.Errorf("%w: agent %s references unknown workspace_id %s", errIncompleteHerdrSnapshot, a.ID, a.WorkspaceID)
+			}
+		}
+	}
 	snap := &snapObj
 	mergeHerdrAgentInfo(snap)
 	return snap, nil

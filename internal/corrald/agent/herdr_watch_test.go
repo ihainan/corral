@@ -1744,3 +1744,43 @@ func TestP1New8_RepeatedIncompleteSnapshotsNeverEmitAllGone(t *testing.T) {
 		t.Fatal("timed out waiting for transition after recovery from incomplete snapshots")
 	}
 }
+
+// Round 4 Item 5.2: A pane or agent entry with ID != "" whose workspace_id is
+// empty or missing from snapObj.Workspaces must be rejected as
+// errIncompleteHerdrSnapshot (never triggering emitAllGone).
+func TestFix4_Item5_EmptyOrMissingWorkspaceIDReturnsIncomplete(t *testing.T) {
+	fh := startFakeLocalHerdr(t, herdrSnapshot{
+		Workspaces: []herdrWorkspace{{ID: "w1", Label: "sample-project"}},
+		Panes:      []herdrPane{},
+	})
+	uid := uint32(os.Geteuid())
+	val := NewPathValidator(t.TempDir(), uid, "/proc")
+	val.UpdateHerdrSockets("watch", []string{fh.sockPath})
+	rd := newCapReader("/proc")
+	herdrExec := NewHerdrExecutor(uid, rd, val)
+	mon := newHerdrStatusMonitor(herdrExec, rd, nil, nil, nil, 5*time.Millisecond, 10*time.Millisecond)
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"pane_empty_ws", `{"workspaces":[{"workspace_id":"w1","label":"sample-project"}],"panes":[{"pane_id":"w1:p1","workspace_id":"","agent":"claude","agent_status":"working"}]}`},
+		{"pane_unknown_ws", `{"workspaces":[{"workspace_id":"w1","label":"sample-project"}],"panes":[{"pane_id":"w2:p1","workspace_id":"w2","agent":"claude","agent_status":"working"}]}`},
+		{"agent_empty_ws", `{"workspaces":[{"workspace_id":"w1","label":"sample-project"}],"panes":[],"agents":[{"pane_id":"w1:p1","workspace_id":"","agent":"claude","agent_status":"working"}]}`},
+		{"agent_unknown_ws", `{"workspaces":[{"workspace_id":"w1","label":"sample-project"}],"panes":[],"agents":[{"pane_id":"w2:p1","workspace_id":"w2","agent":"claude","agent_status":"working"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fh.mu.Lock()
+			fh.rawSnapshot = json.RawMessage(tc.raw)
+			fh.mu.Unlock()
+			snap, err := mon.fetchSnapshot(context.Background(), fh.sockPath)
+			if err == nil || snap != nil {
+				t.Fatalf("Item 5.2 (%s): expected errIncompleteHerdrSnapshot, got snap=%+v err=%v", tc.name, snap, err)
+			}
+			if !strings.Contains(err.Error(), errIncompleteHerdrSnapshot.Error()) {
+				t.Fatalf("Item 5.2 (%s): expected wrapped errIncompleteHerdrSnapshot, got %v", tc.name, err)
+			}
+		})
+	}
+}

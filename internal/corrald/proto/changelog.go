@@ -25,7 +25,7 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
-		Version: "2026-12-18",
+		Version: "2026-12-19",
 		Zh: []string{
 			"主机辅助进程在收到缺少窗格或工作区列表的不完整 herdr 会话快照时，会直接忽略该次异常快照并保留原有状态，避免将仍在运行的智能体误判为已退出。",
 		},

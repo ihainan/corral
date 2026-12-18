@@ -140,6 +140,8 @@ type newAgentRun struct {
 	paneAttempted     bool
 	definiteFail      bool
 	unconfirmed       bool
+	panePID           int64
+	exitTok           string
 	codexFork         bool
 	resume            string
 	label             string
@@ -649,6 +651,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				paneID = proto.PaneID
 				panePID = proto.PanePID
 			}
+			if created != nil && created.PanePID > 0 {
+				s.newAgents.setRunTmuxIdentity(run, created.PanePID, how.exitTok)
+			} else if how.exitTok != "" {
+				s.newAgents.setRunTmuxIdentity(run, 0, how.exitTok)
+			}
 			srvPID, _, _ := strings.Cut(srvKey, ":")
 			boundOK := wrapperBindingMatchesCreatedAndClaimed(how.exitTok, created, proto.Claimed)
 			instID := ""
@@ -886,7 +893,13 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					rec.ProcPID = existingPL.childPID
 					rec.ProcStart = existingPL.childStart
 				}
+				respAbnormal := dec.ExitAbnormal
+				respCode := dec.ExitCode
 				if mergedRec, changed, persisted := s.exitedAgents.recordExit(ctx, rec); persisted {
+					if mergedRec.InstanceID != "" {
+						respAbnormal = mergedRec.ExitAbnormal
+						respCode = mergedRec.ExitCode
+					}
 					if s.tmuxWatch.endPendingLaunchScoped(ctx, sess.OwnerID, sess.HostID, how.exitTok) {
 						s.tmuxWatch.queueDeleteTokenSpecs(tmuxHostKey{ownerID: sess.OwnerID, hostID: sess.HostID, hostConfig: sess.HostConfig}, []wrapperTokenSpec{{Token: how.exitTok, CacheDir: cacheDir}})
 					}
@@ -911,11 +924,11 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					"tmux":          sessionName,
 					"tmux_socket":   tmuxSock,
 					"exited":        true,
-					"exit_abnormal": dec.ExitAbnormal,
+					"exit_abnormal": respAbnormal,
 					"instance_id":   instID,
 				}
-				if dec.ExitCode != nil {
-					out2["exit_code"] = *dec.ExitCode
+				if respCode != nil {
+					out2["exit_code"] = *respCode
 				} else {
 					out2["exit_unknown"] = true
 				}
@@ -1784,8 +1797,9 @@ fi
 _outcome="unconfirmed"
 _lf=""
 _ex=""
+_cp_ok=0
 i=0
-while [ $i -lt 25 ]; do
+while [ $i -lt 35 ]; do
   if [ "$cdir" != "-" ] && [ -f "$cdir/$tok.launchfail" ]; then
     _lf=$(head -n 1 "$cdir/$tok.launchfail" 2>/dev/null || true)
     _outcome="launchfail"
@@ -1836,17 +1850,32 @@ while [ $i -lt 25 ]; do
     fi
     _lp_alive=1
   fi
-  if [ "$_lp_alive" -eq 1 ] && [ $i -ge 4 ] && [ "$cdir" != "-" ] && [ -s "$cdir/$tok.cpid" ]; then
+  _cp_live=0
+  if [ "$_lp_alive" -eq 1 ] && [ "$cdir" != "-" ] && [ -s "$cdir/$tok.cpid" ] && [ ! -f "$cdir/$tok.exit" ] && [ ! -f "$cdir/$tok.launchfail" ]; then
     IFS='	 ' read -r _cp _cs < "$cdir/$tok.cpid" 2>/dev/null || _cp=""
     case "$_cp" in
       ''|*[!0-9]*) ;;
       *)
-        if kill -0 "$_cp" 2>/dev/null; then
-          _outcome="started"
-          break
+        if [ -r "/proc/$_cp/stat" ]; then
+          _cst=$(tr '\n' ' ' < "/proc/$_cp/stat" 2>/dev/null || true)
+          case "$_cst" in
+            *') '[ZX]*|*') '|'') ;;
+            *') '*) _cp_live=1 ;;
+          esac
+        elif kill -0 "$_cp" 2>/dev/null; then
+          _cp_live=1
         fi
         ;;
     esac
+  fi
+  if [ "$_cp_live" -eq 1 ]; then
+    _cp_ok=$((_cp_ok + 1))
+    if [ "$_cp_ok" -ge 3 ]; then
+      _outcome="started"
+      break
+    fi
+  else
+    _cp_ok=0
   fi
   sleep 0.1
   i=$((i + 1))
@@ -2484,6 +2513,29 @@ func (a *newAgents) markUnconfirmed(r *newAgentRun) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r.unconfirmed = true
+}
+
+func (a *newAgents) setRunTmuxIdentity(r *newAgentRun, panePID int64, exitTok string) {
+	if r == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if panePID > 0 {
+		r.panePID = panePID
+	}
+	if exitTok != "" {
+		r.exitTok = exitTok
+	}
+}
+
+func (a *newAgents) runTmuxIdentity(r *newAgentRun) (panePID int64, exitTok string, unconfirmed bool) {
+	if r == nil {
+		return 0, "", false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return r.panePID, r.exitTok, r.unconfirmed
 }
 
 func (a *newAgents) setCodexAfterResult(r *newAgentRun, rewound, cleared, named bool) {

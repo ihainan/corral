@@ -13,6 +13,7 @@ import (
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
+	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -187,14 +188,18 @@ func (s *Server) liveSnapshotForNewAgentCheck(ctx context.Context, sess *term.Se
 // checkTmuxSessionLive verifies over SSH whether a previously created tmux
 // session (and, when paneID is non-empty for in_session launches, that exact
 // pane) still exists on the host. Returns "found", "gone", or "uncertain".
-func (s *Server) checkTmuxSessionLive(ctx context.Context, sess *term.Session, tmuxName, tmuxSID, tmuxSock, paneID string) string {
+func (s *Server) checkTmuxSessionLive(ctx context.Context, sess *term.Session, tmuxName, tmuxSID, tmuxSock, paneID string, wantPanePID ...int64) string {
 	if sess == nil || sess.Client() == nil {
 		return "uncertain"
+	}
+	var wantPID int64
+	if len(wantPanePID) > 0 && wantPanePID[0] > 0 {
+		wantPID = wantPanePID[0]
 	}
 	var cmd string
 	switch {
 	case paneID != "" && tmuxPaneLiveIDRE.MatchString(paneID):
-		cmd = tmuxResolvePaneInSessionCommandWithSocket(paneID, tmuxSID, tmuxName, tmuxSock)
+		cmd = tmuxResolvePaneInSessionWithPIDCommandWithSocket(paneID, tmuxSID, tmuxName, tmuxSock, wantPID)
 	case tmuxSID != "" && tmuxSessionIDRE.MatchString(tmuxSID):
 		cmd = tmuxResolveSessionByIDCommandWithSocket(tmuxSID, tmuxSock)
 	case tmuxName != "" && validTmuxSessionName(tmuxName):
@@ -265,8 +270,26 @@ func (s *Server) verifyCompletedNewAgentRun(ctx context.Context, sess *term.Sess
 		if paneID == "" {
 			paneID = run.pane
 		}
-		switch s.checkTmuxSessionLive(ctx, sess, tmuxName, tmuxSID, tmuxSock, paneID) {
+		var wantPanePID int64
+		runPanePID, runExitTok, runUnconfirmed := s.newAgents.runTmuxIdentity(run)
+		if s.exitedAgentsEnabled() && runUnconfirmed && paneID != "" {
+			wantPanePID = runPanePID
+			if wantPanePID <= 0 && runExitTok != "" {
+				if pl, ok := s.tmuxWatch.snapshotPendingLaunch(runExitTok); ok && pl.state == store.PendingStateBound && pl.panePID > 0 {
+					wantPanePID = pl.panePID
+				}
+			}
+		}
+		switch s.checkTmuxSessionLive(ctx, sess, tmuxName, tmuxSID, tmuxSock, paneID, wantPanePID) {
 		case "gone":
+			if s.exitedAgentsEnabled() && runUnconfirmed && runExitTok != "" {
+				if pl, ok := s.tmuxWatch.snapshotPendingLaunch(runExitTok); ok && pl.invalidated && pl.childPID > 0 {
+					// Original pane was replaced/vanished, but watcher confirmed the bound
+					// child agent is still alive detached: do not claim "found" on a
+					// respawned pane and do not clear uncertain guard prematurely.
+					return "uncertain", nil
+				}
+			}
 			s.newAgents.clearUncertainForRun(who, run)
 			res := map[string]any{"tmux": tmuxName}
 			if tmuxSID != "" {

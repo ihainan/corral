@@ -4120,6 +4120,17 @@ func (m *tmuxWatchManager) registerPendingLaunch(ctx context.Context, pl tmuxPen
 			m.mu.Unlock()
 			return
 		}
+		// Reject conflicting shell identity BEFORE copying prev fields over pl so
+		// an unrelated shell can never merge childPID/verifiedKind into prev.
+		if prev.shellPID > 0 {
+			shellConflict := (pl.shellPID > 0 && pl.shellPID != prev.shellPID) ||
+				(prev.shellStart > 0 && pl.shellStart > 0 && pl.shellStart != prev.shellStart) ||
+				(prev.bootID != "" && pl.bootID != "" && pl.bootID != prev.bootID)
+			if shellConflict {
+				m.mu.Unlock()
+				return
+			}
+		}
 		if prev.state == store.PendingStateBound && pl.state == store.PendingStateRequested {
 			pl.state = store.PendingStateBound
 		}
@@ -5268,16 +5279,18 @@ func (w *tmuxHostWatcher) run(ctx context.Context) {
 				w.cancel()
 			}
 			if w.mgr != nil {
-				w.mgr.mu.Lock()
-				if cur, ok := w.mgr.hosts[w.key]; ok && cur == w {
-					delete(w.mgr.hosts, w.key)
-					for sid, hw := range w.mgr.sessToHost {
-						if hw == w {
-							delete(w.mgr.sessToHost, sid)
+				func() {
+					w.mgr.mu.Lock()
+					defer w.mgr.mu.Unlock()
+					if cur, ok := w.mgr.hosts[w.key]; ok && cur == w {
+						delete(w.mgr.hosts, w.key)
+						for sid, hw := range w.mgr.sessToHost {
+							if hw == w {
+								delete(w.mgr.sessToHost, sid)
+							}
 						}
 					}
-				}
-				w.mgr.mu.Unlock()
+				}()
 			}
 		}
 	}()
@@ -5506,6 +5519,11 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 					readSpecs = append(readSpecs, wrapperTokenSpec{Token: tok, CacheDir: pl.cacheDir})
 					activeKeepTokens = append(activeKeepTokens, tok)
 				}
+				for tok, tb := range w.mgr.endedDirtyToks {
+					if tb.ownerID == w.key.ownerID && tb.hostID == w.key.hostID {
+						activeKeepTokens = append(activeKeepTokens, tok)
+					}
+				}
 			}()
 			var confirmedExpired []wrapperTokenSpec
 			for _, sp := range expiredSpecs {
@@ -5579,10 +5597,20 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 					if ws == nil || ws.sess == nil {
 						continue
 					}
-					if tmuxSocketOf(ws.sess) != sock {
+					srvPID, wsRuntimeSock := ws.sess.CurrentTmuxServerIdentity()
+					wsCfgSock := tmuxSocketOf(ws.sess)
+					sockMatches := false
+					switch {
+					case wsRuntimeSock != "" && sock != "":
+						sockMatches = wsRuntimeSock == sock || wsCfgSock == sock
+					case sock == "":
+						sockMatches = wsCfgSock == ""
+					default:
+						sockMatches = wsCfgSock == sock || (wsRuntimeSock == "" && wsCfgSock == "" && sampleSess != nil && tmuxSocketOf(sampleSess) == "")
+					}
+					if !sockMatches {
 						continue
 					}
-					srvPID, _ := ws.sess.CurrentTmuxServerIdentity()
 					srvStart := ""
 					if ws.tracker != nil {
 						if srvPID == "" {
@@ -5596,8 +5624,11 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				}
 			}()
 			belongsToFailedSock := func(srvKey string) bool {
-				if srvKey == "" || len(sockServerKeys) == 0 {
+				if srvKey == "" {
 					return true
+				}
+				if len(sockServerKeys) == 0 {
+					return false
 				}
 				for _, sk := range sockServerKeys {
 					if tmuxServerIdentitiesMatch(srvKey, sk) {
@@ -5639,6 +5670,11 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 					continue
 				}
 				if !belongsToFailedSock(pl.serverKey) {
+					continue
+				}
+				// Single transient list-panes failure MUST NOT invalidate a launch whose
+				// wrapper shell (or tmux server) is still alive in /proc or cprobe.
+				if isWrapperShellAliveInScan(pl, wb, located.procs) {
 					continue
 				}
 				// P1-7: Even when list-panes fails (tmux server gone) and there is NO
@@ -7602,6 +7638,11 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 	func() {
 		s.tmuxWatch.mu.Lock()
 		defer s.tmuxWatch.mu.Unlock()
+		for tok, tb := range s.tmuxWatch.endedDirtyToks {
+			if tb.ownerID == sess.OwnerID && tb.hostID == sess.HostID {
+				keepTokens = append(keepTokens, tok)
+			}
+		}
 		for _, pl := range s.tmuxWatch.pendingLaunches {
 			if pl.ownerID != sess.OwnerID || pl.hostID != sess.HostID {
 				continue
@@ -7790,6 +7831,10 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 				s.tmuxWatch.mu.Lock()
 				defer s.tmuxWatch.mu.Unlock()
 				if livePL := s.tmuxWatch.pendingLaunches[pl.exitTok]; livePL != nil {
+					if livePL.childPID == 0 && wb != nil && wb.ChildPID > 0 && wb.ChildProbe != nil && wb.ChildProbe.ChildPID == wb.ChildPID {
+						livePL.childPID = wb.ChildPID
+						livePL.childStart = wb.ChildProbe.ChildStart
+					}
 					livePL.invalidated = true
 					livePL.invalidatedDirty = true
 					livePL.invalidatedGen++
@@ -7987,11 +8032,12 @@ func (s *Server) onSessionBeforeClose(sess *term.Session, state string, client *
 				if pl != nil {
 					cdir = pl.cacheDir
 				}
-				if ef.Token != "" {
-					persistedSpecs = append(persistedSpecs, wrapperTokenSpec{Token: ef.Token, CacheDir: cdir})
-				}
+				endedOK := true
 				if st.exitTok != "" {
-					s.tmuxWatch.endPendingLaunch(context.Background(), st.exitTok)
+					endedOK = s.tmuxWatch.endPendingLaunchScoped(context.Background(), sess.OwnerID, sess.HostID, st.exitTok)
+				}
+				if endedOK && ef.Token != "" {
+					persistedSpecs = append(persistedSpecs, wrapperTokenSpec{Token: ef.Token, CacheDir: cdir})
 				}
 			} else if st.exitTok != "" {
 				// Inferred without exit file: keep pending launch alive for up to
@@ -8041,6 +8087,54 @@ func isWrapperChildAliveInScan(pl *tmuxPendingLaunch, wb *wrapperTokenBundle, pr
 		if wb.ChildProbe.ChildStart > 0 && (wb.ChildStart <= 0 || wb.ChildProbe.ChildStart == wb.ChildStart) && (pl.shellStart <= 0 || wb.ChildProbe.ChildStart >= pl.shellStart) {
 			if pl.bootID == "" || wb.ChildProbe.HostBootID == "" || wb.ChildProbe.HostBootID == pl.bootID {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+// isWrapperShellAliveInScan checks whether the wrapper shell (or owning tmux
+// server) of pl is still alive according to this scan's /proc/<cpid> probe
+// (parent shell PID + starttime) or located.procs (direct match or live ancestor
+// of the bound child), preventing transient list-panes failures from falsely
+// invalidating healthy launches.
+func isWrapperShellAliveInScan(pl *tmuxPendingLaunch, wb *wrapperTokenBundle, procs []convoProc) bool {
+	if pl == nil {
+		return false
+	}
+	shellPID, shellStart := pl.shellPID, pl.shellStart
+	if shellPID <= 0 {
+		shellPID, shellStart = pl.panePID, pl.paneStart
+	}
+	if shellPID > 0 {
+		if wb != nil && wb.ChildProbe != nil && wb.ChildProbe.PPID == shellPID {
+			if (shellStart <= 0 || wb.ChildProbe.ShellStart == shellStart) &&
+				(pl.bootID == "" || wb.ChildProbe.HostBootID == "" || wb.ChildProbe.HostBootID == pl.bootID) {
+				return true
+			}
+		}
+		for _, p := range procs {
+			if p.pid == shellPID && (shellStart <= 0 || p.start == shellStart) {
+				return true
+			}
+			isChild := (pl.childPID > 0 && p.pid == pl.childPID && (pl.childStart <= 0 || p.start == pl.childStart)) ||
+				(wb != nil && wb.ChildPID > 0 && p.pid == wb.ChildPID && (wb.ChildStart <= 0 || p.start == wb.ChildStart))
+			if isChild {
+				for _, anc := range p.anc {
+					if anc.pid == shellPID {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if srvPIDStr, srvStartStr, _ := strings.Cut(pl.serverKey, ":"); srvPIDStr != "" {
+		if srvPID, err := strconv.ParseInt(srvPIDStr, 10, 64); err == nil && srvPID > 0 {
+			srvStart, _ := strconv.ParseInt(srvStartStr, 10, 64)
+			for _, p := range procs {
+				if p.pid == srvPID && (srvStart <= 0 || p.start == srvStart) {
+					return true
+				}
 			}
 		}
 	}
