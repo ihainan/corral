@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -25,6 +26,7 @@ import (
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 )
 
@@ -979,10 +981,11 @@ func TestOldCorraldWithoutReplyMenuVerifyFallsBackToVerifiedSSH(t *testing.T) {
 		}
 	}
 
-	// 1. agy tmux single-digit reply (areply:) against old corrald MUST NOT go
+	// 1. Codex tmux single-digit reply (creply:) against old corrald MUST NOT go
 	//    to old corrald (which skips PressMenuDigitFor final re-read); it runs
 	//    the gateway's verified SSH fallback and refuses if the menu changed.
-	agyScreenA := strings.Join([]string{
+	//    Meanwhile areply: is unconditionally refused with exitApprovalTerminalOnly (0 sends).
+	cxScreenA := strings.Join([]string{
 		"────────────────────────────────────────",
 		"Run this command?",
 		"  echo alpha",
@@ -990,55 +993,76 @@ func TestOldCorraldWithoutReplyMenuVerifyFallsBackToVerifiedSSH(t *testing.T) {
 		"  2. No, cancel",
 		"esc to cancel",
 	}, "\n")
-	agyScreenB := strings.Replace(agyScreenA, "echo alpha", "echo beta", 1)
-	_, agyDig, _ := screenOf([]byte(agyScreenA))
+	cxScreenB := strings.Replace(cxScreenA, "echo alpha", "echo beta", 1)
+	_, cxDig, _ := screenOf([]byte(cxScreenA))
 
-	runAgyDigit := func(t *testing.T, features []string, liveScreen string) (*sshFallbackReplyFixture, error) {
+	runCodexDigit := func(t *testing.T, features []string, liveScreen string) (*sshFallbackReplyFixture, error) {
 		t.Helper()
-		f := newSSHFallbackReplyFixtureWithFeatures(t, true, features, agyScreenA, "")
+		f := newSSHFallbackReplyFixtureWithFeatures(t, true, features, cxScreenA, "")
 		f.mu.Lock()
 		f.liveScreenFn = func() string { return liveScreen }
 		f.mu.Unlock()
 		_, err := f.env.srv.runGated(context.Background(), f.env.sess, gatedReq{
-			Gate:          "areply:" + agyDig,
+			Gate:          "creply:" + cxDig,
 			Mode:          "tmux",
 			Session:       "s1",
 			Pane:          "%0",
 			Keys:          []string{"1"},
-			Agent:         "agy",
+			Agent:         "codex",
 			MenuWant:      "1. Yes, run command",
-			InitialScreen: agyScreenA,
+			InitialScreen: cxScreenA,
 			What:          "reply",
 		})
 		return f, err
 	}
 
 	// 1a. Old corrald + unchanged screen -> verified SSH fallback runs (paneSend=0, sshSend=1).
-	fOldOK, err := runAgyDigit(t, oldFeatures, agyScreenA)
+	fOldOK, err := runCodexDigit(t, oldFeatures, cxScreenA)
 	if err != nil {
-		t.Fatalf("old corrald agy digit unchanged err = %v, want nil via SSH fallback", err)
+		t.Fatalf("old corrald codex digit unchanged err = %v, want nil via SSH fallback", err)
 	}
 	if fOldOK.paneSendCalls.Load() != 0 || fOldOK.sshSendCalls.Load() != 1 {
-		t.Fatalf("old corrald agy digit calls: paneSend=%d sshSend=%d, want 0 and 1", fOldOK.paneSendCalls.Load(), fOldOK.sshSendCalls.Load())
+		t.Fatalf("old corrald codex digit calls: paneSend=%d sshSend=%d, want 0 and 1", fOldOK.paneSendCalls.Load(), fOldOK.sshSendCalls.Load())
 	}
 
 	// 1b. Old corrald + changed command on final re-read -> SSH fallback catches
 	//     prompt change and refuses without sending any key.
-	fOldChanged, err := runAgyDigit(t, oldFeatures, agyScreenB)
+	fOldChanged, err := runCodexDigit(t, oldFeatures, cxScreenB)
 	if err == nil {
-		t.Fatal("old corrald agy digit with changed command must fail, got nil")
+		t.Fatal("old corrald codex digit with changed command must fail, got nil")
 	}
 	if fOldChanged.paneSendCalls.Load() != 0 || fOldChanged.sshSendCalls.Load() != 0 {
-		t.Fatalf("old corrald agy digit changed must not send: paneSend=%d sshSend=%d", fOldChanged.paneSendCalls.Load(), fOldChanged.sshSendCalls.Load())
+		t.Fatalf("old corrald codex digit changed must not send: paneSend=%d sshSend=%d", fOldChanged.paneSendCalls.Load(), fOldChanged.sshSendCalls.Load())
 	}
 
 	// 1c. New corrald (advertises FeatureReplyMenuVerify) -> routes directly to corrald.
-	fNewOK, err := runAgyDigit(t, proto.DefaultFeatures(), agyScreenA)
+	fNewOK, err := runCodexDigit(t, proto.DefaultFeatures(), cxScreenA)
 	if err != nil {
-		t.Fatalf("new corrald agy digit err = %v, want nil", err)
+		t.Fatalf("new corrald codex digit err = %v, want nil", err)
 	}
 	if fNewOK.paneSendCalls.Load() != 1 || fNewOK.sshSendCalls.Load() != 0 {
-		t.Fatalf("new corrald agy digit calls: paneSend=%d sshSend=%d, want 1 and 0", fNewOK.paneSendCalls.Load(), fNewOK.sshSendCalls.Load())
+		t.Fatalf("new corrald codex digit calls: paneSend=%d sshSend=%d, want 1 and 0", fNewOK.paneSendCalls.Load(), fNewOK.sshSendCalls.Load())
+	}
+
+	// 1d. Disabled agy areply: is refused before reaching either corrald or SSH.
+	fAgyRefused := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), cxScreenA, "")
+	_, agyErr := fAgyRefused.env.srv.runGated(context.Background(), fAgyRefused.env.sess, gatedReq{
+		Gate:          "areply:" + cxDig,
+		Mode:          "tmux",
+		Session:       "s1",
+		Pane:          "%0",
+		Keys:          []string{"1"},
+		Agent:         "agy",
+		MenuWant:      "1. Yes, run command",
+		InitialScreen: cxScreenA,
+		What:          "reply",
+	})
+	var agyExit *sshx.ExitError
+	if !errors.As(agyErr, &agyExit) || agyExit.Status != exitApprovalTerminalOnly {
+		t.Fatalf("areply err = %v, want exit %d", agyErr, exitApprovalTerminalOnly)
+	}
+	if fAgyRefused.paneSendCalls.Load() != 0 || fAgyRefused.sshSendCalls.Load() != 0 {
+		t.Fatalf("areply must send zero calls: paneSend=%d sshSend=%d", fAgyRefused.paneSendCalls.Load(), fAgyRefused.sshSendCalls.Load())
 	}
 
 	// 2. Claude semantic single-digit reply against old corrald (lacks

@@ -636,42 +636,79 @@ func TestHerdrActionRemoveWorktreeRejected(t *testing.T) {
 	}
 }
 
-// Devin approval over a >64 KiB (81 KB) truncated herdr screen: the digest
-// verification in replyToPane must hash the exact same full screen as
-// paneScreenCutFor (never the 64 KiB truncated tail), so an unchanged menu
-// succeeds while a changed menu or mid-sequence cursor hijack still fails with
-// screen_changed / menu_changed.
+// Phase A: Devin approval over a >64 KiB (81 KB) truncated herdr screen renders
+// read-only (approval_readonly=true) and refuses POST /reply with 409
+// approval_terminal_only (0 keys). The generic >64 KiB full-screen digest,
+// arrow navigation, and cursor-hijack protection is preserved below via Codex.
 func TestHerdrDevinReplyTruncatedScreen(t *testing.T) {
+	pad := strings.Repeat("scrollback output line 0123456789abcdef\n", 2100) // ~84 KB (> 64 KiB maxScreenBytes)
+
+	// Part A: Devin 81 KB screen is read-only and refuses approval key replay.
+	{
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+		)
+		base, id := herdrReplyEnv(t, h, admin, hd)
+		eventually(t, "devin herdr pane not registered", func() bool {
+			return h.srv.isDevinHerdrPane(id, "w1:p1")
+		})
+		bigExec := pad + string(readDevinScreenFixture(t, "04-approve-exec.txt"))
+		if len(bigExec) < 81*1024 {
+			t.Fatalf("expected >=81 KB screen, got %d bytes", len(bigExec))
+		}
+		hd.setScreen(bigExec)
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "get 81KB devin screen")
+		if r.json()["cut"] != true {
+			t.Fatalf("expected truncated screen (cut=true), got %v", r.json()["cut"])
+		}
+		if ro, _ := r.json()["approval_readonly"].(bool); !ro {
+			t.Fatalf("expected approval_readonly=true for devin 81KB screen, got %v", r.json()["approval_readonly"])
+		}
+		dig, _ := r.json()["digest"].(string)
+		rep := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+		mustStatus(t, rep, 409, "devin 81KB reply must refuse")
+		if rep.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("devin 81KB reply = (%q, typed=%v), want %s and 0 keys", rep.code(), hd.typed(), errCodeApprovalTerminalOnly)
+		}
+	}
+
+	// Part B: Generic >64 KiB truncated-screen digest + arrow-nav + cursor-hijack
+	// protection preserved via Codex.
 	h := newHarness(t)
 	admin := h.admin()
 	hd := newFakeHerdr(t)
 	hd.setSnapshot(
-		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
-		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "agent_status": "blocked"}},
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "status": "blocked"}},
 	)
-	base, id := herdrReplyEnv(t, h, admin, hd)
-	eventually(t, "devin herdr pane not registered", func() bool {
-		return h.srv.isDevinHerdrPane(id, "w1:p1")
-	})
+	base, _ := herdrReplyEnv(t, h, admin, hd)
 
-	pad := strings.Repeat("scrollback output line 0123456789abcdef\n", 2100) // ~84 KB (> 64 KiB maxScreenBytes)
-	execMenu := string(readDevinScreenFixture(t, "04-approve-exec.txt"))
-	editAllowMenu := string(readDevinScreenFixture(t, "07-approve-edit.txt"))
-	editDenyMenu := string(readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt"))
-	editBypassMenu := strings.Replace(
-		strings.Replace(editDenyMenu, "  Bypass mode", "❭ Bypass mode", 1),
-		"❭ Deny", "  Deny", 1,
+	codexOpt1 := strings.Join([]string{
+		"Would you like to run the following command?",
+		"  $ ls -la",
+		"› 1. Yes, proceed (y)",
+		"  2. Yes, and don't ask again for commands that start with `ls` (p)",
+		"  3. No, and tell Codex what to do differently (esc)",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	codexOpt2 := strings.Replace(
+		strings.Replace(codexOpt1, "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
+		"  2. Yes, and don't ask again for commands that start with `ls` (p)", "› 2. Yes, and don't ask again for commands that start with `ls` (p)", 1,
+	)
+	codexOpt3 := strings.Replace(
+		strings.Replace(codexOpt1, "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
+		"  3. No, and tell Codex what to do differently (esc)", "› 3. No, and tell Codex what to do differently (esc)", 1,
 	)
 
-	bigExec := pad + execMenu
-	if len(bigExec) < 81*1024 {
-		t.Fatalf("expected >=81 KB screen, got %d bytes", len(bigExec))
-	}
-
-	// 1. Unchanged 81 KB screen (cursor already on Allow, keys=["enter"]): succeeds.
-	hd.setScreen(bigExec)
+	// 1. Unchanged 81 KB screen (cursor already on option 1, keys=["enter"]): succeeds.
+	hd.setScreen(pad + codexOpt1)
 	r := admin.do("GET", base+"screen", nil)
-	mustStatus(t, r, 200, "get 81KB devin screen")
+	mustStatus(t, r, 200, "get 81KB codex screen")
 	if r.json()["cut"] != true {
 		t.Fatalf("expected truncated screen (cut=true), got %v", r.json()["cut"])
 	}
@@ -682,7 +719,7 @@ func TestHerdrDevinReplyTruncatedScreen(t *testing.T) {
 	}
 
 	// 2. Menu changed before reply on 81 KB screen -> 409 screen_changed, no keys sent.
-	hd.setScreen(pad + editAllowMenu)
+	hd.setScreen(pad + codexOpt2)
 	r = admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"enter"}})
 	mustStatus(t, r, 409, "changed 81KB screen")
 	if r.code() != "screen_changed" {
@@ -692,40 +729,40 @@ func TestHerdrDevinReplyTruncatedScreen(t *testing.T) {
 		t.Fatalf("case 2 must not send keys on screen_changed, typed=%v", hd.typed())
 	}
 
-	// 3. Unchanged 81 KB screen with arrow keys (Deny -> Allow = 3x up + enter):
-	// arrow keys move cursor to Allow, re-read confirms Allow, Enter sent.
+	// 3. Unchanged 81 KB screen with arrow keys (option 3 -> option 1 = 2x up + enter):
+	// arrow keys move cursor to option 1, re-read confirms option 1, Enter sent.
 	hd.mu.Lock()
 	hd.sent = nil
-	hd.screen = pad + editDenyMenu
+	hd.screen = pad + codexOpt3
 	hd.onKeys = func(keys []any) {
-		if len(keys) == 3 && keys[0] == "up" {
-			hd.screen = pad + editAllowMenu
+		if len(keys) == 2 && keys[0] == "up" {
+			hd.screen = pad + codexOpt1
 		}
 	}
 	hd.mu.Unlock()
 	r = admin.do("GET", base+"screen", nil)
-	mustStatus(t, r, 200, "get 81KB deny screen")
+	mustStatus(t, r, 200, "get 81KB opt3 screen")
 	digest3, _ := r.json()["digest"].(string)
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest3, "keys": []string{"up", "up", "up", "enter"}}), 200, "approve 81KB screen with arrows")
-	if typed := hd.typed(); len(typed) != 2 || fmt.Sprint(typed[0]["keys"]) != "[up up up]" || fmt.Sprint(typed[1]["keys"]) != "[enter]" {
-		t.Fatalf("case 3 typed = %v, want [up up up] then [enter]", typed)
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest3, "keys": []string{"up", "up", "enter"}}), 200, "approve 81KB screen with arrows")
+	if typed := hd.typed(); len(typed) != 2 || fmt.Sprint(typed[0]["keys"]) != "[up up]" || fmt.Sprint(typed[1]["keys"]) != "[enter]" {
+		t.Fatalf("case 3 typed = %v, want [up up] then [enter]", typed)
 	}
 
-	// 4. Cursor hijacked to Bypass mode between arrow keys and Enter on 81 KB screen:
+	// 4. Cursor hijacked to option 2 (persistent allow) between arrow keys and Enter on 81 KB screen:
 	// MUST return 409 menu_changed and MUST NOT send Enter or Esc.
 	hd.mu.Lock()
 	hd.sent = nil
-	hd.screen = "extra-line\n" + pad + editDenyMenu
+	hd.screen = "extra-line\n" + pad + codexOpt3
 	hd.onKeys = func(keys []any) {
-		if len(keys) == 3 && keys[0] == "up" {
-			hd.screen = "extra-line\n" + pad + editBypassMenu
+		if len(keys) == 2 && keys[0] == "up" {
+			hd.screen = "extra-line\n" + pad + codexOpt2
 		}
 	}
 	hd.mu.Unlock()
 	r = admin.do("GET", base+"screen", nil)
 	mustStatus(t, r, 200, "get 81KB hijack screen")
 	digest4, _ := r.json()["digest"].(string)
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digest4, "keys": []string{"up", "up", "up", "enter"}})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest4, "keys": []string{"up", "up", "enter"}})
 	mustStatus(t, r, 409, "hijacked 81KB screen")
 	if r.code() != "menu_changed" {
 		t.Fatalf("case 4 code = %q, want menu_changed (%s)", r.code(), r.Body)
@@ -733,72 +770,98 @@ func TestHerdrDevinReplyTruncatedScreen(t *testing.T) {
 	for _, call := range hd.typed() {
 		ks := fmt.Sprint(call["keys"])
 		if strings.Contains(ks, "enter") || strings.Contains(ks, "esc") {
-			t.Fatalf("case 4 must not send enter or esc after cursor moved to Bypass: %v", hd.typed())
+			t.Fatalf("case 4 must not send enter or esc after cursor moved to option 2: %v", hd.typed())
 		}
 	}
 }
 
-// Simulates dial-wait contention when opening the Enter herdr connection:
-// while enterTyper is waiting to dial, the user moves the cursor to Bypass
-// mode in the terminal. Because replyToPane dials enterTyper FIRST and only
-// then performs the final screen verification, it sees Bypass mode, closes
-// enterTyper without sending Enter/Esc, and returns 409 menu_changed.
-// Also verifies that a dial failure for enterTyper sends no Enter and returns
-// an error.
+// Phase A: Devin itself refuses approval key replay with 409 approval_terminal_only
+// (0 keys). The generic dial-wait cursor hijack & enterTyper dial failure
+// protection in replyToPaneWithInstance is preserved below via Codex.
 func TestHerdrDevinReplyDialWaitCursorHijack(t *testing.T) {
+	// Part A: Devin refuses with 409 approval_terminal_only and sends 0 keys.
+	{
+		h := newHarness(t)
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+		)
+		base, id := herdrReplyEnv(t, h, admin, hd)
+		eventually(t, "devin herdr pane not registered", func() bool {
+			return h.srv.isDevinHerdrPane(id, "w1:p1")
+		})
+		hd.setScreen(string(readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt")))
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "get devin screen")
+		dig, _ := r.json()["digest"].(string)
+		rep := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"up", "up", "up", "enter"}})
+		mustStatus(t, rep, 409, "devin reply refused in phase A")
+		if rep.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("devin reply = (%q, typed=%v), want %s and 0 keys", rep.code(), hd.typed(), errCodeApprovalTerminalOnly)
+		}
+	}
+
+	// Part B: Generic dial-wait cursor hijack & enterTyper dial failure via Codex.
 	h := newHarness(t)
 	admin := h.admin()
 	hd := newFakeHerdr(t)
 	hd.setSnapshot(
-		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "agent_status": "blocked"}},
-		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "devin", "status": "blocked"}},
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "agent_status": "blocked"}},
+		[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "status": "blocked"}},
 	)
-	base, id := herdrReplyEnv(t, h, admin, hd)
-	eventually(t, "devin herdr pane not registered", func() bool {
-		return h.srv.isDevinHerdrPane(id, "w1:p1")
-	})
+	base, _ := herdrReplyEnv(t, h, admin, hd)
 
-	editAllowMenu := string(readDevinScreenFixture(t, "07-approve-edit.txt"))
-	editDenyMenu := string(readDevinScreenFixture(t, "07b-approve-edit-deny-selected.txt"))
-	editBypassMenu := strings.Replace(
-		strings.Replace(editDenyMenu, "  Bypass mode", "❭ Bypass mode", 1),
-		"❭ Deny", "  Deny", 1,
+	codexOpt1 := strings.Join([]string{
+		"Would you like to run the following command?",
+		"  $ ls -la",
+		"› 1. Yes, proceed (y)",
+		"  2. Yes, and don't ask again for commands that start with `ls` (p)",
+		"  3. No, and tell Codex what to do differently (esc)",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	codexOpt2 := strings.Replace(
+		strings.Replace(codexOpt1, "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
+		"  2. Yes, and don't ask again for commands that start with `ls` (p)", "› 2. Yes, and don't ask again for commands that start with `ls` (p)", 1,
+	)
+	codexOpt3 := strings.Replace(
+		strings.Replace(codexOpt1, "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1),
+		"  3. No, and tell Codex what to do differently (esc)", "› 3. No, and tell Codex what to do differently (esc)", 1,
 	)
 
 	origDial := herdrDialWaitFn
 	t.Cleanup(func() { herdrDialWaitFn = origDial })
 
-	// 1. Cursor starts on Deny; user picks Allow (3x up + enter).
-	// Arrow keys move cursor to Allow, then during enterTyper's DialWait
-	// (dial #1 of herdrDialWaitFn) the cursor is moved to Bypass mode.
+	// 1. Cursor starts on option 3; user picks option 1 (2x up + enter).
+	// Arrow keys move cursor to option 1, then during enterTyper's DialWait
+	// (dial #1 of herdrDialWaitFn) the cursor is moved to option 2 (persistent allow).
 	// Final screen verification runs AFTER enterTyper connects and MUST reject
 	// with 409 menu_changed without sending enter or esc.
 	var dialCalls atomic.Int32
 	herdrDialWaitFn = func(ctx context.Context, client *ssh.Client, socket string, wait time.Duration) (*herdr.Client, error) {
 		n := dialCalls.Add(1)
 		if n == 1 {
-			// Simulate dial wait for enterTyper during which terminal input
-			// moves the cursor from Allow to Bypass mode.
-			hd.setScreen(editBypassMenu)
+			hd.setScreen(codexOpt2)
 		}
 		return origDial(ctx, client, socket, wait)
 	}
 	hd.mu.Lock()
 	hd.sent = nil
-	hd.screen = editDenyMenu
+	hd.screen = codexOpt3
 	hd.onKeys = func(keys []any) {
-		if len(keys) == 3 && keys[0] == "up" {
-			hd.screen = editAllowMenu
+		if len(keys) == 2 && keys[0] == "up" {
+			hd.screen = codexOpt1
 		}
 	}
 	hd.mu.Unlock()
 
 	r := admin.do("GET", base+"screen", nil)
-	mustStatus(t, r, 200, "get deny screen")
+	mustStatus(t, r, 200, "get codex opt3 screen")
 	digest1, _ := r.json()["digest"].(string)
 
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"up", "up", "up", "enter"}})
-	mustStatus(t, r, 409, "cursor moved to Bypass during enterTyper dial wait")
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest1, "keys": []string{"up", "up", "enter"}})
+	mustStatus(t, r, 409, "cursor moved to option 2 during enterTyper dial wait")
 	if r.code() != "menu_changed" {
 		t.Fatalf("dial-wait hijack code = %q, want menu_changed (%s)", r.code(), r.Body)
 	}
@@ -820,18 +883,18 @@ func TestHerdrDevinReplyDialWaitCursorHijack(t *testing.T) {
 	}
 	hd.mu.Lock()
 	hd.sent = nil
-	hd.screen = "line2\n" + editDenyMenu
+	hd.screen = "line2\n" + codexOpt3
 	hd.onKeys = func(keys []any) {
-		if len(keys) == 3 && keys[0] == "up" {
-			hd.screen = "line2\n" + editAllowMenu
+		if len(keys) == 2 && keys[0] == "up" {
+			hd.screen = "line2\n" + codexOpt1
 		}
 	}
 	hd.mu.Unlock()
 
 	r = admin.do("GET", base+"screen", nil)
-	mustStatus(t, r, 200, "get deny screen for dial failure")
+	mustStatus(t, r, 200, "get codex screen for dial failure")
 	digest2, _ := r.json()["digest"].(string)
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digest2, "keys": []string{"up", "up", "up", "enter"}})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest2, "keys": []string{"up", "up", "enter"}})
 	if r.Status < 400 {
 		t.Fatalf("expected error status on enterTyper dial failure, got %d (%s)", r.Status, r.Body)
 	}
@@ -1176,7 +1239,11 @@ func TestHerdrDigitReplyAgyReflowBetweenReads(t *testing.T) {
 		return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "agy"}}}, time.Now()
 	}, nil)
 
-	digNarrow, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	scr := admin.do("GET", base+"screen", nil).json()
+	if ro, _ := scr["approval_readonly"].(bool); !ro {
+		t.Fatalf("agy screen must set approval_readonly=true, got %v", scr["approval_readonly"])
+	}
+	digNarrow, _ := scr["digest"].(string)
 	var reads atomic.Int32
 	hd.mu.Lock()
 	hd.onRead = func(string) string {
@@ -1187,21 +1254,21 @@ func TestHerdrDigitReplyAgyReflowBetweenReads(t *testing.T) {
 	}
 	hd.mu.Unlock()
 
+	// Phase A: agy approval key replay is unconditionally refused (409 approval_terminal_only, 0 keys).
 	r := admin.do("POST", base+"reply", map[string]any{
 		"digest": digNarrow,
 		"keys":   []string{"2"},
 		"choice": "Always allow /work/long-directory/bin/tool",
 	})
-	mustStatus(t, r, 200, "agy pane widened reflow between reads")
-	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "2" {
-		t.Fatalf("agy reflow typed = %v, want single key 2", got)
+	mustStatus(t, r, 409, "agy approval reply refused in phase A")
+	if r.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+		t.Fatalf("agy reflow reply = (%q, typed=%v), want %s and 0 keys", r.code(), hd.typed(), errCodeApprovalTerminalOnly)
 	}
 }
 
 func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
-	// Review3 #8: Widening an agy pane causes herdr's 60-line capture to expose
-	// an extra line of earlier output above the prompt header; both single-digit
-	// and Enter replies MUST still succeed.
+	// Phase A: agy approval cards are read-only (A+) and both single-digit and
+	// Enter approval replies are refused with 409 approval_terminal_only (0 keys).
 	narrow := strings.Join([]string{
 		"Allow running this command?",
 		"  /work/long-direct",
@@ -1246,7 +1313,11 @@ func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
 				return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "agy"}}}, time.Now()
 			}, nil)
 
-			digNarrow, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+			scr := admin.do("GET", base+"screen", nil).json()
+			if ro, _ := scr["approval_readonly"].(bool); !ro {
+				t.Fatalf("agy screen must set approval_readonly=true, got %v", scr["approval_readonly"])
+			}
+			digNarrow, _ := scr["digest"].(string)
 			var reads atomic.Int32
 			hd.mu.Lock()
 			hd.onRead = func(string) string {
@@ -1262,9 +1333,9 @@ func TestHerdrReplyAgyWidenedRevealsOldOutput(t *testing.T) {
 				"keys":   tc.keys,
 				"choice": tc.choice,
 			})
-			mustStatus(t, r, 200, "agy pane widened exposing old output above prompt")
-			if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != tc.keys[0] {
-				t.Fatalf("agy %s typed = %v, want key %s", tc.name, got, tc.keys[0])
+			mustStatus(t, r, 409, "agy approval reply refused in phase A")
+			if r.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+				t.Fatalf("agy %s reply = (%q, typed=%v), want %s and 0 keys", tc.name, r.code(), hd.typed(), errCodeApprovalTerminalOnly)
 			}
 		})
 	}
@@ -1529,13 +1600,53 @@ func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
 	ocRejectAnsi := strings.Replace(ocPlain, "Reject", "\x1b[7mReject\x1b[0m", 1)
 
 	hd.setScreen(ocPlain)
-	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked"}}
-	hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked"}}
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-v25", "agent_session": map[string]any{"agent": "opencode", "value": "ses_v25horiz12"}}}
+	hd.agents = hd.panes
 	base, id := herdrReplyEnv(t, h, admin, hd)
-	pane := herdr.Pane{ID: "w1:p1", Agent: "opencode", AgentStatus: herdr.StatusBlocked}
+	pane := herdr.Pane{
+		ID:           "w1:p1",
+		Agent:        "opencode",
+		AgentStatus:  herdr.StatusBlocked,
+		TerminalID:   "term-oc-v25",
+		AgentSession: &herdr.AgentSessionInfo{Agent: "opencode", Value: "ses_v25horiz12"},
+	}
 	h.srv.herdrSocks.setServer(id, "review4-opencode", 1, func() (*herdr.Snapshot, time.Time) {
 		return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
 	}, nil)
+	// Mark verified OpenCode 2.5+ schema bound to matching pane/terminal/session/process
+	// (out of Phase A A+ scope; 2.0-2.4, unverified, and mismatched bindings are covered by TestNoIDPhaseA*).
+	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+	sessOC, err := h.srv.terms.Get(me, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stOC := h.srv.convos.get(convoStateKey(sessOC, "w1:p1"))
+	stOC.mu.Lock()
+	stOC.agent = "opencode"
+	stOC.sid = "ses_v25horiz12"
+	stOC.bind = &convoBind{Pane: "w1:p1", TerminalID: "term-oc-v25", PID: 500, Start: 600, Session: "ses_v25horiz12", Agent: "opencode"}
+	ocParser := convo.NewOpenCode()
+	ocParser.Feed([]byte(`{"k":"s","title":"demo","busy":true,"sc":"v25"}` + "\n"))
+	stOC.parser = ocParser
+	stOC.mu.Unlock()
+
+	notifyTimingMu.Lock()
+	prevProbe := herdrReplyProbeHook
+	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+		return herdrClaudeProbeResult{
+			probed:       true,
+			scanAt:       time.Now(),
+			otherFGAgent: "opencode",
+			otherFGPID:   500,
+			otherFGStart: 600,
+		}, true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		herdrReplyProbeHook = prevProbe
+		notifyTimingMu.Unlock()
+	})
 
 	// 1. Plain screen with NO ANSI highlight -> GET screen omits focused_choice and POST Enter refuses 409 menu_unreadable, 0 keys.
 	shownPlain := admin.do("GET", base+"screen", nil).json()
@@ -1600,5 +1711,25 @@ func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
 	mustStatus(t, rOK, 200, "OpenCode horizontal permission Enter")
 	if got := hd.typed(); len(got) != 1 || got[0]["keys"].([]any)[0] != "enter" {
 		t.Fatalf("OpenCode horizontal typed = %v, want [enter]", got)
+	}
+
+	// 7. Mid-flight TerminalID change invalidates bound v25 evidence before Enter -> 409 approval_terminal_only, 0 extra keys.
+	ocAllowOnceAnsi2 := strings.Replace(ocAllowOnceAnsi, "echo needs-ok", "echo needs-ok-2", 1)
+	switchedPane := pane
+	switchedPane.TerminalID = "term-oc-switched"
+	hd.mu.Lock()
+	hd.sent = nil
+	hd.screen = ocAllowOnceAnsi2
+	hd.panes = []any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-switched", "agent_session": map[string]any{"agent": "opencode", "value": "ses_v25horiz12"}}}
+	hd.agents = hd.panes
+	hd.mu.Unlock()
+	h.srv.herdrSocks.setServer(id, "review4-opencode-switched", 1, func() (*herdr.Snapshot, time.Time) {
+		return &herdr.Snapshot{Panes: []herdr.Pane{switchedPane}}, time.Now()
+	}, nil)
+	dig2, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	rSwitched := admin.do("POST", base+"reply", map[string]any{"digest": dig2, "keys": []string{"enter"}, "choice": focused})
+	mustStatus(t, rSwitched, 409, "OpenCode switched TerminalID must refuse")
+	if rSwitched.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+		t.Fatalf("OpenCode switched TerminalID = (%q, typed=%v), want %s and 0 keys", rSwitched.code(), hd.typed(), errCodeApprovalTerminalOnly)
 	}
 }

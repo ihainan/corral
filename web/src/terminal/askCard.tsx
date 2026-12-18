@@ -211,6 +211,7 @@ export interface AskSubmitGuard {
 // or already sent partial keys/unknown outcome.
 export function refusalNeedsTerminal(code: string): boolean {
   switch (code) {
+    case 'approval_terminal_only':
     case 'cannot_verify':
     case 'menu_unreadable':
     case 'partial_sent':
@@ -271,6 +272,9 @@ export function askRefusalText(e: ApiError): string {
       break
     case 'not_waiting':
       base = t('reply.notWaiting')
+      break
+    case 'approval_terminal_only':
+      base = t('error.approval_terminal_only')
       break
     case 'cannot_verify': {
       const detail = typeof e.extra?.detail === 'string' ? e.extra.detail : ''

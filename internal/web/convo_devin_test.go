@@ -1577,25 +1577,21 @@ except OSError:
 	if code, logged := run("dfree:"+boxDig, "hello", nil, "cuddly-dime"); code != 9 || logged != "" {
 		t.Fatalf("dfree approval: code=%d log=%q, want exit 9", code, logged)
 	}
-	// 4. dreply:<approveDig>:<hex("Deny")> on matching approval screen sends 3x down,
-	// re-checks cursor on Deny before Enter, and sends enter.
+	// 4. dreply:* is permanently disabled in Phase A: refuses with exit 28 and sends zero keys.
 	_ = os.WriteFile(afterArrowsFile, approveDenyRaw, 0o644)
 	denyGate := "dreply:" + approveDig + ":" + hex.EncodeToString([]byte("Deny"))
-	if code, logged := runFor(pid, start, "w1:p1", denyGate, "", []string{"down", "down", "down", "enter"}, "cuddly-dime", afterArrowsFile); code != 0 || strings.Count(logged, "send-keys w1:p1 down") != 3 || !strings.Contains(logged, "send-keys w1:p1 enter") {
-		t.Fatalf("dreply matching: code=%d log=%q", code, logged)
+	if code, logged := runFor(pid, start, "w1:p1", denyGate, "", []string{"down", "down", "down", "enter"}, "cuddly-dime", afterArrowsFile); code != exitApprovalTerminalOnly || logged != "" {
+		t.Fatalf("dreply disabled: code=%d log=%q, want exit %d and 0 keys", code, logged, exitApprovalTerminalOnly)
 	}
-	// 4b. P1 cursor hijacked to Bypass mode between arrow keys and Enter:
-	// MUST exit 20, MUST NOT send enter, MUST NOT send esc.
 	_ = os.WriteFile(screenFile, editDenyRaw, 0o644)
 	_ = os.WriteFile(afterArrowsFile, editBypassRaw, 0o644)
 	allowGate := "dreply:" + editDenyDig + ":" + hex.EncodeToString([]byte("Allow"))
-	if code, logged := runFor(pid, start, "w1:p1", allowGate, "", []string{"up", "up", "up", "enter"}, "cuddly-dime", afterArrowsFile); code != 20 || strings.Contains(logged, "enter") || strings.Contains(logged, "esc") {
-		t.Fatalf("dreply hijacked to Bypass: code=%d log=%q, want exit 20 without enter/esc", code, logged)
+	if code, logged := runFor(pid, start, "w1:p1", allowGate, "", []string{"up", "up", "up", "enter"}, "cuddly-dime", afterArrowsFile); code != exitApprovalTerminalOnly || logged != "" {
+		t.Fatalf("dreply edit disabled: code=%d log=%q, want exit %d and 0 keys", code, logged, exitApprovalTerminalOnly)
 	}
-	// 5. dreply:<approveDig>:<hex("Deny")> when menu changed to edit approval refuses with exit 10.
 	_ = os.WriteFile(screenFile, editRaw, 0o644)
-	if code, logged := run(denyGate, "", []string{"down", "down", "down", "enter"}, "cuddly-dime"); code != 10 || logged != "" {
-		t.Fatalf("dreply changed: code=%d log=%q, want exit 10", code, logged)
+	if code, logged := run(denyGate, "", []string{"down", "down", "down", "enter"}, "cuddly-dime"); code != exitApprovalTerminalOnly || logged != "" {
+		t.Fatalf("dreply changed disabled: code=%d log=%q, want exit %d and 0 keys", code, logged, exitApprovalTerminalOnly)
 	}
 	// 6. Wrong session lock refuses with exit 3.
 	_ = os.WriteFile(screenFile, idleRaw, 0o644)

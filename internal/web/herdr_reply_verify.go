@@ -67,6 +67,8 @@ type herdrClaudeProbeResult struct {
 	totalClaudeCount  int
 	claudeUnreadable  bool
 	otherFGAgent      string
+	otherFGPID        int64
+	otherFGStart      int64
 	otherOwnsHerdrSID bool
 	herdrLogMtimeRaw  string
 	herdrLogOK        bool
@@ -435,10 +437,10 @@ for d in /proc/[0-9]*; do
       [ "$x" = herdr ] && { _has_herdr=1; break; }
       i=$((i + 1))
     done
-    [ "$_has_herdr" = 1 ] && _other_fg=$_comm ;;
+    [ "$_has_herdr" = 1 ] && { _other_fg=$_comm; _other_fg_pid=$pid; _other_fg_start=$st; } ;;
   esac
 done
-[ -n "$_other_fg" ] && printf 'otherfg=%s\0' "$_other_fg"
+[ -n "$_other_fg" ] && printf 'otherfg=%s\0otherfgpid=%s\0otherfgstart=%s\0' "$_other_fg" "$_other_fg_pid" "$_other_fg_start"
 printf 'otherowns=%s\0totalclaude=%s\0' "$_other_owns" "$_total_claude"
 [ "$_unreadable_claude" = 1 ] && printf 'claudeunreadable=1\0'
 if [ -n "$_pick_log" ] && [ -f "$_pick_log" ] && [ ! -L "$_pick_log" ] && [ ! -L "${_pick_log%/*}" ]; then
@@ -522,6 +524,10 @@ func parseHerdrClaudeProbe(out []byte, socket, pane, wantSID string, scanAt time
 			res.hz, _ = strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(rec, "hz=")), 10, 64)
 		case strings.HasPrefix(rec, "otherfg="):
 			res.otherFGAgent = canonicalAgentKind(strings.TrimSpace(strings.TrimPrefix(rec, "otherfg=")))
+		case strings.HasPrefix(rec, "otherfgpid="):
+			res.otherFGPID, _ = strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(rec, "otherfgpid=")), 10, 64)
+		case strings.HasPrefix(rec, "otherfgstart="):
+			res.otherFGStart, _ = strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(rec, "otherfgstart=")), 10, 64)
 		case rec == "otherowns=1":
 			res.otherOwnsHerdrSID = true
 		case strings.HasPrefix(rec, "totalclaude="):

@@ -248,11 +248,14 @@ c.commit()
 		t.Fatalf("completed shell + asking screen = %q, want empty", got)
 	}
 
-	// 5. OpenCode 2.2.x (no session_part / no open tool while busy) + asking screen => unchanged ("").
+	// 5. OpenCode 2.2.x (v20_24: no session_part / no open tool while busy) + asking screen => waiting:permission prompt (mounts A+ read-only card).
 	p22 := convo.NewOpenCode()
 	p22.Feed(ocFeedRows(ocV2Run(t, ocV2DB(t, ocV2Talk[:1], nil, true, ""), "tail", "100")))
-	if got := ocWaitStatus(p22, p22.Status(), func() bool { return ocScreenAsks(permScreen) }); got != "" {
-		t.Fatalf("2.2.x busy without open tool = %q, want empty (unchanged)", got)
+	if got := ocWaitStatus(p22, p22.Status(), func() bool { return ocScreenAsks(permScreen) }); got != "waiting:permission prompt" {
+		t.Fatalf("2.2.x busy + asking screen = %q, want waiting:permission prompt", got)
+	}
+	if got := ocWaitStatus(p22, p22.Status(), func() bool { return ocScreenAsks(normalBusyScreen) }); got != "" {
+		t.Fatalf("2.2.x busy + normal screen = %q, want empty", got)
 	}
 
 	// 6. OpenCode 1.x (!IsV2(), running bash tool) + asking screen => unchanged ("").

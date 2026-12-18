@@ -69,6 +69,7 @@ type OpenCode struct {
 	// worked, not taken in yet, as last read.
 	busySaid bool
 	busy     bool
+	schema   string // ("v1", "v20_24", "v25", or "" when unknown)
 	queue    []Queued
 }
 
@@ -94,6 +95,7 @@ type OpenCodeRow struct {
 	// what waits to be taken in, all of it.
 	RevertOrder  int64      `json:"rvo,omitempty"`
 	Busy         *bool      `json:"busy,omitempty"`
+	Schema       string     `json:"sc,omitempty"`
 	Model        string     `json:"model,omitempty"`
 	DefaultModel string     `json:"dm,omitempty"`
 	Variant      string     `json:"variant,omitempty"`
@@ -264,6 +266,11 @@ func (c *OpenCode) QueueSince(int64)   {}
 // (as opposed to 1.x's session/message/part tables).
 func (c *OpenCode) IsV2() bool { return c.busySaid }
 
+// Schema returns the OpenCode database schema version detected for this session:
+// "v1" (1.x), "v20_24" (2.0-2.4 without session_part), "v25" (2.5+ with
+// session_part), or "" when unknown.
+func (c *OpenCode) Schema() string { return c.schema }
+
 // OpenTool returns the tool call OpenCode is held on: the last part of its
 // latest answer (entries reverted by /undo aside), where that is a call not
 // come back. Nil when anything follows it — words of its after the call mean
@@ -374,6 +381,9 @@ func (c *OpenCode) take(rows []OpenCodeRow) {
 			c.revertAt, c.revertPart, c.revertOrder = clip(r.Revert, maxID), r.RevertPart, r.RevertOrder
 			if r.Busy != nil {
 				c.busySaid, c.busy = true, *r.Busy
+			}
+			if r.Schema != "" {
+				c.schema = r.Schema
 			}
 			if r.Model != "" {
 				c.sessModel = clip(clean(r.Model), maxMeta)

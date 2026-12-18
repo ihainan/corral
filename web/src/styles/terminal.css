@@ -2822,6 +2822,27 @@ button.gch-ut:hover { background: var(--term-hover); }
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
 }
 .convo-ask-q { font-weight: 600; }
+/* A+ read-only approval card (no approve/deny controls, single "Open terminal" action). */
+.convo-ask-ro { gap: 12px; }
+.convo-ask-ro.is-dialog { display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 100%; }
+.convo-ask-ro-head { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.convo-ask-ro-desc { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-3, var(--fg-3)); overflow-wrap: anywhere; }
+.convo-ask-ro-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.convo-ask-ro-meta { display: flex; flex-direction: column; gap: 6px; margin: 0; min-width: 0; }
+.convo-ask-ro-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; min-width: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-ask-ro-row dt { flex: none; margin: 0; color: var(--term-fg-3, var(--fg-3)); font-weight: 500; white-space: nowrap; }
+.convo-ask-ro-row dd { flex: 1 1 160px; min-width: 0; margin: 0; color: var(--term-fg, var(--fg)); overflow-wrap: anywhere; }
+.convo-ask-ro-code, .convo-ask-ro-path { font-family: var(--font-mono); font-size: var(--fs-sub); overflow-wrap: anywhere; }
+.convo-ask-ro-cmd-wrap { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.convo-ask-ro-cmd-label { font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-fg-3, var(--fg-3)); }
+.convo-ask-ro-cmd { margin: 0; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.convo-ask-ro-incomplete { padding: 10px 12px; border: 1px solid var(--term-line, var(--line)); border-radius: var(--r); background: var(--term-hover, var(--bg-subtle)); }
+.convo-ask-ro-incomplete-text { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-2, var(--fg-2)); overflow-wrap: anywhere; }
+.convo-ask-ro-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.convo-ask-ro-open { min-height: 36px; min-width: 96px; }
+@media (pointer: coarse), (any-pointer: coarse) {
+  .convo-ask-ro-open { min-height: 44px; padding: 0 16px; }
+}
 /* What it said before asking, as its screen shows it (its log has it only once answered) */
 .convo-ask-lead {
   max-height: 168px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere;
