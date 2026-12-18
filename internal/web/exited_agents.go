@@ -282,10 +282,6 @@ func tmuxReadExitTokensSnippet(readTokens, deleteTokens []string) string {
 	return wrapperReadAndProbeTokensSnippet(readTokens, deleteTokens)
 }
 
-func tmuxReadExitTokenSpecsSnippet(readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
-	return wrapperReadAndProbeTokenSpecsSnippet(readSpecs, deleteSpecs, keepTokens)
-}
-
 // tmuxCheckLiveAndReadExitTokensCommand builds a single read-only SSH command
 // run in onSessionBeforeClose (before the SSH transport closes on StateExited):
 //   - Lists ALL panes on the tmux server (`list-panes -a`) with \x1f separators
@@ -643,20 +639,6 @@ func (m *exitedAgentManager) currentStateGen() uint64 {
 
 func (m *exitedAgentManager) isUnpersistedLocked(ownerID, hostID int64, instID string) bool {
 	return m.unpersisted[ownerID][hostID][instID]
-}
-
-// isPersisted returns true ONLY when instID currently exists in memory for
-// (ownerID, hostID) AND has no pending unpersisted SQLite write (Review #11).
-func (m *exitedAgentManager) isPersisted(ownerID, hostID int64, instID string) bool {
-	if m == nil || ownerID <= 0 || hostID <= 0 || instID == "" {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.records[ownerID][hostID][instID] == nil {
-		return false
-	}
-	return !m.isUnpersistedLocked(ownerID, hostID, instID)
 }
 
 func (m *exitedAgentManager) setUnpersistedLocked(ownerID, hostID int64, instID string, v bool) {

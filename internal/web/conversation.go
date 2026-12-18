@@ -331,10 +331,6 @@ func convoLocateTmuxAllWithSocketAndExitsTokens(tmuxSocketPath string, withExits
 	return convoLocateWithSessionExitsTokens("tmux_all", "", "", "watch", "", "", "", tmuxSocketPath, withExits, readTokens, deleteTokens)
 }
 
-func convoLocateTmuxAllWithSocketAndExitsTokenSpecs(tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string) string {
-	return convoLocateTmuxAllWithSocketAndExitsTokenSpecsCleanup(tmuxSocketPath, withExits, readSpecs, deleteSpecs, keepTokens, true)
-}
-
 func convoLocateTmuxAllWithSocketAndExitsTokenSpecsCleanup(tmuxSocketPath string, withExits bool, readSpecs, deleteSpecs []wrapperTokenSpec, keepTokens []string, allowOrphanCleanup bool) string {
 	if !isValidTmuxSocket(tmuxSocketPath) {
 		tmuxSocketPath = ""

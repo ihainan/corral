@@ -2020,15 +2020,6 @@ func tmuxMadeWrapperCreated(out string) (wrapperCreatedRecord, bool) {
 	return wrapperCreatedRecord{}, false
 }
 
-// tmuxMadeWrapperLaunchFail extracts an explicit preflight launch-failure
-// receipt from the strict sentinel block (requiring token match when expectedTok != "").
-func tmuxMadeWrapperLaunchFail(out, expectedTok string) (wrapperLaunchFailRecord, bool) {
-	if proto, ok := parseTmuxWrapperProto(out, expectedTok); ok && proto.LaunchFail != nil {
-		return *proto.LaunchFail, true
-	}
-	return wrapperLaunchFailRecord{}, false
-}
-
 // tmuxMadeExitToken extracts launch token metadata from either a v9 creation
 // receipt ("created v9\tcreated\t...") or legacy "exittok ..." output.
 func tmuxMadeExitToken(out string) (tmuxExitTokenInfo, bool) {

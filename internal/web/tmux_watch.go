@@ -309,16 +309,11 @@ type tmuxDeadFieldMeta struct {
 	corralStartUntil int64
 }
 
-// parseTmuxDeadField validates the #{pane_dead} column, accepting:
+// parseTmuxDeadFieldWithMeta validates the #{pane_dead} column, accepting:
 //   - "0" -> alive pane
 //   - "1" -> dead pane (legacy format without status/signal)
 //   - "1:<status>:<signal>" -> dead pane with optional #{pane_dead_status} and #{pane_dead_signal}
 //   - "1:<status>:<signal>:<tok>:<orig_pid>:<starting>:<start_until>" -> Corral-managed dead pane
-func parseTmuxDeadField(s string) (dead bool, status *int, signal string, ok bool) {
-	dead, status, signal, _, ok = parseTmuxDeadFieldWithMeta(s)
-	return dead, status, signal, ok
-}
-
 func parseTmuxDeadFieldWithMeta(s string) (dead bool, status *int, signal string, meta tmuxDeadFieldMeta, ok bool) {
 	if s == "0" {
 		return false, nil, "", meta, true
@@ -4424,10 +4419,6 @@ func (m *tmuxWatchManager) endPendingLaunchScoped(ctx context.Context, ownerID, 
 	return true
 }
 
-func (m *tmuxWatchManager) deletePendingLaunch(ctx context.Context, exitTok string) {
-	m.endPendingLaunch(ctx, exitTok)
-}
-
 func (m *tmuxWatchManager) markPendingLaunchInferred(ctx context.Context, exitTok, instID string, inferredAtMs int64) {
 	if m == nil || exitTok == "" {
 		return
@@ -4518,17 +4509,6 @@ func (m *tmuxWatchManager) takeDeleteTokenSpecs(key tmuxHostKey) []wrapperTokenS
 		delete(m.tokensToDelete, key)
 	}
 	return sanitizeWrapperTokenSpecs(out)
-}
-
-func (m *tmuxWatchManager) queueDeleteTokens(key tmuxHostKey, toks []string) {
-	if m == nil || len(toks) == 0 {
-		return
-	}
-	specs := make([]wrapperTokenSpec, 0, len(toks))
-	for _, tok := range toks {
-		specs = append(specs, wrapperTokenSpec{Token: tok})
-	}
-	m.queueDeleteTokenSpecs(key, specs)
 }
 
 func (m *tmuxWatchManager) takeDeleteTokens(key tmuxHostKey) []string {

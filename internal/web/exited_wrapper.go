@@ -744,7 +744,7 @@ func evaluateWrapperExit(
 ) wrapperDecision {
 	// Rule 1: Explicit preflight launch failure (only from .launchfail, never from 126/127!).
 	if launchFail != nil && wrapperShellIdentityMatches(shellPID, shellStart, bootID, launchFail.ShellPID, launchFail.ShellStart, launchFail.BootID) {
-		detail := launchFail.Cmd
+		var detail string
 		if launchFail.Path != "" && launchFail.Path != "not_found" {
 			detail = fmt.Sprintf("%s (%s: %s)", launchFail.Cmd, launchFail.Path, launchFail.Reason)
 		} else {
