@@ -2,7 +2,8 @@
 // session grouping keys, ListboxSelect keyboard/typeahead/active-value/popover
 // geometry logic, and agentOrder session mux propagation.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript-api'
 
@@ -567,14 +568,62 @@ function findAll(node, pred, out = []) {
   assert.match(listboxSrc, /e\.key === 'Home'[\s\S]*?e\.key === 'End'/, 'ListboxSelect handles Home/End when closed (Finding 8)')
 
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
-  // (The kind took the room of the names, on every row as soon as one tmux agent was listed.)
-  const rowText = convoSrc.slice(convoSrc.indexOf('<span className="convo-list-title mux-name">{r.title}</span>'))
-  assert.ok(rowText.length > 1 && !rowText.slice(0, rowText.indexOf("{g.kind === 'session' && g.mux")).includes('MuxBadge'), 'Agent rows leave the room to the name: no mux badge')
+  // Conversation.tsx may render <MuxBadge only twice: session group header and hover card (never agent rows).
+  const convoMuxBadges = [...convoSrc.matchAll(/<MuxBadge\b/g)]
+  assert.equal(convoMuxBadges.length, 2, `Conversation.tsx must render <MuxBadge> exactly twice (session group header and hover card), got ${convoMuxBadges.length}`)
   assert.match(convoSrc, /\{tipRow\.mux && <MuxBadge/, 'The row\'s hover card still says herdr or tmux')
-  assert.match(convoSrc, /MuxBadge/, 'Conversation sidebar uses MuxBadge with icon + text on session groups')
   assert.match(convoSrc, /<MuxBadge kind=\{g\.mux\} size=\{12\} className="convo-list-gmux" \/>/, 'Conversation session group header uses single trailing MuxBadge')
   assert.ok(!convoSrc.includes('<MuxIcon'), 'Conversation must not duplicate a leading MuxIcon alongside trailing badges')
   assert.match(convoSrc, /migrateLegacyGroupIds/, 'Conversation migrates legacy persisted session-group fold IDs (Round 3 Item 3)')
+
+  // Static whitelist defense: only approved session/header/card/admin files may import MuxBadge or MuxIcon.
+  const srcRoot = fileURLToPath(new URL('../src', import.meta.url))
+  const ALLOWED_MUX_IMPORTERS = new Set([
+    'terminal/muxIcons.tsx',
+    'terminal/Conversation.tsx',
+    'pages/AgentsChat.tsx',
+    'pages/Terminal.tsx',
+    'pages/TerminalTabs.tsx',
+    'pages/Hosts.tsx',
+    'pages/OpenPicker.tsx',
+    'terminal/newAgent.tsx',
+    'pages/Admin.tsx',
+    'pages/AdminPhase2.tsx',
+  ])
+  const walkTs = (dir, out = []) => {
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name)
+      const st = statSync(full)
+      if (st.isDirectory()) walkTs(full, out)
+      else if (/\.(?:ts|tsx)$/.test(name)) out.push(full)
+    }
+    return out
+  }
+  const actualImporters = []
+  for (const file of walkTs(srcRoot)) {
+    const rel = relative(srcRoot, file).replace(/\\/g, '/')
+    const text = readFileSync(file, 'utf8')
+    const usesMux =
+      /\b(?:MuxBadge|MuxIcon)\b/.test(text) ||
+      /from\s+['"][^'"]*muxIcons['"]/.test(text)
+    if (usesMux) {
+      actualImporters.push(rel)
+      assert.ok(
+        ALLOWED_MUX_IMPORTERS.has(rel),
+        `Unexpected MuxBadge/MuxIcon usage in ${rel}; add only approved session/header/card components to whitelist`,
+      )
+    }
+  }
+  assert.ok(!actualImporters.includes('palette.tsx'), 'palette.tsx must not import MuxBadge or MuxIcon')
+  assert.ok(!actualImporters.includes('terminal/BroadcastDialog.tsx'), 'BroadcastDialog.tsx must not import MuxBadge or MuxIcon')
+  assert.ok(actualImporters.length > 0, 'whitelist scan must find approved mux badge consumers')
+
+  // History target menu ("Import into") must not repeat herdr/tmux in both label text and MuxBadge.
+  const histMenuStart = newAgentSrc.indexOf('const buildHistoryTargetMenuItems')
+  const histMenuBlock = newAgentSrc.slice(histMenuStart, histMenuStart + 700)
+  assert.ok(!histMenuBlock.includes('sessionOptionLabel('), 'History target menu must use sessionOptionParts instead of duplicating mux in sessionOptionLabel')
+  assert.match(histMenuBlock, /sessionOptionParts\(s\)/, 'History target menu extracts host/name via sessionOptionParts')
+  assert.match(histMenuBlock, /trail:\s*\(/, 'History target menu places MuxBadge in trailing slot')
 
   const openPickerSrc = readSrc('../src/pages/OpenPicker.tsx')
   assert.match(openPickerSrc, /runningChoiceName/, 'OpenPicker running sessions separate name from non-shrinking mux pill (Finding 10)')

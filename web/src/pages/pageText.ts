@@ -321,11 +321,68 @@ export function hasUnsavedHostConnectionChanges(
   if (normPort(saved.port) !== normPort(current.port)) return true
   if (saved.username.trim() !== current.username.trim()) return true
   if (saved.auth !== current.auth) return true
-  if (saved.credentialId !== current.credentialId) return true
+  if (current.auth === 'key' && saved.credentialId !== current.credentialId) return true
   if (saved.jumpId !== current.jumpId) return true
   if ((saved.tmuxSocket ?? '').trim() !== (current.tmuxSocket ?? '').trim()) return true
   if (current.auth === 'password' && !!current.password) return true
   return false
+}
+
+// Reports whether the Add/Edit Host full-page form currently has unsaved edits
+// (or newly generated keys not yet bound to a saved host). Used to register the
+// form with registerDraftCheck so accidental leaves and automatic stale-page
+// reloads never discard half-entered host settings.
+export function hasUnsavedHostFormChanges(input: {
+  editing: boolean
+  loaded: boolean
+  savedName?: string
+  savedConn: SavedHostConnSnapshot | null | undefined
+  initialCredentialId?: number | null
+  name: string
+  address: string
+  port: string
+  username: string
+  auth: 'password' | 'key' | 'ask'
+  credentialId: number | null
+  jumpId: number | null
+  tmuxSocket?: string
+  password?: string
+  generatedKeyCount?: number
+  generatedKeyIds?: readonly number[]
+}): boolean {
+  if (!input.loaded) return false
+  const boundCredId = input.editing && input.savedConn?.auth === 'key' ? input.savedConn.credentialId : null
+  const unboundGeneratedCount = input.generatedKeyIds
+    ? input.generatedKeyIds.filter((kid) => kid !== boundCredId).length
+    : (input.generatedKeyCount ?? 0)
+  if (unboundGeneratedCount > 0) return true
+  if (input.editing) {
+    if (!input.savedConn) return false
+    if ((input.savedName ?? '').trim() !== input.name.trim()) return true
+    return hasUnsavedHostConnectionChanges(input.savedConn, {
+      address: input.address,
+      port: input.port,
+      username: input.username,
+      auth: input.auth,
+      credentialId: input.credentialId,
+      jumpId: input.jumpId,
+      tmuxSocket: input.tmuxSocket,
+      password: input.password,
+    })
+  }
+  const normPort = input.port.trim()
+  const initialCredentialId = input.initialCredentialId ?? null
+  return (
+    input.name.trim() !== '' ||
+    input.address.trim() !== '' ||
+    (normPort !== '' && normPort !== '22') ||
+    input.username.trim() !== '' ||
+    input.auth !== 'key' ||
+    (input.auth === 'key' && input.credentialId !== initialCredentialId) ||
+    !!input.password ||
+    input.jumpId !== null ||
+    (input.tmuxSocket ?? '').trim() !== ''
+  )
 }
 
 // Secondary status text for a connection check whose SSH login succeeded but

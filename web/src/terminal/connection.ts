@@ -184,6 +184,12 @@ export class TermConnection {
     return this.hostReconnecting
   }
 
+  // True when this connection is an active owner session running in an
+  // unpersisted plain shell (no herdr/tmux): reloading would drop the PTY.
+  isPlainShell() {
+    return !this.watch && !this.closed && this.paneTarget === 'none' && isActiveTerminalStatus(this.status)
+  }
+
   // goesAtOnce: input sent now would go out at once (not held, not dropped).
   goesAtOnce() {
     return !this.watch && !this.full && !this.hostReconnecting && this.isOpen() && this.queue.length === 0

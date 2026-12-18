@@ -9,7 +9,7 @@ import { AdminBack, useSession } from '../app'
 import { resetPrefsSession } from '../prefs'
 import { navigate, onNavigate } from '../router'
 import { onOpenRequest } from '../notifyopen'
-import { saveFile } from '../saveFile'
+import { beginActiveDownload, saveFile } from '../saveFile'
 import { clearUserStorage, local, setStorageUser } from '../storage'
 import { adminEndSessionCopy, adminSessionModeText, auditAction, auditDetail, auditExportFilename, auditRawText, auditTarget, auditUserLabel, byDay, clockText, dateRangeBounds, inviteCountBadgeText, INVITES_PAGE_SIZE, isDisplayNameTooLong, sessionHosts, shortDateTime, sliceInvites, sliceUsers, USERS_PAGE_SIZE, userPasswordAllowed, userSignInSummary, whenText } from './pageText'
 import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, useMedia, useToast } from '../components/ui'
@@ -2179,6 +2179,7 @@ export function AdminAuditPage() {
     if (exportingRefusalId !== null) return
     setExportingRefusalId(r.id)
     const sentAt = authGen()
+    const endDownload = beginActiveDownload()
     try {
       const res = await fetch(`/api/admin/reply-refusals/${r.id}/export`, { credentials: 'same-origin' })
       if (!res.ok) {
@@ -2200,6 +2201,7 @@ export function AdminAuditPage() {
     } catch {
       toast(t('admin.refusals.downloadFailed'), true)
     } finally {
+      endDownload()
       setExportingRefusalId(null)
     }
   }
@@ -2413,6 +2415,7 @@ export function AdminAuditPage() {
     if (exportingFallbackHash !== null) return
     setExportingFallbackHash(r.shape_hash)
     const sentAt = authGen()
+    const endDownload = beginActiveDownload()
     try {
       const res = await fetch(`/api/admin/screen-fallbacks/${encodeURIComponent(r.shape_hash)}/export`, { credentials: 'same-origin' })
       if (!res.ok) {
@@ -2434,6 +2437,7 @@ export function AdminAuditPage() {
     } catch {
       toast(t('admin.fallbacks.exportFailed'), true)
     } finally {
+      endDownload()
       setExportingFallbackHash(null)
     }
   }
@@ -2559,6 +2563,7 @@ export function AdminAuditPage() {
     if (exporting) return
     setExporting(true)
     const sentAt = authGen()
+    const endDownload = beginActiveDownload()
     try {
       const q = auditQueryParams(filter)
       const res = await fetch('/api/admin/audit/export' + (q.toString() ? '?' + q : ''), { credentials: 'same-origin' })
@@ -2594,6 +2599,7 @@ export function AdminAuditPage() {
     } catch {
       toast(t('audit.exportFailed'), true)
     } finally {
+      endDownload()
       setExporting(false)
     }
   }

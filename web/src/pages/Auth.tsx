@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, errorText, type Me } from '../api'
 import { hasKey, t } from '../i18n'
-import { allowLeave } from '../leaveGuard'
+import { allowLeave, registerDraftCheck } from '../leaveGuard'
+import { isPlainPrimaryClick } from '../linkPolicy'
 import { isServerRoute, navigate, safeNextPath } from '../router'
 import { syncPrefsFromServer } from '../prefs'
 import { useSession } from '../app'
@@ -69,6 +70,9 @@ export function LoginPage() {
   // browser's bubble (ux1101 PG-50).
   const [missing, setMissing] = useState<{ user?: boolean; pass?: boolean }>({})
   const [challenge, setChallenge] = useState('') // set once the password was right and a code is due
+  const loginDirtyRef = useRef(false)
+  loginDirtyRef.current = !!(username.trim() || password)
+  useEffect(() => registerDraftCheck(() => loginDirtyRef.current, { alwaysConfirm: true }), [])
   const signedIn = (user: Me) => {
     setMe(user)
     const dest = nextPath()
@@ -121,7 +125,13 @@ export function LoginPage() {
   }
   // (Off to the provider, by a plain link: it is a page of its own, and back to the callback.)
   const ssoButton = sso && (
-    <a className={'btn btn-block auth-sso' + (localOff ? ' btn-primary' : '')} href={'/api/auth/oidc/start?next=' + encodeURIComponent(nextPath())}>
+    <a
+      className={'btn btn-block auth-sso' + (localOff ? ' btn-primary' : '')}
+      href={'/api/auth/oidc/start?next=' + encodeURIComponent(nextPath())}
+      onClick={(e) => {
+        if (isPlainPrimaryClick(e)) allowLeave()
+      }}
+    >
       <KeyRound size={16} aria-hidden="true" />
       {sso.button || t('sso.button')}
     </a>
@@ -179,6 +189,7 @@ function CodeStep({ token, onSignedIn, onRestart }: { token: string; onSignedIn:
   const [recovery, setRecovery] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  useEffect(() => registerDraftCheck(() => true, { alwaysConfirm: true }), [])
   const submit = async (e?: FormEvent) => {
     e?.preventDefault()
     if (busy) return
@@ -236,6 +247,9 @@ function AccountForm(props: { submitLabel: string; onSubmit: (v: { username: str
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [field, setField] = useState('')
+  const accountDirtyRef = useRef(false)
+  accountDirtyRef.current = !!(username.trim() || display.trim() || password || again)
+  useEffect(() => registerDraftCheck(() => accountDirtyRef.current, { alwaysConfirm: true }), [])
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     if (busy) return
@@ -406,6 +420,9 @@ export function NewPasswordPage() {
   const [again, setAgain] = useState('')
   const [error, setError] = useState<{ field?: string; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const pwDirtyRef = useRef(false)
+  pwDirtyRef.current = !!(current || next || again)
+  useEffect(() => registerDraftCheck(() => pwDirtyRef.current, { alwaysConfirm: true }), [])
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     if (busy) return

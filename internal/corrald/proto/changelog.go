@@ -25,7 +25,7 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
-		Version: "2026-12-17",
+		Version: "2026-12-18",
 		Zh: []string{
 			"启用审批回执或新版屏幕核对时，主机辅助进程改为按原样精确比对审批调用编号，避免空白字符差异导致误判；未开启相关开关时保持既有核对行为不变。",
 		},

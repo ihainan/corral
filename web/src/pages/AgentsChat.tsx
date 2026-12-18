@@ -7,6 +7,7 @@ import { composerEnterAction, sendNowShortcutLabel } from '../terminal/sendNowKe
 import { formatComposerSendTip, resolveComposerSendTips, resolveComposerStopAttrs, resolveComposerStopPlacement } from '../terminal/composerSendTip'
 import { ComposerActionBtn } from '../terminal/ComposerActionBtn'
 import { api, ApiError, authGen, errorText, onAuthChange, uploadFile, type Host, type SessionInfo } from '../api'
+import { registerReloadBlocker } from '../leaveGuard'
 import { bindLoadRetryBrowserEvents, createLoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
 import { agentsEmptyMessageKey, canCreateAgentInSessions, classifyAgentsEmptyState, pickHerdrReadyHosts, pickInstallHerdrTarget, pickPlainSessionHostIds, plainOnlyNeedsMuxInstall } from '../terminal/accessHint'
@@ -5705,6 +5706,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // be tried again or taken out — not a line of its own, nor "wait" for a
   // second file.
   const [ups, setUps] = useState<(Going & { file: File; forKey: string; abort?: AbortController })[]>([])
+  const upsRef = useRef(ups)
+  upsRef.current = ups
   const up = ups.find((u) => u.state !== 'failed') ?? null // (still to go up: sending waits)
   const upN = useRef(0)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -5712,14 +5715,20 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const alive = useRef(true)
   const upAbort = useRef<AbortController | null>(null)
   const kept = useWhenGone()
+  const offTransferRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     alive.current = true
     kept.back()
+    if (!offTransferRef.current) {
+      offTransferRef.current = registerReloadBlocker('transfer', () => upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+    }
     // (Sent to a tab behind: what is going goes on up, the next after it — review 7; let go from there, stopped.)
     return () =>
       kept.gone(() => {
         alive.current = false
         upAbort.current?.abort()
+        offTransferRef.current?.()
+        offTransferRef.current = null
       })
   }, [])
   const upload = (files: File[]) => {

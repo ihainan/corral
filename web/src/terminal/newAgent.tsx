@@ -12,7 +12,7 @@ import { AgentGlyph, ModelGlyph } from './agentIcons'
 import { SafeMarkdown } from './markdown'
 import { paneName } from './agents'
 import { MuxBadge, SessionOptionRow } from './muxIcons'
-import { sessionOptionLabel } from './sessionName'
+import { sessionOptionLabel, sessionOptionParts } from './sessionName'
 import { hostMuxAvailability, resolveHostNewMuxOptions } from './openPickerLogic'
 import { isDuplicateMuxName, newSessionNameErrorKey, tmuxNormalizedPreview } from './sessionRenamePolicy'
 import { RemoteDirPickerDialog } from './RemoteDirPickerDialog'
@@ -3945,12 +3945,23 @@ export function NewAgentDialog({
             : t('newAgent.history.allTime')
 
   const buildHistoryTargetMenuItems = (): MenuItem[] => {
-    const items: MenuItem[] = hostScopedExisting.map((s) => ({
-      label: sessionOptionLabel(s),
-      icon: <MuxBadge kind={s.persistence === 'tmux' ? 'tmux' : 'herdr'} size={12} />,
-      trail: s.id === sid ? <Check size={14} /> : undefined,
-      onSelect: () => switchTargetSession(s.id),
-    }))
+    const items: MenuItem[] = hostScopedExisting.map((s) => {
+      const parts = sessionOptionParts(s)
+      const mux = parts.mux ?? (s.persistence === 'tmux' ? 'tmux' : 'herdr')
+      return {
+        label: [parts.host, parts.name].filter(Boolean).join(' · '),
+        labelClassName: 'mux-name',
+        ariaLabel: parts.fullText,
+        title: parts.fullText,
+        trail: (
+          <span className="term-switcher-trail">
+            <MuxBadge kind={mux} size={12} />
+            {s.id === sid && <Check size={14} />}
+          </span>
+        ),
+        onSelect: () => switchTargetSession(s.id),
+      }
+    })
     return items
   }
 

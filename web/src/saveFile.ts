@@ -22,45 +22,64 @@ type SavePicker = (o: { suggestedName: string }) => Promise<{ name: string; crea
 // 'failed': not saved, and the words should be got another way.
 export type Saved = { how: 'saved'; as: string } | { how: 'started' | 'shared' | 'cancelled' | 'failed' }
 
+let activeDownloads = 0
+export function hasActiveDownloads(): boolean {
+  return activeDownloads > 0
+}
+export function beginActiveDownload(): () => void {
+  activeDownloads++
+  let done = false
+  return () => {
+    if (done) return
+    done = true
+    activeDownloads = Math.max(0, activeDownloads - 1)
+  }
+}
+
 export async function saveFile(name: string, blob: Blob): Promise<Saved> {
-  const picker = (window as { showSaveFilePicker?: SavePicker }).showSaveFilePicker
-  if (picker) {
-    let chosen: Awaited<ReturnType<SavePicker>> | undefined
-    try {
-      chosen = await picker.call(window, { suggestedName: name })
-      const out = await chosen.createWritable()
-      await out.write(blob)
-      await out.close()
-      return { how: 'saved', as: chosen.name }
-    } catch (e) {
-      // (A place was chosen and could not be written, whatever the error's name: said so, nothing else tried behind the person's back.)
-      if (chosen) return { how: 'failed' }
-      if (e instanceof DOMException && e.name === 'AbortError') return { how: 'cancelled' }
-      // (Not allowed now, as long after the click, with a conversation read in first: the link below.)
+  const endDownload = beginActiveDownload()
+  try {
+    const picker = (window as { showSaveFilePicker?: SavePicker }).showSaveFilePicker
+    if (picker) {
+      let chosen: Awaited<ReturnType<SavePicker>> | undefined
+      try {
+        chosen = await picker.call(window, { suggestedName: name })
+        const out = await chosen.createWritable()
+        await out.write(blob)
+        await out.close()
+        return { how: 'saved', as: chosen.name }
+      } catch (e) {
+        // (A place was chosen and could not be written, whatever the error's name: said so, nothing else tried behind the person's back.)
+        if (chosen) return { how: 'failed' }
+        if (e instanceof DOMException && e.name === 'AbortError') return { how: 'cancelled' }
+        // (Not allowed now, as long after the click, with a conversation read in first: the link below.)
+      }
     }
-  }
-  if (standalone() && webKit()) {
-    const file = new File([blob], name, { type: blob.type })
-    if (!navigator.canShare?.({ files: [file] })) return { how: 'failed' }
-    try {
-      await navigator.share({ files: [file] })
-      return { how: 'shared' }
-    } catch (e) {
-      return { how: e instanceof DOMException && e.name === 'AbortError' ? 'cancelled' : 'failed' }
+    if (standalone() && webKit()) {
+      const file = new File([blob], name, { type: blob.type })
+      if (!navigator.canShare?.({ files: [file] })) return { how: 'failed' }
+      try {
+        await navigator.share({ files: [file] })
+        return { how: 'shared' }
+      } catch (e) {
+        return { how: e instanceof DOMException && e.name === 'AbortError' ? 'cancelled' : 'failed' }
+      }
     }
+    // Force application/octet-stream on the fallback object URL so it can never
+    // render as an active document (SVG/HTML) under the gateway origin.
+    const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }))
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    // (Not soon: Safari reads it after the click has returned, and a large file takes a while.)
+    setTimeout(() => URL.revokeObjectURL(url), 60000)
+    return { how: 'started' }
+  } finally {
+    endDownload()
   }
-  // Force application/octet-stream on the fallback object URL so it can never
-  // render as an active document (SVG/HTML) under the gateway origin.
-  const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }))
-  const a = document.createElement('a')
-  a.href = url
-  a.download = name
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  // (Not soon: Safari reads it after the click has returned, and a large file takes a while.)
-  setTimeout(() => URL.revokeObjectURL(url), 60000)
-  return { how: 'started' }
 }
 
 // A file the gateway serves (a host's file), saved on the device. Where the
@@ -70,32 +89,37 @@ export async function saveFile(name: string, blob: Blob): Promise<Saved> {
 // a host file's download was the bare link, and did nothing to be seen in
 // Chrome's installed app; the export had been moved off it, this had not).
 export async function saveURL(name: string, url: string): Promise<Saved> {
-  const picker = (window as { showSaveFilePicker?: SavePicker }).showSaveFilePicker
-  if (picker) {
-    let chosen: Awaited<ReturnType<SavePicker>> | undefined
-    try {
-      chosen = await picker.call(window, { suggestedName: name })
-    } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') return { how: 'cancelled' }
-      // (Not allowed now — the click too long ago: the link below.)
-    }
-    if (chosen) {
+  const endDownload = beginActiveDownload()
+  try {
+    const picker = (window as { showSaveFilePicker?: SavePicker }).showSaveFilePicker
+    if (picker) {
+      let chosen: Awaited<ReturnType<SavePicker>> | undefined
       try {
-        const res = await fetch(url, { credentials: 'same-origin' })
-        if (!res.ok || !res.body) return { how: 'failed' }
-        const out = await chosen.createWritable()
-        await res.body.pipeTo(out as unknown as WritableStream<Uint8Array>) // (closed by it, when all is in)
-        return { how: 'saved', as: chosen.name }
-      } catch {
-        return { how: 'failed' }
+        chosen = await picker.call(window, { suggestedName: name })
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'AbortError') return { how: 'cancelled' }
+        // (Not allowed now — the click too long ago: the link below.)
+      }
+      if (chosen) {
+        try {
+          const res = await fetch(url, { credentials: 'same-origin' })
+          if (!res.ok || !res.body) return { how: 'failed' }
+          const out = await chosen.createWritable()
+          await res.body.pipeTo(out as unknown as WritableStream<Uint8Array>) // (closed by it, when all is in)
+          return { how: 'saved', as: chosen.name }
+        } catch {
+          return { how: 'failed' }
+        }
       }
     }
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    return { how: 'started' }
+  } finally {
+    endDownload()
   }
-  const a = document.createElement('a')
-  a.href = url
-  a.download = name
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  return { how: 'started' }
 }
