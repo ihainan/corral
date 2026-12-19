@@ -3143,9 +3143,16 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
           // 3) NewAgentDialog: real mouse click after focused long-path directory input must keep dropdown open >= 500ms,
           //    unrelated sidebar scroll must not close it, then create new herdr session -> validate -> submit
           await setSessionOps({ reset: true, behavior: { mode: 'ok', delayMs: 0 } })
+          await triggerSessionsRefresh()
           await cdp('Page.bringToFront')
           await openFullNewAgentDialog('hostsess E2E')
           await waitFor(`Boolean(document.getElementById('new-agent-session-select')) && Boolean(document.getElementById('new-agent-dir-input'))`, 'hostsess E2E: NewAgentDialog opened')
+          await waitHostsSynced()
+          await waitFor(
+            `Boolean(document.querySelector('.new-agent-dialog [data-hosts-loaded="1"]')) && Number(document.getElementById('new-agent-session-select')?.getAttribute('data-option-count') || '0') >= 8`,
+            'hostsess E2E: NewAgentDialog synced 6 sessions + host capabilities',
+          )
+          await evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
           const longDirPath = '/home/dev/projects/corral-very-long-workspace-directory-name/packages/web/src/components/terminal'
           const dirScrollPrep = await evalJson(`(async () => {
             const inp = document.getElementById('new-agent-dir-input');
@@ -3177,10 +3184,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
             return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
           })()`)
           await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: trigPt.x, y: trigPt.y })
-          await Promise.all([
-            cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: trigPt.x, y: trigPt.y, button: 'left', clickCount: 1 }),
-            cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: trigPt.x, y: trigPt.y, button: 'left', clickCount: 1 }),
-          ])
+          await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: trigPt.x, y: trigPt.y, button: 'left', clickCount: 1 })
+          await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: trigPt.x, y: trigPt.y, button: 'left', clickCount: 1 })
           await new Promise((r) => setTimeout(r, 550))
           const afterRealClick = await evalJson(`({
             popOpen: Boolean(document.querySelector('.listbox-select-pop')),
@@ -3252,10 +3257,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
                     return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
                   })()`)
                   await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y })
-                  await Promise.all([
-                    cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }),
-                    cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }),
-                  ])
+                  await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 })
+                  await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 })
                   await new Promise((r) => setTimeout(r, 550))
                   const openOk = await evalJson(`Boolean(document.querySelector('.listbox-select-pop, .listbox-select-sheet'))`)
                   assert.equal(openOk, true, `[listboxscroll shot ${w} ${theme} ${lang}] dropdown/sheet stayed open >= 500ms after real click`)

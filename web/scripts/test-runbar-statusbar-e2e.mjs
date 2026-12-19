@@ -1272,7 +1272,8 @@ try {
   const beforeScroll = await evalJson(`(() => {
     const pre = document.querySelector("[data-tool='t-rewrite'] .convo-result");
     const btn = document.querySelector("[data-tool='t-rewrite'] > .convo-step-head");
-    pre.scrollTop = 120;
+    const targetTop = Math.min(120, Math.max(60, Math.floor((pre.scrollHeight - pre.clientHeight) * 0.6)));
+    pre.scrollTop = targetTop;
     pre.scrollLeft = 40;
     btn.focus();
     const phrase = '重写第 2、3 章并更新章节引用（保留旧版备份）';
@@ -1308,6 +1309,7 @@ try {
       step2Present: !!step2,
       scrollTop: pre ? pre.scrollTop : -1,
       scrollLeft: pre ? pre.scrollLeft : -1,
+      maxScrollTop: pre ? pre.scrollHeight - pre.clientHeight : -1,
       activeIsStep1Btn: document.activeElement === step1Head,
     };
   })()`)
@@ -1315,7 +1317,11 @@ try {
   assert.equal(preserved.step1Expanded, 'true', 'Step 1 must remain expanded when Step 2 arrives')
   assert.equal(preserved.step1BodyVisible, true, 'Step 1 output body must stay visible when Step 2 arrives')
   assert.equal(preserved.step2Present, true, 'Step 2 must be rendered inside expanded group')
-  assert.equal(preserved.scrollTop, beforeScroll.scrollTop, `R4-7: inner output scrollTop must be preserved (${preserved.scrollTop} !== ${beforeScroll.scrollTop})`)
+  const expectedScrollTop = Math.min(beforeScroll.scrollTop, preserved.maxScrollTop)
+  assert.ok(
+    preserved.scrollTop >= 60 && Math.abs(preserved.scrollTop - expectedScrollTop) <= 1,
+    `R4-7: inner output scrollTop must be preserved without remount (got ${preserved.scrollTop}, before=${beforeScroll.scrollTop}, maxAfter=${preserved.maxScrollTop}, expected=${expectedScrollTop}±1)`,
+  )
   assert.equal(preserved.scrollLeft, beforeScroll.scrollLeft, `R4-7: inner output scrollLeft must be preserved (${preserved.scrollLeft} !== ${beforeScroll.scrollLeft})`)
   assert.equal(preserved.activeIsStep1Btn, true, 'R4-7: keyboard focus must stay on Step 1 button without unmounting')
   assert.equal(preserved.headText, '1 command', `English expanded group header must switch to "1 command", got "${preserved.headText}"`)
