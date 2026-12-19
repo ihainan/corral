@@ -14,7 +14,7 @@ import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i
 import { activeReloadBlocker, allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { hasActiveDownloads } from './saveFile'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
-import { isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
+import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
 import { BackButton, BrandMark, clearAllToasts, Confirm, onClearToasts, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -528,10 +528,15 @@ function SettingsModalHost() {
       targetNonce={openTarget.nonce}
       closeRequestNonce={closeReqNonce}
       onClose={() => {
+        const wasFromAdminSettings = openTarget.fromAdminSettings === true
         setOpenTarget(null)
-        queueMicrotask(() => {
-          if (location.pathname === '/admin/settings') navigate('/', true)
-        })
+        if (wasFromAdminSettings) {
+          queueMicrotask(() => {
+            if (location.pathname === '/admin/settings' && !isRouterTraversalPending()) {
+              navigate('/', true)
+            }
+          })
+        }
       }}
     />
   )

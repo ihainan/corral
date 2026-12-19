@@ -671,9 +671,12 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
 
       await editRetentionDays('.dialog.settings-modal', '42')
 
-      // Instrument history.go/back/forward and popstate to detect any ping-pong oscillation
+      // Instrument exact registerNavGuard invocations, history.go/back/forward, and popstate
       await evalJson(`(() => {
-        window.__routerProbe = { goCalls: [], popstates: 0, confirmOpens: 0 };
+        window.__routerProbe = { goCalls: [], popstates: 0, confirmOpens: 0, guardCalls: [] };
+        window.__corralNavGuardHook = (info) => {
+          window.__routerProbe.guardCalls.push(info);
+        };
         const origGo = history.go.bind(history);
         const origBack = history.back.bind(history);
         const origFwd = history.forward.bind(history);
@@ -715,15 +718,24 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       assert.equal(probe.url, '/admin/settings#storage', `[${mode}] Case 4 stays at #storage during confirm`)
       assert.match(probe.head, /Storage|存储与录像/, `[${mode}] Case 4 UI stays on Storage during confirm`)
       assert.equal(probe.val, '42', `[${mode}] Case 4 preserves dirty value 42`)
-      // Only our initial history.back() call — zero ping-pong history.go(±1) calls!
+      // At most 1 test history.back() + at most 1 router revert history.go(+1); zero negative bounce or ping-pong!
+      assert.ok(
+        probe.probe.goCalls.length <= 2,
+        `[${mode}] Case 4 must have zero history.go ping-pong calls (got ${JSON.stringify(probe.probe)})`,
+      )
       assert.equal(
-        probe.probe.goCalls.length,
-        1,
-        `[${mode}] Case 4 must have zero router history.go ping-pong calls (got ${JSON.stringify(probe.probe)})`,
+        probe.probe.goCalls.filter((c) => c.fn === 'go' && c.delta < 0).length,
+        0,
+        `[${mode}] Case 4 router must never issue a backwards go(-1) bounce (got ${JSON.stringify(probe.probe)})`,
       )
       assert.ok(
         probe.probe.popstates <= 2,
         `[${mode}] Case 4 must not oscillate popstate (got ${JSON.stringify(probe.probe)})`,
+      )
+      assert.equal(
+        probe.probe.guardCalls.length,
+        1,
+        `[${mode}] Case 4 registerNavGuard must be invoked exactly once (got ${JSON.stringify(probe.probe)})`,
       )
       assert.equal(
         probe.probe.confirmOpens,
@@ -750,8 +762,237 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       }
     }
 
+    // -------------------------------------------------------------------------
+    // Case 5 (P1 #1): Rapid double-Back while dirty revert is in flight
+    //        Stack: / -> /agents -> /admin/settings#storage (dirty)
+    //        Two Back presses before revert settles must NOT bypass the leave guard
+    //        and must invoke the guard only once; Cancel stays on #storage,
+    //        Confirm lands on / and closes the modal.
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/')
+      await waitFor(`location.pathname === '/'`, 'Case 5 loaded /')
+      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
+      await waitFor(`location.pathname === '/agents'`, 'Case 5 navigated to /agents')
+      await evalJson(`(() => {
+        window.history.pushState(null, '', '/admin/settings#storage');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal')) && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 5 opened /admin/settings#storage',
+      )
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      await evalJson(`(() => {
+        window.__case5Guards = [];
+        window.__corralNavGuardHook = (info) => window.__case5Guards.push(info);
+        history.back();
+        history.back();
+      })()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 5 rapid double-Back opened confirm')
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 5 rapid double-Back snapped back to /admin/settings#storage',
+      )
+      await new Promise((r) => setTimeout(r, 250))
+
+      const afterDoubleBack = await evalJson(`({
+        url: location.pathname + location.hash,
+        hasModal: Boolean(document.querySelector('.dialog.settings-modal')),
+        val: document.querySelector('.dialog.settings-modal input[type="number"]')?.value ?? null,
+        guards: window.__case5Guards,
+      })`)
+      assert.equal(afterDoubleBack.url, '/admin/settings#storage', `[${mode}] Case 5 rapid double-Back must not bypass guard`)
+      assert.equal(afterDoubleBack.hasModal, true, `[${mode}] Case 5 settings modal must remain open`)
+      assert.equal(afterDoubleBack.val, '42', `[${mode}] Case 5 dirty draft 42 must be preserved`)
+      assert.equal(afterDoubleBack.guards.length, 1, `[${mode}] Case 5 rapid double-Back must invoke guard only once (got ${JSON.stringify(afterDoubleBack.guards)})`)
+
+      // Cancel keeps user on /admin/settings#storage with draft intact
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#storage', `[${mode}] Case 5 Cancel keeps /admin/settings#storage`)
+      assert.equal(await evalJson(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value`), '42', `[${mode}] Case 5 Cancel keeps draft 42`)
+
+      // Rapid double-Back again -> Confirm Discard -> lands on latest target / and closes modal
+      await evalJson(`(() => {
+        window.__case5Guards = [];
+        history.back();
+        history.back();
+      })()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 5 second rapid double-Back opened confirm')
+      await waitFor(`location.pathname === '/admin/settings' && location.hash === '#storage'`, 'Case 5 second rapid double-Back reverted to #storage')
+      assert.equal(await evalJson(`window.__case5Guards.length`), 1, `[${mode}] Case 5 second rapid double-Back invoked guard only once`)
+      await clickDiscardInConfirm()
+      await waitFor(
+        `location.pathname === '/' && location.hash === '' && !document.querySelector('.dialog.settings-modal')`,
+        'Case 5 Confirm landed on / and closed modal',
+      )
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 6 (P1 #2): Unmarked pushState(null, '', '/agents') with /keys ahead
+    //        Stack: /settings/sysconf/storage -> unmarked /agents -> /keys
+    //        Back twice -> dirty -> Forward to /agents:
+    //        Cancel preserves /agents & /keys in Forward history;
+    //        Confirm lands on /agents, and one more Forward lands on /keys!
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/settings/sysconf/storage')
+      await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 6 loaded storage')
+      await evalJson(`(() => {
+        window.history.pushState(null, '', '/agents');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+      await waitFor(`location.pathname === '/agents'`, 'Case 6 unmarked pushState to /agents')
+      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
+      await waitFor(`location.pathname === '/keys'`, 'Case 6 navigated to /keys')
+
+      await evalJson(`history.go(-2)`)
+      await waitFor(
+        `location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`,
+        'Case 6 go(-2) returned to /settings/sysconf/storage',
+      )
+      await editRetentionDays('.sm-shell.is-page', '42')
+
+      // Forward to unmarked /agents -> Cancel -> must preserve /agents and /keys ahead!
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 6 Forward to unmarked /agents opened confirm')
+      await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 6 URL reverted cleanly to /settings/sysconf/storage')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname`), '/settings/sysconf/storage', `[${mode}] Case 6 Cancel stays on /settings/sysconf/storage`)
+      assert.equal(await evalJson(`document.querySelector('.sm-shell.is-page input[type="number"]')?.value`), '42', `[${mode}] Case 6 Cancel preserves draft 42`)
+
+      // Forward again -> Confirm Discard -> lands on /agents (still unmarked!)
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 6 second Forward opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/agents'`, 'Case 6 Confirm landed on /agents')
+      if (hideNavigationApi) {
+        assert.equal(await evalJson(`history.state`), null, `[${mode}] Case 6 unmarked /agents history.state remains null`)
+      }
+
+      // One more Forward MUST land on /keys (NOT truncated and NOT looping to duplicate /settings!)
+      await evalJson(`history.forward()`)
+      await waitFor(`location.pathname === '/keys'`, 'Case 6 Forward after /agents landed on /keys (forward history preserved)')
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 7 (P1 #3): Cloned history.state subpanel (Conversation.tsx pattern)
+    //        Stack: / (0) -> /agents (1) -> /agents corralSub (2) -> /keys (3, dirty modal)
+    //        history.go(-2) targets index 1 (/agents, !corralSub):
+    //        Cancel returns cleanly to /keys (3); Confirm lands on /agents (1, !corralSub)
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/')
+      await waitFor(`location.pathname === '/'`, 'Case 7 loaded /')
+      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
+      await waitFor(`location.pathname === '/agents'`, 'Case 7 navigated to /agents (index 1)')
+      // Simulate Conversation.tsx:1122 cloning history.state onto a subpanel entry
+      await evalJson(`history.pushState({ ...(history.state ?? {}), corralSub: true }, '')`)
+      assert.equal(await evalJson(`Boolean(history.state?.corralSub)`), true, `[${mode}] Case 7 subpanel entry pushed`)
+      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
+      await waitFor(`location.pathname === '/keys'`, 'Case 7 navigated to /keys (index 3)')
+
+      // Open Settings modal on /keys via Ctrl+, switch to Storage, edit dirty draft
+      await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true }))`)
+      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 7 opened settings modal on /keys')
+      await evalJson(`(() => {
+        const nav = [...document.querySelectorAll('.dialog.settings-modal .sm-nav-item, .dialog.settings-modal button')];
+        const sysBtn = nav.find((el) => /System settings|系统设置/.test(el.textContent || ''));
+        sysBtn?.click();
+      })()`)
+      await waitFor(
+        `[...document.querySelectorAll('.dialog.settings-modal button')].some((el) => /Storage|存储与录像/.test(el.textContent || ''))`,
+        'Case 7 sysconf storage button visible',
+      )
+      await evalJson(`(() => {
+        const btns = [...document.querySelectorAll('.dialog.settings-modal button')];
+        const storageBtn = btns.find((el) => /Storage|存储与录像/.test(el.textContent || ''));
+        storageBtn?.click();
+      })()`)
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      // history.go(-2) from index 3 (/keys) -> index 1 (/agents, NOT index 2 corralSub!)
+      await evalJson(`history.go(-2)`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 7 go(-2) opened discard confirm')
+      await waitFor(`location.pathname === '/keys'`, 'Case 7 go(-2) reverted cleanly to /keys (index 3)')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname`), '/keys', `[${mode}] Case 7 Cancel stays on /keys`)
+      assert.equal(await evalJson(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value`), '42', `[${mode}] Case 7 Cancel preserves draft 42`)
+
+      // go(-2) again -> Confirm Discard -> lands on index 1 (/agents, !corralSub)
+      await evalJson(`history.go(-2)`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 7 second go(-2) opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/agents' && !document.querySelector('.dialog.settings-modal')`, 'Case 7 Confirm landed on /agents and closed modal')
+      assert.equal(
+        await evalJson(`Boolean(history.state?.corralSub)`),
+        false,
+        `[${mode}] Case 7 Confirm must land on index 1 (/agents), not index 2 corralSub subpanel`,
+      )
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 8 (P1 #4): Rapid Back + Confirm from non-admin modal on /admin/users
+    //        onto /admin/settings#storage must NOT overwrite /admin/settings with /
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/admin/settings#storage')
+      await waitFor(
+        `document.querySelector('.dialog.settings-modal') && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 8 loaded /admin/settings#storage',
+      )
+      await evalJson(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]').click()`)
+      await waitFor(`location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`, 'Case 8 navigated to /admin/users')
+
+      // Open regular Settings modal on /admin/users via Ctrl+, (fromAdminSettings === false)
+      await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true }))`)
+      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 8 opened non-admin settings modal on /admin/users')
+      await waitFor(
+        `[...document.querySelectorAll('.dialog.settings-modal button')].some((el) => /Storage|存储与录像/.test(el.textContent || ''))`,
+        'Case 8 storage subpage button visible',
+      )
+      await evalJson(`(() => {
+        const btns = [...document.querySelectorAll('.dialog.settings-modal button')];
+        const storageBtn = btns.find((el) => /Storage|存储与录像/.test(el.textContent || ''));
+        storageBtn?.click();
+      })()`)
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      // Trigger Back to /admin/settings#storage and click Confirm IMMEDIATELY (before revert finishes!)
+      await evalJson(`(() => {
+        const clickOnce = () => {
+          const btn = document.querySelector('.dialog:not(.settings-modal) .btn-danger');
+          if (!btn) return false;
+          btn.click();
+          return true;
+        };
+        const obs = new MutationObserver(() => {
+          if (clickOnce()) obs.disconnect();
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+        history.back();
+      })()`)
+
+      await waitFor(
+        `!document.querySelector('.dialog:not(.settings-modal)') && location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 8 rapid Back + Confirm landed on /admin/settings#storage with modal open',
+      )
+      await new Promise((r) => setTimeout(r, 250))
+      assert.equal(
+        await evalJson(`location.pathname + location.hash`),
+        '/admin/settings#storage',
+        `[${mode}] Case 8 rapid Back + Confirm must NOT overwrite /admin/settings#storage with /`,
+      )
+      assert.equal(
+        await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`),
+        true,
+        `[${mode}] Case 8 /admin/settings#storage modal stays open`,
+      )
+    }
+
     assert.deepEqual(cdp.errors, [], `[${mode}] zero uncaught page exceptions`)
-    console.log(`[router-history-e2e] ${mode}: all 4 cases passed`)
+    console.log(`[router-history-e2e] ${mode}: all 8 cases passed`)
   } finally {
     cdp?.close()
     await stopProcessGroup(proc)

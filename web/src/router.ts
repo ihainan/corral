@@ -32,6 +32,16 @@ export function registerNavGuard(guard: NavGuard): () => void {
   }
 }
 
+function invokeNavGuard(guard: NavGuard, to: string, proceed: () => void): boolean {
+  const blocked = guard(to, proceed)
+  if (typeof window !== 'undefined') {
+    const hook = (window as unknown as { __corralNavGuardHook?: (info: { to: string; blocked: boolean }) => void })
+      .__corralNavGuardHook
+    hook?.({ to, blocked })
+  }
+  return blocked
+}
+
 interface NavigationHistoryEntryLike {
   readonly key: string
   readonly id: string
@@ -57,10 +67,17 @@ function getNavigation(): NavigationLike | null {
   return nav
 }
 
-function findNavEntry(nav: NavigationLike, key: string | null): NavigationHistoryEntryLike | null {
+function findNavEntry(
+  nav: NavigationLike,
+  key: string | null,
+  expectedId?: string | null,
+): NavigationHistoryEntryLike | null {
   if (!key) return null
   for (const e of nav.entries()) {
-    if (e.key === key) return e
+    if (e.key === key) {
+      if (expectedId && e.id !== expectedId) return null
+      return e
+    }
   }
   return null
 }
@@ -71,6 +88,7 @@ function swallowTransition(tr: NavigationTransitionLike | null | undefined): voi
 }
 
 const ROUTER_META_KEY = '__corralRouter'
+const FALLBACK_TRAVERSAL_TIMEOUT_MS = 300
 
 interface RouterEntryMeta {
   sid: string
@@ -136,58 +154,214 @@ function readHistoryState(): unknown {
   return typeof history !== 'undefined' ? (history.state ?? null) : null
 }
 
+// Preserve raw history mutators before wrapping so router.ts and external callers
+// (e.g. Conversation.tsx subpanels, AgentsChat.tsx mobile stack, bare pushState)
+// remain synchronized without modifying those callers.
+const rawPushState =
+  typeof history !== 'undefined' && typeof history.pushState === 'function'
+    ? history.pushState.bind(history)
+    : null
+const rawReplaceState =
+  typeof history !== 'undefined' && typeof history.replaceState === 'function'
+    ? history.replaceState.bind(history)
+    : null
+
+let inRouterHistoryCall = false
+
+function routerPushState(data: unknown, url?: string | URL | null): void {
+  if (!rawPushState) return
+  inRouterHistoryCall = true
+  try {
+    rawPushState(data, '', url)
+  } finally {
+    inRouterHistoryCall = false
+  }
+}
+
+function routerReplaceState(data: unknown, url?: string | URL | null): void {
+  if (!rawReplaceState) return
+  inRouterHistoryCall = true
+  try {
+    rawReplaceState(data, '', url)
+  } finally {
+    inRouterHistoryCall = false
+  }
+}
+
+interface ShadowEntry {
+  url: string
+  key: string | null
+}
+
+interface NavTargetRef {
+  key: string | null
+  id: string | null
+  url: string
+  state: unknown
+}
+
 interface NavRevertState {
   prevKey: string
+  prevId: string | null
   prevUrl: string
   prevState: unknown
-  targetKey: string | null
-  targetUrl: string
-  targetState: unknown
+  latestTarget: NavTargetRef
   token: number
+  attempt: number
+  retries: number
   proceedAfterRevert: boolean
+  startProceed: () => void
 }
 
 interface NavProceedState {
   targetKey: string
+  targetId: string | null
   targetUrl: string
   targetState: unknown
+}
+
+interface FallbackTargetRef {
+  key: string | null
+  meta: RouterEntryMeta | null
+  url: string
+  state: unknown
+  shadowIdx: number
+  delta: number
 }
 
 interface FallbackRevertState {
-  prevKey: string
-  prevMeta: RouterEntryMeta
+  prevKey: string | null
+  prevMeta: RouterEntryMeta | null
   prevUrl: string
   prevState: unknown
-  targetKey: string
-  targetMeta: RouterEntryMeta
-  targetUrl: string
-  targetState: unknown
-  delta: number
+  prevShadowIdx: number
+  lastSeenIdx: number
+  inFlightDelta: number
+  retries: number
+  latestTarget: FallbackTargetRef
   token: number
   proceedAfterRevert: boolean
+  timer: ReturnType<typeof setTimeout> | null
 }
 
 interface FallbackProceedState {
-  targetKey: string
+  targetKey: string | null
   targetUrl: string
   targetState: unknown
+  targetShadowIdx: number
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+interface FallbackBypassState {
+  targetKey: string | null
+  targetUrl: string
+  targetState: unknown
+  timer: ReturnType<typeof setTimeout> | null
 }
 
 let currentUrl = readCurrentUrl()
 let currentState: unknown = readHistoryState()
 let currentNavKey: string | null = getNavigation()?.currentEntry?.key ?? null
+let currentNavId: string | null = getNavigation()?.currentEntry?.id ?? null
 let currentMeta: RouterEntryMeta | null = null
+
+let shadowEntries: ShadowEntry[] = [{ url: currentUrl, key: null }]
+let shadowIdx = 0
 
 let guardToken = 0
 let navRevert: NavRevertState | null = null
 let navProceed: NavProceedState | null = null
 let fallbackRevert: FallbackRevertState | null = null
 let fallbackProceed: FallbackProceedState | null = null
-let fallbackBypassOnce = false
+let fallbackBypass: FallbackBypassState | null = null
+
+export function isRouterTraversalPending(): boolean {
+  return Boolean(navRevert || navProceed || fallbackRevert || fallbackProceed || fallbackBypass)
+}
+
+function shadowPush(url: string, key: string | null): void {
+  if (shadowIdx < 0 || shadowIdx >= shadowEntries.length) {
+    shadowEntries = [{ url, key }]
+    shadowIdx = 0
+    return
+  }
+  shadowEntries = shadowEntries.slice(0, shadowIdx + 1)
+  shadowEntries.push({ url, key })
+  shadowIdx = shadowEntries.length - 1
+}
+
+function shadowReplace(url: string, key: string | null): void {
+  if (shadowIdx >= 0 && shadowIdx < shadowEntries.length) {
+    shadowEntries[shadowIdx] = { url, key }
+  } else {
+    shadowEntries = [{ url, key }]
+    shadowIdx = 0
+  }
+}
+
+function resolveShadowIndex(targetUrl: string, targetKey: string | null, fromIdx: number): number {
+  if (targetKey !== null) {
+    for (let i = 0; i < shadowEntries.length; i++) {
+      if (shadowEntries[i].key === targetKey) return i
+    }
+    return -1
+  }
+  if (fromIdx >= 0 && fromIdx < shadowEntries.length) {
+    const cur = shadowEntries[fromIdx]
+    if (cur.key === null && cur.url === targetUrl) return fromIdx
+  }
+  const matches: number[] = []
+  for (let i = 0; i < shadowEntries.length; i++) {
+    if (i === fromIdx) continue
+    if (shadowEntries[i].key === null && shadowEntries[i].url === targetUrl) {
+      matches.push(i)
+    }
+  }
+  if (matches.length === 1) return matches[0]
+  if (matches.length > 1 && fromIdx >= 0) {
+    const hasPrev = matches.includes(fromIdx - 1)
+    const hasNext = matches.includes(fromIdx + 1)
+    if (hasPrev && !hasNext) return fromIdx - 1
+    if (hasNext && !hasPrev) return fromIdx + 1
+  }
+  return -1
+}
+
+function computeFallbackDelta(
+  prevMeta: RouterEntryMeta | null,
+  prevUrl: string,
+  prevShadowIdx: number,
+  targetMeta: RouterEntryMeta | null,
+  targetUrl: string,
+): { delta: number; targetShadowIdx: number } {
+  if (
+    prevMeta &&
+    targetMeta &&
+    prevMeta.sid === sessionId &&
+    targetMeta.sid === sessionId &&
+    prevMeta.epoch === targetMeta.epoch &&
+    targetMeta.seq !== prevMeta.seq
+  ) {
+    const targetShadowIdx = resolveShadowIndex(targetUrl, targetMeta.key, prevShadowIdx)
+    return { delta: targetMeta.seq - prevMeta.seq, targetShadowIdx }
+  }
+  if (
+    prevShadowIdx >= 0 &&
+    prevShadowIdx < shadowEntries.length &&
+    shadowEntries[prevShadowIdx].url === prevUrl &&
+    shadowEntries[prevShadowIdx].key === (prevMeta?.key ?? null)
+  ) {
+    const targetShadowIdx = resolveShadowIndex(targetUrl, targetMeta?.key ?? null, prevShadowIdx)
+    if (targetShadowIdx >= 0 && targetShadowIdx !== prevShadowIdx) {
+      return { delta: targetShadowIdx - prevShadowIdx, targetShadowIdx }
+    }
+  }
+  return { delta: 0, targetShadowIdx: -1 }
+}
 
 // In environments without window.navigation, stamp the initial entry non-destructively
 // so subsequent router-driven navigations share an exact contiguous seq delta.
-if (typeof history !== 'undefined' && typeof history.replaceState === 'function' && !getNavigation()) {
+if (rawReplaceState && !getNavigation()) {
   const existing = readEntryMeta(currentState)
   if (existing && existing.sid === sessionId) {
     currentMeta = existing
@@ -195,37 +369,152 @@ if (typeof history !== 'undefined' && typeof history.replaceState === 'function'
     const initMeta = makeMeta(epochCounter, 0)
     const stamped = withEntryMeta(currentState, initMeta)
     try {
-      history.replaceState(stamped, '', currentUrl || undefined)
+      routerReplaceState(stamped, currentUrl || undefined)
       currentState = readHistoryState()
       currentMeta = readEntryMeta(currentState)
     } catch {
       currentMeta = null
     }
   }
+  shadowEntries = [{ url: currentUrl, key: currentMeta?.key ?? null }]
+  shadowIdx = 0
+}
+
+// Wrap raw history.pushState / history.replaceState once to keep router state and
+// shadow cursor synchronized when callers mutate history outside navigate().
+if (rawPushState && rawReplaceState) {
+  try {
+    history.pushState = function wrappedPushState(
+      data: unknown,
+      unused: string,
+      url?: string | URL | null,
+    ): void {
+      if (inRouterHistoryCall) {
+        rawPushState(data, unused, url)
+        return
+      }
+      const nav = getNavigation()
+      if (nav) {
+        rawPushState(data, unused, url)
+        if (!isRouterTraversalPending()) {
+          syncCurrentFromBrowser()
+        }
+        return
+      }
+      // Fallback tier: if an external caller (e.g. Conversation.tsx) cloned our
+      // __corralRouter metadata via `{ ...history.state, corralSub: true }`, mint
+      // a fresh key and seq+1 so two distinct history entries never collide.
+      let nextData = data
+      let nextMeta: RouterEntryMeta | null = null
+      const incomingMeta = readEntryMeta(data)
+      if (incomingMeta && incomingMeta.sid === sessionId) {
+        const baseEpoch = currentMeta && currentMeta.sid === sessionId ? currentMeta.epoch : incomingMeta.epoch
+        const baseSeq = currentMeta && currentMeta.sid === sessionId ? currentMeta.seq : incomingMeta.seq
+        nextMeta = makeMeta(baseEpoch, baseSeq + 1)
+        nextData = withEntryMeta(data, nextMeta)
+      }
+      rawPushState(nextData, unused, url)
+      const newUrl = readCurrentUrl()
+      shadowPush(newUrl, nextMeta?.key ?? null)
+      if (!isRouterTraversalPending()) {
+        currentUrl = newUrl
+        currentState = readHistoryState()
+        currentMeta = nextMeta
+      }
+    }
+
+    history.replaceState = function wrappedReplaceState(
+      data: unknown,
+      unused: string,
+      url?: string | URL | null,
+    ): void {
+      if (inRouterHistoryCall) {
+        rawReplaceState(data, unused, url)
+        return
+      }
+      const nav = getNavigation()
+      if (nav) {
+        rawReplaceState(data, unused, url)
+        if (!isRouterTraversalPending()) {
+          syncCurrentFromBrowser()
+        }
+        return
+      }
+      let nextData = data
+      let nextMeta: RouterEntryMeta | null = null
+      const incomingMeta = readEntryMeta(data)
+      if (incomingMeta && incomingMeta.sid === sessionId) {
+        if (currentMeta && currentMeta.sid === sessionId && incomingMeta.key === currentMeta.key) {
+          nextMeta = currentMeta
+        } else {
+          nextMeta = makeMeta(incomingMeta.epoch, incomingMeta.seq)
+          nextData = withEntryMeta(data, nextMeta)
+        }
+      }
+      rawReplaceState(nextData, unused, url)
+      const newUrl = readCurrentUrl()
+      shadowReplace(newUrl, nextMeta?.key ?? null)
+      if (!isRouterTraversalPending()) {
+        currentUrl = newUrl
+        currentState = readHistoryState()
+        currentMeta = nextMeta
+      }
+    }
+  } catch {
+    // Ignore read-only history properties in synthetic test environments.
+  }
+}
+
+function clearFallbackRevert(): void {
+  if (fallbackRevert?.timer !== null && fallbackRevert?.timer !== undefined) {
+    clearTimeout(fallbackRevert.timer)
+  }
+  fallbackRevert = null
+}
+
+function clearFallbackProceed(): void {
+  if (fallbackProceed?.timer !== null && fallbackProceed?.timer !== undefined) {
+    clearTimeout(fallbackProceed.timer)
+  }
+  fallbackProceed = null
+}
+
+function clearFallbackBypass(): void {
+  if (fallbackBypass?.timer !== null && fallbackBypass?.timer !== undefined) {
+    clearTimeout(fallbackBypass.timer)
+  }
+  fallbackBypass = null
 }
 
 function clearPendingTraversals(): void {
   navRevert = null
   navProceed = null
-  fallbackRevert = null
-  fallbackProceed = null
-  fallbackBypassOnce = false
+  clearFallbackRevert()
+  clearFallbackProceed()
+  clearFallbackBypass()
 }
 
-function syncCurrentFromBrowser(): void {
+function syncCurrentFromBrowser(opts?: { isHashPush?: boolean }): void {
   currentUrl = readCurrentUrl()
   currentState = readHistoryState()
   const nav = getNavigation()
   if (nav) {
     currentNavKey = nav.currentEntry?.key ?? null
+    currentNavId = nav.currentEntry?.id ?? null
   } else {
     const meta = readEntryMeta(currentState)
     currentMeta = meta && meta.sid === sessionId ? meta : null
+    if (opts?.isHashPush) {
+      shadowPush(currentUrl, currentMeta?.key ?? null)
+    } else {
+      const idx = resolveShadowIndex(currentUrl, currentMeta?.key ?? null, shadowIdx)
+      if (idx >= 0) shadowIdx = idx
+    }
   }
 }
 
-function commitBrowserLocation(): void {
-  syncCurrentFromBrowser()
+function commitBrowserLocation(opts?: { isHashPush?: boolean }): void {
+  syncCurrentFromBrowser(opts)
   listeners.forEach((l) => l())
 }
 
@@ -240,7 +529,8 @@ export function navigate(
   bypassGuard = false,
   onCommitted?: () => void,
 ): boolean {
-  if (to === readCurrentUrl()) {
+  const pendingTraversal = isRouterTraversalPending()
+  if (!pendingTraversal && to === readCurrentUrl() && to === currentUrl) {
     onCommitted?.()
     return true
   }
@@ -249,18 +539,19 @@ export function navigate(
       navigate(to, replace, state, true, onCommitted)
     }
     for (const guard of navGuards) {
-      if (guard(to, proceed)) return false
+      if (invokeNavGuard(guard, to, proceed)) return false
     }
   }
   guardToken++
   clearPendingTraversals()
   const nav = getNavigation()
   if (nav) {
-    if (replace) history.replaceState(state, '', to)
-    else history.pushState(state, '', to)
+    if (replace) routerReplaceState(state, to)
+    else routerPushState(state, to)
     currentUrl = readCurrentUrl()
     currentState = readHistoryState()
     currentNavKey = nav.currentEntry?.key ?? null
+    currentNavId = nav.currentEntry?.id ?? null
   } else {
     const liveMeta = readEntryMeta(readHistoryState())
     const validCurrent =
@@ -274,19 +565,27 @@ export function navigate(
       nextMeta = makeMeta(++epochCounter, 0)
     }
     const nextState = nextMeta ? withEntryMeta(state, nextMeta) : stripEntryMeta(state)
-    if (replace) history.replaceState(nextState, '', to)
-    else history.pushState(nextState, '', to)
+    if (replace) routerReplaceState(nextState, to)
+    else routerPushState(nextState, to)
     currentUrl = readCurrentUrl()
     currentState = readHistoryState()
     currentMeta = nextMeta
+    if (replace) shadowReplace(currentUrl, nextMeta?.key ?? null)
+    else shadowPush(currentUrl, nextMeta?.key ?? null)
   }
   onCommitted?.()
   listeners.forEach((l) => l())
   return true
 }
 
-function beginNavProceed(nav: NavigationLike, targetKey: string, targetUrl: string, targetState: unknown): void {
-  const proc: NavProceedState = { targetKey, targetUrl, targetState }
+function beginNavProceed(
+  nav: NavigationLike,
+  targetKey: string,
+  targetId: string | null,
+  targetUrl: string,
+  targetState: unknown,
+): void {
+  const proc: NavProceedState = { targetKey, targetId, targetUrl, targetState }
   navProceed = proc
   const tr = nav.traverseTo(targetKey)
   swallowTransition(tr)
@@ -303,36 +602,198 @@ function beginNavProceed(nav: NavigationLike, targetKey: string, targetUrl: stri
   )
 }
 
+function startNavRevertTraverse(nav: NavigationLike, rev: NavRevertState): void {
+  const attempt = ++rev.attempt
+  const tr = nav.traverseTo(rev.prevKey)
+  swallowTransition(tr)
+  tr?.finished?.then(
+    () => {
+      if (navRevert !== rev || rev.attempt !== attempt) return
+      navRevert = null
+      if (rev.proceedAfterRevert) {
+        rev.startProceed()
+      } else {
+        syncCurrentFromBrowser()
+      }
+    },
+    () => {
+      if (navRevert !== rev || rev.attempt !== attempt) return
+      if (rev.proceedAfterRevert) {
+        navRevert = null
+        rev.startProceed()
+        return
+      }
+      const curNav = getNavigation()
+      if (curNav && curNav.currentEntry?.key !== rev.prevKey) {
+        if (rev.retries < 2 && findNavEntry(curNav, rev.prevKey, rev.prevId)) {
+          rev.retries++
+          const curKey = curNav.currentEntry?.key ?? null
+          const curId = curNav.currentEntry?.id ?? null
+          const curUrl = readCurrentUrl()
+          if (curKey && curKey !== rev.prevKey && curUrl !== rev.prevUrl) {
+            rev.latestTarget.key = curKey
+            rev.latestTarget.id = curId
+            rev.latestTarget.url = curUrl
+            rev.latestTarget.state = readHistoryState()
+          }
+          startNavRevertTraverse(curNav, rev)
+          return
+        }
+        // Fallback recovery when traverseTo(prevKey) fails/evicts so URL & React state never diverge.
+        navRevert = null
+        if (readCurrentUrl() !== rev.prevUrl) {
+          routerPushState(rev.prevState, rev.prevUrl)
+        }
+        syncCurrentFromBrowser()
+        return
+      }
+      navRevert = null
+      syncCurrentFromBrowser()
+    },
+  )
+}
+
+function scheduleFallbackBypass(targetKey: string | null, targetUrl: string, targetState: unknown): void {
+  clearFallbackBypass()
+  const bp: FallbackBypassState = {
+    targetKey,
+    targetUrl,
+    targetState,
+    timer: null,
+  }
+  bp.timer = setTimeout(() => {
+    if (fallbackBypass !== bp) return
+    clearFallbackBypass()
+    if (readCurrentUrl() !== bp.targetUrl) {
+      routerReplaceState(bp.targetState, bp.targetUrl)
+      shadowReplace(bp.targetUrl, bp.targetKey)
+    }
+    commitBrowserLocation()
+  }, FALLBACK_TRAVERSAL_TIMEOUT_MS)
+  fallbackBypass = bp
+}
+
+function scheduleFallbackProceed(target: FallbackTargetRef): void {
+  clearFallbackProceed()
+  const proc: FallbackProceedState = {
+    targetKey: target.key,
+    targetUrl: target.url,
+    targetState: target.state,
+    targetShadowIdx: target.shadowIdx,
+    timer: null,
+  }
+  proc.timer = setTimeout(() => {
+    if (fallbackProceed !== proc) return
+    clearFallbackProceed()
+    if (readCurrentUrl() !== proc.targetUrl) {
+      routerReplaceState(proc.targetState, proc.targetUrl)
+      shadowReplace(proc.targetUrl, proc.targetKey)
+    }
+    commitBrowserLocation()
+  }, FALLBACK_TRAVERSAL_TIMEOUT_MS)
+  fallbackProceed = proc
+}
+
+function armFallbackRevertTimer(rev: FallbackRevertState): void {
+  if (rev.timer !== null) clearTimeout(rev.timer)
+  rev.timer = setTimeout(() => {
+    if (fallbackRevert !== rev) return
+    const liveUrl = readCurrentUrl()
+    const liveMeta = readEntryMeta(readHistoryState())
+    const validLive = liveMeta && liveMeta.sid === sessionId ? liveMeta : null
+    const atPrev = rev.prevKey ? validLive?.key === rev.prevKey : liveUrl === rev.prevUrl
+    if (atPrev) {
+      clearFallbackRevert()
+      currentUrl = liveUrl
+      currentState = readHistoryState()
+      currentMeta = validLive
+      if (rev.prevShadowIdx >= 0) shadowIdx = rev.prevShadowIdx
+      if (rev.proceedAfterRevert) {
+        if (rev.latestTarget.delta !== 0) {
+          scheduleFallbackProceed(rev.latestTarget)
+          history.go(rev.latestTarget.delta)
+        } else {
+          routerReplaceState(rev.latestTarget.state, rev.latestTarget.url)
+          commitBrowserLocation()
+        }
+      }
+      return
+    }
+    // If browser dropped one of multiple queued history.go calls, try once to reach prevUrl cleanly.
+    if (rev.retries < 1 && !rev.proceedAfterRevert) {
+      const { delta: curToPrevDelta } = computeFallbackDelta(
+        validLive,
+        liveUrl,
+        resolveShadowIndex(liveUrl, validLive?.key ?? null, rev.prevShadowIdx),
+        rev.prevMeta,
+        rev.prevUrl,
+      )
+      if (curToPrevDelta !== 0) {
+        rev.retries++
+        rev.inFlightDelta = curToPrevDelta
+        armFallbackRevertTimer(rev)
+        history.go(curToPrevDelta)
+        return
+      }
+    }
+    clearFallbackRevert()
+    if (rev.proceedAfterRevert) {
+      if (readCurrentUrl() !== rev.latestTarget.url) {
+        routerReplaceState(rev.latestTarget.state, rev.latestTarget.url)
+        shadowReplace(rev.latestTarget.url, rev.latestTarget.key)
+      }
+      commitBrowserLocation()
+      return
+    }
+    if (readCurrentUrl() !== rev.prevUrl) {
+      routerPushState(stripEntryMeta(rev.prevState), rev.prevUrl)
+      shadowPush(rev.prevUrl, null)
+    }
+    currentUrl = readCurrentUrl()
+    currentState = readHistoryState()
+    currentMeta = null
+  }, FALLBACK_TRAVERSAL_TIMEOUT_MS)
+}
+
 function handleBlockedWithNavigation(
   nav: NavigationLike,
   prevUrl: string,
   prevState: unknown,
   prevKey: string | null,
+  prevId: string | null,
   targetUrl: string,
   targetState: unknown,
   targetKey: string | null,
+  targetId: string | null,
 ): boolean {
   const myToken = ++guardToken
-  const canTraverseBack = Boolean(prevKey && prevKey !== targetKey && findNavEntry(nav, prevKey))
+  const canTraverseBack = Boolean(prevKey && prevKey !== targetKey && findNavEntry(nav, prevKey, prevId))
   let didPushFallback = false
+  const latestTarget: NavTargetRef = {
+    key: targetKey,
+    id: targetId,
+    url: targetUrl,
+    state: targetState,
+  }
 
   const startProceedToTarget = () => {
     const curNav = getNavigation()
     if (!curNav) {
-      history.replaceState(targetState, '', targetUrl)
+      routerReplaceState(latestTarget.state, latestTarget.url)
       commitBrowserLocation()
       return
     }
     const curKey = curNav.currentEntry?.key ?? null
-    if (targetKey && curKey === targetKey) {
+    const curId = curNav.currentEntry?.id ?? null
+    if (latestTarget.key && curKey === latestTarget.key && (!latestTarget.id || curId === latestTarget.id)) {
       commitBrowserLocation()
       return
     }
-    if (targetKey && findNavEntry(curNav, targetKey)) {
-      beginNavProceed(curNav, targetKey, targetUrl, targetState)
+    if (latestTarget.key && findNavEntry(curNav, latestTarget.key, latestTarget.id)) {
+      beginNavProceed(curNav, latestTarget.key, latestTarget.id, latestTarget.url, latestTarget.state)
       return
     }
-    history.replaceState(targetState, '', targetUrl)
+    routerReplaceState(latestTarget.state, latestTarget.url)
     commitBrowserLocation()
   }
 
@@ -345,16 +806,16 @@ function handleBlockedWithNavigation(
     }
     if (didPushFallback) {
       const curNav = getNavigation()
-      if (curNav && targetKey && findNavEntry(curNav, targetKey)) {
-        beginNavProceed(curNav, targetKey, targetUrl, targetState)
+      if (curNav && latestTarget.key && findNavEntry(curNav, latestTarget.key, latestTarget.id)) {
+        beginNavProceed(curNav, latestTarget.key, latestTarget.id, latestTarget.url, latestTarget.state)
         return
       }
       if (readCurrentUrl() === prevUrl && typeof history.back === 'function') {
-        fallbackBypassOnce = true
+        scheduleFallbackBypass(null, latestTarget.url, latestTarget.state)
         history.back()
         return
       }
-      history.replaceState(targetState, '', targetUrl)
+      routerReplaceState(latestTarget.state, latestTarget.url)
       commitBrowserLocation()
       return
     }
@@ -363,7 +824,7 @@ function handleBlockedWithNavigation(
 
   let blocked = false
   for (const guard of navGuards) {
-    if (guard(targetUrl, proceed)) {
+    if (invokeNavGuard(guard, targetUrl, proceed)) {
       blocked = true
       break
     }
@@ -373,40 +834,23 @@ function handleBlockedWithNavigation(
   if (canTraverseBack && prevKey) {
     const rev: NavRevertState = {
       prevKey,
+      prevId,
       prevUrl,
       prevState,
-      targetKey,
-      targetUrl,
-      targetState,
+      latestTarget,
       token: myToken,
+      attempt: 0,
+      retries: 0,
       proceedAfterRevert: false,
+      startProceed: startProceedToTarget,
     }
     navRevert = rev
-    const tr = nav.traverseTo(prevKey)
-    swallowTransition(tr)
-    tr?.finished?.then(
-      () => {
-        if (navRevert !== rev) return
-        navRevert = null
-        if (rev.proceedAfterRevert) {
-          startProceedToTarget()
-        } else {
-          syncCurrentFromBrowser()
-        }
-      },
-      () => {
-        if (navRevert !== rev) return
-        navRevert = null
-        if (rev.proceedAfterRevert) {
-          startProceedToTarget()
-        }
-      },
-    )
+    startNavRevertTraverse(nav, rev)
     return true
   }
 
   didPushFallback = true
-  history.pushState(prevState, '', prevUrl)
+  routerPushState(prevState, prevUrl)
   syncCurrentFromBrowser()
   return true
 }
@@ -415,41 +859,52 @@ function handleBlockedWithoutNavigation(
   prevUrl: string,
   prevState: unknown,
   prevMeta: RouterEntryMeta | null,
+  prevShadowIdx: number,
   targetUrl: string,
   targetState: unknown,
   targetMeta: RouterEntryMeta | null,
 ): boolean {
   const myToken = ++guardToken
-  const hasExactDelta = Boolean(
-    prevMeta &&
-      targetMeta &&
-      prevMeta.sid === sessionId &&
-      targetMeta.sid === sessionId &&
-      prevMeta.epoch === targetMeta.epoch &&
-      targetMeta.seq !== prevMeta.seq,
-  )
-  const delta = hasExactDelta && prevMeta && targetMeta ? targetMeta.seq - prevMeta.seq : 0
+  const { delta, targetShadowIdx } = computeFallbackDelta(prevMeta, prevUrl, prevShadowIdx, targetMeta, targetUrl)
+  const hasReversibleDelta = delta !== 0
+
+  const latestTarget: FallbackTargetRef = {
+    key: targetMeta?.key ?? null,
+    meta: targetMeta,
+    url: targetUrl,
+    state: targetState,
+    shadowIdx: targetShadowIdx,
+    delta,
+  }
 
   const startProceedWithDelta = () => {
-    if (!prevMeta || !targetMeta || delta === 0) return
     const liveMeta = readEntryMeta(readHistoryState())
-    if (liveMeta && liveMeta.sid === sessionId && liveMeta.key === targetMeta.key) {
+    const validLive = liveMeta && liveMeta.sid === sessionId ? liveMeta : null
+    const liveUrl = readCurrentUrl()
+    const alreadyAtTarget = latestTarget.key
+      ? validLive?.key === latestTarget.key
+      : liveUrl === latestTarget.url && resolveShadowIndex(liveUrl, null, prevShadowIdx) === latestTarget.shadowIdx
+    if (alreadyAtTarget) {
       commitBrowserLocation()
       return
     }
-    if (liveMeta && liveMeta.sid === sessionId && liveMeta.key === prevMeta.key) {
-      fallbackProceed = { targetKey: targetMeta.key, targetUrl, targetState }
-      history.go(delta)
+    const atPrev = prevMeta
+      ? validLive?.key === prevMeta.key
+      : liveUrl === prevUrl && (prevShadowIdx < 0 || resolveShadowIndex(liveUrl, null, prevShadowIdx) === prevShadowIdx)
+    if (atPrev && latestTarget.delta !== 0) {
+      scheduleFallbackProceed(latestTarget)
+      history.go(latestTarget.delta)
       return
     }
-    history.replaceState(targetState, '', targetUrl)
+    routerReplaceState(latestTarget.state, latestTarget.url)
+    shadowReplace(latestTarget.url, latestTarget.key)
     commitBrowserLocation()
   }
 
   const proceed = () => {
     if (myToken !== guardToken) return
     guardToken++
-    if (hasExactDelta) {
+    if (hasReversibleDelta) {
       if (fallbackRevert && fallbackRevert.token === myToken) {
         fallbackRevert.proceedAfterRevert = true
         return
@@ -458,44 +913,49 @@ function handleBlockedWithoutNavigation(
       return
     }
     if (readCurrentUrl() === prevUrl && typeof history.back === 'function') {
-      fallbackBypassOnce = true
+      scheduleFallbackBypass(latestTarget.key, latestTarget.url, latestTarget.state)
       history.back()
       return
     }
-    history.replaceState(targetState, '', targetUrl)
+    routerReplaceState(latestTarget.state, latestTarget.url)
+    shadowReplace(latestTarget.url, latestTarget.key)
     commitBrowserLocation()
   }
 
   let blocked = false
   for (const guard of navGuards) {
-    if (guard(targetUrl, proceed)) {
+    if (invokeNavGuard(guard, targetUrl, proceed)) {
       blocked = true
       break
     }
   }
   if (!blocked) return false
 
-  if (hasExactDelta && prevMeta && targetMeta && delta !== 0) {
-    fallbackRevert = {
-      prevKey: prevMeta.key,
+  if (hasReversibleDelta) {
+    const rev: FallbackRevertState = {
+      prevKey: prevMeta?.key ?? null,
       prevMeta,
       prevUrl,
       prevState,
-      targetKey: targetMeta.key,
-      targetMeta,
-      targetUrl,
-      targetState,
-      delta,
+      prevShadowIdx,
+      lastSeenIdx: targetShadowIdx >= 0 ? targetShadowIdx : prevShadowIdx + delta,
+      inFlightDelta: -delta,
+      retries: 0,
+      latestTarget,
       token: myToken,
       proceedAfterRevert: false,
+      timer: null,
     }
+    fallbackRevert = rev
+    armFallbackRevertTimer(rev)
     history.go(-delta)
     return true
   }
 
-  // Unmarked or cross-epoch entry without window.navigation: never guess/stamp seq
-  // and never loop history.go(±1). Synchronously restore prevUrl in one operation.
-  history.pushState(stripEntryMeta(prevState), '', prevUrl)
+  // Last-resort emergency fallback when neither seq delta nor shadow cursor knows
+  // prevUrl's position: synchronously restore prevUrl without guessing/stamping seq.
+  routerPushState(stripEntryMeta(prevState), prevUrl)
+  shadowPush(prevUrl, null)
   currentUrl = readCurrentUrl()
   currentState = readHistoryState()
   currentMeta = null
@@ -506,44 +966,73 @@ function handlePopstate(): void {
   const nav = getNavigation()
   const targetUrl = readCurrentUrl()
   const targetState: unknown = readHistoryState()
+  const targetMeta = readEntryMeta(targetState)
+  const validTargetMeta = targetMeta && targetMeta.sid === sessionId ? targetMeta : null
 
-  if (fallbackBypassOnce) {
-    fallbackBypassOnce = false
-    clearPendingTraversals()
-    commitBrowserLocation()
-    return
+  if (fallbackBypass) {
+    const bp = fallbackBypass
+    clearFallbackBypass()
+    const matches =
+      (bp.targetKey && validTargetMeta && validTargetMeta.key === bp.targetKey) ||
+      targetUrl === bp.targetUrl
+    if (matches) {
+      clearPendingTraversals()
+      commitBrowserLocation()
+      return
+    }
+    // Unexpected entry landed while bypass was pending: do not skip guards; fall through.
   }
 
   if (nav) {
     const entryKey = nav.currentEntry?.key ?? null
+    const entryId = nav.currentEntry?.id ?? null
+
     if (navRevert) {
       const rev = navRevert
-      if (entryKey === rev.prevKey) {
+      if (entryKey === rev.prevKey && (!rev.prevId || entryId === rev.prevId)) {
         navRevert = null
         syncCurrentFromBrowser()
         if (rev.proceedAfterRevert) {
-          if (rev.targetKey && findNavEntry(nav, rev.targetKey)) {
-            beginNavProceed(nav, rev.targetKey, rev.targetUrl, rev.targetState)
-          } else {
-            history.replaceState(rev.targetState, '', rev.targetUrl)
-            commitBrowserLocation()
-          }
+          rev.startProceed()
         }
         return
       }
-      navRevert = null
-    }
-    if (navProceed) {
-      navProceed = null
-      commitBrowserLocation()
+      // Another traversal (e.g. rapid double-Back) arrived before revert settled:
+      // keep the single open guard dialog authoritative, update latest target, and snap back to prevKey.
+      rev.latestTarget.key = entryKey
+      rev.latestTarget.id = entryId
+      rev.latestTarget.url = targetUrl
+      rev.latestTarget.state = targetState
+      if (findNavEntry(nav, rev.prevKey, rev.prevId)) {
+        startNavRevertTraverse(nav, rev)
+      } else {
+        navRevert = null
+        if (readCurrentUrl() !== rev.prevUrl) {
+          routerPushState(rev.prevState, rev.prevUrl)
+        }
+        syncCurrentFromBrowser()
+      }
       return
+    }
+
+    if (navProceed) {
+      const proc = navProceed
+      navProceed = null
+      const matchesKey = Boolean(entryKey && entryKey === proc.targetKey && (!proc.targetId || entryId === proc.targetId))
+      const matchesUrl = targetUrl === proc.targetUrl
+      if (matchesKey || matchesUrl) {
+        commitBrowserLocation()
+        return
+      }
+      // Unexpected entry landed instead of approved proceed target: evaluate guards normally.
     }
 
     const prevUrl = currentUrl
     const prevState = currentState
     const prevKey = currentNavKey
+    const prevId = currentNavId
     if (navGuards.size > 0 && targetUrl !== prevUrl) {
-      if (handleBlockedWithNavigation(nav, prevUrl, prevState, prevKey, targetUrl, targetState, entryKey)) {
+      if (handleBlockedWithNavigation(nav, prevUrl, prevState, prevKey, prevId, targetUrl, targetState, entryKey, entryId)) {
         return
       }
     }
@@ -551,37 +1040,108 @@ function handlePopstate(): void {
     return
   }
 
-  const targetMeta = readEntryMeta(targetState)
-  const validTargetMeta = targetMeta && targetMeta.sid === sessionId ? targetMeta : null
-
+  // Fallback tier (no window.navigation)
   if (fallbackRevert) {
     const rev = fallbackRevert
-    fallbackRevert = null
-    if (validTargetMeta && validTargetMeta.key === rev.prevKey) {
+    const isBackAtPrev = rev.prevKey
+      ? Boolean(validTargetMeta && validTargetMeta.key === rev.prevKey)
+      : targetUrl === rev.prevUrl &&
+        (rev.prevShadowIdx < 0 || resolveShadowIndex(targetUrl, null, rev.prevShadowIdx) === rev.prevShadowIdx)
+    if (isBackAtPrev) {
+      clearFallbackRevert()
       currentUrl = targetUrl
       currentState = targetState
       currentMeta = validTargetMeta
+      if (rev.prevShadowIdx >= 0) shadowIdx = rev.prevShadowIdx
       if (rev.proceedAfterRevert) {
-        fallbackProceed = { targetKey: rev.targetKey, targetUrl: rev.targetUrl, targetState: rev.targetState }
-        history.go(rev.delta)
+        if (rev.latestTarget.delta !== 0) {
+          scheduleFallbackProceed(rev.latestTarget)
+          history.go(rev.latestTarget.delta)
+        } else {
+          routerReplaceState(rev.latestTarget.state, rev.latestTarget.url)
+          shadowReplace(rev.latestTarget.url, rev.latestTarget.key)
+          commitBrowserLocation()
+        }
       }
       return
     }
-    commitBrowserLocation()
+
+    // Another traversal arrived mid-revert (e.g. rapid double-Back, or an intermediate step
+    // of a multi-step revert). Never bypass the leave guard and never invoke guards twice!
+    const { delta: deltaFromPrev, targetShadowIdx: landedShadowIdx } = computeFallbackDelta(
+      rev.prevMeta,
+      rev.prevUrl,
+      rev.prevShadowIdx,
+      validTargetMeta,
+      targetUrl,
+    )
+    if (deltaFromPrev !== 0) {
+      const landedIdx = landedShadowIdx >= 0 ? landedShadowIdx : rev.prevShadowIdx + deltaFromPrev
+      const prevDist = Math.abs(rev.lastSeenIdx - rev.prevShadowIdx)
+      const curDist = Math.abs(landedIdx - rev.prevShadowIdx)
+      const movedCloser = curDist < prevDist
+      if (movedCloser) {
+        // Consumed part of our in-flight revert delta while moving back toward prevUrl.
+        const step = landedIdx - rev.lastSeenIdx
+        rev.inFlightDelta -= step
+      } else {
+        // User navigated further away: update latest approved target for Confirm.
+        rev.latestTarget.key = validTargetMeta?.key ?? null
+        rev.latestTarget.meta = validTargetMeta
+        rev.latestTarget.url = targetUrl
+        rev.latestTarget.state = targetState
+        rev.latestTarget.shadowIdx = landedShadowIdx
+        rev.latestTarget.delta = deltaFromPrev
+      }
+      rev.lastSeenIdx = landedIdx
+      const totalNeeded = -deltaFromPrev
+      const additional = totalNeeded - rev.inFlightDelta
+      armFallbackRevertTimer(rev)
+      if (additional !== 0) {
+        rev.inFlightDelta += additional
+        history.go(additional)
+      }
+      return
+    }
+
+    // Could not compute a compensating delta: restore prevUrl cleanly without bypassing guard.
+    clearFallbackRevert()
+    routerPushState(stripEntryMeta(rev.prevState), rev.prevUrl)
+    shadowPush(rev.prevUrl, null)
+    currentUrl = readCurrentUrl()
+    currentState = readHistoryState()
+    currentMeta = null
     return
   }
 
   if (fallbackProceed) {
-    fallbackProceed = null
-    commitBrowserLocation()
-    return
+    const proc = fallbackProceed
+    clearFallbackProceed()
+    const matchesKey = Boolean(proc.targetKey && validTargetMeta && validTargetMeta.key === proc.targetKey)
+    const matchesUrl = !proc.targetKey && targetUrl === proc.targetUrl
+    if (matchesKey || matchesUrl) {
+      commitBrowserLocation()
+      return
+    }
+    // Unexpected entry landed instead of approved proceed target: evaluate guards normally.
   }
 
   const prevUrl = currentUrl
   const prevState = currentState
   const prevMeta = currentMeta
+  const prevShadowIdx = shadowIdx
   if (navGuards.size > 0 && targetUrl !== prevUrl) {
-    if (handleBlockedWithoutNavigation(prevUrl, prevState, prevMeta, targetUrl, targetState, validTargetMeta)) {
+    if (
+      handleBlockedWithoutNavigation(
+        prevUrl,
+        prevState,
+        prevMeta,
+        prevShadowIdx,
+        targetUrl,
+        targetState,
+        validTargetMeta,
+      )
+    ) {
       return
     }
   }
@@ -589,7 +1149,7 @@ function handlePopstate(): void {
 }
 
 function handleHashchange(): void {
-  if (navRevert || navProceed || fallbackRevert || fallbackProceed || fallbackBypassOnce) {
+  if (isRouterTraversalPending()) {
     return
   }
   const targetUrl = readCurrentUrl()
@@ -600,18 +1160,46 @@ function handleHashchange(): void {
   if (navGuards.size > 0) {
     if (nav) {
       const entryKey = nav.currentEntry?.key ?? null
-      if (handleBlockedWithNavigation(nav, currentUrl, currentState, currentNavKey, targetUrl, targetState, entryKey)) {
+      const entryId = nav.currentEntry?.id ?? null
+      if (
+        handleBlockedWithNavigation(
+          nav,
+          currentUrl,
+          currentState,
+          currentNavKey,
+          currentNavId,
+          targetUrl,
+          targetState,
+          entryKey,
+          entryId,
+        )
+      ) {
         return
       }
     } else {
       const targetMeta = readEntryMeta(targetState)
       const validTargetMeta = targetMeta && targetMeta.sid === sessionId ? targetMeta : null
-      if (handleBlockedWithoutNavigation(currentUrl, currentState, currentMeta, targetUrl, targetState, validTargetMeta)) {
+      // Standalone hashchange (no preceding popstate) pushes a new unmarked entry at shadowIdx + 1.
+      const prevShadowIdx = shadowIdx
+      shadowPush(targetUrl, validTargetMeta?.key ?? null)
+      if (
+        handleBlockedWithoutNavigation(
+          currentUrl,
+          currentState,
+          currentMeta,
+          prevShadowIdx,
+          targetUrl,
+          targetState,
+          validTargetMeta,
+        )
+      ) {
         return
       }
+      commitBrowserLocation()
+      return
     }
   }
-  commitBrowserLocation()
+  commitBrowserLocation({ isHashPush: true })
 }
 
 if (typeof window !== 'undefined') {
