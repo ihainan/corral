@@ -340,6 +340,13 @@ export function buildFallbackReport(agent: string | undefined, text: string): Sc
   }
 }
 
+// Server-side v2 call-ID binding fallback diagnostics mirrored here for
+// 4-way parity (TS, Go knownFallbackRules, Go screenFallbackRuleDesc, i18n).
+export const SERVER_CALL_ID_FALLBACK_RULES = [
+  { rule: 'missing_call_id' },
+  { rule: 'ambiguous_call_id' },
+] as const
+
 const recentSent = new Map<string, number>()
 
 export function resetFallbackDedupForTest(): void {

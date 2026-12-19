@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -80,6 +81,16 @@ func (r *capReader) readTail(cap, path string, maxBytes int64) ([]byte, error) {
 	return readTailFromFile(f, maxBytes)
 }
 
+func (r *capReader) readTailWithCursor(cap, path string, maxBytes int64) ([]byte, *proto.PaneSendLogCursor, error) {
+	assertDeclaredRead(cap)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	return readTailWithCursorFromFile(f, maxBytes)
+}
+
 // readTailFromFile reads at most maxBytes from the end of f, bounding memory
 // allocation strictly with io.LimitReader even if f is actively growing.
 func readTailFromFile(f *os.File, maxBytes int64) ([]byte, error) {
@@ -97,6 +108,69 @@ func readTailFromFile(f *os.File, maxBytes int64) ([]byte, error) {
 		}
 	}
 	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+// readTailWithCursorFromFile reads at most maxBytes from the end of f and
+// returns a consistent PaneSendLogCursor (dev, inode, exact end offset of the
+// returned bytes, and whether byte[offset-1] is '\n').
+func readTailWithCursorFromFile(f *os.File, maxBytes int64) ([]byte, *proto.PaneSendLogCursor, error) {
+	if maxBytes <= 0 {
+		return nil, nil, nil
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	size := info.Size()
+	var start int64
+	if size > maxBytes {
+		start = size - maxBytes
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return nil, nil, err
+		}
+	}
+	tail, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return nil, nil, err
+	}
+	endOffset := start + int64(len(tail))
+	atLineStart := endOffset == 0 || (len(tail) > 0 && tail[len(tail)-1] == '\n')
+	cur := &proto.PaneSendLogCursor{
+		Offset:      endOffset,
+		AtLineStart: atLineStart,
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		cur.Dev = strconv.FormatUint(uint64(st.Dev), 10)
+		cur.Inode = strconv.FormatUint(st.Ino, 10)
+	}
+	return tail, cur, nil
+}
+
+func (r *capReader) statCursor(cap, path string) (*proto.PaneSendLogCursor, error) {
+	info, err := r.stat(cap, path)
+	if err != nil {
+		return nil, err
+	}
+	return cursorFromFileInfo(info), nil
+}
+
+func statCursorFromFile(f *os.File) (*proto.PaneSendLogCursor, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return cursorFromFileInfo(info), nil
+}
+
+func cursorFromFileInfo(info os.FileInfo) *proto.PaneSendLogCursor {
+	cur := &proto.PaneSendLogCursor{
+		Offset: info.Size(),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		cur.Dev = strconv.FormatUint(uint64(st.Dev), 10)
+		cur.Inode = strconv.FormatUint(uint64(st.Ino), 10)
+	}
+	return cur
 }
 
 func (r *capReader) stat(cap, path string) (os.FileInfo, error) {

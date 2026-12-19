@@ -1325,6 +1325,7 @@ func (c *codexSocketClient) handleCommandApproval(ws *websocket.Conn, connGen ui
 		ThreadID               string            `json:"threadId"`
 		TurnID                 string            `json:"turnId"`
 		ItemID                 string            `json:"itemId"`
+		CallID                 string            `json:"callId"`
 		ApprovalID             string            `json:"approvalId"`
 		Command                string            `json:"command"`
 		CWD                    string            `json:"cwd"`
@@ -1383,11 +1384,19 @@ func (c *codexSocketClient) handleCommandApproval(ws *websocket.Conn, connGen ui
 		return c.sendServerResponse(ws, connGen, rawID, map[string]any{"decision": dec})
 	}
 
+	callID := p.ApprovalID
+	if callID == "" {
+		callID = p.CallID
+	}
+	if callID == "" {
+		callID = p.ItemID
+	}
 	c.registerExternalRequest(ws, connGen, proto.PermissionRequestInfo{
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		CWD:         p.CWD,
+		ToolUseID:   callID,
 		ToolName:    proto.CodexToolCommand,
 		ToolInput:   toolInput,
 	}, c.externalKey(p.ThreadID, reqKey), 0, validate, respond)
@@ -1395,12 +1404,14 @@ func (c *codexSocketClient) handleCommandApproval(ws *websocket.Conn, connGen ui
 
 func (c *codexSocketClient) handleFileChangeApproval(ws *websocket.Conn, connGen uint64, rawID json.RawMessage, reqKey string, params json.RawMessage) {
 	var p struct {
-		ThreadID  string            `json:"threadId"`
-		TurnID    string            `json:"turnId"`
-		ItemID    string            `json:"itemId"`
-		Reason    string            `json:"reason"`
-		GrantRoot string            `json:"grantRoot"`
-		Changes   []json.RawMessage `json:"changes"`
+		ThreadID   string            `json:"threadId"`
+		TurnID     string            `json:"turnId"`
+		ItemID     string            `json:"itemId"`
+		CallID     string            `json:"callId"`
+		ApprovalID string            `json:"approvalId"`
+		Reason     string            `json:"reason"`
+		GrantRoot  string            `json:"grantRoot"`
+		Changes    []json.RawMessage `json:"changes"`
 	}
 	if json.Unmarshal(params, &p) != nil || strings.TrimSpace(p.ThreadID) == "" {
 		return
@@ -1438,10 +1449,18 @@ func (c *codexSocketClient) handleFileChangeApproval(ws *websocket.Conn, connGen
 		return c.sendServerResponse(ws, connGen, rawID, map[string]any{"decision": dec})
 	}
 
+	fileCallID := p.ApprovalID
+	if fileCallID == "" {
+		fileCallID = p.CallID
+	}
+	if fileCallID == "" {
+		fileCallID = p.ItemID
+	}
 	c.registerExternalRequest(ws, connGen, proto.PermissionRequestInfo{
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
+		ToolUseID:   fileCallID,
 		ToolName:    proto.CodexToolFileChange,
 		ToolInput:   toolInput,
 	}, c.externalKey(p.ThreadID, reqKey), 0, validate, respond)
@@ -1631,6 +1650,7 @@ func (c *codexSocketClient) handleToolUserInput(ws *websocket.Conn, connGen uint
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
+		ToolUseID:   p.ItemID,
 		ToolName:    proto.CodexToolQuestion,
 		ToolInput:   toolInput,
 	}, c.externalKey(p.ThreadID, reqKey), ttl, validate, respond)
@@ -1703,6 +1723,7 @@ func (c *codexSocketClient) handlePermissionsApproval(ws *websocket.Conn, connGe
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		CWD:         p.CWD,
+		ToolUseID:   p.ItemID,
 		ToolName:    proto.CodexToolPermissions,
 		ToolInput:   toolInput,
 	}, c.externalKey(p.ThreadID, reqKey), 0, validate, respond)

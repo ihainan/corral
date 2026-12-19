@@ -157,11 +157,16 @@ const (
 	// feature so older daemons cannot clear unrelated input or fail with
 	// prompt_content_mismatch.
 	FeatureReplyOwnDraft = "reply_own_draft"
+	// FeatureCallIDSendGate indicates the daemon supports v2 host-side
+	// call:<agent>:<hexAgentSession>:<hexCallID>[:<hexTarget>] send gates with
+	// verbatim pending call verification, CheckDialogReady screen readiness
+	// verification, and pre-send LogCursor snapshotting in PaneSendResult.
+	FeatureCallIDSendGate = "call-id-send-gate"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that
@@ -546,6 +551,19 @@ type PaneSendLogExpected struct {
 	Version    string          `json:"version,omitempty"`
 }
 
+// PaneSendLogCursor snapshots the pre-send log file identity (dev + inode) and
+// exact byte offset captured on the host under the pane lock immediately
+// before sending the first key or paste byte.
+type PaneSendLogCursor struct {
+	Dev         string `json:"dev,omitempty"`
+	Inode       string `json:"inode,omitempty"`
+	Offset      int64  `json:"offset"`
+	AtLineStart bool   `json:"at_line_start"`
+	InitialCell string `json:"initial_cell,omitempty"`
+	ToolName    string `json:"tool_name,omitempty"`
+	PrefixSeed  []byte `json:"prefix_seed,omitempty"`
+}
+
 // PaneSendResult is returned by pane.send.
 // Exit matches convoGated's shell exit codes (0-27) and Out holds the exact
 // stdout bytes (base64-encoded in JSON). Refusal evidence fields are populated
@@ -564,5 +582,6 @@ type PaneSendResult struct {
 	ParserVersion int                  `json:"parser_version,omitempty"`
 	PromptSummary string               `json:"prompt_summary,omitempty"`
 	LogExpected   *PaneSendLogExpected `json:"log_expected,omitempty"`
+	LogCursor     *PaneSendLogCursor   `json:"log_cursor,omitempty"`
 	Retried       bool                 `json:"retried,omitempty"`
 }

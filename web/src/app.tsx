@@ -14,7 +14,7 @@ import { applyDefaultLanguage, getLang, joinClause, subscribeLang, t } from './i
 import { activeReloadBlocker, allowLeave, hasTrackedDrafts, installLeaveGuard, reloadPage } from './leaveGuard'
 import { hasActiveDownloads } from './saveFile'
 import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErrorHandler, syncPrefsFromServer } from './prefs'
-import { isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
+import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
 import { BackButton, BrandMark, clearAllToasts, Confirm, onClearToasts, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
 import { InPageAlerts } from './components/InPageAlerts'
@@ -452,25 +452,28 @@ function SettingsModalHost() {
   pathRef.current = path
   const openRef = useRef(false)
   openRef.current = openTarget !== null
-  const defaultCatForPath = (): SettingsCatId =>
-    pathRef.current === '/agents'
+  const defaultCatForPath = (): SettingsCatId => {
+    const curPath = location.pathname || pathRef.current
+    return curPath === '/agents'
       ? 'chat'
-      : pathRef.current.startsWith('/t/') || pathRef.current === '/t'
+      : curPath.startsWith('/t/') || curPath === '/t'
         ? 'terminal'
-        : pathRef.current === '/admin' || pathRef.current.startsWith('/admin/')
+        : curPath === '/admin' || curPath.startsWith('/admin/')
           ? 'sysconf'
           : 'general'
+  }
   useEffect(() => {
     const onOpen = (e: Event) => {
       if (!isDesktopSettings()) return
       if (pathRef.current === '/settings' || pathRef.current.startsWith('/settings/')) return
       const detail = (e as CustomEvent<{ cat?: SettingsCatId; sub?: SettingsSubId | null; focusItem?: string | null; via?: string }>).detail
+      const isNowAdminSettings = location.pathname === '/admin/settings' || pathRef.current === '/admin/settings'
       setOpenTarget((prev) => ({
         cat: detail?.cat ?? defaultCatForPath(),
         sub: detail?.sub ?? null,
         focusItem: detail?.focusItem ?? null,
         via: detail?.via,
-        fromAdminSettings: pathRef.current === '/admin/settings',
+        fromAdminSettings: isNowAdminSettings,
         nonce: (prev?.nonce ?? 0) + 1,
       }))
     }
@@ -481,12 +484,13 @@ function SettingsModalHost() {
         if (openRef.current) {
           setCloseReqNonce((n) => n + 1)
         } else if (isDesktopSettings()) {
+          const isNowAdminSettings = location.pathname === '/admin/settings' || pathRef.current === '/admin/settings'
           setOpenTarget((prev) => ({
             cat: defaultCatForPath(),
             sub: null,
             focusItem: null,
             via: undefined,
-            fromAdminSettings: pathRef.current === '/admin/settings',
+            fromAdminSettings: isNowAdminSettings,
             nonce: (prev?.nonce ?? 0) + 1,
           }))
         } else {
@@ -524,10 +528,15 @@ function SettingsModalHost() {
       targetNonce={openTarget.nonce}
       closeRequestNonce={closeReqNonce}
       onClose={() => {
+        const wasFromAdminSettings = openTarget.fromAdminSettings === true
         setOpenTarget(null)
-        queueMicrotask(() => {
-          if (location.pathname === '/admin/settings') navigate('/', true)
-        })
+        if (wasFromAdminSettings) {
+          queueMicrotask(() => {
+            if (location.pathname === '/admin/settings' && !isRouterTraversalPending()) {
+              navigate('/', true)
+            }
+          })
+        }
       }}
     />
   )

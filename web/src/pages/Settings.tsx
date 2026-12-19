@@ -3155,6 +3155,8 @@ function SettingsWorkbench({
   modalCatRef.current = modalCat
   const modalSubRef = useRef(modalSub)
   modalSubRef.current = modalSub
+  const pathRef = useRef(path)
+  pathRef.current = path
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
 
@@ -3171,7 +3173,7 @@ function SettingsWorkbench({
     return registerNavGuard((to, proceed) => {
       if (!hasDirtyRef.current) return false
       const targetPath = to.split(/[?#]/)[0]
-      const fromAdminSettings = modal && location.pathname === '/admin/settings'
+      const fromAdminSettings = modal && pathRef.current === '/admin/settings'
       const staysInAdminModal = fromAdminSettings && targetPath === '/admin/settings'
       setLeaveAction(() => () => {
         if (staysInAdminModal) {
@@ -3180,7 +3182,7 @@ function SettingsWorkbench({
           return
         }
         // When leaving /admin/settings, app.tsx closes the modal once path changes;
-        // calling onClose() before an async history.back() would run navigate('/', true).
+        // calling onClose() before an async history traversal would run navigate('/', true).
         if (modal && !fromAdminSettings) onCloseRef.current?.()
         proceed()
       })

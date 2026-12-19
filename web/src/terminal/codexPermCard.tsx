@@ -130,8 +130,8 @@ export function CodexPermissionCard({
   onDoneRef.current = onDone
   const onReceiptConfirmedRef = useRef(onReceiptConfirmed)
   onReceiptConfirmedRef.current = onReceiptConfirmed
-  const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
-  liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
+  const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id, toolUseId: request.tool_use_id })
+  liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id, toolUseId: request.tool_use_id }
   const [deadlineMs, setDeadlineMs] = useState(() => codexPermDeadlineMs(request, Date.now()))
   const [expired, setExpired] = useState(() => {
     const dl = codexPermDeadlineMs(request, Date.now())
@@ -148,11 +148,11 @@ export function CodexPermissionCard({
 
   const matchingExternal =
     externalReceipt &&
-    receiptMatchesStructuredRequest(externalReceipt, { sessionId, pane, agentSession, requestId: request.id })
+    receiptMatchesStructuredRequest(externalReceipt, { sessionId, pane, agentSession, requestId: request.id, toolUseId: request.tool_use_id })
       ? externalReceipt
       : null
   const matchingLocal =
-    receipt && receiptMatchesStructuredRequest(receipt, { sessionId, pane, agentSession, requestId: request.id })
+    receipt && receiptMatchesStructuredRequest(receipt, { sessionId, pane, agentSession, requestId: request.id, toolUseId: request.tool_use_id })
       ? receipt
       : null
   const activeReceipt = matchingExternal ?? matchingLocal
