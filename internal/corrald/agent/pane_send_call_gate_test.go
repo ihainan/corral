@@ -706,3 +706,78 @@ func TestRound3CodexCustomTextBindsFocusedOptionPrePasteAndPreEnter(t *testing.T
 		t.Fatalf("post-paste focus shift must return exitPartialSent (23) without Enter, got res=%+v pasted=%v sent=%v", res2, *pasted2, *env2.sent)
 	}
 }
+
+func TestRound4TmuxPostPasteOwnershipFailureReturnsPartialSent(t *testing.T) {
+	sid := "88888888-4444-4555-8666-777777777704"
+	h := newFakeTerminalHarness(t, sid)
+
+	projDir := filepath.Join(h.home, ".claude", "projects", "-repo")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(projDir, sid+".jsonl")
+	askLog := `{"type":"assistant","cwd":"/work/repo","message":{"content":[{"type":"tool_use","id":"toolu_tmux_postpaste","name":"AskUserQuestion","input":{"questions":[{"header":"Note","question":"Add a note?","options":[{"label":"Yes"},{"label":"No"}]}]}}]}}` + "\n"
+	if err := os.WriteFile(logPath, []byte(askLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ownScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"←  ☐ Note  ✔ Submit  →",
+		"Add a note?",
+		"  1. Yes",
+		"  2. No",
+		"❯ 3. Type something.",
+		"Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+	}, "\n")
+	h.reset(sid, "waiting", "user_input", ownScreen)
+	h.enableInProcess()
+	stepKey := convo.DialogStepKey("claude", convo.CheckDialogReady("claude", ownScreen))
+	gate := makeCallGateWithStep("claude", sid, "toolu_tmux_postpaste", "", stepKey)
+
+	var postPasteSeenCapture bool
+	h.onAfterPaste = func(string) {
+		h.setOnQuery(func(_ int, kind string, _ context.Context) *fakeTmuxResp {
+			if kind == "capture_pane" {
+				postPasteSeenCapture = true
+				return nil
+			}
+			// Once post-paste gateEnter's capture_pane has succeeded, make the
+			// final verifyTmuxOwnership pane_identity report pane moved to $99.
+			if postPasteSeenCapture && kind == "pane_identity" {
+				return &fakeTmuxResp{
+					Exit: 0,
+					Out:  []byte("505 $99 %1\n"),
+				}
+			}
+			return nil
+		})
+	}
+
+	res := h.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:      "tmux",
+		Session:   "$1",
+		ServerPID: "505",
+		Pane:      "%1",
+		PID:       h.pid,
+		Start:     h.start,
+		SID:       sid,
+		LenSpec:   "5",
+		Text:      []byte("hello"),
+		Gate:      gate,
+		LogPath:   logPath,
+	})
+	if res.Exit != exitPartialSent || res.KeysSent != 1 {
+		t.Fatalf("post-paste tmux ownership failure must return exitPartialSent (23) with KeysSent=1, got %+v", res)
+	}
+	if !postPasteSeenCapture {
+		t.Fatal("test setup did not reach post-paste capture-pane before ownership failure")
+	}
+	h.mu.Lock()
+	pastedCount := len(h.pasted)
+	keysCount := len(h.keys)
+	h.mu.Unlock()
+	if pastedCount != 1 || keysCount != 0 {
+		t.Fatalf("expected 1 paste and 0 Enter keys sent, got pasted=%d keys=%d", pastedCount, keysCount)
+	}
+}

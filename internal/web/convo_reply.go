@@ -82,7 +82,9 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	// (Shown with the lines the terminal wrapped joined; its digest that of
 	// the screen as the host reads it before an answer's keys.)
 	_, digest, _ := screenOf(shown)
-	s.countdowns.remember(digest, shown)
+	if !(s.screenMatchV2On() && (agent == "claude" || agent == "codex")) {
+		s.countdowns.remember(digest, shown)
+	}
 	text, _, cut := screenOf([]byte(joined))
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
 	if s.attachReadonlyApprovalFieldsWithIdentity(ctx, sess, pane, agent, logPath, cwd, readonlyApprovalIdentity{
@@ -117,6 +119,7 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
+		s.countdowns.remember(digest, shown)
 		degradeReadonly := func(roReason string) {
 			resp["approval_readonly"] = true
 			resp["approval_readonly_reason"] = roReason

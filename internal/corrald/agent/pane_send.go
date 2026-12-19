@@ -2497,7 +2497,11 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	}
 
 	if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
-		return r.frontRefusalResult(fc, "before_enter", 0, 0, nil)
+		ks := 0
+		if r.pg.callGate {
+			ks = 1
+		}
+		return r.frontRefusalResult(fc, "before_enter", 0, ks, r.curSem)
 	}
 	submitKey := "Enter"
 	if r.ls.tabsend {

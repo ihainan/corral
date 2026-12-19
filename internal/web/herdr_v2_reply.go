@@ -94,6 +94,7 @@ func (s *Server) populateHerdrScreenV2(
 		}
 		return
 	}
+	s.countdowns.remember(digest, []byte(full))
 	degradeReadonly := func(roReason string) {
 		resp["approval_readonly"] = true
 		resp["approval_readonly_reason"] = roReason
@@ -357,6 +358,13 @@ func (s *Server) replyToPaneV2(
 		writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
 		return
 	}
+	if clickedScreen != "" {
+		if crd := convo.CheckDialogReady(agentKind, clickedScreen); !crd.Ready {
+			*refReason = "screen_not_ready"
+			writeErrorExtra(w, http.StatusConflict, "screen_not_ready", "the dialog on screen is not ready; look again before answering", screen)
+			return
+		}
+	}
 
 	rd := convo.CheckDialogReady(agentKind, fullShown)
 	if !rd.Ready {
@@ -588,10 +596,14 @@ func (s *Server) replyToPaneV2(
 	anchorScreen := fullShown
 	anchorRD := rd
 	if clickedScreen != "" {
-		if crd := convo.CheckDialogReady(agentKind, clickedScreen); crd.Ready {
-			anchorScreen = clickedScreen
-			anchorRD = crd
+		crd := convo.CheckDialogReady(agentKind, clickedScreen)
+		if !crd.Ready {
+			*refReason = "screen_not_ready"
+			writeErrorExtra(w, http.StatusConflict, "screen_not_ready", "the dialog on screen is not ready; look again before answering", screen)
+			return
 		}
+		anchorScreen = clickedScreen
+		anchorRD = crd
 	}
 	stepWant := convo.DialogStepKey(agentKind, anchorRD)
 	if stepWant != "" && convo.DialogStepKey(agentKind, rd) != stepWant {
@@ -1056,12 +1068,16 @@ func (s *Server) replyToPaneV2(
 			*refStage = "before_enter"
 			moved := len(keys) > 1
 			if moved {
-				// P0-G: Verify live foreground ownership, atomic log/screen, and
-				// step binding BEFORE sending any leading navigation keys.
+				// P0-G: Verify live foreground ownership, atomic log/screen, step
+				// binding, and initial cursor focus BEFORE sending any nav keys.
 				*refStage = "before_key"
-				_, _, preCode, preReason := readAndVerifyFinalV2(ctx)
+				_, preNavRD, preCode, preReason := readAndVerifyFinalV2(ctx)
 				if preCode != 0 {
 					writeFinalRefusal(preCode, preReason)
+					return
+				}
+				if !sameMenuInitialFocus(agentKind, anchorRD, preNavRD) {
+					writeFinalRefusal(20, "menu_changed")
 					return
 				}
 				*refStage = "before_enter"
@@ -1176,11 +1192,15 @@ func (s *Server) replyToPaneV2(
 			}
 			moved := spaceIdx > 0
 			if moved {
-				// P0-G: Verify live foreground ownership, atomic log/screen, and
-				// step binding BEFORE sending any leading navigation keys.
-				_, _, preCode, preReason := readAndVerifyFinalV2(ctx)
+				// P0-G: Verify live foreground ownership, atomic log/screen, step
+				// binding, and initial cursor focus BEFORE sending any nav keys.
+				_, preNavRD, preCode, preReason := readAndVerifyFinalV2(ctx)
 				if preCode != 0 {
 					writeFinalRefusal(preCode, preReason)
+					return
+				}
+				if !sameMenuInitialFocus(agentKind, anchorRD, preNavRD) {
+					writeFinalRefusal(20, "menu_changed")
 					return
 				}
 				sendErr = typer.SendKeys(ctx, pane, keys[:spaceIdx])
@@ -1351,4 +1371,21 @@ func (s *Server) replyToPaneV2(
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func sameMenuInitialFocus(agent string, anchorRD, liveRD convo.DialogReadiness) bool {
+	if !anchorRD.Ready || !liveRD.Ready || anchorRD.Menu == nil || liveRD.Menu == nil {
+		return false
+	}
+	if anchorRD.Menu.Selected < 0 || anchorRD.Menu.Selected >= len(anchorRD.Menu.Options) {
+		return false
+	}
+	if liveRD.Menu.Selected != anchorRD.Menu.Selected || liveRD.Menu.Selected >= len(liveRD.Menu.Options) {
+		return false
+	}
+	want := anchorRD.Menu.Options[anchorRD.Menu.Selected].Target
+	if strings.TrimSpace(want) == "" {
+		return false
+	}
+	return convo.VerifyDialogEnterTarget(agent, liveRD, want) == nil
 }

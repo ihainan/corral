@@ -443,3 +443,68 @@ func TestRound3TopClippedAskAndCodexQuestionMCPClassification(t *testing.T) {
 		t.Fatalf("MCP approval header should be compatible with MCP tool call")
 	}
 }
+
+func TestRound4CodexPatchPathBoundaryMatch(t *testing.T) {
+	ts := time.Now().UTC().Format(time.RFC3339)
+
+	// Root-level patch modifies "a.go", while clipped (>4 MiB) screen shows "pkg/a.go".
+	// Must NOT match across a directory boundary -> InstanceAmbiguous.
+	rootPatchLog := fmt.Sprintf(
+		`{"timestamp":%q,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_root_a","name":"apply_patch","input":"*** Begin Patch\n*** Update File: a.go\n@@\n-old\n+new\n*** End Patch"}}`+"\n",
+		ts,
+	)
+
+	pkgDiffScreen := strings.Join([]string{
+		"Would you like to make the following edits?",
+		"",
+		"diff --git a/pkg/a.go b/pkg/a.go",
+		"--- a/pkg/a.go",
+		"+++ b/pkg/a.go",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. No, and tell Codex what to do differently (esc)",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	if res, _, _ := ResolveCodexCallV2WithMeta([]byte(rootPatchLog), pkgDiffScreen, false); res.Status != InstanceAmbiguous {
+		t.Fatalf("root a.go must NOT match diff header pkg/a.go when !turnComplete: got %+v, want InstanceAmbiguous", res)
+	}
+
+	pkgPlainScreen := strings.Join([]string{
+		"Would you like to make the following edits?",
+		"",
+		"  pkg/a.go (+1 -1)",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. No, and tell Codex what to do differently (esc)",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	if res, _, _ := ResolveCodexCallV2WithMeta([]byte(rootPatchLog), pkgPlainScreen, false); res.Status != InstanceAmbiguous {
+		t.Fatalf("root a.go must NOT match plain path pkg/a.go when !turnComplete: got %+v, want InstanceAmbiguous", res)
+	}
+
+	rootDiffScreen := strings.Join([]string{
+		"Would you like to make the following edits?",
+		"",
+		"diff --git a/a.go b/a.go",
+		"--- a/a.go",
+		"+++ b/a.go",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. No, and tell Codex what to do differently (esc)",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	if res, _, _ := ResolveCodexCallV2WithMeta([]byte(rootPatchLog), rootDiffScreen, false); res.Status != InstanceOK || res.CallID != "call_root_a" {
+		t.Fatalf("root a.go must match diff header a.go when !turnComplete: got %+v", res)
+	}
+
+	absPatchLog := fmt.Sprintf(
+		`{"timestamp":%q,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_abs_pkg_a","name":"apply_patch","input":"*** Begin Patch\n*** Update File: /work/repo/pkg/a.go\n@@\n-old\n+new\n*** End Patch"}}`+"\n",
+		ts,
+	)
+	if res, _, _ := ResolveCodexCallV2WithMeta([]byte(absPatchLog), pkgDiffScreen, false); res.Status != InstanceOK || res.CallID != "call_abs_pkg_a" {
+		t.Fatalf("absolute /work/repo/pkg/a.go must match diff header pkg/a.go when !turnComplete: got %+v", res)
+	}
+}

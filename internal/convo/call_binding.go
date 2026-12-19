@@ -221,8 +221,49 @@ func patchPathMatchesScreenPath(callPath, screenPath string) bool {
 	if cp == sp {
 		return true
 	}
-	if strings.HasSuffix(cp, "/"+sp) || strings.HasSuffix(sp, "/"+cp) {
+	// Only allow suffix matching when one side is an absolute path and the
+	// other is a repo-relative path (never match relative root "a.go" against
+	// relative "pkg/a.go").
+	cpAbs := strings.HasPrefix(cp, "/")
+	spAbs := strings.HasPrefix(sp, "/")
+	if cpAbs && !spAbs {
+		return strings.HasSuffix(cp, "/"+sp)
+	}
+	if spAbs && !cpAbs {
+		return strings.HasSuffix(sp, "/"+cp)
+	}
+	return false
+}
+
+func isPatchPathBoundaryChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return false
+	}
+	switch b {
+	case '/', '_', '-', '.':
+		return false
+	default:
 		return true
+	}
+}
+
+func tokenAppearsWithPathBoundary(haystack, tok string) bool {
+	if tok == "" || haystack == "" {
+		return false
+	}
+	for off := 0; off < len(haystack); {
+		idx := strings.Index(haystack[off:], tok)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(tok)
+		leftOK := start == 0 || isPatchPathBoundaryChar(haystack[start-1])
+		rightOK := end == len(haystack) || isPatchPathBoundaryChar(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
 	}
 	return false
 }
@@ -232,45 +273,34 @@ func patchPathAppearsInScreen(callPath, normScreen string) bool {
 	if cp == "" {
 		return false
 	}
-	if strings.Contains(normScreen, cp) {
+	if tokenAppearsWithPathBoundary(normScreen, cp) {
 		return true
 	}
-	// If callPath is absolute or deep, allow matching its trailing parent/base
-	// segment (e.g. "auth/login.py") when the terminal shows a repo-relative path.
-	parts := strings.Split(cp, "/")
-	if len(parts) >= 2 {
-		tail2 := parts[len(parts)-2] + "/" + parts[len(parts)-1]
-		if strings.Contains(normScreen, tail2) {
-			return true
+	// If callPath is absolute, allow matching its trailing parent/base segment
+	// (e.g. "pkg/a.go") on exact path boundaries when the terminal shows a
+	// repo-relative path. Relative paths must match verbatim.
+	if strings.HasPrefix(cp, "/") {
+		parts := strings.Split(strings.TrimPrefix(cp, "/"), "/")
+		if len(parts) >= 2 {
+			tail2 := parts[len(parts)-2] + "/" + parts[len(parts)-1]
+			if tokenAppearsWithPathBoundary(normScreen, tail2) {
+				return true
+			}
 		}
-	}
-	if len(parts) == 1 && strings.Contains(normScreen, parts[0]) {
-		return true
 	}
 	return false
 }
 
 // CodexPatchCallMatchesScreen verifies that a pending Codex apply_patch /
 // write_file / edit_file call's extracted file paths match the concrete edit
-// prompt rendered on rawScreen. Used when !turnComplete (clipped >4 MiB tail)
-// or when disambiguating multiple parallel patch calls.
+// prompt rendered on rawScreen with exact path-segment boundaries. Used when
+// !turnComplete (clipped >4 MiB tail) or when disambiguating parallel patches.
 func CodexPatchCallMatchesScreen(patchPaths []string, rawScreen string) bool {
 	if len(patchPaths) == 0 || strings.TrimSpace(rawScreen) == "" {
 		return false
 	}
 	normScreen := strings.ReplaceAll(rawScreen, `\`, `/`)
-	matched := 0
-	for _, p := range patchPaths {
-		if patchPathAppearsInScreen(p, normScreen) {
-			matched++
-		}
-	}
-	if matched == 0 {
-		return false
-	}
-	// Extract any concrete file paths visible on screen and confirm none of them
-	// contradict patchPaths (e.g. Call B modifying b.go cannot match a screen
-	// whose diff header only shows a.go).
+	// Extract concrete file paths from diff/edit headers on screen first.
 	var screenPaths []string
 	seen := make(map[string]struct{})
 	addSP := func(s string) {
@@ -294,19 +324,27 @@ func CodexPatchCallMatchesScreen(patchPaths []string, rawScreen string) bool {
 	for _, m := range codexScreenEditVerbRe.FindAllStringSubmatch(normScreen, -1) {
 		addSP(m[1])
 	}
-	for _, sp := range screenPaths {
-		ok := false
-		for _, cp := range patchPaths {
-			if patchPathMatchesScreenPath(cp, sp) {
-				ok = true
-				break
+	if len(screenPaths) > 0 {
+		for _, sp := range screenPaths {
+			ok := false
+			for _, cp := range patchPaths {
+				if patchPathMatchesScreenPath(cp, sp) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return false
 			}
 		}
-		if !ok {
-			return false
+		return true
+	}
+	for _, p := range patchPaths {
+		if patchPathAppearsInScreen(p, normScreen) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func codexCallMatchesScreenV2(c CodexPendingCall, rawScreen string) bool {

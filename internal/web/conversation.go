@@ -8546,6 +8546,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	var semExpected *convo.PromptSemantic
 	var sshForceFallback bool
 	var sshVerifyFinal func(context.Context, []byte) *sshFinalRefusal
+	var sshVerifyFinalWithReader func(context.Context, func(context.Context) ([]byte, error)) ([]byte, error)
 	var v2SubmitRD convo.DialogReadiness
 	switch {
 	case what == "reply":
@@ -8740,6 +8741,16 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				// atomic Log1 -> Screen -> Log2 check, expanded 4 MiB tail on
 				// incomplete turn window, verbatim call_id + CheckDialogReady +
 				// step/target binding, and host-side compact instid check.
+				var cachedRD convo.DialogReadiness
+				if cachedScreen != "" {
+					cachedRD = convo.CheckDialogReady(front.agent, cachedScreen)
+					if !cachedRD.Ready {
+						ended.Done()
+						reason = "screen_not_ready"
+						writeError(w, http.StatusConflict, "screen_not_ready", "the dialog on screen is not ready; look again before answering")
+						return
+					}
+				}
 				var liveOut []byte
 				var baseCursor logReceiptCursor
 				atomicOK := false
@@ -8913,10 +8924,8 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				anchorScreen := liveStr
 				anchorRD := rd
 				if cachedScreen != "" {
-					if crd := convo.CheckDialogReady(front.agent, cachedScreen); crd.Ready {
-						anchorScreen = cachedScreen
-						anchorRD = crd
-					}
+					anchorScreen = cachedScreen
+					anchorRD = cachedRD
 				}
 				initialReplyScreen = anchorScreen
 				stepWant := convo.DialogStepKey(front.agent, anchorRD)
@@ -9019,51 +9028,57 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				expectedIsText := !b.Fill && text != ""
 				expectedIsSpace := convo.KeysHaveSpace(b.Keys)
 				expectedBaseCursor := baseCursor
-				sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
-					replyScreenText = string(finalRaw)
-					replyScreenFromCache = false
-					finalRD := convo.CheckDialogReady(expectedAgent, string(finalRaw))
-					if !finalRD.Ready {
-						return &sshFinalRefusal{Status: 21, Reason: "screen_not_ready", Screen: finalRaw}
-					}
-					if expectedStep != "" && convo.DialogStepKey(expectedAgent, finalRD) != expectedStep {
-						return &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
-					}
-					if expectedIsText {
-						if convo.ClassifyDialogKind(expectedAgent, finalRD) != convo.V2DialogQuestion {
-							return &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
-						}
-						if expectedAgent == "claude" && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
-							return &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
-						}
-						if expectedAgent == "codex" && expectedTarget != "" {
-							if verr := convo.VerifyDialogEnterTarget("codex", finalRD, expectedTarget); verr != nil {
-								return &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
-							}
-						}
-					}
-					if expectedIsSpace {
-						if verr := convo.VerifyDialogSpaceTarget(expectedAgent, finalRD, expectedTarget); verr != nil {
-							if errors.Is(verr, convo.ErrMenuChanged) {
-								return &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
-							}
-							return &sshFinalRefusal{Status: 21, Reason: "menu_unreadable", Screen: finalRaw}
-						}
-					}
+				sshVerifyFinalWithReader = func(vctx context.Context, readScreen func(context.Context) ([]byte, error)) ([]byte, error) {
+					var lastScreen []byte
 					for attempt := 0; attempt < 2; attempt++ {
 						curBefore := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
 						if expectedBaseCursor.captured && !expectedBaseCursor.mockMode && curBefore.captured && !curBefore.mockMode {
 							if curBefore.dev != expectedBaseCursor.dev || curBefore.inode != expectedBaseCursor.inode || curBefore.offset < expectedBaseCursor.offset {
-								return &sshFinalRefusal{Status: 10, Reason: "log_rotated", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 10, Reason: "log_rotated", Screen: lastScreen}
+							}
+						}
+						finalRaw, serr := readScreen(vctx)
+						if serr != nil {
+							return nil, serr
+						}
+						lastScreen = finalRaw
+						replyScreenText = string(finalRaw)
+						replyScreenFromCache = false
+						finalRD := convo.CheckDialogReady(expectedAgent, string(finalRaw))
+						if !finalRD.Ready {
+							return nil, &sshFinalRefusal{Status: 21, Reason: "screen_not_ready", Screen: finalRaw}
+						}
+						if expectedStep != "" && convo.DialogStepKey(expectedAgent, finalRD) != expectedStep {
+							return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+						}
+						if expectedIsText {
+							if convo.ClassifyDialogKind(expectedAgent, finalRD) != convo.V2DialogQuestion {
+								return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+							}
+							if expectedAgent == "claude" && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
+								return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+							}
+							if expectedAgent == "codex" && expectedTarget != "" {
+								if verr := convo.VerifyDialogEnterTarget("codex", finalRD, expectedTarget); verr != nil {
+									return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+								}
+							}
+						}
+						if expectedIsSpace {
+							if verr := convo.VerifyDialogSpaceTarget(expectedAgent, finalRD, expectedTarget); verr != nil {
+								if errors.Is(verr, convo.ErrMenuChanged) {
+									return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+								}
+								return nil, &sshFinalRefusal{Status: 21, Reason: "menu_unreadable", Screen: finalRaw}
 							}
 						}
 						if expectedAgent == "claude" {
 							if finalRD.Semantic == nil || finalRD.Semantic.TopClipped || strings.TrimSpace(finalRD.Semantic.AgentType) != "" {
-								return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 							}
 							fChk, _, _, ok := s.verifyClaudeCallV2Expanded(vctx, sess, expectedLogPath, expectedID, string(finalRaw), "")
 							if !ok {
-								return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 							}
 							curAfter := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
 							if sess.Client() != nil {
@@ -9071,41 +9086,41 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 									if attempt == 0 {
 										continue
 									}
-									return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+									return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 								}
 								if !curBefore.mockMode && !curAfter.mockMode {
 									if curAfter.dev != curBefore.dev || curAfter.inode != curBefore.inode || curAfter.offset != curBefore.offset {
 										if attempt == 0 {
 											continue
 										}
-										return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+										return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 									}
 								} else if curAfter.offset != curBefore.offset {
 									if attempt == 0 {
 										continue
 									}
-									return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+									return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 								}
 							}
 							switch fChk.Status {
 							case convo.InstanceOK:
 								if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
-									return &sshFinalRefusal{Status: 10, Reason: "state_changed", Screen: finalRaw}
+									return nil, &sshFinalRefusal{Status: 10, Reason: "state_changed", Screen: finalRaw}
 								}
-								return nil
+								return finalRaw, nil
 							case convo.InstanceAnswered:
-								return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
 							case convo.InstanceSuperseded:
-								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
 							case convo.InstanceAmbiguous:
-								return &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
 							default:
-								return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 							}
 						}
 						fCx, _, _, ok := s.verifyCodexCallV2Expanded(vctx, sess, b.Pane, expectedLogPath, expectedID, string(finalRaw))
 						if !ok {
-							return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+							return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 						}
 						curAfter := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
 						if sess.Client() != nil {
@@ -9113,40 +9128,40 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 								if attempt == 0 {
 									continue
 								}
-								return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 							}
 							if !curBefore.mockMode && !curAfter.mockMode {
 								if curAfter.dev != curBefore.dev || curAfter.inode != curBefore.inode || curAfter.offset != curBefore.offset {
 									if attempt == 0 {
 										continue
 									}
-									return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+									return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 								}
 							} else if curAfter.offset != curBefore.offset {
 								if attempt == 0 {
 									continue
 								}
-								return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+								return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 							}
 						}
 						switch fCx.Status {
 						case convo.InstanceOK:
-							return nil
+							return finalRaw, nil
 						case convo.InstanceAnswered:
 							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
-							return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+							return nil, &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
 						case convo.InstanceSuperseded:
 							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
-							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
 						case convo.InstanceAmbiguous:
 							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
-							return &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
+							return nil, &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
 						default:
 							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
-							return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+							return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 						}
 					}
-					return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+					return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: lastScreen}
 				}
 				replyGateForLog = gate
 			}
@@ -10252,33 +10267,34 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			return nil, &sshx.ExitError{Status: exitCheckFailed}
 		}
 		return s.runGated(ctx, sess, gatedReq{
-			Gate:              gate,
-			Mode:              sess.CurrentPersistence(),
-			Session:           sess.CurrentTmuxSession(),
-			Pane:              b.Pane,
-			Socket:            socket,
-			PID:               b.PID,
-			Start:             b.Start,
-			SID:               b.Session,
-			LenSpec:           lenSpec,
-			Keys:              press,
-			Read:              modeLines(what),
-			Text:              in,
-			MaxOut:            sendOut,
-			Release:           rel,
-			AwaitSlot:         pressSlotWait(what),
-			What:              what,
-			Agent:             front.agent,
-			MenuWant:          menuWant,
-			InitialScreen:     initialReplyScreen,
-			InstanceID:        semInstanceID,
-			LogPath:           semLogPath,
-			PromptKind:        semPromptKind,
-			PromptTool:        semPromptTool,
-			RefusalOut:        &refusalMeta,
-			LogCursorOut:      &corraldLogCursor,
-			ForceSSH:          sshForceFallback,
-			VerifyFinalScreen: sshVerifyFinal,
+			Gate:                        gate,
+			Mode:                        sess.CurrentPersistence(),
+			Session:                     sess.CurrentTmuxSession(),
+			Pane:                        b.Pane,
+			Socket:                      socket,
+			PID:                         b.PID,
+			Start:                       b.Start,
+			SID:                         b.Session,
+			LenSpec:                     lenSpec,
+			Keys:                        press,
+			Read:                        modeLines(what),
+			Text:                        in,
+			MaxOut:                      sendOut,
+			Release:                     rel,
+			AwaitSlot:                   pressSlotWait(what),
+			What:                        what,
+			Agent:                       front.agent,
+			MenuWant:                    menuWant,
+			InitialScreen:               initialReplyScreen,
+			InstanceID:                  semInstanceID,
+			LogPath:                     semLogPath,
+			PromptKind:                  semPromptKind,
+			PromptTool:                  semPromptTool,
+			RefusalOut:                  &refusalMeta,
+			LogCursorOut:                &corraldLogCursor,
+			ForceSSH:                    sshForceFallback,
+			VerifyFinalScreen:           sshVerifyFinal,
+			VerifyFinalScreenWithReader: sshVerifyFinalWithReader,
 		})
 	}
 	var preSubmitCursor logReceiptCursor

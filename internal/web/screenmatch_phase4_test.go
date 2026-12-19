@@ -1480,3 +1480,478 @@ func TestRound3UnconditionalDigestGuardV2OffSpaceHerdrTwoStepAndPermissionRegist
 		}
 	}
 }
+
+func TestRound4SurgicalFixes(t *testing.T) {
+	ts := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. Item 2: Unready screen is NOT cached in s.countdowns under V2=on, and
+	//    even if an unready cached screen exists in s.countdowns while the
+	//    terminal moved to a ready Q2 (same call_id), BOTH tmux SSH fallback
+	//    and Herdr replyToPaneV2 MUST refuse 409 screen_not_ready with 0 sends.
+	t.Run("Item2_UnreadyCachedClickedScreenRefuses", func(t *testing.T) {
+		unreadyQ1 := "Questions 1/2 (2 unanswered)\nPick one?\n" // no options -> !CheckDialogReady.Ready
+		readyQ2 := strings.Join([]string{
+			"Questions 2/2 (1 unanswered)",
+			"Pick two?",
+			"",
+			"› 1. Yes",
+			"  2. No",
+			"",
+			"tab to add notes | enter to submit answer",
+		}, "\n")
+		qLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_r4_unready","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"Pick one?\"},{\"question\":\"Pick two?\"}]}"}}`+"\n", ts)
+
+		// 2a + 2b: tmux convoScreen + SSH fallback reply
+		f := newPhase4ReplyFixture(t, "codex", "99999999-1111-4111-8111-111111111101", false, nil, unreadyQ1, qLog)
+		f.env.srv.screenMatchV2Enabled = true
+		st, scr := f.call("screen", f.basePayload())
+		if st != http.StatusOK || scr["screen_not_ready"] != true {
+			t.Fatalf("unready tmux screen expected 200 screen_not_ready=true, got (%d, %+v)", st, scr)
+		}
+		digQ1, _ := scr["digest"].(string)
+		if _, remembered := f.env.srv.countdowns.screenForDigest(digQ1); remembered {
+			t.Fatalf("V2=on convoScreen must NOT cache unready screen in s.countdowns")
+		}
+		// Force an unready frame into s.countdowns while live screen advances to ready Q2.
+		f.env.srv.countdowns.remember(digQ1, []byte(unreadyQ1))
+		f.mu.Lock()
+		f.screenFn = func() string { return readyQ2 }
+		f.liveScreenFn = func() string { return readyQ2 }
+		f.mu.Unlock()
+		p := f.basePayload()
+		p["digest"] = digQ1
+		p["instance_id"] = "call_r4_unready"
+		p["keys"] = []string{"enter"}
+		p["choice"] = "1. Yes"
+		st, rep := f.call("reply", p)
+		if st != http.StatusConflict || rep["error"] != "screen_not_ready" || f.sshSendCalls.Load() != 0 {
+			t.Fatalf("tmux SSH fallback with unready cached clicked screen must refuse 409 screen_not_ready (0 sends), got (%d, %+v) sends=%d", st, rep, f.sshSendCalls.Load())
+		}
+
+		// 2c: Herdr apiHerdrScreen + replyToPaneV2
+		h := newHarness(t)
+		h.srv.screenMatchV2Enabled = true
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "status": "blocked"}},
+		)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+		hd.setScreen(unreadyQ1)
+		codexSID := "99999999-1111-4111-8111-111111111102"
+		codexInstanceLogMu.Lock()
+		prevLog := codexInstanceLogHook
+		prevFront := codexFrontHook
+		codexInstanceLogHook = func(context.Context, *term.Session, string, string) ([]byte, bool) {
+			return []byte(qLog), true
+		}
+		codexFrontHook = func(context.Context, *term.Session, string, string) *convoProc {
+			return &convoProc{
+				agent: "codex",
+				pid:   7101,
+				start: 91001,
+				fg:    true,
+				sid:   codexSID,
+				log:   "/home/dev/.codex/sessions/2026/12/19/rollout-" + codexSID + ".jsonl",
+			}
+		}
+		codexInstanceLogMu.Unlock()
+		defer func() {
+			codexInstanceLogMu.Lock()
+			codexInstanceLogHook = prevLog
+			codexFrontHook = prevFront
+			codexInstanceLogMu.Unlock()
+		}()
+
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "herdr unready screen")
+		if r.json()["screen_not_ready"] != true {
+			t.Fatalf("expected screen_not_ready=true on herdr unready screen, got %+v", r.json())
+		}
+		hDig, _ := r.json()["digest"].(string)
+		if _, remembered := h.srv.countdowns.screenForDigest(hDig); remembered {
+			t.Fatalf("V2=on apiHerdrScreen must NOT cache unready screen in s.countdowns")
+		}
+		h.srv.countdowns.remember(hDig, []byte(unreadyQ1))
+		hd.setScreen(readyQ2)
+		rep2 := admin.do("POST", base+"reply", map[string]any{
+			"digest":      hDig,
+			"instance_id": "call_r4_unready",
+			"keys":        []string{"enter"},
+			"choice":      "1. Yes",
+		})
+		mustStatus(t, rep2, 409, "herdr unready cached screen must refuse 409")
+		if rep2.code() != "screen_not_ready" || len(hd.typed()) != 0 {
+			t.Fatalf("herdr replyToPaneV2 with unready cached screen must refuse screen_not_ready (0 typed), got (%q, %+v) typed=%v", rep2.code(), rep2.json(), hd.typed())
+		}
+	})
+
+	// 2. Item 3: Herdr direct fallback checks initial cursor focus BEFORE
+	//    sending navigation keys ("down") for BOTH Enter and Space sequences.
+	t.Run("Item3_HerdrDirectPreNavInitialFocusEnter", func(t *testing.T) {
+		h := newHarness(t)
+		h.srv.screenMatchV2Enabled = true
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "status": "blocked"}},
+		)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+		focus1 := strings.Join([]string{
+			"Would you like to run the following command?",
+			"",
+			"$ echo hi",
+			"",
+			"› 1. Yes, proceed (y)",
+			"  2. Yes, and don't ask again",
+			"  3. No, and tell Codex what to do differently (esc)",
+			"",
+			"Press enter to confirm or esc to cancel",
+		}, "\n")
+		focus2 := strings.Replace(strings.Replace(focus1, "› 1. Yes, proceed (y)", "  1. Yes, proceed (y)", 1), "  2. Yes, and don't ask again", "› 2. Yes, and don't ask again", 1)
+		execLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_r4_nav","name":"exec_command","arguments":"{\"cmd\":\"echo hi\"}"}}`+"\n", ts)
+		codexSID := "99999999-1111-4111-8111-111111111103"
+		codexInstanceLogMu.Lock()
+		prevLog := codexInstanceLogHook
+		prevFront := codexFrontHook
+		codexInstanceLogHook = func(context.Context, *term.Session, string, string) ([]byte, bool) {
+			return []byte(execLog), true
+		}
+		codexFrontHook = func(context.Context, *term.Session, string, string) *convoProc {
+			return &convoProc{
+				agent: "codex",
+				pid:   7201,
+				start: 92001,
+				fg:    true,
+				sid:   codexSID,
+				log:   "/home/dev/.codex/sessions/2026/12/19/rollout-" + codexSID + ".jsonl",
+			}
+		}
+		codexInstanceLogMu.Unlock()
+		defer func() {
+			codexInstanceLogMu.Lock()
+			codexInstanceLogHook = prevLog
+			codexFrontHook = prevFront
+			codexInstanceLogMu.Unlock()
+		}()
+
+		hd.setScreen(focus1)
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "codex focus1 screen")
+		dig, _ := r.json()["digest"].(string)
+
+		// Terminal cursor already moved to option 2 BEFORE reply runs.
+		hd.setScreen(focus2)
+		rep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      dig,
+			"instance_id": "call_r4_nav",
+			"keys":        []string{"down", "enter"},
+			"choice":      "2. Yes, and don't ask again",
+		})
+		mustStatus(t, rep, 409, "shifted initial focus before down+enter must refuse 409")
+		if rep.code() != "menu_changed" || len(hd.typed()) != 0 {
+			t.Fatalf("expected 409 menu_changed with 0 keys sent before down, got (%q, %+v) typed=%v", rep.code(), rep.json(), hd.typed())
+		}
+	})
+
+	// 2b. Item 3 (Space branch): Claude multi-select ["down", "space"] refuses
+	//     with 409 menu_changed and 0 keys sent when focus already shifted.
+	t.Run("Item3_HerdrDirectPreNavInitialFocusSpace", func(t *testing.T) {
+		h := newHarness(t)
+		h.srv.screenMatchV2Enabled = true
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "claude", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "claude", "status": "blocked"}},
+		)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+		multi1 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────",
+			"←  ☐ Features  ✔ Submit  →",
+			"Pick features:",
+			"❯ 1. [ ] Alpha",
+			"  2. [ ] Beta",
+			"  3. [ ] Gamma",
+			"  Submit",
+			"Space to toggle · Enter to select · Esc to cancel",
+		}, "\n")
+		multi2 := strings.Replace(strings.Replace(multi1, "❯ 1. [ ] Alpha", "  1. [ ] Alpha", 1), "  2. [ ] Beta", "❯ 2. [ ] Beta", 1)
+		multiLog := `{"type":"assistant","cwd":"/work/repo","message":{"content":[{"type":"tool_use","id":"toolu_r4_space_nav","name":"AskUserQuestion","input":{"questions":[{"header":"Features","question":"Pick features:","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"},{"label":"Gamma"}]}]}}]}}` + "\n"
+		claudeSID := "99999999-1111-4111-8111-111111111104"
+
+		notifyTimingMu.Lock()
+		prevProbe := herdrReplyProbeHook
+		herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+			return herdrClaudeProbeResult{
+				fgClaude: &convoProc{
+					agent: "claude",
+					pid:   7301,
+					start: 93001,
+					fg:    true,
+					sid:   claudeSID,
+					log:   "/home/dev/.claude/projects/-repo/" + claudeSID + ".jsonl",
+				},
+				logBytes: []byte(multiLog),
+				logOK:    true,
+				logSize:  int64(len(multiLog)),
+			}, true
+		}
+		notifyTimingMu.Unlock()
+		defer func() {
+			notifyTimingMu.Lock()
+			herdrReplyProbeHook = prevProbe
+			notifyTimingMu.Unlock()
+		}()
+
+		hd.setScreen(multi1)
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "claude multi1 screen")
+		dig, _ := r.json()["digest"].(string)
+
+		hd.setScreen(multi2)
+		rep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      dig,
+			"instance_id": "toolu_r4_space_nav",
+			"keys":        []string{"down", "space"},
+			"choice":      "2. [ ] Beta",
+		})
+		mustStatus(t, rep, 409, "shifted initial focus before down+space must refuse 409")
+		if rep.code() != "menu_changed" || len(hd.typed()) != 0 {
+			t.Fatalf("expected 409 menu_changed with 0 keys sent before down+space, got (%q, %+v) typed=%v", rep.code(), rep.json(), hd.typed())
+		}
+	})
+
+	// 3. Item 5: SSH fallback step-2 non-ExitError transport failure preserves
+	//    409 partial_sent (keys_sent=1) for BOTH free-text and down+space.
+	t.Run("Item5_SSHStep2NonExitErrorPreservesPartialSent", func(t *testing.T) {
+		// 5a: Free-text two-step send (paste -> Enter fails with non-ExitError)
+		qScreen := strings.Join([]string{
+			"Questions 1/1 (1 unanswered)",
+			"Which env?",
+			"",
+			"  1. Staging",
+			"› 2. None of the above",
+			"",
+			"tab to add notes | enter to submit answer | esc to interrupt",
+		}, "\n")
+		qLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_r4_step2","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"Which env?\"}]}"}}`+"\n", ts)
+		f := newPhase4ReplyFixture(t, "codex", "99999999-1111-4111-8111-111111111105", false, nil, qScreen, qLog)
+		f.env.srv.screenMatchV2Enabled = true
+
+		st, scr := f.call("screen", f.basePayload())
+		if st != http.StatusOK {
+			t.Fatalf("screen = (%d, %+v)", st, scr)
+		}
+
+		var sendStep atomic.Int32
+		f.env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				switch {
+				case strings.Contains(cmd, "corral-send-"):
+					_, _ = io.Copy(io.Discard, ch)
+					n := sendStep.Add(1)
+					if n == 2 {
+						// Close channel without sending exit-status -> non-*sshx.ExitError.
+						return
+					}
+				case strings.Contains(cmd, "CORRAL_LOGSNAP"):
+					_, _ = ch.Write([]byte("CORRAL_LOGSNAP\t1\t42\t100\t1\n"))
+				case strings.Contains(cmd, f.logPath):
+					_, _ = ch.Write([]byte(qLog))
+				case strings.Contains(cmd, "capture-pane") && strings.Contains(cmd, "-J"):
+					_, _ = ch.Write([]byte(fmt.Sprintf("%d\n%s%s", len(qScreen), qScreen, qScreen)))
+				case strings.Contains(cmd, "capture-pane"):
+					_, _ = ch.Write([]byte(qScreen))
+				default:
+					_, _ = ch.Write([]byte("tmux=%0 99 /dev/pts/1\x00panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + f.sid + "\nlog=" + f.logPath + "\nagent=codex\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"))
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+
+		p := f.basePayload()
+		p["digest"] = scr["digest"]
+		p["instance_id"] = "call_r4_step2"
+		p["text"] = "custom"
+		st, rep := f.call("reply", p)
+		if st != http.StatusConflict || rep["error"] != "partial_sent" {
+			t.Fatalf("step-2 non-ExitError on SSH free-text must return 409 partial_sent, got (%d, %+v)", st, rep)
+		}
+		extra, _ := rep["extra"].(map[string]any)
+		if gotKS, _ := extra["keys_sent"].(float64); int(gotKS) != 1 {
+			t.Fatalf("expected extra.keys_sent=1 on partial_sent, got %+v", rep)
+		}
+
+		// 5b: Space two-step send (down -> space fails with non-ExitError)
+		multi1 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────",
+			"←  ☐ Features  ✔ Submit  →",
+			"Pick features:",
+			"❯ 1. [ ] Alpha",
+			"  2. [ ] Beta",
+			"  Submit",
+			"Space to toggle · Enter to select · Esc to cancel",
+		}, "\n")
+		multi2 := strings.Replace(strings.Replace(multi1, "❯ 1. [ ] Alpha", "  1. [ ] Alpha", 1), "  2. [ ] Beta", "❯ 2. [ ] Beta", 1)
+		multiLog := `{"type":"assistant","cwd":"/work/repo","message":{"content":[{"type":"tool_use","id":"toolu_r4_step2_space","name":"AskUserQuestion","input":{"questions":[{"header":"Features","question":"Pick features:","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}}]}}` + "\n"
+		fSp := newPhase4ReplyFixture(t, "claude", "99999999-1111-4111-8111-111111111107", false, nil, multi1, multiLog)
+		fSp.env.srv.screenMatchV2Enabled = true
+		st, scrSp := fSp.call("screen", fSp.basePayload())
+		if st != http.StatusOK {
+			t.Fatalf("space screen = (%d, %+v)", st, scrSp)
+		}
+		var spStep atomic.Int32
+		fSp.env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				switch {
+				case strings.Contains(cmd, "corral-send-"):
+					_, _ = io.Copy(io.Discard, ch)
+					if spStep.Add(1) == 2 {
+						return
+					}
+				case strings.Contains(cmd, "CORRAL_LOGSNAP"):
+					_, _ = ch.Write([]byte("CORRAL_LOGSNAP\t1\t42\t100\t1\n"))
+				case strings.Contains(cmd, fSp.logPath):
+					_, _ = ch.Write([]byte(multiLog))
+				case strings.Contains(cmd, "capture-pane") && strings.Contains(cmd, "-J"):
+					_, _ = ch.Write([]byte(fmt.Sprintf("%d\n%s%s", len(multi1), multi1, multi1)))
+				case strings.Contains(cmd, "capture-pane"):
+					if spStep.Load() >= 1 {
+						_, _ = ch.Write([]byte(multi2))
+					} else {
+						_, _ = ch.Write([]byte(multi1))
+					}
+				default:
+					_, _ = ch.Write([]byte("tmux=%0 99 /dev/pts/1\x00panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + fSp.sid + "\nlog=" + fSp.logPath + "\nagent=claude\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"))
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		pSp := fSp.basePayload()
+		pSp["digest"] = scrSp["digest"]
+		pSp["instance_id"] = "toolu_r4_step2_space"
+		pSp["keys"] = []string{"down", "space"}
+		pSp["choice"] = "2. [ ] Beta"
+		st, repSp := fSp.call("reply", pSp)
+		if st != http.StatusConflict || repSp["error"] != "partial_sent" {
+			t.Fatalf("step-2 non-ExitError on SSH down+space must return 409 partial_sent, got (%d, %+v)", st, repSp)
+		}
+		extraSp, _ := repSp["extra"].(map[string]any)
+		if gotKS, _ := extraSp["keys_sent"].(float64); int(gotKS) != 1 {
+			t.Fatalf("expected extra.keys_sent=1 on space partial_sent, got %+v", repSp)
+		}
+	})
+
+	// 4. Item 6: SSH VerifyFinalScreenWithReader genuinely re-reads the screen
+	//    on attempt 2 when attempt 1 observes log growth, and builds finalGate
+	//    from attempt 2's fresh screen digest.
+	t.Run("Item6_SSHVerifyFinalReReadsScreenOnAttempt2", func(t *testing.T) {
+		screenA := strings.Join([]string{
+			"• Working (1s)",
+			"",
+			"Would you like to run the following command?",
+			"",
+			"$ echo version-A",
+			"",
+			"› 1. Yes, proceed (y)",
+			"  2. No, and tell Codex what to do differently (esc)",
+			"",
+			"Press enter to confirm or esc to cancel",
+		}, "\n")
+		screenB := strings.Join([]string{
+			"• Working (2s)",
+			"",
+			"Would you like to run the following command?",
+			"",
+			"$ echo version-A",
+			"",
+			"› 1. Yes, proceed (y)",
+			"  2. No, and tell Codex what to do differently (esc)",
+			"",
+			"Press enter to confirm or esc to cancel",
+		}, "\n")
+		_, digA, _ := screenOf([]byte(screenA))
+		_, digB, _ := screenOf([]byte(screenB))
+		if digA == digB {
+			t.Fatal("test screens must have distinct digests")
+		}
+		execLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_r4_retry","name":"exec_command","arguments":"{\"cmd\":\"echo version-A\"}"}}`+"\n", ts)
+		f := newPhase4ReplyFixture(t, "codex", "99999999-1111-4111-8111-111111111106", false, nil, screenA, execLog)
+		f.env.srv.screenMatchV2Enabled = true
+
+		st, scr := f.call("screen", f.basePayload())
+		if st != http.StatusOK {
+			t.Fatalf("screen = (%d, %+v)", st, scr)
+		}
+
+		var snapCalls atomic.Int32
+		var liveCaptures atomic.Int32
+		var sendMu sync.Mutex
+		var lastSendCmd string
+		f.env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				switch {
+				case strings.Contains(cmd, "corral-send-"):
+					_, _ = io.Copy(io.Discard, ch)
+					sendMu.Lock()
+					lastSendCmd = cmd
+					sendMu.Unlock()
+					f.sshSendCalls.Add(1)
+				case strings.Contains(cmd, "CORRAL_LOGSNAP"):
+					// Calls 1-2: initial atomicOK (100, 100).
+					// Call 3: VerifyFinal attempt 1 curBefore (100).
+					// Call 4: VerifyFinal attempt 1 curAfter (120 -> triggers retry!).
+					// Calls 5-6: VerifyFinal attempt 2 curBefore & curAfter (120, 120 -> passes!).
+					n := snapCalls.Add(1)
+					off := 100
+					if n >= 4 {
+						off = 120
+					}
+					_, _ = ch.Write([]byte(fmt.Sprintf("CORRAL_LOGSNAP\t1\t42\t%d\t1\n", off)))
+				case strings.Contains(cmd, f.logPath):
+					_, _ = ch.Write([]byte(execLog))
+				case strings.Contains(cmd, "capture-pane") && strings.Contains(cmd, "-J"):
+					_, _ = ch.Write([]byte(fmt.Sprintf("%d\n%s%s", len(screenA), screenA, screenA)))
+				case strings.Contains(cmd, "capture-pane"):
+					// Capture 1: initial atomicOK -> screenA.
+					// Capture 2: VerifyFinal attempt 1 -> screenA.
+					// Capture 3: VerifyFinal attempt 2 -> screenB!
+					c := liveCaptures.Add(1)
+					if c >= 3 {
+						_, _ = ch.Write([]byte(screenB))
+					} else {
+						_, _ = ch.Write([]byte(screenA))
+					}
+				default:
+					_, _ = ch.Write([]byte("tmux=%0 99 /dev/pts/1\x00panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + f.sid + "\nlog=" + f.logPath + "\nagent=codex\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"))
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+
+		p := f.basePayload()
+		p["digest"] = scr["digest"]
+		p["instance_id"] = "call_r4_retry"
+		p["keys"] = []string{"enter"}
+		p["choice"] = "1. Yes, proceed (y)"
+		st, rep := f.call("reply", p)
+		if st != http.StatusOK || f.sshSendCalls.Load() != 1 {
+			t.Fatalf("attempt 2 retry with fresh screen should succeed, got (%d, %+v) sends=%d", st, rep, f.sshSendCalls.Load())
+		}
+		if liveCaptures.Load() < 3 {
+			t.Fatalf("expected live screen re-captured on attempt 2 (>=3 captures total), got %d", liveCaptures.Load())
+		}
+		sendMu.Lock()
+		gotCmd := lastSendCmd
+		sendMu.Unlock()
+		if !strings.Contains(gotCmd, digB) || strings.Contains(gotCmd, digA) {
+			t.Fatalf("finalGate must use attempt 2 fresh digest (%s), not stale digest (%s)", digB, digA)
+		}
+	})
+}

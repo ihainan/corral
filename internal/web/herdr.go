@@ -4097,7 +4097,7 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		writeHerdrError(w, err)
 		return
 	}
-	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
+	if !agyPane && !s.isDevinHerdrPane(sess.ID, pane) && !s.screenMatchV2On() {
 		s.countdowns.remember(digest, []byte(full))
 	}
 	// Shown with the lines the terminal wrapped joined (see unwrapScreen);
