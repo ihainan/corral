@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:ea966cd0d12b -->
+<!-- i18n-source: docs/configuration.md sha256:cfdcf6e17041 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -207,7 +207,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
 | `CORRAL_DEVIN_APPROVAL_OPEN` | `on` | `on`/`true`/`1` 或 `off`/`false`/`0`。控制精确白名单中的 Devin CLI 版本（`3000.17.20`）是否允许在用户已明确开启「由 Corral 处理 Devin 命令审批」并安装钩子的主机上开放结构化审批。设为 `0`/`false`/`off` 可在验收或巡检期间保持关闭；无论此开关为何值，未在白名单中的版本均不会自动开放。 | 否 |
-| `CORRAL_SCREEN_MATCH_V2` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。针对残缺画面与历史误认的解析器安全收紧在 Go、`steadyAwk` 与前端默认生效，即使保持 `off` 同样有效。启用 `CORRAL_SCREEN_MATCH_V2` 当前会在审批回执中保留原始工具调用编号，并作为后续第 2 版调用编号发送门禁切换的按需灰度开关；保持 `off` 时维持原有基线行为。 | 否 |
+| `CORRAL_SCREEN_MATCH_V2` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。针对残缺画面与历史误认的解析器安全收紧在 Go、`steadyAwk` 与前端默认生效，即使保持 `off` 同样有效。启用 `CORRAL_SCREEN_MATCH_V2` 后，Claude Code 与 Codex 的审批/提问卡片将切换为逐字 `call_id` / `tool_use_id` 绑定与 `CheckDialogReady` 屏幕就绪校验，按键发送走主机侧 `call:` 门禁（发键前在窗格锁下快照 `logCursor` 用于日志终态回执核对，并支持经过校验的 SSH/herdr 回退路径），缺失或存在歧义调用编号的弹窗将默认降级为终端只读提示（拒绝网页代发按键并返回 `409 approval_terminal_only`）；保持 `off` 时维持原有基线行为。 | 否 |
 
 ## 已退出的智能体
 

@@ -164,6 +164,7 @@ func ActionCapForGate(gate string) string {
 	case strings.HasPrefix(gate, "reply:"),
 		strings.HasPrefix(gate, "replycd:"),
 		strings.HasPrefix(gate, "sem:"),
+		strings.HasPrefix(gate, "call:"),
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "areply:"),
@@ -286,6 +287,12 @@ type parsedGate struct {
 	semState         string
 	semInstanceID    string
 	semBad           bool
+	callGate         bool
+	callAgent        string
+	callSID          string
+	callID           string
+	stepWant         string
+	callBad          bool
 	approvalDisabled bool
 }
 
@@ -376,6 +383,9 @@ func parseGate(raw string) parsedGate {
 	if strings.HasPrefix(g.gate, "sem:") {
 		parseSemGate(g.gate, &g)
 	}
+	if strings.HasPrefix(g.gate, "call:") {
+		parseCallGate(g.gate, &g)
+	}
 	return g
 }
 
@@ -433,6 +443,8 @@ type gatedRun struct {
 
 	// Semantic gate and refusal evidence state.
 	curSem             *convo.PromptSemantic
+	callReady          convo.DialogReadiness
+	callLogCursor      *proto.PaneSendLogCursor
 	initialReplyScreen string
 	semRetried         bool
 	refusalStage       string
@@ -564,7 +576,7 @@ func (ps *PaneSender) Send(ctx context.Context, p proto.PaneSendParams) proto.Pa
 	if pg.approvalDisabled {
 		return proto.PaneSendResult{Exit: exitApprovalTerminalOnly, Stage: "pre_submit", Reason: "approval_terminal_only", ParserVersion: convo.PromptSemanticVersion}
 	}
-	if pg.menuWantBad || pg.semBad {
+	if pg.menuWantBad || pg.semBad || pg.callBad {
 		return proto.PaneSendResult{Exit: 4, Stage: "pre_submit", Reason: "bad_gate", ParserVersion: convo.PromptSemanticVersion}
 	}
 	rd := p.Read
@@ -1413,6 +1425,9 @@ func (r *gatedRun) waiting() {
 }
 
 func (r *gatedRun) checkInitialGate() int {
+	if r.pg.callGate {
+		return r.checkCallInitialGate()
+	}
 	r.waiting()
 	if r.paneMoved {
 		return exitTmuxPaneMoved
@@ -1793,6 +1808,45 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	if r.pg.gate == "" {
 		return 0, false
 	}
+	if r.pg.callGate {
+		if fc := r.checkFront(); fc.outcome != frontSame {
+			if fc.paneMoved {
+				r.refusalReason = "pane_moved"
+			} else if fc.outcome == frontUnknown {
+				r.refusalReason = "typed_check_failed"
+			} else {
+				r.refusalReason = "agent_changed"
+			}
+			return exitPartialSent, false
+		}
+		rd, cur, exitCode, reason := r.verifyCallState(false)
+		if exitCode != 0 {
+			r.refusalReason = reason
+			return exitPartialSent, false
+		}
+		if rd.Semantic != nil {
+			r.curSem = rd.Semantic
+		}
+		if convo.ClassifyDialogKind(r.pg.callAgent, rd) != convo.V2DialogQuestion || !r.verifyCallStep(rd) {
+			r.refusalReason = "menu_changed"
+			return exitPartialSent, false
+		}
+		if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
+			r.refusalReason = "menu_changed"
+			return exitPartialSent, false
+		}
+		if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+			if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+				r.refusalReason = "menu_changed"
+				return exitPartialSent, false
+			}
+		}
+		if !r.checkAndAdvanceCallCursor(cur, 1, true) {
+			r.refusalReason = "log_rotated"
+			return exitPartialSent, false
+		}
+		return 0, false
+	}
 	r.waiting()
 	if r.paneMoved {
 		return exitTmuxPaneMoved, false
@@ -2169,6 +2223,11 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	}
 
 	if r.ls.isKeys {
+		if r.pg.callGate {
+			return r.runCallKeys(func(ctx context.Context, k string) error {
+				return r.tmuxSendKey(ctx, k)
+			})
+		}
 		if r.pg.sem {
 			return r.runSemKeys(func(ctx context.Context, k string) error {
 				return r.tmuxSendKey(ctx, k)
@@ -2281,6 +2340,32 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
 			}
 		}
+		if r.pg.callGate {
+			rd, cur, exitCode, reason := r.verifyCallState(false)
+			if exitCode != 0 {
+				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
+			}
+			if rd.Semantic != nil {
+				r.curSem = rd.Semantic
+			}
+			if !r.verifyCallStep(rd) {
+				return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+			}
+			if !r.ls.noenter {
+				if convo.ClassifyDialogKind(r.pg.callAgent, rd) != convo.V2DialogQuestion {
+					return r.refusalResult(21, "pre_submit", 0, 0, "menu_unreadable", r.curSem)
+				}
+				if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
+					return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+				}
+				if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+						return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+					}
+				}
+			}
+			r.callLogCursor = cur
+		}
 		if r.pg.sem {
 			defer func() {
 				if r.wroteToTerminal {
@@ -2329,6 +2414,32 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
 			}
 		}
+		if r.pg.callGate {
+			rd, cur, exitCode, reason := r.verifyCallState(false)
+			if exitCode != 0 {
+				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
+			}
+			if rd.Semantic != nil {
+				r.curSem = rd.Semantic
+			}
+			if !r.verifyCallStep(rd) {
+				return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+			}
+			if !r.ls.noenter {
+				if convo.ClassifyDialogKind(r.pg.callAgent, rd) != convo.V2DialogQuestion {
+					return r.refusalResult(21, "pre_submit", 0, 0, "menu_unreadable", r.curSem)
+				}
+				if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
+					return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+				}
+				if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+						return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+					}
+				}
+			}
+			r.callLogCursor = cur
+		}
 		r.boxBefore()
 		if r.paneMoved {
 			return r.refusalResult(exitTmuxPaneMoved, "pre_submit", 0, 0, "pane_moved", nil)
@@ -2359,25 +2470,38 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 
 	if r.ls.noenter {
 		out, rc := r.readFinalScreen()
-		return proto.PaneSendResult{Exit: rc, Out: out}
+		return proto.PaneSendResult{Exit: rc, Out: out, LogCursor: r.callLogCursor}
 	}
 
 	r.pasted()
 	if r.paneMoved {
+		if r.pg.callGate {
+			return r.refusalResult(exitPartialSent, "after_type", 0, 1, "pane_moved", r.curSem)
+		}
 		return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
 	}
 	if r.checkFailed {
+		if r.pg.callGate {
+			return r.refusalResult(exitPartialSent, "after_type", 0, 1, "typed_check_failed", r.curSem)
+		}
 		return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
 	}
 	if code, _ := r.gateEnter(false); code != 0 {
 		if code == exitCheckFailedTyped {
 			return r.refusalResult(code, "after_type", 0, 0, "typed_check_failed", nil)
 		}
+		if code == exitPartialSent {
+			return r.refusalResult(exitPartialSent, "before_enter", 0, 1, r.refusalReason, r.curSem)
+		}
 		return proto.PaneSendResult{Exit: code}
 	}
 
 	if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
-		return r.frontRefusalResult(fc, "before_enter", 0, 0, nil)
+		ks := 0
+		if r.pg.callGate {
+			ks = 1
+		}
+		return r.frontRefusalResult(fc, "before_enter", 0, ks, r.curSem)
 	}
 	submitKey := "Enter"
 	if r.ls.tabsend {
@@ -2394,11 +2518,19 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	}
 	out, rc := r.readFinalScreen()
 	rc, stage := afterEnterRead(rc)
-	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out}
+	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out, LogCursor: r.callLogCursor}
 }
 
 func (r *gatedRun) runHerdr() proto.PaneSendResult {
 	if r.ls.isKeys {
+		if r.pg.callGate {
+			return r.runCallKeys(func(ctx context.Context, k string) error {
+				if k == "shift+tab" {
+					return r.herdrSendText(ctx, "\x1b[Z")
+				}
+				return r.herdrSendKeys(ctx, []string{k})
+			})
+		}
 		if r.pg.sem {
 			return r.runSemKeys(func(ctx context.Context, k string) error {
 				if k == "shift+tab" {
@@ -2504,6 +2636,32 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
 			}
 		}
+		if r.pg.callGate {
+			rd, cur, exitCode, reason := r.verifyCallState(false)
+			if exitCode != 0 {
+				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
+			}
+			if rd.Semantic != nil {
+				r.curSem = rd.Semantic
+			}
+			if !r.verifyCallStep(rd) {
+				return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+			}
+			if !r.ls.noenter {
+				if convo.ClassifyDialogKind(r.pg.callAgent, rd) != convo.V2DialogQuestion {
+					return r.refusalResult(21, "pre_submit", 0, 0, "menu_unreadable", r.curSem)
+				}
+				if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
+					return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+				}
+				if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+						return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+					}
+				}
+			}
+			r.callLogCursor = cur
+		}
 		if r.pg.sem {
 			defer func() {
 				if r.wroteToTerminal {
@@ -2531,6 +2689,32 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
 			}
 		}
+		if r.pg.callGate {
+			rd, cur, exitCode, reason := r.verifyCallState(false)
+			if exitCode != 0 {
+				return r.refusalResult(exitCode, "pre_submit", 0, 0, reason, r.curSem)
+			}
+			if rd.Semantic != nil {
+				r.curSem = rd.Semantic
+			}
+			if !r.verifyCallStep(rd) {
+				return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+			}
+			if !r.ls.noenter {
+				if convo.ClassifyDialogKind(r.pg.callAgent, rd) != convo.V2DialogQuestion {
+					return r.refusalResult(21, "pre_submit", 0, 0, "menu_unreadable", r.curSem)
+				}
+				if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
+					return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+				}
+				if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+						return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+					}
+				}
+			}
+			r.callLogCursor = cur
+		}
 		r.boxBefore()
 		if r.checkFailed {
 			return r.refusalResult(exitCheckFailed, "pre_submit", 0, 0, "check_failed", nil)
@@ -2555,16 +2739,22 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 
 	if r.ls.noenter {
 		out, rc := r.readFinalScreen()
-		return proto.PaneSendResult{Exit: rc, Out: out}
+		return proto.PaneSendResult{Exit: rc, Out: out, LogCursor: r.callLogCursor}
 	}
 
 	r.pasted()
 	if r.checkFailed {
+		if r.pg.callGate {
+			return r.refusalResult(exitPartialSent, "after_type", 0, 1, "typed_check_failed", r.curSem)
+		}
 		return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
 	}
 	if code, _ := r.gateEnter(false); code != 0 {
 		if code == exitCheckFailedTyped {
 			return r.refusalResult(code, "after_type", 0, 0, "typed_check_failed", nil)
+		}
+		if code == exitPartialSent {
+			return r.refusalResult(exitPartialSent, "before_enter", 0, 1, r.refusalReason, r.curSem)
 		}
 		return proto.PaneSendResult{Exit: code}
 	}
@@ -2590,7 +2780,7 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 	}
 	out, rc := r.readFinalScreen()
 	rc, stage := afterEnterRead(rc)
-	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out}
+	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out, LogCursor: r.callLogCursor}
 }
 
 // isHerdrUnsupportedKeyErr reports whether err is an explicit herdr API

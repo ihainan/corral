@@ -69,10 +69,16 @@ func parseClaudePendingToolUses(jsonlData []byte) (pending []pendingToolUseItem,
 }
 
 func parseClaudePendingToolUsesMode(jsonlData []byte, verbatim bool) (pending []pendingToolUseItem, answered map[string]bool) {
+	pending, answered, _ = parseClaudePendingToolUsesWithMeta(jsonlData, verbatim, true)
+	return pending, answered
+}
+
+func parseClaudePendingToolUsesWithMeta(jsonlData []byte, verbatim, fullFromStart bool) (pending []pendingToolUseItem, answered map[string]bool, turnComplete bool) {
 	answered = make(map[string]bool)
 	seenTool := make(map[string]int) // tool_use id -> index in allTools
 	var allTools []pendingToolUseItem
 	lastCwd := ""
+	turnComplete = fullFromStart
 
 	lines := bytes.Split(jsonlData, []byte("\n"))
 	for _, rawLine := range lines {
@@ -99,6 +105,7 @@ func parseClaudePendingToolUsesMode(jsonlData []byte, verbatim bool) (pending []
 		// make the current one ambiguous.
 		if r.Type == "user" && !r.IsMeta && !r.IsCompactSummary && claudeHumanText(r.Message.Content) {
 			allTools, seenTool = nil, make(map[string]int)
+			turnComplete = true
 			continue
 		}
 		var blocks []claudeBlock
@@ -153,7 +160,7 @@ func parseClaudePendingToolUsesMode(jsonlData []byte, verbatim bool) (pending []
 			pending = append(pending, item)
 		}
 	}
-	return pending, answered
+	return pending, answered, turnComplete
 }
 
 // ContainsStrictToolResult parses each complete, newline-terminated JSONL line

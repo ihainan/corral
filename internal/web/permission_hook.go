@@ -4354,10 +4354,14 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			} else if isDeny {
 				rpcVerdict = store.ReceiptVerdictDenied
 			}
+			rpcInstanceID := lookup.req.ID
+			if s.screenMatchV2On() && lookup.req.ToolUseID != "" {
+				rpcInstanceID = lookup.req.ToolUseID
+			}
 			savedReceipt, _, recErr = s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{
 				Pane:           rpcPane,
 				AgentSession:   rpcAgentSession,
-				InstanceID:     lookup.req.ID,
+				InstanceID:     rpcInstanceID,
 				ToolName:       lookup.req.ToolName,
 				Command:        receiptCmd,
 				ChoiceKey:      decideParams.Behavior,

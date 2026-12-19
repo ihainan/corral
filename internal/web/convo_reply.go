@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -81,7 +82,9 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	// (Shown with the lines the terminal wrapped joined; its digest that of
 	// the screen as the host reads it before an answer's keys.)
 	_, digest, _ := screenOf(shown)
-	s.countdowns.remember(digest, shown)
+	if !(s.screenMatchV2On() && (agent == "claude" || agent == "codex")) {
+		s.countdowns.remember(digest, shown)
+	}
 	text, _, cut := screenOf([]byte(joined))
 	resp := map[string]any{"text": text, "digest": digest, "cut": cut}
 	if s.attachReadonlyApprovalFieldsWithIdentity(ctx, sess, pane, agent, logPath, cwd, readonlyApprovalIdentity{
@@ -90,6 +93,137 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 		Start:     start,
 		ForScreen: true,
 	}, resp) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if s.screenMatchV2On() && (agent == "claude" || agent == "codex") {
+		if agent == "claude" {
+			if s.corraldNeedsOwnDraftUpdate(sess) {
+				resp["own_draft_corrald_outdated"] = true
+			}
+			if s.corraldSemanticNeedsOwnDraftUpdate(sess) {
+				resp["own_draft_corrald_sem_outdated"] = true
+			}
+		}
+		rd := convo.CheckDialogReady(agent, string(shown))
+		if !rd.Ready {
+			resp["screen_not_ready"] = true
+			if rd.Reason != "" {
+				resp["screen_not_ready_reason"] = rd.Reason
+			}
+			if agent == "codex" {
+				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		s.countdowns.remember(digest, shown)
+		degradeReadonly := func(roReason string) {
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = roReason
+			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, string(shown))
+		}
+		if normalizeRealSID(sid) == "" || strings.TrimSpace(logPath) == "" {
+			if agent == "codex" {
+				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+			}
+			degradeReadonly("missing_call_id")
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		if agent == "codex" {
+			cxMatch, _, ok := s.resolveCodexCallV2Expanded(ctx, sess, pane, logPath, string(shown))
+			if !ok {
+				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+				degradeReadonly("missing_call_id")
+			} else {
+				switch cxMatch.Status {
+				case convo.InstanceOK:
+					if cxMatch.CallID != "" {
+						if !s.confirmConvoScreenDigestUnchanged(ctx, sess, pane, socket, digest) {
+							s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+							resp["screen_not_ready"] = true
+							resp["screen_not_ready_reason"] = "screen_changed"
+							break
+						}
+						s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), string(shown), cxMatch.CallID)
+						resp["instance_id"] = cxMatch.CallID
+						resp["instance_status"] = cxMatch.Status
+						if cxMatch.Cmd != "" {
+							resp["log_command"] = cxMatch.Cmd
+						}
+					} else {
+						s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+						degradeReadonly("missing_call_id")
+					}
+				case convo.InstanceAmbiguous:
+					s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+					degradeReadonly("ambiguous_call_id")
+				default:
+					s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+					degradeReadonly("missing_call_id")
+				}
+			}
+		} else {
+			if rd.Semantic == nil || rd.Semantic.TopClipped || strings.TrimSpace(rd.Semantic.AgentType) != "" {
+				// Released subagent dialog ("· from the <type> agent") or
+				// top-clipped prompt: never bind to a main-session tool_use
+				// call; fail closed to terminal-only.
+				degradeReadonly("missing_call_id")
+			} else {
+				match, rdEnriched, ok := s.resolveClaudeCallV2Expanded(ctx, sess, logPath, string(shown), joined)
+				if !ok {
+					degradeReadonly("missing_call_id")
+				} else {
+					switch match.Status {
+					case convo.InstanceOK:
+						if match.ID != "" {
+							if !s.confirmConvoScreenDigestUnchanged(ctx, sess, pane, socket, digest) {
+								resp["screen_not_ready"] = true
+								resp["screen_not_ready_reason"] = "screen_changed"
+								break
+							}
+							if rdEnriched.Semantic != nil {
+								s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
+									sem:            rdEnriched.Semantic,
+									screenText:     string(shown),
+									instanceID:     match.ID,
+									instanceStatus: convo.InstanceOK,
+									toolName:       match.ToolName,
+									toolInput:      match.ToolInput,
+									toolCWD:        match.CWD,
+									toolVersion:    match.Version,
+									logPath:        logPath,
+								})
+								resp["prompt_kind"] = rdEnriched.Semantic.Kind
+								resp["prompt_content_hash"] = rdEnriched.Semantic.ContentHash
+								resp["prompt_state_hash"] = rdEnriched.Semantic.StateHash
+							}
+							resp["instance_id"] = match.ID
+							resp["instance_status"] = convo.InstanceOK
+							if kind, primary, desc := convo.ClaudeToolInputDisplay(match.ToolName, match.ToolInput); primary != "" {
+								resp["log_tool_name"] = match.ToolName
+								resp["log_command_kind"] = kind
+								resp["log_command"] = primary
+								if desc != "" {
+									resp["log_description"] = desc
+								}
+							}
+						} else {
+							degradeReadonly("missing_call_id")
+						}
+					case convo.InstanceAmbiguous:
+						degradeReadonly("ambiguous_call_id")
+					default:
+						degradeReadonly("missing_call_id")
+					}
+				}
+			}
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -493,6 +627,7 @@ func isReplyGate(gate string) bool {
 	return strings.HasPrefix(gate, "reply:") ||
 		strings.HasPrefix(gate, "replycd:") ||
 		strings.HasPrefix(gate, "sem:") ||
+		strings.HasPrefix(gate, "call:") ||
 		strings.HasPrefix(gate, "creply:") ||
 		strings.HasPrefix(gate, "preply:") ||
 		strings.HasPrefix(gate, "areply:") ||
@@ -624,7 +759,107 @@ func replyMenuTargetForScreenWith(agent string, rawScreen []byte, wantDigest str
 
 // claudeInstanceTailBytes matches corrald's window for the same check
 // (semLogTailBytes): a pending call found here is one it can verify.
-const claudeInstanceTailBytes = 512 << 10
+const (
+	claudeInstanceTailBytes = 512 << 10
+	v2ExpandedLogTailBytes  = 4 << 20
+)
+
+var (
+	convoScreenReReadMu   sync.RWMutex
+	convoScreenReReadHook func(ctx context.Context, sess *term.Session, pane, socket string) ([]byte, error)
+)
+
+// confirmConvoScreenDigestUnchanged performs the Screen1 -> Log -> Screen2
+// digest sandwich check so a stale screen capture is never paired with a
+// newer tool call written after the first capture.
+func (s *Server) confirmConvoScreenDigestUnchanged(ctx context.Context, sess *term.Session, pane, socket, wantDigest string) bool {
+	convoScreenReReadMu.RLock()
+	hook := convoScreenReReadHook
+	convoScreenReReadMu.RUnlock()
+	if hook != nil {
+		afterShown, err := hook(ctx, sess, pane, socket)
+		if err != nil {
+			return false
+		}
+		_, afterDigest, _ := screenOf(afterShown)
+		return afterDigest == wantDigest
+	}
+	if sess == nil || sess.Client() == nil {
+		return true
+	}
+	afterShown, _, err := s.execConvoScreenJoined(ctx, sess, pane, socket, nil)
+	if err != nil {
+		return false
+	}
+	_, afterDigest, _ := screenOf(afterShown)
+	return afterDigest == wantDigest
+}
+
+func (s *Server) resolveClaudeCallV2Expanded(ctx context.Context, sess *term.Session, logPath, rawScreen, joinedScreen string) (convo.ClaudeInstanceMatch, convo.DialogReadiness, bool) {
+	raw, ok := s.readClaudeInstanceLogTailBytes(ctx, sess, logPath, claudeInstanceTailBytes)
+	if !ok {
+		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, convo.DialogReadiness{}, false
+	}
+	fullFromStart := len(raw) < claudeInstanceTailBytes
+	match, rd, turnComplete := convo.ResolveClaudeCallV2WithMeta(raw, rawScreen, joinedScreen, fullFromStart)
+	if !turnComplete && !fullFromStart {
+		if expRaw, expOK := s.readClaudeInstanceLogTailBytes(ctx, sess, logPath, v2ExpandedLogTailBytes); expOK {
+			expFull := len(expRaw) < v2ExpandedLogTailBytes
+			match, rd, _ = convo.ResolveClaudeCallV2WithMeta(expRaw, rawScreen, joinedScreen, expFull)
+		}
+	}
+	return match, rd, true
+}
+
+func (s *Server) resolveCodexCallV2Expanded(ctx context.Context, sess *term.Session, pane, logPath, rawScreen string) (convo.CodexInstanceMatch, convo.DialogReadiness, bool) {
+	raw, ok := s.readCodexInstanceLogTailBytes(ctx, sess, pane, logPath, claudeInstanceTailBytes)
+	if !ok {
+		return convo.CodexInstanceMatch{Status: convo.InstanceLogUnreadable}, convo.DialogReadiness{}, false
+	}
+	fullFromStart := len(raw) < claudeInstanceTailBytes
+	match, rd, turnComplete := convo.ResolveCodexCallV2WithMeta(raw, rawScreen, fullFromStart)
+	if !turnComplete && !fullFromStart {
+		if expRaw, expOK := s.readCodexInstanceLogTailBytes(ctx, sess, pane, logPath, v2ExpandedLogTailBytes); expOK {
+			expFull := len(expRaw) < v2ExpandedLogTailBytes
+			match, rd, _ = convo.ResolveCodexCallV2WithMeta(expRaw, rawScreen, expFull)
+		}
+	}
+	return match, rd, true
+}
+
+func (s *Server) verifyClaudeCallV2Expanded(ctx context.Context, sess *term.Session, logPath, wantCallID, rawScreen, joinedScreen string) (convo.ClaudeInstanceCheck, convo.DialogReadiness, []byte, bool) {
+	raw, ok := s.readClaudeInstanceLogTailBytes(ctx, sess, logPath, claudeInstanceTailBytes)
+	if !ok {
+		return convo.ClaudeInstanceCheck{Status: convo.InstanceLogUnreadable}, convo.DialogReadiness{}, nil, false
+	}
+	fullFromStart := len(raw) < claudeInstanceTailBytes
+	chk, rd, turnComplete := convo.VerifyClaudeCallPendingV2WithMeta(raw, wantCallID, rawScreen, joinedScreen, fullFromStart)
+	if !turnComplete && !fullFromStart {
+		if expRaw, expOK := s.readClaudeInstanceLogTailBytes(ctx, sess, logPath, v2ExpandedLogTailBytes); expOK {
+			expFull := len(expRaw) < v2ExpandedLogTailBytes
+			chk, rd, _ = convo.VerifyClaudeCallPendingV2WithMeta(expRaw, wantCallID, rawScreen, joinedScreen, expFull)
+			raw = expRaw
+		}
+	}
+	return chk, rd, raw, true
+}
+
+func (s *Server) verifyCodexCallV2Expanded(ctx context.Context, sess *term.Session, pane, logPath, wantCallID, rawScreen string) (convo.CodexInstanceMatch, convo.DialogReadiness, []byte, bool) {
+	raw, ok := s.readCodexInstanceLogTailBytes(ctx, sess, pane, logPath, claudeInstanceTailBytes)
+	if !ok {
+		return convo.CodexInstanceMatch{Status: convo.InstanceLogUnreadable}, convo.DialogReadiness{}, nil, false
+	}
+	fullFromStart := len(raw) < claudeInstanceTailBytes
+	chk, rd, turnComplete := convo.VerifyCodexCallPendingV2WithMeta(raw, wantCallID, rawScreen, fullFromStart)
+	if !turnComplete && !fullFromStart {
+		if expRaw, expOK := s.readCodexInstanceLogTailBytes(ctx, sess, pane, logPath, v2ExpandedLogTailBytes); expOK {
+			expFull := len(expRaw) < v2ExpandedLogTailBytes
+			chk, rd, _ = convo.VerifyCodexCallPendingV2WithMeta(expRaw, wantCallID, rawScreen, expFull)
+			raw = expRaw
+		}
+	}
+	return chk, rd, raw, true
+}
 
 // claudeInstanceTailBytesCommand reads the last tailBytes of one Claude Code
 // session log, given as an argument (never in the script), refusing symlinks.
@@ -637,42 +872,48 @@ func claudeInstanceTailBytesCommand(logPath string, tailBytes int) string {
 
 // logFileSnapshotCommand captures file identity (dev + inode), exact byte size
 // (absolute offset), whether the byte immediately preceding size is '\n', and
-// an optional prefix seed tail (used only for Codex pre-cursor cell metadata)
-// in one remote shell call, refusing symlinks.
+// an optional prefix seed tail from ONE open file descriptor (FD 3) so stat
+// and bytes always refer to the exact same inode even under concurrent rotation.
 func logFileSnapshotCommand(logPath string, seedTailBytes int) string {
 	if seedTailBytes < 0 {
 		seedTailBytes = 0
 	}
 	script := `f=$1; seed=$2
 [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] || exit 0
-meta=$(stat -c '%d %i %s' "$f" 2>/dev/null || stat -f '%d %i %z' "$f" 2>/dev/null) || exit 0
+exec 3< "$f" 2>/dev/null || exit 0
+fdp=/dev/fd/3
+[ -e "$fdp" ] || fdp=/proc/self/fd/3
+meta=$(stat -L -c '%d %i %s' "$fdp" 2>/dev/null || stat -L -f '%d %i %z' "$fdp" 2>/dev/null) || exit 0
 set -- $meta
 [ $# -eq 3 ] || exit 0
 dev=$1; ino=$2; sz=$3
 prevnl=1
 if [ "$sz" -gt 0 ]; then
-  b=$(tail -c 1 "$f" 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \t\r\n')
+  b=$(tail -c 1 "$fdp" 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \t\r\n')
   [ "$b" = "10" ] && prevnl=1 || prevnl=0
 fi
 printf 'CORRAL_LOGSNAP\t%s\t%s\t%s\t%s\n' "$dev" "$ino" "$sz" "$prevnl"
 if [ "$seed" -gt 0 ] && [ "$sz" -gt 0 ]; then
-  tail -c "$seed" "$f" 2>/dev/null
+  tail -c "$seed" "$fdp" 2>/dev/null
 fi
 exit 0`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(logPath) + " " + strconv.Itoa(seedTailBytes)
 }
 
-// logFileReadSinceCommand verifies file identity (dev + inode), verifies size
-// >= offset and (when offset > 0) that the byte at offset-1 is '\n', then reads
-// ONLY bytes strictly at or after offset up to maxBytes. Any mismatch prints
-// CORRAL_LOGDELTA_FAIL so callers fail closed.
+// logFileReadSinceCommand opens the log ONCE on FD 3, verifies file identity
+// (dev + inode), size >= offset, and (when offset > 0) that byte[offset-1] is
+// '\n', then reads ONLY bytes strictly at or after offset up to maxBytes from
+// that same open descriptor. Any mismatch prints CORRAL_LOGDELTA_FAIL.
 func logFileReadSinceCommand(logPath, wantDev, wantInode string, offset int64, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = claudeInstanceTailBytes
 	}
 	script := `f=$1; wdev=$2; wino=$3; off=$4; lim=$5
 [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] || { printf 'CORRAL_LOGDELTA_FAIL\n'; exit 0; }
-meta=$(stat -c '%d %i %s' "$f" 2>/dev/null || stat -f '%d %i %z' "$f" 2>/dev/null) || { printf 'CORRAL_LOGDELTA_FAIL\n'; exit 0; }
+exec 3< "$f" 2>/dev/null || { printf 'CORRAL_LOGDELTA_FAIL\n'; exit 0; }
+fdp=/dev/fd/3
+[ -e "$fdp" ] || fdp=/proc/self/fd/3
+meta=$(stat -L -c '%d %i %s' "$fdp" 2>/dev/null || stat -L -f '%d %i %z' "$fdp" 2>/dev/null) || { printf 'CORRAL_LOGDELTA_FAIL\n'; exit 0; }
 set -- $meta
 if [ $# -ne 3 ] || [ "$1" != "$wdev" ] || [ "$2" != "$wino" ] || [ "$3" -lt "$off" ]; then
   printf 'CORRAL_LOGDELTA_FAIL\n'
@@ -680,7 +921,7 @@ if [ $# -ne 3 ] || [ "$1" != "$wdev" ] || [ "$2" != "$wino" ] || [ "$3" -lt "$of
 fi
 sz=$3
 if [ "$off" -gt 0 ]; then
-  b=$(tail -c +"$off" "$f" 2>/dev/null | head -c 1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \t\r\n')
+  b=$(tail -c +"$off" "$fdp" 2>/dev/null | head -c 1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \t\r\n')
   if [ "$b" != "10" ]; then
     printf 'CORRAL_LOGDELTA_FAIL\n'
     exit 0
@@ -689,7 +930,7 @@ fi
 printf 'CORRAL_LOGDELTA\t%s\n' "$sz"
 if [ "$sz" -gt "$off" ]; then
   start=$((off + 1))
-  tail -c +"$start" "$f" 2>/dev/null | head -c "$lim" 2>/dev/null
+  tail -c +"$start" "$fdp" 2>/dev/null | head -c "$lim" 2>/dev/null
 fi
 exit 0`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " +

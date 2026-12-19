@@ -62,35 +62,37 @@ var gatedInProgressPollInterval = 150 * time.Millisecond
 // gatedReq describes a single gated pane send / keypress / card-answer
 // operation previously executed directly via convoGated*Command over SSH.
 type gatedReq struct {
-	Gate              string
-	Mode              string
-	Session           string
-	TmuxSessionID     string // optional override; empty resolves from sess.CurrentTmuxSessionID()
-	TmuxServerPID     string // optional override; empty resolves from sess.CurrentTmuxServerIdentity()
-	TmuxSocket        string // optional override; empty resolves from sess.CurrentTmuxServerIdentity()
-	Pane              string
-	Socket            string
-	PID               int64
-	Start             int64
-	SID               string
-	LenSpec           string   // optional explicit length spec (e.g. "12+", "12~", "12!", "12-", "12@"); empty derives from Keys/Text
-	Keys              []string // nil = text paste mode; non-nil (including empty slice) = keys/read mode
-	Read              int
-	Text              string
-	MaxOut            int
-	Release           func() // invoked once when host execution completes
-	AwaitSlot         time.Duration
-	What              string                                                 // perf label ("send", "reply", "card", "mode", "model", "effort", "sent_enter", "model_line", ...)
-	Agent             string                                                 // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter/digit verification
-	MenuWant          string                                                 // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor / PressMenuDigitFor
-	InitialScreen     string                                                 // initial live screen captured before sending keys, used to verify the same prompt on re-read
-	InstanceID        string                                                 // optional bound Claude Code tool_use ID for atomic host-side SSH fallback verification
-	LogPath           string                                                 // optional Claude Code JSONL path for host-side sem: / SSH fallback tool_use instance verification
-	PromptKind        string                                                 // optional parsed PromptKind for sem: verification
-	PromptTool        string                                                 // optional parsed ToolName for sem: verification
-	RefusalOut        **gatedRefusalMeta                                     // optional out-parameter receiving structured corrald refusal evidence
-	ForceSSH          bool                                                   // force SSH fallback path (e.g. when host corrald lacks clipped semantic support)
-	VerifyFinalScreen func(ctx context.Context, raw []byte) *sshFinalRefusal // optional final-screen instance verifier before pressing Enter on SSH fallback
+	Gate                        string
+	Mode                        string
+	Session                     string
+	TmuxSessionID               string // optional override; empty resolves from sess.CurrentTmuxSessionID()
+	TmuxServerPID               string // optional override; empty resolves from sess.CurrentTmuxServerIdentity()
+	TmuxSocket                  string // optional override; empty resolves from sess.CurrentTmuxServerIdentity()
+	Pane                        string
+	Socket                      string
+	PID                         int64
+	Start                       int64
+	SID                         string
+	LenSpec                     string   // optional explicit length spec (e.g. "12+", "12~", "12!", "12-", "12@"); empty derives from Keys/Text
+	Keys                        []string // nil = text paste mode; non-nil (including empty slice) = keys/read mode
+	Read                        int
+	Text                        string
+	MaxOut                      int
+	Release                     func() // invoked once when host execution completes
+	AwaitSlot                   time.Duration
+	What                        string                                                                                      // perf label ("send", "reply", "card", "mode", "model", "effort", "sent_enter", "model_line", ...)
+	Agent                       string                                                                                      // optional agent hint ("claude", "codex", "agy", "devin") for unified menu Enter/digit verification
+	MenuWant                    string                                                                                      // canonical menu option target (label + scope) verified via convo.PressMenuEnterFor / PressMenuDigitFor
+	InitialScreen               string                                                                                      // initial live screen captured before sending keys, used to verify the same prompt on re-read
+	InstanceID                  string                                                                                      // optional bound Claude Code tool_use ID for atomic host-side SSH fallback verification
+	LogPath                     string                                                                                      // optional Claude Code JSONL path for host-side sem: / SSH fallback tool_use instance verification
+	PromptKind                  string                                                                                      // optional parsed PromptKind for sem: verification
+	PromptTool                  string                                                                                      // optional parsed ToolName for sem: verification
+	RefusalOut                  **gatedRefusalMeta                                                                          // optional out-parameter receiving structured corrald refusal evidence
+	LogCursorOut                **proto.PaneSendLogCursor                                                                   // optional out-parameter receiving host-snapshotted pre-send log cursor from corrald
+	ForceSSH                    bool                                                                                        // force SSH fallback path (e.g. when host corrald lacks clipped semantic support)
+	VerifyFinalScreen           func(ctx context.Context, raw []byte) *sshFinalRefusal                                      // optional final-screen instance verifier before pressing Enter on SSH fallback
+	VerifyFinalScreenWithReader func(ctx context.Context, readScreen func(context.Context) ([]byte, error)) ([]byte, error) // optional atomic Log1 -> Screen -> Log2 verifier that re-reads screen on retry
 }
 
 type sshFinalRefusal struct {
@@ -123,6 +125,31 @@ func (s *Server) corraldSupportsSemanticGateFor(sess *term.Session, clipped bool
 		return false
 	}
 	if clipped && !hello.HasFeature(proto.FeatureReplySemanticGateClipped) {
+		return false
+	}
+	if sess.CurrentPersistence() == "tmux" {
+		if !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
+			return false
+		}
+		bound := tmuxTargetOf(sess)
+		customSock := (bound.SocketPath != "" && !isDefaultTmuxSocketPath(bound.SocketPath)) || sess.CurrentTmuxSocket() != ""
+		if customSock && !hello.HasFeature(proto.FeatureTmuxCustomSocket) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) corraldSupportsCallGate(sess *term.Session) bool {
+	if s == nil || sess == nil || sess.HostID <= 0 {
+		return false
+	}
+	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "pane.answer")
+	if !ok || cl == nil || cl.Closed() {
+		return false
+	}
+	hello := cl.LastHello()
+	if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) {
 		return false
 	}
 	if sess.CurrentPersistence() == "tmux" {
@@ -182,6 +209,7 @@ func gatedCapName(gate string) string {
 	case strings.HasPrefix(gate, "reply:"),
 		strings.HasPrefix(gate, "replycd:"),
 		strings.HasPrefix(gate, "sem:"),
+		strings.HasPrefix(gate, "call:"),
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "areply:"),
@@ -304,19 +332,24 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	}
 
 	sshFallback := func() ([]byte, error) {
+		hasVerifyFinal := req.VerifyFinalScreen != nil || req.VerifyFinalScreenWithReader != nil
 		var hostInst claudeHostInstance
-		if req.VerifyFinalScreen != nil && !strings.EqualFold(req.Agent, "codex") {
+		if hasVerifyFinal && (s.screenMatchV2On() || !strings.EqualFold(req.Agent, "codex")) {
 			if _, isSub := convo.ParseReleasedSubagentInstanceID(req.InstanceID); !isSub {
-				hostInst = claudeHostInstance{ID: req.InstanceID, LogPath: req.LogPath}
+				hostInst = claudeHostInstance{ID: req.InstanceID, LogPath: req.LogPath, V2: s.screenMatchV2On()}
 				if !hostInst.valid() {
-					// Cannot atomically verify the bound Claude Code main-session
-					// tool_use instance on the host (e.g. missing log path or ID):
-					// fail closed instead of sending keys.
+					// Cannot atomically verify the bound tool_use / call_id
+					// instance on the host (e.g. missing log path or invalid ID):
+					// fail closed instead of dropping instid to empty.
+					failReason := "cannot_verify"
+					if s.screenMatchV2On() {
+						failReason = "missing_call_id"
+					}
 					if req.RefusalOut != nil {
 						*req.RefusalOut = &gatedRefusalMeta{
 							Stage:    "pre_submit",
 							KeyIndex: 1,
-							Reason:   "cannot_verify",
+							Reason:   failReason,
 							KeysSent: 0,
 						}
 					}
@@ -389,23 +422,39 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				}
 			}
 			readLiveScreen := func(pctx context.Context) (string, error) {
-				steps.Add(1)
-				scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
-				if serr != nil {
-					if isPaneMovedExit(serr) {
-						return "", errPaneForbidden
+				readOne := func(rctx context.Context) ([]byte, error) {
+					steps.Add(1)
+					scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+					if serr != nil {
+						if isPaneMovedExit(serr) {
+							return nil, errPaneForbidden
+						}
+						return nil, convo.ErrMenuUnreadable
 					}
-					return "", convo.ErrMenuUnreadable
+					return scrRes.Out, nil
 				}
-				_, dig, _ := screenOf(scrRes.Out)
+				var raw []byte
+				var err error
+				if req.VerifyFinalScreenWithReader != nil {
+					raw, err = req.VerifyFinalScreenWithReader(pctx, readOne)
+					if err != nil {
+						return "", err
+					}
+				} else {
+					raw, err = readOne(pctx)
+					if err != nil {
+						return "", err
+					}
+					if req.VerifyFinalScreen != nil {
+						if ref := req.VerifyFinalScreen(pctx, raw); ref != nil {
+							return "", ref
+						}
+					}
+				}
+				_, dig, _ := screenOf(raw)
 				freshDigest = dig
-				freshScreen = scrRes.Out
-				if req.VerifyFinalScreen != nil {
-					if ref := req.VerifyFinalScreen(pctx, freshScreen); ref != nil {
-						return "", ref
-					}
-				}
-				return string(scrRes.Out), nil
+				freshScreen = raw
+				return string(raw), nil
 			}
 			sendFinalKeys := func(pctx context.Context) error {
 				var finalGate string
@@ -535,6 +584,27 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 						}
 					}
 					enterErr = &sshx.ExitError{Status: exitPartialSent}
+				} else if s.screenMatchV2On() && keysSent > 0 {
+					d := detail
+					if d == "" {
+						if errors.Is(enterErr, sshx.ErrBusy) {
+							d = "ssh_channels_busy"
+						} else {
+							d = "send_failed"
+						}
+					}
+					if req.RefusalOut != nil {
+						region, _ := promptRegionOnlyFromScreen(refScreen)
+						*req.RefusalOut = &gatedRefusalMeta{
+							Stage:        stageName,
+							KeyIndex:     keysSent + 1,
+							Reason:       d,
+							KeysSent:     keysSent,
+							PromptRegion: region,
+							ScreenText:   string(refScreen),
+						}
+					}
+					enterErr = &sshx.ExitError{Status: exitPartialSent}
 				} else if finalRef != nil {
 					if req.RefusalOut != nil {
 						region, _ := promptRegionOnlyFromScreen(refScreen)
@@ -579,62 +649,104 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					release()
 				}()
 			}()
-			steps.Add(1)
-			scrRes, serr := sshx.Exec(ctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
-			if serr != nil {
-				err := serr
-				if isPaneMovedExit(serr) {
-					err = &sshx.ExitError{Status: exitTmuxPaneMoved}
-				} else {
-					err = &sshx.ExitError{Status: 21}
+			readCtrlUScreen := func(rctx context.Context) ([]byte, error) {
+				steps.Add(1)
+				scrRes, serr := sshx.Exec(ctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+				if serr != nil {
+					return nil, serr
 				}
-				if req.What != "" {
-					s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
-				}
-				return nil, err
+				return scrRes.Out, nil
 			}
-			freshScreen := scrRes.Out
-			if req.VerifyFinalScreen != nil {
-				if ref := req.VerifyFinalScreen(ctx, freshScreen); ref != nil {
-					if req.RefusalOut != nil {
-						region, _ := promptRegionOnlyFromScreen(ref.Screen)
-						*req.RefusalOut = &gatedRefusalMeta{
-							Stage:        "before_key",
-							KeyIndex:     1,
-							Reason:       ref.Reason,
-							KeysSent:     0,
-							PromptRegion: region,
-							ScreenText:   string(ref.Screen),
+			ctrlUGate := req.Gate
+			if req.VerifyFinalScreenWithReader != nil {
+				freshScreen, verr := req.VerifyFinalScreenWithReader(ctx, readCtrlUScreen)
+				if verr != nil {
+					var ref *sshFinalRefusal
+					if errors.As(verr, &ref) {
+						if req.RefusalOut != nil {
+							region, _ := promptRegionOnlyFromScreen(ref.Screen)
+							*req.RefusalOut = &gatedRefusalMeta{
+								Stage:        "before_key",
+								KeyIndex:     1,
+								Reason:       ref.Reason,
+								KeysSent:     0,
+								PromptRegion: region,
+								ScreenText:   string(ref.Screen),
+							}
 						}
+						err := &sshx.ExitError{Status: ref.Status}
+						if req.What != "" {
+							s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+						}
+						return nil, err
 					}
-					err := &sshx.ExitError{Status: ref.Status}
+					err := &sshx.ExitError{Status: 21}
+					if isPaneMovedExit(verr) {
+						err = &sshx.ExitError{Status: exitTmuxPaneMoved}
+					}
 					if req.What != "" {
 						s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
 					}
 					return nil, err
 				}
+				_, freshDigest, _ := screenOf(freshScreen)
+				ctrlUGate = replyGateWithDigest(req.Gate, freshDigest)
 			} else {
-				finalSem, parsed := convo.ParseClaudePromptSemantic(string(freshScreen))
-				if !parsed || !convo.IsSemanticCursorOnOwnRow(finalSem) {
-					if req.RefusalOut != nil {
-						region, _ := promptRegionOnlyFromScreen(freshScreen)
-						*req.RefusalOut = &gatedRefusalMeta{
-							Stage:        "before_key",
-							KeyIndex:     1,
-							Reason:       "state_changed",
-							KeysSent:     0,
-							PromptRegion: region,
-							ScreenText:   string(freshScreen),
-						}
+				freshScreen, serr := readCtrlUScreen(ctx)
+				if serr != nil {
+					err := serr
+					if isPaneMovedExit(serr) {
+						err = &sshx.ExitError{Status: exitTmuxPaneMoved}
+					} else {
+						err = &sshx.ExitError{Status: 21}
 					}
-					err := &sshx.ExitError{Status: 10}
 					if req.What != "" {
 						s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
 					}
 					return nil, err
 				}
+				if req.VerifyFinalScreen != nil {
+					if ref := req.VerifyFinalScreen(ctx, freshScreen); ref != nil {
+						if req.RefusalOut != nil {
+							region, _ := promptRegionOnlyFromScreen(ref.Screen)
+							*req.RefusalOut = &gatedRefusalMeta{
+								Stage:        "before_key",
+								KeyIndex:     1,
+								Reason:       ref.Reason,
+								KeysSent:     0,
+								PromptRegion: region,
+								ScreenText:   string(ref.Screen),
+							}
+						}
+						err := &sshx.ExitError{Status: ref.Status}
+						if req.What != "" {
+							s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+						}
+						return nil, err
+					}
+				} else {
+					finalSem, parsed := convo.ParseClaudePromptSemantic(string(freshScreen))
+					if !parsed || !convo.IsSemanticCursorOnOwnRow(finalSem) {
+						if req.RefusalOut != nil {
+							region, _ := promptRegionOnlyFromScreen(freshScreen)
+							*req.RefusalOut = &gatedRefusalMeta{
+								Stage:        "before_key",
+								KeyIndex:     1,
+								Reason:       "state_changed",
+								KeysSent:     0,
+								PromptRegion: region,
+								ScreenText:   string(freshScreen),
+							}
+						}
+						err := &sshx.ExitError{Status: 10}
+						if req.What != "" {
+							s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+						}
+						return nil, err
+					}
+				}
 			}
-			cmd := convoGatedWithTmuxAndInstance(req.Gate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines, tmuxTarget, hostInst)
+			cmd := convoGatedWithTmuxAndInstance(ctrlUGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec, req.Keys, readLines, tmuxTarget, hostInst)
 			steps.Add(1)
 			out, err := execGatedSSH(ctx, cmd, req.Text, steps.Done)
 			var hostExitErr *sshx.ExitError
@@ -656,6 +768,319 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					}
 					err = &sshx.ExitError{Status: mapped}
 				}
+			}
+			if req.What != "" {
+				s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+			}
+			return out, err
+		}
+		isSpaceReply := s.screenMatchV2On() && lenSpec == "keys" && isReplyGate(req.Gate) && keysHasSpace(req.Keys) && hasVerifyFinal
+		if isSpaceReply {
+			var steps sync.WaitGroup
+			steps.Add(1)
+			defer func() {
+				steps.Done()
+				go func() {
+					steps.Wait()
+					release()
+				}()
+			}()
+			spaceIdx := -1
+			for i, k := range req.Keys {
+				if k == "Space" || k == "space" || k == " " {
+					spaceIdx = i
+					break
+				}
+			}
+			keysSent := 0
+			if spaceIdx > 0 {
+				navKeys := req.Keys[:spaceIdx]
+				navCmd := convoGatedWithTmuxAndInstance(stripReplyGateTarget(req.Gate), req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", navKeys, 0, tmuxTarget, hostInst)
+				steps.Add(1)
+				navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
+				if navErr != nil {
+					if req.What != "" {
+						s.perfGatedVia(req.What, "ssh", t0, navErr, sess.HostID)
+					}
+					return navOut, navErr
+				}
+				for _, k := range navKeys {
+					if k != "pause" {
+						keysSent++
+					}
+				}
+				if !gatedSleep(ctx, 50*time.Millisecond) {
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{Stage: "before_key", KeyIndex: keysSent + 1, Reason: "canceled", KeysSent: keysSent}
+					}
+					return nil, &sshx.ExitError{Status: exitPartialSent}
+				}
+			}
+			readSpaceScreen := func(rctx context.Context) ([]byte, error) {
+				steps.Add(1)
+				scrRes, serr := sshx.Exec(ctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+				if serr != nil {
+					return nil, serr
+				}
+				return scrRes.Out, nil
+			}
+			var freshScreen []byte
+			if req.VerifyFinalScreenWithReader != nil {
+				var verr error
+				freshScreen, verr = req.VerifyFinalScreenWithReader(ctx, readSpaceScreen)
+				if verr != nil {
+					var ref *sshFinalRefusal
+					if errors.As(verr, &ref) {
+						status := ref.Status
+						if keysSent > 0 {
+							status = exitPartialSent
+						}
+						if req.RefusalOut != nil {
+							region, _ := promptRegionOnlyFromScreen(ref.Screen)
+							*req.RefusalOut = &gatedRefusalMeta{
+								Stage:        "before_key",
+								KeyIndex:     keysSent + 1,
+								Reason:       ref.Reason,
+								KeysSent:     keysSent,
+								PromptRegion: region,
+								ScreenText:   string(ref.Screen),
+							}
+						}
+						return nil, &sshx.ExitError{Status: status}
+					}
+					status := 21
+					reason := "menu_unreadable"
+					if isPaneMovedExit(verr) {
+						status = exitTmuxPaneMoved
+						reason = "pane_moved"
+					} else if errors.Is(verr, sshx.ErrBusy) {
+						reason = "ssh_channels_busy"
+					}
+					if keysSent > 0 {
+						if req.RefusalOut != nil {
+							*req.RefusalOut = &gatedRefusalMeta{Stage: "before_key", KeyIndex: keysSent + 1, Reason: reason, KeysSent: keysSent}
+						}
+						return nil, &sshx.ExitError{Status: exitPartialSent}
+					}
+					return nil, &sshx.ExitError{Status: status}
+				}
+			} else {
+				var serr error
+				freshScreen, serr = readSpaceScreen(ctx)
+				if serr != nil {
+					status := 21
+					reason := "menu_unreadable"
+					if isPaneMovedExit(serr) {
+						status = exitTmuxPaneMoved
+						reason = "pane_moved"
+					} else if errors.Is(serr, sshx.ErrBusy) {
+						reason = "ssh_channels_busy"
+					}
+					if keysSent > 0 {
+						if req.RefusalOut != nil {
+							*req.RefusalOut = &gatedRefusalMeta{Stage: "before_key", KeyIndex: keysSent + 1, Reason: reason, KeysSent: keysSent}
+						}
+						return nil, &sshx.ExitError{Status: exitPartialSent}
+					}
+					return nil, &sshx.ExitError{Status: status}
+				}
+				if ref := req.VerifyFinalScreen(ctx, freshScreen); ref != nil {
+					status := ref.Status
+					if keysSent > 0 {
+						status = exitPartialSent
+					}
+					if req.RefusalOut != nil {
+						region, _ := promptRegionOnlyFromScreen(ref.Screen)
+						*req.RefusalOut = &gatedRefusalMeta{
+							Stage:        "before_key",
+							KeyIndex:     keysSent + 1,
+							Reason:       ref.Reason,
+							KeysSent:     keysSent,
+							PromptRegion: region,
+							ScreenText:   string(ref.Screen),
+						}
+					}
+					return nil, &sshx.ExitError{Status: status}
+				}
+			}
+			_, freshDigest, _ := screenOf(freshScreen)
+			finalGate := replyGateWithDigest(req.Gate, freshDigest)
+			cmd := convoGatedWithTmuxAndInstance(finalGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", req.Keys[spaceIdx:], readLines, tmuxTarget, hostInst)
+			steps.Add(1)
+			out, err := execGatedSSH(ctx, cmd, "", steps.Done)
+			if err != nil && keysSent > 0 {
+				detail := "send_failed"
+				var hostExitErr *sshx.ExitError
+				switch {
+				case errors.Is(err, sshx.ErrBusy):
+					detail = "ssh_channels_busy"
+				case errors.As(err, &hostExitErr) && hostExitErr.Status != 0:
+					detail = "screen_changed"
+					switch hostExitErr.Status {
+					case exitTmuxPaneMoved:
+						detail = "pane_moved"
+					case 25:
+						detail = "instance_changed"
+					case 26:
+						detail = "instance_not_found"
+					case 3:
+						detail = "agent_changed"
+					case 20:
+						detail = "menu_changed"
+					case 21:
+						detail = "menu_unreadable"
+					}
+				}
+				if req.RefusalOut != nil {
+					*req.RefusalOut = &gatedRefusalMeta{Stage: "before_key", KeyIndex: keysSent + 1, Reason: detail, KeysSent: keysSent}
+				}
+				err = &sshx.ExitError{Status: exitPartialSent}
+			}
+			if req.What != "" {
+				s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
+			}
+			return out, err
+		}
+		isV2FreeTextQuestion := s.screenMatchV2On() && hasVerifyFinal && lenSpec != "keys" && !strings.HasSuffix(lenSpec, "-") && req.Text != "" && isReplyGate(req.Gate)
+		if isV2FreeTextQuestion {
+			var steps sync.WaitGroup
+			steps.Add(1)
+			defer func() {
+				steps.Done()
+				go func() {
+					steps.Wait()
+					release()
+				}()
+			}()
+			pasteCmd := convoGatedWithTmuxAndInstance(stripReplyGateTarget(req.Gate), req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, lenSpec+"-", nil, 0, tmuxTarget, hostInst)
+			steps.Add(1)
+			pasteOut, pasteErr := execGatedSSH(ctx, pasteCmd, req.Text, steps.Done)
+			if pasteErr != nil {
+				var hostExitErr *sshx.ExitError
+				if errors.As(pasteErr, &hostExitErr) && (hostExitErr.Status == 25 || hostExitErr.Status == 26) {
+					mapped := 10
+					reason := "instance_changed"
+					if hostExitErr.Status == 26 {
+						mapped = 11
+						reason = "instance_not_found"
+					}
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{Stage: "pre_submit", KeyIndex: 1, Reason: reason, KeysSent: 0}
+					}
+					pasteErr = &sshx.ExitError{Status: mapped}
+				}
+				if req.What != "" {
+					s.perfGatedVia(req.What, "ssh", t0, pasteErr, sess.HostID)
+				}
+				return pasteOut, pasteErr
+			}
+			if !gatedSleep(ctx, 50*time.Millisecond) {
+				if req.RefusalOut != nil {
+					*req.RefusalOut = &gatedRefusalMeta{Stage: "before_enter", KeyIndex: 2, Reason: "canceled", KeysSent: 1}
+				}
+				return nil, &sshx.ExitError{Status: exitPartialSent}
+			}
+			readTextScreen := func(rctx context.Context) ([]byte, error) {
+				steps.Add(1)
+				scrRes, serr := sshx.Exec(ctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+				if serr != nil {
+					return nil, serr
+				}
+				return scrRes.Out, nil
+			}
+			var freshScreen []byte
+			if req.VerifyFinalScreenWithReader != nil {
+				var verr error
+				freshScreen, verr = req.VerifyFinalScreenWithReader(ctx, readTextScreen)
+				if verr != nil {
+					var ref *sshFinalRefusal
+					if errors.As(verr, &ref) {
+						if req.RefusalOut != nil {
+							region, _ := promptRegionOnlyFromScreen(ref.Screen)
+							*req.RefusalOut = &gatedRefusalMeta{
+								Stage:        "before_enter",
+								KeyIndex:     2,
+								Reason:       ref.Reason,
+								KeysSent:     1,
+								PromptRegion: region,
+								ScreenText:   string(ref.Screen),
+							}
+						}
+						return nil, &sshx.ExitError{Status: exitPartialSent}
+					}
+					reason := "menu_unreadable"
+					if isPaneMovedExit(verr) {
+						reason = "pane_moved"
+					} else if errors.Is(verr, sshx.ErrBusy) {
+						reason = "ssh_channels_busy"
+					}
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{Stage: "before_enter", KeyIndex: 2, Reason: reason, KeysSent: 1}
+					}
+					return nil, &sshx.ExitError{Status: exitPartialSent}
+				}
+			} else {
+				var serr error
+				freshScreen, serr = readTextScreen(ctx)
+				if serr != nil {
+					reason := "menu_unreadable"
+					if isPaneMovedExit(serr) {
+						reason = "pane_moved"
+					} else if errors.Is(serr, sshx.ErrBusy) {
+						reason = "ssh_channels_busy"
+					}
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{Stage: "before_enter", KeyIndex: 2, Reason: reason, KeysSent: 1}
+					}
+					return nil, &sshx.ExitError{Status: exitPartialSent}
+				}
+				if ref := req.VerifyFinalScreen(ctx, freshScreen); ref != nil {
+					if req.RefusalOut != nil {
+						region, _ := promptRegionOnlyFromScreen(ref.Screen)
+						*req.RefusalOut = &gatedRefusalMeta{
+							Stage:        "before_enter",
+							KeyIndex:     2,
+							Reason:       ref.Reason,
+							KeysSent:     1,
+							PromptRegion: region,
+							ScreenText:   string(ref.Screen),
+						}
+					}
+					return nil, &sshx.ExitError{Status: exitPartialSent}
+				}
+			}
+			_, freshDigest, _ := screenOf(freshScreen)
+			finalGate := replyGateWithDigest(req.Gate, freshDigest)
+			enterCmd := convoGatedWithTmuxAndInstance(finalGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", []string{"Enter"}, readLines, tmuxTarget, hostInst)
+			steps.Add(1)
+			out, err := execGatedSSH(ctx, enterCmd, "", steps.Done)
+			if err != nil {
+				detail := "send_failed"
+				var hostExitErr *sshx.ExitError
+				switch {
+				case errors.Is(err, sshx.ErrBusy):
+					detail = "ssh_channels_busy"
+				case errors.As(err, &hostExitErr) && hostExitErr.Status != 0:
+					detail = "screen_changed"
+					switch hostExitErr.Status {
+					case exitTmuxPaneMoved:
+						detail = "pane_moved"
+					case 25:
+						detail = "instance_changed"
+					case 26:
+						detail = "instance_not_found"
+					case 3:
+						detail = "agent_changed"
+					case 20:
+						detail = "menu_changed"
+					case 21:
+						detail = "menu_unreadable"
+					}
+				}
+				if req.RefusalOut != nil {
+					*req.RefusalOut = &gatedRefusalMeta{Stage: "before_enter", KeyIndex: 2, Reason: detail, KeysSent: 1}
+				}
+				err = &sshx.ExitError{Status: exitPartialSent}
 			}
 			if req.What != "" {
 				s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
@@ -715,12 +1140,13 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	// non-sem: gate (e.g. Claude fallback reply when sem: was unavailable or
 	// custom-socket corrald lacks sem:), NEVER drop VerifyFinalScreen by
 	// handing the reply: gate to corrald; run sshFallback() instead.
-	if !strings.HasPrefix(req.Gate, "sem:") && (req.ForceSSH || req.VerifyFinalScreen != nil) {
+	isCallGate := strings.HasPrefix(req.Gate, "call:")
+	if !strings.HasPrefix(req.Gate, "sem:") && !isCallGate && (req.ForceSSH || req.VerifyFinalScreen != nil || req.VerifyFinalScreenWithReader != nil) {
 		return sshFallback()
 	}
 
 	if s == nil || sess == nil || sess.HostID <= 0 {
-		if strings.HasPrefix(req.Gate, "sem:") {
+		if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 			return corraldDone(nil, &sshx.ExitError{Status: 11})
 		}
 		return sshFallback()
@@ -732,10 +1158,17 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		if s.corrald != nil {
 			s.corrald.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
 		}
-		if strings.HasPrefix(req.Gate, "sem:") {
+		if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 			return corraldDone(nil, &sshx.ExitError{Status: 11})
 		}
 		return sshFallback()
+	}
+
+	if isCallGate {
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) {
+			return corraldDone(nil, &sshx.ExitError{Status: 11})
+		}
 	}
 
 	if strings.HasPrefix(req.Gate, "sem:") {
@@ -755,7 +1188,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	// fully verified SSH path (which runs convo.PressMenuDigitFor /
 	// convo.PressMenuEnterFor with atomic host gating) rather than skipping
 	// those checks.
-	if lenSpec == "keys" && isReplyGate(req.Gate) && (convo.IsMenuDigitKeys(req.Keys) || keysHasEnter(req.Keys)) {
+	if !isCallGate && lenSpec == "keys" && isReplyGate(req.Gate) && (convo.IsMenuDigitKeys(req.Keys) || keysHasEnter(req.Keys)) {
 		hello := cl.LastHello()
 		if hello == nil || !hello.HasFeature(proto.FeatureReplyMenuVerify) {
 			return sshFallback()
@@ -791,8 +1224,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		customSock := (tmuxTarget.SocketPath != "" && !isDefaultTmuxSocketPath(tmuxTarget.SocketPath)) || sess.CurrentTmuxSocket() != ""
 		if customSock {
 			if hello == nil || !hello.HasFeature(proto.FeatureTmuxCustomSocket) {
-				if strings.HasPrefix(req.Gate, "sem:") {
-					return corraldDone(nil, &sshx.ExitError{Status: 11}) // (the SSH path has no semantic gate)
+				if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
+					return corraldDone(nil, &sshx.ExitError{Status: 11}) // (the SSH path has no semantic/call gate)
 				}
 				return sshFallback()
 			}
@@ -802,7 +1235,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 		}
 		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
-			if strings.HasPrefix(req.Gate, "sem:") {
+			if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 				return corraldDone(nil, &sshx.ExitError{Status: 11})
 			}
 			return sshFallback()
@@ -860,6 +1293,9 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			if req.RefusalOut != nil {
 				*req.RefusalOut = refusalMetaFromPaneSend(res)
+			}
+			if req.LogCursorOut != nil && res.LogCursor != nil {
+				*req.LogCursorOut = res.LogCursor
 			}
 			out := res.Out
 			if len(out) > maxOut {
@@ -929,7 +1365,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					if s.corrald != nil {
 						s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
 					}
-					if strings.HasPrefix(req.Gate, "sem:") {
+					if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 						return corraldDone(nil, &sshx.ExitError{Status: 11})
 					}
 					return sshFallback()
@@ -955,7 +1391,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			if s.corrald != nil {
 				s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
 			}
-			if strings.HasPrefix(req.Gate, "sem:") {
+			if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 				return corraldDone(nil, &sshx.ExitError{Status: 11})
 			}
 			return sshFallback()

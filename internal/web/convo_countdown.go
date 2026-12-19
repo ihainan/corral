@@ -147,13 +147,20 @@ type screenCountdownEntry struct {
 	at   time.Time
 }
 
-// screenCountdowns remembers countdown metadata keyed by the original screen
-// digest so replies to Claude Code auto-deny/auto-block prompts can use a
-// host-checked replycd:<masked>:<min>:<max> gate. Bounded by maxCountdownEntries
-// and countdownEntryTTL.
+type screenRawEntry struct {
+	text string
+	at   time.Time
+}
+
+// screenCountdowns remembers countdown metadata and raw clicked screens keyed
+// by the original screen digest so replies can use a host-checked
+// replycd:<masked>:<min>:<max> gate and anchor clicked-screen verification even
+// if per-agent caches were evicted. Bounded by maxCountdownEntries and
+// countdownEntryTTL.
 type screenCountdowns struct {
-	mu sync.Mutex
-	m  map[string]screenCountdownEntry
+	mu  sync.Mutex
+	m   map[string]screenCountdownEntry
+	raw map[string]screenRawEntry
 }
 
 func (c *screenCountdowns) remember(digest string, raw []byte) {
@@ -161,7 +168,59 @@ func (c *screenCountdowns) remember(digest string, raw []byte) {
 }
 
 func (c *screenCountdowns) rememberAt(digest string, raw []byte, now time.Time) {
+	if c != nil && digest != "" && len(raw) > 0 {
+		c.rememberRawAt(digest, string(raw), now)
+	}
 	c.rememberNormalizedAt(digest, steadyScreen(raw), now)
+}
+
+func (c *screenCountdowns) rememberRawAt(digest, text string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.raw == nil {
+		c.raw = make(map[string]screenRawEntry)
+	}
+	for k, e := range c.raw {
+		if now.Sub(e.at) > countdownEntryTTL {
+			delete(c.raw, k)
+		}
+	}
+	c.raw[digest] = screenRawEntry{text: text, at: now}
+	for len(c.raw) > maxCountdownEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, e := range c.raw {
+			if first || e.at.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = e.at
+				first = false
+			}
+		}
+		if oldestKey != "" {
+			delete(c.raw, oldestKey)
+		} else {
+			break
+		}
+	}
+}
+
+func (c *screenCountdowns) screenForDigest(digest string) (string, bool) {
+	if c == nil || digest == "" {
+		return "", false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	e, found := c.raw[digest]
+	if found && now.Sub(e.at) > countdownEntryTTL {
+		delete(c.raw, digest)
+		found = false
+	}
+	c.mu.Unlock()
+	if !found || e.text == "" {
+		return "", false
+	}
+	return e.text, true
 }
 
 func (c *screenCountdowns) rememberNormalized(digest string, normalized []byte) {

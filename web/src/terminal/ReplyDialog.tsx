@@ -66,6 +66,8 @@ interface Screen {
   approval_readonly?: boolean
   approval_readonly_reason?: string
   approval_summary?: ReadonlyApprovalSummary | null
+  screen_not_ready?: boolean
+  screen_not_ready_reason?: string
 }
 
 // folds: the screen may go behind a button, its choices all there is to
@@ -535,6 +537,30 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const title = agent.agent || t('reply.terminal')
   const readonlyApproval = forcedReadonly || refusalCode === 'approval_terminal_only' || shouldShowReadonlyApproval(agent.agent, screen)
+  const serverScreenNotReady = !readonlyApproval && !!screen && screen.screen_not_ready === true && !failed
+  const loadModalNow = useRef(load)
+  loadModalNow.current = load
+  useEffect(() => {
+    if (!serverScreenNotReady) return
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const delays = [350, 650, 1000, 1500, 3000]
+    let stepIdx = 0
+    const next = () => {
+      const ms = delays[Math.min(stepIdx, delays.length - 1)]
+      stepIdx++
+      timer = setTimeout(() => {
+        if (stopped) return
+        if (document.hidden) return next()
+        void Promise.resolve(loadModalNow.current()).finally(() => !stopped && next())
+      }, ms)
+    }
+    next()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [serverScreenNotReady])
   const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
   // (Only a question of Claude Code's is all its choices: anything else, what
   // it asks to be allowed shows first, as read, else the screen.)
@@ -621,6 +647,21 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
         )
       ) : failed ? (
         <LoadError onRetry={() => void load()} />
+      ) : serverScreenNotReady ? (
+        <div className="convo-ask-conflict" role="status">
+          <p className="convo-ask-conflict-text">{t('error.screen_not_ready')}</p>
+          {openTerminal && (
+            <div className="convo-ask-conflict-actions">
+              <button
+                type="button"
+                className="btn btn-sm convo-ask-act"
+                onClick={() => openTerminal()}
+              >
+                {t('reply.answerInTerminal')}
+              </button>
+            </div>
+          )}
+        </div>
       ) : (
         <>
           {/* (A menu read off it: its question and choices first, the screen
@@ -1471,18 +1512,29 @@ export function InlineReply({
   // has finished painting the prompt and its choices. Hold off showing raw
   // terminal fallback (and dangerous bare "Press Enter" buttons) briefly while
   // fast-polling until choices or a settled dialog footer appear.
+  //
+  // When the backend explicitly marks screen_not_ready: true, interactive
+  // option buttons and log-derived AskCard buttons remain suppressed until
+  // screen_not_ready clears (even after the 3.5s initial paint timer expires).
+  const serverScreenNotReady =
+    !readonlyApproval &&
+    !!screen &&
+    screen.screen_not_ready === true &&
+    !failed &&
+    sent === null
   const waitingPaint =
     !readonlyApproval &&
     !!screen &&
-    !structured &&
-    !block &&
-    !cx &&
-    !dv &&
-    !folds(screen) &&
     !failed &&
     sent === null &&
-    opts.length === 0 &&
-    !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|esc back|\^c quit|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter continue|enter submit|esc dismiss/i.test(screen.text)
+    (serverScreenNotReady ||
+      (!structured &&
+        !block &&
+        !cx &&
+        !dv &&
+        !folds(screen) &&
+        opts.length === 0 &&
+        !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|esc back|\^c quit|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter continue|enter submit|esc dismiss/i.test(screen.text)))
   const [paintGaveUp, setPaintGaveUp] = useState(false)
   const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   useEffect(() => {
@@ -1509,7 +1561,12 @@ export function InlineReply({
   }, [settlingAsk, active])
   // (Shown as the terminal: read quickly at first, then every 3s, so a screen
   // half drawn when first read turns back into the card without a 3s lag.)
-  const liveNow = !readonlyApproval && needScreen && !!target.live && !structured && !failed && sent === null && !settlingAsk
+  const liveNow =
+    !readonlyApproval &&
+    ((needScreen && !!target.live && !structured) || serverScreenNotReady) &&
+    !failed &&
+    sent === null &&
+    !settlingAsk
   useEffect(() => {
     if (!liveNow || !active) return
     // (One at a time: a slow host's each read would end the one before it, and none be seen.)
@@ -1547,7 +1604,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = !readonlyApproval && needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !readonlyApproval && !serverScreenNotReady && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -1556,7 +1613,7 @@ export function InlineReply({
     reportScreenFallback(target.agent, screen.text, target.live.sid)
   }, [shownLive, target.live, target.agent, screen, active])
   useAnswerKeys(
-    active && !readonlyApproval && !structured && !shownLive && !settlingAsk,
+    active && !readonlyApproval && !serverScreenNotReady && !structured && !shownLive && !settlingAsk,
     ready,
     opts.filter((o) => !o.truncated).map((o) => o.key),
     held,
@@ -1601,6 +1658,24 @@ export function InlineReply({
     )
   }
   if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+  if (serverScreenNotReady) {
+    return (
+      <div className="convo-ask-conflict" role="status">
+        <p className="convo-ask-conflict-text">{t('error.screen_not_ready')}</p>
+        {showTerminal && (
+          <div className="convo-ask-conflict-actions">
+            <button
+              type="button"
+              className="btn btn-sm convo-ask-act"
+              onClick={() => showTerminal()}
+            >
+              {t('reply.answerInTerminal')}
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
   // Errors are rendered at the top of the bottom-anchored card so option buttons
   // never shift upward underneath the pointer on failure.
   const activeRefusalCode = sendRefusalCode || driven.refusalCode || ''

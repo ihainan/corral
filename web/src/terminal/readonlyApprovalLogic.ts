@@ -24,8 +24,10 @@ export interface NormalizedReadonlyApprovalSummary {
 // card (no approve/deny/choice controls, only "Open terminal").
 //
 // Antigravity and Devin switch unconditionally in Phase A; OpenCode 2.0-2.4
-// standalone, unverified versions, and evidence-conflict cases are flagged by
-// the server via approval_readonly=true.
+// standalone, unverified versions, evidence-conflict cases, and Phase 4 v2
+// Claude Code / Codex dialogs without a unique pending call_id (e.g.
+// missing_call_id / ambiguous_call_id) are flagged by the server via
+// approval_readonly=true.
 export function shouldShowReadonlyApproval(
   agent: string | undefined,
   screen: ReadonlyApprovalScreenFields | null | undefined,

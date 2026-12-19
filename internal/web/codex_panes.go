@@ -752,9 +752,23 @@ func codexPressSure(c codexPane) bool {
 // begun now (not one kept from before the press), where it is told for
 // sure; nil, the scan tells it.
 func (s *Server) codexFront(ctx context.Context, sess *term.Session, socket, pane string) *convoProc {
+	return s.codexFrontWithUntagged(ctx, sess, socket, pane, false)
+}
+
+func (s *Server) codexFrontWithUntagged(ctx context.Context, sess *term.Session, socket, pane string, allowUntagged bool) *convoProc {
 	hp, ok := s.herdrSocks.paneOf(sess.ID, pane)
-	if !ok || !isCodexAgent(hp.Agent) || socket == "" || !herdrPaneID.MatchString(pane) {
+	if socket == "" || !herdrPaneID.MatchString(pane) {
 		return nil
+	}
+	if !ok {
+		if !allowUntagged {
+			return nil
+		}
+		hp = herdr.Pane{ID: pane}
+	} else if !isCodexAgent(hp.Agent) {
+		if !allowUntagged || strings.TrimSpace(hp.Agent) != "" {
+			return nil
+		}
 	}
 	panes, err := s.codexPanes.runInteractive(ctx, sess, socket, pane, true)
 	if err != nil {

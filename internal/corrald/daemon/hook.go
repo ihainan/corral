@@ -209,7 +209,7 @@ func runPermissionRequestHook(args []string, stdin io.Reader, stdout io.Writer) 
 		CWD:                   strings.TrimSpace(in.CWD),
 		PromptID:              strings.TrimSpace(in.PromptID),
 		PermissionMode:        strings.TrimSpace(in.PermissionMode),
-		ToolUseID:             strings.TrimSpace(in.ToolUseID),
+		ToolUseID:             in.ToolUseID,
 		ToolName:              toolName,
 		ToolInput:             compactInput,
 		PermissionSuggestions: boundedPermissionSuggestions(in.PermissionSuggestions),
