@@ -668,6 +668,13 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 	var hammerOK atomic.Int64
 	var lastHammerErr atomic.Value
 	var hammerWG sync.WaitGroup
+	var stopHammerOnce sync.Once
+	stopAndWaitHammer := func() {
+		stopHammerOnce.Do(func() {
+			close(stopHammer)
+		})
+		hammerWG.Wait()
+	}
 	hammerWG.Add(1)
 	go func() {
 		defer hammerWG.Done()
@@ -687,19 +694,20 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
+	t.Cleanup(stopAndWaitHammer)
 
 	time.Sleep(40 * time.Millisecond)
 
 	handoffStart := time.Now()
-	resp, _ = obs.call(t, proto.MethodDaemonHandoff, proto.HandoffParams{
+	var handoffEvents []proto.Event
+	resp, handoffEvents = obs.call(t, proto.MethodDaemonHandoff, proto.HandoffParams{
 		Path:    v2BinPath,
 		SHA256:  v2SHA,
 		Release: 200,
 	})
 	handoffElapsed := time.Since(handoffStart)
 	if resp.Error != nil {
-		close(stopHammer)
-		hammerWG.Wait()
+		stopAndWaitHammer()
 		t.Fatalf("daemon.handoff failed: %v", resp.Error)
 	}
 	var hres proto.HandoffResult
@@ -718,15 +726,25 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 	t.Logf("hot-update handoff to READY: server_reported=%dms wall=%v (v1 pid=%d -> v2 pid=%d)",
 		hres.DurationMS, handoffElapsed, pid1, hres.PID)
 
-	reconnEv := obs.readEvent(t, 2*time.Second)
+	var reconnEv proto.Event
+	foundReconnect := false
+	for _, ev := range handoffEvents {
+		if ev.Event == proto.EventDaemonReconnect {
+			reconnEv = ev
+			foundReconnect = true
+			break
+		}
+	}
+	if !foundReconnect {
+		t.Fatalf("expected %s event before daemon.handoff response, got events=%+v", proto.EventDaemonReconnect, handoffEvents)
+	}
 	if reconnEv.Event != proto.EventDaemonReconnect || reconnEv.Epoch != h1.Epoch || reconnEv.Seq != 5 {
 		t.Fatalf("unexpected reconnect event: %+v", reconnEv)
 	}
 	obs.close()
 
 	time.Sleep(60 * time.Millisecond)
-	close(stopHammer)
-	hammerWG.Wait()
+	stopAndWaitHammer()
 	if hammerErrs.Load() > 0 {
 		t.Fatalf("continuous requests experienced %d errors during handoff (ok=%d, last=%v)",
 			hammerErrs.Load(), hammerOK.Load(), lastHammerErr.Load())

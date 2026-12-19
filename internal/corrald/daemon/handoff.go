@@ -599,12 +599,9 @@ func (s *Server) dispatchHandoff(ctx context.Context, conn *Conn, req proto.Requ
 		newRelease = p.Release
 	}
 
-	conn.enqueueResponse(req.ID, proto.HandoffResult{
-		PID:        newPID,
-		Release:    newRelease,
-		DurationMS: elapsedMS,
-	}, nil)
-
+	// Broadcast EventDaemonReconnect BEFORE enqueuing HandoffResult so every
+	// connected client (including the Handoff caller's FIFO readLoop) observes
+	// EventDaemonReconnect and sets sawReconnect before Handoff(...) unblocks.
 	curEpoch := s.bus.Epoch()
 	curSeq := s.bus.CurrentSeq()
 	reconnectData, _ := json.Marshal(proto.ReconnectEventData{
@@ -619,6 +616,12 @@ func (s *Server) dispatchHandoff(ctx context.Context, conn *Conn, req proto.Requ
 		Seq:   curSeq,
 		Data:  reconnectData,
 	})
+
+	conn.enqueueResponse(req.ID, proto.HandoffResult{
+		PID:        newPID,
+		Release:    newRelease,
+		DurationMS: elapsedMS,
+	}, nil)
 
 	s.log.Info("handoff completed; retiring old process",
 		"new_pid", newPID,
