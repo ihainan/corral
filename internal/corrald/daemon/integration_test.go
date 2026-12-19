@@ -691,7 +691,8 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 
 	handoffStart := time.Now()
-	resp, _ = obs.call(t, proto.MethodDaemonHandoff, proto.HandoffParams{
+	var handoffEvents []proto.Event
+	resp, handoffEvents = obs.call(t, proto.MethodDaemonHandoff, proto.HandoffParams{
 		Path:    v2BinPath,
 		SHA256:  v2SHA,
 		Release: 200,
@@ -718,7 +719,18 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 	t.Logf("hot-update handoff to READY: server_reported=%dms wall=%v (v1 pid=%d -> v2 pid=%d)",
 		hres.DurationMS, handoffElapsed, pid1, hres.PID)
 
-	reconnEv := obs.readEvent(t, 2*time.Second)
+	var reconnEv proto.Event
+	foundReconnect := false
+	for _, ev := range handoffEvents {
+		if ev.Event == proto.EventDaemonReconnect {
+			reconnEv = ev
+			foundReconnect = true
+			break
+		}
+	}
+	if !foundReconnect {
+		t.Fatalf("expected %s event before daemon.handoff response, got events=%+v", proto.EventDaemonReconnect, handoffEvents)
+	}
 	if reconnEv.Event != proto.EventDaemonReconnect || reconnEv.Epoch != h1.Epoch || reconnEv.Seq != 5 {
 		t.Fatalf("unexpected reconnect event: %+v", reconnEv)
 	}

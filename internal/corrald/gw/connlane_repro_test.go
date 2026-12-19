@@ -128,7 +128,7 @@ type laneFakeDaemon struct {
 	onHelloParams    func(p proto.HelloParams)
 	onHealth         func()
 	onForget         func(p proto.ForgetParams)
-	onHandoff        func(lc *laneConn)
+	onHandoff        func(lc *laneConn, sendResp func())
 	conns            map[*laneConn]struct{}
 	zeroNotify       chan struct{}
 }
@@ -392,9 +392,13 @@ func (d *laneFakeDaemon) serveConn(lc *laneConn) {
 			hcb := d.onHandoff
 			d.mu.Unlock()
 			res, _ := json.Marshal(proto.HandoffResult{})
-			_ = lc.writeJSON(proto.Response{ID: req.ID, Result: res})
+			sendResp := func() {
+				_ = lc.writeJSON(proto.Response{ID: req.ID, Result: res})
+			}
 			if hcb != nil {
-				hcb(lc)
+				hcb(lc, sendResp)
+			} else {
+				sendResp()
 			}
 		default:
 			_ = lc.writeJSON(proto.Response{

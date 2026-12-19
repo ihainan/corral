@@ -330,10 +330,17 @@ func TestConnLane_R4_N5_OpCompletedHandoverMarksOldClientHandedOver(t *testing.T
 	var failNextHello atomic.Bool
 	var handoverReconnectCalls atomic.Int32
 	h.daemon.mu.Lock()
-	h.daemon.onHandoff = func(lc *laneConn) {
-		// Real daemon sends daemon.reconnect and closes the old connection on handoff.
-		_ = lc.writeJSON(proto.Event{Event: proto.EventDaemonReconnect, Epoch: h.daemon.epoch, Seq: 9})
-		_ = lc.Close()
+	ep := h.daemon.epoch
+	h.daemon.onHandoff = func(lc *laneConn, sendResp func()) {
+		// Real daemon broadcasts daemon.reconnect BEFORE enqueuing HandoffResult
+		// so the client's FIFO readLoop always observes EventDaemonReconnect
+		// before Handoff(...) returns, then closes the old conn after a short
+		// flush delay.
+		_ = lc.writeJSON(proto.Event{Event: proto.EventDaemonReconnect, Epoch: ep, Seq: 9})
+		sendResp()
+		time.AfterFunc(60*time.Millisecond, func() {
+			_ = lc.Close()
+		})
 	}
 	h.daemon.onHello = func(_ string, _ int64, _ int) error {
 		if failNextHello.Load() {
