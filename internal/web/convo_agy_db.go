@@ -164,14 +164,27 @@ func (s *Server) agyRunningOnHost(sess *term.Session, st *convoState) {
 		return
 	}
 	sid := strings.ToLower(st.bind.Session)
-	var ids []string
+	var cmdIDs []string
+	var allIDs []string
+	hasAgent := false
 	for _, r := range ag.Running() {
 		if r.Kind == "cmd" {
-			ids = append(ids, r.ID)
+			cmdIDs = append(cmdIDs, r.ID)
+			allIDs = append(allIDs, "cmd:"+r.ID)
+		} else if r.Kind == "agent" {
+			hasAgent = true
+			allIDs = append(allIDs, "agent:"+r.ID)
 		}
 	}
-	n := len(ids)
-	p.readAt(sid, n > 0 && ag.Status() == "idle", strings.Join(ids, " "))
+	p.readAt(sid, len(allIDs) > 0 && ag.Status() == "idle", strings.Join(allIDs, " "))
+	if hasAgent {
+		if endedSubs := p.endedSubagents(sid); len(endedSubs) > 0 {
+			for subID, endedUnix := range endedSubs {
+				ag.ReconcileSubagentEnded(subID, endedUnix)
+			}
+		}
+	}
+	n := len(cmdIDs)
 	live, ok := p.readSeen(sid)
 	if !ok || n == 0 {
 		return
@@ -181,6 +194,9 @@ func (s *Server) agyRunningOnHost(sess *term.Session, st *convoState) {
 }
 
 func agyRunGone(r convo.Running, live []bgCmd, n int, all []convo.Running) bool {
+	if r.Kind != "cmd" {
+		return false
+	}
 	if len(live) == 0 {
 		return true
 	}
