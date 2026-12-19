@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:3f5604941db9 -->
+<!-- i18n-source: docs/configuration.md sha256:18beb5a452c3 -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -207,7 +207,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
 | `CORRAL_DEVIN_APPROVAL_OPEN` | `on` | `on`/`true`/`1` 或 `off`/`false`/`0`。控制精确白名单中的 Devin CLI 版本（`3000.17.20`）是否允许在用户已明确开启「由 Corral 处理 Devin 命令审批」并安装钩子的主机上开放结构化审批。设为 `0`/`false`/`off` 可在验收或巡检期间保持关闭；无论此开关为何值，未在白名单中的版本均不会自动开放。 | 否 |
-| `CORRAL_SCREEN_MATCH_V2` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。控制终端按键审批路径下第 2 版调用编号绑定与严格 `CheckDialogReady` 屏幕就绪门禁的灰度启用。保持 `CORRAL_SCREEN_MATCH_V2=off` 时维持原有审批门禁行为不变。 | 否 |
+| `CORRAL_SCREEN_MATCH_V2` | `off` | `on`/`true`/`1` 或 `off`/`false`/`0`（**实验功能，默认关闭**）。针对残缺画面与历史误认的解析器安全收紧在 Go 与前端默认生效；此开关仅控制终端按键审批发送路径切入第 2 版调用编号强绑定与严格 `CheckDialogReady` 发送门禁的灰度启用。保持 `CORRAL_SCREEN_MATCH_V2=off` 时维持原有发送门禁行为不变。 | 否 |
 
 ## 已退出的智能体
 

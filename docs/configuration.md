@@ -206,7 +206,7 @@ See [Single Sign-On](single-sign-on.md) for setup instructions, account linking,
 | Variable | Default | Description | Locks Admin UI |
 |---|---|---|---|
 | `CORRAL_DEVIN_APPROVAL_OPEN` | `on` | `on`/`true`/`1` or `off`/`false`/`0`. Controls whether the exact-whitelisted Devin CLI version (`3000.17.20`) is open for opt-in structured approval on hosts that explicitly enable **Handle Devin command approvals in Corral** and install the hook. Set to `0`/`false`/`off` to hold admission closed while validating or auditing; unwhitelisted versions are never opened regardless of this flag. | No |
-| `CORRAL_SCREEN_MATCH_V2` | `off` | `on`/`true`/`1` or `off`/`false`/`0` (**experimental, disabled by default**). Controls grayscale rollout of v2 call-ID approval binding and strict `CheckDialogReady` terminal dialog readiness gating across terminal-key approval paths. Leaving `CORRAL_SCREEN_MATCH_V2=off` preserves baseline approval gating behavior. | No |
+| `CORRAL_SCREEN_MATCH_V2` | `off` | `on`/`true`/`1` or `off`/`false`/`0` (**experimental, disabled by default**). Parser safety tightenings against incomplete or history-misread screens apply unconditionally across Go and TypeScript; this flag controls grayscale rollout of v2 call-ID binding and strict `CheckDialogReady` enforcement on terminal-key approval send paths. Leaving `CORRAL_SCREEN_MATCH_V2=off` preserves baseline send-gate behavior. | No |
 
 ## Exited Agents
 

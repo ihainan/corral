@@ -62,7 +62,9 @@ var (
 	menuNumberedRowRe       = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?([❯›>▶→●◉])?(?:\s*[↑↓])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
 	menuScrolledRowRe       = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*(?:[❯›>▶→●◉])?|[❯›>▶→●◉]\s*[↑↓])\s*[1-9][.)]\s+`)
 	menuMoreLineRe          = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
-	menuKeyHintRe           = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space|\^[a-z])\b|[↑↓←→]+|1-[2-9]\b|(?:press\s+)?(?:number|digit)s?\b)(?:\s+(?:to\b|select|choose|pick|confirm|continue|cancel|skip|back|quit|exit|dismiss|navigate|add|submit|interrupt)|[\s·•|])`)
+	menuKeyHintRe           = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)`)
+	menuStrictHintSplitRe   = regexp.MustCompile(`\s*[·•|]\s*|\s+or\s+`)
+	menuStrictHintSegRe     = regexp.MustCompile(`(?i)^(?:(?:press\s+)?(?:esc|escape)\s+(?:to\s+)?(?:cancel|close|skip|go\s+back|back|dismiss|interrupt|exit|quit)|(?:press\s+)?enter\s+(?:to\s+)?(?:select|confirm|continue|submit(?:\s+(?:all|answer))?)|(?:press\s+)?(?:1-[2-9]|(?:number|digit)s?)\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:tab(?:/arrow\s+keys)?|arrow\s+keys|[↑↓←→]+(?:/[↑↓←→]+)?)\s+(?:to\s+)?(?:navigate(?:\s+questions)?|switch(?:\s+questions)?|select|move|amend|add\s+notes)|space\s+(?:to\s+)?(?:toggle|select)|(?:shift\+tab|ctrl\+[a-z]|alt\+[a-z]|\^[a-z])\s+(?:to\s+)?(?:approve\b.*|edit\b.*|quit|exit|cancel|interrupt|toggle\b.*|expand|hide|view\s+all)|(?:notes:\s*press\s+)?n\s+to\s+add\s+notes)$`)
 	menuHintOrBlankRe       = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|quit|dismiss|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
 	menuBetweenRuleRe       = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
 	menuCursorFootRe        = regexp.MustCompile(`(?i)^[\s│|]*(?:enter\s+to\s+confirm\b|↑/?↓\s+navigate\s*·\s*enter\s+confirm\b)`)
@@ -81,6 +83,8 @@ var (
 	menuBlinkingMarkRe      = regexp.MustCompile(`^([ \t]*)(?:●|⏺)`)
 	menuSpinnerLineRe       = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
 	menuCodexHintRe         = regexp.MustCompile(`(?i)(?:press\s+)?(?:tab|enter|esc|space|\^c|ctrl\+[a-z]|←/→|↑/↓)\s+(?:to\s+)?(?:add\s+notes|submit(?:\s+(?:all|answer))?|navigate(?:\s+questions)?|interrupt|confirm|continue|cancel|skip|quit|exit|dismiss|go\s+back|back|select)\b`)
+	menuCodexActionHintRe   = regexp.MustCompile(`(?i)(?:press\s+)?(?:enter|esc|\^c|ctrl\+[a-z])\s+(?:to\s+)?(?:confirm|submit(?:\s+(?:all|answer))?|select|continue|cancel|skip|quit|exit|dismiss|go\s+back|back|interrupt)\b`)
+	menuCodexDanglingSepRe  = regexp.MustCompile(`(?i)^[|·•]|[|·•]$|(?:^|\s)or$`)
 	menuCodexCleanRe        = regexp.MustCompile(`(?i)[|·\s]+|\bor\b`)
 	menuASCIIWordRe         = regexp.MustCompile(`(?i)^\s+([a-z]+)\b`)
 
@@ -130,6 +134,39 @@ type ParsedMenu struct {
 	Scrolled  bool   // true when options are a scrolled/partial slice or have a numbering gap
 	OwnNumber int    // 1-based number of the free-text "Type something" row when identified from screen
 	OwnDraft  string // rejoined draft text already typed into OwnNumber (empty for placeholder)
+}
+
+// isStrictMenuKeyHintLine reports whether line is a complete key-hint footer
+// composed exclusively of valid key-action hint segments (rejecting prose like
+// "1-3 files copied" or "Enter your name" and dangling separators).
+func isStrictMenuKeyHintLine(line string) bool {
+	t := strings.TrimSpace(stripBoxBorders(line))
+	if t == "" || strings.Contains(t, "❯") || strings.Contains(t, "›") {
+		return false
+	}
+	if strings.HasPrefix(t, "·") || strings.HasPrefix(t, "•") || strings.HasPrefix(t, "|") ||
+		strings.HasSuffix(t, "·") || strings.HasSuffix(t, "•") || strings.HasSuffix(t, "|") {
+		return false
+	}
+	if IsAskKeyHintLine(t) || isCompleteMenuFooter(t) {
+		return true
+	}
+	parts := menuStrictHintSplitRe.Split(t, -1)
+	if len(parts) == 0 {
+		return false
+	}
+	count := 0
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return false
+		}
+		if !menuStrictHintSegRe.MatchString(p) {
+			return false
+		}
+		count++
+	}
+	return count > 0
 }
 
 // cleanMenuScreen strips NUL, CR, and ANSI SGR escape sequences.
@@ -602,8 +639,25 @@ func stripCodexHints(tail string) string {
 	return menuCodexCleanRe.ReplaceAllString(out.String(), "")
 }
 
+// isValidCodexFooter reports whether tail is a complete Codex key-hint footer
+// (no dangling separators like "|", "·", "or", or "tab to add notes |" and
+// contains at least one confirm/submit/select/continue/cancel action hint).
+func isValidCodexFooter(tail string) bool {
+	t := strings.TrimSpace(tail)
+	if t == "" {
+		return false
+	}
+	if menuCodexDanglingSepRe.MatchString(t) {
+		return false
+	}
+	if stripCodexHints(t) != "" {
+		return false
+	}
+	return menuCodexActionHintRe.MatchString(t)
+}
+
 // codexMenuLines mirrors web/src/terminal/menu.ts's codexLinesWithFooter.
-// hasFooter reports whether a non-empty Codex key-hint footer was stripped.
+// hasFooter reports whether a complete, valid Codex key-hint footer was stripped.
 // hasScrollBelow reports whether a standalone "↓" / "↑" scroll indicator line
 // appeared beneath the visible options.
 func codexMenuLines(lines []string) (out []string, hasFooter bool, hasScrollBelow bool, ok bool) {
@@ -638,7 +692,7 @@ func codexMenuLines(lines []string) (out []string, hasFooter bool, hasScrollBelo
 	if stripCodexHints(tail) != "" {
 		return nil, false, false, false
 	}
-	return lines[:end], tail != "", hasScrollBelow, true
+	return lines[:end], isValidCodexFooter(tail), hasScrollBelow, true
 }
 
 func devinApprovalSubject(ap *DevinApproval) string {
@@ -702,7 +756,7 @@ var (
 		`|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)` +
 		`|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b` +
 		`)`)
-	codexBodyFieldRe = regexp.MustCompile(`^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):)`)
+	codexBodyFieldRe = regexp.MustCompile(`^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):|diff --git |\*\*\* Begin Patch|--- |(?:\+\+\+ ))`)
 )
 
 func isMenuTurnBoundary(l string) bool {
@@ -736,17 +790,42 @@ var (
 	codexApprovalHeaderRe     = regexp.MustCompile(`(?i)^would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$`)
 )
 
-// codexLineInTurnBullet reports whether lines[idx] sits inside a contiguous
-// non-blank paragraph headed by a Codex turn boundary (e.g. "• Summary:\n  Questions 1/2"),
-// so a previous question header quoted in a chat summary never supersedes the
-// active dialog's outer "Questions X/Y" header below it.
-func codexLineInTurnBullet(lines []string, idx int) bool {
+// codexLineAttachedToTurnBullet reports whether lines[idx] sits directly inside
+// a contiguous non-blank paragraph headed by a Codex turn boundary (e.g.
+// "• Summary:\n  Questions 1/2").
+func codexLineAttachedToTurnBullet(lines []string, idx int) bool {
 	for k := idx - 1; k >= 0; k-- {
 		if strings.TrimSpace(lines[k]) == "" {
 			return false
 		}
 		if isCodexTurnBoundary(lines[k]) {
 			return true
+		}
+	}
+	return false
+}
+
+// codexHasTurnBulletAbove reports whether lines[idx] sits inside an indented
+// section under a Codex turn boundary (even across a blank line, e.g.
+// "• Summary:\n\n  Questions 1/2").
+func codexHasTurnBulletAbove(lines []string, idx int) bool {
+	lim := max(0, idx-20)
+	for k := idx - 1; k >= lim; k-- {
+		lk := lines[k]
+		if strings.TrimSpace(lk) == "" {
+			continue
+		}
+		if !boundsIsIndented(lk) && IsSolidRuleLine(lk) {
+			return false
+		}
+		if isCodexMenuFooterLine(lk) || decorCursorMenuRowRe.MatchString(lk) {
+			return false
+		}
+		if isCodexTurnBoundary(lk) {
+			return true
+		}
+		if !boundsIsIndented(lk) {
+			return false
 		}
 	}
 	return false
@@ -808,6 +887,7 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 		topHeader := -1
 		topHeaderIsQuestion := false
 		sawBodyAboveTopHeader := false
+		sawBlankSinceTopHeader := false
 		seenContent := false
 		for i := top - 1; i >= 0; i-- {
 			l := lines[i]
@@ -842,7 +922,13 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 					break
 				}
 			}
-			if trimmed == "" || IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
+			if trimmed == "" {
+				if topHeader >= 0 {
+					sawBlankSinceTopHeader = true
+				}
+				continue
+			}
+			if IsDecorativeLine(l) || IsBoxLine(l) || menuSpinnerLineRe.MatchString(trimmed) {
 				continue
 			}
 			seenContent = true
@@ -858,14 +944,17 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 			}
 			matchedHeader := false
 			isQ := false
+			isApproval := false
 			if codexKnownHeaderRe.MatchString(clean) {
 				matchedHeader = true
 				isQ = codexQuestionHeaderLineRe.MatchString(clean)
+				isApproval = codexApprovalHeaderRe.MatchString(clean)
 			} else if i+1 < top {
 				nextClean := strings.TrimSpace(stripBoxBorders(lines[i+1]))
 				if nextClean != "" && codexKnownHeaderRe.MatchString(clean+" "+nextClean) {
 					matchedHeader = true
 					isQ = codexQuestionHeaderLineRe.MatchString(clean + " " + nextClean)
+					isApproval = codexApprovalHeaderRe.MatchString(clean + " " + nextClean)
 				}
 			}
 			if matchedHeader {
@@ -873,13 +962,16 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 					topHeader = i
 					topHeaderIsQuestion = isQ
 					sawBodyAboveTopHeader = false
-				} else if isQ && topHeaderIsQuestion && !codexLineInTurnBullet(lines, i) {
+					sawBlankSinceTopHeader = false
+				} else if isQ && topHeaderIsQuestion && !codexLineAttachedToTurnBullet(lines, i) && !(sawBlankSinceTopHeader && codexHasTurnBulletAbove(lines, i)) {
 					topHeader = i
 					sawBodyAboveTopHeader = false
-				} else if !isQ && (!topHeaderIsQuestion || sawBodyAboveTopHeader) {
+					sawBlankSinceTopHeader = false
+				} else if !isQ && !codexLineAttachedToTurnBullet(lines, i) && (!topHeaderIsQuestion || sawBodyAboveTopHeader || isApproval) {
 					topHeader = i
 					topHeaderIsQuestion = false
 					sawBodyAboveTopHeader = false
+					sawBlankSinceTopHeader = false
 				}
 			}
 		}
@@ -896,14 +988,6 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 			return lines[topHeader:top]
 		}
 		return lines[turnBound:top]
-	}
-	maxSolidRuleW := 0
-	for j := 0; j < top; j++ {
-		if !boundsIsIndented(lines[j]) && IsSolidRuleLine(lines[j]) {
-			if w := MenuDisplayWidth(strings.TrimRight(lines[j], " \t")); w > maxSolidRuleW {
-				maxSolidRuleW = w
-			}
-		}
 	}
 	bound := 0
 	permHeadBound := -1
@@ -942,13 +1026,10 @@ func menuPromptSubjectSliceFor(lines []string, top int, codex bool) []string {
 		if !indented && IsSolidRuleLine(l) {
 			if seenContent {
 				if permHeadBound >= 0 {
-					// Stop at a full-width top rule directly above a recognized
-					// tool header so a quoted "──── / Bash command" in prior
-					// history is never merged in; only keep scanning past a
-					// strictly narrower inner rule (e.g. a 16-col rule inside a
-					// heredoc preview under a 72-col real top rule).
-					ruleW := MenuDisplayWidth(strings.TrimRight(l, " \t"))
-					if maxSolidRuleW <= 0 || ruleW >= maxSolidRuleW {
+					// Stop at the active dialog's real top rule directly above a
+					// recognized tool header UNLESS this rule sits strictly
+					// inside an active shell heredoc body (<<TAG ... TAG).
+					if !isRuleInsideHeredoc(lines, i, top, 0) {
 						bound = i + 1
 						break
 					}
@@ -1116,14 +1197,17 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 		}
 		return parseNumberedChoiceMenuAt(cxLines, true, hasCodexFooter, hasScrollBelow, true, false)
 	}
+	if ag == "opencode" {
+		if m, ok := parseOpenCodeHorizontalMenu(rawNorm, plain); ok {
+			return m, true
+		}
+		return parseNumberedChoiceMenuAt(lines, false, false, false, true, false)
+	}
 	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, ag == "agy"); ok {
 		return m, true
 	}
 	if m, ok := parseCursorChoiceMenu(lines); ok {
 		return m, true
-	}
-	if ag == "opencode" {
-		return parseOpenCodeHorizontalMenu(rawNorm, plain)
 	}
 	if ag == "" {
 		if cxLines, hasCodexFooter, hasScrollBelow, ok := codexMenuLines(lines); ok {
@@ -1608,7 +1692,6 @@ func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, hasCodexSc
 // ensures an indented wrapped continuation starting with "1. ..." or "3. ..."
 // directly above the footer is never mistaken for an option row.
 func findMenuAnchorOptDigitCol(lines []string, end int, codex bool) int {
-	cursorCol := -1
 	minCol := -1
 	seenNumbered := false
 	limit := end - 80
@@ -1635,20 +1718,10 @@ func findMenuAnchorOptDigitCol(lines []string, end int, codex bool) int {
 			continue
 		}
 		seenNumbered = true
-		if menuScrolledRowRe.MatchString(l) {
-			continue
-		}
 		col := MenuDisplayWidth(l[:idx[4]])
-		if idx[2] >= 0 {
-			cursorCol = col
-			break
-		}
 		if minCol < 0 || col < minCol {
 			minCol = col
 		}
-	}
-	if cursorCol >= 0 {
-		return cursorCol
 	}
 	return minCol
 }
@@ -1714,6 +1787,15 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			if !hasAskFooter {
 				footerLimit++
 			}
+			continue
+		}
+		if !codex && isInBottomAgentList(lines, end-1) {
+			lo := end - 1
+			for lo > 0 && boundsAgentRow.MatchString(lines[lo-1]) {
+				lo--
+			}
+			totalSkipped += end - lo
+			end = lo
 			continue
 		}
 		isTurnLine := strings.HasPrefix(l, "● ") || strings.HasPrefix(l, "⏺ ") ||
@@ -1813,10 +1895,10 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			footerLimit++
 			continue
 		}
-		if !IsDecorativeLine(l) && !IsStatusFooterLine(l) && !menuHintOrBlankRe.MatchString(l) && !menuKeyHintRe.MatchString(l) && !menuBareCutRe.MatchString(l) {
+		if !IsDecorativeLine(l) && !IsStatusFooterLine(l) && !menuHintOrBlankRe.MatchString(l) && !isStrictMenuKeyHintLine(l) && !menuBareCutRe.MatchString(l) {
 			break
 		}
-		if menuKeyHintRe.MatchString(l) || menuDescribesRe.MatchString(l) || menuAskFooterCueRe.MatchString(l) || IsAskKeyHintLine(strings.TrimSpace(l)) {
+		if isStrictMenuKeyHintLine(l) || menuDescribesRe.MatchString(l) || menuAskFooterCueRe.MatchString(l) || IsAskKeyHintLine(strings.TrimSpace(l)) {
 			hasFooterCue = true
 		}
 		end--
@@ -1917,7 +1999,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			}
 			break
 		}
-		if optDigitCol < 0 && !menuScrolledRowRe.MatchString(lines[i]) {
+		if optDigitCol < 0 {
 			if idx := menuNumberedRowRe.FindStringSubmatchIndex(lines[i]); idx != nil && idx[4] >= 0 {
 				optDigitCol = MenuDisplayWidth(lines[i][:idx[4]])
 			}
@@ -2428,82 +2510,95 @@ func detectOCHorizAnsiSelection(rawLine, plainLine string, spans [][2]int) (sel 
 	for i, sp := range spans {
 		optStyles[i] = dominantOCSpanStyle(styles, plainRunes, sp[0], sp[1])
 	}
-	type bgKey struct {
-		bg  string
-		rev bool
+	// Step 1: Explicit reverse video (SGR 7). If exactly one button is reversed,
+	// it is the focus; if >= 2 buttons are reversed, fail closed immediately
+	// (never fall through to bold/fg and never pick the un-reversed button).
+	revIdx := -1
+	revCount := 0
+	for i, st := range optStyles {
+		if st.rev {
+			revIdx = i
+			revCount++
+		}
 	}
-	bgCounts := make(map[bgKey]int, len(optStyles))
-	for _, st := range optStyles {
-		bgCounts[bgKey{bg: st.bg, rev: st.rev}]++
+	if revCount == 1 {
+		return revIdx, true, false
+	}
+	if revCount >= 2 {
+		return -1, false, true
+	}
+
+	// Step 2: Explicit background color distinction (only when no button uses SGR 7).
+	bgCounts := make(map[string]int, len(optStyles))
+	nonEmptyBgCount := 0
+	nonEmptyBgIdx := -1
+	for i, st := range optStyles {
+		bgCounts[st.bg]++
+		if st.bg != "" {
+			nonEmptyBgCount++
+			nonEmptyBgIdx = i
+		}
 	}
 	if len(bgCounts) > 1 {
-		if len(optStyles) >= 3 {
-			// In a 3+ button row, unselected buttons share a common background
-			// while the focused button has a unique accent/reverse style.
+		if bgCounts[""] > 0 {
+			if nonEmptyBgCount == 1 {
+				return nonEmptyBgIdx, true, false
+			}
+			return -1, false, true
+		}
+		// All buttons carry an explicit bg (e.g. themed card bg + accent bg on focus).
+		// Accept only when a single button has a unique bg and all others share one bg.
+		if len(optStyles) >= 3 && len(bgCounts) == 2 {
 			uniqueIdx := -1
 			uniqueCount := 0
 			for i, st := range optStyles {
-				if bgCounts[bgKey{bg: st.bg, rev: st.rev}] == 1 {
+				if bgCounts[st.bg] == 1 {
 					uniqueIdx = i
 					uniqueCount++
 				}
 			}
-			if uniqueCount == 1 && (optStyles[uniqueIdx].rev || optStyles[uniqueIdx].bg != "") {
+			if uniqueCount == 1 {
 				return uniqueIdx, true, false
 			}
-			return -1, false, true
-		}
-		// 2-button row: pick the one with reverse video or explicit background.
-		hiIdx := -1
-		hiCount := 0
-		for i, st := range optStyles {
-			if st.rev || st.bg != "" {
-				hiIdx = i
-				hiCount++
-			}
-		}
-		if hiCount == 1 {
-			return hiIdx, true, false
 		}
 		return -1, false, true
 	}
-	// All options share the same bg/rev; check if a unique option differs by
-	// fg/bold/dim styling.
-	type fgKey struct {
-		fg   string
-		bold bool
-		dim  bool
+
+	// Step 3: Bold/foreground distinction (only when rev==0 and all bg identical).
+	boldIdx := -1
+	boldCount := 0
+	for i, st := range optStyles {
+		if st.bold && !st.dim {
+			boldIdx = i
+			boldCount++
+		}
 	}
-	fgCounts := make(map[fgKey]int, len(optStyles))
+	if boldCount == 1 {
+		return boldIdx, true, false
+	}
+	if boldCount >= 2 {
+		return -1, false, true
+	}
+
+	fgCounts := make(map[string]int, len(optStyles))
 	for _, st := range optStyles {
-		fgCounts[fgKey{fg: st.fg, bold: st.bold, dim: st.dim}]++
+		fgCounts[st.fg]++
 	}
 	if len(fgCounts) > 1 {
-		if len(optStyles) >= 3 {
+		if len(optStyles) >= 3 && len(fgCounts) == 2 {
 			uniqueIdx := -1
 			uniqueCount := 0
 			for i, st := range optStyles {
-				if fgCounts[fgKey{fg: st.fg, bold: st.bold, dim: st.dim}] == 1 {
+				if fgCounts[st.fg] == 1 && !st.dim && st.fg != "" {
 					uniqueIdx = i
 					uniqueCount++
 				}
 			}
-			if uniqueCount == 1 && !optStyles[uniqueIdx].dim && (optStyles[uniqueIdx].bold || optStyles[uniqueIdx].fg != "") {
+			if uniqueCount == 1 {
 				return uniqueIdx, true, false
 			}
-			return -1, false, true
 		}
-		hiIdx := -1
-		hiCount := 0
-		for i, st := range optStyles {
-			if st.bold && !st.dim {
-				hiIdx = i
-				hiCount++
-			}
-		}
-		if hiCount == 1 {
-			return hiIdx, true, false
-		}
+		return -1, false, true
 	}
 	return -1, false, false
 }
@@ -2598,12 +2693,17 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 		}
 		// Reject stale scrollback horizontal bars buried under non-chrome output
 		// or followed by a newer (possibly incomplete) OpenCode permission card.
-		// Within the same card, allow at most 1 blank sidebar row ("  ┃")
-		// between the active button bar and the card's trailing path line when
-		// nothing non-blank follows below that path footer or a true blank line.
+		// Within the same card, below the button bar we allow at most:
+		//   - optional 1 standalone key-hint row (only when the button row itself
+		//     lacked hints, and never when the line is a path like "~/enter confirm");
+		//   - [0..1 blank sidebar row "  ┃"] + [exactly 1 valid path footer line];
+		// and NO dangling empty "  ┃" without a path footer, NO non-path output
+		// (e.g. "exit code 0"), and NOTHING non-blank after the path footer or a
+		// true blank line.
 		blankSidebarRows := 0
 		sawTrueBlank := false
 		sawPathFooter := false
+		sawBelowHintLine := false
 		for k := rowIdx + 1; k < end; k++ {
 			rawBelow := plainLines[k]
 			bk := strings.TrimSpace(rawBelow)
@@ -2629,18 +2729,26 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 				}
 				continue
 			}
-			if IsDecorativeLine(rawBelow) || ocHorizHintCueRe.MatchString(bk) || ocHorizHintCueRe.MatchString(inner) {
-				continue
-			}
 			if strings.HasPrefix(inner, "$ ") || strings.HasPrefix(inner, "╹▀") ||
 				strings.HasPrefix(inner, "✓ ") || strings.HasPrefix(inner, "✗ ") ||
 				isMenuTurnBoundary(rawBelow) || isMenuTurnBoundary(inner) {
 				return nil, false
 			}
-			if blankSidebarRows > 0 && !isOpenCodePathFooter(inner) {
-				return nil, false
+			if isOpenCodePathFooter(inner) {
+				sawPathFooter = true
+				continue
 			}
-			sawPathFooter = true
+			if IsDecorativeLine(rawBelow) {
+				continue
+			}
+			if !hasRowHint && !sawBelowHintLine && blankSidebarRows == 0 && (ocHorizHintCueRe.MatchString(bk) || ocHorizHintCueRe.MatchString(inner)) {
+				sawBelowHintLine = true
+				continue
+			}
+			return nil, false
+		}
+		if blankSidebarRows > 0 && !sawPathFooter {
+			return nil, false
 		}
 		// Require OpenCode permission context: key hints on/below the row OR
 		// "Permission required" header within 30 lines above.

@@ -991,3 +991,94 @@ func TestNotifyTextSubmitQuestionAndLoneLegacyTabParity(t *testing.T) {
 		})
 	}
 }
+
+// Regression for Phase 3 Round 2 (P1-06, P1-07, P2-02): real LC_ALL=C awk
+// execution of steadyAwk must match Go steadyScreen / AskDialogBounds byte-for-byte
+// on narrow wrapped numbered continuations directly above the footer (screenNum1,
+// screenNum3), scrolled continuations, standalone "● main" replies, consecutive
+// solid replies ("● main\n● Done."), and real 2-row subagent switcher lists.
+func TestSteadyAwkRound2Parity(t *testing.T) {
+	awkEngines := availableAwkEngines()
+	if len(awkEngines) == 0 {
+		t.Skip("no awk binary available")
+	}
+
+	screenNum1 := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  Ask  Backup   Submit",
+		"",
+		"  │ Choose backup policy:",
+		"",
+		"❯ 1. Keep live volumes",
+		"     Standard retention mode.",
+		"  2. Archive old snapshots, including",
+		"     1. Keep snapshot copies",
+		"",
+		"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	screenNum3 := strings.Replace(screenNum1, "     1. Keep snapshot copies", "     3. Keep snapshot copies", 1)
+
+	singleMainReply := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"  Ask  Branch   Submit",
+		"",
+		"  │ Which branch should we check?",
+		"",
+		"❯ 1. main",
+		"  2. release",
+		"  3. Select branch",
+		"",
+		"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+		"",
+		"● main",
+	}, "\n")
+	bgTaskReply := singleMainReply + "\n  1 background task · ↓ to manage"
+	twoSolidReplies := singleMainReply + "\n● Done."
+	realSwitcher := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"  Ask  Branch   Submit",
+		"",
+		"  │ Which branch should we check?",
+		"",
+		"❯ 1. main",
+		"  2. release",
+		"  3. Type something else",
+		"",
+		"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+		"  ● main",
+		"❯ ◯ writer  2s",
+	}, "\n")
+
+	cases := []struct {
+		name        string
+		screen      string
+		wantBounded bool
+	}{
+		{name: "narrow_wrapped_num1_before_footer", screen: screenNum1, wantBounded: true},
+		{name: "narrow_wrapped_num3_before_footer", screen: screenNum3, wantBounded: true},
+		{name: "single_bullet_main_reply_after_select_branch", screen: singleMainReply, wantBounded: false},
+		{name: "single_bullet_main_with_bg_task_bar", screen: bgTaskReply, wantBounded: false},
+		{name: "two_solid_assistant_replies", screen: twoSolidReplies, wantBounded: false},
+		{name: "real_two_row_subagent_switcher", screen: realSwitcher, wantBounded: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := strings.Split(tc.screen, "\n")
+			top, end, ok := askDialogBounds(lines)
+			if ok != tc.wantBounded {
+				t.Fatalf("askDialogBounds = (%d, %d, %v), want ok=%v", top, end, ok, tc.wantBounded)
+			}
+			goSteady := steadyScreen([]byte(tc.screen + "\n"))
+			for _, eng := range awkEngines {
+				out, err := runSteadyAwk(eng, tc.screen)
+				if err != nil {
+					t.Fatalf("%s: %v", eng, err)
+				}
+				if string(out) != string(goSteady) {
+					t.Fatalf("%s steadyAwk mismatch:\n--- %s ---\n%s\n--- go ---\n%s", eng, eng, out, goSteady)
+				}
+			}
+		})
+	}
+}

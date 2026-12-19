@@ -13,16 +13,24 @@ type DialogReadiness struct {
 	Semantic *PromptSemantic `json:"-"`
 }
 
-// CheckDialogReady runs strict fail-closed dialog readiness checks for agent
-// ("claude", "codex", "opencode", "agy", "devin") against rawScreen.
+// CheckDialogReady runs strict fail-closed dialog readiness checks for an
+// explicit supported agent ("claude", "codex", "opencode", "agy", "devin")
+// against rawScreen. Empty or unknown agent names fail closed immediately with
+// Reason="unsupported_agent".
 func CheckDialogReady(agent, rawScreen string) DialogReadiness {
+	ag := strings.ToLower(strings.TrimSpace(agent))
+	switch ag {
+	case "claude", "codex", "opencode", "agy", "devin":
+	default:
+		return DialogReadiness{Ready: false, Reason: "unsupported_agent"}
+	}
+
 	rawNorm := strings.NewReplacer("\x00", "", "\r", "").Replace(rawScreen)
 	plain := cleanMenuScreen(rawScreen)
 	if strings.TrimSpace(plain) == "" {
 		return DialogReadiness{Ready: false, Reason: "empty_screen"}
 	}
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	ag := strings.ToLower(strings.TrimSpace(agent))
 
 	switch ag {
 	case "codex":
@@ -37,21 +45,33 @@ func CheckDialogReady(agent, rawScreen string) DialogReadiness {
 		if !ok || m == nil {
 			return DialogReadiness{Ready: false, Reason: "codex_menu_unreadable"}
 		}
+		if strings.TrimSpace(m.Subject) == "" {
+			return DialogReadiness{Ready: false, Reason: "codex_missing_subject"}
+		}
 		return DialogReadiness{Ready: true, Menu: m}
 
 	case "claude":
 		sem, semOK := ParseClaudePromptSemantic(rawScreen)
-		m, mOK := ParseChoiceMenuFor("claude", rawScreen)
-		if semOK && sem != nil {
-			return DialogReadiness{Ready: true, Menu: m, Semantic: sem}
+		mStrict, mStrictOK := parseNumberedChoiceMenuAt(lines, false, false, false, true, true)
+		if !mStrictOK {
+			if mCur, curOK := parseCursorChoiceMenu(lines); curOK && mCur != nil {
+				mStrict = mCur
+				mStrictOK = true
+			}
 		}
-		if mOK && m != nil {
-			if m.Kind == "cursor" {
-				return DialogReadiness{Ready: true, Menu: m}
+		if semOK && sem != nil {
+			if !sem.HasFooterCue {
+				return DialogReadiness{Ready: false, Reason: "claude_missing_footer"}
 			}
-			if mStrict, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, true); ok && mStrict != nil {
-				return DialogReadiness{Ready: true, Menu: mStrict}
+			if !mStrictOK || mStrict == nil {
+				return DialogReadiness{Ready: false, Reason: "claude_dialog_not_ready"}
 			}
+			return DialogReadiness{Ready: true, Menu: mStrict, Semantic: sem}
+		}
+		if mStrictOK && mStrict != nil {
+			return DialogReadiness{Ready: true, Menu: mStrict}
+		}
+		if _, mLooseOK := parseNumberedChoiceMenuAt(lines, false, false, false, true, false); mLooseOK {
 			return DialogReadiness{Ready: false, Reason: "claude_missing_footer"}
 		}
 		return DialogReadiness{Ready: false, Reason: "claude_dialog_not_ready"}
@@ -78,12 +98,6 @@ func CheckDialogReady(agent, rawScreen string) DialogReadiness {
 			return DialogReadiness{Ready: false, Reason: "devin_dialog_not_ready"}
 		}
 		return DialogReadiness{Ready: true, Menu: m}
-
-	default:
-		m, ok := ParseChoiceMenuFor(ag, rawScreen)
-		if !ok || m == nil {
-			return DialogReadiness{Ready: false, Reason: "dialog_not_ready"}
-		}
-		return DialogReadiness{Ready: true, Menu: m}
 	}
+	return DialogReadiness{Ready: false, Reason: "unsupported_agent"}
 }

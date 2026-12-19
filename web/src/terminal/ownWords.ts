@@ -282,7 +282,7 @@ const NAV_HINT = /Enter to (?:select|confirm|submit)|to navigate|to switch|Space
 const SPINNER = /^[*·✢✳✶✻✽] (?:[A-Za-z0-9 -]*….*|Waiting for \d+ background (?:task|agent|shell)s?.*)$/
 const AGENT_ROW = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
 const AGENT_MAIN = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$/
-const AGENT_SWITCHER_HINT = /(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch|↓\s+to\s+manage|select\s+(?:git\s+)?branch)/i
+const AGENT_SWITCHER_HINT = /(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch)/i
 
 function isBottomAgentListRun(lines: string[], lo: number, hi: number): boolean {
   if (lo < 0 || hi >= lines.length || lo > hi) return false
@@ -293,13 +293,8 @@ function isBottomAgentListRun(lines: string[], lo: number, hi: number): boolean 
     if (lines[i].includes('❯') || lines[i].includes('◯')) hasExplicitMark = true
   }
   if (!hasMain) return false
-  if (hi - lo + 1 >= 2 || hasExplicitMark) return true
+  if (hasExplicitMark) return true
   for (let seen = 0, j = hi + 1; j < lines.length && seen < 2; j++) {
-    if (!lines[j].trim()) continue
-    seen++
-    if (AGENT_SWITCHER_HINT.test(lines[j])) return true
-  }
-  for (let seen = 0, j = lo - 1; j >= 0 && seen < 2; j--) {
     if (!lines[j].trim()) continue
     seen++
     if (AGENT_SWITCHER_HINT.test(lines[j])) return true

@@ -725,6 +725,7 @@ func TestExitedAgentsConfig(t *testing.T) {
 func TestScreenMatchV2Config(t *testing.T) {
 	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_SCREEN_MATCH_V2", "")
 
 	c, err := Load()
 	if err != nil {

@@ -63,7 +63,7 @@ export type AskScreen =
 
 const optionLine = /^\s*(?:[↑↓]\s*)?(❯)?(?:\s*[↑↓])?\s*(\d{1,2})\.\s+(?:\[( |✔)\]\s+)?(.*?)\s*$/
 const optionHeadRe = /^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+(?:\[(?: |✔)\]\s+)?/
-const scrolledOptLine = /^\s*[↑↓]\s*\d{1,2}\.\s+/
+const scrolledOptLine = /^\s*(?:[↑↓]\s*(?:[❯›]\s*)?|[❯›]\s*[↑↓]\s*)\d{1,2}\.\s+/
 const chatLine = /^\s*(❯\s*)?(?:(\d{1,2})\.\s+)?Chat about this\s*$/i
 const multiTabLine = /^\s*←\s+(?:[☐☒☑]\s+\S.*?\s+)+[✔✓]\s+Submit(?:\s+→)?\s*$/
 const submitTabLine = /^\s*(?:←\s+)?(?:[☐☒]\s+\S.*?\s*)+[✔✓]\s+Submit(?:\s+→)?\s*$/
@@ -516,8 +516,8 @@ function options(lines: string[], beside = false): ScreenOption[] {
       }
       continue
     }
-    if (optIndent < 0) optIndent = l.indexOf(m[2] + '.')
-    if (baseDigitCol < 0 && !scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
+    if (optIndent < 0) optIndent = optionDigitCol(left, m[2])
+    if (baseDigitCol < 0) baseDigitCol = optionDigitCol(left, m[2])
     const head = optionHeadRe.exec(left)?.[0] ?? ''
     const lblIndent = displayWidth(head)
     out.push({
@@ -554,8 +554,8 @@ function described(lines: string[]): ScreenOption[] {
         rows: [m[4].trim()],
         rowIndents: [lblIndent],
       })
-      indent = l.indexOf(m[2] + '.')
-      if (baseDigitCol < 0 && !scrolledOptLine.test(l)) baseDigitCol = optionDigitCol(l, m[2])
+      indent = optionDigitCol(l, m[2])
+      if (baseDigitCol < 0) baseDigitCol = optionDigitCol(l, m[2])
       continue
     }
     const last = out[out.length - 1]
@@ -902,7 +902,6 @@ function parseCompactReview(lines: string[]): { screen: Extract<AskScreen, { kin
 }
 
 function findAskAnchorDigitCol(slice: string[]): number {
-  let cursorCol = -1
   let minCol = -1
   let seenNumbered = false
   for (let i = slice.length - 1; i >= 0; i--) {
@@ -920,16 +919,11 @@ function findAskAnchorDigitCol(slice: string[]): number {
     const m = optionLine.exec(left)
     if (!m) continue
     seenNumbered = true
-    if (scrolledOptLine.test(left)) continue
     const col = optionDigitCol(left, m[2])
     if (col < 0) continue
-    if (m[1]) {
-      cursorCol = col
-      break
-    }
     if (minCol < 0 || col < minCol) minCol = col
   }
-  return cursorCol >= 0 ? cursorCol : minCol
+  return minCol
 }
 
 export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: AskScreenFailure } {
@@ -1033,11 +1027,11 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
               if (wantNum === 0) {
                 wantNum = num
                 first = i
-                if (!scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
+                if (baseDigitCol < 0) baseDigitCol = optionDigitCol(left, m[2])
               } else if (num === wantNum - 1) {
                 wantNum = num
                 first = i
-                if (baseDigitCol < 0 && !scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
+                if (baseDigitCol < 0) baseDigitCol = optionDigitCol(left, m[2])
               } else {
                 nonContig = tabEnd + 1 + i
                 break
@@ -1102,11 +1096,11 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             if (wantNum === 0) {
               wantNum = num
               first = i
-              if (!scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
+              if (baseDigitCol < 0) baseDigitCol = optionDigitCol(left, m[2])
             } else if (num === wantNum - 1) {
               wantNum = num
               first = i
-              if (baseDigitCol < 0 && !scrolledOptLine.test(left)) baseDigitCol = optionDigitCol(left, m[2])
+              if (baseDigitCol < 0) baseDigitCol = optionDigitCol(left, m[2])
             } else {
               nonContig = start + 1 + i
               break

@@ -30,13 +30,17 @@ var (
 	boundsSpinnerLine         = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
 	boundsAgentRow            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
 	boundsAgentMain           = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$`)
-	boundsAgentSwitcherHint   = regexp.MustCompile(`(?i)(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch|↓\s+to\s+manage|select\s+(?:git\s+)?branch)`)
+	boundsAgentSwitcherHint   = regexp.MustCompile(`(?i)(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch)`)
 	boundsLeadingCursor       = regexp.MustCompile(`^[ \t]*(?:│[ \t]*)?❯[ \t]`)
 )
 
 // isBottomAgentListRun reports whether lines[lo..hi] (a maximal contiguous run
 // of boundsAgentRow lines) is genuinely Claude Code's bottom subagent switcher
-// list rather than a single-line assistant reply like "● main".
+// list rather than assistant replies like "● main" or "● main\n● Done.".
+// Requires a "main" row AND either a subagent-only glyph ("◯" or "❯") on at
+// least one row of the run, or an explicit switcher footer strictly BELOW hi
+// (never scanning upward across dialog footers/options, and never treating
+// background-task status bars like "↓ to manage" as a switcher).
 func isBottomAgentListRun(lines []string, lo, hi int) bool {
 	if lo < 0 || hi >= len(lines) || lo > hi {
 		return false
@@ -54,21 +58,10 @@ func isBottomAgentListRun(lines []string, lo, hi int) bool {
 	if !hasMain {
 		return false
 	}
-	if hi-lo+1 >= 2 || hasExplicitMark {
+	if hasExplicitMark {
 		return true
 	}
-	// Single "● main" row without cursor/hollow glyph: only treat as a switcher
-	// when explicit switcher hints appear immediately adjacent.
 	for seen, j := 0, hi+1; j < len(lines) && seen < 2; j++ {
-		if boundsBlankLine.MatchString(lines[j]) {
-			continue
-		}
-		seen++
-		if boundsAgentSwitcherHint.MatchString(lines[j]) {
-			return true
-		}
-	}
-	for seen, j := 0, lo-1; j >= 0 && seen < 2; j-- {
 		if boundsBlankLine.MatchString(lines[j]) {
 			continue
 		}
@@ -304,7 +297,7 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 	// starting with "1. ..." or "3. ..." directly above the footer is never
 	// mistaken for the anchor option column.
 	{
-		cursorCol, minCol := -1, -1
+		minCol := -1
 		seenOpt := false
 		for i := scanStart; i >= limit; i-- {
 			l := lines[i]
@@ -320,20 +313,12 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			if idx := boundsOptLine.FindStringSubmatchIndex(l); idx != nil {
 				seenOpt = true
 				col := wrapWidth(wrapExpandTabs(l[:idx[4]]))
-				if idx[2] >= 0 {
-					cursorCol = col
-					break
-				}
 				if minCol < 0 || col < minCol {
 					minCol = col
 				}
 			}
 		}
-		if cursorCol >= 0 {
-			baseDigitCol = cursorCol
-		} else {
-			baseDigitCol = minCol
-		}
+		baseDigitCol = minCol
 	}
 	for i := scanStart; i >= limit; i-- {
 		l := lines[i]

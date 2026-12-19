@@ -167,6 +167,9 @@ type PromptSemantic struct {
 	// the screen carries no distinguishing ANSI tab styling.
 	HasActiveTab bool `json:"-"`
 	ActiveTab    int  `json:"-"`
+	// HasFooterCue reports whether a valid bottom key-hint footer appeared
+	// beneath the option list (used by strict CheckDialogReady("claude", ...)).
+	HasFooterCue bool `json:"-"`
 }
 
 var (
@@ -298,6 +301,7 @@ func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
 	if !ok {
 		return nil, false
 	}
+	sem.HasFooterCue = block.hasFooterCue
 	computePromptHashes(sem)
 	return sem, true
 }
@@ -462,7 +466,7 @@ func isIndentedContNumberedLine(l string, baseDigitCol int) bool {
 	return wrapWidth(wrapExpandTabs(l[:idx[4]])) >= baseDigitCol+2
 }
 
-func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
+func isOptionContLine(lines []string, i int, optLine int, beside bool, baseDigitCol int) bool {
 	if i <= optLine || i >= len(lines) {
 		return false
 	}
@@ -475,6 +479,9 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 		return false
 	}
 	optDigitCol := optLineDigitCol(stripBoxBorders(lines[optLine]))
+	if baseDigitCol >= 0 && (optDigitCol < 0 || baseDigitCol < optDigitCol) {
+		optDigitCol = baseDigitCol
+	}
 	if (semOptLineRe.MatchString(l) && !isIndentedContNumberedLine(l, optDigitCol)) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) {
 		return false
 	}
@@ -560,6 +567,12 @@ func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor
 			if blk, ok := tryCollectMenuFrom(lines, previewOnly, beside, floor, anchor); ok {
 				return blk, true
 			}
+			// Never skip past an active cursor-marked option/submit/chat row
+			// when menu collection fails (e.g. double cursor "❯ 1. / 2. / ❯ 3.")
+			// so a malformed multi-cursor menu can never truncate to options 1..2.
+			if strings.Contains(l, "❯") {
+				break
+			}
 		}
 		if isInBottomAgentList(lines, anchor) {
 			continue
@@ -594,7 +607,6 @@ func findSemAnchorOptDigitCol(lines []string, previewOnly []bool, floor, anchor 
 	if limit < floor {
 		limit = floor
 	}
-	cursorCol := -1
 	minCol := -1
 	seenNumbered := false
 	for i := anchor; i >= limit; i-- {
@@ -624,20 +636,10 @@ func findSemAnchorOptDigitCol(lines []string, previewOnly []bool, floor, anchor 
 			continue
 		}
 		seenNumbered = true
-		if menuScrolledRowRe.MatchString(l) {
-			continue
-		}
 		col := wrapWidth(wrapExpandTabs(l[:idx[4]]))
-		if idx[2] >= 0 {
-			cursorCol = col
-			break
-		}
 		if minCol < 0 || col < minCol {
 			minCol = col
 		}
-	}
-	if cursorCol >= 0 {
-		return cursorCol
 	}
 	return minCol
 }
@@ -664,7 +666,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			if previewOnly != nil && previewOnly[k] {
 				break
 			}
-			if !isOptionContLine(lines, k, anchor, beside) {
+			if !isOptionContLine(lines, k, anchor, beside, optDigitCol) {
 				break
 			}
 			cl := stripBoxBorders(lines[k])
@@ -702,7 +704,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			lbl := strings.TrimSpace(sub(4))
 			lblIndent := wrapWidth(wrapExpandTabs(l[:idx[8]]))
 			isChat := strings.EqualFold(lbl, "Chat about this")
-			if optDigitCol < 0 && idx[4] >= 0 && !menuScrolledRowRe.MatchString(l) {
+			if optDigitCol < 0 && idx[4] >= 0 {
 				optDigitCol = wrapWidth(wrapExpandTabs(l[:idx[4]]))
 			}
 
@@ -826,7 +828,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		// Check if line is a continuation/description of an earlier numbered option.
 		if len(rows) > 0 {
 			optAbove := findNearestOptionAbove(lines, i, limit, optDigitCol)
-			if optAbove >= 0 && isOptionContLine(lines, i, optAbove, beside) {
+			if optAbove >= 0 && isOptionContLine(lines, i, optAbove, beside, optDigitCol) {
 				pendingExtra = append([]string{trimmed}, pendingExtra...)
 				pendingExtraIndents = append([]int{lineLeadWidth(l)}, pendingExtraIndents...)
 				continue
@@ -920,7 +922,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			hasSpaceToggle = true
 			hasFooterCue = true
 		}
-		if semHintLineRe.MatchString(clean) || IsAskKeyHintLine(clean) || menuKeyHintRe.MatchString(clean) {
+		if semHintLineRe.MatchString(clean) || IsAskKeyHintLine(clean) || isStrictMenuKeyHintLine(clean) {
 			hasFooterCue = true
 		}
 	}
@@ -1037,18 +1039,65 @@ func isUnindentedPermHead(l string) bool {
 	return semPermToolHeadRe.MatchString(base)
 }
 
+var heredocOpenRe = regexp.MustCompile(`<<-?\s*(?:'([A-Za-z0-9_.-]+)'|"([A-Za-z0-9_.-]+)"|\\?([A-Za-z0-9_.-]+))`)
+
+// isRuleInsideHeredoc reports whether the candidate horizontal rule at
+// lines[ruleIdx] sits strictly inside a shell heredoc (opened above ruleIdx
+// by <<TAG and closed below ruleIdx before endIdx by a line whose trimmed
+// text equals TAG, with no earlier closure before ruleIdx).
+func isRuleInsideHeredoc(lines []string, ruleIdx, endIdx, floor int) bool {
+	if ruleIdx <= floor || ruleIdx >= endIdx || endIdx > len(lines) {
+		return false
+	}
+	scanMin := ruleIdx - 60
+	if scanMin < floor {
+		scanMin = floor
+	}
+	for op := ruleIdx - 1; op >= scanMin; op-- {
+		raw := lines[op]
+		if strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "❯ ") || strings.HasPrefix(raw, "⎿ ") {
+			break
+		}
+		clean := strings.TrimSpace(stripBoxBorders(raw))
+		if IsAskKeyHintLine(clean) || isStrictMenuKeyHintLine(clean) || decorPermConfirmQRe.MatchString(clean) {
+			break
+		}
+		ms := heredocOpenRe.FindAllStringSubmatch(clean, -1)
+		for _, m := range ms {
+			tag := m[1]
+			if tag == "" {
+				tag = m[2]
+			}
+			if tag == "" {
+				tag = m[3]
+			}
+			if tag == "" {
+				continue
+			}
+			closedBefore := false
+			for k := op + 1; k < ruleIdx; k++ {
+				if strings.TrimSpace(semGutterRe.ReplaceAllString(stripBoxBorders(lines[k]), "")) == tag {
+					closedBefore = true
+					break
+				}
+			}
+			if closedBefore {
+				continue
+			}
+			for k := ruleIdx + 1; k < endIdx; k++ {
+				if strings.TrimSpace(semGutterRe.ReplaceAllString(stripBoxBorders(lines[k]), "")) == tag {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	lim := firstOptLine - 80
 	if lim < floor {
 		lim = floor
-	}
-	maxRuleW := 0
-	for k := lim; k < firstOptLine; k++ {
-		if !boundsIsIndented(lines[k]) && IsUnindentedSolidPureRule(lines[k]) {
-			if w := MenuDisplayWidth(strings.TrimRight(lines[k], " \t")); w > maxRuleW {
-				maxRuleW = w
-			}
-		}
 	}
 	start := lim
 	ruleIdx := -1
@@ -1064,7 +1113,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 		}
 		clean := stripBoxBorders(l)
 		trimmedClean := strings.TrimSpace(clean)
-		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean) || IsAskKeyHintLine(trimmedClean) || menuKeyHintRe.MatchString(trimmedClean) || decorPermConfirmQRe.MatchString(trimmedClean)) {
+		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean) || IsAskKeyHintLine(trimmedClean) || isStrictMenuKeyHintLine(trimmedClean) || decorPermConfirmQRe.MatchString(trimmedClean)) {
 			break
 		}
 		if !boundsIsIndented(l) && (IsUnindentedSolidPureRule(l) || IsBoxTopLine(l) || (sawAskOrReview && IsSolidTitledRule(l))) {
@@ -1080,17 +1129,12 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			if fb < firstOptLine && isUnindentedPermHead(lines[fb]) {
 				permHeadStart = j + 1
 				ruleIdx = j
-				// Stop immediately once we hit a full-width top rule directly
-				// above a recognized tool header so a quoted "──── / Bash command"
-				// block in prior assistant history is never merged into the
-				// active permission preview. Only continue past a strictly
-				// narrower inner rule (e.g. a 16-col rule inside a heredoc
-				// under a 72-col real top rule).
-				if IsBoxTopLine(l) {
-					break
-				}
-				ruleW := MenuDisplayWidth(strings.TrimRight(l, " \t"))
-				if maxRuleW <= 0 || ruleW >= maxRuleW {
+				// Stop immediately at the real top rule directly above a
+				// recognized tool header (regardless of rule width) UNLESS
+				// this rule sits strictly inside an active shell heredoc
+				// body (<<TAG ... TAG), where we must keep scanning upward
+				// to the true outer top rule.
+				if IsBoxTopLine(l) || !isRuleInsideHeredoc(lines, j, firstOptLine, lim) {
 					break
 				}
 			} else if ruleIdx < 0 {
