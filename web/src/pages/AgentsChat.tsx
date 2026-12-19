@@ -25,7 +25,7 @@ import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, useToast, type MenuItem, 
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
-import { HostHistoryDialog } from '../terminal/hostHistory'
+import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
 import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, unsendable } from '../terminal/drafts'
 import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
@@ -78,7 +78,7 @@ import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
 import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
-import { canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
+import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
@@ -565,7 +565,14 @@ const labelOf = (e: Entry, said: string, hosts: number, named = true, sameWsPare
 function rawCmdsOf(r: AgentRow): RowCmds | undefined {
   const a = r.a
   if (r.lost || !a.bg_cmds) return undefined
-  return { n: a.bg_cmds, list: (a.bg_cmd_list ?? []).map((c) => ({ task: c.task, title: c.title, desc: c.desc, since: c.since, out: c.out })), tasks: a.bg_cmd_tasks }
+  return {
+    n: a.bg_cmds,
+    list: (a.bg_cmd_list ?? []).map((c) => {
+      const hint = (c as { agent_hint?: string }).agent_hint
+      return { task: c.task, title: c.title, desc: c.desc, since: c.since, out: c.out, ...(hint ? { agent_hint: hint } : {}) }
+    }),
+    tasks: a.bg_cmd_tasks,
+  }
 }
 
 // Commands its agent left running in the background, as its row says them:
@@ -2071,6 +2078,47 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     return at !== undefined && Date.now() - at >= MISSING_MS
   }
   const [liveMarks, setLiveMarks] = useState<Record<string, LiveTabMark>>({})
+  const [liveStatuses, setLiveStatuses] = useState<Record<string, ActivePaneLiveStatus>>({})
+  const onLiveStatus = useCallback((v: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => {
+    if (!v) return
+    setLiveStatuses((was) => {
+      if (v.clear) {
+        if (!(v.key in was)) return was
+        const next = { ...was }
+        delete next[v.key]
+        return next
+      }
+      const prev = was[v.key]
+      if (
+        prev &&
+        prev.paneId === v.paneId &&
+        prev.session === v.session &&
+        prev.pid === v.pid &&
+        prev.start === v.start &&
+        prev.agent === v.agent &&
+        prev.agentStatus === v.agentStatus &&
+        prev.waitingFor === v.waitingFor &&
+        prev.workingSince === v.workingSince &&
+        prev.model === v.model
+      ) {
+        return was
+      }
+      return {
+        ...was,
+        [v.key]: {
+          paneId: v.paneId,
+          session: v.session,
+          pid: v.pid,
+          start: v.start,
+          agent: v.agent,
+          agentStatus: v.agentStatus,
+          waitingFor: v.waitingFor,
+          workingSince: v.workingSince,
+          model: v.model,
+        },
+      }
+    })
+  }, [])
   const onLiveMark = useCallback((v: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => {
     if (!v) return
     setLiveMarks((was) => {
@@ -2161,6 +2209,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       ? { mark: live.mark, bgNote: live.bgNote }
       : r
         ? (() => {
+            const keptTab = r.a.exited || e!.s.standalone_exited ? undefined : keptConvoState(e!.s.id, e!.pane)
             const overlay = resolveHerdrKeptOverlay({
               herdr: {
                 paneId: r.a.pane_id,
@@ -2168,7 +2217,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
                 lost: r.lost || r.reconnecting,
                 gen: herdrRowGen(r),
               },
-              kept: r.a.exited || e!.s.standalone_exited ? undefined : keptConvoState(e!.s.id, e!.pane),
+              kept: keptTab,
+            })
+            const liveApp = applyActivePaneLiveStatus({
+              herdr: {
+                paneId: r.a.pane_id,
+                session: r.a.session,
+                lost: r.lost,
+                reconnecting: r.reconnecting,
+              },
+              overlay,
+              keptBind: keptTab?.bind,
+              live: liveStatuses[x.key],
             })
             const raw = (['blocked', 'working', 'done', 'idle', 'unknown'] as const).includes(r.a.status as AgentStatus) ? (r.a.status as AgentStatus) : 'unknown'
             const rec = reconcileAgentStatus({
@@ -2180,11 +2240,11 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
               bg: r.lost || r.reconnecting ? undefined : r.bg,
               bgChecking: r.a.bg === 'checking',
               bgSince: r.a.bg_since,
-              convoLive: overlay.convoLive,
-              convoAgent: overlay.convoAgent,
-              convoStatus: overlay.convoStatus,
-              convoWaitingFor: overlay.convoWaitingFor,
-              convoWorkingSince: overlay.convoWorkingSince,
+              convoLive: liveApp.convoLive,
+              convoAgent: liveApp.convoAgent,
+              convoStatus: liveApp.convoStatus,
+              convoWaitingFor: liveApp.convoWaitingFor,
+              convoWorkingSince: liveApp.convoWorkingSince,
               convoExited: exitedAgentsOn ? overlay.exited : (overlay.exited && !overlay.exitAbnormal),
               convoExitedAt: exitedAgentsOn ? overlay.exitedAt : (overlay.exited && !overlay.exitAbnormal ? overlay.exitedAt : undefined),
               convoExitAbnormal: exitedAgentsOn ? overlay.exitAbnormal : undefined,
@@ -2606,12 +2666,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       currentKey: focusedKey,
       splitKeys,
       placedAs,
+      liveStatuses,
       onPick: (e, how) => chooseFromListRef.current(e, how),
       menuOf: (e) => (sidebarRowMenuRef.current ? sidebarRowMenuRef.current(e) : fallbackRowMenuRef.current(e)),
       exitedAgentsOn,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
+  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
   const focusedRow = focusedKey ? sidebarRows.find((r) => r.key === focusedKey) : undefined
   const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
   useEffect(() => {
@@ -3244,6 +3305,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         onNewSubagent={(p) => setNewAgent(p)}
         onHead={isFocused ? onHead : undefined}
         onLiveMark={onLiveMark}
+        onLiveStatus={onLiveStatus}
         toast={toast}
         composerEnter={prefs.composerEnter}
         sent={sentBy[k] ?? NO_SENT}
@@ -4029,11 +4091,12 @@ function buildAgentListRows(opts: {
   currentKey: string | null
   splitKeys?: ReadonlySet<string>
   placedAs?: { key: string; as: NonNullable<ConvoListRow['placeAs']> } | null
+  liveStatuses?: Readonly<Record<string, ActivePaneLiveStatus>>
   onPick: (e: Entry, how?: PickHow) => void
   menuOf?: (e: Entry) => (MenuItem | null)[]
   exitedAgentsOn?: boolean
 }): ConvoListRow[] {
-  const { entries, all, pins, currentKey, splitKeys, placedAs, onPick, menuOf, exitedAgentsOn = false } = opts
+  const { entries, all, pins, currentKey, splitKeys, placedAs, liveStatuses, onPick, menuOf, exitedAgentsOn = false } = opts
   const hosts = hostCount(entries)
   const wsByKey = new Map<string, string>()
   const liveKeys = new Set<string>()
@@ -4113,6 +4176,17 @@ function buildAgentListRows(opts: {
         },
         kept,
       })
+      const liveApp = applyActivePaneLiveStatus({
+        herdr: {
+          paneId: r.a.pane_id,
+          session: r.a.session,
+          lost: r.lost,
+          reconnecting: r.reconnecting,
+        },
+        overlay,
+        keptBind: kept?.bind,
+        live: liveStatuses?.[e.key],
+      })
       const hostShort = e.s.meta?.t === 'tmux' ? e.s.meta.host_short : undefined
       const named =
         ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
@@ -4136,11 +4210,11 @@ function buildAgentListRows(opts: {
         bg: r.lost || r.reconnecting ? undefined : r.bg,
         bgChecking: r.a.bg === 'checking',
         bgSince: r.a.bg_since,
-        convoLive: overlay.convoLive,
-        convoAgent: overlay.convoAgent,
-        convoStatus: overlay.convoStatus,
-        convoWaitingFor: overlay.convoWaitingFor,
-        convoWorkingSince: overlay.convoWorkingSince,
+        convoLive: liveApp.convoLive,
+        convoAgent: liveApp.convoAgent,
+        convoStatus: liveApp.convoStatus,
+        convoWaitingFor: liveApp.convoWaitingFor,
+        convoWorkingSince: liveApp.convoWorkingSince,
         convoExited: exitedAgentsOn ? overlay.exited : normalConvoExited,
         convoExitedAt: exitedAgentsOn ? overlay.exitedAt : (normalConvoExited ? overlay.exitedAt : undefined),
         convoExitAbnormal: exitedAgentsOn ? overlay.exitAbnormal : undefined,
@@ -4217,7 +4291,7 @@ function buildAgentListRows(opts: {
         exitSignal: exitedAgentsOn ? r.a.exit_signal : undefined,
         exitUnknownReason: exitedAgentsOn ? r.a.exit_unknown_reason : undefined,
         interrupted,
-        model: r.lost ? undefined : r.a.model,
+        model: r.lost ? undefined : (r.a.model || liveApp.liveModel),
         glance: r.lost || bg === 'stale' || (bg === 'running' && st !== 'done') ? undefined : () => glanceOf(e.s.id, e.pane, st, r.a.since) || (st === 'blocked' ? (waitNow ?? '') : ''),
         cmds,
         tasks,
@@ -4285,6 +4359,7 @@ function buildAgentListRows(opts: {
       where: whereOf(e, hosts, title),
       now: legacyNow,
       program: keptFresh ? kept.bind?.agent : undefined,
+      model: keptFresh ? (liveStatuses?.[e.key]?.model || kept.model) : liveStatuses?.[e.key]?.model,
       mux: sessionMuxKind(e.s),
       status: e.s.state === 'reconnecting' ? 'unknown' : tmuxStatus,
       liveStatus: e.s.state === 'reconnecting' ? 'unknown' : tmuxStatus,
@@ -4313,9 +4388,10 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
+  onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
   cur: Entry
   entries: Entry[]
   all: SessionInfo[]
@@ -4709,6 +4785,26 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     })
     return () => onLiveMark({ key: cur.key, clear: true })
   }, [onLiveMark, active, cur.key, liveRowStatus, liveRowDisplay.mark, liveRowDisplay.bgNote, liveRowGen, liveRowRound, liveRowSession, liveRowRawStatus])
+  useEffect(() => {
+    if (!onLiveStatus) return
+    if (!active || convo.failing || !convo.bind || !convo.bind.pane) {
+      onLiveStatus({ key: cur.key, clear: true })
+      return
+    }
+    onLiveStatus({
+      key: cur.key,
+      paneId: convo.bind.pane,
+      session: convo.bind.session || undefined,
+      pid: convo.bind.pid || undefined,
+      start: convo.bind.start || undefined,
+      agent: convo.bind.agent || undefined,
+      agentStatus: convo.agentStatus,
+      waitingFor: convo.waitingFor,
+      workingSince: convoWorkingSince,
+      model: convo.meta?.model || undefined,
+    })
+    return () => onLiveStatus({ key: cur.key, clear: true })
+  }, [onLiveStatus, active, cur.key, convo.failing, convo.bind, convo.agentStatus, convo.waitingFor, convoWorkingSince, convo.meta?.model])
   // A finished one looked at here is seen: the gateway keeps it, so it is
   // no longer "done" in any browser (herdr's own word goes only with its
   // pane focused in herdr). Not while the page is behind another.
@@ -4966,7 +5062,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const agentKindNow = useRef<string | undefined>(undefined)
   const activeBlockerNow = useRef<TerminalBlockerState | null>(null)
   const checkBlockerNow = useRef<(() => void) | null>(null)
-  const applyLive = (code: string | undefined, agentKind?: string, extra?: Record<string, unknown>): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
+  const applyLive = (code: string | undefined, agentKind?: string, extra?: Record<string, unknown> | ScreenBlocker): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
     const draftText = typeof extra?.draft === 'string' ? extra.draft : undefined
     const digest = typeof extra?.digest === 'string' ? extra.digest : undefined
     const dismissedReason = dismissedLiveRef.current.get(bindKey) ?? null
@@ -5136,6 +5232,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }, [herdr, active, row?.a.pane_id, row?.a.status, devin, agy, convo.refresh])
   // (Claude Code's own keys and pickers: not Codex's, OpenCode's, Antigravity's, Devin's, nor pi's.)
   const notClaude = convo.bind?.agent ? convo.bind.agent !== 'claude' : !!row && (isCodex(row.a.agent) || isOpenCode(row.a.agent) || isAgy(row.a.agent) || isDevin(row.a.agent) || isPi(row.a.agent))
+  const hostHistoryAgent = agy ? 'agy' : notClaude ? (convo.bind?.agent || row?.a.agent || 'other') : 'claude'
+  const canHostHistory = hostHistorySupported(hostHistoryAgent)
+  useEffect(() => {
+    if (!canHostHistory && hostHistory) setHostHistory(false)
+  }, [canHostHistory, hostHistory])
 
   // The permission mode, switched from here: Shift+Tab pressed in its pane,
   // the mode it went to read off its screen (the log says it only with the
@@ -5196,6 +5297,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   if (sendErr && sendErr.bind !== bindKey) setSendErr(null)
   const bindKeyNow = useRef(bindKey)
   bindKeyNow.current = bindKey
+  const agySlashProbeRef = useRef<{ cancel: () => void } | null>(null)
+  useEffect(() => () => {
+    agySlashProbeRef.current?.cancel()
+    agySlashProbeRef.current = null
+  }, [bindKey, sid])
   const reportSendError = (sentBind: string, msg: string, action?: ToastAction) => {
     if (shouldToastSendError({ sameBind: bindKeyNow.current === sentBind, active: activeNow.current })) {
       toast(msg, true, action)
@@ -6623,6 +6729,66 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         const codexQueued = b.agent === 'codex' && (!!queue || !!r?.queued)
         mark({ state: 'waiting', ...(codexQueued ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
+        agySlashProbeRef.current?.cancel()
+        agySlashProbeRef.current = null
+        if (b.agent === 'agy' && isCommand(text)) {
+          // Antigravity interactive slash commands (/usage, /tasks, /rewind, /resume, /model)
+          // open a terminal picker without writing a new JSONL line; probe panel-screen
+          // shortly after send succeeds so the inline PanelWindow pops open right away.
+          dismissedLiveRef.current.delete(sentBind)
+          const probeDelays = [300, 950]
+          const probeStart = Date.now()
+          let cancelled = false
+          let timer: ReturnType<typeof setTimeout> | undefined
+          let ctl: AbortController | null = null
+          const cancel = () => {
+            cancelled = true
+            if (timer !== undefined) clearTimeout(timer)
+            timer = undefined
+            ctl?.abort()
+            ctl = null
+          }
+          const probe = { cancel }
+          agySlashProbeRef.current = probe
+          const runProbe = (attempt: number) => {
+            if (cancelled || !alive.current) return
+            const wait = Math.max(0, probeDelays[attempt] - (Date.now() - probeStart))
+            timer = setTimeout(() => {
+              timer = undefined
+              if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+              if (liveUiNow.current.panelOpen || liveUiNow.current.waits || activeBlockerNow.current) return
+              const nextCtl = new AbortController()
+              ctl = nextCtl
+              void api<{ blocker?: ScreenBlocker }>(
+                'POST',
+                `/api/sessions/${sid}/conversation/panel-screen`,
+                { pane: b.pane, pid: b.pid, start: b.start, session: b.session },
+                { timeoutMs: 8000, signal: nextCtl.signal },
+              ).then(
+                (res) => {
+                  if (ctl === nextCtl) ctl = null
+                  if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+                  if (res?.blocker?.code) {
+                    if (!liveUiNow.current.panelOpen && !liveUiNow.current.waits && !activeBlockerNow.current) {
+                      applyLive(res.blocker.code, b.agent, res.blocker)
+                    }
+                    if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                    return
+                  }
+                  if (attempt + 1 < probeDelays.length) runProbe(attempt + 1)
+                  else if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                },
+                () => {
+                  if (ctl === nextCtl) ctl = null
+                  if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+                  if (attempt + 1 < probeDelays.length) runProbe(attempt + 1)
+                  else if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                },
+              )
+            }, wait)
+          }
+          runProbe(0)
+        }
         const outcome: ConversationSendOutcome = {
           ok: true,
           status: b.agent === 'codex' ? (codexQueued ? 'queued' : 'sent') : isWorkingNow ? 'queued' : 'sent',
@@ -7029,6 +7195,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             } else {
               const act = composerEnterAction({
                 key: e.key,
+                code: e.code,
                 ctrlKey: e.ctrlKey,
                 metaKey: e.metaKey,
                 shiftKey: e.shiftKey,
@@ -7066,7 +7233,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                   { label: t('term.upload'), icon: <Paperclip size={16} />, onSelect: () => fileRef.current?.click() },
                   { label: t('term.commands'), icon: <SquareSlash size={16} />, onSelect: pressCommands },
                   ...recent.map((h, i) => ({ label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80), icon: i === 0 ? <History size={16} /> : <span className="menu-ic-gap" aria-hidden="true" />, separator: i === 0, onSelect: () => putBack(h) })),
-                  { label: t('hostHistory.open'), icon: recent.length ? <span className="menu-ic-gap" aria-hidden="true" /> : <History size={16} />, separator: recent.length === 0, onSelect: () => setHostHistory(true) },
+                  ...(canHostHistory ? [{ label: t('hostHistory.open'), icon: recent.length ? <span className="menu-ic-gap" aria-hidden="true" /> : <History size={16} />, separator: recent.length === 0, onSelect: () => setHostHistory(true) }] : []),
                 ]
               }}
               button={(open, toggle) => (
@@ -7088,8 +7255,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                 label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80),
                 onSelect: () => putBack(h),
               })),
-              // (What was sent anywhere on the host, from any device: Claude Code keeps it.)
-              { label: t('hostHistory.open'), separator: sessionHistory.length > 0, onSelect: () => setHostHistory(true) },
+              // (What was sent anywhere on the host, from any device: Claude Code and Antigravity keep it.)
+              ...(canHostHistory ? [{ label: t('hostHistory.open'), separator: sessionHistory.length > 0, onSelect: () => setHostHistory(true) }] : []),
             ]}
             button={(open, toggle) => (
               <button type="button" className="icon-btn composer-history-btn" disabled={composerDisabled} aria-expanded={open} onClick={toggle} aria-label={t('term.history')} title={t('term.history') + (isTouch ? '' : ' (↑)')}>
@@ -7111,10 +7278,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             <SquareSlash size={18} />
           </button>
           </span>
-          {hostHistory && (
+          {hostHistory && canHostHistory && (
             <HostHistoryDialog
               sid={sid}
               cwd={row?.a.cwd}
+              agent={agy ? 'agy' : 'claude'}
               onPick={(h) => {
                 setHostHistory(false)
                 putBack(h)
@@ -7243,7 +7411,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     if (op && op.key !== bindKey) setOp(null)
   }, [op, bindKey])
   // (A Codex's: compact and start anew, as Claude Code's.)
-  const opsOf = codex ? (['compact', 'rename', 'clear'] as const) : agy ? (['compact', 'clear'] as const) : notClaude ? ([] as const) : (['compact', 'rename', 'clear'] as const)
+  const opsOf = codex || agy ? (['compact', 'rename', 'clear'] as const) : notClaude ? ([] as const) : (['compact', 'rename', 'clear'] as const)
   const canOps = canModel || canEffort || (bound && opsOf.length > 0 && convo.status === 'ready' && (agent?.status === 'idle' || agent?.status === 'done') && !agent?.other)
   const runOp = (b: NonNullable<typeof convo.bind>, text: string) => {
     onInteract?.()
@@ -7933,7 +8101,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     >
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
     <ConversationView
-      onHostHistory={() => setHostHistory(true)}
+      onHostHistory={canHostHistory ? () => setHostHistory(true) : undefined}
       convo={shownConvo}
       diagHint={convoDiagHint}
       hostReconnect={

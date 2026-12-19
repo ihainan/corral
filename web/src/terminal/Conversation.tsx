@@ -4092,9 +4092,9 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
         {sum}
         {!open && first && (
           <span className="convo-running-first">
-            {first.kind === 'agent' && first.agent && (
+            {((first.kind === 'agent' && first.agent) || (first.kind === 'cmd' && first.agent_hint)) && (
               <span className="convo-running-first-ic" aria-hidden="true">
-                <AgentIcon program={first.agent} size={14} bare />
+                <AgentIcon program={first.kind === 'agent' ? first.agent : first.agent_hint} size={14} bare />
               </span>
             )}
             {what(labelOf(first), openOf(first), hintOf(first), staticHintOf(first))}
@@ -4115,9 +4115,9 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
             const isCli = r.kind === 'agent' && !!r.agent
             return (
               <div key={r.id} className={'convo-running-row' + (isCli ? ' is-cli-agent' : '')} data-bg-cli={isCli ? r.agent : undefined}>
-                {isCli && (
+                {(isCli || (r.kind === 'cmd' && !!r.agent_hint)) && (
                   <span className="convo-running-cli-ic" aria-hidden="true">
-                    <AgentIcon program={r.agent} size={14} bare />
+                    <AgentIcon program={isCli ? r.agent : r.agent_hint} size={14} bare />
                   </span>
                 )}
                 {what(labelOf(r), openOf(r), hintOf(r), staticHintOf(r))}
@@ -7621,7 +7621,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                   if (tok) queueMicrotask(() => clearSideScrollHold(tok))
                 }}
               >
-                <AgentIcon program={isCmd ? undefined : x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat && isLive ? 'working' : undefined} badge={tf.state === 'live' ? undefined : tf.state} muted={!isLive} />
+                <AgentIcon program={isCmd ? x.agentHint : x.agent} size={flat ? (isTouchOnly ? 16 : 14) : 18} bare dot={flat && isLive ? 'working' : undefined} badge={tf.state === 'live' ? undefined : tf.state} muted={!isLive} />
                 <span className="convo-list-text">
                   <span className="convo-list-line">
                     <span className="convo-list-title">{label}</span>
@@ -8295,7 +8295,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                 {isCli ? (
                   <AgentIcon program={x.agent} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
                 ) : isCmd ? (
-                  <AgentIcon size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
+                  <AgentIcon program={x.agentHint} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
                 ) : (
                   <span className={'agent-icon is-bare is-plain' + (tipState !== 'live' ? ' is-muted' : '')} style={{ width: 14, height: 14 }} aria-hidden="true">
                     <Bot size={14} />
@@ -8552,7 +8552,7 @@ function cardData(
     hostId,
     sessionId: convo.bind?.session,
     agent: convo.bind?.agent,
-    sessionName: convo.bind?.agent === 'claude' ? convo.bind?.session_name : undefined,
+    sessionName: convo.bind?.agent === 'claude' || convo.bind?.agent === 'agy' ? convo.bind?.session_name : undefined,
     edits: files.size ? { files: [...files.values()].reverse(), add, del } : null,
     running: running ?? convo.running ?? [],
     cmds,

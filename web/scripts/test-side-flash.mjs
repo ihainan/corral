@@ -14,9 +14,11 @@ function loadTs(rel) {
 }
 
 const order = await loadTs('../src/terminal/agentOrder.ts')
-const { IDLE_CHILDREN_KEEP, isFoldableIdleChild, splitIdleChildren, splitIdleChildEntries, mergeAndSortChildren } = order
+const { IDLE_CHILDREN_KEEP, isFoldableIdleChild, splitIdleChildren, splitIdleChildEntries, mergeAndSortChildren, rowTasks } = order
 const sideState = await loadTs('../src/terminal/sideState.ts')
 const {
+  applyActivePaneLiveStatus,
+  conversationRunningItems,
   createHerdrGenTracker,
   herdrSummaryFingerprint,
   OPTIMISTIC_RENAME_TTL_MS,
@@ -615,6 +617,126 @@ const row = (partial) => ({
     /kept\.workingSince\s*\?\?\s*kept\.at/,
     'tmux row must never fall back to kept.at when workingSince is unknown',
   )
+}
+
+// 8. Wave 2D (P1-3): Active pane live status direct feed into sidebar while
+// preserving resolveHerdrKeptOverlay's strict herdrGen equality check, plus
+// live model backfill and agy rename action availability.
+{
+  const keptOldGen = {
+    herdrGen: 1,
+    available: true,
+    bind: { pane: 'w1:p1', pid: 100, start: 5000, session: 's1', agent: 'agy' },
+    agentStatus: 'idle',
+    model: 'gemini-4-neon-high',
+    running: [{ id: 'bg-stale', kind: 'cmd', what: 'old build', cmd: 'npm run build' }],
+  }
+  const overlayInvalid = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, gen: 2 },
+    kept: keptOldGen,
+  })
+  assert.equal(overlayInvalid.usable, false, 'resolveHerdrKeptOverlay must stay strictly invalid when herdrGen advances')
+  assert.equal(overlayInvalid.convoRunning, undefined, 'stale bg task must never resurrect when herdrGen advances')
+
+  // Exact pane + pid + session match feeds live busy status & model to sidebar.
+  const applied = applyActivePaneLiveStatus({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, reconnecting: false },
+    overlay: overlayInvalid,
+    keptBind: keptOldGen.bind,
+    live: {
+      paneId: 'w1:p1',
+      session: 's1',
+      pid: 100,
+      start: 5000,
+      agent: 'agy',
+      agentStatus: 'busy',
+      workingSince: 1_700_000_123_000,
+      model: 'gemini-4-neon-high',
+    },
+  })
+  assert.equal(applied.convoLive, true)
+  assert.equal(applied.convoStatus, 'busy')
+  assert.equal(applied.liveModel, 'gemini-4-neon-high')
+  const recLive = reconcileAgentStatus({
+    herdrStatus: 'idle',
+    herdrRawStatus: 'idle',
+    herdrSince: 1_700_000_000_000,
+    convoLive: applied.convoLive,
+    convoAgent: applied.convoAgent,
+    convoStatus: applied.convoStatus,
+    convoWaitingFor: applied.convoWaitingFor,
+    convoWorkingSince: applied.convoWorkingSince,
+  })
+  assert.equal(recLive.sideStatus, 'working', 'active pane live busy status must upgrade sidebar row to working')
+
+  // Session mismatch must NOT apply live status across different sessions.
+  const wrongSess = applyActivePaneLiveStatus({
+    herdr: { paneId: 'w1:p1', session: 's2', lost: false, reconnecting: false },
+    overlay: overlayInvalid,
+    keptBind: keptOldGen.bind,
+    live: { paneId: 'w1:p1', session: 's1', pid: 100, start: 5000, agent: 'agy', agentStatus: 'busy', model: 'gemini-4-neon-high' },
+  })
+  assert.equal(wrongSess.convoLive, false)
+  assert.equal(wrongSess.convoStatus, undefined)
+
+  // PID mismatch when overlay is valid must NOT apply live status.
+  const overlayValid = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, gen: 1 },
+    kept: keptOldGen,
+  })
+  const wrongPid = applyActivePaneLiveStatus({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, reconnecting: false },
+    overlay: overlayValid,
+    keptBind: keptOldGen.bind,
+    live: { paneId: 'w1:p1', session: 's1', pid: 999, start: 5000, agent: 'agy', agentStatus: 'busy' },
+  })
+  assert.equal(wrongPid.convoStatus, 'idle', 'PID mismatch must not override valid overlay status')
+
+  // P2-5: PID mismatch across herdr.gen advance (gen=1 -> gen=2, overlay.usable === false,
+  // pid=100 vs pid=999) MUST STILL reject live status & model!
+  const wrongPidCrossGen = applyActivePaneLiveStatus({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, reconnecting: false },
+    overlay: overlayInvalid,
+    keptBind: keptOldGen.bind, // pid=100
+    live: { paneId: 'w1:p1', session: 's1', pid: 999, start: 5000, agent: 'agy', agentStatus: 'busy', model: 'wrong-model' },
+  })
+  assert.equal(wrongPidCrossGen.convoLive, false, 'P2-5: cross-gen PID mismatch must refuse convoLive')
+  assert.equal(wrongPidCrossGen.convoStatus, undefined, 'P2-5: cross-gen PID mismatch must refuse convoStatus')
+  assert.equal(wrongPidCrossGen.liveModel, undefined, 'P2-5: cross-gen PID mismatch must refuse liveModel')
+
+  // P2-8: agent_hint ("agy") flows from RowCmds -> rowTasks -> resolveAgentBgTasks ->
+  // conversationRunningItems -> Conversation.tsx AgentIcon without turning cmd into clickable subagent.
+  const hintedCmds = {
+    n: 1,
+    list: [{ task: 'agy-777', title: 'agy -p "audit"', since: 1_700_000_000_000, agent_hint: 'agy' }],
+  }
+  const hintedTasks = rowTasks(undefined, hintedCmds)
+  assert.equal(hintedTasks?.length, 1)
+  assert.equal(hintedTasks[0].kind, 'cmd', 'agent_hint cmd must remain kind=cmd (non-clickable as subagent)')
+  assert.equal(hintedTasks[0].agent, undefined, 'agent_hint cmd must not set clickable subagent program')
+  assert.equal(hintedTasks[0].agentHint, 'agy', 'P2-8: rowTasks must propagate agent_hint to RowTask.agentHint')
+
+  const resolvedHint = resolveAgentBgTasks({
+    herdrTasks: hintedTasks,
+    rawCmds: hintedCmds,
+    convoRunning: [{ id: 'task-1', kind: 'cmd', what: 'agy -p "audit"', cmd: 'agy -p "audit"', ts: new Date(1_700_000_000_000).toISOString() }],
+  })
+  assert.equal(resolvedHint.tasks?.[0]?.id, 'task-1', 'P2-8: synthetic host cmd should upgrade to log task-1')
+  assert.equal(resolvedHint.tasks?.[0]?.agentHint, 'agy', 'P2-8: resolveAgentBgTasks must retain agentHint after log merge')
+
+  const runningWithHint = conversationRunningItems(
+    [{ id: 'task-1', kind: 'cmd', what: 'agy -p "audit"', cmd: 'agy -p "audit"' }],
+    resolvedHint.tasks,
+  )
+  assert.equal(runningWithHint[0]?.kind, 'cmd')
+  assert.equal(runningWithHint[0]?.agent_hint, 'agy', 'P2-8: conversationRunningItems must propagate agent_hint to running cmd')
+
+  const convoTsx = readSrc('../src/terminal/Conversation.tsx')
+  assert.match(convoTsx, /<AgentIcon program=\{isCmd \? x\.agentHint : x\.agent\}/, 'P2-8: sidebar bg cmd row must pass x.agentHint to AgentIcon')
+  assert.match(convoTsx, /<AgentIcon program=\{x\.agentHint\}/, 'P2-8: hover card bg cmd must pass x.agentHint to AgentIcon')
+
+  const agentsChat = readSrc('../src/pages/AgentsChat.tsx')
+  assert.match(agentsChat, /codex \|\| agy \? \(\['compact', 'rename', 'clear'\] as const\)/, 'AgentsChat must expose rename operation for agy')
 }
 
 console.log('sideFlash: all tests passed')

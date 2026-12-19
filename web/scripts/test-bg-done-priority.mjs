@@ -59,6 +59,7 @@ const agentsUrl = transpileToDataURL('../src/terminal/agents.ts', [
 const i18n = await import(i18nUrl)
 const {
   resolveAgentDisplayStatus,
+  resolveUnreadDoneBgState,
   agentStatusMark,
   reconcileAgentStatus,
   countBgWork,
@@ -649,6 +650,94 @@ const { withBg, ackBg, BG_STALE, classifyAgentState } = await import(agentsUrl)
     /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]{0,400}\.convo-bar-bg-sub\s*\{\s*display:\s*none;\s*\}/,
     'terminal.css must hide .convo-bar-bg-sub below 640px so title is not squeezed to zero width on 375px screens',
   )
+}
+
+// ============================================================================
+// 11. Wave 2D: Dual Unread Done Green Dot + Background Command Count Badge &
+//     ReadonlyApprovalCard multi-tool candidates + ask_question preview
+// ============================================================================
+{
+  // (a) Unread finished main turn + independent background commands (no subagents):
+  //     green unread dot (`mark === 'done'`) AND background count badge (`bgBadgeCount === 2`).
+  const dual = resolveUnreadDoneBgState({
+    status: 'done',
+    cmds: { n: 2, list: [{ task: 'agy-1' }, { task: 'agy-2' }] },
+    tasks: [
+      { kind: 'cmd', id: 'agy-1', live: true },
+      { kind: 'cmd', id: 'agy-2', live: true },
+    ],
+  })
+  assert.deepEqual(dual, {
+    mode: 'unread_done_with_bg_cmds',
+    showUnreadDoneDot: true,
+    bgBadgeCount: 2,
+    subagentCount: 0,
+    bgCmdCount: 2,
+  })
+
+  // (b) After user opens & reads the turn (`status === 'idle'`):
+  //     green dot clears (`showUnreadDoneDot === false`), bg badge count persists (`bgBadgeCount === 2`).
+  const afterRead = resolveUnreadDoneBgState({
+    status: 'idle',
+    cmds: { n: 2, list: [{ task: 'agy-1' }, { task: 'agy-2' }] },
+    tasks: [
+      { kind: 'cmd', id: 'agy-1', live: true },
+      { kind: 'cmd', id: 'agy-2', live: true },
+    ],
+  })
+  assert.deepEqual(afterRead, {
+    mode: 'read_bg_only',
+    showUnreadDoneDot: false,
+    bgBadgeCount: 2,
+    subagentCount: 0,
+    bgCmdCount: 2,
+  })
+
+  // (c) Native subagents still running (parent awaiting wakeup to aggregate):
+  //     classified distinctly as `subagent_waiting`.
+  const subWaiting = resolveUnreadDoneBgState({
+    status: 'done',
+    bg: 'running',
+    bgN: 1,
+    tasks: [{ kind: 'agent', id: 'sub-1', live: true }],
+  })
+  assert.equal(subWaiting.mode, 'subagent_waiting')
+  assert.equal(subWaiting.subagentCount, 1)
+
+  // (d) ReadonlyApprovalCard multi-tool candidates & structured ask_question preview.
+  const roLogicUrl = transpileToDataURL('../src/terminal/readonlyApprovalLogic.ts')
+  const roLogic = await import(roLogicUrl)
+  const normMulti = roLogic.normalizeReadonlySummary({
+    complete: false,
+    candidates: [
+      { tool_name: 'Bash', command: 'go test ./...', cwd: '/repo' },
+      { tool_name: 'Edit', command: '/repo/main.go' },
+    ],
+    source: 'agy_log',
+  })
+  assert.equal(normMulti.complete, false, 'multi-tool candidates must keep complete=false')
+  assert.equal(normMulti.command, '', 'multi-tool candidates must never fabricate a single command')
+  assert.equal(normMulti.candidates.length, 2)
+
+  const normAsk = roLogic.normalizeReadonlySummary({
+    complete: true,
+    tool_name: 'AskUserQuestion',
+    command: 'Which target?',
+    asks: [
+      {
+        header: 'Deploy',
+        question: 'Which target?',
+        options: [
+          { label: 'Staging', description: 'Test cluster' },
+          { label: 'Prod', description: 'Production cluster' },
+        ],
+      },
+    ],
+    source: 'agy_log',
+  })
+  assert.equal(normAsk.complete, true)
+  assert.equal(normAsk.asks.length, 1)
+  assert.equal(normAsk.asks[0].options.length, 2)
 }
 
 console.log('bg-done-priority: all tests passed')

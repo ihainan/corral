@@ -972,3 +972,40 @@ func TestAgyRound3NestedQuotedSystemMessageEnvelope(t *testing.T) {
 		t.Fatalf("authoritative outer sender=system stop left running: %+v", runs)
 	}
 }
+
+func TestExtractAgyPendingApprovalPopulatesStructuredAsks(t *testing.T) {
+	raw := []byte(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Deploy target?","header":"Target","options":[{"label":"Staging","description":"Pre-prod cluster"},{"label":"Production","description":"Live cluster"}]}]}}]}` + "\n")
+	got := ExtractAgyPendingApproval(raw)
+	if !got.Complete || got.ToolName != "AskUserQuestion" {
+		t.Fatalf("ExtractAgyPendingApproval = %+v, want Complete=true ToolName=AskUserQuestion", got)
+	}
+	if len(got.Asks) != 1 || got.Asks[0].Question != "Deploy target?" || len(got.Asks[0].Options) != 2 {
+		t.Fatalf("ExtractAgyPendingApproval.Asks = %+v, want 1 structured question with 2 options", got.Asks)
+	}
+	if got.Asks[0].Options[0].Label != "Staging" || got.Asks[0].Options[1].Label != "Production" {
+		t.Fatalf("unexpected options: %+v", got.Asks[0].Options)
+	}
+}
+
+func TestAgyEffortOfModelExtraAndNone(t *testing.T) {
+	cases := []struct {
+		model string
+		want  string
+	}{
+		{model: "gemini-4-neon-extra", want: "xhigh"},
+		{model: "gemini-4-neon-none", want: "none"},
+		{model: "gemini-4-neon-xhigh", want: "xhigh"},
+		{model: "gemini-4-neon-high", want: "high"},
+		{model: "gemini-4-neon-medium", want: "medium"},
+		{model: "gemini-4-neon-low", want: "low"},
+		{model: "gemini-4-neon-max", want: "max"},
+		{model: "gemini-4-neon", want: ""},
+	}
+	for _, tc := range cases {
+		ag := NewAgy()
+		ag.Feed([]byte(fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T12:00:00Z","model":%q,"content":"ok"}`+"\n", tc.model)))
+		if got := ag.Meta().Effort; got != tc.want {
+			t.Fatalf("model %q: meta.Effort = %q, want %q", tc.model, got, tc.want)
+		}
+	}
+}

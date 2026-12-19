@@ -91,7 +91,7 @@ export interface ConvoListRow {
 // them (what each runs, when it began, unix ms).
 export interface RowCmds {
   n: number
-  list: { task?: string; title?: string; desc?: string; since?: number; out?: string }[] // (desc: what the agent said it does)
+  list: { task?: string; title?: string; desc?: string; since?: number; out?: string; agent_hint?: string }[] // (desc: what the agent said it does)
   tasks?: string[] // all task IDs counted in n when n exceeds list.length
 }
 
@@ -117,6 +117,7 @@ export interface RowTask {
   out?: string
   live?: boolean
   agent?: string
+  agentHint?: string // display-only icon hint (e.g. 'agy') for plain bg commands; never binds a clickable subagent session
   task?: string
 }
 
@@ -162,6 +163,7 @@ export function rowTasks(agents?: BgAgentLike[], cmds?: RowCmds): RowTask[] | un
       since: c.since,
       out: c.out,
       live: true,
+      ...(c.agent_hint ? { agentHint: c.agent_hint } : {}),
     }))
   const l: RowTask[] = [...agentList, ...cmdList]
   return l.length ? l : undefined

@@ -37,6 +37,7 @@ type readonlyApprovalSummary struct {
 	Command    string                      `json:"command,omitempty"`
 	CWD        string                      `json:"cwd,omitempty"`
 	Candidates []readonlyApprovalCandidate `json:"candidates,omitempty"`
+	Asks       []convo.Ask                 `json:"asks,omitempty"`
 	Source     string                      `json:"source"`
 }
 
@@ -450,6 +451,7 @@ func (s *Server) readAgyReadonlySummary(ctx context.Context, sess *term.Session,
 		ToolName: got.ToolName,
 		Command:  got.Command,
 		CWD:      got.CWD,
+		Asks:     got.Asks,
 		Source:   "agy_log",
 	}
 }

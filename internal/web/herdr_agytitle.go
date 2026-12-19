@@ -91,6 +91,7 @@ type agyPaneTitleInfo struct {
 	Preview      string   `json:"preview"`
 	First        string   `json:"first"`
 	Recent       []string `json:"recent"`
+	Model        string   `json:"model,omitempty"`
 }
 
 func agyTitlesCommand(socket string) string {
@@ -222,9 +223,10 @@ def extract_user_inputs(base, sid):
     if not os.path.isfile(path):
         path = os.path.join(logs_dir, 'transcript_full.jsonl')
     if not os.path.isfile(path):
-        return '', []
+        return '', [], ''
     first = ''
     recent = []
+    model = ''
     max_tail = 8 * 1024 * 1024
     try:
         sz = os.path.getsize(path)
@@ -243,27 +245,34 @@ def extract_user_inputs(base, sid):
                 f.seek(sz - max_tail)
                 f.readline()  # skip partial line
             for line in f:
-                if b'"USER_INPUT"' not in line:
+                is_user = b'"USER_INPUT"' in line
+                is_planner = b'"PLANNER_RESPONSE"' in line and b'"model"' in line
+                if not is_user and not is_planner:
                     continue
                 try:
                     o = json.loads(line)
                 except Exception:
                     continue
-                if o.get('type') == 'USER_INPUT' and isinstance(o.get('content'), str):
+                ot = o.get('type')
+                if ot == 'USER_INPUT' and isinstance(o.get('content'), str):
                     txt = o['content'][:400]
                     if not first:
                         first = txt
                     recent.append(txt)
                     if len(recent) > 16:
                         recent.pop(0)
+                elif ot == 'PLANNER_RESPONSE' and isinstance(o.get('model'), str):
+                    m = o['model'].strip()
+                    if m:
+                        model = m[:128]
     except Exception:
         pass
-    return first, recent
+    return first, recent, model
 
 out = []
 for pane, (_, _, sid, base) in by_pane.items():
     stitle, preview = read_summary(base, sid)
-    first, recent = extract_user_inputs(base, sid)
+    first, recent, model = extract_user_inputs(base, sid)
     out.append({
         'pane': pane,
         'sid': sid,
@@ -271,6 +280,7 @@ for pane, (_, _, sid, base) in by_pane.items():
         'preview': preview,
         'first': first,
         'recent': recent,
+        'model': model,
     })
 
 for con in db_cache.values():
@@ -478,12 +488,15 @@ func cleanAgyLLMTitle(raw string) string {
 	return ""
 }
 
-// agyTitler periodically scans bare AGY panes on a herdr server and decorates
-// their herdrAgent.ThreadTitle with a concise cached title.
+// agyTitler periodically scans AGY panes on a herdr server and decorates
+// bare panes' herdrAgent.ThreadTitle with a concise cached title and all AGY
+// panes' herdrAgent.Model with the latest model from their transcript.
 type agyTitler struct {
 	mu        sync.Mutex
 	want      map[string]bool
+	wantModel map[string]bool   // all live AGY panes (including custom-titled) for model hover
 	found     map[string]string // pane -> resolved subtitle
+	models    map[string]string // pane -> latest model id
 	paneSID   map[string]string // pane -> last seen conversation UUID
 	digest    map[string]string // pane -> last resolved topic digest
 	inFlight  map[string]bool   // pane -> async LLM summarization running for digest
@@ -507,17 +520,19 @@ func newAgyTitler(
 	genLLM func(context.Context, string, agyPaneTitleInfo) (string, error),
 ) *agyTitler {
 	return &agyTitler{
-		want:     map[string]bool{},
-		found:    map[string]string{},
-		paneSID:  map[string]string{},
-		digest:   map[string]string{},
-		inFlight: map[string]bool{},
-		failAt:   map[string]time.Time{},
-		wake:     make(chan struct{}, 1),
-		scan:     scan,
-		resolve:  resolve,
-		genLLM:   genLLM,
-		every:    agyTitleEvery,
+		want:      map[string]bool{},
+		wantModel: map[string]bool{},
+		found:     map[string]string{},
+		models:    map[string]string{},
+		paneSID:   map[string]string{},
+		digest:    map[string]string{},
+		inFlight:  map[string]bool{},
+		failAt:    map[string]time.Time{},
+		wake:      make(chan struct{}, 1),
+		scan:      scan,
+		resolve:   resolve,
+		genLLM:    genLLM,
+		every:     agyTitleEvery,
 	}
 }
 
@@ -656,13 +671,34 @@ func (a *agyTitler) setPoke(f func()) {
 	a.mu.Unlock()
 }
 
+func cleanAgyModelID(raw string) string {
+	m := strings.TrimSpace(raw)
+	if m == "" || len(m) > 128 {
+		return ""
+	}
+	for _, r := range m {
+		if unicode.IsControl(r) {
+			return ""
+		}
+	}
+	return m
+}
+
 func (a *agyTitler) track(sum *herdrSummary) {
 	a.mu.Lock()
 	want := map[string]bool{}
+	wantModel := map[string]bool{}
 	var needSeed []struct{ pane, sid string }
 	for _, w := range sum.Workspaces {
 		for _, ag := range w.Agents {
-			if ag.BareTitle && isAgyAgent(ag.Agent) {
+			if ag.Exited || !isAgyAgent(ag.Agent) {
+				continue
+			}
+			wantModel[ag.PaneID] = true
+			if !a.wantModel[ag.PaneID] {
+				a.soon = true
+			}
+			if ag.BareTitle {
 				want[ag.PaneID] = true
 				if !a.want[ag.PaneID] {
 					a.soon = true
@@ -681,7 +717,13 @@ func (a *agyTitler) track(sum *herdrSummary) {
 			delete(a.inFlight, p)
 		}
 	}
+	for p := range a.models {
+		if !wantModel[p] {
+			delete(a.models, p)
+		}
+	}
 	a.want = want
+	a.wantModel = wantModel
 	seedFn := a.seedBySID
 	soon := a.soon
 	a.mu.Unlock()
@@ -722,7 +764,7 @@ func (a *agyTitler) track(sum *herdrSummary) {
 // transitions state (e.g., user sent a new prompt or a turn completed).
 func (a *agyTitler) nudge(paneID string) {
 	a.mu.Lock()
-	if !a.want[paneID] {
+	if !a.want[paneID] && !a.wantModel[paneID] {
 		a.mu.Unlock()
 		return
 	}
@@ -749,8 +791,16 @@ func (a *agyTitler) decorate(sum *herdrSummary) {
 	for i := range sum.Workspaces {
 		for j := range sum.Workspaces[i].Agents {
 			ag := &sum.Workspaces[i].Agents[j]
-			if ag.BareTitle && isAgyAgent(ag.Agent) && ag.ThreadTitle == "" {
+			if ag.Exited || !isAgyAgent(ag.Agent) {
+				continue
+			}
+			if ag.BareTitle && ag.ThreadTitle == "" {
 				ag.ThreadTitle = a.found[ag.PaneID]
+			}
+			if ag.Model == "" {
+				if m := a.models[ag.PaneID]; m != "" {
+					ag.Model = m
+				}
 			}
 		}
 	}
@@ -763,7 +813,7 @@ func (a *agyTitler) run(ctx context.Context) {
 	for {
 		a.mu.Lock()
 		wait := time.Hour
-		if len(a.want) > 0 {
+		if len(a.want) > 0 || len(a.wantModel) > 0 {
 			wait = max(0, time.Until(last.Add(a.every)))
 			if a.retryWait > 0 {
 				wait = min(wait, max(0, time.Until(last.Add(a.retryWait))))
@@ -784,7 +834,7 @@ func (a *agyTitler) run(ctx context.Context) {
 		case <-timer.C:
 		}
 		a.mu.Lock()
-		due := len(a.want) > 0
+		due := len(a.want) > 0 || len(a.wantModel) > 0
 		a.soon = false
 		a.nudged = false
 		a.mu.Unlock()
@@ -815,13 +865,36 @@ func (a *agyTitler) run(ctx context.Context) {
 		}
 		var jobs []llmJob
 		var panes []string
+		var modelPanes []string
 		a.mu.Lock()
 		for p := range a.want {
 			panes = append(panes, p)
 		}
+		for p := range a.wantModel {
+			modelPanes = append(modelPanes, p)
+		}
 		a.mu.Unlock()
 
 		changed := false
+		// Update latest model for all live AGY panes (including custom-titled panes).
+		a.mu.Lock()
+		for _, p := range modelPanes {
+			info, ok := got[p]
+			if !ok {
+				if a.models[p] != "" {
+					delete(a.models, p)
+					changed = true
+				}
+				continue
+			}
+			m := cleanAgyModelID(info.Model)
+			if m != "" && a.models[p] != m {
+				a.models[p] = m
+				changed = true
+			}
+		}
+		a.mu.Unlock()
+
 		now := time.Now()
 		for _, p := range panes {
 			info, ok := got[p]

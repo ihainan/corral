@@ -2928,7 +2928,18 @@ button.gch-ut:hover { background: var(--term-hover); }
 .convo-ask-ro-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; min-width: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-ask-ro-row dt { flex: none; margin: 0; color: var(--term-fg-3, var(--fg-3)); font-weight: 500; white-space: nowrap; }
 .convo-ask-ro-row dd { flex: 1 1 160px; min-width: 0; margin: 0; color: var(--term-fg, var(--fg)); overflow-wrap: anywhere; }
-.convo-ask-ro-code, .convo-ask-ro-path { font-family: var(--font-mono); font-size: var(--fs-sub); overflow-wrap: anywhere; }
+.convo-ask-ro-code, .convo-ask-ro-path, .convo-ask-ro-cand-cmd { font-family: var(--font-mono); font-size: var(--fs-sub); overflow-wrap: anywhere; }
+.convo-ask-ro-cands { display: flex; flex-direction: column; gap: 6px; margin: 0; padding-left: 20px; min-width: 0; }
+.convo-ask-ro-cand { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg, var(--fg)); overflow-wrap: anywhere; }
+.convo-ask-ro-cand-sep { color: var(--term-fg-3, var(--fg-3)); user-select: none; }
+.convo-ask-ro-ask-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding-left: 20px; min-width: 0; }
+.convo-ask-ro-ask-item { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-sub); line-height: var(--lh-sub); min-width: 0; }
+.convo-ask-ro-ask-head { font-weight: 600; color: var(--term-fg-2, var(--fg-2)); }
+.convo-ask-ro-ask-q { color: var(--term-fg, var(--fg)); overflow-wrap: anywhere; }
+.convo-ask-ro-ask-opts { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 0; padding-left: 20px; min-width: 0; }
+.convo-ask-ro-ask-opt { color: var(--term-fg-2, var(--fg-2)); overflow-wrap: anywhere; }
+.convo-ask-ro-ask-opt-label { font-weight: 500; color: var(--term-fg, var(--fg)); }
+.convo-ask-ro-ask-opt-desc { color: var(--term-fg-3, var(--fg-3)); }
 .convo-ask-ro-cmd-wrap { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .convo-ask-ro-cmd-label { font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-fg-3, var(--fg-3)); }
 .convo-ask-ro-cmd { margin: 0; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

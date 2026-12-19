@@ -27,11 +27,7 @@ func (s *Server) tmuxCmdsOf(sess *term.Session) *cmdProber {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
 			return nil, nil, nil, false, err
 		}
-		got, whole, budgetCut := parseCmdScanDetail(string(out))
-		if budgetCut {
-			return nil, nil, nil, false, errScanBudget
-		}
-		return got, parseBgSubScan(string(out)), parseBgIDs(string(out)), whole, nil
+		return parseCmdScanOutput(string(out))
 	}
 	p := newCmdSubProber(s.wrapBgCmdScan(sess.HostID, rawScan))
 	p.forget = tmuxForget

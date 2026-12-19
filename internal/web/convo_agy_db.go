@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/sshx"
@@ -185,17 +188,68 @@ func (s *Server) agyRunningOnHost(sess *term.Session, st *convoState) {
 		}
 	}
 	n := len(cmdIDs)
-	live, ok := p.readSeen(sid)
+	live, ok, treeBudgetCut := p.readSeenDetail(sid)
 	if !ok || n == 0 {
 		return
 	}
 	all := ag.Running()
-	ag.EndedOnHost(func(r convo.Running) bool { return agyRunGone(r, live, n, all) })
+	ag.EndedOnHost(func(r convo.Running) bool { return agyRunGoneWithBudget(r, live, n, all, treeBudgetCut) })
+}
+
+var agyTaskHandleRe = regexp.MustCompile(`(?:^|/)(task-\d+)(?:\.log)?$`)
+
+func agyTaskHandle(id, outPath string) string {
+	for _, raw := range []string{outPath, id} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if strings.Contains(raw, "/.system_generated/tasks/") {
+			base := path.Base(raw)
+			if m := agyTaskHandleRe.FindStringSubmatch(base); m != nil {
+				return strings.ToLower(m[1])
+			}
+		}
+		if m := agyTaskHandleRe.FindStringSubmatch(raw); m != nil {
+			return strings.ToLower(m[1])
+		}
+	}
+	return ""
+}
+
+func agyHostCmdMatchText(l bgCmd) (text string, truncated bool) {
+	if l.matchCut {
+		return "", true
+	}
+	if strings.TrimSpace(l.matchCmd) != "" {
+		return l.matchCmd, false
+	}
+	t := strings.TrimSpace(l.Title)
+	if t == "" {
+		return "", true
+	}
+	// Never match on an 80-rune truncated display title when full matchCmd is absent.
+	if utf8.RuneCountInString(t) >= 80 || strings.HasSuffix(t, "…") {
+		return "", true
+	}
+	return t, false
 }
 
 func agyRunGone(r convo.Running, live []bgCmd, n int, all []convo.Running) bool {
+	return agyRunGoneWithBudget(r, live, n, all, false)
+}
+
+func agyRunGoneWithBudget(r convo.Running, live []bgCmd, n int, all []convo.Running, treeBudgetCut bool) bool {
 	if r.Kind != "cmd" {
 		return false
+	}
+	if treeBudgetCut {
+		return false
+	}
+	for _, l := range live {
+		if l.TreeCut {
+			return false
+		}
 	}
 	if len(live) == 0 {
 		return true
@@ -203,21 +257,49 @@ func agyRunGone(r convo.Running, live []bgCmd, n int, all []convo.Running) bool 
 	if n <= len(live) {
 		return false
 	}
-	match := func(o convo.Running, title string) bool {
-		return codexSameCmd(o.Cmd, title) || codexSameCmd(o.What, title)
+	matchCmd := func(o convo.Running, l bgCmd) (matched bool, ambiguous bool) {
+		if o.Out != "" && l.Out != "" && strings.TrimSpace(o.Out) == strings.TrimSpace(l.Out) {
+			return true, false
+		}
+		oTask := agyTaskHandle(o.ID, o.Out)
+		lTask := agyTaskHandle("", l.Out)
+		if lTask != "" && oTask != "" {
+			return oTask == lTask, false
+		}
+		if lTask != "" {
+			// Host process holds an explicit task-N log handle, but o has none:
+			// fall back to unambiguous full command matching only.
+		}
+		lText, lCut := agyHostCmdMatchText(l)
+		if lCut || o.CmdCut {
+			return false, true
+		}
+		return codexSameCmd(o.Cmd, lText) || codexSameCmd(o.What, lText), false
 	}
 	for _, l := range live {
 		found := false
+		sawAmbiguous := false
+		exactTaskHit := false
+		lTask := agyTaskHandle("", l.Out)
 		for _, o := range all {
-			if o.Kind == "cmd" && match(o, l.Title) {
+			if o.Kind != "cmd" {
+				continue
+			}
+			m, amb := matchCmd(o, l)
+			if m {
 				found = true
-				break
+				if lTask != "" && agyTaskHandle(o.ID, o.Out) == lTask {
+					exactTaskHit = true
+				}
+			} else if amb {
+				sawAmbiguous = true
 			}
 		}
-		if !found {
+		if !found || (sawAmbiguous && !exactTaskHit) {
 			return false
 		}
-		if match(r, l.Title) {
+		rMatch, rAmb := matchCmd(r, l)
+		if rMatch || (rAmb && !exactTaskHit) {
 			return false
 		}
 	}

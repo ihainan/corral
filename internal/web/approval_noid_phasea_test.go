@@ -620,3 +620,27 @@ func TestNoIDPhaseAOpenCodeBridgeStructuredRPCUnchanged(t *testing.T) {
 		t.Fatalf("OpenCode with active Bridge request must still refuse raw herdr terminal key replay")
 	}
 }
+
+func TestNoIDPhaseAReadonlySummarySerializesAsks(t *testing.T) {
+	raw := []byte(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Which environment?","options":[{"label":"Test","description":"Testing cluster"},{"label":"Prod","description":"Production cluster"}]}]}}]}` + "\n")
+	got := convo.ExtractAgyPendingApproval(raw)
+	sum := readonlyApprovalSummary{
+		Complete: got.Complete,
+		ToolName: got.ToolName,
+		Command:  got.Command,
+		Asks:     got.Asks,
+		Source:   "agy_log",
+	}
+	b, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatalf("marshal readonlyApprovalSummary: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	asks, ok := decoded["asks"].([]any)
+	if !ok || len(asks) != 1 {
+		t.Fatalf("expected serialized asks array with 1 question, got %s", string(b))
+	}
+}

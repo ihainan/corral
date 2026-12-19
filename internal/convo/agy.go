@@ -3252,6 +3252,12 @@ func agyMediaPath(uri string) string {
 
 func agyEffortOfModel(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
+	if strings.HasSuffix(m, "-extra") {
+		return "xhigh"
+	}
+	if strings.HasSuffix(m, "-none") {
+		return "none"
+	}
 	for _, suf := range []string{"-xhigh", "-high", "-medium", "-low", "-max"} {
 		if strings.HasSuffix(m, suf) {
 			return suf[1:]
@@ -3532,6 +3538,7 @@ type AgyPendingApproval struct {
 	Command    string
 	CWD        string
 	Candidates []AgyPendingCandidate
+	Asks       []Ask
 }
 
 const (
@@ -3539,10 +3546,10 @@ const (
 	maxAgyPendingCmd        = 65536
 )
 
-func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete bool) {
+func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, asks []Ask, complete bool) {
 	var args map[string]any
 	if len(tc.Args) == 0 || json.Unmarshal(tc.Args, &args) != nil || args == nil {
-		return "", "", "", false
+		return "", "", "", nil, false
 	}
 	str := func(keys ...string) string {
 		return agyArgString(args, keys...)
@@ -3584,7 +3591,7 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete 
 		}
 	}
 	if name == "" {
-		return "", "", "", false
+		return "", "", "", nil, false
 	}
 	cwd = strings.TrimSpace(str("Cwd", "cwd", "WorkingDirectory", "working_directory", "DirectoryPath", "SearchDirectory"))
 	complete = true
@@ -3608,23 +3615,26 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete 
 		cmd = str("Url", "url")
 	case "AskUserQuestion":
 		rawQs, rawOK := agyParseJSONSlice(args, "questions", "Questions")
-		asks := agyParseAsks(args)
-		if !rawOK || len(rawQs) == 0 || len(asks) == 0 {
+		parsedAsks := agyParseAsks(args)
+		if !rawOK || len(rawQs) == 0 || len(parsedAsks) == 0 {
 			complete = false
 		} else {
-			if len(asks) != len(rawQs) {
+			if len(parsedAsks) != len(rawQs) {
 				complete = false
 			}
-			for _, a := range asks {
+			for _, a := range parsedAsks {
 				if a.Cut {
 					complete = false
 				}
 			}
-			if len(asks) == 1 {
-				cmd = asks[0].Question
+			if complete {
+				asks = parsedAsks
+			}
+			if len(parsedAsks) == 1 {
+				cmd = parsedAsks[0].Question
 			} else {
-				lines := make([]string, 0, len(asks))
-				for i, a := range asks {
+				lines := make([]string, 0, len(parsedAsks))
+				for i, a := range parsedAsks {
 					lines = append(lines, fmt.Sprintf("%d. %s", i+1, a.Question))
 				}
 				cmd = strings.Join(lines, "\n")
@@ -3698,9 +3708,13 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete 
 	}
 	cleaned := clean(cmd)
 	if len(cleaned) > maxAgyPendingCmd {
-		return clip(clean(name), 128), clip(cleaned, maxAgyPendingCmd), clip(clean(cwd), 4096), false
+		return clip(clean(name), 128), clip(cleaned, maxAgyPendingCmd), clip(clean(cwd), 4096), nil, false
 	}
-	return clip(clean(name), 128), cleaned, clip(clean(cwd), 4096), complete && strings.TrimSpace(cleaned) != ""
+	ok := complete && strings.TrimSpace(cleaned) != ""
+	if !ok {
+		asks = nil
+	}
+	return clip(clean(name), 128), cleaned, clip(clean(cwd), 4096), asks, ok
 }
 
 // ExtractAgyPendingApproval inspects transcript_full.jsonl tail bytes and
@@ -3778,7 +3792,7 @@ func ExtractAgyPendingApproval(raw []byte) AgyPendingApproval {
 			if len(cands) >= maxAgyPendingCandidates {
 				break
 			}
-			tn, cmd, cwd, _ := agyExtractPendingCall(tc)
+			tn, cmd, cwd, _, _ := agyExtractPendingCall(tc)
 			if tn == "" {
 				continue
 			}
@@ -3793,7 +3807,7 @@ func ExtractAgyPendingApproval(raw []byte) AgyPendingApproval {
 			Candidates: cands,
 		}
 	}
-	tn, cmd, cwd, ok := agyExtractPendingCall(pending[0])
+	tn, cmd, cwd, asks, ok := agyExtractPendingCall(pending[0])
 	if !ok {
 		return AgyPendingApproval{}
 	}
@@ -3802,5 +3816,6 @@ func ExtractAgyPendingApproval(raw []byte) AgyPendingApproval {
 		ToolName: tn,
 		Command:  cmd,
 		CWD:      cwd,
+		Asks:     asks,
 	}
 }

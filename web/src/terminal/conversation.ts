@@ -73,6 +73,22 @@ export interface ConvoAsk {
   cut?: boolean
 }
 
+export interface ConvoReadonlyApprovalCandidate {
+  tool_name: string
+  command?: string
+  cwd?: string
+}
+
+export interface ConvoReadonlyApprovalSummary {
+  complete: boolean
+  tool_name?: string
+  command?: string
+  cwd?: string
+  candidates?: ConvoReadonlyApprovalCandidate[]
+  asks?: ConvoAsk[]
+  source?: 'agy_log' | 'devin_db' | 'none' | string
+}
+
 // One file a call changed.
 export interface ConvoToolFile {
   path: string
@@ -218,6 +234,7 @@ export interface ConvoRunning {
   output?: string // (a command: recent output captured from the conversation log)
   output_cut?: boolean // (true when output was truncated to its tail)
   agent?: string // (a background CLI subagent: 'agy' | 'claude' | 'codex')
+  agent_hint?: string // (display-only icon hint for plain background commands, e.g. 'agy')
   task?: string // (the parent background command's task id it was promoted from)
 }
 
@@ -368,7 +385,7 @@ interface Answer {
   agent_status?: 'busy' | 'idle' | 'waiting'
   waiting_for?: string // (with waiting: "permission prompt", "input needed", "sandbox request", "worker request", "dialog open", "other")
   bg_cmds?: number // (tmux) a Claude Code at rest: the commands it left running in the background
-  bg_cmd_list?: { task: string; title?: string; desc?: string; since?: number; out?: string }[]
+  bg_cmd_list?: { task: string; title?: string; desc?: string; since?: number; out?: string; agent_hint?: string }[]
   bg_cmd_tasks?: string[]
   bg_agent_list?: { id: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
   quiet_ms?: number // (how long since its log last grew, by the gateway's clock)
@@ -393,8 +410,8 @@ interface Answer {
 }
 
 // (tmux) What a Claude Code at rest left running, as the answer says it.
-const cmdsOf = (a: { bg_cmds?: number; bg_cmd_list?: { task: string; title?: string; desc?: string; since?: number; out?: string }[]; bg_cmd_tasks?: string[] }): RowCmds | undefined =>
-  a.bg_cmds ? { n: a.bg_cmds, list: (a.bg_cmd_list ?? []).map((c) => ({ task: c.task, title: c.title, desc: c.desc, since: c.since, out: c.out })), tasks: a.bg_cmd_tasks } : undefined
+const cmdsOf = (a: { bg_cmds?: number; bg_cmd_list?: { task: string; title?: string; desc?: string; since?: number; out?: string; agent_hint?: string }[]; bg_cmd_tasks?: string[] }): RowCmds | undefined =>
+  a.bg_cmds ? { n: a.bg_cmds, list: (a.bg_cmd_list ?? []).map((c) => ({ task: c.task, title: c.title, desc: c.desc, since: c.since, out: c.out, ...(c.agent_hint ? { agent_hint: c.agent_hint } : {}) })), tasks: a.bg_cmd_tasks } : undefined
 
 export type ConvoStatus = 'loading' | 'ready' | 'none' | 'error'
 
@@ -460,6 +477,7 @@ export interface KeptConvoState {
   waitingFor?: string
   asking?: boolean
   title?: string
+  model?: string
   running?: ConvoRunning[]
   endedCmds?: ConvoEndedCmd[]
   bgCmds?: RowCmds
@@ -514,6 +532,7 @@ function keptSig(summary: KeptConvoState): string {
     waitingFor: summary.waitingFor,
     asking: summary.asking,
     title: summary.title,
+    model: summary.model,
     running: summary.running,
     endedCmds: summary.endedCmds,
     bgCmds: summary.bgCmds,
@@ -567,6 +586,7 @@ function buildKeptSummary(
     waitingFor: facts.waiting_for,
     asking: ask || undefined,
     title: titleRes.title,
+    model: facts.meta?.model || undefined,
     running,
     endedCmds,
     bgCmds,
