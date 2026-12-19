@@ -564,3 +564,354 @@ func TestAgyExtractPendingApprovalEnhanced(t *testing.T) {
 		t.Fatalf("interleaved wakeup cleared approval: %+v", gotInter)
 	}
 }
+
+func TestAgyRound2QuotedGlobalStopDoesNotWipeLiveTasks(t *testing.T) {
+	now := time.Now().UTC()
+	ts := func(off int) string { return now.Add(time.Duration(off) * time.Second).Format(time.RFC3339) }
+	subA := "aaaaaaaa-1111-4222-8333-444444444401"
+	subB := "aaaaaaaa-1111-4222-8333-444444444402"
+
+	ag := NewAgy()
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"SubA","Prompt":"A"}},{"name":"invoke_subagent","args":{"Role":"SubB","Prompt":"B"}},{"name":"run_command","args":{"CommandLine":"sleep 60","toolSummary":"Sleep"}},{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"Check"}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, ts(-99), subA),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, ts(-98), subB),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-1/task-4\nTask Description: Sleep"}`, ts(-97)),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-1/task-5\nTask Description: Check"}`, ts(-96)),
+	}, "\n") + "\n"))
+	if len(ag.Running()) != 4 {
+		t.Fatalf("initial running = %+v, want 4", ag.Running())
+	}
+
+	// 1. Subagent reply quoting global stop notice must end ONLY subA.
+	ag.Feed([]byte(fmt.Sprintf(`{"step_index":6,"source":"SYSTEM","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=SubA saw [Notice] All your subagents and background tasks have been stopped. in logs.\n</SYSTEM_MESSAGE>"}`, ts(-80), ts(-80), subA) + "\n"))
+	if runs := ag.Running(); len(runs) != 3 {
+		t.Fatalf("subagent quoting global stop wiped other live tasks: %+v", runs)
+	}
+
+	// 2. Background task still-running notice quoting global stop must keep all 3 alive.
+	ag.Feed([]byte(fmt.Sprintf(`{"step_index":7,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-1/task-4 priority=MESSAGE_PRIORITY_NORMAL content=Background command is still running after 30s:\n[Notice] All your subagents and background tasks have been stopped.\n</SYSTEM_MESSAGE>"}`, ts(-70), ts(-70)) + "\n"))
+	if runs := ag.Running(); len(runs) != 3 {
+		t.Fatalf("task still-running quoting global stop wiped tasks: %+v", runs)
+	}
+
+	// 3. Background task completion quoting global stop must end ONLY task-4.
+	ag.Feed([]byte(fmt.Sprintf(`{"step_index":8,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-1/task-4 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-1/task-4\" finished with result:\n[Notice] All your subagents and background tasks have been stopped.\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"}`, ts(-60), ts(-60)) + "\n"))
+	if runs := ag.Running(); len(runs) != 2 {
+		t.Fatalf("task done quoting global stop wiped subB/timer: %+v", runs)
+	}
+
+	// 4. Non-system sender or non-SYSTEM source or quoted line-2 in sender=system must NOT wipe live tasks.
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":9,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Notice] All your subagents and background tasks have been stopped.\n</SYSTEM_MESSAGE>"}`, ts(-55)),
+		fmt.Sprintf(`{"step_index":10,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=system priority=MESSAGE_PRIORITY_NORMAL content=Quoted notice below:\n[Notice] All your subagents and background tasks have been stopped.\n</SYSTEM_MESSAGE>"}`, ts(-50), ts(-50)),
+	}, "\n") + "\n"))
+	if runs := ag.Running(); len(runs) != 2 {
+		t.Fatalf("non-authoritative/quoted notice wiped live tasks: %+v", runs)
+	}
+
+	// 5. Real non-enveloped source=SYSTEM notice starting at line start clears all.
+	ag.Feed([]byte(fmt.Sprintf(`{"step_index":11,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Notice] All your subagents and background tasks have been stopped.\n</SYSTEM_MESSAGE>"}`, ts(-40)) + "\n"))
+	if runs := ag.Running(); len(runs) != 0 {
+		t.Fatalf("authoritative SYSTEM global stop did not clear live tasks: %+v", runs)
+	}
+}
+
+func TestAgyRound2ExtractPendingApprovalCompleteness(t *testing.T) {
+	// 1. run_workflow with Description + Script must include actual Script, never only Description.
+	wfScript := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_workflow","args":{"Description":"检查构建结果","Script":"make clean && make build"}}]}` + "\n"
+	gotWF := ExtractAgyPendingApproval([]byte(wfScript))
+	if !gotWF.Complete || gotWF.ToolName != "run_workflow" || !strings.Contains(gotWF.Command, "make clean && make build") {
+		t.Fatalf("run_workflow Script approval = %+v, want Complete with Script", gotWF)
+	}
+
+	// 2. run_workflow with ScriptPath only.
+	wfPath := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_workflow","args":{"Description":"Run script","ScriptPath":"/srv/work/run.py"}}]}` + "\n"
+	gotWFP := ExtractAgyPendingApproval([]byte(wfPath))
+	if !gotWFP.Complete || gotWFP.ToolName != "run_workflow" || gotWFP.Command != "/srv/work/run.py" {
+		t.Fatalf("run_workflow ScriptPath approval = %+v", gotWFP)
+	}
+
+	// 3. run_workflow with Description only (no Script/ScriptPath) must NOT be Complete.
+	wfDescOnly := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_workflow","args":{"Description":"检查构建结果"}}]}` + "\n"
+	if got := ExtractAgyPendingApproval([]byte(wfDescOnly)); got.Complete {
+		t.Fatalf("run_workflow Description-only must not be Complete: %+v", got)
+	}
+
+	// 4. run_workflow with oversized Script (> 65536 bytes): single -> Complete=false; multi -> clipped candidate preview.
+	huge := strings.Repeat("a", 70000)
+	wfHugeSingle := fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_workflow","args":{"Script":%q}}]}`, huge) + "\n"
+	if got := ExtractAgyPendingApproval([]byte(wfHugeSingle)); got.Complete {
+		t.Fatalf("oversized run_workflow must not be Complete: %+v", got)
+	}
+	wfHugeMulti := fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_workflow","args":{"Script":%q}},{"name":"run_command","args":{"CommandLine":"echo ok"}}]}`, huge) + "\n"
+	gotMulti := ExtractAgyPendingApproval([]byte(wfHugeMulti))
+	if gotMulti.Complete || len(gotMulti.Candidates) != 2 || len(gotMulti.Candidates[0].Command) > maxAgyPendingCmd {
+		t.Fatalf("oversized multi candidates = %+v (len0=%d)", gotMulti, len(gotMulti.Candidates[0].Command))
+	}
+
+	// 5. invoke_subagent (Agent): must include Prompt; Role-only must NOT be Complete.
+	agentFull := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Reviewer","Prompt":"Audit auth.go"}}]}` + "\n"
+	gotAgent := ExtractAgyPendingApproval([]byte(agentFull))
+	if !gotAgent.Complete || gotAgent.ToolName != "Agent" || gotAgent.Command != "Reviewer: Audit auth.go" {
+		t.Fatalf("Agent approval = %+v", gotAgent)
+	}
+	agentRoleOnly := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Reviewer"}}]}` + "\n"
+	if got := ExtractAgyPendingApproval([]byte(agentRoleOnly)); got.Complete {
+		t.Fatalf("Agent Role-only must not be Complete: %+v", got)
+	}
+
+	// 6. ask_question: multi-question formats all questions; truncated question (> maxAskText) or dropped questions -> Complete=false.
+	askMulti := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Deploy now?"},{"question":"Which region?"}]}}]}` + "\n"
+	gotAskMulti := ExtractAgyPendingApproval([]byte(askMulti))
+	if !gotAskMulti.Complete || !strings.Contains(gotAskMulti.Command, "Deploy now?") || !strings.Contains(gotAskMulti.Command, "Which region?") {
+		t.Fatalf("multi ask_question approval = %+v", gotAskMulti)
+	}
+	longQ := strings.Repeat("Q", maxAskText+500)
+	askLong := fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":%q}]}}]}`, longQ) + "\n"
+	if got := ExtractAgyPendingApproval([]byte(askLong)); got.Complete {
+		t.Fatalf("truncated ask_question must not be Complete: %+v", got)
+	}
+	var manyQs []string
+	for i := 0; i < maxAsks+2; i++ {
+		manyQs = append(manyQs, fmt.Sprintf(`{"question":"Q%d?"}`, i))
+	}
+	askTooMany := fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":[%s]}}]}`, strings.Join(manyQs, ",")) + "\n"
+	if got := ExtractAgyPendingApproval([]byte(askTooMany)); got.Complete {
+		t.Fatalf("ask_question with dropped questions must not be Complete: %+v", got)
+	}
+}
+
+func TestAgyRound2PrependDoesNotResurrectAfterGlobalStopOrEmptyList(t *testing.T) {
+	now := time.Now().UTC()
+	ts := func(off int) string { return now.Add(time.Duration(off) * time.Second).Format(time.RFC3339) }
+
+	// Case A: global stop in newer chunk prevents older cmd + timer resurrection.
+	older := NewAgy()
+	older.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"make test","toolSummary":"Make test"}},{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"Check"}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-a/task-2\nTask Description: Make test"}`, ts(-99)),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-a/task-3\nTask Description: Check"}`, ts(-98)),
+	}, "\n") + "\n"))
+	newer := NewAgy()
+	newer.Feed([]byte(fmt.Sprintf(`{"step_index":10,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=system priority=MESSAGE_PRIORITY_HIGH content=[Notice] All your background tasks have been stopped.\n</SYSTEM_MESSAGE>"}`, ts(-50), ts(-50)) + "\n"))
+	newer.Prepend(older)
+	if runs := newer.Running(); len(runs) != 0 {
+		t.Fatalf("Prepend resurrected cmd/timer after global stop: %+v", runs)
+	}
+	ended := EndedCmds(newer)
+	if len(ended) != 1 || ended[0].ID != "conv-a/task-2" || ended[0].Status != "stopped" {
+		t.Fatalf("EndedCmds after cross-chunk global stop = %+v", ended)
+	}
+
+	// Case B: manage_task(list) empty in newer chunk prevents older cmd + timer resurrection.
+	olderB := NewAgy()
+	olderB.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"make lint","toolSummary":"Lint"}},{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"Watch"}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-b/task-2\nTask Description: Lint"}`, ts(-99)),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-b/task-3\nTask Description: Watch"}`, ts(-98)),
+	}, "\n") + "\n"))
+	newerB := NewAgy()
+	newerB.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":10,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_task","args":{"Action":"list"}}]}`, ts(-50)),
+		fmt.Sprintf(`{"step_index":11,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"No background tasks are currently running."}`, ts(-49)),
+	}, "\n") + "\n"))
+	newerB.Prepend(olderB)
+	if runs := newerB.Running(); len(runs) != 0 {
+		t.Fatalf("Prepend resurrected cmd/timer after manage_task(list) empty: %+v", runs)
+	}
+	endedB := EndedCmds(newerB)
+	if len(endedB) != 1 || endedB[0].ID != "conv-b/task-2" || endedB[0].Status != "done" {
+		t.Fatalf("EndedCmds after cross-chunk manage_task(list) empty = %+v", endedB)
+	}
+}
+
+func TestAgyRound2CrossChunkCronMaxIterations(t *testing.T) {
+	now := time.Now().UTC()
+	ts := func(off int) string { return now.Add(time.Duration(off) * time.Second).Format(time.RFC3339) }
+
+	makeOlder := func() *Agy {
+		o := NewAgy()
+		o.Feed([]byte(strings.Join([]string{
+			fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"CronExpression":"*/5 * * * *","MaxIterations":2,"Prompt":"Poll"}}]}`, ts(-100)),
+			fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-c/task-2\nTask Description: Poll"}`, ts(-99)),
+		}, "\n") + "\n"))
+		return o
+	}
+
+	// Iteration 2 (>= MaxIterations=2) seen in newer before Prepend -> cron must end.
+	newerDone := NewAgy()
+	newerDone.Feed([]byte(fmt.Sprintf(`{"step_index":8,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-c/task-2 priority=MESSAGE_PRIORITY_HIGH content=Cron schedule triggered (iteration 2). Poll\n</SYSTEM_MESSAGE>"}`, ts(-20), ts(-20)) + "\n"))
+	newerDone.Prepend(makeOlder())
+	if runs := newerDone.Running(); len(runs) != 0 {
+		t.Fatalf("cron reaching MaxIterations across Prepend stayed running: %+v", runs)
+	}
+	if ended := EndedCmds(newerDone); len(ended) != 0 {
+		t.Fatalf("cron must not appear in EndedCmds: %+v", ended)
+	}
+
+	// Iteration 1 (< MaxIterations=2) -> cron stays running.
+	newerLive := NewAgy()
+	newerLive.Feed([]byte(fmt.Sprintf(`{"step_index":6,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-c/task-2 priority=MESSAGE_PRIORITY_HIGH content=Cron schedule triggered (iteration 1). Poll\n</SYSTEM_MESSAGE>"}`, ts(-40), ts(-40)) + "\n"))
+	newerLive.Prepend(makeOlder())
+	if runs := newerLive.Running(); len(runs) != 1 || runs[0].ID != "conv-c/task-2" {
+		t.Fatalf("cron below MaxIterations should remain running: %+v", runs)
+	}
+}
+
+func TestAgyRound2PrependInterleavedWakeupAndSwarmWaitIdle(t *testing.T) {
+	// P2-5: Interleaved <SYSTEM_MESSAGE> wakeup in newer must not drop unmatched o.pending tool calls.
+	older := NewAgy()
+	older.Feed([]byte(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T10:00:00Z","tool_calls":[{"name":"read_file","args":{"Path":"/repo/a.go"}},{"name":"read_file","args":{"Path":"/repo/b.go"}}]}` + "\n"))
+	newer := NewAgy()
+	newer.Feed([]byte(strings.Join([]string{
+		`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-11-20T10:00:01Z","content":"package a"}`,
+		`{"step_index":3,"source":"SYSTEM","type":"USER_INPUT","status":"DONE","created_at":"2026-11-20T10:00:02Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-20T10:00:02Z sender=system priority=MESSAGE_PRIORITY_NORMAL content=Background ping\n</SYSTEM_MESSAGE>"}`,
+	}, "\n") + "\n"))
+	newer.Prepend(older)
+	// Subsequent GENERIC for b.go must pair with the carried-forward pending tool call.
+	newer.Feed([]byte(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-11-20T10:00:03Z","content":"package b"}` + "\n"))
+	es := newer.Since(0)
+	if len(es) < 1 || len(es[0].Parts) != 2 {
+		t.Fatalf("entries after Prepend = %+v", es)
+	}
+	if !es[0].Parts[0].Tool.Done || es[0].Parts[0].Tool.Result != "package a" {
+		t.Fatalf("tool 0 = %+v, want package a", es[0].Parts[0].Tool)
+	}
+	if !es[0].Parts[1].Tool.Done || es[0].Parts[1].Tool.Result != "package b" {
+		t.Fatalf("tool 1 not paired across interleaved wakeup: %+v", es[0].Parts[1].Tool)
+	}
+
+	// P2-6: Cross-chunk swarm_wait orphan GENERIC(DONE) sets idle after Prepend.
+	olderSW := NewAgy()
+	olderSW.Feed([]byte(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T10:00:00Z","tool_calls":[{"name":"swarm_wait","args":{}}]}` + "\n"))
+	newerSW := NewAgy()
+	newerSW.Feed([]byte(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-11-20T10:00:05Z","content":"waiting"}` + "\n"))
+	if newerSW.Status() != "busy" {
+		t.Fatalf("orphan GENERIC before Prepend status = %q, want busy", newerSW.Status())
+	}
+	newerSW.Prepend(olderSW)
+	if newerSW.Status() != "idle" {
+		t.Fatalf("cross-chunk swarm_wait DONE status = %q, want idle", newerSW.Status())
+	}
+
+	// If newer also saw a waking <SYSTEM_MESSAGE> after swarm_wait DONE, status stays busy.
+	olderSW2 := NewAgy()
+	olderSW2.Feed([]byte(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T10:00:00Z","tool_calls":[{"name":"swarm_wait","args":{}}]}` + "\n"))
+	newerSW2 := NewAgy()
+	newerSW2.Feed([]byte(strings.Join([]string{
+		`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-11-20T10:00:05Z","content":"waiting"}`,
+		`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-20T10:00:06Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-20T10:00:06Z sender=system priority=MESSAGE_PRIORITY_NORMAL content=Board update\n</SYSTEM_MESSAGE>"}`,
+	}, "\n") + "\n"))
+	newerSW2.Prepend(olderSW2)
+	if newerSW2.Status() != "busy" {
+		t.Fatalf("swarm_wait DONE followed by wakeup status = %q, want busy", newerSW2.Status())
+	}
+}
+
+func TestAgyRound2EndedOnHostOverwriteAndDaemonUnknownExclusion(t *testing.T) {
+	now := time.Now().UTC()
+	ts := func(off int) string { return now.Add(time.Duration(off) * time.Second).Format(time.RFC3339) }
+
+	// P2-7a: Single-chunk EndedOnHost speculative "done" overwritten by authoritative non-zero exit code.
+	ag := NewAgy()
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"make test","Cwd":"/srv/app","toolSummary":"Make test"}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-7/task-2\nTask Description: Make test"}`, ts(-99)),
+	}, "\n") + "\n"))
+	ag.EndedOnHost(func(r Running) bool { return r.ID == "conv-7/task-2" })
+	ended := EndedCmds(ag)
+	if len(ended) != 1 || ended[0].Status != "done" || ended[0].Code != nil {
+		t.Fatalf("after EndedOnHost = %+v", ended)
+	}
+	ag.Feed([]byte(fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-7/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-7/task-2\" finished with result:\nCommand exited with code 2.\n</SYSTEM_MESSAGE>"}`, ts(-80), ts(-80)) + "\n"))
+	ended = EndedCmds(ag)
+	if len(ended) != 1 || ended[0].Status != "failed" || ended[0].Code == nil || *ended[0].Code != 2 || ended[0].Cmd != "make test" || ended[0].Cwd != "/srv/app" {
+		t.Fatalf("authoritative completion did not overwrite host-reaped status: %+v", ended)
+	}
+
+	// P2-7b: Cross-chunk Prepend: EndedOnHost in older overwritten by authoritative completion in newer.
+	older := NewAgy()
+	older.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"make build","toolSummary":"Build"}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-7/task-3\nTask Description: Build"}`, ts(-99)),
+	}, "\n") + "\n"))
+	older.EndedOnHost(func(r Running) bool { return true })
+	newer := NewAgy()
+	newer.Feed([]byte(fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-7/task-3 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-7/task-3\" finished with result:\nCommand exited with code 137.\n</SYSTEM_MESSAGE>"}`, ts(-70), ts(-70)) + "\n"))
+	// Before Prepend, unseen task ID must NOT fabricate an empty EndedCmd.
+	if got := EndedCmds(newer); len(got) != 0 {
+		t.Fatalf("unseen task ID fabricated EndedCmd before Prepend: %+v", got)
+	}
+	newer.Prepend(older)
+	ended = EndedCmds(newer)
+	if len(ended) != 1 || ended[0].ID != "conv-7/task-3" || ended[0].Status != "failed" || ended[0].Code == nil || *ended[0].Code != 137 || ended[0].Cmd != "make build" {
+		t.Fatalf("Prepend did not upgrade host-reaped status: %+v", ended)
+	}
+
+	// P2-8: IsDaemon run_command and unknown task IDs must NEVER appear in EndedCmds (single-chunk and Prepend).
+	agD := NewAgy()
+	agD.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"npm run dev","IsDaemon":true,"toolSummary":"Dev server"}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-8/task-1\nTask Description: Dev server"}`, ts(-99)),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-8/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-8/task-1\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"}`, ts(-80), ts(-80)),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-8/task-999 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-8/task-999\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"}`, ts(-75), ts(-75)),
+	}, "\n") + "\n"))
+	if got := EndedCmds(agD); len(got) != 0 {
+		t.Fatalf("daemon or unknown task appeared in EndedCmds: %+v", got)
+	}
+
+	olderD := NewAgy()
+	olderD.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"vite","IsDaemon":true}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-8/task-2"}`, ts(-99)),
+	}, "\n") + "\n"))
+	newerD := NewAgy()
+	newerD.Feed([]byte(fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-8/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-8/task-2\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"}`, ts(-60), ts(-60)) + "\n"))
+	newerD.Prepend(olderD)
+	if got := EndedCmds(newerD); len(got) != 0 {
+		t.Fatalf("cross-chunk daemon appeared in EndedCmds: %+v", got)
+	}
+}
+
+func TestAgyRound2SequentialFailedUpdateStepsRollback(t *testing.T) {
+	ag := NewAgy()
+	// Establish confirmed checklist X = [X1, X2].
+	ag.Feed([]byte(strings.Join([]string{
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T12:00:00Z","tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"X1","status":"done"},{"title":"X2","status":"in_progress"}]}}]}`,
+		`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-11-20T12:00:01Z","content":"OK"}`,
+	}, "\n") + "\n"))
+
+	// Case 1: Batch issues update_steps(A) then update_steps(B) and BOTH fail -> must roll back to X, NOT A.
+	ag.Feed([]byte(strings.Join([]string{
+		`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T12:01:00Z","tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"A1","status":"pending"}]}},{"name":"update_steps","args":{"steps":[{"title":"B1","status":"pending"}]}}]}`,
+		`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"ERROR","created_at":"2026-11-20T12:01:01Z","error":"bad A"}`,
+		`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"ERROR","created_at":"2026-11-20T12:01:02Z","error":"bad B"}`,
+	}, "\n") + "\n"))
+	tasks := ag.Tasks()
+	if len(tasks) != 2 || tasks[0].Subject != "X1" || tasks[1].Subject != "X2" {
+		t.Fatalf("both-failed batch corrupted tasks to %+v, want [X1, X2]", tasks)
+	}
+
+	// Case 2: Batch issues update_steps(A) (DONE) then update_steps(B) (ERROR) -> must end at A.
+	ag.Feed([]byte(strings.Join([]string{
+		`{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T12:02:00Z","tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"A1","status":"done"}]}},{"name":"update_steps","args":{"steps":[{"title":"B1","status":"pending"}]}}]}`,
+		`{"step_index":7,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-11-20T12:02:01Z","content":"OK"}`,
+		`{"step_index":8,"source":"SYSTEM","type":"GENERIC","status":"ERROR","created_at":"2026-11-20T12:02:02Z","error":"bad B"}`,
+	}, "\n") + "\n"))
+	tasks = ag.Tasks()
+	if len(tasks) != 1 || tasks[0].Subject != "A1" {
+		t.Fatalf("A-ok B-err tasks = %+v, want [A1]", tasks)
+	}
+
+	// Case 3: Batch issues update_steps(C) (ERROR) then update_steps(D) (DONE) -> must end at D.
+	ag.Feed([]byte(strings.Join([]string{
+		`{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T12:03:00Z","tool_calls":[{"name":"update_steps","args":{"steps":[{"title":"C1","status":"pending"}]}},{"name":"update_steps","args":{"steps":[{"title":"D1","status":"in_progress"}]}}]}`,
+		`{"step_index":10,"source":"SYSTEM","type":"GENERIC","status":"ERROR","created_at":"2026-11-20T12:03:01Z","error":"bad C"}`,
+		`{"step_index":11,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-11-20T12:03:02Z","content":"OK"}`,
+	}, "\n") + "\n"))
+	tasks = ag.Tasks()
+	if len(tasks) != 1 || tasks[0].Subject != "D1" {
+		t.Fatalf("C-err D-ok tasks = %+v, want [D1]", tasks)
+	}
+}

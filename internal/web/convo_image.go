@@ -135,7 +135,12 @@ func (st *imageStore) of(ctx context.Context, k imageKey, read func(context.Cont
 // the validated identifier and the located log, quoted.
 func imageRowCommand(log, uuid string) string {
 	if stepStr, ok := strings.CutPrefix(uuid, "step-"); ok {
-		return "grep -m " + strconv.Itoa(imageRowsTried) + " -F -e " + sshx.QuoteShell(`"step_index":`+stepStr) + " -e " + sshx.QuoteShell(`"step_index": `+stepStr) + " -- " + sshx.QuoteShell(log)
+		return "grep -m " + strconv.Itoa(imageRowsTried) + " -F" +
+			" -e " + sshx.QuoteShell(`"step_index":`+stepStr+",") +
+			" -e " + sshx.QuoteShell(`"step_index": `+stepStr+",") +
+			" -e " + sshx.QuoteShell(`"step_index":`+stepStr+"}") +
+			" -e " + sshx.QuoteShell(`"step_index": `+stepStr+"}") +
+			" -- " + sshx.QuoteShell(log)
 	}
 	return "grep -m " + strconv.Itoa(imageRowsTried) + " -i -F -e " + sshx.QuoteShell(`"uuid":"`+uuid+`"`) + " -- " + sshx.QuoteShell(log)
 }

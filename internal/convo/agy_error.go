@@ -427,14 +427,15 @@ func (c *Agy) EndedOnHost(gone func(Running) bool) {
 		if r.Kind == "cmd" && !c.isScheduledID(id) && gone(r) {
 			delete(c.running, id)
 			c.recordEndedCmd(EndedCmd{
-				ID:     r.ID,
-				What:   r.What,
-				Time:   r.Time,
-				Status: "done",
-				Cmd:    r.Cmd,
-				CmdCut: r.CmdCut,
-				Cwd:    r.Cwd,
-				Out:    r.Out,
+				ID:         r.ID,
+				What:       r.What,
+				Time:       r.Time,
+				Status:     "done",
+				Cmd:        r.Cmd,
+				CmdCut:     r.CmdCut,
+				Cwd:        r.Cwd,
+				Out:        r.Out,
+				hostReaped: true,
 			})
 			continue
 		}

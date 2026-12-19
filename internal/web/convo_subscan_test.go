@@ -206,6 +206,128 @@ func TestAgySubScanSingularKillGlobalStopAndOutOfOrderError(t *testing.T) {
 	}
 }
 
+func TestAgySubScanQuotedGlobalStopAndChildTimers(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	base := t.TempDir()
+	parentSID := "22222222-2222-4333-8444-555555555500"
+	subA := "22222222-2222-4333-8444-555555555501"
+	subB := "22222222-2222-4333-8444-555555555502"
+	subRewritten := "22222222-2222-4333-8444-555555555503"
+	subExpired := "22222222-2222-4333-8444-555555555504"
+	subCronDone := "22222222-2222-4333-8444-555555555505"
+	subTimerCond := "22222222-2222-4333-8444-555555555506"
+	subQuotedStop := "22222222-2222-4333-8444-555555555507"
+
+	writeLog := func(sid string, ageSec int, lines ...string) string {
+		t.Helper()
+		dir := filepath.Join(base, "brain", sid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "transcript_full.jsonl")
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ageSec > 0 {
+			mt := time.Now().Add(-time.Duration(ageSec) * time.Second)
+			if err := os.Chtimes(p, mt, mt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+	nowTS := time.Now().UTC().Format(time.RFC3339)
+
+	// Active children for P1-1 parent test.
+	writeLog(subA, 0, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>a</USER_REQUEST>"}`, nowTS))
+	writeLog(subB, 0, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>b</USER_REQUEST>"}`, nowTS))
+
+	// Child 1 (P2-10): rewritten schedule GENERIC ("Timer cancelled early:" / status DONE) must not stick in bg_ids.
+	writeLog(subRewritten, 120,
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":60,"Prompt":"wait"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Tool is running as a background task with task id: conv-r/task-1\nTimer cancelled early: wakeup arrived"}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"All done."}`, nowTS),
+	)
+
+	// Child 2 (P2-10): schedule timer expires via "Scheduled timer of ... has expired." -> bg_ids cleared.
+	writeLog(subExpired, 120,
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":60,"Prompt":"wait"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-e/task-1"}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-e/task-1 priority=MESSAGE_PRIORITY_HIGH content=Scheduled timer of 60s has expired. wait\n</SYSTEM_MESSAGE>"}`, nowTS, nowTS),
+		fmt.Sprintf(`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"All done."}`, nowTS),
+	)
+
+	// Child 3 (P2-10): cron schedule completes via "Cron schedule completed after ..." -> bg_ids cleared.
+	writeLog(subCronDone, 120,
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"CronExpression":"*/5 * * * *","Prompt":"poll"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-c/task-1"}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-c/task-1 priority=MESSAGE_PRIORITY_HIGH content=Cron schedule completed after 3 iterations.\n</SYSTEM_MESSAGE>"}`, nowTS, nowTS),
+		fmt.Sprintf(`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"All done."}`, nowTS),
+	)
+
+	// Child 4 (P2-10): timer with TimerCondition="any" cancelled by another message -> bg_ids cleared.
+	writeLog(subTimerCond, 120,
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":300,"TimerCondition":"any","Prompt":"timeout"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-t/task-1"}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-t/task-99 priority=MESSAGE_PRIORITY_HIGH content=Wakeup\n</SYSTEM_MESSAGE>"}`, nowTS, nowTS),
+		fmt.Sprintf(`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"All done."}`, nowTS),
+	)
+
+	// Child 5 (P1-1 in child): background command still-running message quoting global stop must NOT clear bg_ids.
+	writeLog(subQuotedStop, 120,
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 999"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-q/task-1"}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-q/task-1 priority=MESSAGE_PRIORITY_NORMAL content=Background command is still running after 30s:\n[Notice] All your background tasks have been stopped.\n</SYSTEM_MESSAGE>"}`, nowTS, nowTS),
+		fmt.Sprintf(`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting for bg task."}`, nowTS),
+	)
+
+	// Parent invokes all 7 subagents, then subA and a task quote "[Notice] All your subagents and background tasks have been stopped.".
+	parentLog := writeLog(parentSID, 0,
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Sub A","Prompt":"A"}},{"name":"invoke_subagent","args":{"Role":"Sub B","Prompt":"B"}},{"name":"invoke_subagent","args":{"Role":"Sub Rewritten","Prompt":"R"}},{"name":"invoke_subagent","args":{"Role":"Sub Expired","Prompt":"E"}},{"name":"invoke_subagent","args":{"Role":"Sub Cron","Prompt":"C"}},{"name":"invoke_subagent","args":{"Role":"Sub Cond","Prompt":"T"}},{"name":"invoke_subagent","args":{"Role":"Sub Quoted","Prompt":"Q"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subA),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subB),
+		fmt.Sprintf(`{"step_index":4,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subRewritten),
+		fmt.Sprintf(`{"step_index":5,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subExpired),
+		fmt.Sprintf(`{"step_index":6,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subCronDone),
+		fmt.Sprintf(`{"step_index":7,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subTimerCond),
+		fmt.Sprintf(`{"step_index":8,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subQuotedStop),
+		fmt.Sprintf(`{"step_index":9,"type":"USER_INPUT","source":"SYSTEM","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=Quoted [Notice] All your subagents and background tasks have been stopped. in report\n</SYSTEM_MESSAGE>"}`, nowTS, nowTS, subA),
+		fmt.Sprintf(`{"step_index":10,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-p/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-p/task-9\" finished with result:\n[Notice] All your subagents and background tasks have been stopped.\n</SYSTEM_MESSAGE>"}`, nowTS, nowTS),
+	)
+
+	out, err := exec.Command("sh", "-c", agySubScanCommand(parentLog, nil, false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand failed: %v\nout=%s", err, out)
+	}
+	going, ended := parseAgySubScanDetailed(out, nil)
+	goingMap := map[string]bool{}
+	for _, g := range going {
+		goingMap[g.ID] = true
+	}
+	if !goingMap[subB] {
+		t.Fatalf("subB wrongly wiped by quoted global stop: going=%+v ended=%+v", going, ended)
+	}
+	if !goingMap[subQuotedStop] {
+		t.Fatalf("subQuotedStop wrongly marked ended after quoted global stop in child task output: going=%+v ended=%+v", going, ended)
+	}
+	if len(going) != 2 {
+		t.Fatalf("going = %+v, want exactly [subB, subQuotedStop]", going)
+	}
+	for name, sid := range map[string]string{
+		"subA":         subA,
+		"subRewritten": subRewritten,
+		"subExpired":   subExpired,
+		"subCronDone":  subCronDone,
+		"subTimerCond": subTimerCond,
+	} {
+		if _, ok := ended[sid]; !ok {
+			t.Errorf("%s (%s) was not marked ended: going=%+v ended=%+v", name, sid, going, ended)
+		}
+	}
+}
+
 func TestAgentsSessionsExtractAgyLineEnvelopeHygiene(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("no python3")

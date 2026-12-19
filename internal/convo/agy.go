@@ -41,29 +41,44 @@ type Agy struct {
 	// orphans: leading GENERIC rows read before their PLANNER_RESPONSE (when
 	// reading from the tail of a long log), paired in Prepend.
 	orphans []agyRow
-	// sawTurn records whether this chunk has started a real turn (USER_INPUT
-	// with a human prompt, PLANNER_RESPONSE, or ERROR_MESSAGE) so Prepend knows
-	// whether unmatched trailing o.pending tool calls are still live.
-	sawTurn bool
+	// sawRealTurn records whether this chunk has started a real turn
+	// (human USER_INPUT, PLANNER_RESPONSE, or ERROR_MESSAGE) so Prepend knows
+	// whether unmatched trailing o.pending tool calls are still live across
+	// interleaved <SYSTEM_MESSAGE> wakeups.
+	sawRealTurn bool
+	// sawWakeup records whether this chunk observed a waking <SYSTEM_MESSAGE>
+	// (subagent reply, timer/cron trigger, task completion, or system notice)
+	// so Prepend does not overwrite busy status with an older swarm_wait idle.
+	sawWakeup bool
 
 	// running: background tasks (run_command with status RUNNING), active
 	// non-daemon schedule timers/crons, and native subagents (invoke_subagent /
 	// send_message) until a SYSTEM_MESSAGE or manage_task/manage_subagents
 	// reports them finished.
-	running       map[string]Running
-	runOrder      []string
-	ranOut        map[string]bool
-	since         int64
-	scheduled     map[string]agyScheduled
-	endedCmds     map[string]EndedCmd
-	endedOrder    []string
-	sawAnyTrigger bool
-	seenSenders   map[string]bool
+	running         map[string]Running
+	runOrder        []string
+	ranOut          map[string]bool
+	since           int64
+	scheduled       map[string]agyScheduled
+	daemonIDs       map[string]bool
+	cmdStart        map[string]agySubEvent
+	cmdsStoppedAt   agySubEvent
+	cmdsStoppedStat string
+	cronMaxIterSeen map[string]int
+	endedCmds       map[string]EndedCmd
+	endedOrder      []string
+	endedStubs      map[string]EndedCmd
+	sawAnyTrigger   bool
+	seenSenders     map[string]bool
 
-	// tasks tracks the latest checklist set by update_steps (TodoWrite).
-	tasks    []Task
-	hasTasks bool
-	tasksGen int
+	// tasks tracks the latest checklist set by update_steps (TodoWrite), and
+	// confirmedTasks tracks the last non-failed checklist so multiple failed
+	// update_steps calls in the same batch roll back cleanly to the last good
+	// state instead of a failed sibling.
+	tasks             []Task
+	hasTasks          bool
+	confirmedTasks    []Task
+	hasConfirmedTasks bool
 
 	// sawContext records whether c has already observed a valid context update
 	// or compaction checkpoint so Prepend does not backfill stale context.
@@ -131,9 +146,7 @@ type agyPending struct {
 	subKillAction string
 	subKillIDs    []string
 	updatedTasks  bool
-	tasksGen      int
-	prevTasks     []Task
-	prevHasTasks  bool
+	stepTasks     []Task
 }
 
 type agyRow struct {
@@ -402,8 +415,9 @@ func (c *Agy) userInput(r agyRow) {
 			return
 		}
 		c.cancelTimersOnAny("")
+		c.commitPendingTasks()
 		c.pending = nil
-		c.sawTurn = true
+		c.sawRealTurn = true
 		c.working, c.known = true, true
 		if text != "" && c.title == "" {
 			c.title = clip(clean(firstLineOf(text)), maxTitle)
@@ -429,8 +443,9 @@ func (c *Agy) userInput(r agyRow) {
 	// A new human user message cancels "any" timers and starts a new turn;
 	// stale unmatched tool calls from an interrupted turn should not pair.
 	c.cancelTimersOnAny("")
+	c.commitPendingTasks()
 	c.pending = nil
-	c.sawTurn = true
+	c.sawRealTurn = true
 	c.working, c.known = true, true
 
 	// Extract strictly from <USER_REQUEST>...</USER_REQUEST> without stripping
@@ -482,7 +497,7 @@ func agyUserMediaParts(stepIndex int, media []agyMedia, text string) []Part {
 }
 
 func (c *Agy) plannerResponse(r agyRow) {
-	c.sawTurn = true
+	c.sawRealTurn = true
 	if r.Model != "" {
 		c.meta.Model = clip(r.Model, maxMeta)
 		c.meta.Effort = agyEffortOfModel(r.Model)
@@ -523,6 +538,7 @@ func (c *Agy) plannerResponse(r agyRow) {
 
 	// Replace pending queue with this planner response's tool calls (if any).
 	if len(r.ToolCalls) > 0 {
+		c.commitPendingTasks()
 		c.pending = nil
 		for idx, tc := range r.ToolCalls {
 			if len(parts) >= maxParts {
@@ -622,10 +638,29 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 	rejected := isAgyRejectedResult(r.Status, r.Error, body)
 	failed := r.Status == "ERROR" || rejected || strings.TrimSpace(r.Error) != ""
 
-	// Roll back optimistic update_steps checklist update if the tool call failed.
-	if p.updatedTasks && failed && c.tasksGen == p.tasksGen {
-		c.tasks = p.prevTasks
-		c.hasTasks = p.prevHasTasks
+	// Reconcile optimistic update_steps checklist update once its GENERIC
+	// result arrives: successful updates advance confirmedTasks; failed ones
+	// restore confirmedTasks (or the latest still-pending update_steps in the
+	// same batch) so sequential failed calls never leave a failed sibling.
+	if p.updatedTasks {
+		if !failed {
+			c.confirmedTasks = append([]Task(nil), p.stepTasks...)
+			c.hasConfirmedTasks = true
+		}
+		var latestPending *agyPending
+		for i := len(c.pending) - 1; i >= 0; i-- {
+			if c.pending[i].updatedTasks {
+				latestPending = &c.pending[i]
+				break
+			}
+		}
+		if latestPending != nil {
+			c.tasks = append([]Task(nil), latestPending.stepTasks...)
+			c.hasTasks = true
+		} else {
+			c.tasks = append([]Task(nil), c.confirmedTasks...)
+			c.hasTasks = c.hasConfirmedTasks
+		}
 	}
 
 	// swarm_wait completion ends the turn when no other tools remain pending.
@@ -652,18 +687,26 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 						maxIterations: p.maxIterations,
 						what:          what,
 					})
-					if !p.isDaemon {
+					c.recordCmdStart(id, r.StepIndex, r.CreatedAt)
+					if p.isDaemon {
+						c.recordDaemon(id)
+					} else {
 						c.setGoing(id, "cmd", what, t.Detail, t.detailCut, "", logPath, r.CreatedAt)
 					}
 				}
 			}
-		} else if !p.isDaemon && (strings.EqualFold(strings.TrimSpace(r.Status), "RUNNING") || strings.Contains(body, "Tool is running as a background task with task id:")) {
+		} else if strings.EqualFold(strings.TrimSpace(r.Status), "RUNNING") || strings.Contains(body, "Tool is running as a background task with task id:") {
 			if id, desc, logPath := agyParseBgStart(body); id != "" {
-				what := desc
-				if what == "" {
-					what = firstNonEmpty(t.Title, t.Detail)
+				if p.isDaemon {
+					c.recordDaemon(id)
+				} else {
+					what := desc
+					if what == "" {
+						what = firstNonEmpty(t.Title, t.Detail)
+					}
+					c.recordCmdStart(id, r.StepIndex, r.CreatedAt)
+					c.setGoing(id, "cmd", what, t.Detail, t.detailCut, p.cmdCwd, logPath, r.CreatedAt)
 				}
-				c.setGoing(id, "cmd", what, t.Detail, t.detailCut, p.cmdCwd, logPath, r.CreatedAt)
 			}
 		}
 	}
@@ -689,7 +732,9 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 			}
 		case "list":
 			if !failed && !rejected && strings.Contains(body, "No background tasks are currently running.") {
+				c.markCmdsStopped(agySubEvent{step: r.StepIndex, at: r.CreatedAt, set: true}, "done")
 				c.endAllCmdRuns("done", r.CreatedAt)
+				c.scheduled = nil
 			}
 		case "status":
 			if p.manageTaskID != "" && ((!failed && !rejected) || len(notRunningIDs) > 0) {
@@ -783,7 +828,7 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 }
 
 var (
-	agyGlobalStopRe    = regexp.MustCompile(`(?i)\[Notice\]\s+All your (subagents and )?background tasks have been stopped`)
+	agyGlobalStopRe    = regexp.MustCompile(`(?i)^\[Notice\]\s+All your (subagents and )?background tasks have been stopped\b`)
 	agyTimerExpiredRe  = regexp.MustCompile(`(?i)^Scheduled timer of\b[^\n]*\bhas expired\.?`)
 	agyCronTriggeredRe = regexp.MustCompile(`(?i)^Cron schedule triggered \(iteration (\d+)\)\.?`)
 	agyCronDoneRe      = regexp.MustCompile(`(?i)^Cron schedule (?:completed|cancelled|canceled) after\b`)
@@ -819,7 +864,7 @@ func (c *Agy) systemMessage(r agyRow) {
 	// the subagent cleanly instead of being misclassified as a shell task.
 	if inner != "" {
 		if subID := agyParseSubagentMessage(inner); subID != "" {
-			c.working, c.known, c.sawTurn = true, true, true
+			c.working, c.known, c.sawWakeup = true, true, true
 			what := ""
 			if cur, ok := c.running[subID]; ok {
 				what = cur.What
@@ -842,33 +887,48 @@ func (c *Agy) systemMessage(r agyRow) {
 		}
 	}
 
-	// 2. Global restart stop notice (`sender=system` or notice body).
-	noticeSrc := inner
-	if hasEnv && body != "" {
-		noticeSrc = body
-	}
-	if m := agyGlobalStopRe.FindStringSubmatch(noticeSrc); m != nil {
-		c.endAllCmdRuns("stopped", r.CreatedAt)
-		c.scheduled = nil
-		if m[1] != "" {
-			c.killAllSubagents(agySubEvent{step: r.StepIndex, at: r.CreatedAt, set: true})
+	// 2. Global restart stop notice: ONLY when the [Message] envelope sender
+	// is explicitly "system" (matching agy's system notice sender), OR there is
+	// no envelope and r.Source == "SYSTEM" with trimmed body starting with
+	// "[Notice] All your ...". Never match quoted text inside subagent/task
+	// content.
+	noticeSrc := ""
+	if hasEnv {
+		if strings.EqualFold(strings.TrimSpace(sender), "system") {
+			noticeSrc = strings.TrimSpace(body)
 		}
-		c.known = true
-		t, _ := cut(clean(firstLineOf(noticeSrc)), maxNotice)
-		c.appendEntry(&Entry{
-			ID:    fmt.Sprintf("step-%d", r.StepIndex),
-			Role:  RoleNote,
-			Time:  clip(r.CreatedAt, 64),
-			Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventNotice, Level: "notice", Text: t}}},
-		})
-		return
+	} else if strings.EqualFold(strings.TrimSpace(r.Source), "SYSTEM") {
+		noticeSrc = strings.TrimSpace(inner)
+		if noticeSrc == "" && r.Type == "SYSTEM_MESSAGE" && !strings.Contains(raw, "<SYSTEM_MESSAGE>") {
+			noticeSrc = strings.TrimSpace(raw)
+		}
+	}
+	if noticeSrc != "" {
+		if m := agyGlobalStopRe.FindStringSubmatch(noticeSrc); m != nil {
+			stopEv := agySubEvent{step: r.StepIndex, at: r.CreatedAt, set: true}
+			c.markCmdsStopped(stopEv, "stopped")
+			c.endAllCmdRuns("stopped", r.CreatedAt)
+			c.scheduled = nil
+			if m[1] != "" {
+				c.killAllSubagents(stopEv)
+			}
+			c.known = true
+			t, _ := cut(clean(firstLineOf(noticeSrc)), maxNotice)
+			c.appendEntry(&Entry{
+				ID:    fmt.Sprintf("step-%d", r.StepIndex),
+				Role:  RoleNote,
+				Time:  clip(r.CreatedAt, 64),
+				Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventNotice, Level: "notice", Text: t}}},
+			})
+			return
+		}
 	}
 
 	// 3. Scheduled timer / cron notifications.
 	if hasEnv && body != "" {
 		if agyTimerExpiredRe.MatchString(body) {
 			c.endTimer(sender)
-			c.working, c.known, c.sawTurn = true, true, true
+			c.working, c.known, c.sawWakeup = true, true, true
 			t, cutOff := cut(clean(body), maxNotice)
 			c.appendEntry(&Entry{
 				ID:    fmt.Sprintf("step-%d", r.StepIndex),
@@ -880,10 +940,11 @@ func (c *Agy) systemMessage(r agyRow) {
 		}
 		if cm := agyCronTriggeredRe.FindStringSubmatch(body); cm != nil {
 			iter, _ := strconv.Atoi(cm[1])
+			c.recordCronIter(sender, iter)
 			if sched, ok := c.lookupScheduled(sender); ok && sched.maxIterations > 0 && iter >= sched.maxIterations {
 				c.endTimer(sender)
 			}
-			c.working, c.known, c.sawTurn = true, true, true
+			c.working, c.known, c.sawWakeup = true, true, true
 			t, cutOff := cut(clean(body), maxNotice)
 			c.appendEntry(&Entry{
 				ID:    fmt.Sprintf("step-%d", r.StepIndex),
@@ -895,7 +956,7 @@ func (c *Agy) systemMessage(r agyRow) {
 		}
 		if agyCronDoneRe.MatchString(body) {
 			c.endTimer(sender)
-			c.working, c.known, c.sawTurn = true, true, true
+			c.working, c.known, c.sawWakeup = true, true, true
 			t, _ := cut(clean(firstLineOf(body)), maxNotice)
 			c.appendEntry(&Entry{
 				ID:    fmt.Sprintf("step-%d", r.StepIndex),
@@ -913,7 +974,7 @@ func (c *Agy) systemMessage(r agyRow) {
 	// `"Background command is still running after Ns:"` keep it running.
 	if hasEnv && (strings.Contains(sender, "/task-") || c.hasRunningTask(sender)) {
 		if id, status, code, summary := agyParseBgDonePrefixed(body, sender); id != "" {
-			c.working, c.known, c.sawTurn = true, true, true
+			c.working, c.known, c.sawWakeup = true, true, true
 			what := ""
 			if cur, ok := c.lookupRunning(id); ok {
 				what = cur.What
@@ -937,7 +998,7 @@ func (c *Agy) systemMessage(r agyRow) {
 		}
 		// Keep task running; emit concise EventNotice without [Message] header.
 		if body != "" {
-			c.working, c.known, c.sawTurn = true, true, true
+			c.working, c.known, c.sawWakeup = true, true, true
 			t, _ := cut(clean(firstLineOf(body)), maxNotice)
 			c.appendEntry(&Entry{
 				ID:    fmt.Sprintf("step-%d", r.StepIndex),
@@ -951,7 +1012,7 @@ func (c *Agy) systemMessage(r agyRow) {
 
 	// 5. Fallback non-enveloped background task completion notification.
 	if id, status, code, summary := agyParseBgDone(raw); id != "" {
-		c.working, c.known, c.sawTurn = true, true, true
+		c.working, c.known, c.sawWakeup = true, true, true
 		what := ""
 		if cur, ok := c.lookupRunning(id); ok {
 			what = cur.What
@@ -986,7 +1047,7 @@ func (c *Agy) systemMessage(r agyRow) {
 	if line == "" || strings.HasPrefix(line, "Reminder:") {
 		return
 	}
-	c.working, c.known, c.sawTurn = true, true, true
+	c.working, c.known, c.sawWakeup = true, true, true
 	t, _ := cut(clean(line), maxNotice)
 	c.appendEntry(&Entry{
 		ID:    fmt.Sprintf("step-%d", r.StepIndex),
@@ -1025,8 +1086,9 @@ func (c *Agy) checkpoint(r agyRow) {
 }
 
 func (c *Agy) errorMessage(r agyRow) {
+	c.commitPendingTasks()
 	c.pending = nil
-	c.sawTurn = true
+	c.sawRealTurn = true
 	c.working, c.known = false, true
 	msg := firstNonEmpty(strings.TrimSpace(r.Error), strings.TrimSpace(r.Content))
 	if msg == "" {
@@ -1240,6 +1302,200 @@ func agySenderMatches(a, b string) bool {
 	return false
 }
 
+func (c *Agy) commitPendingTasks() {
+	if c.hasTasks {
+		c.confirmedTasks = append([]Task(nil), c.tasks...)
+		c.hasConfirmedTasks = true
+	}
+}
+
+func (c *Agy) hasPendingTaskUpdate() bool {
+	for _, p := range c.pending {
+		if p.updatedTasks {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Agy) recordDaemon(id string) {
+	if id == "" {
+		return
+	}
+	if c.daemonIDs == nil {
+		c.daemonIDs = map[string]bool{}
+	}
+	c.daemonIDs[id] = true
+}
+
+func (c *Agy) isDaemonID(id string) bool {
+	if id == "" || len(c.daemonIDs) == 0 {
+		return false
+	}
+	if c.daemonIDs[id] {
+		return true
+	}
+	for did := range c.daemonIDs {
+		if agySenderMatches(id, did) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Agy) recordCmdStart(id string, step int, at string) {
+	if id == "" {
+		return
+	}
+	ev := agySubEvent{step: step, at: clip(at, 64), set: true}
+	if c.cmdStart == nil {
+		c.cmdStart = map[string]agySubEvent{}
+	}
+	if prev, ok := c.cmdStart[id]; !ok || agyEventAfter(ev, prev) {
+		c.cmdStart[id] = ev
+	}
+}
+
+func (c *Agy) markCmdsStopped(ev agySubEvent, status string) {
+	ev.at = clip(ev.at, 64)
+	if !c.cmdsStoppedAt.set || agyEventAfter(ev, c.cmdsStoppedAt) {
+		c.cmdsStoppedAt = ev
+		if status != "" {
+			c.cmdsStoppedStat = status
+		}
+	}
+}
+
+func (c *Agy) recordCronIter(id string, iter int) {
+	if id == "" || iter <= 0 {
+		return
+	}
+	if c.cronMaxIterSeen == nil {
+		c.cronMaxIterSeen = map[string]int{}
+	}
+	if iter > c.cronMaxIterSeen[id] {
+		c.cronMaxIterSeen[id] = iter
+	}
+}
+
+func (c *Agy) maxCronIterFor(id string) int {
+	if id == "" || len(c.cronMaxIterSeen) == 0 {
+		return 0
+	}
+	best := c.cronMaxIterSeen[id]
+	for k, v := range c.cronMaxIterSeen {
+		if v > best && agySenderMatches(id, k) {
+			best = v
+		}
+	}
+	return best
+}
+
+// agyMergeEndedCmd merges an incoming EndedCmd (inc) into an existing entry
+// (cur), allowing an authoritative transcript status/exit-code to overwrite a
+// speculative host-reaped "done" status recorded by EndedOnHost.
+func agyMergeEndedCmd(cur, inc EndedCmd) EndedCmd {
+	if cur.hostReaped && !inc.hostReaped {
+		if inc.Status != "" {
+			cur.Status = inc.Status
+			cur.hostReaped = false
+		}
+		if inc.Code != nil {
+			cur.Code = cloneIntPtr(inc.Code)
+			cur.hostReaped = false
+		}
+		if inc.EndedAt != "" {
+			cur.EndedAt = inc.EndedAt
+		}
+	} else if !cur.hostReaped && !inc.hostReaped {
+		if cur.Status == "done" && cur.Code == nil && inc.Code != nil && *inc.Code != 0 {
+			cur.Code = cloneIntPtr(inc.Code)
+			if inc.Status != "" {
+				cur.Status = inc.Status
+			} else {
+				cur.Status = "failed"
+			}
+		} else if cur.Status == "done" && cur.Code == nil && (inc.Status == "failed" || inc.Status == "stopped") {
+			cur.Status = inc.Status
+			if inc.Code != nil {
+				cur.Code = cloneIntPtr(inc.Code)
+			}
+		}
+		if cur.EndedAt == "" && inc.EndedAt != "" {
+			cur.EndedAt = inc.EndedAt
+		}
+	}
+	merged := mergeEndedCmd(cur, inc)
+	merged.hostReaped = cur.hostReaped && (inc.hostReaped || (inc.Status == "" && inc.Code == nil))
+	return merged
+}
+
+func (c *Agy) findEndedCmdID(id string) (string, bool) {
+	if id == "" || len(c.endedCmds) == 0 {
+		return "", false
+	}
+	if _, ok := c.endedCmds[id]; ok {
+		return id, true
+	}
+	for _, existingID := range c.endedOrder {
+		if agySenderMatches(id, existingID) {
+			if _, ok := c.endedCmds[existingID]; ok {
+				return existingID, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (c *Agy) recordEndedStub(ec EndedCmd) {
+	if ec.ID == "" {
+		return
+	}
+	if c.endedStubs == nil {
+		c.endedStubs = map[string]EndedCmd{}
+	}
+	if cur, ok := c.endedStubs[ec.ID]; ok {
+		c.endedStubs[ec.ID] = agyMergeEndedCmd(cur, ec)
+		return
+	}
+	for k, cur := range c.endedStubs {
+		if agySenderMatches(ec.ID, k) {
+			if strings.Contains(ec.ID, "/") && !strings.Contains(k, "/") {
+				delete(c.endedStubs, k)
+				cur.ID = ec.ID
+				c.endedStubs[ec.ID] = agyMergeEndedCmd(ec, cur)
+			} else {
+				c.endedStubs[k] = agyMergeEndedCmd(cur, ec)
+			}
+			return
+		}
+	}
+	for len(c.endedStubs) >= maxRunning {
+		for k := range c.endedStubs {
+			delete(c.endedStubs, k)
+			break
+		}
+	}
+	c.endedStubs[ec.ID] = ec
+}
+
+func (c *Agy) popEndedStub(id string) (EndedCmd, bool) {
+	if id == "" || len(c.endedStubs) == 0 {
+		return EndedCmd{}, false
+	}
+	if ec, ok := c.endedStubs[id]; ok {
+		delete(c.endedStubs, id)
+		return ec, true
+	}
+	for k, ec := range c.endedStubs {
+		if agySenderMatches(id, k) {
+			delete(c.endedStubs, k)
+			return ec, true
+		}
+	}
+	return EndedCmd{}, false
+}
+
 func (c *Agy) trimEndedCmds() {
 	for len(c.endedOrder) > maxRunning {
 		drop := c.endedOrder[0]
@@ -1256,7 +1512,7 @@ func (c *Agy) recordEndedCmd(ec EndedCmd) {
 		c.endedCmds = map[string]EndedCmd{}
 	}
 	if cur, exists := c.endedCmds[ec.ID]; exists {
-		c.endedCmds[ec.ID] = mergeEndedCmd(cur, ec)
+		c.endedCmds[ec.ID] = agyMergeEndedCmd(cur, ec)
 		return
 	}
 	// Deduplicate short task IDs (e.g. "task-3") against an already-recorded
@@ -1266,7 +1522,7 @@ func (c *Agy) recordEndedCmd(ec EndedCmd) {
 		for _, existingID := range c.endedOrder {
 			if strings.HasSuffix(existingID, suf) {
 				if cur, ok := c.endedCmds[existingID]; ok {
-					c.endedCmds[existingID] = mergeEndedCmd(cur, ec)
+					c.endedCmds[existingID] = agyMergeEndedCmd(cur, ec)
 					return
 				}
 			}
@@ -1279,7 +1535,7 @@ func (c *Agy) recordEndedCmd(ec EndedCmd) {
 			if cur.What == short {
 				cur.What = ""
 			}
-			c.endedCmds[ec.ID] = mergeEndedCmd(ec, cur)
+			c.endedCmds[ec.ID] = agyMergeEndedCmd(ec, cur)
 			for idx, eid := range c.endedOrder {
 				if eid == short {
 					c.endedOrder[idx] = ec.ID
@@ -1308,6 +1564,10 @@ func (c *Agy) endAllCmdRuns(status, endedAt string) {
 
 func (c *Agy) endRunWithStatus(id, status string, code *int, endedAt string) {
 	if id == "" {
+		return
+	}
+	if c.isDaemonID(id) {
+		c.endRun(id)
 		return
 	}
 	isTimer := c.isScheduledID(id)
@@ -1339,15 +1599,30 @@ func (c *Agy) endRunWithStatus(id, status string, code *int, endedAt string) {
 		return
 	}
 	c.endRun(id)
-	if !isTimer && !isAgyUUID(strings.ToLower(id)) {
-		c.recordEndedCmd(EndedCmd{
-			ID:      clip(id, maxID),
-			What:    clip(id, maxTitle),
+	if isTimer || isAgyUUID(strings.ToLower(id)) {
+		return
+	}
+	// If this command was already recorded in endedCmds (for example,
+	// speculatively reaped by EndedOnHost before the transcript's completion
+	// row arrived), upgrade it with the authoritative status/exit code.
+	if existingID, ok := c.findEndedCmdID(id); ok {
+		c.endedCmds[existingID] = agyMergeEndedCmd(c.endedCmds[existingID], EndedCmd{
+			ID:      existingID,
 			EndedAt: clip(endedAt, 64),
 			Status:  status,
 			Code:    cloneIntPtr(code),
 		})
+		return
 	}
+	// Unknown task ID (start not seen in this chunk): stash internally as a
+	// stub for cross-chunk Prepend enrichment rather than emitting an empty
+	// synthetic EndedCmd row.
+	c.recordEndedStub(EndedCmd{
+		ID:      clip(id, maxID),
+		EndedAt: clip(endedAt, 64),
+		Status:  status,
+		Code:    cloneIntPtr(code),
+	})
 }
 
 func (c *Agy) endRun(id string) {
@@ -1543,6 +1818,8 @@ func (c *Agy) Prepend(other Parser) {
 		return
 	}
 	// Pair c's leading orphan GENERIC rows with o's trailing pending tool calls.
+	cHadTurnOrWakeup := c.sawRealTurn || c.sawWakeup
+	pairedAny := false
 	for len(c.orphans) > 0 && len(o.pending) > 0 {
 		r := c.orphans[0]
 		c.orphans = c.orphans[1:]
@@ -1550,18 +1827,26 @@ func (c *Agy) Prepend(other Parser) {
 		p, rest := agyPopPending(o.pending, r, body)
 		o.pending = rest
 		o.applyGeneric(p, r)
+		pairedAny = true
 	}
-	// If c has not started a newer turn yet (e.g. tail chunk only held the
-	// first GENERIC of a multi-tool PLANNER_RESPONSE), carry o's remaining
-	// unmatched pending tool calls forward so subsequent incremental GENERIC
-	// rows pair with them cleanly.
-	if !c.sawTurn && len(o.pending) > 0 {
+	// If c has not started a newer real turn yet (even if an interleaved
+	// <SYSTEM_MESSAGE> wakeup arrived between parallel GENERIC results), carry
+	// o's remaining unmatched pending tool calls forward so subsequent
+	// incremental GENERIC rows pair with them cleanly.
+	if !c.sawRealTurn && len(o.pending) > 0 {
 		c.pending = append(append([]agyPending(nil), o.pending...), c.pending...)
 		if len(c.pending) > maxAgyPending {
 			c.pending = c.pending[:maxAgyPending]
 		}
 	}
-	c.sawTurn = c.sawTurn || o.sawTurn
+	// When c's only state came from orphan GENERIC row(s) that now paired with
+	// o's trailing tool call (e.g. swarm_wait DONE setting o.working = false),
+	// reflect o.working instead of staying stuck busy.
+	if pairedAny && !cHadTurnOrWakeup && o.known && len(c.orphans) == 0 {
+		c.working, c.known = o.working, true
+	}
+	c.sawRealTurn = c.sawRealTurn || o.sawRealTurn
+	c.sawWakeup = c.sawWakeup || o.sawWakeup
 	// Keep o's own leading orphans for an even older chunk.
 	if len(o.orphans) > 0 {
 		c.orphans = append(append([]agyRow(nil), o.orphans...), c.orphans...)
@@ -1686,8 +1971,39 @@ func (c *Agy) Prepend(other Parser) {
 		}
 	}
 
+	// Merge daemon task IDs from o so late daemon notifications in c never
+	// appear in EndedCmds().
+	if len(o.daemonIDs) > 0 {
+		if c.daemonIDs == nil {
+			c.daemonIDs = map[string]bool{}
+		}
+		for id := range o.daemonIDs {
+			c.daemonIDs[id] = true
+			c.popEndedStub(id)
+			if existingID, ok := c.findEndedCmdID(id); ok {
+				delete(c.endedCmds, existingID)
+			}
+		}
+	}
+
+	// Snapshot c's own command-stop watermark before merging o's so older
+	// commands/timers from o that started at or before a global stop or empty
+	// manage_task(list) in c are never resurrected.
+	cStopped := c.cmdsStoppedAt
+	cStoppedStat := c.cmdsStoppedStat
+	cmdStartInO := func(id string, fallbackTime string) agySubEvent {
+		if ev, ok := o.cmdStart[id]; ok && ev.set {
+			return ev
+		}
+		if fallbackTime != "" {
+			return agySubEvent{at: fallbackTime, set: true}
+		}
+		return agySubEvent{}
+	}
+
 	// Merge scheduled timers/crons from o, cancelling any older timer whose
-	// condition was satisfied by a message in c.
+	// condition was satisfied by a message in c, any cron that reached
+	// MaxIterations in c, or any timer stopped by cStopped.
 	if len(o.scheduled) > 0 {
 		if c.scheduled == nil {
 			c.scheduled = map[string]agyScheduled{}
@@ -1700,7 +2016,20 @@ func (c *Agy) Prepend(other Parser) {
 				continue
 			}
 			cancelled := false
-			if !s.isCron {
+			if cStopped.set {
+				var fb string
+				if r, ok := o.running[id]; ok {
+					fb = r.Time
+				}
+				startEv := cmdStartInO(id, fb)
+				if !startEv.set || !agyEventAfter(startEv, cStopped) {
+					cancelled = true
+				}
+			}
+			if !cancelled && s.isCron && s.maxIterations > 0 && c.maxCronIterFor(id) >= s.maxIterations {
+				cancelled = true
+			}
+			if !cancelled && !s.isCron {
 				cond := strings.TrimSpace(s.timerCond)
 				if strings.EqualFold(cond, "any") && c.sawAnyTrigger {
 					cancelled = true
@@ -1755,20 +2084,21 @@ func (c *Agy) Prepend(other Parser) {
 		if !there || isManagedSub(id) {
 			continue
 		}
+		_, isTimer := o.scheduled[id]
+		if !isTimer {
+			isTimer = c.isScheduledID(id)
+		}
+		isDaemon := c.isDaemonID(id)
 		if c.isRanOut(id) {
-			_, isTimer := o.scheduled[id]
-			if !isTimer {
-				isTimer = c.isScheduledID(id)
-			}
-			if isTimer {
-				// Timers ended in c must not remain as stub EndedCmds.
-				delete(c.endedCmds, id)
-				if i := strings.LastIndexByte(id, '/'); i >= 0 && i+1 < len(id) {
-					delete(c.endedCmds, id[i+1:])
+			if isTimer || isDaemon {
+				// Timers/daemons ended in c must not remain as EndedCmds.
+				c.popEndedStub(id)
+				if existingID, ok := c.findEndedCmdID(id); ok {
+					delete(c.endedCmds, existingID)
 				}
 			} else {
-				// Enrich stub EndedCmd recorded in c (exact or short-ID) with
-				// full start metadata from o.running.
+				// Enrich ended stub or existing EndedCmd in c with full start
+				// metadata from o.running.
 				earlier := EndedCmd{
 					ID:     r.ID,
 					What:   r.What,
@@ -1778,27 +2108,52 @@ func (c *Agy) Prepend(other Parser) {
 					Cwd:    r.Cwd,
 					Out:    r.Out,
 				}
-				if cur, ok := c.endedCmds[id]; ok {
-					c.endedCmds[id] = mergeEndedCmd(cur, earlier)
-				} else if i := strings.LastIndexByte(id, '/'); i >= 0 && i+1 < len(id) {
-					short := id[i+1:]
-					if cur, ok := c.endedCmds[short]; ok {
-						delete(c.endedCmds, short)
+				if stub, hasStub := c.popEndedStub(id); hasStub {
+					stub.ID = r.ID
+					c.recordEndedCmd(agyMergeEndedCmd(stub, earlier))
+				} else if existingID, ok := c.findEndedCmdID(id); ok {
+					cur := c.endedCmds[existingID]
+					if existingID != id {
+						delete(c.endedCmds, existingID)
 						cur.ID = r.ID
-						if cur.What == short {
+						if cur.What == existingID {
 							cur.What = ""
 						}
-						c.endedCmds[id] = mergeEndedCmd(cur, earlier)
+						c.endedCmds[id] = agyMergeEndedCmd(cur, earlier)
 						for idx, eid := range c.endedOrder {
-							if eid == short {
+							if eid == existingID {
 								c.endedOrder[idx] = id
 								break
 							}
 						}
+					} else {
+						c.endedCmds[id] = agyMergeEndedCmd(cur, earlier)
 					}
 				}
 			}
 			c.clearRanOut(id)
+			continue
+		}
+		if cStopped.set {
+			startEv := cmdStartInO(id, r.Time)
+			if !startEv.set || !agyEventAfter(startEv, cStopped) {
+				if !isTimer && !isDaemon && r.Kind == "cmd" {
+					c.recordEndedCmd(EndedCmd{
+						ID:      r.ID,
+						What:    r.What,
+						Time:    r.Time,
+						EndedAt: clip(cStopped.at, 64),
+						Status:  firstNonEmpty(cStoppedStat, "stopped"),
+						Cmd:     r.Cmd,
+						CmdCut:  r.CmdCut,
+						Cwd:     r.Cwd,
+						Out:     r.Out,
+					})
+				}
+				continue
+			}
+		}
+		if isDaemon {
 			continue
 		}
 		if _, already := c.running[id]; already || len(c.running) >= maxRunning {
@@ -1819,11 +2174,17 @@ func (c *Agy) Prepend(other Parser) {
 			if !ok {
 				continue
 			}
+			if c.isDaemonID(id) || c.isScheduledID(id) {
+				continue
+			}
 			if _, live := c.running[id]; live {
 				continue
 			}
-			if cur, exists := c.endedCmds[id]; exists {
-				c.endedCmds[id] = mergeEndedCmd(cur, ec)
+			if stub, hasStub := c.popEndedStub(id); hasStub {
+				ec = agyMergeEndedCmd(ec, stub)
+			}
+			if existingID, exists := c.findEndedCmdID(id); exists {
+				c.endedCmds[existingID] = agyMergeEndedCmd(c.endedCmds[existingID], ec)
 				continue
 			}
 			if c.endedCmds == nil {
@@ -1837,7 +2198,41 @@ func (c *Agy) Prepend(other Parser) {
 			c.trimEndedCmds()
 		}
 	}
-	// Prune any orphaned timer IDs from endedOrder.
+	// Preserve any unresolved stubs from o for an even older chunk.
+	for id, ec := range o.endedStubs {
+		if c.isDaemonID(id) || c.isScheduledID(id) {
+			continue
+		}
+		if _, live := c.running[id]; live {
+			continue
+		}
+		if _, exists := c.findEndedCmdID(id); exists {
+			continue
+		}
+		c.recordEndedStub(ec)
+	}
+	// Merge command stop watermark, command start timestamps, and observed cron
+	// iterations so subsequent Prepend calls see the combined history.
+	if o.cmdsStoppedAt.set && (!c.cmdsStoppedAt.set || agyEventAfter(o.cmdsStoppedAt, c.cmdsStoppedAt)) {
+		c.cmdsStoppedAt = o.cmdsStoppedAt
+		c.cmdsStoppedStat = o.cmdsStoppedStat
+	}
+	if len(o.cmdStart) > 0 {
+		if c.cmdStart == nil {
+			c.cmdStart = map[string]agySubEvent{}
+		}
+		for id, ev := range o.cmdStart {
+			if prev, exists := c.cmdStart[id]; !exists || agyEventAfter(ev, prev) {
+				c.cmdStart[id] = ev
+			}
+		}
+	}
+	if len(o.cronMaxIterSeen) > 0 {
+		for id, iter := range o.cronMaxIterSeen {
+			c.recordCronIter(id, iter)
+		}
+	}
+	// Prune any orphaned timer/daemon IDs from endedOrder.
 	if len(c.endedOrder) > 0 {
 		kept := c.endedOrder[:0]
 		for _, id := range c.endedOrder {
@@ -1939,6 +2334,16 @@ func (c *Agy) Prepend(other Parser) {
 	if !c.hasTasks && o.hasTasks {
 		c.tasks = append([]Task(nil), o.tasks...)
 		c.hasTasks = true
+	}
+	if !c.hasConfirmedTasks && o.hasConfirmedTasks {
+		c.confirmedTasks = append([]Task(nil), o.confirmedTasks...)
+		c.hasConfirmedTasks = true
+	} else if !c.hasConfirmedTasks && o.hasTasks {
+		c.confirmedTasks = append([]Task(nil), o.tasks...)
+		c.hasConfirmedTasks = true
+	} else if !c.hasConfirmedTasks && c.hasTasks && !c.hasPendingTaskUpdate() {
+		c.confirmedTasks = append([]Task(nil), c.tasks...)
+		c.hasConfirmedTasks = true
 	}
 	if c.meta.Model == "" && o.meta.Model != "" {
 		c.meta.Model = o.meta.Model
@@ -2427,11 +2832,8 @@ func (c *Agy) buildToolPending(id string, tc agyToolCall, entry *Entry) (*Tool, 
 		if parsed, detail, title, ok := agyParseSteps(args); ok {
 			t.Title = title
 			t.Detail = d(detail)
-			pend.prevTasks = append([]Task(nil), c.tasks...)
-			pend.prevHasTasks = c.hasTasks
 			pend.updatedTasks = true
-			c.tasksGen++
-			pend.tasksGen = c.tasksGen
+			pend.stepTasks = append([]Task(nil), parsed...)
 			c.tasks = parsed
 			c.hasTasks = true
 		}
@@ -3099,7 +3501,10 @@ type AgyPendingApproval struct {
 	Candidates []AgyPendingCandidate
 }
 
-const maxAgyPendingCandidates = 8
+const (
+	maxAgyPendingCandidates = 8
+	maxAgyPendingCmd        = 65536
+)
 
 func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete bool) {
 	var args map[string]any
@@ -3149,6 +3554,7 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete 
 		return "", "", "", false
 	}
 	cwd = strings.TrimSpace(str("Cwd", "cwd", "WorkingDirectory", "working_directory", "DirectoryPath", "SearchDirectory"))
+	complete = true
 	switch name {
 	case "Bash":
 		cmd = str("CommandLine", "command")
@@ -3168,8 +3574,28 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete 
 	case "WebFetch":
 		cmd = str("Url", "url")
 	case "AskUserQuestion":
-		if asks := agyParseAsks(args); len(asks) > 0 {
-			cmd = asks[0].Question
+		rawQs, rawOK := agyParseJSONSlice(args, "questions", "Questions")
+		asks := agyParseAsks(args)
+		if !rawOK || len(rawQs) == 0 || len(asks) == 0 {
+			complete = false
+		} else {
+			if len(asks) != len(rawQs) {
+				complete = false
+			}
+			for _, a := range asks {
+				if a.Cut {
+					complete = false
+				}
+			}
+			if len(asks) == 1 {
+				cmd = asks[0].Question
+			} else {
+				lines := make([]string, 0, len(asks))
+				for i, a := range asks {
+					lines = append(lines, fmt.Sprintf("%d. %s", i+1, a.Question))
+				}
+				cmd = strings.Join(lines, "\n")
+			}
 		}
 	case "TodoWrite":
 		if _, detail, title, ok := agyParseSteps(args); ok {
@@ -3180,7 +3606,35 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete 
 	case "ReadMcpResource":
 		cmd = strings.TrimSpace(str("ServerName", "server_name") + " " + str("Uri", "uri"))
 	case "Agent":
-		cmd = firstNonEmpty(str("Role", "role"), firstNonEmpty(str("Prompt", "prompt"), str("TypeName", "type_name")))
+		prompt := strings.TrimSpace(str("Prompt", "prompt"))
+		role := strings.TrimSpace(firstNonEmpty(str("Role", "role"), str("TypeName", "type_name")))
+		if prompt == "" {
+			// Role/TypeName alone hides delegated instructions; preview only.
+			cmd = role
+			complete = false
+		} else if role != "" {
+			cmd = role + ": " + prompt
+		} else {
+			cmd = prompt
+		}
+	case "run_workflow":
+		scriptPath := strings.TrimSpace(str("ScriptPath", "script_path"))
+		script := str("Script", "script")
+		desc := strings.TrimSpace(str("Description", "description"))
+		switch {
+		case script != "":
+			if desc != "" {
+				cmd = desc + "\n" + script
+			} else {
+				cmd = script
+			}
+		case scriptPath != "":
+			cmd = scriptPath
+		default:
+			// Description alone does not show the executed workflow payload.
+			cmd = desc
+			complete = false
+		}
 	case "SendMessage":
 		cmd = strings.TrimSpace(str("Recipient", "to", "TaskId", "task_id") + " " + str("Message", "message", "Input", "input"))
 	case "TaskStop", "TaskGet":
@@ -3209,7 +3663,11 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, complete 
 			cmd = str("CommandLine", "command", "Path", "TargetFile", "file_path", "path", "Url", "url", "Prompt", "prompt", "Description", "description", "ScriptPath", "script_path")
 		}
 	}
-	return clip(clean(name), 128), clean(cmd), clip(clean(cwd), 4096), strings.TrimSpace(cmd) != ""
+	cleaned := clean(cmd)
+	if len(cleaned) > maxAgyPendingCmd {
+		return clip(clean(name), 128), clip(cleaned, maxAgyPendingCmd), clip(clean(cwd), 4096), false
+	}
+	return clip(clean(name), 128), cleaned, clip(clean(cwd), 4096), complete && strings.TrimSpace(cleaned) != ""
 }
 
 // ExtractAgyPendingApproval inspects transcript_full.jsonl tail bytes and

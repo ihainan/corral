@@ -194,8 +194,13 @@ sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}
 msg_sender_re = re.compile(r'^\[Message\]\s+[^\n]*?\bsender=([^\s]+)', re.M)
 bg_start_re = re.compile(r'^Tool is running as a background task with task id:\s*(\S+)', re.M)
 bg_done_re = re.compile(r'Task (?:id )?"([^"]+)" (?:finished with result:|cancelled|canceled|killed|stopped|terminated|failed|timed out)', re.I)
+bg_done_prefix_re = re.compile(r'^Task (?:id )?"([^"]+)"\s+[^\n]+', re.I)
 bg_cancel_re = re.compile(r'Task (?:id )?"([^"]+)" (?:cancelled|canceled|killed|stopped|terminated)', re.I)
-global_stop_re = re.compile(r'\[Notice\]\s+All your (subagents and )?background tasks have been stopped', re.I)
+task_not_running_re = re.compile(r'Task (?:id )?"([^"]+)" is not running', re.I)
+global_stop_re = re.compile(r'^\[Notice\]\s+All your (subagents and )?background tasks have been stopped\b', re.I)
+timer_expired_re = re.compile(r'^Scheduled timer of\b[^\n]*\bhas expired\.?', re.I)
+cron_triggered_re = re.compile(r'^Cron schedule triggered \(iteration (\d+)\)\.?', re.I)
+cron_done_re = re.compile(r'^Cron schedule (?:completed|cancelled|canceled) after\b', re.I)
 invalid_tool_re = re.compile(r'(?:Incorrect argument format for tool|Invalid arguments? for tool|Failed to parse arguments? for tool|Error (?:executing|calling) tool)\s+["\']?([A-Za-z0-9_.-]+)["\']?', re.I)
 gone_sec = ` + strconv.Itoa(int(subScanGone/time.Second)) + `
 max_subs = ` + strconv.Itoa(agySubScanMax) + `
@@ -345,6 +350,37 @@ def arg_bool(args, *keys):
                 return False
     return False
 
+def arg_int(args, *keys):
+    if not isinstance(args, dict):
+        return 0
+    for k in keys:
+        v = args.get(k)
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, (int, float)) and v > 0:
+            return int(v)
+        if isinstance(v, str):
+            u = unquote_arg(v).strip()
+            try:
+                n = int(float(u))
+                if n > 0:
+                    return n
+            except Exception:
+                pass
+    return 0
+
+def sender_matches(a, b):
+    la, lb = (a or '').strip().lower(), (b or '').strip().lower()
+    if not la or not lb:
+        return False
+    if la == lb:
+        return True
+    if '/' not in la and lb.endswith('/' + la):
+        return True
+    if '/' not in lb and la.endswith('/' + lb):
+        return True
+    return False
+
 def parse_ts_sec(s, fallback):
     if isinstance(s, str) and s:
         try:
@@ -363,6 +399,34 @@ def extract_sys_msg(raw):
             return raw[start + 16:end].strip()
     start = raw.find('<SYSTEM_MESSAGE>')
     return raw[start + 16:].strip() if start >= 0 else ''
+
+def parse_sys_envelope(inner):
+    if not inner:
+        return '', '', False
+    m = msg_sender_re.search(inner)
+    if not m:
+        return '', '', False
+    sender = m.group(1).strip()
+    start = m.start()
+    nl = inner.find('\n', start)
+    hdr = inner[start:nl] if nl >= 0 else inner[start:]
+    ci = hdr.find('content=')
+    body = inner[start + ci + 8:].strip() if ci >= 0 else ''
+    return sender, body, True
+
+def match_global_stop(r, content):
+    sys_inner = extract_sys_msg(content)
+    sender, body, has_env = parse_sys_envelope(sys_inner)
+    if has_env:
+        if sender.lower() != 'system':
+            return None
+        return global_stop_re.match(body.strip())
+    if (r.get('source') or '').strip().upper() == 'SYSTEM':
+        src = sys_inner.strip()
+        if not src and r.get('type') == 'SYSTEM_MESSAGE' and '<SYSTEM_MESSAGE>' not in (content or ''):
+            src = (content or '').strip()
+        return global_stop_re.match(src)
+    return None
 
 def read_tail_lines(path, limit):
     try:
@@ -418,18 +482,19 @@ if pstate == 'ok' and plog is not None:
         if rt == 'USER_INPUT':
             if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
                 sys_inner = extract_sys_msg(content)
-                gm = global_stop_re.search(sys_inner)
+                sender, _, has_env = parse_sys_envelope(sys_inner)
+                if has_env and '/' not in sender:
+                    tok = sender.lower()
+                    if uuid_re.match(tok):
+                        cand_order.pop(tok, None)
+                        ended_in_parent.add(tok)
+                        continue
+                gm = match_global_stop(r, content)
                 if gm and gm.group(1):
                     saw_kill_all = True
                     for aid in list(cand_order.keys()):
                         ended_in_parent.add(aid)
                     cand_order.clear()
-                m = msg_sender_re.search(sys_inner)
-                if m and '/' not in m.group(1):
-                    tok = m.group(1).strip().lower()
-                    if uuid_re.match(tok):
-                        cand_order.pop(tok, None)
-                        ended_in_parent.add(tok)
                 continue
             pending = []
         elif rt == 'PLANNER_RESPONSE':
@@ -479,18 +544,19 @@ if pstate == 'ok' and plog is not None:
                     cand_order.clear()
         elif rt == 'SYSTEM_MESSAGE':
             sys_inner = extract_sys_msg(content)
-            gm = global_stop_re.search(sys_inner)
+            sender, _, has_env = parse_sys_envelope(sys_inner)
+            if has_env and '/' not in sender:
+                tok = sender.lower()
+                if uuid_re.match(tok):
+                    cand_order.pop(tok, None)
+                    ended_in_parent.add(tok)
+                    continue
+            gm = match_global_stop(r, content)
             if gm and gm.group(1):
                 saw_kill_all = True
                 for aid in list(cand_order.keys()):
                     ended_in_parent.add(aid)
                 cand_order.clear()
-            m = msg_sender_re.search(sys_inner)
-            if m and '/' not in m.group(1):
-                tok = m.group(1).strip().lower()
-                if uuid_re.match(tok):
-                    cand_order.pop(tok, None)
-                    ended_in_parent.add(tok)
 
 known_meta = {}
 known_tail = []
@@ -545,10 +611,72 @@ for sid in cands:
     tail, truncated = read_tail_lines(clf, 262144)
     pend_tools = []
     bg_ids = set()
+    sched_meta = {}
     last_type = ''
     last_has_tc = False
     last_err = False
     kept = []
+
+    def discard_bg(tid):
+        if not tid:
+            return
+        for bid in list(bg_ids):
+            if sender_matches(tid, bid):
+                bg_ids.discard(bid)
+        for sk in list(sched_meta.keys()):
+            if sender_matches(tid, sk):
+                sched_meta.pop(sk, None)
+
+    def cancel_timers(sender_val):
+        s_low = (sender_val or '').strip().lower()
+        for sk, (is_cron, tcond, _max_it) in list(sched_meta.items()):
+            if is_cron:
+                continue
+            cond = (tcond or '').strip().lower()
+            if cond == 'any':
+                if not s_low or not sender_matches(sk, s_low):
+                    discard_bg(sk)
+            elif cond and cond != 'never' and s_low and sender_matches(cond, s_low):
+                discard_bg(sk)
+
+    def handle_child_sys(row_obj, raw_content):
+        if (row_obj.get('source') or '') == 'SYSTEM_SDK' and not (raw_content or '').strip():
+            return
+        sys_inner = extract_sys_msg(raw_content)
+        sender, body, has_env = parse_sys_envelope(sys_inner)
+        if not has_env and sys_inner:
+            first_l = sys_inner.splitlines()[0].strip() if sys_inner.splitlines() else ''
+            if first_l.startswith('Reminder:'):
+                return
+        if sys_inner:
+            cancel_timers(sender)
+        if match_global_stop(row_obj, raw_content):
+            bg_ids.clear()
+            sched_meta.clear()
+            return
+        if has_env and body:
+            if timer_expired_re.match(body):
+                discard_bg(sender)
+                return
+            cm = cron_triggered_re.match(body)
+            if cm:
+                it = int(cm.group(1))
+                for sk, (_ic, _tc, max_it) in list(sched_meta.items()):
+                    if sender_matches(sk, sender) and max_it > 0 and it >= max_it:
+                        discard_bg(sk)
+                return
+            if cron_done_re.match(body):
+                discard_bg(sender)
+                return
+            if '/task-' in sender or any(sender_matches(sender, bid) for bid in bg_ids):
+                pm = bg_done_prefix_re.match(body.strip())
+                if pm:
+                    discard_bg(pm.group(1).strip() or sender)
+                return
+        if not has_env:
+            for did in bg_done_re.findall(raw_content):
+                discard_bg(did)
+
     for raw in tail:
         if not raw.strip():
             continue
@@ -562,11 +690,9 @@ for sid in cands:
             kept.append(raw)
         if rt == 'USER_INPUT':
             if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
-                if global_stop_re.search(content):
-                    bg_ids.clear()
-                for did in bg_done_re.findall(content):
-                    bg_ids.discard(did)
+                handle_child_sys(r, content)
                 continue
+            cancel_timers('')
             pend_tools = []
             last_type = rt
             last_err = False
@@ -576,41 +702,65 @@ for sid in cands:
             for tc in tcs:
                 tname = (tc.get('name') or '') if isinstance(tc, dict) else ''
                 args = tc.get('args') if isinstance(tc, dict) and isinstance(tc.get('args'), dict) else {}
+                mt_act = ''
                 kill_tid = ''
                 is_daemon = False
+                is_cron = False
+                tcond = ''
+                max_it = 0
                 if tname == 'manage_task':
-                    if arg_str(args, 'Action', 'action').strip().lower() in ('kill', 'cancel', 'stop'):
+                    mt_act = arg_str(args, 'Action', 'action').strip().lower()
+                    if mt_act in ('kill', 'cancel', 'stop'):
                         kill_tid = arg_str(args, 'TaskId', 'task_id').strip()
-                elif tname in ('run_command', 'schedule'):
+                elif tname == 'run_command':
                     is_daemon = arg_bool(args, 'IsDaemon', 'is_daemon')
-                pend_tools.append((tname, kill_tid, is_daemon))
+                elif tname == 'schedule':
+                    is_daemon = arg_bool(args, 'IsDaemon', 'is_daemon')
+                    is_cron = bool(arg_str(args, 'CronExpression', 'cron_expression').strip())
+                    tcond = arg_str(args, 'TimerCondition', 'timer_condition').strip()
+                    max_it = arg_int(args, 'MaxIterations', 'max_iterations')
+                pend_tools.append((tname, mt_act, kill_tid, is_daemon, is_cron, tcond, max_it))
             last_type = rt
             last_has_tc = bool(tcs)
             last_err = (r.get('status') == 'ERROR') or bool((r.get('error') or '').strip())
         elif rt == 'GENERIC':
             item = pop_pending_item(pend_tools, r, content, lambda x: x[0])
-            tname, kill_tid, is_daemon = item if item else ('', '', False)
+            tname, mt_act, kill_tid, is_daemon, is_cron, tcond, max_it = item if item else ('', '', '', False, False, '', 0)
             failed = generic_failed(r, content)
+            st_up = (r.get('status') or '').strip().upper()
             if not failed:
-                if not is_daemon and (r.get('status') == 'RUNNING' or 'Tool is running as a background task with task id:' in content):
+                if tname == 'schedule':
+                    if (not is_daemon and st_up == 'RUNNING'
+                            and 'Timer cancelled early:' not in content
+                            and 'Scheduled timer' not in content):
+                        m = bg_start_re.search(content)
+                        if m:
+                            tid = m.group(1).strip()
+                            bg_ids.add(tid)
+                            sched_meta[tid] = (is_cron, tcond, max_it)
+                elif not is_daemon and (st_up == 'RUNNING' or 'Tool is running as a background task with task id:' in content):
                     m = bg_start_re.search(content)
                     if m:
                         bg_ids.add(m.group(1).strip())
-                    elif r.get('status') == 'RUNNING':
+                    elif st_up == 'RUNNING':
                         bg_ids.add('run-%s' % r.get('step_index', 0))
                 for cid in bg_cancel_re.findall(content):
-                    bg_ids.discard(cid)
-                if tname == 'manage_task' and kill_tid:
-                    bg_ids.discard(kill_tid)
-                    for bid in list(bg_ids):
-                        if bid.endswith('/' + kill_tid):
-                            bg_ids.discard(bid)
+                    discard_bg(cid)
+                if tname == 'manage_task':
+                    if mt_act == 'list' and 'No background tasks are currently running.' in content:
+                        bg_ids.clear()
+                        sched_meta.clear()
+                    elif kill_tid:
+                        discard_bg(kill_tid)
+            elif tname == 'manage_task' and kill_tid:
+                not_run = task_not_running_re.findall(content)
+                if not_run:
+                    discard_bg(kill_tid)
+                    for nr in not_run:
+                        discard_bg(nr)
             last_type = rt
         elif rt == 'SYSTEM_MESSAGE':
-            if global_stop_re.search(content):
-                bg_ids.clear()
-            for did in bg_done_re.findall(content):
-                bg_ids.discard(did)
+            handle_child_sys(r, content)
         elif rt == 'ERROR_MESSAGE':
             pend_tools = []
             last_type = rt

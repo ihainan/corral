@@ -224,6 +224,10 @@ type EndedCmd struct {
 	CmdCut  bool   `json:"cmd_cut,omitempty"`
 	Cwd     string `json:"cwd,omitempty"`
 	Out     string `json:"out,omitempty"`
+
+	// hostReaped is true when EndedOnHost speculatively recorded Status:"done"
+	// before an authoritative transcript completion event arrived.
+	hostReaped bool
 }
 
 // EndedCmds returns recently finished background command metadata parsed from
