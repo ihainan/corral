@@ -129,4 +129,8 @@ assert.equal(composerEnterAction({ ...baseComp, isMac: true, composerEnter: 'new
 assert.equal(composerEnterAction({ ...baseComp, isMac: true, composerEnter: 'newline', metaKey: true, shiftKey: true, hasDraft: false, hasQueuedMine: true }), 'sendNowQueued')
 assert.equal(composerEnterAction({ ...baseComp, isMac: true, composerEnter: 'newline', metaKey: true, shiftKey: true, agent: 'agy' }), 'sendNow')
 
+// 4d. AgentsChat passes physical e.code so macOS Option+M (key="µ", code="KeyM") triggers sendNow/sendNowQueued
+const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+assert.match(chatSrc, /composerEnterAction\(\{\s*key:\s*e\.key,\s*code:\s*e\.code,/)
+
 console.log('sendNowKeys: all tests passed')

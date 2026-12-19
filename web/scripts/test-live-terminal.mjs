@@ -212,4 +212,39 @@ assert.equal(liveFor('devin'), false)
 assert.equal(decideLiveTerminal({ code: 'agent_waiting', agent: 'devin', hasBind: true }), 'none')
 assert.equal(decideLiveTerminal({ code: 'agent_waiting', agent: 'claude', hasBind: false }), 'none')
 
+// 10. AgentsChat.tsx cross-branch wiring:
+//     - HostHistoryDialog receives agent={agy ? 'agy' : 'claude'} and hostHistorySupported gates menu/header entries
+//     - Antigravity slash commands probe panel-screen after send succeeds and invoke applyLive on blocker.code
+const chatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+const hostHistorySrc = readFileSync(fileURLToPath(new URL('../src/terminal/hostHistory.tsx', import.meta.url)), 'utf8')
+
+const fnMatch = hostHistorySrc.match(/export function hostHistorySupported\([\s\S]*?\n\}/)
+assert.ok(fnMatch, 'hostHistory.tsx must export hostHistorySupported')
+const { outputText: hhOut } = ts.transpileModule(fnMatch[0], {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+})
+const { hostHistorySupported } = await import(`data:text/javascript;base64,${Buffer.from(hhOut).toString('base64')}`)
+for (const supported of ['claude', 'agy', 'CLAUDE', 'AGY', '', undefined]) {
+  assert.equal(hostHistorySupported(supported), true, `hostHistorySupported(${String(supported)}) should be true`)
+}
+for (const unsupported of ['codex', 'opencode', 'devin', 'pi', 'other']) {
+  assert.equal(hostHistorySupported(unsupported), false, `hostHistorySupported(${unsupported}) should be false`)
+}
+
+assert.match(chatSrc, /import\s*\{\s*HostHistoryDialog\s*,\s*hostHistorySupported\s*\}\s*from\s*'\.\.\/terminal\/hostHistory'/)
+assert.match(chatSrc, /const canHostHistory = hostHistorySupported\(/)
+assert.match(chatSrc, /\.\.\.\(canHostHistory \? \[\{\s*label:\s*t\('hostHistory\.open'\),\s*icon:/)
+assert.match(chatSrc, /\.\.\.\(canHostHistory \? \[\{\s*label:\s*t\('hostHistory\.open'\),\s*separator:/)
+assert.match(chatSrc, /onHostHistory=\{canHostHistory \? \(\) => setHostHistory\(true\) : undefined\}/)
+assert.match(chatSrc, /<HostHistoryDialog[\s\S]*?agent=\{agy \? 'agy' : 'claude'\}/)
+
+assert.match(
+  chatSrc,
+  /if \(b\.agent === 'agy' && isCommand\(text\)\)[\s\S]*?\/api\/sessions\/\$\{sid\}\/conversation\/panel-screen[\s\S]*?\{ pane: b\.pane, pid: b\.pid, start: b\.start, session: b\.session \}[\s\S]*?applyLive\(res\.blocker\.code, b\.agent, res\.blocker\)/,
+)
+assert.match(
+  chatSrc,
+  /if \(b\.agent === 'agy' && isCommand\(text\)\)[\s\S]*?authGen\(\) !== account \|\| bindKeyNow\.current !== sentBind[\s\S]*?liveUiNow\.current\.panelOpen \|\| liveUiNow\.current\.waits \|\| activeBlockerNow\.current/,
+)
+
 console.log('liveTerminalPolicy: all tests passed')

@@ -25,7 +25,7 @@ import { CLOSE_MENUS, Confirm, copyText, Dialog, Menu, useToast, type MenuItem, 
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
 import { CorraldSideBannerContext, useCorraldHintController } from '../components/CorraldHintBanner'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
-import { HostHistoryDialog } from '../terminal/hostHistory'
+import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
 import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, unsendable } from '../terminal/drafts'
 import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
@@ -5062,7 +5062,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const agentKindNow = useRef<string | undefined>(undefined)
   const activeBlockerNow = useRef<TerminalBlockerState | null>(null)
   const checkBlockerNow = useRef<(() => void) | null>(null)
-  const applyLive = (code: string | undefined, agentKind?: string, extra?: Record<string, unknown>): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
+  const applyLive = (code: string | undefined, agentKind?: string, extra?: Record<string, unknown> | ScreenBlocker): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
     const draftText = typeof extra?.draft === 'string' ? extra.draft : undefined
     const digest = typeof extra?.digest === 'string' ? extra.digest : undefined
     const dismissedReason = dismissedLiveRef.current.get(bindKey) ?? null
@@ -5232,6 +5232,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   }, [herdr, active, row?.a.pane_id, row?.a.status, devin, agy, convo.refresh])
   // (Claude Code's own keys and pickers: not Codex's, OpenCode's, Antigravity's, Devin's, nor pi's.)
   const notClaude = convo.bind?.agent ? convo.bind.agent !== 'claude' : !!row && (isCodex(row.a.agent) || isOpenCode(row.a.agent) || isAgy(row.a.agent) || isDevin(row.a.agent) || isPi(row.a.agent))
+  const hostHistoryAgent = agy ? 'agy' : notClaude ? (convo.bind?.agent || row?.a.agent || 'other') : 'claude'
+  const canHostHistory = hostHistorySupported(hostHistoryAgent)
+  useEffect(() => {
+    if (!canHostHistory && hostHistory) setHostHistory(false)
+  }, [canHostHistory, hostHistory])
 
   // The permission mode, switched from here: Shift+Tab pressed in its pane,
   // the mode it went to read off its screen (the log says it only with the
@@ -5292,6 +5297,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   if (sendErr && sendErr.bind !== bindKey) setSendErr(null)
   const bindKeyNow = useRef(bindKey)
   bindKeyNow.current = bindKey
+  const agySlashProbeRef = useRef<{ cancel: () => void } | null>(null)
+  useEffect(() => () => {
+    agySlashProbeRef.current?.cancel()
+    agySlashProbeRef.current = null
+  }, [bindKey, sid])
   const reportSendError = (sentBind: string, msg: string, action?: ToastAction) => {
     if (shouldToastSendError({ sameBind: bindKeyNow.current === sentBind, active: activeNow.current })) {
       toast(msg, true, action)
@@ -6719,6 +6729,66 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         const codexQueued = b.agent === 'codex' && (!!queue || !!r?.queued)
         mark({ state: 'waiting', ...(codexQueued ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
+        agySlashProbeRef.current?.cancel()
+        agySlashProbeRef.current = null
+        if (b.agent === 'agy' && isCommand(text)) {
+          // Antigravity interactive slash commands (/usage, /tasks, /rewind, /resume, /model)
+          // open a terminal picker without writing a new JSONL line; probe panel-screen
+          // shortly after send succeeds so the inline PanelWindow pops open right away.
+          dismissedLiveRef.current.delete(sentBind)
+          const probeDelays = [300, 950]
+          const probeStart = Date.now()
+          let cancelled = false
+          let timer: ReturnType<typeof setTimeout> | undefined
+          let ctl: AbortController | null = null
+          const cancel = () => {
+            cancelled = true
+            if (timer !== undefined) clearTimeout(timer)
+            timer = undefined
+            ctl?.abort()
+            ctl = null
+          }
+          const probe = { cancel }
+          agySlashProbeRef.current = probe
+          const runProbe = (attempt: number) => {
+            if (cancelled || !alive.current) return
+            const wait = Math.max(0, probeDelays[attempt] - (Date.now() - probeStart))
+            timer = setTimeout(() => {
+              timer = undefined
+              if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+              if (liveUiNow.current.panelOpen || liveUiNow.current.waits || activeBlockerNow.current) return
+              const nextCtl = new AbortController()
+              ctl = nextCtl
+              void api<{ blocker?: ScreenBlocker }>(
+                'POST',
+                `/api/sessions/${sid}/conversation/panel-screen`,
+                { pane: b.pane, pid: b.pid, start: b.start, session: b.session },
+                { timeoutMs: 8000, signal: nextCtl.signal },
+              ).then(
+                (res) => {
+                  if (ctl === nextCtl) ctl = null
+                  if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+                  if (res?.blocker?.code) {
+                    if (!liveUiNow.current.panelOpen && !liveUiNow.current.waits && !activeBlockerNow.current) {
+                      applyLive(res.blocker.code, b.agent, res.blocker)
+                    }
+                    if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                    return
+                  }
+                  if (attempt + 1 < probeDelays.length) runProbe(attempt + 1)
+                  else if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                },
+                () => {
+                  if (ctl === nextCtl) ctl = null
+                  if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+                  if (attempt + 1 < probeDelays.length) runProbe(attempt + 1)
+                  else if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                },
+              )
+            }, wait)
+          }
+          runProbe(0)
+        }
         const outcome: ConversationSendOutcome = {
           ok: true,
           status: b.agent === 'codex' ? (codexQueued ? 'queued' : 'sent') : isWorkingNow ? 'queued' : 'sent',
@@ -7125,6 +7195,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             } else {
               const act = composerEnterAction({
                 key: e.key,
+                code: e.code,
                 ctrlKey: e.ctrlKey,
                 metaKey: e.metaKey,
                 shiftKey: e.shiftKey,
@@ -7162,7 +7233,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                   { label: t('term.upload'), icon: <Paperclip size={16} />, onSelect: () => fileRef.current?.click() },
                   { label: t('term.commands'), icon: <SquareSlash size={16} />, onSelect: pressCommands },
                   ...recent.map((h, i) => ({ label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80), icon: i === 0 ? <History size={16} /> : <span className="menu-ic-gap" aria-hidden="true" />, separator: i === 0, onSelect: () => putBack(h) })),
-                  { label: t('hostHistory.open'), icon: recent.length ? <span className="menu-ic-gap" aria-hidden="true" /> : <History size={16} />, separator: recent.length === 0, onSelect: () => setHostHistory(true) },
+                  ...(canHostHistory ? [{ label: t('hostHistory.open'), icon: recent.length ? <span className="menu-ic-gap" aria-hidden="true" /> : <History size={16} />, separator: recent.length === 0, onSelect: () => setHostHistory(true) }] : []),
                 ]
               }}
               button={(open, toggle) => (
@@ -7184,8 +7255,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                 label: h.trim().replace(/\s*\n\s*/g, ' ⏎ ').slice(0, 80),
                 onSelect: () => putBack(h),
               })),
-              // (What was sent anywhere on the host, from any device: Claude Code keeps it.)
-              { label: t('hostHistory.open'), separator: sessionHistory.length > 0, onSelect: () => setHostHistory(true) },
+              // (What was sent anywhere on the host, from any device: Claude Code and Antigravity keep it.)
+              ...(canHostHistory ? [{ label: t('hostHistory.open'), separator: sessionHistory.length > 0, onSelect: () => setHostHistory(true) }] : []),
             ]}
             button={(open, toggle) => (
               <button type="button" className="icon-btn composer-history-btn" disabled={composerDisabled} aria-expanded={open} onClick={toggle} aria-label={t('term.history')} title={t('term.history') + (isTouch ? '' : ' (↑)')}>
@@ -7207,10 +7278,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
             <SquareSlash size={18} />
           </button>
           </span>
-          {hostHistory && (
+          {hostHistory && canHostHistory && (
             <HostHistoryDialog
               sid={sid}
               cwd={row?.a.cwd}
+              agent={agy ? 'agy' : 'claude'}
               onPick={(h) => {
                 setHostHistory(false)
                 putBack(h)
@@ -8029,7 +8101,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     >
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
     <ConversationView
-      onHostHistory={() => setHostHistory(true)}
+      onHostHistory={canHostHistory ? () => setHostHistory(true) : undefined}
       convo={shownConvo}
       diagHint={convoDiagHint}
       hostReconnect={
