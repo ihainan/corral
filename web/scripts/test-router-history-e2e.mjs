@@ -370,6 +370,10 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
     }
 
     const loadPath = async (path) => {
+      // Navigate through about:blank first so consecutive cases sharing /admin/settings#<hash>
+      // always perform a fresh document load rather than a same-document hash jump.
+      await cdp.send('Page.navigate', { url: 'about:blank' })
+      await waitFor(`location.href === 'about:blank'`, 'reset to about:blank')
       await cdp.send('Page.navigate', { url: `${baseUrl}${path}` })
       await waitFor(`Boolean(document.querySelector('#root') && document.querySelector('#root').childElementCount > 0)`, `app mount (${path})`)
       await waitViewportReady(evalJson, 1440, 900, { mobile: false })
@@ -991,8 +995,251 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       )
     }
 
+    // -------------------------------------------------------------------------
+    // Case 9 (P1-1): go(-2) followed immediately by history.forward() while revert
+    //        is in flight -> zero ping-pong oscillation (goCalls.length <= 4),
+    //        settles cleanly on /admin/settings#storage with dirty draft intact.
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/')
+      await waitFor(`location.pathname === '/'`, 'Case 9 loaded /')
+      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
+      await waitFor(`location.pathname === '/agents'`, 'Case 9 navigated to /agents (1)')
+      await evalJson(`(() => {
+        window.history.pushState(null, '', '/admin/settings#storage');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal')) && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 9 opened /admin/settings#storage (2)',
+      )
+      await evalJson(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]').click()`)
+      await waitFor(`location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`, 'Case 9 navigated to /admin/users (3)')
+
+      await evalJson(`history.back()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 9 returned to /admin/settings#storage (2)',
+      )
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      await evalJson(`(() => {
+        window.__p11Probe = { goCalls: [], guards: [] };
+        window.__corralNavGuardHook = (info) => window.__p11Probe.guards.push(info);
+        const origGo = history.go.bind(history);
+        const origBack = history.back.bind(history);
+        const origFwd = history.forward.bind(history);
+        history.go = function(delta) {
+          window.__p11Probe.goCalls.push({ fn: 'go', delta });
+          return origGo(delta);
+        };
+        history.back = function() {
+          window.__p11Probe.goCalls.push({ fn: 'back', delta: -1 });
+          return origBack();
+        };
+        history.forward = function() {
+          window.__p11Probe.goCalls.push({ fn: 'forward', delta: 1 });
+          return origFwd();
+        };
+        history.go(-2);
+        history.forward();
+      })()`)
+
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 9 go(-2)+forward opened confirm')
+      await new Promise((r) => setTimeout(r, 500))
+      const p11 = await evalJson(`({
+        url: location.pathname + location.hash,
+        hasModal: Boolean(document.querySelector('.dialog.settings-modal')),
+        val: document.querySelector('.dialog.settings-modal input[type="number"]')?.value ?? null,
+        probe: window.__p11Probe,
+      })`)
+      assert.equal(p11.url, '/admin/settings#storage', `[${mode}] Case 9 must settle cleanly on /admin/settings#storage (got ${JSON.stringify(p11)})`)
+      assert.equal(p11.hasModal, true, `[${mode}] Case 9 modal must remain open`)
+      assert.equal(p11.val, '42', `[${mode}] Case 9 dirty draft 42 must be intact`)
+      assert.ok(p11.probe.goCalls.length <= 4, `[${mode}] Case 9 must not oscillate history.go (got ${JSON.stringify(p11.probe)})`)
+      assert.equal(p11.probe.guards.length, 1, `[${mode}] Case 9 guard must fire once (got ${JSON.stringify(p11.probe)})`)
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#storage', `[${mode}] Case 9 Cancel stays on /admin/settings#storage`)
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 10 (P1-2): Dirty /settings/sysconf/storage + external pushState(null, '', '/agents')
+    //         + PopStateEvent('popstate') must invoke navGuards and block on /settings
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/settings/sysconf/storage')
+      await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 10 loaded storage page')
+      await editRetentionDays('.sm-shell.is-page', '42')
+
+      await evalJson(`(() => {
+        window.__p12Guards = [];
+        window.__corralNavGuardHook = (info) => window.__p12Guards.push(info);
+        window.history.pushState(null, '', '/agents');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 10 external pushState+popstate opened confirm')
+      await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 10 reverted cleanly to /settings/sysconf/storage')
+      const p12Guards = await evalJson(`window.__p12Guards`)
+      assert.equal(p12Guards.length, 1, `[${mode}] Case 10 navGuard must be called once (got ${JSON.stringify(p12Guards)})`)
+      assert.equal(p12Guards[0].blocked, true, `[${mode}] Case 10 navGuard must block`)
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname`), '/settings/sysconf/storage', `[${mode}] Case 10 Cancel keeps /settings/sysconf/storage`)
+      assert.equal(await evalJson(`document.querySelector('.sm-shell.is-page input[type="number"]')?.value`), '42', `[${mode}] Case 10 Cancel keeps draft 42`)
+
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 10 Forward opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/agents'`, 'Case 10 Confirm landed on /agents')
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 11 (P1-3B): AgentsChat unmarked object pushState({ agentsFromList: true }, '', '/agents?s=17')
+    //         + Conversation subpanel clone pushState({ ...history.state, corralSub: true }, '')
+    //         + /keys dirty modal + history.go(-2) -> Confirm lands on index 1 (agentsFromList: true, !corralSub)
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/')
+      await waitFor(`location.pathname === '/'`, 'Case 11 loaded /')
+      await evalJson(`(() => {
+        history.replaceState(null, '', '/agents');
+        history.pushState({ agentsFromList: true }, '', '/agents?s=17');
+        history.pushState({ ...(history.state ?? {}), corralSub: true }, '');
+      })()`)
+      assert.equal(await evalJson(`Boolean(history.state?.agentsFromList && history.state?.corralSub)`), true, `[${mode}] Case 11 subpanel cloned state`)
+      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
+      await waitFor(`location.pathname === '/keys'`, 'Case 11 navigated to /keys (index 3)')
+
+      await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true }))`)
+      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 11 opened settings modal on /keys')
+      await evalJson(`(() => {
+        const nav = [...document.querySelectorAll('.dialog.settings-modal .sm-nav-item, .dialog.settings-modal button')];
+        const sysBtn = nav.find((el) => /System settings|系统设置/.test(el.textContent || ''));
+        sysBtn?.click();
+      })()`)
+      await waitFor(
+        `[...document.querySelectorAll('.dialog.settings-modal button')].some((el) => /Storage|存储与录像/.test(el.textContent || ''))`,
+        'Case 11 storage subpage button visible',
+      )
+      await evalJson(`(() => {
+        const btns = [...document.querySelectorAll('.dialog.settings-modal button')];
+        const storageBtn = btns.find((el) => /Storage|存储与录像/.test(el.textContent || ''));
+        storageBtn?.click();
+      })()`)
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      await evalJson(`history.go(-2)`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 11 go(-2) opened confirm')
+      await waitFor(`location.pathname === '/keys'`, 'Case 11 go(-2) reverted cleanly to /keys')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname`), '/keys', `[${mode}] Case 11 Cancel stays on /keys`)
+
+      await evalJson(`history.go(-2)`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 11 second go(-2) opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/agents' && location.search === '?s=17' && !document.querySelector('.dialog.settings-modal')`, 'Case 11 Confirm landed on /agents?s=17')
+      const landedState = await evalJson(`({ agentsFromList: Boolean(history.state?.agentsFromList), corralSub: Boolean(history.state?.corralSub) })`)
+      assert.deepEqual(
+        landedState,
+        { agentsFromList: true, corralSub: false },
+        `[${mode}] Case 11 Confirm must land on index 1 (agentsFromList=true, corralSub=false), got ${JSON.stringify(landedState)}`,
+      )
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 12 (P1-4): Native <a href="#features"> -> <a href="#storage"> -> /admin/users
+    //         Back to #storage -> dirty edit -> Back to #features:
+    //         Cancel & Confirm preserve /admin/users in Forward history (no pushState truncation)
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/admin/settings#security')
+      await waitFor(
+        `location.hash === '#security' && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 12 loaded /admin/settings#security',
+      )
+      // Trigger real native fragment navigation via <a href="#features"> and <a href="#storage">
+      await evalJson(`(() => {
+        const a = document.createElement('a');
+        a.href = '#features';
+        a.id = 'test-native-hash-feat';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      })()`)
+      await waitFor(
+        `location.hash === '#features' && /Features|功能与默认[值项]/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 12 native <a href="#features"> landed on #features',
+      )
+      await evalJson(`(() => {
+        const a = document.createElement('a');
+        a.href = '#storage';
+        a.id = 'test-native-hash-stor';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      })()`)
+      await waitFor(
+        `location.hash === '#storage' && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 12 native <a href="#storage"> landed on #storage',
+      )
+      await evalJson(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]').click()`)
+      await waitFor(`location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`, 'Case 12 navigated to /admin/users')
+
+      await evalJson(`history.back()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 12 Back returned to #storage',
+      )
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      // Dirty Back to #features -> Cancel -> stays on #storage & preserves /admin/users ahead
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 12 dirty Back opened confirm')
+      await waitFor(`location.pathname === '/admin/settings' && location.hash === '#storage'`, 'Case 12 reverted to #storage during confirm')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#storage', `[${mode}] Case 12 Cancel stays on #storage`)
+      assert.equal(await evalJson(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value`), '42', `[${mode}] Case 12 Cancel keeps draft 42`)
+
+      // Dirty Back to #features -> Confirm -> lands on #features -> Forward -> #storage -> Forward -> /admin/users!
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 12 second dirty Back opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#features' && Boolean(document.querySelector('.dialog.settings-modal')) && /Features|功能与默认[值项]/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 12 Confirm landed on #features',
+      )
+      await evalJson(`history.forward()`)
+      await waitFor(`location.pathname === '/admin/settings' && location.hash === '#storage'`, 'Case 12 Forward returned to #storage')
+      await evalJson(`history.forward()`)
+      await waitFor(
+        `location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`,
+        'Case 12 second Forward reached /admin/users (forward history preserved)',
+      )
+
+      // Also verify revisiting a duplicate hash (#features -> #storage -> #features -> #storage)
+      // in the same document via native anchor clicks does not confuse shadowEntries!
+      await evalJson(`history.go(-2)`)
+      await waitFor(`location.pathname === '/admin/settings' && location.hash === '#features'`, 'Case 12b back to #features')
+      await evalJson(`(() => {
+        const a = document.createElement('a');
+        a.href = '#storage';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      })()`)
+      await waitFor(`location.hash === '#storage'`, 'Case 12b revisited #storage via native anchor')
+      await editRetentionDays('.dialog.settings-modal', '44')
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 12b dirty Back opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#features' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 12b Confirm after revisited duplicate hash landed cleanly on #features',
+      )
+    }
+
     assert.deepEqual(cdp.errors, [], `[${mode}] zero uncaught page exceptions`)
-    console.log(`[router-history-e2e] ${mode}: all 8 cases passed`)
+    console.log(`[router-history-e2e] ${mode}: all 12 cases passed`)
   } finally {
     cdp?.close()
     await stopProcessGroup(proc)
