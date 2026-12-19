@@ -718,4 +718,25 @@ func TestHerdrAgyBgWaitClassify(t *testing.T) {
 	if w, _, _ := classifyAgyBgWait(boxedScreen); w {
 		t.Fatal("visible input box must not trigger waiting")
 	}
+
+	// 6. Interactive slash picker (/model, /tasks, etc.) without strong approval
+	// phrases -> MUST NOT trigger waiting.
+	pickerScreen := strings.Join([]string{
+		"Choose a model",
+		"  Gemini 4 Neon",
+		"  Gemini 4 Flash",
+		"↑/↓ Navigate · Enter Select · Esc Back",
+	}, "\n")
+	if w, k, _ := classifyAgyBgWait(pickerScreen); w {
+		t.Fatalf("pickerScreen (/model) must not trigger waiting (kind=%q)", k)
+	}
+	pickerNumberedScreen := strings.Join([]string{
+		"Choose a model",
+		"  > 1. Gemini 4 Neon",
+		"    2. Gemini 4 Flash",
+		"↑/↓ Navigate · Enter Select · Esc Back",
+	}, "\n")
+	if w, k, _ := classifyAgyBgWait(pickerNumberedScreen); w {
+		t.Fatalf("pickerNumberedScreen must not trigger waiting (kind=%q)", k)
+	}
 }

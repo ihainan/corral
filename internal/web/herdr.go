@@ -5100,34 +5100,52 @@ func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) 
 	}
 	foot := strings.Join(tailRev, "\n")
 
+	isPicker := agyFooterLooksLikePicker(tailRev)
 	matched := false
+	strongMatched := false
 	isApprove := false
 	isQuestion := false
 	anchorIdx := -1
 	for idx, line := range tailRev {
 		lineMatched := false
-		for _, w := range agyAsking {
-			if strings.Contains(line, w) {
+		low := strings.ToLower(line)
+		for _, w := range agyStrongAsking {
+			if strings.Contains(low, w) {
 				lineMatched = true
+				strongMatched = true
 				switch w {
-				case "Requesting permission for:", "Run this command?", "Do you trust the contents of this project?", "tab Amend", "ctrl+r Review":
+				case "requesting permission for:", "requesting permission", "run this command?", "do you trust the contents of this project?", "do you want to", "tab amend", "ctrl+r review":
 					isApprove = true
-				case "esc Skip", "enter Confirm":
+				case "esc skip":
 					isQuestion = true
 				}
 			}
 		}
 		if agyQuestionHeaderRe.MatchString(line) {
 			lineMatched = true
+			strongMatched = true
 			isQuestion = true
 		}
-		if agyChoiceCursorRe.MatchString(line) {
-			lineMatched = true
+		if !isPicker {
+			for _, w := range agyWeakAsking {
+				if strings.Contains(low, w) {
+					lineMatched = true
+					if w == "enter confirm" {
+						isQuestion = true
+					}
+				}
+			}
+			if agyChoiceCursorRe.MatchString(line) {
+				lineMatched = true
+			}
 		}
 		if lineMatched {
 			matched = true
 			anchorIdx = idx
 		}
+	}
+	if !strongMatched && isPicker {
+		return false, "", ""
 	}
 	if !matched || anchorIdx < 0 {
 		return false, "", ""
