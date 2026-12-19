@@ -693,10 +693,10 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 	// (tmuxSendKey and herdrSendKeys are corrald's own wrappers: their callers are the sites to review.)
 	keyRe := regexp.MustCompile(`\bSendKeys?\(|\btmuxSendKey\(|\bherdrSendKeys\(|tmux send-keys|herdr pane send-keys`)
 	mustUsePressMenuEnter := map[string]bool{
-		"web/herdr.go":               false,
-		"web/herdr_v2_reply.go":      false,
-		"web/corrald_gated.go":       false,
-		"corrald/agent/pane_send.go": false,
+		"web/herdr_v2_reply.go":           false,
+		"web/corrald_gated.go":            false,
+		"corrald/agent/pane_send_call.go": false,
+		"corrald/agent/pane_send.go":      false,
 	}
 	root, _ := filepath.Abs("..")
 	filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
@@ -706,7 +706,7 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		b, _ := os.ReadFile(p)
 		rel, _ := filepath.Rel(root, p)
 		src := string(b)
-		if _, tracked := mustUsePressMenuEnter[rel]; tracked && (strings.Contains(src, "convo.PressMenuEnter(") || strings.Contains(src, "convo.PressMenuEnterFor(")) {
+		if _, tracked := mustUsePressMenuEnter[rel]; tracked && (strings.Contains(src, "convo.PressMenuEnter(") || strings.Contains(src, "convo.PressMenuEnterFor(") || strings.Contains(src, "convo.VerifyDialogEnterTarget(")) {
 			mustUsePressMenuEnter[rel] = true
 		}
 		for _, line := range strings.Split(src, "\n") {

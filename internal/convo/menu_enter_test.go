@@ -1800,8 +1800,8 @@ func TestScrolledMultiSelectEnterAndGappedSingleSelect(t *testing.T) {
 		t.Fatalf("ResolveSemanticEnterTarget scrolled Next = (%q, %v), want (Next, nil)", got, err)
 	}
 	multiLog := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_multi_1","name":"AskUserQuestion","input":{"questions":[{"header":"Database","question":"Which database?","options":[{"label":"SQLite","description":"Local"},{"label":"Postgres","description":"Server"}]},{"header":"Features","question":"Which features should be on at launch?","multiSelect":true,"options":[{"label":"Search","description":"Full-text search"},{"label":"Export","description":"CSV and JSON export"},{"label":"Webhooks","description":"Call out on changes"}]}]}}]}}` + "\n"
-	if m, mismatch := VerifyClaudePromptAgainstLog([]byte(multiLog), semNext); m.Status != InstanceOK || mismatch {
-		t.Fatalf("VerifyClaudePromptAgainstLog scrolled Next = (status=%q, mismatch=%v), want (ok, false)", m.Status, mismatch)
+	if m := FindPendingClaudeToolUse([]byte(multiLog), semNext.Kind, semNext.ToolName); m.Status != InstanceOK || m.ID != "toolu_multi_1" {
+		t.Fatalf("FindPendingClaudeToolUse scrolled Next = %+v, want OK/toolu_multi_1", m)
 	}
 
 	// 2. Narrow gapped single-select (1, 2, 5. Chat about this) fixture.
@@ -1833,8 +1833,8 @@ func TestScrolledMultiSelectEnterAndGappedSingleSelect(t *testing.T) {
 		t.Fatalf("ResolveSemanticEnterTarget gapped single-select = (%q, %v)", got, err)
 	}
 	gapLog := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_gap_1","name":"AskUserQuestion","input":{"questions":[{"header":"Mode","question":"Choose quota mode?","options":[{"label":"接口 + 缓存兜底 (Recommended)","description":"主机上运行一段固定脚本，请求额度接口，每分钟最多一次，请求失败时退回读缓存，并标明数据时间。"},{"label":"只读缓存","description":"只读缓存并显示更新时间"},{"label":"先不改","description":"这批先按现状上线"}]}]}}]}}` + "\n"
-	if m, mismatch := VerifyClaudePromptAgainstLog([]byte(gapLog), semGap); m.Status != InstanceOK || mismatch {
-		t.Fatalf("VerifyClaudePromptAgainstLog gapped single-select = (status=%q, mismatch=%v), want (ok, false)", m.Status, mismatch)
+	if m := FindPendingClaudeToolUse([]byte(gapLog), semGap.Kind, semGap.ToolName); m.Status != InstanceOK || m.ID != "toolu_gap_1" {
+		t.Fatalf("FindPendingClaudeToolUse gapped single-select = %+v, want OK/toolu_gap_1", m)
 	}
 
 	// 3. Mid-menu gap NOT before "Chat about this" MUST still be rejected by both parsers.

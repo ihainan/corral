@@ -95,9 +95,6 @@ func TestAskDraftParsingAndLogBinding(t *testing.T) {
 			if sem.OwnDraft != tc.wantDraft {
 				t.Fatalf("OwnDraft = %q, want %q", sem.OwnDraft, tc.wantDraft)
 			}
-			if !ClaudeToolInputMatchesPromptVersion("AskUserQuestion", tc.input, "", "2.1.347", sem) {
-				t.Fatalf("ClaudeToolInputMatchesPromptVersion(%s) = false, want true", tc.file)
-			}
 		})
 	}
 }
@@ -123,10 +120,6 @@ func TestAskDraftCounterExampleRealThirdOption(t *testing.T) {
 	}
 	if sem.OwnNumber != 0 || sem.OwnDraft != "" {
 		t.Fatalf("real 3rd option without desc must not be misidentified as draft: own=%d draft=%q", sem.OwnNumber, sem.OwnDraft)
-	}
-	in3 := json.RawMessage(`{"questions":[{"header":"Mode","question":"Which mode should we enable?","multiSelect":false,"options":[{"label":"strict","description":"Block all unknown callers."},{"label":"warn","description":"Log warnings only."},{"label":"off"}]}]}`)
-	if !ClaudeToolInputMatchesPromptVersion("AskUserQuestion", in3, "", "2.1.347", sem) {
-		t.Fatal("log with 3 real options (3rd without desc) must match")
 	}
 }
 

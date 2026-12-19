@@ -1,7 +1,6 @@
 package convo
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -31,29 +30,20 @@ func TestScreenMatchRepro_CodexQuestionBodyEmbeddedQuestionsHeader(t *testing.T)
 		t.Fatalf("ParseChoiceMenuFor(codex) Subject misread embedded body text as header: got %q, want prefix %q", menu.Subject, "Questions 2/2")
 	}
 
-	call := CodexInstanceMatch{
-		Status: InstanceOK,
-		CallID: "call_codex_q_2of2",
-		Name:   "request_user_input",
-		Questions: []string{
-			"Which target host should we use?",
-			"Which heading should we keep?\nQuestions 9/9\nPick one below.",
-		},
-	}
-	if !CodexPendingCallMatchesScreen(call, screen) {
-		t.Fatalf("CodexPendingCallMatchesScreen rejected valid 2/2 question whose body contains 'Questions 9/9' (parsed subject=%q)", menu.Subject)
+	rd := CheckDialogReady("codex", screen)
+	if !rd.Ready || ClassifyDialogKind("codex", rd) != V2DialogQuestion || !CodexToolCompatibleWithDialog("request_user_input", rd) {
+		t.Fatalf("CheckDialogReady/ClassifyDialogKind rejected valid 2/2 question whose body contains 'Questions 9/9' (rd=%+v)", rd)
 	}
 }
 
-// 2. Codex: "Questions 9/9" inside a command approval preview causes
-// CodexPendingCallMatchesScreen to misclassify the command approval as a
-// questionnaire and reject a valid pending exec_command call.
+// 2. Codex: "Questions 9/9" inside a command approval preview must NOT
+// misclassify the command approval as a questionnaire; it must stay compatible
+// with a pending exec_command call.
 //
 // Source version: recorded Codex CLI v0.177.4 command approval shape
 // (same shape as codex_exec_preview_with_cursor_and_questions_header in
 // testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_CodexCommandPreviewEmbeddedQuestionsHeader(t *testing.T) {
-	cmd := "cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF"
 	screen := strings.Join([]string{
 		"  Would you like to run the following command?",
 		"",
@@ -68,21 +58,15 @@ func TestScreenMatchRepro_CodexCommandPreviewEmbeddedQuestionsHeader(t *testing.
 		"  Press enter to confirm or esc to cancel",
 	}, "\n")
 
-	call := CodexInstanceMatch{
-		Status: InstanceOK,
-		CallID: "call_codex_exec_heredoc",
-		Name:   "exec_command",
-		Cmd:    cmd,
-	}
-	if !CodexPendingCallMatchesScreen(call, screen) {
-		menu, _ := ParseChoiceMenuFor("codex", screen)
-		t.Fatalf("CodexPendingCallMatchesScreen misclassified exec_command preview containing 'Questions 9/9' as a question prompt (subject=%q)", menu.Subject)
+	rd := CheckDialogReady("codex", screen)
+	if !rd.Ready || ClassifyDialogKind("codex", rd) != V2DialogPermission || !CodexToolCompatibleWithDialog("exec_command", rd) {
+		t.Fatalf("CheckDialogReady misclassified exec_command preview containing 'Questions 9/9' (rd=%+v)", rd)
 	}
 }
 
 // 3. Claude Code: a quoted column-0 "──── / Bash command / echo previous" block
-// in the prior assistant message above the real permission top rule gets merged
-// into the active permission preview, breaking tool-input matching for "pwd".
+// in the prior assistant message above the real permission top rule must NOT
+// merge into the active permission preview.
 //
 // Source version: constructed from recorded Claude Code v2.1.346 Bash
 // permission prompt layout (see testdata/prompt-wrap/2.1.346-140x40-bash-short-visible.txt).
@@ -111,9 +95,9 @@ func TestScreenMatchRepro_ClaudeQuotedBashCommandHeaderMergedIntoPreview(t *test
 	if strings.Contains(sem.Subject, "echo previous") {
 		t.Fatalf("Claude semantic parser crossed real top rule and merged quoted history into Subject: %q", sem.Subject)
 	}
-	rawInput := json.RawMessage(`{"command":"pwd"}`)
-	if !ClaudeToolInputMatchesPromptVersion("Bash", rawInput, "/home/dev/sample-project", "2.1.346", sem) {
-		t.Fatalf("ClaudeToolInputMatchesPromptVersion rejected valid 'pwd' call due to merged preview: subject=%q", sem.Subject)
+	rd := CheckDialogReady("claude", screen)
+	if !rd.Ready || ClassifyDialogKind("claude", rd) != V2DialogPermission || !ClaudeToolCompatibleWithDialog("Bash", rd) {
+		t.Fatalf("CheckDialogReady/ClaudeToolCompatibleWithDialog rejected valid 'pwd' call: rd=%+v", rd)
 	}
 }
 

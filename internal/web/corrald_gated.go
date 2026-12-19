@@ -149,7 +149,7 @@ func (s *Server) corraldSupportsCallGate(sess *term.Session) bool {
 		return false
 	}
 	hello := cl.LastHello()
-	if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) {
+	if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) || !hello.HasFeature(proto.FeatureCallIDStrictGate) {
 		return false
 	}
 	if sess.CurrentPersistence() == "tmux" {
@@ -163,18 +163,6 @@ func (s *Server) corraldSupportsCallGate(sess *term.Session) bool {
 		}
 	}
 	return true
-}
-
-func (s *Server) corraldHasPaneAnswerFeature(sess *term.Session, feature string) bool {
-	if s == nil || sess == nil || sess.HostID <= 0 {
-		return false
-	}
-	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "pane.answer")
-	if !ok || cl == nil || cl.Closed() {
-		return false
-	}
-	hello := cl.LastHello()
-	return hello != nil && hello.HasFeature(feature)
 }
 
 // corraldNeedsOwnDraftUpdate reports whether this session is backed by a
@@ -399,6 +387,21 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					steps.Add(1)
 					navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
 					if navErr != nil {
+						var hostExitErr *sshx.ExitError
+						if errors.As(navErr, &hostExitErr) && (hostExitErr.Status == 25 || hostExitErr.Status == 26) {
+							reason := "already_answered"
+							if hostExitErr.Status == 26 {
+								reason = "instance_changed"
+							}
+							if req.RefusalOut != nil {
+								*req.RefusalOut = &gatedRefusalMeta{
+									Stage:    "pre_submit",
+									KeyIndex: 1,
+									Reason:   reason,
+									KeysSent: 0,
+								}
+							}
+						}
 						if req.What != "" {
 							s.perfGatedVia(req.What, "ssh", t0, navErr, sess.HostID)
 						}
@@ -810,6 +813,21 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				steps.Add(1)
 				navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
 				if navErr != nil {
+					var hostExitErr *sshx.ExitError
+					if errors.As(navErr, &hostExitErr) && (hostExitErr.Status == 25 || hostExitErr.Status == 26) {
+						reason := "already_answered"
+						if hostExitErr.Status == 26 {
+							reason = "instance_changed"
+						}
+						if req.RefusalOut != nil {
+							*req.RefusalOut = &gatedRefusalMeta{
+								Stage:    "pre_submit",
+								KeyIndex: 1,
+								Reason:   reason,
+								KeysSent: 0,
+							}
+						}
+					}
 					if req.What != "" {
 						s.perfGatedVia(req.What, "ssh", t0, navErr, sess.HostID)
 					}
@@ -946,6 +964,20 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					*req.RefusalOut = &gatedRefusalMeta{Stage: "before_key", KeyIndex: keysSent + 1, Reason: detail, KeysSent: keysSent}
 				}
 				err = &sshx.ExitError{Status: exitPartialSent}
+			} else if err != nil {
+				var hostExitErr *sshx.ExitError
+				if errors.As(err, &hostExitErr) && (hostExitErr.Status == 25 || hostExitErr.Status == 26) {
+					mapped := 10
+					reason := "instance_changed"
+					if hostExitErr.Status == 26 {
+						mapped = 11
+						reason = "instance_not_found"
+					}
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{Stage: "before_key", KeyIndex: 1, Reason: reason, KeysSent: 0}
+					}
+					err = &sshx.ExitError{Status: mapped}
+				}
 			}
 			if req.What != "" {
 				s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
@@ -1177,7 +1209,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 
 	if isCallGate {
 		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) {
+		if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) || !hello.HasFeature(proto.FeatureCallIDStrictGate) {
 			return corraldDone(nil, &sshx.ExitError{Status: 11})
 		}
 	}
@@ -1353,6 +1385,20 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					}
 					if !gatedSleep(ctx, gatedHandoffRetryBase) {
 						return corraldDone(nil, ctx.Err())
+					}
+				}
+				if isCallGate {
+					nh := cl.LastHello()
+					if nh == nil || !nh.HasFeature(proto.FeatureCallIDSendGate) || !nh.HasFeature(proto.FeatureCallIDStrictGate) {
+						return corraldDone(nil, &sshx.ExitError{Status: 11})
+					}
+					if req.Mode == "tmux" {
+						if !nh.HasFeature(proto.FeatureTmuxPaneOwnership) {
+							return corraldDone(nil, &sshx.ExitError{Status: 11})
+						}
+						if tmuxSockParam != "" && !nh.HasFeature(proto.FeatureTmuxCustomSocket) {
+							return corraldDone(nil, &sshx.ExitError{Status: 11})
+						}
 					}
 				}
 				continue

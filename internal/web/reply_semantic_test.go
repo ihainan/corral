@@ -460,7 +460,8 @@ func TestCorraldSemanticGateCapabilityNegotiation(t *testing.T) {
 
 	t.Run("new_corrald_with_semantic_feature_forwards_params_and_refusal_meta", func(t *testing.T) {
 		var gotParams proto.PaneSendParams
-		srv, sess, sshCount := newEnv(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+		semFeatures := append(append([]string(nil), proto.DefaultFeatures()...), proto.FeatureReplySemanticGate, proto.FeatureReplySemanticGateClipped)
+		srv, sess, sshCount := newEnv(t, semFeatures, func(conn net.Conn, req proto.Request) {
 			if req.Method == proto.MethodPaneSend {
 				_ = json.Unmarshal(req.Params, &gotParams)
 				resBytes, _ := json.Marshal(proto.PaneSendResult{

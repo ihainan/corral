@@ -129,8 +129,8 @@ type Server struct {
 	looks                    paneLooks        // (agents shown on an agents page now: see paneWatched)
 	waitAlerts               waitAlerts       // "needs you" alerts shown, to replace when no longer true
 	notifyWg                 sync.WaitGroup   // tracks async notification goroutines spawned by onHerdrTransition
-	approvalReceiptsEnabled  bool             // defaults to false: gates approval receipt recording, broadcast, and listing
-	screenMatchV2Enabled     bool             // defaults to false: gates v2 call-ID binding and strict screen readiness checks
+	approvalReceiptsEnabled  bool             // defaults to true: gates approval receipt recording, broadcast, and listing
+	screenMatchV2Enabled     bool             // defaults to true: gates v2 call-ID binding and strict screen readiness checks; false fails closed to terminal-only mode
 	receiptVerifyWg          sync.WaitGroup   // tracks server-side post-reply log-result verification goroutines
 	closed                   atomic.Bool      // set by Close() so late goroutines never fire notifications after shutdown
 	closeOnce                sync.Once        // serializes concurrent Close() callers so all wait for shutdown to complete
@@ -234,8 +234,8 @@ type liveSocket struct {
 	opens     bool // an open of a terminal: the gateway stopping cancels it
 }
 
-// exitedAgentsEnabled reports whether the experimental CORRAL_EXITED_AGENTS
-// feature flag is enabled. Defaults to false (behavior identical to 9344b4eb).
+// exitedAgentsEnabled reports whether CORRAL_EXITED_AGENTS tracking is enabled
+// (defaults to true via config.Load; explicit false disables it).
 func (s *Server) exitedAgentsEnabled() bool {
 	return s != nil && s.cfg != nil && s.cfg.ExitedAgents
 }
@@ -265,8 +265,8 @@ func New(d Deps) *Server {
 		tokenRateAudit:          newTokenWindowThrottle(personalTokenRateAuditWindow, personalTokenTableMaxEntries),
 		tokenInactiveAudit:      newTokenWindowThrottle(personalTokenInactiveAuditWindow, personalTokenTableMaxEntries),
 		tokenUnauthLog:          newIPWindowThrottle(personalTokenUnauthLogWindow, personalTokenTableMaxEntries),
-		approvalReceiptsEnabled: d.Config != nil && d.Config.ApprovalReceipts,
-		screenMatchV2Enabled:    d.Config != nil && d.Config.ScreenMatchV2,
+		approvalReceiptsEnabled: d.Config == nil || d.Config.ApprovalReceipts,
+		screenMatchV2Enabled:    d.Config == nil || d.Config.ScreenMatchV2,
 	}
 	_, _ = rand.Read(s.v1TargetFallbackKey[:])
 	s.tmuxWatch.s = s

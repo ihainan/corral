@@ -64,6 +64,108 @@ func TestParseCallGate(t *testing.T) {
 	}
 }
 
+type semTestEnv struct {
+	ps      *PaneSender
+	sock    string
+	pid     int64
+	start   int64
+	sid     string
+	logPath string
+	mu      *sync.Mutex
+	sent    *[]string
+}
+
+func makePermScreen(cmd string, selected int, countdownSecs int) string {
+	opt1, opt2, opt3 := "   1. Yes", "   2. Yes, and don't ask again", "   3. No"
+	switch selected {
+	case 1:
+		opt1 = " ❯ 1. Yes"
+	case 2:
+		opt2 = " ❯ 2. Yes, and don't ask again"
+	case 3:
+		opt3 = " ❯ 3. No"
+	}
+	lines := []string{
+		"────────────────────────────────────────────────────────────",
+		" Bash command",
+		"   " + cmd,
+		"────────────────────────────────────────────────────────────",
+	}
+	if countdownSecs > 0 {
+		lines = append(lines, fmt.Sprintf(" ⚠ Claude Code will automatically block this request in 0:%02d, to avoid holding up an unattended session", countdownSecs))
+	}
+	lines = append(lines,
+		" Do you want to proceed?",
+		opt1,
+		opt2,
+		opt3,
+		" Esc to cancel · Tab to amend",
+	)
+	return strings.Join(lines, "\n")
+}
+
+func newSemTestEnv(t *testing.T, logContent string, readFn func(readIdx int, sent []string) string) *semTestEnv {
+	t.Helper()
+	home := t.TempDir()
+	uid := uint32(os.Geteuid())
+	sid := "11111111-2222-4333-8444-555555555501"
+	procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
+	if err := os.WriteFile(filepath.Join(home, ".claude", "sessions", fmt.Sprintf("%d.json", pid)), []byte(fmt.Sprintf(`{"sessionId":"%s","status":"waiting","waitingFor":"permission prompt"}`, sid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	projDir := filepath.Join(home, ".claude", "projects", "-work-proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(projDir, sid+".jsonl")
+	if err := os.WriteFile(logPath, []byte(logContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := NewPathValidator(home, uid, procRoot)
+
+	var mu sync.Mutex
+	readIdx := 0
+	var sent []string
+	sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch method {
+		case "pane.read":
+			txt := readFn(readIdx, append([]string(nil), sent...))
+			readIdx++
+			return map[string]any{"read": map[string]any{"text": txt}}, nil
+		case "pane.send_keys":
+			if ks, ok := params["keys"].([]any); ok {
+				for _, k := range ks {
+					sent = append(sent, fmt.Sprint(k))
+				}
+			}
+			return map[string]any{"ok": true}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	})
+	val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+	ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+	ps.SetRuntimeDirForTest(t.TempDir())
+	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	return &semTestEnv{
+		ps:      ps,
+		sock:    sock,
+		pid:     pid,
+		start:   start,
+		sid:     sid,
+		logPath: logPath,
+		mu:      &mu,
+		sent:    &sent,
+	}
+}
+
 func makeFakeCodexCallEnv(t *testing.T, logContent string, readFn func(readIdx int, sent []string) string) (*semTestEnv, *[]string) {
 	t.Helper()
 	home := t.TempDir()
@@ -253,9 +355,10 @@ func TestCallGateCodexUniquePendingWithQuestionsHeredocAndYieldCell(t *testing.T
 	}
 }
 
-func TestCallGateClaudeParallelDisambiguationAndAmbiguousRefusal(t *testing.T) {
-	// 1. Two distinct parallel Bash calls: screen clearly shows `pwd` -> uniquely
-	// disambiguated to toolu_p1 and allowed.
+func TestCallGateClaudeParallelCallsAlwaysFailClosedAmbiguous(t *testing.T) {
+	// Per screenmatch-design-v1.md §2.3 Rule 3, any >=2 concurrent pending
+	// compatible tool calls MUST fail closed as ambiguous_call_id with 0 keys
+	// sent (never attempting screen-text wrap disambiguation).
 	distinctLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_p1","name":"Bash","input":{"command":"pwd"}},{"type":"tool_use","id":"toolu_p2","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n"
 	pwdScreen := makePermScreen("pwd", 1, 0)
 	env1 := newSemTestEnv(t, distinctLog, func(int, []string) string { return pwdScreen })
@@ -271,8 +374,8 @@ func TestCallGateClaudeParallelDisambiguationAndAmbiguousRefusal(t *testing.T) {
 		Gate:    makeCallGate("claude", env1.sid, "toolu_p1", "Yes"),
 		LogPath: env1.logPath,
 	})
-	if res1.Exit != 0 || res1.KeysSent != 1 {
-		t.Fatalf("uniquely disambiguated parallel call should succeed, got %+v", res1)
+	if res1.Exit != 11 || res1.Reason != "ambiguous_call_id" || res1.KeysSent != 0 || len(*env1.sent) != 0 {
+		t.Fatalf("distinct parallel calls must fail closed with exit=11 reason=ambiguous_call_id 0 keys, got %+v sent=%v", res1, *env1.sent)
 	}
 
 	// 2. Two identical parallel Bash calls: ambiguous -> refused with 0 keys sent!
@@ -424,34 +527,60 @@ func TestRound2CallGateLogScreenLogAtomicityRefusesConcurrentWrite(t *testing.T)
 }
 
 func TestRound2CallGateExpandsClippedTailTo4MiB(t *testing.T) {
-	// P0-3: Two parallel Bash calls (toolu_big_a "pwd" and toolu_big_b "ls -la")
-	// separated by >560 KiB of assistant progress lines after a human turn
-	// start: the initial 512 KiB tail clips off toolu_big_a and the turn start,
-	// so verifyCallState MUST expand to 4 MiB and still resolve toolu_big_a.
+	// P0-3:
+	// (a) Single pending Bash call separated from the end of the file by >560 KiB
+	// of progress lines: the initial 512 KiB tail clips off the turn start and
+	// tool_use, so verifyCallState MUST expand to 4 MiB and resolve toolu_big_a.
 	pad := `{"type":"system","subtype":"pad","blob":"` + strings.Repeat("x", 1024) + `"}` + "\n"
-	var sb strings.Builder
-	sb.WriteString(`{"type":"user","message":{"content":"run both commands"}}` + "\n")
-	sb.WriteString(`{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_big_a","name":"Bash","input":{"command":"pwd"}}]}}` + "\n")
+	var sbSingle strings.Builder
+	sbSingle.WriteString(`{"type":"user","message":{"content":"run command"}}` + "\n")
+	sbSingle.WriteString(`{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_big_a","name":"Bash","input":{"command":"pwd"}}]}}` + "\n")
 	for i := 0; i < 600; i++ {
-		sb.WriteString(pad)
+		sbSingle.WriteString(pad)
 	}
-	sb.WriteString(`{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_big_b","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n")
 	pwdScreen := makePermScreen("pwd", 1, 0)
-	env := newSemTestEnv(t, sb.String(), func(int, []string) string { return pwdScreen })
-	res := env.ps.Send(context.Background(), proto.PaneSendParams{
+	envSingle := newSemTestEnv(t, sbSingle.String(), func(int, []string) string { return pwdScreen })
+	resSingle := envSingle.ps.Send(context.Background(), proto.PaneSendParams{
 		Mode:    "herdr",
 		Pane:    "w1:p1",
-		Socket:  env.sock,
-		PID:     env.pid,
-		Start:   env.start,
-		SID:     env.sid,
+		Socket:  envSingle.sock,
+		PID:     envSingle.pid,
+		Start:   envSingle.start,
+		SID:     envSingle.sid,
 		LenSpec: "keys",
 		Keys:    []string{"1"},
-		Gate:    makeCallGate("claude", env.sid, "toolu_big_a", "Yes"),
-		LogPath: env.logPath,
+		Gate:    makeCallGate("claude", envSingle.sid, "toolu_big_a", "Yes"),
+		LogPath: envSingle.logPath,
 	})
-	if res.Exit != 0 || res.KeysSent != 1 {
-		t.Fatalf("4 MiB clipped-tail expansion must resolve toolu_big_a, got %+v", res)
+	if resSingle.Exit != 0 || resSingle.KeysSent != 1 {
+		t.Fatalf("4 MiB clipped-tail expansion must resolve unique toolu_big_a, got %+v", resSingle)
+	}
+
+	// (b) Two parallel Bash calls separated by >560 KiB: initial 512 KiB tail
+	// only sees toolu_big_b with !turnComplete, expands to 4 MiB, sees BOTH
+	// pending calls, and fails closed with ambiguous_call_id (0 keys sent).
+	var sbDual strings.Builder
+	sbDual.WriteString(`{"type":"user","message":{"content":"run both commands"}}` + "\n")
+	sbDual.WriteString(`{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_big_a","name":"Bash","input":{"command":"pwd"}}]}}` + "\n")
+	for i := 0; i < 600; i++ {
+		sbDual.WriteString(pad)
+	}
+	sbDual.WriteString(`{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_big_b","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n")
+	envDual := newSemTestEnv(t, sbDual.String(), func(int, []string) string { return pwdScreen })
+	resDual := envDual.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  envDual.sock,
+		PID:     envDual.pid,
+		Start:   envDual.start,
+		SID:     envDual.sid,
+		LenSpec: "keys",
+		Keys:    []string{"1"},
+		Gate:    makeCallGate("claude", envDual.sid, "toolu_big_b", "Yes"),
+		LogPath: envDual.logPath,
+	})
+	if resDual.Exit != 11 || resDual.Reason != "ambiguous_call_id" || resDual.KeysSent != 0 || len(*envDual.sent) != 0 {
+		t.Fatalf("4 MiB expansion uncovering 2 parallel calls must refuse ambiguous_call_id, got %+v sent=%v", resDual, *envDual.sent)
 	}
 }
 

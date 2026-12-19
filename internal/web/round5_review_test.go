@@ -127,15 +127,23 @@ func TestRound5Item2_ClaudeHerdrEscUsesLiveProbeSessionNotStaleCache(t *testing.
 			escBody["instance_id"] = "toolu_r5_esc"
 		}
 		rrEsc := admin.do("POST", base+"reply", escBody)
+		if probeSessionB == "" || !passInstanceID {
+			// Under Phase 6 V2, Esc without a bound instance_id or without a
+			// verified live foreground session fails closed (409 approval_terminal_only).
+			mustStatus(t, rrEsc, http.StatusConflict, "unverified Esc fails closed in Phase 6 V2")
+			if rrEsc.code() != errCodeApprovalTerminalOnly {
+				t.Fatalf("unverified Esc error = %q, want %s", rrEsc.code(), errCodeApprovalTerminalOnly)
+			}
+			h.srv.receiptVerifyWg.Wait()
+			return
+		}
 		mustStatus(t, rrEsc, http.StatusOK, "Esc in session B must NOT be blocked by session A's 10s dedup")
 
 		// 3. When live session B is known, a second duplicate Esc in session B within 10s IS deduped.
-		if probeSessionB != "" {
-			rrEscDup := admin.do("POST", base+"reply", escBody)
-			mustStatus(t, rrEscDup, http.StatusConflict, "duplicate Esc in same session B must be deduped")
-			if code, _ := rrEscDup.json()["error"].(string); code != "already_answered" {
-				t.Fatalf("duplicate Esc in session B error = %q, want already_answered", code)
-			}
+		rrEscDup := admin.do("POST", base+"reply", escBody)
+		mustStatus(t, rrEscDup, http.StatusConflict, "duplicate Esc in same session B must be deduped")
+		if code, _ := rrEscDup.json()["error"].(string); code != "already_answered" {
+			t.Fatalf("duplicate Esc in session B error = %q, want already_answered", code)
 		}
 		h.srv.receiptVerifyWg.Wait()
 	}
@@ -378,10 +386,17 @@ func TestRound5Item4_DefaultOffHerdrClaudeDoesNotRecordSemanticHashAcrossEndpoin
 		notifyTimingMu.Unlock()
 	})
 
-	h := newHarness(t)
-	// Both switches default OFF!
+	hDefault := newHarness(t)
+	if !hDefault.srv.approvalReceiptsEnabled || !hDefault.srv.screenMatchV2Enabled {
+		t.Fatal("expected both switches default ON in Phase 6")
+	}
+
+	h := newHarness(t, func(c *config.Config) {
+		c.ApprovalReceipts = false
+		c.ScreenMatchV2 = false
+	})
 	if h.srv.approvalReceiptsEnabled || h.srv.screenMatchV2Enabled {
-		t.Fatal("expected both switches default OFF")
+		t.Fatal("expected explicit opt-out to set both switches OFF")
 	}
 	admin := h.admin()
 	hd := newFakeHerdr(t)
@@ -396,11 +411,15 @@ func TestRound5Item4_DefaultOffHerdrClaudeDoesNotRecordSemanticHashAcrossEndpoin
 	mustStatus(t, sr1, http.StatusOK, "herdr screen1")
 	dig1 := sr1.json()["digest"].(string)
 
-	// 1. Submit via Herdr reply on screen1 -> succeeds.
+	// 1. With ScreenMatchV2 explicitly OFF, Herdr reply fails closed (409 approval_terminal_only, 0 keys)
+	//    and does NOT record any semantic FullHash in the dedup lock.
 	rr1 := admin.do("POST", base+"reply", map[string]any{
 		"digest": dig1, "instance_id": "toolu_r5_4", "keys": []string{"1"}, "choice": "Yes",
 	})
-	mustStatus(t, rr1, http.StatusOK, "herdr reply1")
+	mustStatus(t, rr1, http.StatusConflict, "herdr reply1 fails closed when ScreenMatchV2=off")
+	if rr1.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+		t.Fatalf("herdr reply1 = (%q, typed=%v), want %s and 0 keys", rr1.code(), hd.typed(), errCodeApprovalTerminalOnly)
+	}
 
 	// 2. Screen outside prompt changes to screen2 (digest d2 != d1, same FullHash).
 	hd.setScreen(screen2)
@@ -411,9 +430,8 @@ func TestRound5Item4_DefaultOffHerdrClaudeDoesNotRecordSemanticHashAcrossEndpoin
 		t.Fatalf("expected different digest for screen2, both = %q", dig1)
 	}
 
-	// Verify directly on the shared physical-pane replyLock (and via a
-	// cross-endpoint conversation/reply check) that Herdr did NOT record
-	// Claude's FullHash when both switches are OFF.
+	// Verify directly on the shared physical-pane replyLock that Herdr did NOT
+	// record Claude's FullHash when both switches are OFF.
 	uid := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
 	sessObj, err := h.srv.terms.Get(uid, sessID)
 	if err != nil {
@@ -427,10 +445,10 @@ func TestRound5Item4_DefaultOffHerdrClaudeDoesNotRecordSemanticHashAcrossEndpoin
 	recordedHash := lock.stateHash
 	h.srv.replies.unlock(lock)
 	if recordedHash != "" {
-		t.Fatalf("default-off herdr Claude reply must NOT record semantic FullHash in dedup lock, got %q", recordedHash)
+		t.Fatalf("opt-out herdr Claude reply must NOT record semantic FullHash in dedup lock, got %q", recordedHash)
 	}
 	if repeated {
-		t.Fatalf("default-off cross-endpoint dedup must NOT match d2 != d1 via Claude semantic FullHash (stateHash=%q)", recordedHash)
+		t.Fatalf("opt-out cross-endpoint dedup must NOT match d2 != d1 via Claude semantic FullHash (stateHash=%q)", recordedHash)
 	}
 }
 

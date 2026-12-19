@@ -33,6 +33,38 @@ func (e *herdrV2FinalRefusal) Error() string {
 	return e.reason
 }
 
+// reconcileHerdrReplyProbe reconciles a live herdr Claude /proc probe against
+// the gateway's per-pane locate cache and session alias history (Proof A mtime
+// and Proof B persisted DB observation when herdr's agent_session lags behind
+// /clear or /branch). Returns false when the pane's foreground Claude process
+// is absent, ambiguous, or conflicts with an unproven herdr session ID.
+func (s *Server) reconcileHerdrReplyProbe(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, herdrSID string, probe herdrClaudeProbeResult) bool {
+	if probe.noProc {
+		return false
+	}
+	if probe.fgClaude == nil || probe.fgClaude.pid <= 0 || probe.fgClaude.start <= 0 {
+		s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
+		return false
+	}
+	fg := probe.fgClaude
+	termID := sanitizeTermID(hp.TerminalID)
+	s.locatedProcEverywhereWithBoot(sess, pane, fg.pid, fg.start, "claude", fg.sid, fg.log, termID, probe.bootID, probe.scanAt)
+	if probe.fgClaudeCount > 1 {
+		return false
+	}
+	if herdrSID != "" && fg.sid != "" && herdrSID != fg.sid {
+		info := s.paneClaudeSession(sess, hp)
+		if !info.has(herdrSID) {
+			proven, _ := s.proveLaggingHerdrSID(ctx, sess, socket, pane, termID, herdrSID, probe)
+			if !proven {
+				return false
+			}
+			s.noteProvenAliasEverywhere(sess, pane, fg.pid, fg.start, herdrSID, termID, probe.bootID, probe.scanAt)
+		}
+	}
+	return true
+}
+
 // probeHerdrV2AgentKind identifies an unlabeled herdr pane (hp.Agent == "")
 // under CORRAL_SCREEN_MATCH_V2=on before any V1 path can run: first by live
 // foreground Claude/Codex process identity (allowing untagged Codex panes),
@@ -563,7 +595,7 @@ func (s *Server) populateHerdrScreenV2(
 	var rawOK bool
 	var logSize int64
 	if hasProbeHook || !hasLogHook {
-		if !probed || probe.noProc || probe.fgClaude == nil || probe.fgClaude.pid <= 0 || probe.fgClaude.start <= 0 {
+		if !probed || !s.reconcileHerdrReplyProbe(ctx, sess, socket, pane, hp, herdrSID, probe) {
 			degradeReadonly("missing_call_id")
 			return
 		}
@@ -594,7 +626,7 @@ func (s *Server) populateHerdrScreenV2(
 		degradeReadonly("missing_call_id")
 		return
 	}
-	fullFromStart := len(raw) < claudeInstanceTailBytes && (logSize == 0 || logSize <= int64(len(raw)))
+	fullFromStart := len(raw) < claudeInstanceTailBytes && (logSize == 0 || logSize < int64(claudeInstanceTailBytes))
 	match, rdEnriched, turnComplete := convo.ResolveClaudeCallV2WithMeta(raw, full, text, fullFromStart)
 	if (!turnComplete && !fullFromStart) || (match.Status == convo.InstanceNotFound && (logSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes)) {
 		usedTail := v2ExpandedLogTailBytes
@@ -602,7 +634,7 @@ func (s *Server) populateHerdrScreenV2(
 			usedTail = s.expandedClaudeTailSize(sess, pane, logPath, logSize)
 		}
 		if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, usedTail); expOK {
-			expFull := len(expRaw) < usedTail && (logSize == 0 || logSize <= int64(len(expRaw)))
+			expFull := len(expRaw) < usedTail && (logSize == 0 || logSize < int64(usedTail))
 			match, rdEnriched, _ = convo.ResolveClaudeCallV2WithMeta(expRaw, full, text, expFull)
 		}
 	}
@@ -870,7 +902,7 @@ func (s *Server) replyToPaneV2(
 		var rawOK bool
 		var logSize int64
 		if hasProbeHook || !hasLogHook {
-			if !probed || probe.noProc || probe.fgClaude == nil || probe.fgClaude.pid <= 0 || probe.fgClaude.start <= 0 {
+			if !probed || !s.reconcileHerdrReplyProbe(ctx, sess, socket, pane, hp, herdrSID, probe) {
 				*refReason = "missing_call_id"
 				writeApprovalTerminalOnly(w)
 				return
@@ -907,7 +939,7 @@ func (s *Server) replyToPaneV2(
 			writeApprovalTerminalOnly(w)
 			return
 		}
-		fullFromStart := len(raw) < claudeInstanceTailBytes && (logSize == 0 || logSize <= int64(len(raw)))
+		fullFromStart := len(raw) < claudeInstanceTailBytes && (logSize == 0 || logSize < int64(claudeInstanceTailBytes))
 		chk, _, turnComplete := convo.VerifyClaudeCallPendingV2WithMeta(raw, reqInstID, fullShown, "", fullFromStart)
 		if (!turnComplete && !fullFromStart) || (chk.Status == convo.InstanceNotFound && (logSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes)) {
 			claudeTailSize = v2ExpandedLogTailBytes
@@ -915,8 +947,27 @@ func (s *Server) replyToPaneV2(
 				claudeTailSize = s.expandedClaudeTailSize(sess, pane, logPath, logSize)
 			}
 			if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, claudeTailSize); expOK {
-				expFull := len(expRaw) < claudeTailSize && (logSize == 0 || logSize <= int64(len(expRaw)))
+				expFull := len(expRaw) < claudeTailSize && (logSize == 0 || logSize < int64(claudeTailSize))
 				chk, _, _ = convo.VerifyClaudeCallPendingV2WithMeta(expRaw, reqInstID, fullShown, "", expFull)
+			}
+		}
+		if chk.Status == convo.InstanceNotFound {
+			notifyTimingMu.RLock()
+			delay := claudeNotFoundRetryDelay
+			notifyTimingMu.RUnlock()
+			if delay > 0 {
+				t := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+				case <-t.C:
+				}
+			}
+			if ctx.Err() == nil {
+				if retryRaw, retryOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, claudeTailSize); retryOK {
+					retryFull := len(retryRaw) < claudeTailSize && (logSize == 0 || logSize < int64(claudeTailSize))
+					chk, _, _ = convo.VerifyClaudeCallPendingV2WithMeta(retryRaw, reqInstID, fullShown, "", retryFull)
+				}
 			}
 		}
 		switch chk.Status {
@@ -1436,12 +1487,12 @@ func (s *Server) replyToPaneV2(
 					if !ok {
 						return afterFull, finalRD, 11, "missing_call_id"
 					}
-					fullStart := len(raw) < claudeTailSize && (logSize == 0 || logSize <= int64(len(raw)))
+					fullStart := len(raw) < claudeTailSize && (logSize == 0 || logSize < int64(claudeTailSize))
 					fChk, _, turnComplete := convo.VerifyClaudeCallPendingV2WithMeta(raw, reqInstID, afterFull, "", fullStart)
 					if !turnComplete && !fullStart && claudeTailSize < v2ExpandedLogTailBytes {
 						claudeTailSize = v2ExpandedLogTailBytes
 						if expRaw, expOK := s.readClaudeLogTailBytesForAlert(pctx, sess, logPath, claudeTailSize); expOK {
-							expFull := len(expRaw) < claudeTailSize && (logSize == 0 || logSize <= int64(len(expRaw)))
+							expFull := len(expRaw) < claudeTailSize && (logSize == 0 || logSize < int64(claudeTailSize))
 							fChk, _, _ = convo.VerifyClaudeCallPendingV2WithMeta(expRaw, reqInstID, afterFull, "", expFull)
 						}
 					}

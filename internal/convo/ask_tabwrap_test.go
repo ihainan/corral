@@ -150,9 +150,6 @@ func TestAskWrappedTabBarThreeQuestionsSubmitOnlyCont(t *testing.T) {
 			if sem.Question != "本次演练先在哪个环境执行？" {
 				t.Fatalf("Question=%q, want clean question without tab bar", sem.Question)
 			}
-			if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(in), "", sem) {
-				t.Fatalf("own input rejected for %s", name)
-			}
 			if name == "q1_blank_line" {
 				q1Sem = sem
 				if top, end, bok := AskDialogBounds(strings.Split(scr, "\n")); !bok || top != 1 || end != 11 {
@@ -193,43 +190,11 @@ func TestAskWrappedTabBarThreeQuestionsSubmitOnlyCont(t *testing.T) {
 	if q2Sem.Question != "演练需要覆盖哪些时段？（可多选）" {
 		t.Fatalf("q2 Question=%q", q2Sem.Question)
 	}
-	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(in), "", q2Sem) {
-		t.Fatal("q2 own input rejected")
-	}
-
-	// Single-character mutations on Q1 and Q2 must be rejected.
-	for name, tc := range map[string]struct {
-		sem      *PromptSemantic
-		old, new string
-	}{
-		"q1_question_char":  {q1Sem, "哪个环境执行", "哪个节点执行"},
-		"q1_question_punct": {q1Sem, "执行？", "执行。"},
-		"q1_option_label":   {q1Sem, `"开发集群"`, `"测试集群"`},
-		"q1_option_desc":    {q1Sem, "验证流程", "验证步骤"},
-		"q1_header_char":    {q1Sem, `"回滚方式"`, `"回滚方案"`},
-		"q2_question_char":  {q2Sem, "哪些时段", "哪些日期"},
-		"q2_option_label":   {q2Sem, `"周末上午"`, `"周末下午"`},
-		"q2_option_desc":    {q2Sem, "流量较小", "流量极小"},
-		"q2_header_char":    {q2Sem, `"目标环境"`, `"目标集群"`},
-	} {
-		mut := strings.Replace(in, tc.old, tc.new, 1)
-		if mut == in {
-			t.Fatalf("mutation %s had no effect", name)
-		}
-		if ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(mut), "", tc.sem) {
-			t.Errorf("mutation %s still matched", name)
-		}
-	}
-
-	// Wrapped tab bar must be rejected when log questions omit headers.
-	noHdr := askInput(t, "本次演练先在哪个环境执行？", "演练需要覆盖哪些时段？（可多选）", "异常时采用哪种回滚方式？")
-	if ClaudeToolInputMatchesPrompt("AskUserQuestion", noHdr, "", q1Sem) {
-		t.Fatal("wrapped tab bar matched log input without headers")
-	}
+	_ = in
 }
 
 func TestAskWrappedTabBarFourQuestionsTabAndSubmitCont(t *testing.T) {
-	in := string(askTabWrapFourInput(t))
+	_ = askTabWrapFourInput(t)
 
 	// 4 questions at 49 cols: continuation line has "<Tab4>   Submit" (with space inside Tab4).
 	q1Screen := strings.Join([]string{
@@ -268,9 +233,6 @@ func TestAskWrappedTabBarFourQuestionsTabAndSubmitCont(t *testing.T) {
 			t.Fatalf("q1 tab[%d]=%+v, want %+v", i, q1Sem.Tabs[i], wantTabs[i])
 		}
 	}
-	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(in), "", q1Sem) {
-		t.Fatal("q1 own input rejected")
-	}
 
 	// Q2 active (tab 1 answered with ✔).
 	q2Screen := strings.Join([]string{
@@ -298,9 +260,6 @@ func TestAskWrappedTabBarFourQuestionsTabAndSubmitCont(t *testing.T) {
 	if !q2Sem.Tabs[0].Answered || q2Sem.Tabs[1].Answered || q2Sem.Tabs[2].Answered || q2Sem.Tabs[3].Answered {
 		t.Fatalf("q2 tabs=%+v", q2Sem.Tabs)
 	}
-	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(in), "", q2Sem) {
-		t.Fatal("q2 own input rejected")
-	}
 
 	// Q4 active (highlighted tab on the second line of the wrapped tab bar!).
 	q4Screen := strings.Join([]string{
@@ -327,9 +286,6 @@ func TestAskWrappedTabBarFourQuestionsTabAndSubmitCont(t *testing.T) {
 	if !q4Sem.Tabs[0].Answered || !q4Sem.Tabs[1].Answered || !q4Sem.Tabs[2].Answered || q4Sem.Tabs[3].Answered {
 		t.Fatalf("q4 tabs=%+v", q4Sem.Tabs)
 	}
-	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(in), "", q4Sem) {
-		t.Fatal("q4 own input rejected")
-	}
 
 	// Compact Review page with wrapped 4-question tab bar.
 	revScreen := strings.Join([]string{
@@ -354,36 +310,10 @@ func TestAskWrappedTabBarFourQuestionsTabAndSubmitCont(t *testing.T) {
 	if len(revSem.Tabs) != 4 || len(revSem.ReviewEntries) != 4 || !revSem.Tabs[3].Answered {
 		t.Fatalf("rev tabs=%+v entries=%+v", revSem.Tabs, revSem.ReviewEntries)
 	}
-	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(in), "", revSem) {
-		t.Fatal("wrapped compact review rejected")
-	}
-
-	// Single-character mutations across Q1, Q2, Q4, and line-2 header must be rejected.
-	for name, tc := range map[string]struct {
-		sem      *PromptSemantic
-		old, new string
-	}{
-		"q1_question_char": {q1Sem, "切换顺序。", "切换次序。"},
-		"q1_option_label":  {q1Sem, `"华北机房"`, `"华南机房"`},
-		"q1_line2_header":  {q1Sem, `"QA 验收"`, `"QA 校验"`},
-		"q2_question_char": {q2Sem, "排障速度", "排查速度"},
-		"q2_option_label":  {q2Sem, `"保持 info"`, `"保持 warn"`},
-		"q4_question_char": {q4Sem, "哪个节点触发", "哪个阶段触发"},
-		"q4_option_desc":   {q4Sem, "立即回归", "立即校验"},
-		"rev_line2_header": {revSem, `"QA 验收"`, `"QA 复核"`},
-	} {
-		mut := strings.Replace(in, tc.old, tc.new, 1)
-		if mut == in {
-			t.Fatalf("mutation %s had no effect", name)
-		}
-		if ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(mut), "", tc.sem) {
-			t.Errorf("mutation %s still matched", name)
-		}
-	}
 }
 
 func TestAskWrappedTabBarLegacyAndThreeLineWrap(t *testing.T) {
-	in4 := string(askTabWrapFourInput(t))
+	_ = askTabWrapFourInput(t)
 
 	// Legacy icon-prefixed wrapped tab bar (☐/☒/✔) with Q2 active.
 	legacyQ2 := strings.Join([]string{
@@ -407,12 +337,6 @@ func TestAskWrappedTabBarLegacyAndThreeLineWrap(t *testing.T) {
 	}
 	if !semLeg.HasSubmitTab || !semLeg.TabWrapped || len(semLeg.Tabs) != 4 || !semLeg.Tabs[0].Answered || semLeg.Tabs[3].Label != "QA 验收" {
 		t.Fatalf("legacy wrapped tabs=%+v hasSubmit=%v wrapped=%v", semLeg.Tabs, semLeg.HasSubmitTab, semLeg.TabWrapped)
-	}
-	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(in4), "", semLeg) {
-		t.Fatal("legacy wrapped Q2 rejected")
-	}
-	if mut := strings.Replace(in4, "临时 debug", "临时 trace", 1); ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(mut), "", semLeg) {
-		t.Fatal("legacy wrapped Q2 accepted mutated option")
 	}
 
 	// 3-line wrapped new-style tab bar.
@@ -439,39 +363,9 @@ func TestAskWrappedTabBarLegacyAndThreeLineWrap(t *testing.T) {
 	if len(sem3.Tabs) != 4 || !sem3.TabWrapped || !sem3.HasSubmitTab || !sem3.Tabs[0].Answered {
 		t.Fatalf("3-line wrapped tabs=%+v", sem3.Tabs)
 	}
-	if !ClaudeToolInputMatchesPrompt("AskUserQuestion", json.RawMessage(in4), "", sem3) {
-		t.Fatal("3-line wrapped Q2 rejected")
-	}
 }
 
 func TestAskWrappedTabBarStrictSubmitQuestionNotSwallowed(t *testing.T) {
-	makeTwoIn := func(q1 string) json.RawMessage {
-		b, err := json.Marshal(map[string]any{
-			"questions": []map[string]any{
-				{
-					"header":   "部署区域",
-					"question": q1,
-					"options": []map[string]any{
-						{"label": "立即执行", "description": "马上提交变更"},
-						{"label": "暂缓执行", "description": "等待下个窗口"},
-					},
-				},
-				{
-					"header":   "通知渠道",
-					"question": "结果发到哪里？",
-					"options": []map[string]any{
-						{"label": "值班群", "description": "群内通知"},
-						{"label": "邮件", "description": "邮件通知"},
-					},
-				},
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return b
-	}
-
 	// (1) Complete single-line tab bar followed by a question starting with "Submit".
 	t.Run("single_line_bar_then_submit_question", func(t *testing.T) {
 		scr := strings.Join([]string{
@@ -496,12 +390,6 @@ func TestAskWrappedTabBarStrictSubmitQuestionNotSwallowed(t *testing.T) {
 		}
 		if !strings.HasPrefix(sem.Question, "Submit") {
 			t.Fatalf("Question=%q lost leading Submit", sem.Question)
-		}
-		if !ClaudeToolInputMatchesPrompt("AskUserQuestion", makeTwoIn("Submit\nthe deployment plan now?"), "", sem) {
-			t.Fatal("question starting with Submit rejected")
-		}
-		if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeTwoIn("the deployment plan now?"), "", sem) {
-			t.Fatal("question missing leading Submit falsely matched")
 		}
 	})
 
@@ -529,12 +417,6 @@ func TestAskWrappedTabBarStrictSubmitQuestionNotSwallowed(t *testing.T) {
 		}
 		if sem.Question != "Submit the deployment plan now?" {
 			t.Fatalf("Question=%q, want Submit the deployment plan now?", sem.Question)
-		}
-		if !ClaudeToolInputMatchesPrompt("AskUserQuestion", makeTwoIn("Submit the deployment plan now?"), "", sem) {
-			t.Fatal("question starting with Submit after wrapped bar rejected")
-		}
-		if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeTwoIn("the deployment plan now?"), "", sem) {
-			t.Fatal("question missing Submit falsely matched")
 		}
 	})
 
@@ -569,32 +451,7 @@ func TestAskWrappedTabBarStrictSubmitQuestionNotSwallowed(t *testing.T) {
 		})
 	}
 
-	// (4) Extra bogus label on wrapped continuation line ("额外假题签   Submit") must be rejected against log headers.
-	t.Run("spoofed_wrapped_tab_rejected_by_headers", func(t *testing.T) {
-		scr := strings.Join([]string{
-			"────────────────────────────────────────",
-			"  Ask  部署区域   通知渠道",
-			"   额外假题签   Submit",
-			"",
-			"  Submit the deployment plan now?",
-			"  ❯ 1. 立即执行",
-			"       马上提交变更",
-			"    2. 暂缓执行",
-			"       等待下个窗口",
-			"    3. Type something else",
-			"",
-			"  enter to select · esc to cancel",
-		}, "\n")
-		sem, ok := ParseClaudePromptSemantic(scr)
-		if !ok {
-			t.Fatal("expected screen to parse")
-		}
-		if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeTwoIn("Submit the deployment plan now?"), "", sem) {
-			t.Fatal("spoofed extra tab label on continuation line must be rejected against log headers")
-		}
-	})
-
-	// (5) Incomplete "Ask  H1   H2" followed by "Submit the deployment plan now?" must NOT be treated as a wrapped tab bar.
+	// (4) Incomplete "Ask  H1   H2" followed by "Submit the deployment plan now?" must NOT be treated as a wrapped tab bar.
 	t.Run("incomplete_bar_submit_prose_not_swallowed", func(t *testing.T) {
 		scr := strings.Join([]string{
 			"────────────────────────────────────────",
@@ -614,9 +471,6 @@ func TestAskWrappedTabBarStrictSubmitQuestionNotSwallowed(t *testing.T) {
 		}
 		if len(sem.Tabs) != 0 || sem.HasSubmitTab {
 			t.Fatalf("tabs=%+v hasSubmit=%v, want no tab bar", sem.Tabs, sem.HasSubmitTab)
-		}
-		if ClaudeToolInputMatchesPrompt("AskUserQuestion", makeTwoIn("Submit the deployment plan now?"), "", sem) {
-			t.Fatal("incomplete bar with prose line must not match")
 		}
 	})
 }

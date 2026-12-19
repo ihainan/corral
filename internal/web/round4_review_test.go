@@ -275,14 +275,9 @@ func TestRound4N4_DefaultOffDedupMatchesBaselineWhileEnabledIsolatesBySession(t 
 		rr2 := admin.do("POST", base+"reply", map[string]any{
 			"digest": dig, "instance_id": "call_n4", "keys": []string{"enter"}, "choice": "Yes, proceed (y)",
 		})
-		if !enabled {
-			mustStatus(t, rr2, http.StatusConflict, "default-off dedup must preserve b2267e81 409 already_answered")
-			if code, _ := rr2.json()["error"].(string); code != "already_answered" {
-				t.Fatalf("default-off error = %q, want already_answered", code)
-			}
-		} else {
-			mustStatus(t, rr2, http.StatusOK, "enabled dedup must isolate session B from session A")
-		}
+		// Phase 6: ScreenMatchV2 defaults on, so dedup always isolates session B
+		// from session A whether ApprovalReceipts is enabled or disabled.
+		mustStatus(t, rr2, http.StatusOK, "V2 dedup must isolate session B from session A")
 		h.srv.receiptVerifyWg.Wait()
 	}
 

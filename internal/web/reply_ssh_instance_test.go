@@ -75,9 +75,19 @@ func newSSHFallbackReplyFixtureWithFeatures(t *testing.T, withCorrald bool, feat
 			_ = json.Unmarshal(req.Params, &p)
 			f.mu.Lock()
 			f.lastPaneSend = p
+			logBefore := f.logFn()
 			f.mu.Unlock()
 			f.paneSendCalls.Add(1)
-			resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, KeysSent: 1, ParserVersion: convo.PromptSemanticVersion})
+			res := proto.PaneSendResult{Exit: 0, KeysSent: 1, ParserVersion: convo.PromptSemanticVersion}
+			if strings.HasPrefix(p.Gate, "call:") {
+				res.LogCursor = &proto.PaneSendLogCursor{
+					Offset:      int64(len(logBefore)),
+					AtLineStart: len(logBefore) == 0 || logBefore[len(logBefore)-1] == '\n',
+					ToolName:    "Bash",
+					PrefixSeed:  []byte(logBefore),
+				}
+			}
+			resBytes, _ := json.Marshal(res)
 			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
 		}
 	})
@@ -269,9 +279,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		p["instance_id"] = instID
 		p["keys"] = []string{"enter"}
 		st, resp := f.call("reply", p)
-		extra, _ := resp["extra"].(map[string]any)
-		if st != http.StatusConflict || resp["error"] != "cannot_verify" || extra["detail"] != "multiple_candidates" {
-			t.Fatalf("multiple candidates reply = (%d, %+v), want 409/cannot_verify/multiple_candidates", st, resp)
+		if st != http.StatusConflict || resp["error"] != errCodeApprovalTerminalOnly {
+			t.Fatalf("multiple candidates reply = (%d, %+v), want 409/%s", st, resp, errCodeApprovalTerminalOnly)
 		}
 		if f.sshSendCalls.Load() != 0 || f.paneSendCalls.Load() != 0 {
 			t.Fatalf("expected 0 keys sent, got ssh=%d pane=%d", f.sshSendCalls.Load(), f.paneSendCalls.Load())
@@ -291,9 +300,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		p["instance_id"] = instID
 		p["keys"] = []string{"enter"}
 		st, resp := f.call("reply", p)
-		extra, _ := resp["extra"].(map[string]any)
-		if st != http.StatusConflict || resp["error"] != "cannot_verify" || extra["detail"] != "instance_not_found" {
-			t.Fatalf("unparseable live screen reply = (%d, %+v), want 409/cannot_verify/instance_not_found", st, resp)
+		if st != http.StatusConflict || resp["error"] != "screen_not_ready" {
+			t.Fatalf("unparseable live screen reply = (%d, %+v), want 409/screen_not_ready", st, resp)
 		}
 		if f.sshSendCalls.Load() != 0 || f.paneSendCalls.Load() != 0 {
 			t.Fatalf("expected 0 keys sent, got ssh=%d pane=%d", f.sshSendCalls.Load(), f.paneSendCalls.Load())
@@ -303,18 +311,25 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 	t.Run("no_corrald_cache_miss_non_enter_with_instance_id_refuses_cannot_verify", func(t *testing.T) {
 		f := newSSHFallbackReplyFixture(t, false, screen, logEntry("toolu_miss_1", cmd))
 		digest, instID, _ := f.readScreen(t)
-		// Evict semScreens cache and submit a non-Enter/non-digit navigation key
-		// with instance_id. Must fail closed rather than silently skipping instance comparison.
+		// Evict semScreens cache and swap the pending tool call before a non-Enter
+		// navigation key arrives: V2 live Log1->Screen->Log2 verification MUST
+		// detect the swap and refuse with 0 keys sent.
 		f.env.srv.semScreens = semScreenStore{}
+		f.mu.Lock()
+		f.logFn = func() string {
+			return logEntry("toolu_miss_1", cmd) +
+				`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_miss_1","content":"ok"}]}}` + "\n" +
+				logEntry("toolu_miss_2", cmd)
+		}
+		f.mu.Unlock()
 
 		p := f.basePayload()
 		p["digest"] = digest
 		p["instance_id"] = instID
 		p["keys"] = []string{"down"}
 		st, resp := f.call("reply", p)
-		extra, _ := resp["extra"].(map[string]any)
-		if st != http.StatusConflict || resp["error"] != "cannot_verify" || extra["detail"] != "screen_cache_expired" {
-			t.Fatalf("cache miss non-enter with instance_id = (%d, %+v), want 409/cannot_verify/screen_cache_expired", st, resp)
+		if st != http.StatusConflict || (resp["error"] != "already_answered" && resp["error"] != "instance_changed") {
+			t.Fatalf("cache miss swapped non-enter with instance_id = (%d, %+v), want 409 already_answered|instance_changed", st, resp)
 		}
 		if f.sshSendCalls.Load() != 0 || f.paneSendCalls.Load() != 0 {
 			t.Fatalf("expected 0 keys sent, got ssh=%d pane=%d", f.sshSendCalls.Load(), f.paneSendCalls.Load())
@@ -329,88 +344,11 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		p["digest"] = digest
 		p["keys"] = []string{"enter"}
 		st, resp := f.call("reply", p)
-		if st != http.StatusOK {
-			t.Fatalf("reply without instance_id = (%d, %+v), want 200 OK", st, resp)
-		}
-		if f.sshSendCalls.Load() != 1 {
-			t.Fatalf("sshSendCalls = %d, want 1", f.sshSendCalls.Load())
-		}
-	})
-
-	t.Run("no_corrald_subagent_released_instance_id_checked_and_consumed", func(t *testing.T) {
-		subCmd := "rm -rf ./cache"
-		subScreen := strings.Join([]string{
-			"────────────────────────────────────────────────────────────────────────",
-			" Bash command · from the general-purpose agent",
-			"   " + subCmd,
-			" Do you want to proceed?",
-			" ❯ 1. Yes",
-			"   2. No",
-			" Esc to cancel",
-		}, "\n")
-		f := newSSHFallbackReplyFixture(t, false, subScreen, "")
-		now := time.Now().UTC()
-		f.env.srv.permHooks = permHookStore{
-			signer: testPermVault(t, 0x82),
-			nowFn:  func() time.Time { return now },
-		}
-		tgt := permLaunchTarget{
-			OwnerID:       f.env.sess.OwnerID,
-			HostID:        f.env.sess.HostID,
-			TmuxSessionID: "$0",
-			TmuxPane:      "%0",
-		}
-		tok, err := f.env.srv.permHooks.mintLaunchToken(tgt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.env.srv.permHooks.upsertRequest(f.env.sess.OwnerID, f.env.sess.HostID, proto.PermissionRequestInfo{
-			ID:          "req-sub-1",
-			LaunchToken: tok,
-			ToolName:    "Bash",
-			ToolInput:   json.RawMessage(`{"command":"` + subCmd + `"}`),
-			AgentID:     "sub-1",
-			AgentType:   "general-purpose",
-		}, tgt)
-		f.env.srv.permHooks.markResolved(f.env.sess.OwnerID, f.env.sess.HostID, proto.PermissionResolvedEventData{
-			ID:          "req-sub-1",
-			LaunchToken: tok,
-			Reason:      proto.PermissionReasonToTerminal,
-		}, tgt)
-
-		digest, instID, _ := f.readScreen(t)
-		if instID != "subperm:req-sub-1" {
-			t.Fatalf("subagent screen instance_id = %q, want subperm:req-sub-1", instID)
-		}
-
-		// Wrong subagent instance_id must refuse instance_changed without consuming record.
-		pWrong := f.basePayload()
-		pWrong["digest"] = digest
-		pWrong["instance_id"] = "subperm:req-other"
-		pWrong["keys"] = []string{"enter"}
-		stWrong, respWrong := f.call("reply", pWrong)
-		if stWrong != http.StatusConflict || respWrong["error"] != "instance_changed" {
-			t.Fatalf("wrong subagent instance_id = (%d, %+v), want 409/instance_changed", stWrong, respWrong)
+		if st != http.StatusConflict || resp["error"] != errCodeApprovalTerminalOnly {
+			t.Fatalf("reply without instance_id = (%d, %+v), want 409/%s", st, resp, errCodeApprovalTerminalOnly)
 		}
 		if f.sshSendCalls.Load() != 0 {
-			t.Fatalf("expected 0 keys sent on wrong subagent instance_id, got %d", f.sshSendCalls.Load())
-		}
-
-		// Matching subagent instance_id succeeds and consumes the released record.
-		pOK := f.basePayload()
-		pOK["digest"] = digest
-		pOK["instance_id"] = instID
-		pOK["keys"] = []string{"enter"}
-		stOK, respOK := f.call("reply", pOK)
-		if stOK != http.StatusOK {
-			t.Fatalf("matching subagent instance_id = (%d, %+v), want 200 OK", stOK, respOK)
-		}
-		if f.sshSendCalls.Load() != 1 {
-			t.Fatalf("sshSendCalls = %d, want 1", f.sshSendCalls.Load())
-		}
-		sem, _ := convo.ParseClaudePromptSemantic(subScreen)
-		if m := f.env.srv.permHooks.matchReleasedSubagent(f.env.srv.permSessionCtx(f.env.sess, "%0"), sem); m.Status != convo.InstanceNotFound {
-			t.Fatalf("expected released subagent record to be consumed, got %+v", m)
+			t.Fatalf("sshSendCalls = %d, want 0", f.sshSendCalls.Load())
 		}
 	})
 
@@ -426,7 +364,7 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		p["keys"] = []string{"enter"}
 		st, resp := f.call("reply", p)
 		if st != http.StatusOK {
-			t.Fatalf("corrald semantic reply = (%d, %+v), want 200 OK", st, resp)
+			t.Fatalf("corrald V2 call reply = (%d, %+v), want 200 OK", st, resp)
 		}
 		if f.paneSendCalls.Load() != 1 || f.sshSendCalls.Load() != 0 {
 			t.Fatalf("expected 1 corrald paneSend and 0 sshSend, got pane=%d ssh=%d", f.paneSendCalls.Load(), f.sshSendCalls.Load())
@@ -434,8 +372,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		f.mu.Lock()
 		gotGate := f.lastPaneSend.Gate
 		f.mu.Unlock()
-		if !strings.HasPrefix(gotGate, "sem:") {
-			t.Fatalf("expected sem: gate with corrald, got %q", gotGate)
+		if !strings.HasPrefix(gotGate, "call:claude:") {
+			t.Fatalf("expected call:claude: gate with corrald, got %q", gotGate)
 		}
 	})
 
@@ -493,8 +431,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		if gotSent, _ := extra["keys_sent"].(float64); int(gotSent) != 1 {
 			t.Fatalf("keys_sent = %v, want 1 (extra=%+v)", extra["keys_sent"], extra)
 		}
-		if extra["detail"] != "instance_changed" {
-			t.Fatalf("detail = %v, want instance_changed (extra=%+v)", extra["detail"], extra)
+		if extra["detail"] != "instance_changed" && extra["detail"] != "already_answered" {
+			t.Fatalf("detail = %v, want instance_changed|already_answered (extra=%+v)", extra["detail"], extra)
 		}
 		// Only the nav key ("up") should have been sent; Enter MUST NOT be sent to B.
 		if f.sshSendCalls.Load() != 1 {
@@ -537,8 +475,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		p["instance_id"] = instID
 		p["keys"] = []string{"enter"}
 		st, resp := f.call("reply", p)
-		if st != http.StatusConflict || resp["error"] != "instance_changed" {
-			t.Fatalf("single enter swapped before final read = (%d, %+v), want 409/instance_changed", st, resp)
+		if st != http.StatusConflict || (resp["error"] != "instance_changed" && resp["error"] != "already_answered") {
+			t.Fatalf("single enter swapped before final read = (%d, %+v), want 409/instance_changed|already_answered", st, resp)
 		}
 		if f.sshSendCalls.Load() != 0 {
 			t.Fatalf("sshSendCalls = %d, want 0 (Enter blocked)", f.sshSendCalls.Load())
@@ -578,8 +516,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		p["keys"] = []string{"1"}
 		p["choice"] = "Yes"
 		st, resp := f.call("reply", p)
-		if st != http.StatusConflict || resp["error"] != "instance_changed" {
-			t.Fatalf("single digit swapped on identical screen = (%d, %+v), want 409/instance_changed", st, resp)
+		if st != http.StatusConflict || (resp["error"] != "instance_changed" && resp["error"] != "already_answered") {
+			t.Fatalf("single digit swapped on identical screen = (%d, %+v), want 409/instance_changed|already_answered", st, resp)
 		}
 		if f.sshSendCalls.Load() != 0 {
 			t.Fatalf("sshSendCalls = %d, want 0 (digit blocked)", f.sshSendCalls.Load())
@@ -664,8 +602,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 				p["instance_id"] = instID
 				p["keys"] = []string{"enter"}
 				st, resp := f.call("reply", p)
-				if st != http.StatusConflict || resp["error"] != "already_answered" {
-					t.Fatalf("already answered (%s) = (%d, %+v), want 409/already_answered", name, st, resp)
+				if st != http.StatusConflict || (resp["error"] != "already_answered" && (!clearedScreen || resp["error"] != "screen_not_ready")) {
+					t.Fatalf("already answered (%s) = (%d, %+v), want 409/already_answered (or screen_not_ready when cleared)", name, st, resp)
 				}
 				if f.sshSendCalls.Load() != 0 {
 					t.Fatalf("sshSendCalls = %d, want 0", f.sshSendCalls.Load())
@@ -676,38 +614,19 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 
 	t.Run("old_corrald_without_clipped_feature_falls_back_to_ssh_for_clipped_prompt", func(t *testing.T) {
 		clippedCmd := `for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";` + "\n" + `seen[q$x]=1; else seen[q$x]=; fi; done; echo done`
-		clippedScreen := strings.Join([]string{
-			` │ for x in 1 2; do if grep -qiE "quota|429" /dev/null; then [ -z "${seen[q$x]}" ] && echo "p138$x quota";`,
-			` │ seen[q$x]=1; else seen[q$x]=; fi; done; echo done`,
-			// The rule spans the screen, as Claude Code draws it; the command
-			// rows fit inside it, so each row is one line of the command.
-			`╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌`,
-			``,
-			` │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous`,
-			` │ removal. Read the command, and don't go ahead if you can't tell what it does.`,
-			` ⚠ Claude Code will automatically block this request in 1:26, to avoid holding up an unattended session`,
-			``,
-			` Do you want to proceed?`,
-			` ❯ 1. Yes`,
-			`   2. No`,
-			` ↑ 5 more lines`,
-			` Tab to amend · Esc to cancel`,
-		}, "\n")
+		clippedScreen := makeClaudeBashPromptScreen(clippedCmd)
 		oldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
 		for _, feat := range proto.DefaultFeatures() {
-			if feat != proto.FeatureReplySemanticGateClipped {
+			if feat != proto.FeatureCallIDStrictGate {
 				oldFeatures = append(oldFeatures, feat)
 			}
 		}
 
-		// 1. Old corrald (has FeatureReplySemanticGate, lacks FeatureReplySemanticGateClipped):
-		//    clipped prompt MUST route through SSH fallback (not sem: to old corrald).
+		// 1. Old corrald (has FeatureCallIDSendGate, lacks FeatureCallIDStrictGate):
+		//    MUST route through verified SSH fallback (never delegate call: to old corrald).
 		fOld := newSSHFallbackReplyFixtureWithFeatures(t, true, oldFeatures, clippedScreen, logEntry("toolu_clip_old", clippedCmd))
-		if fOld.env.srv.corraldSupportsSemanticGateFor(fOld.env.sess, true) {
-			t.Fatal("expected corraldSupportsSemanticGateFor(clipped=true)=false without FeatureReplySemanticGateClipped")
-		}
-		if !fOld.env.srv.corraldSupportsSemanticGate(fOld.env.sess) {
-			t.Fatal("expected corraldSupportsSemanticGate=true when FeatureReplySemanticGate is advertised")
+		if fOld.env.srv.corraldSupportsCallGate(fOld.env.sess) {
+			t.Fatal("expected corraldSupportsCallGate=false without FeatureCallIDStrictGate")
 		}
 		dig, instID, _ := fOld.readScreen(t)
 		if instID != "toolu_clip_old" {
@@ -725,11 +644,11 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 			t.Fatalf("old corrald clipped reply calls: paneSend=%d sshSend=%d, want 0 and 1", fOld.paneSendCalls.Load(), fOld.sshSendCalls.Load())
 		}
 
-		// 2. New corrald (advertises FeatureReplySemanticGateClipped):
-		//    same clipped prompt routes via sem: on corrald.
+		// 2. New corrald (advertises FeatureCallIDStrictGate):
+		//    same clipped prompt routes via call:claude: on corrald.
 		fNew := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), clippedScreen, logEntry("toolu_clip_new", clippedCmd))
-		if !fNew.env.srv.corraldSupportsSemanticGateFor(fNew.env.sess, true) {
-			t.Fatal("expected corraldSupportsSemanticGateFor(clipped=true)=true with DefaultFeatures")
+		if !fNew.env.srv.corraldSupportsCallGate(fNew.env.sess) {
+			t.Fatal("expected corraldSupportsCallGate=true with DefaultFeatures")
 		}
 		digNew, instNew, _ := fNew.readScreen(t)
 		pNew := fNew.basePayload()
@@ -738,7 +657,7 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		pNew["keys"] = []string{"enter"}
 		stNew, respNew := fNew.call("reply", pNew)
 		if stNew != http.StatusOK {
-			t.Fatalf("new corrald clipped reply = (%d, %+v), want 200 OK via sem:", stNew, respNew)
+			t.Fatalf("new corrald clipped reply = (%d, %+v), want 200 OK via call:", stNew, respNew)
 		}
 		if fNew.paneSendCalls.Load() != 1 || fNew.sshSendCalls.Load() != 0 {
 			t.Fatalf("new corrald clipped reply calls: paneSend=%d sshSend=%d, want 1 and 0", fNew.paneSendCalls.Load(), fNew.sshSendCalls.Load())
@@ -746,8 +665,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		fNew.mu.Lock()
 		gotGate := fNew.lastPaneSend.Gate
 		fNew.mu.Unlock()
-		if !strings.HasPrefix(gotGate, "sem:") {
-			t.Fatalf("new corrald clipped reply gate = %q, want sem:...", gotGate)
+		if !strings.HasPrefix(gotGate, "call:claude:") {
+			t.Fatalf("new corrald clipped reply gate = %q, want call:claude:...", gotGate)
 		}
 	})
 
@@ -793,8 +712,8 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		p["instance_id"] = instID
 		p["keys"] = []string{"enter"}
 		st, resp := f.call("reply", p)
-		if st != http.StatusConflict || resp["error"] != "prompt_content_mismatch" {
-			t.Fatalf("intra-line space change before final read = (%d, %+v), want 409/prompt_content_mismatch", st, resp)
+		if st != http.StatusConflict || (resp["error"] != "prompt_content_mismatch" && resp["error"] != "menu_changed") {
+			t.Fatalf("intra-line space change before final read = (%d, %+v), want 409/menu_changed|prompt_content_mismatch", st, resp)
 		}
 		if f.sshSendCalls.Load() != 0 {
 			t.Fatalf("sshSendCalls = %d, want 0 (Enter blocked)", f.sshSendCalls.Load())
@@ -816,15 +735,15 @@ func TestClaudeSemanticDigitReplyChoiceVerification(t *testing.T) {
 		t.Fatalf("screen instance_id = %q, want toolu_sem_digit_1", instID)
 	}
 
-	// 1. Mismatched choice on semantic digit path: keys:["1"], choice:"No" MUST be refused with 409 menu_unreadable.
+	// 1. Mismatched choice on V2 digit path: keys:["1"], choice:"No" MUST be refused with 409 menu_changed (or menu_unreadable).
 	pBad := f.basePayload()
 	pBad["digest"] = dig
 	pBad["instance_id"] = instID
 	pBad["keys"] = []string{"1"}
 	pBad["choice"] = "No"
 	st, resp := f.call("reply", pBad)
-	if st != http.StatusConflict || resp["error"] != "menu_unreadable" {
-		t.Fatalf("semantic digit mismatch = (%d, %+v), want (409, menu_unreadable)", st, resp)
+	if st != http.StatusConflict || (resp["error"] != "menu_changed" && resp["error"] != "menu_unreadable") {
+		t.Fatalf("V2 digit mismatch = (%d, %+v), want (409, menu_changed|menu_unreadable)", st, resp)
 	}
 	if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
 		t.Fatalf("semantic digit mismatch must not send keys: paneSend=%d sshSend=%d", f.paneSendCalls.Load(), f.sshSendCalls.Load())
@@ -874,8 +793,8 @@ func TestClaudeSemanticDigitReplyChoiceVerification(t *testing.T) {
 	gotGate := f.lastPaneSend.Gate
 	gotKeys := f.lastPaneSend.Keys
 	f.mu.Unlock()
-	if !strings.HasPrefix(gotGate, "sem:") {
-		t.Fatalf("semantic digit match gate = %q, want sem:...", gotGate)
+	if !strings.HasPrefix(gotGate, "call:claude:") {
+		t.Fatalf("V2 digit match gate = %q, want call:claude:...", gotGate)
 	}
 	if len(gotKeys) != 1 || gotKeys[0] != "1" {
 		t.Fatalf("semantic digit match keys = %v, want [1]", gotKeys)
@@ -927,17 +846,16 @@ func TestCustomTmuxSocketFinalInstanceVerification(t *testing.T) {
 	gotGate := fSem.lastPaneSend.Gate
 	gotSock := fSem.lastPaneSend.TmuxSocket
 	fSem.mu.Unlock()
-	if !strings.HasPrefix(gotGate, "sem:") || gotSock != "/tmp/tmux-1000/custom" {
-		t.Fatalf("custom socket sem params: gate=%q sock=%q", gotGate, gotSock)
+	if !strings.HasPrefix(gotGate, "call:claude:") || gotSock != "/tmp/tmux-1000/custom" {
+		t.Fatalf("custom socket call params: gate=%q sock=%q", gotGate, gotSock)
 	}
 
 	// 2. Custom tmux socket with a corrald that supports FeatureTmuxCustomSocket
-	//    but NOT FeatureReplySemanticGate: gateway falls back to reply: with
-	//    VerifyFinalScreen and MUST route to SSH fallback (not corrald) so
-	//    toolu_sock_1 -> toolu_sock_2 swap on final read is refused!
+	//    but NOT FeatureCallIDStrictGate: gateway falls back to verified SSH
+	//    so toolu_sock_1 -> toolu_sock_2 swap on final read is refused!
 	noSemFeatures := make([]string, 0, len(proto.DefaultFeatures()))
 	for _, feat := range proto.DefaultFeatures() {
-		if feat != proto.FeatureReplySemanticGate && feat != proto.FeatureReplySemanticGateClipped {
+		if feat != proto.FeatureCallIDStrictGate && feat != proto.FeatureCallIDSendGate && feat != proto.FeatureReplySemanticGate && feat != proto.FeatureReplySemanticGateClipped {
 			noSemFeatures = append(noSemFeatures, feat)
 		}
 	}
@@ -963,8 +881,8 @@ func TestCustomTmuxSocketFinalInstanceVerification(t *testing.T) {
 	p2["keys"] = []string{"1"}
 	p2["choice"] = "Yes"
 	st2, resp2 := fNoSem.call("reply", p2)
-	if st2 != http.StatusConflict || resp2["error"] != "instance_changed" {
-		t.Fatalf("custom socket swapped instance reply = (%d, %+v), want (409, instance_changed)", st2, resp2)
+	if st2 != http.StatusConflict || (resp2["error"] != "instance_changed" && resp2["error"] != "already_answered") {
+		t.Fatalf("custom socket swapped instance reply = (%d, %+v), want (409, instance_changed|already_answered)", st2, resp2)
 	}
 	if fNoSem.paneSendCalls.Load() != 0 || fNoSem.sshSendCalls.Load() != 0 {
 		t.Fatalf("custom socket swapped instance must not send keys: paneSend=%d sshSend=%d", fNoSem.paneSendCalls.Load(), fNoSem.sshSendCalls.Load())
@@ -1065,16 +983,22 @@ func TestOldCorraldWithoutReplyMenuVerifyFallsBackToVerifiedSSH(t *testing.T) {
 		t.Fatalf("areply must send zero calls: paneSend=%d sshSend=%d", fAgyRefused.paneSendCalls.Load(), fAgyRefused.sshSendCalls.Load())
 	}
 
-	// 2. Claude semantic single-digit reply against old corrald (lacks
-	//    FeatureReplyMenuVerify) MUST fall back to verified SSH path (not sem:
-	//    to old corrald which skips pre-toggle re-read).
+	// 2. Claude V2 single-digit reply against old corrald (lacks
+	//    FeatureCallIDStrictGate / FeatureReplyMenuVerify) MUST fall back to
+	//    verified SSH path (not call: to old corrald).
+	oldClaudeFeatures := make([]string, 0, len(oldFeatures))
+	for _, feat := range oldFeatures {
+		if feat != proto.FeatureCallIDStrictGate && feat != proto.FeatureCallIDSendGate {
+			oldClaudeFeatures = append(oldClaudeFeatures, feat)
+		}
+	}
 	approvalBytes, err := os.ReadFile(filepath.Join("testdata", "trust-screens", "claude-approval-2.1.334.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	approvalScreen := string(approvalBytes)
 	pendingLog := `{"type":"assistant","version":"2.1.334","cwd":"/work/proj","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_old_sem_digit","name":"Bash","input":{"command":"touch approved-2.txt && ls -l approved-2.txt"}}]}}` + "\n"
-	fOldSem := newSSHFallbackReplyFixtureWithFeatures(t, true, oldFeatures, approvalScreen, pendingLog)
+	fOldSem := newSSHFallbackReplyFixtureWithFeatures(t, true, oldClaudeFeatures, approvalScreen, pendingLog)
 	dig, instID, _ := fOldSem.readScreen(t)
 	p := fOldSem.basePayload()
 	p["digest"] = dig
@@ -1288,7 +1212,7 @@ func TestCustomTmuxSocketSSHFallbackAtomicHostInstanceCheck(t *testing.T) {
 	//    command when custom tmux socket falls back to SSH (helper lacks sem:).
 	var noSem []string
 	for _, feat := range proto.DefaultFeatures() {
-		if !strings.HasPrefix(feat, "reply_semantic_gate") {
+		if !strings.HasPrefix(feat, "reply_semantic_gate") && feat != proto.FeatureCallIDStrictGate && feat != proto.FeatureCallIDSendGate {
 			noSem = append(noSem, feat)
 		}
 	}
@@ -1361,7 +1285,7 @@ func TestCustomTmuxSocketSSHFallbackAtomicHostInstanceCheck(t *testing.T) {
 		RefusalOut:        &refMeta,
 		VerifyFinalScreen: func(context.Context, []byte) *sshFinalRefusal { return nil },
 	})
-	if err == nil || refMeta == nil || refMeta.Reason != "cannot_verify" {
+	if err == nil || refMeta == nil || (refMeta.Reason != "cannot_verify" && refMeta.Reason != "missing_call_id") {
 		t.Fatalf("missing logPath must fail closed: err=%v ref=%+v", err, refMeta)
 	}
 

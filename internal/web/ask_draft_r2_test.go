@@ -93,11 +93,11 @@ func TestReplyAskDraftFillWithInstanceIDOnSSH(t *testing.T) {
 		p["fill"] = true
 		p["text"] = "legacy text"
 		st, resp := f.call("reply", p)
-		if st != http.StatusOK {
-			t.Fatalf("legacy fill status = %d body=%v, want 200 OK", st, resp)
+		if st != http.StatusConflict || resp["error"] != errCodeApprovalTerminalOnly {
+			t.Fatalf("fill without instance_id = %d body=%v, want 409 %s", st, resp, errCodeApprovalTerminalOnly)
 		}
-		if f.sshSendCalls.Load() != 1 {
-			t.Fatalf("sshSendCalls = %d, want 1", f.sshSendCalls.Load())
+		if f.sshSendCalls.Load() != 0 {
+			t.Fatalf("sshSendCalls = %d, want 0", f.sshSendCalls.Load())
 		}
 	})
 }
@@ -343,17 +343,16 @@ func TestReplyAskDraftOldSemanticCorraldDisablesDraftQuestions(t *testing.T) {
 	offDraft := makeClaudeAskDraftScreen(false, "draft text")
 	noDraftOpt1 := makeClaudeAskDraftScreen(false, "Type something.")
 
-	semOldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	semOldFeatures := make([]string, 0, len(proto.DefaultFeatures())+1)
 	nonSemOldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
 	for _, feat := range proto.DefaultFeatures() {
-		if feat == proto.FeatureReplyOwnDraft {
+		if feat == proto.FeatureReplyOwnDraft || feat == proto.FeatureCallIDStrictGate || feat == proto.FeatureCallIDSendGate {
 			continue
 		}
 		semOldFeatures = append(semOldFeatures, feat)
-		if feat != proto.FeatureReplySemanticGate && feat != proto.FeatureReplySemanticGateClipped {
-			nonSemOldFeatures = append(nonSemOldFeatures, feat)
-		}
+		nonSemOldFeatures = append(nonSemOldFeatures, feat)
 	}
+	semOldFeatures = append(semOldFeatures, proto.FeatureReplySemanticGate)
 
 	t.Run("sem_old_corrald_with_draft_flags_sem_outdated_and_refuses_normal_option_reply", func(t *testing.T) {
 		f := newSSHFallbackReplyFixtureWithFeatures(t, true, semOldFeatures, offDraft, makeClaudeAskLogEntry("toolu_r5_sem_old_draft"))
@@ -364,17 +363,27 @@ func TestReplyAskDraftOldSemanticCorraldDisablesDraftQuestions(t *testing.T) {
 		if semOutdated, _ := body["own_draft_corrald_sem_outdated"].(bool); !semOutdated {
 			t.Fatalf("own_draft_corrald_sem_outdated = %v, want true", body["own_draft_corrald_sem_outdated"])
 		}
+		// Draft-clear keys on old corrald lacking FeatureReplyOwnDraft MUST still be refused.
+		pClear := f.basePayload()
+		pClear["digest"] = digest
+		pClear["instance_id"] = instID
+		pClear["keys"] = []string{"ctrl+u"}
+		stClear, respClear := f.call("reply", pClear)
+		extraClear, _ := respClear["extra"].(map[string]any)
+		if stClear != http.StatusConflict || extraClear["detail"] != "own_draft_corrald_outdated" {
+			t.Fatalf("old semantic corrald ctrl+u = %d body=%v, want 409 detail=own_draft_corrald_outdated", stClear, respClear)
+		}
+		// Normal option enter bypasses old sem: corrald via verified V2 SSH fallback (0 paneSend).
 		p := f.basePayload()
 		p["digest"] = digest
 		p["instance_id"] = instID
 		p["keys"] = []string{"enter"}
 		st, resp := f.call("reply", p)
-		extra, _ := resp["extra"].(map[string]any)
-		if st != http.StatusConflict || extra["detail"] != "own_draft_corrald_outdated" {
-			t.Fatalf("old semantic corrald normal enter with draft status = %d body=%v, want 409 detail=own_draft_corrald_outdated", st, resp)
+		if st != http.StatusOK {
+			t.Fatalf("old semantic corrald normal enter via V2 SSH fallback = %d body=%v, want 200 OK", st, resp)
 		}
-		if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
-			t.Fatalf("old semantic corrald with draft sent pane=%d ssh=%d, want 0/0", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+		if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 1 {
+			t.Fatalf("old semantic corrald normal enter sent pane=%d ssh=%d, want 0/1", f.paneSendCalls.Load(), f.sshSendCalls.Load())
 		}
 	})
 
@@ -389,8 +398,8 @@ func TestReplyAskDraftOldSemanticCorraldDisablesDraftQuestions(t *testing.T) {
 		if st != http.StatusOK {
 			t.Fatalf("old semantic corrald without draft enter status = %d body=%v, want 200 OK", st, resp)
 		}
-		if f.paneSendCalls.Load() != 1 {
-			t.Fatalf("paneSendCalls = %d, want 1", f.paneSendCalls.Load())
+		if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 1 {
+			t.Fatalf("old semantic corrald without draft calls: pane=%d ssh=%d, want 0/1 via V2 SSH fallback", f.paneSendCalls.Load(), f.sshSendCalls.Load())
 		}
 	})
 

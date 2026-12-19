@@ -1472,28 +1472,24 @@ func TestDevinLocateCustomDataDirDoesNotFallBackToDefaultDB(t *testing.T) {
 	}
 }
 
-func TestParseGateUnifiedReplyMenuTargetAllAgents(t *testing.T) {
+func TestParseGateLegacyReplyGatesFailClosed(t *testing.T) {
 	want := "2. Back to Agent Command Center"
 	wantHex := hex.EncodeToString([]byte(want))
-	for _, prefix := range []string{"reply", "creply", "preply"} {
-		g := parseGate(prefix + ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:" + wantHex)
-		if g.menuWantBad || g.approvalDisabled || g.menuWant != want || g.gate != "reply:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
-			t.Fatalf("parseGate(%s) = %+v, want menuWant=%q", prefix, g, want)
-		}
-	}
-	for _, prefix := range []string{"areply", "dreply"} {
+	for _, prefix := range []string{"areply", "dreply", "sem"} {
 		g := parseGate(prefix + ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:" + wantHex)
 		if !g.approvalDisabled {
 			t.Fatalf("parseGate(%s) = %+v, want approvalDisabled=true", prefix, g)
 		}
 	}
-	bad := parseGate("creply:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:not-hex")
-	if !bad.menuWantBad {
-		t.Fatalf("invalid hex target must set menuWantBad: %+v", bad)
+	for _, prefix := range []string{"reply", "creply", "preply", "oreply"} {
+		g := parseGate(prefix + ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:" + wantHex)
+		if g.approvalDisabled || g.menuWantBad || g.menuWant != want {
+			t.Fatalf("parseGate(%s) = %+v, want active CAS gate with menuWant=%q", prefix, g, want)
+		}
 	}
 }
 
-func TestPaneSendReplyEnterEmptyTargetFailsClosed(t *testing.T) {
+func TestPaneSendLegacyReplyGatesRefusedTerminalOnly(t *testing.T) {
 	origPause := convo.MenuEnterRepaintPause
 	convo.MenuEnterRepaintPause = 0
 	defer func() { convo.MenuEnterRepaintPause = origPause }()
@@ -1538,25 +1534,29 @@ func TestPaneSendReplyEnterEmptyTargetFailsClosed(t *testing.T) {
 	ps.SetRuntimeDirForTest(t.TempDir())
 	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
 
-	// reply:<digest> with NO target hex and Keys=["enter"] MUST fail closed with exit 21
-	// and NEVER send Enter.
-	res := ps.Send(context.Background(), proto.PaneSendParams{
-		OpID:    proto.NewOpID(time.Now()),
-		Mode:    "herdr",
-		Socket:  sock,
-		Pane:    "w1:p1",
-		PID:     pid,
-		Start:   start,
-		SID:     sid,
-		LenSpec: "keys",
-		Keys:    []string{"enter"},
-		Gate:    "reply:" + dig,
-	})
-	if res.Exit != 21 {
-		t.Fatalf("empty-target reply Enter exit = %d, want 21 (ErrMenuUnreadable)", res.Exit)
-	}
-	if len(sentKeys) > 0 {
-		t.Fatalf("empty-target reply Enter must NOT send any keys, got %v", sentKeys)
+	for _, gate := range []string{
+		"areply:" + dig,
+		"dreply:" + dig,
+		"sem:" + strings.Repeat("a", 64) + ":" + strings.Repeat("b", 64) + ":" + hex.EncodeToString([]byte("toolu_1")),
+	} {
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     sid,
+			LenSpec: "keys",
+			Keys:    []string{"enter"},
+			Gate:    gate,
+		})
+		if res.Exit != exitApprovalTerminalOnly || res.Reason != "approval_terminal_only" {
+			t.Fatalf("legacy gate %q = (exit=%d, reason=%q), want (%d, approval_terminal_only)", gate, res.Exit, res.Reason, exitApprovalTerminalOnly)
+		}
+		if len(sentKeys) > 0 {
+			t.Fatalf("legacy gate %q must NOT send any keys, got %v", gate, sentKeys)
+		}
 	}
 }
 
@@ -1773,91 +1773,6 @@ func TestCorraldReview1208TitledBorder(t *testing.T) {
 	}
 	if top, end, ok := askDialogBounds(stale); ok {
 		t.Fatalf("corrald askDialogBounds must reject titled border between review and menu: (%d, %d)", top, end)
-	}
-}
-
-func TestLegacyDigitReplyWithoutTargetStillVerifiesLiveMenu(t *testing.T) {
-	home := t.TempDir()
-	uid := uint32(os.Geteuid())
-	sid := "11111111-2222-4333-8444-555555555502"
-	procRoot, pid, start := makeFakeClaudeProcRoot(t, home, "herdr", "w1:p1", sid, "")
-	if err := os.WriteFile(filepath.Join(home, ".claude", "sessions", "5151.json"), []byte(fmt.Sprintf(`{"sessionId":"%s","status":"waiting","waitingFor":"permission prompt"}`, sid)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
-	if err != nil {
-		t.Fatal(err)
-	}
-	val := NewPathValidator(home, uid, procRoot)
-
-	screenA := "Run this command?\n  echo alpha\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
-	screenB := "Run this command?\n  echo beta\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
-	screenGone := "Working again; no option menu.\n"
-
-	runCase := func(t *testing.T, finalScreen string, keys []string) (proto.PaneSendResult, []string) {
-		t.Helper()
-		var mu sync.Mutex
-		var reads int
-		var typed []string
-		sock := startFakeHerdrSocketServer(t, func(method string, p map[string]any) (any, *struct{ Code, Message string }) {
-			mu.Lock()
-			defer mu.Unlock()
-			switch method {
-			case "pane.read":
-				reads++
-				text := screenA
-				if reads > 1 {
-					text = finalScreen
-				}
-				return map[string]any{"read": map[string]any{"text": text}}, nil
-			case "pane.send_keys":
-				for _, k := range p["keys"].([]any) {
-					typed = append(typed, fmt.Sprint(k))
-				}
-			}
-			return map[string]any{"ok": true}, nil
-		})
-		val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
-		ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
-		ps.SetRuntimeDirForTest(t.TempDir())
-		// Legacy gateway format: "reply:<digest>" with NO ":<hex-target>" suffix.
-		gate := "reply:" + steadyDigest([]byte(screenA))
-		res := ps.Send(context.Background(), proto.PaneSendParams{
-			OpID:    proto.NewOpID(time.Now()),
-			Mode:    "herdr",
-			Socket:  sock,
-			Pane:    "w1:p1",
-			PID:     pid,
-			Start:   start,
-			SID:     sid,
-			LenSpec: "keys",
-			Keys:    keys,
-			Gate:    gate,
-		})
-		mu.Lock()
-		defer mu.Unlock()
-		return res, append([]string(nil), typed...)
-	}
-
-	// 1. Menu vanishes before final re-read -> exit 21 (menu_unreadable), 0 keys typed.
-	resGone, typedGone := runCase(t, screenGone, []string{"1"})
-	if resGone.Exit != 21 || len(typedGone) != 0 {
-		t.Fatalf("legacy digit menu gone = (exit=%d, typed=%v), want (21, [])", resGone.Exit, typedGone)
-	}
-	// 2. Prompt command changes before final re-read -> exit 20 (menu_changed), 0 keys typed.
-	resChanged, typedChanged := runCase(t, screenB, []string{"1"})
-	if resChanged.Exit != 20 || len(typedChanged) != 0 {
-		t.Fatalf("legacy digit prompt changed = (exit=%d, typed=%v), want (20, [])", resChanged.Exit, typedChanged)
-	}
-	// 3. Steady menu -> exit 0, single key "1" typed.
-	resOK, typedOK := runCase(t, screenA, []string{"1"})
-	if resOK.Exit != 0 || len(typedOK) != 1 || typedOK[0] != "1" {
-		t.Fatalf("legacy digit steady = (exit=%d, typed=%v), want (0, [1])", resOK.Exit, typedOK)
-	}
-	// 4. Legacy digit combo ["down", "1"] -> refused fail-closed, 0 keys typed.
-	resCombo, typedCombo := runCase(t, screenA, []string{"down", "1"})
-	if resCombo.Exit != 21 || len(typedCombo) != 0 {
-		t.Fatalf("legacy digit combo = (exit=%d, typed=%v), want (21, [])", resCombo.Exit, typedCombo)
 	}
 }
 

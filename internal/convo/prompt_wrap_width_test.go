@@ -156,92 +156,18 @@ func TestWrapRuneWidthMatchesBunSamples(t *testing.T) {
 			t.Errorf("%s (U+%04X): wrapRuneWidth = %d, want %d", tc.name, tc.r, got, tc.want)
 		}
 	}
-
-	// Ensure every codepoint where grapheme width can diverge from sum of
-	// visibleCodepointWidth is marked uncertain.
-	for _, r := range []rune{0x00AD, 0x200B, 0x200D, 0x20E3, 0xFE0E, 0xFE0F, 0x1F1E6, 0x1F3FB, 0xE0001} {
-		if !wrapUncertain(r) {
-			t.Errorf("U+%04X must be marked wrapUncertain", r)
-		}
-	}
 }
 
-// TestWrapRulesEdgeCases covers the wrapKeep / wrapAnsi rules aligned with
-// Bun's wrapAnsi.cpp and real Claude Code screens:
-//   - wide-leading long word when only 1 cell remains after the break space (bash-cjk 46 cols)
-//   - bare CR and CRLF line breaks
-//   - trailing spaces and whitespace-only lines
-//   - tabs after wide CJK / combining marks
-//   - combining marks at a wrap boundary
-//   - long word after a full row under wrapTrim (remaining clamped to 0)
-func TestWrapRulesEdgeCases(t *testing.T) {
-	t.Run("wrapKeep wide-leading long word with 1 cell left", func(t *testing.T) {
-		cmd := "printf '\\n# Bark 推送地址(含设备 key),config.yaml notifications 的 bark 频道用;值与 notify/.env 的 BARK_API_URL 相同，全角标点：「」、。！？\\nBARK_URL=%s\\n' \"$V\" >> .env && echo 完成"
-		got := wrapRows(cmd, 42, wrapKeep)
-		want := []string{
-			"printf '\\n# Bark 推送地址(含设备",
-			" key),config.yaml notifications 的 bark",
-			" 频道用;值与 notify/.env 的 BARK_API_URL",
-			" 相同，全角标点：「」、。！？\\nBARK_URL=%s",
-			"\\n' \"$V\" >> .env && echo 完成",
-		}
-		if !wrapRowsEqual(got, want) {
-			t.Fatalf("wrapRows(bash-cjk, 42, wrapKeep):\n got: %q\nwant: %q", got, want)
-		}
-	})
-
-	t.Run("bare CR and CRLF break lines", func(t *testing.T) {
-		got := wrapRows("alpha\rbeta\r\ngamma\ndelta", 40, wrapKeep)
-		want := []string{"alpha", "beta", "gamma", "delta"}
-		if !wrapRowsEqual(got, want) {
-			t.Fatalf("CR/CRLF wrap: got %q, want %q", got, want)
-		}
-	})
-
-	t.Run("whitespace-only line under wrapTrim", func(t *testing.T) {
-		got := wrapRows("a\n   \t  \nb", 20, wrapTrim)
-		want := []string{"a", "", "b"}
-		if !wrapRowsEqual(got, want) {
-			t.Fatalf("whitespace-only line: got %q, want %q", got, want)
-		}
-	})
-
-	t.Run("tabs expand using Bun widths (CJK and combining mark)", func(t *testing.T) {
-		// "中" = 2 cells -> tab expands to 6 spaces (next multiple of 8).
-		if got := wrapExpandTabs("中\tx"); got != "中      x" {
-			t.Fatalf("CJK tab expand = %q, want %q", got, "中      x")
-		}
-		// "e\u0301" = 1 cell -> tab expands to 7 spaces.
-		if got := wrapExpandTabs("e\u0301\tx"); got != "e\u0301       x" {
-			t.Fatalf("combining tab expand = %q, want %q", got, "e\u0301       x")
-		}
-	})
-
-	t.Run("combining mark stays with its base in wrapKeep", func(t *testing.T) {
-		// 4 cells wide: "abce\u0301f" -> "abce\u0301" (4 cells) + "f" (1 cell).
-		got := wrapRows("abce\u0301f", 4, wrapKeep)
-		want := []string{"abce\u0301", "f"}
-		if !wrapRowsEqual(got, want) {
-			t.Fatalf("combining mark wrapKeep: got %q, want %q", got, want)
-		}
-	})
-
-	t.Run("wrapTrim long word after full row clamps remaining", func(t *testing.T) {
-		// First word fills limit=6; next word has width 12 (> limit).
-		// remaining must clamp to 0 (not -1), placing the second word on a new line.
-		got := wrapRows("123456 "+strings.Repeat("x", 12), 6, wrapTrim)
-		want := []string{"123456", "xxxxxx", "xxxxxx"}
-		if !wrapRowsEqual(got, want) {
-			t.Fatalf("wrapTrim after full row: got %q, want %q", got, want)
-		}
-	})
-
-	t.Run("non-BMP narrow math symbol wraps at width 1", func(t *testing.T) {
-		// 6 Mathematical Bold A (U+1D400, width 1 each) fit on a 6-cell row.
-		s := strings.Repeat("\U0001D400", 6)
-		got := wrapRows(s, 6, wrapKeep)
-		if len(got) != 1 || got[0] != s {
-			t.Fatalf("non-BMP narrow wrap: got %q, want 1 row", got)
-		}
-	})
+func TestWrapExpandTabs(t *testing.T) {
+	// "中" = 2 cells -> tab expands to 6 spaces (next multiple of 8).
+	if got := wrapExpandTabs("中\tx"); got != "中      x" {
+		t.Fatalf("CJK tab expand = %q, want %q", got, "中      x")
+	}
+	// "e\u0301" = 1 cell -> tab expands to 7 spaces.
+	if got := wrapExpandTabs("e\u0301\tx"); got != "e\u0301       x" {
+		t.Fatalf("combining tab expand = %q, want %q", got, "e\u0301       x")
+	}
+	if got := StringDisplayWidth(strings.Repeat("\U0001D400", 6)); got != 6 {
+		t.Fatalf("non-BMP narrow math symbols width = %d, want 6", got)
+	}
 }

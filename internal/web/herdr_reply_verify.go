@@ -3,12 +3,9 @@ package web
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"net/http"
 	"path"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,19 +31,7 @@ var (
 	// herdrReplyProbeHook overrides the remote combined locate+tail probe in
 	// unit tests. Nil in production. Protected by notifyTimingMu.
 	herdrReplyProbeHook func(ctx context.Context, sess *term.Session, socket, pane, herdrSID string, tailBytes int) (herdrClaudeProbeResult, bool)
-
-	// errClaudeFinalVerifyFailed is returned from PressMenuEnterFor /
-	// PressMenuDigitFor readScreen callbacks when the final pre-send instance
-	// or process check fails.
-	errClaudeFinalVerifyFailed = errors.New("claude final instance verification failed")
 )
-
-func getClaudeNotFoundRetryDelay() time.Duration {
-	notifyTimingMu.RLock()
-	d := claudeNotFoundRetryDelay
-	notifyTimingMu.RUnlock()
-	return d
-}
 
 // herdrClaudeProbeResult is the parsed output of a single combined remote
 // lightweight foreground Claude locate + current log tail + herdr-SID mtime
@@ -78,35 +63,11 @@ type herdrClaudeProbeResult struct {
 }
 
 type herdrReplyRefusal struct {
-	status      int
-	code        string
-	detail      string
-	msgEn       string
-	msgZh       string
-	refusalAs   string
-	logExpected *ReplyRefusalLogExpected
-}
-
-type verifiedClaudeReply struct {
-	required      bool
-	verified      bool
-	nonToolMenu   bool
-	noProc        bool
-	instID        string
-	ambiguous     bool
-	candidates    []string
-	relSubagentID string
-	logPath       string
-	tailBytes     int
-	pid           int64
-	start         int64
-	sid           string
-	bootID        string
-	termID        string
-	sem           *convo.PromptSemantic
-	logExpected   *ReplyRefusalLogExpected
-	toolName      string
-	toolInput     json.RawMessage
+	status int
+	code   string
+	detail string
+	msgEn  string
+	msgZh  string
 }
 
 // herdrReplyClaudeProbeCommand builds a single POSIX shell command that
@@ -623,13 +584,6 @@ func parseHerdrClaudeProbe(out []byte, socket, pane, wantSID string, scanAt time
 	return res
 }
 
-func (p herdrClaudeProbeResult) foregroundClaudeProc() *convoProc {
-	if p.fgClaude != nil {
-		return p.fgClaude
-	}
-	return p.fgClaudeNoSess
-}
-
 var reClaudeVersionComm = regexp.MustCompile(`^[0-9]+\.[0-9]+[A-Za-z0-9._+-]*$`)
 
 func isClaudeNodeScriptArgv(argv []string) bool {
@@ -765,39 +719,6 @@ func parseHerdrForegroundClaudeRecord(body string) (convoProc, bool) {
 	return p, true
 }
 
-func (s *Server) herdrPaneProcessInfoForReply(ctx context.Context, sess *term.Session, socket, pane string) *herdr.PaneProcessInfoResult {
-	if sess == nil || sess.Client() == nil || socket == "" || !herdrPane.MatchString(pane) {
-		return nil
-	}
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	cl, err := herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
-	if err != nil {
-		return nil
-	}
-	defer cl.Close()
-	pi, err := cl.PaneProcessInfo(pctx, pane)
-	if err != nil {
-		return nil
-	}
-	if pi.PaneID != "" && pi.PaneID != pane {
-		return nil
-	}
-	return pi
-}
-
-func findNoProcForegroundClaudePID(pi *herdr.PaneProcessInfoResult) (int64, bool) {
-	if pi == nil || len(pi.ForegroundProcesses) == 0 {
-		return 0, false
-	}
-	for _, e := range pi.ForegroundProcesses {
-		if isClaudeProcessEntry(e) {
-			return int64(e.PID), true
-		}
-	}
-	return 0, false
-}
-
 // herdrLogMtimeAfterProcStart verifies proof 8(a): herdrSID's log file mtime is
 // strictly after the foreground Claude process's start time.
 //
@@ -878,7 +799,11 @@ func (s *Server) runHerdrClaudeProbe(ctx context.Context, sess *term.Session, so
 	hook := herdrReplyProbeHook
 	notifyTimingMu.RUnlock()
 	if hook != nil {
-		return hook(ctx, sess, socket, pane, herdrSID, tailBytes)
+		res, ok := hook(ctx, sess, socket, pane, herdrSID, tailBytes)
+		if ok {
+			res.probed = true
+		}
+		return res, ok
 	}
 	if sess == nil || sess.Client() == nil || socket == "" || !herdrPane.MatchString(pane) {
 		return herdrClaudeProbeResult{}, false
@@ -931,414 +856,6 @@ func (s *Server) expandedClaudeTailSize(sess *term.Session, pane, logPath string
 		}
 	}
 	return want
-}
-
-func (s *Server) verifyClaudePromptLogInstance(ctx context.Context, sess *term.Session, pane, logPath string, initialRaw []byte, initialOK bool, logSize int64, liveSem *convo.PromptSemantic) (verifiedClaudeReply, *herdrReplyRefusal) {
-	if strings.TrimSpace(logPath) == "" {
-		return verifiedClaudeReply{}, &herdrReplyRefusal{
-			status:    http.StatusConflict,
-			code:      "cannot_verify",
-			detail:    "log_unavailable",
-			msgEn:     "Cannot locate the current Claude Code session log to verify the command. Check and answer in the terminal.",
-			msgZh:     "无法定位当前 Claude Code 会话日志以核对命令，请到终端查看并回复",
-			refusalAs: "log_unavailable",
-		}
-	}
-	raw, ok := initialRaw, initialOK
-	if !ok {
-		raw, ok = s.readClaudeLogTailForAlert(ctx, sess, logPath)
-	}
-	if !ok {
-		return verifiedClaudeReply{}, &herdrReplyRefusal{
-			status:    http.StatusConflict,
-			code:      "cannot_verify",
-			detail:    "log_unreadable",
-			msgEn:     "Cannot read the current Claude Code session log to verify the command. Check and answer in the terminal.",
-			msgZh:     "无法读取当前 Claude Code 会话日志以核对命令，请到终端查看并回复",
-			refusalAs: "log_unreadable",
-		}
-	}
-
-	m, mismatch := s.verifyClaudePromptAgainstLogRaw(raw, liveSem)
-	usedTail := claudeInstanceTailBytes
-
-	// Recovery 1: If 512 KiB tail truncated the pending tool_use line, expand
-	// the tail read (or read from convoState's recorded offset, bounded by 8 MiB).
-	if !mismatch && m.Status == convo.InstanceNotFound && (logSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes) {
-		usedTail = s.expandedClaudeTailSize(sess, pane, logPath, logSize)
-		if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, usedTail); expOK {
-			raw = expRaw
-			m, mismatch = s.verifyClaudePromptAgainstLogRaw(raw, liveSem)
-		}
-	}
-
-	// Recovery 2: Brief single retry in case the pending tool_use line has not
-	// finished flushing to disk yet.
-	if !mismatch && m.Status == convo.InstanceNotFound {
-		delay := getClaudeNotFoundRetryDelay()
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return verifiedClaudeReply{}, &herdrReplyRefusal{
-					status:    http.StatusConflict,
-					code:      "cannot_verify",
-					detail:    "instance_not_found",
-					msgEn:     "No matching pending Claude Code tool call was found in the current session log. Check and answer in the terminal.",
-					msgZh:     "当前 Claude Code 会话日志中未找到对应的待审批工具调用，请到终端查看并回复",
-					refusalAs: "instance_not_found",
-				}
-			case <-timer.C:
-			}
-		}
-		if retryRaw, retryOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, usedTail); retryOK {
-			raw = retryRaw
-			m, mismatch = s.verifyClaudePromptAgainstLogRaw(raw, liveSem)
-		}
-	}
-
-	if mismatch {
-		return verifiedClaudeReply{}, &herdrReplyRefusal{
-			status:      http.StatusConflict,
-			code:        "prompt_content_mismatch",
-			detail:      "prompt_content_mismatch",
-			msgEn:       "Card content does not match the command the agent is actually about to run. Check the terminal instead.",
-			msgZh:       "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-			refusalAs:   "prompt_content_mismatch",
-			logExpected: logExpectedFromClaudeMatch(m),
-		}
-	}
-
-	switch m.Status {
-	case convo.InstanceOK:
-		if !convo.ClaudeToolInputMatchesPromptVersion(m.ToolName, m.ToolInput, m.CWD, m.Version, liveSem) {
-			return verifiedClaudeReply{}, &herdrReplyRefusal{
-				status:      http.StatusConflict,
-				code:        "prompt_content_mismatch",
-				detail:      "prompt_content_mismatch",
-				msgEn:       "Card content does not match the command the agent is actually about to run. Check the terminal instead.",
-				msgZh:       "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-				refusalAs:   "prompt_content_mismatch",
-				logExpected: logExpectedFromClaudeMatch(m),
-			}
-		}
-		return verifiedClaudeReply{
-			required:    true,
-			verified:    true,
-			instID:      m.ID,
-			logPath:     logPath,
-			tailBytes:   usedTail,
-			sem:         liveSem,
-			logExpected: logExpectedFromClaudeMatch(m),
-			toolName:    m.ToolName,
-			toolInput:   m.ToolInput,
-		}, nil
-	case convo.InstanceAmbiguous:
-		if m.AllCandidatesMatch && len(m.Candidates) > 0 {
-			cands := append([]string(nil), m.Candidates...)
-			sort.Strings(cands)
-			return verifiedClaudeReply{
-				required:   true,
-				verified:   true,
-				ambiguous:  true,
-				candidates: cands,
-				logPath:    logPath,
-				tailBytes:  usedTail,
-				sem:        liveSem,
-			}, nil
-		}
-		return verifiedClaudeReply{}, &herdrReplyRefusal{
-			status:    http.StatusConflict,
-			code:      "cannot_verify",
-			detail:    "instance_ambiguous",
-			msgEn:     "Multiple pending Claude Code tool calls conflict with this card. Check and answer in the terminal.",
-			msgZh:     "当前存在多个待审批工具调用且内容不一致，无法确认此卡片，请到终端查看并回复",
-			refusalAs: "instance_ambiguous",
-		}
-	default:
-		return verifiedClaudeReply{}, &herdrReplyRefusal{
-			status:    http.StatusConflict,
-			code:      "cannot_verify",
-			detail:    "instance_not_found",
-			msgEn:     "No matching pending Claude Code tool call was found in the current session log. Check and answer in the terminal.",
-			msgZh:     "当前 Claude Code 会话日志中未找到对应的待审批工具调用，请到终端查看并回复",
-			refusalAs: "instance_not_found",
-		}
-	}
-}
-
-func herdrAmbiguousInstanceToken(cands []string) string {
-	if len(cands) == 0 {
-		return ""
-	}
-	sorted := append([]string(nil), cands...)
-	sort.Strings(sorted)
-	return "set:" + strings.Join(sorted, ",")
-}
-
-// resolveHerdrScreenClaudeInstance resolves the currently pending Claude Code
-// prompt instance ID (unique tool_use ID, released-subagent ID, or canonical
-// sorted candidate-set token) for GET /herdr/panes/{pane}/screen without
-// mutating located-process caches or failing the screen read.
-type herdrScreenClaudeInfo struct {
-	instID    string
-	status    convo.InstanceStatus
-	toolName  string
-	toolInput json.RawMessage
-}
-
-func (s *Server) resolveHerdrScreenClaudeInfo(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, sem *convo.PromptSemantic) herdrScreenClaudeInfo {
-	if s == nil || sess == nil || sem == nil || sem.TopClipped {
-		return herdrScreenClaudeInfo{}
-	}
-	if hp.ID == "" {
-		hp.ID = pane
-	}
-	herdrSID := normalizeSessionID(agentSession(hp))
-
-	notifyTimingMu.RLock()
-	hasLogHook := alertInstanceLogHook != nil
-	hasProbeHook := herdrReplyProbeHook != nil
-	notifyTimingMu.RUnlock()
-
-	var probe herdrClaudeProbeResult
-	probed := false
-	if hasProbeHook || !hasLogHook {
-		probe, probed = s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, claudeInstanceTailBytes)
-	}
-	if probed && !probe.noProc && probe.fgClaude == nil {
-		return herdrScreenClaudeInfo{}
-	}
-	if strings.TrimSpace(sem.AgentType) != "" {
-		pctx := s.permSessionCtx(sess, pane)
-		if probed && !probe.noProc && probe.fgClaude != nil {
-			pctx.ProcPID = probe.fgClaude.pid
-			pctx.ProcStart = probe.fgClaude.start
-			if probe.bootID != "" {
-				pctx.BootID = probe.bootID
-			}
-		}
-		match := s.permHooks.matchReleasedSubagent(pctx, sem)
-		if match.Status == convo.InstanceOK && match.ID != "" {
-			return herdrScreenClaudeInfo{instID: match.ID, status: match.Status, toolName: match.ToolName, toolInput: match.ToolInput}
-		}
-		return herdrScreenClaudeInfo{status: match.Status}
-	}
-	var logPath string
-	var initRaw []byte
-	var initOK bool
-	var initSize int64
-	if probed && probe.noProc {
-		logPath = probe.noProcLog
-		if probe.logOK && logPath != "" {
-			initRaw, initOK, initSize = probe.logBytes, true, probe.logSize
-		}
-	} else if probed && probe.fgClaude != nil {
-		logPath = probe.fgClaude.log
-		if probe.logOK && logPath != "" {
-			initRaw, initOK, initSize = probe.logBytes, true, probe.logSize
-		}
-	} else {
-		hpForResolve := hp
-		hpForResolve.Agent = "claude"
-		var conflict string
-		logPath, conflict = s.resolveClaudeLogForPane(sess, sess.ID, hpForResolve)
-		if conflict != "" {
-			return herdrScreenClaudeInfo{}
-		}
-	}
-	if strings.TrimSpace(logPath) == "" {
-		return herdrScreenClaudeInfo{}
-	}
-	vc, ref := s.verifyClaudePromptLogInstance(ctx, sess, pane, logPath, initRaw, initOK, initSize, sem)
-	if ref != nil || !vc.verified {
-		return herdrScreenClaudeInfo{}
-	}
-	if vc.instID != "" {
-		return herdrScreenClaudeInfo{instID: vc.instID, status: convo.InstanceOK, toolName: vc.toolName, toolInput: vc.toolInput}
-	}
-	if vc.ambiguous && len(vc.candidates) > 0 {
-		return herdrScreenClaudeInfo{instID: herdrAmbiguousInstanceToken(vc.candidates), status: convo.InstanceAmbiguous}
-	}
-	return herdrScreenClaudeInfo{}
-}
-
-func sameStringSet(a, b []string) bool {
-	if len(a) == 0 || len(a) != len(b) {
-		return false
-	}
-	sa := append([]string(nil), a...)
-	sb := append([]string(nil), b...)
-	sort.Strings(sa)
-	sort.Strings(sb)
-	for i := range sa {
-		if sa[i] != sb[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// reverifyClaudeBeforeFinalSubmit re-checks the verified Claude instance right
-// before sending the final Enter/digit/text/Space key.
-func (s *Server) reverifyClaudeBeforeFinalSubmit(ctx context.Context, sess *term.Session, socket, pane, afterFull string, v verifiedClaudeReply, checkLog bool) error {
-	if !v.required {
-		return nil
-	}
-	if v.nonToolMenu {
-		if !isClaudeNonToolMenu(afterFull) {
-			return errClaudeFinalVerifyFailed
-		}
-		if !checkLog {
-			return nil
-		}
-		if v.noProc {
-			pi := s.herdrPaneProcessInfoForReply(ctx, sess, socket, pane)
-			if pi == nil {
-				return errClaudeFinalVerifyFailed
-			}
-			for _, e := range pi.ForegroundProcesses {
-				if int64(e.PID) == v.pid && isClaudeProcessEntry(e) {
-					return nil
-				}
-			}
-			return errClaudeFinalVerifyFailed
-		}
-		probe, ok := s.runHerdrClaudeProbe(ctx, sess, socket, pane, "", claudeInstanceTailBytes)
-		if !ok || probe.noProc {
-			return errClaudeFinalVerifyFailed
-		}
-		fg := probe.foregroundClaudeProc()
-		if fg == nil {
-			return errClaudeFinalVerifyFailed
-		}
-		if v.pid > 0 && v.start > 0 && (fg.pid != v.pid || fg.start != v.start) {
-			return errClaudeFinalVerifyFailed
-		}
-		if v.bootID != "" && probe.bootID != "" && probe.bootID != v.bootID {
-			return errClaudeFinalVerifyFailed
-		}
-		return nil
-	}
-	liveSem, ok := convo.ParseClaudePromptSemantic(afterFull)
-	if !ok {
-		return errClaudeFinalVerifyFailed
-	}
-	if v.sem != nil && !convo.SameSemanticPromptAcrossScroll(v.sem, liveSem) {
-		return convo.ErrMenuChanged
-	}
-	notifyTimingMu.RLock()
-	hasLogHook := alertInstanceLogHook != nil
-	hasProbeHook := herdrReplyProbeHook != nil
-	notifyTimingMu.RUnlock()
-
-	if v.relSubagentID != "" {
-		pctx := s.permSessionCtx(sess, pane)
-		if checkLog && !v.noProc && v.pid > 0 && v.start > 0 && (!hasLogHook || hasProbeHook) {
-			probe, ok := s.runHerdrClaudeProbe(ctx, sess, socket, pane, "", claudeInstanceTailBytes)
-			if !ok || probe.fgClaude == nil {
-				return errClaudeFinalVerifyFailed
-			}
-			if probe.fgClaude.pid != v.pid || probe.fgClaude.start != v.start {
-				return errClaudeFinalVerifyFailed
-			}
-			if v.bootID != "" && probe.bootID != "" && probe.bootID != v.bootID {
-				return errClaudeFinalVerifyFailed
-			}
-			if probe.bootID != "" {
-				pctx.BootID = probe.bootID
-			}
-			pctx.ProcPID = probe.fgClaude.pid
-			pctx.ProcStart = probe.fgClaude.start
-		}
-		match := s.permHooks.matchReleasedSubagent(pctx, liveSem)
-		if match.Status != convo.InstanceOK || match.ID != v.instID {
-			return errClaudeFinalVerifyFailed
-		}
-		return nil
-	}
-	if !checkLog {
-		return nil
-	}
-	tailBytes := v.tailBytes
-	if tailBytes <= 0 {
-		tailBytes = claudeInstanceTailBytes
-	}
-
-	var raw []byte
-	var rawOK bool
-	var probeLogSize int64
-	var activeLogPath string = v.logPath
-	if !hasLogHook || hasProbeHook {
-		probeSID := ""
-		if v.noProc {
-			probeSID = v.sid
-		}
-		probe, ok := s.runHerdrClaudeProbe(ctx, sess, socket, pane, probeSID, tailBytes)
-		if !ok {
-			return errClaudeFinalVerifyFailed
-		}
-		if v.noProc {
-			if !probe.noProc || probe.noProcLog == "" || (v.logPath != "" && probe.noProcLog != v.logPath) {
-				return errClaudeFinalVerifyFailed
-			}
-			activeLogPath = probe.noProcLog
-			probeLogSize = probe.logSize
-			raw, rawOK = probe.logBytes, probe.logOK
-			if !rawOK {
-				raw, rawOK = s.readClaudeLogTailBytesForAlert(ctx, sess, probe.noProcLog, tailBytes)
-			}
-		} else {
-			if probe.fgClaude == nil {
-				return errClaudeFinalVerifyFailed
-			}
-			if v.pid > 0 && v.start > 0 && (probe.fgClaude.pid != v.pid || probe.fgClaude.start != v.start) {
-				return errClaudeFinalVerifyFailed
-			}
-			if v.sid != "" && !strings.EqualFold(probe.fgClaude.sid, v.sid) {
-				return errClaudeFinalVerifyFailed
-			}
-			if v.bootID != "" && probe.bootID != "" && probe.bootID != v.bootID {
-				return errClaudeFinalVerifyFailed
-			}
-			if probe.fgClaude.log != "" {
-				activeLogPath = probe.fgClaude.log
-			}
-			probeLogSize = probe.logSize
-			raw, rawOK = probe.logBytes, probe.logOK
-			if !rawOK && activeLogPath != "" {
-				raw, rawOK = s.readClaudeLogTailBytesForAlert(ctx, sess, activeLogPath, tailBytes)
-			}
-		}
-	} else {
-		raw, rawOK = s.readClaudeLogTailBytesForAlert(ctx, sess, v.logPath, tailBytes)
-	}
-	if !rawOK {
-		return errClaudeFinalVerifyFailed
-	}
-	if v.instID != "" {
-		chk := s.verifyClaudeToolUsePendingRaw(raw, v.instID, liveSem.Kind, liveSem.ToolName)
-		if chk.Status == convo.InstanceNotFound && tailBytes < claudeInstanceExpandedTailBytes && activeLogPath != "" &&
-			(probeLogSize > int64(tailBytes) || len(raw) >= tailBytes) {
-			expTail := s.expandedClaudeTailSize(sess, pane, activeLogPath, probeLogSize)
-			if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, activeLogPath, expTail); expOK {
-				raw = expRaw
-				chk = s.verifyClaudeToolUsePendingRaw(raw, v.instID, liveSem.Kind, liveSem.ToolName)
-			}
-		}
-		if !chk.OK() || !convo.ClaudeToolInputMatchesPromptVersion(chk.ToolName, chk.ToolInput, chk.CWD, chk.Version, liveSem) {
-			return errClaudeFinalVerifyFailed
-		}
-		return nil
-	}
-	if v.ambiguous {
-		m, mismatch := s.verifyClaudePromptAgainstLogRaw(raw, liveSem)
-		if mismatch || m.Status != convo.InstanceAmbiguous || !m.AllCandidatesMatch || !sameStringSet(v.candidates, m.Candidates) {
-			return errClaudeFinalVerifyFailed
-		}
-	}
-	return nil
 }
 
 var (
@@ -1536,22 +1053,6 @@ func isClaudeNonToolMenu(rawScreen string) bool {
 		return true
 	}
 	return false
-}
-
-// isClaudeLikePromptScreen reports whether rawScreen looks like a Claude Code
-// prompt or interactive approval/choice menu (including scrolled-off approvals
-// leaving only numbered options with Claude's cursor/hints) so an empty-metadata
-// empty-probe reply fails closed instead of sending keys unverified.
-func isClaudeLikePromptScreen(rawScreen string) bool {
-	if _, ok := convo.ParseClaudePromptSemantic(rawScreen); ok {
-		return true
-	}
-	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(rawScreen), "")
-	if _, ok := convo.ParseChoiceMenuFor("claude", plain); ok {
-		return true
-	}
-	w := waitQuestionForMode("claude", plain, false)
-	return w.kind == waitKindApprove || w.kind == waitKindQuestion || w.kind == waitKindPlan
 }
 
 // writeHerdrReplyRefusal writes a standardized bilingual 409 refusal response.
