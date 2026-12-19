@@ -95,6 +95,31 @@ func TestImageRowCommand(t *testing.T) {
 	}
 }
 
+func TestImageRowCommandAgyStep(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "transcript_full.jsonl")
+	b := func(d []byte) string { return base64.StdEncoding.EncodeToString(d) }
+	rows := []string{
+		`{"step_index":0,"type":"PLANNER_RESPONSE","content":"step 0"}`,
+		`{"step_index":1,"type":"USER_INPUT","content":"<USER_REQUEST>pic</USER_REQUEST>","media":[{"mime_type":"image/png","uri":"","data":"` + b(pngBytes) + `"},{"mime_type":"image/png","uri":"","data":"` + b(jpgBytes) + `"},{"mime_type":"image/jpeg","uri":"","inline_data":"` + b(jpgBytes) + `"}]}`,
+		`{"step_index":10,"type":"USER_INPUT","content":"<USER_REQUEST>later</USER_REQUEST>","media":[{"mime_type":"image/jpeg","uri":"","data":"` + b(jpgBytes) + `"}]}`,
+	}
+	if err := os.WriteFile(log, []byte(strings.Join(rows, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("sh", "-c", imageRowCommand(log, "step-1")).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := rowsPictures(out, "step-1")
+	if err != nil || len(p.pics) != 3 {
+		t.Fatalf("rowsPictures(step-1) = %v %+v", err, p)
+	}
+	if p.kinds[0] != "image/png" || p.pics[0] == nil || p.pics[1] != nil || p.kinds[2] != "image/jpeg" || p.pics[2] == nil {
+		t.Fatalf("unexpected sniffed kinds/pics: %+v", p)
+	}
+}
+
 // Asked for at once, a row is read once; read, it is kept, the oldest let
 // go past the bound; a read that failed is not kept.
 func TestImageStore(t *testing.T) {

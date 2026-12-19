@@ -227,8 +227,8 @@ type EndedCmd struct {
 }
 
 // EndedCmds returns recently finished background command metadata parsed from
-// p's conversation log. Only Claude (*Claude) currently provides EndedCmds;
-// other parsers (such as Codex and Antigravity) return nil.
+// p's conversation log. Claude (*Claude) and Antigravity (*Agy) provide
+// EndedCmds; other parsers (such as Codex) return nil.
 func EndedCmds(p Parser) []EndedCmd {
 	if ep, ok := p.(interface{ EndedCmds() []EndedCmd }); ok {
 		return ep.EndedCmds()
@@ -477,6 +477,12 @@ type Tool struct {
 	Plan     string `json:"plan,omitempty"`
 	PlanCut  bool   `json:"plan_cut,omitempty"`
 	PlanPath string `json:"plan_path,omitempty"`
+
+	// ArtifactMetadata extracted from Antigravity write_file / write_to_file /
+	// edit_file tool calls.
+	ArtifactSummary  string `json:"artifact_summary,omitempty"`
+	ArtifactFeedback bool   `json:"artifact_feedback,omitempty"`
+	ArtifactUser     bool   `json:"artifact_user,omitempty"`
 
 	// What came back that is not words: pictures read (a screenshot, a
 	// PDF's pages), tools a search found.

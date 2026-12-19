@@ -193,8 +193,10 @@ uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:$|[^0-9a-f/_-])', re.I)
 msg_sender_re = re.compile(r'^\[Message\]\s+[^\n]*?\bsender=([^\s]+)', re.M)
 bg_start_re = re.compile(r'^Tool is running as a background task with task id:\s*(\S+)', re.M)
-bg_done_re = re.compile(r'Task (?:id )?"([^"]+)" (?:finished with result:|cancelled|canceled|killed|stopped|failed)')
-bg_cancel_re = re.compile(r'Task (?:id )?"([^"]+)" (?:cancelled|canceled|killed|stopped)')
+bg_done_re = re.compile(r'Task (?:id )?"([^"]+)" (?:finished with result:|cancelled|canceled|killed|stopped|terminated|failed|timed out)', re.I)
+bg_cancel_re = re.compile(r'Task (?:id )?"([^"]+)" (?:cancelled|canceled|killed|stopped|terminated)', re.I)
+global_stop_re = re.compile(r'\[Notice\]\s+All your (subagents and )?background tasks have been stopped', re.I)
+invalid_tool_re = re.compile(r'(?:Incorrect argument format for tool|Invalid arguments? for tool|Failed to parse arguments? for tool|Error (?:executing|calling) tool)\s+["\']?([A-Za-z0-9_.-]+)["\']?', re.I)
 gone_sec = ` + strconv.Itoa(int(subScanGone/time.Second)) + `
 max_subs = ` + strconv.Itoa(agySubScanMax) + `
 rows_cap = ` + strconv.Itoa(subScanRowsMax) + `
@@ -306,6 +308,43 @@ def generic_failed(r, content):
             return True
     return False
 
+def error_named_tool(r, content):
+    st_u = (r.get('status') or '').strip().upper()
+    err_s = (r.get('error') or '').strip()
+    if st_u != 'ERROR' and not err_s:
+        return ''
+    for s in (err_s, content or ''):
+        m = invalid_tool_re.search(s)
+        if m and m.group(1):
+            return m.group(1)
+    return ''
+
+def pop_pending_item(pending, r, content, name_fn):
+    if not pending:
+        return None
+    if len(pending) > 1:
+        named = error_named_tool(r, content)
+        if named and name_fn(pending[0]) != named:
+            for i in range(1, len(pending)):
+                if name_fn(pending[i]) == named:
+                    return pending.pop(i)
+    return pending.pop(0)
+
+def arg_bool(args, *keys):
+    if not isinstance(args, dict):
+        return False
+    for k in keys:
+        v = args.get(k)
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            u = unquote_arg(v).strip().lower()
+            if u == 'true':
+                return True
+            if u == 'false':
+                return False
+    return False
+
 def parse_ts_sec(s, fallback):
     if isinstance(s, str) and s:
         try:
@@ -378,7 +417,14 @@ if pstate == 'ok' and plog is not None:
         content = r.get('content') or ''
         if rt == 'USER_INPUT':
             if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
-                m = msg_sender_re.search(extract_sys_msg(content))
+                sys_inner = extract_sys_msg(content)
+                gm = global_stop_re.search(sys_inner)
+                if gm and gm.group(1):
+                    saw_kill_all = True
+                    for aid in list(cand_order.keys()):
+                        ended_in_parent.add(aid)
+                    cand_order.clear()
+                m = msg_sender_re.search(sys_inner)
                 if m and '/' not in m.group(1):
                     tok = m.group(1).strip().lower()
                     if uuid_re.match(tok):
@@ -390,7 +436,7 @@ if pstate == 'ok' and plog is not None:
             tcs = r.get('tool_calls') or []
             pending = list(tcs) if tcs else []
         elif rt == 'GENERIC':
-            tc = pending.pop(0) if pending else None
+            tc = pop_pending_item(pending, r, content, lambda x: (x.get('name') or '') if isinstance(x, dict) else '')
             if not tc:
                 continue
             if generic_failed(r, content):
@@ -418,7 +464,11 @@ if pstate == 'ok' and plog is not None:
             elif tname == 'manage_subagents':
                 act = arg_str(args, 'Action', 'action').strip().lower()
                 if act == 'kill':
-                    for kid in arg_list(args, 'ConversationIds', 'conversation_ids'):
+                    kids = arg_list(args, 'ConversationIds', 'conversation_ids')
+                    single = arg_str(args, 'ConversationId', 'conversation_id').strip().lower()
+                    if single:
+                        kids.append(single)
+                    for kid in kids:
                         if uuid_re.match(kid):
                             cand_order.pop(kid, None)
                             ended_in_parent.add(kid)
@@ -428,7 +478,14 @@ if pstate == 'ok' and plog is not None:
                         ended_in_parent.add(aid)
                     cand_order.clear()
         elif rt == 'SYSTEM_MESSAGE':
-            m = msg_sender_re.search(extract_sys_msg(content))
+            sys_inner = extract_sys_msg(content)
+            gm = global_stop_re.search(sys_inner)
+            if gm and gm.group(1):
+                saw_kill_all = True
+                for aid in list(cand_order.keys()):
+                    ended_in_parent.add(aid)
+                cand_order.clear()
+            m = msg_sender_re.search(sys_inner)
             if m and '/' not in m.group(1):
                 tok = m.group(1).strip().lower()
                 if uuid_re.match(tok):
@@ -505,6 +562,8 @@ for sid in cands:
             kept.append(raw)
         if rt == 'USER_INPUT':
             if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
+                if global_stop_re.search(content):
+                    bg_ids.clear()
                 for did in bg_done_re.findall(content):
                     bg_ids.discard(did)
                 continue
@@ -516,20 +575,24 @@ for sid in cands:
             pend_tools = []
             for tc in tcs:
                 tname = (tc.get('name') or '') if isinstance(tc, dict) else ''
+                args = tc.get('args') if isinstance(tc, dict) and isinstance(tc.get('args'), dict) else {}
                 kill_tid = ''
+                is_daemon = False
                 if tname == 'manage_task':
-                    args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
                     if arg_str(args, 'Action', 'action').strip().lower() in ('kill', 'cancel', 'stop'):
                         kill_tid = arg_str(args, 'TaskId', 'task_id').strip()
-                pend_tools.append((tname, kill_tid))
+                elif tname in ('run_command', 'schedule'):
+                    is_daemon = arg_bool(args, 'IsDaemon', 'is_daemon')
+                pend_tools.append((tname, kill_tid, is_daemon))
             last_type = rt
             last_has_tc = bool(tcs)
             last_err = (r.get('status') == 'ERROR') or bool((r.get('error') or '').strip())
         elif rt == 'GENERIC':
-            tname, kill_tid = pend_tools.pop(0) if pend_tools else ('', '')
+            item = pop_pending_item(pend_tools, r, content, lambda x: x[0])
+            tname, kill_tid, is_daemon = item if item else ('', '', False)
             failed = generic_failed(r, content)
             if not failed:
-                if r.get('status') == 'RUNNING' or 'Tool is running as a background task with task id:' in content:
+                if not is_daemon and (r.get('status') == 'RUNNING' or 'Tool is running as a background task with task id:' in content):
                     m = bg_start_re.search(content)
                     if m:
                         bg_ids.add(m.group(1).strip())
@@ -539,8 +602,13 @@ for sid in cands:
                     bg_ids.discard(cid)
                 if tname == 'manage_task' and kill_tid:
                     bg_ids.discard(kill_tid)
+                    for bid in list(bg_ids):
+                        if bid.endswith('/' + kill_tid):
+                            bg_ids.discard(bid)
             last_type = rt
         elif rt == 'SYSTEM_MESSAGE':
+            if global_stop_re.search(content):
+                bg_ids.clear()
             for did in bg_done_re.findall(content):
                 bg_ids.discard(did)
         elif rt == 'ERROR_MESSAGE':

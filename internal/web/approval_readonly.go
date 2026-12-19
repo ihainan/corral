@@ -25,12 +25,19 @@ const (
 	dvPendingReadMax     = 256 << 10
 )
 
-type readonlyApprovalSummary struct {
-	Complete bool   `json:"complete"`
-	ToolName string `json:"tool_name,omitempty"`
+type readonlyApprovalCandidate struct {
+	ToolName string `json:"tool_name"`
 	Command  string `json:"command,omitempty"`
 	CWD      string `json:"cwd,omitempty"`
-	Source   string `json:"source"`
+}
+
+type readonlyApprovalSummary struct {
+	Complete   bool                        `json:"complete"`
+	ToolName   string                      `json:"tool_name,omitempty"`
+	Command    string                      `json:"command,omitempty"`
+	CWD        string                      `json:"cwd,omitempty"`
+	Candidates []readonlyApprovalCandidate `json:"candidates,omitempty"`
+	Source     string                      `json:"source"`
 }
 
 // readonlyApprovalIdentity carries live pane/process/session identity used to
@@ -414,7 +421,26 @@ func (s *Server) readAgyReadonlySummary(ctx context.Context, sess *term.Session,
 	}
 	got := convo.ExtractAgyPendingApproval(res.Out)
 	if !got.Complete {
-		return empty
+		if len(got.Candidates) == 0 {
+			return empty
+		}
+		cands := make([]readonlyApprovalCandidate, 0, len(got.Candidates))
+		for _, c := range got.Candidates {
+			candCWD := c.CWD
+			if candCWD == "" {
+				candCWD = strings.TrimSpace(cwd)
+			}
+			cands = append(cands, readonlyApprovalCandidate{
+				ToolName: c.ToolName,
+				Command:  c.Command,
+				CWD:      candCWD,
+			})
+		}
+		return readonlyApprovalSummary{
+			Complete:   false,
+			Candidates: cands,
+			Source:     "agy_log",
+		}
 	}
 	if got.CWD == "" {
 		got.CWD = strings.TrimSpace(cwd)

@@ -137,3 +137,95 @@ func TestSubScanJoin(t *testing.T) {
 		t.Error("over: a new one")
 	}
 }
+
+func TestAgySubScanSingularKillGlobalStopAndOutOfOrderError(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	base := t.TempDir()
+	parentSID := "11111111-2222-4333-8444-555555555500"
+	subA := "11111111-2222-4333-8444-555555555501"
+	subB := "11111111-2222-4333-8444-555555555502"
+	subC := "11111111-2222-4333-8444-555555555503"
+	writeLog := func(sid string, lines ...string) string {
+		t.Helper()
+		dir := filepath.Join(base, "brain", sid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "transcript_full.jsonl")
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	nowTS := time.Now().UTC().Format(time.RFC3339)
+	childActive := fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>work</USER_REQUEST>"}`, nowTS)
+	writeLog(subA, childActive)
+	writeLog(subB, childActive)
+	writeLog(subC, childActive)
+
+	// 1. Out-of-order invalid-arg error must NOT mispair invoke_subagent; singular ConversationId kill ends subA.
+	parentLog := writeLog(parentSID,
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Sub A","Prompt":"A"}},{"name":"read_file","args":{}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"ERROR","created_at":%q,"error":"Incorrect argument format for tool read_file: missing Path","content":""}`, nowTS),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subA),
+		fmt.Sprintf(`{"step_index":4,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Sub B","Prompt":"B"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":5,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subB),
+		fmt.Sprintf(`{"step_index":6,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"manage_subagents","args":{"Action":"kill","ConversationId":%q}}]}`, nowTS, subA),
+		fmt.Sprintf(`{"step_index":7,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Killed 1 subagent."}`, nowTS),
+	)
+	out, err := exec.Command("sh", "-c", agySubScanCommand(parentLog, nil, false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand failed: %v\nout=%s", err, out)
+	}
+	going, ended := parseAgySubScanDetailed(out, nil)
+	if len(going) != 1 || going[0].ID != subB || going[0].What != "Sub B" {
+		t.Fatalf("going = %+v, want only subB", going)
+	}
+	if _, ok := ended[subA]; !ok {
+		t.Fatalf("subA not marked ended after singular ConversationId kill: ended=%+v", ended)
+	}
+
+	// 2. Global stop notice ends all live subagents.
+	parentLog2 := writeLog(parentSID,
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Sub C","Prompt":"C"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subC),
+		fmt.Sprintf(`{"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=system priority=MESSAGE_PRIORITY_HIGH content=[Notice] All your subagents and background tasks have been stopped.\n</SYSTEM_MESSAGE>"}`, nowTS, nowTS),
+	)
+	out2, err := exec.Command("sh", "-c", agySubScanCommand(parentLog2, nil, false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand global stop failed: %v\nout=%s", err, out2)
+	}
+	going2, ended2 := parseAgySubScanDetailed(out2, nil)
+	if len(going2) != 0 {
+		t.Fatalf("global stop left live subagents: %+v", going2)
+	}
+	if _, ok := ended2[subC]; !ok {
+		t.Fatalf("subC not ended after global stop notice: ended=%+v", ended2)
+	}
+}
+
+func TestAgentsSessionsExtractAgyLineEnvelopeHygiene(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	testPy := pyHistoryCommon + `
+cases = [
+    ({"type": "USER_INPUT", "content": "<CONTEXT_SUMMARY>\nsecret summary\n</CONTEXT_SUMMARY>"}, None),
+    ({"type": "USER_INPUT", "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nping\n</SYSTEM_MESSAGE>"}, None),
+    ({"type": "USER_INPUT", "content": "<CONTEXT_SUMMARY>\nold\n</CONTEXT_SUMMARY>\n<SYSTEM_MESSAGE>\nmsg\n</SYSTEM_MESSAGE>"}, None),
+    ({"type": "USER_INPUT", "content": "<CONTEXT_SUMMARY>\nold\n</CONTEXT_SUMMARY>\n<USER_REQUEST>Keep <SYSTEM_MESSAGE> literal</USER_REQUEST>"}, ("user", "Keep <SYSTEM_MESSAGE> literal")),
+    ({"type": "USER_INPUT", "content": "<ADDITIONAL_METADATA>t</ADDITIONAL_METADATA><USER_SETTINGS_CHANGE>m</USER_SETTINGS_CHANGE>Plain prompt"}, ("user", "Plain prompt")),
+]
+for idx, (obj, want) in enumerate(cases):
+    got = extract_agy_line(obj)
+    if got != want:
+        raise AssertionError(f"case {idx}: got {got!r}, want {want!r}")
+print("OK")
+`
+	out, err := exec.Command("python3", "-I", "-c", testPy).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "OK" {
+		t.Fatalf("extract_agy_line hygiene test failed: %v (%s)", err, string(out))
+	}
+}
