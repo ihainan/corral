@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -662,6 +663,32 @@ func canConfirmApprovalFromLog(req logReceiptConfirmReq) bool {
 	}
 }
 
+func (s *Server) execConvoLocateLive(ctx context.Context, sess *term.Session, pane string) (convoLocated, error) {
+	if sess == nil || sess.Client() == nil {
+		return convoLocated{}, errors.New("no ssh client")
+	}
+	mode := sess.CurrentPersistence()
+	tmuxName := sess.CurrentTmuxSession()
+	locCmd := convoLocateCommand(mode, tmuxName, pane)
+	if mode == "tmux" {
+		boundID := sess.CurrentTmuxSessionID()
+		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
+		if boundSock == "" || !isValidTmuxSocket(boundSock) {
+			boundSock = tmuxSocketOf(sess)
+		}
+		if pane != "" || boundID != "" || boundSrv != "" || boundSock != "" {
+			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, pane)
+		}
+	}
+	lctx, lcancel := context.WithTimeout(ctx, 3*time.Second)
+	defer lcancel()
+	res, err := sshx.Exec(lctx, sess.Client(), locCmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	if err != nil {
+		return convoLocated{}, err
+	}
+	return parseConvoLocate(string(res.Out)), nil
+}
+
 // verifyReceiptLiveProc re-checks AFTER log reading completes that the session
 // is still running and (when expectedPID > 0) that the foreground agent process
 // PID and start time have not changed.
@@ -716,43 +743,30 @@ func (s *Server) verifyReceiptLiveProc(ctx context.Context, req logReceiptConfir
 				return false
 			}
 		}
-		// P1-02: Re-verify the live OpenCode session has not switched in-place
-		// inside the same running process (PID/Start unchanged).
+		// P1-02 / Round 3: Require positive foreground OpenCode session proof;
+		// never fall back to cached session when SQLite callcheck fails.
 		dbPath := strings.TrimSpace(req.logPath)
 		if dbPath == "" {
 			dbPath = strings.TrimSpace(req.cursor.ocDBPath)
 		}
-		var snapPtr *convo.OpenCodeCallCheckSnapshot
-		if dbPath != "" && ocSessionID.MatchString(req.agentSession) {
-			if snap, err := s.ocCallCheck(ctx, req.sess, dbPath, req.agentSession, ""); err == nil && snap.Found {
-				snapPtr = &snap
-			}
+		if dbPath == "" || !ocSessionID.MatchString(req.agentSession) {
+			return false
 		}
-		return s.verifyOpenCodeHerdrSessionLive(ctx, req.sess, req.socket, req.pane, req.agentSession, snapPtr)
+		snap, err := s.ocCallCheck(ctx, req.sess, dbPath, req.agentSession, "")
+		if err != nil || !snap.Found {
+			return false
+		}
+		return s.verifyOpenCodeHerdrSessionLive(ctx, req.sess, req.socket, req.pane, req.agentSession, &snap)
 	}
 	if req.sess.Client() == nil {
 		return false
 	}
-	mode := req.sess.CurrentPersistence()
-	tmuxName := req.sess.CurrentTmuxSession()
-	locCmd := convoLocateCommand(mode, tmuxName, req.pane)
-	if mode == "tmux" {
-		boundID := req.sess.CurrentTmuxSessionID()
-		boundSrv, boundSock := req.sess.CurrentTmuxServerIdentity()
-		if boundSock == "" || !isValidTmuxSocket(boundSock) {
-			boundSock = tmuxSocketOf(req.sess)
-		}
-		if req.pane != "" || boundID != "" || boundSrv != "" || boundSock != "" {
-			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, req.pane)
-		}
-	}
 	lctx, lcancel := context.WithTimeout(ctx, 3*time.Second)
 	defer lcancel()
-	res, err := sshx.Exec(lctx, req.sess.Client(), locCmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	l, err := s.execConvoLocateLive(lctx, req.sess, req.pane)
 	if err != nil {
 		return false
 	}
-	l := parseConvoLocate(string(res.Out))
 	if l.noProc {
 		return true
 	}
@@ -763,8 +777,21 @@ func (s *Server) verifyReceiptLiveProc(ctx context.Context, req logReceiptConfir
 		p := l.procs[i]
 		if p.pid == req.expectedPID && p.start == req.expectedStart && p.fg {
 			if req.agentKind == "opencode" {
-				liveSID, why, ocErr := s.ocSessionOfInteractive(lctx, req.sess, &p, req.pane, l, true)
-				return ocErr == nil && why == "" && liveSID == req.agentSession
+				dbPath := strings.TrimSpace(req.logPath)
+				if dbPath == "" {
+					dbPath = strings.TrimSpace(req.cursor.ocDBPath)
+				}
+				if dbPath == "" {
+					dbPath = strings.TrimSpace(p.log)
+				}
+				if dbPath == "" || !ocSessionID.MatchString(req.agentSession) {
+					return false
+				}
+				snap, ocErr := s.ocCallCheck(lctx, req.sess, dbPath, req.agentSession, "")
+				if ocErr != nil || !snap.Found {
+					return false
+				}
+				return s.verifyOpenCodeTmuxSessionLive(lctx, req.sess, req.pane, req.agentSession, &p, l, &snap)
 			}
 			return true
 		}

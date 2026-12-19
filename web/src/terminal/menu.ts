@@ -1620,6 +1620,19 @@ function extractOpenCodeBottomSidebarCard(lines: string[]): string[] | null {
   return block
 }
 
+function isOpenCodeStandardEscFooter(s: string): boolean {
+  const low = s.trim().toLowerCase()
+  return (
+    low === 'esc to cancel' ||
+    low === 'enter to confirm · esc to cancel' ||
+    low === 'enter to select · esc to cancel'
+  )
+}
+
+function isOpenCodeSidebarPathLine(s: string): boolean {
+  return s.startsWith('~/') || s.startsWith('/')
+}
+
 // openCodeNumberedMenu mirrors Go's parseOpenCodeNumberedMenu for OpenCode's
 // ┃-framed numbered question/choice menus.
 function openCodeNumberedMenu(
@@ -1635,13 +1648,21 @@ function openCodeNumberedMenu(
     let bEnd = block.length
     if (bEnd === 0 || !block[bEnd - 1].trim()) return null
     if (block[bEnd - 1].trimStart().startsWith('╹▀')) return null
-    if (isOpenCodePathFooter(block[bEnd - 1].trim())) {
+    if (isOpenCodeSidebarPathLine(block[bEnd - 1].trim())) {
       bEnd--
       if (bEnd > 0 && !block[bEnd - 1].trim()) bEnd--
       if (bEnd === 0 || !block[bEnd - 1].trim()) return null
     }
+    const footerTrim = block[bEnd - 1].trim()
+    const isKeyHint = isOpenCodeKeyHintFooter(footerTrim)
+    if (!isKeyHint && !isOpenCodeStandardEscFooter(footerTrim)) return null
+    let prev = bEnd - 2
+    while (prev >= 0 && !block[prev].trim()) prev--
+    if (prev < 0) return null
+    const prevTrim = block[prev].trim()
+    if (isOpenCodeKeyHintFooter(prevTrim) || isOpenCodeStandardEscFooter(prevTrim)) return null
     const work = block.slice(0, bEnd)
-    if (isOpenCodeKeyHintFooter(work[bEnd - 1])) {
+    if (isKeyHint) {
       work[bEnd - 1] = 'Enter to select · Esc to cancel'
     }
     const m = menuAt(work, false, false, undefined, false, true, false)
@@ -1661,7 +1682,7 @@ export function choices(text: string, agent?: string): Choice[] {
     const oc = openCodeHorizontalMenu(text)
     if (oc) return oc.out
     const plain = text.replace(/\x00/g, '').replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '')
-    const num = openCodeNumberedMenu(plain.split('\n'), false)
+    const num = openCodeNumberedMenu(plain.split('\n'), true)
     return num ? num.out : []
   }
   if (agent !== 'codex') {

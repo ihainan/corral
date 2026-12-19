@@ -499,17 +499,179 @@ if mode == 'callcheck':
                 target = {'found': True, 'session_id': sid, 'message_id': mid, 'part_id': pid, 'call_id': cid, 'tool': tool, 'status': status, 'error': err_s, 'time_updated': tu, 'reverted': cc_part_reverted(mid, 0, pid, None), 'aborted': cc_msg_aborted(tmd, False)}
                 break
     newer_sid = ''
-    if sess_dir and sess_updated > 0:
+    sess_title = r[0] if isinstance(r[0], str) else ''
+    dir_sids = set()
+    title_sids = set()
+    if sess_dir:
         for t in ('session_v2', 'session'):
+            if c.execute("select 1 from sqlite_master where type = 'table' and name = ?", (t,)).fetchone() is None:
+                continue
+            tcols = {row[1] for row in c.execute('PRAGMA table_info(' + t + ')')}
+            arch_w = ' and (time_archived is null or time_archived = 0)' if 'time_archived' in tcols else ''
             try:
-                nr = c.execute('select id, time_updated from ' + t + ' where directory = ? and parent_id is null and id != ? and time_updated > ? order by time_updated desc limit 1', (sess_dir, sid, sess_updated)).fetchone()
+                for sr in c.execute('select id, title, time_updated from ' + t + ' where directory = ? and parent_id is null' + arch_w, (sess_dir,)):
+                    if not sr or not isinstance(sr[0], str) or not sr[0]:
+                        continue
+                    dir_sids.add(sr[0])
+                    if sess_title and isinstance(sr[1], str) and sr[1] == sess_title:
+                        title_sids.add(sr[0])
+                    if sess_updated > 0 and sr[0] != sid and num(sr[2]) > sess_updated:
+                        if not newer_sid:
+                            newer_sid = sr[0]
             except sqlite3.OperationalError:
                 continue
-            if nr and isinstance(nr[0], str) and nr[0]:
-                newer_sid = nr[0]
+    def cc_other_session_open(osid, is_v2_other):
+        if is_v2_other:
+            orow = c.execute('select revert from session_v2 where id = ?', (osid,)).fetchone()
+            if not orow:
+                return False
+            try:
+                orv = json.loads(orow[0]) if orow[0] else None
+            except ValueError:
+                orv = None
+            orv_msg = orv.get('messageID') if isinstance(orv, dict) and isinstance(orv.get('messageID'), str) else ''
+            orv_part = orv.get('partID') if isinstance(orv, dict) and isinstance(orv.get('partID'), str) else ''
+            orv_seq = 0
+            orv_part_ord = None
+            if orv_msg:
+                oo = c.execute('select seq from session_message where id = ? and session_id = ?', (orv_msg, osid)).fetchone()
+                if oo and num(oo[0]) > 0:
+                    orv_seq = oo[0]
+                if orv_part:
+                    sp_cols_o = {row[1] for row in c.execute('PRAGMA table_info(session_part)')}
+                    sel_pid_o = 'id' if 'id' in sp_cols_o else 'null'
+                    for opr in c.execute('select ordinal, ' + sel_pid_o + ', data from session_part where session_id = ? and message_id = ? order by ordinal', (osid, orv_msg)):
+                        oord = num(opr[0])
+                        opid = opr[1] if isinstance(opr[1], str) else ''
+                        if opid and opid == orv_part:
+                            orv_part_ord = oord
+                            break
+                        try:
+                            opd = json.loads(opr[2]) if opr[2] else {}
+                        except ValueError:
+                            opd = {}
+                        if isinstance(opd, dict) and opd.get('id') == orv_part:
+                            orv_part_ord = oord
+                            break
+            last_om = None
+            for om in c.execute("select id, type, seq, data from session_message where session_id = ? and type in ('user', 'assistant') order by seq desc, time_created desc, id desc", (osid,)):
+                mseq = num(om[2])
+                if orv_msg and ((orv_seq > 0 and mseq > 0 and mseq > orv_seq) or (orv_seq == 0 and om[0] > orv_msg) or (om[0] == orv_msg and not orv_part)):
+                    continue
+                last_om = om
                 break
-    sess_title = r[0] if isinstance(r[0], str) else ''
-    res_obj = {'k': 'cc', 'sc': sc, 'sid': sid, 'found': True, 'title': sess_title[:256], 'dir': sess_dir[:1024], 'aborted': aborted, 'last_role': last_role, 'parts': parts_out}
+            if not last_om or last_om[1] != 'assistant':
+                return False
+            try:
+                omd = json.loads(last_om[3]) if last_om[3] else {}
+            except ValueError:
+                omd = {}
+            if cc_msg_aborted(omd, True):
+                return False
+            sp_cols_o = {row[1] for row in c.execute('PRAGMA table_info(session_part)')}
+            sel_pid_o = 'id' if 'id' in sp_cols_o else 'null'
+            sel_typ_o = 'type' if 'type' in sp_cols_o else 'null'
+            has_open = False
+            for opr in c.execute('select ordinal, ' + sel_typ_o + ', ' + sel_pid_o + ', data from session_part where session_id = ? and message_id = ? order by ordinal', (osid, last_om[0])):
+                oord = num(opr[0])
+                opid = opr[2] if isinstance(opr[2], str) else ''
+                try:
+                    opd = json.loads(opr[3]) if opr[3] else {}
+                except ValueError:
+                    opd = {}
+                if not isinstance(opd, dict):
+                    continue
+                odata_id = opd.get('id') if isinstance(opd.get('id'), str) else ''
+                if orv_msg and orv_part and last_om[0] == orv_msg:
+                    if (opid and opid >= orv_part) or (odata_id and odata_id == orv_part) or (orv_part_ord is not None and oord >= orv_part_ord):
+                        continue
+                opt = opd.get('type') if isinstance(opd.get('type'), str) else (opr[1] if isinstance(opr[1], str) else '')
+                if opt == 'tool':
+                    ost = opd.get('state') if isinstance(opd.get('state'), dict) else {}
+                    if ost.get('status') in ('pending', 'running'):
+                        has_open = True
+                elif opt == 'step-finish':
+                    has_open = False
+                elif opt in ('text', 'reasoning'):
+                    if isinstance(opd.get('text'), str) and bool(opd['text'].strip()) and not opd.get('synthetic') and not opd.get('ignored'):
+                        has_open = False
+            return has_open
+        orow = c.execute('select revert from session where id = ?', (osid,)).fetchone()
+        if not orow:
+            return False
+        try:
+            orv = json.loads(orow[0]) if orow[0] else None
+        except ValueError:
+            orv = None
+        orv_msg = orv.get('messageID') if isinstance(orv, dict) and isinstance(orv.get('messageID'), str) else ''
+        orv_part = orv.get('partID') if isinstance(orv, dict) and isinstance(orv.get('partID'), str) else ''
+        last_om = None
+        for om in c.execute('select id, data from message where session_id = ? order by time_created desc, id desc', (osid,)):
+            if orv_msg and (om[0] > orv_msg or (om[0] == orv_msg and not orv_part)):
+                continue
+            last_om = om
+            break
+        if not last_om:
+            return False
+        try:
+            omd = json.loads(last_om[1]) if last_om[1] else {}
+        except ValueError:
+            omd = {}
+        if not isinstance(omd, dict) or omd.get('role') != 'assistant' or cc_msg_aborted(omd, False):
+            return False
+        has_open = False
+        for opr in c.execute('select id, data from part where session_id = ? and message_id = ? order by id', (osid, last_om[0])):
+            opid = opr[0] if isinstance(opr[0], str) else ''
+            if orv_msg and orv_part and last_om[0] == orv_msg and opid and opid >= orv_part:
+                continue
+            try:
+                opd = json.loads(opr[1]) if opr[1] else {}
+            except ValueError:
+                opd = {}
+            if not isinstance(opd, dict):
+                continue
+            opt = opd.get('type') if isinstance(opd.get('type'), str) else ''
+            if opt == 'tool':
+                ost = opd.get('state') if isinstance(opd.get('state'), dict) else {}
+                if ost.get('status') in ('pending', 'running'):
+                    has_open = True
+            elif opt == 'step-finish':
+                has_open = False
+            elif opt in ('text', 'reasoning'):
+                if isinstance(opd.get('text'), str) and bool(opd['text'].strip()) and not opd.get('synthetic') and not opd.get('ignored'):
+                    has_open = False
+        return has_open
+    other_open = []
+    seen_other = set()
+    if c.execute("select 1 from sqlite_master where type = 'table' and name = 'session_part'").fetchone() is not None and c.execute("select 1 from sqlite_master where type = 'table' and name = 'session_v2'").fetchone() is not None:
+        v2cols = {row[1] for row in c.execute('PRAGMA table_info(session_v2)')}
+        v2arch = ' and (s.time_archived is null or s.time_archived = 0)' if 'time_archived' in v2cols else ''
+        try:
+            for cand in c.execute("select distinct p.session_id from session_part p join session_v2 s on s.id = p.session_id where p.session_id != ? and (p.data like '%\"pending\"%' or p.data like '%\"running\"%')" + v2arch + ' limit 16', (sid,)):
+                osid = cand[0] if cand and isinstance(cand[0], str) else ''
+                if osid and osid not in seen_other and cc_other_session_open(osid, True):
+                    seen_other.add(osid)
+                    other_open.append(osid)
+                    if len(other_open) >= 8:
+                        break
+        except sqlite3.OperationalError:
+            pass
+    if len(other_open) < 8 and c.execute("select 1 from sqlite_master where type = 'table' and name = 'part'").fetchone() is not None and c.execute("select 1 from sqlite_master where type = 'table' and name = 'session'").fetchone() is not None:
+        v1cols = {row[1] for row in c.execute('PRAGMA table_info(session)')}
+        v1arch = ' and (s.time_archived is null or s.time_archived = 0)' if 'time_archived' in v1cols else ''
+        try:
+            for cand in c.execute("select distinct p.session_id from part p join session s on s.id = p.session_id where p.session_id != ? and (p.data like '%\"pending\"%' or p.data like '%\"running\"%')" + v1arch + ' limit 16', (sid,)):
+                osid = cand[0] if cand and isinstance(cand[0], str) else ''
+                if osid and osid not in seen_other and cc_other_session_open(osid, False):
+                    seen_other.add(osid)
+                    other_open.append(osid)
+                    if len(other_open) >= 8:
+                        break
+        except sqlite3.OperationalError:
+            pass
+    res_obj = {'k': 'cc', 'sc': sc, 'sid': sid, 'found': True, 'title': sess_title[:256], 'dir': sess_dir[:1024], 'dir_session_count': len(dir_sids), 'title_match_count': len(title_sids), 'aborted': aborted, 'last_role': last_role, 'parts': parts_out}
+    if other_open:
+        res_obj['other_open_tool_sids'] = other_open
     if newer_sid:
         res_obj['newer_sid'] = newer_sid
     if target is not None:
@@ -967,6 +1129,15 @@ type ocContest struct {
 	open  bool
 	ended int64 // (unix ms, the host's clock; 0 until it is read)
 	seen  int64 // (each time it is seen contested: an end read before that is not its end)
+}
+
+func (c *ocContests) isOpen(key string) bool {
+	if c == nil || key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.m[key].open
 }
 
 // note says the folder is contested now, or not; it returns when the last

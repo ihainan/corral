@@ -6464,7 +6464,7 @@ front_or_exit 3
 # (waiting: what the file says now, its status and what for.)
 waiting() {
   if [ -n "$ocreply" ]; then
-    st=waiting wf=permission
+    st=waiting wf="permission prompt"
     return 0
   fi
   if [ -n "$oc" ]; then
@@ -8035,6 +8035,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// 409 agent_changed when a Codex thread is bound by pane title. Where that
 	// look does not tell it for sure: the scan, as before.)
 	var front *convoProc
+	var l convoLocated
 	if codexFrontAction(what) && sess.CurrentPersistence() == "herdr" {
 		tFast := time.Now()
 		front = s.codexFront(ctx, sess, socket, b.Pane)
@@ -8054,7 +8055,6 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			plan = planHerdrFastLocate(pi, b.Pane, hp, hasPane)
 		}
 		wantSID := s.herdrWantSID(sess, b.Pane)
-		var l convoLocated
 		if sess.CurrentPersistence() == "tmux" {
 			s.ensureTmuxTarget(ctx, sess)
 		}
@@ -8473,7 +8473,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	if what == "screen" {
 		release := turn
 		turn = func() {} // (the screen read gives it back, once it has ended on the host)
-		s.convoScreen(w, ctx, sess, b.Pane, socket, front.agent, front.log, front.sid, front.cwd, front.pid, front.start, &outcome, &reason, release)
+		s.convoScreenWithLocate(w, ctx, sess, b.Pane, socket, front.agent, front.log, front.sid, front.cwd, front.pid, front.start, l, &outcome, &reason, release)
 		return
 	}
 	if what == "panel_screen" {
@@ -8878,7 +8878,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						writeApprovalTerminalOnly(w)
 						return
 					}
-					if sess.CurrentPersistence() == "herdr" && !s.verifyOpenCodeHerdrSessionLive(ctx, sess, socket, b.Pane, sid, &ocInitSnap) {
+					liveSessOK := false
+					if sess.CurrentPersistence() == "herdr" {
+						liveSessOK = s.verifyOpenCodeHerdrSessionLive(ctx, sess, socket, b.Pane, sid, &ocInitSnap)
+					} else {
+						liveSessOK = s.verifyOpenCodeTmuxSessionLive(ctx, sess, b.Pane, sid, front, l, &ocInitSnap)
+					}
+					if !liveSessOK {
 						ended.Done()
 						reason = "agent_changed"
 						writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this OpenCode session")
@@ -9186,8 +9192,25 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 								if !s.verifyOpenCodeHerdrSessionLive(vctx, sess, socket, b.Pane, sid, &snap2) {
 									return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
 								}
-							} else if snap2.NewerSessionID != "" {
-								return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							} else {
+								freshLoc, lerr := s.execConvoLocateLive(vctx, sess, b.Pane)
+								if lerr != nil {
+									return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+								}
+								if freshLoc.paneOther || freshLoc.paneMissing {
+									return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+								}
+								var liveProc *convoProc
+								for i := range freshLoc.procs {
+									p := freshLoc.procs[i]
+									if p.pid == front.pid && p.start == front.start && p.fg && p.agent == "opencode" {
+										liveProc = &p
+										break
+									}
+								}
+								if (!freshLoc.noProc && liveProc == nil) || !s.verifyOpenCodeTmuxSessionLive(vctx, sess, b.Pane, sid, liveProc, freshLoc, &snap2) {
+									return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+								}
 							}
 							chk1, _ := convo.VerifyOpenCodeCallPendingV2(snap1, expectedID, finalAnsi)
 							chk2, _ := convo.VerifyOpenCodeCallPendingV2(snap2, expectedID, finalAnsi)

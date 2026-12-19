@@ -124,17 +124,32 @@ func TestOpenCodeResolveAndVerifyV2(t *testing.T) {
 		})
 	}
 
-	// 5. >= 2 parallel active calls: disambiguated by screen command vs ambiguous fail-closed.
-	snapDisambig := OpenCodeCallCheckSnapshot{
+	// 5. >= 2 parallel active calls: ALWAYS fail-closed InstanceAmbiguous (even
+	// when commands differ or when one tool is a different dialog kind!).
+	snapParallelDistinct := OpenCodeCallCheckSnapshot{
 		Schema: "v25", SessionID: "ses_par", Found: true, LastRole: "assistant",
 		Parts: []OpenCodeCallPart{
 			{Type: "tool", CallID: "call_a", Tool: "shell", Status: "running", TimeUpdated: 100, Command: "echo other"},
 			{Type: "tool", CallID: "call_b", Tool: "shell", Status: "running", TimeUpdated: 101, Command: "touch perm-probe"},
 		},
 	}
-	md, _ := ResolveOpenCodeCallV2(snapDisambig, ansiAllow)
-	if md.Status != InstanceOK || md.CallID != "call_b" {
-		t.Fatalf("disambiguated parallel calls = %+v, want InstanceOK call_b", md)
+	md, _ := ResolveOpenCodeCallV2(snapParallelDistinct, ansiAllow)
+	if md.Status != InstanceAmbiguous || len(md.Candidates) != 2 {
+		t.Fatalf("parallel distinct calls = %+v, want unconditional InstanceAmbiguous", md)
+	}
+
+	// Mixed dialog kinds (1 bash + 1 question) must ALSO fail closed
+	// InstanceAmbiguous before dialog-kind filtering!
+	snapParallelMixed := OpenCodeCallCheckSnapshot{
+		Schema: "v25", SessionID: "ses_par_mix", Found: true, LastRole: "assistant",
+		Parts: []OpenCodeCallPart{
+			{Type: "tool", CallID: "call_bash", Tool: "bash", Status: "running", TimeUpdated: 100, Command: "touch perm-probe"},
+			{Type: "tool", CallID: "call_q", Tool: "question", Status: "running", TimeUpdated: 101},
+		},
+	}
+	mmix, _ := ResolveOpenCodeCallV2(snapParallelMixed, ansiAllow)
+	if mmix.Status != InstanceAmbiguous || len(mmix.Candidates) != 2 {
+		t.Fatalf("parallel mixed-kind calls = %+v, want unconditional InstanceAmbiguous", mmix)
 	}
 
 	snapAmbig := OpenCodeCallCheckSnapshot{
@@ -273,7 +288,6 @@ func TestCheckOpenCodePartOutcome(t *testing.T) {
 		"Cancelled by user",
 		"Canceled by user",
 		"rejected",
-		"denied",
 		"dismissed",
 	} {
 		out := CheckOpenCodePartOutcome(OpenCodePartState{
@@ -302,6 +316,8 @@ func TestCheckOpenCodePartOutcome(t *testing.T) {
 	}
 	for _, osErr := range []string{
 		"Command failed with exit code 1",
+		"Permission denied",
+		"Access denied",
 		"EACCES: permission denied, open /project/results.log",
 		"bash: ./deploy.sh: Permission denied",
 		"sh: 1: /root/secret: Permission denied",
@@ -319,12 +335,11 @@ func TestCheckOpenCodePartOutcome(t *testing.T) {
 }
 
 func TestOpenCodeRound2Regressions(t *testing.T) {
-	// P1-01: Historical scrollback above the active card must NEVER satisfy
-	// parallel call disambiguation, multi-line commands must match all lines in
-	// order, empty commands never match, and root a.go never matches pkg/a.go.
-	t.Run("P1-01_active_card_only_disambiguation", func(t *testing.T) {
+	// Round 3 Fix #4: ALL >= 2 concurrent OpenCode active tail tool calls fail
+	// closed unconditionally with InstanceAmbiguous (including wrapped command
+	// prefix overlap, multi-line commands, path edits, and mixed tool kinds).
+	t.Run("R3-04_unconditional_ambiguous_for_parallel_calls", func(t *testing.T) {
 		scrollbackAndActive := "  ┃  $ echo old-scrollback-cmd\n  ┃  old-scrollback-cmd\n\n" + ocTestPermAnsi("Allow once")
-		// Call A is only in historical scrollback; Call B has empty/incomplete command -> must fail closed InstanceAmbiguous!
 		snapScroll := OpenCodeCallCheckSnapshot{
 			Schema: "v25", SessionID: "ses_r2p101", Found: true, LastRole: "assistant",
 			Parts: []OpenCodeCallPart{
@@ -333,24 +348,24 @@ func TestOpenCodeRound2Regressions(t *testing.T) {
 			},
 		}
 		if m, _ := ResolveOpenCodeCallV2(snapScroll, scrollbackAndActive); m.Status != InstanceAmbiguous {
-			t.Fatalf("scrollback command must not win disambiguation: got %+v, want InstanceAmbiguous", m)
+			t.Fatalf("parallel calls must fail closed InstanceAmbiguous: got %+v", m)
 		}
 
-		// Multi-line command: a single interior line match must NOT disambiguate.
-		multiCardPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ set -e\n  ┃  echo step2\n  ┃  rm -f target.tmp\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
-		multiCardAnsi := strings.Replace(multiCardPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
-		snapMulti := OpenCodeCallCheckSnapshot{
-			Schema: "v25", SessionID: "ses_r2p101m", Found: true, LastRole: "assistant",
+		// Wrapped prefix overlap: A="git status", B="git status --short --untracked-files=all".
+		wrappedPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ git status --short --untracked-fi\n  ┃  les=all\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+		wrappedAnsi := strings.Replace(wrappedPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
+		snapWrap := OpenCodeCallCheckSnapshot{
+			Schema: "v25", SessionID: "ses_r3wrap", Found: true, LastRole: "assistant",
 			Parts: []OpenCodeCallPart{
-				{Type: "tool", CallID: "call_wrong_multi", Tool: "shell", Status: "running", TimeUpdated: 100, Command: "set -e\necho step2\nrm -f other.tmp"},
-				{Type: "tool", CallID: "call_exact_multi", Tool: "shell", Status: "running", TimeUpdated: 101, Command: "set -e\necho step2\nrm -f target.tmp"},
+				{Type: "tool", CallID: "call_short_cmd", Tool: "shell", Status: "running", TimeUpdated: 100, Command: "git status"},
+				{Type: "tool", CallID: "call_long_cmd", Tool: "shell", Status: "running", TimeUpdated: 101, Command: "git status --short --untracked-files=all"},
 			},
 		}
-		if m, _ := ResolveOpenCodeCallV2(snapMulti, multiCardAnsi); m.Status != InstanceOK || m.CallID != "call_exact_multi" {
-			t.Fatalf("multi-line disambiguation = %+v, want InstanceOK call_exact_multi", m)
+		if m, _ := ResolveOpenCodeCallV2(snapWrap, wrappedAnsi); m.Status != InstanceAmbiguous {
+			t.Fatalf("wrapped parallel calls must fail closed InstanceAmbiguous: got %+v", m)
 		}
 
-		// Path boundary: root "a.go" must NOT match "pkg/a.go".
+		// Edit parallel calls must also fail closed InstanceAmbiguous.
 		editCardPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  Edit pkg/a.go\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
 		editCardAnsi := strings.Replace(editCardPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
 		snapPath := OpenCodeCallCheckSnapshot{
@@ -360,47 +375,72 @@ func TestOpenCodeRound2Regressions(t *testing.T) {
 				{Type: "tool", CallID: "call_pkg_a", Tool: "edit", Status: "running", TimeUpdated: 101, Paths: []string{"pkg/a.go"}},
 			},
 		}
-		if m, _ := ResolveOpenCodeCallV2(snapPath, editCardAnsi); m.Status != InstanceOK || m.CallID != "call_pkg_a" {
-			t.Fatalf("path boundary disambiguation = %+v, want InstanceOK call_pkg_a", m)
+		if m, _ := ResolveOpenCodeCallV2(snapPath, editCardAnsi); m.Status != InstanceAmbiguous {
+			t.Fatalf("parallel edit calls must fail closed InstanceAmbiguous: got %+v", m)
 		}
 	})
 
-	// P1-05: Trailing blank gap + newly-starting "  ┃" card or dangling empty "  ┃" must fail closed.
-	t.Run("P1-05_trailing_new_card_sidebar_guard", func(t *testing.T) {
-		withNewCard := ocTestAskScreen + "\n\n  ┃\n"
-		if rd := CheckDialogReady("opencode", withNewCard); rd.Ready {
-			t.Fatalf("trailing new-card ┃ must NOT be ready: %+v", rd)
-		}
-		if m, ok := ParseChoiceMenuFor("opencode", withNewCard); ok {
-			t.Fatalf("ParseChoiceMenuFor must reject trailing new-card ┃: %+v", m)
-		}
-		danglingBar := "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃\n"
-		if rd := CheckDialogReady("opencode", danglingBar); rd.Ready {
-			t.Fatalf("dangling empty ┃ without path footer must NOT be ready: %+v", rd)
+	// P1-05 & R3-08: Trailing blank gap + newly-starting "  ┃" card, dangling
+	// empty "  ┃", extra non-path line below footer, and duplicate footer must
+	// all fail closed in both CheckDialogReady and ParseChoiceMenuFor.
+	t.Run("P1-05_R3-08_sidebar_footer_strictness", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			scr  string
+		}{
+			{"trailing_new_card", ocTestAskScreen + "\n\n  ┃\n"},
+			{"dangling_bar", "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃\n"},
+			{"extra_rule_below_footer", "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  ───────────\n"},
+			{"duplicate_footer", "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  enter confirm\n"},
+		} {
+			if rd := CheckDialogReady("opencode", tc.scr); rd.Ready {
+				t.Fatalf("%s: CheckDialogReady must NOT be ready: %+v", tc.name, rd)
+			}
+			if m, ok := ParseChoiceMenuFor("opencode", tc.scr); ok {
+				t.Fatalf("%s: ParseChoiceMenuFor must reject: %+v", tc.name, m)
+			}
 		}
 	})
 
-	// P1-08: Multi-question intermediate step detection & distinct step keys.
-	t.Run("P1-08_opencode_multi_question_steps", func(t *testing.T) {
+	// P1-08 & R3-07: Multi-question intermediate step detection ("Question 1 of 2",
+	// "Choose color 1/2", "enter select" / "enter next") & distinct step keys.
+	t.Run("P1-08_R3-07_opencode_multi_question_steps", func(t *testing.T) {
 		q1Next := "  ┃  Question 1 of 2\n  ┃  Pick environment?\n  ┃  ❯ 1. Staging\n  ┃    2. Prod\n  ┃\n  ┃  ↑↓ select  enter next  esc dismiss\n  ┃                                   ~/proj\n"
-		q2Submit := "  ┃  Question 2 of 2\n  ┃  Confirm rollout?\n  ┃  ❯ 1. Yes\n  ┃    2. No\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n"
-		rd1 := CheckDialogReady("opencode", q1Next)
+		q1FracSelect := "  ┃  Choose color 1/2\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter select  esc dismiss\n  ┃                                   ~/proj\n"
+		q1SelectOnly := "  ┃  Choose color\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter select  esc dismiss\n  ┃                                   ~/proj\n"
+		q2Submit := "  ┃  Choose color 2/2\n  ┃  Confirm rollout?\n  ┃  ❯ 1. Yes\n  ┃    2. No\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n"
+		pathNotFrac := "  ┃  Edit src/1/2/foo.go?\n  ┃  ❯ 1. Yes\n  ┃    2. No\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n"
+		for _, tc := range []struct {
+			name string
+			scr  string
+		}{
+			{"q1_next", q1Next},
+			{"q1_frac_select", q1FracSelect},
+			{"q1_enter_select", q1SelectOnly},
+		} {
+			rd := CheckDialogReady("opencode", tc.scr)
+			if !rd.Ready {
+				t.Fatalf("%s must be ready: %+v", tc.name, rd)
+			}
+			if IsDialogFinalSubmitAction("opencode", rd, []string{"enter"}, "") {
+				t.Fatalf("%s Enter must NOT be a final submit action", tc.name)
+			}
+			if IsDialogFinalSubmitAction("opencode", rd, []string{"1"}, "") {
+				t.Fatalf("%s digit must NOT be a final submit action", tc.name)
+			}
+			if !IsDialogFinalSubmitAction("opencode", rd, []string{"esc"}, "") {
+				t.Fatalf("%s Esc dismiss MUST be a final submit action", tc.name)
+			}
+		}
 		rd2 := CheckDialogReady("opencode", q2Submit)
-		if !rd1.Ready || !rd2.Ready {
-			t.Fatalf("expected both Q1 and Q2 ready: rd1=%+v rd2=%+v", rd1, rd2)
+		if !rd2.Ready || !IsDialogFinalSubmitAction("opencode", rd2, []string{"enter"}, "") {
+			t.Fatalf("Q2/2 Enter submit MUST be a final submit action: %+v", rd2)
 		}
-		if IsDialogFinalSubmitAction("opencode", rd1, []string{"enter"}, "") {
-			t.Fatal("Q1/2 Enter must NOT be a final submit action")
+		rdPath := CheckDialogReady("opencode", pathNotFrac)
+		if !rdPath.Ready || !IsDialogFinalSubmitAction("opencode", rdPath, []string{"enter"}, "") {
+			t.Fatalf("path src/1/2/foo.go with enter submit must NOT be misclassified as intermediate: %+v", rdPath)
 		}
-		if IsDialogFinalSubmitAction("opencode", rd1, []string{"1"}, "") {
-			t.Fatal("Q1/2 digit must NOT be a final submit action")
-		}
-		if !IsDialogFinalSubmitAction("opencode", rd1, []string{"esc"}, "") {
-			t.Fatal("Q1/2 Esc dismiss MUST be a final submit action")
-		}
-		if !IsDialogFinalSubmitAction("opencode", rd2, []string{"enter"}, "") {
-			t.Fatal("Q2/2 Enter submit MUST be a final submit action")
-		}
+		rd1 := CheckDialogReady("opencode", q1Next)
 		sk1 := DialogStepKey("opencode", rd1)
 		sk2 := DialogStepKey("opencode", rd2)
 		if sk1 == "" || sk2 == "" || sk1 == sk2 {

@@ -4131,7 +4131,11 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 				} else if ac, derr := herdrDialWaitFn(ctx, sess.Client(), s.herdrSocks.get(sess.ID), 2*time.Second); derr == nil {
 					if aScr, aPlain, _, aerr := readHerdrOpenCodeANSI(ctx, ac, pane); aerr == nil && aScr != "" {
 						evalScreen = aScr
+						aText, _, aCut := screenOf([]byte(aPlain))
+						text, cut = aText, aCut
 						digest = ocV2ScreenDigest(aPlain, aScr)
+						resp["text"] = text
+						resp["cut"] = cut
 						resp["digest"] = digest
 						if m, ok := convo.ParseChoiceMenuFor("opencode", aScr); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
 							ocFocusedChoice = m.Options[m.Selected].Target

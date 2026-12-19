@@ -1412,6 +1412,7 @@ export function InlineReply({
   const hookHint =
     target.host && asksFromScreen({ agent: target.agent, logAsks, screen: screen?.text, drawn: !!fromScreen || !!reviewId, version: agentVersion }) ? <AskHookHint hostId={target.host.id} hostName={target.host.name} /> : null
   const ocLiveOnly = target.agent === 'opencode' && !!target.live && !screen?.instance_id
+  const ocV2BoundReady = target.agent === 'opencode' && Boolean(screen?.instance_id) && opts.length > 0
   const structured =
     !ocLiveOnly &&
     !!screen &&
@@ -1566,6 +1567,7 @@ export function InlineReply({
   // half drawn when first read turns back into the card without a 3s lag.)
   const liveNow =
     !readonlyApproval &&
+    !ocV2BoundReady &&
     ((needScreen && !!target.live && !structured) || serverScreenNotReady) &&
     !failed &&
     sent === null &&
@@ -1607,7 +1609,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = !readonlyApproval && !serverScreenNotReady && needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -1953,7 +1955,7 @@ export function InlineReply({
                 />
               )
             }
-            if (dv || nonToolStartup) return null
+            if (dv || nonToolStartup || ocV2BoundReady) return null
             return (
               <form
                 className="convo-ask-text"

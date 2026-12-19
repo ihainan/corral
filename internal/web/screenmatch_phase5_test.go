@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -41,7 +42,11 @@ func p5MakeOCV25DB(t *testing.T, sid string, parts []map[string]any, revertJSON 
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("no python3")
 	}
-	db := filepath.Join(t.TempDir(), "opencode.db")
+	ocDir := filepath.Join(t.TempDir(), "opencode")
+	if err := os.MkdirAll(ocDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(ocDir, "opencode.db")
 	partsJSON, err := json.Marshal(parts)
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +76,11 @@ func p5MakeOCV1DB(t *testing.T, sid string, parts []map[string]any, revertJSON s
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("no python3")
 	}
-	db := filepath.Join(t.TempDir(), "opencode.db")
+	ocDir := filepath.Join(t.TempDir(), "opencode")
+	if err := os.MkdirAll(ocDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(ocDir, "opencode.db")
 	partsJSON, err := json.Marshal(parts)
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +109,11 @@ func p5MakeOCV2024DB(t *testing.T, sid string) string {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("no python3")
 	}
-	db := filepath.Join(t.TempDir(), "opencode.db")
+	ocDir := filepath.Join(t.TempDir(), "opencode")
+	if err := os.MkdirAll(ocDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(ocDir, "opencode.db")
 	py := `import sqlite3, sys, json
 db, sid = sys.argv[1], sys.argv[2]
 c = sqlite3.connect(db)
@@ -978,6 +991,408 @@ c.commit()`, callID, sid)
 		scr := env.admin.do("GET", env.base+"screen", nil).json()
 		if ro, _ := scr["approval_readonly"].(bool); !ro || scr["approval_readonly_reason"] != "missing_call_id" {
 			t.Fatalf("part-level reverted screen = %+v, want approval_readonly=true missing_call_id", scr)
+		}
+	})
+}
+
+func TestScreenMatchPhase5Round3Regressions(t *testing.T) {
+	// R3-01: End-to-end POST /conversation/screen + POST /conversation/reply
+	// executing the REAL convoGatedCommand shell script via sh over fake SSH
+	// for OpenCode v25 horizontal permission (Right+Enter AND single-key
+	// Escape) and numbered question (Down+Enter).
+	t.Run("R3-01_conversation_screen_and_reply_real_oreply_gate", func(t *testing.T) {
+		sid := "ses_p5r3oreply"
+		callPerm := "call_r3_perm_1"
+		callEsc := "call_r3_esc_1"
+		callAsk := "call_r3_ask_1"
+		db := p5MakeOCV25DB(t, sid, []map[string]any{
+			{
+				"type": "tool", "id": callPerm, "name": "shell",
+				"state":         map[string]any{"status": "running", "input": map[string]any{"command": "touch perm-probe"}},
+				"_time_updated": 200,
+			},
+		}, "")
+		h := newHarness(t, func(c *config.Config) {
+			c.ScreenMatchV2 = true
+			c.ApprovalReceipts = true
+		})
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.panes = []any{map[string]any{
+			"pane_id":       "w1:p1",
+			"agent":         "opencode",
+			"agent_status":  "blocked",
+			"terminal_id":   "term-oc-r3",
+			"agent_session": map[string]any{"agent": "opencode", "value": sid},
+		}}
+		hd.agents = hd.panes
+
+		stateDir := t.TempDir()
+		ansiFile := filepath.Join(stateDir, "ansi.txt")
+		plainFile := filepath.Join(stateDir, "plain.txt")
+		keysLog := filepath.Join(stateDir, "keys.log")
+		writeScreens := func(ansi, plain string) {
+			if err := os.WriteFile(ansiFile, []byte(ansi), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(plainFile, []byte(plain), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeScreens(p5OCPermAnsi("Allow once"), p5OCPermPlain)
+
+		// Fake `herdr` CLI invoked by real convoGatedCommand + convoColorScreenForSession.
+		// Place under stateDir/.local/bin and set HOME=stateDir because host
+		// scripts prepend "$HOME/.local/bin" ahead of $PATH.
+		binDir := filepath.Join(stateDir, ".local", "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fakeHerdrBin := filepath.Join(binDir, "herdr")
+		herdrScript := `#!/bin/sh
+if [ "$1" = "pane" ] && [ "$2" = "read" ]; then
+  case "$*" in
+    *"--format ansi"*) cat ` + filepath.Join(stateDir, "ansi.txt") + ` ;;
+    *) cat ` + filepath.Join(stateDir, "plain.txt") + ` ;;
+  esac
+  exit 0
+fi
+if [ "$1" = "pane" ] && [ "$2" = "send-keys" ]; then
+  shift 3
+  printf '%s\n' "$*" >> ` + keysLog + `
+  case "$*" in
+    *right*)
+      python3 -c 'import sys; p=open(sys.argv[1]).read(); open(sys.argv[1],"w").write(p.replace("\x1b[7mAllow once\x1b[0m","Allow once").replace("Always allow","\x1b[7mAlways allow\x1b[0m",1))' ` + ansiFile + `
+      ;;
+    *down*)
+      python3 -c 'import sys; p=open(sys.argv[1]).read(); p2=p.replace("❯ 1. Red","  1. Red").replace("  2. Blue","❯ 2. Blue"); open(sys.argv[1],"w").write(p2); open(sys.argv[2],"w").write(p2)' ` + ansiFile + ` ` + plainFile + `
+      ;;
+  esac
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(fakeHerdrBin, []byte(herdrScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		locateOut := func() string {
+			return "panetty=/dev/pts/1\x00" +
+				"pid=701\nstart=801\nprocstart=801\nfg=1\nsid=" + convoNoSession + "\nlog=" + db + "\ncwd=/proj\nagent=opencode\nanc=50:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=" + hd.path + "\ntty=/dev/pts/1\x00"
+		}
+
+		sshSrv := h.sshServer(t.TempDir())
+		sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			if cmd == herdr.KeysCommand {
+				return noHerdrConfig
+			}
+			if cmd == herdr.DiscoverCommand {
+				return func(ch ssh.Channel) {
+					b, _ := json.Marshal(map[string]any{"sessions": []any{map[string]any{"name": "default", "default": true, "running": true, "socket_path": hd.path}}})
+					_, _ = ch.Write(b)
+					ch.CloseWrite()
+					time.Sleep(20 * time.Millisecond)
+					ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+				}
+			}
+			if strings.Contains(cmd, "python3") && strings.Contains(cmd, "sqlite3") {
+				return func(ch ssh.Channel) {
+					out, err := exec.Command("sh", "-c", cmd).Output()
+					if len(out) > 0 {
+						_, _ = ch.Write(out)
+					}
+					ch.CloseWrite()
+					if err != nil {
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+					} else {
+						ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					}
+				}
+			}
+			if strings.Contains(cmd, "corral-send-") || strings.Contains(cmd, "herdr pane read") {
+				// Run real convoGatedCommand and real screen-capture shell commands with fake herdr on PATH.
+				return func(ch ssh.Channel) {
+					runCmd := strings.Replace(cmd, "front() {", "front() { return 0;", 1)
+					c := exec.Command("sh", "-c", runCmd)
+					c.Env = append(os.Environ(), "HOME="+stateDir, "PATH="+binDir+":"+os.Getenv("PATH"))
+					out, err := c.CombinedOutput()
+					if len(out) > 0 {
+						_, _ = ch.Write(out)
+					}
+					ch.CloseWrite()
+					code := uint32(0)
+					if err != nil {
+						if ee, ok := err.(*exec.ExitError); ok {
+							code = uint32(ee.ExitCode())
+						} else {
+							code = 1
+						}
+					}
+					ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{code}))
+				}
+			}
+			if strings.Contains(cmd, "/proc/self/stat") {
+				// Locate command.
+				return func(ch ssh.Channel) {
+					_, _ = ch.Write([]byte(locateOut()))
+					ch.CloseWrite()
+					ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+				}
+			}
+			return nil
+		})
+
+		r := admin.do("POST", "/api/hosts", map[string]any{
+			"name": "oc-convo-box", "address": "127.0.0.1", "port": sshSrv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "herdr",
+		})
+		mustStatus(t, r, 201, "create host")
+		r = admin.do("POST", "/api/sessions", map[string]any{"host_id": int64(r.json()["id"].(float64))})
+		mustStatus(t, r, 201, "open session")
+		sessID := r.json()["id"].(string)
+		eventually(t, "herdr discovered", func() bool { return h.srv.herdrSocks.get(sessID) == hd.path })
+
+		pane := herdr.Pane{
+			ID:           "w1:p1",
+			Agent:        "opencode",
+			AgentStatus:  herdr.StatusBlocked,
+			TerminalID:   "term-oc-r3",
+			AgentSession: &herdr.AgentSessionInfo{Agent: "opencode", Value: sid},
+		}
+		h.srv.herdrSocks.setServer(sessID, "p5-r3-convo", 1, func() (*herdr.Snapshot, time.Time) {
+			return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
+		}, nil)
+		h.srv.herdrSocks.setSids(sessID, &herdr.Snapshot{Panes: []herdr.Pane{pane}})
+		me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+		sess, err := h.srv.terms.Get(me, sessID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := h.srv.convos.get(convoStateKey(sess, "w1:p1"))
+		st.mu.Lock()
+		st.agent = "opencode"
+		st.sid = sid
+		st.log = db
+		st.bind = &convoBind{Pane: "w1:p1", TerminalID: "term-oc-r3", PID: 701, Start: 801, Session: sid, Agent: "opencode"}
+		ocParser := convo.NewOpenCode()
+		ocParser.Feed([]byte(`{"k":"s","title":"Phase5","busy":true,"sc":"v25"}` + "\n"))
+		st.parser = ocParser
+		st.mu.Unlock()
+
+		notifyTimingMu.Lock()
+		prevProbe := herdrReplyProbeHook
+		herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+			return herdrClaudeProbeResult{probed: true, scanAt: time.Now(), otherFGAgent: "opencode", otherFGPID: 701, otherFGStart: 801}, true
+		}
+		notifyTimingMu.Unlock()
+		t.Cleanup(func() {
+			notifyTimingMu.Lock()
+			herdrReplyProbeHook = prevProbe
+			notifyTimingMu.Unlock()
+		})
+
+		// 1. Horizontal permission: POST /conversation/screen -> POST /conversation/reply (Right + Enter).
+		scrRes := admin.do("POST", "/api/sessions/"+sessID+"/conversation/screen", map[string]any{
+			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
+		})
+		mustStatus(t, scrRes, 200, "conversation/screen perm")
+		scrJ := scrRes.json()
+		if scrJ["instance_id"] != callPerm {
+			t.Fatalf("conversation/screen instance_id = %v, want %q (resp=%+v)", scrJ["instance_id"], callPerm, scrJ)
+		}
+		digPerm, _ := scrJ["digest"].(string)
+		repPerm := admin.do("POST", "/api/sessions/"+sessID+"/conversation/reply", map[string]any{
+			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
+			"digest": digPerm, "instance_id": callPerm, "keys": []string{"right", "enter"}, "choice": "Always allow",
+		})
+		mustStatus(t, repPerm, 200, "conversation/reply Right+Enter via real oreply gate")
+		rawKeys, _ := os.ReadFile(keysLog)
+		if !strings.Contains(string(rawKeys), "right") || !strings.Contains(string(rawKeys), "enter") {
+			t.Fatalf("expected right + enter sent through oreply gate, got %q", string(rawKeys))
+		}
+
+		// 2. Single-key Escape on horizontal permission: must pass real oreply gate (no 409 not_waiting / screen_changed).
+		p5ExecSQL(t, db, `import sqlite3, sys, json
+c = sqlite3.connect(sys.argv[1])
+d = {'type':'tool','id':sys.argv[2],'name':'shell','state':{'status':'running','input':{'command':'touch perm-probe'}}}
+c.execute('update session_part set call_id = ?, data = ?, time_updated = 300 where session_id = ? and ordinal = 0', (sys.argv[2], json.dumps(d), sys.argv[3]))
+c.commit()`, callEsc, sid)
+		writeScreens(p5OCPermAnsi("Allow once"), p5OCPermPlain)
+		_ = os.WriteFile(keysLog, nil, 0o600)
+		scrEsc := admin.do("POST", "/api/sessions/"+sessID+"/conversation/screen", map[string]any{
+			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
+		})
+		mustStatus(t, scrEsc, 200, "conversation/screen esc")
+		digEsc, _ := scrEsc.json()["digest"].(string)
+		repEsc := admin.do("POST", "/api/sessions/"+sessID+"/conversation/reply", map[string]any{
+			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
+			"digest": digEsc, "instance_id": callEsc, "keys": []string{"esc"},
+		})
+		mustStatus(t, repEsc, 200, "conversation/reply single-key Escape via real oreply gate")
+		rawKeys, _ = os.ReadFile(keysLog)
+		if !strings.Contains(string(rawKeys), "esc") {
+			t.Fatalf("expected esc sent through oreply gate, got %q", string(rawKeys))
+		}
+
+		// 3. Numbered question: Down + Enter via real oreply gate -> "2. Blue".
+		p5ExecSQL(t, db, `import sqlite3, sys, json
+c = sqlite3.connect(sys.argv[1])
+d = {'type':'tool','id':sys.argv[2],'name':'question','state':{'status':'pending','input':{'questions':[{'question':'Which color should we pick?'}]}}}
+c.execute('update session_part set call_id = ?, data = ?, time_updated = 400 where session_id = ? and ordinal = 0', (sys.argv[2], json.dumps(d), sys.argv[3]))
+c.commit()`, callAsk, sid)
+		writeScreens(p5OCAskScreen, p5OCAskScreen)
+		_ = os.WriteFile(keysLog, nil, 0o600)
+		scrAsk := admin.do("POST", "/api/sessions/"+sessID+"/conversation/screen", map[string]any{
+			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
+		})
+		mustStatus(t, scrAsk, 200, "conversation/screen question")
+		digAsk, _ := scrAsk.json()["digest"].(string)
+		repAsk := admin.do("POST", "/api/sessions/"+sessID+"/conversation/reply", map[string]any{
+			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
+			"digest": digAsk, "instance_id": callAsk, "keys": []string{"down", "enter"}, "choice": "2. Blue",
+		})
+		mustStatus(t, repAsk, 200, "conversation/reply Down+Enter question via real oreply gate")
+		rawKeys, _ = os.ReadFile(keysLog)
+		if !strings.Contains(string(rawKeys), "down") || !strings.Contains(string(rawKeys), "enter") {
+			t.Fatalf("expected down + enter sent through oreply gate, got %q", string(rawKeys))
+		}
+	})
+
+	// R3-03: Torn-read guard — unlabeled Herdr pane fallback must rebuild resp["text"]
+	// from the same verified ANSI snapshot as resp["ansi_text"] / digest / instance_id.
+	t.Run("R3-03_torn_read_text_matches_ansi_snapshot", func(t *testing.T) {
+		sid := "ses_p5r3torn01"
+		callID := "call_r3_torn_1"
+		db := p5MakeOCV25DB(t, sid, []map[string]any{
+			{
+				"type": "tool", "id": callID, "name": "shell",
+				"state":         map[string]any{"status": "running", "input": map[string]any{"command": "touch perm-probe"}},
+				"_time_updated": 200,
+			},
+		}, "")
+		oldDialogPlain := strings.Replace(p5OCPermPlain, "touch perm-probe", "echo stale-dialog-A", 1)
+		newDialogAnsi := p5OCPermAnsi("Allow once")
+		env := setupP5OCHerdr(t, true, true, "v25", sid, db, oldDialogPlain, 570, 670)
+		// Configure fakeHerdr so the initial plain ReadPane (unlabeled pane)
+		// returns oldDialogPlain while the subsequent ReadPaneANSI reads return
+		// newDialogAnsi (simulating dialog flip between reads).
+		readCount := 0
+		env.hd.mu.Lock()
+		env.hd.onRead = func(source string) string {
+			readCount++
+			if readCount == 1 {
+				return oldDialogPlain
+			}
+			return newDialogAnsi
+		}
+		env.hd.mu.Unlock()
+		unlabeled := herdr.Pane{
+			ID:           "w1:p1",
+			Agent:        "",
+			AgentStatus:  herdr.StatusBlocked,
+			TerminalID:   "term-oc-p5",
+			AgentSession: &herdr.AgentSessionInfo{Agent: "opencode", Value: sid},
+		}
+		env.hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "", "agent_status": "blocked", "terminal_id": "term-oc-p5", "agent_session": map[string]any{"agent": "opencode", "value": sid}}},
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "", "agent_status": "blocked", "terminal_id": "term-oc-p5", "agent_session": map[string]any{"agent": "opencode", "value": sid}}},
+		)
+		env.h.srv.herdrSocks.setServer(env.id, "p5-r3-torn", 2, func() (*herdr.Snapshot, time.Time) {
+			return &herdr.Snapshot{Panes: []herdr.Pane{unlabeled}}, time.Now()
+		}, nil)
+		scr := env.admin.do("GET", env.base+"screen", nil).json()
+		if scr["instance_id"] != callID {
+			t.Fatalf("torn-read screen instance_id = %v, want %q (scr=%+v)", scr["instance_id"], callID, scr)
+		}
+		txt, _ := scr["text"].(string)
+		if !strings.Contains(txt, "touch perm-probe") || strings.Contains(txt, "stale-dialog-A") {
+			t.Fatalf("resp[text] suffered torn read: got %q, want touch perm-probe without stale-dialog-A", txt)
+		}
+	})
+
+	// R3-05: Positive foreground OpenCode session proof against switching to an
+	// older existing session (newer_sid == ""), plus DB error fail-closed in
+	// verifyReceiptLiveProc.
+	t.Run("R3-05_positive_foreground_session_proof", func(t *testing.T) {
+		sidA := "ses_p5r3proofA"
+		sidB := "ses_p5r3proofB"
+		callID := "call_r3_proof_1"
+		db := p5MakeOCV25DB(t, sidA, []map[string]any{
+			{
+				"type": "tool", "id": callID, "name": "shell",
+				"state":         map[string]any{"status": "running", "input": map[string]any{"command": "touch perm-probe"}},
+				"_time_updated": 200,
+			},
+		}, "")
+		// Insert an OLDER session ses_B (time_updated=100 < 900) in the same directory
+		// '/proj' so newer_sid is EMPTY while dir_session_count == 2!
+		p5ExecSQL(t, db, `import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("update session_v2 set title = 'AuthFix' where id = ?", (sys.argv[2],))
+c.execute("insert into session_v2 (id, parent_id, directory, title, revert, time_created, time_updated, time_idle, time_busy) values (?, null, '/proj', 'OlderTask', '', 50, 100, 100, 0)", (sys.argv[3],))
+c.commit()`, sidA, sidB)
+
+		env := setupP5OCHerdr(t, true, true, "v25", sidA, db, p5OCPermAnsi("Allow once"), 571, 671)
+		// Strip agent_session and pane title from live Herdr snapshot (simulating
+		// service mode / missing agent_session where TUI could have switched to older ses_B).
+		noProofPane := herdr.Pane{
+			ID:          "w1:p1",
+			Agent:       "opencode",
+			AgentStatus: herdr.StatusBlocked,
+			TerminalID:  "term-oc-p5",
+			Title:       "OC | OpenCode", // generic placeholder — not a positive proof!
+		}
+		env.hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-p5", "terminal_title_stripped": "OC | OpenCode"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-p5", "terminal_title_stripped": "OC | OpenCode"}},
+		)
+		env.h.srv.herdrSocks.setServer(env.id, "p5-r3-proof", 2, func() (*herdr.Snapshot, time.Time) {
+			return &herdr.Snapshot{Panes: []herdr.Pane{noProofPane}}, time.Now()
+		}, nil)
+
+		// 1. Multi-session dir without agent_session or unique title -> fail closed!
+		scrNoProof := env.admin.do("GET", env.base+"screen", nil).json()
+		if ro, _ := scrNoProof["approval_readonly"].(bool); !ro || scrNoProof["approval_readonly_reason"] != "missing_call_id" {
+			t.Fatalf("multi-session without positive proof must fail closed: %+v", scrNoProof)
+		}
+		// verifyReceiptLiveProc must also return false!
+		if env.h.srv.verifyReceiptLiveProc(context.Background(), logReceiptConfirmReq{
+			sess: env.sess, isHerdr: true, socket: env.hd.path, pane: "w1:p1",
+			agentKind: "opencode", agentSession: sidA, logPath: db,
+			expectedPID: 571, expectedStart: 671,
+		}) {
+			t.Fatal("verifyReceiptLiveProc must return false without positive foreground session proof")
+		}
+
+		// 2. With unique live terminal title "OC | AuthFix" (title_match_count == 1) -> binds cleanly!
+		titledPane := noProofPane
+		titledPane.Title = "OC | AuthFix"
+		env.hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-p5", "terminal_title_stripped": "OC | AuthFix"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-p5", "terminal_title_stripped": "OC | AuthFix"}},
+		)
+		env.h.srv.herdrSocks.setServer(env.id, "p5-r3-proof", 3, func() (*herdr.Snapshot, time.Time) {
+			return &herdr.Snapshot{Panes: []herdr.Pane{titledPane}}, time.Now()
+		}, nil)
+		scrTitled := env.admin.do("GET", env.base+"screen", nil).json()
+		if scrTitled["instance_id"] != callID {
+			t.Fatalf("unique OC | AuthFix title proof must bind instance_id=%q, got %+v", callID, scrTitled)
+		}
+		if !env.h.srv.verifyReceiptLiveProc(context.Background(), logReceiptConfirmReq{
+			sess: env.sess, isHerdr: true, socket: env.hd.path, pane: "w1:p1",
+			agentKind: "opencode", agentSession: sidA, logPath: db,
+			expectedPID: 571, expectedStart: 671,
+		}) {
+			t.Fatal("verifyReceiptLiveProc must succeed with unique OC | AuthFix title proof")
+		}
+
+		// 3. DB error in verifyReceiptLiveProc must fail closed (never fall back to cache)!
+		if env.h.srv.verifyReceiptLiveProc(context.Background(), logReceiptConfirmReq{
+			sess: env.sess, isHerdr: true, socket: env.hd.path, pane: "w1:p1",
+			agentKind: "opencode", agentSession: sidA, logPath: filepath.Join(t.TempDir(), "nonexistent.db"),
+			expectedPID: 571, expectedStart: 671,
+		}) {
+			t.Fatal("verifyReceiptLiveProc must return false on DB query error")
 		}
 	})
 }

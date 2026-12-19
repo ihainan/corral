@@ -46,16 +46,19 @@ type OpenCodePartState struct {
 // OpenCodeCallCheckSnapshot is the compact JSON payload produced by the host
 // read-only SQLite `callcheck` query for OpenCode 2.5+ (`v25`) and 1.x (`v1`).
 type OpenCodeCallCheckSnapshot struct {
-	Schema         string             `json:"sc"`
-	SessionID      string             `json:"sid"`
-	Found          bool               `json:"found"`
-	Title          string             `json:"title,omitempty"`
-	Dir            string             `json:"dir,omitempty"`
-	NewerSessionID string             `json:"newer_sid,omitempty"`
-	Aborted        bool               `json:"aborted,omitempty"`
-	LastRole       string             `json:"last_role,omitempty"`
-	Parts          []OpenCodeCallPart `json:"parts,omitempty"`
-	Target         *OpenCodePartState `json:"target,omitempty"`
+	Schema            string             `json:"sc"`
+	SessionID         string             `json:"sid"`
+	Found             bool               `json:"found"`
+	Title             string             `json:"title,omitempty"`
+	Dir               string             `json:"dir,omitempty"`
+	NewerSessionID    string             `json:"newer_sid,omitempty"`
+	DirSessionCount   int                `json:"dir_session_count,omitempty"`
+	TitleMatchCount   int                `json:"title_match_count,omitempty"`
+	OtherOpenToolSIDs []string           `json:"other_open_tool_sids,omitempty"`
+	Aborted           bool               `json:"aborted,omitempty"`
+	LastRole          string             `json:"last_role,omitempty"`
+	Parts             []OpenCodeCallPart `json:"parts,omitempty"`
+	Target            *OpenCodePartState `json:"target,omitempty"`
 }
 
 // OpenCodeInstanceMatch is the resolved v2 call-ID binding result for an
@@ -73,9 +76,9 @@ type OpenCodeInstanceMatch struct {
 var (
 	ocQuestionStepProgressRe = regexp.MustCompile(`(?i)(?:\bquestions?\s+|\()(\d+)\s*(?:/|of)\s*(\d+)\b`)
 	ocQuestionStepBareRe     = regexp.MustCompile(`(?i)^\s*(?:step\s+|q\s*)?(\d+)\s*(?:/|of)\s*(\d+)\b`)
-	ocIntermediateFooterRe   = regexp.MustCompile(`(?i)\benter\s+(?:next|continue)\b`)
+	ocQuestionFractionRe     = regexp.MustCompile(`(\d+)\s*/\s*(\d+)`)
+	ocIntermediateFooterRe   = regexp.MustCompile(`(?i)\benter\s+(?:next|continue|select)\b`)
 	ocFinalSubmitFooterRe    = regexp.MustCompile(`(?i)\benter\s+(?:submit|confirm)\b`)
-	ocCardPathTokenRe        = regexp.MustCompile(`(?:^|[\s"'(\[])((?:\.{0,2}/)?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+|[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,12})(?:$|[\s"')\].,:;])`)
 )
 
 func isOpenCodeQuestionTool(toolName string) bool {
@@ -87,13 +90,34 @@ func isOpenCodeQuestionTool(toolName string) bool {
 	}
 }
 
-func isOpenCodeShellTool(toolName string) bool {
-	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "bash", "shell":
+func isPathOrIdentByte(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '/', '.', '\\', '_', '-':
 		return true
 	default:
 		return false
 	}
+}
+
+func lineHasIntermediateQuestionFraction(line string) bool {
+	for _, idx := range ocQuestionFractionRe.FindAllStringSubmatchIndex(line, -1) {
+		start, end := idx[0], idx[1]
+		if start > 0 && isPathOrIdentByte(line[start-1]) {
+			continue
+		}
+		if end < len(line) && isPathOrIdentByte(line[end]) {
+			continue
+		}
+		cur, err1 := strconv.Atoi(line[idx[2]:idx[3]])
+		total, err2 := strconv.Atoi(line[idx[4]:idx[5]])
+		if err1 == nil && err2 == nil && cur >= 1 && total > 1 && total <= 20 && cur < total {
+			return true
+		}
+	}
+	return false
 }
 
 func isOpenCodeIntermediateQuestionStep(rd DialogReadiness) bool {
@@ -121,10 +145,13 @@ func isOpenCodeIntermediateQuestionStep(rd DialogReadiness) bool {
 			if m := re.FindStringSubmatch(line); m != nil {
 				cur, err1 := strconv.Atoi(m[1])
 				total, err2 := strconv.Atoi(m[2])
-				if err1 == nil && err2 == nil && cur >= 1 && total > 1 && cur < total {
+				if err1 == nil && err2 == nil && cur >= 1 && total > 1 && total <= 20 && cur < total {
 					return true
 				}
 			}
+		}
+		if lineHasIntermediateQuestionFraction(line) {
+			return true
 		}
 	}
 	return false
@@ -156,15 +183,19 @@ func isOpenCodeOSExecutionError(low string) bool {
 
 // IsOpenCodeRejectedResult reports whether an OpenCode tool error string
 // represents an explicit user rejection/denial/dismissal of a permission or
-// question prompt (never an OS/command execution failure such as EACCES).
+// question prompt (never an OS/command execution failure such as bare
+// "Permission denied", "Access denied", or EACCES).
 func IsOpenCodeRejectedResult(errText string) bool {
 	low := strings.ToLower(strings.TrimSpace(errText))
 	if low == "" || isOpenCodeOSExecutionError(low) {
 		return false
 	}
+	if low == "permission denied" || low == "access denied" {
+		return false
+	}
 	switch low {
-	case "rejected", "denied", "dismissed", "declined", "cancelled", "canceled",
-		"permission rejected", "permission denied":
+	case "rejected", "dismissed", "declined", "cancelled", "canceled",
+		"permission rejected", "question dismissed":
 		return true
 	}
 	return strings.Contains(low, "rejected permission") ||
@@ -248,234 +279,26 @@ func OpenCodeActiveTailTools(snap OpenCodeCallCheckSnapshot) []OpenCodeCallPart 
 	return tail
 }
 
-// extractOpenCodeActiveCardBody extracts ONLY the body lines belonging to the
-// bottommost active OpenCode dialog card (never any scrollback above the card
-// boundary, and never the option/button/footer rows at or below the menu row).
-func extractOpenCodeActiveCardBody(rawScreen string, rd DialogReadiness) string {
-	if !rd.Ready || rd.Menu == nil {
-		return ""
-	}
-	plain := cleanMenuScreen(rawScreen)
-	if strings.TrimSpace(plain) == "" {
-		return ""
-	}
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	if block, hasSidebar := extractOpenCodeBottomSidebarCard(lines); hasSidebar {
-		// Determine where the active option/button row starts inside block.
-		limit := len(block)
-		if rd.Menu.Kind == "opencode_horizontal" {
-			// Walk bottom-up inside block to find the horizontal button bar.
-			for i := len(block) - 1; i >= 0; i-- {
-				row := strings.TrimSpace(block[i])
-				if row == "" || isOpenCodePathFooter(row) || isOpenCodeKeyHintFooter(row) {
-					continue
-				}
-				hits := 0
-				for _, opt := range rd.Menu.Options {
-					if opt.Label != "" && strings.Contains(row, opt.Label) {
-						hits++
-					}
-				}
-				if hits >= 2 {
-					limit = i
-					break
-				}
-			}
-		} else if rd.Menu.MenuTop >= 0 && rd.Menu.MenuTop < len(block) {
-			limit = rd.Menu.MenuTop
-		}
-		var out []string
-		for _, l := range block[:limit] {
-			if t := strings.TrimSpace(l); t != "" {
-				out = append(out, t)
-			}
-		}
-		return strings.Join(out, "\n")
-	}
-	return strings.TrimSpace(rd.Menu.Subject)
-}
-
-func isShellTokenBoundaryByte(b byte) bool {
-	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
-		return false
-	}
-	switch b {
-	case '_', '-', '/', '.', '$':
-		return false
-	default:
-		return true
-	}
-}
-
-func tokenAppearsWithShellBoundary(haystack, tok string) bool {
-	if tok == "" || haystack == "" {
-		return false
-	}
-	for off := 0; off < len(haystack); {
-		idx := strings.Index(haystack[off:], tok)
-		if idx < 0 {
-			return false
-		}
-		start := off + idx
-		end := start + len(tok)
-		leftOK := start == 0 || isShellTokenBoundaryByte(haystack[start-1])
-		rightOK := end == len(haystack) || isShellTokenBoundaryByte(haystack[end])
-		if leftOK && rightOK {
-			return true
-		}
-		off = start + 1
-	}
-	return false
-}
-
-func stripPromptDollarPrefix(line string) string {
-	t := strings.TrimSpace(line)
-	if strings.HasPrefix(t, "$ ") {
-		return strings.TrimSpace(t[2:])
-	}
-	return t
-}
-
-func openCodeCommandMatchesCard(cmd, cardBody string) bool {
-	var cmdLines []string
-	for _, raw := range strings.Split(cmd, "\n") {
-		if t := collapseStepWhitespace(raw); t != "" {
-			cmdLines = append(cmdLines, t)
-		}
-	}
-	if len(cmdLines) == 0 {
-		return false
-	}
-	var cardLines []string
-	for _, raw := range strings.Split(cardBody, "\n") {
-		if t := collapseStepWhitespace(stripPromptDollarPrefix(raw)); t != "" {
-			cardLines = append(cardLines, t)
-		}
-	}
-	if len(cardLines) == 0 {
-		return false
-	}
-	if len(cmdLines) == 1 {
-		want := cmdLines[0]
-		for _, cl := range cardLines {
-			if cl == want || tokenAppearsWithShellBoundary(cl, want) {
-				return true
-			}
-		}
-		normCard := strings.Join(cardLines, " ")
-		return tokenAppearsWithShellBoundary(normCard, want)
-	}
-	// Multi-line command: require ALL non-empty command lines to appear
-	// consecutively in order inside the active card body (never a single
-	// interior line).
-	for i := 0; i+len(cmdLines) <= len(cardLines); i++ {
-		if cardLines[i] != cmdLines[0] {
-			continue
-		}
-		allMatch := true
-		for j := 1; j < len(cmdLines); j++ {
-			if cardLines[i+j] != cmdLines[j] {
-				allMatch = false
-				break
-			}
-		}
-		if allMatch {
-			return true
-		}
-	}
-	return false
-}
-
-func openCodePathsMatchCard(paths []string, cardBody string) bool {
-	if len(paths) == 0 || strings.TrimSpace(cardBody) == "" {
-		return false
-	}
-	normCard := strings.ReplaceAll(cardBody, `\`, `/`)
-	// First check git/patch headers via strict CodexPatchCallMatchesScreen.
-	if CodexPatchCallMatchesScreen(paths, normCard) {
-		// Double-check against explicit path tokens in cardBody so a relative
-		// root path "a.go" never matches "pkg/a.go" even outside diff headers.
-		var screenPaths []string
-		seen := make(map[string]struct{})
-		for _, m := range ocCardPathTokenRe.FindAllStringSubmatch(normCard, -1) {
-			sp := normalizePatchMatchPath(m[1])
-			if sp == "" {
-				continue
-			}
-			if _, dup := seen[sp]; !dup {
-				seen[sp] = struct{}{}
-				screenPaths = append(screenPaths, sp)
-			}
-		}
-		if len(screenPaths) > 0 {
-			for _, cp := range paths {
-				for _, sp := range screenPaths {
-					if patchPathMatchesScreenPath(cp, sp) {
-						return true
-					}
-				}
-			}
-			return false
-		}
-		return true
-	}
-	return false
-}
-
-func openCodePartMatchesCard(p OpenCodeCallPart, cardBody string) bool {
-	if strings.TrimSpace(cardBody) == "" {
-		return false
-	}
-	if isOpenCodeShellTool(p.Tool) {
-		// Shell/bash calls require a non-empty command that matches inside the
-		// active card body; empty/incomplete command inputs never match.
-		return openCodeCommandMatchesCard(p.Command, cardBody)
-	}
-	if strings.TrimSpace(p.Command) != "" {
-		return openCodeCommandMatchesCard(p.Command, cardBody)
-	}
-	if len(p.Paths) > 0 {
-		return openCodePathsMatchCard(p.Paths, cardBody)
-	}
-	if len(p.Questions) > 0 {
-		normCard := collapseStepWhitespace(cardBody)
-		for _, q := range p.Questions {
-			if nq := collapseStepWhitespace(q); nq != "" && strings.Contains(normCard, nq) {
-				return true
-			}
-		}
-		return false
-	}
-	if sum := collapseStepWhitespace(p.InputSummary); sum != "" {
-		return tokenAppearsWithPathBoundary(collapseStepWhitespace(cardBody), sum)
-	}
-	return false
-}
-
 // ResolveOpenCodeCallV2 resolves the authoritative verbatim pending OpenCode
 // tool call_id from snap against a ready OpenCode terminal screen (preserving
 // ANSI SGR for opencode_horizontal focus detection).
+//
+// Per screenmatch-design-v1 §2.3 Rule 3, whenever >= 2 concurrent active tail
+// tool calls exist (checked BEFORE dialog-kind filtering), this function
+// unconditionally fails closed with InstanceAmbiguous without attempting fuzzy
+// screen-text disambiguation.
 func ResolveOpenCodeCallV2(snap OpenCodeCallCheckSnapshot, rawScreen string) (OpenCodeInstanceMatch, DialogReadiness) {
 	rd := CheckDialogReady("opencode", rawScreen)
 	if !rd.Ready {
 		return OpenCodeInstanceMatch{Status: InstanceNotFound}, rd
 	}
 	active := OpenCodeActiveTailTools(snap)
-	if len(active) == 0 {
-		return OpenCodeInstanceMatch{Status: InstanceNotFound}, rd
-	}
-	var compat []OpenCodeCallPart
-	for _, p := range active {
-		if OpenCodeToolCompatibleWithDialog(p.Tool, rd) {
-			compat = append(compat, p)
-		}
-	}
-	switch len(compat) {
+	switch len(active) {
 	case 0:
 		return OpenCodeInstanceMatch{Status: InstanceNotFound}, rd
 	case 1:
-		p := compat[0]
-		if p.CallID == "" {
+		p := active[0]
+		if !OpenCodeToolCompatibleWithDialog(p.Tool, rd) || p.CallID == "" {
 			return OpenCodeInstanceMatch{Status: InstanceNotFound}, rd
 		}
 		return OpenCodeInstanceMatch{
@@ -487,26 +310,8 @@ func ResolveOpenCodeCallV2(snap OpenCodeCallCheckSnapshot, rawScreen string) (Op
 			TimeUpdated:  p.TimeUpdated,
 		}, rd
 	default:
-		cardBody := extractOpenCodeActiveCardBody(rawScreen, rd)
-		var matched []OpenCodeCallPart
-		for _, p := range compat {
-			if openCodePartMatchesCard(p, cardBody) {
-				matched = append(matched, p)
-			}
-		}
-		if len(matched) == 1 && matched[0].CallID != "" {
-			p := matched[0]
-			return OpenCodeInstanceMatch{
-				Status:       InstanceOK,
-				CallID:       p.CallID,
-				ToolName:     p.Tool,
-				Command:      p.Command,
-				InputSummary: p.InputSummary,
-				TimeUpdated:  p.TimeUpdated,
-			}, rd
-		}
-		cands := make([]string, 0, len(compat))
-		for _, p := range compat {
+		cands := make([]string, 0, len(active))
+		for _, p := range active {
 			cands = append(cands, p.CallID)
 		}
 		return OpenCodeInstanceMatch{

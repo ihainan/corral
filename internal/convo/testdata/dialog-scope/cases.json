@@ -643,6 +643,18 @@
     "screen": "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃    3. Type your own answer\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n\n  ┃\n"
   },
   {
+    "name": "negative_opencode_sidebar_numbered_extra_rule_below_footer",
+    "agent": "opencode",
+    "expect_ok": false,
+    "screen": "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  ───────────\n"
+  },
+  {
+    "name": "negative_opencode_sidebar_numbered_duplicate_footer",
+    "agent": "opencode",
+    "expect_ok": false,
+    "screen": "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  enter confirm\n"
+  },
+  {
     "name": "negative_agy_fake_menu_above_unreadable_bottom_two_cursors",
     "agent": "agy",
     "expect_ok": false,

@@ -135,59 +135,69 @@ func (s *Server) confirmHerdrOpenCodeScreenUnchanged(ctx context.Context, sess *
 	return true
 }
 
-// verifyOpenCodeHerdrSessionLive confirms in real time that the live OpenCode
-// pane on herdr has NOT switched to a different session inside the same
-// running process (same PID/Start): checks live herdr Snapshot (agent_session,
-// OSC "OC | <title>", pane presence), cached herdr/convo/locate state, and
-// (when herdr does not pin agent_session) that no newer top-level session in
-// the same directory superseded wantSID in SQLite.
+// verifyOpenCodeHerdrSessionLive requires positive foreground session proof
+// that the live OpenCode pane on herdr is still showing wantSID (and has NOT
+// switched in-place inside the same running process to an older or newer
+// session). Fails closed when snap is nil/not-found, when a fresh herdr
+// Snapshot cannot be read, on any conflicting metadata, or when NONE of the
+// three positive proofs holds:
+//  1. Fresh non-service herdr pane reports agent_session == wantSID; OR
+//  2. Fresh pane terminal title "OC | <title>" uniquely matches wantSID in dir
+//     (snap.Title == liveTitle && snap.TitleMatchCount == 1, no duplicate pane
+//     title in liveSnap); OR
+//  3. Sole-session-in-directory proof: no conflicting agent_session/title,
+//     !contested (no second OpenCode pane in dir), snap.Dir != "",
+//     snap.DirSessionCount == 1, len(snap.OtherOpenToolSIDs) == 0, and
+//     snap.NewerSessionID == "".
 func (s *Server) verifyOpenCodeHerdrSessionLive(ctx context.Context, sess *term.Session, socket, pane, wantSID string, snap *convo.OpenCodeCallCheckSnapshot) bool {
 	wantSID = normalizeRealSID(wantSID)
 	if s == nil || sess == nil || pane == "" || !ocSessionID.MatchString(wantSID) {
 		return false
 	}
-	var liveHP herdr.Pane
-	hasLiveHP := false
-	if socket != "" && sess.Client() != nil {
-		if hc, err := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); err == nil {
-			liveSnap, serr := hc.Snapshot(ctx)
-			_ = hc.Close()
-			if serr == nil && liveSnap != nil {
-				if p, ok := herdrPaneSnapshot(liveSnap, pane); ok {
-					liveHP, hasLiveHP = p, true
-				} else {
-					return false
-				}
-			}
-		}
+	if snap == nil || !snap.Found || (snap.Schema != "v25" && snap.Schema != "v1") || snap.SessionID != wantSID {
+		return false
+	}
+	if socket == "" || sess.Client() == nil {
+		return false
+	}
+	hc, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
+	if derr != nil {
+		return false
+	}
+	liveSnap, serr := hc.Snapshot(ctx)
+	_ = hc.Close()
+	if serr != nil || liveSnap == nil {
+		return false
+	}
+	liveHP, hasLiveHP := herdrPaneSnapshot(liveSnap, pane)
+	if !hasLiveHP {
+		return false
 	}
 	if curHP, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
-		if !hasLiveHP {
-			liveHP, hasLiveHP = curHP, true
-		} else {
-			if curSID := normalizeRealSID(agentSession(curHP)); curSID != "" && curSID != wantSID {
-				return false
-			}
-		}
-	}
-	hpSID := ""
-	if hasLiveHP {
-		if ag := canonicalAgentKind(liveHP.Agent); ag != "" && ag != "opencode" {
-			return false
-		}
-		hpSID = normalizeRealSID(agentSession(liveHP))
-		if hpSID != "" && hpSID != wantSID {
-			return false
-		}
-		if title, ok := ocTitleFromPane(liveHP.Title); ok && snap != nil && snap.Title != "" && title != snap.Title {
+		if curSID := normalizeRealSID(agentSession(curHP)); curSID != "" && curSID != wantSID {
 			return false
 		}
 	}
+	if ag := canonicalAgentKind(liveHP.Agent); ag != "" && ag != "opencode" {
+		return false
+	}
+	hpSID := normalizeRealSID(agentSession(liveHP))
+	if hpSID != "" && hpSID != wantSID {
+		return false
+	}
+	liveTitle, hasLiveTitle := ocTitleFromPane(liveHP.Title)
+	if hasLiveTitle && snap.Title != "" && liveTitle != snap.Title {
+		return false
+	}
+	isService := false
 	if st := s.peekConvoStateForPane(sess, pane); st != nil {
 		st.mu.Lock()
 		stSID := normalizeRealSID(st.sid)
 		if stSID == "" && st.bind != nil {
 			stSID = normalizeRealSID(st.bind.Session)
+		}
+		if st.ocService {
+			isService = true
 		}
 		st.mu.Unlock()
 		if stSID != "" && stSID != wantSID {
@@ -202,10 +212,89 @@ func (s *Server) verifyOpenCodeHerdrSessionLive(ctx context.Context, sess *term.
 			return false
 		}
 	}
-	if hpSID == "" && snap != nil && snap.NewerSessionID != "" {
+
+	// Proof 1: Fresh non-service herdr pane explicitly pins agent_session == wantSID.
+	if !isService && hpSID == wantSID {
+		return true
+	}
+
+	// Proof 2: Fresh unique "OC | <title>" in the pane matches snap.Title uniquely in dir.
+	if uniqueTitle, ok := ocPaneTitleFromHerdrSnap(liveSnap, pane, snap.Dir); ok &&
+		snap.Title != "" && uniqueTitle == snap.Title && snap.TitleMatchCount == 1 {
+		return true
+	}
+
+	// Proof 3: Sole non-archived top-level session in snap.Dir, uncontested, with
+	// no other session holding an open tool part.
+	if snap.Dir != "" && snap.DirSessionCount == 1 && len(snap.OtherOpenToolSIDs) == 0 && snap.NewerSessionID == "" {
+		contested := s.ocContested.isOpen(strconv.FormatInt(sess.HostID, 10) + "\x00" + snap.Dir)
+		if !contested {
+			seenPanes := map[string]bool{pane: true}
+			for _, list := range [][]herdr.Pane{liveSnap.Agents, liveSnap.Panes} {
+				for _, p := range list {
+					if p.ID == "" || seenPanes[p.ID] {
+						continue
+					}
+					seenPanes[p.ID] = true
+					if merged, ok := herdrPaneSnapshot(liveSnap, p.ID); ok {
+						p = merged
+					}
+					if canonicalAgentKind(p.Agent) != "opencode" {
+						continue
+					}
+					if pCwd := p.WorkCwd(); pCwd == snap.Dir || pCwd == "" {
+						contested = true
+						break
+					}
+				}
+				if contested {
+					break
+				}
+			}
+		}
+		if !contested {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyOpenCodeTmuxSessionLive requires positive foreground session proof for
+// a tmux OpenCode pane: either a live unique "OC | <title>" matching wantSID in
+// dir, or the sole-session-in-directory proof (uncontested, DirSessionCount==1,
+// no other open tool sessions). Fails closed whenever snap is nil/not-found.
+func (s *Server) verifyOpenCodeTmuxSessionLive(ctx context.Context, sess *term.Session, pane, wantSID string, front *convoProc, l convoLocated, snap *convo.OpenCodeCallCheckSnapshot) bool {
+	wantSID = normalizeRealSID(wantSID)
+	if s == nil || sess == nil || !ocSessionID.MatchString(wantSID) {
 		return false
 	}
-	return true
+	if snap == nil || !snap.Found || (snap.Schema != "v25" && snap.Schema != "v1") || snap.SessionID != wantSID {
+		return false
+	}
+	liveTitle, hasLiveTitle := s.ocPaneTitleWithHerdrSnap(sess, pane, snap.Dir, l, nil)
+	if hasLiveTitle && snap.Title != "" && liveTitle != snap.Title {
+		return false
+	}
+	// Proof 2: Unique "OC | <title>" matches wantSID in snap.Dir.
+	if hasLiveTitle && snap.Title != "" && liveTitle == snap.Title && snap.TitleMatchCount == 1 {
+		return true
+	}
+	// Proof 3: Sole session in snap.Dir, uncontested, no other open tool sessions.
+	if snap.Dir != "" && snap.DirSessionCount == 1 && len(snap.OtherOpenToolSIDs) == 0 && snap.NewerSessionID == "" {
+		contested := s.ocContested.isOpen(strconv.FormatInt(sess.HostID, 10) + "\x00" + snap.Dir)
+		if !contested && front != nil {
+			for _, q := range l.procs {
+				if q.agent == "opencode" && q.pid != front.pid && q.cwd == snap.Dir && (q.log == "" || front.log == "" || q.log == front.log) {
+					contested = true
+					break
+				}
+			}
+		}
+		if !contested {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveOpenCodeHerdrBinding extracts the verified OpenCode session ID,

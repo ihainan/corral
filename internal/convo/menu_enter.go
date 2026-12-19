@@ -1222,7 +1222,7 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 		if m, ok := parseOpenCodeHorizontalMenu(rawNorm, plain); ok {
 			return m, true
 		}
-		return parseOpenCodeNumberedMenu(lines, false)
+		return parseOpenCodeNumberedMenu(lines, true)
 	}
 	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, ag == "agy"); ok {
 		return m, true
@@ -2942,11 +2942,26 @@ func extractOpenCodeBottomSidebarCard(lines []string) ([]string, bool) {
 	return block, true
 }
 
+func isOpenCodeStandardEscFooter(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	switch low {
+	case "esc to cancel", "enter to confirm · esc to cancel", "enter to select · esc to cancel":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOpenCodeSidebarPathLine(s string) bool {
+	return strings.HasPrefix(s, "~/") || strings.HasPrefix(s, "/")
+}
+
 // parseOpenCodeNumberedMenu parses an OpenCode numbered question/choice menu,
 // supporting OpenCode's left sidebar ("  ┃  "), compact key-hint footer
 // ("↑↓ select  enter submit  esc dismiss"), and optional trailing single path
 // footer line ("~/proj") while keeping missing-footer, dangling blank sidebar
-// lines, and trailing new-card "┃" boundaries strictly fail-closed.
+// lines, extra lines below the footer, duplicate footers, and trailing new-card
+// "┃" boundaries strictly fail-closed.
 func parseOpenCodeNumberedMenu(lines []string, requireFooter bool) (*ParsedMenu, bool) {
 	end := len(lines)
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
@@ -2964,8 +2979,9 @@ func parseOpenCodeNumberedMenu(lines []string, requireFooter bool) (*ParsedMenu,
 		if strings.HasPrefix(strings.TrimLeft(block[bEnd-1], " \t"), "╹▀") {
 			return nil, false
 		}
-		// Below the key-hint footer, allow at most 1 blank sidebar line + 1 path footer line.
-		if isOpenCodePathFooter(strings.TrimSpace(block[bEnd-1])) {
+		// Below the key-hint footer, allow ONLY [at most 1 blank ┃ line] +
+		// [at most 1 path line whose trimmed content starts with ~/ or /].
+		if isOpenCodeSidebarPathLine(strings.TrimSpace(block[bEnd-1])) {
 			bEnd--
 			if bEnd > 0 && strings.TrimSpace(block[bEnd-1]) == "" {
 				bEnd--
@@ -2974,19 +2990,35 @@ func parseOpenCodeNumberedMenu(lines []string, requireFooter bool) (*ParsedMenu,
 				return nil, false
 			}
 		}
+		// The line immediately at bEnd-1 MUST be a valid OpenCode footer (rejects
+		// any extra non-empty ┃ line below the footer such as "┃  ───────────").
+		footerTrim := strings.TrimSpace(block[bEnd-1])
+		isKeyHint := isOpenCodeKeyHintFooter(footerTrim)
+		if !isKeyHint && !isOpenCodeStandardEscFooter(footerTrim) {
+			return nil, false
+		}
+		// Reject duplicate key-hint/esc footers stacked above bEnd-1.
+		prev := bEnd - 2
+		for prev >= 0 && strings.TrimSpace(block[prev]) == "" {
+			prev--
+		}
+		if prev < 0 {
+			return nil, false
+		}
+		prevTrim := strings.TrimSpace(block[prev])
+		if isOpenCodeKeyHintFooter(prevTrim) || isOpenCodeStandardEscFooter(prevTrim) {
+			return nil, false
+		}
 		work := append([]string(nil), block[:bEnd]...)
-		rawFooter := ""
-		if isOpenCodeKeyHintFooter(work[bEnd-1]) {
-			rawFooter = strings.TrimSpace(work[bEnd-1])
+		rawFooter := footerTrim
+		if isKeyHint {
 			work[bEnd-1] = "Enter to select · Esc to cancel"
 		}
 		m, ok := parseNumberedChoiceMenuAt(work, false, false, false, true, true)
 		if !ok || m == nil {
 			return nil, false
 		}
-		if rawFooter != "" {
-			m.Footer = rawFooter
-		}
+		m.Footer = rawFooter
 		return m, true
 	}
 	return parseNumberedChoiceMenuAt(lines[:end], false, false, false, true, requireFooter)

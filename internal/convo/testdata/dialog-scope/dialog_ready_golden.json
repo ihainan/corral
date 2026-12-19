@@ -1042,6 +1042,20 @@
     "subject": "",
     "choices": []
   },
+  "negative_opencode_sidebar_numbered_extra_rule_below_footer": {
+    "ready": false,
+    "reason": "opencode_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_opencode_sidebar_numbered_duplicate_footer": {
+    "ready": false,
+    "reason": "opencode_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
   "negative_agy_fake_menu_above_unreadable_bottom_two_cursors": {
     "ready": false,
     "reason": "agy_dialog_not_ready",
