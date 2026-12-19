@@ -3306,7 +3306,14 @@ func (s *Server) resolveHerdrAlertInstance(ctx context.Context, sess *term.Sessi
 	if !ok {
 		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, logPath, nil
 	}
-	match, rd := convo.ResolveClaudeCallV2(raw, screenText, "")
+	fullFromStart := len(raw) < claudeInstanceTailBytes
+	match, rd, turnComplete := convo.ResolveClaudeCallV2WithMeta(raw, screenText, "", fullFromStart)
+	if !turnComplete && !fullFromStart {
+		if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, v2ExpandedLogTailBytes); expOK {
+			expFull := len(expRaw) < v2ExpandedLogTailBytes
+			match, rd, _ = convo.ResolveClaudeCallV2WithMeta(expRaw, screenText, "", expFull)
+		}
+	}
 	return match, logPath, rd.Semantic
 }
 

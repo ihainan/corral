@@ -1475,10 +1475,16 @@ func TestDevinLocateCustomDataDirDoesNotFallBackToDefaultDB(t *testing.T) {
 func TestParseGateLegacyReplyGatesFailClosed(t *testing.T) {
 	want := "2. Back to Agent Command Center"
 	wantHex := hex.EncodeToString([]byte(want))
-	for _, prefix := range []string{"reply", "creply", "preply", "areply", "dreply", "sem", "replycd"} {
+	for _, prefix := range []string{"areply", "dreply", "sem"} {
 		g := parseGate(prefix + ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:" + wantHex)
 		if !g.approvalDisabled {
 			t.Fatalf("parseGate(%s) = %+v, want approvalDisabled=true", prefix, g)
+		}
+	}
+	for _, prefix := range []string{"reply", "creply", "preply", "oreply"} {
+		g := parseGate(prefix + ":0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:" + wantHex)
+		if g.approvalDisabled || g.menuWantBad || g.menuWant != want {
+			t.Fatalf("parseGate(%s) = %+v, want active CAS gate with menuWant=%q", prefix, g, want)
 		}
 	}
 }
@@ -1529,9 +1535,8 @@ func TestPaneSendLegacyReplyGatesRefusedTerminalOnly(t *testing.T) {
 	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
 
 	for _, gate := range []string{
-		"reply:" + dig,
-		"creply:" + dig,
-		"preply:" + dig,
+		"areply:" + dig,
+		"dreply:" + dig,
 		"sem:" + strings.Repeat("a", 64) + ":" + strings.Repeat("b", 64) + ":" + hex.EncodeToString([]byte("toolu_1")),
 	} {
 		res := ps.Send(context.Background(), proto.PaneSendParams{

@@ -5,6 +5,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,6 +160,7 @@ func ActionCapForGate(gate string) string {
 		strings.HasPrefix(gate, "call:"),
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
+		strings.HasPrefix(gate, "oreply:"),
 		strings.HasPrefix(gate, "areply:"),
 		strings.HasPrefix(gate, "dreply:"),
 		strings.HasPrefix(gate, "card:"):
@@ -264,7 +266,9 @@ func allCharsIn(s string, fn func(byte) bool) bool {
 type parsedGate struct {
 	gate             string
 	cx               bool
+	cxplan           bool
 	oc               string
+	ocreply          bool
 	agy              string
 	dv               string
 	menuWant         string
@@ -280,13 +284,22 @@ type parsedGate struct {
 
 func parseGate(raw string) parsedGate {
 	g := parsedGate{gate: raw}
-	if g.gate == "cfree" || strings.HasPrefix(g.gate, "cscreen:") {
+	if g.gate == "cfree" || strings.HasPrefix(g.gate, "creply:") || strings.HasPrefix(g.gate, "cscreen:") {
 		g.cx = true
+		g.gate = g.gate[1:]
+	}
+	if strings.HasPrefix(g.gate, "preply:") {
+		g.cx = true
+		g.cxplan = true
 		g.gate = g.gate[1:]
 	}
 	if strings.HasPrefix(g.gate, "ofree:") {
 		g.oc = strings.TrimPrefix(g.gate, "ofree:")
 		g.gate = "free"
+	}
+	if strings.HasPrefix(g.gate, "oreply:") {
+		g.ocreply = true
+		g.gate = g.gate[1:]
 	}
 	switch {
 	case strings.HasPrefix(g.gate, "afree:"):
@@ -298,22 +311,95 @@ func parseGate(raw string) parsedGate {
 	case strings.HasPrefix(g.gate, "dfree:"):
 		g.dv = strings.TrimPrefix(g.gate, "dfree:")
 		g.gate = "free"
-	case strings.HasPrefix(g.gate, "creply:"),
-		strings.HasPrefix(g.gate, "preply:"),
-		strings.HasPrefix(g.gate, "areply:"),
+	case strings.HasPrefix(g.gate, "areply:"),
 		strings.HasPrefix(g.gate, "dreply:"),
-		strings.HasPrefix(g.gate, "sem:"),
-		strings.HasPrefix(g.gate, "reply:"),
-		strings.HasPrefix(g.gate, "replycd:"):
-		// Legacy pure-screen-digest and v1 sem: approval gates are retired in
-		// Phase 6; fail closed to terminal-only mode with 0 keys sent.
+		strings.HasPrefix(g.gate, "sem:"):
+		// Legacy sem:, areply:, and dreply: approval gates are disabled; fail
+		// closed to terminal-only mode with 0 keys sent.
 		g.approvalDisabled = true
 		return g
+	}
+	if strings.HasPrefix(g.gate, "reply:") {
+		rest := strings.TrimPrefix(g.gate, "reply:")
+		if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+			b, err := hex.DecodeString(rest[idx+1:])
+			if err != nil || len(b) == 0 {
+				g.menuWantBad = true
+			} else {
+				g.menuWant = string(b)
+			}
+			g.gate = "reply:" + rest[:idx]
+		}
+	} else if strings.HasPrefix(g.gate, "replycd:") {
+		parts := strings.Split(strings.TrimPrefix(g.gate, "replycd:"), ":")
+		if len(parts) == 4 {
+			b, err := hex.DecodeString(parts[3])
+			if err != nil || len(b) == 0 {
+				g.menuWantBad = true
+			} else {
+				g.menuWant = string(b)
+			}
+			g.gate = "replycd:" + strings.Join(parts[:3], ":")
+		}
 	}
 	if strings.HasPrefix(g.gate, "call:") {
 		parseCallGate(g.gate, &g)
 	}
 	return g
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseCDGate(rest string) (hash string, minS, maxS int, ok bool) {
+	parts := strings.Split(rest, ":")
+	if len(parts) != 3 {
+		return "", 0, 0, false
+	}
+	hash = parts[0]
+	if !isLowerHex64(hash) || !isAllDigits(parts[1]) || !isAllDigits(parts[2]) {
+		return "", 0, 0, false
+	}
+	mn, err1 := strconv.Atoi(parts[1])
+	mx, err2 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || mn < 0 || mx < mn {
+		return "", 0, 0, false
+	}
+	return hash, mn, mx, true
+}
+
+func matchesLookCD(raw []byte, gate string) (matched, badGate bool) {
+	hash, mn, mx, ok := parseCDGate(strings.TrimPrefix(gate, "lookcd:"))
+	if !ok {
+		return false, true
+	}
+	masked, secs, _, mok := convo.MaskSteadyCountdownMenu(lookNormalized(raw))
+	if !mok || secs < mn || secs > mx {
+		return false, false
+	}
+	return sha256Hex(masked) == hash, false
+}
+
+func matchesReplyCD(raw []byte, gate string) (matched, badGate bool) {
+	hash, mn, mx, ok := parseCDGate(strings.TrimPrefix(gate, "replycd:"))
+	if !ok {
+		return false, true
+	}
+	masked, secs, _, mok := convo.MaskSteadyCountdownMenu(steadyScreen(raw))
+	if !mok || secs < mn || secs > mx {
+		return false, false
+	}
+	return sha256Hex(masked) == hash, false
 }
 
 // gatedRun holds per-invocation mutable state mirroring convoGated's shell
@@ -359,15 +445,16 @@ type gatedRun struct {
 	paletteHadStatus  bool
 
 	// Call-ID gate and refusal evidence state.
-	curSem            *convo.PromptSemantic
-	callReady         convo.DialogReadiness
-	callLogCursor     *proto.PaneSendLogCursor
-	refusalStage      string
-	refusalReason     string
-	lastPromptRegion  string
-	lastPromptSummary string
-	lastScreenText    string
-	lastLogExpected   *proto.PaneSendLogExpected
+	initialReplyScreen string
+	curSem             *convo.PromptSemantic
+	callReady          convo.DialogReadiness
+	callLogCursor      *proto.PaneSendLogCursor
+	refusalStage       string
+	refusalReason      string
+	lastPromptRegion   string
+	lastPromptSummary  string
+	lastScreenText     string
+	lastLogExpected    *proto.PaneSendLogExpected
 }
 
 type frontOutcome int
@@ -1200,6 +1287,10 @@ func (r *gatedRun) codexAppServerHoldsSID(ownh, sid string) (bool, error) {
 }
 
 func (r *gatedRun) waiting() {
+	if r.pg.ocreply {
+		r.st, r.wf = "waiting", "permission prompt"
+		return
+	}
 	if r.pg.oc != "" {
 		r.st, r.wf = "title-unread", ""
 		raw, ok := r.readPlainScreen(false)
@@ -1268,6 +1359,10 @@ func (r *gatedRun) waiting() {
 		} else {
 			r.st = "draft"
 		}
+		return
+	}
+	if r.pg.cxplan {
+		r.st, r.wf = "waiting", "plan"
 		return
 	}
 	if r.pg.cx {
@@ -1414,6 +1509,17 @@ func (r *gatedRun) checkInitialGate() int {
 		if lookDigest(raw) != strings.TrimPrefix(g, "look:") {
 			return 10
 		}
+	case strings.HasPrefix(g, "lookcd:"):
+		if _, _, _, ok := parseCDGate(strings.TrimPrefix(g, "lookcd:")); !ok {
+			return 4
+		}
+		raw, ok := r.readANSIScreen(false)
+		if !ok || len(raw) == 0 {
+			return 10
+		}
+		if matched, _ := matchesLookCD(raw, g); !matched {
+			return 10
+		}
 	case strings.HasPrefix(g, "rawlook:"):
 		raw, ok := r.readANSIScreen(false)
 		if !ok || len(raw) == 0 {
@@ -1422,6 +1528,43 @@ func (r *gatedRun) checkInitialGate() int {
 		if rawLookDigest(raw) != strings.TrimPrefix(g, "rawlook:") {
 			return 10
 		}
+	case strings.HasPrefix(g, "reply:"):
+		if r.st != "waiting" {
+			return 9
+		}
+		switch r.wf {
+		case "permission prompt", "input needed", "sandbox request", "worker request", "plan":
+		default:
+			return 9
+		}
+		raw, ok := r.readPlainScreen(false)
+		if !ok {
+			return 10
+		}
+		if steadyDigest(raw) != strings.TrimPrefix(g, "reply:") {
+			return 10
+		}
+		r.initialReplyScreen = string(raw)
+	case strings.HasPrefix(g, "replycd:"):
+		if r.st != "waiting" {
+			return 9
+		}
+		switch r.wf {
+		case "permission prompt", "input needed", "sandbox request", "worker request", "plan":
+		default:
+			return 9
+		}
+		if _, _, _, ok := parseCDGate(strings.TrimPrefix(g, "replycd:")); !ok {
+			return 4
+		}
+		raw, ok := r.readPlainScreen(false)
+		if !ok {
+			return 10
+		}
+		if matched, _ := matchesReplyCD(raw, g); !matched {
+			return 10
+		}
+		r.initialReplyScreen = string(raw)
 	case strings.HasPrefix(g, "card:"):
 		if r.st == "waiting" {
 			return 9
@@ -1717,6 +1860,10 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 		if r.st != "idle" {
 			return 5, false
 		}
+	case strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:"):
+		if r.st != "waiting" {
+			return 5, false
+		}
 	}
 	if r.paletteEscaped && r.paletteHadStatus && r.st == "" {
 		return 16, false
@@ -1846,6 +1993,316 @@ func (r *gatedRun) keyStepRefusal(code int, stage string, keyIndex, keysSent int
 	return r.refusalResult(code, stage, keyIndex, 0, reason, nil)
 }
 
+func (r *gatedRun) isReplyGate() bool {
+	return strings.HasPrefix(r.pg.gate, "reply:") || strings.HasPrefix(r.pg.gate, "replycd:")
+}
+
+func (r *gatedRun) replyAgentKind() string {
+	if r.pg.cx {
+		return "codex"
+	}
+	if r.pg.ocreply {
+		return "opencode"
+	}
+	return "claude"
+}
+
+func (r *gatedRun) validateReplyKeys() bool {
+	hasDigit := false
+	for _, k := range r.p.Keys {
+		if len(k) == 1 && k[0] >= '0' && k[0] <= '9' {
+			hasDigit = true
+			break
+		}
+	}
+	if hasDigit {
+		if len(r.p.Keys) != 1 || len(r.p.Keys[0]) != 1 || r.p.Keys[0][0] < '1' || r.p.Keys[0][0] > '9' {
+			return false
+		}
+	}
+	hasClear := false
+	for _, k := range r.p.Keys {
+		if k == "C-e" || k == "ctrl+e" || k == "C-u" || k == "ctrl+u" {
+			hasClear = true
+			break
+		}
+	}
+	if hasClear {
+		switch len(r.p.Keys) {
+		case 1:
+			if r.p.Keys[0] != "C-u" && r.p.Keys[0] != "ctrl+u" {
+				return false
+			}
+		case 2:
+			if (r.p.Keys[0] != "C-e" && r.p.Keys[0] != "ctrl+e") || (r.p.Keys[1] != "C-u" && r.p.Keys[1] != "ctrl+u") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (r *gatedRun) replyCheckDigit(digit string) int {
+	if fc := r.checkFront(); fc.outcome != frontSame {
+		if fc.paneMoved {
+			return exitTmuxPaneMoved
+		}
+		if fc.outcome == frontUnknown {
+			return exitCheckFailed
+		}
+		return 3
+	}
+	raw, ok := r.readPlainScreen(false)
+	if !ok {
+		if r.paneMoved {
+			return exitTmuxPaneMoved
+		}
+		if r.checkFailed {
+			return exitCheckFailed
+		}
+		return 21
+	}
+	if len(raw) == 0 {
+		return 21
+	}
+	if strings.HasPrefix(r.pg.gate, "replycd:") {
+		if matched, _ := matchesReplyCD(raw, r.pg.gate); !matched {
+			return 10
+		}
+	} else {
+		if steadyDigest(raw) != strings.TrimPrefix(r.pg.gate, "reply:") {
+			return 20
+		}
+	}
+	menu, mok := convo.ParseChoiceMenuFor(r.replyAgentKind(), string(raw))
+	if !mok {
+		return 21
+	}
+	wantNum, err := strconv.Atoi(digit)
+	if err != nil {
+		return 21
+	}
+	found := false
+	for _, opt := range menu.Options {
+		if opt.Number == wantNum {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 21
+	}
+	return 0
+}
+
+func (r *gatedRun) replyCheckSame() int {
+	raw, ok := r.readPlainScreen(false)
+	if !ok || len(raw) == 0 {
+		if r.paneMoved {
+			return exitTmuxPaneMoved
+		}
+		if r.checkFailed {
+			return exitCheckFailed
+		}
+		return 10
+	}
+	if strings.HasPrefix(r.pg.gate, "replycd:") {
+		if matched, _ := matchesReplyCD(raw, r.pg.gate); !matched {
+			return 10
+		}
+		return 0
+	}
+	if steadyDigest(raw) != strings.TrimPrefix(r.pg.gate, "reply:") {
+		return 10
+	}
+	return 0
+}
+
+func (r *gatedRun) runReplyKeys(sendOne func(context.Context, string) error) proto.PaneSendResult {
+	if fc := r.checkFront(); fc.outcome != frontSame {
+		return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
+	}
+	if !r.validateReplyKeys() {
+		return r.refusalResult(21, "pre_submit", 0, 0, "menu_unreadable", nil)
+	}
+	enterIdx := -1
+	for i, k := range r.p.Keys {
+		if strings.EqualFold(k, "enter") {
+			enterIdx = i
+			break
+		}
+	}
+	isDigit := convo.IsMenuDigitKeys(r.p.Keys)
+	if r.pg.menuWant != "" && (enterIdx >= 0 || isDigit) {
+		agentKind := r.replyAgentKind()
+		keysSent := 0
+		moved := false
+		if enterIdx > 0 {
+			for idx, k := range r.p.Keys[:enterIdx] {
+				if k == "pause" {
+					if !r.sleep(gatedKeyPause) {
+						return r.keyStepRefusal(6, "before_key", idx+1, keysSent)
+					}
+					continue
+				}
+				if r.p.Mode == "tmux" {
+					if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+						return r.frontRefusalResult(fc, "before_key", idx+1, keysSent, nil)
+					}
+				}
+				if err := sendOne(r.ctx, k); err != nil {
+					return r.keyStepRefusal(6, "before_key", idx+1, keysSent)
+				}
+				keysSent++
+				moved = true
+			}
+		}
+		var verifyExit int
+		readLiveScreen := func(_ context.Context) (string, error) {
+			if fc := r.checkFront(); fc.outcome != frontSame {
+				if fc.paneMoved {
+					verifyExit = exitTmuxPaneMoved
+				} else if fc.outcome == frontUnknown {
+					verifyExit = exitCheckFailed
+				} else {
+					verifyExit = 3
+				}
+				return "", errors.New("front_changed")
+			}
+			var raw []byte
+			var ok bool
+			if agentKind == "opencode" {
+				raw, ok = r.readANSIScreen(false)
+			} else {
+				raw, ok = r.readPlainScreen(false)
+			}
+			if !ok {
+				if r.paneMoved {
+					verifyExit = exitTmuxPaneMoved
+				} else if r.checkFailed {
+					verifyExit = exitCheckFailed
+				} else {
+					verifyExit = 21
+				}
+				return "", convo.ErrMenuUnreadable
+			}
+			if !moved {
+				if strings.HasPrefix(r.pg.gate, "replycd:") {
+					if matched, _ := matchesReplyCD(raw, r.pg.gate); !matched {
+						verifyExit = 10
+						return "", errors.New("screen_changed")
+					}
+				} else if agentKind != "opencode" && steadyDigest(raw) != strings.TrimPrefix(r.pg.gate, "reply:") {
+					verifyExit = 10
+					return "", errors.New("screen_changed")
+				}
+			}
+			return string(raw), nil
+		}
+		finalKeys := r.p.Keys
+		if enterIdx >= 0 {
+			finalKeys = r.p.Keys[enterIdx:]
+		}
+		sendFinalKeys := func(pctx context.Context) error {
+			for _, k := range finalKeys {
+				if k == "pause" {
+					if !r.sleep(gatedKeyPause) {
+						verifyExit = 6
+						return errors.New("canceled")
+					}
+					continue
+				}
+				if r.p.Mode == "tmux" {
+					if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+						if fc.paneMoved {
+							verifyExit = exitTmuxPaneMoved
+						} else if fc.outcome == frontUnknown {
+							verifyExit = exitCheckFailed
+						} else {
+							verifyExit = 3
+						}
+						return errors.New("front_changed")
+					}
+				}
+				if err := sendOne(pctx, k); err != nil {
+					verifyExit = 6
+					return err
+				}
+				keysSent++
+			}
+			return nil
+		}
+		var menuErr error
+		stage := "before_enter"
+		if enterIdx >= 0 {
+			menuErr = convo.PressMenuEnterFor(r.ctx, agentKind, r.initialReplyScreen, r.pg.menuWant, moved, readLiveScreen, sendFinalKeys)
+		} else {
+			stage = "before_key"
+			menuErr = convo.PressMenuDigitFor(r.ctx, agentKind, r.initialReplyScreen, r.p.Keys, r.pg.menuWant, readLiveScreen, sendFinalKeys)
+		}
+		if menuErr != nil {
+			code := verifyExit
+			if code == 0 {
+				if errors.Is(menuErr, convo.ErrMenuChanged) {
+					code = 20
+				} else {
+					code = 21
+				}
+			}
+			return r.keyStepRefusal(code, stage, keysSent+1, keysSent)
+		}
+		out, rc := r.readFinalScreen()
+		finalStage := ""
+		if enterIdx >= 0 {
+			rc, finalStage = afterEnterRead(rc)
+		}
+		return proto.PaneSendResult{Exit: rc, Stage: finalStage, Out: out, KeysSent: keysSent}
+	}
+
+	keysSent := 0
+	enterSent := false
+	moved := false
+	for idx, k := range r.p.Keys {
+		if k == "pause" {
+			if !r.sleep(gatedKeyPause) {
+				return r.keyStepRefusal(6, "before_key", idx+1, keysSent)
+			}
+			continue
+		}
+		if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+			if code := r.replyCheckDigit(k); code != 0 {
+				return r.keyStepRefusal(code, "before_key", idx+1, keysSent)
+			}
+		}
+		if moved && (k == "C-u" || k == "ctrl+u") {
+			if code := r.replyCheckSame(); code != 0 {
+				return r.keyStepRefusal(code, "before_key", idx+1, keysSent)
+			}
+		}
+		if r.p.Mode == "tmux" {
+			if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+				return r.frontRefusalResult(fc, "before_key", idx+1, keysSent, nil)
+			}
+		}
+		if err := sendOne(r.ctx, k); err != nil {
+			return r.keyStepRefusal(6, "before_key", idx+1, keysSent)
+		}
+		keysSent++
+		moved = true
+		if strings.EqualFold(k, "enter") {
+			enterSent = true
+		}
+	}
+	out, rc := r.readFinalScreen()
+	stage := ""
+	if enterSent {
+		rc, stage = afterEnterRead(rc)
+	}
+	return proto.PaneSendResult{Exit: rc, Stage: stage, Out: out, KeysSent: keysSent}
+}
+
 func (r *gatedRun) runTmux() proto.PaneSendResult {
 	if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
 		return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
@@ -1854,6 +2311,11 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	if r.ls.isKeys {
 		if r.pg.callGate {
 			return r.runCallKeys(func(ctx context.Context, k string) error {
+				return r.tmuxSendKey(ctx, k)
+			})
+		}
+		if r.isReplyGate() {
+			return r.runReplyKeys(func(ctx context.Context, k string) error {
 				return r.tmuxSendKey(ctx, k)
 			})
 		}
@@ -2064,6 +2526,14 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 	if r.ls.isKeys {
 		if r.pg.callGate {
 			return r.runCallKeys(func(ctx context.Context, k string) error {
+				if k == "shift+tab" {
+					return r.herdrSendText(ctx, "\x1b[Z")
+				}
+				return r.herdrSendKeys(ctx, []string{k})
+			})
+		}
+		if r.isReplyGate() {
+			return r.runReplyKeys(func(ctx context.Context, k string) error {
 				if k == "shift+tab" {
 					return r.herdrSendText(ctx, "\x1b[Z")
 				}

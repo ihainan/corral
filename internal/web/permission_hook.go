@@ -4010,7 +4010,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 			"resolved_by": resolvedBy,
 			"behavior":    decideParams.Behavior,
 		}
-		if s.store != nil {
+		if s.approvalReceiptsOn() && s.store != nil {
 			if rec, err := s.store.GetDevinApprovalRecord(saveCtx, sess.HostID, lookup.req.ID, "", ""); err == nil && rec != nil {
 				resp["receipt"] = rec.ToApprovalReceipt()
 			}

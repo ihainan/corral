@@ -1066,7 +1066,7 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 	var paneSendCalls atomic.Int32
 	sid := "11111111-1111-4111-8111-111111111111"
 	logPath := "/home/u/.claude/projects/-tmp/" + sid + ".jsonl"
-	approvalScreen := "────────────────────────────────────────────────────────────────────────\n Bash command\n   echo ok\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel\n"
+	approvalScreen := "────────────────────────────────────────────────────────────────────────\nBash command\n  echo ok\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"
 	approvalLog := `{"type":"assistant","cwd":"/tmp","message":{"content":[{"type":"tool_use","id":"toolu_dedup_1","name":"Bash","input":{"command":"echo ok"}}]}}` + "\n"
 	_, digest, _ := screenOf([]byte(approvalScreen))
 
@@ -1122,12 +1122,14 @@ func TestConvoPressReplyUnknownResultRecordsDedupDigest(t *testing.T) {
 	user := &store.User{ID: env.userID, Username: "alice", Role: "admin"}
 	doReply := func() *httptest.ResponseRecorder {
 		body, _ := json.Marshal(map[string]any{
-			"pane":    "%0",
-			"pid":     100,
-			"start":   200,
-			"session": sid,
-			"digest":  digest,
-			"keys":    []string{"enter"},
+			"pane":        "%0",
+			"pid":         100,
+			"start":       200,
+			"session":     sid,
+			"digest":      digest,
+			"instance_id": "toolu_dedup_1",
+			"choice":      "Yes",
+			"keys":        []string{"enter"},
 		})
 		r := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sess.ID+"/conversation/reply", bytes.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")

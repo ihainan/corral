@@ -564,7 +564,9 @@ func TestHerdrDirectReplyUnifiedMenuEnter(t *testing.T) {
 			"  2. Back to Agent Command Center", "› 2. Back to Agent Command Center", 1,
 		)
 
-		// Option 1 (already selected): ["enter"] verifies cursor on 1 and sends enter.
+		// Option 1 (already selected): non-tool Codex trust prompt has 0 pending
+		// tool calls; under Phase 6 V2 fail-closed rules, refuses with 409 approval_terminal_only
+		// and sends 0 keys.
 		hd.mu.Lock()
 		hd.sent = nil
 		hd.screen = trust1
@@ -574,46 +576,27 @@ func TestHerdrDirectReplyUnifiedMenuEnter(t *testing.T) {
 		mustStatus(t, r, 200, "get codex trust screen")
 		dig1, _ := r.json()["digest"].(string)
 		r = admin.do("POST", base+"reply", map[string]any{"digest": dig1, "keys": []string{"enter"}})
-		mustStatus(t, r, 200, "codex trust option 1 enter must succeed")
+		mustStatus(t, r, 409, "codex trust non-tool prompt fails closed in Phase 6 V2")
+		if r.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("codex trust enter = (%q, typed=%v), want %s and 0 keys", r.code(), hd.typed(), errCodeApprovalTerminalOnly)
+		}
 
-		// Option 2 ("down", "enter") when terminal ignores arrow (cursor stays on 1):
-		// MUST return 409 menu_changed and NEVER send enter!
+		// Option 2 ("down", "enter"): also refuses fail-closed with 0 keys sent.
 		trust1b := "step 2\n" + trust1
 		hd.mu.Lock()
 		hd.sent = nil
 		hd.screen = trust1b
-		hd.onKeys = nil // cursor does NOT move to 2!
+		hd.onKeys = nil
 		hd.mu.Unlock()
 		r = admin.do("GET", base+"screen", nil)
 		mustStatus(t, r, 200, "get codex trust screen for drift")
 		dig2, _ := r.json()["digest"].(string)
 		r = admin.do("POST", base+"reply", map[string]any{"digest": dig2, "keys": []string{"down", "enter"}})
-		mustStatus(t, r, 409, "codex trust cursor drift must return 409")
-		if r.code() != "menu_changed" {
-			t.Fatalf("codex trust drift code = %q, want menu_changed (%s)", r.code(), r.Body)
+		mustStatus(t, r, 409, "codex trust arrow+enter fails closed in Phase 6 V2")
+		if r.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("codex trust down+enter = (%q, typed=%v), want %s and 0 keys", r.code(), hd.typed(), errCodeApprovalTerminalOnly)
 		}
-		for _, call := range hd.typed() {
-			if strings.Contains(fmt.Sprint(call["keys"]), "enter") {
-				t.Fatalf("Enter MUST NOT be sent when cursor failed to reach option 2: %v", hd.typed())
-			}
-		}
-
-		// Option 2 when arrow moves cursor to 2: succeeds with 200!
-		trust1c := "step 3\n" + trust1
-		hd.mu.Lock()
-		hd.sent = nil
-		hd.screen = trust1c
-		hd.onKeys = func(keys []any) {
-			if len(keys) == 1 && keys[0] == "down" {
-				hd.screen = "step 3\n" + trust2
-			}
-		}
-		hd.mu.Unlock()
-		r = admin.do("GET", base+"screen", nil)
-		mustStatus(t, r, 200, "get codex trust screen for nav")
-		dig3, _ := r.json()["digest"].(string)
-		r = admin.do("POST", base+"reply", map[string]any{"digest": dig3, "keys": []string{"down", "enter"}})
-		mustStatus(t, r, 200, "codex trust option 2 down+enter must succeed when cursor moves")
+		_ = trust2
 	})
 }
 
@@ -715,21 +698,21 @@ func TestRound4DesignA_FailClosedMenuEnter(t *testing.T) {
 	// 4. Verified 3-option approval menu: cursor moves to 3. No -> succeeds with 200!
 	threeOptScreen := strings.Join([]string{
 		"────────────────────────────────────────────────────────────",
-		" Bash command",
+		"Bash command",
 		"",
-		"   touch /home/demo/projects/corral-gateway/internal/web/handlers/out.txt",
-		"   Create output file",
+		"  touch /home/demo/projects/corral-gateway/internal/web/handlers/out.txt",
+		"  Create output file",
 		"",
-		" Do you want to proceed?",
-		" ❯ 1. Yes",
-		"   2. Yes, and always allow access to /home/demo/projects/corral-gateway/internal/web/handlers",
-		"   3. No",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. Yes, and always allow access to /home/demo/projects/corral-gateway/internal/web/handlers",
+		"  3. No",
 		"",
-		" Esc to cancel · Tab to amend · ctrl+e to explain",
+		"Esc to cancel · Tab to amend",
 	}, "\n")
 	threeOptAtNo := strings.Replace(
-		strings.Replace(threeOptScreen, " ❯ 1. Yes", "   1. Yes", 1),
-		"   3. No", " ❯ 3. No", 1,
+		strings.Replace(threeOptScreen, "❯ 1. Yes", "  1. Yes", 1),
+		"  3. No", "❯ 3. No", 1,
 	)
 	hd.mu.Lock()
 	hd.sent = nil

@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net"
-	"strings"
 	"sync"
 	"testing"
 
@@ -36,18 +35,19 @@ func TestRound7Item4_CorraldGatedForwardsVerbatimCallIDBySwitch(t *testing.T) {
 		env.sess.TmuxSession = "work"
 		env.sess.SetTmuxIdentity("$1", "99", "/tmp/tmux-1000/default")
 
-		semGate := "sem:" + strings.Repeat("a", 64) + ":" + strings.Repeat("b", 64) + ":" + hex.EncodeToString([]byte("toolu_r7_x"))
+		const sid = "77777777-7777-4777-8777-777777777704"
+		callGate := "call:claude:" + hex.EncodeToString([]byte(sid)) + ":" + hex.EncodeToString([]byte("toolu_r7_x"))
 		_, err := env.srv.runGated(context.Background(), env.sess, gatedReq{
-			Gate:       semGate,
+			Gate:       callGate,
 			Mode:       "tmux",
 			Session:    "work",
 			Pane:       "%1",
 			PID:        100,
 			Start:      200,
-			SID:        "77777777-7777-4777-8777-777777777704",
+			SID:        sid,
 			Keys:       []string{"Enter"},
 			What:       "reply",
-			LogPath:    "/home/dev/.claude/projects/-home-dev-sample-project/77777777-7777-4777-8777-777777777704.jsonl",
+			LogPath:    "/home/dev/.claude/projects/-home-dev-sample-project/" + sid + ".jsonl",
 			PromptKind: string(convo.PromptKindClaudePermission),
 			PromptTool: "Bash command",
 		})

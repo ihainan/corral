@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md sha256:cf3efc63327b -->
+<!-- i18n-source: docs/configuration.md sha256:589c4039918f -->
 [English](../configuration.md) | **简体中文**
 
 # 配置参考
@@ -207,7 +207,7 @@ CORRAL_WEBHOOK_PREFIXES="https://api.day.app/,https://oapi.dingtalk.com/robot/se
 | 变量 | 默认值 | 说明 | 锁定管理界面 |
 |---|---|---|---|
 | `CORRAL_DEVIN_APPROVAL_OPEN` | `on` | `on`/`true`/`1` 或 `off`/`false`/`0`。控制精确白名单中的 Devin CLI 版本（`3000.17.20`）是否允许在用户已明确开启「由 Corral 处理 Devin 命令审批」并安装钩子的主机上开放结构化审批。设为 `0`/`false`/`off` 可在验收或巡检期间保持关闭；无论此开关为何值，未在白名单中的版本均不会自动开放。 | 否 |
-| `CORRAL_SCREEN_MATCH_V2` | `on` | `on`/`true`/`yes`/`1` 或 `off`/`false`/`no`/`0`（**默认开启**）。控制 Claude Code、Codex 以及 OpenCode 2.5+/1.x 独立模式审批/提问卡片的逐字 `call_id` / `tool_use_id` 绑定与 `CheckDialogReady` 屏幕就绪校验，按键发送走主机侧 `call:` 门禁（发键前在窗格锁下快照 `logCursor` 用于日志终态回执核对，并支持经过校验的 SSH/herdr 回退路径及 OpenCode 只读 SQLite 校验），缺失或存在歧义调用编号的弹窗默认降级为终端只读提示（`409 readonly_approval` / 仅限终端处理）。设为 `CORRAL_SCREEN_MATCH_V2=off` 作为紧急只读熔断开关：所有基于屏幕解析的终端按键审批均强制降级为仅限终端处理模式（不显示可点击网页按键按钮，提交接口返回 `409 readonly_approval` 且发送 `0` 个按键），结构化 RPC 钩子与桥接通道仍正常工作。 | 否 |
+| `CORRAL_SCREEN_MATCH_V2` | `on` | `on`/`true`/`yes`/`1` 或 `off`/`false`/`no`/`0`（**默认开启**）。控制 Claude Code、Codex 以及 OpenCode 2.5+/1.x 独立模式审批/提问卡片的逐字 `call_id` / `tool_use_id` 绑定与 `CheckDialogReady` 屏幕就绪校验，按键发送走主机侧 `call:` 门禁（发键前在窗格锁下快照 `logCursor` 用于日志终态回执核对，并支持经过校验的 SSH/herdr 回退路径及 OpenCode 只读 SQLite 校验），缺失或存在歧义调用编号的弹窗默认降级为终端只读提示（`409 approval_terminal_only` / 仅限终端处理）。设为 `CORRAL_SCREEN_MATCH_V2=off` 作为紧急只读熔断开关：所有基于屏幕解析的终端按键审批均强制降级为仅限终端处理模式（不显示可点击网页按键按钮，提交接口返回 `409 approval_terminal_only` 且发送 `0` 个按键），结构化 RPC 钩子与桥接通道仍正常工作。 | 否 |
 | `CORRAL_APPROVAL_RECEIPTS` | `on` | `on`/`true`/`yes`/`1` 或 `off`/`false`/`no`/`0`（**默认开启**）。控制服务端已核验审批回执的持久化、WebSocket 广播与查询列表（`/api/sessions/{id}/approval-receipts`），涵盖结构化 RPC 审批（Claude Code、Codex、OpenCode Bridge）以及发键后的日志/SQLite 终态核对（Claude Code、Codex、OpenCode 2.5+/1.x 独立模式）。设为 `CORRAL_APPROVAL_RECEIPTS=off` 时关闭回执落库、WebSocket 广播、列表查询（返回 `{"receipts":[]}`）与发键后终态轮询，不产生额外远端读取，同时保留正常审批发键能力。 | 否 |
 
 ## 已退出的智能体

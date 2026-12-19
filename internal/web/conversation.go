@@ -6809,33 +6809,198 @@ check_claude_inst() {
   _itail=524288
   [ "$v2" = "1" ] && _itail=4194304
   tail -c "$_itail" "$instlog" 2>/dev/null | LC_ALL=C awk -v id="$instid" -v cx="$cx" -v v2="$v2" '
+    function reset_map(m, k) {
+      for (k in m) delete m[k]
+    }
+    function extract_json_str(line, key, rest, i, ch, esc, out) {
+      if (!match(line, "\"" key "\"[ \t]*:[ \t]*\"")) return ""
+      rest = substr(line, RSTART + RLENGTH)
+      esc = 0; out = ""
+      for (i = 1; i <= length(rest); i++) {
+        ch = substr(rest, i, 1)
+        if (esc) { out = out ch; esc = 0 }
+        else if (ch == "\\") { esc = 1 }
+        else if (ch == "\"") { return out }
+        else { out = out ch }
+      }
+      return ""
+    }
+    function extract_escaped_str(line, key, pos, rest, i, ch, out) {
+      pos = index(line, "\\\"" key "\\\":\\\"")
+      if (pos <= 0) return ""
+      rest = substr(line, pos + length(key) + 7)
+      out = ""
+      for (i = 1; i <= length(rest); i++) {
+        ch = substr(rest, i, 1)
+        if (ch == "\\" && substr(rest, i + 1, 1) == "\"") return out
+        out = out ch
+      }
+      return ""
+    }
+    function extract_cell_id(line, pos, rest, i, ch, out) {
+      pos = index(line, "Script running with cell ID ")
+      if (pos <= 0) return ""
+      rest = substr(line, pos + 28)
+      out = ""
+      for (i = 1; i <= length(rest); i++) {
+        ch = substr(rest, i, 1)
+        if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\"" || ch == "\\") break
+        out = out ch
+      }
+      return out
+    }
+    function scan_claude_blocks(line, is_user, s, n, i, ch, depth, adepth, in_str, esc, str_buf, cur_key, exp_val, btype, bid, btuid, has_tr) {
+      if (!match(line, /"content"[ \t]*:[ \t]*\[/)) return 0
+      s = substr(line, RSTART + RLENGTH)
+      n = length(s)
+      depth = 0; adepth = 1; in_str = 0; esc = 0
+      cur_key = ""; exp_val = 0; btype = ""; bid = ""; btuid = ""; has_tr = 0
+      for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (in_str) {
+          if (esc) { str_buf = str_buf ch; esc = 0 }
+          else if (ch == "\\") { esc = 1 }
+          else if (ch == "\"") {
+            in_str = 0
+            if (depth == 1 && adepth == 1) {
+              if (exp_val) {
+                if (cur_key == "type") btype = str_buf
+                else if (cur_key == "id") bid = str_buf
+                else if (cur_key == "tool_use_id") btuid = str_buf
+                exp_val = 0; cur_key = ""
+              } else {
+                cur_key = str_buf
+              }
+            }
+          } else {
+            str_buf = str_buf ch
+          }
+        } else {
+          if (ch == "\"") {
+            in_str = 1; esc = 0; str_buf = ""
+          } else if (ch == ":" && depth == 1 && adepth == 1 && cur_key != "") {
+            exp_val = 1
+          } else if (ch == "," && depth == 1 && adepth == 1) {
+            exp_val = 0; cur_key = ""
+          } else if (ch == "{") {
+            if (depth == 0 && adepth == 1) {
+              btype = ""; bid = ""; btuid = ""; cur_key = ""; exp_val = 0
+            } else if (depth == 1 && adepth == 1) {
+              exp_val = 0; cur_key = ""
+            }
+            depth++
+          } else if (ch == "}") {
+            depth--
+            if (depth == 0 && adepth == 1) {
+              if (is_user) {
+                if ((btype == "tool_result" || (length(btype) > 12 && substr(btype, length(btype) - 11) == "_tool_result")) && btuid != "") {
+                  has_tr = 1
+                  done[btuid] = 1
+                  if (btuid == id) answered = 1
+                }
+              } else {
+                if ((btype == "tool_use" || (v2 == "1" && btype == "server_tool_use")) && bid != "") {
+                  pend[bid] = 1
+                  if (bid == id) { seen = 1; interrupted = 0 }
+                } else if (length(btype) > 12 && substr(btype, length(btype) - 11) == "_tool_result" && btuid != "") {
+                  done[btuid] = 1
+                  if (btuid == id) answered = 1
+                }
+              }
+              btype = ""; bid = ""; btuid = ""
+            }
+          } else if (ch == "[") {
+            if (depth == 1 && adepth == 1) { exp_val = 0; cur_key = "" }
+            adepth++
+          } else if (ch == "]") {
+            adepth--
+            if (adepth == 0) break
+          } else if (depth == 1 && adepth == 1 && exp_val && ch != " " && ch != "\t") {
+            exp_val = 0; cur_key = ""
+          }
+        }
+      }
+      return has_tr
+    }
     {
       norm = $0
       gsub(/[ \t]*:[ \t]*/, ":", norm)
       if (cx == "1") {
-        if ((index(norm, "\"type\":\"function_call\"") > 0 || index(norm, "\"type\":\"custom_tool_call\"") > 0) && index(norm, "\"call_id\":\"" id "\"") > 0) {
-          seen = 1
-          interrupted = 0
-        } else if ((index(norm, "\"type\":\"function_call_output\"") > 0 || index(norm, "\"type\":\"custom_tool_call_output\"") > 0) && index(norm, "\"call_id\":\"" id "\"") > 0 && index($0, "Script running with cell ID ") == 0) {
-          answered = 1
-        } else if (v2 == "1" && seen && (index(norm, "\"type\":\"turn_aborted\"") > 0 || index(norm, "\"type\":\"task_complete\"") > 0 || index(norm, "\"type\":\"thread_rolled_back\"") > 0)) {
-          interrupted = 1
+        if (index(norm, "\"type\":\"task_started\"") > 0 || index(norm, "\"type\":\"user_message\"") > 0) {
+          reset_map(pend); reset_map(cell2call); reset_map(wait2cell)
+        } else if (index(norm, "\"type\":\"turn_aborted\"") > 0 || index(norm, "\"type\":\"task_complete\"") > 0 || index(norm, "\"type\":\"thread_rolled_back\"") > 0) {
+          if (v2 == "1" && seen) interrupted = 1
+          reset_map(pend); reset_map(cell2call); reset_map(wait2cell)
+        } else if (index(norm, "\"type\":\"function_call\"") > 0 || index(norm, "\"type\":\"custom_tool_call\"") > 0) {
+          cid = extract_json_str($0, "call_id")
+          if (cid != "") {
+            is_wait = (index(norm, "\"type\":\"function_call\"") > 0 && index(norm, "\"name\":\"wait\"") > 0)
+            if (is_wait) {
+              wcell = extract_escaped_str(norm, "cell_id")
+              if (wcell != "") {
+                wait2cell[cid] = wcell
+                if ((wcell in cell2call) && !(cell2call[wcell] in done)) next
+              }
+            }
+            pend[cid] = 1
+            if (cid == id) { seen = 1; interrupted = 0 }
+          }
+        } else if (index(norm, "\"type\":\"function_call_output\"") > 0) {
+          cid = extract_json_str($0, "call_id")
+          if (cid != "") {
+            done[cid] = 1
+            if (cid == id) answered = 1
+            if (cid in wait2cell) {
+              wcell = wait2cell[cid]
+              if (wcell in cell2call) {
+                ecid = cell2call[wcell]
+                if (index($0, "Script running with cell ID ") > 0) {
+                  ncell = extract_cell_id($0)
+                  if (ncell != "") cell2call[ncell] = ecid
+                } else {
+                  done[ecid] = 1
+                  if (ecid == id) answered = 1
+                }
+              }
+            }
+          }
+        } else if (index(norm, "\"type\":\"custom_tool_call_output\"") > 0) {
+          cid = extract_json_str($0, "call_id")
+          if (cid != "") {
+            if (index($0, "Script running with cell ID ") > 0) {
+              ncell = extract_cell_id($0)
+              if (ncell != "") cell2call[ncell] = cid
+            } else {
+              done[cid] = 1
+              if (cid == id) answered = 1
+            }
+          }
         }
       } else {
-        if (index(norm, "\"tool_use_id\":\"" id "\"") > 0) {
-          answered = 1
-        }
-        if ((index(norm, "\"type\":\"tool_use\"") > 0 || (v2 == "1" && index(norm, "\"type\":\"server_tool_use\"") > 0)) && index(norm, "\"id\":\"" id "\"") > 0) {
-          seen = 1
-          interrupted = 0
-        } else if (seen && index(norm, "Request interrupted by user") > 0) {
-          interrupted = 1
+        if (index(norm, "\"isSidechain\":true") > 0 || index(norm, "\"type\":\"progress\"") > 0) next
+        if (index(norm, "\"type\":\"user\"") > 0) {
+          if (seen && index(norm, "Request interrupted by user") > 0) interrupted = 1
+          has_tr = 0
+          if (index(norm, "tool_result") > 0) {
+            has_tr = scan_claude_blocks($0, 1)
+          }
+          if (!has_tr && index(norm, "\"isMeta\":true") == 0 && index(norm, "\"isCompactSummary\":true") == 0) {
+            reset_map(pend)
+          }
+        } else if (index(norm, "\"type\":\"assistant\"") > 0) {
+          if (index(norm, "\"type\":\"tool_use\"") > 0 || (v2 == "1" && index(norm, "\"type\":\"server_tool_use\"") > 0) || index(norm, "_tool_result\"") > 0) {
+            scan_claude_blocks($0, 0)
+          }
         }
       }
     }
     END {
+      for (k in done) delete pend[k]
       if (answered || interrupted) exit 25
-      if (!seen) exit 26
+      if (!seen || !(id in pend)) exit 26
+      for (k in pend) {
+        if (k != id) exit 26
+      }
       exit 0
     }
   '

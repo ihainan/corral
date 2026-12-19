@@ -930,8 +930,21 @@ func TestAPICheckNewAgentReview2Fixes(t *testing.T) {
 		tmuxState := "alive"
 		srv := h.sshServer(projDir)
 		resolveCmd := tmuxResolveSessionByIDCommandWithSocket("$7", "")
+		tokRe := regexp.MustCompile(`c[0-9a-f]{16}`)
 		srv.HandleExec(func(cmd string) func(ssh.Channel) {
 			if strings.Contains(cmd, "new-session -d -P") {
+				if tok := tokRe.FindString(cmd); tok != "" {
+					return sshExecReply(
+						"---CORRAL-PROTO-BEGIN-"+tok+"---\n"+
+							"outcome started\n"+
+							"created v9\tcreated\t"+tok+"\t%11\t4321\t20000\tboot1\t999\t1700000000\t19990\t1700000000\t/home/dev/.cache/corral/exits\n"+
+							"session $7\n"+
+							"pane %11 4321\n"+
+							"---CORRAL-PROTO-END-"+tok+"---\n"+
+							"started\n",
+						0,
+					)
+				}
 				return sshExecReply("session $7\npane %11 4321\nstarted\n", 0)
 			}
 			if cmd == resolveCmd {
@@ -1198,9 +1211,22 @@ func TestAPICheckNewAgentReview3Fixes(t *testing.T) {
 		var startCalls atomic.Int32
 		srv := h.sshServer(projDir)
 		resolveCmd := tmuxResolveSessionByIDCommandWithSocket("$8", "")
+		tokRe := regexp.MustCompile(`c[0-9a-f]{16}`)
 		srv.HandleExec(func(cmd string) func(ssh.Channel) {
 			if strings.Contains(cmd, "new-session -d -P") {
 				startCalls.Add(1)
+				if tok := tokRe.FindString(cmd); tok != "" {
+					return sshExecReply(
+						"---CORRAL-PROTO-BEGIN-"+tok+"---\n"+
+							"outcome started\n"+
+							"created v9\tcreated\t"+tok+"\t%12\t4322\t20000\tboot1\t999\t1700000000\t19990\t1700000000\t/home/dev/.cache/corral/exits\n"+
+							"session $8\n"+
+							"pane %12 4322\n"+
+							"---CORRAL-PROTO-END-"+tok+"---\n"+
+							"started\n",
+						0,
+					)
+				}
 				return sshExecReply("session $8\npane %12 4322\nstarted\n", 0)
 			}
 			if cmd == resolveCmd {

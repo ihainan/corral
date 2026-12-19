@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -458,5 +462,187 @@ func TestScreenMatchPhase6ParallelPendingCallsFailClosed(t *testing.T) {
 	st, rep = fCodex.call("reply", p)
 	if st != http.StatusConflict || rep["error"] != errCodeApprovalTerminalOnly || fCodex.sshSendCalls.Load() != 0 {
 		t.Fatalf("Codex parallel reply = (%d, %+v, ssh=%d), want 409 approval_terminal_only with 0 keys", st, rep, fCodex.sshSendCalls.Load())
+	}
+}
+
+// TestScreenMatchPhase6_OldCorraldWithoutStrictCallGateFallsBackAndRefusesParallel
+// covers P1-1: a pre-Phase-6 corrald advertising FeatureCallIDSendGate WITHOUT
+// FeatureCallIDStrictGate MUST NOT receive delegated call: gates directly; the
+// gateway falls back to its own strict V2 SSH path and refuses >= 2 parallel
+// pending calls with 409 approval_terminal_only and 0 keys sent.
+func TestScreenMatchPhase6_OldCorraldWithoutStrictCallGateFallsBackAndRefusesParallel(t *testing.T) {
+	claudeScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Bash command",
+		"  pwd",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	singleLog := `{"type":"assistant","cwd":"/home/dev/work","message":{"content":[{"type":"tool_use","id":"toolu_p6_strict_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	parallelLog := singleLog + `{"type":"assistant","cwd":"/home/dev/work","message":{"content":[{"type":"tool_use","id":"toolu_p6_strict_2","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n"
+
+	oldFeatures := make([]string, 0, len(proto.DefaultFeatures()))
+	for _, feat := range proto.DefaultFeatures() {
+		if feat != proto.FeatureCallIDStrictGate {
+			oldFeatures = append(oldFeatures, feat)
+		}
+	}
+
+	// 1. Single pending call against pre-Phase-6 corrald (has FeatureCallIDSendGate,
+	//    lacks FeatureCallIDStrictGate): NOT delegated to corrald; routes through
+	//    gateway's strict V2 SSH fallback (paneSend=0, sshSend=1).
+	f := newPhase4ReplyFixture(t, "claude", "55555555-5555-4555-8555-555555555611", true, oldFeatures, claudeScreen, singleLog)
+	if f.env.srv.corraldSupportsCallGate(f.env.sess) {
+		t.Fatal("corraldSupportsCallGate must be false when FeatureCallIDStrictGate is absent")
+	}
+	st, scr := f.call("screen", f.basePayload())
+	if st != http.StatusOK || scr["instance_id"] != "toolu_p6_strict_1" {
+		t.Fatalf("screen = (%d, %+v), want instance_id=toolu_p6_strict_1", st, scr)
+	}
+	p := f.basePayload()
+	p["digest"] = scr["digest"]
+	p["instance_id"] = "toolu_p6_strict_1"
+	p["keys"] = []string{"1"}
+	p["choice"] = "Yes"
+	st, rep := f.call("reply", p)
+	if st != http.StatusOK {
+		t.Fatalf("single call via SSH fallback = (%d, %+v), want 200 OK", st, rep)
+	}
+	if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 1 {
+		t.Fatalf("old corrald single call counts: paneSend=%d sshSend=%d, want 0 and 1", f.paneSendCalls.Load(), f.sshSendCalls.Load())
+	}
+
+	// 2. Second parallel call B arrives before user clicks reply: gateway's
+	//    strict V2 SSH path refuses with 409 approval_terminal_only and 0 keys sent
+	//    (never delegates to old corrald's v1 command-preview disambiguation).
+	fPar := newPhase4ReplyFixture(t, "claude", "55555555-5555-4555-8555-555555555612", true, oldFeatures, claudeScreen, singleLog)
+	st, scr = fPar.call("screen", fPar.basePayload())
+	if st != http.StatusOK || scr["instance_id"] != "toolu_p6_strict_1" {
+		t.Fatalf("parallel setup screen = (%d, %+v), want instance_id=toolu_p6_strict_1", st, scr)
+	}
+	fPar.mu.Lock()
+	fPar.logFn = func() string { return parallelLog }
+	fPar.mu.Unlock()
+	p2 := fPar.basePayload()
+	p2["digest"] = scr["digest"]
+	p2["instance_id"] = "toolu_p6_strict_1"
+	p2["keys"] = []string{"1"}
+	p2["choice"] = "Yes"
+	st, rep = fPar.call("reply", p2)
+	if st != http.StatusConflict || rep["error"] != errCodeApprovalTerminalOnly {
+		t.Fatalf("parallel call against old corrald = (%d, %+v), want 409 %s", st, rep, errCodeApprovalTerminalOnly)
+	}
+	if fPar.paneSendCalls.Load() != 0 || fPar.sshSendCalls.Load() != 0 {
+		t.Fatalf("parallel call against old corrald must send 0 keys, got paneSend=%d sshSend=%d", fPar.paneSendCalls.Load(), fPar.sshSendCalls.Load())
+	}
+}
+
+// TestScreenMatchPhase6_SSHCheckClaudeInstAWKSemantics covers P1-2: exercises
+// the exact embedded check_claude_inst() POSIX sh + AWK function from
+// convoGatedWithTmuxAndInstance on Claude & Codex JSONL logs.
+func TestScreenMatchPhase6_SSHCheckClaudeInstAWKSemantics(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	fullCmd := convoGatedWithTmuxAndInstance("reply:"+strings.Repeat("a", 64), "tmux", "s1", "%0", "", 100, 200, "sid", "keys", []string{"1"}, 0, tmuxTargetID{}, claudeHostInstance{ID: "toolu_a", LogPath: "/tmp/x.jsonl", V2: true})
+	startIdx := strings.Index(fullCmd, "check_claude_inst() {")
+	if startIdx < 0 {
+		t.Fatal("check_claude_inst() not found in convoGatedWithTmuxAndInstance output")
+	}
+	endMarker := "\n  _irc=$?\n  [ \"$_irc\" -eq 0 ] || exit \"$_irc\"\n}"
+	endIdx := strings.Index(fullCmd[startIdx:], endMarker)
+	if endIdx < 0 {
+		t.Fatal("check_claude_inst() end marker not found")
+	}
+	fnDef := strings.ReplaceAll(fullCmd[startIdx:startIdx+endIdx+len(endMarker)], "'\\''", "'")
+	shQ := func(s string) string {
+		return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+	}
+
+	runCheck := func(t *testing.T, cx, v2, instID, logContent string) int {
+		t.Helper()
+		dir := t.TempDir()
+		logFile := filepath.Join(dir, "session.jsonl")
+		if err := os.WriteFile(logFile, []byte(logContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := fmt.Sprintf("instid=%s; instlog=%s; cx=%s; v2=%s\n%s\ncheck_claude_inst\n",
+			shQ(instID), shQ(logFile), shQ(cx), shQ(v2), fnDef)
+		cmd := exec.Command(shPath, "-c", script)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return 0
+		}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return ee.ExitCode()
+		}
+		t.Fatalf("unexpected sh exec error: %v (out=%q)", err, string(out))
+		return -1
+	}
+
+	const (
+		claudeCallA = `{"type":"assistant","message":{"id":"msg_01","content":[{"type":"tool_use","id":"toolu_A","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+		claudeCallB = `{"type":"assistant","message":{"id":"msg_02","content":[{"type":"tool_use","id":"toolu_B","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n"
+		claudeProgA = `{"type":"progress","data":{"type":"hook_progress","tool_use_id":"toolu_A","status":"running"}}` + "\n"
+		claudeResA  = `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_A","content":"/work"}]}}` + "\n"
+		claudeHuman = `{"type":"user","message":{"role":"user","content":"next turn"}}` + "\n"
+		claudeSame  = `{"type":"assistant","message":{"id":"msg_03","content":[{"type":"tool_use","id":"toolu_A","name":"Bash","input":{"command":"pwd"}},{"type":"tool_use","id":"toolu_B","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+	)
+
+	cases := []struct {
+		name string
+		cx   string
+		id   string
+		log  string
+		want int
+	}{
+		{"claude_unique_pending_A", "", "toolu_A", claudeCallA, 0},
+		{"claude_progress_mentioning_tool_use_id_ignored", "", "toolu_A", claudeCallA + claudeProgA, 0},
+		{"claude_parallel_pending_B_separate_line_refused", "", "toolu_A", claudeCallA + claudeCallB, 26},
+		{"claude_parallel_pending_B_same_assistant_line_refused", "", "toolu_A", claudeSame, 26},
+		{"claude_answered_A_returns_25", "", "toolu_A", claudeCallA + claudeResA, 25},
+		{"claude_prior_turn_stale_call_reset_by_human_prompt", "", "toolu_A", claudeCallB + claudeHuman + claudeCallA, 0},
+		{
+			"codex_unique_pending_A", "1", "call_A",
+			`{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_A","arguments":"{\"cmd\":\"pwd\"}"}}` + "\n",
+			0,
+		},
+		{
+			"codex_parallel_pending_B_refused", "1", "call_A",
+			`{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_A","arguments":"{\"cmd\":\"pwd\"}"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_B","arguments":"{\"cmd\":\"ls\"}"}}` + "\n",
+			26,
+		},
+		{
+			"codex_yielded_cell_wait_completed_allows_second_call", "1", "call_B",
+			`{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"call_A","input":"exec"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call_A","output":"Script running with cell ID g4:1\n"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"function_call","name":"wait","call_id":"call_wait","arguments":"{\"cell_id\":\"g4:1\"}"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_wait","output":"Script completed\n"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"call_B","input":"exec2"}}` + "\n",
+			0,
+		},
+		{
+			"codex_answered_A_returns_25", "1", "call_A",
+			`{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_A","arguments":"{\"cmd\":\"pwd\"}"}}` + "\n" +
+				`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_A","output":"ok"}}` + "\n",
+			25,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := runCheck(t, tc.cx, "1", tc.id, tc.log); got != tc.want {
+				t.Fatalf("check_claude_inst(%s) exit = %d, want %d", tc.name, got, tc.want)
+			}
+		})
 	}
 }

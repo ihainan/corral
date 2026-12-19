@@ -1044,9 +1044,9 @@ func (s *Server) apiListApprovalReceipts(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		list = append(list, v2List...)
-	}
-	if devinList, err := s.store.ListDevinApprovalReceipts(r.Context(), sess.ID, pane, agentSession, 30); err == nil && len(devinList) > 0 {
-		list = append(list, devinList...)
+		if devinList, err := s.store.ListDevinApprovalReceipts(r.Context(), sess.ID, pane, agentSession, 30); err == nil && len(devinList) > 0 {
+			list = append(list, devinList...)
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"receipts": list})

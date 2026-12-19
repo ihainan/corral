@@ -1347,17 +1347,16 @@ func (rw *replyRefusalResponseWriter) writeResponse() {
 // resolved Claude tool_use instance observed when /conversation/screen served a
 // digest.
 type semScreenEntry struct {
-	sem             *convo.PromptSemantic
-	screenText      string
-	instanceID      string
-	instanceStatus  convo.InstanceStatus
-	toolName        string
-	toolInput       json.RawMessage
-	toolCWD         string
-	toolVersion     string // Claude Code version on the tool_use row
-	contentMismatch bool
-	logPath         string
-	at              time.Time
+	sem            *convo.PromptSemantic
+	screenText     string
+	instanceID     string
+	instanceStatus convo.InstanceStatus
+	toolName       string
+	toolInput      json.RawMessage
+	toolCWD        string
+	toolVersion    string // Claude Code version on the tool_use row
+	logPath        string
+	at             time.Time
 }
 
 type semScreenStore struct {

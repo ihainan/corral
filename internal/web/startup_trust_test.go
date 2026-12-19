@@ -283,7 +283,7 @@ func TestClaudeForegroundProcessIdentityVerification(t *testing.T) {
 		"keys":   []string{"down", "enter"},
 		"choice": "Yes, I trust this folder",
 	})
-	mustBilingualRefusal(t, rUnk, "cannot_verify", "no_claude_process")
+	mustBilingualRefusal(t, rUnk, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 	if len(hd.typed()) != 0 {
 		t.Fatalf("unknown-agent pane with cat displaying trust prompt must send 0 keys, got %v", hd.typed())
 	}
