@@ -799,7 +799,11 @@ func (s *Server) runHerdrClaudeProbe(ctx context.Context, sess *term.Session, so
 	hook := herdrReplyProbeHook
 	notifyTimingMu.RUnlock()
 	if hook != nil {
-		return hook(ctx, sess, socket, pane, herdrSID, tailBytes)
+		res, ok := hook(ctx, sess, socket, pane, herdrSID, tailBytes)
+		if ok {
+			res.probed = true
+		}
+		return res, ok
 	}
 	if sess == nil || sess.Client() == nil || socket == "" || !herdrPane.MatchString(pane) {
 		return herdrClaudeProbeResult{}, false

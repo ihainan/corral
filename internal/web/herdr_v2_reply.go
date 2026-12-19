@@ -39,7 +39,7 @@ func (e *herdrV2FinalRefusal) Error() string {
 // /clear or /branch). Returns false when the pane's foreground Claude process
 // is absent, ambiguous, or conflicts with an unproven herdr session ID.
 func (s *Server) reconcileHerdrReplyProbe(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, herdrSID string, probe herdrClaudeProbeResult) bool {
-	if !probe.probed || probe.noProc {
+	if probe.noProc {
 		return false
 	}
 	if probe.fgClaude == nil || probe.fgClaude.pid <= 0 || probe.fgClaude.start <= 0 {

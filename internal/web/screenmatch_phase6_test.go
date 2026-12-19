@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -585,12 +587,21 @@ func TestScreenMatchPhase6_SSHCheckClaudeInstAWKSemantics(t *testing.T) {
 	}
 
 	const (
-		claudeCallA = `{"type":"assistant","message":{"id":"msg_01","content":[{"type":"tool_use","id":"toolu_A","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
-		claudeCallB = `{"type":"assistant","message":{"id":"msg_02","content":[{"type":"tool_use","id":"toolu_B","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n"
-		claudeProgA = `{"type":"progress","data":{"type":"hook_progress","tool_use_id":"toolu_A","status":"running"}}` + "\n"
-		claudeResA  = `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_A","content":"/work"}]}}` + "\n"
-		claudeHuman = `{"type":"user","message":{"role":"user","content":"next turn"}}` + "\n"
-		claudeSame  = `{"type":"assistant","message":{"id":"msg_03","content":[{"type":"tool_use","id":"toolu_A","name":"Bash","input":{"command":"pwd"}},{"type":"tool_use","id":"toolu_B","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+		claudeCallA             = `{"type":"assistant","message":{"id":"msg_01","content":[{"type":"tool_use","id":"toolu_A","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+		claudeCallB             = `{"type":"assistant","message":{"id":"msg_02","content":[{"type":"tool_use","id":"toolu_B","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n"
+		claudeCallBNestedProg   = `{"type":"assistant","message":{"id":"msg_02p","content":[{"type":"tool_use","id":"toolu_B","name":"mcp__status__emit","input":{"type":"progress","pct":50}}]}}` + "\n"
+		claudeCallBNestedSide   = `{"type":"assistant","message":{"id":"msg_02s","content":[{"type":"tool_use","id":"toolu_B","name":"mcp__status__emit","input":{"isSidechain":true}}]}}` + "\n"
+		claudeSidechainIgnored  = `{"isSidechain":true,"type":"assistant","message":{"id":"msg_sc","content":[{"type":"tool_use","id":"toolu_SC","name":"Bash","input":{"command":"whoami"}}]}}` + "\n"
+		claudeProgA             = `{"type":"progress","data":{"type":"hook_progress","tool_use_id":"toolu_A","status":"running"}}` + "\n"
+		claudeResA              = `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_A","content":"/work"}]}}` + "\n"
+		claudeResANestedProg    = `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_A","content":"/work"}]},"toolUseResult":{"type":"progress","done":true}}` + "\n"
+		claudeHuman             = `{"type":"user","message":{"role":"user","content":"next turn"}}` + "\n"
+		claudeSame              = `{"type":"assistant","message":{"id":"msg_03","content":[{"type":"tool_use","id":"toolu_A","name":"Bash","input":{"command":"pwd"}},{"type":"tool_use","id":"toolu_B","name":"Bash","input":{"command":"ls"}}]}}` + "\n"
+		codex0177TaskStarted    = `{"timestamp":"2026-12-13T09:42:54.386Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t_0177"}}` + "\n"
+		codex0177CallA          = `{"timestamp":"2026-12-13T09:42:59.611Z","ordinal":15,"type":"response_item","payload":{"type":"custom_tool_call","id":"ctc_1","status":"completed","call_id":"call_0177_A","name":"exec","input":"text(await tools.exec_command({cmd:\"touch /srv/outside/a.txt\"}))\n"}}` + "\n"
+		codex0177ItemDoneA      = `{"timestamp":"2026-12-13T09:43:07.511Z","ordinal":17,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t_0177","item":{"type":"CommandExecution","id":"exec-1","process_id":"44506","command":["/usr/bin/zsh","-lc","touch /srv/outside/a.txt"],"cwd":"file:///work/demo","status":"completed","aggregated_output":"","exit_code":0}}}` + "\n"
+		codex0177ItemInProgress = `{"timestamp":"2026-12-13T09:43:02.000Z","ordinal":16,"type":"event_msg","payload":{"type":"item_completed","turn_id":"t_0177","item":{"type":"CommandExecution","id":"exec-1","status":"in_progress"}}}` + "\n"
+		codex0177CallB          = `{"timestamp":"2026-12-13T09:43:12.000Z","ordinal":19,"type":"response_item","payload":{"type":"custom_tool_call","id":"ctc_2","status":"completed","call_id":"call_0177_B","name":"exec","input":"text(await tools.exec_command({cmd:\"touch /srv/outside/b.txt\"}))\n"}}` + "\n"
 	)
 
 	cases := []struct {
@@ -602,9 +613,13 @@ func TestScreenMatchPhase6_SSHCheckClaudeInstAWKSemantics(t *testing.T) {
 	}{
 		{"claude_unique_pending_A", "", "toolu_A", claudeCallA, 0},
 		{"claude_progress_mentioning_tool_use_id_ignored", "", "toolu_A", claudeCallA + claudeProgA, 0},
+		{"claude_top_level_sidechain_ignored", "", "toolu_A", claudeCallA + claudeSidechainIgnored, 0},
 		{"claude_parallel_pending_B_separate_line_refused", "", "toolu_A", claudeCallA + claudeCallB, 26},
+		{"claude_parallel_pending_B_nested_progress_input_refused", "", "toolu_A", claudeCallA + claudeCallBNestedProg, 26},
+		{"claude_parallel_pending_B_nested_sidechain_input_refused", "", "toolu_A", claudeCallA + claudeCallBNestedSide, 26},
 		{"claude_parallel_pending_B_same_assistant_line_refused", "", "toolu_A", claudeSame, 26},
 		{"claude_answered_A_returns_25", "", "toolu_A", claudeCallA + claudeResA, 25},
+		{"claude_answered_A_nested_progress_toolUseResult_returns_25", "", "toolu_A", claudeCallA + claudeResANestedProg, 25},
 		{"claude_prior_turn_stale_call_reset_by_human_prompt", "", "toolu_A", claudeCallB + claudeHuman + claudeCallA, 0},
 		{
 			"codex_unique_pending_A", "1", "call_A",
@@ -636,12 +651,172 @@ func TestScreenMatchPhase6_SSHCheckClaudeInstAWKSemantics(t *testing.T) {
 				`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_A","output":"ok"}}` + "\n",
 			25,
 		},
+		{
+			"codex_0177_item_completed_in_progress_keeps_A_pending", "1", "call_0177_A",
+			codex0177TaskStarted + codex0177CallA + codex0177ItemInProgress,
+			0,
+		},
+		{
+			"codex_0177_item_completed_command_execution_returns_25", "1", "call_0177_A",
+			codex0177TaskStarted + codex0177CallA + codex0177ItemDoneA,
+			25,
+		},
+		{
+			"codex_0177_item_completed_followed_by_new_pending_B_allows_B", "1", "call_0177_B",
+			codex0177TaskStarted + codex0177CallA + codex0177ItemDoneA + codex0177CallB,
+			0,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := runCheck(t, tc.cx, "1", tc.id, tc.log); got != tc.want {
 				t.Fatalf("check_claude_inst(%s) exit = %d, want %d", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestScreenMatchPhase6_SSHNavStepExit25And26MapTo409 verifies that when SSH
+// fallback multi-key replies (["down", "enter"] or ["down", "space"]) fail on
+// the pre-nav check_claude_inst() with exit 25 or 26 (0 keys sent), the gateway
+// returns HTTP 409 already_answered / instance_changed (never 502) and does NOT
+// record a fresh dedup answered entry.
+func TestScreenMatchPhase6_SSHNavStepExit25And26MapTo409(t *testing.T) {
+	claudeScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"Bash command",
+		"  echo nav-exit-test",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	claudeLog := `{"type":"assistant","cwd":"/home/dev/work","message":{"content":[{"type":"tool_use","id":"toolu_p6_nav","name":"Bash","input":{"command":"echo nav-exit-test"}}]}}` + "\n"
+
+	multiScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"←  ☐ Features  ✔ Submit  →",
+		"Pick features:",
+		"❯ 1. [ ] Alpha",
+		"  2. [ ] Beta",
+		"  3. [ ] Gamma",
+		"  Submit",
+		"Space to toggle · Enter to select · Esc to cancel",
+	}, "\n")
+	multiLog := `{"type":"assistant","cwd":"/home/dev/work","message":{"content":[{"type":"tool_use","id":"toolu_p6_nav_space","name":"AskUserQuestion","input":{"questions":[{"header":"Features","question":"Pick features:","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"},{"label":"Gamma"}]}]}}]}}` + "\n"
+
+	cases := []struct {
+		name      string
+		sid       string
+		instID    string
+		screen    string
+		log       string
+		keys      []string
+		choice    string
+		exitCode  uint32
+		wantError string
+	}{
+		{
+			name:      "down_enter_exit_25_already_answered",
+			sid:       "55555555-5555-4555-8555-555555555625",
+			instID:    "toolu_p6_nav",
+			screen:    claudeScreen,
+			log:       claudeLog,
+			keys:      []string{"down", "enter"},
+			choice:    "No",
+			exitCode:  25,
+			wantError: "already_answered",
+		},
+		{
+			name:      "down_enter_exit_26_instance_changed",
+			sid:       "55555555-5555-4555-8555-555555555626",
+			instID:    "toolu_p6_nav",
+			screen:    claudeScreen,
+			log:       claudeLog,
+			keys:      []string{"down", "enter"},
+			choice:    "No",
+			exitCode:  26,
+			wantError: "instance_changed",
+		},
+		{
+			name:      "down_space_exit_25_already_answered",
+			sid:       "55555555-5555-4555-8555-555555555627",
+			instID:    "toolu_p6_nav_space",
+			screen:    multiScreen,
+			log:       multiLog,
+			keys:      []string{"down", "space"},
+			choice:    "2. [ ] Beta",
+			exitCode:  25,
+			wantError: "already_answered",
+		},
+		{
+			name:      "down_space_exit_26_instance_changed",
+			sid:       "55555555-5555-4555-8555-555555555628",
+			instID:    "toolu_p6_nav_space",
+			screen:    multiScreen,
+			log:       multiLog,
+			keys:      []string{"down", "space"},
+			choice:    "2. [ ] Beta",
+			exitCode:  26,
+			wantError: "instance_changed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPhase4ReplyFixture(t, "claude", tc.sid, false, nil, tc.screen, tc.log)
+			st, scr := f.call("screen", f.basePayload())
+			if st != http.StatusOK || scr["instance_id"] != tc.instID {
+				t.Fatalf("screen = (%d, %+v), want instance_id=%s", st, scr, tc.instID)
+			}
+
+			var navAttempts atomic.Int32
+			locateOut := "tmux=%0 99 /dev/pts/1\x00" +
+				"panetty=/dev/pts/1\x00" +
+				"pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + tc.sid + "\nlog=" + f.logPath + "\nagent=claude\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
+			f.env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+				return func(ch ssh.Channel) {
+					defer ch.Close()
+					switch {
+					case strings.Contains(cmd, "corral-send-"):
+						_, _ = io.Copy(io.Discard, ch)
+						navAttempts.Add(1)
+						_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{tc.exitCode}))
+						return
+					case f.logPath != "" && strings.Contains(cmd, f.logPath):
+						_, _ = ch.Write([]byte(tc.log))
+					case strings.Contains(cmd, "capture-pane") && strings.Contains(cmd, "-J"):
+						_, _ = ch.Write([]byte(fmt.Sprintf("%d\n%s%s", len(tc.screen), tc.screen, tc.screen)))
+					case strings.Contains(cmd, "capture-pane"):
+						_, _ = ch.Write([]byte(tc.screen))
+					default:
+						_, _ = ch.Write([]byte(locateOut))
+					}
+					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+				}
+			})
+
+			p := f.basePayload()
+			p["digest"] = scr["digest"]
+			p["instance_id"] = tc.instID
+			p["keys"] = tc.keys
+			p["choice"] = tc.choice
+			st, rep := f.call("reply", p)
+			if st != http.StatusConflict || rep["error"] != tc.wantError {
+				t.Fatalf("reply(%s) = (%d, %+v), want (409, error=%q)", tc.name, st, rep, tc.wantError)
+			}
+			// Only the single navCmd pre-check ran (exited 25/26 before sending any key);
+			// no second step (Enter/Space) was ever attempted.
+			if got := navAttempts.Load(); got != 1 {
+				t.Fatalf("corral-send invocations = %d, want 1 (aborted on navCmd pre-check before step 2)", got)
+			}
+			// Must NOT record dedup "answered" state on refused exit 25/26.
+			f.env.srv.replies.mu.Lock()
+			entry := f.env.srv.replies.m[f.env.srv.convoReplyKey(f.env.sess, "%0")]
+			f.env.srv.replies.mu.Unlock()
+			if entry != nil && !entry.at.IsZero() {
+				t.Fatalf("navCmd exit %d must NOT record dedup answered entry (at=%v)", tc.exitCode, entry.at)
 			}
 		})
 	}

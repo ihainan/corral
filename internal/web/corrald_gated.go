@@ -387,6 +387,21 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					steps.Add(1)
 					navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
 					if navErr != nil {
+						var hostExitErr *sshx.ExitError
+						if errors.As(navErr, &hostExitErr) && (hostExitErr.Status == 25 || hostExitErr.Status == 26) {
+							reason := "already_answered"
+							if hostExitErr.Status == 26 {
+								reason = "instance_changed"
+							}
+							if req.RefusalOut != nil {
+								*req.RefusalOut = &gatedRefusalMeta{
+									Stage:    "pre_submit",
+									KeyIndex: 1,
+									Reason:   reason,
+									KeysSent: 0,
+								}
+							}
+						}
 						if req.What != "" {
 							s.perfGatedVia(req.What, "ssh", t0, navErr, sess.HostID)
 						}
@@ -798,6 +813,21 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 				steps.Add(1)
 				navOut, navErr := execGatedSSH(ctx, navCmd, "", steps.Done)
 				if navErr != nil {
+					var hostExitErr *sshx.ExitError
+					if errors.As(navErr, &hostExitErr) && (hostExitErr.Status == 25 || hostExitErr.Status == 26) {
+						reason := "already_answered"
+						if hostExitErr.Status == 26 {
+							reason = "instance_changed"
+						}
+						if req.RefusalOut != nil {
+							*req.RefusalOut = &gatedRefusalMeta{
+								Stage:    "pre_submit",
+								KeyIndex: 1,
+								Reason:   reason,
+								KeysSent: 0,
+							}
+						}
+					}
 					if req.What != "" {
 						s.perfGatedVia(req.What, "ssh", t0, navErr, sess.HostID)
 					}
