@@ -30,7 +30,7 @@
     "@types/hast": "3.0.5",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
-    "@vitejs/plugin-react": "6.3.0",
+    "@vitejs/plugin-react": "6.3.1",
     "typescript": "7.0.2",
     "typescript-api": "npm:typescript@5.9.3",
     "vite": "8.4.0"
