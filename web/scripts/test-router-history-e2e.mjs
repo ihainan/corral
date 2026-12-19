@@ -1,0 +1,785 @@
+// Real headless Chromium E2E regression tests for router.ts & SettingsModalHost
+// history stack integrity across BOTH:
+//   1. Native Navigation API mode (window.navigation enabled)
+//   2. Fallback mode (window.navigation undefined via Page.addScriptToEvaluateOnNewDocument)
+//
+// Cases verified in both modes:
+//   Case 1: Forward from dirty /settings -> /agents (and multi-step history.go(2) -> /keys)
+//           - Cancel stays on /settings, preserves dirty draft and forward history
+//           - Confirm lands on /agents, and pressing Forward again is a no-op (never loops back)
+//   Case 2: /admin/settings#storage modal -> dirty edit -> Back/Forward
+//           - 2A: stamped entry (/admin/settings#storage -> /admin/users -> Back -> dirty Forward)
+//           - 2B: unmarked pushState + popstate from / -> dirty Back -> Confirm closes modal on /
+//                 -> pressing Forward re-enters /admin/settings#storage and reopens modal
+//   Case 3: Multi-step history.go(2) across #security, #features, unmarked #storage + dirty Back
+//           - Confirm dialog blocks UI switch to #features while open
+//           - Cancel keeps URL & UI at #storage with dirty edit intact
+//           - Confirm lands cleanly on #features inside open modal
+//   Case 4: #security (#base) -> unmarked #features (#old) -> #storage (#draft) dirty Back
+//           - Zero history.go(-1)/go(1) ping-pong oscillation; leave guard fires once
+//           - Cancel keeps #storage; Confirm lands cleanly on #features
+
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import http from 'node:http'
+import { homedir } from 'node:os'
+import { dirname, extname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { appDist } from './app-dist.mjs'
+import { closeHttpServer, stopProcessGroup, testBrowserFlags, waitPageTarget, waitViewportReady } from './cdp-target.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const webDir = resolve(here, '..')
+
+const CHROMIUM_STARTUP_TIMEOUT_MS = 60000
+const WAIT_TIMEOUT_MS = 15000
+
+function findChromium() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+  ].filter(Boolean)
+  const pwCache = join(homedir(), '.cache', 'ms-playwright')
+  if (existsSync(pwCache)) {
+    try {
+      for (const entry of readdirSync(pwCache).sort().reverse()) {
+        if (entry.startsWith('chromium_headless_shell-')) {
+          candidates.push(join(pwCache, entry, 'chrome-headless-shell-linux64', 'chrome-headless-shell'))
+        } else if (entry.startsWith('chromium-')) {
+          candidates.push(join(pwCache, entry, 'chrome-linux64', 'chrome'))
+        }
+      }
+    } catch {
+      // ignore unreadable cache
+    }
+  }
+  return candidates.find((p) => existsSync(p))
+}
+
+class CDPClient {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl
+    this.ws = null
+    this.nextId = 1
+    this.pending = new Map()
+    this.errors = []
+  }
+  async connect() {
+    await new Promise((resolveConn, rejectConn) => {
+      const ws = new WebSocket(this.wsUrl)
+      this.ws = ws
+      ws.addEventListener('open', () => resolveConn())
+      ws.addEventListener('error', (e) => rejectConn(e))
+      ws.addEventListener('message', (ev) => {
+        const msg = JSON.parse(String(ev.data))
+        if (msg.method === 'Runtime.exceptionThrown') {
+          const desc =
+            msg.params?.exceptionDetails?.exception?.description ||
+            msg.params?.exceptionDetails?.text ||
+            'Runtime.exceptionThrown'
+          this.errors.push(desc)
+          return
+        }
+        if (msg.id && this.pending.has(msg.id)) {
+          const { resolve: res, reject: rej } = this.pending.get(msg.id)
+          this.pending.delete(msg.id)
+          if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)))
+          else res(msg.result)
+        }
+      })
+    })
+  }
+  send(method, params = {}) {
+    const id = this.nextId++
+    return new Promise((res, rej) => {
+      this.pending.set(id, { resolve: res, reject: rej })
+      this.ws.send(JSON.stringify({ id, method, params }))
+    })
+  }
+  async evalJson(expr) {
+    const r = await this.send('Runtime.evaluate', {
+      expression: expr,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    if (r.exceptionDetails) {
+      throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'Runtime.evaluate exception')
+    }
+    return r.result?.value
+  }
+  close() {
+    try {
+      this.ws?.close()
+    } catch {
+      // ignore
+    }
+  }
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.png': 'image/png',
+}
+
+function sendJson(res, body, status = 200) {
+  res.statusCode = status
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.end(JSON.stringify(body))
+}
+
+function startAppServer(distDir) {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const adminMe = {
+    id: 1,
+    username: 'admin',
+    display_name: 'Admin User',
+    role: 'admin',
+    must_change_password: false,
+    mfa_enabled: false,
+    mfa_required: false,
+  }
+  const sysSettings = {
+    settings: [
+      {
+        key: 'recording_days',
+        env: 'CORRAL_RECORDING_DAYS',
+        group: 'storage',
+        type: 'int',
+        value: 30,
+        default_value: 30,
+        min: 1,
+        max: 3650,
+        source: 'default',
+        locked: false,
+      },
+      {
+        key: 'max_sessions_per_user',
+        env: 'CORRAL_MAX_SESSIONS_PER_USER',
+        group: 'sessions',
+        type: 'int',
+        value: 20,
+        default_value: 20,
+        min: 1,
+        max: 1000,
+        source: 'default',
+        locked: false,
+      },
+    ],
+    status: {
+      version: '0.9.9-test',
+      commit: 'abc1234',
+      uptime_seconds: 1440,
+      data_dir_bytes: 380 * 1024 * 1024,
+      recordings_dir_bytes: 369 * 1024 * 1024,
+      online_sessions: 1,
+      corrald_enabled: true,
+      corrald_available: true,
+    },
+  }
+  const securityPolicy = {
+    require_totp: false,
+    forbid_saved_password: false,
+    current_admin_can_require_totp: true,
+    users_without_totp: 0,
+    login_idle_timeout_seconds: 86400,
+    login_max_age_seconds: 604800,
+  }
+  const hosts = [
+    { id: 1, name: 'dev-box', address: '10.0.0.10', port: 22, username: 'ops', auth: 'key', corrald_state: 'off' },
+  ]
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const p = url.pathname
+
+    if (p === '/api/bootstrap') {
+      return sendJson(res, {
+        version: '0.9.9-test',
+        setup_needed: false,
+        default_language: 'zh-CN',
+        forwarding: false,
+        code: false,
+        upload_max_bytes: 10 * 1024 * 1024,
+        recording: true,
+        recordings: true,
+        exited_agents: false,
+        user: adminMe,
+      })
+    }
+    if (p === '/api/me') return sendJson(res, adminMe)
+    if (p === '/api/prefs') return sendJson(res, { theme: 'light', lang: 'zh-CN', rev: 1 })
+    if (p === '/api/hosts') return sendJson(res, hosts)
+    if (p === '/api/sessions') return sendJson(res, [])
+    if (p === '/api/sessions/exited') return sendJson(res, [])
+    if (p === '/api/credentials') return sendJson(res, [])
+    if (p === '/api/push') return sendJson(res, { enabled: false, devices: [] })
+    if (p === '/api/subscriptions') return sendJson(res, { items: [], server_time: nowSec, cooldown_seconds: 300 })
+    if (p === '/api/translate/config') return sendJson(res, { enabled: false, mode: 'translate', source: 'system', has_system_default: false })
+    if (p === '/api/speech/config') return sendJson(res, { enabled: false, source: 'system', has_system_default: false })
+    if (p === '/api/corrald/hints') return sendJson(res, { hints: [] })
+    if (p === '/api/corrald/notices') return sendJson(res, { notices: [] })
+    if (p === '/api/update') return sendJson(res, { available: false })
+    if (p === '/api/admin/settings') return sendJson(res, sysSettings)
+    if (p === '/api/admin/security-policy') return sendJson(res, securityPolicy)
+    if (p === '/api/admin/users') return sendJson(res, [{ id: 1, username: 'admin', display_name: 'Admin User', role: 'admin', created_at: nowSec - 86400 }])
+    if (p === '/api/admin/sessions') return sendJson(res, [])
+    if (p === '/api/admin/invites') return sendJson(res, [])
+    if (p === '/api/admin/tokens') return sendJson(res, [])
+    if (p === '/api/admin/audit') return sendJson(res, [])
+    if (p === '/api/admin/reply-refusals') return sendJson(res, { records: [], total: 0, dropped: 0, max_records: 1000, retention_days: 14 })
+    if (p.startsWith('/api/')) return sendJson(res, {})
+
+    // Static assets & SPA fallback
+    const rel = p === '/' ? '/index.html' : p
+    let filePath = join(distDir, rel)
+    if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
+      filePath = join(distDir, 'index.html')
+    }
+    const ext = extname(filePath)
+    res.statusCode = 200
+    res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream')
+    res.end(readFileSync(filePath))
+  })
+
+  return new Promise((resolveServer) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      resolveServer({ server, baseUrl: `http://127.0.0.1:${addr.port}` })
+    })
+  })
+}
+
+async function launchChromium(chromeBin, userDataDir) {
+  const args = [
+    ...testBrowserFlags,
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    'about:blank',
+  ]
+  const proc = spawn(chromeBin, args, {
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+  const port = await new Promise((resolvePort, rejectPort) => {
+    let stderr = ''
+    const timer = setTimeout(() => {
+      rejectPort(new Error(`Chromium CDP startup timeout after ${CHROMIUM_STARTUP_TIMEOUT_MS}ms; stderr=${stderr.slice(-500)}`))
+    }, CHROMIUM_STARTUP_TIMEOUT_MS)
+    const onData = (chunk) => {
+      stderr += String(chunk)
+      const m = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)
+      if (m) {
+        clearTimeout(timer)
+        proc.stderr.off('data', onData)
+        resolvePort(Number(m[1]))
+      }
+    }
+    proc.stderr.on('data', onData)
+    proc.once('exit', (code, sig) => {
+      clearTimeout(timer)
+      rejectPort(new Error(`Chromium exited early (code=${code}, sig=${sig}); stderr=${stderr.slice(-500)}`))
+    })
+  })
+
+  const pageTarget = await waitPageTarget(port, CHROMIUM_STARTUP_TIMEOUT_MS)
+  const cdp = new CDPClient(pageTarget.webSocketDebuggerUrl)
+  await cdp.connect()
+  await cdp.send('Page.enable')
+  await cdp.send('Runtime.enable')
+  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true })
+  return { proc, cdp }
+}
+
+async function runSuiteForMode(chromeBin, baseUrl, mode) {
+  const hideNavigationApi = mode === 'no-navigation-api'
+  const cacheBase = join(webDir, 'node_modules', '.cache')
+  mkdirSync(cacheBase, { recursive: true })
+  const userDataDir = mkdtempSync(join(cacheBase, `router-e2e-${mode}-`))
+  let proc = null
+  let cdp = null
+
+  try {
+    const launched = await launchChromium(chromeBin, userDataDir)
+    proc = launched.proc
+    cdp = launched.cdp
+
+    if (hideNavigationApi) {
+      await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `
+          try {
+            Object.defineProperty(window, 'navigation', {
+              value: undefined,
+              configurable: true,
+              writable: true,
+            });
+          } catch {
+            try { delete window.navigation; } catch {}
+          }
+        `,
+      })
+    }
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    })
+
+    const evalJson = (expr) => cdp.evalJson(expr)
+
+    const waitFor = async (expr, label, timeoutMs = WAIT_TIMEOUT_MS) => {
+      const deadline = Date.now() + timeoutMs
+      let last = null
+      while (Date.now() < deadline) {
+        try {
+          last = await evalJson(expr)
+          if (last) return last
+        } catch (err) {
+          last = { error: err?.message || String(err) }
+        }
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      const diag = await evalJson(`({
+        href: location.href,
+        pathname: location.pathname,
+        hash: location.hash,
+        hasSettingsModal: Boolean(document.querySelector('.dialog.settings-modal')),
+        modalHead: document.querySelector('.dialog.settings-modal .sm-head')?.textContent?.trim() || null,
+        hasConfirm: Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger')),
+        hasNav: typeof window.navigation,
+      })`).catch(() => null)
+      throw new Error(`[${mode}] Timed out waiting for ${label} (last=${JSON.stringify(last)}, diag=${JSON.stringify(diag)}, errors=${JSON.stringify(cdp.errors.slice(-5))})`)
+    }
+
+    const loadPath = async (path) => {
+      await cdp.send('Page.navigate', { url: `${baseUrl}${path}` })
+      await waitFor(`Boolean(document.querySelector('#root') && document.querySelector('#root').childElementCount > 0)`, `app mount (${path})`)
+      await waitViewportReady(evalJson, 1440, 900, { mobile: false })
+      const navType = await evalJson(`typeof window.navigation`)
+      if (hideNavigationApi) {
+        assert.equal(navType, 'undefined', `[${mode}] window.navigation must be hidden`)
+      } else {
+        assert.equal(navType, 'object', `[${mode}] window.navigation must be present in default Chromium`)
+      }
+    }
+
+    const editRetentionDays = async (selectorPrefix, val) => {
+      await waitFor(`Boolean(document.querySelector('${selectorPrefix} .preset-chip[aria-expanded]'))`, `${selectorPrefix} retention chip ready`)
+      const expanded = await evalJson(`document.querySelector('${selectorPrefix} .preset-chip[aria-expanded]')?.getAttribute('aria-expanded')`)
+      if (expanded !== 'true') {
+        await evalJson(`document.querySelector('${selectorPrefix} .preset-chip[aria-expanded]').click()`)
+      }
+      await waitFor(`Boolean(document.querySelector('${selectorPrefix} input[type="number"]'))`, `${selectorPrefix} retention input visible`)
+      await evalJson(`(() => {
+        const inp = document.querySelector('${selectorPrefix} input[type="number"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, ${JSON.stringify(String(val))});
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await waitFor(`document.querySelector('${selectorPrefix} input[type="number"]')?.value === ${JSON.stringify(String(val))}`, `${selectorPrefix} retention set to ${val}`)
+    }
+
+    const clickCancelInConfirm = async () => {
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'confirm dialog open for cancel')
+      await evalJson(`(() => {
+        const dlg = document.querySelector('.dialog:not(.settings-modal)');
+        const keepBtn = [...dlg.querySelectorAll('button')].find((b) => !b.classList.contains('btn-danger') && !b.classList.contains('icon-btn'));
+        keepBtn.click();
+      })()`)
+      await waitFor(`!document.querySelector('.dialog:not(.settings-modal)')`, 'confirm dialog closed after cancel')
+    }
+
+    const clickDiscardInConfirm = async () => {
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'confirm dialog open for discard')
+      await evalJson(`document.querySelector('.dialog:not(.settings-modal) .btn-danger').click()`)
+      await waitFor(`!document.querySelector('.dialog:not(.settings-modal)')`, 'confirm dialog closed after discard')
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 1: Forward from dirty /settings/sysconf/storage -> /agents
+    //         + Multi-step history.go(2) from dirty /settings -> /keys
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/settings/sysconf/storage')
+      await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 1 settings storage page loaded')
+
+      // Navigate /settings/sysconf/storage -> /agents via real app link
+      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
+      await waitFor(`location.pathname === '/agents'`, 'Case 1 navigated to /agents')
+
+      // Back to /settings/sysconf/storage (clean)
+      await evalJson(`history.back()`)
+      await waitFor(`location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 1 Back to /settings/sysconf/storage')
+
+      // Make unsaved edit
+      await editRetentionDays('.sm-shell.is-page', '42')
+
+      // Forward to /agents -> blocked -> Cancel -> stays on /settings & preserves /agents in forward history
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 1 Forward opened discard confirm')
+      await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 1 URL reverted to /settings/sysconf/storage while confirm open')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname`), '/settings/sysconf/storage', `[${mode}] Case 1 Cancel keeps /settings/sysconf/storage`)
+      assert.equal(await evalJson(`document.querySelector('.sm-shell.is-page input[type="number"]')?.value`), '42', `[${mode}] Case 1 Cancel preserves dirty value 42`)
+
+      // Forward again -> proves /agents is STILL in Forward history! -> Confirm Discard -> lands on /agents
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 1 second Forward opened discard confirm (forward history preserved)')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/agents'`, 'Case 1 Confirm landed on /agents')
+
+      // Pressing Forward AGAIN must be a no-op (MUST NOT loop back to /settings/sysconf/storage!)
+      await evalJson(`history.forward()`)
+      await new Promise((r) => setTimeout(r, 250))
+      assert.equal(await evalJson(`location.pathname`), '/agents', `[${mode}] Case 1 Forward after Discard must stay on /agents (no duplicate /settings loop)`)
+
+      // And Back returns cleanly to /settings/sysconf/storage
+      await evalJson(`history.back()`)
+      await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 1 Back after Discard returns to /settings/sysconf/storage')
+
+      // Case 1b: Multi-step history.go(2) from dirty /settings/sysconf/storage -> /agents -> /keys
+      await loadPath('/settings/sysconf/storage')
+      await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 1b loaded storage')
+      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
+      await waitFor(`location.pathname === '/agents'`, 'Case 1b navigated to /agents')
+      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
+      await waitFor(`location.pathname === '/keys'`, 'Case 1b navigated to /keys')
+      await evalJson(`history.go(-2)`)
+      await waitFor(`location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 1b go(-2) back to storage')
+      await editRetentionDays('.sm-shell.is-page', '55')
+      await evalJson(`history.go(2)`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 1b go(2) opened discard confirm')
+      await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 1b URL reverted to storage during go(2) confirm')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/keys'`, 'Case 1b Confirm replayed full +2 delta to /keys')
+      await evalJson(`history.forward()`)
+      await new Promise((r) => setTimeout(r, 200))
+      assert.equal(await evalJson(`location.pathname`), '/keys', `[${mode}] Case 1b Forward after go(2) Discard stays on /keys`)
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: /admin/settings#storage modal -> dirty edit -> Back/Forward
+    //         2A: stamped navigate() entry (/admin/settings#storage <-> /admin/users)
+    //         2B: unmarked history.pushState + PopStateEvent from / -> dirty Back -> Forward
+    // -------------------------------------------------------------------------
+    {
+      // 2A: stamped router navigation from /admin/settings#storage -> /admin/users -> Back -> dirty Forward -> Back
+      await loadPath('/admin/settings#storage')
+      await waitFor(
+        `document.querySelector('.dialog.settings-modal') && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 2A /admin/settings#storage modal open',
+      )
+      await evalJson(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]').click()`)
+      await waitFor(`location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`, 'Case 2A navigated to /admin/users and closed modal')
+      await evalJson(`history.back()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 2A Back reopened /admin/settings#storage modal',
+      )
+      await editRetentionDays('.dialog.settings-modal', '42')
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 2A dirty Forward opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`, 'Case 2A Confirm closed modal and landed on /admin/users')
+      await new Promise((r) => setTimeout(r, 150))
+      assert.equal(await evalJson(`location.pathname`), '/admin/users', `[${mode}] Case 2A must not clobber /admin/users with /`)
+      await evalJson(`history.back()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 2A Back returns cleanly to /admin/settings#storage and reopens modal',
+      )
+
+      // 2B: unmarked history.pushState(null, '', '/admin/settings#storage') + PopStateEvent('popstate') from /
+      await loadPath('/')
+      await waitFor(`location.pathname === '/' && !document.querySelector('.dialog.settings-modal')`, 'Case 2B loaded /')
+      await evalJson(`(() => {
+        window.history.pushState(null, '', '/admin/settings#storage');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal')) && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 2B unmarked pushState+popstate opened /admin/settings#storage modal',
+      )
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      // Back -> Cancel -> stays on /admin/settings#storage with modal open and edit intact
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 2B dirty Back opened confirm')
+      await waitFor(`location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 2B URL reverted to /admin/settings#storage while confirm open')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#storage', `[${mode}] Case 2B Cancel stays on /admin/settings#storage`)
+      assert.equal(await evalJson(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value`), '42', `[${mode}] Case 2B Cancel keeps dirty value 42`)
+
+      // Back -> Confirm Discard -> lands on / AND closes modal WITHOUT overwriting Forward history!
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 2B second dirty Back opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(
+        `location.pathname === '/' && location.hash === '' && !document.querySelector('.dialog.settings-modal')`,
+        'Case 2B Confirm closed modal and landed cleanly on /',
+      )
+      await new Promise((r) => setTimeout(r, 150))
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/', `[${mode}] Case 2B remains on / after discard`)
+      assert.equal(await evalJson(`Boolean(document.querySelector('.dialog.settings-modal'))`), false, `[${mode}] Case 2B modal stays closed on /`)
+
+      // Forward MUST return to /admin/settings#storage and reopen the modal (NOT /)
+      await evalJson(`history.forward()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal')) && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 2B Forward returned to /admin/settings#storage and reopened modal',
+      )
+
+      // 2C: Modal ALREADY open on / (via Ctrl+,) before unmarked pushState+popstate to /admin/settings#storage
+      //     -> dirty edit -> Back to / -> Confirm Discard closes modal AND Forward reopens /admin/settings#storage
+      await loadPath('/')
+      await waitFor(`location.pathname === '/' && !document.querySelector('.dialog.settings-modal')`, 'Case 2C loaded /')
+      await evalJson(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true }))`)
+      await waitFor(`Boolean(document.querySelector('.dialog.settings-modal'))`, 'Case 2C opened modal on /')
+      await evalJson(`(() => {
+        window.history.pushState(null, '', '/admin/settings#storage');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 2C retargeted already-open modal to /admin/settings#storage',
+      )
+      await editRetentionDays('.dialog.settings-modal', '42')
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 2C dirty Back opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(
+        `location.pathname === '/' && location.hash === '' && !document.querySelector('.dialog.settings-modal')`,
+        'Case 2C Confirm closed modal on / even when modal had been open prior to /admin/settings',
+      )
+      await evalJson(`history.forward()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 2C Forward returned to /admin/settings#storage and reopened modal',
+      )
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 3 (leftover-review3b #7): Multi-step history.go(2) across #security,
+    //        #features, unmarked #storage + dirty Back
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/admin/settings#security')
+      await waitFor(
+        `location.hash === '#security' && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 3 loaded #security',
+      )
+      await evalJson(`location.hash = '#features'`)
+      await waitFor(
+        `location.hash === '#features' && /Features|功能与默认[值项]/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 3 moved to #features',
+      )
+      await evalJson(`location.hash = '#storage'`)
+      await waitFor(
+        `location.hash === '#storage' && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 3 moved to unmarked #storage',
+      )
+
+      // Jump back 2 steps to #security, then forward 2 steps directly to unmarked #storage
+      await evalJson(`history.go(-2)`)
+      await waitFor(
+        `location.hash === '#security' && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 3 go(-2) landed on #security',
+      )
+      await evalJson(`history.go(2)`)
+      await waitFor(
+        `location.hash === '#storage' && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 3 go(2) landed on unmarked #storage',
+      )
+
+      // Make dirty edit on #storage, then press Back to #features
+      await editRetentionDays('.dialog.settings-modal', '42')
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 3 dirty Back opened confirm dialog')
+      await new Promise((r) => setTimeout(r, 150))
+
+      // CRITICAL: While confirm dialog is open, UI MUST stay on #storage (NOT mutated to #features!)
+      const whileOpen = await evalJson(`({
+        url: location.pathname + location.hash,
+        head: document.querySelector('.dialog.settings-modal .sm-head')?.textContent?.trim() || '',
+        val: document.querySelector('.dialog.settings-modal input[type="number"]')?.value ?? null,
+      })`)
+      assert.equal(whileOpen.url, '/admin/settings#storage', `[${mode}] Case 3 URL stays #storage while confirm open`)
+      assert.match(whileOpen.head, /Storage|存储与录像/, `[${mode}] Case 3 UI must NOT switch to #features while confirm open (got ${whileOpen.head})`)
+      assert.equal(whileOpen.val, '42', `[${mode}] Case 3 dirty value 42 kept while confirm open`)
+
+      // Cancel keeps URL & UI at #storage
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#storage', `[${mode}] Case 3 Cancel keeps #storage`)
+      assert.match(
+        await evalJson(`document.querySelector('.dialog.settings-modal .sm-head')?.textContent?.trim() || ''`),
+        /Storage|存储与录像/,
+        `[${mode}] Case 3 Cancel keeps Storage UI`,
+      )
+
+      // Back + Confirm lands cleanly on #features
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 3 second dirty Back opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#features' && Boolean(document.querySelector('.dialog.settings-modal')) && /Features|功能与默认[值项]/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 3 Confirm landed cleanly on #features',
+      )
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 4 (leftover-review3b #8): #security (#base) -> unmarked #features (#old)
+    //        -> #storage (#draft) dirty Back: zero go(-1)/go(1) ping-pong,
+    //        leave guard fires once
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/admin/settings#security')
+      await waitFor(
+        `location.hash === '#security' && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 4 loaded #security (#base)',
+      )
+      // Unmarked #old entry via native hash navigation
+      await evalJson(`location.hash = '#features'`)
+      await waitFor(
+        `location.hash === '#features' && /Features|功能与默认[值项]/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 4 moved to unmarked #features (#old)',
+      )
+      // #draft entry via native hash navigation
+      await evalJson(`location.hash = '#storage'`)
+      await waitFor(
+        `location.hash === '#storage' && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 4 moved to #storage (#draft)',
+      )
+
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      // Instrument history.go/back/forward and popstate to detect any ping-pong oscillation
+      await evalJson(`(() => {
+        window.__routerProbe = { goCalls: [], popstates: 0, confirmOpens: 0 };
+        const origGo = history.go.bind(history);
+        const origBack = history.back.bind(history);
+        const origFwd = history.forward.bind(history);
+        history.go = function(delta) {
+          window.__routerProbe.goCalls.push({ fn: 'go', delta });
+          return origGo(delta);
+        };
+        history.back = function() {
+          window.__routerProbe.goCalls.push({ fn: 'back', delta: -1 });
+          return origBack();
+        };
+        history.forward = function() {
+          window.__routerProbe.goCalls.push({ fn: 'forward', delta: 1 });
+          return origFwd();
+        };
+        window.addEventListener('popstate', () => {
+          window.__routerProbe.popstates++;
+        });
+        let prevConfirm = false;
+        const obs = new MutationObserver(() => {
+          const cur = Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'));
+          if (cur && !prevConfirm) window.__routerProbe.confirmOpens++;
+          prevConfirm = cur;
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+      })()`)
+
+      // Trigger dirty Back from #storage (#draft) onto unmarked #features (#old)
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 4 dirty Back opened confirm')
+      await new Promise((r) => setTimeout(r, 350))
+
+      const probe = await evalJson(`({
+        probe: window.__routerProbe,
+        url: location.pathname + location.hash,
+        head: document.querySelector('.dialog.settings-modal .sm-head')?.textContent?.trim() || '',
+        val: document.querySelector('.dialog.settings-modal input[type="number"]')?.value ?? null,
+      })`)
+      assert.equal(probe.url, '/admin/settings#storage', `[${mode}] Case 4 stays at #storage during confirm`)
+      assert.match(probe.head, /Storage|存储与录像/, `[${mode}] Case 4 UI stays on Storage during confirm`)
+      assert.equal(probe.val, '42', `[${mode}] Case 4 preserves dirty value 42`)
+      // Only our initial history.back() call — zero ping-pong history.go(±1) calls!
+      assert.equal(
+        probe.probe.goCalls.length,
+        1,
+        `[${mode}] Case 4 must have zero router history.go ping-pong calls (got ${JSON.stringify(probe.probe)})`,
+      )
+      assert.ok(
+        probe.probe.popstates <= 2,
+        `[${mode}] Case 4 must not oscillate popstate (got ${JSON.stringify(probe.probe)})`,
+      )
+      assert.equal(
+        probe.probe.confirmOpens,
+        1,
+        `[${mode}] Case 4 leave guard confirm must open exactly once (got ${JSON.stringify(probe.probe)})`,
+      )
+
+      // Cancel stays on #storage; subsequent Back + Confirm lands cleanly on #features
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#storage', `[${mode}] Case 4 Cancel stays on #storage`)
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 4 second dirty Back opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#features' && Boolean(document.querySelector('.dialog.settings-modal')) && /Features|功能与默认[值项]/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 4 Confirm landed cleanly on #features',
+      )
+      if (hideNavigationApi) {
+        assert.equal(
+          await evalJson(`history.state`),
+          null,
+          `[${mode}] Case 4 router must NEVER stamp/overwrite history.state on unmarked #features entry`,
+        )
+      }
+    }
+
+    assert.deepEqual(cdp.errors, [], `[${mode}] zero uncaught page exceptions`)
+    console.log(`[router-history-e2e] ${mode}: all 4 cases passed`)
+  } finally {
+    cdp?.close()
+    await stopProcessGroup(proc)
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+    } catch (err) {
+      console.warn(`warning: could not remove Chromium profile ${userDataDir}: ${err.code || err.message}`)
+    }
+  }
+}
+
+async function main() {
+  const chromeBin = findChromium()
+  if (!chromeBin) {
+    throw new Error('Chromium binary not found; router history E2E test must not be skipped')
+  }
+  const distDir = await appDist()
+  const { server, baseUrl } = await startAppServer(distDir)
+  try {
+    await runSuiteForMode(chromeBin, baseUrl, 'navigation-api')
+    await runSuiteForMode(chromeBin, baseUrl, 'no-navigation-api')
+    console.log('router-history-e2e: ok')
+  } finally {
+    await closeHttpServer(server)
+  }
+}
+
+main().catch((err) => {
+  console.error(err)
+  process.exit(1)
+})
