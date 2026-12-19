@@ -22,6 +22,7 @@ import (
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/store"
+	"github.com/ihainan/corral/internal/term"
 )
 
 func TestScreenMatchPhase4ConvoGatedScriptSizeBudget(t *testing.T) {
@@ -821,5 +822,412 @@ func TestScreenMatchPhase4StructuredRPCToolUseIDPassthrough(t *testing.T) {
 	cxRecs, err := env.srv.store.ListApprovalReceipts(ctx, env.sess.ID, "%0", codexSID, 30)
 	if err != nil || len(cxRecs) != 1 || cxRecs[0].InstanceID != "item_cx_call_99" || cxRecs[0].EvidenceSource != store.ReceiptEvidenceRPC || cxRecs[0].ActorSource != store.ReceiptActorRPC {
 		t.Fatalf("Codex RPC receipt must preserve verbatim itemId in InstanceID, got (%+v, %v)", cxRecs, err)
+	}
+
+	// P1-14: When CORRAL_SCREEN_MATCH_V2=off, structured RPC receipts keep
+	// baseline rpcInstanceID == lookup.req.ID (not lookup.req.ToolUseID).
+	env.srv.screenMatchV2Enabled = false
+	cxSt.mu.Lock()
+	cxSt.agent = "claude"
+	cxSt.sid = sid
+	cxSt.bind = &convoBind{Agent: "claude", Pane: "%0", Session: sid}
+	cxSt.mu.Unlock()
+	env.srv.permHooks.upsertRequest(env.userID, env.hostID, proto.PermissionRequestInfo{
+		ID:          "perm-rpc-v2off",
+		LaunchToken: launchTok,
+		SessionID:   sid,
+		ToolUseID:   "toolu_ignored_when_v2_off",
+		ToolName:    "Bash",
+		ToolInput:   json.RawMessage(`{"command":"pwd"}`),
+		CreatedAtMs: time.Now().UnixMilli(),
+	}, permTarget)
+	rawBody, _ = json.Marshal(map[string]any{
+		"request_id": "perm-rpc-v2off",
+		"pane":       "%0",
+		"behavior":   "allow",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/sessions/"+env.sess.ID+"/conversation/permission", bytes.NewReader(rawBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", env.sess.ID)
+	req = req.WithContext(context.WithValue(req.Context(), userKey, &store.User{ID: env.userID, Username: "alice", Role: "user"}))
+	rec = httptest.NewRecorder()
+	env.srv.apiConversationPermission(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("V2=off Claude RPC decide = (%d, %s), want 200", rec.Code, rec.Body.String())
+	}
+	offRecs, err := env.srv.store.ListApprovalReceipts(ctx, env.sess.ID, "%0", sid, 30)
+	if err != nil {
+		t.Fatalf("ListApprovalReceipts failed: %v", err)
+	}
+	foundBaselineID := false
+	for _, r := range offRecs {
+		if r.InstanceID == "toolu_ignored_when_v2_off" {
+			t.Fatalf("V2=off RPC receipt must NOT use ToolUseID, got %+v", r)
+		}
+		if r.InstanceID == "perm-rpc-v2off" {
+			foundBaselineID = true
+		}
+	}
+	if !foundBaselineID {
+		t.Fatalf("V2=off RPC receipt must keep baseline lookup.req.ID (perm-rpc-v2off), got %+v", offRecs)
+	}
+}
+
+func TestRound2ScreenDigestSandwichMutatedChoiceRefusalAndMultiQuestionNoReceipt(t *testing.T) {
+	ctx := context.Background()
+	ts := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. P0-1: Screen1 -> Log -> Screen2 digest mismatch in convoScreen must
+	// NOT attach instance_id and must set screen_not_ready=true, screen_changed.
+	codexLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_sandwich_1","name":"exec_command","arguments":"{\"cmd\":\"echo one\"}"}}`+"\n", ts)
+	scr1 := strings.Join([]string{
+		"Would you like to run the following command?",
+		"",
+		"$ echo one",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. No",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	scr2 := strings.Replace(scr1, "$ echo one", "$ echo two", 1)
+	fSand := newPhase4ReplyFixture(t, "codex", "66666666-6666-4666-8666-666666666601", true, proto.DefaultFeatures(), scr1, codexLog)
+	fSand.env.srv.screenMatchV2Enabled = true
+	convoScreenReReadMu.Lock()
+	convoScreenReReadHook = func(context.Context, *term.Session, string, string) ([]byte, error) {
+		return []byte(scr2), nil
+	}
+	convoScreenReReadMu.Unlock()
+	t.Cleanup(func() {
+		convoScreenReReadMu.Lock()
+		convoScreenReReadHook = nil
+		convoScreenReReadMu.Unlock()
+	})
+	st, scr := fSand.call("screen", fSand.basePayload())
+	if st != http.StatusOK {
+		t.Fatalf("screen sandwich = (%d, %+v)", st, scr)
+	}
+	if _, hasID := scr["instance_id"]; hasID {
+		t.Fatalf("screen digest sandwich mismatch must NOT attach instance_id, got %+v", scr)
+	}
+	if scr["screen_not_ready"] != true || scr["screen_not_ready_reason"] != "screen_changed" {
+		t.Fatalf("expected screen_not_ready=true screen_changed, got %+v", scr)
+	}
+	convoScreenReReadMu.Lock()
+	convoScreenReReadHook = nil
+	convoScreenReReadMu.Unlock()
+
+	// 2. P0-8: Empty choice + stale digest (cache miss, live digest differs)
+	// MUST fail closed with 409 screen_changed and 0 keys sent.
+	fEmpty := newPhase4ReplyFixture(t, "codex", "66666666-6666-4666-8666-666666666602", true, proto.DefaultFeatures(), scr1, codexLog)
+	fEmpty.env.srv.screenMatchV2Enabled = true
+	p := fEmpty.basePayload()
+	p["digest"] = strings.Repeat("0", 64) // stale digest not in cache and != live digest
+	p["instance_id"] = "call_sandwich_1"
+	p["keys"] = []string{"enter"}
+	p["choice"] = ""
+	st, rep := fEmpty.call("reply", p)
+	if st != http.StatusConflict || rep["error"] != "screen_changed" || fEmpty.paneSendCalls.Load() != 0 {
+		t.Fatalf("empty choice with stale digest must fail closed with 409 screen_changed 0 sends, got (%d, %+v) sends=%d", st, rep, fEmpty.paneSendCalls.Load())
+	}
+
+	// 3. P1-12: Multi-question Codex Q1/2 reply succeeds with 200 OK and does
+	// NOT spawn receipt polling (0 receipts recorded).
+	qLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_q12_only","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"First?\"},{\"question\":\"Second?\"}]}"}}`+"\n", ts)
+	qPost := qLog + fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call_output","call_id":"call_q12_only","output":"{\"answers\":{\"First?\":\"Yes\"}}"}}`+"\n", ts)
+	q1Screen := strings.Join([]string{
+		"Questions 1/2 (2 unanswered)",
+		"First?",
+		"",
+		"› 1. Yes",
+		"  2. No",
+		"",
+		"tab to add notes | enter to submit answer",
+	}, "\n")
+	fQ := newPhase4ReplyFixture(t, "codex", "66666666-6666-4666-8666-666666666603", true, proto.DefaultFeatures(), q1Screen, qLog)
+	fQ.env.srv.screenMatchV2Enabled = true
+	fQ.env.srv.approvalReceiptsEnabled = true
+	fQ.paneSendRes = proto.PaneSendResult{
+		Exit:          0,
+		KeysSent:      1,
+		ParserVersion: convo.PromptSemanticVersion,
+		LogCursor: &proto.PaneSendLogCursor{
+			Offset:      int64(len(qLog)),
+			AtLineStart: true,
+			ToolName:    "request_user_input",
+			PrefixSeed:  []byte(qLog),
+		},
+	}
+	fQ.logFn = func() string {
+		if fQ.paneSendCalls.Load() == 0 {
+			return qLog
+		}
+		return qPost
+	}
+	st, scr = fQ.call("screen", fQ.basePayload())
+	if st != http.StatusOK || scr["instance_id"] != "call_q12_only" {
+		t.Fatalf("Q1/2 screen = (%d, %+v)", st, scr)
+	}
+	p = fQ.basePayload()
+	p["digest"] = scr["digest"]
+	p["instance_id"] = "call_q12_only"
+	p["keys"] = []string{"enter"}
+	p["choice"] = "1. Yes"
+	st, rep = fQ.call("reply", p)
+	if st != http.StatusOK || rep["ok"] != true {
+		t.Fatalf("Q1/2 reply = (%d, %+v)", st, rep)
+	}
+	fQ.env.srv.receiptVerifyWg.Wait()
+	qRecs, err := fQ.env.srv.store.ListApprovalReceipts(ctx, fQ.env.sess.ID, "%0", fQ.sid, 30)
+	if err != nil || len(qRecs) != 0 {
+		t.Fatalf("intermediate Q1/2 step must NOT record approval receipt, got (%+v, %v)", qRecs, err)
+	}
+
+	// 4. P2-16: Exit 11 with reason="instance_not_found" on tmux V2 reply maps
+	// to 409 approval_terminal_only (matching herdr_v2_reply.go).
+	fNotFound := newPhase4ReplyFixture(t, "codex", "66666666-6666-4666-8666-666666666604", true, proto.DefaultFeatures(), scr1, codexLog)
+	fNotFound.env.srv.screenMatchV2Enabled = true
+	fNotFound.paneSendRes = proto.PaneSendResult{
+		Exit:   11,
+		Reason: "instance_not_found",
+	}
+	st, scr = fNotFound.call("screen", fNotFound.basePayload())
+	if st != http.StatusOK || scr["instance_id"] != "call_sandwich_1" {
+		t.Fatalf("notfound screen = (%d, %+v)", st, scr)
+	}
+	p = fNotFound.basePayload()
+	p["digest"] = scr["digest"]
+	p["instance_id"] = "call_sandwich_1"
+	p["keys"] = []string{"enter"}
+	p["choice"] = "1. Yes, proceed (y)"
+	st, rep = fNotFound.call("reply", p)
+	if st != http.StatusConflict || rep["error"] != errCodeApprovalTerminalOnly {
+		t.Fatalf("V2 exit=11 instance_not_found must map to 409 approval_terminal_only, got (%d, %+v)", st, rep)
+	}
+}
+
+func TestRound2SSHInvalidInstIDAndV2HostScriptIsolation(t *testing.T) {
+	// P1-10: SSH fallback with V2=on and shell-unsafe call_id must fail closed
+	// with 409 approval_terminal_only instead of silently dropping instid.
+	ts := time.Now().UTC().Format(time.RFC3339)
+	unsafeID := "call;rm -rf /"
+	codexLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":%q,"name":"exec_command","arguments":"{\"cmd\":\"echo hi\"}"}}`+"\n", ts, unsafeID)
+	scr1 := strings.Join([]string{
+		"Would you like to run the following command?",
+		"",
+		"$ echo hi",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. No",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	fSSH := newPhase4ReplyFixture(t, "codex", "66666666-6666-4666-8666-666666666605", false, nil, scr1, codexLog)
+	fSSH.env.srv.screenMatchV2Enabled = true
+	st, scr := fSSH.call("screen", fSSH.basePayload())
+	if st != http.StatusOK || scr["instance_id"] != unsafeID {
+		t.Fatalf("ssh invalid instid screen = (%d, %+v)", st, scr)
+	}
+	p := fSSH.basePayload()
+	p["digest"] = scr["digest"]
+	p["instance_id"] = unsafeID
+	p["keys"] = []string{"enter"}
+	p["choice"] = "1. Yes, proceed (y)"
+	st, rep := fSSH.call("reply", p)
+	if st != http.StatusConflict || rep["error"] != errCodeApprovalTerminalOnly {
+		t.Fatalf("SSH fallback with invalid host instid must refuse with 409 approval_terminal_only, got (%d, %+v)", st, rep)
+	}
+
+	// P1-14: convoGatedWithTmuxAndInstance sets v2=1 only when V2=true and
+	// keeps server_tool_use gated behind v2=="1".
+	cmdOff := convoGatedWithTmuxAndInstance("reply:abc", "tmux", "s1", "%0", "", 100, 200, "sid", "keys", []string{"Enter"}, 0, tmuxTargetID{SessionID: "$0"}, claudeHostInstance{ID: "toolu_1", LogPath: "/tmp/a.jsonl", V2: false})
+	cmdOn := convoGatedWithTmuxAndInstance("reply:abc", "tmux", "s1", "%0", "", 100, 200, "sid", "keys", []string{"Enter"}, 0, tmuxTargetID{SessionID: "$0"}, claudeHostInstance{ID: "toolu_1", LogPath: "/tmp/a.jsonl", V2: true})
+	if !strings.Contains(cmdOff, " v2=\n") || !strings.Contains(cmdOn, " v2=1\n") {
+		t.Fatalf("expected v2 flag toggled strictly by claudeHostInstance.V2")
+	}
+	if len(cmdOn) >= 116<<10 {
+		t.Fatalf("convoGatedWithTmuxAndInstance size %d must stay strictly < 116 KiB", len(cmdOn))
+	}
+}
+
+func TestRound2HerdrUnlabeledPaneLiveProcAndPartialSent(t *testing.T) {
+	ts := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. P0-6: Unlabeled herdr pane (agent=="") with no live Claude/Codex proc
+	// under V2=on MUST fail closed with 409 approval_terminal_only (0 keys sent).
+	{
+		h := newHarness(t)
+		h.srv.screenMatchV2Enabled = true
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "", "status": "blocked"}},
+		)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+		hd.setScreen("Some unknown terminal prompt\n› 1. Continue\n  2. Abort\n")
+
+		notifyTimingMu.Lock()
+		prevProbe := herdrReplyProbeHook
+		herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+			return herdrClaudeProbeResult{}, true
+		}
+		notifyTimingMu.Unlock()
+		codexInstanceLogMu.Lock()
+		prevFront := codexFrontHook
+		codexFrontHook = func(context.Context, *term.Session, string, string) *convoProc { return nil }
+		codexInstanceLogMu.Unlock()
+		t.Cleanup(func() {
+			notifyTimingMu.Lock()
+			herdrReplyProbeHook = prevProbe
+			notifyTimingMu.Unlock()
+			codexInstanceLogMu.Lock()
+			codexFrontHook = prevFront
+			codexInstanceLogMu.Unlock()
+		})
+
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "get unlabeled screen")
+		dig, _ := r.json()["digest"].(string)
+		rep := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+		mustStatus(t, rep, 409, "unlabeled herdr pane under V2 must refuse")
+		if rep.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("unlabeled herdr pane = (%q, typed=%v), want %s with 0 keys", rep.code(), hd.typed(), errCodeApprovalTerminalOnly)
+		}
+	}
+
+	// 2. P0-7 (Claude noProc) & P0-7 (Codex non-fg) + P2-16 (Herdr partial_sent when keysSent > 0).
+	{
+		h := newHarness(t)
+		h.srv.screenMatchV2Enabled = true
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "claude", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "claude", "status": "blocked"}},
+		)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+		claudeScr := strings.Join([]string{
+			"────────────────────────────────────────────────────────────",
+			"Bash command",
+			"",
+			"  pwd",
+			"",
+			"Do you want to proceed?",
+			"❯ 1. Yes",
+			"  2. No",
+			"Esc to cancel · Tab to amend",
+		}, "\n")
+		hd.setScreen(claudeScr)
+		claudeLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_noproc_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+		notifyTimingMu.Lock()
+		prevProbe := herdrReplyProbeHook
+		herdrReplyProbeHook = func(_ context.Context, _ *term.Session, _, _, _ string, _ int) (herdrClaudeProbeResult, bool) {
+			return herdrClaudeProbeResult{
+				noProc:    true,
+				noProcSID: "77777777-7777-4777-8777-777777777701",
+				noProcLog: "/home/test/.claude/projects/p/77777777-7777-4777-8777-777777777701.jsonl",
+				logBytes:  []byte(claudeLog),
+				logOK:     true,
+				logSize:   int64(len(claudeLog)),
+			}, true
+		}
+		notifyTimingMu.Unlock()
+		defer func() {
+			notifyTimingMu.Lock()
+			herdrReplyProbeHook = prevProbe
+			notifyTimingMu.Unlock()
+		}()
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "claude noProc screen")
+		if r.json()["approval_readonly"] != true {
+			t.Fatalf("claude noProc must degrade to approval_readonly=true, got %+v", r.json())
+		}
+		dig, _ := r.json()["digest"].(string)
+		rep := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_noproc_1", "keys": []string{"1"}, "choice": "Yes"})
+		mustStatus(t, rep, 409, "claude noProc reply refused")
+		if rep.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("claude noProc reply = (%q, typed=%v), want %s with 0 keys", rep.code(), hd.typed(), errCodeApprovalTerminalOnly)
+		}
+	}
+
+	{
+		h := newHarness(t)
+		h.srv.screenMatchV2Enabled = true
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "status": "blocked"}},
+		)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+		codexScr := strings.Join([]string{
+			"Would you like to run the following command?",
+			"",
+			"$ echo hi",
+			"",
+			"› 1. Yes, proceed (y)",
+			"  2. No, and tell Codex what to do differently (esc)",
+			"",
+			"Press enter to confirm or esc to cancel",
+		}, "\n")
+		hd.setScreen(codexScr)
+		codexLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_herdr_ps","name":"exec_command","arguments":"{\"cmd\":\"echo hi\"}"}}`+"\n", ts)
+		codexSID := "77777777-7777-4777-8777-777777777702"
+		fgFlag := false
+		codexInstanceLogMu.Lock()
+		prevLog := codexInstanceLogHook
+		prevFront := codexFrontHook
+		codexInstanceLogHook = func(context.Context, *term.Session, string, string) ([]byte, bool) {
+			return []byte(codexLog), true
+		}
+		codexFrontHook = func(context.Context, *term.Session, string, string) *convoProc {
+			return &convoProc{
+				agent: "codex",
+				pid:   5001,
+				start: 99001,
+				fg:    fgFlag,
+				sid:   codexSID,
+				log:   "/home/test/.codex/sessions/2026/12/19/rollout-" + codexSID + ".jsonl",
+			}
+		}
+		codexInstanceLogMu.Unlock()
+		defer func() {
+			codexInstanceLogMu.Lock()
+			codexInstanceLogHook = prevLog
+			codexFrontHook = prevFront
+			codexInstanceLogMu.Unlock()
+		}()
+
+		// Backgrounded Codex (fg=false) degrades to approval_readonly=true.
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "backgrounded codex screen")
+		if r.json()["approval_readonly"] != true {
+			t.Fatalf("backgrounded codex (fg=false) must degrade to approval_readonly=true, got %+v", r.json())
+		}
+
+		// Foreground Codex (fg=true): bind cleanly, then send ["down", "enter"]
+		// while screen stays on option 1 (cursor fails to move) -> MUST return
+		// 409 partial_sent (keys_sent=1), NOT menu_changed, without sending Enter!
+		fgFlag = true
+		r = admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "foreground codex screen")
+		if r.json()["instance_id"] != "call_herdr_ps" {
+			t.Fatalf("expected instance_id=call_herdr_ps, got %+v", r.json())
+		}
+		dig, _ := r.json()["digest"].(string)
+		rep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      dig,
+			"instance_id": "call_herdr_ps",
+			"keys":        []string{"down", "enter"},
+			"choice":      "2. No, and tell Codex what to do differently (esc)",
+		})
+		mustStatus(t, rep, 409, "unmoved cursor after down must return 409 partial_sent")
+		if rep.code() != "partial_sent" {
+			t.Fatalf("expected error=partial_sent after down was sent, got (%q, %+v)", rep.code(), rep.json())
+		}
+		if typed := hd.typed(); len(typed) != 1 || fmt.Sprint(typed[0]["keys"]) != "[down]" {
+			t.Fatalf("expected only [down] sent and NO enter, got %v", typed)
+		}
 	}
 }

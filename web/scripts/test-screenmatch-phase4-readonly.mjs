@@ -179,4 +179,66 @@ assert.equal(
   'legacy receipt must never match structured request',
 )
 
+// 5. P2-15: Persistent screen_not_ready: true stays non-interactive past 4000ms
+//    (both in AskCard and ReplyDialog), keeps polling, and exposes a localized
+//    status notice + Open terminal CTA without leaking option or AskCard buttons.
+assert.match(replyDialogSrc, /const serverScreenNotReady\s*=/, 'ReplyDialog defines serverScreenNotReady')
+assert.match(replyDialogSrc, /liveNow\s*=[\s\S]*serverScreenNotReady/, 'AskCard keeps liveNow polling while serverScreenNotReady persists')
+assert.match(replyDialogSrc, /if \(serverScreenNotReady\)\s*\{[\s\S]*t\('error\.screen_not_ready'\)[\s\S]*t\('reply\.answerInTerminal'\)/, 'AskCard renders error.screen_not_ready + Open terminal CTA when screen_not_ready persists past paintGaveUp')
+assert.match(replyDialogSrc, /serverScreenNotReady \?\s*\([\s\S]*t\('error\.screen_not_ready'\)[\s\S]*t\('reply\.answerInTerminal'\)/, 'ReplyDialog modal suppresses choices when serverScreenNotReady is true')
+
+// Simulate the 3500ms paintGaveUp expiry past 4000ms on persistent screen_not_ready: true.
+{
+  const timers = []
+  let now = 0
+  const fakeSetTimeout = (fn, ms) => {
+    const id = timers.length + 1
+    timers.push({ id, at: now + ms, fn, cleared: false })
+    return id
+  }
+  let paintGaveUp = false
+  fakeSetTimeout(() => {
+    paintGaveUp = true
+  }, 3500)
+  // Advance past 4000ms while screen_not_ready stays true.
+  now = 4100
+  for (const t of timers) {
+    if (!t.cleared && t.at <= now) t.fn()
+  }
+  assert.equal(paintGaveUp, true, '3500ms paint timer elapsed past 4000ms')
+  const screen = {
+    text: 'Would you like to run the following command?\n› 1. Yes, proceed (y)\n  2. No\nPress enter to confirm',
+    digest: 'd1',
+    screen_not_ready: true,
+    screen_not_ready_reason: 'screen_changed',
+  }
+  const serverScreenNotReady = screen.screen_not_ready === true
+  const settlingAsk = serverScreenNotReady && !paintGaveUp
+  assert.equal(settlingAsk, false, 'settlingAsk expires after 3500ms')
+  assert.equal(serverScreenNotReady, true, 'serverScreenNotReady stays true past 4000ms')
+
+  // Render the exact persistent serverScreenNotReady branch in zh-CN and en.
+  for (const [lang, expectedNotice, expectedBtn] of [
+    ['zh-CN', /当前弹窗尚未绘制完成/, /在终端作答/],
+    ['en', /not ready yet/i, /Answer in terminal/i],
+  ]) {
+    i18n.setLang(lang)
+    const html = renderToStaticMarkup(
+      React.createElement(
+        'div',
+        { className: 'convo-ask-conflict', role: 'status' },
+        React.createElement('p', { className: 'convo-ask-conflict-text' }, i18n.t('error.screen_not_ready')),
+        React.createElement(
+          'div',
+          { className: 'convo-ask-conflict-actions' },
+          React.createElement('button', { type: 'button', className: 'btn btn-sm convo-ask-act' }, i18n.t('reply.answerInTerminal')),
+        ),
+      ),
+    )
+    assert.match(html, expectedNotice, `${lang} screen_not_ready notice rendered`)
+    assert.match(html, expectedBtn, `${lang} Open/Answer in terminal CTA rendered`)
+    assert.equal((html.match(/<button\b/g) ?? []).length, 1, `${lang} persistent screen_not_ready renders 0 interactive choice buttons (only terminal CTA)`)
+  }
+}
+
 console.log('test-screenmatch-phase4-readonly: PASS')

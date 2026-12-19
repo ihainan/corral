@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
 
@@ -379,5 +381,264 @@ func TestCallGateOwnAnswerFreeTextQuestionOnly(t *testing.T) {
 	})
 	if res2.Exit == 0 || len(*pasted2) != 0 {
 		t.Fatalf("free-text submit on non-question approval must fail closed with 0 bytes pasted, got res=%+v pasted=%v", res2, *pasted2)
+	}
+}
+
+func makeCallGateWithStep(agent, sid, callID, target, step string) string {
+	return "call:" + agent + ":" + hex.EncodeToString([]byte(sid)) + ":" + hex.EncodeToString([]byte(callID)) + ":" + hex.EncodeToString([]byte(target)) + ":" + hex.EncodeToString([]byte(step))
+}
+
+func TestRound2CallGateLogScreenLogAtomicityRefusesConcurrentWrite(t *testing.T) {
+	// P0-2: If the bound log advances WHILE readPlainScreen is capturing the
+	// screen (on both attempts), verifyCallState MUST fail closed with
+	// exit=10, reason="screen_changed", 0 keys sent.
+	initLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_race_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	pwdScreen := makePermScreen("pwd", 1, 0)
+	var logPath string
+	env := newSemTestEnv(t, initLog, func(readIdx int, _ []string) string {
+		if logPath != "" {
+			f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+			if err == nil {
+				_, _ = f.WriteString(fmt.Sprintf(`{"type":"system","subtype":"progress","n":%d}`+"\n", readIdx))
+				_ = f.Close()
+			}
+		}
+		return pwdScreen
+	})
+	logPath = env.logPath
+	res := env.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  env.sock,
+		PID:     env.pid,
+		Start:   env.start,
+		SID:     env.sid,
+		LenSpec: "keys",
+		Keys:    []string{"1"},
+		Gate:    makeCallGate("claude", env.sid, "toolu_race_1", "Yes"),
+		LogPath: env.logPath,
+	})
+	if res.Exit != 10 || res.Reason != "screen_changed" || res.KeysSent != 0 || len(*env.sent) != 0 {
+		t.Fatalf("concurrent log write during screen read must refuse with exit=10 reason=screen_changed 0 keys, got %+v sent=%v", res, *env.sent)
+	}
+}
+
+func TestRound2CallGateExpandsClippedTailTo4MiB(t *testing.T) {
+	// P0-3: Two parallel Bash calls (toolu_big_a "pwd" and toolu_big_b "ls -la")
+	// separated by >560 KiB of assistant progress lines after a human turn
+	// start: the initial 512 KiB tail clips off toolu_big_a and the turn start,
+	// so verifyCallState MUST expand to 4 MiB and still resolve toolu_big_a.
+	pad := `{"type":"system","subtype":"pad","blob":"` + strings.Repeat("x", 1024) + `"}` + "\n"
+	var sb strings.Builder
+	sb.WriteString(`{"type":"user","message":{"content":"run both commands"}}` + "\n")
+	sb.WriteString(`{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_big_a","name":"Bash","input":{"command":"pwd"}}]}}` + "\n")
+	for i := 0; i < 600; i++ {
+		sb.WriteString(pad)
+	}
+	sb.WriteString(`{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_big_b","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n")
+	pwdScreen := makePermScreen("pwd", 1, 0)
+	env := newSemTestEnv(t, sb.String(), func(int, []string) string { return pwdScreen })
+	res := env.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  env.sock,
+		PID:     env.pid,
+		Start:   env.start,
+		SID:     env.sid,
+		LenSpec: "keys",
+		Keys:    []string{"1"},
+		Gate:    makeCallGate("claude", env.sid, "toolu_big_a", "Yes"),
+		LogPath: env.logPath,
+	})
+	if res.Exit != 0 || res.KeysSent != 1 {
+		t.Fatalf("4 MiB clipped-tail expansion must resolve toolu_big_a, got %+v", res)
+	}
+}
+
+func TestRound2CallGateStepMismatchSpaceToggleAndPostPasteRefusal(t *testing.T) {
+	ts := time.Now().UTC().Format(time.RFC3339)
+	qLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_q_steps","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"Q1?\"},{\"question\":\"Q2?\"}]}"}}`+"\n", ts)
+	q1Screen := strings.Join([]string{
+		"Questions 1/2 (2 unanswered)",
+		"Q1?",
+		"",
+		"› 1. Yes",
+		"  2. No",
+		"",
+		"tab to add notes | enter to submit answer",
+	}, "\n")
+	q2Screen := strings.Join([]string{
+		"Questions 2/2 (1 unanswered)",
+		"Q2?",
+		"",
+		"› 1. Yes",
+		"  2. No",
+		"",
+		"tab to add notes | enter to submit answer",
+	}, "\n")
+	step1 := convo.DialogStepKey("codex", convo.CheckDialogReady("codex", q1Screen))
+	if step1 == "" {
+		t.Fatal("expected non-empty DialogStepKey for Codex Q1")
+	}
+
+	// P0-8: 5-part call: gate bound to step1 must refuse when live screen already advanced to Q2.
+	envStep, _ := makeFakeCodexCallEnv(t, qLog, func(int, []string) string { return q2Screen })
+	resStep := envStep.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  envStep.sock,
+		PID:     envStep.pid,
+		Start:   envStep.start,
+		SID:     envStep.sid,
+		LenSpec: "keys",
+		Keys:    []string{"enter"},
+		Gate:    makeCallGateWithStep("codex", envStep.sid, "call_q_steps", "1. Yes", step1),
+		LogPath: envStep.logPath,
+	})
+	if resStep.Exit != 20 || resStep.Reason != "menu_changed" || resStep.KeysSent != 0 {
+		t.Fatalf("step mismatch must refuse with exit=20 menu_changed 0 keys, got %+v", resStep)
+	}
+
+	// P1-9: Post-paste screen transition from Q1 -> Q2 right before Enter must
+	// return exitPartialSent (23) and NEVER press Enter.
+	var pastedPtr *[]string
+	envPaste, pasted := makeFakeCodexCallEnv(t, qLog, func(_ int, _ []string) string {
+		if pastedPtr != nil && len(*pastedPtr) > 0 {
+			return q2Screen
+		}
+		return q1Screen
+	})
+	pastedPtr = pasted
+	resPaste := envPaste.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  envPaste.sock,
+		PID:     envPaste.pid,
+		Start:   envPaste.start,
+		SID:     envPaste.sid,
+		LenSpec: "5",
+		Text:    []byte("hello"),
+		Gate:    makeCallGateWithStep("codex", envPaste.sid, "call_q_steps", "", step1),
+		LogPath: envPaste.logPath,
+	})
+	if resPaste.Exit != exitPartialSent || len(*pasted) != 1 || len(*envPaste.sent) != 0 {
+		t.Fatalf("post-paste step change must return exitPartialSent (23) without pressing Enter, got res=%+v pasted=%v sent=%v", resPaste, *pasted, *envPaste.sent)
+	}
+
+	// P0-8 Space toggle target verification: ["Down", "Space"] bound to Beta
+	// refuses with exitPartialSent if cursor failed to land on Beta.
+	multiLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_multi_1","name":"AskUserQuestion","input":{"questions":[{"header":"Features","question":"Pick features:","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}}]}}` + "\n"
+	multiScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"←  ☐ Features  ✔ Submit  →",
+		"Pick features:",
+		"❯ 1. [ ] Alpha",
+		"  2. [ ] Beta",
+		"  Submit",
+		"Space to toggle · Enter to select · Esc to cancel",
+	}, "\n")
+	envSpace := newSemTestEnv(t, multiLog, func(int, []string) string { return multiScreen })
+	resSpace := envSpace.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  envSpace.sock,
+		PID:     envSpace.pid,
+		Start:   envSpace.start,
+		SID:     envSpace.sid,
+		LenSpec: "keys",
+		Keys:    []string{"Down", "Space"},
+		Gate:    makeCallGate("claude", envSpace.sid, "toolu_multi_1", "2. Beta"),
+		LogPath: envSpace.logPath,
+	})
+	if resSpace.Exit != exitPartialSent || resSpace.KeysSent != 1 || len(*envSpace.sent) != 1 || (*envSpace.sent)[0] != "Down" {
+		t.Fatalf("Space toggle with unmoved focus must stop before Space with exitPartialSent, got res=%+v sent=%v", resSpace, *envSpace.sent)
+	}
+}
+
+func TestRound2CallGateMidSendLogRotationAbortsBeforeEnter(t *testing.T) {
+	// P1-11: Replacing the log file with a new inode after Down is sent must
+	// abort with exitPartialSent reason="log_rotated" before pressing Enter.
+	initLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_rot_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
+	scr1 := makePermScreen("pwd", 1, 0)
+	scr2 := makePermScreen("pwd", 3, 0)
+	var logPath string
+	rotated := false
+	env := newSemTestEnv(t, initLog, func(_ int, sent []string) string {
+		if len(sent) > 0 {
+			if !rotated && logPath != "" {
+				rotated = true
+				tmp := logPath + ".new"
+				_ = os.WriteFile(tmp, []byte(initLog), 0o600)
+				_ = os.Rename(tmp, logPath)
+			}
+			return scr2
+		}
+		return scr1
+	})
+	logPath = env.logPath
+	res := env.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  env.sock,
+		PID:     env.pid,
+		Start:   env.start,
+		SID:     env.sid,
+		LenSpec: "keys",
+		Keys:    []string{"Down", "Enter"},
+		Gate:    makeCallGate("claude", env.sid, "toolu_rot_1", "No"),
+		LogPath: env.logPath,
+	})
+	if res.Exit != exitPartialSent || res.Reason != "log_rotated" || res.KeysSent != 1 || len(*env.sent) != 1 {
+		t.Fatalf("mid-send log rotation must abort before Enter with exitPartialSent log_rotated, got res=%+v sent=%v", res, *env.sent)
+	}
+}
+
+func TestRound2PermissionRegistryRegisterPreservesVerbatimToolUseID(t *testing.T) {
+	// P1-13: PermissionRegistry.Register must populate info.ToolUseID verbatim
+	// so gateway receives it on permission.pending / Decide -> receipt.
+	reg := NewPermissionRegistry(PermissionRegistryOptions{
+		HoldTimeout: 5 * time.Second,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resCh := make(chan proto.PermissionRegisterResult, 1)
+	go func() {
+		res, _ := reg.Register(ctx, nil, proto.PermissionRegisterParams{
+			SessionID: "11111111-2222-4333-8444-555555555501",
+			CWD:       "/work/proj",
+			ToolUseID: "toolu_real_hook_123",
+			ToolName:  "Bash",
+			ToolInput: json.RawMessage(`{"command":"pwd"}`),
+		})
+		resCh <- res
+	}()
+
+	var got proto.PermissionRequestInfo
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		list := reg.List()
+		if len(list) == 1 {
+			got = list[0]
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got.ID == "" {
+		t.Fatal("timed out waiting for pending permission request")
+	}
+	if got.ToolUseID != "toolu_real_hook_123" {
+		t.Fatalf("PermissionRequestInfo.ToolUseID = %q, want %q", got.ToolUseID, "toolu_real_hook_123")
+	}
+	if _, rpcErr := reg.Decide(proto.PermissionDecideParams{
+		ID:       got.ID,
+		Behavior: proto.PermissionBehaviorAllow,
+	}); rpcErr != nil {
+		t.Fatalf("Decide failed: %v", rpcErr)
+	}
+	select {
+	case <-resCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Register to unblock")
 	}
 }

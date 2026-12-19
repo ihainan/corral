@@ -1,6 +1,9 @@
 package convo
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // V2DialogKind classifies a ready terminal dialog for v2 call-ID binding.
 type V2DialogKind string
@@ -13,11 +16,49 @@ const (
 	V2DialogNonTool    V2DialogKind = "non_tool"
 )
 
+func subjectHeaderAndTail(subject string) (firstTrim, headerPair, lastTrim string) {
+	lines := strings.Split(subject, "\n")
+	var secondTrim string
+	for _, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if firstTrim == "" {
+			firstTrim = t
+		} else if secondTrim == "" {
+			secondTrim = t
+		}
+		lastTrim = t
+	}
+	headerPair = firstTrim
+	if secondTrim != "" {
+		headerPair += " " + secondTrim
+	}
+	return firstTrim, headerPair, lastTrim
+}
+
+func isCodexEditsHeader(firstTrim, headerPair string) bool {
+	return codexEditsHeaderRe.MatchString(firstTrim) || codexEditsHeaderRe.MatchString(headerPair)
+}
+
+func isCodexRunHeader(firstTrim, headerPair string) bool {
+	return codexRunApprovalHeaderRe.MatchString(firstTrim) || codexRunApprovalHeaderRe.MatchString(headerPair)
+}
+
+func isCodexPositiveApprovalHeader(firstTrim, headerPair string) bool {
+	return isCodexRunHeader(firstTrim, headerPair) ||
+		isCodexEditsHeader(firstTrim, headerPair) ||
+		codexApprovalHeaderRe.MatchString(firstTrim) ||
+		codexApprovalHeaderRe.MatchString(headerPair)
+}
+
 // ClassifyDialogKind classifies a ready DialogReadiness result into a coarse
 // dialog kind used to verify compatibility with a pending tool call in the
-// session log (e.g. rejecting non-tool menus such as folder trust, login, or
-// update dialogs when a tool call is pending, or rejecting mismatched
-// question vs permission dialogs).
+// session log. For Codex, this is a strict positive allowlist: only explicit
+// Codex tool-approval headers and question headers are accepted as tool
+// dialogs; non-tool prompts (folder trust, plan confirmation, update, login)
+// and unknown menus fail closed to V2DialogNonTool.
 func ClassifyDialogKind(agent string, rd DialogReadiness) V2DialogKind {
 	if !rd.Ready || rd.Menu == nil {
 		return V2DialogUnknown
@@ -28,45 +69,40 @@ func ClassifyDialogKind(agent string, rd DialogReadiness) V2DialogKind {
 		if strings.TrimSpace(subject) == "" {
 			return V2DialogUnknown
 		}
-		firstLine, restAfterFirst, _ := strings.Cut(subject, "\n")
-		secondLine, _, _ := strings.Cut(restAfterFirst, "\n")
-		firstTrim := strings.TrimSpace(firstLine)
-		headerPair := firstTrim
-		if s2 := strings.TrimSpace(secondLine); s2 != "" {
-			headerPair += " " + s2
+		firstTrim, headerPair, lastTrim := subjectHeaderAndTail(subject)
+		isApproval := isCodexPositiveApprovalHeader(firstTrim, headerPair)
+		// A trailing non-tool prompt line (e.g. "Implement this plan?" below a
+		// plan body that happens to start with "$ ...") is always non-tool.
+		if lastTrim != "" && codexNonToolSubjectRe.MatchString(lastTrim) {
+			return V2DialogNonTool
 		}
-		isRunApproval := codexRunApprovalHeaderRe.MatchString(firstTrim) || codexRunApprovalHeaderRe.MatchString(headerPair)
-		isEdits := codexEditsHeaderRe.MatchString(subject)
-		if isRunApproval || isEdits {
+		if isApproval {
 			return V2DialogPermission
 		}
 		if codexQuestionSubjRe.FindStringSubmatch(firstTrim) != nil {
 			return V2DialogQuestion
 		}
-		if !strings.HasPrefix(firstTrim, "$ ") && codexNonToolSubjectRe.MatchString(subject) {
+		if codexNonToolSubjectRe.MatchString(subject) {
 			return V2DialogNonTool
 		}
-		return V2DialogPermission
+		return V2DialogNonTool
 
 	case "claude":
-		if rd.Semantic != nil {
-			switch rd.Semantic.Kind {
-			case PromptKindClaudeAsk, PromptKindClaudeReview:
-				return V2DialogQuestion
-			case PromptKindClaudePermission:
-				if isClaudePlanHeader(strings.Split(rd.Semantic.RegionText, "\n")) ||
-					isClaudePlanHeader(strings.Split(rd.Menu.Subject, "\n")) {
-					return V2DialogPlan
-				}
-				return V2DialogPermission
-			default:
-				return V2DialogNonTool
+		if rd.Semantic == nil || rd.Semantic.TopClipped {
+			return V2DialogNonTool
+		}
+		switch rd.Semantic.Kind {
+		case PromptKindClaudeAsk, PromptKindClaudeReview:
+			return V2DialogQuestion
+		case PromptKindClaudePermission:
+			if isClaudePlanHeader(strings.Split(rd.Semantic.RegionText, "\n")) ||
+				isClaudePlanHeader(strings.Split(rd.Menu.Subject, "\n")) {
+				return V2DialogPlan
 			}
+			return V2DialogPermission
+		default:
+			return V2DialogNonTool
 		}
-		if isClaudePlanHeader(strings.Split(rd.Menu.Subject, "\n")) {
-			return V2DialogPlan
-		}
-		return V2DialogNonTool
 
 	default:
 		return V2DialogUnknown
@@ -75,13 +111,14 @@ func ClassifyDialogKind(agent string, rd DialogReadiness) V2DialogKind {
 
 // ClaudeToolCompatibleWithDialog reports whether a main-session Claude Code
 // tool_use name is compatible with the ready dialog currently rendered on
-// screen. Released subagent dialogs ("· from the <type> agent") are NEVER
-// compatible with main-session tool calls.
+// screen. Released subagent dialogs ("· from the <type> agent") and
+// top-clipped prompts (where a subagent header may have scrolled off) are
+// NEVER compatible with main-session tool calls.
 func ClaudeToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
-	if !rd.Ready || rd.Menu == nil {
+	if !rd.Ready || rd.Menu == nil || rd.Semantic == nil {
 		return false
 	}
-	if rd.Semantic != nil && strings.TrimSpace(rd.Semantic.AgentType) != "" {
+	if rd.Semantic.TopClipped || strings.TrimSpace(rd.Semantic.AgentType) != "" {
 		return false
 	}
 	lt := strings.ToLower(strings.TrimSpace(toolName))
@@ -97,7 +134,7 @@ func ClaudeToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 		if lt == "askuserquestion" || lt == "exitplanmode" {
 			return false
 		}
-		if rd.Semantic != nil && strings.TrimSpace(rd.Semantic.ToolName) != "" {
+		if strings.TrimSpace(rd.Semantic.ToolName) != "" {
 			return claudeToolMatchesPrompt(toolName, PromptKindClaudePermission, rd.Semantic.ToolName)
 		}
 		return true
@@ -108,8 +145,8 @@ func ClaudeToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 
 // CodexToolCompatibleWithDialog reports whether a pending Codex tool/function
 // call name is compatible with the ready dialog currently rendered on screen.
-// Non-tool dialogs (folder trust, update, relogin, plan confirmation) return
-// false for every tool call.
+// Non-tool dialogs (folder trust, update, relogin, plan confirmation, unknown
+// menus) return false for every tool call.
 func CodexToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 	if !rd.Ready || rd.Menu == nil {
 		return false
@@ -128,16 +165,9 @@ func CodexToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 	if dk == V2DialogQuestion {
 		return false
 	}
-	subject := rd.Menu.Subject
-	firstLine, restAfterFirst, _ := strings.Cut(subject, "\n")
-	secondLine, _, _ := strings.Cut(restAfterFirst, "\n")
-	firstTrim := strings.TrimSpace(firstLine)
-	headerPair := firstTrim
-	if s2 := strings.TrimSpace(secondLine); s2 != "" {
-		headerPair += " " + s2
-	}
-	isRunApproval := codexRunApprovalHeaderRe.MatchString(firstTrim) || codexRunApprovalHeaderRe.MatchString(headerPair)
-	isEdits := codexEditsHeaderRe.MatchString(subject)
+	firstTrim, headerPair, _ := subjectHeaderAndTail(rd.Menu.Subject)
+	isRunApproval := isCodexRunHeader(firstTrim, headerPair)
+	isEdits := isCodexEditsHeader(firstTrim, headerPair)
 
 	if isEdits {
 		return isCodexPatchToolName(name)
@@ -152,33 +182,38 @@ func CodexToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 }
 
 // ResolveClaudeCallV2 resolves the authoritative verbatim pending Claude Code
-// tool_use ID for a ready screen:
-//   - Requires CheckDialogReady("claude", rawScreen).Ready == true.
-//   - Refuses released subagent dialogs (sem.AgentType != "") from binding to
-//     main-session tool calls.
-//   - When exactly 1 pending call is compatible with the dialog kind/tool,
-//     binds directly to its verbatim ID WITHOUT running
-//     ClaudeToolInputMatchesPromptVersion line-wrap command simulation.
-//   - When >= 2 compatible parallel pending calls exist, disambiguates via
-//     ClaudeToolInputMatchesPromptVersion: binds if exactly 1 matches, else
-//     returns InstanceAmbiguous.
-//   - When 0 compatible pending calls exist, returns InstanceNotFound.
+// tool_use ID for a ready screen assuming jsonlData covers the active turn
+// from its start. Callers reading bounded log tails should call
+// ResolveClaudeCallV2WithMeta.
 func ResolveClaudeCallV2(jsonlData []byte, rawScreen, joinedScreen string) (ClaudeInstanceMatch, DialogReadiness) {
+	m, rd, _ := ResolveClaudeCallV2WithMeta(jsonlData, rawScreen, joinedScreen, true)
+	return m, rd
+}
+
+// ResolveClaudeCallV2WithMeta resolves the authoritative verbatim pending
+// Claude Code tool_use ID for a ready screen and reports whether jsonlData
+// covered the start of the active turn (turnComplete).
+//
+// When !turnComplete (e.g. a clipped tail window did not reach the turn start
+// or file start), a single surviving compatible call is NOT assumed unique on
+// its own: ClaudeToolInputMatchesPromptVersion must confirm it, otherwise
+// InstanceAmbiguous is returned so callers fail closed.
+func ResolveClaudeCallV2WithMeta(jsonlData []byte, rawScreen, joinedScreen string, fullFromStart bool) (ClaudeInstanceMatch, DialogReadiness, bool) {
 	rd := CheckDialogReady("claude", rawScreen)
 	if !rd.Ready {
-		return ClaudeInstanceMatch{Status: InstanceNotFound}, rd
+		return ClaudeInstanceMatch{Status: InstanceNotFound}, rd, true
 	}
 	if joinedScreen != "" && rd.Semantic != nil {
 		if enriched, ok := ParseClaudePromptSemanticWithJoined(rawScreen, joinedScreen); ok && enriched != nil {
 			rd.Semantic = enriched
 		}
 	}
-	if rd.Semantic != nil && strings.TrimSpace(rd.Semantic.AgentType) != "" {
-		return ClaudeInstanceMatch{Status: InstanceNotFound}, rd
+	if rd.Semantic == nil || rd.Semantic.TopClipped || strings.TrimSpace(rd.Semantic.AgentType) != "" {
+		return ClaudeInstanceMatch{Status: InstanceNotFound}, rd, true
 	}
-	pending, _ := parseClaudePendingToolUsesMode(jsonlData, true)
+	pending, _, turnComplete := parseClaudePendingToolUsesWithMeta(jsonlData, true, fullFromStart)
 	if len(pending) == 0 {
-		return ClaudeInstanceMatch{Status: InstanceNotFound}, rd
+		return ClaudeInstanceMatch{Status: InstanceNotFound}, rd, turnComplete
 	}
 	var compat []pendingToolUseItem
 	for _, item := range pending {
@@ -188,9 +223,17 @@ func ResolveClaudeCallV2(jsonlData []byte, rawScreen, joinedScreen string) (Clau
 	}
 	switch len(compat) {
 	case 0:
-		return ClaudeInstanceMatch{Status: InstanceNotFound}, rd
+		return ClaudeInstanceMatch{Status: InstanceNotFound}, rd, turnComplete
 	case 1:
 		item := compat[0]
+		if !turnComplete {
+			if !ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, rd.Semantic) {
+				return ClaudeInstanceMatch{
+					Status:     InstanceAmbiguous,
+					Candidates: []string{item.id},
+				}, rd, false
+			}
+		}
 		return ClaudeInstanceMatch{
 			Status:    InstanceOK,
 			ID:        item.id,
@@ -198,14 +241,12 @@ func ResolveClaudeCallV2(jsonlData []byte, rawScreen, joinedScreen string) (Clau
 			ToolInput: item.input,
 			CWD:       item.cwd,
 			Version:   item.version,
-		}, rd
+		}, rd, turnComplete
 	default:
 		var matched []pendingToolUseItem
-		if rd.Semantic != nil {
-			for _, item := range compat {
-				if ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, rd.Semantic) {
-					matched = append(matched, item)
-				}
+		for _, item := range compat {
+			if ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, rd.Semantic) {
+				matched = append(matched, item)
 			}
 		}
 		if len(matched) == 1 {
@@ -217,7 +258,7 @@ func ResolveClaudeCallV2(jsonlData []byte, rawScreen, joinedScreen string) (Clau
 				ToolInput: item.input,
 				CWD:       item.cwd,
 				Version:   item.version,
-			}, rd
+			}, rd, turnComplete
 		}
 		ids := make([]string, len(compat))
 		for i, c := range compat {
@@ -226,29 +267,30 @@ func ResolveClaudeCallV2(jsonlData []byte, rawScreen, joinedScreen string) (Clau
 		return ClaudeInstanceMatch{
 			Status:     InstanceAmbiguous,
 			Candidates: ids,
-		}, rd
+		}, rd, turnComplete
 	}
 }
 
 // ResolveCodexCallV2 resolves the authoritative verbatim pending Codex call_id
-// for a ready screen:
-//   - Requires CheckDialogReady("codex", rawScreen).Ready == true.
-//   - Rejects non-tool dialogs (folder trust, update, relogin, plan menu).
-//   - When exactly 1 pending call is compatible with the dialog kind/tool,
-//     binds directly to its verbatim call_id WITHOUT running
-//     CodexPendingCallMatchesScreen full-command/question wrap matching.
-//   - When >= 2 compatible parallel pending calls exist, disambiguates via
-//     CodexPendingCallMatchesScreen: binds if exactly 1 matches, else returns
-//     InstanceAmbiguous.
-//   - When 0 compatible pending calls exist, returns InstanceNotFound.
+// for a ready screen assuming jsonlData covers the active turn from its start.
 func ResolveCodexCallV2(jsonlData []byte, rawScreen string) (CodexInstanceMatch, DialogReadiness) {
+	m, rd, _ := ResolveCodexCallV2WithMeta(jsonlData, rawScreen, true)
+	return m, rd
+}
+
+// ResolveCodexCallV2WithMeta resolves the authoritative verbatim pending Codex
+// call_id for a ready screen and reports whether jsonlData covered the active
+// turn boundary (turnComplete). When !turnComplete and len(compat)==1,
+// CodexPendingCallMatchesScreen must confirm the call or InstanceAmbiguous is
+// returned.
+func ResolveCodexCallV2WithMeta(jsonlData []byte, rawScreen string, fullFromStart bool) (CodexInstanceMatch, DialogReadiness, bool) {
 	rd := CheckDialogReady("codex", rawScreen)
 	if !rd.Ready {
-		return CodexInstanceMatch{Status: InstanceNotFound}, rd
+		return CodexInstanceMatch{Status: InstanceNotFound}, rd, true
 	}
-	pending, _ := parseCodexPendingCallsMode(jsonlData, true)
+	pending, _, turnComplete := parseCodexPendingCallsWithMeta(jsonlData, true, fullFromStart)
 	if len(pending) == 0 {
-		return CodexInstanceMatch{Status: InstanceNotFound}, rd
+		return CodexInstanceMatch{Status: InstanceNotFound}, rd, turnComplete
 	}
 	var compat []CodexPendingCall
 	for _, call := range pending {
@@ -258,10 +300,10 @@ func ResolveCodexCallV2(jsonlData []byte, rawScreen string) (CodexInstanceMatch,
 	}
 	switch len(compat) {
 	case 0:
-		return CodexInstanceMatch{Status: InstanceNotFound}, rd
+		return CodexInstanceMatch{Status: InstanceNotFound}, rd, turnComplete
 	case 1:
 		c := compat[0]
-		return CodexInstanceMatch{
+		cand := CodexInstanceMatch{
 			Status:        InstanceOK,
 			CallID:        c.CallID,
 			Name:          c.Name,
@@ -269,7 +311,14 @@ func ResolveCodexCallV2(jsonlData []byte, rawScreen string) (CodexInstanceMatch,
 			Justification: c.Justification,
 			Workdir:       c.Workdir,
 			Questions:     c.Questions,
-		}, rd
+		}
+		if !turnComplete && !CodexPendingCallMatchesScreen(cand, rawScreen) {
+			return CodexInstanceMatch{
+				Status:     InstanceAmbiguous,
+				Candidates: []string{c.CallID},
+			}, rd, false
+		}
+		return cand, rd, turnComplete
 	default:
 		var matched []CodexPendingCall
 		for _, c := range compat {
@@ -296,7 +345,7 @@ func ResolveCodexCallV2(jsonlData []byte, rawScreen string) (CodexInstanceMatch,
 				Justification: c.Justification,
 				Workdir:       c.Workdir,
 				Questions:     c.Questions,
-			}, rd
+			}, rd, turnComplete
 		}
 		cands := make([]string, len(compat))
 		for i, c := range compat {
@@ -305,7 +354,7 @@ func ResolveCodexCallV2(jsonlData []byte, rawScreen string) (CodexInstanceMatch,
 		return CodexInstanceMatch{
 			Status:     InstanceAmbiguous,
 			Candidates: cands,
-		}, rd
+		}, rd, turnComplete
 	}
 }
 
@@ -313,15 +362,22 @@ func ResolveCodexCallV2(jsonlData []byte, rawScreen string) (CodexInstanceMatch,
 // no strict tool_result yet AND resolves uniquely to wantCallID against the
 // ready Claude screen.
 func VerifyClaudeCallPendingV2(jsonlData []byte, wantCallID, rawScreen, joinedScreen string) (ClaudeInstanceCheck, DialogReadiness) {
+	chk, rd, _ := VerifyClaudeCallPendingV2WithMeta(jsonlData, wantCallID, rawScreen, joinedScreen, true)
+	return chk, rd
+}
+
+// VerifyClaudeCallPendingV2WithMeta behaves like VerifyClaudeCallPendingV2
+// while propagating fullFromStart and returning turnComplete.
+func VerifyClaudeCallPendingV2WithMeta(jsonlData []byte, wantCallID, rawScreen, joinedScreen string, fullFromStart bool) (ClaudeInstanceCheck, DialogReadiness, bool) {
 	if wantCallID == "" {
-		return ClaudeInstanceCheck{Status: InstanceNotFound}, CheckDialogReady("claude", rawScreen)
+		return ClaudeInstanceCheck{Status: InstanceNotFound}, CheckDialogReady("claude", rawScreen), true
 	}
 	if ContainsStrictToolResult(jsonlData, wantCallID) {
-		return ClaudeInstanceCheck{Status: InstanceAnswered, WantID: wantCallID}, CheckDialogReady("claude", rawScreen)
+		return ClaudeInstanceCheck{Status: InstanceAnswered, WantID: wantCallID}, CheckDialogReady("claude", rawScreen), true
 	}
-	match, rd := ResolveClaudeCallV2(jsonlData, rawScreen, joinedScreen)
+	match, rd, turnComplete := ResolveClaudeCallV2WithMeta(jsonlData, rawScreen, joinedScreen, fullFromStart)
 	if !rd.Ready {
-		return ClaudeInstanceCheck{Status: InstanceNotFound, WantID: wantCallID}, rd
+		return ClaudeInstanceCheck{Status: InstanceNotFound, WantID: wantCallID}, rd, turnComplete
 	}
 	switch match.Status {
 	case InstanceOK:
@@ -334,7 +390,7 @@ func VerifyClaudeCallPendingV2(jsonlData []byte, wantCallID, rawScreen, joinedSc
 				ToolInput: match.ToolInput,
 				CWD:       match.CWD,
 				Version:   match.Version,
-			}, rd
+			}, rd, turnComplete
 		}
 		return ClaudeInstanceCheck{
 			Status:    InstanceOK,
@@ -344,18 +400,18 @@ func VerifyClaudeCallPendingV2(jsonlData []byte, wantCallID, rawScreen, joinedSc
 			ToolInput: match.ToolInput,
 			CWD:       match.CWD,
 			Version:   match.Version,
-		}, rd
+		}, rd, turnComplete
 	case InstanceAmbiguous:
 		return ClaudeInstanceCheck{
 			Status:     InstanceAmbiguous,
 			WantID:     wantCallID,
 			Candidates: match.Candidates,
-		}, rd
+		}, rd, turnComplete
 	default:
 		return ClaudeInstanceCheck{
 			Status: InstanceNotFound,
 			WantID: wantCallID,
-		}, rd
+		}, rd, turnComplete
 	}
 }
 
@@ -363,32 +419,159 @@ func VerifyClaudeCallPendingV2(jsonlData []byte, wantCallID, rawScreen, joinedSc
 // no terminal output yet AND resolves uniquely to wantCallID against the ready
 // Codex screen.
 func VerifyCodexCallPendingV2(jsonlData []byte, wantCallID, rawScreen string) (CodexInstanceMatch, DialogReadiness) {
+	chk, rd, _ := VerifyCodexCallPendingV2WithMeta(jsonlData, wantCallID, rawScreen, true)
+	return chk, rd
+}
+
+// VerifyCodexCallPendingV2WithMeta behaves like VerifyCodexCallPendingV2 while
+// propagating fullFromStart and returning turnComplete.
+func VerifyCodexCallPendingV2WithMeta(jsonlData []byte, wantCallID, rawScreen string, fullFromStart bool) (CodexInstanceMatch, DialogReadiness, bool) {
 	if wantCallID == "" {
-		return CodexInstanceMatch{Status: InstanceNotFound}, CheckDialogReady("codex", rawScreen)
+		return CodexInstanceMatch{Status: InstanceNotFound}, CheckDialogReady("codex", rawScreen), true
 	}
-	_, completed := parseCodexPendingCallsMode(jsonlData, true)
+	_, completed, _ := parseCodexPendingCallsWithMeta(jsonlData, true, fullFromStart)
 	if completed[wantCallID] || HasStrictCodexCallOutput(jsonlData, wantCallID) {
-		return CodexInstanceMatch{Status: InstanceAnswered, CallID: wantCallID}, CheckDialogReady("codex", rawScreen)
+		return CodexInstanceMatch{Status: InstanceAnswered, CallID: wantCallID}, CheckDialogReady("codex", rawScreen), true
 	}
-	match, rd := ResolveCodexCallV2(jsonlData, rawScreen)
+	match, rd, turnComplete := ResolveCodexCallV2WithMeta(jsonlData, rawScreen, fullFromStart)
 	if !rd.Ready {
-		return CodexInstanceMatch{Status: InstanceNotFound}, rd
+		return CodexInstanceMatch{Status: InstanceNotFound}, rd, turnComplete
 	}
 	switch match.Status {
 	case InstanceOK:
 		if match.CallID != wantCallID {
 			match.Status = InstanceSuperseded
-			return match, rd
+			return match, rd, turnComplete
 		}
-		return match, rd
+		return match, rd, turnComplete
 	case InstanceAmbiguous:
-		return match, rd
+		return match, rd, turnComplete
 	default:
-		return CodexInstanceMatch{Status: InstanceNotFound}, rd
+		return CodexInstanceMatch{Status: InstanceNotFound}, rd, turnComplete
 	}
 }
 
-func targetMatchesOptionV2(liveOpt MenuOption, wantTarget string, isCodex bool) bool {
+func collapseStepWhitespace(s string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+}
+
+// DialogStepKey returns a stable step identifier for multi-step question
+// dialogs (AskUserQuestion / request_user_input) so an in-flight reply for
+// Question 1 can never land on Question 2 even though both share one call_id.
+// Returns "" for non-question dialogs.
+func DialogStepKey(agent string, rd DialogReadiness) string {
+	if !rd.Ready || rd.Menu == nil || ClassifyDialogKind(agent, rd) != V2DialogQuestion {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case "claude":
+		if rd.Semantic == nil {
+			return ""
+		}
+		var b strings.Builder
+		b.WriteString(string(rd.Semantic.Kind))
+		if rd.Semantic.HasActiveTab {
+			b.WriteString("|tab=")
+			b.WriteString(strconv.Itoa(rd.Semantic.ActiveTab))
+		}
+		if q := collapseStepWhitespace(rd.Semantic.Question); q != "" {
+			b.WriteByte('|')
+			b.WriteString(q)
+		} else if rd.Semantic.Kind == PromptKindClaudeReview {
+			b.WriteString("|review")
+		}
+		return b.String()
+
+	case "codex":
+		lines := strings.Split(rd.Menu.Subject, "\n")
+		var nonEmpty []string
+		for _, l := range lines {
+			if t := collapseStepWhitespace(l); t != "" {
+				nonEmpty = append(nonEmpty, t)
+			}
+		}
+		if len(nonEmpty) == 0 {
+			return ""
+		}
+		var b strings.Builder
+		b.WriteString("codex_q")
+		if m := codexQuestionSubjRe.FindStringSubmatch(nonEmpty[0]); m != nil {
+			b.WriteByte('|')
+			b.WriteString(m[1])
+			b.WriteByte('/')
+			b.WriteString(m[2])
+			nonEmpty = nonEmpty[1:]
+		}
+		if len(nonEmpty) > 0 {
+			b.WriteByte('|')
+			b.WriteString(strings.Join(nonEmpty, "\n"))
+		}
+		return b.String()
+
+	default:
+		return ""
+	}
+}
+
+// explicitTargetNumber extracts a leading option number from a canonical target
+// (e.g. "2. Allow" -> 2, true; "Allow" -> 0, false).
+func explicitTargetNumber(target string) (int, bool) {
+	t := strings.TrimSpace(target)
+	if idx := strings.IndexByte(t, '\t'); idx >= 0 {
+		t = strings.TrimSpace(t[:idx])
+	}
+	numStr, rest, ok := strings.Cut(t, ". ")
+	if !ok || numStr == "" || strings.TrimSpace(rest) == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func stripTargetNumberLabel(target string) string {
+	t := strings.TrimSpace(target)
+	if idx := strings.IndexByte(t, '\t'); idx >= 0 {
+		t = strings.TrimSpace(t[:idx])
+	}
+	if _, rest, ok := strings.Cut(t, ". "); ok {
+		return collapseStepWhitespace(rest)
+	}
+	return collapseStepWhitespace(t)
+}
+
+func menuHasDuplicateLabels(menu *ParsedMenu) bool {
+	if menu == nil || len(menu.Options) < 2 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(menu.Options))
+	for _, opt := range menu.Options {
+		lbl := collapseStepWhitespace(opt.Label)
+		if lbl == "" {
+			lbl = stripTargetNumberLabel(opt.Target)
+		}
+		if lbl == "" {
+			continue
+		}
+		if _, dup := seen[lbl]; dup {
+			return true
+		}
+		seen[lbl] = struct{}{}
+	}
+	return false
+}
+
+func targetMatchesOptionV2(menu *ParsedMenu, liveOpt MenuOption, wantTarget string, isCodex bool) bool {
+	wantNum, wantHasNum := explicitTargetNumber(wantTarget)
+	liveNum, liveHasNum := explicitTargetNumber(liveOpt.Target)
+	if !liveHasNum && liveOpt.Number > 0 {
+		liveNum, liveHasNum = liveOpt.Number, true
+	}
+	if wantHasNum && liveHasNum && wantNum != liveNum {
+		return false
+	}
 	if isCodex {
 		if liveOpt.Target == wantTarget || sameWrappedTarget(wantTarget, liveOpt) {
 			return true
@@ -397,15 +580,89 @@ func targetMatchesOptionV2(liveOpt MenuOption, wantTarget string, isCodex bool) 
 	if MenuTargetMatches(liveOpt.Target, wantTarget) {
 		return true
 	}
+	if menuHasDuplicateLabels(menu) {
+		return false
+	}
 	if !strings.ContainsRune(wantTarget, '\t') && !strings.ContainsRune(liveOpt.Target, '\t') && MenuChoiceMatchesTarget(wantTarget, liveOpt.Target) {
 		return true
 	}
 	return false
 }
 
+// KeysHaveSpace reports whether keys contains a Space toggle key.
+func KeysHaveSpace(keys []string) bool {
+	for _, k := range keys {
+		if k == "Space" || k == "space" || k == " " {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveDialogSpaceTarget computes the intended option target on the clicked
+// dialog when a key sequence toggles a checkbox via Space (e.g. ["Down", "Space"]
+// or ["Space"]). Refuses out-of-bounds navigation or truncated options.
+func ResolveDialogSpaceTarget(agent string, rd DialogReadiness, keys []string, wantChoice string) (string, error) {
+	if !rd.Ready || rd.Menu == nil || !KeysHaveSpace(keys) {
+		return "", ErrMenuUnreadable
+	}
+	if rd.Menu.Selected < 0 || rd.Menu.Selected >= len(rd.Menu.Options) {
+		return "", ErrMenuUnreadable
+	}
+	cur := rd.Menu.Selected
+	foundSpace := false
+	for _, k := range keys {
+		switch k {
+		case "pause":
+			continue
+		case "Up", "up":
+			if foundSpace {
+				return "", ErrMenuUnreadable
+			}
+			cur--
+		case "Down", "down":
+			if foundSpace {
+				return "", ErrMenuUnreadable
+			}
+			cur++
+		case "Space", "space", " ":
+			if foundSpace {
+				return "", ErrMenuUnreadable
+			}
+			foundSpace = true
+		default:
+			return "", ErrMenuUnreadable
+		}
+		if cur < 0 || cur >= len(rd.Menu.Options) {
+			return "", ErrMenuChanged
+		}
+	}
+	if !foundSpace {
+		return "", ErrMenuUnreadable
+	}
+	opt := rd.Menu.Options[cur]
+	if opt.Truncated || strings.TrimSpace(opt.Target) == "" {
+		return "", ErrMenuUnreadable
+	}
+	isCodex := strings.ToLower(strings.TrimSpace(agent)) == "codex"
+	if wc := strings.TrimSpace(wantChoice); wc != "" {
+		if !targetMatchesOptionV2(rd.Menu, opt, wc, isCodex) {
+			return "", ErrMenuChanged
+		}
+	}
+	return opt.Target, nil
+}
+
+// VerifyDialogSpaceTarget verifies that the currently focused option in a
+// ready dialog matches wantTarget right before sending Space.
+func VerifyDialogSpaceTarget(agent string, rd DialogReadiness, wantTarget string) error {
+	return VerifyDialogEnterTarget(agent, rd, wantTarget)
+}
+
 // VerifyDialogEnterTarget verifies that the currently focused option in a
-// ready dialog matches wantTarget (non-empty, non-truncated, exact scope
-// preserved). Used by the v2 call: send gate right before pressing Enter.
+// ready dialog matches wantTarget (non-empty, non-truncated, exact scope and
+// option number preserved). Used by the v2 call: send gate right before
+// pressing Enter or Space.
 func VerifyDialogEnterTarget(agent string, rd DialogReadiness, wantTarget string) error {
 	wantTarget = strings.TrimSpace(wantTarget)
 	if !rd.Ready || rd.Menu == nil || wantTarget == "" {
@@ -419,13 +676,17 @@ func VerifyDialogEnterTarget(agent string, rd DialogReadiness, wantTarget string
 		return ErrMenuUnreadable
 	}
 	isCodex := strings.ToLower(strings.TrimSpace(agent)) == "codex"
-	if targetMatchesOptionV2(liveOpt, wantTarget, isCodex) {
+	if targetMatchesOptionV2(rd.Menu, liveOpt, wantTarget, isCodex) {
 		return nil
 	}
 	if !isCodex && rd.Semantic != nil && rd.Semantic.SelectedIndex >= 0 && rd.Semantic.SelectedIndex < len(rd.Semantic.Options) {
 		semOpt := rd.Semantic.Options[rd.Semantic.SelectedIndex]
-		if MenuTargetMatches(semOpt.Target, wantTarget) ||
-			(!strings.ContainsRune(wantTarget, '\t') && !strings.ContainsRune(semOpt.Target, '\t') && MenuChoiceMatchesTarget(wantTarget, semOpt.Target)) {
+		semAsMenu := MenuOption{
+			Target: semOpt.Target,
+			Label:  semOpt.Label,
+			Number: semOpt.Number,
+		}
+		if targetMatchesOptionV2(rd.Menu, semAsMenu, wantTarget, false) {
 			return nil
 		}
 	}
@@ -467,11 +728,117 @@ func VerifyDialogDigitTarget(agent string, rd DialogReadiness, keys []string, wa
 	}
 	isCodex := strings.ToLower(strings.TrimSpace(agent)) == "codex"
 	liveOpt := rd.Menu.Options[matchedIdx]
-	if targetMatchesOptionV2(liveOpt, wantTarget, isCodex) {
+	if targetMatchesOptionV2(rd.Menu, liveOpt, wantTarget, isCodex) {
 		return nil
 	}
-	if !isCodex && digitTargetMatchesLiveOption(wantTarget, rd.Menu, matchedIdx) {
+	if !isCodex && !menuHasDuplicateLabels(rd.Menu) && digitTargetMatchesLiveOption(wantTarget, rd.Menu, matchedIdx) {
 		return nil
 	}
 	return ErrMenuChanged
+}
+
+func isMultiSelectDialog(rd DialogReadiness) bool {
+	if rd.Menu != nil {
+		for _, o := range rd.Menu.Options {
+			if o.Checkbox {
+				return true
+			}
+		}
+	}
+	if rd.Semantic != nil {
+		for _, o := range rd.Semantic.Options {
+			if o.Checkbox {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isIntermediateMultiQuestionStep(agent string, rd DialogReadiness) bool {
+	if ClassifyDialogKind(agent, rd) != V2DialogQuestion {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case "codex":
+		if rd.Menu == nil {
+			return false
+		}
+		firstTrim, _, _ := subjectHeaderAndTail(rd.Menu.Subject)
+		if m := codexQuestionSubjRe.FindStringSubmatch(firstTrim); m != nil {
+			cur, err1 := strconv.Atoi(m[1])
+			total, err2 := strconv.Atoi(m[2])
+			if err1 == nil && err2 == nil && cur < total {
+				return true
+			}
+		}
+		return false
+	case "claude":
+		if rd.Semantic == nil {
+			return false
+		}
+		if rd.Semantic.Kind == PromptKindClaudeReview {
+			return false
+		}
+		return len(rd.Semantic.Tabs) > 1
+	default:
+		return false
+	}
+}
+
+// IsDialogFinalSubmitAction reports whether executing keys/text on rd is a
+// terminal submit action that should complete the underlying tool call and
+// start post-cursor log receipt polling. Intermediate navigation, Space
+// checkbox toggles, multi-select non-submit rows, and non-final steps of a
+// multi-question wizard return false so they do not spawn premature receipt
+// polling or risk misattribution.
+func IsDialogFinalSubmitAction(agent string, rd DialogReadiness, keys []string, text string) bool {
+	if !rd.Ready || rd.Menu == nil {
+		return false
+	}
+	if text != "" {
+		if ClassifyDialogKind(agent, rd) != V2DialogQuestion {
+			return false
+		}
+		return !isIntermediateMultiQuestionStep(agent, rd)
+	}
+	hasEnter := false
+	for _, k := range keys {
+		if k == "Enter" || k == "enter" {
+			hasEnter = true
+			break
+		}
+	}
+	isDigit := IsMenuDigitKeys(keys)
+	if !hasEnter && !isDigit {
+		return false
+	}
+	if isMultiSelectDialog(rd) {
+		if isDigit {
+			return false
+		}
+		// Walk arrows from rd.Menu.Selected to see if Enter lands on IsSubmit.
+		cur := rd.Menu.Selected
+		for _, k := range keys {
+			switch k {
+			case "Up", "up":
+				cur--
+			case "Down", "down":
+				cur++
+			case "Enter", "enter":
+				if cur < 0 || cur >= len(rd.Menu.Options) {
+					return false
+				}
+				if !rd.Menu.Options[cur].IsSubmit {
+					return false
+				}
+				return !isIntermediateMultiQuestionStep(agent, rd)
+			}
+		}
+		return false
+	}
+	if isIntermediateMultiQuestionStep(agent, rd) {
+		return false
+	}
+	return true
 }

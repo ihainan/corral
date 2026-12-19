@@ -634,6 +634,14 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`web/herdr.go: sendErr := enterTyper.SendKeys(pctx, pane, []string{"enter"})`: true,
 		`web/herdr.go: return typer.SendKeys(pctx, pane, keys)`:                       true,
 		`web/herdr.go: err = typer.SendKeys(ctx, pane, keys)`:                         true,
+		// herdr_v2_reply.go: v2 call-ID direct fallback — Enter routed through PressMenuEnterFor, single-digit through PressMenuDigitFor, two-step post-paste question Enter, Space toggle after VerifyDialogSpaceTarget, and non-menu keys
+		`web/herdr_v2_reply.go: sendErr = typer.SendKeys(ctx, pane, []string{"enter"})`:    true,
+		`web/herdr_v2_reply.go: sendErr = typer.SendKeys(ctx, pane, keys[:len(keys)-1])`:   true,
+		`web/herdr_v2_reply.go: return enterTyper.SendKeys(pctx, pane, []string{"enter"})`: true,
+		`web/herdr_v2_reply.go: return typer.SendKeys(pctx, pane, keys)`:                   true,
+		`web/herdr_v2_reply.go: sendErr = typer.SendKeys(ctx, pane, keys[:spaceIdx])`:      true,
+		`web/herdr_v2_reply.go: sendErr = typer.SendKeys(ctx, pane, keys[spaceIdx:])`:      true,
+		`web/herdr_v2_reply.go: sendErr = typer.SendKeys(ctx, pane, keys)`:                 true,
 		// corrald/agent/pane_send.go: Esc/Enter for message paste/taken, Enter inside sendReplyMenuEnter (PressMenuEnter), and non-reply keys
 		`corrald/agent/pane_send.go: func (r *gatedRun) tmuxSendKey(ctx context.Context, key string) error {`:      true,
 		`corrald/agent/pane_send.go: return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, key)`:                       true,

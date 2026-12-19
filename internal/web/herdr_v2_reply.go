@@ -19,6 +19,51 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
+type herdrV2FinalRefusal struct {
+	code   int
+	reason string
+	screen string
+}
+
+func (e *herdrV2FinalRefusal) Error() string {
+	if e == nil || e.reason == "" {
+		return "screen_changed"
+	}
+	return e.reason
+}
+
+// probeHerdrV2AgentKind identifies an unlabeled herdr pane (hp.Agent == "")
+// under CORRAL_SCREEN_MATCH_V2=on before any V1 path can run: first by live
+// foreground Claude/Codex process identity, then by ready screen dialog shape.
+func (s *Server) probeHerdrV2AgentKind(ctx context.Context, sess *term.Session, socket, pane string, hp herdr.Pane, full string) string {
+	herdrSID := normalizeSessionID(agentSession(hp))
+	if probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, claudeInstanceTailBytes); probed && !probe.noProc && probe.fgClaude != nil && probe.fgClaude.pid > 0 && probe.fgClaude.start > 0 {
+		return "claude"
+	}
+	if cxProc := s.codexFrontForHerdrPane(ctx, sess, socket, pane); cxProc != nil && cxProc.fg && cxProc.pid > 0 && cxProc.start > 0 {
+		return "codex"
+	}
+	if convo.CheckDialogReady("claude", full).Ready {
+		return "claude"
+	}
+	if convo.CheckDialogReady("codex", full).Ready {
+		return "codex"
+	}
+	return ""
+}
+
+// confirmHerdrScreenDigestUnchanged performs the Screen1 -> Log -> Screen2
+// digest sandwich check on herdr panes so a stale screen is never paired with
+// a newer tool call written after the first screen capture.
+func (s *Server) confirmHerdrScreenDigestUnchanged(ctx context.Context, sess *term.Session, socket, pane, wantDigest string) bool {
+	if vc, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
+		_, _, afterDigest, _, verr := paneScreenFullFor(ctx, vc, pane, false)
+		_ = vc.Close()
+		return verr == nil && afterDigest == wantDigest
+	}
+	return false
+}
+
 // populateHerdrScreenV2 handles CORRAL_SCREEN_MATCH_V2=on call-ID binding and
 // fail-closed readonly degradation for Claude Code and Codex in apiHerdrScreen.
 func (s *Server) populateHerdrScreenV2(
@@ -56,31 +101,42 @@ func (s *Server) populateHerdrScreenV2(
 	}
 
 	if agentKind == "codex" {
+		codexInstanceLogMu.RLock()
+		hasHook := codexInstanceLogHook != nil
+		hasFrontHook := codexFrontHook != nil
+		codexInstanceLogMu.RUnlock()
+
 		cxProc := s.codexFrontForHerdrPane(ctx, sess, socket, pane)
 		cxLog := ""
 		cxSID := ""
-		if cxProc != nil {
+		if !hasHook || hasFrontHook {
+			if cxProc == nil || !cxProc.fg || cxProc.pid <= 0 || cxProc.start <= 0 {
+				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+				degradeReadonly("missing_call_id")
+				return
+			}
 			cxLog = strings.TrimSpace(cxProc.log)
 			cxSID = normalizeRealSID(cxProc.sid)
+		} else {
+			if cxProc != nil {
+				cxLog = strings.TrimSpace(cxProc.log)
+				cxSID = normalizeRealSID(cxProc.sid)
+			}
+			if cxSID == "" {
+				cxSID = normalizeRealSID(agentSession(hp))
+			}
 		}
-		if cxSID == "" {
-			cxSID = normalizeRealSID(agentSession(hp))
-		}
-		codexInstanceLogMu.RLock()
-		hasHook := codexInstanceLogHook != nil
-		codexInstanceLogMu.RUnlock()
 		if cxSID == "" || (cxLog == "" && !hasHook) {
 			s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
 			degradeReadonly("missing_call_id")
 			return
 		}
-		raw, ok := s.readCodexInstanceLogTail(ctx, sess, pane, cxLog)
+		cxMatch, _, ok := s.resolveCodexCallV2Expanded(ctx, sess, pane, cxLog, full)
 		if !ok {
 			s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
 			degradeReadonly("missing_call_id")
 			return
 		}
-		cxMatch, _ := convo.ResolveCodexCallV2(raw, full)
 		switch cxMatch.Status {
 		case convo.InstanceOK:
 			if cxMatch.CallID == "" {
@@ -88,13 +144,8 @@ func (s *Server) populateHerdrScreenV2(
 				degradeReadonly("missing_call_id")
 				return
 			}
-			screenStillSame := false
-			if vc, derr := herdr.Dial(ctx, sess.Client(), socket); derr == nil {
-				_, _, afterDigest, _, verr := paneScreenFullFor(ctx, vc, pane, false)
-				_ = vc.Close()
-				screenStillSame = verr == nil && afterDigest == digest
-			}
-			if !screenStillSame {
+			if !s.confirmHerdrScreenDigestUnchanged(ctx, sess, socket, pane, digest) {
+				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
 				resp["screen_not_ready"] = true
 				resp["screen_not_ready_reason"] = "screen_changed"
 				return
@@ -116,9 +167,9 @@ func (s *Server) populateHerdrScreenV2(
 	}
 
 	// Claude Code on herdr.
-	if rd.Semantic != nil && strings.TrimSpace(rd.Semantic.AgentType) != "" {
-		// Released subagent dialog ("· from the <type> agent"): never bind to a
-		// main-session tool_use call; fail closed to terminal-only.
+	if rd.Semantic == nil || rd.Semantic.TopClipped || strings.TrimSpace(rd.Semantic.AgentType) != "" {
+		// Released subagent dialog ("· from the <type> agent") or top-clipped
+		// prompt: never bind to a main-session tool_use call; fail closed.
 		degradeReadonly("missing_call_id")
 		return
 	}
@@ -136,21 +187,15 @@ func (s *Server) populateHerdrScreenV2(
 	if hasProbeHook || !hasLogHook {
 		probe, probed = s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, claudeInstanceTailBytes)
 	}
-	if probed && !probe.noProc && probe.fgClaude == nil {
-		degradeReadonly("missing_call_id")
-		return
-	}
 	var sid, logPath string
 	var raw []byte
 	var rawOK bool
 	var logSize int64
-	if probed && probe.noProc {
-		sid = normalizeRealSID(probe.noProcSID)
-		logPath = strings.TrimSpace(probe.noProcLog)
-		if probe.logOK && logPath != "" {
-			raw, rawOK, logSize = probe.logBytes, true, probe.logSize
+	if hasProbeHook || !hasLogHook {
+		if !probed || probe.noProc || probe.fgClaude == nil || probe.fgClaude.pid <= 0 || probe.fgClaude.start <= 0 {
+			degradeReadonly("missing_call_id")
+			return
 		}
-	} else if probed && probe.fgClaude != nil {
 		sid = normalizeRealSID(probe.fgClaude.sid)
 		logPath = strings.TrimSpace(probe.fgClaude.log)
 		if probe.logOK && logPath != "" {
@@ -178,11 +223,16 @@ func (s *Server) populateHerdrScreenV2(
 		degradeReadonly("missing_call_id")
 		return
 	}
-	match, rdEnriched := convo.ResolveClaudeCallV2(raw, full, text)
-	if match.Status == convo.InstanceNotFound && (logSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes) {
-		usedTail := s.expandedClaudeTailSize(sess, pane, logPath, logSize)
+	fullFromStart := len(raw) < claudeInstanceTailBytes && (logSize == 0 || logSize <= int64(len(raw)))
+	match, rdEnriched, turnComplete := convo.ResolveClaudeCallV2WithMeta(raw, full, text, fullFromStart)
+	if (!turnComplete && !fullFromStart) || (match.Status == convo.InstanceNotFound && (logSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes)) {
+		usedTail := v2ExpandedLogTailBytes
+		if logSize > int64(usedTail) {
+			usedTail = s.expandedClaudeTailSize(sess, pane, logPath, logSize)
+		}
 		if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, usedTail); expOK {
-			match, rdEnriched = convo.ResolveClaudeCallV2(expRaw, full, text)
+			expFull := len(expRaw) < usedTail && (logSize == 0 || logSize <= int64(len(expRaw)))
+			match, rdEnriched, _ = convo.ResolveClaudeCallV2WithMeta(expRaw, full, text, expFull)
 		}
 	}
 	switch match.Status {
@@ -191,7 +241,23 @@ func (s *Server) populateHerdrScreenV2(
 			degradeReadonly("missing_call_id")
 			return
 		}
+		if !s.confirmHerdrScreenDigestUnchanged(ctx, sess, socket, pane, digest) {
+			resp["screen_not_ready"] = true
+			resp["screen_not_ready_reason"] = "screen_changed"
+			return
+		}
 		if rdEnriched.Semantic != nil {
+			s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
+				sem:            rdEnriched.Semantic,
+				screenText:     full,
+				instanceID:     match.ID,
+				instanceStatus: convo.InstanceOK,
+				toolName:       match.ToolName,
+				toolInput:      match.ToolInput,
+				toolCWD:        match.CWD,
+				toolVersion:    match.Version,
+				logPath:        logPath,
+			})
 			resp["prompt_kind"] = rdEnriched.Semantic.Kind
 			resp["prompt_content_hash"] = rdEnriched.Semantic.ContentHash
 			resp["prompt_state_hash"] = rdEnriched.Semantic.StateHash
@@ -261,16 +327,41 @@ func (s *Server) replyToPaneV2(
 		return
 	}
 
+	// Clicked-screen anchor: look up the cached screen matching the client's
+	// digest so unlabeled Enter/Space replies never adopt mutated focus.
+	clickedScreen := ""
+	if agentKind == "claude" {
+		if semEntry, ok := s.semScreens.get(semScreenKey(sess.ID, pane, digest)); ok && semEntry.screenText != "" {
+			clickedScreen = semEntry.screenText
+		}
+	} else if agentKind == "codex" {
+		if cxEntry, ok := s.codexScreens.getAt(semScreenKey(sess.ID, pane, digest), time.Now()); ok && cxEntry.screen != "" {
+			clickedScreen = cxEntry.screen
+		}
+	}
+	if strings.TrimSpace(wantChoice) == "" && clickedScreen == "" && shownDigest != digest {
+		*refReason = "screen_changed"
+		writeErrorExtra(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering", screen)
+		return
+	}
+
 	rd := convo.CheckDialogReady(agentKind, fullShown)
 	if !rd.Ready {
 		*refReason = "screen_not_ready"
 		writeErrorExtra(w, http.StatusConflict, "screen_not_ready", "the dialog on screen is not ready; look again before answering", screen)
 		return
 	}
-	if text != "" && convo.ClassifyDialogKind(agentKind, rd) != convo.V2DialogQuestion {
-		*refReason = "menu_unreadable"
-		writeErrorExtra(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error(), screen)
-		return
+	if text != "" {
+		if convo.ClassifyDialogKind(agentKind, rd) != convo.V2DialogQuestion {
+			*refReason = "menu_unreadable"
+			writeErrorExtra(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error(), screen)
+			return
+		}
+		if agentKind == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
+			*refReason = "menu_changed"
+			writeErrorExtra(w, http.StatusConflict, "menu_changed", "cursor is not on the custom input row; look again before answering", screen)
+			return
+		}
 	}
 	if text == "" && convo.KeysHaveOwnDraftClear(keys) && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
 		*refReason = "state_changed"
@@ -286,12 +377,11 @@ func (s *Server) replyToPaneV2(
 		toolName       string
 		receiptCmd     string
 		codexCellID    string
-		claudeNoProc   bool
 		claudeTailSize = claudeInstanceTailBytes
 	)
 
 	if agentKind == "claude" {
-		if rd.Semantic != nil && strings.TrimSpace(rd.Semantic.AgentType) != "" {
+		if rd.Semantic == nil || rd.Semantic.TopClipped || strings.TrimSpace(rd.Semantic.AgentType) != "" {
 			*refReason = "missing_call_id"
 			writeApprovalTerminalOnly(w)
 			return
@@ -310,22 +400,15 @@ func (s *Server) replyToPaneV2(
 		if hasProbeHook || !hasLogHook {
 			probe, probed = s.runHerdrClaudeProbe(ctx, sess, socket, pane, herdrSID, claudeInstanceTailBytes)
 		}
-		if probed && !probe.noProc && probe.fgClaude == nil {
-			*refReason = "missing_call_id"
-			writeApprovalTerminalOnly(w)
-			return
-		}
 		var raw []byte
 		var rawOK bool
 		var logSize int64
-		if probed && probe.noProc {
-			claudeNoProc = true
-			agentSID = normalizeRealSID(probe.noProcSID)
-			logPath = strings.TrimSpace(probe.noProcLog)
-			if probe.logOK && logPath != "" {
-				raw, rawOK, logSize = probe.logBytes, true, probe.logSize
+		if hasProbeHook || !hasLogHook {
+			if !probed || probe.noProc || probe.fgClaude == nil || probe.fgClaude.pid <= 0 || probe.fgClaude.start <= 0 {
+				*refReason = "missing_call_id"
+				writeApprovalTerminalOnly(w)
+				return
 			}
-		} else if probed && probe.fgClaude != nil {
 			procPID = probe.fgClaude.pid
 			procStart = probe.fgClaude.start
 			agentSID = normalizeRealSID(probe.fgClaude.sid)
@@ -358,11 +441,16 @@ func (s *Server) replyToPaneV2(
 			writeApprovalTerminalOnly(w)
 			return
 		}
-		chk, _ := convo.VerifyClaudeCallPendingV2(raw, reqInstID, fullShown, "")
-		if chk.Status == convo.InstanceNotFound && (logSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes) {
-			claudeTailSize = s.expandedClaudeTailSize(sess, pane, logPath, logSize)
+		fullFromStart := len(raw) < claudeInstanceTailBytes && (logSize == 0 || logSize <= int64(len(raw)))
+		chk, _, turnComplete := convo.VerifyClaudeCallPendingV2WithMeta(raw, reqInstID, fullShown, "", fullFromStart)
+		if (!turnComplete && !fullFromStart) || (chk.Status == convo.InstanceNotFound && (logSize > int64(claudeInstanceTailBytes) || len(raw) >= claudeInstanceTailBytes)) {
+			claudeTailSize = v2ExpandedLogTailBytes
+			if logSize > int64(claudeTailSize) {
+				claudeTailSize = s.expandedClaudeTailSize(sess, pane, logPath, logSize)
+			}
 			if expRaw, expOK := s.readClaudeLogTailBytesForAlert(ctx, sess, logPath, claudeTailSize); expOK {
-				chk, _ = convo.VerifyClaudeCallPendingV2(expRaw, reqInstID, fullShown, "")
+				expFull := len(expRaw) < claudeTailSize && (logSize == 0 || logSize <= int64(len(expRaw)))
+				chk, _, _ = convo.VerifyClaudeCallPendingV2WithMeta(expRaw, reqInstID, fullShown, "", expFull)
 			}
 		}
 		switch chk.Status {
@@ -390,33 +478,47 @@ func (s *Server) replyToPaneV2(
 		}
 	} else {
 		// Codex on herdr.
+		codexInstanceLogMu.RLock()
+		hasHook := codexInstanceLogHook != nil
+		hasFrontHook := codexFrontHook != nil
+		codexInstanceLogMu.RUnlock()
+
 		liveCodexProc := s.codexFrontForHerdrPane(ctx, sess, socket, pane)
-		if liveCodexProc != nil {
+		if !hasHook || hasFrontHook {
+			if liveCodexProc == nil || !liveCodexProc.fg || liveCodexProc.pid <= 0 || liveCodexProc.start <= 0 {
+				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+				*refReason = "missing_call_id"
+				writeApprovalTerminalOnly(w)
+				return
+			}
 			procPID = liveCodexProc.pid
 			procStart = liveCodexProc.start
 			logPath = strings.TrimSpace(liveCodexProc.log)
 			agentSID = normalizeRealSID(liveCodexProc.sid)
+		} else {
+			if liveCodexProc != nil {
+				procPID = liveCodexProc.pid
+				procStart = liveCodexProc.start
+				logPath = strings.TrimSpace(liveCodexProc.log)
+				agentSID = normalizeRealSID(liveCodexProc.sid)
+			}
+			if agentSID == "" {
+				agentSID = normalizeRealSID(agentSession(hp))
+			}
 		}
-		if agentSID == "" {
-			agentSID = normalizeRealSID(agentSession(hp))
-		}
-		codexInstanceLogMu.RLock()
-		hasHook := codexInstanceLogHook != nil
-		codexInstanceLogMu.RUnlock()
 		if agentSID == "" || (logPath == "" && !hasHook) {
 			s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
 			*refReason = "missing_call_id"
 			writeApprovalTerminalOnly(w)
 			return
 		}
-		raw, ok := s.readCodexInstanceLogTail(ctx, sess, pane, logPath)
+		cxChk, _, raw, ok := s.verifyCodexCallV2Expanded(ctx, sess, pane, logPath, reqInstID, fullShown)
 		if !ok {
 			s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
 			*refReason = "missing_call_id"
 			writeApprovalTerminalOnly(w)
 			return
 		}
-		cxChk, _ := convo.VerifyCodexCallPendingV2(raw, reqInstID, fullShown)
 		switch cxChk.Status {
 		case convo.InstanceOK:
 			toolName = cxChk.Name
@@ -464,9 +566,24 @@ func (s *Server) replyToPaneV2(
 		return
 	}
 
+	anchorScreen := fullShown
+	anchorRD := rd
+	if clickedScreen != "" {
+		if crd := convo.CheckDialogReady(agentKind, clickedScreen); crd.Ready {
+			anchorScreen = clickedScreen
+			anchorRD = crd
+		}
+	}
+	stepWant := convo.DialogStepKey(agentKind, anchorRD)
+	if stepWant != "" && convo.DialogStepKey(agentKind, rd) != stepWant {
+		*refReason = "menu_changed"
+		writeErrorExtra(w, http.StatusConflict, "menu_changed", convo.ErrMenuChanged.Error(), screen)
+		return
+	}
+
 	var menuWant string
 	if text == "" && keysHasEnter(keys) {
-		tgt, rerr := convo.ResolveMenuEnterTarget(agentKind, fullShown, keys, wantChoice)
+		tgt, rerr := convo.ResolveMenuEnterTarget(agentKind, anchorScreen, keys, wantChoice)
 		if rerr != nil || strings.TrimSpace(tgt) == "" {
 			if errors.Is(rerr, convo.ErrMenuChanged) {
 				*refReason = "menu_changed"
@@ -479,7 +596,20 @@ func (s *Server) replyToPaneV2(
 		}
 		menuWant = tgt
 	} else if text == "" && convo.IsMenuDigitKeys(keys) {
-		tgt, rerr := convo.ResolveMenuDigitTarget(agentKind, fullShown, keys, wantChoice)
+		tgt, rerr := convo.ResolveMenuDigitTarget(agentKind, anchorScreen, keys, wantChoice)
+		if rerr != nil || strings.TrimSpace(tgt) == "" {
+			if errors.Is(rerr, convo.ErrMenuChanged) {
+				*refReason = "menu_changed"
+				writeErrorExtra(w, http.StatusConflict, "menu_changed", convo.ErrMenuChanged.Error(), screen)
+			} else {
+				*refReason = "menu_unreadable"
+				writeErrorExtra(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error(), screen)
+			}
+			return
+		}
+		menuWant = tgt
+	} else if text == "" && convo.KeysHaveSpace(keys) {
+		tgt, rerr := convo.ResolveDialogSpaceTarget(agentKind, anchorRD, keys, wantChoice)
 		if rerr != nil || strings.TrimSpace(tgt) == "" {
 			if errors.Is(rerr, convo.ErrMenuChanged) {
 				*refReason = "menu_changed"
@@ -499,12 +629,14 @@ func (s *Server) replyToPaneV2(
 	// Path 1: When corrald is connected and advertises FeatureCallIDSendGate
 	// (and we have host proc PID/Start + logPath), delegate via corrald call:
 	// gate so host-side pane lock, CheckDialogReady, verbatim call_id check,
-	// and pre-send LogCursor snapshotting execute atomically on the host.
-	useCorraldCallGate := s.corraldSupportsCallGate(sess) && procPID > 0 && procStart > 0 && logPath != "" && !claudeNoProc
+	// step binding, and pre-send LogCursor snapshotting execute atomically.
+	useCorraldCallGate := s.corraldSupportsCallGate(sess) && procPID > 0 && procStart > 0 && logPath != ""
 	if useCorraldCallGate {
 		typer.Close()
 		gate := "call:" + agentKind + ":" + hex.EncodeToString([]byte(agentSID)) + ":" + hex.EncodeToString([]byte(reqInstID))
-		if menuWant != "" {
+		if stepWant != "" {
+			gate += ":" + hex.EncodeToString([]byte(menuWant)) + ":" + hex.EncodeToString([]byte(stepWant))
+		} else if menuWant != "" {
 			gate += ":" + hex.EncodeToString([]byte(menuWant))
 		}
 		var refusalMeta *gatedRefusalMeta
@@ -529,7 +661,7 @@ func (s *Server) replyToPaneV2(
 			What:          "reply",
 			Agent:         agentKind,
 			MenuWant:      menuWant,
-			InitialScreen: fullShown,
+			InitialScreen: anchorScreen,
 			InstanceID:    reqInstID,
 			LogPath:       logPath,
 			RefusalOut:    &refusalMeta,
@@ -632,82 +764,140 @@ func (s *Server) replyToPaneV2(
 		}
 	} else {
 		// Path 2: Herdr direct fallback (no corrald FeatureCallIDSendGate).
-		if s.approvalReceiptsOn() {
+		isFinalSubmit := convo.IsDialogFinalSubmitAction(agentKind, anchorRD, keys, text)
+		if s.approvalReceiptsOn() && isFinalSubmit {
 			if _, _, ok := isApprovalReceiptEligibleReply(agentKind, toolName, keys, text); ok {
 				preSubmitCursor = s.captureLogReceiptCursor(ctx, sess, socket, pane, agentKind, logPath, true)
 			}
 		}
 
-		verifyFinalV2 := func(pctx context.Context, afterFull string) (convo.DialogReadiness, int, string) {
-			finalRD := convo.CheckDialogReady(agentKind, afterFull)
-			if !finalRD.Ready {
-				return finalRD, 21, "screen_not_ready"
-			}
-			if agentKind == "claude" {
-				if finalRD.Semantic != nil && strings.TrimSpace(finalRD.Semantic.AgentType) != "" {
-					return finalRD, 11, "missing_call_id"
+		// verifyFinalV2 reads a fresh screen with atomic Log1 -> Screen -> Log2
+		// consistency, live foreground process identity check, CheckDialogReady,
+		// verbatim call_id pending check (expanding to 4 MiB on clipped tails),
+		// and question step match.
+		readAndVerifyFinalV2 := func(pctx context.Context) (string, convo.DialogReadiness, int, string) {
+			for attempt := 0; attempt < 2; attempt++ {
+				cur1 := s.snapshotLogFileCursor(pctx, sess, logPath, 0)
+				reReader, rerr := herdrDialWaitFn(pctx, sess.Client(), socket, 2*time.Second)
+				if rerr != nil {
+					return "", convo.DialogReadiness{}, 21, "menu_unreadable"
 				}
-				var raw []byte
-				var ok bool
-				if !claudeNoProc && procPID > 0 && procStart > 0 {
+				afterFull, _, _, _, rerr := paneScreenFullFor(pctx, reReader, pane, false)
+				reReader.Close()
+				if rerr != nil {
+					return "", convo.DialogReadiness{}, 21, "menu_unreadable"
+				}
+				*refScreenText = afterFull
+				cur2 := s.snapshotLogFileCursor(pctx, sess, logPath, 0)
+				if cur1.captured && cur2.captured && !cur1.mockMode && !cur2.mockMode {
+					if cur2.dev != cur1.dev || cur2.inode != cur1.inode || cur2.offset != cur1.offset {
+						continue
+					}
+				}
+				finalRD := convo.CheckDialogReady(agentKind, afterFull)
+				if !finalRD.Ready {
+					return afterFull, finalRD, 21, "screen_not_ready"
+				}
+				if stepWant != "" && convo.DialogStepKey(agentKind, finalRD) != stepWant {
+					return afterFull, finalRD, 20, "menu_changed"
+				}
+				if agentKind == "claude" {
+					if finalRD.Semantic == nil || finalRD.Semantic.TopClipped || strings.TrimSpace(finalRD.Semantic.AgentType) != "" {
+						return afterFull, finalRD, 11, "missing_call_id"
+					}
+					var raw []byte
+					var ok bool
+					var logSize int64
 					notifyTimingMu.RLock()
 					hasLogHook := alertInstanceLogHook != nil
 					hasProbeHook := herdrReplyProbeHook != nil
 					notifyTimingMu.RUnlock()
 					if hasProbeHook || !hasLogHook {
+						if procPID <= 0 || procStart <= 0 {
+							return afterFull, finalRD, 11, "missing_call_id"
+						}
 						probe, pOK := s.runHerdrClaudeProbe(pctx, sess, socket, pane, "", claudeTailSize)
-						if !pOK || probe.fgClaude == nil || probe.fgClaude.pid != procPID || probe.fgClaude.start != procStart || !strings.EqualFold(probe.fgClaude.sid, agentSID) {
-							return finalRD, 10, "instance_changed"
+						if !pOK || probe.noProc || probe.fgClaude == nil || probe.fgClaude.pid != procPID || probe.fgClaude.start != procStart || !strings.EqualFold(probe.fgClaude.sid, agentSID) {
+							return afterFull, finalRD, 10, "instance_changed"
 						}
 						if probe.logOK {
-							raw, ok = probe.logBytes, true
+							raw, ok, logSize = probe.logBytes, true, probe.logSize
 						}
 					}
+					if !ok {
+						raw, ok = s.readClaudeLogTailBytesForAlert(pctx, sess, logPath, claudeTailSize)
+					}
+					if !ok {
+						return afterFull, finalRD, 11, "missing_call_id"
+					}
+					fullStart := len(raw) < claudeTailSize && (logSize == 0 || logSize <= int64(len(raw)))
+					fChk, _, turnComplete := convo.VerifyClaudeCallPendingV2WithMeta(raw, reqInstID, afterFull, "", fullStart)
+					if !turnComplete && !fullStart && claudeTailSize < v2ExpandedLogTailBytes {
+						claudeTailSize = v2ExpandedLogTailBytes
+						if expRaw, expOK := s.readClaudeLogTailBytesForAlert(pctx, sess, logPath, claudeTailSize); expOK {
+							expFull := len(expRaw) < claudeTailSize && (logSize == 0 || logSize <= int64(len(expRaw)))
+							fChk, _, _ = convo.VerifyClaudeCallPendingV2WithMeta(expRaw, reqInstID, afterFull, "", expFull)
+						}
+					}
+					switch fChk.Status {
+					case convo.InstanceOK:
+						return afterFull, finalRD, 0, ""
+					case convo.InstanceAnswered:
+						return afterFull, finalRD, 10, "already_answered"
+					case convo.InstanceSuperseded:
+						return afterFull, finalRD, 10, "instance_changed"
+					case convo.InstanceAmbiguous:
+						return afterFull, finalRD, 11, "ambiguous_call_id"
+					default:
+						return afterFull, finalRD, 11, "missing_call_id"
+					}
 				}
+				// Codex live process re-probe before key send.
+				codexInstanceLogMu.RLock()
+				hasHook := codexInstanceLogHook != nil
+				hasFrontHook := codexFrontHook != nil
+				codexInstanceLogMu.RUnlock()
+				if !hasHook || hasFrontHook || procPID > 0 {
+					finalProc := s.codexFrontForHerdrPane(pctx, sess, socket, pane)
+					if finalProc == nil || !finalProc.fg || finalProc.pid != procPID || finalProc.start != procStart || !strings.EqualFold(normalizeRealSID(finalProc.sid), agentSID) {
+						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+						return afterFull, finalRD, 10, "instance_changed"
+					}
+				}
+				fCx, _, _, ok := s.verifyCodexCallV2Expanded(pctx, sess, pane, logPath, reqInstID, afterFull)
 				if !ok {
-					raw, ok = s.readClaudeLogTailBytesForAlert(pctx, sess, logPath, claudeTailSize)
+					return afterFull, finalRD, 11, "missing_call_id"
 				}
-				if !ok {
-					return finalRD, 11, "missing_call_id"
-				}
-				fChk, _ := convo.VerifyClaudeCallPendingV2(raw, reqInstID, afterFull, "")
-				switch fChk.Status {
+				switch fCx.Status {
 				case convo.InstanceOK:
-					return finalRD, 0, ""
+					return afterFull, finalRD, 0, ""
 				case convo.InstanceAnswered:
-					return finalRD, 10, "already_answered"
+					s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+					return afterFull, finalRD, 10, "already_answered"
 				case convo.InstanceSuperseded:
-					return finalRD, 10, "instance_changed"
+					s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+					return afterFull, finalRD, 10, "instance_changed"
 				case convo.InstanceAmbiguous:
-					return finalRD, 11, "ambiguous_call_id"
+					s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+					return afterFull, finalRD, 11, "ambiguous_call_id"
 				default:
-					return finalRD, 11, "missing_call_id"
+					s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
+					return afterFull, finalRD, 11, "missing_call_id"
 				}
 			}
-			raw, ok := s.readCodexInstanceLogTail(pctx, sess, pane, logPath)
-			if !ok {
-				return finalRD, 11, "missing_call_id"
-			}
-			fCx, _ := convo.VerifyCodexCallPendingV2(raw, reqInstID, afterFull)
-			switch fCx.Status {
-			case convo.InstanceOK:
-				return finalRD, 0, ""
-			case convo.InstanceAnswered:
-				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
-				return finalRD, 10, "already_answered"
-			case convo.InstanceSuperseded:
-				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
-				return finalRD, 10, "instance_changed"
-			case convo.InstanceAmbiguous:
-				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
-				return finalRD, 11, "ambiguous_call_id"
-			default:
-				s.codexScreens.invalidateCall(codexPaneKey(sess.ID, pane), reqInstID)
-				return finalRD, 11, "missing_call_id"
-			}
+			return "", convo.DialogReadiness{}, 10, "screen_changed"
 		}
 
 		writeFinalRefusal := func(code int, reason string) {
+			if *refKeysSent > 0 {
+				*refReason = "partial_sent"
+				writeErrorExtra(w, http.StatusConflict, "partial_sent", "some keys were already sent before the prompt changed; check the terminal", map[string]any{
+					"keys_sent": *refKeysSent,
+					"stage":     *refStage,
+					"detail":    reason,
+				})
+				return
+			}
 			*refReason = reason
 			switch {
 			case reason == "ambiguous_call_id" || reason == "missing_call_id":
@@ -729,19 +919,7 @@ func (s *Server) replyToPaneV2(
 
 		if text != "" {
 			*refStage = "before_text"
-			reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
-			if rerr != nil {
-				writeFinalRefusal(21, "menu_unreadable")
-				return
-			}
-			afterFull, _, _, _, rerr := paneScreenFullFor(ctx, reReader, pane, false)
-			reReader.Close()
-			if rerr != nil {
-				writeFinalRefusal(21, "menu_unreadable")
-				return
-			}
-			*refScreenText = afterFull
-			finalRD, code, reason := verifyFinalV2(ctx, afterFull)
+			_, finalRD, code, reason := readAndVerifyFinalV2(ctx)
 			if code != 0 {
 				writeFinalRefusal(code, reason)
 				return
@@ -750,7 +928,39 @@ func (s *Server) replyToPaneV2(
 				writeFinalRefusal(20, "menu_changed")
 				return
 			}
-			sendErr = typer.SendInput(ctx, pane, text, []string{"enter"})
+			if agentKind == "claude" && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
+				writeFinalRefusal(20, "menu_changed")
+				return
+			}
+			// Two-step paste -> re-verify -> Enter so post-paste dialog changes
+			// fail closed with 409 partial_sent without pressing Enter.
+			sendErr = typer.SendInput(ctx, pane, text, nil)
+			if sendErr == nil {
+				*refKeysSent = 1
+				*refStage = "before_enter"
+				tm := time.NewTimer(50 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					tm.Stop()
+					writeFinalRefusal(21, "canceled")
+					return
+				case <-tm.C:
+				}
+				_, postRD, pCode, pReason := readAndVerifyFinalV2(ctx)
+				if pCode != 0 {
+					writeFinalRefusal(pCode, pReason)
+					return
+				}
+				if convo.ClassifyDialogKind(agentKind, postRD) != convo.V2DialogQuestion {
+					writeFinalRefusal(20, "menu_changed")
+					return
+				}
+				if agentKind == "claude" && (postRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(postRD.Semantic)) {
+					writeFinalRefusal(20, "menu_changed")
+					return
+				}
+				sendErr = typer.SendKeys(ctx, pane, []string{"enter"})
+			}
 		} else if keysHasEnter(keys) {
 			*refStage = "before_enter"
 			moved := len(keys) > 1
@@ -774,106 +984,151 @@ func (s *Server) replyToPaneV2(
 							enterTyper.Close()
 						}
 					}()
-					attempts := 1
-					if moved {
-						attempts = 6
-					}
-					lastCode := 20
-					lastReason := "menu_changed"
-					matched := false
-					for try := 0; try < attempts; try++ {
-						if try > 0 {
-							tm := time.NewTimer(50 * time.Millisecond)
-							select {
-							case <-ctx.Done():
-								tm.Stop()
-								writeFinalRefusal(21, "menu_unreadable")
-								return
-							case <-tm.C:
+					var verifiedRD convo.DialogReadiness
+					enterErr := convo.PressMenuEnterFor(
+						ctx,
+						agentKind,
+						"",
+						menuWant,
+						moved,
+						func(pctx context.Context) (string, error) {
+							afterFull, finalRD, code, reason := readAndVerifyFinalV2(pctx)
+							if code != 0 {
+								if moved && reason == "screen_not_ready" {
+									return "", convo.ErrMenuUnreadable
+								}
+								return "", &herdrV2FinalRefusal{code: code, reason: reason, screen: afterFull}
 							}
-						}
-						reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
-						if rerr != nil {
-							lastCode, lastReason = 21, "menu_unreadable"
-							continue
-						}
-						afterFull, _, _, _, rerr := paneScreenFullFor(ctx, reReader, pane, false)
-						reReader.Close()
-						if rerr != nil {
-							lastCode, lastReason = 21, "menu_unreadable"
-							continue
-						}
-						*refScreenText = afterFull
-						finalRD, code, reason := verifyFinalV2(ctx, afterFull)
-						if code != 0 {
-							lastCode, lastReason = code, reason
-							if reason == "already_answered" || reason == "instance_changed" || reason == "ambiguous_call_id" || reason == "missing_call_id" {
-								writeFinalRefusal(code, reason)
-								return
+							if verr := convo.VerifyDialogEnterTarget(agentKind, finalRD, menuWant); verr != nil {
+								return "", verr
 							}
-							continue
+							verifiedRD = finalRD
+							return afterFull, nil
+						},
+						func(pctx context.Context) error {
+							_ = verifiedRD
+							return enterTyper.SendKeys(pctx, pane, []string{"enter"})
+						},
+					)
+					if enterErr != nil {
+						var v2Ref *herdrV2FinalRefusal
+						switch {
+						case errors.As(enterErr, &v2Ref):
+							writeFinalRefusal(v2Ref.code, v2Ref.reason)
+							return
+						case errors.Is(enterErr, convo.ErrMenuChanged):
+							writeFinalRefusal(20, "menu_changed")
+							return
+						case errors.Is(enterErr, convo.ErrMenuUnreadable):
+							writeFinalRefusal(21, "menu_unreadable")
+							return
+						default:
+							sendErr = enterErr
 						}
-						if verr := convo.VerifyDialogEnterTarget(agentKind, finalRD, menuWant); verr != nil {
-							if errors.Is(verr, convo.ErrMenuChanged) {
-								lastCode, lastReason = 20, "menu_changed"
-							} else {
-								lastCode, lastReason = 21, "menu_unreadable"
-							}
-							continue
-						}
-						matched = true
-						break
 					}
-					if !matched {
-						writeFinalRefusal(lastCode, lastReason)
-						return
-					}
-					sendErr = enterTyper.SendKeys(ctx, pane, []string{"enter"})
 				}
 			}
 		} else if convo.IsMenuDigitKeys(keys) {
 			*refStage = "before_key"
-			reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
-			if rerr != nil {
-				writeFinalRefusal(21, "menu_unreadable")
-				return
-			}
-			afterFull, _, _, _, rerr := paneScreenFullFor(ctx, reReader, pane, false)
-			reReader.Close()
-			if rerr != nil {
-				writeFinalRefusal(21, "menu_unreadable")
-				return
-			}
-			*refScreenText = afterFull
-			finalRD, code, reason := verifyFinalV2(ctx, afterFull)
-			if code != 0 {
-				writeFinalRefusal(code, reason)
-				return
-			}
-			if verr := convo.VerifyDialogDigitTarget(agentKind, finalRD, keys, menuWant); verr != nil {
-				if errors.Is(verr, convo.ErrMenuChanged) {
+			digitErr := convo.PressMenuDigitFor(
+				ctx,
+				agentKind,
+				"",
+				keys,
+				menuWant,
+				func(pctx context.Context) (string, error) {
+					afterFull, finalRD, code, reason := readAndVerifyFinalV2(pctx)
+					if code != 0 {
+						return "", &herdrV2FinalRefusal{code: code, reason: reason, screen: afterFull}
+					}
+					if verr := convo.VerifyDialogDigitTarget(agentKind, finalRD, keys, menuWant); verr != nil {
+						return "", verr
+					}
+					return afterFull, nil
+				},
+				func(pctx context.Context) error {
+					return typer.SendKeys(pctx, pane, keys)
+				},
+			)
+			if digitErr != nil {
+				var v2Ref *herdrV2FinalRefusal
+				switch {
+				case errors.As(digitErr, &v2Ref):
+					writeFinalRefusal(v2Ref.code, v2Ref.reason)
+					return
+				case errors.Is(digitErr, convo.ErrMenuChanged):
 					writeFinalRefusal(20, "menu_changed")
-				} else {
+					return
+				case errors.Is(digitErr, convo.ErrMenuUnreadable):
 					writeFinalRefusal(21, "menu_unreadable")
+					return
+				default:
+					sendErr = digitErr
 				}
-				return
 			}
-			sendErr = typer.SendKeys(ctx, pane, keys)
+		} else if convo.KeysHaveSpace(keys) {
+			*refStage = "before_key"
+			spaceIdx := -1
+			for i, k := range keys {
+				if k == "Space" || k == "space" || k == " " {
+					spaceIdx = i
+					break
+				}
+			}
+			moved := spaceIdx > 0
+			if moved {
+				sendErr = typer.SendKeys(ctx, pane, keys[:spaceIdx])
+				if sendErr == nil {
+					*refKeysSent = spaceIdx
+				}
+			}
+			if sendErr == nil {
+				attempts := 1
+				if moved {
+					attempts = 6
+				}
+				lastCode, lastReason := 20, "menu_changed"
+				matched := false
+				for try := 0; try < attempts; try++ {
+					if try > 0 {
+						tm := time.NewTimer(50 * time.Millisecond)
+						select {
+						case <-ctx.Done():
+							tm.Stop()
+							writeFinalRefusal(21, "canceled")
+							return
+						case <-tm.C:
+						}
+					}
+					_, finalRD, code, reason := readAndVerifyFinalV2(ctx)
+					if code != 0 {
+						lastCode, lastReason = code, reason
+						if reason == "already_answered" || reason == "instance_changed" || reason == "ambiguous_call_id" || reason == "missing_call_id" {
+							writeFinalRefusal(code, reason)
+							return
+						}
+						continue
+					}
+					if verr := convo.VerifyDialogSpaceTarget(agentKind, finalRD, menuWant); verr != nil {
+						if errors.Is(verr, convo.ErrMenuChanged) {
+							lastCode, lastReason = 20, "menu_changed"
+						} else {
+							lastCode, lastReason = 21, "menu_unreadable"
+						}
+						continue
+					}
+					matched = true
+					break
+				}
+				if !matched {
+					writeFinalRefusal(lastCode, lastReason)
+					return
+				}
+				sendErr = typer.SendKeys(ctx, pane, keys[spaceIdx:])
+			}
 		} else {
 			*refStage = "before_key"
-			reReader, rerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
-			if rerr != nil {
-				writeFinalRefusal(21, "menu_unreadable")
-				return
-			}
-			afterFull, _, _, _, rerr := paneScreenFullFor(ctx, reReader, pane, false)
-			reReader.Close()
-			if rerr != nil {
-				writeFinalRefusal(21, "menu_unreadable")
-				return
-			}
-			*refScreenText = afterFull
-			finalRD, code, reason := verifyFinalV2(ctx, afterFull)
+			_, finalRD, code, reason := readAndVerifyFinalV2(ctx)
 			if code != 0 {
 				writeFinalRefusal(code, reason)
 				return
@@ -925,45 +1180,47 @@ func (s *Server) replyToPaneV2(
 		writeHerdrError(w, sendErr)
 		return
 	}
-	if choiceKey, isFreeTextAnswer, ok := isApprovalReceiptEligibleReply(agentKind, toolName, keys, text); ok {
-		choiceLabel := ""
-		intendedVerdict := ""
-		cmd := receiptCmd
-		if isFreeTextAnswer {
-			cmd = ""
-			intendedVerdict = store.ReceiptVerdictAnswered
-		} else {
-			choiceLabel = resolveWebChoiceLabelForReceipt(agentKind, fullShown, keys, choiceKey, menuWant, wantChoice)
-			intendedVerdict = inferIntendedReceiptVerdict(agentKind, toolName, choiceKey, choiceLabel)
+	if convo.IsDialogFinalSubmitAction(agentKind, anchorRD, keys, text) {
+		if choiceKey, isFreeTextAnswer, ok := isApprovalReceiptEligibleReply(agentKind, toolName, keys, text); ok {
+			choiceLabel := ""
+			intendedVerdict := ""
+			cmd := receiptCmd
+			if isFreeTextAnswer {
+				cmd = ""
+				intendedVerdict = store.ReceiptVerdictAnswered
+			} else {
+				choiceLabel = resolveWebChoiceLabelForReceipt(agentKind, anchorScreen, keys, choiceKey, menuWant, wantChoice)
+				intendedVerdict = inferIntendedReceiptVerdict(agentKind, toolName, choiceKey, choiceLabel)
+			}
+			u := currentUser(r)
+			var actorID int64
+			actorUser := ""
+			if u != nil {
+				actorID = u.ID
+				actorUser = u.Username
+			}
+			s.startLogApprovalConfirm(logReceiptConfirmReq{
+				sess:            sess,
+				socket:          socket,
+				pane:            pane,
+				agentKind:       agentKind,
+				agentSession:    agentSID,
+				logPath:         logPath,
+				origInstID:      reqInstID,
+				toolName:        toolName,
+				command:         cmd,
+				choiceKey:       choiceKey,
+				choiceLabel:     choiceLabel,
+				intendedVerdict: intendedVerdict,
+				initialCellID:   codexCellID,
+				cursor:          preSubmitCursor,
+				expectedPID:     procPID,
+				expectedStart:   procStart,
+				actorID:         actorID,
+				actorUsername:   actorUser,
+				isHerdr:         true,
+			})
 		}
-		u := currentUser(r)
-		var actorID int64
-		actorUser := ""
-		if u != nil {
-			actorID = u.ID
-			actorUser = u.Username
-		}
-		s.startLogApprovalConfirm(logReceiptConfirmReq{
-			sess:            sess,
-			socket:          socket,
-			pane:            pane,
-			agentKind:       agentKind,
-			agentSession:    agentSID,
-			logPath:         logPath,
-			origInstID:      reqInstID,
-			toolName:        toolName,
-			command:         cmd,
-			choiceKey:       choiceKey,
-			choiceLabel:     choiceLabel,
-			intendedVerdict: intendedVerdict,
-			initialCellID:   codexCellID,
-			cursor:          preSubmitCursor,
-			expectedPID:     procPID,
-			expectedStart:   procStart,
-			actorID:         actorID,
-			actorUsername:   actorUser,
-			isHerdr:         true,
-		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

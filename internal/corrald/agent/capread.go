@@ -146,6 +146,33 @@ func readTailWithCursorFromFile(f *os.File, maxBytes int64) ([]byte, *proto.Pane
 	return tail, cur, nil
 }
 
+func (r *capReader) statCursor(cap, path string) (*proto.PaneSendLogCursor, error) {
+	info, err := r.stat(cap, path)
+	if err != nil {
+		return nil, err
+	}
+	return cursorFromFileInfo(info), nil
+}
+
+func statCursorFromFile(f *os.File) (*proto.PaneSendLogCursor, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return cursorFromFileInfo(info), nil
+}
+
+func cursorFromFileInfo(info os.FileInfo) *proto.PaneSendLogCursor {
+	cur := &proto.PaneSendLogCursor{
+		Offset: info.Size(),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		cur.Dev = strconv.FormatUint(uint64(st.Dev), 10)
+		cur.Inode = strconv.FormatUint(uint64(st.Ino), 10)
+	}
+	return cur
+}
+
 func (r *capReader) stat(cap, path string) (os.FileInfo, error) {
 	assertDeclaredRead(cap)
 	return os.Stat(path)

@@ -315,6 +315,13 @@ func (s *Server) captureLogReceiptCursor(ctx context.Context, sess *term.Session
 		return logReceiptCursor{}
 	}
 
+	return s.snapshotLogFileCursor(ctx, sess, logPath, seedBytes)
+}
+
+func (s *Server) snapshotLogFileCursor(ctx context.Context, sess *term.Session, logPath string, seedBytes int) logReceiptCursor {
+	if sess == nil || sess.Client() == nil || strings.TrimSpace(logPath) == "" {
+		return logReceiptCursor{}
+	}
 	tctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
 	res, err := sshx.Exec(tctx, sess.Client(), logFileSnapshotCommand(logPath, seedBytes), seedBytes+512, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})

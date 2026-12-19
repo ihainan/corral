@@ -420,6 +420,7 @@ func (r *PermissionRegistry) Register(ctx context.Context, conn *daemon.Conn, pa
 		CWD:                   clean.CWD,
 		PromptID:              clean.PromptID,
 		PermissionMode:        clean.PermissionMode,
+		ToolUseID:             clean.ToolUseID,
 		ToolName:              clean.ToolName,
 		ToolInput:             clean.ToolInput,
 		PermissionSuggestions: clean.PermissionSuggestions,

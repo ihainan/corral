@@ -4115,11 +4115,16 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if s.screenMatchV2On() && (agentKind == "claude" || agentKind == "codex") {
-		s.populateHerdrScreenV2(ctx, sess, s.herdrSocks.get(sess.ID), pane, agentKind, hp, full, text, digest, resp)
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, resp)
-		return
+	if s.screenMatchV2On() {
+		if agentKind == "" && !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
+			agentKind = s.probeHerdrV2AgentKind(ctx, sess, s.herdrSocks.get(sess.ID), pane, hp, full)
+		}
+		if agentKind == "claude" || agentKind == "codex" {
+			s.populateHerdrScreenV2(ctx, sess, s.herdrSocks.get(sess.ID), pane, agentKind, hp, full, text, digest, resp)
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 	}
 	if agentKind == "codex" {
 		cxLog := s.codexLogPathForHerdrPane(ctx, sess, s.herdrSocks.get(sess.ID), pane)
@@ -4871,10 +4876,21 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			reqInstID = s.normalizeInstanceID(alertBind.instanceID)
 		}
 	}
-	if s.screenMatchV2On() && still == nil && (agentKind == "claude" || agentKind == "codex") {
-		_ = reader.Close()
-		s.replyToPaneV2(w, r, ctx, sess, socket, pane, agentKind, hp, digest, fullShown, shown, shownDigest, shownCut, keys, text, wantChoice, reqInstID, typer, lock, release, &turn, &refStage, &refKeysSent, &refReason, &refScreenText)
-		return
+	if s.screenMatchV2On() && still == nil {
+		if agentKind == "" && !agyPane && !devinPane {
+			agentKind = s.probeHerdrV2AgentKind(ctx, sess, socket, pane, hp, fullShown)
+		}
+		if agentKind == "claude" || agentKind == "codex" {
+			_ = reader.Close()
+			s.replyToPaneV2(w, r, ctx, sess, socket, pane, agentKind, hp, digest, fullShown, shown, shownDigest, shownCut, keys, text, wantChoice, reqInstID, typer, lock, release, &turn, &refStage, &refKeysSent, &refReason, &refScreenText)
+			return
+		}
+		if agentKind == "" {
+			_ = reader.Close()
+			refReason = errCodeApprovalTerminalOnly
+			writeApprovalTerminalOnly(w)
+			return
+		}
 	}
 	liveCodexCallID := ""
 	liveCodexCellID := ""

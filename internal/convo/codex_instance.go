@@ -198,6 +198,11 @@ func parseCodexWaitCellID(args string) string {
 // currently pending calls in the active turn along with the set of completed
 // call IDs.
 func parseCodexPendingCallsMode(jsonlData []byte, verbatim bool) (pending []CodexPendingCall, completed map[string]bool) {
+	pending, completed, _ = parseCodexPendingCallsWithMeta(jsonlData, verbatim, true)
+	return pending, completed
+}
+
+func parseCodexPendingCallsWithMeta(jsonlData []byte, verbatim, fullFromStart bool) (pending []CodexPendingCall, completed map[string]bool, turnComplete bool) {
 	normID := func(s string) string {
 		if verbatim {
 			return s
@@ -211,6 +216,7 @@ func parseCodexPendingCallsMode(jsonlData []byte, verbatim bool) (pending []Code
 	var allCalls []CodexPendingCall
 	currentTurnID := ""
 	currentTurnCwd := ""
+	turnComplete = fullFromStart
 
 	resetTurn := func(turnID string) {
 		allCalls = nil
@@ -218,6 +224,7 @@ func parseCodexPendingCallsMode(jsonlData []byte, verbatim bool) (pending []Code
 		cellToCall = make(map[string]string)
 		waitToCell = make(map[string]string)
 		currentTurnID = turnID
+		turnComplete = true
 	}
 
 	lines := bytes.Split(jsonlData, []byte("\n"))
@@ -228,6 +235,10 @@ func parseCodexPendingCallsMode(jsonlData []byte, verbatim bool) (pending []Code
 		}
 		var r codexRow
 		if json.Unmarshal(line, &r) != nil {
+			continue
+		}
+		if r.Type == "session_meta" {
+			turnComplete = true
 			continue
 		}
 		var p codexPayload
@@ -398,7 +409,7 @@ func parseCodexPendingCallsMode(jsonlData []byte, verbatim bool) (pending []Code
 			pending = append(pending, call)
 		}
 	}
-	return pending, completed
+	return pending, completed, turnComplete
 }
 
 // FindPendingCodexCall locates the single currently pending Codex tool call

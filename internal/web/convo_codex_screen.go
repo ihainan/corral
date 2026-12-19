@@ -212,13 +212,17 @@ var (
 )
 
 func (s *Server) readCodexInstanceLogTail(ctx context.Context, sess *term.Session, pane, logPath string) ([]byte, bool) {
+	return s.readCodexInstanceLogTailBytes(ctx, sess, pane, logPath, claudeInstanceTailBytes)
+}
+
+func (s *Server) readCodexInstanceLogTailBytes(ctx context.Context, sess *term.Session, pane, logPath string, tailBytes int) ([]byte, bool) {
 	codexInstanceLogMu.RLock()
 	hook := codexInstanceLogHook
 	codexInstanceLogMu.RUnlock()
 	if hook != nil {
 		return hook(ctx, sess, pane, logPath)
 	}
-	return s.readClaudeInstanceLogTail(ctx, sess, logPath)
+	return s.readClaudeInstanceLogTailBytes(ctx, sess, logPath, tailBytes)
 }
 
 func (s *Server) resolveCodexPendingCall(ctx context.Context, sess *term.Session, pane, logPath string) convo.CodexInstanceMatch {
