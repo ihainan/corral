@@ -384,6 +384,11 @@ func TestConnLane_R4_N5_OpCompletedHandoverMarksOldClientHandedOver(t *testing.T
 	sc.mu.Lock()
 	newClient := sc.client
 	sc.mu.Unlock()
+	if newClient == nil || newClient == oldClient || newClient.Closed() {
+		beforeClearGate.Release()
+		t.Fatalf("expected live replacement newClient distinct from oldClient, got newClient=%p oldClient=%p closed=%v",
+			newClient, oldClient, newClient != nil && newClient.Closed())
+	}
 	failNextHello.Store(true)
 	_ = newClient.Close()
 	beforeClearGate.Release()
@@ -397,6 +402,98 @@ func TestConnLane_R4_N5_OpCompletedHandoverMarksOldClientHandedOver(t *testing.T
 	if got := handoverReconnectCalls.Load(); got != 0 {
 		t.Fatalf("oldClient triggered %d extra handover reconnect Hello(s), want 0", got)
 	}
+}
+
+func TestConnLane_R4_N5b_PostHandoffReconnectFailureStillRecoversOnOldClientClose(t *testing.T) {
+	binFile := filepath.Join(t.TempDir(), "corrald-v2")
+	binData := []byte("#!/bin/sh\nexit 0\n")
+	if err := os.WriteFile(binFile, binData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(binData)
+
+	h := newConnLaneHarness(t, "r4-n5b", false, "0.3.1", 1000, proto.DefaultManifest(), func(cfg *ManagerConfig, _ *connLaneHarness) {
+		cfg.Dist = round3Dist("0.3.1", 1000, proto.DefaultManifest())
+		cfg.RestartBackoffs = []time.Duration{50 * time.Millisecond}
+	})
+	h.onExec = func(cmd string) (bool, string, uint32) {
+		if strings.Contains(cmd, " install ") && !strings.Contains(cmd, " serve ") {
+			return true, "result=ok\ninstalled=" + filepath.Join(h.libDir, "corrald-0.3.2-2000/corrald") + "\n", 0
+		}
+		if strings.Contains(cmd, "selftest") {
+			return true, "result=ok\n", 0
+		}
+		return false, "", 0
+	}
+
+	var failNextHello atomic.Bool
+	h.daemon.mu.Lock()
+	h.daemon.onHandoff = func(lc *laneConn, sendResp func()) {
+		// Simulate an older remote corrald that sends HandoffResult without
+		// EventDaemonReconnect and retires the old connection ~80ms later.
+		failNextHello.Store(true)
+		sendResp()
+		time.AfterFunc(80*time.Millisecond, func() {
+			_ = lc.Close()
+		})
+	}
+	h.daemon.onHello = func(_ string, _ int64, _ int) error {
+		if failNextHello.Load() {
+			return errors.New("temporary post-handoff hello failure")
+		}
+		return nil
+	}
+	h.daemon.mu.Unlock()
+
+	ctx := context.Background()
+	h.mgr.OnHostConnected(ctx, h.userA, h.hostA, "acct-u1", h.fp, h.sshUser, h.sshA)
+	sc := h.mgr.sharedConnForHost(h.hostA, "", "")
+	sc.mu.Lock()
+	oldClient := sc.client
+	sc.mu.Unlock()
+
+	distV2 := round3Dist("0.3.2", 2000, proto.DefaultManifest())
+	distV2.Binaries["amd64"] = &ArchBinary{Arch: "amd64", Path: binFile, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(binData))}
+	h.mgr.SetDist(distV2)
+
+	opView, err := h.mgr.StartUpdate(ctx, h.userA, h.hostA, "acct-u1", distV2.ManifestHash, false)
+	if err != nil {
+		t.Fatalf("StartUpdate: %v", err)
+	}
+
+	waitCond(t, 5*time.Second, "update op fails when post-handoff reconnect fails", func() bool {
+		op, err := h.store.LatestCorraldOp(ctx, h.hostA)
+		return err == nil && op != nil && op.ID == opView.ID && op.State == OpFailed
+	})
+
+	// reconnectSharedConnLocked failed, so sc.client was NOT replaced; oldClient
+	// must NOT be marked handedOver or monitorConn will suppress disconnect recovery.
+	if oldClient.handedOver.Load() {
+		t.Fatalf("oldClient was prematurely marked handedOver despite post-handoff reconnect failure")
+	}
+
+	// Once the 80ms retire timer closes oldClient, monitorConn must NOT be
+	// suppressed and must transition hostA to StateLost.
+	waitCond(t, 5*time.Second, "oldClient closed by retire timer", func() bool {
+		return oldClient.Closed()
+	})
+	waitCond(t, 5*time.Second, "hostA transitions to StateLost on oldClient close", func() bool {
+		ch, _ := h.store.CorraldHostByID(ctx, h.hostA)
+		return ch != nil && ch.State == StateLost
+	})
+
+	// Re-enable Hello and verify background recovery restores StateRunning with a new client.
+	failNextHello.Store(false)
+	waitCond(t, 5*time.Second, "hostA recovers to StateRunning with replacement client", func() bool {
+		ch, _ := h.store.CorraldHostByID(ctx, h.hostA)
+		if ch == nil || ch.State != StateRunning {
+			return false
+		}
+		sc.mu.Lock()
+		cur := sc.client
+		sc.mu.Unlock()
+		return cur != nil && cur != oldClient && !cur.Closed()
+	})
 }
 
 // N6 + Part One #2: When UpdateCorraldHostIfOp updates zero rows (host deleted

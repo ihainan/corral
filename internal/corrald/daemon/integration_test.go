@@ -668,6 +668,13 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 	var hammerOK atomic.Int64
 	var lastHammerErr atomic.Value
 	var hammerWG sync.WaitGroup
+	var stopHammerOnce sync.Once
+	stopAndWaitHammer := func() {
+		stopHammerOnce.Do(func() {
+			close(stopHammer)
+		})
+		hammerWG.Wait()
+	}
 	hammerWG.Add(1)
 	go func() {
 		defer hammerWG.Done()
@@ -687,6 +694,7 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
+	t.Cleanup(stopAndWaitHammer)
 
 	time.Sleep(40 * time.Millisecond)
 
@@ -699,8 +707,7 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 	})
 	handoffElapsed := time.Since(handoffStart)
 	if resp.Error != nil {
-		close(stopHammer)
-		hammerWG.Wait()
+		stopAndWaitHammer()
 		t.Fatalf("daemon.handoff failed: %v", resp.Error)
 	}
 	var hres proto.HandoffResult
@@ -737,8 +744,7 @@ func TestIntegrationHotUpdateZeroGap(t *testing.T) {
 	obs.close()
 
 	time.Sleep(60 * time.Millisecond)
-	close(stopHammer)
-	hammerWG.Wait()
+	stopAndWaitHammer()
 	if hammerErrs.Load() > 0 {
 		t.Fatalf("continuous requests experienced %d errors during handoff (ok=%d, last=%v)",
 			hammerErrs.Load(), hammerOK.Load(), lastHammerErr.Load())

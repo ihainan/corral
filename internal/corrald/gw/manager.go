@@ -3986,9 +3986,6 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 			})
 			hcancel()
 			if herr == nil {
-				// Defense-in-depth when upgrading from an older remote corrald
-				// that sent HandoffResult before EventDaemonReconnect.
-				client.markHandedOver()
 				break
 			}
 			var rpcErr *proto.RPCError
@@ -4060,6 +4057,16 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 				m.finishUpdateFailKeepPrev(op, ch, prevVer, prevRel, dist.Version, err.Error())
 				return nil
 			}
+		}
+		sc.mu.Lock()
+		curCl := sc.client
+		sc.mu.Unlock()
+		if client != nil && curCl != nil && curCl != client {
+			// Defense-in-depth when upgrading from an older remote corrald
+			// that sent HandoffResult before EventDaemonReconnect: only mark
+			// old client handedOver AFTER reconnectSharedConnLocked has
+			// replaced sc.client with curCl.
+			client.markHandedOver()
 		}
 		if isCancelled() {
 			return nil
