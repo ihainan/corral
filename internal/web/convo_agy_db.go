@@ -188,12 +188,12 @@ func (s *Server) agyRunningOnHost(sess *term.Session, st *convoState) {
 		}
 	}
 	n := len(cmdIDs)
-	live, ok := p.readSeen(sid)
+	live, ok, treeBudgetCut := p.readSeenDetail(sid)
 	if !ok || n == 0 {
 		return
 	}
 	all := ag.Running()
-	ag.EndedOnHost(func(r convo.Running) bool { return agyRunGone(r, live, n, all) })
+	ag.EndedOnHost(func(r convo.Running) bool { return agyRunGoneWithBudget(r, live, n, all, treeBudgetCut) })
 }
 
 var agyTaskHandleRe = regexp.MustCompile(`(?:^|/)(task-\d+)(?:\.log)?$`)
@@ -236,8 +236,20 @@ func agyHostCmdMatchText(l bgCmd) (text string, truncated bool) {
 }
 
 func agyRunGone(r convo.Running, live []bgCmd, n int, all []convo.Running) bool {
+	return agyRunGoneWithBudget(r, live, n, all, false)
+}
+
+func agyRunGoneWithBudget(r convo.Running, live []bgCmd, n int, all []convo.Running, treeBudgetCut bool) bool {
 	if r.Kind != "cmd" {
 		return false
+	}
+	if treeBudgetCut {
+		return false
+	}
+	for _, l := range live {
+		if l.TreeCut {
+			return false
+		}
 	}
 	if len(live) == 0 {
 		return true

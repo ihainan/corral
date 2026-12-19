@@ -730,4 +730,63 @@ const flushMicrotasks = async () => {
   runner.cleanup()
 }
 
+// 8. P2-9: ask_question structured Asks rendering & multi-tool candidate separator anti-concatenation.
+{
+  i18n.setLang('zh-CN')
+  const askSummary = {
+    complete: true,
+    tool_name: 'AskUserQuestion',
+    command: 'Deploy target?',
+    asks: [
+      {
+        header: 'Target',
+        question: 'Deploy target?',
+        options: [
+          { label: 'Staging', description: 'Pre-prod cluster' },
+          { label: 'Production', description: 'Live cluster' },
+        ],
+      },
+    ],
+    source: 'agy_log',
+  }
+  const htmlAsk = renderToStaticMarkup(
+    React.createElement(ReadonlyApprovalCard, {
+      agent: 'agy',
+      summary: askSummary,
+      asks: askSummary.asks,
+      onOpenTerminal: () => {},
+    }),
+  )
+  assert.match(htmlAsk, /data-readonly-kind="ask"/, 'P2-9: ask_question card must render structured ask body')
+  assert.match(htmlAsk, /Deploy target\?/, 'P2-9: ask_question card must render question text')
+  assert.match(htmlAsk, /Staging/, 'P2-9: ask_question card must render option 1 label')
+  assert.match(htmlAsk, /Production/, 'P2-9: ask_question card must render option 2 label')
+  assert.equal((htmlAsk.match(/<button\b/g) ?? []).length, 1, 'P2-9: ask_question card must keep single Open terminal button')
+
+  // Multi-tool candidates must include explicit visual/text separators so adjacent
+  // <code> elements never glue together into "Bashgo test ./.../repo".
+  const htmlMulti = renderToStaticMarkup(
+    React.createElement(ReadonlyApprovalCard, {
+      agent: 'agy',
+      summary: {
+        complete: false,
+        candidates: [
+          { tool_name: 'Bash', command: 'go test ./...', cwd: '/repo' },
+          { tool_name: 'Write', command: '/repo/a.go', cwd: '/repo' },
+        ],
+        source: 'agy_log',
+      },
+      onOpenTerminal: () => {},
+    }),
+  )
+  const plainMulti = htmlMulti.replace(/<[^>]+>/g, '')
+  assert.doesNotMatch(plainMulti, /Bashgo test/, 'P2-9: toolName and command must never concatenate')
+  assert.doesNotMatch(plainMulti, /\.\.\.\/repo/, 'P2-9: command and cwd must never concatenate')
+  assert.match(plainMulti, /Bash · go test \.\/\.\.\. · \/repo/, 'P2-9: multi-tool candidate must separate toolName, command, and cwd with " · "')
+
+  // ReplyDialog must pass asks={...} to ReadonlyApprovalCard at both call sites.
+  const asksPropMatches = replyDialogSrc.match(/asks=\{failed \? null : screen\?\.approval_summary\?\.asks\}/g) ?? []
+  assert.equal(asksPropMatches.length, 2, 'P2-9: ReplyDialog must pass asks prop at both ReadonlyApprovalCard call sites')
+}
+
 console.log('test-readonly-approval-card.mjs: all assertions passed')

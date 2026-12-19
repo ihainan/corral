@@ -342,7 +342,12 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 			setMs(&r.pending, pane, x.n)
 		}
 		delete(r.left, pane)
-		if r.suppressed[pane] != x.n {
+		// Only record unseenDone eagerly for a live completion transitioned
+		// from working/blocked within this watcher (with no prior seen record
+		// or pending recheck); initial/reconnected done snapshots are recorded
+		// in withSeen only if they survive prior/seen/suppressed/quiet checks.
+		_, hasPrior := r.prior[pane]
+		if had && !hasPrior && (was.status == herdr.StatusWorking || was.status == herdr.StatusBlocked) && r.suppressed[pane] != x.n && r.pending[pane] != x.n {
 			if r.unseenDone == nil {
 				r.unseenDone = map[string]seenRound{}
 			}
@@ -710,12 +715,16 @@ func (r *seenRounds) markSeenWithSource(pane string, round int64, session string
 		return false, false, nil
 	}
 	y, ok := r.at[pane]
-	if !ok || (!matchUnseenBg && y.n != x.n) || (matchUnseenBg && y.status != herdr.StatusIdle && y.n != x.n) { // (its mark may have been filled in meanwhile: the same round)
+	curUnseen, hasCurUnseen := r.unseenDone[pane]
+	staleUnseenBg := matchUnseenBg && (!hasCurUnseen || curUnseen.n != x.n || !r.sameSessionLocked(pane, curUnseen.session, x.session))
+	if !ok || (!matchUnseenBg && y.n != x.n) || (matchUnseenBg && ((y.status != herdr.StatusIdle && y.n != x.n) || staleUnseenBg)) { // (its mark may have been filled in meanwhile: the same round)
 		r.mu.Unlock()
 		return false, false, nil // (another round meanwhile: what was kept is of before it)
 	}
 	delete(r.unread, pane)
-	delete(r.unseenDone, pane)
+	if hasCurUnseen && curUnseen.n == x.n && r.sameSessionLocked(pane, curUnseen.session, x.session) {
+		delete(r.unseenDone, pane)
+	}
 	if p, hasPrior := r.prior[pane]; hasPrior && p.Unread {
 		delete(r.prior, pane)
 	}
@@ -972,12 +981,29 @@ func (r *seenRounds) withSeen(sum herdrSummary) herdrSummary {
 			}
 			if x, ok := r.seen[a.PaneID]; ok && x.n == a.Round && r.sameSessionLocked(a.PaneID, x.session, a.Session) {
 				w.Agents[j].Status = herdr.StatusIdle
+				if u, has := r.unseenDone[a.PaneID]; has && u.n == a.Round {
+					delete(r.unseenDone, a.PaneID)
+				}
 			} else if sup, ok := r.suppressed[a.PaneID]; ok && sup == a.Round && a.Round != 0 {
 				w.Agents[j].Status = herdr.StatusIdle // (interrupted turn or startup/no-user-turn screen: never "done")
+				if u, has := r.unseenDone[a.PaneID]; has && u.n == a.Round {
+					delete(r.unseenDone, a.PaneID)
+				}
 			} else if k, ok := r.prior[a.PaneID]; ok && !k.Unread && r.sameSessionLocked(a.PaneID, k.Session, a.Session) && r.lookedBefore(k, a) {
 				w.Agents[j].Status = herdr.StatusIdle // (looked at before this watcher: see seenRounds)
+				if u, has := r.unseenDone[a.PaneID]; has && u.n == a.Round {
+					delete(r.unseenDone, a.PaneID)
+				}
 			} else if q, ok := r.quiet[a.PaneID]; ok && q.n == a.Round && q.mark == a.Mark && a.Round != 0 {
 				w.Agents[j].Status = herdr.StatusIdle // (its log not written since it was looked at: see recheck)
+				if u, has := r.unseenDone[a.PaneID]; has && u.n == a.Round {
+					delete(r.unseenDone, a.PaneID)
+				}
+			} else if cur, ok := r.at[a.PaneID]; ok && cur.status == herdr.StatusDone && cur.n == a.Round && a.Round != 0 {
+				if r.unseenDone == nil {
+					r.unseenDone = map[string]seenRound{}
+				}
+				r.unseenDone[a.PaneID] = cur
 			}
 		}
 		ws[i] = w

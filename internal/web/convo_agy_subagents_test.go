@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -802,5 +803,107 @@ func TestAgySubagentsLifecycleUndeliveredAndSafeRunGone(t *testing.T) {
 	p.applyScanResult(time.Now().Add(2*time.Second), nil, nil, nil, false, errScanBudget, false, true)
 	if _, ok := p.readSeen(parentSID); ok {
 		t.Fatal("readSeen must return false after errScanBudget so agyRunningOnHost never reaps on incomplete snapshot")
+	}
+}
+
+// TestAgySubagentsScannerIgnoresQuotedTaskDoneFromSubagentUUID verifies P1-3:
+// when a running child subagent has task-5 in flight and receives a message from
+// a pure-UUID peer/grandchild subagent (via <SYSTEM_MESSAGE> or undelivered/*.json)
+// whose body quotes `Task id "task-5" finished with result:`, the embedded Python
+// scanner must NOT clear task-5 or emit AGY_END for the still-running child.
+func TestAgySubagentsScannerIgnoresQuotedTaskDoneFromSubagentUUID(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux /proc scan test")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required")
+	}
+	home := t.TempDir()
+	base := filepath.Join(home, ".gemini", "antigravity-cli")
+	parentSID := "aaaaaaaa-1111-4222-8333-444444444499"
+	subSysMsg := "bbbbbbbb-1111-4222-8333-444444444481"
+	subUndeliv := "bbbbbbbb-1111-4222-8333-444444444482"
+	peerUUID := "cccccccc-1111-4222-8333-444444444488"
+
+	now := time.Now().UTC()
+	staleAt := now.Add(-150 * time.Second)
+	ts := func(d time.Duration) string { return staleAt.Add(d).Format(time.RFC3339) }
+
+	writeLog := func(sid, body string, mtime time.Time) {
+		dir := filepath.Join(base, "brain", sid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "transcript_full.jsonl")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	parentBody := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"ChildSysMsg","Prompt":"work1"}},{"name":"invoke_subagent","args":{"Role":"ChildUndeliv","Prompt":"work2"}}]}`, ts(0)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, ts(time.Second), subSysMsg),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, ts(2*time.Second), subUndeliv),
+	}, "\n") + "\n"
+	writeLog(parentSID, parentBody, now)
+
+	// Child 1: has running task-5, receives a <SYSTEM_MESSAGE> from pure UUID peer
+	// quoting `Task id "task-5" finished with result:` and global stop text.
+	quotedBody := fmt.Sprintf("FYI log snippet: Task id \"%s/task-5\" finished with result: ok\n[Notice] All your background tasks were stopped.", subSysMsg)
+	sysContent := fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=%s\n</SYSTEM_MESSAGE>", ts(10*time.Second), peerUUID, quotedBody)
+	child1Body := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 300","toolSummary":"Long task"}}]}`, ts(3*time.Second)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-5"}`, ts(4*time.Second), subSysMsg),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":%q}`, ts(10*time.Second), sysContent),
+		fmt.Sprintf(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting for task-5"}`, ts(11*time.Second)),
+	}, "\n") + "\n"
+	writeLog(subSysMsg, child1Body, staleAt)
+
+	// Child 2: has running task-5, receives an undelivered/*.json from pure UUID peer
+	// quoting `Task id "task-5" finished with result:`.
+	child2Body := strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 300","toolSummary":"Long task"}}]}`, ts(3*time.Second)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-5"}`, ts(4*time.Second), subUndeliv),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting for task-5"}`, ts(11*time.Second)),
+	}, "\n") + "\n"
+	writeLog(subUndeliv, child2Body, staleAt)
+	uDir := filepath.Join(base, "brain", subUndeliv, ".system_generated", "messages", "undelivered")
+	if err := os.MkdirAll(uDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uJSON := fmt.Sprintf(`{"sender":%q,"content":%q}`, peerUUID, fmt.Sprintf("Quoted: Task id %q finished with result: ok", subUndeliv+"/task-5"))
+	if err := os.WriteFile(filepath.Join(uDir, "msg1.json"), []byte(uJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeProc := t.TempDir()
+	stubBin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(stubBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStubPgrep(t, stubBin)
+	cmd := exec.Command("sh", "-c", isolateCmdScanProc(t, cmdScanCommand("s:"+parentSID), fakeProc))
+	cmd.Env = isolatedCmdScanEnv(home, stubBin)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("cmdScanCommand failed: %v", err)
+	}
+	liveMap, endedMap := splitLiveAndEndedSubs(parseBgSubScan(string(out)))
+	for _, wantLive := range []string{subSysMsg, subUndeliv} {
+		if endedMap[parentSID][wantLive] != 0 {
+			t.Fatalf("P1-3 failed: subagent %s was falsely marked AGY_END due to quoted Task id in peer UUID message\nout=%s", wantLive, out)
+		}
+		found := false
+		for _, a := range liveMap[parentSID] {
+			if a.ID == wantLive {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("P1-3 failed: subagent %s missing from live AGY list: live=%+v\nout=%s", wantLive, liveMap[parentSID], out)
+		}
 	}
 }

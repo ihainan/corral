@@ -785,15 +785,6 @@ func (a *agyTitler) titleOf(pane string) string {
 	return a.found[pane]
 }
 
-func (a *agyTitler) modelOf(pane string) string {
-	if a == nil {
-		return ""
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.models[pane]
-}
-
 func (a *agyTitler) decorate(sum *herdrSummary) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

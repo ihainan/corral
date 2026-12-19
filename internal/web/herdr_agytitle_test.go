@@ -10,6 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/store"
 )
 
 func TestAgyTitleBare(t *testing.T) {
@@ -413,9 +416,10 @@ func TestHerdrSeenPreserveUnreadDoneWithBg(t *testing.T) {
 		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: "done", Session: "s1"}},
 	}}}
 	r.number(&sumDone, false)
-	doneRound := sumDone.Workspaces[0].Agents[0].Round
-	if doneRound <= 0 {
-		t.Fatalf("expected non-zero round, got %d", doneRound)
+	toldDone := r.withSeen(sumDone)
+	doneRound := toldDone.Workspaces[0].Agents[0].Round
+	if doneRound <= 0 || toldDone.Workspaces[0].Agents[0].Status != "done" {
+		t.Fatalf("expected unread done round, got %+v", toldDone.Workspaces[0].Agents[0])
 	}
 
 	// Pane flickers to idle while independent bg commands are still running (Bg == "", BgCmds == 2).
@@ -450,6 +454,199 @@ func TestHerdrSeenPreserveUnreadDoneWithBg(t *testing.T) {
 	r.preserveUnreadDoneWithBg(&toldAfterSeen)
 	if got := toldAfterSeen.Workspaces[0].Agents[0]; got.Status != "idle" || got.BgCmds != 2 {
 		t.Fatalf("after markSeen expected status=idle with BgCmds=2 retained, got %+v", got)
+	}
+}
+
+// TestHerdrSeenMarkSeenCrossRoundUnseenDoneRace covers P1-4: while an old
+// round's markSeen keep() persistence is in flight, a newer unread done round
+// arrives on the same pane and transitions to idle with BgCmds > 0. Completing
+// the stale markSeen MUST NOT delete the newer round's unseenDone green dot.
+func TestHerdrSeenMarkSeenCrossRoundUnseenDoneRace(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r := newSeenRounds(nil, func(pane string, a store.AgentSeen) error {
+		close(entered)
+		<-release
+		return nil
+	})
+	// Round 1: working -> done -> idle (with bg cmds)
+	r.changed("w1:p1", herdr.StatusWorking, "s1")
+	r.changed("w1:p1", herdr.StatusDone, "s1")
+	sumDone1 := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#1"}},
+	}}}
+	r.number(&sumDone1, false)
+	told1 := r.withSeen(sumDone1)
+	round1 := told1.Workspaces[0].Agents[0].Round
+
+	sumIdle1 := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#2", BgCmds: 1}},
+	}}}
+	r.number(&sumIdle1, false)
+
+	// Start markSeen for round 1; block inside keep().
+	doneCh := make(chan bool, 1)
+	go func() {
+		marked, err := r.markSeen("w1:p1", round1, "s1")
+		if err != nil {
+			t.Errorf("markSeen unexpected err: %v", err)
+		}
+		doneCh <- marked
+	}()
+	<-entered
+
+	// Meanwhile, pane runs a brand new turn (round 2) and finishes -> idle with bg cmds.
+	r.changed("w1:p1", herdr.StatusWorking, "s1")
+	r.changed("w1:p1", herdr.StatusDone, "s1")
+	sumDone2 := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#3"}},
+	}}}
+	r.number(&sumDone2, false)
+	told2 := r.withSeen(sumDone2)
+	round2 := told2.Workspaces[0].Agents[0].Round
+	if round2 == round1 {
+		t.Fatalf("expected distinct round2 (%d) != round1 (%d)", round2, round1)
+	}
+	sumIdle2 := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#4", BgCmds: 1}},
+	}}}
+	r.number(&sumIdle2, false)
+
+	// Release stale round 1 keep() callback.
+	close(release)
+	if marked := <-doneCh; marked {
+		t.Fatalf("stale round1 markSeen must return marked=false after round2 arrived")
+	}
+	// Round 2's unread green dot MUST still be intact!
+	toldFinal := r.withSeen(sumIdle2)
+	r.preserveUnreadDoneWithBg(&toldFinal)
+	if got := toldFinal.Workspaces[0].Agents[0]; got.Status != herdr.StatusDone || got.Round != round2 {
+		t.Fatalf("P1-4 failed: stale round1 markSeen erased round2 unseenDone; got=%+v want done round=%d", got, round2)
+	}
+}
+
+// TestHerdrSeenReconnectPriorNoResurrectUnseenDone covers P2-6: when a watcher
+// reconnects with a persisted prior seen record and its first frame reports
+// StatusDone (downgraded to StatusIdle by withSeen), a subsequent StatusIdle
+// frame with BgCmds > 0 MUST NOT resurrect the historical round as StatusDone.
+func TestHerdrSeenReconnectPriorNoResurrectUnseenDone(t *testing.T) {
+	prior := map[string]store.AgentSeen{
+		"w1:p1": {Session: "s1", Mark: "t1#5", At: 1000, Unread: false, Version: 1},
+	}
+	r := newSeenRounds(prior, nil)
+	// Frame 1 on reconnect: historical done with matching prior mark -> downgraded to idle.
+	sumDone := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusDone, Session: "s1", Mark: "t1#5", BgCmds: 2}},
+	}}}
+	r.number(&sumDone, false)
+	told1 := r.withSeen(sumDone)
+	r.preserveUnreadDoneWithBg(&told1)
+	if got := told1.Workspaces[0].Agents[0]; got.Status != herdr.StatusIdle {
+		t.Fatalf("frame 1 with prior seen should downgrade to idle, got %+v", got)
+	}
+
+	// Frame 2: herdr reports StatusIdle (which clears non-unread prior) while BgCmds > 0.
+	sumIdle := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusIdle, Session: "s1", Mark: "t1#6", BgCmds: 2}},
+	}}}
+	r.number(&sumIdle, false)
+	told2 := r.withSeen(sumIdle)
+	r.preserveUnreadDoneWithBg(&told2)
+	if got := told2.Workspaces[0].Agents[0]; got.Status != herdr.StatusIdle {
+		t.Fatalf("P2-6 failed: historical seen round resurrected as StatusDone on idle+BgCmds frame: %+v", got)
+	}
+
+	// Contrast: reconnect with a DIFFERENT terminal mark where lookedOver proves
+	// new output arrived AFTER prior.At -> genuinely unread -> MUST preserve green dot.
+	prior2 := map[string]store.AgentSeen{
+		"w1:p2": {Session: "s2", Mark: "t1#1", At: 1000, Unread: false, Version: 1},
+	}
+	r2 := newSeenRounds(prior2, nil)
+	sumDoneNew := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p2", Agent: "agy", Status: herdr.StatusDone, Session: "s2", Mark: "t2#1", BgCmds: 1}},
+	}}}
+	r2.number(&sumDoneNew, false)
+	// Before lookedOver completes, prior hides done and must NOT set unseenDone.
+	toldPre := r2.withSeen(sumDoneNew)
+	if toldPre.Workspaces[0].Agents[0].Status != herdr.StatusIdle {
+		t.Fatalf("expected idle before lookedOver, got %+v", toldPre.Workspaces[0].Agents[0])
+	}
+	_, gen := r2.wantsLook()
+	r2.lookedOver(map[string]int64{"w1:p2": 2000}, gen)
+	toldPost := r2.withSeen(sumDoneNew)
+	if toldPost.Workspaces[0].Agents[0].Status != herdr.StatusDone {
+		t.Fatalf("expected genuinely newer done after lookedOver, got %+v", toldPost.Workspaces[0].Agents[0])
+	}
+	sumIdleNew := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p2", Agent: "agy", Status: herdr.StatusIdle, Session: "s2", Mark: "t2#2", BgCmds: 1}},
+	}}}
+	r2.number(&sumIdleNew, false)
+	toldPreserved := r2.withSeen(sumIdleNew)
+	r2.preserveUnreadDoneWithBg(&toldPreserved)
+	if got := toldPreserved.Workspaces[0].Agents[0]; got.Status != herdr.StatusDone {
+		t.Fatalf("genuinely unread post-reconnect done should stay preserved with BgCmds, got %+v", got)
+	}
+}
+
+// TestHerdrAgyBgWaitProbeDedupAndWithdraw covers P2-2 (shared notifiedSig prevents
+// 2s duplicate alerts after transition probe) and P2-3 (clearing overrideBlocked
+// emits StatusBlocked -> nextStatus withdrawal transition).
+func TestHerdrAgyBgWaitProbeDedupAndWithdraw(t *testing.T) {
+	wk := newWaitKindTracker()
+	st := newAgyBgWaitState()
+	pane := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusIdle}
+	approveScreen := strings.Join([]string{
+		"Requesting permission for: run_command",
+		"Run this command?",
+		"  > 1. Yes, run command",
+		"    2. No",
+		"↑/↓ Navigate · enter Confirm · tab Amend",
+	}, "\n")
+	var transitions []herdr.Transition
+	notify := func(tr herdr.Transition) { transitions = append(transitions, tr) }
+
+	// 1. Immediate transition probe detects approval -> notifies once and records sig.
+	applyAgyBgWaitProbe(wk, st, pane, "ws1", herdr.StatusWorking, herdr.StatusIdle, approveScreen, notify)
+	if len(transitions) != 1 || transitions[0].From != herdr.StatusWorking || transitions[0].To != herdr.StatusBlocked {
+		t.Fatalf("transition probe: got %+v, want 1 working->blocked", transitions)
+	}
+	if !wk.hasOverrideBlocked("w1:p1") {
+		t.Fatal("expected overrideBlocked set after transition probe")
+	}
+
+	// 2. P2-2: 2 seconds later periodic probe sees the same approval -> MUST NOT notify a second time.
+	applyAgyBgWaitProbe(wk, st, pane, "ws1", herdr.StatusIdle, herdr.StatusIdle, approveScreen, notify)
+	if len(transitions) != 1 {
+		t.Fatalf("P2-2 failed: periodic probe duplicated notification for same approval sig; transitions=%+v", transitions)
+	}
+
+	// 3. P2-3: user answered approval; raw status transitions working -> idle with clean screen.
+	// Transition probe MUST emit StatusBlocked -> StatusIdle withdrawal and clear overrideBlocked.
+	idleScreen := strings.Join([]string{
+		"Finished running tests.",
+		"────────────────────────",
+		"> Auto mode: Type a message",
+		"────────────────────────",
+	}, "\n")
+	applyAgyBgWaitProbe(wk, st, pane, "ws1", herdr.StatusWorking, herdr.StatusIdle, idleScreen, notify)
+	if len(transitions) != 2 || transitions[1].From != herdr.StatusBlocked || transitions[1].To != herdr.StatusIdle {
+		t.Fatalf("P2-3 failed: expected StatusBlocked->StatusIdle withdrawal, got %+v", transitions)
+	}
+	if wk.hasOverrideBlocked("w1:p1") {
+		t.Fatal("expected overrideBlocked cleared after withdrawal")
+	}
+	// Repeat on already-cleared state -> no extra withdrawal.
+	applyAgyBgWaitProbe(wk, st, pane, "ws1", herdr.StatusIdle, herdr.StatusIdle, idleScreen, notify)
+	if len(transitions) != 2 {
+		t.Fatalf("unexpected extra transition after already cleared: %+v", transitions)
 	}
 }
 
@@ -492,7 +689,25 @@ func TestHerdrAgyBgWaitClassify(t *testing.T) {
 		t.Fatal("stale scrollback approval must not trigger waiting")
 	}
 
-	// 4. Normal input box visible -> MUST NOT trigger waiting.
+	// 4. P2-4: Short-distance (7-line) stale scrollback where active execution
+	// output already appeared right below the answered approval -> MUST NOT false-positive.
+	shortScrollScreen := strings.Join([]string{
+		"Requesting permission for: run_command",
+		"Run this command?",
+		"  > 1. Yes, run command",
+		"    2. No",
+		"↑/↓ Navigate · enter Confirm · tab Amend",
+		"● Running (go test ./internal/web)",
+		"⢿ Running command...",
+		"Working...",
+		"────────────────────────────────────────",
+		"auto · Gemini Neon · esc to cancel",
+	}, "\n")
+	if w, k, _ := classifyAgyBgWait(shortScrollScreen); w {
+		t.Fatalf("P2-4 failed: short-distance scrollback with active execution below prompt falsely classified as waiting (kind=%q)", k)
+	}
+
+	// 5. Normal input box visible -> MUST NOT trigger waiting.
 	boxedScreen := strings.Join([]string{
 		"Requesting permission for: previous_turn",
 		"────────────────────────",

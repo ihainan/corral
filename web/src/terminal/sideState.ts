@@ -431,6 +431,7 @@ export function mergeRowTasks(
         if (!hit.cwd && r.cwd) hit.cwd = r.cwd
         if (!hit.out && r.out) hit.out = r.out
         if (!hit.since && since) hit.since = since
+        if (!hit.agentHint && r.agent_hint) hit.agentHint = r.agent_hint
         hit.live = true
       } else {
         cmds.push({
@@ -443,6 +444,7 @@ export function mergeRowTasks(
           since,
           out: r.out || undefined,
           live: true,
+          ...(r.agent_hint ? { agentHint: r.agent_hint } : {}),
         })
       }
     }
@@ -1128,6 +1130,7 @@ export function buildWorkItems(
       if (matchedBase.has(i)) continue
       if (sameBgCmd(cIdent, baseCmdIdents[i])) {
         matchedBase.add(i)
+        if (!baseCmds[i].agent_hint && c.agent_hint) baseCmds[i].agent_hint = c.agent_hint
         dup = true
         break
       }
@@ -1143,6 +1146,7 @@ export function buildWorkItems(
       fromHost: true,
       out: c.out,
       ts: c.since ? new Date(c.since).toISOString() : undefined,
+      ...(c.agent_hint ? { agent_hint: c.agent_hint } : {}),
     })
   }
   return base
@@ -1160,6 +1164,10 @@ export function conversationRunningItems(
   agentTasks: RowTask[] | undefined,
 ): RunningTaskLike[] {
   const cliFromTasks = (agentTasks ?? []).filter((x) => x.kind === 'agent' && !!x.agent && x.live !== false)
+  const hintByCmdTask = new Map<string, string>()
+  for (const x of agentTasks ?? []) {
+    if (x.kind === 'cmd' && x.id && x.agentHint) hintByCmdTask.set(x.id, x.agentHint)
+  }
   const promotedByTask = new Map<string, RowTask[]>()
   for (const x of cliFromTasks) {
     if (!x.task) continue
@@ -1197,7 +1205,8 @@ export function conversationRunningItems(
       continue
     }
     if (r.cmd_cut || !normCmd(r.cmd)) hasOpaqueCmd = true
-    cmds.push(r)
+    const hint = r.agent_hint || hintByCmdTask.get(r.id)
+    cmds.push(hint && !r.agent_hint ? { ...r, agent_hint: hint } : r)
   }
   for (const x of cliFromTasks) {
     if (seenAgent.has(x.id)) continue
@@ -2873,6 +2882,8 @@ export function applyActivePaneLiveStatus(opts: {
   herdr: {
     paneId: string
     session?: string
+    pid?: number
+    start?: number
     lost?: boolean
     reconnecting?: boolean
   }
@@ -2896,8 +2907,13 @@ export function applyActivePaneLiveStatus(opts: {
   if (herdr.session) {
     if (!live.session || live.session !== herdr.session) return base
   }
-  // When both overlay/kept and live have PIDs, require exact process match.
-  if (overlay.usable && keptBind?.pid && live.pid) {
+  // Unconditionally enforce exact PID/start identity whenever both sides carry
+  // non-zero PIDs — even when overlay.usable is false across herdr.gen changes.
+  if (herdr.pid && live.pid) {
+    if (herdr.pid !== live.pid) return base
+    if (herdr.start && live.start && herdr.start !== live.start) return base
+  }
+  if (keptBind?.pid && live.pid) {
     if (keptBind.pid !== live.pid) return base
     if (keptBind.start && live.start && keptBind.start !== live.start) return base
   }

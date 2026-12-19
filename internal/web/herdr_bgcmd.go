@@ -306,6 +306,11 @@ type bgCmd struct {
 	// must not participate in synthetic upgrade matching.
 	matchCmd string
 	matchCut bool
+	// TreeCut is true when this background command's process subtree hit the
+	// per-tree 64-PID / 16-depth scan limit ("tree_budget" marker). Sibling
+	// subtrees and recognized CLIs are still retained, while agyRunGone skips
+	// absence-based reaping so hidden tasks are never falsely marked exited.
+	TreeCut bool `json:"-"`
 	// Process ownership discovered by cmdScanCommand (unexported, never sent):
 	// attributes Claude Code background tasks and Monitors to their owning
 	// Claude process (pid + start ticks) even after /branch or /clear changes
@@ -353,11 +358,14 @@ type cmdProber struct {
 	// switching from idle back to active never flashes empty before the catch-up
 	// scan completes.
 	atKept time.Duration
-	// budgetTruncated is true when the latest scan stopped early due to output
-	// or process-tree budget limits so readSeen refuses to reap log-tracked
-	// tasks based on an incomplete snapshot while decorate still keeps prior
-	// display items intact.
+	// budgetTruncated is true when the latest scan stopped early due to global
+	// output budget limits so readSeen refuses to reap log-tracked tasks based
+	// on an incomplete snapshot while decorate still keeps prior display items
+	// intact. treeBudgetCut records a localized per-tree 64-PID truncation
+	// ("tree_budget") where sibling subtrees/CLIs remain valid and retained,
+	// while agyRunGone conservatively skips absence-based reaping.
 	budgetTruncated bool
+	treeBudgetCut   bool
 	// forget: a pane not considered again for this long is no longer looked
 	// for (0: kept till it is said to work again). For panes whose status is
 	// told only while someone reads them (a tmux session's chat): none read,
@@ -774,14 +782,21 @@ func (p *cmdProber) readAt(session string, idle bool, mark string) {
 // look tells it for sure: whole (none cut short, on a host whose processes
 // can be read), recent, begun after its conversation came to rest as read.
 func (p *cmdProber) readSeen(session string) ([]bgCmd, bool) {
+	live, ok, _ := p.readSeenDetail(session)
+	return live, ok
+}
+
+// readSeenDetail behaves like readSeen and additionally reports treeBudgetCut
+// when any scanned command subtree hit the per-tree 64-PID / 16-depth cap.
+func (p *cmdProber) readSeenDetail(session string) ([]bgCmd, bool, bool) {
 	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.read[session]
 	if !ok || p.at.IsZero() || p.budgetTruncated || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) || p.at.Before(e.from) {
-		return nil, false
+		return nil, false, false
 	}
-	return p.cmds[session], true
+	return p.cmds[session], true, p.treeBudgetCut
 }
 
 // endedSubagents returns host-confirmed terminated/stale native subagents
@@ -1503,9 +1518,22 @@ func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, s
 		if err != nil || !whole {
 			// (Not known, or not all of it: nothing told, rather than what was.)
 			changed = changed || !p.at.IsZero()
-			p.at, p.cmds, p.subs, p.endedSubs, p.atKept, p.budgetTruncated = time.Time{}, nil, nil, nil, 0, false
+			p.at, p.cmds, p.subs, p.endedSubs, p.atKept, p.budgetTruncated, p.treeBudgetCut = time.Time{}, nil, nil, nil, 0, false, false
 		} else {
 			p.budgetTruncated = false
+			anyTreeCut := false
+			for _, list := range found {
+				for _, c := range list {
+					if c.TreeCut {
+						anyTreeCut = true
+						break
+					}
+				}
+				if anyTreeCut {
+					break
+				}
+			}
+			p.treeBudgetCut = anyTreeCut
 			liveSubs, endedSubs := splitLiveAndEndedSubs(subs)
 			changed = changed || p.at.IsZero() || !sameCmds(p.cmds, found) || !sameSubs(p.subs, liveSubs)
 			// (Or the same, but now told of a pane it was not before: one
@@ -2371,6 +2399,7 @@ scan_cmd_tree() {
   _bt_vis=" "
   _bt_cnt=0
   _bt_depth=0
+  _bt_cur_cut=0
   while [ -n "$_bt_q" ] && [ "$_bt_cnt" -lt 64 ] && [ "$_bt_depth" -lt 16 ] && [ "$_sc_bcut" = 0 ]; do
     _bt_depth=$((_bt_depth + 1))
     _bt_next=
@@ -2378,6 +2407,7 @@ scan_cmd_tree() {
       [ "$_sc_bcut" = 0 ] || break
       case $_bt_vis in *" $_bt_p "*) continue;; esac
       if [ "$_bt_cnt" -ge 64 ]; then
+        _bt_cur_cut=1
         _bt_tree_cut=1
         break
       fi
@@ -2420,7 +2450,11 @@ scan_cmd_tree() {
     _bt_q=$_bt_next
   done
   if [ "$_sc_bcut" = 0 ] && [ -n "$_bt_q" ]; then
+    _bt_cur_cut=1
     _bt_tree_cut=1
+  fi
+  if [ "$_bt_cur_cut" = 1 ] && [ "$_sc_bcut" = 0 ]; then
+    _sc_emit "$(printf 'tree_budget\t%s' "$_bt_root")" || _sc_mark_budget
   fi
 }
 scan_detached_clis() {
@@ -2600,8 +2634,27 @@ for kp in $kpairs; do
           _afl=$(readlink "$_afd" 2>/dev/null) || continue
           case $_afl in
           *"$_bt_tab"*|*"$_bt_nl"*) continue;;
-          */.system_generated/tasks/*.log) _agy_tlog=$_afl; break;;
-          */.system_generated/tasks/*) [ -z "$_agy_tlog" ] && _agy_tlog=$_afl;;
+          */.system_generated/tasks/*)
+            _afn=${_afd##*/}
+            _af_ok=0
+            case $_afn in
+            1|2) _af_ok=1;;
+            *)
+              _af_fl=
+              if [ -r "/proc/$k/fdinfo/$_afn" ]; then
+                while IFS="${_bt_tab} " read -r _afk _afv _; do
+                  if [ "$_afk" = "flags:" ]; then _af_fl=$_afv; break; fi
+                done <"/proc/$k/fdinfo/$_afn"
+              fi
+              case $_af_fl in
+              *[123567]) _af_ok=1;;
+              esac;;
+            esac
+            [ "$_af_ok" = 1 ] || continue
+            case $_afl in
+            */.system_generated/tasks/*.log) _agy_tlog=$_afl; break;;
+            *) [ -z "$_agy_tlog" ] && _agy_tlog=$_afl;;
+            esac;;
           esac
         done
         if [ -z "$_agy_tlog" ]; then
@@ -2609,9 +2662,13 @@ for kp in $kpairs; do
           case $_l0:$l in
           pipe:*:pipe:*|pipe:*:socket:*|socket:*:pipe:*|socket:*:socket:*) continue;;
           esac
-          _agy_cmd=$(tr '\0\n' '  ' <"/proc/$k/cmdline" 2>/dev/null)
-          case $_agy_cmd in
-          *@playwright/mcp*|*playwright-mcp*|*mcp-server*|*mcp_server*|*mcp-remote*|*modelcontextprotocol/server*) continue;;
+          case $_l0:$l in
+          /dev/pts/*:*|*:/dev/pts/*) ;;
+          *)
+            _agy_cmd=$(tr '\0\n' '  ' <"/proc/$k/cmdline" 2>/dev/null)
+            case $_agy_cmd in
+            *@playwright/mcp*|*playwright-mcp*|*mcp-server*|*mcp_server*|*mcp-remote*|*modelcontextprotocol/server*) continue;;
+            esac;;
           esac
         fi
         l="agy:$s"
@@ -3216,7 +3273,11 @@ def child_is_stale_or_done(base, sub_id, path, st, now):
 
     def apply_env_notice(sender, body):
         cancel_timers(sender)
-        if sender.lower() == 'system' and global_stop_re.match(body.strip()):
+        s_clean = (sender or '').strip()
+        if s_clean and '/' not in s_clean and uuid_re.match(s_clean.lower()):
+            discard_bg(s_clean)
+            return
+        if s_clean.lower() == 'system' and global_stop_re.match(body.strip()):
             bg_ids.clear()
             sched_meta.clear()
             return
@@ -3256,6 +3317,11 @@ def child_is_stale_or_done(base, sub_id, path, st, now):
                 return
         if sys_inner:
             cancel_timers(sender)
+        if has_env:
+            s_clean = (sender or '').strip()
+            if s_clean and '/' not in s_clean and uuid_re.match(s_clean.lower()):
+                discard_bg(s_clean)
+                return
         if match_global_stop(row_obj, raw_content):
             bg_ids.clear()
             sched_meta.clear()
@@ -3613,9 +3679,6 @@ CORRAL_AGY_SUBS
     scan_cmd_tree "$_sc_k"
   done
   scan_detached_clis
-  if [ "$_bt_tree_cut" = 1 ] && [ "$_sc_bcut" = 0 ]; then
-    _sc_mark_budget
-  fi
 }
 exit 0`
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral"
@@ -3735,6 +3798,27 @@ func parseCmdScan(out string) (cmds map[string][]bgCmd, whole bool) {
 // ("budget" marker), so cmdProber.run can retain previous lists instead of
 // clearing them.
 func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budgetCut bool) {
+	cmds, whole, budgetCut, _ = parseCmdScanFull(out)
+	return cmds, whole, budgetCut
+}
+
+// parseCmdScanOutput parses raw cmdScanCommand output for production scan
+// callbacks (herdr.go and convo_tmux_cmds.go). Only a host-wide global output
+// budget overflow ("budget") returns errScanBudget; localized per-tree 64-PID
+// truncation ("tree_budget") keeps all discovered sibling bgCmds/bgCLIs intact
+// and propagates bgCmd.TreeCut into cmdProber so agyRunGone skips absence-based
+// reaping without discarding the host scan.
+func parseCmdScanOutput(out string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+	got, whole, budgetCut, _ := parseCmdScanFull(out)
+	if budgetCut {
+		return nil, nil, nil, false, errScanBudget
+	}
+	return got, parseBgSubScan(out), parseBgIDs(out), whole, nil
+}
+
+// parseCmdScanFull separates host-wide budget overflow (budgetCut) from
+// localized per-tree 64-PID / 16-depth truncation (treeBudgetCut).
+func parseCmdScanFull(out string) (cmds map[string][]bgCmd, whole bool, budgetCut bool, treeBudgetCut bool) {
 	whole = true
 	var btime, hz int64
 	type found struct {
@@ -3777,6 +3861,7 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 	agyTaskLogs := map[string]string{}
 	owners := map[string]ownerInfo{}
 	cmdOwner := map[string]string{}
+	treeCutPIDs := map[string]bool{}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.SplitN(line, "\t", 5)
 		switch {
@@ -3785,6 +3870,13 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 		case line == "budget":
 			whole = false
 			budgetCut = true
+		case line == "tree_budget":
+			treeBudgetCut = true
+		case strings.HasPrefix(line, "tree_budget\t"):
+			treeBudgetCut = true
+			if tf := strings.SplitN(line, "\t", 3); len(tf) >= 2 && cmdPID.MatchString(tf[1]) {
+				treeCutPIDs[tf[1]] = true
+			}
 		case strings.HasPrefix(line, "owner\t"):
 			of := strings.SplitN(line, "\t", 6)
 			if len(of) >= 4 && cmdPID.MatchString(of[1]) {
@@ -3974,6 +4066,9 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 				got[c.session][idx].ownerStart = ow.start
 				got[c.session][idx].ownerSID = ow.sid
 			}
+			if treeCutPIDs[c.pid] {
+				got[c.session][idx].TreeCut = true
+			}
 			for _, cli := range attached {
 				if !slices.Contains(got[c.session][idx].clis, cli) {
 					got[c.session][idx].clis = append(got[c.session][idx].clis, cli)
@@ -3985,6 +4080,9 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 			if logPath := agyTaskLogs[c.pid]; logPath != "" {
 				c.cmd.Out = logPath
 			}
+		}
+		if treeCutPIDs[c.pid] {
+			c.cmd.TreeCut = true
 		}
 		if btime > 0 && hz > 0 && hz <= 100000 && c.start < (1<<62)/1000 {
 			c.cmd.Since = btime*1000 + c.start*1000/hz
@@ -4046,7 +4144,15 @@ func parseCmdScanDetail(out string) (cmds map[string][]bgCmd, whole bool, budget
 		}
 		got[rc.parentSess] = append(got[rc.parentSess], bc)
 	}
-	return got, whole, budgetCut
+	if treeBudgetCut && len(treeCutPIDs) == 0 {
+		for sess, list := range got {
+			for i := range list {
+				list[i].TreeCut = true
+			}
+			got[sess] = list
+		}
+	}
+	return got, whole, budgetCut, treeBudgetCut
 }
 
 // identifyBgCLI strictly identifies whether a process inside a background

@@ -644,6 +644,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           <ReadonlyApprovalCard
             agent={agent.agent}
             summary={failed ? null : screen?.approval_summary}
+            asks={failed ? null : screen?.approval_summary?.asks}
             onOpenTerminal={openTerminal}
             inDialog
           />
@@ -1657,6 +1658,7 @@ export function InlineReply({
       <ReadonlyApprovalCard
         agent={target.agent}
         summary={failed ? null : screen?.approval_summary}
+        asks={failed ? null : screen?.approval_summary?.asks}
         onOpenTerminal={showTerminal}
         fresh={fresh}
       />

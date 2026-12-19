@@ -3019,6 +3019,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 	s.herdrSocks.setChimes(sess.ID, chimes)
 	waitKinds := newWaitKindTracker()
 	s.herdrSocks.setWaitKinds(sess.ID, waitKinds)
+	agyWaitState := newAgyBgWaitState()
 	lineage := s.newLineageTracker(sess, server, socket, name)
 	s.herdrSocks.setLineage(sess.ID, lineage)
 	lineage.setNeedLogs(func(lctx context.Context) {
@@ -3061,11 +3062,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
 			return nil, nil, nil, false, err
 		}
-		got, whole, budgetCut := parseCmdScanDetail(string(out))
-		if budgetCut {
-			return nil, nil, nil, false, errScanBudget
-		}
-		return got, parseBgSubScan(string(out)), parseBgIDs(string(out)), whole, nil
+		return parseCmdScanOutput(string(out))
 	}
 	cmds := newCmdSubProber(nil)
 	cmds.setSocket(socket)
@@ -3368,12 +3365,22 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			if isAgyAgent(tr.Pane.Agent) {
 				switch tr.To {
 				case herdr.StatusGone:
-					waitKinds.clearOverrideBlocked(tr.Pane.ID)
+					if agyWaitState.clearIfOverride(waitKinds, tr.Pane.ID) {
+						gp := tr.Pane
+						gp.AgentStatus = herdr.StatusGone
+						s.onHerdrTransition(sess, h, herdr.Transition{
+							Pane:      gp,
+							Workspace: tr.Workspace,
+							From:      herdr.StatusBlocked,
+							To:        herdr.StatusGone,
+						})
+					}
 				case herdr.StatusDone, herdr.StatusIdle:
 					if tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked {
 						pane := tr.Pane
 						wsName := tr.Workspace
 						fromSt := tr.From
+						toSt := tr.To
 						roundN := r.n
 						go func() {
 							screen, ok := s.probeAgyScreen(ctx, sess, pane.ID)
@@ -3383,22 +3390,9 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 							if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
 								return
 							}
-							if waits, kind, _ := classifyAgyBgWait(screen); waits {
-								had := waitKinds.hasOverrideBlocked(pane.ID)
-								waitKinds.setOverrideBlocked(pane.ID, kind)
-								if !had {
-									bp := pane
-									bp.AgentStatus = herdr.StatusBlocked
-									s.onHerdrTransition(sess, h, herdr.Transition{
-										Pane:      bp,
-										Workspace: wsName,
-										From:      fromSt,
-										To:        herdr.StatusBlocked,
-									})
-								}
-								return
-							}
-							waitKinds.clearOverrideBlocked(pane.ID)
+							applyAgyBgWaitProbe(waitKinds, agyWaitState, pane, wsName, fromSt, toSt, screen, func(nt herdr.Transition) {
+								s.onHerdrTransition(sess, h, nt)
+							})
 						}()
 					}
 				}
@@ -3481,7 +3475,6 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 	go func() {
 		tick := time.NewTicker(2 * time.Second)
 		defer tick.Stop()
-		agyNotifiedSig := map[string]string{}
 		agyIdleLastProbe := map[string]time.Time{}
 		for {
 			select {
@@ -3541,10 +3534,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 					seenAgy[p.ID] = true
 					hadOverride := waitKinds.hasOverrideBlocked(p.ID)
 					if p.AgentStatus == herdr.StatusBlocked {
-						if hadOverride {
-							waitKinds.clearOverrideBlocked(p.ID)
-						}
-						delete(agyNotifiedSig, p.ID)
+						agyWaitState.clearIfOverride(waitKinds, p.ID)
 						continue
 					}
 					needProbe := p.AgentStatus == herdr.StatusWorking || hadOverride
@@ -3561,38 +3551,12 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 					if !ok {
 						continue
 					}
-					if waits, kind, sig := classifyAgyBgWait(screen); waits {
-						waitKinds.setOverrideBlocked(p.ID, kind)
-						if !hadOverride || agyNotifiedSig[p.ID] != sig {
-							agyNotifiedSig[p.ID] = sig
-							bp := p
-							bp.AgentStatus = herdr.StatusBlocked
-							s.onHerdrTransition(sess, h, herdr.Transition{
-								Pane:      bp,
-								Workspace: wsLabels[p.WorkspaceID],
-								From:      p.AgentStatus,
-								To:        herdr.StatusBlocked,
-							})
-						}
-					} else if hadOverride {
-						waitKinds.clearOverrideBlocked(p.ID)
-						delete(agyNotifiedSig, p.ID)
-						s.onHerdrTransition(sess, h, herdr.Transition{
-							Pane:      p,
-							Workspace: wsLabels[p.WorkspaceID],
-							From:      herdr.StatusBlocked,
-							To:        p.AgentStatus,
-						})
-					} else {
-						delete(agyNotifiedSig, p.ID)
-					}
+					applyAgyBgWaitProbe(waitKinds, agyWaitState, p, wsLabels[p.WorkspaceID], p.AgentStatus, p.AgentStatus, screen, func(nt herdr.Transition) {
+						s.onHerdrTransition(sess, h, nt)
+					})
 				}
 			}
-			for id := range agyNotifiedSig {
-				if !seenAgy[id] {
-					delete(agyNotifiedSig, id)
-				}
-			}
+			agyWaitState.prune(seenAgy)
 			for id := range agyIdleLastProbe {
 				if !seenAgy[id] {
 					delete(agyIdleLastProbe, id)
@@ -4969,7 +4933,95 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 var (
 	agyActiveItemsStripRe = regexp.MustCompile(`(?i)^[ \t]*(?:[·•▸►▶●○◌⏳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:\d+\s+(?:background|running|active)\b|background\s+tasks?\b|running\s+background\b|active\s+tasks?\b|ctrl\+b\b|shift\+tab\b|\?\s+for\s+shortcuts\b)`)
 	agyFooterStatusBarRe  = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|\besc\s+to\s+cancel\b|\bpress\s+up\s+to\s+edit\s+queued\b`)
+	agyMenuOptionLineRe   = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?(?:\d+\.[ \t]+\S|\[[ xX]\][ \t]+\S)`)
+	agyMenuBoxBorderRe    = regexp.MustCompile(`^[─╭╮╰╯│┌┐└┘├┤┬┴┼ \t]+$`)
+	agyActiveOutputLineRe = regexp.MustCompile(`(?i)^[ \t]*(?:[●○◌⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿✓✗✕][ \t]+(?:running|ran|read|write|edit|search|working|thinking|thought|done|completed|failed|cancelled|denied|approved)\b|working\.{0,3}$|thinking\.{0,3}$|running\s+command\b)`)
 )
+
+type agyBgWaitState struct {
+	mu          sync.Mutex
+	notifiedSig map[string]string
+}
+
+func newAgyBgWaitState() *agyBgWaitState {
+	return &agyBgWaitState{notifiedSig: map[string]string{}}
+}
+
+func (st *agyBgWaitState) clearIfOverride(waitKinds *waitKindTracker, paneID string) bool {
+	if st == nil || paneID == "" {
+		return false
+	}
+	st.mu.Lock()
+	had := waitKinds != nil && waitKinds.hasOverrideBlocked(paneID)
+	if waitKinds != nil {
+		waitKinds.clearOverrideBlocked(paneID)
+	}
+	delete(st.notifiedSig, paneID)
+	st.mu.Unlock()
+	return had
+}
+
+func (st *agyBgWaitState) prune(seen map[string]bool) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	for id := range st.notifiedSig {
+		if !seen[id] {
+			delete(st.notifiedSig, id)
+		}
+	}
+	st.mu.Unlock()
+}
+
+// applyAgyBgWaitProbe reconciles a probed Antigravity CLI screen against
+// waitKinds and the shared deduplication state (agyBgWaitState). Both the
+// immediate status-transition probe and the 2-second periodic probe share this
+// path so (a) transition notifications record notifiedSig and never duplicate
+// 2 seconds later, and (b) clearing overrideBlocked always emits a withdrawal
+// transition (StatusBlocked -> rawTo) to clear browser/push alerts.
+func applyAgyBgWaitProbe(
+	waitKinds *waitKindTracker,
+	state *agyBgWaitState,
+	pane herdr.Pane,
+	wsName, rawFrom, rawTo, screen string,
+	notify func(herdr.Transition),
+) {
+	if waitKinds == nil || state == nil || pane.ID == "" {
+		return
+	}
+	if waits, kind, sig := classifyAgyBgWait(screen); waits {
+		state.mu.Lock()
+		had := waitKinds.hasOverrideBlocked(pane.ID)
+		waitKinds.setOverrideBlocked(pane.ID, kind)
+		needNotify := !had || state.notifiedSig[pane.ID] != sig
+		if needNotify {
+			state.notifiedSig[pane.ID] = sig
+		}
+		state.mu.Unlock()
+		if needNotify && notify != nil {
+			bp := pane
+			bp.AgentStatus = herdr.StatusBlocked
+			notify(herdr.Transition{
+				Pane:      bp,
+				Workspace: wsName,
+				From:      rawFrom,
+				To:        herdr.StatusBlocked,
+			})
+		}
+		return
+	}
+	if state.clearIfOverride(waitKinds, pane.ID) && notify != nil {
+		np := pane
+		np.AgentStatus = rawTo
+		notify(herdr.Transition{
+			Pane:      np,
+			Workspace: wsName,
+			From:      herdr.StatusBlocked,
+			To:        rawTo,
+		})
+	}
+}
 
 // probeAgyScreen reads an Antigravity CLI herdr pane's recent tail (90 lines)
 // directly over the herdr Unix socket without spawning SSH commands.
@@ -5051,25 +5103,52 @@ func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) 
 	matched := false
 	isApprove := false
 	isQuestion := false
-	for _, w := range agyAsking {
-		if strings.Contains(foot, w) {
-			matched = true
-			switch w {
-			case "Requesting permission for:", "Run this command?", "Do you trust the contents of this project?", "tab Amend", "ctrl+r Review":
-				isApprove = true
-			case "esc Skip", "enter Confirm":
-				isQuestion = true
+	anchorIdx := -1
+	for idx, line := range tailRev {
+		lineMatched := false
+		for _, w := range agyAsking {
+			if strings.Contains(line, w) {
+				lineMatched = true
+				switch w {
+				case "Requesting permission for:", "Run this command?", "Do you trust the contents of this project?", "tab Amend", "ctrl+r Review":
+					isApprove = true
+				case "esc Skip", "enter Confirm":
+					isQuestion = true
+				}
 			}
 		}
+		if agyQuestionHeaderRe.MatchString(line) {
+			lineMatched = true
+			isQuestion = true
+		}
+		if agyChoiceCursorRe.MatchString(line) {
+			lineMatched = true
+		}
+		if lineMatched {
+			matched = true
+			anchorIdx = idx
+		}
 	}
-	if agyQuestionHeaderRe.MatchString(foot) {
-		matched = true
-		isQuestion = true
+	if !matched || anchorIdx < 0 {
+		return false, "", ""
 	}
-	if agyChoiceCursorRe.MatchString(foot) {
-		matched = true
-	}
-	if !matched {
+	// Strictly anchor to the bottom of the screen: if any active execution or
+	// non-menu output line appears below the last prompt/choice/footer anchor,
+	// the approval/question has already been answered and merely scrolled up a
+	// short distance in scrollback.
+	for j := anchorIdx + 1; j < len(tailRev); j++ {
+		below := tailRev[j]
+		if agyActiveOutputLineRe.MatchString(below) {
+			return false, "", ""
+		}
+		if agyMenuOptionLineRe.MatchString(below) || agyMenuBoxBorderRe.MatchString(below) {
+			continue
+		}
+		// Allow at most a single indented description continuation right under
+		// a menu option line (never unindented execution output).
+		if strings.HasPrefix(below, "    ") && j > 0 && agyMenuOptionLineRe.MatchString(tailRev[j-1]) {
+			continue
+		}
 		return false, "", ""
 	}
 	if isQuestion && !isApprove {

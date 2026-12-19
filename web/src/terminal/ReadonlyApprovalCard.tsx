@@ -118,8 +118,18 @@ export function ReadonlyApprovalCard({
             {details.candidates.map((cand, idx) => (
               <li key={idx} className="convo-ask-ro-cand">
                 <code className="convo-ask-ro-code">{cand.toolName}</code>
-                {cand.command && <code className="convo-ask-ro-cand-cmd">{cand.command}</code>}
-                {cand.cwd && <code className="convo-ask-ro-path">{cand.cwd}</code>}
+                {cand.command && (
+                  <>
+                    <span className="convo-ask-ro-cand-sep" aria-hidden="true"> · </span>
+                    <code className="convo-ask-ro-cand-cmd">{cand.command}</code>
+                  </>
+                )}
+                {cand.cwd && (
+                  <>
+                    <span className="convo-ask-ro-cand-sep" aria-hidden="true"> · </span>
+                    <code className="convo-ask-ro-path">{cand.cwd}</code>
+                  </>
+                )}
               </li>
             ))}
           </ol>
