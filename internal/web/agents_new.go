@@ -1782,13 +1782,15 @@ wt_base="${XDG_CACHE_HOME:-$HOME/.cache}/corral/worktrees"
 wt_rslug=$(basename "$wt_repo" | tr -c 'A-Za-z0-9._-' '_')
 wt_bslug=$(printf '%s' "$wt_branch" | tr -c 'A-Za-z0-9._-' '_')
 wt_dir="$wt_base/${wt_rslug}-${wt_bslug}-$$"
+wt_created_branch=0
 if git -C "$wt_repo" show-ref --verify --quiet "refs/heads/$wt_branch" 2>/dev/null; then
   wt_out=$(git -C "$wt_repo" worktree add "$wt_dir" "$wt_branch" 2>&1) || { printf '%s\n' "$wt_out"; exit 1; }
 else
   wt_out=$(git -C "$wt_repo" worktree add -b "$wt_branch" "$wt_dir" 2>&1) || { printf '%s\n' "$wt_out"; exit 1; }
+  wt_created_branch=1
 fi
 `
-		wtCleanup = `git -C "$wt_repo" worktree remove --force "$wt_dir" >/dev/null 2>&1 || true; `
+		wtCleanup = `git -C "$wt_repo" worktree remove --force "$wt_dir" >/dev/null 2>&1 || true; if [ "${wt_created_branch:-0}" = 1 ]; then git -C "$wt_repo" branch -D "$wt_branch" >/dev/null 2>&1 || true; fi; `
 		wtPrint = "printf 'worktree_path %s\\n' \"$wt_dir\"\nprintf 'worktree_branch %s\\n' \"$wt_branch\"\n"
 		tmuxDirArg = `"$wt_dir"`
 	}
@@ -1806,7 +1808,7 @@ dead() {
   echo exited
   tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
   tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
-  exit 3
+  ` + wtCleanup + `exit 3
 }`
 		if how.inSession && how.targetTmuxSession != "" {
 			createSnippet = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + tmuxDirArg + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { ` + wtCleanup + `printf '%s\n' "$made"; exit 1; }
@@ -1821,7 +1823,7 @@ dead() {
   echo exited
   tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
   tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4
-  exit 3
+  ` + wtCleanup + `exit 3
 }`
 		}
 		outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
@@ -2041,7 +2043,7 @@ case "$pid_pane $pane_pid" in %*' '*) echo "pane $pid_pane $pane_pid";; esac
 ` + wtPrint + `printf '%s\n' "---CORRAL-PROTO-END-$tok---"
 printf '%s\n' "$_outcome"
 if [ "$_outcome" = "launchfail" ]; then
-  exit 3
+  ` + wtCleanup + `exit 3
 fi
 exit 0`
 	return "/bin/sh -c " + q(outer)

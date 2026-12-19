@@ -265,7 +265,7 @@ func sanitizeFreshEffort(s string) string {
 // agyScreenModelEffort reads Antigravity's status bar only when its input box
 // is idle and holds no unsent draft, with truncation/whitelist guards.
 func agyScreenModelEffort(screen string) (model, effort string) {
-	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
 	if agyIdleInput(plain) != nil {
 		return "", ""
 	}

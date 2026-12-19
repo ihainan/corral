@@ -377,4 +377,16 @@ func TestAgyModelExtraNoneAndCustomAPI(t *testing.T) {
 	if agyEffortFromModelID("gemini-4-neon-extra") != "xhigh" || agyEffortFromModelID("gemini-4-neon-none") != "none" {
 		t.Fatalf("agyEffortFromModelID failed for extra/none")
 	}
+
+	// P1-5: Colon-separated truecolor SGR sequences must be stripped consistently.
+	colonStatus := rule + "\n> \n" + rule + "\n\x1b[38:2::255:255:255m? for shortcuts   auto · Gemini 4 Neon · high\x1b[0m\n"
+	if m, e := agyStatusModelEffort(colonStatus); m != "Gemini 4 Neon" || e != "high" {
+		t.Fatalf("P1-5 agyStatusModelEffort(colon SGR) = (%q, %q), want (Gemini 4 Neon, high)", m, e)
+	}
+	if got := agyModelSetResult("\x1b[38:2::255:255:255mModel set to Gemini 4 Neon (High)\x1b[0m\n"); got != "Gemini 4 Neon (High)" {
+		t.Fatalf("P1-5 agyModelSetResult(colon SGR) = %q", got)
+	}
+	if setTo, unsup := agyEffortSetResult("\x1b[38:2::255:255:255mEffort set to high\x1b[0m\n"); setTo != "high" || unsup != "" {
+		t.Fatalf("P1-5 agyEffortSetResult(colon SGR) = (%q, %q)", setTo, unsup)
+	}
 }

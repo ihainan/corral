@@ -1318,7 +1318,7 @@ func (r *gatedRun) waiting() {
 	}
 	if r.pg.agy != "" {
 		r.st, r.wf = "title-unread", ""
-		raw, ok := r.readPlainScreen(true)
+		raw, ok := r.readANSIScreen(true)
 		if !ok {
 			return
 		}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/term"
 )
 
 func TestAgyIdleInputAndBoxPipeParity(t *testing.T) {
@@ -924,6 +925,51 @@ func TestAgySFTP64ByteRewriteAnchor(t *testing.T) {
 		t.Fatalf("entries after same-size rewrite = %+v", ents3)
 	}
 
+	// Simulate same-size in-place Rewrite within the same second AFTER a >2s
+	// poll gap (e.g. browser backgrounded for 4s before next poll): must still
+	// detect via !agyStatSettled, then settle only after >=3s with a clean check.
+	gen2b := st.gen
+	st.agyStatSeenAt = time.Now().Add(-4 * time.Second)
+	st.agyStatSettled = false
+	prevStat, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delayedSameSize := []byte(strings.Replace(string(sameSizeBytes), "FINAL turn after rewrite", "DELAY turn after rewrite", 1))
+	if len(delayedSameSize) != len(sameSizeBytes) {
+		t.Fatalf("test setup: delayed lengths differ %d vs %d", len(delayedSameSize), len(sameSizeBytes))
+	}
+	if err := os.WriteFile(logPath, delayedSameSize, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Restore exact original mtime to simulate a same-second rewrite followed by a 4s poll gap.
+	if err := os.Chtimes(logPath, prevStat.ModTime(), prevStat.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.readConvoWithCtx(context.Background(), sess, st, true); err != nil {
+		t.Fatalf("read after delayed same-second same-size rewrite: %v", err)
+	}
+	if st.gen == gen2b {
+		t.Fatalf("P1-4 regression: delayed same-second same-size Rewrite was missed")
+	}
+	ents3b := st.parser.Since(0)
+	if len(ents3b) != 3 || ents3b[2].Parts[0].Text != "DELAY turn after rewrite" {
+		t.Fatalf("entries after delayed same-size rewrite = %+v", ents3b)
+	}
+	// Now keep the file truly unchanged past the 3s settle window and verify it settles.
+	st.agyStatSeenAt = time.Now().Add(-4 * time.Second)
+	st.agyStatSettled = false
+	genSettled := st.gen
+	if _, err := h.srv.readConvoWithCtx(context.Background(), sess, st, true); err != nil {
+		t.Fatalf("read to settle static file: %v", err)
+	}
+	if st.gen != genSettled {
+		t.Fatalf("static file unexpectedly bumped gen %d -> %d", genSettled, st.gen)
+	}
+	if !st.agyStatSettled {
+		t.Fatalf("expected static file to mark agyStatSettled=true after >=3s clean anchor verify")
+	}
+
 	// Simulate readOlderCtx pagination cursor fingerprint mismatch after in-place Rewrite:
 	// set st.from to the start of rw3 with its recorded anchor, then overwrite the file.
 	st.from = int64(len(rw1) + len(rw2))
@@ -1043,5 +1089,288 @@ func TestAgyInputHistoryAndComplete(t *testing.T) {
 		if !strings.Contains(cmdStr, want) {
 			t.Errorf("completeCommand missing %q", want)
 		}
+	}
+}
+
+func TestAgyRound2BoxSecurityAndParity(t *testing.T) {
+	rule := strings.Repeat("─", 48)
+	ctxDiv14 := "────── 14% · 28k/200k ctx ──────────────"
+
+	runPipe := func(t *testing.T, scr string) (out []byte, digest string, hasText bool) {
+		t.Helper()
+		if _, err := exec.LookPath("awk"); err != nil {
+			t.Skip("no awk")
+		}
+		if _, err := exec.LookPath("sha256sum"); err != nil {
+			t.Skip("no sha256sum")
+		}
+		cmd := exec.Command("sh", "-c", agyBoxPipe)
+		cmd.Stdin = strings.NewReader(scr)
+		var err error
+		out, err = cmd.Output()
+		if err != nil {
+			t.Fatalf("agyBoxPipe failed: %v", err)
+		}
+		if len(out) == 0 {
+			return nil, "", false
+		}
+		sum := sha256.Sum256(out)
+		digest = hex.EncodeToString(sum[:])
+		hasCmd := exec.Command("sh", "-c", agyBoxHasTextPipe)
+		hasCmd.Stdin = strings.NewReader(string(out))
+		hasText = hasCmd.Run() == nil
+		return out, digest, hasText
+	}
+
+	// P0-1: Stale scrollback input box ABOVE a new approval prompt, ask_question,
+	// picker, or regular output MUST NEVER match a box on Go or POSIX awk!
+	staleAboveCases := map[string]struct {
+		scr     string
+		wantErr error
+	}{
+		"stale_box_above_permission": {
+			scr: strings.Join([]string{
+				ctxDiv14,
+				"> old draft",
+				rule,
+				"Requesting permission for:",
+				"> 1. Allow once",
+				"  2. Deny",
+				"enter Confirm · esc Skip",
+				"esc to cancel   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			wantErr: errAgyAsks,
+		},
+		"stale_box_above_ask_question": {
+			scr: strings.Join([]string{
+				rule,
+				"> \x1b[90mType your message or @path/to/file\x1b[0m",
+				rule,
+				"Question 1/2",
+				"Pick a strategy:",
+				"> 1. Option A",
+				"  2. Option B",
+				"enter Confirm · esc Skip",
+			}, "\n"),
+			wantErr: errAgyAsks,
+		},
+		"stale_box_above_picker": {
+			scr: strings.Join([]string{
+				rule,
+				"> /model",
+				rule,
+				"Choose a model",
+				"> Gemini 4 Neon (High)",
+				"  Gemini 4 Flash",
+				"↑/↓ Navigate · Enter Select · Esc Back",
+			}, "\n"),
+			wantErr: errAgyPicker,
+		},
+		"stale_box_above_output": {
+			scr: strings.Join([]string{
+				rule,
+				"> hello",
+				rule,
+				"● Working on your request...",
+				"esc to cancel   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			wantErr: errScreen,
+		},
+	}
+	for name, tc := range staleAboveCases {
+		if _, ok := agyBoxDigest([]byte(tc.scr)); ok {
+			t.Fatalf("P0-1 %s: Go agyBoxDigest matched stale scrollback box", name)
+		}
+		if out, _, _ := runPipe(t, tc.scr); len(out) != 0 {
+			t.Fatalf("P0-1 %s: agyBoxPipe matched stale scrollback box: %q", name, string(out))
+		}
+		if err := agyIdleInputColor(tc.scr); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("P0-1 %s: agyIdleInputColor = %v, want %v", name, err, tc.wantErr)
+		}
+		wantAsks := errors.Is(tc.wantErr, errAgyAsks)
+		if gotAsks := agyScreenAsks(tc.scr); gotAsks != wantAsks {
+			t.Fatalf("P0-1 %s: agyScreenAsks = %v, want %v", name, gotAsks, wantAsks)
+		}
+	}
+
+	// P1-1 & P1-5: Grey placeholder (including colon-separated SGR truecolor/256)
+	// normalizes to empty prompt ">" (hasText=false), while non-grey literal user
+	// draft with identical words preserves full visible text (hasText=true) and
+	// produces a DISTINCT digest across both Go and POSIX awk!
+	greyPlaceholders := []string{
+		ctxDiv14 + "\n> \x1b[90mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n",
+		ctxDiv14 + "\n> \x1b[38;5;244mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n",
+		ctxDiv14 + "\n> \x1b[38:5:244mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n",
+		ctxDiv14 + "\n> \x1b[38;2;128;128;128mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n",
+		ctxDiv14 + "\n> \x1b[38:2::132:130:128mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n",
+	}
+	emptyPlain := ctxDiv14 + "\n> \n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	emptyDig, ok := agyBoxDigest([]byte(emptyPlain))
+	if !ok {
+		t.Fatal("emptyPlain digest failed")
+	}
+	for i, scr := range greyPlaceholders {
+		goDig, ok := agyBoxDigest([]byte(scr))
+		if !ok || goDig != emptyDig {
+			t.Fatalf("grey placeholder %d: goDig=%q ok=%v, want emptyDig=%q", i, goDig, ok, emptyDig)
+		}
+		box, _ := agyBox([]byte(scr))
+		if agyBoxHasText(box) {
+			t.Fatalf("grey placeholder %d: Go agyBoxHasText=true, want false", i)
+		}
+		_, pipeDig, pipeHas := runPipe(t, scr)
+		if pipeDig != goDig || pipeHas {
+			t.Fatalf("grey placeholder %d: pipe=(%q, has=%v), want (%q, false)", i, pipeDig, pipeHas, goDig)
+		}
+	}
+	sameWordsDrafts := []string{
+		ctxDiv14 + "\n> \x1b[0mType your message or @path/to/file\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n",
+		ctxDiv14 + "\n> \x1b[38:2::255:255:255mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n",
+		ctxDiv14 + "\n> Type your message or @path/to/file\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n",
+	}
+	for i, scr := range sameWordsDrafts {
+		goDig, ok := agyBoxDigest([]byte(scr))
+		if !ok || goDig == emptyDig {
+			t.Fatalf("P1-1 draft %d: goDig=%q ok=%v collided with emptyDig=%q", i, goDig, ok, emptyDig)
+		}
+		box, _ := agyBox([]byte(scr))
+		if !agyBoxHasText(box) {
+			t.Fatalf("P1-1 draft %d: Go agyBoxHasText=false, want true", i)
+		}
+		_, pipeDig, pipeHas := runPipe(t, scr)
+		if pipeDig != goDig || !pipeHas {
+			t.Fatalf("P1-1 draft %d: pipe=(%q, has=%v), want (%q, true)", i, pipeDig, pipeHas, goDig)
+		}
+	}
+
+	// P1-3: Trailing standalone SGR-only line (\n\x1b[0m) MUST NOT cause line-count
+	// drift or fallback to plain-text placeholder prefix matching!
+	sgrDriftDraft := ctxDiv14 + "\n> Type your message or @path/to/file\n" + rule + "\n\x1b[0m"
+	if err := agyIdleInputColor(sgrDriftDraft); !errors.Is(err, errDraft) {
+		t.Fatalf("P1-3 sgrDriftDraft: agyIdleInputColor = %v, want errDraft", err)
+	}
+	if d, ok := agyDraftText(sgrDriftDraft); !ok || d != "Type your message or @path/to/file" {
+		t.Fatalf("P1-3 sgrDriftDraft: agyDraftText = (%q, %v), want literal text", d, ok)
+	}
+
+	// P1-2: Multi-line draft containing indented OR column-0 pasted horizontal rules
+	// must NOT truncate the lower half of the draft.
+	pastedRuleA := strings.Join([]string{
+		rule,
+		"> first",
+		"  " + strings.Repeat("─", 24),
+		"  second",
+		rule,
+		"? for shortcuts   auto · Gemini 4 Neon · high",
+	}, "\n")
+	pastedRuleB := strings.Replace(pastedRuleA, "  second", "  second edited", 1)
+	dA, okA := agyBoxDigest([]byte(pastedRuleA))
+	dB, okB := agyBoxDigest([]byte(pastedRuleB))
+	if !okA || !okB || dA == dB {
+		t.Fatalf("P1-2 indented rule: dA=(%q,%v) dB=(%q,%v) must both match and differ", dA, okA, dB, okB)
+	}
+	_, pipeDA, _ := runPipe(t, pastedRuleA)
+	_, pipeDB, _ := runPipe(t, pastedRuleB)
+	if pipeDA != dA || pipeDB != dB {
+		t.Fatalf("P1-2 indented rule pipe mismatch: (%q,%q) vs (%q,%q)", pipeDA, pipeDB, dA, dB)
+	}
+
+	col0PastedA := strings.Join([]string{
+		rule,
+		"> first",
+		strings.Repeat("─", 24),
+		"second",
+		rule,
+		"? for shortcuts   auto · Gemini 4 Neon · high",
+	}, "\n")
+	col0PastedB := strings.Replace(col0PastedA, "\nsecond\n", "\nsecond edited\n", 1)
+	cA, okCA := agyBoxDigest([]byte(col0PastedA))
+	cB, okCB := agyBoxDigest([]byte(col0PastedB))
+	if !okCA || !okCB || cA == cB {
+		t.Fatalf("P1-2 col-0 pasted rule: cA=(%q,%v) cB=(%q,%v) must both match and differ", cA, okCA, cB, okCB)
+	}
+	_, pipeCA, _ := runPipe(t, col0PastedA)
+	_, pipeCB, _ := runPipe(t, col0PastedB)
+	if pipeCA != cA || pipeCB != cB {
+		t.Fatalf("P1-2 col-0 pasted rule pipe mismatch: (%q,%q) vs (%q,%q)", pipeCA, pipeCB, cA, cB)
+	}
+
+	// P2-3: Picker with "↑/↓ Navigate · Enter Select · Esc Back" MUST classify as
+	// errAgyPicker (never preempted by agyAsking as errAgyAsks).
+	modelPicker := strings.Join([]string{
+		"Choose a model",
+		"> Gemini 4 Neon (High)",
+		"  Gemini 4 Flash (Medium)",
+		"↑/↓ Navigate · Enter Select · Esc Back",
+	}, "\n")
+	if err := agyIdleInputColor(modelPicker); !errors.Is(err, errAgyPicker) {
+		t.Fatalf("P2-3 modelPicker: agyIdleInputColor = %v, want errAgyPicker", err)
+	}
+	if agyScreenAsks(modelPicker) {
+		t.Fatalf("P2-3 modelPicker: agyScreenAsks = true, want false")
+	}
+	tasksPicker := strings.Join([]string{
+		"Background Tasks",
+		"> 1. pnpm test  running",
+		"  2. go test    done",
+		"↑/↓ Navigate · Enter Select · Esc Back",
+	}, "\n")
+	if err := agyIdleInputColor(tasksPicker); !errors.Is(err, errAgyPicker) {
+		t.Fatalf("P2-3 tasksPicker: agyIdleInputColor = %v, want errAgyPicker", err)
+	}
+
+	// P2-5: 65-line draft box (> old 60-line limit, <= 88-line limit) works identically
+	// in both Go and POSIX awk.
+	tallLines := []string{ctxDiv14, "> line 1"}
+	for i := 2; i <= 65; i++ {
+		tallLines = append(tallLines, "  draft continuation line")
+	}
+	tallLines = append(tallLines, rule, "? for shortcuts   auto · Gemini 4 Neon · high")
+	tallScr := strings.Join(tallLines, "\n")
+	tallGo, okTall := agyBoxDigest([]byte(tallScr))
+	if !okTall {
+		t.Fatalf("P2-5 tall 65-line box: Go agyBoxDigest ok=false, want true")
+	}
+	_, tallPipe, tallHas := runPipe(t, tallScr)
+	if tallPipe != tallGo || !tallHas {
+		t.Fatalf("P2-5 tall 65-line box: pipe=(%q, has=%v), want (%q, true)", tallPipe, tallHas, tallGo)
+	}
+}
+
+func TestAgyRenameSessionNamePersistence(t *testing.T) {
+	var cs convoStates
+	sess := &term.Session{ID: "sess-1", OwnerID: 7, HostID: 99}
+	sid := "11111111-2222-4333-8444-555555555555"
+
+	// 1. Named session persists by (owner, host, sid) across re-locates.
+	cs.setAgySessionName(sess, "w1:p1", sid, "  Sprint-Review\x1b[0m  ")
+	if got := cs.getAgySessionName(sess, "w1:p1", sid); got != "Sprint-Review[0m" && got != "Sprint-Review" {
+		// sanitizeClaudeSessionName strips control chars (ESC); verify non-empty and trimmed.
+		t.Fatalf("unexpected sanitized name: %q", got)
+	}
+	cs.setAgySessionName(sess, "w1:p1", sid, "  Release-Prep  ")
+	if got := cs.getAgySessionName(sess, "w1:p9", sid); got != "Release-Prep" {
+		t.Fatalf("getAgySessionName by sid = %q, want Release-Prep", got)
+	}
+
+	// 2. Fresh session without UUID (convoNoSession) persists by pane and migrates once UUID appears.
+	cs.setAgySessionName(sess, "w1:p2", convoNoSession, "Fresh-Task")
+	if got := cs.getAgySessionName(sess, "w1:p2", convoNoSession); got != "Fresh-Task" {
+		t.Fatalf("getAgySessionName fresh = %q, want Fresh-Task", got)
+	}
+	sid2 := "22222222-3333-4444-8555-666666666666"
+	if got := cs.getAgySessionName(sess, "w1:p2", sid2); got != "Fresh-Task" {
+		t.Fatalf("getAgySessionName migrated = %q, want Fresh-Task", got)
+	}
+	// After migration, pane key was cleared so a /clear on that pane does not leak the old name.
+	if got := cs.getAgySessionName(sess, "w1:p2", convoNoSession); got != "" {
+		t.Fatalf("pane key should be cleared after migration, got %q", got)
+	}
+
+	// 3. /clear clears unmigrated pane name.
+	cs.setAgySessionName(sess, "w1:p3", convoNoSession, "Temp-Name")
+	cs.clearAgyPaneSessionName(sess, "w1:p3")
+	if got := cs.getAgySessionName(sess, "w1:p3", convoNoSession); got != "" {
+		t.Fatalf("after clearAgyPaneSessionName = %q, want empty", got)
 	}
 }

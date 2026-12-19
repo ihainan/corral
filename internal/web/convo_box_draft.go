@@ -60,7 +60,7 @@ func codexDraftText(ansiScreen string) (string, bool) {
 	if !codexHasDraft(norm) {
 		return "", false
 	}
-	plain := sgr.ReplaceAllString(norm, "")
+	plain := panelSGR.ReplaceAllString(norm, "")
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
 	at, foot, _, ok := codexInputSpan(lines)
 	if !ok {
@@ -113,7 +113,7 @@ func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker 
 		agent = "claude"
 	}
 	norm := strings.ReplaceAll(strings.ReplaceAll(ansiScreen, "\x00", ""), "\r", "")
-	plain := sgr.ReplaceAllString(norm, "")
+	plain := panelSGR.ReplaceAllString(norm, "")
 
 	switch agent {
 	case "claude":
@@ -176,7 +176,7 @@ func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker 
 			return screenBlocker{}
 		case errors.Is(err, errDraft):
 			if d, ok := agyDraftText(norm); ok {
-				if dig, hasBox := agyBoxDigest([]byte(plain)); hasBox && dig != "" {
+				if dig, hasBox := agyBoxDigest([]byte(norm)); hasBox && dig != "" {
 					return screenBlocker{Code: "draft", Draft: clip(d, 200), Digest: dig}
 				}
 			}
@@ -263,7 +263,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		return
 	}
 	scr := strings.ReplaceAll(strings.ReplaceAll(string(res.Out), "\x00", ""), "\r", "")
-	plain := sgr.ReplaceAllString(scr, "")
+	plain := panelSGR.ReplaceAllString(scr, "")
 
 	var gate string
 	switch agent {
@@ -332,7 +332,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before acting")
 			return
 		}
-		curDigest, hasBox := agyBoxDigest([]byte(plain))
+		curDigest, hasBox := agyBoxDigest([]byte(scr))
 		if !hasBox || curDigest == "" || curDigest != wantDigest {
 			*outcome, *reason = "refused", "screen_changed"
 			extra := map[string]any{"draft": clip(d, 200)}

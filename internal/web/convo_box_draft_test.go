@@ -492,4 +492,45 @@ while True:
 	if code, typed := run("abox:"+digest, []string{"enter"}); code != 9 || typed != "" {
 		t.Fatalf("abox while permission open: exit=%d typed=%q", code, typed)
 	}
+
+	// 5. P0-1: Stale scrollback input box ABOVE a new permission prompt -> MUST refuse (exit 9), never send Enter!
+	stalePlusPerm := draftScreen14 + "Requesting permission for:\n> 1. Allow once\n  2. Deny\nenter Confirm · esc Skip\nesc to cancel   auto · Gemini 4 Neon · high\n"
+	_ = os.WriteFile(screenFile, []byte(stalePlusPerm), 0o600)
+	if code, typed := run("abox:"+digest, []string{"enter"}); code != 9 || typed != "" {
+		t.Fatalf("P0-1 abox with stale box above permission: exit=%d typed=%q", code, typed)
+	}
+
+	// 6. P1-1: Bidirectional grey placeholder vs same-text non-grey user draft race!
+	greyPlaceholderScr := "● Done.\n────── 14% · 28k/200k ctx ──────────────\n> \x1b[38:2::132:130:128mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	realSameWordsScr := "● Done.\n────── 14% · 28k/200k ctx ──────────────\n> \x1b[38:2::255:255:255mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	greyDig, okGrey := agyBoxDigest([]byte(greyPlaceholderScr))
+	realDig, okReal := agyBoxDigest([]byte(realSameWordsScr))
+	if !okGrey || !okReal || greyDig == realDig {
+		t.Fatalf("P1-1 grey vs real digests must differ: grey=(%q,%v) real=(%q,%v)", greyDig, okGrey, realDig, okReal)
+	}
+	// Direction A: Pre-checked grey placeholder (afree:<greyDig>), user typed literal same words -> must refuse (exit 17)!
+	_ = os.WriteFile(screenFile, []byte(realSameWordsScr), 0o600)
+	if code, typed := run("afree:"+greyDig, []string{"enter"}); code != 17 || typed != "" {
+		t.Fatalf("P1-1 afree grey->real draft race: exit=%d typed=%q, want 17", code, typed)
+	}
+	// Direction B: Pre-checked real draft (abox:<realDig>), user deleted back to grey placeholder -> must refuse (exit 10)!
+	_ = os.WriteFile(screenFile, []byte(greyPlaceholderScr), 0o600)
+	if code, typed := run("abox:"+realDig, []string{"enter"}); code != 10 || typed != "" {
+		t.Fatalf("P1-1 abox real->grey placeholder race: exit=%d typed=%q, want 10", code, typed)
+	}
+	// Matching real colon-SGR draft -> succeeds!
+	_ = os.WriteFile(screenFile, []byte(realSameWordsScr), 0o600)
+	if code, typed := run("abox:"+realDig, []string{"enter"}); code != 0 || typed != "pane send-keys p1 enter" {
+		t.Fatalf("P1-5 abox colon-SGR matching draft: exit=%d typed=%q, want 0", code, typed)
+	}
+	// Verify inspectScreenBlocker produces the exact same colon-SGR digest and draft text.
+	sb := inspectScreenBlocker("agy", realSameWordsScr, false)
+	if sb.Code != "draft" || sb.Draft != "Type your message or @path/to/file" || sb.Digest != realDig {
+		t.Fatalf("P1-5 inspectScreenBlocker(agy, colon-SGR) = %+v, want draft with digest %s", sb, realDig)
+	}
+	// Verify P2-3 model picker classifies as picker (not agent_waiting).
+	pickerScr := "Choose a model\n> Gemini 4 Neon (High)\n↑/↓ Navigate · Enter Select · Esc Back\n"
+	if got := inspectScreenBlocker("agy", pickerScr, false); got.Code != "picker" {
+		t.Fatalf("P2-3 inspectScreenBlocker(agy, modelPicker) = %+v, want picker", got)
+	}
 }

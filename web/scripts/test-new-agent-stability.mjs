@@ -687,7 +687,7 @@ try {
           const checkedSet = [...new Set(samples.map((s) => s.checkedText).filter(Boolean))]
           assert.deepEqual(checkedSet, [kindDisplay[targetKind]], `${tag}: selected agent must stay ${kindDisplay[targetKind]}, saw ${JSON.stringify(checkedSet)}`)
 
-          if (targetKind === 'devin' || targetKind === 'agy') {
+          if (targetKind === 'devin') {
             const effCheck = await evalJson(`(() => {
               const effBtn = document.querySelector('#new-agent-effort-select');
               const hintP = document.querySelector('p#new-agent-effort-hint');
@@ -706,6 +706,19 @@ try {
             assert.equal(effCheck.hasVisibleP, false, `${tag}: must NOT render visible <p id="new-agent-effort-hint">`)
             assert.equal(effCheck.hasSr, true, `${tag}: must keep sr-only effort hint`)
             assert.equal(effCheck.describedBy, 'new-agent-effort-hint', `${tag}: must keep aria-describedby`)
+          } else if (targetKind === 'agy') {
+            const effCheck = await evalJson(`(() => {
+              const effBtn = document.querySelector('#new-agent-effort-select');
+              const hintP = document.querySelector('p#new-agent-effort-hint');
+              return {
+                exists: Boolean(effBtn),
+                disabled: effBtn ? effBtn.disabled : true,
+                hasVisibleP: Boolean(hintP),
+              };
+            })()`)
+            assert.equal(effCheck.exists, true, `${tag}: effort button must exist for agy`)
+            assert.equal(effCheck.disabled, false, `${tag}: agy effort button must be enabled without picking a model`)
+            assert.equal(effCheck.hasVisibleP, false, `${tag}: must NOT render visible <p id="new-agent-effort-hint">`)
           }
           await closeDialog()
         }

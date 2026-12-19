@@ -314,8 +314,7 @@ func resolveAgyModelID(groups []agyModelGroup, target, effort, fallbackEffort st
 //	"esc to cancel     auto · Gemini 4 Neon · high · 1 task(s) · /tasks" -> ("Gemini 4 Neon", "high")
 //	"? for shortcuts   auto · Orchestrator (Neon)" -> ("Orchestrator (Neon)", "")
 func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
-	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	_, lines := splitAgyScreenLines(screen)
 	_, bot, ok := agyBoxBounds(lines)
 	if !ok || bot+1 >= len(lines) {
 		return "", ""
@@ -394,7 +393,7 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 // agyModelSetResult returns the last "Model set to <name>" confirmation shown
 // above the input box, or "".
 func agyModelSetResult(screen string) string {
-	plain := sgr.ReplaceAllString(screen, "")
+	plain := panelSGR.ReplaceAllString(screen, "")
 	all := agyModelSetRe.FindAllStringSubmatch(plain, -1)
 	if len(all) == 0 {
 		return ""
@@ -404,7 +403,7 @@ func agyModelSetResult(screen string) string {
 
 // agyEffortSetResult inspects the latest /effort output on screen.
 func agyEffortSetResult(screen string) (setTo, unsupported string) {
-	plain := sgr.ReplaceAllString(screen, "")
+	plain := panelSGR.ReplaceAllString(screen, "")
 	lines := strings.Split(plain, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := lines[i]
@@ -951,12 +950,15 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 		writeError(w, http.StatusConflict, "cannot_verify", "could not read Antigravity's screen: nothing sent")
 		return
 	}
-	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
 	if ierr := agyIdleInputColor(string(rawAnsi)); ierr != nil {
 		switch {
 		case errors.Is(ierr, errAgyAsks):
 			*outcome, *reason = "refused", "agent_waiting"
 			writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")
+		case errors.Is(ierr, errAgyPicker):
+			*outcome, *reason = "refused", "picker"
+			writeError(w, http.StatusConflict, "picker", "an interactive panel is open in the terminal")
 		case errors.Is(ierr, errDraft):
 			*outcome, *reason = "refused", "draft"
 			writeError(w, http.StatusConflict, "draft", "its input holds text: clear it in the terminal first")
@@ -966,7 +968,7 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 		}
 		return
 	}
-	digest, okBox := agyBoxDigest([]byte(plain))
+	digest, okBox := agyBoxDigest(rawAnsi)
 	if !okBox || digest == "" {
 		*outcome, *reason = "refused", "cannot_verify"
 		writeError(w, http.StatusConflict, "cannot_verify", "could not verify Antigravity's input box: nothing sent")
@@ -1027,12 +1029,15 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 		writeError(w, http.StatusConflict, "cannot_verify", "could not read Antigravity's screen: nothing sent")
 		return
 	}
-	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
 	if ierr := agyIdleInputColor(string(rawAnsi)); ierr != nil {
 		switch {
 		case errors.Is(ierr, errAgyAsks):
 			*outcome, *reason = "refused", "agent_waiting"
 			writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")
+		case errors.Is(ierr, errAgyPicker):
+			*outcome, *reason = "refused", "picker"
+			writeError(w, http.StatusConflict, "picker", "an interactive panel is open in the terminal")
 		case errors.Is(ierr, errDraft):
 			*outcome, *reason = "refused", "draft"
 			writeError(w, http.StatusConflict, "draft", "its input holds text: clear it in the terminal first")
@@ -1042,7 +1047,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 		}
 		return
 	}
-	digest, okBox := agyBoxDigest([]byte(plain))
+	digest, okBox := agyBoxDigest(rawAnsi)
 	if !okBox || digest == "" {
 		*outcome, *reason = "refused", "cannot_verify"
 		writeError(w, http.StatusConflict, "cannot_verify", "could not verify Antigravity's input box: nothing sent")
@@ -1051,7 +1056,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 
 	beforeNo := strings.Count(plain, `has no "`+level+`" effort`)
 	s.runAgySlashSwitch(w, ctx, sess, pane, socket, pid, start, sid, digest, "/effort "+level, func(scr string) (done bool, failMsg string) {
-		plain := sgr.ReplaceAllString(scr, "")
+		plain := panelSGR.ReplaceAllString(scr, "")
 		if strings.Count(plain, `has no "`+level+`" effort`) > beforeNo {
 			if _, unsup := agyEffortSetResult(plain); unsup != "" {
 				return false, unsup

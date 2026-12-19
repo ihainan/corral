@@ -2851,20 +2851,22 @@ type convoState struct {
 	// (An Antigravity CLI transcript: 64-byte content anchors detecting
 	// in-place TranscriptAppender.Rewrite when SFTP Stat().Sys() is nil and
 	// ModTime() has only second-level resolution.)
-	agyHeadAnchor [32]byte
-	agyHeadLen    int
-	agyTailAnchor [32]byte
-	agyTailOff    int64
-	agyTailLen    int
-	agyTailBuf    []byte
-	agyFromAnchor [32]byte
-	agyFromLen    int
-	offset        int64 // read up to here
-	size          int64 // the log's size when last looked at
-	mtime         time.Time
-	grewAt        time.Time // when the log last grew, as this gateway saw it (at first, its own time of writing)
-	older         bool      // the log has more before what was read
-	from          int64     // where in the log the first line read begins (-1 until a first line is whole)
+	agyHeadAnchor  [32]byte
+	agyHeadLen     int
+	agyTailAnchor  [32]byte
+	agyTailOff     int64
+	agyTailLen     int
+	agyTailBuf     []byte
+	agyFromAnchor  [32]byte
+	agyFromLen     int
+	agyStatSeenAt  time.Time
+	agyStatSettled bool
+	offset         int64 // read up to here
+	size           int64 // the log's size when last looked at
+	mtime          time.Time
+	grewAt         time.Time // when the log last grew, as this gateway saw it (at first, its own time of writing)
+	older          bool      // the log has more before what was read
+	from           int64     // where in the log the first line read begins (-1 until a first line is whole)
 	// olderLog: the log what came before is read from, where it is not log
 	// (a Codex conversation rewound: the log before, from where the one
 	// after goes on: convo_codex_chain.go); olderBase: that log's base (to
@@ -3010,8 +3012,104 @@ func resolveAutoCompact(acRaw, model string, window int64) int64 {
 }
 
 type convoStates struct {
-	mu sync.Mutex
-	m  map[string]*convoState
+	mu       sync.Mutex
+	m        map[string]*convoState
+	agyNames map[string]string
+}
+
+const maxAgySessionNames = 2048
+
+func agySessionNameSIDKey(sess *term.Session, sid string) string {
+	if sess == nil || sid == "" || sid == convoNoSession {
+		return ""
+	}
+	return "sid:" + strconv.FormatInt(sess.OwnerID, 10) + "\x00" + strconv.FormatInt(sess.HostID, 10) + "\x00" + sid
+}
+
+func agySessionNamePaneKey(sess *term.Session, pane string) string {
+	if sess == nil || sess.ID == "" {
+		return ""
+	}
+	return "pane:" + sess.ID + "\x00" + pane
+}
+
+func (c *convoStates) setAgySessionName(sess *term.Session, pane, sid, name string) {
+	if c == nil || sess == nil {
+		return
+	}
+	name = sanitizeClaudeSessionName(name)
+	if name == "" {
+		return
+	}
+	sk := agySessionNameSIDKey(sess, sid)
+	pk := agySessionNamePaneKey(sess, pane)
+	if sk == "" && pk == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.agyNames == nil {
+		c.agyNames = map[string]string{}
+	}
+	if len(c.agyNames) >= maxAgySessionNames {
+		for k := range c.agyNames {
+			delete(c.agyNames, k)
+			if len(c.agyNames) < maxAgySessionNames/2 {
+				break
+			}
+		}
+	}
+	if sk != "" {
+		c.agyNames[sk] = name
+		if pk != "" {
+			delete(c.agyNames, pk)
+		}
+	} else if pk != "" {
+		c.agyNames[pk] = name
+	}
+}
+
+func (c *convoStates) getAgySessionName(sess *term.Session, pane, sid string) string {
+	if c == nil || sess == nil {
+		return ""
+	}
+	sk := agySessionNameSIDKey(sess, sid)
+	pk := agySessionNamePaneKey(sess, pane)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.agyNames) == 0 {
+		return ""
+	}
+	if sk != "" {
+		if v, ok := c.agyNames[sk]; ok && v != "" {
+			return v
+		}
+		if pk != "" {
+			if v, ok := c.agyNames[pk]; ok && v != "" {
+				c.agyNames[sk] = v
+				delete(c.agyNames, pk)
+				return v
+			}
+		}
+		return ""
+	}
+	if pk != "" {
+		return c.agyNames[pk]
+	}
+	return ""
+}
+
+func (c *convoStates) clearAgyPaneSessionName(sess *term.Session, pane string) {
+	if c == nil || sess == nil {
+		return
+	}
+	pk := agySessionNamePaneKey(sess, pane)
+	if pk == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.agyNames, pk)
 }
 
 func (c *convoStates) get(id string) *convoState {
@@ -3699,6 +3797,13 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		}
 	}
 	s.recordConvoHintBinding(sess, pane, st)
+	if st.bind != nil && st.bind.Agent == "agy" {
+		if sn := s.convos.getAgySessionName(sess, st.bind.Pane, st.bind.Session); sn != "" && st.bind.SessionName != sn {
+			cp := *st.bind
+			cp.SessionName = sn
+			st.bind = &cp
+		}
+	}
 	ans := convoAnswer{Gen: st.gen, Bind: cloneConvoBind(st.bind), Entries: []convo.Entry{}, DefaultChanged: defaultChangedOf(sess.ID)}
 	if lookID.MatchString(look) && sess.CurrentPersistence() == "tmux" && pane != "" {
 		s.looks.note(sess.ID, pane, look)
@@ -4991,6 +5096,16 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 			b := &convoBind{PID: p.pid, Start: p.start, Session: p.sid, Agent: p.agent, Pane: p.herdrPane, Via: p.ep, Auth: p.auth, ac: p.ac}
 			if p.agent == "claude" && p.sessionName != "" {
 				b.SessionName = p.sessionName
+			} else if p.agent == "agy" {
+				paneKey := p.herdrPane
+				if sess.CurrentPersistence() == "tmux" {
+					paneKey = p.tmuxPane
+				}
+				if sn := s.convos.getAgySessionName(sess, paneKey, p.sid); sn != "" {
+					b.SessionName = sn
+				} else if p.sessionName != "" {
+					b.SessionName = p.sessionName
+				}
 			}
 			if sess.CurrentPersistence() == "herdr" && p.herdrPane != "" {
 				if hp, ok := s.herdrSocks.paneDetail(sess.ID, p.herdrPane); ok {
@@ -5128,6 +5243,8 @@ func (st *convoState) clearAgyAnchors() {
 	st.agyTailBuf = nil
 	st.agyFromAnchor = [32]byte{}
 	st.agyFromLen = 0
+	st.agyStatSeenAt = time.Time{}
+	st.agyStatSettled = false
 }
 
 func (st *convoState) resetForLogRewrite() {
@@ -5252,7 +5369,7 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 		}
 		size := fi.Size()
 		sameStat := size == st.size && fi.ModTime().Equal(st.mtime) && !st.more
-		if sameStat && !(st.agent == "agy" && st.agyTailLen > 0 && time.Since(fi.ModTime()) <= 2*time.Second) {
+		if sameStat && !(st.agent == "agy" && st.agyTailLen > 0 && !st.agyStatSettled) {
 			return nil
 		}
 		wasIncremental := st.size >= 0 && !st.more
@@ -5331,6 +5448,9 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 					st.updateAgyHead(raw)
 				}
 				if sameStat {
+					if !st.agyStatSeenAt.IsZero() && time.Since(st.agyStatSeenAt) >= 3*time.Second {
+						st.agyStatSettled = true
+					}
 					return nil
 				}
 				data = raw[anchorLen:]
@@ -5354,6 +5474,10 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			}
 		} else if size > st.size {
 			st.grewAt = time.Now()
+		}
+		if size != st.size || !fi.ModTime().Equal(st.mtime) || st.agyStatSeenAt.IsZero() {
+			st.agyStatSeenAt = time.Now()
+			st.agyStatSettled = false
 		}
 		st.size, st.mtime = size, fi.ModTime()
 		st.more = st.offset+int64(len(data)) < size
@@ -6702,9 +6826,9 @@ waiting() {
     st=title-unread wf=
     if [ "$mode" = tmux ]; then
       check_tmux_pane || exit 22
-      ags=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || return 0
+      ags=$(tcmd capture-pane -p -e -t "$p" 2>/dev/null 9>&-) || return 0
       check_tmux_pane || exit 22
-    else ags=$(` + herdrTailSh(`"$p"`, false) + `) || return 0; fi
+    else ags=$(` + herdrTailSh(`"$p"`, true) + `) || return 0; fi
     [ -n "$ags" ] || return 0
     box=$(printf '%s\n' "$ags" | AGYBOXPIPE 2>/dev/null)
     st=waiting
@@ -9853,8 +9977,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 			return
 		}
-		plain := panelSGR.ReplaceAllString(string(res.Out), "")
-		box, boxed := agyBoxDigest([]byte(plain))
+		box, boxed := agyBoxDigest(res.Out)
 		switch err := agyIdleInputColor(string(res.Out)); {
 		case errors.Is(err, errAgyAsks):
 			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
@@ -10549,6 +10672,25 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		resp := map[string]any{"ok": true, "in_box": inBox}
 		if codexQueued {
 			resp["queued"] = true
+		}
+		if what == "command" && front != nil && front.agent == "agy" {
+			if rawName, ok := strings.CutPrefix(text, "/rename "); ok {
+				if sname := sanitizeClaudeSessionName(rawName); sname != "" {
+					s.convos.setAgySessionName(sess, b.Pane, b.Session, sname)
+					resp["session_name"] = sname
+					if st := s.convos.peek(convoStateKey(sess, b.Pane)); st != nil {
+						st.mu.Lock()
+						if st.bind != nil && st.bind.Agent == "agy" {
+							cp := *st.bind
+							cp.SessionName = sname
+							st.bind = &cp
+						}
+						st.mu.Unlock()
+					}
+				}
+			} else if text == "/clear" {
+				s.convos.clearAgyPaneSessionName(sess, b.Pane)
+			}
 		}
 		if what == "send" && b.Pane != "" {
 			tag := s.paneAlertTag(sess, b.Pane)

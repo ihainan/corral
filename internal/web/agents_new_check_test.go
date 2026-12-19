@@ -1732,4 +1732,35 @@ func TestAgentsNewAgyFlagsAndTmuxWorktree(t *testing.T) {
 	if wp != "/home/alice/.cache/corral/worktrees/repo-feat" || wb != "feat/agy-tui" {
 		t.Fatalf("tmuxMadeWorktree = (%q, %q)", wp, wb)
 	}
+
+	// 3. P2-7: Both dead() (noExitRecord) and launchfail (wrapper) paths clean up
+	//    the created git worktree and newly created branch on startup failure.
+	if strings.Count(cmd, "worktree remove --force") < 2 {
+		t.Errorf("noExitRecord new-session script must run worktree cleanup in both new-session failure and dead(); got:\n%s", cmd)
+	}
+	cmdInSess := agentTmuxCmdWithSocket("agy-wt", "/home/alice/repo", "agy", "", agentStart{
+		worktree:          true,
+		worktreeBranch:    "feat/agy-in-sess",
+		inSession:         true,
+		targetTmuxSession: "$1",
+		noExitRecord:      true,
+	}, "")
+	if strings.Count(cmdInSess, "worktree remove --force") < 2 {
+		t.Errorf("noExitRecord new-window script must run worktree cleanup in both new-window failure and dead()")
+	}
+	cmdWrapper := agentTmuxCmdWithSocket("agy-wt", "/home/alice/repo", "agy", "", agentStart{
+		worktree:       true,
+		worktreeBranch: "feat/agy-wrap",
+		exitTok:        "tok12345",
+	}, "")
+	if !strings.Contains(cmdWrapper, `if [ "$_outcome" = "launchfail" ]; then`) {
+		t.Fatalf("wrapper script missing launchfail branch")
+	}
+	lfIdx := strings.Index(cmdWrapper, `if [ "$_outcome" = "launchfail" ]; then`)
+	if !strings.Contains(cmdWrapper[lfIdx:], "worktree remove --force") {
+		t.Errorf("P2-7: wrapper launchfail path must clean up created git worktree")
+	}
+	if !strings.Contains(cmdWrapper[lfIdx:], "branch -D") {
+		t.Errorf("P2-7: wrapper launchfail path must delete newly created branch")
+	}
 }

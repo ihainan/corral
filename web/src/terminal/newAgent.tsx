@@ -204,7 +204,7 @@ const herdrOf = (s: SessionInfo) => (isReadyHerdrMeta(s) && s.meta?.t === 'herdr
 
 function historyLocale(): string {
   if (typeof document !== 'undefined') {
-    const lang = (document.documentElement.lang || '').toLowerCase()
+    const lang = (document.documentElement?.lang || '').toLowerCase()
     if (lang.startsWith('en')) return 'en-US'
     if (lang.startsWith('zh')) return 'zh-CN'
   }
@@ -3794,10 +3794,9 @@ export function NewAgentDialog({
         )}
       </div>
     ) : null
-  const isZh = historyLocale().startsWith('zh')
   const agyModes = ['accept-edits', 'auto', 'plan'] as const
   const agyModeOptions: ListboxOption[] = [
-    { value: '', text: isZh ? '默认（跟随 CLI 配置）' : 'Default (CLI setting)' },
+    { value: '', text: t('newAgent.agyModeDefault') },
     ...agyModes.map((m) => ({
       value: m,
       text:
@@ -3813,10 +3812,10 @@ export function NewAgentDialog({
     tab === 'new' && kind === 'agy' ? (
       <div className="field new-agent-agy-opts">
         <div className="field">
-          <span id="new-agent-agy-mode-label">{isZh ? '执行模式' : 'Execution mode'}</span>
+          <span id="new-agent-agy-mode-label">{t('newAgent.agyMode')}</span>
           <ListboxSelect
             id="new-agent-agy-mode-select"
-            label={isZh ? '执行模式' : 'Execution mode'}
+            label={t('newAgent.agyMode')}
             labelledBy="new-agent-agy-mode-label"
             value={agyMode}
             options={agyModeOptions}
@@ -3837,7 +3836,7 @@ export function NewAgentDialog({
               setAgySandbox(e.target.checked)
             }}
           />
-          <span>{isZh ? '启用沙箱模式（--sandbox，限制终端命令权限）' : 'Run in sandbox (--sandbox, restrict terminal access)'}</span>
+          <span>{t('newAgent.agySandbox')}</span>
         </label>
       </div>
     ) : null

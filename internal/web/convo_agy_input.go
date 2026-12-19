@@ -124,21 +124,27 @@ var errAgyAsks = errors.New("it asks something: its input is not there")
 // /hooks, etc.) in place of its input box.
 var errAgyPicker = errors.New("an interactive panel is open in the terminal")
 
-// agyAsking: lower-cased phrases present in agy's permission, question, or
-// trust prompts. Deliberately excludes "esc to cancel", which agy also prints
-// on its working footer bar whenever a turn or command is running (including
-// while showing the non-blocking "How's the CLI experience so far?" feedback
-// strip).
-var agyAsking = []string{
+// agyStrongAsking: lower-cased phrases unique to agy's permission, question,
+// or trust prompts. Deliberately excludes generic navigation hints such as
+// "↑/↓ navigate" and "enter confirm" (which also appear on non-approval slash
+// pickers like /model, /tasks, /rewind) and "esc to cancel" (working footer).
+var agyStrongAsking = []string{
 	"requesting permission for:",
+	"requesting permission",
 	"run this command?",
 	"do you trust the contents of this project?",
-	"↑/↓ navigate",
+	"do you want to",
 	"tab amend",
 	"ctrl+g edit/expand",
 	"ctrl+r review",
 	"esc skip",
+}
+
+// agyWeakAsking: lower-cased prompt phrases checked only after non-approval
+// slash pickers have been ruled out.
+var agyWeakAsking = []string{
 	"enter confirm",
+	"↑/↓ navigate",
 }
 
 // agyChoiceCursorRe matches the active numbered option line of an interactive
@@ -147,11 +153,12 @@ var agyAsking = []string{
 var agyChoiceCursorRe = regexp.MustCompile(`(?m)^[ \t]*[>›❯][ \t]*\d+\.[ \t]+\S`)
 
 // agyQuestionHeaderRe matches agy's multi-question header ("Question 1/2").
-var agyQuestionHeaderRe = regexp.MustCompile(`(?m)^[ \t]*Question[ \t]+\d+/\d+`)
+var agyQuestionHeaderRe = regexp.MustCompile(`(?im)^[ \t]*Question[ \t]+\d+/\d+`)
 
 // agyPickerHintRe matches interactive slash-panel footer keybinding hints
-// (e.g. "esc to close", "esc back", "↑/↓ select · enter confirm · esc close"),
-// while deliberately excluding plain working footers ("esc to cancel").
+// (e.g. "esc to close", "esc back", "↑/↓ Navigate · Enter Select · Esc Back"),
+// while deliberately excluding plain working footers ("esc to cancel") and
+// approval footers ("esc skip").
 var (
 	agyPickerEscCloseRe = regexp.MustCompile(`(?i)\besc(?:ape)?\s+(?:to\s+)?(?:close|back|go\s+back|dismiss|exit|return|quit)\b`)
 	agyPickerNavRe      = regexp.MustCompile(`(?i)(?:↑/?↓|↑↓|←/?→|j/k)\s*(?:to\s+)?(?:move|select|navigate|scroll|switch|browse)|enter\s+(?:to\s+)?(?:select|open|switch|view|apply|restore|rewind|resume|toggle)`)
@@ -159,13 +166,20 @@ var (
 	agyWorkingCancelRe  = regexp.MustCompile(`(?i)^\s*esc\s+to\s+cancel\b`)
 )
 
-// agyRule: a plain horizontal rule drawn above and below agy's input box (≥12 box-drawing dashes).
-var agyRule = regexp.MustCompile(`^[ \t]*─{12,}[ \t]*$`)
+const (
+	agyBoxMaxHeight      = 88
+	agyBoxMaxFooterLines = 16
+)
 
-// agyContextDividerRe: agy 1.6.1's top input-box divider showing context window
-// usage, e.g. "────── 14% · 28k/200k ctx ──" or "── 5% · 50k/1m ctx ──".
+// agyRule: a plain column-0 horizontal rule drawn above and below agy's input
+// box (≥12 box-drawing dashes, no leading indentation so indented rules pasted
+// inside a multi-line draft are never mistaken for box borders).
+var agyRule = regexp.MustCompile(`^─{12,}[ \t]*$`)
+
+// agyContextDividerRe: agy 1.6.1's column-0 top input-box divider showing
+// context window usage, e.g. "────── 14% · 28k/200k ctx ──" or "── 5% · 50k/1m ctx ──".
 // Kept in exact parity with agyBoxPipe and corrald's isAgyContextDivider.
-var agyContextDividerRe = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+var agyContextDividerRe = regexp.MustCompile(`^─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
 
 // agyCanonicalTopRule is the normalized top divider substituted ONLY for lines
 // strictly matching agyContextDividerRe in agyBox / agyBoxPipe / corrald so a
@@ -181,14 +195,49 @@ var (
 	agyAuxInterruptedRe = regexp.MustCompile(`^[ \t]*⎿[ \t]+Interrupted(?:[ \t·]|$)`)
 )
 
-// agyActiveItemRowRe and agyActiveSummaryRe match agy's bottom ActiveItemsModel
-// task/subagent rows and status bar lines so bottom-anchored prompt detection
-// can skip them without scanning stale scrollback.
+// agyActiveItemRowRe, agyActiveSummaryRe, and agyFooterStatusRe strictly
+// whitelist legitimate AGY footer lines allowed below an active input box's
+// bottom rule (status bar, shortcut hints, and ActiveItemsModel rows).
+// Any approval menu, numbered option, picker footer, or ordinary output below
+// a stale scrollback box fails this whitelist and aborts box matching.
 var (
-	agyActiveItemRowRe = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
-	agyActiveSummaryRe = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\))\b`)
-	agyFooterStatusRe  = regexp.MustCompile(`(?i)(?:^\s*(?:\? for shortcuts|esc to cancel|press up to edit queued messages)\b|(?:^|\s{2,})(?:auto|plan|accept-edits)\s+·)`)
+	agyFooterOptionLineRe = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]`)
+	agyActiveItemRowRe    = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\))[ \t]*$)`)
+	agyActiveSummaryRe    = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\))(?:[^a-z0-9_]|$)`)
+	agyFooterStatusRe     = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)(?:[ \t]|$)|^[ \t]*(?:auto|plan|accept-edits|default)[ \t]+·[ \t]+|[ \t]{2,}(?:auto|plan|accept-edits)[ \t]+·[ \t]+|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$))`)
 )
+
+var agyFooterForbiddenPhrases = []string{
+	"requesting permission",
+	"allow once",
+	"allow always",
+	"deny",
+	"run this command?",
+	"do you trust",
+	"do you want to",
+	"enter confirm",
+	"esc skip",
+	"esc back",
+	"esc to close",
+	"esc close",
+	"↑/↓",
+	"tab amend",
+	"ctrl+g edit/expand",
+	"ctrl+r review",
+}
+
+func isAgyFooterForbidden(line string) bool {
+	if agyFooterOptionLineRe.MatchString(line) || agyQuestionHeaderRe.MatchString(line) {
+		return true
+	}
+	low := strings.ToLower(line)
+	for _, p := range agyFooterForbiddenPhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	return false
+}
 
 func isAgyContextDivider(line string) bool {
 	return agyContextDividerRe.MatchString(line)
@@ -205,18 +254,41 @@ func isAgyBoxAuxHeader(line string) bool {
 	return agyAuxMoreLinesRe.MatchString(line) || agyAuxAttachRe.MatchString(line) || agyAuxInterruptedRe.MatchString(line)
 }
 
+func isAgyActiveItemFooterLine(line string) bool {
+	if strings.TrimSpace(line) == "" || isAgyFooterForbidden(line) {
+		return false
+	}
+	return agyActiveItemRowRe.MatchString(line) || agyActiveSummaryRe.MatchString(line)
+}
+
+func isAgyBoxFooterLine(line string) bool {
+	if strings.TrimSpace(line) == "" || isAgyFooterForbidden(line) {
+		return false
+	}
+	return agyFooterStatusRe.MatchString(line) || agyActiveItemRowRe.MatchString(line) || agyActiveSummaryRe.MatchString(line)
+}
+
 func isAgyActiveFooterLine(line string) bool {
-	t := strings.TrimSpace(line)
-	if t == "" {
+	if strings.TrimSpace(line) == "" {
 		return true
 	}
 	if agyRule.MatchString(line) || isAgyContextDivider(line) {
 		return true
 	}
-	if agyFooterStatusRe.MatchString(line) || agyActiveSummaryRe.MatchString(line) || agyActiveItemRowRe.MatchString(line) {
-		return true
+	return isAgyBoxFooterLine(line)
+}
+
+// splitAgyScreenLines normalizes NUL/CR, splits raw into lines first, and then
+// strips ANSI SGR (including colon-separated parameters) per line so rawLines
+// and plainLines are always 1:1 aligned and can never suffer line-count drift.
+func splitAgyScreenLines(raw string) (rawLines, plainLines []string) {
+	clean := strings.NewReplacer("\x00", "", "\r", "").Replace(raw)
+	rawLines = strings.Split(clean, "\n")
+	plainLines = make([]string, len(rawLines))
+	for i, l := range rawLines {
+		plainLines[i] = strings.TrimRight(panelSGR.ReplaceAllString(l, ""), " \t")
 	}
-	return false
+	return rawLines, plainLines
 }
 
 // agyBoxPromptLine finds the ">" prompt line inside lines[top+1 : bot],
@@ -270,19 +342,13 @@ func agyIdleInput(screen string) error {
 	return nil
 }
 
-// agyIdleInputColor is agyIdleInput on an ANSI-coloured screen: only grey/dim
-// text inside the input box (SGR 2, 90, 38;5;8/240..250, colon SGR, or
+// agyIdleInputColor checks an ANSI-coloured agy screen: only grey/dim text
+// inside the input box (SGR 2, 90, 38;5;8/240..250, colon SGR, or
 // low-saturation truecolor grey) counts as empty. Non-grey text is ALWAYS
 // treated as a real user draft (errDraft), even if its literal words happen to
-// match a placeholder phrase.
+// match a placeholder phrase — never falling back to plain-text prefix matching.
 func agyIdleInputColor(ansiScreen string) error {
-	cleanANSI := strings.NewReplacer("\x00", "", "\r", "").Replace(ansiScreen)
-	plain := panelSGR.ReplaceAllString(cleanANSI, "")
-	rawLines := strings.Split(strings.TrimRight(cleanANSI, "\n"), "\n")
-	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	if len(rawLines) != len(plainLines) {
-		return agyIdleInput(plain)
-	}
+	rawLines, plainLines := splitAgyScreenLines(ansiScreen)
 	_, bot, promptIdx, ok := agyBoxBoundsWithPrompt(plainLines)
 	if !ok {
 		return agyNotBoxedErr(plainLines)
@@ -312,13 +378,7 @@ func agyIdleInputColor(ansiScreen string) error {
 // contains only grey/dim placeholder/suggestion text. Never strips plain-text
 // placeholder strings when styled as non-grey user input.
 func agyDraftText(colorScr string) (string, bool) {
-	cleanANSI := strings.NewReplacer("\x00", "", "\r", "").Replace(colorScr)
-	plain := panelSGR.ReplaceAllString(cleanANSI, "")
-	rawLines := strings.Split(strings.TrimRight(cleanANSI, "\n"), "\n")
-	plainLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	if len(rawLines) != len(plainLines) {
-		return "", false
-	}
+	rawLines, plainLines := splitAgyScreenLines(colorScr)
 	_, bot, promptIdx, ok := agyBoxBoundsWithPrompt(plainLines)
 	if !ok {
 		return "", false
@@ -379,7 +439,8 @@ func agyNotBoxedErr(lines []string) error {
 	}
 	foot := strings.Join(tail, "\n")
 	lowFoot := strings.ToLower(foot)
-	for _, w := range agyAsking {
+	// 1. Explicit approval, trust, or ask_question prompts always win.
+	for _, w := range agyStrongAsking {
 		if strings.Contains(lowFoot, w) {
 			return errAgyAsks
 		}
@@ -388,11 +449,24 @@ func agyNotBoxedErr(lines []string) error {
 		(strings.Contains(lowFoot, "allow always") || strings.Contains(lowFoot, "deny") || strings.Contains(lowFoot, "reject") || strings.Contains(lowFoot, "confirm") || strings.Contains(lowFoot, "skip")) {
 		return errAgyAsks
 	}
-	if agyChoiceCursorRe.MatchString(foot) || agyQuestionHeaderRe.MatchString(foot) {
+	if agyQuestionHeaderRe.MatchString(foot) {
 		return errAgyAsks
 	}
+	// 2. Non-approval interactive slash pickers (/model, /usage, /tasks,
+	//    /rewind, /resume, /effort, /permissions, /mcp, /hooks) MUST be
+	//    classified as errAgyPicker before weak navigation/cursor checks.
 	if agyFooterLooksLikePicker(tail) {
 		return errAgyPicker
+	}
+	// 3. Fallback prompt checks (e.g. tall permission command whose header
+	//    scrolled out, leaving only "> 1. Yes, allow" + "esc to cancel").
+	for _, w := range agyWeakAsking {
+		if strings.Contains(lowFoot, w) {
+			return errAgyAsks
+		}
+	}
+	if agyChoiceCursorRe.MatchString(foot) {
+		return errAgyAsks
 	}
 	return errScreen
 }
@@ -428,8 +502,7 @@ func agyFooterLooksLikePicker(tail []string) bool {
 // agyScreenAsks reports whether an Antigravity CLI screen is currently showing
 // a permission confirmation, question, or trust dialog in place of its input box.
 func agyScreenAsks(screen string) bool {
-	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	_, lines := splitAgyScreenLines(screen)
 	if _, _, ok := agyBoxBounds(lines); ok {
 		return false
 	}
@@ -562,64 +635,105 @@ func agyBoxBounds(lines []string) (top, bot int, ok bool) {
 	return top, bot, ok
 }
 
-// agyBoxBoundsWithPrompt locates agy's input box (top divider, bottom plain
-// rule, and ">" prompt row) within the bottom 90-line capture window. Supports
-// agy 1.6.1's contextDivider top rule, auxiliary header lines ("↑ N more lines",
-// "📎 ...", "⎿ Interrupted"), and a bottom ActiveItemsModel task strip.
+// agyBoxBoundsWithPrompt locates agy's active input box (top divider, bottom
+// column-0 plain rule, and ">" prompt row) within the bottom 90-line capture
+// window. Every non-blank line below the bottom border must strictly match a
+// legitimate AGY footer line (status bar, shortcuts hint, decorative rule, or
+// ActiveItemsModel row, bounded at agyBoxMaxFooterLines) so stale scrollback
+// boxes above a permission prompt, ask_question, or picker NEVER match.
+// Multi-line drafts containing pasted rules are preserved in full up to
+// agyBoxMaxHeight (88 lines).
 func agyBoxBoundsWithPrompt(lines []string) (top, bot, promptIdx int, ok bool) {
-	// Collect up to 8 plain bottom-rule candidates within the last 48 non-blank lines.
-	var bots []int
-	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 48; i-- {
+	bot = -1
+	footerNonBlank := 0
+	sawActiveAboveBot := false
+	for i := len(lines) - 1; i >= 0; i-- {
 		if strings.TrimSpace(lines[i]) == "" {
 			continue
 		}
-		seen++
+		if footerNonBlank >= agyBoxMaxFooterLines {
+			break
+		}
 		if agyRule.MatchString(lines[i]) {
-			bots = append(bots, i)
-			if len(bots) >= 8 {
+			if bot < 0 || sawActiveAboveBot {
+				bot = i
+				sawActiveAboveBot = false
+				footerNonBlank++
+				continue
+			}
+			// Another rule directly above bot without an ActiveItemsModel strip
+			// between them belongs to the draft content above the outer bot.
+			break
+		}
+		if isAgyBoxFooterLine(lines[i]) {
+			if bot >= 0 {
+				if isAgyActiveItemFooterLine(lines[i]) {
+					sawActiveAboveBot = true
+					footerNonBlank++
+					continue
+				}
 				break
 			}
-		}
-	}
-	for _, b := range bots {
-		t := -1
-		for i := b - 2; i >= 0 && b-i <= 60; i-- {
-			if isAgyTopRule(lines[i]) {
-				t = i
-				break
-			}
-		}
-		if t < 0 || b-t < 2 || b-t > 60 {
+			footerNonBlank++
 			continue
 		}
-		if pi, found := agyBoxPromptLine(lines, t, b); found {
-			return t, b, pi, true
+		break
+	}
+	if bot < 2 {
+		return 0, 0, 0, false
+	}
+	for i := bot - 2; i >= 0 && bot-i <= agyBoxMaxHeight; i-- {
+		if isAgyTopRule(lines[i]) {
+			if pi, found := agyBoxPromptLine(lines, i, bot); found {
+				return i, bot, pi, true
+			}
 		}
 	}
 	return 0, 0, 0, false
 }
 
-// agyBox returns the lines of agy's input box (from its top rule through its
-// bottom rule, trailing spaces trimmed), matching agyBoxPipe on the host and
-// corrald's agyBox byte-for-byte. Only a top border strictly matching
-// contextDivider is normalized to agyCanonicalTopRule; box contents are NEVER
-// stripped or altered.
+// agyBox returns the normalized lines of agy's input box (from its top rule
+// through its bottom rule, ANSI stripped and trailing spaces trimmed), matching
+// agyBoxPipe on the host and corrald's agyBox byte-for-byte.
+//   - A top border strictly matching agyContextDividerRe is normalized to
+//     agyCanonicalTopRule so context-% ticks never cause false mismatches.
+//   - Prompt/body lines whose visible characters are confirmed ALL grey/dim by
+//     ANSI SGR (placeholders/suggestions) are normalized to ">" (prompt row)
+//     or "" (wrapped placeholder continuation), so grey placeholders and
+//     non-grey user drafts with identical literal words ALWAYS produce distinct
+//     digests and hasText states.
+//   - Plain (non-ANSI) non-empty lines are treated fail-safe as real user text.
 func agyBox(raw []byte) (box []string, ok bool) {
-	s := strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw))
-	lines := strings.Split(s, "\n")
-	for i := range lines {
-		lines[i] = strings.TrimRight(lines[i], " \t")
-	}
-	top, bot, _, ok := agyBoxBoundsWithPrompt(lines)
+	rawLines, plainLines := splitAgyScreenLines(string(raw))
+	top, bot, promptIdx, ok := agyBoxBoundsWithPrompt(plainLines)
 	if !ok {
 		return nil, false
 	}
 	out := make([]string, bot-top+1)
-	copy(out, lines[top:bot+1])
-	if isAgyContextDivider(out[0]) {
+	if isAgyContextDivider(plainLines[top]) {
 		out[0] = agyCanonicalTopRule
+	} else {
+		out[0] = plainLines[top]
 	}
+	for i := top + 1; i < promptIdx; i++ {
+		out[i-top] = plainLines[i]
+	}
+	for i := promptIdx; i < bot; i++ {
+		t := strings.TrimSpace(plainLines[i])
+		if i == promptIdx {
+			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(plainLines[i], " \t"), ">"))
+		}
+		if t == "" || agyLineAllGrey(rawLines[i], i == promptIdx) {
+			if i == promptIdx {
+				out[i-top] = ">"
+			} else {
+				out[i-top] = ""
+			}
+		} else {
+			out[i-top] = plainLines[i]
+		}
+	}
+	out[bot-top] = plainLines[bot]
 	return out, true
 }
 
@@ -660,8 +774,7 @@ func agyBoxHasText(box []string) bool {
 var agyModeRe = regexp.MustCompile(`(?:^|\s{2,})(auto|plan|accept-edits)\s+·`)
 
 func agyModeOnScreen(screen string) string {
-	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	_, lines := splitAgyScreenLines(screen)
 	_, bot, ok := agyBoxBounds(lines)
 	if !ok {
 		return ""
@@ -685,8 +798,7 @@ func agyModeOnScreen(screen string) string {
 // leading ">" or auxiliary header lines), or ok=false when the input box is
 // not visible.
 func agyInputText(screen string) (string, bool) {
-	plain := panelSGR.ReplaceAllString(screen, "")
-	box, ok := agyBox([]byte(plain))
+	box, ok := agyBox([]byte(screen))
 	if !ok || len(box) < 3 {
 		return "", false
 	}
@@ -748,24 +860,33 @@ func agyTypedWhole(screen, text string) bool {
 	return strings.HasPrefix(got, head)
 }
 
-// agyBoxPipe: agyBox on the host, printing the exact same lines whose SHA-256
-// equals agyBoxDigest (empty when the input box is absent, e.g. while agy
-// displays a permission prompt, question, picker, or trust dialog). Walks up
-// across rule pairs so a background task strip below the input box is skipped
-// cleanly, supports agy 1.6.1 contextDivider top rules (normalizing ONLY a
-// strict contextDivider top border to 12 box-drawing dashes, never stripping
-// inner draft text) and auxiliary header lines before ">".
+// agyBoxPipe: agyBox on the host, accepting ANSI-coloured screen input and
+// printing the exact same normalized lines whose SHA-256 equals agyBoxDigest
+// (empty when the input box is absent, or when non-footer content such as a
+// permission prompt, ask_question, or picker sits below a stale scrollback box).
+// Kept in strict parity with Go agyBox and corrald's agyBox:
+//   - Column-0 borders only (no leading spaces), max box span 88 lines.
+//   - Strict bottom-anchored footer whitelist (<=16 non-blank footer lines).
+//   - Context-divider top border normalized to 12 box-drawing dashes.
+//   - ANSI-confirmed all-grey placeholder/suggestion lines normalized to ">"
+//     (prompt row) or "" (wrapped continuation); non-grey text preserved in full.
+//
 // UTF-8 bytes of "─" (U+2500) are \342\224\200 (12 repeats = 36 bytes).
-const agyBoxPipe = `tr -d '\000\r' | LC_ALL=C sed 's/[ 	]*$//' | LC_ALL=C awk '
+const agyBoxPipe = `tr -d '\000\r' | LC_ALL=C awk '
+function strip_sgr(s,  p) {
+  p = s
+  gsub(/\033\[[0-9;:]*m/, "", p)
+  sub(/[ 	]+$/, "", p)
+  return p
+}
 function is_rule(s,  t) {
+  if (length(s) < 36) return 0
   t = s
-  gsub(/^[ 	]+|[ 	]+$/, "", t)
-  if (length(t) < 36) return 0
   gsub(/\342\224\200/, "", t)
   return t == ""
 }
 function is_ctx_div(s) {
-  return s ~ /^[ 	]*(\342\224\200)(\342\224\200)+[ 	]+[0-9][0-9]?[0-9]?%([ 	]*\302\267[ 	]*[0-9]+(\.[0-9]+)?[kKmM]?\/[0-9]+(\.[0-9]+)?[kKmM]?)?([ 	]+ctx)?[ 	]+(\342\224\200)(\342\224\200)+[ 	]*$/
+  return s ~ /^(\342\224\200)(\342\224\200)+[ 	]+[0-9][0-9]?[0-9]?%([ 	]*\302\267[ 	]*[0-9]+(\.[0-9]+)?[kKmM]?\/[0-9]+(\.[0-9]+)?[kKmM]?)?([ 	]+ctx)?[ 	]+(\342\224\200)(\342\224\200)+$/
 }
 function is_top_rule(s) {
   return is_rule(s) || is_ctx_div(s)
@@ -777,38 +898,176 @@ function is_aux_hdr(s) {
   if (s ~ /^[ 	]*\342\216\277[ 	]+Interrupted($|[ 	]|\302\267)/) return 1
   return 0
 }
+function is_footer_forbidden(s,  low) {
+  if (s ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) return 1
+  low = tolower(s)
+  if (low ~ /^[ 	]*question[ 	]+[0-9]+\/[0-9]+/) return 1
+  if (index(low, "requesting permission") > 0) return 1
+  if (index(low, "allow once") > 0) return 1
+  if (index(low, "allow always") > 0) return 1
+  if (index(low, "deny") > 0) return 1
+  if (index(low, "run this command?") > 0) return 1
+  if (index(low, "do you trust") > 0) return 1
+  if (index(low, "do you want to") > 0) return 1
+  if (index(low, "enter confirm") > 0) return 1
+  if (index(low, "esc skip") > 0) return 1
+  if (index(low, "esc back") > 0) return 1
+  if (index(low, "esc to close") > 0) return 1
+  if (index(low, "esc close") > 0) return 1
+  if (index(low, "\342\206\221/\342\206\223") > 0) return 1
+  if (index(low, "tab amend") > 0) return 1
+  if (index(low, "ctrl+g edit/expand") > 0) return 1
+  if (index(low, "ctrl+r review") > 0) return 1
+  return 0
+}
+function is_active_item_footer(s,  low) {
+  if (s ~ /^[ 	]*$/ || is_footer_forbidden(s)) return 0
+  low = tolower(s)
+  if (low ~ /^[ 	]*(\342\227\217|\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266)[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\))[ 	]*$)/) return 1
+  if (low ~ /^[ 	]*(\302\267[ 	]*)?[0-9]+[ 	]+(background[ 	]+tasks?|task\(s\))([^a-z0-9_]|$)/) return 1
+  return 0
+}
+function is_box_footer(s,  low) {
+  if (s ~ /^[ 	]*$/ || is_footer_forbidden(s)) return 0
+  if (is_active_item_footer(s)) return 1
+  low = tolower(s)
+  if (low ~ /^[ 	]*(\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)([ 	]|$)/) return 1
+  if (low ~ /^[ 	]*(auto|plan|accept-edits|default)[ 	]+\302\267[ 	]+/) return 1
+  if (low ~ /[ 	][ 	]+(auto|plan|accept-edits)[ 	]+\302\267[ 	]+/) return 1
+  if (low ~ /^[ 	]*(gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ 	]+\302\267[ 	]+(none|low|medium|high|xhigh|max|extra)([ 	]|\302\267|$)/) return 1
+  return 0
+}
+function is_grey_256(s,  n) {
+  if (s !~ /^[0-9]+$/) return 0
+  n = s + 0
+  return (n == 8 || (n >= 240 && n <= 250))
+}
+function is_grey_rgb(rs, gs, bs,  r, g, b, mn, mx, lum) {
+  if (rs !~ /^[0-9]+$/ || gs !~ /^[0-9]+$/ || bs !~ /^[0-9]+$/) return 0
+  r = rs + 0; g = gs + 0; b = bs + 0
+  if (r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255) return 0
+  mn = r; if (g < mn) mn = g; if (b < mn) mn = b
+  mx = r; if (g > mx) mx = g; if (b > mx) mx = b
+  if (mx - mn > 24) return 0
+  lum = int((r + g + b) / 3)
+  return (lum >= 70 && lum <= 195)
+}
+function line_all_grey(raw, first,  dim, fg_grey, fg_other, past, pos, n, j, ch, body, np, params, k, p, ns, subp, off) {
+  dim = 0; fg_grey = 0; fg_other = 0
+  past = first ? 0 : 1
+  pos = 1; n = length(raw)
+  while (pos <= n) {
+    if (substr(raw, pos, 2) == "\033[") {
+      j = pos + 2
+      while (j <= n && substr(raw, j, 1) ~ /[0-9;:]/) j++
+      if (j <= n && substr(raw, j, 1) == "m") {
+        body = substr(raw, pos + 2, j - pos - 2)
+        np = split(body, params, ";")
+        if (np == 0) { np = 1; params[1] = "" }
+        for (k = 1; k <= np; k++) {
+          p = params[k]
+          if (index(p, ":") > 0) {
+            ns = split(p, subp, ":")
+            if (subp[1] == "38") {
+              if (ns >= 3 && subp[2] == "5") {
+                if (is_grey_256(subp[3])) { fg_grey = 1; fg_other = 0 } else { fg_grey = 0; fg_other = 1 }
+              } else if (ns >= 5 && subp[2] == "2") {
+                off = (ns >= 6) ? 4 : 3
+                if (is_grey_rgb(subp[off], subp[off+1], subp[off+2])) { fg_grey = 1; fg_other = 0 } else { fg_grey = 0; fg_other = 1 }
+              }
+            } else if (subp[1] == "39") {
+              fg_grey = 0; fg_other = 0
+            }
+            continue
+          }
+          if (p == "" || p == "0") { dim = 0; fg_grey = 0; fg_other = 0 }
+          else if (p == "2") { dim = 1 }
+          else if (p == "22") { dim = 0 }
+          else if (p == "90") { fg_grey = 1; fg_other = 0 }
+          else if (p == "39") { fg_grey = 0; fg_other = 0 }
+          else if (p == "38") {
+            if (k + 2 <= np && params[k+1] == "5") {
+              if (is_grey_256(params[k+2])) { fg_grey = 1; fg_other = 0 } else { fg_grey = 0; fg_other = 1 }
+              k += 2
+            } else if (k + 4 <= np && params[k+1] == "2") {
+              if (is_grey_rgb(params[k+2], params[k+3], params[k+4])) { fg_grey = 1; fg_other = 0 } else { fg_grey = 0; fg_other = 1 }
+              k += 4
+            }
+          } else if (p ~ /^(3[0-7]|9[1-7])$/) {
+            fg_grey = 0; fg_other = 1
+          }
+        }
+        pos = j + 1
+        continue
+      }
+    }
+    ch = substr(raw, pos, 1); pos++
+    if (!past) {
+      if (ch == " " || ch == "\t") continue
+      if (ch == ">") { past = 1; continue }
+      return 0
+    }
+    if (ch == " " || ch == "\t") continue
+    if (!fg_grey && !(dim && !fg_other)) return 0
+  }
+  return past
+}
 function find_prompt(top, bot,  i, t) {
   for (i = top + 1; i < bot; i++) {
-    if (is_aux_hdr(a[i])) continue
-    t = a[i]; sub(/^[ 	]+/, "", t)
+    if (is_aux_hdr(pl[i])) continue
+    t = pl[i]; sub(/^[ 	]+/, "", t)
     if (substr(t, 1, 1) == ">") return i
     return 0
   }
   return 0
 }
-{ a[NR] = $0 }
+{ raw[NR] = $0; pl[NR] = strip_sgr($0) }
 END {
-  s = 0; nb = 0
-  for (i = NR; i >= 1 && s < 48; i--) {
-    t = a[i]; gsub(/^[ 	]+/, "", t)
-    if (t == "") continue
-    s++
-    if (is_rule(a[i])) {
-      nb++; b[nb] = i
-      if (nb >= 8) break
+  bot = 0; fn = 0; saw_act = 0
+  for (i = NR; i >= 1; i--) {
+    if (pl[i] ~ /^[ 	]*$/) continue
+    if (fn >= 16) break
+    if (is_rule(pl[i])) {
+      if (!bot || saw_act) {
+        bot = i; saw_act = 0; fn++
+        continue
+      }
+      break
     }
+    if (is_box_footer(pl[i])) {
+      if (bot) {
+        if (is_active_item_footer(pl[i])) {
+          saw_act = 1; fn++
+          continue
+        }
+        break
+      }
+      fn++
+      continue
+    }
+    break
   }
+  if (bot < 3) exit
   canon = "\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200"
-  for (k = 1; k <= nb; k++) {
-    bot = b[k]; top = 0
-    for (i = bot - 2; i >= 1 && bot - i <= 60; i--) {
-      if (is_top_rule(a[i])) { top = i; break }
-    }
-    if (!top || bot - top < 2 || bot - top > 60) continue
-    if (find_prompt(top, bot) > 0) {
-      if (is_ctx_div(a[top])) print canon
-      else print a[top]
-      for (i = top + 1; i <= bot; i++) print a[i]
+  for (top = bot - 2; top >= 1 && bot - top <= 88; top--) {
+    if (!is_top_rule(pl[top])) continue
+    pi = find_prompt(top, bot)
+    if (pi > 0) {
+      if (is_ctx_div(pl[top])) print canon
+      else print pl[top]
+      for (i = top + 1; i < pi; i++) print pl[i]
+      for (i = pi; i < bot; i++) {
+        vis = pl[i]
+        if (i == pi) sub(/^[ 	]*>/, "", vis)
+        gsub(/[ 	]+/, "", vis)
+        if (vis == "" || line_all_grey(raw[i], i == pi)) {
+          if (i == pi) print ">"
+          else print ""
+        } else {
+          print pl[i]
+        }
+      }
+      print pl[bot]
       exit
     }
   }

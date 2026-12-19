@@ -186,9 +186,22 @@ assert.equal(shouldClearLiveTerminal({ waits: true, panelOpen: false }), true)
 assert.equal(shouldClearLiveTerminal({ waits: false, panelOpen: true }), true)
 assert.equal(shouldClearLiveTerminal({ waits: false, panelOpen: false }), false)
 
-// 8. Antigravity CLI waiting refreshes for native AskCard instead of raw terminal.
+// 8. Antigravity CLI waiting refreshes for native AskCard instead of raw terminal,
+//    while interactive slash pickers (/model, /usage, /tasks, etc.) open the inline
+//    live terminal and auto-close when returning to an empty input box.
 assert.equal(decideLiveTerminal({ code: 'agent_waiting', agent: 'agy', hasBind: true }), 'refresh')
 assert.equal(shouldOpenLiveTerminal({ code: 'agent_waiting', agent: 'agy', hasBind: true }), false)
+assert.equal(decideLiveTerminal({ code: 'picker', agent: 'agy', hasBind: true }), 'open')
+assert.equal(shouldOpenLiveTerminal({ code: 'picker', agent: 'agy', hasBind: true }), true)
+const agyPickerState = { bind: 's1 p1', reason: 'picker', mode: 'terminal', openedEndSeq: 12 }
+assert.deepEqual(
+  reduceBlockerOnScreen(agyPickerState, 'agy', { screenChecked: true, screenBlocker: { code: 'picker' } }),
+  { next: agyPickerState, resolved: false },
+)
+assert.deepEqual(
+  reduceBlockerOnScreen(agyPickerState, 'agy', { screenChecked: true, screenBlocker: { code: '' } }),
+  { next: null, resolved: true },
+)
 
 // 9. Unbound or non-live agents (e.g. devin) never open live terminal.
 assert.equal(liveFor('claude'), true)
