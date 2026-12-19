@@ -598,4 +598,48 @@ func TestAgyRound2SubagentEdgeCases(t *testing.T) {
 	if len(runs4) != 2 || runs4[1].ID != parent+"/task-3" {
 		t.Fatalf("DENIED manage_task wrongly cleared bg cmd: %+v", runs4)
 	}
+
+	// 6. Round 4: Orphan GENERIC row for manage_task(kill) across chunk boundary (Prepend).
+	//    DENIED / ERROR orphan must NOT mark ranOut and must keep t1 running after Prepend,
+	//    whereas DONE orphan must end t1 cleanly.
+	t1 := parent + "/task-9"
+	makeOlder := func() *Agy {
+		o := NewAgy()
+		o.Feed([]byte(strings.Join([]string{
+			fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 60","toolSummary":"Wait"}}]}`, ts(-60)),
+			fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s"}`, ts(-59), t1),
+			fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":%q}}]}`, ts(-40), t1),
+		}, "\n") + "\n"))
+		return o
+	}
+
+	newerDenied := NewAgy()
+	newerDenied.Feed([]byte(fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DENIED","created_at":%q,"error":"Permission denied","content":"Task \"%s\" cancelled denied."}`, ts(-39), t1) + "\n"))
+	if len(newerDenied.orphans) != 1 {
+		t.Fatalf("Round 4 DENIED orphan row failed to parse: orphans=%d", len(newerDenied.orphans))
+	}
+	newerDenied.Prepend(makeOlder())
+	if runs := newerDenied.Running(); len(runs) != 1 || runs[0].ID != t1 {
+		t.Fatalf("Round 4 DENIED orphan GENERIC dropped bg task after Prepend: %+v", runs)
+	}
+
+	newerErr := NewAgy()
+	newerErr.Feed([]byte(fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"ERROR","created_at":%q,"error":"rpc failed","content":"Task \"%s\" killed failed."}`, ts(-39), t1) + "\n"))
+	if len(newerErr.orphans) != 1 {
+		t.Fatalf("Round 4 ERROR orphan row failed to parse: orphans=%d", len(newerErr.orphans))
+	}
+	newerErr.Prepend(makeOlder())
+	if runs := newerErr.Running(); len(runs) != 1 || runs[0].ID != t1 {
+		t.Fatalf("Round 4 ERROR orphan GENERIC dropped bg task after Prepend: %+v", runs)
+	}
+
+	newerDone := NewAgy()
+	newerDone.Feed([]byte(fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Task \"%s\" cancelled."}`, ts(-39), t1) + "\n"))
+	if len(newerDone.orphans) != 1 {
+		t.Fatalf("Round 4 DONE orphan row failed to parse: orphans=%d", len(newerDone.orphans))
+	}
+	newerDone.Prepend(makeOlder())
+	if runs := newerDone.Running(); len(runs) != 0 {
+		t.Fatalf("Round 4 DONE orphan GENERIC did not end bg task after Prepend: %+v", runs)
+	}
 }

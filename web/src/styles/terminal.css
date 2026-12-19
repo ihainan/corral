@@ -2171,6 +2171,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 }
 @media (max-width: 640px) {
   .convo-subbatch { margin-left: 0; max-width: 100%; }
+  .convo-subbatch-top { flex-wrap: wrap; row-gap: 2px; }
+  .convo-subbatch-title { flex: 1 1 100%; }
+  .convo-subbatch-meta { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 }
 @media (pointer: coarse) {
   .convo-subbatch-head { min-height: 44px; padding: 10px 12px; }

@@ -404,8 +404,13 @@ func (c *Agy) plannerResponse(r agyRow) {
 
 func (c *Agy) generic(r agyRow) {
 	if len(c.pending) == 0 {
-		for _, id := range agyParseBgCancel(agyStripTimestamps(r.Content)) {
-			c.endRun(id)
+		body := agyStripTimestamps(r.Content)
+		rejected := isAgyRejectedResult(r.Status, r.Error, body)
+		failed := r.Status == "ERROR" || rejected || strings.TrimSpace(r.Error) != ""
+		if !failed {
+			for _, id := range agyParseBgCancel(body) {
+				c.endRun(id)
+			}
 		}
 		// Read from the tail of a long log: keep for Prepend to pair.
 		if len(c.orphans) < maxAgyOrphans {
