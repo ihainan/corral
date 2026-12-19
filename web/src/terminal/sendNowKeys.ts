@@ -58,6 +58,7 @@ export function sendNowShortcutLabel(isMac: boolean, composerEnter: string): str
 //                        else 'send' (preserves existing behavior)
 export function composerEnterAction(opts: {
   key: string
+  code?: string
   ctrlKey: boolean
   metaKey: boolean
   shiftKey: boolean
@@ -78,7 +79,7 @@ export function composerEnterAction(opts: {
     const isSendNowChord = opts.composerEnter === 'send' ? !opts.shiftKey : opts.shiftKey
     if (isSendNowChord && opts.working && (opts.agent === 'claude' || opts.agent === 'agy')) {
       if (opts.hasDraft) return 'sendNow'
-      if (opts.agent === 'claude' && !opts.hasUpload && opts.hasQueuedMine) return 'sendNowQueued'
+      if (!opts.hasUpload && opts.hasQueuedMine) return 'sendNowQueued'
     }
     return 'send'
   }
@@ -87,6 +88,7 @@ export function composerEnterAction(opts: {
     return 'send'
   }
 
+  const isAltM = opts.code === 'KeyM' || opts.key.toLowerCase() === 'm'
   if (
     opts.agent === 'agy' &&
     opts.working &&
@@ -94,10 +96,10 @@ export function composerEnterAction(opts: {
     !opts.ctrlKey &&
     !opts.metaKey &&
     !opts.shiftKey &&
-    opts.key.toLowerCase() === 'm' &&
-    opts.hasDraft
+    isAltM
   ) {
-    return 'sendNow'
+    if (opts.hasDraft) return 'sendNow'
+    if (!opts.hasUpload && opts.hasQueuedMine) return 'sendNowQueued'
   }
 
   if (opts.key === 'Enter' && opts.hasKeyboard && opts.composerEnter === 'send' && !opts.shiftKey && !opts.altKey && !anyMod) {

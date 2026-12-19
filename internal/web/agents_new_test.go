@@ -274,16 +274,25 @@ func TestAgentEffortValidationAndLaunchArgs(t *testing.T) {
 			}
 		}
 	}
-	// Rejected characters / lengths / unsupported agent kinds.
+	// Valid efforts for agy (strict allowlist).
+	for _, eff := range []string{"", "none", "low", "medium", "high", "xhigh", "max"} {
+		if !agentEffortOK("agy", eff) {
+			t.Errorf("agentEffortOK(\"agy\", %q) = false, want true", eff)
+		}
+	}
+	// Rejected characters / lengths / unknown agy levels / unsupported agent kinds.
 	badEfforts := []string{"HIGH", "high;id", "high low", "123", "x-high", "a_b", `"high"`, strings.Repeat("a", 33)}
 	for _, bad := range badEfforts {
-		for _, kind := range []string{"claude", "codex"} {
+		for _, kind := range []string{"claude", "codex", "agy"} {
 			if agentEffortOK(kind, bad) {
 				t.Errorf("agentEffortOK(%q, %q) = true, want false", kind, bad)
 			}
 		}
 	}
-	for _, kind := range []string{"devin", "agy", "opencode", "terminal", "pi"} {
+	if agentEffortOK("agy", "ultra") {
+		t.Errorf("agentEffortOK(\"agy\", \"ultra\") = true, want false")
+	}
+	for _, kind := range []string{"devin", "opencode", "terminal", "pi"} {
 		if agentEffortOK(kind, "high") {
 			t.Errorf("agentEffortOK(%q, \"high\") = true, want false", kind)
 		}
@@ -356,9 +365,49 @@ func TestAgentEffortValidationAndLaunchArgs(t *testing.T) {
 		}
 	}
 
+	// Antigravity (agy): --effort <level> alone and combined with --model, on both herdr and tmux.
+	agyCases := []struct {
+		how      agentStart
+		wantArgs []string
+		wantSub  []string
+	}{
+		{
+			how:      agentStart{effort: "high"},
+			wantArgs: []string{"--effort", "high"},
+			wantSub:  []string{"'--effort' 'high'"},
+		},
+		{
+			how:      agentStart{model: "gemini-2.5-pro", effort: "xhigh"},
+			wantArgs: []string{"--model", "gemini-2.5-pro", "--effort", "xhigh"},
+			wantSub:  []string{"'--model' 'gemini-2.5-pro'", "'--effort' 'xhigh'"},
+		},
+	}
+	for _, tc := range agyCases {
+		got := agentArgs("agy", tc.how)
+		if strings.Join(got, "|") != strings.Join(tc.wantArgs, "|") {
+			t.Fatalf("agy agentArgs(%+v) = %q, want %q", tc.how, got, tc.wantArgs)
+		}
+		hcmd := agentStartCmd("/run/h.sock", "w1:p1", "proj", "agy", tc.how)
+		tcmd := agentTmuxCmd("sess", "/work", "agy", "", tc.how)
+		for _, sub := range tc.wantSub {
+			if !strings.Contains(hcmd, sub) {
+				t.Fatalf("agy herdr cmd missing %s: %s", sub, hcmd)
+			}
+		}
+		if !strings.Contains(tcmd, "--effort") || !strings.Contains(tcmd, tc.how.effort) {
+			t.Fatalf("agy tmux cmd missing effort: %s", tcmd)
+		}
+		if tc.how.model != "" && (!strings.Contains(tcmd, "--model") || !strings.Contains(tcmd, tc.how.model)) {
+			t.Fatalf("agy tmux cmd missing model: %s", tcmd)
+		}
+	}
+
 	// Unsafe effort or unsupported kind never leaks into agentArgs.
 	if args := agentArgs("codex", agentStart{effort: `high";rm -rf /`}); len(args) != 0 {
 		t.Fatalf("unsafe effort leaked into codex agentArgs: %q", args)
+	}
+	if args := agentArgs("agy", agentStart{effort: "ultra"}); len(args) != 0 {
+		t.Fatalf("unknown effort leaked into agy agentArgs: %q", args)
 	}
 	if args := agentArgs("devin", agentStart{effort: "high"}); len(args) != 0 {
 		t.Fatalf("devin must not emit effort flag: %q", args)
@@ -372,8 +421,9 @@ func TestAgentEffortValidationAndLaunchArgs(t *testing.T) {
 		{"dir": "/tmp", "kind": "codex", "effort": "high;id", "key": "effortbad2"},
 		{"dir": "/tmp", "kind": "opencode", "effort": "high", "key": "effortbad3"},
 		{"dir": "/tmp", "kind": "devin", "effort": "high", "key": "effortbad4"},
-		{"dir": "/tmp", "kind": "agy", "effort": "high", "key": "effortbad5"},
+		{"dir": "/tmp", "kind": "agy", "effort": "ultra", "key": "effortbad5"},
 		{"dir": "/tmp", "kind": "claude", "resume": "0b5d3f0e-1c1a-4f7e-9d1e-2a3b4c5d6e7f", "effort": "high", "key": "effortbad6"},
+		{"dir": "/tmp", "kind": "agy", "resume": "0b5d3f0e-1c1a-4f7e-9d1e-2a3b4c5d6e7f", "effort": "high", "key": "effortbad7"},
 	} {
 		r := a.do("POST", "/api/sessions/nonexistent/agents", payload)
 		mustStatus(t, r, http.StatusBadRequest, "reject invalid effort case "+strconv.Itoa(i))

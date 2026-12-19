@@ -130,7 +130,7 @@ export function sameBlockerReason(a?: string | null, b?: string | null): boolean
 export function canUseDraftCard(input: { code?: string; agent?: string; draft?: string; digest?: string }): boolean {
   if (input.code !== 'box_draft' && input.code !== 'draft') return false
   const kind = input.agent ?? 'claude'
-  if (kind !== 'claude' && kind !== 'codex') return false
+  if (kind !== 'claude' && kind !== 'codex' && kind !== 'agy') return false
   return !!input.draft?.trim() && !!input.digest
 }
 

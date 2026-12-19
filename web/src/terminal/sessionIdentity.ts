@@ -15,17 +15,16 @@ export interface SessionIdentityView {
 }
 
 /**
- * Resolves the session ID and Claude Code SendMessage name to display in agent
- * details.
+ * Resolves the session ID and custom session name to display in agent details.
  * - Filters out empty or placeholder all-zero session IDs.
- * - Shows `sessionName` ONLY for Claude Code (`agent === 'claude'`) when a
- *   non-empty name was read from `~/.claude/sessions/<pid>.json`; omitted for
- *   all other agents and when absent.
+ * - Shows `sessionName` for Claude Code (`agent === 'claude'`) and Antigravity
+ *   (`agent === 'agy'`) when a non-empty name is present; omitted for other
+ *   agents and when absent.
  */
 export function resolveCardSessionIdentity(input: SessionIdentityInput): SessionIdentityView {
   const rawId = (input.sessionId ?? '').trim()
   const sessionId = rawId && rawId !== UNKNOWN_SESSION_ID ? rawId : undefined
   const rawName = (input.sessionName ?? '').trim()
-  const sessionName = input.agent === 'claude' && rawName ? rawName : undefined
+  const sessionName = (input.agent === 'claude' || input.agent === 'agy') && rawName ? rawName : undefined
   return { sessionId, sessionName }
 }

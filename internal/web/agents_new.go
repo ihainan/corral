@@ -52,17 +52,22 @@ var (
 		"devin":    "--model",
 	}
 	// effortKinds: agent kinds that accept a standalone startup effort flag
-	// (--effort for claude, -c model_reasoning_effort="<lvl>" for codex).
-	// Devin and Antigravity select effort via variant model slugs passed to --model.
-	effortKinds   = map[string]bool{"claude": true, "codex": true}
-	agentEffortRe = regexp.MustCompile(`^[a-z]{1,32}$`)
-	reClaudeHaiku = regexp.MustCompile(`(?:^|[^a-z0-9])haiku(?:$|[^a-z0-9])`)
+	// (--effort for claude and agy, -c model_reasoning_effort="<lvl>" for codex).
+	// Devin selects effort via variant model slugs passed to --model.
+	effortKinds       = map[string]bool{"claude": true, "codex": true, "agy": true}
+	agyStartupEfforts = map[string]bool{"none": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true}
+	agyStartupModes   = map[string]bool{"accept-edits": true, "auto": true, "plan": true}
+	agentEffortRe     = regexp.MustCompile(`^[a-z]{1,32}$`)
+	reClaudeHaiku     = regexp.MustCompile(`(?:^|[^a-z0-9])haiku(?:$|[^a-z0-9])`)
 	// worktreeFlag: what starts a kind in a git worktree of its own, which it
-	// makes and manages itself (none for OpenCode).
-	worktreeFlag   = map[string]string{"claude": "-w", "codex": "--worktree"}
-	newAgentKey    = regexp.MustCompile(`^[A-Za-z0-9-]{8,64}$`)
-	sessionUUID    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	worktreeBranch = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
+	// makes and manages itself (none for OpenCode, Devin, or Antigravity).
+	worktreeFlag = map[string]string{"claude": "-w", "codex": "--worktree"}
+	// tmuxGitWorktreeKinds: agent kinds without a native CLI --worktree flag
+	// for which tmux launch creates a dedicated git worktree before starting.
+	tmuxGitWorktreeKinds = map[string]bool{"agy": true}
+	newAgentKey          = regexp.MustCompile(`^[A-Za-z0-9-]{8,64}$`)
+	sessionUUID          = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	worktreeBranch       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
 )
 
 // agentModelOK reports whether model is a safe CLI --model argument for kind.
@@ -79,8 +84,8 @@ func agentModelOK(kind, model string) bool {
 }
 
 // agentEffortOK reports whether effort is a safe startup reasoning effort for
-// kind (lowercase ASCII letters, <= 32 chars, only for kinds with a standalone
-// effort flag: claude, codex).
+// kind (strict allowlist for agy; lowercase ASCII letters <= 32 chars for
+// claude and codex).
 func agentEffortOK(kind, effort string) bool {
 	if effort == "" {
 		return true
@@ -88,7 +93,18 @@ func agentEffortOK(kind, effort string) bool {
 	if !effortKinds[kind] {
 		return false
 	}
+	if kind == "agy" {
+		return agyStartupEfforts[effort]
+	}
 	return agentEffortRe.MatchString(effort)
+}
+
+// agentModeOK reports whether mode is a safe startup --mode value for kind.
+func agentModeOK(kind, mode string) bool {
+	if mode == "" {
+		return true
+	}
+	return kind == "agy" && agyStartupModes[mode]
 }
 
 func worktreeBranchOK(b string) bool {
@@ -206,7 +222,9 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 		Placement        string `json:"placement"`       // ("workspace" (default) or "split" inside parent_pane's workspace)
 		Prompt           string `json:"prompt"`          // (initial prompt for new Devin sessions, delivered via gated pane paste after startup)
 		Model            string `json:"model"`           // (optional startup --model value for new sessions)
-		Effort           string `json:"effort"`          // (optional startup reasoning/thinking effort for claude/codex)
+		Effort           string `json:"effort"`          // (optional startup reasoning/thinking effort for claude/codex/agy)
+		Mode             string `json:"mode"`            // (optional startup --mode for agy: accept-edits|auto|plan)
+		Sandbox          bool   `json:"sandbox"`         // (optional startup --sandbox for agy)
 		Key              string `json:"key"`
 		ConfirmDuplicate bool   `json:"confirm_duplicate"` // (user confirmed starting another agent despite a recent uncertain launch)
 		InSession        bool   `json:"in_session"`        // (tmux: start the agent in a new window of this tmux session instead of creating another tmux session)
@@ -224,6 +242,15 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	effort := strings.TrimSpace(b.Effort)
 	if err == nil && effort != "" && (!agentEffortOK(b.Kind, effort) || b.Resume != "") {
 		writeError(w, http.StatusBadRequest, "invalid_effort", "effort level is invalid or not supported for this agent")
+		return
+	}
+	mode := strings.TrimSpace(b.Mode)
+	if err == nil && mode != "" && (!agentModeOK(b.Kind, mode) || b.Resume != "") {
+		writeError(w, http.StatusBadRequest, "invalid_mode", "execution mode is invalid or not supported for this agent")
+		return
+	}
+	if err == nil && b.Sandbox && (b.Kind != "agy" || b.Resume != "") {
+		writeError(w, http.StatusBadRequest, "bad_request", "sandbox option is only supported for new Antigravity sessions")
 		return
 	}
 	prompt := ""
@@ -244,7 +271,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	isTerminal := b.Kind == "terminal"
 	if err != nil || !promptOK || (!agentKinds[b.Kind] && !isTerminal) ||
-		(isTerminal && (b.Resume != "" || b.Fork || b.Worktree || b.ParentPane != "" || b.Placement != "" || model != "" || b.Prompt != "")) ||
+		(isTerminal && (b.Resume != "" || b.Fork || b.Worktree || b.ParentPane != "" || b.Placement != "" || model != "" || effort != "" || mode != "" || b.Sandbox || b.Prompt != "")) ||
 		!newAgentKey.MatchString(b.Key) ||
 		(b.ParentPane != "" && !herdrPaneID.MatchString(b.ParentPane)) ||
 		(b.Placement != "" && b.Placement != "workspace" && b.Placement != "split") ||
@@ -275,7 +302,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "unsupported", "split subagent is only supported in herdr sessions")
 			return
 		}
-		if b.Worktree && (worktreeFlag[b.Kind] == "" || b.WorktreeBranch != "") {
+		if b.Worktree && !tmuxGitWorktreeKinds[b.Kind] && (worktreeFlag[b.Kind] == "" || b.WorktreeBranch != "") {
 			writeError(w, http.StatusBadRequest, "bad_request", "git worktree isolation for this agent requires a herdr session")
 			return
 		}
@@ -373,7 +400,7 @@ func (s *Server) apiNewAgent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), newAgentWait+30*time.Second)
 	defer cancel()
 	rec := &recorder{header: http.Header{}}
-	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, effort: effort, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
+	s.newAgent(ctx, rec, sess, socket, dir, b.Kind, b.Label, agentStart{resume: b.Resume, fork: b.Fork, forkSrc: forkSrc, at: b.At, worktree: b.Worktree, worktreeBranch: b.WorktreeBranch, back: b.Back, atText: b.AtText, atImages: atImages, hasAtImages: hasAtImages, clear: b.Clear, parentPane: b.ParentPane, placement: b.Placement, prompt: prompt, model: model, effort: effort, mode: mode, sandbox: b.Sandbox, key: b.Key, inSession: b.InSession && socket == "", targetTmuxSession: targetTmuxSession}, run)
 	clientLost := r.Context().Err() != nil
 	s.newAgents.finishRun(key, who, run, rec.status, rec.body.Bytes(), clientLost)
 	for k, v := range rec.header {
@@ -412,7 +439,9 @@ type agentStart struct {
 	placement            string // ("workspace" or "split")
 	prompt               string // (optional initial prompt for new Devin sessions, delivered via gated pane paste after startup)
 	model                string // (optional validated startup model, passed via modelFlag[kind])
-	effort               string // (optional validated startup effort for claude/codex)
+	effort               string // (optional validated startup effort for claude/codex/agy)
+	mode                 string // (optional validated startup --mode for agy)
+	sandbox              bool   // (optional startup --sandbox for agy)
 	key                  string // (idempotency key, reused as spawn evidence_key)
 	noExitRecord         bool   // (when CORRAL_EXITED_AGENTS=off, launch with bare exec without exit-code capture)
 	exitTok              string // (pre-generated launch token when CORRAL_EXITED_AGENTS=on)
@@ -733,8 +762,15 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					out2["prompt"] = how.prompt
 				}
 				if how.worktree {
-					out2["worktree_path"] = dir
-					out2["worktree_branch"] = how.worktreeBranch
+					wtPath, wtBranch := tmuxMadeWorktree(string(out))
+					if wtPath == "" {
+						wtPath = dir
+					}
+					if wtBranch == "" {
+						wtBranch = how.worktreeBranch
+					}
+					out2["worktree_path"] = wtPath
+					out2["worktree_branch"] = wtBranch
 				}
 				if how.inSession {
 					s.tmuxWatch.nudge(sess.ID)
@@ -1028,8 +1064,15 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					}
 				}
 				if how.worktree {
-					out2["worktree_path"] = dir
-					out2["worktree_branch"] = how.worktreeBranch
+					wtPath, wtBranch := tmuxMadeWorktree(string(out))
+					if wtPath == "" {
+						wtPath = dir
+					}
+					if wtBranch == "" {
+						wtBranch = how.worktreeBranch
+					}
+					out2["worktree_path"] = wtPath
+					out2["worktree_branch"] = wtBranch
 				}
 				if how.inSession {
 					s.tmuxWatch.nudge(sess.ID)
@@ -1114,6 +1157,17 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			if !sent {
 				out2["prompt"] = how.prompt
 			}
+		}
+		if how.worktree {
+			wtPath, wtBranch := tmuxMadeWorktree(string(out))
+			if wtPath == "" {
+				wtPath = dir
+			}
+			if wtBranch == "" {
+				wtBranch = how.worktreeBranch
+			}
+			out2["worktree_path"] = wtPath
+			out2["worktree_branch"] = wtBranch
 		}
 		if how.inSession {
 			s.tmuxWatch.nudge(sess.ID)
@@ -1459,10 +1513,18 @@ func agentArgs(kind string, how agentStart) []string {
 	}
 	if how.effort != "" && how.resume == "" && agentEffortOK(kind, how.effort) {
 		switch kind {
-		case "claude":
+		case "claude", "agy":
 			args = append(args, "--effort", how.effort)
 		case "codex":
 			args = append(args, "-c", `model_reasoning_effort="`+how.effort+`"`)
+		}
+	}
+	if kind == "agy" && how.resume == "" {
+		if how.mode != "" && agentModeOK(kind, how.mode) {
+			args = append(args, "--mode", how.mode)
+		}
+		if how.sandbox {
+			args = append(args, "--sandbox")
 		}
 	}
 	if how.worktree && !how.herdrWorktree && worktreeFlag[kind] != "" {
@@ -1703,10 +1765,40 @@ echo started`
 		exitTok = how.exitTok
 	}
 
+	useGitWorktree := how.worktree && !how.herdrWorktree && tmuxGitWorktreeKinds[kind]
+	wtSetup := ""
+	wtCleanup := ""
+	wtPrint := ""
+	tmuxDirArg := q(dir)
+	if useGitWorktree {
+		wtBranchInit := `wt_branch="corral-` + kind + `-$(date +%Y%m%d%H%M%S)-$$"`
+		if how.worktreeBranch != "" && worktreeBranchOK(how.worktreeBranch) {
+			wtBranchInit = `wt_branch=` + q(how.worktreeBranch)
+		}
+		wtSetup = `wt_repo=$(git -C ` + q(dir) + ` rev-parse --show-toplevel 2>/dev/null) || { printf '%s\n' "not a git repository"; exit 1; }
+` + wtBranchInit + `
+wt_base="${XDG_CACHE_HOME:-$HOME/.cache}/corral/worktrees"
+( umask 077; mkdir -p "$wt_base" ) 2>/dev/null || { printf '%s\n' "could not create worktree cache directory"; exit 1; }
+wt_rslug=$(basename "$wt_repo" | tr -c 'A-Za-z0-9._-' '_')
+wt_bslug=$(printf '%s' "$wt_branch" | tr -c 'A-Za-z0-9._-' '_')
+wt_dir="$wt_base/${wt_rslug}-${wt_bslug}-$$"
+wt_created_branch=0
+if git -C "$wt_repo" show-ref --verify --quiet "refs/heads/$wt_branch" 2>/dev/null; then
+  wt_out=$(git -C "$wt_repo" worktree add "$wt_dir" "$wt_branch" 2>&1) || { printf '%s\n' "$wt_out"; exit 1; }
+else
+  wt_out=$(git -C "$wt_repo" worktree add -b "$wt_branch" "$wt_dir" 2>&1) || { printf '%s\n' "$wt_out"; exit 1; }
+  wt_created_branch=1
+fi
+`
+		wtCleanup = `git -C "$wt_repo" worktree remove --force "$wt_dir" >/dev/null 2>&1 || true; if [ "${wt_created_branch:-0}" = 1 ]; then git -C "$wt_repo" branch -D "$wt_branch" >/dev/null 2>&1 || true; fi; `
+		wtPrint = "printf 'worktree_path %s\\n' \"$wt_dir\"\nprintf 'worktree_branch %s\\n' \"$wt_branch\"\n"
+		tmuxDirArg = `"$wt_dir"`
+	}
+
 	// When CORRAL_EXITED_AGENTS is off (noExitRecord=true or no exitTok requested),
 	// emit the exact baseline launch script (byte-for-byte identical to origin/main).
 	if exitTok == "" {
-		createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+		createSnippet := `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid}' -s ` + q(name) + ` -c ` + tmuxDirArg + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { ` + wtCleanup + `printf '%s\n' "$made"; exit 1; }
 sid=${made%% *}
 pane_info=${made#* }
 t="${sid}:"
@@ -1716,10 +1808,10 @@ dead() {
   echo exited
   tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
   tcmd kill-session -t "$sid" 2>/dev/null || ! tcmd has-session -t "$sid" 2>/dev/null || exit 4
-  exit 3
+  ` + wtCleanup + `exit 3
 }`
 		if how.inSession && how.targetTmuxSession != "" {
-			createSnippet = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { printf '%s\n' "$made"; exit 1; }
+			createSnippet = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid}' -t ` + q(how.targetTmuxSession) + ` -c ` + tmuxDirArg + ` ` + q(inner) + ` \; set-option -q remain-on-exit on 2>&1) || { ` + wtCleanup + `printf '%s\n' "$made"; exit 1; }
 wid=${made%% *}
 rest=${made#* }
 sid=${rest%% *}
@@ -1731,11 +1823,11 @@ dead() {
   echo exited
   tcmd capture-pane -p -t "$t" 2>/dev/null | grep -v '^$' | tail -n 8
   tcmd kill-window -t "$wid" 2>/dev/null || ! tcmd list-panes -t "$wid" >/dev/null 2>&1 || exit 4
-  exit 3
+  ` + wtCleanup + `exit 3
 }`
 		}
 		outer := agentExtraPathSh + "\nexport PATH\nunset TMUX TMUX_PANE\ntsock=" + q(sock) + "\n" + tmuxCmdHelperSh + "\n" +
-			createSnippet + `
+			wtSetup + createSnippet + `
 # (Its login shell's profile read first, however long that takes (10 s
 # at most): the agent in its place, then a moment for it to fail at once
 # — review b2b-4.)
@@ -1750,7 +1842,7 @@ tcmd set-option -u -t "$t" remain-on-exit 2>/dev/null
 # (The pane it was made with, as tmux said on making it: the one the agent
 # runs in, whichever is active there later. Not split by the shell: zsh
 # does not split words — review fork4b-4.)
-case $sid in '$'[0-9]*) echo "session $sid";; esac
+` + wtPrint + `case $sid in '$'[0-9]*) echo "session $sid";; esac
 case $pane_info in %*' '*) echo "pane $pane_info";; esac
 echo started`
 		return "/bin/sh -c " + q(outer)
@@ -1796,11 +1888,11 @@ echo started`
 
 	var createCmd string
 	if how.inSession && how.targetTmuxSession != "" {
-		createCmd = `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid} #{pid} #{start_time}' -t ` + q(how.targetTmuxSession) + ` -c ` + q(dir) + ` /bin/sh -c 'export _corral_run="$1" _corral_dir="$2"; exec "${SHELL:-/bin/sh}" -lc "$3"' corral ` + q(wrapperWithArgs) + ` "$cdir" 'exec /bin/sh -c "$_corral_run"' 2>&1) || { printf '%s\n' "$made"; exit 1; }
+		createCmd = wtSetup + `made=$(tcmd new-window -P -F '#{window_id} #{session_id} #{pane_id} #{pane_pid} #{pid} #{start_time}' -t ` + q(how.targetTmuxSession) + ` -c ` + tmuxDirArg + ` /bin/sh -c 'export _corral_run="$1" _corral_dir="$2"; exec "${SHELL:-/bin/sh}" -lc "$3"' corral ` + q(wrapperWithArgs) + ` "$cdir" 'exec /bin/sh -c "$_corral_run"' 2>&1) || { ` + wtCleanup + `printf '%s\n' "$made"; exit 1; }
 set -- $made
 wid=$1; sid=$2; pid_pane=$3; pane_pid=$4; srv_pid=$5; srv_start=$6`
 	} else {
-		createCmd = `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid} #{pid} #{start_time}' -s ` + q(name) + ` -c ` + q(dir) + ` /bin/sh -c 'export _corral_run="$1" _corral_dir="$2"; exec "${SHELL:-/bin/sh}" -lc "$3"' corral ` + q(wrapperWithArgs) + ` "$cdir" 'exec /bin/sh -c "$_corral_run"' 2>&1) || { printf '%s\n' "$made"; exit 1; }
+		createCmd = wtSetup + `made=$(tcmd new-session -d -P -F '#{session_id} #{pane_id} #{pane_pid} #{pid} #{start_time}' -s ` + q(name) + ` -c ` + tmuxDirArg + ` /bin/sh -c 'export _corral_run="$1" _corral_dir="$2"; exec "${SHELL:-/bin/sh}" -lc "$3"' corral ` + q(wrapperWithArgs) + ` "$cdir" 'exec /bin/sh -c "$_corral_run"' 2>&1) || { ` + wtCleanup + `printf '%s\n' "$made"; exit 1; }
 set -- $made
 sid=$1; pid_pane=$2; pane_pid=$3; srv_pid=$4; srv_start=$5`
 	}
@@ -1948,13 +2040,24 @@ printf 'created %s\n' "$created_line"
 [ -n "$_ex" ] && printf 'exit %s\n' "$_ex"
 case $sid in '$'[0-9]*) echo "session $sid";; esac
 case "$pid_pane $pane_pid" in %*' '*) echo "pane $pid_pane $pane_pid";; esac
-printf '%s\n' "---CORRAL-PROTO-END-$tok---"
+` + wtPrint + `printf '%s\n' "---CORRAL-PROTO-END-$tok---"
 printf '%s\n' "$_outcome"
 if [ "$_outcome" = "launchfail" ]; then
-  exit 3
+  ` + wtCleanup + `exit 3
 fi
 exit 0`
 	return "/bin/sh -c " + q(outer)
+}
+
+func tmuxMadeWorktree(out string) (wtPath, wtBranch string) {
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(line, "worktree_path "); ok {
+			wtPath = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "worktree_branch "); ok {
+			wtBranch = strings.TrimSpace(v)
+		}
+	}
+	return wtPath, wtBranch
 }
 
 type tmuxExitTokenInfo struct {

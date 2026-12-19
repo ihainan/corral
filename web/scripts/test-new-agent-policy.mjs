@@ -434,8 +434,19 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
   assert.equal(p.isValidStartupEffort('claude', 'HIGH'), false)
   assert.equal(p.isValidStartupEffort('codex', 'high;id'), false)
   assert.equal(p.isValidStartupEffort('devin', 'high'), false)
-  assert.equal(p.isValidStartupEffort('agy', 'high'), false)
+  assert.equal(p.isValidStartupEffort('agy', 'none'), true)
+  assert.equal(p.isValidStartupEffort('agy', 'high'), true)
+  assert.equal(p.isValidStartupEffort('agy', 'xhigh'), true)
+  assert.equal(p.isValidStartupEffort('agy', 'ultra'), false)
   assert.equal(p.isValidStartupEffort('opencode', 'high'), false)
+  assert.equal(p.isValidStartupMode('agy', ''), true)
+  assert.equal(p.isValidStartupMode('agy', 'accept-edits'), true)
+  assert.equal(p.isValidStartupMode('agy', 'auto'), true)
+  assert.equal(p.isValidStartupMode('agy', 'plan'), true)
+  assert.equal(p.isValidStartupMode('agy', 'bypass'), false)
+  assert.equal(p.isValidStartupMode('claude', 'auto'), false)
+  assert.equal(p.canCreateNewAgentWorktree({ tab: 'new', isSplit: false, isHerdr: false, kind: 'agy' }), true)
+  assert.equal(p.canCreateNewAgentWorktree({ tab: 'new', isSplit: false, isHerdr: false, kind: 'opencode' }), false)
 
   const nowMs = Date.now()
   assert.equal(p.isAgentModelCacheStale({ stale: true }, nowMs), true)
@@ -466,11 +477,11 @@ assert.match(i18nTs, /'newAgent\.sshBusy':/)
   const ocEff = p.resolveEffortState({ kind: 'opencode', modelChoice: '', isCustom: false, cachedModels: [] })
   assert.equal(ocEff.visible, false)
 
-  // Custom model: Claude/Codex show generic efforts; Devin/Agy hide effort picker.
+  // Custom model: Claude/Codex/Agy show generic efforts; Devin hides effort picker.
   assert.equal(p.resolveEffortState({ kind: 'claude', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, true)
   assert.equal(p.resolveEffortState({ kind: 'codex', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, true)
   assert.equal(p.resolveEffortState({ kind: 'devin', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, false)
-  assert.equal(p.resolveEffortState({ kind: 'agy', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, false)
+  assert.equal(p.resolveEffortState({ kind: 'agy', modelChoice: '__custom__', isCustom: true, cachedModels: [] }).visible, true)
 
   // Devin host config matching vs unmatched.
   const devinChoices = [

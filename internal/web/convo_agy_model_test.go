@@ -295,3 +295,98 @@ func TestParseAgyModelsStrictLines(t *testing.T) {
 		t.Fatalf("groups[1] = %+v", groups[1])
 	}
 }
+
+func TestAgyModelExtraNoneAndCustomAPI(t *testing.T) {
+	// 1. "Gemini 4 Neon (Extra)" <-> xhigh, effort "none", and custom "gemini-api:<id>" models.
+	raw := strings.Join([]string{
+		"gemini-4-neon-none\tGemini 4 Neon (None)",
+		"gemini-4-neon-low\tGemini 4 Neon (Low)",
+		"gemini-4-neon-high\tGemini 4 Neon (High)",
+		"gemini-4-neon-xhigh\tGemini 4 Neon (Extra)",
+		"gemini-api:gemini-2.5-pro-exp\tGemini API Custom",
+	}, "\n")
+	groups := parseAgyModels(raw)
+	if len(groups) != 2 {
+		t.Fatalf("parseAgyModels = %+v, want 2 groups", groups)
+	}
+	if groups[0].baseID != "gemini-4-neon" || groups[0].display != "Gemini 4 Neon" || len(groups[0].variants) != 4 {
+		t.Fatalf("groups[0] = %+v", groups[0])
+	}
+	wantEffs := []string{"none", "low", "high", "xhigh"}
+	for i, want := range wantEffs {
+		if groups[0].variants[i].effort != want {
+			t.Fatalf("variant[%d].effort = %q, want %q", i, groups[0].variants[i].effort, want)
+		}
+	}
+	if groups[1].baseID != "gemini-api:gemini-2.5-pro-exp" || groups[1].display != "Gemini API Custom" {
+		t.Fatalf("groups[1] = %+v", groups[1])
+	}
+	if !isAgyModelID("gemini-api:gemini-2.5-pro-exp") || isAgyModelID("gemini-api::bad") {
+		t.Fatalf("isAgyModelID custom gemini-api check failed")
+	}
+
+	// Bidirectional resolve: "Gemini 4 Neon (Extra)" or ("Gemini 4 Neon", "xhigh"|"extra"|"none").
+	if v, disp, ok := resolveAgyModelID(groups, "Gemini 4 Neon", "xhigh", ""); !ok || v.id != "gemini-4-neon-xhigh" || disp != "Gemini 4 Neon" {
+		t.Fatalf("resolve xhigh = (%+v, %q, %v)", v, disp, ok)
+	}
+	if v, _, ok := resolveAgyModelID(groups, "Gemini 4 Neon", "extra", ""); !ok || v.id != "gemini-4-neon-xhigh" {
+		t.Fatalf("resolve extra = (%+v, %v)", v, ok)
+	}
+	if v, _, ok := resolveAgyModelID(groups, "Gemini 4 Neon (Extra)", "", ""); !ok || v.id != "gemini-4-neon-xhigh" {
+		t.Fatalf("resolve display (Extra) = (%+v, %v)", v, ok)
+	}
+	if v, _, ok := resolveAgyModelID(groups, "Gemini 4 Neon", "none", ""); !ok || v.id != "gemini-4-neon-none" {
+		t.Fatalf("resolve none = (%+v, %v)", v, ok)
+	}
+
+	// Status bar parsing for Extra / xhigh / none.
+	rule := strings.Repeat("─", 40)
+	for _, tc := range []struct {
+		status string
+		wantM  string
+		wantE  string
+	}{
+		{"? for shortcuts   auto · Gemini 4 Neon (Extra)", "Gemini 4 Neon", "xhigh"},
+		{"? for shortcuts   auto · Gemini 4 Neon · extra", "Gemini 4 Neon", "xhigh"},
+		{"? for shortcuts   auto · Gemini 4 Neon · xhigh", "Gemini 4 Neon", "xhigh"},
+		{"? for shortcuts   auto · Gemini 4 Neon · none", "Gemini 4 Neon", "none"},
+		{"? for shortcuts   auto · Orchestrator (Neon)", "Orchestrator (Neon)", ""},
+	} {
+		scr := rule + "\n> \n" + rule + "\n" + tc.status + "\n"
+		m, e := agyStatusModelEffort(scr)
+		if m != tc.wantM || e != tc.wantE {
+			t.Errorf("agyStatusModelEffort(%q) = (%q, %q), want (%q, %q)", tc.status, m, e, tc.wantM, tc.wantE)
+		}
+	}
+
+	if setTo, unsup := agyEffortSetResult("Effort set to extra\n"); setTo != "xhigh" || unsup != "" {
+		t.Fatalf("agyEffortSetResult(extra) = (%q, %q)", setTo, unsup)
+	}
+	if setTo, unsup := agyEffortSetResult("Effort set to none\n"); setTo != "none" || unsup != "" {
+		t.Fatalf("agyEffortSetResult(none) = (%q, %q)", setTo, unsup)
+	}
+
+	// Fresh proc model validation accepts gemini-api:<id> and effort "none".
+	if !isValidProcModel("gemini-api:gemini-2.5-pro") {
+		t.Fatalf("isValidProcModel(gemini-api:gemini-2.5-pro) = false, want true")
+	}
+	meta := parseFreshProcModelOutput("agy", []byte("cmdline\tgemini-api:gemini-2.5-pro\tnone\n"))
+	if meta == nil || meta.Model != "gemini-api:gemini-2.5-pro" || meta.Effort != "none" {
+		t.Fatalf("parseFreshProcModelOutput = %+v", meta)
+	}
+	if agyEffortFromModelID("gemini-4-neon-extra") != "xhigh" || agyEffortFromModelID("gemini-4-neon-none") != "none" {
+		t.Fatalf("agyEffortFromModelID failed for extra/none")
+	}
+
+	// P1-5: Colon-separated truecolor SGR sequences must be stripped consistently.
+	colonStatus := rule + "\n> \n" + rule + "\n\x1b[38:2::255:255:255m? for shortcuts   auto · Gemini 4 Neon · high\x1b[0m\n"
+	if m, e := agyStatusModelEffort(colonStatus); m != "Gemini 4 Neon" || e != "high" {
+		t.Fatalf("P1-5 agyStatusModelEffort(colon SGR) = (%q, %q), want (Gemini 4 Neon, high)", m, e)
+	}
+	if got := agyModelSetResult("\x1b[38:2::255:255:255mModel set to Gemini 4 Neon (High)\x1b[0m\n"); got != "Gemini 4 Neon (High)" {
+		t.Fatalf("P1-5 agyModelSetResult(colon SGR) = %q", got)
+	}
+	if setTo, unsup := agyEffortSetResult("\x1b[38:2::255:255:255mEffort set to high\x1b[0m\n"); setTo != "high" || unsup != "" {
+		t.Fatalf("P1-5 agyEffortSetResult(colon SGR) = (%q, %q)", setTo, unsup)
+	}
+}

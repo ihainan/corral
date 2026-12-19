@@ -134,8 +134,25 @@ func TestInspectScreenBlockerOtherAgents(t *testing.T) {
 		t.Fatalf("agy clear: got %+v, want clear", got)
 	}
 	agyDraft := "Done.\n" + agyRuleLine + "\n> unsent agy draft\n" + agyRuleLine + "\n"
-	if got := inspectScreenBlocker("agy", agyDraft, false); got.Code != "draft" {
-		t.Fatalf("agy draft: got %+v, want draft", got)
+	got = inspectScreenBlocker("agy", agyDraft, false)
+	if got.Code != "draft" || got.Draft != "unsent agy draft" || got.Digest == "" {
+		t.Fatalf("agy draft: got %+v, want draft with text and digest", got)
+	}
+	// Non-grey placeholder words typed by user MUST return DraftCard with exact text + digest.
+	agyLiteralPlaceholder := "Done.\n────── 14% · 28k/200k ctx ──────────────\n> Type your message or @path/to/file\n" + agyRuleLine + "\n"
+	got = inspectScreenBlocker("agy", agyLiteralPlaceholder, false)
+	if got.Code != "draft" || got.Draft != "Type your message or @path/to/file" || got.Digest == "" {
+		t.Fatalf("agy literal placeholder draft: got %+v, want draft with text and digest", got)
+	}
+	// Truecolor grey placeholder is clear.
+	agyTruecolorClear := "Done.\n────── 14% · 28k/200k ctx ──────────────\n> \x1b[38;2;128;128;128mType your message or @path/to/file\x1b[0m\n" + agyRuleLine + "\n"
+	if got := inspectScreenBlocker("agy", agyTruecolorClear, false); got.Code != "" {
+		t.Fatalf("agy truecolor clear: got %+v, want clear", got)
+	}
+	// Interactive slash panel returns picker.
+	agyPicker := "Model Usage\n  Gemini 4 Neon  14%\n\n↑/↓ scroll · esc to close\n"
+	if got := inspectScreenBlocker("agy", agyPicker, false); got.Code != "picker" {
+		t.Fatalf("agy picker: got %+v, want picker", got)
 	}
 	agyAsk := "Requesting permission for:\n> 1. Yes\n  2. No\nenter Confirm · esc Skip\n"
 	if got := inspectScreenBlocker("agy", agyAsk, false); got.Code != "agent_waiting" {
@@ -329,5 +346,191 @@ while True:
 	_ = os.WriteFile(screenFile, []byte(subScreen), 0o600)
 	if code, typed := run("box:"+digest, []string{"ctrl+c"}); code != 13 || typed != "" {
 		t.Fatalf("clear in subagent view: exit=%d typed=%q", code, typed)
+	}
+}
+
+func TestAgyBoxDraftGateOnHost(t *testing.T) {
+	for _, p := range []string{"sh", "python3", "sha256sum", "awk"} {
+		if _, err := exec.LookPath(p); err != nil {
+			t.Skip("no " + p)
+		}
+	}
+	dir := t.TempDir()
+	// Create a fake "agy" foreground process holding a presence lock so convoGated
+	// recognizes it as an interactive agy session (no hardcoded paths or personal names).
+	presenceDir := filepath.Join(dir, ".gemini", "antigravity-cli", "presence")
+	if err := os.MkdirAll(presenceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(presenceDir, sidA+".lock")
+	if err := os.WriteFile(lockPath, []byte("lock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("python3", "-c", `
+import ctypes, os, pty, signal, sys, time
+m, s = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    import fcntl, termios
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    os.dup2(s, 0); os.dup2(s, 1); os.dup2(s, 2)
+    os.close(m); os.close(s)
+    # Set /proc/<pid>/comm to "agy" via PR_SET_NAME (15)
+    libc = ctypes.CDLL("libc.so.6")
+    libc.prctl(15, b"agy\x00", 0, 0, 0)
+    lock_fd = os.open(sys.argv[1], os.O_RDONLY)
+    os.write(3, f"{os.getpid()}\n".encode())
+    os.close(3)
+    while True:
+        time.sleep(10)
+os.close(s)
+signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGTERM), sys.exit(0)))
+while True:
+    time.sleep(10)
+`, lockPath)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.ExtraFiles = []*os.File{pw}
+	child.Env = append(os.Environ(), "HERDR_PANE_ID=p1", "HOME="+dir)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	buf := make([]byte, 32)
+	n, err := pr.Read(buf)
+	pr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
+	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Skip("no /proc")
+	}
+	rest := strings.Fields(string(statBytes)[strings.LastIndex(string(statBytes), ") ")+2:])
+	start, err := strconv.ParseInt(rest[19], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	screenFile := filepath.Join(dir, "screen")
+	typedFile := filepath.Join(dir, "typed")
+	herdrBin := filepath.Join(dir, "herdr")
+	herdrScript := "#!/bin/sh\n" +
+		`if [ "$1" = pane ] && [ "$2" = read ]; then cat ` + screenFile + `; exit 0; fi` + "\n" +
+		`printf '%s\n' "$*" >> ` + typedFile + "\n"
+	if err := os.WriteFile(herdrBin, []byte(herdrScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(gate string, keys []string) (int, string) {
+		_ = os.Remove(typedFile)
+		cmd := convoGatedCommand(gate, "herdr", "", "p1", "/run/x.sock", int64(pid), start, sidA, 0, keys, 0)
+		c := exec.Command("sh", "-c", cmd)
+		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+dir)
+		err := c.Run()
+		code := 0
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		b, _ := os.ReadFile(typedFile)
+		return code, strings.TrimSpace(string(b))
+	}
+
+	rule := strings.Repeat("─", 40)
+	draftScreen14 := "● Done.\n────── 14% · 28k/200k ctx ──────────────\n> Type your message or @path/to/file\n" + rule + "\n"
+	draftScreen18 := "● Done.\n────── 18% · 36k/200k ctx ──────────────\n> Type your message or @path/to/file\n" + rule + "\n"
+	digest, ok := agyBoxDigest([]byte(draftScreen14))
+	if !ok || digest == "" {
+		t.Fatal("empty agy digest")
+	}
+
+	// 1. Matching draft + contextDivider tick (14% -> 18%) succeeds for Enter & Ctrl+C.
+	_ = os.WriteFile(screenFile, []byte(draftScreen18), 0o600)
+	if code, typed := run("abox:"+digest, []string{"enter"}); code != 0 || typed != "pane send-keys p1 enter" {
+		t.Fatalf("abox send across ctx tick: exit=%d typed=%q", code, typed)
+	}
+	if code, typed := run("abox:"+digest, []string{"ctrl+c"}); code != 0 || typed != "pane send-keys p1 ctrl+c" {
+		t.Fatalf("abox clear across ctx tick: exit=%d typed=%q", code, typed)
+	}
+
+	// 2. Draft edited -> refuses (exit 10), presses nothing.
+	otherDraft := "● Done.\n────── 18% · 36k/200k ctx ──────────────\n> modified draft\n" + rule + "\n"
+	_ = os.WriteFile(screenFile, []byte(otherDraft), 0o600)
+	if code, typed := run("abox:"+digest, []string{"ctrl+c"}); code != 10 || typed != "" {
+		t.Fatalf("abox clear after edit: exit=%d typed=%q", code, typed)
+	}
+
+	// 3. Empty box -> even if someone passed the empty box digest, abox refuses (exit 10).
+	emptyBox := "● Done.\n────── 18% · 36k/200k ctx ──────────────\n> \n" + rule + "\n"
+	emptyDig, ok := agyBoxDigest([]byte(emptyBox))
+	if !ok {
+		t.Fatal("emptyBox digest failed")
+	}
+	_ = os.WriteFile(screenFile, []byte(emptyBox), 0o600)
+	if code, typed := run("abox:"+emptyDig, []string{"ctrl+c"}); code != 10 || typed != "" {
+		t.Fatalf("abox on empty box must refuse: exit=%d typed=%q", code, typed)
+	}
+
+	// 4. Permission prompt replaced input box -> refuses (exit 9), presses nothing.
+	permScreen := "Requesting permission for:\n> 1. Allow once\n  2. Deny\nenter Confirm · esc Skip\n"
+	_ = os.WriteFile(screenFile, []byte(permScreen), 0o600)
+	if code, typed := run("abox:"+digest, []string{"enter"}); code != 9 || typed != "" {
+		t.Fatalf("abox while permission open: exit=%d typed=%q", code, typed)
+	}
+
+	// 5. P0-1: Stale scrollback input box ABOVE a new permission prompt -> MUST refuse (exit 9), never send Enter!
+	stalePlusPerm := draftScreen14 + "Requesting permission for:\n> 1. Allow once\n  2. Deny\nenter Confirm · esc Skip\nesc to cancel   auto · Gemini 4 Neon · high\n"
+	_ = os.WriteFile(screenFile, []byte(stalePlusPerm), 0o600)
+	if code, typed := run("abox:"+digest, []string{"enter"}); code != 9 || typed != "" {
+		t.Fatalf("P0-1 abox with stale box above permission: exit=%d typed=%q", code, typed)
+	}
+
+	// 6. P1-1: Bidirectional grey placeholder vs same-text non-grey user draft race!
+	greyPlaceholderScr := "● Done.\n────── 14% · 28k/200k ctx ──────────────\n> \x1b[38:2::132:130:128mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	realSameWordsScr := "● Done.\n────── 14% · 28k/200k ctx ──────────────\n> \x1b[38:2::255:255:255mType your message or @path/to/file\x1b[0m\n" + rule + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	greyDig, okGrey := agyBoxDigest([]byte(greyPlaceholderScr))
+	realDig, okReal := agyBoxDigest([]byte(realSameWordsScr))
+	if !okGrey || !okReal || greyDig == realDig {
+		t.Fatalf("P1-1 grey vs real digests must differ: grey=(%q,%v) real=(%q,%v)", greyDig, okGrey, realDig, okReal)
+	}
+	// Direction A: Pre-checked grey placeholder (afree:<greyDig>), user typed literal same words -> must refuse (exit 17)!
+	_ = os.WriteFile(screenFile, []byte(realSameWordsScr), 0o600)
+	if code, typed := run("afree:"+greyDig, []string{"enter"}); code != 17 || typed != "" {
+		t.Fatalf("P1-1 afree grey->real draft race: exit=%d typed=%q, want 17", code, typed)
+	}
+	// Direction B: Pre-checked real draft (abox:<realDig>), user deleted back to grey placeholder -> must refuse (exit 10)!
+	_ = os.WriteFile(screenFile, []byte(greyPlaceholderScr), 0o600)
+	if code, typed := run("abox:"+realDig, []string{"enter"}); code != 10 || typed != "" {
+		t.Fatalf("P1-1 abox real->grey placeholder race: exit=%d typed=%q, want 10", code, typed)
+	}
+	// Matching real colon-SGR draft -> succeeds!
+	_ = os.WriteFile(screenFile, []byte(realSameWordsScr), 0o600)
+	if code, typed := run("abox:"+realDig, []string{"enter"}); code != 0 || typed != "pane send-keys p1 enter" {
+		t.Fatalf("P1-5 abox colon-SGR matching draft: exit=%d typed=%q, want 0", code, typed)
+	}
+	// Verify inspectScreenBlocker produces the exact same colon-SGR digest and draft text.
+	sb := inspectScreenBlocker("agy", realSameWordsScr, false)
+	if sb.Code != "draft" || sb.Draft != "Type your message or @path/to/file" || sb.Digest != realDig {
+		t.Fatalf("P1-5 inspectScreenBlocker(agy, colon-SGR) = %+v, want draft with digest %s", sb, realDig)
+	}
+	// Verify P2-3 model picker classifies as picker (not agent_waiting).
+	pickerScr := "Choose a model\n> Gemini 4 Neon (High)\n↑/↓ Navigate · Enter Select · Esc Back\n"
+	if got := inspectScreenBlocker("agy", pickerScr, false); got.Code != "picker" {
+		t.Fatalf("P2-3 inspectScreenBlocker(agy, modelPicker) = %+v, want picker", got)
 	}
 }

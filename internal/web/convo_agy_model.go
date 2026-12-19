@@ -59,14 +59,36 @@ mv -f "$t" "$f" || { rm -f "$t"; exit 4; }`
 }
 
 var (
-	agyModelIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{0,78}[a-z0-9]$`)
+	agyModelIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,78}[a-z0-9]$`)
 	agyModelSetRe    = regexp.MustCompile(`Model set to\s+([^\r\n]+)`)
-	agyEffortSetRe   = regexp.MustCompile(`Effort set to\s+([a-z]+)`)
-	agyEffortNoRe    = regexp.MustCompile(`has no "([a-z]+)" effort(?:\s*\([^)]*\))?`)
+	agyEffortSetRe   = regexp.MustCompile(`Effort set to\s+([a-z-]+)`)
+	agyEffortNoRe    = regexp.MustCompile(`has no "([a-z-]+)" effort(?:\s*\([^)]*\))?`)
 	agyStatusTaskRe  = regexp.MustCompile(`^\d+\s+task\(s\)$`)
 	agyStatusWideGap = regexp.MustCompile(`\s{2,}`)
-	agyEffortOrder   = map[string]int{"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
+	agyEffortOrder   = map[string]int{"none": -1, "low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
 )
+
+// agyNormalizeEffort maps agy display/status effort aliases (such as "extra",
+// "extra high", "extra-high") to canonical Corral effort names ("xhigh"),
+// preserving "none", "low", "medium", "high", "xhigh", and "max".
+func agyNormalizeEffort(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "none":
+		return "none"
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "extra", "extra high", "extra-high":
+		return "xhigh"
+	case "max":
+		return "max"
+	default:
+		return ""
+	}
+}
 
 type agyModelVariant struct {
 	id      string
@@ -82,36 +104,45 @@ type agyModelGroup struct {
 
 // agySplitEffort splits a trailing effort suffix from an agy model ID and its
 // display name when both carry the same effort level (e.g. "gemini-4-neon-high"
-// and "Gemini 4 Neon (High)").
+// / "Gemini 4 Neon (High)", "gemini-4-neon-xhigh" / "Gemini 4 Neon (Extra)",
+// or "gemini-4-neon-none" / "Gemini 4 Neon (None)").
 func agySplitEffort(id, display string) (baseID, baseDisplay, effort string, ok bool) {
-	for _, lvl := range effortLevels {
-		if !strings.HasSuffix(id, "-"+lvl) {
-			continue
-		}
-		if len(display) > len(lvl)+3 && strings.HasSuffix(display, ")") {
-			if idx := strings.LastIndex(display, " ("); idx > 0 {
-				paren := strings.ToLower(strings.TrimSpace(display[idx+2 : len(display)-1]))
-				if paren == lvl {
-					return strings.TrimSuffix(id, "-"+lvl), strings.TrimSpace(display[:idx]), lvl, true
-				}
-			}
+	if !strings.HasSuffix(display, ")") {
+		return id, display, "", false
+	}
+	idx := strings.LastIndex(display, " (")
+	if idx <= 0 {
+		return id, display, "", false
+	}
+	parenEff := agyNormalizeEffort(display[idx+2 : len(display)-1])
+	if parenEff == "" {
+		return id, display, "", false
+	}
+	suffixes := []string{parenEff}
+	if parenEff == "xhigh" {
+		suffixes = append(suffixes, "extra")
+	}
+	for _, suf := range suffixes {
+		if strings.HasSuffix(id, "-"+suf) {
+			return strings.TrimSuffix(id, "-"+suf), strings.TrimSpace(display[:idx]), parenEff, true
 		}
 	}
 	return id, display, "", false
 }
 
 // isAgyModelID reports whether id looks like a real `agy models` identifier
-// (lowercase alphanumerics with - . _ /, containing both a letter and a digit
-// or separator so plain prose words and numeric status codes are rejected).
+// (lowercase alphanumerics with - . _ / :, including custom "gemini-api:<id>",
+// containing both a letter and a digit or separator so plain prose words and
+// numeric status codes are rejected).
 func isAgyModelID(id string) bool {
 	if !agyModelIDRe.MatchString(id) {
 		return false
 	}
-	if strings.Contains(id, "..") || strings.Contains(id, "//") {
+	if strings.Contains(id, "..") || strings.Contains(id, "//") || strings.Contains(id, "::") {
 		return false
 	}
 	return strings.ContainsAny(id, "abcdefghijklmnopqrstuvwxyz") &&
-		strings.ContainsAny(id, "-._/0123456789")
+		strings.ContainsAny(id, "-._/:0123456789")
 }
 
 // parseAgyModels parses `agy models` stdout into grouped models preserving
@@ -217,8 +248,14 @@ func agyModelOpts(groups []agyModelGroup, liveModel string) []modelOpt {
 // explicit effort (e.g. picking a model without touching the effort pills).
 func resolveAgyModelID(groups []agyModelGroup, target, effort, fallbackEffort string) (agyModelVariant, string, bool) {
 	t := strings.TrimSpace(target)
-	e := strings.ToLower(strings.TrimSpace(effort))
-	fb := strings.ToLower(strings.TrimSpace(fallbackEffort))
+	e := agyNormalizeEffort(effort)
+	if e == "" {
+		e = strings.ToLower(strings.TrimSpace(effort))
+	}
+	fb := agyNormalizeEffort(fallbackEffort)
+	if fb == "" {
+		fb = strings.ToLower(strings.TrimSpace(fallbackEffort))
+	}
 	if t == "" {
 		return agyModelVariant{}, "", false
 	}
@@ -277,8 +314,7 @@ func resolveAgyModelID(groups []agyModelGroup, target, effort, fallbackEffort st
 //	"esc to cancel     auto · Gemini 4 Neon · high · 1 task(s) · /tasks" -> ("Gemini 4 Neon", "high")
 //	"? for shortcuts   auto · Orchestrator (Neon)" -> ("Orchestrator (Neon)", "")
 func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
-	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
-	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	_, lines := splitAgyScreenLines(screen)
 	_, bot, ok := agyBoxBounds(lines)
 	if !ok || bot+1 >= len(lines) {
 		return "", ""
@@ -317,9 +353,9 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 	if len(segs) == 0 {
 		return "", ""
 	}
-	// Check if the last segment is an effort level.
-	if _, isEff := agyEffortOrder[strings.ToLower(segs[len(segs)-1])]; isEff {
-		effort = strings.ToLower(segs[len(segs)-1])
+	// Check if the last segment is an effort level (including "extra" -> "xhigh" and "none").
+	if norm := agyNormalizeEffort(segs[len(segs)-1]); norm != "" {
+		effort = norm
 		segs = segs[:len(segs)-1]
 	}
 	if len(segs) == 0 {
@@ -336,6 +372,17 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 			m = strings.TrimSpace(m[len(prefix):])
 		}
 	}
+	// Handle parenthesized effort in status bar display names such as
+	// "Gemini 4 Neon (Extra)" -> ("Gemini 4 Neon", "xhigh") while keeping
+	// non-effort parentheticals like "Orchestrator (Neon)" intact.
+	if effort == "" && strings.HasSuffix(m, ")") {
+		if idx := strings.LastIndex(m, " ("); idx > 0 {
+			if norm := agyNormalizeEffort(m[idx+2 : len(m)-1]); norm != "" {
+				effort = norm
+				m = strings.TrimSpace(m[:idx])
+			}
+		}
+	}
 	lowM := strings.ToLower(m)
 	if lowM == "auto" || lowM == "plan" || lowM == "accept-edits" || lowM == "? for shortcuts" || lowM == "esc to cancel" {
 		return "", effort
@@ -346,7 +393,7 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 // agyModelSetResult returns the last "Model set to <name>" confirmation shown
 // above the input box, or "".
 func agyModelSetResult(screen string) string {
-	plain := sgr.ReplaceAllString(screen, "")
+	plain := panelSGR.ReplaceAllString(screen, "")
 	all := agyModelSetRe.FindAllStringSubmatch(plain, -1)
 	if len(all) == 0 {
 		return ""
@@ -356,7 +403,7 @@ func agyModelSetResult(screen string) string {
 
 // agyEffortSetResult inspects the latest /effort output on screen.
 func agyEffortSetResult(screen string) (setTo, unsupported string) {
-	plain := sgr.ReplaceAllString(screen, "")
+	plain := panelSGR.ReplaceAllString(screen, "")
 	lines := strings.Split(plain, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := lines[i]
@@ -364,6 +411,9 @@ func agyEffortSetResult(screen string) (setTo, unsupported string) {
 			return "", strings.TrimSpace(l)
 		}
 		if m := agyEffortSetRe.FindStringSubmatch(l); m != nil {
+			if norm := agyNormalizeEffort(m[1]); norm != "" {
+				return norm, ""
+			}
 			return strings.ToLower(m[1]), ""
 		}
 	}
@@ -900,12 +950,15 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 		writeError(w, http.StatusConflict, "cannot_verify", "could not read Antigravity's screen: nothing sent")
 		return
 	}
-	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
 	if ierr := agyIdleInputColor(string(rawAnsi)); ierr != nil {
 		switch {
 		case errors.Is(ierr, errAgyAsks):
 			*outcome, *reason = "refused", "agent_waiting"
 			writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")
+		case errors.Is(ierr, errAgyPicker):
+			*outcome, *reason = "refused", "picker"
+			writeError(w, http.StatusConflict, "picker", "an interactive panel is open in the terminal")
 		case errors.Is(ierr, errDraft):
 			*outcome, *reason = "refused", "draft"
 			writeError(w, http.StatusConflict, "draft", "its input holds text: clear it in the terminal first")
@@ -915,7 +968,7 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 		}
 		return
 	}
-	digest, okBox := agyBoxDigest([]byte(plain))
+	digest, okBox := agyBoxDigest(rawAnsi)
 	if !okBox || digest == "" {
 		*outcome, *reason = "refused", "cannot_verify"
 		writeError(w, http.StatusConflict, "cannot_verify", "could not verify Antigravity's input box: nothing sent")
@@ -944,7 +997,10 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 }
 
 func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, pid, start int64, sid, level string, outcome, reason *string, release func()) {
-	if effortLevel(level) < 0 {
+	if norm := agyNormalizeEffort(level); norm != "" {
+		level = norm
+	}
+	if !agyEffortLevelOK(level) {
 		release()
 		*outcome, *reason = "refused", "no_such_effort"
 		writeError(w, http.StatusBadRequest, "bad_request", "no such effort level")
@@ -973,12 +1029,15 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 		writeError(w, http.StatusConflict, "cannot_verify", "could not read Antigravity's screen: nothing sent")
 		return
 	}
-	plain := sgr.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
 	if ierr := agyIdleInputColor(string(rawAnsi)); ierr != nil {
 		switch {
 		case errors.Is(ierr, errAgyAsks):
 			*outcome, *reason = "refused", "agent_waiting"
 			writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")
+		case errors.Is(ierr, errAgyPicker):
+			*outcome, *reason = "refused", "picker"
+			writeError(w, http.StatusConflict, "picker", "an interactive panel is open in the terminal")
 		case errors.Is(ierr, errDraft):
 			*outcome, *reason = "refused", "draft"
 			writeError(w, http.StatusConflict, "draft", "its input holds text: clear it in the terminal first")
@@ -988,7 +1047,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 		}
 		return
 	}
-	digest, okBox := agyBoxDigest([]byte(plain))
+	digest, okBox := agyBoxDigest(rawAnsi)
 	if !okBox || digest == "" {
 		*outcome, *reason = "refused", "cannot_verify"
 		writeError(w, http.StatusConflict, "cannot_verify", "could not verify Antigravity's input box: nothing sent")
@@ -997,7 +1056,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 
 	beforeNo := strings.Count(plain, `has no "`+level+`" effort`)
 	s.runAgySlashSwitch(w, ctx, sess, pane, socket, pid, start, sid, digest, "/effort "+level, func(scr string) (done bool, failMsg string) {
-		plain := sgr.ReplaceAllString(scr, "")
+		plain := panelSGR.ReplaceAllString(scr, "")
 		if strings.Count(plain, `has no "`+level+`" effort`) > beforeNo {
 			if _, unsup := agyEffortSetResult(plain); unsup != "" {
 				return false, unsup

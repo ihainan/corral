@@ -404,12 +404,17 @@ export interface AgentModelChoice {
 
 export const CLAUDE_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export const CODEX_GENERIC_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const
+export const AGY_EFFORT_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export const AGY_STARTUP_MODES = ['accept-edits', 'auto', 'plan'] as const
+export type AgyStartupMode = '' | (typeof AGY_STARTUP_MODES)[number]
 export const AGENT_MODEL_STALE_MS = 12 * 60 * 60 * 1000
 
 const STARTUP_EFFORT_RE = /^[a-z]{1,32}$/
+const AGY_EFFORT_SET: ReadonlySet<string> = new Set(AGY_EFFORT_LEVELS)
+const AGY_MODE_SET: ReadonlySet<string> = new Set(AGY_STARTUP_MODES)
 
 export function agentSupportsStandaloneEffort(kind: StartableAgentKind | null | undefined): boolean {
-  return kind === 'claude' || kind === 'codex'
+  return kind === 'claude' || kind === 'codex' || kind === 'agy'
 }
 
 export function agentSupportsEffortPicker(kind: StartableAgentKind | null | undefined): boolean {
@@ -420,7 +425,25 @@ export function isValidStartupEffort(kind: StartableAgentKind | null | undefined
   const e = effort.trim()
   if (!e) return true
   if (!agentSupportsStandaloneEffort(kind)) return false
+  if (kind === 'agy') return AGY_EFFORT_SET.has(e)
   return STARTUP_EFFORT_RE.test(e)
+}
+
+export function isValidStartupMode(kind: StartableAgentKind | null | undefined, mode: string): boolean {
+  const m = mode.trim()
+  if (!m) return true
+  return kind === 'agy' && AGY_MODE_SET.has(m)
+}
+
+export function canCreateNewAgentWorktree(opts: {
+  tab: 'new' | 'resume'
+  isSplit: boolean
+  isHerdr: boolean
+  kind: StartableAgentKind
+}): boolean {
+  if (opts.tab !== 'new' || opts.isSplit) return false
+  if (opts.isHerdr) return true
+  return opts.kind === 'claude' || opts.kind === 'codex' || opts.kind === 'agy'
 }
 
 export function isAgentModelCacheStale(
@@ -908,7 +931,15 @@ export function resolveEffortState(opts: {
         matchedHost,
       }
     }
-    // Devin / Antigravity: hide effort picker when entering a custom model.
+    if (kind === 'agy') {
+      return {
+        visible: true,
+        disabled: false,
+        efforts: AGY_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
+        matchedHost,
+      }
+    }
+    // Devin: hide effort picker when entering a custom model.
     return { visible: false, disabled: true, efforts: [], matchedHost }
   }
 
@@ -919,7 +950,11 @@ export function resolveEffortState(opts: {
         ? selected && Array.isArray(selected.efforts)
           ? selected.efforts
           : CODEX_GENERIC_EFFORT_LEVELS.map((l) => ({ level: l, value: l }))
-        : selected?.efforts ?? []
+        : kind === 'agy'
+          ? selected && Array.isArray(selected.efforts) && selected.efforts.length > 0
+            ? selected.efforts
+            : AGY_EFFORT_LEVELS.map((l) => ({ level: l, value: l }))
+          : selected?.efforts ?? []
     if (effs.length === 0) {
       return { visible: true, disabled: true, disabledReason: 'unsupported', efforts: [], matchedHost }
     }
@@ -963,7 +998,41 @@ export function resolveEffortState(opts: {
     }
   }
 
-  // Devin / Antigravity when following host config: can only change effort if
+  // Antigravity when following host config: prefer matched model's effort list,
+  // or fall back to standalone --effort levels so effort can always be chosen.
+  if (kind === 'agy') {
+    const agyHostOrigin: ResolvedEffortOrigin | undefined = validHostEffort
+      ? mapHostEffortOrigin(hostLaunchInfo?.effort_source)
+      : undefined
+    if (matchedHost && Array.isArray(matchedHost.choice.efforts) && matchedHost.choice.efforts.length > 0) {
+      const defEff = validHostEffort || matchedHost.matchedEffort || matchedHost.choice.default_effort || undefined
+      const defOrigin: ResolvedEffortOrigin | undefined = validHostEffort
+        ? agyHostOrigin
+        : matchedHost.matchedEffort
+          ? 'host'
+          : matchedHost.choice.default_effort
+            ? 'model'
+            : undefined
+      return {
+        visible: true,
+        disabled: false,
+        efforts: matchedHost.choice.efforts,
+        defaultEffort: defEff,
+        defaultOrigin: defOrigin,
+        matchedHost,
+      }
+    }
+    return {
+      visible: true,
+      disabled: false,
+      efforts: AGY_EFFORT_LEVELS.map((l) => ({ level: l, value: l })),
+      defaultEffort: validHostEffort || undefined,
+      defaultOrigin: agyHostOrigin,
+      matchedHost,
+    }
+  }
+
+  // Devin when following host config: can only change effort if
   // host config's model matches a listed group with effort variants.
   if (matchedHost) {
     const effs = matchedHost.choice.efforts ?? []
@@ -1020,13 +1089,33 @@ export function resolveNewAgentLaunchParams(opts: {
       effort: '',
     }
   }
+  if (kind === 'agy') {
+    if (isCustom) {
+      return { model: customModel.trim(), effort: eff }
+    }
+    if (modelChoice !== '') {
+      const selected = cachedModels.find((c) => c.value === modelChoice) ?? null
+      if (eff && selected?.efforts) {
+        const hit = selected.efforts.find((e) => e.level === eff)
+        if (hit?.value && hit.value !== eff) return { model: hit.value, effort: '' }
+      }
+      return { model: modelChoice.trim(), effort: eff }
+    }
+    if (eff) {
+      const matched = matchHostConfigModel(cachedModels, hostModelRaw)
+      const hit = matched?.choice.efforts?.find((e) => e.level === eff)
+      if (hit?.value && hit.value !== eff) return { model: hit.value, effort: '' }
+      return { model: '', effort: eff }
+    }
+    return { model: '', effort: '' }
+  }
   if (agentSupportsStandaloneEffort(kind)) {
     return {
       model: isCustom ? customModel.trim() : modelChoice.trim(),
       effort: eff,
     }
   }
-  // Devin / Antigravity: effort selects a variant slug passed via --model.
+  // Devin: effort selects a variant slug passed via --model.
   if (isCustom) {
     return { model: customModel.trim(), effort: '' }
   }
