@@ -12,8 +12,38 @@ export interface SubScanAgent {
   what?: string
   depth?: number // (2 and on: sent off by a subagent)
   ts?: string
+  model?: string
   tool?: ConvoTool
   tokens?: number
+}
+
+// Whether `/api/sessions/{id}/conversation/subagents` supports live host-side
+// subagent scanning for this agent kind (Claude Code and Antigravity CLI).
+export function supportsSubScan(agent?: string): boolean {
+  return !agent || agent === 'claude' || agent === 'agy'
+}
+
+// Advance a nested subagent drawer trail without allowing unbounded ancestor
+// cycles: clicking the main conversation closes the drawer (returns null),
+// clicking an existing ancestor rewinds the trail to that entry, and clicking
+// a new subagent pushes it onto the stack.
+export function advanceSubagentTrail<T extends { agent: string; cli?: string }>(
+  trail: readonly T[] | null,
+  next: T,
+  rootSessionId?: string,
+): T[] | null {
+  const target = next.agent.trim().toLowerCase()
+  const targetCli = next.cli ?? ''
+  if (!target) return trail ? [...trail] : null
+  if (rootSessionId && targetCli === '' && target === rootSessionId.trim().toLowerCase()) {
+    return null
+  }
+  const cur = trail ? [...trail] : []
+  const hit = cur.findIndex((item) => item.agent.trim().toLowerCase() === target && (item.cli ?? '') === targetCli)
+  if (hit >= 0) {
+    return cur.slice(0, hit + 1)
+  }
+  return [...cur, next]
 }
 
 const BRIEF_EVERY = 15000
