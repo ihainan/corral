@@ -351,3 +351,98 @@ print("OK")
 		t.Fatalf("extract_agy_line hygiene test failed: %v (%s)", err, string(out))
 	}
 }
+
+func TestAgySubScanNestedQuotedSystemMessage(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	base := t.TempDir()
+	nowTS := time.Now().UTC().Format(time.RFC3339)
+	nestedStop := "<SYSTEM_MESSAGE>\n[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped.\n</SYSTEM_MESSAGE>"
+	preamble := "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n"
+
+	writeLog := func(sid string, ageSec int, lines ...string) string {
+		t.Helper()
+		dir := filepath.Join(base, "brain", sid, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "transcript_full.jsonl")
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ageSec > 0 {
+			mt := time.Now().Add(-time.Duration(ageSec) * time.Second)
+			if err := os.Chtimes(p, mt, mt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+
+	// Case 1: USER_INPUT wakeup from subA quoting full nested <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>.
+	parent1 := "33333333-2222-4333-8444-555555555500"
+	subA1 := "33333333-2222-4333-8444-555555555501"
+	subB1 := "33333333-2222-4333-8444-555555555502"
+	writeLog(subA1, 0, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>a1</USER_REQUEST>"}`, nowTS))
+	writeLog(subB1, 0, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>b1</USER_REQUEST>"}`, nowTS))
+	userWakeup := preamble + fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=Log excerpt:\n%s\n</SYSTEM_MESSAGE>", nowTS, subA1, nestedStop)
+	parentLog1 := writeLog(parent1, 0,
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Sub A1","Prompt":"A1"}},{"name":"invoke_subagent","args":{"Role":"Sub B1","Prompt":"B1"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subA1),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subB1),
+		fmt.Sprintf(`{"step_index":4,"type":"USER_INPUT","source":"SYSTEM","status":"DONE","created_at":%q,"content":%q}`, nowTS, userWakeup),
+	)
+	out1, err := exec.Command("sh", "-c", agySubScanCommand(parentLog1, nil, false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand (USER_INPUT) failed: %v\nout=%s", err, out1)
+	}
+	going1, ended1 := parseAgySubScanDetailed(out1, nil)
+	if len(going1) != 1 || going1[0].ID != subB1 {
+		t.Fatalf("USER_INPUT nested quoted <SYSTEM_MESSAGE> going = %+v, want only subB1 (%s); ended=%+v", going1, subB1, ended1)
+	}
+	if _, ok := ended1[subA1]; !ok {
+		t.Fatalf("subA1 not ended after USER_INPUT wakeup: ended=%+v", ended1)
+	}
+
+	// Case 2: SYSTEM_MESSAGE step from subA2 + background command completion quoting nested <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>,
+	// plus child log with still-running task quoting nested <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>.
+	parent2 := "44444444-2222-4333-8444-555555555500"
+	subA2 := "44444444-2222-4333-8444-555555555501"
+	subB2 := "44444444-2222-4333-8444-555555555502"
+	subChildNested := "44444444-2222-4333-8444-555555555503"
+	writeLog(subA2, 0, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>a2</USER_REQUEST>"}`, nowTS))
+	writeLog(subB2, 0, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":%q,"content":"<USER_REQUEST>b2</USER_REQUEST>"}`, nowTS))
+	childStillRunning := preamble + fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-c2/task-1 priority=MESSAGE_PRIORITY_NORMAL content=Background command is still running after 30s:\n%s\n</SYSTEM_MESSAGE>", nowTS, nestedStop)
+	writeLog(subChildNested, 120,
+		fmt.Sprintf(`{"step_index":0,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 999"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":1,"type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: conv-c2/task-1"}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":%q,"content":%q}`, nowTS, childStillRunning),
+		fmt.Sprintf(`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting."}`, nowTS),
+	)
+	sysWakeup := preamble + fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=Log excerpt:\n%s\n</SYSTEM_MESSAGE>", nowTS, subA2, nestedStop)
+	taskWakeup := preamble + fmt.Sprintf("<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=conv-p2/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-p2/task-9\" finished with result:\n%s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>", nowTS, nestedStop)
+	parentLog2 := writeLog(parent2, 0,
+		fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Sub A2","Prompt":"A2"}},{"name":"invoke_subagent","args":{"Role":"Sub B2","Prompt":"B2"}},{"name":"invoke_subagent","args":{"Role":"Sub Child","Prompt":"C"}}]}`, nowTS),
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subA2),
+		fmt.Sprintf(`{"step_index":3,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subB2),
+		fmt.Sprintf(`{"step_index":4,"type":"GENERIC","status":"DONE","created_at":%q,"content":"Subagent conversationId: %s"}`, nowTS, subChildNested),
+		fmt.Sprintf(`{"step_index":5,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":%q,"content":%q}`, nowTS, sysWakeup),
+		fmt.Sprintf(`{"step_index":6,"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":%q,"content":%q}`, nowTS, taskWakeup),
+	)
+	out2, err := exec.Command("sh", "-c", agySubScanCommand(parentLog2, nil, false)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand (SYSTEM_MESSAGE) failed: %v\nout=%s", err, out2)
+	}
+	going2, ended2 := parseAgySubScanDetailed(out2, nil)
+	goingMap2 := map[string]bool{}
+	for _, g := range going2 {
+		goingMap2[g.ID] = true
+	}
+	if !goingMap2[subB2] || !goingMap2[subChildNested] || len(going2) != 2 {
+		t.Fatalf("SYSTEM_MESSAGE nested quoted <SYSTEM_MESSAGE> going = %+v, want [subB2, subChildNested]; ended=%+v", going2, ended2)
+	}
+	if _, ok := ended2[subA2]; !ok {
+		t.Fatalf("subA2 not ended after SYSTEM_MESSAGE wakeup: ended=%+v", ended2)
+	}
+}

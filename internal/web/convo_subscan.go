@@ -389,16 +389,36 @@ def parse_ts_sec(s, fallback):
             pass
     return int(fallback)
 
+def find_standalone_open_tag(raw, tag):
+    off = 0
+    tlen = len(tag)
+    while True:
+        pos = raw.find(tag, off)
+        if pos < 0:
+            return -1
+        line_start = raw.rfind('\n', 0, pos) + 1
+        if not raw[line_start:pos].strip(' \t\r'):
+            return pos
+        off = pos + tlen
+
 def extract_sys_msg(raw):
     if not isinstance(raw, str):
         return ''
-    end = raw.find('</SYSTEM_MESSAGE>')
+    open_tag = '<SYSTEM_MESSAGE>'
+    close_tag = '</SYSTEM_MESSAGE>'
+    start = find_standalone_open_tag(raw, open_tag)
+    if start >= 0:
+        open_end = start + len(open_tag)
+        end = raw.rfind(close_tag, open_end)
+        if end >= 0:
+            return raw[open_end:end].strip()
+        return raw[open_end:].strip()
+    end = raw.rfind(close_tag)
     if end >= 0:
-        start = raw.rfind('<SYSTEM_MESSAGE>', 0, end)
+        start = raw.find(open_tag, 0, end)
         if start >= 0:
-            return raw[start + 16:end].strip()
-    start = raw.find('<SYSTEM_MESSAGE>')
-    return raw[start + 16:].strip() if start >= 0 else ''
+            return raw[start + len(open_tag):end].strip()
+    return ''
 
 def parse_sys_envelope(inner):
     if not inner:

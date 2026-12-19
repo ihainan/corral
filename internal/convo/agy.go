@@ -3171,13 +3171,46 @@ func agyExtractUserText(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// agyStandaloneOpenTag returns the byte index of the first openTag that begins
+// a line (at index 0 or preceded only by spaces/tabs since the previous '\n'),
+// skipping inline prose mentions such as "The following is a <SYSTEM_MESSAGE> ...".
+func agyStandaloneOpenTag(s, openTag string) int {
+	off := 0
+	for {
+		idx := strings.Index(s[off:], openTag)
+		if idx < 0 {
+			return -1
+		}
+		pos := off + idx
+		lineStart := strings.LastIndexByte(s[:pos], '\n') + 1
+		if strings.Trim(s[lineStart:pos], " \t\r") == "" {
+			return pos
+		}
+		off = pos + len(openTag)
+	}
+}
+
 func agyExtractTag(s, tag string) string {
 	openTag := "<" + tag + ">"
 	closeTag := "</" + tag + ">"
+	if tag == "SYSTEM_MESSAGE" {
+		if i := agyStandaloneOpenTag(s, openTag); i >= 0 {
+			openEnd := i + len(openTag)
+			if j := strings.LastIndex(s[openEnd:], closeTag); j >= 0 {
+				return strings.TrimSpace(s[openEnd : openEnd+j])
+			}
+			return strings.TrimSpace(s[openEnd:])
+		}
+		if j := strings.LastIndex(s, closeTag); j >= 0 {
+			if i := strings.Index(s[:j], openTag); i >= 0 {
+				return strings.TrimSpace(s[i+len(openTag) : j])
+			}
+		}
+		return ""
+	}
 	if j := strings.Index(s, closeTag); j >= 0 {
 		// Use the last openTag before closeTag so an inline mention in a
-		// preamble (e.g. "The following is a <SYSTEM_MESSAGE> not actually sent
-		// by the user...") is skipped in favor of the actual tagged block.
+		// preamble is skipped in favor of the actual tagged block.
 		if i := strings.LastIndex(s[:j], openTag); i >= 0 {
 			return strings.TrimSpace(s[i+len(openTag) : j])
 		}
