@@ -10,6 +10,10 @@ export function isActiveHerdrStatus(status?: string): boolean {
   return status === 'working' || status === 'blocked' || status === 'done'
 }
 
+export function isAgyProgram(program?: string): boolean {
+  return !!program && /^(?:agy|antigravity)(?:[-_]|$)/i.test(program.trim())
+}
+
 /**
  * Picks the empty-state copy key when conversation status is 'none'.
  * Only shows the "Claude Code is starting / trust folder" prompt when the
@@ -32,6 +36,9 @@ export function convoNoneCopy(
   if (reason === 'no_agent' && agent?.program === 'claude') {
     if (isActiveHerdrStatus(agent.status)) return { key: 'convo.locating' }
     return { key: 'convo.claudeStarting' }
+  }
+  if (reason === 'no_agent' && (isAgyProgram(agent?.program) || isAgyProgram(bindAgent))) {
+    return { key: 'convo.locating' }
   }
   return { key: 'convo.noAgent' }
 }
@@ -95,6 +102,9 @@ export function composerUnboundCopyKey(
   if (status === 'none' && reason === 'no_agent') {
     if (agent?.program === 'claude') {
       return isActiveHerdrStatus(agent.status) ? 'agents.locatingSend' : 'agents.claudeStartingSend'
+    }
+    if (isAgyProgram(agent?.program)) {
+      return 'agents.locatingSend'
     }
     return 'agents.noAgentSend'
   }

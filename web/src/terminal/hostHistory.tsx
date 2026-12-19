@@ -6,9 +6,14 @@ import { getLang, t } from '../i18n'
 import { Dialog } from '../components/ui'
 
 // What the person sent before, as the host keeps it (Claude Code's
-// ~/.claude/history.jsonl, every project's): read a page at a time from the
-// latest, searched as it is read; one picked goes into the composer, not
-// sent. See the gateway's apiInputHistory.
+// ~/.claude/history.jsonl or Antigravity's ~/.gemini/antigravity-cli/history.jsonl,
+// every project's): read a page at a time from the latest, searched as it is
+// read; one picked goes into the composer, not sent. See the gateway's apiInputHistory.
+
+export function hostHistorySupported(agent?: string): boolean {
+  const kind = (agent ?? 'claude').trim().toLowerCase()
+  return kind === '' || kind === 'claude' || kind === 'agy'
+}
 
 type Item = { preview: string; text?: string; text_cut?: boolean; ts?: number; project?: string; pasted?: boolean }
 type Page = { items: Item[]; cursor?: number; fp?: string; skip?: string; skipped?: number; done: boolean }
@@ -23,7 +28,7 @@ const when = (ms?: number) => {
 }
 const base = (p?: string) => (p ? p.replace(/\/+$/, '').split('/').pop() || p : '')
 
-export function HostHistoryDialog({ sid, cwd, onPick, onClose }: { sid: string; cwd?: string; onPick: (text: string) => void; onClose: () => void }) {
+export function HostHistoryDialog({ sid, cwd, agent, onPick, onClose }: { sid: string; cwd?: string; agent?: string; onPick: (text: string) => void; onClose: () => void }) {
   const [q, setQ] = useState('')
   const [items, setItems] = useState<Item[]>([])
   const [next, setNext] = useState<Next | null>(null)
@@ -52,6 +57,7 @@ export function HostHistoryDialog({ sid, cwd, onPick, onClose }: { sid: string; 
       setSkipped(0)
     }
     const params = new URLSearchParams()
+    if (agent === 'agy') params.set('agent', 'agy')
     if (query) params.set('q', query)
     if (from) {
       params.set('cursor', String(from.cursor))
@@ -91,7 +97,7 @@ export function HostHistoryDialog({ sid, cwd, onPick, onClose }: { sid: string; 
     const tm = setTimeout(() => void load(q.trim().toLowerCase(), null, true), q ? 400 : 0)
     return () => clearTimeout(tm)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, sid])
+  }, [q, sid, agent])
   useEffect(() => () => asked.current.ctl?.abort(), [])
 
   const here = cwd?.replace(/\/+$/, '')

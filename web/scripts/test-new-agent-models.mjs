@@ -1353,27 +1353,28 @@ for (const [hostId, kind, refreshError, wantKey] of [
     dlg.unmount()
   }
 
-  // Finding 4: Antigravity/Devin without model must NOT render a visible <p id="new-agent-effort-hint" className="hint">;
+  // Finding 4: Devin without model must NOT render a visible <p id="new-agent-effort-hint" className="hint">;
   // instead show concise text inside disabled effort trigger and keep sr-only description for screen readers.
+  // (Antigravity now supports standalone --effort and keeps effort enabled.)
   {
-    const hostAgy = {
+    const hostDevin = {
       id: 306,
       name: 'box-306',
       capabilities: {
         herdr: 'installed',
-        agents: { claude: 'missing', codex: 'missing', devin: 'missing', opencode: 'missing', agy: 'installed' },
+        agents: { claude: 'missing', codex: 'missing', devin: 'installed', opencode: 'missing', agy: 'missing' },
         checked_at: nowSec - 10,
       },
     }
-    const dlg = mountDialog({ ...makeProps(306), initialHosts: [hostAgy] }, async (_m, path) => {
-      if (path === '/api/hosts') return [hostAgy]
+    const dlg = mountDialog({ ...makeProps(306), initialHosts: [hostDevin] }, async (_m, path) => {
+      if (path === '/api/hosts') return [hostDevin]
       if (path.includes('/agent-launch-info')) {
         return {
           models: {},
           preflight: {
             dir_ok: true,
             backend_ok: true,
-            agents: hostAgy.capabilities.agents,
+            agents: hostDevin.capabilities.agents,
             checked_at: nowSec,
           },
           inferred_from_config: true,

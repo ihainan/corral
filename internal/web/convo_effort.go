@@ -28,7 +28,13 @@ import (
 // name them.
 var effortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
+// agyEffortLevels: reasoning effort levels accepted by Antigravity CLI
+// (`--effort` and `/effort`), including "none" to disable thinking.
+var agyEffortLevels = []string{"none", "low", "medium", "high", "xhigh", "max"}
+
 func effortLevel(s string) int { return slices.Index(effortLevels, s) }
+
+func agyEffortLevelOK(s string) bool { return slices.Index(agyEffortLevels, s) >= 0 }
 
 const (
 	effortLines = 24 // (of the screen read after a step: the slider and what is under it)

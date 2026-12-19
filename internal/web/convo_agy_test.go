@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -577,5 +578,470 @@ func TestAgyDBErrorsAndBgCmdScan(t *testing.T) {
 	}
 	if !agyRunGone(all[1], got, 2, all) {
 		t.Fatalf("dead task t2 should be marked gone")
+	}
+}
+
+func TestAgyContextDividerTruecolorGreyAndBoxParity(t *testing.T) {
+	rule := strings.Repeat("─", 48)
+	ctxDiv14 := "────── 14% · 28k/200k ctx ──────────────"
+	ctxDiv18 := "────── 18% · 36k/200k ctx ──────────────"
+	ctxDiv1m := "── 5% · 50k/1m ctx ──"
+
+	// 1. Truecolor & colon-separated SGR grey placeholders count as empty.
+	truecolorPlaceholder := strings.Join([]string{
+		"● Done.",
+		ctxDiv14,
+		"> \x1b[38;2;128;128;128mType your message or @path/to/file\x1b[0m",
+		rule,
+	}, "\n")
+	if err := agyIdleInputColor(truecolorPlaceholder); err != nil {
+		t.Fatalf("truecolor grey placeholder = %v, want nil", err)
+	}
+	if _, ok := agyDraftText(truecolorPlaceholder); ok {
+		t.Fatalf("truecolor grey placeholder should not extract draft text")
+	}
+
+	colonTruecolor := strings.Join([]string{
+		ctxDiv1m,
+		"  ↑ 3 more lines",
+		"  📎 1 image(s) (24 KB)",
+		"  ⎿ Interrupted",
+		"> \x1b[38:2::132:130:128mType your message or @path/to/file\x1b[0m",
+		rule,
+	}, "\n")
+	if err := agyIdleInputColor(colonTruecolor); err != nil {
+		t.Fatalf("colon truecolor grey placeholder with aux headers = %v, want nil", err)
+	}
+
+	colon256 := strings.Join([]string{
+		ctxDiv14,
+		"> \x1b[38:5:244mAuto mode: Type a message\x1b[0m",
+		rule,
+	}, "\n")
+	if err := agyIdleInputColor(colon256); err != nil {
+		t.Fatalf("colon 256 grey placeholder = %v, want nil", err)
+	}
+
+	// 2. P0-2: Literal placeholder text typed by the user (non-grey) MUST trigger errDraft
+	//    and MUST NOT be stripped from agyBoxDigest!
+	sameWordsUserDraft := strings.Join([]string{
+		ctxDiv14,
+		"> \x1b[0mType your message or @path/to/file",
+		rule,
+	}, "\n")
+	if err := agyIdleInputColor(sameWordsUserDraft); !errors.Is(err, errDraft) {
+		t.Fatalf("non-grey literal placeholder text = %v, want errDraft", err)
+	}
+	if d, ok := agyDraftText(sameWordsUserDraft); !ok || d != "Type your message or @path/to/file" {
+		t.Fatalf("agyDraftText(sameWordsUserDraft) = (%q, %v), want literal text", d, ok)
+	}
+	brightRGBDraft := strings.Join([]string{
+		ctxDiv14,
+		"> \x1b[38;2;255;255;255mType your message or @path/to/file\x1b[0m",
+		rule,
+	}, "\n")
+	if err := agyIdleInputColor(brightRGBDraft); !errors.Is(err, errDraft) {
+		t.Fatalf("bright white RGB draft = %v, want errDraft", err)
+	}
+
+	// 3. contextDivider tick (14% -> 18%) produces identical digest for the same box,
+	//    while empty box vs user-typed placeholder text produce DISTINCT digests.
+	empty14 := strings.Join([]string{ctxDiv14, "> ", rule}, "\n")
+	empty18 := strings.Join([]string{ctxDiv18, "> ", rule}, "\n")
+	plainSameWords14 := strings.Join([]string{ctxDiv14, "> Type your message or @path/to/file", rule}, "\n")
+	plainSameWords18 := strings.Join([]string{ctxDiv18, "> Type your message or @path/to/file", rule}, "\n")
+	auxDraft := strings.Join([]string{ctxDiv1m, "  ↑ 2 more lines", "  📎 spec.png", "  ⎿ Interrupted", "> fix bug", rule}, "\n")
+
+	d14, ok1 := agyBoxDigest([]byte(empty14))
+	d18, ok2 := agyBoxDigest([]byte(empty18))
+	if !ok1 || !ok2 || d14 != d18 {
+		t.Fatalf("contextDivider empty box digests should match across ctx ticks: (%q,%v) vs (%q,%v)", d14, ok1, d18, ok2)
+	}
+	ds14, ok3 := agyBoxDigest([]byte(plainSameWords14))
+	ds18, ok4 := agyBoxDigest([]byte(plainSameWords18))
+	if !ok3 || !ok4 || ds14 != ds18 {
+		t.Fatalf("contextDivider draft box digests should match across ctx ticks: (%q,%v) vs (%q,%v)", ds14, ok3, ds18, ok4)
+	}
+	if ds14 == d14 {
+		t.Fatalf("P0-2 violation: user draft with placeholder text collided with empty box digest %q", d14)
+	}
+
+	// 4. Go agyBoxDigest vs POSIX awk agyBoxPipe parity across all cases.
+	if _, err := exec.LookPath("awk"); err == nil {
+		if _, err := exec.LookPath("sha256sum"); err == nil {
+			cases := map[string]struct {
+				scr     string
+				hasText bool
+			}{
+				"empty_ctx_divider": {scr: empty14, hasText: false},
+				"same_words_draft":  {scr: plainSameWords14, hasText: true},
+				"aux_headers_draft": {scr: auxDraft, hasText: true},
+				"plain_draft":       {scr: "Output\n" + rule + "\n> hello world\n" + rule + "\n", hasText: true},
+				"plain_empty_aux":   {scr: ctxDiv1m + "\n  ⎿ Interrupted\n>   \n" + rule + "\n", hasText: false},
+			}
+			for name, tc := range cases {
+				wantDig, ok := agyBoxDigest([]byte(tc.scr))
+				if !ok {
+					t.Fatalf("%s: agyBoxDigest ok=false", name)
+				}
+				cmd := exec.Command("sh", "-c", agyBoxPipe+" | sha256sum")
+				cmd.Stdin = strings.NewReader(tc.scr)
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("%s: agyBoxPipe err: %v", name, err)
+				}
+				gotDig := strings.Fields(string(out))[0]
+				if gotDig != wantDig {
+					t.Fatalf("%s: agyBoxPipe digest %q != Go agyBoxDigest %q", name, gotDig, wantDig)
+				}
+				// Verify agyBoxHasTextPipe parity with Go agyBoxHasText.
+				box, _ := agyBox([]byte(tc.scr))
+				if agyBoxHasText(box) != tc.hasText {
+					t.Fatalf("%s: agyBoxHasText = %v, want %v", name, agyBoxHasText(box), tc.hasText)
+				}
+				hasCmd := exec.Command("sh", "-c", agyBoxPipe+" | "+agyBoxHasTextPipe)
+				hasCmd.Stdin = strings.NewReader(tc.scr)
+				hasErr := hasCmd.Run()
+				if (hasErr == nil) != tc.hasText {
+					t.Fatalf("%s: agyBoxHasTextPipe exit0=%v, want %v", name, hasErr == nil, tc.hasText)
+				}
+			}
+		}
+	}
+}
+
+func TestAgyPickerAndActiveItemsAnchoredPrompts(t *testing.T) {
+	rule := strings.Repeat("─", 48)
+
+	// 1. Approval prompt pushed above >12 lines by ActiveItemsModel MUST still be detected.
+	var pushedLines []string
+	pushedLines = append(pushedLines,
+		"Requesting permission for:",
+		"Run this command?",
+		"  rm -rf build/",
+		"> 1. Allow once",
+		"  2. Allow always",
+		"  3. Deny",
+		"↑/↓ Navigate · enter Confirm · esc Skip",
+		rule,
+	)
+	for i := 1; i <= 14; i++ {
+		pushedLines = append(pushedLines, "● [00:12:34] Subagent worker running")
+	}
+	pushedLines = append(pushedLines,
+		"· 14 background tasks · /tasks",
+		"esc to cancel                                          auto · Gemini 4 Neon · high",
+	)
+	pushedPerm := strings.Join(pushedLines, "\n")
+	if err := agyIdleInputColor(pushedPerm); !errors.Is(err, errAgyAsks) {
+		t.Fatalf("permission pushed above ActiveItemsModel: got %v, want errAgyAsks", err)
+	}
+	if !agyScreenAsks(pushedPerm) {
+		t.Fatalf("agyScreenAsks(pushedPerm) = false, want true")
+	}
+
+	// 2. ask_question pushed above ActiveItemsModel MUST still be detected.
+	pushedQ := strings.Join([]string{
+		"Question 1/2",
+		"Which approach do you prefer?",
+		"> 1. Option A",
+		"  2. Option B",
+		"↑/↓ Navigate · enter Confirm · esc Skip",
+		rule,
+		"● [00:01:02] Background tests working",
+		"● [00:02:10] Lint check running",
+		"● [00:03:00] Build running",
+		"● [00:04:00] Docs sync running",
+		"● [00:05:00] Typecheck running",
+		"● [00:06:00] Benchmark running",
+		"● [00:07:00] Indexer running",
+		"● [00:08:00] Packager running",
+		"● [00:09:00] Scanner running",
+		"● [00:10:00] Verifier running",
+		"· 10 background tasks",
+		"esc to cancel                                          auto · Gemini 4 Neon · high",
+	}, "\n")
+	if err := agyIdleInputColor(pushedQ); !errors.Is(err, errAgyAsks) {
+		t.Fatalf("ask_question pushed above ActiveItemsModel: got %v, want errAgyAsks", err)
+	}
+
+	// 3. Interactive slash panels (/usage, /tasks, /model, /rewind) return errAgyPicker.
+	pickerScreens := []string{
+		"Model Usage\n  Gemini 4 Neon   14%\n\n↑/↓ scroll · esc to close\n",
+		"Background Tasks\n  1. pnpm test  running\n\n↑/↓ select · enter view · esc back\n",
+		"Rewind Conversation\n  Turn 3: refactor parser\n\n↑/↓ move · enter rewind · esc close\n",
+	}
+	for i, ps := range pickerScreens {
+		if err := agyIdleInputColor(ps); !errors.Is(err, errAgyPicker) {
+			t.Fatalf("picker screen %d: got %v, want errAgyPicker", i, err)
+		}
+		if agyScreenAsks(ps) {
+			t.Fatalf("picker screen %d must not report agyScreenAsks=true", i)
+		}
+	}
+
+	// 4. Plain working footer ("esc to cancel") must NOT be misclassified as picker.
+	workingOnly := "● Running (go test ./...) (ctrl+o to expand)\n⢿  Running command...\n" + rule + "\nesc to cancel   auto · Gemini 4 Neon · high\n"
+	if err := agyIdleInputColor(workingOnly); !errors.Is(err, errScreen) {
+		t.Fatalf("workingOnly = %v, want errScreen (not picker/asks)", err)
+	}
+}
+
+func TestAgyNonInterShellHelper(t *testing.T) {
+	if _, err := exec.LookPath("awk"); err != nil {
+		t.Skip("no awk")
+	}
+	runCheck := func(argv ...string) bool {
+		t.Helper()
+		raw := strings.Join(argv, "\x00") + "\x00"
+		// Run the exact awk body from agy_noninter() in agyFdsSh.
+		script := strings.Replace(agyFdsSh, `tr '\0' '\001' <"/proc/$1/cmdline" 2>/dev/null`, `tr '\0' '\001'`, 1)
+		cmd := exec.Command("sh", "-c", script+"\nagy_noninter 0\n")
+		cmd.Stdin = strings.NewReader(raw)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("agy_noninter(%v): %v", argv, err)
+		}
+		return strings.TrimSpace(string(out)) == "1"
+	}
+	for _, nonInter := range [][]string{
+		{"agy", "server", "status"},
+		{"agy", "usage"},
+		{"agy", "models"},
+		{"agy", "conversations", "list"},
+		{"agy", "agentview"},
+		{"agy", "login"},
+		{"agy", "logout"},
+		{"agy", "--hub"},
+		{"agy", "--hub-port", "4400", "--hub"},
+		{"agy", "--hub=true"},
+		{"agy", "-p", "hi"},
+		{"agy", "--model", "gemini-4-neon", "usage"},
+	} {
+		if !runCheck(nonInter...) {
+			t.Errorf("agy_noninter(%v) = false, want true", nonInter)
+		}
+	}
+	for _, inter := range [][]string{
+		{"agy"},
+		{"agy", "--mode", "auto", "--effort", "xhigh", "--sandbox"},
+		{"agy", "--model", "gemini-api:custom-v1", "--conversation", "11111111-2222-4333-8444-555555555555"},
+		{"agy", "-r", "11111111-2222-4333-8444-555555555555"},
+	} {
+		if runCheck(inter...) {
+			t.Errorf("agy_noninter(%v) = true, want false", inter)
+		}
+	}
+}
+
+func TestAgySFTP64ByteRewriteAnchor(t *testing.T) {
+	h := newHarness(t)
+	adm := h.admin()
+	root := t.TempDir()
+	srv := h.sshServer(root)
+
+	r := adm.do("POST", "/api/hosts", map[string]any{
+		"name": "agy-sftp", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, 201, "host")
+	hostID := int64(r.json()["id"].(float64))
+	r = adm.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, r, 201, "session")
+	sessID := r.json()["id"].(string)
+	uid := int64(adm.do("GET", "/api/me", nil).json()["id"].(float64))
+	sess, err := h.srv.terms.Get(uid, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(root, "transcript_full.jsonl")
+	line1 := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-20T01:00:00Z","content":"<USER_REQUEST>\nfirst turn original prompt with plenty of padding bytes\n</USER_REQUEST>"}` + "\n"
+	line2 := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-20T01:00:05Z","model":"gemini-4-neon-high","content":"first assistant reply with enough bytes for anchor"}` + "\n"
+	if err := os.WriteFile(logPath, []byte(line1+line2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &convoState{}
+	st.adopt("11111111-2222-4333-8444-555555555555", logPath, "agy", "")
+	if _, err := h.srv.readConvoWithCtx(context.Background(), sess, st, true); err != nil {
+		t.Fatalf("initial read: %v", err)
+	}
+	gen1 := st.gen
+	if st.agyHeadLen != agyAnchorBytes || st.agyTailLen != agyAnchorBytes {
+		t.Fatalf("anchors not populated: headLen=%d tailLen=%d", st.agyHeadLen, st.agyTailLen)
+	}
+	ents1 := st.parser.Since(0)
+	if len(ents1) != 2 {
+		t.Fatalf("initial entries = %d, want 2", len(ents1))
+	}
+
+	// Simulate in-place TranscriptAppender.Rewrite producing a LARGER file (so size >= prevOff)
+	// with different content at the old offset (same-second mtime too).
+	rw1 := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-20T01:01:00Z","content":"<USER_REQUEST>\nrewritten prompt after /rewind with totally different bytes\n</USER_REQUEST>"}` + "\n"
+	rw2 := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-20T01:01:05Z","model":"gemini-4-neon-high","content":"rewritten reply after compact or rewind that is longer than before"}` + "\n"
+	rw3 := `{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-20T01:01:10Z","content":"<USER_REQUEST>\nthird turn after rewrite\n</USER_REQUEST>"}` + "\n"
+	if err := os.WriteFile(logPath, []byte(rw1+rw2+rw3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.srv.readConvoWithCtx(context.Background(), sess, st, true); err != nil {
+		t.Fatalf("read after rewrite: %v", err)
+	}
+	if st.gen == gen1 {
+		t.Fatalf("expected st.gen to bump on in-place Rewrite detection, stayed %d", gen1)
+	}
+	ents2 := st.parser.Since(0)
+	if len(ents2) != 3 {
+		t.Fatalf("entries after rewrite = %d, want 3 (clean full replay)", len(ents2))
+	}
+	if got := ents2[0].Parts[0].Text; !strings.Contains(got, "rewritten prompt") {
+		t.Fatalf("entry[0] = %q, want rewritten prompt", got)
+	}
+	if got := ents2[2].Parts[0].Text; got != "third turn after rewrite" {
+		t.Fatalf("entry[2] = %q, want third turn after rewrite", got)
+	}
+
+	// Simulate same-size in-place Rewrite within the same second (ModTime equal, size equal,
+	// different content).
+	gen2 := st.gen
+	origBytes := []byte(rw1 + rw2 + rw3)
+	sameSizeBytes := []byte(strings.Replace(string(origBytes), "third turn after rewrite", "FINAL turn after rewrite", 1))
+	if len(sameSizeBytes) != len(origBytes) {
+		t.Fatalf("test setup: lengths differ %d vs %d", len(sameSizeBytes), len(origBytes))
+	}
+	if err := os.WriteFile(logPath, sameSizeBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.srv.readConvoWithCtx(context.Background(), sess, st, true); err != nil {
+		t.Fatalf("read after same-size rewrite: %v", err)
+	}
+	if st.gen == gen2 {
+		t.Fatalf("expected st.gen to bump on same-size in-place Rewrite")
+	}
+	ents3 := st.parser.Since(0)
+	if len(ents3) != 3 || ents3[2].Parts[0].Text != "FINAL turn after rewrite" {
+		t.Fatalf("entries after same-size rewrite = %+v", ents3)
+	}
+
+	// Simulate readOlderCtx pagination cursor fingerprint mismatch after in-place Rewrite:
+	// set st.from to the start of rw3 with its recorded anchor, then overwrite the file.
+	st.from = int64(len(rw1) + len(rw2))
+	st.older = true
+	st.updateAgyFrom([]byte(rw3))
+	gen3 := st.gen
+	rewound := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-20T01:02:00Z","content":"<USER_REQUEST>\nfresh timeline after rewind\n</USER_REQUEST>"}` + "\n"
+	// Make it at least as long as st.from + 64 so a naive length-only check would NOT catch it!
+	pad := strings.Repeat("x", len(rw1)+len(rw2)+128)
+	rewoundBig := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-20T01:02:00Z","content":"<USER_REQUEST>\n` + pad + `\n</USER_REQUEST>"}` + "\n" + rewound
+	if err := os.WriteFile(logPath, []byte(rewoundBig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.readOlderCtx(context.Background(), sess, st); err != nil {
+		t.Fatalf("readOlderCtx after rewrite: %v", err)
+	}
+	if st.gen == gen3 {
+		t.Fatalf("expected readOlderCtx to bump st.gen and replay cleanly on anchor mismatch")
+	}
+	ents4 := st.parser.Since(0)
+	if len(ents4) != 2 || ents4[1].Parts[0].Text != "fresh timeline after rewind" {
+		t.Fatalf("entries after readOlderCtx rewrite replay = %+v", ents4)
+	}
+}
+
+func TestAgyInputHistoryAndComplete(t *testing.T) {
+	// 1. histItemOf falls back to rec.Workspace when rec.Project is empty.
+	agyLine := []byte(`{"display":"check build status","timestamp":1760000000123,"workspace":"/home/alice/proj/demo","conversationId":"11111111-2222-4333-8444-555555555555"}`)
+	it, ok := histItemOf(agyLine, "")
+	if !ok || it.Text != "check build status" || it.TS != 1760000000123 || it.Project != "/home/alice/proj/demo" {
+		t.Fatalf("histItemOf(agy) = (%+v, %v)", it, ok)
+	}
+	if _, ok := histItemOf(agyLine, "missing"); ok {
+		t.Fatalf("histItemOf should filter non-matching query")
+	}
+
+	// 2. apiInputHistory?agent=agy reads ~/.gemini/antigravity-cli/history.jsonl and rejects symlinks.
+	h := newHarness(t)
+	adm := h.admin()
+	root := t.TempDir()
+	srv := h.sshServer(root)
+	r := adm.do("POST", "/api/hosts", map[string]any{
+		"name": "hist-host", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass",
+	})
+	mustStatus(t, r, 201, "host")
+	hostID := int64(r.json()["id"].(float64))
+	r = adm.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, r, 201, "session")
+	sessID := r.json()["id"].(string)
+
+	agyDir := filepath.Join(root, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	histFile := filepath.Join(agyDir, "history.jsonl")
+	if err := os.WriteFile(histFile, append(agyLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hr := adm.do("GET", "/api/sessions/"+sessID+"/input-history?agent=agy", nil)
+	mustStatus(t, hr, 200, "agy input history")
+	items, _ := hr.json()["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("agy input-history items = %+v, want 1", hr.json())
+	}
+	first := items[0].(map[string]any)
+	if first["text"] != "check build status" || first["project"] != "/home/alice/proj/demo" {
+		t.Fatalf("first item = %+v", first)
+	}
+
+	// Unknown agent rejected with 400.
+	bad := adm.do("GET", "/api/sessions/"+sessID+"/input-history?agent=unknown", nil)
+	mustStatus(t, bad, 400, "unsupported agent")
+
+	// Symlink history.jsonl must be refused (treated as absent, never followed).
+	if err := os.Remove(histFile); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(root, "secret.jsonl")
+	_ = os.WriteFile(secret, append(agyLine, '\n'), 0o600)
+	if err := os.Symlink(secret, histFile); err != nil {
+		t.Fatal(err)
+	}
+	symResp := adm.do("GET", "/api/sessions/"+sessID+"/input-history?agent=agy", nil)
+	mustStatus(t, symResp, 200, "symlink refused as absent")
+	symItems, _ := symResp.json()["items"].([]any)
+	if len(symItems) != 0 {
+		t.Fatalf("symlink history must not be followed, got %+v", symItems)
+	}
+
+	// 3. parseComplete accepts agy skills and deduplicates identical (agent, name) pairs.
+	rawComp := strings.Join([]string{
+		"/home/alice/proj",
+		"agy /run-workflow",
+		"agy /run-workflow",
+		"agy /agent-handoff",
+		"claude /commit",
+		completeMarker,
+		"main.go",
+	}, "\x00") + "\x00"
+	cl := parseComplete(rawComp)
+	if len(cl.Commands) != 3 {
+		t.Fatalf("parseComplete commands = %+v, want 3 deduplicated entries", cl.Commands)
+	}
+	if cl.Commands[0].Agent != "agy" || cl.Commands[0].Name != "/run-workflow" ||
+		cl.Commands[1].Agent != "agy" || cl.Commands[1].Name != "/agent-handoff" {
+		t.Fatalf("unexpected agy commands = %+v", cl.Commands)
+	}
+	cmdStr := completeCommand("/tmp")
+	for _, want := range []string{
+		".gemini/antigravity-cli/builtin/skills/*/",
+		".gemini/config/skills/*/",
+		".agents/skills/*/",
+		".agent/skills/*/",
+		"agy /%s",
+	} {
+		if !strings.Contains(cmdStr, want) {
+			t.Errorf("completeCommand missing %q", want)
+		}
 	}
 }

@@ -2848,12 +2848,23 @@ type convoState struct {
 	// (An Antigravity CLI conversation: last read of step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db.)
 	agyDBAt     time.Time
 	agyDBMinIdx int
-	offset      int64 // read up to here
-	size        int64 // the log's size when last looked at
-	mtime       time.Time
-	grewAt      time.Time // when the log last grew, as this gateway saw it (at first, its own time of writing)
-	older       bool      // the log has more before what was read
-	from        int64     // where in the log the first line read begins (-1 until a first line is whole)
+	// (An Antigravity CLI transcript: 64-byte content anchors detecting
+	// in-place TranscriptAppender.Rewrite when SFTP Stat().Sys() is nil and
+	// ModTime() has only second-level resolution.)
+	agyHeadAnchor [32]byte
+	agyHeadLen    int
+	agyTailAnchor [32]byte
+	agyTailOff    int64
+	agyTailLen    int
+	agyTailBuf    []byte
+	agyFromAnchor [32]byte
+	agyFromLen    int
+	offset        int64 // read up to here
+	size          int64 // the log's size when last looked at
+	mtime         time.Time
+	grewAt        time.Time // when the log last grew, as this gateway saw it (at first, its own time of writing)
+	older         bool      // the log has more before what was read
+	from          int64     // where in the log the first line read begins (-1 until a first line is whole)
 	// olderLog: the log what came before is read from, where it is not log
 	// (a Codex conversation rewound: the log before, from where the one
 	// after goes on: convo_codex_chain.go); olderBase: that log's base (to
@@ -5090,6 +5101,7 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 		st.olderLog, st.olderChecked, st.hops, st.olderSeen, st.chainStart = "", false, 0, nil, false
 		st.grewAt = time.Time{} // (another log's: its own, from its first look)
 		st.agyDBAt, st.agyDBMinIdx = time.Time{}, 0
+		st.clearAgyAnchors()
 		st.long, st.strip, st.ocCursor, st.ocCursorK, st.ocCursorID = nil, b64Strip{}, 0, 0, ""
 		st.dvTip = 0
 		st.dvLastLiveCanceled = false
@@ -5103,6 +5115,84 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 	if st.parser != nil && st.bind != nil {
 		st.parser.QueueSince(st.bind.started)
 	}
+}
+
+const agyAnchorBytes = 64
+
+func (st *convoState) clearAgyAnchors() {
+	st.agyHeadAnchor = [32]byte{}
+	st.agyHeadLen = 0
+	st.agyTailAnchor = [32]byte{}
+	st.agyTailOff = 0
+	st.agyTailLen = 0
+	st.agyTailBuf = nil
+	st.agyFromAnchor = [32]byte{}
+	st.agyFromLen = 0
+}
+
+func (st *convoState) resetForLogRewrite() {
+	st.gen = convoGens.Add(1)
+	st.parser = st.newParser()
+	if st.lineage != nil {
+		st.lineage.Reset()
+	}
+	st.offset, st.older, st.skipping, st.from = 0, codexChains(st), false, 0
+	st.olderLog, st.olderChecked, st.hops, st.olderSeen, st.chainStart = "", false, 0, nil, false
+	st.long, st.strip = nil, b64Strip{}
+	st.clearAgyAnchors()
+	if st.bind != nil {
+		st.parser.QueueSince(st.bind.started) // (as locateConvo says it)
+	}
+}
+
+func (st *convoState) updateAgyHead(buf []byte) {
+	if len(buf) == 0 {
+		return
+	}
+	n := min(len(buf), agyAnchorBytes)
+	if n > st.agyHeadLen {
+		st.agyHeadAnchor = sha256.Sum256(buf[:n])
+		st.agyHeadLen = n
+	}
+}
+
+func (st *convoState) updateAgyFrom(buf []byte) {
+	if len(buf) == 0 {
+		st.agyFromAnchor = [32]byte{}
+		st.agyFromLen = 0
+		return
+	}
+	n := min(len(buf), agyAnchorBytes)
+	st.agyFromAnchor = sha256.Sum256(buf[:n])
+	st.agyFromLen = n
+}
+
+func (st *convoState) updateAgyTail(prevOffset int64, consumed []byte, newOffset int64) {
+	if newOffset <= 0 {
+		st.agyTailAnchor = [32]byte{}
+		st.agyTailOff = 0
+		st.agyTailLen = 0
+		st.agyTailBuf = nil
+		return
+	}
+	if len(consumed) >= agyAnchorBytes {
+		st.agyTailBuf = append(st.agyTailBuf[:0], consumed[len(consumed)-agyAnchorBytes:]...)
+	} else if prevOffset == st.agyTailOff+int64(st.agyTailLen) {
+		combined := make([]byte, 0, len(st.agyTailBuf)+len(consumed))
+		combined = append(combined, st.agyTailBuf...)
+		combined = append(combined, consumed...)
+		if len(combined) > agyAnchorBytes {
+			combined = combined[len(combined)-agyAnchorBytes:]
+		}
+		st.agyTailBuf = append(st.agyTailBuf[:0], combined...)
+	} else if len(consumed) > 0 {
+		st.agyTailBuf = append(st.agyTailBuf[:0], consumed...)
+	} else {
+		return
+	}
+	st.agyTailLen = len(st.agyTailBuf)
+	st.agyTailOff = newOffset - int64(st.agyTailLen)
+	st.agyTailAnchor = sha256.Sum256(st.agyTailBuf)
 }
 
 // readConvo reads what the log gained since the last read: from the end at
@@ -5161,22 +5251,13 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			return err
 		}
 		size := fi.Size()
-		if size == st.size && fi.ModTime().Equal(st.mtime) && !st.more {
+		sameStat := size == st.size && fi.ModTime().Equal(st.mtime) && !st.more
+		if sameStat && !(st.agent == "agy" && st.agyTailLen > 0 && time.Since(fi.ModTime()) <= 2*time.Second) {
 			return nil
 		}
 		wasIncremental := st.size >= 0 && !st.more
 		if size < st.offset || size < st.size {
-			st.gen = convoGens.Add(1)
-			st.parser = st.newParser()
-			if st.lineage != nil {
-				st.lineage.Reset()
-			}
-			st.offset, st.older, st.skipping, st.from = 0, codexChains(st), false, 0
-			st.olderLog, st.olderChecked, st.hops, st.olderSeen, st.chainStart = "", false, 0, nil, false
-			st.long, st.strip = nil, b64Strip{}
-			if st.bind != nil {
-				st.parser.QueueSince(st.bind.started) // (as locateConvo says it)
-			}
+			st.resetForLogRewrite()
 		}
 		limit := int64(convoStep)
 		if st.size < 0 { // first read: the end of a long log
@@ -5194,6 +5275,7 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 					st.lookEarlierTitle(sess, st.offset+convoTitleSlack)
 				} else if ag, ok := st.parser.(*convo.Agy); ok && !st.sub {
 					if head, herr := c.ReadRange(st.log, 0, 16<<10); herr == nil {
+						st.updateAgyHead(head)
 						tmp := convo.NewAgy()
 						tmp.Feed(head)
 						ag.SetTitle(tmp.Title())
@@ -5208,9 +5290,59 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			}
 		}
 		n := min(size-st.offset, limit)
-		data, err := c.ReadRange(st.log, st.offset, int(n))
-		if err != nil {
-			return err
+		var data []byte
+		if st.agent == "agy" && st.size >= 0 && st.offset > 0 && st.agyTailLen > 0 && size >= st.offset {
+			// Combine the 64-byte tail anchor verification with the incremental
+			// read in one SFTP ReadRange call (zero extra round-trips).
+			anchorOff := st.agyTailOff
+			anchorLen := int(st.offset - anchorOff)
+			raw, rerr := c.ReadRange(st.log, anchorOff, anchorLen+int(n))
+			if rerr != nil {
+				return rerr
+			}
+			mismatch := len(raw) < anchorLen || sha256.Sum256(raw[:anchorLen]) != st.agyTailAnchor
+			if !mismatch && st.agyHeadLen > 0 {
+				if anchorOff == 0 {
+					if len(raw) < st.agyHeadLen || sha256.Sum256(raw[:st.agyHeadLen]) != st.agyHeadAnchor {
+						mismatch = true
+					}
+				} else if size == st.size {
+					// Same-size file (possible in-place TranscriptAppender.Rewrite
+					// whose tail happened to match): verify the first <=64 bytes too.
+					head, herr := c.ReadRange(st.log, 0, st.agyHeadLen)
+					if herr != nil {
+						return herr
+					}
+					if len(head) < st.agyHeadLen || sha256.Sum256(head) != st.agyHeadAnchor {
+						mismatch = true
+					}
+				}
+			}
+			if mismatch {
+				st.resetForLogRewrite()
+				n = min(size, limit)
+				data, err = c.ReadRange(st.log, 0, int(n))
+				if err != nil {
+					return err
+				}
+				st.updateAgyHead(data)
+			} else {
+				if anchorOff == 0 {
+					st.updateAgyHead(raw)
+				}
+				if sameStat {
+					return nil
+				}
+				data = raw[anchorLen:]
+			}
+		} else {
+			data, err = c.ReadRange(st.log, st.offset, int(n))
+			if err != nil {
+				return err
+			}
+			if st.agent == "agy" && st.offset == 0 {
+				st.updateAgyHead(data)
+			}
 		}
 		if st.size < 0 || st.grewAt.IsZero() {
 			// (The first look: when it was last written, by the host's clock,
@@ -5225,17 +5357,26 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 		}
 		st.size, st.mtime = size, fi.ModTime()
 		st.more = st.offset+int64(len(data)) < size
+		prevOffset := st.offset
 		pos := 0
 		if st.skipping { // (the rest of a line begun before what was read)
 			i := bytes.IndexByte(data, '\n')
 			if i < 0 {
 				st.offset += int64(len(data))
+				if st.agent == "agy" {
+					st.updateAgyTail(prevOffset, data, st.offset)
+				}
 				return nil
 			}
 			pos, st.skipping = i+1, false
 			if st.from < 0 {
 				st.from = st.offset + int64(pos) // (the first whole line read)
+				if st.agent == "agy" {
+					st.updateAgyFrom(data[pos:])
+				}
 			}
+		} else if st.agent == "agy" && st.from == 0 && st.agyFromLen == 0 && prevOffset == 0 && len(data) > 0 {
+			st.updateAgyFrom(data)
 		}
 		// A line longer than a whole read (a message with images, whose data
 		// is in it): read on with the images' data left out, and taken in
@@ -5245,6 +5386,9 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			if i < 0 {
 				st.long = st.strip.write(st.long, data[pos:])
 				st.offset += int64(len(data))
+				if st.agent == "agy" {
+					st.updateAgyTail(prevOffset, data, st.offset)
+				}
 				if len(st.long) > convoLongMax {
 					st.long, st.strip, st.skipping = nil, b64Strip{}, true
 				}
@@ -5265,11 +5409,20 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			st.parser.Feed(chunk)
 			s.feedConvoLineage(sess, st, chunk)
 			st.offset += int64(pos + end + 1)
+			if st.agent == "agy" {
+				st.updateAgyTail(prevOffset, data[:pos+end+1], st.offset)
+			}
 		case int64(len(data)-pos) >= limit:
 			st.long = st.strip.write(make([]byte, 0, 64<<10), data[pos:])
 			st.offset += int64(len(data))
+			if st.agent == "agy" {
+				st.updateAgyTail(prevOffset, data, st.offset)
+			}
 		default:
 			st.offset += int64(pos) // (the last line is still being written)
+			if st.agent == "agy" && pos > 0 {
+				st.updateAgyTail(prevOffset, data[:pos], st.offset)
+			}
 		}
 		if pi, ok := st.parser.(*convo.Pi); ok && pi.BranchSwitched() {
 			if !wasIncremental && st.from == 0 {
@@ -5433,12 +5586,62 @@ func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st 
 			}
 		}
 		start := max(0, st.from-convoOlderStep)
-		data, err := c.ReadRange(log, start, int(st.from-start))
-		if err != nil {
-			return err
-		}
-		if int64(len(data)) != st.from-start {
-			return errors.New("the log changed under the read") // (shortened: read again from the end next)
+		wantLen := int(st.from - start)
+		var data []byte
+		var err error
+		if st.agent == "agy" && st.agyFromLen > 0 {
+			raw, rerr := c.ReadRange(log, start, wantLen+st.agyFromLen)
+			if rerr != nil {
+				return rerr
+			}
+			mismatch := len(raw) < wantLen+st.agyFromLen || sha256.Sum256(raw[wantLen:wantLen+st.agyFromLen]) != st.agyFromAnchor
+			if !mismatch && start == 0 && st.agyHeadLen > 0 {
+				if len(raw) < st.agyHeadLen || sha256.Sum256(raw[:st.agyHeadLen]) != st.agyHeadAnchor {
+					mismatch = true
+				}
+			}
+			if mismatch {
+				// TranscriptAppender.Rewrite invalidated the pagination cursor:
+				// reset state and replay cleanly from offset 0 so callers get a
+				// fresh generation without torn JSON lines or stale entries.
+				st.resetForLogRewrite()
+				fi, serr := c.Stat(log)
+				if serr != nil {
+					st.size = -1
+					return errLogChanged
+				}
+				fsize := fi.Size()
+				rn := min(fsize, int64(convoTail))
+				rdata, rerr2 := c.ReadRange(log, 0, int(rn))
+				if rerr2 != nil {
+					st.size = -1
+					return rerr2
+				}
+				st.size, st.mtime = fsize, fi.ModTime()
+				st.updateAgyHead(rdata)
+				st.updateAgyFrom(rdata)
+				if rend := bytes.LastIndexByte(rdata, '\n'); rend >= 0 {
+					st.parser.Feed(rdata[:rend+1])
+					s.feedConvoLineage(sess, st, rdata[:rend+1])
+					st.offset = int64(rend + 1)
+					st.updateAgyTail(0, rdata[:rend+1], st.offset)
+				} else if int64(len(rdata)) >= int64(convoTail) {
+					st.long = st.strip.write(make([]byte, 0, 64<<10), rdata)
+					st.offset = int64(len(rdata))
+					st.updateAgyTail(0, rdata, st.offset)
+				}
+				st.more = st.offset < fsize
+				return nil
+			}
+			data = raw[:wantLen]
+		} else {
+			data, err = c.ReadRange(log, start, wantLen)
+			if err != nil {
+				return err
+			}
+			if int64(len(data)) != st.from-start {
+				return errors.New("the log changed under the read") // (shortened: read again from the end next)
+			}
 		}
 		if st.olderLog != "" && !st.olderChecked {
 			// (The log before, where the one after goes on from it: a whole
@@ -5489,6 +5692,9 @@ func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st 
 					st.parser.Prepend(o)
 				}
 				st.from = from
+				if st.agent == "agy" && line != nil {
+					st.updateAgyFrom(line)
+				}
 				st.older = st.from > 0 || codexChains(st)
 				return nil
 			}
@@ -5498,6 +5704,9 @@ func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st 
 		o.Feed(data[pos:])
 		st.parser.Prepend(o)
 		st.from = start + int64(pos)
+		if st.agent == "agy" {
+			st.updateAgyFrom(data[pos:])
+		}
 		st.older = st.from > 0 || codexChains(st)
 		return nil
 	})
@@ -6098,11 +6307,14 @@ case $gate in
   oreply:*) ocreply=1 gate=${gate#o} ;;
 esac
 # ("afree:<sha256>": a message or command to agy — input box present and
-# unchanged; "amode": input box present for Shift+Tab / Enter;
-# "areply:*" is disabled — approvals must be handled in the terminal.)
+# unchanged; "abox:<sha256>": send/clear an unsent draft in agy's input box —
+# box present, non-empty, and unchanged; "amode": input box present for
+# Shift+Tab / Enter; "areply:*" is disabled — approvals must be handled in the
+# terminal.)
 agy=
 case $gate in
   afree:*) agy=${gate#afree:} gate=free ;;
+  abox:*) agy=${gate#abox:} gate=abox ;;
   amode) agy=present gate=free ;;
   areply:*) exit 28 ;;
 esac
@@ -6499,6 +6711,10 @@ waiting() {
     [ -n "$box" ] || return 0
     if [ "$agy" = present ]; then
       st=idle
+      return 0
+    fi
+    if [ "$gate" = abox ] && ! printf '%s\n' "$box" | AGYBOXHASTEXTPIPE 2>/dev/null; then
+      st=draft
       return 0
     fi
     command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
@@ -6990,6 +7206,7 @@ if [ -n "$gate" ]; then
   waiting
   case $gate in
   free|enter) [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11; [ "$st" = draft ] && exit 17 ;;
+  abox) [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11; [ "$st" = idle ] || exit 10 ;;
   # (Stop, Claude Code's: whatever its session file says — only who has
   # its box, owned below: a subagent's shown, Escape would stop that one.)
   stop) ;;
@@ -7417,6 +7634,7 @@ fi`
 	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", countdownPipe)
 	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)                 // (see convo_opencode_input.go)
 	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)               // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", agyBoxHasTextPipe) // (see convo_agy_input.go)
 	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)              // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "DVSELPIPE", devinApprovalSelectedPipe) // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", replyDigitCheckPipe)  // (see convo_reply.go)
@@ -8454,10 +8672,10 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// refused: its screen, and keys pressed there only on the screen shown —
 	// the "look" gate, whoever's the screen is.)
 	agyScreen := front.agent == "agy" && sess.CurrentPersistence() == "tmux" && what == "screen"
-	agyCommand := front.agent == "agy" && what == "command" && (text == "/compact" || text == "/clear")
+	agyCommand := front.agent == "agy" && what == "command" && (text == "/compact" || text == "/clear" || strings.HasPrefix(text, "/rename "))
 	agyMode := front.agent == "agy" && what == "mode" && agyModes[b.Mode]
 	agyModel := front.agent == "agy" && (what == "models" || what == "model" || what == "effort")
-	agyLook := front.agent == "agy" && (what == "sent_missing" || what == "sent_enter" || what == "send_now")
+	agyLook := front.agent == "agy" && (what == "sent_missing" || what == "sent_enter" || what == "send_now" || what == "box_draft")
 	ocMode := front.agent == "opencode" && what == "mode" && ocModes[b.Mode]
 	ocModel := front.agent == "opencode" && (what == "models" || what == "model" || what == "effort")
 	ocScreen := front.agent == "opencode" && what == "screen" && (sess.CurrentPersistence() == "tmux" || s.screenMatchV2On())
@@ -8486,7 +8704,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid effort level")
 		return
 	}
-	if what == "effort" && (b.Effort == "none" || b.Effort == "minimal") && front.agent != "opencode" && front.agent != "devin" {
+	if what == "effort" && ((b.Effort == "minimal" && front.agent != "opencode" && front.agent != "devin") || (b.Effort == "none" && front.agent != "opencode" && front.agent != "devin" && front.agent != "agy")) {
 		reason = "bad_request"
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid effort level")
 		return
@@ -8586,7 +8804,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		return
 	}
 	if what == "box_draft" {
-		if front.agent != "claude" && front.agent != "codex" {
+		if front.agent != "claude" && front.agent != "codex" && front.agent != "agy" {
 			outcome, reason = "refused", "unsupported"
 			writeError(w, http.StatusConflict, "unsupported", "not for this agent")
 			return
@@ -9641,8 +9859,17 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		case errors.Is(err, errAgyAsks):
 			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
 			return
+		case errors.Is(err, errAgyPicker):
+			refuse(http.StatusConflict, "picker", "an interactive panel is open in the terminal")
+			return
 		case errors.Is(err, errDraft):
-			refuse(http.StatusConflict, "draft", err.Error())
+			ended.Done()
+			reason = "draft"
+			if d, ok := agyDraftText(string(res.Out)); ok && boxed && box != "" {
+				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{"draft": clip(d, 200), "digest": box})
+			} else {
+				writeError(w, http.StatusConflict, "draft", err.Error())
+			}
 			return
 		case err != nil || !boxed:
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")

@@ -82,6 +82,7 @@ func histItemOf(line []byte, q string) (histItem, bool) {
 		Display   string `json:"display"`
 		Timestamp int64  `json:"timestamp"`
 		Project   string `json:"project"`
+		Workspace string `json:"workspace"`
 	}
 	if json.Unmarshal(line, &rec) != nil || rec.Display == "" {
 		return histItem{}, false
@@ -89,7 +90,11 @@ func histItemOf(line []byte, q string) (histItem, bool) {
 	if q != "" && !strings.Contains(strings.ToLower(rec.Display), q) {
 		return histItem{}, false
 	}
-	it := histItem{Preview: clipRunes(rec.Display, histPreview), TS: rec.Timestamp, Project: clipBytes(rec.Project, histProjMax), Pasted: pastedRef.MatchString(rec.Display)}
+	proj := rec.Project
+	if proj == "" {
+		proj = rec.Workspace
+	}
+	it := histItem{Preview: clipRunes(rec.Display, histPreview), TS: rec.Timestamp, Project: clipBytes(proj, histProjMax), Pasted: pastedRef.MatchString(rec.Display)}
 	if len(rec.Display) <= histTextMax {
 		it.Text = rec.Display
 	} else {
@@ -246,13 +251,43 @@ func (h *histLocks) of(id string) chan struct{} {
 	return c
 }
 
-// GET /api/sessions/{id}/input-history?q=&cursor=&fp=&skip=
+// GET /api/sessions/{id}/input-history?agent=&q=&cursor=&fp=&skip=
 func (s *Server) apiInputHistory(w http.ResponseWriter, r *http.Request) {
 	sess, ok := s.runningSession(w, r)
 	if !ok {
 		return
 	}
 	qs := r.URL.Query()
+	agentKey := strings.ToLower(strings.TrimSpace(qs.Get("agent")))
+	if agentKey == "" {
+		agentKey = "claude"
+	}
+	var relSteps []struct {
+		seg   string
+		isDir bool
+	}
+	switch agentKey {
+	case "claude":
+		relSteps = []struct {
+			seg   string
+			isDir bool
+		}{
+			{"/.claude", true},
+			{"/history.jsonl", false},
+		}
+	case "agy":
+		relSteps = []struct {
+			seg   string
+			isDir bool
+		}{
+			{"/.gemini", true},
+			{"/antigravity-cli", true},
+			{"/history.jsonl", false},
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "bad_request", "unsupported agent history")
+		return
+	}
 	q := strings.ToLower(qs.Get("q"))
 	if len(q) > 500 {
 		writeError(w, http.StatusBadRequest, "bad_request", "the search is too long")
@@ -275,7 +310,7 @@ func (s *Server) apiInputHistory(w http.ResponseWriter, r *http.Request) {
 	deadline := time.Now().Add(histTimeLimit)
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
-	lock := s.histLocks.of(sess.ID)
+	lock := s.histLocks.of(sess.ID + ":" + agentKey)
 	select {
 	case lock <- struct{}{}:
 	case <-ctx.Done():
@@ -302,11 +337,9 @@ func (s *Server) apiInputHistory(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return err
 			}
-			p := home + "/.claude"
-			for i, want := range []bool{true, false} {
-				if i == 1 {
-					p += "/history.jsonl"
-				}
+			p := home
+			for _, step := range relSteps {
+				p += step.seg
 				fi, err := c.Lstat(p)
 				if errors.Is(err, fs.ErrNotExist) {
 					mu.Lock()
@@ -317,13 +350,13 @@ func (s *Server) apiInputHistory(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return err
 				}
-				if fi.Mode()&fs.ModeSymlink != 0 || want && !fi.IsDir() || !want && !fi.Mode().IsRegular() {
+				if fi.Mode()&fs.ModeSymlink != 0 || step.isDir && !fi.IsDir() || !step.isDir && !fi.Mode().IsRegular() {
 					mu.Lock()
 					absent = true // (not followed: a link, or not a plain file, is no history)
 					mu.Unlock()
 					return nil
 				}
-				if !want {
+				if !step.isDir {
 					size := fi.Size()
 					if st.Cursor < 0 {
 						st.Cursor = size

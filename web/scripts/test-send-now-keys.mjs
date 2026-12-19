@@ -87,11 +87,16 @@ assert.equal(composerEnterAction({ ...baseComp, ctrlKey: true, hasDraft: false, 
 assert.equal(composerEnterAction({ ...baseComp, ctrlKey: true, hasDraft: false, hasQueuedMine: false }), 'send')
 // Do not trigger sendNowQueued while a file upload is in progress
 assert.equal(composerEnterAction({ ...baseComp, ctrlKey: true, hasDraft: false, hasUpload: true, hasQueuedMine: true }), 'send')
-// Antigravity: with draft -> sendNow; empty even with queued -> keeps original 'send'
+// Antigravity: with draft -> sendNow; empty with queued -> sendNowQueued (flush queued messages)
 assert.equal(composerEnterAction({ ...baseComp, agent: 'agy', ctrlKey: true, hasDraft: true }), 'sendNow')
-assert.equal(composerEnterAction({ ...baseComp, agent: 'agy', ctrlKey: true, hasDraft: false, hasQueuedMine: true }), 'send')
-// Antigravity Alt+M still works
+assert.equal(composerEnterAction({ ...baseComp, agent: 'agy', ctrlKey: true, hasDraft: false, hasQueuedMine: true }), 'sendNowQueued')
+assert.equal(composerEnterAction({ ...baseComp, agent: 'agy', ctrlKey: true, hasDraft: false, hasQueuedMine: false }), 'send')
+// Antigravity Alt+M works by key and by physical e.code === 'KeyM' (macOS Option+M produces 'µ'),
+// and flushes queued messages when empty.
 assert.equal(composerEnterAction({ ...baseComp, agent: 'agy', key: 'm', altKey: true, hasDraft: true }), 'sendNow')
+assert.equal(composerEnterAction({ ...baseComp, agent: 'agy', key: 'µ', code: 'KeyM', altKey: true, isMac: true, hasDraft: true }), 'sendNow')
+assert.equal(composerEnterAction({ ...baseComp, agent: 'agy', key: 'µ', code: 'KeyM', altKey: true, isMac: true, hasDraft: false, hasQueuedMine: true }), 'sendNowQueued')
+assert.equal(composerEnterAction({ ...baseComp, agent: 'agy', key: 'µ', code: 'KeyM', altKey: true, isMac: true, hasDraft: false, hasUpload: true, hasQueuedMine: true }), null)
 // Codex / other: Enter steers naturally, Ctrl+Enter keeps original 'send'
 assert.equal(composerEnterAction({ ...baseComp, agent: 'other', ctrlKey: true, hasDraft: true }), 'send')
 // Not working (idle): Ctrl+Enter keeps original 'send'

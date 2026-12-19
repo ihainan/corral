@@ -1652,3 +1652,84 @@ func TestAPICheckNewAgentReview3Fixes(t *testing.T) {
 		}
 	})
 }
+
+func TestAgentsNewAgyFlagsAndTmuxWorktree(t *testing.T) {
+	// 1. Validate agy startup flags: --mode, --sandbox, --effort.
+	for _, m := range []string{"", "accept-edits", "auto", "plan"} {
+		if !agentModeOK("agy", m) {
+			t.Errorf("agentModeOK(agy, %q) = false, want true", m)
+		}
+	}
+	for _, bad := range []string{"bypass", "auto;id", "default"} {
+		if agentModeOK("agy", bad) {
+			t.Errorf("agentModeOK(agy, %q) = true, want false", bad)
+		}
+	}
+	if agentModeOK("claude", "auto") {
+		t.Errorf("agentModeOK(claude, auto) = true, want false")
+	}
+	for _, e := range []string{"", "none", "low", "medium", "high", "xhigh", "max"} {
+		if !agentEffortOK("agy", e) {
+			t.Errorf("agentEffortOK(agy, %q) = false, want true", e)
+		}
+	}
+	for _, bad := range []string{"ultra", "HIGH", "high;id"} {
+		if agentEffortOK("agy", bad) {
+			t.Errorf("agentEffortOK(agy, %q) = true, want false", bad)
+		}
+	}
+
+	args := agentArgs("agy", agentStart{
+		model:   "gemini-api:gemini-2.5-pro",
+		effort:  "none",
+		mode:    "plan",
+		sandbox: true,
+	})
+	wantArgs := []string{"--model", "gemini-api:gemini-2.5-pro", "--effort", "none", "--mode", "plan", "--sandbox"}
+	if strings.Join(args, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Fatalf("agentArgs(agy) = %v, want %v", args, wantArgs)
+	}
+
+	// Resuming a session must NOT attach --mode / --sandbox / --effort / --model.
+	resumeArgs := agentArgs("agy", agentStart{
+		resume:  "11111111-2222-4333-8444-555555555555",
+		model:   "gemini-4-neon",
+		effort:  "high",
+		mode:    "auto",
+		sandbox: true,
+	})
+	if strings.Join(resumeArgs, " ") != "--conversation 11111111-2222-4333-8444-555555555555" {
+		t.Fatalf("resume agentArgs(agy) = %v", resumeArgs)
+	}
+
+	// 2. tmux worktree launch for agy emits git worktree add + cleanup + worktree_path output.
+	cmd := agentTmuxCmdWithSocket("agy-wt", "/home/alice/repo", "agy", "", agentStart{
+		worktree:       true,
+		worktreeBranch: "feat/agy-tui",
+		mode:           "accept-edits",
+		effort:         "xhigh",
+		sandbox:        true,
+		noExitRecord:   true,
+	}, "")
+	for _, want := range []string{
+		"git -C",
+		"worktree add",
+		"worktree remove --force",
+		"worktree_path",
+		"feat/agy-tui",
+		"--mode",
+		"accept-edits",
+		"--effort",
+		"xhigh",
+		"--sandbox",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("agentTmuxCmdWithSocket(agy, worktree) missing %q", want)
+		}
+	}
+
+	wp, wb := tmuxMadeWorktree("worktree_path /home/alice/.cache/corral/worktrees/repo-feat\nworktree_branch feat/agy-tui\nstarted\n")
+	if wp != "/home/alice/.cache/corral/worktrees/repo-feat" || wb != "feat/agy-tui" {
+		t.Fatalf("tmuxMadeWorktree = (%q, %q)", wp, wb)
+	}
+}

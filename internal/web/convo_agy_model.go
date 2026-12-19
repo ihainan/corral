@@ -59,14 +59,36 @@ mv -f "$t" "$f" || { rm -f "$t"; exit 4; }`
 }
 
 var (
-	agyModelIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{0,78}[a-z0-9]$`)
+	agyModelIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,78}[a-z0-9]$`)
 	agyModelSetRe    = regexp.MustCompile(`Model set to\s+([^\r\n]+)`)
-	agyEffortSetRe   = regexp.MustCompile(`Effort set to\s+([a-z]+)`)
-	agyEffortNoRe    = regexp.MustCompile(`has no "([a-z]+)" effort(?:\s*\([^)]*\))?`)
+	agyEffortSetRe   = regexp.MustCompile(`Effort set to\s+([a-z-]+)`)
+	agyEffortNoRe    = regexp.MustCompile(`has no "([a-z-]+)" effort(?:\s*\([^)]*\))?`)
 	agyStatusTaskRe  = regexp.MustCompile(`^\d+\s+task\(s\)$`)
 	agyStatusWideGap = regexp.MustCompile(`\s{2,}`)
-	agyEffortOrder   = map[string]int{"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
+	agyEffortOrder   = map[string]int{"none": -1, "low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
 )
+
+// agyNormalizeEffort maps agy display/status effort aliases (such as "extra",
+// "extra high", "extra-high") to canonical Corral effort names ("xhigh"),
+// preserving "none", "low", "medium", "high", "xhigh", and "max".
+func agyNormalizeEffort(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "none":
+		return "none"
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "extra", "extra high", "extra-high":
+		return "xhigh"
+	case "max":
+		return "max"
+	default:
+		return ""
+	}
+}
 
 type agyModelVariant struct {
 	id      string
@@ -82,36 +104,45 @@ type agyModelGroup struct {
 
 // agySplitEffort splits a trailing effort suffix from an agy model ID and its
 // display name when both carry the same effort level (e.g. "gemini-4-neon-high"
-// and "Gemini 4 Neon (High)").
+// / "Gemini 4 Neon (High)", "gemini-4-neon-xhigh" / "Gemini 4 Neon (Extra)",
+// or "gemini-4-neon-none" / "Gemini 4 Neon (None)").
 func agySplitEffort(id, display string) (baseID, baseDisplay, effort string, ok bool) {
-	for _, lvl := range effortLevels {
-		if !strings.HasSuffix(id, "-"+lvl) {
-			continue
-		}
-		if len(display) > len(lvl)+3 && strings.HasSuffix(display, ")") {
-			if idx := strings.LastIndex(display, " ("); idx > 0 {
-				paren := strings.ToLower(strings.TrimSpace(display[idx+2 : len(display)-1]))
-				if paren == lvl {
-					return strings.TrimSuffix(id, "-"+lvl), strings.TrimSpace(display[:idx]), lvl, true
-				}
-			}
+	if !strings.HasSuffix(display, ")") {
+		return id, display, "", false
+	}
+	idx := strings.LastIndex(display, " (")
+	if idx <= 0 {
+		return id, display, "", false
+	}
+	parenEff := agyNormalizeEffort(display[idx+2 : len(display)-1])
+	if parenEff == "" {
+		return id, display, "", false
+	}
+	suffixes := []string{parenEff}
+	if parenEff == "xhigh" {
+		suffixes = append(suffixes, "extra")
+	}
+	for _, suf := range suffixes {
+		if strings.HasSuffix(id, "-"+suf) {
+			return strings.TrimSuffix(id, "-"+suf), strings.TrimSpace(display[:idx]), parenEff, true
 		}
 	}
 	return id, display, "", false
 }
 
 // isAgyModelID reports whether id looks like a real `agy models` identifier
-// (lowercase alphanumerics with - . _ /, containing both a letter and a digit
-// or separator so plain prose words and numeric status codes are rejected).
+// (lowercase alphanumerics with - . _ / :, including custom "gemini-api:<id>",
+// containing both a letter and a digit or separator so plain prose words and
+// numeric status codes are rejected).
 func isAgyModelID(id string) bool {
 	if !agyModelIDRe.MatchString(id) {
 		return false
 	}
-	if strings.Contains(id, "..") || strings.Contains(id, "//") {
+	if strings.Contains(id, "..") || strings.Contains(id, "//") || strings.Contains(id, "::") {
 		return false
 	}
 	return strings.ContainsAny(id, "abcdefghijklmnopqrstuvwxyz") &&
-		strings.ContainsAny(id, "-._/0123456789")
+		strings.ContainsAny(id, "-._/:0123456789")
 }
 
 // parseAgyModels parses `agy models` stdout into grouped models preserving
@@ -217,8 +248,14 @@ func agyModelOpts(groups []agyModelGroup, liveModel string) []modelOpt {
 // explicit effort (e.g. picking a model without touching the effort pills).
 func resolveAgyModelID(groups []agyModelGroup, target, effort, fallbackEffort string) (agyModelVariant, string, bool) {
 	t := strings.TrimSpace(target)
-	e := strings.ToLower(strings.TrimSpace(effort))
-	fb := strings.ToLower(strings.TrimSpace(fallbackEffort))
+	e := agyNormalizeEffort(effort)
+	if e == "" {
+		e = strings.ToLower(strings.TrimSpace(effort))
+	}
+	fb := agyNormalizeEffort(fallbackEffort)
+	if fb == "" {
+		fb = strings.ToLower(strings.TrimSpace(fallbackEffort))
+	}
 	if t == "" {
 		return agyModelVariant{}, "", false
 	}
@@ -317,9 +354,9 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 	if len(segs) == 0 {
 		return "", ""
 	}
-	// Check if the last segment is an effort level.
-	if _, isEff := agyEffortOrder[strings.ToLower(segs[len(segs)-1])]; isEff {
-		effort = strings.ToLower(segs[len(segs)-1])
+	// Check if the last segment is an effort level (including "extra" -> "xhigh" and "none").
+	if norm := agyNormalizeEffort(segs[len(segs)-1]); norm != "" {
+		effort = norm
 		segs = segs[:len(segs)-1]
 	}
 	if len(segs) == 0 {
@@ -334,6 +371,17 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 	for _, prefix := range []string{"? for shortcuts ", "esc to cancel "} {
 		if strings.HasPrefix(strings.ToLower(m), prefix) {
 			m = strings.TrimSpace(m[len(prefix):])
+		}
+	}
+	// Handle parenthesized effort in status bar display names such as
+	// "Gemini 4 Neon (Extra)" -> ("Gemini 4 Neon", "xhigh") while keeping
+	// non-effort parentheticals like "Orchestrator (Neon)" intact.
+	if effort == "" && strings.HasSuffix(m, ")") {
+		if idx := strings.LastIndex(m, " ("); idx > 0 {
+			if norm := agyNormalizeEffort(m[idx+2 : len(m)-1]); norm != "" {
+				effort = norm
+				m = strings.TrimSpace(m[:idx])
+			}
 		}
 	}
 	lowM := strings.ToLower(m)
@@ -364,6 +412,9 @@ func agyEffortSetResult(screen string) (setTo, unsupported string) {
 			return "", strings.TrimSpace(l)
 		}
 		if m := agyEffortSetRe.FindStringSubmatch(l); m != nil {
+			if norm := agyNormalizeEffort(m[1]); norm != "" {
+				return norm, ""
+			}
 			return strings.ToLower(m[1]), ""
 		}
 	}
@@ -944,7 +995,10 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 }
 
 func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, pid, start int64, sid, level string, outcome, reason *string, release func()) {
-	if effortLevel(level) < 0 {
+	if norm := agyNormalizeEffort(level); norm != "" {
+		level = norm
+	}
+	if !agyEffortLevelOK(level) {
 		release()
 		*outcome, *reason = "refused", "no_such_effort"
 		writeError(w, http.StatusBadRequest, "bad_request", "no such effort level")

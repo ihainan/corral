@@ -1176,6 +1176,43 @@ func ParseChoiceMenu(screen string) (*ParsedMenu, bool) {
 	return ParseChoiceMenuFor("", screen)
 }
 
+var (
+	agyMenuRuleRe          = regexp.MustCompile(`^[ \t]*─{12,}[ \t]*$`)
+	agyMenuCtxDivRe        = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+	agyMenuActiveItemRowRe = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
+	agyMenuActiveSummaryRe = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\))\b`)
+	agyMenuFooterStatusRe  = regexp.MustCompile(`(?i)(?:^\s*(?:\? for shortcuts|esc to cancel|press up to edit queued messages)\b|(?:^|\s{2,})(?:auto|plan|accept-edits)\s+·)`)
+)
+
+// trimAgyActiveItemsFooter anchors at the bottom of an Antigravity CLI screen
+// and strips only contiguous trailing blank lines, status bars, divider rules,
+// and ActiveItemsModel background-task rows (up to 32 non-blank lines) so a
+// live approval or ask_question menu pushed above the active-items strip can
+// still be parsed without scanning stale scrollback.
+func trimAgyActiveItemsFooter(lines []string) []string {
+	end := len(lines)
+	skipped := 0
+	for end > 0 && skipped < 32 {
+		l := lines[end-1]
+		if strings.TrimSpace(l) == "" {
+			end--
+			continue
+		}
+		if agyMenuRuleRe.MatchString(l) || agyMenuCtxDivRe.MatchString(l) ||
+			agyMenuFooterStatusRe.MatchString(l) || agyMenuActiveSummaryRe.MatchString(l) ||
+			agyMenuActiveItemRowRe.MatchString(l) {
+			end--
+			skipped++
+			continue
+		}
+		break
+	}
+	if end == len(lines) || end <= 0 {
+		return lines
+	}
+	return lines[:end]
+}
+
 // ParseChoiceMenuFor parses an approval or choice menu using agent-specific
 // wrapping and footer rules matching web/src/terminal/menu.ts.
 func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
@@ -1223,6 +1260,16 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 			return m, true
 		}
 		return parseOpenCodeNumberedMenu(lines, true)
+	}
+	if ag == "agy" {
+		if trimmed := trimAgyActiveItemsFooter(lines); len(trimmed) < len(lines) {
+			if m, ok := parseNumberedChoiceMenuAt(trimmed, false, false, false, true, true); ok {
+				return m, true
+			}
+			if m, ok := parseCursorChoiceMenu(trimmed); ok {
+				return m, true
+			}
+		}
 	}
 	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, ag == "agy"); ok {
 		return m, true

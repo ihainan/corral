@@ -669,6 +669,15 @@ func ocBoxDigest(ocs string) (string, bool) {
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
 }
 
+const agyCanonicalTopRule = "────────────"
+
+var (
+	agyContextDividerRe = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+	agyAuxMoreLinesRe   = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
+	agyAuxAttachRe      = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
+	agyAuxInterruptedRe = regexp.MustCompile(`^[ \t]*⎿[ \t]+Interrupted(?:[ \t·]|$)`)
+)
+
 func isAgyRule(s string) bool {
 	t := strings.Trim(s, " \t")
 	if len(t) < 36 { // 12 × "─" (3 UTF-8 bytes each)
@@ -677,49 +686,99 @@ func isAgyRule(s string) bool {
 	return strings.ReplaceAll(t, "─", "") == ""
 }
 
-// agyBox mirrors agyBoxPipe on `printf '%s\n' "$ags"`.
+func isAgyContextDivider(s string) bool {
+	return agyContextDividerRe.MatchString(s)
+}
+
+func isAgyTopRule(s string) bool {
+	return isAgyRule(s) || isAgyContextDivider(s)
+}
+
+func isAgyBoxAuxHeader(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return true
+	}
+	return agyAuxMoreLinesRe.MatchString(s) || agyAuxAttachRe.MatchString(s) || agyAuxInterruptedRe.MatchString(s)
+}
+
+func agyBoxPromptLine(lines []string, top, bot int) (int, bool) {
+	for i := top + 1; i < bot; i++ {
+		if isAgyBoxAuxHeader(lines[i]) {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimLeft(lines[i], " \t"), ">") {
+			return i, true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+// agyBox mirrors agyBoxPipe on `printf '%s\n' "$ags"` and web's agyBox
+// byte-for-byte. Only a top border strictly matching agyContextDividerRe is
+// normalized to agyCanonicalTopRule; box inner text is never stripped.
 func agyBox(ags string) ([]string, bool) {
 	s := strings.NewReplacer("\x00", "", "\r", "").Replace(ags)
 	lines := strings.Split(s, "\n")
 	for i := range lines {
 		lines[i] = strings.TrimRight(lines[i], " \t")
 	}
-	var rules []int
+	var bots []int
 	seen := 0
-	for i := len(lines) - 1; i >= 0 && seen < 24; i-- {
+	for i := len(lines) - 1; i >= 0 && seen < 48; i-- {
 		t := strings.TrimLeft(lines[i], " \t")
 		if t == "" {
 			continue
 		}
 		seen++
 		if isAgyRule(lines[i]) {
-			rules = append(rules, i)
-			if len(rules) >= 6 {
+			bots = append(bots, i)
+			if len(bots) >= 8 {
 				break
 			}
 		}
 	}
-	for k := 0; k < len(rules); k++ {
-		bot := rules[k]
+	for _, bot := range bots {
 		top := -1
-		if k+1 < len(rules) {
-			top = rules[k+1]
-		} else {
-			for i := bot - 2; i >= 0 && bot-i <= 40; i-- {
-				if isAgyRule(lines[i]) {
-					top = i
-					break
-				}
+		for i := bot - 2; i >= 0 && bot-i <= 60; i-- {
+			if isAgyTopRule(lines[i]) {
+				top = i
+				break
 			}
 		}
-		if top < 0 || bot-top < 2 || bot-top > 40 {
+		if top < 0 || bot-top < 2 || bot-top > 60 {
 			continue
 		}
-		if strings.HasPrefix(strings.TrimLeft(lines[top+1], " \t"), ">") {
-			return lines[top : bot+1], true
+		if _, found := agyBoxPromptLine(lines, top, bot); found {
+			out := make([]string, bot-top+1)
+			copy(out, lines[top:bot+1])
+			if isAgyContextDivider(out[0]) {
+				out[0] = agyCanonicalTopRule
+			}
+			return out, true
 		}
 	}
 	return nil, false
+}
+
+func agyBoxHasText(box []string) bool {
+	if len(box) < 3 {
+		return false
+	}
+	pi, ok := agyBoxPromptLine(box, 0, len(box)-1)
+	if !ok {
+		return false
+	}
+	for i := pi; i < len(box)-1; i++ {
+		t := strings.TrimSpace(box[i])
+		if i == pi {
+			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(box[i], " \t"), ">"))
+		}
+		if t != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func agyBoxDigest(ags string) (string, bool) {

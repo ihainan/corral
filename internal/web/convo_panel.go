@@ -102,7 +102,7 @@ func (s *Server) convoPanelScreen(w http.ResponseWriter, ctx context.Context, se
 // herdrReadPanelANSI reads the pane with ANSI colours directly over herdr's
 // Unix socket (~1ms on host, zero shell spawn). Each herdr RPC uses its own
 // short-lived connection because herdr closes a Unix socket connection after
-// answering one request. For agy, prefers "recent" (last 60 lines) so
+// answering one request. For agy, prefers "recent" (last 90 lines) so
 // scrolled-up panes still show the live prompt at the bottom.
 func herdrReadPanelANSI(ctx context.Context, sess *term.Session, socket, pane string, agy bool) (raw []byte, dialed bool, err error) {
 	read := func(source string, lines int) (string, bool, error) {
@@ -115,7 +115,7 @@ func herdrReadPanelANSI(ctx context.Context, sess *term.Session, socket, pane st
 		return text, true, rerr
 	}
 	if agy {
-		text, ok, rerr := read("recent", 60)
+		text, ok, rerr := read("recent", 90)
 		if rerr == nil {
 			return []byte(text), true, nil
 		}

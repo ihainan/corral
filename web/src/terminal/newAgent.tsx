@@ -71,6 +71,7 @@ import {
   writeRecentDirForHost,
   type AgentLaunchInfoResponse,
   type AgentModelChoice,
+  type AgyStartupMode,
   type HistoryBodyHit,
   type HistoryPreviewData,
   type HistoryProjectOption,
@@ -1229,6 +1230,8 @@ export function NewAgentDialog({
   // Claude Code (-w) and Codex (--worktree).
   const [worktree, setWorktree] = useState(false)
   const [worktreeBranch, setWorktreeBranch] = useState('')
+  const [agyMode, setAgyMode] = useState<AgyStartupMode>('')
+  const [agySandbox, setAgySandbox] = useState(false)
   const [label, setLabel] = useState('')
   const [first, setFirst] = useState('')
   const [moreOpen, setMoreOpen] = useState(false)
@@ -1937,13 +1940,20 @@ export function NewAgentDialog({
   const activeDir = tab === 'resume' && picked ? picked.dir : dir.trim()
   const canFork = canForkHistoryKind(activeKind)
   const isHerdrSess = (!!sess && !!herdrOf(sess)) || createKind === 'herdr_new'
-  const canWorktree = tab === 'new' && !(parent && placement === 'split') && (isHerdrSess || (kind !== 'opencode' && kind !== 'agy' && kind !== 'devin'))
+  const canWorktree = tab === 'new' && !(parent && placement === 'split') && (isHerdrSess || (kind !== 'opencode' && kind !== 'devin'))
+  const canCustomWorktreeBranch = isHerdrSess || kind === 'agy'
   const inWorktree = worktree && canWorktree
   const moreParts: string[] = []
   if (label.trim()) moreParts.push(t('newAgent.summaryNamed', { name: label.trim() }))
   if (inWorktree) {
-    const branch = isHerdrSess ? worktreeBranch.trim() : ''
+    const branch = canCustomWorktreeBranch ? worktreeBranch.trim() : ''
     moreParts.push(branch ? t('newAgent.summaryWorktreeBranch', { branch }) : t('newAgent.summaryWorktree'))
+  }
+  if (kind === 'agy' && agyMode) {
+    moreParts.push(agyMode)
+  }
+  if (kind === 'agy' && agySandbox) {
+    moreParts.push('sandbox')
   }
   if (first.trim()) moreParts.push(t('newAgent.summaryFirst'))
   const moreSummary = moreParts.join(' · ')
@@ -1979,7 +1989,8 @@ export function NewAgentDialog({
     fork ||
     dir.trim() !== defaultDir.trim() ||
     (modelChoice !== '' && (modelChoice !== CUSTOM_MODEL || customModel.trim() !== '')) ||
-    effortChoice !== ''
+    effortChoice !== '' ||
+    (kind === 'agy' && (agyMode !== '' || agySandbox))
   )
   const close = () => {
     cancelPendingStart()
@@ -2511,6 +2522,8 @@ export function NewAgentDialog({
       useKind,
       useModel,
       useEffort,
+      useMode: !useResume && useKind === 'agy' && (agyMode === 'accept-edits' || agyMode === 'auto' || agyMode === 'plan') ? agyMode : '',
+      useSandbox: !useResume && useKind === 'agy' && agySandbox,
       useLabel: label.trim(),
       useWorktree: !useResume && inWorktree,
       useWorktreeBranch: worktreeBranch.trim(),
@@ -2670,10 +2683,12 @@ export function NewAgentDialog({
       resume: snap.useResume,
       fork: snap.useFork,
       worktree: snap.useWorktree,
-      ...(snap.useWorktree && targetIsHerdr && snap.useWorktreeBranch ? { worktree_branch: snap.useWorktreeBranch } : {}),
+      ...(snap.useWorktree && (targetIsHerdr || snap.useKind === 'agy') && snap.useWorktreeBranch ? { worktree_branch: snap.useWorktreeBranch } : {}),
       ...(parent ? { parent_pane: parent.pane, placement: snap.usePlacement } : {}),
       ...(snap.useModel ? { model: snap.useModel } : {}),
       ...(snap.useEffort ? { effort: snap.useEffort } : {}),
+      ...(snap.useMode ? { mode: snap.useMode } : {}),
+      ...(snap.useSandbox ? { sandbox: true } : {}),
       ...(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? { prompt: snap.useFirst.trim() } : {}),
       ...(useInSession ? { in_session: true } : {}),
       ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
@@ -3759,7 +3774,7 @@ export function NewAgentDialog({
           <span>{t('newAgent.worktree')}</span>
         </label>
         {(!hintWhenChecked || worktree) && <p className="hint">{t(isHerdrSess && (kind === 'agy' || kind === 'opencode' || kind === 'devin' || !!worktreeBranch.trim()) ? 'newAgent.worktreeHintHerdr' : 'newAgent.worktreeHint', { agent: t(`newAgent.kind.${kind}`) })}</p>}
-        {inWorktree && isHerdrSess && (
+        {inWorktree && canCustomWorktreeBranch && (
           <label className="field new-agent-wt-branch">
             <span>{t('newAgent.worktreeBranch')}</span>
             <input
@@ -3777,6 +3792,53 @@ export function NewAgentDialog({
             />
           </label>
         )}
+      </div>
+    ) : null
+  const isZh = historyLocale().startsWith('zh')
+  const agyModes = ['accept-edits', 'auto', 'plan'] as const
+  const agyModeOptions: ListboxOption[] = [
+    { value: '', text: isZh ? '默认（跟随 CLI 配置）' : 'Default (CLI setting)' },
+    ...agyModes.map((m) => ({
+      value: m,
+      text:
+        m === 'accept-edits'
+          ? t('convo.mode.acceptEdits')
+          : m === 'auto'
+            ? t('convo.mode.auto')
+            : t('convo.mode.plan'),
+      title: `--mode ${m}`,
+    })),
+  ]
+  const agyOptionsField =
+    tab === 'new' && kind === 'agy' ? (
+      <div className="field new-agent-agy-opts">
+        <div className="field">
+          <span id="new-agent-agy-mode-label">{isZh ? '执行模式' : 'Execution mode'}</span>
+          <ListboxSelect
+            id="new-agent-agy-mode-select"
+            label={isZh ? '执行模式' : 'Execution mode'}
+            labelledBy="new-agent-agy-mode-label"
+            value={agyMode}
+            options={agyModeOptions}
+            disabled={busy}
+            onChange={(v) => {
+              cancelPendingStart()
+              setAgyMode((v === 'accept-edits' || v === 'auto' || v === 'plan' ? v : '') as AgyStartupMode)
+            }}
+          />
+        </div>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={agySandbox}
+            disabled={busy}
+            onChange={(e) => {
+              cancelPendingStart()
+              setAgySandbox(e.target.checked)
+            }}
+          />
+          <span>{isZh ? '启用沙箱模式（--sandbox，限制终端命令权限）' : 'Run in sandbox (--sandbox, restrict terminal access)'}</span>
+        </label>
       </div>
     ) : null
   const isDevinNew = kind === 'devin' && tab === 'new'
@@ -4591,6 +4653,7 @@ export function NewAgentDialog({
               {dirField}
               {kindField}
               {modelField}
+              {agyOptionsField}
               {worktreeField(false)}
               {labelField}
               {firstField}
@@ -4600,6 +4663,7 @@ export function NewAgentDialog({
               {dirField}
               {kindField}
               {modelField}
+              {agyOptionsField}
               <div className="new-agent-more">
                 <div className="new-agent-more-head">
                   <button type="button" className="new-agent-more-toggle" aria-expanded={moreOpen} aria-controls="new-agent-more-panel" onClick={() => setMoreOpen((v) => !v)}>

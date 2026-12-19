@@ -2597,3 +2597,48 @@ func TestStartupTrustMenusClaude21346AndCodex0177(t *testing.T) {
 		t.Fatalf("Codex 0.177 double-space -> single-space path MUST refuse: err=%v sent=%d", err, sent)
 	}
 }
+
+func TestParseChoiceMenuAgyActiveItemsBottomAnchored(t *testing.T) {
+	rule := strings.Repeat("─", 48)
+	// Approval menu pushed above bottom by 12 ActiveItemsModel rows MUST parse cleanly.
+	var lines []string
+	lines = append(lines,
+		"Requesting permission for:",
+		"Run this command?",
+		"  go test ./...",
+		"> 1. Allow once",
+		"  2. Allow always",
+		"  3. Deny",
+		"↑/↓ Navigate · enter Confirm · esc Skip",
+		rule,
+	)
+	for i := 0; i < 12; i++ {
+		lines = append(lines, "● [00:05:12] Subagent worker running")
+	}
+	lines = append(lines,
+		"· 12 background tasks · /tasks",
+		"esc to cancel                                          auto · Gemini 4 Neon · high",
+	)
+	m, ok := ParseChoiceMenuFor("agy", strings.Join(lines, "\n"))
+	if !ok {
+		t.Fatalf("ParseChoiceMenuFor(agy) with ActiveItemsModel = false, want true")
+	}
+	if len(m.Options) != 3 || m.Selected != 0 || m.Options[0].Label != "Allow once" || m.Options[1].Label != "Allow always" {
+		t.Fatalf("unexpected parsed agy menu = %+v", m)
+	}
+
+	// Stale scrollback approval far above normal output + working footer MUST NOT parse as a live menu.
+	stale := strings.Join([]string{
+		"Requesting permission for:",
+		"> 1. Allow once",
+		"  2. Deny",
+		"line 1", "line 2", "line 3", "line 4", "line 5", "line 6",
+		"line 7", "line 8", "line 9", "line 10", "line 11",
+		"⢿  Running command...",
+		rule,
+		"esc to cancel                                          auto · Gemini 4 Neon · high",
+	}, "\n")
+	if sm, sok := ParseChoiceMenuFor("agy", stale); sok {
+		t.Fatalf("stale scrollback must NOT parse as active agy menu, got %+v", sm)
+	}
+}

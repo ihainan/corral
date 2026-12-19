@@ -60,6 +60,7 @@ assert.equal(
 )
 assert.equal(canUseDraftCard({ code: 'box_draft', agent: 'claude', draft: 'hello', digest: DIGEST }), true)
 assert.equal(canUseDraftCard({ code: 'draft', agent: 'codex', draft: 'hello', digest: DIGEST }), true)
+assert.equal(canUseDraftCard({ code: 'draft', agent: 'agy', draft: 'hello', digest: DIGEST }), true)
 
 // Unrecognized drafts (missing text or digest, or agents without box-draft clear/send)
 // still fall back to the live terminal popup.
@@ -67,7 +68,8 @@ assert.equal(decideLiveTerminal({ code: 'box_draft', agent: 'claude', hasBind: t
 assert.equal(decideLiveTerminal({ code: 'box_draft', agent: 'claude', hasBind: true, draft: '   ', digest: DIGEST }), 'open')
 assert.equal(decideLiveTerminal({ code: 'box_draft', agent: 'claude', hasBind: true, draft: 'text' }), 'open')
 assert.equal(decideLiveTerminal({ code: 'draft', agent: 'opencode', hasBind: true, draft: 'text', digest: DIGEST }), 'open')
-assert.equal(decideLiveTerminal({ code: 'draft', agent: 'agy', hasBind: true, draft: 'text', digest: DIGEST }), 'open')
+assert.equal(decideLiveTerminal({ code: 'draft', agent: 'agy', hasBind: true, draft: 'text', digest: DIGEST }), 'draft_card')
+assert.equal(decideLiveTerminal({ code: 'draft', agent: 'agy', hasBind: true, draft: 'text' }), 'open')
 
 // 4. Confirmed terminal-only blockers auto-open the live terminal with an explicit
 //    one-sentence explanation and composer block message.

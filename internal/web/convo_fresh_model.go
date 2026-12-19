@@ -43,7 +43,7 @@ var (
 	freshFamilyClaudeIDRe    = regexp.MustCompile(`^claude-[a-z0-9][a-z0-9.-]*(?:@[0-9]{8})?$`)
 	freshFamilyBedrockRe     = regexp.MustCompile(`^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-[a-z0-9][a-z0-9.-]*(?:-v[0-9]+:[0-9]+)?$`)
 	freshFamilyOpenAIRe      = regexp.MustCompile(`^(?:gpt-[a-z0-9][a-z0-9.-]*|chatgpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$`)
-	freshFamilyGeminiRe      = regexp.MustCompile(`^gemini-[a-z0-9][a-z0-9.-]*$`)
+	freshFamilyGeminiRe      = regexp.MustCompile(`^gemini-(?:api:[a-z0-9][a-z0-9._/-]*|[a-z0-9][a-z0-9.-]*)$`)
 	freshFamilyDevinRe       = regexp.MustCompile(`^(?:adaptive|fusion|swe-[a-z0-9][a-z0-9.-]*|glm-[a-z0-9][a-z0-9.-]*|kimi-[a-z0-9][a-z0-9.-]*|deepseek-[a-z0-9][a-z0-9.-]*|qwen[0-9a-z][a-z0-9.-]*|minimax-[a-z0-9][a-z0-9.-]*)$`)
 
 	freshColonSuffixes = map[string]bool{
@@ -75,6 +75,7 @@ var (
 	codexScreenModelRe   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._:/ -]{0,63}$`)
 
 	freshEffortAllowed = map[string]bool{
+		"none":    true,
 		"minimal": true,
 		"low":     true,
 		"medium":  true,
@@ -755,11 +756,15 @@ func codexScreenModelEffort(ansiScreen string) (model, effort string) {
 }
 
 // agyEffortFromModelID extracts a trailing effort suffix from an agy model ID
-// (e.g. "gemini-4-neon-high" -> "high"), matching internal/convo/agy.go.
+// (e.g. "gemini-4-neon-high" -> "high", "gemini-4-neon-extra" -> "xhigh",
+// "gemini-4-neon-none" -> "none"), matching internal/convo/agy.go.
 func agyEffortFromModelID(model string) string {
 	low := strings.ToLower(strings.TrimSpace(model))
-	for _, lvl := range []string{"xhigh", "medium", "high", "low", "max"} {
+	for _, lvl := range []string{"xhigh", "extra", "medium", "high", "low", "max", "none"} {
 		if strings.HasSuffix(low, "-"+lvl) {
+			if lvl == "extra" {
+				return "xhigh"
+			}
 			return lvl
 		}
 	}
@@ -777,13 +782,13 @@ func agyEffortFromModelID(model string) string {
 // where <model> matches the ASCII known-family allowlist (<= 64 chars).
 const freshProcModelScript = `import re, sys
 
-EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
+EFFORTS = {'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
 COLON_SUFFIXES = {'free', 'thinking', 'beta', 'extended', 'online', 'nitro', 'floor'}
 CLAUDE_ALIAS_RE = re.compile(r'^(?:opus|sonnet|haiku|opusplan|default)$')
 CLAUDE_ID_RE = re.compile(r'^claude-[a-z0-9][a-z0-9.-]*(?:@[0-9]{8})?$')
 BEDROCK_RE = re.compile(r'^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-[a-z0-9][a-z0-9.-]*(?:-v[0-9]+:[0-9]+)?$')
 OPENAI_RE = re.compile(r'^(?:gpt-[a-z0-9][a-z0-9.-]*|chatgpt-[a-z0-9][a-z0-9.-]*|o[0-9]+(?:-[a-z0-9][a-z0-9.-]*)?|codex-[a-z0-9][a-z0-9.-]*)$')
-GEMINI_RE = re.compile(r'^gemini-[a-z0-9][a-z0-9.-]*$')
+GEMINI_RE = re.compile(r'^gemini-(?:api:[a-z0-9][a-z0-9._/-]*|[a-z0-9][a-z0-9.-]*)$')
 DEVIN_RE = re.compile(r'^(?:adaptive|fusion|swe-[a-z0-9][a-z0-9.-]*|glm-[a-z0-9][a-z0-9.-]*|kimi-[a-z0-9][a-z0-9.-]*|deepseek-[a-z0-9][a-z0-9.-]*|qwen[0-9a-z][a-z0-9.-]*|minimax-[a-z0-9][a-z0-9.-]*)$')
 OC_PROV_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
 OC_ID_RE = re.compile(r'^[A-Za-z0-9._:/-]{1,120}$')
@@ -969,6 +974,29 @@ def parse_cmdline(argv, agent):
                 continue
         elif agent == 'opencode':
             if a in OPENCODE_VALUE_FLAGS:
+                i += 2
+                continue
+        elif agent == 'agy':
+            if a == '--effort':
+                if i + 1 < n:
+                    ev = argv[i + 1].strip().lower()
+                    if ev == 'extra':
+                        ev = 'xhigh'
+                    if ev in EFFORTS:
+                        effort = ev
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if a.startswith('--effort='):
+                ev = a[9:].strip().lower()
+                if ev == 'extra':
+                    ev = 'xhigh'
+                if ev in EFFORTS:
+                    effort = ev
+                i += 1
+                continue
+            if a in ('-i', '--prompt-interactive', '-r', '--resume', '--add-dir', '--agent', '--conversation', '--hub-port', '--input-format', '--json-schema', '--log-file', '--mode', '--output-format', '--print-timeout', '--project', '--settings'):
                 i += 2
                 continue
         i += 1
@@ -1245,7 +1273,7 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 		}
 		switch b.Agent {
 		case "agy":
-			scr, rerr := c.ReadPaneSource(ctx, b.Pane, "recent", 60)
+			scr, rerr := c.ReadPaneSource(ctx, b.Pane, "recent", 90)
 			c.Close()
 			if rerr == nil {
 				return scr, true
