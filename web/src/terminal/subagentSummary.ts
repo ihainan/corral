@@ -7,6 +7,7 @@ export interface DispatchedSubagentItem {
   agentId?: string
   isRunning: boolean
   runningDurationMs?: number
+  model?: string
   tokens?: number
   resultLine: string
   scan?: SubScanAgent
@@ -94,6 +95,7 @@ export function isPureSubagentWorkGroup(steps: readonly (ConvoPart | ConvoEntry)
 function isLaunchReceipt(trimmed: string): boolean {
   if (!trimmed) return true
   if (/^Async agent launched\b/i.test(trimmed)) return true
+  if (/^Created the following subagent:/i.test(trimmed)) return true
   if (trimmed.startsWith('{') && trimmed.endsWith('}') && trimmed.includes('"agent_id"')) {
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>
@@ -200,6 +202,7 @@ export function summarizeDispatchedSubagents(
       if (startMs > 0 && now >= startMs) runningDurationMs = now - startMs
     }
 
+    const itemModel = isRunning && scanItem?.model?.trim() ? scanItem.model.trim() : undefined
     const itemTokens = isRunning && scanItem?.tokens && scanItem.tokens > 0 ? scanItem.tokens : undefined
     const resultLine = isRunning
       ? (runItem?.note?.trim() ?? '')
@@ -211,6 +214,7 @@ export function summarizeDispatchedSubagents(
       agentId,
       isRunning,
       runningDurationMs,
+      model: itemModel,
       tokens: itemTokens,
       resultLine,
       scan: scanItem,

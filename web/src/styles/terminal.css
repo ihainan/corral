@@ -2048,6 +2048,18 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .md-path:hover > code { text-decoration: underline; }
 @media (forced-colors: active) { .md-path > code { text-decoration: underline; } } /* (its colour gone: the underline tells it opens) */
 .md-path:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 1px; border-radius: var(--r-xs); }
+/* A subagent conversation:// link in an Antigravity answer: opens the subagent drawer. */
+.md-convo-link {
+  display: inline; padding: 1px 4px; margin: 0; border: 0; border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--term-accent-text) 10%, transparent);
+  color: var(--term-accent-text); font: inherit; cursor: pointer; text-align: inherit;
+  text-decoration: none; text-underline-offset: 2px; overflow-wrap: anywhere;
+}
+.md-convo-link:hover { text-decoration: underline; background: color-mix(in srgb, var(--term-accent-text) 16%, transparent); }
+.md-convo-link:focus-visible { outline: 2px solid var(--term-accent-text); outline-offset: 1px; border-radius: var(--r-xs); }
+.md-convo-link.is-static { cursor: default; background: color-mix(in srgb, var(--term-fg) 8%, transparent); color: var(--term-fg); }
+.md-convo-link.is-static:hover { text-decoration: none; background: color-mix(in srgb, var(--term-fg) 8%, transparent); }
+@media (forced-colors: active) { .md-convo-link:not(.is-static) { text-decoration: underline; } }
 .md-code { position: relative; background: var(--term-chrome); border: 1px solid var(--term-line); border-radius: var(--r); }
 .md-code pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub); tab-size: 4; }
 .convo-md .md-code code { background: none; padding: 0; font-size: inherit; color: inherit; }
@@ -2159,6 +2171,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 }
 @media (max-width: 640px) {
   .convo-subbatch { margin-left: 0; max-width: 100%; }
+  .convo-subbatch-top { flex-wrap: wrap; row-gap: 2px; }
+  .convo-subbatch-title { flex: 1 1 100%; }
+  .convo-subbatch-meta { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 }
 @media (pointer: coarse) {
   .convo-subbatch-head { min-height: 44px; padding: 10px 12px; }
