@@ -1811,23 +1811,17 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	if r.pg.callGate {
 		if fc := r.checkFront(); fc.outcome != frontSame {
 			if fc.paneMoved {
-				return exitTmuxPaneMoved, false
+				r.refusalReason = "pane_moved"
+			} else if fc.outcome == frontUnknown {
+				r.refusalReason = "typed_check_failed"
+			} else {
+				r.refusalReason = "agent_changed"
 			}
-			if fc.outcome == frontUnknown {
-				return exitCheckFailedTyped, false
-			}
-			r.refusalReason = "agent_changed"
 			return exitPartialSent, false
 		}
 		rd, cur, exitCode, reason := r.verifyCallState(false)
 		if exitCode != 0 {
 			r.refusalReason = reason
-			if exitCode == exitTmuxPaneMoved {
-				return exitTmuxPaneMoved, false
-			}
-			if exitCode == exitCheckFailed {
-				return exitCheckFailedTyped, false
-			}
 			return exitPartialSent, false
 		}
 		if rd.Semantic != nil {
@@ -1840,6 +1834,12 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 		if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
 			r.refusalReason = "menu_changed"
 			return exitPartialSent, false
+		}
+		if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+			if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+				r.refusalReason = "menu_changed"
+				return exitPartialSent, false
+			}
 		}
 		if !r.checkAndAdvanceCallCursor(cur, 1, true) {
 			r.refusalReason = "log_rotated"
@@ -2358,6 +2358,11 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
 					return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
 				}
+				if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+						return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+					}
+				}
 			}
 			r.callLogCursor = cur
 		}
@@ -2427,6 +2432,11 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
 					return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
 				}
+				if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+						return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+					}
+				}
 			}
 			r.callLogCursor = cur
 		}
@@ -2465,9 +2475,15 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 
 	r.pasted()
 	if r.paneMoved {
+		if r.pg.callGate {
+			return r.refusalResult(exitPartialSent, "after_type", 0, 1, "pane_moved", r.curSem)
+		}
 		return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
 	}
 	if r.checkFailed {
+		if r.pg.callGate {
+			return r.refusalResult(exitPartialSent, "after_type", 0, 1, "typed_check_failed", r.curSem)
+		}
 		return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
 	}
 	if code, _ := r.gateEnter(false); code != 0 {
@@ -2634,6 +2650,11 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
 					return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
 				}
+				if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+						return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+					}
+				}
 			}
 			r.callLogCursor = cur
 		}
@@ -2682,6 +2703,11 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				if r.pg.callAgent == "claude" && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
 					return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
 				}
+				if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+						return r.refusalResult(20, "pre_submit", 0, 0, "menu_changed", r.curSem)
+					}
+				}
 			}
 			r.callLogCursor = cur
 		}
@@ -2714,6 +2740,9 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 
 	r.pasted()
 	if r.checkFailed {
+		if r.pg.callGate {
+			return r.refusalResult(exitPartialSent, "after_type", 0, 1, "typed_check_failed", r.curSem)
+		}
 		return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
 	}
 	if code, _ := r.gateEnter(false); code != 0 {

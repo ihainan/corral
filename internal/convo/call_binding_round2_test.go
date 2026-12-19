@@ -291,4 +291,155 @@ func TestRound2IsDialogFinalSubmitAction(t *testing.T) {
 	if !IsDialogFinalSubmitAction("claude", CheckDialogReady("claude", oneTab), []string{"1"}, "") {
 		t.Fatalf("1-tab single-select Claude Q1 digit must be final submit")
 	}
+
+	// P1-5: Custom text on a Claude multi-select dialog only fills the option
+	// row and must NOT be treated as a final submit.
+	if IsDialogFinalSubmitAction("claude", rdMulti, nil, "custom item") {
+		t.Fatalf("custom text on Claude multi-select must NOT be treated as final submit")
+	}
+}
+
+func TestRound3ResolveTargetV2DuplicateLabelsAndCheckedReviewStepKey(t *testing.T) {
+	// P0-A: ResolveDialogEnterTargetV2 & ResolveDialogDigitTargetV2 must reject
+	// explicit number mismatch and ambiguous duplicate labels.
+	dupScreen := strings.Join([]string{
+		"Would you like to run the following command?",
+		"",
+		"$ echo hi",
+		"",
+		"  1. Same",
+		"› 2. Same",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	rdDup := CheckDialogReady("codex", dupScreen)
+	if _, err := ResolveDialogEnterTargetV2("codex", rdDup, []string{"enter"}, "1. Same"); err == nil {
+		t.Fatalf("ResolveDialogEnterTargetV2 must reject 1. Same when cursor is on 2. Same")
+	}
+	if _, err := ResolveDialogEnterTargetV2("codex", rdDup, []string{"enter"}, "Same"); err == nil {
+		t.Fatalf("ResolveDialogEnterTargetV2 must reject unnumbered duplicate label Same")
+	}
+	if tgt, err := ResolveDialogEnterTargetV2("codex", rdDup, []string{"enter"}, "2. Same"); err != nil || tgt != "2. Same" {
+		t.Fatalf("ResolveDialogEnterTargetV2(2. Same) = (%q, %v), want (2. Same, nil)", tgt, err)
+	}
+	if _, err := ResolveDialogDigitTargetV2("codex", rdDup, []string{"2"}, "1. Same"); err == nil {
+		t.Fatalf("ResolveDialogDigitTargetV2(2, 1. Same) must reject mismatched number")
+	}
+
+	// P0-C: Claude DialogStepKey must change when CheckedSet changes or ReviewSummary changes.
+	checked2 := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"←  ☐ Features  ✔ Submit  →",
+		"Pick features:",
+		"  1. [ ] Alpha",
+		"  2. [✔] Beta",
+		"❯ Submit",
+		"Space to toggle · Enter to select · Esc to cancel",
+	}, "\n")
+	checked12 := strings.Replace(checked2, "1. [ ] Alpha", "1. [✔] Alpha", 1)
+	sk2 := DialogStepKey("claude", CheckDialogReady("claude", checked2))
+	sk12 := DialogStepKey("claude", CheckDialogReady("claude", checked12))
+	if sk2 == "" || sk12 == "" || sk2 == sk12 {
+		t.Fatalf("Claude multi-select DialogStepKey must reflect CheckedSet changes: sk2=%q sk12=%q", sk2, sk12)
+	}
+
+	rev1 := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"←  ✔ Mode  ✔ Submit  →",
+		"Review your answers",
+		"  • Which mode?",
+		"    → Fast",
+		"Ready to submit your answers?",
+		"❯ 1. Submit answers",
+		"  2. Cancel",
+		"Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+	}, "\n")
+	revDiff := strings.Replace(rev1, "→ Fast", "→ Safe", 1)
+	sr1 := DialogStepKey("claude", CheckDialogReady("claude", rev1))
+	sr2 := DialogStepKey("claude", CheckDialogReady("claude", revDiff))
+	if sr1 == "" || sr2 == "" || sr1 == sr2 {
+		t.Fatalf("Claude Review DialogStepKey must reflect edited ReviewSummary answers: sr1=%q sr2=%q", sr1, sr2)
+	}
+}
+
+func TestRound3ClippedCodexApplyPatchVerifiesFilePath(t *testing.T) {
+	// P0-D: On >4 MiB clipped window (!turnComplete), apply_patch for b.go must
+	// NOT bind to an edits prompt showing a.go -> returns InstanceAmbiguous.
+	ts := time.Now().UTC().Format(time.RFC3339)
+	patchBLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_patch_b","name":"apply_patch","input":"*** Begin Patch\n*** Update File: pkg/b.go\n@@\n-old\n+new\n*** End Patch"}}`+"\n", ts)
+	patchALog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_patch_a","name":"apply_patch","input":"*** Begin Patch\n*** Update File: pkg/a.go\n@@\n-old\n+new\n*** End Patch"}}`+"\n", ts)
+	screenA := strings.Join([]string{
+		"Would you like to make the following edits?",
+		"",
+		"diff --git a/pkg/a.go b/pkg/a.go",
+		"--- a/pkg/a.go",
+		"+++ b/pkg/a.go",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. No",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+
+	mB, _, tcB := ResolveCodexCallV2WithMeta([]byte(patchBLog), screenA, false)
+	if tcB || mB.Status != InstanceAmbiguous {
+		t.Fatalf("clipped apply_patch(b.go) against screen(a.go) must return InstanceAmbiguous, got match=%+v tc=%v", mB, tcB)
+	}
+	mA, _, _ := ResolveCodexCallV2WithMeta([]byte(patchALog), screenA, false)
+	if mA.Status != InstanceOK || mA.CallID != "call_patch_a" {
+		t.Fatalf("clipped apply_patch(a.go) matching screen(a.go) should bind, got %+v", mA)
+	}
+}
+
+func TestRound3TopClippedAskAndCodexQuestionMCPClassification(t *testing.T) {
+	// P0-F: Top-clipped Claude AskUserQuestion without visible top rule/tab bar
+	// must set TopClipped=true and refuse main-session AskUserQuestion binding.
+	clippedAsk := strings.Join([]string{
+		"Which environment should we deploy to?",
+		"❯ 1. Staging",
+		"  2. Production",
+		"  3. Type something.",
+		"Enter to select · Esc to cancel",
+	}, "\n")
+	askLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_ask_main","name":"AskUserQuestion","input":{"questions":[{"header":"Env","question":"Which environment should we deploy to?","options":[{"label":"Staging"},{"label":"Production"}]}]}}]}}` + "\n"
+	rdClipAsk := CheckDialogReady("claude", clippedAsk)
+	if rdClipAsk.Semantic == nil || !rdClipAsk.Semantic.TopClipped {
+		t.Fatalf("AskUserQuestion lacking top border/tab bar must set TopClipped=true, got %+v", rdClipAsk.Semantic)
+	}
+	if m, _ := ResolveClaudeCallV2([]byte(askLog), clippedAsk, ""); m.Status != InstanceNotFound {
+		t.Fatalf("top-clipped AskUserQuestion must refuse main-session binding, got %+v", m)
+	}
+
+	// P1-5: Questions 1/1 whose question text says "Implement this plan?" MUST
+	// classify as V2DialogQuestion (not V2DialogNonTool).
+	qPlanText := strings.Join([]string{
+		"Questions 1/1 (1 unanswered)",
+		"Implement this plan?",
+		"",
+		"› 1. Yes",
+		"  2. No",
+		"",
+		"tab to add notes | enter to submit answer",
+	}, "\n")
+	rdQPlan := CheckDialogReady("codex", qPlanText)
+	if got := ClassifyDialogKind("codex", rdQPlan); got != V2DialogQuestion {
+		t.Fatalf("Questions 1/1 asking 'Implement this plan?' must classify as V2DialogQuestion, got %q", got)
+	}
+
+	// P1-5: Generic MCP approval header matches MCP tools, NOT exec_command.
+	mcpAllow := strings.Join([]string{
+		"Would you like to allow access to mcp-server?",
+		"",
+		"› 1. Yes, proceed (y)",
+		"  2. No",
+		"",
+		"Press enter to confirm or esc to cancel",
+	}, "\n")
+	rdMCP := CheckDialogReady("codex", mcpAllow)
+	if CodexToolCompatibleWithDialog("exec_command", rdMCP) {
+		t.Fatalf("MCP approval header must NOT be compatible with exec_command")
+	}
+	if !CodexToolCompatibleWithDialog("mcp__github__list_issues", rdMCP) {
+		t.Fatalf("MCP approval header should be compatible with MCP tool call")
+	}
 }

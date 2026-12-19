@@ -642,3 +642,67 @@ func TestRound2PermissionRegistryRegisterPreservesVerbatimToolUseID(t *testing.T
 		t.Fatal("timed out waiting for Register to unblock")
 	}
 }
+
+func TestRound3CodexCustomTextBindsFocusedOptionPrePasteAndPreEnter(t *testing.T) {
+	// P0-B: Codex request_user_input custom text is bound to the focused option
+	// ("2. None of the above"). If focus moves to "1. Staging" before paste ->
+	// refused with exit=20 (0 bytes pasted). If focus moves between paste and
+	// Enter -> refused with exitPartialSent (23) and 0 Enter pressed.
+	ts := time.Now().UTC().Format(time.RFC3339)
+	qLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_q_focus","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"Which env?\"}]}"}}`+"\n", ts)
+	focusOpt2 := strings.Join([]string{
+		"Questions 1/1 (1 unanswered)",
+		"Which env?",
+		"",
+		"  1. Staging",
+		"› 2. None of the above",
+		"",
+		"tab to add notes | enter to submit answer | esc to interrupt",
+	}, "\n")
+	focusOpt1 := strings.Replace(strings.Replace(focusOpt2, "  1. Staging", "› 1. Staging", 1), "› 2. None of the above", "  2. None of the above", 1)
+	stepKey := convo.DialogStepKey("codex", convo.CheckDialogReady("codex", focusOpt2))
+	gate := makeCallGateWithStep("codex", "33333333-4444-4555-8666-777777777777", "call_q_focus", "2. None of the above", stepKey)
+
+	// 1. Focus moved to option 1 BEFORE paste -> exit=20 menu_changed, 0 bytes pasted.
+	env1, pasted1 := makeFakeCodexCallEnv(t, qLog, func(int, []string) string { return focusOpt1 })
+	res1 := env1.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  env1.sock,
+		PID:     env1.pid,
+		Start:   env1.start,
+		SID:     env1.sid,
+		LenSpec: "6",
+		Text:    []byte("custom"),
+		Gate:    gate,
+		LogPath: env1.logPath,
+	})
+	if res1.Exit != 20 || len(*pasted1) != 0 || len(*env1.sent) != 0 {
+		t.Fatalf("pre-paste focus shift must refuse with exit=20 and 0 bytes pasted, got res=%+v pasted=%v sent=%v", res1, *pasted1, *env1.sent)
+	}
+
+	// 2. Focus moves from option 2 -> option 1 BETWEEN paste and Enter -> exitPartialSent (23), 0 Enter pressed.
+	var pastedPtr *[]string
+	env2, pasted2 := makeFakeCodexCallEnv(t, qLog, func(int, []string) string {
+		if pastedPtr != nil && len(*pastedPtr) > 0 {
+			return focusOpt1
+		}
+		return focusOpt2
+	})
+	pastedPtr = pasted2
+	res2 := env2.ps.Send(context.Background(), proto.PaneSendParams{
+		Mode:    "herdr",
+		Pane:    "w1:p1",
+		Socket:  env2.sock,
+		PID:     env2.pid,
+		Start:   env2.start,
+		SID:     env2.sid,
+		LenSpec: "6",
+		Text:    []byte("custom"),
+		Gate:    gate,
+		LogPath: env2.logPath,
+	})
+	if res2.Exit != exitPartialSent || len(*pasted2) != 1 || len(*env2.sent) != 0 {
+		t.Fatalf("post-paste focus shift must return exitPartialSent (23) without Enter, got res=%+v pasted=%v sent=%v", res2, *pasted2, *env2.sent)
+	}
+}

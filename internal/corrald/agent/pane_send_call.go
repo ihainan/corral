@@ -344,6 +344,12 @@ func (r *gatedRun) checkCallInitialGate() int {
 			r.refusalReason = "menu_changed"
 			return 20
 		}
+		if r.pg.callAgent == "codex" && r.pg.menuWant != "" {
+			if verr := convo.VerifyDialogEnterTarget("codex", rd, r.pg.menuWant); verr != nil {
+				r.refusalReason = "menu_changed"
+				return 20
+			}
+		}
 	}
 	r.callReady = rd
 	r.callLogCursor = cur

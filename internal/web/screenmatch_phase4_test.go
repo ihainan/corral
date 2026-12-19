@@ -20,6 +20,7 @@ import (
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/config"
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/corrald/agent"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -1126,7 +1127,7 @@ func TestRound2HerdrUnlabeledPaneLiveProcAndPartialSent(t *testing.T) {
 			return herdrClaudeProbeResult{
 				noProc:    true,
 				noProcSID: "77777777-7777-4777-8777-777777777701",
-				noProcLog: "/home/test/.claude/projects/p/77777777-7777-4777-8777-777777777701.jsonl",
+				noProcLog: "/home/dev/.claude/projects/p/77777777-7777-4777-8777-777777777701.jsonl",
 				logBytes:  []byte(claudeLog),
 				logOK:     true,
 				logSize:   int64(len(claudeLog)),
@@ -1188,7 +1189,7 @@ func TestRound2HerdrUnlabeledPaneLiveProcAndPartialSent(t *testing.T) {
 				start: 99001,
 				fg:    fgFlag,
 				sid:   codexSID,
-				log:   "/home/test/.codex/sessions/2026/12/19/rollout-" + codexSID + ".jsonl",
+				log:   "/home/dev/.codex/sessions/2026/12/19/rollout-" + codexSID + ".jsonl",
 			}
 		}
 		codexInstanceLogMu.Unlock()
@@ -1228,6 +1229,254 @@ func TestRound2HerdrUnlabeledPaneLiveProcAndPartialSent(t *testing.T) {
 		}
 		if typed := hd.typed(); len(typed) != 1 || fmt.Sprint(typed[0]["keys"]) != "[down]" {
 			t.Fatalf("expected only [down] sent and NO enter, got %v", typed)
+		}
+	}
+}
+
+func TestRound3UnconditionalDigestGuardV2OffSpaceHerdrTwoStepAndPermissionRegistryE2E(t *testing.T) {
+	ctx := context.Background()
+	ts := time.Now().UTC().Format(time.RFC3339)
+
+	// 1. P0-A: Cache-miss + mutated live digest MUST refuse with 409 screen_changed
+	// EVEN WHEN choice != "" ("1. Yes").
+	qLog := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_q_miss","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"Q1?\"},{\"question\":\"Q2?\"}]}"}}`+"\n", ts)
+	q2Screen := strings.Join([]string{
+		"Questions 2/2 (1 unanswered)",
+		"Q2?",
+		"",
+		"› 1. Yes",
+		"  2. No",
+		"",
+		"tab to add notes | enter to submit answer",
+	}, "\n")
+	fMiss := newPhase4ReplyFixture(t, "codex", "66666666-6666-4666-8666-666666666611", true, proto.DefaultFeatures(), q2Screen, qLog)
+	fMiss.env.srv.screenMatchV2Enabled = true
+	p := fMiss.basePayload()
+	p["digest"] = strings.Repeat("f", 64) // Q1 digest not in cache and != Q2 live digest
+	p["instance_id"] = "call_q_miss"
+	p["keys"] = []string{"enter"}
+	p["choice"] = "1. Yes" // non-empty choice MUST still refuse!
+	st, rep := fMiss.call("reply", p)
+	if st != http.StatusConflict || rep["error"] != "screen_changed" || fMiss.paneSendCalls.Load() != 0 {
+		t.Fatalf("cache-miss mutated digest with non-empty choice must fail closed with 409 screen_changed 0 sends, got (%d, %+v) sends=%d", st, rep, fMiss.paneSendCalls.Load())
+	}
+
+	// 2. P1-3: convoGatedWithTmuxAndInstance uses 4 MiB host tail when V2=true and 512 KiB when V2=false.
+	cmdOff := convoGatedWithTmuxAndInstance("reply:abc", "tmux", "s1", "%0", "", 100, 200, "sid", "keys", []string{"Enter"}, 0, tmuxTargetID{SessionID: "$0"}, claudeHostInstance{ID: "toolu_1", LogPath: "/home/dev/a.jsonl", V2: false})
+	cmdOn := convoGatedWithTmuxAndInstance("reply:abc", "tmux", "s1", "%0", "", 100, 200, "sid", "keys", []string{"Enter"}, 0, tmuxTargetID{SessionID: "$0"}, claudeHostInstance{ID: "toolu_1", LogPath: "/home/dev/a.jsonl", V2: true})
+	if !strings.Contains(cmdOn, "4194304") || !strings.Contains(cmdOff, "524288") {
+		t.Fatalf("expected V2=true 4 MiB and V2=false 512 KiB host tail window")
+	}
+	if len(cmdOn) >= 116<<10 {
+		t.Fatalf("convoGatedWithTmuxAndInstance size %d must stay strictly < 116 KiB", len(cmdOn))
+	}
+
+	// 3. P0-E: CORRAL_SCREEN_MATCH_V2=off SSH Space reply stays single-command (does not trigger V2 isSpaceReply).
+	multiScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"←  ☐ Features  ✔ Submit  →",
+		"Pick features:",
+		"❯ 1. [ ] Alpha",
+		"  2. [ ] Beta",
+		"  Submit",
+		"Space to toggle · Enter to select · Esc to cancel",
+	}, "\n")
+	multiLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_space_v1","name":"AskUserQuestion","input":{"questions":[{"header":"Features","question":"Pick features:","multiSelect":true,"options":[{"label":"Alpha"},{"label":"Beta"}]}]}}]}}` + "\n"
+	fSpaceOff := newPhase4ReplyFixture(t, "claude", "66666666-6666-4666-8666-666666666612", false, nil, multiScreen, multiLog)
+	fSpaceOff.env.srv.screenMatchV2Enabled = false
+	st, scr := fSpaceOff.call("screen", fSpaceOff.basePayload())
+	if st != http.StatusOK {
+		t.Fatalf("v2=off space screen = (%d, %+v)", st, scr)
+	}
+	p = fSpaceOff.basePayload()
+	p["digest"] = scr["digest"]
+	p["instance_id"] = "toolu_space_v1"
+	p["keys"] = []string{"space"}
+	st, rep = fSpaceOff.call("reply", p)
+	if st != http.StatusOK || fSpaceOff.sshSendCalls.Load() != 1 {
+		t.Fatalf("v2=off SSH Space must keep original single-command send, got (%d, %+v) sends=%d", st, rep, fSpaceOff.sshSendCalls.Load())
+	}
+
+	// 4. P0-G & P1-1: Herdr direct two-step text uses fresh single-request client for Enter
+	//    AND navigation pre-verifies before sending leading arrow key (0 keys if already changed).
+	{
+		h := newHarness(t)
+		h.srv.screenMatchV2Enabled = true
+		admin := h.admin()
+		hd := newFakeHerdr(t)
+		hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "agent_status": "blocked"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "workspace_id": "w1", "agent": "codex", "status": "blocked"}},
+		)
+		base, _ := herdrReplyEnv(t, h, admin, hd)
+		qScreen := strings.Join([]string{
+			"Questions 1/1 (1 unanswered)",
+			"Which env?",
+			"",
+			"  1. Staging",
+			"› 2. None of the above",
+			"",
+			"tab to add notes | enter to submit answer | esc to interrupt",
+		}, "\n")
+		hd.setScreen(qScreen)
+		q1Log := fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"call_herdr_txt","name":"request_user_input","arguments":"{\"questions\":[{\"question\":\"Which env?\"}]}"}}`+"\n", ts)
+		codexSID := "77777777-7777-4777-8777-777777777713"
+		curPID := int64(6001)
+		codexInstanceLogMu.Lock()
+		prevLog := codexInstanceLogHook
+		prevFront := codexFrontHook
+		codexInstanceLogHook = func(context.Context, *term.Session, string, string) ([]byte, bool) {
+			return []byte(q1Log), true
+		}
+		codexFrontHook = func(context.Context, *term.Session, string, string) *convoProc {
+			return &convoProc{
+				agent: "codex",
+				pid:   curPID,
+				start: 88001,
+				fg:    true,
+				sid:   codexSID,
+				log:   "/home/dev/.codex/sessions/2026/12/19/rollout-" + codexSID + ".jsonl",
+			}
+		}
+		codexInstanceLogMu.Unlock()
+		defer func() {
+			codexInstanceLogMu.Lock()
+			codexInstanceLogHook = prevLog
+			codexFrontHook = prevFront
+			codexInstanceLogMu.Unlock()
+		}()
+
+		r := admin.do("GET", base+"screen", nil)
+		mustStatus(t, r, 200, "codex text screen")
+		dig, _ := r.json()["digest"].(string)
+		// Send free-text custom answer: must succeed across TWO separate single-request herdr connections!
+		rep := admin.do("POST", base+"reply", map[string]any{
+			"digest":      dig,
+			"instance_id": "call_herdr_txt",
+			"text":        "custom-env",
+		})
+		mustStatus(t, rep, 200, "herdr two-step free-text with fresh enterTyper dial must succeed")
+		typed := hd.typed()
+		if len(typed) != 2 || typed[0]["text"] != "custom-env" || fmt.Sprint(typed[1]["keys"]) != "[enter]" {
+			t.Fatalf("expected 2 separate herdr sends (text then enter), got %v", typed)
+		}
+	}
+
+	// 5. P1-6: End-to-end agent.NewPermissionRegistry -> Register(ToolUseID) ->
+	//    apiConversationPermission -> SQLite ApprovalReceipt (V2=on vs V2=off).
+	{
+		reg := agent.NewPermissionRegistry(agent.PermissionRegistryOptions{
+			HoldTimeout: 5 * time.Second,
+		})
+		e2eSID := "aaaa1111-2222-4333-8444-555555555501"
+		env := newFakeGatedEnvWithFeatures(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+			if req.Method == proto.MethodPermissionDecide {
+				var dp proto.PermissionDecideParams
+				_ = json.Unmarshal(req.Params, &dp)
+				res, rpcErr := reg.Decide(dp)
+				if rpcErr != nil {
+					_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Error: rpcErr})
+					return
+				}
+				resBytes, _ := json.Marshal(res)
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			}
+		})
+		env.sess.Persistence = "tmux"
+		env.sess.TmuxSession = "s1"
+		env.srv.cfg = &config.Config{}
+		env.srv.approvalReceiptsEnabled = true
+		env.srv.permHooks = permHookStore{signer: testPermVault(t, 0x42)}
+		locateOut := "tmux=%0 99 /dev/pts/1\x00panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + e2eSID + "\nlog=/home/dev/.claude/projects/-repo/" + e2eSID + ".jsonl\nagent=claude\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				_, _ = ch.Write([]byte(locateOut))
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		permTarget := permLaunchTarget{OwnerID: env.userID, HostID: env.hostID, TmuxSession: "s1", TmuxPane: "%0"}
+		launchTok, err := env.srv.permHooks.mintLaunchToken(permTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		runCase := func(v2On bool, toolUseID string) string {
+			env.srv.screenMatchV2Enabled = v2On
+			regCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			regDone := make(chan proto.PermissionRegisterResult, 1)
+			go func() {
+				res, _ := reg.Register(regCtx, nil, proto.PermissionRegisterParams{
+					SessionID: e2eSID,
+					CWD:       "/work/proj",
+					ToolUseID: toolUseID,
+					ToolName:  "Bash",
+					ToolInput: json.RawMessage(`{"command":"pwd"}`),
+				})
+				regDone <- res
+			}()
+			var info proto.PermissionRequestInfo
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if list := reg.List(); len(list) == 1 {
+					info = list[0]
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if info.ID == "" {
+				t.Fatalf("timed out waiting for PermissionRegistry.Register (v2=%v)", v2On)
+			}
+			info.LaunchToken = launchTok
+			env.srv.permHooks.upsertRequest(env.userID, env.hostID, info, permTarget)
+
+			rawBody, _ := json.Marshal(map[string]any{
+				"request_id": info.ID,
+				"pane":       "%0",
+				"behavior":   "allow",
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+env.sess.ID+"/conversation/permission", bytes.NewReader(rawBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.SetPathValue("id", env.sess.ID)
+			req = req.WithContext(context.WithValue(req.Context(), userKey, &store.User{ID: env.userID, Username: "alice", Role: "user"}))
+			rec := httptest.NewRecorder()
+			env.srv.apiConversationPermission(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("E2E permission decide (v2=%v) = (%d, %s), want 200", v2On, rec.Code, rec.Body.String())
+			}
+			select {
+			case <-regDone:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("PermissionRegistry.Register did not unblock after Decide (v2=%v)", v2On)
+			}
+			return info.ID
+		}
+
+		// V2=on: SQLite receipt InstanceID == verbatim ToolUseID ("toolu_e2e_hook_1").
+		_ = runCase(true, "toolu_e2e_hook_1")
+		recsOn, err := env.srv.store.ListApprovalReceipts(ctx, env.sess.ID, "%0", e2eSID, 30)
+		if err != nil || len(recsOn) != 1 || recsOn[0].InstanceID != "toolu_e2e_hook_1" {
+			t.Fatalf("E2E V2=on receipt must persist verbatim ToolUseID, got (%+v, %v)", recsOn, err)
+		}
+
+		// V2=off: SQLite receipt InstanceID == req.ID (baseline).
+		reqOffID := runCase(false, "toolu_e2e_ignored_off")
+		recsAll, err := env.srv.store.ListApprovalReceipts(ctx, env.sess.ID, "%0", e2eSID, 30)
+		if err != nil {
+			t.Fatalf("ListApprovalReceipts failed: %v", err)
+		}
+		foundOff := false
+		for _, r := range recsAll {
+			if r.InstanceID == "toolu_e2e_ignored_off" {
+				t.Fatalf("E2E V2=off receipt must NOT use ToolUseID, got %+v", r)
+			}
+			if r.InstanceID == reqOffID {
+				foundOff = true
+			}
+		}
+		if !foundOff {
+			t.Fatalf("E2E V2=off receipt must persist req.ID (%q), got %+v", reqOffID, recsAll)
 		}
 	}
 }

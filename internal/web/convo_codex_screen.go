@@ -268,6 +268,14 @@ func (s *Server) verifyCodexLiveCallWithCell(ctx context.Context, sess *term.Ses
 }
 
 func (s *Server) codexFrontForHerdrPane(ctx context.Context, sess *term.Session, socket, pane string) *convoProc {
+	return s.codexFrontForHerdrPaneMode(ctx, sess, socket, pane, false)
+}
+
+func (s *Server) codexFrontForHerdrPaneAllowUntagged(ctx context.Context, sess *term.Session, socket, pane string) *convoProc {
+	return s.codexFrontForHerdrPaneMode(ctx, sess, socket, pane, true)
+}
+
+func (s *Server) codexFrontForHerdrPaneMode(ctx context.Context, sess *term.Session, socket, pane string, allowUntagged bool) *convoProc {
 	codexInstanceLogMu.RLock()
 	fhook := codexFrontHook
 	hasLogHook := codexInstanceLogHook != nil
@@ -281,7 +289,7 @@ func (s *Server) codexFrontForHerdrPane(ctx context.Context, sess *term.Session,
 	if s == nil || sess == nil || socket == "" || pane == "" {
 		return nil
 	}
-	return s.codexFront(ctx, sess, socket, pane)
+	return s.codexFrontWithUntagged(ctx, sess, socket, pane, allowUntagged)
 }
 
 func (s *Server) codexLogPathForHerdrPane(ctx context.Context, sess *term.Session, socket, pane string) string {

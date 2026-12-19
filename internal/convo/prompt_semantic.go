@@ -2079,6 +2079,14 @@ func classifyAndBuildPrompt(rawLines, ansiLines, workLines []string, searchFloor
 			screenCols = promptScreenCols(rawLines)
 		}
 		ownNum, ownDraft := detectSemanticOwn(opts, blk, screenCols, isNewAskTab)
+		askNoTopBorder := true
+		for i := headerStart - 1; i >= searchFloor; i-- {
+			if strings.TrimSpace(stripBoxBorders(workLines[i])) != "" {
+				askNoTopBorder = false
+				break
+			}
+		}
+		askTopClipped := hasUpScrollHintBelow(workLines, blk.lastLine) || (tabIdx < 0 && (askNoTopBorder || scrolled))
 		return &PromptSemantic{
 			Version:            PromptSemanticVersion,
 			Kind:               PromptKindClaudeAsk,
@@ -2092,6 +2100,7 @@ func classifyAndBuildPrompt(rawLines, ansiLines, workLines []string, searchFloor
 			QuestionLines:      qLines,
 			QuestionScreenRows: qRows,
 			ScreenCols:         screenCols,
+			TopClipped:         askTopClipped,
 			Scrolled:           scrolled,
 			Options:            opts,
 			SelectedIndex:      blk.selectedIdx,

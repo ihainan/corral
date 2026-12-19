@@ -693,7 +693,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			return out, err
 		}
-		isSpaceReply := lenSpec == "keys" && isReplyGate(req.Gate) && keysHasSpace(req.Keys) && req.VerifyFinalScreen != nil
+		isSpaceReply := s.screenMatchV2On() && lenSpec == "keys" && isReplyGate(req.Gate) && keysHasSpace(req.Keys) && req.VerifyFinalScreen != nil
 		if isSpaceReply {
 			var steps sync.WaitGroup
 			steps.Add(1)
@@ -773,6 +773,26 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			cmd := convoGatedWithTmuxAndInstance(finalGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", req.Keys[spaceIdx:], readLines, tmuxTarget, hostInst)
 			steps.Add(1)
 			out, err := execGatedSSH(ctx, cmd, "", steps.Done)
+			if err != nil && keysSent > 0 {
+				var hostExitErr *sshx.ExitError
+				if errors.As(err, &hostExitErr) && hostExitErr.Status != 0 {
+					detail := "screen_changed"
+					switch hostExitErr.Status {
+					case exitTmuxPaneMoved:
+						detail = "pane_moved"
+					case 25:
+						detail = "instance_changed"
+					case 26:
+						detail = "instance_not_found"
+					case 3:
+						detail = "agent_changed"
+					}
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{Stage: "before_key", KeyIndex: keysSent + 1, Reason: detail, KeysSent: keysSent}
+					}
+					err = &sshx.ExitError{Status: exitPartialSent}
+				}
+			}
 			if req.What != "" {
 				s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
 			}
@@ -849,6 +869,26 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			enterCmd := convoGatedWithTmuxAndInstance(finalGate, req.Mode, req.Session, req.Pane, req.Socket, req.PID, req.Start, req.SID, "keys", []string{"Enter"}, readLines, tmuxTarget, hostInst)
 			steps.Add(1)
 			out, err := execGatedSSH(ctx, enterCmd, "", steps.Done)
+			if err != nil {
+				var hostExitErr *sshx.ExitError
+				if errors.As(err, &hostExitErr) && hostExitErr.Status != 0 {
+					detail := "screen_changed"
+					switch hostExitErr.Status {
+					case exitTmuxPaneMoved:
+						detail = "pane_moved"
+					case 25:
+						detail = "instance_changed"
+					case 26:
+						detail = "instance_not_found"
+					case 3:
+						detail = "agent_changed"
+					}
+					if req.RefusalOut != nil {
+						*req.RefusalOut = &gatedRefusalMeta{Stage: "before_enter", KeyIndex: 2, Reason: detail, KeysSent: 1}
+					}
+					err = &sshx.ExitError{Status: exitPartialSent}
+				}
+			}
 			if req.What != "" {
 				s.perfGatedVia(req.What, "ssh", t0, err, sess.HostID)
 			}

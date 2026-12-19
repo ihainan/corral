@@ -6798,7 +6798,9 @@ check_claude_inst() {
   [ -n "$instid" ] || return 0
   [ -n "$instlog" ] || exit 26
   [ -f "$instlog" ] && [ ! -L "$instlog" ] && [ ! -L "${instlog%/*}" ] || exit 26
-  tail -c 524288 "$instlog" 2>/dev/null | LC_ALL=C awk -v id="$instid" -v cx="$cx" -v v2="$v2" '
+  _itail=524288
+  [ "$v2" = "1" ] && _itail=4194304
+  tail -c "$_itail" "$instlog" 2>/dev/null | LC_ALL=C awk -v id="$instid" -v cx="$cx" -v v2="$v2" '
     {
       norm = $0
       gsub(/[ \t]*:[ \t]*/, ":", norm)
@@ -8619,6 +8621,11 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			} else if front.agent == "codex" && hasCxCache {
 				cachedScreen = cachedCx.screen
 			}
+			if cachedScreen == "" {
+				if rawScr, ok := s.countdowns.screenForDigest(b.Digest); ok {
+					cachedScreen = rawScr
+				}
+			}
 			if s.corraldSupportsCallGate(sess) {
 				if front.agent == "claude" && hasSemCache {
 					if cachedSem.sem != nil {
@@ -8649,7 +8656,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						return
 					}
 					_, liveDig, _ := screenOf(liveOut)
-					if strings.TrimSpace(b.Choice) == "" && liveDig != b.Digest {
+					if liveDig != b.Digest {
 						ended.Done()
 						reason = "screen_changed"
 						writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
@@ -8661,8 +8668,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					replyScreenFromCache = false
 				}
 				stepWant := ""
+				var clickedRD convo.DialogReadiness
 				if clickedScreen != "" {
-					clickedRD := convo.CheckDialogReady(front.agent, clickedScreen)
+					clickedRD = convo.CheckDialogReady(front.agent, clickedScreen)
 					if !clickedRD.Ready {
 						ended.Done()
 						reason = "screen_not_ready"
@@ -8673,17 +8681,17 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					stepWant = convo.DialogStepKey(front.agent, clickedRD)
 				}
 				if keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || convo.KeysHaveSpace(b.Keys) {
-					resolveTargetFromScreen := func(scr string) (string, error) {
+					resolveTargetFromRD := func(rd convo.DialogReadiness) (string, error) {
 						if keysHasEnter(b.Keys) {
-							return convo.ResolveMenuEnterTarget(front.agent, scr, b.Keys, b.Choice)
+							return convo.ResolveDialogEnterTargetV2(front.agent, rd, b.Keys, b.Choice)
 						}
 						if convo.IsMenuDigitKeys(b.Keys) {
-							return convo.ResolveMenuDigitTarget(front.agent, scr, b.Keys, b.Choice)
+							return convo.ResolveDialogDigitTargetV2(front.agent, rd, b.Keys, b.Choice)
 						}
-						return convo.ResolveDialogSpaceTarget(front.agent, convo.CheckDialogReady(front.agent, scr), b.Keys, b.Choice)
+						return convo.ResolveDialogSpaceTarget(front.agent, rd, b.Keys, b.Choice)
 					}
 					if clickedScreen != "" {
-						tgt, rerr := resolveTargetFromScreen(clickedScreen)
+						tgt, rerr := resolveTargetFromRD(clickedRD)
 						if rerr != nil || strings.TrimSpace(tgt) == "" {
 							ended.Done()
 							if errors.Is(rerr, convo.ErrMenuChanged) {
@@ -8708,6 +8716,15 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						}
 					}
 					semChoiceLabel = menuWant
+				} else if !b.Fill && text != "" && front.agent == "codex" && clickedRD.Ready {
+					tgt, rerr := convo.ResolveCodexTextFocusTargetV2(clickedRD)
+					if rerr != nil || strings.TrimSpace(tgt) == "" {
+						ended.Done()
+						reason = "menu_unreadable"
+						writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+						return
+					}
+					menuWant = tgt
 				}
 				semInstanceID = wantCallID
 				semLogPath = logPath
@@ -8724,6 +8741,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				// incomplete turn window, verbatim call_id + CheckDialogReady +
 				// step/target binding, and host-side compact instid check.
 				var liveOut []byte
+				var baseCursor logReceiptCursor
 				atomicOK := false
 				for attempt := 0; attempt < 2; attempt++ {
 					cur1 := s.snapshotLogFileCursor(ctx, sess, logPath, 0)
@@ -8733,11 +8751,19 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						return
 					}
 					cur2 := s.snapshotLogFileCursor(ctx, sess, logPath, 0)
-					if cur1.captured && cur2.captured && !cur1.mockMode && !cur2.mockMode {
-						if cur2.dev != cur1.dev || cur2.inode != cur1.inode || cur2.offset != cur1.offset {
+					if sess.Client() != nil {
+						if !cur1.captured || !cur2.captured {
+							continue
+						}
+						if !cur1.mockMode && !cur2.mockMode {
+							if cur2.dev != cur1.dev || cur2.inode != cur1.inode || cur2.offset != cur1.offset {
+								continue
+							}
+						} else if cur2.offset != cur1.offset {
 							continue
 						}
 					}
+					baseCursor = cur2
 					atomicOK = true
 					break
 				}
@@ -8749,7 +8775,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				}
 				liveStr := string(liveOut)
 				_, liveDigest, _ := screenOf(liveOut)
-				if strings.TrimSpace(b.Choice) == "" && cachedScreen == "" && liveDigest != b.Digest {
+				if cachedScreen == "" && liveDigest != b.Digest {
 					ended.Done()
 					reason = "screen_changed"
 					writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
@@ -8892,6 +8918,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						anchorRD = crd
 					}
 				}
+				initialReplyScreen = anchorScreen
 				stepWant := convo.DialogStepKey(front.agent, anchorRD)
 				if stepWant != "" && convo.DialogStepKey(front.agent, rd) != stepWant {
 					ended.Done()
@@ -8900,7 +8927,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					return
 				}
 				if keysHasEnter(b.Keys) {
-					tgt, rerr := convo.ResolveMenuEnterTarget(front.agent, anchorScreen, b.Keys, b.Choice)
+					tgt, rerr := convo.ResolveDialogEnterTargetV2(front.agent, anchorRD, b.Keys, b.Choice)
 					if rerr != nil || strings.TrimSpace(tgt) == "" {
 						ended.Done()
 						if errors.Is(rerr, convo.ErrMenuChanged) {
@@ -8915,7 +8942,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					menuWant = tgt
 					semChoiceLabel = tgt
 				} else if convo.IsMenuDigitKeys(b.Keys) {
-					tgt, rerr := convo.ResolveMenuDigitTarget(front.agent, anchorScreen, b.Keys, b.Choice)
+					tgt, rerr := convo.ResolveDialogDigitTargetV2(front.agent, anchorRD, b.Keys, b.Choice)
 					if rerr != nil || strings.TrimSpace(tgt) == "" {
 						ended.Done()
 						if errors.Is(rerr, convo.ErrMenuChanged) {
@@ -8944,6 +8971,21 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					}
 					menuWant = tgt
 					semChoiceLabel = tgt
+				} else if !b.Fill && text != "" && front.agent == "codex" {
+					tgt, rerr := convo.ResolveCodexTextFocusTargetV2(anchorRD)
+					if rerr != nil || strings.TrimSpace(tgt) == "" {
+						ended.Done()
+						reason = "menu_unreadable"
+						writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
+						return
+					}
+					if verr := convo.VerifyDialogEnterTarget("codex", rd, tgt); verr != nil {
+						ended.Done()
+						reason = "menu_changed"
+						writeError(w, http.StatusConflict, "menu_changed", convo.ErrMenuChanged.Error())
+						return
+					}
+					menuWant = tgt
 				}
 				liveReplyDigest = liveDigest
 				if front.agent == "codex" {
@@ -8976,6 +9018,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				expectedTarget := menuWant
 				expectedIsText := !b.Fill && text != ""
 				expectedIsSpace := convo.KeysHaveSpace(b.Keys)
+				expectedBaseCursor := baseCursor
 				sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
 					replyScreenText = string(finalRaw)
 					replyScreenFromCache = false
@@ -8993,6 +9036,11 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						if expectedAgent == "claude" && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
 							return &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
 						}
+						if expectedAgent == "codex" && expectedTarget != "" {
+							if verr := convo.VerifyDialogEnterTarget("codex", finalRD, expectedTarget); verr != nil {
+								return &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+							}
+						}
 					}
 					if expectedIsSpace {
 						if verr := convo.VerifyDialogSpaceTarget(expectedAgent, finalRD, expectedTarget); verr != nil {
@@ -9002,63 +9050,103 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 							return &sshFinalRefusal{Status: 21, Reason: "menu_unreadable", Screen: finalRaw}
 						}
 					}
-					curBefore := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
-					if expectedAgent == "claude" {
-						if finalRD.Semantic == nil || finalRD.Semantic.TopClipped || strings.TrimSpace(finalRD.Semantic.AgentType) != "" {
-							return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+					for attempt := 0; attempt < 2; attempt++ {
+						curBefore := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
+						if expectedBaseCursor.captured && !expectedBaseCursor.mockMode && curBefore.captured && !curBefore.mockMode {
+							if curBefore.dev != expectedBaseCursor.dev || curBefore.inode != expectedBaseCursor.inode || curBefore.offset < expectedBaseCursor.offset {
+								return &sshFinalRefusal{Status: 10, Reason: "log_rotated", Screen: finalRaw}
+							}
 						}
-						fChk, _, _, ok := s.verifyClaudeCallV2Expanded(vctx, sess, expectedLogPath, expectedID, string(finalRaw), "")
+						if expectedAgent == "claude" {
+							if finalRD.Semantic == nil || finalRD.Semantic.TopClipped || strings.TrimSpace(finalRD.Semantic.AgentType) != "" {
+								return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+							}
+							fChk, _, _, ok := s.verifyClaudeCallV2Expanded(vctx, sess, expectedLogPath, expectedID, string(finalRaw), "")
+							if !ok {
+								return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+							}
+							curAfter := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
+							if sess.Client() != nil {
+								if !curBefore.captured || !curAfter.captured {
+									if attempt == 0 {
+										continue
+									}
+									return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+								}
+								if !curBefore.mockMode && !curAfter.mockMode {
+									if curAfter.dev != curBefore.dev || curAfter.inode != curBefore.inode || curAfter.offset != curBefore.offset {
+										if attempt == 0 {
+											continue
+										}
+										return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+									}
+								} else if curAfter.offset != curBefore.offset {
+									if attempt == 0 {
+										continue
+									}
+									return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+								}
+							}
+							switch fChk.Status {
+							case convo.InstanceOK:
+								if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
+									return &sshFinalRefusal{Status: 10, Reason: "state_changed", Screen: finalRaw}
+								}
+								return nil
+							case convo.InstanceAnswered:
+								return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+							case convo.InstanceSuperseded:
+								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							case convo.InstanceAmbiguous:
+								return &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
+							default:
+								return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+							}
+						}
+						fCx, _, _, ok := s.verifyCodexCallV2Expanded(vctx, sess, b.Pane, expectedLogPath, expectedID, string(finalRaw))
 						if !ok {
 							return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 						}
 						curAfter := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
-						if curBefore.captured && curAfter.captured && !curBefore.mockMode && !curAfter.mockMode {
-							if curAfter.dev != curBefore.dev || curAfter.inode != curBefore.inode || curAfter.offset != curBefore.offset {
+						if sess.Client() != nil {
+							if !curBefore.captured || !curAfter.captured {
+								if attempt == 0 {
+									continue
+								}
+								return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+							}
+							if !curBefore.mockMode && !curAfter.mockMode {
+								if curAfter.dev != curBefore.dev || curAfter.inode != curBefore.inode || curAfter.offset != curBefore.offset {
+									if attempt == 0 {
+										continue
+									}
+									return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+								}
+							} else if curAfter.offset != curBefore.offset {
+								if attempt == 0 {
+									continue
+								}
 								return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 							}
 						}
-						switch fChk.Status {
+						switch fCx.Status {
 						case convo.InstanceOK:
-							if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
-								return &sshFinalRefusal{Status: 10, Reason: "state_changed", Screen: finalRaw}
-							}
 							return nil
 						case convo.InstanceAnswered:
+							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
 							return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
 						case convo.InstanceSuperseded:
+							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
 							return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
 						case convo.InstanceAmbiguous:
+							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
 							return &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
 						default:
+							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
 							return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 						}
 					}
-					fCx, _, _, ok := s.verifyCodexCallV2Expanded(vctx, sess, b.Pane, expectedLogPath, expectedID, string(finalRaw))
-					if !ok {
-						return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
-					}
-					curAfter := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
-					if curBefore.captured && curAfter.captured && !curBefore.mockMode && !curAfter.mockMode {
-						if curAfter.dev != curBefore.dev || curAfter.inode != curBefore.inode || curAfter.offset != curBefore.offset {
-							return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
-						}
-					}
-					switch fCx.Status {
-					case convo.InstanceOK:
-						return nil
-					case convo.InstanceAnswered:
-						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
-						return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
-					case convo.InstanceSuperseded:
-						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
-						return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
-					case convo.InstanceAmbiguous:
-						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
-						return &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
-					default:
-						s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedID)
-						return &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
-					}
+					return &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 				}
 				replyGateForLog = gate
 			}

@@ -20,6 +20,7 @@ type CodexPendingCall struct {
 	Justification string
 	Workdir       string
 	Questions     []string
+	PatchPaths    []string
 }
 
 // CodexInstanceMatch is returned by FindPendingCodexCall and
@@ -33,6 +34,7 @@ type CodexInstanceMatch struct {
 	Justification string         `json:"justification,omitempty"`
 	Workdir       string         `json:"workdir,omitempty"`
 	Questions     []string       `json:"questions,omitempty"`
+	PatchPaths    []string       `json:"patch_paths,omitempty"`
 	Candidates    []string       `json:"candidates,omitempty"`
 }
 
@@ -52,6 +54,54 @@ func isCodexPatchToolName(name string) bool {
 	default:
 		return false
 	}
+}
+
+var codexPatchPathLineRe = regexp.MustCompile(`(?m)^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$`)
+
+func extractCodexPatchPathsFromText(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	addPath := func(p string) {
+		p = strings.TrimSpace(p)
+		p = strings.Trim(p, `"'`)
+		if p == "" {
+			return
+		}
+		p = path.Clean(strings.ReplaceAll(p, `\`, `/`))
+		p = strings.TrimPrefix(p, "./")
+		if p == "" || p == "." {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, m := range codexPatchPathLineRe.FindAllStringSubmatch(raw, -1) {
+		addPath(m[1])
+	}
+	var a map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &a) == nil {
+		for _, k := range []string{"path", "file_path", "filePath", "target_file", "filename"} {
+			var s string
+			if json.Unmarshal(a[k], &s) == nil && strings.TrimSpace(s) != "" {
+				addPath(s)
+			}
+		}
+		for _, k := range []string{"patch", "input", "diff", "content"} {
+			var s string
+			if json.Unmarshal(a[k], &s) == nil && s != "" {
+				for _, m := range codexPatchPathLineRe.FindAllStringSubmatch(s, -1) {
+					addPath(m[1])
+				}
+			}
+		}
+	}
+	return out
 }
 
 // extractCodexCallArgs pulls command, justification, workdir, or question texts
@@ -331,14 +381,20 @@ func parseCodexPendingCallsWithMeta(jsonlData []byte, verbatim, fullFromStart bo
 				}
 				var cmd, just, wd string
 				var qs []string
+				var patchPaths []string
 				if p.Type == "function_call" {
 					cmd, just, wd, qs = extractCodexCallArgs(p.Name, p.Arguments)
+					if isCodexPatchToolName(p.Name) {
+						patchPaths = extractCodexPatchPathsFromText(p.Arguments)
+					}
 				} else if p.Name == "exec" {
 					if parsed, ok := extractCodexExecCall(p.Input); ok {
 						cmd = parsed.Cmd
 						just = parsed.Justification
 						wd = parsed.Workdir
 					}
+				} else if isCodexPatchToolName(p.Name) {
+					patchPaths = extractCodexPatchPathsFromText(p.Input)
 				}
 				if idx, dup := seen[id]; dup {
 					allCalls[idx].Name = p.Name
@@ -357,6 +413,9 @@ func parseCodexPendingCallsWithMeta(jsonlData []byte, verbatim, fullFromStart bo
 					if len(qs) > 0 {
 						allCalls[idx].Questions = qs
 					}
+					if len(patchPaths) > 0 {
+						allCalls[idx].PatchPaths = patchPaths
+					}
 				} else {
 					seen[id] = len(allCalls)
 					allCalls = append(allCalls, CodexPendingCall{
@@ -367,6 +426,7 @@ func parseCodexPendingCallsWithMeta(jsonlData []byte, verbatim, fullFromStart bo
 						Justification: just,
 						Workdir:       wd,
 						Questions:     qs,
+						PatchPaths:    patchPaths,
 					})
 				}
 			case "function_call_output":

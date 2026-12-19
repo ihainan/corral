@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
+import { homedir } from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript-api'
+import { appDist } from './app-dist.mjs'
+import { testBrowserFlags, waitPageTarget } from './cdp-target.mjs'
 
 function toDataUrl(tsSource, isTsx = false) {
   const { outputText } = ts.transpileModule(tsSource, {
@@ -241,4 +249,430 @@ assert.match(replyDialogSrc, /serverScreenNotReady \?\s*\([\s\S]*t\('error\.scre
   }
 }
 
-console.log('test-screenmatch-phase4-readonly: PASS')
+// 6. P1-6 / P2-15 Real DOM check in headless Chromium against appDist():
+//    Mount /agents with a blocked Codex agent whose /screen returns persistent
+//    screen_not_ready: true, wait >4200ms (past the 3500ms paintGaveUp timer),
+//    assert 0 interactive option buttons exist in the real DOM while the status
+//    notice + terminal button are shown and polling continues, then clear
+//    screen_not_ready and confirm interactive buttons appear.
+function findChromeBin() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+  ].filter(Boolean)
+  const pwCache = path.join(homedir(), '.cache', 'ms-playwright')
+  if (existsSync(pwCache)) {
+    try {
+      for (const entry of readdirSync(pwCache).sort().reverse()) {
+        if (entry.startsWith('chromium_headless_shell-')) {
+          candidates.push(path.join(pwCache, entry, 'chrome-headless-shell-linux64', 'chrome-headless-shell'))
+        } else if (entry.startsWith('chromium-')) {
+          candidates.push(path.join(pwCache, entry, 'chrome-linux64', 'chrome'))
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return candidates.find((p) => existsSync(p)) || null
+}
+
+function openCdpSocket(wsUrl) {
+  const u = new URL(wsUrl)
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString('base64')
+    const socket = net.connect(Number(u.port), u.hostname)
+    let handshakeDone = false
+    let buf = Buffer.alloc(0)
+    const listeners = []
+    let fragChunks = []
+
+    const writeFrame = (opcode, payload) => {
+      const len = payload.length
+      const mask = crypto.randomBytes(4)
+      let header
+      if (len < 126) {
+        header = Buffer.alloc(6)
+        header[0] = 0x80 | opcode
+        header[1] = 0x80 | len
+        mask.copy(header, 2)
+      } else if (len < 65536) {
+        header = Buffer.alloc(8)
+        header[0] = 0x80 | opcode
+        header[1] = 0x80 | 126
+        header.writeUInt16BE(len, 2)
+        mask.copy(header, 4)
+      } else {
+        header = Buffer.alloc(14)
+        header[0] = 0x80 | opcode
+        header[1] = 0x80 | 127
+        header.writeBigUInt64BE(BigInt(len), 2)
+        mask.copy(header, 10)
+      }
+      const masked = Buffer.allocUnsafe(len)
+      for (let i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i & 3]
+      socket.write(Buffer.concat([header, masked]))
+    }
+
+    socket.on('connect', () => {
+      socket.write(
+        `GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      )
+    })
+    socket.on('error', (err) => {
+      if (!handshakeDone) reject(err)
+    })
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      if (!handshakeDone) {
+        const end = buf.indexOf('\r\n\r\n')
+        if (end < 0) return
+        buf = buf.subarray(end + 4)
+        handshakeDone = true
+        resolve({
+          send: (text) => writeFrame(0x1, Buffer.from(text, 'utf8')),
+          onMessage: (fn) => listeners.push(fn),
+          close: () => socket.destroy(),
+        })
+      }
+      while (buf.length >= 2) {
+        const fin = (buf[0] & 0x80) !== 0
+        const opcode = buf[0] & 0x0f
+        const masked = (buf[1] & 0x80) !== 0
+        let len = buf[1] & 0x7f
+        let offset = 2
+        if (len === 126) {
+          if (buf.length < 4) return
+          len = buf.readUInt16BE(2)
+          offset = 4
+        } else if (len === 127) {
+          if (buf.length < 10) return
+          len = Number(buf.readBigUInt64BE(2))
+          offset = 10
+        }
+        if (masked) offset += 4
+        if (buf.length < offset + len) return
+        const data = buf.subarray(offset, offset + len)
+        buf = buf.subarray(offset + len)
+        if (opcode === 0x9) writeFrame(0xa, data)
+        else if (opcode === 0x8) socket.end()
+        else if (opcode === 0x1 || opcode === 0x0) {
+          fragChunks.push(data)
+          if (fin) {
+            const text = Buffer.concat(fragChunks).toString('utf8')
+            fragChunks = []
+            for (const fn of listeners) fn(text)
+          }
+        }
+      }
+    })
+  })
+}
+
+async function openCdp(wsUrl) {
+  const ws = await openCdpSocket(wsUrl)
+  let nextId = 1
+  const pending = new Map()
+  ws.onMessage((raw) => {
+    const msg = JSON.parse(raw)
+    if (msg.id && pending.has(msg.id)) {
+      const p = pending.get(msg.id)
+      pending.delete(msg.id)
+      if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)))
+      else p.resolve(msg.result)
+    }
+  })
+  const send = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++
+      pending.set(id, { resolve, reject })
+      ws.send(JSON.stringify({ id, method, params }))
+    })
+  const evalJs = async (expression) => {
+    const out = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
+    if (out.exceptionDetails) {
+      throw new Error(out.exceptionDetails.exception?.description || out.exceptionDetails.text)
+    }
+    return out.result?.value
+  }
+  return { send, evalJs, close: () => ws.close() }
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.json': 'application/json; charset=utf-8',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+}
+
+async function runRealDomScreenNotReadyTest() {
+  const chromeBin = findChromeBin()
+  if (!chromeBin) {
+    throw new Error('Chromium binary not found for real DOM screen_not_ready test')
+  }
+  const distDir = await appDist()
+  let screenNotReady = true
+  let screenPolls = 0
+  const nowMs = Date.now()
+  const nowSec = Math.floor(nowMs / 1000)
+  const codexScreenText = [
+    'Would you like to run the following command?',
+    '',
+    '$ echo phase4-dom-test',
+    '',
+    '› 1. Yes, proceed (y)',
+    '  2. No, and tell Codex what to do differently (esc)',
+    '',
+    'Press enter to confirm or esc to cancel',
+  ].join('\n')
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://127.0.0.1')
+    const p = decodeURIComponent(u.pathname)
+    if (p === '/api/bootstrap') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          instance: 'inst-p4',
+          setup: false,
+          user: { id: 7, username: 'alice', display_name: 'Alice', role: 'admin', has_password: true },
+          oidc: { enabled: false, button: '' },
+          allow_password: true,
+          require_totp: false,
+          version: 'v0.2.0',
+        }),
+      )
+      return
+    }
+    if (p === '/api/hosts') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify([{ id: 1, name: 'dev-host', address: '10.0.0.10', port: 22, username: 'dev', auth: 'key', status: 'online' }]))
+      return
+    }
+    if (p === '/api/sessions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify([
+          {
+            id: 'sess-p4',
+            host_id: 1,
+            host_name: 'dev-host',
+            state: 'running',
+            persistence: 'herdr',
+            mux_session: 'default',
+            created_at: nowSec - 120,
+            viewers: 1,
+            cols: 120,
+            rows: 40,
+            title: 'dev-host',
+            meta: {
+              t: 'herdr',
+              session: 'default',
+              version: '0.9.5',
+              waiting: 1,
+              workspaces: [
+                {
+                  id: 'ws-1',
+                  label: 'corral',
+                  number: 1,
+                  status: 'active',
+                  focused: true,
+                  agents: [
+                    {
+                      pane_id: 'w1:p1',
+                      agent: 'codex',
+                      status: 'blocked',
+                      title: 'Codex Phase4',
+                      since: nowMs - 5000,
+                      cwd: '/srv/corral',
+                      session: '11111111-2222-4333-8444-555555555501',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ]),
+      )
+      return
+    }
+    if (p === '/api/sessions/sess-p4/conversation') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          available: true,
+          bind: { pane: 'w1:p1', pid: 4100, start: 100, session: '11111111-2222-4333-8444-555555555501', agent: 'codex' },
+          agent_status: 'blocked',
+          title: 'Codex Phase4',
+          gen: 1,
+          rev: 1,
+          older: false,
+          running: [],
+          entries: [
+            {
+              seq: 1,
+              rev: 1,
+              id: 'u-1',
+              role: 'user',
+              ts: new Date(nowMs - 10_000).toISOString(),
+              parts: [{ kind: 'text', text: 'Run echo test' }],
+            },
+          ],
+        }),
+      )
+      return
+    }
+    if (p === '/api/sessions/sess-p4/herdr/panes/w1:p1/screen' || p === '/api/sessions/sess-p4/conversation/screen') {
+      screenPolls++
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify(
+          screenNotReady
+            ? {
+                text: codexScreenText,
+                digest: 'a'.repeat(64),
+                cut: false,
+                screen_not_ready: true,
+                screen_not_ready_reason: 'screen_changed',
+              }
+            : {
+                text: codexScreenText,
+                digest: 'b'.repeat(64),
+                cut: false,
+                instance_id: 'call_dom_ready_1',
+                instance_status: 'ok',
+              },
+        ),
+      )
+      return
+    }
+    if (p === '/api/sessions/sess-p4/approval-receipts' || p === '/api/shared' || p === '/api/credentials') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('[]')
+      return
+    }
+    if (p === '/api/corrald/notices') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ notices: [], scope_changes: [] }))
+      return
+    }
+    if (p.startsWith('/api/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{}')
+      return
+    }
+    const fp = path.join(distDir, p === '/' ? 'index.html' : p.replace(/^\/+/, ''))
+    try {
+      const data = readFileSync(fp)
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(fp)] || 'application/octet-stream' })
+      res.end(data)
+    } catch {
+      const idx = readFileSync(path.join(distDir, 'index.html'))
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(idx)
+    }
+  })
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  const cacheRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../node_modules/.cache')
+  mkdirSync(cacheRoot, { recursive: true })
+  const userDataDir = mkdtempSync(path.join(cacheRoot, 'p4-chrome-'))
+  const debugPort = await new Promise((resolve, reject) => {
+    const s = net.createServer()
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port
+      s.close(() => resolve(p))
+    })
+    s.on('error', reject)
+  })
+
+  const chrome = spawn(
+    chromeBin,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      ...testBrowserFlags,
+      `--remote-debugging-port=${debugPort}`,
+      `--user-data-dir=${userDataDir}`,
+      '--window-size=1280,900',
+      `http://127.0.0.1:${port}/agents?s=sess-p4&pane=w1%3Ap1`,
+    ],
+    { stdio: 'ignore' },
+  )
+
+  let cdp = null
+  try {
+    const target = await waitPageTarget(debugPort, 15_000)
+    cdp = await openCdp(target.webSocketDebuggerUrl)
+    await cdp.send('Page.enable')
+    await cdp.send('Runtime.enable')
+
+    // Wait for first /screen fetch (InlineReply mounted on /agents).
+    const mountDeadline = Date.now() + 10_000
+    while (Date.now() < mountDeadline && screenPolls === 0) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.ok(screenPolls >= 1, 'expected /agents InlineReply to fetch /screen at least once')
+
+    // Wait 4200ms (> 3500ms paintGaveUp timer) while screen_not_ready remains true!
+    await new Promise((r) => setTimeout(r, 4200))
+    const pollsAfterWait = screenPolls
+    assert.ok(pollsAfterWait >= 2, `expected continued polling while screen_not_ready persists, got ${pollsAfterWait} polls`)
+
+    const domWhileNotReady = await cdp.evalJs(`(() => {
+      const btns = [...document.querySelectorAll('button')].map((b) => (b.textContent || '').trim()).filter(Boolean);
+      const optBtns = btns.filter((t) => /Yes, proceed|No, and tell Codex/i.test(t));
+      const statusTexts = [...document.querySelectorAll('[role="status"]')].map((el) => (el.textContent || '').trim());
+      return { optBtnCount: optBtns.length, optBtns, statusTexts, hasTerminalCta: btns.some((t) => /在终端作答|Answer in terminal|打开终端|Open terminal/i.test(t)) };
+    })()`)
+    assert.equal(
+      domWhileNotReady.optBtnCount,
+      0,
+      `real DOM must render 0 interactive option buttons past 4200ms when screen_not_ready=true, got ${JSON.stringify(domWhileNotReady)}`,
+    )
+    assert.ok(
+      domWhileNotReady.statusTexts.some((s) => /当前弹窗尚未绘制完成|not ready yet/i.test(s)),
+      `expected screen_not_ready status notice in real DOM, got ${JSON.stringify(domWhileNotReady.statusTexts)}`,
+    )
+    assert.ok(domWhileNotReady.hasTerminalCta, `expected terminal CTA button in real DOM, got ${JSON.stringify(domWhileNotReady)}`)
+
+    // Now clear screen_not_ready and confirm liveNow polling recovers interactive options!
+    screenNotReady = false
+    const recoverDeadline = Date.now() + 6000
+    let recovered = false
+    while (Date.now() < recoverDeadline) {
+      const ok = await cdp.evalJs(`(() => {
+        const btns = [...document.querySelectorAll('button')].map((b) => (b.textContent || '').trim());
+        return btns.some((t) => /Yes, proceed/i.test(t));
+      })()`)
+      if (ok) {
+        recovered = true
+        break
+      }
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    assert.ok(recovered, 'expected interactive option buttons to appear once screen_not_ready clears')
+  } finally {
+    if (cdp) cdp.close()
+    try {
+      chrome.kill('SIGKILL')
+    } catch {
+      // ignore
+    }
+    server.close()
+    rmSync(userDataDir, { recursive: true, force: true })
+  }
+}
+
+await runRealDomScreenNotReadyTest()
+console.log('test-screenmatch-phase4-readonly: PASS (unit + real DOM headless Chromium)')

@@ -1,6 +1,9 @@
 package convo
 
 import (
+	"path"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -55,10 +58,10 @@ func isCodexPositiveApprovalHeader(firstTrim, headerPair string) bool {
 
 // ClassifyDialogKind classifies a ready DialogReadiness result into a coarse
 // dialog kind used to verify compatibility with a pending tool call in the
-// session log. For Codex, this is a strict positive allowlist: only explicit
-// Codex tool-approval headers and question headers are accepted as tool
-// dialogs; non-tool prompts (folder trust, plan confirmation, update, login)
-// and unknown menus fail closed to V2DialogNonTool.
+// session log. For Codex, this is a strict positive allowlist: explicit
+// Questions X/Y headers classify as V2DialogQuestion; explicit tool-approval
+// headers classify as V2DialogPermission; non-tool prompts (folder trust, plan
+// confirmation, update, login) and unknown menus fail closed to V2DialogNonTool.
 func ClassifyDialogKind(agent string, rd DialogReadiness) V2DialogKind {
 	if !rd.Ready || rd.Menu == nil {
 		return V2DialogUnknown
@@ -70,6 +73,12 @@ func ClassifyDialogKind(agent string, rd DialogReadiness) V2DialogKind {
 			return V2DialogUnknown
 		}
 		firstTrim, headerPair, lastTrim := subjectHeaderAndTail(subject)
+		// Check explicit Codex Questions X/Y header first so a legitimate
+		// request_user_input question whose text happens to say "Implement this
+		// plan?" is classified as V2DialogQuestion rather than V2DialogNonTool.
+		if codexQuestionSubjRe.FindStringSubmatch(firstTrim) != nil {
+			return V2DialogQuestion
+		}
 		isApproval := isCodexPositiveApprovalHeader(firstTrim, headerPair)
 		// A trailing non-tool prompt line (e.g. "Implement this plan?" below a
 		// plan body that happens to start with "$ ...") is always non-tool.
@@ -78,9 +87,6 @@ func ClassifyDialogKind(agent string, rd DialogReadiness) V2DialogKind {
 		}
 		if isApproval {
 			return V2DialogPermission
-		}
-		if codexQuestionSubjRe.FindStringSubmatch(firstTrim) != nil {
-			return V2DialogQuestion
 		}
 		if codexNonToolSubjectRe.MatchString(subject) {
 			return V2DialogNonTool
@@ -146,7 +152,9 @@ func ClaudeToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 // CodexToolCompatibleWithDialog reports whether a pending Codex tool/function
 // call name is compatible with the ready dialog currently rendered on screen.
 // Non-tool dialogs (folder trust, update, relogin, plan confirmation, unknown
-// menus) return false for every tool call.
+// menus) return false for every tool call. Run-command approvals bind only to
+// exec tools, edit approvals bind only to patch tools, and generic/MCP
+// approvals bind only to non-exec/non-patch MCP/other tools.
 func CodexToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 	if !rd.Ready || rd.Menu == nil {
 		return false
@@ -178,7 +186,144 @@ func CodexToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 	if isRunApproval {
 		return isCodexExecToolName(name)
 	}
+	if isCodexExecToolName(name) {
+		return false
+	}
 	return dk == V2DialogPermission
+}
+
+var (
+	codexScreenDiffGitRe    = regexp.MustCompile(`(?m)^[ \t]*diff --git a/(\S+) b/(\S+)\s*$`)
+	codexScreenDiffHeaderRe = regexp.MustCompile(`(?m)^[ \t]*(?:\+\+\+ b/|--- a/|\*\*\*\s+(?:Update File|Add File|Delete File|Move to):)\s*(\S+)\s*$`)
+	codexScreenEditVerbRe   = regexp.MustCompile(`(?m)^[ \t]*(?:[•●*-]\s*)?(?:Edited|Created|Deleted|Updated|Added|Modified)\s+(\S+\.\S+|\S+/\S+)`)
+)
+
+func normalizePatchMatchPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.Trim(p, `"'`)
+	if p == "" || p == "/dev/null" {
+		return ""
+	}
+	p = path.Clean(strings.ReplaceAll(p, `\`, `/`))
+	p = strings.TrimPrefix(p, "./")
+	if p == "" || p == "." {
+		return ""
+	}
+	return p
+}
+
+func patchPathMatchesScreenPath(callPath, screenPath string) bool {
+	cp := normalizePatchMatchPath(callPath)
+	sp := normalizePatchMatchPath(screenPath)
+	if cp == "" || sp == "" {
+		return false
+	}
+	if cp == sp {
+		return true
+	}
+	if strings.HasSuffix(cp, "/"+sp) || strings.HasSuffix(sp, "/"+cp) {
+		return true
+	}
+	return false
+}
+
+func patchPathAppearsInScreen(callPath, normScreen string) bool {
+	cp := normalizePatchMatchPath(callPath)
+	if cp == "" {
+		return false
+	}
+	if strings.Contains(normScreen, cp) {
+		return true
+	}
+	// If callPath is absolute or deep, allow matching its trailing parent/base
+	// segment (e.g. "auth/login.py") when the terminal shows a repo-relative path.
+	parts := strings.Split(cp, "/")
+	if len(parts) >= 2 {
+		tail2 := parts[len(parts)-2] + "/" + parts[len(parts)-1]
+		if strings.Contains(normScreen, tail2) {
+			return true
+		}
+	}
+	if len(parts) == 1 && strings.Contains(normScreen, parts[0]) {
+		return true
+	}
+	return false
+}
+
+// CodexPatchCallMatchesScreen verifies that a pending Codex apply_patch /
+// write_file / edit_file call's extracted file paths match the concrete edit
+// prompt rendered on rawScreen. Used when !turnComplete (clipped >4 MiB tail)
+// or when disambiguating multiple parallel patch calls.
+func CodexPatchCallMatchesScreen(patchPaths []string, rawScreen string) bool {
+	if len(patchPaths) == 0 || strings.TrimSpace(rawScreen) == "" {
+		return false
+	}
+	normScreen := strings.ReplaceAll(rawScreen, `\`, `/`)
+	matched := 0
+	for _, p := range patchPaths {
+		if patchPathAppearsInScreen(p, normScreen) {
+			matched++
+		}
+	}
+	if matched == 0 {
+		return false
+	}
+	// Extract any concrete file paths visible on screen and confirm none of them
+	// contradict patchPaths (e.g. Call B modifying b.go cannot match a screen
+	// whose diff header only shows a.go).
+	var screenPaths []string
+	seen := make(map[string]struct{})
+	addSP := func(s string) {
+		sp := normalizePatchMatchPath(s)
+		if sp == "" {
+			return
+		}
+		if _, dup := seen[sp]; dup {
+			return
+		}
+		seen[sp] = struct{}{}
+		screenPaths = append(screenPaths, sp)
+	}
+	for _, m := range codexScreenDiffGitRe.FindAllStringSubmatch(normScreen, -1) {
+		addSP(m[1])
+		addSP(m[2])
+	}
+	for _, m := range codexScreenDiffHeaderRe.FindAllStringSubmatch(normScreen, -1) {
+		addSP(m[1])
+	}
+	for _, m := range codexScreenEditVerbRe.FindAllStringSubmatch(normScreen, -1) {
+		addSP(m[1])
+	}
+	for _, sp := range screenPaths {
+		ok := false
+		for _, cp := range patchPaths {
+			if patchPathMatchesScreenPath(cp, sp) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func codexCallMatchesScreenV2(c CodexPendingCall, rawScreen string) bool {
+	if isCodexPatchToolName(c.Name) {
+		return CodexPatchCallMatchesScreen(c.PatchPaths, rawScreen)
+	}
+	cand := CodexInstanceMatch{
+		Status:        InstanceOK,
+		CallID:        c.CallID,
+		Name:          c.Name,
+		Cmd:           c.Cmd,
+		Justification: c.Justification,
+		Workdir:       c.Workdir,
+		Questions:     c.Questions,
+		PatchPaths:    c.PatchPaths,
+	}
+	return CodexPendingCallMatchesScreen(cand, rawScreen)
 }
 
 // ResolveClaudeCallV2 resolves the authoritative verbatim pending Claude Code
@@ -281,8 +426,8 @@ func ResolveCodexCallV2(jsonlData []byte, rawScreen string) (CodexInstanceMatch,
 // ResolveCodexCallV2WithMeta resolves the authoritative verbatim pending Codex
 // call_id for a ready screen and reports whether jsonlData covered the active
 // turn boundary (turnComplete). When !turnComplete and len(compat)==1,
-// CodexPendingCallMatchesScreen must confirm the call or InstanceAmbiguous is
-// returned.
+// codexCallMatchesScreenV2 (including patch file-path matching for apply_patch)
+// must confirm the call or InstanceAmbiguous is returned.
 func ResolveCodexCallV2WithMeta(jsonlData []byte, rawScreen string, fullFromStart bool) (CodexInstanceMatch, DialogReadiness, bool) {
 	rd := CheckDialogReady("codex", rawScreen)
 	if !rd.Ready {
@@ -311,8 +456,9 @@ func ResolveCodexCallV2WithMeta(jsonlData []byte, rawScreen string, fullFromStar
 			Justification: c.Justification,
 			Workdir:       c.Workdir,
 			Questions:     c.Questions,
+			PatchPaths:    c.PatchPaths,
 		}
-		if !turnComplete && !CodexPendingCallMatchesScreen(cand, rawScreen) {
+		if !turnComplete && !codexCallMatchesScreenV2(c, rawScreen) {
 			return CodexInstanceMatch{
 				Status:     InstanceAmbiguous,
 				Candidates: []string{c.CallID},
@@ -322,16 +468,7 @@ func ResolveCodexCallV2WithMeta(jsonlData []byte, rawScreen string, fullFromStar
 	default:
 		var matched []CodexPendingCall
 		for _, c := range compat {
-			cand := CodexInstanceMatch{
-				Status:        InstanceOK,
-				CallID:        c.CallID,
-				Name:          c.Name,
-				Cmd:           c.Cmd,
-				Justification: c.Justification,
-				Workdir:       c.Workdir,
-				Questions:     c.Questions,
-			}
-			if CodexPendingCallMatchesScreen(cand, rawScreen) {
+			if codexCallMatchesScreenV2(c, rawScreen) {
 				matched = append(matched, c)
 			}
 		}
@@ -345,6 +482,7 @@ func ResolveCodexCallV2WithMeta(jsonlData []byte, rawScreen string, fullFromStar
 				Justification: c.Justification,
 				Workdir:       c.Workdir,
 				Questions:     c.Questions,
+				PatchPaths:    c.PatchPaths,
 			}, rd, turnComplete
 		}
 		cands := make([]string, len(compat))
@@ -458,6 +596,9 @@ func collapseStepWhitespace(s string) string {
 // DialogStepKey returns a stable step identifier for multi-step question
 // dialogs (AskUserQuestion / request_user_input) so an in-flight reply for
 // Question 1 can never land on Question 2 even though both share one call_id.
+// For Claude multi-select and Review screens, it also binds the canonical
+// CheckedSet and ReviewSummary/ContentHash so out-of-band checkbox toggles or
+// edited review answers invalidate stale Submit clicks.
 // Returns "" for non-question dialogs.
 func DialogStepKey(agent string, rd DialogReadiness) string {
 	if !rd.Ready || rd.Menu == nil || ClassifyDialogKind(agent, rd) != V2DialogQuestion {
@@ -479,6 +620,30 @@ func DialogStepKey(agent string, rd DialogReadiness) string {
 			b.WriteString(q)
 		} else if rd.Semantic.Kind == PromptKindClaudeReview {
 			b.WriteString("|review")
+		}
+		if isMultiSelectDialog(rd) || len(rd.Semantic.CheckedSet) > 0 {
+			cs := append([]int(nil), rd.Semantic.CheckedSet...)
+			slices.Sort(cs)
+			b.WriteString("|checked=")
+			for i, n := range cs {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(strconv.Itoa(n))
+			}
+		}
+		if rd.Semantic.Kind == PromptKindClaudeReview || len(rd.Semantic.ReviewSummary) > 0 {
+			b.WriteString("|content=")
+			if rd.Semantic.ContentHash != "" {
+				b.WriteString(rd.Semantic.ContentHash)
+			} else {
+				for i, line := range rd.Semantic.ReviewSummary {
+					if i > 0 {
+						b.WriteByte(';')
+					}
+					b.WriteString(collapseStepWhitespace(line))
+				}
+			}
 		}
 		return b.String()
 
@@ -589,6 +754,131 @@ func targetMatchesOptionV2(menu *ParsedMenu, liveOpt MenuOption, wantTarget stri
 	return false
 }
 
+// ResolveDialogEnterTargetV2 resolves the canonical target option on a ready
+// clicked dialog for an Enter key sequence while enforcing strict V2 option
+// number and duplicate-label matching (never stripping explicit leading numbers
+// across differently numbered options or accepting ambiguous duplicate labels).
+func ResolveDialogEnterTargetV2(agent string, rd DialogReadiness, keys []string, wantChoice string) (string, error) {
+	if !rd.Ready || rd.Menu == nil {
+		return "", ErrMenuUnreadable
+	}
+	if rd.Menu.Selected < 0 || rd.Menu.Selected >= len(rd.Menu.Options) {
+		return "", ErrMenuUnreadable
+	}
+	cur := rd.Menu.Selected
+	foundEnter := false
+	for _, k := range keys {
+		switch k {
+		case "pause":
+			continue
+		case "Up", "up":
+			if foundEnter {
+				return "", ErrMenuUnreadable
+			}
+			cur--
+		case "Down", "down":
+			if foundEnter {
+				return "", ErrMenuUnreadable
+			}
+			cur++
+		case "Enter", "enter":
+			if foundEnter {
+				return "", ErrMenuUnreadable
+			}
+			foundEnter = true
+		default:
+			return "", ErrMenuUnreadable
+		}
+		if cur < 0 || cur >= len(rd.Menu.Options) {
+			return "", ErrMenuChanged
+		}
+	}
+	if !foundEnter {
+		return "", ErrMenuUnreadable
+	}
+	opt := rd.Menu.Options[cur]
+	if opt.Truncated || strings.TrimSpace(opt.Target) == "" {
+		return "", ErrMenuUnreadable
+	}
+	isCodex := strings.ToLower(strings.TrimSpace(agent)) == "codex"
+	if wc := strings.TrimSpace(wantChoice); wc != "" {
+		if menuHasDuplicateLabels(rd.Menu) {
+			wantNum, hasNum := explicitTargetNumber(wc)
+			if !hasNum || (opt.Number > 0 && wantNum != opt.Number) {
+				return "", ErrMenuChanged
+			}
+		}
+		if !targetMatchesOptionV2(rd.Menu, opt, wc, isCodex) {
+			return "", ErrMenuChanged
+		}
+	}
+	return opt.Target, nil
+}
+
+// ResolveDialogDigitTargetV2 resolves the canonical target option on a ready
+// clicked dialog for a single digit key ("1"-"9") while enforcing strict V2
+// option number and duplicate-label matching.
+func ResolveDialogDigitTargetV2(agent string, rd DialogReadiness, keys []string, wantChoice string) (string, error) {
+	digit, ok := menuDigitKey(keys)
+	if !rd.Ready || rd.Menu == nil || !ok {
+		return "", ErrMenuUnreadable
+	}
+	if rd.Menu.Selected < 0 || rd.Menu.Selected >= len(rd.Menu.Options) {
+		return "", ErrMenuUnreadable
+	}
+	if isParsedMenuOwnOption(rd.Menu, rd.Menu.Selected) || rd.Menu.Options[rd.Menu.Selected].IsSubmit {
+		return "", ErrMenuChanged
+	}
+	seen := make(map[int]bool, len(rd.Menu.Options))
+	matchedIdx := -1
+	for i, opt := range rd.Menu.Options {
+		if opt.Number == 0 {
+			continue
+		}
+		if opt.Number < 1 || opt.Number > 9 || seen[opt.Number] {
+			return "", ErrMenuUnreadable
+		}
+		seen[opt.Number] = true
+		if opt.Number == digit {
+			matchedIdx = i
+		}
+	}
+	if matchedIdx < 0 || rd.Menu.Options[matchedIdx].Truncated || strings.TrimSpace(rd.Menu.Options[matchedIdx].Target) == "" {
+		return "", ErrMenuUnreadable
+	}
+	opt := rd.Menu.Options[matchedIdx]
+	isCodex := strings.ToLower(strings.TrimSpace(agent)) == "codex"
+	if wc := strings.TrimSpace(wantChoice); wc != "" {
+		if menuHasDuplicateLabels(rd.Menu) {
+			wantNum, hasNum := explicitTargetNumber(wc)
+			if !hasNum || wantNum != digit {
+				return "", ErrMenuChanged
+			}
+		}
+		if !targetMatchesOptionV2(rd.Menu, opt, wc, isCodex) {
+			return "", ErrMenuChanged
+		}
+	}
+	return opt.Target, nil
+}
+
+// ResolveCodexTextFocusTargetV2 extracts the currently focused option target
+// on a Codex request_user_input question dialog so custom free-text notes are
+// bound strictly to that focused option both before paste and before Enter.
+func ResolveCodexTextFocusTargetV2(rd DialogReadiness) (string, error) {
+	if !rd.Ready || rd.Menu == nil || ClassifyDialogKind("codex", rd) != V2DialogQuestion {
+		return "", ErrMenuUnreadable
+	}
+	if rd.Menu.Selected < 0 || rd.Menu.Selected >= len(rd.Menu.Options) {
+		return "", ErrMenuUnreadable
+	}
+	opt := rd.Menu.Options[rd.Menu.Selected]
+	if opt.Truncated || strings.TrimSpace(opt.Target) == "" {
+		return "", ErrMenuUnreadable
+	}
+	return opt.Target, nil
+}
+
 // KeysHaveSpace reports whether keys contains a Space toggle key.
 func KeysHaveSpace(keys []string) bool {
 	for _, k := range keys {
@@ -646,6 +936,12 @@ func ResolveDialogSpaceTarget(agent string, rd DialogReadiness, keys []string, w
 	}
 	isCodex := strings.ToLower(strings.TrimSpace(agent)) == "codex"
 	if wc := strings.TrimSpace(wantChoice); wc != "" {
+		if menuHasDuplicateLabels(rd.Menu) {
+			wantNum, hasNum := explicitTargetNumber(wc)
+			if !hasNum || (opt.Number > 0 && wantNum != opt.Number) {
+				return "", ErrMenuChanged
+			}
+		}
 		if !targetMatchesOptionV2(rd.Menu, opt, wc, isCodex) {
 			return "", ErrMenuChanged
 		}
@@ -662,7 +958,7 @@ func VerifyDialogSpaceTarget(agent string, rd DialogReadiness, wantTarget string
 // VerifyDialogEnterTarget verifies that the currently focused option in a
 // ready dialog matches wantTarget (non-empty, non-truncated, exact scope and
 // option number preserved). Used by the v2 call: send gate right before
-// pressing Enter or Space.
+// pressing Enter, Space, or Codex custom text paste/Enter.
 func VerifyDialogEnterTarget(agent string, rd DialogReadiness, wantTarget string) error {
 	wantTarget = strings.TrimSpace(wantTarget)
 	if !rd.Ready || rd.Menu == nil || wantTarget == "" {
@@ -789,9 +1085,9 @@ func isIntermediateMultiQuestionStep(agent string, rd DialogReadiness) bool {
 // IsDialogFinalSubmitAction reports whether executing keys/text on rd is a
 // terminal submit action that should complete the underlying tool call and
 // start post-cursor log receipt polling. Intermediate navigation, Space
-// checkbox toggles, multi-select non-submit rows, and non-final steps of a
-// multi-question wizard return false so they do not spawn premature receipt
-// polling or risk misattribution.
+// checkbox toggles, multi-select non-submit rows (including custom text on a
+// multi-select option row), and non-final steps of a multi-question wizard
+// return false so they do not spawn premature receipt polling.
 func IsDialogFinalSubmitAction(agent string, rd DialogReadiness, keys []string, text string) bool {
 	if !rd.Ready || rd.Menu == nil {
 		return false
@@ -800,7 +1096,10 @@ func IsDialogFinalSubmitAction(agent string, rd DialogReadiness, keys []string, 
 		if ClassifyDialogKind(agent, rd) != V2DialogQuestion {
 			return false
 		}
-		return !isIntermediateMultiQuestionStep(agent, rd)
+		if isIntermediateMultiQuestionStep(agent, rd) || isMultiSelectDialog(rd) {
+			return false
+		}
+		return true
 	}
 	hasEnter := false
 	for _, k := range keys {
