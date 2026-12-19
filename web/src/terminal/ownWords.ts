@@ -280,8 +280,36 @@ function stripRowAndCont(lines: string[], n: number): string[] {
 const HINT_SEG = /^(?:Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys) to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in Vim(?: (?:[~./\\]|[A-Za-z]:\\)\S.*)?)$/i
 const NAV_HINT = /Enter to (?:select|confirm|submit)|to navigate|to switch|Space to toggle|Tab to switch questions/i
 const SPINNER = /^[*·✢✳✶✻✽] (?:[A-Za-z0-9 -]*….*|Waiting for \d+ background (?:task|agent|shell)s?.*)$/
-const AGENT_ROW = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
-const AGENT_MAIN = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$/
+const AGENT_ROW = /^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]/
+const AGENT_MAIN = /^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]+main[ \t]*$/
+const AGENT_EXPLICIT_MARK = /^[ \t]*(?:❯[ \t]+(?:●|◯)|◯)[ \t]/
+const AGENT_SWITCHER_HINT = /(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch)/i
+
+function isBottomAgentListRun(lines: string[], lo: number, hi: number): boolean {
+  if (lo < 0 || hi >= lines.length || lo > hi) return false
+  if (!AGENT_MAIN.test(lines[lo])) return false
+  let hasExplicitMark = false
+  for (let i = lo; i <= hi; i++) {
+    if (AGENT_EXPLICIT_MARK.test(lines[i])) {
+      hasExplicitMark = true
+      break
+    }
+  }
+  if (hasExplicitMark) return true
+  for (let seen = 0, j = hi + 1; j < lines.length && seen < 2; j++) {
+    if (!lines[j].trim()) continue
+    seen++
+    if (AGENT_SWITCHER_HINT.test(lines[j])) return true
+  }
+  return false
+}
+
+function bottomAgentListStart(lines: string[], hi: number): number {
+  if (hi < 0 || hi >= lines.length || !AGENT_ROW.test(lines[hi])) return -1
+  let lo = hi
+  while (lo > 0 && !AGENT_MAIN.test(lines[lo]) && AGENT_ROW.test(lines[lo - 1])) lo--
+  return isBottomAgentListRun(lines, lo, hi) ? lo : -1
+}
 const ROW_AGE = /[ \t]+\d+[hms][ \t]*$/
 const PURE_RULE = /^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$/
 const HINT_RULE = /^[ \t]*(?:[─━╌┄┈▔]{2,}.*[─━╌┄┈▔]|[─━╌┄┈▔].*[─━╌┄┈▔]{2,})[ \t]*$/
@@ -307,7 +335,7 @@ const LEGACY_TAB_CONT = /^[ \t]*(?:☐|☒|☑|✔|✓)[ \t]+[^ \t]/
 const LEGACY_TAB_SUBMIT_END = /^[ \t]*(?:(?:☐|☒|☑|✔|✓)[ \t]+[^ \t].*[ \t]+)?(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$/
 const GUTTER_LINE = /^[ \t]*│/
 const REVIEW_HD = /^[ \t]*Review your answers[ \t]*$/
-const OPT_LINE = /^[ \t]*(❯)?[ \t]*(\d{1,2})\.[ \t]+(.*)$/
+const OPT_LINE = /^[ \t]*(?:[↑↓][ \t]*)?(❯)?(?:[ \t]*[↑↓])?[ \t]*(\d{1,2})\.[ \t]+(.*)$/
 const SUBMIT_LINE = /^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$/
 const CHAT_LINE = /^[ \t]*(?:❯[ \t]+)?(?:\d{1,2}\.[ \t]+)?Chat about this[ \t]*$/
 const BG_MODE = /^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])/
@@ -482,14 +510,9 @@ export function extractAskRegion(text: string): string[] | null {
       continue
     }
     if (AGENT_ROW.test(l)) {
-      let j = k
-      let hasMain = false
-      while (j >= 0 && AGENT_ROW.test(lines[j])) {
-        if (AGENT_MAIN.test(lines[j])) hasMain = true
-        j--
-      }
-      if (hasMain) {
-        k = j
+      const lo = bottomAgentListStart(lines, k)
+      if (lo >= 0) {
+        k = lo - 1
         continue
       }
       break
@@ -534,15 +557,45 @@ export function extractAskRegion(text: string): string[] | null {
   let maxOptLine = -1
   let badOpt = false
   const limit = Math.max(0, scanStart - 80)
+  let baseDigitCol = -1
+  {
+    let minPhys = -1
+    let minLogical = -1
+    let seenOpt = false
+    for (let i = scanStart; i >= limit; i--) {
+      const l = lines[i]
+      if (!l.trim()) {
+        if (seenOpt) break
+        continue
+      }
+      if (isRule(l) || MULTI_TAB.test(l) || LONE_TAB.test(l) || NEW_MULTI_TAB.test(l) || NEW_LONE_TAB.test(l)) break
+      const m = OPT_LINE.exec(l)
+      if (m) {
+        seenOpt = true
+        const pos = l.indexOf(m[2] + '.')
+        if (pos >= 0) {
+          const prefix = l.slice(0, pos)
+          const phys = prefix.length
+          const logical = prefix.replace(/[↑↓] ?/, '').length
+          if (minPhys < 0 || phys < minPhys) minPhys = phys
+          if (minLogical < 0 || logical < minLogical) minLogical = logical
+        }
+      }
+    }
+    baseDigitCol = minPhys >= 0 ? Math.max(minLogical, minPhys - 1) : -1
+  }
   for (let i = scanStart; i >= limit; i--) {
     const l = lines[i]
     if (isRule(l) || MULTI_TAB.test(l) || LONE_TAB.test(l) || NEW_MULTI_TAB.test(l) || NEW_LONE_TAB.test(l)) break
     const m = OPT_LINE.exec(l)
     if (m) {
+      const dCol = l.indexOf(m[2] + '.')
+      if (!m[1] && baseDigitCol >= 0 && dCol >= baseDigitCol + 2) continue
       const num = Number(m[2])
       if (optCount === 0) {
         lastNum = num
         maxOptLine = i
+        if (baseDigitCol < 0 && dCol >= 0) baseDigitCol = dCol
       } else if (num !== lastNum - 1) {
         badOpt = true
         break

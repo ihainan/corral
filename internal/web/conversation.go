@@ -6781,7 +6781,7 @@ taken() {
 }
 steady_pipe() { STEADYSCREEN; }
 countdown_pipe() { COUNTDOWNSCREEN; }
-panel_digest() { PANELDIGEST; }
+panel_digest() { tr -d '\000' | LC_ALL=C sed "s/$(printf '\033')\[[0-9;:]*m//g" | steady_pipe | sha256sum; }
 card_digest() { tr -d '\000' | awk 'CARDAWK' | sha256sum; }
 tmux_cap() {
   lk=$(mktemp) || exit 10
@@ -7239,7 +7239,6 @@ else
 fi`
 
 	script = strings.ReplaceAll(script, "CARDAWK", cardRegionAwk) // (see convo_card.go)
-	script = strings.ReplaceAll(script, "PANELDIGEST", panelDigestPipe)
 	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", rawLookDigestPipe)
 	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
 	script = strings.ReplaceAll(script, "LOOKNORM", lookNormPipe)

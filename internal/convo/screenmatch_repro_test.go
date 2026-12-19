@@ -2,19 +2,9 @@ package convo
 
 import (
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 )
-
-// requireScreenMatchRepro gates Phase-1 reproduction tests behind a unified
-// environment variable so default CI stays green until Phase-2/3 fixes land.
-func requireScreenMatchRepro(t *testing.T) {
-	t.Helper()
-	if os.Getenv("CORRAL_SCREENMATCH_REPRO") != "1" {
-		t.Skip("set CORRAL_SCREENMATCH_REPRO=1 to run screen-match/receipt redesign reproduction tests")
-	}
-}
 
 // 1. Codex: "Questions 9/9" inside the question body is mistaken for the
 // question counter header instead of the outer "Questions 2/2" header.
@@ -23,8 +13,6 @@ func requireScreenMatchRepro(t *testing.T) {
 // request_user_input layout (see testdata/codex-width/0.177.4-* and
 // testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_CodexQuestionBodyEmbeddedQuestionsHeader(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screen := strings.Join([]string{
 		"  Questions 2/2",
 		"  Which heading should we keep?",
@@ -65,8 +53,6 @@ func TestScreenMatchRepro_CodexQuestionBodyEmbeddedQuestionsHeader(t *testing.T)
 // (same shape as codex_exec_preview_with_cursor_and_questions_header in
 // testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_CodexCommandPreviewEmbeddedQuestionsHeader(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	cmd := "cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF"
 	screen := strings.Join([]string{
 		"  Would you like to run the following command?",
@@ -101,8 +87,6 @@ func TestScreenMatchRepro_CodexCommandPreviewEmbeddedQuestionsHeader(t *testing.
 // Source version: constructed from recorded Claude Code v2.1.346 Bash
 // permission prompt layout (see testdata/prompt-wrap/2.1.346-140x40-bash-short-visible.txt).
 func TestScreenMatchRepro_ClaudeQuotedBashCommandHeaderMergedIntoPreview(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screen := strings.Join([]string{
 		"● Example:",
 		"────────────────────────────────────────────────────────────",
@@ -140,8 +124,6 @@ func TestScreenMatchRepro_ClaudeQuotedBashCommandHeaderMergedIntoPreview(t *test
 // Source version: constructed from recorded Claude Code v2.1.341
 // AskUserQuestion + assistant reply layout (see testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_ClaudeSingleLineBulletMainReplyCrossed(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screen := strings.Join([]string{
 		"────────────────────────────────────────────────────────────",
 		"  Ask  Branch   Submit",
@@ -174,8 +156,6 @@ func TestScreenMatchRepro_ClaudeSingleLineBulletMainReplyCrossed(t *testing.T) {
 // and claude_ask_narrow_wrapped_option_starting_with_numbered_token in
 // testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_ClaudeNarrowWrappedNumberedContinuationBeforeFooter(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screenNum1 := strings.Join([]string{
 		"────────────────────────────────────────────",
 		"  Ask  Backup   Submit",
@@ -225,8 +205,6 @@ func TestScreenMatchRepro_ClaudeNarrowWrappedNumberedContinuationBeforeFooter(t 
 // permission card layout (see opencode_ansi_previous_answered_dialog in
 // testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_OpenCodeNewCardEmptySidebarReadsStaleButtons(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screen := strings.Join([]string{
 		"  ┃",
 		"  ┃  \x1b[33m△ Permission required\x1b[0m",
@@ -251,8 +229,6 @@ func TestScreenMatchRepro_OpenCodeNewCardEmptySidebarReadsStaleButtons(t *testin
 // Source version: constructed from recorded OpenCode v2.2.6+ permission card
 // layout (see testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_OpenCodeBracketRejectInPreviewReadAsFocus(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screen := strings.Join([]string{
 		"  ┃  △ Permission required",
 		"  ┃  $ cat <<'EOF'",
@@ -272,8 +248,6 @@ func TestScreenMatchRepro_OpenCodeBracketRejectInPreviewReadAsFocus(t *testing.T
 // permission card layout (see opencode_ansi_previous_answered_dialog in
 // testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_OpenCodeSameCardBlankSidebarRowRejected(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screen := strings.Join([]string{
 		"  ┃",
 		"  ┃  \x1b[33m△ Permission required\x1b[0m",
@@ -302,8 +276,6 @@ func TestScreenMatchRepro_OpenCodeSameCardBlankSidebarRowRejected(t *testing.T) 
 // approval layout (see testdata/menu-parity/agy-narrow-60-col0-wrap.txt and
 // testdata/dialog-scope/cases.json).
 func TestScreenMatchRepro_AgyIncompleteApprovalPreviewReadAsOptions(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screen := strings.Join([]string{
 		"────────────────",
 		" Run this command?",
@@ -326,8 +298,6 @@ func TestScreenMatchRepro_AgyIncompleteApprovalPreviewReadAsOptions(t *testing.T
 // v3000.16.11 fixtures (testdata/devin-screens/04-approve-exec.txt and
 // 10-approve-exec-3000.16.11.txt), both of which render "↵ confirm".
 func TestScreenMatchRepro_DevinEnterConfirmDisplayTextReadAsApproval(t *testing.T) {
-	requireScreenMatchRepro(t)
-
 	screen := strings.Join([]string{
 		" ● Running command",
 		" └ $ pwd",

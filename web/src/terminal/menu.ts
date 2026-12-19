@@ -1,5 +1,6 @@
 import {
   activeDialogFloor,
+  bottomAgentListStart,
   hasEarlierCursorMenu,
   isAskKeyHintLine,
   isBoxLine,
@@ -23,7 +24,7 @@ import {
 // is the key that picks a choice. A numbered list without the mark
 // (ordinary output), or one followed by anything else (a new question), is
 // no menu.
-const menuLine = /^[\s│|]*([❯›>▶→●◉])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$/
+const menuLine = /^[\s│|]*(?:[↑↓]\s*)?([❯›>▶→●◉])?(?:\s*[↑↓])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$/
 const hintLine = /^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|navigate)\b|^\s*(?:auto|plan|accept-edits)\s*·/i
 const maxLabel = 120
 const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the end to be said in Chinese)
@@ -32,11 +33,27 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 // its text does (a narrow pane, a phone's). A key hint ("Esc to cancel") is
 // none of them; a key's name alone may be.
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
-const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|enter|tab|ctrl|shift|space|\^[a-z])\b|[↑↓←→]+)(?:\s+(?:to\b|select|confirm|continue|cancel|skip|quit|exit|dismiss|back|navigate|add|submit|interrupt)|[\s·•|])/i // ("Esc to cancel", "↑↓ to navigate · …")
-const choiceHead = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?/
-const choiceHeadNum = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s+/
-const choiceHeadBase = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s(?:\[[ ✔✓xX]\]\s)?/
-const choiceHeadNumBase = /^[\s│|]*(?:[❯›>▶→●◉])?\s*[1-9][.)]\s/
+const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:\/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:\/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)/i
+const strictHintSplitRe = /\s*[,·•|]\s*|\s+or\s+|\s{2,}/i
+const strictHintSegRe = /^(?:(?:press\s+)?(?:esc|escape)\s+(?:to\s+)?(?:cancel|close|skip|go\s+back|back|dismiss|interrupt|exit|quit)|(?:press\s+)?enter\s+(?:to\s+)?(?:select|confirm|continue|submit(?:\s+(?:all|answer))?)|(?:press\s+)?(?:1-[2-9]|(?:number|digit)s?)\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:tab(?:\/arrow\s+keys)?|arrow\s+keys|[↑↓←→]+(?:\/[↑↓←→]+)?)\s+(?:to\s+)?(?:navigate(?:\s+questions)?|switch(?:\s+questions)?|select|move|amend|add\s+notes)|space\s+(?:to\s+)?(?:toggle(?:\s+[\w-]+)?|select)|(?:shift\+tab|ctrl\+[a-z](?:\s+[a-z])?|alt\+[a-z]|\^[a-z])\s+(?:to\s+)?(?:approve(?:\s+with\s+this\s+feedback)?|edit(?:\s+in\s+vim)?|cycle(?:\s+[\w-]+)?|quit|exit|cancel|interrupt|toggle(?:\s+[\w-]+)?|expand|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)|(?:notes:\s*press\s+)?n\s+to\s+add\s+notes)$/i
+
+function isStrictMenuKeyHintLine(line: string): boolean {
+  const t = line.replace(/^[ \t]*│(.*?)│[ \t]*$/, '$1').trim()
+  if (!t || t.includes('❯') || t.includes('›')) return false
+  if (/^[·•|,]|[·•|,]$|(?:^|\s)or$/i.test(t)) return false
+  if (isAskKeyHintLine(t) || isCompleteFooter(t)) return true
+  const parts = t.split(strictHintSplitRe)
+  if (!parts.length) return false
+  for (const p of parts) {
+    const s = p.trim()
+    if (!s || !strictHintSegRe.test(s)) return false
+  }
+  return true
+}
+const choiceHead = /^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s+(?:\[[ ✔✓xX]\]\s+)?/
+const choiceHeadNum = /^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s+/
+const choiceHeadBase = /^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s(?:\[[ ✔✓xX]\]\s)?/
+const choiceHeadNumBase = /^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s/
 const checkboxPrefixRe = /^\[[ ✔✓xX]\]\s+/
 const lead = (l: string) => /^[\s│|]*/.exec(l)![0].length
 
@@ -92,7 +109,13 @@ function goesOn(lines: string[], i: number, beside = false, codex = false): bool
         continue
       }
       if (codex) return l >= hNumBase
-      return beside ? l >= hNumBase - 1 && l <= h : l === h || l === hNum || l === hBase || l === hNumBase
+      const hasScrollArrow = head[0].includes('↑') || head[0].includes('↓')
+      if (beside) {
+        const minLead = hasScrollArrow ? hNumBase - 3 : hNumBase - 1
+        return l >= minLead && l <= h
+      }
+      if (hasScrollArrow && (l === h - 2 || l === hNum - 2 || l === hBase - 2 || l === hNumBase - 2)) return true
+      return l === h || l === hNum || l === hBase || l === hNumBase
     }
     if (!moreLine.test(lines[j])) return false
   }
@@ -735,12 +758,20 @@ function hasAskTabAboveMenu(lines: string[], top: number): boolean {
 // The menu at the end of the screen's lines, read as a question of Claude
 // Code's when it is one (its hint there, and one of its own choices an
 // answer of one's own), else as any other menu.
-function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: string, codexScrollBelow = false): { out: Choice[]; top: number; asks: boolean; scrolled: boolean } {
+function menuAt(
+  lines: string[],
+  codex = false,
+  wideLabel = false,
+  rawFooter?: string,
+  codexScrollBelow = false,
+  requireFooter = false,
+  allowCursor = true,
+): { out: Choice[]; top: number; asks: boolean; scrolled: boolean; selected: number } {
   if (
     !codex &&
     (hasCueInTail(lines, Math.max(0, lines.length - 10), lines.length, describes) || hasNarrowAskConfirmCue(lines, lines.length))
   ) {
-    const q = readMenu(lines, true, false, false, rawFooter, false)
+    const q = readMenu(lines, true, false, false, rawFooter, false, requireFooter)
     if (
       q.out.some((c) => ownAnswer.test(c.label) || c.label === 'Submit' || c.label === 'Next') ||
       (q.out.length >= 2 &&
@@ -749,8 +780,8 @@ function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: s
       return { ...q, asks: true }
     }
   }
-  const m = readMenu(lines, false, codex, wideLabel, rawFooter, codexScrollBelow)
-  if (m.out.length || codex) return { ...m, asks: false }
+  const m = readMenu(lines, false, codex, wideLabel, rawFooter, codexScrollBelow, requireFooter)
+  if (m.out.length || codex || !allowCursor) return { ...m, asks: false }
   return { ...cursorMenu(lines), asks: false, scrolled: false }
 }
 
@@ -759,14 +790,17 @@ function menuAt(lines: string[], codex = false, wideLabel = false, rawFooter?: s
 // folder", "Enter to confirm · Esc to cancel" under them, or Antigravity's
 // "> Yes, I trust this folder" / "No, exit" / "↑/↓ Navigate · enter Confirm".
 // Each row is chosen by arrow keys taking the mark to it, then Enter.
-function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
-  const none = { out: [], top: -1 }
+function cursorMenu(lines: string[]): { out: Choice[]; top: number; selected: number } {
+  const none = { out: [], top: -1, selected: -1 }
   let end = lines.length
   while (end > 0 && !lines[end - 1].trim()) end--
   let footerIdx = -1
   for (let i = end - 1; i >= 0 && end - 1 - i < 4; i--) {
     if (!lines[i].trim()) continue
-    if (/^[\s│|]*(?:Enter to confirm\b|↑\/↓\s+Navigate\s*·\s*enter\s+Confirm\b)/i.test(lines[i])) {
+    if (
+      /^[\s│|]*(?:Enter to confirm\b|↑\/?↓\s+Navigate\s*·\s*enter\s+Confirm\b)/i.test(lines[i]) &&
+      isStrictMenuKeyHintLine(lines[i])
+    ) {
       footerIdx = i
       break
     }
@@ -790,12 +824,72 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number } {
   if (rows.length < 2 || rows.length > 4 || rows.filter((r) => r.marked).length !== 1 || rows.some((r) => /^\d+[.)]\s/.test(r.text))) return none
   const at = rows.findIndex((r) => r.marked)
   const out = rows.map((r, k) => ({ key: String(k + 1), label: r.text.length > maxLabel ? r.text.slice(0, maxLabel - 1) + '…' : r.text, rawLabel: r.text, keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] }))
-  return { out, top: i + 1 }
+  return { out, top: i + 1, selected: at }
+}
+
+const menuDigitLeadRe = /^([\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*)[1-9][.)]\s/
+
+function menuRowDigitCol(line: string): number {
+  const m = menuDigitLeadRe.exec(line)
+  return m ? textCols(m[1]) : -1
+}
+
+function menuRowLogicalDigitCol(line: string): number {
+  const m = menuDigitLeadRe.exec(line)
+  return m ? textCols(m[1].replace(/[↑↓] ?/, '')) : -1
+}
+
+function anchorDigitColFromRange(minLogical: number, minPhys: number): number {
+  if (minPhys < 0) return -1
+  return Math.max(minLogical, minPhys - 1)
+}
+
+function findMenuAnchorOptDigitCol(lines: string[], end: number, codex: boolean): number {
+  let minPhys = -1
+  let minLogical = -1
+  let seenNumbered = false
+  const limit = Math.max(0, end - 80)
+  for (let i = end - 1; i >= limit; i--) {
+    const l = lines[i]
+    const t = l.trim()
+    if (!t) {
+      if (seenNumbered) break
+      continue
+    }
+    if (
+      /^(?:● |⏺ |⎿ )/.test(l) ||
+      (codex && /^(?:• |■ )/.test(l)) ||
+      (/^(?:❯ |› )/.test(l) && !menuLine.test(l)) ||
+      isUnindentedSolidPureRule(l) ||
+      /^\s*[╭┌][─━]{4,}[╮┐]\s*$/.test(l) ||
+      isAskTabBoundaryAt(lines, i)
+    ) {
+      break
+    }
+    if (submitRowRe.test(l) || chatRowRe.test(l) || between.test(l)) continue
+    const m = menuLine.exec(l)
+    if (!m) continue
+    seenNumbered = true
+    const phys = menuRowDigitCol(l)
+    const logical = menuRowLogicalDigitCol(l)
+    if (phys < 0 || logical < 0) continue
+    if (minPhys < 0 || phys < minPhys) minPhys = phys
+    if (minLogical < 0 || logical < minLogical) minLogical = logical
+  }
+  return anchorDigitColFromRange(minLogical, minPhys)
 }
 
 // The menu at the end of the screen's lines: its choices and the line it
 // begins on (told: read as a question of Claude Code's).
-function readMenu(lines: string[], told: boolean, codex = false, wideLabel = false, rawFooter?: string, codexScrollBelow = false): { out: Choice[]; top: number; scrolled: boolean } {
+function readMenu(
+  lines: string[],
+  told: boolean,
+  codex = false,
+  wideLabel = false,
+  rawFooter?: string,
+  codexScrollBelow = false,
+  requireFooter = false,
+): { out: Choice[]; top: number; scrolled: boolean; selected: number } {
   let previewOnly: boolean[] | null = null
   let beside = false
   if (!codex) {
@@ -824,6 +918,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   let totalSkipped = 0
   let hasScrollCue = codexScrollBelow
   let hasFooterCue = beside || !!rawFooter
+  let seenRealFooter = !!rawFooter
   let maxLineCols = 0
   for (const l of lines) {
     const w = textCols(l.trimEnd())
@@ -851,6 +946,14 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       totalSkipped++
       if (!hasAskFooter) footerLimit++
       continue
+    }
+    if (!codex) {
+      const agStart = bottomAgentListStart(lines, end - 1)
+      if (agStart >= 0) {
+        totalSkipped += end - agStart
+        end = agStart
+        continue
+      }
     }
     const isTurnLineTop = /^(?:● |⏺ |✻ |• |■ |❯ |› |⎿ )/.test(l) || l.trimStart().startsWith('⎿ ') || l.includes('❯')
     if (isTurnLineTop) break
@@ -887,6 +990,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         totalSkipped += span
         footerLimit++
         hasFooterCue = true
+        seenRealFooter = true
         continue
       }
       if (
@@ -899,6 +1003,8 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         const a = lines[end - 2].trim()
         const b = l.trim()
         if (a && b && !isAskKeyHintLine(a) && !isCompleteFooter(a) && isCompleteFooter(`${a} ${b}`)) {
+          hasFooterCue = true
+          seenRealFooter = true
           end -= 2
           totalSkipped += 2
           footerLimit++
@@ -914,6 +1020,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         totalSkipped += span
         footerLimit++
         hasFooterCue = true
+        seenRealFooter = true
         continue
       }
       if (
@@ -926,6 +1033,8 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         const prev = lines[end - 2].trim()
         const cur = l.trim()
         if (prev && cur && !isAskKeyHintLine(prev) && isCompleteFooter(`${prev} ${cur}`)) {
+          hasFooterCue = true
+          seenRealFooter = true
           end -= 2
           totalSkipped += 2
           footerLimit++
@@ -933,8 +1042,13 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
         }
       }
     }
-    if (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !keyHint.test(l) && !isPreviewCutLine(l)) break
-    if (keyHint.test(l) || describes.test(l) || askFooterCueRe.test(l) || isAskKeyHintLine(l.trim())) hasFooterCue = true
+    if (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !isStrictMenuKeyHintLine(l) && !isPreviewCutLine(l)) break
+    if (isStrictMenuKeyHintLine(l)) {
+      hasFooterCue = true
+      seenRealFooter = true
+    } else if (describes.test(l) || askFooterCueRe.test(l) || isAskKeyHintLine(l.trim())) {
+      hasFooterCue = true
+    }
     end--
     totalSkipped++
     footerLimit++
@@ -946,12 +1060,12 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
   let top = -1
   let more: { text: string; softWrap: boolean; rawCols: number }[] = [] // (lines going on from the choice above them)
   let seenSubmit = false
-  let optDigitCol = -1
+  let optDigitCol = findMenuAnchorOptDigitCol(lines, end, codex)
   for (let i = end - 1; i >= 0; i--) {
     let m = menuLine.exec(lines[i])
     if (m && !m[1] && !scrolledRowRe.test(lines[i]) && optDigitCol >= 0) {
-      const dPos = lines[i].indexOf(m[2] + '.')
-      if (dPos >= 0 && textCols(lines[i].slice(0, dPos)) >= optDigitCol + 2) {
+      const col = menuRowDigitCol(lines[i])
+      if (col >= 0 && col >= optDigitCol + 2) {
         m = null
       }
     }
@@ -993,9 +1107,9 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
       }
       break
     }
-    if (optDigitCol < 0 && !scrolledRowRe.test(lines[i])) {
-      const dPos = lines[i].indexOf(m[2] + '.')
-      if (dPos >= 0) optDigitCol = textCols(lines[i].slice(0, dPos))
+    if (optDigitCol < 0) {
+      const col = menuRowDigitCol(lines[i])
+      if (col >= 0) optDigitCol = col
     }
     const most = codex || wideLabel ? maxCodexLabel : maxLabel
     const clipped = (s: string) => (s.length > most ? s.slice(0, most - 1) + '…' : s)
@@ -1113,10 +1227,6 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     }
     const num = Number(r.key)
     if (numCount === 0) {
-      if (!codex && num !== 1) {
-        inOrder = false
-        break
-      }
       startNum = num
     } else if (num !== prevNum + 1) {
       inOrder = false
@@ -1127,9 +1237,10 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     if (checkboxPrefixRe.test(r.rawLabel)) hasCheckbox = true
   }
   if (submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected) inOrder = false
-  if (startNum > 1 && !hasScrollCue && !hasFooterCue) inOrder = false
-  if (rows.length < 2 || !inOrder || marked !== 1) return { out: [], top: -1, scrolled: false }
-  if (top > 0 && hasEarlierCursorMenu(lines, top)) return { out: [], top: -1, scrolled: false }
+  if (startNum > 1 && !hasScrollCue && !hasFooterCue && !hasCheckbox && submitIdx < 0) inOrder = false
+  if (requireFooter && !seenRealFooter) return { out: [], top: -1, scrolled: false, selected: -1 }
+  if (rows.length < 2 || !inOrder || marked !== 1) return { out: [], top: -1, scrolled: false, selected: -1 }
+  if (top > 0 && hasEarlierCursorMenu(lines, top)) return { out: [], top: -1, scrolled: false, selected: -1 }
   const at = rows.findIndex((r) => r.selected)
   const out: Choice[] = rows.map((r, k) => ({
     key: r.key,
@@ -1141,7 +1252,7 @@ function readMenu(lines: string[], told: boolean, codex = false, wideLabel = fal
     ...(r.truncated ? { truncated: true } : {}),
     ...(!useDigits || r.submit ? { keys: [...Array<string>(Math.abs(k - at)).fill(k > at ? 'down' : 'up'), 'enter'] } : {}),
   }))
-  return { out, top, scrolled: startNum > 1 || hasScrollCue }
+  return { out, top, scrolled: startNum > 1 || hasScrollCue, selected: at }
 }
 
 // asksQuestion: the menu is a question of Claude Code's (AskUserQuestion),
@@ -1165,7 +1276,11 @@ const ocHorizHintCueRe = /\benter\s+confirm\b|⇆\s*select|\besc\s+dismiss\b/i
 const ocPermHeaderRe = /(?:^|[\s┃│])(?:△\s*)?permission\s+required\b/i
 const ocLeftBarStripRe = /^[ \t]*[┃│][ \t]?/
 const ocActionLabelRe = /^(?:allow\s+once|always\s+allow|allow\s+always|reject|deny|allow|once|always)$/i
-const ocTextMarkerRe = /^(?:([❯>▸▶●])\s*(.+)|\[([^\[\]]+)\])$/
+
+function isOpenCodePathFooter(s: string): boolean {
+  if (s === '~' || s.startsWith('~/') || s.startsWith('/')) return true
+  return /^[A-Za-z]:[\\/]/.test(s)
+}
 
 interface OcAnsiStyle {
   bg: string
@@ -1258,31 +1373,81 @@ function detectOcAnsiSelection(rawLine: string, plainLine: string, spans: [numbe
     }
     return best
   })
-  const findUnique = (keys: string[], active: (i: number) => boolean) => {
-    const counts = new Map<string, number>()
-    for (const k of keys) counts.set(k, (counts.get(k) ?? 0) + 1)
-    const uniq: number[] = []
-    for (let i = 0; i < keys.length; i++) {
-      if (counts.get(keys[i]) === 1 && active(i)) uniq.push(i)
+  const nonSelectedUniform = (selIdx: number): boolean => {
+    if (selIdx < 0 || selIdx >= optStyles.length) return false
+    let otherBg: string | null = null
+    let otherFg = ''
+    let otherDim = false
+    for (let i = 0; i < optStyles.length; i++) {
+      if (i === selIdx) continue
+      const st = optStyles[i]
+      if (st.rev) return false
+      if (otherBg === null) {
+        otherBg = st.bg
+        otherFg = st.fg
+        otherDim = st.dim
+      } else {
+        if (st.bg !== otherBg) return false
+        if (st.fg !== otherFg && ((!st.dim && !!st.fg) || (!otherDim && !!otherFg))) return false
+      }
     }
-    if (uniq.length === 1) return { sel: uniq[0], found: true, ambig: false }
-    if (uniq.length > 1) return { sel: -1, found: false, ambig: true }
-    return null
+    if (optStyles.length === 2 && otherBg !== null) {
+      if (otherBg && !optStyles[selIdx].bg) return false
+      if (!otherDim && otherFg && !optStyles[selIdx].fg) return false
+    }
+    return true
   }
-  const bgHit = findUnique(
-    optStyles.map((s) => `${s.bg}|${s.rev ? 1 : 0}`),
-    (i) => optStyles[i].rev || !!optStyles[i].bg,
-  )
-  if (bgHit) return bgHit
-  const fgHit = findUnique(
-    optStyles.map((s) => `${s.fg}|${s.bold ? 1 : 0}|${s.dim ? 1 : 0}`),
-    (i) => !optStyles[i].dim && (optStyles[i].bold || !!optStyles[i].fg),
-  )
-  if (fgHit) return fgHit
+
+  // Step 1: Explicit reverse video (SGR 7). >= 2 reversed buttons => ambiguous
+  // fail-closed immediately. If 1 button is reversed, require all non-selected
+  // buttons to share uniform bg and non-dim fg (no cross-channel conflict).
+  const revIdxs = optStyles.map((s, i) => (s.rev ? i : -1)).filter((i) => i >= 0)
+  if (revIdxs.length >= 2) return { sel: -1, found: false, ambig: true }
+  if (revIdxs.length === 1) {
+    if (!nonSelectedUniform(revIdxs[0])) return { sel: -1, found: false, ambig: true }
+    return { sel: revIdxs[0], found: true, ambig: false }
+  }
+
+  // Step 2: Explicit background color distinction (only when revCount === 0).
+  const bgCounts = new Map<string, number>()
+  for (const s of optStyles) bgCounts.set(s.bg, (bgCounts.get(s.bg) ?? 0) + 1)
+  if (bgCounts.size > 1) {
+    if ((bgCounts.get('') ?? 0) > 0) {
+      const activeBg = optStyles.map((s, i) => (s.bg ? i : -1)).filter((i) => i >= 0)
+      if (activeBg.length === 1 && nonSelectedUniform(activeBg[0])) {
+        return { sel: activeBg[0], found: true, ambig: false }
+      }
+      return { sel: -1, found: false, ambig: true }
+    }
+    if (optStyles.length >= 3 && bgCounts.size === 2) {
+      const uniq = optStyles.map((s, i) => (bgCounts.get(s.bg) === 1 ? i : -1)).filter((i) => i >= 0)
+      if (uniq.length === 1 && nonSelectedUniform(uniq[0])) {
+        return { sel: uniq[0], found: true, ambig: false }
+      }
+    }
+    return { sel: -1, found: false, ambig: true }
+  }
+
+  // Step 3: Distinct non-dim foreground accent color (only when revCount === 0
+  // and all bg identical). Bold-only styling without reverse video or color
+  // distinction is never accepted as focus.
+  const fgCounts = new Map<string, number>()
+  for (const s of optStyles) fgCounts.set(s.fg, (fgCounts.get(s.fg) ?? 0) + 1)
+  if (fgCounts.size > 1) {
+    if (optStyles.length >= 3 && fgCounts.size === 2) {
+      const uniq = optStyles
+        .map((s, i) => (fgCounts.get(s.fg) === 1 && !s.dim && !!s.fg ? i : -1))
+        .filter((i) => i >= 0)
+      if (uniq.length === 1 && nonSelectedUniform(uniq[0])) {
+        return { sel: uniq[0], found: true, ambig: false }
+      }
+    }
+    return { sel: -1, found: false, ambig: true }
+  }
   return { sel: -1, found: false, ambig: false }
 }
 
-function openCodeHorizontalMenu(text: string): { out: Choice[]; subject: string } | null {
+function openCodeHorizontalMenu(text: string): { out: Choice[]; subject: string; selected: number } | null {
   const cleanRaw = text.replace(/\x00/g, '').replace(/\r/g, '').replace(/\n+$/, '')
   const rawLines = cleanRaw.split('\n')
   const plainLines = cleanRaw.replace(/\x1b\[[0-9;:]*m/g, '').split('\n')
@@ -1308,22 +1473,15 @@ function openCodeHorizontalMenu(text: string): { out: Choice[]; subject: string 
     const trimmedOptSeg = optSeg.trim()
     if (!trimmedOptSeg) continue
     const baseOffset = contentStart + leadTrim
-    const cands: { label: string; marked: boolean; span: [number, number] }[] = []
+    const cands: { label: string; span: [number, number] }[] = []
     let pos = 0
     const addPart = (s: number, e: number) => {
       const tok = trimmedOptSeg.slice(s, e).trim()
       if (!tok) return
-      let marked = false
-      let lbl = tok
-      const mm = ocTextMarkerRe.exec(tok)
-      if (mm) {
-        marked = true
-        lbl = (mm[2] ?? mm[3] ?? '').trim()
-      }
-      lbl = lbl.replace(/\s+/g, ' ').trim()
+      const lbl = tok.replace(/\s+/g, ' ').trim()
       const startRune = [...plainLine.slice(0, baseOffset + s)].length
       const endRune = [...plainLine.slice(0, baseOffset + e)].length
-      cands.push({ label: lbl, marked, span: [startRune, endRune] })
+      cands.push({ label: lbl, span: [startRune, endRune] })
     }
     for (const sep of trimmedOptSeg.matchAll(/\s{2,}/g)) {
       if (sep.index !== undefined) {
@@ -1336,44 +1494,51 @@ function openCodeHorizontalMenu(text: string): { out: Choice[]; subject: string 
     const actionHits = cands.filter((c) => ocActionLabelRe.test(c.label)).length
     if (actionHits < 2) continue
     // Reject stale bars buried under post-approval output or followed by an incomplete newer card.
-    let nonChromeBelow = 0
-    let sawGap = false
+    // Within the same card, allow at most 1 blank sidebar row ("  ┃") before the trailing path line
+    // when nothing non-blank follows below that path footer or a true blank line.
+    let blankSidebarRows = 0
+    let sawTrueBlank = false
+    let sawPathFooter = false
+    let sawBelowHintLine = false
     for (let k = rowIdx + 1; k < end; k++) {
       const rawBelow = plainLines[k]
       const bk = rawBelow.trim()
       if (!bk) {
-        sawGap = true
+        sawTrueBlank = true
         continue
       }
+      if (sawTrueBlank || sawPathFooter) return null
       if (ocPermHeaderRe.test(rawBelow)) return null
       const hasLeftBar = ocLeftBarStripRe.test(rawBelow)
       const inner = hasLeftBar ? rawBelow.replace(ocLeftBarStripRe, '').trim() : bk
       if (hasLeftBar && !inner) {
-        sawGap = true
+        blankSidebarRows++
+        if (blankSidebarRows > 1) return null
         continue
       }
-      if (isDecorativeLine(rawBelow) || ocHorizHintCueRe.test(bk) || ocHorizHintCueRe.test(inner)) continue
       if (
         inner.startsWith('$ ') ||
         inner.startsWith('╹▀') ||
         inner.startsWith('✓ ') ||
         inner.startsWith('✗ ') ||
         /^(?:● |⏺ |• |■ |❯ |› |⎿ )/.test(rawBelow) ||
-        /^(?:● |⏺ |• |■ |❯ |› |⎿ )/.test(inner) ||
-        sawGap
+        /^(?:● |⏺ |• |■ |❯ |› |⎿ )/.test(inner)
       ) {
         return null
       }
-      nonChromeBelow++
-      if (nonChromeBelow > 1) return null
-    }
-    let hasBelowHint = hasRowHint
-    for (let k = rowIdx + 1; k < end && k <= rowIdx + 3; k++) {
-      if (ocHorizHintCueRe.test(plainLines[k])) {
-        hasBelowHint = true
-        break
+      if (isOpenCodePathFooter(inner)) {
+        sawPathFooter = true
+        continue
       }
+      if (isDecorativeLine(rawBelow)) continue
+      if (!hasRowHint && !sawBelowHintLine && blankSidebarRows === 0 && (ocHorizHintCueRe.test(bk) || ocHorizHintCueRe.test(inner))) {
+        sawBelowHintLine = true
+        continue
+      }
+      return null
     }
+    if (blankSidebarRows > 0 && !sawPathFooter) return null
+    const hasBelowHint = hasRowHint || sawBelowHintLine
     let hasPermHeader = false
     let permHeaderIdx = -1
     const hdrMin = Math.max(0, rowIdx - 30)
@@ -1386,17 +1551,15 @@ function openCodeHorizontalMenu(text: string): { out: Choice[]; subject: string 
       }
     }
     if (!hasBelowHint && !hasPermHeader) continue
+    // Horizontal button focus MUST require a unique explicit ANSI SGR highlight
+    // (never plain-text "[Reject]" brackets or a default of 0).
     let selIdx = -1
     if (rowIdx < rawLines.length) {
       const res = detectOcAnsiSelection(rawLines[rowIdx], plainLine, cands.map((c) => c.span))
-      if (res.ambig) return null
-      if (res.found) selIdx = res.sel
+      if (res.ambig || !res.found) return null
+      selIdx = res.sel
     }
-    if (selIdx < 0) {
-      const markedIdx = cands.map((c, i) => (c.marked ? i : -1)).filter((i) => i >= 0)
-      if (markedIdx.length !== 1) return null
-      selIdx = markedIdx[0]
-    }
+    if (selIdx < 0) return null
     const out: Choice[] = cands.map((c, i) => ({
       key: String(i + 1),
       label: c.label,
@@ -1416,7 +1579,7 @@ function openCodeHorizontalMenu(text: string): { out: Choice[]; subject: string 
         subject = menuSubjectOf(strippedAbove, rowIdx, false)
       }
     }
-    return { out, subject }
+    return { out, subject, selected: selIdx }
   }
   return null
 }
@@ -1429,10 +1592,10 @@ export function choices(text: string, agent?: string): Choice[] {
     const oc = openCodeHorizontalMenu(text)
     if (oc) return oc.out
     const plain = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '')
-    return menuAt(plain.split('\n'), false, false).out
+    return menuAt(plain.split('\n'), false, false, undefined, false, false, false).out
   }
   if (agent !== 'codex') {
-    const out = menuAt(text.split('\n'), false, agent === 'agy').out
+    const out = menuAt(text.split('\n'), false, agent === 'agy', undefined, false, agent === 'agy').out
     return out.length ? out : (devinAsk(text)?.options ?? [])
   }
   return codexMenu(text).out
@@ -1493,7 +1656,7 @@ function isDevinModelPicker(lines: string[]): boolean {
   return false
 }
 
-const dvApprovalSegRe = /^(?:↑\/?↓ select|←\/?→ (?:1-4 )?scope|e edit|(?:↵|enter) confirm|esc cancel)$/
+const dvApprovalSegRe = /^(?:↑\/?↓ select|←\/?→ (?:1-4 )?scope|e edit|↵ confirm|esc cancel)$/
 const dvNonFooterLeadRe = /^[✓✗●│└✱❭❯›$]/
 
 function isDevinApprovalFooter(line: string): boolean {
@@ -1697,7 +1860,18 @@ function codexLinesWithFooter(text: string): { lines: string[]; footer: string; 
   const tail = tailParts.join(' ')
   // (Only its own phrases, between "|" and "or": anything else left over is no hint.)
   const rest = tail.replace(codexHint, ' ').replace(/[|·\s]+|\bor\b/gi, '')
-  return !rest ? { lines: lines.slice(0, end), footer: tail, scrolled } : null
+  if (rest) return null
+  return { lines: lines.slice(0, end), footer: isValidCodexFooter(tail) ? tail : '', scrolled }
+}
+
+const codexActionHintRe = /(?:press\s+)?(?:enter|esc|\^c|ctrl\+[a-z])\s+(?:to\s+)?(?:confirm|submit(?:\s+(?:all|answer))?|select|continue|cancel|skip|quit|exit|dismiss|go\s+back|back|interrupt)\b/i
+const codexDanglingSepRe = /^[|·•]|[|·•]$|(?:^|\s)or$/i
+
+function isValidCodexFooter(tail: string): boolean {
+  const t = tail.trim()
+  if (!t || codexDanglingSepRe.test(t)) return false
+  if (t.replace(codexHint, ' ').replace(/[|·\s]+|\bor\b/gi, '')) return false
+  return codexActionHintRe.test(t)
 }
 
 function codexLines(text: string): string[] | null {
@@ -2249,6 +2423,34 @@ function nonToolStartupBlock(lines: string[], top: number, opts: Choice[], asks:
   return null
 }
 
+const heredocOpenRe = /<<-?\s*(?:'([A-Za-z0-9_.-]+)'|"([A-Za-z0-9_.-]+)"|\\?([A-Za-z0-9_.-]+))/g
+
+function isRuleInsideHeredoc(lines: string[], ruleIdx: number, endIdx: number, floor: number): boolean {
+  if (ruleIdx <= floor || ruleIdx >= endIdx || endIdx > lines.length) return false
+  const scanMin = Math.max(floor, ruleIdx - 60)
+  for (let op = ruleIdx - 1; op >= scanMin; op--) {
+    const raw = lines[op]
+    if (!/^(?:  |\t)/.test(raw) && /^(?:● |⏺ |❯ |› |⎿ )/.test(raw)) break
+    const clean = stripBoxLine(raw)
+    for (const m of clean.matchAll(heredocOpenRe)) {
+      const tag = m[1] || m[2] || m[3] || ''
+      if (!tag) continue
+      let closedBefore = false
+      for (let k = op + 1; k < ruleIdx; k++) {
+        if (stripBoxLine(lines[k]).replace(/^\s*│ ?/, '').trim() === tag) {
+          closedBefore = true
+          break
+        }
+      }
+      if (closedBefore) continue
+      for (let k = ruleIdx + 1; k < endIdx; k++) {
+        if (stripBoxLine(lines[k]).replace(/^\s*│ ?/, '').trim() === tag) return true
+      }
+    }
+  }
+  return false
+}
+
 export function promptBlock(text: string): PromptBlock | null {
   const lines = text.split('\n')
   const { out: opts, top, asks } = menuAt(lines)
@@ -2268,24 +2470,28 @@ export function promptBlock(text: string): PromptBlock | null {
   }
   let start = -1
   let headStart = -1
-  for (let i = q - 1; i >= 0 && q - i <= 200; i--) {
+  const scanFloor = Math.max(0, q - 200)
+  for (let i = q - 1; i >= scanFloor; i--) {
     const l = lines[i]
     const tl = l.trim()
+    if (/^(?:● |⏺ |❯ |⎿ )/.test(l)) break
     if (
-      /^(?:● |⏺ |❯ |⎿ )/.test(l) ||
-      (headStart >= 0 &&
-        (menuLine.test(l) ||
-          isAskKeyHintLine(tl) ||
-          keyHint.test(tl) ||
-          /^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$/i.test(tl)))
+      headStart >= 0 &&
+      (menuLine.test(l) ||
+        isAskKeyHintLine(tl) ||
+        isStrictMenuKeyHintLine(tl) ||
+        /^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$/i.test(tl))
     ) {
+      if (isRuleInsideHeredoc(lines, i, q, scanFloor)) continue
       break
     }
     if (isUnindentedSolidPureRule(l)) {
+      if (isRuleInsideHeredoc(lines, i, q, scanFloor)) continue
       let firstNonBlank = i + 1
       while (firstNonBlank < q && !lines[firstNonBlank].trim()) firstNonBlank++
       if (firstNonBlank < q && isPermHeadLine(lines[firstNonBlank])) {
         headStart = i + 1
+        break
       } else if (start < 0 && firstNonBlank < q && !/^(?:  |\t)/.test(lines[firstNonBlank])) {
         start = i + 1
       }
@@ -2390,8 +2596,10 @@ export function codexAsk(text: string): CodexAsk | null {
   // "Would you like to run/make..." header.)
   let found: CodexAsk | null = null
   let sawBodyAboveFound = false
+  let sawBlankSinceFound = false
   for (let i = bodyEnd - 1; i >= 0 && bodyEnd - i <= 60; i--) {
-    if (/^[•■›]\s/.test(lines[i])) break
+    if (!/^(?:  |\t)/.test(lines[i]) && isSolidRuleLine(lines[i])) break
+    if (/^(?:• |■ |● |⏺ |⎿ )/.test(lines[i]) || (/^(?:❯ |› )/.test(lines[i]) && !menuLine.test(lines[i]))) break
     if (found) {
       if (isCodexMenuFooterLine(lines[i])) break
       if (
@@ -2402,11 +2610,18 @@ export function codexAsk(text: string): CodexAsk | null {
       }
     }
     const l = lines[i].trim()
-    if (found && codexBodyFieldRe.test(l)) sawBodyAboveFound = true
+    if (!l) {
+      if (found) sawBlankSinceFound = true
+      continue
+    }
+    if (found && codexBodyFieldRe.test(stripBoxLine(lines[i]))) {
+      sawBodyAboveFound = true
+    }
     if (/^Implement this plan\?$/i.test(l)) return null
     let m = /^Would you like to (run the following command|make the following edits)\?$/.exec(l)
     let matchedQ = l
     let bodyFrom = i + 1
+    let headerIdx = i
     if (!m && i > 0 && !/^[•■›]\s/.test(lines[i - 1])) {
       const prev = lines[i - 1].trim()
       if (prev) {
@@ -2416,36 +2631,42 @@ export function codexAsk(text: string): CodexAsk | null {
           m = pm
           matchedQ = pair
           bodyFrom = i + 1
+          headerIdx = i - 1
         }
       }
     }
     if (m) {
-      if (!found || found.kind !== 'question' || sawBodyAboveFound) {
+      if (!codexLineAttachedToTurnBullet(lines, headerIdx) && (found?.kind !== 'question' || sawBodyAboveFound)) {
         const run = m[1].startsWith('run')
         const said = body(bodyFrom).map((x) => x.replace(/^ {2}/, ''))
-        // (What Codex says under it: its environment, reason, command; or the edits' description, destination.)
-        const first = said.find((x) => x.trim()) ?? ''
         const commandClipped = said.some((x) => codexElideRe.test(x))
-        if (!first || (run ? /^(?:Environment|Reason|Permission rule):|^\$ /.test(first) : /^(?:Description|Destination|Reason):/.test(first))) {
-          found = {
-            kind: run ? 'run' : 'edits',
-            question: matchedQ,
-            lines: said,
-            ...(scrolled ? { scrolled: true } : {}),
-            ...(commandClipped ? { commandClipped: true } : {}),
-          }
-          sawBodyAboveFound = false
+        found = {
+          kind: run ? 'run' : 'edits',
+          question: matchedQ,
+          lines: said,
+          ...(scrolled ? { scrolled: true } : {}),
+          ...(commandClipped ? { commandClipped: true } : {}),
         }
+        sawBodyAboveFound = false
+        sawBlankSinceFound = false
       }
       continue
     }
-    const q = /^Questions? (\d+)\/(\d+)\b/.exec(l)
+    const q = codexQuestionHeaderLineRe.exec(l)
     if (q) {
-      if (!found) {
+      const qIdx = +q[1]
+      const qTotal = +q[2]
+      if (
+        !found ||
+        (found.kind === 'question' &&
+          !codexLineAttachedToTurnBullet(lines, i) &&
+          !(codexHasTurnBulletAbove(lines, i) && (sawBlankSinceFound || (qTotal === found.total && qIdx < found.index))))
+      ) {
         const words = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
         if (words) {
-          found = { kind: 'question', question: words, index: +q[1], total: +q[2], ...(scrolled ? { scrolled: true } : {}) }
+          found = { kind: 'question', question: words, index: qIdx, total: qTotal, ...(scrolled ? { scrolled: true } : {}) }
           sawBodyAboveFound = false
+          sawBlankSinceFound = false
         }
       }
       continue
@@ -2666,12 +2887,40 @@ const promptHeaderRe =
   /^(?:(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b|(?:△\s*)?permission\s+required\b|do\s+you\s+trust\b|accessing\s+workspace:?$|folder\s+access:?$|update\s+available\b|ready\s+to\s+code\?$|exit\s+plan\s+mode\?$|review\s+your\s+answers$|bash\s+command$|(?:edit|write|create|read|delete|update|patch|overwrite)\s+file\b|web(?:fetch|search)\b|mcp\s+tool\b|tool\s+call\b|command\s+approval\b|allow\s+\S+.*\?$)/i
 
 const codexKnownHeaderRe =
-  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+\b|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
+  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+(?:\s+\(\d+\s+unanswered\))?$|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
 
-const codexBodyFieldRe = /^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):)/
+const codexBodyFieldRe = /^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):|diff --git |\*\*\* Begin Patch|--- |\+\+\+ )/
 
-const codexQuestionHeaderLineRe = /^questions?\s+\d+\/\d+\b/i
+const codexQuestionHeaderLineRe = /^questions?\s+(\d+)\/(\d+)(?:\s+\(\d+\s+unanswered\))?\s*$/i
 const codexApprovalHeaderRe = /^would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$/i
+
+function codexLineAttachedToTurnBullet(lines: string[], idx: number): boolean {
+  for (let k = idx - 1; k >= 0; k--) {
+    const lk = lines[k]
+    if (!lk.trim()) return false
+    if (!/^(?:  |\t)/.test(lk) && isSolidRuleLine(lk)) return false
+    if (isCodexMenuFooterLine(lk) || /^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*[1-9][0-9]?[.)]\s+\S/.test(lk)) return false
+    if (/^(?:• |■ |● |⏺ |⎿ )/.test(lk) || (/^(?:❯ |› )/.test(lk) && !menuLine.test(lk))) {
+      return true
+    }
+  }
+  return false
+}
+
+function codexHasTurnBulletAbove(lines: string[], idx: number): boolean {
+  const lim = Math.max(0, idx - 20)
+  for (let k = idx - 1; k >= lim; k--) {
+    const lk = lines[k]
+    if (!lk.trim()) continue
+    if (!/^(?:  |\t)/.test(lk) && isSolidRuleLine(lk)) return false
+    if (isCodexMenuFooterLine(lk) || /^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*[1-9][0-9]?[.)]\s+\S/.test(lk)) return false
+    if (/^(?:• |■ |● |⏺ |⎿ )/.test(lk) || (/^(?:❯ |› )/.test(lk) && !menuLine.test(lk))) {
+      return true
+    }
+    if (!/^(?:  |\t)/.test(lk)) return false
+  }
+  return false
+}
 
 function codexHasBodyAndApprovalAbove(lines: string[], beforeIdx: number): boolean {
   const lim = Math.max(0, beforeIdx - 40)
@@ -2704,24 +2953,20 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
     let turnBound = 0
     let topHeader = -1
     let topHeaderIsQuestion = false
+    let topHeaderQIdx = 0
+    let topHeaderQTotal = 0
     let sawBodyAboveTopHeader = false
-    let seenContent = false
+    let sawBlankSinceTopHeader = false
     for (let i = end - 1; i >= 0; i--) {
       const l = lines[i]
       const trimmed = l.trim()
       if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
-        if (seenContent) {
-          turnBound = i + 1
-          break
-        }
-        continue
+        turnBound = i + 1
+        break
       }
       if (/^(?:• |■ |● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l))) {
-        if (seenContent) {
-          turnBound = i + 1
-          break
-        }
-        continue
+        turnBound = i + 1
+        break
       }
       if (topHeader >= 0) {
         if (isCodexMenuFooterLine(l) || /^(?:› |❯ )/.test(l)) {
@@ -2736,8 +2981,11 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
           break
         }
       }
-      if (!trimmed || isDecorativeLine(l)) continue
-      seenContent = true
+      if (!trimmed) {
+        if (topHeader >= 0) sawBlankSinceTopHeader = true
+        continue
+      }
+      if (isDecorativeLine(l)) continue
       const clean = stripBoxLine(l)
       if (/^implement\s+this\s+plan\?$/i.test(clean)) {
         turnBound = 0
@@ -2749,25 +2997,54 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
       }
       let matchedHeader = false
       let isQ = false
+      let qIdx = 0
+      let qTotal = 0
       if (codexKnownHeaderRe.test(clean)) {
         matchedHeader = true
-        isQ = codexQuestionHeaderLineRe.test(clean)
+        const qm = codexQuestionHeaderLineRe.exec(clean)
+        if (qm) {
+          isQ = true
+          qIdx = +qm[1]
+          qTotal = +qm[2]
+        }
       } else if (i + 1 < end) {
         const nextClean = stripBoxLine(lines[i + 1])
         if (nextClean && codexKnownHeaderRe.test(`${clean} ${nextClean}`)) {
           matchedHeader = true
-          isQ = codexQuestionHeaderLineRe.test(`${clean} ${nextClean}`)
+          const qm = codexQuestionHeaderLineRe.exec(`${clean} ${nextClean}`)
+          if (qm) {
+            isQ = true
+            qIdx = +qm[1]
+            qTotal = +qm[2]
+          }
         }
       }
       if (matchedHeader) {
         if (topHeader < 0) {
           topHeader = i
           topHeaderIsQuestion = isQ
+          topHeaderQIdx = qIdx
+          topHeaderQTotal = qTotal
           sawBodyAboveTopHeader = false
-        } else if (!isQ && (!topHeaderIsQuestion || sawBodyAboveTopHeader)) {
+          sawBlankSinceTopHeader = false
+        } else if (
+          isQ &&
+          topHeaderIsQuestion &&
+          !codexLineAttachedToTurnBullet(lines, i) &&
+          !(codexHasTurnBulletAbove(lines, i) && (sawBlankSinceTopHeader || (qTotal === topHeaderQTotal && qIdx < topHeaderQIdx)))
+        ) {
+          topHeader = i
+          topHeaderQIdx = qIdx
+          topHeaderQTotal = qTotal
+          sawBodyAboveTopHeader = false
+          sawBlankSinceTopHeader = false
+        } else if (!isQ && !codexLineAttachedToTurnBullet(lines, i) && (!topHeaderIsQuestion || sawBodyAboveTopHeader)) {
           topHeader = i
           topHeaderIsQuestion = false
+          topHeaderQIdx = 0
+          topHeaderQTotal = 0
           sawBodyAboveTopHeader = false
+          sawBlankSinceTopHeader = false
         }
       }
     }
@@ -2857,12 +3134,13 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
         isCompleteFooter(trimmed) ||
         /^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$/i.test(trimmed))
     ) {
+      if (isRuleInsideHeredoc(lines, i, end, 0)) continue
       bound = i + 1
       break
     }
     if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
       if (seenContent) {
-        if (permHeadBound >= 0) continue
+        if (isRuleInsideHeredoc(lines, i, end, 0)) continue
         bound = i + 1
         break
       }
@@ -2878,6 +3156,7 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
       break
     }
     if (leadSpaces <= 1 && promptHeaderRe.test(clean)) {
+      if (isRuleInsideHeredoc(lines, i, end, 0)) continue
       permHeadBound = i
       continue
     }
@@ -2904,6 +3183,10 @@ export function menuPromptSame(a: string, b: string, agent?: string): boolean {
     if (agent === 'opencode') {
       const oc = openCodeHorizontalMenu(text)
       if (oc) return { opts: oc.out, subject: oc.subject }
+      const lines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
+      const m = menuAt(lines, false, false, undefined, false, true, false)
+      if (m.top < 0 || !m.out.length) return null
+      return { opts: m.out, subject: menuSubjectOf(lines, m.top, false) }
     }
     if (codex) {
       const cx = codexLinesWithFooter(text)
@@ -2913,7 +3196,7 @@ export function menuPromptSame(a: string, b: string, agent?: string): boolean {
       return { opts: m.out, subject: menuSubjectOf(cx.lines, m.top, true) }
     }
     const lines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
-    const m = menuAt(lines, false, agent === 'agy')
+    const m = menuAt(lines, false, agent === 'agy', undefined, false, agent === 'agy')
     if (m.top < 0 || !m.out.length) return null
     return { opts: m.out, subject: menuSubjectOf(lines, m.top, false) }
   }
@@ -3029,7 +3312,8 @@ function ruleAbove(lines: string[], top: number): number {
 // key, then "to" and what it does ("enter the room to see" is not one). A footer line is made of these
 // alone, joined by "·".
 const footerKey = String.raw`(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)`
-const footerHint = new RegExp(String.raw`^(?:${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to(?:\s+[\w-]+)+$`, 'i')
+const footerAction = String.raw`(?:cancel|close|skip|go\s+back|back|dismiss|interrupt|exit|quit|select|confirm|continue|submit(?:\s+(?:all|answer))?|choose|pick|navigate(?:\s+questions)?|switch(?:\s+questions)?|move|amend|add\s+notes|toggle(?:\s+[\w-]+)?|cycle(?:\s+[\w-]+)?|approve(?:\s+with\s+this\s+feedback)?|edit(?:\s+in\s+vim)?|expand|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)`
+const footerHint = new RegExp(String.raw`^(?:${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to\s+${footerAction}$`, 'i')
 
 function isCompleteFooter(s: string): boolean {
   const t = s.trim()
@@ -3100,6 +3384,97 @@ function withoutInputBox(lines: string[]): string[] {
     }
   }
   return lines
+}
+
+export interface DialogReadiness {
+  ready: boolean
+  reason?: string
+  choices: Choice[]
+  selected: number
+  subject?: string
+}
+
+// checkDialogReady mirrors Go's convo.CheckDialogReady(agent, rawScreen):
+// strict fail-closed dialog readiness verification across the 5 supported agents.
+// Empty or unknown agent names fail closed with reason='unsupported_agent'.
+export function checkDialogReady(agent: string, rawScreen: string): DialogReadiness {
+  const notReady = (reason: string): DialogReadiness => ({ ready: false, reason, choices: [], selected: -1 })
+  const ag = (agent ?? '').trim().toLowerCase()
+  if (ag !== 'claude' && ag !== 'codex' && ag !== 'opencode' && ag !== 'agy' && ag !== 'devin') {
+    return notReady('unsupported_agent')
+  }
+  const cleanRaw = rawScreen.replace(/\x00/g, '').replace(/\r/g, '')
+  const plain = cleanRaw.replace(/\x1b\[[0-9;:]*m/g, '')
+  if (!plain.trim()) return notReady('empty_screen')
+  const lines = plain.replace(/\n+$/, '').split('\n')
+
+  if (ag === 'codex') {
+    const cx = codexLinesWithFooter(plain)
+    if (!cx) return notReady('codex_invalid_tail')
+    if (!cx.footer.trim()) return notReady('codex_missing_footer')
+    const m = menuAt(cx.lines, true, false, cx.footer, cx.scrolled, true)
+    if (m.top < 0 || m.out.length < 2 || m.selected < 0) return notReady('codex_menu_unreadable')
+    const subject = menuSubjectOf(cx.lines, m.top, true)
+    if (!subject.trim()) return notReady('codex_missing_subject')
+    return {
+      ready: true,
+      choices: m.out,
+      selected: m.selected,
+      subject,
+    }
+  }
+
+  if (ag === 'claude') {
+    const m = menuAt(lines, false, false, undefined, false, true)
+    if (m.top < 0 || m.out.length < 2 || m.selected < 0) {
+      const loose = menuAt(lines, false, false, undefined, false, false)
+      if (loose.top >= 0 && loose.out.length >= 2) return notReady('claude_missing_footer')
+      return notReady('claude_dialog_not_ready')
+    }
+    return {
+      ready: true,
+      choices: m.out,
+      selected: m.selected,
+      subject: menuSubjectOf(lines, m.top, false),
+    }
+  }
+
+  if (ag === 'opencode') {
+    const oc = openCodeHorizontalMenu(cleanRaw)
+    if (oc && oc.out.length >= 2 && oc.selected >= 0) {
+      return { ready: true, choices: oc.out, selected: oc.selected, subject: oc.subject }
+    }
+    const m = menuAt(lines, false, false, undefined, false, true, false)
+    if (m.top >= 0 && m.out.length >= 2 && m.selected >= 0) {
+      return {
+        ready: true,
+        choices: m.out,
+        selected: m.selected,
+        subject: menuSubjectOf(lines, m.top, false),
+      }
+    }
+    return notReady('opencode_dialog_not_ready')
+  }
+
+  if (ag === 'agy') {
+    const m = menuAt(lines, false, true, undefined, false, true)
+    if (m.top < 0 || m.out.length < 2 || m.selected < 0) return notReady('agy_dialog_not_ready')
+    return {
+      ready: true,
+      choices: m.out,
+      selected: m.selected,
+      subject: menuSubjectOf(lines, m.top, false),
+    }
+  }
+
+  const dv = devinAsk(plain)
+  if (!dv || dv.options.length < 2 || dv.selected < 0) return notReady('devin_dialog_not_ready')
+  return {
+    ready: true,
+    choices: dv.options,
+    selected: dv.selected,
+    subject: [dv.kind, dv.title, ...dv.lines].filter(Boolean).join('\n'),
+  }
 }
 
 // textCols: the columns a terminal draws a line of text in.
