@@ -464,3 +464,225 @@ func TestAgyRound2HostReconcileKillAllBgTaskAndTmuxBusy(t *testing.T) {
 		t.Fatalf("P2-5 prunePanes left stale pane: due=%v working=%v standing=%v", due2, working2, standing2)
 	}
 }
+
+func TestAgyRound3MissingScrolledManageTaskTruncatedAndCap32(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+
+	now := time.Now().UTC()
+	ts := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+
+	home := t.TempDir()
+	base := filepath.Join(home, ".gemini", "antigravity-cli")
+
+	// (a) Long parent log (> 512 KiB padding after invoke_subagent) + missing child transcript > 30s
+	//     -> agySubScanCommand emits \001D and ReconcileSubagentEnded clears Agy.Running().
+	parentA := "55555555-6666-4777-8888-999999999900"
+	subMissing := "55555555-6666-4777-8888-999999999901"
+	subFreshMissing := "55555555-6666-4777-8888-999999999902"
+	launchOld := now.Add(-20 * time.Minute).Truncate(time.Second)
+	launchFresh := now.Add(-5 * time.Second).Truncate(time.Second)
+
+	var linesA []string
+	linesA = append(linesA,
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Scrolled Missing\"","Prompt":"\"Work\""}}]}`, launchOld.Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, launchOld.Format(time.RFC3339), subMissing),
+	)
+	pad := strings.Repeat("p", 4000)
+	for i := 3; i < 150; i++ {
+		linesA = append(linesA, fmt.Sprintf(`{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":%q}`, i, ts(-10*time.Minute), pad))
+	}
+	parentLogA := writeAgyTestTranscript(t, base, parentA, linesA, now)
+
+	agA := convo.NewAgy()
+	agA.Feed([]byte(strings.Join(linesA, "\n") + "\n"))
+	subsA := agA.Subagents()
+	if len(subsA) != 1 || subsA[0].ID != subMissing || subsA[0].StartedUnix != launchOld.Unix() || !subsA[0].Alive {
+		t.Fatalf("(a) unexpected parser Subagents: %+v", subsA)
+	}
+	specOld := fmt.Sprintf("%s:%d", subMissing, subsA[0].StartedUnix)
+	specFresh := fmt.Sprintf("%s:%d", subFreshMissing, launchFresh.Unix())
+	specsA := []string{specOld, specFresh}
+	subNoPerm := "55555555-6666-4777-8888-999999999903"
+	if os.Geteuid() != 0 {
+		noPermDir := filepath.Join(base, "brain", subNoPerm, ".system_generated")
+		if err := os.MkdirAll(filepath.Join(noPermDir, "logs"), 0o755); err != nil {
+			t.Fatalf("mkdir noPerm: %v", err)
+		}
+		if err := os.Chmod(noPermDir, 0o000); err != nil {
+			t.Fatalf("chmod noPerm: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(noPermDir, 0o755) })
+		specsA = append(specsA, fmt.Sprintf("%s:%d", subNoPerm, launchOld.Unix()))
+	}
+	cmdA := exec.Command(sh, "-c", agySubScanCommand(parentLogA, specsA, true))
+	outA, err := cmdA.CombinedOutput()
+	if err != nil {
+		t.Fatalf("(a) agySubScanCommand failed: %v\nout=%s", err, outA)
+	}
+	liveA, endedA := parseAgySubScanDetailed(outA, nil)
+	if len(liveA) != 0 {
+		t.Fatalf("(a) expected 0 live agents, got %+v", liveA)
+	}
+	if endedA[subMissing] == 0 {
+		t.Fatalf("(a) expected scrolled-out missing subagent to emit endedUnix, got ended=%+v out=%q", endedA, string(outA))
+	}
+	if endedA[subFreshMissing] != 0 {
+		t.Fatalf("(a) fresh missing subagent within 30s grace must NOT emit endedUnix, got %+v", endedA)
+	}
+	if os.Geteuid() != 0 && endedA[subNoPerm] != 0 {
+		t.Fatalf("(a) EACCES child directory must NOT emit endedUnix, got %+v", endedA)
+	}
+	for id, at := range endedA {
+		agA.ReconcileSubagentEnded(id, at)
+	}
+	if len(agA.Running()) != 0 {
+		t.Fatalf("(a) agA.Running() not cleared after ReconcileSubagentEnded: %+v", agA.Running())
+	}
+
+	// (b) & (c): manage_task(kill) ERROR/DENIED vs DONE, plus > 256 KiB truncated child transcript.
+	parentB := "66666666-7777-4888-8999-aaaaaaaaaa00"
+	subKillDenied := "66666666-7777-4888-8999-aaaaaaaaaa01"
+	subKillDone := "66666666-7777-4888-8999-aaaaaaaaaa02"
+	subTrunc := "66666666-7777-4888-8999-aaaaaaaaaa03"
+
+	parentLogB := writeAgyTestTranscript(t, base, parentB, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Kill Denied\"","Prompt":"\"Work\""}},{"name":"invoke_subagent","args":{"Role":"\"Kill Done\"","Prompt":"\"Work\""}},{"name":"invoke_subagent","args":{"Role":"\"Truncated Child\"","Prompt":"\"Work\""}}]}`, ts(-5*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-299*time.Second), subKillDenied),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-298*time.Second), subKillDone),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-297*time.Second), subTrunc),
+	}, now)
+
+	// (b1) manage_task(kill) returns DENIED -> bg task still running -> child MUST stay active even > 90s!
+	writeAgyTestTranscript(t, base, subKillDenied, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 300"}}]}`, ts(-4*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2"}`, ts(-239*time.Second), subKillDenied),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"%s/task-2"}}]}`, ts(-220*time.Second), subKillDenied),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DENIED","created_at":%q,"error":"Permission denied","content":"Task \"%s/task-2\" cancelled denied."}`, ts(-219*time.Second), subKillDenied),
+		fmt.Sprintf(`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting for task to finish."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// (b2) manage_task(kill) returns DONE -> bg task cleared -> child ends after > 90s!
+	writeAgyTestTranscript(t, base, subKillDone, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 300"}}]}`, ts(-4*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2"}`, ts(-239*time.Second), subKillDone),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"%s/task-2"}}]}`, ts(-220*time.Second), subKillDone),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Killed."}`, ts(-219*time.Second)),
+		fmt.Sprintf(`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Task stopped, all done."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// (c) Child transcript > 256 KiB (truncated) with final planner text 120s ago -> MUST NOT be falsely ended!
+	var truncLines []string
+	truncLines = append(truncLines,
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"long job"}}]}`, ts(-10*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2"}`, ts(-599*time.Second), subTrunc),
+	)
+	bigPad := strings.Repeat("z", 4000)
+	for i := 3; i < 80; i++ {
+		truncLines = append(truncLines, fmt.Sprintf(`{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":%q}`, i, ts(-5*time.Minute), bigPad))
+	}
+	truncLines = append(truncLines, fmt.Sprintf(`{"step_index":81,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Still waiting on earlier background job."}`, ts(-2*time.Minute)))
+	writeAgyTestTranscript(t, base, subTrunc, truncLines, now.Add(-2*time.Minute))
+
+	// Check BOTH cmdScanCommand and agySubScanCommand on (b) & (c).
+	cmdScanB := exec.Command(sh, "-c", cmdScanCommand("s:"+parentB))
+	cmdScanB.Env = append(os.Environ(), "HOME="+home)
+	outScanB, err := cmdScanB.CombinedOutput()
+	if err != nil {
+		t.Fatalf("(b/c) cmdScanCommand failed: %v\nout=%s", err, outScanB)
+	}
+	liveScanB, endedScanB := splitLiveAndEndedSubs(parseBgSubScan(string(outScanB)))
+	liveScanBIDs := map[string]bool{}
+	for _, a := range liveScanB[parentB] {
+		liveScanBIDs[a.ID] = true
+	}
+	if !liveScanBIDs[subKillDenied] || !liveScanBIDs[subTrunc] || liveScanBIDs[subKillDone] {
+		t.Fatalf("(b/c) cmdScan live = %+v, want subKillDenied+subTrunc live and subKillDone ended", liveScanB[parentB])
+	}
+	if endedScanB[parentB][subKillDone] == 0 || endedScanB[parentB][subKillDenied] != 0 || endedScanB[parentB][subTrunc] != 0 {
+		t.Fatalf("(b/c) cmdScan ended = %+v, want only subKillDone ended", endedScanB[parentB])
+	}
+
+	subScanB := exec.Command(sh, "-c", agySubScanCommand(parentLogB, nil, true))
+	outSubB, err := subScanB.CombinedOutput()
+	if err != nil {
+		t.Fatalf("(b/c) agySubScanCommand failed: %v\nout=%s", err, outSubB)
+	}
+	liveSubB, endedSubB := parseAgySubScanDetailed(outSubB, nil)
+	liveSubBIDs := map[string]bool{}
+	for _, a := range liveSubB {
+		liveSubBIDs[a.ID] = true
+	}
+	if !liveSubBIDs[subKillDenied] || !liveSubBIDs[subTrunc] || liveSubBIDs[subKillDone] {
+		t.Fatalf("(b/c) agySubScan live = %+v, want subKillDenied+subTrunc live and subKillDone ended", liveSubB)
+	}
+	if endedSubB[subKillDone] == 0 || endedSubB[subKillDenied] != 0 || endedSubB[subTrunc] != 0 {
+		t.Fatalf("(b/c) agySubScan ended = %+v, want only subKillDone ended", endedSubB)
+	}
+
+	// (d) 40 distinct invoke_subagent/send_message candidates where candidate #0 is
+	//     re-activated via send_message LAST -> at most 32 newest candidates inspected,
+	//     candidate #0 is retained, and old un-reactivated #1..#8 are skipped before lstat.
+	parentD := "77777777-8888-4999-8aaa-bbbbbbbbbb00"
+	var linesD []string
+	subIDAt := func(i int) string {
+		return fmt.Sprintf("77777777-8888-4999-8aaa-bbbbbbbb%04d", i+1)
+	}
+	stepIdx := 1
+	for i := 0; i < 40; i++ {
+		sid := subIDAt(i)
+		linesD = append(linesD,
+			fmt.Sprintf(`{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Worker %02d\"","Prompt":"\"Go\""}}]}`, stepIdx, ts(-time.Duration(100-i)*time.Second), i),
+			fmt.Sprintf(`{"step_index":%d,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, stepIdx+1, ts(-time.Duration(100-i)*time.Second), sid),
+		)
+		stepIdx += 2
+		writeAgyTestTranscript(t, base, sid, []string{
+			fmt.Sprintf(`{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/a.go"}}]}`, ts(-5*time.Second)),
+		}, now)
+	}
+	// Re-activate candidate #0 via send_message LAST so it moves to the most-recent position!
+	linesD = append(linesD,
+		fmt.Sprintf(`{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"\"Continue\""}}]}`, stepIdx, ts(-2*time.Second), `"`+subIDAt(0)+`"`),
+		fmt.Sprintf(`{"step_index":%d,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, stepIdx+1, ts(-1*time.Second)),
+	)
+	parentLogD := writeAgyTestTranscript(t, base, parentD, linesD, now)
+
+	subScanD := exec.Command(sh, "-c", agySubScanCommand(parentLogD, nil, false))
+	outSubD, err := subScanD.CombinedOutput()
+	if err != nil {
+		t.Fatalf("(d) agySubScanCommand failed: %v\nout=%s", err, outSubD)
+	}
+	liveSubD, _ := parseAgySubScanDetailed(outSubD, nil)
+	if len(liveSubD) != 32 {
+		t.Fatalf("(d) expected cap of 32 subagents, got %d", len(liveSubD))
+	}
+	if liveSubD[0].ID != subIDAt(0) {
+		t.Fatalf("(d) expected send_message-reactivated #0 (%s) first, got %s", subIDAt(0), liveSubD[0].ID)
+	}
+	gotD := map[string]bool{}
+	for _, a := range liveSubD {
+		gotD[a.ID] = true
+	}
+	for i := 1; i <= 8; i++ {
+		if gotD[subIDAt(i)] {
+			t.Fatalf("(d) old un-reactivated candidate #%d (%s) should have been excluded by 32-cap", i, subIDAt(i))
+		}
+	}
+
+	// Verify cmdScanCommand also retains reactivated #0 at top of its 16-item live output.
+	cmdScanD := exec.Command(sh, "-c", cmdScanCommand("s:"+parentD))
+	cmdScanD.Env = append(os.Environ(), "HOME="+home)
+	outScanD, err := cmdScanD.CombinedOutput()
+	if err != nil {
+		t.Fatalf("(d) cmdScanCommand failed: %v\nout=%s", err, outScanD)
+	}
+	liveScanD, _ := splitLiveAndEndedSubs(parseBgSubScan(string(outScanD)))
+	if len(liveScanD[parentD]) != subsScanned || liveScanD[parentD][0].ID != subIDAt(0) {
+		t.Fatalf("(d) cmdScanCommand live len=%d first=%v, want %d with #0 (%s) first", len(liveScanD[parentD]), liveScanD[parentD], subsScanned, subIDAt(0))
+	}
+}

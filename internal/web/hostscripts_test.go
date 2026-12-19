@@ -37,7 +37,7 @@ func TestHostScriptsParse(t *testing.T) {
 		"bg tail":                   bgTailCommand([]string{"11111111-2222-4333-8444-555555555501"}, 4096),
 		"cmd scan":                  cmdScanCommand("w:11111111-2222-4333-8444-555555555501"),
 		"subscan claude":            subScanCommand("/home/u/.claude/projects/-w/11111111-2222-4333-8444-555555555501", true),
-		"subscan agy":               agySubScanCommand("/home/u/.gemini/antigravity-cli/brain/11111111-2222-4333-8444-555555555501/.system_generated/logs/transcript_full.jsonl", []string{"11111111-2222-4333-8444-555555555502"}, true),
+		"subscan agy":               agySubScanCommand("/home/u/.gemini/antigravity-cli/brain/11111111-2222-4333-8444-555555555501/.system_generated/logs/transcript_full.jsonl", []string{"11111111-2222-4333-8444-555555555502:1700000000", "11111111-2222-4333-8444-555555555503:idle"}, true),
 		"fork find claude":          forkFindCommand("claude", "11111111-2222-4333-8444-555555555501"),
 		"logs wrote claude":         logsWroteCommand([]string{"claude:11111111-2222-4333-8444-555555555501"}) + "; " + hostNowCommand,
 		"gated herdr":               convoGatedCommand("free", "herdr", "", "w1:p1", "/tmp/herdr.sock", 100, 200, "11111111-2222-4333-8444-555555555501", 0, []string{"enter"}, 0),

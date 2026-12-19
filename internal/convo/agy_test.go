@@ -579,4 +579,23 @@ func TestAgyRound2SubagentEdgeCases(t *testing.T) {
 	if ev3 == nil || ev3.Kind != EventTask || ev3.Task != "agent" || ev3.Status != "completed" || ev3.Text != "Quoted Cmd Sub" {
 		t.Fatalf("subagent message quoting command exit misclassified as %+v", ev3)
 	}
+
+	// 5. Round 3: AgySubagent exposes StartedUnix and failed/rejected manage_task does not clear bg cmd.
+	ag4 := NewAgy()
+	tLaunch := now.Add(-45 * time.Second).Truncate(time.Second)
+	ag4.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Timed Sub\"","Prompt":"\"Go\""}},{"name":"run_command","args":{"CommandLine":"sleep 60","toolSummary":"Wait"}}]}`, tLaunch.Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, tLaunch.Format(time.RFC3339), sub1),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-3"}`, tLaunch.Format(time.RFC3339), parent),
+		fmt.Sprintf(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"%s/task-3"}}]}`, ts(-30), parent),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"DENIED","created_at":%q,"content":"Task \"%s/task-3\" cancelled? denied by user."}`, ts(-29), parent),
+	}, "\n") + "\n"))
+	subs4 := ag4.Subagents()
+	if len(subs4) != 1 || subs4[0].StartedUnix != tLaunch.Unix() || !subs4[0].Alive {
+		t.Fatalf("Subagents() StartedUnix = %+v, want %d", subs4, tLaunch.Unix())
+	}
+	runs4 := ag4.Running()
+	if len(runs4) != 2 || runs4[1].ID != parent+"/task-3" {
+		t.Fatalf("DENIED manage_task wrongly cleared bg cmd: %+v", runs4)
+	}
 }

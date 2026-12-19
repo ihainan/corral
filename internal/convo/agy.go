@@ -83,10 +83,11 @@ type agySubStart struct {
 
 // AgySubagent describes a native Antigravity subagent dispatched via invoke_subagent.
 type AgySubagent struct {
-	ID    string
-	Title string
-	Time  string
-	Alive bool
+	ID          string
+	Title       string
+	Time        string
+	StartedUnix int64
+	Alive       bool
 }
 
 type agyPending struct {
@@ -164,16 +165,23 @@ func (c *Agy) Subagents() []AgySubagent {
 	for _, id := range c.subOrder {
 		r, alive := c.running[id]
 		ts := ""
-		if alive {
-			ts = r.Time
-		} else if ev, ok := c.subStart[id]; ok {
+		if ev, ok := c.subStart[id]; ok && ev.at != "" {
 			ts = ev.at
+		} else if alive {
+			ts = r.Time
+		}
+		var startedUnix int64
+		if ts != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil && parsed.Unix() > 0 {
+				startedUnix = parsed.Unix()
+			}
 		}
 		out = append(out, AgySubagent{
-			ID:    id,
-			Title: firstNonEmpty(c.subRoles[id], r.What),
-			Time:  ts,
-			Alive: alive,
+			ID:          id,
+			Title:       firstNonEmpty(c.subRoles[id], r.What),
+			Time:        ts,
+			StartedUnix: startedUnix,
+			Alive:       alive,
 		})
 	}
 	return out
@@ -414,8 +422,11 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 	e, t := p.entry, p.tool
 	body := agyStripTimestamps(r.Content)
 
+	rejected := isAgyRejectedResult(r.Status, r.Error, body)
+	failed := r.Status == "ERROR" || rejected || strings.TrimSpace(r.Error) != ""
+
 	// Background task launched by run_command (status RUNNING).
-	if r.Status == "RUNNING" || strings.Contains(body, "Tool is running as a background task with task id:") {
+	if !failed && !rejected && (r.Status == "RUNNING" || strings.Contains(body, "Tool is running as a background task with task id:")) {
 		if id, desc, logPath := agyParseBgStart(body); id != "" {
 			what := desc
 			if what == "" {
@@ -424,9 +435,11 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 			c.setGoing(id, "cmd", what, t.Detail, t.detailCut, logPath, r.CreatedAt)
 		}
 	}
-	// Background task cancelled/killed via manage_task.
-	for _, id := range agyParseBgCancel(body) {
-		c.endRun(id)
+	// Background task cancelled/killed via manage_task (only on successful results).
+	if !failed && !rejected {
+		for _, id := range agyParseBgCancel(body) {
+			c.endRun(id)
+		}
 	}
 
 	// Structured answers for ask_question (mapped to AskUserQuestion).
@@ -446,9 +459,6 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 	if imgCount > 0 {
 		t.Images = imgCount
 	}
-
-	rejected := isAgyRejectedResult(r.Status, r.Error, body)
-	failed := r.Status == "ERROR" || rejected || strings.TrimSpace(r.Error) != ""
 
 	// Subagent conversationId returned by invoke_subagent (mapped to Agent).
 	if t.Name == "Agent" {

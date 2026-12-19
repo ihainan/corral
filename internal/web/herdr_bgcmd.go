@@ -2826,7 +2826,7 @@ done
   done
   if [ -n "$_sc_sub_sids" ] && command -v python3 >/dev/null 2>&1; then
     python3 -I - $_sc_sub_sids <<'CORRAL_AGY_SUBS' 2>/dev/null || true
-import json, os, re, stat, sys, time
+import errno, json, os, re, stat, sys, time
 from datetime import datetime
 
 uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
@@ -2839,16 +2839,19 @@ bg_cancel_re = re.compile(r'Task (?:id )?"([^"]+)" (?:cancelled|canceled|killed|
 
 def lstat_kind(p):
     try:
-        m = os.lstat(p).st_mode
+        st = os.lstat(p)
+        m = st.st_mode
         if stat.S_ISLNK(m):
             return 'lnk', None
         if stat.S_ISDIR(m):
-            return 'dir', None
+            return 'dir', st
         if stat.S_ISREG(m):
-            return 'reg', os.lstat(p)
+            return 'reg', st
         return 'other', None
-    except OSError:
-        return 'miss', None
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR):
+            return 'miss', None
+        return 'err', None
 
 def lstat_dir(p):
     return lstat_kind(p)[0] == 'dir'
@@ -2861,17 +2864,22 @@ def safe_agy_log(base, sid):
     for d in (brain, sdir, sysd, logd):
         k, _ = lstat_kind(d)
         if k == 'lnk' or k == 'other':
-            return None, None, True
+            return None, None, 'lnk'
+        if k == 'err':
+            return None, None, 'err'
         if k != 'dir':
-            return None, None, False
+            return None, None, 'miss'
+    saw_err = False
     for name in ('transcript_full.jsonl', 'transcript.jsonl'):
         lf = os.path.join(logd, name)
         k, st = lstat_kind(lf)
         if k == 'lnk' or k == 'other':
-            return None, None, True
+            return None, None, 'lnk'
         if k == 'reg':
-            return lf, st, False
-    return None, None, False
+            return lf, st, 'ok'
+        if k == 'err':
+            saw_err = True
+    return None, None, ('err' if saw_err else 'miss')
 
 def unquote_arg(v):
     if not isinstance(v, str):
@@ -2912,6 +2920,18 @@ def arg_list(args, *keys):
                     pass
     return []
 
+def generic_failed(r, content):
+    st_u = (r.get('status') or '').strip().upper()
+    if st_u in ('ERROR', 'REJECTED', 'DENIED'):
+        return True
+    if (r.get('error') or '').strip():
+        return True
+    if st_u != 'DONE':
+        low = (content or '').lower()
+        if 'permission denied' in low or 'rejected by' in low or 'denied by' in low:
+            return True
+    return False
+
 def extract_sys_msg(raw):
     if not isinstance(raw, str):
         return ''
@@ -2934,20 +2954,21 @@ def parse_ts_sec(s, fallback):
 def read_tail_lines(path, limit):
     try:
         sz = os.path.getsize(path)
+        truncated = sz > limit
         with open(path, 'rb') as f:
-            if sz > limit:
+            if truncated:
                 f.seek(sz - limit)
                 f.readline()
-            return f.read().splitlines()
+            return f.read().splitlines(), truncated
     except OSError:
-        return []
+        return [], False
 
 def child_is_stale_or_done(path, st, now):
     age = now - st.st_mtime
     if age > ` + strconv.Itoa(int(subScanGone/time.Second)) + `:
         return True
-    lines = read_tail_lines(path, 65536)
-    pend_tcs = []
+    lines, truncated = read_tail_lines(path, 262144)
+    pend_tools = []
     bg_ids = set()
     last_type = ''
     last_has_tc = False
@@ -2966,42 +2987,48 @@ def child_is_stale_or_done(path, st, now):
                 for did in bg_done_re.findall(content):
                     bg_ids.discard(did)
                 continue
-            pend_tcs = []
+            pend_tools = []
             last_type = rt
             last_err = False
         elif rt == 'PLANNER_RESPONSE':
             tcs = r.get('tool_calls') or []
-            pend_tcs = list(tcs) if tcs else []
+            pend_tools = []
+            for tc in tcs:
+                tname = (tc.get('name') or '') if isinstance(tc, dict) else ''
+                kill_tid = ''
+                if tname == 'manage_task':
+                    args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+                    if arg_str(args, 'Action', 'action').strip().lower() in ('kill', 'cancel', 'stop'):
+                        kill_tid = arg_str(args, 'TaskId', 'task_id').strip()
+                pend_tools.append((tname, kill_tid))
             last_type = rt
             last_has_tc = bool(tcs)
             last_err = (r.get('status') == 'ERROR') or bool((r.get('error') or '').strip())
         elif rt == 'GENERIC':
-            tc = pend_tcs.pop(0) if pend_tcs else None
-            if r.get('status') == 'RUNNING' or 'Tool is running as a background task with task id:' in content:
-                m = bg_start_re.search(content)
-                if m:
-                    bg_ids.add(m.group(1).strip())
-                elif r.get('status') == 'RUNNING':
-                    bg_ids.add('run-%s' % r.get('step_index', 0))
-            for cid in bg_cancel_re.findall(content):
-                bg_ids.discard(cid)
-            if tc and (tc.get('name') or '') == 'manage_task':
-                args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
-                if arg_str(args, 'Action', 'action').strip().lower() in ('kill', 'cancel', 'stop'):
-                    tid = arg_str(args, 'TaskId', 'task_id').strip()
-                    if tid:
-                        bg_ids.discard(tid)
+            tname, kill_tid = pend_tools.pop(0) if pend_tools else ('', '')
+            failed = generic_failed(r, content)
+            if not failed:
+                if r.get('status') == 'RUNNING' or 'Tool is running as a background task with task id:' in content:
+                    m = bg_start_re.search(content)
+                    if m:
+                        bg_ids.add(m.group(1).strip())
+                    elif r.get('status') == 'RUNNING':
+                        bg_ids.add('run-%s' % r.get('step_index', 0))
+                for cid in bg_cancel_re.findall(content):
+                    bg_ids.discard(cid)
+                if tname == 'manage_task' and kill_tid:
+                    bg_ids.discard(kill_tid)
             last_type = rt
         elif rt == 'SYSTEM_MESSAGE':
             for did in bg_done_re.findall(content):
                 bg_ids.discard(did)
         elif rt == 'ERROR_MESSAGE':
-            pend_tcs = []
+            pend_tools = []
             last_type = rt
             last_err = True
     if last_err and age > 30:
         return True
-    if last_type == 'PLANNER_RESPONSE' and not last_has_tc and len(pend_tcs) == 0 and len(bg_ids) == 0 and age > 90:
+    if not truncated and last_type == 'PLANNER_RESPONSE' and not last_has_tc and len(pend_tools) == 0 and len(bg_ids) == 0 and age > 90:
         return True
     return False
 
@@ -3050,17 +3077,17 @@ now = time.time()
 for sid in watched:
     p_base = p_log = None
     for b in bases:
-        lf, st, is_lnk = safe_agy_log(b, sid)
-        if lf is not None and not is_lnk:
+        lf, st, state = safe_agy_log(b, sid)
+        if state == 'ok' and lf is not None:
             p_base, p_log = b, lf
             break
     if p_log is None:
         continue
-    lines = read_tail_lines(p_log, 524288)
+    lines, _ = read_tail_lines(p_log, 524288)
     pending = []
     known = {}
-    active = {}
-    seq = 0
+    from_invoke = set()
+    cand_order = {}
     for raw in lines:
         if not raw.strip():
             continue
@@ -3077,7 +3104,7 @@ for sid in watched:
                 if m and '/' not in m.group(1):
                     tok = m.group(1).strip().lower()
                     if uuid_re.match(tok):
-                        active.pop(tok, None)
+                        cand_order.pop(tok, None)
                 continue
             pending = []
         elif rt == 'PLANNER_RESPONSE':
@@ -3087,9 +3114,7 @@ for sid in watched:
             tc = pending.pop(0) if pending else None
             if not tc:
                 continue
-            st_u = (r.get('status') or '').upper()
-            failed = st_u in ('ERROR', 'REJECTED', 'DENIED') or bool((r.get('error') or '').strip())
-            if failed:
+            if generic_failed(r, content):
                 continue
             tname = tc.get('name') or ''
             args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
@@ -3101,39 +3126,38 @@ for sid in watched:
                         role = arg_str(args, 'Role', 'role', 'TypeName', 'type_name', 'description', 'Description')
                         if role:
                             known[sub_id] = role
-                        seq += 1
-                        active[sub_id] = (seq, parse_ts_sec(r.get('created_at'), now), known.get(sub_id, role))
+                        from_invoke.add(sub_id)
+                        cand_order.pop(sub_id, None)
+                        cand_order[sub_id] = (parse_ts_sec(r.get('created_at'), now), known.get(sub_id, role))
             elif tname == 'send_message':
                 recip = arg_str(args, 'Recipient', 'to').strip().lower()
                 if uuid_re.match(recip) and recip != sid:
-                    clf, _, clnk = safe_agy_log(p_base, recip)
-                    if recip in known or (clf is not None and not clnk):
-                        seq += 1
-                        active[recip] = (seq, parse_ts_sec(r.get('created_at'), now), known.get(recip, ''))
+                    cand_order.pop(recip, None)
+                    cand_order[recip] = (parse_ts_sec(r.get('created_at'), now), known.get(recip, ''))
             elif tname == 'manage_subagents':
                 act = arg_str(args, 'Action', 'action').strip().lower()
                 if act == 'kill':
                     for kid in arg_list(args, 'ConversationIds', 'conversation_ids'):
                         if uuid_re.match(kid):
-                            active.pop(kid, None)
+                            cand_order.pop(kid, None)
                 elif act == 'kill_all':
-                    active.clear()
+                    cand_order.clear()
         elif rt == 'SYSTEM_MESSAGE':
             inner = extract_sys_msg(content)
             m = msg_sender_re.search(inner)
             if m and '/' not in m.group(1):
                 tok = m.group(1).strip().lower()
                 if uuid_re.match(tok):
-                    active.pop(tok, None)
-    ordered = sorted(active.items(), key=lambda kv: (-kv[1][0], kv[0]))[:32]
+                    cand_order.pop(tok, None)
+    ordered = list(reversed(list(cand_order.items())))[:32]
     emitted = 0
     now_sec = int(now)
-    for sub_id, (_, ts_sec, role) in ordered:
-        clf, cst, clnk = safe_agy_log(p_base, sub_id)
-        if clnk:
+    for sub_id, (ts_sec, role) in ordered:
+        clf, cst, state = safe_agy_log(p_base, sub_id)
+        if state in ('lnk', 'err'):
             continue
-        if clf is None or cst is None:
-            if now - ts_sec > 30:
+        if state == 'miss' or clf is None or cst is None:
+            if sub_id in from_invoke and now - ts_sec > 30:
                 sys.stdout.write('AGY_END\t%s\t%s\t%d\n' % (sid, sub_id, now_sec))
             continue
         if child_is_stale_or_done(clf, cst, now):
