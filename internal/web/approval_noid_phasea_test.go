@@ -394,6 +394,27 @@ func TestNoIDPhaseATrustedSummaryExtraction(t *testing.T) {
 		if got.Complete {
 			t.Fatalf("ExtractAgyPendingApproval(multiple) = %+v, want Complete=false", got)
 		}
+		if len(got.Candidates) != 2 || got.Candidates[0].ToolName != "Bash" || got.Candidates[0].Command != "echo 1" || got.Candidates[1].Command != "echo 2" {
+			t.Fatalf("ExtractAgyPendingApproval(multiple) Candidates = %+v, want [echo 1, echo 2]", got.Candidates)
+		}
+	})
+
+	t.Run("agy_log_double_encoded_ask_and_mcp", func(t *testing.T) {
+		raw := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test ./internal/convo\"","Cwd":"\"/srv/corral\""}}]}` + "\n"
+		got := convo.ExtractAgyPendingApproval([]byte(raw))
+		if !got.Complete || got.ToolName != "Bash" || got.Command != "go test ./internal/convo" || got.CWD != "/srv/corral" {
+			t.Fatalf("ExtractAgyPendingApproval(double-encoded) = %+v", got)
+		}
+		askRaw := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Deploy now?","options":["Yes","No"]}]}}]}` + "\n"
+		gotAsk := convo.ExtractAgyPendingApproval([]byte(askRaw))
+		if !gotAsk.Complete || gotAsk.ToolName != "AskUserQuestion" || gotAsk.Command != "Deploy now?" {
+			t.Fatalf("ExtractAgyPendingApproval(ask_question) = %+v", gotAsk)
+		}
+		mcpRaw := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"playwright","ToolName":"browser_click","Arguments":{"ref":"ok"}}}]}` + "\n"
+		gotMCP := convo.ExtractAgyPendingApproval([]byte(mcpRaw))
+		if !gotMCP.Complete || gotMCP.ToolName != "mcp__playwright__browser_click" || !strings.Contains(gotMCP.Command, `"ref":"ok"`) {
+			t.Fatalf("ExtractAgyPendingApproval(call_mcp_tool) = %+v", gotMCP)
+		}
 	})
 
 	t.Run("agy_log_already_completed_or_malformed_returns_incomplete", func(t *testing.T) {

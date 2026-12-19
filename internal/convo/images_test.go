@@ -49,9 +49,52 @@ func TestImageOfAsParsed(t *testing.T) {
 	if _, _, err := ImageOf([]byte(row2), "aaaaaaaa-2222-3333-4444-555555555555", 1); err != ErrNoImage {
 		t.Errorf("past its pictures: %v", err)
 	}
-	for _, bad := range []string{"", "x.0", "11111111-2222-3333-4444-555555555555", "11111111-2222-3333-4444-555555555555.64", "11111111-2222-3333-4444-555555555555.-1", "../etc/passwd.0"} {
+	for _, bad := range []string{"", "x.0", "11111111-2222-3333-4444-555555555555", "11111111-2222-3333-4444-555555555555.64", "11111111-2222-3333-4444-555555555555.-1", "../etc/passwd.0", "step-.0", "step-abc.0", "step-1.64", "step-1.-1"} {
 		if _, _, ok := ImageAt(bad); ok {
 			t.Errorf("taken: %q", bad)
 		}
+	}
+}
+
+func TestAgyInlineImagesOfAsParsed(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\nagy-first")
+	jpg := []byte("\xff\xd8\xff\xe0agy-second")
+	b := func(d []byte) string { return base64.StdEncoding.EncodeToString(d) }
+	row := `{"step_index":12,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>two inline</USER_REQUEST>","media":[{"mime_type":"image/png","uri":"file:///tmp/disk.png"},{"mime_type":"image/png","uri":"","data":"` + b(png) + `"},{"mime_type":"application/pdf","uri":"","data":"` + b([]byte("%PDF")) + `"},{"mime_type":"image/jpeg","uri":"","inline_data":"` + b(jpg) + `"}]}`
+	ag := NewAgy()
+	ag.Feed(lines(row))
+	var from []string
+	for _, e := range ag.Since(0) {
+		for _, p := range e.Parts {
+			if p.Kind == KindImage && p.From != "" {
+				from = append(from, p.From)
+			}
+		}
+	}
+	if len(from) != 2 || from[0] != "step-12.0" || from[1] != "step-12.1" {
+		t.Fatalf("from = %q, want [step-12.0 step-12.1]", from)
+	}
+	for i, want := range []struct {
+		media string
+		data  []byte
+	}{{"image/png", png}, {"image/jpeg", jpg}} {
+		id, n, ok := ImageAt(from[i])
+		if !ok || id != "step-12" || n != i {
+			t.Fatalf("ImageAt(%q) = %q %d %v", from[i], id, n, ok)
+		}
+		media, data, err := ImageOf([]byte(row), id, n)
+		if err != nil || media != want.media || !bytes.Equal(data, want.data) {
+			t.Fatalf("ImageOf(%d) = %q %q %v", i, media, data, err)
+		}
+	}
+	if _, _, err := ImageOf([]byte(row), "step-13", 0); err == nil {
+		t.Error("wrong step_index accepted")
+	}
+	nonUser := `{"step_index":12,"type":"GENERIC","media":[{"mime_type":"image/png","uri":"","data":"` + b(png) + `"}]}`
+	if _, _, err := ImageOf([]byte(nonUser), "step-12", 0); err == nil {
+		t.Error("non-USER_INPUT row accepted")
+	}
+	if _, _, err := ImageOf([]byte(row), "step-12", 2); err != ErrNoImage {
+		t.Errorf("past inline images: %v", err)
 	}
 }

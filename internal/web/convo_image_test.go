@@ -95,6 +95,48 @@ func TestImageRowCommand(t *testing.T) {
 	}
 }
 
+func TestImageRowCommandAgyStep(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "transcript_full.jsonl")
+	b := func(d []byte) string { return base64.StdEncoding.EncodeToString(d) }
+	rows := []string{
+		`{"step_index":0,"type":"PLANNER_RESPONSE","content":"step 0"}`,
+		`{"step_index":10,"type":"USER_INPUT","content":"<USER_REQUEST>prefix 10</USER_REQUEST>","media":[{"mime_type":"image/jpeg","uri":"","data":"` + b(jpgBytes) + `"}]}`,
+		`{"step_index":11,"type":"USER_INPUT","content":"<USER_REQUEST>prefix 11</USER_REQUEST>"}`,
+		`{"step_index":12,"type":"USER_INPUT","content":"<USER_REQUEST>prefix 12</USER_REQUEST>"}`,
+		`{"step_index":13,"type":"USER_INPUT","content":"<USER_REQUEST>prefix 13</USER_REQUEST>"}`,
+		`{"step_index":14,"type":"USER_INPUT","content":"<USER_REQUEST>prefix 14</USER_REQUEST>"}`,
+		`{"step_index":15,"type":"USER_INPUT","content":"<USER_REQUEST>prefix 15</USER_REQUEST>"}`,
+		`{"step_index":1,"type":"USER_INPUT","content":"<USER_REQUEST>pic</USER_REQUEST>","media":[{"mime_type":"image/png","uri":"","data":"` + b(pngBytes) + `"},{"mime_type":"image/png","uri":"","data":"` + b(jpgBytes) + `"},{"mime_type":"image/jpeg","uri":"","inline_data":"` + b(jpgBytes) + `"}]}`,
+		`{"type":"USER_INPUT","content":"<USER_REQUEST>end field</USER_REQUEST>","media":[{"mime_type":"image/png","uri":"","data":"` + b(pngBytes) + `"}],"step_index": 2}`,
+	}
+	if err := os.WriteFile(log, []byte(strings.Join(rows, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("sh", "-c", imageRowCommand(log, "step-1")).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), `"step_index":10`) || strings.Contains(string(out), `"step_index":15`) {
+		t.Fatalf("step-1 matched step_index:10..15 prefix collision: %s", out)
+	}
+	p, err := rowsPictures(out, "step-1")
+	if err != nil || len(p.pics) != 3 {
+		t.Fatalf("rowsPictures(step-1) = %v %+v", err, p)
+	}
+	if p.kinds[0] != "image/png" || p.pics[0] == nil || p.pics[1] != nil || p.kinds[2] != "image/jpeg" || p.pics[2] == nil {
+		t.Fatalf("unexpected sniffed kinds/pics: %+v", p)
+	}
+	out2, err := exec.Command("sh", "-c", imageRowCommand(log, "step-2")).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := rowsPictures(out2, "step-2")
+	if err != nil || len(p2.pics) != 1 || p2.kinds[0] != "image/png" || p2.pics[0] == nil {
+		t.Fatalf("rowsPictures(step-2 trailing field) = %v %+v", err, p2)
+	}
+}
+
 // Asked for at once, a row is read once; read, it is kept, the oldest let
 // go past the bound; a read that failed is not kept.
 func TestImageStore(t *testing.T) {

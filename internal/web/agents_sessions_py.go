@@ -27,6 +27,11 @@ DV_REF_RE = re.compile(r'<ref_(?:file|snippet)\s+file="([^"<>\n]{1,1000})"(?:\s+
 CORRAL_REJECT_MARKER_RE = re.compile(r'[ \t]*\[corral:[0-9a-fA-F]{32,128}\]')
 AGY_REQ_RE = re.compile(r'<USER_REQUEST>([\s\S]*?)</USER_REQUEST>')
 AGY_META_RE = re.compile(r'<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>')
+AGY_CTX_RE = re.compile(r'<CONTEXT_SUMMARY>[\s\S]*?</CONTEXT_SUMMARY>')
+AGY_SYS_RE = re.compile(r'<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>')
+AGY_SET_RE = re.compile(r'<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>')
+AGY_EPH_RE = re.compile(r'<EPHEMERAL_MESSAGE>[\s\S]*?</EPHEMERAL_MESSAGE>')
+AGY_SYS_PRE_RE = re.compile(r'^The following is a <SYSTEM_MESSAGE>[^\n]*\n?', re.M)
 CODEX_IMPORT_MARK = '[corral:imported]'
 CLAUDE_CONTINUED = 'This session is being continued from a previous conversation'
 
@@ -408,7 +413,17 @@ def extract_agy_line(obj):
         if not isinstance(c, str):
             return None
         m = AGY_REQ_RE.search(c)
-        tx = m.group(1).strip() if m else AGY_META_RE.sub('', c).strip()
+        if m:
+            tx = m.group(1).strip()
+        else:
+            if c.lstrip().startswith('The following is a <SYSTEM_MESSAGE>'):
+                return None
+            tx = AGY_SYS_PRE_RE.sub('', c)
+            tx = AGY_CTX_RE.sub('', tx)
+            tx = AGY_SYS_RE.sub('', tx)
+            tx = AGY_EPH_RE.sub('', tx)
+            tx = AGY_META_RE.sub('', tx)
+            tx = AGY_SET_RE.sub('', tx).strip()
         return ('user', tx) if tx else None
     if typ == 'PLANNER_RESPONSE':
         c = obj.get('content')

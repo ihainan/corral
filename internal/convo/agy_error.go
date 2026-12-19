@@ -415,7 +415,8 @@ func (c *Agy) MergeDBErrors(errs []AgyErrorStep) (added bool, spliced bool) {
 
 // EndedOnHost removes background command tasks that the host process scan proves
 // are no longer running, mirroring Codex.EndedOnHost. Native in-process
-// subagents (Kind == "agent") have no separate OS child process and are kept.
+// subagents (Kind == "agent") and scheduled timers/crons have no separate OS
+// child process and are kept. Reaped run_command tasks are recorded in EndedCmds.
 func (c *Agy) EndedOnHost(gone func(Running) bool) {
 	var keep []string
 	for _, id := range c.runOrder {
@@ -423,8 +424,19 @@ func (c *Agy) EndedOnHost(gone func(Running) bool) {
 		if !ok {
 			continue
 		}
-		if r.Kind == "cmd" && gone(r) {
+		if r.Kind == "cmd" && !c.isScheduledID(id) && gone(r) {
 			delete(c.running, id)
+			c.recordEndedCmd(EndedCmd{
+				ID:         r.ID,
+				What:       r.What,
+				Time:       r.Time,
+				Status:     "done",
+				Cmd:        r.Cmd,
+				CmdCut:     r.CmdCut,
+				Cwd:        r.Cwd,
+				Out:        r.Out,
+				hostReaped: true,
+			})
 			continue
 		}
 		keep = append(keep, id)

@@ -131,11 +131,17 @@ func (st *imageStore) of(ctx context.Context, k imageKey, read func(context.Cont
 }
 
 // imageRowCommand prints the first lines of log naming uuid as a "uuid"
-// (parentUuid and the like are not that; one inside another's object may
-// be, so more than one is looked at: rowOf takes the row's own). Its case
-// as the log writes it, whatever it is. Fixed command; the validated uuid
-// and the located log, quoted.
+// (Claude Code) or "step_index" (Antigravity "step-<digits>"). Fixed command;
+// the validated identifier and the located log, quoted.
 func imageRowCommand(log, uuid string) string {
+	if stepStr, ok := strings.CutPrefix(uuid, "step-"); ok {
+		return "grep -m " + strconv.Itoa(imageRowsTried) + " -F" +
+			" -e " + sshx.QuoteShell(`"step_index":`+stepStr+",") +
+			" -e " + sshx.QuoteShell(`"step_index": `+stepStr+",") +
+			" -e " + sshx.QuoteShell(`"step_index":`+stepStr+"}") +
+			" -e " + sshx.QuoteShell(`"step_index": `+stepStr+"}") +
+			" -- " + sshx.QuoteShell(log)
+	}
 	return "grep -m " + strconv.Itoa(imageRowsTried) + " -i -F -e " + sshx.QuoteShell(`"uuid":"`+uuid+`"`) + " -- " + sshx.QuoteShell(log)
 }
 
@@ -227,7 +233,9 @@ func (s *Server) apiConversationImage(w http.ResponseWriter, r *http.Request) {
 	main.mu.Lock()
 	log, agentKind, reason := main.log, main.agent, main.reason
 	main.mu.Unlock()
-	if log == "" || reason != "" || agentKind != "claude" || main.sub || !strings.HasSuffix(log, ".jsonl") {
+	isStep := strings.HasPrefix(uuid, "step-")
+	if log == "" || reason != "" || main.sub || !strings.HasSuffix(log, ".jsonl") ||
+		!((agentKind == "claude" && !isStep) || (agentKind == "agy" && isStep)) {
 		writeError(w, http.StatusConflict, "not_located", "the conversation is not read yet")
 		return
 	}
