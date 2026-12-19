@@ -1322,16 +1322,18 @@ func matchOCServiceDB(pid string, ports []ocPortEntry, svdb []ocServerInfo) stri
 // --- Agy helpers (agyFdsSh) ---
 
 var agySkipNextArg = map[string]bool{
-	"-i": true, "--prompt-interactive": true, "--add-dir": true, "--agent": true,
-	"--conversation": true, "--effort": true, "--input-format": true, "--json-schema": true,
+	"-i": true, "--prompt-interactive": true, "-r": true, "--resume": true,
+	"--add-dir": true, "--agent": true, "--conversation": true, "--effort": true,
+	"--hub-port": true, "--input-format": true, "--json-schema": true,
 	"--log-file": true, "--mode": true, "--model": true, "--output-format": true,
 	"--print-timeout": true, "--project": true, "--settings": true,
 }
 
 var agyNonInteractiveSubs = map[string]bool{
-	"acp": true, "agent": true, "agents": true, "changelog": true, "help": true,
-	"install": true, "mcp": true, "mic-serve": true, "models": true, "plugin": true,
-	"plugins": true, "remote-control": true, "update": true,
+	"acp": true, "agent": true, "agents": true, "agentview": true, "changelog": true,
+	"conversations": true, "help": true, "install": true, "login": true, "logout": true,
+	"mcp": true, "mic-serve": true, "models": true, "plugin": true, "plugins": true,
+	"remote-control": true, "server": true, "update": true, "usage": true,
 }
 
 func agyNonInterFromArgs(args []string) bool {
@@ -1345,8 +1347,8 @@ func agyNonInterFromArgs(args []string) bool {
 		if a == "--" {
 			return false
 		}
-		if a == "-p" || a == "--print" || a == "--prompt" ||
-			strings.HasPrefix(a, "--print=") || strings.HasPrefix(a, "--prompt=") {
+		if a == "-p" || a == "--print" || a == "--prompt" || a == "--hub" ||
+			strings.HasPrefix(a, "--print=") || strings.HasPrefix(a, "--prompt=") || strings.HasPrefix(a, "--hub=") {
 			return true
 		}
 		if agySkipNextArg[a] {

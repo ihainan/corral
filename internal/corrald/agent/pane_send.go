@@ -305,6 +305,9 @@ func parseGate(raw string) parsedGate {
 	case strings.HasPrefix(g.gate, "afree:"):
 		g.agy = strings.TrimPrefix(g.gate, "afree:")
 		g.gate = "free"
+	case strings.HasPrefix(g.gate, "abox:"):
+		g.agy = strings.TrimPrefix(g.gate, "abox:")
+		g.gate = "abox"
 	case g.gate == "amode":
 		g.agy = "present"
 		g.gate = "free"
@@ -750,7 +753,7 @@ func (r *gatedRun) readPlainScreen(agyRecent bool) ([]byte, bool) {
 		return b, true
 	}
 	if agyRecent {
-		if txt, err := r.ps.herdr.ReadPane(r.ctx, r.p.Socket, r.p.Pane, "recent", 60, false); err == nil {
+		if txt, err := r.ps.herdr.ReadPane(r.ctx, r.p.Socket, r.p.Pane, "recent", 90, false); err == nil {
 			return []byte(txt), true
 		}
 	}
@@ -818,7 +821,7 @@ func (r *gatedRun) readANSIScreen(agyRecent bool) ([]byte, bool) {
 		return b, true
 	}
 	if agyRecent {
-		if txt, err := r.ps.herdr.ReadPane(r.ctx, r.p.Socket, r.p.Pane, "recent", 60, true); err == nil {
+		if txt, err := r.ps.herdr.ReadPane(r.ctx, r.p.Socket, r.p.Pane, "recent", 90, true); err == nil {
 			return []byte(txt), true
 		}
 	}
@@ -1315,7 +1318,7 @@ func (r *gatedRun) waiting() {
 	}
 	if r.pg.agy != "" {
 		r.st, r.wf = "title-unread", ""
-		raw, ok := r.readPlainScreen(true)
+		raw, ok := r.readANSIScreen(true)
 		if !ok {
 			return
 		}
@@ -1323,7 +1326,7 @@ func (r *gatedRun) waiting() {
 		if ags == "" {
 			return
 		}
-		d, hasBox := agyBoxDigest(ags)
+		box, hasBox := agyBox(ags)
 		r.st = "waiting"
 		if !hasBox {
 			return
@@ -1332,6 +1335,11 @@ func (r *gatedRun) waiting() {
 			r.st = "idle"
 			return
 		}
+		if r.pg.gate == "abox" && !agyBoxHasText(box) {
+			r.st = "draft"
+			return
+		}
+		d := sha256Hex([]byte(strings.Join(box, "\n") + "\n"))
 		if d == r.pg.agy {
 			r.st = "idle"
 		} else {
@@ -1451,6 +1459,16 @@ func (r *gatedRun) checkInitialGate() int {
 		}
 		if r.st == "draft" {
 			return 17
+		}
+	case g == "abox":
+		if r.st == "waiting" {
+			return 9
+		}
+		if r.st == "title-unread" {
+			return 11
+		}
+		if r.st != "idle" {
+			return 10
 		}
 	case g == "stop":
 		// Checked by owned() below.

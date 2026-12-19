@@ -34,9 +34,10 @@ function sameInterruptBind(recentBind: string, bind: string): boolean {
   return false
 }
 
-// isInterruptedReturnedDraft reports whether a Claude Code terminal box_draft
-// matches the exact message that was just interrupted on the same bound process.
-// Never matches truncated drafts or partial prefixes so user edits are preserved.
+// isInterruptedReturnedDraft reports whether a Claude Code or Antigravity
+// terminal box_draft matches the exact message that was just interrupted on the
+// same bound process. Never matches truncated drafts or partial prefixes so
+// user edits are preserved.
 export function isInterruptedReturnedDraft(input: {
   agent?: string
   bind: string
@@ -46,7 +47,8 @@ export function isInterruptedReturnedDraft(input: {
   now?: number
 }): boolean {
   const { agent, bind, draft, truncated, recent, now = Date.now() } = input
-  if ((agent ?? 'claude') !== 'claude') return false
+  const kind = agent ?? 'claude'
+  if (kind !== 'claude' && kind !== 'agy') return false
   if (!recent || !sameInterruptBind(recent.bind, bind)) return false
   if (now - recent.at > INTERRUPT_DRAFT_WINDOW_MS || now < recent.at - 1000) return false
   if (truncated) return false

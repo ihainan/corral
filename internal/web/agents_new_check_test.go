@@ -1652,3 +1652,115 @@ func TestAPICheckNewAgentReview3Fixes(t *testing.T) {
 		}
 	})
 }
+
+func TestAgentsNewAgyFlagsAndTmuxWorktree(t *testing.T) {
+	// 1. Validate agy startup flags: --mode, --sandbox, --effort.
+	for _, m := range []string{"", "accept-edits", "auto", "plan"} {
+		if !agentModeOK("agy", m) {
+			t.Errorf("agentModeOK(agy, %q) = false, want true", m)
+		}
+	}
+	for _, bad := range []string{"bypass", "auto;id", "default"} {
+		if agentModeOK("agy", bad) {
+			t.Errorf("agentModeOK(agy, %q) = true, want false", bad)
+		}
+	}
+	if agentModeOK("claude", "auto") {
+		t.Errorf("agentModeOK(claude, auto) = true, want false")
+	}
+	for _, e := range []string{"", "none", "low", "medium", "high", "xhigh", "max"} {
+		if !agentEffortOK("agy", e) {
+			t.Errorf("agentEffortOK(agy, %q) = false, want true", e)
+		}
+	}
+	for _, bad := range []string{"ultra", "HIGH", "high;id"} {
+		if agentEffortOK("agy", bad) {
+			t.Errorf("agentEffortOK(agy, %q) = true, want false", bad)
+		}
+	}
+
+	args := agentArgs("agy", agentStart{
+		model:   "gemini-api:gemini-2.5-pro",
+		effort:  "none",
+		mode:    "plan",
+		sandbox: true,
+	})
+	wantArgs := []string{"--model", "gemini-api:gemini-2.5-pro", "--effort", "none", "--mode", "plan", "--sandbox"}
+	if strings.Join(args, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Fatalf("agentArgs(agy) = %v, want %v", args, wantArgs)
+	}
+
+	// Resuming a session must NOT attach --mode / --sandbox / --effort / --model.
+	resumeArgs := agentArgs("agy", agentStart{
+		resume:  "11111111-2222-4333-8444-555555555555",
+		model:   "gemini-4-neon",
+		effort:  "high",
+		mode:    "auto",
+		sandbox: true,
+	})
+	if strings.Join(resumeArgs, " ") != "--conversation 11111111-2222-4333-8444-555555555555" {
+		t.Fatalf("resume agentArgs(agy) = %v", resumeArgs)
+	}
+
+	// 2. tmux worktree launch for agy emits git worktree add + cleanup + worktree_path output.
+	cmd := agentTmuxCmdWithSocket("agy-wt", "/home/alice/repo", "agy", "", agentStart{
+		worktree:       true,
+		worktreeBranch: "feat/agy-tui",
+		mode:           "accept-edits",
+		effort:         "xhigh",
+		sandbox:        true,
+		noExitRecord:   true,
+	}, "")
+	for _, want := range []string{
+		"git -C",
+		"worktree add",
+		"worktree remove --force",
+		"worktree_path",
+		"feat/agy-tui",
+		"--mode",
+		"accept-edits",
+		"--effort",
+		"xhigh",
+		"--sandbox",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("agentTmuxCmdWithSocket(agy, worktree) missing %q", want)
+		}
+	}
+
+	wp, wb := tmuxMadeWorktree("worktree_path /home/alice/.cache/corral/worktrees/repo-feat\nworktree_branch feat/agy-tui\nstarted\n")
+	if wp != "/home/alice/.cache/corral/worktrees/repo-feat" || wb != "feat/agy-tui" {
+		t.Fatalf("tmuxMadeWorktree = (%q, %q)", wp, wb)
+	}
+
+	// 3. P2-7: Both dead() (noExitRecord) and launchfail (wrapper) paths clean up
+	//    the created git worktree and newly created branch on startup failure.
+	if strings.Count(cmd, "worktree remove --force") < 2 {
+		t.Errorf("noExitRecord new-session script must run worktree cleanup in both new-session failure and dead(); got:\n%s", cmd)
+	}
+	cmdInSess := agentTmuxCmdWithSocket("agy-wt", "/home/alice/repo", "agy", "", agentStart{
+		worktree:          true,
+		worktreeBranch:    "feat/agy-in-sess",
+		inSession:         true,
+		targetTmuxSession: "$1",
+		noExitRecord:      true,
+	}, "")
+	if strings.Count(cmdInSess, "worktree remove --force") < 2 {
+		t.Errorf("noExitRecord new-window script must run worktree cleanup in both new-window failure and dead()")
+	}
+	cmdWrapper := agentTmuxCmdWithSocket("agy-wt", "/home/alice/repo", "agy", "", agentStart{
+		worktree:       true,
+		worktreeBranch: "feat/agy-wrap",
+		exitTok:        "tok12345",
+	}, "")
+	if !strings.Contains(cmdWrapper, `if [ "$_outcome" = "launchfail" ]; then`) {
+		t.Fatalf("wrapper script missing launchfail branch")
+	}
+	lfIdx := strings.Index(cmdWrapper, `if [ "$_outcome" = "launchfail" ]; then`)
+	if !strings.Contains(cmdWrapper[lfIdx:], "worktree remove --force") {
+		t.Errorf("P2-7: wrapper launchfail path must clean up created git worktree")
+	}
+	if !strings.Contains(cmdWrapper[lfIdx:], "branch -D") {
+		t.Errorf("P2-7: wrapper launchfail path must delete newly created branch")
+	}
+}

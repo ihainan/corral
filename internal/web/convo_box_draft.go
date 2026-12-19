@@ -60,7 +60,7 @@ func codexDraftText(ansiScreen string) (string, bool) {
 	if !codexHasDraft(norm) {
 		return "", false
 	}
-	plain := sgr.ReplaceAllString(norm, "")
+	plain := panelSGR.ReplaceAllString(norm, "")
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
 	at, foot, _, ok := codexInputSpan(lines)
 	if !ok {
@@ -113,7 +113,7 @@ func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker 
 		agent = "claude"
 	}
 	norm := strings.ReplaceAll(strings.ReplaceAll(ansiScreen, "\x00", ""), "\r", "")
-	plain := sgr.ReplaceAllString(norm, "")
+	plain := panelSGR.ReplaceAllString(norm, "")
 
 	switch agent {
 	case "claude":
@@ -175,7 +175,14 @@ func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker 
 			}
 			return screenBlocker{}
 		case errors.Is(err, errDraft):
+			if d, ok := agyDraftText(norm); ok {
+				if dig, hasBox := agyBoxDigest([]byte(norm)); hasBox && dig != "" {
+					return screenBlocker{Code: "draft", Draft: clip(d, 200), Digest: dig}
+				}
+			}
 			return screenBlocker{Code: "draft"}
+		case errors.Is(err, errAgyPicker):
+			return screenBlocker{Code: "picker"}
 		case errors.Is(err, errAgyAsks):
 			return screenBlocker{Code: "agent_waiting"}
 		default:
@@ -235,7 +242,11 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			release()
 		}()
 	}()
-	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+	screenCmd := convoColorScreenForSession(sess, pane, socket)
+	if agent == "agy" {
+		screenCmd = agyColorScreenForSession(sess, pane, socket)
+	}
+	res, err := sshx.Exec(ctx, sess.Client(), screenCmd, 512<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if isPaneMovedExit(err) {
 			*outcome, *reason = "refused", "pane_moved"
@@ -252,7 +263,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		return
 	}
 	scr := strings.ReplaceAll(strings.ReplaceAll(string(res.Out), "\x00", ""), "\r", "")
-	plain := sgr.ReplaceAllString(scr, "")
+	plain := panelSGR.ReplaceAllString(scr, "")
 
 	var gate string
 	switch agent {
@@ -309,6 +320,30 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		}
 		gate = "cscreen:" + curDigest
 
+	case "agy":
+		d, ok := agyDraftText(scr)
+		if !ok {
+			if agyIdleInputColor(scr) == nil {
+				*outcome, *reason = "refused", "draft_gone"
+				writeError(w, http.StatusConflict, "draft_gone", "the terminal input box is already empty")
+				return
+			}
+			*outcome, *reason = "refused", "screen_changed"
+			writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before acting")
+			return
+		}
+		curDigest, hasBox := agyBoxDigest([]byte(scr))
+		if !hasBox || curDigest == "" || curDigest != wantDigest {
+			*outcome, *reason = "refused", "screen_changed"
+			extra := map[string]any{"draft": clip(d, 200)}
+			if curDigest != "" {
+				extra["digest"] = curDigest
+			}
+			writeErrorExtra(w, http.StatusConflict, "screen_changed", "the terminal input changed; review it before acting", extra)
+			return
+		}
+		gate = "abox:" + curDigest
+
 	default:
 		*outcome, *reason = "refused", "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")
@@ -334,6 +369,13 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		defer s.codexPressed(sess, pane)
 		done = func() {
 			s.codexPressed(sess, pane)
+			held.Done()
+		}
+	} else if agent == "agy" {
+		s.agyPressed(sess, pane)
+		defer s.agyPressed(sess, pane)
+		done = func() {
+			s.agyPressed(sess, pane)
 			held.Done()
 		}
 	}

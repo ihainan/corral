@@ -11,6 +11,8 @@ const COMMON = ['/compact', '/clear', '/new', '/model', '/resume', '/restart', '
 const SAID: Record<'zh-CN' | 'en', Record<string, string>> = {
   'zh-CN': {
     '/compact': '压缩对话，只带摘要继续', '/clear': '清空，开始新对话', '/new': '开始新对话', '/model': '换模型',
+    '/effort': '调整推理强度', '/mode': '切换执行模式', '/tasks': '查看后台任务', '/skills': '管理技能',
+    '/permissions': '查看或调整权限', '/sandbox': '切换沙箱模式',
     '/resume': '接着以前的对话', '/rename': '改对话标题', '/context': '看上下文用了多少', '/review': '审查代码改动',
     '/plan': '先出计划再动手', '/btw': '顺便问一句，不打断', '/rewind': '退回到之前某一步', '/init': '为项目写说明文件',
     '/memory': '编辑记忆文件', '/status': '看当前状态', '/usage': '看用量和额度', '/cost': '看这次花费', '/diff': '看未提交的改动',
@@ -18,6 +20,8 @@ const SAID: Record<'zh-CN' | 'en', Record<string, string>> = {
   },
   en: {
     '/compact': 'summarise and go on', '/clear': 'start a new conversation', '/new': 'start a new conversation', '/model': 'switch model',
+    '/effort': 'change reasoning effort', '/mode': 'switch execution mode', '/tasks': 'view background tasks', '/skills': 'manage skills',
+    '/permissions': 'view or change permissions', '/sandbox': 'toggle sandbox mode',
     '/resume': 'go back to an earlier conversation', '/rename': 'change the title', '/context': 'context used', '/review': 'review changes',
     '/plan': 'plan before doing', '/btw': 'a side question', '/rewind': 'go back to an earlier step', '/init': 'write the project notes',
     '/memory': 'edit memory files', '/status': 'status', '/usage': 'usage and limits', '/cost': 'cost so far', '/diff': 'uncommitted changes',
@@ -63,9 +67,11 @@ const builtin: Record<Agent, string[]> = {
     '/status', '/themes', '/thinking', '/timeline', '/timestamps', '/undo', '/unshare', '/update',
   ],
   agy: [
-    '/agents', '/artifact', '/btw', '/clear', '/compact', '/config', '/context', '/copy', '/diff', '/effort', '/exit',
-    '/fork', '/goal', '/grill-me', '/help', '/learn', '/mcp', '/model', '/new', '/open', '/plan', '/quit', '/schedule',
-    '/teamwork',
+    '/agents', '/artifact', '/btw', '/clear', '/compact', '/config', '/context', '/copy', '/credits', '/diff',
+    '/doctor', '/effort', '/exit', '/fork', '/goal', '/grill-me', '/help', '/hooks', '/ide', '/init', '/learn',
+    '/login', '/logout', '/mcp', '/memory', '/mode', '/model', '/new', '/open', '/permissions', '/plan', '/plugin',
+    '/quit', '/release-notes', '/rename', '/resume', '/rewind', '/sandbox', '/schedule', '/skills', '/stats',
+    '/status', '/swarm', '/tasks', '/teamwork', '/theme', '/usage', '/vim',
   ],
 }
 

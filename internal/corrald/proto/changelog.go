@@ -28,9 +28,11 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-20",
 		Zh: []string{
 			"主机辅助进程默认启用基于日志调用编号的严格审批核对，在向 Claude Code 与 Codex 终端发送审批按键前逐字确认当前待决调用仍未变化，并移除了旧版基于屏幕折行文本的匹配路径，进一步防止审批界面切换瞬间发生误按。",
+			"主机辅助进程升级 Antigravity 终端屏幕抓取与核对能力：抓屏窗口扩至 90 行，支持识别带上下文百分比的顶部分隔线、输入框附属头行及真彩色灰字占位符，并新增内联草稿发送/清空核对门禁，同时在进程定位中排除非交互子命令与网页服务参数。",
 		},
 		En: []string{
 			"The host helper now enforces strict log call-ID verification by default before sending approval keys to Claude Code and Codex terminals, confirming the exact pending call is still active and retiring the legacy screen-wrap text matching path so rapid prompt transitions cannot trigger unintended key presses.",
+			"Upgraded Antigravity terminal screen capture and verification in the host helper: expanded capture to 90 lines, added support for context-percentage top dividers, auxiliary input headers, and truecolor grey placeholders, added an inline draft send/clear verification gate, and excluded non-interactive subcommands and web-hub flags during process detection.",
 		},
 	},
 	{

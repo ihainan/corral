@@ -42,8 +42,19 @@ assert.deepEqual(
   },
 )
 
-// 3. Non-Claude agents never expose sessionName
-for (const agent of ['codex', 'opencode', 'agy', 'devin', 'pi', undefined]) {
+// 3. Antigravity exposes custom sessionName; other non-Claude agents do not
+assert.deepEqual(
+  resolveCardSessionIdentity({
+    sessionId: '11111111-2222-4333-8444-555555555502',
+    agent: 'agy',
+    sessionName: 'Antigravity 调试会话',
+  }),
+  {
+    sessionId: '11111111-2222-4333-8444-555555555502',
+    sessionName: 'Antigravity 调试会话',
+  },
+)
+for (const agent of ['codex', 'opencode', 'devin', 'pi', undefined]) {
   assert.deepEqual(
     resolveCardSessionIdentity({
       sessionId: '11111111-2222-4333-8444-555555555502',
@@ -54,7 +65,7 @@ for (const agent of ['codex', 'opencode', 'agy', 'devin', 'pi', undefined]) {
       sessionId: '11111111-2222-4333-8444-555555555502',
       sessionName: undefined,
     },
-    `agent ${String(agent)} must not display Claude message name`,
+    `agent ${String(agent)} must not display session name`,
   )
 }
 
