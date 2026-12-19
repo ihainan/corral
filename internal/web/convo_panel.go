@@ -413,15 +413,31 @@ function wrappedlegacytabstartat(ei, lo,  st, mn) {
   }
   return 0
 }
-function isopt(s) { return s ~ /^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/ }
-function optnum(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*/, "", t); sub(/\..*$/, "", t); return t + 0 }
-function optrest(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/, "", t); sub(/[ \t]+$/, "", t); return t }
-function optcur(s) { return s ~ /^[ \t]*\342\235\257[ \t]*[0-9][0-9]?\.[ \t]+/ }
+function isopt(s) { return s ~ /^[ \t]*((\342\206\221|\342\206\223)[ \t]*)?(\342\235\257)?([ \t]*(\342\206\221|\342\206\223))?[ \t]*[0-9][0-9]?\.[ \t]+/ }
+function optnum(s,  t) { t = s; sub(/^[ \t]*((\342\206\221|\342\206\223)[ \t]*)?(\342\235\257)?([ \t]*(\342\206\221|\342\206\223))?[ \t]*/, "", t); sub(/\..*$/, "", t); return t + 0 }
+function optrest(s,  t) { t = s; sub(/^[ \t]*((\342\206\221|\342\206\223)[ \t]*)?(\342\235\257)?([ \t]*(\342\206\221|\342\206\223))?[ \t]*[0-9][0-9]?\.[ \t]+/, "", t); sub(/[ \t]+$/, "", t); return t }
+function optcur(s) { return s ~ /^[ \t]*((\342\206\221|\342\206\223)[ \t]*)?\342\235\257([ \t]*(\342\206\221|\342\206\223))?[ \t]*[0-9][0-9]?\.[ \t]+/ }
+function optdcol(s,  p) {
+  p = s
+  sub(/[0-9][0-9]?\.[ \t].*$/, "", p)
+  gsub(/\342\235\257|\342\206\221|\342\206\223/, " ", p)
+  gsub(/\t/, "    ", p)
+  return length(p)
+}
+function optldcol(s,  p) {
+  p = s
+  sub(/[0-9][0-9]?\.[ \t].*$/, "", p)
+  sub(/(\342\206\221|\342\206\223) ?/, "", p)
+  gsub(/\342\235\257/, " ", p)
+  gsub(/\t/, "    ", p)
+  return length(p)
+}
 function issubmit(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(Submit|Next)[ \t]*$/ }
 function ischat(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?([0-9][0-9]?\.[ \t]+)?Chat about this[ \t]*$/ }
 function isrevhead(s) { return s ~ /^[ \t]*Review your answers[ \t]*$/ }
-function isagentrow(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]/ }
-function isagentmain(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]+main[ \t]*$/ }
+function isagentrow(s) { return s ~ /^([ \t]*\342\235\257[ \t]+|(  |\t)[ \t]*)(\342\227\217|\342\227\257)[ \t]/ }
+function isagentmain(s) { return s ~ /^([ \t]*\342\235\257[ \t]+|(  |\t)[ \t]*)(\342\227\217|\342\227\257)[ \t]+main[ \t]*$/ }
+function isagentmark(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+(\342\227\217|\342\227\257)|\342\227\257)[ \t]/ }
 function isspinner(s) { return s ~ /^(\*|\302\267|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\275) ([A-Za-z0-9 -]*\342\200\246.*|Waiting for [0-9]+ background (task|agent|shell)s?.*)$/ }
 function ishintseg(p,  lp) {
   lp = tolower(p)
@@ -502,9 +518,21 @@ END {
       l = L[k]
       if (isblank(l)) { k--; continue }
       if (isagentrow(l)) {
-        j = k; m = 0
-        while (j >= 1 && isagentrow(L[j])) { if (isagentmain(L[j])) m = 1; j-- }
-        if (m) { k = j; continue }
+        j = k; m = 0; hasMark = 0
+        while (j >= 1 && isagentrow(L[j])) {
+          if (isagentmark(L[j])) hasMark = 1
+          if (isagentmain(L[j])) { m = 1; j--; break }
+          j--
+        }
+        if (m && !hasMark) {
+          seenb = 0
+          for (b = k + 1; b <= n && seenb < 2; b++) {
+            if (isblank(L[b])) continue
+            seenb++
+            if (L[b] ~ /([Ee]nter[ \t]+to[ \t]+switch|(\342\206\221[ \t]*\/?[ \t]*\342\206\223|\342\206\221|\342\206\223)[ \t]+to[ \t]+select)/) { hasMark = 1; break }
+          }
+        }
+        if (m && hasMark) { k = j; continue }
         break
       }
       ws = joinwrappedhint(k)
@@ -520,14 +548,28 @@ END {
       if (issubmit(L[end])) { if (index(L[end], "\342\235\257") > 0) subcur = 1; ss = end - 1 }
       oc = 0; lnum = 0; ccnt = 0; fopt = 0; maxopt = 0; bcol = -1; o1 = ""; o2 = ""; bad = 0
       lim = ss - 80; if (lim < 1) lim = 1
+      minphys = -1; minlog = -1; seenopt = 0
+      for (i = ss; i >= lim; i--) {
+        l = L[i]
+        if (isblank(l)) { if (seenopt) break; continue }
+        if (isrule(l) || isboxtop(l) || ismultitab(l) || islonetab(l) || isnewmultitab(l) || isnewlonetab(l) || isrevhead(l)) break
+        if (isopt(l)) {
+          seenopt = 1
+          dc = optdcol(l); lc = optldcol(l)
+          if (minphys < 0 || dc < minphys) minphys = dc
+          if (minlog < 0 || lc < minlog) minlog = lc
+        }
+      }
+      if (minphys >= 0) bcol = (minphys - 1 > minlog) ? (minphys - 1) : minlog
+      else bcol = -1
       for (i = ss; i >= lim; i--) {
         l = L[i]
         if (isrule(l) || isboxtop(l) || ismultitab(l) || islonetab(l) || isnewmultitab(l) || isnewlonetab(l) || isrevhead(l)) break
         if (isopt(l)) {
-          dcol = index(l, optnum(l) ".") - 1
+          dcol = optdcol(l)
           if (!optcur(l) && bcol >= 0 && dcol >= bcol + 2) continue
           num = optnum(l)
-          if (oc == 0) { lnum = num; maxopt = i; bcol = dcol }
+          if (oc == 0) { lnum = num; maxopt = i; if (bcol < 0) bcol = dcol }
           else if (num != lnum - 1) { bad = 1; break }
           else lnum = num
           oc++
