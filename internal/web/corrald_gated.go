@@ -212,6 +212,7 @@ func gatedCapName(gate string) string {
 		strings.HasPrefix(gate, "call:"),
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
+		strings.HasPrefix(gate, "oreply:"),
 		strings.HasPrefix(gate, "areply:"),
 		strings.HasPrefix(gate, "dreply:"),
 		strings.HasPrefix(gate, "card:"):
@@ -334,7 +335,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	sshFallback := func() ([]byte, error) {
 		hasVerifyFinal := req.VerifyFinalScreen != nil || req.VerifyFinalScreenWithReader != nil
 		var hostInst claudeHostInstance
-		if hasVerifyFinal && (s.screenMatchV2On() || !strings.EqualFold(req.Agent, "codex")) {
+		if hasVerifyFinal && !strings.EqualFold(req.Agent, "opencode") && (s.screenMatchV2On() || !strings.EqualFold(req.Agent, "codex")) {
 			if _, isSub := convo.ParseReleasedSubagentInstanceID(req.InstanceID); !isSub {
 				hostInst = claudeHostInstance{ID: req.InstanceID, LogPath: req.LogPath, V2: s.screenMatchV2On()}
 				if !hostInst.valid() {
@@ -419,12 +420,18 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			if agentKind == "" {
 				if strings.HasPrefix(req.Gate, "creply:") || strings.HasPrefix(req.Gate, "preply:") {
 					agentKind = "codex"
+				} else if strings.HasPrefix(req.Gate, "oreply:") {
+					agentKind = "opencode"
 				}
 			}
 			readLiveScreen := func(pctx context.Context) (string, error) {
 				readOne := func(rctx context.Context) ([]byte, error) {
 					steps.Add(1)
-					scrRes, serr := sshx.Exec(pctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+					scrCmd := convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget)
+					if agentKind == "opencode" {
+						scrCmd = convoColorScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget)
+					}
+					scrRes, serr := sshx.Exec(pctx, sess.Client(), scrCmd, 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
 					if serr != nil {
 						if isPaneMovedExit(serr) {
 							return nil, errPaneForbidden
@@ -451,8 +458,12 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 						}
 					}
 				}
-				_, dig, _ := screenOf(raw)
-				freshDigest = dig
+				if agentKind == "opencode" {
+					freshDigest = ocPlainSteadyDigest(raw)
+				} else {
+					_, dig, _ := screenOf(raw)
+					freshDigest = dig
+				}
 				freshScreen = raw
 				return string(raw), nil
 			}

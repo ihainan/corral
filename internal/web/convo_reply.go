@@ -59,7 +59,24 @@ func (s *Server) execConvoScreenJoined(ctx context.Context, sess *term.Session, 
 	return shown, joined, nil
 }
 
+// execConvoColorScreen reads a pane's ANSI-preserved visible screen via
+// convoColorScreenForSession (used by OpenCode v2 horizontal focus parsing).
+func (s *Server) execConvoColorScreen(ctx context.Context, sess *term.Session, pane, socket string) ([]byte, error) {
+	if sess.CurrentPersistence() == "tmux" {
+		s.ensureTmuxTarget(ctx, sess)
+	}
+	res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	return res.Out, nil
+}
+
 func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath, sid, cwd string, pid, start int64, outcome, reason *string, release func()) {
+	s.convoScreenWithLocate(w, ctx, sess, pane, socket, agent, logPath, sid, cwd, pid, start, convoLocated{}, outcome, reason, release)
+}
+
+func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath, sid, cwd string, pid, start int64, loc convoLocated, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	shown, joined, err := s.execConvoScreenJoined(ctx, sess, pane, socket, release)
@@ -82,7 +99,7 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 	// (Shown with the lines the terminal wrapped joined; its digest that of
 	// the screen as the host reads it before an answer's keys.)
 	_, digest, _ := screenOf(shown)
-	if !(s.screenMatchV2On() && (agent == "claude" || agent == "codex")) {
+	if !(s.screenMatchV2On() && (agent == "claude" || agent == "codex" || agent == "opencode")) {
 		s.countdowns.remember(digest, shown)
 	}
 	text, _, cut := screenOf([]byte(joined))
@@ -97,7 +114,114 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if s.screenMatchV2On() && (agent == "claude" || agent == "codex") {
+	if s.screenMatchV2On() && (agent == "claude" || agent == "codex" || agent == "opencode") {
+		if agent == "opencode" {
+			evalScreen := string(shown)
+			plainForDig := string(shown)
+			if ansiOut, aerr := s.execConvoColorScreen(ctx, sess, pane, socket); aerr == nil && len(ansiOut) > 0 {
+				evalScreen = strings.TrimRight(strings.ReplaceAll(string(ansiOut), "\r\n", "\n"), " \t\n")
+				plainForDig = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(evalScreen), ""), " \t\n")
+			}
+			// Recompute text, cut, and digest from the exact same verified snapshot
+			// so resp["text"], resp["ansi_text"], resp["digest"], and instance_id
+			// can never suffer a torn read across two separate screen captures.
+			ocText, _, ocCut := screenOf([]byte(plainForDig))
+			digest = ocV2ScreenDigest(plainForDig, evalScreen)
+			resp["text"] = ocText
+			resp["cut"] = ocCut
+			resp["digest"] = digest
+			rd := convo.CheckDialogReady("opencode", evalScreen)
+			if !rd.Ready {
+				resp["screen_not_ready"] = true
+				if rd.Reason != "" {
+					resp["screen_not_ready_reason"] = rd.Reason
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			s.countdowns.remember(digest, []byte(evalScreen))
+			degradeReadonly := func(roReason string) {
+				resp["approval_readonly"] = true
+				resp["approval_readonly_reason"] = roReason
+				resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+				s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, evalScreen)
+			}
+			ocSID := normalizeRealSID(sid)
+			if !ocSessionID.MatchString(ocSID) || strings.TrimSpace(logPath) == "" {
+				degradeReadonly("missing_call_id")
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			snap, qerr := s.ocCallCheck(ctx, sess, logPath, ocSID, "")
+			if qerr != nil || !snap.Found || (snap.Schema != "v25" && snap.Schema != "v1") {
+				degradeReadonly("missing_call_id")
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			liveOK := false
+			if sess.CurrentPersistence() == "herdr" {
+				liveOK = s.verifyOpenCodeHerdrSessionLive(ctx, sess, socket, pane, ocSID, &snap)
+			} else {
+				liveOK = s.verifyOpenCodeTmuxSessionLive(ctx, sess, pane, ocSID, &convoProc{pid: pid, start: start, log: logPath, cwd: cwd, agent: "opencode"}, loc, &snap)
+			}
+			if !liveOK {
+				degradeReadonly("missing_call_id")
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			ocMatch, _ := convo.ResolveOpenCodeCallV2(snap, evalScreen)
+			switch ocMatch.Status {
+			case convo.InstanceOK:
+				if ocMatch.CallID == "" {
+					degradeReadonly("missing_call_id")
+					break
+				}
+				// Screen1 -> SQLite -> Screen2 focus-aware digest sandwich.
+				afterOut, aerr2 := s.execConvoColorScreen(ctx, sess, pane, socket)
+				if aerr2 != nil {
+					resp["screen_not_ready"] = true
+					resp["screen_not_ready_reason"] = "screen_changed"
+					break
+				}
+				afterAnsi := strings.TrimRight(strings.ReplaceAll(string(afterOut), "\r\n", "\n"), " \t\n")
+				afterPlain := strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(afterAnsi), ""), " \t\n")
+				if ocV2ScreenDigest(afterPlain, afterAnsi) != digest {
+					resp["screen_not_ready"] = true
+					resp["screen_not_ready_reason"] = "screen_changed"
+					break
+				}
+				if rd.Menu != nil && rd.Menu.Kind == "opencode_horizontal" {
+					afterRD := convo.CheckDialogReady("opencode", afterAnsi)
+					if !sameMenuInitialFocus("opencode", rd, afterRD) {
+						resp["screen_not_ready"] = true
+						resp["screen_not_ready_reason"] = "screen_changed"
+						break
+					}
+				}
+				resp["instance_id"] = ocMatch.CallID
+				resp["instance_status"] = convo.InstanceOK
+				if ocMatch.Command != "" {
+					resp["log_command"] = ocMatch.Command
+				}
+				if m, ok := convo.ParseChoiceMenuFor("opencode", evalScreen); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
+					resp["focused_choice"] = m.Options[m.Selected].Target
+				}
+				if strings.Contains(evalScreen, "\x1b[") {
+					resp["ansi_text"] = clipANSIScreen(evalScreen)
+				}
+			case convo.InstanceAmbiguous:
+				degradeReadonly("ambiguous_call_id")
+			default:
+				degradeReadonly("missing_call_id")
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 		if agent == "claude" {
 			if s.corraldNeedsOwnDraftUpdate(sess) {
 				resp["own_draft_corrald_outdated"] = true
@@ -630,6 +754,7 @@ func isReplyGate(gate string) bool {
 		strings.HasPrefix(gate, "call:") ||
 		strings.HasPrefix(gate, "creply:") ||
 		strings.HasPrefix(gate, "preply:") ||
+		strings.HasPrefix(gate, "oreply:") ||
 		strings.HasPrefix(gate, "areply:") ||
 		strings.HasPrefix(gate, "dreply:")
 }

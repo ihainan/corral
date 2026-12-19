@@ -127,6 +127,10 @@ type Config struct {
 	// gating (disabled by default; set CORRAL_SCREEN_MATCH_V2=on to opt in).
 	ScreenMatchV2 bool
 
+	// Enable server-side approval receipt recording, broadcast, and listing
+	// (disabled by default; set CORRAL_APPROVAL_RECEIPTS=on to opt in).
+	ApprovalReceipts bool
+
 	// Allowed webhook destination URL prefixes configured via CORRAL_WEBHOOK_PREFIXES.
 	WebhookPrefixes []string
 
@@ -416,6 +420,7 @@ func Load() (*Config, error) {
 		"CORRAL_WEBHOOK_PREFIXES",
 		"CORRAL_EXITED_AGENTS",
 		"CORRAL_SCREEN_MATCH_V2",
+		"CORRAL_APPROVAL_RECEIPTS",
 	} {
 		if raw, ok := os.LookupEnv(k); ok && strings.TrimSpace(raw) != "" {
 			c.EnvSet[k] = true
@@ -541,6 +546,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := c.loadScreenMatchV2(); err != nil {
+		return nil, err
+	}
+	if err := c.loadApprovalReceipts(); err != nil {
 		return nil, err
 	}
 	if v := env("CORRAL_UPLOAD_MAX_MB", ""); v != "" {
@@ -1083,6 +1091,22 @@ func (c *Config) loadScreenMatchV2() error {
 		}
 	} else {
 		c.ScreenMatchV2 = false
+	}
+	return nil
+}
+
+func (c *Config) loadApprovalReceipts() error {
+	if raw, ok := os.LookupEnv("CORRAL_APPROVAL_RECEIPTS"); ok && strings.TrimSpace(raw) != "" {
+		switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+		case "off", "false", "0":
+			c.ApprovalReceipts = false
+		case "on", "true", "1":
+			c.ApprovalReceipts = true
+		default:
+			return fmt.Errorf("CORRAL_APPROVAL_RECEIPTS must be on or off, got %q", v)
+		}
+	} else {
+		c.ApprovalReceipts = false
 	}
 	return nil
 }

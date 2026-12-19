@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -40,13 +41,16 @@ var (
 // bytes appended strictly after the submit cursor, failing closed on rotation,
 // truncation, rewrite, or mid-line offset.
 type logReceiptCursor struct {
-	captured    bool
-	dev         string
-	inode       string
-	offset      int64
-	atLineStart bool   // true when offset == 0 or byte[offset-1] == '\n'
-	prefixSeed  []byte // pre-cursor tail used ONLY for Codex cell metadata (or mockMode exact-prefix baseline)
-	mockMode    bool   // true only for in-memory test hooks / mock SSH servers without shell stat
+	captured         bool
+	dev              string
+	inode            string
+	offset           int64
+	atLineStart      bool   // true when offset == 0 or byte[offset-1] == '\n'
+	prefixSeed       []byte // pre-cursor tail used ONLY for Codex cell metadata (or mockMode exact-prefix baseline)
+	mockMode         bool   // true only for in-memory test hooks / mock SSH servers without shell stat
+	isOpenCodeSQLite bool   // true for OpenCode 2.5+/1.x standalone SQLite time_updated receipts
+	ocTimeUpdated    int64  // pre-submit time_updated baseline of the target OpenCode tool part row
+	ocDBPath         string // OpenCode SQLite database path (opencode.db)
 }
 
 type logReceiptConfirmReq struct {
@@ -645,9 +649,44 @@ func canConfirmApprovalFromLog(req logReceiptConfirmReq) bool {
 	switch strings.ToLower(strings.TrimSpace(req.agentKind)) {
 	case "claude", "codex":
 		return true
+	case "opencode":
+		dbPath := strings.TrimSpace(req.logPath)
+		if dbPath == "" {
+			dbPath = strings.TrimSpace(req.cursor.ocDBPath)
+		}
+		return ocSessionID.MatchString(strings.TrimSpace(req.agentSession)) &&
+			dbPath != "" &&
+			req.cursor.captured &&
+			req.cursor.isOpenCodeSQLite
 	default:
 		return false
 	}
+}
+
+func (s *Server) execConvoLocateLive(ctx context.Context, sess *term.Session, pane string) (convoLocated, error) {
+	if sess == nil || sess.Client() == nil {
+		return convoLocated{}, errors.New("no ssh client")
+	}
+	mode := sess.CurrentPersistence()
+	tmuxName := sess.CurrentTmuxSession()
+	locCmd := convoLocateCommand(mode, tmuxName, pane)
+	if mode == "tmux" {
+		boundID := sess.CurrentTmuxSessionID()
+		boundSrv, boundSock := sess.CurrentTmuxServerIdentity()
+		if boundSock == "" || !isValidTmuxSocket(boundSock) {
+			boundSock = tmuxSocketOf(sess)
+		}
+		if pane != "" || boundID != "" || boundSrv != "" || boundSock != "" {
+			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, pane)
+		}
+	}
+	lctx, lcancel := context.WithTimeout(ctx, 3*time.Second)
+	defer lcancel()
+	res, err := sshx.Exec(lctx, sess.Client(), locCmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	if err != nil {
+		return convoLocated{}, err
+	}
+	return parseConvoLocate(string(res.Out)), nil
 }
 
 // verifyReceiptLiveProc re-checks AFTER log reading completes that the session
@@ -692,37 +731,68 @@ func (s *Server) verifyReceiptLiveProc(ctx context.Context, req logReceiptConfir
 		}
 		return probe.fgClaude != nil && probe.fgClaude.fg && probe.fgClaude.pid == req.expectedPID && probe.fgClaude.start == req.expectedStart
 	}
+	if req.isHerdr && req.agentKind == "opencode" {
+		probe, ok := s.runHerdrClaudeProbe(ctx, req.sess, req.socket, req.pane, req.agentSession, 64)
+		if !ok {
+			return false
+		}
+		if !probe.noProc {
+			if probe.fgClaude != nil || probe.fgClaudeNoSess != nil ||
+				canonicalAgentKind(probe.otherFGAgent) != "opencode" ||
+				probe.otherFGPID != req.expectedPID || probe.otherFGStart != req.expectedStart {
+				return false
+			}
+		}
+		// P1-02 / Round 3: Require positive foreground OpenCode session proof;
+		// never fall back to cached session when SQLite callcheck fails.
+		dbPath := strings.TrimSpace(req.logPath)
+		if dbPath == "" {
+			dbPath = strings.TrimSpace(req.cursor.ocDBPath)
+		}
+		if dbPath == "" || !ocSessionID.MatchString(req.agentSession) {
+			return false
+		}
+		snap, err := s.ocCallCheck(ctx, req.sess, dbPath, req.agentSession, "")
+		if err != nil || !snap.Found {
+			return false
+		}
+		return s.verifyOpenCodeHerdrSessionLive(ctx, req.sess, req.socket, req.pane, req.agentSession, &snap)
+	}
 	if req.sess.Client() == nil {
 		return false
 	}
-	mode := req.sess.CurrentPersistence()
-	tmuxName := req.sess.CurrentTmuxSession()
-	locCmd := convoLocateCommand(mode, tmuxName, req.pane)
-	if mode == "tmux" {
-		boundID := req.sess.CurrentTmuxSessionID()
-		boundSrv, boundSock := req.sess.CurrentTmuxServerIdentity()
-		if boundSock == "" || !isValidTmuxSocket(boundSock) {
-			boundSock = tmuxSocketOf(req.sess)
-		}
-		if req.pane != "" || boundID != "" || boundSrv != "" || boundSock != "" {
-			locCmd = convoLocateTmuxWithIdentity(tmuxName, boundID, boundSrv, boundSock, req.pane)
-		}
-	}
 	lctx, lcancel := context.WithTimeout(ctx, 3*time.Second)
 	defer lcancel()
-	res, err := sshx.Exec(lctx, req.sess.Client(), locCmd, 64<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	l, err := s.execConvoLocateLive(lctx, req.sess, req.pane)
 	if err != nil {
 		return false
 	}
-	l := parseConvoLocate(string(res.Out))
 	if l.noProc {
 		return true
 	}
 	if l.paneOther || l.paneMissing {
 		return false
 	}
-	for _, p := range l.procs {
+	for i := range l.procs {
+		p := l.procs[i]
 		if p.pid == req.expectedPID && p.start == req.expectedStart && p.fg {
+			if req.agentKind == "opencode" {
+				dbPath := strings.TrimSpace(req.logPath)
+				if dbPath == "" {
+					dbPath = strings.TrimSpace(req.cursor.ocDBPath)
+				}
+				if dbPath == "" {
+					dbPath = strings.TrimSpace(p.log)
+				}
+				if dbPath == "" || !ocSessionID.MatchString(req.agentSession) {
+					return false
+				}
+				snap, ocErr := s.ocCallCheck(lctx, req.sess, dbPath, req.agentSession, "")
+				if ocErr != nil || !snap.Found {
+					return false
+				}
+				return s.verifyOpenCodeTmuxSessionLive(lctx, req.sess, req.pane, req.agentSession, &p, l, &snap)
+			}
 			return true
 		}
 	}
@@ -860,6 +930,9 @@ func (s *Server) checkLogCallOutcome(ctx context.Context, req logReceiptConfirmR
 	if req.sess == nil || req.sess.State() != term.StateRunning {
 		return convo.LogCallOutcome{Aborted: true}
 	}
+	if req.agentKind == "opencode" {
+		return s.checkOpenCodePartOutcome(ctx, req)
+	}
 	if !req.cursor.captured || !req.cursor.atLineStart {
 		return convo.LogCallOutcome{Aborted: true}
 	}
@@ -901,6 +974,36 @@ func (s *Server) checkLogCallOutcome(ctx context.Context, req logReceiptConfirmR
 	default:
 		return convo.LogCallOutcome{}
 	}
+}
+
+func (s *Server) checkOpenCodePartOutcome(ctx context.Context, req logReceiptConfirmReq) convo.LogCallOutcome {
+	if !req.cursor.captured || !req.cursor.isOpenCodeSQLite {
+		return convo.LogCallOutcome{Aborted: true}
+	}
+	dbPath := strings.TrimSpace(req.logPath)
+	if dbPath == "" {
+		dbPath = strings.TrimSpace(req.cursor.ocDBPath)
+	}
+	if dbPath == "" || !ocSessionID.MatchString(req.agentSession) || req.origInstID == "" || req.sess.Client() == nil {
+		return convo.LogCallOutcome{}
+	}
+	snap, err := s.ocCallCheck(ctx, req.sess, dbPath, req.agentSession, req.origInstID)
+	if err != nil {
+		return convo.LogCallOutcome{}
+	}
+	if !snap.Found || (snap.Schema != "v25" && snap.Schema != "v1") {
+		return convo.LogCallOutcome{Aborted: true}
+	}
+	if snap.Target == nil {
+		return convo.LogCallOutcome{}
+	}
+	if !snap.Target.Found {
+		// The previously bound tool part row disappeared (e.g. /undo followed
+		// by a new user message deleted undone rows): stop polling without
+		// writing any receipt.
+		return convo.LogCallOutcome{Aborted: true}
+	}
+	return convo.CheckOpenCodePartOutcome(*snap.Target, req.agentSession, req.origInstID, req.cursor.ocTimeUpdated)
 }
 
 func (s *Server) checkLogCallOutcomeMock(ctx context.Context, req logReceiptConfirmReq) convo.LogCallOutcome {

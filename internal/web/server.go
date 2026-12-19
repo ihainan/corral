@@ -259,13 +259,14 @@ func New(d Deps) *Server {
 		log: d.Log, mux: http.NewServeMux(), static: d.Static, socks: map[int64]map[*liveSocket]struct{}{},
 		pending: map[int64]map[*liveSocket]struct{}{}, herdrSocks: herdrSockets{path: map[string]string{}},
 		notifier: d.Notifier, vis: visibility{seen: map[string]map[*liveSocket]bool{}}, fwd: newForwarder(), files: newSFTPPool(), code: codeServers{jobs: map[[2]int64]*codeJob{}}, perf: perf.New(perf.Options{}), startedAt: time.Now(),
-		loginExpiryCh:        make(chan struct{}),
-		tokenTouch:           newTokenTouchTracker(),
-		tokenRate:            newTokenRateLimiter(personalTokenRateLimit, personalTokenRateWindow),
-		tokenRateAudit:       newTokenWindowThrottle(personalTokenRateAuditWindow, personalTokenTableMaxEntries),
-		tokenInactiveAudit:   newTokenWindowThrottle(personalTokenInactiveAuditWindow, personalTokenTableMaxEntries),
-		tokenUnauthLog:       newIPWindowThrottle(personalTokenUnauthLogWindow, personalTokenTableMaxEntries),
-		screenMatchV2Enabled: d.Config != nil && d.Config.ScreenMatchV2,
+		loginExpiryCh:           make(chan struct{}),
+		tokenTouch:              newTokenTouchTracker(),
+		tokenRate:               newTokenRateLimiter(personalTokenRateLimit, personalTokenRateWindow),
+		tokenRateAudit:          newTokenWindowThrottle(personalTokenRateAuditWindow, personalTokenTableMaxEntries),
+		tokenInactiveAudit:      newTokenWindowThrottle(personalTokenInactiveAuditWindow, personalTokenTableMaxEntries),
+		tokenUnauthLog:          newIPWindowThrottle(personalTokenUnauthLogWindow, personalTokenTableMaxEntries),
+		approvalReceiptsEnabled: d.Config != nil && d.Config.ApprovalReceipts,
+		screenMatchV2Enabled:    d.Config != nil && d.Config.ScreenMatchV2,
 	}
 	_, _ = rand.Read(s.v1TargetFallbackKey[:])
 	s.tmuxWatch.s = s

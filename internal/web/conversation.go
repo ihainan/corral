@@ -6092,7 +6092,11 @@ case $gate in preply:*) cx=1 cxplan=1 gate=${gate#p} ;; esac
 # for an answer, which takes its input's place; nor onto words in its input:
 # its input as the gateway saw it empty, its digest, the same here.)
 oc=
-case $gate in ofree:*) oc=${gate#ofree:} gate=free ;; esac
+ocreply=
+case $gate in
+  ofree:*) oc=${gate#ofree:} gate=free ;;
+  oreply:*) ocreply=1 gate=${gate#o} ;;
+esac
 # ("afree:<sha256>": a message or command to agy — input box present and
 # unchanged; "amode": input box present for Shift+Tab / Enter;
 # "areply:*" is disabled — approvals must be handled in the terminal.)
@@ -6459,6 +6463,10 @@ front_or_exit 3
 # it; 10 where it is not, 11 where it cannot be told).
 # (waiting: what the file says now, its status and what for.)
 waiting() {
+  if [ -n "$ocreply" ]; then
+    st=waiting wf="permission prompt"
+    return 0
+  fi
   if [ -n "$oc" ]; then
     # (Not read: "title-unread", which no text goes by, as Codex's.)
     st=title-unread wf=
@@ -8027,6 +8035,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// 409 agent_changed when a Codex thread is bound by pane title. Where that
 	// look does not tell it for sure: the scan, as before.)
 	var front *convoProc
+	var l convoLocated
 	if codexFrontAction(what) && sess.CurrentPersistence() == "herdr" {
 		tFast := time.Now()
 		front = s.codexFront(ctx, sess, socket, b.Pane)
@@ -8046,7 +8055,6 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			plan = planHerdrFastLocate(pi, b.Pane, hp, hasPane)
 		}
 		wantSID := s.herdrWantSID(sess, b.Pane)
-		var l convoLocated
 		if sess.CurrentPersistence() == "tmux" {
 			s.ensureTmuxTarget(ctx, sess)
 		}
@@ -8263,7 +8271,11 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// to be another is not this conversation's.)
 	lookOnly := what == "suggest" && front != nil && front.agent == "codex"
 	if what == "reply" && front != nil && front.pid == b.PID && front.start == b.Start &&
-		(front.agent == "agy" || front.agent == "devin" || front.agent == "opencode") {
+		(front.agent == "agy" || front.agent == "devin" || (front.agent == "opencode" && (!s.screenMatchV2On() || s.shouldRefuseOpenCodeHerdrReplyWithIdentity(sess, b.Pane, readonlyApprovalIdentity{
+			SID:   front.sid,
+			PID:   front.pid,
+			Start: front.start,
+		})))) {
 		reason = errCodeApprovalTerminalOnly
 		writeApprovalTerminalOnly(w)
 		return
@@ -8304,7 +8316,8 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	agyLook := front.agent == "agy" && (what == "sent_missing" || what == "sent_enter" || what == "send_now")
 	ocMode := front.agent == "opencode" && what == "mode" && ocModes[b.Mode]
 	ocModel := front.agent == "opencode" && (what == "models" || what == "model" || what == "effort")
-	ocScreen := front.agent == "opencode" && sess.CurrentPersistence() == "tmux" && what == "screen"
+	ocScreen := front.agent == "opencode" && what == "screen" && (sess.CurrentPersistence() == "tmux" || s.screenMatchV2On())
+	ocReply := front.agent == "opencode" && what == "reply" && s.screenMatchV2On()
 	devinScreen := front.agent == "devin" && what == "screen"
 	devinModel := front.agent == "devin" && (what == "models" || what == "model" || what == "effort")
 	devinLook := front.agent == "devin" && (what == "sent_missing" || what == "sent_enter")
@@ -8314,12 +8327,12 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusConflict, "unsupported", "pi is read-only")
 		return
 	}
-	if what == "reply" && (front.agent == "agy" || front.agent == "devin" || front.agent == "opencode") {
+	if what == "reply" && (front.agent == "agy" || front.agent == "devin" || (front.agent == "opencode" && !ocReply)) {
 		reason = errCodeApprovalTerminalOnly
 		writeApprovalTerminalOnly(w)
 		return
 	}
-	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !ocScreen && !agyScreen && !agyCommand && !agyMode && !agyModel && !agyLook && !devinScreen && !devinModel && !devinLook {
+	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !ocScreen && !ocReply && !agyScreen && !agyCommand && !agyMode && !agyModel && !agyLook && !devinScreen && !devinModel && !devinLook {
 		reason = "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")
 		return
@@ -8460,7 +8473,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	if what == "screen" {
 		release := turn
 		turn = func() {} // (the screen read gives it back, once it has ended on the host)
-		s.convoScreen(w, ctx, sess, b.Pane, socket, front.agent, front.log, front.sid, front.cwd, front.pid, front.start, &outcome, &reason, release)
+		s.convoScreenWithLocate(w, ctx, sess, b.Pane, socket, front.agent, front.log, front.sid, front.cwd, front.pid, front.start, l, &outcome, &reason, release)
 		return
 	}
 	if what == "panel_screen" {
@@ -8548,6 +8561,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	var sshVerifyFinal func(context.Context, []byte) *sshFinalRefusal
 	var sshVerifyFinalWithReader func(context.Context, func(context.Context) ([]byte, error)) ([]byte, error)
 	var v2SubmitRD convo.DialogReadiness
+	var ocBeforeTimeUpdated int64
 	switch {
 	case what == "reply":
 		if convo.KeysHaveOwnDraftClear(b.Keys) && s.corraldNeedsOwnDraftUpdate(sess) {
@@ -8559,7 +8573,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			})
 			return
 		}
-		if s.screenMatchV2On() && (front.agent == "claude" || front.agent == "codex") {
+		if s.screenMatchV2On() && (front.agent == "claude" || front.agent == "codex" || front.agent == "opencode") {
 			sid := normalizeRealSID(front.sid)
 			logPath := strings.TrimSpace(front.log)
 			cachedSem, hasSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
@@ -8572,6 +8586,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				ended.Done()
 				reason = errCodeApprovalTerminalOnly
 				writeApprovalTerminalOnly(w)
+				return
+			}
+			if front.agent == "opencode" && !b.Fill && text != "" {
+				// P1-06: Refuse free-text submissions on OpenCode choice menus fail-closed.
+				ended.Done()
+				reason = "menu_changed"
+				writeError(w, http.StatusConflict, "menu_changed", "free-text input is not supported while an OpenCode choice menu is focused; select an option or answer in the terminal")
 				return
 			}
 			if convo.KeysHaveDigit(b.Keys) && !convo.IsMenuDigitKeys(b.Keys) {
@@ -8594,7 +8615,15 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			}
 			readLiveConvoScreen := func() ([]byte, bool) {
 				sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-				res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+				var out []byte
+				var err error
+				if front.agent == "opencode" {
+					out, err = s.execConvoColorScreen(sctx, sess, b.Pane, socket)
+				} else {
+					var res sshx.ExecResult
+					res, err = sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+					out = res.Out
+				}
 				scancel()
 				if isPaneMovedExit(err) {
 					ended.Done()
@@ -8614,7 +8643,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 					return nil, false
 				}
-				return res.Out, true
+				return out, true
 			}
 			cachedScreen := ""
 			if front.agent == "claude" && hasSemCache {
@@ -8627,7 +8656,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					cachedScreen = rawScr
 				}
 			}
-			if s.corraldSupportsCallGate(sess) {
+			if front.agent != "opencode" && s.corraldSupportsCallGate(sess) {
 				if front.agent == "claude" && hasSemCache {
 					if cachedSem.sem != nil {
 						semExpected = cachedSem.sem
@@ -8753,8 +8782,71 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				}
 				var liveOut []byte
 				var baseCursor logReceiptCursor
+				var ocInitSnap convo.OpenCodeCallCheckSnapshot
+				var ocLiveLoc convoLocated
+				var ocLiveProc *convoProc
 				atomicOK := false
 				for attempt := 0; attempt < 2; attempt++ {
+					if front.agent == "opencode" {
+						snap1, err1 := s.ocCallCheck(ctx, sess, logPath, sid, wantCallID)
+						if err1 != nil {
+							ended.Done()
+							reason = "missing_call_id"
+							writeApprovalTerminalOnly(w)
+							return
+						}
+						var ok bool
+						liveOut, ok = readLiveConvoScreen()
+						if !ok {
+							return
+						}
+						if sess.CurrentPersistence() != "herdr" {
+							freshLoc, lerr := s.execConvoLocateLive(ctx, sess, b.Pane)
+							if lerr != nil {
+								ended.Done()
+								reason = "missing_call_id"
+								writeApprovalTerminalOnly(w)
+								return
+							}
+							if freshLoc.paneOther || freshLoc.paneMissing {
+								ended.Done()
+								reason = "agent_changed"
+								writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this OpenCode session")
+								return
+							}
+							var liveProc *convoProc
+							for i := range freshLoc.procs {
+								p := freshLoc.procs[i]
+								if p.pid == front.pid && p.start == front.start && p.fg && p.agent == "opencode" {
+									liveProc = &p
+									break
+								}
+							}
+							if !freshLoc.noProc && liveProc == nil {
+								ended.Done()
+								reason = "agent_changed"
+								writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this OpenCode session")
+								return
+							}
+							ocLiveLoc = freshLoc
+							ocLiveProc = liveProc
+						}
+						snap2, err2 := s.ocCallCheck(ctx, sess, logPath, sid, wantCallID)
+						if err2 != nil {
+							ended.Done()
+							reason = "missing_call_id"
+							writeApprovalTerminalOnly(w)
+							return
+						}
+						c1, _ := convo.VerifyOpenCodeCallPendingV2(snap1, wantCallID, string(liveOut))
+						c2, _ := convo.VerifyOpenCodeCallPendingV2(snap2, wantCallID, string(liveOut))
+						if c1.Status == convo.InstanceOK && c2.Status == convo.InstanceOK && (c1.CallID != c2.CallID || c1.TimeUpdated != c2.TimeUpdated) {
+							continue
+						}
+						ocInitSnap = snap2
+						atomicOK = true
+						break
+					}
 					cur1 := s.snapshotLogFileCursor(ctx, sess, logPath, 0)
 					var ok bool
 					liveOut, ok = readLiveConvoScreen()
@@ -8785,12 +8877,28 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					return
 				}
 				liveStr := string(liveOut)
+				plainLiveStr := liveStr
 				_, liveDigest, _ := screenOf(liveOut)
+				plainLiveDigest := liveDigest
+				if front.agent == "opencode" {
+					plainLiveDigest = ocPlainSteadyDigest(liveOut)
+					liveStr = strings.TrimRight(strings.ReplaceAll(liveStr, "\r\n", "\n"), " \t\n")
+					plainLiveStr = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(liveStr), ""), " \t\n")
+					liveDigest = ocV2ScreenDigest(plainLiveStr, liveStr)
+				}
 				if cachedScreen == "" && liveDigest != b.Digest {
 					ended.Done()
 					reason = "screen_changed"
 					writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
 					return
+				}
+				if front.agent == "opencode" && cachedScreen != "" && liveDigest != b.Digest {
+					if !convo.MenuPromptSameFor("opencode", cachedScreen, liveStr) {
+						ended.Done()
+						reason = "screen_changed"
+						writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
+						return
+					}
 				}
 				replyScreenText = liveStr
 				replyScreenFromCache = false
@@ -8804,7 +8912,57 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					return
 				}
 				v2SubmitRD = rd
-				if front.agent == "claude" {
+				if front.agent == "opencode" {
+					if !ocInitSnap.Found || (ocInitSnap.Schema != "v25" && ocInitSnap.Schema != "v1") {
+						ended.Done()
+						reason = "missing_call_id"
+						writeApprovalTerminalOnly(w)
+						return
+					}
+					liveSessOK := false
+					if sess.CurrentPersistence() == "herdr" {
+						liveSessOK = s.verifyOpenCodeHerdrSessionLive(ctx, sess, socket, b.Pane, sid, &ocInitSnap)
+					} else {
+						liveSessOK = s.verifyOpenCodeTmuxSessionLive(ctx, sess, b.Pane, sid, ocLiveProc, ocLiveLoc, &ocInitSnap)
+					}
+					if !liveSessOK {
+						ended.Done()
+						reason = "agent_changed"
+						writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this OpenCode session")
+						return
+					}
+					ocChk, _ := convo.VerifyOpenCodeCallPendingV2(ocInitSnap, wantCallID, liveStr)
+					switch ocChk.Status {
+					case convo.InstanceOK:
+						semInstanceID = wantCallID
+						semLogPath = logPath
+						semToolName = ocChk.ToolName
+						if ocChk.Command != "" && !isQuestionToolName(ocChk.ToolName) {
+							semCommand = ocChk.Command
+						}
+						ocBeforeTimeUpdated = ocChk.TimeUpdated
+					case convo.InstanceAnswered:
+						ended.Done()
+						reason = "already_answered"
+						writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
+						return
+					case convo.InstanceSuperseded:
+						ended.Done()
+						reason = "instance_changed"
+						writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+						return
+					case convo.InstanceAmbiguous:
+						ended.Done()
+						reason = "ambiguous_call_id"
+						writeApprovalTerminalOnly(w)
+						return
+					default:
+						ended.Done()
+						reason = "missing_call_id"
+						writeApprovalTerminalOnly(w)
+						return
+					}
+				} else if front.agent == "claude" {
 					if rd.Semantic == nil || rd.Semantic.TopClipped || strings.TrimSpace(rd.Semantic.AgentType) != "" {
 						ended.Done()
 						reason = "missing_call_id"
@@ -8997,7 +9155,23 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					menuWant = tgt
 				}
 				liveReplyDigest = liveDigest
-				if front.agent == "codex" {
+				if front.agent == "opencode" {
+					if len(b.Keys) > 1 && !sameMenuInitialFocus("opencode", anchorRD, rd) {
+						ended.Done()
+						reason = "menu_changed"
+						writeError(w, http.StatusConflict, "menu_changed", convo.ErrMenuChanged.Error())
+						return
+					}
+					codexDedupState = codexDedupStateHash(liveStr, b.Keys, text)
+					if answer != nil && time.Since(answer.at) < answeredFor &&
+						(answer.repeats(b.Digest, s.dedupAgentSession(sid), wantCallID, codexDedupState) || answer.repeats(liveReplyDigest, s.dedupAgentSession(sid), wantCallID, codexDedupState)) {
+						ended.Done()
+						reason = "already_answered"
+						writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
+						return
+					}
+					gate = "oreply:" + plainLiveDigest
+				} else if front.agent == "codex" {
 					codexDedupState = codexDedupStateHash(liveStr, b.Keys, text)
 					if answer != nil && time.Since(answer.at) < answeredFor &&
 						(answer.repeats(b.Digest, s.dedupAgentSession(sid), wantCallID, codexDedupState) || answer.repeats(liveReplyDigest, s.dedupAgentSession(sid), wantCallID, codexDedupState)) {
@@ -9031,6 +9205,77 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				sshVerifyFinalWithReader = func(vctx context.Context, readScreen func(context.Context) ([]byte, error)) ([]byte, error) {
 					var lastScreen []byte
 					for attempt := 0; attempt < 2; attempt++ {
+						if expectedAgent == "opencode" {
+							snap1, err1 := s.ocCallCheck(vctx, sess, expectedLogPath, sid, expectedID)
+							if err1 != nil {
+								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: lastScreen}
+							}
+							finalRaw, serr := readScreen(vctx)
+							if serr != nil {
+								return nil, serr
+							}
+							lastScreen = finalRaw
+							finalAnsi := strings.TrimRight(strings.ReplaceAll(string(finalRaw), "\r\n", "\n"), " \t\n")
+							replyScreenText = finalAnsi
+							replyScreenFromCache = false
+							snap2, err2 := s.ocCallCheck(vctx, sess, expectedLogPath, sid, expectedID)
+							if err2 != nil {
+								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+							}
+							finalRD := convo.CheckDialogReady("opencode", finalAnsi)
+							if !finalRD.Ready {
+								return nil, &sshFinalRefusal{Status: 21, Reason: "screen_not_ready", Screen: finalRaw}
+							}
+							if expectedStep != "" && convo.DialogStepKey("opencode", finalRD) != expectedStep {
+								return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+							}
+							if sess.CurrentPersistence() == "herdr" {
+								if !s.verifyOpenCodeHerdrSessionLive(vctx, sess, socket, b.Pane, sid, &snap2) {
+									return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+								}
+							} else {
+								freshLoc, lerr := s.execConvoLocateLive(vctx, sess, b.Pane)
+								if lerr != nil {
+									return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+								}
+								if freshLoc.paneOther || freshLoc.paneMissing {
+									return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+								}
+								var liveProc *convoProc
+								for i := range freshLoc.procs {
+									p := freshLoc.procs[i]
+									if p.pid == front.pid && p.start == front.start && p.fg && p.agent == "opencode" {
+										liveProc = &p
+										break
+									}
+								}
+								if (!freshLoc.noProc && liveProc == nil) || !s.verifyOpenCodeTmuxSessionLive(vctx, sess, b.Pane, sid, liveProc, freshLoc, &snap2) {
+									return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+								}
+							}
+							chk1, _ := convo.VerifyOpenCodeCallPendingV2(snap1, expectedID, finalAnsi)
+							chk2, _ := convo.VerifyOpenCodeCallPendingV2(snap2, expectedID, finalAnsi)
+							if chk2.Status == convo.InstanceAnswered || chk1.Status == convo.InstanceAnswered {
+								return nil, &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+							}
+							if chk2.Status == convo.InstanceSuperseded || chk1.Status == convo.InstanceSuperseded {
+								return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							}
+							if chk2.Status == convo.InstanceAmbiguous || chk1.Status == convo.InstanceAmbiguous {
+								return nil, &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
+							}
+							if chk1.Status != convo.InstanceOK || chk2.Status != convo.InstanceOK {
+								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+							}
+							if chk1.CallID != chk2.CallID || chk1.TimeUpdated != chk2.TimeUpdated {
+								if attempt == 0 {
+									continue
+								}
+								return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+							}
+							ocBeforeTimeUpdated = chk2.TimeUpdated
+							return finalRaw, nil
+						}
 						curBefore := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
 						if expectedBaseCursor.captured && !expectedBaseCursor.mockMode && curBefore.captured && !curBefore.mockMode {
 							if curBefore.dev != expectedBaseCursor.dev || curBefore.inode != expectedBaseCursor.inode || curBefore.offset < expectedBaseCursor.offset {
@@ -10304,7 +10549,16 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			if receiptLogPath == "" {
 				receiptLogPath = semLogPath
 			}
-			preSubmitCursor = s.captureLogReceiptCursor(ctx, sess, socket, b.Pane, front.agent, receiptLogPath, sess.CurrentPersistence() == store.PersistHerdr)
+			if front.agent == "opencode" {
+				preSubmitCursor = logReceiptCursor{
+					captured:         true,
+					isOpenCodeSQLite: true,
+					ocTimeUpdated:    ocBeforeTimeUpdated,
+					ocDBPath:         receiptLogPath,
+				}
+			} else {
+				preSubmitCursor = s.captureLogReceiptCursor(ctx, sess, socket, b.Pane, front.agent, receiptLogPath, sess.CurrentPersistence() == store.PersistHerdr)
+			}
 		}
 	}
 	if strings.HasPrefix(gate, "sem:") {
@@ -10642,6 +10896,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					prefixSeed:  corraldLogCursor.PrefixSeed,
 					mockMode:    corraldLogCursor.Dev == "" && corraldLogCursor.Inode == "",
 				}
+			}
+			if front.agent == "opencode" && preSubmitCursor.captured && preSubmitCursor.isOpenCodeSQLite && ocBeforeTimeUpdated > 0 {
+				preSubmitCursor.ocTimeUpdated = ocBeforeTimeUpdated
 			}
 			allowConfirm := true
 			if s.screenMatchV2On() {

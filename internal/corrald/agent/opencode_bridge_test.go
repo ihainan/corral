@@ -1841,3 +1841,73 @@ func TestReview1Item12_OpenCodeRogueDescendantNeverReceivesBasicAuth(t *testing.
 		t.Fatal("Basic Auth credentials were sent to rogue descendant listener before identity confirmation!")
 	}
 }
+
+func TestOpenCodeBridgeVerbatimRequestIDs(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]string{}
+	perms := NewPermissionRegistry(PermissionRegistryOptions{
+		Emit: func(eventName string, data any) (proto.Event, error) {
+			if info, ok := data.(proto.PermissionRequestInfo); ok {
+				mu.Lock()
+				got[info.ID] = info.ToolUseID
+				mu.Unlock()
+			}
+			return proto.Event{}, nil
+		},
+	})
+	defer perms.Close()
+	bridge := NewOpenCodeBridge(OpenCodeBridgeOptions{Perms: perms})
+	defer bridge.Stop()
+
+	ep := &ocActiveEndpoint{baseURL: "http://127.0.0.1:4096"}
+	cctx, ccancel := context.WithCancel(context.Background())
+	defer ccancel()
+	conn := newOCConnHandle(ep, 1, cctx, ccancel, newOCStreamTracker())
+	bridge.mu.Lock()
+	bridge.activeEP = ep
+	bridge.activeGen = 1
+	bridge.mu.Unlock()
+
+	rawPermID := "  perm_raw_id_1  "
+	if id := bridge.registerPermission(conn, ocPermissionRequest{
+		ID:        "   ",
+		SessionID: "ses_verbatim01",
+		Action:    "bash",
+	}); id != "" {
+		t.Fatalf("whitespace-only permission ID must be rejected, got %q", id)
+	}
+	permRegID := bridge.registerPermission(conn, ocPermissionRequest{
+		ID:        rawPermID,
+		SessionID: "ses_verbatim01",
+		Action:    "bash",
+	})
+	if permRegID == "" {
+		t.Fatal("expected verbatim permission ID registration to succeed")
+	}
+
+	rawFormID := "  form_raw_id_1  "
+	if id := bridge.registerForm(conn, ocFormInfo{
+		ID:        "  \t ",
+		SessionID: "ses_verbatim01",
+		Fields:    json.RawMessage(`[{"key":"a","type":"string"}]`),
+	}); id != "" {
+		t.Fatalf("whitespace-only form ID must be rejected, got %q", id)
+	}
+	formRegID := bridge.registerForm(conn, ocFormInfo{
+		ID:        rawFormID,
+		SessionID: "ses_verbatim01",
+		Fields:    json.RawMessage(`[{"key":"a","type":"string"}]`),
+	})
+	if formRegID == "" {
+		t.Fatal("expected verbatim form ID registration to succeed")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got[permRegID] != rawPermID {
+		t.Fatalf("permission ToolUseID = %q, want verbatim %q", got[permRegID], rawPermID)
+	}
+	if got[formRegID] != rawFormID {
+		t.Fatalf("form ToolUseID = %q, want verbatim %q", got[formRegID], rawFormID)
+	}
+}

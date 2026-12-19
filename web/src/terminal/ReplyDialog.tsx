@@ -50,6 +50,7 @@ function escLabelKey(action: EscAction): 'convo.pressEscBack' | 'convo.pressEscS
 
 interface Screen {
   text: string
+  ansi_text?: string // (ANSI-preserved visible screen for OpenCode v2 horizontal focus parsing; never rendered in <ScreenText>)
   digest: string
   cut?: boolean // (its start was cut: longer than the gateway keeps)
   instance_id?: string
@@ -414,12 +415,14 @@ export function useReply(
         const extraInst = typeof e.extra.instance_id === 'string' ? e.extra.instance_id : undefined
         const extraLogCmd = typeof e.extra.log_command === 'string' ? e.extra.log_command : undefined
         const extraFocused = typeof e.extra.focused_choice === 'string' ? e.extra.focused_choice : undefined
-        const needsInst = targetRef.current.agent === 'claude' || targetRef.current.agent === 'codex' || !targetRef.current.agent
+        const extraAnsi = typeof e.extra.ansi_text === 'string' ? e.extra.ansi_text : undefined
+        const needsInst = targetRef.current.agent === 'claude' || targetRef.current.agent === 'codex' || targetRef.current.agent === 'opencode' || !targetRef.current.agent
         const needsFocused = targetRef.current.agent === 'opencode'
         if (typeof e.extra.digest === 'string' && (extraInst || !needsInst) && (extraFocused || !needsFocused)) {
           setScreen(
             keepShown({
               text: String(e.extra.text ?? ''),
+              ...(extraAnsi ? { ansi_text: extraAnsi } : {}),
               digest: e.extra.digest,
               cut: e.extra.cut === true,
               ...(extraInst ? { instance_id: extraInst } : {}),
@@ -478,7 +481,7 @@ export function useReply(
     const v = normalizeInlineText(text).trim()
     if (v) void send({ text: v })
   }
-  const opts = screen ? choices(screen.text, target.agent) : []
+  const opts = screen ? choices(screen.ansi_text || screen.text, target.agent) : []
   return { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, sendingKey, handleNotWaiting, busy, inFlight: () => inFlightRef.current, error, text, setText, clearIf, load, send, submit, opts }
 }
 
@@ -1408,7 +1411,8 @@ export function InlineReply({
   // the host, the hook that has it written at once may be offered — askHook.tsx.)
   const hookHint =
     target.host && asksFromScreen({ agent: target.agent, logAsks, screen: screen?.text, drawn: !!fromScreen || !!reviewId, version: agentVersion }) ? <AskHookHint hostId={target.host.id} hostName={target.host.name} /> : null
-  const ocLiveOnly = target.agent === 'opencode' && !!target.live
+  const ocLiveOnly = target.agent === 'opencode' && !!target.live && !screen?.instance_id
+  const ocV2BoundReady = target.agent === 'opencode' && Boolean(screen?.instance_id) && opts.length > 0
   const structured =
     !ocLiveOnly &&
     !!screen &&
@@ -1563,6 +1567,7 @@ export function InlineReply({
   // half drawn when first read turns back into the card without a 3s lag.)
   const liveNow =
     !readonlyApproval &&
+    !ocV2BoundReady &&
     ((needScreen && !!target.live && !structured) || serverScreenNotReady) &&
     !failed &&
     sent === null &&
@@ -1604,7 +1609,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = !readonlyApproval && !serverScreenNotReady && needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -1951,6 +1956,7 @@ export function InlineReply({
               )
             }
             if (dv || nonToolStartup) return null
+            if (ocV2BoundReady) return null
             return (
               <form
                 className="convo-ask-text"

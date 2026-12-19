@@ -53,12 +53,13 @@ const (
 // cut and a file's data left out, and no more than ocBudget is printed:
 // what is read goes over the wire.
 //
-//	since <sid> <cursor> <k> <id> <fc> <fid> <known>
+//	since     <sid> <cursor> <k> <id> <fc> <fid> <known>
 //	                                   rows written at or after cursor (unix ms); with an id,
 //	                                   in its millisecond only those after (k, id)
-//	tail  <sid> <n>                    the last n messages, with their parts
-//	older <sid> <c> <id> <n>           the n messages before (c, id), with theirs
-//	find  <cwd> <since>                the latest top-level session begun in cwd and written since
+//	tail      <sid> <n>                the last n messages, with their parts
+//	older     <sid> <c> <id> <n>       the n messages before (c, id), with theirs
+//	find      <cwd> <since>            the latest top-level session begun in cwd and written since
+//	callcheck <sid> [want_call_id]     read-only pending tail tool check & exact part outcome lookup
 //
 // ocCfgModelPy is shared by ocQueryScript and ocDefaultModelScript so both
 // extract only the configured default model ("provider/model") on the host
@@ -203,25 +204,487 @@ P2 = V2 and c.execute("select 1 from sqlite_master where type = 'table' and name
 def num(x):
     return x if isinstance(x, int) and not isinstance(x, bool) else 0
 sess_dir = ''
+sess_updated = 0
 if V2:
     try:
-        r = c.execute('select title, revert, time_busy, time_idle, model, agent, directory from session_v2 where id = ?', (sid,)).fetchone()
+        r = c.execute('select title, revert, time_busy, time_idle, model, agent, directory, time_updated from session_v2 where id = ?', (sid,)).fetchone()
         if r and len(r) > 6 and isinstance(r[6], str):
             sess_dir = r[6]
+        if r and len(r) > 7:
+            sess_updated = num(r[7])
     except sqlite3.OperationalError:
-        r0 = c.execute('select title, revert, time_busy, time_idle, directory from session_v2 where id = ?', (sid,)).fetchone()
+        try:
+            r0 = c.execute('select title, revert, time_busy, time_idle, directory, time_updated from session_v2 where id = ?', (sid,)).fetchone()
+        except sqlite3.OperationalError:
+            r0 = c.execute('select title, revert, time_busy, time_idle, directory from session_v2 where id = ?', (sid,)).fetchone()
         if r0 and len(r0) > 4 and isinstance(r0[4], str):
             sess_dir = r0[4]
+        if r0 and len(r0) > 5:
+            sess_updated = num(r0[5])
         r = (r0[:4] + (None, None)) if r0 else None
 else:
-    try:
-        r = c.execute('select title, revert, directory from session where id = ?', (sid,)).fetchone()
-        if r and len(r) > 2 and isinstance(r[2], str):
-            sess_dir = r[2]
-    except sqlite3.OperationalError:  # (an OpenCode without /undo's column)
-        r = c.execute('select title, null from session where id = ?', (sid,)).fetchone()
+    has_v1_sess = c.execute("select 1 from sqlite_master where type = 'table' and name = 'session'").fetchone() is not None
+    if not has_v1_sess:
+        r = None
+    else:
+        try:
+            r = c.execute('select title, revert, directory, time_updated from session where id = ?', (sid,)).fetchone()
+            if r and len(r) > 2 and isinstance(r[2], str):
+                sess_dir = r[2]
+            if r and len(r) > 3:
+                sess_updated = num(r[3])
+        except sqlite3.OperationalError:  # (an OpenCode without /undo's or time_updated's column)
+            try:
+                r = c.execute('select title, revert, directory from session where id = ?', (sid,)).fetchone()
+                if r and len(r) > 2 and isinstance(r[2], str):
+                    sess_dir = r[2]
+            except sqlite3.OperationalError:
+                r = c.execute('select title, null from session where id = ?', (sid,)).fetchone()
 if not r:
-    out.write(line({'k': 'none'})); sys.exit()
+    if mode == 'callcheck':
+        out.write(line({'k': 'cc', 'sc': '', 'sid': sid, 'found': False}))
+    else:
+        out.write(line({'k': 'none'}))
+    sys.exit()
+if mode == 'callcheck':
+    sc = ('v25' if P2 else 'v20_24') if V2 else 'v1'
+    if sc == 'v20_24':
+        out.write(line({'k': 'cc', 'sc': sc, 'sid': sid, 'found': True}))
+        sys.exit()
+    want_cid = sys.argv[4] if len(sys.argv) > 4 else ''
+    try:
+        rv = json.loads(r[1]) if r[1] else None
+    except ValueError:
+        rv = None
+    rv_msg = rv.get('messageID') if isinstance(rv, dict) and isinstance(rv.get('messageID'), str) else ''
+    rv_part = rv.get('partID') if isinstance(rv, dict) and isinstance(rv.get('partID'), str) else ''
+    rv_seq = 0
+    rv_part_ord = None
+    if V2 and rv_msg:
+        o = c.execute('select seq from session_message where id = ? and session_id = ?', (rv_msg, sid)).fetchone()
+        if o and num(o[0]) > 0:
+            rv_seq = o[0]
+        if rv_part:
+            sp_cols_rv = {row[1] for row in c.execute('PRAGMA table_info(session_part)')}
+            sel_pid_rv = 'id' if 'id' in sp_cols_rv else 'null'
+            for pr_rv in c.execute('select ordinal, ' + sel_pid_rv + ', data from session_part where session_id = ? and message_id = ? order by ordinal', (sid, rv_msg)):
+                ord_rv = num(pr_rv[0])
+                pid_rv = pr_rv[1] if isinstance(pr_rv[1], str) else ''
+                if pid_rv and pid_rv == rv_part:
+                    rv_part_ord = ord_rv
+                    break
+                try:
+                    pd_rv = json.loads(pr_rv[2]) if pr_rv[2] else {}
+                except ValueError:
+                    pd_rv = {}
+                if isinstance(pd_rv, dict) and pd_rv.get('id') == rv_part:
+                    rv_part_ord = ord_rv
+                    break
+            if rv_part_ord is None:
+                head = 'prt_' + (rv_msg[4:] if rv_msg.startswith('msg_') else rv_msg)
+                if rv_part.startswith(head) and len(rv_part) == len(head) + 4 and rv_part[len(head):].isdigit():
+                    rv_part_ord = int(rv_part[len(head):])
+    def cc_msg_reverted(mid, mseq):
+        if not rv_msg:
+            return False
+        if V2 and rv_seq > 0 and mseq > 0:
+            return mseq > rv_seq or (mid == rv_msg and not rv_part)
+        return mid > rv_msg or (mid == rv_msg and not rv_part)
+    def cc_part_reverted(mid, mseq, pid, ordinal, data_id=''):
+        if cc_msg_reverted(mid, mseq):
+            return True
+        if rv_msg and rv_part and mid == rv_msg:
+            if pid and pid >= rv_part:
+                return True
+            if data_id and data_id == rv_part:
+                return True
+            if V2 and ordinal is not None and rv_part_ord is not None and ordinal >= rv_part_ord:
+                return True
+        return False
+    def cc_msg_aborted(md, is_v2):
+        e = md.get('error') if isinstance(md, dict) else None
+        if not isinstance(e, dict):
+            return False
+        if is_v2 and e.get('type') == 'aborted':
+            return True
+        return e.get('name') == 'MessageAbortedError'
+    def cc_tool_fields(pd, col_cid):
+        cid = col_cid if isinstance(col_cid, str) and col_cid != '' else ''
+        if not cid:
+            v = pd.get('callID')
+            if isinstance(v, str) and v != '':
+                cid = v
+            else:
+                v = pd.get('id')
+                if isinstance(v, str) and v != '':
+                    cid = v
+        tool = pd.get('name') if isinstance(pd.get('name'), str) and pd.get('name') else (pd.get('tool') if isinstance(pd.get('tool'), str) else '')
+        st = pd.get('state') if isinstance(pd.get('state'), dict) else {}
+        status = st.get('status') if isinstance(st.get('status'), str) else ''
+        err_v = st.get('error')
+        if isinstance(err_v, dict) and isinstance(err_v.get('message'), str):
+            err_s = cut(err_v['message'], 2048)
+        elif isinstance(err_v, str):
+            err_s = cut(err_v, 2048)
+        else:
+            err_s = ''
+        inp = st.get('input') if isinstance(st.get('input'), dict) else {}
+        cmd = ''
+        paths = []
+        qs = []
+        summary = ''
+        if isinstance(inp.get('command'), str) and inp['command'].strip():
+            cmd = cut(inp['command'], 4096)
+            summary = cmd
+        for pk in ('filePath', 'file_path', 'path', 'target_file'):
+            pv = inp.get(pk)
+            if isinstance(pv, str) and pv.strip() and pv.strip() not in paths:
+                paths.append(cut(pv.strip(), 1024))
+        pt = inp.get('patchText') if isinstance(inp.get('patchText'), str) else (inp.get('patch') if isinstance(inp.get('patch'), str) else '')
+        if pt:
+            for mm in re.finditer(r'(?m)^(?:\*\*\* (?:Update|Add|Delete|Move to) File:|\+\+\+ b/|--- a/)\s*(\S+)', pt):
+                pv = mm.group(1).strip()
+                if pv and pv != '/dev/null' and pv not in paths:
+                    paths.append(cut(pv, 1024))
+        if isinstance(inp.get('questions'), list):
+            for qi in inp['questions'][:8]:
+                if isinstance(qi, dict) and isinstance(qi.get('question'), str) and qi['question'].strip():
+                    qs.append(cut(qi['question'].strip(), 512))
+        if not summary:
+            if paths:
+                summary = paths[0]
+            elif qs:
+                summary = qs[0]
+            else:
+                for sk in ('url', 'pattern', 'query', 'description'):
+                    sv = inp.get(sk)
+                    if isinstance(sv, str) and sv.strip():
+                        summary = cut(sv.strip(), 1024)
+                        break
+        tm = st.get('time') if isinstance(st.get('time'), dict) else {}
+        t_fb = num(tm.get('end')) or num(tm.get('start'))
+        return cid, tool, status, err_s, cmd, paths, qs, summary, t_fb
+    parts_out = []
+    last_role = ''
+    aborted = False
+    target = None
+    if V2:
+        sp_cols = {row[1] for row in c.execute('PRAGMA table_info(session_part)')}
+        sel_cid = 'call_id' if 'call_id' in sp_cols else 'null'
+        sel_pid = 'id' if 'id' in sp_cols else 'null'
+        sel_typ = 'type' if 'type' in sp_cols else 'null'
+        last_m = None
+        for m in c.execute("select id, type, seq, time_created, time_updated, data from session_message where session_id = ? and type in ('user', 'assistant') order by seq desc, time_created desc, id desc", (sid,)):
+            if not cc_msg_reverted(m[0], num(m[2])):
+                last_m = m
+                break
+        if last_m:
+            try:
+                md = json.loads(last_m[5]) if last_m[5] else {}
+            except ValueError:
+                md = {}
+            if not isinstance(md, dict):
+                md = {}
+            last_role = last_m[1] or ''
+            aborted = (last_role == 'assistant') and cc_msg_aborted(md, True)
+            if last_role == 'assistant' and not aborted:
+                q_parts = 'select ordinal, ' + sel_typ + ', ' + sel_cid + ', ' + sel_pid + ', time_updated, data from session_part where session_id = ? and message_id = ? order by ordinal'
+                for pr in c.execute(q_parts, (sid, last_m[0])):
+                    ord_n = num(pr[0])
+                    pid = pr[3] if isinstance(pr[3], str) else ''
+                    try:
+                        pd = json.loads(pr[5]) if pr[5] else {}
+                    except ValueError:
+                        pd = {}
+                    if not isinstance(pd, dict):
+                        continue
+                    data_id = pd.get('id') if isinstance(pd.get('id'), str) else ''
+                    if cc_part_reverted(last_m[0], num(last_m[2]), pid, ord_n, data_id):
+                        continue
+                    pt = pd.get('type') if isinstance(pd.get('type'), str) else (pr[1] if isinstance(pr[1], str) else '')
+                    if pt == 'tool':
+                        cid, tool, status, err_s, cmd, paths, qs, summary, t_fb = cc_tool_fields(pd, pr[2])
+                        tu = num(pr[4]) or t_fb
+                        parts_out.append({'part_id': pid, 'message_id': last_m[0], 'call_id': cid, 'type': 'tool', 'tool': tool, 'status': status, 'error': err_s, 'time_updated': tu, 'command': cmd, 'paths': paths, 'questions': qs, 'input_summary': summary})
+                    elif pt in ('text', 'reasoning'):
+                        ht = isinstance(pd.get('text'), str) and bool(pd['text'].strip()) and not pd.get('synthetic') and not pd.get('ignored')
+                        parts_out.append({'part_id': pid, 'message_id': last_m[0], 'type': pt, 'has_text': ht})
+                    elif pt in ('step-finish', 'step-start'):
+                        parts_out.append({'part_id': pid, 'message_id': last_m[0], 'type': pt})
+        if want_cid != '':
+            target = {'found': False}
+            q_all = 'select message_id, ordinal, ' + sel_typ + ', ' + sel_cid + ', ' + sel_pid + ', time_updated, data from session_part where session_id = ? order by time_updated desc, ordinal desc'
+            for pr in c.execute(q_all, (sid,)):
+                try:
+                    pd = json.loads(pr[6]) if pr[6] else {}
+                except ValueError:
+                    pd = {}
+                if not isinstance(pd, dict):
+                    continue
+                pt = pd.get('type') if isinstance(pd.get('type'), str) else (pr[2] if isinstance(pr[2], str) else '')
+                if pt != 'tool':
+                    continue
+                cid, tool, status, err_s, _cmd, _paths, _qs, _summary, t_fb = cc_tool_fields(pd, pr[3])
+                if cid != want_cid:
+                    continue
+                mid = pr[0]
+                ord_n = num(pr[1])
+                pid = pr[4] if isinstance(pr[4], str) else ''
+                tu = num(pr[5]) or t_fb
+                mrow_t = c.execute('select seq, data from session_message where id = ? and session_id = ?', (mid, sid)).fetchone()
+                mseq = num(mrow_t[0]) if mrow_t else 0
+                try:
+                    tmd = json.loads(mrow_t[1]) if mrow_t and mrow_t[1] else {}
+                except ValueError:
+                    tmd = {}
+                data_id = pd.get('id') if isinstance(pd.get('id'), str) else ''
+                target = {'found': True, 'session_id': sid, 'message_id': mid, 'part_id': pid, 'call_id': cid, 'tool': tool, 'status': status, 'error': err_s, 'time_updated': tu, 'reverted': cc_part_reverted(mid, mseq, pid, ord_n, data_id), 'aborted': cc_msg_aborted(tmd, True)}
+                break
+    else:
+        last_m = None
+        for m in c.execute('select id, time_created, time_updated, data from message where session_id = ? order by time_created desc, id desc', (sid,)):
+            if not cc_msg_reverted(m[0], 0):
+                last_m = m
+                break
+        if last_m:
+            try:
+                md = json.loads(last_m[3]) if last_m[3] else {}
+            except ValueError:
+                md = {}
+            if not isinstance(md, dict):
+                md = {}
+            last_role = md.get('role') if isinstance(md.get('role'), str) else ''
+            aborted = (last_role == 'assistant') and cc_msg_aborted(md, False)
+            if last_role == 'assistant' and not aborted:
+                for pr in c.execute('select id, time_updated, data from part where session_id = ? and message_id = ? order by id', (sid, last_m[0])):
+                    pid = pr[0] if isinstance(pr[0], str) else ''
+                    if cc_part_reverted(last_m[0], 0, pid, None):
+                        continue
+                    try:
+                        pd = json.loads(pr[2]) if pr[2] else {}
+                    except ValueError:
+                        pd = {}
+                    if not isinstance(pd, dict):
+                        continue
+                    pt = pd.get('type') if isinstance(pd.get('type'), str) else ''
+                    if pt == 'tool':
+                        cid, tool, status, err_s, cmd, paths, qs, summary, t_fb = cc_tool_fields(pd, '')
+                        tu = num(pr[1]) or t_fb
+                        parts_out.append({'part_id': pid, 'message_id': last_m[0], 'call_id': cid, 'type': 'tool', 'tool': tool, 'status': status, 'error': err_s, 'time_updated': tu, 'command': cmd, 'paths': paths, 'questions': qs, 'input_summary': summary})
+                    elif pt in ('text', 'reasoning'):
+                        ht = isinstance(pd.get('text'), str) and bool(pd['text'].strip()) and not pd.get('synthetic') and not pd.get('ignored')
+                        parts_out.append({'part_id': pid, 'message_id': last_m[0], 'type': pt, 'has_text': ht})
+                    elif pt in ('step-finish', 'step-start'):
+                        parts_out.append({'part_id': pid, 'message_id': last_m[0], 'type': pt})
+        if want_cid != '':
+            target = {'found': False}
+            for pr in c.execute('select id, message_id, time_updated, data from part where session_id = ? order by time_updated desc, id desc', (sid,)):
+                try:
+                    pd = json.loads(pr[3]) if pr[3] else {}
+                except ValueError:
+                    pd = {}
+                if not isinstance(pd, dict) or pd.get('type') != 'tool':
+                    continue
+                cid, tool, status, err_s, _cmd, _paths, _qs, _summary, t_fb = cc_tool_fields(pd, '')
+                if cid != want_cid:
+                    continue
+                pid = pr[0] if isinstance(pr[0], str) else ''
+                mid = pr[1]
+                tu = num(pr[2]) or t_fb
+                mrow_t = c.execute('select data from message where id = ? and session_id = ?', (mid, sid)).fetchone()
+                try:
+                    tmd = json.loads(mrow_t[0]) if mrow_t and mrow_t[0] else {}
+                except ValueError:
+                    tmd = {}
+                target = {'found': True, 'session_id': sid, 'message_id': mid, 'part_id': pid, 'call_id': cid, 'tool': tool, 'status': status, 'error': err_s, 'time_updated': tu, 'reverted': cc_part_reverted(mid, 0, pid, None), 'aborted': cc_msg_aborted(tmd, False)}
+                break
+    newer_sid = ''
+    sess_title = r[0] if isinstance(r[0], str) else ''
+    dir_sids = set()
+    title_sids = set()
+    if sess_dir:
+        for t in ('session_v2', 'session'):
+            if c.execute("select 1 from sqlite_master where type = 'table' and name = ?", (t,)).fetchone() is None:
+                continue
+            tcols = {row[1] for row in c.execute('PRAGMA table_info(' + t + ')')}
+            arch_w = ' and (time_archived is null or time_archived = 0)' if 'time_archived' in tcols else ''
+            try:
+                for sr in c.execute('select id, title, time_updated from ' + t + ' where directory = ? and parent_id is null' + arch_w, (sess_dir,)):
+                    if not sr or not isinstance(sr[0], str) or not sr[0]:
+                        continue
+                    dir_sids.add(sr[0])
+                    if sess_title and isinstance(sr[1], str) and sr[1] == sess_title:
+                        title_sids.add(sr[0])
+                    if sess_updated > 0 and sr[0] != sid and num(sr[2]) > sess_updated:
+                        if not newer_sid:
+                            newer_sid = sr[0]
+            except sqlite3.OperationalError:
+                continue
+    def cc_other_session_open(osid, is_v2_other):
+        if is_v2_other:
+            orow = c.execute('select revert from session_v2 where id = ?', (osid,)).fetchone()
+            if not orow:
+                return False
+            try:
+                orv = json.loads(orow[0]) if orow[0] else None
+            except ValueError:
+                orv = None
+            orv_msg = orv.get('messageID') if isinstance(orv, dict) and isinstance(orv.get('messageID'), str) else ''
+            orv_part = orv.get('partID') if isinstance(orv, dict) and isinstance(orv.get('partID'), str) else ''
+            orv_seq = 0
+            orv_part_ord = None
+            if orv_msg:
+                oo = c.execute('select seq from session_message where id = ? and session_id = ?', (orv_msg, osid)).fetchone()
+                if oo and num(oo[0]) > 0:
+                    orv_seq = oo[0]
+                if orv_part:
+                    sp_cols_o = {row[1] for row in c.execute('PRAGMA table_info(session_part)')}
+                    sel_pid_o = 'id' if 'id' in sp_cols_o else 'null'
+                    for opr in c.execute('select ordinal, ' + sel_pid_o + ', data from session_part where session_id = ? and message_id = ? order by ordinal', (osid, orv_msg)):
+                        oord = num(opr[0])
+                        opid = opr[1] if isinstance(opr[1], str) else ''
+                        if opid and opid == orv_part:
+                            orv_part_ord = oord
+                            break
+                        try:
+                            opd = json.loads(opr[2]) if opr[2] else {}
+                        except ValueError:
+                            opd = {}
+                        if isinstance(opd, dict) and opd.get('id') == orv_part:
+                            orv_part_ord = oord
+                            break
+            last_om = None
+            for om in c.execute("select id, type, seq, data from session_message where session_id = ? and type in ('user', 'assistant') order by seq desc, time_created desc, id desc", (osid,)):
+                mseq = num(om[2])
+                if orv_msg and ((orv_seq > 0 and mseq > 0 and mseq > orv_seq) or (orv_seq == 0 and om[0] > orv_msg) or (om[0] == orv_msg and not orv_part)):
+                    continue
+                last_om = om
+                break
+            if not last_om or last_om[1] != 'assistant':
+                return False
+            try:
+                omd = json.loads(last_om[3]) if last_om[3] else {}
+            except ValueError:
+                omd = {}
+            if cc_msg_aborted(omd, True):
+                return False
+            sp_cols_o = {row[1] for row in c.execute('PRAGMA table_info(session_part)')}
+            sel_pid_o = 'id' if 'id' in sp_cols_o else 'null'
+            sel_typ_o = 'type' if 'type' in sp_cols_o else 'null'
+            has_open = False
+            for opr in c.execute('select ordinal, ' + sel_typ_o + ', ' + sel_pid_o + ', data from session_part where session_id = ? and message_id = ? order by ordinal', (osid, last_om[0])):
+                oord = num(opr[0])
+                opid = opr[2] if isinstance(opr[2], str) else ''
+                try:
+                    opd = json.loads(opr[3]) if opr[3] else {}
+                except ValueError:
+                    opd = {}
+                if not isinstance(opd, dict):
+                    continue
+                odata_id = opd.get('id') if isinstance(opd.get('id'), str) else ''
+                if orv_msg and orv_part and last_om[0] == orv_msg:
+                    if (opid and opid >= orv_part) or (odata_id and odata_id == orv_part) or (orv_part_ord is not None and oord >= orv_part_ord):
+                        continue
+                opt = opd.get('type') if isinstance(opd.get('type'), str) else (opr[1] if isinstance(opr[1], str) else '')
+                if opt == 'tool':
+                    ost = opd.get('state') if isinstance(opd.get('state'), dict) else {}
+                    if ost.get('status') in ('pending', 'running'):
+                        has_open = True
+                elif opt == 'step-finish':
+                    has_open = False
+                elif opt in ('text', 'reasoning'):
+                    if isinstance(opd.get('text'), str) and bool(opd['text'].strip()) and not opd.get('synthetic') and not opd.get('ignored'):
+                        has_open = False
+            return has_open
+        orow = c.execute('select revert from session where id = ?', (osid,)).fetchone()
+        if not orow:
+            return False
+        try:
+            orv = json.loads(orow[0]) if orow[0] else None
+        except ValueError:
+            orv = None
+        orv_msg = orv.get('messageID') if isinstance(orv, dict) and isinstance(orv.get('messageID'), str) else ''
+        orv_part = orv.get('partID') if isinstance(orv, dict) and isinstance(orv.get('partID'), str) else ''
+        last_om = None
+        for om in c.execute('select id, data from message where session_id = ? order by time_created desc, id desc', (osid,)):
+            if orv_msg and (om[0] > orv_msg or (om[0] == orv_msg and not orv_part)):
+                continue
+            last_om = om
+            break
+        if not last_om:
+            return False
+        try:
+            omd = json.loads(last_om[1]) if last_om[1] else {}
+        except ValueError:
+            omd = {}
+        if not isinstance(omd, dict) or omd.get('role') != 'assistant' or cc_msg_aborted(omd, False):
+            return False
+        has_open = False
+        for opr in c.execute('select id, data from part where session_id = ? and message_id = ? order by id', (osid, last_om[0])):
+            opid = opr[0] if isinstance(opr[0], str) else ''
+            if orv_msg and orv_part and last_om[0] == orv_msg and opid and opid >= orv_part:
+                continue
+            try:
+                opd = json.loads(opr[1]) if opr[1] else {}
+            except ValueError:
+                opd = {}
+            if not isinstance(opd, dict):
+                continue
+            opt = opd.get('type') if isinstance(opd.get('type'), str) else ''
+            if opt == 'tool':
+                ost = opd.get('state') if isinstance(opd.get('state'), dict) else {}
+                if ost.get('status') in ('pending', 'running'):
+                    has_open = True
+            elif opt == 'step-finish':
+                has_open = False
+            elif opt in ('text', 'reasoning'):
+                if isinstance(opd.get('text'), str) and bool(opd['text'].strip()) and not opd.get('synthetic') and not opd.get('ignored'):
+                    has_open = False
+        return has_open
+    other_open = []
+    if c.execute("select 1 from sqlite_master where type = 'table' and name = 'session_part'").fetchone() is not None and c.execute("select 1 from sqlite_master where type = 'table' and name = 'session_v2'").fetchone() is not None:
+        v2cols = {row[1] for row in c.execute('PRAGMA table_info(session_v2)')}
+        v2arch = ' and (s.time_archived is null or s.time_archived = 0)' if 'time_archived' in v2cols else ''
+        try:
+            scanned = 0
+            for cand in c.execute("select p.session_id from session_part p join session_v2 s on s.id = p.session_id where p.session_id != ? and (p.data like '%\"pending\"%' or p.data like '%\"running\"%')" + v2arch + ' group by p.session_id order by max(p.time_updated) desc limit 512', (sid,)):
+                osid = cand[0] if cand and isinstance(cand[0], str) else ''
+                if not osid:
+                    continue
+                scanned += 1
+                if cc_other_session_open(osid, True):
+                    other_open.append(osid)
+                    break
+            if not other_open and scanned >= 512:
+                other_open.append('__truncated__')
+        except sqlite3.OperationalError:
+            pass
+    if not other_open and c.execute("select 1 from sqlite_master where type = 'table' and name = 'part'").fetchone() is not None and c.execute("select 1 from sqlite_master where type = 'table' and name = 'session'").fetchone() is not None:
+        v1cols = {row[1] for row in c.execute('PRAGMA table_info(session)')}
+        v1arch = ' and (s.time_archived is null or s.time_archived = 0)' if 'time_archived' in v1cols else ''
+        try:
+            scanned = 0
+            for cand in c.execute("select p.session_id from part p join session s on s.id = p.session_id where p.session_id != ? and (p.data like '%\"pending\"%' or p.data like '%\"running\"%')" + v1arch + ' group by p.session_id order by max(p.time_updated) desc limit 512', (sid,)):
+                osid = cand[0] if cand and isinstance(cand[0], str) else ''
+                if not osid:
+                    continue
+                scanned += 1
+                if cc_other_session_open(osid, False):
+                    other_open.append(osid)
+                    break
+            if not other_open and scanned >= 512:
+                other_open.append('__truncated__')
+        except sqlite3.OperationalError:
+            pass
+    res_obj = {'k': 'cc', 'sc': sc, 'sid': sid, 'found': True, 'title': sess_title[:256], 'dir': sess_dir[:1024], 'dir_session_count': len(dir_sids), 'title_match_count': len(title_sids), 'aborted': aborted, 'last_role': last_role, 'parts': parts_out}
+    if other_open:
+        res_obj['other_open_tool_sids'] = other_open
+    if newer_sid:
+        res_obj['newer_sid'] = newer_sid
+    if target is not None:
+        res_obj['target'] = target
+    out.write(line(res_obj))
+    sys.exit()
 s = {'k': 's', 'title': r[0], 'sc': ('v25' if P2 else 'v20_24') if V2 else 'v1'}
 try:
     rv = json.loads(r[1]) if r[1] else None
@@ -675,6 +1138,15 @@ type ocContest struct {
 	seen  int64 // (each time it is seen contested: an end read before that is not its end)
 }
 
+func (c *ocContests) isOpen(key string) bool {
+	if c == nil || key == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.m[key].open
+}
+
 // note says the folder is contested now, or not; it returns when the last
 // contest there ended (0: none), and open, it has just ended and when is to
 // be read off the host (see ended), as of seen.
@@ -758,6 +1230,57 @@ var (
 	ocRowID     = regexp.MustCompile(`^(msg|prt)_[A-Za-z0-9]{8,64}$`)
 )
 
+func (s *Server) ocExec(ctx context.Context, sess *term.Session, db, mode string, maxBytes int, interactive bool, args ...string) ([]byte, error) {
+	if sess == nil || sess.Client() == nil {
+		return nil, errors.New("no ssh client")
+	}
+	var await time.Duration
+	if interactive {
+		await = 2 * time.Second
+	}
+	res, err := sshx.Exec(ctx, sess.Client(), ocQueryCommand(db, mode, args...), maxBytes, sshx.ExecOptions{Interactive: interactive, AwaitSlot: await})
+	return res.Out, err
+}
+
+// ocCallCheck runs the read-only SQLite `callcheck` subcommand against db for
+// (sid, wantCallID) and decodes the compact OpenCodeCallCheckSnapshot.
+func (s *Server) ocCallCheck(ctx context.Context, sess *term.Session, db, sid, wantCallID string) (convo.OpenCodeCallCheckSnapshot, error) {
+	if strings.TrimSpace(db) == "" || !ocSessionID.MatchString(sid) {
+		return convo.OpenCodeCallCheckSnapshot{}, errors.New("invalid opencode callcheck args")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	args := []string{sid}
+	if wantCallID != "" {
+		args = append(args, wantCallID)
+	}
+	out, err := s.ocExec(cctx, sess, db, "callcheck", 512<<10, true, args...)
+	if err != nil {
+		return convo.OpenCodeCallCheckSnapshot{}, err
+	}
+	var raw struct {
+		K string `json:"k"`
+		convo.OpenCodeCallCheckSnapshot
+	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return convo.OpenCodeCallCheckSnapshot{}, errors.New("empty opencode callcheck output")
+	}
+	if idx := bytes.IndexByte(trimmed, '\n'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return convo.OpenCodeCallCheckSnapshot{}, err
+	}
+	if raw.K == "nopy" || raw.K == "nosqlite" {
+		return convo.OpenCodeCallCheckSnapshot{}, errors.New(raw.K)
+	}
+	if raw.K != "cc" {
+		return convo.OpenCodeCallCheckSnapshot{}, errors.New("unexpected opencode callcheck response")
+	}
+	return raw.OpenCodeCallCheckSnapshot, nil
+}
+
 func (s *Server) ocReadCtx(parentCtx context.Context, sess *term.Session, st *convoState, mode string, interactive bool, args ...string) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -765,12 +1288,7 @@ func (s *Server) ocReadCtx(parentCtx context.Context, sess *term.Session, st *co
 	ctx, cancel := context.WithTimeout(parentCtx, convoReadLimit)
 	defer cancel()
 	interactive = interactive || mode == "older" || mode == "tail"
-	var await time.Duration
-	if interactive {
-		await = 2 * time.Second
-	}
-	res, err := sshx.Exec(ctx, sess.Client(), ocQueryCommand(st.log, mode, append([]string{st.sid}, args...)...), ocReadMax, sshx.ExecOptions{Interactive: interactive, AwaitSlot: await})
-	out := res.Out
+	out, err := s.ocExec(ctx, sess, st.log, mode, ocReadMax, interactive, append([]string{st.sid}, args...)...)
 	if err != nil {
 		return err
 	}

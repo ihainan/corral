@@ -1489,9 +1489,8 @@ func (b *OpenCodeBridge) registerPermission(conn *ocConnHandle, req ocPermission
 	if b.perms == nil || conn == nil {
 		return ""
 	}
-	req.ID = strings.TrimSpace(req.ID)
 	req.SessionID = strings.TrimSpace(req.SessionID)
-	if req.ID == "" || req.SessionID == "" || req.SessionID == "global" {
+	if strings.TrimSpace(req.ID) == "" || req.SessionID == "" || req.SessionID == "global" {
 		return ""
 	}
 	b.rememberSession(req.SessionID)
@@ -1543,9 +1542,8 @@ func (b *OpenCodeBridge) registerForm(conn *ocConnHandle, form ocFormInfo) strin
 	if b.perms == nil || conn == nil {
 		return ""
 	}
-	form.ID = strings.TrimSpace(form.ID)
 	form.SessionID = strings.TrimSpace(form.SessionID)
-	if form.ID == "" || form.SessionID == "" || form.SessionID == "global" {
+	if strings.TrimSpace(form.ID) == "" || form.SessionID == "" || form.SessionID == "global" {
 		return ""
 	}
 	if len(bytes.TrimSpace(form.Fields)) == 0 || !json.Valid(form.Fields) {
