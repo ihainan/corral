@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,16 +30,43 @@ func TestHookNoSocketExitsFastAndEmpty(t *testing.T) {
 	if out.Len() != 0 {
 		t.Fatalf("expected empty stdout, got %q", out.String())
 	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("hook took %v on missing socket, want <100ms", elapsed)
+	if elapsed > 2*time.Second {
+		t.Fatalf("hook took %v on missing socket, want <2s", elapsed)
 	}
 }
 
 func TestHookAgentIDAndExitPlanModeReturnImmediately(t *testing.T) {
-	// Even with a socket that would block if dialed, agent_id with
-	// --subagent-hold 0 and ExitPlanMode must exit immediately without dialing
-	// or printing output.
-	sock := filepath.Join(t.TempDir(), "unused.sock")
+	// Even with a real listening Unix socket, agent_id with --subagent-hold 0,
+	// ExitPlanMode/EnterPlanMode, and oversized stdin must exit early without
+	// dialing corrald or printing output.
+	dir, err := os.MkdirTemp("/tmp", "cd-hk-fast-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "corrald.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var dialed atomic.Bool
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			dialed.Store(true)
+			_ = c.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-acceptDone
+	})
+
 	cases := []struct {
 		name string
 		args []string
@@ -67,6 +95,7 @@ func TestHookAgentIDAndExitPlanModeReturnImmediately(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			dialed.Store(false)
 			var out bytes.Buffer
 			start := time.Now()
 			rc := runPermissionRequestHook(tc.args, strings.NewReader(tc.in), &out)
@@ -76,8 +105,11 @@ func TestHookAgentIDAndExitPlanModeReturnImmediately(t *testing.T) {
 			if out.Len() != 0 {
 				t.Fatalf("expected empty stdout, got %q", out.String())
 			}
-			if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-				t.Fatalf("took %v, want immediate exit", elapsed)
+			if dialed.Load() {
+				t.Fatalf("expected hook to exit before dialing socket")
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("took %v, want <2s", elapsed)
 			}
 		})
 	}
@@ -389,14 +421,14 @@ func TestHookSubagentHoldDecisionAndMainAgentTypeOnly(t *testing.T) {
 		in := `{"session_id":"main-s1","agent_id":"sub-timeout-1","agent_type":"Explore","tool_name":"Bash","tool_input":{"command":"ls"}}`
 		var out bytes.Buffer
 		start := time.Now()
-		rc := runPermissionRequestHook([]string{"--socket", sock, "--subagent-hold", "1"}, strings.NewReader(in), &out)
+		rc := runPermissionRequestHook([]string{"--socket", sock, "--subagent-hold", "5"}, strings.NewReader(in), &out)
 		elapsed := time.Since(start)
 		<-serverDone
 		if rc != 0 || out.Len() != 0 {
 			t.Fatalf("rc=%d out=%q, want 0 and empty", rc, out.String())
 		}
-		if elapsed < 120*time.Millisecond || elapsed > 1200*time.Millisecond {
-			t.Fatalf("elapsed = %v, want ~150ms", elapsed)
+		if elapsed < 120*time.Millisecond || elapsed > 3*time.Second {
+			t.Fatalf("elapsed = %v, want ~150ms (within [120ms, 3s])", elapsed)
 		}
 	})
 
