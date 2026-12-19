@@ -3473,64 +3473,6 @@ func sameWrappedText(a, b string) bool {
 	return false
 }
 
-// sameWrappedPrefix reports whether prefix matches a prefix of full up to
-// terminal soft-wrap differences (same rules as sameWrappedText).
-func sameWrappedPrefix(prefix, full string) bool {
-	if prefix == "" || full == "" {
-		return false
-	}
-	if strings.HasPrefix(full, prefix) {
-		return true
-	}
-	type pair struct{ i, j int }
-	const maxStates = 20000
-	visited := make(map[pair]struct{}, 64)
-	stack := []pair{{0, 0}}
-	for len(stack) > 0 {
-		if len(visited) >= maxStates {
-			return false
-		}
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		i, j := cur.i, cur.j
-		for i < len(prefix) && j < len(full) && prefix[i] != '\n' && full[j] != '\n' {
-			if prefix[i] != full[j] {
-				break
-			}
-			i++
-			j++
-		}
-		if i == len(prefix) {
-			return true
-		}
-		p := pair{i, j}
-		if _, seen := visited[p]; seen {
-			continue
-		}
-		visited[p] = struct{}{}
-		if i < len(prefix) && j < len(full) && prefix[i] == '\n' && full[j] == '\n' {
-			stack = append(stack, pair{i + 1, j + 1})
-			continue
-		}
-		if i < len(prefix) && j < len(full) && prefix[i] == full[j] {
-			stack = append(stack, pair{i + 1, j + 1})
-		}
-		if isSoftWrapNewline(prefix, i) {
-			stack = append(stack, pair{i + 1, j})
-			if j < len(full) && full[j] == ' ' {
-				stack = append(stack, pair{i + 1, j + 1})
-			}
-		}
-		if isSoftWrapNewline(full, j) {
-			stack = append(stack, pair{i, j + 1})
-			if i < len(prefix) && prefix[i] == ' ' {
-				stack = append(stack, pair{i + 1, j + 1})
-			}
-		}
-	}
-	return false
-}
-
 // MenuPromptSameFor reports whether initialScreen and liveScreen still show
 // the same prompt subject (and Claude semantic ContentHash when applicable).
 func MenuPromptSameFor(agent, initialScreen, liveScreen string) bool {

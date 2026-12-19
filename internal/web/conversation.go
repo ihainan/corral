@@ -6809,36 +6809,180 @@ check_claude_inst() {
   _itail=524288
   [ "$v2" = "1" ] && _itail=4194304
   tail -c "$_itail" "$instlog" 2>/dev/null | LC_ALL=C awk -v id="$instid" -v cx="$cx" -v v2="$v2" '
-    {
-      norm = $0
-      gsub(/[ \t]*:[ \t]*/, ":", norm)
-      if (cx == "1") {
-        if ((index(norm, "\"type\":\"function_call\"") > 0 || index(norm, "\"type\":\"custom_tool_call\"") > 0) && index(norm, "\"call_id\":\"" id "\"") > 0) {
-          seen = 1
-          interrupted = 0
-        } else if ((index(norm, "\"type\":\"function_call_output\"") > 0 || index(norm, "\"type\":\"custom_tool_call_output\"") > 0) && index(norm, "\"call_id\":\"" id "\"") > 0 && index($0, "Script running with cell ID ") == 0) {
-          answered = 1
-        } else if (v2 == "1" && seen && (index(norm, "\"type\":\"turn_aborted\"") > 0 || index(norm, "\"type\":\"task_complete\"") > 0 || index(norm, "\"type\":\"thread_rolled_back\"") > 0)) {
-          interrupted = 1
-        }
-      } else {
-        if (index(norm, "\"tool_use_id\":\"" id "\"") > 0) {
-          answered = 1
-        }
-        if ((index(norm, "\"type\":\"tool_use\"") > 0 || (v2 == "1" && index(norm, "\"type\":\"server_tool_use\"") > 0)) && index(norm, "\"id\":\"" id "\"") > 0) {
-          seen = 1
-          interrupted = 0
-        } else if (seen && index(norm, "Request interrupted by user") > 0) {
-          interrupted = 1
-        }
+function rmap(m, k) { for (k in m) delete m[k] }
+function rcx() { rmap(pend); rmap(c2c); rmap(w2c); rmap(eord); en=0 }
+function jstr(l, k, r, i, c, e, o) {
+ if (!match(l, "\"" k "\"[ \t]*:[ \t]*\"")) return ""
+ r=substr(l, RSTART+RLENGTH); e=0; o=""
+ for (i=1; i<=length(r); i++) {
+  c=substr(r, i, 1)
+  if (e) { o=o c; e=0 } else if (c=="\\") e=1; else if (c=="\"") return o; else o=o c
+ }
+ return ""
+}
+function estr(l, k, p, r, i, c, o) {
+ p=index(l, "\\\"" k "\\\":\\\""); if (p<=0) return ""
+ r=substr(l, p+length(k)+7); o=""
+ for (i=1; i<=length(r); i++) {
+  c=substr(r, i, 1); if (c=="\\" && substr(r, i+1, 1)=="\"") return o; o=o c
+ }
+ return ""
+}
+function cidof(l, p, r, i, c, o) {
+ p=index(l, "Script running with cell ID "); if (p<=0) return ""
+ r=substr(l, p+28); o=""
+ for (i=1; i<=length(r); i++) {
+  c=substr(r, i, 1)
+  if (c==" " || c=="\t" || c=="\r" || c=="\n" || c=="\"" || c=="\\") break
+  o=o c
+ }
+ return o
+}
+function scb(l, u, s, n, i, c, d, ad, q, e, b, ck, ev, bt, bi, bu, ht) {
+ if (!match(l, /"content"[ \t]*:[ \t]*\[/)) return 0
+ s=substr(l, RSTART+RLENGTH); n=length(s)
+ d=0; ad=1; q=0; e=0; ck=""; ev=0; bt=""; bi=""; bu=""; ht=0
+ for (i=1; i<=n; i++) {
+  c=substr(s, i, 1)
+  if (q) {
+   if (e) { if (d==1 && ad==1) b=b c; e=0 }
+   else if (c=="\\") e=1
+   else if (c=="\"") {
+    q=0
+    if (d==1 && ad==1) {
+     if (ev) { if (ck=="type") bt=b; else if (ck=="id") bi=b; else if (ck=="tool_use_id") bu=b; ev=0; ck="" }
+     else ck=b
+    }
+   } else if (d==1 && ad==1) b=b c
+  } else {
+   if (c=="\"") { q=1; e=0; b="" }
+   else if (c==":" && d==1 && ad==1 && ck!="") ev=1
+   else if (c=="," && d==1 && ad==1) { ev=0; ck="" }
+   else if (c=="{") {
+    if (d==0 && ad==1) { bt=""; bi=""; bu=""; ck=""; ev=0 }
+    else if (d==1 && ad==1) { ev=0; ck="" }
+    d++
+   } else if (c=="}") {
+    d--
+    if (d==0 && ad==1) {
+     if (u) {
+      if ((bt=="tool_result" || (length(bt)>12 && substr(bt, length(bt)-11)=="_tool_result")) && bu!="") {
+       ht=1; done[bu]=1; if (bu==id) answered=1
       }
+     } else {
+      if ((bt=="tool_use" || (v2=="1" && bt=="server_tool_use")) && bi!="") {
+       pend[bi]=1; if (bi==id) { seen=1; interrupted=0 }
+      } else if (length(bt)>12 && substr(bt, length(bt)-11)=="_tool_result" && bu!="") {
+       done[bu]=1; if (bu==id) answered=1
+      }
+     }
+     bt=""; bi=""; bu=""
     }
-    END {
-      if (answered || interrupted) exit 25
-      if (!seen) exit 26
-      exit 0
+   } else if (c=="[") { if (d==1 && ad==1) { ev=0; ck="" }; ad++ }
+   else if (c=="]") { ad--; if (ad==0) break }
+   else if (d==1 && ad==1 && ev && c!=" " && c!="\t") { ev=0; ck="" }
+  }
+ }
+ return ht
+}
+function cxex(nm) {
+ return (nm=="exec_command" || nm=="shell" || nm=="shell_command" || nm=="container.exec" || nm=="local_shell" || nm=="exec")
+}
+function ptop(l, n, i, c, nc, d, q, e, b, ck, ev, vb) {
+ tt=""; ts=""; tm=""; tc=""; n=length(l); d=0; q=0; e=0; ck=""; ev=0
+ for (i=1; i<=n; i++) {
+  c=substr(l, i, 1)
+  if (q) {
+   if (e) { if (d==1) b=b c; e=0 }
+   else if (c=="\\") e=1
+   else if (c=="\"") {
+    q=0
+    if (d==1) {
+     if (ev) { if (ck=="type") tt=b; ev=0; ck="" } else ck=b
     }
-  '
+   } else if (d==1) b=b c
+  } else {
+   if (d==0) { if (c==" " || c=="\t" || c=="\r") continue; if (c=="{") { d=1; continue }; return }
+   if (c=="\"") { q=1; e=0; b="" }
+   else if (c==":" && d==1 && ck!="") ev=1
+   else if (c=="," && d==1) { ev=0; ck="" }
+   else if (c=="{" || c=="[") { if (d==1) { ev=0; ck="" }; d++ }
+   else if (c=="}" || c=="]") { d--; if (d==0) break }
+   else if (d==1 && ev && c!=" " && c!="\t" && c!="\r") {
+    vb=c
+    while (i+1<=n) { nc=substr(l, i+1, 1); if (nc=="," || nc=="}" || nc==" " || nc=="\t" || nc=="\r") break; i++; vb=vb nc }
+    if (ck=="isSidechain") ts=vb; else if (ck=="isMeta") tm=vb; else if (ck=="isCompactSummary") tc=vb
+    ev=0; ck=""
+   }
+  }
+ }
+}
+{
+ ptop($0); norm=$0; gsub(/[ \t]*:[ \t]*/, ":", norm)
+ if (cx=="1") {
+  if (tt=="event_msg") {
+   if (index(norm, "\"type\":\"task_started\"")>0 || index(norm, "\"type\":\"user_message\"")>0) rcx()
+   else if (index(norm, "\"type\":\"turn_aborted\"")>0 || index(norm, "\"type\":\"task_complete\"")>0 || index(norm, "\"type\":\"thread_rolled_back\"")>0) {
+    if (v2=="1" && seen) interrupted=1; rcx()
+   } else if (index(norm, "\"type\":\"item_completed\"")>0) {
+    if (index(norm, "\"item\":{\"type\":\"UserMessage\"")>0) rcx()
+    else if (index(norm, "\"type\":\"CommandExecution\"")>0 && index(norm, "\"status\":\"in_progress\"")==0) {
+     for (ei=1; ei<=en; ei++) {
+      ec=eord[ei]; if ((ec in pend) && !(ec in done)) { done[ec]=1; if (ec==id) answered=1; break }
+     }
+    }
+   }
+  } else if (tt=="response_item") {
+   if (index(norm, "\"type\":\"function_call\"")>0 || index(norm, "\"type\":\"custom_tool_call\"")>0) {
+    cid=jstr($0, "call_id")
+    if (cid!="") {
+     cn=jstr($0, "name")
+     if (index(norm, "\"type\":\"function_call\"")>0 && cn=="wait") {
+      wc=estr(norm, "cell_id")
+      if (wc!="") { w2c[cid]=wc; if ((wc in c2c) && !(c2c[wc] in done)) next }
+     }
+     if (!(cid in pend) && cxex(cn)) eord[++en]=cid
+     pend[cid]=1; if (cid==id) { seen=1; interrupted=0 }
+    }
+   } else if (index(norm, "\"type\":\"function_call_output\"")>0) {
+    cid=jstr($0, "call_id")
+    if (cid!="") {
+     done[cid]=1; if (cid==id) answered=1
+     if (cid in w2c) {
+      wc=w2c[cid]
+      if (wc in c2c) {
+       ec=c2c[wc]
+       if (index($0, "Script running with cell ID ")>0) { nc=cidof($0); if (nc!="") c2c[nc]=ec }
+       else { done[ec]=1; if (ec==id) answered=1 }
+      }
+     }
+    }
+   } else if (index(norm, "\"type\":\"custom_tool_call_output\"")>0) {
+    cid=jstr($0, "call_id")
+    if (cid!="") {
+     if (index($0, "Script running with cell ID ")>0) { nc=cidof($0); if (nc!="") c2c[nc]=cid }
+     else { done[cid]=1; if (cid==id) answered=1 }
+    }
+   }
+  }
+ } else {
+  if (ts=="true" || tt=="progress") next
+  if (tt=="user") {
+   if (seen && index(norm, "Request interrupted by user")>0) interrupted=1
+   ht=0; if (index(norm, "tool_result")>0) ht=scb($0, 1)
+   if (!ht && tm!="true" && tc!="true") rmap(pend)
+  } else if (tt=="assistant") {
+   if (index(norm, "\"type\":\"tool_use\"")>0 || (v2=="1" && index(norm, "\"type\":\"server_tool_use\"")>0) || index(norm, "_tool_result\"")>0) scb($0, 0)
+  }
+ }
+}
+END {
+ for (k in done) delete pend[k]
+ if (answered || interrupted) exit 25
+ if (!seen || !(id in pend)) exit 26
+ for (k in pend) if (k!=id) exit 26
+ exit 0
+}'
   _irc=$?
   [ "$_irc" -eq 0 ] || exit "$_irc"
 }
@@ -8548,17 +8692,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	liveReplyDigest := b.Digest
 	codexDedupState := ""
 	semLogPath := ""
-	semPromptKind := ""
-	semPromptTool := ""
 	semInstanceID := ""
 	liveCodexCellID := ""
 	semChoiceLabel := ""
 	semToolName := ""
 	semCommand := ""
-	releasedSubagentID := ""
 	var semExpected *convo.PromptSemantic
 	var sshForceFallback bool
-	var sshVerifyFinal func(context.Context, []byte) *sshFinalRefusal
 	var sshVerifyFinalWithReader func(context.Context, func(context.Context) ([]byte, error)) ([]byte, error)
 	var v2SubmitRD convo.DialogReadiness
 	var ocBeforeTimeUpdated int64
@@ -8573,7 +8713,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			})
 			return
 		}
-		if s.screenMatchV2On() && (front.agent == "claude" || front.agent == "codex" || front.agent == "opencode") {
+		if !s.screenMatchV2On() {
+			ended.Done()
+			reason = errCodeApprovalTerminalOnly
+			writeApprovalTerminalOnly(w)
+			return
+		}
+		if front.agent == "claude" || front.agent == "codex" || front.agent == "opencode" {
 			sid := normalizeRealSID(front.sid)
 			logPath := strings.TrimSpace(front.log)
 			cachedSem, hasSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
@@ -9411,675 +9557,10 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				replyGateForLog = gate
 			}
 		} else {
-			useSem := false
-			semAvailable := front.agent == "claude" && (len(b.Keys) > 0 || text != "") && s.corraldSupportsSemanticGate(sess)
-			cachedSemEntry, hadSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
-			if semAvailable && hadSemCache && cachedSemEntry.sem != nil && cachedSemEntry.sem.TopClipped && !s.corraldSupportsSemanticGateFor(sess, true) {
-				semAvailable = false
-				sshForceFallback = true
-			}
-			if semAvailable && (convo.IsMenuDigitKeys(b.Keys) || (hadSemCache && cachedSemEntry.sem != nil && cachedSemEntry.sem.Scrolled)) && !s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify) {
-				semAvailable = false
-				sshForceFallback = true
-			}
-			if semAvailable {
-				if semEntry, hasSem := cachedSemEntry, hadSemCache; hasSem && semEntry.sem != nil {
-					useSem = true
-					semExpected = semEntry.sem
-					replyGateForLog = "sem"
-					replyPromptStruct = semEntry.sem
-					replyPromptRegion = semEntry.sem.RegionText
-					if semEntry.screenText != "" {
-						replyScreenText = semEntry.screenText
-						replyScreenFromCache = true
-						initialReplyScreen = semEntry.screenText
-					}
-					if exp := logExpectedFromSemEntry(semEntry); exp != nil {
-						replyLogExpected = exp
-					}
-					if semEntry.toolVersion != "" {
-						replyAgentVersion = semEntry.toolVersion
-					}
-					logPath := front.log
-					if logPath == "" {
-						logPath = semEntry.logPath
-					}
-					instID := semEntry.instanceID
-					instStatus := semEntry.instanceStatus
-					instToolName := semEntry.toolName
-					instToolInput := semEntry.toolInput
-					instToolCWD := semEntry.toolCWD
-					instToolVersion := semEntry.toolVersion
-					instMismatch := semEntry.contentMismatch
-					if strings.TrimSpace(semEntry.sem.AgentType) != "" || semEntry.releasedSubagentID != "" {
-						// Always re-verify released subagent records live right
-						// before sending keys so expired, consumed, ended, or newly
-						// ambiguous records are refused fail-closed.
-						fresh, relID := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, logPath, semEntry.sem)
-						instID = fresh.ID
-						instStatus = fresh.Status
-						releasedSubagentID = relID
-						instMismatch = false
-					} else if instStatus != convo.InstanceOK || instID == "" {
-						// If screen-time instance resolution was missing/unreadable/ambiguous,
-						// try one fresh log read before deciding to fail closed.
-						fresh, freshMismatch := s.verifyClaudePromptAgainstLogWithWant(ctx, sess, logPath, semEntry.sem, b.InstanceID)
-						instID = fresh.ID
-						instStatus = fresh.Status
-						instToolName = fresh.ToolName
-						instToolInput = fresh.ToolInput
-						instToolCWD = fresh.CWD
-						instToolVersion = fresh.Version
-						instMismatch = freshMismatch
-						if exp := logExpectedFromClaudeMatch(fresh); exp != nil {
-							replyLogExpected = exp
-						}
-						if fresh.Version != "" {
-							replyAgentVersion = fresh.Version
-						}
-					}
-					wantInst := s.normalizeInstanceID(b.InstanceID)
-					if wantInst != "" && instID != "" && wantInst != instID {
-						ended.Done()
-						reason = "instance_changed"
-						writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
-						return
-					}
-					if instStatus == convo.InstanceAnswered {
-						ended.Done()
-						reason = "already_answered"
-						writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
-						return
-					}
-					if releasedSubagentID == "" && (instMismatch || (instStatus == convo.InstanceOK && instToolName != "" && !convo.ClaudeToolInputMatchesPromptVersion(instToolName, instToolInput, instToolCWD, instToolVersion, semEntry.sem))) {
-						ended.Done()
-						reason = "prompt_content_mismatch"
-						writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
-							"detail":     "prompt_content_mismatch",
-							"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-						})
-						return
-					}
-					if instStatus != convo.InstanceOK || instID == "" {
-						ended.Done()
-						var detail string
-						switch instStatus {
-						case convo.InstanceAmbiguous:
-							detail = "multiple_candidates"
-						case convo.InstanceLogUnreadable:
-							detail = "log_unreadable"
-						default:
-							detail = "instance_not_found"
-						}
-						reason = detail
-						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
-						return
-					}
-					if s.corraldSemanticNeedsOwnDraftUpdate(sess) && convo.ClaudeAskHasOwnDraft(semEntry.sem, instToolName, instToolInput) {
-						ended.Done()
-						reason = "own_draft_corrald_outdated"
-						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to answer questions with a draft here, or answer in the terminal", map[string]any{
-							"detail":     "own_draft_corrald_outdated",
-							"message_zh": "这台主机上的辅助进程版本较旧，更新后才能在这里回答已有草稿的提问；现在请到终端里回答",
-						})
-						return
-					}
-					if convo.KeysHaveDigit(b.Keys) && !convo.IsMenuDigitKeys(b.Keys) {
-						ended.Done()
-						reason = "bad_request"
-						writeError(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone")
-						return
-					}
-					if convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(semEntry.sem) {
-						ended.Done()
-						reason = "state_changed"
-						writeError(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering")
-						return
-					}
-					if keysHasEnter(b.Keys) {
-						wantTarget, rerr := convo.ResolveSemanticEnterTarget(semEntry.sem, b.Keys, b.Choice)
-						if rerr != nil || wantTarget == "" {
-							ended.Done()
-							reason = "menu_unreadable"
-							writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
-							return
-						}
-						menuWant = wantTarget
-						semChoiceLabel = wantTarget
-					} else if convo.IsMenuDigitKeys(b.Keys) {
-						wantTarget, rerr := convo.ResolveSemanticDigitTarget(semEntry.sem, b.Keys, b.Choice)
-						if rerr != nil || wantTarget == "" {
-							ended.Done()
-							reason = "menu_unreadable"
-							writeError(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error())
-							return
-						}
-						semChoiceLabel = wantTarget
-					}
-					semInstanceID = instID
-					semLogPath = logPath
-					semToolName = instToolName
-					if len(instToolInput) > 0 {
-						if kind, primary, _ := convo.ClaudeToolInputDisplay(instToolName, instToolInput); kind == "run" && primary != "" {
-							semCommand = primary
-						}
-					}
-					semPromptKind = string(semEntry.sem.Kind)
-					semPromptTool = semEntry.sem.ToolName
-					gate = "sem:" + semEntry.sem.ContentHash + ":" + semEntry.sem.StateHash + ":" + hex.EncodeToString([]byte(instID))
-					if menuWant != "" {
-						gate += ":" + hex.EncodeToString([]byte(menuWant))
-					}
-				}
-			}
-			if !useSem {
-				wantInst := s.normalizeInstanceID(b.InstanceID)
-				if wantInst != "" {
-					if semAvailable && !hadSemCache {
-						ended.Done()
-						reason = "screen_cache_expired"
-						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "screen_cache_expired"})
-						return
-					}
-					if front.agent != "claude" {
-						ended.Done()
-						reason = "semantic_unavailable"
-						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": "semantic_unavailable"})
-						return
-					}
-				}
-				setFallbackPromptRefusal := func(sem *convo.PromptSemantic, liveScreen []byte) {
-					if len(liveScreen) > 0 {
-						replyScreenText = string(liveScreen)
-						replyScreenFromCache = false
-						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(liveScreen)
-					} else if sem != nil {
-						replyPromptStruct = sem
-						replyPromptRegion = sem.RegionText
-					}
-				}
-				verifyClaudeFallback := func(sem *convo.PromptSemantic, logPath string, cachedMismatch bool, liveScreen []byte) (string, bool) {
-					targetInst := wantInst
-					if targetInst == "" {
-						targetInst = semInstanceID
-					}
-					if sem == nil {
-						if targetInst != "" {
-							setFallbackPromptRefusal(nil, liveScreen)
-							ended.Done()
-							if s.claudeInstanceAlreadyAnsweredInLog(ctx, sess, logPath, targetInst) {
-								reason = "already_answered"
-								writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
-								return "", false
-							}
-							reason = "instance_not_found"
-							writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": "instance_not_found"})
-							return "", false
-						}
-						return "", true
-					}
-					if strings.TrimSpace(sem.AgentType) != "" {
-						match, relID := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, logPath, sem)
-						if match.Status != convo.InstanceOK {
-							setFallbackPromptRefusal(sem, liveScreen)
-							ended.Done()
-							detail := "instance_not_found"
-							if match.Status == convo.InstanceAmbiguous {
-								detail = "multiple_candidates"
-							}
-							reason = detail
-							writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
-							return "", false
-						}
-						if targetInst != "" && match.ID != targetInst {
-							setFallbackPromptRefusal(sem, liveScreen)
-							ended.Done()
-							reason = "instance_changed"
-							writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
-							return "", false
-						}
-						releasedSubagentID = relID
-						return match.ID, true
-					}
-					if cachedMismatch {
-						setFallbackPromptRefusal(sem, liveScreen)
-						ended.Done()
-						reason = "prompt_content_mismatch"
-						writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
-							"detail":     "prompt_content_mismatch",
-							"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-						})
-						return "", false
-					}
-					logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(ctx, sess, logPath, sem, targetInst)
-					if exp := logExpectedFromClaudeMatch(logMatch); exp != nil {
-						replyLogExpected = exp
-					}
-					if logMatch.Version != "" {
-						replyAgentVersion = logMatch.Version
-					}
-					if targetInst != "" && logMatch.ID != "" && logMatch.ID != targetInst {
-						setFallbackPromptRefusal(sem, liveScreen)
-						ended.Done()
-						reason = "instance_changed"
-						writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
-						return "", false
-					}
-					if mismatch {
-						setFallbackPromptRefusal(sem, liveScreen)
-						ended.Done()
-						reason = "prompt_content_mismatch"
-						writeErrorExtra(w, http.StatusConflict, "prompt_content_mismatch", "Card content does not match the command the agent is actually about to run. Check the terminal instead.", map[string]any{
-							"detail":     "prompt_content_mismatch",
-							"message_zh": "卡片内容与智能体实际要执行的命令不一致，请到终端查看",
-						})
-						return "", false
-					}
-					if logMatch.Status == convo.InstanceAnswered {
-						setFallbackPromptRefusal(sem, liveScreen)
-						ended.Done()
-						reason = "already_answered"
-						writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
-						return "", false
-					}
-					if logMatch.Status != convo.InstanceOK || (targetInst != "" && logMatch.ID == "") {
-						setFallbackPromptRefusal(sem, liveScreen)
-						ended.Done()
-						detail := "instance_not_found"
-						switch logMatch.Status {
-						case convo.InstanceAmbiguous:
-							detail = "multiple_candidates"
-						case convo.InstanceLogUnreadable:
-							detail = "log_unreadable"
-						}
-						reason = detail
-						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": detail})
-						return "", false
-					}
-					if logMatch.ToolName != "" {
-						semToolName = logMatch.ToolName
-					}
-					if len(logMatch.ToolInput) > 0 && !isQuestionToolName(logMatch.ToolName) {
-						if kind, primary, _ := convo.ClaudeToolInputDisplay(logMatch.ToolName, logMatch.ToolInput); kind == "run" && primary != "" {
-							semCommand = primary
-						}
-					}
-					return logMatch.ID, true
-				}
-				var verifiedLiveSem *convo.PromptSemantic
-				var verifiedLiveContentHash string
-				fallbackLogPath := front.log
-				verifiedInstance := false
-				if front.agent == "claude" && (!b.Fill || wantInst != "") {
-					if semEntry, hasSem := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest)); hasSem && semEntry.sem != nil {
-						if semEntry.screenText != "" && replyScreenText == "" {
-							replyScreenText = semEntry.screenText
-							replyScreenFromCache = true
-						}
-						if exp := logExpectedFromSemEntry(semEntry); exp != nil {
-							replyLogExpected = exp
-						}
-						if semEntry.toolVersion != "" && replyAgentVersion == "" {
-							replyAgentVersion = semEntry.toolVersion
-						}
-						if fallbackLogPath == "" {
-							fallbackLogPath = semEntry.logPath
-						}
-						resolvedID, ok := verifyClaudeFallback(semEntry.sem, fallbackLogPath, semEntry.contentMismatch, nil)
-						if !ok {
-							return
-						}
-						if resolvedID != "" {
-							semInstanceID = resolvedID
-							verifiedInstance = true
-						}
-					}
-				}
-				liveCodexCallID := ""
-				var initialCodexMatch convo.CodexInstanceMatch
-				if front.agent == "codex" {
-					wantCallID := s.normalizeInstanceID(b.InstanceID)
-					cxMatch, cxCellID := s.verifyCodexLiveCallWithCell(ctx, sess, b.Pane, front.log, wantCallID)
-					initialCodexMatch = cxMatch
-					switch cxMatch.Status {
-					case convo.InstanceAnswered:
-						if wantCallID != "" {
-							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
-							ended.Done()
-							reason = "already_answered"
-							writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
-							return
-						}
-					case convo.InstanceSuperseded:
-						if wantCallID != "" {
-							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
-							ended.Done()
-							reason = "instance_changed"
-							writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
-							return
-						}
-					case convo.InstanceOK:
-						if wantCallID != "" && cxMatch.CallID != wantCallID {
-							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
-							ended.Done()
-							reason = "instance_changed"
-							writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
-							return
-						}
-						liveCodexCallID = cxMatch.CallID
-						liveCodexCellID = cxCellID
-						semInstanceID = cxMatch.CallID
-						if cxMatch.Name != "" {
-							semToolName = cxMatch.Name
-						}
-						if cxMatch.Cmd != "" && !isQuestionToolName(cxMatch.Name) {
-							semCommand = cxMatch.Cmd
-						}
-					case convo.InstanceLogUnreadable:
-						// Unreadable or absent log: fall back strictly to exact digest matching.
-					default:
-						// Readable log returned InstanceAmbiguous or InstanceNotFound:
-						// never fall back to digest matching when the reply carried an instance_id.
-						if wantCallID != "" {
-							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
-							ended.Done()
-							reason = "instance_changed"
-							writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
-							return
-						}
-					}
-					if answer != nil && time.Since(answer.at) < answeredFor && semInstanceID != "" {
-						candState := codexDedupStateHash(replyScreenText, b.Keys, text)
-						if answer.repeats(b.Digest, s.dedupAgentSession(front.sid), semInstanceID, candState) {
-							ended.Done()
-							reason = "already_answered"
-							writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
-							return
-						}
-					}
-				}
-				gate = "reply:" + b.Digest
-				if front.agent == "claude" {
-					if cdGate, ok := s.countdowns.gate(b.Digest, time.Now()); ok {
-						gate = cdGate
-					}
-				} else if front.agent == "codex" {
-					gate = "c" + gate // (its title says it waits)
-					if s.codexPlanAsked(ctx, sess, b.Pane, socket, b.Digest) {
-						gate = "p" + gate[1:] // (but not for "Implement this plan?": its screen does — codexPlanAsked)
-					}
-				} else {
-					ended.Done()
-					reason = errCodeApprovalTerminalOnly
-					writeApprovalTerminalOnly(w)
-					return
-				}
-				replyGateForLog = gate
-				// Any approval/choice-menu Enter reply, single-digit reply, or Devin
-				// reply verifies the live screen before sending keys; Enter/Devin
-				// replies also carry the resolved target (name + scope) so every
-				// backend path (corrald, tmux, SSH fallback) verifies via convo.PressMenuEnter.
-				if (len(b.Keys) > 0 && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || (front.agent == "claude" && !b.Fill && (keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))))) || (front.agent == "claude" && b.Fill && wantInst != "") {
-					sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
-					res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-					scancel()
-					if isPaneMovedExit(err) {
-						ended.Done()
-						reason = "pane_moved"
-						writeError(w, http.StatusConflict, "pane_moved", "that pane no longer belongs to this tmux session")
-						return
-					}
-					if errors.Is(err, sshx.ErrBusy) {
-						ended.Done()
-						reason = "busy"
-						writeSSHChannelsBusy(w)
-						return
-					}
-					if err != nil {
-						ended.Done()
-						reason = "no_screen"
-						writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
-						return
-					}
-					replyScreenText = string(res.Out)
-					replyScreenFromCache = false
-					if front.agent == "claude" && ((!b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))) || (b.Fill && wantInst != "")) {
-						if wantInst == "" && !convo.KeysHaveOwnDraftClear(b.Keys) && isClaudeNonToolMenu(string(res.Out)) {
-							// Recognized non-tool Claude menu (trust, login, update,
-							// exit, /model): no pending tool_use; proceed with menu check.
-						} else if liveSem, parsed := convo.ParseClaudePromptSemantic(string(res.Out)); parsed {
-							if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(liveSem) {
-								setFallbackPromptRefusal(liveSem, res.Out)
-								ended.Done()
-								reason = "state_changed"
-								writeError(w, http.StatusConflict, "state_changed", "cursor is not on the custom input row; look again before answering")
-								return
-							}
-							resolvedID, ok := verifyClaudeFallback(liveSem, fallbackLogPath, false, res.Out)
-							if !ok {
-								return
-							}
-							verifiedLiveSem = liveSem
-							verifiedLiveContentHash = liveSem.ContentHash
-							if resolvedID != "" {
-								semInstanceID = resolvedID
-								verifiedInstance = true
-							}
-						} else if wantInst != "" {
-							setFallbackPromptRefusal(nil, res.Out)
-							ended.Done()
-							if s.claudeInstanceAlreadyAnsweredInLog(ctx, sess, fallbackLogPath, wantInst) {
-								reason = "already_answered"
-								writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
-								return
-							}
-							reason = "instance_not_found"
-							writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; answer in the terminal", map[string]any{"detail": "instance_not_found"})
-							return
-						} else {
-							setFallbackPromptRefusal(nil, res.Out)
-							ended.Done()
-							reason = "prompt_unverifiable"
-							writeHerdrReplyRefusal(w, &herdrReplyRefusal{
-								status: http.StatusConflict,
-								code:   "cannot_verify",
-								detail: "prompt_unverifiable",
-								msgEn:  "Cannot identify and verify the Claude Code prompt on this screen; check and answer in the terminal.",
-								msgZh:  "无法识别并核对当前屏幕上的 Claude Code 审批提示，请到终端查看并回复",
-							})
-							return
-						}
-					}
-					initialReplyScreen = string(res.Out)
-					normReqInstID := s.normalizeInstanceID(b.InstanceID)
-					if front.agent == "codex" && liveCodexCallID != "" && !convo.CodexPendingCallMatchesScreen(initialCodexMatch, initialReplyScreen) {
-						if wantCallID := normReqInstID; wantCallID != "" {
-							s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), wantCallID)
-							ended.Done()
-							reason = "instance_changed"
-							writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
-							return
-						}
-						liveCodexCallID = ""
-						semInstanceID = ""
-					}
-					wantTarget, liveDigest, code, msg, ok := s.replyMenuTargetForPane(sess.ID, b.Pane, front.agent, res.Out, b.Digest, b.Keys, b.Choice, normReqInstID, liveCodexCallID)
-					if !ok {
-						replyPromptRegion, replyPromptStruct = promptRegionOnlyFromScreen(res.Out)
-						ended.Done()
-						reason = code
-						status := http.StatusConflict
-						if code == "bad_request" {
-							status = http.StatusBadRequest
-						}
-						writeError(w, status, code, msg)
-						return
-					}
-					if front.agent == "codex" {
-						if liveDigest != "" {
-							liveReplyDigest = liveDigest
-						}
-						codexDedupState = codexDedupStateHash(initialReplyScreen, b.Keys, text)
-						if answer != nil && time.Since(answer.at) < answeredFor &&
-							(answer.repeats(b.Digest, s.dedupAgentSession(front.sid), semInstanceID, codexDedupState) || answer.repeats(liveReplyDigest, s.dedupAgentSession(front.sid), semInstanceID, codexDedupState)) {
-							ended.Done()
-							reason = "already_answered"
-							writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
-							return
-						}
-						if liveDigest != "" && liveDigest != b.Digest {
-							gate = replyGateWithDigest(gate, liveDigest)
-						}
-					}
-					if wantTarget != "" && (front.agent == "devin" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) {
-						menuWant = wantTarget
-						gate += ":" + hex.EncodeToString([]byte(wantTarget))
-					}
-					if front.agent == "codex" && !b.Fill && (keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys)) && (liveCodexCallID != "" || normReqInstID != "") {
-						expectedCodexID := normReqInstID
-						if expectedCodexID == "" {
-							expectedCodexID = liveCodexCallID
-						}
-						expectedCodexLog := front.log
-						expectedDigest := liveReplyDigest
-						if expectedDigest == "" {
-							expectedDigest = b.Digest
-						}
-						expectedInitScreen := initialReplyScreen
-						moved := keysHasEnter(b.Keys) && len(b.Keys) > 1
-						sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
-							replyScreenText = string(finalRaw)
-							replyScreenFromCache = false
-							cxFinal := s.verifyCodexLiveCall(vctx, sess, b.Pane, expectedCodexLog, expectedCodexID)
-							switch cxFinal.Status {
-							case convo.InstanceOK:
-								if cxFinal.CallID != expectedCodexID || !convo.CodexPendingCallMatchesScreen(cxFinal, string(finalRaw)) {
-									s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedCodexID)
-									return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
-								}
-							case convo.InstanceLogUnreadable:
-								_, finalDigest, _ := screenOf(finalRaw)
-								if !moved {
-									if finalDigest != expectedDigest {
-										return &sshFinalRefusal{Status: 10, Reason: "menu_changed", Screen: finalRaw}
-									}
-								} else if !codexCursorOnlyDiff(expectedInitScreen, string(finalRaw)) {
-									return &sshFinalRefusal{Status: 10, Reason: "menu_changed", Screen: finalRaw}
-								}
-							default:
-								s.codexScreens.invalidateCall(codexPaneKey(sess.ID, b.Pane), expectedCodexID)
-								return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
-							}
-							return nil
-						}
-					}
-				}
-				if front.agent == "claude" && wantInst != "" && !verifiedInstance {
-					ended.Done()
-					detail := "instance_not_found"
-					if !hadSemCache {
-						detail = "screen_cache_expired"
-					}
-					reason = detail
-					writeErrorExtra(w, http.StatusConflict, "cannot_verify", "cannot confirm this is still the same prompt; refresh or answer in the terminal", map[string]any{"detail": detail})
-					return
-				}
-				if front.agent == "claude" && ((!b.Fill && (b.Text != "" || keysHasEnter(b.Keys) || convo.IsMenuDigitKeys(b.Keys) || keysHasSpace(b.Keys) || convo.KeysHaveOwnDraftClear(b.Keys))) || (b.Fill && wantInst != "")) && verifiedInstance {
-					if s.corraldSemanticNeedsOwnDraftUpdate(sess) && convo.ClaudeAskHasOwnDraft(verifiedLiveSem, semToolName, nil) {
-						ended.Done()
-						reason = "own_draft_corrald_outdated"
-						writeErrorExtra(w, http.StatusConflict, "cannot_verify", "the corrald agent on this host is outdated; update it to answer questions with a draft here, or answer in the terminal", map[string]any{
-							"detail":     "own_draft_corrald_outdated",
-							"message_zh": "这台主机上的辅助进程版本较旧，更新后才能在这里回答已有草稿的提问；现在请到终端里回答",
-						})
-						return
-					}
-					canUpgradeToSem := semAvailable && verifiedLiveSem != nil &&
-						(!verifiedLiveSem.TopClipped || s.corraldSupportsSemanticGateFor(sess, true)) &&
-						(!verifiedLiveSem.Scrolled || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyMenuVerify)) &&
-						(!convo.KeysHaveOwnDraftClear(b.Keys) || s.corraldHasPaneAnswerFeature(sess, proto.FeatureReplyOwnDraft))
-					if canUpgradeToSem {
-						semExpected = verifiedLiveSem
-						semLogPath = fallbackLogPath
-						semPromptKind = string(verifiedLiveSem.Kind)
-						semPromptTool = verifiedLiveSem.ToolName
-						replyPromptStruct = verifiedLiveSem
-						replyPromptRegion = verifiedLiveSem.RegionText
-						gate = "sem:" + verifiedLiveSem.ContentHash + ":" + verifiedLiveSem.StateHash + ":" + hex.EncodeToString([]byte(semInstanceID))
-						if keysHasEnter(b.Keys) && menuWant != "" {
-							gate += ":" + hex.EncodeToString([]byte(menuWant))
-						}
-						replyGateForLog = "sem"
-					} else {
-						semLogPath = fallbackLogPath
-						expectedInstID := semInstanceID
-						expectedContentHash := verifiedLiveContentHash
-						expectedLiveSem := verifiedLiveSem
-						expectedLogPath := fallbackLogPath
-						sshVerifyFinal = func(vctx context.Context, finalRaw []byte) *sshFinalRefusal {
-							replyScreenText = string(finalRaw)
-							replyScreenFromCache = false
-							finalSem, parsed := convo.ParseClaudePromptSemantic(string(finalRaw))
-							if !parsed {
-								if expectedInstID != "" && s.claudeInstanceAlreadyAnsweredInLog(vctx, sess, expectedLogPath, expectedInstID) {
-									return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
-								}
-								return &sshFinalRefusal{Status: 11, Reason: "instance_not_found", Screen: finalRaw}
-							}
-							if strings.TrimSpace(finalSem.AgentType) != "" {
-								match, _ := s.resolveClaudeScreenInstance(vctx, sess, b.Pane, expectedLogPath, finalSem)
-								if match.Status != convo.InstanceOK {
-									detail := "instance_not_found"
-									if match.Status == convo.InstanceAmbiguous {
-										detail = "multiple_candidates"
-									}
-									return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
-								}
-								if expectedInstID != "" && match.ID != expectedInstID {
-									return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
-								}
-							} else {
-								logMatch, mismatch := s.verifyClaudePromptAgainstLogWithWant(vctx, sess, expectedLogPath, finalSem, expectedInstID)
-								if exp := logExpectedFromClaudeMatch(logMatch); exp != nil {
-									replyLogExpected = exp
-								}
-								if logMatch.Version != "" {
-									replyAgentVersion = logMatch.Version
-								}
-								if expectedInstID != "" && logMatch.ID != "" && logMatch.ID != expectedInstID {
-									return &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
-								}
-								if mismatch {
-									return &sshFinalRefusal{Status: 10, Reason: "prompt_content_mismatch", Screen: finalRaw}
-								}
-								if logMatch.Status == convo.InstanceAnswered {
-									return &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
-								}
-								if logMatch.Status != convo.InstanceOK || (expectedInstID != "" && logMatch.ID == "") {
-									detail := "instance_not_found"
-									switch logMatch.Status {
-									case convo.InstanceAmbiguous:
-										detail = "multiple_candidates"
-									case convo.InstanceLogUnreadable:
-										detail = "log_unreadable"
-									}
-									return &sshFinalRefusal{Status: 11, Reason: detail, Screen: finalRaw}
-								}
-							}
-							if expectedContentHash != "" && finalSem.ContentHash != expectedContentHash {
-								if expectedLiveSem == nil || !convo.SameSemanticPromptAcrossScroll(expectedLiveSem, finalSem) {
-									return &sshFinalRefusal{Status: 10, Reason: "prompt_changed", Screen: finalRaw}
-								}
-							}
-							if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && !convo.IsSemanticCursorOnOwnRow(finalSem) {
-								return &sshFinalRefusal{Status: 10, Reason: "state_changed", Screen: finalRaw}
-							}
-							return nil
-						}
-					}
-				}
-			}
-			replyGateForLog = gate
+			ended.Done()
+			reason = errCodeApprovalTerminalOnly
+			writeApprovalTerminalOnly(w)
+			return
 		}
 	case front.agent == "devin" && what == "send":
 		// (Devin CLI: verify its input box is present, idle (not working), and
@@ -10533,12 +10014,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			InitialScreen:               initialReplyScreen,
 			InstanceID:                  semInstanceID,
 			LogPath:                     semLogPath,
-			PromptKind:                  semPromptKind,
-			PromptTool:                  semPromptTool,
 			RefusalOut:                  &refusalMeta,
 			LogCursorOut:                &corraldLogCursor,
 			ForceSSH:                    sshForceFallback,
-			VerifyFinalScreen:           sshVerifyFinal,
 			VerifyFinalScreenWithReader: sshVerifyFinalWithReader,
 		})
 	}
@@ -10561,41 +10039,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			}
 		}
 	}
-	if strings.HasPrefix(gate, "sem:") {
-		// Defer lock release until after any single allowed 0-key retry.
-		outBytes, err = runOnce(nil)
-		var firstExit *sshx.ExitError
-		canRetry := err != nil && !errors.Is(err, gw.ErrUnknownResult) &&
-			(refusalMeta == nil || (refusalMeta.KeysSent == 0 && !refusalMeta.Retried)) &&
-			errors.As(err, &firstExit) && (firstExit.Status == 10 || firstExit.Status == 21) &&
-			(refusalMeta == nil || (refusalMeta.Reason != "already_answered" && refusalMeta.Reason != "instance_changed" && refusalMeta.Reason != "prompt_content_mismatch" && refusalMeta.Reason != "multiple_candidates" && refusalMeta.Reason != "log_unreadable" && refusalMeta.Reason != "instance_not_found"))
-		if canRetry && semExpected != nil && semInstanceID != "" {
-			// Re-verify instance + semantic state before retrying ONCE (strictly 0 keys sent).
-			instMatch, _ := s.resolveClaudeScreenInstance(ctx, sess, b.Pane, semLogPath, semExpected)
-			if instMatch.Status == convo.InstanceOK && instMatch.ID == semInstanceID {
-				var retryScreen []byte
-				{
-					sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
-					res, err := sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-					scancel()
-					if err == nil {
-						retryScreen = res.Out
-						replyScreenText = string(retryScreen)
-						replyScreenFromCache = false
-					}
-				}
-				if len(retryScreen) > 0 {
-					if liveSem, ok := convo.ParseClaudePromptSemantic(string(retryScreen)); ok &&
-						liveSem.ContentHash == semExpected.ContentHash && liveSem.StateHash == semExpected.StateHash {
-						outBytes, err = runOnce(nil)
-					}
-				}
-			}
-		}
-		done()
-	} else {
-		outBytes, err = runOnce(done)
-	}
+	outBytes, err = runOnce(done)
 	if refusalMeta != nil {
 		if refusalMeta.Stage != "" {
 			replyStage = refusalMeta.Stage
@@ -10624,9 +10068,6 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				replyAgentVersion = refusalMeta.LogExpected.Version
 			}
 		}
-	}
-	if releasedSubagentID != "" && (err == nil || replyKeysSent > 0 || errors.Is(err, gw.ErrUnknownResult)) {
-		s.permHooks.consumeReleasedSubagent(sess.OwnerID, sess.HostID, releasedSubagentID)
 	}
 	var exitErr *sshx.ExitError
 	switch {
@@ -10824,6 +10265,14 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			return
 		}
 		writeError(w, http.StatusConflict, "cannot_verify", "the host cannot check the screen (no sha256sum): answer in the terminal")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == 25:
+		reason = "already_answered"
+		writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
+		return
+	case errors.As(err, &exitErr) && exitErr.Status == 26:
+		reason = "instance_changed"
+		writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
 		return
 	default:
 		outcome = "unknown" // (typed in part, or all of it but Enter, or it is not known)

@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -134,8 +133,8 @@ func TestStartupTrustClaude21346EndToEnd(t *testing.T) {
 		}
 	}
 
-	// End-to-end herdr reply with foreground Claude process verified by /proc
-	// identity (NO sessions/<pid>.json file yet) vs spoofed cat/less/shell pane.
+	// Under Phase 6 ScreenMatch V2 (default-on), zero-ID startup trust menus
+	// fail closed to approval_readonly=true / 409 approval_terminal_only (0 keys sent).
 	h := newHarness(t)
 	admin := h.admin()
 	hd := newFakeHerdr(t)
@@ -151,246 +150,21 @@ func TestStartupTrustClaude21346EndToEnd(t *testing.T) {
 		hp, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
 		return ok && hp.Agent == "claude"
 	})
-
-	var probeMode atomic.Int32
-	notifyTimingMu.Lock()
-	prevProbe := herdrReplyProbeHook
-	// probeMode:
-	//   0 = brand-new foreground Claude WITHOUT sessions/<pid>.json (fgClaude == nil, fgClaudeNoSess != nil)
-	//   1 = spoofed foreground program (cat/less/shell): NO foreground Claude process (both nil)
-	//   2 = non-/proc host (macOS/BSD): probe.noProc == true
-	//   3 = foreground Claude present on 1st probe, exits before final Enter re-check
-	var probeCalls atomic.Int32
-	herdrReplyProbeHook = func(_ context.Context, _ *term.Session, sock, pane, _ string, _ int) (herdrClaudeProbeResult, bool) {
-		n := probeCalls.Add(1)
-		switch probeMode.Load() {
-		case 1:
-			return herdrClaudeProbeResult{probed: true, scanAt: time.Now(), bootID: "11111111-1111-4111-8111-111111111111"}, true
-		case 2:
-			return herdrClaudeProbeResult{probed: true, noProc: true, scanAt: time.Now()}, true
-		case 3:
-			if n == 1 {
-				return herdrClaudeProbeResult{
-					probed:         true,
-					scanAt:         time.Now(),
-					bootID:         "11111111-1111-4111-8111-111111111111",
-					fgClaudeNoSess: &convoProc{pid: 2407724, start: 99001, fg: true, agent: "claude", herdrPane: pane, herdrSocket: sock},
-				}, true
-			}
-			return herdrClaudeProbeResult{probed: true, scanAt: time.Now(), bootID: "11111111-1111-4111-8111-111111111111"}, true
-		default:
-			return herdrClaudeProbeResult{
-				probed:         true,
-				scanAt:         time.Now(),
-				bootID:         "11111111-1111-4111-8111-111111111111",
-				fgClaudeNoSess: &convoProc{pid: 2407724, start: 99001, fg: true, agent: "claude", herdrPane: pane, herdrSocket: sock},
-			}, true
-		}
-	}
-	notifyTimingMu.Unlock()
-	t.Cleanup(func() {
-		notifyTimingMu.Lock()
-		herdrReplyProbeHook = prevProbe
-		notifyTimingMu.Unlock()
-	})
-
-	claudeMoved := strings.Replace(
-		strings.Replace(claudeNew, " ❯ No, exit", "   No, exit", 1),
-		"   Yes, I trust this folder", " ❯ Yes, I trust this folder", 1,
-	)
-
-	// Case 0 (Review2 P1): foreground program is cat/less/shell showing a spoofed
-	// Claude trust screen -> MUST refuse 409 cannot_verify / no_claude_process and send 0 keys!
-	probeMode.Store(1)
 	hd.setScreen(claudeNew)
-	digSpoof, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rSpoof := admin.do("POST", base+"reply", map[string]any{
-		"digest": digSpoof,
+	scr := admin.do("GET", base+"screen", nil)
+	mustStatus(t, scr, http.StatusOK, "claude startup trust screen")
+	if scr.json()["approval_readonly"] != true {
+		t.Fatalf("zero-ID startup trust screen must degrade to approval_readonly=true, got %+v", scr.json())
+	}
+	dig, _ := scr.json()["digest"].(string)
+	r := admin.do("POST", base+"reply", map[string]any{
+		"digest": dig,
 		"keys":   []string{"down", "enter"},
 		"choice": "Yes, I trust this folder",
 	})
-	mustBilingualRefusal(t, rSpoof, "cannot_verify", "no_claude_process")
-	if len(hd.typed()) != 0 {
-		t.Fatalf("spoofed trust screen under cat/less/shell must send 0 keys, got %v", hd.typed())
-	}
-
-	// Case 0b (Review2 P1, non-/proc host fail-closed): macOS/BSD without pane.process_info
-	// or with cat/zsh in foreground -> MUST refuse; with claude in pane.process_info -> succeeds.
-	probeMode.Store(2)
-	rNoProcNoInfo := admin.do("POST", base+"reply", map[string]any{
-		"digest": digSpoof,
-		"keys":   []string{"down", "enter"},
-		"choice": "Yes, I trust this folder",
-	})
-	mustBilingualRefusal(t, rNoProcNoInfo, "cannot_verify", "no_claude_process")
-	hd.mu.Lock()
-	hd.procInfo = map[string]herdr.PaneProcessInfoResult{
-		"w1:p1": {
-			PaneID: "w1:p1",
-			ForegroundProcesses: []herdr.ProcessEntry{
-				{PID: 5501, Name: "cat", Argv: []string{"cat", "claude-trust.txt"}},
-			},
-		},
-	}
-	hd.mu.Unlock()
-	rNoProcCat := admin.do("POST", base+"reply", map[string]any{
-		"digest": digSpoof,
-		"keys":   []string{"down", "enter"},
-		"choice": "Yes, I trust this folder",
-	})
-	mustBilingualRefusal(t, rNoProcCat, "cannot_verify", "no_claude_process")
-	if len(hd.typed()) != 0 {
-		t.Fatalf("non-/proc host with cat in foreground must send 0 keys, got %v", hd.typed())
-	}
-	hd.mu.Lock()
-	hd.procInfo = map[string]herdr.PaneProcessInfoResult{
-		"w1:p1": {
-			PaneID: "w1:p1",
-			ForegroundProcesses: []herdr.ProcessEntry{
-				{PID: 5502, Name: "claude", Argv: []string{"claude"}},
-			},
-		},
-	}
-	hd.onKeys = func(keys []any) {
-		if len(keys) == 1 && keys[0] == "down" {
-			hd.screen = claudeMoved
-		}
-	}
-	hd.mu.Unlock()
-	claudeNoProc := strings.Replace(claudeNew, "/home/user/proj", "/home/user/proj-mac", 1)
-	claudeNoProcMoved := strings.Replace(claudeMoved, "/home/user/proj", "/home/user/proj-mac", 1)
-	hd.setScreen(claudeNoProc)
-	hd.mu.Lock()
-	hd.onKeys = func(keys []any) {
-		if len(keys) == 1 && keys[0] == "down" {
-			hd.screen = claudeNoProcMoved
-		}
-	}
-	hd.mu.Unlock()
-	digMac, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rNoProcOK := admin.do("POST", base+"reply", map[string]any{
-		"digest": digMac,
-		"keys":   []string{"down", "enter"},
-		"choice": "Yes, I trust this folder",
-	})
-	mustStatus(t, rNoProcOK, http.StatusOK, "non-/proc host with verified foreground claude via pane.process_info must succeed")
-
-	// Case 1: Linux /proc foreground Claude WITHOUT session file, cursor moves to
-	// "Yes, I trust this folder" on "down" -> verified Enter succeeds (200).
-	probeMode.Store(0)
-	hd.mu.Lock()
-	hd.sent = nil
-	hd.procInfo = nil
-	hd.onKeys = func(keys []any) {
-		if len(keys) == 1 && keys[0] == "down" {
-			hd.screen = claudeMoved
-		}
-	}
-	hd.mu.Unlock()
-	hd.setScreen(claudeNew)
-	dig1, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rOK := admin.do("POST", base+"reply", map[string]any{
-		"digest": dig1,
-		"keys":   []string{"down", "enter"},
-		"choice": "Yes, I trust this folder",
-	})
-	mustStatus(t, rOK, http.StatusOK, "Claude 2.1.346 trust reply must succeed with foreground Claude process and no session file")
-	typed := hd.typed()
-	if len(typed) != 2 {
-		t.Fatalf("expected 2 send_keys calls (down, then verified enter), got %v", typed)
-	}
-
-	// Case 1b (Review2 P1): foreground Claude exits between Down and Enter ->
-	// final re-verification MUST refuse and NEVER send Enter!
-	probeMode.Store(3)
-	probeCalls.Store(0)
-	claudeExitRace := strings.Replace(claudeNew, "/home/user/proj", "/home/user/proj-exit", 1)
-	claudeExitRaceMoved := strings.Replace(claudeMoved, "/home/user/proj", "/home/user/proj-exit", 1)
-	hd.setScreen(claudeExitRace)
-	hd.mu.Lock()
-	hd.sent = nil
-	hd.onKeys = func(keys []any) {
-		if len(keys) == 1 && keys[0] == "down" {
-			hd.screen = claudeExitRaceMoved
-		}
-	}
-	hd.mu.Unlock()
-	digExitRace, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rExitRace := admin.do("POST", base+"reply", map[string]any{
-		"digest": digExitRace,
-		"keys":   []string{"down", "enter"},
-		"choice": "Yes, I trust this folder",
-	})
-	mustBilingualRefusal(t, rExitRace, "cannot_verify", "instance_changed")
-	for _, call := range hd.typed() {
-		if ks, ok := call["keys"].([]any); ok {
-			for _, k := range ks {
-				if k == "enter" {
-					t.Fatalf("MUST NOT send enter when foreground Claude exited before final check: %v", hd.typed())
-				}
-			}
-		}
-	}
-
-	// Case 1c (Review2 P2 #5): Legacy Claude trust prompt ("Do you trust the files
-	// in this folder?" + "1. Yes, proceed" / "2. No, exit") succeeds at startup.
-	probeMode.Store(0)
-	hd.mu.Lock()
-	hd.sent = nil
-	hd.onKeys = nil
-	hd.mu.Unlock()
-	hd.setScreen(claudeLegacyYesProceed)
-	digLegacy, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rLegacy := admin.do("POST", base+"reply", map[string]any{
-		"digest": digLegacy,
-		"keys":   []string{"enter"},
-		"choice": "Yes, proceed",
-	})
-	mustStatus(t, rLegacy, http.StatusOK, "legacy Claude trust prompt with Yes, proceed must succeed at startup")
-
-	// Case 2: cursor fails to move (stays on "No, exit") -> MUST refuse 409 menu_changed and NEVER send enter!
-	hd.setScreen(claudeNew)
-	hd.mu.Lock()
-	hd.sent = nil
-	hd.onKeys = nil
-	hd.mu.Unlock()
-	// Reset answered lock by using a slightly different workspace path.
-	claudeNew2 := strings.Replace(claudeNew, "/home/user/proj", "/home/user/proj2", 1)
-	hd.setScreen(claudeNew2)
-	dig2, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rStuck := admin.do("POST", base+"reply", map[string]any{
-		"digest": dig2,
-		"keys":   []string{"down", "enter"},
-		"choice": "Yes, I trust this folder",
-	})
-	if rStuck.Status != http.StatusConflict || rStuck.code() != "menu_changed" {
-		t.Fatalf("stuck cursor on No, exit = (%d, %q, %s), want (409, menu_changed)", rStuck.Status, rStuck.code(), rStuck.Body)
-	}
-	for _, call := range hd.typed() {
-		if ks, ok := call["keys"].([]any); ok {
-			for _, k := range ks {
-				if k == "enter" {
-					t.Fatalf("MUST NOT send enter when cursor stayed on No, exit: %v", hd.typed())
-				}
-			}
-		}
-	}
-
-	// Case 3: real tool approval STILL refuses 409 cannot_verify / no_claude_process
-	// even when fgClaudeNoSess is present (tool approvals still require sessions/<pid>.json + pending tool_use)!
-	hd.setScreen(claudeApproval)
-	hd.mu.Lock()
-	hd.sent = nil
-	hd.mu.Unlock()
-	digApp, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rApp := admin.do("POST", base+"reply", map[string]any{
-		"digest": digApp,
-		"keys":   []string{"enter"},
-		"choice": "Yes",
-	})
-	mustBilingualRefusal(t, rApp, "cannot_verify", "no_claude_process")
-	if len(hd.typed()) != 0 {
-		t.Fatalf("tool approval without sessionful Claude process must send 0 keys, got %v", hd.typed())
+	mustStatus(t, r, http.StatusConflict, "zero-ID startup trust reply must fail closed")
+	if r.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+		t.Fatalf("got code=%q typed=%v, want %s with 0 keys", r.code(), hd.typed(), errCodeApprovalTerminalOnly)
 	}
 }
 
@@ -509,7 +283,7 @@ func TestClaudeForegroundProcessIdentityVerification(t *testing.T) {
 		"keys":   []string{"down", "enter"},
 		"choice": "Yes, I trust this folder",
 	})
-	mustBilingualRefusal(t, rUnk, "cannot_verify", "no_claude_process")
+	mustBilingualRefusal(t, rUnk, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 	if len(hd.typed()) != 0 {
 		t.Fatalf("unknown-agent pane with cat displaying trust prompt must send 0 keys, got %v", hd.typed())
 	}
@@ -709,30 +483,9 @@ func TestClaudeForegroundProbeShellAndGoAlignment(t *testing.T) {
 }
 
 func TestStartupTrustCodex0177And0172EndToEnd(t *testing.T) {
-	prevPause := convo.MenuEnterRepaintPause
-	convo.MenuEnterRepaintPause = 0
-	t.Cleanup(func() { convo.MenuEnterRepaintPause = prevPause })
-
 	codex0177 := readTrustFixture(t, "codex-0.177-trust.txt")
 	codex0172 := readTrustFixture(t, "codex-0.172-trust.txt")
 	codexUpdate := readTrustFixture(t, "codex-0.172-update.txt")
-
-	for name, scr := range map[string]string{
-		"codex-0.177-trust":  codex0177,
-		"codex-0.172-trust":  codex0172,
-		"codex-0.172-update": codexUpdate,
-	} {
-		if !isStartupPromptScreen("codex", scr) {
-			t.Fatalf("isStartupPromptScreen(%s) = false, want true", name)
-		}
-		w := waitQuestionFor("codex", scr)
-		if w.kind != waitKindConfirm {
-			t.Fatalf("waitQuestionFor(%s) = %+v, want waitKindConfirm", name, w)
-		}
-		if strings.Contains(name, "trust") && w.questionZh != "你信任这个文件夹吗？" {
-			t.Fatalf("waitQuestionFor(%s).questionZh = %q, want 你信任这个文件夹吗？", name, w.questionZh)
-		}
-	}
 
 	h := newHarness(t)
 	admin := h.admin()
@@ -750,59 +503,33 @@ func TestStartupTrustCodex0177And0172EndToEnd(t *testing.T) {
 		return ok && hp.Agent == "codex"
 	})
 
-	// 1. Codex 0.177.3: Enter on option 1 ("Trust and continue") succeeds (200).
-	hd.setScreen(codex0177)
-	dig1, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	r1 := admin.do("POST", base+"reply", map[string]any{
-		"digest": dig1,
-		"keys":   []string{"enter"},
-		"choice": "Trust and continue",
-	})
-	mustStatus(t, r1, http.StatusOK, "Codex 0.177.3 trust option 1 must succeed")
-
-	// 2. Codex 0.177.3: down+enter on option 2 ("Back to Agent Command Center") succeeds when cursor moves.
-	codex0177Alt := strings.Replace(codex0177, "/home/user/proj", "/home/user/proj2", 1)
-	codex0177AltAt2 := strings.Replace(
-		strings.Replace(codex0177Alt, "› 1. Trust and continue", "  1. Trust and continue", 1),
-		"  2. Back to Agent Command Center", "› 2. Back to Agent Command Center", 1,
-	)
-	hd.setScreen(codex0177Alt)
-	hd.mu.Lock()
-	hd.onKeys = func(keys []any) {
-		if len(keys) == 1 && keys[0] == "down" {
-			hd.screen = codex0177AltAt2
+	// Under Phase 6 ScreenMatch V2 (default-on), zero-ID Codex startup trust
+	// and update dialogs fail closed to terminal-only (0 keys sent).
+	for name, scrText := range map[string]string{
+		"codex-0.177.3": codex0177,
+		"codex-0.172":   codex0172,
+		"codex-update":  codexUpdate,
+	} {
+		hd.setScreen(scrText)
+		scr := admin.do("GET", base+"screen", nil)
+		mustStatus(t, scr, http.StatusOK, name+" screen")
+		if scr.json()["approval_readonly"] != true {
+			t.Fatalf("%s: expected approval_readonly=true, got %+v", name, scr.json())
+		}
+		dig, _ := scr.json()["digest"].(string)
+		rep := admin.do("POST", base+"reply", map[string]any{
+			"digest": dig,
+			"keys":   []string{"enter"},
+			"choice": "Trust and continue",
+		})
+		mustStatus(t, rep, http.StatusConflict, name+" reply must fail closed")
+		if rep.code() != errCodeApprovalTerminalOnly {
+			t.Fatalf("%s: code=%q want %s", name, rep.code(), errCodeApprovalTerminalOnly)
 		}
 	}
-	hd.mu.Unlock()
-	dig2, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	r2 := admin.do("POST", base+"reply", map[string]any{
-		"digest": dig2,
-		"keys":   []string{"down", "enter"},
-		"choice": "Back to Agent Command Center",
-	})
-	mustStatus(t, r2, http.StatusOK, "Codex 0.177.3 option 2 must succeed after verified move")
-
-	// 3. Codex 0.172 trust & update still succeed.
-	hd.mu.Lock()
-	hd.onKeys = nil
-	hd.mu.Unlock()
-	hd.setScreen(codex0172)
-	dig3, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	r3 := admin.do("POST", base+"reply", map[string]any{
-		"digest": dig3,
-		"keys":   []string{"enter"},
-		"choice": "Trust and continue",
-	})
-	mustStatus(t, r3, http.StatusOK, "Codex 0.172 trust must still succeed")
-
-	hd.setScreen(codexUpdate)
-	dig4, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	r4 := admin.do("POST", base+"reply", map[string]any{
-		"digest": dig4,
-		"keys":   []string{"enter"},
-		"choice": "Update now (runs `npm install -g @openai/codex`)",
-	})
-	mustStatus(t, r4, http.StatusOK, "Codex 0.172 update must still succeed")
+	if len(hd.typed()) != 0 {
+		t.Fatalf("zero-ID Codex startup trust dialogs must send 0 keys, got %v", hd.typed())
+	}
 }
 
 func TestStartupNonToolPromptsAllFiveAgents(t *testing.T) {

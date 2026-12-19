@@ -222,30 +222,27 @@ func TestRound3Item6And9_DefaultOffVsEnabledVerbatimEndToEndReply(t *testing.T) 
 		inst, _ := sr.json()["instance_id"].(string)
 
 		if !enabled {
-			if inst != "x" {
-				t.Fatalf("default-off screen instance_id = %q, want trimmed \"x\"", inst)
+			// Phase 6: ScreenMatchV2 is on by default, so verbatim call_id is
+			// preserved even when CORRAL_APPROVAL_RECEIPTS=off, while receipt
+			// DB writes and background log polls remain disabled.
+			if inst != " x " {
+				t.Fatalf("receipts-off V2 screen instance_id = %q, want verbatim \" x \"", inst)
 			}
-			readsBeforeReply := logReads.Load()
 			rr := admin.do("POST", base+"reply", map[string]any{
 				"digest":      dig,
 				"instance_id": " x ",
 				"keys":        []string{"enter"},
 				"choice":      "Yes, proceed (y)",
 			})
-			mustStatus(t, rr, http.StatusOK, "default-off reply accepts trimmed call_id")
+			mustStatus(t, rr, http.StatusOK, "receipts-off V2 reply succeeds with verbatim call_id")
 			readsAfterReply := logReads.Load()
 			h.srv.receiptVerifyWg.Wait()
 			if gotAfterWait := logReads.Load(); gotAfterWait != readsAfterReply {
-				t.Fatalf("default-off reply must trigger 0 background log poll reads after HTTP return, got %d -> %d", readsAfterReply, gotAfterWait)
-			}
-			// Baseline b2267e81 herdr Codex reply performs 2 verifyCodexLiveCall reads
-			// (initial + pre-enter final check) and 0 cursor-snapshot reads.
-			if delta := readsAfterReply - readsBeforeReply; delta != 2 {
-				t.Fatalf("default-off reply logReads delta = %d (want exactly 2 baseline verify reads, 0 cursor reads)", delta)
+				t.Fatalf("receipts-off reply must trigger 0 background log poll reads after HTTP return, got %d -> %d", readsAfterReply, gotAfterWait)
 			}
 			list, err := h.store.ListApprovalReceipts(context.Background(), sessID, "w1:p1", codexSID, 30)
 			if err != nil || len(list) != 0 {
-				t.Fatalf("default-off must write 0 receipts, got (%+v, %v)", list, err)
+				t.Fatalf("receipts-off must write 0 receipts, got (%+v, %v)", list, err)
 			}
 			return
 		}

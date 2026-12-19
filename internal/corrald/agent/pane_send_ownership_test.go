@@ -537,7 +537,7 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 	const sidA = "11111111-1111-4111-8111-111111111111"
 	const sidC = "22222222-2222-4222-8222-222222222222"
 
-	promptCmd := `printf '[Claude-API] status=waiting\n────────────────────────────────────────\nBash command\n  Approve DB migration\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n'; exec cat`
+	promptCmd := `printf '[Claude-API] status=waiting\n────────────────────────────────────────\nBash command\n  Approve DB migration\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n'; exec cat`
 	idleCmd := `printf '[Claude-Web] status=idle\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n'; IFS= read -r line; printf '\033[2J\033[HECHO:%s\n' "$line"; exec sleep 60`
 
 	runIsolatedTmux(t, tmuxBin, socketName, tmpDir, "new-session", "-d", "-s", "dev", "-n", "backend", "-x", "80", "-y", "24", "sh", "-c", promptCmd)
@@ -645,13 +645,21 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		t.Fatal("steady/panel digests diverged between CLI capture and corrald CapturePane")
 	}
 
-	// 2. Approval menu reply (reply:<digest>:<hexTarget> + Enter) on inactive paneA via corrald.
-	cardDigest := steadyDigest(cliPlain)
+	// 2. Approval menu reply (call:claude:<hexSID>:<hexCallID>:<hexTarget> + Enter) on inactive paneA via corrald.
+	logDir := filepath.Join(home, ".claude", "projects", "demo")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logA := filepath.Join(logDir, sidA+".jsonl")
+	const callIDA = "toolu_own_1"
+	if err := os.WriteFile(logA, []byte(`{"type":"user","message":{"content":"run migration"}}`+"\n"+`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"`+callIDA+`","name":"Bash","input":{"command":"Approve DB migration"}}]}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	wantTarget, err := convo.ResolveMenuEnterTarget("claude", string(cliPlain), []string{"enter"}, "")
 	if err != nil || !strings.Contains(wantTarget, "Yes") {
 		t.Fatalf("ResolveMenuEnterTarget = (%q, %v), want Yes", wantTarget, err)
 	}
-	replyGate := "reply:" + cardDigest + ":" + hex.EncodeToString([]byte(wantTarget))
+	replyGate := "call:claude:" + hex.EncodeToString([]byte(sidA)) + ":" + hex.EncodeToString([]byte(callIDA)) + ":" + hex.EncodeToString([]byte(wantTarget))
 	res := ps.Send(context.Background(), proto.PaneSendParams{
 		OpID:      proto.NewOpID(time.Now()),
 		Mode:      "tmux",
@@ -662,6 +670,7 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		PID:       pidA,
 		Start:     startA,
 		SID:       sidA,
+		LogPath:   logA,
 		LenSpec:   "keys",
 		Keys:      []string{"Enter"},
 		Gate:      replyGate,
@@ -737,8 +746,6 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 	}
 
 	// Approval reply on inactive paneA after external rename.
-	afterPlain := rawCLICapture(paneA, false)
-	replyGateAfter := "reply:" + steadyDigest(afterPlain) + ":" + hex.EncodeToString([]byte(wantTarget))
 	res = ps.Send(context.Background(), proto.PaneSendParams{
 		OpID:      proto.NewOpID(time.Now()),
 		Mode:      "tmux",
@@ -749,9 +756,10 @@ func TestPaneSenderApprovalCardParityAndRenameRealTmux(t *testing.T) {
 		PID:       pidA,
 		Start:     startA,
 		SID:       sidA,
+		LogPath:   logA,
 		LenSpec:   "keys",
 		Keys:      []string{"Enter"},
-		Gate:      replyGateAfter,
+		Gate:      replyGate,
 	})
 	if res.Exit != 0 {
 		t.Fatalf("corrald approval reply on inactive paneA after rename failed: exit=%d res=%+v\nfront diag:\n%s\ntmux panes:\n%s",

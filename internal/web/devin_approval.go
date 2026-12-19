@@ -644,7 +644,7 @@ func (s *Server) onWebClientPresenceChanged(userID int64, online bool) {
 // broadcastDevinApprovalReceipt sends the reconciled Devin receipt to authorized
 // viewers of the matching Corral session (if running).
 func (s *Server) broadcastDevinApprovalReceipt(ctx context.Context, hostID int64, reqID, agentSession, toolUseID string) {
-	if s == nil || s.store == nil || s.events == nil || reqID == "" {
+	if s == nil || !s.approvalReceiptsOn() || s.store == nil || s.events == nil || reqID == "" {
 		return
 	}
 	rec, err := s.store.GetDevinApprovalRecord(ctx, hostID, reqID, agentSession, toolUseID)

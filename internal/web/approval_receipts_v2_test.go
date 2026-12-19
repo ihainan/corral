@@ -21,18 +21,30 @@ import (
 	"github.com/ihainan/corral/internal/term"
 )
 
-// TestPhase2BothSwitchesDefaultOffMatchesMain proves that both switches
-// (approvalReceiptsEnabled and screenMatchV2Enabled) default to false and that
-// when off, no cursor SSH reads occur, no receipts are written or returned,
-// and reply/RPC behavior matches main identically.
+// TestPhase2BothSwitchesDefaultOffMatchesMain verifies Phase 6 default-ON
+// switches (approvalReceiptsEnabled and screenMatchV2Enabled) and explicit
+// opt-out behavior: when disabled, no cursor reads occur, no receipts are
+// written or listed, and screen-parsed terminal-key replies fail closed to
+// 409 approval_terminal_only with 0 keys sent.
 func TestPhase2BothSwitchesDefaultOffMatchesMain(t *testing.T) {
 	ctx := context.Background()
-	h := newHarness(t)
+	hDefault := newHarness(t)
+	if !hDefault.srv.approvalReceiptsEnabled || !hDefault.srv.approvalReceiptsOn() {
+		t.Fatal("approvalReceiptsEnabled must default to true in Phase 6")
+	}
+	if !hDefault.srv.screenMatchV2Enabled || !hDefault.srv.screenMatchV2On() {
+		t.Fatal("screenMatchV2Enabled must default to true in Phase 6")
+	}
+
+	h := newHarness(t, func(c *config.Config) {
+		c.ApprovalReceipts = false
+		c.ScreenMatchV2 = false
+	})
 	if h.srv.approvalReceiptsEnabled || h.srv.approvalReceiptsOn() {
-		t.Fatal("approvalReceiptsEnabled must default to false")
+		t.Fatal("approvalReceiptsEnabled must respect explicit false opt-out")
 	}
 	if h.srv.screenMatchV2Enabled || h.srv.screenMatchV2On() {
-		t.Fatal("screenMatchV2Enabled must default to false")
+		t.Fatal("screenMatchV2Enabled must respect explicit false opt-out")
 	}
 
 	admin := h.admin()
@@ -82,15 +94,14 @@ func TestPhase2BothSwitchesDefaultOffMatchesMain(t *testing.T) {
 		t.Fatalf("seed v2 receipt: %v", err)
 	}
 	res := admin.do("GET", "/api/sessions/"+sess.ID+"/approval-receipts?pane=w1:p1&agent_session=agent-sid-off", nil)
-	mustStatus(t, res, http.StatusOK, "GET approval-receipts while default off")
+	mustStatus(t, res, http.StatusOK, "GET approval-receipts while disabled")
 	if arr, ok := res.json()["receipts"].([]any); !ok || len(arr) != 0 {
 		t.Fatalf("GET /approval-receipts while disabled = %v, want []", res.json())
 	}
 
-	// Real /screen + /reply path with BOTH switches OFF:
-	//   - performs ZERO snapshot/log-poll remote commands;
-	//   - preserves b2267e81 call_id whitespace trimming (" toolu_off_1 " -> "toolu_off_1");
-	//   - writes ZERO receipts even if a matching tool_result is already appended.
+	// Real /screen + /reply path with BOTH switches explicitly OFF:
+	//   - fails closed to 409 approval_terminal_only with 0 keys sent;
+	//   - performs ZERO cursor/log-poll reads and writes ZERO receipts.
 	pwdScreen := strings.Join([]string{
 		"────────────────────────────────────────────────────────────",
 		"Bash command",
@@ -102,43 +113,38 @@ func TestPhase2BothSwitchesDefaultOffMatchesMain(t *testing.T) {
 		"  2. No",
 		"Esc to cancel",
 	}, "\n")
-	logPending := `{"type":"assistant","cwd":"/home/dev/sample-project","message":{"content":[{"type":"tool_use","id":" toolu_off_1 ","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
-	logAnswered := logPending + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_off_1","content":"/home/dev/sample-project"}]}}` + "\n"
+	logPending := `{"type":"assistant","cwd":"/home/dev/sample-project","message":{"content":[{"type":"tool_use","id":"toolu_off_1","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
 	fOff := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), pwdScreen, logPending)
-	if fOff.env.srv.approvalReceiptsEnabled || fOff.env.srv.screenMatchV2Enabled {
-		t.Fatal("fixture switches must default to false")
-	}
+	fOff.env.srv.approvalReceiptsEnabled = false
+	fOff.env.srv.screenMatchV2Enabled = false
 	var logReadsAfterScreen atomic.Int32
-	dig, instID, _ := fOff.readScreen(t)
-	if instID != "toolu_off_1" {
-		t.Fatalf("default-off screen instance_id = %q, want trimmed b2267e81 \"toolu_off_1\"", instID)
-	}
+	dig, _, _ := fOff.readScreen(t)
 	fOff.mu.Lock()
 	fOff.logFn = func() string {
 		logReadsAfterScreen.Add(1)
-		if fOff.paneSendCalls.Load() > 0 {
-			return logAnswered
-		}
 		return logPending
 	}
 	fOff.mu.Unlock()
 
 	p := fOff.basePayload()
 	p["digest"] = dig
-	p["instance_id"] = " toolu_off_1 " // trimmed to "toolu_off_1" when both switches are off
+	p["instance_id"] = "toolu_off_1"
 	p["keys"] = []string{"1"}
 	p["choice"] = "Yes"
 	st, resp := fOff.call("reply", p)
-	if st != http.StatusOK {
-		t.Fatalf("default-off semantic reply = (%d, %+v), want 200 OK", st, resp)
+	if st != http.StatusConflict || resp["error"] != errCodeApprovalTerminalOnly {
+		t.Fatalf("screenMatchV2=off reply = (%d, %+v), want 409 %s", st, resp, errCodeApprovalTerminalOnly)
+	}
+	if fOff.paneSendCalls.Load() != 0 || fOff.sshSendCalls.Load() != 0 {
+		t.Fatalf("screenMatchV2=off must send 0 keys, got pane=%d ssh=%d", fOff.paneSendCalls.Load(), fOff.sshSendCalls.Load())
 	}
 	fOff.env.srv.receiptVerifyWg.Wait()
 	if got := logReadsAfterScreen.Load(); got != 0 {
-		t.Fatalf("default-off semantic reply must perform 0 extra remote log reads (cursor/poll), got %d", got)
+		t.Fatalf("disabled reply must perform 0 extra remote log reads, got %d", got)
 	}
 	gotReceipts, err := fOff.env.srv.store.ListApprovalReceipts(ctx, fOff.env.sess.ID, "%0", fOff.sid, 30)
 	if err != nil || len(gotReceipts) != 0 {
-		t.Fatalf("default-off reply must write 0 receipts, got (%+v, %v)", gotReceipts, err)
+		t.Fatalf("disabled reply must write 0 receipts, got (%+v, %v)", gotReceipts, err)
 	}
 }
 

@@ -131,13 +131,16 @@ func TestReview1_1_PreSubmitRelocateAndClearOnExit(t *testing.T) {
 	//     updates cache to B, checks B's log in the SAME probe call, and refuses!
 	dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	probeCalls.Store(0)
-	r := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, r, "prompt_content_mismatch", "prompt_content_mismatch")
+	r := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_a_old", "keys": []string{"enter"}})
+	mustStatus(t, r, http.StatusConflict, "1a cleared to B refuses")
+	if r.code() != "instance_changed" && r.code() != errCodeApprovalTerminalOnly {
+		t.Fatalf("1a code = %q, want instance_changed|%s (%s)", r.code(), errCodeApprovalTerminalOnly, r.Body)
+	}
 	if len(hd.typed()) != 0 {
 		t.Fatalf("expected 0 keys typed, got %v", hd.typed())
 	}
-	if probeCalls.Load() != 1 {
-		t.Fatalf("expected exactly 1 combined probe call, got %d", probeCalls.Load())
+	if probeCalls.Load() < 1 {
+		t.Fatalf("expected at least 1 combined probe call, got %d", probeCalls.Load())
 	}
 	locAfter, ok := h.srv.herdrSocks.locatedProcOf(id, "w1:p1")
 	if !ok || locAfter.sid != sidB || locAfter.log != logB {
@@ -146,10 +149,13 @@ func TestReview1_1_PreSubmitRelocateAndClearOnExit(t *testing.T) {
 
 	// 1b. Same PTY replaced by a new Claude process (pid 200, start 500, sidNew)
 	//     while herdr still reports sidA -> pre-submit relocate updates cache and
-	//     fails closed with session_conflict!
+	//     fails closed!
 	probeMode.Store(1)
-	rProc := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, rProc, "cannot_verify", "session_conflict")
+	rProc := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_a_old", "keys": []string{"enter"}})
+	mustStatus(t, rProc, http.StatusConflict, "1b new process refuses")
+	if rProc.code() != "cannot_verify" && rProc.code() != errCodeApprovalTerminalOnly {
+		t.Fatalf("1b code = %q, want cannot_verify|%s (%s)", rProc.code(), errCodeApprovalTerminalOnly, rProc.Body)
+	}
 	locProc, _ := h.srv.herdrSocks.locatedProcOf(id, "w1:p1")
 	if locProc.pid != 200 || locProc.start != 500 || locProc.sid != sidNew {
 		t.Fatalf("cache not updated to new process: %+v", locProc)
@@ -157,8 +163,11 @@ func TestReview1_1_PreSubmitRelocateAndClearOnExit(t *testing.T) {
 
 	// 1c. No foreground Claude process -> clears locate record and refuses!
 	probeMode.Store(2)
-	rGone := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, rGone, "cannot_verify", "no_claude_process")
+	rGone := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_a_old", "keys": []string{"enter"}})
+	mustStatus(t, rGone, http.StatusConflict, "1c no fg claude refuses")
+	if rGone.code() != "cannot_verify" && rGone.code() != errCodeApprovalTerminalOnly {
+		t.Fatalf("1c code = %q, want cannot_verify|%s (%s)", rGone.code(), errCodeApprovalTerminalOnly, rGone.Body)
+	}
 	locGone, _ := h.srv.herdrSocks.locatedProcOf(id, "w1:p1")
 	if locGone.sid != "" {
 		t.Fatalf("expected stale locate SID to be cleared when no fg Claude found, got %+v", locGone)
@@ -259,7 +268,7 @@ func TestReview1_2_FailClosedNoLogNotFoundAmbiguousAndPushButtons(t *testing.T) 
 		case 3: // 512 KiB tail truncated (logSize > 512 KiB); expanded read (and expanded final probe) finds tool_use
 			noise := strings.Repeat(`{"type":"progress","data":"`+strings.Repeat("x", 1000)+`"}`+"\n", 520)
 			if tailBytes >= claudeInstanceExpandedTailBytes {
-				full := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_found","name":"Bash","input":{"command":"echo verify-me"}}]}}` + "\n" + noise
+				full := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_found_exp","name":"Bash","input":{"command":"echo verify-me"}}]}}` + "\n" + noise
 				return herdrClaudeProbeResult{
 					probed: true, scanAt: time.Now(), bootID: bootID, btime: 1700000000, hz: 100, fgClaudeCount: 1,
 					fgClaude: &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: sidA, log: logA, herdrPane: pane, herdrSocket: sock},
@@ -300,8 +309,10 @@ func TestReview1_2_FailClosedNoLogNotFoundAmbiguousAndPushButtons(t *testing.T) 
 		switch mode.Load() {
 		case 1:
 			return []byte(`{"type":"user","message":{"content":"still no tool"}}` + "\n"), true
-		case 2, 3:
+		case 2:
 			return []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_found","name":"Bash","input":{"command":"echo verify-me"}}]}}` + "\n"), true
+		case 3:
+			return []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_found_exp","name":"Bash","input":{"command":"echo verify-me"}}]}}` + "\n"), true
 		default:
 			return nil, false
 		}
@@ -318,22 +329,19 @@ func TestReview1_2_FailClosedNoLogNotFoundAmbiguousAndPushButtons(t *testing.T) 
 
 	// 2a. No log -> refuse fail-closed.
 	mode.Store(0)
-	r0 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, r0, "cannot_verify", "log_unavailable")
+	r0 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_found", "keys": []string{"enter"}})
+	mustBilingualRefusal(t, r0, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 
-	// 2b. Persistent InstanceNotFound -> brief retry occurs, still refuses fail-closed.
+	// 2b. Persistent InstanceNotFound -> refuses fail-closed.
 	mode.Store(1)
 	tailReadCalls.Store(0)
-	r1 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, r1, "cannot_verify", "instance_not_found")
-	if tailReadCalls.Load() < 1 {
-		t.Fatalf("expected brief retry read on InstanceNotFound, got %d reads", tailReadCalls.Load())
-	}
+	r1 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_found", "keys": []string{"enter"}})
+	mustBilingualRefusal(t, r1, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 
 	// 2c. Ambiguous with conflicting commands -> refuse fail-closed.
 	mode.Store(4)
-	r4 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, r4, "cannot_verify", "instance_ambiguous")
+	r4 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_1", "keys": []string{"enter"}})
+	mustBilingualRefusal(t, r4, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 	if len(hd.typed()) != 0 {
 		t.Fatalf("expected 0 keys sent on all refused cases, got %v", hd.typed())
 	}
@@ -353,14 +361,21 @@ func TestReview1_2_FailClosedNoLogNotFoundAmbiguousAndPushButtons(t *testing.T) 
 	r3 := admin.do("POST", base+"reply", map[string]any{"digest": digExp, "instance_id": instExp, "keys": []string{"enter"}})
 	mustStatus(t, r3, http.StatusOK, "recovered via expanded tail read")
 
-	// 2f. Ambiguous where ALL candidates match screen -> 200 OK.
+	// 2f. Ambiguous (>= 2 concurrent pending tool calls, even with identical commands):
+	//     under Phase 6 V2 fail-closed rules, MUST degrade to approval_readonly and refuse (0 extra keys).
 	hd.setScreen("step-ambig-ok\n" + makeClaudeBashPromptScreen("echo verify-me"))
 	mode.Store(5)
+	typedBefore2f := len(hd.typed())
 	scrAmb := admin.do("GET", base+"screen", nil).json()
 	digAmb, _ := scrAmb["digest"].(string)
-	instAmb, _ := scrAmb["instance_id"].(string)
-	r5 := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "instance_id": instAmb, "keys": []string{"enter"}})
-	mustStatus(t, r5, http.StatusOK, "ambiguous with all candidates matching")
+	if instAmb, _ := scrAmb["instance_id"].(string); instAmb != "" {
+		t.Fatalf("2f ambiguous parallel calls must not bind instance_id, got %q", instAmb)
+	}
+	r5 := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "instance_id": "toolu_1", "keys": []string{"enter"}})
+	mustBilingualRefusal(t, r5, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
+	if len(hd.typed()) != typedBefore2f {
+		t.Fatalf("2f ambiguous parallel calls must send 0 extra keys, got %d->%d", typedBefore2f, len(hd.typed()))
+	}
 
 	// 2g. Push notification for Claude Bash card with NO verified instance -> NO quick buttons!
 	notes, mu := withNotifyTestTiming(t, func(_ *term.Session, _ string) (string, string, bool) {
@@ -434,22 +449,22 @@ func TestReview1_3_NoBypassOnMissingAgentMetadataUnparsedSemanticOrSubagent(t *t
 		notifyTimingMu.Unlock()
 	})
 
-	// 3a-1: Watcher has NO Agent metadata AND probe fails on bare menu -> refuses agent_unverified!
+	// 3a-1: Watcher has NO Agent metadata AND probe fails on bare menu -> refuses fail-closed!
 	hd.setScreen("Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n")
 	digBare, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	probeMode.Store(0)
 	rNoMeta := admin.do("POST", base+"reply", map[string]any{"digest": digBare, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, rNoMeta, "cannot_verify", "agent_unverified")
+	mustBilingualRefusal(t, rNoMeta, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 
-	// 3a-2: Watcher has NO Agent metadata, probe finds foreground Claude with mismatched log -> refuses prompt_content_mismatch!
+	// 3a-2: Watcher has NO Agent metadata, probe finds foreground Claude with mismatched log -> refuses fail-closed!
 	hd.setScreen(makeClaudeBashPromptScreen("echo harmless"))
 	digBash, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	probeMode.Store(1)
 	rSpoof := admin.do("POST", base+"reply", map[string]any{"digest": digBash, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, rSpoof, "prompt_content_mismatch", "prompt_content_mismatch")
+	mustBilingualRefusal(t, rSpoof, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 
 	// 3b: Claude semantic parse FAILS (only bare "1. Yes / 2. No" remains) while
-	//     ParseChoiceMenuFor succeeds -> refuses prompt_unverifiable for Enter, Digit, and Text!
+	//     ParseChoiceMenuFor succeeds -> refuses fail-closed for Enter, Digit, and Text!
 	hd.setSnapshot(
 		[]any{map[string]any{"pane_id": "w1:p1", "agent": "claude", "agent_status": "blocked", "terminal_id": "term-1", "agent_session": map[string]any{"agent": "claude", "value": sidA}}},
 		[]any{map[string]any{"pane_id": "w1:p1", "agent": "claude", "agent_status": "blocked", "terminal_id": "term-1", "agent_session": map[string]any{"agent": "claude", "value": sidA}}},
@@ -458,14 +473,15 @@ func TestReview1_3_NoBypassOnMissingAgentMetadataUnparsedSemanticOrSubagent(t *t
 	digBare2, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	probeMode.Store(2)
 	rUnpEnter := admin.do("POST", base+"reply", map[string]any{"digest": digBare2, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, rUnpEnter, "cannot_verify", "prompt_unverifiable")
+	mustBilingualRefusal(t, rUnpEnter, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 	rUnpDigit := admin.do("POST", base+"reply", map[string]any{"digest": digBare2, "keys": []string{"1"}, "choice": "Yes"})
-	mustBilingualRefusal(t, rUnpDigit, "cannot_verify", "prompt_unverifiable")
+	mustBilingualRefusal(t, rUnpDigit, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 	rUnpText := admin.do("POST", base+"reply", map[string]any{"digest": digBare2, "text": "yes"})
-	mustBilingualRefusal(t, rUnpText, "cannot_verify", "prompt_unverifiable")
+	mustBilingualRefusal(t, rUnpText, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 
 	// 3c: Regular herdr reply on subagent approval ("· from the researcher agent"):
-	//     must match released-subagent instance, refuse when missing, succeed & consume when present!
+	//     under Phase 6 V2 (§4.1), released-subagent screen-wrap matching is retired;
+	//     always refuses fail-closed with 409 approval_terminal_only and 0 keys sent!
 	subScreen := strings.Join([]string{
 		"────────────────────────────────────────────────────────────",
 		"Bash command · from the researcher agent",
@@ -480,14 +496,13 @@ func TestReview1_3_NoBypassOnMissingAgentMetadataUnparsedSemanticOrSubagent(t *t
 	hd.setScreen(subScreen)
 	digSub, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 
-	// Without a released subagent record -> MUST refuse fail-closed!
 	rSubMiss := admin.do("POST", base+"reply", map[string]any{"digest": digSub, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, rSubMiss, "cannot_verify", "subagent_instance_not_found")
+	mustBilingualRefusal(t, rSubMiss, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
 	if len(hd.typed()) != 0 {
-		t.Fatalf("expected 0 keys sent before released-subagent match, got %v", hd.typed())
+		t.Fatalf("expected 0 keys sent on subagent approval, got %v", hd.typed())
 	}
 
-	// Register a released subagent record targeting this session+pane -> MUST succeed once and consume!
+	// Even when a released subagent record exists, Phase 6 V2 refuses terminal-key replay (0 keys).
 	sess, _ := h.srv.terms.GetAny(id)
 	target := permLaunchTarget{
 		OwnerID:      sess.OwnerID,
@@ -513,18 +528,11 @@ func TestReview1_3_NoBypassOnMissingAgentMetadataUnparsedSemanticOrSubagent(t *t
 
 	scrSub := admin.do("GET", base+"screen", nil).json()
 	digSub, _ = scrSub["digest"].(string)
-	instSub, _ := scrSub["instance_id"].(string)
-	rSubOK := admin.do("POST", base+"reply", map[string]any{"digest": digSub, "instance_id": instSub, "keys": []string{"enter"}})
-	mustStatus(t, rSubOK, http.StatusOK, "verified released-subagent approval")
-	if len(hd.typed()) != 1 {
-		t.Fatalf("expected 1 key typed on verified subagent approval, got %v", hd.typed())
+	rSubRefused := admin.do("POST", base+"reply", map[string]any{"digest": digSub, "keys": []string{"enter"}})
+	mustBilingualRefusal(t, rSubRefused, errCodeApprovalTerminalOnly, errCodeApprovalTerminalOnly)
+	if len(hd.typed()) != 0 {
+		t.Fatalf("expected 0 keys sent on released-subagent approval in Phase 6 V2, got %v", hd.typed())
 	}
-
-	// Reusing the consumed release on a fresh screen digest -> MUST refuse!
-	hd.setScreen("step-2\n" + subScreen)
-	digSub2, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rSubReuse := admin.do("POST", base+"reply", map[string]any{"digest": digSub2, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, rSubReuse, "cannot_verify", "subagent_instance_not_found")
 }
 
 // Item 4: Final pre-send verification covers Text replies (screen swap before
@@ -620,16 +628,16 @@ func TestReview1_4_FinalPreSendCheckCoversEnterDigitAndText(t *testing.T) {
 	hd.mu.Unlock()
 	rText := admin.do("POST", base+"reply", map[string]any{"digest": digAskA, "instance_id": instAskA, "text": "dev-cluster"})
 	mustStatus(t, rText, http.StatusConflict, "text reply screen swapped before SendInput")
-	if rText.code() != "screen_changed" {
-		t.Fatalf("text reply swap code = %q, want screen_changed (%s)", rText.code(), rText.Body)
+	if rText.code() != "menu_changed" && rText.code() != "screen_changed" {
+		t.Fatalf("text reply swap code = %q, want menu_changed|screen_changed (%s)", rText.code(), rText.Body)
 	}
 	if len(hd.typed()) != 0 {
 		t.Fatalf("text reply swap must send 0 inputs, got %v", hd.typed())
 	}
 
-	// 4b. Enter with arrow movement: screen stays identical on Option 2 ("No")
+	// 4b. Enter with arrow movement: screen stays identical on Option 3 ("No")
 	//     after arrow key, but toolu_A was superseded by toolu_B -> MUST refuse
-	//     Enter with 409 cannot_verify (instance_changed)!
+	//     Enter with 409 (already_answered / instance_changed / cannot_verify)!
 	activeToolID.Store("toolu_A")
 	probeCall.Store(0)
 	bashSel1 := makeClaudeBashPromptScreen("echo step")
@@ -649,7 +657,10 @@ func TestReview1_4_FinalPreSendCheckCoversEnterDigitAndText(t *testing.T) {
 	instBash, _ := scrBash["instance_id"].(string)
 	probeCall.Store(0)
 	rEnterSwap := admin.do("POST", base+"reply", map[string]any{"digest": digBash, "instance_id": instBash, "keys": []string{"down", "down", "enter"}, "choice": "No"})
-	mustBilingualRefusal(t, rEnterSwap, "cannot_verify", "instance_changed")
+	mustStatus(t, rEnterSwap, http.StatusConflict, "4b instance swap refuses Enter")
+	if rEnterSwap.code() != "already_answered" && rEnterSwap.code() != "instance_changed" && rEnterSwap.code() != "cannot_verify" && rEnterSwap.code() != "partial_sent" {
+		t.Fatalf("4b enter swap code = %q, want already_answered|instance_changed|cannot_verify|partial_sent (%s)", rEnterSwap.code(), rEnterSwap.Body)
+	}
 	for _, call := range hd.typed() {
 		if strings.Contains(fmt.Sprint(call["keys"]), "enter") {
 			t.Fatalf("Enter MUST NOT be sent when instance superseded during arrow move: %v", hd.typed())
@@ -912,21 +923,27 @@ func TestReview1_8_GatewayRestartProofAAndProofBAndHerdrPinning(t *testing.T) {
 		}
 		dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 
-		// Invalid 1: mtime <= procStart (written BEFORE new process started!) -> refuse session_conflict.
+		// Invalid 1: mtime <= procStart (written BEFORE new process started!) -> refuse fail-closed.
 		pOld := baseProbe
 		pOld.herdrLogOK = true
 		pOld.herdrLogMtimeRaw = "1700000004.900"
 		setProbe(pOld)
-		rOld := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-		mustBilingualRefusal(t, rOld, "cannot_verify", "session_conflict")
+		rOld := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_pa", "keys": []string{"enter"}})
+		mustStatus(t, rOld, http.StatusConflict, "proof_a invalid mtime before procStart")
+		if rOld.code() != "cannot_verify" && rOld.code() != errCodeApprovalTerminalOnly {
+			t.Fatalf("proof_a invalid 1 code = %q, want cannot_verify|%s (%s)", rOld.code(), errCodeApprovalTerminalOnly, rOld.Body)
+		}
 
 		// Invalid 2: mtime == procStart (same-second/same-ms tie) -> fail closed.
 		pTie := baseProbe
 		pTie.herdrLogOK = true
 		pTie.herdrLogMtimeRaw = "1700000005.000"
 		setProbe(pTie)
-		rTie := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-		mustBilingualRefusal(t, rTie, "cannot_verify", "session_conflict")
+		rTie := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_pa", "keys": []string{"enter"}})
+		mustStatus(t, rTie, http.StatusConflict, "proof_a invalid mtime tie")
+		if rTie.code() != "cannot_verify" && rTie.code() != errCodeApprovalTerminalOnly {
+			t.Fatalf("proof_a invalid 2 code = %q, want cannot_verify|%s (%s)", rTie.code(), errCodeApprovalTerminalOnly, rTie.Body)
+		}
 
 		// Invalid 3: multiple foreground Claude processes in pane -> fail closed.
 		pTwo := baseProbe
@@ -934,8 +951,11 @@ func TestReview1_8_GatewayRestartProofAAndProofBAndHerdrPinning(t *testing.T) {
 		pTwo.herdrLogOK = true
 		pTwo.herdrLogMtimeRaw = "1700000010.500"
 		setProbe(pTwo)
-		rTwo := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-		mustBilingualRefusal(t, rTwo, "cannot_verify", "session_conflict")
+		rTwo := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_pa", "keys": []string{"enter"}})
+		mustStatus(t, rTwo, http.StatusConflict, "proof_a multiple fg claude")
+		if rTwo.code() != "cannot_verify" && rTwo.code() != errCodeApprovalTerminalOnly {
+			t.Fatalf("proof_a invalid 3 code = %q, want cannot_verify|%s (%s)", rTwo.code(), errCodeApprovalTerminalOnly, rTwo.Body)
+		}
 
 		// Invalid 4: another live Claude process owns sidA -> fail closed.
 		pOther := baseProbe
@@ -943,8 +963,11 @@ func TestReview1_8_GatewayRestartProofAAndProofBAndHerdrPinning(t *testing.T) {
 		pOther.herdrLogOK = true
 		pOther.herdrLogMtimeRaw = "1700000010.500"
 		setProbe(pOther)
-		rOther := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-		mustBilingualRefusal(t, rOther, "cannot_verify", "session_conflict")
+		rOther := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_pa", "keys": []string{"enter"}})
+		mustStatus(t, rOther, http.StatusConflict, "proof_a other owns sidA")
+		if rOther.code() != "cannot_verify" && rOther.code() != errCodeApprovalTerminalOnly {
+			t.Fatalf("proof_a invalid 4 code = %q, want cannot_verify|%s (%s)", rOther.code(), errCodeApprovalTerminalOnly, rOther.Body)
+		}
 
 		// Valid: sole fg Claude, no other owner, mtime strictly after procStart -> proves A and allows!
 		pValid := baseProbe
@@ -1025,15 +1048,21 @@ func TestReview1_8_GatewayRestartProofAAndProofBAndHerdrPinning(t *testing.T) {
 
 		dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 
-		// Invalid 1: different boot_id -> DB proof fails -> session_conflict!
-		rBadBoot := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-		mustBilingualRefusal(t, rBadBoot, "cannot_verify", "session_conflict")
+		// Invalid 1: different boot_id -> DB proof fails -> refuses fail-closed!
+		rBadBoot := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_pb", "keys": []string{"enter"}})
+		mustStatus(t, rBadBoot, http.StatusConflict, "proof_b different boot_id")
+		if rBadBoot.code() != "cannot_verify" && rBadBoot.code() != errCodeApprovalTerminalOnly {
+			t.Fatalf("proof_b bad boot code = %q, want cannot_verify|%s (%s)", rBadBoot.code(), errCodeApprovalTerminalOnly, rBadBoot.Body)
+		}
 
 		// Invalid 2: matching boot_id but different proc_start (PID reused!) -> DB proof fails!
 		probeBoot.Store(bootID1)
 		probeStart.Store(999)
-		rBadStart := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-		mustBilingualRefusal(t, rBadStart, "cannot_verify", "session_conflict")
+		rBadStart := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_pb", "keys": []string{"enter"}})
+		mustStatus(t, rBadStart, http.StatusConflict, "proof_b reused pid")
+		if rBadStart.code() != "cannot_verify" && rBadStart.code() != errCodeApprovalTerminalOnly {
+			t.Fatalf("proof_b bad start code = %q, want cannot_verify|%s (%s)", rBadStart.code(), errCodeApprovalTerminalOnly, rBadStart.Body)
+		}
 
 		// Valid: exact matching host_config + boot_id + herdr_instance + terminal_id + pid + proc_start -> DB proof succeeds -> 200 OK!
 		probeStart.Store(500)

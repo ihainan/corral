@@ -224,12 +224,6 @@ func TestScreenMatchRound2Closures(t *testing.T) {
 			"    2. East",
 			"  tab to add notes | enter to submit answer",
 		}, "\n")
-		call := CodexInstanceMatch{
-			Status:    InstanceOK,
-			CallID:    "call_p1_01",
-			Name:      "request_user_input",
-			Questions: []string{"Which env?", "Which region?"},
-		}
 		for _, tc := range []struct {
 			name string
 			scr  string
@@ -244,8 +238,8 @@ func TestScreenMatchRound2Closures(t *testing.T) {
 			if strings.Contains(rd.Menu.Subject, "Questions 1/2") || strings.Contains(rd.Menu.Subject, "Chose dev.") {
 				t.Fatalf("%s: Subject leaked historical summary: %q", tc.name, rd.Menu.Subject)
 			}
-			if !CodexPendingCallMatchesScreen(call, tc.scr) {
-				t.Fatalf("%s: CodexPendingCallMatchesScreen rejected valid 2/2 question", tc.name)
+			if !CodexToolCompatibleWithDialog("request_user_input", rd) {
+				t.Fatalf("%s: CodexToolCompatibleWithDialog rejected valid 2/2 question", tc.name)
 			}
 		}
 	})
@@ -253,7 +247,6 @@ func TestScreenMatchRound2Closures(t *testing.T) {
 	// P1-02: Codex command/edit approvals with 4-space indent or direct diff --git
 	// containing "Questions 9/9" must stay run/edits approvals.
 	t.Run("P1-02_codex_4space_and_diff_git", func(t *testing.T) {
-		cmd := "cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF"
 		screen4 := strings.Join([]string{
 			"  Would you like to run the following command?",
 			"",
@@ -271,8 +264,8 @@ func TestScreenMatchRound2Closures(t *testing.T) {
 		if !rd4.Ready || rd4.Menu == nil || !strings.HasPrefix(rd4.Menu.Subject, "Would you like to run the following command?") {
 			t.Fatalf("4-space exec: rd=%+v", rd4)
 		}
-		if !CodexPendingCallMatchesScreen(CodexInstanceMatch{Status: InstanceOK, CallID: "call_4sp", Name: "exec_command", Cmd: cmd}, screen4) {
-			t.Fatalf("4-space exec: CodexPendingCallMatchesScreen returned false (subject=%q)", rd4.Menu.Subject)
+		if !CodexToolCompatibleWithDialog("exec_command", rd4) {
+			t.Fatalf("4-space exec: CodexToolCompatibleWithDialog returned false (subject=%q)", rd4.Menu.Subject)
 		}
 
 		screenEdit4 := strings.Join([]string{
@@ -297,7 +290,6 @@ func TestScreenMatchRound2Closures(t *testing.T) {
 			"",
 			"  Press enter to confirm or esc to cancel",
 		}, "\n")
-		patchCall := CodexInstanceMatch{Status: InstanceOK, CallID: "call_patch", Name: "apply_patch"}
 		for _, tc := range []struct {
 			name string
 			scr  string
@@ -306,8 +298,8 @@ func TestScreenMatchRound2Closures(t *testing.T) {
 			if !rd.Ready || rd.Menu == nil || !strings.HasPrefix(rd.Menu.Subject, "Would you like to make the following edits?") {
 				t.Fatalf("%s: rd=%+v", tc.name, rd)
 			}
-			if !CodexPendingCallMatchesScreen(patchCall, tc.scr) {
-				t.Fatalf("%s: CodexPendingCallMatchesScreen(apply_patch) returned false (subject=%q)", tc.name, rd.Menu.Subject)
+			if !CodexToolCompatibleWithDialog("apply_patch", rd) {
+				t.Fatalf("%s: CodexToolCompatibleWithDialog(apply_patch) returned false (subject=%q)", tc.name, rd.Menu.Subject)
 			}
 		}
 	})
@@ -400,11 +392,8 @@ func TestScreenMatchRound2Closures(t *testing.T) {
 		if !ok1 || sem1 == nil || strings.Contains(sem1.Subject, "echo previous") {
 			t.Fatalf("narrow active rule under 72-col history leaked previous block: ok=%v sem=%+v", ok1, sem1)
 		}
-		if !ClaudeToolInputMatchesPromptVersion("Bash", json.RawMessage(`{"command":"pwd"}`), "/work", "2.1.346", sem1) {
-			t.Fatalf("narrow active rule under 72-col history rejected valid pwd: subject=%q", sem1.Subject)
-		}
 		rd1 := CheckDialogReady("claude", narrowActiveUnderWideHistory)
-		if !rd1.Ready || rd1.Menu == nil || strings.Contains(rd1.Menu.Subject, "echo previous") {
+		if !rd1.Ready || rd1.Menu == nil || strings.Contains(rd1.Menu.Subject, "echo previous") || !ClaudeToolCompatibleWithDialog("Bash", rd1) {
 			t.Fatalf("CheckDialogReady narrow active rule leaked history: %+v", rd1)
 		}
 
@@ -744,20 +733,14 @@ func TestScreenMatchRound3Closures(t *testing.T) {
 			{1, "West", "1. West", "West"},
 			{2, "East", "2. East", "East"},
 		}
-		qCall := CodexInstanceMatch{
-			Status:    InstanceOK,
-			CallID:    "call_r3_p1_01",
-			Name:      "request_user_input",
-			Questions: []string{"Which env?", "Which region?"},
-		}
 		for _, tc := range []struct {
 			name string
 			scr  string
 		}{{"summary_edits_above_q22", summaryEdits}, {"noblank_q12_above_q22", noBlankQ12}} {
 			rd := CheckDialogReady("codex", tc.scr)
 			assertDialogOptionsExact(t, tc.name, rd, 0, "Questions 2/2\nWhich region?", wantOpts)
-			if !CodexPendingCallMatchesScreen(qCall, tc.scr) {
-				t.Fatalf("%s: CodexPendingCallMatchesScreen rejected valid 2/2 question", tc.name)
+			if !CodexToolCompatibleWithDialog("request_user_input", rd) {
+				t.Fatalf("%s: CodexToolCompatibleWithDialog rejected valid 2/2 question", tc.name)
 			}
 		}
 		// Keep Repro #1 working even when preceded by "• Assistant intro:\n\n".
@@ -810,13 +793,13 @@ func TestScreenMatchRound3Closures(t *testing.T) {
 			{1, "Yes, proceed (y)", "1. Yes, proceed (y)", "Yes, proceed (y)"},
 			{2, "No, and tell Codex what to do differently (esc)", "2. No, and tell Codex what to do differently (esc)", "No, and tell Codex what to do differently (esc)"},
 		}
-		assertDialogOptionsExact(t, "bullet_rule_pwd", CheckDialogReady("codex", pwdScr), 0,
+		rdPwd := CheckDialogReady("codex", pwdScr)
+		assertDialogOptionsExact(t, "bullet_rule_pwd", rdPwd, 0,
 			"Would you like to run the following command?\n$ pwd", wantApprovalOpts)
-		if !CodexPendingCallMatchesScreen(CodexInstanceMatch{Status: InstanceOK, CallID: "call_pwd", Name: "exec_command", Cmd: "pwd"}, pwdScr) {
-			t.Fatalf("bullet_rule_pwd: CodexPendingCallMatchesScreen returned false")
+		if !CodexToolCompatibleWithDialog("exec_command", rdPwd) {
+			t.Fatalf("bullet_rule_pwd: CodexToolCompatibleWithDialog returned false")
 		}
 
-		cmd4 := "cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF"
 		screen4 := prefix + strings.Join([]string{
 			"  Would you like to run the following command?",
 			"",
@@ -830,10 +813,11 @@ func TestScreenMatchRound3Closures(t *testing.T) {
 			"",
 			"  Press enter to confirm or esc to cancel",
 		}, "\n")
-		assertDialogOptionsExact(t, "bullet_rule_screen4", CheckDialogReady("codex", screen4), 0,
+		rdScr4 := CheckDialogReady("codex", screen4)
+		assertDialogOptionsExact(t, "bullet_rule_screen4", rdScr4, 0,
 			"Would you like to run the following command?\n$ cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF", wantApprovalOpts)
-		if !CodexPendingCallMatchesScreen(CodexInstanceMatch{Status: InstanceOK, CallID: "call_4", Name: "exec_command", Cmd: cmd4}, screen4) {
-			t.Fatalf("bullet_rule_screen4: CodexPendingCallMatchesScreen returned false")
+		if !CodexToolCompatibleWithDialog("exec_command", rdScr4) {
+			t.Fatalf("bullet_rule_screen4: CodexToolCompatibleWithDialog returned false")
 		}
 
 		screenEdit4 := prefix + strings.Join([]string{
@@ -858,16 +842,17 @@ func TestScreenMatchRound3Closures(t *testing.T) {
 			"",
 			"  Press enter to confirm or esc to cancel",
 		}, "\n")
-		patchCall := CodexInstanceMatch{Status: InstanceOK, CallID: "call_patch_r3", Name: "apply_patch"}
-		assertDialogOptionsExact(t, "bullet_rule_edit4", CheckDialogReady("codex", screenEdit4), 0,
+		rdEdit4 := CheckDialogReady("codex", screenEdit4)
+		assertDialogOptionsExact(t, "bullet_rule_edit4", rdEdit4, 0,
 			"Would you like to make the following edits?\nDescription: update section\nQuestions 9/9", wantApprovalOpts)
-		if !CodexPendingCallMatchesScreen(patchCall, screenEdit4) {
-			t.Fatalf("bullet_rule_edit4: CodexPendingCallMatchesScreen returned false")
+		if !CodexToolCompatibleWithDialog("apply_patch", rdEdit4) {
+			t.Fatalf("bullet_rule_edit4: CodexToolCompatibleWithDialog returned false")
 		}
-		assertDialogOptionsExact(t, "bullet_rule_editDiff", CheckDialogReady("codex", screenEditDiff), 0,
+		rdEditDiff := CheckDialogReady("codex", screenEditDiff)
+		assertDialogOptionsExact(t, "bullet_rule_editDiff", rdEditDiff, 0,
 			"Would you like to make the following edits?\ndiff --git a/file b/file\nQuestions 9/9", wantApprovalOpts)
-		if !CodexPendingCallMatchesScreen(patchCall, screenEditDiff) {
-			t.Fatalf("bullet_rule_editDiff: CodexPendingCallMatchesScreen returned false")
+		if !CodexToolCompatibleWithDialog("apply_patch", rdEditDiff) {
+			t.Fatalf("bullet_rule_editDiff: CodexToolCompatibleWithDialog returned false")
 		}
 	})
 

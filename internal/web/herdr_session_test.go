@@ -434,12 +434,27 @@ func TestHerdrReplyChecksCurrentLogWhenHerdrLagsAndFailsClosedOnProcChange(t *te
 		notifyTimingMu.Unlock()
 	})
 
-	// 1. Herdr still reports A, located is C, and C.jsonl has a DIFFERENT command -> MUST refuse 409 prompt_content_mismatch!
-	dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	r := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustStatus(t, r, http.StatusConflict, "spoofed command when herdr lags at A")
-	if r.code() != "prompt_content_mismatch" {
-		t.Fatalf("got code=%q body=%s, want prompt_content_mismatch", r.code(), r.Body)
+	// 1. Herdr still reports A, located is C: GET screen resolves toolu_evil from
+	//    C.jsonl (not stale A.jsonl). Posting without instance_id fails closed
+	//    with 409 approval_terminal_only, and posting with a mismatched instance_id
+	//    fails closed with 409 instance_changed (0 keys sent).
+	scr1 := admin.do("GET", base+"screen", nil).json()
+	dig, _ := scr1["digest"].(string)
+	if scr1["instance_id"] != "toolu_evil" {
+		t.Fatalf("screen instance_id = %v, want toolu_evil (resolved from C.jsonl)", scr1["instance_id"])
+	}
+	if readPath != logC {
+		t.Fatalf("checked log %q, want current log %q", readPath, logC)
+	}
+	rNoID := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
+	mustStatus(t, rNoID, http.StatusConflict, "missing instance_id must fail closed")
+	if rNoID.code() != errCodeApprovalTerminalOnly {
+		t.Fatalf("got code=%q body=%s, want %s", rNoID.code(), rNoID.Body, errCodeApprovalTerminalOnly)
+	}
+	rWrongID := admin.do("POST", base+"reply", map[string]any{"digest": dig, "instance_id": "toolu_stale_other", "keys": []string{"enter"}, "choice": "Yes"})
+	mustStatus(t, rWrongID, http.StatusConflict, "mismatched instance_id when herdr lags at A")
+	if rWrongID.code() != "instance_changed" {
+		t.Fatalf("got code=%q body=%s, want instance_changed", rWrongID.code(), rWrongID.Body)
 	}
 	if readPath != logC {
 		t.Fatalf("checked log %q, want current log %q", readPath, logC)
@@ -451,31 +466,36 @@ func TestHerdrReplyChecksCurrentLogWhenHerdrLagsAndFailsClosedOnProcChange(t *te
 	// Also verify resolveHerdrAlertInstance uses C.jsonl while herdr lags at A.
 	sess, _ := h.srv.terms.GetAny(id)
 	hp, _ := h.srv.herdrSocks.paneOf(id, "w1:p1")
-	match, instLog, _, _ := h.srv.resolveHerdrAlertInstance(context.Background(), sess, hp, makeClaudeBashPromptScreen("rm -rf /work/important"))
+	match, instLog, _ := h.srv.resolveHerdrAlertInstance(context.Background(), sess, hp, makeClaudeBashPromptScreen("rm -rf /work/important"))
 	if match.Status != convo.InstanceOK || match.ID != "toolu_evil" || instLog != logC {
 		t.Fatalf("resolveHerdrAlertInstance = (%+v, %q), want toolu_evil on %q", match, instLog, logC)
 	}
 
-	// 2. When C.jsonl actually matches the screen, approval succeeds even while herdr lags at A.
+	// 2. When C.jsonl matches the request's instance_id, approval succeeds even while herdr lags at A.
 	curLogBytes = []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_ok","name":"Bash","input":{"command":"echo safe-cmd"}}]}}` + "\n")
 	scrOK := admin.do("GET", base+"screen", nil).json()
 	digOK, _ := scrOK["digest"].(string)
 	instOK, _ := scrOK["instance_id"].(string)
-	rOK := admin.do("POST", base+"reply", map[string]any{"digest": digOK, "instance_id": instOK, "keys": []string{"enter"}})
+	rOK := admin.do("POST", base+"reply", map[string]any{"digest": digOK, "instance_id": instOK, "keys": []string{"enter"}, "choice": "Yes"})
 	mustStatus(t, rOK, http.StatusOK, "matching command while herdr lags at A")
 	if len(hd.typed()) != 1 {
 		t.Fatalf("expected 1 key sent when C.jsonl matches, got %v", hd.typed())
 	}
 
 	// 3. Process genuinely changes (pid 100 -> 200, start 200 -> 500, sidD), clearing history,
-	//    while herdr still lags at old process's sidA -> MUST fail closed (409 cannot_verify) with EN+ZH message!
+	//    while herdr still lags at old process's sidA -> MUST fail closed (approval_readonly on screen
+	//    and 409 approval_terminal_only on reply) with 0 additional keys sent!
 	h.srv.herdrSocks.setLocatedProc(id, "w1:p1", 200, 500, "claude", sidD, logD, "term-1", t0.Add(3*time.Second))
 	hd.setScreen(makeClaudeBashPromptScreen("echo after-restart"))
-	dig2, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rChanged := admin.do("POST", base+"reply", map[string]any{"digest": dig2, "keys": []string{"enter"}})
+	scr2 := admin.do("GET", base+"screen", nil).json()
+	dig2, _ := scr2["digest"].(string)
+	if ro, _ := scr2["approval_readonly"].(bool); !ro {
+		t.Fatalf("process change conflict must degrade screen to approval_readonly=true, got %+v", scr2)
+	}
+	rChanged := admin.do("POST", base+"reply", map[string]any{"digest": dig2, "instance_id": instOK, "keys": []string{"enter"}, "choice": "Yes"})
 	mustStatus(t, rChanged, http.StatusConflict, "process changed while herdr lags at old process")
-	if rChanged.code() != "cannot_verify" {
-		t.Fatalf("got code=%q body=%s, want cannot_verify", rChanged.code(), rChanged.Body)
+	if rChanged.code() != errCodeApprovalTerminalOnly {
+		t.Fatalf("got code=%q body=%s, want %s", rChanged.code(), rChanged.Body, errCodeApprovalTerminalOnly)
 	}
 	extra, _ := rChanged.json()["extra"].(map[string]any)
 	msgZh, _ := extra["message_zh"].(string)
@@ -485,10 +505,6 @@ func TestHerdrReplyChecksCurrentLogWhenHerdrLagsAndFailsClosedOnProcChange(t *te
 	if len(hd.typed()) != 1 {
 		t.Fatalf("expected no additional keys sent on process change, got %v", hd.typed())
 	}
-
-	// Esc cancel remains allowed even on session conflict.
-	rEsc := admin.do("POST", base+"reply", map[string]any{"digest": dig2, "keys": []string{"esc"}})
-	mustStatus(t, rEsc, http.StatusOK, "esc cancel allowed")
 }
 
 // TestRewindCheckHerdrSnapshotAllowsLagAndRejectsProcChange verifies Requirement 3.

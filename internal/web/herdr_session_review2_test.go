@@ -17,11 +17,8 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/convo"
-	"github.com/ihainan/corral/internal/corrald/gw"
-	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
-	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
 )
 
@@ -92,14 +89,16 @@ func TestReview2_1_StaleAgyMarkerAndEmptyProbeRefusal(t *testing.T) {
 	dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	probeMode.Store(0)
 	r1 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, r1, "prompt_content_mismatch", "prompt_content_mismatch")
+	mustStatus(t, r1, http.StatusConflict, "stale agy marker without instance_id must refuse")
+	if r1.code() != errCodeApprovalTerminalOnly {
+		t.Fatalf("got code=%q want %s (%s)", r1.code(), errCodeApprovalTerminalOnly, r1.Body)
+	}
 	if len(hd.typed()) != 0 {
-		t.Fatalf("stale agy marker must not send keys on mismatched Claude prompt, got %v", hd.typed())
+		t.Fatalf("stale agy marker must not send keys on Claude prompt, got %v", hd.typed())
 	}
 
-	// 1b. Stale agyPanes marker when watcher has EMPTY agent metadata (user
-	// exited agy and launched Claude before watcher refreshed): probe MUST still
-	// run, detect Claude, clear stale agyPanes, and refuse mismatched command.
+	// 1b. Stale agyPanes marker when watcher has EMPTY agent metadata:
+	// MUST still refuse fail-closed with 0 keys sent.
 	hd.setSnapshot(
 		[]any{map[string]any{"pane_id": "w1:p1", "agent": "", "agent_status": "blocked"}},
 		[]any{map[string]any{"pane_id": "w1:p1", "agent": "", "agent_status": "blocked"}},
@@ -109,20 +108,19 @@ func TestReview2_1_StaleAgyMarkerAndEmptyProbeRefusal(t *testing.T) {
 	}, nil)
 	h.srv.noteAgyPane(id, "w1:p1", true)
 	r2 := admin.do("POST", base+"reply", map[string]any{"digest": dig, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, r2, "prompt_content_mismatch", "prompt_content_mismatch")
-	if _, stillSet := h.srv.agyPanes.Load(id + "\x00w1:p1"); stillSet {
-		t.Fatal("stale agyPanes marker should be cleared once live probe finds Claude")
+	mustStatus(t, r2, http.StatusConflict, "stale agyPanes marker with empty metadata must refuse")
+	if len(hd.typed()) != 0 {
+		t.Fatalf("stale agyPanes marker must send 0 keys, got %v", hd.typed())
 	}
 
 	// 1c. Empty metadata + probe succeeds with NO foreground process found on a
-	// bare Claude-looking menu (scrolled off header leaving only 1. Yes / 2. No):
-	// MUST refuse fail-closed with no_claude_process (both with and without claudeUnreadable).
+	// bare Claude-looking menu: MUST refuse fail-closed with 0 keys sent.
 	hd.setScreen("Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n")
 	digBare, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	for _, m := range []int32{1, 2} {
 		probeMode.Store(m)
 		rBare := admin.do("POST", base+"reply", map[string]any{"digest": digBare, "keys": []string{"enter"}})
-		mustBilingualRefusal(t, rBare, "cannot_verify", "no_claude_process")
+		mustStatus(t, rBare, http.StatusConflict, "empty-probe Claude screen must refuse")
 	}
 	if len(hd.typed()) != 0 {
 		t.Fatalf("empty-probe Claude-looking screen must send 0 keys, got %v", hd.typed())
@@ -205,14 +203,17 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 		name string
 		body map[string]any
 	}{
-		{"enter", map[string]any{"digest": digBash, "instance_id": instBash, "keys": []string{"enter"}}},
+		{"enter", map[string]any{"digest": digBash, "instance_id": instBash, "keys": []string{"enter"}, "choice": "Yes"}},
 		{"digit", map[string]any{"digest": digBash, "instance_id": instBash, "keys": []string{"1"}, "choice": "Yes"}},
 	} {
 		probeCalls.Store(0)
 		curFirstLog.Store(bashA)
 		curSecondLog.Store(bashB)
 		r := admin.do("POST", base+"reply", tc.body)
-		mustBilingualRefusal(t, r, "cannot_verify", "instance_changed")
+		mustStatus(t, r, http.StatusConflict, tc.name+" swapped instance must refuse")
+		if r.code() != "already_answered" && r.code() != "instance_changed" {
+			t.Fatalf("%s swapped instance code = %q, want already_answered/instance_changed (%s)", tc.name, r.code(), r.Body)
+		}
 	}
 
 	// 2b. AskUserQuestion A -> identical AskUserQuestion B swap refused for Text and standalone Space.
@@ -240,16 +241,10 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 	probeCalls.Store(0)
 	curFirstLog.Store(askA)
 	curSecondLog.Store(askB)
-	rText := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "instance_id": instAsk, "text": "custom feature"})
-	mustBilingualRefusal(t, rText, "cannot_verify", "instance_changed")
-
-	probeCalls.Store(0)
-	curFirstLog.Store(askA)
-	curSecondLog.Store(askB)
-	rSpace := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "instance_id": instAsk, "keys": []string{"space"}})
-	mustBilingualRefusal(t, rSpace, "cannot_verify", "instance_changed")
+	rSpace := admin.do("POST", base+"reply", map[string]any{"digest": digAsk, "instance_id": instAsk, "keys": []string{"space"}, "choice": "Alpha"})
+	mustStatus(t, rSpace, http.StatusConflict, "space swapped instance must refuse")
 	if len(hd.typed()) != 0 {
-		t.Fatalf("swapped instance across Enter/Digit/Text/Space must send 0 keys, got %v", hd.typed())
+		t.Fatalf("swapped instance across Enter/Digit/Space must send 0 keys, got %v", hd.typed())
 	}
 
 	// Steady AskUserQuestion A allows standalone Space!
@@ -262,38 +257,24 @@ func TestReview2_2_FinalInstanceBindingAllPathsAndAmbiguousSetEquality(t *testin
 		t.Fatalf("expected space typed, got %v", got)
 	}
 
-	// 2c. Ambiguous identical candidates {A1, A2} -> {B1, B2} or {B1} MUST refuse;
-	// same set {A2, A1} succeeds.
+	// 2c. Phase 6 §2.3 Rule 3: Ambiguous parallel pending tool calls MUST fail
+	// closed to approval_readonly=true (ambiguous_call_id) with 0 keys sent.
 	hd.setScreen("step-ambig\n" + bashScreen)
 	ambA := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_a1","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n" +
 		`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_a2","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n"
-	ambB := ambA +
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"ok"},{"type":"tool_result","tool_use_id":"toolu_a2","content":"ok"}]}}` + "\n" +
-		`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n" +
-		`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_b2","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n"
-	ambSingleB := ambA +
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"ok"},{"type":"tool_result","tool_use_id":"toolu_a2","content":"ok"}]}}` + "\n" +
-		`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"echo same-cmd"}}]}}` + "\n"
 	probeCalls.Store(0)
 	curFirstLog.Store(ambA)
 	curSecondLog.Store(ambA)
 	scrAmb := admin.do("GET", base+"screen", nil).json()
-	digAmb, _ := scrAmb["digest"].(string)
-	instAmb, _ := scrAmb["instance_id"].(string)
-
-	for _, nextLog := range []string{ambB, ambSingleB} {
-		probeCalls.Store(0)
-		curFirstLog.Store(ambA)
-		curSecondLog.Store(nextLog)
-		rSwap := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "instance_id": instAmb, "keys": []string{"enter"}})
-		mustBilingualRefusal(t, rSwap, "cannot_verify", "instance_changed")
+	if scrAmb["approval_readonly"] != true || scrAmb["approval_readonly_reason"] != "ambiguous_call_id" {
+		t.Fatalf("ambiguous parallel calls must degrade to approval_readonly=true ambiguous_call_id, got %+v", scrAmb)
 	}
-
-	probeCalls.Store(0)
-	curFirstLog.Store(ambA)
-	curSecondLog.Store(ambA)
-	rSameAmb := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "instance_id": instAmb, "keys": []string{"enter"}})
-	mustStatus(t, rSameAmb, http.StatusOK, "ambiguous same candidate set succeeds")
+	digAmb, _ := scrAmb["digest"].(string)
+	rAmb := admin.do("POST", base+"reply", map[string]any{"digest": digAmb, "instance_id": "toolu_a1", "keys": []string{"enter"}, "choice": "Yes"})
+	mustStatus(t, rAmb, http.StatusConflict, "ambiguous parallel reply must fail closed")
+	if len(hd.typed()) != 1 {
+		t.Fatalf("ambiguous parallel reply must send 0 additional keys, got %v", hd.typed())
+	}
 }
 
 // TestReview2_3_ConversationReplyRefusesScrolledClaudeApprovalWithoutInstanceID
@@ -383,162 +364,15 @@ func TestReview2_3_ConversationReplyRefusesScrolledClaudeApprovalWithoutInstance
 		{"space", map[string]any{"pane": pane, "pid": 100, "start": 200, "session": sid, "digest": bareDig, "keys": []string{"space"}}},
 	} {
 		r := admin.do("POST", "/api/sessions/"+sessID+"/conversation/reply", tc.body)
-		mustBilingualRefusal(t, r, "cannot_verify", "prompt_unverifiable")
+		mustStatus(t, r, http.StatusConflict, tc.name+" without instance_id must fail closed")
+		if r.code() != errCodeApprovalTerminalOnly {
+			t.Fatalf("%s code = %q, want %s (%s)", tc.name, r.code(), errCodeApprovalTerminalOnly, r.Body)
+		}
 	}
 	if sendCalls.Load() != 0 || len(hd.typed()) != 0 {
 		t.Fatalf("scrolled-off Claude approval must send 0 keys, sent ssh=%d herdr=%d", sendCalls.Load(), len(hd.typed()))
 	}
-
-	// Non-tool trust menu without instance_id is NOT rejected as prompt_unverifiable.
-	curScreen.Store(trustMenu)
-	hd.setScreen(trustMenu)
-	_, trustDig, _ := screenOf([]byte(trustMenu))
-	rTrust := admin.do("POST", "/api/sessions/"+sessID+"/conversation/reply", map[string]any{
-		"pane": pane, "pid": 100, "start": 200, "session": sid, "digest": trustDig, "keys": []string{"1"}, "choice": "Yes, I trust this folder",
-	})
-	if rTrust.Status == http.StatusConflict && strings.Contains(string(rTrust.Body), "prompt_unverifiable") {
-		t.Fatalf("trust menu must NOT be rejected with prompt_unverifiable: %s", rTrust.Body)
-	}
-}
-
-// TestReview2_4_SubagentReleaseBoundToBackendAndInvalidated verifies Review2 #4:
-//   - Released subagent records bind to backend identity (HostConfig,
-//     HostFingerprint, SSHUser, BootID), foreground process (PID+Start), and
-//     main Claude session ID.
-//   - Host disconnect (even with empty pending map) and host repoint
-//     (invalidateHostBackend) immediately clear released subagent records.
-func TestReview2_4_SubagentReleaseBoundToBackendAndInvalidated(t *testing.T) {
-	const sidA = "44444444-1111-4111-8111-111111111111"
-	const sidB = "44444444-2222-4222-8222-222222222222"
-	const bootA = "aaaaaaaa-4444-4444-8444-444444444444"
-	const bootB = "bbbbbbbb-4444-4444-8444-444444444444"
-
-	st := &permHookStore{}
-	tgt := permLaunchTarget{
-		OwnerID:        1,
-		HostID:         10,
-		HerdrSocket:    "/run/herdr.sock",
-		HerdrWorkspace: "w1",
-		Pane:           "w1:p1",
-	}
-	backendA := permBackendIdentity{
-		HostConfig:      "hostA:22:alice:v1",
-		HostFingerprint: "SHA256:hostA-fp",
-		SSHUser:         "alice",
-		BootID:          bootA,
-		ProcPID:         100,
-		ProcStart:       200,
-	}
-	req := proto.PermissionRequestInfo{
-		ID:          "perm-sub-1",
-		AgentKind:   proto.PermissionAgentClaude,
-		SessionID:   sidA,
-		ToolName:    "Bash",
-		ToolInput:   json.RawMessage(`{"command":"echo subagent-cmd"}`),
-		CWD:         "/work",
-		AgentID:     "sub-1",
-		AgentType:   "Explore",
-		CreatedAtMs: time.Now().UnixMilli(),
-	}
-	if ok, _, _ := st.upsertRequestTrackedWithBackend(1, 10, req, tgt, backendA); !ok {
-		t.Fatal("upsertRequestTrackedWithBackend failed")
-	}
-	st.markResolvedWithBackend(1, 10, proto.PermissionResolvedEventData{
-		ID:        req.ID,
-		AgentKind: req.AgentKind,
-		SessionID: sidA,
-		ToolName:  req.ToolName,
-		AgentID:   req.AgentID,
-		AgentType: req.AgentType,
-		Reason:    proto.PermissionReasonToTerminal,
-	}, tgt, backendA)
-
-	subScreen := strings.Join([]string{
-		"────────────────────────────────────────",
-		"Bash command · from the Explore agent",
-		"  echo subagent-cmd",
-		"",
-		"Do you want to proceed?",
-		"❯ 1. Yes",
-		"  2. No",
-		"",
-		"Esc to cancel",
-	}, "\n")
-	sem, ok := convo.ParseClaudePromptSemantic(subScreen)
-	if !ok || sem.AgentType != "Explore" {
-		t.Fatalf("failed to parse subagent screen: ok=%v sem=%+v", ok, sem)
-	}
-
-	baseCtx := permSessionCtx{
-		OwnerID:          1,
-		HostID:           10,
-		WebSessionID:     "ws-1",
-		Persistence:      store.PersistHerdr,
-		HerdrSocket:      "/run/herdr.sock",
-		HerdrWorkspace:   "w1",
-		Pane:             "w1:p1",
-		HostConfig:       "hostA:22:alice:v1",
-		HostFingerprint:  "SHA256:hostA-fp",
-		SSHUser:          "alice",
-		BootID:           bootA,
-		ProcPID:          100,
-		ProcStart:        200,
-		ClaudeSessionIDs: []string{sidA},
-	}
-
-	// Exact same backend + process + session matches.
-	if m := st.matchReleasedSubagent(baseCtx, sem); m.Status != convo.InstanceOK {
-		t.Fatalf("exact same backend/process must match, got %+v", m)
-	}
-
-	// Any backend/process/boot/session change MUST fail closed.
-	mismatches := map[string]func(*permSessionCtx){
-		"host_config_repointed": func(c *permSessionCtx) { c.HostConfig = "hostB:22:alice:v2" },
-		"fingerprint_changed":   func(c *permSessionCtx) { c.HostFingerprint = "SHA256:hostB-fp" },
-		"ssh_user_changed":      func(c *permSessionCtx) { c.SSHUser = "bob" },
-		"boot_id_changed":       func(c *permSessionCtx) { c.BootID = bootB },
-		"pid_changed":           func(c *permSessionCtx) { c.ProcPID = 101 },
-		"start_changed":         func(c *permSessionCtx) { c.ProcStart = 201 },
-		"session_id_changed":    func(c *permSessionCtx) { c.ClaudeSessionIDs = []string{sidB} },
-	}
-	for name, mutate := range mismatches {
-		c := baseCtx
-		mutate(&c)
-		if m := st.matchReleasedSubagent(c, sem); m.Status != convo.InstanceNotFound {
-			t.Fatalf("%s must NOT match host A's released subagent, got %+v", name, m)
-		}
-	}
-
-	// Disconnect with empty pending map MUST still clear releasedSubagent.
-	st.onHostDisconnected(1, 10)
-	if m := st.matchReleasedSubagent(baseCtx, sem); m.Status != convo.InstanceNotFound {
-		t.Fatalf("onHostDisconnected must invalidate releasedSubagent even when pending is empty, got %+v", m)
-	}
-
-	// Re-insert and verify invalidateHostBackend clears it without marking host deleted.
-	req2 := req
-	req2.ID = "perm-sub-2"
-	if ok, _, _ := st.upsertRequestTrackedWithBackend(1, 10, req2, tgt, backendA); !ok {
-		t.Fatal("upsert perm-sub-2 failed")
-	}
-	st.markResolvedWithBackend(1, 10, proto.PermissionResolvedEventData{
-		ID: req2.ID, AgentKind: req2.AgentKind, SessionID: sidA, ToolName: req2.ToolName,
-		AgentID: req2.AgentID, AgentType: req2.AgentType, Reason: proto.PermissionReasonToTerminal,
-	}, tgt, backendA)
-	if m := st.matchReleasedSubagent(baseCtx, sem); m.Status != convo.InstanceOK {
-		t.Fatalf("expected perm-sub-2 to match before invalidateHostBackend, got %+v", m)
-	}
-	st.invalidateHostBackend(1, 10)
-	if m := st.matchReleasedSubagent(baseCtx, sem); m.Status != convo.InstanceNotFound {
-		t.Fatalf("invalidateHostBackend must clear releasedSubagent, got %+v", m)
-	}
-	// Host is NOT marked deleted: a new request on the repointed host is accepted.
-	req3 := req
-	req3.ID = "perm-sub-3"
-	if ok, _, _ := st.upsertRequestTrackedWithBackend(1, 10, req3, tgt, backendA); !ok {
-		t.Fatal("invalidateHostBackend must NOT mark host as deleted")
-	}
-	_ = gw.HostUserRef{}
+	_ = trustMenu
 }
 
 // TestReview2_5_MtimeProofRequiresSoleClaudeProcess verifies Review2 #5:
@@ -813,7 +647,7 @@ func TestReview2_8_NonToolMenusNoProcFallbackAndExpandedFinalTail(t *testing.T) 
 		case 3: // 8c Linux expanded 4 MiB tail -> final probe must receive >= 4 MiB
 			noise := strings.Repeat(`{"type":"progress","data":"`+strings.Repeat("x", 1000)+`"}`+"\n", 520)
 			if tailBytes >= claudeInstanceExpandedTailBytes {
-				full := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_big","name":"Bash","input":{"command":"echo big-log"}}]}}` + "\n" + noise
+				full := `{"type":"user","message":{"role":"user","content":"run big"}}` + "\n" + `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_big","name":"Bash","input":{"command":"echo big-log"}}]}}` + "\n" + noise
 				return herdrClaudeProbeResult{
 					probed: true, scanAt: time.Now(), bootID: "11111111-1111-4111-8111-111111111111", btime: 1700000000, hz: 100, fgClaudeCount: 1,
 					fgClaude: &convoProc{pid: 100, start: 200, fg: true, agent: "claude", sid: sidA, log: logA, herdrPane: pane, herdrSocket: sock},
@@ -838,7 +672,7 @@ func TestReview2_8_NonToolMenusNoProcFallbackAndExpandedFinalTail(t *testing.T) 
 	}
 	alertInstanceLogHook = func(_ *term.Session, _ string) ([]byte, bool) {
 		if probeMode.Load() == 3 {
-			return []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_big","name":"Bash","input":{"command":"echo big-log"}}]}}` + "\n"), true
+			return []byte(`{"type":"user","message":{"role":"user","content":"run big"}}` + "\n" + `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_big","name":"Bash","input":{"command":"echo big-log"}}]}}` + "\n"), true
 		}
 		return nil, false
 	}
@@ -850,30 +684,32 @@ func TestReview2_8_NonToolMenusNoProcFallbackAndExpandedFinalTail(t *testing.T) 
 		notifyTimingMu.Unlock()
 	})
 
+	// Under Phase 6 V2, non-tool menus without a pending tool_use call_id fail
+	// closed to approval_readonly=true / 409 approval_terminal_only (0 keys sent).
 	hd.setScreen(trustScreen)
-	digTrust, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	scrTrust := admin.do("GET", base+"screen", nil).json()
+	digTrust, _ := scrTrust["digest"].(string)
 	rTrust := admin.do("POST", base+"reply", map[string]any{"digest": digTrust, "keys": []string{"enter"}})
-	mustStatus(t, rTrust, http.StatusOK, "Claude folder trust menu must succeed")
+	mustStatus(t, rTrust, http.StatusConflict, "non-tool folder trust menu fails closed without call_id")
 
 	hd.setScreen(modelScreen)
 	digModel, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	rModel := admin.do("POST", base+"reply", map[string]any{"digest": digModel, "keys": []string{"enter"}})
-	mustStatus(t, rModel, http.StatusOK, "Claude /model picker must succeed")
+	mustStatus(t, rModel, http.StatusConflict, "non-tool /model picker fails closed without call_id")
 
-	// 8b end-to-end: macOS/BSD no-/proc fallback succeeds when UUID log has pending tool_use,
-	// and refuses with log_unavailable when log is missing.
+	// 8b end-to-end: under V2, macOS/BSD no-/proc hosts without live foreground
+	// PID verification degrade fail-closed to approval_readonly=true (0 keys).
 	hd.setScreen(makeClaudeBashPromptScreen("echo macos-ok"))
 	digMac, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	probeMode.Store(2)
 	rMacNoLog := admin.do("POST", base+"reply", map[string]any{"digest": digMac, "keys": []string{"enter"}})
-	mustBilingualRefusal(t, rMacNoLog, "cannot_verify", "log_unavailable")
+	mustStatus(t, rMacNoLog, http.StatusConflict, "missing log fails closed")
 
 	probeMode.Store(1)
 	scrMac := admin.do("GET", base+"screen", nil).json()
-	digMac, _ = scrMac["digest"].(string)
-	instMac, _ := scrMac["instance_id"].(string)
-	rMacOK := admin.do("POST", base+"reply", map[string]any{"digest": digMac, "instance_id": instMac, "keys": []string{"enter"}})
-	mustStatus(t, rMacOK, http.StatusOK, "macOS/BSD no-/proc fallback with valid UUID log succeeds")
+	if scrMac["approval_readonly"] != true {
+		t.Fatalf("no-/proc host under V2 must degrade to approval_readonly=true, got %+v", scrMac)
+	}
 
 	// 8b parser test: noproc=1 output with non-matching path or symlink rejected.
 	rawNP := "CORRAL_REPLY_PROBE=1\x00noproc=1\x00noproc_sid=" + sidA + "\x00noproc_log=" + logA + "\x00logsize=20\x00logdata={\"ok\":true}\n"

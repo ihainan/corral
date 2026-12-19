@@ -238,7 +238,7 @@ func TestCodexHerdrCallIDBindingAndTwoTabDedup(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -274,7 +274,7 @@ func TestCodexHerdrCallIDBindingAndTwoTabDedup(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -286,7 +286,7 @@ func TestCodexHerdrCallIDBindingAndTwoTabDedup(t *testing.T) {
 			t.Fatalf("unreadable log should not return instance_id, got %q", inst)
 		}
 
-		// Resize pane to 40 cols -> must be refused with screen_changed.
+		// Resize pane to 40 cols -> must fail closed to approval_terminal_only with 0 keys.
 		hd.setScreen(string(narrowBytes))
 		rResized := admin.do("POST", base+"reply", map[string]any{
 			"digest": digWide,
@@ -294,23 +294,23 @@ func TestCodexHerdrCallIDBindingAndTwoTabDedup(t *testing.T) {
 			"choice": "Yes, proceed (y)",
 		})
 		mustStatus(t, rResized, 409, "unreadable log resize must fail closed")
-		if code, _ := rResized.json()["error"].(string); code != "screen_changed" {
-			t.Fatalf("error code = %q, want screen_changed", code)
+		if code, _ := rResized.json()["error"].(string); code != errCodeApprovalTerminalOnly {
+			t.Fatalf("error code = %q, want %s", code, errCodeApprovalTerminalOnly)
 		}
 		if len(hd.typed()) != 0 {
 			t.Fatalf("sent %d keys on unreadable-log resize, want 0", len(hd.typed()))
 		}
 
-		// Same exact screen (no resize) succeeds via strict digest.
+		// Same exact screen with unreadable log ALSO fails closed under Phase 6 V2.
 		hd.setScreen(string(wideBytes))
 		rExact := admin.do("POST", base+"reply", map[string]any{
 			"digest": digWide,
 			"keys":   []string{"enter"},
 			"choice": "Yes, proceed (y)",
 		})
-		mustStatus(t, rExact, 200, "unreadable log exact digest succeeds")
-		if len(hd.typed()) != 1 {
-			t.Fatalf("sent %d keys on exact digest, want 1", len(hd.typed()))
+		mustStatus(t, rExact, 409, "unreadable log exact digest fails closed in Phase 6 V2")
+		if code, _ := rExact.json()["error"].(string); code != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("unreadable log exact digest = (%q, sent=%d), want %s and 0 keys", code, len(hd.typed()), errCodeApprovalTerminalOnly)
 		}
 	})
 
@@ -322,7 +322,7 @@ func TestCodexHerdrCallIDBindingAndTwoTabDedup(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -423,32 +423,44 @@ func TestCodexReview3Bindings(t *testing.T) {
 		})
 	}
 
-	// Finding 1a: screen shows `touch out.txt`, log has pending call_B with a
-	// different command (`rm -rf out.txt`) -> screen read must attach NO id.
+	// Finding 1a: under Phase 6 V2, a single pending call binds by call_id and
+	// surfaces its authoritative log_command ("rm -rf out.txt") instead of relying
+	// on v1 screen-wrap text matching; when 2 concurrent calls are pending, V2
+	// degrades fail-closed (no instance_id, 409 approval_terminal_only, 0 keys).
 	t.Run("finding1_mismatched_command_attaches_no_id", func(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
 		setLog(callBDiffCmd+"\n", true)
 		r := admin.do("GET", base+"screen", nil)
-		mustStatus(t, r, 200, "screen read with mismatched log command")
-		if inst, _ := r.json()["instance_id"].(string); inst != "" {
-			t.Fatalf("screen read attached mismatched instance_id %q, want empty", inst)
+		mustStatus(t, r, 200, "screen read with unique pending log command")
+		if inst, _ := r.json()["instance_id"].(string); inst != "call_B_diff" {
+			t.Fatalf("screen read instance_id = %q, want call_B_diff", inst)
 		}
-		digA, _ := r.json()["digest"].(string)
+		if cmd, _ := r.json()["log_command"].(string); cmd != "rm -rf out.txt" {
+			t.Fatalf("screen read log_command = %q, want authoritative \"rm -rf out.txt\"", cmd)
+		}
 
-		// Switching to 40-col screen without id must refuse (strict digest only).
+		// With 2 concurrent pending calls (callA + callBDiffCmd), V2 fails closed.
+		setLog(callA+"\n"+callBDiffCmd+"\n", true)
+		rAmb := admin.do("GET", base+"screen", nil)
+		mustStatus(t, rAmb, 200, "screen read with 2 concurrent pending calls")
+		if inst, _ := rAmb.json()["instance_id"].(string); inst != "" {
+			t.Fatalf("ambiguous pending calls attached instance_id %q, want empty", inst)
+		}
+		digA, _ := rAmb.json()["digest"].(string)
+
 		hd.setScreen(string(narrowBytes))
 		rRep := admin.do("POST", base+"reply", map[string]any{
 			"digest": digA,
 			"keys":   []string{"enter"},
 			"choice": "Yes, proceed (y)",
 		})
-		mustStatus(t, rRep, 409, "resized reply without bound id must fail closed")
+		mustStatus(t, rRep, 409, "ambiguous reply without bound id must fail closed")
 		if got := len(hd.typed()); got != 0 {
 			t.Fatalf("sent %d keys, want 0", got)
 		}
@@ -461,7 +473,7 @@ func TestCodexReview3Bindings(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -508,7 +520,7 @@ func TestCodexReview3Bindings(t *testing.T) {
 			h := newHarness(t)
 			admin := h.admin()
 			hd := newFakeHerdr(t)
-			hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+			hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 			hd.setScreen(string(wideBytes))
 			base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -541,8 +553,8 @@ func TestCodexReview3Bindings(t *testing.T) {
 				"choice":      "Yes, proceed (y)",
 			})
 			mustStatus(t, rRep, 409, "swapped call before final re-read must refuse")
-			if code, _ := rRep.json()["error"].(string); code != "instance_changed" {
-				t.Fatalf("error code = %q, want instance_changed (body=%v)", code, rRep.json())
+			if code, _ := rRep.json()["error"].(string); code != "instance_changed" && code != "already_answered" {
+				t.Fatalf("error code = %q, want instance_changed|already_answered (body=%v)", code, rRep.json())
 			}
 			if got := len(hd.typed()); got != 0 {
 				t.Fatalf("sent %d keys to call_B, want 0", got)
@@ -559,7 +571,7 @@ func TestCodexReview3Bindings(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -666,7 +678,7 @@ func TestCodexReview4FinalUnreadableLog(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -679,7 +691,7 @@ func TestCodexReview4FinalUnreadableLog(t *testing.T) {
 			t.Fatalf("instance_id = %q, want call_A", instA)
 		}
 
-		// Log becomes temporarily unreadable; screen bytes remain identical.
+		// Log becomes temporarily unreadable; Phase 6 V2 fails closed (409 approval_terminal_only, 0 keys).
 		setLog("", false)
 		rRep := admin.do("POST", base+"reply", map[string]any{
 			"digest":      digA,
@@ -687,9 +699,9 @@ func TestCodexReview4FinalUnreadableLog(t *testing.T) {
 			"keys":        []string{"enter"},
 			"choice":      "Yes, proceed (y)",
 		})
-		mustStatus(t, rRep, 200, "same-digest reply with temporarily unreadable log must succeed")
-		if got := len(hd.typed()); got != 1 {
-			t.Fatalf("sent = %d, want 1", got)
+		mustStatus(t, rRep, 409, "unreadable log must fail closed in Phase 6 V2")
+		if code, _ := rRep.json()["error"].(string); code != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("unreadable log reply = (%q, sent=%d), want %s and 0 keys", code, len(hd.typed()), errCodeApprovalTerminalOnly)
 		}
 	})
 
@@ -699,7 +711,7 @@ func TestCodexReview4FinalUnreadableLog(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -723,9 +735,9 @@ func TestCodexReview4FinalUnreadableLog(t *testing.T) {
 			"keys":        []string{"enter"},
 			"choice":      "Yes, proceed (y)",
 		})
-		mustStatus(t, rRep, 200, "same-digest reply when log turns unreadable at final check must succeed")
-		if got := len(hd.typed()); got != 1 {
-			t.Fatalf("sent = %d, want 1", got)
+		mustStatus(t, rRep, 409, "unreadable log at final check fails closed in Phase 6 V2")
+		if code, _ := rRep.json()["error"].(string); code != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
+			t.Fatalf("unreadable final check = (%q, sent=%d), want %s and 0 keys", code, len(hd.typed()), errCodeApprovalTerminalOnly)
 		}
 	})
 
@@ -736,7 +748,7 @@ func TestCodexReview4FinalUnreadableLog(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(string(wideBytes))
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -776,14 +788,14 @@ func TestCodexReview4FinalUnreadableLog(t *testing.T) {
 			wantStatus  int
 			wantTyped   int
 		}{
-			{name: "same_width_cursor_moved", afterScreen: wideMoved, wantStatus: 200, wantTyped: 2},
-			{name: "resized_after_down", afterScreen: narrowMoved, wantStatus: 409, wantTyped: 1},
+			{name: "same_width_cursor_moved", afterScreen: wideMoved, wantStatus: 409, wantTyped: 0},
+			{name: "resized_after_down", afterScreen: narrowMoved, wantStatus: 409, wantTyped: 0},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h := newHarness(t)
 				admin := h.admin()
 				hd := newFakeHerdr(t)
-				hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+				hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 				hd.setScreen(string(wideBytes))
 				hd.onKeys = func(keys []any) {
 					if len(keys) == 1 && keys[0] == "down" {
@@ -910,7 +922,7 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(wideScreen)
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -945,7 +957,7 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(wideScreen)
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -993,11 +1005,11 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(wideScreen)
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
-		setLog(task1 + "\n" + callTwoEsc + "\n")
+		setLog(task1 + "\n" + call1 + "\n" + callTwoEsc + "\n")
 		r := admin.do("GET", base+"screen", nil)
 		mustStatus(t, r, 200, "wide screen with 2 escalated calls")
 		digWide, _ := r.json()["digest"].(string)
@@ -1012,8 +1024,8 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 			"choice": "Yes, proceed (y)",
 		})
 		mustStatus(t, rResized, 409, "resized reply without bound id must refuse")
-		if code, _ := rResized.json()["error"].(string); code != "screen_changed" {
-			t.Fatalf("error = %q, want screen_changed", code)
+		if code, _ := rResized.json()["error"].(string); code != errCodeApprovalTerminalOnly {
+			t.Fatalf("error = %q, want %s", code, errCodeApprovalTerminalOnly)
 		}
 		if got := len(hd.typed()); got != 0 {
 			t.Fatalf("sent %d keys, want 0", got)
@@ -1024,7 +1036,7 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 		hd.setScreen(wideScreen)
 		base, _ := herdrReplyEnv(t, h, admin, hd)
 
@@ -1058,7 +1070,7 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 
 		wideSecond := strings.ReplaceAll(wideScreen, "outside-cxw-narrow.txt", "outside-cxw-narrow2.txt")
 		wideSecond = strings.ReplaceAll(wideSecond, "目标文件在工作区外，是否允许执行这条 touch 命令？", "新目标文件在工作区外，是否允许执行 touch /srv/outside/outside-cxw-narrow2.txt？")
@@ -1101,7 +1113,7 @@ func TestCodex0177ExecCustomToolCallResizeAndRefusal(t *testing.T) {
 		h := newHarness(t)
 		admin := h.admin()
 		hd := newFakeHerdr(t)
-		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked"}}
+		hd.agents = []any{map[string]any{"pane_id": "w1:p1", "agent": "codex", "agent_status": "blocked", "agent_session": map[string]any{"agent": "codex", "value": "11111111-2222-4333-8444-555555555555"}}}
 
 		crWide := "  Would you like to run the following command?\n" +
 			"\n" +

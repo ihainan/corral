@@ -162,11 +162,17 @@ const (
 	// verbatim pending call verification, CheckDialogReady screen readiness
 	// verification, and pre-send LogCursor snapshotting in PaneSendResult.
 	FeatureCallIDSendGate = "call-id-send-gate"
+	// FeatureCallIDStrictGate indicates the daemon enforces Phase 6 strict
+	// fail-closed call_id uniqueness in call: gates (no legacy v1 command-preview
+	// disambiguation when >= 2 parallel calls are pending or on clipped >4 MiB
+	// logs). Gateways only delegate call: directly to daemons advertising both
+	// FeatureCallIDSendGate and FeatureCallIDStrictGate.
+	FeatureCallIDStrictGate = "call_id_strict_gate"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

@@ -124,15 +124,21 @@ func TestRound6Item4_NoProcEscDoesNotUseStaleCachedSession(t *testing.T) {
 	mustStatus(t, rrA, http.StatusOK, "reply session A")
 
 	// 2. Switch probe to no-/proc mode returning stale noProcSID=sidA (cannot
-	// verify live foreground session). Submit Esc without instance_id within 10s.
+	// verify live foreground session). Under Phase 6 V2, unverified no-/proc
+	// Esc fails closed (409 approval_terminal_only, 0 extra keys) rather than
+	// relying on stale cached sidA.
 	mu.Lock()
 	inNoProcMode = true
 	mu.Unlock()
+	typedBefore := len(hd.typed())
 	rrEsc := admin.do("POST", base+"reply", map[string]any{
 		"digest": dig,
 		"keys":   []string{"esc"},
 	})
-	mustStatus(t, rrEsc, http.StatusOK, "no-/proc Esc must NOT be blocked by stale cached sidA")
+	mustStatus(t, rrEsc, http.StatusConflict, "no-/proc Esc fails closed in Phase 6 V2")
+	if rrEsc.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != typedBefore {
+		t.Fatalf("no-/proc Esc = (%q, typed=%d->%d), want %s with 0 extra keys", rrEsc.code(), typedBefore, len(hd.typed()), errCodeApprovalTerminalOnly)
+	}
 	h.srv.receiptVerifyWg.Wait()
 }
 

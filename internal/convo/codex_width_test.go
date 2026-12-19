@@ -706,10 +706,10 @@ func TestCodexReview3Regressions(t *testing.T) {
 		}
 	})
 
-	// Finding 1 (convo unit): CodexPendingCallMatchesScreen must match all 120
-	// real Codex width fixtures against their own input.json and reject
-	// mismatched commands, non-tool prompts, and mismatched question prompts.
-	t.Run("finding1_pending_call_matches_screen_all_fixtures", func(t *testing.T) {
+	// All 120 real Codex width fixtures must satisfy CheckDialogReady and
+	// classify as V2DialogPermission compatible with exec_command, while
+	// non-tool prompts classify as V2DialogNonTool.
+	t.Run("finding1_dialog_ready_and_compat_all_fixtures", func(t *testing.T) {
 		dir := filepath.Join("testdata", "codex-width")
 		ents, err := os.ReadDir(dir)
 		if err != nil {
@@ -725,36 +725,9 @@ func TestCodexReview3Regressions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			inBytes, err := os.ReadFile(filepath.Join(dir, tag+"-input.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var in codexWidthInput
-			if err := json.Unmarshal(inBytes, &in); err != nil {
-				t.Fatal(err)
-			}
-			args := in.Case.Turn[0].Args
-			cmd, _ := args["cmd"].(string)
-			just, _ := args["justification"].(string)
-			ownCall := CodexInstanceMatch{
-				Status:        InstanceOK,
-				CallID:        "call_own",
-				Name:          "exec_command",
-				Cmd:           clean(cmd),
-				Justification: clean(just),
-			}
-			if !CodexPendingCallMatchesScreen(ownCall, string(visBytes)) {
-				t.Fatalf("%s: CodexPendingCallMatchesScreen(ownCall) = false, want true", tag)
-			}
-			wrongCall := CodexInstanceMatch{
-				Status:        InstanceOK,
-				CallID:        "call_wrong",
-				Name:          "exec_command",
-				Cmd:           "rm -rf /definitely-not-this-command",
-				Justification: "different reason",
-			}
-			if CodexPendingCallMatchesScreen(wrongCall, string(visBytes)) {
-				t.Fatalf("%s: CodexPendingCallMatchesScreen(wrongCall) = true, want false", tag)
+			rd := CheckDialogReady("codex", string(visBytes))
+			if !rd.Ready || ClassifyDialogKind("codex", rd) != V2DialogPermission || !CodexToolCompatibleWithDialog("exec_command", rd) {
+				t.Fatalf("%s: CheckDialogReady/CodexToolCompatibleWithDialog failed: rd=%+v kind=%q", tag, rd, ClassifyDialogKind("codex", rd))
 			}
 			matched++
 		}
@@ -765,21 +738,16 @@ func TestCodexReview3Regressions(t *testing.T) {
 		// Non-tool prompts (e.g. Implement this plan?, Trust this folder?) must
 		// never bind to a pending tool call.
 		planScreen := "  Plan body\n\n  Implement this plan?\n\n› 1. Yes, implement this plan\n  2. No, stay in Plan mode\n\n  Press enter to confirm or esc to go back"
-		anyExec := CodexInstanceMatch{Status: InstanceOK, CallID: "call_1", Name: "exec_command", Cmd: "touch out.txt"}
-		if CodexPendingCallMatchesScreen(anyExec, planScreen) {
+		if CodexToolCompatibleWithDialog("exec_command", CheckDialogReady("codex", planScreen)) {
 			t.Fatal("Implement this plan? must not match a pending exec_command")
 		}
 		qScreen := "Questions 1/1\nWhich release?\n› 1. release candidate\n  2. release  candidate\n  tab to add notes | enter to submit answer"
-		if CodexPendingCallMatchesScreen(anyExec, qScreen) {
+		rdQ := CheckDialogReady("codex", qScreen)
+		if CodexToolCompatibleWithDialog("exec_command", rdQ) {
 			t.Fatal("Questions 1/1 must not match a pending exec_command")
 		}
-		qMatch := CodexInstanceMatch{Status: InstanceOK, CallID: "call_q", Name: "request_user_input", Questions: []string{"Which release?"}}
-		if !CodexPendingCallMatchesScreen(qMatch, qScreen) {
-			t.Fatal("Questions 1/1 must match matching request_user_input")
-		}
-		qWrong := CodexInstanceMatch{Status: InstanceOK, CallID: "call_q2", Name: "request_user_input", Questions: []string{"Different question?"}}
-		if CodexPendingCallMatchesScreen(qWrong, qScreen) {
-			t.Fatal("Questions 1/1 must not match request_user_input with different question")
+		if !CodexToolCompatibleWithDialog("request_user_input", rdQ) {
+			t.Fatal("Questions 1/1 must be compatible with request_user_input")
 		}
 	})
 }

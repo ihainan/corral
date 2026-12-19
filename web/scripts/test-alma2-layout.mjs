@@ -475,7 +475,7 @@ window.__renderAlma2 = function(theme, lang, width) {
     await exitDone
     await new Promise((r) => server.close(() => r()))
     try {
-      rmSync(chromeUserDataDir, { recursive: true, force: true })
+      rmSync(chromeUserDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     } catch {
       // ignore
     }

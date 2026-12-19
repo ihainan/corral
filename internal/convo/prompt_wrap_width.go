@@ -1,13 +1,9 @@
 package convo
 
+import "strings"
+
 // Bun stringWidth / wrapAnsi per-codepoint terminal column widths (ambiguous as
 // narrow, matching Bun v1.4.x visibleCodepointWidth).
-//
-// Characters whose grapheme-cluster width can differ from the sum of codepoint
-// widths (regional indicator flags, keycap sequences with U+20E3, ZWJ emoji,
-// skin-tone modifiers, variation selectors) are guarded by wrapUncertain in
-// prompt_wrap.go; U+20E3 itself is width 0 here (matching visibleCodepointWidth
-// and Unicode Me).
 
 type wrapRuneRange struct {
 	lo, hi rune
@@ -59,6 +55,31 @@ func StringDisplayWidth(s string) int {
 		w += wrapRuneWidth(r)
 	}
 	return w
+}
+
+func wrapWidth(s string) int {
+	return StringDisplayWidth(s)
+}
+
+// wrapExpandTabs draws each tab of one value line as spaces up to the next
+// multiple of 8 cells.
+func wrapExpandTabs(line string) string {
+	if !strings.Contains(line, "\t") {
+		return line
+	}
+	var b strings.Builder
+	col := 0
+	for _, r := range line {
+		if r == '\t' {
+			n := 8 - col%8
+			b.WriteString(strings.Repeat(" ", n))
+			col += n
+			continue
+		}
+		b.WriteRune(r)
+		col += wrapRuneWidth(r)
+	}
+	return b.String()
 }
 
 // wrapZeroWidthRanges lists all non-Latin-1 codepoints with column width 0 in

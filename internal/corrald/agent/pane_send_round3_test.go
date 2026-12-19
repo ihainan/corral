@@ -402,8 +402,10 @@ func TestRound3Repro_Item8_NoPartialApprovalFromPreWriteRetry(t *testing.T) {
 		return nil
 	})
 
-	gate := "reply:" + steadyDigest([]byte(scr)) + ":" + hex.EncodeToString([]byte("2. Yes, and don't ask again for similar commands"))
+	logPath := h.writeClaudePendingCallLog(sid, "toolu_r3_1", "echo hi")
+	gate := "call:claude:" + hex.EncodeToString([]byte(sid)) + ":" + hex.EncodeToString([]byte("toolu_r3_1")) + ":" + hex.EncodeToString([]byte("2. Yes, and don't ask again for similar commands"))
 	p := h.baseKeysParams([]string{"Down", "Enter"}, gate)
+	p.LogPath = logPath
 	res := h.ps.Send(context.Background(), p)
 	_, keys := h.writes()
 	if res.Exit != exitCheckFailed || res.KeysSent != 0 || len(keys) != 0 {

@@ -163,7 +163,6 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		SubagentHoldTimeout: opts.PermissionSubagentHoldTimeout,
 		PollInterval:        opts.PermissionPollInterval,
 	})
-	sender.SetPermissions(perms)
 
 	dvOpts := opts.DevinAdapterOpts
 	if dvOpts.Locator == nil {
