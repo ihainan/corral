@@ -250,6 +250,65 @@ export function breakable(text: string): ReactNode {
   out.push(text.slice(at))
   return out
 }
+// A link to a subagent conversation, as Antigravity CLI writes them
+// ("[Neon 实现子智能体](conversation://<uuid>)"): opens the subagent drawer
+// when a handler is present and the target is not the current conversation itself.
+export interface ConvoLinkOpenTarget {
+  agent: string
+  title?: string
+}
+export interface ConvoLinkContextValue {
+  openSub?: (target: ConvoLinkOpenTarget) => void
+  selfId?: string
+}
+export const ConvoLinkOpenContext = createContext<
+  ConvoLinkContextValue | ((target: ConvoLinkOpenTarget) => void) | undefined
+>(undefined)
+
+function stripInlineFormatting(s: string): string {
+  return s
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .trim()
+}
+
+function ConvoLink({ label, agentId }: { label: string; agentId: string }) {
+  const ctx = useContext(ConvoLinkOpenContext)
+  const hl = useContext(HighlightOf)
+  const hlQuery = useContext(HighlightQueryOf)
+  const openSub = typeof ctx === 'function' ? ctx : ctx?.openSub
+  const selfId = typeof ctx === 'function' ? undefined : ctx?.selfId?.toLowerCase()
+  const plainLabel = stripInlineFormatting(label) || label
+  const canOpen = !!openSub && (!selfId || selfId !== agentId)
+  const base = canOpen ? (
+    <button
+      type="button"
+      className="md-convo-link"
+      data-convo-agent={agentId}
+      title={t('sub.open')}
+      onClick={() => openSub({ agent: agentId, title: plainLabel })}
+    >
+      {hl ? hl(plainLabel) : plainLabel}
+    </button>
+  ) : (
+    <span className="md-convo-link is-static" data-convo-agent={agentId}>
+      {hl ? hl(plainLabel) : plainLabel}
+    </span>
+  )
+  if (hl && hasTargetOnlyHit(plainLabel, agentId, hl, hlQuery)) {
+    return (
+      <>
+        {base}
+        <span className="md-link-hit"> ({hl(agentId)})</span>
+      </>
+    )
+  }
+  return base
+}
+
 // A link to a file on the host, as Codex writes them ("[a.go:12](/home/me/a.go:12)")
 // or Antigravity CLI writes them ("[a.go](file:///home/me/a.go#L12)"):
 // its words, as a path to act on where the page can (null: as code, the
@@ -799,6 +858,8 @@ const spans: SpanRule[] = [
   { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\((\/(?!\/)(?:[^\s()]|\([^\s()]{0,200}\)){1,2000})\)/g, isLink: true, make: (m, k, _hl, _hq, htmlOpts) => <FileLink key={k} label={m[1]} target={m[2]} htmlOpts={htmlOpts} /> },
   // (A file:// link to a file on the host, as Antigravity CLI writes them: "[a.go](file:///home/me/a.go#L10-L20)".)
   { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(file:\/\/(?:localhost)?(\/(?!\/)(?:[^\s()]|\([^\s()]{0,200}\)){1,2000})\)/gi, isLink: true, make: (m, k, _hl, _hq, htmlOpts) => <FileLink key={k} label={m[1]} target={decodeFileTarget(m[2])} htmlOpts={htmlOpts} /> },
+  // (A conversation:// link to a subagent conversation, as Antigravity CLI writes them: "[Neon](conversation://<uuid>)".)
+  { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(conversation:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/gi, isLink: true, make: (m, k) => <ConvoLink key={k} label={m[1]} agentId={m[2].toLowerCase()} /> },
   // (A link to a file relative to the agent's folder, as Claude Code writes them: "[a.ts](src/a.ts#L42)". No scheme, no anchor alone.)
   { re: /\[((?:[^[\]\n]|\[[^[\]\n]{0,200}\]){1,500})\]\(((?![a-zA-Z][\w+.-]*:|#|\/)[^\s()<>]{1,1024})\)/g, isLink: true, make: (m, k, _hl, _hq, htmlOpts) => <FileLink key={k} label={m[1]} target={m[2]} rel htmlOpts={htmlOpts} /> },
   { re: new RegExp(`https?://[^\\s<>()${wide}"']{0,2000}[^\\s<>()${wide}"'.,;:!?]`, 'g'), isLink: true, make: (m, k, hl) => link(m[0], hl ? hl(m[0]) : m[0], k) },

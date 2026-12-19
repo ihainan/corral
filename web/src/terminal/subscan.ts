@@ -12,6 +12,7 @@ export interface SubScanAgent {
   what?: string
   depth?: number // (2 and on: sent off by a subagent)
   ts?: string
+  model?: string
   tool?: ConvoTool
   tokens?: number
 }

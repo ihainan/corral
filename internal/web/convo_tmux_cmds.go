@@ -21,20 +21,23 @@ func (s *Server) tmuxCmdsOf(sess *term.Session) *cmdProber {
 	if p, ok := s.tmuxCmds.Load(sess.ID); ok {
 		return p.(*cmdProber)
 	}
-	rawScan := func(ctx context.Context) (map[string][]bgCmd, bool, error) {
-		out, err := sshx.Output(ctx, sess.Client(), cmdScanCommand(), cmdScanMax)
+	rawScan := func(ctx context.Context, watched []string) (map[string][]bgCmd, map[string][]bgAgent, map[string]map[string]bool, bool, error) {
+		out, err := sshx.Output(ctx, sess.Client(), cmdScanCommand(watched...), cmdScanMax)
 		if err != nil {
 			s.recordCorraldHintSessionError(sess, HintOpStatus, err)
-			return nil, false, err
+			return nil, nil, nil, false, err
 		}
 		got, whole, budgetCut := parseCmdScanDetail(string(out))
 		if budgetCut {
-			return nil, false, errScanBudget
+			return nil, nil, nil, false, errScanBudget
 		}
-		return got, whole, nil
+		return got, parseBgSubScan(string(out)), parseBgIDs(string(out)), whole, nil
 	}
-	p := newCmdProber(s.wrapTmuxBgCmdScan(sess.HostID, rawScan))
+	p := newCmdSubProber(s.wrapBgCmdScan(sess.HostID, rawScan))
 	p.forget = tmuxForget
+	p.setPoke(func() {
+		s.tmuxWatch.refreshBg(sess.ID)
+	})
 	if was, loaded := s.tmuxCmds.LoadOrStore(sess.ID, p); loaded {
 		return was.(*cmdProber)
 	}

@@ -181,6 +181,9 @@ func (s *Server) agyRunningOnHost(sess *term.Session, st *convoState) {
 }
 
 func agyRunGone(r convo.Running, live []bgCmd, n int, all []convo.Running) bool {
+	if r.Kind != "cmd" {
+		return false
+	}
 	if len(live) == 0 {
 		return true
 	}

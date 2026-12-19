@@ -24,6 +24,7 @@ import (
 
 const (
 	subScanMax     = 120      // logs looked at, the newest first
+	agySubScanMax  = 32       // latest dispatched agy subagents scanned per request
 	subScanOutMax  = 6 << 20  // what a scan may print
 	subScanRowsMax = 64 << 10 // of one log's last rows (detail): more is left out
 	// (Of how many (detail): so that the frames and all those fit subScanOutMax.)
@@ -74,6 +75,7 @@ type subScanAgent struct {
 	What   string      `json:"what,omitempty"`   // what it was sent for
 	Depth  int         `json:"depth,omitempty"`  // 1: the session's own; 2 and on: sent off by a subagent
 	Time   string      `json:"ts,omitempty"`     // when it began
+	Model  string      `json:"model,omitempty"`  // (detail) model answering this subagent, when reported
 	Tool   *convo.Tool `json:"tool,omitempty"`   // (detail) what it does, or did last
 	Tokens int64       `json:"tokens,omitempty"` // (detail) what its last request carried
 	rows   []byte
@@ -172,6 +174,392 @@ func subScanNow(rows []byte) (*convo.Tool, int64) {
 		}
 	}
 	return nil, tokens
+}
+
+// agySubScanCommand inspects an Antigravity parent session's transcript and
+// known dispatched subagents on the host, strictly validating every UUID and
+// rejecting any symlink component under <base>/brain/. It emits the same \001
+// frame protocol as subScanCommand (\001F, \001M, \001T, \001E, and with detail
+// \001R tail JSONL rows for active children).
+func agySubScanCommand(root string, knownIDs []string, detail bool) string {
+	script := `import json, os, re, stat, sys, time
+
+root = sys.argv[1]
+det = sys.argv[2] == '1'
+known_args = sys.argv[3:]
+uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', re.I)
+msg_sender_re = re.compile(r'^\[Message\]\s+[^\n]*?\bsender=([^\s]+)', re.M)
+gone_sec = ` + strconv.Itoa(int(subScanGone/time.Second)) + `
+max_subs = ` + strconv.Itoa(agySubScanMax) + `
+rows_cap = ` + strconv.Itoa(subScanRowsMax) + `
+detail_max = ` + strconv.Itoa(subScanDetailMax) + `
+
+def lstat_dir(p):
+    try:
+        return stat.S_ISDIR(os.lstat(p).st_mode)
+    except OSError:
+        return False
+
+def lstat_file(p):
+    try:
+        st = os.lstat(p)
+        return st if stat.S_ISREG(st.st_mode) else None
+    except OSError:
+        return None
+
+bi = root.rfind('/brain/')
+if bi < 0:
+    sys.exit(0)
+brain = root[:bi] + '/brain'
+if not lstat_dir(brain):
+    sys.exit(0)
+
+rest = root[bi + 7:]
+parent_sid = rest.split('/', 1)[0].lower()
+if not uuid_re.match(parent_sid):
+    sys.exit(0)
+
+def safe_log(sid):
+    sdir = os.path.join(brain, sid)
+    sysd = os.path.join(sdir, '.system_generated')
+    logd = os.path.join(sysd, 'logs')
+    lf = os.path.join(logd, 'transcript_full.jsonl')
+    if not (lstat_dir(sdir) and lstat_dir(sysd) and lstat_dir(logd)):
+        return None, None
+    st = lstat_file(lf)
+    return (lf, st) if st is not None else (None, None)
+
+def unquote_arg(v):
+    if not isinstance(v, str):
+        return ''
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        try:
+            u = json.loads(v)
+            if isinstance(u, str):
+                return u
+        except Exception:
+            pass
+    return v
+
+def arg_str(args, *keys):
+    if not isinstance(args, dict):
+        return ''
+    for k in keys:
+        u = unquote_arg(args.get(k))
+        if u:
+            return u
+    return ''
+
+def arg_list(args, *keys):
+    if not isinstance(args, dict):
+        return []
+    for k in keys:
+        v = args.get(k)
+        if isinstance(v, list):
+            return [unquote_arg(x).strip().lower() for x in v if isinstance(x, str)]
+        if isinstance(v, str) and v.strip():
+            s = v.strip()
+            for cand in (s, unquote_arg(s).strip()):
+                try:
+                    arr = json.loads(cand)
+                    if isinstance(arr, list):
+                        return [unquote_arg(x).strip().lower() for x in arr if isinstance(x, str)]
+                except Exception:
+                    pass
+    return []
+
+def extract_sys_msg(raw):
+    if not isinstance(raw, str):
+        return ''
+    end = raw.find('</SYSTEM_MESSAGE>')
+    if end >= 0:
+        start = raw.rfind('<SYSTEM_MESSAGE>', 0, end)
+        if start >= 0:
+            return raw[start + 16:end].strip()
+    start = raw.find('<SYSTEM_MESSAGE>')
+    return raw[start + 16:].strip() if start >= 0 else ''
+
+def read_tail_lines(path, limit):
+    try:
+        sz = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            if sz > limit:
+                f.seek(sz - limit)
+                f.readline()
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+def first_created_at(path):
+    try:
+        with open(path, 'rb') as f:
+            for _ in range(5):
+                line = f.readline(65536)
+                if not line:
+                    break
+                try:
+                    r = json.loads(line)
+                    ts = r.get('created_at') or ''
+                    if isinstance(ts, str) and ts:
+                        return ts.replace('\r', '').replace('\n', '').replace('\x01', '')[:64]
+                except Exception:
+                    continue
+    except OSError:
+        pass
+    return ''
+
+roles = {}
+order = []
+active = {}
+ended_in_parent = set()
+
+plog, _ = safe_log(parent_sid)
+if plog is not None:
+    pending = []
+    for raw in read_tail_lines(plog, 524288):
+        if not raw.strip():
+            continue
+        try:
+            r = json.loads(raw)
+        except Exception:
+            continue
+        rt = r.get('type') or ''
+        content = r.get('content') or ''
+        if rt == 'USER_INPUT':
+            pending = []
+            if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
+                m = msg_sender_re.search(extract_sys_msg(content))
+                if m and '/' not in m.group(1):
+                    tok = m.group(1).strip().lower()
+                    if uuid_re.match(tok):
+                        active.pop(tok, None)
+                        ended_in_parent.add(tok)
+        elif rt == 'PLANNER_RESPONSE':
+            tcs = r.get('tool_calls') or []
+            pending = list(tcs) if tcs else []
+        elif rt == 'GENERIC':
+            tc = pending.pop(0) if pending else None
+            if not tc:
+                continue
+            st_u = (r.get('status') or '').upper()
+            if st_u in ('ERROR', 'REJECTED', 'DENIED') or bool((r.get('error') or '').strip()):
+                continue
+            tname = tc.get('name') or ''
+            args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+            if tname == 'invoke_subagent':
+                m = sub_id_re.search(content)
+                if m:
+                    sid = m.group(1).lower()
+                    if uuid_re.match(sid) and sid != parent_sid:
+                        role = arg_str(args, 'Role', 'role', 'TypeName', 'type_name', 'description', 'Description')
+                        if role:
+                            roles[sid] = role
+                        if sid not in order:
+                            order.append(sid)
+                        active[sid] = True
+                        ended_in_parent.discard(sid)
+            elif tname == 'send_message':
+                recip = arg_str(args, 'Recipient', 'to').strip().lower()
+                if uuid_re.match(recip) and recip != parent_sid:
+                    clf, _ = safe_log(recip)
+                    if recip in roles or clf is not None:
+                        if recip not in order:
+                            order.append(recip)
+                        active[recip] = True
+                        ended_in_parent.discard(recip)
+            elif tname == 'manage_subagents':
+                act = arg_str(args, 'Action', 'action').strip().lower()
+                if act == 'kill':
+                    for kid in arg_list(args, 'ConversationIds', 'conversation_ids'):
+                        if uuid_re.match(kid):
+                            active.pop(kid, None)
+                            ended_in_parent.add(kid)
+                elif act == 'kill_all':
+                    for aid in list(active.keys()):
+                        ended_in_parent.add(aid)
+                    active.clear()
+        elif rt == 'SYSTEM_MESSAGE':
+            m = msg_sender_re.search(extract_sys_msg(content))
+            if m and '/' not in m.group(1):
+                tok = m.group(1).strip().lower()
+                if uuid_re.match(tok):
+                    active.pop(tok, None)
+                    ended_in_parent.add(tok)
+
+for ka in known_args:
+    sid = ka.strip().lower()
+    if uuid_re.match(sid) and sid != parent_sid and sid not in order:
+        order.append(sid)
+
+# Keep newest first, capped at max_subs.
+cands = list(reversed(order))[:max_subs]
+now = time.time()
+told = 0
+for sid in cands:
+    clf, cst = safe_log(sid)
+    if clf is None or cst is None:
+        continue
+    age = now - cst.st_mtime
+    if age > gone_sec:
+        continue
+    tail = read_tail_lines(clf, 65536)
+    pend = 0
+    bg_run = False
+    last_type = ''
+    last_has_tc = False
+    last_err = False
+    kept = []
+    for raw in tail:
+        if not raw.strip():
+            continue
+        try:
+            r = json.loads(raw)
+        except Exception:
+            continue
+        rt = r.get('type') or ''
+        if rt in ('USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'ERROR_MESSAGE'):
+            kept.append(raw)
+        if rt == 'USER_INPUT':
+            pend = 0
+            last_type = rt
+            last_err = False
+        elif rt == 'PLANNER_RESPONSE':
+            tcs = r.get('tool_calls') or []
+            pend = len(tcs)
+            last_type = rt
+            last_has_tc = bool(tcs)
+            last_err = (r.get('status') == 'ERROR') or bool((r.get('error') or '').strip())
+        elif rt == 'GENERIC':
+            if pend > 0:
+                pend -= 1
+            if r.get('status') == 'RUNNING':
+                bg_run = True
+            last_type = rt
+        elif rt == 'ERROR_MESSAGE':
+            pend = 0
+            last_type = rt
+            last_err = True
+    ended = sid in ended_in_parent
+    if not ended:
+        if last_err and age > 30:
+            ended = True
+        elif last_type == 'PLANNER_RESPONSE' and not last_has_tc and pend == 0 and not bg_run and age > 90:
+            ended = True
+    sys.stdout.write('\x01F %s\n' % sid)
+    role = (roles.get(sid) or '')[:200]
+    if role:
+        meta = json.dumps({'description': role}, ensure_ascii=False, separators=(',', ':')).replace('\x01', '')
+        sys.stdout.write('\x01M %s\n' % meta)
+    ts = first_created_at(clf)
+    if ts:
+        sys.stdout.write('\x01T %s\n' % ts)
+    sys.stdout.write('\x01E %s\n' % ('1' if ended else '0'))
+    if det and not ended and told < detail_max:
+        told += 1
+        sel = kept[-8:]
+        out_bytes = 0
+        emit = []
+        for raw in reversed(sel):
+            clean_b = raw.replace(b'\r', b'').replace(b'\n', b'').replace(b'\x01', b'')
+            if out_bytes + len(clean_b) + 4 > rows_cap:
+                break
+            out_bytes += len(clean_b) + 4
+            emit.append(clean_b)
+        for clean_b in reversed(emit):
+            sys.stdout.write('\x01R ' + clean_b.decode('utf-8', 'replace') + '\n')
+`
+	cmd := "command -v python3 >/dev/null 2>&1 || exit 0; exec python3 -I -c " + sshx.QuoteShell(script) + " " + sshx.QuoteShell(root) + " " + sshx.QuoteShell(map[bool]string{false: "0", true: "1"}[detail])
+	n := 0
+	for _, id := range knownIDs {
+		if n >= agySubScanMax {
+			break
+		}
+		low := strings.ToLower(strings.TrimSpace(id))
+		if convoUUID.MatchString(low) {
+			cmd += " " + sshx.QuoteShell(low)
+			n++
+		}
+	}
+	return cmd
+}
+
+// parseAgySubScan reads what agySubScanCommand printed, merging known role
+// titles from the parent parser and parsing active children's tail rows via
+// convo.NewAgy().
+func parseAgySubScan(out []byte, knownRoles map[string]string) []subScanAgent {
+	var list []subScanAgent
+	var cur *subScanAgent
+	for _, l := range strings.Split(string(out), "\n") {
+		if len(l) < 3 || l[0] != 1 || l[2] != ' ' {
+			continue
+		}
+		v := l[3:]
+		switch l[1] {
+		case 'F':
+			cur = nil
+			low := strings.ToLower(strings.TrimSpace(v))
+			if convoUUID.MatchString(low) {
+				list = append(list, subScanAgent{ID: low, Depth: 1, What: strings.ToValidUTF8(clipStr(knownRoles[low], 200), "")})
+				cur = &list[len(list)-1]
+			}
+		case 'M':
+			if cur != nil {
+				var m struct {
+					Description string `json:"description"`
+				}
+				if json.Unmarshal([]byte(v), &m) == nil && m.Description != "" {
+					cur.What = strings.ToValidUTF8(clipStr(m.Description, 200), "")
+				}
+			}
+		case 'T':
+			if cur != nil {
+				cur.Time = clipStr(strings.TrimSpace(v), 64)
+			}
+		case 'E':
+			if cur != nil {
+				cur.ended = v == "1"
+			}
+		case 'R':
+			if cur != nil {
+				cur.rows = append(append(cur.rows, v...), '\n')
+			}
+		}
+	}
+	going := list[:0]
+	for _, a := range list {
+		if a.ended {
+			continue
+		}
+		if len(a.rows) > 0 {
+			a.Tool, a.Tokens, a.Model = subScanAgyNow(a.rows)
+			a.rows = nil
+		}
+		going = append(going, a)
+	}
+	return going
+}
+
+// subScanAgyNow parses the tail rows of an Antigravity subagent transcript to
+// extract its latest tool call, token usage, and answering model.
+func subScanAgyNow(rows []byte) (*convo.Tool, int64, string) {
+	p := convo.NewAgy()
+	p.Feed(rows)
+	meta := p.Meta()
+	tokens := meta.Context
+	if meta.Answer != nil {
+		tokens += meta.Answer.Out
+	}
+	entries := p.Since(-1)
+	for i := len(entries) - 1; i >= 0; i-- {
+		parts := entries[i].Parts
+		for j := len(parts) - 1; j >= 0; j-- {
+			if t := parts[j].Tool; t != nil {
+				return &convo.Tool{Name: t.Name, Title: t.Title, Detail: strings.ToValidUTF8(clipStr(t.Detail, 300), ""), Done: t.Done}, tokens, meta.Model
+			}
+		}
+	}
+	return nil, tokens, meta.Model
 }
 
 // subScanSeen keeps a scan's answer for a moment: several tabs, or a tab
@@ -313,12 +701,30 @@ func (s *Server) apiConversationSubagents(w http.ResponseWriter, r *http.Request
 	main.mu.Lock()
 	root, agentKind, reason := main.log, main.agent, main.reason
 	sub := main.sub
+	var agySubs []convo.AgySubagent
+	if agentKind == "agy" && !sub {
+		if ag, ok := main.parser.(*convo.Agy); ok {
+			agySubs = ag.Subagents()
+		}
+	}
 	main.mu.Unlock()
-	if root == "" || reason != "" || agentKind != "claude" || sub || !strings.HasSuffix(root, ".jsonl") {
+	if root == "" || reason != "" || (agentKind != "claude" && agentKind != "agy") || sub || !strings.HasSuffix(root, ".jsonl") {
 		writeJSON(w, http.StatusOK, map[string]any{"agents": []subScanAgent{}})
 		return
 	}
-	list, err := s.subScan(r.Context(), sess, root, detail)
+	var (
+		list []subScanAgent
+		err  error
+	)
+	if agentKind == "agy" {
+		if !strings.Contains(root, "/brain/") {
+			writeJSON(w, http.StatusOK, map[string]any{"agents": []subScanAgent{}})
+			return
+		}
+		list, err = s.subScanAgy(r.Context(), sess, root, agySubs, detail)
+	} else {
+		list, err = s.subScan(r.Context(), sess, root, detail)
+	}
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "no_scan", "the subagents' logs could not be read")
 		return
@@ -327,6 +733,55 @@ func (s *Server) apiConversationSubagents(w http.ResponseWriter, r *http.Request
 		list = []subScanAgent{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents": list})
+}
+
+func (s *Server) subScanAgy(ctx context.Context, sess *term.Session, root string, known []convo.AgySubagent, detail bool) ([]subScanAgent, error) {
+	key := root + "\x00" + strconv.FormatBool(detail) + "\x00" + sess.ID
+	now := time.Now()
+	if list, ok := s.subScans.get(key, subScanFresh[detail], now); ok {
+		return list, nil
+	}
+	c, first := s.subScans.join(key)
+	if first {
+		knownIDs := make([]string, 0, len(known))
+		knownRoles := make(map[string]string, len(known))
+		// Pass newest first (up to agySubScanMax) so older logs do not crowd out recent subagents.
+		for i := len(known) - 1; i >= 0 && len(knownIDs) < agySubScanMax; i-- {
+			id := strings.ToLower(strings.TrimSpace(known[i].ID))
+			if convoUUID.MatchString(id) {
+				knownIDs = append(knownIDs, id)
+				if known[i].Title != "" {
+					knownRoles[id] = known[i].Title
+				}
+			}
+		}
+		go func() {
+			if list, ok := s.subScans.get(key, subScanFresh[detail], time.Now()); ok {
+				c.list = list
+				s.subScans.leave(key)
+				close(c.done)
+				return
+			}
+			xctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			res, err := sshx.Exec(xctx, sess.Client(), agySubScanCommand(root, knownIDs, detail), subScanOutMax, sshx.ExecOptions{})
+			if err == nil {
+				c.list = parseAgySubScan(res.Out, knownRoles)
+				s.subScans.put(key, c.list, now)
+			} else {
+				s.recordCorraldHintSessionError(sess, HintOpStatus, err)
+			}
+			c.err = err
+			s.subScans.leave(key)
+			close(c.done)
+		}()
+	}
+	select {
+	case <-c.done:
+		return c.list, c.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s *Server) subScan(ctx context.Context, sess *term.Session, root string, detail bool) ([]subScanAgent, error) {

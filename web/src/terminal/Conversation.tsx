@@ -31,7 +31,7 @@ import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
 import { firstShown, isShown, modalShown, useEffectOnChange, useOnHide } from '../shown'
 import { keepNames, keptNames, local, onClearUserStorage, subscribeKeptNames, toggleKeptName } from '../storage'
 import { useFlip } from '../flip'
-import { CodeSpanOf, FileLinkOf, Markdown } from './markdown'
+import { CodeSpanOf, ConvoLinkOpenContext, FileLinkOf, Markdown } from './markdown'
 import { codeRef, type LineSpan } from './paths'
 import { Hunks } from './hunks'
 import { ChangesView, type ChangesAgainst, type ChangesReviewSend } from './changesView'
@@ -1023,6 +1023,10 @@ export function ConversationView({
     setBgCmd(null)
     setSubs([s])
   }, [])
+  const convoLinkCtx = useMemo(
+    () => ({ openSub, selfId: convo.bind?.session?.toLowerCase() }),
+    [openSub, convo.bind?.session],
+  )
   // A background command (or a Monitor) in the same place: beside the thread,
   // not a dialog — its output under it, no second dialog over the first (11-14).
   const openCmd = useCallback((r: ConvoRunning) => {
@@ -3358,6 +3362,7 @@ export function ConversationView({
             <PeerCtx.Provider value={peerCtx}>
               <ShowTerminal.Provider value={onShowTerminal}>
                 <OpenSub.Provider value={openSub}>
+                  <ConvoLinkOpenContext.Provider value={convoLinkCtx}>
                   <SubSummaryCtx.Provider value={subSummaryCtx}>
                     <WaitSince.Provider value={agent?.status === 'blocked' ? agent.since : awaitingApproval ? awaitingApprovalSince : undefined}>
                       <RunbarShown.Provider value={showRunbar}>
@@ -3367,6 +3372,7 @@ export function ConversationView({
                       </RunbarShown.Provider>
                     </WaitSince.Provider>
                   </SubSummaryCtx.Provider>
+                  </ConvoLinkOpenContext.Provider>
                 </OpenSub.Provider>
               </ShowTerminal.Provider>
             </PeerCtx.Provider>
@@ -9547,6 +9553,10 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   const { steps, report } = useMemo(() => subReport(c.entries), [c.entries])
   const list = useMemo(() => items(steps, going, going, { agent: isCli ? sub.cli : 'claude' }), [steps, going, isCli, sub.cli])
   const subPanelSummaryCtx = useMemo(() => ({ running: c.running, scanOf: undefined, scope: `${of}:${sub.agent}` }), [c.running, of, sub.agent])
+  const subConvoLinkCtx = useMemo(
+    () => (isCli || !onOpen ? undefined : { openSub: onOpen, selfId: sub.agent.toLowerCase() }),
+    [isCli, onOpen, sub.agent],
+  )
   // (How it stands now, while it goes on: read off its log with the others': subscan.ts — native Claude subagents only.)
   const scanned = useSubScan(active && !isCli ? of : undefined, going, true).find((a) => a.id === sub.agent)
   useTick(going) // (its time said goes on)
@@ -9644,6 +9654,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
           {!c.failed && !c.loading && list.length === 0 && <p className="convo-older">{t('sub.empty')}</p>}
           <PeerCtx.Provider value={subPeerCtx}>
           <OpenSub.Provider value={isCli ? undefined : onOpen}>
+            <ConvoLinkOpenContext.Provider value={subConvoLinkCtx}>
             <SubSummaryCtx.Provider value={subPanelSummaryCtx}>
             <WorkStepCtx.Provider value={{ scope: `${of}:${sub.agent}`, agent: isCli ? sub.cli : 'claude' }}>
             <SubReadOnlyHint.Provider value={cliNestedHint}>
@@ -9664,6 +9675,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
             </SubReadOnlyHint.Provider>
             </WorkStepCtx.Provider>
             </SubSummaryCtx.Provider>
+            </ConvoLinkOpenContext.Provider>
           </OpenSub.Provider>
           </PeerCtx.Provider>
         </div>

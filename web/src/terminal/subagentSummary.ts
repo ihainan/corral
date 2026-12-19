@@ -94,6 +94,7 @@ export function isPureSubagentWorkGroup(steps: readonly (ConvoPart | ConvoEntry)
 function isLaunchReceipt(trimmed: string): boolean {
   if (!trimmed) return true
   if (/^Async agent launched\b/i.test(trimmed)) return true
+  if (/^Created the following subagent:/i.test(trimmed)) return true
   if (trimmed.startsWith('{') && trimmed.endsWith('}') && trimmed.includes('"agent_id"')) {
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>

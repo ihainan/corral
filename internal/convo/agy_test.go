@@ -1,8 +1,10 @@
 package convo
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAgyBasicTurnAndTools(t *testing.T) {
@@ -316,5 +318,173 @@ func TestAgyDecodeAndMergeDBErrors(t *testing.T) {
 	// Second call with same errors is a no-op.
 	if added2, spliced2 := ag.MergeDBErrors([]AgyErrorStep{step1597, step}); added2 || spliced2 {
 		t.Fatalf("expected dedup no-op, got %v %v", added2, spliced2)
+	}
+}
+
+func TestAgyNativeSubagentLifecycle(t *testing.T) {
+	now := time.Now().UTC()
+	ts := func(offsetSec int) string {
+		return now.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339)
+	}
+	sub1 := "5357029e-1fae-4207-8283-91c35bcf3e50"
+	sub2 := "a1b2c3d4-e5f6-4789-8abc-def012345678"
+	parent := "99999999-8888-4777-8666-555555555555"
+
+	ag := NewAgy()
+
+	// 1. Launch sub1 with JSON-encoded string args (real Antigravity format) + a bg command.
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Model":"\"Gemini Neon (High)\"","Prompt":"\"Implement fix\"","Role":"\"Neon 实现子智能体\"","TypeName":"\"self\"","Workspace":"\"inherit\""}},{"name":"run_command","args":{"CommandLine":"go test ./...","toolSummary":"Run tests"}}]}`, ts(-300)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created At: %s\nCompleted At: %s\nCreated the following subagent:\n{\n  \"agentName\": \"self\",\n  \"conversationId\": \"%s\",\n  \"description\": \"self\"\n}"}`, ts(-299), ts(-300), ts(-299), sub1),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Created At: %s\nTool is running as a background task with task id: %s/task-3\nTask Description: go test ./..."}`, ts(-298), ts(-298), parent),
+	}, "\n") + "\n"))
+
+	entries := ag.Since(0)
+	if len(entries) != 1 || entries[0].Parts[0].Tool.Title != "Neon 实现子智能体" || entries[0].Parts[0].Tool.Detail != "Implement fix" || entries[0].Parts[0].Tool.AgentID != sub1 {
+		t.Fatalf("invoke_subagent tool = %+v", entries[0].Parts[0].Tool)
+	}
+	runs := ag.Running()
+	if len(runs) != 2 || runs[0].ID != sub1 || runs[0].Kind != "agent" || runs[0].What != "Neon 实现子智能体" || runs[1].Kind != "cmd" {
+		t.Fatalf("running after launch = %+v", runs)
+	}
+	subs := ag.Subagents()
+	if len(subs) != 1 || subs[0].ID != sub1 || subs[0].Title != "Neon 实现子智能体" || !subs[0].Alive {
+		t.Fatalf("Subagents() = %+v", subs)
+	}
+
+	// 2. EndedOnHost must only clear Kind=="cmd", never native in-process Kind=="agent".
+	ag.EndedOnHost(func(r Running) bool { return true })
+	runs = ag.Running()
+	if len(runs) != 1 || runs[0].ID != sub1 || runs[0].Kind != "agent" {
+		t.Fatalf("EndedOnHost wrongly cleared native subagent: %+v", runs)
+	}
+
+	// 3. Task-scoped or system SYSTEM_MESSAGE must NOT end sub1.
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-3 priority=MESSAGE_PRIORITY_HIGH content=Task id \"%s/task-3\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"}`, ts(-250), ts(-250), parent, parent),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=system priority=MESSAGE_PRIORITY_NORMAL content=Notice\n</SYSTEM_MESSAGE>"}`, ts(-240), ts(-240)),
+	}, "\n") + "\n"))
+	if runs := ag.Running(); len(runs) != 1 || runs[0].ID != sub1 {
+		t.Fatalf("non-subagent SYSTEM_MESSAGE wrongly ended sub1: %+v", runs)
+	}
+
+	// 4. Subagent wakeup (<SYSTEM_MESSAGE> sender=<uuid>) ends sub1 and emits concise EventTask.
+	revBefore := ag.Rev()
+	bigBody := strings.Repeat("giant payload line ", 40)
+	ag.Feed([]byte(fmt.Sprintf(`{"step_index":6,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=%s\n</SYSTEM_MESSAGE>"}`, ts(-200), ts(-200), strings.ToUpper(sub1), bigBody) + "\n"))
+	if runs := ag.Running(); len(runs) != 0 {
+		t.Fatalf("running after sub1 wakeup = %+v, want empty", runs)
+	}
+	changed := ag.Since(revBefore)
+	if len(changed) != 1 || changed[0].Role != RoleNote || changed[0].Parts[0].Event == nil {
+		t.Fatalf("wakeup entry = %+v", changed)
+	}
+	ev := changed[0].Parts[0].Event
+	if ev.Kind != EventTask || ev.Task != "agent" || ev.Status != "completed" || ev.Text != "Neon 实现子智能体" {
+		t.Fatalf("wakeup event = %+v, want completed agent Neon 实现子智能体", ev)
+	}
+
+	// 5. send_message reactivates sub1 back into Running(); failed send_message does not.
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"\"Please also add tests\""}}]}`, ts(-150), `"`+sub1+`"`),
+		fmt.Sprintf(`{"step_index":8,"source":"SYSTEM","type":"GENERIC","status":"ERROR","created_at":%q,"error":"temporarily unavailable","content":""}`, ts(-149)),
+	}, "\n") + "\n"))
+	if runs := ag.Running(); len(runs) != 0 {
+		t.Fatalf("failed send_message reactivated sub1: %+v", runs)
+	}
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"\"Please also add tests\""}}]}`, ts(-140), `"`+sub1+`"`),
+		fmt.Sprintf(`{"step_index":10,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created At: %s\nMessage delivered."}`, ts(-139), ts(-139)),
+	}, "\n") + "\n"))
+	runs = ag.Running()
+	if len(runs) != 1 || runs[0].ID != sub1 || runs[0].What != "Neon 实现子智能体" || runs[0].Cmd != "Please also add tests" {
+		t.Fatalf("running after send_message reactivation = %+v", runs)
+	}
+
+	// 6. Launch sub2 + bg cmd, then manage_subagents kill (stringified JSON array) and kill_all.
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"research","Prompt":"Check docs"}},{"name":"run_command","args":{"CommandLine":"sleep 60","toolSummary":"Wait"}}]}`, ts(-120)),
+		fmt.Sprintf(`{"step_index":12,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-119), sub2),
+		fmt.Sprintf(`{"step_index":13,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-13\nTask Description: sleep 60"}`, ts(-118), parent),
+		fmt.Sprintf(`{"step_index":14,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill\"","ConversationIds":%q}}]}`, ts(-100), fmt.Sprintf("[%q]", sub1)),
+		fmt.Sprintf(`{"step_index":15,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Killed 1 subagent."}`, ts(-99)),
+	}, "\n") + "\n"))
+	runs = ag.Running()
+	if len(runs) != 2 || runs[0].ID != sub2 || runs[0].What != "research" || runs[1].ID != parent+"/task-13" {
+		t.Fatalf("running after manage_subagents kill(sub1) = %+v", runs)
+	}
+
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":16,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill_all\""}}]}`, ts(-80)),
+		fmt.Sprintf(`{"step_index":17,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Killed all subagents."}`, ts(-79)),
+	}, "\n") + "\n"))
+	runs = ag.Running()
+	if len(runs) != 1 || runs[0].Kind != "cmd" || runs[0].ID != parent+"/task-13" {
+		t.Fatalf("running after kill_all = %+v, want only bg cmd remaining", runs)
+	}
+}
+
+func TestAgyNativeSubagentPrependReconciliation(t *testing.T) {
+	now := time.Now().UTC()
+	ts := func(offsetSec int) string {
+		return now.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339)
+	}
+	sub1 := "5357029e-1fae-4207-8283-91c35bcf3e50"
+	sub2 := "b2c3d4e5-f6a7-4890-9bcd-ef0123456789"
+	sub3 := "c3d4e5f6-a7b8-4901-abcd-ef0123456789"
+
+	// Case A: invoke_subagent in older chunk, wakeup in newer chunk -> stays ended and backfills EventTask title.
+	olderA := NewAgy()
+	olderA.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Neon 实现子智能体\"","TypeName":"\"self\"","Prompt":"\"Do work\""}}]}`, ts(-300)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-299), sub1),
+	}, "\n") + "\n"))
+	newerA := NewAgy()
+	newerA.Feed([]byte(fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=done\n</SYSTEM_MESSAGE>"}`, ts(-200), ts(-200), sub1) + "\n"))
+	newerA.Prepend(olderA)
+	if len(newerA.Running()) != 0 {
+		t.Fatalf("Case A resurrected completed subagent: %+v", newerA.Running())
+	}
+	allA := newerA.Since(0)
+	lastA := allA[len(allA)-1]
+	if lastA.Parts[0].Event == nil || lastA.Parts[0].Event.Text != "Neon 实现子智能体" {
+		t.Fatalf("Case A did not backfill EventTask role title: %+v", lastA)
+	}
+
+	// Case B: invoke_subagent + wakeup in older chunk, send_message reactivation at higher step_index in newer chunk -> active!
+	olderB := NewAgy()
+	olderB.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Neon 实现子智能体\"","TypeName":"\"self\"","Prompt":"\"Round 1\""}}]}`, ts(-300)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-299), sub1),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=round 1 done\n</SYSTEM_MESSAGE>"}`, ts(-250), ts(-250), sub1),
+	}, "\n") + "\n"))
+	newerB := NewAgy()
+	newerB.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"\"Round 2\""}}]}`, ts(-100), `"`+sub1+`"`),
+		fmt.Sprintf(`{"step_index":9,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, ts(-99)),
+	}, "\n") + "\n"))
+	newerB.Prepend(olderB)
+	runsB := newerB.Running()
+	if len(runsB) != 1 || runsB[0].ID != sub1 || runsB[0].What != "Neon 实现子智能体" || runsB[0].Cmd != "Round 2" {
+		t.Fatalf("Case B dropped reactivated subagent: %+v", runsB)
+	}
+
+	// Case C: invoke_subagent in older chunk, still active (sub2) + another killed via kill_all in newer chunk (sub3).
+	olderC := NewAgy()
+	olderC.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Older Killed\"","Prompt":"\"Work\""}}]}`, ts(-300)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-299), sub3),
+	}, "\n") + "\n"))
+	newerC := NewAgy()
+	newerC.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill_all\""}}]}`, ts(-200)),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Killed all."}`, ts(-199)),
+		fmt.Sprintf(`{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Newer Live\"","Prompt":"\"Work 2\""}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":7,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-99), sub2),
+	}, "\n") + "\n"))
+	newerC.Prepend(olderC)
+	runsC := newerC.Running()
+	if len(runsC) != 1 || runsC[0].ID != sub2 || runsC[0].What != "Newer Live" {
+		t.Fatalf("Case C running = %+v, want only sub2", runsC)
 	}
 }

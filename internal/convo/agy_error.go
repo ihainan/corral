@@ -413,8 +413,9 @@ func (c *Agy) MergeDBErrors(errs []AgyErrorStep) (added bool, spliced bool) {
 	return added, spliced
 }
 
-// EndedOnHost removes background tasks that the host process scan proves are
-// no longer running, mirroring Codex.EndedOnHost.
+// EndedOnHost removes background command tasks that the host process scan proves
+// are no longer running, mirroring Codex.EndedOnHost. Native in-process
+// subagents (Kind == "agent") have no separate OS child process and are kept.
 func (c *Agy) EndedOnHost(gone func(Running) bool) {
 	var keep []string
 	for _, id := range c.runOrder {
@@ -422,7 +423,7 @@ func (c *Agy) EndedOnHost(gone func(Running) bool) {
 		if !ok {
 			continue
 		}
-		if gone(r) {
+		if r.Kind == "cmd" && gone(r) {
 			delete(c.running, id)
 			continue
 		}

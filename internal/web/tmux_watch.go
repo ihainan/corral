@@ -971,6 +971,7 @@ type tmuxSessionTracker struct {
 	scanProcIncomplete  bool
 	boundWrapperAlive   map[string]bool
 	boundChildAlive     map[string]bool
+	decorateBg          func([]herdrWorkspace)
 }
 
 func newTmuxSessionTracker() *tmuxSessionTracker {
@@ -2322,6 +2323,9 @@ func (tr *tmuxSessionTracker) applyScanFull(
 }
 
 func (tr *tmuxSessionTracker) diffAndStoreSummaryLocked(sum tmuxSummary) ([]byte, bool, bool) {
+	if tr.decorateBg != nil {
+		tr.decorateBg(sum.Workspaces)
+	}
 	b, _ := json.Marshal(sum)
 	rawChanged := !bytes.Equal(b, tr.lastJSON)
 	notifyChanged := rawChanged
@@ -2638,6 +2642,9 @@ func (tr *tmuxSessionTracker) rebuildSummaryWithWorktreeLocked(lookup func(cwd s
 		nw.Agents = make([]herdrAgent, 0, len(w.Agents))
 		for _, a := range w.Agents {
 			na := a
+			na.Bg, na.BgN, na.BgSince = "", 0, 0
+			na.BgCmds, na.BgCmdList, na.BgCmdTasks = 0, nil, nil
+			na.BgAgentList = nil
 			if a.Exited && tr.exitedAgentsEnabled {
 				if ex := tr.findExitedByPaneOrInstLocked(a.PaneID, a.InstanceID); ex != nil {
 					na.Status = ex.status
@@ -2677,6 +2684,9 @@ func (tr *tmuxSessionTracker) rebuildSummaryWithWorktreeLocked(lookup func(cwd s
 		sum.Workspaces[i] = nw
 	}
 	sum.Waiting = waiting
+	if tr.decorateBg != nil {
+		tr.decorateBg(sum.Workspaces)
+	}
 	b, _ := json.Marshal(sum)
 	if bytes.Equal(b, tr.lastJSON) {
 		return nil, false
@@ -3213,6 +3223,14 @@ func (m *tmuxWatchManager) add(sess *term.Session, h *store.Host) {
 	tr.ownerID = sess.OwnerID
 	tr.hostID = sess.HostID
 	tr.srv = m.s
+	tr.decorateBg = func(workspaces []herdrWorkspace) {
+		if m.s == nil {
+			return
+		}
+		if raw, ok := m.s.tmuxCmds.Load(sess.ID); ok {
+			raw.(*cmdProber).decorateWorkspaces(workspaces)
+		}
+	}
 	ws := &tmuxWatchedSession{
 		sess:    sess,
 		host:    h,
@@ -3957,6 +3975,38 @@ func (m *tmuxWatchManager) suppressDoneRound(sessID, paneID string, round int64)
 
 // clearSuppress clears any armed interrupt suppression and interrupted badge on
 // (sessID, paneID) and all peer sessions attached to the same tmux session.
+func (m *tmuxWatchManager) refreshBg(sessID string) {
+	if m == nil || sessID == "" {
+		return
+	}
+	m.mu.Lock()
+	w := m.sessToHost[sessID]
+	m.mu.Unlock()
+	if w == nil {
+		return
+	}
+	var (
+		ws  *tmuxWatchedSession
+		seq uint64
+		b   []byte
+	)
+	w.mu.Lock()
+	if cur := w.sessions[sessID]; cur != nil && cur.sess != nil && sessRunning(cur.sess) && cur.sess.CurrentPersistence() == store.PersistTmux && cur.tracker != nil {
+		if nb, changed := cur.tracker.rebuildSummaryLocked(); changed && len(nb) > 0 {
+			cur.metaSeq++
+			ws, seq, b = cur, cur.metaSeq, nb
+		}
+	}
+	w.mu.Unlock()
+	if ws != nil && len(b) > 0 {
+		var events *eventHub
+		if m.s != nil {
+			events = m.s.events
+		}
+		ws.publishMeta(seq, b, events)
+	}
+}
+
 func (m *tmuxWatchManager) clearSuppress(sessID, paneID string) {
 	if m == nil || sessID == "" || paneID == "" {
 		return
@@ -5969,6 +6019,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		boundSocketPath string
 		resolvedName    string
 		serverLost      bool
+		workspaces      []herdrWorkspace
 	}
 
 	var lookupWorktree func(cwd string) *agentWorktree
@@ -6717,6 +6768,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			boundSocketPath: res.boundSocketPath,
 			resolvedName:    res.resolvedName,
 			serverLost:      res.serverLost,
+			workspaces:      res.summary.Workspaces,
 		})
 	}
 	w.mu.Unlock()
@@ -7241,6 +7293,23 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
 		if w.mgr != nil && w.mgr.s != nil {
+			var pCmd *cmdProber
+			if raw, ok := w.mgr.s.tmuxCmds.Load(sess.ID); ok {
+				pCmd = raw.(*cmdProber)
+			}
+			for _, wsItem := range it.workspaces {
+				for _, ag := range wsItem.Agents {
+					if ag.Exited || !convoUUID.MatchString(ag.Session) {
+						continue
+					}
+					if pCmd == nil && isAgyAgent(ag.Agent) {
+						pCmd = w.mgr.s.tmuxCmdsOf(sess)
+					}
+					if pCmd != nil {
+						pCmd.consider(ag.PaneID, ag.Agent, ag.Status, strings.ToLower(ag.Session))
+					}
+				}
+			}
 			srv, sock := sess.CurrentTmuxServerIdentity()
 			for _, p := range panes {
 				if sid := sess.CurrentTmuxSessionID(); sid != "" && p.PaneID != "" && p.SessionID == sid && (srv == "" || p.ServerPID == srv) && (sock == "" || p.SocketPath == sock) {

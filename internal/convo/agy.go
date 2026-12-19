@@ -41,12 +41,23 @@ type Agy struct {
 	// reading from the tail of a long log), paired in Prepend.
 	orphans []agyRow
 
-	// running: background tasks (run_command with status RUNNING) until a
-	// SYSTEM_MESSAGE reports them finished.
+	// running: background tasks (run_command with status RUNNING) and native
+	// subagents (invoke_subagent / send_message) until a SYSTEM_MESSAGE or
+	// manage_subagents kill reports them finished.
 	running  map[string]Running
 	runOrder []string
 	ranOut   map[string]bool
 	since    int64
+
+	// Native subagent tracking across invoke_subagent, send_message,
+	// manage_subagents, SYSTEM_MESSAGE wakeups, and Prepend chunk merges.
+	subRoles  map[string]string
+	subOrder  []string
+	knownSub  map[string]bool
+	subStart  map[string]agySubEvent
+	subEnd    map[string]agySubEvent
+	subSent   map[string]agySubStart
+	killAllAt agySubEvent
 
 	// maxStep tracks the highest step_index seen so far (JSONL or DB errors),
 	// and seenDBErrs deduplicates step_type = 17 rows merged from conversations/<sid>.db.
@@ -54,9 +65,33 @@ type Agy struct {
 	seenDBErrs map[int]bool
 }
 
+type agySubEvent struct {
+	step int
+	at   string
+	set  bool
+}
+
+type agySubStart struct {
+	ev        agySubEvent
+	detail    string
+	detailCut bool
+}
+
+// AgySubagent describes a native Antigravity subagent dispatched via invoke_subagent.
+type AgySubagent struct {
+	ID    string
+	Title string
+	Time  string
+	Alive bool
+}
+
 type agyPending struct {
-	entry *Entry
-	tool  *Tool
+	entry         *Entry
+	tool          *Tool
+	rawName       string
+	subTarget     string
+	subKillAction string
+	subKillIDs    []string
 }
 
 type agyRow struct {
@@ -111,6 +146,31 @@ func (c *Agy) Running() []Running {
 		if r, ok := c.running[id]; ok && c.ofNow(r.Time) {
 			out = append(out, r)
 		}
+	}
+	return out
+}
+
+// Subagents returns all native subagents dispatched via invoke_subagent in
+// launch order (oldest first).
+func (c *Agy) Subagents() []AgySubagent {
+	if len(c.subOrder) == 0 {
+		return nil
+	}
+	out := make([]AgySubagent, 0, len(c.subOrder))
+	for _, id := range c.subOrder {
+		r, alive := c.running[id]
+		ts := ""
+		if alive {
+			ts = r.Time
+		} else if ev, ok := c.subStart[id]; ok {
+			ts = ev.at
+		}
+		out = append(out, AgySubagent{
+			ID:    id,
+			Title: firstNonEmpty(c.subRoles[id], r.What),
+			Time:  ts,
+			Alive: alive,
+		})
 	}
 	return out
 }
@@ -214,6 +274,16 @@ func (c *Agy) userInput(r agyRow) {
 	c.pending = nil
 	c.working, c.known = true, true
 
+	// Subagent/task wakeup notifications may arrive as source="USER" or
+	// type="USER_INPUT" wrapped in <SYSTEM_MESSAGE> without <USER_REQUEST>.
+	if !strings.Contains(r.Content, "<USER_REQUEST>") && strings.Contains(r.Content, "<SYSTEM_MESSAGE>") {
+		trimmed := strings.TrimSpace(r.Content)
+		if strings.HasPrefix(trimmed, "<SYSTEM_MESSAGE>") || strings.HasPrefix(trimmed, "The following is a <SYSTEM_MESSAGE>") {
+			c.systemMessage(r)
+			return
+		}
+	}
+
 	text := agyExtractUserText(r.Content)
 	var parts []Part
 	if text != "" {
@@ -284,10 +354,10 @@ func (c *Agy) plannerResponse(r agyRow) {
 			if len(parts) >= maxParts {
 				break
 			}
-			t := agyBuildTool(fmt.Sprintf("step-%d-%d", r.StepIndex, idx), tc)
+			t, pend := agyBuildToolPending(fmt.Sprintf("step-%d-%d", r.StepIndex, idx), tc, e)
 			parts = append(parts, Part{Kind: KindTool, Tool: t})
 			if len(c.pending) < maxAgyPending {
-				c.pending = append(c.pending, agyPending{entry: e, tool: t})
+				c.pending = append(c.pending, pend)
 			}
 		}
 		c.working, c.known = true, true
@@ -329,10 +399,11 @@ func (c *Agy) generic(r agyRow) {
 	}
 	p := c.pending[0]
 	c.pending = c.pending[1:]
-	c.applyGeneric(p.entry, p.tool, r)
+	c.applyGeneric(p, r)
 }
 
-func (c *Agy) applyGeneric(e *Entry, t *Tool, r agyRow) {
+func (c *Agy) applyGeneric(p agyPending, r agyRow) {
+	e, t := p.entry, p.tool
 	body := agyStripTimestamps(r.Content)
 
 	// Background task launched by run_command (status RUNNING).
@@ -357,13 +428,6 @@ func (c *Agy) applyGeneric(e *Entry, t *Tool, r agyRow) {
 		}
 	}
 
-	// Subagent conversationId returned by invoke_subagent (mapped to Agent).
-	if t.Name == "Agent" && t.AgentID == "" {
-		if subID := agyParseSubagentID(body); subID != "" {
-			t.AgentID = subID
-		}
-	}
-
 	// Count image media returned (e.g. read_file on a PNG/JPEG).
 	imgCount := 0
 	for _, m := range r.Media {
@@ -377,6 +441,47 @@ func (c *Agy) applyGeneric(e *Entry, t *Tool, r agyRow) {
 
 	rejected := isAgyRejectedResult(r.Status, r.Error, body)
 	failed := r.Status == "ERROR" || rejected || strings.TrimSpace(r.Error) != ""
+
+	// Subagent conversationId returned by invoke_subagent (mapped to Agent).
+	if t.Name == "Agent" {
+		if subID := agyParseSubagentID(body); isAgyUUID(subID) {
+			if t.AgentID == "" {
+				t.AgentID = subID
+			}
+			if !failed && !rejected {
+				what := firstNonEmpty(t.Title, subID)
+				c.recordSubagent(subID, t.Title)
+				c.startSubagent(subID, what, t.Detail, t.detailCut, r.CreatedAt, r.StepIndex)
+			}
+		}
+	}
+
+	// Multi-turn subagent continuation via send_message.
+	if t.Name == "SendMessage" && !failed && !rejected && isAgyUUID(p.subTarget) {
+		ev := agySubEvent{step: r.StepIndex, at: r.CreatedAt, set: true}
+		if c.knownSub[p.subTarget] {
+			what := firstNonEmpty(c.subRoles[p.subTarget], p.subTarget)
+			c.startSubagent(p.subTarget, what, t.Detail, t.detailCut, r.CreatedAt, r.StepIndex)
+		} else {
+			c.recordPendingSend(p.subTarget, agySubStart{ev: ev, detail: t.Detail, detailCut: t.detailCut})
+		}
+	}
+
+	// Subagent termination via manage_subagents ("kill" / "kill_all").
+	if p.rawName == "manage_subagents" && !failed && !rejected {
+		ev := agySubEvent{step: r.StepIndex, at: r.CreatedAt, set: true}
+		switch p.subKillAction {
+		case "kill":
+			for _, subID := range p.subKillIDs {
+				if isAgyUUID(subID) {
+					c.endSubagent(subID, ev)
+				}
+			}
+		case "kill_all":
+			c.killAllSubagents(ev)
+		}
+	}
+
 	resText := body
 	if failed && strings.TrimSpace(r.Error) != "" {
 		if resText == "" {
@@ -422,6 +527,27 @@ func (c *Agy) systemMessage(r agyRow) {
 	// Other system wakeups (subagent/timer messages): keep concise notice if meaningful.
 	inner := agyExtractTag(raw, "SYSTEM_MESSAGE")
 	if inner == "" {
+		return
+	}
+	if subID := agyParseSubagentMessage(inner); subID != "" {
+		what := ""
+		if cur, ok := c.running[subID]; ok {
+			what = cur.What
+		}
+		what = firstNonEmpty(what, firstNonEmpty(c.subRoles[subID], subID))
+		c.endSubagent(subID, agySubEvent{step: r.StepIndex, at: r.CreatedAt, set: true})
+		ev := &Event{
+			Kind:   EventTask,
+			Task:   "agent",
+			Status: "completed",
+			Text:   clip(clean(what), maxTitle),
+		}
+		c.appendEntry(&Entry{
+			ID:    fmt.Sprintf("step-%d", r.StepIndex),
+			Role:  RoleNote,
+			Time:  clip(r.CreatedAt, 64),
+			Parts: []Part{{Kind: KindEvent, Event: ev}},
+		})
 		return
 	}
 	line := firstLineOf(inner)
@@ -536,6 +662,128 @@ func (c *Agy) endRun(id string) {
 	c.ranOut[id] = true
 }
 
+func (c *Agy) recordSubagent(id, role string) {
+	if !isAgyUUID(id) {
+		return
+	}
+	if c.knownSub == nil {
+		c.knownSub = map[string]bool{}
+	}
+	if !c.knownSub[id] {
+		c.knownSub[id] = true
+		c.subOrder = append(c.subOrder, id)
+	}
+	if r := clip(clean(firstLineOf(role)), maxTitle); r != "" {
+		if c.subRoles == nil {
+			c.subRoles = map[string]string{}
+		}
+		c.subRoles[id] = r
+	}
+}
+
+func (c *Agy) recordPendingSend(id string, s agySubStart) {
+	if !isAgyUUID(id) {
+		return
+	}
+	if c.subSent == nil {
+		c.subSent = map[string]agySubStart{}
+	}
+	if prev, ok := c.subSent[id]; !ok || agyEventAfter(s.ev, prev.ev) {
+		c.subSent[id] = s
+	}
+}
+
+func (c *Agy) startSubagent(id, what, detail string, detailCut bool, at string, step int) {
+	if !isAgyUUID(id) {
+		return
+	}
+	delete(c.ranOut, id)
+	ev := agySubEvent{step: step, at: clip(at, 64), set: true}
+	if c.subStart == nil {
+		c.subStart = map[string]agySubEvent{}
+	}
+	if prev, ok := c.subStart[id]; !ok || agyEventAfter(ev, prev) {
+		c.subStart[id] = ev
+	}
+	if cur, there := c.running[id]; there {
+		keptCmd, cutCmd := cut(clean(detail), maxDetail)
+		cur.What = clip(clean(firstLineOf(firstNonEmpty(what, cur.What))), maxTitle)
+		cur.Kind = "agent"
+		cur.Time = clip(at, 64)
+		cur.Cmd = keptCmd
+		cur.CmdCut = detailCut || cutCmd
+		c.running[id] = cur
+		return
+	}
+	c.setGoing(id, "agent", what, detail, detailCut, "", at)
+}
+
+func (c *Agy) endSubagent(id string, ev agySubEvent) {
+	if !isAgyUUID(id) {
+		return
+	}
+	ev.at = clip(ev.at, 64)
+	if c.subEnd == nil {
+		c.subEnd = map[string]agySubEvent{}
+	}
+	if prev, ok := c.subEnd[id]; !ok || agyEventAfter(ev, prev) {
+		c.subEnd[id] = ev
+	}
+	if sent, ok := c.subSent[id]; ok && !agyEventAfter(sent.ev, ev) {
+		delete(c.subSent, id)
+	}
+	c.endRun(id)
+}
+
+func (c *Agy) killAllSubagents(ev agySubEvent) {
+	ev.at = clip(ev.at, 64)
+	if !c.killAllAt.set || agyEventAfter(ev, c.killAllAt) {
+		c.killAllAt = ev
+	}
+	for id, sent := range c.subSent {
+		if !agyEventAfter(sent.ev, ev) {
+			delete(c.subSent, id)
+		}
+	}
+	var ids []string
+	for _, id := range c.runOrder {
+		if r, ok := c.running[id]; ok && r.Kind == "agent" {
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range ids {
+		c.endSubagent(id, ev)
+	}
+}
+
+func agyEventAfter(a, b agySubEvent) bool {
+	if !a.set {
+		return false
+	}
+	if !b.set {
+		return true
+	}
+	if a.step != b.step && (a.step > 0 || b.step > 0) {
+		return a.step > b.step
+	}
+	ta, erra := time.Parse(time.RFC3339Nano, a.at)
+	tb, errb := time.Parse(time.RFC3339Nano, b.at)
+	if erra == nil && errb == nil && !ta.Equal(tb) {
+		return ta.After(tb)
+	}
+	return a.at > b.at
+}
+
+func agyMaxEvent(a, b agySubEvent) agySubEvent {
+	if agyEventAfter(a, b) {
+		return a
+	}
+	if b.set {
+		return b
+	}
+	return a
+}
+
 // Prepend puts o, a part of the log read on its own from before what c read,
 // before c's entries. Leading orphan GENERIC rows in c pair with trailing
 // pending tool calls in o.
@@ -550,7 +798,7 @@ func (c *Agy) Prepend(other Parser) {
 		c.orphans = c.orphans[1:]
 		p := o.pending[0]
 		o.pending = o.pending[1:]
-		o.applyGeneric(p.entry, p.tool, r)
+		o.applyGeneric(p, r)
 	}
 	// Keep o's own leading orphans for an even older chunk.
 	if len(o.orphans) > 0 {
@@ -559,8 +807,133 @@ func (c *Agy) Prepend(other Parser) {
 			c.orphans = c.orphans[:maxAgyOrphans]
 		}
 	}
-	// Merge background tasks (same logic as Codex/Claude).
+
+	// Merge known native subagents and role titles (older order first; newer
+	// non-empty role overrides older).
+	if len(o.knownSub) > 0 {
+		if c.knownSub == nil {
+			c.knownSub = map[string]bool{}
+		}
+		var mergedOrder []string
+		seenSub := map[string]bool{}
+		for _, id := range o.subOrder {
+			if !seenSub[id] {
+				seenSub[id] = true
+				mergedOrder = append(mergedOrder, id)
+			}
+			c.knownSub[id] = true
+		}
+		for _, id := range c.subOrder {
+			if !seenSub[id] {
+				seenSub[id] = true
+				mergedOrder = append(mergedOrder, id)
+			}
+		}
+		c.subOrder = mergedOrder
+	}
+	if len(o.subRoles) > 0 {
+		if c.subRoles == nil {
+			c.subRoles = map[string]string{}
+		}
+		for id, role := range o.subRoles {
+			if c.subRoles[id] == "" && role != "" {
+				c.subRoles[id] = role
+			}
+		}
+		// Backfill EventTask completion notices in c that fell back to raw UUID.
+		var backfilled []*Entry
+		for _, e := range c.entries {
+			for i := range e.Parts {
+				if ev := e.Parts[i].Event; ev != nil && ev.Kind == EventTask && ev.Task == "agent" {
+					if role := c.subRoles[ev.Text]; role != "" {
+						ev.Text = clip(clean(role), maxTitle)
+						backfilled = append(backfilled, e)
+					}
+				}
+			}
+		}
+		if len(backfilled) > 0 {
+			c.rev++
+			for _, e := range backfilled {
+				e.Rev = c.rev
+			}
+		}
+	}
+
+	// Reconcile native subagent lifecycle across chunk boundaries using
+	// step_index / timestamp ordering so a newer send_message reactivation is
+	// never dropped and an already-completed/killed subagent is never resurrected.
+	c.killAllAt = agyMaxEvent(c.killAllAt, o.killAllAt)
+	if len(o.subSent) > 0 {
+		if c.subSent == nil {
+			c.subSent = map[string]agySubStart{}
+		}
+		for id, s := range o.subSent {
+			if prev, exists := c.subSent[id]; !exists || agyEventAfter(s.ev, prev.ev) {
+				c.subSent[id] = s
+			}
+		}
+	}
+	promotedRuns := map[string]Running{}
+	for id, s := range c.subSent {
+		if !c.knownSub[id] {
+			continue
+		}
+		delete(c.subSent, id)
+		if c.subStart == nil {
+			c.subStart = map[string]agySubEvent{}
+		}
+		if prev, exists := c.subStart[id]; !exists || agyEventAfter(s.ev, prev) {
+			c.subStart[id] = s.ev
+			keptCmd, cutCmd := cut(clean(s.detail), maxDetail)
+			promotedRuns[id] = Running{
+				ID:     clip(id, maxID),
+				What:   clip(clean(firstLineOf(firstNonEmpty(c.subRoles[id], id))), maxTitle),
+				Kind:   "agent",
+				Time:   clip(s.ev.at, 64),
+				Cmd:    keptCmd,
+				CmdCut: s.detailCut || cutCmd,
+			}
+		}
+	}
+	for id, ev := range o.subStart {
+		if c.subStart == nil {
+			c.subStart = map[string]agySubEvent{}
+		}
+		if prev, exists := c.subStart[id]; !exists || agyEventAfter(ev, prev) {
+			c.subStart[id] = ev
+		}
+	}
+	for id, ev := range o.subEnd {
+		if c.subEnd == nil {
+			c.subEnd = map[string]agySubEvent{}
+		}
+		if prev, exists := c.subEnd[id]; !exists || agyEventAfter(ev, prev) {
+			c.subEnd[id] = ev
+		}
+	}
+
+	// Merge background commands ("cmd") using the existing ranOut / running rule,
+	// skipping native subagent UUIDs handled by the ordered lifecycle merge below.
+	isManagedSub := func(id string) bool {
+		if !isAgyUUID(id) {
+			return false
+		}
+		if c.knownSub[id] || c.subStart[id].set || c.subEnd[id].set || o.subStart[id].set || o.subEnd[id].set {
+			return true
+		}
+		if r, ok := c.running[id]; ok && r.Kind == "agent" {
+			return true
+		}
+		if r, ok := o.running[id]; ok && r.Kind == "agent" {
+			return true
+		}
+		return false
+	}
 	for id := range o.ranOut {
+		if isManagedSub(id) {
+			continue
+		}
 		if _, there := o.running[id]; !there {
 			c.endRun(id)
 		}
@@ -568,7 +941,10 @@ func (c *Agy) Prepend(other Parser) {
 	var before []string
 	for _, id := range o.runOrder {
 		r, there := o.running[id]
-		if !there || c.ranOut[id] {
+		if !there || isManagedSub(id) {
+			continue
+		}
+		if c.ranOut[id] {
 			delete(c.ranOut, id)
 			continue
 		}
@@ -580,6 +956,89 @@ func (c *Agy) Prepend(other Parser) {
 		}
 		c.running[id] = r
 		before = append(before, id)
+	}
+
+	// Apply reconciled native subagent active/inactive states.
+	subIDs := make([]string, 0, len(c.subStart))
+	seenSubID := map[string]bool{}
+	for _, id := range o.subOrder {
+		if c.subStart[id].set && !seenSubID[id] {
+			seenSubID[id] = true
+			subIDs = append(subIDs, id)
+		}
+	}
+	for _, id := range c.subOrder {
+		if c.subStart[id].set && !seenSubID[id] {
+			seenSubID[id] = true
+			subIDs = append(subIDs, id)
+		}
+	}
+	for id := range c.subStart {
+		if !seenSubID[id] {
+			seenSubID[id] = true
+			subIDs = append(subIDs, id)
+		}
+	}
+	for _, id := range subIDs {
+		startEv := c.subStart[id]
+		endEv := agyMaxEvent(c.subEnd[id], c.killAllAt)
+		active := startEv.set && (!endEv.set || agyEventAfter(startEv, endEv))
+		if !active {
+			if _, there := c.running[id]; there {
+				delete(c.running, id)
+				for i, x := range c.runOrder {
+					if x == id {
+						c.runOrder = append(c.runOrder[:i:i], c.runOrder[i+1:]...)
+						break
+					}
+				}
+			}
+			if c.ranOut == nil {
+				c.ranOut = map[string]bool{}
+			}
+			c.ranOut[id] = true
+			continue
+		}
+		delete(c.ranOut, id)
+		if cur, already := c.running[id]; already {
+			if role := c.subRoles[id]; role != "" && (cur.What == "" || cur.What == id) {
+				cur.What = clip(clean(firstLineOf(role)), maxTitle)
+				c.running[id] = cur
+			}
+			continue
+		}
+		if len(c.running) >= maxRunning {
+			continue
+		}
+		var cand Running
+		var haveCand bool
+		if pr, ok := promotedRuns[id]; ok {
+			cand, haveCand = pr, true
+		} else if or, ok := o.running[id]; ok {
+			cand, haveCand = or, true
+		} else {
+			cand = Running{
+				ID:   clip(id, maxID),
+				What: clip(clean(firstLineOf(firstNonEmpty(c.subRoles[id], id))), maxTitle),
+				Kind: "agent",
+				Time: clip(startEv.at, 64),
+			}
+			haveCand = true
+		}
+		if haveCand {
+			if role := c.subRoles[id]; role != "" && (cand.What == "" || cand.What == id) {
+				cand.What = clip(clean(firstLineOf(role)), maxTitle)
+			}
+			if c.running == nil {
+				c.running = map[string]Running{}
+			}
+			c.running[id] = cand
+			if _, fromPromoted := promotedRuns[id]; fromPromoted {
+				c.runOrder = append(c.runOrder, id)
+			} else {
+				before = append(before, id)
+			}
+		}
 	}
 	if len(before) > 0 {
 		c.runOrder = append(before, c.runOrder...)
@@ -655,24 +1114,88 @@ var agyTools = map[string]string{
 	"schedule":                   "CronCreate",
 }
 
-func agyBuildTool(id string, tc agyToolCall) *Tool {
+func agyUnquoteArg(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var u string
+		if json.Unmarshal([]byte(s), &u) == nil {
+			return u
+		}
+	}
+	return s
+}
+
+func agyArgString(args map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := args[k].(string); ok {
+			if u := agyUnquoteArg(v); u != "" {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+func agyArgStringSlice(args map[string]any, keys ...string) []string {
+	for _, k := range keys {
+		raw, ok := args[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case []any:
+			out := make([]string, 0, len(v))
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					if u := strings.TrimSpace(agyUnquoteArg(s)); u != "" {
+						out = append(out, u)
+					}
+				}
+			}
+			return out
+		case string:
+			s := strings.TrimSpace(v)
+			if s == "" {
+				continue
+			}
+			var arr []string
+			if json.Unmarshal([]byte(s), &arr) == nil {
+				out := make([]string, 0, len(arr))
+				for _, item := range arr {
+					if u := strings.TrimSpace(agyUnquoteArg(item)); u != "" {
+						out = append(out, u)
+					}
+				}
+				return out
+			}
+			u := strings.TrimSpace(agyUnquoteArg(s))
+			if u != "" && u != s && json.Unmarshal([]byte(u), &arr) == nil {
+				out := make([]string, 0, len(arr))
+				for _, item := range arr {
+					if x := strings.TrimSpace(agyUnquoteArg(item)); x != "" {
+						out = append(out, x)
+					}
+				}
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+func agyBuildToolPending(id string, tc agyToolCall, entry *Entry) (*Tool, agyPending) {
 	name := agyTools[tc.Name]
 	if name == "" {
 		name = clip(tc.Name, 128)
 	}
 	t := &Tool{ID: clip(id, maxID), Name: name}
+	pend := agyPending{entry: entry, tool: t, rawName: tc.Name}
 
 	var args map[string]any
 	if len(tc.Args) > 0 {
 		_ = json.Unmarshal(tc.Args, &args)
 	}
 	str := func(keys ...string) string {
-		for _, k := range keys {
-			if v, ok := args[k].(string); ok && v != "" {
-				return v
-			}
-		}
-		return ""
+		return agyArgString(args, keys...)
 	}
 	d := func(s string) string { s, _ = cut(clean(s), maxDetail); return s }
 
@@ -753,11 +1276,15 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 	case "WebFetch":
 		t.Detail = d(str("Url", "url"))
 	case "Agent":
-		t.Title = d(firstNonEmpty(str("Role"), firstNonEmpty(str("TypeName"), str("description"))))
-		t.Detail = d(str("Prompt", "prompt"))
+		t.Title = d(firstNonEmpty(str("Role", "role"), firstNonEmpty(str("TypeName", "type_name"), str("description", "Description"))))
+		t.Detail, t.detailCut = cut(clean(str("Prompt", "prompt")), maxDetail)
 	case "SendMessage":
-		t.Title = d(str("Recipient", "to"))
-		t.Detail = d(str("Message", "message", "content"))
+		recip := strings.TrimSpace(str("Recipient", "to"))
+		t.Title = d(recip)
+		t.Detail, t.detailCut = cut(clean(str("Message", "message", "content")), maxDetail)
+		if low := strings.ToLower(recip); isAgyUUID(low) {
+			pend.subTarget = low
+		}
 	case "CronCreate":
 		when := str("CronExpression")
 		if when == "" {
@@ -775,6 +1302,18 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 		switch tc.Name {
 		case "manage_task":
 			t.Detail = d(strings.TrimSpace(str("Action") + " " + str("TaskId")))
+		case "manage_subagents":
+			act := strings.ToLower(strings.TrimSpace(str("Action", "action")))
+			rawIDs := agyArgStringSlice(args, "ConversationIds", "conversation_ids")
+			var ids []string
+			for _, rawID := range rawIDs {
+				if low := strings.ToLower(strings.TrimSpace(rawID)); isAgyUUID(low) {
+					ids = append(ids, low)
+				}
+			}
+			pend.subKillAction = act
+			pend.subKillIDs = ids
+			t.Detail = d(strings.TrimSpace(act + " " + strings.Join(ids, ", ")))
 		case "swarm":
 			t.Detail = d(strings.TrimSpace(str("action") + " " + str("name") + " " + str("title")))
 		case "run_workflow":
@@ -783,7 +1322,7 @@ func agyBuildTool(id string, tc agyToolCall) *Tool {
 			t.Detail = d(str("Description", "description", "Prompt", "prompt", "Path", "path", "Query", "query", "Action", "action", "Name", "name"))
 		}
 	}
-	return t
+	return t, pend
 }
 
 type agyEditChunk struct {
@@ -1091,14 +1630,45 @@ func agyModelWindow(model string) int64 {
 	return 0
 }
 
-var agySubagentIDRe = regexp.MustCompile(`(?i)(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
+var (
+	agyUUIDRe        = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	agySubagentIDRe  = regexp.MustCompile(`(?i)(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:$|[^0-9a-fA-F/_-])`)
+	agySubagentMsgRe = regexp.MustCompile(`(?m)^\[Message\]\s+[^\n]*?\bsender=([^\s]+)`)
+)
+
+func isAgyUUID(s string) bool {
+	return len(s) == 36 && agyUUIDRe.MatchString(s)
+}
 
 func agyParseSubagentID(body string) string {
 	m := agySubagentIDRe.FindStringSubmatch(body)
 	if m == nil {
 		return ""
 	}
-	return strings.ToLower(m[1])
+	low := strings.ToLower(m[1])
+	if !isAgyUUID(low) {
+		return ""
+	}
+	return low
+}
+
+// agyParseSubagentMessage extracts the lowercase subagent UUID from a
+// `<SYSTEM_MESSAGE>` `[Message] ... sender=<uuid> ...` wakeup, rejecting
+// task IDs containing "/" (e.g. `<conv>/task-123`) and non-UUID senders.
+func agyParseSubagentMessage(inner string) string {
+	m := agySubagentMsgRe.FindStringSubmatch(inner)
+	if m == nil {
+		return ""
+	}
+	tok := strings.TrimSpace(m[1])
+	if strings.Contains(tok, "/") {
+		return ""
+	}
+	low := strings.ToLower(tok)
+	if !isAgyUUID(low) {
+		return ""
+	}
+	return low
 }
 
 // agyStripTimestamps drops leading "Created At: ..." and "Completed At: ..."

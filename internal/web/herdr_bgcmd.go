@@ -609,7 +609,8 @@ func (p *cmdProber) considerProc(pane, agent, status, session string, aliases []
 	p.mu.Lock()
 	now := p.nowLocked()
 	ended := status == herdr.StatusDone || status == herdr.StatusIdle
-	if status == herdr.StatusWorking && strings.Contains(strings.ToLower(agent), "claude") && convoUUID.MatchString(session) {
+	lowAgent := strings.ToLower(agent)
+	if status == herdr.StatusWorking && (strings.Contains(lowAgent, "claude") || strings.Contains(lowAgent, "agy") || strings.Contains(lowAgent, "antigravity")) && convoUUID.MatchString(session) {
 		delete(p.ended, pane)
 		session = strings.ToLower(session)
 		normAliases := normalizeAliasList(session, aliases)
@@ -759,6 +760,16 @@ const readForget = cmdKept
 // background subagents (including recognized agent CLIs running inside
 // background commands), while what was found is recent.
 func (p *cmdProber) decorate(sum *herdrSummary) {
+	if sum == nil {
+		return
+	}
+	p.decorateWorkspaces(sum.Workspaces)
+}
+
+// decorateWorkspaces decorates a slice of workspaces (shared by herdrSummary
+// and tmuxSummary) with background commands, native subagents, and CLI
+// subagents while the last host scan is still fresh.
+func (p *cmdProber) decorateWorkspaces(workspaces []herdrWorkspace) {
 	viewerAware, viewerActive := p.viewerState()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -766,16 +777,19 @@ func (p *cmdProber) decorate(sum *herdrSummary) {
 		return
 	}
 	livePanes := map[string]bool{}
-	for i := range sum.Workspaces {
-		for j := range sum.Workspaces[i].Agents {
-			if pid := sum.Workspaces[i].Agents[j].PaneID; pid != "" {
+	for i := range workspaces {
+		for j := range workspaces[i].Agents {
+			if pid := workspaces[i].Agents[j].PaneID; pid != "" {
 				livePanes[pid] = true
 			}
 		}
 	}
-	for i := range sum.Workspaces {
-		for j := range sum.Workspaces[i].Agents {
-			a := &sum.Workspaces[i].Agents[j]
+	for i := range workspaces {
+		for j := range workspaces[i].Agents {
+			a := &workspaces[i].Agents[j]
+			if a.Exited {
+				continue
+			}
 			activeCmds := filterLivePaneBgCLIs(p.activeCmdsLocked(a.PaneID, a.Session), a.PaneID, p.socket, livePanes)
 			plain, cliSubs := splitBgCmds(activeCmds)
 			if len(plain) > 0 {
@@ -784,9 +798,28 @@ func (p *cmdProber) decorate(sum *herdrSummary) {
 					a.BgCmdTasks = bgCmdTaskIDs(plain)
 				}
 			}
+			var allNativeSubs []bgAgent
 			var nativeSubs []bgAgent
 			if e, ok := p.paneEntryLocked(a.PaneID, a.Session); ok {
-				nativeSubs = subsShown(p.subsForPaneLocked(e, p.subs, p.cmds), a.Status, a.Bg, a.BgN)
+				allNativeSubs = p.subsForPaneLocked(e, p.subs, p.cmds)
+				nativeSubs = subsShown(allNativeSubs, a.Status, a.Bg, a.BgN)
+			}
+			// Antigravity native subagents run in-process inside the parent agy
+			// process (not tracked by Claude's bgProber), so keep the parent's
+			// background-working state active while any native subagent is alive.
+			if isAgyAgent(a.Agent) && len(nativeSubs) > 0 && (a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle) && a.Bg == "" {
+				a.Bg = bgRunning
+				a.BgN = len(allNativeSubs)
+				var since int64
+				for _, ns := range allNativeSubs {
+					if ns.Since > 0 && (since == 0 || ns.Since < since) {
+						since = ns.Since
+					}
+				}
+				if since == 0 {
+					since = p.at.UnixMilli()
+				}
+				a.BgSince = since
 			}
 			if len(nativeSubs) > 0 || len(cliSubs) > 0 {
 				if len(cliSubs) > maxCmdsShown {
@@ -2732,6 +2765,290 @@ done
       break
     done
   done
+  if [ -n "$_sc_sub_sids" ] && command -v python3 >/dev/null 2>&1; then
+    python3 -I - $_sc_sub_sids <<'CORRAL_AGY_SUBS' 2>/dev/null || true
+import json, os, re, stat, sys, time
+from datetime import datetime
+
+uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', re.I)
+msg_sender_re = re.compile(r'^\[Message\]\s+[^\n]*?\bsender=([^\s]+)', re.M)
+lock_re = re.compile(r'^(.*)/presence/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.lock$')
+
+def lstat_dir(p):
+    try:
+        return stat.S_ISDIR(os.lstat(p).st_mode)
+    except OSError:
+        return False
+
+def lstat_file(p):
+    try:
+        st = os.lstat(p)
+        return st if stat.S_ISREG(st.st_mode) else None
+    except OSError:
+        return None
+
+def safe_agy_log(base, sid):
+    brain = os.path.join(base, 'brain')
+    sdir = os.path.join(brain, sid)
+    sysd = os.path.join(sdir, '.system_generated')
+    logd = os.path.join(sysd, 'logs')
+    lf = os.path.join(logd, 'transcript_full.jsonl')
+    if not (lstat_dir(brain) and lstat_dir(sdir) and lstat_dir(sysd) and lstat_dir(logd)):
+        return None, None
+    st = lstat_file(lf)
+    if st is not None:
+        return lf, st
+    return None, None
+
+def unquote_arg(v):
+    if not isinstance(v, str):
+        return ''
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        try:
+            u = json.loads(v)
+            if isinstance(u, str):
+                return u
+        except Exception:
+            pass
+    return v
+
+def arg_str(args, *keys):
+    if not isinstance(args, dict):
+        return ''
+    for k in keys:
+        u = unquote_arg(args.get(k))
+        if u:
+            return u
+    return ''
+
+def arg_list(args, *keys):
+    if not isinstance(args, dict):
+        return []
+    for k in keys:
+        v = args.get(k)
+        if isinstance(v, list):
+            return [unquote_arg(x).strip().lower() for x in v if isinstance(x, str)]
+        if isinstance(v, str) and v.strip():
+            s = v.strip()
+            for cand in (s, unquote_arg(s).strip()):
+                try:
+                    arr = json.loads(cand)
+                    if isinstance(arr, list):
+                        return [unquote_arg(x).strip().lower() for x in arr if isinstance(x, str)]
+                except Exception:
+                    pass
+    return []
+
+def extract_sys_msg(raw):
+    if not isinstance(raw, str):
+        return ''
+    end = raw.find('</SYSTEM_MESSAGE>')
+    if end >= 0:
+        start = raw.rfind('<SYSTEM_MESSAGE>', 0, end)
+        if start >= 0:
+            return raw[start + 16:end].strip()
+    start = raw.find('<SYSTEM_MESSAGE>')
+    return raw[start + 16:].strip() if start >= 0 else ''
+
+def parse_ts_sec(s, fallback):
+    if isinstance(s, str) and s:
+        try:
+            return int(datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp())
+        except Exception:
+            pass
+    return int(fallback)
+
+def read_tail_lines(path, limit):
+    try:
+        sz = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            if sz > limit:
+                f.seek(sz - limit)
+                f.readline()
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+def child_is_stale_or_done(path, st, now):
+    age = now - st.st_mtime
+    if age > ` + strconv.Itoa(int(subScanGone/time.Second)) + `:
+        return True
+    lines = read_tail_lines(path, 65536)
+    pend = 0
+    bg_run = False
+    last_type = ''
+    last_has_tc = False
+    last_err = False
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            r = json.loads(raw)
+        except Exception:
+            continue
+        rt = r.get('type') or ''
+        if rt == 'USER_INPUT':
+            pend = 0
+            last_type = rt
+            last_err = False
+        elif rt == 'PLANNER_RESPONSE':
+            tcs = r.get('tool_calls') or []
+            pend = len(tcs)
+            last_type = rt
+            last_has_tc = bool(tcs)
+            last_err = (r.get('status') == 'ERROR') or bool((r.get('error') or '').strip())
+        elif rt == 'GENERIC':
+            if pend > 0:
+                pend -= 1
+            if r.get('status') == 'RUNNING':
+                bg_run = True
+            last_type = rt
+        elif rt == 'ERROR_MESSAGE':
+            pend = 0
+            last_type = rt
+            last_err = True
+    if last_err and age > 30:
+        return True
+    if last_type == 'PLANNER_RESPONSE' and not last_has_tc and pend == 0 and not bg_run and age > 90:
+        return True
+    return False
+
+watched = []
+for a in sys.argv[1:]:
+    al = a.strip().lower()
+    if uuid_re.match(al) and al not in watched:
+        watched.append(al)
+
+bases = []
+def add_base(b):
+    if b and '\n' not in b and '\t' not in b and b not in bases and lstat_dir(os.path.join(b, 'brain')):
+        bases.append(b)
+
+uid = os.geteuid()
+try:
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        pdir = '/proc/' + name
+        try:
+            if os.stat(pdir).st_uid != uid:
+                continue
+            comm = open(pdir + '/comm', 'rb').read().decode('utf-8', 'replace').strip()
+            if comm not in ('agy', 'antigravity'):
+                continue
+            for fd in os.listdir(pdir + '/fd'):
+                try:
+                    target = os.readlink(pdir + '/fd/' + fd)
+                except OSError:
+                    continue
+                m = lock_re.match(target)
+                if m:
+                    add_base(m.group(1))
+                    break
+        except OSError:
+            continue
+except OSError:
+    pass
+
+home = os.environ.get('HOME', '')
+if home:
+    add_base(os.path.join(home, '.gemini', 'antigravity-cli'))
+
+now = time.time()
+for sid in watched:
+    p_base = p_log = None
+    for b in bases:
+        lf, st = safe_agy_log(b, sid)
+        if lf is not None:
+            p_base, p_log = b, lf
+            break
+    if p_log is None:
+        continue
+    lines = read_tail_lines(p_log, 524288)
+    pending = []
+    known = {}
+    active = {}
+    seq = 0
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            r = json.loads(raw)
+        except Exception:
+            continue
+        rt = r.get('type') or ''
+        content = r.get('content') or ''
+        if rt == 'USER_INPUT':
+            pending = []
+            if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
+                inner = extract_sys_msg(content)
+                m = msg_sender_re.search(inner)
+                if m and '/' not in m.group(1):
+                    tok = m.group(1).strip().lower()
+                    if uuid_re.match(tok):
+                        active.pop(tok, None)
+        elif rt == 'PLANNER_RESPONSE':
+            tcs = r.get('tool_calls') or []
+            pending = list(tcs) if tcs else []
+        elif rt == 'GENERIC':
+            tc = pending.pop(0) if pending else None
+            if not tc:
+                continue
+            st_u = (r.get('status') or '').upper()
+            failed = st_u in ('ERROR', 'REJECTED', 'DENIED') or bool((r.get('error') or '').strip())
+            if failed:
+                continue
+            tname = tc.get('name') or ''
+            args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+            if tname == 'invoke_subagent':
+                m = sub_id_re.search(content)
+                if m:
+                    sub_id = m.group(1).lower()
+                    if uuid_re.match(sub_id) and sub_id != sid:
+                        role = arg_str(args, 'Role', 'role', 'TypeName', 'type_name', 'description', 'Description')
+                        if role:
+                            known[sub_id] = role
+                        seq += 1
+                        active[sub_id] = (seq, parse_ts_sec(r.get('created_at'), now), known.get(sub_id, role))
+            elif tname == 'send_message':
+                recip = arg_str(args, 'Recipient', 'to').strip().lower()
+                if uuid_re.match(recip) and recip != sid:
+                    clf, _ = safe_agy_log(p_base, recip)
+                    if recip in known or clf is not None:
+                        seq += 1
+                        active[recip] = (seq, parse_ts_sec(r.get('created_at'), now), known.get(recip, ''))
+            elif tname == 'manage_subagents':
+                act = arg_str(args, 'Action', 'action').strip().lower()
+                if act == 'kill':
+                    for kid in arg_list(args, 'ConversationIds', 'conversation_ids'):
+                        if uuid_re.match(kid):
+                            active.pop(kid, None)
+                elif act == 'kill_all':
+                    active.clear()
+        elif rt == 'SYSTEM_MESSAGE':
+            inner = extract_sys_msg(content)
+            m = msg_sender_re.search(inner)
+            if m and '/' not in m.group(1):
+                tok = m.group(1).strip().lower()
+                if uuid_re.match(tok):
+                    active.pop(tok, None)
+    ordered = sorted(active.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    emitted = 0
+    for sub_id, (_, ts_sec, role) in ordered:
+        if emitted >= ` + strconv.Itoa(subsScanned) + `:
+            break
+        clf, cst = safe_agy_log(p_base, sub_id)
+        if clf is None or cst is None:
+            continue
+        if child_is_stale_or_done(clf, cst, now):
+            continue
+        desc = (role or '')[:200]
+        payload = json.dumps({'description': desc}, ensure_ascii=False, separators=(',', ':'))
+        sys.stdout.write('AGY\t%s\t%s\t%d\t%s\n' % (sid, sub_id, ts_sec, payload))
+        emitted += 1
+CORRAL_AGY_SUBS
+  fi
 } | {
   _sc_cur_s=
   _sc_cur_i=0
@@ -2740,6 +3057,18 @@ done
   while IFS="$_bt_tab" read -r s j; do
     if [ "$_sc_bcut" = 1 ]; then break; fi
     if [ "$s" = CAP ]; then _sc_mark_budget; break; fi
+    if [ "$s" = AGY ]; then
+      _sc_line=$(printf 'asub\t%s' "$j")
+      if ! _sc_emit "$_sc_line"; then
+        _ag_head=${j%"$_bt_tab"*}
+        _sc_line=$(printf 'asub\t%s\t{}' "$_ag_head")
+        if ! _sc_emit "$_sc_line"; then
+          _sc_mark_budget
+          break
+        fi
+      fi
+      continue
+    fi
     [ -n "$j" ] || continue
     _sc_tot_c=$((_sc_tot_c + 1))
     _sc_tot_b=$((_sc_tot_b + ${#j} + 1))

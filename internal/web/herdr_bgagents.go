@@ -45,12 +45,32 @@ const maxSubsShown = 8 // listed per agent
 // subMinVersion: the first Claude Code that marks a subagent finished.
 var subMinVersion = [3]int{2, 1, 302}
 
-// parseBgSubScan reads the "sub" lines of what cmdScanCommand printed (those
-// of the sessions it was given: at most subsScanned each): each agent
-// session's subagents at work in the background, the latest sent first.
+// parseBgSubScan reads the "sub" (Claude Code) and "asub" (Antigravity CLI)
+// lines of what cmdScanCommand printed (those of the sessions it was given: at
+// most subsScanned each): each agent session's subagents at work in the
+// background, the latest sent first.
 func parseBgSubScan(out string) map[string][]bgAgent {
 	got := map[string][]bgAgent{}
 	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "asub\t") {
+			f := strings.SplitN(line, "\t", 5)
+			if len(f) != 5 || !convoUUID.MatchString(f[1]) || !convoUUID.MatchString(f[2]) || strings.EqualFold(f[1], f[2]) {
+				continue
+			}
+			var m struct {
+				Description string `json:"description"`
+			}
+			_ = json.Unmarshal([]byte(f[4]), &m)
+			a := bgAgent{ID: strings.ToLower(f[2]), What: cmdTitle(m.Description)}
+			if t, err := strconv.ParseInt(f[3], 10, 64); err == nil && t > 0 && t < 1<<40 {
+				a.Since = t * 1000
+			}
+			session := strings.ToLower(f[1])
+			if !slices.ContainsFunc(got[session], func(o bgAgent) bool { return o.ID == a.ID }) {
+				got[session] = append(got[session], a)
+			}
+			continue
+		}
 		f := strings.SplitN(line, "\t", 6)
 		if len(f) != 6 || f[0] != "sub" || !convoUUID.MatchString(f[1]) || !convo.SubagentID(f[2]) || !versionAtLeast(f[4], subMinVersion) {
 			continue
