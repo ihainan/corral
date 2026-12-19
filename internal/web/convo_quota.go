@@ -990,25 +990,51 @@ func parseAgyThrottled(raw []byte, now time.Time) (time.Time, bool) {
 	return time.Time{}, true
 }
 
+type agyQuotaBucket struct {
+	Window               string   `json:"window"`
+	RemainingFraction    *float64 `json:"remaining_fraction"`
+	HasRemainingFraction bool     `json:"-"`
+	ResetTime            string   `json:"reset_time"`
+}
+
+func (b *agyQuotaBucket) UnmarshalJSON(data []byte) error {
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawMap); err != nil {
+		return err
+	}
+	type alias agyQuotaBucket
+	var tmp alias
+	if err := json.Unmarshal(data, &tmp); err != nil {
+		return err
+	}
+	*b = agyQuotaBucket(tmp)
+	_, b.HasRemainingFraction = rawMap["remaining_fraction"]
+	return nil
+}
+
 // quotaOfAgyUsage parses the JSON output of `agy -p /usage --output-format json`
-// (and optional trailing `agy -p /credits --output-format json` for plan_name).
+// (and optional trailing `agy -p /credits --output-format json` for plan_name /
+// tier_display_name).
 func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
 	type agyDoc struct {
 		Status  string `json:"status"`
 		Command *struct {
 			Name string `json:"name"`
 			Data *struct {
-				PlanName string `json:"plan_name"`
-				Groups   []struct {
-					Name    string `json:"name"`
-					Buckets []struct {
-						Window            string   `json:"window"`
-						RemainingFraction *float64 `json:"remaining_fraction"`
-						ResetTime         string   `json:"reset_time"`
-					} `json:"buckets"`
+				PlanName        string `json:"plan_name"`
+				TierDisplayName string `json:"tier_display_name"`
+				Groups          []struct {
+					Name    string           `json:"name"`
+					Buckets []agyQuotaBucket `json:"buckets"`
 				} `json:"groups"`
 			} `json:"data"`
 		} `json:"command"`
+	}
+	planOf := func(planName, tierDisplayName string) string {
+		if p := cleanPlanName(planName); p != "" {
+			return p
+		}
+		return cleanPlanName(tierDisplayName)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var q quotaInfo
@@ -1029,12 +1055,12 @@ func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
 		}
 		switch doc.Command.Name {
 		case "credits":
-			if p := cleanPlanName(doc.Command.Data.PlanName); p != "" {
+			if p := planOf(doc.Command.Data.PlanName, doc.Command.Data.TierDisplayName); p != "" {
 				q.Plan = p
 			}
 		case "usage", "":
 			gotUsage = true
-			if p := cleanPlanName(doc.Command.Data.PlanName); p != "" {
+			if p := planOf(doc.Command.Data.PlanName, doc.Command.Data.TierDisplayName); p != "" {
 				usagePlan = p
 			}
 			for _, g := range doc.Command.Data.Groups {
@@ -1045,22 +1071,38 @@ func quotaOfAgyUsage(raw []byte, now time.Time) (quotaInfo, bool) {
 				var qg quotaGroup
 				qg.Name = name
 				for _, b := range g.Buckets {
-					if b.RemainingFraction == nil || math.IsNaN(*b.RemainingFraction) {
+					if b.Window != "5h" && b.Window != "weekly" {
 						continue
 					}
-					rem := *b.RemainingFraction
-					if rem < 0 {
-						rem = 0
-					} else if rem > 1 {
-						rem = 1
-					}
-					used := math.Round((1-rem)*1000) / 10
 					var resetSec int64
 					if b.ResetTime != "" {
 						if at, err := time.Parse(time.RFC3339Nano, b.ResetTime); err == nil {
 							resetSec = at.Unix()
 						}
 					}
+					var rem float64
+					if b.RemainingFraction == nil {
+						// agy 1.6.1 tags remaining_fraction with omitempty, so a 100%
+						// exhausted bucket omits the field altogether while retaining
+						// window and a valid post-epoch reset_time. Explicit JSON null
+						// (HasRemainingFraction == true) or missing/epoch reset_time
+						// must still be skipped.
+						if b.HasRemainingFraction || resetSec <= 0 {
+							continue
+						}
+						rem = 0
+					} else {
+						rem = *b.RemainingFraction
+						if math.IsNaN(rem) || math.IsInf(rem, 0) {
+							continue
+						}
+						if rem < 0 {
+							rem = 0
+						} else if rem > 1 {
+							rem = 1
+						}
+					}
+					used := math.Round((1-rem)*1000) / 10
 					w := &quotaWindow{Used: used, ResetsAt: resetSec}
 					switch b.Window {
 					case "5h":

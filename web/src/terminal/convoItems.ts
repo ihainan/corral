@@ -712,6 +712,7 @@ export const TOOL_VERB_MAP: Readonly<Record<string, Verb>> = {
   todo_write: 'task',
   todowrite: 'task',
   update_plan: 'task',
+  update_steps: 'task',
   TaskList: 'taskRead',
   TaskGet: 'taskRead',
   TodoRead: 'taskRead',

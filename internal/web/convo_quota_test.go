@@ -606,6 +606,82 @@ func TestQuotaOfAgyUsageWithCreditsPlan(t *testing.T) {
 	}
 }
 
+func TestQuotaOfAgyUsageExhaustedOmittedAndTierDisplayName(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	// 1. agy 1.6.1 omits remaining_fraction when 0.0 (100% used) while keeping window + post-epoch reset_time.
+	//    Explicit JSON null, epoch reset_time, missing reset_time, or unknown window must still be skipped.
+	exhaustedRaw := []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+		{"name":"Gemini Models","buckets":[
+			{"id":"gemini-5h","window":"5h","reset_time":"2026-12-19T17:00:00Z"},
+			{"id":"gemini-weekly","window":"weekly","reset_time":"2026-12-26T12:00:00Z"}
+		]},
+		{"name":"Claude and GPT models","buckets":[
+			{"id":"3p-5h","window":"5h","remaining_fraction":null,"reset_time":"2026-12-19T17:00:00Z"},
+			{"id":"3p-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-26T12:00:00Z"}
+		]},
+		{"name":"Invalid Omitted Buckets","buckets":[
+			{"id":"epoch-5h","window":"5h","reset_time":"1970-01-01T00:00:00Z"},
+			{"id":"empty-weekly","window":"weekly","reset_time":""},
+			{"id":"bad-ts","window":"5h","reset_time":"not-a-timestamp"},
+			{"id":"other-win","window":"monthly","reset_time":"2026-12-26T12:00:00Z"}
+		]}
+	]}}}`)
+	q, ok := quotaOfAgyUsage(exhaustedRaw, now)
+	if !ok || !q.Known {
+		t.Fatalf("exhausted parse failed: ok=%v q=%+v", ok, q)
+	}
+	if len(q.Groups) != 2 {
+		t.Fatalf("expected 2 valid groups (invalid omitted group skipped), got %d: %+v", len(q.Groups), q.Groups)
+	}
+	g0 := q.Groups[0]
+	if g0.Name != "Gemini Models" || g0.FiveHour == nil || g0.Weekly == nil {
+		t.Fatalf("group 0 = %+v, want both 5h and weekly exhausted windows", g0)
+	}
+	if g0.FiveHour.Used != 100 || g0.FiveHour.ResetsAt != time.Date(2026, 12, 19, 17, 0, 0, 0, time.UTC).Unix() {
+		t.Fatalf("group 0 5h = %+v, want Used=100 and valid ResetsAt", g0.FiveHour)
+	}
+	if g0.Weekly.Used != 100 || g0.Weekly.ResetsAt != time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC).Unix() {
+		t.Fatalf("group 0 weekly = %+v, want Used=100 and valid ResetsAt", g0.Weekly)
+	}
+	g1 := q.Groups[1]
+	if g1.Name != "Claude and GPT models" || g1.FiveHour != nil {
+		t.Fatalf("explicit remaining_fraction: null must be skipped, got group 1 = %+v", g1)
+	}
+	if g1.Weekly == nil || g1.Weekly.Used != 75 {
+		t.Fatalf("group 1 weekly = %+v, want Used=75", g1.Weekly)
+	}
+
+	// 2. tier_display_name fallback in credits and usage payloads, normalized via cleanPlanName.
+	usageBase := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"g-5h","window":"5h","reset_time":"2026-12-19T17:00:00Z"}]}]}}}`
+	creditsTierOnly := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":1000,"tier_display_name":"  Google AI   Ultra  "}}}`
+	creditsPlanUnknownTierValid := `{"status":"SUCCESS","command":{"name":"credits","data":{"plan_name":"Unknown","tier_display_name":"Google AI Pro"}}}`
+	creditsBothPresent := `{"status":"SUCCESS","command":{"name":"credits","data":{"plan_name":"Google AI Ultra","tier_display_name":"Google AI Pro"}}}`
+	creditsTierPlaceholder := `{"status":"SUCCESS","command":{"name":"credits","data":{"tier_display_name":"Unknown"}}}`
+	usageWithTier := `{"status":"SUCCESS","command":{"name":"usage","data":{"tier_display_name":"Google AI Enterprise","groups":[{"name":"Gemini Models","buckets":[{"id":"g-5h","window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-19T17:00:00Z"}]}]}}}`
+
+	q, ok = quotaOfAgyUsage([]byte(usageBase+"\n"+creditsTierOnly), now)
+	if !ok || !q.Known || q.Plan != "Google AI Ultra" {
+		t.Fatalf("credits tier_display_name only: ok=%v q=%+v", ok, q)
+	}
+	q, ok = quotaOfAgyUsage([]byte(usageBase+"\n"+creditsPlanUnknownTierValid), now)
+	if !ok || !q.Known || q.Plan != "Google AI Pro" {
+		t.Fatalf("credits Unknown plan_name fallback to tier_display_name: ok=%v q=%+v", ok, q)
+	}
+	q, ok = quotaOfAgyUsage([]byte(usageBase+"\n"+creditsBothPresent), now)
+	if !ok || !q.Known || q.Plan != "Google AI Ultra" {
+		t.Fatalf("credits plan_name should take precedence over tier_display_name: ok=%v q=%+v", ok, q)
+	}
+	q, ok = quotaOfAgyUsage([]byte(usageBase+"\n"+creditsTierPlaceholder), now)
+	if !ok || !q.Known || q.Plan != "" {
+		t.Fatalf("credits placeholder tier_display_name must be cleaned to empty: ok=%v q=%+v", ok, q)
+	}
+	q, ok = quotaOfAgyUsage([]byte(usageWithTier), now)
+	if !ok || !q.Known || q.Plan != "Google AI Enterprise" {
+		t.Fatalf("usage tier_display_name fallback: ok=%v q=%+v", ok, q)
+	}
+}
+
 func TestAgyQuotaCommandHostMarkerAndLoginChecks(t *testing.T) {
 	now := time.Now()
 	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-02T17:00:00Z"}]}]}}}`
