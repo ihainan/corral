@@ -57,6 +57,7 @@ export interface ThoughtTranslationState {
   enabled: boolean
   mode: TranslateMode
   status: 'idle' | 'consent' | 'loading' | 'done' | 'skipped' | 'error'
+  pending?: boolean
   text?: string
   error?: string
   errorCode?: string
@@ -91,6 +92,44 @@ const BATCH_DELAY_MS = 80
 export const MAX_THOUGHT_CHARS = 8000
 
 const DEFAULT_NOTICE_STORAGE_KEY = 'corral.thought_translate_default_notice_dismissed'
+const TRANSLATE_HINT_STORAGE_KEY = 'corral.thought_translate_hint'
+
+interface TranslateHint {
+  enabled: boolean
+  mode: TranslateMode
+  target_lang: string
+}
+
+function readTranslateHint(): TranslateHint | null {
+  try {
+    const raw = local.get(TRANSLATE_HINT_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<TranslateHint>
+    if (typeof parsed.enabled !== 'boolean') return null
+    return {
+      enabled: parsed.enabled,
+      mode: parsed.mode === 'summarize' ? 'summarize' : 'translate',
+      target_lang: typeof parsed.target_lang === 'string' && parsed.target_lang ? parsed.target_lang : 'zh-CN',
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeTranslateHint(c: TranslateConfig) {
+  try {
+    local.set(
+      TRANSLATE_HINT_STORAGE_KEY,
+      JSON.stringify({
+        enabled: !!c.enabled && !needsDefaultTranslateConsent(c),
+        mode: c.mode === 'summarize' ? 'summarize' : 'translate',
+        target_lang: c.target_lang || 'zh-CN',
+      }),
+    )
+  } catch {
+    // Ignore storage quota / privacy mode failures.
+  }
+}
 
 function readDefaultNoticeDismissed(): boolean {
   return local.get(DEFAULT_NOTICE_STORAGE_KEY) === '1'
@@ -319,6 +358,7 @@ export function applyTranslateConfig(c: TranslateConfig, token?: TranslateFetchT
   config = c
   configLoaded = true
   configStale = false
+  writeTranslateHint(c)
   notify()
   return true
 }
@@ -339,6 +379,7 @@ export function ensureTranslateConfig(force = false): Promise<TranslateConfig | 
       config = c
       configLoaded = true
       configStale = false
+      writeTranslateHint(c)
       notify()
       return c
     })
@@ -374,6 +415,7 @@ export async function saveTranslateConfig(patch: TranslateConfigPatch): Promise<
   const nextConn = connTagOf(next)
   config = next
   configLoaded = true
+  writeTranslateHint(next)
   if (prevConn && prevConn !== nextConn) {
     // Bump connGen and discard pending queue + cache so any in-flight request
     // for the previous connection cannot write stale results into the new cache.
@@ -619,7 +661,10 @@ async function sendBatch(
         err.code === 'aux_llm_not_configured' ||
         err.code === 'translate_consent_required')
     ) {
-      if (err.code === 'translate_disabled' && config) config = { ...config, enabled: false }
+      if (err.code === 'translate_disabled' && config) {
+        config = { ...config, enabled: false }
+        writeTranslateHint(config)
+      }
       if (err.code === 'translate_consent_required') {
         defaultConsentApproved = false
         if (config) config = { ...config, default_enabled: true }
@@ -664,17 +709,18 @@ export function useTranslateConfig(opts?: { autoFetch?: boolean }): { config: Tr
 export function useThoughtTranslation(text: string, opts: { active: boolean; priority?: boolean }): ThoughtTranslationState {
   useSyncExternalStore(subscribe, () => storeVer)
   const trimmed = text.trim()
-  const enabled = !!config?.enabled
-  const mode: TranslateMode = config?.mode === 'summarize' ? 'summarize' : 'translate'
-  const lang = config?.target_lang || 'zh-CN'
+  const hint = !configLoaded ? readTranslateHint() : null
+  const enabled = config ? !!config.enabled : !!hint?.enabled
+  const mode: TranslateMode = (config ? config.mode : hint?.mode) === 'summarize' ? 'summarize' : 'translate'
+  const lang = (config ? config.target_lang : hint?.target_lang) || 'zh-CN'
 
   useEffect(() => {
     if (opts.active) void ensureTranslateConfig()
   }, [opts.active, trimmed])
 
   const needs = enabled && !!trimmed && clientNeedsProcessing(trimmed, lang, mode)
-  const awaitingConsent = needs && needsDefaultTranslateConsent(config)
-  const key = needs ? cacheKey(mode, lang, trimmed) : ''
+  const awaitingConsent = !!config && needs && needsDefaultTranslateConsent(config)
+  const key = config && needs ? cacheKey(mode, lang, trimmed) : ''
   const entry = key ? cache.get(key) : undefined
 
   useEffect(() => {
@@ -695,12 +741,14 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
   }, [opts.active, awaitingConsent, key])
 
   useEffect(() => {
-    if (!opts.active || !needs || awaitingConsent || entry || configStale) return
+    if (!opts.active || !config || !needs || awaitingConsent || entry || configStale) return
     enqueue(mode, lang, trimmed, !!opts.priority)
-  }, [opts.active, needs, awaitingConsent, entry, mode, lang, trimmed, opts.priority, configStale])
+  }, [opts.active, config, needs, awaitingConsent, entry, mode, lang, trimmed, opts.priority, configStale])
 
+  const pending = enabled && needs && !awaitingConsent && !entry && !configStale
   if (!enabled || !trimmed) return { enabled, mode, status: 'idle' }
   if (!needs) return { enabled, mode, status: 'skipped' }
+  if (!configLoaded) return { enabled, mode, status: opts.active ? 'loading' : 'idle', pending }
   if (awaitingConsent) {
     const ownerKey = activeConsentCounts.keys().next().value
     const showConsent = opts.active && (ownerKey === key || !!opts.priority)
@@ -714,7 +762,7 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
       disclosureHost: showConsent ? translateDisclosureHost(config) : undefined,
     }
   }
-  if (!entry) return { enabled, mode, status: opts.active ? 'loading' : 'idle' }
+  if (!entry) return { enabled, mode, status: opts.active ? 'loading' : 'idle', pending }
   return {
     enabled,
     mode,
