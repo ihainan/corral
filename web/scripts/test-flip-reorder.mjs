@@ -1293,7 +1293,11 @@ window.__runFlipScenario = async function(scenario, width) {
     if (ws) ws.close()
     await stopProcessGroup(proc)
     server.close()
-    rmSync(chromeUserDataDir, { recursive: true, force: true })
+    try {
+      rmSync(chromeUserDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    } catch {
+      // ignore race with Chromium helper processes
+    }
   }
 }
 
