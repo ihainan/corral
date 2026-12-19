@@ -6519,11 +6519,14 @@ owner() {
     check_tmux_pane || exit 22
   else os=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || { os=; o=none; return 0; }; fi
   or=1
+  _oa=$1 _oh=0
   if [ "$1" = 1 ] && [ "${cmd1:-}" = '!' ] && [ -n "${f:-}" ] && [ -f "$f" ]; then
-    o=$(printf '%s\n' "$os" | awk -v after=1 -v haswant=1 'OWNERAWK' "$f" - 2>/dev/null) || o=none
+    _oh=1
+    set -- "$f" -
   else
-    o=$(printf '%s\n' "$os" | awk -v after="$1" 'OWNERAWK' 2>/dev/null) || o=none
+    set --
   fi
+  o=$(printf '%s\n' "$os" | awk -v after="$_oa" -v haswant="$_oh" 'OWNERAWK' "$@" 2>/dev/null) || o=none
 }
 # (Claude Code's own: a text typed only where its input box is plainly the
 # conversation's — not a subagent's shown in front, nor a list holding the
@@ -6797,6 +6800,7 @@ front_or_exit 3
 # there), exit 9; an answer only while it waits for one (exit 9) and the
 # pane's screen is still the one answered (its SHA-256 as the gateway read
 # it; 10 where it is not, 11 where it cannot be told).
+_ocbox_pipe() { OCBOXPIPE; }
 # (waiting: what the file says now, its status and what for.)
 waiting() {
   if [ -n "$ocreply" ]; then
@@ -6816,9 +6820,9 @@ waiting() {
     # draft — before the paste, words not ours (exit 17); after it, ours.
     # Not there: it asks something.)
     st=waiting
-    [ -n "$(printf '%s\n' "$ocs" | OCBOXPIPE 2>/dev/null)" ] || return 0
+    [ -n "$(printf '%s\n' "$ocs" | _ocbox_pipe 2>/dev/null)" ] || return 0
     command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
-    d=$(printf '%s\n' "$ocs" | OCBOXPIPE 2>/dev/null | sha256sum)
+    d=$(printf '%s\n' "$ocs" | _ocbox_pipe 2>/dev/null | sha256sum)
     if [ "${d%% *}" = "$oc" ]; then st=idle; else st=draft; fi
     return 0
   fi
@@ -6931,7 +6935,7 @@ gate_enter() {
       if [ "$o" != none ]; then
         break
       fi
-      if [ -n "$os" ] && printf '%s\n' "$os" | awk 'PALETTEAWK'; then
+      if [ -n "$os" ] && printf '%s\n' "$os" | _pal_awk; then
         _ispal=1
         break
       fi
@@ -6991,7 +6995,7 @@ gate_enter() {
           continue
         fi
         [ "$o" = none ] || exit 16
-        if [ -n "$os" ] && printf '%s\n' "$os" | awk 'PALETTEAWK'; then
+        if [ -n "$os" ] && printf '%s\n' "$os" | _pal_awk; then
           _po=0
           continue
         fi
@@ -7014,7 +7018,7 @@ gate_enter() {
   if [ "${_pesc:-0}" = 1 ]; then
     if ! palette_box_ok; then
       if [ "${1:-}" = retry ]; then
-        if _pbo=$(printf '%s\n' "$os" | awk 'BOXAWK' && printf x) && [ "$_pbo" != x ]; then
+        if _pbo=$(printf '%s\n' "$os" | _box_awk && printf x) && [ "$_pbo" != x ]; then
           _pbx=$(printf '%s' "${_pbo%x}")
           if [ "$_pbx" != "$b1" ]; then
             _gtaken=1
@@ -7028,6 +7032,7 @@ gate_enter() {
   return 0
 }
 _pesc=0 _phadst=0 _gtaken=0
+_pal_awk() { awk 'PALETTEAWK'; }
 palette_box_ok() {
   [ -n "${f:-}" ] && [ -f "$f" ] || return 1
   _pbx=$(printf '%s\n' "$os" | awk 'BOXAWK') || return 1
@@ -7061,6 +7066,7 @@ palette_box_ok() {
 # second on, Enter once more (as gate_enter lets it: not into a question);
 # still there, exit 18. Its box read as the box: gate reads it.
 cc= b0= b1=
+_box_awk() { awk "$@" 'BOXAWK'; }
 boxread() {
   if [ "$mode" = tmux ]; then
     check_tmux_pane || exit 22
@@ -7068,9 +7074,9 @@ boxread() {
     check_tmux_pane || exit 22
   else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || return 1; fi
   if [ "${cmd1:-}" = '!' ]; then
-    bx=$(printf '%s\n' "$bs" | awk -v bang=1 'BOXAWK')
+    bx=$(printf '%s\n' "$bs" | _box_awk -v bang=1)
   else
-    bx=$(printf '%s\n' "$bs" | awk 'BOXAWK')
+    bx=$(printf '%s\n' "$bs" | _box_awk)
   fi
 }
 # (Before the paste: its box as it was, empty or a greyed suggestion — only
@@ -7082,7 +7088,7 @@ boxbefore() {
   case $gate in ''|free|enter|idle) ;; *) return 0;; esac
   owner 0
   [ "$o" = main ] || return 0
-  b0=$(printf '%s\n' "$os" | awk 'BOXAWK') && cc=1
+  b0=$(printf '%s\n' "$os" | _box_awk) && cc=1
   if [ -n "$b0" ] && [ -z "$haspic" ] && [ "${cmd1:-}" != '!' ]; then
     bs0=$(printf '%s' "$b0" | awk 'SQUEEZEAWK')
     bsw=$(awk 'SQUEEZEAWK' "$f")
@@ -7346,7 +7352,7 @@ if [ -n "$gate" ]; then
       bs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || { check_tmux_pane || exit 22; exit 10; }
       check_tmux_pane || exit 22
     else bs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 10; fi
-    d=$(printf '%s\n' "$bs" | awk 'BOXAWK' | sha256sum)
+    d=$(printf '%s\n' "$bs" | _box_awk | sha256sum)
     [ "${d%% *}" = "${gate#box:}" ] || exit 10 ;;
   screen:*)
     [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11
@@ -7506,6 +7512,7 @@ dv_check_enter() {
   [ -n "$dvs" ] || exit 20
   printf '%s\n' "$dvs" | DVSELPIPE 2>/dev/null || exit 20
 }
+_repdig_pipe() { REPLYDIGITPIPE; }
 reply_check_digit() {
   _rd_saved_k=$k
   _rd_digit=$1
@@ -7531,9 +7538,9 @@ reply_check_digit() {
     rm -f "$lk2"; lk2=
     case $_cs in ''|*[!0-9]*) rm -f "$lk"; lk=; exit 10;; esac
     [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || { rm -f "$lk"; lk=; exit 10; }
-    cat "$lk" | REPLYDIGITPIPE 2>/dev/null || { rm -f "$lk"; lk=; exit 21; } ;;
+    cat "$lk" | _repdig_pipe 2>/dev/null || { rm -f "$lk"; lk=; exit 21; } ;;
   reply:*)
-    cat "$lk" | REPLYDIGITPIPE 2>/dev/null || { rm -f "$lk"; lk=; exit 21; }
+    cat "$lk" | _repdig_pipe 2>/dev/null || { rm -f "$lk"; lk=; exit 21; }
     d=$(cat "$lk" | steady_pipe | sha256sum)
     [ "${d%% *}" = "${gate#reply:}" ] || { rm -f "$lk"; lk=; exit 20; } ;;
   esac
