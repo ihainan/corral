@@ -282,6 +282,30 @@ const NAV_HINT = /Enter to (?:select|confirm|submit)|to navigate|to switch|Space
 const SPINNER = /^[*·✢✳✶✻✽] (?:[A-Za-z0-9 -]*….*|Waiting for \d+ background (?:task|agent|shell)s?.*)$/
 const AGENT_ROW = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
 const AGENT_MAIN = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$/
+const AGENT_SWITCHER_HINT = /(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch|↓\s+to\s+manage|select\s+(?:git\s+)?branch)/i
+
+function isBottomAgentListRun(lines: string[], lo: number, hi: number): boolean {
+  if (lo < 0 || hi >= lines.length || lo > hi) return false
+  let hasMain = false
+  let hasExplicitMark = false
+  for (let i = lo; i <= hi; i++) {
+    if (AGENT_MAIN.test(lines[i])) hasMain = true
+    if (lines[i].includes('❯') || lines[i].includes('◯')) hasExplicitMark = true
+  }
+  if (!hasMain) return false
+  if (hi - lo + 1 >= 2 || hasExplicitMark) return true
+  for (let seen = 0, j = hi + 1; j < lines.length && seen < 2; j++) {
+    if (!lines[j].trim()) continue
+    seen++
+    if (AGENT_SWITCHER_HINT.test(lines[j])) return true
+  }
+  for (let seen = 0, j = lo - 1; j >= 0 && seen < 2; j--) {
+    if (!lines[j].trim()) continue
+    seen++
+    if (AGENT_SWITCHER_HINT.test(lines[j])) return true
+  }
+  return false
+}
 const ROW_AGE = /[ \t]+\d+[hms][ \t]*$/
 const PURE_RULE = /^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$/
 const HINT_RULE = /^[ \t]*(?:[─━╌┄┈▔]{2,}.*[─━╌┄┈▔]|[─━╌┄┈▔].*[─━╌┄┈▔]{2,})[ \t]*$/
@@ -483,12 +507,8 @@ export function extractAskRegion(text: string): string[] | null {
     }
     if (AGENT_ROW.test(l)) {
       let j = k
-      let hasMain = false
-      while (j >= 0 && AGENT_ROW.test(lines[j])) {
-        if (AGENT_MAIN.test(lines[j])) hasMain = true
-        j--
-      }
-      if (hasMain) {
+      while (j >= 0 && AGENT_ROW.test(lines[j])) j--
+      if (isBottomAgentListRun(lines, j + 1, k)) {
         k = j
         continue
       }
@@ -534,15 +554,45 @@ export function extractAskRegion(text: string): string[] | null {
   let maxOptLine = -1
   let badOpt = false
   const limit = Math.max(0, scanStart - 80)
+  let baseDigitCol = -1
+  {
+    let cursorCol = -1
+    let minCol = -1
+    let seenOpt = false
+    for (let i = scanStart; i >= limit; i--) {
+      const l = lines[i]
+      if (!l.trim()) {
+        if (seenOpt) break
+        continue
+      }
+      if (isRule(l) || MULTI_TAB.test(l) || LONE_TAB.test(l) || NEW_MULTI_TAB.test(l) || NEW_LONE_TAB.test(l)) break
+      const m = OPT_LINE.exec(l)
+      if (m) {
+        seenOpt = true
+        const col = l.indexOf(m[2] + '.')
+        if (col >= 0) {
+          if (m[1]) {
+            cursorCol = col
+            break
+          }
+          if (minCol < 0 || col < minCol) minCol = col
+        }
+      }
+    }
+    baseDigitCol = cursorCol >= 0 ? cursorCol : minCol
+  }
   for (let i = scanStart; i >= limit; i--) {
     const l = lines[i]
     if (isRule(l) || MULTI_TAB.test(l) || LONE_TAB.test(l) || NEW_MULTI_TAB.test(l) || NEW_LONE_TAB.test(l)) break
     const m = OPT_LINE.exec(l)
     if (m) {
+      const dCol = l.indexOf(m[2] + '.')
+      if (!m[1] && baseDigitCol >= 0 && dCol >= baseDigitCol + 2) continue
       const num = Number(m[2])
       if (optCount === 0) {
         lastNum = num
         maxOptLine = i
+        if (baseDigitCol < 0 && dCol >= 0) baseDigitCol = dCol
       } else if (num !== lastNum - 1) {
         badOpt = true
         break

@@ -901,6 +901,37 @@ function parseCompactReview(lines: string[]): { screen: Extract<AskScreen, { kin
   return { screen: { kind: 'review', answers, incomplete, compact: true, options: opts } }
 }
 
+function findAskAnchorDigitCol(slice: string[]): number {
+  let cursorCol = -1
+  let minCol = -1
+  let seenNumbered = false
+  for (let i = slice.length - 1; i >= 0; i--) {
+    const l = slice[i]
+    const left = besideAt(l)
+    if (!left.trim()) {
+      if (seenNumbered) break
+      continue
+    }
+    if (isUnindentedSolidPureRule(l) || isBoxTopLine(l)) {
+      if (seenNumbered) break
+      continue
+    }
+    if (/^\s*(?:❯\s*)?(?:Submit|Next)\s*$/.test(left) || isRuleLine(left)) continue
+    const m = optionLine.exec(left)
+    if (!m) continue
+    seenNumbered = true
+    if (scrolledOptLine.test(left)) continue
+    const col = optionDigitCol(left, m[2])
+    if (col < 0) continue
+    if (m[1]) {
+      cursorCol = col
+      break
+    }
+    if (minCol < 0 || col < minCol) minCol = col
+  }
+  return cursorCol >= 0 ? cursorCol : minCol
+}
+
 export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: AskScreenFailure } {
   const { raw: rawLines, plain: lines } = lastRawLines(text)
   if (!lines.length) return { screen: { kind: 'unknown' }, reason: { rule: 'empty_screen', lineIndex: -1, lineText: '' } }
@@ -989,7 +1020,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
             let first = -1
             let wantNum = 0
             let nonContig = -1
-            let baseDigitCol = -1
+            let baseDigitCol = findAskAnchorDigitCol(body)
             for (let i = body.length - 1; i >= 0; i--) {
               if (isRuleLine(body[i]) || isBoxTopLine(body[i])) {
                 if (wantNum > 0) break
@@ -1062,7 +1093,7 @@ export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: A
           let first = -1
           let wantNum = 0
           let nonContig = -1
-          let baseDigitCol = -1
+          let baseDigitCol = findAskAnchorDigitCol(region)
           for (let i = region.length - 1; i >= 0; i--) {
             const left = besideAt(region[i])
             const m = optionLine.exec(left)

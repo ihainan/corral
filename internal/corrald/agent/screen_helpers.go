@@ -856,7 +856,12 @@ func devinBoxDigest(dvs string) (string, bool) {
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
 }
 
-// devinApprovalSelectedTarget delegates to the single unified convo.MenuSelectedTarget.
+// devinApprovalSelectedTarget delegates to convo.CheckDialogReady("devin", ...)
+// so Devin approval selection requires the strict "↵ confirm" footer contract.
 func devinApprovalSelectedTarget(raw []byte) (string, bool) {
-	return convo.MenuSelectedTarget(string(raw))
+	rd := convo.CheckDialogReady("devin", string(raw))
+	if !rd.Ready || rd.Menu == nil || rd.Menu.Selected < 0 || rd.Menu.Selected >= len(rd.Menu.Options) {
+		return "", false
+	}
+	return rd.Menu.Options[rd.Menu.Selected].Target, true
 }

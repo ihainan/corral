@@ -502,9 +502,13 @@ END {
       l = L[k]
       if (isblank(l)) { k--; continue }
       if (isagentrow(l)) {
-        j = k; m = 0
-        while (j >= 1 && isagentrow(L[j])) { if (isagentmain(L[j])) m = 1; j-- }
-        if (m) { k = j; continue }
+        j = k; m = 0; c = 0; hasMark = 0
+        while (j >= 1 && isagentrow(L[j])) {
+          if (isagentmain(L[j])) m = 1
+          if (index(L[j], "\342\235\257") > 0 || index(L[j], "\342\227\257") > 0) hasMark = 1
+          c++; j--
+        }
+        if (m && (c >= 2 || hasMark)) { k = j; continue }
         break
       }
       ws = joinwrappedhint(k)

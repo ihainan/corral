@@ -30,8 +30,55 @@ var (
 	boundsSpinnerLine         = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
 	boundsAgentRow            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
 	boundsAgentMain           = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$`)
+	boundsAgentSwitcherHint   = regexp.MustCompile(`(?i)(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch|↓\s+to\s+manage|select\s+(?:git\s+)?branch)`)
 	boundsLeadingCursor       = regexp.MustCompile(`^[ \t]*(?:│[ \t]*)?❯[ \t]`)
 )
+
+// isBottomAgentListRun reports whether lines[lo..hi] (a maximal contiguous run
+// of boundsAgentRow lines) is genuinely Claude Code's bottom subagent switcher
+// list rather than a single-line assistant reply like "● main".
+func isBottomAgentListRun(lines []string, lo, hi int) bool {
+	if lo < 0 || hi >= len(lines) || lo > hi {
+		return false
+	}
+	hasMain := false
+	hasExplicitMark := false
+	for i := lo; i <= hi; i++ {
+		if boundsAgentMain.MatchString(lines[i]) {
+			hasMain = true
+		}
+		if strings.Contains(lines[i], "❯") || strings.Contains(lines[i], "◯") {
+			hasExplicitMark = true
+		}
+	}
+	if !hasMain {
+		return false
+	}
+	if hi-lo+1 >= 2 || hasExplicitMark {
+		return true
+	}
+	// Single "● main" row without cursor/hollow glyph: only treat as a switcher
+	// when explicit switcher hints appear immediately adjacent.
+	for seen, j := 0, hi+1; j < len(lines) && seen < 2; j++ {
+		if boundsBlankLine.MatchString(lines[j]) {
+			continue
+		}
+		seen++
+		if boundsAgentSwitcherHint.MatchString(lines[j]) {
+			return true
+		}
+	}
+	for seen, j := 0, lo-1; j >= 0 && seen < 2; j-- {
+		if boundsBlankLine.MatchString(lines[j]) {
+			continue
+		}
+		seen++
+		if boundsAgentSwitcherHint.MatchString(lines[j]) {
+			return true
+		}
+	}
+	return false
+}
 
 func boundsIsIndented(s string) bool {
 	return strings.HasPrefix(s, "  ") || strings.HasPrefix(s, "\t")
@@ -197,12 +244,11 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			continue
 		}
 		if boundsAgentRow.MatchString(l) {
-			j, hasMain := k, false
+			j := k
 			for j >= 0 && boundsAgentRow.MatchString(lines[j]) {
-				hasMain = hasMain || boundsAgentMain.MatchString(lines[j])
 				j--
 			}
-			if hasMain {
+			if isBottomAgentListRun(lines, j+1, k) {
 				k = j
 				continue
 			}
@@ -252,6 +298,42 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 	limit := scanStart - 80
 	if limit < 0 {
 		limit = 0
+	}
+	// Pre-anchor baseDigitCol from the cursor-marked (or minimum-column) option
+	// row in the contiguous option block so an indented wrapped continuation
+	// starting with "1. ..." or "3. ..." directly above the footer is never
+	// mistaken for the anchor option column.
+	{
+		cursorCol, minCol := -1, -1
+		seenOpt := false
+		for i := scanStart; i >= limit; i-- {
+			l := lines[i]
+			if boundsBlankLine.MatchString(l) {
+				if seenOpt {
+					break
+				}
+				continue
+			}
+			if IsRuleLine(l) || IsBoxTopLine(l) || boundsMultiTab.MatchString(l) || boundsLoneTab.MatchString(l) || boundsNewMultiTab.MatchString(l) || boundsNewLoneTab.MatchString(l) || boundsReviewHd.MatchString(l) {
+				break
+			}
+			if idx := boundsOptLine.FindStringSubmatchIndex(l); idx != nil {
+				seenOpt = true
+				col := wrapWidth(wrapExpandTabs(l[:idx[4]]))
+				if idx[2] >= 0 {
+					cursorCol = col
+					break
+				}
+				if minCol < 0 || col < minCol {
+					minCol = col
+				}
+			}
+		}
+		if cursorCol >= 0 {
+			baseDigitCol = cursorCol
+		} else {
+			baseDigitCol = minCol
+		}
 	}
 	for i := scanStart; i >= limit; i-- {
 		l := lines[i]

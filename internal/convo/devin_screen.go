@@ -615,7 +615,7 @@ func countDevinFilledSquares(rawLine string) int {
 }
 
 var (
-	dvApprovalSegRe   = regexp.MustCompile(`^(?:↑/?↓ select|←/?→ (?:1-4 )?scope|e edit|(?:↵|enter) confirm|esc cancel)$`)
+	dvApprovalSegRe   = regexp.MustCompile(`^(?:↑/?↓ select|←/?→ (?:1-4 )?scope|e edit|↵ confirm|esc cancel)$`)
 	dvFooterSplitRe   = regexp.MustCompile(`\s*[·•]\s*`)
 	dvNonFooterLeadRe = regexp.MustCompile(`^[✓✗●│└✱❭❯›$]`)
 )

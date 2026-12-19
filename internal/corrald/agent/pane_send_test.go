@@ -1330,6 +1330,10 @@ func TestDevinReplyRefusesScopeEscalationBeforeEnter(t *testing.T) {
 	if got, ok := devinApprovalSelectedTarget([]byte(alwaysScreen)); !ok || got == wantOnce || !strings.Contains(got, "Always") {
 		t.Fatalf("Always target = (%q, %v), want Always target != Once", got, ok)
 	}
+	enterConfirmScreen := strings.Replace(onceScreen, "↵ confirm", "enter confirm", 1)
+	if got, ok := devinApprovalSelectedTarget([]byte(enterConfirmScreen)); ok {
+		t.Fatalf("plain ASCII 'enter confirm' must not be accepted as Devin approval: got %q", got)
+	}
 	// End-to-end herdr test: another terminal widens scope Once -> Always between
 	// arrow navigation and Enter -> must refuse with exit 20 and never send Enter.
 	t.Run("herdr_scope_widened_blocks_enter", func(t *testing.T) {

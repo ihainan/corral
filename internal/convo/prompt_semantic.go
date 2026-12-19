@@ -530,24 +530,21 @@ func isBottomDialogBoundary(lines []string, i int) bool {
 }
 
 // isInBottomAgentList reports whether lines[idx] belongs to Claude Code's
-// bottom subagent switcher list (a contiguous run of boundsAgentRow lines
-// containing a "● main" / "◯ main" row, matching AskDialogBounds).
+// bottom subagent switcher list (>= 2 consecutive agent rows containing
+// "● main"/"◯ main", or a single row with explicit switcher cursor/hint
+// context). A standalone single-line "● main" assistant reply returns false.
 func isInBottomAgentList(lines []string, idx int) bool {
 	if idx < 0 || idx >= len(lines) || !boundsAgentRow.MatchString(lines[idx]) {
 		return false
 	}
-	hasMain := boundsAgentMain.MatchString(lines[idx])
-	for j := idx - 1; j >= 0 && boundsAgentRow.MatchString(lines[j]); j-- {
-		if boundsAgentMain.MatchString(lines[j]) {
-			hasMain = true
-		}
+	lo, hi := idx, idx
+	for lo > 0 && boundsAgentRow.MatchString(lines[lo-1]) {
+		lo--
 	}
-	for j := idx + 1; j < len(lines) && boundsAgentRow.MatchString(lines[j]); j++ {
-		if boundsAgentMain.MatchString(lines[j]) {
-			hasMain = true
-		}
+	for hi+1 < len(lines) && boundsAgentRow.MatchString(lines[hi+1]) {
+		hi++
 	}
-	return hasMain
+	return isBottomAgentListRun(lines, lo, hi)
 }
 
 func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor int) (promptMenuBlock, bool) {
@@ -588,7 +585,69 @@ func lineLeadWidth(l string) int {
 	return wrapWidth(wrapExpandTabs(l[:len(l)-len(trimmedLeft)]))
 }
 
+// findSemAnchorOptDigitCol determines the anchored option digit column for the
+// contiguous numbered option block ending at anchor, preferring the
+// cursor-marked non-scrolled row and falling back to the minimum non-scrolled
+// numbered column in the block.
+func findSemAnchorOptDigitCol(lines []string, previewOnly []bool, floor, anchor int) int {
+	limit := anchor - 80
+	if limit < floor {
+		limit = floor
+	}
+	cursorCol := -1
+	minCol := -1
+	seenNumbered := false
+	for i := anchor; i >= limit; i-- {
+		if previewOnly != nil && previewOnly[i] {
+			continue
+		}
+		raw := lines[i]
+		l := stripBoxBorders(raw)
+		t := strings.TrimSpace(l)
+		if t == "" {
+			if seenNumbered {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "✻ ") ||
+			strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") ||
+			strings.HasPrefix(strings.TrimLeft(raw, " \t"), "⎿ ") ||
+			IsUnindentedSolidPureRule(raw) || IsBoxTopLine(raw) || isAskTabBarLine(l) || semReviewHdRe.MatchString(l) {
+			break
+		}
+		if semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) || IsRuleLine(l) {
+			continue
+		}
+		idx := semOptLineRe.FindStringSubmatchIndex(l)
+		if idx == nil || idx[4] < 0 {
+			continue
+		}
+		seenNumbered = true
+		if menuScrolledRowRe.MatchString(l) {
+			continue
+		}
+		col := wrapWidth(wrapExpandTabs(l[:idx[4]]))
+		if idx[2] >= 0 {
+			cursorCol = col
+			break
+		}
+		if minCol < 0 || col < minCol {
+			minCol = col
+		}
+	}
+	if cursorCol >= 0 {
+		return cursorCol
+	}
+	return minCol
+}
+
 func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, anchor int) (promptMenuBlock, bool) {
+	optDigitCol := findSemAnchorOptDigitCol(lines, previewOnly, floor, anchor)
+	if isIndentedContNumberedLine(stripBoxBorders(lines[anchor]), optDigitCol) {
+		return promptMenuBlock{}, false
+	}
+
 	var rows []rawPromptRow
 	var pendingExtra []string
 	var pendingExtraIndents []int
@@ -620,7 +679,6 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		limit = floor
 	}
 
-	optDigitCol := -1
 	for i := anchor; i >= limit; i-- {
 		if previewOnly != nil && previewOnly[i] {
 			continue
@@ -984,6 +1042,14 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	if lim < floor {
 		lim = floor
 	}
+	maxRuleW := 0
+	for k := lim; k < firstOptLine; k++ {
+		if !boundsIsIndented(lines[k]) && IsUnindentedSolidPureRule(lines[k]) {
+			if w := MenuDisplayWidth(strings.TrimRight(lines[k], " \t")); w > maxRuleW {
+				maxRuleW = w
+			}
+		}
+	}
 	start := lim
 	ruleIdx := -1
 	permHeadStart := -1
@@ -1014,6 +1080,19 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			if fb < firstOptLine && isUnindentedPermHead(lines[fb]) {
 				permHeadStart = j + 1
 				ruleIdx = j
+				// Stop immediately once we hit a full-width top rule directly
+				// above a recognized tool header so a quoted "──── / Bash command"
+				// block in prior assistant history is never merged into the
+				// active permission preview. Only continue past a strictly
+				// narrower inner rule (e.g. a 16-col rule inside a heredoc
+				// under a 72-col real top rule).
+				if IsBoxTopLine(l) {
+					break
+				}
+				ruleW := MenuDisplayWidth(strings.TrimRight(l, " \t"))
+				if maxRuleW <= 0 || ruleW >= maxRuleW {
+					break
+				}
 			} else if ruleIdx < 0 {
 				start = j + 1
 				ruleIdx = j
