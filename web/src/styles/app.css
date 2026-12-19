@@ -3849,8 +3849,8 @@ details.adv > .form { margin-top: 16px; }
 .subs-card.is-stale .subs-provider,
 .subs-card.is-unfetched .subs-provider { color: var(--fg-2); }
 .subs-card-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.subs-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
-.subs-id { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.subs-card-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.subs-id { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; }
 .subs-provider { font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 600; color: var(--fg); white-space: nowrap; }
 .subs-plan {
   padding: 0 6px; border-radius: 999px; background: var(--bg-subtle); border: 1px solid var(--line);
@@ -3863,11 +3863,19 @@ details.adv > .form { margin-top: 16px; }
 }
 .subs-badge.is-stale { background: var(--surface); border: 1px solid var(--line-strong); color: var(--warn); }
 .subs-badge.is-unfetched { background: var(--surface); border: 1px solid var(--line); color: var(--fg-3); }
-.subs-card-right { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; }
+.subs-card-right { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; max-width: 100%; margin-left: auto; }
 .subs-head-meta {
-  display: inline-flex; align-items: center; gap: 4px; max-width: 150px; min-width: 0;
+  min-width: 0;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.subs-head-meta:not(.subs-updating) {
+  display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+}
+.subs-head-meta.subs-updating {
+  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex: none;
+}
+@container subs-wrap (max-width: 420px) {
+  .subs-card-right { flex: 1 1 auto; justify-content: space-between; }
 }
 .subs-act { flex: none; display: inline-flex; align-items: center; gap: 4px; }
 .subs-cooldown-tag {

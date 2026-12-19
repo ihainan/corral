@@ -4,7 +4,7 @@ import { createContext, Fragment, memo, useCallback, useContext, useEffect, useI
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
 import { effortName, t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
-import { api, errorText } from '../api'
+import { api, errorText, onAuthChange } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
@@ -74,7 +74,7 @@ import { collectVisibleWorkSteps, resolveWorkHeaderText, toolShownStorageKey, ty
 import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
-import { pickMostUsedQuotaWindow, pickQuotaPlan, quotaPlanLabel, quotaTitleText } from './quotaPlan'
+import { clearLatestSyncedQuota, getLatestSyncedQuota, onSubscriptionQuotaSync, pickMostUsedQuotaWindowWithGroup, pickQuotaPlan, quotaPlanLabel, quotaTitleText, shouldApplyQuotaSync, type SubscriptionQuotaSyncEvent, type SyncQuotaProvider } from './quotaPlan'
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
 import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
@@ -2583,7 +2583,8 @@ export function ConversationView({
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i)
     .join('\n')
-  const others = rows.filter((r) => r.status === 'blocked' && !r.current)
+  const splitKeys = lineageBar?.splitKey ? new Set([lineageBar.splitKey]) : undefined
+  const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, splitKeys)
   const label = (
     <>
       {(agent || paneHeader.program) && <AgentIcon program={paneHeader.program} size={18} bare />}
@@ -2635,9 +2636,9 @@ export function ConversationView({
       ? convo.bind?.agent === 'codex'
         ? { codex: true as const, said: convo.meta.quota }
         : convo.of && convo.bind?.agent === 'agy' && convo.bind.session
-          ? { sid: convo.of.split(' ')[0], session: convo.bind.session, agent: 'agy' as const }
+          ? { sid: convo.of.split(' ')[0], session: convo.bind.session, agent: 'agy' as const, hostId: agent?.hostId }
           : convo.of && convo.bind?.agent === 'claude' && convo.bind.session && !convo.bind.via && convo.bind.auth !== 'bedrock' && convo.bind.auth !== 'vertex'
-            ? { sid: convo.of.split(' ')[0], session: convo.bind.session }
+            ? { sid: convo.of.split(' ')[0], session: convo.bind.session, hostId: agent?.hostId }
             : undefined
       : undefined
   const sessionCardActs: CardActs = {
@@ -3236,10 +3237,7 @@ export function ConversationView({
         )
       })()}
       {(() => {
-        if (!side || !rows.length) return null
-        const splitKeys = lineageBar?.splitKey ? new Set([lineageBar.splitKey]) : undefined
-        const waitingOthers = otherWaitingAgents(rows, selfKey ?? null, splitKeys)
-        if (!waitingOthers.length) return null
+        if (!side || !sideShown || !rows.length || !waitingOthers.length) return null
         const first = waitingOthers[0]
         const headline = waitingOthers.length === 1 ? t('herdr.waitingOne') : t('herdr.waiting', { n: waitingOthers.length })
         const target = waitingBannerTarget(first, rows)
@@ -3328,10 +3326,14 @@ export function ConversationView({
           }}
         />
       )}
-      {!sideShown && others.length > 0 && (
+      {!sideShown && waitingOthers.length > 0 && (
         // (Another agent waits: one tap to it, where the list is not in view.)
-        <button type="button" className="convo-nudge" onClick={() => others[0].onPick()}>
-          <span className="convo-nudge-text">{others.length > 1 ? t('convo.othersWaitingMany', { n: others.length, m: others.length - 1, title: others[0].title }) : t('convo.othersWaiting', { n: 1, title: others[0].title })}</span>
+        <button type="button" className="convo-nudge" onClick={() => waitingOthers[0].onPick()}>
+          <span className="convo-nudge-text">
+            {waitingOthers.length > 1
+              ? t('convo.othersWaitingMany', { n: waitingOthers.length, m: waitingOthers.length - 1, title: waitingOthers[0].title })
+              : t('convo.othersWaitingOne', { title: waitingOthers[0].title })}
+          </span>
           <ChevronRight size={15} aria-hidden="true" />
         </button>
       )}
@@ -6052,14 +6054,99 @@ interface Quota {
 }
 // (Whence it is: a Claude Code or agy session's, read from the host; a Codex
 // session's, as its log said it: meta.quota.)
-type QuotaOf = { sid: string; session: string; agent?: 'agy' } | { codex: true; said?: ConvoQuota }
+type QuotaOf = { sid: string; session: string; agent?: 'agy'; hostId?: number } | { codex: true; said?: ConvoQuota }
 const QUOTA_EVERY = 60000
 type QuotaSeen = { at: number; q: Quota | 'failed'; last?: Quota; lastAt?: number; n: number; cachedOnly?: boolean }
 const quotaSeen = new Map<string, QuotaSeen>()
+type QuotaKeyMeta = { provider: SyncQuotaProvider; hostId?: number; sid: string; session: string; agent?: 'agy' }
+const quotaKeyMeta = new Map<string, QuotaKeyMeta>()
+type QuotaObserver = {
+  key: string
+  sid: string
+  session: string
+  agent?: 'agy'
+  cachedOnly: boolean
+  setSeen: (v: QuotaSeen) => void
+}
+const quotaObservers = new Set<QuotaObserver>()
 // (One read at a time for a session, whoever asks; each numbered, so that
 // one answered late never stands over a later one.)
 const quotaAsked = new Map<string, Promise<QuotaSeen>>()
 let quotaN = 0
+
+function applySyncedQuotaToKey(key: string, ev: SubscriptionQuotaSyncEvent): QuotaSeen | undefined {
+  const cur = quotaSeen.get(key)
+  if (!shouldApplyQuotaSync(cur?.q, cur?.last, ev.updated_at)) return cur
+  const q: Quota = {
+    known: true,
+    updated_at: ev.updated_at,
+    plan: ev.quota.plan,
+    five_hour: ev.quota.five_hour,
+    weekly: ev.quota.weekly,
+    groups: ev.quota.groups,
+  }
+  const nowMs = Date.now()
+  const next: QuotaSeen = {
+    at: nowMs,
+    q,
+    last: q,
+    lastAt: nowMs,
+    n: ++quotaN,
+    cachedOnly: false,
+  }
+  quotaSeen.set(key, next)
+  if (quotaSeen.size > 50) quotaSeen.delete(quotaSeen.keys().next().value!)
+  return next
+}
+
+function registerQuotaKeyMeta(key: string, meta: QuotaKeyMeta): QuotaSeen | undefined {
+  const prev = quotaKeyMeta.get(key)
+  const hostId = meta.hostId && meta.hostId > 0 ? meta.hostId : prev?.hostId
+  quotaKeyMeta.set(key, { ...meta, hostId })
+  if (quotaKeyMeta.size > 100) quotaKeyMeta.delete(quotaKeyMeta.keys().next().value!)
+  if (hostId && hostId > 0) {
+    const synced = getLatestSyncedQuota(meta.provider, hostId)
+    if (synced) return applySyncedQuotaToKey(key, synced)
+  }
+  return quotaSeen.get(key)
+}
+
+onSubscriptionQuotaSync((ev) => {
+  const keysToCheck = new Set<string>([...quotaSeen.keys(), ...quotaKeyMeta.keys()])
+  for (const obs of quotaObservers) keysToCheck.add(obs.key)
+  for (const key of keysToCheck) {
+    const meta = quotaKeyMeta.get(key)
+    const provider: SyncQuotaProvider = meta?.provider ?? (key.endsWith(' agy') ? 'agy' : 'claude')
+    if (provider !== ev.provider) continue
+    const hostId = meta?.hostId
+    if (hostId && hostId > 0) {
+      if (hostId !== ev.host_id) continue
+      const prev = quotaSeen.get(key)
+      const next = applySyncedQuotaToKey(key, ev)
+      if (next && next !== prev) {
+        for (const obs of quotaObservers) {
+          if (obs.key === key) obs.setSeen(next)
+        }
+      }
+    } else {
+      const cur = quotaSeen.get(key)
+      if (!shouldApplyQuotaSync(cur?.q, cur?.last, ev.updated_at)) continue
+      quotaSeen.delete(key)
+      for (const obs of quotaObservers) {
+        if (obs.key !== key) continue
+        void askQuota(obs.sid, obs.session, obs.key, obs.agent, true).then((v) => {
+          if (quotaObservers.has(obs)) obs.setSeen(v)
+        })
+      }
+    }
+  }
+})
+
+onAuthChange(() => {
+  quotaSeen.clear()
+  quotaKeyMeta.clear()
+  clearLatestSyncedQuota()
+})
 function askQuota(sid: string, session: string, key: string, agent?: 'agy', cachedOnly = false): Promise<QuotaSeen> {
   const reqKey = cachedOnly ? key + ' cached' : key
   const going = quotaAsked.get(reqKey)
@@ -6136,6 +6223,8 @@ function QuotaPart({ sid, session, agent }: { sid: string; session: string; agen
   })
   useEffect(() => {
     let live = true
+    const obs: QuotaObserver = { key, sid, session, agent, cachedOnly: false, setSeen: (v) => live && setSeen(v) }
+    quotaObservers.add(obs)
     // (Opened: what was read in the last minute, if any; each minute after, read.)
     const look = (opened: boolean) => {
       const was = quotaSeen.get(key)
@@ -6146,6 +6235,7 @@ function QuotaPart({ sid, session, agent }: { sid: string; session: string; agen
     const timer = setInterval(() => look(false), QUOTA_EVERY)
     return () => {
       live = false
+      quotaObservers.delete(obs)
       clearInterval(timer)
     }
   }, [key, sid, session, agent])
@@ -6200,19 +6290,25 @@ function QuotaPassivePart({ sid, session, agent, active }: { sid: string; sessio
     const was = quotaSeen.get(key)
     return was && !was.cachedOnly ? was : undefined
   })
-  useEffect(
-    () =>
-      attachPassiveQuota({
-        active,
-        readCached: () => {
-          const was = quotaSeen.get(key)
-          return was && !was.cachedOnly ? was : undefined
-        },
-        onSeen: setSeen,
-        fetchQuota: () => askQuota(sid, session, key, agent),
-      }),
-    [key, sid, session, agent, active],
-  )
+  useEffect(() => {
+    let live = true
+    const obs: QuotaObserver = { key, sid, session, agent, cachedOnly: false, setSeen: (v) => live && setSeen(v) }
+    if (active) quotaObservers.add(obs)
+    const stop = attachPassiveQuota({
+      active,
+      readCached: () => {
+        const was = quotaSeen.get(key)
+        return was && !was.cachedOnly ? was : undefined
+      },
+      onSeen: (v) => live && setSeen(v),
+      fetchQuota: () => askQuota(sid, session, key, agent),
+    })
+    return () => {
+      live = false
+      quotaObservers.delete(obs)
+      stop()
+    }
+  }, [key, sid, session, agent, active])
   return <QuotaSeenView seen={seen} agent={agent} />
 }
 
@@ -6235,6 +6331,14 @@ function QuotaSaid({ quota, redraw = true }: { quota?: ConvoQuota; redraw?: bool
 function QuotaSection({ quota, where, passive = false, active = true }: { quota?: QuotaOf; where?: string; passive?: boolean; active?: boolean }) {
   if (quota) {
     if ('codex' in quota) return <QuotaSaid quota={quota.said} redraw={!passive} />
+    const syncKey = quota.sid + ' ' + quota.session + (quota.agent ? ' ' + quota.agent : '')
+    registerQuotaKeyMeta(syncKey, {
+      provider: quota.agent === 'agy' ? 'agy' : 'claude',
+      hostId: quota.hostId,
+      sid: quota.sid,
+      session: quota.session,
+      agent: quota.agent,
+    })
     const k = quota.sid + ' ' + quota.session + ' ' + (quota.agent ?? '')
     return passive ? (
       <QuotaPassivePart key={k} sid={quota.sid} session={quota.session} agent={quota.agent} active={active} />
@@ -6259,11 +6363,39 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   useRedraw(30000)
   const codex = 'codex' in of
   const key = codex ? '' : of.sid + ' ' + of.session + (of.agent ? ' ' + of.agent : '')
+  const hostId = codex ? undefined : of.hostId
   const [seen, setSeen] = useState(() => (key ? quotaSeen.get(key) : undefined))
+  useEffect(() => {
+    if (codex || !key) return
+    const seeded = registerQuotaKeyMeta(key, {
+      provider: of.agent === 'agy' ? 'agy' : 'claude',
+      hostId,
+      sid: of.sid,
+      session: of.session,
+      agent: of.agent,
+    })
+    if (seeded) setSeen(seeded)
+  }, [codex, key, hostId]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (codex) return
     let live = true
-    setSeen(quotaSeen.get(key))
+    const seeded = registerQuotaKeyMeta(key, {
+      provider: of.agent === 'agy' ? 'agy' : 'claude',
+      hostId: of.hostId,
+      sid: of.sid,
+      session: of.session,
+      agent: of.agent,
+    })
+    setSeen(seeded ?? quotaSeen.get(key))
+    const obs: QuotaObserver = {
+      key,
+      sid: of.sid,
+      session: of.session,
+      agent: of.agent,
+      cachedOnly: of.agent === 'agy',
+      setSeen: (v) => live && setSeen(v),
+    }
+    quotaObservers.add(obs)
     const look = () => {
       if (document.hidden) return
       const was = quotaSeen.get(key)
@@ -6276,6 +6408,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     document.addEventListener('visibilitychange', look)
     return () => {
       live = false
+      quotaObservers.delete(obs)
       clearInterval(timer)
       document.removeEventListener('visibilitychange', look)
     }
@@ -6286,28 +6419,32 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   const now = Date.now() / 1000
   // (agy's by model family: of each window, the family that has used the most.)
   const groups = rawQuota?.groups
+  const multiGroup = (groups?.length ?? 0) > 1
   const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) =>
     // (One past its reset counts as 0: so said, not left out — 11-23; active windows beat expired ones on 0% ties.)
-    pickMostUsedQuotaWindow(groups, pick, now)
+    pickMostUsedQuotaWindowWithGroup(groups, pick, now)
+  const fivePicked = shown?.five_hour ? { window: shown.five_hour, groupName: undefined } : most((g) => g.five_hour)
+  const weeklyPicked = shown?.weekly ? { window: shown.weekly, groupName: undefined } : most((g) => g.weekly)
   const wins = (
     [
-      ['quota.fiveHour', 'five_hour' as ForecastWindowKind, shown?.five_hour ?? most((g) => g.five_hour)],
-      ['quota.weekly', 'weekly' as ForecastWindowKind, shown?.weekly ?? most((g) => g.weekly)],
+      ['quota.fiveHour', 'five_hour' as ForecastWindowKind, fivePicked?.window, multiGroup ? fivePicked?.groupName : undefined],
+      ['quota.weekly', 'weekly' as ForecastWindowKind, weeklyPicked?.window, multiGroup ? weeklyPicked?.groupName : undefined],
     ] as const
   )
     // (A window past its reset: 0% now, said so — left out, the bar jumped between panes, 11-23.)
     .filter(([, , w]) => !!w)
-    .map(([name, kind, w]) => [
+    .map(([name, kind, w, groupName]) => [
       name,
       kind,
       w!.resets_at > now ? w!.used : 0,
       w!.resets_at,
       quotaWindowCapturedAt(w!.at, shown?.updated_at),
+      groupName,
     ] as const)
   if (!wins.length) return failed ? <StatusItem title={t('quota.failed')}>{t('wb.quotaNone')}</StatusItem> : null
   const at = failed ? (seen?.lastAt ?? 0) / 1000 : shown?.updated_at
   const lang = getLang()
-  const winViews = wins.map(([name, kind, used, end, winAt]) => {
+  const winViews = wins.map(([name, kind, used, end, winAt, groupName]) => {
     const winStale = failed || winAt <= 0 || isSubscriptionStale(winAt, now)
     const fc = subscriptionWindowForecast(kind, used, end, winAt, now, winStale)
     const baseTone = used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
@@ -6316,7 +6453,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const pct = Math.round(used)
     const usedText = t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: pct })
     const resetText = end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
-    return { name, kind, used, pct, end, tone, fcText, usedText, resetText }
+    return { name, kind, used, pct, end, tone, fcText, usedText, resetText, groupName }
   })
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'
   const agentName = agentProgram === 'codex' ? 'Codex' : agentProgram === 'antigravity' ? 'Antigravity' : 'Claude'
@@ -6327,8 +6464,9 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   const title = [
     quotaTitleText(t('quota.title'), shown?.plan),
     ariaSummary,
-    ...winViews.map(({ name, used, end, fcText }) => {
-      const base = t(name) + t('wb.quotaSep') + (end <= now ? t('quota.reset') : t('quota.used', { n: Math.round(used), at: resetClock(end) }))
+    ...winViews.map(({ name, used, end, fcText, groupName }) => {
+      const label = groupName ? `${t(name)} (${groupName})` : t(name)
+      const base = label + t('wb.quotaSep') + (end <= now ? t('quota.reset') : t('quota.used', { n: Math.round(used), at: resetClock(end) }))
       return fcText ? `${base} · ${fcText}` : base
     }),
     [at ? t('wb.quotaAt', { at: quotaClock(at) }) : '', failed ? t('quota.failed') : ''].filter(Boolean).join(' · '),
@@ -9475,7 +9613,7 @@ const ClaudeBangOf = createContext<boolean>(false)
 // (acts: only what can be done, the path being said beside it already.)
 // What can be done with a file a panel shows, as icons on its head row:
 // copy its path, look at it, show it in the file panel, download it.
-function FileHeadTools({ path, onCopy }: { path: string; onCopy: (s: string) => void }) {
+function FileHeadTools({ path, onCopy, omitPreview = false }: { path: string; onCopy: (s: string) => void; omitPreview?: boolean }) {
   const acts = useContext(FileActsOf)
   const full = fullPath(path)
   const tool = (label: string, onClick: () => void, icon: ReactNode) => (
@@ -9486,7 +9624,7 @@ function FileHeadTools({ path, onCopy }: { path: string; onCopy: (s: string) => 
   return (
     <span className="convo-file-tools">
       {tool(t('convo.path.copy'), () => onCopy(full ?? path), <Copy size={15} />)}
-      {acts && full && previewable(full) && tool(t(IMAGE_EXT.test(full) ? 'convo.path.view' : 'preview.item'), () => acts.view(full), <Eye size={15} />)}
+      {!omitPreview && acts && full && previewable(full) && tool(t(IMAGE_EXT.test(full) ? 'convo.path.view' : 'preview.item'), () => acts.view(full), <Eye size={15} />)}
       {acts && full && tool(t('convo.path.reveal'), () => acts.reveal(full), <FolderOpen size={15} />)}
       {acts && full && tool(t('convo.path.download'), () => acts.download(full), <Download size={15} />)}
     </span>
@@ -10894,8 +11032,22 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
       ? (thought?.text ?? (!open ? lastThought?.text ?? '' : ''))
       : ''
   const previewTr = useThoughtTranslation(previewThoughtText, { active: seen && !!previewThoughtText })
-  const shownThoughtText = thought ? (!thoughtStreaming && previewTr.status === 'done' && previewTr.text ? previewTr.text : thought.text ?? '') : ''
-  const shownLastThoughtText = lastThought ? (previewTr.status === 'done' && previewTr.text ? previewTr.text : lastThought.text ?? '') : ''
+  const previewLoading = !thoughtStreaming && previewTr.enabled && previewTr.status === 'loading'
+  const previewLoadingLabel = t(previewTr.mode === 'summarize' ? 'convo.translate.summarizing' : 'convo.translate.loading')
+  const shownThoughtText = thought
+    ? !thoughtStreaming && previewTr.status === 'done' && previewTr.text
+      ? previewTr.text
+      : previewLoading
+        ? previewLoadingLabel
+        : thought.text ?? ''
+    : ''
+  const shownLastThoughtText = lastThought
+    ? previewTr.status === 'done' && previewTr.text
+      ? previewTr.text
+      : previewLoading
+        ? previewLoadingLabel
+        : lastThought.text ?? ''
+    : ''
   const childRowTexts = useMemo(() => {
     if (!open) return []
     const texts: string[] = []
@@ -11031,7 +11183,11 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
           )}
         </button>
       )}
-      {!isSolo && !open && lastThought && <p className="convo-work-said" title={shownLastThoughtText}>{thoughtTitle(shownLastThoughtText)}</p>}
+      {!isSolo && !open && lastThought && (
+        <p className={'convo-work-said' + (previewLoading ? ' convo-thinking-head-loading' : '')} title={previewLoading ? undefined : shownLastThoughtText}>
+          {previewLoading ? previewLoadingLabel : thoughtTitle(shownLastThoughtText)}
+        </p>
+      )}
       {!isSolo && !open && previewTr.needsDefaultConsent && <DefaultTranslateConsent model={previewTr.consentModel} host={previewTr.disclosureHost} />}
       {!isSolo && !open && hasSubBatch && <SubagentBatch workKey={it.key} tools={sent} />}
       {!isSolo && !open && !hasSubBatch && sent.length === 1 && (
@@ -11286,7 +11442,7 @@ function DefaultTranslateConsent({ model, host }: { model?: string; host?: strin
 
 function Thinking({ text, live, streaming }: { text: string; live?: boolean; streaming?: boolean }) {
   const openAll = useContext(OpenAllOf)
-  const wantOpen = openAll >= 1
+  const wantOpen = openAll >= 2
   const [manual, setManual] = useState<boolean | null>(null)
   const prevWant = useRef(wantOpen)
   useEffect(() => {
@@ -11304,6 +11460,8 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
   if (live) return null // (said under the steps, as the step under way)
   const translated = tr.status === 'done' && !!tr.text
   const isSummary = tr.mode === 'summarize'
+  const hideRawWhileLoading = tr.enabled && tr.status === 'loading' && !showOrig && !isStreaming
+  const loadingLabel = t(isSummary ? 'convo.translate.summarizing' : 'convo.translate.loading')
   const shown = translated && !showOrig ? tr.text! : text
   const title = thoughtTitle(isSummary ? (translated ? tr.text! : text) : shown)
   const isQuotaOrRateErr =
@@ -11312,20 +11470,34 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
   const showInlineBar =
     (open && !isSummary && (translated || tr.status === 'loading' || tr.status === 'error')) ||
     (!open && isQuotaOrRateErr)
+  const shimmerPlaceholder = (
+    <div className="convo-thinking-loading" role="status" aria-label={loadingLabel}>
+      <span className="convo-thinking-loading-bar is-primary" aria-hidden="true" />
+      <span className="convo-thinking-loading-bar is-secondary" aria-hidden="true" />
+    </div>
+  )
   return (
     <div ref={setEl} className="convo-step is-thought">
       {/* (The mark stands for "thinking": said to a reader by the button's name, not
           by words of its own in the line — copied, or read as its text, the line is its title.) */}
       <div className="convo-thought-head">
-        <button type="button" className="convo-step-head" aria-expanded={open} aria-label={title ? `${t('convo.thinking')}: ${title}` : undefined} onClick={() => setManual(!open)}>
+        <button
+          type="button"
+          className="convo-step-head"
+          aria-expanded={open}
+          aria-label={hideRawWhileLoading ? `${t('convo.thinking')}: ${loadingLabel}` : title ? `${t('convo.thinking')}: ${title}` : undefined}
+          onClick={() => setManual(!open)}
+        >
           <ThinkIcon size={16} strokeWidth={1.75} className="convo-step-ic" aria-hidden="true" />
-          <span className="convo-step-obj">{open ? t('convo.thinking') : title || t('convo.thinking')}</span>
+          <span className={'convo-step-obj' + (!open && hideRawWhileLoading ? ' convo-thinking-head-loading' : '')}>
+            {open ? t('convo.thinking') : hideRawWhileLoading ? loadingLabel : title || t('convo.thinking')}
+          </span>
         </button>
         {showInlineBar && (
           <div className="convo-thinking-bar">
             {tr.status === 'loading' && <span className="convo-thinking-status">{t('convo.translate.loading')}</span>}
             {tr.status === 'error' && <span className="convo-thinking-status" title={tr.error}>{translateErrorLabel(tr.errorCode)}</span>}
-            {translated && (
+            {(translated || tr.status === 'loading') && (
               <button
                 type="button"
                 className="convo-thinking-toggle"
@@ -11337,7 +11509,7 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
             )}
           </div>
         )}
-        {open && isSummary && translated && (
+        {open && isSummary && (translated || tr.status === 'loading') && (
           <div className="convo-thinking-bar">
             <button
               type="button"
@@ -11354,7 +11526,7 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
         <div className="convo-thinking">
           {isSummary ? (
             <>
-              {(!translated || showOrig) && <Markdown text={text} />}
+              {(showOrig || (!translated && !hideRawWhileLoading)) && <Markdown text={text} />}
               {(translated || tr.status === 'loading' || tr.status === 'error') && (
                 <div className="convo-thinking-summary">
                   <div className="convo-thinking-summary-head">
@@ -11364,10 +11536,12 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
                     {tr.status === 'loading' && <span className="convo-thinking-status">{t('convo.translate.summarizing')}</span>}
                     {tr.status === 'error' && <span className="convo-thinking-status" title={tr.error}>{translateErrorLabel(tr.errorCode)}</span>}
                   </div>
-                  {translated && <Markdown text={tr.text!} />}
+                  {translated ? <Markdown text={tr.text!} /> : tr.status === 'loading' ? shimmerPlaceholder : null}
                 </div>
               )}
             </>
+          ) : hideRawWhileLoading ? (
+            shimmerPlaceholder
           ) : (
             <Markdown text={shown} />
           )}
@@ -11385,6 +11559,72 @@ export function thoughtTitle(text: string): string {
 
 // Of a command that failed, its exit code (Claude Code's result begins so).
 const exitCode = (tool: ConvoTool) => (tool.error ? /^Exit code (\d{1,3})\b/.exec(tool.result ?? '')?.[1] : undefined)
+
+type ToolWithArtifact = ConvoTool & {
+  artifact_summary?: string
+  artifact_feedback?: boolean
+  artifact_user?: boolean
+}
+
+function splitRecommendedLabel(label: string): { text: string; recommended: boolean } {
+  const leading = /^\s*(?:\(recommended\)|（推荐）|\(推荐\))\s*/i
+  if (leading.test(label)) {
+    return { text: label.replace(leading, '').trim() || label.trim(), recommended: true }
+  }
+  const trailing = /\s*(?:\(recommended\)|（推荐）|\(推荐\))\s*$/i
+  if (trailing.test(label)) {
+    return { text: label.replace(trailing, '').trim() || label.trim(), recommended: true }
+  }
+  return { text: label, recommended: false }
+}
+
+function ArtifactBanner({
+  path,
+  summary,
+  feedback,
+  onCopy,
+}: {
+  path?: string
+  summary?: string
+  feedback?: boolean
+  onCopy: (s: string) => void
+}) {
+  const acts = useContext(FileActsOf)
+  const full = path ? fullPath(path) : undefined
+  const whole = full ?? path ?? ''
+  const name = whole ? baseName(whole) : t('convo.artifact.badge')
+  const canPreview = !!acts && !!full && previewable(full)
+  return (
+    <div className="convo-artifact-card">
+      <div className="convo-artifact-head">
+        <div className="convo-artifact-id">
+          <FileText size={15} className="convo-artifact-ic" aria-hidden="true" />
+          <span className="convo-artifact-name" title={whole || undefined}>
+            {canPreview ? (
+              <button type="button" className="convo-artifact-name-btn" onClick={() => acts!.view(full!)}>
+                {name}
+              </button>
+            ) : (
+              name
+            )}
+          </span>
+          <span className="convo-artifact-pill">{t('convo.artifact.badge')}</span>
+          {feedback && <span className="convo-artifact-pill is-review">{t('convo.artifact.reviewRequested')}</span>}
+        </div>
+        <div className="convo-artifact-acts">
+          {canPreview && (
+            <button type="button" className="convo-artifact-preview-btn" onClick={() => acts!.view(full!)}>
+              <Eye size={13} aria-hidden="true" />
+              <span>{t('convo.artifact.preview')}</span>
+            </button>
+          )}
+          {path && <FileHeadTools path={path} onCopy={onCopy} omitPreview={canPreview} />}
+        </div>
+      </div>
+      {summary && <p className="convo-artifact-summary">{summary}</p>}
+    </div>
+  )
+}
 
 type ToolRowStatusMeta = { kind: 'waiting' | 'running'; text: string; secs?: string }
 type ToolUnfinishedState = 'running' | 'queued' | 'waiting' | 'unfinished'
@@ -11459,7 +11699,16 @@ function ToolRow({
   // lines or longer than a line holds (it shows the first), a subagent's
   // prompt. A file's path is on the line and in its tooltip.
   const d = tool.detail ?? ''
-  const more = cat === 'cmd' ? !!tool.title || clipped || d.includes('\n') || d.length > 80 || obj.text !== d : cat !== 'edit' && cat !== 'read' && !!d && (!!tool.title || d.includes('\n') || d.length > 60)
+  const hasAsks = Array.isArray(tool.asks) && tool.asks.length > 0
+  const artifactTool = tool as ToolWithArtifact
+  const artifactSummary = (artifactTool.artifact_summary ?? '').trim()
+  const isArtifact = cat === 'edit' && (!!artifactSummary || !!artifactTool.artifact_user)
+  const artifactPath = !!d && !d.includes('\n') ? d : undefined
+  const more = hasAsks
+    ? false
+    : cat === 'cmd'
+      ? !!tool.title || clipped || d.includes('\n') || d.length > 80 || obj.text !== d
+      : cat !== 'edit' && cat !== 'read' && !!d && (!!tool.title || d.includes('\n') || d.length > 60)
   // An edit that went through says so to the model ("The file … has been
   // updated"): nothing for the person. What it changed shows instead (not
   // for a notebook's: its result is all there is of it).
@@ -11546,9 +11795,17 @@ function ToolRow({
           </>
         )}
       </button>
+      {isArtifact && (
+        <ArtifactBanner
+          path={artifactPath}
+          summary={artifactSummary || undefined}
+          feedback={!!artifactTool.artifact_feedback}
+          onCopy={onCopy}
+        />
+      )}
       {open && (
         <div className="convo-step-body">
-          {(cat === 'read' || cat === 'edit') && !!d && !d.includes('\n') && <FileCard path={d} onCopy={onCopy} />}
+          {(cat === 'read' || (cat === 'edit' && !isArtifact)) && !!d && !d.includes('\n') && <FileCard path={d} onCopy={onCopy} />}
           {more && (
             <div className="convo-pre-wrap">
               <pre className="convo-pre">{v === 'cmd' ? <Code text={d} lang="bash" /> : d}</pre>
@@ -11562,31 +11819,47 @@ function ToolRow({
           ) : tool.agent_id && subReadOnlyHint ? (
             <span className="convo-older" title={subReadOnlyHint}>{subReadOnlyHint}</span>
           ) : null}
-          {tool.asks && !tool.answers && (
-            // (A question put to the person, its choices: Codex's, read only.)
-            <dl className="convo-ask-answers">
-              {tool.asks.map((a, i) => (
-                <div key={i}>
-                  <dt>{a.question}</dt>
-                  {(a.options ?? []).map((o, j) => (
-                    <dd key={j}>
-                      {o.label}
-                      {o.description && <span className="convo-ask-desc"> — {o.description}</span>}
-                    </dd>
-                  ))}
-                </div>
-              ))}
-            </dl>
-          )}
-          {tool.asks && tool.answers && (
-            // (A question of Claude Code's, answered: what was asked, what was answered.)
-            <dl className="convo-ask-answers">
-              {tool.asks.map((a, i) => (
-                <div key={i}>
-                  <dt>{a.question}</dt>
-                  <dd>{tool.answers![i] || t('ask.notAnswered')}</dd>
-                </div>
-              ))}
+          {hasAsks && (
+            <dl className="convo-ask-answers is-card">
+              {tool.asks!.map((a, i) => {
+                const ans = tool.answers ? tool.answers[i] : undefined
+                const opts = a.options ?? []
+                return (
+                  <div key={i} className="convo-ask-item">
+                    <dt className="convo-ask-q">
+                      {tool.asks!.length > 1 && <span className="convo-ask-idx">{i + 1}</span>}
+                      {a.header && <span className="convo-ask-hdr">{a.header}</span>}
+                      <span className="convo-ask-q-text">{a.question}</span>
+                    </dt>
+                    {!tool.answers && opts.length > 0 && (
+                      <ul className="convo-ask-opts">
+                        {opts.map((o, j) => {
+                          const parsed = splitRecommendedLabel(o.label)
+                          return (
+                            <li key={j} className="convo-ask-opt">
+                              <span className="convo-ask-opt-num">{j + 1}</span>
+                              <span className="convo-ask-opt-main">
+                                <span className="convo-ask-opt-label">{parsed.text}</span>
+                                {parsed.recommended && <span className="convo-ask-rec-pill">{t('convo.ask.recommended')}</span>}
+                                {o.description && <span className="convo-ask-desc">{o.description}</span>}
+                              </span>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+                    {tool.answers ? (
+                      <dd className={'convo-ask-ans' + (!ans ? ' is-unanswered' : '')}>{ans || t('ask.notAnswered')}</dd>
+                    ) : (
+                      tool.done && (
+                        <dd className="convo-ask-ans is-unanswered">
+                          {tool.rejected ? t('convo.toolRejected') : t('ask.notAnswered')}
+                        </dd>
+                      )
+                    )}
+                  </div>
+                )
+              })}
             </dl>
           )}
           {tool.plan && (

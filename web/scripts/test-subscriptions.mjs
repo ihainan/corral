@@ -1047,9 +1047,9 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.equal(textOf(cards.get('acct-b').srHints[0]), '正在刷新另一个账户，完成后可再刷新')
   assert.equal(bBtn.props['aria-label'], '刷新')
 
-  // Cooldown card (acct-c) and updating card (acct-d) preserve their own status copy.
+  // Cooldown card (acct-c, agy) and updating card (acct-d) preserve their own status copy.
   assert.equal(cards.get('acct-c').btn.props.disabled, true)
-  assert.match(cards.get('acct-c').btn.props.title, /^请等待 .+ 后再刷新该账户$/)
+  assert.match(cards.get('acct-c').btn.props.title, /^请等待 .+ 后再刷新（.*15 分钟.*）$/)
   assert.equal(cards.get('acct-c').btn.props['aria-describedby'], undefined)
   assert.equal(cards.get('acct-d').btn.props.disabled, true)
   assert.equal(cards.get('acct-d').btn.props.title, '正在更新…')
@@ -1498,10 +1498,17 @@ assert.doesNotMatch(cssSrc, /\.subs-stale-note\b/, 'duplicate .subs-stale-note b
 assert.match(cssSrc, /@container subs-wrap \(min-width:\s*560px\)/, 'subscriptions list must switch to 2 columns in wide containers')
 assert.match(cssSrc, /\.subs-bar-proj\s*\{[^}]*repeating-linear-gradient/, 'forecast segment must use striped gradient')
 assert.match(cssSrc, /\.subs-refresh-btn::after\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px/, 'icon refresh button must expand touch hit area to 44px on coarse pointers')
+assert.match(cssSrc, /\.subs-head-meta:not\(\.subs-updating\)\s*\{[^}]*display:\s*block;[^}]*text-overflow:\s*ellipsis/, 'non-updating .subs-head-meta must use display: block for clean ellipsis truncation')
+assert.match(cssSrc, /\.subs-head-meta\.subs-updating\s*\{[^}]*display:\s*inline-flex;/, 'updating .subs-head-meta must remain inline-flex for spinner alignment')
 assert.match(cssSrc, /\.wb-via\s*\{[^}]*text-decoration-style:\s*dashed/, 'clickable status bar via chip must have dashed underline')
+assert.match(pageSrc, /emitSubscriptionQuotaSync\(/, 'Subscriptions.tsx must sync fresh quota snapshots to QuotaChip')
+assert.match(pageSrc, /title=\{t\('subs\.forecastTip'\)\}/, 'Subscriptions.tsx must render pace forecast tooltip')
+assert.match(pageSrc, /subs\.cooldownWaitAgy/, 'Subscriptions.tsx must explain 15-minute provider rate limit on agy cooldown')
 
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 for (const key of [
+  'subs.forecastTip',
+  'subs.cooldownWaitAgy',
   'subs.windowExpiredNote',
   'subs.creditsExpiredNote',
   'subs.scopedCapNote',

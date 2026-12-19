@@ -218,4 +218,62 @@ assert.match(
   'askQuota must keep in-flight deduplication',
 )
 
+// 5. Host-scoped monotonic subscription -> status bar quota sync & multi-group attribution.
+const quotaPlanPath = fileURLToPath(new URL('../src/terminal/quotaPlan.ts', import.meta.url))
+const quotaPlanSrc = readFileSync(quotaPlanPath, 'utf8')
+const { outputText: qpOut } = ts.transpileModule(quotaPlanSrc, {
+  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+})
+const qp = await import(`data:text/javascript;base64,${Buffer.from(qpOut).toString('base64')}`)
+
+// Monotonic guard: newer wins, older rejected, same timestamp only replaces failed/unknown.
+assert.equal(qp.shouldApplyQuotaSync(undefined, undefined, 1000), true)
+assert.equal(qp.shouldApplyQuotaSync({ known: true, updated_at: 1000 }, undefined, 900), false)
+assert.equal(qp.shouldApplyQuotaSync({ known: true, updated_at: 1000 }, undefined, 1000), false)
+assert.equal(qp.shouldApplyQuotaSync({ known: true, updated_at: 1000, read_failed: true }, undefined, 1000), true)
+assert.equal(qp.shouldApplyQuotaSync('failed', { known: true, updated_at: 1000 }, 950), false)
+assert.equal(qp.shouldApplyQuotaSync('failed', { known: true, updated_at: 1000 }, 1000), true)
+assert.equal(qp.shouldApplyQuotaSync({ known: true, updated_at: 1000 }, undefined, 1001), true)
+
+// Pub-sub host-scoped sync keeps newest per (provider, host_id) and rejects stale emits.
+qp.clearLatestSyncedQuota()
+const received = []
+const off = qp.onSubscriptionQuotaSync((ev) => received.push(ev))
+qp.emitSubscriptionQuotaSync({
+  provider: 'agy',
+  host_id: 42,
+  updated_at: 2000,
+  quota: { known: true, updated_at: 2000, groups: [{ name: 'Gemini Models', five_hour: { used: 30, resets_at: 9999 } }] },
+})
+qp.emitSubscriptionQuotaSync({
+  provider: 'agy',
+  host_id: 42,
+  updated_at: 1900,
+  quota: { known: true, updated_at: 1900, groups: [{ name: 'Gemini Models', five_hour: { used: 10, resets_at: 9999 } }] },
+})
+off()
+assert.equal(received.length, 1, 'older emit for same (provider, host_id) must be ignored')
+assert.equal(qp.getLatestSyncedQuota('agy', 42)?.updated_at, 2000)
+qp.clearLatestSyncedQuota()
+
+// Multi-group peak window attribution returns winning group name.
+const picked = qp.pickMostUsedQuotaWindowWithGroup(
+  [
+    { name: 'Gemini Models', five_hour: { used: 82, resets_at: 5000 } },
+    { name: 'Claude and GPT models', five_hour: { used: 14, resets_at: 5000 } },
+  ],
+  (g) => g.five_hour,
+  1000,
+)
+assert.equal(picked?.groupName, 'Gemini Models')
+assert.equal(picked?.window.used, 82)
+
+// 6. Conversation.tsx invariants for Thinking expand level, zero-flash loading, Artifact card, ask_question dedup, and banner dedup.
+assert.match(convoSrc, /onSubscriptionQuotaSync\(\(ev\) =>/, 'Conversation.tsx must subscribe to host-scoped quota sync events')
+assert.match(convoSrc, /function Thinking\([\s\S]*?const wantOpen = openAll >= 2/, 'Thinking must expand at openAll >= 2')
+assert.match(convoSrc, /className="convo-thinking-loading"/, 'Thinking must render shimmer placeholder while translating/summarizing')
+assert.match(convoSrc, /function ArtifactBanner\(/, 'Conversation.tsx must render first-class ArtifactBanner for artifact metadata')
+assert.match(convoSrc, /const hasAsks = Array\.isArray\(tool\.asks\) && tool\.asks\.length > 0[\s\S]*?const more = hasAsks\s*\?\s*false/, 'ask_question must exclude tool.detail from raw <pre> when tool.asks is present')
+assert.match(convoSrc, /if \(!side \|\| !sideShown \|\| !rows\.length \|\| !waitingOthers\.length\) return null/, '.convo-other-waiting must be gated on sideShown so it never duplicates .convo-nudge')
+
 console.log('quota-polling: all tests passed')
