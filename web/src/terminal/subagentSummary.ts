@@ -7,6 +7,7 @@ export interface DispatchedSubagentItem {
   agentId?: string
   isRunning: boolean
   runningDurationMs?: number
+  model?: string
   tokens?: number
   resultLine: string
   scan?: SubScanAgent
@@ -201,6 +202,7 @@ export function summarizeDispatchedSubagents(
       if (startMs > 0 && now >= startMs) runningDurationMs = now - startMs
     }
 
+    const itemModel = isRunning && scanItem?.model?.trim() ? scanItem.model.trim() : undefined
     const itemTokens = isRunning && scanItem?.tokens && scanItem.tokens > 0 ? scanItem.tokens : undefined
     const resultLine = isRunning
       ? (runItem?.note?.trim() ?? '')
@@ -212,6 +214,7 @@ export function summarizeDispatchedSubagents(
       agentId,
       isRunning,
       runningDurationMs,
+      model: itemModel,
       tokens: itemTokens,
       resultLine,
       scan: scanItem,

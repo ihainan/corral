@@ -209,9 +209,13 @@ func TestHerdrBgAgyNativeSubagentSidebarAndStaleness(t *testing.T) {
 		t.Fatalf("cmdScanCommand failed: %v\nout=%s", err, out)
 	}
 	subs := parseBgSubScan(string(out))
-	gotSubs := subs[parentSID]
+	liveSubs, endedSubs := splitLiveAndEndedSubs(subs)
+	gotSubs := liveSubs[parentSID]
 	if len(gotSubs) != 1 || gotSubs[0].ID != subActive || gotSubs[0].What != "Neon 实现子智能体" || gotSubs[0].Agent != "" {
-		t.Fatalf("parseBgSubScan agy = %+v, want only subActive (out=%q)", gotSubs, string(out))
+		t.Fatalf("parseBgSubScan live agy = %+v, want only subActive (out=%q)", gotSubs, string(out))
+	}
+	if endedSubs[parentSID][subStale] == 0 || endedSubs[parentSID][subSymlink] != 0 || endedSubs[parentSID][subActive] != 0 {
+		t.Fatalf("parseBgSubScan ended agy = %+v, want only subStale (no symlink/active)", endedSubs[parentSID])
 	}
 
 	// Verify herdr sidebar decoration: idle agy parent stays bg="running" with child row!
@@ -291,5 +295,172 @@ func TestHerdrBgAgyNativeSubagentSidebarAndStaleness(t *testing.T) {
 	// Verify agyRunGone never clears Kind=="agent" entries.
 	if agyRunGone(convo.Running{ID: subActive, Kind: "agent", What: "Neon"}, nil, 1, nil) {
 		t.Fatalf("agyRunGone must return false for Kind==agent")
+	}
+}
+
+func TestAgyRound2HostReconcileKillAllBgTaskAndTmuxBusy(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+
+	now := time.Now().UTC()
+	ts := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+
+	home := t.TempDir()
+	base := filepath.Join(home, ".gemini", "antigravity-cli")
+
+	parentSID := "33333333-4444-4555-8666-777777777700"
+	subErr := "33333333-4444-4555-8666-777777777701"
+	subBgDone := "33333333-4444-4555-8666-777777777702"
+	subBgLive := "33333333-4444-4555-8666-777777777703"
+	subFallbackLog := "33333333-4444-4555-8666-777777777704"
+
+	parentLines := []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Errored Child\"","Prompt":"\"Fail\""}},{"name":"invoke_subagent","args":{"Role":"\"BgDone Child\"","Prompt":"\"Build\""}},{"name":"invoke_subagent","args":{"Role":"\"BgLive Child\"","Prompt":"\"Watch\""}},{"name":"invoke_subagent","args":{"Role":"\"Fallback Transcript\"","Prompt":"\"Read\""}}]}`, ts(-5*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-299*time.Second), subErr),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-298*time.Second), subBgDone),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-297*time.Second), subBgLive),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-296*time.Second), subFallbackLog),
+	}
+	parentLog := writeAgyTestTranscript(t, base, parentSID, parentLines, now)
+
+	// 1. P1-1: Child ended with terminal ERROR_MESSAGE > 30s ago.
+	writeAgyTestTranscript(t, base, subErr, []string{
+		fmt.Sprintf(`{"step_index":0,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"ERROR","created_at":%q,"error":"429 quota"}`, ts(-2*time.Minute)),
+	}, now.Add(-2*time.Minute))
+
+	// 2. P2-4: Child launched a bg task, it FINISHED, then child wrote final response > 90s ago -> MUST be ended!
+	writeAgyTestTranscript(t, base, subBgDone, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"go test"}}]}`, ts(-4*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2"}`, ts(-239*time.Second), subBgDone),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] sender=%s/task-2 content=Task id \"%s/task-2\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"}`, ts(-200*time.Second), subBgDone, subBgDone),
+		fmt.Sprintf(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"All tests passed."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// 3. P2-4 control: Child launched a bg task that has NOT finished yet -> MUST stay active even > 90s!
+	writeAgyTestTranscript(t, base, subBgLive, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"long build"}}]}`, ts(-4*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2"}`, ts(-239*time.Second), subBgLive),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting for build to complete."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// 4. P3: Child with ONLY transcript.jsonl (no transcript_full.jsonl) must still be discovered.
+	fbDir := filepath.Join(base, "brain", subFallbackLog, ".system_generated", "logs")
+	if err := os.MkdirAll(fbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fbPath := filepath.Join(fbDir, "transcript.jsonl")
+	fbBody := fmt.Sprintf(`{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"/repo/x.go"}}]}`+"\n", ts(-5*time.Second))
+	if err := os.WriteFile(fbPath, []byte(fbBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run real cmdScanCommand and verify asub vs asub_end + convo.Agy reconciliation!
+	cmd := exec.Command(sh, "-c", cmdScanCommand("s:"+parentSID))
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cmdScanCommand failed: %v\nout=%s", err, out)
+	}
+	parsedSubs := parseBgSubScan(string(out))
+	p := newCmdSubProber(nil)
+	p.consider("w1:p1", "agy", herdr.StatusIdle, parentSID)
+	p.applyScanResult(now, map[string][]bgCmd{}, parsedSubs, nil, true, nil, false, true)
+
+	// Only subBgLive and subFallbackLog should appear in live BgAgentList.
+	sum := herdrSummary{Workspaces: []herdrWorkspace{{ID: "w1", Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: herdr.StatusIdle, Session: parentSID}}}}}
+	p.decorate(&sum)
+	liveIDs := map[string]bool{}
+	for _, a := range sum.Workspaces[0].Agents[0].BgAgentList {
+		liveIDs[a.ID] = true
+	}
+	if len(liveIDs) != 2 || !liveIDs[subBgLive] || !liveIDs[subFallbackLog] {
+		t.Fatalf("live BgAgentList = %+v, want only subBgLive + subFallbackLog (out=%s)", sum.Workspaces[0].Agents[0].BgAgentList, string(out))
+	}
+
+	// Host-confirmed ended map must include subErr and subBgDone, and ReconcileSubagentEnded clears them from convo.Agy.
+	endedSubs := p.endedSubagents(parentSID)
+	if endedSubs[subErr] == 0 || endedSubs[subBgDone] == 0 {
+		t.Fatalf("endedSubagents = %+v, want subErr and subBgDone confirmed ended", endedSubs)
+	}
+	ag := convo.NewAgy()
+	ag.Feed([]byte(strings.Join(parentLines, "\n") + "\n"))
+	if len(ag.Running()) != 4 {
+		t.Fatalf("initial ag.Running() = %d, want 4", len(ag.Running()))
+	}
+	for id, at := range endedSubs {
+		ag.ReconcileSubagentEnded(id, at)
+	}
+	remIDs := map[string]bool{}
+	for _, r := range ag.Running() {
+		remIDs[r.ID] = true
+	}
+	if len(remIDs) != 2 || !remIDs[subBgLive] || !remIDs[subFallbackLog] {
+		t.Fatalf("reconciled ag.Running() = %+v, want only subBgLive + subFallbackLog", ag.Running())
+	}
+
+	// Verify agySubScanCommand also reports subBgLive + subFallbackLog live and subErr + subBgDone ended!
+	subCmd := exec.Command(sh, "-c", agySubScanCommand(parentLog, nil, true))
+	subOut, err := subCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand failed: %v\nout=%s", err, subOut)
+	}
+	subLive, subEnded := parseAgySubScanDetailed(subOut, nil)
+	subLiveIDs := map[string]bool{}
+	for _, a := range subLive {
+		subLiveIDs[a.ID] = true
+	}
+	if len(subLiveIDs) != 2 || !subLiveIDs[subBgLive] || !subLiveIDs[subFallbackLog] {
+		t.Fatalf("agySubScanCommand live = %+v, want subBgLive + subFallbackLog", subLive)
+	}
+	if subEnded[subErr] == 0 || subEnded[subBgDone] == 0 {
+		t.Fatalf("agySubScanCommand ended = %+v, want subErr + subBgDone", subEnded)
+	}
+
+	// 5. P2-3: Launch scrolled past 512 KiB tail, followed by kill_all in the tail -> knownIDs must NOT resurrect it!
+	parentLong := "44444444-5555-4666-8777-888888888800"
+	subScrolled := "44444444-5555-4666-8777-888888888801"
+	var longLines []string
+	longLines = append(longLines,
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Old Scrolled\"","Prompt":"\"Old\""}}]}`, ts(-20*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-19*time.Minute), subScrolled),
+	)
+	pad := strings.Repeat("x", 4000)
+	for i := 3; i < 150; i++ {
+		longLines = append(longLines, fmt.Sprintf(`{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":%q}`, i, ts(-10*time.Minute), pad))
+	}
+	longLines = append(longLines,
+		fmt.Sprintf(`{"step_index":151,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill_all\""}}]}`, ts(-30*time.Second)),
+		fmt.Sprintf(`{"step_index":152,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Killed all."}`, ts(-29*time.Second)),
+	)
+	longParentLog := writeAgyTestTranscript(t, base, parentLong, longLines, now)
+	writeAgyTestTranscript(t, base, subScrolled, []string{
+		fmt.Sprintf(`{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/a.go"}}]}`, ts(-10*time.Second)),
+	}, now)
+	killCmd := exec.Command(sh, "-c", agySubScanCommand(longParentLog, []string{subScrolled}, true))
+	killOut, err := killCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand kill_all failed: %v\nout=%s", err, killOut)
+	}
+	killLive, killEnded := parseAgySubScanDetailed(killOut, nil)
+	if len(killLive) != 0 || killEnded[subScrolled] == 0 {
+		t.Fatalf("P2-3 kill_all resurrected scrolled subagent: live=%+v ended=%+v", killLive, killEnded)
+	}
+
+	// 6. P2-5: "busy" status keeps tmux pane in cmdProber.working, and prunePanes cleans vanished panes.
+	tp := newCmdSubProber(nil)
+	tp.considerProc("%1", "agy", "busy", parentSID, nil, 100, 200)
+	due, working, standing := tp.prepareScanLocked(now)
+	if !due || len(working) != 1 || working[0] != parentSID || len(standing) != 0 {
+		t.Fatalf("P2-5 busy status evicted pane: due=%v working=%v standing=%v", due, working, standing)
+	}
+	tp.prunePanes(map[string]bool{})
+	due2, working2, standing2 := tp.prepareScanLocked(now)
+	if due2 || len(working2) != 0 || len(standing2) != 0 {
+		t.Fatalf("P2-5 prunePanes left stale pane: due=%v working=%v standing=%v", due2, working2, standing2)
 	}
 }

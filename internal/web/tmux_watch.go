@@ -7297,9 +7297,16 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			if raw, ok := w.mgr.s.tmuxCmds.Load(sess.ID); ok {
 				pCmd = raw.(*cmdProber)
 			}
+			liveTmuxPanes := map[string]bool{}
 			for _, wsItem := range it.workspaces {
 				for _, ag := range wsItem.Agents {
-					if ag.Exited || !convoUUID.MatchString(ag.Session) {
+					if ag.Exited {
+						continue
+					}
+					if ag.PaneID != "" {
+						liveTmuxPanes[ag.PaneID] = true
+					}
+					if !convoUUID.MatchString(ag.Session) {
 						continue
 					}
 					if pCmd == nil && isAgyAgent(ag.Agent) {
@@ -7308,6 +7315,13 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 					if pCmd != nil {
 						pCmd.consider(ag.PaneID, ag.Agent, ag.Status, strings.ToLower(ag.Session))
 					}
+				}
+			}
+			if pCmd != nil {
+				if it.serverLost {
+					pCmd.prunePanes(nil)
+				} else {
+					pCmd.prunePanes(liveTmuxPanes)
 				}
 			}
 			srv, sock := sess.CurrentTmuxServerIdentity()

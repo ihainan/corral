@@ -488,3 +488,95 @@ func TestAgyNativeSubagentPrependReconciliation(t *testing.T) {
 		t.Fatalf("Case C running = %+v, want only sub2", runsC)
 	}
 }
+
+func TestAgyRound2SubagentEdgeCases(t *testing.T) {
+	now := time.Now().UTC()
+	ts := func(offsetSec int) string {
+		return now.Add(time.Duration(offsetSec) * time.Second).Format(time.RFC3339)
+	}
+	sub1 := "5357029e-1fae-4207-8283-91c35bcf3e50"
+	sub2 := "d4e5f6a7-b8c9-4012-8def-0123456789ab"
+	parent := "99999999-8888-4777-8666-555555555555"
+
+	// 1. P1-1: ReconcileSubagentEnded respects 5s launch grace, clears confirmed dead/stale
+	//    subagents, and still allows later send_message reactivation.
+	ag := NewAgy()
+	launchAt := now.Add(-120 * time.Second)
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Neon 实现子智能体\"","Prompt":"\"Work\""}}]}`, launchAt.Format(time.RFC3339)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, launchAt.Format(time.RFC3339), sub1),
+	}, "\n") + "\n"))
+	if ag.ReconcileSubagentEnded(sub1, launchAt.Unix()+2) {
+		t.Fatalf("ReconcileSubagentEnded reaped sub1 inside 5s launch grace window")
+	}
+	if len(ag.Running()) != 1 {
+		t.Fatalf("sub1 should still be running within launch grace: %+v", ag.Running())
+	}
+	reapedAt := now.Add(-60 * time.Second).Unix()
+	if !ag.ReconcileSubagentEnded(sub1, reapedAt) {
+		t.Fatalf("ReconcileSubagentEnded failed to reap stale sub1")
+	}
+	if len(ag.Running()) != 0 {
+		t.Fatalf("sub1 should be cleared after ReconcileSubagentEnded: %+v", ag.Running())
+	}
+	// Later send_message reactivates sub1, and stale reapedAt must not reap it again.
+	reactAt := now.Add(-10 * time.Second)
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"send_message","args":{"Recipient":%q,"Message":"\"Retry after error\""}}]}`, reactAt.Format(time.RFC3339), `"`+sub1+`"`),
+		fmt.Sprintf(`{"step_index":6,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Message delivered."}`, reactAt.Format(time.RFC3339)),
+	}, "\n") + "\n"))
+	if runs := ag.Running(); len(runs) != 1 || runs[0].ID != sub1 || runs[0].What != "Neon 实现子智能体" {
+		t.Fatalf("sub1 did not reactivate after ReconcileSubagentEnded: %+v", runs)
+	}
+	if ag.ReconcileSubagentEnded(sub1, reapedAt) {
+		t.Fatalf("stale endedUnix reaped reactivated sub1")
+	}
+
+	// 2. P2-1: Interleaved USER_INPUT <SYSTEM_MESSAGE> between two parallel GENERIC results
+	//    must NOT wipe c.pending.
+	ag2 := NewAgy()
+	ag2.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Worker A\"","Prompt":"\"A\""}},{"name":"invoke_subagent","args":{"Role":"\"Worker B\"","Prompt":"\"B\""}}]}`, ts(-100)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-99), sub1),
+		fmt.Sprintf(`{"step_index":3,"source":"USER","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=Worker A finished quickly\n</SYSTEM_MESSAGE>"}`, ts(-98), ts(-98), sub1),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-97), sub2),
+	}, "\n") + "\n"))
+	runs2 := ag2.Running()
+	if len(runs2) != 1 || runs2[0].ID != sub2 || runs2[0].What != "Worker B" {
+		t.Fatalf("interleaved USER_INPUT <SYSTEM_MESSAGE> dropped second pending tool: running=%+v", runs2)
+	}
+	es2 := ag2.Since(0)
+	if len(es2) < 1 || len(es2[0].Parts) != 2 || !es2[0].Parts[1].Tool.Done || es2[0].Parts[1].Tool.AgentID != sub2 {
+		t.Fatalf("tool B not paired cleanly after interleaved wakeup: %+v", es2[0].Parts)
+	}
+
+	// 3. P2-2: Prepend preserves unmatched trailing o.pending when c has not started a new turn,
+	//    so incremental GENERIC(B) arriving later still pairs with B.
+	olderP := NewAgy()
+	olderP.Feed([]byte(fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/a.go"}},{"name":"invoke_subagent","args":{"Role":"\"Delayed B\"","Prompt":"\"B\""}}]}`, ts(-80)) + "\n"))
+	newerP := NewAgy()
+	newerP.Feed([]byte(fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"package main"}`, ts(-79)) + "\n"))
+	newerP.Prepend(olderP)
+	newerP.Feed([]byte(fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-78), sub2) + "\n"))
+	runsP := newerP.Running()
+	if len(runsP) != 1 || runsP[0].ID != sub2 || runsP[0].What != "Delayed B" {
+		t.Fatalf("incremental GENERIC(B) after Prepend failed to pair with carried o.pending: running=%+v", runsP)
+	}
+
+	// 4. P3: Subagent <SYSTEM_MESSAGE> whose content quotes a background command completion
+	//    must still be classified as subagent completion, not a shell task.
+	ag3 := NewAgy()
+	ag3.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Quoted Cmd Sub\"","Prompt":"\"Run\""}}]}`, ts(-50)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-49), sub1),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_NORMAL content=Report: Task id \"%s/task-9\" finished with result:\\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"}`, ts(-10), ts(-10), sub1, parent),
+	}, "\n") + "\n"))
+	if runs := ag3.Running(); len(runs) != 0 {
+		t.Fatalf("subagent message quoting command exit did not end sub1: %+v", runs)
+	}
+	all3 := ag3.Since(0)
+	ev3 := all3[len(all3)-1].Parts[0].Event
+	if ev3 == nil || ev3.Kind != EventTask || ev3.Task != "agent" || ev3.Status != "completed" || ev3.Text != "Quoted Cmd Sub" {
+		t.Fatalf("subagent message quoting command exit misclassified as %+v", ev3)
+	}
+}

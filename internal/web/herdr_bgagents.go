@@ -29,15 +29,16 @@ import (
 // background command's task ID, Cmd its shell command line, and log its
 // server-side verified session log path).
 type bgAgent struct {
-	ID       string `json:"id"`
-	What     string `json:"what,omitempty"`
-	Since    int64  `json:"since,omitempty"`
-	Agent    string `json:"agent,omitempty"`
-	Task     string `json:"task,omitempty"`
-	Cmd      string `json:"cmd,omitempty"`
-	log      string
-	matchCmd string
-	matchCut bool
+	ID        string `json:"id"`
+	What      string `json:"what,omitempty"`
+	Since     int64  `json:"since,omitempty"`
+	Agent     string `json:"agent,omitempty"`
+	Task      string `json:"task,omitempty"`
+	Cmd       string `json:"cmd,omitempty"`
+	log       string
+	matchCmd  string
+	matchCut  bool
+	endedUnix int64 // unexported: host-confirmed termination/staleness timestamp (asub_end)
 }
 
 const maxSubsShown = 8 // listed per agent
@@ -45,13 +46,35 @@ const maxSubsShown = 8 // listed per agent
 // subMinVersion: the first Claude Code that marks a subagent finished.
 var subMinVersion = [3]int{2, 1, 302}
 
-// parseBgSubScan reads the "sub" (Claude Code) and "asub" (Antigravity CLI)
-// lines of what cmdScanCommand printed (those of the sessions it was given: at
-// most subsScanned each): each agent session's subagents at work in the
-// background, the latest sent first.
+// parseBgSubScan reads the "sub" (Claude Code) and "asub" / "asub_end"
+// (Antigravity CLI) lines of what cmdScanCommand printed (those of the
+// sessions it was given: at most subsScanned live each): each agent session's
+// subagents at work in the background (the latest sent first), plus any
+// host-confirmed terminated/stale native subagent tombstones (endedUnix > 0).
 func parseBgSubScan(out string) map[string][]bgAgent {
 	got := map[string][]bgAgent{}
+	var ended []struct {
+		session string
+		id      string
+		at      int64
+	}
 	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "asub_end\t") {
+			f := strings.SplitN(line, "\t", 4)
+			if len(f) != 4 || !convoUUID.MatchString(f[1]) || !convoUUID.MatchString(f[2]) || strings.EqualFold(f[1], f[2]) {
+				continue
+			}
+			t, err := strconv.ParseInt(strings.TrimSpace(f[3]), 10, 64)
+			if err != nil || t <= 0 || t >= 1<<40 {
+				continue
+			}
+			ended = append(ended, struct {
+				session string
+				id      string
+				at      int64
+			}{session: strings.ToLower(f[1]), id: strings.ToLower(f[2]), at: t})
+			continue
+		}
 		if strings.HasPrefix(line, "asub\t") {
 			f := strings.SplitN(line, "\t", 5)
 			if len(f) != 5 || !convoUUID.MatchString(f[1]) || !convoUUID.MatchString(f[2]) || strings.EqualFold(f[1], f[2]) {
@@ -104,7 +127,53 @@ func parseBgSubScan(out string) map[string][]bgAgent {
 			return 1
 		})
 	}
+	for _, e := range ended {
+		if slices.ContainsFunc(got[e.session], func(o bgAgent) bool { return o.ID == e.id }) {
+			continue
+		}
+		got[e.session] = append(got[e.session], bgAgent{ID: e.id, endedUnix: e.at})
+	}
 	return got
+}
+
+// splitLiveAndEndedSubs separates live background subagents (endedUnix == 0)
+// from host-confirmed terminated/stale subagent tombstones (endedUnix > 0).
+func splitLiveAndEndedSubs(in map[string][]bgAgent) (live map[string][]bgAgent, ended map[string]map[string]int64) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	for sid, list := range in {
+		for _, a := range list {
+			if a.endedUnix > 0 {
+				if ended == nil {
+					ended = map[string]map[string]int64{}
+				}
+				if ended[sid] == nil {
+					ended[sid] = map[string]int64{}
+				}
+				if a.endedUnix > ended[sid][a.ID] {
+					ended[sid][a.ID] = a.endedUnix
+				}
+				continue
+			}
+			if live == nil {
+				live = map[string][]bgAgent{}
+			}
+			live[sid] = append(live[sid], a)
+		}
+	}
+	// Never treat a subagent as ended if the same scan also reported it live.
+	for sid, list := range live {
+		if em := ended[sid]; len(em) > 0 {
+			for _, a := range list {
+				delete(em, a.ID)
+			}
+			if len(em) == 0 {
+				delete(ended, sid)
+			}
+		}
+	}
+	return live, ended
 }
 
 // versionAtLeast: v ("2.1.331") is want or later; false where it is not one.

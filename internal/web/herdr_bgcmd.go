@@ -324,6 +324,10 @@ type cmdProber struct {
 	working map[string]cmdPane
 	cmds    map[string][]bgCmd   // agent session → its commands, as last found
 	subs    map[string][]bgAgent // agent session → its subagents at work in the background, as last found (see parseBgSubScan)
+	// endedSubs: parent session → (subagent UUID → host-confirmed end unix sec)
+	// reported via asub_end lines in cmdScanCommand so agyRunningOnHost can
+	// clear crashed/stale native subagents from convo.Agy.Running().
+	endedSubs map[string]map[string]int64
 	// cliLogs: server-side verified log paths of CLI subagents seen in recent
 	// scans, keyed by "<agent>\x00<session>".
 	cliLogs     map[string]bgCLILogEntry
@@ -610,7 +614,8 @@ func (p *cmdProber) considerProc(pane, agent, status, session string, aliases []
 	now := p.nowLocked()
 	ended := status == herdr.StatusDone || status == herdr.StatusIdle
 	lowAgent := strings.ToLower(agent)
-	if status == herdr.StatusWorking && (strings.Contains(lowAgent, "claude") || strings.Contains(lowAgent, "agy") || strings.Contains(lowAgent, "antigravity")) && convoUUID.MatchString(session) {
+	working := status == herdr.StatusWorking || status == "busy"
+	if working && (strings.Contains(lowAgent, "claude") || strings.Contains(lowAgent, "agy") || strings.Contains(lowAgent, "antigravity")) && convoUUID.MatchString(session) {
 		delete(p.ended, pane)
 		session = strings.ToLower(session)
 		normAliases := normalizeAliasList(session, aliases)
@@ -691,6 +696,23 @@ func (p *cmdProber) considerProc(pane, agent, status, session string, aliases []
 	p.signalWakeUnlocked(wakeFn)
 }
 
+// prunePanes removes any tracked working/ended panes not present in live so
+// vanished or exited tmux panes are not scanned indefinitely.
+func (p *cmdProber) prunePanes(live map[string]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for pane := range p.working {
+		if !live[pane] {
+			delete(p.working, pane)
+		}
+	}
+	for pane := range p.ended {
+		if !live[pane] {
+			delete(p.ended, pane)
+		}
+	}
+}
+
 // nudge asks the prober to scan soon (within soonBy) when a conversation read
 // notices background work starting or ending, instead of waiting up to every
 // (1 minute) while the agent stays working.
@@ -750,6 +772,31 @@ func (p *cmdProber) readSeen(session string) ([]bgCmd, bool) {
 		return nil, false
 	}
 	return p.cmds[session], true
+}
+
+// endedSubagents returns host-confirmed terminated/stale native subagents
+// (subagent UUID → confirmation unix seconds) for session from the most recent
+// whole scan while it is within the retention window.
+func (p *cmdProber) endedSubagents(session string) map[string]int64 {
+	session = strings.ToLower(strings.TrimSpace(session))
+	if session == "" {
+		return nil
+	}
+	viewerAware, viewerActive := p.viewerState()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.at.IsZero() || p.nowLocked().Sub(p.at) > p.effectiveKeptLocked(viewerAware, viewerActive) {
+		return nil
+	}
+	src := p.endedSubs[session]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(src))
+	for id, at := range src {
+		out[id] = at
+	}
+	return out
 }
 
 // readForget: a conversation no page has read for this long is no longer
@@ -1249,6 +1296,11 @@ func (p *cmdProber) prepareScanLocked(began time.Time) (due bool, working, stand
 				delete(p.ended, pane)
 			}
 		}
+		for pane, e := range p.working {
+			if began.Sub(e.told) > p.forget {
+				delete(p.working, pane)
+			}
+		}
 	}
 	for sid, e := range p.read {
 		if began.Sub(e.told) > readForget {
@@ -1263,6 +1315,12 @@ func (p *cmdProber) prepareScanLocked(began time.Time) (due bool, working, stand
 		}
 	}
 	for _, e := range p.ended {
+		g := e.watchedGroup()
+		if g != "" && !slices.Contains(standing, g) && !slices.Contains(working, g) {
+			standing = append(standing, g)
+		}
+	}
+	for _, e := range p.read {
 		g := e.watchedGroup()
 		if g != "" && !slices.Contains(standing, g) && !slices.Contains(working, g) {
 			standing = append(standing, g)
@@ -1434,22 +1492,23 @@ func (p *cmdProber) applyScanResult(began time.Time, found map[string][]bgCmd, s
 		if err != nil || !whole {
 			// (Not known, or not all of it: nothing told, rather than what was.)
 			changed = changed || !p.at.IsZero()
-			p.at, p.cmds, p.subs, p.atKept = time.Time{}, nil, nil, 0
+			p.at, p.cmds, p.subs, p.endedSubs, p.atKept = time.Time{}, nil, nil, nil, 0
 		} else {
-			changed = changed || p.at.IsZero() || !sameCmds(p.cmds, found) || !sameSubs(p.subs, subs)
+			liveSubs, endedSubs := splitLiveAndEndedSubs(subs)
+			changed = changed || p.at.IsZero() || !sameCmds(p.cmds, found) || !sameSubs(p.subs, liveSubs)
 			// (Or the same, but now told of a pane it was not before: one
 			// come to done or idle after the last look began.)
 			for _, e := range p.ended {
-				if p.at.Before(e.from) && !began.Before(e.from) && (len(p.cmdsForPaneInLocked(e, found)) > 0 || len(p.subsForPaneLocked(e, subs, found)) > 0) {
+				if p.at.Before(e.from) && !began.Before(e.from) && (len(p.cmdsForPaneInLocked(e, found)) > 0 || len(p.subsForPaneLocked(e, liveSubs, found)) > 0) {
 					changed = true
 				}
 			}
 			for _, e := range p.working {
-				if p.at.Before(e.from) && !began.Before(e.from) && (len(p.cmdsForPaneInLocked(e, found)) > 0 || len(p.subsForPaneLocked(e, subs, found)) > 0) {
+				if p.at.Before(e.from) && !began.Before(e.from) && (len(p.cmdsForPaneInLocked(e, found)) > 0 || len(p.subsForPaneLocked(e, liveSubs, found)) > 0) {
 					changed = true
 				}
 			}
-			p.at, p.cmds, p.subs = began, found, subs // (as of when the look began)
+			p.at, p.cmds, p.subs, p.endedSubs = began, found, liveSubs, endedSubs // (as of when the look began)
 			if viewerAware {
 				if viewerActive {
 					p.atKept = p.effectiveActiveKeptLocked()
@@ -2771,35 +2830,48 @@ import json, os, re, stat, sys, time
 from datetime import datetime
 
 uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
-sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', re.I)
+sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:$|[^0-9a-f/_-])', re.I)
 msg_sender_re = re.compile(r'^\[Message\]\s+[^\n]*?\bsender=([^\s]+)', re.M)
 lock_re = re.compile(r'^(.*)/presence/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.lock$')
+bg_start_re = re.compile(r'^Tool is running as a background task with task id:\s*(\S+)', re.M)
+bg_done_re = re.compile(r'Task (?:id )?"([^"]+)" (?:finished with result:|cancelled|canceled|killed|stopped|failed)')
+bg_cancel_re = re.compile(r'Task (?:id )?"([^"]+)" (?:cancelled|canceled|killed|stopped)')
+
+def lstat_kind(p):
+    try:
+        m = os.lstat(p).st_mode
+        if stat.S_ISLNK(m):
+            return 'lnk', None
+        if stat.S_ISDIR(m):
+            return 'dir', None
+        if stat.S_ISREG(m):
+            return 'reg', os.lstat(p)
+        return 'other', None
+    except OSError:
+        return 'miss', None
 
 def lstat_dir(p):
-    try:
-        return stat.S_ISDIR(os.lstat(p).st_mode)
-    except OSError:
-        return False
-
-def lstat_file(p):
-    try:
-        st = os.lstat(p)
-        return st if stat.S_ISREG(st.st_mode) else None
-    except OSError:
-        return None
+    return lstat_kind(p)[0] == 'dir'
 
 def safe_agy_log(base, sid):
     brain = os.path.join(base, 'brain')
     sdir = os.path.join(brain, sid)
     sysd = os.path.join(sdir, '.system_generated')
     logd = os.path.join(sysd, 'logs')
-    lf = os.path.join(logd, 'transcript_full.jsonl')
-    if not (lstat_dir(brain) and lstat_dir(sdir) and lstat_dir(sysd) and lstat_dir(logd)):
-        return None, None
-    st = lstat_file(lf)
-    if st is not None:
-        return lf, st
-    return None, None
+    for d in (brain, sdir, sysd, logd):
+        k, _ = lstat_kind(d)
+        if k == 'lnk' or k == 'other':
+            return None, None, True
+        if k != 'dir':
+            return None, None, False
+    for name in ('transcript_full.jsonl', 'transcript.jsonl'):
+        lf = os.path.join(logd, name)
+        k, st = lstat_kind(lf)
+        if k == 'lnk' or k == 'other':
+            return None, None, True
+        if k == 'reg':
+            return lf, st, False
+    return None, None, False
 
 def unquote_arg(v):
     if not isinstance(v, str):
@@ -2875,8 +2947,8 @@ def child_is_stale_or_done(path, st, now):
     if age > ` + strconv.Itoa(int(subScanGone/time.Second)) + `:
         return True
     lines = read_tail_lines(path, 65536)
-    pend = 0
-    bg_run = False
+    pend_tcs = []
+    bg_ids = set()
     last_type = ''
     last_has_tc = False
     last_err = False
@@ -2888,29 +2960,48 @@ def child_is_stale_or_done(path, st, now):
         except Exception:
             continue
         rt = r.get('type') or ''
+        content = r.get('content') or ''
         if rt == 'USER_INPUT':
-            pend = 0
+            if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
+                for did in bg_done_re.findall(content):
+                    bg_ids.discard(did)
+                continue
+            pend_tcs = []
             last_type = rt
             last_err = False
         elif rt == 'PLANNER_RESPONSE':
             tcs = r.get('tool_calls') or []
-            pend = len(tcs)
+            pend_tcs = list(tcs) if tcs else []
             last_type = rt
             last_has_tc = bool(tcs)
             last_err = (r.get('status') == 'ERROR') or bool((r.get('error') or '').strip())
         elif rt == 'GENERIC':
-            if pend > 0:
-                pend -= 1
-            if r.get('status') == 'RUNNING':
-                bg_run = True
+            tc = pend_tcs.pop(0) if pend_tcs else None
+            if r.get('status') == 'RUNNING' or 'Tool is running as a background task with task id:' in content:
+                m = bg_start_re.search(content)
+                if m:
+                    bg_ids.add(m.group(1).strip())
+                elif r.get('status') == 'RUNNING':
+                    bg_ids.add('run-%s' % r.get('step_index', 0))
+            for cid in bg_cancel_re.findall(content):
+                bg_ids.discard(cid)
+            if tc and (tc.get('name') or '') == 'manage_task':
+                args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+                if arg_str(args, 'Action', 'action').strip().lower() in ('kill', 'cancel', 'stop'):
+                    tid = arg_str(args, 'TaskId', 'task_id').strip()
+                    if tid:
+                        bg_ids.discard(tid)
             last_type = rt
+        elif rt == 'SYSTEM_MESSAGE':
+            for did in bg_done_re.findall(content):
+                bg_ids.discard(did)
         elif rt == 'ERROR_MESSAGE':
-            pend = 0
+            pend_tcs = []
             last_type = rt
             last_err = True
     if last_err and age > 30:
         return True
-    if last_type == 'PLANNER_RESPONSE' and not last_has_tc and pend == 0 and not bg_run and age > 90:
+    if last_type == 'PLANNER_RESPONSE' and not last_has_tc and len(pend_tcs) == 0 and len(bg_ids) == 0 and age > 90:
         return True
     return False
 
@@ -2959,8 +3050,8 @@ now = time.time()
 for sid in watched:
     p_base = p_log = None
     for b in bases:
-        lf, st = safe_agy_log(b, sid)
-        if lf is not None:
+        lf, st, is_lnk = safe_agy_log(b, sid)
+        if lf is not None and not is_lnk:
             p_base, p_log = b, lf
             break
     if p_log is None:
@@ -2980,7 +3071,6 @@ for sid in watched:
         rt = r.get('type') or ''
         content = r.get('content') or ''
         if rt == 'USER_INPUT':
-            pending = []
             if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
                 inner = extract_sys_msg(content)
                 m = msg_sender_re.search(inner)
@@ -2988,6 +3078,8 @@ for sid in watched:
                     tok = m.group(1).strip().lower()
                     if uuid_re.match(tok):
                         active.pop(tok, None)
+                continue
+            pending = []
         elif rt == 'PLANNER_RESPONSE':
             tcs = r.get('tool_calls') or []
             pending = list(tcs) if tcs else []
@@ -3014,8 +3106,8 @@ for sid in watched:
             elif tname == 'send_message':
                 recip = arg_str(args, 'Recipient', 'to').strip().lower()
                 if uuid_re.match(recip) and recip != sid:
-                    clf, _ = safe_agy_log(p_base, recip)
-                    if recip in known or clf is not None:
+                    clf, _, clnk = safe_agy_log(p_base, recip)
+                    if recip in known or (clf is not None and not clnk):
                         seq += 1
                         active[recip] = (seq, parse_ts_sec(r.get('created_at'), now), known.get(recip, ''))
             elif tname == 'manage_subagents':
@@ -3033,15 +3125,21 @@ for sid in watched:
                 tok = m.group(1).strip().lower()
                 if uuid_re.match(tok):
                     active.pop(tok, None)
-    ordered = sorted(active.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    ordered = sorted(active.items(), key=lambda kv: (-kv[1][0], kv[0]))[:32]
     emitted = 0
+    now_sec = int(now)
     for sub_id, (_, ts_sec, role) in ordered:
-        if emitted >= ` + strconv.Itoa(subsScanned) + `:
-            break
-        clf, cst = safe_agy_log(p_base, sub_id)
+        clf, cst, clnk = safe_agy_log(p_base, sub_id)
+        if clnk:
+            continue
         if clf is None or cst is None:
+            if now - ts_sec > 30:
+                sys.stdout.write('AGY_END\t%s\t%s\t%d\n' % (sid, sub_id, now_sec))
             continue
         if child_is_stale_or_done(clf, cst, now):
+            sys.stdout.write('AGY_END\t%s\t%s\t%d\n' % (sid, sub_id, now_sec))
+            continue
+        if emitted >= ` + strconv.Itoa(subsScanned) + `:
             continue
         desc = (role or '')[:200]
         payload = json.dumps({'description': desc}, ensure_ascii=False, separators=(',', ':'))
@@ -3057,6 +3155,14 @@ CORRAL_AGY_SUBS
   while IFS="$_bt_tab" read -r s j; do
     if [ "$_sc_bcut" = 1 ]; then break; fi
     if [ "$s" = CAP ]; then _sc_mark_budget; break; fi
+    if [ "$s" = AGY_END ]; then
+      _sc_line=$(printf 'asub_end\t%s' "$j")
+      if ! _sc_emit "$_sc_line"; then
+        _sc_mark_budget
+        break
+      fi
+      continue
+    fi
     if [ "$s" = AGY ]; then
       _sc_line=$(printf 'asub\t%s' "$j")
       if ! _sc_emit "$_sc_line"; then

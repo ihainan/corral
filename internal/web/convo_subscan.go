@@ -71,15 +71,16 @@ done`
 
 // subScanAgent is one subagent as a scan found it.
 type subScanAgent struct {
-	ID     string      `json:"id"`
-	What   string      `json:"what,omitempty"`   // what it was sent for
-	Depth  int         `json:"depth,omitempty"`  // 1: the session's own; 2 and on: sent off by a subagent
-	Time   string      `json:"ts,omitempty"`     // when it began
-	Model  string      `json:"model,omitempty"`  // (detail) model answering this subagent, when reported
-	Tool   *convo.Tool `json:"tool,omitempty"`   // (detail) what it does, or did last
-	Tokens int64       `json:"tokens,omitempty"` // (detail) what its last request carried
-	rows   []byte
-	ended  bool
+	ID        string      `json:"id"`
+	What      string      `json:"what,omitempty"`   // what it was sent for
+	Depth     int         `json:"depth,omitempty"`  // 1: the session's own; 2 and on: sent off by a subagent
+	Time      string      `json:"ts,omitempty"`     // when it began
+	Model     string      `json:"model,omitempty"`  // (detail) model answering this subagent, when reported
+	Tool      *convo.Tool `json:"tool,omitempty"`   // (detail) what it does, or did last
+	Tokens    int64       `json:"tokens,omitempty"` // (detail) what its last request carried
+	rows      []byte
+	ended     bool
+	endedUnix int64
 }
 
 // parseSubScan reads what subScanCommand printed.
@@ -188,25 +189,31 @@ root = sys.argv[1]
 det = sys.argv[2] == '1'
 known_args = sys.argv[3:]
 uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
-sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', re.I)
+sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:$|[^0-9a-f/_-])', re.I)
 msg_sender_re = re.compile(r'^\[Message\]\s+[^\n]*?\bsender=([^\s]+)', re.M)
+bg_start_re = re.compile(r'^Tool is running as a background task with task id:\s*(\S+)', re.M)
+bg_done_re = re.compile(r'Task (?:id )?"([^"]+)" (?:finished with result:|cancelled|canceled|killed|stopped|failed)')
+bg_cancel_re = re.compile(r'Task (?:id )?"([^"]+)" (?:cancelled|canceled|killed|stopped)')
 gone_sec = ` + strconv.Itoa(int(subScanGone/time.Second)) + `
 max_subs = ` + strconv.Itoa(agySubScanMax) + `
 rows_cap = ` + strconv.Itoa(subScanRowsMax) + `
 detail_max = ` + strconv.Itoa(subScanDetailMax) + `
 
-def lstat_dir(p):
+def lstat_kind(p):
     try:
-        return stat.S_ISDIR(os.lstat(p).st_mode)
+        m = os.lstat(p).st_mode
+        if stat.S_ISLNK(m):
+            return 'lnk', None
+        if stat.S_ISDIR(m):
+            return 'dir', None
+        if stat.S_ISREG(m):
+            return 'reg', os.lstat(p)
+        return 'other', None
     except OSError:
-        return False
+        return 'miss', None
 
-def lstat_file(p):
-    try:
-        st = os.lstat(p)
-        return st if stat.S_ISREG(st.st_mode) else None
-    except OSError:
-        return None
+def lstat_dir(p):
+    return lstat_kind(p)[0] == 'dir'
 
 bi = root.rfind('/brain/')
 if bi < 0:
@@ -224,11 +231,20 @@ def safe_log(sid):
     sdir = os.path.join(brain, sid)
     sysd = os.path.join(sdir, '.system_generated')
     logd = os.path.join(sysd, 'logs')
-    lf = os.path.join(logd, 'transcript_full.jsonl')
-    if not (lstat_dir(sdir) and lstat_dir(sysd) and lstat_dir(logd)):
-        return None, None
-    st = lstat_file(lf)
-    return (lf, st) if st is not None else (None, None)
+    for d in (sdir, sysd, logd):
+        k, _ = lstat_kind(d)
+        if k == 'lnk' or k == 'other':
+            return None, None, True
+        if k != 'dir':
+            return None, None, False
+    for name in ('transcript_full.jsonl', 'transcript.jsonl'):
+        lf = os.path.join(logd, name)
+        k, st = lstat_kind(lf)
+        if k == 'lnk' or k == 'other':
+            return None, None, True
+        if k == 'reg':
+            return lf, st, False
+    return None, None, False
 
 def unquote_arg(v):
     if not isinstance(v, str):
@@ -313,9 +329,10 @@ roles = {}
 order = []
 active = {}
 ended_in_parent = set()
+saw_kill_all = False
 
-plog, _ = safe_log(parent_sid)
-if plog is not None:
+plog, _, plnk = safe_log(parent_sid)
+if plog is not None and not plnk:
     pending = []
     for raw in read_tail_lines(plog, 524288):
         if not raw.strip():
@@ -327,7 +344,6 @@ if plog is not None:
         rt = r.get('type') or ''
         content = r.get('content') or ''
         if rt == 'USER_INPUT':
-            pending = []
             if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
                 m = msg_sender_re.search(extract_sys_msg(content))
                 if m and '/' not in m.group(1):
@@ -335,6 +351,8 @@ if plog is not None:
                     if uuid_re.match(tok):
                         active.pop(tok, None)
                         ended_in_parent.add(tok)
+                continue
+            pending = []
         elif rt == 'PLANNER_RESPONSE':
             tcs = r.get('tool_calls') or []
             pending = list(tcs) if tcs else []
@@ -362,8 +380,8 @@ if plog is not None:
             elif tname == 'send_message':
                 recip = arg_str(args, 'Recipient', 'to').strip().lower()
                 if uuid_re.match(recip) and recip != parent_sid:
-                    clf, _ = safe_log(recip)
-                    if recip in roles or clf is not None:
+                    clf, _, clnk = safe_log(recip)
+                    if recip in roles or (clf is not None and not clnk):
                         if recip not in order:
                             order.append(recip)
                         active[recip] = True
@@ -376,6 +394,7 @@ if plog is not None:
                             active.pop(kid, None)
                             ended_in_parent.add(kid)
                 elif act == 'kill_all':
+                    saw_kill_all = True
                     for aid in list(active.keys()):
                         ended_in_parent.add(aid)
                     active.clear()
@@ -389,23 +408,32 @@ if plog is not None:
 
 for ka in known_args:
     sid = ka.strip().lower()
-    if uuid_re.match(sid) and sid != parent_sid and sid not in order:
-        order.append(sid)
+    if uuid_re.match(sid) and sid != parent_sid:
+        if saw_kill_all and sid not in active:
+            ended_in_parent.add(sid)
+        if sid not in order:
+            order.append(sid)
 
-# Keep newest first, capped at max_subs.
+# Keep newest first, capped at max_subs (32).
 cands = list(reversed(order))[:max_subs]
 now = time.time()
+now_sec = int(now)
 told = 0
 for sid in cands:
-    clf, cst = safe_log(sid)
+    clf, cst, clnk = safe_log(sid)
+    if clnk:
+        continue
     if clf is None or cst is None:
+        if sid in ended_in_parent:
+            sys.stdout.write('\x01F %s\n\x01E 1\n\x01D %d\n' % (sid, now_sec))
         continue
     age = now - cst.st_mtime
     if age > gone_sec:
+        sys.stdout.write('\x01F %s\n\x01E 1\n\x01D %d\n' % (sid, now_sec))
         continue
     tail = read_tail_lines(clf, 65536)
-    pend = 0
-    bg_run = False
+    pend_tcs = []
+    bg_ids = set()
     last_type = ''
     last_has_tc = False
     last_err = False
@@ -418,33 +446,52 @@ for sid in cands:
         except Exception:
             continue
         rt = r.get('type') or ''
+        content = r.get('content') or ''
         if rt in ('USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'ERROR_MESSAGE'):
             kept.append(raw)
         if rt == 'USER_INPUT':
-            pend = 0
+            if '<USER_REQUEST>' not in content and '<SYSTEM_MESSAGE>' in content:
+                for did in bg_done_re.findall(content):
+                    bg_ids.discard(did)
+                continue
+            pend_tcs = []
             last_type = rt
             last_err = False
         elif rt == 'PLANNER_RESPONSE':
             tcs = r.get('tool_calls') or []
-            pend = len(tcs)
+            pend_tcs = list(tcs) if tcs else []
             last_type = rt
             last_has_tc = bool(tcs)
             last_err = (r.get('status') == 'ERROR') or bool((r.get('error') or '').strip())
         elif rt == 'GENERIC':
-            if pend > 0:
-                pend -= 1
-            if r.get('status') == 'RUNNING':
-                bg_run = True
+            tc = pend_tcs.pop(0) if pend_tcs else None
+            if r.get('status') == 'RUNNING' or 'Tool is running as a background task with task id:' in content:
+                m = bg_start_re.search(content)
+                if m:
+                    bg_ids.add(m.group(1).strip())
+                elif r.get('status') == 'RUNNING':
+                    bg_ids.add('run-%s' % r.get('step_index', 0))
+            for cid in bg_cancel_re.findall(content):
+                bg_ids.discard(cid)
+            if tc and (tc.get('name') or '') == 'manage_task':
+                args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+                if arg_str(args, 'Action', 'action').strip().lower() in ('kill', 'cancel', 'stop'):
+                    tid = arg_str(args, 'TaskId', 'task_id').strip()
+                    if tid:
+                        bg_ids.discard(tid)
             last_type = rt
+        elif rt == 'SYSTEM_MESSAGE':
+            for did in bg_done_re.findall(content):
+                bg_ids.discard(did)
         elif rt == 'ERROR_MESSAGE':
-            pend = 0
+            pend_tcs = []
             last_type = rt
             last_err = True
     ended = sid in ended_in_parent
     if not ended:
         if last_err and age > 30:
             ended = True
-        elif last_type == 'PLANNER_RESPONSE' and not last_has_tc and pend == 0 and not bg_run and age > 90:
+        elif last_type == 'PLANNER_RESPONSE' and not last_has_tc and len(pend_tcs) == 0 and len(bg_ids) == 0 and age > 90:
             ended = True
     sys.stdout.write('\x01F %s\n' % sid)
     role = (roles.get(sid) or '')[:200]
@@ -455,6 +502,8 @@ for sid in cands:
     if ts:
         sys.stdout.write('\x01T %s\n' % ts)
     sys.stdout.write('\x01E %s\n' % ('1' if ended else '0'))
+    if ended:
+        sys.stdout.write('\x01D %d\n' % now_sec)
     if det and not ended and told < detail_max:
         told += 1
         sel = kept[-8:]
@@ -488,6 +537,11 @@ for sid in cands:
 // titles from the parent parser and parsing active children's tail rows via
 // convo.NewAgy().
 func parseAgySubScan(out []byte, knownRoles map[string]string) []subScanAgent {
+	going, _ := parseAgySubScanDetailed(out, knownRoles)
+	return going
+}
+
+func parseAgySubScanDetailed(out []byte, knownRoles map[string]string) ([]subScanAgent, map[string]int64) {
 	var list []subScanAgent
 	var cur *subScanAgent
 	for _, l := range strings.Split(string(out), "\n") {
@@ -520,15 +574,28 @@ func parseAgySubScan(out []byte, knownRoles map[string]string) []subScanAgent {
 			if cur != nil {
 				cur.ended = v == "1"
 			}
+		case 'D':
+			if cur != nil {
+				if t, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && t > 0 && t < 1<<40 {
+					cur.endedUnix = t
+				}
+			}
 		case 'R':
 			if cur != nil {
 				cur.rows = append(append(cur.rows, v...), '\n')
 			}
 		}
 	}
+	var ended map[string]int64
 	going := list[:0]
 	for _, a := range list {
 		if a.ended {
+			if a.endedUnix > 0 {
+				if ended == nil {
+					ended = map[string]int64{}
+				}
+				ended[a.ID] = a.endedUnix
+			}
 			continue
 		}
 		if len(a.rows) > 0 {
@@ -537,7 +604,7 @@ func parseAgySubScan(out []byte, knownRoles map[string]string) []subScanAgent {
 		}
 		going = append(going, a)
 	}
-	return going
+	return going, ended
 }
 
 // subScanAgyNow parses the tail rows of an Antigravity subagent transcript to
@@ -573,24 +640,31 @@ type subScanSeen struct {
 // subScanCall is a scan under way, which others asking meanwhile wait for: each
 // holds one of the connection's few places, wanted for the keys pressed too.
 type subScanCall struct {
-	done chan struct{}
-	list []subScanAgent
-	err  error
+	done  chan struct{}
+	list  []subScanAgent
+	ended map[string]int64
+	err   error
 }
 
 type subScanEntry struct {
-	at   time.Time
-	list []subScanAgent
+	at    time.Time
+	list  []subScanAgent
+	ended map[string]int64
 }
 
 func (c *subScanSeen) get(key string, fresh time.Duration, now time.Time) ([]subScanAgent, bool) {
+	list, _, ok := c.getDetailed(key, fresh, now)
+	return list, ok
+}
+
+func (c *subScanSeen) getDetailed(key string, fresh time.Duration, now time.Time) ([]subScanAgent, map[string]int64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.seen[key]
 	if !ok || now.Sub(e.at) >= fresh {
-		return nil, false
+		return nil, nil, false
 	}
-	return e.list, true
+	return e.list, e.ended, true
 }
 
 // join: the scan under way for key, or a new one to make (true).
@@ -615,6 +689,10 @@ func (c *subScanSeen) leave(key string) {
 }
 
 func (c *subScanSeen) put(key string, list []subScanAgent, now time.Time) {
+	c.putDetailed(key, list, nil, now)
+}
+
+func (c *subScanSeen) putDetailed(key string, list []subScanAgent, ended map[string]int64, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.seen == nil {
@@ -625,7 +703,7 @@ func (c *subScanSeen) put(key string, list []subScanAgent, now time.Time) {
 			delete(c.seen, k)
 		}
 	}
-	c.seen[key] = subScanEntry{now, list}
+	c.seen[key] = subScanEntry{at: now, list: list, ended: ended}
 }
 
 func (c *subScanSeen) forget(sessID, root string) {
@@ -721,7 +799,19 @@ func (s *Server) apiConversationSubagents(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, map[string]any{"agents": []subScanAgent{}})
 			return
 		}
-		list, err = s.subScanAgy(r.Context(), sess, root, agySubs, detail)
+		var ended map[string]int64
+		list, ended, err = s.subScanAgy(r.Context(), sess, root, agySubs, detail)
+		if err == nil && len(ended) > 0 {
+			main.mu.Lock()
+			if main.log == root {
+				if ag, ok := main.parser.(*convo.Agy); ok {
+					for subID, endedUnix := range ended {
+						ag.ReconcileSubagentEnded(subID, endedUnix)
+					}
+				}
+			}
+			main.mu.Unlock()
+		}
 	} else {
 		list, err = s.subScan(r.Context(), sess, root, detail)
 	}
@@ -735,29 +825,34 @@ func (s *Server) apiConversationSubagents(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"agents": list})
 }
 
-func (s *Server) subScanAgy(ctx context.Context, sess *term.Session, root string, known []convo.AgySubagent, detail bool) ([]subScanAgent, error) {
+func (s *Server) subScanAgy(ctx context.Context, sess *term.Session, root string, known []convo.AgySubagent, detail bool) ([]subScanAgent, map[string]int64, error) {
 	key := root + "\x00" + strconv.FormatBool(detail) + "\x00" + sess.ID
 	now := time.Now()
-	if list, ok := s.subScans.get(key, subScanFresh[detail], now); ok {
-		return list, nil
+	if list, ended, ok := s.subScans.getDetailed(key, subScanFresh[detail], now); ok {
+		return list, ended, nil
 	}
 	c, first := s.subScans.join(key)
 	if first {
 		knownIDs := make([]string, 0, len(known))
 		knownRoles := make(map[string]string, len(known))
-		// Pass newest first (up to agySubScanMax) so older logs do not crowd out recent subagents.
-		for i := len(known) - 1; i >= 0 && len(knownIDs) < agySubScanMax; i-- {
+		// Pass only Alive subagents (newest first, up to agySubScanMax) so
+		// historical completed/killed subagents scrolled out of the 512 KiB tail
+		// are never resurrected, while retaining role titles for all known IDs.
+		for i := len(known) - 1; i >= 0; i-- {
 			id := strings.ToLower(strings.TrimSpace(known[i].ID))
-			if convoUUID.MatchString(id) {
+			if !convoUUID.MatchString(id) {
+				continue
+			}
+			if known[i].Title != "" && knownRoles[id] == "" {
+				knownRoles[id] = known[i].Title
+			}
+			if known[i].Alive && len(knownIDs) < agySubScanMax {
 				knownIDs = append(knownIDs, id)
-				if known[i].Title != "" {
-					knownRoles[id] = known[i].Title
-				}
 			}
 		}
 		go func() {
-			if list, ok := s.subScans.get(key, subScanFresh[detail], time.Now()); ok {
-				c.list = list
+			if list, ended, ok := s.subScans.getDetailed(key, subScanFresh[detail], time.Now()); ok {
+				c.list, c.ended = list, ended
 				s.subScans.leave(key)
 				close(c.done)
 				return
@@ -766,8 +861,8 @@ func (s *Server) subScanAgy(ctx context.Context, sess *term.Session, root string
 			defer cancel()
 			res, err := sshx.Exec(xctx, sess.Client(), agySubScanCommand(root, knownIDs, detail), subScanOutMax, sshx.ExecOptions{})
 			if err == nil {
-				c.list = parseAgySubScan(res.Out, knownRoles)
-				s.subScans.put(key, c.list, now)
+				c.list, c.ended = parseAgySubScanDetailed(res.Out, knownRoles)
+				s.subScans.putDetailed(key, c.list, c.ended, now)
 			} else {
 				s.recordCorraldHintSessionError(sess, HintOpStatus, err)
 			}
@@ -778,9 +873,9 @@ func (s *Server) subScanAgy(ctx context.Context, sess *term.Session, root string
 	}
 	select {
 	case <-c.done:
-		return c.list, c.err
+		return c.list, c.ended, c.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 }
 

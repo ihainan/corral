@@ -40,6 +40,10 @@ type Agy struct {
 	// orphans: leading GENERIC rows read before their PLANNER_RESPONSE (when
 	// reading from the tail of a long log), paired in Prepend.
 	orphans []agyRow
+	// sawTurn records whether this chunk has started a real turn (USER_INPUT
+	// with a human prompt, PLANNER_RESPONSE, or ERROR_MESSAGE) so Prepend knows
+	// whether unmatched trailing o.pending tool calls are still live.
+	sawTurn bool
 
 	// running: background tasks (run_command with status RUNNING) and native
 	// subagents (invoke_subagent / send_message) until a SYSTEM_MESSAGE or
@@ -269,13 +273,10 @@ func (c *Agy) trim() {
 }
 
 func (c *Agy) userInput(r agyRow) {
-	// A new user message starts a new turn; any stale unmatched tool calls
-	// from an interrupted turn should not pair with later results.
-	c.pending = nil
-	c.working, c.known = true, true
-
 	// Subagent/task wakeup notifications may arrive as source="USER" or
 	// type="USER_INPUT" wrapped in <SYSTEM_MESSAGE> without <USER_REQUEST>.
+	// Do NOT clear c.pending here: a wakeup may interleave between two parallel
+	// tool calls' GENERIC results in the same turn.
 	if !strings.Contains(r.Content, "<USER_REQUEST>") && strings.Contains(r.Content, "<SYSTEM_MESSAGE>") {
 		trimmed := strings.TrimSpace(r.Content)
 		if strings.HasPrefix(trimmed, "<SYSTEM_MESSAGE>") || strings.HasPrefix(trimmed, "The following is a <SYSTEM_MESSAGE>") {
@@ -283,6 +284,12 @@ func (c *Agy) userInput(r agyRow) {
 			return
 		}
 	}
+
+	// A new user message starts a new turn; any stale unmatched tool calls
+	// from an interrupted turn should not pair with later results.
+	c.pending = nil
+	c.sawTurn = true
+	c.working, c.known = true, true
 
 	text := agyExtractUserText(r.Content)
 	var parts []Part
@@ -314,6 +321,7 @@ func (c *Agy) userInput(r agyRow) {
 }
 
 func (c *Agy) plannerResponse(r agyRow) {
+	c.sawTurn = true
 	if r.Model != "" {
 		c.meta.Model = clip(r.Model, maxMeta)
 		if eff := agyEffortOfModel(r.Model); eff != "" {
@@ -502,6 +510,34 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 
 func (c *Agy) systemMessage(r agyRow) {
 	raw := r.Content
+	// Check subagent wakeup messages (`[Message] ... sender=<36-char-uuid>`,
+	// without `/`) BEFORE background command regex matching so a subagent reply
+	// quoting "Task id ... finished / Command exited with code 0" still ends
+	// the subagent cleanly instead of being misclassified as a shell task.
+	inner := agyExtractTag(raw, "SYSTEM_MESSAGE")
+	if inner != "" {
+		if subID := agyParseSubagentMessage(inner); subID != "" {
+			what := ""
+			if cur, ok := c.running[subID]; ok {
+				what = cur.What
+			}
+			what = firstNonEmpty(what, firstNonEmpty(c.subRoles[subID], subID))
+			c.endSubagent(subID, agySubEvent{step: r.StepIndex, at: r.CreatedAt, set: true})
+			ev := &Event{
+				Kind:   EventTask,
+				Task:   "agent",
+				Status: "completed",
+				Text:   clip(clean(what), maxTitle),
+			}
+			c.appendEntry(&Entry{
+				ID:    fmt.Sprintf("step-%d", r.StepIndex),
+				Role:  RoleNote,
+				Time:  clip(r.CreatedAt, 64),
+				Parts: []Part{{Kind: KindEvent, Event: ev}},
+			})
+			return
+		}
+	}
 	// Background task completion notification.
 	if id, status, code, summary := agyParseBgDone(raw); id != "" {
 		what := ""
@@ -524,30 +560,8 @@ func (c *Agy) systemMessage(r agyRow) {
 		})
 		return
 	}
-	// Other system wakeups (subagent/timer messages): keep concise notice if meaningful.
-	inner := agyExtractTag(raw, "SYSTEM_MESSAGE")
+	// Other system wakeups (timer/system notices): keep concise notice if meaningful.
 	if inner == "" {
-		return
-	}
-	if subID := agyParseSubagentMessage(inner); subID != "" {
-		what := ""
-		if cur, ok := c.running[subID]; ok {
-			what = cur.What
-		}
-		what = firstNonEmpty(what, firstNonEmpty(c.subRoles[subID], subID))
-		c.endSubagent(subID, agySubEvent{step: r.StepIndex, at: r.CreatedAt, set: true})
-		ev := &Event{
-			Kind:   EventTask,
-			Task:   "agent",
-			Status: "completed",
-			Text:   clip(clean(what), maxTitle),
-		}
-		c.appendEntry(&Entry{
-			ID:    fmt.Sprintf("step-%d", r.StepIndex),
-			Role:  RoleNote,
-			Time:  clip(r.CreatedAt, 64),
-			Parts: []Part{{Kind: KindEvent, Event: ev}},
-		})
 		return
 	}
 	line := firstLineOf(inner)
@@ -591,6 +605,7 @@ func (c *Agy) checkpoint(r agyRow) {
 
 func (c *Agy) errorMessage(r agyRow) {
 	c.pending = nil
+	c.sawTurn = true
 	c.working, c.known = false, true
 	msg := firstNonEmpty(strings.TrimSpace(r.Error), strings.TrimSpace(r.Content))
 	if msg == "" {
@@ -718,6 +733,41 @@ func (c *Agy) startSubagent(id, what, detail string, detailCut bool, at string, 
 	c.setGoing(id, "agent", what, detail, detailCut, "", at)
 }
 
+// ReconcileSubagentEnded clears a native subagent from Running() when a host
+// scan positively confirms the child transcript is terminated, errored, or
+// stale at endedUnix (host unix seconds). A small launch grace window (5s)
+// protects freshly dispatched or send_message-reactivated subagents from being
+// reaped before their child transcript is created/updated, and a subsequent
+// send_message at a higher step/timestamp still re-activates the subagent.
+func (c *Agy) ReconcileSubagentEnded(subID string, endedUnix int64) bool {
+	subID = strings.ToLower(strings.TrimSpace(subID))
+	if !isAgyUUID(subID) || endedUnix <= 0 {
+		return false
+	}
+	r, ok := c.running[subID]
+	if !ok || r.Kind != "agent" {
+		return false
+	}
+	startAt := c.subStart[subID].at
+	if startAt == "" {
+		startAt = r.Time
+	}
+	if startAt != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, startAt); err == nil {
+			if endedUnix < ts.Unix()+5 {
+				return false
+			}
+		}
+	}
+	endTS := time.Unix(endedUnix, 0).UTC().Format(time.RFC3339)
+	c.endSubagent(subID, agySubEvent{
+		step: c.subStart[subID].step,
+		at:   endTS,
+		set:  true,
+	})
+	return true
+}
+
 func (c *Agy) endSubagent(id string, ev agySubEvent) {
 	if !isAgyUUID(id) {
 		return
@@ -800,6 +850,17 @@ func (c *Agy) Prepend(other Parser) {
 		o.pending = o.pending[1:]
 		o.applyGeneric(p, r)
 	}
+	// If c has not started a newer turn yet (e.g. tail chunk only held the
+	// first GENERIC of a multi-tool PLANNER_RESPONSE), carry o's remaining
+	// unmatched pending tool calls forward so subsequent incremental GENERIC
+	// rows pair with them cleanly.
+	if !c.sawTurn && len(o.pending) > 0 {
+		c.pending = append(append([]agyPending(nil), o.pending...), c.pending...)
+		if len(c.pending) > maxAgyPending {
+			c.pending = c.pending[:maxAgyPending]
+		}
+	}
+	c.sawTurn = c.sawTurn || o.sawTurn
 	// Keep o's own leading orphans for an even older chunk.
 	if len(o.orphans) > 0 {
 		c.orphans = append(append([]agyRow(nil), o.orphans...), c.orphans...)

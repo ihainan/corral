@@ -38,7 +38,7 @@ import { ChangesView, type ChangesAgainst, type ChangesReviewSend } from './chan
 import { SideQuestion } from './sideQuestion'
 import { Dock, dockKept, keepDock, shouldConfirmDockClose, type DockSink, type DockTab, type FilesAsk } from './dock'
 import { useSubConvo } from './subagent'
-import { useSubScan, type SubScanAgent } from './subscan'
+import { advanceSubagentTrail, supportsSubScan, useSubScan, type SubScanAgent } from './subscan'
 import { deduplicateSubagentTools, isPureSubagentWorkGroup, isSubagentDispatchTool, isSubBatchExpanded, setSubBatchExpanded, subBatchExpandKey, summarizeDispatchedSubagents } from './subagentSummary'
 import { NEW_AGENT } from './newAgent'
 import { Code } from './Code'
@@ -2740,7 +2740,7 @@ export function ConversationView({
   const canSplitNow = !!lineageBar?.canSplit && (viewW === 0 || viewW >= SPLIT_MIN_W)
   const waitingChildren = selectWaitingConfirmedChildren(lineageChildren)
   const subSummaryCtx = useMemo(
-    () => ({ running: runningItems, scanOf: active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined, scope: convo.of }),
+    () => ({ running: runningItems, scanOf: active && supportsSubScan(convo.bind?.agent) ? convo.of : undefined, scope: convo.of }),
     [runningItems, active, convo.bind?.agent, convo.of],
   )
   const suppressOwner = useId()
@@ -3465,7 +3465,7 @@ export function ConversationView({
             )}
             {showRunning && (
               <RunningWork
-                scanOf={active && (!convo.bind?.agent || convo.bind.agent === 'claude') ? convo.of : undefined}
+                scanOf={active && supportsSubScan(convo.bind?.agent) ? convo.of : undefined}
                 items={runningItems}
                 waiting={waitingOn}
                 openCmd={openCmd}
@@ -3709,9 +3709,13 @@ export function ConversationView({
           of={convo.of}
           sub={subs[subs.length - 1]}
           depth={subs.length}
+          ancestors={[
+            ...(convo.bind?.session ? [convo.bind.session.toLowerCase()] : []),
+            ...subs.map((x) => x.agent.toLowerCase()),
+          ]}
           live={(a) => runningItems.some((r) => r.kind === 'agent' && r.id === a) || !!agent?.tasks?.some((x) => x.kind === 'agent' && x.id === a) /* (one whose sending is before what the view read of its log: as the side list has it — review of 11-25) */}
           nav={subs.length === 1 ? workNav(subs[0].agent) : undefined}
-          onOpen={(s) => setSubs((cur) => [...(cur ?? []), s])}
+          onOpen={(s) => setSubs((cur) => advanceSubagentTrail(cur, s, convo.bind?.session))}
           onBack={() => setSubs((cur) => (cur && cur.length > 1 ? cur.slice(0, -1) : null))}
           onClose={() => setSubs(null)}
           active={active}
@@ -4010,6 +4014,7 @@ function RunningStatusBar({
 
 // What a subagent does now, and how much it has in hand, as the list opened says.
 const scanNow = (a?: SubScanAgent) => (a?.tool ? (a.tool.done ? t('convo.live.thinking') : liveText(a.tool)) : '')
+const scanModel = (a?: SubScanAgent) => (a?.model ? shortModelName(a.model) : '')
 const scanTokens = (a?: SubScanAgent) => (a?.tokens ? t('convo.bgTokens', { n: tokens(a.tokens) }) : '')
 
 function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, readOnlySubHint, open: openProp, onOpenChange }: { scanOf?: string; items: ConvoRunning[]; waiting?: number; openSub?: (s: Sub) => void; openCmd?: (r: ConvoRunning) => void; subsOk?: boolean; readOnlySubHint?: string; open?: boolean; onOpenChange?: (open: boolean) => void }) {
@@ -4049,7 +4054,7 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
   const hintOf = (r: ConvoRunning) => t(r.kind === 'agent' ? 'sub.open' : 'convo.bgDetails')
   const staticHintOf = (r: ConvoRunning) => (r.kind === 'agent' && !openSub ? readOnlySubHint : undefined)
   const labelOf = (r: ConvoRunning) => r.what || t(r.kind === 'agent' ? 'convo.bgAgent' : 'convo.bgCmd')
-  const figures = (a: SubScanAgent | undefined, ts?: string) => [scanTokens(a), since(ts)].filter(Boolean).join(' · ')
+  const figures = (a: SubScanAgent | undefined, ts?: string) => [scanModel(a), scanTokens(a), since(ts)].filter(Boolean).join(' · ')
   const toggle = many && (
     <button type="button" className="convo-running-more" aria-expanded={open} onClick={() => setOpen(!open)}>
       <span>{t(open ? 'convo.bgLess' : 'convo.bgAll', { n: items.length + nested.length })}</span>
@@ -9519,7 +9524,7 @@ const isSubId = (id: string) => /^[a-z0-9]{6,40}$/.test(id) || /^[0-9a-f]{8}-[0-
 // read only: what it was asked, what it did and answered. Read when shown;
 // again while it is known to go on. One sent off by it opens here in turn
 // (back: to the one that sent it).
-function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, copy, renderAsk }: { of: string; sub: Sub; depth: number; live: (agent: string) => boolean; nav?: WorkNav; onOpen: (s: Sub) => void; onBack: () => void; onClose: () => void; active: boolean; copy: (s: string) => void; renderAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode }) {
+function SubPanel({ of, sub, depth, ancestors, live, nav, onOpen, onBack, onClose, active, copy, renderAsk }: { of: string; sub: Sub; depth: number; ancestors?: readonly string[]; live: (agent: string) => boolean; nav?: WorkNav; onOpen: (s: Sub) => void; onBack: () => void; onClose: () => void; active: boolean; copy: (s: string) => void; renderAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode }) {
   const [sessionId, pane = ''] = of.split(' ')
   const isCli = !!sub.cli
   const cliNestedHint = isCli ? t('sub.cliNestedReadOnly') : undefined
@@ -9553,9 +9558,11 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   const { steps, report } = useMemo(() => subReport(c.entries), [c.entries])
   const list = useMemo(() => items(steps, going, going, { agent: isCli ? sub.cli : 'claude' }), [steps, going, isCli, sub.cli])
   const subPanelSummaryCtx = useMemo(() => ({ running: c.running, scanOf: undefined, scope: `${of}:${sub.agent}` }), [c.running, of, sub.agent])
+  const ancestorsKey = (ancestors ?? []).join('\0')
   const subConvoLinkCtx = useMemo(
-    () => (isCli || !onOpen ? undefined : { openSub: onOpen, selfId: sub.agent.toLowerCase() }),
-    [isCli, onOpen, sub.agent],
+    () => (isCli || !onOpen ? undefined : { openSub: onOpen, selfId: sub.agent.toLowerCase(), ancestorIds: ancestors }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isCli, onOpen, sub.agent, ancestorsKey],
   )
   // (How it stands now, while it goes on: read off its log with the others': subscan.ts — native Claude subagents only.)
   const scanned = useSubScan(active && !isCli ? of : undefined, going, true).find((a) => a.id === sub.agent)
@@ -9614,6 +9621,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
   const cliEyebrow = isCli ? t('sub.cliReadOnly', { cli: agentName(sub.cli) }) : ''
   const cliSince = isCli && sub.since ? since(new Date(sub.since).toISOString()) : ''
   const kindLabel = formatWorkPanelKindLabel(isCli ? cliEyebrow : t('sub.kind'), nav, t)
+  const modelLabel = !isCli && scanned?.model ? shortModelName(scanned.model) : ''
   const stateLabel =
     going || report || isCli
       ? going
@@ -9622,7 +9630,7 @@ function SubPanel({ of, sub, depth, live, nav, onOpen, onBack, onClose, active, 
           ? t('sub.cliEnded')
           : t('sub.handedBack')
       : ''
-  const subMeta = [kindLabel, stateLabel].filter(Boolean).join(' · ')
+  const subMeta = [kindLabel, modelLabel, stateLabel].filter(Boolean).join(' · ')
   return (
     <aside className={'convo-panel convo-sub' + (isCli ? ' is-cli' : '')} data-bg-cli={sub.cli || undefined} aria-label={t('sub.title')} tabIndex={-1} ref={panel}>
       <ReadOnlyPanelHead
@@ -10662,6 +10670,7 @@ function SubagentBatch({
             const canOpen = !!(item.agentId && openSub)
             const meta = item.isRunning
               ? [
+                  item.model ? shortModelName(item.model) : '',
                   item.tokens ? t('convo.bgTokens', { n: tokens(item.tokens) }) : '',
                   item.runningDurationMs !== undefined ? duration(item.runningDurationMs) : '',
                 ]

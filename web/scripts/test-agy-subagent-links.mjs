@@ -93,6 +93,15 @@ const markdownUrl = loadTs(
 const { Markdown, ConvoLinkOpenContext } = await import(markdownUrl)
 assert.equal(typeof ConvoLinkOpenContext, 'object', 'ConvoLinkOpenContext must be exported from markdown.tsx')
 
+const apiStubUrl = `data:text/javascript;base64,${Buffer.from('export async function api() { return { agents: [] } }').toString('base64')}`
+const subscanUrl = loadTs('../src/terminal/subscan.ts', {
+  react: reactStubUrl,
+  '../api': apiStubUrl,
+})
+const subagentSummaryUrl = loadTs('../src/terminal/subagentSummary.ts')
+const { supportsSubScan, advanceSubagentTrail } = await import(subscanUrl)
+const { summarizeDispatchedSubagents } = await import(subagentSummaryUrl)
+
 // Walk a React element tree, invoking function components with a minimal
 // context/hook runner so we can directly click rendered `<button>` elements
 // without needing a full DOM environment.
@@ -226,6 +235,75 @@ const selfUUID = '99999999-8888-4777-8666-555555555555'
   assert.match(html, /<span[^>]*class="md-convo-link is-static"[^>]*>Self<\/span>/)
   assert.equal(collectButtons(tree).length, 0)
   assert.equal(calls.length, 0)
+}
+
+// 6. P2-6: Ancestor cycle guard in ConvoLinkOpenContext AND advanceSubagentTrail.
+{
+  const subA = '11111111-2222-4333-8444-555555555501'
+  const subB = '11111111-2222-4333-8444-555555555502'
+  const subC = '11111111-2222-4333-8444-555555555503'
+  const calls = []
+  const text = `回到 [Main](conversation://${selfUUID}) 或 [SubA](conversation://${subA.toUpperCase()}) 不可循环，但 [SubC](conversation://${subC}) 可打开。`
+  const tree = React.createElement(
+    ConvoLinkOpenContext.Provider,
+    { value: { openSub: (arg) => calls.push(arg), selfId: subB, ancestorIds: [selfUUID, subA, subB] } },
+    React.createElement(Markdown, { text }),
+  )
+  const html = renderToStaticMarkup(tree)
+  assert.match(html, new RegExp(`<span[^>]*class="md-convo-link is-static"[^>]*data-convo-agent="${selfUUID}"[^>]*>Main</span>`))
+  assert.match(html, new RegExp(`<span[^>]*class="md-convo-link is-static"[^>]*data-convo-agent="${subA}"[^>]*>SubA</span>`))
+  assert.match(html, new RegExp(`<button[^>]*class="md-convo-link"[^>]*data-convo-agent="${subC}"[^>]*>SubC</button>`))
+  const buttons = collectButtons(tree)
+  assert.equal(buttons.length, 1, 'only fresh child SubC should be clickable')
+  buttons[0].onClick()
+  assert.deepEqual(calls, [{ agent: subC, title: 'SubC' }])
+
+  // advanceSubagentTrail rewinds on ancestor hit, closes on main hit, and pushes fresh child.
+  const trailAB = [
+    { agent: subA, title: 'SubA' },
+    { agent: subB, title: 'SubB' },
+  ]
+  assert.deepEqual(advanceSubagentTrail(trailAB, { agent: subA.toUpperCase(), title: 'SubA' }, selfUUID), [
+    { agent: subA, title: 'SubA' },
+  ])
+  assert.equal(advanceSubagentTrail(trailAB, { agent: selfUUID, title: 'Main' }, selfUUID), null)
+  assert.deepEqual(advanceSubagentTrail(trailAB, { agent: subC, title: 'SubC' }, selfUUID), [
+    { agent: subA, title: 'SubA' },
+    { agent: subB, title: 'SubB' },
+    { agent: subC, title: 'SubC' },
+  ])
+}
+
+// 7. P1-2: agy enables useSubScan (supportsSubScan) and SubBatch summary surfaces scan.model.
+{
+  assert.equal(supportsSubScan('agy'), true)
+  assert.equal(supportsSubScan('claude'), true)
+  assert.equal(supportsSubScan(undefined), true)
+  assert.equal(supportsSubScan('codex'), false)
+
+  // Static check that Conversation.tsx wires supportsSubScan for both subSummaryCtx and RunningWork.
+  const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+  const matches = convoSrc.match(/supportsSubScan\(convo\.bind\?\.agent\)/g) ?? []
+  assert.ok(matches.length >= 2, `expected supportsSubScan(convo.bind?.agent) in at least 2 scanOf sites, found ${matches.length}`)
+
+  const subA = '11111111-2222-4333-8444-555555555511'
+  const subB = '11111111-2222-4333-8444-555555555512'
+  const nowIso = new Date().toISOString()
+  const sum = summarizeDispatchedSubagents(
+    [
+      { id: 't1', name: 'Agent', title: 'Neon Worker', agent_id: subA, done: true, result: 'Created the following subagent:\n{}' },
+      { id: 't2', name: 'Agent', title: 'Carbon Worker', agent_id: subB, done: true, result: 'Done cleanly' },
+    ],
+    {
+      running: [{ id: subA, what: 'Neon Worker', kind: 'agent', ts: nowIso }],
+      scanned: [{ id: subA, what: 'Neon Worker', model: 'gemini-4-neon-high', tokens: 12000 }],
+      now: Date.now() + 5000,
+    },
+  )
+  assert.ok(sum, 'expected summary for 2 dispatched subagents')
+  assert.equal(sum.items[0].model, 'gemini-4-neon-high')
+  assert.equal(sum.items[0].tokens, 12000)
+  assert.equal(sum.items[1].resultLine, 'Done cleanly')
 }
 
 console.log('test-agy-subagent-links: all assertions passed')

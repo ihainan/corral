@@ -260,10 +260,26 @@ export interface ConvoLinkOpenTarget {
 export interface ConvoLinkContextValue {
   openSub?: (target: ConvoLinkOpenTarget) => void
   selfId?: string
+  ancestorIds?: readonly string[] | ReadonlySet<string>
 }
 export const ConvoLinkOpenContext = createContext<
   ConvoLinkContextValue | ((target: ConvoLinkOpenTarget) => void) | undefined
 >(undefined)
+
+function hasAncestorId(ancestors: readonly string[] | ReadonlySet<string> | undefined, target: string): boolean {
+  if (!ancestors) return false
+  if (ancestors instanceof Set) {
+    if (ancestors.has(target)) return true
+    for (const id of ancestors) {
+      if (id.toLowerCase() === target) return true
+    }
+    return false
+  }
+  for (const id of ancestors) {
+    if (id.toLowerCase() === target) return true
+  }
+  return false
+}
 
 function stripInlineFormatting(s: string): string {
   return s
@@ -281,8 +297,10 @@ function ConvoLink({ label, agentId }: { label: string; agentId: string }) {
   const hlQuery = useContext(HighlightQueryOf)
   const openSub = typeof ctx === 'function' ? ctx : ctx?.openSub
   const selfId = typeof ctx === 'function' ? undefined : ctx?.selfId?.toLowerCase()
+  const ancestorIds = typeof ctx === 'function' ? undefined : ctx?.ancestorIds
   const plainLabel = stripInlineFormatting(label) || label
-  const canOpen = !!openSub && (!selfId || selfId !== agentId)
+  const isCycle = (!!selfId && selfId === agentId) || hasAncestorId(ancestorIds, agentId)
+  const canOpen = !!openSub && !isCycle
   const base = canOpen ? (
     <button
       type="button"
