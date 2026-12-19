@@ -66,6 +66,8 @@ interface Screen {
   approval_readonly?: boolean
   approval_readonly_reason?: string
   approval_summary?: ReadonlyApprovalSummary | null
+  screen_not_ready?: boolean
+  screen_not_ready_reason?: string
 }
 
 // folds: the screen may go behind a button, its choices all there is to
@@ -1475,14 +1477,15 @@ export function InlineReply({
     !readonlyApproval &&
     !!screen &&
     !structured &&
-    !block &&
-    !cx &&
-    !dv &&
-    !folds(screen) &&
     !failed &&
     sent === null &&
-    opts.length === 0 &&
-    !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|esc back|\^c quit|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter continue|enter submit|esc dismiss/i.test(screen.text)
+    (screen.screen_not_ready === true ||
+      (!block &&
+        !cx &&
+        !dv &&
+        !folds(screen) &&
+        opts.length === 0 &&
+        !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|esc back|\^c quit|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter continue|enter submit|esc dismiss/i.test(screen.text)))
   const [paintGaveUp, setPaintGaveUp] = useState(false)
   const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   useEffect(() => {

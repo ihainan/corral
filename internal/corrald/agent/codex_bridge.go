@@ -1383,11 +1383,16 @@ func (c *codexSocketClient) handleCommandApproval(ws *websocket.Conn, connGen ui
 		return c.sendServerResponse(ws, connGen, rawID, map[string]any{"decision": dec})
 	}
 
+	callID := p.ItemID
+	if callID == "" {
+		callID = p.ApprovalID
+	}
 	c.registerExternalRequest(ws, connGen, proto.PermissionRequestInfo{
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		CWD:         p.CWD,
+		ToolUseID:   callID,
 		ToolName:    proto.CodexToolCommand,
 		ToolInput:   toolInput,
 	}, c.externalKey(p.ThreadID, reqKey), 0, validate, respond)
@@ -1442,6 +1447,7 @@ func (c *codexSocketClient) handleFileChangeApproval(ws *websocket.Conn, connGen
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
+		ToolUseID:   p.ItemID,
 		ToolName:    proto.CodexToolFileChange,
 		ToolInput:   toolInput,
 	}, c.externalKey(p.ThreadID, reqKey), 0, validate, respond)
@@ -1631,6 +1637,7 @@ func (c *codexSocketClient) handleToolUserInput(ws *websocket.Conn, connGen uint
 		AgentKind:   proto.PermissionAgentCodex,
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
+		ToolUseID:   p.ItemID,
 		ToolName:    proto.CodexToolQuestion,
 		ToolInput:   toolInput,
 	}, c.externalKey(p.ThreadID, reqKey), ttl, validate, respond)
@@ -1703,6 +1710,7 @@ func (c *codexSocketClient) handlePermissionsApproval(ws *websocket.Conn, connGe
 		LaunchToken: launchTok,
 		SessionID:   strings.ToLower(strings.TrimSpace(p.ThreadID)),
 		CWD:         p.CWD,
+		ToolUseID:   p.ItemID,
 		ToolName:    proto.CodexToolPermissions,
 		ToolInput:   toolInput,
 	}, c.externalKey(p.ThreadID, reqKey), 0, validate, respond)

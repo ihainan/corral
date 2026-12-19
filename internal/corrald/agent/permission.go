@@ -202,7 +202,13 @@ func validatePermissionRegisterParams(params proto.PermissionRegisterParams) (pr
 	cwd := strings.TrimSpace(params.CWD)
 	promptID := strings.TrimSpace(params.PromptID)
 	permMode := strings.TrimSpace(params.PermissionMode)
-	toolUseID := strings.TrimSpace(params.ToolUseID)
+	toolUseID := params.ToolUseID
+	if strings.TrimSpace(toolUseID) == "" {
+		toolUseID = ""
+	}
+	if hasPermControlChar(toolUseID) {
+		return proto.PermissionRegisterParams{}, "invalid_tool_use_id"
+	}
 	if len(sessionID) > maxPermMetadataBytes ||
 		len(transcriptPath) > maxPermMetadataBytes ||
 		len(cwd) > maxPermMetadataBytes ||

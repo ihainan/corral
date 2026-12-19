@@ -228,14 +228,17 @@ export function receiptMatchesActivePrompt(
 
 // Strict boundary for structured RPC approval cards: requires exact session_id,
 // non-empty pane, non-empty agent_session, non-legacy evidence, and verbatim
-// instance_id === requestId.
+// instance_id matching either requestId or the native toolUseId / call_id.
 export function receiptMatchesStructuredRequest(
   receipt: PushApprovalReceipt | null | undefined,
-  ctx: { sessionId: string; pane?: string; agentSession?: string; requestId: string },
+  ctx: { sessionId: string; pane?: string; agentSession?: string; requestId: string; toolUseId?: string },
 ): boolean {
   if (!receipt || !ctx.requestId || receipt.evidence_source === 'legacy') return false
   if (!receiptMatchesConversation(receipt, ctx)) return false
-  return (receipt.instance_id ?? '') === ctx.requestId
+  const got = receipt.instance_id ?? ''
+  if (got === ctx.requestId) return true
+  if (ctx.toolUseId && got === ctx.toolUseId) return true
+  return false
 }
 
 export function formatReceiptWhen(

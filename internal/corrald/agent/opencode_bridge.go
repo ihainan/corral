@@ -1529,6 +1529,7 @@ func (b *OpenCodeBridge) registerPermission(conn *ocConnHandle, req ocPermission
 		AgentKind: proto.PermissionAgentOpenCode,
 		Kind:      proto.PermissionKindPermission,
 		SessionID: req.SessionID,
+		ToolUseID: req.ID,
 		ToolName:  sanitizeOpenCodeAction(req.Action),
 		ToolInput: json.RawMessage(payloadBytes),
 	}
@@ -1582,6 +1583,7 @@ func (b *OpenCodeBridge) registerForm(conn *ocConnHandle, form ocFormInfo) strin
 		AgentKind: proto.PermissionAgentOpenCode,
 		Kind:      proto.PermissionKindForm,
 		SessionID: form.SessionID,
+		ToolUseID: form.ID,
 		ToolName:  ocFormToolName,
 		ToolInput: json.RawMessage(payloadBytes),
 	}

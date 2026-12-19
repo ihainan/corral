@@ -89,6 +89,7 @@ type gatedReq struct {
 	PromptKind        string                                                 // optional parsed PromptKind for sem: verification
 	PromptTool        string                                                 // optional parsed ToolName for sem: verification
 	RefusalOut        **gatedRefusalMeta                                     // optional out-parameter receiving structured corrald refusal evidence
+	LogCursorOut      **proto.PaneSendLogCursor                              // optional out-parameter receiving host-snapshotted pre-send log cursor from corrald
 	ForceSSH          bool                                                   // force SSH fallback path (e.g. when host corrald lacks clipped semantic support)
 	VerifyFinalScreen func(ctx context.Context, raw []byte) *sshFinalRefusal // optional final-screen instance verifier before pressing Enter on SSH fallback
 }
@@ -123,6 +124,31 @@ func (s *Server) corraldSupportsSemanticGateFor(sess *term.Session, clipped bool
 		return false
 	}
 	if clipped && !hello.HasFeature(proto.FeatureReplySemanticGateClipped) {
+		return false
+	}
+	if sess.CurrentPersistence() == "tmux" {
+		if !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
+			return false
+		}
+		bound := tmuxTargetOf(sess)
+		customSock := (bound.SocketPath != "" && !isDefaultTmuxSocketPath(bound.SocketPath)) || sess.CurrentTmuxSocket() != ""
+		if customSock && !hello.HasFeature(proto.FeatureTmuxCustomSocket) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) corraldSupportsCallGate(sess *term.Session) bool {
+	if s == nil || sess == nil || sess.HostID <= 0 {
+		return false
+	}
+	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "pane.answer")
+	if !ok || cl == nil || cl.Closed() {
+		return false
+	}
+	hello := cl.LastHello()
+	if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) {
 		return false
 	}
 	if sess.CurrentPersistence() == "tmux" {
@@ -182,6 +208,7 @@ func gatedCapName(gate string) string {
 	case strings.HasPrefix(gate, "reply:"),
 		strings.HasPrefix(gate, "replycd:"),
 		strings.HasPrefix(gate, "sem:"),
+		strings.HasPrefix(gate, "call:"),
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "areply:"),
@@ -327,6 +354,11 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					}
 					return nil, err
 				}
+			}
+		} else if req.VerifyFinalScreen != nil && strings.EqualFold(req.Agent, "codex") && s.screenMatchV2On() {
+			cand := claudeHostInstance{ID: req.InstanceID, LogPath: req.LogPath}
+			if cand.valid() {
+				hostInst = cand
 			}
 		}
 		isEnterReply := lenSpec == "keys" && isReplyGate(req.Gate) && keysHasEnter(req.Keys)
@@ -715,12 +747,13 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	// non-sem: gate (e.g. Claude fallback reply when sem: was unavailable or
 	// custom-socket corrald lacks sem:), NEVER drop VerifyFinalScreen by
 	// handing the reply: gate to corrald; run sshFallback() instead.
-	if !strings.HasPrefix(req.Gate, "sem:") && (req.ForceSSH || req.VerifyFinalScreen != nil) {
+	isCallGate := strings.HasPrefix(req.Gate, "call:")
+	if !strings.HasPrefix(req.Gate, "sem:") && !isCallGate && (req.ForceSSH || req.VerifyFinalScreen != nil) {
 		return sshFallback()
 	}
 
 	if s == nil || sess == nil || sess.HostID <= 0 {
-		if strings.HasPrefix(req.Gate, "sem:") {
+		if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 			return corraldDone(nil, &sshx.ExitError{Status: 11})
 		}
 		return sshFallback()
@@ -732,10 +765,17 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		if s.corrald != nil {
 			s.corrald.MaybeRetryPendingCleanup(sess.OwnerID, sess.HostID, "", sess.Client())
 		}
-		if strings.HasPrefix(req.Gate, "sem:") {
+		if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 			return corraldDone(nil, &sshx.ExitError{Status: 11})
 		}
 		return sshFallback()
+	}
+
+	if isCallGate {
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) {
+			return corraldDone(nil, &sshx.ExitError{Status: 11})
+		}
 	}
 
 	if strings.HasPrefix(req.Gate, "sem:") {
@@ -755,7 +795,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	// fully verified SSH path (which runs convo.PressMenuDigitFor /
 	// convo.PressMenuEnterFor with atomic host gating) rather than skipping
 	// those checks.
-	if lenSpec == "keys" && isReplyGate(req.Gate) && (convo.IsMenuDigitKeys(req.Keys) || keysHasEnter(req.Keys)) {
+	if !isCallGate && lenSpec == "keys" && isReplyGate(req.Gate) && (convo.IsMenuDigitKeys(req.Keys) || keysHasEnter(req.Keys)) {
 		hello := cl.LastHello()
 		if hello == nil || !hello.HasFeature(proto.FeatureReplyMenuVerify) {
 			return sshFallback()
@@ -791,8 +831,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		customSock := (tmuxTarget.SocketPath != "" && !isDefaultTmuxSocketPath(tmuxTarget.SocketPath)) || sess.CurrentTmuxSocket() != ""
 		if customSock {
 			if hello == nil || !hello.HasFeature(proto.FeatureTmuxCustomSocket) {
-				if strings.HasPrefix(req.Gate, "sem:") {
-					return corraldDone(nil, &sshx.ExitError{Status: 11}) // (the SSH path has no semantic gate)
+				if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
+					return corraldDone(nil, &sshx.ExitError{Status: 11}) // (the SSH path has no semantic/call gate)
 				}
 				return sshFallback()
 			}
@@ -802,7 +842,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 		}
 		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
-			if strings.HasPrefix(req.Gate, "sem:") {
+			if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 				return corraldDone(nil, &sshx.ExitError{Status: 11})
 			}
 			return sshFallback()
@@ -860,6 +900,9 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			if req.RefusalOut != nil {
 				*req.RefusalOut = refusalMetaFromPaneSend(res)
+			}
+			if req.LogCursorOut != nil && res.LogCursor != nil {
+				*req.LogCursorOut = res.LogCursor
 			}
 			out := res.Out
 			if len(out) > maxOut {
@@ -929,7 +972,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					if s.corrald != nil {
 						s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
 					}
-					if strings.HasPrefix(req.Gate, "sem:") {
+					if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 						return corraldDone(nil, &sshx.ExitError{Status: 11})
 					}
 					return sshFallback()
@@ -955,7 +998,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			if s.corrald != nil {
 				s.corrald.ReportCapFailure(sess.HostID, cl, capName, err)
 			}
-			if strings.HasPrefix(req.Gate, "sem:") {
+			if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
 				return corraldDone(nil, &sshx.ExitError{Status: 11})
 			}
 			return sshFallback()

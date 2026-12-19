@@ -81,6 +81,8 @@ var (
 		"codex_plan_bad_tail":                      {},
 		"plan_bad_options":                         {},
 		"plan_bad_tail":                            {},
+		"missing_call_id":                          {},
+		"ambiguous_call_id":                        {},
 	}
 )
 
@@ -126,9 +128,64 @@ func screenFallbackRuleDesc(rule string) (zh, en string) {
 		return "计划确认界面的编号选项不完整或格式异常", "Plan confirmation options are incomplete or malformed"
 	case "plan_bad_tail":
 		return "计划确认界面底部出现无法识别的内容", "Unexpected content appeared below the plan confirmation menu"
+	case "missing_call_id":
+		return "屏幕出现交互提示但日志中无匹配调用编号，已降级为终端处理", "Ready dialog has no matching pending call ID in session log; degraded to terminal-only"
+	case "ambiguous_call_id":
+		return "日志中存在多个并发待决调用且无法唯一区分，已降级为终端处理", "Multiple concurrent pending calls in session log could not be uniquely disambiguated; degraded to terminal-only"
 	default:
 		return "其他未归类的识别失败原因", "Other unrecognized parser failure"
 	}
+}
+
+// recordV2ScreenFallback records a redacted, structural-shape-only diagnostic
+// in screen_fallbacks whenever v2 call-ID binding degrades a ready dialog to
+// read-only terminal-only mode (missing_call_id / ambiguous_call_id). Raw
+// screen text is never stored or logged.
+func (s *Server) recordV2ScreenFallback(userID, hostID int64, hostName, agent, rule, rawScreen string) {
+	if s == nil || s.store == nil || s.closed.Load() {
+		return
+	}
+	ag := strings.ToLower(strings.TrimSpace(agent))
+	if _, ok := knownFallbackAgents[ag]; !ok {
+		ag = "unknown"
+	}
+	if _, ok := knownFallbackRules[rule]; !ok {
+		rule = "other"
+	}
+	plain := screenFallbackSGRRe.ReplaceAllString(strings.ReplaceAll(rawScreen, "\r", ""), "")
+	rawLines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	linesCount := len(rawLines)
+	if linesCount > 10000 {
+		linesCount = 10000
+	}
+	start := 0
+	if len(rawLines) > screenFallbackMaxShapes {
+		start = len(rawLines) - screenFallbackMaxShapes
+	}
+	shapes := make([]string, 0, len(rawLines)-start)
+	for _, l := range rawLines[start:] {
+		shapes = append(shapes, foldShapeLine(l))
+	}
+	shapes, failShape, failIndex := collapseGraphicRegions(shapes, "", -1)
+	shapeHash := screenFallbackShapeHash(ag, rule, failShape, shapes)
+	now := s.screenFallbacks.now()
+	if hostName != "" {
+		hostName = truncateUTF8Bytes(redactRefusalText(strings.TrimSpace(hostName)), 255)
+	}
+	s.enqueueScreenFallback(screenFallbackEvent{
+		shapeHash: shapeHash,
+		agent:     ag,
+		rule:      rule,
+		failLine:  -1,
+		failIndex: failIndex,
+		failShape: failShape,
+		shapes:    shapes,
+		lines:     linesCount,
+		userID:    userID,
+		hostID:    hostID,
+		hostName:  hostName,
+		at:        now,
+	})
 }
 
 type screenFallbackReq struct {

@@ -251,8 +251,8 @@ export function StructuredPermissionCard({
   onDoneRef.current = onDone
   const onReceiptConfirmedRef = useRef(onReceiptConfirmed)
   onReceiptConfirmedRef.current = onReceiptConfirmed
-  const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id })
-  liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id }
+  const liveReceiptCtxRef = useRef({ sessionId, pane, agentSession, requestId: request.id, toolUseId: request.tool_use_id })
+  liveReceiptCtxRef.current = { sessionId, pane, agentSession, requestId: request.id, toolUseId: request.tool_use_id }
 
   const markResolved = (statusText: string, warn = false) => {
     const at = Date.now()
@@ -300,6 +300,7 @@ export function StructuredPermissionCard({
       pane,
       agentSession,
       requestId: request.id,
+      toolUseId: request.tool_use_id,
     })
       ? receipt
       : null
@@ -310,6 +311,7 @@ export function StructuredPermissionCard({
       pane,
       agentSession,
       requestId: request.id,
+      toolUseId: request.tool_use_id,
     })
       ? externalReceipt
       : null
@@ -894,8 +896,8 @@ export function StructuredPermissionStack({
   onDone?: (requestId: string, resolvedBy?: string, ctx?: { sessionId: string; pane?: string; agentSession?: string }) => void
 }) {
   if (requests.length === 0) return null
-  const receiptFor = (id: string) =>
-    receipts?.find((r) => receiptMatchesStructuredRequest(r, { sessionId, pane, agentSession, requestId: id })) ?? null
+  const receiptFor = (req: ConvoPermissionRequest) =>
+    receipts?.find((r) => receiptMatchesStructuredRequest(r, { sessionId, pane, agentSession, requestId: req.id, toolUseId: req.tool_use_id })) ?? null
   const cardKey = (id: string) => `${sessionId}:${pane ?? ''}:${agentSession ?? ''}:${id}`
   const doneCtx = { sessionId, pane, agentSession }
   // Always use the same wrapper tree for 1 or N cards so adding/removing sibling
@@ -909,7 +911,7 @@ export function StructuredPermissionStack({
           pane={pane}
           agentSession={agentSession}
           request={req}
-          externalReceipt={receiptFor(req.id)}
+          externalReceipt={receiptFor(req)}
           latestEntryMs={latestEntryMs}
           agentRunning={agentRunning}
           onReceiptConfirmed={onReceiptConfirmed}

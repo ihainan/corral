@@ -94,6 +94,126 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	if s.screenMatchV2On() && (agent == "claude" || agent == "codex") {
+		if agent == "claude" {
+			if s.corraldNeedsOwnDraftUpdate(sess) {
+				resp["own_draft_corrald_outdated"] = true
+			}
+			if s.corraldSemanticNeedsOwnDraftUpdate(sess) {
+				resp["own_draft_corrald_sem_outdated"] = true
+			}
+		}
+		rd := convo.CheckDialogReady(agent, string(shown))
+		if !rd.Ready {
+			resp["screen_not_ready"] = true
+			if rd.Reason != "" {
+				resp["screen_not_ready_reason"] = rd.Reason
+			}
+			if agent == "codex" {
+				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		degradeReadonly := func(roReason string) {
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = roReason
+			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, string(shown))
+		}
+		if normalizeRealSID(sid) == "" || strings.TrimSpace(logPath) == "" {
+			if agent == "codex" {
+				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+			}
+			degradeReadonly("missing_call_id")
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		if agent == "codex" {
+			raw, ok := s.readCodexInstanceLogTail(ctx, sess, pane, logPath)
+			if !ok {
+				s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+				degradeReadonly("missing_call_id")
+			} else {
+				cxMatch, _ := convo.ResolveCodexCallV2(raw, string(shown))
+				switch cxMatch.Status {
+				case convo.InstanceOK:
+					if cxMatch.CallID != "" {
+						s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), string(shown), cxMatch.CallID)
+						resp["instance_id"] = cxMatch.CallID
+						resp["instance_status"] = cxMatch.Status
+						if cxMatch.Cmd != "" {
+							resp["log_command"] = cxMatch.Cmd
+						}
+					} else {
+						s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+						degradeReadonly("missing_call_id")
+					}
+				case convo.InstanceAmbiguous:
+					s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+					degradeReadonly("ambiguous_call_id")
+				default:
+					s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
+					degradeReadonly("missing_call_id")
+				}
+			}
+		} else {
+			if rd.Semantic != nil && strings.TrimSpace(rd.Semantic.AgentType) != "" {
+				// Released subagent dialog ("· from the <type> agent"): never bind
+				// to a main-session tool_use call; fail closed to terminal-only.
+				degradeReadonly("missing_call_id")
+			} else {
+				raw, ok := s.readClaudeInstanceLogTail(ctx, sess, logPath)
+				if !ok {
+					degradeReadonly("missing_call_id")
+				} else {
+					match, rdEnriched := convo.ResolveClaudeCallV2(raw, string(shown), joined)
+					switch match.Status {
+					case convo.InstanceOK:
+						if match.ID != "" {
+							if rdEnriched.Semantic != nil {
+								s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
+									sem:            rdEnriched.Semantic,
+									screenText:     string(shown),
+									instanceID:     match.ID,
+									instanceStatus: convo.InstanceOK,
+									toolName:       match.ToolName,
+									toolInput:      match.ToolInput,
+									toolCWD:        match.CWD,
+									toolVersion:    match.Version,
+									logPath:        logPath,
+								})
+								resp["prompt_kind"] = rdEnriched.Semantic.Kind
+								resp["prompt_content_hash"] = rdEnriched.Semantic.ContentHash
+								resp["prompt_state_hash"] = rdEnriched.Semantic.StateHash
+							}
+							resp["instance_id"] = match.ID
+							resp["instance_status"] = convo.InstanceOK
+							if kind, primary, desc := convo.ClaudeToolInputDisplay(match.ToolName, match.ToolInput); primary != "" {
+								resp["log_tool_name"] = match.ToolName
+								resp["log_command_kind"] = kind
+								resp["log_command"] = primary
+								if desc != "" {
+									resp["log_description"] = desc
+								}
+							}
+						} else {
+							degradeReadonly("missing_call_id")
+						}
+					case convo.InstanceAmbiguous:
+						degradeReadonly("ambiguous_call_id")
+					default:
+						degradeReadonly("missing_call_id")
+					}
+				}
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	if agent == "codex" {
 		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, logPath)
 		switch cxMatch.Status {
@@ -493,6 +613,7 @@ func isReplyGate(gate string) bool {
 	return strings.HasPrefix(gate, "reply:") ||
 		strings.HasPrefix(gate, "replycd:") ||
 		strings.HasPrefix(gate, "sem:") ||
+		strings.HasPrefix(gate, "call:") ||
 		strings.HasPrefix(gate, "creply:") ||
 		strings.HasPrefix(gate, "preply:") ||
 		strings.HasPrefix(gate, "areply:") ||
