@@ -623,5 +623,450 @@ func TestScreenMatchRound2Closures(t *testing.T) {
 		if rd := CheckDialogReady("opencode", string(agyBoxed)); rd.Ready {
 			t.Fatalf("CheckDialogReady(opencode) accepted agy cursor box: %+v", rd)
 		}
+		if MenuPromptSameFor("opencode", string(agyBoxed), string(agyBoxed)) {
+			t.Fatalf("MenuPromptSameFor(opencode) must reject agy cursor box")
+		}
+	})
+}
+
+func assertDialogOptionsExact(t *testing.T, label string, rd DialogReadiness, wantSelected int, wantSubject string, wantOpts []struct {
+	num     int
+	label   string
+	target  string
+	wrapped string
+}) {
+	t.Helper()
+	if !rd.Ready || rd.Menu == nil {
+		t.Fatalf("%s: expected Ready=true, got %+v", label, rd)
+	}
+	if rd.Menu.Selected != wantSelected {
+		t.Fatalf("%s: Selected=%d, want %d", label, rd.Menu.Selected, wantSelected)
+	}
+	if rd.Menu.Subject != wantSubject {
+		t.Fatalf("%s: Subject=\n%q\nwant:\n%q", label, rd.Menu.Subject, wantSubject)
+	}
+	if len(rd.Menu.Options) != len(wantOpts) {
+		t.Fatalf("%s: option count=%d, want %d (%+v)", label, len(rd.Menu.Options), len(wantOpts), rd.Menu.Options)
+	}
+	for i, w := range wantOpts {
+		got := rd.Menu.Options[i]
+		if got.Number != w.num || got.Label != w.label || got.Target != w.target || got.WrappedLabel != w.wrapped {
+			t.Fatalf("%s: opt[%d]=(num=%d label=%q target=%q wrapped=%q), want (num=%d label=%q target=%q wrapped=%q)",
+				label, i, got.Number, got.Label, got.Target, got.WrappedLabel, w.num, w.label, w.target, w.wrapped)
+		}
+	}
+}
+
+func TestScreenMatchRound3Closures(t *testing.T) {
+	// P1-01: Historical approval header in summary or historical Questions 1/2 without blank line must not overwrite active Questions 2/2.
+	t.Run("P1-01_codex_summary_edits_and_noblank_q12", func(t *testing.T) {
+		summaryEdits := strings.Join([]string{
+			"• Summary:",
+			"",
+			"  Would you like to make the following edits?",
+			"",
+			"  Questions 2/2",
+			"  Which region?",
+			"  › 1. West",
+			"    2. East",
+			"  tab to add notes | enter to submit answer",
+		}, "\n")
+		noBlankQ12 := strings.Join([]string{
+			"• Summary:",
+			"",
+			"  Questions 1/2",
+			"  Chose dev.",
+			"  Questions 2/2",
+			"  Which region?",
+			"  › 1. West",
+			"    2. East",
+			"  tab to add notes | enter to submit answer",
+		}, "\n")
+		wantOpts := []struct {
+			num     int
+			label   string
+			target  string
+			wrapped string
+		}{
+			{1, "West", "1. West", "West"},
+			{2, "East", "2. East", "East"},
+		}
+		qCall := CodexInstanceMatch{
+			Status:    InstanceOK,
+			CallID:    "call_r3_p1_01",
+			Name:      "request_user_input",
+			Questions: []string{"Which env?", "Which region?"},
+		}
+		for _, tc := range []struct {
+			name string
+			scr  string
+		}{{"summary_edits_above_q22", summaryEdits}, {"noblank_q12_above_q22", noBlankQ12}} {
+			rd := CheckDialogReady("codex", tc.scr)
+			assertDialogOptionsExact(t, tc.name, rd, 0, "Questions 2/2\nWhich region?", wantOpts)
+			if !CodexPendingCallMatchesScreen(qCall, tc.scr) {
+				t.Fatalf("%s: CodexPendingCallMatchesScreen rejected valid 2/2 question", tc.name)
+			}
+		}
+		// Keep Repro #1 working even when preceded by "• Assistant intro:\n\n".
+		embeddedWithBullet := strings.Join([]string{
+			"• Assistant intro:",
+			"",
+			"  Questions 2/2",
+			"  Which heading should we keep?",
+			"  Questions 9/9",
+			"  Pick one below.",
+			"",
+			"  › 1. Keep outer heading",
+			"    2. Keep inner heading",
+			"  tab to add notes | enter to submit answer",
+		}, "\n")
+		rdEmb := CheckDialogReady("codex", embeddedWithBullet)
+		assertDialogOptionsExact(t, "embedded_q99_under_bullet", rdEmb, 0,
+			"Questions 2/2\nWhich heading should we keep?\nQuestions 9/9\nPick one below.",
+			[]struct {
+				num     int
+				label   string
+				target  string
+				wrapped string
+			}{
+				{1, "Keep outer heading", "1. Keep outer heading", "Keep outer heading"},
+				{2, "Keep inner heading", "2. Keep inner heading", "Keep inner heading"},
+			},
+		)
+	})
+
+	// P1-02: "• Checking the project.\n────" directly above Codex approval header (no blank line) must not detach header.
+	t.Run("P1-02_codex_rule_directly_after_turn_bullet", func(t *testing.T) {
+		prefix := "• Checking the project.\n────────────────────────────────\n"
+		pwdScr := prefix + strings.Join([]string{
+			"  Would you like to run the following command?",
+			"",
+			"  $ pwd",
+			"",
+			"  › 1. Yes, proceed (y)",
+			"    2. No, and tell Codex what to do differently (esc)",
+			"",
+			"  Press enter to confirm or esc to cancel",
+		}, "\n")
+		wantApprovalOpts := []struct {
+			num     int
+			label   string
+			target  string
+			wrapped string
+		}{
+			{1, "Yes, proceed (y)", "1. Yes, proceed (y)", "Yes, proceed (y)"},
+			{2, "No, and tell Codex what to do differently (esc)", "2. No, and tell Codex what to do differently (esc)", "No, and tell Codex what to do differently (esc)"},
+		}
+		assertDialogOptionsExact(t, "bullet_rule_pwd", CheckDialogReady("codex", pwdScr), 0,
+			"Would you like to run the following command?\n$ pwd", wantApprovalOpts)
+		if !CodexPendingCallMatchesScreen(CodexInstanceMatch{Status: InstanceOK, CallID: "call_pwd", Name: "exec_command", Cmd: "pwd"}, pwdScr) {
+			t.Fatalf("bullet_rule_pwd: CodexPendingCallMatchesScreen returned false")
+		}
+
+		cmd4 := "cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF"
+		screen4 := prefix + strings.Join([]string{
+			"  Would you like to run the following command?",
+			"",
+			"    $ cat <<'EOF'",
+			"    › 1. Example",
+			"    Questions 9/9",
+			"    EOF",
+			"",
+			"  › 1. Yes, proceed (y)",
+			"    2. No, and tell Codex what to do differently (esc)",
+			"",
+			"  Press enter to confirm or esc to cancel",
+		}, "\n")
+		assertDialogOptionsExact(t, "bullet_rule_screen4", CheckDialogReady("codex", screen4), 0,
+			"Would you like to run the following command?\n$ cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF", wantApprovalOpts)
+		if !CodexPendingCallMatchesScreen(CodexInstanceMatch{Status: InstanceOK, CallID: "call_4", Name: "exec_command", Cmd: cmd4}, screen4) {
+			t.Fatalf("bullet_rule_screen4: CodexPendingCallMatchesScreen returned false")
+		}
+
+		screenEdit4 := prefix + strings.Join([]string{
+			"  Would you like to make the following edits?",
+			"",
+			"    Description: update section",
+			"    Questions 9/9",
+			"",
+			"  › 1. Yes, proceed (y)",
+			"    2. No, and tell Codex what to do differently (esc)",
+			"",
+			"  Press enter to confirm or esc to cancel",
+		}, "\n")
+		screenEditDiff := prefix + strings.Join([]string{
+			"  Would you like to make the following edits?",
+			"",
+			"  diff --git a/file b/file",
+			"  Questions 9/9",
+			"",
+			"  › 1. Yes, proceed (y)",
+			"    2. No, and tell Codex what to do differently (esc)",
+			"",
+			"  Press enter to confirm or esc to cancel",
+		}, "\n")
+		patchCall := CodexInstanceMatch{Status: InstanceOK, CallID: "call_patch_r3", Name: "apply_patch"}
+		assertDialogOptionsExact(t, "bullet_rule_edit4", CheckDialogReady("codex", screenEdit4), 0,
+			"Would you like to make the following edits?\nDescription: update section\nQuestions 9/9", wantApprovalOpts)
+		if !CodexPendingCallMatchesScreen(patchCall, screenEdit4) {
+			t.Fatalf("bullet_rule_edit4: CodexPendingCallMatchesScreen returned false")
+		}
+		assertDialogOptionsExact(t, "bullet_rule_editDiff", CheckDialogReady("codex", screenEditDiff), 0,
+			"Would you like to make the following edits?\ndiff --git a/file b/file\nQuestions 9/9", wantApprovalOpts)
+		if !CodexPendingCallMatchesScreen(patchCall, screenEditDiff) {
+			t.Fatalf("bullet_rule_editDiff: CodexPendingCallMatchesScreen returned false")
+		}
+	})
+
+	// P1-03: Headerless Codex options below "• Previous\n────" must not borrow historical content as subject.
+	t.Run("P1-03_codex_headerless_below_rule", func(t *testing.T) {
+		scr := strings.Join([]string{
+			"• Previous",
+			"────────────────────────────────",
+			"  › 1. West",
+			"    2. East",
+			"  tab to add notes | enter to submit answer",
+		}, "\n")
+		rd := CheckDialogReady("codex", scr)
+		if rd.Ready || rd.Reason != "codex_missing_subject" {
+			t.Fatalf("headerless Codex below rule = %+v, want Ready=false reason=codex_missing_subject", rd)
+		}
+	})
+
+	// P1-04: Claude side-by-side preview truncated before footer must fail closed; full fixture must succeed.
+	t.Run("P1-04_claude_beside_preview_truncated_vs_full", func(t *testing.T) {
+		fullBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "screens", "ask-preview-truncated-opt2.txt"))
+		if err != nil {
+			t.Fatalf("read ask-preview-truncated-opt2.txt: %v", err)
+		}
+		full := string(fullBytes)
+		lines := strings.Split(full, "\n")
+		head8 := strings.Join(lines[:8], "\n")
+		rdTrunc := CheckDialogReady("claude", head8)
+		if rdTrunc.Ready || rdTrunc.Reason != "claude_missing_footer" {
+			t.Fatalf("head -n 8 beside preview = %+v, want Ready=false reason=claude_missing_footer", rdTrunc)
+		}
+		rdFull := CheckDialogReady("claude", full)
+		assertDialogOptionsExact(t, "full_beside_preview", rdFull, 1,
+			"←  ☐ Database  ☐ Features  ✔ Submit  →\nWhich database should the service use?",
+			[]struct {
+				num     int
+				label   string
+				target  string
+				wrapped string
+			}{
+				{1, "PostgreSQL", "1. PostgreSQL", "PostgreSQL"},
+				{2, "SQLite", "2. SQLite", "SQLite"},
+				{3, "Redis", "3. Redis", "Redis"},
+			},
+		)
+	})
+
+	// P1-05: Heredoc internal rule without inner Bash header & heredoc with "1. First" above inner Bash header.
+	t.Run("P1-05_claude_heredoc_no_inner_head_and_numbered_line", func(t *testing.T) {
+		heredocNoInnerHead := strings.Join([]string{
+			strings.Repeat("─", 72),
+			"Bash command",
+			"",
+			"  cat <<'EOF'",
+			strings.Repeat("─", 72),
+			"  echo hello",
+			"  EOF",
+			"",
+			"Do you want to proceed?",
+			"❯ 1. Yes",
+			"  2. No",
+			"",
+			"Esc to cancel",
+		}, "\n")
+		heredocWithNum := strings.Join([]string{
+			strings.Repeat("─", 72),
+			"Bash command",
+			"",
+			"  cat <<'EOF'",
+			"  1. First",
+			strings.Repeat("─", 72),
+			"Bash command",
+			"  echo hello",
+			"  EOF",
+			"",
+			"Do you want to proceed?",
+			"❯ 1. Yes",
+			"  2. No",
+			"",
+			"Esc to cancel",
+		}, "\n")
+		wcScreen := strings.Replace(heredocNoInnerHead, "cat <<'EOF'", "wc -l <<'EOF'", 1)
+		wcNumScreen := strings.Replace(heredocWithNum, "cat <<'EOF'", "wc -l <<'EOF'", 1)
+		yesNoOpts := []struct {
+			num     int
+			label   string
+			target  string
+			wrapped string
+		}{
+			{1, "Yes", "1. Yes", "Yes"},
+			{2, "No", "2. No", "No"},
+		}
+		rdA := CheckDialogReady("claude", heredocNoInnerHead)
+		assertDialogOptionsExact(t, "heredoc_no_inner_head", rdA, 0,
+			"Bash command\ncat <<'EOF'\necho hello\nEOF\nDo you want to proceed?", yesNoOpts)
+		if MenuPromptSameFor("claude", heredocNoInnerHead, wcScreen) {
+			t.Fatalf("MenuPromptSameFor(claude, cat, wc) on heredoc without inner header must be false")
+		}
+
+		rdB := CheckDialogReady("claude", heredocWithNum)
+		assertDialogOptionsExact(t, "heredoc_with_num1", rdB, 0,
+			"Bash command\ncat <<'EOF'\n1. First\nBash command\necho hello\nEOF\nDo you want to proceed?", yesNoOpts)
+		if MenuPromptSameFor("claude", heredocWithNum, wcNumScreen) {
+			t.Fatalf("MenuPromptSameFor(claude, cat, wc) on heredoc with 1. First must be false")
+		}
+	})
+
+	// P1-06: Column-0 assistant replies above real switcher or containing "❯" in prose must fail closed.
+	t.Run("P1-06_claude_col0_reply_above_switcher_and_prose_cursor", func(t *testing.T) {
+		replyAboveSwitcher := strings.Join([]string{
+			"────────────────────────────────────────────────────────────",
+			"  Ask  Branch   Submit",
+			"",
+			"  │ Which branch?",
+			"",
+			"❯ 1. main",
+			"  2. release",
+			"",
+			"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+			"● The branch is main.",
+			"  ● main",
+			"❯ ◯ writer  2s",
+		}, "\n")
+		proseCursor := strings.Join([]string{
+			"────────────────────────────────────────────────────────────",
+			"  Ask  Branch   Submit",
+			"",
+			"  │ Which branch?",
+			"",
+			"❯ 1. main",
+			"  2. release",
+			"",
+			"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+			"",
+			"● main",
+			"● Run this from the ❯ prompt.",
+		}, "\n")
+		for _, tc := range []struct {
+			name string
+			scr  string
+		}{{"reply_above_switcher", replyAboveSwitcher}, {"prose_cursor_reply", proseCursor}} {
+			if _, ok := ParseClaudePromptSemantic(tc.scr); ok {
+				t.Fatalf("%s: ParseClaudePromptSemantic unexpectedly accepted stale dialog", tc.name)
+			}
+			if rd := CheckDialogReady("claude", tc.scr); rd.Ready {
+				t.Fatalf("%s: CheckDialogReady unexpectedly ready: %+v", tc.name, rd)
+			}
+		}
+	})
+
+	// P1-08 + P2-02: Scrolled arrows with cursor moved to option 2 AND gutter-stripped subject parity.
+	t.Run("P1-08_claude_scrolled_arrows_cursor_on_opt2", func(t *testing.T) {
+		scr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  Ask  Backup   Submit",
+			"",
+			"  │ Choose backup policy:",
+			"",
+			"❯ ↑ 2. Keep",
+			"↓ 3. Archive",
+			"     4. Keep snapshot copies",
+			"",
+			"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+		}, "\n")
+		rd := CheckDialogReady("claude", scr)
+		assertDialogOptionsExact(t, "scrolled_arrows_opt2", rd, 0,
+			"Ask  Backup   Submit\nChoose backup policy:",
+			[]struct {
+				num     int
+				label   string
+				target  string
+				wrapped string
+			}{
+				{2, "Keep", "2. Keep", "Keep"},
+				{3, "Archive", "3. Archive", "Archive"},
+			},
+		)
+		if rd.Semantic == nil || len(rd.Semantic.Options) != 2 || rd.Semantic.Options[1].Description != "4. Keep snapshot copies" {
+			t.Fatalf("scrolled_arrows_opt2: semantic options = %+v, want opt[1].Description='4. Keep snapshot copies'", rd.Semantic)
+		}
+	})
+
+	// P1-09: OpenCode mixed SGR 7 + SGR 44 conflict & bold-only rejection.
+	t.Run("P1-09_opencode_mixed_rev_bg_and_bold_only", func(t *testing.T) {
+		head := "  ┃\n  ┃  \x1b[33m△ Permission required\x1b[0m\n  ┃\n  ┃  $ pwd\n  ┃\n"
+		tail := "\n  ┃                                                  ~/sample-project"
+		mixedRevBg := head + "  ┃   \x1b[7mAllow once\x1b[0m   \x1b[44mAlways allow\x1b[0m   Reject        ctrl+f fullscreen  ⇆ select  enter confirm" + tail
+		boldOnly := head + "  ┃   \x1b[1mAllow once\x1b[0m   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm" + tail
+		for _, tc := range []struct {
+			name string
+			scr  string
+		}{{"mixed_rev_bg", mixedRevBg}, {"bold_only", boldOnly}} {
+			if m, ok := ParseChoiceMenuFor("opencode", tc.scr); ok {
+				t.Fatalf("%s: ParseChoiceMenuFor unexpectedly accepted: %+v", tc.name, m)
+			}
+			if rd := CheckDialogReady("opencode", tc.scr); rd.Ready {
+				t.Fatalf("%s: CheckDialogReady unexpectedly ready: %+v", tc.name, rd)
+			}
+		}
+	})
+
+	// P1-10: 2-line button bar + ~/enter confirm without Permission required header or row hint must fail closed.
+	t.Run("P1-10_opencode_2line_path_named_enter_confirm", func(t *testing.T) {
+		twoLine := "  ┃   \x1b[7mAllow once\x1b[0m   Always allow   Reject\n  ┃  ~/enter confirm"
+		if m, ok := ParseChoiceMenuFor("opencode", twoLine); ok {
+			t.Fatalf("2-line ~/enter confirm unexpectedly accepted: %+v", m)
+		}
+		if rd := CheckDialogReady("opencode", twoLine); rd.Ready {
+			t.Fatalf("CheckDialogReady(opencode, 2-line ~/enter confirm) unexpectedly ready: %+v", rd)
+		}
+	})
+
+	// P1-11: Antigravity rejects truncated second segment and prose after "Enter to confirm", accepts comma & 2-space footers.
+	t.Run("P1-11_agy_truncated_and_prose_vs_comma_and_2space_footers", func(t *testing.T) {
+		baseIncomplete := strings.Join([]string{
+			"────────────────",
+			" Run this command?",
+			"   cat <<'EOF'",
+			"   › 1. Preview only",
+			"        7. Detail",
+			"     2. Cancel",
+		}, "\n")
+		for _, bad := range []string{"  Enter to select · esc to", "  Enter to confirm your name"} {
+			if m, ok := ParseChoiceMenuFor("agy", baseIncomplete+"\n"+bad); ok {
+				t.Fatalf("agy accepted invalid footer %q: %+v", bad, m)
+			}
+			if rd := CheckDialogReady("agy", baseIncomplete+"\n"+bad); rd.Ready {
+				t.Fatalf("CheckDialogReady(agy) accepted invalid footer %q: %+v", bad, rd)
+			}
+		}
+		yesNoOpts := []struct {
+			num     int
+			label   string
+			target  string
+			wrapped string
+		}{
+			{1, "Yes", "1. Yes", "Yes"},
+			{2, "No", "2. No", "No"},
+		}
+		for _, good := range []string{" enter confirm, esc cancel", " enter confirm  esc cancel", " ↑/↓ Navigate · enter Confirm", " ↑↓ Navigate · enter Confirm"} {
+			scr := strings.Join([]string{
+				"────────────────────────────────────────────────────────────",
+				" Run this command?",
+				"   pwd",
+				"",
+				" › 1. Yes",
+				"   2. No",
+				"",
+				good,
+			}, "\n")
+			assertDialogOptionsExact(t, "agy_good_"+strings.TrimSpace(good), CheckDialogReady("agy", scr), 0,
+				"Run this command?\npwd", yesNoOpts)
+		}
 	})
 }

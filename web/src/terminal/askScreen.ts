@@ -486,7 +486,7 @@ const isIndentedContOption = (l: string, m: RegExpExecArray, baseDigitCol: numbe
 function options(lines: string[], beside = false): ScreenOption[] {
   const out: ScreenOption[] = []
   let optIndent = -1
-  let baseDigitCol = -1
+  let baseDigitCol = findAskAnchorDigitCol(lines)
   for (const l of lines) {
     const left = besideAt(l)
     const rawM = optionLine.exec(left)
@@ -516,8 +516,9 @@ function options(lines: string[], beside = false): ScreenOption[] {
       }
       continue
     }
-    if (optIndent < 0) optIndent = optionDigitCol(left, m[2])
-    if (baseDigitCol < 0) baseDigitCol = optionDigitCol(left, m[2])
+    const dCol = optionDigitCol(left, m[2])
+    if (optIndent < 0) optIndent = dCol
+    if (dCol >= 0 && (baseDigitCol < 0 || dCol < baseDigitCol)) baseDigitCol = dCol
     const head = optionHeadRe.exec(left)?.[0] ?? ''
     const lblIndent = displayWidth(head)
     out.push({
@@ -539,7 +540,7 @@ function options(lines: string[], beside = false): ScreenOption[] {
 function described(lines: string[]): ScreenOption[] {
   const out: ScreenOption[] = []
   let indent = 0
-  let baseDigitCol = -1
+  let baseDigitCol = findAskAnchorDigitCol(lines)
   for (const l of lines) {
     const rawM = optionLine.exec(l)
     const m = rawM && !isIndentedContOption(l, rawM, baseDigitCol) ? rawM : null
@@ -555,7 +556,7 @@ function described(lines: string[]): ScreenOption[] {
         rowIndents: [lblIndent],
       })
       indent = optionDigitCol(l, m[2])
-      if (baseDigitCol < 0) baseDigitCol = optionDigitCol(l, m[2])
+      if (indent >= 0 && (baseDigitCol < 0 || indent < baseDigitCol)) baseDigitCol = indent
       continue
     }
     const last = out[out.length - 1]

@@ -34,13 +34,13 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 // none of them; a key's name alone may be.
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
 const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:\/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:\/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)/i
-const strictHintSplitRe = /\s*[·•|]\s*|\s+or\s+/i
-const strictHintSegRe = /^(?:(?:press\s+)?(?:esc|escape)\s+(?:to\s+)?(?:cancel|close|skip|go\s+back|back|dismiss|interrupt|exit|quit)|(?:press\s+)?enter\s+(?:to\s+)?(?:select|confirm|continue|submit(?:\s+(?:all|answer))?)|(?:press\s+)?(?:1-[2-9]|(?:number|digit)s?)\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:tab(?:\/arrow\s+keys)?|arrow\s+keys|[↑↓←→]+(?:\/[↑↓←→]+)?)\s+(?:to\s+)?(?:navigate(?:\s+questions)?|switch(?:\s+questions)?|select|move|amend|add\s+notes)|space\s+(?:to\s+)?(?:toggle|select)|(?:shift\+tab|ctrl\+[a-z]|alt\+[a-z]|\^[a-z])\s+(?:to\s+)?(?:approve\b.*|edit\b.*|quit|exit|cancel|interrupt|toggle\b.*|expand|hide|view\s+all)|(?:notes:\s*press\s+)?n\s+to\s+add\s+notes)$/i
+const strictHintSplitRe = /\s*[,·•|]\s*|\s+or\s+|\s{2,}/i
+const strictHintSegRe = /^(?:(?:press\s+)?(?:esc|escape)\s+(?:to\s+)?(?:cancel|close|skip|go\s+back|back|dismiss|interrupt|exit|quit)|(?:press\s+)?enter\s+(?:to\s+)?(?:select|confirm|continue|submit(?:\s+(?:all|answer))?)|(?:press\s+)?(?:1-[2-9]|(?:number|digit)s?)\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:tab(?:\/arrow\s+keys)?|arrow\s+keys|[↑↓←→]+(?:\/[↑↓←→]+)?)\s+(?:to\s+)?(?:navigate(?:\s+questions)?|switch(?:\s+questions)?|select|move|amend|add\s+notes)|space\s+(?:to\s+)?(?:toggle(?:\s+[\w-]+)?|select)|(?:shift\+tab|ctrl\+[a-z](?:\s+[a-z])?|alt\+[a-z]|\^[a-z])\s+(?:to\s+)?(?:approve(?:\s+with\s+this\s+feedback)?|edit(?:\s+in\s+vim)?|cycle(?:\s+[\w-]+)?|quit|exit|cancel|interrupt|toggle(?:\s+[\w-]+)?|expand|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)|(?:notes:\s*press\s+)?n\s+to\s+add\s+notes)$/i
 
 function isStrictMenuKeyHintLine(line: string): boolean {
   const t = line.replace(/^[ \t]*│(.*?)│[ \t]*$/, '$1').trim()
   if (!t || t.includes('❯') || t.includes('›')) return false
-  if (/^[·•|]|[·•|]$/.test(t)) return false
+  if (/^[·•|,]|[·•|,]$|(?:^|\s)or$/i.test(t)) return false
   if (isAskKeyHintLine(t) || isCompleteFooter(t)) return true
   const parts = t.split(strictHintSplitRe)
   if (!parts.length) return false
@@ -902,6 +902,7 @@ function readMenu(
   let totalSkipped = 0
   let hasScrollCue = codexScrollBelow
   let hasFooterCue = beside || !!rawFooter
+  let seenRealFooter = !!rawFooter
   let maxLineCols = 0
   for (const l of lines) {
     const w = textCols(l.trimEnd())
@@ -973,6 +974,7 @@ function readMenu(
         totalSkipped += span
         footerLimit++
         hasFooterCue = true
+        seenRealFooter = true
         continue
       }
       if (
@@ -986,6 +988,7 @@ function readMenu(
         const b = l.trim()
         if (a && b && !isAskKeyHintLine(a) && !isCompleteFooter(a) && isCompleteFooter(`${a} ${b}`)) {
           hasFooterCue = true
+          seenRealFooter = true
           end -= 2
           totalSkipped += 2
           footerLimit++
@@ -1001,6 +1004,7 @@ function readMenu(
         totalSkipped += span
         footerLimit++
         hasFooterCue = true
+        seenRealFooter = true
         continue
       }
       if (
@@ -1014,6 +1018,7 @@ function readMenu(
         const cur = l.trim()
         if (prev && cur && !isAskKeyHintLine(prev) && isCompleteFooter(`${prev} ${cur}`)) {
           hasFooterCue = true
+          seenRealFooter = true
           end -= 2
           totalSkipped += 2
           footerLimit++
@@ -1022,7 +1027,12 @@ function readMenu(
       }
     }
     if (!isDecorativeLine(l) && !isStatusFooterLine(l) && !hintLine.test(l) && !isStrictMenuKeyHintLine(l) && !isPreviewCutLine(l)) break
-    if (isStrictMenuKeyHintLine(l) || describes.test(l) || askFooterCueRe.test(l) || isAskKeyHintLine(l.trim())) hasFooterCue = true
+    if (isStrictMenuKeyHintLine(l)) {
+      hasFooterCue = true
+      seenRealFooter = true
+    } else if (describes.test(l) || askFooterCueRe.test(l) || isAskKeyHintLine(l.trim())) {
+      hasFooterCue = true
+    }
     end--
     totalSkipped++
     footerLimit++
@@ -1212,7 +1222,7 @@ function readMenu(
   }
   if (submitIdx >= 0 && !hasCheckbox && !rows[submitIdx].selected) inOrder = false
   if (startNum > 1 && !hasScrollCue && !hasFooterCue && !hasCheckbox && submitIdx < 0) inOrder = false
-  if (requireFooter && !hasFooterCue) return { out: [], top: -1, scrolled: false, selected: -1 }
+  if (requireFooter && !seenRealFooter) return { out: [], top: -1, scrolled: false, selected: -1 }
   if (rows.length < 2 || !inOrder || marked !== 1) return { out: [], top: -1, scrolled: false, selected: -1 }
   if (top > 0 && hasEarlierCursorMenu(lines, top)) return { out: [], top: -1, scrolled: false, selected: -1 }
   const at = rows.findIndex((r) => r.selected)
@@ -1347,11 +1357,25 @@ function detectOcAnsiSelection(rawLine: string, plainLine: string, spans: [numbe
     }
     return best
   })
-  // Step 1: Explicit reverse video (SGR 7). Exactly 1 reversed button => focus;
-  // >= 2 reversed buttons => ambiguous fail-closed immediately.
+  // Step 1: Explicit reverse video (SGR 7). >= 2 reversed buttons => ambiguous
+  // fail-closed immediately. If 1 button is reversed, fail closed if any other
+  // button carries a conflicting background color highlight (e.g. SGR 7 on
+  // button 0 + SGR 44 on button 1).
   const revIdxs = optStyles.map((s, i) => (s.rev ? i : -1)).filter((i) => i >= 0)
-  if (revIdxs.length === 1) return { sel: revIdxs[0], found: true, ambig: false }
   if (revIdxs.length >= 2) return { sel: -1, found: false, ambig: true }
+  if (revIdxs.length === 1) {
+    const revIdx = revIdxs[0]
+    let otherBg: string | null = null
+    for (let i = 0; i < optStyles.length; i++) {
+      if (i === revIdx) continue
+      if (otherBg === null) otherBg = optStyles[i].bg
+      else if (optStyles[i].bg !== otherBg) return { sel: -1, found: false, ambig: true }
+    }
+    if (optStyles.length === 2 && otherBg && !optStyles[revIdx].bg) {
+      return { sel: -1, found: false, ambig: true }
+    }
+    return { sel: revIdx, found: true, ambig: false }
+  }
 
   // Step 2: Explicit background color distinction (only when revCount === 0).
   const bgCounts = new Map<string, number>()
@@ -1369,11 +1393,9 @@ function detectOcAnsiSelection(rawLine: string, plainLine: string, spans: [numbe
     return { sel: -1, found: false, ambig: true }
   }
 
-  // Step 3: Bold/foreground distinction (only when revCount === 0 and all bg identical).
-  const boldIdxs = optStyles.map((s, i) => (s.bold && !s.dim ? i : -1)).filter((i) => i >= 0)
-  if (boldIdxs.length === 1) return { sel: boldIdxs[0], found: true, ambig: false }
-  if (boldIdxs.length >= 2) return { sel: -1, found: false, ambig: true }
-
+  // Step 3: Distinct non-dim foreground accent color (only when revCount === 0
+  // and all bg identical). Bold-only styling without reverse video or color
+  // distinction is never accepted as focus.
   const fgCounts = new Map<string, number>()
   for (const s of optStyles) fgCounts.set(s.fg, (fgCounts.get(s.fg) ?? 0) + 1)
   if (fgCounts.size > 1) {
@@ -1479,13 +1501,7 @@ function openCodeHorizontalMenu(text: string): { out: Choice[]; subject: string;
       return null
     }
     if (blankSidebarRows > 0 && !sawPathFooter) return null
-    let hasBelowHint = hasRowHint
-    for (let k = rowIdx + 1; k < end && k <= rowIdx + 3; k++) {
-      if (ocHorizHintCueRe.test(plainLines[k])) {
-        hasBelowHint = true
-        break
-      }
-    }
+    const hasBelowHint = hasRowHint || sawBelowHintLine
     let hasPermHeader = false
     let permHeaderIdx = -1
     const hdrMin = Math.max(0, rowIdx - 30)
@@ -2428,22 +2444,24 @@ export function promptBlock(text: string): PromptBlock | null {
   for (let i = q - 1; i >= scanFloor; i--) {
     const l = lines[i]
     const tl = l.trim()
+    if (/^(?:● |⏺ |❯ |⎿ )/.test(l)) break
     if (
-      /^(?:● |⏺ |❯ |⎿ )/.test(l) ||
-      (headStart >= 0 &&
-        (menuLine.test(l) ||
-          isAskKeyHintLine(tl) ||
-          isStrictMenuKeyHintLine(tl) ||
-          /^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$/i.test(tl)))
+      headStart >= 0 &&
+      (menuLine.test(l) ||
+        isAskKeyHintLine(tl) ||
+        isStrictMenuKeyHintLine(tl) ||
+        /^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$/i.test(tl))
     ) {
+      if (isRuleInsideHeredoc(lines, i, q, scanFloor)) continue
       break
     }
     if (isUnindentedSolidPureRule(l)) {
+      if (isRuleInsideHeredoc(lines, i, q, scanFloor)) continue
       let firstNonBlank = i + 1
       while (firstNonBlank < q && !lines[firstNonBlank].trim()) firstNonBlank++
       if (firstNonBlank < q && isPermHeadLine(lines[firstNonBlank])) {
         headStart = i + 1
-        if (!isRuleInsideHeredoc(lines, i, q, scanFloor)) break
+        break
       } else if (start < 0 && firstNonBlank < q && !/^(?:  |\t)/.test(lines[firstNonBlank])) {
         start = i + 1
       }
@@ -2547,14 +2565,11 @@ export function codexAsk(text: string): CodexAsk | null {
   // "› 1. ..." line inside a command preview does not cut off its outer
   // "Would you like to run/make..." header.)
   let found: CodexAsk | null = null
+  let sawBodyAboveFound = false
   let sawBlankSinceFound = false
-  let seenContent = false
   for (let i = bodyEnd - 1; i >= 0 && bodyEnd - i <= 60; i--) {
-    if (!/^(?:  |\t)/.test(lines[i]) && isSolidRuleLine(lines[i])) {
-      if (seenContent) break
-      continue
-    }
-    if (/^[•■›]\s/.test(lines[i])) break
+    if (!/^(?:  |\t)/.test(lines[i]) && isSolidRuleLine(lines[i])) break
+    if (/^(?:• |■ |● |⏺ |⎿ )/.test(lines[i]) || (/^(?:❯ |› )/.test(lines[i]) && !menuLine.test(lines[i]))) break
     if (found) {
       if (isCodexMenuFooterLine(lines[i])) break
       if (
@@ -2569,7 +2584,9 @@ export function codexAsk(text: string): CodexAsk | null {
       if (found) sawBlankSinceFound = true
       continue
     }
-    seenContent = true
+    if (found && codexBodyFieldRe.test(stripBoxLine(lines[i]))) {
+      sawBodyAboveFound = true
+    }
     if (/^Implement this plan\?$/i.test(l)) return null
     let m = /^Would you like to (run the following command|make the following edits)\?$/.exec(l)
     let matchedQ = l
@@ -2589,7 +2606,7 @@ export function codexAsk(text: string): CodexAsk | null {
       }
     }
     if (m) {
-      if (!codexLineAttachedToTurnBullet(lines, headerIdx)) {
+      if (!codexLineAttachedToTurnBullet(lines, headerIdx) && (found?.kind !== 'question' || sawBodyAboveFound)) {
         const run = m[1].startsWith('run')
         const said = body(bodyFrom).map((x) => x.replace(/^ {2}/, ''))
         const commandClipped = said.some((x) => codexElideRe.test(x))
@@ -2600,21 +2617,25 @@ export function codexAsk(text: string): CodexAsk | null {
           ...(scrolled ? { scrolled: true } : {}),
           ...(commandClipped ? { commandClipped: true } : {}),
         }
+        sawBodyAboveFound = false
         sawBlankSinceFound = false
       }
       continue
     }
-    const q = /^Questions? (\d+)\/(\d+)\b/.exec(l)
+    const q = codexQuestionHeaderLineRe.exec(l)
     if (q) {
+      const qIdx = +q[1]
+      const qTotal = +q[2]
       if (
         !found ||
         (found.kind === 'question' &&
           !codexLineAttachedToTurnBullet(lines, i) &&
-          !(sawBlankSinceFound && codexHasTurnBulletAbove(lines, i)))
+          !(codexHasTurnBulletAbove(lines, i) && (sawBlankSinceFound || (qTotal === found.total && qIdx < found.index))))
       ) {
         const words = body(i + 1).map((x) => x.trim()).filter(Boolean).join(' ')
         if (words) {
-          found = { kind: 'question', question: words, index: +q[1], total: +q[2], ...(scrolled ? { scrolled: true } : {}) }
+          found = { kind: 'question', question: words, index: qIdx, total: qTotal, ...(scrolled ? { scrolled: true } : {}) }
+          sawBodyAboveFound = false
           sawBlankSinceFound = false
         }
       }
@@ -2836,17 +2857,20 @@ const promptHeaderRe =
   /^(?:(?:allow\s+)?(?:running\s+|run\s+|execute\s+)?this\s+command\??$|run\s+command\??$|would\s+you\s+like\s+to\s+(?:run|make|apply|execute|allow|delete|edit|create|modify|write|read|fetch|search)\b|(?:△\s*)?permission\s+required\b|do\s+you\s+trust\b|accessing\s+workspace:?$|folder\s+access:?$|update\s+available\b|ready\s+to\s+code\?$|exit\s+plan\s+mode\?$|review\s+your\s+answers$|bash\s+command$|(?:edit|write|create|read|delete|update|patch|overwrite)\s+file\b|web(?:fetch|search)\b|mcp\s+tool\b|tool\s+call\b|command\s+approval\b|allow\s+\S+.*\?$)/i
 
 const codexKnownHeaderRe =
-  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+\b|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
+  /^(?:would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$|questions?\s+\d+\/\d+(?:\s+\(\d+\s+unanswered\))?$|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)/i
 
 const codexBodyFieldRe = /^(?:\$ |(?:Environment|Reason|Permission rule|Description|Destination):|diff --git |\*\*\* Begin Patch|--- |\+\+\+ )/
 
-const codexQuestionHeaderLineRe = /^questions?\s+\d+\/\d+\b/i
+const codexQuestionHeaderLineRe = /^questions?\s+(\d+)\/(\d+)(?:\s+\(\d+\s+unanswered\))?\s*$/i
 const codexApprovalHeaderRe = /^would\s+you\s+like\s+to\s+(?:run\s+the\s+following\s+command|make\s+the\s+following\s+edits|proceed|allow\s+.+|grant\s+.+|apply\s+.+)\?$/i
 
 function codexLineAttachedToTurnBullet(lines: string[], idx: number): boolean {
   for (let k = idx - 1; k >= 0; k--) {
-    if (!lines[k].trim()) return false
-    if (/^(?:• |■ |● |⏺ |⎿ )/.test(lines[k]) || (/^(?:❯ |› )/.test(lines[k]) && !menuLine.test(lines[k]))) {
+    const lk = lines[k]
+    if (!lk.trim()) return false
+    if (!/^(?:  |\t)/.test(lk) && isSolidRuleLine(lk)) return false
+    if (isCodexMenuFooterLine(lk) || /^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*[1-9][0-9]?[.)]\s+\S/.test(lk)) return false
+    if (/^(?:• |■ |● |⏺ |⎿ )/.test(lk) || (/^(?:❯ |› )/.test(lk) && !menuLine.test(lk))) {
       return true
     }
   }
@@ -2899,25 +2923,20 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
     let turnBound = 0
     let topHeader = -1
     let topHeaderIsQuestion = false
+    let topHeaderQIdx = 0
+    let topHeaderQTotal = 0
     let sawBodyAboveTopHeader = false
     let sawBlankSinceTopHeader = false
-    let seenContent = false
     for (let i = end - 1; i >= 0; i--) {
       const l = lines[i]
       const trimmed = l.trim()
       if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
-        if (seenContent) {
-          turnBound = i + 1
-          break
-        }
-        continue
+        turnBound = i + 1
+        break
       }
       if (/^(?:• |■ |● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l))) {
-        if (seenContent) {
-          turnBound = i + 1
-          break
-        }
-        continue
+        turnBound = i + 1
+        break
       }
       if (topHeader >= 0) {
         if (isCodexMenuFooterLine(l) || /^(?:› |❯ )/.test(l)) {
@@ -2937,7 +2956,6 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
         continue
       }
       if (isDecorativeLine(l)) continue
-      seenContent = true
       const clean = stripBoxLine(l)
       if (/^implement\s+this\s+plan\?$/i.test(clean)) {
         turnBound = 0
@@ -2949,37 +2967,52 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
       }
       let matchedHeader = false
       let isQ = false
-      let isApproval = false
+      let qIdx = 0
+      let qTotal = 0
       if (codexKnownHeaderRe.test(clean)) {
         matchedHeader = true
-        isQ = codexQuestionHeaderLineRe.test(clean)
-        isApproval = codexApprovalHeaderRe.test(clean)
+        const qm = codexQuestionHeaderLineRe.exec(clean)
+        if (qm) {
+          isQ = true
+          qIdx = +qm[1]
+          qTotal = +qm[2]
+        }
       } else if (i + 1 < end) {
         const nextClean = stripBoxLine(lines[i + 1])
         if (nextClean && codexKnownHeaderRe.test(`${clean} ${nextClean}`)) {
           matchedHeader = true
-          isQ = codexQuestionHeaderLineRe.test(`${clean} ${nextClean}`)
-          isApproval = codexApprovalHeaderRe.test(`${clean} ${nextClean}`)
+          const qm = codexQuestionHeaderLineRe.exec(`${clean} ${nextClean}`)
+          if (qm) {
+            isQ = true
+            qIdx = +qm[1]
+            qTotal = +qm[2]
+          }
         }
       }
       if (matchedHeader) {
         if (topHeader < 0) {
           topHeader = i
           topHeaderIsQuestion = isQ
+          topHeaderQIdx = qIdx
+          topHeaderQTotal = qTotal
           sawBodyAboveTopHeader = false
           sawBlankSinceTopHeader = false
         } else if (
           isQ &&
           topHeaderIsQuestion &&
           !codexLineAttachedToTurnBullet(lines, i) &&
-          !(sawBlankSinceTopHeader && codexHasTurnBulletAbove(lines, i))
+          !(codexHasTurnBulletAbove(lines, i) && (sawBlankSinceTopHeader || (qTotal === topHeaderQTotal && qIdx < topHeaderQIdx)))
         ) {
           topHeader = i
+          topHeaderQIdx = qIdx
+          topHeaderQTotal = qTotal
           sawBodyAboveTopHeader = false
           sawBlankSinceTopHeader = false
-        } else if (!isQ && !codexLineAttachedToTurnBullet(lines, i) && (!topHeaderIsQuestion || sawBodyAboveTopHeader || isApproval)) {
+        } else if (!isQ && !codexLineAttachedToTurnBullet(lines, i) && (!topHeaderIsQuestion || sawBodyAboveTopHeader)) {
           topHeader = i
           topHeaderIsQuestion = false
+          topHeaderQIdx = 0
+          topHeaderQTotal = 0
           sawBodyAboveTopHeader = false
           sawBlankSinceTopHeader = false
         }
@@ -3071,18 +3104,13 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
         isCompleteFooter(trimmed) ||
         /^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$/i.test(trimmed))
     ) {
+      if (isRuleInsideHeredoc(lines, i, end, 0)) continue
       bound = i + 1
       break
     }
     if (!/^(?:  |\t)/.test(l) && isSolidRuleLine(l)) {
       if (seenContent) {
-        if (permHeadBound >= 0) {
-          if (!isRuleInsideHeredoc(lines, i, end, 0)) {
-            bound = i + 1
-            break
-          }
-          continue
-        }
+        if (isRuleInsideHeredoc(lines, i, end, 0)) continue
         bound = i + 1
         break
       }
@@ -3098,6 +3126,7 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
       break
     }
     if (leadSpaces <= 1 && promptHeaderRe.test(clean)) {
+      if (isRuleInsideHeredoc(lines, i, end, 0)) continue
       permHeadBound = i
       continue
     }
@@ -3124,6 +3153,10 @@ export function menuPromptSame(a: string, b: string, agent?: string): boolean {
     if (agent === 'opencode') {
       const oc = openCodeHorizontalMenu(text)
       if (oc) return { opts: oc.out, subject: oc.subject }
+      const lines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
+      const m = menuAt(lines, false, false, undefined, false, true, false)
+      if (m.top < 0 || !m.out.length) return null
+      return { opts: m.out, subject: menuSubjectOf(lines, m.top, false) }
     }
     if (codex) {
       const cx = codexLinesWithFooter(text)
@@ -3249,7 +3282,8 @@ function ruleAbove(lines: string[], top: number): number {
 // key, then "to" and what it does ("enter the room to see" is not one). A footer line is made of these
 // alone, joined by "·".
 const footerKey = String.raw`(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)`
-const footerHint = new RegExp(String.raw`^(?:${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to(?:\s+[\w-]+)+$`, 'i')
+const footerAction = String.raw`(?:cancel|close|skip|go\s+back|back|dismiss|interrupt|exit|quit|select|confirm|continue|submit(?:\s+(?:all|answer))?|choose|pick|navigate(?:\s+questions)?|switch(?:\s+questions)?|move|amend|add\s+notes|toggle(?:\s+[\w-]+)?|cycle(?:\s+[\w-]+)?|approve(?:\s+with\s+this\s+feedback)?|edit(?:\s+in\s+vim)?|expand|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)`
+const footerHint = new RegExp(String.raw`^(?:${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to\s+${footerAction}$`, 'i')
 
 function isCompleteFooter(s: string): boolean {
   const t = s.trim()

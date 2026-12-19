@@ -28,35 +28,35 @@ var (
 	boundsChatLine            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
 	boundsReviewHd            = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
 	boundsSpinnerLine         = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
-	boundsAgentRow            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
-	boundsAgentMain           = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$`)
+	boundsAgentRow            = regexp.MustCompile(`^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]`)
+	boundsAgentMain           = regexp.MustCompile(`^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]+main[ \t]*$`)
+	boundsAgentExplicitMark   = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+(?:●|◯)|◯)[ \t]`)
 	boundsAgentSwitcherHint   = regexp.MustCompile(`(?i)(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch)`)
 	boundsLeadingCursor       = regexp.MustCompile(`^[ \t]*(?:│[ \t]*)?❯[ \t]`)
 )
 
-// isBottomAgentListRun reports whether lines[lo..hi] (a maximal contiguous run
-// of boundsAgentRow lines) is genuinely Claude Code's bottom subagent switcher
-// list rather than assistant replies like "● main" or "● main\n● Done.".
-// Requires a "main" row AND either a subagent-only glyph ("◯" or "❯") on at
-// least one row of the run, or an explicit switcher footer strictly BELOW hi
-// (never scanning upward across dialog footers/options, and never treating
-// background-task status bars like "↓ to manage" as a switcher).
+// isBottomAgentListRun reports whether lines[lo..hi] (a contiguous run of
+// boundsAgentRow lines starting at the "main" row) is genuinely Claude Code's
+// bottom subagent switcher list rather than assistant replies like "● main" or
+// "● main\n● Done.".
+// Requires lines[lo] to be the "main" row AND either a leading subagent-only
+// glyph ("◯" or leading "❯ ●/◯") on at least one row of the run, or an explicit
+// switcher footer strictly BELOW hi (never scanning upward across dialog
+// footers/options, and never treating background-task status bars like
+// "↓ to manage" as a switcher).
 func isBottomAgentListRun(lines []string, lo, hi int) bool {
 	if lo < 0 || hi >= len(lines) || lo > hi {
 		return false
 	}
-	hasMain := false
+	if !boundsAgentMain.MatchString(lines[lo]) {
+		return false
+	}
 	hasExplicitMark := false
 	for i := lo; i <= hi; i++ {
-		if boundsAgentMain.MatchString(lines[i]) {
-			hasMain = true
-		}
-		if strings.Contains(lines[i], "❯") || strings.Contains(lines[i], "◯") {
+		if boundsAgentExplicitMark.MatchString(lines[i]) {
 			hasExplicitMark = true
+			break
 		}
-	}
-	if !hasMain {
-		return false
 	}
 	if hasExplicitMark {
 		return true
@@ -71,6 +71,23 @@ func isBottomAgentListRun(lines []string, lo, hi int) bool {
 		}
 	}
 	return false
+}
+
+// bottomAgentListStart returns the starting index ("main" row) of a valid
+// bottom subagent switcher run ending at hi, or -1 if lines[hi] does not end a
+// valid switcher run.
+func bottomAgentListStart(lines []string, hi int) int {
+	if hi < 0 || hi >= len(lines) || !boundsAgentRow.MatchString(lines[hi]) {
+		return -1
+	}
+	lo := hi
+	for lo > 0 && !boundsAgentMain.MatchString(lines[lo]) && boundsAgentRow.MatchString(lines[lo-1]) {
+		lo--
+	}
+	if !isBottomAgentListRun(lines, lo, hi) {
+		return -1
+	}
+	return lo
 }
 
 func boundsIsIndented(s string) bool {
@@ -237,12 +254,8 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			continue
 		}
 		if boundsAgentRow.MatchString(l) {
-			j := k
-			for j >= 0 && boundsAgentRow.MatchString(lines[j]) {
-				j--
-			}
-			if isBottomAgentListRun(lines, j+1, k) {
-				k = j
+			if lo := bottomAgentListStart(lines, k); lo >= 0 {
+				k = lo - 1
 				continue
 			}
 			break
@@ -339,7 +352,9 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			if optCount == 0 {
 				lastNum = num
 				maxOptLine = i
-				baseDigitCol = digitCol
+				if baseDigitCol < 0 {
+					baseDigitCol = digitCol
+				}
 			} else if num != lastNum-1 {
 				badOpt = true
 				break

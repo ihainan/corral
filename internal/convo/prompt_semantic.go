@@ -544,14 +544,12 @@ func isInBottomAgentList(lines []string, idx int) bool {
 	if idx < 0 || idx >= len(lines) || !boundsAgentRow.MatchString(lines[idx]) {
 		return false
 	}
-	lo, hi := idx, idx
-	for lo > 0 && boundsAgentRow.MatchString(lines[lo-1]) {
-		lo--
-	}
-	for hi+1 < len(lines) && boundsAgentRow.MatchString(lines[hi+1]) {
+	hi := idx
+	for hi+1 < len(lines) && boundsAgentRow.MatchString(lines[hi+1]) && !boundsAgentMain.MatchString(lines[hi+1]) {
 		hi++
 	}
-	return isBottomAgentListRun(lines, lo, hi)
+	lo := bottomAgentListStart(lines, hi)
+	return lo >= 0 && idx >= lo
 }
 
 func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor int) (promptMenuBlock, bool) {
@@ -1114,9 +1112,15 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 		clean := stripBoxBorders(l)
 		trimmedClean := strings.TrimSpace(clean)
 		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean) || IsAskKeyHintLine(trimmedClean) || isStrictMenuKeyHintLine(trimmedClean) || decorPermConfirmQRe.MatchString(trimmedClean)) {
+			if isRuleInsideHeredoc(lines, j, firstOptLine, lim) {
+				continue
+			}
 			break
 		}
 		if !boundsIsIndented(l) && (IsUnindentedSolidPureRule(l) || IsBoxTopLine(l) || (sawAskOrReview && IsSolidTitledRule(l))) {
+			if !IsBoxTopLine(l) && isRuleInsideHeredoc(lines, j, firstOptLine, lim) {
+				continue
+			}
 			if sawAskOrReview {
 				start = j + 1
 				ruleIdx = j
@@ -1129,14 +1133,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			if fb < firstOptLine && isUnindentedPermHead(lines[fb]) {
 				permHeadStart = j + 1
 				ruleIdx = j
-				// Stop immediately at the real top rule directly above a
-				// recognized tool header (regardless of rule width) UNLESS
-				// this rule sits strictly inside an active shell heredoc
-				// body (<<TAG ... TAG), where we must keep scanning upward
-				// to the true outer top rule.
-				if IsBoxTopLine(l) || !isRuleInsideHeredoc(lines, j, firstOptLine, lim) {
-					break
-				}
+				break
 			} else if ruleIdx < 0 {
 				start = j + 1
 				ruleIdx = j

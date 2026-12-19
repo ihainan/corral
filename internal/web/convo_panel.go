@@ -427,8 +427,9 @@ function optdcol(s,  p) {
 function issubmit(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(Submit|Next)[ \t]*$/ }
 function ischat(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?([0-9][0-9]?\.[ \t]+)?Chat about this[ \t]*$/ }
 function isrevhead(s) { return s ~ /^[ \t]*Review your answers[ \t]*$/ }
-function isagentrow(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]/ }
-function isagentmain(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+)?(\342\227\217|\342\227\257)[ \t]+main[ \t]*$/ }
+function isagentrow(s) { return s ~ /^([ \t]*\342\235\257[ \t]+|(  |\t)[ \t]*)(\342\227\217|\342\227\257)[ \t]/ }
+function isagentmain(s) { return s ~ /^([ \t]*\342\235\257[ \t]+|(  |\t)[ \t]*)(\342\227\217|\342\227\257)[ \t]+main[ \t]*$/ }
+function isagentmark(s) { return s ~ /^[ \t]*(\342\235\257[ \t]+(\342\227\217|\342\227\257)|\342\227\257)[ \t]/ }
 function isspinner(s) { return s ~ /^(\*|\302\267|\342\234\242|\342\234\263|\342\234\266|\342\234\273|\342\234\275) ([A-Za-z0-9 -]*\342\200\246.*|Waiting for [0-9]+ background (task|agent|shell)s?.*)$/ }
 function ishintseg(p,  lp) {
   lp = tolower(p)
@@ -511,8 +512,8 @@ END {
       if (isagentrow(l)) {
         j = k; m = 0; hasMark = 0
         while (j >= 1 && isagentrow(L[j])) {
-          if (isagentmain(L[j])) m = 1
-          if (index(L[j], "\342\235\257") > 0 || index(L[j], "\342\227\257") > 0) hasMark = 1
+          if (isagentmark(L[j])) hasMark = 1
+          if (isagentmain(L[j])) { m = 1; j--; break }
           j--
         }
         if (m && !hasMark) {

@@ -470,22 +470,25 @@ export interface DecorativeTailResult {
   failLine?: string
 }
 
-const bottomAgentRowRe = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
-const bottomAgentMainRe = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$/
+const bottomAgentRowRe = /^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]/
+const bottomAgentMainRe = /^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]+main[ \t]*$/
+const bottomAgentExplicitMarkRe = /^[ \t]*(?:❯[ \t]+(?:●|◯)|◯)[ \t]/
 const bottomAgentSwitcherHintRe = /(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch)/i
 
-// isBottomAgentListRun reports whether lines[lo..hi] (a maximal contiguous run
-// of bottomAgentRowRe lines) is genuinely Claude Code's bottom subagent switcher
-// list rather than assistant replies like "● main" or "● main\n● Done.".
+// isBottomAgentListRun reports whether lines[lo..hi] (a contiguous run of
+// bottomAgentRowRe lines starting at the "main" row) is genuinely Claude Code's
+// bottom subagent switcher list rather than assistant replies like "● main" or
+// "● main\n● Done.".
 export function isBottomAgentListRun(lines: string[], lo: number, hi: number): boolean {
   if (lo < 0 || hi >= lines.length || lo > hi) return false
-  let hasMain = false
+  if (!bottomAgentMainRe.test(lines[lo])) return false
   let hasExplicitMark = false
   for (let i = lo; i <= hi; i++) {
-    if (bottomAgentMainRe.test(lines[i])) hasMain = true
-    if (lines[i].includes('❯') || lines[i].includes('◯')) hasExplicitMark = true
+    if (bottomAgentExplicitMarkRe.test(lines[i])) {
+      hasExplicitMark = true
+      break
+    }
   }
-  if (!hasMain) return false
   if (hasExplicitMark) return true
   for (let seen = 0, j = hi + 1; j < lines.length && seen < 2; j++) {
     if (!lines[j].trim()) continue
@@ -495,20 +498,19 @@ export function isBottomAgentListRun(lines: string[], lo: number, hi: number): b
   return false
 }
 
-export function isInBottomAgentList(lines: string[], idx: number): boolean {
-  if (idx < 0 || idx >= lines.length || !bottomAgentRowRe.test(lines[idx])) return false
-  let lo = idx
-  let hi = idx
-  while (lo > 0 && bottomAgentRowRe.test(lines[lo - 1])) lo--
-  while (hi + 1 < lines.length && bottomAgentRowRe.test(lines[hi + 1])) hi++
-  return isBottomAgentListRun(lines, lo, hi)
+export function bottomAgentListStart(lines: string[], hi: number): number {
+  if (hi < 0 || hi >= lines.length || !bottomAgentRowRe.test(lines[hi])) return -1
+  let lo = hi
+  while (lo > 0 && !bottomAgentMainRe.test(lines[lo]) && bottomAgentRowRe.test(lines[lo - 1])) lo--
+  return isBottomAgentListRun(lines, lo, hi) ? lo : -1
 }
 
-export function bottomAgentListStart(lines: string[], idx: number): number {
-  if (!isInBottomAgentList(lines, idx)) return -1
-  let lo = idx
-  while (lo > 0 && bottomAgentRowRe.test(lines[lo - 1])) lo--
-  return lo
+export function isInBottomAgentList(lines: string[], idx: number): boolean {
+  if (idx < 0 || idx >= lines.length || !bottomAgentRowRe.test(lines[idx])) return false
+  let hi = idx
+  while (hi + 1 < lines.length && bottomAgentRowRe.test(lines[hi + 1]) && !bottomAgentMainRe.test(lines[hi + 1])) hi++
+  const lo = bottomAgentListStart(lines, hi)
+  return lo >= 0 && idx >= lo
 }
 
 // Checks that every line in a dialog footer (after the last menu option or

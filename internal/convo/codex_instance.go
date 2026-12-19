@@ -519,7 +519,7 @@ func verifyCodexCallPendingMode(jsonlData []byte, wantCallID string, verbatim bo
 
 var (
 	codexNonToolSubjectRe    = regexp.MustCompile(`(?im)^(?:implement\s+this\s+plan\?$|folder\s+access:?$|trust\s+this\s+folder\?(?:\s|$)|(?:[✨⚡⬆]\s*)?update\s+available\b|(?:[✨⚡⬆]\s*)?(?:codex\s+just\s+got\s+an\s+upgrade|model\s+migration|new\s+model\s+available|introducing\s+\S.*\bmodel\b)|(?:please\s+(?:sign|log)\s+in(?:\s+again)?|sign\s+in\s+(?:to\s+(?:continue|codex)|with\s+(?:chatgpt|openai|api\s+key|device\s+code|browser)|required|expired)|log\s+in\s+(?:to\s+(?:continue|codex)|again|required)|(?:select|choose)\s+(?:a\s+)?login\s+method)\b)`)
-	codexQuestionSubjRe      = regexp.MustCompile(`(?i)^questions?\s+(\d+)/(\d+)\b`)
+	codexQuestionSubjRe      = regexp.MustCompile(`(?i)^questions?\s+(\d+)/(\d+)(?:\s+\(\d+\s+unanswered\))?\s*$`)
 	codexEditsHeaderRe       = regexp.MustCompile(`(?i)^would\s+you\s+like\s+to\s+make\s+the\s+following(?:\s+|\n)edits\?(?:\n|$)`)
 	codexRunApprovalHeaderRe = regexp.MustCompile(`(?i)^would\s+you\s+like\s+to\s+run\s+the\s+following\s+command\?$`)
 )

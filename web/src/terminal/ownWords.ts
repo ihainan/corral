@@ -280,19 +280,21 @@ function stripRowAndCont(lines: string[], n: number): string[] {
 const HINT_SEG = /^(?:Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab\/Arrow keys|Arrow keys) to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel|shift\+tab to approve with this feedback|ctrl\+g to edit in Vim(?: (?:[~./\\]|[A-Za-z]:\\)\S.*)?)$/i
 const NAV_HINT = /Enter to (?:select|confirm|submit)|to navigate|to switch|Space to toggle|Tab to switch questions/i
 const SPINNER = /^[*·✢✳✶✻✽] (?:[A-Za-z0-9 -]*….*|Waiting for \d+ background (?:task|agent|shell)s?.*)$/
-const AGENT_ROW = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]/
-const AGENT_MAIN = /^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$/
+const AGENT_ROW = /^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]/
+const AGENT_MAIN = /^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]+main[ \t]*$/
+const AGENT_EXPLICIT_MARK = /^[ \t]*(?:❯[ \t]+(?:●|◯)|◯)[ \t]/
 const AGENT_SWITCHER_HINT = /(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch)/i
 
 function isBottomAgentListRun(lines: string[], lo: number, hi: number): boolean {
   if (lo < 0 || hi >= lines.length || lo > hi) return false
-  let hasMain = false
+  if (!AGENT_MAIN.test(lines[lo])) return false
   let hasExplicitMark = false
   for (let i = lo; i <= hi; i++) {
-    if (AGENT_MAIN.test(lines[i])) hasMain = true
-    if (lines[i].includes('❯') || lines[i].includes('◯')) hasExplicitMark = true
+    if (AGENT_EXPLICIT_MARK.test(lines[i])) {
+      hasExplicitMark = true
+      break
+    }
   }
-  if (!hasMain) return false
   if (hasExplicitMark) return true
   for (let seen = 0, j = hi + 1; j < lines.length && seen < 2; j++) {
     if (!lines[j].trim()) continue
@@ -300,6 +302,13 @@ function isBottomAgentListRun(lines: string[], lo: number, hi: number): boolean 
     if (AGENT_SWITCHER_HINT.test(lines[j])) return true
   }
   return false
+}
+
+function bottomAgentListStart(lines: string[], hi: number): number {
+  if (hi < 0 || hi >= lines.length || !AGENT_ROW.test(lines[hi])) return -1
+  let lo = hi
+  while (lo > 0 && !AGENT_MAIN.test(lines[lo]) && AGENT_ROW.test(lines[lo - 1])) lo--
+  return isBottomAgentListRun(lines, lo, hi) ? lo : -1
 }
 const ROW_AGE = /[ \t]+\d+[hms][ \t]*$/
 const PURE_RULE = /^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$/
@@ -501,10 +510,9 @@ export function extractAskRegion(text: string): string[] | null {
       continue
     }
     if (AGENT_ROW.test(l)) {
-      let j = k
-      while (j >= 0 && AGENT_ROW.test(lines[j])) j--
-      if (isBottomAgentListRun(lines, j + 1, k)) {
-        k = j
+      const lo = bottomAgentListStart(lines, k)
+      if (lo >= 0) {
+        k = lo - 1
         continue
       }
       break
@@ -551,7 +559,6 @@ export function extractAskRegion(text: string): string[] | null {
   const limit = Math.max(0, scanStart - 80)
   let baseDigitCol = -1
   {
-    let cursorCol = -1
     let minCol = -1
     let seenOpt = false
     for (let i = scanStart; i >= limit; i--) {
@@ -565,16 +572,10 @@ export function extractAskRegion(text: string): string[] | null {
       if (m) {
         seenOpt = true
         const col = l.indexOf(m[2] + '.')
-        if (col >= 0) {
-          if (m[1]) {
-            cursorCol = col
-            break
-          }
-          if (minCol < 0 || col < minCol) minCol = col
-        }
+        if (col >= 0 && (minCol < 0 || col < minCol)) minCol = col
       }
     }
-    baseDigitCol = cursorCol >= 0 ? cursorCol : minCol
+    baseDigitCol = minCol
   }
   for (let i = scanStart; i >= limit; i--) {
     const l = lines[i]

@@ -1048,6 +1048,70 @@ func TestSteadyAwkRound2Parity(t *testing.T) {
 		"  ● main",
 		"❯ ◯ writer  2s",
 	}, "\n")
+	replyAboveSwitcher := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"  Ask  Branch   Submit",
+		"",
+		"  │ Which branch should we check?",
+		"",
+		"❯ 1. main",
+		"  2. release",
+		"",
+		"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+		"● The branch is main.",
+		"  ● main",
+		"❯ ◯ writer  2s",
+	}, "\n")
+	proseCursorReply := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"  Ask  Branch   Submit",
+		"",
+		"  │ Which branch should we check?",
+		"",
+		"❯ 1. main",
+		"  2. release",
+		"",
+		"  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+		"",
+		"● main",
+		"● Run this from the ❯ prompt.",
+	}, "\n")
+	scrolledPlain := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  Ask  Backup   Submit",
+		"",
+		"  │ Choose backup policy:",
+		"",
+		"❯ 2. Keep",
+		"  3. Archive",
+		"     4. Keep snapshot copies",
+		"",
+		"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	scrolledArrowsOpt3 := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  Ask  Backup   Submit",
+		"",
+		"  │ Choose backup policy:",
+		"",
+		"↑ 2. Keep",
+		"❯ ↓ 3. Archive",
+		"     4. Keep snapshot copies",
+		"",
+		"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
+	scrolledArrowsOpt2 := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  Ask  Backup   Submit",
+		"",
+		"  │ Choose backup policy:",
+		"",
+		"❯ ↑ 2. Keep",
+		"↓ 3. Archive",
+		"     4. Keep snapshot copies",
+		"",
+		"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
 
 	cases := []struct {
 		name        string
@@ -1060,6 +1124,11 @@ func TestSteadyAwkRound2Parity(t *testing.T) {
 		{name: "single_bullet_main_with_bg_task_bar", screen: bgTaskReply, wantBounded: false},
 		{name: "two_solid_assistant_replies", screen: twoSolidReplies, wantBounded: false},
 		{name: "real_two_row_subagent_switcher", screen: realSwitcher, wantBounded: true},
+		{name: "col0_assistant_reply_above_real_switcher", screen: replyAboveSwitcher, wantBounded: false},
+		{name: "prose_cursor_reply_after_bullet_main", screen: proseCursorReply, wantBounded: false},
+		{name: "scrolled_plain_wrapped_continuation", screen: scrolledPlain, wantBounded: false},
+		{name: "scrolled_arrows_opt3_wrapped_continuation", screen: scrolledArrowsOpt3, wantBounded: false},
+		{name: "scrolled_arrows_opt2_wrapped_continuation", screen: scrolledArrowsOpt2, wantBounded: false},
 	}
 
 	for _, tc := range cases {

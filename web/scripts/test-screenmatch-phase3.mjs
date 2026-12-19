@@ -33,8 +33,50 @@ const ownWordsUrl = transpileDataUrl('web/src/terminal/ownWords.ts', {
 })
 
 const { readAskScreen, diagnoseAskScreen } = await import(askScreenUrl)
-const { checkDialogReady, choices, codexAsk, devinAsk, promptBlock } = await import(menuUrl)
-const { frame } = await import(ownWordsUrl)
+const { checkDialogReady, choices, codexAsk, devinAsk, menuPromptSame, promptBlock } = await import(menuUrl)
+const { extractAskRegion, frame } = await import(ownWordsUrl)
+
+function assertReadyExact(label, rd, wantSelected, wantSubject, wantChoices) {
+  assert.equal(rd.ready, true, `${label}: expected ready=true, got ${JSON.stringify(rd)}`)
+  assert.equal(rd.selected, wantSelected, `${label}: selected=${rd.selected}, want ${wantSelected}`)
+  assert.equal(rd.subject, wantSubject, `${label}: subject mismatch`)
+  assert.equal(rd.choices.length, wantChoices.length, `${label}: choice count mismatch`)
+  for (let i = 0; i < wantChoices.length; i++) {
+    const got = rd.choices[i]
+    const w = wantChoices[i]
+    assert.equal(got.key, w.key, `${label}: choices[${i}].key mismatch`)
+    assert.equal(got.label, w.label, `${label}: choices[${i}].label mismatch`)
+    assert.equal(got.rawLabel ?? got.label, w.rawLabel, `${label}: choices[${i}].rawLabel mismatch`)
+    assert.equal(got.wrappedLabel ?? got.label, w.wrappedLabel, `${label}: choices[${i}].wrappedLabel mismatch`)
+  }
+}
+
+// Mutation sanity check: corrupting subject or choices[1].label must fail assertReadyExact immediately.
+{
+  const baseRd = {
+    ready: true,
+    selected: 0,
+    subject: 'Run this command?\npwd',
+    choices: [
+      { key: '1', label: 'Yes', rawLabel: 'Yes', wrappedLabel: 'Yes' },
+      { key: '2', label: 'No', rawLabel: 'No', wrappedLabel: 'No' },
+    ],
+  }
+  const want = [
+    { key: '1', label: 'Yes', rawLabel: 'Yes', wrappedLabel: 'Yes' },
+    { key: '2', label: 'No', rawLabel: 'No', wrappedLabel: 'No' },
+  ]
+  assert.throws(() => assertReadyExact('mutate_subject', { ...baseRd, subject: 'Run this command?\nrm -rf /' }, 0, baseRd.subject, want))
+  assert.throws(() =>
+    assertReadyExact(
+      'mutate_choice1_label',
+      { ...baseRd, choices: [baseRd.choices[0], { ...baseRd.choices[1], label: 'Always' }] },
+      0,
+      baseRd.subject,
+      want,
+    ),
+  )
+}
 
 // #1: Codex question body containing "Questions 9/9" must keep outer "Questions 2/2" header.
 {
@@ -676,6 +718,438 @@ const { frame } = await import(ownWordsUrl)
   )
   assert.equal(choices(agyBoxed, 'opencode').length, 0, 'P1-12 choices(opencode) must reject agy cursor box')
   assert.equal(checkDialogReady('opencode', agyBoxed).ready, false, 'P1-12 checkDialogReady(opencode) must reject agy cursor box')
+  assert.equal(menuPromptSame(agyBoxed, agyBoxed, 'opencode'), false, 'P3-01 menuPromptSame(opencode) must reject agy cursor box')
 }
 
-console.log('test-screenmatch-phase3: all 10 repros + Round 2 P1-01..P1-12 + dialog-scope parity passed')
+// --- Round 3 Final Closure Cases (P1-01..P1-11, P2-02, P3-01) ---
+
+// R3 P1-01: Historical approval header in summary & no-blank Questions 1/2 above Questions 2/2, plus embedded Q9/9 under turn bullet.
+{
+  const summaryEdits = [
+    '• Summary:',
+    '',
+    '  Would you like to make the following edits?',
+    '',
+    '  Questions 2/2',
+    '  Which region?',
+    '  › 1. West',
+    '    2. East',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  const noBlankQ12 = [
+    '• Summary:',
+    '',
+    '  Questions 1/2',
+    '  Chose dev.',
+    '  Questions 2/2',
+    '  Which region?',
+    '  › 1. West',
+    '    2. East',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  const wantOpts = [
+    { key: '1', label: 'West', rawLabel: 'West', wrappedLabel: 'West' },
+    { key: '2', label: 'East', rawLabel: 'East', wrappedLabel: 'East' },
+  ]
+  for (const [label, scr] of [
+    ['R3 P1-01 summary_edits_above_q22', summaryEdits],
+    ['R3 P1-01 noblank_q12_above_q22', noBlankQ12],
+  ]) {
+    assertReadyExact(label, checkDialogReady('codex', scr), 0, 'Questions 2/2\nWhich region?', wantOpts)
+    const cx = codexAsk(scr)
+    assert.deepEqual(
+      { kind: cx?.kind, index: cx?.index, total: cx?.total, question: cx?.question },
+      { kind: 'question', index: 2, total: 2, question: 'Which region?' },
+      `${label}: codexAsk mismatch`,
+    )
+  }
+
+  const embeddedUnderBullet = [
+    '• Assistant intro:',
+    '',
+    '  Questions 2/2',
+    '  Which heading should we keep?',
+    '  Questions 9/9',
+    '  Pick one below.',
+    '',
+    '  › 1. Keep outer heading',
+    '    2. Keep inner heading',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  assertReadyExact(
+    'R3 P1-01 embedded_q99_under_bullet',
+    checkDialogReady('codex', embeddedUnderBullet),
+    0,
+    'Questions 2/2\nWhich heading should we keep?\nQuestions 9/9\nPick one below.',
+    [
+      { key: '1', label: 'Keep outer heading', rawLabel: 'Keep outer heading', wrappedLabel: 'Keep outer heading' },
+      { key: '2', label: 'Keep inner heading', rawLabel: 'Keep inner heading', wrappedLabel: 'Keep inner heading' },
+    ],
+  )
+  const cxEmb = codexAsk(embeddedUnderBullet)
+  assert.equal(cxEmb?.kind, 'question')
+  assert.equal(cxEmb?.index, 2)
+  assert.equal(cxEmb?.total, 2)
+}
+
+// R3 P1-02: "• Checking the project.\n────" directly above Codex approval header (no blank line).
+{
+  const prefix = '• Checking the project.\n────────────────────────────────\n'
+  const wantApprovalOpts = [
+    { key: '1', label: 'Yes, proceed (y)', rawLabel: 'Yes, proceed (y)', wrappedLabel: 'Yes, proceed (y)' },
+    {
+      key: '2',
+      label: 'No, and tell Codex what to do differently (esc)',
+      rawLabel: 'No, and tell Codex what to do differently (esc)',
+      wrappedLabel: 'No, and tell Codex what to do differently (esc)',
+    },
+  ]
+  const pwdScr =
+    prefix +
+    [
+      '  Would you like to run the following command?',
+      '',
+      '  $ pwd',
+      '',
+      '  › 1. Yes, proceed (y)',
+      '    2. No, and tell Codex what to do differently (esc)',
+      '',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n')
+  assertReadyExact(
+    'R3 P1-02 bullet_rule_pwd',
+    checkDialogReady('codex', pwdScr),
+    0,
+    'Would you like to run the following command?\n$ pwd',
+    wantApprovalOpts,
+  )
+  assert.equal(codexAsk(pwdScr)?.kind, 'run')
+
+  const screen4 =
+    prefix +
+    [
+      '  Would you like to run the following command?',
+      '',
+      "    $ cat <<'EOF'",
+      '    › 1. Example',
+      '    Questions 9/9',
+      '    EOF',
+      '',
+      '  › 1. Yes, proceed (y)',
+      '    2. No, and tell Codex what to do differently (esc)',
+      '',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n')
+  assertReadyExact(
+    'R3 P1-02 bullet_rule_screen4',
+    checkDialogReady('codex', screen4),
+    0,
+    "Would you like to run the following command?\n$ cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF",
+    wantApprovalOpts,
+  )
+  assert.equal(codexAsk(screen4)?.kind, 'run')
+
+  const screenEdit4 =
+    prefix +
+    [
+      '  Would you like to make the following edits?',
+      '',
+      '    Description: update section',
+      '    Questions 9/9',
+      '',
+      '  › 1. Yes, proceed (y)',
+      '    2. No, and tell Codex what to do differently (esc)',
+      '',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n')
+  assertReadyExact(
+    'R3 P1-02 bullet_rule_edit4',
+    checkDialogReady('codex', screenEdit4),
+    0,
+    'Would you like to make the following edits?\nDescription: update section\nQuestions 9/9',
+    wantApprovalOpts,
+  )
+  assert.equal(codexAsk(screenEdit4)?.kind, 'edits')
+
+  const screenEditDiff =
+    prefix +
+    [
+      '  Would you like to make the following edits?',
+      '',
+      '  diff --git a/file b/file',
+      '  Questions 9/9',
+      '',
+      '  › 1. Yes, proceed (y)',
+      '    2. No, and tell Codex what to do differently (esc)',
+      '',
+      '  Press enter to confirm or esc to cancel',
+    ].join('\n')
+  assertReadyExact(
+    'R3 P1-02 bullet_rule_editDiff',
+    checkDialogReady('codex', screenEditDiff),
+    0,
+    'Would you like to make the following edits?\ndiff --git a/file b/file\nQuestions 9/9',
+    wantApprovalOpts,
+  )
+  assert.equal(codexAsk(screenEditDiff)?.kind, 'edits')
+}
+
+// R3 P1-03: Headerless Codex options below "• Previous\n────" must not borrow historical content.
+{
+  const scr = [
+    '• Previous',
+    '────────────────────────────────',
+    '  › 1. West',
+    '    2. East',
+    '  tab to add notes | enter to submit answer',
+  ].join('\n')
+  const rd = checkDialogReady('codex', scr)
+  assert.equal(rd.ready, false, 'R3 P1-03 headerless below rule must fail closed')
+  assert.equal(rd.reason, 'codex_missing_subject', `R3 P1-03 reason=${rd.reason}`)
+  assert.equal(codexAsk(scr), null, 'R3 P1-03 codexAsk must return null')
+}
+
+// R3 P1-04: Side-by-side preview truncated before footer vs full fixture.
+{
+  const full = readFileSync(join(repoRoot, 'testdata', 'screens', 'ask-preview-truncated-opt2.txt'), 'utf8')
+  const head8 = full.split('\n').slice(0, 8).join('\n')
+  const rdTrunc = checkDialogReady('claude', head8)
+  assert.equal(rdTrunc.ready, false, 'R3 P1-04 head -n 8 beside preview must fail closed')
+  assert.equal(rdTrunc.reason, 'claude_missing_footer', `R3 P1-04 reason=${rdTrunc.reason}`)
+
+  assertReadyExact(
+    'R3 P1-04 full_beside_preview',
+    checkDialogReady('claude', full),
+    1,
+    '←  ☐ Database  ☐ Features  ✔ Submit  →\nWhich database should the service use?',
+    [
+      { key: '1', label: 'PostgreSQL', rawLabel: 'PostgreSQL', wrappedLabel: 'PostgreSQL' },
+      { key: '2', label: 'SQLite', rawLabel: 'SQLite', wrappedLabel: 'SQLite' },
+      { key: '3', label: 'Redis', rawLabel: 'Redis', wrappedLabel: 'Redis' },
+    ],
+  )
+}
+
+// R3 P1-05: Heredoc internal rule without inner Bash header & heredoc with "1. First" above inner Bash header.
+{
+  const heredocNoInnerHead = [
+    '─'.repeat(72),
+    'Bash command',
+    '',
+    "  cat <<'EOF'",
+    '─'.repeat(72),
+    '  echo hello',
+    '  EOF',
+    '',
+    'Do you want to proceed?',
+    '❯ 1. Yes',
+    '  2. No',
+    '',
+    'Esc to cancel',
+  ].join('\n')
+  const heredocWithNum = [
+    '─'.repeat(72),
+    'Bash command',
+    '',
+    "  cat <<'EOF'",
+    '  1. First',
+    '─'.repeat(72),
+    'Bash command',
+    '  echo hello',
+    '  EOF',
+    '',
+    'Do you want to proceed?',
+    '❯ 1. Yes',
+    '  2. No',
+    '',
+    'Esc to cancel',
+  ].join('\n')
+  const yesNo = [
+    { key: '1', label: 'Yes', rawLabel: 'Yes', wrappedLabel: 'Yes' },
+    { key: '2', label: 'No', rawLabel: 'No', wrappedLabel: 'No' },
+  ]
+  assertReadyExact(
+    'R3 P1-05 heredoc_no_inner_head',
+    checkDialogReady('claude', heredocNoInnerHead),
+    0,
+    "Bash command\ncat <<'EOF'\necho hello\nEOF\nDo you want to proceed?",
+    yesNo,
+  )
+  assert.ok(promptBlock(heredocNoInnerHead)?.promptBody.includes("cat <<'EOF'"))
+  assert.equal(
+    menuPromptSame(heredocNoInnerHead, heredocNoInnerHead.replace("cat <<'EOF'", "wc -l <<'EOF'"), 'claude'),
+    false,
+    'R3 P1-05 menuPromptSame(cat, wc) without inner header must be false',
+  )
+
+  assertReadyExact(
+    'R3 P1-05 heredoc_with_num1',
+    checkDialogReady('claude', heredocWithNum),
+    0,
+    "Bash command\ncat <<'EOF'\n1. First\nBash command\necho hello\nEOF\nDo you want to proceed?",
+    yesNo,
+  )
+  assert.ok(promptBlock(heredocWithNum)?.promptBody.includes("cat <<'EOF'"))
+  assert.equal(
+    menuPromptSame(heredocWithNum, heredocWithNum.replace("cat <<'EOF'", "wc -l <<'EOF'"), 'claude'),
+    false,
+    'R3 P1-05 menuPromptSame(cat, wc) with 1. First must be false',
+  )
+}
+
+// R3 P1-06: Column-0 assistant reply above real switcher & prose containing "❯" must fail closed across all parsers + ownWords.
+{
+  const replyAboveSwitcher = [
+    '────────────────────────────────────────────────────────────',
+    '  Ask  Branch   Submit',
+    '',
+    '  │ Which branch?',
+    '',
+    '❯ 1. main',
+    '  2. release',
+    '',
+    '  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel',
+    '● The branch is main.',
+    '  ● main',
+    '❯ ◯ writer  2s',
+  ].join('\n')
+  const proseCursor = [
+    '────────────────────────────────────────────────────────────',
+    '  Ask  Branch   Submit',
+    '',
+    '  │ Which branch?',
+    '',
+    '❯ 1. main',
+    '  2. release',
+    '',
+    '  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel',
+    '',
+    '● main',
+    '● Run this from the ❯ prompt.',
+  ].join('\n')
+  for (const [label, scr] of [
+    ['R3 P1-06 reply_above_switcher', replyAboveSwitcher],
+    ['R3 P1-06 prose_cursor_reply', proseCursor],
+  ]) {
+    assert.equal(checkDialogReady('claude', scr).ready, false, `${label}: checkDialogReady must fail closed`)
+    assert.equal(choices(scr, 'claude').length, 0, `${label}: choices must return empty`)
+    assert.equal(readAskScreen(scr).kind, 'unknown', `${label}: readAskScreen must return unknown`)
+    assert.equal(extractAskRegion(scr), null, `${label}: extractAskRegion must return null`)
+  }
+}
+
+// R3 P1-08 + P2-02: Scrolled arrows with cursor on option 2 (exact subject & options + readAskScreen + extractAskRegion parity).
+{
+  const scrolledArrowsOpt2 = [
+    '────────────────────────────────────────────',
+    '  Ask  Backup   Submit',
+    '',
+    '  │ Choose backup policy:',
+    '',
+    '❯ ↑ 2. Keep',
+    '↓ 3. Archive',
+    '     4. Keep snapshot copies',
+    '',
+    '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const rdOpt2 = checkDialogReady('claude', scrolledArrowsOpt2)
+  assertReadyExact(
+    'R3 P1-08 scrolled_arrows_opt2',
+    rdOpt2,
+    0,
+    'Ask  Backup   Submit\nChoose backup policy:',
+    [
+      { key: '2', label: 'Keep', rawLabel: 'Keep', wrappedLabel: 'Keep' },
+      { key: '3', label: 'Archive', rawLabel: 'Archive', wrappedLabel: 'Archive' },
+    ],
+  )
+  assert.equal(rdOpt2.choices[1].desc, '4. Keep snapshot copies', 'R3 P1-08 choices[1].desc mismatch')
+  const ask = readAskScreen(scrolledArrowsOpt2)
+  assert.equal(ask.kind, 'question', `R3 P1-08 readAskScreen failed: ${JSON.stringify(diagnoseAskScreen(scrolledArrowsOpt2))}`)
+  assert.equal(ask.options.length, 2, `R3 P1-08 readAskScreen fabricated option 4: ${JSON.stringify(ask.options)}`)
+  assert.deepEqual(
+    ask.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor, desc: o.desc })),
+    [
+      { n: 2, label: 'Keep', cursor: true, desc: undefined },
+      { n: 3, label: 'Archive', cursor: false, desc: '4. Keep snapshot copies' },
+    ],
+  )
+  assert.equal(extractAskRegion(scrolledArrowsOpt2), null, 'R3 P2-02 scrolled_arrows_opt2 extractAskRegion parity with Go AskDialogBounds')
+}
+
+// R3 P2-02: Narrow wrapped continuations (screenNum1/screenNum3) extractAskRegion + frame parity.
+{
+  const screenNum1 = [
+    '────────────────────────────────────────────',
+    '  Ask  Backup   Submit',
+    '',
+    '  │ Choose backup policy:',
+    '',
+    '❯ 1. Keep live volumes',
+    '     Standard retention mode.',
+    '  2. Archive old snapshots, including',
+    '     1. Keep snapshot copies',
+    '',
+    '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const screenNum3 = screenNum1.replace('     1. Keep snapshot copies', '     3. Keep snapshot copies')
+  for (const [label, scr] of [
+    ['screenNum1', screenNum1],
+    ['screenNum3', screenNum3],
+  ]) {
+    const reg = extractAskRegion(scr)
+    assert.ok(reg && reg[0] === '  Ask  Backup   Submit' && reg[reg.length - 1].includes('Keep snapshot copies'), `R3 P2-02 ${label} extractAskRegion mismatch: ${JSON.stringify(reg)}`)
+  }
+}
+
+// R3 P1-09: OpenCode mixed SGR 7 + SGR 44 conflict & bold-only rejection.
+{
+  const head = '  ┃\n  ┃  \x1b[33m△ Permission required\x1b[0m\n  ┃\n  ┃  $ pwd\n  ┃\n'
+  const tail = '\n  ┃                                                  ~/sample-project'
+  const mixedRevBg = `${head}  ┃   \x1b[7mAllow once\x1b[0m   \x1b[44mAlways allow\x1b[0m   Reject        ctrl+f fullscreen  ⇆ select  enter confirm${tail}`
+  const boldOnly = `${head}  ┃   \x1b[1mAllow once\x1b[0m   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm${tail}`
+  assert.equal(checkDialogReady('opencode', mixedRevBg).ready, false, 'R3 P1-09 mixed SGR 7 + SGR 44 must fail closed')
+  assert.equal(checkDialogReady('opencode', boldOnly).ready, false, 'R3 P1-09 bold-only must fail closed')
+}
+
+// R3 P1-10: 2-line button bar + ~/enter confirm without Permission required header or row hint must fail closed.
+{
+  const twoLine = '  ┃   \x1b[7mAllow once\x1b[0m   Always allow   Reject\n  ┃  ~/enter confirm'
+  assert.equal(choices(twoLine, 'opencode').length, 0, 'R3 P1-10 2-line ~/enter confirm choices must be empty')
+  assert.equal(checkDialogReady('opencode', twoLine).ready, false, 'R3 P1-10 2-line ~/enter confirm checkDialogReady must fail closed')
+}
+
+// R3 P1-11: Antigravity truncated second segment & prose rejection, comma & 2-space footer acceptance.
+{
+  const baseIncomplete = [
+    '────────────────',
+    ' Run this command?',
+    "   cat <<'EOF'",
+    '   › 1. Preview only',
+    '        7. Detail',
+    '     2. Cancel',
+  ].join('\n')
+  for (const bad of ['  Enter to select · esc to', '  Enter to confirm your name']) {
+    assert.equal(choices(`${baseIncomplete}\n${bad}`, 'agy').length, 0, `R3 P1-11 agy must reject ${JSON.stringify(bad)}`)
+    assert.equal(checkDialogReady('agy', `${baseIncomplete}\n${bad}`).ready, false, `R3 P1-11 checkDialogReady(agy) must reject ${JSON.stringify(bad)}`)
+  }
+  const yesNo = [
+    { key: '1', label: 'Yes', rawLabel: 'Yes', wrappedLabel: 'Yes' },
+    { key: '2', label: 'No', rawLabel: 'No', wrappedLabel: 'No' },
+  ]
+  for (const good of [' enter confirm, esc cancel', ' enter confirm  esc cancel', ' ↑/↓ Navigate · enter Confirm', ' ↑↓ Navigate · enter Confirm']) {
+    const scr = [
+      '────────────────────────────────────────────────────────────',
+      ' Run this command?',
+      '   pwd',
+      '',
+      ' › 1. Yes',
+      '   2. No',
+      '',
+      good,
+    ].join('\n')
+    assertReadyExact(`R3 P1-11 agy ${good.trim()}`, checkDialogReady('agy', scr), 0, 'Run this command?\npwd', yesNo)
+  }
+}
+
+console.log('test-screenmatch-phase3: all 10 repros + Round 2/3 P1-01..P1-12 + dialog-scope + P3-01 parity passed')
