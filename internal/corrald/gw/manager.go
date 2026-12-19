@@ -4058,6 +4058,16 @@ func (m *Manager) runUpdateOp(ctx context.Context, rop *runningOp, op *store.Cor
 				return nil
 			}
 		}
+		sc.mu.Lock()
+		curCl := sc.client
+		sc.mu.Unlock()
+		if client != nil && curCl != nil && curCl != client {
+			// Defense-in-depth when upgrading from an older remote corrald
+			// that sent HandoffResult before EventDaemonReconnect: only mark
+			// old client handedOver AFTER reconnectSharedConnLocked has
+			// replaced sc.client with curCl.
+			client.markHandedOver()
+		}
 		if isCancelled() {
 			return nil
 		}
