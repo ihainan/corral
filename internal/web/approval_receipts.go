@@ -709,12 +709,26 @@ func (s *Server) verifyReceiptLiveProc(ctx context.Context, req logReceiptConfir
 		if !ok {
 			return false
 		}
-		if probe.noProc {
-			return true
+		if !probe.noProc {
+			if probe.fgClaude != nil || probe.fgClaudeNoSess != nil ||
+				canonicalAgentKind(probe.otherFGAgent) != "opencode" ||
+				probe.otherFGPID != req.expectedPID || probe.otherFGStart != req.expectedStart {
+				return false
+			}
 		}
-		return probe.fgClaude == nil && probe.fgClaudeNoSess == nil &&
-			canonicalAgentKind(probe.otherFGAgent) == "opencode" &&
-			probe.otherFGPID == req.expectedPID && probe.otherFGStart == req.expectedStart
+		// P1-02: Re-verify the live OpenCode session has not switched in-place
+		// inside the same running process (PID/Start unchanged).
+		dbPath := strings.TrimSpace(req.logPath)
+		if dbPath == "" {
+			dbPath = strings.TrimSpace(req.cursor.ocDBPath)
+		}
+		var snapPtr *convo.OpenCodeCallCheckSnapshot
+		if dbPath != "" && ocSessionID.MatchString(req.agentSession) {
+			if snap, err := s.ocCallCheck(ctx, req.sess, dbPath, req.agentSession, ""); err == nil && snap.Found {
+				snapPtr = &snap
+			}
+		}
+		return s.verifyOpenCodeHerdrSessionLive(ctx, req.sess, req.socket, req.pane, req.agentSession, snapPtr)
 	}
 	if req.sess.Client() == nil {
 		return false
@@ -745,8 +759,13 @@ func (s *Server) verifyReceiptLiveProc(ctx context.Context, req logReceiptConfir
 	if l.paneOther || l.paneMissing {
 		return false
 	}
-	for _, p := range l.procs {
+	for i := range l.procs {
+		p := l.procs[i]
 		if p.pid == req.expectedPID && p.start == req.expectedStart && p.fg {
+			if req.agentKind == "opencode" {
+				liveSID, why, ocErr := s.ocSessionOfInteractive(lctx, req.sess, &p, req.pane, l, true)
+				return ocErr == nil && why == "" && liveSID == req.agentSession
+			}
 			return true
 		}
 	}

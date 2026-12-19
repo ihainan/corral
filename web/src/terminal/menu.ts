@@ -1584,6 +1584,75 @@ function openCodeHorizontalMenu(text: string): { out: Choice[]; subject: string;
   return null
 }
 
+const ocFooterTokenRe =
+  /^(?:↑↓|↓↑|⇆|←→|tab|space|enter|esc|ctrl\+[a-z0-9])\s+(?:select|submit|confirm|dismiss|cancel|toggle|switch|fullscreen|navigate|choose|next|continue|back)(?:\s+\w+)?$/i
+
+function isOpenCodeKeyHintFooter(s: string): boolean {
+  const t = s.trim()
+  if (!t || t.includes('❯')) return false
+  const parts = t.split(/ {2,}/)
+  if (!parts.length) return false
+  let hasSubmitOrEsc = false
+  for (const raw of parts) {
+    const p = raw.trim()
+    if (!p) continue
+    if (!ocFooterTokenRe.test(p)) return false
+    const low = p.toLowerCase()
+    if (low.startsWith('enter ') || low.startsWith('esc ')) hasSubmitOrEsc = true
+  }
+  return hasSubmitOrEsc
+}
+
+// extractOpenCodeBottomSidebarCard mirrors Go's extractOpenCodeBottomSidebarCard:
+// returns ONLY the bottommost contiguous ┃/│-prefixed card block at the foot of
+// lines so a trailing blank gap followed by a newly-starting "┃" card never
+// falls back to an earlier completed dialog above it.
+function extractOpenCodeBottomSidebarCard(lines: string[]): string[] | null {
+  let end = lines.length
+  while (end > 0 && !lines[end - 1].trim()) end--
+  if (end === 0 || !ocLeftBarStripRe.test(lines[end - 1])) return null
+  let start = end - 1
+  while (start > 0 && ocLeftBarStripRe.test(lines[start - 1])) start--
+  const block: string[] = []
+  for (let i = start; i < end; i++) {
+    block.push(lines[i].replace(ocLeftBarStripRe, ''))
+  }
+  return block
+}
+
+// openCodeNumberedMenu mirrors Go's parseOpenCodeNumberedMenu for OpenCode's
+// ┃-framed numbered question/choice menus.
+function openCodeNumberedMenu(
+  lines: string[],
+  requireFooter: boolean,
+): { out: Choice[]; selected: number; subject: string } | null {
+  let end = lines.length
+  while (end > 0 && !lines[end - 1].trim()) end--
+  if (end === 0) return null
+  const slice = lines.slice(0, end)
+  const block = extractOpenCodeBottomSidebarCard(slice)
+  if (block !== null) {
+    let bEnd = block.length
+    if (bEnd === 0 || !block[bEnd - 1].trim()) return null
+    if (block[bEnd - 1].trimStart().startsWith('╹▀')) return null
+    if (isOpenCodePathFooter(block[bEnd - 1].trim())) {
+      bEnd--
+      if (bEnd > 0 && !block[bEnd - 1].trim()) bEnd--
+      if (bEnd === 0 || !block[bEnd - 1].trim()) return null
+    }
+    const work = block.slice(0, bEnd)
+    if (isOpenCodeKeyHintFooter(work[bEnd - 1])) {
+      work[bEnd - 1] = 'Enter to select · Esc to cancel'
+    }
+    const m = menuAt(work, false, false, undefined, false, true, false)
+    if (m.top < 0 || m.out.length < 2 || m.selected < 0) return null
+    return { out: m.out, selected: m.selected, subject: menuSubjectOf(work, m.top, false) }
+  }
+  const m = menuAt(slice, false, false, undefined, false, requireFooter, false)
+  if (m.top < 0 || m.out.length < 2 || m.selected < 0) return null
+  return { out: m.out, selected: m.selected, subject: menuSubjectOf(slice, m.top, false) }
+}
+
 // choices: the menu's, as the agent whose screen it is draws it (agent:
 // claude, codex…; Codex's own hint lines and wrapping known).
 export function choices(text: string, agent?: string): Choice[] {
@@ -1591,8 +1660,9 @@ export function choices(text: string, agent?: string): Choice[] {
   if (agent === 'opencode') {
     const oc = openCodeHorizontalMenu(text)
     if (oc) return oc.out
-    const plain = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '')
-    return menuAt(plain.split('\n'), false, false, undefined, false, false, false).out
+    const plain = text.replace(/\x00/g, '').replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '')
+    const num = openCodeNumberedMenu(plain.split('\n'), false)
+    return num ? num.out : []
   }
   if (agent !== 'codex') {
     const out = menuAt(text.split('\n'), false, agent === 'agy', undefined, false, agent === 'agy').out
@@ -3183,10 +3253,10 @@ export function menuPromptSame(a: string, b: string, agent?: string): boolean {
     if (agent === 'opencode') {
       const oc = openCodeHorizontalMenu(text)
       if (oc) return { opts: oc.out, subject: oc.subject }
-      const lines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
-      const m = menuAt(lines, false, false, undefined, false, true, false)
-      if (m.top < 0 || !m.out.length) return null
-      return { opts: m.out, subject: menuSubjectOf(lines, m.top, false) }
+      const lines = text.replace(/\x00/g, '').replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
+      const m = openCodeNumberedMenu(lines, true)
+      if (!m) return null
+      return { opts: m.out, subject: m.subject }
     }
     if (codex) {
       const cx = codexLinesWithFooter(text)
@@ -3444,13 +3514,13 @@ export function checkDialogReady(agent: string, rawScreen: string): DialogReadin
     if (oc && oc.out.length >= 2 && oc.selected >= 0) {
       return { ready: true, choices: oc.out, selected: oc.selected, subject: oc.subject }
     }
-    const m = menuAt(lines, false, false, undefined, false, true, false)
-    if (m.top >= 0 && m.out.length >= 2 && m.selected >= 0) {
+    const m = openCodeNumberedMenu(lines, true)
+    if (m) {
       return {
         ready: true,
         choices: m.out,
         selected: m.selected,
-        subject: menuSubjectOf(lines, m.top, false),
+        subject: m.subject,
       }
     }
     return notReady('opencode_dialog_not_ready')

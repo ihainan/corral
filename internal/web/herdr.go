@@ -4069,8 +4069,12 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 		if aerr == nil {
 			ansiScreen = strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
 			full = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(ansiScreen), ""), " \t\n")
-			sum := sha256.Sum256(steadyScreen([]byte(full)))
-			digest = hex.EncodeToString(sum[:])
+			if s.screenMatchV2On() {
+				digest = ocV2ScreenDigest(full, ansiScreen)
+			} else {
+				sum := sha256.Sum256(steadyScreen([]byte(full)))
+				digest = hex.EncodeToString(sum[:])
+			}
 			text = full
 			if len(text) > maxScreenBytes {
 				at := len(text) - maxScreenBytes
@@ -4125,8 +4129,10 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 				if ansiScreen != "" {
 					evalScreen = ansiScreen
 				} else if ac, derr := herdrDialWaitFn(ctx, sess.Client(), s.herdrSocks.get(sess.ID), 2*time.Second); derr == nil {
-					if aScr, _, _, aerr := readHerdrOpenCodeANSI(ctx, ac, pane); aerr == nil && aScr != "" {
+					if aScr, aPlain, _, aerr := readHerdrOpenCodeANSI(ctx, ac, pane); aerr == nil && aScr != "" {
 						evalScreen = aScr
+						digest = ocV2ScreenDigest(aPlain, aScr)
+						resp["digest"] = digest
 						if m, ok := convo.ParseChoiceMenuFor("opencode", aScr); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
 							ocFocusedChoice = m.Options[m.Selected].Target
 						}
@@ -4135,8 +4141,13 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			s.populateHerdrScreenV2(ctx, sess, s.herdrSocks.get(sess.ID), pane, agentKind, hp, evalScreen, text, digest, resp)
-			if agentKind == "opencode" && ocFocusedChoice != "" && resp["screen_not_ready"] != true && resp["approval_readonly"] != true {
-				resp["focused_choice"] = ocFocusedChoice
+			if agentKind == "opencode" && resp["screen_not_ready"] != true && resp["approval_readonly"] != true {
+				if ocFocusedChoice != "" {
+					resp["focused_choice"] = ocFocusedChoice
+				}
+				if evalScreen != "" && strings.Contains(evalScreen, "\x1b[") {
+					resp["ansi_text"] = clipANSIScreen(evalScreen)
+				}
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, http.StatusOK, resp)
@@ -4854,8 +4865,12 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			ansiRaw = strings.TrimRight(strings.ReplaceAll(ansiRaw, "\r\n", "\n"), " \t\n")
 			menuInitScreen = ansiRaw
 			fullShown = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(ansiRaw), ""), " \t\n")
-			sum := sha256.Sum256(steadyScreen([]byte(fullShown)))
-			shownDigest = hex.EncodeToString(sum[:])
+			if s.screenMatchV2On() {
+				shownDigest = ocV2ScreenDigest(fullShown, menuInitScreen)
+			} else {
+				sum := sha256.Sum256(steadyScreen([]byte(fullShown)))
+				shownDigest = hex.EncodeToString(sum[:])
+			}
 			shown = fullShown
 			if len(shown) > maxScreenBytes {
 				at := len(shown) - maxScreenBytes
@@ -4898,15 +4913,21 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			agentKind = s.probeHerdrV2AgentKind(ctx, sess, socket, pane, hp, fullShown)
 		}
 		if agentKind == "claude" || agentKind == "codex" || agentKind == "opencode" {
+			_ = reader.Close()
 			evalShown := fullShown
 			if agentKind == "opencode" {
 				if readAsOCAnsi && menuInitScreen != "" {
 					evalShown = menuInitScreen
-				} else if aScr, _, _, aerr := readHerdrOpenCodeANSI(ctx, reader, pane); aerr == nil && aScr != "" {
-					evalShown = aScr
+				} else if ac, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
+					// Herdr serves one RPC per connection: dial a fresh client
+					// when an unlabeled pane is discovered to be OpenCode.
+					if aScr, aPlain, _, aerr := readHerdrOpenCodeANSI(ctx, ac, pane); aerr == nil && aScr != "" {
+						evalShown = aScr
+						shownDigest = ocV2ScreenDigest(aPlain, aScr)
+					}
+					_ = ac.Close()
 				}
 			}
-			_ = reader.Close()
 			s.replyToPaneV2(w, r, ctx, sess, socket, pane, agentKind, hp, digest, evalShown, shown, shownDigest, shownCut, keys, text, wantChoice, reqInstID, typer, lock, release, &turn, &refStage, &refKeysSent, &refReason, &refScreenText)
 			return
 		}

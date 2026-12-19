@@ -131,6 +131,7 @@ type ParsedMenu struct {
 	Selected  int
 	MenuTop   int    // starting line index of the menu block (-1 for non-line menus)
 	Subject   string // normalized multi-line prompt subject above the menu (or Devin approval body)
+	Footer    string // raw key-hint footer text when captured (e.g. OpenCode question steps)
 	Scrolled  bool   // true when options are a scrolled/partial slice or have a numbering gap
 	OwnNumber int    // 1-based number of the free-text "Type something" row when identified from screen
 	OwnDraft  string // rejoined draft text already typed into OwnNumber (empty for placeholder)
@@ -2889,7 +2890,7 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 	return nil, false
 }
 
-var ocFooterTokenRe = regexp.MustCompile(`(?i)^(?:↑↓|↓↑|⇆|←→|tab|space|enter|esc|ctrl\+[a-z0-9])\s+(?:select|submit|confirm|dismiss|cancel|toggle|switch|fullscreen|navigate|choose|next|back)(?:\s+\w+)?$`)
+var ocFooterTokenRe = regexp.MustCompile(`(?i)^(?:↑↓|↓↑|⇆|←→|tab|space|enter|esc|ctrl\+[a-z0-9])\s+(?:select|submit|confirm|dismiss|cancel|toggle|switch|fullscreen|navigate|choose|next|continue|back)(?:\s+\w+)?$`)
 
 func isOpenCodeKeyHintFooter(s string) bool {
 	t := strings.TrimSpace(s)
@@ -2917,44 +2918,78 @@ func isOpenCodeKeyHintFooter(s string) bool {
 	return hasSubmitOrEsc
 }
 
+// extractOpenCodeBottomSidebarCard extracts ONLY the bottommost contiguous
+// ┃/│-prefixed OpenCode card block at the foot of lines (skipping trailing
+// pure-whitespace lines). If a blank non-┃ gap separates an earlier card from
+// a newly-starting ┃ card at the bottom, ONLY the bottom card is returned so a
+// stale earlier dialog can never mask an incomplete new card.
+func extractOpenCodeBottomSidebarCard(lines []string) ([]string, bool) {
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end == 0 || !ocLeftBarStripRe.MatchString(lines[end-1]) {
+		return nil, false
+	}
+	start := end - 1
+	for start > 0 && ocLeftBarStripRe.MatchString(lines[start-1]) {
+		start--
+	}
+	block := make([]string, end-start)
+	for i := start; i < end; i++ {
+		block[i-start] = ocLeftBarStripRe.ReplaceAllString(lines[i], "")
+	}
+	return block, true
+}
+
 // parseOpenCodeNumberedMenu parses an OpenCode numbered question/choice menu,
 // supporting OpenCode's left sidebar ("  ┃  "), compact key-hint footer
 // ("↑↓ select  enter submit  esc dismiss"), and optional trailing single path
-// footer line ("~/proj") while keeping missing-footer and stale-tail guards
-// strictly fail-closed.
+// footer line ("~/proj") while keeping missing-footer, dangling blank sidebar
+// lines, and trailing new-card "┃" boundaries strictly fail-closed.
 func parseOpenCodeNumberedMenu(lines []string, requireFooter bool) (*ParsedMenu, bool) {
-	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, requireFooter); ok {
-		return m, true
-	}
-	stripped := make([]string, len(lines))
-	for i, l := range lines {
-		stripped[i] = ocLeftBarStripRe.ReplaceAllString(l, "")
-	}
-	end := len(stripped)
-	for end > 0 && strings.TrimSpace(stripped[end-1]) == "" {
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
 		end--
 	}
 	if end == 0 {
 		return nil, false
 	}
-	if strings.HasPrefix(strings.TrimLeft(stripped[end-1], " \t"), "╹▀") {
-		return nil, false
-	}
-	// Strip at most one trailing OpenCode path footer line (e.g. "~/proj").
-	if isOpenCodePathFooter(strings.TrimSpace(stripped[end-1])) {
-		end--
-		for end > 0 && strings.TrimSpace(stripped[end-1]) == "" {
-			end--
-		}
-		if end == 0 {
+	if block, hasSidebar := extractOpenCodeBottomSidebarCard(lines[:end]); hasSidebar {
+		bEnd := len(block)
+		// Never swallow a dangling empty "  ┃" below a card without a path footer.
+		if bEnd == 0 || strings.TrimSpace(block[bEnd-1]) == "" {
 			return nil, false
 		}
+		if strings.HasPrefix(strings.TrimLeft(block[bEnd-1], " \t"), "╹▀") {
+			return nil, false
+		}
+		// Below the key-hint footer, allow at most 1 blank sidebar line + 1 path footer line.
+		if isOpenCodePathFooter(strings.TrimSpace(block[bEnd-1])) {
+			bEnd--
+			if bEnd > 0 && strings.TrimSpace(block[bEnd-1]) == "" {
+				bEnd--
+			}
+			if bEnd == 0 || strings.TrimSpace(block[bEnd-1]) == "" {
+				return nil, false
+			}
+		}
+		work := append([]string(nil), block[:bEnd]...)
+		rawFooter := ""
+		if isOpenCodeKeyHintFooter(work[bEnd-1]) {
+			rawFooter = strings.TrimSpace(work[bEnd-1])
+			work[bEnd-1] = "Enter to select · Esc to cancel"
+		}
+		m, ok := parseNumberedChoiceMenuAt(work, false, false, false, true, true)
+		if !ok || m == nil {
+			return nil, false
+		}
+		if rawFooter != "" {
+			m.Footer = rawFooter
+		}
+		return m, true
 	}
-	work := append([]string(nil), stripped[:end]...)
-	if isOpenCodeKeyHintFooter(work[end-1]) {
-		work[end-1] = "Enter to select · Esc to cancel"
-	}
-	return parseNumberedChoiceMenuAt(work, false, false, false, true, requireFooter)
+	return parseNumberedChoiceMenuAt(lines[:end], false, false, false, true, requireFooter)
 }
 
 // MenuSelectedTarget extracts the currently highlighted option's canonical

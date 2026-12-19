@@ -999,6 +999,49 @@
     "subject": "",
     "choices": []
   },
+  "opencode_sidebar_numbered_question_menu": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Which color should we pick?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Red",
+        "rawLabel": "Red",
+        "wrappedLabel": "Red"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Blue",
+        "rawLabel": "Blue",
+        "wrappedLabel": "Blue"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "Type your own answer",
+        "rawLabel": "Type your own answer",
+        "wrappedLabel": "Type your own answer"
+      }
+    ]
+  },
+  "negative_opencode_sidebar_numbered_missing_footer": {
+    "ready": false,
+    "reason": "opencode_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_opencode_sidebar_numbered_trailing_new_card": {
+    "ready": false,
+    "reason": "opencode_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
   "negative_agy_fake_menu_above_unreadable_bottom_two_cursors": {
     "ready": false,
     "reason": "agy_dialog_not_ready",

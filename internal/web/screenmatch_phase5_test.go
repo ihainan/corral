@@ -750,3 +750,234 @@ c.commit()`, callID, sid)
 		}
 	})
 }
+
+func TestScreenMatchPhase5Round2Regressions(t *testing.T) {
+	// P1-04 & Section-II #3: /screen returns ansi_text alongside clean text,
+	// and shifting ANSI highlight changes the V2 digest so s.countdowns never collides.
+	t.Run("P1-04_ansi_text_and_focus_aware_digest", func(t *testing.T) {
+		sid := "ses_p5r2ansi01"
+		db := p5MakeOCV25DB(t, sid, []map[string]any{
+			{
+				"type": "tool", "id": "call_ansi_1", "name": "shell",
+				"state":         map[string]any{"status": "running", "input": map[string]any{"command": "touch perm-probe"}},
+				"_time_updated": 200,
+			},
+		}, "")
+		env := setupP5OCHerdr(t, true, true, "v25", sid, db, p5OCPermAnsi("Allow once"), 560, 660)
+		scr1 := env.admin.do("GET", env.base+"screen", nil).json()
+		txt1, _ := scr1["text"].(string)
+		ansi1, _ := scr1["ansi_text"].(string)
+		dig1, _ := scr1["digest"].(string)
+		if strings.Contains(txt1, "\x1b[") {
+			t.Fatalf("plain text must not contain ANSI escapes: %q", txt1)
+		}
+		if !strings.Contains(ansi1, "\x1b[7mAllow once\x1b[0m") {
+			t.Fatalf("ansi_text missing ANSI highlight: %q", ansi1)
+		}
+		env.hd.setScreen(p5OCPermAnsi("Reject"))
+		scr2 := env.admin.do("GET", env.base+"screen", nil).json()
+		dig2, _ := scr2["digest"].(string)
+		if dig1 == "" || dig2 == "" || dig1 == dig2 {
+			t.Fatalf("focus-aware V2 digests must differ across ANSI highlight changes: dig1=%q dig2=%q", dig1, dig2)
+		}
+	})
+
+	// P1-02: Same OpenCode process (PID/Start unchanged) switches session ses_A -> ses_B.
+	t.Run("P1-02_same_pid_session_switch_refused", func(t *testing.T) {
+		sidA := "ses_p5switch0A"
+		sidB := "ses_p5switch0B"
+		db := p5MakeOCV25DB(t, sidA, []map[string]any{
+			{
+				"type": "tool", "id": "call_sw_1", "name": "shell",
+				"state":         map[string]any{"status": "running", "input": map[string]any{"command": "touch perm-probe"}},
+				"_time_updated": 200,
+			},
+		}, "")
+		env := setupP5OCHerdr(t, true, true, "v25", sidA, db, p5OCPermAnsi("Allow once"), 561, 661)
+		scr := env.admin.do("GET", env.base+"screen", nil).json()
+		dig, _ := scr["digest"].(string)
+		instID, _ := scr["instance_id"].(string)
+		if instID != "call_sw_1" {
+			t.Fatalf("initial instance_id = %q, want call_sw_1", instID)
+		}
+		// Simulate same process switching to ses_B in live Herdr snapshot (PID/Start unchanged).
+		env.hd.setSnapshot(
+			[]any{map[string]any{
+				"pane_id":       "w1:p1",
+				"agent":         "opencode",
+				"agent_status":  "blocked",
+				"terminal_id":   "term-oc-p5",
+				"agent_session": map[string]any{"agent": "opencode", "value": sidB},
+			}},
+			[]any{map[string]any{
+				"pane_id":       "w1:p1",
+				"agent":         "opencode",
+				"agent_status":  "blocked",
+				"terminal_id":   "term-oc-p5",
+				"agent_session": map[string]any{"agent": "opencode", "value": sidB},
+			}},
+		)
+		// /screen must degrade fail-closed.
+		scrAfter := env.admin.do("GET", env.base+"screen", nil).json()
+		if ro, _ := scrAfter["approval_readonly"].(bool); !ro {
+			t.Fatalf("after same-PID session switch, /screen must degrade approval_readonly=true: %+v", scrAfter)
+		}
+		// /reply with old digest+instance_id must refuse with 0 keys.
+		rep := env.admin.do("POST", env.base+"reply", map[string]any{
+			"digest": dig, "instance_id": instID, "keys": []string{"enter"}, "choice": "Allow once",
+		})
+		mustStatus(t, rep, 409, "session switched must refuse reply")
+		if len(env.hd.typed()) != 0 {
+			t.Fatalf("session switch must send 0 keys, got %v", env.hd.typed())
+		}
+	})
+
+	// P1-06: Free-text {text:...} submission on OpenCode choice menu refused fail-closed with 0 keys.
+	t.Run("P1-06_refuse_freetext_on_opencode_choice_menu", func(t *testing.T) {
+		sid := "ses_p5freetxt1"
+		db := p5MakeOCV25DB(t, sid, []map[string]any{
+			{
+				"type": "tool", "id": "call_ft_1", "name": "question",
+				"state": map[string]any{
+					"status": "pending",
+					"input":  map[string]any{"questions": []any{map[string]any{"question": "Which color should we pick?"}}},
+				},
+				"_time_updated": 200,
+			},
+		}, "")
+		env := setupP5OCHerdr(t, true, true, "v25", sid, db, p5OCAskScreen, 562, 662)
+		scr := env.admin.do("GET", env.base+"screen", nil).json()
+		dig, _ := scr["digest"].(string)
+		instID, _ := scr["instance_id"].(string)
+		if instID != "call_ft_1" {
+			t.Fatalf("instance_id = %q, want call_ft_1", instID)
+		}
+		rep := env.admin.do("POST", env.base+"reply", map[string]any{
+			"digest": dig, "instance_id": instID, "text": "Green",
+		})
+		mustStatus(t, rep, 409, "free-text on OpenCode choice menu must refuse")
+		if rep.code() != "menu_changed" || len(env.hd.typed()) != 0 {
+			t.Fatalf("free-text refusal = (%q, typed=%v), want menu_changed and 0 keys", rep.code(), env.hd.typed())
+		}
+	})
+
+	// P1-08: Multi-question Q1 ("Question 1 of 2" / "enter next") must NOT start premature receipt polling.
+	t.Run("P1-08_intermediate_question_no_premature_receipt", func(t *testing.T) {
+		sid := "ses_p5multiq01"
+		callID := "call_mq_1"
+		db := p5MakeOCV25DB(t, sid, []map[string]any{
+			{
+				"type": "tool", "id": callID, "name": "question",
+				"state": map[string]any{
+					"status": "pending",
+					"input":  map[string]any{"questions": []any{map[string]any{"question": "Pick environment?"}}},
+				},
+				"_time_updated": 200,
+			},
+		}, "")
+		q1Screen := "  ┃  Question 1 of 2\n  ┃  Pick environment?\n  ┃  ❯ 1. Staging\n  ┃    2. Prod\n  ┃\n  ┃  ↑↓ select  enter next  esc dismiss\n  ┃                                   ~/proj\n"
+		env := setupP5OCHerdr(t, true, true, "v25", sid, db, q1Screen, 563, 663)
+		scr := env.admin.do("GET", env.base+"screen", nil).json()
+		dig, _ := scr["digest"].(string)
+		instID, _ := scr["instance_id"].(string)
+		if instID != callID {
+			t.Fatalf("Q1 instance_id = %q, want %q (scr=%+v)", instID, callID, scr)
+		}
+		// Even if SQLite completes shortly after (e.g. another user answered Q2 in terminal),
+		// answering Q1 must NOT have spawned receipt polling attributing it to User A!
+		updatedCh := make(chan struct{})
+		env.hd.mu.Lock()
+		env.hd.onKeys = func(ks []any) {
+			go func() {
+				defer close(updatedCh)
+				time.Sleep(15 * time.Millisecond)
+				p5ExecSQL(t, db, `import sqlite3, sys, json
+c = sqlite3.connect(sys.argv[1])
+d = {'type':'tool','id':sys.argv[2],'name':'question','state':{'status':'completed','input':{'questions':[{'question':'Pick environment?'}]},'output':'Staging, Yes'}}
+c.execute('update session_part set data = ?, time_updated = 330 where session_id = ? and ordinal = 0', (json.dumps(d), sys.argv[3]))
+c.commit()`, callID, sid)
+			}()
+		}
+		env.hd.mu.Unlock()
+		mustStatus(t, env.admin.do("POST", env.base+"reply", map[string]any{
+			"digest": dig, "instance_id": instID, "keys": []string{"enter"}, "choice": "1. Staging",
+		}), 200, "Q1 enter next")
+		<-updatedCh
+		time.Sleep(40 * time.Millisecond)
+		env.h.srv.receiptVerifyWg.Wait()
+		recs, err := env.h.store.ListApprovalReceipts(context.Background(), env.id, "w1:p1", sid, 10)
+		if err != nil || len(recs) != 0 {
+			t.Fatalf("Q1 intermediate step must NOT record a receipt: (%+v, %v)", recs, err)
+		}
+	})
+
+	// Section-II #2: Unlabeled pane (hp.Agent == "") discovered as OpenCode dials a fresh Herdr conn for ReadPaneANSI.
+	t.Run("SecII-2_unlabeled_pane_fresh_herdr_conn", func(t *testing.T) {
+		sid := "ses_p5unlbl001"
+		callID := "call_unlbl_1"
+		db := p5MakeOCV25DB(t, sid, []map[string]any{
+			{
+				"type": "tool", "id": callID, "name": "shell",
+				"state":         map[string]any{"status": "running", "input": map[string]any{"command": "touch perm-probe"}},
+				"_time_updated": 200,
+			},
+		}, "")
+		env := setupP5OCHerdr(t, true, true, "v25", sid, db, p5OCPermAnsi("Allow once"), 564, 664)
+		// Clear hp.Agent in both fakeHerdr and herdrSocks so pane starts unlabeled.
+		unlabeled := herdr.Pane{
+			ID:           "w1:p1",
+			Agent:        "",
+			AgentStatus:  herdr.StatusBlocked,
+			TerminalID:   "term-oc-p5",
+			AgentSession: &herdr.AgentSessionInfo{Agent: "opencode", Value: sid},
+		}
+		env.hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "", "agent_status": "blocked", "terminal_id": "term-oc-p5", "agent_session": map[string]any{"agent": "opencode", "value": sid}}},
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "", "agent_status": "blocked", "terminal_id": "term-oc-p5", "agent_session": map[string]any{"agent": "opencode", "value": sid}}},
+		)
+		env.h.srv.herdrSocks.setServer(env.id, "p5-oc-unlbl", 2, func() (*herdr.Snapshot, time.Time) {
+			return &herdr.Snapshot{Panes: []herdr.Pane{unlabeled}}, time.Now()
+		}, nil)
+		scr := env.admin.do("GET", env.base+"screen", nil).json()
+		dig, _ := scr["digest"].(string)
+		instID, _ := scr["instance_id"].(string)
+		if instID != callID {
+			t.Fatalf("unlabeled screen instance_id = %q, want %q (scr=%+v)", instID, callID, scr)
+		}
+		rep := env.admin.do("POST", env.base+"reply", map[string]any{
+			"digest": dig, "instance_id": instID, "keys": []string{"enter"}, "choice": "Allow once",
+		})
+		mustStatus(t, rep, 200, "unlabeled pane reply via fresh herdr ANSI conn")
+	})
+
+	// Section-II #4 & #5: v25-only DB missing session returns found:false cleanly (no SQLite error),
+	// and part-level revert (prt_... matching data.id without session_part.id col) excludes reverted part.
+	t.Run("SecII-4_and_5_v25_missing_session_and_part_revert", func(t *testing.T) {
+		sid := "ses_p5partrv01"
+		db := p5MakeOCV25DB(t, sid, []map[string]any{
+			{
+				"type": "tool", "id": "prt_keep_00", "callID": "call_keep_0", "name": "read",
+				"state":         map[string]any{"status": "completed", "input": map[string]any{"path": "README.md"}},
+				"_time_updated": 150, "_col_call_id": "call_keep_0",
+			},
+			{
+				"type": "tool", "id": "prt_rev_01", "callID": "call_rev_1", "name": "shell",
+				"state":         map[string]any{"status": "running", "input": map[string]any{"command": "touch perm-probe"}},
+				"_time_updated": 200, "_col_call_id": "call_rev_1",
+			},
+		}, `{"messageID":"msg_p500000002","partID":"prt_rev_01"}`)
+		env := setupP5OCHerdr(t, true, true, "v25", sid, db, p5OCPermAnsi("Allow once"), 565, 665)
+
+		// 1. Missing session on v25-only DB (no v1 "session" table) -> found:false, no error!
+		snapMissing, err := env.h.srv.ocCallCheck(context.Background(), env.sess, db, "ses_doesnotexist", "")
+		if err != nil || snapMissing.Found {
+			t.Fatalf("missing session on v25-only DB = (%+v, %v), want (Found=false, nil)", snapMissing, err)
+		}
+
+		// 2. Part-level revert prt_rev_01 excludes call_rev_1 -> /screen degrades missing_call_id!
+		scr := env.admin.do("GET", env.base+"screen", nil).json()
+		if ro, _ := scr["approval_readonly"].(bool); !ro || scr["approval_readonly_reason"] != "missing_call_id" {
+			t.Fatalf("part-level reverted screen = %+v, want approval_readonly=true missing_call_id", scr)
+		}
+	})
+}

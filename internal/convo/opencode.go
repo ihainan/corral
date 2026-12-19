@@ -863,7 +863,18 @@ func (c *OpenCode) done(t *Tool, st *ocToolState) {
 }
 
 func isOpenCodeRejectedResult(errText string) bool {
-	return IsOpenCodeRejectedResult(errText)
+	low := strings.ToLower(strings.TrimSpace(errText))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "rejected permission") ||
+		strings.Contains(low, "user rejected") ||
+		strings.Contains(low, "rejected by user") ||
+		strings.Contains(low, "rejected by the user") ||
+		strings.Contains(low, "permission denied") ||
+		strings.Contains(low, "denied by user") ||
+		strings.Contains(low, "denied by the user") ||
+		strings.Contains(low, "user declined")
 }
 
 // enrichOpenCodePatchTools backfills per-file hunks and line counts (notably

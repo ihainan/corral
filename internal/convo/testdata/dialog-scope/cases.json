@@ -616,6 +616,33 @@
     "screen": "  ┃\n  ┃  \u001b[33m△ Permission required\u001b[0m\n  ┃\n  ┃  $ echo ambig\n  ┃\n  ┃   \u001b[7mAllow once\u001b[0m   \u001b[7mAlways allow\u001b[0m   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/demo\n"
   },
   {
+    "name": "opencode_sidebar_numbered_question_menu",
+    "agent": "opencode",
+    "expect_ok": true,
+    "selected": 0,
+    "labels": [
+      "Red",
+      "Blue",
+      "Type your own answer"
+    ],
+    "forbidden_substrings": [
+      "OLD_OC_CHAT"
+    ],
+    "screen": "● OLD_OC_CHAT Earlier summary\n\n  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃    3. Type your own answer\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n"
+  },
+  {
+    "name": "negative_opencode_sidebar_numbered_missing_footer",
+    "agent": "opencode",
+    "expect_ok": false,
+    "screen": "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n"
+  },
+  {
+    "name": "negative_opencode_sidebar_numbered_trailing_new_card",
+    "agent": "opencode",
+    "expect_ok": false,
+    "screen": "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃    3. Type your own answer\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n\n  ┃\n"
+  },
+  {
     "name": "negative_agy_fake_menu_above_unreadable_bottom_two_cursors",
     "agent": "agy",
     "expect_ok": false,

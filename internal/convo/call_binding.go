@@ -743,6 +743,10 @@ func DialogStepKey(agent string, rd DialogReadiness) string {
 		var b strings.Builder
 		b.WriteString("opencode_q|")
 		b.WriteString(strings.Join(nonEmpty, "\n"))
+		if f := collapseStepWhitespace(rd.Menu.Footer); f != "" {
+			b.WriteString("|footer=")
+			b.WriteString(strings.ToLower(f))
+		}
 		if isMultiSelectDialog(rd) {
 			var cs []int
 			for _, o := range rd.Menu.Options {
@@ -1180,6 +1184,8 @@ func isIntermediateMultiQuestionStep(agent string, rd DialogReadiness) bool {
 			return false
 		}
 		return len(rd.Semantic.Tabs) > 1
+	case "opencode":
+		return isOpenCodeIntermediateQuestionStep(rd)
 	default:
 		return false
 	}

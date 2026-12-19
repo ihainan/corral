@@ -62,6 +62,38 @@ func (s *Server) probeHerdrV2AgentKind(ctx context.Context, sess *term.Session, 
 	return ""
 }
 
+// ocV2ScreenDigest computes the V2 digest for OpenCode screens by hashing the
+// steady plain text together with the verified ANSI horizontal focus target
+// (when present) so two frames with identical plain text but different ANSI
+// button highlights never share a digest or collide in s.countdowns.
+func ocV2ScreenDigest(plainFull, ansiScreen string) string {
+	h := sha256.New()
+	h.Write(steadyScreen([]byte(plainFull)))
+	if ansiScreen != "" {
+		if m, ok := convo.ParseChoiceMenuFor("opencode", ansiScreen); ok && m.Kind == "opencode_horizontal" && m.Selected >= 0 && m.Selected < len(m.Options) {
+			h.Write([]byte("\x00ocfocus:"))
+			h.Write([]byte(m.Options[m.Selected].Target))
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func clipANSIScreen(ansiScreen string) string {
+	if len(ansiScreen) <= maxScreenBytes {
+		return ansiScreen
+	}
+	at := len(ansiScreen) - maxScreenBytes
+	for at < len(ansiScreen) && !utf8.RuneStart(ansiScreen[at]) {
+		at++
+	}
+	s := ansiScreen[at:]
+	if nl := strings.IndexByte(s, '\n'); nl >= 0 && nl < 256 {
+		// Drop any partial leading line/CSI escape fragment cleanly.
+		s = s[nl+1:]
+	}
+	return s
+}
+
 // readHerdrOpenCodeANSI reads the OpenCode herdr pane preserving ANSI SGR
 // escapes (required for opencode_horizontal focus detection) and computes the
 // plain-text screen and steadyScreen digest matching apiHerdrScreen.
@@ -82,16 +114,16 @@ func readHerdrOpenCodeANSI(ctx context.Context, c *herdr.Client, pane string) (a
 }
 
 // confirmHerdrOpenCodeScreenUnchanged performs the Screen1 -> SQLite -> Screen2
-// sandwich check for OpenCode herdr panes, confirming both the plain-text
+// sandwich check for OpenCode herdr panes, confirming both the focus-aware V2
 // digest and (for opencode_horizontal) that ANSI button highlight did not shift.
 func (s *Server) confirmHerdrOpenCodeScreenUnchanged(ctx context.Context, sess *term.Session, socket, pane, wantDigest string, wantRD convo.DialogReadiness) bool {
 	vc, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
 	if derr != nil {
 		return false
 	}
-	afterAnsi, _, afterDigest, verr := readHerdrOpenCodeANSI(ctx, vc, pane)
+	afterAnsi, afterPlain, _, verr := readHerdrOpenCodeANSI(ctx, vc, pane)
 	_ = vc.Close()
-	if verr != nil || afterDigest != wantDigest {
+	if verr != nil || ocV2ScreenDigest(afterPlain, afterAnsi) != wantDigest {
 		return false
 	}
 	if wantRD.Menu != nil && wantRD.Menu.Kind == "opencode_horizontal" {
@@ -99,6 +131,79 @@ func (s *Server) confirmHerdrOpenCodeScreenUnchanged(ctx context.Context, sess *
 		if !sameMenuInitialFocus("opencode", wantRD, afterRD) {
 			return false
 		}
+	}
+	return true
+}
+
+// verifyOpenCodeHerdrSessionLive confirms in real time that the live OpenCode
+// pane on herdr has NOT switched to a different session inside the same
+// running process (same PID/Start): checks live herdr Snapshot (agent_session,
+// OSC "OC | <title>", pane presence), cached herdr/convo/locate state, and
+// (when herdr does not pin agent_session) that no newer top-level session in
+// the same directory superseded wantSID in SQLite.
+func (s *Server) verifyOpenCodeHerdrSessionLive(ctx context.Context, sess *term.Session, socket, pane, wantSID string, snap *convo.OpenCodeCallCheckSnapshot) bool {
+	wantSID = normalizeRealSID(wantSID)
+	if s == nil || sess == nil || pane == "" || !ocSessionID.MatchString(wantSID) {
+		return false
+	}
+	var liveHP herdr.Pane
+	hasLiveHP := false
+	if socket != "" && sess.Client() != nil {
+		if hc, err := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); err == nil {
+			liveSnap, serr := hc.Snapshot(ctx)
+			_ = hc.Close()
+			if serr == nil && liveSnap != nil {
+				if p, ok := herdrPaneSnapshot(liveSnap, pane); ok {
+					liveHP, hasLiveHP = p, true
+				} else {
+					return false
+				}
+			}
+		}
+	}
+	if curHP, ok := s.herdrSocks.paneOf(sess.ID, pane); ok {
+		if !hasLiveHP {
+			liveHP, hasLiveHP = curHP, true
+		} else {
+			if curSID := normalizeRealSID(agentSession(curHP)); curSID != "" && curSID != wantSID {
+				return false
+			}
+		}
+	}
+	hpSID := ""
+	if hasLiveHP {
+		if ag := canonicalAgentKind(liveHP.Agent); ag != "" && ag != "opencode" {
+			return false
+		}
+		hpSID = normalizeRealSID(agentSession(liveHP))
+		if hpSID != "" && hpSID != wantSID {
+			return false
+		}
+		if title, ok := ocTitleFromPane(liveHP.Title); ok && snap != nil && snap.Title != "" && title != snap.Title {
+			return false
+		}
+	}
+	if st := s.peekConvoStateForPane(sess, pane); st != nil {
+		st.mu.Lock()
+		stSID := normalizeRealSID(st.sid)
+		if stSID == "" && st.bind != nil {
+			stSID = normalizeRealSID(st.bind.Session)
+		}
+		st.mu.Unlock()
+		if stSID != "" && stSID != wantSID {
+			return false
+		}
+	}
+	if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+		if loc.agent != "" && loc.agent != "opencode" {
+			return false
+		}
+		if locSID := normalizeRealSID(loc.sid); locSID != "" && locSID != wantSID {
+			return false
+		}
+	}
+	if hpSID == "" && snap != nil && snap.NewerSessionID != "" {
+		return false
 	}
 	return true
 }
@@ -229,6 +334,10 @@ func (s *Server) populateHerdrScreenV2(
 		}
 		snap, qerr := s.ocCallCheck(ctx, sess, ocDB, ocSID, "")
 		if qerr != nil || !snap.Found || (snap.Schema != "v25" && snap.Schema != "v1") {
+			degradeReadonly("missing_call_id")
+			return
+		}
+		if !s.verifyOpenCodeHerdrSessionLive(ctx, sess, socket, pane, ocSID, &snap) {
 			degradeReadonly("missing_call_id")
 			return
 		}
@@ -528,6 +637,14 @@ func (s *Server) replyToPaneV2(
 		return
 	}
 	if text != "" {
+		if agentKind == "opencode" {
+			// P1-06: Never paste free text and press Enter while an OpenCode
+			// choice menu is focused (the menu ignores pasted text and Enter
+			// would submit the currently highlighted option).
+			*refReason = "menu_changed"
+			writeErrorExtra(w, http.StatusConflict, "menu_changed", "free-text input is not supported while an OpenCode choice menu is focused; select an option or answer in the terminal", screen)
+			return
+		}
 		if convo.ClassifyDialogKind(agentKind, rd) != convo.V2DialogQuestion {
 			*refReason = "menu_unreadable"
 			writeErrorExtra(w, http.StatusConflict, "menu_unreadable", convo.ErrMenuUnreadable.Error(), screen)
@@ -599,6 +716,11 @@ func (s *Server) replyToPaneV2(
 		if qerr != nil || !snap.Found || (snap.Schema != "v25" && snap.Schema != "v1") {
 			*refReason = "missing_call_id"
 			writeApprovalTerminalOnly(w)
+			return
+		}
+		if !s.verifyOpenCodeHerdrSessionLive(ctx, sess, socket, pane, agentSID, &snap) {
+			*refReason = "agent_changed"
+			writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this OpenCode session")
 			return
 		}
 		ocChk, _ := convo.VerifyOpenCodeCallPendingV2(snap, reqInstID, fullShown)
@@ -1110,6 +1232,9 @@ func (s *Server) replyToPaneV2(
 						TerminalID: liveHP.TerminalID,
 					}) {
 						return afterAnsi, finalRD, 11, "missing_call_id"
+					}
+					if !s.verifyOpenCodeHerdrSessionLive(pctx, sess, socket, pane, agentSID, &snap2) {
+						return afterAnsi, finalRD, 10, "instance_changed"
 					}
 					chk1, _ := convo.VerifyOpenCodeCallPendingV2(snap1, reqInstID, afterAnsi)
 					chk2, _ := convo.VerifyOpenCodeCallPendingV2(snap2, reqInstID, afterAnsi)

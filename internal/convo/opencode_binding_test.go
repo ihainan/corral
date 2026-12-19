@@ -300,9 +300,111 @@ func TestCheckOpenCodePartOutcome(t *testing.T) {
 	}, sid, cid, 500); !out.Resolved || out.Verdict != ReceiptVerdictAllowed || out.IsError {
 		t.Fatalf("bash completed -> %+v, want allowed", out)
 	}
-	if out := CheckOpenCodePartOutcome(OpenCodePartState{
-		Found: true, SessionID: sid, CallID: cid, Tool: "bash", Status: "error", Error: "Command failed with exit code 1", TimeUpdated: 600,
-	}, sid, cid, 500); !out.Resolved || out.Verdict != ReceiptVerdictAllowed || !out.IsError {
-		t.Fatalf("bash non-zero exit error -> %+v, want allowed IsError=true", out)
+	for _, osErr := range []string{
+		"Command failed with exit code 1",
+		"EACCES: permission denied, open /project/results.log",
+		"bash: ./deploy.sh: Permission denied",
+		"sh: 1: /root/secret: Permission denied",
+		"EPERM: operation not permitted, chmod '/etc/hosts'",
+	} {
+		if IsOpenCodeRejectedResult(osErr) {
+			t.Fatalf("OS/command error %q must NOT be classified as user rejection", osErr)
+		}
+		if out := CheckOpenCodePartOutcome(OpenCodePartState{
+			Found: true, SessionID: sid, CallID: cid, Tool: "bash", Status: "error", Error: osErr, TimeUpdated: 600,
+		}, sid, cid, 500); !out.Resolved || out.Verdict != ReceiptVerdictAllowed || !out.IsError {
+			t.Fatalf("OS error %q -> %+v, want allowed IsError=true", osErr, out)
+		}
 	}
+}
+
+func TestOpenCodeRound2Regressions(t *testing.T) {
+	// P1-01: Historical scrollback above the active card must NEVER satisfy
+	// parallel call disambiguation, multi-line commands must match all lines in
+	// order, empty commands never match, and root a.go never matches pkg/a.go.
+	t.Run("P1-01_active_card_only_disambiguation", func(t *testing.T) {
+		scrollbackAndActive := "  ┃  $ echo old-scrollback-cmd\n  ┃  old-scrollback-cmd\n\n" + ocTestPermAnsi("Allow once")
+		// Call A is only in historical scrollback; Call B has empty/incomplete command -> must fail closed InstanceAmbiguous!
+		snapScroll := OpenCodeCallCheckSnapshot{
+			Schema: "v25", SessionID: "ses_r2p101", Found: true, LastRole: "assistant",
+			Parts: []OpenCodeCallPart{
+				{Type: "tool", CallID: "call_old_scrollback", Tool: "shell", Status: "running", TimeUpdated: 100, Command: "echo old-scrollback-cmd"},
+				{Type: "tool", CallID: "call_active_incomplete", Tool: "shell", Status: "running", TimeUpdated: 101, Command: ""},
+			},
+		}
+		if m, _ := ResolveOpenCodeCallV2(snapScroll, scrollbackAndActive); m.Status != InstanceAmbiguous {
+			t.Fatalf("scrollback command must not win disambiguation: got %+v, want InstanceAmbiguous", m)
+		}
+
+		// Multi-line command: a single interior line match must NOT disambiguate.
+		multiCardPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ set -e\n  ┃  echo step2\n  ┃  rm -f target.tmp\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+		multiCardAnsi := strings.Replace(multiCardPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
+		snapMulti := OpenCodeCallCheckSnapshot{
+			Schema: "v25", SessionID: "ses_r2p101m", Found: true, LastRole: "assistant",
+			Parts: []OpenCodeCallPart{
+				{Type: "tool", CallID: "call_wrong_multi", Tool: "shell", Status: "running", TimeUpdated: 100, Command: "set -e\necho step2\nrm -f other.tmp"},
+				{Type: "tool", CallID: "call_exact_multi", Tool: "shell", Status: "running", TimeUpdated: 101, Command: "set -e\necho step2\nrm -f target.tmp"},
+			},
+		}
+		if m, _ := ResolveOpenCodeCallV2(snapMulti, multiCardAnsi); m.Status != InstanceOK || m.CallID != "call_exact_multi" {
+			t.Fatalf("multi-line disambiguation = %+v, want InstanceOK call_exact_multi", m)
+		}
+
+		// Path boundary: root "a.go" must NOT match "pkg/a.go".
+		editCardPlain := "  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  Edit pkg/a.go\n  ┃\n  ┃   Allow once   Always allow   Reject        ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃                                                  ~/proj\n"
+		editCardAnsi := strings.Replace(editCardPlain, "Allow once", "\x1b[7mAllow once\x1b[0m", 1)
+		snapPath := OpenCodeCallCheckSnapshot{
+			Schema: "v25", SessionID: "ses_r2p101p", Found: true, LastRole: "assistant",
+			Parts: []OpenCodeCallPart{
+				{Type: "tool", CallID: "call_root_a", Tool: "edit", Status: "running", TimeUpdated: 100, Paths: []string{"a.go"}},
+				{Type: "tool", CallID: "call_pkg_a", Tool: "edit", Status: "running", TimeUpdated: 101, Paths: []string{"pkg/a.go"}},
+			},
+		}
+		if m, _ := ResolveOpenCodeCallV2(snapPath, editCardAnsi); m.Status != InstanceOK || m.CallID != "call_pkg_a" {
+			t.Fatalf("path boundary disambiguation = %+v, want InstanceOK call_pkg_a", m)
+		}
+	})
+
+	// P1-05: Trailing blank gap + newly-starting "  ┃" card or dangling empty "  ┃" must fail closed.
+	t.Run("P1-05_trailing_new_card_sidebar_guard", func(t *testing.T) {
+		withNewCard := ocTestAskScreen + "\n\n  ┃\n"
+		if rd := CheckDialogReady("opencode", withNewCard); rd.Ready {
+			t.Fatalf("trailing new-card ┃ must NOT be ready: %+v", rd)
+		}
+		if m, ok := ParseChoiceMenuFor("opencode", withNewCard); ok {
+			t.Fatalf("ParseChoiceMenuFor must reject trailing new-card ┃: %+v", m)
+		}
+		danglingBar := "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃\n"
+		if rd := CheckDialogReady("opencode", danglingBar); rd.Ready {
+			t.Fatalf("dangling empty ┃ without path footer must NOT be ready: %+v", rd)
+		}
+	})
+
+	// P1-08: Multi-question intermediate step detection & distinct step keys.
+	t.Run("P1-08_opencode_multi_question_steps", func(t *testing.T) {
+		q1Next := "  ┃  Question 1 of 2\n  ┃  Pick environment?\n  ┃  ❯ 1. Staging\n  ┃    2. Prod\n  ┃\n  ┃  ↑↓ select  enter next  esc dismiss\n  ┃                                   ~/proj\n"
+		q2Submit := "  ┃  Question 2 of 2\n  ┃  Confirm rollout?\n  ┃  ❯ 1. Yes\n  ┃    2. No\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n"
+		rd1 := CheckDialogReady("opencode", q1Next)
+		rd2 := CheckDialogReady("opencode", q2Submit)
+		if !rd1.Ready || !rd2.Ready {
+			t.Fatalf("expected both Q1 and Q2 ready: rd1=%+v rd2=%+v", rd1, rd2)
+		}
+		if IsDialogFinalSubmitAction("opencode", rd1, []string{"enter"}, "") {
+			t.Fatal("Q1/2 Enter must NOT be a final submit action")
+		}
+		if IsDialogFinalSubmitAction("opencode", rd1, []string{"1"}, "") {
+			t.Fatal("Q1/2 digit must NOT be a final submit action")
+		}
+		if !IsDialogFinalSubmitAction("opencode", rd1, []string{"esc"}, "") {
+			t.Fatal("Q1/2 Esc dismiss MUST be a final submit action")
+		}
+		if !IsDialogFinalSubmitAction("opencode", rd2, []string{"enter"}, "") {
+			t.Fatal("Q2/2 Enter submit MUST be a final submit action")
+		}
+		sk1 := DialogStepKey("opencode", rd1)
+		sk2 := DialogStepKey("opencode", rd2)
+		if sk1 == "" || sk2 == "" || sk1 == sk2 {
+			t.Fatalf("Q1 and Q2 must have distinct non-empty step keys: sk1=%q sk2=%q", sk1, sk2)
+		}
+	})
 }

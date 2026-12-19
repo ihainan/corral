@@ -204,23 +204,42 @@ P2 = V2 and c.execute("select 1 from sqlite_master where type = 'table' and name
 def num(x):
     return x if isinstance(x, int) and not isinstance(x, bool) else 0
 sess_dir = ''
+sess_updated = 0
 if V2:
     try:
-        r = c.execute('select title, revert, time_busy, time_idle, model, agent, directory from session_v2 where id = ?', (sid,)).fetchone()
+        r = c.execute('select title, revert, time_busy, time_idle, model, agent, directory, time_updated from session_v2 where id = ?', (sid,)).fetchone()
         if r and len(r) > 6 and isinstance(r[6], str):
             sess_dir = r[6]
+        if r and len(r) > 7:
+            sess_updated = num(r[7])
     except sqlite3.OperationalError:
-        r0 = c.execute('select title, revert, time_busy, time_idle, directory from session_v2 where id = ?', (sid,)).fetchone()
+        try:
+            r0 = c.execute('select title, revert, time_busy, time_idle, directory, time_updated from session_v2 where id = ?', (sid,)).fetchone()
+        except sqlite3.OperationalError:
+            r0 = c.execute('select title, revert, time_busy, time_idle, directory from session_v2 where id = ?', (sid,)).fetchone()
         if r0 and len(r0) > 4 and isinstance(r0[4], str):
             sess_dir = r0[4]
+        if r0 and len(r0) > 5:
+            sess_updated = num(r0[5])
         r = (r0[:4] + (None, None)) if r0 else None
 else:
-    try:
-        r = c.execute('select title, revert, directory from session where id = ?', (sid,)).fetchone()
-        if r and len(r) > 2 and isinstance(r[2], str):
-            sess_dir = r[2]
-    except sqlite3.OperationalError:  # (an OpenCode without /undo's column)
-        r = c.execute('select title, null from session where id = ?', (sid,)).fetchone()
+    has_v1_sess = c.execute("select 1 from sqlite_master where type = 'table' and name = 'session'").fetchone() is not None
+    if not has_v1_sess:
+        r = None
+    else:
+        try:
+            r = c.execute('select title, revert, directory, time_updated from session where id = ?', (sid,)).fetchone()
+            if r and len(r) > 2 and isinstance(r[2], str):
+                sess_dir = r[2]
+            if r and len(r) > 3:
+                sess_updated = num(r[3])
+        except sqlite3.OperationalError:  # (an OpenCode without /undo's or time_updated's column)
+            try:
+                r = c.execute('select title, revert, directory from session where id = ?', (sid,)).fetchone()
+                if r and len(r) > 2 and isinstance(r[2], str):
+                    sess_dir = r[2]
+            except sqlite3.OperationalError:
+                r = c.execute('select title, null from session where id = ?', (sid,)).fetchone()
 if not r:
     if mode == 'callcheck':
         out.write(line({'k': 'cc', 'sc': '', 'sid': sid, 'found': False}))
@@ -240,26 +259,47 @@ if mode == 'callcheck':
     rv_msg = rv.get('messageID') if isinstance(rv, dict) and isinstance(rv.get('messageID'), str) else ''
     rv_part = rv.get('partID') if isinstance(rv, dict) and isinstance(rv.get('partID'), str) else ''
     rv_seq = 0
+    rv_part_ord = None
     if V2 and rv_msg:
         o = c.execute('select seq from session_message where id = ? and session_id = ?', (rv_msg, sid)).fetchone()
         if o and num(o[0]) > 0:
             rv_seq = o[0]
+        if rv_part:
+            sp_cols_rv = {row[1] for row in c.execute('PRAGMA table_info(session_part)')}
+            sel_pid_rv = 'id' if 'id' in sp_cols_rv else 'null'
+            for pr_rv in c.execute('select ordinal, ' + sel_pid_rv + ', data from session_part where session_id = ? and message_id = ? order by ordinal', (sid, rv_msg)):
+                ord_rv = num(pr_rv[0])
+                pid_rv = pr_rv[1] if isinstance(pr_rv[1], str) else ''
+                if pid_rv and pid_rv == rv_part:
+                    rv_part_ord = ord_rv
+                    break
+                try:
+                    pd_rv = json.loads(pr_rv[2]) if pr_rv[2] else {}
+                except ValueError:
+                    pd_rv = {}
+                if isinstance(pd_rv, dict) and pd_rv.get('id') == rv_part:
+                    rv_part_ord = ord_rv
+                    break
+            if rv_part_ord is None:
+                head = 'prt_' + (rv_msg[4:] if rv_msg.startswith('msg_') else rv_msg)
+                if rv_part.startswith(head) and len(rv_part) == len(head) + 4 and rv_part[len(head):].isdigit():
+                    rv_part_ord = int(rv_part[len(head):])
     def cc_msg_reverted(mid, mseq):
         if not rv_msg:
             return False
         if V2 and rv_seq > 0 and mseq > 0:
             return mseq > rv_seq or (mid == rv_msg and not rv_part)
         return mid > rv_msg or (mid == rv_msg and not rv_part)
-    def cc_part_reverted(mid, mseq, pid, ordinal):
+    def cc_part_reverted(mid, mseq, pid, ordinal, data_id=''):
         if cc_msg_reverted(mid, mseq):
             return True
         if rv_msg and rv_part and mid == rv_msg:
             if pid and pid >= rv_part:
                 return True
-            if V2 and ordinal is not None:
-                head = 'prt_' + (mid[4:] if mid.startswith('msg_') else mid)
-                if rv_part.startswith(head) and len(rv_part) == len(head) + 4 and rv_part[len(head):].isdigit():
-                    return ordinal >= int(rv_part[len(head):])
+            if data_id and data_id == rv_part:
+                return True
+            if V2 and ordinal is not None and rv_part_ord is not None and ordinal >= rv_part_ord:
+                return True
         return False
     def cc_msg_aborted(md, is_v2):
         e = md.get('error') if isinstance(md, dict) else None
@@ -352,13 +392,14 @@ if mode == 'callcheck':
                 for pr in c.execute(q_parts, (sid, last_m[0])):
                     ord_n = num(pr[0])
                     pid = pr[3] if isinstance(pr[3], str) else ''
-                    if cc_part_reverted(last_m[0], num(last_m[2]), pid, ord_n):
-                        continue
                     try:
                         pd = json.loads(pr[5]) if pr[5] else {}
                     except ValueError:
                         pd = {}
                     if not isinstance(pd, dict):
+                        continue
+                    data_id = pd.get('id') if isinstance(pd.get('id'), str) else ''
+                    if cc_part_reverted(last_m[0], num(last_m[2]), pid, ord_n, data_id):
                         continue
                     pt = pd.get('type') if isinstance(pd.get('type'), str) else (pr[1] if isinstance(pr[1], str) else '')
                     if pt == 'tool':
@@ -396,7 +437,8 @@ if mode == 'callcheck':
                     tmd = json.loads(mrow_t[1]) if mrow_t and mrow_t[1] else {}
                 except ValueError:
                     tmd = {}
-                target = {'found': True, 'session_id': sid, 'message_id': mid, 'part_id': pid, 'call_id': cid, 'tool': tool, 'status': status, 'error': err_s, 'time_updated': tu, 'reverted': cc_part_reverted(mid, mseq, pid, ord_n), 'aborted': cc_msg_aborted(tmd, True)}
+                data_id = pd.get('id') if isinstance(pd.get('id'), str) else ''
+                target = {'found': True, 'session_id': sid, 'message_id': mid, 'part_id': pid, 'call_id': cid, 'tool': tool, 'status': status, 'error': err_s, 'time_updated': tu, 'reverted': cc_part_reverted(mid, mseq, pid, ord_n, data_id), 'aborted': cc_msg_aborted(tmd, True)}
                 break
     else:
         last_m = None
@@ -456,7 +498,20 @@ if mode == 'callcheck':
                     tmd = {}
                 target = {'found': True, 'session_id': sid, 'message_id': mid, 'part_id': pid, 'call_id': cid, 'tool': tool, 'status': status, 'error': err_s, 'time_updated': tu, 'reverted': cc_part_reverted(mid, 0, pid, None), 'aborted': cc_msg_aborted(tmd, False)}
                 break
-    res_obj = {'k': 'cc', 'sc': sc, 'sid': sid, 'found': True, 'aborted': aborted, 'last_role': last_role, 'parts': parts_out}
+    newer_sid = ''
+    if sess_dir and sess_updated > 0:
+        for t in ('session_v2', 'session'):
+            try:
+                nr = c.execute('select id, time_updated from ' + t + ' where directory = ? and parent_id is null and id != ? and time_updated > ? order by time_updated desc limit 1', (sess_dir, sid, sess_updated)).fetchone()
+            except sqlite3.OperationalError:
+                continue
+            if nr and isinstance(nr[0], str) and nr[0]:
+                newer_sid = nr[0]
+                break
+    sess_title = r[0] if isinstance(r[0], str) else ''
+    res_obj = {'k': 'cc', 'sc': sc, 'sid': sid, 'found': True, 'title': sess_title[:256], 'dir': sess_dir[:1024], 'aborted': aborted, 'last_role': last_role, 'parts': parts_out}
+    if newer_sid:
+        res_obj['newer_sid'] = newer_sid
     if target is not None:
         res_obj['target'] = target
     out.write(line(res_obj))
