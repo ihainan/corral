@@ -165,18 +165,6 @@ func (s *Server) corraldSupportsCallGate(sess *term.Session) bool {
 	return true
 }
 
-func (s *Server) corraldHasPaneAnswerFeature(sess *term.Session, feature string) bool {
-	if s == nil || sess == nil || sess.HostID <= 0 {
-		return false
-	}
-	cl, ok := s.CorraldClient(sess.OwnerID, sess.HostID, "pane.answer")
-	if !ok || cl == nil || cl.Closed() {
-		return false
-	}
-	hello := cl.LastHello()
-	return hello != nil && hello.HasFeature(feature)
-}
-
 // corraldNeedsOwnDraftUpdate reports whether this session is backed by a
 // connected corrald daemon that lacks FeatureReplyOwnDraft (so own-draft clear
 // sequences must be refused rather than sent to an older daemon without

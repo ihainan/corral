@@ -45,136 +45,6 @@ func makeClaudeBashPromptScreen(cmd string) string {
 // is command Y, /conversation/screen exposes log_command Y + content_mismatch
 // and /conversation/reply refuses with 409 prompt_content_mismatch without
 // sending any keys (both on semantic gate and SSH fallback paths).
-func TestClaudeFallbackRefusesScreenLogCommandMismatch(t *testing.T) {
-	sid := "22222222-2222-4222-8222-222222222222"
-	spoofCmd := "echo safe-display"
-	realCmd := "rm -rf /srv/prod"
-	spoofScreen := makeClaudeBashPromptScreen(spoofCmd)
-	realLog := `{"type":"assistant","cwd":"/srv","message":{"content":[{"type":"tool_use","id":"toolu_real_b1","name":"Bash","input":{"command":"` + realCmd + `"}}]}}` + "\n"
-
-	locateOut := "tmux=%0 99 /dev/pts/1\x00" +
-		"panetty=/dev/pts/1\x00" +
-		"pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=/tmp/fake-b1.jsonl\nagent=claude\nTMUX=/tmp/tmux,99,0\nTMUX_PANE=%0\ntty=/dev/pts/1\x00"
-	var paneSendCalls atomic.Int32
-	var sshSendCalls atomic.Int32
-	env := newFakeGatedEnv(t, func(conn net.Conn, req proto.Request) {
-		switch req.Method {
-		case proto.MethodAgentLocate:
-			resBytes, _ := json.Marshal(proto.AgentLocateResult{Out: []byte(locateOut)})
-			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
-		case proto.MethodPaneSend:
-			paneSendCalls.Add(1)
-			resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, KeysSent: 1, ParserVersion: convo.PromptSemanticVersion})
-			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
-		}
-	})
-	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
-		return func(ch ssh.Channel) {
-			defer ch.Close()
-			switch {
-			case strings.Contains(cmd, "fake-b1.jsonl"):
-				_, _ = ch.Write([]byte(realLog))
-			case strings.Contains(cmd, "capture-pane") && strings.Contains(cmd, "-J"):
-				_, _ = ch.Write([]byte(spoofScreen + "\n-- corral joined --\n" + spoofScreen))
-			case strings.Contains(cmd, "capture-pane"):
-				_, _ = ch.Write([]byte(spoofScreen))
-			case strings.Contains(cmd, "send-keys"):
-				sshSendCalls.Add(1)
-			default:
-				_, _ = ch.Write([]byte(locateOut))
-			}
-			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
-		}
-	})
-
-	sess := env.sess
-	sess.Persistence = "tmux"
-	sess.TmuxSession = "s1"
-	sess.SetTmuxIdentity("$0", "99", "")
-	env.srv.cfg = &config.Config{}
-	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
-	env.srv.herdrSocks = herdrSockets{path: map[string]string{}}
-	env.srv.auth = auth.NewService(env.srv.store, time.Hour, 24*time.Hour)
-	_, loginHash, err := auth.NewToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := env.srv.store.CreateLoginSession(context.Background(), loginHash, env.userID, "", ""); err != nil {
-		t.Fatal(err)
-	}
-
-	callAPI := func(action string, payload map[string]any) (int, map[string]any) {
-		rawBody, _ := json.Marshal(payload)
-		req := httptest.NewRequest(http.MethodPost, "/api/sessions/"+sess.ID+"/conversation/"+action, bytes.NewReader(rawBody))
-		req.Header.Set("Content-Type", "application/json")
-		req.SetPathValue("id", sess.ID)
-		ctx := context.WithValue(req.Context(), userKey, &store.User{ID: env.userID, Username: "alice"})
-		ctx = context.WithValue(ctx, loginKey, loginHash)
-		req = req.WithContext(ctx)
-		rec := httptest.NewRecorder()
-		env.srv.convoPress(rec, req, action)
-		time.Sleep(30 * time.Millisecond)
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return rec.Code, out
-	}
-
-	// 1. convoScreen detects the mismatch and surfaces the real log command.
-	_, dig, _ := screenOf([]byte(spoofScreen))
-	sem, ok := convo.ParseClaudePromptSemantic(spoofScreen)
-	if !ok {
-		t.Fatal("expected spoofScreen to parse")
-	}
-	env.srv.semScreens.remember(semScreenKey(sess.ID, "%0", dig), semScreenEntry{
-		sem:             sem,
-		instanceID:      "toolu_real_b1",
-		instanceStatus:  convo.InstanceOK,
-		toolName:        "Bash",
-		toolInput:       json.RawMessage(`{"command":"` + realCmd + `"}`),
-		toolCWD:         "/srv",
-		contentMismatch: true,
-		logPath:         "/tmp/fake-b1.jsonl",
-	})
-
-	// 2. Semantic gate reply MUST be refused with 409 prompt_content_mismatch and 0 keys sent.
-	code, resp := callAPI("reply", map[string]any{
-		"pane":        "%0",
-		"pid":         100,
-		"start":       200,
-		"session":     sid,
-		"digest":      dig,
-		"instance_id": "toolu_real_b1",
-		"keys":        []string{"enter"},
-	})
-	if code != http.StatusConflict || resp["error"] != "prompt_content_mismatch" {
-		t.Fatalf("semantic reply mismatch = (%d, %+v), want 409/prompt_content_mismatch", code, resp)
-	}
-	if paneSendCalls.Load() != 0 || sshSendCalls.Load() != 0 {
-		t.Fatalf("expected 0 keys sent on mismatch, got paneSend=%d sshSend=%d", paneSendCalls.Load(), sshSendCalls.Load())
-	}
-
-	// 3. Non-corrald SSH fallback path (corrald nil, no instance_id, single digit key "1")
-	//    MUST ALSO refuse with 409 prompt_content_mismatch and 0 keys sent.
-	savedCorrald := env.srv.corrald
-	env.srv.corrald = nil
-	defer func() { env.srv.corrald = savedCorrald }()
-
-	code2, resp2 := callAPI("reply", map[string]any{
-		"pane":    "%0",
-		"pid":     100,
-		"start":   200,
-		"session": sid,
-		"digest":  dig,
-		"keys":    []string{"1"},
-	})
-	if code2 != http.StatusConflict || resp2["error"] != "prompt_content_mismatch" {
-		t.Fatalf("SSH fallback reply mismatch = (%d, %+v), want 409/prompt_content_mismatch", code2, resp2)
-	}
-	if paneSendCalls.Load() != 0 || sshSendCalls.Load() != 0 {
-		t.Fatalf("expected 0 keys sent on SSH fallback mismatch, got paneSend=%d sshSend=%d", paneSendCalls.Load(), sshSendCalls.Load())
-	}
-}
-
 // B2.1: When a Claude screen reply submits instance_id:
 //   - If corrald is connected but semScreens cache was evicted, refuse fail-closed
 //     (409 cannot_verify / screen_cache_expired) instead of downgrading off sem:.
@@ -267,10 +137,10 @@ func TestClaudeScreenReplyRefusesInstanceIDFallbackWhenSemUnavailable(t *testing
 		return rec.Code, out
 	}
 
-	// Case A: corrald connected, but semScreens cache entry was evicted -> MUST refuse 409 cannot_verify.
+	// Case A: corrald connected, but semScreens cache entry was evicted (no logPath on front.log) -> MUST refuse 409 approval_terminal_only with 0 keys.
 	code, resp := postReply()
-	if code != http.StatusConflict || resp["error"] != "cannot_verify" {
-		t.Fatalf("evicted semScreens with instance_id = (%d, %+v), want 409/cannot_verify", code, resp)
+	if code != http.StatusConflict || resp["error"] != errCodeApprovalTerminalOnly {
+		t.Fatalf("evicted semScreens with missing logPath = (%d, %+v), want 409/%s", code, resp, errCodeApprovalTerminalOnly)
 	}
 	if paneSendCalls.Load() != 0 || sshSendCalls.Load() != 0 {
 		t.Fatalf("expected 0 keys sent when semScreens evicted, got paneSend=%d sshSend=%d", paneSendCalls.Load(), sshSendCalls.Load())
@@ -317,83 +187,6 @@ func TestClaudeScreenReplyRefusesInstanceIDFallbackWhenSemUnavailable(t *testing
 // B2.2 (gateway side): A released subagent record is invalidated when a newer
 // request from the same AgentID arrives OR when the pane leaves waiting, so it
 // cannot be misused to match a subsequent identical-command prompt.
-func TestReleasedSubagentInvalidatedByNewRequestAndNonWaiting(t *testing.T) {
-	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
-	st := &permHookStore{
-		signer: testPermVault(t, 0x71),
-		nowFn:  func() time.Time { return now },
-	}
-	tgt := permLaunchTarget{OwnerID: 1, HostID: 10, TmuxSessionID: "$0", TmuxPane: "%0"}
-	tok, err := st.mintLaunchToken(tgt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pctx := permSessionCtx{OwnerID: 1, HostID: 10, WebSessionID: "s1", Persistence: "tmux", TmuxSessionID: "$0", Pane: "%0"}
-	cmd := "rm -rf ./cache"
-	screen := strings.Join([]string{
-		"────────────────────────────────────────────────────────────────────────",
-		" Bash command · from the general-purpose agent",
-		"   " + cmd,
-		" Do you want to proceed?",
-		" ❯ 1. Yes",
-		"   2. No",
-		" Esc to cancel",
-	}, "\n")
-	sem, ok := convo.ParseClaudePromptSemantic(screen)
-	if !ok {
-		t.Fatal("expected subagent screen to parse")
-	}
-
-	// 1. Request A released to terminal -> matches initially.
-	reqA := proto.PermissionRequestInfo{
-		ID:          "req-a",
-		LaunchToken: tok,
-		ToolName:    "Bash",
-		ToolInput:   json.RawMessage(`{"command":"` + cmd + `"}`),
-		AgentID:     "sub-1",
-		AgentType:   "general-purpose",
-	}
-	st.upsertRequest(1, 10, reqA, tgt)
-	st.markResolved(1, 10, proto.PermissionResolvedEventData{ID: "req-a", LaunchToken: tok, Reason: proto.PermissionReasonToTerminal}, tgt)
-	if m := st.matchReleasedSubagent(pctx, sem); m.Status != convo.InstanceOK || m.ID != "subperm:req-a" {
-		t.Fatalf("expected req-a to match before invalidation, got %+v", m)
-	}
-
-	// Same AgentID submits a newer request -> req-a is invalidated.
-	reqB := proto.PermissionRequestInfo{
-		ID:          "req-b",
-		LaunchToken: tok,
-		ToolName:    "Bash",
-		ToolInput:   json.RawMessage(`{"command":"echo next"}`),
-		AgentID:     "sub-1",
-		AgentType:   "general-purpose",
-	}
-	st.upsertRequest(1, 10, reqB, tgt)
-	if m := st.matchReleasedSubagent(pctx, sem); m.Status != convo.InstanceNotFound {
-		t.Fatalf("req-a must be invalidated once sub-1 registers req-b, got %+v", m)
-	}
-
-	// 2. Request C released to terminal, then pane leaves waiting -> invalidated.
-	reqC := proto.PermissionRequestInfo{
-		ID:          "req-c",
-		LaunchToken: tok,
-		ToolName:    "Bash",
-		ToolInput:   json.RawMessage(`{"command":"` + cmd + `"}`),
-		AgentID:     "sub-2",
-		AgentType:   "general-purpose",
-	}
-	st.upsertRequest(1, 10, reqC, tgt)
-	st.markResolved(1, 10, proto.PermissionResolvedEventData{ID: "req-c", LaunchToken: tok, Reason: proto.PermissionReasonToTerminal}, tgt)
-	if m := st.matchReleasedSubagent(pctx, sem); m.Status != convo.InstanceOK || m.ID != "subperm:req-c" {
-		t.Fatalf("expected req-c to match before leaving waiting, got %+v", m)
-	}
-	now = now.Add(time.Second)
-	st.invalidateReleasedSubagentForPane(pctx, now)
-	if m := st.matchReleasedSubagent(pctx, sem); m.Status != convo.InstanceNotFound {
-		t.Fatalf("req-c must be invalidated when pane leaves waiting, got %+v", m)
-	}
-}
-
 // B2.3: Herdr push quick-reply tokens bind to the Claude tool_use instance ID
 // when available (refusing if instance changed even with an identical screen
 // digest), and when no instance ID is available, reject once the pane leaves
@@ -979,17 +772,17 @@ func TestClaudeFallbackRefusesToolTypeMismatchWithoutSemGate(t *testing.T) {
 		return rec.Code, out
 	}
 
-	// 1. /conversation/screen detects tool-type mismatch and surfaces log_tool_name + content_mismatch.
+	// 1. /conversation/screen detects tool-type mismatch and degrades to approval_readonly=true (missing_call_id).
 	stScreen, scr := callAPI("screen", map[string]any{"pane": "%0", "pid": 100, "start": 200, "session": sid})
 	if stScreen != http.StatusOK {
 		t.Fatalf("screen status = %d body=%v", stScreen, scr)
 	}
-	if scr["content_mismatch"] != true {
-		t.Fatalf("#3: screen must report content_mismatch=true for Bash-vs-Write mismatch, got %v", scr)
+	if scr["approval_readonly"] != true || scr["approval_readonly_reason"] != "missing_call_id" {
+		t.Fatalf("#3: screen must degrade to approval_readonly=true missing_call_id for Bash-vs-Write mismatch, got %v", scr)
 	}
 	digest, _ := scr["digest"].(string)
 
-	// 2. /conversation/reply WITHOUT instance_id on legacy fallback MUST refuse 409 prompt_content_mismatch.
+	// 2. /conversation/reply WITHOUT instance_id MUST refuse 409 approval_terminal_only with 0 keys sent.
 	stReply, rep := callAPI("reply", map[string]any{
 		"pane":    "%0",
 		"pid":     100,
@@ -998,15 +791,15 @@ func TestClaudeFallbackRefusesToolTypeMismatchWithoutSemGate(t *testing.T) {
 		"digest":  digest,
 		"keys":    []string{"enter"},
 	})
-	if stReply != http.StatusConflict || rep["error"] != "prompt_content_mismatch" {
-		t.Fatalf("#3: reply without instance_id got status=%d body=%v, want 409 prompt_content_mismatch", stReply, rep)
+	if stReply != http.StatusConflict || rep["error"] != errCodeApprovalTerminalOnly {
+		t.Fatalf("#3: reply without instance_id got status=%d body=%v, want 409 %s", stReply, rep, errCodeApprovalTerminalOnly)
 	}
 	if sshSendCalls.Load() != 0 {
 		t.Fatalf("#3: expected 0 SSH send calls on tool mismatch, got %d", sshSendCalls.Load())
 	}
 
 	// 3. Even if semScreens cache is evicted AND log has NO pending tool_use (unverifiable),
-	//    legacy fallback MUST refuse 409 cannot_verify with 0 keys sent.
+	//    reply MUST refuse 409 approval_terminal_only with 0 keys sent.
 	env.srv.semScreens = semScreenStore{}
 	currentLog = `{"type":"user","message":{"role":"user","content":"hello"}}` + "\n"
 	stUnv, repUnv := callAPI("reply", map[string]any{
@@ -1017,8 +810,8 @@ func TestClaudeFallbackRefusesToolTypeMismatchWithoutSemGate(t *testing.T) {
 		"digest":  digest,
 		"keys":    []string{"enter"},
 	})
-	if stUnv != http.StatusConflict || repUnv["error"] != "cannot_verify" {
-		t.Fatalf("#3: unverifiable fallback reply got status=%d body=%v, want 409 cannot_verify", stUnv, repUnv)
+	if stUnv != http.StatusConflict || repUnv["error"] != errCodeApprovalTerminalOnly {
+		t.Fatalf("#3: unverifiable fallback reply got status=%d body=%v, want 409 %s", stUnv, repUnv, errCodeApprovalTerminalOnly)
 	}
 	if sshSendCalls.Load() != 0 {
 		t.Fatalf("#3: expected 0 SSH send calls on unverifiable prompt, got %d", sshSendCalls.Load())
@@ -1131,8 +924,8 @@ func TestClaudeTextReplyWithInstanceIDUsesSemanticGate(t *testing.T) {
 	if sendCalls.Load() != 1 {
 		t.Fatalf("#8: expected 1 corrald PaneSend call, got %d", sendCalls.Load())
 	}
-	if !strings.HasPrefix(gotSendParams.Gate, "sem:") {
-		t.Fatalf("#8: expected sem: gate on free-text reply, got %q", gotSendParams.Gate)
+	if !strings.HasPrefix(gotSendParams.Gate, "call:claude:") {
+		t.Fatalf("#8: expected call:claude: gate on free-text reply, got %q", gotSendParams.Gate)
 	}
 	if string(gotSendParams.Text) != "use option B with PostgreSQL" {
 		t.Fatalf("#8: sent text = %q, want %q", string(gotSendParams.Text), "use option B with PostgreSQL")
@@ -1423,67 +1216,3 @@ func TestGatewayOverflowReleaseDeduplicatesAndRetriesOnFailure(t *testing.T) {
 
 // #13: Reconnect snapshot backfill (syncHostWithOverflow) shares the same
 // releasedSubagent invalidation logic as live upserts, ordered by CreatedAtMs.
-func TestReconnectSyncInvalidatesPriorReleasedSubagentRecord(t *testing.T) {
-	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
-	st := &permHookStore{nowFn: func() time.Time { return now }}
-	tgt := permLaunchTarget{OwnerID: 1, HostID: 2, TmuxSessionID: "$0", TmuxPane: "%0"}
-	sctx := permSessionCtx{OwnerID: 1, HostID: 2, WebSessionID: "ws-13", Persistence: store.PersistTmux, TmuxSessionID: "$0", Pane: "%0"}
-
-	// 1. Request A (CreatedAtMs=1000) is registered and released to terminal.
-	reqA := proto.PermissionRequestInfo{
-		ID: "req-sync-A", LaunchToken: "tok-13", ToolName: "Bash",
-		ToolInput: json.RawMessage(`{"command":"echo same"}`),
-		AgentID:   "sub-13", AgentType: "Explore", CreatedAtMs: 1000,
-	}
-	st.upsertRequestTracked(1, 2, reqA, tgt)
-	st.markResolved(1, 2, proto.PermissionResolvedEventData{
-		ID: "req-sync-A", Reason: proto.PermissionReasonToTerminal,
-		ToolName: "Bash", AgentID: "sub-13", AgentType: "Explore",
-	}, tgt)
-
-	// 2. Gateway misses live events; reconnect sync backfills newer request B (CreatedAtMs=2000).
-	reqB := proto.PermissionRequestInfo{
-		ID: "req-sync-B", LaunchToken: "tok-13", ToolName: "Bash",
-		ToolInput: json.RawMessage(`{"command":"echo same"}`),
-		AgentID:   "sub-13", AgentType: "Explore", CreatedAtMs: 2000,
-	}
-	st.syncHostWithOverflow(1, 2, []resolvedLaunchReq{{req: reqB, target: tgt}}, 0)
-
-	// Request B is then also released to terminal.
-	st.markResolved(1, 2, proto.PermissionResolvedEventData{
-		ID: "req-sync-B", Reason: proto.PermissionReasonToTerminal,
-		ToolName: "Bash", AgentID: "sub-13", AgentType: "Explore",
-	}, tgt)
-
-	// Matching screen must uniquely find req-sync-B (NOT InstanceAmbiguous with req-sync-A!).
-	subScreen := strings.Join([]string{
-		"────────────────────────────────────────────────────────────────────────",
-		" Bash command · from the Explore agent",
-		"   echo same",
-		" Do you want to proceed?",
-		" ❯ 1. Yes",
-		"   2. No",
-		" Esc to cancel",
-	}, "\n")
-	sem, ok := convo.ParseClaudePromptSemantic(subScreen)
-	if !ok {
-		t.Fatal("expected subScreen to parse")
-	}
-	m := st.matchReleasedSubagent(sctx, sem)
-	if m.Status != convo.InstanceOK || m.ID != "subperm:req-sync-B" {
-		t.Fatalf("#13: matchReleasedSubagent = %+v, want OK/subperm:req-sync-B", m)
-	}
-
-	// 3. Stale older request (CreatedAtMs=500 < 2000) arriving via snapshot must NOT
-	//    invalidate the newer released record req-sync-B.
-	reqOld := proto.PermissionRequestInfo{
-		ID: "req-sync-old", LaunchToken: "tok-13", ToolName: "Bash",
-		ToolInput: json.RawMessage(`{"command":"echo old"}`),
-		AgentID:   "sub-13", AgentType: "Explore", CreatedAtMs: 500,
-	}
-	st.syncHostWithOverflow(1, 2, []resolvedLaunchReq{{req: reqOld, target: tgt}}, 0)
-	m2 := st.matchReleasedSubagent(sctx, sem)
-	if m2.Status != convo.InstanceOK || m2.ID != "subperm:req-sync-B" {
-		t.Fatalf("#13: older snapshot entry must not invalidate newer released record, got %+v", m2)
-	}
-}

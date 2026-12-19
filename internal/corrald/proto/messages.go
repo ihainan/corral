@@ -166,7 +166,7 @@ const (
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureTmuxCustomSocket, FeatureReplySemanticGate, FeatureReplySemanticGateClipped, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

@@ -55,6 +55,9 @@ func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 		LoginAbsoluteLimit: 24 * time.Hour,
 		MaxSessionsPerUser: 5,
 		UploadMaxBytes:     1 << 20,
+		ExitedAgents:       true,
+		ScreenMatchV2:      true,
+		ApprovalReceipts:   true,
 	}
 	for _, o := range opts {
 		o(h.cfg)

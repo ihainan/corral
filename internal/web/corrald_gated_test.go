@@ -376,10 +376,12 @@ func newFakeGatedEnvWithFeatures(t *testing.T, features []string, onRPC func(con
 		t.Fatalf("start test term session: %v", err)
 	}
 	s := &Server{
-		store:   st,
-		terms:   tm,
-		corrald: mgr,
-		perf:    perf.New(perf.Options{}),
+		store:                   st,
+		terms:                   tm,
+		corrald:                 mgr,
+		perf:                    perf.New(perf.Options{}),
+		screenMatchV2Enabled:    true,
+		approvalReceiptsEnabled: true,
 	}
 
 	return &fakeGatedEnv{

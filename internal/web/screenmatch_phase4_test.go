@@ -206,18 +206,31 @@ func TestScreenMatchPhase4BaselineOffUnchanged(t *testing.T) {
 	claudeLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_off_base","name":"Bash","input":{"command":"python3 scripts/very_long_pipeline.py --a 1 --b 2 --c 3"}}]}}` + "\n"
 
 	fOff := newPhase4ReplyFixture(t, "claude", "55555555-5555-4555-8555-555555555501", true, proto.DefaultFeatures(), elidedClaudeScreen, claudeLog)
-	if fOff.env.srv.screenMatchV2On() {
-		t.Fatal("screenMatchV2On must default to false")
+	if !fOff.env.srv.screenMatchV2On() {
+		t.Fatal("screenMatchV2On must default to true in Phase 6")
 	}
+	fOff.env.srv.screenMatchV2Enabled = false
 	st, resp := fOff.call("screen", fOff.basePayload())
 	if st != http.StatusOK {
-		t.Fatalf("baseline screen = (%d, %+v)", st, resp)
+		t.Fatalf("kill-switch screen = (%d, %+v)", st, resp)
 	}
-	if resp["content_mismatch"] != true {
-		t.Fatalf("CORRAL_SCREEN_MATCH_V2=off must preserve baseline content_mismatch=true on elided command preview, got %+v", resp)
+	if ro, _ := resp["approval_readonly"].(bool); !ro || resp["approval_readonly_reason"] != "screen_match_v2_disabled" {
+		t.Fatalf("CORRAL_SCREEN_MATCH_V2=off must fail closed to approval_readonly=true screen_match_v2_disabled, got %+v", resp)
 	}
-	if ro, _ := resp["approval_readonly"].(bool); ro {
-		t.Fatalf("CORRAL_SCREEN_MATCH_V2=off must not activate v2 approval_readonly, got %+v", resp)
+	if _, hasInst := resp["instance_id"]; hasInst {
+		t.Fatalf("CORRAL_SCREEN_MATCH_V2=off must not attach instance_id, got %+v", resp)
+	}
+	pOff := fOff.basePayload()
+	pOff["digest"] = resp["digest"]
+	pOff["instance_id"] = "toolu_off_base"
+	pOff["keys"] = []string{"enter"}
+	pOff["choice"] = "Yes"
+	stRep, repOff := fOff.call("reply", pOff)
+	if stRep != http.StatusConflict || repOff["error"] != errCodeApprovalTerminalOnly {
+		t.Fatalf("CORRAL_SCREEN_MATCH_V2=off reply must fail closed 409 approval_terminal_only, got (%d, %+v)", stRep, repOff)
+	}
+	if fOff.paneSendCalls.Load() != 0 || fOff.sshSendCalls.Load() != 0 {
+		t.Fatalf("CORRAL_SCREEN_MATCH_V2=off must send 0 keys, got paneSend=%d sshSend=%d", fOff.paneSendCalls.Load(), fOff.sshSendCalls.Load())
 	}
 }
 
@@ -322,13 +335,18 @@ func TestScreenMatchPhase4ParallelDisambiguationAndAmbiguousReadonly(t *testing.
 		" Esc to cancel · Tab to amend",
 	}, "\n")
 
-	// (b1) 2 distinct parallel tool_use calls -> disambiguated uniquely by screen command.
+	// (b1) Phase 6 §2.3 Rule 3: 2 concurrent pending tool_use calls (even with
+	// distinct commands) MUST fail closed to approval_readonly=true
+	// (ambiguous_call_id) without legacy screen-wrap disambiguation.
 	distinctLog := `{"type":"assistant","cwd":"/work/proj","message":{"content":[{"type":"tool_use","id":"toolu_par_pwd","name":"Bash","input":{"command":"pwd"}},{"type":"tool_use","id":"toolu_par_ls","name":"Bash","input":{"command":"ls -la"}}]}}` + "\n"
 	fDist := newPhase4ReplyFixture(t, "claude", "55555555-5555-4555-8555-555555555510", false, nil, pwdScreen, distinctLog)
 	fDist.env.srv.screenMatchV2Enabled = true
 	st, scr := fDist.call("screen", fDist.basePayload())
-	if st != http.StatusOK || scr["instance_id"] != "toolu_par_pwd" {
-		t.Fatalf("distinct parallel screen should disambiguate to toolu_par_pwd, got (%d, %+v)", st, scr)
+	if st != http.StatusOK || scr["approval_readonly"] != true || scr["approval_readonly_reason"] != "ambiguous_call_id" {
+		t.Fatalf("parallel pending calls must fail closed to approval_readonly=true ambiguous_call_id, got (%d, %+v)", st, scr)
+	}
+	if _, hasID := scr["instance_id"]; hasID {
+		t.Fatalf("parallel pending screen must not attach instance_id, got %+v", scr)
 	}
 	p := fDist.basePayload()
 	p["digest"] = scr["digest"]
@@ -336,8 +354,8 @@ func TestScreenMatchPhase4ParallelDisambiguationAndAmbiguousReadonly(t *testing.
 	p["keys"] = []string{"1"}
 	p["choice"] = "Yes"
 	st, rep := fDist.call("reply", p)
-	if st != http.StatusOK || rep["ok"] != true || fDist.sshSendCalls.Load() != 1 {
-		t.Fatalf("disambiguated parallel reply should succeed, got (%d, %+v, ssh=%d)", st, rep, fDist.sshSendCalls.Load())
+	if st != http.StatusConflict || rep["error"] != errCodeApprovalTerminalOnly || fDist.sshSendCalls.Load() != 0 {
+		t.Fatalf("parallel pending reply must fail closed 409 approval_terminal_only with 0 keys, got (%d, %+v, ssh=%d)", st, rep, fDist.sshSendCalls.Load())
 	}
 
 	// (b2) 2 identical ambiguous parallel tool_use calls -> approval_readonly=true
@@ -825,8 +843,9 @@ func TestScreenMatchPhase4StructuredRPCToolUseIDPassthrough(t *testing.T) {
 		t.Fatalf("Codex RPC receipt must preserve verbatim itemId in InstanceID, got (%+v, %v)", cxRecs, err)
 	}
 
-	// P1-14: When CORRAL_SCREEN_MATCH_V2=off, structured RPC receipts keep
-	// baseline rpcInstanceID == lookup.req.ID (not lookup.req.ToolUseID).
+	// Phase 6: Structured RPC hooks continue working normally even when
+	// CORRAL_SCREEN_MATCH_V2=off (the screen-approval kill-switch), preserving
+	// verbatim ToolUseID in approval receipts.
 	env.srv.screenMatchV2Enabled = false
 	cxSt.mu.Lock()
 	cxSt.agent = "claude"
@@ -837,7 +856,7 @@ func TestScreenMatchPhase4StructuredRPCToolUseIDPassthrough(t *testing.T) {
 		ID:          "perm-rpc-v2off",
 		LaunchToken: launchTok,
 		SessionID:   sid,
-		ToolUseID:   "toolu_ignored_when_v2_off",
+		ToolUseID:   "toolu_kept_when_v2_off",
 		ToolName:    "Bash",
 		ToolInput:   json.RawMessage(`{"command":"pwd"}`),
 		CreatedAtMs: time.Now().UnixMilli(),
@@ -860,17 +879,14 @@ func TestScreenMatchPhase4StructuredRPCToolUseIDPassthrough(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListApprovalReceipts failed: %v", err)
 	}
-	foundBaselineID := false
+	foundToolUseID := false
 	for _, r := range offRecs {
-		if r.InstanceID == "toolu_ignored_when_v2_off" {
-			t.Fatalf("V2=off RPC receipt must NOT use ToolUseID, got %+v", r)
-		}
-		if r.InstanceID == "perm-rpc-v2off" {
-			foundBaselineID = true
+		if r.InstanceID == "toolu_kept_when_v2_off" {
+			foundToolUseID = true
 		}
 	}
-	if !foundBaselineID {
-		t.Fatalf("V2=off RPC receipt must keep baseline lookup.req.ID (perm-rpc-v2off), got %+v", offRecs)
+	if !foundToolUseID {
+		t.Fatalf("V2=off structured RPC receipt must still record ToolUseID, got %+v", offRecs)
 	}
 }
 
@@ -1271,7 +1287,8 @@ func TestRound3UnconditionalDigestGuardV2OffSpaceHerdrTwoStepAndPermissionRegist
 		t.Fatalf("convoGatedWithTmuxAndInstance size %d must stay strictly < 116 KiB", len(cmdOn))
 	}
 
-	// 3. P0-E: CORRAL_SCREEN_MATCH_V2=off SSH Space reply stays single-command (does not trigger V2 isSpaceReply).
+	// 3. Phase 6: CORRAL_SCREEN_MATCH_V2=off kill-switch fails closed on Space
+	//    replies (409 approval_terminal_only, 0 SSH sends).
 	multiScreen := strings.Join([]string{
 		"────────────────────────────────────────────────────────────",
 		"←  ☐ Features  ✔ Submit  →",
@@ -1285,16 +1302,16 @@ func TestRound3UnconditionalDigestGuardV2OffSpaceHerdrTwoStepAndPermissionRegist
 	fSpaceOff := newPhase4ReplyFixture(t, "claude", "66666666-6666-4666-8666-666666666612", false, nil, multiScreen, multiLog)
 	fSpaceOff.env.srv.screenMatchV2Enabled = false
 	st, scr := fSpaceOff.call("screen", fSpaceOff.basePayload())
-	if st != http.StatusOK {
-		t.Fatalf("v2=off space screen = (%d, %+v)", st, scr)
+	if st != http.StatusOK || scr["approval_readonly"] != true || scr["approval_readonly_reason"] != "screen_match_v2_disabled" {
+		t.Fatalf("v2=off space screen = (%d, %+v), want approval_readonly=true screen_match_v2_disabled", st, scr)
 	}
 	p = fSpaceOff.basePayload()
 	p["digest"] = scr["digest"]
 	p["instance_id"] = "toolu_space_v1"
 	p["keys"] = []string{"space"}
 	st, rep = fSpaceOff.call("reply", p)
-	if st != http.StatusOK || fSpaceOff.sshSendCalls.Load() != 1 {
-		t.Fatalf("v2=off SSH Space must keep original single-command send, got (%d, %+v) sends=%d", st, rep, fSpaceOff.sshSendCalls.Load())
+	if st != http.StatusConflict || rep["error"] != errCodeApprovalTerminalOnly || fSpaceOff.sshSendCalls.Load() != 0 {
+		t.Fatalf("v2=off SSH Space must fail closed 409 approval_terminal_only with 0 sends, got (%d, %+v) sends=%d", st, rep, fSpaceOff.sshSendCalls.Load())
 	}
 
 	// 4. P0-G & P1-1: Herdr direct two-step text uses fresh single-request client for Enter
@@ -1460,23 +1477,21 @@ func TestRound3UnconditionalDigestGuardV2OffSpaceHerdrTwoStepAndPermissionRegist
 			t.Fatalf("E2E V2=on receipt must persist verbatim ToolUseID, got (%+v, %v)", recsOn, err)
 		}
 
-		// V2=off: SQLite receipt InstanceID == req.ID (baseline).
-		reqOffID := runCase(false, "toolu_e2e_ignored_off")
+		// Phase 6: Structured RPC hooks continue working normally even when
+		// CORRAL_SCREEN_MATCH_V2=off and still persist verbatim ToolUseID.
+		_ = runCase(false, "toolu_e2e_kept_off")
 		recsAll, err := env.srv.store.ListApprovalReceipts(ctx, env.sess.ID, "%0", e2eSID, 30)
 		if err != nil {
 			t.Fatalf("ListApprovalReceipts failed: %v", err)
 		}
 		foundOff := false
 		for _, r := range recsAll {
-			if r.InstanceID == "toolu_e2e_ignored_off" {
-				t.Fatalf("E2E V2=off receipt must NOT use ToolUseID, got %+v", r)
-			}
-			if r.InstanceID == reqOffID {
+			if r.InstanceID == "toolu_e2e_kept_off" {
 				foundOff = true
 			}
 		}
 		if !foundOff {
-			t.Fatalf("E2E V2=off receipt must persist req.ID (%q), got %+v", reqOffID, recsAll)
+			t.Fatalf("E2E V2=off structured RPC receipt must persist ToolUseID (toolu_e2e_kept_off), got %+v", recsAll)
 		}
 	}
 }

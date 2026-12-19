@@ -365,23 +365,6 @@ func CodexPatchCallMatchesScreen(patchPaths []string, rawScreen string) bool {
 	return false
 }
 
-func codexCallMatchesScreenV2(c CodexPendingCall, rawScreen string) bool {
-	if isCodexPatchToolName(c.Name) {
-		return CodexPatchCallMatchesScreen(c.PatchPaths, rawScreen)
-	}
-	cand := CodexInstanceMatch{
-		Status:        InstanceOK,
-		CallID:        c.CallID,
-		Name:          c.Name,
-		Cmd:           c.Cmd,
-		Justification: c.Justification,
-		Workdir:       c.Workdir,
-		Questions:     c.Questions,
-		PatchPaths:    c.PatchPaths,
-	}
-	return CodexPendingCallMatchesScreen(cand, rawScreen)
-}
-
 // ResolveClaudeCallV2 resolves the authoritative verbatim pending Claude Code
 // tool_use ID for a ready screen assuming jsonlData covers the active turn
 // from its start. Callers reading bounded log tails should call
@@ -395,10 +378,11 @@ func ResolveClaudeCallV2(jsonlData []byte, rawScreen, joinedScreen string) (Clau
 // Claude Code tool_use ID for a ready screen and reports whether jsonlData
 // covered the start of the active turn (turnComplete).
 //
-// When !turnComplete (e.g. a clipped tail window did not reach the turn start
-// or file start), a single surviving compatible call is NOT assumed unique on
-// its own: ClaudeToolInputMatchesPromptVersion must confirm it, otherwise
-// InstanceAmbiguous is returned so callers fail closed.
+// Fail-closed contract (screenmatch-design-v1.md §2.3):
+//   - len(compat) == 0 -> InstanceNotFound
+//   - len(compat) >= 2 -> InstanceAmbiguous (never guess via screen-wrap text)
+//   - len(compat) == 1 && !turnComplete -> InstanceAmbiguous (clipped tail)
+//   - len(compat) == 1 && turnComplete -> InstanceOK
 func ResolveClaudeCallV2WithMeta(jsonlData []byte, rawScreen, joinedScreen string, fullFromStart bool) (ClaudeInstanceMatch, DialogReadiness, bool) {
 	rd := CheckDialogReady("claude", rawScreen)
 	if !rd.Ready {
@@ -428,12 +412,10 @@ func ResolveClaudeCallV2WithMeta(jsonlData []byte, rawScreen, joinedScreen strin
 	case 1:
 		item := compat[0]
 		if !turnComplete {
-			if !ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, rd.Semantic) {
-				return ClaudeInstanceMatch{
-					Status:     InstanceAmbiguous,
-					Candidates: []string{item.id},
-				}, rd, false
-			}
+			return ClaudeInstanceMatch{
+				Status:     InstanceAmbiguous,
+				Candidates: []string{item.id},
+			}, rd, false
 		}
 		return ClaudeInstanceMatch{
 			Status:    InstanceOK,
@@ -444,23 +426,6 @@ func ResolveClaudeCallV2WithMeta(jsonlData []byte, rawScreen, joinedScreen strin
 			Version:   item.version,
 		}, rd, turnComplete
 	default:
-		var matched []pendingToolUseItem
-		for _, item := range compat {
-			if ClaudeToolInputMatchesPromptVersion(item.name, item.input, item.cwd, item.version, rd.Semantic) {
-				matched = append(matched, item)
-			}
-		}
-		if len(matched) == 1 {
-			item := matched[0]
-			return ClaudeInstanceMatch{
-				Status:    InstanceOK,
-				ID:        item.id,
-				ToolName:  item.name,
-				ToolInput: item.input,
-				CWD:       item.cwd,
-				Version:   item.version,
-			}, rd, turnComplete
-		}
 		ids := make([]string, len(compat))
 		for i, c := range compat {
 			ids[i] = c.id
@@ -481,9 +446,14 @@ func ResolveCodexCallV2(jsonlData []byte, rawScreen string) (CodexInstanceMatch,
 
 // ResolveCodexCallV2WithMeta resolves the authoritative verbatim pending Codex
 // call_id for a ready screen and reports whether jsonlData covered the active
-// turn boundary (turnComplete). When !turnComplete and len(compat)==1,
-// codexCallMatchesScreenV2 (including patch file-path matching for apply_patch)
-// must confirm the call or InstanceAmbiguous is returned.
+// turn boundary (turnComplete).
+//
+// Fail-closed contract (screenmatch-design-v1.md §2.3):
+//   - len(compat) == 0 -> InstanceNotFound
+//   - len(compat) >= 2 -> InstanceAmbiguous (never guess via screen-wrap text)
+//   - len(compat) == 1 && !turnComplete -> for apply_patch/edit calls,
+//     CodexPatchCallMatchesScreen must verify exact path-boundary match; for
+//     all non-patch calls, fail closed with InstanceAmbiguous.
 func ResolveCodexCallV2WithMeta(jsonlData []byte, rawScreen string, fullFromStart bool) (CodexInstanceMatch, DialogReadiness, bool) {
 	rd := CheckDialogReady("codex", rawScreen)
 	if !rd.Ready {
@@ -514,33 +484,16 @@ func ResolveCodexCallV2WithMeta(jsonlData []byte, rawScreen string, fullFromStar
 			Questions:     c.Questions,
 			PatchPaths:    c.PatchPaths,
 		}
-		if !turnComplete && !codexCallMatchesScreenV2(c, rawScreen) {
-			return CodexInstanceMatch{
-				Status:     InstanceAmbiguous,
-				Candidates: []string{c.CallID},
-			}, rd, false
+		if !turnComplete {
+			if !isCodexPatchToolName(c.Name) || !CodexPatchCallMatchesScreen(c.PatchPaths, rawScreen) {
+				return CodexInstanceMatch{
+					Status:     InstanceAmbiguous,
+					Candidates: []string{c.CallID},
+				}, rd, false
+			}
 		}
 		return cand, rd, turnComplete
 	default:
-		var matched []CodexPendingCall
-		for _, c := range compat {
-			if codexCallMatchesScreenV2(c, rawScreen) {
-				matched = append(matched, c)
-			}
-		}
-		if len(matched) == 1 {
-			c := matched[0]
-			return CodexInstanceMatch{
-				Status:        InstanceOK,
-				CallID:        c.CallID,
-				Name:          c.Name,
-				Cmd:           c.Cmd,
-				Justification: c.Justification,
-				Workdir:       c.Workdir,
-				Questions:     c.Questions,
-				PatchPaths:    c.PatchPaths,
-			}, rd, turnComplete
-		}
 		cands := make([]string, len(compat))
 		for i, c := range compat {
 			cands[i] = c.CallID
@@ -928,6 +881,9 @@ func ResolveDialogEnterTargetV2(agent string, rd DialogReadiness, keys []string,
 func ResolveDialogDigitTargetV2(agent string, rd DialogReadiness, keys []string, wantChoice string) (string, error) {
 	digit, ok := menuDigitKey(keys)
 	if !rd.Ready || rd.Menu == nil || !ok {
+		return "", ErrMenuUnreadable
+	}
+	if strings.TrimSpace(wantChoice) == "" {
 		return "", ErrMenuUnreadable
 	}
 	if rd.Menu.Selected < 0 || rd.Menu.Selected >= len(rd.Menu.Options) {

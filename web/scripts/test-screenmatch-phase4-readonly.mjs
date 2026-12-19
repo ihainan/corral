@@ -670,7 +670,8 @@ async function runRealDomScreenNotReadyTest() {
       // ignore
     }
     server.close()
-    rmSync(userDataDir, { recursive: true, force: true })
+    await new Promise((r) => setTimeout(r, 150))
+    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
 

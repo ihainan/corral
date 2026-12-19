@@ -693,23 +693,24 @@ func TestReconnectWindowConfig(t *testing.T) {
 func TestExitedAgentsConfig(t *testing.T) {
 	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_EXITED_AGENTS", "")
 
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ExitedAgents {
-		t.Fatal("CORRAL_EXITED_AGENTS must default to off (false)")
+	if !c.ExitedAgents {
+		t.Fatal("CORRAL_EXITED_AGENTS must default to on (true)")
 	}
 
-	for _, truthy := range []string{"on", "true", "1", "ON"} {
+	for _, truthy := range []string{"on", "true", "yes", "1", "ON", ""} {
 		t.Setenv("CORRAL_EXITED_AGENTS", truthy)
 		c, err = Load()
 		if err != nil || !c.ExitedAgents {
 			t.Fatalf("CORRAL_EXITED_AGENTS=%q -> (%v, %v), want (true, nil)", truthy, c != nil && c.ExitedAgents, err)
 		}
 	}
-	for _, falsy := range []string{"off", "false", "0", "OFF", ""} {
+	for _, falsy := range []string{"off", "false", "no", "0", "OFF"} {
 		t.Setenv("CORRAL_EXITED_AGENTS", falsy)
 		c, err = Load()
 		if err != nil || c.ExitedAgents {
@@ -731,18 +732,18 @@ func TestScreenMatchV2Config(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ScreenMatchV2 {
-		t.Fatal("CORRAL_SCREEN_MATCH_V2 must default to off (false)")
+	if !c.ScreenMatchV2 {
+		t.Fatal("CORRAL_SCREEN_MATCH_V2 must default to on (true)")
 	}
 
-	for _, truthy := range []string{"on", "true", "1", "ON"} {
+	for _, truthy := range []string{"on", "true", "yes", "1", "ON", ""} {
 		t.Setenv("CORRAL_SCREEN_MATCH_V2", truthy)
 		c, err = Load()
 		if err != nil || !c.ScreenMatchV2 {
 			t.Fatalf("CORRAL_SCREEN_MATCH_V2=%q -> (%v, %v), want (true, nil)", truthy, c != nil && c.ScreenMatchV2, err)
 		}
 	}
-	for _, falsy := range []string{"off", "false", "0", "OFF", ""} {
+	for _, falsy := range []string{"off", "false", "no", "0", "OFF"} {
 		t.Setenv("CORRAL_SCREEN_MATCH_V2", falsy)
 		c, err = Load()
 		if err != nil || c.ScreenMatchV2 {
@@ -764,25 +765,25 @@ func TestApprovalReceiptsConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ApprovalReceipts {
-		t.Fatal("CORRAL_APPROVAL_RECEIPTS must default to off (false)")
+	if !c.ApprovalReceipts {
+		t.Fatal("CORRAL_APPROVAL_RECEIPTS must default to on (true)")
 	}
 	if c.IsEnvSet("CORRAL_APPROVAL_RECEIPTS") {
 		t.Fatal("unset CORRAL_APPROVAL_RECEIPTS must not be marked in EnvSet")
 	}
 
-	for _, truthy := range []string{"on", "true", "1", "ON"} {
+	for _, truthy := range []string{"on", "true", "yes", "1", "ON"} {
 		t.Setenv("CORRAL_APPROVAL_RECEIPTS", truthy)
 		c, err = Load()
 		if err != nil || !c.ApprovalReceipts || !c.IsEnvSet("CORRAL_APPROVAL_RECEIPTS") {
 			t.Fatalf("CORRAL_APPROVAL_RECEIPTS=%q -> (enabled=%v, envSet=%v, err=%v), want (true, true, nil)", truthy, c != nil && c.ApprovalReceipts, c != nil && c.IsEnvSet("CORRAL_APPROVAL_RECEIPTS"), err)
 		}
 	}
-	for _, falsy := range []string{"off", "false", "0", "OFF", ""} {
+	for _, falsy := range []string{"off", "false", "no", "0", "OFF"} {
 		t.Setenv("CORRAL_APPROVAL_RECEIPTS", falsy)
 		c, err = Load()
-		if err != nil || c.ApprovalReceipts {
-			t.Fatalf("CORRAL_APPROVAL_RECEIPTS=%q -> (%v, %v), want (false, nil)", falsy, c != nil && c.ApprovalReceipts, err)
+		if err != nil || c.ApprovalReceipts || !c.IsEnvSet("CORRAL_APPROVAL_RECEIPTS") {
+			t.Fatalf("CORRAL_APPROVAL_RECEIPTS=%q -> (enabled=%v, envSet=%v, err=%v), want (false, true, nil)", falsy, c != nil && c.ApprovalReceipts, c != nil && c.IsEnvSet("CORRAL_APPROVAL_RECEIPTS"), err)
 		}
 	}
 	t.Setenv("CORRAL_APPROVAL_RECEIPTS", "maybe")

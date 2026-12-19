@@ -4,7 +4,6 @@ import (
 	"context"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -225,48 +224,6 @@ func (s *Server) readCodexInstanceLogTailBytes(ctx context.Context, sess *term.S
 	return s.readClaudeInstanceLogTailBytes(ctx, sess, logPath, tailBytes)
 }
 
-func (s *Server) resolveCodexPendingCall(ctx context.Context, sess *term.Session, pane, logPath string) convo.CodexInstanceMatch {
-	raw, ok := s.readCodexInstanceLogTail(ctx, sess, pane, logPath)
-	if !ok {
-		return convo.CodexInstanceMatch{Status: convo.InstanceLogUnreadable}
-	}
-	if s.verbatimCallIDs() {
-		return convo.FindPendingCodexCallVerbatim(raw)
-	}
-	return convo.FindPendingCodexCall(raw)
-}
-
-func (s *Server) verifyCodexLiveCall(ctx context.Context, sess *term.Session, pane, logPath, wantCallID string) convo.CodexInstanceMatch {
-	m, _ := s.verifyCodexLiveCallWithCell(ctx, sess, pane, logPath, wantCallID)
-	return m
-}
-
-func (s *Server) verifyCodexLiveCallWithCell(ctx context.Context, sess *term.Session, pane, logPath, wantCallID string) (convo.CodexInstanceMatch, string) {
-	raw, ok := s.readCodexInstanceLogTail(ctx, sess, pane, logPath)
-	if !ok {
-		return convo.CodexInstanceMatch{Status: convo.InstanceLogUnreadable}, ""
-	}
-	var m convo.CodexInstanceMatch
-	if s.verbatimCallIDs() {
-		if wantCallID != "" {
-			m = convo.VerifyCodexCallPendingVerbatim(raw, wantCallID)
-		} else {
-			m = convo.FindPendingCodexCallVerbatim(raw)
-		}
-	} else {
-		if strings.TrimSpace(wantCallID) != "" {
-			m = convo.VerifyCodexCallPending(raw, wantCallID)
-		} else {
-			m = convo.FindPendingCodexCall(raw)
-		}
-	}
-	var cellID string
-	if m.Status == convo.InstanceOK && m.CallID != "" && s.approvalReceiptsOn() {
-		cellID, _ = convo.FindActiveCodexCellID(raw, m.CallID)
-	}
-	return m, cellID
-}
-
 func (s *Server) codexFrontForHerdrPane(ctx context.Context, sess *term.Session, socket, pane string) *convoProc {
 	return s.codexFrontForHerdrPaneMode(ctx, sess, socket, pane, false)
 }
@@ -297,23 +254,4 @@ func (s *Server) codexLogPathForHerdrPane(ctx context.Context, sess *term.Sessio
 		return front.log
 	}
 	return ""
-}
-
-var codexMenuCursorRe = regexp.MustCompile(`^([ \t]*)›([ \t]+[1-9][.)][ \t])`)
-
-// codexCursorOnlyDiff reports whether screens a and b are byte-for-byte
-// identical (modulo steadyScreen blink normalization) once the leading Codex
-// menu cursor glyph ("›") on numbered option rows is replaced with a space.
-// Used when the rollout log is temporarily unreadable at the final check after
-// arrow keys moved the cursor: exact layout/bytes only, no resize tolerance.
-func codexCursorOnlyDiff(a, b string) bool {
-	norm := func(s string) string {
-		clean := strings.TrimRight(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", ""), " \t\n")
-		lines := strings.Split(clean, "\n")
-		for i, l := range lines {
-			lines[i] = codexMenuCursorRe.ReplaceAllString(l, "${1} ${2}")
-		}
-		return string(steadyScreen([]byte(strings.Join(lines, "\n"))))
-	}
-	return norm(a) == norm(b)
 }

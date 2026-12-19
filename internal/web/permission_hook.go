@@ -30,20 +30,17 @@ import (
 )
 
 const (
-	permOutcomeTTL               = 25 * time.Second
-	permResolvedKeepTTL          = 2 * time.Minute
-	maxPermResolvedPerKey        = 128
-	releasedSubagentTTL          = convo.DefaultReleasedSubagentTTL
-	maxReleasedSubagentPerAgent  = convo.DefaultReleasedSubagentMaxPerAgent
-	maxConsumedReleasedPerBucket = 256
-	maxPermLaunches              = 4096
-	maxPermAnswerText            = 4000
-	maxPermDenyMessage           = 2000
-	permLaunchTokenVersion1      = byte(1)
-	permLaunchTokenVersion2      = byte(2)
-	permLaunchKindHerdr          = byte(1)
-	permLaunchKindTmux           = byte(2)
-	permLaunchTokenPurpose       = "permission-launch-token-v1"
+	permOutcomeTTL          = 25 * time.Second
+	permResolvedKeepTTL     = 2 * time.Minute
+	maxPermResolvedPerKey   = 128
+	maxPermLaunches         = 4096
+	maxPermAnswerText       = 4000
+	maxPermDenyMessage      = 2000
+	permLaunchTokenVersion1 = byte(1)
+	permLaunchTokenVersion2 = byte(2)
+	permLaunchKindHerdr     = byte(1)
+	permLaunchKindTmux      = byte(2)
+	permLaunchTokenPurpose  = "permission-launch-token-v1"
 )
 
 // convoPermissionRequest is the structured pending permission or form request
@@ -360,17 +357,6 @@ type permResolvedRec struct {
 	at       time.Time
 }
 
-type releasedSubagentEntry struct {
-	prompt      convo.ReleasedSubagentPrompt
-	launchToken string
-	target      permLaunchTarget
-	backend     permBackendIdentity
-	sessionID   string
-	createdAtMs int64
-	consumed    bool
-	consumedAt  time.Time
-}
-
 type permOverflowReleaseState struct {
 	req      proto.PermissionRequestInfo
 	reason   string
@@ -389,7 +375,6 @@ const (
 type permHostBucket struct {
 	pending           map[string]permPendingEntry
 	resolved          map[string]permResolvedRec
-	releasedSubagent  map[string]releasedSubagentEntry
 	overflowReleasing map[string]permOverflowReleaseState
 }
 
@@ -697,33 +682,6 @@ func permSessionCapKey(req proto.PermissionRequestInfo) string {
 		return "sid:" + sid
 	}
 	return "default"
-}
-
-// invalidatePriorReleasedSubagentLocked marks earlier active released subagent
-// records for the same AgentID as consumed when a newer request from that
-// subagent arrives (shared by both live events and permission.list snapshot sync).
-// When both records carry CreatedAtMs, older stale snapshots never invalidate a
-// newer released record.
-func (p *permHookStore) invalidatePriorReleasedSubagentLocked(b *permHostBucket, req proto.PermissionRequestInfo, now time.Time) {
-	if b == nil || req.AgentID == "" || len(b.releasedSubagent) == 0 {
-		return
-	}
-	changed := false
-	for id, rel := range b.releasedSubagent {
-		if id == req.ID || rel.consumed || rel.prompt.AgentID != req.AgentID {
-			continue
-		}
-		if req.CreatedAtMs > 0 && rel.createdAtMs > 0 && req.CreatedAtMs < rel.createdAtMs {
-			continue
-		}
-		rel.consumed = true
-		rel.consumedAt = now
-		b.releasedSubagent[id] = rel
-		changed = true
-	}
-	if changed {
-		p.pruneReleasedSubagentLocked(b, now)
-	}
 }
 
 func (p *permHookStore) pruneOverflowReleaseLocked(b *permHostBucket, now time.Time) {
@@ -1188,12 +1146,6 @@ func (p *permHookStore) updateTmuxLaunch(token, tmuxSessionID, tmuxPane string) 
 				b.resolved[id] = rec
 			}
 		}
-		for id, rel := range b.releasedSubagent {
-			if rel.launchToken == token {
-				rel.target = tgt
-				b.releasedSubagent[id] = rel
-			}
-		}
 	}
 }
 
@@ -1338,9 +1290,8 @@ func (p *permHookStore) bucketLocked(ownerID, hostID int64, create bool) *permHo
 	b := p.buckets[k]
 	if b == nil && create {
 		b = &permHostBucket{
-			pending:          make(map[string]permPendingEntry),
-			resolved:         make(map[string]permResolvedRec),
-			releasedSubagent: make(map[string]releasedSubagentEntry),
+			pending:  make(map[string]permPendingEntry),
+			resolved: make(map[string]permResolvedRec),
 		}
 		p.buckets[k] = b
 	}
@@ -1384,222 +1335,6 @@ func permLaunchTargetKey(tgt permLaunchTarget) string {
 	}
 	h := tgt.herdrSocketHash()
 	return "herdr:" + hex.EncodeToString(h[:]) + "\x00" + tgt.HerdrWorkspace + "\x00" + tgt.Pane
-}
-
-func (p *permHookStore) pruneReleasedSubagentLocked(b *permHostBucket, now time.Time) {
-	if b == nil || len(b.releasedSubagent) == 0 {
-		return
-	}
-	for id, rel := range b.releasedSubagent {
-		refTime := rel.prompt.ReleasedAt
-		if rel.consumed && !rel.consumedAt.IsZero() {
-			refTime = rel.consumedAt
-		}
-		if now.Sub(refTime) > releasedSubagentTTL {
-			delete(b.releasedSubagent, id)
-		}
-	}
-
-	// Enforce per-agent active cap (oldest ReleasedAt evicted first).
-	perAgent := make(map[string][]string)
-	var consumedIDs []string
-	for id, rel := range b.releasedSubagent {
-		if rel.consumed {
-			consumedIDs = append(consumedIDs, id)
-			continue
-		}
-		tgt := p.targetForEntryLocked(rel.launchToken, rel.target)
-		k := permLaunchTargetKey(tgt)
-		perAgent[k] = append(perAgent[k], id)
-	}
-	for _, ids := range perAgent {
-		if len(ids) <= maxReleasedSubagentPerAgent {
-			continue
-		}
-		sort.Slice(ids, func(i, j int) bool {
-			ai := b.releasedSubagent[ids[i]].prompt.ReleasedAt
-			aj := b.releasedSubagent[ids[j]].prompt.ReleasedAt
-			if !ai.Equal(aj) {
-				return ai.Before(aj)
-			}
-			return ids[i] < ids[j]
-		})
-		for i := 0; i < len(ids)-maxReleasedSubagentPerAgent; i++ {
-			delete(b.releasedSubagent, ids[i])
-		}
-	}
-	if len(consumedIDs) > maxConsumedReleasedPerBucket {
-		sort.Slice(consumedIDs, func(i, j int) bool {
-			ai := b.releasedSubagent[consumedIDs[i]].consumedAt
-			aj := b.releasedSubagent[consumedIDs[j]].consumedAt
-			if !ai.Equal(aj) {
-				return ai.Before(aj)
-			}
-			return consumedIDs[i] < consumedIDs[j]
-		})
-		for i := 0; i < len(consumedIDs)-maxConsumedReleasedPerBucket; i++ {
-			delete(b.releasedSubagent, consumedIDs[i])
-		}
-	}
-}
-
-func (p *permHookStore) updateReleasedSubagentLocked(b *permHostBucket, req proto.PermissionRequestInfo, target permLaunchTarget, backend permBackendIdentity, reason string, now time.Time) {
-	if b == nil || req.ID == "" {
-		return
-	}
-	if reason == proto.PermissionReasonToTerminal || reason == proto.PermissionReasonTimeout {
-		if req.AgentID == "" {
-			return
-		}
-		if b.releasedSubagent == nil {
-			b.releasedSubagent = make(map[string]releasedSubagentEntry)
-		}
-		// Never overwrite or resurrect an existing (active or consumed) record
-		// when both the release RPC and the async resolved event report the same ID.
-		if _, exists := b.releasedSubagent[req.ID]; !exists {
-			if prompt, ok := convo.ExtractReleasedSubagentPrompt(req.ID, req.ToolName, req.ToolInput, req.CWD, req.AgentID, req.AgentType, now); ok {
-				sid := normalizeSessionID(req.SessionID)
-				if !isValidLocatedSID(sid) {
-					sid = ""
-				}
-				b.releasedSubagent[req.ID] = releasedSubagentEntry{
-					prompt:      prompt,
-					launchToken: req.LaunchToken,
-					target:      target,
-					backend:     backend,
-					sessionID:   sid,
-					createdAtMs: req.CreatedAtMs,
-				}
-			}
-		}
-		p.pruneReleasedSubagentLocked(b, now)
-		return
-	}
-	// Any non-release terminal state (corral, terminal, closed, shutdown) ends
-	// the request: drop any remembered release record for this ID.
-	delete(b.releasedSubagent, req.ID)
-	p.pruneReleasedSubagentLocked(b, now)
-}
-
-func matchesReleasedBackend(ctx permSessionCtx, rel releasedSubagentEntry) bool {
-	if rel.backend.HostConfig != "" && ctx.HostConfig != rel.backend.HostConfig {
-		return false
-	}
-	if rel.backend.HostFingerprint != "" && ctx.HostFingerprint != rel.backend.HostFingerprint {
-		return false
-	}
-	if rel.backend.SSHUser != "" && ctx.SSHUser != rel.backend.SSHUser {
-		return false
-	}
-	if rel.backend.BootID != "" && ctx.BootID != rel.backend.BootID {
-		return false
-	}
-	if rel.backend.ProcPID > 0 && rel.backend.ProcStart > 0 && (ctx.ProcPID != rel.backend.ProcPID || ctx.ProcStart != rel.backend.ProcStart) {
-		return false
-	}
-	if rel.sessionID != "" && len(ctx.ClaudeSessionIDs) > 0 {
-		matchedSID := false
-		for _, sid := range ctx.ClaudeSessionIDs {
-			if strings.EqualFold(sid, rel.sessionID) {
-				matchedSID = true
-				break
-			}
-		}
-		if !matchedSID {
-			return false
-		}
-	}
-	return true
-}
-
-// matchReleasedSubagent matches a parsed subagent screen prompt against active,
-// unexpired, unconsumed released subagent requests for ctx's exact launch
-// target and backend/process identity. Fail-closed: returns InstanceOK only
-// when exactly one record matches.
-func (p *permHookStore) matchReleasedSubagent(ctx permSessionCtx, sem *convo.PromptSemantic) convo.ClaudeInstanceMatch {
-	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" || sem == nil || strings.TrimSpace(sem.AgentType) == "" {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}
-	}
-	now := p.now()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	b := p.bucketLocked(ctx.OwnerID, ctx.HostID, false)
-	if b == nil || len(b.releasedSubagent) == 0 {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}
-	}
-	p.pruneReleasedSubagentLocked(b, now)
-	var cands []convo.ReleasedSubagentPrompt
-	for _, rel := range b.releasedSubagent {
-		if rel.consumed || now.Sub(rel.prompt.ReleasedAt) > releasedSubagentTTL {
-			continue
-		}
-		tgt := p.targetForEntryLocked(rel.launchToken, rel.target)
-		if !matchesLaunchTarget(ctx, tgt) || !matchesReleasedBackend(ctx, rel) {
-			continue
-		}
-		cands = append(cands, rel.prompt)
-	}
-	return convo.MatchReleasedSubagentPrompts(cands, sem)
-}
-
-// consumeReleasedSubagent marks a released subagent request as answered so it
-// can never authorize a second screen reply (one answer per release).
-func (p *permHookStore) consumeReleasedSubagent(ownerID, hostID int64, reqID string) bool {
-	if ownerID <= 0 || hostID <= 0 || reqID == "" {
-		return false
-	}
-	now := p.now()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.isHostDeletedLocked(ownerID, hostID) {
-		return false
-	}
-	b := p.bucketLocked(ownerID, hostID, false)
-	if b == nil || len(b.releasedSubagent) == 0 {
-		return false
-	}
-	rel, ok := b.releasedSubagent[reqID]
-	if !ok || rel.consumed {
-		return false
-	}
-	rel.consumed = true
-	rel.consumedAt = now
-	b.releasedSubagent[reqID] = rel
-	p.pruneReleasedSubagentLocked(b, now)
-	return true
-}
-
-// invalidateReleasedSubagentForPane marks any unconsumed released subagent
-// records belonging to ctx that were released at or before before as consumed,
-// because the pane left waiting (meaning the terminal prompt was already answered).
-func (p *permHookStore) invalidateReleasedSubagentForPane(ctx permSessionCtx, before time.Time) {
-	if p == nil || ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" {
-		return
-	}
-	now := p.now()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	b := p.bucketLocked(ctx.OwnerID, ctx.HostID, false)
-	if b == nil || len(b.releasedSubagent) == 0 {
-		return
-	}
-	changed := false
-	for id, rel := range b.releasedSubagent {
-		if rel.consumed || rel.prompt.ReleasedAt.After(before) {
-			continue
-		}
-		tgt := p.targetForEntryLocked(rel.launchToken, rel.target)
-		if !matchesLaunchTarget(ctx, tgt) {
-			continue
-		}
-		rel.consumed = true
-		rel.consumedAt = now
-		b.releasedSubagent[id] = rel
-		changed = true
-	}
-	if changed {
-		p.pruneReleasedSubagentLocked(b, now)
-	}
 }
 
 func (p *permHookStore) upsertRequest(ownerID, hostID int64, req proto.PermissionRequestInfo, target permLaunchTarget) bool {
@@ -1669,7 +1404,6 @@ func (p *permHookStore) upsertRequestTrackedWithBackend(ownerID, hostID int64, r
 		submitExpired:    subExp,
 	}
 	delete(b.overflowReleasing, req.ID)
-	p.invalidatePriorReleasedSubagentLocked(b, req, now)
 	return true, true, ""
 }
 
@@ -1728,7 +1462,6 @@ func (p *permHookStore) markResolvedWithBackend(ownerID, hostID int64, ev proto.
 		behavior: ev.Behavior,
 		at:       now,
 	}
-	p.updateReleasedSubagentLocked(b, req, target, mergedBackend, reason, now)
 	p.pruneResolvedLocked(b, now)
 	return req.SessionID
 }
@@ -1795,7 +1528,6 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 				continue
 			}
 			delete(b.pending, id)
-			delete(b.releasedSubagent, id)
 			b.resolved[id] = permResolvedRec{
 				req:    oldEnt.req,
 				target: oldEnt.target,
@@ -1851,7 +1583,6 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 			submitExpired:    subExp,
 		}
 		delete(b.overflowReleasing, id)
-		p.invalidatePriorReleasedSubagentLocked(b, item.req, now)
 		addChanged(item.req, item.target)
 	}
 	// Drop finished overflow markers for requests no longer present on the host.
@@ -1884,9 +1615,6 @@ func (p *permHookStore) onHostDisconnected(ownerID, hostID int64) (affected []pe
 			b.overflowReleasing[id] = st
 		}
 	}
-	// Disconnect invalidates all released-subagent records for this host so a
-	// later reconnect or host repoint can never reuse an old host's release.
-	clear(b.releasedSubagent)
 	if len(b.pending) == 0 {
 		return nil, nil
 	}
@@ -4355,7 +4083,7 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 				rpcVerdict = store.ReceiptVerdictDenied
 			}
 			rpcInstanceID := lookup.req.ID
-			if s.screenMatchV2On() && lookup.req.ToolUseID != "" {
+			if lookup.req.ToolUseID != "" {
 				rpcInstanceID = lookup.req.ToolUseID
 			}
 			savedReceipt, _, recErr = s.recordApprovalReceipt(r.Context(), actorID, actorUsername, r, sess, store.ApprovalReceipt{

@@ -75,9 +75,19 @@ func newSSHFallbackReplyFixtureWithFeatures(t *testing.T, withCorrald bool, feat
 			_ = json.Unmarshal(req.Params, &p)
 			f.mu.Lock()
 			f.lastPaneSend = p
+			logBefore := f.logFn()
 			f.mu.Unlock()
 			f.paneSendCalls.Add(1)
-			resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, KeysSent: 1, ParserVersion: convo.PromptSemanticVersion})
+			res := proto.PaneSendResult{Exit: 0, KeysSent: 1, ParserVersion: convo.PromptSemanticVersion}
+			if strings.HasPrefix(p.Gate, "call:") {
+				res.LogCursor = &proto.PaneSendLogCursor{
+					Offset:      int64(len(logBefore)),
+					AtLineStart: len(logBefore) == 0 || logBefore[len(logBefore)-1] == '\n',
+					ToolName:    "Bash",
+					PrefixSeed:  []byte(logBefore),
+				}
+			}
+			resBytes, _ := json.Marshal(res)
 			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
 		}
 	})
@@ -334,83 +344,6 @@ func TestReplyClaudeSSHFallbackWithInstanceID(t *testing.T) {
 		}
 		if f.sshSendCalls.Load() != 1 {
 			t.Fatalf("sshSendCalls = %d, want 1", f.sshSendCalls.Load())
-		}
-	})
-
-	t.Run("no_corrald_subagent_released_instance_id_checked_and_consumed", func(t *testing.T) {
-		subCmd := "rm -rf ./cache"
-		subScreen := strings.Join([]string{
-			"────────────────────────────────────────────────────────────────────────",
-			" Bash command · from the general-purpose agent",
-			"   " + subCmd,
-			" Do you want to proceed?",
-			" ❯ 1. Yes",
-			"   2. No",
-			" Esc to cancel",
-		}, "\n")
-		f := newSSHFallbackReplyFixture(t, false, subScreen, "")
-		now := time.Now().UTC()
-		f.env.srv.permHooks = permHookStore{
-			signer: testPermVault(t, 0x82),
-			nowFn:  func() time.Time { return now },
-		}
-		tgt := permLaunchTarget{
-			OwnerID:       f.env.sess.OwnerID,
-			HostID:        f.env.sess.HostID,
-			TmuxSessionID: "$0",
-			TmuxPane:      "%0",
-		}
-		tok, err := f.env.srv.permHooks.mintLaunchToken(tgt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.env.srv.permHooks.upsertRequest(f.env.sess.OwnerID, f.env.sess.HostID, proto.PermissionRequestInfo{
-			ID:          "req-sub-1",
-			LaunchToken: tok,
-			ToolName:    "Bash",
-			ToolInput:   json.RawMessage(`{"command":"` + subCmd + `"}`),
-			AgentID:     "sub-1",
-			AgentType:   "general-purpose",
-		}, tgt)
-		f.env.srv.permHooks.markResolved(f.env.sess.OwnerID, f.env.sess.HostID, proto.PermissionResolvedEventData{
-			ID:          "req-sub-1",
-			LaunchToken: tok,
-			Reason:      proto.PermissionReasonToTerminal,
-		}, tgt)
-
-		digest, instID, _ := f.readScreen(t)
-		if instID != "subperm:req-sub-1" {
-			t.Fatalf("subagent screen instance_id = %q, want subperm:req-sub-1", instID)
-		}
-
-		// Wrong subagent instance_id must refuse instance_changed without consuming record.
-		pWrong := f.basePayload()
-		pWrong["digest"] = digest
-		pWrong["instance_id"] = "subperm:req-other"
-		pWrong["keys"] = []string{"enter"}
-		stWrong, respWrong := f.call("reply", pWrong)
-		if stWrong != http.StatusConflict || respWrong["error"] != "instance_changed" {
-			t.Fatalf("wrong subagent instance_id = (%d, %+v), want 409/instance_changed", stWrong, respWrong)
-		}
-		if f.sshSendCalls.Load() != 0 {
-			t.Fatalf("expected 0 keys sent on wrong subagent instance_id, got %d", f.sshSendCalls.Load())
-		}
-
-		// Matching subagent instance_id succeeds and consumes the released record.
-		pOK := f.basePayload()
-		pOK["digest"] = digest
-		pOK["instance_id"] = instID
-		pOK["keys"] = []string{"enter"}
-		stOK, respOK := f.call("reply", pOK)
-		if stOK != http.StatusOK {
-			t.Fatalf("matching subagent instance_id = (%d, %+v), want 200 OK", stOK, respOK)
-		}
-		if f.sshSendCalls.Load() != 1 {
-			t.Fatalf("sshSendCalls = %d, want 1", f.sshSendCalls.Load())
-		}
-		sem, _ := convo.ParseClaudePromptSemantic(subScreen)
-		if m := f.env.srv.permHooks.matchReleasedSubagent(f.env.srv.permSessionCtx(f.env.sess, "%0"), sem); m.Status != convo.InstanceNotFound {
-			t.Fatalf("expected released subagent record to be consumed, got %+v", m)
 		}
 	})
 
@@ -816,15 +749,15 @@ func TestClaudeSemanticDigitReplyChoiceVerification(t *testing.T) {
 		t.Fatalf("screen instance_id = %q, want toolu_sem_digit_1", instID)
 	}
 
-	// 1. Mismatched choice on semantic digit path: keys:["1"], choice:"No" MUST be refused with 409 menu_unreadable.
+	// 1. Mismatched choice on V2 digit path: keys:["1"], choice:"No" MUST be refused with 409 menu_changed (or menu_unreadable).
 	pBad := f.basePayload()
 	pBad["digest"] = dig
 	pBad["instance_id"] = instID
 	pBad["keys"] = []string{"1"}
 	pBad["choice"] = "No"
 	st, resp := f.call("reply", pBad)
-	if st != http.StatusConflict || resp["error"] != "menu_unreadable" {
-		t.Fatalf("semantic digit mismatch = (%d, %+v), want (409, menu_unreadable)", st, resp)
+	if st != http.StatusConflict || (resp["error"] != "menu_changed" && resp["error"] != "menu_unreadable") {
+		t.Fatalf("V2 digit mismatch = (%d, %+v), want (409, menu_changed|menu_unreadable)", st, resp)
 	}
 	if f.paneSendCalls.Load() != 0 || f.sshSendCalls.Load() != 0 {
 		t.Fatalf("semantic digit mismatch must not send keys: paneSend=%d sshSend=%d", f.paneSendCalls.Load(), f.sshSendCalls.Load())
@@ -874,8 +807,8 @@ func TestClaudeSemanticDigitReplyChoiceVerification(t *testing.T) {
 	gotGate := f.lastPaneSend.Gate
 	gotKeys := f.lastPaneSend.Keys
 	f.mu.Unlock()
-	if !strings.HasPrefix(gotGate, "sem:") {
-		t.Fatalf("semantic digit match gate = %q, want sem:...", gotGate)
+	if !strings.HasPrefix(gotGate, "call:claude:") {
+		t.Fatalf("V2 digit match gate = %q, want call:claude:...", gotGate)
 	}
 	if len(gotKeys) != 1 || gotKeys[0] != "1" {
 		t.Fatalf("semantic digit match keys = %v, want [1]", gotKeys)

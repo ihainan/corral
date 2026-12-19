@@ -152,8 +152,8 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		m1.Justification != "目标文件在工作区外，是否允许执行这条 touch 命令？" {
 		t.Fatalf("turn 1 pending = %+v", m1)
 	}
-	if !CodexPendingCallMatchesScreen(m1, narrow42) {
-		t.Fatalf("CodexPendingCallMatchesScreen failed on 42-col narrow approval screen for %+v", m1)
+	if mV2, _ := ResolveCodexCallV2(join(3), narrow42); mV2.Status != InstanceOK || mV2.CallID != call1ID {
+		t.Fatalf("ResolveCodexCallV2 failed on 42-col narrow approval screen: %+v", mV2)
 	}
 	if v := VerifyCodexCallPending(join(3), call1ID); v.Status != InstanceOK || v.CallID != call1ID {
 		t.Fatalf("VerifyCodexCallPending(turn 1 pending) = %+v, want OK", v)
@@ -183,9 +183,6 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		m2.Cmd != "touch /srv/outside/outside-cxw-narrow2.txt" {
 		t.Fatalf("turn 2 pending = %+v", m2)
 	}
-	if CodexPendingCallMatchesScreen(m2, narrow42) {
-		t.Fatal("turn 2 call (outside-cxw-narrow2.txt) must not match turn 1 narrow screen")
-	}
 	if v := VerifyCodexCallPending(join(9), call1ID); v.Status != InstanceAnswered {
 		t.Fatalf("VerifyCodexCallPending(call1) during turn 2 = %+v, want answered", v)
 	}
@@ -214,9 +211,6 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		if m.Status != InstanceOK || m.CallID != "call_multi" || m.Cmd != "" {
 			t.Fatalf("multi-call script = %+v, want pending call_multi with empty Cmd (not bindable)", m)
 		}
-		if CodexPendingCallMatchesScreen(m, narrow42) {
-			t.Fatal("non-bindable multi-call script must not match screen")
-		}
 		if v := VerifyCodexCallPending(raw, "call_multi"); v.Status != InstanceOK {
 			t.Fatalf("VerifyCodexCallPending after earlier CommandExecution = %+v, want still pending (OK)", v)
 		}
@@ -233,9 +227,6 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		m := FindPendingCodexCall(afterYield)
 		if m.Status != InstanceOK || m.CallID != call1ID || m.Cmd != "touch /srv/outside/outside-cxw-narrow.txt" {
 			t.Fatalf("after Script running with cell ID 7 = %+v, want still pending %s", m, call1ID)
-		}
-		if !CodexPendingCallMatchesScreen(m, narrow42) {
-			t.Fatal("yielded pending exec call must still match narrow42 approval screen")
 		}
 		if v := VerifyCodexCallPending(afterYield, call1ID); v.Status != InstanceOK {
 			t.Fatalf("VerifyCodexCallPending after yield = %+v, want OK", v)
@@ -293,9 +284,6 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		if m.Status != InstanceOK || m.CallID != "call_notify" || m.Cmd != "" {
 			t.Fatalf("notify script = %+v, want pending call_notify with empty Cmd (non-bindable)", m)
 		}
-		if CodexPendingCallMatchesScreen(m, narrow42) {
-			t.Fatal("notify multi-statement script must not bind to screen")
-		}
 
 		afterNonRunning := []byte(sampleLines[0] + "\n" + notifyScript + "\n" + notifyOut + "\n")
 		if v := VerifyCodexCallPending(afterNonRunning, "call_notify"); v.Status != InstanceAnswered {
@@ -345,15 +333,12 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		}
 	})
 
-	// Unparseable exec call fails closed: never binds to screen.
-	t.Run("unparseable_exec_fails_closed", func(t *testing.T) {
+	// Unparseable exec call leaves Cmd empty.
+	t.Run("unparseable_exec_leaves_cmd_empty", func(t *testing.T) {
 		dynCall := `{"timestamp":"2026-12-13T09:46:00Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_dyn","name":"exec","input":"const p = '/srv/outside/outside-cxw-narrow.txt'; text(await tools.exec_command({cmd:'touch ' + p, sandbox_permissions:'require_escalated'}))"}}`
 		m := FindPendingCodexCall([]byte(sampleLines[0] + "\n" + dynCall + "\n"))
 		if m.Status != InstanceOK || m.CallID != "call_dyn" || m.Cmd != "" {
 			t.Fatalf("unparseable exec call = %+v, want OK with empty Cmd", m)
-		}
-		if CodexPendingCallMatchesScreen(m, narrow42) {
-			t.Fatal("unparseable exec call must not match screen")
 		}
 	})
 
@@ -399,8 +384,8 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 		if m2.Status != InstanceOK || m2.CallID != call2ID {
 			t.Fatalf("second approval after g4:1 wait completion = %+v, want OK %s (not ambiguous)", m2, call2ID)
 		}
-		if !CodexPendingCallMatchesScreen(m2, narrow42Second) {
-			t.Fatalf("second approval after g4:1 wait completion must match screen: %+v", m2)
+		if mV2, _ := ResolveCodexCallV2(afterSecondCall, narrow42Second); mV2.Status != InstanceOK || mV2.CallID != call2ID {
+			t.Fatalf("ResolveCodexCallV2 second approval after g4:1 wait completion = %+v", mV2)
 		}
 	})
 
@@ -457,22 +442,9 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 	})
 
 	// Round 3 Gap 3: literal '\r' inside a command is preserved in Cmd for
-	// storage/completion matching, while screen comparison normalizes lone '\r'
-	// away the way the terminal renders it — for both legacy function_call and
+	// storage/completion matching — for both legacy function_call and
 	// code-mode exec shapes.
-	t.Run("literal_cr_in_cmd_binds_rendered_screen_both_shapes", func(t *testing.T) {
-		crScreen := "  Would you like to run the following command?\n" +
-			"\n" +
-			"  $ printf '%s' 'ab'\n" +
-			"\n" +
-			"› 1. Yes, proceed (y)\n" +
-			"  2. Yes, and don't ask again for commands that start with `printf '%s' 'ab'` (p)\n" +
-			"  3. No, and tell Codex what to do differently (esc)\n" +
-			"\n" +
-			"  Press enter to confirm or esc to cancel"
-
-		otherScreen := strings.Replace(crScreen, "$ printf '%s' 'ab'", "$ printf '%s' 'a b'", 1)
-
+	t.Run("literal_cr_in_cmd_preserved_both_shapes", func(t *testing.T) {
 		fnCall := `{"timestamp":"2026-12-13T09:46:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_fn_cr_bind","arguments":"{\"cmd\":\"printf '%s' 'a\\rb'\"}"}}`
 		execCall := `{"timestamp":"2026-12-13T09:46:00Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call_exec_cr_bind","name":"exec","input":"text(await tools.exec_command({cmd:\"printf '%s' 'a\\rb'\",sandbox_permissions:\"require_escalated\"}))"}}`
 
@@ -489,18 +461,7 @@ func TestCodex0177ExecSampleLogAndNarrowScreen(t *testing.T) {
 				if m.Status != InstanceOK || m.CallID != tc.callID || m.Cmd != "printf '%s' 'a\rb'" {
 					t.Fatalf("%s: FindPendingCodexCall = %+v, want exact Cmd preserving \\r", tc.name, m)
 				}
-				if !CodexPendingCallMatchesScreen(m, crScreen) {
-					t.Fatalf("%s: CodexPendingCallMatchesScreen(crScreen) = false, want true", tc.name)
-				}
-				if CodexPendingCallMatchesScreen(m, otherScreen) {
-					t.Fatalf("%s: CodexPendingCallMatchesScreen(otherScreen) = true, want false", tc.name)
-				}
 			})
-		}
-
-		// CRLF still normalizes to LF (line break preserved), whereas lone CR is stripped.
-		if got := normalizeCodexMultilineForMatch("a\r\nb\rc"); got != "a\nbc" {
-			t.Fatalf("normalizeCodexMultilineForMatch = %q, want %q", got, "a\nbc")
 		}
 
 		// Completion matching for the exec shape remains exact: CommandExecution

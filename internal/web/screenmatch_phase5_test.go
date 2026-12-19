@@ -267,15 +267,15 @@ func setupP5OCHerdr(
 }
 
 func TestApprovalReceiptsConfigWiredToServer(t *testing.T) {
-	hOff := newHarness(t)
-	if hOff.srv.approvalReceiptsOn() {
-		t.Fatal("Server.approvalReceiptsOn() must default to false when CORRAL_APPROVAL_RECEIPTS is off")
+	hDef := newHarness(t)
+	if !hDef.srv.approvalReceiptsOn() {
+		t.Fatal("Server.approvalReceiptsOn() must default to true in Phase 6")
 	}
-	hOn := newHarness(t, func(c *config.Config) {
-		c.ApprovalReceipts = true
+	hOff := newHarness(t, func(c *config.Config) {
+		c.ApprovalReceipts = false
 	})
-	if !hOn.srv.approvalReceiptsOn() {
-		t.Fatal("Server.approvalReceiptsOn() must be true when Config.ApprovalReceipts is true")
+	if hOff.srv.approvalReceiptsOn() {
+		t.Fatal("Server.approvalReceiptsOn() must be false when Config.ApprovalReceipts is false")
 	}
 }
 
@@ -291,22 +291,28 @@ func TestScreenMatchPhase5OpenCodeBaselineOffUnchanged(t *testing.T) {
 	env := setupP5OCHerdr(t, false, false, "v25", sid, db, p5OCPermAnsi("Allow once"), 500, 600)
 
 	scr := env.admin.do("GET", env.base+"screen", nil)
-	mustStatus(t, scr, 200, "baseline screen")
+	mustStatus(t, scr, 200, "kill-switch screen")
 	body := scr.json()
 	if _, hasInst := body["instance_id"]; hasInst {
 		t.Fatalf("CORRAL_SCREEN_MATCH_V2=off must not populate OpenCode v2 instance_id: %+v", body)
 	}
-	if fc, _ := body["focused_choice"].(string); fc != "Allow once" {
-		t.Fatalf("baseline focused_choice = %q, want Allow once", fc)
+	if ro, _ := body["approval_readonly"].(bool); !ro || body["approval_readonly_reason"] != "screen_match_v2_disabled" {
+		t.Fatalf("CORRAL_SCREEN_MATCH_V2=off must fail closed to approval_readonly=true screen_match_v2_disabled: %+v", body)
 	}
-	// Baseline reply works without instance_id and records no receipts.
+	// Kill-switch reply fails closed with 409 approval_terminal_only and sends 0 keys.
 	dig, _ := body["digest"].(string)
 	rep := env.admin.do("POST", env.base+"reply", map[string]any{
 		"digest": dig,
 		"keys":   []string{"enter"},
 		"choice": "Allow once",
 	})
-	mustStatus(t, rep, 200, "baseline reply")
+	mustStatus(t, rep, 409, "kill-switch reply")
+	if rep.code() != errCodeApprovalTerminalOnly {
+		t.Fatalf("kill-switch reply code = %q, want %q", rep.code(), errCodeApprovalTerminalOnly)
+	}
+	if len(env.hd.typed()) != 0 {
+		t.Fatalf("kill-switch must send 0 keys, got %v", env.hd.typed())
+	}
 	env.h.srv.receiptVerifyWg.Wait()
 	recs, err := env.h.store.ListApprovalReceipts(context.Background(), env.id, "w1:p1", sid, 10)
 	if err != nil || len(recs) != 0 {

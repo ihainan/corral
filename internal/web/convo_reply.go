@@ -99,7 +99,7 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 	// (Shown with the lines the terminal wrapped joined; its digest that of
 	// the screen as the host reads it before an answer's keys.)
 	_, digest, _ := screenOf(shown)
-	if !(s.screenMatchV2On() && (agent == "claude" || agent == "codex" || agent == "opencode")) {
+	if agent != "claude" && agent != "codex" && agent != "opencode" {
 		s.countdowns.remember(digest, shown)
 	}
 	text, _, cut := screenOf([]byte(joined))
@@ -114,7 +114,15 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if s.screenMatchV2On() && (agent == "claude" || agent == "codex" || agent == "opencode") {
+	if agent == "claude" || agent == "codex" || agent == "opencode" {
+		if !s.screenMatchV2On() {
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = "screen_match_v2_disabled"
+			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 		if agent == "opencode" {
 			evalScreen := string(shown)
 			plainForDig := string(shown)
@@ -352,154 +360,8 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if agent == "codex" {
-		cxMatch := s.resolveCodexPendingCall(ctx, sess, pane, logPath)
-		switch cxMatch.Status {
-		case convo.InstanceOK:
-			if cxMatch.CallID != "" && convo.CodexPendingCallMatchesScreen(cxMatch, string(shown)) {
-				s.codexScreens.remember(semScreenKey(sess.ID, pane, digest), codexPaneKey(sess.ID, pane), string(shown), cxMatch.CallID)
-				resp["instance_id"] = cxMatch.CallID
-				resp["instance_status"] = cxMatch.Status
-				if cxMatch.Cmd != "" {
-					resp["log_command"] = cxMatch.Cmd
-				}
-			}
-		case convo.InstanceNotFound:
-			s.codexScreens.invalidatePane(codexPaneKey(sess.ID, pane))
-		}
-	}
-	if agent == "claude" {
-		if s.corraldNeedsOwnDraftUpdate(sess) {
-			resp["own_draft_corrald_outdated"] = true
-		}
-		if s.corraldSemanticNeedsOwnDraftUpdate(sess) {
-			resp["own_draft_corrald_sem_outdated"] = true
-		}
-		if sem, ok := convo.ParseClaudePromptSemanticWithJoined(string(shown), joined); ok {
-			match, contentMismatch, releasedID := s.resolveAndVerifyClaudeScreenInstance(ctx, sess, pane, logPath, sem)
-			s.semScreens.remember(semScreenKey(sess.ID, pane, digest), semScreenEntry{
-				sem:                sem,
-				screenText:         string(shown),
-				instanceID:         match.ID,
-				instanceStatus:     match.Status,
-				toolName:           match.ToolName,
-				toolInput:          match.ToolInput,
-				toolCWD:            match.CWD,
-				toolVersion:        match.Version,
-				contentMismatch:    contentMismatch,
-				releasedSubagentID: releasedID,
-				logPath:            logPath,
-			})
-			resp["prompt_kind"] = sem.Kind
-			resp["prompt_content_hash"] = sem.ContentHash
-			resp["prompt_state_hash"] = sem.StateHash
-			if match.ID != "" {
-				resp["instance_id"] = match.ID
-			}
-			resp["instance_status"] = match.Status
-			if releasedID == "" && match.Status == convo.InstanceOK {
-				if kind, primary, desc := convo.ClaudeToolInputDisplay(match.ToolName, match.ToolInput); primary != "" {
-					resp["log_tool_name"] = match.ToolName
-					resp["log_command_kind"] = kind
-					resp["log_command"] = primary
-					if desc != "" {
-						resp["log_description"] = desc
-					}
-				}
-				if contentMismatch {
-					resp["content_mismatch"] = true
-				}
-			} else if contentMismatch {
-				resp["content_mismatch"] = true
-			}
-		}
-	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) resolveAndVerifyClaudeScreenInstance(ctx context.Context, sess *term.Session, pane, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, bool, string) {
-	if sem == nil {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, false, ""
-	}
-	if strings.TrimSpace(sem.AgentType) != "" {
-		match, relID := s.resolveClaudeScreenInstance(ctx, sess, pane, logPath, sem)
-		return match, false, relID
-	}
-	match, mismatch := s.verifyClaudePromptAgainstLog(ctx, sess, logPath, sem)
-	return match, mismatch, ""
-}
-
-func (s *Server) verifyClaudePromptAgainstLog(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, bool) {
-	return s.verifyClaudePromptAgainstLogWithWant(ctx, sess, logPath, sem, "")
-}
-
-func (s *Server) verifyClaudePromptAgainstLogWithWant(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic, wantInst string) (convo.ClaudeInstanceMatch, bool) {
-	if sem == nil {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, false
-	}
-	if strings.TrimSpace(logPath) == "" || sess == nil {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, false
-	}
-	raw, ok := s.readClaudeInstanceLogTail(ctx, sess, logPath)
-	if !ok {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}, false
-	}
-	wantInst = s.normalizeInstanceID(wantInst)
-	var m convo.ClaudeInstanceMatch
-	var mismatch bool
-	if s.verbatimCallIDs() {
-		m, mismatch = convo.VerifyClaudePromptAgainstLogVerbatim(raw, sem)
-		if m.Status == convo.InstanceNotFound && wantInst != "" && convo.ContainsStrictToolResult(raw, wantInst) {
-			return convo.ClaudeInstanceMatch{Status: convo.InstanceAnswered}, false
-		}
-	} else {
-		m, mismatch = convo.VerifyClaudePromptAgainstLog(raw, sem)
-		if m.Status == convo.InstanceNotFound && wantInst != "" && convo.ContainsToolResult(raw, wantInst) {
-			return convo.ClaudeInstanceMatch{Status: convo.InstanceAnswered}, false
-		}
-	}
-	return m, mismatch
-}
-
-func (s *Server) claudeInstanceAlreadyAnsweredInLog(ctx context.Context, sess *term.Session, logPath, wantInst string) bool {
-	wantInst = s.normalizeInstanceID(wantInst)
-	if wantInst == "" || strings.TrimSpace(logPath) == "" || sess == nil {
-		return false
-	}
-	if _, isSub := convo.ParseReleasedSubagentInstanceID(wantInst); isSub {
-		return false
-	}
-	raw, ok := s.readClaudeInstanceLogTail(ctx, sess, logPath)
-	if !ok {
-		return false
-	}
-	if s.verbatimCallIDs() {
-		return convo.FindAnyPendingClaudeToolUse(raw).Status == convo.InstanceNotFound && convo.ContainsStrictToolResult(raw, wantInst)
-	}
-	return convo.FindAnyPendingClaudeToolUse(raw).Status == convo.InstanceNotFound && convo.ContainsToolResult(raw, wantInst)
-}
-
-func (s *Server) resolveClaudeScreenInstance(ctx context.Context, sess *term.Session, pane, logPath string, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, string) {
-	if sem == nil {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, ""
-	}
-	// A dialog naming a subagent ("· from the <type> agent") is verified
-	// strictly against released subagent hook records for this agent, never
-	// against main-session tool_use calls.
-	if strings.TrimSpace(sem.AgentType) != "" {
-		if s == nil || sess == nil {
-			return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}, ""
-		}
-		match := s.permHooks.matchReleasedSubagent(s.permSessionCtx(sess, pane), sem)
-		if match.Status == convo.InstanceOK {
-			if reqID, ok := convo.ParseReleasedSubagentInstanceID(match.ID); ok {
-				return match, reqID
-			}
-		}
-		return match, ""
-	}
-	return s.resolveClaudePromptInstance(ctx, sess, logPath, sem), ""
 }
 
 func (s *Server) readClaudeInstanceLogTail(ctx context.Context, sess *term.Session, logPath string) ([]byte, bool) {
@@ -526,41 +388,6 @@ func (s *Server) readClaudeInstanceLogTailBytes(ctx context.Context, sess *term.
 		return nil, false
 	}
 	return res.Out, true
-}
-
-func (s *Server) verifyClaudePromptAgainstLogRaw(raw []byte, sem *convo.PromptSemantic) (convo.ClaudeInstanceMatch, bool) {
-	if s.verbatimCallIDs() {
-		return convo.VerifyClaudePromptAgainstLogVerbatim(raw, sem)
-	}
-	return convo.VerifyClaudePromptAgainstLog(raw, sem)
-}
-
-func (s *Server) verifyClaudeToolUsePendingRaw(raw []byte, wantID string, kind convo.PromptKind, toolName string) convo.ClaudeInstanceCheck {
-	if s.verbatimCallIDs() {
-		return convo.VerifyClaudeToolUsePendingVerbatim(raw, wantID, kind, toolName)
-	}
-	return convo.VerifyClaudeToolUsePending(raw, wantID, kind, toolName)
-}
-
-func (s *Server) findPendingClaudeToolUseRaw(raw []byte, kind convo.PromptKind, toolName string) convo.ClaudeInstanceMatch {
-	if s.verbatimCallIDs() {
-		return convo.FindPendingClaudeToolUseVerbatim(raw, kind, toolName)
-	}
-	return convo.FindPendingClaudeToolUse(raw, kind, toolName)
-}
-
-func (s *Server) resolveClaudePromptInstance(ctx context.Context, sess *term.Session, logPath string, sem *convo.PromptSemantic) convo.ClaudeInstanceMatch {
-	if sem == nil {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceNotFound}
-	}
-	if strings.TrimSpace(logPath) == "" || sess == nil {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}
-	}
-	raw, ok := s.readClaudeInstanceLogTail(ctx, sess, logPath)
-	if !ok {
-		return convo.ClaudeInstanceMatch{Status: convo.InstanceLogUnreadable}
-	}
-	return s.findPendingClaudeToolUseRaw(raw, sem.Kind, sem.ToolName)
 }
 
 // screenOf: a screen as read (convoScreenCommand's output) as it is shown

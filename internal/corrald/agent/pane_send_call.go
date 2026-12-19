@@ -9,17 +9,151 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
 )
 
 const (
+	exitPartialSent = 23
+
+	// Maximum bytes tailed from the agent JSONL log on the initial host-side
+	// pending call verification pass (expands up to 4 MiB when needed).
+	semLogTailBytes = 512 << 10
+
 	callGateCodexPrefixSeedCap   = 64 << 10
 	callGateExpandedLogTailBytes = 4 << 20
 	callGateMovedRepaintChecks   = 6
 	callGateMovedRepaintStep     = 50 * time.Millisecond
 )
+
+// clipPromptRegion bounds refusal evidence prompt text so RPC responses stay
+// well below frame limits while preserving the prompt region verbatim.
+func clipPromptRegion(s string) string {
+	const maxLen = 4096
+	s = strings.TrimSpace(s)
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
+// clipScreenEvidence keeps wire frames well below MaxFrameSize while leaving
+// full visible screens intact so the gateway can redact before 64 KiB capping.
+func clipScreenEvidence(raw []byte) string {
+	const maxLen = 256 << 10
+	if len(raw) == 0 {
+		return ""
+	}
+	if len(raw) <= maxLen {
+		return string(raw)
+	}
+	n := maxLen
+	for n > 0 && !utf8.RuneStart(raw[n]) {
+		n--
+	}
+	return string(raw[:n])
+}
+
+func (r *gatedRun) recordScreenEvidence(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	r.lastScreenText = clipScreenEvidence(raw)
+}
+
+func (r *gatedRun) recordLogExpected(chk convo.ClaudeInstanceCheck) {
+	id := strings.TrimSpace(chk.CurrentID)
+	if id == "" {
+		id = strings.TrimSpace(chk.WantID)
+	}
+	if chk.ToolName == "" && len(chk.ToolInput) == 0 && id == "" {
+		return
+	}
+	r.lastLogExpected = &proto.PaneSendLogExpected{
+		InstanceID: id,
+		Tool:       strings.TrimSpace(chk.ToolName),
+		Input:      append([]byte(nil), chk.ToolInput...),
+		Cwd:        strings.TrimSpace(chk.CWD),
+		Version:    strings.TrimSpace(chk.Version),
+	}
+}
+
+func (r *gatedRun) refusalResult(exit int, stage string, keyIndex, keysSent int, reason string, sem *convo.PromptSemantic) proto.PaneSendResult {
+	res := proto.PaneSendResult{
+		Exit:          exit,
+		Stage:         stage,
+		KeyIndex:      keyIndex,
+		Reason:        reason,
+		KeysSent:      keysSent,
+		ParserVersion: convo.PromptSemanticVersion,
+		ScreenText:    r.lastScreenText,
+		LogExpected:   r.lastLogExpected,
+	}
+	if reason == "check_failed" || reason == "typed_check_failed" {
+		res.CheckLookup = r.checkFailedLookup
+	}
+	if sem != nil {
+		res.PromptRegion = clipPromptRegion(sem.RegionText)
+		res.PromptSummary = sem.SummaryJSON()
+	} else if r.lastPromptRegion != "" || r.lastPromptSummary != "" {
+		res.PromptRegion = r.lastPromptRegion
+		res.PromptSummary = r.lastPromptSummary
+	}
+	return res
+}
+
+func (r *gatedRun) recordPromptSem(sem *convo.PromptSemantic) {
+	if sem == nil {
+		return
+	}
+	r.lastPromptRegion = clipPromptRegion(sem.RegionText)
+	r.lastPromptSummary = sem.SummaryJSON()
+}
+
+func exitCodeToRefusalReason(code int) string {
+	switch code {
+	case 3:
+		return "agent_changed"
+	case 4:
+		return "send_failed"
+	case 5:
+		return "typed_not_sent"
+	case 6:
+		return "type_failed"
+	case 7:
+		return "busy"
+	case 8:
+		return "no_screen"
+	case 9:
+		return "not_waiting"
+	case 10:
+		return "screen_changed"
+	case 11:
+		return "cannot_verify"
+	case 12:
+		return "agent_busy"
+	case 17:
+		return "draft"
+	case 18:
+		return "enter_not_taken"
+	case 20:
+		return "menu_changed"
+	case 21:
+		return "menu_unreadable"
+	case exitTmuxPaneMoved:
+		return "pane_moved"
+	case exitPartialSent:
+		return "partial_sent"
+	case exitCheckFailed:
+		return "check_failed"
+	case exitCheckFailedTyped:
+		return "typed_check_failed"
+	default:
+		return "refused"
+	}
+}
 
 // parseCallGate parses "call:<agent>:<hexAgentSession>:<hexCallID>[:<hexTarget>[:<hexStep>]]".
 // <agent> must be "claude" or "codex"; <hexAgentSession> and <hexCallID> must
@@ -214,6 +348,12 @@ func (r *gatedRun) readAtomicCallLogAndScreen(maxBytes int64, needJoined bool) (
 		joined = ""
 		if needJoined && r.pg.callAgent == "claude" {
 			joined = r.readJoinedPlainScreen(raw)
+			if r.paneMoved {
+				return nil, nil, nil, "", exitTmuxPaneMoved, "pane_moved"
+			}
+			if r.checkFailed {
+				return nil, nil, nil, "", exitCheckFailed, "check_failed"
+			}
 		}
 		cur2, ok2 := r.statCallLogCursor()
 		if !ok2 || cur2 == nil {

@@ -220,14 +220,14 @@ func resolveWebChoiceLabelForReceipt(agentKind, screenText string, keys []string
 		if tgt, err := convo.ResolveMenuEnterTarget(agentKind, screenText, keys, clientChoice); err == nil && strings.TrimSpace(tgt) != "" {
 			return strings.TrimSpace(tgt)
 		}
-		// Never fall back to initial selected option when navigation keys moved focus.
-		for _, k := range keys {
-			if k != "enter" && k != "Enter" && k != "return" && k != "Return" {
-				return ""
-			}
+		return ""
+	}
+	if len(choiceKey) == 1 && choiceKey[0] >= '1' && choiceKey[0] <= '9' {
+		if tgt, err := convo.ResolveMenuDigitTargetFromScreen(agentKind, screenText, keys); err == nil && strings.TrimSpace(tgt) != "" {
+			return strings.TrimSpace(tgt)
 		}
 	}
-	return verifiedChoiceLabelFromScreen(agentKind, screenText, choiceKey, clientChoice)
+	return ""
 }
 
 func parseLogFileSnapshotOutput(out []byte) (cur logReceiptCursor, isRealSnap bool) {
@@ -558,47 +558,6 @@ func isApprovalReceiptEligibleReply(agentKind, toolName string, keys []string, t
 		return "text", true, true
 	}
 	return "", false, false
-}
-
-// verifiedChoiceLabelFromScreen extracts the server-verified option label from
-// the parsed on-screen menu for choiceKey, used solely to infer intendedVerdict
-// for actor attribution (never written as the receipt verdict itself).
-func verifiedChoiceLabelFromScreen(agentKind, screenText, choiceKey, verifiedTarget string) string {
-	if choiceKey == "esc" {
-		return "Cancel"
-	}
-	menu, ok := convo.ParseChoiceMenuFor(agentKind, screenText)
-	if !ok || menu == nil || len(menu.Options) == 0 {
-		return ""
-	}
-	if len(choiceKey) == 1 && choiceKey[0] >= '1' && choiceKey[0] <= '9' {
-		wantNum := int(choiceKey[0] - '0')
-		for _, o := range menu.Options {
-			if o.Number == wantNum && strings.TrimSpace(o.Label) != "" {
-				return strings.TrimSpace(o.Label)
-			}
-		}
-		if wantNum >= 1 && wantNum <= len(menu.Options) && strings.TrimSpace(menu.Options[wantNum-1].Label) != "" {
-			return strings.TrimSpace(menu.Options[wantNum-1].Label)
-		}
-		return ""
-	}
-	wantNorm := strings.ToLower(normalizeSpace(verifiedTarget))
-	if wantNorm != "" {
-		for _, o := range menu.Options {
-			if strings.ToLower(normalizeSpace(o.Target)) == wantNorm || strings.ToLower(normalizeSpace(o.Label)) == wantNorm {
-				if lbl := strings.TrimSpace(o.Label); lbl != "" {
-					return lbl
-				}
-			}
-		}
-	}
-	for _, o := range menu.Options {
-		if o.Selected && strings.TrimSpace(o.Label) != "" {
-			return strings.TrimSpace(o.Label)
-		}
-	}
-	return ""
 }
 
 // logPathMatchesAgentSession verifies that when logPath encodes a session/thread

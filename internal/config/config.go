@@ -117,18 +117,20 @@ type Config struct {
 	SpeechAllowUser    bool
 	SpeechDailyMinutes int
 
-	// Retain exited agent rows (experimental, disabled by default; set
-	// CORRAL_EXITED_AGENTS=on to opt in). Normal exits -> "Exited" in the
+	// Retain exited agent rows (enabled by default; set
+	// CORRAL_EXITED_AGENTS=off to disable). Normal exits -> "Exited" in the
 	// regular list; abnormal -> stays in "Needs you" with an "Error" tag until
 	// viewed/marked read.
 	ExitedAgents bool
 
 	// Enable v2 call-ID binding and strict CheckDialogReady screen readiness
-	// gating (disabled by default; set CORRAL_SCREEN_MATCH_V2=on to opt in).
+	// gating (enabled by default; set CORRAL_SCREEN_MATCH_V2=off as an
+	// emergency fail-closed kill-switch to force terminal-only mode on
+	// screen-parsed approvals).
 	ScreenMatchV2 bool
 
 	// Enable server-side approval receipt recording, broadcast, and listing
-	// (disabled by default; set CORRAL_APPROVAL_RECEIPTS=on to opt in).
+	// (enabled by default; set CORRAL_APPROVAL_RECEIPTS=off to disable).
 	ApprovalReceipts bool
 
 	// Allowed webhook destination URL prefixes configured via CORRAL_WEBHOOK_PREFIXES.
@@ -1065,48 +1067,39 @@ func (c *Config) loadCorrald() error {
 
 func (c *Config) loadExitedAgents() error {
 	if raw, ok := os.LookupEnv("CORRAL_EXITED_AGENTS"); ok && strings.TrimSpace(raw) != "" {
-		switch v := strings.ToLower(strings.TrimSpace(raw)); v {
-		case "off", "false", "0":
-			c.ExitedAgents = false
-		case "on", "true", "1":
-			c.ExitedAgents = true
-		default:
-			return fmt.Errorf("CORRAL_EXITED_AGENTS must be on or off, got %q", v)
+		v, valid := parseEnvBool(raw)
+		if !valid {
+			return fmt.Errorf("CORRAL_EXITED_AGENTS must be on or off, got %q", strings.ToLower(strings.TrimSpace(raw)))
 		}
+		c.ExitedAgents = v
 	} else {
-		c.ExitedAgents = false
+		c.ExitedAgents = true
 	}
 	return nil
 }
 
 func (c *Config) loadScreenMatchV2() error {
 	if raw, ok := os.LookupEnv("CORRAL_SCREEN_MATCH_V2"); ok && strings.TrimSpace(raw) != "" {
-		switch v := strings.ToLower(strings.TrimSpace(raw)); v {
-		case "off", "false", "0":
-			c.ScreenMatchV2 = false
-		case "on", "true", "1":
-			c.ScreenMatchV2 = true
-		default:
-			return fmt.Errorf("CORRAL_SCREEN_MATCH_V2 must be on or off, got %q", v)
+		v, valid := parseEnvBool(raw)
+		if !valid {
+			return fmt.Errorf("CORRAL_SCREEN_MATCH_V2 must be on or off, got %q", strings.ToLower(strings.TrimSpace(raw)))
 		}
+		c.ScreenMatchV2 = v
 	} else {
-		c.ScreenMatchV2 = false
+		c.ScreenMatchV2 = true
 	}
 	return nil
 }
 
 func (c *Config) loadApprovalReceipts() error {
 	if raw, ok := os.LookupEnv("CORRAL_APPROVAL_RECEIPTS"); ok && strings.TrimSpace(raw) != "" {
-		switch v := strings.ToLower(strings.TrimSpace(raw)); v {
-		case "off", "false", "0":
-			c.ApprovalReceipts = false
-		case "on", "true", "1":
-			c.ApprovalReceipts = true
-		default:
-			return fmt.Errorf("CORRAL_APPROVAL_RECEIPTS must be on or off, got %q", v)
+		v, valid := parseEnvBool(raw)
+		if !valid {
+			return fmt.Errorf("CORRAL_APPROVAL_RECEIPTS must be on or off, got %q", strings.ToLower(strings.TrimSpace(raw)))
 		}
+		c.ApprovalReceipts = v
 	} else {
-		c.ApprovalReceipts = false
+		c.ApprovalReceipts = true
 	}
 	return nil
 }

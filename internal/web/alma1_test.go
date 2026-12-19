@@ -517,20 +517,9 @@ func TestAlma1CorraldDisconnectRetractsPendingAlerts(t *testing.T) {
 	}
 }
 
-// Review #14: When Claude's pending log command A disagrees with the live screen
-// command B, the notification title MUST NOT display command A (falls back to
-// no-command title).
+// Review #14: Verify formatWaitingAlertTitle without command falls back cleanly
+// without leaking an unrelated command into notification titles.
 func TestAlma1NotificationTitleMismatchFallback(t *testing.T) {
-	// Live screen shows `git status`, while log pending call is `rm -rf /tmp/old`.
-	screenB := "Bash command\n\n  git status\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
-	sem, ok := convo.ParseClaudePromptSemantic(screenB)
-	if !ok {
-		t.Fatalf("expected Claude prompt semantic to parse")
-	}
-	rawA, _ := json.Marshal(map[string]any{"command": "rm -rf /tmp/old"})
-	if convo.ClaudeToolInputMatchesPromptVersion("Bash", rawA, "", "", sem) {
-		t.Fatalf("expected mismatch between log command A and screen command B")
-	}
 	// Verify formatWaitingAlertTitle without command falls back cleanly without leaking A.
 	tEn, tZh := formatWaitingAlertTitle(alertApprove, false, "Deploy", "部署", "", "", "Deploy: needs approval", "部署：需要审批")
 	if strings.Contains(tEn, "rm -rf") || strings.Contains(tZh, "rm -rf") {
@@ -863,8 +852,8 @@ func TestAlma1ApprovalReceiptsServerVerifiedSecurityAndLifecycle(t *testing.T) {
 	if _, ok := isApprovalChoiceReply([]string{"1"}, "secret note"); ok {
 		t.Fatalf("Review #7: reply with free-text must not trigger approval receipt")
 	}
-	if lbl := verifiedChoiceLabelFromScreen("claude", origScreen, "1", ""); lbl != "Yes" {
-		t.Fatalf("verifiedChoiceLabelFromScreen = %q, want Yes", lbl)
+	if lbl := resolveWebChoiceLabelForReceipt("claude", origScreen, []string{"1"}, "1", "", ""); lbl != "1. Yes" && lbl != "Yes" {
+		t.Fatalf("resolveWebChoiceLabelForReceipt = %q, want Yes / 1. Yes", lbl)
 	}
 
 	// 7. Review #6: 14-day retention pruning + session-close cascade delete.
@@ -1445,9 +1434,16 @@ func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
 		receiptConfirmMu.Unlock()
 	})
 
-	h := newHarness(t)
+	hDefault := newHarness(t)
+	if !hDefault.srv.approvalReceiptsEnabled {
+		t.Fatal("approvalReceiptsEnabled must default to true in Phase 6")
+	}
+
+	h := newHarness(t, func(c *config.Config) {
+		c.ApprovalReceipts = false
+	})
 	if h.srv.approvalReceiptsEnabled {
-		t.Fatal("approvalReceiptsEnabled must default to false")
+		t.Fatal("approvalReceiptsEnabled must be false when CORRAL_APPROVAL_RECEIPTS=off")
 	}
 	alice := h.admin()
 	aliceID := int64(alice.do("GET", "/api/me", nil).json()["id"].(float64))
@@ -1558,9 +1554,10 @@ func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
 	logPending := `{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_sem_off","name":"Bash","input":{"command":"pwd"}}]}}` + "\n"
 	logAnswered := logPending + `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sem_off","content":"/work"}]}}` + "\n"
 	fSem := newSSHFallbackReplyFixtureWithFeatures(t, true, proto.DefaultFeatures(), pwdScreen, logPending)
-	if fSem.env.srv.approvalReceiptsEnabled {
-		t.Fatal("semantic fixture server must also default approvalReceiptsEnabled to false")
+	if !fSem.env.srv.approvalReceiptsEnabled {
+		t.Fatal("semantic fixture server must default approvalReceiptsEnabled to true in Phase 6")
 	}
+	fSem.env.srv.approvalReceiptsEnabled = false
 	dig, instID, _ := fSem.readScreen(t)
 	fSem.mu.Lock()
 	fSem.logFn = func() string {
@@ -1605,9 +1602,10 @@ func TestAlma1ApprovalReceiptsDisabledByDefault(t *testing.T) {
 			_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
 		}
 	})
-	if env.srv.approvalReceiptsEnabled {
-		t.Fatal("gated env server must default approvalReceiptsEnabled to false")
+	if !env.srv.approvalReceiptsEnabled {
+		t.Fatal("gated env server must default approvalReceiptsEnabled to true in Phase 6")
 	}
+	env.srv.approvalReceiptsEnabled = false
 	env.sess.Persistence = store.PersistHerdr
 	env.srv.cfg = &config.Config{}
 	env.srv.pending = map[int64]map[*liveSocket]struct{}{}

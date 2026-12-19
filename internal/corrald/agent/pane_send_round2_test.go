@@ -246,6 +246,21 @@ func newFakeTerminalHarness(t *testing.T, sid string) *fakeTerminalHarness {
 	return h
 }
 
+func (h *fakeTerminalHarness) writeClaudePendingCallLog(sid, callID, cmd string) string {
+	h.t.Helper()
+	dir := filepath.Join(h.home, ".claude", "projects", "demo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	p := filepath.Join(dir, sid+".jsonl")
+	body := `{"type":"user","message":{"content":"run command"}}` + "\n" +
+		fmt.Sprintf(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":%q,"name":"Bash","input":{"command":%q}}]}}`, callID, cmd) + "\n"
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+	return p
+}
+
 func (h *fakeTerminalHarness) reset(sid, status, waitingFor, scr string) {
 	h.setProgram("claude")
 	h.setSessionStatus(sid, status, waitingFor)
@@ -296,7 +311,14 @@ func (h *fakeTerminalHarness) dispatchTmux(reqCtx context.Context, req fakeTmuxR
 		h.mu.Lock()
 		scr := h.screen
 		h.mu.Unlock()
-		resp = h.handleQuery(reqCtx, "capture_pane", []byte(scr))
+		qName := "capture_pane"
+		for _, a := range req.Args {
+			if a == "-J" {
+				qName = "capture_pane_joined"
+				break
+			}
+		}
+		resp = h.handleQuery(reqCtx, qName, []byte(scr))
 	case strings.Contains(joined, "load-buffer"):
 		bufName := ""
 		for i, a := range req.Args {
@@ -523,6 +545,7 @@ func TestRound2Repro_Item4_NoDoubleEnterAfterFrontCheckFailure(t *testing.T) {
 func TestRound2_KeysSentPartialNeverReportedAsNothingSent(t *testing.T) {
 	h := newFakeTerminalHarness(t, "sid-partial")
 	scr := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
 		"Bash command",
 		"",
 		"  ls -la",
@@ -534,6 +557,7 @@ func TestRound2_KeysSentPartialNeverReportedAsNothingSent(t *testing.T) {
 		"Esc to cancel",
 	}, "\n") + "\n"
 	scrAfterDown := strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
 		"Bash command",
 		"",
 		"  ls -la",
@@ -544,7 +568,8 @@ func TestRound2_KeysSentPartialNeverReportedAsNothingSent(t *testing.T) {
 		"",
 		"Esc to cancel",
 	}, "\n") + "\n"
-	gate := "reply:" + steadyDigest([]byte(scr)) + ":" + hex.EncodeToString([]byte("2. No"))
+	logPath := h.writeClaudePendingCallLog("sid-partial", "toolu_r2_down", "ls -la")
+	gate := "call:claude:" + hex.EncodeToString([]byte("sid-partial")) + ":" + hex.EncodeToString([]byte("toolu_r2_down")) + ":" + hex.EncodeToString([]byte("2. No"))
 
 	for _, tc := range []struct {
 		name       string
@@ -591,7 +616,9 @@ func TestRound2_KeysSentPartialNeverReportedAsNothingSent(t *testing.T) {
 					tc.mutate()
 				}
 			})
-			res := h.ps.Send(context.Background(), h.baseKeysParams([]string{"Down", "Enter"}, gate))
+			p := h.baseKeysParams([]string{"Down", "Enter"}, gate)
+			p.LogPath = logPath
+			res := h.ps.Send(context.Background(), p)
 			_, keys := h.writes()
 			if len(keys) != 1 || keys[0] != "Down" {
 				t.Fatalf("keys = %v, want [Down]", keys)
@@ -751,17 +778,26 @@ func TestRound3Sweep_EveryQueryPosition(t *testing.T) {
 	for _, key := range []string{"Enter", "1"} {
 		t.Run("approval_"+key, func(t *testing.T) {
 			scr1 := claudeApprovalScreen("echo safe")
-			gate := "reply:" + steadyDigest([]byte(scr1)) + ":" + hex.EncodeToString([]byte("1. Yes"))
+			logPath := h.writeClaudePendingCallLog("sid-sweep", "toolu_sweep_1", "echo safe")
+			gate := "call:claude:" + hex.EncodeToString([]byte("sid-sweep")) + ":" + hex.EncodeToString([]byte("toolu_sweep_1")) + ":" + hex.EncodeToString([]byte("1. Yes"))
 
 			h.reset("sid-sweep", "waiting", "permission prompt", scr1)
-			r0 := h.ps.Send(context.Background(), h.baseKeysParams([]string{key}, gate))
+			p0 := h.baseKeysParams([]string{key}, gate)
+			p0.LogPath = logPath
+			r0 := h.ps.Send(context.Background(), p0)
 			if r0.Exit != 0 {
 				t.Fatalf("baseline approval_%s failed: %+v", key, r0)
 			}
-			totalQ := len(h.querySnapshot())
+			queries := h.querySnapshot()
+			totalQ := len(queries)
 			t.Logf("approval_%s queries: total=%d", key, totalQ)
 
 			for n := 1; n <= totalQ; n++ {
+				if queries[n-1] == "capture_pane_joined" {
+					// capture-pane -J is best-effort unwrap enrichment; failing it
+					// safely falls back to the verified plain screen capture.
+					continue
+				}
 				totalCases++
 				h.reset("sid-sweep", "waiting", "permission prompt", scr1)
 				var failedOnce atomic.Bool
@@ -772,7 +808,9 @@ func TestRound3Sweep_EveryQueryPosition(t *testing.T) {
 					}
 					return nil
 				})
-				res := h.ps.Send(context.Background(), h.baseKeysParams([]string{key}, gate))
+				p := h.baseKeysParams([]string{key}, gate)
+				p.LogPath = logPath
+				res := h.ps.Send(context.Background(), p)
 				_, keys := h.writes()
 				if len(keys) != 0 || res.Exit != exitCheckFailed {
 					t.Fatalf("approval(%s) pre-write q=%d: want 0 keys exit 24, got res=%+v keys=%v", key, qn, res, keys)

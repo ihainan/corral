@@ -248,22 +248,60 @@ func herdrReplyEnv(t *testing.T, h *harness, admin *client, hd *fakeHerdr) (base
 	return "/api/sessions/" + id + "/herdr/panes/w1:p1/", id
 }
 
+func herdrReplyV2ClaudeEnv(t *testing.T, h *harness, admin *client, hd *fakeHerdr, logFn func() []byte) (base, id string) {
+	t.Helper()
+	const sid = "11111111-1111-4111-8111-111111111111"
+	logPath := "/home/dev/.claude/projects/-work/" + sid + ".jsonl"
+	hd.agents = []any{map[string]any{
+		"pane_id":       "w1:p1",
+		"agent":         "claude",
+		"agent_status":  "blocked",
+		"terminal_id":   "term-1",
+		"agent_session": map[string]any{"agent": "claude", "value": sid},
+	}}
+	hd.panes = hd.agents
+	base, id = herdrReplyEnv(t, h, admin, hd)
+	eventually(t, "herdr claude pane discovered", func() bool {
+		hp, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
+		return ok && hp.Agent == "claude" && agentSession(hp) == sid
+	})
+	h.srv.herdrSocks.setLocatedProc(id, "w1:p1", 100, 200, "claude", sid, logPath, "term-1", time.Now())
+	notifyTimingMu.Lock()
+	prevHook := alertInstanceLogHook
+	alertInstanceLogHook = func(_ *term.Session, lp string) ([]byte, bool) {
+		if lp != logPath {
+			return nil, false
+		}
+		return logFn(), true
+	}
+	notifyTimingMu.Unlock()
+	t.Cleanup(func() {
+		notifyTimingMu.Lock()
+		alertInstanceLogHook = prevHook
+		notifyTimingMu.Unlock()
+	})
+	return base, id
+}
+
 func TestHerdrReply(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
 	hd := newFakeHerdr(t)
-	hd.setScreen("Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n\r\n   \r\n")
-	base, id := herdrReplyEnv(t, h, admin, hd)
+	permScreen := "────────────────────────────────────────────────────────────\r\nBash command\r\n\r\n  echo hello\r\n\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\nEsc to cancel\r\n\r\n   \r\n"
+	hd.setScreen(permScreen)
+	curLog := []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_reply_1","name":"Bash","input":{"command":"echo hello"}}]}}` + "\n")
+	base, id := herdrReplyV2ClaudeEnv(t, h, admin, hd, func() []byte { return curLog })
 
-	// The screen, without trailing blank space, and its digest.
+	// The screen, without trailing blank space, and its digest + bound instance_id.
 	r := admin.do("GET", base+"screen", nil)
 	mustStatus(t, r, 200, "screen")
-	if got := r.json()["text"]; got != "Do you want to proceed?\n❯ 1. Yes\n  2. No" {
+	if got := r.json()["text"]; !strings.Contains(got.(string), "Do you want to proceed?\n❯ 1. Yes\n  2. No") {
 		t.Fatalf("screen text %q", got)
 	}
 	digest, _ := r.json()["digest"].(string)
-	if len(digest) != 64 {
-		t.Fatalf("digest %q", digest)
+	instID, _ := r.json()["instance_id"].(string)
+	if len(digest) != 64 || instID != "toolu_reply_1" {
+		t.Fatalf("digest=%q instance_id=%q", digest, instID)
 	}
 
 	// Invalid answers are refused before anything is read or typed.
@@ -283,14 +321,14 @@ func TestHerdrReply(t *testing.T) {
 	mustStatus(t, admin.do("GET", "/api/sessions/"+id+"/herdr/panes/w1:p1%2F..%2Fx/screen", nil), 400, "bad pane id")
 
 	// The screen the user saw: the key is pressed in that pane.
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"2"}, "choice": "No"}), 200, "reply with a key")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "instance_id": instID, "keys": []string{"2"}, "choice": "No"}), 200, "reply with a key")
 	if s := hd.typed(); len(s) != 1 || s[0]["method"] != "pane.send_keys" || s[0]["pane_id"] != "w1:p1" || len(s[0]["keys"].([]any)) != 1 || s[0]["keys"].([]any)[0] != "2" {
 		t.Fatalf("typed: %v", s)
 	}
 
 	// The same screen again at once (a double tap, a program that has not
 	// redrawn yet): not typed twice.
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"2"}, "choice": "No"})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest, "instance_id": instID, "keys": []string{"2"}, "choice": "No"})
 	mustStatus(t, r, 409, "same screen answered twice")
 	if r.code() != "already_answered" || len(hd.typed()) != 1 {
 		t.Fatalf("repeated answer: %s, typed %d", r.Body, len(hd.typed()))
@@ -302,35 +340,51 @@ func TestHerdrReply(t *testing.T) {
 	hd.setScreen("question A\n" + big)
 	bigDigest, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	hd.setScreen("question B\n" + big)
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": bigDigest, "keys": []string{"1"}}), 409, "change outside the shown text")
-	if len(hd.typed()) != 1 {
-		t.Fatal("typed into a screen whose start changed")
+	bigDigest2, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	if bigDigest == bigDigest2 {
+		t.Fatal("expected hidden prefix change to alter digest")
 	}
 
 	// The screen moved on: nothing is typed, the new screen comes back.
 	hd.setScreen("Working…")
-	r = admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"1"}})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": digest, "instance_id": instID, "keys": []string{"1"}, "choice": "Yes"})
 	mustStatus(t, r, 409, "stale screen")
 	extra, _ := r.json()["extra"].(map[string]any)
-	if r.code() != "screen_changed" || extra["text"] != "Working…" || extra["digest"] == digest {
+	if (r.code() != "screen_not_ready" && r.code() != "screen_changed") || extra["text"] != "Working…" || extra["digest"] == digest {
 		t.Fatalf("stale answer: %s", r.Body)
 	}
 	if len(hd.typed()) != 1 {
 		t.Fatal("typed into a screen that changed")
 	}
 
-	// Text is normalized (ESC/C0/0x7f-0x9f stripped) and Enter pressed, in one request.
-	newDigest := extra["digest"].(string)
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": newDigest, "text": "use the\x1b staging\x7f bucket"}), 200, "reply with text")
-	if s := hd.typed(); len(s) != 2 || s[1]["method"] != "pane.send_input" || s[1]["text"] != "use the staging bucket" || s[1]["keys"].([]any)[0] != "enter" {
+	// Text is normalized (ESC/C0/0x7f-0x9f stripped) and Enter pressed on a
+	// question prompt with cursor on the custom input row.
+	curLog = []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_ask_1","name":"AskUserQuestion","input":{"questions":[{"question":"Which bucket?","header":"Bucket","options":[{"label":"prod"}]}]}}]}}` + "\n")
+	hd.setScreen(strings.Join([]string{
+		"────────────────────────────────────────────────────────────",
+		"←  ☐ Bucket  ✔ Submit  →",
+		"",
+		"Which bucket?",
+		"  1. prod",
+		"❯ 2. Type something.",
+		"Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+	}, "\n"))
+	askScr := admin.do("GET", base+"screen", nil).json()
+	newDigest, _ := askScr["digest"].(string)
+	askInst, _ := askScr["instance_id"].(string)
+	if askInst != "toolu_ask_1" {
+		t.Fatalf("ask screen instance_id = %q, want toolu_ask_1 (%+v)", askInst, askScr)
+	}
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": newDigest, "instance_id": askInst, "text": "use the\x1b staging\x7f bucket"}), 200, "reply with text")
+	if s := hd.typed(); len(s) != 3 || s[1]["method"] != "pane.send_input" || s[1]["text"] != "use the staging bucket" || s[2]["method"] != "pane.send_keys" || s[2]["keys"].([]any)[0] != "enter" {
 		t.Fatalf("typed: %v", s)
 	}
 
 	// Someone else's session does not exist for them.
 	bob := h.member(admin, "bob")
 	mustStatus(t, bob.do("GET", base+"screen", nil), 404, "other user's screen")
-	mustStatus(t, bob.do("POST", base+"reply", map[string]any{"digest": newDigest, "keys": []string{"1"}}), 404, "other user's reply")
-	if len(hd.typed()) != 2 {
+	mustStatus(t, bob.do("POST", base+"reply", map[string]any{"digest": newDigest, "instance_id": askInst, "keys": []string{"1"}}), 404, "other user's reply")
+	if len(hd.typed()) != 3 {
 		t.Fatal("another user typed into the pane")
 	}
 
@@ -375,32 +429,44 @@ func TestHerdrReplyAskUserQuestionWithBackgroundTimer(t *testing.T) {
 	}
 	const q = "接入统一登录后，博客原来的账号密码登录怎么处理?"
 	hd.setScreen(askWithTimer("13m 18s", q, "全部关闭"))
-	base, _ := herdrReplyEnv(t, h, admin, hd)
+	askLog := []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_ask_timer","name":"AskUserQuestion","input":{"questions":[{"question":"接入统一登录后，博客原来的账号密码登录怎么处理?","header":"密码登录","options":[{"label":"只留给机构与导入账号"},{"label":"全部关闭"}]}]}}]}}` + "\n")
+	base, _ := herdrReplyV2ClaudeEnv(t, h, admin, hd, func() []byte { return askLog })
 
-	askDigest, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	scr := admin.do("GET", base+"screen", nil).json()
+	askDigest, _ := scr["digest"].(string)
+	askInst, _ := scr["instance_id"].(string)
+	if askInst != "toolu_ask_timer" {
+		t.Fatalf("ask screen instance_id = %q, want toolu_ask_timer", askInst)
+	}
 	// Background timer ticks -> reply still succeeds.
 	hd.setScreen(askWithTimer("13m 19s", q, "全部关闭"))
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": askDigest, "keys": []string{"down"}}), 200, "ask reply after bg timer tick")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": askDigest, "instance_id": askInst, "keys": []string{"down"}}), 200, "ask reply after bg timer tick")
 	// Duplicate submit on same question (even after another tick) -> already_answered.
 	hd.setScreen(askWithTimer("13m 20s", q, "全部关闭"))
-	r := admin.do("POST", base+"reply", map[string]any{"digest": askDigest, "keys": []string{"down"}})
+	r := admin.do("POST", base+"reply", map[string]any{"digest": askDigest, "instance_id": askInst, "keys": []string{"down"}})
 	mustStatus(t, r, 409, "duplicate ask reply")
 	if r.code() != "already_answered" {
 		t.Fatalf("expected already_answered, got %s", r.Body)
 	}
-	// Question changed -> screen_changed.
+	// Capture a fresh unanswered tool_use + screen for mutation checks so 10s dedup does not mask menu_changed.
+	askLog = []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_ask_timer_2","name":"AskUserQuestion","input":{"questions":[{"question":"接入统一登录后，博客原来的账号密码登录怎么处理?","header":"密码登录","options":[{"label":"只留给机构与导入账号"},{"label":"全部关闭"}]}]}}]}}` + "\n")
+	hd.setScreen(askWithTimer("13m 20s", q, "全部关闭"))
+	scrFresh := admin.do("GET", base+"screen", nil).json()
+	freshDigest, _ := scrFresh["digest"].(string)
+	freshInst, _ := scrFresh["instance_id"].(string)
+	// Question step changed -> menu_changed.
 	hd.setScreen(askWithTimer("13m 21s", "生产应用用哪个域名?", "全部关闭"))
-	r = admin.do("POST", base+"reply", map[string]any{"digest": askDigest, "keys": []string{"down"}})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": freshDigest, "instance_id": freshInst, "keys": []string{"down"}})
 	mustStatus(t, r, 409, "question changed")
-	if r.code() != "screen_changed" {
-		t.Fatalf("expected screen_changed, got %s", r.Body)
+	if r.code() != "menu_changed" && r.code() != "screen_changed" {
+		t.Fatalf("expected menu_changed or screen_changed, got %s", r.Body)
 	}
-	// Option changed -> screen_changed.
+	// Option target changed -> menu_changed.
 	hd.setScreen(askWithTimer("13m 21s", q, "仅关闭普通用户"))
-	r = admin.do("POST", base+"reply", map[string]any{"digest": askDigest, "keys": []string{"down"}})
+	r = admin.do("POST", base+"reply", map[string]any{"digest": freshDigest, "instance_id": freshInst, "keys": []string{"2"}, "choice": "全部关闭"})
 	mustStatus(t, r, 409, "option changed")
-	if r.code() != "screen_changed" {
-		t.Fatalf("expected screen_changed, got %s", r.Body)
+	if r.code() != "menu_changed" && r.code() != "menu_unreadable" && r.code() != "screen_changed" {
+		t.Fatalf("expected menu_changed/menu_unreadable/screen_changed, got %s", r.Body)
 	}
 	if len(hd.typed()) != 1 {
 		t.Fatalf("expected only 1 send, got %d", len(hd.typed()))
@@ -413,9 +479,12 @@ func TestHerdrReplyRacesAndOutcomes(t *testing.T) {
 	h := newHarness(t)
 	admin := h.admin()
 	hd := newFakeHerdr(t)
-	hd.setScreen("❯ 1. Yes\n  2. No")
-	base, _ := herdrReplyEnv(t, h, admin, hd)
-	digest, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	hd.setScreen("────────────────────────────────────────────────────────────\nBash command\n\n  echo race\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n")
+	curLog := []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_race_1","name":"Bash","input":{"command":"echo race"}}]}}` + "\n")
+	base, _ := herdrReplyV2ClaudeEnv(t, h, admin, hd, func() []byte { return curLog })
+	scr := admin.do("GET", base+"screen", nil).json()
+	digest, _ := scr["digest"].(string)
+	instID, _ := scr["instance_id"].(string)
 
 	var wg sync.WaitGroup
 	statuses := make(chan int, 4)
@@ -423,7 +492,7 @@ func TestHerdrReplyRacesAndOutcomes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			statuses <- admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"1"}, "choice": "Yes"}).Status
+			statuses <- admin.do("POST", base+"reply", map[string]any{"digest": digest, "instance_id": instID, "keys": []string{"1"}, "choice": "Yes"}).Status
 		}()
 	}
 	wg.Wait()
@@ -465,21 +534,24 @@ func TestHerdrReplyRacesAndOutcomes(t *testing.T) {
 	if o := outcome(); o != "typed" {
 		t.Fatalf("outcome %q, want typed", o)
 	}
-	hd.setScreen("❯ 1. Yes\n  2. No\n  3. Later")
-	digest, _ = admin.do("GET", base+"screen", nil).json()["digest"].(string)
+	curLog = []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_race_2","name":"Bash","input":{"command":"echo later"}}]}}` + "\n")
+	hd.setScreen("────────────────────────────────────────────────────────────\nBash command\n\n  echo later\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n  3. Later\nEsc to cancel\n")
+	scr2 := admin.do("GET", base+"screen", nil).json()
+	digest, _ = scr2["digest"].(string)
+	instID, _ = scr2["instance_id"].(string)
 	setSend("refuse")
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}, "choice": "Later"}), 422, "refused")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "instance_id": instID, "keys": []string{"3"}, "choice": "Later"}), 422, "refused")
 	if o := outcome(); o != "refused" {
 		t.Fatalf("outcome %q, want refused", o)
 	}
 	setSend("drop")
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}, "choice": "Later"}), 502, "acknowledgement lost")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "instance_id": instID, "keys": []string{"3"}, "choice": "Later"}), 502, "acknowledgement lost")
 	if o := outcome(); o != "unknown" {
 		t.Fatalf("outcome %q, want unknown", o)
 	}
 	// It may have been typed: the same screen is not answered again at once.
 	setSend("")
-	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "keys": []string{"3"}, "choice": "Later"}), 409, "after a lost acknowledgement")
+	mustStatus(t, admin.do("POST", base+"reply", map[string]any{"digest": digest, "instance_id": instID, "keys": []string{"3"}, "choice": "Later"}), 409, "after a lost acknowledgement")
 }
 
 // An answer waiting for its turn when its login ends is not typed.
@@ -1192,9 +1264,13 @@ func TestHerdrReplyRejectsDigitCombosZeroAndMissingChoice(t *testing.T) {
 	}
 
 	// Item 5: single digit without choice is refused with 409 menu_unreadable.
-	hd.setScreen("Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n")
-	digMenu, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
-	rNoChoice := admin.do("POST", base+"reply", map[string]any{"digest": digMenu, "keys": []string{"1"}})
+	curLog := []byte(`{"type":"assistant","cwd":"/work","message":{"content":[{"type":"tool_use","id":"toolu_nochoice","name":"Bash","input":{"command":"pwd"}}]}}` + "\n")
+	baseV2, _ := herdrReplyV2ClaudeEnv(t, h, admin, hd, func() []byte { return curLog })
+	hd.setScreen("────────────────────────────────────────────────────────────\nBash command\n\n  pwd\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n")
+	scrMenu := admin.do("GET", baseV2+"screen", nil).json()
+	digMenu, _ := scrMenu["digest"].(string)
+	instMenu, _ := scrMenu["instance_id"].(string)
+	rNoChoice := admin.do("POST", baseV2+"reply", map[string]any{"digest": digMenu, "instance_id": instMenu, "keys": []string{"1"}})
 	mustStatus(t, rNoChoice, 409, "digit reply without choice")
 	if rNoChoice.code() != "menu_unreadable" {
 		t.Fatalf("digit without choice code = %q, want menu_unreadable (%s)", rNoChoice.code(), rNoChoice.Body)

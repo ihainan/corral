@@ -145,10 +145,6 @@ type PromptSemantic struct {
 	// Edit: the file's contents follow below it) or, with nothing above, inside
 	// the first box (Read).
 	SubjectRuleRows []int `json:"-"`
-	// claudeVersion is the Claude Code version that made the call being
-	// checked against this prompt (set only on a copy, by
-	// ClaudeToolInputMatchesPromptVersion).
-	claudeVersion string
 	// HiddenAbove is N of a "↑ N more lines" hint below the options (the
 	// prompt's lines above the screen), 0 when there is none.
 	HiddenAbove int `json:"-"`
@@ -1431,6 +1427,34 @@ func parseAskTabBar(line string) (tabs []PromptTab, hasSubmit bool, ok bool) {
 		return nil, false, false
 	}
 	return tabs, hasSubmit, true
+}
+
+func stripReviewGutter(s string) string {
+	t := strings.TrimSpace(s)
+	for _, g := range []string{"│", "┃"} {
+		if t == g {
+			return ""
+		}
+		if strings.HasPrefix(t, g+" ") {
+			return strings.TrimSpace(strings.TrimPrefix(t, g))
+		}
+	}
+	return t
+}
+
+func isReviewAnswerLine(s string) bool {
+	t := strings.TrimSpace(s)
+	return strings.HasPrefix(t, "→") || strings.HasPrefix(t, "->") || strings.HasPrefix(t, "↳")
+}
+
+func isReviewBulletLine(s string) bool {
+	t := strings.TrimSpace(s)
+	for _, pfx := range []string{"● ", "⏺ ", "• ", "- ", "* "} {
+		if strings.HasPrefix(t, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseCompactReviewHeaderAnswer(s string) (header, answer string, ok bool) {
@@ -2908,6 +2932,8 @@ func ownDraftLooksWrappedPromptOpt(opt PromptOption, screenCols int) bool {
 	}
 	return true
 }
+
+const askWrapSlack = 3
 
 // detectSemanticOwn identifies the free-text "Type something" row and any
 // draft already typed into it from the screen structure alone, keeping exact

@@ -383,21 +383,6 @@ func logExpectedFromClaudeCheck(c convo.ClaudeInstanceCheck) *ReplyRefusalLogExp
 	}
 }
 
-func logExpectedFromClaudeMatch(m convo.ClaudeInstanceMatch) *ReplyRefusalLogExpected {
-	if m.ToolName == "" && len(m.ToolInput) == 0 && m.ID == "" {
-		return nil
-	}
-	return &ReplyRefusalLogExpected{
-		Source:     "claude_log",
-		InstanceID: strings.TrimSpace(m.ID),
-		Kind:       "tool_use",
-		Tool:       strings.TrimSpace(m.ToolName),
-		Input:      append(json.RawMessage(nil), m.ToolInput...),
-		Cwd:        strings.TrimSpace(m.CWD),
-		Version:    strings.TrimSpace(m.Version),
-	}
-}
-
 func logExpectedFromSemEntry(e semScreenEntry) *ReplyRefusalLogExpected {
 	if e.toolName == "" && len(e.toolInput) == 0 && e.instanceID == "" {
 		return nil
@@ -1362,18 +1347,17 @@ func (rw *replyRefusalResponseWriter) writeResponse() {
 // resolved Claude tool_use instance observed when /conversation/screen served a
 // digest.
 type semScreenEntry struct {
-	sem                *convo.PromptSemantic
-	screenText         string
-	instanceID         string
-	instanceStatus     convo.InstanceStatus
-	toolName           string
-	toolInput          json.RawMessage
-	toolCWD            string
-	toolVersion        string // Claude Code version on the tool_use row
-	contentMismatch    bool
-	releasedSubagentID string
-	logPath            string
-	at                 time.Time
+	sem             *convo.PromptSemantic
+	screenText      string
+	instanceID      string
+	instanceStatus  convo.InstanceStatus
+	toolName        string
+	toolInput       json.RawMessage
+	toolCWD         string
+	toolVersion     string // Claude Code version on the tool_use row
+	contentMismatch bool
+	logPath         string
+	at              time.Time
 }
 
 type semScreenStore struct {
