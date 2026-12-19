@@ -23,15 +23,72 @@ var (
 	boundsLegacyTabSubmitEnd  = regexp.MustCompile(`^[ \t]*(?:(?:☐|☒|☑|✔|✓)[ \t]+[^ \t].*[ \t]+)?(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
 	boundsGutter              = regexp.MustCompile(`^[ \t]*│`)
 	boundsNewLoneTab          = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+[^ \t]`)
-	boundsOptLine             = regexp.MustCompile(`^[ \t]*(❯)?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
+	boundsOptLine             = regexp.MustCompile(`^[ \t]*(?:[↑↓][ \t]*)?(❯)?(?:[ \t]*[↑↓])?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
 	boundsSubmitLn            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$`)
 	boundsChatLine            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
 	boundsReviewHd            = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
 	boundsSpinnerLine         = regexp.MustCompile(`^(?:\*|·|✢|✳|✶|✻|✽) (?:[A-Za-z0-9 -]*….*|Waiting for [0-9]+ background (?:task|agent|shell)s?.*)$`)
-	boundsAgentRow            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]`)
-	boundsAgentMain           = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:●|◯)[ \t]+main[ \t]*$`)
+	boundsAgentRow            = regexp.MustCompile(`^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]`)
+	boundsAgentMain           = regexp.MustCompile(`^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]+main[ \t]*$`)
+	boundsAgentExplicitMark   = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+(?:●|◯)|◯)[ \t]`)
+	boundsAgentSwitcherHint   = regexp.MustCompile(`(?i)(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch)`)
 	boundsLeadingCursor       = regexp.MustCompile(`^[ \t]*(?:│[ \t]*)?❯[ \t]`)
 )
+
+// isBottomAgentListRun reports whether lines[lo..hi] (a contiguous run of
+// boundsAgentRow lines starting at the "main" row) is genuinely Claude Code's
+// bottom subagent switcher list rather than assistant replies like "● main" or
+// "● main\n● Done.".
+// Requires lines[lo] to be the "main" row AND either a leading subagent-only
+// glyph ("◯" or leading "❯ ●/◯") on at least one row of the run, or an explicit
+// switcher footer strictly BELOW hi (never scanning upward across dialog
+// footers/options, and never treating background-task status bars like
+// "↓ to manage" as a switcher).
+func isBottomAgentListRun(lines []string, lo, hi int) bool {
+	if lo < 0 || hi >= len(lines) || lo > hi {
+		return false
+	}
+	if !boundsAgentMain.MatchString(lines[lo]) {
+		return false
+	}
+	hasExplicitMark := false
+	for i := lo; i <= hi; i++ {
+		if boundsAgentExplicitMark.MatchString(lines[i]) {
+			hasExplicitMark = true
+			break
+		}
+	}
+	if hasExplicitMark {
+		return true
+	}
+	for seen, j := 0, hi+1; j < len(lines) && seen < 2; j++ {
+		if boundsBlankLine.MatchString(lines[j]) {
+			continue
+		}
+		seen++
+		if boundsAgentSwitcherHint.MatchString(lines[j]) {
+			return true
+		}
+	}
+	return false
+}
+
+// bottomAgentListStart returns the starting index ("main" row) of a valid
+// bottom subagent switcher run ending at hi, or -1 if lines[hi] does not end a
+// valid switcher run.
+func bottomAgentListStart(lines []string, hi int) int {
+	if hi < 0 || hi >= len(lines) || !boundsAgentRow.MatchString(lines[hi]) {
+		return -1
+	}
+	lo := hi
+	for lo > 0 && !boundsAgentMain.MatchString(lines[lo]) && boundsAgentRow.MatchString(lines[lo-1]) {
+		lo--
+	}
+	if !isBottomAgentListRun(lines, lo, hi) {
+		return -1
+	}
+	return lo
+}
 
 func boundsIsIndented(s string) bool {
 	return strings.HasPrefix(s, "  ") || strings.HasPrefix(s, "\t")
@@ -197,13 +254,8 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			continue
 		}
 		if boundsAgentRow.MatchString(l) {
-			j, hasMain := k, false
-			for j >= 0 && boundsAgentRow.MatchString(lines[j]) {
-				hasMain = hasMain || boundsAgentMain.MatchString(lines[j])
-				j--
-			}
-			if hasMain {
-				k = j
+			if lo := bottomAgentListStart(lines, k); lo >= 0 {
+				k = lo - 1
 				continue
 			}
 			break
@@ -253,6 +305,40 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 	if limit < 0 {
 		limit = 0
 	}
+	// Pre-anchor baseDigitCol from the cursor-marked (or minimum-column) option
+	// row in the contiguous option block so an indented wrapped continuation
+	// starting with "1. ..." or "3. ..." directly above the footer is never
+	// mistaken for the anchor option column.
+	{
+		minPhys := -1
+		minLogical := -1
+		seenOpt := false
+		for i := scanStart; i >= limit; i-- {
+			l := lines[i]
+			if boundsBlankLine.MatchString(l) {
+				if seenOpt {
+					break
+				}
+				continue
+			}
+			if IsRuleLine(l) || IsBoxTopLine(l) || boundsMultiTab.MatchString(l) || boundsLoneTab.MatchString(l) || boundsNewMultiTab.MatchString(l) || boundsNewLoneTab.MatchString(l) || boundsReviewHd.MatchString(l) {
+				break
+			}
+			if idx := boundsOptLine.FindStringSubmatchIndex(l); idx != nil {
+				seenOpt = true
+				prefix := l[:idx[4]]
+				phys := wrapWidth(wrapExpandTabs(prefix))
+				logical := logicalOptDigitCol(prefix)
+				if minPhys < 0 || phys < minPhys {
+					minPhys = phys
+				}
+				if minLogical < 0 || logical < minLogical {
+					minLogical = logical
+				}
+			}
+		}
+		baseDigitCol = anchorDigitColFromRange(minLogical, minPhys)
+	}
 	for i := scanStart; i >= limit; i-- {
 		l := lines[i]
 		if IsRuleLine(l) || IsBoxTopLine(l) || boundsMultiTab.MatchString(l) || boundsLoneTab.MatchString(l) || boundsNewMultiTab.MatchString(l) || boundsNewLoneTab.MatchString(l) || boundsReviewHd.MatchString(l) {
@@ -272,7 +358,9 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			if optCount == 0 {
 				lastNum = num
 				maxOptLine = i
-				baseDigitCol = digitCol
+				if baseDigitCol < 0 {
+					baseDigitCol = digitCol
+				}
 			} else if num != lastNum-1 {
 				badOpt = true
 				break

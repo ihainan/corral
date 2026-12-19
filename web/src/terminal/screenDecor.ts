@@ -470,6 +470,49 @@ export interface DecorativeTailResult {
   failLine?: string
 }
 
+const bottomAgentRowRe = /^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]/
+const bottomAgentMainRe = /^(?:[ \t]*❯[ \t]+|(?:  |\t)[ \t]*)(?:●|◯)[ \t]+main[ \t]*$/
+const bottomAgentExplicitMarkRe = /^[ \t]*(?:❯[ \t]+(?:●|◯)|◯)[ \t]/
+const bottomAgentSwitcherHintRe = /(?:↑\/?↓\s+to\s+select|enter\s+to\s+switch)/i
+
+// isBottomAgentListRun reports whether lines[lo..hi] (a contiguous run of
+// bottomAgentRowRe lines starting at the "main" row) is genuinely Claude Code's
+// bottom subagent switcher list rather than assistant replies like "● main" or
+// "● main\n● Done.".
+export function isBottomAgentListRun(lines: string[], lo: number, hi: number): boolean {
+  if (lo < 0 || hi >= lines.length || lo > hi) return false
+  if (!bottomAgentMainRe.test(lines[lo])) return false
+  let hasExplicitMark = false
+  for (let i = lo; i <= hi; i++) {
+    if (bottomAgentExplicitMarkRe.test(lines[i])) {
+      hasExplicitMark = true
+      break
+    }
+  }
+  if (hasExplicitMark) return true
+  for (let seen = 0, j = hi + 1; j < lines.length && seen < 2; j++) {
+    if (!lines[j].trim()) continue
+    seen++
+    if (bottomAgentSwitcherHintRe.test(lines[j])) return true
+  }
+  return false
+}
+
+export function bottomAgentListStart(lines: string[], hi: number): number {
+  if (hi < 0 || hi >= lines.length || !bottomAgentRowRe.test(lines[hi])) return -1
+  let lo = hi
+  while (lo > 0 && !bottomAgentMainRe.test(lines[lo]) && bottomAgentRowRe.test(lines[lo - 1])) lo--
+  return isBottomAgentListRun(lines, lo, hi) ? lo : -1
+}
+
+export function isInBottomAgentList(lines: string[], idx: number): boolean {
+  if (idx < 0 || idx >= lines.length || !bottomAgentRowRe.test(lines[idx])) return false
+  let hi = idx
+  while (hi + 1 < lines.length && bottomAgentRowRe.test(lines[hi + 1]) && !bottomAgentMainRe.test(lines[hi + 1])) hi++
+  const lo = bottomAgentListStart(lines, hi)
+  return lo >= 0 && idx >= lo
+}
+
 // Checks that every line in a dialog footer (after the last menu option or
 // starting at a key-hint line) is decorative or a known Claude Code status
 // bar row, joining contiguous wrapped key-hint lines of any length while
@@ -486,9 +529,19 @@ export function checkDecorativeTail(rest: string[], maxLines = 12): DecorativeTa
       i++
       continue
     }
+    if (bottomAgentRowRe.test(rest[i])) {
+      let hi = i
+      while (hi + 1 < rest.length && bottomAgentRowRe.test(rest[hi + 1])) hi++
+      if (isBottomAgentListRun(rest, i, hi)) {
+        i = hi + 1
+        continue
+      }
+      return { ok: false, failOffset: i, failLine: rest[i] }
+    }
     const start = i
     const block: string[] = []
     while (i < rest.length && !isNonHintChrome(rest[i])) {
+      if (bottomAgentRowRe.test(rest[i])) break
       if (rest[i].includes('❯') || numberedOptCheckRe.test(rest[i])) {
         return { ok: false, failOffset: i, failLine: rest[i] }
       }

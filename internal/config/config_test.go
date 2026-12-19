@@ -721,3 +721,36 @@ func TestExitedAgentsConfig(t *testing.T) {
 		t.Fatal("invalid CORRAL_EXITED_AGENTS=maybe was accepted")
 	}
 }
+
+func TestScreenMatchV2Config(t *testing.T) {
+	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_SCREEN_MATCH_V2", "")
+
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ScreenMatchV2 {
+		t.Fatal("CORRAL_SCREEN_MATCH_V2 must default to off (false)")
+	}
+
+	for _, truthy := range []string{"on", "true", "1", "ON"} {
+		t.Setenv("CORRAL_SCREEN_MATCH_V2", truthy)
+		c, err = Load()
+		if err != nil || !c.ScreenMatchV2 {
+			t.Fatalf("CORRAL_SCREEN_MATCH_V2=%q -> (%v, %v), want (true, nil)", truthy, c != nil && c.ScreenMatchV2, err)
+		}
+	}
+	for _, falsy := range []string{"off", "false", "0", "OFF", ""} {
+		t.Setenv("CORRAL_SCREEN_MATCH_V2", falsy)
+		c, err = Load()
+		if err != nil || c.ScreenMatchV2 {
+			t.Fatalf("CORRAL_SCREEN_MATCH_V2=%q -> (%v, %v), want (false, nil)", falsy, c != nil && c.ScreenMatchV2, err)
+		}
+	}
+	t.Setenv("CORRAL_SCREEN_MATCH_V2", "maybe")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid CORRAL_SCREEN_MATCH_V2=maybe was accepted")
+	}
+}

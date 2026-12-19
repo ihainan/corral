@@ -123,6 +123,10 @@ type Config struct {
 	// viewed/marked read.
 	ExitedAgents bool
 
+	// Enable v2 call-ID binding and strict CheckDialogReady screen readiness
+	// gating (disabled by default; set CORRAL_SCREEN_MATCH_V2=on to opt in).
+	ScreenMatchV2 bool
+
 	// Allowed webhook destination URL prefixes configured via CORRAL_WEBHOOK_PREFIXES.
 	WebhookPrefixes []string
 
@@ -411,6 +415,7 @@ func Load() (*Config, error) {
 		"CORRAL_SPEECH_DAILY_MINUTES",
 		"CORRAL_WEBHOOK_PREFIXES",
 		"CORRAL_EXITED_AGENTS",
+		"CORRAL_SCREEN_MATCH_V2",
 	} {
 		if raw, ok := os.LookupEnv(k); ok && strings.TrimSpace(raw) != "" {
 			c.EnvSet[k] = true
@@ -533,6 +538,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := c.loadExitedAgents(); err != nil {
+		return nil, err
+	}
+	if err := c.loadScreenMatchV2(); err != nil {
 		return nil, err
 	}
 	if v := env("CORRAL_UPLOAD_MAX_MB", ""); v != "" {
@@ -1059,6 +1067,22 @@ func (c *Config) loadExitedAgents() error {
 		}
 	} else {
 		c.ExitedAgents = false
+	}
+	return nil
+}
+
+func (c *Config) loadScreenMatchV2() error {
+	if raw, ok := os.LookupEnv("CORRAL_SCREEN_MATCH_V2"); ok && strings.TrimSpace(raw) != "" {
+		switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+		case "off", "false", "0":
+			c.ScreenMatchV2 = false
+		case "on", "true", "1":
+			c.ScreenMatchV2 = true
+		default:
+			return fmt.Errorf("CORRAL_SCREEN_MATCH_V2 must be on or off, got %q", v)
+		}
+	} else {
+		c.ScreenMatchV2 = false
 	}
 	return nil
 }

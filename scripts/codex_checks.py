@@ -14,16 +14,13 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ["./internal/convo", "./internal/web"]
 PATTERN = "Codex|ParseConvoLocate|DaemonLog|TurnIndex"
-# These are opt-in inspections of personal logs or Phase-3 gated repros
-# (CORRAL_SCREENMATCH_REPRO=1), not default portable regressions.
+# These are opt-in inspections of personal logs, not default portable regressions.
 EXTERNAL = {
     "TestCodexBackReal",
     "TestCodexTurnErrorReal",
     "TestCodexContractArtifacts",
     "TestCodexContractModelFlow",
     "TestCodexDaemonLiveBinding",
-    "TestScreenMatchRepro_CodexQuestionBodyEmbeddedQuestionsHeader",
-    "TestScreenMatchRepro_CodexCommandPreviewEmbeddedQuestionsHeader",
 }
 REQUIRED = {"TestParseCodexPicker", "TestCodexModelFlow", "TestCodexBacktrack", "TestCodexFds"}
 

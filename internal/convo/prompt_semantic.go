@@ -167,6 +167,9 @@ type PromptSemantic struct {
 	// the screen carries no distinguishing ANSI tab styling.
 	HasActiveTab bool `json:"-"`
 	ActiveTab    int  `json:"-"`
+	// HasFooterCue reports whether a valid bottom key-hint footer appeared
+	// beneath the option list (used by strict CheckDialogReady("claude", ...)).
+	HasFooterCue bool `json:"-"`
 }
 
 var (
@@ -298,6 +301,7 @@ func ParseClaudePromptSemantic(rawScreen string) (*PromptSemantic, bool) {
 	if !ok {
 		return nil, false
 	}
+	sem.HasFooterCue = block.hasFooterCue
 	computePromptHashes(sem)
 	return sem, true
 }
@@ -435,12 +439,29 @@ func stripBoxBorders(l string) string {
 	return l
 }
 
+var optScrollArrowStripRe = regexp.MustCompile(`[↑↓] ?`)
+
+func logicalOptDigitCol(prefix string) int {
+	return wrapWidth(wrapExpandTabs(optScrollArrowStripRe.ReplaceAllString(prefix, "")))
+}
+
+func anchorDigitColFromRange(minLogical, minPhys int) int {
+	if minPhys < 0 {
+		return -1
+	}
+	if minPhys-1 > minLogical {
+		return minPhys - 1
+	}
+	return minLogical
+}
+
 func optLineDigitCol(l string) int {
 	idx := semOptLineRe.FindStringSubmatchIndex(l)
 	if idx == nil || idx[4] < 0 {
 		return -1
 	}
-	return wrapWidth(wrapExpandTabs(l[:idx[4]]))
+	prefix := l[:idx[4]]
+	return anchorDigitColFromRange(logicalOptDigitCol(prefix), wrapWidth(wrapExpandTabs(prefix)))
 }
 
 // isIndentedContNumberedLine reports whether l matches semOptLineRe solely
@@ -462,7 +483,7 @@ func isIndentedContNumberedLine(l string, baseDigitCol int) bool {
 	return wrapWidth(wrapExpandTabs(l[:idx[4]])) >= baseDigitCol+2
 }
 
-func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
+func isOptionContLine(lines []string, i int, optLine int, beside bool, baseDigitCol int) bool {
 	if i <= optLine || i >= len(lines) {
 		return false
 	}
@@ -475,6 +496,9 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 		return false
 	}
 	optDigitCol := optLineDigitCol(stripBoxBorders(lines[optLine]))
+	if baseDigitCol >= 0 && (optDigitCol < 0 || baseDigitCol < optDigitCol) {
+		optDigitCol = baseDigitCol
+	}
 	if (semOptLineRe.MatchString(l) && !isIndentedContNumberedLine(l, optDigitCol)) || semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) {
 		return false
 	}
@@ -497,7 +521,7 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool) bool {
 	if head != "" {
 		headLen := len([]rune(head))
 		minSlack := 1
-		if strings.Contains(head, "❯") && (strings.Contains(head, "↑") || strings.Contains(head, "↓")) {
+		if strings.Contains(head, "↑") || strings.Contains(head, "↓") {
 			minSlack = 3
 		}
 		if beside {
@@ -530,24 +554,19 @@ func isBottomDialogBoundary(lines []string, i int) bool {
 }
 
 // isInBottomAgentList reports whether lines[idx] belongs to Claude Code's
-// bottom subagent switcher list (a contiguous run of boundsAgentRow lines
-// containing a "● main" / "◯ main" row, matching AskDialogBounds).
+// bottom subagent switcher list (>= 2 consecutive agent rows containing
+// "● main"/"◯ main", or a single row with explicit switcher cursor/hint
+// context). A standalone single-line "● main" assistant reply returns false.
 func isInBottomAgentList(lines []string, idx int) bool {
 	if idx < 0 || idx >= len(lines) || !boundsAgentRow.MatchString(lines[idx]) {
 		return false
 	}
-	hasMain := boundsAgentMain.MatchString(lines[idx])
-	for j := idx - 1; j >= 0 && boundsAgentRow.MatchString(lines[j]); j-- {
-		if boundsAgentMain.MatchString(lines[j]) {
-			hasMain = true
-		}
+	hi := idx
+	for hi+1 < len(lines) && boundsAgentRow.MatchString(lines[hi+1]) && !boundsAgentMain.MatchString(lines[hi+1]) {
+		hi++
 	}
-	for j := idx + 1; j < len(lines) && boundsAgentRow.MatchString(lines[j]); j++ {
-		if boundsAgentMain.MatchString(lines[j]) {
-			hasMain = true
-		}
-	}
-	return hasMain
+	lo := bottomAgentListStart(lines, hi)
+	return lo >= 0 && idx >= lo
 }
 
 func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor int) (promptMenuBlock, bool) {
@@ -562,6 +581,12 @@ func findBottomPromptMenu(lines []string, previewOnly []bool, beside bool, floor
 		if isAnchor {
 			if blk, ok := tryCollectMenuFrom(lines, previewOnly, beside, floor, anchor); ok {
 				return blk, true
+			}
+			// Never skip past an active cursor-marked option/submit/chat row
+			// when menu collection fails (e.g. double cursor "❯ 1. / 2. / ❯ 3.")
+			// so a malformed multi-cursor menu can never truncate to options 1..2.
+			if strings.Contains(l, "❯") {
+				break
 			}
 		}
 		if isInBottomAgentList(lines, anchor) {
@@ -588,7 +613,64 @@ func lineLeadWidth(l string) int {
 	return wrapWidth(wrapExpandTabs(l[:len(l)-len(trimmedLeft)]))
 }
 
+// findSemAnchorOptDigitCol determines the anchored option digit column for the
+// contiguous numbered option block ending at anchor, preferring the
+// cursor-marked non-scrolled row and falling back to the minimum non-scrolled
+// numbered column in the block.
+func findSemAnchorOptDigitCol(lines []string, previewOnly []bool, floor, anchor int) int {
+	limit := anchor - 80
+	if limit < floor {
+		limit = floor
+	}
+	minPhys := -1
+	minLogical := -1
+	seenNumbered := false
+	for i := anchor; i >= limit; i-- {
+		if previewOnly != nil && previewOnly[i] {
+			continue
+		}
+		raw := lines[i]
+		l := stripBoxBorders(raw)
+		t := strings.TrimSpace(l)
+		if t == "" {
+			if seenNumbered {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "✻ ") ||
+			strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") ||
+			strings.HasPrefix(strings.TrimLeft(raw, " \t"), "⎿ ") ||
+			IsUnindentedSolidPureRule(raw) || IsBoxTopLine(raw) || isAskTabBarLine(l) || semReviewHdRe.MatchString(l) {
+			break
+		}
+		if semSubmitLineRe.MatchString(l) || semChatLineRe.MatchString(l) || IsRuleLine(l) {
+			continue
+		}
+		idx := semOptLineRe.FindStringSubmatchIndex(l)
+		if idx == nil || idx[4] < 0 {
+			continue
+		}
+		seenNumbered = true
+		prefix := l[:idx[4]]
+		phys := wrapWidth(wrapExpandTabs(prefix))
+		logical := logicalOptDigitCol(prefix)
+		if minPhys < 0 || phys < minPhys {
+			minPhys = phys
+		}
+		if minLogical < 0 || logical < minLogical {
+			minLogical = logical
+		}
+	}
+	return anchorDigitColFromRange(minLogical, minPhys)
+}
+
 func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, anchor int) (promptMenuBlock, bool) {
+	optDigitCol := findSemAnchorOptDigitCol(lines, previewOnly, floor, anchor)
+	if isIndentedContNumberedLine(stripBoxBorders(lines[anchor]), optDigitCol) {
+		return promptMenuBlock{}, false
+	}
+
 	var rows []rawPromptRow
 	var pendingExtra []string
 	var pendingExtraIndents []int
@@ -605,7 +687,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			if previewOnly != nil && previewOnly[k] {
 				break
 			}
-			if !isOptionContLine(lines, k, anchor, beside) {
+			if !isOptionContLine(lines, k, anchor, beside, optDigitCol) {
 				break
 			}
 			cl := stripBoxBorders(lines[k])
@@ -620,7 +702,6 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		limit = floor
 	}
 
-	optDigitCol := -1
 	for i := anchor; i >= limit; i-- {
 		if previewOnly != nil && previewOnly[i] {
 			continue
@@ -644,7 +725,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			lbl := strings.TrimSpace(sub(4))
 			lblIndent := wrapWidth(wrapExpandTabs(l[:idx[8]]))
 			isChat := strings.EqualFold(lbl, "Chat about this")
-			if optDigitCol < 0 && idx[4] >= 0 && !menuScrolledRowRe.MatchString(l) {
+			if optDigitCol < 0 && idx[4] >= 0 {
 				optDigitCol = wrapWidth(wrapExpandTabs(l[:idx[4]]))
 			}
 
@@ -768,7 +849,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 		// Check if line is a continuation/description of an earlier numbered option.
 		if len(rows) > 0 {
 			optAbove := findNearestOptionAbove(lines, i, limit, optDigitCol)
-			if optAbove >= 0 && isOptionContLine(lines, i, optAbove, beside) {
+			if optAbove >= 0 && isOptionContLine(lines, i, optAbove, beside, optDigitCol) {
 				pendingExtra = append([]string{trimmed}, pendingExtra...)
 				pendingExtraIndents = append([]int{lineLeadWidth(l)}, pendingExtraIndents...)
 				continue
@@ -862,7 +943,7 @@ func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, 
 			hasSpaceToggle = true
 			hasFooterCue = true
 		}
-		if semHintLineRe.MatchString(clean) || IsAskKeyHintLine(clean) || menuKeyHintRe.MatchString(clean) {
+		if semHintLineRe.MatchString(clean) || IsAskKeyHintLine(clean) || isStrictMenuKeyHintLine(clean) {
 			hasFooterCue = true
 		}
 	}
@@ -979,6 +1060,58 @@ func isUnindentedPermHead(l string) bool {
 	return semPermToolHeadRe.MatchString(base)
 }
 
+var heredocOpenRe = regexp.MustCompile(`<<-?\s*(?:'([A-Za-z0-9_.-]+)'|"([A-Za-z0-9_.-]+)"|\\?([A-Za-z0-9_.-]+))`)
+
+// isRuleInsideHeredoc reports whether the candidate horizontal rule at
+// lines[ruleIdx] sits strictly inside a shell heredoc (opened above ruleIdx
+// by <<TAG and closed below ruleIdx before endIdx by a line whose trimmed
+// text equals TAG, with no earlier closure before ruleIdx).
+func isRuleInsideHeredoc(lines []string, ruleIdx, endIdx, floor int) bool {
+	if ruleIdx <= floor || ruleIdx >= endIdx || endIdx > len(lines) {
+		return false
+	}
+	scanMin := ruleIdx - 60
+	if scanMin < floor {
+		scanMin = floor
+	}
+	for op := ruleIdx - 1; op >= scanMin; op-- {
+		raw := lines[op]
+		if !boundsIsIndented(raw) && (strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "❯ ") || strings.HasPrefix(raw, "› ") || strings.HasPrefix(raw, "⎿ ")) {
+			break
+		}
+		clean := strings.TrimSpace(stripBoxBorders(raw))
+		ms := heredocOpenRe.FindAllStringSubmatch(clean, -1)
+		for _, m := range ms {
+			tag := m[1]
+			if tag == "" {
+				tag = m[2]
+			}
+			if tag == "" {
+				tag = m[3]
+			}
+			if tag == "" {
+				continue
+			}
+			closedBefore := false
+			for k := op + 1; k < ruleIdx; k++ {
+				if strings.TrimSpace(semGutterRe.ReplaceAllString(stripBoxBorders(lines[k]), "")) == tag {
+					closedBefore = true
+					break
+				}
+			}
+			if closedBefore {
+				continue
+			}
+			for k := ruleIdx + 1; k < endIdx; k++ {
+				if strings.TrimSpace(semGutterRe.ReplaceAllString(stripBoxBorders(lines[k]), "")) == tag {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 	lim := firstOptLine - 80
 	if lim < floor {
@@ -998,10 +1131,16 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 		}
 		clean := stripBoxBorders(l)
 		trimmedClean := strings.TrimSpace(clean)
-		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean) || IsAskKeyHintLine(trimmedClean) || menuKeyHintRe.MatchString(trimmedClean) || decorPermConfirmQRe.MatchString(trimmedClean)) {
+		if permHeadStart >= 0 && (semOptLineRe.MatchString(clean) || isAskTabBarAt(lines, j, firstOptLine) || semReviewHdRe.MatchString(clean) || IsAskKeyHintLine(trimmedClean) || isStrictMenuKeyHintLine(trimmedClean) || decorPermConfirmQRe.MatchString(trimmedClean)) {
+			if isRuleInsideHeredoc(lines, j, firstOptLine, lim) {
+				continue
+			}
 			break
 		}
 		if !boundsIsIndented(l) && (IsUnindentedSolidPureRule(l) || IsBoxTopLine(l) || (sawAskOrReview && IsSolidTitledRule(l))) {
+			if !IsBoxTopLine(l) && isRuleInsideHeredoc(lines, j, firstOptLine, lim) {
+				continue
+			}
 			if sawAskOrReview {
 				start = j + 1
 				ruleIdx = j
@@ -1014,6 +1153,7 @@ func findPromptHeaderStart(lines []string, firstOptLine, floor int) int {
 			if fb < firstOptLine && isUnindentedPermHead(lines[fb]) {
 				permHeadStart = j + 1
 				ruleIdx = j
+				break
 			} else if ruleIdx < 0 {
 				start = j + 1
 				ruleIdx = j
