@@ -636,6 +636,7 @@ func (s *Server) Close() {
 		s.fwd.shutdown()
 		s.picks.shutdown()
 		s.replyRefusals.shutdown()
+		s.devinToolStatePool.shutdown()
 		s.screenFallbacks.shutdown()
 		s.exitedAgents.shutdown()
 	})

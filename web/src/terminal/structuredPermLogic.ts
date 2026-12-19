@@ -132,14 +132,15 @@ export function isPermissionRequestHeld(
   if (!req || !req.id || !req.tool_name) return false
   if (releasedIds?.has(req.id)) return false
   if (
-    (isSubagentPermissionRequest(req) || req.agent_kind === 'codex' || req.agent_kind === 'opencode') &&
+    (isSubagentPermissionRequest(req) || req.agent_kind === 'codex' || req.agent_kind === 'opencode' || req.agent_kind === 'devin') &&
     nowMs !== undefined &&
-    req.expires_at_ms > 0
+    (req.web_submit_deadline_ms || req.expires_at_ms > 0)
   ) {
     if (typeof req.remaining_ms === 'number' && Number.isFinite(req.remaining_ms)) {
       return req.remaining_ms > 0
     }
-    return req.expires_at_ms > nowMs
+    const deadline = req.agent_kind === 'devin' && req.web_submit_deadline_ms ? req.web_submit_deadline_ms : req.expires_at_ms
+    return deadline > nowMs
   }
   return true
 }
@@ -542,6 +543,24 @@ export function formatToolApprovalView(
       )
       pushRemainingFields(input, fields, consumed, tr)
       return finalizeToolView(req.tool_name, 'Bash', description, fields, rawJson)
+    }
+
+    case 'exec': {
+      const description = extractSubtitle(input, consumed)
+      pushOrderedFields(
+        input,
+        [
+          { key: 'command', labelKey: 'permHook.field.command', code: true },
+          { key: 'cwd', labelKey: 'permHook.field.path', code: true },
+          { key: 'description', labelKey: 'permHook.field.description', code: false },
+          { key: 'timeout', labelKey: 'permHook.field.timeout', code: true },
+        ],
+        fields,
+        consumed,
+        tr,
+      )
+      pushRemainingFields(input, fields, consumed, tr)
+      return finalizeToolView(req.tool_name, 'exec', description, fields, rawJson)
     }
 
     case 'Edit': {

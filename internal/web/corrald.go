@@ -168,6 +168,7 @@ func (s *Server) wireCorraldEvents() {
 	}
 	s.corrald.SetAgentStatusCallbacks(s.onCorraldAgentStatus, s.onCorraldHostDisconnected, s.hasCorraldNotifyDemand)
 	s.corrald.SetPermissionCallbacks(s.onCorraldPermissionRequest, s.onCorraldPermissionResolved, s.permHooks.currentSeq, s.onCorraldPermissionSync)
+	s.corrald.SetDevinPermissionCallbacks(s.onCorraldPermissionDelivered, s.onCorraldPermissionPostToolUse, s.onCorraldDevinCircuitBreak)
 	s.corrald.SetScopeCallbacks(s.onCorraldScopeAutoExtended, s.onCorraldScopeConsentNeeded)
 }
 

@@ -201,6 +201,12 @@ See [Single Sign-On](single-sign-on.md) for setup instructions, account linking,
 |---|---|---|---|
 | `CORRAL_STATIC_DIR` | — (embedded web UI) | Serve the web interface from this directory on disk instead of the embedded build. Intended for frontend development. | No |
 
+## Devin Structured Approval
+
+| Variable | Default | Description | Locks Admin UI |
+|---|---|---|---|
+| `CORRAL_DEVIN_APPROVAL_OPEN` | `on` | `on`/`true`/`1` or `off`/`false`/`0`. Controls whether the exact-whitelisted Devin CLI version (`3000.17.20`) is open for opt-in structured approval on hosts that explicitly enable **Handle Devin command approvals in Corral** and install the hook. Set to `0`/`false`/`off` to hold admission closed while validating or auditing; unwhitelisted versions are never opened regardless of this flag. | No |
+
 ## Exited Agents
 
 | Variable | Default | Description | Locks Admin UI |

@@ -23,7 +23,8 @@ import (
 
 	"github.com/ihainan/corral/internal/askhook"
 	"github.com/ihainan/corral/internal/convo"
-	"github.com/ihainan/corral/internal/corrald/proto"
+	corraldproto "github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/devinhook"
 	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
@@ -421,6 +422,9 @@ type agentStart struct {
 	permHookLaunch       string // random URL-safe launch token routing hook requests back to this owner/session/pane
 	permHookSubagent     bool   // host corrald advertises permission_hook_subagent
 	permHookSubagentHold int    // per-user subagent hold seconds (0..600) passed via --subagent-hold when permHookSubagent is true
+	devinLiveVersion     string // live-probed Devin CLI version right before launch (P1-02)
+	devinLiveBin         string // exact resolved Devin CLI absolute path probed right before launch (Round 3 §2)
+	devinConfigHash      string // live-probed ~/.config/devin/config.json hash right before launch
 	inSession            bool   // tmux: launch in a new window of targetTmuxSession instead of creating a new tmux session
 	targetTmuxSession    string // validated tmux session ID or name when inSession is true
 }
@@ -543,6 +547,16 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				}
 			}
 		}
+	} else if kind == "devin" && s.corrald != nil {
+		if admitted, liveVer, liveBin, cfgHash := s.probeLiveDevinForLaunch(ctx, sess.OwnerID, sess.HostID, sess.Client()); admitted {
+			if tgt, ok := s.corrald.PermissionHookTargetForHost(sess.OwnerID, sess.HostID); ok && tgt.SupportsDevin {
+				how.permHookBin = tgt.BinPath
+				how.permHookSocket = tgt.SocketPath
+				how.devinLiveVersion = liveVer
+				how.devinLiveBin = liveBin
+				how.devinConfigHash = cfgHash
+			}
+		}
 	}
 	// From a tmux session (no herdr): the agent in a tmux session of its own
 	// (or in a new window of this tmux session when how.inSession is set),
@@ -564,7 +578,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			home = claudeCfgDir
 		}
 		tmuxSock := tmuxSocketOf(sess)
-		if kind == "claude" && how.permHookBin != "" && how.permHookSocket != "" {
+		if (kind == "claude" || kind == "devin") && how.permHookBin != "" && how.permHookSocket != "" {
 			if tok, terr := s.permHooks.mintLaunchToken(permLaunchTarget{
 				OwnerID:     sess.OwnerID,
 				HostID:      sess.HostID,
@@ -598,7 +612,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		out := res.Out
 		if errors.Is(err, sshx.ErrBusy) {
 			keep = false
-			s.permHooks.removeLaunch(how.permHookLaunch)
+			s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 			if how.exitTok != "" {
 				s.tmuxWatch.endPendingLaunch(ctx, how.exitTok)
 			}
@@ -612,7 +626,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				// Creation command failed before emitting our token-scoped protocol block
 				// (e.g. tmux new-session/new-window returned exit 1 or SSH dropped).
 				keep = false
-				s.permHooks.removeLaunch(how.permHookLaunch)
+				s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 				trimmed := strings.TrimSpace(string(out))
 				why := trimmed
 				if why == "" && err != nil {
@@ -742,7 +756,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 					return
 				}
 				keep = false
-				s.permHooks.removeLaunch(how.permHookLaunch)
+				s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 				detail := fmt.Sprintf("%s (%s)", lf.Cmd, lf.Reason)
 				if lf.Path != "" && lf.Path != "not_found" {
 					detail = fmt.Sprintf("%s (%s: %s)", lf.Cmd, lf.Path, lf.Reason)
@@ -993,6 +1007,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				}
 				if how.permHookLaunch != "" {
 					s.permHooks.updateTmuxLaunch(how.permHookLaunch, tmuxSID, paneID)
+					if kind == "devin" {
+						s.registerDevinLaunchBinding(ctx, sess, how, "tmux", "", "", "", tmuxSock, sessionName, tmuxSID, paneID, true)
+					}
 				}
 				if kind == "codex" && how.fork {
 					tp := tmuxRewindPane{sess: sess, tmuxSock: tmuxSock, pane: paneID, panePID: strconv.FormatInt(panePID, 10)}
@@ -1026,7 +1043,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "started") {
 			keep = false
-			s.permHooks.removeLaunch(how.permHookLaunch)
+			s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 			trimmed := strings.TrimSpace(string(out))
 			why := strings.TrimSpace(strings.TrimPrefix(trimmed, "exited"))
 			if why == "" && err != nil {
@@ -1076,6 +1093,9 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				tmuxPaneID = tp.pane
 			}
 			s.permHooks.updateTmuxLaunch(how.permHookLaunch, tmuxSID, tmuxPaneID)
+			if kind == "devin" {
+				s.registerDevinLaunchBinding(ctx, sess, how, "tmux", "", "", "", tmuxSock, sessionName, tmuxSID, tmuxPaneID, true)
+			}
 		}
 		if kind == "codex" && how.fork {
 			tp, ok := tmuxMadePane(sess, string(out))
@@ -1125,6 +1145,16 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 	}
 	spawnEnv = applyResumeConfigEnv(spawnEnv, claudeCfgDir, codexHome)
+	if kind == "devin" && how.permHookBin != "" && how.permHookSocket != "" {
+		if tok, terr := s.permHooks.mintDevinPreLaunchToken(sess.OwnerID, sess.HostID, socket); terr == nil {
+			how.permHookLaunch = tok
+			if spawnEnv == nil {
+				spawnEnv = map[string]string{}
+			}
+			spawnEnv[devinhook.EnvLaunchToken] = tok
+			spawnEnv[devinhook.EnvSocketPath] = how.permHookSocket
+		}
+	}
 	if how.placement == "split" && !hasParent {
 		keep = false
 		writeError(w, http.StatusNotFound, "not_found", "parent pane was not found in this herdr session")
@@ -1144,7 +1174,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			_ = c.RenamePane(ctx, pane, rawLabel)
 		}
 	} else if useHerdrWorktree {
-		ws, pane, termID, wtPath, wtBranch, err = c.CreateWorktree(ctx, dir, how.worktreeBranch, label)
+		ws, pane, termID, wtPath, wtBranch, err = c.CreateWorktreeWithEnv(ctx, dir, how.worktreeBranch, label, spawnEnv)
 		if err == nil {
 			how.herdrWorktree = true
 		}
@@ -1156,6 +1186,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 	switch {
 	case errors.As(err, &apiErr):
 		keep = false
+		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", apiErr.Message, map[string]any{"closed": true})
 		return
@@ -1163,6 +1194,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		// (Made or not, or made in part, it cannot be told: not closed on a
 		// guess. No agent was started: no copy for one.)
 		keep = false
+		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		writeErrorExtra(w, http.StatusBadGateway, "unknown", "herdr did not say what it made", map[string]any{"workspace": ws})
 		return
 	}
@@ -1192,12 +1224,15 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}); terr == nil {
 			how.permHookLaunch = tok
 		}
+	} else if kind == "devin" && how.permHookLaunch != "" {
+		s.permHooks.bindHerdrLaunch(how.permHookLaunch, socket, ws, pane)
+		s.registerDevinLaunchBinding(ctx, sess, how, "herdr", socket, ws, pane, "", "", "", "", false)
 	}
 	failed, busy, why := s.startAgent(ctx, sess, socket, pane, startName, kind, how)
 	switch {
 	case busy:
 		keep = false
-		s.permHooks.removeLaunch(how.permHookLaunch)
+		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		if how.placement == "split" {
 			_ = s.closePane(sess, socket, pane)
@@ -1212,7 +1247,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		return
 	case failed:
 		keep = false
-		s.permHooks.removeLaunch(how.permHookLaunch)
+		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		var closed bool
 		if how.placement == "split" {
@@ -1253,6 +1288,12 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		return
 	}
 startedOK:
+	if kind == "devin" && how.permHookLaunch != "" {
+		// Immediately pin the launched Devin + devin acp process pair so that
+		// if this process later exits without firing a hook, a manually
+		// restarted `devin` in the same herdr pane cannot inherit the token (P1-05).
+		s.registerDevinLaunchBinding(ctx, sess, how, "herdr", socket, ws, pane, "", "", "", "", true)
+	}
 	if hasParent && pane != how.parentPane {
 		tokens := map[string]string{"corral_parent_pane": how.parentPane}
 		if parentTerm != "" {
@@ -1365,15 +1406,15 @@ func permissionHookCommandWithSubagentHold(binPath, socketPath, launchToken stri
 	binPath = strings.TrimSpace(binPath)
 	socketPath = strings.TrimSpace(socketPath)
 	launchToken = strings.TrimSpace(launchToken)
-	if binPath == "" || socketPath == "" || !proto.ValidPermissionLaunchToken(launchToken) {
+	if binPath == "" || socketPath == "" || !corraldproto.ValidPermissionLaunchToken(launchToken) {
 		return ""
 	}
 	cmd := sshx.QuoteShell(binPath) + " hook permission-request --socket " + sshx.QuoteShell(socketPath) + " --launch " + sshx.QuoteShell(launchToken)
 	if includeSubagentHold {
 		if subagentHoldSec < 0 {
 			subagentHoldSec = 0
-		} else if subagentHoldSec > proto.MaxPermissionSubagentHoldSec {
-			subagentHoldSec = proto.MaxPermissionSubagentHoldSec
+		} else if subagentHoldSec > corraldproto.MaxPermissionSubagentHoldSec {
+			subagentHoldSec = corraldproto.MaxPermissionSubagentHoldSec
 		}
 		cmd += " --subagent-hold " + strconv.Itoa(subagentHoldSec)
 	}
@@ -1626,7 +1667,14 @@ case $pane_info in %*' '*) echo "pane $pane_info";; esac
 echo started`
 		return "/bin/sh -c " + q(outer)
 	}
-	run := "exec " + q(kind)
+	cmdBin := kind
+	if kind == "devin" && how.devinLiveBin != "" {
+		cmdBin = how.devinLiveBin
+	}
+	run := "exec " + q(cmdBin)
+	if kind == "devin" && how.permHookLaunch != "" && how.permHookSocket != "" {
+		run = devinhook.EnvLaunchToken + "=" + q(how.permHookLaunch) + " " + devinhook.EnvSocketPath + "=" + q(how.permHookSocket) + " " + run
+	}
 	if home != "" {
 		if kind == "claude" {
 			run = "CLAUDE_CONFIG_DIR=" + q(home) + " " + run
@@ -1726,11 +1774,19 @@ echo started`
 			envPrefix = "export CODEX_HOME=" + q(home)
 		}
 	}
+	if kind == "devin" && how.permHookLaunch != "" && how.permHookSocket != "" {
+		devinEnv := "export " + devinhook.EnvLaunchToken + "=" + q(how.permHookLaunch) + " " + devinhook.EnvSocketPath + "=" + q(how.permHookSocket)
+		if envPrefix != "" {
+			envPrefix += "\n" + devinEnv
+		} else {
+			envPrefix = devinEnv
+		}
+	}
 	var setArgs strings.Builder
 	setArgs.WriteString("set -- ")
 	setArgs.WriteString(q(exitTok))
 	setArgs.WriteString(` "$_corral_dir" `)
-	setArgs.WriteString(q(kind))
+	setArgs.WriteString(q(cmdBin))
 	for _, a := range agentArgs(kind, how) {
 		setArgs.WriteByte(' ')
 		setArgs.WriteString(q(a))

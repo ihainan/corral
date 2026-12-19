@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -21,6 +22,7 @@ import (
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/devinhook"
 	"github.com/ihainan/corral/internal/notify"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
@@ -50,16 +52,19 @@ type convoPermissionRequest struct {
 	ID                    string          `json:"id"`
 	AgentKind             string          `json:"agent_kind,omitempty"`
 	Kind                  string          `json:"kind,omitempty"`
+	ToolUseID             string          `json:"tool_use_id,omitempty"`
 	ToolName              string          `json:"tool_name"`
 	ToolInput             json.RawMessage `json:"tool_input,omitempty"`
 	PermissionMode        string          `json:"permission_mode,omitempty"`
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
 	AvailableModes        []string        `json:"available_modes,omitempty"`
 	PlanTruncated         bool            `json:"plan_truncated,omitempty"`
+	AllowDisabled         bool            `json:"allow_disabled,omitempty"`
 	AgentID               string          `json:"agent_id,omitempty"`
 	AgentType             string          `json:"agent_type,omitempty"`
 	CreatedAtMs           int64           `json:"created_at_ms"`
 	ExpiresAtMs           int64           `json:"expires_at_ms"`
+	WebSubmitDeadlineMs   int64           `json:"web_submit_deadline_ms,omitempty"`
 	RemainingMs           *int64          `json:"remaining_ms,omitempty"`
 }
 
@@ -170,6 +175,7 @@ type permSessionCtx struct {
 	ThreadID         string   // active Codex thread ID (strictly matched for Codex requests)
 	OCSessionID      string   // active OpenCode session ID (strictly matched for OpenCode requests)
 	OCService        bool     // true only for service-backed OpenCode 2.x panes (false for --standalone / 1.x)
+	DevinSessionID   string   // active Devin native session_id (strictly matched for Devin requests)
 	HostConfig       string   // concrete host endpoint/auth config for the active terminal session
 	HostFingerprint  string   // verified SSH host key fingerprint for the active backend
 	SSHUser          string   // SSH login username on the active backend
@@ -336,11 +342,13 @@ func (s *Server) permBackendIdentityFromRefs(refs []gw.HostUserRef, tgt permLaun
 }
 
 type permPendingEntry struct {
-	req        proto.PermissionRequestInfo
-	target     permLaunchTarget
-	backend    permBackendIdentity
-	addedSeq   uint64
-	receivedAt time.Time
+	req              proto.PermissionRequestInfo
+	target           permLaunchTarget
+	backend          permBackendIdentity
+	addedSeq         uint64
+	receivedAt       time.Time
+	submitDeadlineAt time.Time
+	submitExpired    bool
 }
 
 type permResolvedRec struct {
@@ -386,10 +394,13 @@ type permHostBucket struct {
 }
 
 type permHookLookup struct {
-	req      proto.PermissionRequestInfo
-	pending  bool
-	reason   string
-	behavior string
+	req              proto.PermissionRequestInfo
+	pending          bool
+	reason           string
+	behavior         string
+	receivedAt       time.Time
+	submitDeadlineAt time.Time
+	submitExpired    bool
 }
 
 type resolvedLaunchReq struct {
@@ -980,6 +991,83 @@ func (p *permHookStore) mintLaunchToken(target permLaunchTarget) (string, error)
 	return tok, nil
 }
 
+// mintDevinPreLaunchToken creates a high-entropy launch token for a Devin herdr
+// launch before the workspace/pane IDs are returned by herdr; the caller binds
+// the exact (HerdrSocket, HerdrWorkspace, Pane) immediately via bindLaunchTarget.
+func (p *permHookStore) mintDevinPreLaunchToken(ownerID, hostID int64, herdrSocket string) (string, error) {
+	if ownerID <= 0 || hostID <= 0 {
+		return "", errors.New("devin pre-launch token requires positive owner and host")
+	}
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(raw[:])
+	if !proto.ValidPermissionLaunchToken(tok) {
+		return "", errors.New("invalid generated devin launch token")
+	}
+	p.cacheLaunch(tok, permLaunchTarget{
+		OwnerID:         ownerID,
+		HostID:          hostID,
+		HerdrSocket:     herdrSocket,
+		HerdrSocketHash: herdrSocketHash(herdrSocket),
+		CreatedAt:       p.now(),
+	})
+	return tok, nil
+}
+
+// bindHerdrLaunch completes a pre-minted Devin launch token with its herdr
+// workspace and pane IDs once herdr creates the pane.
+func (p *permHookStore) bindHerdrLaunch(token, herdrSocket, ws, pane string) {
+	token = strings.TrimSpace(token)
+	if token == "" || pane == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.launches == nil {
+		return
+	}
+	tgt, ok := p.launches[token]
+	if !ok {
+		return
+	}
+	if herdrSocket != "" {
+		tgt.HerdrSocket = herdrSocket
+		tgt.HerdrSocketHash = herdrSocketHash(herdrSocket)
+	}
+	tgt.HerdrWorkspace = ws
+	tgt.Pane = pane
+	p.launches[token] = tgt
+}
+
+// restoreDevinLaunch re-hydrates a persisted Devin launch target from SQLite
+// after gateway restart or in-memory launch cache eviction (P2-04).
+func (p *permHookStore) restoreDevinLaunch(b store.DevinLaunchBindingRecord) (permLaunchTarget, bool) {
+	tok := strings.TrimSpace(b.LaunchToken)
+	if p == nil || tok == "" || b.OwnerID <= 0 || b.HostID <= 0 {
+		return permLaunchTarget{}, false
+	}
+	tgt := permLaunchTarget{
+		OwnerID:         b.OwnerID,
+		HostID:          b.HostID,
+		HerdrSocket:     b.HerdrSocket,
+		HerdrSocketHash: herdrSocketHash(b.HerdrSocket),
+		HerdrWorkspace:  b.HerdrWorkspace,
+		Pane:            b.Pane,
+		TmuxSocket:      b.TmuxSocket,
+		TmuxSessionID:   b.TmuxSessionID,
+		TmuxPane:        b.TmuxPane,
+		WebSessionID:    b.WebSessionID,
+		CreatedAt:       time.UnixMilli(b.CreatedAt),
+	}
+	if tgt.CreatedAt.IsZero() {
+		tgt.CreatedAt = p.now()
+	}
+	p.cacheLaunch(tok, tgt)
+	return tgt, true
+}
+
 func (p *permHookStore) verifyLaunchToken(token string) (permLaunchTarget, bool) {
 	token = strings.TrimSpace(token)
 	if !proto.ValidPermissionLaunchToken(token) {
@@ -1556,6 +1644,9 @@ func (p *permHookStore) upsertRequestTrackedWithBackend(ownerID, hostID int64, r
 		prev.req = req
 		prev.target = target
 		prev.backend = mergePermBackendIdentity(prev.backend, backend)
+		if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentDevin {
+			prev.submitDeadlineAt, prev.submitExpired = mergeDevinLocalDeadline(prev.submitDeadlineAt, prev.submitExpired, req, now)
+		}
 		b.pending[req.ID] = prev
 		return true, false, ""
 	}
@@ -1563,12 +1654,19 @@ func (p *permHookStore) upsertRequestTrackedWithBackend(ownerID, hostID int64, r
 		return false, false, reason
 	}
 	p.seq++
+	var subDL time.Time
+	var subExp bool
+	if proto.NormalizePermissionAgentKind(req.AgentKind) == proto.PermissionAgentDevin {
+		subDL, subExp = computeDevinLocalDeadline(req, now)
+	}
 	b.pending[req.ID] = permPendingEntry{
-		req:        req,
-		target:     target,
-		backend:    backend,
-		addedSeq:   p.seq,
-		receivedAt: now,
+		req:              req,
+		target:           target,
+		backend:          backend,
+		addedSeq:         p.seq,
+		receivedAt:       now,
+		submitDeadlineAt: subDL,
+		submitExpired:    subExp,
 	}
 	delete(b.overflowReleasing, req.ID)
 	p.invalidatePriorReleasedSubagentLocked(b, req, now)
@@ -1727,6 +1825,9 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 			prev.req = item.req
 			prev.target = item.target
 			prev.backend = mergePermBackendIdentity(prev.backend, item.backend)
+			if proto.NormalizePermissionAgentKind(item.req.AgentKind) == proto.PermissionAgentDevin {
+				prev.submitDeadlineAt, prev.submitExpired = mergeDevinLocalDeadline(prev.submitDeadlineAt, prev.submitExpired, item.req, now)
+			}
 			b.pending[id] = prev
 			continue
 		}
@@ -1735,12 +1836,19 @@ func (p *permHookStore) syncHostWithOverflow(ownerID, hostID int64, reqs []resol
 			continue
 		}
 		p.seq++
+		var subDL time.Time
+		var subExp bool
+		if proto.NormalizePermissionAgentKind(item.req.AgentKind) == proto.PermissionAgentDevin {
+			subDL, subExp = computeDevinLocalDeadline(item.req, now)
+		}
 		b.pending[id] = permPendingEntry{
-			req:        item.req,
-			target:     item.target,
-			backend:    item.backend,
-			addedSeq:   p.seq,
-			receivedAt: now,
+			req:              item.req,
+			target:           item.target,
+			backend:          item.backend,
+			addedSeq:         p.seq,
+			receivedAt:       now,
+			submitDeadlineAt: subDL,
+			submitExpired:    subExp,
 		}
 		delete(b.overflowReleasing, id)
 		p.invalidatePriorReleasedSubagentLocked(b, item.req, now)
@@ -1873,7 +1981,13 @@ func (p *permHookStore) lookup(ownerID, hostID int64, reqID string) (permHookLoo
 		return permHookLookup{}, false
 	}
 	if ent, ok := b.pending[reqID]; ok {
-		return permHookLookup{req: ent.req, pending: true}, true
+		return permHookLookup{
+			req:              ent.req,
+			pending:          true,
+			receivedAt:       ent.receivedAt,
+			submitDeadlineAt: ent.submitDeadlineAt,
+			submitExpired:    ent.submitExpired,
+		}, true
 	}
 	if rec, ok := b.resolved[reqID]; ok {
 		return permHookLookup{
@@ -2007,7 +2121,7 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 	if ctx.OwnerID <= 0 || ctx.HostID <= 0 || ctx.WebSessionID == "" {
 		return nil, nil
 	}
-	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode {
+	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode && agent != proto.PermissionAgentDevin {
 		return nil, nil
 	}
 	now := p.now()
@@ -2018,9 +2132,11 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 		return nil, nil
 	}
 	type matchedEntry struct {
-		req        proto.PermissionRequestInfo
-		addedSeq   uint64
-		receivedAt time.Time
+		req              proto.PermissionRequestInfo
+		addedSeq         uint64
+		receivedAt       time.Time
+		submitDeadlineAt time.Time
+		submitExpired    bool
 	}
 	var matches []matchedEntry
 	for _, ent := range b.pending {
@@ -2063,6 +2179,26 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 			})
 			continue
 		}
+		if reqAgent == proto.PermissionAgentDevin {
+			if remMs, ok := devinRemainingFromLocalDeadline(ent.req, ent.receivedAt, ent.submitDeadlineAt, ent.submitExpired, now); ok && remMs <= 0 {
+				continue
+			}
+			if strings.TrimSpace(ctx.DevinSessionID) == "" || strings.TrimSpace(ent.req.SessionID) == "" || strings.TrimSpace(ctx.DevinSessionID) != strings.TrimSpace(ent.req.SessionID) {
+				continue
+			}
+			tgt := p.targetForEntryLocked(ent.req.LaunchToken, ent.target)
+			if !matchesLaunchTarget(ctx, tgt) {
+				continue
+			}
+			matches = append(matches, matchedEntry{
+				req:              ent.req,
+				addedSeq:         ent.addedSeq,
+				receivedAt:       ent.receivedAt,
+				submitDeadlineAt: ent.submitDeadlineAt,
+				submitExpired:    ent.submitExpired,
+			})
+			continue
+		}
 		if ent.req.ExpiresAtMs > 0 && now.UnixMilli() > ent.req.ExpiresAtMs+5000 {
 			continue
 		}
@@ -2091,18 +2227,25 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 				ID:                    m.req.ID,
 				AgentKind:             m.req.AgentKind,
 				Kind:                  m.req.Kind,
+				ToolUseID:             m.req.ToolUseID,
 				ToolName:              m.req.ToolName,
 				ToolInput:             m.req.ToolInput,
 				PermissionMode:        m.req.PermissionMode,
 				PermissionSuggestions: m.req.PermissionSuggestions,
 				PlanTruncated:         m.req.PlanTruncated,
+				AllowDisabled:         m.req.AllowDisabled,
 				AgentID:               m.req.AgentID,
 				AgentType:             m.req.AgentType,
 				CreatedAtMs:           m.req.CreatedAtMs,
 				ExpiresAtMs:           m.req.ExpiresAtMs,
+				WebSubmitDeadlineMs:   m.req.WebSubmitDeadlineMs,
 			}
 			normAgent := proto.NormalizePermissionAgentKind(m.req.AgentKind)
-			if (m.req.AgentID != "" || normAgent == proto.PermissionAgentCodex || normAgent == proto.PermissionAgentOpenCode) && m.req.ExpiresAtMs > 0 {
+			if normAgent == proto.PermissionAgentDevin {
+				if remMs, ok := devinRemainingFromLocalDeadline(m.req, m.receivedAt, m.submitDeadlineAt, m.submitExpired, now); ok {
+					item.RemainingMs = &remMs
+				}
+			} else if (m.req.AgentID != "" || normAgent == proto.PermissionAgentCodex || normAgent == proto.PermissionAgentOpenCode) && m.req.ExpiresAtMs > 0 {
 				var remMs int64
 				if m.req.CreatedAtMs > 0 && m.req.ExpiresAtMs > m.req.CreatedAtMs && !m.receivedAt.IsZero() {
 					holdMs := m.req.ExpiresAtMs - m.req.CreatedAtMs
@@ -2146,6 +2289,10 @@ func (p *permHookStore) matchAllForConversation(ctx permSessionCtx, agent, subag
 				if !codexThreadMatches(ctx.ThreadID, rec.req.SessionID) || !matchesCodexLaunchTarget(ctx, tgt) {
 					continue
 				}
+			} else if reqAgent == proto.PermissionAgentDevin {
+				if strings.TrimSpace(ctx.DevinSessionID) == "" || strings.TrimSpace(ctx.DevinSessionID) != strings.TrimSpace(rec.req.SessionID) || !matchesLaunchTarget(ctx, tgt) {
+					continue
+				}
 			} else if !matchesLaunchTarget(ctx, tgt) {
 				continue
 			}
@@ -2184,6 +2331,117 @@ func (p *permHookStore) matchForConversation(ctx permSessionCtx, agent string) (
 	return nil, outcome
 }
 
+// computeDevinLocalDeadline translates corrald's relative RemainingSubmitMs
+// (plus explicit HasSubmitDeadline/WebSubmitExpired flags) into a local
+// monotonic gateway deadline at arrival time `now`, immune to clock skew and
+// distinguishing explicit 0ms remaining from an unset field (P2-08, Round 3 §16).
+func computeDevinLocalDeadline(req proto.PermissionRequestInfo, now time.Time) (time.Time, bool) {
+	if req.WebSubmitExpired || (req.HasSubmitDeadline && req.RemainingSubmitMs <= 0) {
+		return now, true
+	}
+	if req.RemainingSubmitMs > 0 {
+		return now.Add(time.Duration(req.RemainingSubmitMs) * time.Millisecond), false
+	}
+	if req.WebSubmitDeadlineMs > 0 && req.CreatedAtMs > 0 && req.WebSubmitDeadlineMs >= req.CreatedAtMs {
+		budget := req.WebSubmitDeadlineMs - req.CreatedAtMs
+		return now.Add(time.Duration(budget) * time.Millisecond), false
+	}
+	deadline := req.WebSubmitDeadlineMs
+	if deadline <= 0 {
+		deadline = req.ExpiresAtMs
+	}
+	if deadline > 0 {
+		dl := time.UnixMilli(deadline)
+		if !now.Before(dl) {
+			return now, true
+		}
+		return dl, false
+	}
+	return time.Time{}, false
+}
+
+// mergeDevinLocalDeadline monotonically updates a pending Devin request's local
+// deadline on reconnect/resync: takes min(prevDeadline, newDeadline) and never
+// double-subtracts prior elapsed time against a refreshed RemainingSubmitMs (Round 3 §16).
+func mergeDevinLocalDeadline(prevDL time.Time, prevExp bool, req proto.PermissionRequestInfo, now time.Time) (time.Time, bool) {
+	if prevExp {
+		return prevDL, true
+	}
+	candDL, candExp := computeDevinLocalDeadline(req, now)
+	if candExp {
+		return now, true
+	}
+	if prevDL.IsZero() {
+		return candDL, false
+	}
+	if candDL.IsZero() {
+		return prevDL, false
+	}
+	if candDL.Before(prevDL) {
+		return candDL, false
+	}
+	return prevDL, false
+}
+
+func devinRemainingFromLocalDeadline(req proto.PermissionRequestInfo, receivedAt, localDeadline time.Time, expired bool, now time.Time) (int64, bool) {
+	if expired || req.WebSubmitExpired || (req.HasSubmitDeadline && req.RemainingSubmitMs <= 0) {
+		return 0, true
+	}
+	if !localDeadline.IsZero() {
+		rem := localDeadline.Sub(now).Milliseconds()
+		if rem < 0 {
+			rem = 0
+		}
+		return rem, true
+	}
+	return devinRemainingSubmitMs(req, receivedAt, now)
+}
+
+// devinRemainingSubmitMs computes the remaining Devin web-submit budget using
+// corrald's authoritative relative RemainingSubmitMs minus monotonic local
+// elapsed time since receipt, making countdown & expiry immune to clock skew
+// between the gateway and remote host (P2-08).
+func devinRemainingSubmitMs(req proto.PermissionRequestInfo, receivedAt, now time.Time) (int64, bool) {
+	if req.WebSubmitExpired || (req.HasSubmitDeadline && req.RemainingSubmitMs <= 0) {
+		return 0, true
+	}
+	if req.RemainingSubmitMs > 0 && !receivedAt.IsZero() {
+		elapsed := now.Sub(receivedAt).Milliseconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		rem := req.RemainingSubmitMs - elapsed
+		if rem < 0 {
+			rem = 0
+		}
+		return rem, true
+	}
+	if req.WebSubmitDeadlineMs > 0 && req.CreatedAtMs > 0 && req.WebSubmitDeadlineMs >= req.CreatedAtMs && !receivedAt.IsZero() {
+		budget := req.WebSubmitDeadlineMs - req.CreatedAtMs
+		elapsed := now.Sub(receivedAt).Milliseconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		rem := budget - elapsed
+		if rem < 0 {
+			rem = 0
+		}
+		return rem, true
+	}
+	deadline := req.WebSubmitDeadlineMs
+	if deadline <= 0 {
+		deadline = req.ExpiresAtMs
+	}
+	if deadline > 0 {
+		rem := deadline - now.UnixMilli()
+		if rem < 0 {
+			rem = 0
+		}
+		return rem, true
+	}
+	return 0, false
+}
+
 func parsePermResolvedReason(reason string) string {
 	r := strings.TrimSpace(reason)
 	switch r {
@@ -2193,10 +2451,26 @@ func parsePermResolvedReason(reason string) string {
 		proto.PermissionReasonTimeout,
 		proto.PermissionReasonClosed,
 		proto.PermissionReasonShutdown,
-		proto.PermissionReasonDisconnected:
+		proto.PermissionReasonDisconnected,
+		proto.PermissionReasonCircuitBreaker,
+		proto.PermissionReasonBindingLost,
+		proto.PermissionReasonNoWebClient,
+		proto.PermissionReasonDuplicateCall:
 		return r
 	}
 	lower := strings.ToLower(r)
+	if strings.Contains(lower, "circuit_breaker") {
+		return proto.PermissionReasonCircuitBreaker
+	}
+	if strings.Contains(lower, "binding_lost") {
+		return proto.PermissionReasonBindingLost
+	}
+	if strings.Contains(lower, "no_web_client") {
+		return proto.PermissionReasonNoWebClient
+	}
+	if strings.Contains(lower, "duplicate_call") {
+		return proto.PermissionReasonDuplicateCall
+	}
 	if strings.Contains(lower, "to_terminal") {
 		return proto.PermissionReasonToTerminal
 	}
@@ -2410,10 +2684,36 @@ func (s *Server) onCorraldPermissionRequest(refs []gw.HostUserRef, req proto.Per
 		}
 		return
 	}
-	tgt, ok := s.permHooks.lookupLaunch(req.LaunchToken)
+	reqAgent := proto.NormalizePermissionAgentKind(req.AgentKind)
+	var (
+		tgt permLaunchTarget
+		ok  bool
+	)
+	if reqAgent == proto.PermissionAgentDevin {
+		lctx, lcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		tgt, ok = s.lookupDevinLaunch(lctx, req.LaunchToken)
+		lcancel()
+	} else {
+		tgt, ok = s.permHooks.lookupLaunch(req.LaunchToken)
+	}
 	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
-		// Unknown, missing, or mismatched-host launch token: ignore so the
-		// terminal dialog handles it and no unrelated user/session ever sees it.
+		// Round 3 §5: Only release an orphaned Devin pending request if it
+		// demonstrably belongs to THIS gateway instance AND matches one of
+		// our own host refs' scopes — NEVER release another gateway's request!
+		if reqAgent == proto.PermissionAgentDevin {
+			if ref, owned := s.orphanDevinReleaseRef(refs, req); owned {
+				reqID, reqScope, reqGW := req.ID, req.Scope, req.GatewayInstanceID
+				go func() {
+					rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer rcancel()
+					_, _ = s.corrald.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
+						ID:                reqID,
+						Scope:             reqScope,
+						GatewayInstanceID: reqGW,
+					})
+				}()
+			}
+		}
 		return
 	}
 	backend := s.permBackendIdentityFromRefs(refs, tgt)
@@ -2448,7 +2748,17 @@ func (s *Server) onCorraldPermissionResolved(refs []gw.HostUserRef, ev proto.Per
 		}
 		return
 	}
-	tgt, ok := s.permHooks.lookupLaunch(ev.LaunchToken)
+	var (
+		tgt permLaunchTarget
+		ok  bool
+	)
+	if proto.NormalizePermissionAgentKind(ev.AgentKind) == proto.PermissionAgentDevin {
+		lctx, lcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		tgt, ok = s.lookupDevinLaunch(lctx, ev.LaunchToken)
+		lcancel()
+	} else {
+		tgt, ok = s.permHooks.lookupLaunch(ev.LaunchToken)
+	}
 	if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
 		return
 	}
@@ -2474,8 +2784,33 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 			}
 			continue
 		}
-		tgt, ok := s.permHooks.lookupLaunch(req.LaunchToken)
+		reqAgent := proto.NormalizePermissionAgentKind(req.AgentKind)
+		var (
+			tgt permLaunchTarget
+			ok  bool
+		)
+		if reqAgent == proto.PermissionAgentDevin {
+			lctx, lcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			tgt, ok = s.lookupDevinLaunch(lctx, req.LaunchToken)
+			lcancel()
+		} else {
+			tgt, ok = s.permHooks.lookupLaunch(req.LaunchToken)
+		}
 		if !ok || !hasHostUserRef(refs, tgt.OwnerID, tgt.HostID) {
+			if reqAgent == proto.PermissionAgentDevin {
+				if ref, owned := s.orphanDevinReleaseRef(refs, req); owned {
+					reqID, reqScope, reqGW := req.ID, req.Scope, req.GatewayInstanceID
+					go func() {
+						rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer rcancel()
+						_, _ = s.corrald.PermissionRelease(rctx, ref.UserID, ref.HostID, proto.PermissionReleaseParams{
+							ID:                reqID,
+							Scope:             reqScope,
+							GatewayInstanceID: reqGW,
+						})
+					}()
+				}
+			}
 			continue
 		}
 		k := permScopeKey{ownerID: tgt.OwnerID, hostID: tgt.HostID}
@@ -2505,6 +2840,17 @@ func (s *Server) onCorraldPermissionSync(refs []gw.HostUserRef, reqs []proto.Per
 		}
 	}
 	s.codexPerms.resyncRefs(s, refs)
+	// P1-06 / P2-04: On corrald reconnect/sync, asynchronously push scoped
+	// Devin policies (including live online client status) and re-register
+	// durable launch bindings so surviving Devin sessions stay wired.
+	if s.corrald != nil && len(refs) > 0 {
+		refsCopy := append([]gw.HostUserRef(nil), refs...)
+		go func() {
+			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer rcancel()
+			s.resyncDevinOnCorraldConnect(rctx, refsCopy)
+		}()
+	}
 }
 
 func (s *Server) onCorraldPermissionHostDisconnected(refs []gw.HostUserRef) {
@@ -2630,7 +2976,7 @@ func (s *Server) hasPendingOpenCodeForPane(sess *term.Session, pane string) bool
 
 func isStrictPanePermissionAgent(agentKind string) bool {
 	a := proto.NormalizePermissionAgentKind(agentKind)
-	return a == proto.PermissionAgentCodex || a == proto.PermissionAgentOpenCode
+	return a == proto.PermissionAgentCodex || a == proto.PermissionAgentOpenCode || a == proto.PermissionAgentDevin
 }
 
 func hasStrictPanePermissionRequests(reqs []convoPermissionRequest) bool {
@@ -2672,7 +3018,7 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 	if st.bind != nil && agent == "" {
 		agent = st.bind.Agent
 	}
-	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode {
+	if agent != "" && agent != proto.PermissionAgentClaude && agent != proto.PermissionAgentCodex && agent != proto.PermissionAgentOpenCode && agent != proto.PermissionAgentDevin {
 		return
 	}
 	subagentID := ""
@@ -2701,6 +3047,15 @@ func (s *Server) attachConversationPermission(sess *term.Session, pane string, s
 			if sess.CurrentPersistence() == "tmux" {
 				s.nudgeOpenCodeBridge(sess.OwnerID, sess.HostID)
 			}
+		}
+	}
+	if agent == proto.PermissionAgentDevin && st.reason == "" {
+		dvSID := strings.TrimSpace(st.sid)
+		if dvSID == "" && st.bind != nil {
+			dvSID = strings.TrimSpace(st.bind.Session)
+		}
+		if devinSessionID.MatchString(dvSID) {
+			pctx.DevinSessionID = dvSID
 		}
 	}
 	reqs, outcome := s.permHooks.matchAllForConversation(pctx, agent, subagentID)
@@ -3225,6 +3580,31 @@ type permissionAnswerBody struct {
 // corrald PermissionDecideParams (including exact updatedInput with preserved
 // tool_input.questions and ", "-joined multi-select labels for AskUserQuestion).
 // Never sends updatedInput for any tool other than AskUserQuestion.
+func formatDevinPermissionDecision(req proto.PermissionRequestInfo, behavior, message string) (proto.PermissionDecideParams, error) {
+	behavior = strings.TrimSpace(behavior)
+	if behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
+		return proto.PermissionDecideParams{}, fmt.Errorf("behavior must be allow or deny")
+	}
+	if behavior == proto.PermissionBehaviorDeny {
+		if !utf8.ValidString(message) {
+			return proto.PermissionDecideParams{}, fmt.Errorf("invalid message encoding")
+		}
+		msg := strings.TrimSpace(message)
+		if utf8.RuneCountInString(msg) > maxPermDenyMessage {
+			return proto.PermissionDecideParams{}, fmt.Errorf("deny message too long")
+		}
+		return proto.PermissionDecideParams{
+			ID:       req.ID,
+			Behavior: proto.PermissionBehaviorDeny,
+			Message:  msg,
+		}, nil
+	}
+	return proto.PermissionDecideParams{
+		ID:       req.ID,
+		Behavior: proto.PermissionBehaviorAllow,
+	}, nil
+}
+
 func formatPermissionDecision(req proto.PermissionRequestInfo, behavior, message string, answers []permissionQuestionAnswer) (proto.PermissionDecideParams, error) {
 	behavior = strings.TrimSpace(behavior)
 	if behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
@@ -3415,6 +3795,14 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow or deny")
 		return
 	}
+	if reqAgent == proto.PermissionAgentDevin && behavior != proto.PermissionBehaviorAllow && behavior != proto.PermissionBehaviorDeny {
+		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow or deny")
+		return
+	}
+	if reqAgent == proto.PermissionAgentDevin && behavior == proto.PermissionBehaviorAllow && lookup.req.AllowDisabled {
+		writeError(w, http.StatusConflict, "allow_disabled", "web allow is disabled while other PermissionRequest hooks are configured")
+		return
+	}
 	if reqAgent == proto.PermissionAgentCodex && !isCodexDecisionBehavior(behavior) {
 		writeError(w, http.StatusBadRequest, "bad_request", "behavior must be allow, allow_session, deny, or cancel")
 		return
@@ -3437,7 +3825,13 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		}
 	} else {
 		var tokOK bool
-		target, tokOK = s.permHooks.lookupLaunch(lookup.req.LaunchToken)
+		if reqAgent == proto.PermissionAgentDevin {
+			// Round 3 §13: Use SQLite-backed lookupDevinLaunch so cache eviction
+			// or gateway restart never returns 404 on a surviving Devin session.
+			target, tokOK = s.lookupDevinLaunch(r.Context(), lookup.req.LaunchToken)
+		} else {
+			target, tokOK = s.permHooks.lookupLaunch(lookup.req.LaunchToken)
+		}
 		pctx := s.permSessionCtx(sess, pane)
 		if reqAgent == proto.PermissionAgentCodex {
 			if !tokOK || !matchesCodexLaunchTarget(pctx, target) {
@@ -3468,11 +3862,18 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 					return
 				}
+			} else if reqAgent == proto.PermissionAgentDevin {
+				if convReason != "" || convAgent != proto.PermissionAgentDevin || strings.TrimSpace(convSID) == "" || strings.TrimSpace(convSID) != strings.ToLower(strings.TrimSpace(lookup.req.SessionID)) {
+					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+					return
+				}
 			} else if convAgent != "" && convAgent != reqAgent {
 				writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 				return
 			}
-		} else if reqAgent == proto.PermissionAgentCodex {
+		} else if reqAgent == proto.PermissionAgentCodex || reqAgent == proto.PermissionAgentDevin {
+			// P1-04: Fail closed when local conversation binding state is absent
+			// for Devin (or Codex); never accept submissions without verified binding.
 			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 			return
 		}
@@ -3520,6 +3921,9 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		if reqAgent == proto.PermissionAgentOpenCode {
 			return "OpenCode disconnected. Please answer in the terminal."
 		}
+		if reqAgent == proto.PermissionAgentDevin {
+			return "Devin approval timed out or disconnected. Handle in Devin."
+		}
 		return "Codex disconnected. Please answer in the terminal."
 	}
 
@@ -3536,7 +3940,15 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	if isStrictPanePermissionAgent(reqAgent) && lookup.req.ExpiresAtMs > 0 && s.permHooks.now().UnixMilli() >= lookup.req.ExpiresAtMs {
+	expired := false
+	if reqAgent == proto.PermissionAgentDevin {
+		if remMs, ok := devinRemainingFromLocalDeadline(lookup.req, lookup.receivedAt, lookup.submitDeadlineAt, lookup.submitExpired, s.permHooks.now()); ok && remMs <= 0 {
+			expired = true
+		}
+	} else if isStrictPanePermissionAgent(reqAgent) && lookup.req.ExpiresAtMs > 0 && s.permHooks.now().UnixMilli() >= lookup.req.ExpiresAtMs {
+		expired = true
+	}
+	if expired {
 		s.permHooks.markResolved(sess.OwnerID, sess.HostID, proto.PermissionResolvedEventData{
 			ID:             lookup.req.ID,
 			AgentKind:      lookup.req.AgentKind,
@@ -3570,6 +3982,8 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		decideParams, err = formatOpenCodePermissionDecision(lookup.req, b)
 	} else if reqAgent == proto.PermissionAgentCodex {
 		decideParams, err = formatCodexPermissionDecision(lookup.req, b)
+	} else if reqAgent == proto.PermissionAgentDevin {
+		decideParams, err = formatDevinPermissionDecision(lookup.req, behavior, b.Message)
 	} else if lookup.req.ToolName == "ExitPlanMode" {
 		decideParams, choice, err = formatExitPlanDecision(lookup.req, behavior, b.Message, b.Mode, sessionModes)
 	} else {
@@ -3603,7 +4017,100 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	u := currentUser(r)
+	var actorID int64
+	actorUsername := ""
+	if u != nil {
+		actorID = u.ID
+		actorUsername = u.Username
+	}
+	isQuestionLike := lookup.req.ToolName == "AskUserQuestion" ||
+		lookup.req.ToolName == proto.CodexToolQuestion ||
+		lookup.req.ToolName == proto.CodexToolElicitation ||
+		lookup.req.Kind == proto.PermissionKindForm
+	receiptCmd := ""
+	if !isQuestionLike {
+		if _, primary, _ := convo.ClaudeToolInputDisplay(lookup.req.ToolName, lookup.req.ToolInput); primary != "" {
+			receiptCmd = primary
+		}
+	}
+	rpcAgentSession := strings.TrimSpace(lookup.req.SessionID)
+	var devinPane, devinDBPath string
+	devinPrePersisted := false
+	if reqAgent == proto.PermissionAgentDevin {
+		devinPane = pane
+		if devinPane == "" {
+			if tp := strings.TrimSpace(target.TmuxPane); tp != "" {
+				devinPane = tp
+			} else if hp := strings.TrimSpace(target.Pane); hp != "" {
+				devinPane = hp
+			}
+		}
+		if st := s.convos.peek(convoStateKey(sess, devinPane)); st != nil {
+			st.mu.Lock()
+			if st.agent == "devin" {
+				devinDBPath = st.log
+			}
+			st.mu.Unlock()
+		}
+		// P1-10 / Round 3 §8/§15: Pre-persist submission audit (including snapshotted dbPath)
+		// BEFORE calling PermissionDecide using a detached context. Only the single caller
+		// that wins INSERT (inserted == true) may call PermissionDecide, update the row,
+		// or cancel markers; concurrent rivals immediately receive 409 already_decided!
+		if s.store != nil && rpcAgentSession != "" && lookup.req.ToolUseID != "" {
+			preCtx, preCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			existingSub, inserted, perr := s.store.RecordDevinSubmission(preCtx, store.DevinApprovalSubmission{
+				SessionID:      sess.ID,
+				OwnerID:        sess.OwnerID,
+				HostID:         sess.HostID,
+				Pane:           devinPane,
+				AgentSession:   rpcAgentSession,
+				PromptID:       lookup.req.PromptID,
+				RequestID:      lookup.req.ID,
+				ToolUseID:      lookup.req.ToolUseID,
+				LaunchInstance: hashLaunchInstance(lookup.req.LaunchToken),
+				ToolName:       lookup.req.ToolName,
+				ToolInputHash:  devinhook.ToolInputSHA256(lookup.req.ToolInput),
+				CommandSummary: clipWords(maskSecrets(normalizeSpace(receiptCmd)), 200),
+				Behavior:       decideParams.Behavior,
+				SubmitState:    store.DevinSubmitPending,
+				DBPath:         devinDBPath,
+				UserID:         actorID,
+				Username:       actorUsername,
+				SubmittedAt:    time.Now().UnixMilli(),
+			})
+			preCancel()
+			if perr != nil {
+				if s.log != nil {
+					s.log.Warn("pre-persist devin approval submission failed", "request_id", lookup.req.ID, "err", perr)
+				}
+				writeError(w, http.StatusInternalServerError, "store_error", "failed to record approval submission")
+				return
+			}
+			if !inserted {
+				s.audit(r, "session.permission_answer", sess.HostName, auditDetail(decideParams.Behavior, "already_decided", proto.PermissionReasonCorral))
+				writeErrorExtra(w, http.StatusConflict, "already_decided", "this permission request already has a decision in progress", map[string]any{
+					"resolved_by": proto.PermissionReasonCorral,
+					"behavior":    existingSub.Behavior,
+				})
+				return
+			}
+			devinPrePersisted = true
+		}
+	}
+
+	// Round 3 §8: For Devin (where we uniquely claimed submission ownership),
+	// use a detached 10s context so browser disconnect mid-RPC never aborts
+	// Decide or deletes a potentially delivered audit record.
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if reqAgent == proto.PermissionAgentDevin {
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	} else {
+		ctx, cancel = context.WithTimeout(r.Context(), 10*time.Second)
+	}
 	defer cancel()
 	// Structured approval RPC via corrald: a successful return is authoritative
 	// confirmation from the agent hook/app-server itself (competing resolutions
@@ -3611,6 +4118,28 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	// polling and directly authorizes recording the approval receipt below.
 	res, err := s.corrald.PermissionDecide(ctx, sess.OwnerID, sess.HostID, decideParams)
 	if err != nil {
+		if reqAgent == proto.PermissionAgentDevin {
+			var devinRPCErr *proto.RPCError
+			isDeterministicReject := errors.As(err, &devinRPCErr) && (devinRPCErr.Code == proto.ErrAlreadyResolved ||
+				devinRPCErr.Code == proto.ErrNotFound ||
+				devinRPCErr.Code == proto.ErrInvalidParams ||
+				devinRPCErr.Code == proto.ErrNotSupported)
+			if isDeterministicReject {
+				s.devinRejectMarkers.cancel(lookup.req.ID)
+				if devinPrePersisted && s.store != nil {
+					cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = s.store.DeletePendingDevinSubmission(cctx, sess.HostID, lookup.req.ID)
+					ccancel()
+				}
+			} else if devinPrePersisted && s.store != nil {
+				// Round 3 §8: Indeterminate outcome (disconnect/timeout/ErrUnknownResult):
+				// preserve the submission as 'unknown' so late Delivered / PostToolUse
+				// events still reconcile cleanly without creating orphan records.
+				uctx, ucancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = s.store.FinalizeDevinSubmission(uctx, sess.HostID, lookup.req.ID, store.DevinSubmitUnknown)
+				ucancel()
+			}
+		}
 		var rpcErr *proto.RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrInvalidParams {
 			writeError(w, http.StatusBadRequest, "bad_request", rpcErr.Message)
@@ -3705,23 +4234,6 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	if res != nil && res.ResolvedBy != "" {
 		resolvedBy = res.ResolvedBy
 	}
-	isQuestionLike := lookup.req.ToolName == "AskUserQuestion" ||
-		lookup.req.ToolName == proto.CodexToolQuestion ||
-		lookup.req.ToolName == proto.CodexToolElicitation ||
-		lookup.req.Kind == proto.PermissionKindForm
-	receiptCmd := ""
-	if !isQuestionLike {
-		if _, primary, _ := convo.ClaudeToolInputDisplay(lookup.req.ToolName, lookup.req.ToolInput); primary != "" {
-			receiptCmd = primary
-		}
-	}
-	u := currentUser(r)
-	var actorID int64
-	actorUsername := ""
-	if u != nil {
-		actorID = u.ID
-		actorUsername = u.Username
-	}
 	// Record receipt directly on PermissionDecide RPC success ONLY when
 	// resolved_by == "corral", agent_session is non-empty, and an authoritative
 	// pane is known (either from the request or the signed launch token):
@@ -3729,7 +4241,56 @@ func (s *Server) apiConversationPermission(w http.ResponseWriter, r *http.Reques
 	// concurrent rival with ErrAlreadyResolved.
 	var savedReceipt store.ApprovalReceipt
 	var recErr error
-	rpcAgentSession := strings.TrimSpace(lookup.req.SessionID)
+	// Devin structured approval (v4 二.4.1/二.4.2, v5 §2):
+	// NEVER generate a confirmed receipt from PermissionDecide RPC success!
+	// Finalize the pre-persisted submission audit using a detached context,
+	// coordinate reject-marker verification race-free with delivery, and
+	// broadcast the merged receipt (P1-10, P1-11).
+	if reqAgent == proto.PermissionAgentDevin {
+		saveCtx, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer saveCancel()
+		if devinPrePersisted && s.store != nil {
+			if ferr := s.store.FinalizeDevinSubmission(saveCtx, sess.HostID, lookup.req.ID, store.DevinSubmitAccepted); ferr != nil && s.log != nil {
+				s.log.Warn("finalize devin approval submission failed", "request_id", lookup.req.ID, "err", ferr)
+			}
+		}
+		// Keep the >=128-bit reject marker ONLY in ephemeral memory for read-only
+		// sessions.db verification after delivery confirmation — never logged or returned.
+		if decideParams.Behavior == proto.PermissionBehaviorDeny && res != nil && len(res.RejectMarker) >= 32 {
+			pm := &devinPendingRejectMarker{
+				requestID:    lookup.req.ID,
+				marker:       res.RejectMarker,
+				hostID:       sess.HostID,
+				ownerID:      sess.OwnerID,
+				webSessionID: sess.ID,
+				pane:         devinPane,
+				agentSession: rpcAgentSession,
+				toolUseID:    lookup.req.ToolUseID,
+				dbPath:       devinDBPath,
+				createdAt:    time.Now(),
+			}
+			// Race-free coordinator (P1-11): triggers verification exactly once
+			// regardless of whether delivery arrived before or after RPC return.
+			if ready := s.devinRejectMarkers.registerMarker(lookup.req.ID, pm); ready != nil {
+				s.startDevinRejectionVerify(ready)
+			}
+		}
+		s.broadcastDevinApprovalReceipt(saveCtx, sess.HostID, lookup.req.ID, rpcAgentSession, lookup.req.ToolUseID)
+		resp := map[string]any{
+			"ok":          true,
+			"id":          lookup.req.ID,
+			"resolved_by": resolvedBy,
+			"behavior":    decideParams.Behavior,
+		}
+		if s.store != nil {
+			if rec, err := s.store.GetDevinApprovalRecord(saveCtx, sess.HostID, lookup.req.ID, "", ""); err == nil && rec != nil {
+				resp["receipt"] = rec.ToApprovalReceipt()
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
 	// Skip all receipt-only pane verification and persistence when the receipts
 	// switch is OFF so the default-off RPC path adds zero remote checks.
 	if s.approvalReceiptsOn() && rpcAgentSession != "" && (resolvedBy == "" || resolvedBy == "corral") {
@@ -3920,7 +4481,12 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 		}
 	} else {
 		var tokOK bool
-		target, tokOK = s.permHooks.lookupLaunch(lookup.req.LaunchToken)
+		if reqAgent == proto.PermissionAgentDevin {
+			// Round 3 §13: Use SQLite-backed lookupDevinLaunch on release too.
+			target, tokOK = s.lookupDevinLaunch(r.Context(), lookup.req.LaunchToken)
+		} else {
+			target, tokOK = s.permHooks.lookupLaunch(lookup.req.LaunchToken)
+		}
 		pctx := s.permSessionCtx(sess, pane)
 		if reqAgent == proto.PermissionAgentCodex {
 			if !tokOK || !matchesCodexLaunchTarget(pctx, target) {
@@ -3948,11 +4514,18 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 					return
 				}
+			} else if reqAgent == proto.PermissionAgentDevin {
+				if convReason != "" || convAgent != proto.PermissionAgentDevin || strings.TrimSpace(convSID) == "" || strings.TrimSpace(convSID) != strings.ToLower(strings.TrimSpace(lookup.req.SessionID)) {
+					writeError(w, http.StatusNotFound, "not_found", "permission request not found")
+					return
+				}
 			} else if convAgent != "" && convAgent != reqAgent {
 				writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 				return
 			}
-		} else if reqAgent == proto.PermissionAgentCodex {
+		} else if reqAgent == proto.PermissionAgentCodex || reqAgent == proto.PermissionAgentDevin {
+			// P1-04: Fail closed when local conversation binding state is absent
+			// for Devin (or Codex); never accept submissions without verified binding.
 			writeError(w, http.StatusNotFound, "not_found", "permission request not found")
 			return
 		}
@@ -4018,7 +4591,12 @@ func (s *Server) apiConversationPermissionRelease(w http.ResponseWriter, r *http
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	res, err := s.corrald.PermissionRelease(ctx, sess.OwnerID, sess.HostID, proto.PermissionReleaseParams{ID: reqID})
+	relParams := proto.PermissionReleaseParams{ID: reqID}
+	if reqAgent == proto.PermissionAgentDevin {
+		relParams.Scope = proto.DevinScopeKey(sess.OwnerID, sess.HostID)
+		relParams.GatewayInstanceID = s.devinGatewayInstanceID()
+	}
+	res, err := s.corrald.PermissionRelease(ctx, sess.OwnerID, sess.HostID, relParams)
 	if err != nil {
 		var rpcErr *proto.RPCError
 		if errors.As(err, &rpcErr) && rpcErr.Code == proto.ErrAlreadyResolved {

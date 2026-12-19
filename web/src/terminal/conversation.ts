@@ -333,16 +333,19 @@ export interface ConvoPermissionRequest {
   id: string
   agent_kind?: string
   kind?: string
+  tool_use_id?: string
   tool_name: string
   tool_input?: unknown
   permission_mode?: string
   permission_suggestions?: ConvoPermissionSuggestion[]
   available_modes?: string[]
   plan_truncated?: boolean
+  allow_disabled?: boolean
   agent_id?: string
   agent_type?: string
   created_at_ms: number
   expires_at_ms: number
+  web_submit_deadline_ms?: number
   remaining_ms?: number
 }
 

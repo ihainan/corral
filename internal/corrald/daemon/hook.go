@@ -65,6 +65,10 @@ func cmdHook(args []string, stdin io.Reader, stdout io.Writer) int {
 	switch args[0] {
 	case "permission-request":
 		return runPermissionRequestHook(args[1:], stdin, stdout)
+	case "devin-permission-request":
+		return runDevinHook(proto.DevinEventPermissionRequest, args[1:], stdin, stdout)
+	case "devin-post-tool-use":
+		return runDevinHook(proto.DevinEventPostToolUse, args[1:], stdin, stdout)
 	default:
 		return 0
 	}

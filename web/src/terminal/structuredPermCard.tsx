@@ -7,6 +7,8 @@ import type { PushApprovalReceipt } from './pushEventsLogic'
 import { OwnBox } from './askCard'
 import { CodexPermissionCard } from './codexPermCard'
 import { isCodexPermissionRequest } from './codexPermLogic'
+import { DevinPermissionCard } from './devinPermCard'
+import { formatDevinOutcomeText, isDevinPermissionRequest } from './devinPermLogic'
 import type { ConvoPermissionOutcome, ConvoPermissionRequest } from './conversation'
 import { OpenCodePermissionCard } from './opencodePermCard'
 import { isOpenCodePermissionRequest } from './opencodePermLogic'
@@ -60,6 +62,9 @@ interface PermissionReleaseResponse {
 }
 
 export function outcomeTextFor(outcome: ConvoPermissionOutcome): string {
+  if (outcome.agent_kind === 'devin') {
+    return formatDevinOutcomeText(outcome, t)
+  }
   const kind = classifyPermissionOutcome(outcome)
   switch (kind) {
     case 'answered_here':
@@ -175,6 +180,22 @@ export function StructuredPermissionCard({
   if (isCodexPermissionRequest(request)) {
     return (
       <CodexPermissionCard
+        sessionId={sessionId}
+        pane={pane}
+        agentSession={agentSession}
+        request={request}
+        externalReceipt={externalReceipt}
+        latestEntryMs={latestEntryMs}
+        agentRunning={agentRunning}
+        onReceiptConfirmed={onReceiptConfirmed}
+        onAct={onAct}
+        onDone={onDone}
+      />
+    )
+  }
+  if (isDevinPermissionRequest(request)) {
+    return (
+      <DevinPermissionCard
         sessionId={sessionId}
         pane={pane}
         agentSession={agentSession}

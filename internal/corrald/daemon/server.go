@@ -206,10 +206,12 @@ type Server struct {
 	clientGateMu sync.Mutex
 	shuttingDown bool
 
-	connMu      sync.Mutex
-	conns       map[*Conn]struct{}
-	idleTimer   *time.Timer
-	idleStopped bool
+	connMu              sync.Mutex
+	conns               map[*Conn]struct{}
+	nextConnID          uint64
+	onGatewayDisconnect []func(*Conn)
+	idleTimer           *time.Timer
+	idleStopped         bool
 
 	sockMu  sync.Mutex
 	sockDev uint64
@@ -840,15 +842,65 @@ func (s *Server) addConn(c *Conn) {
 	s.connMu.Unlock()
 }
 
+func (s *Server) notifyGatewayDisconnect(c *Conn) {
+	if s == nil || c == nil {
+		return
+	}
+	c.disconnectOnce.Do(func() {
+		if c.IsHook() || !c.HasHello() {
+			return
+		}
+		s.connMu.Lock()
+		var cbs []func(*Conn)
+		if len(s.onGatewayDisconnect) > 0 {
+			cbs = make([]func(*Conn), len(s.onGatewayDisconnect))
+			copy(cbs, s.onGatewayDisconnect)
+		}
+		s.connMu.Unlock()
+		for _, fn := range cbs {
+			fn(c)
+		}
+	})
+}
+
 func (s *Server) removeConn(c *Conn) {
 	s.bus.Unsubscribe(c)
 	s.connMu.Lock()
 	delete(s.conns, c)
 	needIdle := len(s.conns) == 0 && !s.idleStopped
 	s.connMu.Unlock()
+	s.notifyGatewayDisconnect(c)
 	if needIdle {
 		s.armIdleTimer()
 	}
+}
+
+// OnGatewayDisconnect registers a callback invoked immediately when a gateway
+// connection that completed daemon.hello closes or encounters read EOF (P1-06, Round 3 §4).
+func (s *Server) OnGatewayDisconnect(fn func(*Conn)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.connMu.Lock()
+	s.onGatewayDisconnect = append(s.onGatewayDisconnect, fn)
+	s.connMu.Unlock()
+}
+
+// ConnectedGateways returns the number of currently active gateway clients
+// that have completed daemon.hello and whose read stream is still open (P1-06, Round 3 §4).
+func (s *Server) ConnectedGateways() int {
+	if s == nil {
+		return 0
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	n := 0
+	for c := range s.conns {
+		if !c.IsHook() && c.HasHello() && !c.IsReadClosed() {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Server) connectedCount() int {
@@ -896,18 +948,37 @@ func (s *Server) broadcastControlEvent(ev proto.Event) {
 // Conn represents one authenticated Unix socket client connection.
 type Conn struct {
 	server  *Server
+	id      uint64
 	raw     *net.UnixConn
 	peerPID int
 
-	mu           sync.Mutex
-	closed       bool
-	outCh        chan []byte
-	doneCh       chan struct{}
-	readClosedCh chan struct{}
-	gateway      string
-	user         string
-	hasHello     bool
-	isHook       bool
+	mu             sync.Mutex
+	closed         bool
+	readClosed     bool
+	outCh          chan []byte
+	doneCh         chan struct{}
+	readClosedCh   chan struct{}
+	disconnectOnce sync.Once
+	gateway        string
+	user           string
+	hasHello       bool
+	isHook         bool
+}
+
+// ID returns the daemon-unique monotonic identifier for this connection.
+func (c *Conn) ID() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.id
+}
+
+// PeerPID returns the kernel-verified SO_PEERCRED PID of the connected local peer.
+func (c *Conn) PeerPID() int {
+	if c == nil {
+		return 0
+	}
+	return c.peerPID
 }
 
 // MarkHook marks this connection as a local hook invocation rather than a
@@ -943,9 +1014,34 @@ func (c *Conn) HasHello() bool {
 	return v
 }
 
+// IsReadClosed reports whether this connection's read loop has hit EOF/error or closed.
+func (c *Conn) IsReadClosed() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	v := c.readClosed || c.closed
+	c.mu.Unlock()
+	return v
+}
+
+func (c *Conn) markReadClosed() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.readClosed = true
+	c.mu.Unlock()
+}
+
 func (s *Server) newConn(raw *net.UnixConn, peerPID int) *Conn {
+	s.connMu.Lock()
+	s.nextConnID++
+	id := s.nextConnID
+	s.connMu.Unlock()
 	return &Conn{
 		server:       s,
+		id:           id,
 		raw:          raw,
 		peerPID:      peerPID,
 		outCh:        make(chan []byte, connOutboundQueueSize),
@@ -1079,7 +1175,11 @@ func (s *Server) serveConn(ctx context.Context, c *Conn) {
 		}(reqCtx, req)
 	}
 
+	c.markReadClosed()
 	close(c.readClosedCh)
+	// Round 3 §4: Immediately invalidate gateway online eligibility and revoke
+	// pending Devin requests on EOF without waiting for slow in-flight RPCs.
+	s.notifyGatewayDisconnect(c)
 	reqWG.Wait()
 	c.Close()
 	<-writerDone

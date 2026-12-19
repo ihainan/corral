@@ -37,6 +37,7 @@ type Service struct {
 	watcher     *Watcher
 	sender      *PaneSender
 	perms       *PermissionRegistry
+	devin       *DevinAdapter
 	ocBridge    *OpenCodeBridge
 	codexBridge *CodexBridge
 
@@ -58,6 +59,7 @@ type ServiceOptions struct {
 	PermissionSubagentHoldTimeout time.Duration
 	PermissionPollInterval        time.Duration
 	OpenCodeBridgeOpts            OpenCodeBridgeOptions
+	DevinAdapterOpts              DevinAdapterOptions
 	CodexSocketPathFn             func(codexHome string) string
 }
 
@@ -163,6 +165,24 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	})
 	sender.SetPermissions(perms)
 
+	dvOpts := opts.DevinAdapterOpts
+	if dvOpts.Locator == nil {
+		dvOpts.Locator = loc
+	}
+	if dvOpts.Perms == nil {
+		dvOpts.Perms = perms
+	}
+	if dvOpts.Emit == nil {
+		dvOpts.Emit = srv.EmitToGateways
+	}
+	if dvOpts.ConnectedGateways == nil {
+		dvOpts.ConnectedGateways = srv.ConnectedGateways
+	}
+	if dvOpts.Logger == nil {
+		dvOpts.Logger = srv.Logger()
+	}
+	devinAdapter := NewDevinAdapter(dvOpts)
+
 	ocOpts := opts.OpenCodeBridgeOpts
 	if ocOpts.Perms == nil {
 		ocOpts.Perms = perms
@@ -203,6 +223,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 		watcher:     watcher,
 		sender:      sender,
 		perms:       perms,
+		devin:       devinAdapter,
 		ocBridge:    ocBridge,
 		codexBridge: codexBridge,
 		watchConns:  make(map[*daemon.Conn]*connWatchState),
@@ -219,6 +240,12 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	srv.Register(proto.MethodPermissionList, daemon.MethodOptions{}, svc.handlePermissionList)
 	srv.Register(proto.MethodPermissionDecide, daemon.MethodOptions{}, svc.handlePermissionDecide)
 	srv.Register(proto.MethodPermissionRelease, daemon.MethodOptions{}, svc.handlePermissionRelease)
+	srv.Register(proto.MethodDevinPrecheck, daemon.MethodOptions{}, svc.handleDevinPrecheck)
+	srv.Register(proto.MethodDevinRegister, daemon.MethodOptions{}, svc.handleDevinRegister)
+	srv.Register(proto.MethodDevinDelivered, daemon.MethodOptions{}, svc.handleDevinDelivered)
+	srv.Register(proto.MethodDevinPostToolUse, daemon.MethodOptions{}, svc.handleDevinPostToolUse)
+	srv.Register(proto.MethodDevinBind, daemon.MethodOptions{}, svc.handleDevinBind)
+	srv.Register(proto.MethodDevinPolicy, daemon.MethodOptions{}, svc.handleDevinPolicy)
 	srv.Register(proto.MethodCodexWatchThreads, daemon.MethodOptions{}, svc.handleCodexWatchThreads)
 
 	srv.RegisterHealthCheck("locate", svc.healthLocate)
@@ -228,6 +255,7 @@ func Register(srv *daemon.Server, opts ServiceOptions) (*Service, error) {
 	srv.RegisterHealthCheck("pane.answer", svc.healthPaneSend)
 	srv.RegisterStateProvider("agent", svc)
 	srv.RegisterCloser(svc.close)
+	srv.OnGatewayDisconnect(devinAdapter.OnGatewayDisconnect)
 
 	return svc, nil
 }
@@ -264,6 +292,9 @@ func (s *Service) close() {
 	if s.codexBridge != nil {
 		s.codexBridge.Close()
 	}
+	if s.devin != nil {
+		s.devin.Close()
+	}
 	if s.perms != nil {
 		s.perms.Close()
 	}
@@ -284,11 +315,80 @@ func (s *Service) Sender() *PaneSender { return s.sender }
 // Permissions returns the service's underlying PermissionRegistry.
 func (s *Service) Permissions() *PermissionRegistry { return s.perms }
 
+// Devin returns the service's independent DevinAdapter.
+func (s *Service) Devin() *DevinAdapter { return s.devin }
+
 // OpenCodeBridge returns the service's OpenCode 2.x permission/form bridge.
 func (s *Service) OpenCodeBridge() *OpenCodeBridge { return s.ocBridge }
 
 // CodexBridge returns the service's underlying CodexBridge.
 func (s *Service) CodexBridge() *CodexBridge { return s.codexBridge }
+
+func (s *Service) handleDevinPrecheck(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.devin == nil {
+		return proto.DevinPrecheckResult{TakeOver: false, Reason: "not_supported"}, nil
+	}
+	var p proto.DevinPrecheckParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.devin.HandlePrecheck(c, p)
+}
+
+func (s *Service) handleDevinRegister(ctx context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.devin == nil {
+		return proto.DevinRegisterResult{Action: proto.PermissionActionRelease, Reason: "not_supported"}, nil
+	}
+	var p proto.DevinRegisterParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.devin.HandleRegister(ctx, c, p)
+}
+
+func (s *Service) handleDevinDelivered(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.devin == nil {
+		return proto.DevinDeliveredResult{OK: false}, nil
+	}
+	var p proto.DevinDeliveredParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.devin.HandleDelivered(c, p)
+}
+
+func (s *Service) handleDevinPostToolUse(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.devin == nil {
+		return proto.DevinPostToolUseResult{OK: false}, nil
+	}
+	var p proto.DevinPostToolUseParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.devin.HandlePostToolUse(c, p)
+}
+
+func (s *Service) handleDevinBind(_ context.Context, _ *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.devin == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "devin adapter unavailable"}
+	}
+	var p proto.DevinBindParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.devin.HandleBind(p)
+}
+
+func (s *Service) handleDevinPolicy(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
+	if s.devin == nil {
+		return nil, &proto.RPCError{Code: proto.ErrNotSupported, Message: "devin adapter unavailable"}
+	}
+	var p proto.DevinPolicyParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &proto.RPCError{Code: proto.ErrInvalidParams, Message: err.Error()}
+	}
+	return s.devin.HandlePolicy(c, p)
+}
 
 func (s *Service) handleCodexWatchThreads(_ context.Context, c *daemon.Conn, raw json.RawMessage) (any, *proto.RPCError) {
 	var p proto.CodexWatchThreadsParams

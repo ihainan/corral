@@ -22,12 +22,14 @@ var (
 	// inside --settings JSON), replacing it with "…".
 	launchFlagTokenRE = regexp.MustCompile(`((?:^|[\s'"\\,;(&|])--?launch(?:=|(?:\\*['"])*[ \t]+)(?:\\*['"])*)([^\s'"\\,}\]]+)`)
 	launchJSONTokenRE = regexp.MustCompile(`("(?:launch_token|launchToken)"\s*:\s*")([^"]*)`)
+	launchEnvTokenRE  = regexp.MustCompile(`((?:^|[\s'"\\,;(&|])CORRAL_DEVIN_LAUNCH=(?:\\*['"])*)([^\s'"\\,;&|]+)`)
 )
 
 // redactPermLaunchTokens masks Corral permission launch tokens in process
-// command lines (both direct `-launch`/`--launch <token>` hook argv and
-// `--settings` JSON containing the inline PermissionRequest hook command)
-// before returning them to the browser or logs.
+// command lines (both direct `-launch`/`--launch <token>` hook argv,
+// `CORRAL_DEVIN_LAUNCH=<token>` shell env wrappers, and `--settings` JSON
+// containing the inline PermissionRequest hook command) before returning them
+// to the browser or logs.
 func redactPermLaunchTokens(s string) string {
 	if s == "" {
 		return s
@@ -37,6 +39,9 @@ func redactPermLaunchTokens(s string) string {
 	}
 	if strings.Contains(s, "launch_token") || strings.Contains(s, "launchToken") {
 		s = launchJSONTokenRE.ReplaceAllString(s, "${1}…")
+	}
+	if strings.Contains(s, "CORRAL_DEVIN_LAUNCH=") {
+		s = launchEnvTokenRE.ReplaceAllString(s, "${1}…")
 	}
 	return s
 }

@@ -238,6 +238,11 @@ func (s *Server) pruneReplyRefusalsOnce(parent context.Context) {
 			s.log.Warn("prune approval receipts failed", "err", err)
 		}
 	}
+	if err := s.store.PruneDevinApprovals(ctx, s.replyRefusals.now(), approvalReceiptMaxAge); err != nil {
+		if parent.Err() == nil && s.log != nil {
+			s.log.Warn("prune devin approval lifecycle failed", "err", err)
+		}
+	}
 }
 
 // shutdown stops accepting new refusal records, signals the single worker to

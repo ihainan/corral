@@ -29,10 +29,12 @@ var defaultChangelog = []ChangelogEntry{
 		Zh: []string{
 			"主机辅助进程在收到缺少窗格或工作区列表的不完整 herdr 会话快照时，会直接忽略该次异常快照并保留原有状态，避免将仍在运行的智能体误判为已退出。",
 			"主机辅助进程不再代为向 Antigravity 和 Devin 的终端发送审批菜单按键，此类审批需在终端内完成；普通对话发送与模式切换保持不变。",
+			"新增对 Devin 命令审批钩子（PermissionRequest 与 PostToolUse）的独立处理能力：仅接管由 Corral 启动且通过身份核验的 Devin 会话，网页无在线连接时立即空退，网页可提交窗口为 600 秒、辅助进程最多持有 630 秒后以空输出交还给 Devin 终端处理，在写完并关闭标准输出后单独上报送达确认，且在执行参数与审批内容不一致时立即熔断并撤销待决卡片。",
 		},
 		En: []string{
 			"When the host helper receives an incomplete herdr session snapshot missing the panes or workspaces list, it now ignores that malformed snapshot and preserves the previous state so running agents are not falsely marked as exited.",
 			"The host helper no longer sends approval-menu keys to Antigravity or Devin terminals—those approvals must be completed directly in the terminal—while normal chat input and mode switching remain unchanged.",
+			"Added dedicated handling for Devin command-approval hooks (PermissionRequest and PostToolUse): only Corral-launched Devin sessions passing identity binding checks are intercepted; requests release back to Devin's terminal with empty output immediately when no web client is online, after the 600-second web submit window closes, or at the 630-second helper hold limit; delivery confirmation is reported separately only after stdout is written and closed; and any mismatch between PostToolUse input and the approved request immediately trips the host circuit breaker and revokes pending cards.",
 		},
 	},
 	{

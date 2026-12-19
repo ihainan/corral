@@ -1,6 +1,106 @@
 import type { I18nKey } from '../i18n'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 
+export function isDevinReceipt(
+  receipt: Pick<PushApprovalReceipt, 'evidence_source' | 'verdict' | 'choice_label' | 'choice_key'> | null | undefined,
+): boolean {
+  if (!receipt) return false
+  if (receipt.evidence_source === 'devin_hook') return true
+  const v = (receipt.verdict ?? '').trim()
+  const l = (receipt.choice_label ?? '').trim()
+  const k = (receipt.choice_key ?? '').trim()
+  return (
+    v === 'input_mismatch' ||
+    l === 'input_mismatch' ||
+    k === 'input_mismatch' ||
+    v === 'rejected_web' ||
+    v === 'deny_delivered' ||
+    v === 'allow_delivered' ||
+    v === 'delivery_failed' ||
+    v === 'delivery_unknown'
+  )
+}
+
+export function devinReceiptLifecycleRank(
+  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'choice_key' | 'verdict'> | null | undefined,
+): number {
+  if (!receipt) return 0
+  const verdict = (receipt.verdict ?? '').trim()
+  const label = (receipt.choice_label ?? '').trim()
+  const key = (receipt.choice_key ?? '').trim()
+  if (verdict === 'input_mismatch' || label === 'input_mismatch' || key === 'input_mismatch') return 9
+  if (verdict === 'rejected_web' || label === 'rejected_web') return 7
+  if (
+    label === 'allow_delivered:background' ||
+    label === 'allow_delivered:completed' ||
+    label === 'allow_delivered:failed' ||
+    label.startsWith('allow_delivered:failed:') ||
+    key === 'background' ||
+    key === 'completed' ||
+    key === 'failed'
+  ) {
+    return 6
+  }
+  if (label === 'allow_delivered:unknown' || key === 'unknown') return 5
+  if (verdict === 'allow_delivered' || verdict === 'deny_delivered' || label === 'allow_delivered' || label === 'deny_delivered') {
+    return 4
+  }
+  if (verdict === 'delivery_failed' || label === 'delivery_failed') return 3
+  if (verdict === 'delivery_unknown' || label === 'delivery_unknown') return 1
+  return 0
+}
+
+export function formatDevinReceiptText(
+  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'choice_key' | 'username' | 'created_at' | 'verdict'>,
+  tr: (k: I18nKey, p?: Record<string, string | number>) => string,
+): string {
+  const verdict = (receipt.verdict ?? '').trim()
+  const label = (receipt.choice_label ?? '').trim()
+  const user = (receipt.username ?? '').trim()
+
+  // P2-09: input_mismatch ALWAYS has the highest display priority so it can
+  // never be masked by delivery_unknown, delivery_failed, or deny branches.
+  if (verdict === 'input_mismatch' || label === 'input_mismatch' || receipt.choice_key === 'input_mismatch') {
+    return tr('permHook.devin.inputMismatch')
+  }
+  if (verdict === 'delivery_failed' || label === 'delivery_failed') {
+    return tr('permHook.devin.deliveryFailed')
+  }
+  if (verdict === 'delivery_unknown' || label === 'delivery_unknown') {
+    return tr('permHook.devin.deliveryUnknown')
+  }
+  if (verdict === 'rejected_web' || label === 'rejected_web') {
+    if (user) {
+      return tr('permHook.devin.rejectedWebBy', { user })
+    }
+    return tr('permHook.devin.rejectedWeb')
+  }
+  if (verdict === 'deny_delivered' || label === 'deny_delivered') {
+    return tr('permHook.devin.denyDelivered')
+  }
+  if (verdict === 'allow_delivered' || label.startsWith('allow_delivered')) {
+    const base = tr('permHook.devin.allowDelivered')
+    if (label === 'allow_delivered:background' || receipt.choice_key === 'background') {
+      return `${base} · ${tr('permHook.devin.execBackground')}`
+    }
+    if (label === 'allow_delivered:completed' || receipt.choice_key === 'completed') {
+      return `${base} · ${tr('permHook.devin.execCompleted')}`
+    }
+    if (label.startsWith('allow_delivered:failed:')) {
+      const code = label.slice('allow_delivered:failed:'.length)
+      return `${base} · ${tr('permHook.devin.execFailedCode', { code })}`
+    }
+    if (label === 'allow_delivered:failed' || receipt.choice_key === 'failed') {
+      return `${base} · ${tr('permHook.devin.execFailed')}`
+    }
+    if (label === 'allow_delivered:unknown' || receipt.choice_key === 'unknown') {
+      return `${base} · ${tr('permHook.devin.execUnknown')}`
+    }
+    return base
+  }
+  return tr('permHook.devin.deliveryUnknown')
+}
+
 // Maximum lines shown inline on an approval card command/diff block before
 // folding with a "Show all (N lines)" toggle (C3).
 export const COMMAND_FOLD_LINES = 12
@@ -154,12 +254,15 @@ export function formatReceiptWhen(
 }
 
 export function formatReceiptText(
-  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'username' | 'created_at' | 'verdict'>,
+  receipt: Pick<PushApprovalReceipt, 'choice_label' | 'choice_key' | 'username' | 'created_at' | 'verdict' | 'evidence_source'>,
   nowMs: number,
   tr: (k: I18nKey, p?: Record<string, string | number>) => string,
   translateChoice?: (label: string) => { text: string },
   rel?: (ms: number) => string,
 ): string {
+  if (isDevinReceipt(receipt)) {
+    return formatDevinReceiptText(receipt, tr)
+  }
   const verdict = receipt.verdict?.trim().toLowerCase() ?? ''
   const raw = receipt.choice_label.trim()
   let label = raw
@@ -180,6 +283,22 @@ export function formatReceiptText(
   return tr('reply.receiptLineNoUser', { choice: label, when })
 }
 
+function shouldReplaceReceipt(existing: PushApprovalReceipt, incoming: PushApprovalReceipt): boolean {
+  const prevVer = typeof existing.receipt_version === 'number' && Number.isFinite(existing.receipt_version) ? existing.receipt_version : 0
+  const nextVer = typeof incoming.receipt_version === 'number' && Number.isFinite(incoming.receipt_version) ? incoming.receipt_version : 0
+  if (prevVer > 0 || nextVer > 0) {
+    // Round 3 §17: DB-backed monotonic revision is authoritative; equal or older
+    // revision (e.g. stale snapshot or duplicate replay) must NOT overwrite existing.
+    return nextVer > prevVer
+  }
+  if (isDevinReceipt(existing) || isDevinReceipt(incoming)) {
+    const prevRank = devinReceiptLifecycleRank(existing)
+    const nextRank = devinReceiptLifecycleRank(incoming)
+    return nextRank > prevRank
+  }
+  return true
+}
+
 export function mergeApprovalReceipts(
   prev: PushApprovalReceipt[],
   incoming: PushApprovalReceipt,
@@ -198,9 +317,26 @@ export function mergeApprovalReceipts(
     }
     return false
   })
+  if (idx >= 0 && !shouldReplaceReceipt(prev[idx], incoming)) {
+    return prev
+  }
   const next = idx >= 0 ? [...prev.slice(0, idx), incoming, ...prev.slice(idx + 1)] : [...prev, incoming]
   next.sort((a, b) => a.created_at - b.created_at || a.id - b.id)
   return next.length > maxItems ? next.slice(next.length - maxItems) : next
+}
+
+// Monotonically merges a batch of receipts (e.g. historical GET response) into
+// existing state so older snapshots never overwrite newer WS receipts (P2-09).
+export function mergeApprovalReceiptList(
+  prev: PushApprovalReceipt[],
+  incomingList: PushApprovalReceipt[],
+  maxItems: number = 30,
+): PushApprovalReceipt[] {
+  let acc = prev
+  for (const item of incomingList) {
+    acc = mergeApprovalReceipts(acc, item, maxItems)
+  }
+  return acc
 }
 
 // Strict Corral session + pane + agent_session boundary: a receipt only matches

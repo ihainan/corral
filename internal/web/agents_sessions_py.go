@@ -24,6 +24,7 @@ CMD_NAME_RE = re.compile(r'<command-name>([\s\S]*?)</command-name>')
 CMD_ARGS_RE = re.compile(r'<command-args>([\s\S]*?)</command-args>')
 BASH_IN_RE = re.compile(r'<bash-input>([\s\S]*?)</bash-input>')
 DV_REF_RE = re.compile(r'<ref_(?:file|snippet)\s+file="([^"<>\n]{1,1000})"(?:\s+lines="([0-9]{1,9}(?:-[0-9]{1,9})?)")?\s*/?>')
+CORRAL_REJECT_MARKER_RE = re.compile(r'[ \t]*\[corral:[0-9a-fA-F]{32,128}\]')
 AGY_REQ_RE = re.compile(r'<USER_REQUEST>([\s\S]*?)</USER_REQUEST>')
 AGY_META_RE = re.compile(r'<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>')
 CODEX_IMPORT_MARK = '[corral:imported]'
@@ -41,9 +42,15 @@ def norm_dir(p):
         return ''
     return p.rstrip('/') or '/'
 
+def strip_corral_reject_marker(s):
+    if not isinstance(s, str) or '[corral:' not in s:
+        return s
+    return CORRAL_REJECT_MARKER_RE.sub('', s)
+
 def clean(s, n=200):
     if not isinstance(s, str):
         return ''
+    s = strip_corral_reject_marker(s)
     s = CTRL_RE.sub(' ', s)
     s = ' '.join(s.split())
     if len(s) > n:
@@ -53,6 +60,7 @@ def clean(s, n=200):
 def clean_multiline(s, n=800):
     if not isinstance(s, str):
         return ''
+    s = strip_corral_reject_marker(s)
     s = s.replace('\r\n', '\n').replace('\r', '\n')
     s = CTRL_RE.sub(' ', s)
     s = s.strip()
@@ -425,13 +433,17 @@ def extract_devin_msg(m):
         if md.get('is_user_input') is not True:
             return None
         c = m.get('content')
-        if isinstance(c, str) and c.strip():
-            return ('user', c.strip())
+        if isinstance(c, str):
+            c = strip_corral_reject_marker(c).strip()
+            if c:
+                return ('user', c)
         return None
     if role == 'assistant':
         c = m.get('content')
-        if isinstance(c, str) and c.strip():
-            return ('assistant', dv_refs(c.strip()))
+        if isinstance(c, str):
+            c = strip_corral_reject_marker(c).strip()
+            if c:
+                return ('assistant', dv_refs(c))
     return None
 
 def build_token_byte_regexes(tokens):

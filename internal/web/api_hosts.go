@@ -870,6 +870,9 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) {
 				reachable = false
 			}
 			if s.corrald != nil && opts.RemoveCorrald {
+				if sshClient != nil {
+					s.bestEffortUninstallDevinHook(r.Context(), u.ID, h.ID, sshClient)
+				}
 				co := s.corrald.DeleteHostCleanup(r.Context(), u.ID, h.ID, u.Username, fp, h.Username, true, sshClient)
 				corraldOutcome = co
 				if co != nil && co.State == "removed" {

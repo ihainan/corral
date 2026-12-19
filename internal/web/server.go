@@ -50,6 +50,10 @@ const (
 	// Authorization: Bearer personal access tokens (no cookie, no Origin check).
 	TokenRead
 	TokenWrite
+	// TokenAdminRead and TokenAdminWrite: /api/v1/admin machine routes
+	// authenticated strictly by Bearer PAT belonging to an admin user (P1-16).
+	TokenAdminRead
+	TokenAdminWrite
 )
 
 type Route struct {
@@ -105,12 +109,20 @@ type Server struct {
 	tmuxCmds                 sync.Map                                                                  // tmux session id → *cmdProber: commands its Claude Code left running (see convo_tmux_cmds.go)
 	picks                    pendingConns                                                              // connections kept while the user picks what to open
 	hostKeyTokens            pendingHostKeys                                                           // short-lived verified host keys from test/install-key to pin on host save
-	recentTestCaps           recentTestCapsCache                                                       // short-lived verified capability results from POST /api/hosts/test (B19)
-	opening                  openSlots                                                                 // opens connecting or asking a host, per user
-	files                    *sftpPool                                                                 // shared SFTP channels of the file panel
-	rec                      *recState                                                                 // recordings being made, and their pruning
-	notifier                 *notify.Notifier                                                          // nil disables push
-	doneSettleDelay          time.Duration                                                             // quiet settle delay before sending turn-done notifications (0 uses default 5s)
+	devinHooks               devinHooks
+	devinRejectMarkers       devinRejectMarkerStore
+	devinGatewayIDOnce       sync.Once
+	devinGatewayID           string
+	devinPolicyMu            sync.Mutex
+	devinPolicyScopeLocks    map[[2]int64]*sync.Mutex
+	devinToolStatePool       devinToolStatePool
+	devinAcceptOverride      *bool
+	recentTestCaps           recentTestCapsCache // short-lived verified capability results from POST /api/hosts/test (B19)
+	opening                  openSlots           // opens connecting or asking a host, per user
+	files                    *sftpPool           // shared SFTP channels of the file panel
+	rec                      *recState           // recordings being made, and their pruning
+	notifier                 *notify.Notifier    // nil disables push
+	doneSettleDelay          time.Duration       // quiet settle delay before sending turn-done notifications (0 uses default 5s)
 	fwd                      *forwarder
 	code                     codeServers
 	vis                      visibility
@@ -590,6 +602,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/hosts/{id}/ports", SignedIn, s.apiHostPorts)
 	s.handle("GET /api/hosts/{id}/ask-hook", SignedIn, s.apiAskHook)
 	s.handle("POST /api/hosts/{id}/ask-hook", SignedIn, s.apiSetAskHook)
+	s.handle("GET /api/hosts/{id}/devin-hook", SignedIn, s.apiGetDevinHook)
+	s.handle("POST /api/hosts/{id}/devin-hook", SignedIn, s.apiSetDevinHook)
 	s.handle("GET /fwd/{id}", Public, s.handleForwardOpen)
 
 	s.handle("GET /api/hosts/{id}/code", SignedIn, s.apiCodeStatus)
@@ -649,6 +663,8 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/admin/screen-fallbacks/{hash}/export", AdminOnly, s.apiAdminExportScreenFallback)
 	s.handle("GET /api/admin/corrald", AdminOnly, s.apiAdminGetCorrald)
 	s.handle("PUT /api/admin/corrald", AdminOnly, s.apiAdminPutCorrald)
+	s.handle("GET /api/admin/devin-capabilities", AdminOnly, s.apiAdminGetDevinCapabilities)
+	s.handle("POST /api/admin/devin-capabilities/degrade", AdminOnly, s.apiAdminDegradeDevinCapabilities)
 	s.handle("GET /api/admin/security-policy", AdminOnly, s.apiAdminGetSecurityPolicy)
 	s.handle("PUT /api/admin/security-policy", AdminOnly, s.apiAdminPutSecurityPolicy)
 	s.handle("GET /api/admin/settings", AdminOnly, s.apiAdminGetSettings)
@@ -667,6 +683,9 @@ func (s *Server) registerRoutes() {
 	s.handle("GET /api/v1/sessions", TokenRead, s.apiV1ListSessions)
 	s.handle("GET /api/v1/sessions/{id}/conversation", TokenRead, s.apiV1Conversation)
 	s.handle("POST /api/v1/sessions/{id}/send", TokenWrite, s.apiV1Send)
+	// Machine-auth admin routes for cliprobe daily probes (Bearer PAT + admin role, degrade-only, P1-16).
+	s.handle("GET /api/v1/admin/devin-capabilities", TokenAdminRead, s.apiAdminGetDevinCapabilities)
+	s.handle("POST /api/v1/admin/devin-capabilities/degrade", TokenAdminWrite, s.apiAdminDegradeDevinCapabilities)
 
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	s.mux.Handle("/api/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -714,10 +733,15 @@ func (s *Server) guardRequest(access Access, h http.HandlerFunc) http.Handler {
 			h(w, r)
 			return
 		}
-		if access == TokenRead || access == TokenWrite {
+		if access == TokenRead || access == TokenWrite || access == TokenAdminRead || access == TokenAdminWrite {
 			r.Body = http.MaxBytesReader(w, r.Body, s.bodyLimit(r))
 			u, tok, ok := s.authenticateBearer(w, r, access)
 			if !ok {
+				return
+			}
+			if (access == TokenAdminRead || access == TokenAdminWrite) && u.Role != "admin" {
+				s.auditV1Denied(r, u, tok, http.StatusForbidden, "admin_required")
+				writeError(w, http.StatusForbidden, "forbidden", "admin privileges required")
 				return
 			}
 			ctx := context.WithValue(r.Context(), userKey, u)

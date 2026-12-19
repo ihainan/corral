@@ -1,4 +1,4 @@
-<!-- i18n-source: CHANGELOG.md sha256:d18829b016ed -->
+<!-- i18n-source: CHANGELOG.md sha256:17951e533a55 -->
 [English](CHANGELOG.md) | **简体中文**
 
 # 更新日志
@@ -8,6 +8,12 @@
 ## [未发布]
 
 ### 新增
+
+- **Devin 结构化命令审批（用户事前同意安装、两阶段 `corrald` 适配器、分层回执与只降不升能力准入）**：
+  - 在主机设置「工具」标签页新增「由 Corral 处理 Devin 命令审批」开关（`GET/POST /api/hosts/{id}/devin-hook`），打开前先以弹窗明确说明将修改该主机操作系统用户的 `~/.config/devin/config.json`、仅对 Corral 启动的会话生效的 `PermissionRequest` / `PostToolUse` 钩子条目（`timeout: 720`）以及移除方法；写入前重读合并并保留用户与 Orca 既有条目，采用 `0600` 临时文件、SHA-256 校验与原子重命名，配置文件无法解析时中止报错，卸载仅移除可确认属于 Corral 的条目，检测到其他可能改写输入的 `PermissionRequest` 钩子时禁用网页「允许」，且不新增 `corrald` 的 `DefaultManifest().Writes` 权限。
+  - 在 `corrald` 中新增独立的 `AgentKind=devin` 适配器，复用 `PermissionRegistry` 并实现两阶段 Unix 套接字握手（先核验最小身份元数据，确认接管资格后再传递 `tool_input`/`tool_response`）、由 `corrald` 权威持有的启动令牌/窗格/前台进程/`devin acp`/`session_id` 绑定（失效即撤销待决卡片）、至少 128 位且不落日志不入库的拒绝标记（`[corral:<marker>]`）、以钩子启动时刻起算的 `600s` 网页提交 / `630s` 注册表持有 / `660s` 钩子等待 / `720s` CLI 超时预算（超时释放与网页提交原子互斥）、无在线网页客户端时立即以空输出释放，以及在写完并关闭 `stdout` 后独立上报的交付确认事件（`permission.devin_delivered`）。
+  - 在 SQLite 中通过 `0060_devin_approval_lifecycle.sql` 将提交审计、交付状态与执行/采用结果分表存储以兼容重复、乱序和迟到事件：网页拒绝仅在只读 `sessions.db` 命中同编号 `role=tool` 且以 `Tool execution was rejected: ` 开头并含本次标记时显示「已拒绝（网页）」，否则显示「拒绝决定已送出」；网页允许显示「允许决定已送出」外加解析自 `PostToolUse` 末尾 `Exit code: N`（并与 `tool_call_state` 交叉核对，不依赖 `success` 字段）或 `Command running in background with ID: <id>` 的执行结果（执行完成 / 执行失败（退出码 N） / 已在后台启动），不归属给网页操作者；超时或释放显示「网页审批已超时，后续由 Devin 处理」且不写回执；`PostToolUse` 的 `tool_input` 与审批时不一致时标为「执行内容与审批时不同」，并熔断该主机的 Devin 网页审批能力且撤销在途卡片。
+  - 新增从 `3000.17.20` 起步的精确版本白名单与六项分项能力准入（原生编号、结构化审批、交付确认、执行结果、拒绝采用、决定采用）、只降不升的管理员与巡检降级接口（`GET /api/admin/devin-capabilities`、`POST /api/admin/devin-capabilities/degrade`）以及每日巡检脚本 `scripts/cliprobe_devin.py`，巡检结果仅可关闭退化能力，绝不自动开放新版本。
 
 - **Markdown 文件预览支持安全白名单行内 HTML。** 预览 README 或 Markdown 文件时，现可直接渲染常见 README 排版——居中 Logo 与标题（`<p align="center">`、`<div align="center">`、`<h1>`–`<h6>`）、成排徽章链接（`<a><img></a>`）、跟随 Corral 自身浅色/深色主题切换的 `<picture><source media="(prefers-color-scheme: dark)">`、`<details><summary>`、`<kbd>`、`<sub>`/`<sup>` 及常见行内格式；HTML 经纯 JS 词法与语法解析后按严格白名单直接渲染为 React 元素（不使用 `innerHTML`），相对路径图片按当前文件目录经既有文件预览接口加载，并剥离脚本、样式、嵌入元素、事件属性、行内 `style`、危险协议链接以及来源中的 `target`/`rel`。
 
