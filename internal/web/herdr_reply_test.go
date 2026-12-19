@@ -1557,10 +1557,17 @@ func TestHerdrAlertQuickReplyRefusesSwappedIdenticalInstanceOnFinalRead(t *testi
 		"Esc to cancel",
 	}, "\n")
 	hd.setScreen(pwdScreen)
+	hd.agents = []any{map[string]any{
+		"pane_id":      "w1:p1",
+		"agent":        "claude",
+		"agent_status": "blocked",
+	}}
+	hd.panes = hd.agents
 	base, id := herdrReplyEnv(t, h, admin, hd)
-	h.srv.herdrSocks.setServer(id, "k-pwd-inst", 1, func() (*herdr.Snapshot, time.Time) {
-		return &herdr.Snapshot{Panes: []herdr.Pane{{ID: "w1:p1", Agent: "claude", AgentStatus: herdr.StatusBlocked}}}, time.Now()
-	}, nil)
+	eventually(t, "herdr claude pane discovered", func() bool {
+		hp, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
+		return ok && hp.Agent == "claude" && hp.AgentStatus == herdr.StatusBlocked
+	})
 
 	dig, _ := admin.do("GET", base+"screen", nil).json()["digest"].(string)
 	me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
@@ -1618,24 +1625,29 @@ func TestHerdrAlertQuickReplyRefusesSwappedIdenticalInstanceOnFinalRead(t *testi
 
 func TestHerdrDialogRefusesStaleIdenticalClaudeInstanceAndMissingInstanceID(t *testing.T) {
 	const r4SID = "aaaaaaaa-4444-4444-8444-444444444404"
+	logPath := "/home/dev/.claude/projects/-work/" + r4SID + ".jsonl"
 	h := newHarness(t)
 	admin := h.admin()
 	hd := newFakeHerdr(t)
 	pwdScreen := "────────────────────────────────────────\nBash command\n  pwd\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"
 	hd.setScreen(pwdScreen)
+	hd.agents = []any{map[string]any{
+		"pane_id":       "w1:p1",
+		"agent":         "claude",
+		"agent_status":  "blocked",
+		"terminal_id":   "term-r4",
+		"agent_session": map[string]any{"agent": "claude", "value": r4SID},
+	}}
+	hd.panes = hd.agents
 	base, id := herdrReplyEnv(t, h, admin, hd)
-	pane := herdr.Pane{
-		ID:           "w1:p1",
-		Agent:        "claude",
-		AgentStatus:  herdr.StatusBlocked,
-		AgentSession: &herdr.AgentSessionInfo{Agent: "claude", Value: r4SID},
-	}
-	h.srv.herdrSocks.setServer(id, "review4-claude", 1, func() (*herdr.Snapshot, time.Time) {
-		return &herdr.Snapshot{Panes: []herdr.Pane{pane}}, time.Now()
-	}, nil)
+	eventually(t, "herdr claude pane discovered", func() bool {
+		hp, ok := h.srv.herdrSocks.paneOf(id, "w1:p1")
+		return ok && hp.Agent == "claude" && agentSession(hp) == r4SID
+	})
+	h.srv.herdrSocks.setLocatedProc(id, "w1:p1", 100, 200, "claude", r4SID, logPath, "term-r4", time.Now())
 	st := h.srv.convos.get(id + "\x00w1:p1")
 	st.mu.Lock()
-	st.log = "/home/dev/.claude/projects/-work/" + r4SID + ".jsonl"
+	st.log = logPath
 	st.mu.Unlock()
 
 	var next atomic.Bool

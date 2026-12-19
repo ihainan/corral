@@ -179,7 +179,8 @@ func TestHerdrSpinnerPushSuppression(t *testing.T) {
 					"id": req.ID,
 					"result": map[string]any{
 						"snapshot": map[string]any{
-							"version": "0.8.0",
+							"version":   "0.8.0",
+							"server_id": "herdr-spin-srv-1",
 							"workspaces": []map[string]any{{
 								"workspace_id": "w1",
 								"label":        st.wsLabel,
@@ -240,13 +241,16 @@ func TestHerdrSpinnerPushSuppression(t *testing.T) {
 		t.Fatal("timed out waiting for herdr events.subscribe")
 	}
 
-	// Wait for initial summary to land and drain initial agents push.
-	eventually(t, "initial herdr meta published", func() bool {
-		return strings.Contains(string(sess.CurrentMeta()), `"title":"⠂ Fix auth"`)
+	// Wait for initial summary AND ReadKeys completion to land, then drain initial agents pushes.
+	eventually(t, "initial herdr meta published with keys read", func() bool {
+		meta := string(sess.CurrentMeta())
+		return strings.Contains(meta, `"title":"⠂ Fix auth"`) &&
+			!strings.Contains(meta, `"keys_unknown":true`)
 	})
 	waitNextAgentsPush(t, rd, hostID, 2*time.Second)
-	// Drain any follow-up from ReadKeys finishing.
-	time.Sleep(150 * time.Millisecond)
+	// Wait past the 25ms CoalesceWindow so any follow-up push from ReadKeys finishing
+	// has arrived on rd.ch, then drain thoroughly.
+	time.Sleep(200 * time.Millisecond)
 	for {
 		select {
 		case <-rd.ch:
