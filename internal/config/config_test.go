@@ -754,3 +754,39 @@ func TestScreenMatchV2Config(t *testing.T) {
 		t.Fatal("invalid CORRAL_SCREEN_MATCH_V2=maybe was accepted")
 	}
 }
+
+func TestApprovalReceiptsConfig(t *testing.T) {
+	t.Setenv("CORRAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	t.Setenv("CORRAL_PUBLIC_URL", "https://ssh.example.com")
+	t.Setenv("CORRAL_APPROVAL_RECEIPTS", "")
+
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ApprovalReceipts {
+		t.Fatal("CORRAL_APPROVAL_RECEIPTS must default to off (false)")
+	}
+	if c.IsEnvSet("CORRAL_APPROVAL_RECEIPTS") {
+		t.Fatal("unset CORRAL_APPROVAL_RECEIPTS must not be marked in EnvSet")
+	}
+
+	for _, truthy := range []string{"on", "true", "1", "ON"} {
+		t.Setenv("CORRAL_APPROVAL_RECEIPTS", truthy)
+		c, err = Load()
+		if err != nil || !c.ApprovalReceipts || !c.IsEnvSet("CORRAL_APPROVAL_RECEIPTS") {
+			t.Fatalf("CORRAL_APPROVAL_RECEIPTS=%q -> (enabled=%v, envSet=%v, err=%v), want (true, true, nil)", truthy, c != nil && c.ApprovalReceipts, c != nil && c.IsEnvSet("CORRAL_APPROVAL_RECEIPTS"), err)
+		}
+	}
+	for _, falsy := range []string{"off", "false", "0", "OFF", ""} {
+		t.Setenv("CORRAL_APPROVAL_RECEIPTS", falsy)
+		c, err = Load()
+		if err != nil || c.ApprovalReceipts {
+			t.Fatalf("CORRAL_APPROVAL_RECEIPTS=%q -> (%v, %v), want (false, nil)", falsy, c != nil && c.ApprovalReceipts, err)
+		}
+	}
+	t.Setenv("CORRAL_APPROVAL_RECEIPTS", "maybe")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid CORRAL_APPROVAL_RECEIPTS=maybe was accepted")
+	}
+}

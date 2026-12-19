@@ -1221,7 +1221,7 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 		if m, ok := parseOpenCodeHorizontalMenu(rawNorm, plain); ok {
 			return m, true
 		}
-		return parseNumberedChoiceMenuAt(lines, false, false, false, true, false)
+		return parseOpenCodeNumberedMenu(lines, false)
 	}
 	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, ag == "agy"); ok {
 		return m, true
@@ -2887,6 +2887,74 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 		}, true
 	}
 	return nil, false
+}
+
+var ocFooterTokenRe = regexp.MustCompile(`(?i)^(?:↑↓|↓↑|⇆|←→|tab|space|enter|esc|ctrl\+[a-z0-9])\s+(?:select|submit|confirm|dismiss|cancel|toggle|switch|fullscreen|navigate|choose|next|back)(?:\s+\w+)?$`)
+
+func isOpenCodeKeyHintFooter(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || strings.Contains(t, "❯") {
+		return false
+	}
+	parts := ocMultiSpaceRe.Split(t, -1)
+	if len(parts) == 0 {
+		return false
+	}
+	hasSubmitOrEsc := false
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if !ocFooterTokenRe.MatchString(p) {
+			return false
+		}
+		low := strings.ToLower(p)
+		if strings.HasPrefix(low, "enter ") || strings.HasPrefix(low, "esc ") {
+			hasSubmitOrEsc = true
+		}
+	}
+	return hasSubmitOrEsc
+}
+
+// parseOpenCodeNumberedMenu parses an OpenCode numbered question/choice menu,
+// supporting OpenCode's left sidebar ("  ┃  "), compact key-hint footer
+// ("↑↓ select  enter submit  esc dismiss"), and optional trailing single path
+// footer line ("~/proj") while keeping missing-footer and stale-tail guards
+// strictly fail-closed.
+func parseOpenCodeNumberedMenu(lines []string, requireFooter bool) (*ParsedMenu, bool) {
+	if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, requireFooter); ok {
+		return m, true
+	}
+	stripped := make([]string, len(lines))
+	for i, l := range lines {
+		stripped[i] = ocLeftBarStripRe.ReplaceAllString(l, "")
+	}
+	end := len(stripped)
+	for end > 0 && strings.TrimSpace(stripped[end-1]) == "" {
+		end--
+	}
+	if end == 0 {
+		return nil, false
+	}
+	if strings.HasPrefix(strings.TrimLeft(stripped[end-1], " \t"), "╹▀") {
+		return nil, false
+	}
+	// Strip at most one trailing OpenCode path footer line (e.g. "~/proj").
+	if isOpenCodePathFooter(strings.TrimSpace(stripped[end-1])) {
+		end--
+		for end > 0 && strings.TrimSpace(stripped[end-1]) == "" {
+			end--
+		}
+		if end == 0 {
+			return nil, false
+		}
+	}
+	work := append([]string(nil), stripped[:end]...)
+	if isOpenCodeKeyHintFooter(work[end-1]) {
+		work[end-1] = "Enter to select · Esc to cancel"
+	}
+	return parseNumberedChoiceMenuAt(work, false, false, false, true, requireFooter)
 }
 
 // MenuSelectedTarget extracts the currently highlighted option's canonical

@@ -110,6 +110,24 @@ func ClassifyDialogKind(agent string, rd DialogReadiness) V2DialogKind {
 			return V2DialogNonTool
 		}
 
+	case "opencode":
+		if rd.Menu.Kind == "opencode_horizontal" {
+			return V2DialogPermission
+		}
+		if ocPermHeaderRe.MatchString(rd.Menu.Subject) {
+			return V2DialogPermission
+		}
+		actionHits := 0
+		for _, opt := range rd.Menu.Options {
+			if ocActionLabelRe.MatchString(normMenuText(opt.Label)) {
+				actionHits++
+			}
+		}
+		if actionHits >= 2 {
+			return V2DialogPermission
+		}
+		return V2DialogQuestion
+
 	default:
 		return V2DialogUnknown
 	}
@@ -711,6 +729,38 @@ func DialogStepKey(agent string, rd DialogReadiness) string {
 		}
 		return b.String()
 
+	case "opencode":
+		lines := strings.Split(rd.Menu.Subject, "\n")
+		var nonEmpty []string
+		for _, l := range lines {
+			if t := collapseStepWhitespace(l); t != "" {
+				nonEmpty = append(nonEmpty, t)
+			}
+		}
+		if len(nonEmpty) == 0 {
+			return ""
+		}
+		var b strings.Builder
+		b.WriteString("opencode_q|")
+		b.WriteString(strings.Join(nonEmpty, "\n"))
+		if isMultiSelectDialog(rd) {
+			var cs []int
+			for _, o := range rd.Menu.Options {
+				if o.Checkbox && o.Checked {
+					cs = append(cs, o.Number)
+				}
+			}
+			slices.Sort(cs)
+			b.WriteString("|checked=")
+			for i, n := range cs {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(strconv.Itoa(n))
+			}
+		}
+		return b.String()
+
 	default:
 		return ""
 	}
@@ -804,18 +854,29 @@ func ResolveDialogEnterTargetV2(agent string, rd DialogReadiness, keys []string,
 		return "", ErrMenuUnreadable
 	}
 	cur := rd.Menu.Selected
+	isHoriz := rd.Menu.Kind == "opencode_horizontal"
 	foundEnter := false
 	for _, k := range keys {
 		switch k {
 		case "pause":
 			continue
+		case "Left", "left":
+			if !isHoriz || foundEnter {
+				return "", ErrMenuUnreadable
+			}
+			cur--
+		case "Right", "right":
+			if !isHoriz || foundEnter {
+				return "", ErrMenuUnreadable
+			}
+			cur++
 		case "Up", "up":
-			if foundEnter {
+			if isHoriz || foundEnter {
 				return "", ErrMenuUnreadable
 			}
 			cur--
 		case "Down", "down":
-			if foundEnter {
+			if isHoriz || foundEnter {
 				return "", ErrMenuUnreadable
 			}
 			cur++
@@ -839,7 +900,11 @@ func ResolveDialogEnterTargetV2(agent string, rd DialogReadiness, keys []string,
 		return "", ErrMenuUnreadable
 	}
 	isCodex := strings.ToLower(strings.TrimSpace(agent)) == "codex"
-	if wc := strings.TrimSpace(wantChoice); wc != "" {
+	wc := strings.TrimSpace(wantChoice)
+	if isHoriz && wc == "" {
+		return "", ErrMenuUnreadable
+	}
+	if wc != "" {
 		if menuHasDuplicateLabels(rd.Menu) {
 			wantNum, hasNum := explicitTargetNumber(wc)
 			if !hasNum || (opt.Number > 0 && wantNum != opt.Number) {
@@ -1137,6 +1202,9 @@ func IsDialogFinalSubmitAction(agent string, rd DialogReadiness, keys []string, 
 		if isIntermediateMultiQuestionStep(agent, rd) || isMultiSelectDialog(rd) {
 			return false
 		}
+		return true
+	}
+	if len(keys) == 1 && (keys[0] == "esc" || keys[0] == "Escape") {
 		return true
 	}
 	hasEnter := false

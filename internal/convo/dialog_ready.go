@@ -80,7 +80,7 @@ func CheckDialogReady(agent, rawScreen string) DialogReadiness {
 		if m, ok := parseOpenCodeHorizontalMenu(rawNorm, plain); ok && m != nil {
 			return DialogReadiness{Ready: true, Menu: m}
 		}
-		if m, ok := parseNumberedChoiceMenuAt(lines, false, false, false, true, true); ok && m != nil {
+		if m, ok := parseOpenCodeNumberedMenu(lines, true); ok && m != nil {
 			return DialogReadiness{Ready: true, Menu: m}
 		}
 		return DialogReadiness{Ready: false, Reason: "opencode_dialog_not_ready"}
