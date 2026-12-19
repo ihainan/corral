@@ -1931,3 +1931,174 @@ func TestParseCmdScanEnvCLIAndLivePaneDedup(t *testing.T) {
 		t.Fatalf("expected agySID1 and cross-socket agySID3 (and not same-socket agySID2) in BgAgentList, got %+v", parent.BgAgentList)
 	}
 }
+
+func TestHerdrBgCmdAgentHintAndMCPPruning(t *testing.T) {
+	// 1. Display-only agent_hint detection: strictly detects agy invocations
+	// without relaxing CLI session verification or catching grep/help/mcp.
+	cases := []struct {
+		cmd  string
+		want string
+	}{
+		{"agy -p 'WP1' --model gemini-4-neon-high' < /dev/null", "agy"},
+		{"env FOO=1 timeout 300 sh -c 'agy -p WP2'", "agy"},
+		{"cd /repo && /home/u/.local/bin/agy -p 'check'", "agy"},
+		{"grep -rn agy README.md", ""},
+		{"cat agy.md", ""},
+		{"agy --help", ""},
+		{"agy models", ""},
+		{"agy mcp list", ""},
+		{"agy acp", ""},
+		{"go test ./...", ""},
+	}
+	for _, tc := range cases {
+		if got := detectBgCmdAgentHint(tc.cmd); got != tc.want {
+			t.Errorf("detectBgCmdAgentHint(%q) = %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+
+	// 2. Plain agy command without presence/log keeps AgentHint="agy" while
+	// NEVER being promoted to cliAgents (preserving strict session safety).
+	const sessID = "11111111-2222-4333-8444-555555555566"
+	out := strings.Join([]string{
+		"clock\t1700000000\t100",
+		"cmd\t201\t4000\tagy:" + sessID + "\tagy -p 'headless worker'",
+		"atask\t201\t/home/u/.gemini/antigravity-cli/brain/" + sessID + "/.system_generated/tasks/task-7.log",
+		"cmd\t202\t4100\tagy:" + sessID + "\tgo test ./internal/web",
+	}, "\n") + "\n"
+	parsed, whole := parseCmdScan(out)
+	if !whole {
+		t.Fatal("expected whole=true")
+	}
+	plain, cliAgents := splitBgCmds(parsed[sessID])
+	if len(cliAgents) != 0 {
+		t.Fatalf("unverified agy cmd must not promote to cliAgents: %+v", cliAgents)
+	}
+	if len(plain) != 2 {
+		t.Fatalf("expected 2 plain cmds, got %+v", plain)
+	}
+	if plain[0].AgentHint != "agy" || plain[0].Out != "/home/u/.gemini/antigravity-cli/brain/"+sessID+"/.system_generated/tasks/task-7.log" {
+		t.Fatalf("plain[0] = %+v, want AgentHint=agy and Out=task-7.log", plain[0])
+	}
+	if plain[1].AgentHint != "" {
+		t.Fatalf("plain[1] non-agy cmd should have empty AgentHint, got %+v", plain[1])
+	}
+
+	// 3. Real Linux /proc test: agy MCP stdio child (fd/0,1 -> pipe: without task
+	// log handle) is pruned from BgCmdList, while real task-log child is kept,
+	// AND an oversized first sibling tree (>64 PIDs) does NOT starve scanning of
+	// a later sibling tree containing a verified agy CLI subagent!
+	if runtime.GOOS != "linux" {
+		return
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	home := t.TempDir()
+	binDir := filepath.Join(home, "bin")
+	stubBin := filepath.Join(home, "stubbin")
+	taskDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", sessID, ".system_generated", "tasks")
+	const childAgySID = "99999999-aaaa-4bbb-8ccc-dddddddddd01"
+	childConvDir := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
+	childLogsDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", childAgySID, ".system_generated", "logs")
+	for _, d := range []string{binDir, stubBin, taskDir, childConvDir, childLogsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	taskLog := filepath.Join(taskDir, "task-3.log")
+	if err := os.WriteFile(taskLog, []byte("running\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	childDB := filepath.Join(childConvDir, childAgySID+".db")
+	childTranscript := filepath.Join(childLogsDir, "transcript_full.jsonl")
+	if err := os.WriteFile(childDB, []byte("sqlite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(childTranscript, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeAgyBin := filepath.Join(binDir, "agy")
+	if err := os.Symlink(sh, fakeAgyBin); err != nil {
+		t.Fatal(err)
+	}
+	// Spawn parent "agy" process with:
+	//  (a) MCP stdio child: fd/0 and fd/1 are pipes (via `cat | sh | cat`), no task log -> MUST be pruned!
+	//  (b) Real bg task #1: holds task-3.log AND spawns 66 sleeps (>64 PIDs).
+	//  (c) Real bg task #2: holds task-4.log AND runs a fake agy child holding childDB.
+	taskLog4 := filepath.Join(taskDir, "task-4.log")
+	if err := os.WriteFile(taskLog4, []byte("running\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	childAgyWrapper := filepath.Join(home, "run-child-agy")
+	if err := os.MkdirAll(filepath.Join(home, "subbin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subAgy := filepath.Join(home, "subbin", "agy")
+	if err := os.WriteFile(subAgy, []byte("#!/bin/sh\nexec 3<\""+childDB+"\"\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = childAgyWrapper
+	pidsFile := filepath.Join(home, "pids.txt")
+	parentScript := `
+export ANTIGRAVITY_AGENT=1
+export ANTIGRAVITY_CONVERSATION_ID=` + sessID + `
+# (a) MCP stdio child with pipe on fd/0 and fd/1 (no task log)
+(sleep 30 | sh -c 'echo $$ >> "$1"; sleep 30' mcp-server-playwright "$2" | sleep 30) &
+# (b) Large task #1 holding task-3.log with 66 sleep children (>64 PIDs)
+sh -c 'echo $$ >> "$1"; i=0; while [ "$i" -lt 66 ]; do sleep 30 & echo $! >> "$1"; i=$((i + 1)); done; wait' bg1 "$2" >"$3" 2>&1 </dev/null &
+# (c) Task #2 holding task-4.log launching subAgy
+sh -c 'echo $$ >> "$1"; "$2" -p "sibling-work" & echo $! >> "$1"; wait' bg2 "$2" "$5" >"$4" 2>&1 </dev/null &
+wait
+`
+	proc := exec.Command(fakeAgyBin, "-c", parentScript, "agy", pidsFile, pidsFile, taskLog, taskLog4, subAgy)
+	proc.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home}
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(pidsFile); err == nil {
+			for _, f := range strings.Fields(string(b)) {
+				if pid, err := strconv.Atoi(f); err == nil && pid > 1 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			}
+		}
+		_ = proc.Process.Kill()
+		_ = proc.Wait()
+	})
+	for i := 0; i < 60; i++ {
+		if b, err := os.ReadFile(pidsFile); err == nil && len(strings.Fields(string(b))) >= 69 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	writeStubPgrep(t, stubBin)
+	fakeProc := t.TempDir()
+	cmd := exec.Command("sh", "-c", isolateCmdScanProc(t, cmdScanCommand("s:"+sessID), fakeProc))
+	cmd.Env = isolatedCmdScanEnv(home, stubBin, proc.Process.Pid)
+	rawOut, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("cmdScanCommand failed: %v", err)
+	}
+	scanStr := string(rawOut)
+	gotMap, wholeScan, cutScan := parseCmdScanDetail(scanStr)
+	if wholeScan || !cutScan {
+		t.Fatalf("expected oversized tree to still report budgetCut=true after scanning all siblings; whole=%v cut=%v\n%s", wholeScan, cutScan, scanStr)
+	}
+	for _, c := range gotMap[sessID] {
+		if strings.Contains(c.Title, "mcp-server-playwright") {
+			t.Fatalf("MCP stdio pipe process leaked into BgCmdList: %+v", c)
+		}
+	}
+	_, gotCLIs := splitBgCmds(gotMap[sessID])
+	foundSiblingAgy := false
+	for _, a := range gotCLIs {
+		if a.Agent == "agy" && a.ID == childAgySID {
+			foundSiblingAgy = true
+		}
+	}
+	if !foundSiblingAgy {
+		t.Fatalf("per-tree PID budget failed: sibling sub-agy (%s) was starved by earlier >64-PID tree; gotCLIs=%+v\nraw:\n%s", childAgySID, gotCLIs, scanStr)
+	}
+}

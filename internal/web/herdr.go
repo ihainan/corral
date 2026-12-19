@@ -3202,9 +3202,11 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		}
 		bg.decorate(&told)
 		cmds.decorate(&told)
+		rounds.preserveUnreadDoneWithBg(&told)
 		chimes.decorate(&told)
 		titles.decorate(&told)
 		agyTitles.decorate(&told)
+		s.decorateAgyCachedModel(sess, &told)
 		lineage.decorate(&told)
 		waitKinds.decorate(&told)
 		s.agentWorktrees.decorateWorkspaces(sess.OwnerID, sess.HostID, told.Workspaces)
@@ -3363,6 +3365,44 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			if isAgyAgent(tr.Pane.Agent) && (tr.To == herdr.StatusWorking || tr.To == herdr.StatusDone || tr.To == herdr.StatusIdle) {
 				agyTitles.nudge(tr.Pane.ID)
 			}
+			if isAgyAgent(tr.Pane.Agent) {
+				switch tr.To {
+				case herdr.StatusGone:
+					waitKinds.clearOverrideBlocked(tr.Pane.ID)
+				case herdr.StatusDone, herdr.StatusIdle:
+					if tr.From == herdr.StatusWorking || tr.From == herdr.StatusBlocked {
+						pane := tr.Pane
+						wsName := tr.Workspace
+						fromSt := tr.From
+						roundN := r.n
+						go func() {
+							screen, ok := s.probeAgyScreen(ctx, sess, pane.ID)
+							if !ok {
+								return
+							}
+							if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
+								return
+							}
+							if waits, kind, _ := classifyAgyBgWait(screen); waits {
+								had := waitKinds.hasOverrideBlocked(pane.ID)
+								waitKinds.setOverrideBlocked(pane.ID, kind)
+								if !had {
+									bp := pane
+									bp.AgentStatus = herdr.StatusBlocked
+									s.onHerdrTransition(sess, h, herdr.Transition{
+										Pane:      bp,
+										Workspace: wsName,
+										From:      fromSt,
+										To:        herdr.StatusBlocked,
+									})
+								}
+								return
+							}
+							waitKinds.clearOverrideBlocked(pane.ID)
+						}()
+					}
+				}
+			}
 			if isDevinAgent(tr.Pane.Agent) {
 				switch tr.To {
 				case herdr.StatusWorking, herdr.StatusGone:
@@ -3433,14 +3473,16 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 	w.ServerName = name
 	w.Log = s.log
 	go s.recheckSeen(ctx, sess, rounds, w.Latest) // (see recheck)
-	// Fast Devin 3000.16+ approval prober: herdr leaves Devin in StatusWorking
-	// (~15-20s) while Devin sits on a new approval menu. Probing working Devin
-	// panes every 2s over the local herdr Unix socket (~1ms, zero SSH execs)
-	// surfaces the approval card and push alert within seconds without relaxing
-	// any reply verification.
+	// Fast Devin 3000.16+ & Antigravity CLI (agy) background approval/question
+	// prober: herdr may leave Devin or agy in StatusWorking/StatusIdle while an
+	// unfocused pane is blocked on a confirmation menu or ask_question prompt.
+	// Probing over the local herdr Unix socket (~1ms, zero SSH execs) flips the
+	// pane to StatusBlocked and fires deduplicated browser/push alerts right away.
 	go func() {
 		tick := time.NewTicker(2 * time.Second)
 		defer tick.Stop()
+		agyNotifiedSig := map[string]string{}
+		agyIdleLastProbe := map[string]time.Time{}
 		for {
 			select {
 			case <-ctx.Done():
@@ -3456,38 +3498,104 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 				wsLabels[ws.ID] = ws.Label
 			}
 			seenDevin := map[string]bool{}
+			seenAgy := map[string]bool{}
+			now := time.Now()
 			for _, list := range [][]herdr.Pane{snap.Agents, snap.Panes} {
 				for _, p := range list {
-					if !isDevinAgent(p.Agent) || seenDevin[p.ID] {
+					if isDevinAgent(p.Agent) {
+						if seenDevin[p.ID] {
+							continue
+						}
+						seenDevin[p.ID] = true
+						hadOverride := waitKinds.hasOverrideBlocked(p.ID)
+						if p.AgentStatus != herdr.StatusWorking && !hadOverride {
+							continue
+						}
+						parsed, _, ok := s.probeDevinScreen(ctx, sess, p.ID)
+						if !ok {
+							continue
+						}
+						if parsed.State == convo.DevinStateApproval && parsed.Approval != nil {
+							if !hadOverride {
+								waitKinds.setOverrideBlocked(p.ID, waitKindApprove)
+								bp := p
+								bp.AgentStatus = herdr.StatusBlocked
+								if title := convo.DevinApprovalSummary(parsed.Approval); title != "" {
+									bp.Title = title
+								}
+								s.onHerdrTransition(sess, h, herdr.Transition{
+									Pane:      bp,
+									Workspace: wsLabels[p.WorkspaceID],
+									From:      herdr.StatusWorking,
+									To:        herdr.StatusBlocked,
+								})
+							}
+						} else if hadOverride {
+							waitKinds.clearOverrideBlocked(p.ID)
+						}
 						continue
 					}
-					seenDevin[p.ID] = true
+					if !isAgyAgent(p.Agent) || seenAgy[p.ID] {
+						continue
+					}
+					seenAgy[p.ID] = true
 					hadOverride := waitKinds.hasOverrideBlocked(p.ID)
-					if p.AgentStatus != herdr.StatusWorking && !hadOverride {
+					if p.AgentStatus == herdr.StatusBlocked {
+						if hadOverride {
+							waitKinds.clearOverrideBlocked(p.ID)
+						}
+						delete(agyNotifiedSig, p.ID)
 						continue
 					}
-					parsed, _, ok := s.probeDevinScreen(ctx, sess, p.ID)
+					needProbe := p.AgentStatus == herdr.StatusWorking || hadOverride
+					if !needProbe && (p.AgentStatus == herdr.StatusDone || p.AgentStatus == herdr.StatusIdle) {
+						if lastProbe, ok := agyIdleLastProbe[p.ID]; !ok || now.Sub(lastProbe) >= 10*time.Second {
+							needProbe = true
+							agyIdleLastProbe[p.ID] = now
+						}
+					}
+					if !needProbe {
+						continue
+					}
+					screen, ok := s.probeAgyScreen(ctx, sess, p.ID)
 					if !ok {
 						continue
 					}
-					if parsed.State == convo.DevinStateApproval && parsed.Approval != nil {
-						if !hadOverride {
-							waitKinds.setOverrideBlocked(p.ID, waitKindApprove)
+					if waits, kind, sig := classifyAgyBgWait(screen); waits {
+						waitKinds.setOverrideBlocked(p.ID, kind)
+						if !hadOverride || agyNotifiedSig[p.ID] != sig {
+							agyNotifiedSig[p.ID] = sig
 							bp := p
 							bp.AgentStatus = herdr.StatusBlocked
-							if title := convo.DevinApprovalSummary(parsed.Approval); title != "" {
-								bp.Title = title
-							}
 							s.onHerdrTransition(sess, h, herdr.Transition{
 								Pane:      bp,
 								Workspace: wsLabels[p.WorkspaceID],
-								From:      herdr.StatusWorking,
+								From:      p.AgentStatus,
 								To:        herdr.StatusBlocked,
 							})
 						}
 					} else if hadOverride {
 						waitKinds.clearOverrideBlocked(p.ID)
+						delete(agyNotifiedSig, p.ID)
+						s.onHerdrTransition(sess, h, herdr.Transition{
+							Pane:      p,
+							Workspace: wsLabels[p.WorkspaceID],
+							From:      herdr.StatusBlocked,
+							To:        p.AgentStatus,
+						})
+					} else {
+						delete(agyNotifiedSig, p.ID)
 					}
+				}
+			}
+			for id := range agyNotifiedSig {
+				if !seenAgy[id] {
+					delete(agyNotifiedSig, id)
+				}
+			}
+			for id := range agyIdleLastProbe {
+				if !seenAgy[id] {
+					delete(agyIdleLastProbe, id)
 				}
 			}
 		}
@@ -3897,7 +4005,7 @@ func paneScreenCutFor(ctx context.Context, c *herdr.Client, pane string, agy boo
 
 func paneScreenFullFor(ctx context.Context, c *herdr.Client, pane string, agy bool) (full, text, digest string, cut bool, err error) {
 	if agy {
-		full, err = c.ReadPaneSource(ctx, pane, "recent", 60)
+		full, err = c.ReadPaneSource(ctx, pane, "recent", 90)
 		if err != nil {
 			full, err = c.ReadPane(ctx, pane, 0)
 		}
@@ -4856,4 +4964,151 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	_ = reader.Close()
 	refReason = errCodeApprovalTerminalOnly
 	writeApprovalTerminalOnly(w)
+}
+
+var (
+	agyActiveItemsStripRe = regexp.MustCompile(`(?i)^[ \t]*(?:[·•▸►▶●○◌⏳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:\d+\s+(?:background|running|active)\b|background\s+tasks?\b|running\s+background\b|active\s+tasks?\b|ctrl\+b\b|shift\+tab\b|\?\s+for\s+shortcuts\b)`)
+	agyFooterStatusBarRe  = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|\besc\s+to\s+cancel\b|\bpress\s+up\s+to\s+edit\s+queued\b`)
+)
+
+// probeAgyScreen reads an Antigravity CLI herdr pane's recent tail (90 lines)
+// directly over the herdr Unix socket without spawning SSH commands.
+func (s *Server) probeAgyScreen(ctx context.Context, sess *term.Session, pane string) (string, bool) {
+	if s == nil || sess == nil || sess.Client() == nil || pane == "" || sess.CurrentPersistence() != "herdr" {
+		return "", false
+	}
+	socket := s.herdrSocks.get(sess.ID)
+	if socket == "" {
+		return "", false
+	}
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	c, err := herdrDialWaitFn(rctx, sess.Client(), socket, 2*time.Second)
+	if err != nil {
+		return "", false
+	}
+	screen, err := c.ReadPaneSource(rctx, pane, "recent", 90)
+	_ = c.Close()
+	if err != nil {
+		c2, derr := herdrDialWaitFn(rctx, sess.Client(), socket, 2*time.Second)
+		if derr != nil {
+			return "", false
+		}
+		screen, err = c2.ReadPane(rctx, pane, 0)
+		_ = c2.Close()
+		if err != nil {
+			return "", false
+		}
+	}
+	return screen, true
+}
+
+// classifyAgyBgWait determines whether an unfocused Antigravity CLI pane is
+// actively waiting on a permission confirmation, trust dialog, or ask_question
+// prompt. It anchors strictly to the bottom of the screen, skips any trailing
+// ActiveItemsModel / footer status strips (up to 6 non-blank lines), and
+// inspects only the immediately adjacent 12 non-blank lines so stale scrollback
+// never triggers false waiting alerts.
+func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) {
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	if _, _, ok := agyBoxBounds(lines); ok {
+		return false, "", ""
+	}
+	// Walk bottom-up, skipping at most 6 trailing ActiveItemsModel / status bar
+	// / horizontal rule lines so a background-task strip beneath an approval or
+	// question prompt does not mask it, while stale scrollback stays excluded.
+	end := len(lines) - 1
+	skipped := 0
+	for end >= 0 && skipped < 6 {
+		t := strings.TrimSpace(lines[end])
+		if t == "" {
+			end--
+			continue
+		}
+		if agyRule.MatchString(lines[end]) || agyActiveItemsStripRe.MatchString(t) || agyFooterStatusBarRe.MatchString(t) {
+			end--
+			skipped++
+			continue
+		}
+		break
+	}
+	var tailRev []string
+	for i := end; i >= 0 && len(tailRev) < 12; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		tailRev = append(tailRev, strings.TrimRight(lines[i], " \t"))
+	}
+	if len(tailRev) == 0 {
+		return false, "", ""
+	}
+	for l, r := 0, len(tailRev)-1; l < r; l, r = l+1, r-1 {
+		tailRev[l], tailRev[r] = tailRev[r], tailRev[l]
+	}
+	foot := strings.Join(tailRev, "\n")
+
+	matched := false
+	isApprove := false
+	isQuestion := false
+	for _, w := range agyAsking {
+		if strings.Contains(foot, w) {
+			matched = true
+			switch w {
+			case "Requesting permission for:", "Run this command?", "Do you trust the contents of this project?", "tab Amend", "ctrl+r Review":
+				isApprove = true
+			case "esc Skip", "enter Confirm":
+				isQuestion = true
+			}
+		}
+	}
+	if agyQuestionHeaderRe.MatchString(foot) {
+		matched = true
+		isQuestion = true
+	}
+	if agyChoiceCursorRe.MatchString(foot) {
+		matched = true
+	}
+	if !matched {
+		return false, "", ""
+	}
+	if isQuestion && !isApprove {
+		kind = waitKindQuestion
+	} else {
+		kind = waitKindApprove
+	}
+	sum := sha256.Sum256([]byte(string(kind) + "\n" + foot))
+	return true, kind, hex.EncodeToString(sum[:8])
+}
+
+// decorateAgyCachedModel fills herdrAgent.Model for Antigravity panes from
+// cached conversation state when agyTitler has not scanned the model yet.
+func (s *Server) decorateAgyCachedModel(sess *term.Session, sum *herdrSummary) {
+	if s == nil || sess == nil || sum == nil {
+		return
+	}
+	for i := range sum.Workspaces {
+		for j := range sum.Workspaces[i].Agents {
+			ag := &sum.Workspaces[i].Agents[j]
+			if ag.Exited || ag.Model != "" || !isAgyAgent(ag.Agent) {
+				continue
+			}
+			st := s.peekConvoStateForPane(sess, ag.PaneID)
+			if st == nil {
+				continue
+			}
+			st.mu.Lock()
+			var m string
+			if st.agent == "agy" && st.parser != nil && st.bind != nil && st.bind.Pane == ag.PaneID {
+				sidOK := ag.Session == "" || st.bind.Session == "" || strings.EqualFold(ag.Session, st.bind.Session)
+				if sidOK {
+					m = cleanAgyModelID(st.parser.Meta().Model)
+				}
+			}
+			st.mu.Unlock()
+			if m != "" {
+				ag.Model = m
+			}
+		}
+	}
 }

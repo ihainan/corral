@@ -53,6 +53,7 @@ export interface RunningTaskLike {
   output?: string
   output_cut?: boolean
   agent?: string
+  agent_hint?: string
   task?: string
 }
 
@@ -2019,6 +2020,90 @@ export function resolveAgentDisplayStatus(input: AgentMarkInput): AgentDisplaySt
   return { primary: 'unknown', mark: '', hasBg: false, bgStale: false }
 }
 
+export type UnreadDoneBgMode =
+  | 'none'
+  | 'subagent_waiting'
+  | 'unread_done_with_bg_cmds'
+  | 'read_bg_only'
+
+export interface UnreadDoneBgState {
+  mode: UnreadDoneBgMode
+  /** True when the sidebar row should display the green unread completion dot. */
+  showUnreadDoneDot: boolean
+  /** Count shown in the background task badge (0 when no running bg tasks). */
+  bgBadgeCount: number
+  /** Running subagent count (native + CLI) awaiting parent wakeup/aggregation. */
+  subagentCount: number
+  /** Independent running background command count. */
+  bgCmdCount: number
+}
+
+// Distinguishes:
+//  - `subagent_waiting`: native/CLI subagents are running while the parent
+//    awaits wakeup to aggregate results;
+//  - `unread_done_with_bg_cmds`: the main turn already produced an unread final
+//    reply (`status === 'done'`, not failed/stale) while only independent
+//    background commands keep running -> show BOTH green unread dot AND bg count
+//    badge;
+//  - `read_bg_only`: the user opened/read the reply (`status === 'idle'`) while
+//    background tasks continue -> green dot clears, bg count badge stays.
+export function resolveUnreadDoneBgState(
+  input: AgentMarkInput & {
+    bgN?: number
+    cmds?: { n?: number; list?: readonly { task?: string }[]; tasks?: readonly string[] }
+    tasks?: readonly { kind: string; id?: string; agent?: string; task?: string; live?: boolean }[]
+  },
+): UnreadDoneBgState {
+  const d = resolveAgentDisplayStatus(input)
+  if (d.primary === 'unknown' || d.bgStale) {
+    return { mode: 'none', showUnreadDoneDot: false, bgBadgeCount: 0, subagentCount: 0, bgCmdCount: 0 }
+  }
+  const counts = countBgWork({
+    bgN: input.bg === 'running' ? Math.max(1, input.bgN ?? 0) : input.bgN,
+    cmds: typeof input.cmds === 'object' ? input.cmds : undefined,
+    tasks: input.tasks,
+    bgOverflow: input.bgOverflow,
+  })
+  const hasSubagents = input.bg === 'running' || counts.agents > 0
+  if (d.primary === 'done') {
+    if (hasSubagents) {
+      return {
+        mode: 'subagent_waiting',
+        showUnreadDoneDot: true,
+        bgBadgeCount: counts.total,
+        subagentCount: counts.agents,
+        bgCmdCount: counts.cmds,
+      }
+    }
+    if (counts.cmds > 0) {
+      return {
+        mode: 'unread_done_with_bg_cmds',
+        showUnreadDoneDot: true,
+        bgBadgeCount: counts.cmds,
+        subagentCount: 0,
+        bgCmdCount: counts.cmds,
+      }
+    }
+    return { mode: 'none', showUnreadDoneDot: true, bgBadgeCount: 0, subagentCount: 0, bgCmdCount: 0 }
+  }
+  if (d.primary === 'bg' && counts.total > 0) {
+    return {
+      mode: 'read_bg_only',
+      showUnreadDoneDot: false,
+      bgBadgeCount: counts.total,
+      subagentCount: counts.agents,
+      bgCmdCount: counts.cmds,
+    }
+  }
+  return {
+    mode: hasSubagents ? 'subagent_waiting' : 'none',
+    showUnreadDoneDot: false,
+    bgBadgeCount: counts.total,
+    subagentCount: counts.agents,
+    bgCmdCount: counts.cmds,
+  }
+}
+
 export function agentStatusMark(input: AgentMarkInput): AgentStatusMark {
   return resolveAgentDisplayStatus(input).mark
 }
@@ -2489,7 +2574,7 @@ export interface HerdrSummaryFingerprintInput {
   threadTitle?: string
   bgCmds?: number
   bgCmdTasks?: readonly string[]
-  bgCmdList?: readonly { task?: string; title?: string; desc?: string; since?: number; out?: string }[]
+  bgCmdList?: readonly { task?: string; title?: string; desc?: string; since?: number; out?: string; agent_hint?: string }[]
   bgAgentList?: readonly { id?: string; what?: string; since?: number; agent?: string; task?: string; cmd?: string }[]
 }
 
@@ -2519,7 +2604,7 @@ export function herdrSummaryFingerprint(input: HerdrSummaryFingerprintInput): st
     input.bgCmds ?? 0,
     input.bgCmdTasks ? [...input.bgCmdTasks] : [],
     input.bgCmdList
-      ? input.bgCmdList.map((c) => [c.task ?? '', c.title ?? '', c.desc ?? '', c.since ?? 0, c.out ?? ''])
+      ? input.bgCmdList.map((c) => [c.task ?? '', c.title ?? '', c.desc ?? '', c.since ?? 0, c.out ?? '', c.agent_hint ?? ''])
       : [],
     input.bgAgentList
       ? input.bgAgentList.map((x) => [x.id ?? '', x.what ?? '', x.since ?? 0, x.agent ?? '', x.task ?? '', x.cmd ?? ''])
@@ -2677,6 +2762,7 @@ export interface KeptConvoOverlayLike {
   agentStatus?: 'busy' | 'idle' | 'waiting'
   waitingFor?: string
   title?: string
+  model?: string
   running?: RunningTaskLike[]
   endedCmds?: EndedCmdLike[]
   workingSince?: number
@@ -2712,6 +2798,7 @@ export interface HerdrKeptOverlayResult {
   convoRunning?: RunningTaskLike[]
   endedCmds?: EndedCmdLike[]
   cachedTitle?: string
+  cachedModel?: string
 }
 
 // Single unified monotonic-generation cache overlay for herdr rows (zero
@@ -2753,5 +2840,80 @@ export function resolveHerdrKeptOverlay(input: HerdrKeptOverlayInput): HerdrKept
     convoRunning: kept.available ? kept.running : undefined,
     endedCmds: kept.endedCmds,
     cachedTitle: kept.title || undefined,
+    cachedModel: kept.model || undefined,
+  }
+}
+
+// Live status reported directly by a currently mounted, active AgentChat pane.
+// Feeds ONLY real-time working/waiting status and model into the matching
+// sidebar row without relaxing resolveHerdrKeptOverlay's strict herdrGen check
+// (so finished background tasks never resurrect across herdrGen bumps).
+export interface ActivePaneLiveStatus {
+  paneId: string
+  session?: string
+  pid?: number
+  start?: number
+  agent?: string
+  agentStatus?: 'busy' | 'idle' | 'waiting'
+  waitingFor?: string
+  workingSince?: number
+  model?: string
+}
+
+export interface AppliedActivePaneLiveStatus {
+  convoLive: boolean
+  convoAgent?: string
+  convoStatus?: 'busy' | 'idle' | 'waiting'
+  convoWaitingFor?: string
+  convoWorkingSince?: number
+  liveModel?: string
+}
+
+export function applyActivePaneLiveStatus(opts: {
+  herdr: {
+    paneId: string
+    session?: string
+    lost?: boolean
+    reconnecting?: boolean
+  }
+  overlay: HerdrKeptOverlayResult
+  keptBind?: WorkingSinceBindLike
+  live?: ActivePaneLiveStatus | null
+}): AppliedActivePaneLiveStatus {
+  const { herdr, overlay, keptBind, live } = opts
+  const base: AppliedActivePaneLiveStatus = {
+    convoLive: overlay.convoLive,
+    convoAgent: overlay.convoAgent,
+    convoStatus: overlay.convoStatus,
+    convoWaitingFor: overlay.convoWaitingFor,
+    convoWorkingSince: overlay.convoWorkingSince,
+    liveModel: overlay.cachedModel,
+  }
+  if (herdr.lost || herdr.reconnecting || !live) return base
+  if (!live.paneId || live.paneId !== herdr.paneId) return base
+  // Strict session identity match: when herdr reports a session, live must
+  // match it exactly (empty live.session is rejected when herdr.session is set).
+  if (herdr.session) {
+    if (!live.session || live.session !== herdr.session) return base
+  }
+  // When both overlay/kept and live have PIDs, require exact process match.
+  if (overlay.usable && keptBind?.pid && live.pid) {
+    if (keptBind.pid !== live.pid) return base
+    if (keptBind.start && live.start && keptBind.start !== live.start) return base
+  }
+  const liveModel = live.model || base.liveModel
+  if (live.agentStatus === 'busy' || live.agentStatus === 'waiting') {
+    return {
+      convoLive: true,
+      convoAgent: live.agent ?? base.convoAgent,
+      convoStatus: live.agentStatus,
+      convoWaitingFor: live.agentStatus === 'waiting' ? live.waitingFor : undefined,
+      convoWorkingSince: live.workingSince ?? base.convoWorkingSince,
+      liveModel,
+    }
+  }
+  return {
+    ...base,
+    liveModel,
   }
 }

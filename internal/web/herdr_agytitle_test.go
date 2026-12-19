@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -331,5 +332,175 @@ func TestAgyTitlerSeedBySIDOnRestart(t *testing.T) {
 	at.decorate(&sum)
 	if got := sum.Workspaces[0].Agents[0].ThreadTitle; got != "执行任务4 Gateway 102" {
 		t.Fatalf("expected immediate 0ms SQLite seed on restart, got %q", got)
+	}
+}
+
+func TestHerdrAgyTitleModelHoverForBareAndCustomPanes(t *testing.T) {
+	poked := make(chan struct{}, 8)
+	at := newAgyTitler(
+		func(ctx context.Context) (map[string]agyPaneTitleInfo, error) {
+			return map[string]agyPaneTitleInfo{
+				"w1:p1": {
+					Pane:   "w1:p1",
+					SID:    "11111111-2222-4333-8444-555555555501",
+					Recent: []string{"排查后台过滤"},
+					Model:  "gemini-4-neon-high",
+				},
+				"w1:p2": {
+					Pane:   "w1:p2",
+					SID:    "11111111-2222-4333-8444-555555555502",
+					Recent: []string{"自定义标题窗格"},
+					Model:  "gemini-4-carbon-medium",
+				},
+			}, nil
+		},
+		func(ctx context.Context, _ string, info agyPaneTitleInfo) (string, bool) {
+			return agyFallbackTitle(info), false
+		},
+		nil,
+	)
+	at.setPoke(func() {
+		select {
+		case poked <- struct{}{}:
+		default:
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		at.run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	makeSum := func() herdrSummary {
+		return herdrSummary{
+			Workspaces: []herdrWorkspace{{
+				ID: "w1",
+				Agents: []herdrAgent{
+					{PaneID: "w1:p1", Agent: "agy", Title: "agy", BareTitle: true},
+					{PaneID: "w1:p2", Agent: "agy", Title: "My Custom Title", BareTitle: false},
+				},
+			}},
+		}
+	}
+	sum := makeSum()
+	at.track(&sum)
+	select {
+	case <-poked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for agyTitler model scan")
+	}
+	sum2 := makeSum()
+	at.decorate(&sum2)
+	a1, a2 := sum2.Workspaces[0].Agents[0], sum2.Workspaces[0].Agents[1]
+	if a1.Model != "gemini-4-neon-high" || a1.ThreadTitle != "排查后台过滤" {
+		t.Fatalf("bare pane decorated = %+v, want model + thread title", a1)
+	}
+	if a2.Model != "gemini-4-carbon-medium" || a2.ThreadTitle != "" {
+		t.Fatalf("custom-titled pane decorated = %+v, want model populated without overriding custom title", a2)
+	}
+}
+
+func TestHerdrSeenPreserveUnreadDoneWithBg(t *testing.T) {
+	r := newSeenRounds(nil, nil)
+	r.changed("w1:p1", "done", "s1")
+	sumDone := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: "done", Session: "s1"}},
+	}}}
+	r.number(&sumDone, false)
+	doneRound := sumDone.Workspaces[0].Agents[0].Round
+	if doneRound <= 0 {
+		t.Fatalf("expected non-zero round, got %d", doneRound)
+	}
+
+	// Pane flickers to idle while independent bg commands are still running (Bg == "", BgCmds == 2).
+	sumIdleBg := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: "idle", Session: "s1", BgCmds: 2}},
+	}}}
+	r.number(&sumIdleBg, false)
+	told := r.withSeen(sumIdleBg)
+	r.preserveUnreadDoneWithBg(&told)
+	if got := told.Workspaces[0].Agents[0]; got.Status != "done" || got.Round != doneRound {
+		t.Fatalf("expected unread done preserved with independent bg cmds, got %+v", got)
+	}
+
+	// Subagent-waiting turn (Bg == "running") must NOT be forcibly flipped from idle.
+	sumSubWaiting := herdrSummary{Workspaces: []herdrWorkspace{{
+		ID:     "w1",
+		Agents: []herdrAgent{{PaneID: "w1:p1", Agent: "agy", Status: "idle", Session: "s1", Bg: bgRunning, BgCmds: 1}},
+	}}}
+	toldSub := r.withSeen(sumSubWaiting)
+	r.preserveUnreadDoneWithBg(&toldSub)
+	if got := toldSub.Workspaces[0].Agents[0]; got.Status != "idle" {
+		t.Fatalf("subagent-waiting turn must stay idle, got %+v", got)
+	}
+
+	// User opens and marks the unread done round seen -> green dot clears while bg cmds persist.
+	ok, err := r.markSeen("w1:p1", doneRound, "s1")
+	if err != nil || !ok {
+		t.Fatalf("markSeen(%d) failed: ok=%v err=%v", doneRound, ok, err)
+	}
+	toldAfterSeen := r.withSeen(sumIdleBg)
+	r.preserveUnreadDoneWithBg(&toldAfterSeen)
+	if got := toldAfterSeen.Workspaces[0].Agents[0]; got.Status != "idle" || got.BgCmds != 2 {
+		t.Fatalf("after markSeen expected status=idle with BgCmds=2 retained, got %+v", got)
+	}
+}
+
+func TestHerdrAgyBgWaitClassify(t *testing.T) {
+	// 1. Permission prompt with trailing ActiveItemsModel background strip -> waitKindApprove.
+	approveScreen := strings.Join([]string{
+		"Requesting permission for: run_command",
+		"Run this command?",
+		"  > 1. Yes, run command",
+		"    2. No",
+		"↑/↓ Navigate · enter Confirm · tab Amend",
+		"────────────────────────────────────────",
+		"· 2 background tasks running",
+	}, "\n")
+	waits, kind, sig1 := classifyAgyBgWait(approveScreen)
+	if !waits || kind != waitKindApprove || sig1 == "" {
+		t.Fatalf("approveScreen: waits=%v kind=%q sig=%q, want true/approve/non-empty", waits, kind, sig1)
+	}
+
+	// 2. ask_question prompt -> waitKindQuestion and distinct dedup signature.
+	askScreen := strings.Join([]string{
+		"Question 1/2",
+		"Which deploy target should we use?",
+		"  > 1. Staging",
+		"    2. Production",
+		"↑/↓ Navigate · enter Confirm · esc Skip",
+	}, "\n")
+	waits2, kind2, sig2 := classifyAgyBgWait(askScreen)
+	if !waits2 || kind2 != waitKindQuestion || sig2 == "" || sig2 == sig1 {
+		t.Fatalf("askScreen: waits=%v kind=%q sig=%q (sig1=%q)", waits2, kind2, sig2, sig1)
+	}
+
+	// 3. Stale approval in old scrollback far above normal working output -> MUST NOT false-positive.
+	var staleLines []string
+	staleLines = append(staleLines, "Requesting permission for: old_command", "Run this command?", "> 1. Yes")
+	for i := 0; i < 20; i++ {
+		staleLines = append(staleLines, "Compiling module ...")
+	}
+	if w, _, _ := classifyAgyBgWait(strings.Join(staleLines, "\n")); w {
+		t.Fatal("stale scrollback approval must not trigger waiting")
+	}
+
+	// 4. Normal input box visible -> MUST NOT trigger waiting.
+	boxedScreen := strings.Join([]string{
+		"Requesting permission for: previous_turn",
+		"────────────────────────",
+		"> Auto mode: Type a message",
+		"────────────────────────",
+		"auto · Gemini Neon",
+	}, "\n")
+	if w, _, _ := classifyAgyBgWait(boxedScreen); w {
+		t.Fatal("visible input box must not trigger waiting")
 	}
 }

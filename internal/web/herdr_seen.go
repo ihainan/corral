@@ -95,6 +95,12 @@ type seenRounds struct {
 	// via agent_seen.unread = 1 so it survives reload/reconnect and syncs across
 	// devices until opened again or a new working/blocked turn begins).
 	unread map[string]int64
+	// unseenDone: pane → latest unread StatusDone round in this watcher that
+	// has not been seen, suppressed, or followed by a new working/blocked turn.
+	// Used by preserveUnreadDoneWithBg so an unread finished main turn with
+	// independent background commands still shows the green unread dot alongside
+	// the background count badge even if herdr flickers to StatusIdle.
+	unseenDone map[string]seenRound
 	// ver: pane → highest monotonic seen/unread write version accepted so far.
 	// Out-of-order concurrent markSeen/markUnread completions with an older
 	// version are ignored in memory (and rejected by SQLite WHERE excluded.version > version).
@@ -299,6 +305,10 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 		delete(r.interrupted, pane)
 		delete(r.suppressUntil, pane)
 		delete(r.unread, pane)
+		delete(r.unseenDone, pane)
+	}
+	if sessionSwitched {
+		delete(r.unseenDone, pane)
 	}
 	if status == herdr.StatusIdle {
 		if arm, armed := r.suppressUntil[pane]; armed {
@@ -332,6 +342,12 @@ func (r *seenRounds) next(pane, status, session, mark string) seenRound {
 			setMs(&r.pending, pane, x.n)
 		}
 		delete(r.left, pane)
+		if r.suppressed[pane] != x.n {
+			if r.unseenDone == nil {
+				r.unseenDone = map[string]seenRound{}
+			}
+			r.unseenDone[pane] = x
+		}
 	}
 	return x
 }
@@ -350,6 +366,7 @@ func (r *seenRounds) forget(pane string) {
 	delete(r.suppressUntil, pane)
 	delete(r.interrupted, pane)
 	delete(r.unread, pane)
+	delete(r.unseenDone, pane)
 }
 
 // suppressDoneRound suppresses pane's "done" round ONLY when round > 0 and pane
@@ -370,6 +387,7 @@ func (r *seenRounds) suppressDoneRound(pane string, round int64) bool {
 		setMs(&r.suppressed, pane, x.n)
 		poked = true
 	}
+	delete(r.unseenDone, pane)
 	poke := r.poke
 	r.mu.Unlock()
 	if poked && poke != nil {
@@ -411,6 +429,7 @@ func (r *seenRounds) markInterruptedRound(pane string, round int64, armNext bool
 		setMs(&r.suppressed, pane, x.n)
 		poked = true
 	}
+	delete(r.unseenDone, pane)
 	if r.interrupted == nil {
 		r.interrupted = map[string]bool{}
 	}
@@ -536,6 +555,7 @@ func (r *seenRounds) checked(pane string, c seenCheck, lo, hi, gen int64) {
 		r.quiet = map[string]seenCheck{}
 	}
 	r.quiet[pane] = c
+	delete(r.unseenDone, pane)
 	poke := r.poke
 	r.mu.Unlock()
 	if poke != nil {
@@ -630,6 +650,7 @@ func (r *seenRounds) number(sum *herdrSummary, old bool) {
 			delete(r.suppressUntil, p)
 			delete(r.interrupted, p)
 			delete(r.unread, p)
+			delete(r.unseenDone, p)
 		}
 	}
 	for _, fn := range persistClears {
@@ -663,9 +684,14 @@ func (r *seenRounds) markSeenWithSource(pane string, round int64, session string
 	r.mu.Lock()
 	x, ok := r.at[pane]
 	markedUnread := ok && (r.isMarkedUnreadLocked(pane, x) || r.inFlightUnread[pane] > 0)
-	if !ok || (x.status != herdr.StatusDone && !markedUnread) || x.n != round || !r.sameSessionLocked(pane, x.session, session) {
+	unseenBg, hasUnseenBg := r.unseenDone[pane]
+	matchUnseenBg := ok && hasUnseenBg && x.status == herdr.StatusIdle && unseenBg.n == round && r.sameSessionLocked(pane, unseenBg.session, session) && r.sameSessionLocked(pane, x.session, unseenBg.session)
+	if !ok || (!matchUnseenBg && ((x.status != herdr.StatusDone && !markedUnread) || x.n != round || !r.sameSessionLocked(pane, x.session, session))) {
 		r.mu.Unlock()
 		return false, false, nil
+	}
+	if matchUnseenBg {
+		x = unseenBg
 	}
 	wasHerdrDone = x.status == herdr.StatusDone
 	ver := r.nextVerLocked(pane)
@@ -684,11 +710,12 @@ func (r *seenRounds) markSeenWithSource(pane string, round int64, session string
 		return false, false, nil
 	}
 	y, ok := r.at[pane]
-	if !ok || y.n != x.n { // (its mark may have been filled in meanwhile: the same round)
+	if !ok || (!matchUnseenBg && y.n != x.n) || (matchUnseenBg && y.status != herdr.StatusIdle && y.n != x.n) { // (its mark may have been filled in meanwhile: the same round)
 		r.mu.Unlock()
 		return false, false, nil // (another round meanwhile: what was kept is of before it)
 	}
 	delete(r.unread, pane)
+	delete(r.unseenDone, pane)
 	if p, hasPrior := r.prior[pane]; hasPrior && p.Unread {
 		delete(r.prior, pane)
 	}
@@ -957,4 +984,53 @@ func (r *seenRounds) withSeen(sum herdrSummary) herdrSummary {
 	}
 	sum.Workspaces = ws
 	return sum
+}
+
+// preserveUnreadDoneWithBg keeps the green unread "done" indicator alive
+// alongside the background command count badge when a main turn has already
+// produced an unread final reply and only independent background commands
+// remain running (no pending native subagent wakeup, a.Bg == ""), even if
+// herdr briefly transitions the pane from StatusDone to StatusIdle before the
+// user views it. Once markSeen runs, unseenDone is cleared so the green dot
+// disappears while the background command badge persists until commands exit.
+func (r *seenRounds) preserveUnreadDoneWithBg(sum *herdrSummary) {
+	if r == nil || sum == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.unseenDone) == 0 {
+		return
+	}
+	for i := range sum.Workspaces {
+		for j := range sum.Workspaces[i].Agents {
+			a := &sum.Workspaces[i].Agents[j]
+			if a.Exited || a.Interrupted || a.Status != herdr.StatusIdle {
+				continue
+			}
+			// Distinguish independent background commands (a.BgCmds > 0 with no
+			// pending native subagent wakeup) from subagent-waiting turns.
+			if a.BgCmds <= 0 || a.Bg != "" {
+				continue
+			}
+			u, ok := r.unseenDone[a.PaneID]
+			if !ok || u.n == 0 || !r.sameSessionLocked(a.PaneID, u.session, a.Session) {
+				continue
+			}
+			if r.suppressed[a.PaneID] == u.n {
+				continue
+			}
+			if x, ok := r.seen[a.PaneID]; ok && x.n == u.n && r.sameSessionLocked(a.PaneID, x.session, a.Session) {
+				continue
+			}
+			if k, ok := r.prior[a.PaneID]; ok && !k.Unread && r.sameSessionLocked(a.PaneID, k.Session, a.Session) && r.lookedBefore(k, *a) {
+				continue
+			}
+			if q, ok := r.quiet[a.PaneID]; ok && q.n == u.n && q.mark == u.mark {
+				continue
+			}
+			a.Status = herdr.StatusDone
+			a.Round = u.n
+		}
+	}
 }

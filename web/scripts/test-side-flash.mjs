@@ -17,6 +17,7 @@ const order = await loadTs('../src/terminal/agentOrder.ts')
 const { IDLE_CHILDREN_KEEP, isFoldableIdleChild, splitIdleChildren, splitIdleChildEntries, mergeAndSortChildren } = order
 const sideState = await loadTs('../src/terminal/sideState.ts')
 const {
+  applyActivePaneLiveStatus,
   createHerdrGenTracker,
   herdrSummaryFingerprint,
   OPTIMISTIC_RENAME_TTL_MS,
@@ -615,6 +616,83 @@ const row = (partial) => ({
     /kept\.workingSince\s*\?\?\s*kept\.at/,
     'tmux row must never fall back to kept.at when workingSince is unknown',
   )
+}
+
+// 8. Wave 2D (P1-3): Active pane live status direct feed into sidebar while
+// preserving resolveHerdrKeptOverlay's strict herdrGen equality check, plus
+// live model backfill and agy rename action availability.
+{
+  const keptOldGen = {
+    herdrGen: 1,
+    available: true,
+    bind: { pane: 'w1:p1', pid: 100, start: 5000, session: 's1', agent: 'agy' },
+    agentStatus: 'idle',
+    model: 'gemini-4-neon-high',
+    running: [{ id: 'bg-stale', kind: 'cmd', what: 'old build', cmd: 'npm run build' }],
+  }
+  const overlayInvalid = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, gen: 2 },
+    kept: keptOldGen,
+  })
+  assert.equal(overlayInvalid.usable, false, 'resolveHerdrKeptOverlay must stay strictly invalid when herdrGen advances')
+  assert.equal(overlayInvalid.convoRunning, undefined, 'stale bg task must never resurrect when herdrGen advances')
+
+  // Exact pane + pid + session match feeds live busy status & model to sidebar.
+  const applied = applyActivePaneLiveStatus({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, reconnecting: false },
+    overlay: overlayInvalid,
+    keptBind: keptOldGen.bind,
+    live: {
+      paneId: 'w1:p1',
+      session: 's1',
+      pid: 100,
+      start: 5000,
+      agent: 'agy',
+      agentStatus: 'busy',
+      workingSince: 1_700_000_123_000,
+      model: 'gemini-4-neon-high',
+    },
+  })
+  assert.equal(applied.convoLive, true)
+  assert.equal(applied.convoStatus, 'busy')
+  assert.equal(applied.liveModel, 'gemini-4-neon-high')
+  const recLive = reconcileAgentStatus({
+    herdrStatus: 'idle',
+    herdrRawStatus: 'idle',
+    herdrSince: 1_700_000_000_000,
+    convoLive: applied.convoLive,
+    convoAgent: applied.convoAgent,
+    convoStatus: applied.convoStatus,
+    convoWaitingFor: applied.convoWaitingFor,
+    convoWorkingSince: applied.convoWorkingSince,
+  })
+  assert.equal(recLive.sideStatus, 'working', 'active pane live busy status must upgrade sidebar row to working')
+
+  // Session mismatch must NOT apply live status across different sessions.
+  const wrongSess = applyActivePaneLiveStatus({
+    herdr: { paneId: 'w1:p1', session: 's2', lost: false, reconnecting: false },
+    overlay: overlayInvalid,
+    keptBind: keptOldGen.bind,
+    live: { paneId: 'w1:p1', session: 's1', pid: 100, start: 5000, agent: 'agy', agentStatus: 'busy', model: 'gemini-4-neon-high' },
+  })
+  assert.equal(wrongSess.convoLive, false)
+  assert.equal(wrongSess.convoStatus, undefined)
+
+  // PID mismatch when overlay is valid must NOT apply live status.
+  const overlayValid = resolveHerdrKeptOverlay({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, gen: 1 },
+    kept: keptOldGen,
+  })
+  const wrongPid = applyActivePaneLiveStatus({
+    herdr: { paneId: 'w1:p1', session: 's1', lost: false, reconnecting: false },
+    overlay: overlayValid,
+    keptBind: keptOldGen.bind,
+    live: { paneId: 'w1:p1', session: 's1', pid: 999, start: 5000, agent: 'agy', agentStatus: 'busy' },
+  })
+  assert.equal(wrongPid.convoStatus, 'idle', 'PID mismatch must not override valid overlay status')
+
+  const agentsChat = readSrc('../src/pages/AgentsChat.tsx')
+  assert.match(agentsChat, /codex \|\| agy \? \(\['compact', 'rename', 'clear'\] as const\)/, 'AgentsChat must expose rename operation for agy')
 }
 
 console.log('sideFlash: all tests passed')
