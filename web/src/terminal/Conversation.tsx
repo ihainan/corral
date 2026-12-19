@@ -6086,6 +6086,7 @@ const quotaObservers = new Set<QuotaObserver>()
 // (One read at a time for a session, whoever asks; each numbered, so that
 // one answered late never stands over a later one.)
 const quotaAsked = new Map<string, Promise<QuotaSeen>>()
+const quotaInvalidatedFloorN = new Map<string, number>()
 let quotaN = 0
 
 function applySyncedQuotaToKey(key: string, ev: SubscriptionQuotaSyncEvent): QuotaSeen | undefined {
@@ -6161,6 +6162,12 @@ onSubscriptionQuotaInvalidate((ev) => {
     if (hostId && hostId > 0 && hostId !== ev.host_id) continue
     const cur = quotaSeen.get(key)
     if (cur && !shouldApplyQuotaSync(cur.q, cur.last, ev.updated_at)) continue
+    // Invalidate before checking document.hidden so hidden tabs also drop any
+    // in-flight pre-switch request and mark cached age stale immediately.
+    quotaInvalidatedFloorN.set(key, quotaN + 1)
+    if (quotaInvalidatedFloorN.size > 100) quotaInvalidatedFloorN.delete(quotaInvalidatedFloorN.keys().next().value!)
+    quotaAsked.delete(key)
+    quotaAsked.delete(key + ' cached')
     if (cur) {
       // Mark entry stale without overwriting its payload so a host switched to
       // another account re-fetches its own actual quota instead of showing another account's numbers.
@@ -6185,6 +6192,7 @@ onSubscriptionQuotaInvalidate((ev) => {
 onAuthChange(() => {
   quotaSeen.clear()
   quotaKeyMeta.clear()
+  quotaInvalidatedFloorN.clear()
   clearLatestSyncedQuota()
 })
 function askQuota(sid: string, session: string, key: string, agent?: 'agy', cachedOnly = false): Promise<QuotaSeen> {
@@ -6193,8 +6201,11 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
   if (going) return going
   const n = ++quotaN
   const keep = (v: Omit<QuotaSeen, 'n'>) => {
+    if (n < (quotaInvalidatedFloorN.get(key) ?? 0)) {
+      return quotaSeen.get(key) ?? { ...v, n }
+    }
     const was = quotaSeen.get(key)
-    const { entry, changed } = mergeQuotaSeen(was, v, n)
+    const { entry, changed } = mergeQuotaSeen(was, v, n, { enforceTimestampMonotonicity: agent === 'agy' })
     if (changed) {
       quotaSeen.set(key, entry)
       if (quotaSeen.size > 50) quotaSeen.delete(quotaSeen.keys().next().value!)
@@ -6223,7 +6234,9 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
       // (Failed: what was read before, as it is now, still shown, said to be of then.)
       () => keep({ at: Date.now(), q: 'failed', last: quotaSeen.get(key)?.last, lastAt: quotaSeen.get(key)?.lastAt, cachedOnly }),
     )
-    .finally(() => quotaAsked.delete(reqKey))
+    .finally(() => {
+      if (quotaAsked.get(reqKey) === p) quotaAsked.delete(reqKey)
+    })
   quotaAsked.set(reqKey, p)
   return p
 }
@@ -11065,17 +11078,22 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
   )
   const hasSubBatch = sent.length >= 2
   const pureSubagent = isPureSubagentWorkGroup(vis.visibleSteps.map((e) => e.step))
+  const isSolo = !!solo && !!solo.tool
   const lastThoughtEntry = summaryTools.length
     ? vis.visibleSteps.findLast((e) => e.isThinking && !isEntryThinkingStreaming(e))
     : undefined
   const lastThought = lastThoughtEntry?.step as ConvoPart | undefined
   const thoughtStreaming = !!thoughtEntry && isEntryThinkingStreaming(thoughtEntry)
-  const previewThoughtText =
-    !showBusyInHead && !thoughtStreaming
-      ? (thought?.text ?? (!open ? lastThought?.text ?? '' : ''))
-      : ''
+  const usingHeadThought = !showBusyInHead && !!thought
+  const previewThoughtText = usingHeadThought
+    ? (!thoughtStreaming ? (thought.text ?? '') : '')
+    : (!isSolo && !open ? (lastThought?.text ?? '') : '')
   const previewTr = useThoughtTranslation(previewThoughtText, { active: seen && !!previewThoughtText })
-  const previewLoading = !thoughtStreaming && previewTr.enabled && (previewTr.status === 'loading' || !!previewTr.pending)
+  const previewLoading =
+    (usingHeadThought ? !thoughtStreaming : true) &&
+    !!previewThoughtText &&
+    previewTr.enabled &&
+    (previewTr.status === 'loading' || !!previewTr.pending)
   const previewLoadingLabel = t(previewTr.mode === 'summarize' ? 'convo.translate.summarizing' : 'convo.translate.loading')
   const shownThoughtText = thought
     ? !thoughtStreaming && previewTr.status === 'done' && previewTr.text
@@ -11134,7 +11152,6 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
       </div>
     )
   }
-  const isSolo = !!solo && !!solo.tool
   // (Nothing yet to open — the agent just begun, its step under way said on this line: a line, not a
   // button that opens on nothing. 11-13: "Working ›" opened on an empty run every time.)
   if (!isSolo && vis.bodySteps.length === 0)
@@ -11503,7 +11520,7 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
   if (live) return null // (said under the steps, as the step under way)
   const translated = tr.status === 'done' && !!tr.text
   const isSummary = tr.mode === 'summarize'
-  const isTranslating = tr.status === 'loading' || !!tr.pending
+  const isTranslating = !isStreaming && (tr.status === 'loading' || !!tr.pending)
   const hideRawWhileLoading = tr.enabled && isTranslating && !showOrig && !isStreaming
   const loadingLabel = t(isSummary ? 'convo.translate.summarizing' : 'convo.translate.loading')
   const shown = translated && !showOrig ? tr.text! : text
@@ -11898,7 +11915,9 @@ function ToolRow({
                     ) : tool.rejected ? (
                       <dd className="convo-ask-ans is-unanswered">{t('convo.toolRejected')}</dd>
                     ) : !tool.done ? (
-                      <dd className="convo-ask-ans is-pending">{t('convo.ask.waiting')}</dd>
+                      unfinishedState !== 'unfinished' && unfinishedState !== 'queued' ? (
+                        <dd className="convo-ask-ans is-pending">{t('convo.ask.waiting')}</dd>
+                      ) : null
                     ) : !hasAskResult ? (
                       <dd className="convo-ask-ans is-unanswered">{t('ask.notAnswered')}</dd>
                     ) : null}

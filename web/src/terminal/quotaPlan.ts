@@ -93,22 +93,27 @@ function effectiveQuotaUpdatedAt(entry: QuotaSeenLike | undefined): {
 
 // Unified monotonicity guard shared by both `askQuota` responses and
 // subscription-to-status-bar sync:
-// - When both incoming `q` and existing `was.q` (or `was.last`) are `known`
-//   with positive `updated_at` timestamps:
+// - When `enforceTimestampMonotonicity` is true (default, used for host-scoped `agy`),
+//   both incoming `q` and existing `was.q` (or `was.last`) are `known` with positive
+//   `updated_at` timestamps:
 //   - Never allow a strictly older `incoming.updated_at < existing.updated_at` to overwrite `existing`.
 //   - Always allow a strictly newer `incoming.updated_at > existing.updated_at` to win even if `n < was.n`
 //     (bumping stored `n = Math.max(was.n, n)`).
-// - When timestamps are equal, healthy reads beat failed/read_failed entries and
-//   active reads upgrade `cachedOnly` entries without downgrading active entries.
-// - Otherwise use request sequence `n` as tie-breaker.
+//   - When timestamps are equal, healthy reads beat failed/read_failed entries and
+//     active reads upgrade `cachedOnly` entries without downgrading active entries.
+// - When `enforceTimestampMonotonicity` is false (multi-account `claude`, where switching
+//   accounts on the same host can legitimately return a snapshot with an earlier `updated_at`),
+//   ordering falls through directly to request sequence `n` and the `cachedOnly` guard.
 export function mergeQuotaSeen<Q extends QuotaSyncStateLike>(
   was: QuotaSeenLike<Q> | undefined,
   incoming: Omit<QuotaSeenLike<Q>, 'n'>,
   n: number,
+  opts?: { enforceTimestampMonotonicity?: boolean },
 ): { entry: QuotaSeenLike<Q>; changed: boolean } {
   if (!was) {
     return { entry: { ...incoming, n }, changed: true }
   }
+  const enforceMonotonic = opts?.enforceTimestampMonotonicity !== false
   const inPrimaryKnown = incoming.q !== 'failed' && !!incoming.q.known
   const inPrimaryHealthy = inPrimaryKnown && !(incoming.q as QuotaSyncStateLike).read_failed
   const inPrimaryAt =
@@ -120,7 +125,7 @@ export function mergeQuotaSeen<Q extends QuotaSyncStateLike>(
       : 0
   const wasInfo = effectiveQuotaUpdatedAt(was)
 
-  if (inPrimaryKnown && inPrimaryAt > 0 && wasInfo.known && wasInfo.updatedAt > 0) {
+  if (enforceMonotonic && inPrimaryKnown && inPrimaryAt > 0 && wasInfo.known && wasInfo.updatedAt > 0) {
     if (inPrimaryAt < wasInfo.updatedAt) {
       return { entry: was, changed: false }
     }
@@ -168,8 +173,14 @@ export function buildSyncedQuotaEntry<Q extends SyncedQuota>(
     weekly: ev.quota.weekly,
     groups: ev.quota.groups,
   } as Q
+  const curHealthyAndNotOlder =
+    !!cur &&
+    cur.q !== 'failed' &&
+    !!cur.q.known &&
+    !(cur.q as QuotaSyncStateLike).read_failed &&
+    (cur.q.updated_at ?? 0) >= ev.updated_at
   return {
-    at: Math.max(cur?.at ?? 0, capturedMs),
+    at: curHealthyAndNotOlder ? Math.max(cur.at, capturedMs) : capturedMs,
     q,
     last: q,
     lastAt: capturedMs,
