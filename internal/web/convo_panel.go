@@ -413,14 +413,22 @@ function wrappedlegacytabstartat(ei, lo,  st, mn) {
   }
   return 0
 }
-function isopt(s) { return s ~ /^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/ }
-function optnum(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*/, "", t); sub(/\..*$/, "", t); return t + 0 }
-function optrest(s,  t) { t = s; sub(/^[ \t]*(\342\235\257)?[ \t]*[0-9][0-9]?\.[ \t]+/, "", t); sub(/[ \t]+$/, "", t); return t }
-function optcur(s) { return s ~ /^[ \t]*\342\235\257[ \t]*[0-9][0-9]?\.[ \t]+/ }
+function isopt(s) { return s ~ /^[ \t]*((\342\206\221|\342\206\223)[ \t]*)?(\342\235\257)?([ \t]*(\342\206\221|\342\206\223))?[ \t]*[0-9][0-9]?\.[ \t]+/ }
+function optnum(s,  t) { t = s; sub(/^[ \t]*((\342\206\221|\342\206\223)[ \t]*)?(\342\235\257)?([ \t]*(\342\206\221|\342\206\223))?[ \t]*/, "", t); sub(/\..*$/, "", t); return t + 0 }
+function optrest(s,  t) { t = s; sub(/^[ \t]*((\342\206\221|\342\206\223)[ \t]*)?(\342\235\257)?([ \t]*(\342\206\221|\342\206\223))?[ \t]*[0-9][0-9]?\.[ \t]+/, "", t); sub(/[ \t]+$/, "", t); return t }
+function optcur(s) { return s ~ /^[ \t]*((\342\206\221|\342\206\223)[ \t]*)?\342\235\257([ \t]*(\342\206\221|\342\206\223))?[ \t]*[0-9][0-9]?\.[ \t]+/ }
 function optdcol(s,  p) {
   p = s
   sub(/[0-9][0-9]?\.[ \t].*$/, "", p)
   gsub(/\342\235\257|\342\206\221|\342\206\223/, " ", p)
+  gsub(/\t/, "    ", p)
+  return length(p)
+}
+function optldcol(s,  p) {
+  p = s
+  sub(/[0-9][0-9]?\.[ \t].*$/, "", p)
+  sub(/(\342\206\221|\342\206\223) ?/, "", p)
+  gsub(/\342\235\257/, " ", p)
   gsub(/\t/, "    ", p)
   return length(p)
 }
@@ -540,18 +548,20 @@ END {
       if (issubmit(L[end])) { if (index(L[end], "\342\235\257") > 0) subcur = 1; ss = end - 1 }
       oc = 0; lnum = 0; ccnt = 0; fopt = 0; maxopt = 0; bcol = -1; o1 = ""; o2 = ""; bad = 0
       lim = ss - 80; if (lim < 1) lim = 1
-      mincol = -1; seenopt = 0
+      minphys = -1; minlog = -1; seenopt = 0
       for (i = ss; i >= lim; i--) {
         l = L[i]
         if (isblank(l)) { if (seenopt) break; continue }
         if (isrule(l) || isboxtop(l) || ismultitab(l) || islonetab(l) || isnewmultitab(l) || isnewlonetab(l) || isrevhead(l)) break
         if (isopt(l)) {
           seenopt = 1
-          dc = optdcol(l)
-          if (mincol < 0 || dc < mincol) mincol = dc
+          dc = optdcol(l); lc = optldcol(l)
+          if (minphys < 0 || dc < minphys) minphys = dc
+          if (minlog < 0 || lc < minlog) minlog = lc
         }
       }
-      bcol = mincol
+      if (minphys >= 0) bcol = (minphys - 1 > minlog) ? (minphys - 1) : minlog
+      else bcol = -1
       for (i = ss; i >= lim; i--) {
         l = L[i]
         if (isrule(l) || isboxtop(l) || ismultitab(l) || islonetab(l) || isnewmultitab(l) || isnewlonetab(l) || isrevhead(l)) break

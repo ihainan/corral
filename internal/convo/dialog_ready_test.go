@@ -1,57 +1,110 @@
 package convo
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
+type dialogReadyGoldenChoice struct {
+	Key          string `json:"key"`
+	Number       int    `json:"number"`
+	Label        string `json:"label"`
+	RawLabel     string `json:"rawLabel"`
+	WrappedLabel string `json:"wrappedLabel"`
+}
+
+type dialogReadyGoldenEntry struct {
+	Ready    bool                      `json:"ready"`
+	Reason   string                    `json:"reason"`
+	Selected int                       `json:"selected"`
+	Subject  string                    `json:"subject"`
+	Choices  []dialogReadyGoldenChoice `json:"choices"`
+}
+
+func loadDialogReadyGolden(t *testing.T) map[string]dialogReadyGoldenEntry {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "dialog-scope", "dialog_ready_golden.json"))
+	if err != nil {
+		t.Fatalf("read dialog_ready_golden.json: %v", err)
+	}
+	var out map[string]dialogReadyGoldenEntry
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("parse dialog_ready_golden.json: %v", err)
+	}
+	return out
+}
+
 func TestCheckDialogReadyMatchesDialogScopeMatrix(t *testing.T) {
 	cases := loadDialogScopeCases(t)
+	golden := loadDialogReadyGolden(t)
+	if len(golden) != len(cases) {
+		t.Fatalf("dialog_ready_golden.json count=%d, cases.json count=%d", len(golden), len(cases))
+	}
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.Name, func(t *testing.T) {
+			want, ok := golden[tc.Name]
+			if !ok {
+				t.Fatalf("missing golden entry for %q", tc.Name)
+			}
 			rd := CheckDialogReady(tc.Agent, tc.Screen)
-			if tc.ExpectOK {
-				if !rd.Ready {
-					t.Fatalf("CheckDialogReady(%q) Ready=false (reason=%q), want Ready=true", tc.Agent, rd.Reason)
+			if rd.Ready != tc.ExpectOK || rd.Ready != want.Ready {
+				t.Fatalf("CheckDialogReady(%q) Ready=%v (reason=%q), want expect_ok=%v golden=%v", tc.Agent, rd.Ready, rd.Reason, tc.ExpectOK, want.Ready)
+			}
+			if !rd.Ready {
+				if rd.Reason == "" || rd.Reason != want.Reason {
+					t.Fatalf("CheckDialogReady(%q) Reason=%q, want golden %q", tc.Agent, rd.Reason, want.Reason)
 				}
-				if rd.Menu == nil {
-					t.Fatalf("CheckDialogReady(%q) returned nil Menu on ready screen", tc.Agent)
+				return
+			}
+			if rd.Menu == nil {
+				t.Fatalf("CheckDialogReady(%q) returned nil Menu on ready screen", tc.Agent)
+			}
+			if rd.Menu.Selected != tc.Selected || rd.Menu.Selected != want.Selected {
+				t.Fatalf("CheckDialogReady(%q) Selected=%d, want tc=%d golden=%d", tc.Agent, rd.Menu.Selected, tc.Selected, want.Selected)
+			}
+			if rd.Menu.Subject != want.Subject {
+				t.Fatalf("CheckDialogReady(%q) Subject=\n%q\nwant golden:\n%q", tc.Agent, rd.Menu.Subject, want.Subject)
+			}
+			if len(rd.Menu.Options) != len(tc.Labels) || len(rd.Menu.Options) != len(want.Choices) {
+				t.Fatalf("CheckDialogReady(%q) options=%d, want tc=%d golden=%d", tc.Agent, len(rd.Menu.Options), len(tc.Labels), len(want.Choices))
+			}
+			for i, wc := range want.Choices {
+				got := rd.Menu.Options[i]
+				if got.Number != wc.Number {
+					t.Fatalf("CheckDialogReady(%q) opt[%d].Number=%d, want golden %d", tc.Agent, i, got.Number, wc.Number)
 				}
-				if rd.Menu.Selected != tc.Selected {
-					t.Fatalf("CheckDialogReady(%q) Selected=%d, want %d", tc.Agent, rd.Menu.Selected, tc.Selected)
+				if got.Label != tc.Labels[i] || got.Label != wc.Label {
+					t.Fatalf("CheckDialogReady(%q) opt[%d].Label=%q, want tc=%q golden.label=%q", tc.Agent, i, got.Label, tc.Labels[i], wc.Label)
 				}
-				if len(rd.Menu.Options) != len(tc.Labels) {
-					t.Fatalf("CheckDialogReady(%q) options=%d, want %d", tc.Agent, len(rd.Menu.Options), len(tc.Labels))
-				}
-				for i, want := range tc.Labels {
-					if rd.Menu.Options[i].Label != want {
-						t.Fatalf("CheckDialogReady(%q) opt[%d].Label=%q, want %q", tc.Agent, i, rd.Menu.Options[i].Label, want)
+				if tc.Agent == "devin" {
+					if got.Target != wc.RawLabel {
+						t.Fatalf("CheckDialogReady(devin) opt[%d].Target=%q, want golden.rawLabel=%q", i, got.Target, wc.RawLabel)
 					}
+				} else if got.Label != wc.RawLabel {
+					t.Fatalf("CheckDialogReady(%q) opt[%d].Label=%q, want golden.rawLabel=%q", tc.Agent, i, got.Label, wc.RawLabel)
 				}
-				for _, bad := range tc.ForbiddenSubstrings {
-					if strings.Contains(rd.Menu.Subject, bad) {
-						t.Fatalf("CheckDialogReady(%q) Subject leaked %q: %q", tc.Agent, bad, rd.Menu.Subject)
-					}
+				if got.WrappedLabel != wc.WrappedLabel {
+					t.Fatalf("CheckDialogReady(%q) opt[%d].WrappedLabel=%q, want golden %q", tc.Agent, i, got.WrappedLabel, wc.WrappedLabel)
 				}
-				for _, req := range tc.RequiredSubjectSubstrings {
-					if !strings.Contains(rd.Menu.Subject, req) {
-						t.Fatalf("CheckDialogReady(%q) Subject missing %q: %q", tc.Agent, req, rd.Menu.Subject)
-					}
+			}
+			for _, bad := range tc.ForbiddenSubstrings {
+				if strings.Contains(rd.Menu.Subject, bad) {
+					t.Fatalf("CheckDialogReady(%q) Subject leaked %q: %q", tc.Agent, bad, rd.Menu.Subject)
 				}
-				if tc.Agent == "claude" && rd.Semantic == nil {
-					t.Fatalf("CheckDialogReady(claude) returned nil Semantic on ready Claude prompt")
+			}
+			for _, req := range tc.RequiredSubjectSubstrings {
+				if !strings.Contains(rd.Menu.Subject, req) {
+					t.Fatalf("CheckDialogReady(%q) Subject missing %q: %q", tc.Agent, req, rd.Menu.Subject)
 				}
-			} else {
-				if rd.Ready {
-					t.Fatalf("CheckDialogReady(%q) unexpectedly Ready=true: menu=%+v sem=%+v", tc.Agent, rd.Menu, rd.Semantic)
-				}
-				if rd.Reason == "" {
-					t.Fatalf("CheckDialogReady(%q) returned empty Reason when Ready=false", tc.Agent)
-				}
+			}
+			if tc.Agent == "claude" && rd.Semantic == nil {
+				t.Fatalf("CheckDialogReady(claude) returned nil Semantic on ready Claude prompt")
 			}
 		})
 	}
@@ -1067,6 +1120,133 @@ func TestScreenMatchRound3Closures(t *testing.T) {
 			}, "\n")
 			assertDialogOptionsExact(t, "agy_good_"+strings.TrimSpace(good), CheckDialogReady("agy", scr), 0,
 				"Run this command?\npwd", yesNoOpts)
+		}
+	})
+}
+
+func TestScreenMatchRound4Closures(t *testing.T) {
+	// P1-1: isRuleInsideHeredoc must not stop on key-hint-like or question lines inside a heredoc.
+	t.Run("P1-1_heredoc_key_hint_lines_inside_body", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			hint []string
+		}{
+			{"indented_comma_hint", []string{"  enter confirm, esc cancel"}},
+			{"unindented_hint_and_confirm_q", []string{"enter confirm, esc cancel", "Do you want to proceed?"}},
+		} {
+			lines := []string{
+				"────────────────",
+				"Bash command",
+				"  cat <<'EOF'",
+			}
+			lines = append(lines, tc.hint...)
+			lines = append(lines,
+				"────────────────",
+				"Bash command",
+				"  echo hello",
+				"  EOF",
+				"Do you want to proceed?",
+				"❯ 1. Yes",
+				"  2. No",
+				"Esc to cancel",
+			)
+			catScr := strings.Join(lines, "\n")
+			wcScr := strings.Replace(catScr, "cat <<'EOF'", "wc -l <<'EOF'", 1)
+			rd := CheckDialogReady("claude", catScr)
+			if !rd.Ready || rd.Menu == nil || rd.Semantic == nil {
+				t.Fatalf("%s: CheckDialogReady failed: %+v", tc.name, rd)
+			}
+			if !strings.Contains(rd.Menu.Subject, "cat <<'EOF'") || !strings.Contains(rd.Semantic.Subject, "cat <<'EOF'") {
+				t.Fatalf("%s: heredoc truncated: menu=%q sem=%q", tc.name, rd.Menu.Subject, rd.Semantic.Subject)
+			}
+			if MenuPromptSameFor("claude", catScr, wcScr) {
+				t.Fatalf("%s: MenuPromptSameFor(claude, cat, wc) must be false", tc.name)
+			}
+			origPause := MenuEnterRepaintPause
+			MenuEnterRepaintPause = 0
+			sent := 0
+			err := PressMenuEnterFor(
+				t.Context(),
+				"claude",
+				catScr,
+				"1. Yes",
+				false,
+				func(ctx context.Context) (string, error) { return wcScr, nil },
+				func(ctx context.Context) error { sent++; return nil },
+			)
+			MenuEnterRepaintPause = origPause
+			if !errors.Is(err, ErrMenuChanged) || sent != 0 {
+				t.Fatalf("%s: PressMenuEnterFor(cat -> wc) = (err=%v, sent=%d), want (ErrMenuChanged, 0)", tc.name, err, sent)
+			}
+		}
+	})
+
+	// P1-2: Two-space indented "  ↓ 3. Archive" below "❯ ↑ 2. Keep" must not fabricate option 4.
+	t.Run("P1-2_scrolled_arrows_two_space_indent", func(t *testing.T) {
+		scr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  Ask  Backup   Submit",
+			"",
+			"  │ Choose backup policy:",
+			"",
+			"❯ ↑ 2. Keep",
+			"  ↓ 3. Archive",
+			"     4. Keep snapshot copies",
+			"",
+			"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+		}, "\n")
+		rd := CheckDialogReady("claude", scr)
+		assertDialogOptionsExact(t, "scrolled_arrows_two_space_down", rd, 0,
+			"Ask  Backup   Submit\nChoose backup policy:",
+			[]struct {
+				num     int
+				label   string
+				target  string
+				wrapped string
+			}{
+				{2, "Keep", "2. Keep", "Keep"},
+				{3, "Archive", "3. Archive", "Archive"},
+			},
+		)
+		if rd.Semantic == nil || len(rd.Semantic.Options) != 2 || rd.Semantic.Options[1].Description != "4. Keep snapshot copies" {
+			t.Fatalf("scrolled_arrows_two_space_down: semantic options = %+v", rd.Semantic)
+		}
+	})
+
+	// P1-3: OpenCode cross-channel foreground conflicts (SGR 7 + SGR 32, SGR 44 + SGR 32) must fail closed.
+	t.Run("P1-3_opencode_cross_channel_fg_conflicts", func(t *testing.T) {
+		head := "  ┃\n  ┃  \x1b[33m△ Permission required\x1b[0m\n  ┃\n  ┃  $ pwd\n  ┃\n"
+		tail := "\n  ┃                                                  ~/sample-project"
+		revFg := head + "  ┃   \x1b[7mAllow once\x1b[0m   \x1b[32mAlways allow\x1b[0m   Reject        ⇆ select  enter confirm" + tail
+		bgFg := head + "  ┃   \x1b[44mAllow once\x1b[0m   \x1b[32mAlways allow\x1b[0m   Reject        ⇆ select  enter confirm" + tail
+		for _, tc := range []struct {
+			name string
+			scr  string
+		}{{"rev_plus_green_fg", revFg}, {"blue_bg_plus_green_fg", bgFg}} {
+			if m, ok := ParseChoiceMenuFor("opencode", tc.scr); ok {
+				t.Fatalf("%s: ParseChoiceMenuFor unexpectedly accepted: %+v", tc.name, m)
+			}
+			if rd := CheckDialogReady("opencode", tc.scr); rd.Ready {
+				t.Fatalf("%s: CheckDialogReady unexpectedly ready: %+v", tc.name, rd)
+			}
+			if _, err := ResolveMenuEnterTarget("opencode", tc.scr, []string{"enter"}, ""); !errors.Is(err, ErrMenuUnreadable) {
+				t.Fatalf("%s: ResolveMenuEnterTarget err=%v, want ErrMenuUnreadable", tc.name, err)
+			}
+		}
+	})
+
+	// P3: Unnumbered cursor-menu footer rejects prose ("Enter to confirm your name").
+	t.Run("P3_cursor_menu_rejects_prose_footer", func(t *testing.T) {
+		agyBoxed, err := os.ReadFile(filepath.Join("testdata", "menu-parity", "agy-boxed-trust.txt"))
+		if err != nil {
+			t.Fatalf("read agy-boxed-trust.txt: %v", err)
+		}
+		proseBox := strings.Replace(string(agyBoxed), "↑/↓ Navigate · enter Confirm", "Enter to confirm your name", 1)
+		if m, ok := ParseChoiceMenuFor("agy", proseBox); ok {
+			t.Fatalf("cursor menu accepted prose footer: %+v", m)
+		}
+		if rd := CheckDialogReady("agy", proseBox); rd.Ready {
+			t.Fatalf("CheckDialogReady(agy) accepted prose cursor footer: %+v", rd)
 		}
 	})
 }

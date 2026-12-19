@@ -23,7 +23,7 @@ var (
 	boundsLegacyTabSubmitEnd  = regexp.MustCompile(`^[ \t]*(?:(?:☐|☒|☑|✔|✓)[ \t]+[^ \t].*[ \t]+)?(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$`)
 	boundsGutter              = regexp.MustCompile(`^[ \t]*│`)
 	boundsNewLoneTab          = regexp.MustCompile(`^[ \t]*Ask[ \t]+·[ \t]+[^ \t]`)
-	boundsOptLine             = regexp.MustCompile(`^[ \t]*(❯)?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
+	boundsOptLine             = regexp.MustCompile(`^[ \t]*(?:[↑↓][ \t]*)?(❯)?(?:[ \t]*[↑↓])?[ \t]*([0-9]{1,2})\.[ \t]+(.*)$`)
 	boundsSubmitLn            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$`)
 	boundsChatLine            = regexp.MustCompile(`^[ \t]*(?:❯[ \t]+)?(?:[0-9]{1,2}\.[ \t]+)?Chat about this[ \t]*$`)
 	boundsReviewHd            = regexp.MustCompile(`^[ \t]*Review your answers[ \t]*$`)
@@ -310,7 +310,8 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 	// starting with "1. ..." or "3. ..." directly above the footer is never
 	// mistaken for the anchor option column.
 	{
-		minCol := -1
+		minPhys := -1
+		minLogical := -1
 		seenOpt := false
 		for i := scanStart; i >= limit; i-- {
 			l := lines[i]
@@ -325,13 +326,18 @@ func AskDialogBounds(lines []string) (top, end int, ok bool) {
 			}
 			if idx := boundsOptLine.FindStringSubmatchIndex(l); idx != nil {
 				seenOpt = true
-				col := wrapWidth(wrapExpandTabs(l[:idx[4]]))
-				if minCol < 0 || col < minCol {
-					minCol = col
+				prefix := l[:idx[4]]
+				phys := wrapWidth(wrapExpandTabs(prefix))
+				logical := logicalOptDigitCol(prefix)
+				if minPhys < 0 || phys < minPhys {
+					minPhys = phys
+				}
+				if minLogical < 0 || logical < minLogical {
+					minLogical = logical
 				}
 			}
 		}
-		baseDigitCol = minCol
+		baseDigitCol = anchorDigitColFromRange(minLogical, minPhys)
 	}
 	for i := scanStart; i >= limit; i-- {
 		l := lines[i]

@@ -477,6 +477,16 @@ const optionDigitCol = (l: string, numStr: string): number => {
   return pos >= 0 ? displayWidth(l.slice(0, pos)) : -1
 }
 
+const optionLogicalDigitCol = (l: string, numStr: string): number => {
+  const pos = l.indexOf(numStr + '.')
+  return pos >= 0 ? displayWidth(l.slice(0, pos).replace(/[↑↓] ?/, '')) : -1
+}
+
+const askAnchorDigitColFromRange = (minLogical: number, minPhys: number): number => {
+  if (minPhys < 0) return -1
+  return Math.max(minLogical, minPhys - 1)
+}
+
 const isIndentedContOption = (l: string, m: RegExpExecArray, baseDigitCol: number): boolean => {
   if (baseDigitCol < 0 || m[1] || scrolledOptLine.test(l)) return false
   const col = optionDigitCol(l, m[2])
@@ -903,7 +913,8 @@ function parseCompactReview(lines: string[]): { screen: Extract<AskScreen, { kin
 }
 
 function findAskAnchorDigitCol(slice: string[]): number {
-  let minCol = -1
+  let minPhys = -1
+  let minLogical = -1
   let seenNumbered = false
   for (let i = slice.length - 1; i >= 0; i--) {
     const l = slice[i]
@@ -920,11 +931,13 @@ function findAskAnchorDigitCol(slice: string[]): number {
     const m = optionLine.exec(left)
     if (!m) continue
     seenNumbered = true
-    const col = optionDigitCol(left, m[2])
-    if (col < 0) continue
-    if (minCol < 0 || col < minCol) minCol = col
+    const phys = optionDigitCol(left, m[2])
+    const logical = optionLogicalDigitCol(left, m[2])
+    if (phys < 0 || logical < 0) continue
+    if (minPhys < 0 || phys < minPhys) minPhys = phys
+    if (minLogical < 0 || logical < minLogical) minLogical = logical
   }
-  return minCol
+  return askAnchorDigitColFromRange(minLogical, minPhys)
 }
 
 export function diagnoseAskScreen(text: string): { screen: AskScreen; reason?: AskScreenFailure } {

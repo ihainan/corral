@@ -1,0 +1,1016 @@
+{
+  "claude_ask_multitab_user_numbered_list_repro": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Ask  默认配额   保留周期   Submit\n项目的默认存储上限应该设为多少？当前模板默认是 128GB，如果\n要把初始值调小并配合按需申请扩容，你更倾向于下面哪一个\n档位？",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "方案甲 — 初始每项目配额设为 16GB (Recommended)",
+        "rawLabel": "方案甲 — 初始每项目配额设为 16GB (Recommended)",
+        "wrappedLabel": "方案甲 — 初始每项目配额设为 16GB (Recommended)"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "方案乙 — 初始每项目配额设为 32GB",
+        "rawLabel": "方案乙 — 初始每项目配额设为 32GB",
+        "wrappedLabel": "方案乙 — 初始每项目配额设为 32GB"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "方案丙 — 初始每项目配额设为 64GB",
+        "rawLabel": "方案丙 — 初始每项目配额设为 64GB",
+        "wrappedLabel": "方案丙 — 初始每项目配额设为 64GB"
+      },
+      {
+        "key": "4",
+        "number": 4,
+        "label": "Type something else",
+        "rawLabel": "Type something else",
+        "wrappedLabel": "Type something else"
+      }
+    ]
+  },
+  "claude_ask_model_numbered_list_and_cursor": {
+    "ready": true,
+    "reason": "",
+    "selected": 1,
+    "subject": "Ask  Storage   Retention   Submit\nWhich database engine should this service use?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "SQLite",
+        "rawLabel": "SQLite",
+        "wrappedLabel": "SQLite"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "PostgreSQL",
+        "rawLabel": "PostgreSQL",
+        "wrappedLabel": "PostgreSQL"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "Type something else",
+        "rawLabel": "Type something else",
+        "wrappedLabel": "Type something else"
+      }
+    ]
+  },
+  "claude_ask_dialog_phrases_in_chat": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Ask  Schedule   Submit\nHow often should backups run?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Daily",
+        "rawLabel": "Daily",
+        "wrappedLabel": "Daily"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Weekly",
+        "rawLabel": "Weekly",
+        "wrappedLabel": "Weekly"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "Type something else",
+        "rawLabel": "Type something else",
+        "wrappedLabel": "Type something else"
+      }
+    ]
+  },
+  "claude_ask_previous_answered_dialog_in_scrollback": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Ask  Telemetry   Submit\nShould we enable Prometheus metrics?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Enable metrics",
+        "rawLabel": "Enable metrics",
+        "wrappedLabel": "Enable metrics"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Skip metrics",
+        "rawLabel": "Skip metrics",
+        "wrappedLabel": "Skip metrics"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "Type something else",
+        "rawLabel": "Type something else",
+        "wrappedLabel": "Type something else"
+      }
+    ]
+  },
+  "claude_ask_narrow_wrapped_option_starting_with_numbered_token": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Ask  Policy   Runtime   Submit\nWhich policy should apply?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Default",
+        "rawLabel": "Default",
+        "wrappedLabel": "Default"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Apply the policy in step",
+        "rawLabel": "Apply the policy in step",
+        "wrappedLabel": "Apply the policy in step"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "Type something else",
+        "rawLabel": "Type something else",
+        "wrappedLabel": "Type something else"
+      }
+    ]
+  },
+  "claude_ask_internal_prose_with_numbered_list_code_box_gutter_and_esc": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Ask  Parser   Submit\nShould we keep strict parsing for blocks containing:\n1. first check\n2. second check\nNote: prose may mention \"❯\" or \"›\" or \"Esc to cancel\".",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Keep strict mode",
+        "rawLabel": "Keep strict mode",
+        "wrappedLabel": "Keep strict mode"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Relax validation",
+        "rawLabel": "Relax validation",
+        "wrappedLabel": "Relax validation"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "Type something else",
+        "rawLabel": "Type something else",
+        "wrappedLabel": "Type something else"
+      }
+    ]
+  },
+  "claude_perm_user_numbered_list": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Bash command\ndf -h /work/demo\nCheck available disk space\nDo you want to proceed?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Yes, and always allow access to /work/demo from this project",
+        "rawLabel": "Yes, and always allow access to /work/demo from this project",
+        "wrappedLabel": "Yes, and always allow access to /work/demo from this project"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "claude_perm_model_numbered_list_and_cursor": {
+    "ready": true,
+    "reason": "",
+    "selected": 2,
+    "subject": "Bash command\nmake migrate\nDo you want to proceed?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Yes, and always allow",
+        "rawLabel": "Yes, and always allow",
+        "wrappedLabel": "Yes, and always allow"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "claude_perm_dialog_phrases_in_chat": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Bash command\nls -la /work/app\nDo you want to proceed?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "claude_perm_previous_answered_dialog": {
+    "ready": true,
+    "reason": "",
+    "selected": 1,
+    "subject": "Bash command\ngit status\nDo you want to proceed?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "claude_perm_preview_with_col0_second_bash_header": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Bash command\ncat <<'EOF'\nBash command\necho hello\nEOF\nDo you want to proceed?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "codex_exec_user_numbered_list": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Would you like to run the following command?\nEnvironment: local\n$ cat config.yaml",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes, proceed (y)",
+        "rawLabel": "Yes, proceed (y)",
+        "wrappedLabel": "Yes, proceed (y)"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No, and tell Codex what to do differently (esc)",
+        "rawLabel": "No, and tell Codex what to do differently (esc)",
+        "wrappedLabel": "No, and tell Codex what to do differently (esc)"
+      }
+    ]
+  },
+  "codex_exec_model_numbered_list_and_cursor": {
+    "ready": true,
+    "reason": "",
+    "selected": 1,
+    "subject": "Would you like to run the following command?\n$ ls -la /work/demo",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes, proceed (y)",
+        "rawLabel": "Yes, proceed (y)",
+        "wrappedLabel": "Yes, proceed (y)"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No, and tell Codex what to do differently (esc)",
+        "rawLabel": "No, and tell Codex what to do differently (esc)",
+        "wrappedLabel": "No, and tell Codex what to do differently (esc)"
+      }
+    ]
+  },
+  "codex_question_dialog_phrases_in_chat": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Questions 2/2\nWhich branch should we target?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "main (Recommended)",
+        "rawLabel": "main (Recommended)",
+        "wrappedLabel": "main (Recommended)"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "release",
+        "rawLabel": "release",
+        "wrappedLabel": "release"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "Type something else",
+        "rawLabel": "Type something else",
+        "wrappedLabel": "Type something else"
+      }
+    ]
+  },
+  "codex_question_previous_question_header_in_summary": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Questions 2/2\nWhich region?",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "West",
+        "rawLabel": "West",
+        "wrappedLabel": "West"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "East",
+        "rawLabel": "East",
+        "wrappedLabel": "East"
+      }
+    ]
+  },
+  "codex_exec_previous_answered_dialog": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Would you like to run the following command?\n$ git diff --stat",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes, proceed (y)",
+        "rawLabel": "Yes, proceed (y)",
+        "wrappedLabel": "Yes, proceed (y)"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No, and tell Codex what to do differently (esc)",
+        "rawLabel": "No, and tell Codex what to do differently (esc)",
+        "wrappedLabel": "No, and tell Codex what to do differently (esc)"
+      }
+    ]
+  },
+  "codex_exec_preview_with_cursor_and_questions_header": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Would you like to run the following command?\n$ cat <<'EOF'\n› 1. Example\nQuestions 9/9\nEOF",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes, proceed (y)",
+        "rawLabel": "Yes, proceed (y)",
+        "wrappedLabel": "Yes, proceed (y)"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No, and tell Codex what to do differently (esc)",
+        "rawLabel": "No, and tell Codex what to do differently (esc)",
+        "wrappedLabel": "No, and tell Codex what to do differently (esc)"
+      }
+    ]
+  },
+  "codex_exec_internal_preview_with_box_numbered_list_and_esc": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Would you like to run the following command?\n$ cat <<'EOF'\n1. step one\n2. step two\nnote: Esc to cancel or press ›\nEOF",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes, proceed (y)",
+        "rawLabel": "Yes, proceed (y)",
+        "wrappedLabel": "Yes, proceed (y)"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No, and tell Codex what to do differently (esc)",
+        "rawLabel": "No, and tell Codex what to do differently (esc)",
+        "wrappedLabel": "No, and tell Codex what to do differently (esc)"
+      }
+    ]
+  },
+  "devin_exec_user_numbered_list": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "exec\nRunning command\n$ npm test",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow",
+        "rawLabel": "Allow\t← ◼◼◼◼ → Once Exec(npm)",
+        "wrappedLabel": "Allow"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Bypass mode",
+        "rawLabel": "Bypass mode",
+        "wrappedLabel": "Bypass mode"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Deny",
+        "rawLabel": "Deny",
+        "wrappedLabel": "Deny"
+      }
+    ]
+  },
+  "devin_exec_model_numbered_list_and_cursor": {
+    "ready": true,
+    "reason": "",
+    "selected": 2,
+    "subject": "exec\nRunning command\n$ go test ./...",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow",
+        "rawLabel": "Allow\t← ◼◼◼◼ → Once Exec(go)",
+        "wrappedLabel": "Allow"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Bypass mode",
+        "rawLabel": "Bypass mode",
+        "wrappedLabel": "Bypass mode"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Deny",
+        "rawLabel": "Deny",
+        "wrappedLabel": "Deny"
+      }
+    ]
+  },
+  "devin_exec_dialog_phrases_and_model_search_in_chat": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "exec\nRunning command\n$ ls -la",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow",
+        "rawLabel": "Allow\t← ◼◼◼◼ → Once Exec(ls)",
+        "wrappedLabel": "Allow"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Bypass mode",
+        "rawLabel": "Bypass mode",
+        "wrappedLabel": "Bypass mode"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Deny",
+        "rawLabel": "Deny",
+        "wrappedLabel": "Deny"
+      }
+    ]
+  },
+  "devin_exec_previous_answered_dialog": {
+    "ready": true,
+    "reason": "",
+    "selected": 1,
+    "subject": "exec\nRunning command\n$ pwd",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow",
+        "rawLabel": "Allow\t← ◼◼◼◼ → Once Exec(pwd)",
+        "wrappedLabel": "Allow"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Bypass mode",
+        "rawLabel": "Bypass mode",
+        "wrappedLabel": "Bypass mode"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Deny",
+        "rawLabel": "Deny",
+        "wrappedLabel": "Deny"
+      }
+    ]
+  },
+  "devin_exec_internal_body_with_numbered_list_cursor_pipe_and_esc": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "exec\nRunning command\n$ printf '%s\\n' '❯ 1. first' '› 2. second' '│ Esc to cancel'\n┌─── preview ───┐",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow",
+        "rawLabel": "Allow\t← ◼◼◼◼ → Once Exec(printf)",
+        "wrappedLabel": "Allow"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Bypass mode",
+        "rawLabel": "Bypass mode",
+        "wrappedLabel": "Bypass mode"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Deny",
+        "rawLabel": "Deny",
+        "wrappedLabel": "Deny"
+      }
+    ]
+  },
+  "opencode_ansi_user_numbered_list": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "△ Permission required\n$ pytest tests/unit",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow once",
+        "rawLabel": "Allow once",
+        "wrappedLabel": "Allow once"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Always allow",
+        "rawLabel": "Always allow",
+        "wrappedLabel": "Always allow"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Reject",
+        "rawLabel": "Reject",
+        "wrappedLabel": "Reject"
+      }
+    ]
+  },
+  "opencode_ansi_model_numbered_list_and_cursor": {
+    "ready": true,
+    "reason": "",
+    "selected": 1,
+    "subject": "△ Permission required\n$ make check",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow once",
+        "rawLabel": "Allow once",
+        "wrappedLabel": "Allow once"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Always allow",
+        "rawLabel": "Always allow",
+        "wrappedLabel": "Always allow"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Reject",
+        "rawLabel": "Reject",
+        "wrappedLabel": "Reject"
+      }
+    ]
+  },
+  "opencode_ansi_dialog_phrases_in_chat": {
+    "ready": true,
+    "reason": "",
+    "selected": 2,
+    "subject": "△ Permission required\n$ rm -rf build/tmp",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow once",
+        "rawLabel": "Allow once",
+        "wrappedLabel": "Allow once"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Always allow",
+        "rawLabel": "Always allow",
+        "wrappedLabel": "Always allow"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Reject",
+        "rawLabel": "Reject",
+        "wrappedLabel": "Reject"
+      }
+    ]
+  },
+  "opencode_ansi_previous_answered_dialog": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "△ Permission required\n$ git status",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow once",
+        "rawLabel": "Allow once",
+        "wrappedLabel": "Allow once"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Always allow",
+        "rawLabel": "Always allow",
+        "wrappedLabel": "Always allow"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Reject",
+        "rawLabel": "Reject",
+        "wrappedLabel": "Reject"
+      }
+    ]
+  },
+  "opencode_ansi_internal_body_with_numbered_list_cursor_box_and_esc": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "△ Permission required\n$ cat <<'EOF'\n┌──────────────┐\n│ ❯ 1. first   │\n│ › 2. second  │\n│ Esc to cancel│\n└──────────────┘\nEOF",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Allow once",
+        "rawLabel": "Allow once",
+        "wrappedLabel": "Allow once"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "Always allow",
+        "rawLabel": "Always allow",
+        "wrappedLabel": "Always allow"
+      },
+      {
+        "key": "3",
+        "number": 0,
+        "label": "Reject",
+        "rawLabel": "Reject",
+        "wrappedLabel": "Reject"
+      }
+    ]
+  },
+  "opencode_numbered_fallback_user_numbered_list": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Permission required\n$ npm run build",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Allow once",
+        "rawLabel": "Allow once",
+        "wrappedLabel": "Allow once"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Always allow",
+        "rawLabel": "Always allow",
+        "wrappedLabel": "Always allow"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "Reject",
+        "rawLabel": "Reject",
+        "wrappedLabel": "Reject"
+      }
+    ]
+  },
+  "agy_ruled_user_numbered_list": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Run this command?\ngit status",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "Yes, and always allow for commands that start with 'git status' in this workspace",
+        "rawLabel": "Yes, and always allow for commands that start with 'git status' in this workspace",
+        "wrappedLabel": "Yes, and always allow for commands that start with 'git status' in this workspace"
+      },
+      {
+        "key": "3",
+        "number": 3,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "agy_ruleless_model_numbered_list_and_cursor": {
+    "ready": true,
+    "reason": "",
+    "selected": 1,
+    "subject": "Run this command?\nls -la dist/",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "agy_ruled_dialog_phrases_in_chat": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Run this command?\npwd",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "agy_ruled_internal_command_with_numbered_list_box_pipe_and_esc": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Run this command?\ncat <<'EOF'\n1. check\n2. verify\nnote: › Esc to cancel\nEOF",
+    "choices": [
+      {
+        "key": "1",
+        "number": 1,
+        "label": "Yes",
+        "rawLabel": "Yes",
+        "wrappedLabel": "Yes"
+      },
+      {
+        "key": "2",
+        "number": 2,
+        "label": "No",
+        "rawLabel": "No",
+        "wrappedLabel": "No"
+      }
+    ]
+  },
+  "agy_boxed_previous_answered_dialog": {
+    "ready": true,
+    "reason": "",
+    "selected": 0,
+    "subject": "Do you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and\nexecute files here.",
+    "choices": [
+      {
+        "key": "1",
+        "number": 0,
+        "label": "Yes, I trust this folder",
+        "rawLabel": "Yes, I trust this folder",
+        "wrappedLabel": "Yes, I trust this folder"
+      },
+      {
+        "key": "2",
+        "number": 0,
+        "label": "No, exit",
+        "rawLabel": "No, exit",
+        "wrappedLabel": "No, exit"
+      }
+    ]
+  },
+  "negative_claude_fake_menu_above_unreadable_bottom_no_cursor": {
+    "ready": false,
+    "reason": "claude_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_claude_fake_menu_above_finished_chat_with_esc_phrase": {
+    "ready": false,
+    "reason": "claude_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_claude_ask_followed_by_assistant_reply": {
+    "ready": false,
+    "reason": "claude_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_claude_fake_menu_above_partial_ask_header": {
+    "ready": false,
+    "reason": "claude_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_claude_quoted_menu_inside_active_dialog_must_fail_closed": {
+    "ready": false,
+    "reason": "claude_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_claude_perm_quoted_cursor_menu_inside_command_body": {
+    "ready": false,
+    "reason": "claude_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_codex_fake_menu_above_finished_turn": {
+    "ready": false,
+    "reason": "codex_invalid_tail",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_codex_internal_quoted_cursor_menu_must_fail_closed": {
+    "ready": false,
+    "reason": "codex_menu_unreadable",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_devin_stale_approval_above_completed_output": {
+    "ready": false,
+    "reason": "devin_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_devin_single_output_line_after_old_footer": {
+    "ready": false,
+    "reason": "devin_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_devin_internal_two_selected_cursors_must_fail_closed": {
+    "ready": false,
+    "reason": "devin_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_opencode_stale_bar_above_idle_input_box": {
+    "ready": false,
+    "reason": "opencode_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_opencode_incomplete_bottom_card_above_old_bar": {
+    "ready": false,
+    "reason": "opencode_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_opencode_ansi_ambiguous_highlight_must_fail_closed": {
+    "ready": false,
+    "reason": "opencode_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_agy_fake_menu_above_unreadable_bottom_two_cursors": {
+    "ready": false,
+    "reason": "agy_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  },
+  "negative_agy_internal_quoted_cursor_menu_must_fail_closed": {
+    "ready": false,
+    "reason": "agy_dialog_not_ready",
+    "selected": -1,
+    "subject": "",
+    "choices": []
+  }
+}

@@ -335,7 +335,7 @@ const LEGACY_TAB_CONT = /^[ \t]*(?:☐|☒|☑|✔|✓)[ \t]+[^ \t]/
 const LEGACY_TAB_SUBMIT_END = /^[ \t]*(?:(?:☐|☒|☑|✔|✓)[ \t]+[^ \t].*[ \t]+)?(?:✔|✓)[ \t]+Submit(?:[ \t]+→)?[ \t]*$/
 const GUTTER_LINE = /^[ \t]*│/
 const REVIEW_HD = /^[ \t]*Review your answers[ \t]*$/
-const OPT_LINE = /^[ \t]*(❯)?[ \t]*(\d{1,2})\.[ \t]+(.*)$/
+const OPT_LINE = /^[ \t]*(?:[↑↓][ \t]*)?(❯)?(?:[ \t]*[↑↓])?[ \t]*(\d{1,2})\.[ \t]+(.*)$/
 const SUBMIT_LINE = /^[ \t]*(?:❯[ \t]+)?(?:Submit|Next)[ \t]*$/
 const CHAT_LINE = /^[ \t]*(?:❯[ \t]+)?(?:\d{1,2}\.[ \t]+)?Chat about this[ \t]*$/
 const BG_MODE = /^[ \t]*(?:⏵|⏸|\? for shortcuts|Tip:[ \t])/
@@ -559,7 +559,8 @@ export function extractAskRegion(text: string): string[] | null {
   const limit = Math.max(0, scanStart - 80)
   let baseDigitCol = -1
   {
-    let minCol = -1
+    let minPhys = -1
+    let minLogical = -1
     let seenOpt = false
     for (let i = scanStart; i >= limit; i--) {
       const l = lines[i]
@@ -571,11 +572,17 @@ export function extractAskRegion(text: string): string[] | null {
       const m = OPT_LINE.exec(l)
       if (m) {
         seenOpt = true
-        const col = l.indexOf(m[2] + '.')
-        if (col >= 0 && (minCol < 0 || col < minCol)) minCol = col
+        const pos = l.indexOf(m[2] + '.')
+        if (pos >= 0) {
+          const prefix = l.slice(0, pos)
+          const phys = prefix.length
+          const logical = prefix.replace(/[↑↓] ?/, '').length
+          if (minPhys < 0 || phys < minPhys) minPhys = phys
+          if (minLogical < 0 || logical < minLogical) minLogical = logical
+        }
       }
     }
-    baseDigitCol = minCol
+    baseDigitCol = minPhys >= 0 ? Math.max(minLogical, minPhys - 1) : -1
   }
   for (let i = scanStart; i >= limit; i--) {
     const l = lines[i]

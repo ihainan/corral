@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -326,33 +327,79 @@ function assertReadyExact(label, rd, wantSelected, wantSubject, wantChoices) {
   assert.equal(rd.selected, 1)
 }
 
-// Cross-check all shared dialog-scope cases against checkDialogReady for Go/TS parity (full field-level checks).
+// Cross-check all 50 shared dialog-scope cases against dialog_ready_golden.json (full exact field-level parity with Go).
 {
   const scopeCases = JSON.parse(
     readFileSync(join(repoRoot, 'internal', 'convo', 'testdata', 'dialog-scope', 'cases.json'), 'utf8'),
   )
-  for (const tc of scopeCases) {
-    const rd = checkDialogReady(tc.agent, tc.screen)
+  const golden = JSON.parse(
+    readFileSync(join(repoRoot, 'internal', 'convo', 'testdata', 'dialog-scope', 'dialog_ready_golden.json'), 'utf8'),
+  )
+  assert.equal(Object.keys(golden).length, scopeCases.length, 'dialog_ready_golden.json entry count mismatch')
+
+  function validateDialogScopeGolden(tc, want, rd) {
     assert.equal(
       rd.ready,
       tc.expect_ok,
       `dialog-scope/${tc.name}: TS checkDialogReady(${tc.agent}) ready=${rd.ready} (reason=${rd.reason}), want ${tc.expect_ok}`,
     )
-    if (tc.expect_ok) {
-      assert.equal(rd.selected, tc.selected, `dialog-scope/${tc.name}: selected mismatch`)
-      assert.equal(rd.choices.length, tc.labels.length, `dialog-scope/${tc.name}: choice count mismatch`)
-      for (let i = 0; i < tc.labels.length; i++) {
-        const raw = (rd.choices[i].rawLabel ?? rd.choices[i].label).split('\t')[0].trim()
-        assert.equal(raw, tc.labels[i], `dialog-scope/${tc.name}: option[${i}] label mismatch`)
-      }
-      for (const bad of tc.forbidden_substrings ?? []) {
-        assert.ok(!(rd.subject ?? '').includes(bad), `dialog-scope/${tc.name}: subject leaked ${bad}`)
-      }
-      for (const req of tc.required_subject_substrings ?? []) {
-        assert.ok((rd.subject ?? '').includes(req), `dialog-scope/${tc.name}: subject missing ${req}`)
-      }
+    assert.equal(rd.ready, want.ready, `dialog-scope/${tc.name}: golden ready mismatch`)
+    if (!tc.expect_ok) {
+      assert.equal(rd.reason ?? '', want.reason, `dialog-scope/${tc.name}: golden reason mismatch`)
+      assert.ok(want.reason.length > 0, `dialog-scope/${tc.name}: golden reason must be non-empty`)
+      return
+    }
+    assert.equal(rd.selected, tc.selected, `dialog-scope/${tc.name}: selected mismatch`)
+    assert.equal(rd.selected, want.selected, `dialog-scope/${tc.name}: golden selected mismatch`)
+    assert.equal(rd.subject ?? '', want.subject, `dialog-scope/${tc.name}: golden exact subject mismatch`)
+    assert.equal(rd.choices.length, tc.labels.length, `dialog-scope/${tc.name}: choice count mismatch`)
+    assert.equal(rd.choices.length, want.choices.length, `dialog-scope/${tc.name}: golden choice count mismatch`)
+    for (let i = 0; i < want.choices.length; i++) {
+      const got = rd.choices[i]
+      const wc = want.choices[i]
+      const gotNum = got.exactLabel !== undefined && /^\d+$/.test(got.key) ? Number(got.key) : 0
+      assert.equal(got.key, wc.key, `dialog-scope/${tc.name}: choices[${i}].key mismatch`)
+      assert.equal(gotNum, wc.number, `dialog-scope/${tc.name}: choices[${i}].number mismatch`)
+      assert.equal(got.label, wc.label, `dialog-scope/${tc.name}: choices[${i}].label mismatch`)
+      assert.equal(got.label, tc.labels[i], `dialog-scope/${tc.name}: choices[${i}].label vs tc.labels mismatch`)
+      assert.equal(got.rawLabel ?? got.label, wc.rawLabel, `dialog-scope/${tc.name}: choices[${i}].rawLabel mismatch`)
+      assert.equal(got.wrappedLabel ?? got.label, wc.wrappedLabel, `dialog-scope/${tc.name}: choices[${i}].wrappedLabel mismatch`)
+    }
+    for (const bad of tc.forbidden_substrings ?? []) {
+      assert.ok(!(rd.subject ?? '').includes(bad), `dialog-scope/${tc.name}: subject leaked ${bad}`)
+    }
+    for (const req of tc.required_subject_substrings ?? []) {
+      assert.ok((rd.subject ?? '').includes(req), `dialog-scope/${tc.name}: subject missing ${req}`)
     }
   }
+
+  for (const tc of scopeCases) {
+    const want = golden[tc.name]
+    assert.ok(want, `missing dialog_ready_golden.json entry for ${tc.name}`)
+    const rd = checkDialogReady(tc.agent, tc.screen)
+    validateDialogScopeGolden(tc, want, rd)
+  }
+
+  // Explicit mutation sanity check on shared matrix case claude_ask_multitab_user_numbered_list_repro:
+  // corrupting rd.subject or rd.choices[1].label MUST fail validateDialogScopeGolden immediately.
+  const reproTc = scopeCases.find((c) => c.name === 'claude_ask_multitab_user_numbered_list_repro')
+  assert.ok(reproTc, 'missing claude_ask_multitab_user_numbered_list_repro in cases.json')
+  const reproWant = golden[reproTc.name]
+  const reproRd = checkDialogReady(reproTc.agent, reproTc.screen)
+  assert.throws(
+    () => validateDialogScopeGolden(reproTc, reproWant, { ...reproRd, subject: `${reproRd.subject}\ncorrupted` }),
+    /golden exact subject mismatch/,
+    'mutating rd.subject on shared matrix must fail immediately',
+  )
+  assert.throws(
+    () =>
+      validateDialogScopeGolden(reproTc, reproWant, {
+        ...reproRd,
+        choices: reproRd.choices.map((c, idx) => (idx === 1 ? { ...c, label: 'corrupted label' } : c)),
+      }),
+    /choices\[1\]\.label mismatch/,
+    'mutating rd.choices[1].label on shared matrix must fail immediately',
+  )
 }
 
 // --- Round 2 Closures (P1-01 .. P1-12 + P2-02) ---
@@ -1152,4 +1199,257 @@ function assertReadyExact(label, rd, wantSelected, wantSubject, wantChoices) {
   }
 }
 
-console.log('test-screenmatch-phase3: all 10 repros + Round 2/3 P1-01..P1-12 + dialog-scope + P3-01 parity passed')
+// --- Round 4 Surgical Closure Cases (P1-1, P1-2, P1-3, P3, and 3-way steadyAwk/Go/TS parity) ---
+
+// R4 P1-1: isRuleInsideHeredoc must not break on key-hint-like or question lines inside a heredoc.
+{
+  for (const [label, hintLines] of [
+    ['indented_comma_hint', ['  enter confirm, esc cancel']],
+    ['unindented_hint_and_confirm_q', ['enter confirm, esc cancel', 'Do you want to proceed?']],
+  ]) {
+    const catScr = [
+      '────────────────',
+      'Bash command',
+      "  cat <<'EOF'",
+      ...hintLines,
+      '────────────────',
+      'Bash command',
+      '  echo hello',
+      '  EOF',
+      'Do you want to proceed?',
+      '❯ 1. Yes',
+      '  2. No',
+      'Esc to cancel',
+    ].join('\n')
+    const wcScr = catScr.replace("cat <<'EOF'", "wc -l <<'EOF'")
+    const rd = checkDialogReady('claude', catScr)
+    assert.equal(rd.ready, true, `R4 P1-1 ${label}: checkDialogReady must be ready`)
+    assert.ok(rd.subject?.includes("cat <<'EOF'"), `R4 P1-1 ${label}: subject truncated: ${JSON.stringify(rd.subject)}`)
+    const pb = promptBlock(catScr)
+    assert.ok(pb && pb.promptBody.includes("cat <<'EOF'"), `R4 P1-1 ${label}: promptBlock truncated: ${JSON.stringify(pb)}`)
+    assert.equal(menuPromptSame(catScr, wcScr, 'claude'), false, `R4 P1-1 ${label}: menuPromptSame(cat, wc) must be false`)
+  }
+}
+
+// R4 P1-2: Two-space indented "  ↓ 3. Archive" below "❯ ↑ 2. Keep" must not fabricate option 4.
+{
+  const scr = [
+    '────────────────────────────────────────────',
+    '  Ask  Backup   Submit',
+    '',
+    '  │ Choose backup policy:',
+    '',
+    '❯ ↑ 2. Keep',
+    '  ↓ 3. Archive',
+    '     4. Keep snapshot copies',
+    '',
+    '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const rd = checkDialogReady('claude', scr)
+  assertReadyExact('R4 P1-2 scrolled_arrows_two_space_down', rd, 0, 'Ask  Backup   Submit\nChoose backup policy:', [
+    { key: '2', label: 'Keep', rawLabel: 'Keep', wrappedLabel: 'Keep' },
+    { key: '3', label: 'Archive', rawLabel: 'Archive', wrappedLabel: 'Archive' },
+  ])
+  assert.equal(rd.choices[1].desc, '4. Keep snapshot copies', 'R4 P1-2 choices[1].desc mismatch')
+  const ask = readAskScreen(scr)
+  assert.equal(ask.kind, 'question', `R4 P1-2 readAskScreen failed: ${JSON.stringify(diagnoseAskScreen(scr))}`)
+  assert.deepEqual(
+    ask.options.map((o) => ({ n: o.n, label: o.label, cursor: o.cursor, desc: o.desc })),
+    [
+      { n: 2, label: 'Keep', cursor: true, desc: undefined },
+      { n: 3, label: 'Archive', cursor: false, desc: '4. Keep snapshot copies' },
+    ],
+  )
+}
+
+// R4 P1-3: OpenCode cross-channel foreground conflicts (SGR 7 + SGR 32, SGR 44 + SGR 32) must fail closed.
+{
+  const head = '  ┃\n  ┃  \x1b[33m△ Permission required\x1b[0m\n  ┃\n  ┃  $ pwd\n  ┃\n'
+  const tail = '\n  ┃                                                  ~/sample-project'
+  const revFg = `${head}  ┃   \x1b[7mAllow once\x1b[0m   \x1b[32mAlways allow\x1b[0m   Reject        ⇆ select  enter confirm${tail}`
+  const bgFg = `${head}  ┃   \x1b[44mAllow once\x1b[0m   \x1b[32mAlways allow\x1b[0m   Reject        ⇆ select  enter confirm${tail}`
+  for (const [label, scr] of [
+    ['rev_plus_green_fg', revFg],
+    ['blue_bg_plus_green_fg', bgFg],
+  ]) {
+    assert.equal(choices(scr, 'opencode').length, 0, `R4 P1-3 ${label}: choices must be empty`)
+    assert.equal(checkDialogReady('opencode', scr).ready, false, `R4 P1-3 ${label}: checkDialogReady must fail closed`)
+  }
+}
+
+// R4 P3: Unnumbered cursor-menu footer rejects prose ("Enter to confirm your name").
+{
+  const agyBoxed = readFileSync(
+    join(repoRoot, 'internal', 'convo', 'testdata', 'menu-parity', 'agy-boxed-trust.txt'),
+    'utf8',
+  )
+  const proseBox = agyBoxed.replace('↑/↓ Navigate · enter Confirm', 'Enter to confirm your name')
+  assert.equal(choices(proseBox, 'agy').length, 0, 'R4 P3 cursor menu must reject prose footer')
+  assert.equal(checkDialogReady('agy', proseBox).ready, false, 'R4 P3 checkDialogReady(agy) must reject prose cursor footer')
+}
+
+// R4 P2: 3-way parity across real LC_ALL=C awk (steadyAwk from convo_panel.go), Go AskDialogBounds, and TS extractAskRegion + ownWords.frame.
+{
+  const panelGo = readFileSync(join(repoRoot, 'internal', 'web', 'convo_panel.go'), 'utf8')
+  const m = /const steadyAwk = `([\s\S]*?)`\n\nconst steadyPipe =/.exec(panelGo)
+  assert.ok(m, 'could not extract steadyAwk from internal/web/convo_panel.go')
+  const steadyAwkSrc = m[1]
+
+  const screenNum1 = [
+    '────────────────────────────────────────────',
+    '  Ask  Backup   Submit',
+    '',
+    '  │ Choose backup policy:',
+    '',
+    '❯ 1. Keep live volumes',
+    '     Standard retention mode.',
+    '  2. Archive old snapshots, including',
+    '     1. Keep snapshot copies',
+    '',
+    '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const screenNum3 = screenNum1.replace('     1. Keep snapshot copies', '     3. Keep snapshot copies')
+  const singleMainReply = [
+    '────────────────────────────────────────────────────────────',
+    '  Ask  Branch   Submit',
+    '',
+    '  │ Which branch should we check?',
+    '',
+    '❯ 1. main',
+    '  2. release',
+    '  3. Select branch',
+    '',
+    '  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel',
+    '',
+    '● main',
+  ].join('\n')
+  const bgTaskReply = `${singleMainReply}\n  1 background task · ↓ to manage`
+  const twoSolidReplies = `${singleMainReply}\n● Done.`
+  const realSwitcher = [
+    '────────────────────────────────────────────────────────────',
+    '  Ask  Branch   Submit',
+    '',
+    '  │ Which branch should we check?',
+    '',
+    '❯ 1. main',
+    '  2. release',
+    '  3. Type something else',
+    '',
+    '  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel',
+    '  ● main',
+    '❯ ◯ writer  2s',
+  ].join('\n')
+  const replyAboveSwitcher = [
+    '────────────────────────────────────────────────────────────',
+    '  Ask  Branch   Submit',
+    '',
+    '  │ Which branch should we check?',
+    '',
+    '❯ 1. main',
+    '  2. release',
+    '',
+    '  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel',
+    '● The branch is main.',
+    '  ● main',
+    '❯ ◯ writer  2s',
+  ].join('\n')
+  const proseCursorReply = [
+    '────────────────────────────────────────────────────────────',
+    '  Ask  Branch   Submit',
+    '',
+    '  │ Which branch should we check?',
+    '',
+    '❯ 1. main',
+    '  2. release',
+    '',
+    '  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel',
+    '',
+    '● main',
+    '● Run this from the ❯ prompt.',
+  ].join('\n')
+  const scrolledPlain = [
+    '────────────────────────────────────────────',
+    '  Ask  Backup   Submit',
+    '',
+    '  │ Choose backup policy:',
+    '',
+    '❯ 2. Keep',
+    '  3. Archive',
+    '     4. Keep snapshot copies',
+    '',
+    '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const scrolledArrowsOpt3 = [
+    '────────────────────────────────────────────',
+    '  Ask  Backup   Submit',
+    '',
+    '  │ Choose backup policy:',
+    '',
+    '↑ 2. Keep',
+    '❯ ↓ 3. Archive',
+    '     4. Keep snapshot copies',
+    '',
+    '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const scrolledArrowsOpt2 = [
+    '────────────────────────────────────────────',
+    '  Ask  Backup   Submit',
+    '',
+    '  │ Choose backup policy:',
+    '',
+    '❯ ↑ 2. Keep',
+    '↓ 3. Archive',
+    '     4. Keep snapshot copies',
+    '',
+    '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+  const scrolledArrowsOpt2TwoSpace = [
+    '────────────────────────────────────────────',
+    '  Ask  Backup   Submit',
+    '',
+    '  │ Choose backup policy:',
+    '',
+    '❯ ↑ 2. Keep',
+    '  ↓ 3. Archive',
+    '     4. Keep snapshot copies',
+    '',
+    '  Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ].join('\n')
+
+  const parityCases = [
+    ['narrow_wrapped_num1_before_footer', screenNum1, true],
+    ['narrow_wrapped_num3_before_footer', screenNum3, true],
+    ['single_bullet_main_reply_after_select_branch', singleMainReply, false],
+    ['single_bullet_main_with_bg_task_bar', bgTaskReply, false],
+    ['two_solid_assistant_replies', twoSolidReplies, false],
+    ['real_two_row_subagent_switcher', realSwitcher, true],
+    ['col0_assistant_reply_above_real_switcher', replyAboveSwitcher, false],
+    ['prose_cursor_reply_after_bullet_main', proseCursorReply, false],
+    ['scrolled_plain_wrapped_continuation', scrolledPlain, false],
+    ['scrolled_arrows_opt3_wrapped_continuation', scrolledArrowsOpt3, false],
+    ['scrolled_arrows_opt2_wrapped_continuation', scrolledArrowsOpt2, false],
+    ['scrolled_arrows_opt2_two_space_down', scrolledArrowsOpt2TwoSpace, false],
+  ]
+
+  for (const [name, scr, wantBounded] of parityCases) {
+    const awkOut = execFileSync('awk', [steadyAwkSrc], {
+      input: `${scr}\n`,
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+    })
+    const reg = extractAskRegion(scr)
+    if (wantBounded) {
+      assert.ok(reg, `3-way parity ${name}: TS extractAskRegion returned null, want bounded`)
+      assert.equal(`${reg.join('\n')}\n`, awkOut, `3-way parity ${name}: TS extractAskRegion != steadyAwk output`)
+      const f = frame(scr, 1)
+      assert.ok(f.startsWith('Ask  '), `3-way parity ${name}: ownWords.frame did not isolate dialog region: ${JSON.stringify(f)}`)
+    } else {
+      assert.equal(reg, null, `3-way parity ${name}: TS extractAskRegion unexpectedly bounded`)
+      assert.ok(awkOut.startsWith('────'), `3-way parity ${name}: steadyAwk unexpectedly bounded instead of full-screen fallback`)
+      const f = frame(scr, 1)
+      assert.ok(f.startsWith('—'), `3-way parity ${name}: ownWords.frame did not fall back to full screen: ${JSON.stringify(f)}`)
+    }
+  }
+}
+
+console.log('test-screenmatch-phase3: all 10 repros + Round 2/3/4 P1..P3 + 50 golden dialog-scope + 12 3-way awk/Go/TS parity passed')

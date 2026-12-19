@@ -109,12 +109,12 @@ function goesOn(lines: string[], i: number, beside = false, codex = false): bool
         continue
       }
       if (codex) return l >= hNumBase
-      const dualScrollCursor = (head[0].includes('❯') || head[0].includes('›')) && (head[0].includes('↑') || head[0].includes('↓'))
+      const hasScrollArrow = head[0].includes('↑') || head[0].includes('↓')
       if (beside) {
-        const minLead = dualScrollCursor ? hNumBase - 3 : hNumBase - 1
+        const minLead = hasScrollArrow ? hNumBase - 3 : hNumBase - 1
         return l >= minLead && l <= h
       }
-      if (dualScrollCursor && (l === h - 2 || l === hNum - 2 || l === hBase - 2 || l === hNumBase - 2)) return true
+      if (hasScrollArrow && (l === h - 2 || l === hNum - 2 || l === hBase - 2 || l === hNumBase - 2)) return true
       return l === h || l === hNum || l === hBase || l === hNumBase
     }
     if (!moreLine.test(lines[j])) return false
@@ -797,7 +797,10 @@ function cursorMenu(lines: string[]): { out: Choice[]; top: number; selected: nu
   let footerIdx = -1
   for (let i = end - 1; i >= 0 && end - 1 - i < 4; i--) {
     if (!lines[i].trim()) continue
-    if (/^[\s│|]*(?:Enter to confirm\b|↑\/?↓\s+Navigate\s*·\s*enter\s+Confirm\b)/i.test(lines[i])) {
+    if (
+      /^[\s│|]*(?:Enter to confirm\b|↑\/?↓\s+Navigate\s*·\s*enter\s+Confirm\b)/i.test(lines[i]) &&
+      isStrictMenuKeyHintLine(lines[i])
+    ) {
       footerIdx = i
       break
     }
@@ -831,8 +834,19 @@ function menuRowDigitCol(line: string): number {
   return m ? textCols(m[1]) : -1
 }
 
+function menuRowLogicalDigitCol(line: string): number {
+  const m = menuDigitLeadRe.exec(line)
+  return m ? textCols(m[1].replace(/[↑↓] ?/, '')) : -1
+}
+
+function anchorDigitColFromRange(minLogical: number, minPhys: number): number {
+  if (minPhys < 0) return -1
+  return Math.max(minLogical, minPhys - 1)
+}
+
 function findMenuAnchorOptDigitCol(lines: string[], end: number, codex: boolean): number {
-  let minCol = -1
+  let minPhys = -1
+  let minLogical = -1
   let seenNumbered = false
   const limit = Math.max(0, end - 80)
   for (let i = end - 1; i >= limit; i--) {
@@ -856,11 +870,13 @@ function findMenuAnchorOptDigitCol(lines: string[], end: number, codex: boolean)
     const m = menuLine.exec(l)
     if (!m) continue
     seenNumbered = true
-    const col = menuRowDigitCol(l)
-    if (col < 0) continue
-    if (minCol < 0 || col < minCol) minCol = col
+    const phys = menuRowDigitCol(l)
+    const logical = menuRowLogicalDigitCol(l)
+    if (phys < 0 || logical < 0) continue
+    if (minPhys < 0 || phys < minPhys) minPhys = phys
+    if (minLogical < 0 || logical < minLogical) minLogical = logical
   }
-  return minCol
+  return anchorDigitColFromRange(minLogical, minPhys)
 }
 
 // The menu at the end of the screen's lines: its choices and the line it
@@ -1357,24 +1373,39 @@ function detectOcAnsiSelection(rawLine: string, plainLine: string, spans: [numbe
     }
     return best
   })
+  const nonSelectedUniform = (selIdx: number): boolean => {
+    if (selIdx < 0 || selIdx >= optStyles.length) return false
+    let otherBg: string | null = null
+    let otherFg = ''
+    let otherDim = false
+    for (let i = 0; i < optStyles.length; i++) {
+      if (i === selIdx) continue
+      const st = optStyles[i]
+      if (st.rev) return false
+      if (otherBg === null) {
+        otherBg = st.bg
+        otherFg = st.fg
+        otherDim = st.dim
+      } else {
+        if (st.bg !== otherBg) return false
+        if (st.fg !== otherFg && ((!st.dim && !!st.fg) || (!otherDim && !!otherFg))) return false
+      }
+    }
+    if (optStyles.length === 2 && otherBg !== null) {
+      if (otherBg && !optStyles[selIdx].bg) return false
+      if (!otherDim && otherFg && !optStyles[selIdx].fg) return false
+    }
+    return true
+  }
+
   // Step 1: Explicit reverse video (SGR 7). >= 2 reversed buttons => ambiguous
-  // fail-closed immediately. If 1 button is reversed, fail closed if any other
-  // button carries a conflicting background color highlight (e.g. SGR 7 on
-  // button 0 + SGR 44 on button 1).
+  // fail-closed immediately. If 1 button is reversed, require all non-selected
+  // buttons to share uniform bg and non-dim fg (no cross-channel conflict).
   const revIdxs = optStyles.map((s, i) => (s.rev ? i : -1)).filter((i) => i >= 0)
   if (revIdxs.length >= 2) return { sel: -1, found: false, ambig: true }
   if (revIdxs.length === 1) {
-    const revIdx = revIdxs[0]
-    let otherBg: string | null = null
-    for (let i = 0; i < optStyles.length; i++) {
-      if (i === revIdx) continue
-      if (otherBg === null) otherBg = optStyles[i].bg
-      else if (optStyles[i].bg !== otherBg) return { sel: -1, found: false, ambig: true }
-    }
-    if (optStyles.length === 2 && otherBg && !optStyles[revIdx].bg) {
-      return { sel: -1, found: false, ambig: true }
-    }
-    return { sel: revIdx, found: true, ambig: false }
+    if (!nonSelectedUniform(revIdxs[0])) return { sel: -1, found: false, ambig: true }
+    return { sel: revIdxs[0], found: true, ambig: false }
   }
 
   // Step 2: Explicit background color distinction (only when revCount === 0).
@@ -1383,12 +1414,16 @@ function detectOcAnsiSelection(rawLine: string, plainLine: string, spans: [numbe
   if (bgCounts.size > 1) {
     if ((bgCounts.get('') ?? 0) > 0) {
       const activeBg = optStyles.map((s, i) => (s.bg ? i : -1)).filter((i) => i >= 0)
-      if (activeBg.length === 1) return { sel: activeBg[0], found: true, ambig: false }
+      if (activeBg.length === 1 && nonSelectedUniform(activeBg[0])) {
+        return { sel: activeBg[0], found: true, ambig: false }
+      }
       return { sel: -1, found: false, ambig: true }
     }
     if (optStyles.length >= 3 && bgCounts.size === 2) {
       const uniq = optStyles.map((s, i) => (bgCounts.get(s.bg) === 1 ? i : -1)).filter((i) => i >= 0)
-      if (uniq.length === 1) return { sel: uniq[0], found: true, ambig: false }
+      if (uniq.length === 1 && nonSelectedUniform(uniq[0])) {
+        return { sel: uniq[0], found: true, ambig: false }
+      }
     }
     return { sel: -1, found: false, ambig: true }
   }
@@ -1403,7 +1438,9 @@ function detectOcAnsiSelection(rawLine: string, plainLine: string, spans: [numbe
       const uniq = optStyles
         .map((s, i) => (fgCounts.get(s.fg) === 1 && !s.dim && !!s.fg ? i : -1))
         .filter((i) => i >= 0)
-      if (uniq.length === 1) return { sel: uniq[0], found: true, ambig: false }
+      if (uniq.length === 1 && nonSelectedUniform(uniq[0])) {
+        return { sel: uniq[0], found: true, ambig: false }
+      }
     }
     return { sel: -1, found: false, ambig: true }
   }
@@ -2393,15 +2430,8 @@ function isRuleInsideHeredoc(lines: string[], ruleIdx: number, endIdx: number, f
   const scanMin = Math.max(floor, ruleIdx - 60)
   for (let op = ruleIdx - 1; op >= scanMin; op--) {
     const raw = lines[op]
-    if (/^(?:● |⏺ |❯ |⎿ )/.test(raw)) break
+    if (!/^(?:  |\t)/.test(raw) && /^(?:● |⏺ |❯ |› |⎿ )/.test(raw)) break
     const clean = stripBoxLine(raw)
-    if (
-      isAskKeyHintLine(clean) ||
-      isStrictMenuKeyHintLine(clean) ||
-      /^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$/i.test(clean)
-    ) {
-      break
-    }
     for (const m of clean.matchAll(heredocOpenRe)) {
       const tag = m[1] || m[2] || m[3] || ''
       if (!tag) continue

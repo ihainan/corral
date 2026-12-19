@@ -1112,6 +1112,18 @@ func TestSteadyAwkRound2Parity(t *testing.T) {
 		"",
 		"  Enter to select · ↑/↓ to navigate · Esc to cancel",
 	}, "\n")
+	scrolledArrowsOpt2TwoSpace := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  Ask  Backup   Submit",
+		"",
+		"  │ Choose backup policy:",
+		"",
+		"❯ ↑ 2. Keep",
+		"  ↓ 3. Archive",
+		"     4. Keep snapshot copies",
+		"",
+		"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}, "\n")
 
 	cases := []struct {
 		name        string
@@ -1129,6 +1141,7 @@ func TestSteadyAwkRound2Parity(t *testing.T) {
 		{name: "scrolled_plain_wrapped_continuation", screen: scrolledPlain, wantBounded: false},
 		{name: "scrolled_arrows_opt3_wrapped_continuation", screen: scrolledArrowsOpt3, wantBounded: false},
 		{name: "scrolled_arrows_opt2_wrapped_continuation", screen: scrolledArrowsOpt2, wantBounded: false},
+		{name: "scrolled_arrows_opt2_two_space_down", screen: scrolledArrowsOpt2TwoSpace, wantBounded: false},
 	}
 
 	for _, tc := range cases {

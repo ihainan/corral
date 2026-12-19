@@ -439,12 +439,29 @@ func stripBoxBorders(l string) string {
 	return l
 }
 
+var optScrollArrowStripRe = regexp.MustCompile(`[↑↓] ?`)
+
+func logicalOptDigitCol(prefix string) int {
+	return wrapWidth(wrapExpandTabs(optScrollArrowStripRe.ReplaceAllString(prefix, "")))
+}
+
+func anchorDigitColFromRange(minLogical, minPhys int) int {
+	if minPhys < 0 {
+		return -1
+	}
+	if minPhys-1 > minLogical {
+		return minPhys - 1
+	}
+	return minLogical
+}
+
 func optLineDigitCol(l string) int {
 	idx := semOptLineRe.FindStringSubmatchIndex(l)
 	if idx == nil || idx[4] < 0 {
 		return -1
 	}
-	return wrapWidth(wrapExpandTabs(l[:idx[4]]))
+	prefix := l[:idx[4]]
+	return anchorDigitColFromRange(logicalOptDigitCol(prefix), wrapWidth(wrapExpandTabs(prefix)))
 }
 
 // isIndentedContNumberedLine reports whether l matches semOptLineRe solely
@@ -504,7 +521,7 @@ func isOptionContLine(lines []string, i int, optLine int, beside bool, baseDigit
 	if head != "" {
 		headLen := len([]rune(head))
 		minSlack := 1
-		if strings.Contains(head, "❯") && (strings.Contains(head, "↑") || strings.Contains(head, "↓")) {
+		if strings.Contains(head, "↑") || strings.Contains(head, "↓") {
 			minSlack = 3
 		}
 		if beside {
@@ -605,7 +622,8 @@ func findSemAnchorOptDigitCol(lines []string, previewOnly []bool, floor, anchor 
 	if limit < floor {
 		limit = floor
 	}
-	minCol := -1
+	minPhys := -1
+	minLogical := -1
 	seenNumbered := false
 	for i := anchor; i >= limit; i-- {
 		if previewOnly != nil && previewOnly[i] {
@@ -634,12 +652,17 @@ func findSemAnchorOptDigitCol(lines []string, previewOnly []bool, floor, anchor 
 			continue
 		}
 		seenNumbered = true
-		col := wrapWidth(wrapExpandTabs(l[:idx[4]]))
-		if minCol < 0 || col < minCol {
-			minCol = col
+		prefix := l[:idx[4]]
+		phys := wrapWidth(wrapExpandTabs(prefix))
+		logical := logicalOptDigitCol(prefix)
+		if minPhys < 0 || phys < minPhys {
+			minPhys = phys
+		}
+		if minLogical < 0 || logical < minLogical {
+			minLogical = logical
 		}
 	}
-	return minCol
+	return anchorDigitColFromRange(minLogical, minPhys)
 }
 
 func tryCollectMenuFrom(lines []string, previewOnly []bool, beside bool, floor, anchor int) (promptMenuBlock, bool) {
@@ -1053,13 +1076,10 @@ func isRuleInsideHeredoc(lines []string, ruleIdx, endIdx, floor int) bool {
 	}
 	for op := ruleIdx - 1; op >= scanMin; op-- {
 		raw := lines[op]
-		if strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "❯ ") || strings.HasPrefix(raw, "⎿ ") {
+		if !boundsIsIndented(raw) && (strings.HasPrefix(raw, "● ") || strings.HasPrefix(raw, "⏺ ") || strings.HasPrefix(raw, "❯ ") || strings.HasPrefix(raw, "› ") || strings.HasPrefix(raw, "⎿ ")) {
 			break
 		}
 		clean := strings.TrimSpace(stripBoxBorders(raw))
-		if IsAskKeyHintLine(clean) || isStrictMenuKeyHintLine(clean) || decorPermConfirmQRe.MatchString(clean) {
-			break
-		}
 		ms := heredocOpenRe.FindAllStringSubmatch(clean, -1)
 		for _, m := range ms {
 			tag := m[1]

@@ -707,16 +707,17 @@ func devinApprovalSubject(ap *DevinApproval) string {
 	if title := strings.TrimSpace(ap.Title); title != "" {
 		parts = append(parts, title)
 	}
-	if body := strings.TrimSpace(ap.Body); body != "" {
-		for _, l := range strings.Split(body, "\n") {
+	if len(ap.Lines) > 0 {
+		for _, l := range ap.Lines {
 			if t := strings.TrimSpace(l); t != "" {
 				parts = append(parts, t)
 			}
 		}
-	}
-	for _, l := range ap.Lines {
-		if t := strings.TrimSpace(l); t != "" {
-			parts = append(parts, t)
+	} else if body := strings.TrimSpace(ap.Body); body != "" {
+		for _, l := range strings.Split(body, "\n") {
+			if t := strings.TrimSpace(l); t != "" {
+				parts = append(parts, t)
+			}
 		}
 	}
 	return strings.Join(parts, "\n")
@@ -1188,10 +1189,12 @@ func ParseChoiceMenuFor(agent, screen string) (*ParsedMenu, bool) {
 		}
 		opts := make([]MenuOption, len(dv.Approval.Options))
 		for i, o := range dv.Approval.Options {
+			lbl := normMenuText(o.Label)
 			opts[i] = MenuOption{
-				Target:   DevinApprovalOptionTarget(o),
-				Label:    normMenuText(o.Label),
-				Selected: i == dv.Approval.Selected,
+				Target:       DevinApprovalOptionTarget(o),
+				Label:        lbl,
+				WrappedLabel: lbl,
+				Selected:     i == dv.Approval.Selected,
 			}
 		}
 		return &ParsedMenu{
@@ -1301,16 +1304,15 @@ func menuGoesOnMode(lines []string, i int, beside, codex bool) bool {
 			if codex {
 				return lead >= headNumBaseLen
 			}
-			dualScrollCursor := (strings.Contains(head, "❯") || strings.Contains(head, "›")) &&
-				(strings.Contains(head, "↑") || strings.Contains(head, "↓"))
+			hasScrollArrow := strings.Contains(head, "↑") || strings.Contains(head, "↓")
 			if beside {
 				minLead := headNumBaseLen - 1
-				if dualScrollCursor {
+				if hasScrollArrow {
 					minLead = headNumBaseLen - 3
 				}
 				return lead >= minLead && lead <= headLen
 			}
-			if dualScrollCursor && (lead == headLen-2 || lead == headNumLen-2 || lead == headBaseLen-2 || lead == headNumBaseLen-2) {
+			if hasScrollArrow && (lead == headLen-2 || lead == headNumLen-2 || lead == headBaseLen-2 || lead == headNumBaseLen-2) {
 				return true
 			}
 			return lead == headLen || lead == headNumLen || lead == headBaseLen || lead == headNumBaseLen
@@ -1709,7 +1711,8 @@ func parseNumberedChoiceMenuAt(lines []string, codex, hasCodexFooter, hasCodexSc
 // ensures an indented wrapped continuation starting with "1. ..." or "3. ..."
 // directly above the footer is never mistaken for an option row.
 func findMenuAnchorOptDigitCol(lines []string, end int, codex bool) int {
-	minCol := -1
+	minPhys := -1
+	minLogical := -1
 	seenNumbered := false
 	limit := end - 80
 	if limit < 0 {
@@ -1735,12 +1738,17 @@ func findMenuAnchorOptDigitCol(lines []string, end int, codex bool) int {
 			continue
 		}
 		seenNumbered = true
-		col := MenuDisplayWidth(l[:idx[4]])
-		if minCol < 0 || col < minCol {
-			minCol = col
+		prefix := l[:idx[4]]
+		phys := MenuDisplayWidth(prefix)
+		logical := MenuDisplayWidth(optScrollArrowStripRe.ReplaceAllString(prefix, ""))
+		if minPhys < 0 || phys < minPhys {
+			minPhys = phys
+		}
+		if minLogical < 0 || logical < minLogical {
+			minLogical = logical
 		}
 	}
-	return minCol
+	return anchorDigitColFromRange(minLogical, minPhys)
 }
 
 func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCodexScrollBelow, allowScrolledSlice, requireFooter bool) (*ParsedMenu, bool) {
@@ -2320,7 +2328,7 @@ func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
 		if strings.TrimSpace(lines[i]) == "" {
 			continue
 		}
-		if menuCursorFootRe.MatchString(lines[i]) {
+		if menuCursorFootRe.MatchString(lines[i]) && isStrictMenuKeyHintLine(lines[i]) {
 			footerIdx = i
 			break
 		}
@@ -2378,7 +2386,7 @@ func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
 		if r.selected {
 			selIdx = i
 		}
-		opts[i] = MenuOption{Target: r.text, Label: r.text, Selected: r.selected}
+		opts[i] = MenuOption{Target: r.text, Label: r.text, WrappedLabel: r.text, Selected: r.selected}
 	}
 	if selIdx < 0 {
 		return nil, false
@@ -2519,6 +2527,46 @@ func dominantOCSpanStyle(styles []ocAnsiCellStyle, plainRunes []rune, start, end
 	return best
 }
 
+func nonSelectedOCButtonsUniform(optStyles []ocAnsiCellStyle, selIdx int) bool {
+	if selIdx < 0 || selIdx >= len(optStyles) {
+		return false
+	}
+	otherBg := ""
+	otherFg := ""
+	otherDim := false
+	otherSet := false
+	for i, st := range optStyles {
+		if i == selIdx {
+			continue
+		}
+		if st.rev {
+			return false
+		}
+		if !otherSet {
+			otherBg = st.bg
+			otherFg = st.fg
+			otherDim = st.dim
+			otherSet = true
+		} else {
+			if st.bg != otherBg {
+				return false
+			}
+			if st.fg != otherFg && ((!st.dim && st.fg != "") || (!otherDim && otherFg != "")) {
+				return false
+			}
+		}
+	}
+	if len(optStyles) == 2 && otherSet {
+		if otherBg != "" && optStyles[selIdx].bg == "" {
+			return false
+		}
+		if !otherDim && otherFg != "" && optStyles[selIdx].fg == "" {
+			return false
+		}
+	}
+	return true
+}
+
 // detectOCHorizAnsiSelection determines which horizontal option is highlighted
 // by ANSI SGR styles. Returns (idx, true, false) when a single highlighted
 // option is identified, (-1, false, true) when styles are ambiguous (fail
@@ -2534,9 +2582,8 @@ func detectOCHorizAnsiSelection(rawLine, plainLine string, spans [][2]int) (sel 
 		optStyles[i] = dominantOCSpanStyle(styles, plainRunes, sp[0], sp[1])
 	}
 	// Step 1: Explicit reverse video (SGR 7). If >= 2 buttons are reversed, fail
-	// closed immediately. If 1 button is reversed, reject if any other button
-	// carries a conflicting background highlight (e.g. SGR 7 on button 0 and
-	// SGR 44 on button 1).
+	// closed immediately. If 1 button is reversed, require all non-selected
+	// buttons to share uniform bg and non-dim fg (no cross-channel conflict).
 	revIdx := -1
 	revCount := 0
 	for i, st := range optStyles {
@@ -2549,20 +2596,7 @@ func detectOCHorizAnsiSelection(rawLine, plainLine string, spans [][2]int) (sel 
 		return -1, false, true
 	}
 	if revCount == 1 {
-		otherBg := ""
-		otherBgSet := false
-		for i, st := range optStyles {
-			if i == revIdx {
-				continue
-			}
-			if !otherBgSet {
-				otherBg = st.bg
-				otherBgSet = true
-			} else if st.bg != otherBg {
-				return -1, false, true
-			}
-		}
-		if len(optStyles) == 2 && otherBg != "" && optStyles[revIdx].bg == "" {
+		if !nonSelectedOCButtonsUniform(optStyles, revIdx) {
 			return -1, false, true
 		}
 		return revIdx, true, false
@@ -2581,13 +2615,13 @@ func detectOCHorizAnsiSelection(rawLine, plainLine string, spans [][2]int) (sel 
 	}
 	if len(bgCounts) > 1 {
 		if bgCounts[""] > 0 {
-			if nonEmptyBgCount == 1 {
+			if nonEmptyBgCount == 1 && nonSelectedOCButtonsUniform(optStyles, nonEmptyBgIdx) {
 				return nonEmptyBgIdx, true, false
 			}
 			return -1, false, true
 		}
 		// All buttons carry an explicit bg (e.g. themed card bg + accent bg on focus).
-		// Accept only when a single button has a unique bg and all others share one bg.
+		// Accept only when a single button has a unique bg and all others are uniform.
 		if len(optStyles) >= 3 && len(bgCounts) == 2 {
 			uniqueIdx := -1
 			uniqueCount := 0
@@ -2597,7 +2631,7 @@ func detectOCHorizAnsiSelection(rawLine, plainLine string, spans [][2]int) (sel 
 					uniqueCount++
 				}
 			}
-			if uniqueCount == 1 {
+			if uniqueCount == 1 && nonSelectedOCButtonsUniform(optStyles, uniqueIdx) {
 				return uniqueIdx, true, false
 			}
 		}
@@ -2621,7 +2655,7 @@ func detectOCHorizAnsiSelection(rawLine, plainLine string, spans [][2]int) (sel 
 					uniqueCount++
 				}
 			}
-			if uniqueCount == 1 {
+			if uniqueCount == 1 && nonSelectedOCButtonsUniform(optStyles, uniqueIdx) {
 				return uniqueIdx, true, false
 			}
 		}
@@ -2820,19 +2854,22 @@ func parseOpenCodeHorizontalMenu(rawScreen, plainScreen string) (*ParsedMenu, bo
 		opts := make([]MenuOption, len(cands))
 		for i, c := range cands {
 			opts[i] = MenuOption{
-				Target:   c.label,
-				Label:    c.label,
-				Selected: i == selIdx,
+				Target:       c.label,
+				Label:        c.label,
+				WrappedLabel: c.label,
+				Selected:     i == selIdx,
 			}
 		}
 		subj := ""
 		if rowIdx > 0 {
 			if permHeaderIdx >= 0 {
-				strippedSlice := make([]string, 0, rowIdx-permHeaderIdx)
+				parts := make([]string, 0, rowIdx-permHeaderIdx)
 				for i := permHeaderIdx; i < rowIdx; i++ {
-					strippedSlice = append(strippedSlice, ocLeftBarStripRe.ReplaceAllString(plainLines[i], ""))
+					if t := strings.TrimSpace(ocLeftBarStripRe.ReplaceAllString(plainLines[i], "")); t != "" {
+						parts = append(parts, t)
+					}
 				}
-				subj = menuSubjectFromLines(strippedSlice)
+				subj = strings.Join(parts, "\n")
 			} else {
 				strippedAbove := make([]string, rowIdx)
 				for i := 0; i < rowIdx; i++ {
