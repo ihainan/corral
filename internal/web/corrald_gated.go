@@ -459,9 +459,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					}
 				}
 				if agentKind == "opencode" {
-					plainRaw := []byte(strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(raw)), ""), " \t\n"))
-					_, dig, _ := screenOf(plainRaw)
-					freshDigest = dig
+					freshDigest = ocPlainSteadyDigest(raw)
 				} else {
 					_, dig, _ := screenOf(raw)
 					freshDigest = dig

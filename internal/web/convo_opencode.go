@@ -642,31 +642,38 @@ if mode == 'callcheck':
                     has_open = False
         return has_open
     other_open = []
-    seen_other = set()
     if c.execute("select 1 from sqlite_master where type = 'table' and name = 'session_part'").fetchone() is not None and c.execute("select 1 from sqlite_master where type = 'table' and name = 'session_v2'").fetchone() is not None:
         v2cols = {row[1] for row in c.execute('PRAGMA table_info(session_v2)')}
         v2arch = ' and (s.time_archived is null or s.time_archived = 0)' if 'time_archived' in v2cols else ''
         try:
-            for cand in c.execute("select distinct p.session_id from session_part p join session_v2 s on s.id = p.session_id where p.session_id != ? and (p.data like '%\"pending\"%' or p.data like '%\"running\"%')" + v2arch + ' limit 16', (sid,)):
+            scanned = 0
+            for cand in c.execute("select p.session_id from session_part p join session_v2 s on s.id = p.session_id where p.session_id != ? and (p.data like '%\"pending\"%' or p.data like '%\"running\"%')" + v2arch + ' group by p.session_id order by max(p.time_updated) desc limit 512', (sid,)):
                 osid = cand[0] if cand and isinstance(cand[0], str) else ''
-                if osid and osid not in seen_other and cc_other_session_open(osid, True):
-                    seen_other.add(osid)
+                if not osid:
+                    continue
+                scanned += 1
+                if cc_other_session_open(osid, True):
                     other_open.append(osid)
-                    if len(other_open) >= 8:
-                        break
+                    break
+            if not other_open and scanned >= 512:
+                other_open.append('__truncated__')
         except sqlite3.OperationalError:
             pass
-    if len(other_open) < 8 and c.execute("select 1 from sqlite_master where type = 'table' and name = 'part'").fetchone() is not None and c.execute("select 1 from sqlite_master where type = 'table' and name = 'session'").fetchone() is not None:
+    if not other_open and c.execute("select 1 from sqlite_master where type = 'table' and name = 'part'").fetchone() is not None and c.execute("select 1 from sqlite_master where type = 'table' and name = 'session'").fetchone() is not None:
         v1cols = {row[1] for row in c.execute('PRAGMA table_info(session)')}
         v1arch = ' and (s.time_archived is null or s.time_archived = 0)' if 'time_archived' in v1cols else ''
         try:
-            for cand in c.execute("select distinct p.session_id from part p join session s on s.id = p.session_id where p.session_id != ? and (p.data like '%\"pending\"%' or p.data like '%\"running\"%')" + v1arch + ' limit 16', (sid,)):
+            scanned = 0
+            for cand in c.execute("select p.session_id from part p join session s on s.id = p.session_id where p.session_id != ? and (p.data like '%\"pending\"%' or p.data like '%\"running\"%')" + v1arch + ' group by p.session_id order by max(p.time_updated) desc limit 512', (sid,)):
                 osid = cand[0] if cand and isinstance(cand[0], str) else ''
-                if osid and osid not in seen_other and cc_other_session_open(osid, False):
-                    seen_other.add(osid)
+                if not osid:
+                    continue
+                scanned += 1
+                if cc_other_session_open(osid, False):
                     other_open.append(osid)
-                    if len(other_open) >= 8:
-                        break
+                    break
+            if not other_open and scanned >= 512:
+                other_open.append('__truncated__')
         except sqlite3.OperationalError:
             pass
     res_obj = {'k': 'cc', 'sc': sc, 'sid': sid, 'found': True, 'title': sess_title[:256], 'dir': sess_dir[:1024], 'dir_session_count': len(dir_sids), 'title_match_count': len(title_sids), 'aborted': aborted, 'last_role': last_role, 'parts': parts_out}

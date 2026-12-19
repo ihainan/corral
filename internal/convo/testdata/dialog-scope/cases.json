@@ -655,6 +655,12 @@
     "screen": "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  enter confirm\n"
   },
   {
+    "name": "negative_opencode_sidebar_numbered_stacked_footer_rule_footer",
+    "agent": "opencode",
+    "expect_ok": false,
+    "screen": "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  ───────────\n  ┃  enter confirm\n"
+  },
+  {
     "name": "negative_agy_fake_menu_above_unreadable_bottom_two_cursors",
     "agent": "agy",
     "expect_ok": false,

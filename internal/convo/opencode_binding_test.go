@@ -392,6 +392,8 @@ func TestOpenCodeRound2Regressions(t *testing.T) {
 			{"dangling_bar", "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃\n"},
 			{"extra_rule_below_footer", "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  ───────────\n"},
 			{"duplicate_footer", "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  enter confirm\n"},
+			{"stacked_footer_rule_footer", "  ┃  Which color should we pick?\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃  ───────────\n  ┃  enter confirm\n"},
+			{"sidebarless_stacked_footer_rule_footer", "Which color should we pick?\n❯ 1. Red\n  2. Blue\n↑↓ select  enter submit  esc dismiss\n───────────\nenter confirm\n"},
 		} {
 			if rd := CheckDialogReady("opencode", tc.scr); rd.Ready {
 				t.Fatalf("%s: CheckDialogReady must NOT be ready: %+v", tc.name, rd)
@@ -408,6 +410,7 @@ func TestOpenCodeRound2Regressions(t *testing.T) {
 		q1Next := "  ┃  Question 1 of 2\n  ┃  Pick environment?\n  ┃  ❯ 1. Staging\n  ┃    2. Prod\n  ┃\n  ┃  ↑↓ select  enter next  esc dismiss\n  ┃                                   ~/proj\n"
 		q1FracSelect := "  ┃  Choose color 1/2\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter select  esc dismiss\n  ┃                                   ~/proj\n"
 		q1SelectOnly := "  ┃  Choose color\n  ┃  ❯ 1. Red\n  ┃    2. Blue\n  ┃\n  ┃  ↑↓ select  enter select  esc dismiss\n  ┃                                   ~/proj\n"
+		q1SidebarlessSelect := "Choose color?\n❯ 1. Red\n  2. Blue\n\n↑↓ select  enter select  esc dismiss\n"
 		q2Submit := "  ┃  Choose color 2/2\n  ┃  Confirm rollout?\n  ┃  ❯ 1. Yes\n  ┃    2. No\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n"
 		pathNotFrac := "  ┃  Edit src/1/2/foo.go?\n  ┃  ❯ 1. Yes\n  ┃    2. No\n  ┃\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃                                   ~/proj\n"
 		for _, tc := range []struct {
@@ -417,6 +420,7 @@ func TestOpenCodeRound2Regressions(t *testing.T) {
 			{"q1_next", q1Next},
 			{"q1_frac_select", q1FracSelect},
 			{"q1_enter_select", q1SelectOnly},
+			{"q1_sidebarless_enter_select", q1SidebarlessSelect},
 		} {
 			rd := CheckDialogReady("opencode", tc.scr)
 			if !rd.Ready {

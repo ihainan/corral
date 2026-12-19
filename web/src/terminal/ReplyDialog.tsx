@@ -1955,7 +1955,8 @@ export function InlineReply({
                 />
               )
             }
-            if (dv || nonToolStartup || ocV2BoundReady) return null
+            if (dv || nonToolStartup) return null
+            if (ocV2BoundReady) return null
             return (
               <form
                 className="convo-ask-text"

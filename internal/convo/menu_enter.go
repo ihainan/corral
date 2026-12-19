@@ -1790,6 +1790,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 	hasScrollCue := hasCodexScrollBelow
 	hasFooterCue := hasCodexFooter || beside
 	seenRealFooter := hasCodexFooter
+	footerLine := ""
 	maxLineCols := 0
 	for _, l := range lines {
 		if w := MenuDisplayWidth(strings.TrimRight(l, " \t")); w > maxLineCols {
@@ -1872,6 +1873,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 				}
 				hasFooterCue = true
 				seenRealFooter = true
+				if footerLine == "" {
+					footerLine = strings.TrimSpace(joined)
+				}
 				span := end - st
 				end = st
 				totalSkipped += span
@@ -1887,6 +1891,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 					}
 					hasFooterCue = true
 					seenRealFooter = true
+					if footerLine == "" {
+						footerLine = strings.TrimSpace(a + " " + b)
+					}
 					end -= 2
 					totalSkipped += 2
 					footerLimit++
@@ -1895,9 +1902,12 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			}
 		}
 		if !hasAskFooter {
-			if st, _, ok := JoinWrappedAskKeyHint(lines, end-1); ok && st < end-1 {
+			if st, joined, ok := JoinWrappedAskKeyHint(lines, end-1); ok && st < end-1 {
 				hasFooterCue = true
 				seenRealFooter = true
+				if footerLine == "" {
+					footerLine = strings.TrimSpace(joined)
+				}
 				span := end - st
 				end = st
 				totalSkipped += span
@@ -1910,6 +1920,9 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 				if a != "" && b != "" && !IsAskKeyHintLine(a) && isCompleteMenuFooter(a+" "+b) {
 					hasFooterCue = true
 					seenRealFooter = true
+					if footerLine == "" {
+						footerLine = strings.TrimSpace(a + " " + b)
+					}
 					end -= 2
 					totalSkipped += 2
 					footerLimit++
@@ -1930,8 +1943,14 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 		if isStrictMenuKeyHintLine(l) {
 			hasFooterCue = true
 			seenRealFooter = true
+			if footerLine == "" {
+				footerLine = strings.TrimSpace(l)
+			}
 		} else if menuDescribesRe.MatchString(l) || menuAskFooterCueRe.MatchString(l) || IsAskKeyHintLine(strings.TrimSpace(l)) {
 			hasFooterCue = true
+			if footerLine == "" {
+				footerLine = strings.TrimSpace(l)
+			}
 		}
 		end--
 		totalSkipped++
@@ -2316,7 +2335,7 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			}
 		}
 	}
-	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj, Scrolled: startNum > 1 || hasChatGap || hasScrollCue, OwnNumber: ownNum, OwnDraft: ownDraft}, true
+	return &ParsedMenu{Kind: "numbered", Options: opts, Selected: selIdx, MenuTop: top, Subject: subj, Footer: footerLine, Scrolled: startNum > 1 || hasChatGap || hasScrollCue, OwnNumber: ownNum, OwnDraft: ownDraft}, true
 }
 
 func parseCursorChoiceMenu(lines []string) (*ParsedMenu, bool) {
@@ -2997,17 +3016,27 @@ func parseOpenCodeNumberedMenu(lines []string, requireFooter bool) (*ParsedMenu,
 		if !isKeyHint && !isOpenCodeStandardEscFooter(footerTrim) {
 			return nil, false
 		}
-		// Reject duplicate key-hint/esc footers stacked above bEnd-1.
-		prev := bEnd - 2
-		for prev >= 0 && strings.TrimSpace(block[prev]) == "" {
-			prev--
+		// Reject stacked footers anywhere between the last numbered option and
+		// bEnd-1 (including "Footer -> Rule -> Footer" with a decorative divider
+		// between two footer lines).
+		lastOptIdx := -1
+		for i := bEnd - 2; i >= 0; i-- {
+			if menuNumberedRowRe.MatchString(block[i]) {
+				lastOptIdx = i
+				break
+			}
 		}
-		if prev < 0 {
+		if lastOptIdx < 0 {
 			return nil, false
 		}
-		prevTrim := strings.TrimSpace(block[prev])
-		if isOpenCodeKeyHintFooter(prevTrim) || isOpenCodeStandardEscFooter(prevTrim) {
-			return nil, false
+		for i := lastOptIdx + 1; i < bEnd-1; i++ {
+			midTrim := strings.TrimSpace(block[i])
+			if midTrim == "" {
+				continue
+			}
+			if isOpenCodeKeyHintFooter(midTrim) || isOpenCodeStandardEscFooter(midTrim) || isStrictMenuKeyHintLine(midTrim) {
+				return nil, false
+			}
 		}
 		work := append([]string(nil), block[:bEnd]...)
 		rawFooter := footerTrim
@@ -3021,7 +3050,47 @@ func parseOpenCodeNumberedMenu(lines []string, requireFooter bool) (*ParsedMenu,
 		m.Footer = rawFooter
 		return m, true
 	}
-	return parseNumberedChoiceMenuAt(lines[:end], false, false, false, true, requireFooter)
+	// Sidebarless OpenCode numbered menu: reject stacked footers between the
+	// last numbered option and the matched footer line, and preserve rawFooter
+	// when the bottom line is an OpenCode key-hint footer (e.g. "enter select").
+	work := append([]string(nil), lines[:end]...)
+	rawFooter := ""
+	footerIdx := -1
+	if t := strings.TrimSpace(work[end-1]); isOpenCodeKeyHintFooter(t) {
+		rawFooter = t
+		footerIdx = end - 1
+		work[end-1] = "Enter to select · Esc to cancel"
+	} else if isOpenCodeStandardEscFooter(t) || isStrictMenuKeyHintLine(t) {
+		footerIdx = end - 1
+	}
+	if footerIdx > 0 {
+		lastOptIdx := -1
+		for i := footerIdx - 1; i >= 0; i-- {
+			if menuNumberedRowRe.MatchString(work[i]) {
+				lastOptIdx = i
+				break
+			}
+		}
+		if lastOptIdx >= 0 {
+			for i := lastOptIdx + 1; i < footerIdx; i++ {
+				midTrim := strings.TrimSpace(work[i])
+				if midTrim == "" {
+					continue
+				}
+				if isOpenCodeKeyHintFooter(midTrim) || isOpenCodeStandardEscFooter(midTrim) || isStrictMenuKeyHintLine(midTrim) {
+					return nil, false
+				}
+			}
+		}
+	}
+	m, ok := parseNumberedChoiceMenuAt(work, false, false, false, true, requireFooter)
+	if !ok || m == nil {
+		return nil, false
+	}
+	if rawFooter != "" {
+		m.Footer = rawFooter
+	}
+	return m, true
 }
 
 // MenuSelectedTarget extracts the currently highlighted option's canonical

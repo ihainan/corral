@@ -62,6 +62,17 @@ func (s *Server) probeHerdrV2AgentKind(ctx context.Context, sess *term.Session, 
 	return ""
 }
 
+// ocPlainSteadyDigest strips NUL, CR, and ANSI SGR escapes WITHOUT trimming
+// trailing blank lines, then computes the steadyScreen SHA-256 digest so it
+// matches convoGatedCommand's `steady_pipe | sha256sum` bit-for-bit even on
+// fixed-height tmux panes with trailing empty rows.
+func ocPlainSteadyDigest(ansiOrRaw []byte) string {
+	cleaned := strings.NewReplacer("\x00", "", "\r", "").Replace(string(ansiOrRaw))
+	plain := panelSGR.ReplaceAllString(cleaned, "")
+	_, dig, _ := screenOf([]byte(plain))
+	return dig
+}
+
 // ocV2ScreenDigest computes the V2 digest for OpenCode screens by hashing the
 // steady plain text together with the verified ANSI horizontal focus target
 // (when present) so two frames with identical plain text but different ANSI

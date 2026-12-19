@@ -1039,7 +1039,10 @@ func TestScreenMatchPhase5Round3Regressions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		writeScreens(p5OCPermAnsi("Allow once"), p5OCPermPlain)
+		// Round 4 P1-01: include trailing blank lines (as fixed-height tmux
+		// panes emit) so real convoGatedCommand's `steady_pipe | sha256sum`
+		// verifies bit-for-bit equality with ocPlainSteadyDigest.
+		writeScreens(p5OCPermAnsi("Allow once")+"\n\n\n", p5OCPermPlain+"\n\n\n")
 
 		// Fake `herdr` CLI invoked by real convoGatedCommand + convoColorScreenForSession.
 		// Place under stateDir/.local/bin and set HOME=stateDir because host
@@ -1217,7 +1220,7 @@ c = sqlite3.connect(sys.argv[1])
 d = {'type':'tool','id':sys.argv[2],'name':'shell','state':{'status':'running','input':{'command':'touch perm-probe'}}}
 c.execute('update session_part set call_id = ?, data = ?, time_updated = 300 where session_id = ? and ordinal = 0', (sys.argv[2], json.dumps(d), sys.argv[3]))
 c.commit()`, callEsc, sid)
-		writeScreens(p5OCPermAnsi("Allow once"), p5OCPermPlain)
+		writeScreens(p5OCPermAnsi("Allow once")+"\n\n\n", p5OCPermPlain+"\n\n\n")
 		_ = os.WriteFile(keysLog, nil, 0o600)
 		scrEsc := admin.do("POST", "/api/sessions/"+sessID+"/conversation/screen", map[string]any{
 			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
@@ -1234,13 +1237,45 @@ c.commit()`, callEsc, sid)
 			t.Fatalf("expected esc sent through oreply gate, got %q", string(rawKeys))
 		}
 
+		// 2b. Round 4 P1-03: Single-key Escape on a fresh unanswered call when
+		// cachedScreen != "" and pane switched to a different permission prompt B
+		// -> must refuse 409 screen_changed with 0 keys!
+		callEsc2 := "call_r3_esc_2"
+		p5ExecSQL(t, db, `import sqlite3, sys, json
+c = sqlite3.connect(sys.argv[1])
+d = {'type':'tool','id':sys.argv[2],'name':'shell','state':{'status':'running','input':{'command':'touch perm-probe'}}}
+c.execute('update session_part set call_id = ?, data = ?, time_updated = 350 where session_id = ? and ordinal = 0', (sys.argv[2], json.dumps(d), sys.argv[3]))
+c.commit()`, callEsc2, sid)
+		writeScreens(p5OCPermAnsi("Allow once")+"\n\n\n", p5OCPermPlain+"\n\n\n")
+		scrEsc2 := admin.do("POST", "/api/sessions/"+sessID+"/conversation/screen", map[string]any{
+			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
+		})
+		mustStatus(t, scrEsc2, 200, "conversation/screen esc2")
+		digEsc2, _ := scrEsc2.json()["digest"].(string)
+		_ = os.WriteFile(keysLog, nil, 0o600)
+		promptBAnsi := strings.Replace(p5OCPermAnsi("Allow once"), "touch perm-probe", "rm -rf dangerous", 1) + "\n\n\n"
+		promptBPlain := strings.Replace(p5OCPermPlain, "touch perm-probe", "rm -rf dangerous", 1) + "\n\n\n"
+		writeScreens(promptBAnsi, promptBPlain)
+		repEscSwitched := admin.do("POST", "/api/sessions/"+sessID+"/conversation/reply", map[string]any{
+			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
+			"digest": digEsc2, "instance_id": callEsc2, "keys": []string{"esc"},
+		})
+		mustStatus(t, repEscSwitched, 409, "single-key Escape on switched prompt must refuse")
+		if repEscSwitched.code() != "screen_changed" {
+			t.Fatalf("switched prompt Escape refusal code = %q, want screen_changed", repEscSwitched.code())
+		}
+		rawKeys, _ = os.ReadFile(keysLog)
+		if len(strings.TrimSpace(string(rawKeys))) != 0 {
+			t.Fatalf("switched prompt Escape must send 0 keys, got %q", string(rawKeys))
+		}
+
 		// 3. Numbered question: Down + Enter via real oreply gate -> "2. Blue".
 		p5ExecSQL(t, db, `import sqlite3, sys, json
 c = sqlite3.connect(sys.argv[1])
 d = {'type':'tool','id':sys.argv[2],'name':'question','state':{'status':'pending','input':{'questions':[{'question':'Which color should we pick?'}]}}}
 c.execute('update session_part set call_id = ?, data = ?, time_updated = 400 where session_id = ? and ordinal = 0', (sys.argv[2], json.dumps(d), sys.argv[3]))
 c.commit()`, callAsk, sid)
-		writeScreens(p5OCAskScreen, p5OCAskScreen)
+		writeScreens(p5OCAskScreen+"\n\n\n", p5OCAskScreen+"\n\n\n")
 		_ = os.WriteFile(keysLog, nil, 0o600)
 		scrAsk := admin.do("POST", "/api/sessions/"+sessID+"/conversation/screen", map[string]any{
 			"pane": "w1:p1", "pid": 701, "start": 801, "session": sid,
@@ -1393,6 +1428,69 @@ c.commit()`, sidA, sidB)
 			expectedPID: 571, expectedStart: 671,
 		}) {
 			t.Fatal("verifyReceiptLiveProc must return false on DB query error")
+		}
+	})
+
+	// R4-02: 20 stale historical aborted sessions with "running" rows + 1
+	// genuinely active 21st session in another directory must NOT be missed by
+	// premature LIMIT 16, and must invalidate sole-session proof.
+	t.Run("R4-02_other_open_tool_sids_beyond_16_stale_aborted", func(t *testing.T) {
+		sidA := "ses_p5r4soleA"
+		sidActive21 := "ses_p5r4act21"
+		callID := "call_r4_sole_1"
+		db := p5MakeOCV25DB(t, sidA, []map[string]any{
+			{
+				"type": "tool", "id": callID, "name": "shell",
+				"state":         map[string]any{"status": "running", "input": map[string]any{"command": "touch perm-probe"}},
+				"_time_updated": 200,
+			},
+		}, "")
+		// Add 20 historical aborted sessions with newer time_updated (9000..9019)
+		// carrying stale "running" rows, plus a genuinely active 21st session
+		// (time_updated=500) in a different directory '/other' so dir_session_count
+		// for '/proj' stays 1 while other_open_tool_sids MUST detect ses_p5r4act21!
+		p5ExecSQL(t, db, `import sqlite3, sys, json
+c = sqlite3.connect(sys.argv[1])
+for i in range(20):
+    osid = f"ses_p5r4ab{i:02d}"
+    mid = f"msg_p5r4ab{i:02d}"
+    tu = 9000 + i
+    c.execute("insert into session_v2 values (?, null, '/other', 'Aborted', '', 10, ?, 0, 0)", (osid, tu))
+    c.execute("insert into session_message values (?, ?, 'assistant', 1, 10, ?, ?)", (mid, osid, tu, json.dumps({'error': {'type': 'aborted'}})))
+    c.execute("insert into session_part values (?, ?, 0, 'tool', ?, 10, ?, ?)", (mid, osid, f"call_ab_{i}", tu, json.dumps({'type': 'tool', 'id': f"call_ab_{i}", 'name': 'shell', 'state': {'status': 'running'}})))
+asid = sys.argv[2]
+c.execute("insert into session_v2 values (?, null, '/other', 'Active21', '', 10, 500, 0, 500)", (asid,))
+c.execute("insert into session_message values ('msg_p5r4act21', ?, 'assistant', 1, 10, 500, '{}')", (asid,))
+c.execute("insert into session_part values ('msg_p5r4act21', ?, 0, 'tool', 'call_act_21', 10, 500, ?)", (asid, json.dumps({'type': 'tool', 'id': 'call_act_21', 'name': 'shell', 'state': {'status': 'running'}})))
+c.commit()`, sidActive21)
+
+		env := setupP5OCHerdr(t, true, true, "v25", sidA, db, p5OCPermAnsi("Allow once"), 572, 672)
+		snap, err := env.h.srv.ocCallCheck(context.Background(), env.sess, db, sidA, "")
+		if err != nil || !snap.Found {
+			t.Fatalf("ocCallCheck failed: (%+v, %v)", snap, err)
+		}
+		if snap.DirSessionCount != 1 {
+			t.Fatalf("DirSessionCount = %d, want 1", snap.DirSessionCount)
+		}
+		if len(snap.OtherOpenToolSIDs) == 0 || snap.OtherOpenToolSIDs[0] != sidActive21 {
+			t.Fatalf("OtherOpenToolSIDs = %v, want [%q] (must not be hidden by 20 stale aborted sessions)", snap.OtherOpenToolSIDs, sidActive21)
+		}
+		// Strip agent_session and pane title so only sole-session proof could apply;
+		// because OtherOpenToolSIDs is non-empty, /screen MUST fail closed!
+		noProofPane := herdr.Pane{
+			ID: "w1:p1", Agent: "opencode", AgentStatus: herdr.StatusBlocked,
+			TerminalID: "term-oc-p5", Title: "OC | OpenCode",
+		}
+		env.hd.setSnapshot(
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-p5", "terminal_title_stripped": "OC | OpenCode"}},
+			[]any{map[string]any{"pane_id": "w1:p1", "agent": "opencode", "agent_status": "blocked", "terminal_id": "term-oc-p5", "terminal_title_stripped": "OC | OpenCode"}},
+		)
+		env.h.srv.herdrSocks.setServer(env.id, "p5-r4-sole", 2, func() (*herdr.Snapshot, time.Time) {
+			return &herdr.Snapshot{Panes: []herdr.Pane{noProofPane}}, time.Now()
+		}, nil)
+		scr := env.admin.do("GET", env.base+"screen", nil).json()
+		if ro, _ := scr["approval_readonly"].(bool); !ro || scr["approval_readonly_reason"] != "missing_call_id" {
+			t.Fatalf("sole-session proof must fail closed when 21st session has open tool: %+v", scr)
 		}
 	})
 }

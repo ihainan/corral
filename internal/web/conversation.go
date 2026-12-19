@@ -8783,6 +8783,8 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				var liveOut []byte
 				var baseCursor logReceiptCursor
 				var ocInitSnap convo.OpenCodeCallCheckSnapshot
+				var ocLiveLoc convoLocated
+				var ocLiveProc *convoProc
 				atomicOK := false
 				for attempt := 0; attempt < 2; attempt++ {
 					if front.agent == "opencode" {
@@ -8797,6 +8799,37 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						liveOut, ok = readLiveConvoScreen()
 						if !ok {
 							return
+						}
+						if sess.CurrentPersistence() != "herdr" {
+							freshLoc, lerr := s.execConvoLocateLive(ctx, sess, b.Pane)
+							if lerr != nil {
+								ended.Done()
+								reason = "missing_call_id"
+								writeApprovalTerminalOnly(w)
+								return
+							}
+							if freshLoc.paneOther || freshLoc.paneMissing {
+								ended.Done()
+								reason = "agent_changed"
+								writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this OpenCode session")
+								return
+							}
+							var liveProc *convoProc
+							for i := range freshLoc.procs {
+								p := freshLoc.procs[i]
+								if p.pid == front.pid && p.start == front.start && p.fg && p.agent == "opencode" {
+									liveProc = &p
+									break
+								}
+							}
+							if !freshLoc.noProc && liveProc == nil {
+								ended.Done()
+								reason = "agent_changed"
+								writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this OpenCode session")
+								return
+							}
+							ocLiveLoc = freshLoc
+							ocLiveProc = liveProc
 						}
 						snap2, err2 := s.ocCallCheck(ctx, sess, logPath, sid, wantCallID)
 						if err2 != nil {
@@ -8848,9 +8881,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				_, liveDigest, _ := screenOf(liveOut)
 				plainLiveDigest := liveDigest
 				if front.agent == "opencode" {
+					plainLiveDigest = ocPlainSteadyDigest(liveOut)
 					liveStr = strings.TrimRight(strings.ReplaceAll(liveStr, "\r\n", "\n"), " \t\n")
 					plainLiveStr = strings.TrimRight(panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(liveStr), ""), " \t\n")
-					_, plainLiveDigest, _ = screenOf([]byte(plainLiveStr))
 					liveDigest = ocV2ScreenDigest(plainLiveStr, liveStr)
 				}
 				if cachedScreen == "" && liveDigest != b.Digest {
@@ -8858,6 +8891,14 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					reason = "screen_changed"
 					writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
 					return
+				}
+				if front.agent == "opencode" && cachedScreen != "" && liveDigest != b.Digest {
+					if !convo.MenuPromptSameFor("opencode", cachedScreen, liveStr) {
+						ended.Done()
+						reason = "screen_changed"
+						writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
+						return
+					}
 				}
 				replyScreenText = liveStr
 				replyScreenFromCache = false
@@ -8882,7 +8923,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					if sess.CurrentPersistence() == "herdr" {
 						liveSessOK = s.verifyOpenCodeHerdrSessionLive(ctx, sess, socket, b.Pane, sid, &ocInitSnap)
 					} else {
-						liveSessOK = s.verifyOpenCodeTmuxSessionLive(ctx, sess, b.Pane, sid, front, l, &ocInitSnap)
+						liveSessOK = s.verifyOpenCodeTmuxSessionLive(ctx, sess, b.Pane, sid, ocLiveProc, ocLiveLoc, &ocInitSnap)
 					}
 					if !liveSessOK {
 						ended.Done()
@@ -9233,7 +9274,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 								return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
 							}
 							ocBeforeTimeUpdated = chk2.TimeUpdated
-							return []byte(finalAnsi), nil
+							return finalRaw, nil
 						}
 						curBefore := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
 						if expectedBaseCursor.captured && !expectedBaseCursor.mockMode && curBefore.captured && !curBefore.mockMode {

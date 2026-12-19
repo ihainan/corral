@@ -130,6 +130,17 @@ const ocAskScreen = [
         '  ┃  enter confirm',
       ].join('\n'),
     ],
+    [
+      'stacked footer -> rule -> footer',
+      [
+        '  ┃  Which color should we pick?',
+        '  ┃  ❯ 1. Red',
+        '  ┃    2. Blue',
+        '  ┃  ↑↓ select  enter submit  esc dismiss',
+        '  ┃  ───────────',
+        '  ┃  enter confirm',
+      ].join('\n'),
+    ],
   ]
   for (const [label, scr] of negativeCases) {
     assert.equal(checkDialogReady('opencode', scr).ready, false, `${label} must fail readiness`)

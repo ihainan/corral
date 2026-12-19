@@ -1656,11 +1656,21 @@ function openCodeNumberedMenu(
     const footerTrim = block[bEnd - 1].trim()
     const isKeyHint = isOpenCodeKeyHintFooter(footerTrim)
     if (!isKeyHint && !isOpenCodeStandardEscFooter(footerTrim)) return null
-    let prev = bEnd - 2
-    while (prev >= 0 && !block[prev].trim()) prev--
-    if (prev < 0) return null
-    const prevTrim = block[prev].trim()
-    if (isOpenCodeKeyHintFooter(prevTrim) || isOpenCodeStandardEscFooter(prevTrim)) return null
+    let lastOptIdx = -1
+    for (let i = bEnd - 2; i >= 0; i--) {
+      if (choiceHeadNum.test(block[i])) {
+        lastOptIdx = i
+        break
+      }
+    }
+    if (lastOptIdx < 0) return null
+    for (let i = lastOptIdx + 1; i < bEnd - 1; i++) {
+      const midTrim = block[i].trim()
+      if (!midTrim) continue
+      if (isOpenCodeKeyHintFooter(midTrim) || isOpenCodeStandardEscFooter(midTrim) || isStrictMenuKeyHintLine(midTrim)) {
+        return null
+      }
+    }
     const work = block.slice(0, bEnd)
     if (isKeyHint) {
       work[bEnd - 1] = 'Enter to select · Esc to cancel'
@@ -1669,9 +1679,36 @@ function openCodeNumberedMenu(
     if (m.top < 0 || m.out.length < 2 || m.selected < 0) return null
     return { out: m.out, selected: m.selected, subject: menuSubjectOf(work, m.top, false) }
   }
-  const m = menuAt(slice, false, false, undefined, false, requireFooter, false)
+  const work = slice.slice()
+  const tailTrim = work[end - 1].trim()
+  let footerIdx = -1
+  if (isOpenCodeKeyHintFooter(tailTrim)) {
+    footerIdx = end - 1
+    work[end - 1] = 'Enter to select · Esc to cancel'
+  } else if (isOpenCodeStandardEscFooter(tailTrim) || isStrictMenuKeyHintLine(tailTrim)) {
+    footerIdx = end - 1
+  }
+  if (footerIdx > 0) {
+    let lastOptIdx = -1
+    for (let i = footerIdx - 1; i >= 0; i--) {
+      if (choiceHeadNum.test(work[i])) {
+        lastOptIdx = i
+        break
+      }
+    }
+    if (lastOptIdx >= 0) {
+      for (let i = lastOptIdx + 1; i < footerIdx; i++) {
+        const midTrim = work[i].trim()
+        if (!midTrim) continue
+        if (isOpenCodeKeyHintFooter(midTrim) || isOpenCodeStandardEscFooter(midTrim) || isStrictMenuKeyHintLine(midTrim)) {
+          return null
+        }
+      }
+    }
+  }
+  const m = menuAt(work, false, false, undefined, false, requireFooter, false)
   if (m.top < 0 || m.out.length < 2 || m.selected < 0) return null
-  return { out: m.out, selected: m.selected, subject: menuSubjectOf(slice, m.top, false) }
+  return { out: m.out, selected: m.selected, subject: menuSubjectOf(work, m.top, false) }
 }
 
 // choices: the menu's, as the agent whose screen it is draws it (agent:
