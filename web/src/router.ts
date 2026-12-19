@@ -95,6 +95,7 @@ interface RouterEntryMeta {
   epoch: number
   key: string
   seq: number
+  emptyObj?: true
 }
 
 const sessionId =
@@ -113,14 +114,22 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v)
 }
 
-function samePublicState(a: unknown, b: unknown): boolean {
+function samePublicState(a: unknown, b: unknown, depth = 0): boolean {
   if (Object.is(a, b)) return true
+  if (depth >= 6) return false
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!samePublicState(a[i], b[i], depth + 1)) return false
+    }
+    return true
+  }
   if (isPlainObject(a) && isPlainObject(b)) {
     const ka = Object.keys(a)
     const kb = Object.keys(b)
     if (ka.length !== kb.length) return false
     for (const k of ka) {
-      if (!Object.prototype.hasOwnProperty.call(b, k) || !Object.is(a[k], b[k])) return false
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !samePublicState(a[k], b[k], depth + 1)) return false
     }
     return true
   }
@@ -150,6 +159,14 @@ function withEntryMeta(state: unknown, meta: RouterEntryMeta): unknown {
     return { [ROUTER_META_KEY]: meta }
   }
   if (isPlainObject(state)) {
+    const publicKeys = Object.keys(state).filter((k) => k !== ROUTER_META_KEY)
+    if (publicKeys.length === 0) {
+      const prevRaw = state[ROUTER_META_KEY]
+      const wasNullEnvelope = isPlainObject(prevRaw) && prevRaw.emptyObj !== true
+      return {
+        [ROUTER_META_KEY]: wasNullEnvelope ? meta : { ...meta, emptyObj: true as const },
+      }
+    }
     return { ...state, [ROUTER_META_KEY]: meta }
   }
   return state
@@ -158,9 +175,13 @@ function withEntryMeta(state: unknown, meta: RouterEntryMeta): unknown {
 function stripEntryMeta(state: unknown): unknown {
   if (!isPlainObject(state)) return state
   if (!(ROUTER_META_KEY in state)) return state
+  const raw = state[ROUTER_META_KEY]
   const copy = { ...state }
   delete copy[ROUTER_META_KEY]
-  return Object.keys(copy).length === 0 ? null : copy
+  if (Object.keys(copy).length === 0) {
+    return isPlainObject(raw) && raw.emptyObj === true ? {} : null
+  }
+  return copy
 }
 
 function readCurrentUrl(): string {
@@ -197,6 +218,7 @@ let inRouterHistoryCall = false
 
 function routerPushState(data: unknown, url?: string | URL | null): void {
   if (typeof history === 'undefined') return
+  replacedWhileGuardedUrl = null
   inRouterHistoryCall = true
   try {
     if (history === wrappedHistory && rawPushState) {
@@ -328,6 +350,8 @@ let browserMeta: RouterEntryMeta | null = null
 let shadowEntries: ShadowEntry[] = [{ url: currentUrl, key: null, publicState: stripEntryMeta(currentState) }]
 let shadowIdx = 0
 let lastHistoryLength = readHistoryLength()
+let replacedWhileGuardedUrl: string | null = null
+let pendingNativeFragmentUrl: string | null = null
 
 let guardToken = 0
 let navRevert: NavRevertState | null = null
@@ -506,6 +530,7 @@ if (rawPushState && rawReplaceState) {
       rawPushState(nextData, unused, url)
       const newUrl = readCurrentUrl()
       lastHistoryLength = readHistoryLength()
+      replacedWhileGuardedUrl = null
       browserMeta = nextMeta
       shadowPush(newUrl, nextMeta?.key ?? null, publicState)
       if (!isRouterTraversalPending() && (newUrl === currentUrl || navGuards.size === 0)) {
@@ -539,20 +564,14 @@ if (rawPushState && rawReplaceState) {
         browserMeta && liveBefore && liveBefore.sid === sessionId && liveBefore.key === browserMeta.key
           ? browserMeta
           : null
-      const incomingMeta = readEntryMeta(data)
       let nextData = data
       let nextMeta: RouterEntryMeta | null = null
       const publicState = stripEntryMeta(data)
       if (isPlainObject(data)) {
-        if (incomingMeta && incomingMeta.sid === sessionId && baseMeta && incomingMeta.key === baseMeta.key) {
-          nextMeta = baseMeta
-        } else if (baseMeta) {
-          nextMeta = makeMeta(baseMeta.epoch, baseMeta.seq)
-          nextData = withEntryMeta(data, nextMeta)
-        } else {
-          nextMeta = makeMeta(++epochCounter, 0)
-          nextData = withEntryMeta(data, nextMeta)
-        }
+        // Always mint a fresh RouterEntryMeta.key on replaceState (never reuse baseMeta.key)
+        // so an external replaceState(history.state, '', '/other') can never spoof prevKey.
+        nextMeta = baseMeta ? makeMeta(baseMeta.epoch, baseMeta.seq) : makeMeta(++epochCounter, 0)
+        nextData = withEntryMeta(data, nextMeta)
       }
       rawReplaceState(nextData, unused, url)
       const newUrl = readCurrentUrl()
@@ -560,10 +579,13 @@ if (rawPushState && rawReplaceState) {
       browserMeta = nextMeta
       shadowReplace(newUrl, nextMeta?.key ?? null, publicState)
       if (!isRouterTraversalPending() && (newUrl === currentUrl || navGuards.size === 0)) {
+        replacedWhileGuardedUrl = null
         currentUrl = newUrl
         currentState = readHistoryState()
         currentMeta = nextMeta
         committedShadowIdx = shadowIdx
+      } else if (!isRouterTraversalPending() && newUrl !== currentUrl && navGuards.size > 0) {
+        replacedWhileGuardedUrl = newUrl
       }
     }
   } catch {
@@ -618,7 +640,10 @@ function syncCurrentFromBrowser(opts?: { isHashPush?: boolean }): void {
     currentMeta = meta && meta.sid === sessionId ? meta : null
     browserMeta = currentMeta
     const publicState = stripEntryMeta(currentState)
-    if (opts?.isHashPush || (grewHistory && currentMeta === null)) {
+    const matchedNativeFragment =
+      pendingNativeFragmentUrl !== null && currentUrl === pendingNativeFragmentUrl && currentMeta === null
+    if (matchedNativeFragment) pendingNativeFragmentUrl = null
+    if (opts?.isHashPush || ((grewHistory || matchedNativeFragment) && currentMeta === null)) {
       shadowPush(currentUrl, currentMeta?.key ?? null, publicState)
     } else {
       const idx = resolveShadowIndex(currentUrl, currentMeta?.key ?? null, publicState, shadowIdx)
@@ -683,6 +708,7 @@ export function navigate(
     return true
   }
   guardToken++
+  replacedWhileGuardedUrl = null
   clearPendingTraversals()
   const nav = getNavigation()
   if (nav) {
@@ -875,7 +901,7 @@ function armFallbackRevertOnce(rev: FallbackRevertState): void {
     const validLive = liveMeta && liveMeta.sid === sessionId ? liveMeta : null
     const livePublic = stripEntryMeta(liveState)
     const atPrev = rev.prevKey
-      ? validLive?.key === rev.prevKey
+      ? validLive?.key === rev.prevKey && liveUrl === rev.prevUrl
       : liveUrl === rev.prevUrl && samePublicState(livePublic, rev.prevPublicState)
     if (atPrev) {
       currentUrl = liveUrl
@@ -939,8 +965,10 @@ function handleBlockedWithNavigation(
   targetId: string | null,
 ): boolean {
   const myToken = ++guardToken
-  const canTraverseBack = Boolean(prevKey && prevKey !== targetKey && findNavEntry(nav, prevKey, prevId))
+  const sameEntryInPlace = Boolean(prevKey && targetKey === prevKey && targetUrl !== prevUrl)
+  const canTraverseBack = Boolean(!sameEntryInPlace && prevKey && prevKey !== targetKey && findNavEntry(nav, prevKey, prevId))
   let didPushFallback = false
+  let didReplaceInPlace = false
   const latestTarget: NavTargetRef = {
     key: targetKey,
     id: targetId,
@@ -975,6 +1003,11 @@ function handleBlockedWithNavigation(
       navRevert.proceedAfterRevert = true
       return
     }
+    if (didReplaceInPlace) {
+      routerReplaceState(latestTarget.state, latestTarget.url)
+      commitBrowserLocation()
+      return
+    }
     if (didPushFallback) {
       const curNav = getNavigation()
       if (curNav && latestTarget.key && findNavEntry(curNav, latestTarget.key, latestTarget.id)) {
@@ -1001,6 +1034,15 @@ function handleBlockedWithNavigation(
     }
   }
   if (!blocked) return false
+
+  if (sameEntryInPlace) {
+    // External replaceState overwrote the current history slot in-place; restore prevUrl
+    // in-place via replaceState so Forward history entries remain 100% intact.
+    didReplaceInPlace = true
+    routerReplaceState(prevState, prevUrl)
+    syncCurrentFromBrowser()
+    return true
+  }
 
   if (canTraverseBack && prevKey) {
     const rev: NavRevertState = {
@@ -1048,7 +1090,11 @@ function handleBlockedWithoutNavigation(
     targetUrl,
     targetPublicState,
   )
-  const hasReversibleDelta = delta !== 0 && hasHistoryGo()
+  const isInPlaceReplace = Boolean(
+    replacedWhileGuardedUrl !== null && targetUrl === replacedWhileGuardedUrl && delta === 0,
+  )
+  replacedWhileGuardedUrl = null
+  const hasReversibleDelta = !isInPlaceReplace && delta !== 0 && hasHistoryGo()
 
   const latestTarget: FallbackTargetRef = {
     key: targetMeta?.key ?? null,
@@ -1077,7 +1123,7 @@ function handleBlockedWithoutNavigation(
       return
     }
     const atPrev = prevMeta
-      ? validLive?.key === prevMeta.key
+      ? validLive?.key === prevMeta.key && liveUrl === prevUrl
       : validLive === null &&
         liveUrl === prevUrl &&
         samePublicState(livePublic, prevPublicState) &&
@@ -1093,6 +1139,12 @@ function handleBlockedWithoutNavigation(
   const proceed = () => {
     if (myToken !== guardToken) return
     guardToken++
+    if (isInPlaceReplace) {
+      routerReplaceState(latestTarget.state, latestTarget.url)
+      shadowReplace(latestTarget.url, latestTarget.key, latestTarget.publicState)
+      commitBrowserLocation()
+      return
+    }
     if (hasReversibleDelta) {
       if (fallbackRevert && fallbackRevert.token === myToken) {
         fallbackRevert.proceedAfterRevert = true
@@ -1117,6 +1169,22 @@ function handleBlockedWithoutNavigation(
     }
   }
   if (!blocked) return false
+
+  if (isInPlaceReplace) {
+    // External replaceState overwrote the current slot in-place; restore prevUrl in-place
+    // via replaceState so Forward history entries remain 100% intact.
+    routerReplaceState(prevState, prevUrl)
+    shadowReplace(prevUrl, prevMeta?.key ?? null, prevPublicState)
+    currentUrl = readCurrentUrl()
+    currentState = readHistoryState()
+    currentMeta = prevMeta
+    browserMeta = prevMeta
+    if (prevShadowIdx >= 0) {
+      shadowIdx = prevShadowIdx
+      committedShadowIdx = prevShadowIdx
+    }
+    return true
+  }
 
   if (hasReversibleDelta) {
     const rev: FallbackRevertState = {
@@ -1246,7 +1314,7 @@ function handlePopstate(): void {
   if (fallbackRevert) {
     const rev = fallbackRevert
     const isBackAtPrev = rev.prevKey
-      ? Boolean(validTargetMeta && validTargetMeta.key === rev.prevKey)
+      ? Boolean(validTargetMeta && validTargetMeta.key === rev.prevKey && targetUrl === rev.prevUrl)
       : validTargetMeta === null &&
         targetUrl === rev.prevUrl &&
         samePublicState(targetPublicState, rev.prevPublicState) &&
@@ -1355,11 +1423,32 @@ function handlePopstate(): void {
       }
     }
 
-    // Compensation budget exhausted or delta unknown: clear revert and restore prevUrl in one step
-    // without issuing further history.go calls.
+    // Compensation budget exhausted or delta unknown: clear revert and restore prevUrl cleanly
+    // without issuing further history.go calls. If we landed back on the exact same slot (e.g.
+    // external replaceState overwrote prevUrl's slot with a new key/URL before Back), restore
+    // prevUrl in-place via replaceState; otherwise fall back to single-step pushState.
     clearFallbackRevert()
     if (rev.pendingNavigate) {
       executePendingNavigate(rev.pendingNavigate)
+      return
+    }
+    const sameReplacedSlot = Boolean(
+      rev.prevMeta &&
+        validTargetMeta &&
+        validTargetMeta.epoch === rev.prevMeta.epoch &&
+        validTargetMeta.seq === rev.prevMeta.seq,
+    )
+    if (sameReplacedSlot) {
+      routerReplaceState(rev.prevState, rev.prevUrl)
+      shadowReplace(rev.prevUrl, rev.prevMeta?.key ?? null, rev.prevPublicState)
+      currentUrl = readCurrentUrl()
+      currentState = readHistoryState()
+      currentMeta = rev.prevMeta
+      browserMeta = rev.prevMeta
+      if (rev.prevShadowIdx >= 0) {
+        shadowIdx = rev.prevShadowIdx
+        committedShadowIdx = rev.prevShadowIdx
+      }
       return
     }
     const curIdx = resolveShadowIndex(targetUrl, validTargetMeta?.key ?? null, targetPublicState, rev.prevShadowIdx)
@@ -1404,8 +1493,12 @@ function handlePopstate(): void {
   const effectiveTargetMeta = staleStubMeta ? null : validTargetMeta
   const curLen = readHistoryLength()
   const grewHistory = curLen > lastHistoryLength
+  const matchedNativeFragment =
+    pendingNativeFragmentUrl !== null && targetUrl === pendingNativeFragmentUrl && effectiveTargetMeta === null
+  if (matchedNativeFragment) pendingNativeFragmentUrl = null
+  const isNewFragmentPush = (grewHistory || matchedNativeFragment) && effectiveTargetMeta === null
   if (navGuards.size > 0 && targetUrl !== prevUrl) {
-    if (grewHistory && effectiveTargetMeta === null) {
+    if (isNewFragmentPush) {
       lastHistoryLength = curLen
       shadowPush(targetUrl, null, targetPublicState)
     }
@@ -1422,8 +1515,9 @@ function handlePopstate(): void {
     ) {
       return
     }
-    if (grewHistory && effectiveTargetMeta === null) {
+    if (isNewFragmentPush) {
       // Already pushed to shadowEntries above; commit without pushing twice.
+      replacedWhileGuardedUrl = null
       currentUrl = targetUrl
       currentState = targetState
       currentMeta = null
@@ -1433,7 +1527,12 @@ function handlePopstate(): void {
       return
     }
   }
-  commitBrowserLocation()
+  replacedWhileGuardedUrl = null
+  if (isNewFragmentPush) {
+    commitBrowserLocation({ isHashPush: true })
+  } else {
+    commitBrowserLocation()
+  }
   if (staleStubMeta) {
     currentMeta = null
     browserMeta = null
@@ -1444,6 +1543,7 @@ function handleHashchange(): void {
   if (isRouterTraversalPending()) {
     return
   }
+  replacedWhileGuardedUrl = null
   const targetUrl = readCurrentUrl()
   if (targetUrl === currentUrl) return
 
@@ -1493,9 +1593,48 @@ function handleHashchange(): void {
   commitBrowserLocation({ isHashPush: true })
 }
 
-if (typeof window !== 'undefined') {
+function handleWindowClick(e: Event): void {
+  if (getNavigation()) return
+  if ((e as { defaultPrevented?: boolean }).defaultPrevented) return
+  const target = e.target as { closest?: (sel: string) => Element | null } | null
+  const anchor = typeof target?.closest === 'function' ? target.closest('a[href]') : null
+  if (!anchor) return
+  const rawHref = anchor.getAttribute('href')
+  if (!rawHref) return
+  if (anchor.hasAttribute('download')) return
+  const targetAttr = anchor.getAttribute('target')
+  if (targetAttr && targetAttr !== '_self') return
+  let targetHash = ''
+  if (rawHref.startsWith('#')) {
+    targetHash = rawHref
+  } else {
+    try {
+      const resolved = new URL(rawHref, location.href)
+      if (
+        resolved.origin !== location.origin ||
+        resolved.pathname !== location.pathname ||
+        resolved.search !== location.search ||
+        !resolved.hash
+      ) {
+        return
+      }
+      targetHash = resolved.hash
+    } catch {
+      return
+    }
+  }
+  const fragUrl = (location.pathname || '') + (location.search || '') + targetHash
+  if (fragUrl === readCurrentUrl()) return
+  pendingNativeFragmentUrl = fragUrl
+  setTimeout(() => {
+    if (pendingNativeFragmentUrl === fragUrl) pendingNativeFragmentUrl = null
+  }, 0)
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('popstate', handlePopstate)
   window.addEventListener('hashchange', handleHashchange)
+  window.addEventListener('click', handleWindowClick)
 }
 
 // onNavigate calls f after each change of the address (navigate, back and forward).

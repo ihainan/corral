@@ -1238,8 +1238,218 @@ async function runSuiteForMode(chromeBin, baseUrl, mode) {
       )
     }
 
+    // -------------------------------------------------------------------------
+    // Case 13 (Round 5 Fix 1): External history.replaceState(history.state, '', '/agents')
+    //         while dirty on /settings/sysconf/storage + Back #1 + Cancel + Back #2
+    //         MUST NOT bypass navGuards!
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/agents')
+      await waitFor(`location.pathname === '/agents'`, 'Case 13 loaded /agents (0)')
+      await evalJson(`(() => {
+        window.history.pushState({ case13: true }, '', '/settings/sysconf/storage');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+      await waitFor(
+        `location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`,
+        'Case 13 entered /settings/sysconf/storage (1)',
+      )
+      await editRetentionDays('.sm-shell.is-page', '42')
+
+      // External replaceState passing history.state (same object containing __corralRouter) to '/agents'
+      await evalJson(`(() => {
+        window.__case13Guards = [];
+        window.__corralNavGuardHook = (info) => window.__case13Guards.push(info);
+        history.replaceState(history.state, '', '/agents');
+      })()`)
+
+      // Back #1 -> must open confirm and restore /settings/sysconf/storage (NOT stay on /agents silently!)
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 13 Back #1 opened confirm')
+      await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 13 Back #1 restored /settings/sysconf/storage')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname`), '/settings/sysconf/storage', `[${mode}] Case 13 Cancel keeps /settings/sysconf/storage`)
+      assert.equal(await evalJson(`document.querySelector('.sm-shell.is-page input[type="number"]')?.value`), '42', `[${mode}] Case 13 Cancel preserves draft 42`)
+
+      // Back #2 -> MUST still invoke navGuards (never bypassed!)
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 13 Back #2 opened confirm (guard not bypassed)')
+      assert.equal(await evalJson(`window.__case13Guards.length`), 2, `[${mode}] Case 13 both Back #1 and Back #2 must invoke navGuards`)
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/agents'`, 'Case 13 Confirm landed cleanly on /agents')
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 14 (Round 5 Fix 2): External in-place replaceState(null, '', '/agents')
+    //         + PopStateEvent('popstate') while dirty on /settings/sysconf/storage
+    //         with /keys ahead must restore in-place and preserve /keys in Forward!
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/settings/sysconf/storage')
+      await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 14 loaded storage (0)')
+      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
+      await waitFor(`location.pathname === '/keys'`, 'Case 14 navigated to /keys (1)')
+      await evalJson(`history.back()`)
+      await waitFor(
+        `location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`,
+        'Case 14 Back to storage (0)',
+      )
+      await editRetentionDays('.sm-shell.is-page', '42')
+
+      // In-place replaceState + synthetic popstate -> Cancel -> must stay on /settings & preserve /keys ahead!
+      await evalJson(`(() => {
+        history.replaceState(null, '', '/agents');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 14 in-place replaceState+popstate opened confirm')
+      await waitFor(`location.pathname === '/settings/sysconf/storage'`, 'Case 14 restored /settings/sysconf/storage in-place')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname`), '/settings/sysconf/storage', `[${mode}] Case 14 Cancel stays on /settings/sysconf/storage`)
+      assert.equal(await evalJson(`document.querySelector('.sm-shell.is-page input[type="number"]')?.value`), '42', `[${mode}] Case 14 Cancel keeps draft 42`)
+
+      // Forward MUST still reach /keys (not truncated by pushState!)
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 14 Forward to /keys opened confirm (forward history intact)')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/keys'`, 'Case 14 Confirm Forward landed on /keys')
+
+      // Also verify in-place replaceState + Confirm lands on /agents while keeping /keys in Forward!
+      await evalJson(`history.back()`)
+      await waitFor(`location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, 'Case 14b Back to storage')
+      await editRetentionDays('.sm-shell.is-page', '48')
+      await evalJson(`(() => {
+        history.replaceState(null, '', '/agents');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      })()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, 'Case 14b in-place replaceState+popstate opened confirm')
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/agents'`, 'Case 14b Confirm landed on /agents in-place')
+      await evalJson(`history.forward()`)
+      await waitFor(`location.pathname === '/keys'`, 'Case 14b Forward after in-place Confirm still lands on /keys')
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 15 (Round 5 Fix 3): Empty object {} and nested object/array state via
+    //         replaceState on /settings before /agents -> /keys -> dirty Forward
+    //         Cancel preserves /keys in Forward history.
+    // -------------------------------------------------------------------------
+    for (const [label, stateExpr] of [
+      ['empty-object', '{}'],
+      ['nested-object', "{ draft: { id: 1, tags: ['a', 'b'] } }"],
+    ]) {
+      await loadPath('/settings/sysconf/storage')
+      await waitFor(`Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`, `Case 15 (${label}) loaded storage`)
+      await evalJson(`history.replaceState(${stateExpr}, '')`)
+      await evalJson(`document.querySelector('a[href="/agents"]').click()`)
+      await waitFor(`location.pathname === '/agents'`, `Case 15 (${label}) navigated to /agents`)
+      await evalJson(`document.querySelector('a[href="/keys"]').click()`)
+      await waitFor(`location.pathname === '/keys'`, `Case 15 (${label}) navigated to /keys`)
+
+      await evalJson(`history.go(-2)`)
+      await waitFor(
+        `location.pathname === '/settings/sysconf/storage' && Boolean(document.querySelector('.sm-shell.is-page .preset-chip[aria-expanded]'))`,
+        `Case 15 (${label}) go(-2) returned to storage`,
+      )
+      if (label === 'nested-object') {
+        assert.deepEqual(
+          await evalJson(`history.state?.draft`),
+          { id: 1, tags: ['a', 'b'] },
+          `[${mode}] Case 15 nested object state preserved`,
+        )
+      }
+      await editRetentionDays('.sm-shell.is-page', '42')
+
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, `Case 15 (${label}) Forward opened confirm`)
+      await waitFor(`location.pathname === '/settings/sysconf/storage'`, `Case 15 (${label}) reverted to storage`)
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname`), '/settings/sysconf/storage', `[${mode}] Case 15 (${label}) Cancel stays on storage`)
+
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog .btn-danger'))`, `Case 15 (${label}) second Forward opened confirm`)
+      await clickDiscardInConfirm()
+      await waitFor(`location.pathname === '/agents'`, `Case 15 (${label}) Confirm landed on /agents`)
+      await evalJson(`history.forward()`)
+      await waitFor(`location.pathname === '/keys'`, `Case 15 (${label}) Forward after /agents landed on /keys`)
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 16 (Round 5 Fix 4): Revisiting earlier hash via native <a href="#storage">
+    //         while Forward entry exists (history.length does NOT grow!):
+    //         #security -> #storage -> #features -> /admin/users -> Back to #features
+    //         -> native <a href="#storage"> -> /admin/users -> Back to #storage -> dirty
+    //         -> Back to #features -> Cancel -> Forward still lands on /admin/users!
+    // -------------------------------------------------------------------------
+    {
+      await loadPath('/admin/settings#security')
+      await waitFor(
+        `location.hash === '#security' && /Security|安全与登录/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 16 loaded #security (0)',
+      )
+      const clickNativeHash = async (hash) => {
+        await evalJson(`(() => {
+          const a = document.createElement('a');
+          a.href = ${JSON.stringify(hash)};
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        })()`)
+      }
+      await clickNativeHash('#storage')
+      await waitFor(
+        `location.hash === '#storage' && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 16 native #storage (1)',
+      )
+      await clickNativeHash('#features')
+      await waitFor(
+        `location.hash === '#features' && /Features|功能与默认[值项]/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 16 native #features (2)',
+      )
+      await evalJson(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]').click()`)
+      await waitFor(`location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`, 'Case 16 navigated to /admin/users (3)')
+
+      // Back to #features (2) while /admin/users (3) is ahead in Forward history (history.length stays constant!)
+      await evalJson(`history.back()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#features' && /Features|功能与默认[值项]/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 16 Back to #features (2)',
+      )
+
+      // Native <a href="#storage"> truncates slot 3 and pushes #storage at slot 3 (history.length unchanged!)
+      await clickNativeHash('#storage')
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && /Storage|存储与录像/.test(document.querySelector('.dialog.settings-modal .sm-head')?.textContent || '')`,
+        'Case 16 native <a href="#storage"> pushed new slot 3',
+      )
+      await evalJson(`document.querySelector('.dialog.settings-modal a[href="/admin/users"]').click()`)
+      await waitFor(`location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`, 'Case 16 navigated to /admin/users (4)')
+
+      // Back to #storage (3) -> dirty edit -> Back to #features (2) -> Cancel -> Forward still lands on /admin/users (4)!
+      await evalJson(`history.back()`)
+      await waitFor(
+        `location.pathname === '/admin/settings' && location.hash === '#storage' && Boolean(document.querySelector('.dialog.settings-modal'))`,
+        'Case 16 Back to #storage (3)',
+      )
+      await editRetentionDays('.dialog.settings-modal', '42')
+
+      await evalJson(`history.back()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 16 dirty Back to #features opened confirm')
+      await waitFor(`location.pathname === '/admin/settings' && location.hash === '#storage'`, 'Case 16 reverted cleanly to #storage (3)')
+      await clickCancelInConfirm()
+      assert.equal(await evalJson(`location.pathname + location.hash`), '/admin/settings#storage', `[${mode}] Case 16 Cancel stays on #storage`)
+      assert.equal(await evalJson(`document.querySelector('.dialog.settings-modal input[type="number"]')?.value`), '42', `[${mode}] Case 16 Cancel keeps draft 42`)
+
+      await evalJson(`history.forward()`)
+      await waitFor(`Boolean(document.querySelector('.dialog:not(.settings-modal) .btn-danger'))`, 'Case 16 Forward to /admin/users opened confirm (forward history preserved)')
+      await clickDiscardInConfirm()
+      await waitFor(
+        `location.pathname === '/admin/users' && !document.querySelector('.dialog.settings-modal')`,
+        'Case 16 Confirm Forward landed cleanly on /admin/users',
+      )
+    }
+
     assert.deepEqual(cdp.errors, [], `[${mode}] zero uncaught page exceptions`)
-    console.log(`[router-history-e2e] ${mode}: all 12 cases passed`)
+    console.log(`[router-history-e2e] ${mode}: all 16 cases passed`)
   } finally {
     cdp?.close()
     await stopProcessGroup(proc)
