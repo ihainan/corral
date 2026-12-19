@@ -4285,6 +4285,11 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .convo-ask-ans.is-unanswered {
   color: var(--term-fg-3); background: transparent; border-style: dashed;
 }
+.convo-ask-ans.is-pending {
+  color: var(--term-warn-text);
+  background: color-mix(in srgb, var(--term-warn-text) 8%, var(--term-chrome));
+  border-color: color-mix(in srgb, var(--term-warn-text) 32%, var(--term-line));
+}
 .convo-ask-plan { max-height: 50vh; overflow: auto; margin: 0; padding: 8px 12px; border-radius: var(--r); border: 1px solid var(--term-line); background: var(--term-chrome); }
 .convo-ask-plan.is-expanded { max-height: 60vh; }
 

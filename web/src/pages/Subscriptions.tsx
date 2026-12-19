@@ -7,7 +7,7 @@ import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
 import { BackButton, EmptyState, LoadError, useToast } from '../components/ui'
 import { AgentIcon } from '../terminal/agentIcons'
-import { emitSubscriptionQuotaSync, quotaPlanLabel } from '../terminal/quotaPlan'
+import { emitSubscriptionQuotaInvalidate, emitSubscriptionQuotaSync, quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
 import {
   effectiveWindowTone,
@@ -547,28 +547,45 @@ function setRefreshLockState(next: Partial<RefreshLockState>) {
 
 function syncSubscriptionItemsToQuotaBar(list: readonly SubscriptionItem[]) {
   for (const item of list) {
-    if ((item.provider !== 'agy' && item.provider !== 'claude') || !item.quota?.known) continue
+    if (!item.quota?.known) continue
     const updatedAt = Math.max(item.quota.updated_at ?? 0, item.updated_at ?? 0)
     if (updatedAt <= 0) continue
-    const hostIds = new Set<number>()
-    if (item.host_id > 0) hostIds.add(item.host_id)
-    for (const h of item.hosts ?? []) {
-      if (h.host_id > 0) hostIds.add(h.host_id)
-    }
-    for (const hid of hostIds) {
-      emitSubscriptionQuotaSync({
-        provider: item.provider,
-        host_id: hid,
-        updated_at: updatedAt,
-        quota: {
-          known: true,
+    if (item.provider === 'agy') {
+      // Antigravity subscriptions are strictly host-scoped (`account_key: "host:<host_id>"`),
+      // so `item.host_id` unambiguously identifies that single host's current quota.
+      if (item.host_id > 0) {
+        emitSubscriptionQuotaSync({
+          provider: 'agy',
+          host_id: item.host_id,
           updated_at: updatedAt,
-          plan: item.quota.plan || item.plan,
-          five_hour: item.quota.five_hour,
-          weekly: item.quota.weekly,
-          groups: item.quota.groups,
-        },
-      })
+          quota: {
+            known: true,
+            updated_at: updatedAt,
+            plan: item.quota.plan || item.plan,
+            five_hour: item.quota.five_hour,
+            weekly: item.quota.weekly,
+            groups: item.quota.groups,
+          },
+        })
+      }
+      continue
+    }
+    if (item.provider === 'claude') {
+      // Claude `item.hosts` retains historical host associations across account switches:
+      // never push another account's payload directly into a host's status bar; emit a
+      // cache-invalidation signal so mounted views re-fetch their host's actual current account.
+      const hostIds = new Set<number>()
+      if (item.host_id > 0) hostIds.add(item.host_id)
+      for (const h of item.hosts ?? []) {
+        if (h.host_id > 0) hostIds.add(h.host_id)
+      }
+      for (const hid of hostIds) {
+        emitSubscriptionQuotaInvalidate({
+          provider: 'claude',
+          host_id: hid,
+          updated_at: updatedAt,
+        })
+      }
     }
   }
 }

@@ -57,6 +57,7 @@ export interface ThoughtTranslationState {
   enabled: boolean
   mode: TranslateMode
   status: 'idle' | 'consent' | 'loading' | 'done' | 'skipped' | 'error'
+  pending?: boolean
   text?: string
   error?: string
   errorCode?: string
@@ -744,9 +745,10 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
     enqueue(mode, lang, trimmed, !!opts.priority)
   }, [opts.active, config, needs, awaitingConsent, entry, mode, lang, trimmed, opts.priority, configStale])
 
+  const pending = enabled && needs && !awaitingConsent && !entry && !configStale
   if (!enabled || !trimmed) return { enabled, mode, status: 'idle' }
   if (!needs) return { enabled, mode, status: 'skipped' }
-  if (!configLoaded) return { enabled, mode, status: opts.active ? 'loading' : 'idle' }
+  if (!configLoaded) return { enabled, mode, status: opts.active ? 'loading' : 'idle', pending }
   if (awaitingConsent) {
     const ownerKey = activeConsentCounts.keys().next().value
     const showConsent = opts.active && (ownerKey === key || !!opts.priority)
@@ -760,7 +762,7 @@ export function useThoughtTranslation(text: string, opts: { active: boolean; pri
       disclosureHost: showConsent ? translateDisclosureHost(config) : undefined,
     }
   }
-  if (!entry) return { enabled, mode, status: opts.active ? 'loading' : 'idle' }
+  if (!entry) return { enabled, mode, status: opts.active ? 'loading' : 'idle', pending }
   return {
     enabled,
     mode,

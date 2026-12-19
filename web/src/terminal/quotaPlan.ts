@@ -47,16 +47,134 @@ export interface SyncedQuota {
 export type SyncQuotaProvider = 'agy' | 'claude'
 
 export interface SubscriptionQuotaSyncEvent {
-  provider: SyncQuotaProvider
+  provider: 'agy'
   host_id: number
   updated_at: number
   quota: SyncedQuota
+}
+
+export interface SubscriptionQuotaInvalidateEvent {
+  provider: 'claude'
+  host_id: number
+  updated_at: number
 }
 
 export interface QuotaSyncStateLike {
   known?: boolean
   updated_at?: number
   read_failed?: boolean
+}
+
+export interface QuotaSeenLike<Q extends QuotaSyncStateLike = QuotaSyncStateLike> {
+  at: number
+  q: Q | 'failed'
+  last?: Q
+  lastAt?: number
+  n: number
+  cachedOnly?: boolean
+}
+
+function effectiveQuotaUpdatedAt(entry: QuotaSeenLike | undefined): {
+  known: boolean
+  healthy: boolean
+  updatedAt: number
+} {
+  if (!entry) return { known: false, healthy: false, updatedAt: 0 }
+  const qObj = entry.q !== 'failed' ? entry.q : undefined
+  const qKnown = !!qObj?.known
+  const qHealthy = qKnown && !qObj?.read_failed
+  const effective = qKnown ? qObj : entry.last?.known ? entry.last : undefined
+  const updatedAt =
+    effective && typeof effective.updated_at === 'number' && Number.isFinite(effective.updated_at) && effective.updated_at > 0
+      ? effective.updated_at
+      : 0
+  return { known: !!effective, healthy: qHealthy, updatedAt }
+}
+
+// Unified monotonicity guard shared by both `askQuota` responses and
+// subscription-to-status-bar sync:
+// - When both incoming `q` and existing `was.q` (or `was.last`) are `known`
+//   with positive `updated_at` timestamps:
+//   - Never allow a strictly older `incoming.updated_at < existing.updated_at` to overwrite `existing`.
+//   - Always allow a strictly newer `incoming.updated_at > existing.updated_at` to win even if `n < was.n`
+//     (bumping stored `n = Math.max(was.n, n)`).
+// - When timestamps are equal, healthy reads beat failed/read_failed entries and
+//   active reads upgrade `cachedOnly` entries without downgrading active entries.
+// - Otherwise use request sequence `n` as tie-breaker.
+export function mergeQuotaSeen<Q extends QuotaSyncStateLike>(
+  was: QuotaSeenLike<Q> | undefined,
+  incoming: Omit<QuotaSeenLike<Q>, 'n'>,
+  n: number,
+): { entry: QuotaSeenLike<Q>; changed: boolean } {
+  if (!was) {
+    return { entry: { ...incoming, n }, changed: true }
+  }
+  const inPrimaryKnown = incoming.q !== 'failed' && !!incoming.q.known
+  const inPrimaryHealthy = inPrimaryKnown && !(incoming.q as QuotaSyncStateLike).read_failed
+  const inPrimaryAt =
+    inPrimaryKnown &&
+    typeof (incoming.q as QuotaSyncStateLike).updated_at === 'number' &&
+    Number.isFinite((incoming.q as QuotaSyncStateLike).updated_at) &&
+    ((incoming.q as QuotaSyncStateLike).updated_at ?? 0) > 0
+      ? ((incoming.q as QuotaSyncStateLike).updated_at as number)
+      : 0
+  const wasInfo = effectiveQuotaUpdatedAt(was)
+
+  if (inPrimaryKnown && inPrimaryAt > 0 && wasInfo.known && wasInfo.updatedAt > 0) {
+    if (inPrimaryAt < wasInfo.updatedAt) {
+      return { entry: was, changed: false }
+    }
+    if (inPrimaryAt > wasInfo.updatedAt) {
+      return { entry: { ...incoming, n: Math.max(was.n, n) }, changed: true }
+    }
+    if (!wasInfo.healthy && inPrimaryHealthy) {
+      return { entry: { ...incoming, n: Math.max(was.n, n) }, changed: true }
+    }
+    if (wasInfo.healthy && !was.cachedOnly && incoming.cachedOnly) {
+      return { entry: was, changed: false }
+    }
+    if (inPrimaryHealthy && !incoming.cachedOnly && was.cachedOnly) {
+      return { entry: { ...incoming, n: Math.max(was.n, n) }, changed: true }
+    }
+    if (was.n < n) {
+      return { entry: { ...incoming, n }, changed: true }
+    }
+    return { entry: was, changed: false }
+  }
+
+  if (was.n < n) {
+    if (incoming.cachedOnly && !was.cachedOnly && incoming.q !== 'failed' && !incoming.q.known) {
+      return { entry: was, changed: false }
+    }
+    return { entry: { ...incoming, n }, changed: true }
+  }
+  return { entry: was, changed: false }
+}
+
+// Builds a `QuotaSeen` candidate from a host-scoped subscription snapshot while
+// preserving its real capture age (`lastAt` / `at`) and keeping `cachedOnly: true`
+// so `QuotaPart` never treats a historical snapshot as an active probe.
+export function buildSyncedQuotaEntry<Q extends SyncedQuota>(
+  cur: QuotaSeenLike<Q> | undefined,
+  ev: SubscriptionQuotaSyncEvent,
+  nowMs: number,
+): Omit<QuotaSeenLike<Q>, 'n'> {
+  const capturedMs = ev.updated_at > 0 ? Math.min(ev.updated_at * 1000, nowMs) : nowMs
+  const q = {
+    known: true,
+    updated_at: ev.updated_at,
+    plan: ev.quota.plan,
+    five_hour: ev.quota.five_hour,
+    weekly: ev.quota.weekly,
+    groups: ev.quota.groups,
+  } as Q
+  return {
+    at: Math.max(cur?.at ?? 0, capturedMs),
+    q,
+    last: q,
+    lastAt: capturedMs,
+    cachedOnly: true,
+  }
 }
 
 // Monotonic guard for host-scoped subscription -> status bar quota sync:
@@ -79,14 +197,16 @@ export function shouldApplyQuotaSync(
 }
 
 const latestSyncedByHost = new Map<string, SubscriptionQuotaSyncEvent>()
+const latestInvalidatedByHost = new Map<string, number>()
 const quotaSyncListeners = new Set<(ev: SubscriptionQuotaSyncEvent) => void>()
+const quotaInvalidateListeners = new Set<(ev: SubscriptionQuotaInvalidateEvent) => void>()
 
 function syncedHostKey(provider: SyncQuotaProvider, hostId: number): string {
   return `${provider}\0${hostId}`
 }
 
 export function emitSubscriptionQuotaSync(ev: SubscriptionQuotaSyncEvent): void {
-  if (!ev || !ev.quota?.known || !Number.isFinite(ev.host_id) || ev.host_id <= 0) return
+  if (!ev || ev.provider !== 'agy' || !ev.quota?.known || !Number.isFinite(ev.host_id) || ev.host_id <= 0) return
   if (!Number.isFinite(ev.updated_at) || ev.updated_at <= 0) return
   const key = syncedHostKey(ev.provider, ev.host_id)
   const prev = latestSyncedByHost.get(key)
@@ -106,13 +226,35 @@ export function onSubscriptionQuotaSync(fn: (ev: SubscriptionQuotaSyncEvent) => 
   }
 }
 
-export function getLatestSyncedQuota(provider: SyncQuotaProvider, hostId: number): SubscriptionQuotaSyncEvent | undefined {
-  if (!Number.isFinite(hostId) || hostId <= 0) return undefined
+export function emitSubscriptionQuotaInvalidate(ev: SubscriptionQuotaInvalidateEvent): void {
+  if (!ev || ev.provider !== 'claude' || !Number.isFinite(ev.host_id) || ev.host_id <= 0) return
+  if (!Number.isFinite(ev.updated_at) || ev.updated_at <= 0) return
+  const key = syncedHostKey(ev.provider, ev.host_id)
+  const prev = latestInvalidatedByHost.get(key)
+  if (prev !== undefined && prev >= ev.updated_at) return
+  latestInvalidatedByHost.set(key, ev.updated_at)
+  if (latestInvalidatedByHost.size > 64) {
+    const oldest = latestInvalidatedByHost.keys().next().value
+    if (oldest !== undefined) latestInvalidatedByHost.delete(oldest)
+  }
+  for (const fn of quotaInvalidateListeners) fn(ev)
+}
+
+export function onSubscriptionQuotaInvalidate(fn: (ev: SubscriptionQuotaInvalidateEvent) => void): () => void {
+  quotaInvalidateListeners.add(fn)
+  return () => {
+    quotaInvalidateListeners.delete(fn)
+  }
+}
+
+export function getLatestSyncedQuota(provider: 'agy', hostId: number): SubscriptionQuotaSyncEvent | undefined {
+  if (provider !== 'agy' || !Number.isFinite(hostId) || hostId <= 0) return undefined
   return latestSyncedByHost.get(syncedHostKey(provider, hostId))
 }
 
 export function clearLatestSyncedQuota(): void {
   latestSyncedByHost.clear()
+  latestInvalidatedByHost.clear()
 }
 
 // Picks the quota window (and its owning group name) to display from multiple

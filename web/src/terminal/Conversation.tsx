@@ -74,7 +74,21 @@ import { collectVisibleWorkSteps, resolveWorkHeaderText, toolShownStorageKey, ty
 import { resolveWorkRunningState } from './workState'
 import { approveDefaultTranslate, declineDefaultTranslate, useThoughtTranslation } from './thoughtTranslate'
 import { parseApiError, type ParsedApiError } from './apiError'
-import { clearLatestSyncedQuota, getLatestSyncedQuota, onSubscriptionQuotaSync, pickMostUsedQuotaWindowWithGroup, pickQuotaPlan, quotaPlanLabel, quotaTitleText, shouldApplyQuotaSync, type SubscriptionQuotaSyncEvent, type SyncQuotaProvider } from './quotaPlan'
+import {
+  buildSyncedQuotaEntry,
+  clearLatestSyncedQuota,
+  getLatestSyncedQuota,
+  mergeQuotaSeen,
+  onSubscriptionQuotaInvalidate,
+  onSubscriptionQuotaSync,
+  pickMostUsedQuotaWindow,
+  pickQuotaPlan,
+  quotaPlanLabel,
+  quotaTitleText,
+  shouldApplyQuotaSync,
+  type SubscriptionQuotaSyncEvent,
+  type SyncQuotaProvider,
+} from './quotaPlan'
 import { canMarkModelAsCurrent, modelChipView, shouldShowRuns } from './modelChipPolicy'
 import { initialPickerHighlight, nextPickerHighlight, rankSearchMatches } from './pickerNav'
 import { disambiguateCostModels, formatDevinCostParts } from './costFormat'
@@ -3237,7 +3251,7 @@ export function ConversationView({
         )
       })()}
       {(() => {
-        if (!side || !sideShown || !rows.length || !waitingOthers.length) return null
+        if (!side || !rows.length || !waitingOthers.length) return null
         const first = waitingOthers[0]
         const headline = waitingOthers.length === 1 ? t('herdr.waitingOne') : t('herdr.waiting', { n: waitingOthers.length })
         const target = waitingBannerTarget(first, rows)
@@ -3326,7 +3340,7 @@ export function ConversationView({
           }}
         />
       )}
-      {!sideShown && waitingOthers.length > 0 && (
+      {!(side && rows.length > 0) && !sideShown && waitingOthers.length > 0 && (
         // (Another agent waits: one tap to it, where the list is not in view.)
         <button type="button" className="convo-nudge" onClick={() => waitingOthers[0].onPick()}>
           <span className="convo-nudge-text">
@@ -6075,28 +6089,15 @@ const quotaAsked = new Map<string, Promise<QuotaSeen>>()
 let quotaN = 0
 
 function applySyncedQuotaToKey(key: string, ev: SubscriptionQuotaSyncEvent): QuotaSeen | undefined {
+  if (ev.provider !== 'agy') return quotaSeen.get(key)
   const cur = quotaSeen.get(key)
   if (!shouldApplyQuotaSync(cur?.q, cur?.last, ev.updated_at)) return cur
-  const q: Quota = {
-    known: true,
-    updated_at: ev.updated_at,
-    plan: ev.quota.plan,
-    five_hour: ev.quota.five_hour,
-    weekly: ev.quota.weekly,
-    groups: ev.quota.groups,
-  }
-  const nowMs = Date.now()
-  const next: QuotaSeen = {
-    at: nowMs,
-    q,
-    last: q,
-    lastAt: nowMs,
-    n: ++quotaN,
-    cachedOnly: false,
-  }
-  quotaSeen.set(key, next)
+  const incoming = buildSyncedQuotaEntry<Quota>(cur, ev, Date.now())
+  const { entry, changed } = mergeQuotaSeen(cur, incoming, ++quotaN)
+  if (!changed) return cur
+  quotaSeen.set(key, entry)
   if (quotaSeen.size > 50) quotaSeen.delete(quotaSeen.keys().next().value!)
-  return next
+  return entry
 }
 
 function registerQuotaKeyMeta(key: string, meta: QuotaKeyMeta): QuotaSeen | undefined {
@@ -6104,20 +6105,21 @@ function registerQuotaKeyMeta(key: string, meta: QuotaKeyMeta): QuotaSeen | unde
   const hostId = meta.hostId && meta.hostId > 0 ? meta.hostId : prev?.hostId
   quotaKeyMeta.set(key, { ...meta, hostId })
   if (quotaKeyMeta.size > 100) quotaKeyMeta.delete(quotaKeyMeta.keys().next().value!)
-  if (hostId && hostId > 0) {
-    const synced = getLatestSyncedQuota(meta.provider, hostId)
+  if (meta.provider === 'agy' && hostId && hostId > 0) {
+    const synced = getLatestSyncedQuota('agy', hostId)
     if (synced) return applySyncedQuotaToKey(key, synced)
   }
   return quotaSeen.get(key)
 }
 
 onSubscriptionQuotaSync((ev) => {
+  if (ev.provider !== 'agy') return
   const keysToCheck = new Set<string>([...quotaSeen.keys(), ...quotaKeyMeta.keys()])
   for (const obs of quotaObservers) keysToCheck.add(obs.key)
   for (const key of keysToCheck) {
     const meta = quotaKeyMeta.get(key)
     const provider: SyncQuotaProvider = meta?.provider ?? (key.endsWith(' agy') ? 'agy' : 'claude')
-    if (provider !== ev.provider) continue
+    if (provider !== 'agy') continue
     const hostId = meta?.hostId
     if (hostId && hostId > 0) {
       if (hostId !== ev.host_id) continue
@@ -6131,14 +6133,52 @@ onSubscriptionQuotaSync((ev) => {
     } else {
       const cur = quotaSeen.get(key)
       if (!shouldApplyQuotaSync(cur?.q, cur?.last, ev.updated_at)) continue
-      quotaSeen.delete(key)
+      if (cur) quotaSeen.set(key, { ...cur, at: 0 })
+      const matchingObs: QuotaObserver[] = []
       for (const obs of quotaObservers) {
-        if (obs.key !== key) continue
-        void askQuota(obs.sid, obs.session, obs.key, obs.agent, true).then((v) => {
-          if (quotaObservers.has(obs)) obs.setSeen(v)
-        })
+        if (obs.key === key) matchingObs.push(obs)
       }
+      if (!matchingObs.length) continue
+      const first = matchingObs[0]
+      void askQuota(first.sid, first.session, first.key, first.agent, true).then((v) => {
+        for (const obs of matchingObs) {
+          if (quotaObservers.has(obs)) obs.setSeen(v)
+        }
+      })
     }
+  }
+})
+
+onSubscriptionQuotaInvalidate((ev) => {
+  if (ev.provider !== 'claude') return
+  const keysToCheck = new Set<string>([...quotaSeen.keys(), ...quotaKeyMeta.keys()])
+  for (const obs of quotaObservers) keysToCheck.add(obs.key)
+  for (const key of keysToCheck) {
+    const meta = quotaKeyMeta.get(key)
+    const provider: SyncQuotaProvider = meta?.provider ?? (key.endsWith(' agy') ? 'agy' : 'claude')
+    if (provider !== 'claude') continue
+    const hostId = meta?.hostId
+    if (hostId && hostId > 0 && hostId !== ev.host_id) continue
+    const cur = quotaSeen.get(key)
+    if (cur && !shouldApplyQuotaSync(cur.q, cur.last, ev.updated_at)) continue
+    if (cur) {
+      // Mark entry stale without overwriting its payload so a host switched to
+      // another account re-fetches its own actual quota instead of showing another account's numbers.
+      quotaSeen.set(key, { ...cur, at: 0 })
+    }
+    if (typeof document !== 'undefined' && document.hidden) continue
+    const matchingObs: QuotaObserver[] = []
+    for (const obs of quotaObservers) {
+      if (obs.key === key) matchingObs.push(obs)
+    }
+    if (!matchingObs.length) continue
+    const first = matchingObs[0]
+    const cachedOnly = matchingObs.every((o) => o.cachedOnly)
+    void askQuota(first.sid, first.session, first.key, first.agent, cachedOnly).then((v) => {
+      for (const obs of matchingObs) {
+        if (quotaObservers.has(obs)) obs.setSeen(v)
+      }
+    })
   }
 })
 
@@ -6154,33 +6194,32 @@ function askQuota(sid: string, session: string, key: string, agent?: 'agy', cach
   const n = ++quotaN
   const keep = (v: Omit<QuotaSeen, 'n'>) => {
     const was = quotaSeen.get(key)
-    if (!was || was.n < n) {
-      if (cachedOnly && was && !was.cachedOnly && v.q !== 'failed' && !v.q.known) {
-        return was
-      }
-      quotaSeen.set(key, { ...v, n })
+    const { entry, changed } = mergeQuotaSeen(was, v, n)
+    if (changed) {
+      quotaSeen.set(key, entry)
       if (quotaSeen.size > 50) quotaSeen.delete(quotaSeen.keys().next().value!)
     }
-    return quotaSeen.get(key)!
+    return quotaSeen.get(key) ?? entry
   }
   const qAgent = agent ? '&agent=' + encodeURIComponent(agent) : ''
   const qCached = cachedOnly ? '&cached=1' : ''
   const p = api<Quota>('GET', `/api/sessions/${encodeURIComponent(sid)}/conversation/quota?session=${encodeURIComponent(session)}${qAgent}${qCached}`, undefined, { timeoutMs: 36000 })
     .then(
-      (q) =>
-        keep({
-          at: Date.now(),
+      (q) => {
+        const nowMs = Date.now()
+        const capturedMs = q.updated_at && q.updated_at > 0 ? Math.min(q.updated_at * 1000, nowMs) : undefined
+        return keep({
+          at: nowMs,
           q,
           last: q.known ? q : cachedOnly ? quotaSeen.get(key)?.last : undefined,
           lastAt: q.known
-            ? q.read_failed
-              ? (q.updated_at ? q.updated_at * 1000 : quotaSeen.get(key)?.lastAt)
-              : Date.now()
+            ? capturedMs ?? (q.read_failed ? quotaSeen.get(key)?.lastAt : nowMs)
             : cachedOnly
               ? quotaSeen.get(key)?.lastAt
               : undefined,
           cachedOnly,
-        }),
+        })
+      },
       // (Failed: what was read before, as it is now, still shown, said to be of then.)
       () => keep({ at: Date.now(), q: 'failed', last: quotaSeen.get(key)?.last, lastAt: quotaSeen.get(key)?.lastAt, cachedOnly }),
     )
@@ -6420,9 +6459,13 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   // (agy's by model family: of each window, the family that has used the most.)
   const groups = rawQuota?.groups
   const multiGroup = (groups?.length ?? 0) > 1
-  const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) =>
+  const most = (pick: (g: QuotaGroup) => ConvoQuotaWindow | undefined) => {
     // (One past its reset counts as 0: so said, not left out — 11-23; active windows beat expired ones on 0% ties.)
-    pickMostUsedQuotaWindowWithGroup(groups, pick, now)
+    const window = pickMostUsedQuotaWindow(groups, pick, now)
+    if (!window) return undefined
+    const groupName = groups?.find((g) => pick(g) === window)?.name
+    return { window, groupName }
+  }
   const fivePicked = shown?.five_hour ? { window: shown.five_hour, groupName: undefined } : most((g) => g.five_hour)
   const weeklyPicked = shown?.weekly ? { window: shown.weekly, groupName: undefined } : most((g) => g.weekly)
   const wins = (
@@ -11032,7 +11075,7 @@ function Work({ it, open: openProp, onToggle, onCopy }: { it: Extract<Item, { ki
       ? (thought?.text ?? (!open ? lastThought?.text ?? '' : ''))
       : ''
   const previewTr = useThoughtTranslation(previewThoughtText, { active: seen && !!previewThoughtText })
-  const previewLoading = !thoughtStreaming && previewTr.enabled && previewTr.status === 'loading'
+  const previewLoading = !thoughtStreaming && previewTr.enabled && (previewTr.status === 'loading' || !!previewTr.pending)
   const previewLoadingLabel = t(previewTr.mode === 'summarize' ? 'convo.translate.summarizing' : 'convo.translate.loading')
   const shownThoughtText = thought
     ? !thoughtStreaming && previewTr.status === 'done' && previewTr.text
@@ -11460,7 +11503,8 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
   if (live) return null // (said under the steps, as the step under way)
   const translated = tr.status === 'done' && !!tr.text
   const isSummary = tr.mode === 'summarize'
-  const hideRawWhileLoading = tr.enabled && tr.status === 'loading' && !showOrig && !isStreaming
+  const isTranslating = tr.status === 'loading' || !!tr.pending
+  const hideRawWhileLoading = tr.enabled && isTranslating && !showOrig && !isStreaming
   const loadingLabel = t(isSummary ? 'convo.translate.summarizing' : 'convo.translate.loading')
   const shown = translated && !showOrig ? tr.text! : text
   const title = thoughtTitle(isSummary ? (translated ? tr.text! : text) : shown)
@@ -11468,7 +11512,7 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
     tr.status === 'error' &&
     (tr.errorCode === 'translate_quota_exceeded' || tr.errorCode === 'translate_rate_limited')
   const showInlineBar =
-    (open && !isSummary && (translated || tr.status === 'loading' || tr.status === 'error')) ||
+    (open && !isSummary && (translated || isTranslating || tr.status === 'error')) ||
     (!open && isQuotaOrRateErr)
   const shimmerPlaceholder = (
     <div className="convo-thinking-loading" role="status" aria-label={loadingLabel}>
@@ -11495,9 +11539,9 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
         </button>
         {showInlineBar && (
           <div className="convo-thinking-bar">
-            {tr.status === 'loading' && <span className="convo-thinking-status">{t('convo.translate.loading')}</span>}
+            {isTranslating && <span className="convo-thinking-status">{t('convo.translate.loading')}</span>}
             {tr.status === 'error' && <span className="convo-thinking-status" title={tr.error}>{translateErrorLabel(tr.errorCode)}</span>}
-            {(translated || tr.status === 'loading') && (
+            {(translated || isTranslating) && (
               <button
                 type="button"
                 className="convo-thinking-toggle"
@@ -11509,7 +11553,7 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
             )}
           </div>
         )}
-        {open && isSummary && (translated || tr.status === 'loading') && (
+        {open && isSummary && (translated || isTranslating) && (
           <div className="convo-thinking-bar">
             <button
               type="button"
@@ -11527,16 +11571,16 @@ function Thinking({ text, live, streaming }: { text: string; live?: boolean; str
           {isSummary ? (
             <>
               {(showOrig || (!translated && !hideRawWhileLoading)) && <Markdown text={text} />}
-              {(translated || tr.status === 'loading' || tr.status === 'error') && (
+              {(translated || isTranslating || tr.status === 'error') && (
                 <div className="convo-thinking-summary">
                   <div className="convo-thinking-summary-head">
                     <Sparkles size={12} aria-hidden="true" />
                     <span>{t('convo.translate.summaryLabel')}</span>
                     {/* (Its state in the head's own line, at its end: not run on after the label's words.) */}
-                    {tr.status === 'loading' && <span className="convo-thinking-status">{t('convo.translate.summarizing')}</span>}
+                    {isTranslating && <span className="convo-thinking-status">{t('convo.translate.summarizing')}</span>}
                     {tr.status === 'error' && <span className="convo-thinking-status" title={tr.error}>{translateErrorLabel(tr.errorCode)}</span>}
                   </div>
-                  {translated ? <Markdown text={tr.text!} /> : tr.status === 'loading' ? shimmerPlaceholder : null}
+                  {translated ? <Markdown text={tr.text!} /> : isTranslating ? shimmerPlaceholder : null}
                 </div>
               )}
             </>
@@ -11722,6 +11766,7 @@ function ToolRow({
   const tail = head !== undefined ? tool.result_tail : undefined
   const gap = tail ? (tool.omitted ? t('convo.omittedLines', { n: tool.omitted }) : t('convo.omitted')) : ''
   const result = tail ? (head ?? '') + (head && !head.endsWith('\n') ? '\n' : '') + gap + '\n' + tail : head
+  const hasAskResult = !!(result && result.trim())
   const rowStateClass = tool.rejected
     ? ' is-rejected'
     : tool.error
@@ -11850,13 +11895,13 @@ function ToolRow({
                     )}
                     {tool.answers ? (
                       <dd className={'convo-ask-ans' + (!ans ? ' is-unanswered' : '')}>{ans || t('ask.notAnswered')}</dd>
-                    ) : (
-                      tool.done && (
-                        <dd className="convo-ask-ans is-unanswered">
-                          {tool.rejected ? t('convo.toolRejected') : t('ask.notAnswered')}
-                        </dd>
-                      )
-                    )}
+                    ) : tool.rejected ? (
+                      <dd className="convo-ask-ans is-unanswered">{t('convo.toolRejected')}</dd>
+                    ) : !tool.done ? (
+                      <dd className="convo-ask-ans is-pending">{t('convo.ask.waiting')}</dd>
+                    ) : !hasAskResult ? (
+                      <dd className="convo-ask-ans is-unanswered">{t('ask.notAnswered')}</dd>
+                    ) : null}
                   </div>
                 )
               })}

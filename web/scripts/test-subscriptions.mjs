@@ -798,6 +798,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   const i18nMod = await import(i18nUrl)
   const subsHelperUrl = toModUrl(outputText)
   const quotaPlanUrl = loadTsMod('../src/terminal/quotaPlan.ts')
+  const quotaPlanMod = await import(quotaPlanUrl)
   const pageTextUrl = loadTsMod('../src/pages/pageText.ts', { "'../i18n'": `'${i18nUrl}'` })
 
   let apiHandler = async () => {
@@ -1290,6 +1291,78 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     for (const fn of cleanups) fn()
   }
 
+  // P1-1: SubscriptionsSection emits direct quota payload sync ONLY for provider='agy' on item.host_id,
+  // and emits cache-invalidation signals (never direct quota payload overwrite) for provider='claude'.
+  {
+    quotaPlanMod.clearLatestSyncedQuota()
+    const directSyncs = []
+    const claudeInvalidations = []
+    const offSync = quotaPlanMod.onSubscriptionQuotaSync((ev) => directSyncs.push(ev))
+    const offInv = quotaPlanMod.onSubscriptionQuotaInvalidate((ev) => claudeInvalidations.push(ev))
+
+    const claudeMultiHost = makeItem('claude', 'acct-a', {
+      host_id: 202,
+      host_name: 'host-2',
+      hosts: [
+        { host_id: 201, host_name: 'host-1', seen_at: curNowSec - 3600 },
+        { host_id: 202, host_name: 'host-2', seen_at: curNowSec },
+      ],
+      updated_at: curNowSec + 10,
+      quota: { known: true, updated_at: curNowSec + 10, five_hour: { used: 95, resets_at: curNowSec + 3600 } },
+    })
+    const agyHost = makeItem('agy', 'host:301', {
+      host_id: 301,
+      host_name: 'host-3',
+      hosts: [
+        { host_id: 301, host_name: 'host-3', seen_at: curNowSec },
+        { host_id: 399, host_name: 'stale-host', seen_at: curNowSec - 7200 },
+      ],
+      updated_at: curNowSec + 15,
+      quota: {
+        known: true,
+        updated_at: curNowSec + 15,
+        groups: [{ name: 'Gemini Models', five_hour: { used: 42, resets_at: curNowSec + 3600 } }],
+      },
+    })
+    apiHandler = (method, path) => {
+      if (method === 'GET' && path === '/api/subscriptions') {
+        return Promise.resolve({ items: [claudeMultiHost, agyHost], server_time: curNowSec + 15, cooldown_seconds: 300 })
+      }
+      throw new Error(`unexpected api call: ${method} ${path}`)
+    }
+
+    hookStates.length = 0
+    sIdx = 0
+    hookEffects.length = 0
+    SubscriptionsSection({ heading: false })
+    const cleanups = []
+    for (const eff of hookEffects) {
+      const ret = eff.fn()
+      if (typeof ret === 'function') cleanups.push(ret)
+    }
+    await Promise.resolve()
+    await Promise.resolve()
+
+    offSync()
+    offInv()
+    for (const fn of cleanups) fn()
+    quotaPlanMod.clearLatestSyncedQuota()
+
+    assert.deepEqual(
+      directSyncs.map((e) => ({ provider: e.provider, host_id: e.host_id, updated_at: e.updated_at })),
+      [{ provider: 'agy', host_id: 301, updated_at: curNowSec + 15 }],
+      'direct quota payload sync must emit ONLY for agy on item.host_id (never claude or historical hosts)',
+    )
+    assert.deepEqual(
+      claudeInvalidations.sort((a, b) => a.host_id - b.host_id),
+      [
+        { provider: 'claude', host_id: 201, updated_at: curNowSec + 10 },
+        { provider: 'claude', host_id: 202, updated_at: curNowSec + 10 },
+      ],
+      'claude snapshots must emit host-scoped cache invalidation signals instead of direct payload overwrite',
+    )
+  }
+
   // Relay via banner & literal i18n interpolation ($& must NOT expand to {host}).
   {
     assert.equal(
@@ -1501,7 +1574,8 @@ assert.match(cssSrc, /\.subs-refresh-btn::after\s*\{[^}]*width:\s*44px;[^}]*heig
 assert.match(cssSrc, /\.subs-head-meta:not\(\.subs-updating\)\s*\{[^}]*display:\s*block;[^}]*text-overflow:\s*ellipsis/, 'non-updating .subs-head-meta must use display: block for clean ellipsis truncation')
 assert.match(cssSrc, /\.subs-head-meta\.subs-updating\s*\{[^}]*display:\s*inline-flex;/, 'updating .subs-head-meta must remain inline-flex for spinner alignment')
 assert.match(cssSrc, /\.wb-via\s*\{[^}]*text-decoration-style:\s*dashed/, 'clickable status bar via chip must have dashed underline')
-assert.match(pageSrc, /emitSubscriptionQuotaSync\(/, 'Subscriptions.tsx must sync fresh quota snapshots to QuotaChip')
+assert.match(pageSrc, /emitSubscriptionQuotaSync\(/, 'Subscriptions.tsx must sync fresh agy quota snapshots to QuotaChip')
+assert.match(pageSrc, /emitSubscriptionQuotaInvalidate\(/, 'Subscriptions.tsx must invalidate claude host caches instead of direct payload overwrite')
 assert.match(pageSrc, /title=\{t\('subs\.forecastTip'\)\}/, 'Subscriptions.tsx must render pace forecast tooltip')
 assert.match(pageSrc, /subs\.cooldownWaitAgy/, 'Subscriptions.tsx must explain 15-minute provider rate limit on agy cooldown')
 
