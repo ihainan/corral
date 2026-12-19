@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-20",
+		Zh: []string{
+			"主机辅助进程默认启用基于日志调用编号的严格审批核对，在向 Claude Code 与 Codex 终端发送审批按键前逐字确认当前待决调用仍未变化，并移除了旧版基于屏幕折行文本的匹配路径，进一步防止审批界面切换瞬间发生误按。",
+		},
+		En: []string{
+			"The host helper now enforces strict log call-ID verification by default before sending approval keys to Claude Code and Codex terminals, confirming the exact pending call is still active and retiring the legacy screen-wrap text matching path so rapid prompt transitions cannot trigger unintended key presses.",
+		},
+	},
+	{
 		Version: "2026-12-19",
 		Zh: []string{
 			"主机辅助进程在收到缺少窗格或工作区列表的不完整 herdr 会话快照时，会直接忽略该次异常快照并保留原有状态，避免将仍在运行的智能体误判为已退出。",
