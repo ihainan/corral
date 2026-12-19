@@ -7,7 +7,7 @@ import { formatDateTime, getLang, t } from '../i18n'
 import { navigate } from '../router'
 import { BackButton, EmptyState, LoadError, useToast } from '../components/ui'
 import { AgentIcon } from '../terminal/agentIcons'
-import { quotaPlanLabel } from '../terminal/quotaPlan'
+import { emitSubscriptionQuotaInvalidate, emitSubscriptionQuotaSync, quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
 import {
   effectiveWindowTone,
@@ -117,7 +117,11 @@ function WindowRow({
         </span>
       </div>
       {secondaryNote && <div className="subs-win-note">{secondaryNote}</div>}
-      {forecastText && <div className={'subs-forecast' + (tone ? ` is-${tone}` : ' is-warn')}>{forecastText}</div>}
+      {forecastText && (
+        <div className={'subs-forecast' + (tone ? ` is-${tone}` : ' is-warn')} title={t('subs.forecastTip')}>
+          {forecastText}
+        </div>
+      )}
     </div>
   )
 }
@@ -188,7 +192,11 @@ function ScopedWindowRow({
         </span>
       </div>
       {secondaryNote && <div className="subs-win-note">{secondaryNote}</div>}
-      {forecastText && <div className={'subs-forecast' + (tone ? ` is-${tone}` : ' is-warn')}>{forecastText}</div>}
+      {forecastText && (
+        <div className={'subs-forecast' + (tone ? ` is-${tone}` : ' is-warn')} title={t('subs.forecastTip')}>
+          {forecastText}
+        </div>
+      )}
     </div>
   )
 }
@@ -273,7 +281,7 @@ export function SubscriptionCard({
   })
   const refreshTitle =
     refreshBtn.tipKey === 'subs.cooldownWait'
-      ? t('subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
+      ? t(item.provider === 'agy' ? 'subs.cooldownWaitAgy' : 'subs.cooldownWait', { d: formatCooldownShort(cooldownLeft, lang) })
       : t(refreshBtn.tipKey)
   const refreshAriaLabel =
     refreshBtn.labelKind === 'refreshing'
@@ -339,7 +347,7 @@ export function SubscriptionCard({
             {item.can_refresh && (
               <div className="subs-act">
                 {refreshBtn.labelKind === 'cooldown' && cooldownLeft > 0 && (
-                  <span className="subs-cooldown-tag tnum" aria-hidden="true">
+                  <span className="subs-cooldown-tag tnum" title={refreshTitle} aria-hidden="true">
                     {formatRefreshWaitButton(cooldownLeft, lang)}
                   </span>
                 )}
@@ -537,11 +545,57 @@ function setRefreshLockState(next: Partial<RefreshLockState>) {
   for (const fn of refreshLockListeners) fn()
 }
 
+function syncSubscriptionItemsToQuotaBar(list: readonly SubscriptionItem[]) {
+  for (const item of list) {
+    if (!item.quota?.known) continue
+    const updatedAt = Math.max(item.quota.updated_at ?? 0, item.updated_at ?? 0)
+    if (updatedAt <= 0) continue
+    if (item.provider === 'agy') {
+      // Antigravity subscriptions are strictly host-scoped (`account_key: "host:<host_id>"`),
+      // so `item.host_id` unambiguously identifies that single host's current quota.
+      if (item.host_id > 0) {
+        emitSubscriptionQuotaSync({
+          provider: 'agy',
+          host_id: item.host_id,
+          updated_at: updatedAt,
+          quota: {
+            known: true,
+            updated_at: updatedAt,
+            plan: item.quota.plan || item.plan,
+            five_hour: item.quota.five_hour,
+            weekly: item.quota.weekly,
+            groups: item.quota.groups,
+          },
+        })
+      }
+      continue
+    }
+    if (item.provider === 'claude') {
+      // Claude `item.hosts` retains historical host associations across account switches:
+      // never push another account's payload directly into a host's status bar; emit a
+      // cache-invalidation signal so mounted views re-fetch their host's actual current account.
+      const hostIds = new Set<number>()
+      if (item.host_id > 0) hostIds.add(item.host_id)
+      for (const h of item.hosts ?? []) {
+        if (h.host_id > 0) hostIds.add(h.host_id)
+      }
+      for (const hid of hostIds) {
+        emitSubscriptionQuotaInvalidate({
+          provider: 'claude',
+          host_id: hid,
+          updated_at: updatedAt,
+        })
+      }
+    }
+  }
+}
+
 function recordLatestItems(list: readonly SubscriptionItem[]) {
   latestItemsByKey.clear()
   for (const it of list) {
     latestItemsByKey.set(subscriptionItemKey(it), it)
   }
+  syncSubscriptionItemsToQuotaBar(list)
 }
 
 function emitRefreshEvent(ev: RefreshItemEvent) {
@@ -551,7 +605,9 @@ function emitRefreshEvent(ev: RefreshItemEvent) {
       latestItemsByKey.delete(ev.oldKey)
     }
     const cur = latestItemsByKey.get(newKey)
-    latestItemsByKey.set(newKey, cur ? mergeSubscriptionItems([cur], [ev.item])[0] : ev.item)
+    const merged = cur ? mergeSubscriptionItems([cur], [ev.item])[0] : ev.item
+    latestItemsByKey.set(newKey, merged)
+    syncSubscriptionItemsToQuotaBar([merged])
   } else if (ev.kind === 'cooldown') {
     const cur = latestItemsByKey.get(ev.key)
     if (cur) {
