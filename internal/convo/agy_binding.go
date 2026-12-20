@@ -53,9 +53,9 @@ var (
 	agyEnterConfirmRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
 
 	// Positive ToolConfirmationModel headers verified in agy 1.6.1.
-	agyPermCmdHeaderRe = regexp.MustCompile(`(?i)(?:^|\s)(?:Run this command\?|(?:🔓\s*)?Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
-	agyPermEditHeaderRe = regexp.MustCompile(`(?i)(?:^|\s)(?:Accept this file edit\?|Allow creation of this file\?)\s*$`)
-	agyPermAccessHeaderRe = regexp.MustCompile(`(?i)(?:^|\s)Allow access to this file\?\s*$`)
+	agyPermCmdHeaderRe     = regexp.MustCompile(`(?i)(?:^|\s)(?:Run this command\?|(?:🔓\s*)?Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
+	agyPermEditHeaderRe    = regexp.MustCompile(`(?i)(?:^|\s)(?:Accept this file edit\?|Allow creation of this file\?)\s*$`)
+	agyPermAccessHeaderRe  = regexp.MustCompile(`(?i)(?:^|\s)Allow access to this file\?\s*$`)
 	agyPermGenericHeaderRe = regexp.MustCompile(`(?i)(?:^|\s)(?:Grant requested permission\?|Requesting permission for:)\s*`)
 
 	// Security warning cues rendered by ToolConfirmationModel.

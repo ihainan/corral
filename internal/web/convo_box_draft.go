@@ -123,6 +123,7 @@ func agyTopLevelBlocker(plain string) string {
 	}
 	return ""
 }
+
 // terminal blocker (unsent draft, subagent/other view, picker, waiting dialog,
 // or missing input box) or is clear for chat sending (Code == "").
 func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker {
