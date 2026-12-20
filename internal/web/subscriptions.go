@@ -80,20 +80,20 @@ type agyThrottledError struct {
 func (e *agyThrottledError) Error() string { return "antigravity quota rate limited" }
 
 type subscriptionItem struct {
-	Provider      string                   `json:"provider"`
-	AccountKey    string                   `json:"account_key"`
-	AccountLabel  string                   `json:"account_label,omitempty"`
-	Plan          string                   `json:"plan,omitempty"`
-	HostID        int64                    `json:"host_id"`
-	HostName      string                   `json:"host_name"`
-	Hosts         []store.SubscriptionHost `json:"hosts"`
-	Quota         quotaInfo                `json:"quota"`
-	UpdatedAt     int64                    `json:"updated_at"`
-	SeenAt        int64                    `json:"seen_at"`
-	CanRefresh    bool                     `json:"can_refresh"`
-	RefreshReason string                   `json:"refresh_reason,omitempty"`
-	RefreshError  string                   `json:"refresh_error,omitempty"` // error code from latest background refresh attempt
-	NextRefreshAt int64                    `json:"next_refresh_at,omitempty"`
+	Provider        string                   `json:"provider"`
+	AccountKey      string                   `json:"account_key"`
+	AccountLabel    string                   `json:"account_label,omitempty"`
+	Plan            string                   `json:"plan,omitempty"`
+	HostID          int64                    `json:"host_id"`
+	HostName        string                   `json:"host_name"`
+	Hosts           []store.SubscriptionHost `json:"hosts"`
+	Quota           quotaInfo                `json:"quota"`
+	UpdatedAt       int64                    `json:"updated_at"`
+	SeenAt          int64                    `json:"seen_at"`
+	CanRefresh      bool                     `json:"can_refresh"`
+	RefreshReason   string                   `json:"refresh_reason,omitempty"`
+	RefreshError    string                   `json:"refresh_error,omitempty"` // error code from latest background refresh attempt
+	NextRefreshAt   int64                    `json:"next_refresh_at,omitempty"`
 	Refreshing      bool                     `json:"refreshing,omitempty"` // true while an on-demand background refresh is in flight
 	Hidden          bool                     `json:"hidden,omitempty"`
 	HiddenAt        int64                    `json:"hidden_at,omitempty"`
@@ -334,14 +334,14 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 		}
 	}
 	item := subscriptionItem{
-		Provider:     sn.Provider,
-		AccountKey:   sn.AccountKey,
-		AccountLabel: label,
-		Plan:         sn.Plan,
-		HostID:       sn.HostID,
-		HostName:     sn.HostName,
-		Hosts:        sn.Hosts,
-		Quota:        q,
+		Provider:        sn.Provider,
+		AccountKey:      sn.AccountKey,
+		AccountLabel:    label,
+		Plan:            sn.Plan,
+		HostID:          sn.HostID,
+		HostName:        sn.HostName,
+		Hosts:           sn.Hosts,
+		Quota:           q,
 		UpdatedAt:       sn.UpdatedAt,
 		SeenAt:          sn.SeenAt,
 		Hidden:          sn.HiddenAt > 0,

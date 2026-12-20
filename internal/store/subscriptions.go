@@ -21,16 +21,16 @@ type SubscriptionHost struct {
 // SubscriptionSnapshot stores the latest observed quota snapshot for one
 // (owner, provider, account_key) tuple.
 type SubscriptionSnapshot struct {
-	OwnerID       int64              `json:"-"`
-	Provider      string             `json:"provider"`
-	AccountKey    string             `json:"account_key"`
-	AccountLabel  string             `json:"account_label,omitempty"`
-	Plan          string             `json:"plan,omitempty"`
-	HostID        int64              `json:"host_id"`
-	HostName      string             `json:"host_name"`
-	Hosts         []SubscriptionHost `json:"hosts"`
-	QuotaJSON     json.RawMessage    `json:"quota"`
-	UpdatedAt     int64              `json:"updated_at"`
+	OwnerID         int64              `json:"-"`
+	Provider        string             `json:"provider"`
+	AccountKey      string             `json:"account_key"`
+	AccountLabel    string             `json:"account_label,omitempty"`
+	Plan            string             `json:"plan,omitempty"`
+	HostID          int64              `json:"host_id"`
+	HostName        string             `json:"host_name"`
+	Hosts           []SubscriptionHost `json:"hosts"`
+	QuotaJSON       json.RawMessage    `json:"quota"`
+	UpdatedAt       int64              `json:"updated_at"`
 	SeenAt          int64              `json:"seen_at"`
 	LastRefreshAt   int64              `json:"last_refresh_at,omitempty"`
 	HiddenAt        int64              `json:"hidden_at,omitempty"`
