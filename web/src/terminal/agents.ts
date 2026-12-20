@@ -223,6 +223,7 @@ export function listAgents(
       mux_session: item.mux_session || '',
       watching: 0,
       standalone_exited: true,
+      ...(item.alert_tag ? { alert_tag: item.alert_tag } : {}),
     }
     byKey.set(key, {
       key,
@@ -356,6 +357,10 @@ export function isExitedAgentsSettled(): boolean {
   return !exitedAgentsEnabledFlag || exitedAgentsSettled
 }
 
+export function isExitedAgentsLoading(): boolean {
+  return exitedAgentsEnabledFlag && (!exitedAgentsSettled || exitedAsking)
+}
+
 export function noteExitedAgents(items: ExitedAgentItem[], notify = false) {
   lastStandaloneExited = Array.isArray(items) ? items : []
   if (notify) {
@@ -398,9 +403,10 @@ export function refreshExitedAgents(): void {
       }
       const wasSettled = exitedAgentsSettled
       exitedAgentsSettled = true
+      if (!exitedAgain) exitedAsking = false
       if (Array.isArray(ex.agents)) {
         noteExitedAgents(ex.agents, true)
-      } else if (!wasSettled) {
+      } else if (!wasSettled || !exitedAgain) {
         if (lastList) {
           const prevAt = listReadAt.get(lastList) ?? 0
           lastList = [...lastList]
@@ -413,15 +419,16 @@ export function refreshExitedAgents(): void {
       if (seq !== exitedReqSeq || gen !== authGen() || ctl.signal.aborted) return
       exitedBackoffUntil = Date.now() + EXITED_BACKOFF_MS
       exitedAgain = false
+      exitedAsking = false
       if (!exitedAgentsSettled) {
         exitedAgentsSettled = true
-        if (lastList) {
-          const prevAt = listReadAt.get(lastList) ?? 0
-          lastList = [...lastList]
-          markRead(lastList, prevAt)
-        }
-        told()
       }
+      if (lastList) {
+        const prevAt = listReadAt.get(lastList) ?? 0
+        lastList = [...lastList]
+        markRead(lastList, prevAt)
+      }
+      told()
     })
     .finally(() => {
       if (exitedCtl === ctl) exitedCtl = null

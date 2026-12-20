@@ -1771,6 +1771,7 @@ type apiExitedAgentItem struct {
 	WorkspaceID    string     `json:"workspace_id,omitempty"`
 	WorkspaceLabel string     `json:"workspace_label,omitempty"`
 	WorkspaceNum   int        `json:"workspace_num,omitempty"`
+	AlertTag       string     `json:"alert_tag,omitempty"`
 	Agent          herdrAgent `json:"agent"`
 }
 
@@ -1786,10 +1787,13 @@ func (s *Server) apiListExitedAgents(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	recs := s.exitedAgents.listForOwner(r.Context(), u.ID)
 	hostNames := map[int64]string{}
+	hostsByID := map[int64]*store.Host{}
+	acctsByHost := map[int64]hostAccountID{}
 	if s.store != nil && len(recs) > 0 {
 		if hosts, err := s.store.ListHosts(r.Context(), u.ID); err == nil {
 			for _, h := range hosts {
 				hostNames[h.ID] = h.Name
+				hostsByID[h.ID] = h
 			}
 		}
 	}
@@ -1803,6 +1807,21 @@ func (s *Server) apiListExitedAgents(w http.ResponseWriter, r *http.Request) {
 			}
 			hname = fmt.Sprintf("host-%d", rec.HostID)
 		}
+		alertTag := ""
+		if rec.Backend == "herdr" && rec.PaneID != "" && rec.ServerKey != "" {
+			if idx := strings.LastIndexByte(rec.ServerKey, '\x00'); idx >= 0 {
+				if sock := rec.ServerKey[idx+1:]; sock != "" {
+					if h := hostsByID[rec.HostID]; h != nil && rec.ServerKey == herdrServerKey(h, sock) {
+						acct, ok := acctsByHost[rec.HostID]
+						if !ok {
+							acct = s.hostAccountOf(r.Context(), u.ID, rec.HostID, h)
+							acctsByHost[rec.HostID] = acct
+						}
+						alertTag = corraldAlertTag(u.ID, acct, sock, rec.PaneID)
+					}
+				}
+			}
+		}
 		items = append(items, apiExitedAgentItem{
 			HostID:         rec.HostID,
 			HostName:       hname,
@@ -1812,6 +1831,7 @@ func (s *Server) apiListExitedAgents(w http.ResponseWriter, r *http.Request) {
 			WorkspaceID:    rec.WorkspaceID,
 			WorkspaceLabel: rec.WorkspaceLabel,
 			WorkspaceNum:   rec.WorkspaceNum,
+			AlertTag:       alertTag,
 			Agent:          exitedRecordToHerdrAgent(rec),
 		})
 	}
