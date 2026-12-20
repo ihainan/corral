@@ -89,12 +89,16 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
 	}
-	screen := string(res.Out)
+	screenRaw := res.Out
+	if agent == "agy" {
+		screenRaw, _ = s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
+	}
+	screen := string(screenRaw)
 	waiting, known := inInput(screen, text)
 	if agent == "codex" {
 		waiting, known = codexInInput(screen, text)
 	} else if agent == "agy" {
-		waiting, known = agyInInput(screen, text)
+		waiting, known = agyInInputWithCols(screen, text, s.agyPaneCols(sess, pane))
 	} else if agent == "devin" {
 		waiting, known = devinInInput(screen, text)
 		screen = panelSGR.ReplaceAllString(screen, "")
@@ -166,14 +170,17 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		return
 	}
 	whole := typedWhole
-	if agent == "codex" {
+	screenRaw := res.Out
+	if agent == "agy" {
+		screenRaw, _ = s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
+		paneCols := s.agyPaneCols(sess, pane)
+		whole = func(screen, text string) bool { return agyTypedWholeWithCols(screen, text, paneCols) }
+	} else if agent == "codex" {
 		whole = func(screen, text string) bool { return codexTypedIn(screen, text, true) }
-	} else if agent == "agy" {
-		whole = agyTypedWhole
 	} else if agent == "devin" {
 		whole = devinTypedWhole
 	}
-	if !whole(string(res.Out), text) {
+	if !whole(string(screenRaw), text) {
 		*outcome, *reason = "refused", "not_in_input"
 		writeJSON(w, http.StatusOK, map[string]any{"pressed": false})
 		return

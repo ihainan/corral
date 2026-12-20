@@ -88,13 +88,20 @@ func (s *Server) convoPanelScreen(w http.ResponseWriter, ctx context.Context, se
 	// (What is shown and what names it, of the one read: read twice they could
 	// be of two screens, the choice shown not the one Enter would take. The
 	// gate reads it the same way, colours and all.)
-	text, _, _ := screenOf(res.Out)
-	digest := panelDigest(res.Out)
-	look := lookDigest(res.Out)
-	if agent == "claude" {
-		s.lookCountdowns.rememberNormalized(look, lookNormalized(res.Out))
+	screenRaw := res.Out
+	paneCols := 0
+	if agent == "agy" {
+		screenRaw, paneCols = s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
+	} else {
+		paneCols = s.agyPaneCols(sess, pane)
 	}
-	blocker := inspectScreenBlocker(agent, string(res.Out), false)
+	text, _, _ := screenOf(screenRaw)
+	digest := panelDigest(screenRaw)
+	look := lookDigest(screenRaw)
+	if agent == "claude" {
+		s.lookCountdowns.rememberNormalized(look, lookNormalized(screenRaw))
+	}
+	blocker := inspectScreenBlockerWithCols(agent, string(screenRaw), false, paneCols)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": digest, "look": look, "blocker": blocker})
 }
@@ -154,7 +161,7 @@ func (s *Server) convoHerdrPanelScreen(w http.ResponseWriter, ctx context.Contex
 	if agent == "claude" {
 		s.lookCountdowns.rememberNormalized(look, lookNormalized(raw))
 	}
-	blocker := inspectScreenBlocker(agent, string(raw), waiting)
+	blocker := inspectScreenBlockerWithCols(agent, string(raw), waiting, s.agyPaneCols(sess, pane))
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"text": text, "digest": panelDigest(raw), "look": look, "blocker": blocker})
 	return true

@@ -280,6 +280,8 @@ while True:
 	herdrBin := filepath.Join(dir, "herdr")
 	herdrScript := "#!/bin/sh\n" +
 		`if [ "$1" = pane ] && [ "$2" = read ]; then cat ` + screenFile + `; exit 0; fi` + "\n" +
+		`if [ "$1" = pane ] && [ "$2" = layout ]; then printf '{"ok":true,"result":{"type":"pane_layout","layout":{"panes":[{"pane_id":"p1","focused":true,"rect":{"x":0,"y":0,"width":40,"height":24}}]}}}'; exit 0; fi` + "\n" +
+		`if [ "$1" = pane ] && [ "$2" = get ]; then printf '{}'; exit 0; fi` + "\n" +
 		`printf '%s\n' "$*" >> ` + typedFile + "\n"
 	if err := os.WriteFile(herdrBin, []byte(herdrScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -429,6 +431,8 @@ while True:
 	herdrBin := filepath.Join(dir, "herdr")
 	herdrScript := "#!/bin/sh\n" +
 		`if [ "$1" = pane ] && [ "$2" = read ]; then cat ` + screenFile + `; exit 0; fi` + "\n" +
+		`if [ "$1" = pane ] && [ "$2" = layout ]; then printf '{"ok":true,"result":{"type":"pane_layout","layout":{"panes":[{"pane_id":"p1","focused":true,"rect":{"x":0,"y":0,"width":40,"height":24}}]}}}'; exit 0; fi` + "\n" +
+		`if [ "$1" = pane ] && [ "$2" = get ]; then printf '{}'; exit 0; fi` + "\n" +
 		`printf '%s\n' "$*" >> ` + typedFile + "\n"
 	if err := os.WriteFile(herdrBin, []byte(herdrScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -532,5 +536,246 @@ while True:
 	pickerScr := "Choose a model\n> Gemini 4 Neon (High)\n↑/↓ Navigate · Enter Select · Esc Back\n"
 	if got := inspectScreenBlocker("agy", pickerScr, false); got.Code != "picker" {
 		t.Fatalf("P2-3 inspectScreenBlocker(agy, modelPicker) = %+v, want picker", got)
+	}
+}
+
+// TestAgyTwoStageClearModeRecoveryAndBangGuardOnHost exercises the real host
+// convoGated shell script for Antigravity CLI Phase 1 safety invariants:
+//  1. Two-stage non-interrupting multi-line agy_clear_draft (default mode Stage 1
+//     clears without Ctrl+C/Esc; Vim normal/visual mode falls back to Esc+ggdG;
+//     stuck non-empty box refuses with exit 11).
+//  2. Empty "!" (Bash mode) and empty ":" (Search mode) auto-recover to ">" via
+//     BSpace / Esc before bracketed paste.
+//  3. Sending "!important" when post-paste screen unexpectedly flips into "!"
+//     Bash mode refuses Enter with exit 27 (exitCheckFailedTyped).
+func TestAgyTwoStageClearModeRecoveryAndBangGuardOnHost(t *testing.T) {
+	for _, p := range []string{"sh", "python3", "sha256sum", "awk"} {
+		if _, err := exec.LookPath(p); err != nil {
+			t.Skip("no " + p)
+		}
+	}
+	dir := t.TempDir()
+	presenceDir := filepath.Join(dir, ".gemini", "antigravity-cli", "presence")
+	if err := os.MkdirAll(presenceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(presenceDir, sidA+".lock")
+	if err := os.WriteFile(lockPath, []byte("lock"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("python3", "-c", `
+import ctypes, os, pty, signal, sys, time
+m, s = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    import fcntl, termios
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    os.dup2(s, 0); os.dup2(s, 1); os.dup2(s, 2)
+    os.close(m); os.close(s)
+    libc = ctypes.CDLL("libc.so.6")
+    libc.prctl(15, b"agy\x00", 0, 0, 0)
+    lock_fd = os.open(sys.argv[1], os.O_RDONLY)
+    os.write(3, f"{os.getpid()}\n".encode())
+    os.close(3)
+    while True:
+        time.sleep(10)
+os.close(s)
+signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGTERM), sys.exit(0)))
+while True:
+    time.sleep(10)
+`, lockPath)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.ExtraFiles = []*os.File{pw}
+	child.Env = append(os.Environ(), "HERDR_PANE_ID=p1", "HOME="+dir)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	buf := make([]byte, 32)
+	n, err := pr.Read(buf)
+	pr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
+	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Skip("no /proc")
+	}
+	rest := strings.Fields(string(statBytes)[strings.LastIndex(string(statBytes), ") ")+2:])
+	start, err := strconv.ParseInt(rest[19], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	screenFile := filepath.Join(dir, "screen")
+	nextFile := filepath.Join(dir, "next_screen")
+	modeFile := filepath.Join(dir, "mode")
+	logFile := filepath.Join(dir, "rpc.log")
+	herdrBin := filepath.Join(dir, "herdr")
+	// Stateful fake herdr CLI simulating default mode, vim visual/normal mode,
+	// stuck draft, mode recovery, and broken bracketed-paste -> "!" shell flip.
+	herdrPy := `#!/usr/bin/env python3
+import os, sys
+sf, nf, mf, lf = sys.argv[1:5]
+args = sys.argv[5:]
+if args[:2] == ["pane", "read"]:
+    sys.stdout.write(open(sf).read())
+    sys.exit(0)
+if args[:2] == ["pane", "layout"]:
+    sys.stdout.write('{"ok":true,"result":{"type":"pane_layout","layout":{"panes":[{"pane_id":"p1","focused":true,"rect":{"x":0,"y":0,"width":48,"height":24}}]}}}')
+    sys.exit(0)
+if args[:2] == ["pane", "get"]:
+    sys.stdout.write('{"pane":{"pane_id":"p1","cols":48}}')
+    sys.exit(0)
+with open(lf, "a") as f:
+    f.write(repr(args) + "\n")
+mode = open(mf).read().strip() if os.path.exists(mf) else ""
+if args[:2] == ["pane", "send-text"]:
+    txt = args[3]
+    if mode == "default_clear" and "\x15\x7f" in txt and os.path.exists(nf):
+        open(sf, "w").write(open(nf).read())
+    elif mode == "vim_clear" and txt == "ggdG" and os.path.exists(nf):
+        open(sf, "w").write(open(nf).read())
+    elif mode == "bang_flip_on_paste" and txt.startswith("\x1b[200~") and os.path.exists(nf):
+        open(sf, "w").write(open(nf).read())
+elif args[:2] == ["pane", "send-keys"]:
+    keys = args[3:]
+    if mode == "recover_bang" and keys == ["backspace"] and os.path.exists(nf):
+        open(sf, "w").write(open(nf).read())
+    elif mode == "recover_colon" and keys == ["esc"] and os.path.exists(nf):
+        open(sf, "w").write(open(nf).read())
+`
+	herdrPyPath := filepath.Join(dir, "herdr.py")
+	if err := os.WriteFile(herdrPyPath, []byte(herdrPy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	herdrWrap := fmt.Sprintf("#!/bin/sh\nexec python3 %q %q %q %q %q \"$@\"\n", herdrPyPath, screenFile, nextFile, modeFile, logFile)
+	if err := os.WriteFile(herdrBin, []byte(herdrWrap), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(gate, lenSpec string, keys []string, text string) (int, string) {
+		_ = os.Remove(logFile)
+		cmd := convoGated(gate, "herdr", "", "p1", "/run/x.sock", int64(pid), start, sidA, lenSpec, keys, 0)
+		c := exec.Command("sh", "-c", cmd)
+		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+dir, "HOME="+dir)
+		if lenSpec != "keys" {
+			c.Stdin = strings.NewReader(text)
+		}
+		err := c.Run()
+		code := 0
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		b, _ := os.ReadFile(logFile)
+		return code, string(b)
+	}
+
+	r48 := strings.Repeat("─", 48)
+	emptyScr := r48 + "\n> \n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	twoLineDraft := r48 + "\n> line one\n  line two\n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	vimVisualDraft := r48 + "\n> line one\n  line two\n" + r48 + "\n-- VISUAL --   auto · Gemini 4 Neon · high\n"
+	emptyBangScr := r48 + "\n! \n" + r48 + "\nbash mode   auto · Gemini 4 Neon · high\n"
+	emptyColonScr := r48 + "\n: \n" + r48 + "\nreverse-i-search   auto · Gemini 4 Neon · high\n"
+	flippedBangScr := r48 + "\n! important\n" + r48 + "\nbash mode   auto · Gemini 4 Neon · high\n"
+
+	// 1. Default mode 2-line draft clear succeeds in Stage 1 (zero ctrl+c, zero esc).
+	dTwo, ok := agyBoxDigestWithCols([]byte(twoLineDraft), 48)
+	if !ok {
+		t.Fatal("dTwo failed")
+	}
+	_ = os.WriteFile(screenFile, []byte(twoLineDraft), 0o600)
+	_ = os.WriteFile(nextFile, []byte(emptyScr), 0o600)
+	_ = os.WriteFile(modeFile, []byte("default_clear"), 0o600)
+	if code, log := run("abox:"+dTwo, "keys", []string{"agy_clear_draft"}, ""); code != 0 {
+		t.Fatalf("default_clear exit=%d, want 0\nlog=%s", code, log)
+	} else {
+		if strings.Contains(log, "ctrl+c") || strings.Contains(log, "'esc'") || strings.Contains(log, "ggdG") {
+			t.Fatalf("default_clear sent forbidden keys:\n%s", log)
+		}
+		if !strings.Contains(log, `'\x1b>'`) || !strings.Contains(log, `\x15\x7f`) {
+			t.Fatalf("default_clear missing Alt+> or Ctrl+U+BSpace:\n%s", log)
+		}
+	}
+
+	// 2. Vim VISUAL mode draft clear falls back to Stage 2 (Esc + ggdG) and succeeds.
+	dVim, ok := agyBoxDigestWithCols([]byte(vimVisualDraft), 48)
+	if !ok {
+		t.Fatal("dVim failed")
+	}
+	_ = os.WriteFile(screenFile, []byte(vimVisualDraft), 0o600)
+	_ = os.WriteFile(nextFile, []byte(emptyScr), 0o600)
+	_ = os.WriteFile(modeFile, []byte("vim_clear"), 0o600)
+	if code, log := run("abox:"+dVim, "keys", []string{"agy_clear_draft"}, ""); code != 0 {
+		t.Fatalf("vim_clear exit=%d, want 0\nlog=%s", code, log)
+	} else if !strings.Contains(log, "'esc'") || !strings.Contains(log, "'ggdG'") {
+		t.Fatalf("vim_clear missing Stage 2 Esc + ggdG:\n%s", log)
+	}
+
+	// 3. Stuck draft (still non-empty after both stages) refuses with exit 11 (cannot_verify).
+	_ = os.WriteFile(screenFile, []byte(twoLineDraft), 0o600)
+	_ = os.Remove(nextFile)
+	_ = os.WriteFile(modeFile, []byte("stuck"), 0o600)
+	if code, log := run("abox:"+dTwo, "keys", []string{"agy_clear_draft"}, ""); code != 11 {
+		t.Fatalf("stuck clear exit=%d, want 11\nlog=%s", code, log)
+	}
+
+	// 4. Empty "!" auto-recovers via backspace before bracketed paste + Enter.
+	dBang, ok := agyBoxDigestWithCols([]byte(emptyBangScr), 48)
+	if !ok {
+		t.Fatal("dBang failed")
+	}
+	_ = os.WriteFile(screenFile, []byte(emptyBangScr), 0o600)
+	_ = os.WriteFile(nextFile, []byte(emptyScr), 0o600)
+	_ = os.WriteFile(modeFile, []byte("recover_bang"), 0o600)
+	if code, log := run("afree:"+dBang, "5", nil, "hello"); code != 0 {
+		t.Fatalf("recover_bang exit=%d, want 0\nlog=%s", code, log)
+	} else if !strings.Contains(log, "'backspace'") || !strings.Contains(log, "'enter'") {
+		t.Fatalf("recover_bang missing backspace or enter:\n%s", log)
+	}
+
+	// 5. Empty ":" auto-recovers via esc before bracketed paste + Enter.
+	dColon, ok := agyBoxDigestWithCols([]byte(emptyColonScr), 48)
+	if !ok {
+		t.Fatal("dColon failed")
+	}
+	_ = os.WriteFile(screenFile, []byte(emptyColonScr), 0o600)
+	_ = os.WriteFile(nextFile, []byte(emptyScr), 0o600)
+	_ = os.WriteFile(modeFile, []byte("recover_colon"), 0o600)
+	if code, log := run("afree:"+dColon, "5", nil, "hello"); code != 0 {
+		t.Fatalf("recover_colon exit=%d, want 0\nlog=%s", code, log)
+	} else if !strings.Contains(log, "'esc'") || !strings.Contains(log, "'enter'") {
+		t.Fatalf("recover_colon missing esc or enter:\n%s", log)
+	}
+
+	// 6. Sending "!important" when post-paste screen unexpectedly flips to "!"
+	// Bash mode MUST refuse Enter with exit 27 (exitCheckFailedTyped).
+	dEmpty, ok := agyBoxDigestWithCols([]byte(emptyScr), 48)
+	if !ok {
+		t.Fatal("dEmpty failed")
+	}
+	_ = os.WriteFile(screenFile, []byte(emptyScr), 0o600)
+	_ = os.WriteFile(nextFile, []byte(flippedBangScr), 0o600)
+	_ = os.WriteFile(modeFile, []byte("bang_flip_on_paste"), 0o600)
+	if code, log := run("afree:"+dEmpty, "10", nil, "!important"); code != exitCheckFailedTyped {
+		t.Fatalf("bang_flip_on_paste exit=%d, want %d\nlog=%s", code, exitCheckFailedTyped, log)
+	} else if strings.Contains(log, "'enter'") {
+		t.Fatalf("bang_flip_on_paste pressed Enter despite '!' Bash mode:\n%s", log)
 	}
 }

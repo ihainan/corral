@@ -172,6 +172,71 @@ func (e *HerdrExecutor) GetPaneTitle(ctx context.Context, sockPath, paneID strin
 	return "", false, nil
 }
 
+// GetPaneCols queries herdr pane.layout (preferred, matching real herdr's
+// layout rect width) and falls back to pane.get on a fresh connection when
+// pane.layout is unavailable or returns 0.
+func (e *HerdrExecutor) GetPaneCols(ctx context.Context, sockPath, paneID string) int {
+	assertDeclaredRead(proto.ReadPaneScreenHerdr)
+	if c1, err := e.dial(ctx, sockPath); err == nil {
+		var layRes struct {
+			Layout *struct {
+				Panes []struct {
+					PaneID string `json:"pane_id"`
+					Rect   struct {
+						Width int `json:"width"`
+					} `json:"rect"`
+				} `json:"panes"`
+			} `json:"layout"`
+		}
+		lerr := c1.CallWithin(ctx, e.callTimeoutDur(), "pane.layout", map[string]any{"pane_id": paneID}, &layRes)
+		_ = c1.Close()
+		if lerr == nil && layRes.Layout != nil {
+			for _, lp := range layRes.Layout.Panes {
+				if lp.PaneID == paneID && lp.Rect.Width > 0 {
+					return lp.Rect.Width
+				}
+			}
+		}
+	}
+
+	c2, err := e.dial(ctx, sockPath)
+	if err != nil {
+		return 0
+	}
+	defer c2.Close()
+
+	var res struct {
+		Pane *struct {
+			Cols int `json:"cols"`
+			Size *struct {
+				Cols int `json:"cols"`
+			} `json:"size"`
+		} `json:"pane"`
+		Cols int `json:"cols"`
+		Size *struct {
+			Cols int `json:"cols"`
+		} `json:"size"`
+	}
+	if err := c2.CallWithin(ctx, e.callTimeoutDur(), "pane.get", map[string]any{"pane_id": paneID}, &res); err != nil {
+		return 0
+	}
+	if res.Pane != nil {
+		if res.Pane.Cols > 0 {
+			return res.Pane.Cols
+		}
+		if res.Pane.Size != nil && res.Pane.Size.Cols > 0 {
+			return res.Pane.Size.Cols
+		}
+	}
+	if res.Cols > 0 {
+		return res.Cols
+	}
+	if res.Size != nil && res.Size.Cols > 0 {
+		return res.Size.Cols
+	}
+	return 0
+}
+
 // SendKeys presses one or more named keys via herdr pane.send_keys.
 func (e *HerdrExecutor) SendKeys(ctx context.Context, actionCap, sockPath, paneID string, keys []string) error {
 	assertDeclaredAction(actionCap)

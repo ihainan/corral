@@ -62,19 +62,41 @@ func Discover(ctx context.Context, c *ssh.Client) ([]SessionInfo, error) {
 
 // Snapshot is the subset of `session.snapshot` the gateway uses.
 type Snapshot struct {
-	Version          string      `json:"version"`
-	ServerID         string      `json:"server_id,omitempty"`
-	StartedAt        int64       `json:"started_at,omitempty"`
-	FocusedWorkspace string      `json:"focused_workspace_id"`
-	FocusedTab       string      `json:"focused_tab_id"` // (not from herdr 0.8: its workspace's active tab then)
-	FocusedPane      string      `json:"focused_pane_id"`
-	Workspaces       []Workspace `json:"workspaces"`
-	Tabs             []Tab       `json:"tabs"`
-	Panes            []Pane      `json:"panes"`
-	Agents           []Pane      `json:"agents"` // the panes that run a detected agent
-	InputSeq         uint64      `json:"-"`      // gateway foreground input seq captured before Snapshot RPC began
-	EventSeq         uint64      `json:"-"`      // gateway monotonic herdr event seq captured before Snapshot RPC began
-	HasEventSeq      bool        `json:"-"`      // true when EventSeq was captured (including initial seq 0)
+	Version          string               `json:"version"`
+	ServerID         string               `json:"server_id,omitempty"`
+	StartedAt        int64                `json:"started_at,omitempty"`
+	FocusedWorkspace string               `json:"focused_workspace_id"`
+	FocusedTab       string               `json:"focused_tab_id"` // (not from herdr 0.8: its workspace's active tab then)
+	FocusedPane      string               `json:"focused_pane_id"`
+	Workspaces       []Workspace          `json:"workspaces"`
+	Tabs             []Tab                `json:"tabs"`
+	Panes            []Pane               `json:"panes"`
+	Agents           []Pane               `json:"agents"` // the panes that run a detected agent
+	Layouts          []PaneLayoutSnapshot `json:"layouts,omitempty"`
+	InputSeq         uint64               `json:"-"` // gateway foreground input seq captured before Snapshot RPC began
+	EventSeq         uint64               `json:"-"` // gateway monotonic herdr event seq captured before Snapshot RPC began
+	HasEventSeq      bool                 `json:"-"` // true when EventSeq was captured (including initial seq 0)
+}
+
+type PaneLayoutRect struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+type PaneLayoutPane struct {
+	PaneID  string         `json:"pane_id"`
+	Focused bool           `json:"focused"`
+	Rect    PaneLayoutRect `json:"rect"`
+}
+
+type PaneLayoutSnapshot struct {
+	WorkspaceID   string           `json:"workspace_id,omitempty"`
+	TabID         string           `json:"tab_id,omitempty"`
+	Zoomed        bool             `json:"zoomed,omitempty"`
+	FocusedPaneID string           `json:"focused_pane_id,omitempty"`
+	Panes         []PaneLayoutPane `json:"panes,omitempty"`
 }
 
 type Workspace struct {
@@ -109,6 +131,7 @@ type Pane struct {
 	ID            string `json:"pane_id"`
 	TabID         string `json:"tab_id"`
 	WorkspaceID   string `json:"workspace_id"`
+	Cols          int    `json:"cols,omitempty"`
 	AgentStatus   string `json:"agent_status"`
 	Agent         string `json:"agent,omitempty"`
 	Name          string `json:"name,omitempty"`
@@ -240,6 +263,32 @@ func (c *Client) Snapshot(ctx context.Context) (*Snapshot, error) {
 	}
 	if res.Snapshot == nil || res.Snapshot.Panes == nil || res.Snapshot.Workspaces == nil {
 		return nil, errors.New("herdr snapshot missing panes or workspaces field")
+	}
+	if len(res.Snapshot.Layouts) > 0 {
+		widthByPane := make(map[string]int)
+		for _, lay := range res.Snapshot.Layouts {
+			for _, lp := range lay.Panes {
+				if lp.PaneID != "" && lp.Rect.Width > 0 {
+					widthByPane[lp.PaneID] = lp.Rect.Width
+				}
+			}
+		}
+		if len(widthByPane) > 0 {
+			for i := range res.Snapshot.Panes {
+				if res.Snapshot.Panes[i].Cols == 0 {
+					if w := widthByPane[res.Snapshot.Panes[i].ID]; w > 0 {
+						res.Snapshot.Panes[i].Cols = w
+					}
+				}
+			}
+			for i := range res.Snapshot.Agents {
+				if res.Snapshot.Agents[i].Cols == 0 {
+					if w := widthByPane[res.Snapshot.Agents[i].ID]; w > 0 {
+						res.Snapshot.Agents[i].Cols = w
+					}
+				}
+			}
+		}
 	}
 	return res.Snapshot, nil
 }

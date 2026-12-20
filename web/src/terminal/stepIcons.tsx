@@ -61,6 +61,8 @@ const VERB_ICON: Record<Verb, LucideIcon> = {
   cron: CalendarClock,
   cronRead: CalendarClock,
   cronDelete: CalendarClock,
+  swarm: Users,
+  swarmWait: Users,
   advisor: Lightbulb,
   browser: MousePointerClick,
   doc: FileText,

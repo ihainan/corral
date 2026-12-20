@@ -488,6 +488,10 @@ type Tool struct {
 	ArtifactFeedback bool   `json:"artifact_feedback,omitempty"`
 	ArtifactUser     bool   `json:"artifact_user,omitempty"`
 
+	// Swarm holds structured metadata parsed from Antigravity's `swarm` tool
+	// call arguments and roster status results.
+	Swarm *SwarmInfo `json:"swarm,omitempty"`
+
 	// What came back that is not words: pictures read (a screenshot, a
 	// PDF's pages), tools a search found.
 	Images int `json:"images,omitempty"`
@@ -517,6 +521,29 @@ type Stdin struct {
 	Session string   `json:"session"`
 	Keys    []string `json:"keys,omitempty"`
 	Chars   int      `json:"chars,omitempty"`
+}
+
+// SwarmInfo holds structured fields from Antigravity's `swarm` tool call and
+// any parsed roster status returned in its result.
+type SwarmInfo struct {
+	Action    string        `json:"action"`
+	Name      string        `json:"name,omitempty"`
+	Title     string        `json:"title,omitempty"`
+	Model     string        `json:"model,omitempty"`
+	Workspace string        `json:"workspace,omitempty"`
+	Fork      string        `json:"fork,omitempty"`
+	Count     int           `json:"count,omitempty"`
+	Tasks     []string      `json:"tasks,omitempty"`
+	Brief     string        `json:"brief,omitempty"`
+	All       bool          `json:"all,omitempty"`
+	Members   []SwarmMember `json:"members,omitempty"`
+}
+
+// SwarmMember describes one member row from a swarm roster/status result.
+type SwarmMember struct {
+	Name  string `json:"name"`
+	Model string `json:"model,omitempty"`
+	State string `json:"state,omitempty"` // waiting, working, stopped, killed
 }
 
 // Ask is one question of an AskUserQuestion: its tab's header, the

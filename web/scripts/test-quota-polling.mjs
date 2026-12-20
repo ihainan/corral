@@ -811,6 +811,8 @@ assert.equal(picked?.window.used, 82)
     const NoteParts = () => null;
     const TroubleNote = () => null;
     const ArtifactBanner = () => null;
+    const shouldShowSwarmCard = () => false;
+    const SwarmCard = () => null;
     const FileCard = () => null;
     const Code = ({ text }) => React.createElement('code', null, text);
     const LineCounts = () => null;

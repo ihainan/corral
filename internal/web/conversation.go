@@ -6801,6 +6801,33 @@ front_or_exit 3
 # pane's screen is still the one answered (its SHA-256 as the gateway read
 # it; 10 where it is not, 11 where it cannot be told).
 _ocbox_pipe() { OCBOXPIPE; }
+_agybox_pipe() { AGYBOXPIPE; }
+_agybox_hastext() { AGYBOXHASTEXTPIPE; }
+_agybox_meta() { AGYBOXMETAPIPE; }
+_agy_read_box() {
+  ags= box= agy_chev= agy_lines=2 agy_raw= pcols=0
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    ags=$(tcmd capture-pane -p -e -t "$p" 2>/dev/null 9>&-) || return 1
+    check_tmux_pane || exit 22
+    [ -n "$ags" ] || return 1
+    pcols=$(tcmd display-message -p -t "$p" '#{pane_width}' 2>/dev/null 9>&-)
+    case $pcols in ''|*[!0-9]*) pcols=0 ;; esac
+  else
+    ags=$(` + herdrTailSh(`"$p"`, true) + `) || return 1
+    [ -n "$ags" ] || return 1
+    ` + herdrPaneColsSh(`"$p"`, "pcols") + `
+  fi
+  agy_raw=$ags
+  box=$(printf '%s\n' "$ags" | _agybox_pipe 2>/dev/null)
+  [ -n "$box" ] || return 0
+  _am=$(printf '%s\n' "$box" | _agybox_meta 2>/dev/null)
+  if [ -n "$_am" ]; then
+    agy_chev=${_am%% *}
+    agy_lines=${_am#* }
+  fi
+  return 0
+}
 # (waiting: what the file says now, its status and what for.)
 waiting() {
   if [ -n "$ocreply" ]; then
@@ -6828,20 +6855,14 @@ waiting() {
   fi
   if [ -n "$agy" ]; then
     st=title-unread wf=
-    if [ "$mode" = tmux ]; then
-      check_tmux_pane || exit 22
-      ags=$(tcmd capture-pane -p -e -t "$p" 2>/dev/null 9>&-) || return 0
-      check_tmux_pane || exit 22
-    else ags=$(` + herdrTailSh(`"$p"`, true) + `) || return 0; fi
-    [ -n "$ags" ] || return 0
-    box=$(printf '%s\n' "$ags" | AGYBOXPIPE 2>/dev/null)
+    _agy_read_box || return 0
     st=waiting
     [ -n "$box" ] || return 0
     if [ "$agy" = present ]; then
       st=idle
       return 0
     fi
-    if [ "$gate" = abox ] && ! printf '%s\n' "$box" | AGYBOXHASTEXTPIPE 2>/dev/null; then
+    if [ "$gate" = abox ] && ! printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then
       st=draft
       return 0
     fi
@@ -7011,6 +7032,11 @@ gate_enter() {
   idle) [ "$st" = idle ] || exit 5 ;;
   reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
+  # (Antigravity CLI: never press Enter when post-paste screen unexpectedly
+  # switched into "!" Bash mode — e.g. if bracketed paste failed on a leading "!".)
+  if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ] && [ "$agy_chev" = '!' ]; then
+    exit 27
+  fi
   if [ "${_pesc:-0}" = 1 ] && [ "${_phadst:-0}" = 1 ] && [ -z "$st" ]; then
     exit 16
   fi
@@ -7078,6 +7104,144 @@ boxread() {
   else
     bx=$(printf '%s\n' "$bs" | _box_awk)
   fi
+}
+# (Antigravity CLI: auto-recover an empty "!" Bash-mode or ":" search-mode
+# prompt back to empty ">" before bracketed-pasting a chat message.)
+agy_recover_mode() {
+  [ -n "$agy" ] && [ "$agy" != present ] && [ "$gate" = free ] && [ "$len" != keys ] || return 0
+  case ${agy_chev:-} in '!'|':') ;; *) return 0 ;; esac
+  front_or_exit 3
+  typing=1
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    if [ "$agy_chev" = '!' ]; then
+      tcmd send-keys -t "$p" BSpace 9>&- || exit 6
+    else
+      tcmd send-keys -t "$p" Escape 9>&- || exit 6
+    fi
+  else
+    if [ "$agy_chev" = '!' ]; then
+      HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" backspace >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$(printf '\177')" >/dev/null 2>&1 9>&- || exit 6
+    else
+      HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6
+    fi
+  fi
+  sleep 0.15
+  front_or_exit 27
+  _agy_read_box || exit 27
+  [ -n "$box" ] && [ "$agy_chev" = '>' ] || exit 27
+  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then exit 27; fi
+}
+# (Antigravity CLI: two-stage non-interrupting, non-exiting multi-line draft
+# clear for abox:<digest> — never presses Ctrl+C or bare Esc during a turn.)
+_agy_clear_pass() {
+  _cn=$1 _cc=$2
+  case $_cn in ''|*[!0-9]*) _cn=2 ;; esac
+  [ "$_cn" -lt 2 ] && _cn=2
+  [ "$_cn" -gt 256 ] && _cn=256
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    tcmd send-keys -t "$p" 'M->' 9>&- || exit 6
+    _rem=$_cn
+    while [ "$_rem" -gt 0 ]; do
+      _b=$_rem
+      [ "$_b" -gt 16 ] && _b=16
+      _rem=$((_rem - _b))
+      set --
+      _j=0
+      while [ "$_j" -lt "$_b" ]; do
+        _j=$((_j + 1))
+        set -- "$@" C-u BSpace
+      done
+      check_tmux_pane || exit 22
+      tcmd send-keys -t "$p" "$@" 9>&- || exit 6
+    done
+    if [ "$_cc" = '!' ]; then
+      check_tmux_pane || exit 22
+      tcmd send-keys -t "$p" BSpace 9>&- || exit 6
+    fi
+  else
+    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_esc}>" >/dev/null 2>&1 9>&- || exit 6
+    _rem=$_cn
+    while [ "$_rem" -gt 0 ]; do
+      _b=$_rem
+      [ "$_b" -gt 16 ] && _b=16
+      _rem=$((_rem - _b))
+      _chunk=
+      _j=0
+      while [ "$_j" -lt "$_b" ]; do
+        _j=$((_j + 1))
+        _chunk="${_chunk}${_cu}${_bs}"
+      done
+      HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$_chunk" >/dev/null 2>&1 9>&- || exit 6
+    done
+    if [ "$_cc" = '!' ]; then
+      HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_bs}" >/dev/null 2>&1 9>&- || exit 6
+    fi
+  fi
+}
+agy_clear_draft() {
+  [ "$gate" = abox ] || exit 4
+  front_or_exit 3
+  _init_box=$box
+  _init_chev=${agy_chev:-'>'}
+  _esc=$(printf '\033')
+  _cu=$(printf '\025')
+  _bs=$(printf '\177')
+  typing=1
+  _agy_clear_pass "${agy_lines:-2}" "$_init_chev"
+  sleep 0.12
+  front_or_exit 27
+  _agy_read_box || exit 11
+  _ht=0
+  if [ -n "$box" ] && printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then _ht=1; fi
+  # Stage 2: Vim visual/normal fallback ONLY when visual indicator is present
+  # or Stage 1 deleted zero characters (box == init_box). Otherwise run one
+  # additional Stage-1 pass so Insert mode never receives literal "ggdG".
+  if [ -n "$box" ] && { [ "$_ht" = 1 ] || [ "$agy_chev" != '>' ]; }; then
+    front_or_exit 27
+    _plain=$(printf '%s\n' "$ags" | LC_ALL=C sed "s/${_esc}\[[0-9;:]*m//g")
+    _is_vis=0
+    case $_plain in *'-- VISUAL --'*|*'-- V-LINE --'*) _is_vis=1 ;; esac
+    _same_box=0
+    [ "$box" = "$_init_box" ] && _same_box=1
+    if [ "$_ht" = 1 ]; then
+      if [ "$_is_vis" = 1 ] || [ "$_same_box" = 1 ]; then
+        if [ "$mode" = tmux ]; then
+          check_tmux_pane || exit 22
+          if [ "$_is_vis" = 1 ]; then tcmd send-keys -t "$p" Escape 9>&- || exit 6; fi
+          tcmd send-keys -t "$p" g g d G 9>&- || exit 6
+        else
+          if [ "$_is_vis" = 1 ]; then HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi
+          HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "ggdG" >/dev/null 2>&1 9>&- || exit 6
+        fi
+      else
+        _agy_clear_pass "${agy_lines:-2}" "$agy_chev"
+      fi
+    elif [ "$agy_chev" = '!' ]; then
+      if [ "$mode" = tmux ]; then
+        check_tmux_pane || exit 22
+        tcmd send-keys -t "$p" BSpace 9>&- || exit 6
+      else
+        HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_bs}" >/dev/null 2>&1 9>&- || exit 6
+      fi
+    elif [ "$agy_chev" = ':' ]; then
+      if [ "$mode" = tmux ]; then
+        check_tmux_pane || exit 22
+        tcmd send-keys -t "$p" Escape 9>&- || exit 6
+      else
+        HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6
+      fi
+    fi
+    sleep 0.12
+    front_or_exit 27
+    _agy_read_box || exit 11
+    _ht=0
+    if [ -n "$box" ] && printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then _ht=1; fi
+  fi
+  [ -n "$box" ] && [ "$agy_chev" = '>' ] && [ "$_ht" = 0 ] || exit 11
+  screen
+  exit 0
 }
 # (Before the paste: its box as it was, empty or a greyed suggestion — only
 # where the screen shows Claude Code's own conversation box. When the greyed
@@ -7573,6 +7737,12 @@ if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   if [ "$len" = keys ]; then
     front_or_exit 3
+    if [ "$#" -eq 1 ] && [ "$1" = agy_clear_draft ]; then agy_clear_draft; fi
+    if [ "$agy" = present ]; then
+      for _ak in "$@"; do
+        case $_ak in Enter|enter) [ "$agy_chev" = '>' ] || exit 11 ;; esac
+      done
+    fi
     case $gate in
     reply:*|replycd:*)
       _has_digit=0
@@ -7620,6 +7790,7 @@ if [ "$mode" = tmux ]; then
   fi
   if [ -n "$parts" ]; then
     front_or_exit 3
+    agy_recover_mode
     typing=1 k=0
     while [ "$k" -lt "$np" ]; do
       k=$((k + 1))
@@ -7634,6 +7805,7 @@ if [ "$mode" = tmux ]; then
   tcmd load-buffer -b "$b" "$f" 9>&- || exit 4
   front_or_exit 3
   check_claude_inst
+  agy_recover_mode
   boxbefore
   check_tmux_pane || exit 22
   typing=1
@@ -7658,6 +7830,12 @@ else
   cr=$(printf '\r')
   if [ "$len" = keys ]; then
     front || exit 3
+    if [ "$#" -eq 1 ] && [ "$1" = agy_clear_draft ]; then agy_clear_draft; fi
+    if [ "$agy" = present ]; then
+      for _ak in "$@"; do
+        case $_ak in Enter|enter) [ "$agy_chev" = '>' ] || exit 11 ;; esac
+      done
+    fi
     case $gate in
     reply:*|replycd:*)
       _has_digit=0
@@ -7723,6 +7901,7 @@ else
   fi
   if [ -n "$parts" ]; then
     front || exit 3
+    agy_recover_mode
     typing=1 k=0
     while [ "$k" -lt "$np" ]; do
       k=$((k + 1))
@@ -7737,6 +7916,7 @@ else
   t=${t%x}
   front || exit 3
   check_claude_inst
+  agy_recover_mode
   boxbefore
   typing=1
   HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$e[200~$t$e[201~" >/dev/null 2>&1 9>&- || exit 6
@@ -7756,23 +7936,33 @@ else
   screen
 fi`
 
-	script = strings.ReplaceAll(script, "CARDAWK", cardRegionAwk) // (see convo_card.go)
-	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", rawLookDigestPipe)
-	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
-	script = strings.ReplaceAll(script, "LOOKNORM", lookNormPipe)
+	isAgyGate := strings.HasPrefix(gate, "afree:") || strings.HasPrefix(gate, "abox:") || gate == "amode" || strings.HasPrefix(gate, "areply:")
+	subAgyBox, subAgyHasText, subAgyMeta := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe)
+	subOCBox, subDVBox, subDVSel, subCountdown := compactAwkPipe(ocBoxPipe), compactAwkPipe(devinBoxPipe), compactAwkPipe(devinApprovalSelectedPipe), compactAwkPipe(countdownPipe)
+	if gate != "" && !isAgyGate {
+		subAgyBox, subAgyHasText, subAgyMeta = "return 1", "return 1", "return 1"
+	} else if isAgyGate {
+		subOCBox, subDVBox, subDVSel, subCountdown = "return 1", "return 1", "return 1", "return 1"
+	}
+
+	script = strings.ReplaceAll(script, "CARDAWK", compactAwkPipe(cardRegionAwk)) // (see convo_card.go)
+	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", compactAwkPipe(rawLookDigestPipe))
+	script = strings.ReplaceAll(script, "LOOKDIGEST", compactAwkPipe(lookDigestPipe))
+	script = strings.ReplaceAll(script, "LOOKNORM", compactAwkPipe(lookNormPipe))
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
-	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
-	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", countdownPipe)
-	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)                 // (see convo_opencode_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)               // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", agyBoxHasTextPipe) // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)              // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "DVSELPIPE", devinApprovalSelectedPipe) // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", replyDigitCheckPipe)  // (see convo_reply.go)
-	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk)             // (see convo_view.go)
-	script = strings.ReplaceAll(script, "PALETTEAWK", claudePaletteAwk)
-	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)
-	script = strings.ReplaceAll(script, "SQUEEZEAWK", claudeBoxSqueezeAwk)
+	script = strings.ReplaceAll(script, "STEADYSCREEN", compactAwkPipe(steadyPipe))
+	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", subCountdown)
+	script = strings.ReplaceAll(script, "OCBOXPIPE", subOCBox)                                 // (see convo_opencode_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXPIPE", subAgyBox)                               // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", subAgyHasText)                    // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXMETAPIPE", subAgyMeta)                          // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "DVBOXPIPE", subDVBox)                                 // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "DVSELPIPE", subDVSel)                                 // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", compactAwkPipe(replyDigitCheckPipe)) // (see convo_reply.go)
+	script = strings.ReplaceAll(script, "OWNERAWK", compactAwkPipe(claudeOwnerAwk))            // (see convo_view.go)
+	script = strings.ReplaceAll(script, "PALETTEAWK", compactAwkPipe(claudePaletteAwk))
+	script = strings.ReplaceAll(script, "BOXAWK", compactAwkPipe(claudeBoxAwk))
+	script = strings.ReplaceAll(script, "SQUEEZEAWK", compactAwkPipe(claudeBoxSqueezeAwk))
 	script = stripShellCommentLines(script)
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(session) + " " + sshx.QuoteShell(pane) + " " +
 		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate) + " " + sshx.QuoteShell(inst.ID) + " " + sshx.QuoteShell(inst.LogPath)
@@ -9984,8 +10174,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			refuse(http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 			return
 		}
-		box, boxed := agyBoxDigest(res.Out)
-		switch err := agyIdleInputColor(string(res.Out)); {
+		cleanOut, paneCols := s.unwrapAndNoteAgyScreen(sess, b.Pane, res.Out)
+		box, boxed := agyBoxDigestWithCols(cleanOut, paneCols)
+		switch err := agyIdleInputColorWithCols(string(cleanOut), paneCols); {
 		case errors.Is(err, errAgyAsks):
 			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
 			return
@@ -9995,12 +10186,17 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		case errors.Is(err, errDraft):
 			ended.Done()
 			reason = "draft"
-			if d, ok := agyDraftText(string(res.Out)); ok && boxed && box != "" {
+			if d, ok := agyDraftTextWithCols(string(cleanOut), paneCols); ok && boxed && box != "" {
 				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{"draft": clip(d, 200), "digest": box})
 			} else {
 				writeError(w, http.StatusConflict, "draft", err.Error())
 			}
 			return
+		case errors.Is(err, errAgyModePrompt):
+			if !boxed {
+				refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
+				return
+			}
 		case err != nil || !boxed:
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
 			return
@@ -10666,12 +10862,16 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			pcmd = agyColorScreenForSession(sess, b.Pane, socket)
 		}
 		if r2, err := sshx.Exec(sctx, sess.Client(), pcmd, 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second}); err == nil {
-			text, _, _ := screenOf(r2.Out)
-			look := lookDigest(r2.Out)
-			if front.agent == "claude" {
-				s.lookCountdowns.rememberNormalized(look, lookNormalized(r2.Out))
+			pOut := r2.Out
+			if front.agent == "agy" {
+				pOut, _ = s.unwrapAndNoteAgyScreen(sess, b.Pane, r2.Out)
 			}
-			out["text"], out["digest"], out["look"] = text, panelDigest(r2.Out), look
+			text, _, _ := screenOf(pOut)
+			look := lookDigest(pOut)
+			if front.agent == "claude" {
+				s.lookCountdowns.rememberNormalized(look, lookNormalized(pOut))
+			}
+			out["text"], out["digest"], out["look"] = text, panelDigest(pOut), look
 		}
 		scancel()
 		writeJSON(w, http.StatusOK, out)

@@ -21,15 +21,17 @@ assert.match(i18nSrc, /'agents\.closeConfirm': 'End agent'/)
 assert.equal(i18nSrc.includes("'agents.closeConfirm': '关闭'"), false)
 assert.equal(i18nSrc.includes("'agents.closeConfirm': 'Close'"), false)
 
-// --- 012: DraftCard clear button is explicit and requires confirmation ---
-assert.match(i18nSrc, /'draftCard\.clear': '清空终端草稿'/)
-assert.match(i18nSrc, /'draftCard\.clear': 'Clear terminal draft'/)
-for (const key of ['draftCard.clearTitle', 'draftCard.clearBody', 'draftCard.clearConfirm']) {
+// --- 012: DraftCard clear button is explicit, direct (no redundant Confirm), and supports Clear & Send ---
+assert.match(i18nSrc, /'draftCard\.clear': '仅清空终端残留'/)
+assert.match(i18nSrc, /'draftCard\.clear': 'Clear terminal text only'/)
+assert.match(i18nSrc, /'draftCard\.clearAndSend': '清空残留并发送当前消息'/)
+assert.match(i18nSrc, /'draftCard\.clearAndSend': 'Clear leftover & send my message'/)
+for (const key of ['draftCard.clearAndSend', 'draftCard.clearingAndSending', 'draftCard.clearedUndoHint']) {
   assert.equal(i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))?.length, 2, `expected zh and en for ${key}`)
 }
 const draftCardSrc = readFileSync(fileURLToPath(new URL('../src/terminal/DraftCard.tsx', import.meta.url)), 'utf8')
-assert.match(draftCardSrc, /<Confirm[\s\S]*title=\{t\('draftCard\.clearTitle'\)\}/)
-assert.match(draftCardSrc, /onClick=\{\(\) => setConfirmClear\(true\)\}/)
+assert.equal(draftCardSrc.includes('<Confirm'), false, 'DraftCard must not wrap clear in redundant Confirm popup')
+assert.match(draftCardSrc, /onClearAndSend/)
 const termCss = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')
 assert.match(termCss, /@media \(pointer: coarse\) \{ \.convo-draft-card-act \{ min-height: 44px;/)
 

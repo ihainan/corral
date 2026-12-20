@@ -431,8 +431,12 @@ type gatedRun struct {
 	oVal  string
 
 	// Last waiting() result.
-	st string
-	wf string
+	st       string
+	wf       string
+	agyChev  byte
+	agyLines int
+	agyRaw   string
+	agyBox   string
 
 	// Claude Code box tracking (boxbefore / pasted / taken).
 	cc bool
@@ -548,6 +552,20 @@ func (r *gatedRun) beginTerminalWrite() {
 func (r *gatedRun) tmuxSendKey(ctx context.Context, key string) error {
 	r.beginTerminalWrite()
 	return r.tmux.SendKey(ctx, r.actionCap, r.p.Pane, key)
+}
+
+func (r *gatedRun) tmuxSendKeysBatch(ctx context.Context, keys []string) error {
+	r.beginTerminalWrite()
+	return r.tmux.SendKeysBatch(ctx, r.actionCap, r.p.Pane, keys)
+}
+
+func agyKeysHasEnter(keys []string) bool {
+	for _, k := range keys {
+		if strings.EqualFold(k, "enter") {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *gatedRun) tmuxPasteBuffer(ctx context.Context, bufName string) error {
@@ -1318,6 +1336,7 @@ func (r *gatedRun) waiting() {
 	}
 	if r.pg.agy != "" {
 		r.st, r.wf = "title-unread", ""
+		r.agyChev, r.agyLines, r.agyRaw, r.agyBox = 0, 2, "", ""
 		raw, ok := r.readANSIScreen(true)
 		if !ok {
 			return
@@ -1326,11 +1345,15 @@ func (r *gatedRun) waiting() {
 		if ags == "" {
 			return
 		}
-		box, hasBox := agyBox(ags)
+		r.agyRaw = ags
+		box, hasBox := agyBoxWithCols(ags, r.agyPaneCols())
 		r.st = "waiting"
 		if !hasBox {
 			return
 		}
+		r.agyChev = agyBoxChevron(box)
+		r.agyLines = agyBoxDraftLineCount(box)
+		r.agyBox = strings.Join(box, "\n")
 		if r.pg.agy == "present" {
 			r.st = "idle"
 			return
@@ -1614,6 +1637,281 @@ func (r *gatedRun) boxRead() (string, bool) {
 	return txt, true
 }
 
+func (r *gatedRun) agyPaneCols() int {
+	if r.p.Mode == "tmux" {
+		if r.tmux == nil {
+			return 0
+		}
+		if w, err := r.tmux.QueryPaneWidth(r.ctx, r.p.Pane); err == nil && w >= 12 {
+			return w
+		}
+		return 0
+	}
+	if r.ps != nil && r.ps.herdr != nil && r.p.Socket != "" {
+		if w := r.ps.herdr.GetPaneCols(r.ctx, r.p.Socket, r.p.Pane); w >= 12 {
+			return w
+		}
+	}
+	return 0
+}
+
+// agyRecoverMode auto-recovers an empty "!" Bash-mode or ":" search-mode prompt
+// back to empty ">" before bracketed pasting a message under afree:<digest>.
+// Returns 0 on success (or no-op), or a non-zero exit code on failure.
+func (r *gatedRun) agyRecoverMode() int {
+	if r.pg.agy == "" || r.pg.agy == "present" || r.pg.gate != "free" || r.ls.isKeys {
+		return 0
+	}
+	if r.agyChev != '!' && r.agyChev != ':' {
+		return 0
+	}
+	if fc := r.checkFront(); fc.outcome != frontSame {
+		if fc.paneMoved {
+			return exitTmuxPaneMoved
+		}
+		if fc.outcome == frontUnknown {
+			return exitCheckFailed
+		}
+		return 3
+	}
+	if r.p.Mode == "tmux" {
+		if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+			if fc.paneMoved {
+				return exitTmuxPaneMoved
+			}
+			return exitCheckFailed
+		}
+		key := "BSpace"
+		if r.agyChev == ':' {
+			key = "Escape"
+		}
+		if err := r.tmuxSendKey(r.ctx, key); err != nil {
+			return 6
+		}
+	} else {
+		if r.agyChev == '!' {
+			if err := r.herdrSendKeys(r.ctx, []string{"backspace"}); err != nil {
+				if !isHerdrUnsupportedKeyErr(err) {
+					return 6
+				}
+				if err2 := r.herdrSendText(r.ctx, "\x7f"); err2 != nil {
+					return 6
+				}
+			}
+		} else {
+			if err := r.herdrSendKeys(r.ctx, []string{"esc"}); err != nil {
+				return 6
+			}
+		}
+	}
+	if !r.sleep(150 * time.Millisecond) {
+		return exitCheckFailedTyped
+	}
+	if fc := r.checkFront(); fc.outcome != frontSame {
+		if fc.paneMoved {
+			return exitTmuxPaneMoved
+		}
+		return exitCheckFailedTyped
+	}
+	raw, ok := r.readANSIScreen(true)
+	if !ok {
+		if r.paneMoved {
+			return exitTmuxPaneMoved
+		}
+		return exitCheckFailedTyped
+	}
+	box, hasBox := agyBoxWithCols(strings.TrimRight(string(raw), "\n"), r.agyPaneCols())
+	if !hasBox || agyBoxChevron(box) != '>' || agyBoxHasText(box) {
+		return exitCheckFailedTyped
+	}
+	r.agyChev = '>'
+	return 0
+}
+
+// agyClearDraft executes the two-stage non-interrupting, non-exiting multi-line
+// draft clear protocol for Antigravity CLI under abox:<digest>:
+//   - Stage 1: Alt+> (InputEnd), batched N × (Ctrl+U + BSpace) (including folded
+//     "↑/↓ N more lines" counts, capped at 256), plus BSpace if initially in "!"
+//     mode (never blind Esc on ":"); re-read screen after 120ms.
+//   - Stage 2: if still non-empty, ONLY send (Esc if visual) + "ggdG" when
+//     "-- VISUAL --"/"-- V-LINE --" is active OR Stage 1 deleted zero characters
+//     (curBox == initBox, proving Vim Normal mode). If Stage 1 shrank an
+//     Insert-mode draft, run one additional Stage-1 pass instead of typing
+//     "ggdG". If empty but chevron is "!" or ":", send BSpace or Esc to return
+//     to ">". Re-read screen after 120ms.
+//   - Post-condition: require agyBox present, chevron == '>' and !agyBoxHasText,
+//     else exit 11 (cannot_verify).
+func (r *gatedRun) agyClearDraft() proto.PaneSendResult {
+	if r.pg.gate != "abox" {
+		return proto.PaneSendResult{Exit: 4}
+	}
+	if fc := r.checkFront(); fc.outcome != frontSame {
+		return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
+	}
+	initBox := r.agyBox
+	initChev := r.agyChev
+	if initChev == 0 {
+		initChev = '>'
+	}
+	sendKey := func(tmuxKey, herdrKey, herdrText string) error {
+		if r.p.Mode == "tmux" {
+			if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+				return errors.New("tmux_ownership")
+			}
+			return r.tmuxSendKey(r.ctx, tmuxKey)
+		}
+		if herdrText != "" {
+			return r.herdrSendText(r.ctx, herdrText)
+		}
+		return r.herdrSendKeys(r.ctx, []string{herdrKey})
+	}
+	sendClearPass := func(lines int, chev byte) error {
+		if lines < 2 {
+			lines = 2
+		}
+		if lines > agyClearDraftMaxLines {
+			lines = agyClearDraftMaxLines
+		}
+		if err := sendKey("M->", "", "\x1b>"); err != nil {
+			return err
+		}
+		for rem := lines; rem > 0; {
+			batch := rem
+			if batch > 16 {
+				batch = 16
+			}
+			rem -= batch
+			if r.p.Mode == "tmux" {
+				if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+					return errors.New("tmux_ownership")
+				}
+				keys := make([]string, 0, batch*2)
+				for i := 0; i < batch; i++ {
+					keys = append(keys, "C-u", "BSpace")
+				}
+				if err := r.tmuxSendKeysBatch(r.ctx, keys); err != nil {
+					return err
+				}
+			} else {
+				if err := r.herdrSendText(r.ctx, strings.Repeat("\x15\x7f", batch)); err != nil {
+					return err
+				}
+			}
+		}
+		if chev == '!' {
+			if err := sendKey("BSpace", "", "\x7f"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := sendClearPass(r.agyLines, initChev); err != nil {
+		if r.paneMoved {
+			return r.refusalResult(exitTmuxPaneMoved, "before_key", 0, 0, "pane_moved", nil)
+		}
+		return proto.PaneSendResult{Exit: 6}
+	}
+	if !r.sleep(120 * time.Millisecond) {
+		return proto.PaneSendResult{Exit: 6}
+	}
+	if fc := r.checkFront(); fc.outcome != frontSame {
+		if fc.paneMoved {
+			return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+		}
+		return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
+	}
+	readBox := func() (rawPlain string, box []string, hasBox bool, chev byte, hasText bool) {
+		raw, ok := r.readANSIScreen(true)
+		if !ok {
+			return "", nil, false, 0, false
+		}
+		ags := strings.TrimRight(string(raw), "\n")
+		plain := panelSGRRe.ReplaceAllString(ags, "")
+		b, hb := agyBoxWithCols(ags, r.agyPaneCols())
+		if !hb {
+			return plain, nil, false, 0, false
+		}
+		return plain, b, true, agyBoxChevron(b), agyBoxHasText(b)
+	}
+	plain, curBox, hasBox, chev, hasText := readBox()
+	if r.paneMoved {
+		return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+	}
+	if hasBox && (hasText || chev != '>') {
+		if fc := r.checkFront(); fc.outcome != frontSame {
+			if fc.paneMoved {
+				return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+			}
+			return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
+		}
+		isVisual := strings.Contains(plain, "-- VISUAL --") || strings.Contains(plain, "-- V-LINE --")
+		sameBox := strings.Join(curBox, "\n") == initBox
+		if hasText {
+			if isVisual || sameBox {
+				if isVisual {
+					if err := sendKey("Escape", "esc", ""); err != nil {
+						if r.paneMoved {
+							return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+						}
+						return proto.PaneSendResult{Exit: 6}
+					}
+				}
+				if r.p.Mode == "tmux" {
+					if _, fc := r.verifyTmuxOwnership(); fc.outcome != frontSame {
+						if r.paneMoved {
+							return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+						}
+						return proto.PaneSendResult{Exit: 6}
+					}
+					if err := r.tmuxSendKeysBatch(r.ctx, []string{"g", "g", "d", "G"}); err != nil {
+						if r.paneMoved {
+							return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+						}
+						return proto.PaneSendResult{Exit: 6}
+					}
+				} else {
+					if err := r.herdrSendText(r.ctx, "ggdG"); err != nil {
+						return proto.PaneSendResult{Exit: 6}
+					}
+				}
+			} else {
+				if err := sendClearPass(agyBoxDraftLineCount(curBox), chev); err != nil {
+					if r.paneMoved {
+						return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+					}
+					return proto.PaneSendResult{Exit: 6}
+				}
+			}
+		} else if chev == '!' {
+			if err := sendKey("BSpace", "", "\x7f"); err != nil {
+				return proto.PaneSendResult{Exit: 6}
+			}
+		} else if chev == ':' {
+			if err := sendKey("Escape", "esc", ""); err != nil {
+				return proto.PaneSendResult{Exit: 6}
+			}
+		}
+		if !r.sleep(120 * time.Millisecond) {
+			return proto.PaneSendResult{Exit: 6}
+		}
+		if fc := r.checkFront(); fc.outcome != frontSame {
+			if fc.paneMoved {
+				return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+			}
+			return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
+		}
+		_, _, hasBox, chev, hasText = readBox()
+		if r.paneMoved {
+			return r.refusalResult(exitTmuxPaneMoved, "after_type", 0, 0, "pane_moved", nil)
+		}
+	}
+	if !hasBox || chev != '>' || hasText {
+		return proto.PaneSendResult{Exit: 11}
+	}
+	out, rc := r.readFinalScreen()
+	return proto.PaneSendResult{Exit: rc, Out: out}
+}
+
 func (r *gatedRun) boxBefore() {
 	if r.kind != "claude" || r.pg.cx || r.pg.oc != "" || r.ls.noenter {
 		return
@@ -1882,6 +2180,11 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 		if r.st != "waiting" {
 			return 5, false
 		}
+	}
+	// Antigravity CLI: never press Enter when post-paste screen unexpectedly
+	// switched into "!" Bash mode (e.g. if bracketed paste failed on leading "!").
+	if r.pg.agy != "" && r.pg.agy != "present" && !r.ls.isKeys && len(r.p.Text) > 0 && r.agyChev == '!' {
+		return exitCheckFailedTyped, false
 	}
 	if r.paletteEscaped && r.paletteHadStatus && r.st == "" {
 		return 16, false
@@ -2327,6 +2630,12 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 	}
 
 	if r.ls.isKeys {
+		if len(r.p.Keys) == 1 && r.p.Keys[0] == "agy_clear_draft" {
+			return r.agyClearDraft()
+		}
+		if r.pg.agy == "present" && agyKeysHasEnter(r.p.Keys) && r.agyChev != '>' {
+			return proto.PaneSendResult{Exit: 11}
+		}
 		if r.pg.callGate {
 			return r.runCallKeys(func(ctx context.Context, k string) error {
 				return r.tmuxSendKey(ctx, k)
@@ -2408,6 +2717,15 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 			}
 			r.callLogCursor = cur
 		}
+		if code := r.agyRecoverMode(); code != 0 {
+			if code == exitTmuxPaneMoved {
+				return r.refusalResult(exitTmuxPaneMoved, "pre_submit", 0, 0, "pane_moved", nil)
+			}
+			if code == exitCheckFailedTyped {
+				return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
+			}
+			return proto.PaneSendResult{Exit: code}
+		}
 		for i, part := range r.partBytes {
 			stage := "pre_submit"
 			if i > 0 {
@@ -2467,6 +2785,15 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 				}
 			}
 			r.callLogCursor = cur
+		}
+		if code := r.agyRecoverMode(); code != 0 {
+			if code == exitTmuxPaneMoved {
+				return r.refusalResult(exitTmuxPaneMoved, "pre_submit", 0, 0, "pane_moved", nil)
+			}
+			if code == exitCheckFailedTyped {
+				return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
+			}
+			return proto.PaneSendResult{Exit: code}
 		}
 		r.boxBefore()
 		if r.paneMoved {
@@ -2542,6 +2869,12 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 
 func (r *gatedRun) runHerdr() proto.PaneSendResult {
 	if r.ls.isKeys {
+		if len(r.p.Keys) == 1 && r.p.Keys[0] == "agy_clear_draft" {
+			return r.agyClearDraft()
+		}
+		if r.pg.agy == "present" && agyKeysHasEnter(r.p.Keys) && r.agyChev != '>' {
+			return proto.PaneSendResult{Exit: 11}
+		}
 		if r.pg.callGate {
 			return r.runCallKeys(func(ctx context.Context, k string) error {
 				if k == "shift+tab" {
@@ -2637,6 +2970,12 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 			}
 			r.callLogCursor = cur
 		}
+		if code := r.agyRecoverMode(); code != 0 {
+			if code == exitCheckFailedTyped {
+				return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
+			}
+			return proto.PaneSendResult{Exit: code}
+		}
 		for _, part := range r.partBytes {
 			payload := "\x1b[200~" + string(part) + "\x1b[201~"
 			if err := r.herdrSendText(r.ctx, payload); err != nil {
@@ -2675,6 +3014,12 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 				}
 			}
 			r.callLogCursor = cur
+		}
+		if code := r.agyRecoverMode(); code != 0 {
+			if code == exitCheckFailedTyped {
+				return r.refusalResult(exitCheckFailedTyped, "after_type", 0, 0, "typed_check_failed", nil)
+			}
+			return proto.PaneSendResult{Exit: code}
 		}
 		r.boxBefore()
 		if r.checkFailed {

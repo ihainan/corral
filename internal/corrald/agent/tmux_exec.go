@@ -32,6 +32,7 @@ const (
 	tmuxFormatSessionPane  = "#{pane_id} #{pid} #{pane_tty} #{pane_title}"
 	tmuxFormatPaneTTY      = "#{pane_tty}"
 	tmuxFormatPaneTitle    = "#{pane_title}"
+	tmuxFormatPaneWidth    = "#{pane_width}"
 	tmuxFormatSessionName  = "#{session_name}"
 	tmuxFormatPaneIdentity = "#{pid} #{session_id} #{pane_id}"
 )
@@ -64,6 +65,7 @@ var (
 		"C-e":     true,
 		"C-u":     true,
 		"M-m":     true,
+		"M->":     true,
 		"M-Enter": true,
 	}
 )
@@ -241,6 +243,31 @@ func (e *TmuxExecutor) QueryPaneTitle(ctx context.Context, paneID string) ([]byt
 	return e.run(ctx, args, nil, maxTmuxOutputBytes)
 }
 
+// QueryPaneWidth runs `tmux -u display-message -p -t <paneID> "#{pane_width}"`.
+func (e *TmuxExecutor) QueryPaneWidth(ctx context.Context, paneID string) (int, error) {
+	assertDeclaredRead(proto.ReadPaneScreenTmux)
+	if !tmuxPaneIDRe.MatchString(paneID) {
+		return 0, fmt.Errorf("invalid tmux pane id %q", paneID)
+	}
+	args := e.withSocket("-u", "display-message", "-p", "-t", paneID, tmuxFormatPaneWidth)
+	out, err := e.run(ctx, args, nil, maxTmuxOutputBytes)
+	if err != nil {
+		return 0, err
+	}
+	s := strings.TrimSpace(string(out))
+	if !tmuxDigitsRe.MatchString(s) {
+		return 0, fmt.Errorf("unexpected tmux pane width %q", s)
+	}
+	w := 0
+	for i := 0; i < len(s); i++ {
+		w = w*10 + int(s[i]-'0')
+		if w > 10000 {
+			return 0, fmt.Errorf("tmux pane width out of range")
+		}
+	}
+	return w, nil
+}
+
 // QueryPaneSessionName runs `tmux -u display-message -p -t <paneID> "#{session_name}"`.
 func (e *TmuxExecutor) QueryPaneSessionName(ctx context.Context, paneID string) ([]byte, error) {
 	assertDeclaredRead(proto.ReadPaneScreenTmux)
@@ -306,6 +333,30 @@ func (e *TmuxExecutor) SendKey(ctx context.Context, actionCap, paneID, key strin
 		return fmt.Errorf("disallowed tmux key %q", key)
 	}
 	args := e.withSocket("send-keys", "-t", paneID, key)
+	_, err := e.run(ctx, args, nil, maxTmuxOutputBytes)
+	return err
+}
+
+// SendKeysBatch runs `tmux send-keys -t <paneID> <k1> ... <kN>` (1..32 allowlisted
+// keys) under a declared action capability so multi-line draft clearing does not
+// spawn hundreds of individual tmux processes.
+func (e *TmuxExecutor) SendKeysBatch(ctx context.Context, actionCap, paneID string, keys []string) error {
+	assertDeclaredAction(actionCap)
+	if !tmuxPaneIDRe.MatchString(paneID) {
+		return fmt.Errorf("invalid tmux pane id %q", paneID)
+	}
+	if len(keys) == 0 || len(keys) > 32 {
+		return fmt.Errorf("invalid send-keys batch size %d", len(keys))
+	}
+	for _, key := range keys {
+		if !isAllowedTmuxKey(key) {
+			return fmt.Errorf("disallowed tmux key %q", key)
+		}
+	}
+	raw := make([]string, 0, 3+len(keys))
+	raw = append(raw, "send-keys", "-t", paneID)
+	raw = append(raw, keys...)
+	args := e.withSocket(raw...)
 	_, err := e.run(ctx, args, nil, maxTmuxOutputBytes)
 	return err
 }
@@ -443,7 +494,7 @@ func validateTmuxArgs(args []string) error {
 				return fmt.Errorf("invalid session name in target %q", target)
 			}
 			return nil
-		case tmuxFormatPaneTTY, tmuxFormatPaneTitle, tmuxFormatSessionName, tmuxFormatPaneIdentity:
+		case tmuxFormatPaneTTY, tmuxFormatPaneTitle, tmuxFormatPaneWidth, tmuxFormatSessionName, tmuxFormatPaneIdentity:
 			if !tmuxPaneIDRe.MatchString(target) {
 				return fmt.Errorf("invalid pane target %q", target)
 			}
@@ -464,12 +515,14 @@ func validateTmuxArgs(args []string) error {
 		}
 		return nil
 
-	case len(rest) == 4 && rest[0] == "send-keys" && rest[1] == "-t":
+	case len(rest) >= 4 && len(rest) <= 35 && rest[0] == "send-keys" && rest[1] == "-t":
 		if !tmuxPaneIDRe.MatchString(rest[2]) {
 			return fmt.Errorf("invalid send-keys target %q", rest[2])
 		}
-		if !isAllowedTmuxKey(rest[3]) {
-			return fmt.Errorf("disallowed send-keys key %q", rest[3])
+		for _, k := range rest[3:] {
+			if !isAllowedTmuxKey(k) {
+				return fmt.Errorf("disallowed send-keys key %q", k)
+			}
 		}
 		return nil
 

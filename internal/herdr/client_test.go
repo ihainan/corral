@@ -507,3 +507,50 @@ func TestR2_16_HerdrSnapshotMissingPanesRejected(t *testing.T) {
 		t.Fatalf("expected non-nil empty Panes and Workspaces slices, got %+v", snap2)
 	}
 }
+
+func TestSnapshotBackfillsColsFromLayouts(t *testing.T) {
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	respPayload := `{"snapshot":{"version":"0.9.5","workspaces":[],"panes":[{"pane_id":"p1","tab_id":"t1","workspace_id":"w1"},{"pane_id":"p2","tab_id":"t1","workspace_id":"w1","cols":77}],"agents":[{"pane_id":"p1","tab_id":"t1","workspace_id":"w1","agent":"agy"},{"pane_id":"p2","tab_id":"t1","workspace_id":"w1","agent":"agy","cols":77}],"layouts":[{"workspace_id":"w1","tab_id":"t1","panes":[{"pane_id":"p1","focused":true,"rect":{"x":0,"y":0,"width":112,"height":40}},{"pane_id":"p2","focused":false,"rect":{"x":112,"y":0,"width":88,"height":40}}]}]}}`
+	srv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != streamLocal {
+			return false
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			line, _ := bufio.NewReader(ch).ReadBytes('\n')
+			var req struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(line, &req)
+			_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":` + respPayload + "}\n"))
+		}()
+		return true
+	})
+	c := dialTest(t, srv)
+	cli, err := Dial(context.Background(), c, "/run/herdr-layout.sock")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer cli.Close()
+	snap, err := cli.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.Panes[0].Cols != 112 {
+		t.Fatalf("Panes[0].Cols = %d, want 112 from layouts", snap.Panes[0].Cols)
+	}
+	if snap.Panes[1].Cols != 77 {
+		t.Fatalf("Panes[1].Cols = %d, want explicit 77 preserved", snap.Panes[1].Cols)
+	}
+	if snap.Agents[0].Cols != 112 {
+		t.Fatalf("Agents[0].Cols = %d, want 112 from layouts", snap.Agents[0].Cols)
+	}
+	if snap.Agents[1].Cols != 77 {
+		t.Fatalf("Agents[1].Cols = %d, want explicit 77 preserved", snap.Agents[1].Cols)
+	}
+}

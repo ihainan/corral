@@ -907,3 +907,180 @@ func TestAgySubagentsScannerIgnoresQuotedTaskDoneFromSubagentUUID(t *testing.T) 
 		}
 	}
 }
+
+// TestAgySubagentsScheduleRawTriggerAndOverdue verifies that child_is_stale_or_done
+// clears one-shot schedule timers on raw-prompt SYSTEM_MESSAGE triggers (without
+// "Scheduled timer ... has expired" prefix), clears overdue one-shot timers past
+// duration + 120s, clears cron timers on reaching MaxIterations via raw prompts,
+// and keeps active non-overdue timers alive.
+func TestAgySubagentsScheduleRawTriggerAndOverdue(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not installed")
+	}
+	home := t.TempDir()
+	base := filepath.Join(home, ".gemini", "antigravity-cli")
+	now := time.Now().UTC()
+	ts := func(off time.Duration) string { return now.Add(off).Format(time.RFC3339) }
+
+	parentSID := "50000000-0000-4000-8000-000000000001"
+	subRawFired := "50000000-0000-4000-8000-000000000002"
+	subOverdue := "50000000-0000-4000-8000-000000000003"
+	subStillLive := "50000000-0000-4000-8000-000000000004"
+	subCronDone := "50000000-0000-4000-8000-000000000005"
+
+	writeAgyTestTranscript(t, base, parentSID, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Raw Timer Child\""}},{"name":"invoke_subagent","args":{"Role":"\"Overdue Timer Child\""}},{"name":"invoke_subagent","args":{"Role":"\"Live Timer Child\""}},{"name":"invoke_subagent","args":{"Role":"\"Raw Cron Child\""}}]}`, ts(-8*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-479*time.Second), subRawFired),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-478*time.Second), subOverdue),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-477*time.Second), subStillLive),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"Created the following subagent:\n{\"conversationId\":\"%s\"}"}`, ts(-476*time.Second), subCronDone),
+	}, now)
+
+	// 1. One-shot timer triggered by raw Prompt content (no "Scheduled timer ... has expired" prefix).
+	writeAgyTestTranscript(t, base, subRawFired, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":"150","Prompt":"\"Check buildq status\""}}]}`, ts(-6*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2\nTask Description: Timer: 2m 30s, Prompt: Check buildq status"}`, ts(-359*time.Second), subRawFired),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-2 priority=MESSAGE_PRIORITY_HIGH content=Check buildq status\n</SYSTEM_MESSAGE>"}`, ts(-208*time.Second), ts(-208*time.Second), subRawFired),
+		fmt.Sprintf(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"All checks passed."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// 2. Overdue one-shot timer (60s started 6m ago, never fired) -> reaped past 60 + 120s.
+	writeAgyTestTranscript(t, base, subOverdue, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-10\nTask Description: Timer: 1m, Prompt: Poll"}`, ts(-6*time.Minute), subOverdue),
+		fmt.Sprintf(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// 3. Active non-overdue one-shot timer (600s started 3m ago) -> must stay LIVE.
+	writeAgyTestTranscript(t, base, subStillLive, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":600,"Prompt":"Wait 10m"}}]}`, ts(-3*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2\nTask Description: Timer: 10m, Prompt: Wait 10m"}`, ts(-179*time.Second), subStillLive),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting 10m."}`, ts(-100*time.Second)),
+	}, now.Add(-100*time.Second))
+
+	// 4. Cron with MaxIterations=2 triggered twice by raw Prompt content -> cleared & AGY_END.
+	writeAgyTestTranscript(t, base, subCronDone, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"CronExpression":"*/5 * * * *","MaxIterations":2,"Prompt":"Check CI"}}]}`, ts(-6*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2\nTask Description: Cron: */5 * * * *, Prompt: Check CI"}`, ts(-359*time.Second), subCronDone),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-2 priority=MESSAGE_PRIORITY_HIGH content=Check CI\n</SYSTEM_MESSAGE>"}`, ts(-300*time.Second), ts(-300*time.Second), subCronDone),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-2 priority=MESSAGE_PRIORITY_HIGH content=Check CI\n</SYSTEM_MESSAGE>"}`, ts(-240*time.Second), ts(-240*time.Second), subCronDone),
+		fmt.Sprintf(`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Done."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	cmd := exec.Command(sh, "-c", cmdScanCommand("s:"+parentSID))
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cmdScanCommand failed: %v\nout=%s", err, out)
+	}
+	liveMap, endedMap := splitLiveAndEndedSubs(parseBgSubScan(string(out)))
+	for _, wantEnded := range []string{subRawFired, subOverdue, subCronDone} {
+		if endedMap[parentSID][wantEnded] == 0 {
+			t.Fatalf("expected %s to be AGY_END, live=%+v ended=%+v\nout=%s", wantEnded, liveMap[parentSID], endedMap[parentSID], out)
+		}
+	}
+	if endedMap[parentSID][subStillLive] != 0 {
+		t.Fatalf("active non-overdue timer child %s was falsely marked AGY_END\nout=%s", subStillLive, out)
+	}
+	if len(liveMap[parentSID]) != 1 || liveMap[parentSID][0].ID != subStillLive {
+		t.Fatalf("expected only %s live, got live=%+v\nout=%s", subStillLive, liveMap[parentSID], out)
+	}
+}
+
+// TestAgySubScanCommandScheduleRawTriggerHeartbeatAndOverdue verifies P1-1 &
+// P1-3 parity in agySubScanCommand (tmux / SSH subagent scanner): raw Prompt
+// trigger exit, heartbeat exclusion ("Background command is still running after "),
+// overdue one-shot expiry (+120s), Cron MaxIterations via raw Prompt, and
+// paired run_command protection against spoofed "Task Description: Timer:".
+func TestAgySubScanCommandScheduleRawTriggerHeartbeatAndOverdue(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not installed")
+	}
+	home := t.TempDir()
+	base := filepath.Join(home, ".gemini", "antigravity-cli")
+	now := time.Now().UTC()
+	ts := func(off time.Duration) string { return now.Add(off).Format(time.RFC3339) }
+
+	parentSID := "60000000-0000-4000-8000-000000000001"
+	subRawFired := "60000000-0000-4000-8000-000000000002"
+	subHeartbeat := "60000000-0000-4000-8000-000000000003"
+	subOverdue := "60000000-0000-4000-8000-000000000004"
+	subCronDone := "60000000-0000-4000-8000-000000000005"
+	subSpoofCmd := "60000000-0000-4000-8000-000000000006"
+
+	parentRoot := filepath.Join(base, "brain", parentSID, ".system_generated", "logs", "transcript_full.jsonl")
+	writeAgyTestTranscript(t, base, parentSID, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"RawFired"}},{"name":"invoke_subagent","args":{"Role":"Heartbeat"}},{"name":"invoke_subagent","args":{"Role":"Overdue"}},{"name":"invoke_subagent","args":{"Role":"CronDone"}},{"name":"invoke_subagent","args":{"Role":"SpoofCmd"}}]}`, ts(-8*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"conversationId: %s"}`, ts(-479*time.Second), subRawFired),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"conversationId: %s"}`, ts(-478*time.Second), subHeartbeat),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"conversationId: %s"}`, ts(-477*time.Second), subOverdue),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"conversationId: %s"}`, ts(-476*time.Second), subCronDone),
+		fmt.Sprintf(`{"step_index":6,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":%q,"content":"conversationId: %s"}`, ts(-475*time.Second), subSpoofCmd),
+	}, now)
+
+	// 1. One-shot timer cleared by raw Prompt trigger -> ended.
+	writeAgyTestTranscript(t, base, subRawFired, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":120,"Prompt":"Check CI"}}]}`, ts(-6*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2\nTask Description: Timer: 2m, Prompt: Check CI"}`, ts(-359*time.Second), subRawFired),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-2 priority=MESSAGE_PRIORITY_HIGH content=Check CI\n</SYSTEM_MESSAGE>"}`, ts(-200*time.Second), ts(-200*time.Second), subRawFired),
+		fmt.Sprintf(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Done."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// 2. Non-overdue one-shot timer receiving "Background command is still running after " heartbeat -> stays LIVE.
+	writeAgyTestTranscript(t, base, subHeartbeat, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":600,"Prompt":"Wait 10m"}}]}`, ts(-3*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2\nTask Description: Timer: 10m, Prompt: Wait 10m"}`, ts(-179*time.Second), subHeartbeat),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-2 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 30s:\n</SYSTEM_MESSAGE>"}`, ts(-120*time.Second), ts(-120*time.Second), subHeartbeat),
+		fmt.Sprintf(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting."}`, ts(-100*time.Second)),
+	}, now.Add(-100*time.Second))
+
+	// 3. Overdue one-shot timer (orphan GENERIC, 60s started 6m ago) -> ended.
+	writeAgyTestTranscript(t, base, subOverdue, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-10\nTask Description: Timer: 1m, Prompt: Poll"}`, ts(-6*time.Minute), subOverdue),
+		fmt.Sprintf(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// 4. Cron MaxIterations=2 triggered twice by raw Prompt -> ended.
+	writeAgyTestTranscript(t, base, subCronDone, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"CronExpression":"*/5 * * * *","MaxIterations":2,"Prompt":"Tick"}}]}`, ts(-6*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2\nTask Description: Cron: */5 * * * *, Prompt: Tick"}`, ts(-359*time.Second), subCronDone),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-2 priority=MESSAGE_PRIORITY_HIGH content=Tick\n</SYSTEM_MESSAGE>"}`, ts(-300*time.Second), ts(-300*time.Second), subCronDone),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-2 priority=MESSAGE_PRIORITY_HIGH content=Tick\n</SYSTEM_MESSAGE>"}`, ts(-240*time.Second), ts(-240*time.Second), subCronDone),
+		fmt.Sprintf(`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Done."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	// 5. Paired run_command whose output includes "Task Description: Timer: 10s" started 6m ago -> NOT hijacked as overdue timer, stays LIVE!
+	writeAgyTestTranscript(t, base, subSpoofCmd, []string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 900","toolSummary":"Long cmd"}}]}`, ts(-6*time.Minute)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-cmd\nTask Description: Timer: 10s, Prompt: spoof"}`, ts(-359*time.Second), subSpoofCmd),
+		fmt.Sprintf(`{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Still running."}`, ts(-3*time.Minute)),
+	}, now.Add(-3*time.Minute))
+
+	cmd := exec.Command(sh, "-c", agySubScanCommand(parentRoot, nil, false))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("agySubScanCommand failed: %v\nout=%s", err, out)
+	}
+	live, ended := parseAgySubScanDetailed(out, nil)
+	liveSet := map[string]bool{}
+	for _, a := range live {
+		liveSet[a.ID] = true
+	}
+	for _, wantEnded := range []string{subRawFired, subOverdue, subCronDone} {
+		if ended[wantEnded] == 0 || liveSet[wantEnded] {
+			t.Fatalf("P1-1: expected %s ended in agySubScanCommand, live=%+v ended=%+v\nout=%s", wantEnded, live, ended, out)
+		}
+	}
+	for _, wantLive := range []string{subHeartbeat, subSpoofCmd} {
+		if !liveSet[wantLive] || ended[wantLive] != 0 {
+			t.Fatalf("P1-1/P1-3: expected %s live in agySubScanCommand, live=%+v ended=%+v\nout=%s", wantLive, live, ended, out)
+		}
+	}
+}

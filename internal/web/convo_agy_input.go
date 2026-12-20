@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
@@ -17,6 +16,113 @@ import (
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
+
+const agyPaneColsPrefix = "CORRAL_PCOLS="
+
+// unwrapAgyScreenCols strips a leading "CORRAL_PCOLS=<N>\n" metadata header
+// emitted by agyScreenCommandWithTmux / agyColorScreenCommandWithTmux and
+// returns the clean screen bytes plus the parsed column width (>= 12, or 0).
+func unwrapAgyScreenCols(raw []byte) ([]byte, int) {
+	if len(raw) <= len(agyPaneColsPrefix) {
+		return raw, 0
+	}
+	if string(raw[:len(agyPaneColsPrefix)]) != agyPaneColsPrefix {
+		return raw, 0
+	}
+	nl := -1
+	for i := len(agyPaneColsPrefix); i < len(raw); i++ {
+		if raw[i] == '\n' {
+			nl = i
+			break
+		}
+	}
+	var numStr string
+	var rest []byte
+	if nl < 0 {
+		numStr = strings.TrimRight(string(raw[len(agyPaneColsPrefix):]), "\r")
+		rest = nil
+	} else {
+		numStr = strings.TrimRight(string(raw[len(agyPaneColsPrefix):nl]), "\r")
+		rest = raw[nl+1:]
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n < 12 {
+		return rest, 0
+	}
+	return rest, n
+}
+
+func unwrapAgyScreenColsStr(raw string) (string, int) {
+	if !strings.HasPrefix(raw, agyPaneColsPrefix) {
+		return raw, 0
+	}
+	nl := strings.IndexByte(raw, '\n')
+	var numStr, rest string
+	if nl < 0 {
+		numStr = strings.TrimRight(raw[len(agyPaneColsPrefix):], "\r")
+		rest = ""
+	} else {
+		numStr = strings.TrimRight(raw[len(agyPaneColsPrefix):nl], "\r")
+		rest = raw[nl+1:]
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n < 12 {
+		return rest, 0
+	}
+	return rest, n
+}
+
+// herdrPaneColsSh emits a POSIX shell snippet that resolves a herdr pane's
+// column width into varName (defaulting to 0). It queries `herdr pane layout`
+// first using a key-order-independent JSON brace parser (handling nested
+// `rect` objects), and falls back to legacy `herdr pane get` `"cols"`.
+func herdrPaneColsSh(paneExpr, varName string) string {
+	return varName + `=0
+_hpl=$(HERDR_SOCKET_PATH=$sock herdr pane layout --pane ` + paneExpr + ` 2>/dev/null 9>&-)
+if [ -n "$_hpl" ]; then
+  ` + varName + `=$(printf '%s' "$_hpl" | LC_ALL=C awk -v pid=` + paneExpr + ` '
+    { buf = buf $0 }
+    END {
+      n = length(buf); depth = 0; inq = 0; esc = 0
+      for (i = 1; i <= n; i++) {
+        ch = substr(buf, i, 1)
+        if (inq) {
+          if (esc) esc = 0
+          else if (ch == "\\") esc = 1
+          else if (ch == "\"") inq = 0
+          continue
+        }
+        if (ch == "\"") { inq = 1; continue }
+        if (ch == "{") { depth++; stk[depth] = i; continue }
+        if (ch == "}" && depth > 0) {
+          s = substr(buf, stk[depth], i - stk[depth] + 1)
+          depth--
+          p1 = index(s, "\"pane_id\"")
+          if (p1 > 0) {
+            rest = substr(s, p1 + 9)
+            if (index(rest, "\"pane_id\"") == 0 && match(rest, /^[ 	]*:[ 	]*"[^"]*"/)) {
+              v = substr(rest, RSTART, RLENGTH)
+              sub(/^[ 	]*:[ 	]*"/, "", v)
+              sub(/"$/, "", v)
+              if (v == pid && match(s, /"width"[ 	]*:[ 	]*[0-9]+/)) {
+                w = substr(s, RSTART, RLENGTH)
+                sub(/^"width"[ 	]*:[ 	]*/, "", w)
+                print w
+                exit
+              }
+            }
+          }
+        }
+      }
+    }')
+fi
+case $` + varName + ` in ''|*[!0-9]*) ` + varName + `=0 ;; esac
+if [ "$` + varName + `" -lt 12 ]; then
+  _hpg=$(HERDR_SOCKET_PATH=$sock herdr pane get ` + paneExpr + ` 2>/dev/null 9>&-)
+  ` + varName + `=$(printf '%s' "$_hpg" | sed -n 's/.*"cols" *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+  case $` + varName + ` in ''|*[!0-9]*) ` + varName + `=0 ;; esac
+fi`
+}
 
 // agyScreenForSession prints the live bottom of an agy pane (plain text). In
 // herdr, --source recent --lines 90 reads the live tail even when the user
@@ -30,18 +136,22 @@ func agyScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) string
 	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
-if [ "$mode" = tmux ]; then
-` + tmuxCheckPaneSh + `f=
+f=
 trap 'rm -f "$f"' EXIT
 trap 'exit 4' HUP INT TERM
 f=$(mktemp) || exit 4
-check_tmux_pane || exit 22
+_pc=0
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `check_tmux_pane || exit 22
 tcmd capture-pane -p -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+_pc=$(tcmd display-message -p -t "$pane" '#{pane_width}' 2>/dev/null 9>&-)
 check_tmux_pane || exit 22
-cat "$f"
 else
-  ` + herdrTailSh(`"$pane"`, false) + `
-fi`
+  { ` + herdrTailSh(`"$pane"`, false) + `; } >"$f" || exit 1
+  ` + herdrPaneColsSh(`"$pane"`, "_pc") + `
+fi
+case $_pc in ''|*[!0-9]*) ;; *) [ "$_pc" -ge 12 ] && printf 'CORRAL_PCOLS=%s\n' "$_pc" ;; esac
+cat "$f"`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
@@ -56,18 +166,22 @@ func agyColorScreenCommandWithTmux(mode, pane, socket string, id tmuxTargetID) s
 	id = sanitizeTmuxTarget(id)
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 mode=$1 pane=$2 sock=$3 sidwant=$4 pidwant=$5 tsock=$6
-if [ "$mode" = tmux ]; then
-` + tmuxCheckPaneSh + `f=
+f=
 trap 'rm -f "$f"' EXIT
 trap 'exit 4' HUP INT TERM
 f=$(mktemp) || exit 4
-check_tmux_pane || exit 22
+_pc=0
+if [ "$mode" = tmux ]; then
+` + tmuxCheckPaneSh + `check_tmux_pane || exit 22
 tcmd capture-pane -p -e -t "$pane" >"$f" 2>/dev/null 9>&- || exit 1
+_pc=$(tcmd display-message -p -t "$pane" '#{pane_width}' 2>/dev/null 9>&-)
 check_tmux_pane || exit 22
-cat "$f"
 else
-  ` + herdrTailSh(`"$pane"`, true) + `
-fi`
+  { ` + herdrTailSh(`"$pane"`, true) + `; } >"$f" || exit 1
+  ` + herdrPaneColsSh(`"$pane"`, "_pc") + `
+fi
+case $_pc in ''|*[!0-9]*) ;; *) [ "$_pc" -ge 12 ] && printf 'CORRAL_PCOLS=%s\n' "$_pc" ;; esac
+cat "$f"`
 	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(pane) + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(id.SessionID) + " " + sshx.QuoteShell(id.ServerPID) + " " + sshx.QuoteShell(id.SocketPath)
 }
 
@@ -124,6 +238,12 @@ var errAgyAsks = errors.New("it asks something: its input is not there")
 // /hooks, etc.) in place of its input box.
 var errAgyPicker = errors.New("an interactive panel is open in the terminal")
 
+// errAgyModePrompt: agy's input box is visible and empty, but currently in
+// Bash mode ("!") or search mode (":") rather than the normal ">" prompt.
+// Host-side afree:<digest> auto-recovers empty "!" / ":" back to empty ">"
+// before pasting.
+var errAgyModePrompt = errors.New("agy input is in shell or search mode")
+
 // agyStrongAsking: lower-cased phrases unique to agy's permission, question,
 // or trust prompts. Deliberately excludes generic navigation hints such as
 // "↑/↓ navigate" and "enter confirm" (which also appear on non-approval slash
@@ -131,12 +251,22 @@ var errAgyPicker = errors.New("an interactive panel is open in the terminal")
 var agyStrongAsking = []string{
 	"requesting permission for:",
 	"requesting permission",
+	"allow sandbox bypass",
+	"accept this file edit?",
+	"allow creation of this file?",
+	"allow access to this file?",
+	"allow administrator elevation?",
+	"grant requested permission?",
 	"run this command?",
 	"do you trust the contents of this project?",
+	"do you trust",
 	"do you want to",
 	"tab amend",
 	"ctrl+g edit/expand",
 	"ctrl+r review",
+	"scroll full command",
+	"your answer:",
+	"submit all",
 	"esc skip",
 }
 
@@ -167,8 +297,11 @@ var (
 )
 
 const (
-	agyBoxMaxHeight      = 88
-	agyBoxMaxFooterLines = 16
+	agyBoxMaxHeight            = 88
+	agyBoxMaxFooterLines       = 8
+	agyBoxMaxAutocompleteLines = 20
+	agyBoxMaxFooterScan        = 24
+	agyBoxMaxShifts            = 2
 )
 
 // agyRule: a plain column-0 horizontal rule drawn above and below agy's input
@@ -176,62 +309,192 @@ const (
 // inside a multi-line draft are never mistaken for box borders).
 var agyRule = regexp.MustCompile(`^─{12,}[ \t]*$`)
 
-// agyContextDividerRe: agy 1.6.1's column-0 top input-box divider showing
-// context window usage, e.g. "────── 14% · 28k/200k ctx ──" or "── 5% · 50k/1m ctx ──".
+// agyContextDividerRe / agyContextDividerCtxFirstRe: agy 1.6.1's column-0
+// input-box dividers showing context window usage, supporting both "% first"
+// ("────── 14% · 28k/200k ctx ──────────────", "── 5% · 50k/1m ctx ──") and
+// "ctx first" ("──── ctx 0% ──", "──── ctx 42% · 84k/200k ──").
 // Kept in exact parity with agyBoxPipe and corrald's isAgyContextDivider.
-var agyContextDividerRe = regexp.MustCompile(`^─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+var (
+	agyContextDividerRe         = regexp.MustCompile(`^─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+	agyContextDividerCtxFirstRe = regexp.MustCompile(`^─{2,}[ \t]+ctx[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?[ \t]+─{2,}[ \t]*$`)
+)
 
-// agyCanonicalTopRule is the normalized top divider substituted ONLY for lines
-// strictly matching agyContextDividerRe in agyBox / agyBoxPipe / corrald so a
-// context-percentage tick between pre-check and send never causes a false
-// mismatch. Never applied to arbitrary text inside the input box.
+// agyCanonicalTopRule is the normalized divider substituted for non-plain
+// dividers (context or themed) on both top and bottom borders in agyBox /
+// agyBoxPipe / corrald so context-percentage ticks or themed decorations never
+// cause false mismatches. Never applied to arbitrary text inside the input box.
 const agyCanonicalTopRule = "────────────"
 
 // agyAuxMoreLinesRe, agyAuxAttachRe, agyAuxInterruptedRe match auxiliary header
-// lines agy 1.6.1 may draw inside the top of its input box before the ">" row.
+// lines agy 1.6.1 may draw inside the top of its input box before the prompt row.
 var (
 	agyAuxMoreLinesRe   = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyAuxAttachRe      = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
-	agyAuxInterruptedRe = regexp.MustCompile(`^[ \t]*⎿[ \t]+Interrupted(?:[ \t·]|$)`)
+	agyAuxInterruptedRe = regexp.MustCompile(`^[ \t]*⎿[ \t]+(?:Interrupted|Compaction cancelled)(?:[ \t·]|$)`)
+	agyCol0ChevronRe    = regexp.MustCompile(`^[>!:](?:[ \t]|$)`)
 )
 
-// agyActiveItemRowRe, agyActiveSummaryRe, and agyFooterStatusRe strictly
-// whitelist legitimate AGY footer lines allowed below an active input box's
-// bottom rule (status bar, shortcut hints, and ActiveItemsModel rows).
-// Any approval menu, numbered option, picker footer, or ordinary output below
-// a stale scrollback box fails this whitelist and aborts box matching.
+// Negative modal exclusion patterns (approvals, questions, trust dialogs,
+// expanded command previews, selectors) and assistant output markers.
 var (
-	agyFooterOptionLineRe = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]`)
-	agyActiveItemRowRe    = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\))[ \t]*$)`)
-	agyActiveSummaryRe    = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\))(?:[^a-z0-9_]|$)`)
-	agyFooterStatusRe     = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)(?:[ \t]|$)|^[ \t]*(?:auto|plan|accept-edits|default)[ \t]+·[ \t]+|[ \t]{2,}(?:auto|plan|accept-edits)[ \t]+·[ \t]+|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$))`)
+	agyFooterOptionLineRe   = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]`)
+	agyFooterCheckboxLineRe = regexp.MustCompile(`^[ \t]*\[[ xX✓]\][ \t]`)
+	agyCol0AssistantRe      = regexp.MustCompile(`^●[ \t]`)
+	agyActiveItemRowRe      = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|[0-9]+[hms][0-9hms]*)[ \t]*$)`)
+	agyActiveSummaryRe      = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\))(?:[^a-z0-9_]|$)`)
+	agyFooterStatusRe       = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)(?:[ \t]|$)|^[ \t]*(?:auto|plan|accept-edits|default)[ \t]+·[ \t]+|[ \t]{2,}(?:auto|plan|accept-edits)[ \t]+·[ \t]+|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$))`)
 )
 
-var agyFooterForbiddenPhrases = []string{
+var agyModalHardPhrases = []string{
 	"requesting permission",
 	"allow once",
 	"allow always",
-	"deny",
+	"allow sandbox bypass",
+	"accept this file edit?",
+	"allow creation of this file?",
+	"allow access to this file?",
+	"allow administrator elevation?",
+	"grant requested permission?",
 	"run this command?",
 	"do you trust",
 	"do you want to",
 	"enter confirm",
 	"esc skip",
-	"esc back",
-	"esc to close",
-	"esc close",
-	"↑/↓",
 	"tab amend",
 	"ctrl+g edit/expand",
 	"ctrl+r review",
+	"scroll full command",
+	"your answer:",
+	"submit all",
 }
 
-func isAgyFooterForbidden(line string) bool {
-	if agyFooterOptionLineRe.MatchString(line) || agyQuestionHeaderRe.MatchString(line) {
+var agyPickerClosePhrases = []string{
+	"esc to close",
+	"esc close",
+	"esc back",
+}
+
+func isAgyASCIISpace(r rune) bool {
+	return r == ' ' || r == '\t'
+}
+
+func trimAgyASCIISpace(s string) string {
+	return strings.Trim(s, " \t")
+}
+
+func trimRightAgyASCIISpace(s string) string {
+	return strings.TrimRight(s, " \t")
+}
+
+// agyRuneDisplayWidth returns the terminal cell width (0, 1, or 2) for a
+// Unicode codepoint, or -1 for disallowed ASCII control characters. Kept in
+// exact parity with corrald's agyRuneDisplayWidth and agyBoxPipe's cp_width().
+func agyRuneDisplayWidth(r rune) int {
+	if r < 0x20 || r == 0x7f {
+		return -1
+	}
+	if (r >= 0x0300 && r <= 0x036F) ||
+		(r >= 0x200B && r <= 0x200D) ||
+		(r >= 0xFE00 && r <= 0xFE0F) {
+		return 0
+	}
+	if r >= 0x10000 {
+		return 2
+	}
+	if (r >= 0x1100 && r <= 0x115F) ||
+		(r >= 0x2329 && r <= 0x232A) ||
+		(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6F) ||
+		(r >= 0xFF00 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) {
+		return 2
+	}
+	if (r >= 0x231A && r <= 0x231B) ||
+		(r >= 0x23E9 && r <= 0x23EC) ||
+		r == 0x23F0 || r == 0x23F3 ||
+		(r >= 0x25FD && r <= 0x25FE) ||
+		(r >= 0x2614 && r <= 0x2615) ||
+		(r >= 0x2648 && r <= 0x2653) ||
+		r == 0x267F || r == 0x2693 || r == 0x26A1 ||
+		(r >= 0x26AA && r <= 0x26AB) ||
+		(r >= 0x26BD && r <= 0x26BE) ||
+		(r >= 0x26C4 && r <= 0x26C5) ||
+		r == 0x26CE || r == 0x26D4 || r == 0x26EA ||
+		(r >= 0x26F2 && r <= 0x26F3) ||
+		r == 0x26F5 || r == 0x26FA || r == 0x26FD ||
+		r == 0x2705 ||
+		(r >= 0x270A && r <= 0x270B) ||
+		r == 0x2728 ||
+		r == 0x274C || r == 0x274E ||
+		(r >= 0x2753 && r <= 0x2755) ||
+		r == 0x2757 ||
+		(r >= 0x2795 && r <= 0x2797) ||
+		r == 0x27B0 || r == 0x27BF ||
+		(r >= 0x2B1B && r <= 0x2B1C) ||
+		r == 0x2B50 || r == 0x2B55 {
+		return 2
+	}
+	return 1
+}
+
+// agyDividerMetrics computes display column width and box-drawing dash count
+// for a right-trimmed, ANSI-stripped line in exact parity with agyBoxPipe's
+// LC_ALL=C awk div_metrics(). Rejects any ASCII control character.
+func agyDividerMetrics(line string) (width, dashes int, ok bool) {
+	if line == "" {
+		return 0, 0, false
+	}
+	for _, r := range line {
+		cw := agyRuneDisplayWidth(r)
+		if cw < 0 {
+			return 0, 0, false
+		}
+		if r == '─' {
+			dashes++
+		}
+		width += cw
+	}
+	return width, dashes, true
+}
+
+func isAgyPlainRule(line string) bool {
+	t := trimRightAgyASCIISpace(line)
+	w, d, ok := agyDividerMetrics(t)
+	return ok && w == d && d >= 12
+}
+
+func isAgyContextDivider(line string) bool {
+	return agyContextDividerRe.MatchString(line) || agyContextDividerCtxFirstRe.MatchString(line)
+}
+
+func isAgyThemedDivider(line string) bool {
+	t := trimRightAgyASCIISpace(line)
+	if !strings.HasPrefix(t, "──") || !strings.HasSuffix(t, "──") {
+		return false
+	}
+	w, d, ok := agyDividerMetrics(t)
+	if !ok || w < 12 {
+		return false
+	}
+	return d >= (w*60)/100
+}
+
+func isAgyDivider(line string) bool {
+	return isAgyPlainRule(line) || isAgyContextDivider(line) || isAgyThemedDivider(line)
+}
+
+func isAgyModalHardLine(line string) bool {
+	if agyCol0AssistantRe.MatchString(line) ||
+		agyFooterOptionLineRe.MatchString(line) ||
+		agyFooterCheckboxLineRe.MatchString(line) ||
+		agyQuestionHeaderRe.MatchString(line) {
 		return true
 	}
 	low := strings.ToLower(line)
-	for _, p := range agyFooterForbiddenPhrases {
+	for _, p := range agyModalHardPhrases {
 		if strings.Contains(low, p) {
 			return true
 		}
@@ -239,72 +502,129 @@ func isAgyFooterForbidden(line string) bool {
 	return false
 }
 
-func isAgyContextDivider(line string) bool {
-	return agyContextDividerRe.MatchString(line)
+func isAgyPickerHardCloseLine(line string) bool {
+	low := strings.ToLower(line)
+	for _, p := range agyPickerClosePhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	return false
 }
 
-func isAgyTopRule(line string) bool {
-	return agyRule.MatchString(line) || isAgyContextDivider(line)
+func isAgyModalExclusionLine(line string) bool {
+	if isAgyModalHardLine(line) || isAgyPickerHardCloseLine(line) {
+		return true
+	}
+	return strings.Contains(line, "↑/↓")
+}
+
+func agyHasCol0Chevron(line string) bool {
+	return agyCol0ChevronRe.MatchString(line)
 }
 
 func isAgyBoxAuxHeader(line string) bool {
-	if strings.TrimSpace(line) == "" {
+	if trimAgyASCIISpace(line) == "" {
 		return true
 	}
 	return agyAuxMoreLinesRe.MatchString(line) || agyAuxAttachRe.MatchString(line) || agyAuxInterruptedRe.MatchString(line)
-}
-
-func isAgyActiveItemFooterLine(line string) bool {
-	if strings.TrimSpace(line) == "" || isAgyFooterForbidden(line) {
-		return false
-	}
-	return agyActiveItemRowRe.MatchString(line) || agyActiveSummaryRe.MatchString(line)
-}
-
-func isAgyBoxFooterLine(line string) bool {
-	if strings.TrimSpace(line) == "" || isAgyFooterForbidden(line) {
-		return false
-	}
-	return agyFooterStatusRe.MatchString(line) || agyActiveItemRowRe.MatchString(line) || agyActiveSummaryRe.MatchString(line)
 }
 
 func isAgyActiveFooterLine(line string) bool {
 	if strings.TrimSpace(line) == "" {
 		return true
 	}
-	if agyRule.MatchString(line) || isAgyContextDivider(line) {
+	if agyFooterOptionLineRe.MatchString(line) ||
+		agyFooterCheckboxLineRe.MatchString(line) ||
+		agyQuestionHeaderRe.MatchString(line) ||
+		isAgyPickerHardCloseLine(line) ||
+		strings.Contains(line, "↑/↓") {
+		return false
+	}
+	low := strings.ToLower(line)
+	for _, p := range agyModalHardPhrases {
+		if strings.Contains(low, p) {
+			return false
+		}
+	}
+	if isAgyDivider(line) {
 		return true
 	}
-	return isAgyBoxFooterLine(line)
+	return agyFooterStatusRe.MatchString(line) || agyActiveItemRowRe.MatchString(line) || agyActiveSummaryRe.MatchString(line)
 }
 
 // splitAgyScreenLines normalizes NUL/CR, splits raw into lines first, and then
-// strips ANSI SGR (including colon-separated parameters) per line so rawLines
-// and plainLines are always 1:1 aligned and can never suffer line-count drift.
+// splitAgyScreenLines normalizes NUL/CR, strips any leading CORRAL_PCOLS header
+// and trailing newlines, splits raw into lines first, and then strips ANSI SGR
+// (including colon-separated parameters) per line so rawLines and plainLines
+// are always 1:1 aligned and match shell $(...) captures on >=120-line screens.
 func splitAgyScreenLines(raw string) (rawLines, plainLines []string) {
-	clean := strings.NewReplacer("\x00", "", "\r", "").Replace(raw)
+	body, _ := unwrapAgyScreenColsStr(raw)
+	clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(body), "\n")
 	rawLines = strings.Split(clean, "\n")
 	plainLines = make([]string, len(rawLines))
 	for i, l := range rawLines {
-		plainLines[i] = strings.TrimRight(panelSGR.ReplaceAllString(l, ""), " \t")
+		plainLines[i] = trimRightAgyASCIISpace(panelSGR.ReplaceAllString(l, ""))
 	}
 	return rawLines, plainLines
 }
 
-// agyBoxPromptLine finds the ">" prompt line inside lines[top+1 : bot],
-// skipping optional auxiliary header lines ("↑ N more lines", "📎 ...",
-// "⎿ Interrupted") between the top divider and ">".
+// agyBoxPromptLine finds the column-0 prompt line (">", "!", or ":") inside
+// lines[top+1 : bot], skipping optional auxiliary header lines ("↑ N more
+// lines", "📎 ...", "⎿ Interrupted", "⎿ Compaction cancelled").
 func agyBoxPromptLine(lines []string, top, bot int) (int, bool) {
 	for i := top + 1; i < bot; i++ {
 		if isAgyBoxAuxHeader(lines[i]) {
 			continue
 		}
-		if strings.HasPrefix(strings.TrimLeft(lines[i], " \t"), ">") {
+		if agyHasCol0Chevron(lines[i]) {
 			return i, true
 		}
 		return 0, false
 	}
 	return 0, false
+}
+
+func agyBoxSpanHasUserDraft(rawLines, plainLines []string, promptIdx, bot int) bool {
+	if rawLines == nil {
+		chev := plainLines[promptIdx][0]
+		var parts []string
+		for i := promptIdx; i < bot; i++ {
+			var t string
+			if i == promptIdx {
+				if len(plainLines[i]) > 1 {
+					t = trimAgyASCIISpace(plainLines[i][1:])
+				}
+			} else {
+				t = trimAgyASCIISpace(plainLines[i])
+			}
+			if t != "" {
+				parts = append(parts, t)
+			}
+		}
+		joined := strings.Join(parts, " ")
+		if joined == "" {
+			return false
+		}
+		if chev == '>' && agyPlaceholder.MatchString(joined) {
+			return false
+		}
+		return true
+	}
+	for i := promptIdx; i < bot; i++ {
+		var t string
+		if i == promptIdx {
+			if len(plainLines[i]) > 1 {
+				t = trimAgyASCIISpace(plainLines[i][1:])
+			}
+		} else {
+			t = trimAgyASCIISpace(plainLines[i])
+		}
+		if t != "" && !agyLineAllGrey(rawLines[i], i == promptIdx) {
+			return true
+		}
+	}
+	return false
 }
 
 // agyPlaceholder: grey hint lines agy shows inside an empty input box across
@@ -318,26 +638,39 @@ var agyPlaceholder = regexp.MustCompile(`^(?:Auto mode:|Accept[- ]edits(?: mode)
 // "> ...") is visible at the foot of a plain screen and holds no user draft.
 // Returns errAgyAsks when a prompt/question replaces the box, errAgyPicker
 // when an interactive slash panel is open, errDraft when the box holds typed
-// text, or errScreen when the layout is unrecognized.
+// text, errAgyModePrompt when empty in "!" or ":" mode, or errScreen when the
+// layout is unrecognized.
 func agyIdleInput(screen string) error {
-	lines := strings.Split(strings.TrimRight(screen, "\n"), "\n")
-	_, bot, promptIdx, ok := agyBoxBoundsWithPrompt(lines)
-	if !ok {
-		return agyNotBoxedErr(lines)
+	return agyIdleInputWithCols(screen, 0)
+}
+
+func agyIdleInputWithCols(screen string, paneCols int) error {
+	body, hdrCols := unwrapAgyScreenColsStr(screen)
+	if paneCols < 12 && hdrCols >= 12 {
+		paneCols = hdrCols
 	}
+	_, plainLines := splitAgyScreenLines(body)
+	_, bot, promptIdx, ok := agyBoxBoundsWithPromptCols(nil, plainLines, paneCols)
+	if !ok {
+		return agyNotBoxedErr(plainLines)
+	}
+	chev := plainLines[promptIdx][0]
 	var parts []string
 	for i := promptIdx; i < bot; i++ {
-		t := strings.TrimSpace(lines[i])
+		t := trimAgyASCIISpace(plainLines[i])
 		if i == promptIdx {
-			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(lines[i], " \t"), ">"))
+			t = trimAgyASCIISpace(plainLines[i][1:])
 		}
 		if t != "" {
 			parts = append(parts, t)
 		}
 	}
 	joined := strings.Join(parts, " ")
-	if joined != "" && !agyPlaceholder.MatchString(joined) {
+	if joined != "" && (chev != '>' || !agyPlaceholder.MatchString(joined)) {
 		return errDraft
+	}
+	if chev != '>' {
+		return errAgyModePrompt
 	}
 	return nil
 }
@@ -348,29 +681,27 @@ func agyIdleInput(screen string) error {
 // treated as a real user draft (errDraft), even if its literal words happen to
 // match a placeholder phrase — never falling back to plain-text prefix matching.
 func agyIdleInputColor(ansiScreen string) error {
-	rawLines, plainLines := splitAgyScreenLines(ansiScreen)
-	_, bot, promptIdx, ok := agyBoxBoundsWithPrompt(plainLines)
+	return agyIdleInputColorWithCols(ansiScreen, 0)
+}
+
+func agyIdleInputColorWithCols(ansiScreen string, paneCols int) error {
+	body, hdrCols := unwrapAgyScreenColsStr(ansiScreen)
+	if paneCols < 12 && hdrCols >= 12 {
+		paneCols = hdrCols
+	}
+	rawLines, plainLines := splitAgyScreenLines(body)
+	_, bot, promptIdx, ok := agyBoxBoundsWithPromptCols(rawLines, plainLines, paneCols)
 	if !ok {
 		return agyNotBoxedErr(plainLines)
 	}
-	allGrey := true
-	hasText := false
-	for i := promptIdx; i < bot; i++ {
-		t := strings.TrimSpace(plainLines[i])
-		if i == promptIdx {
-			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(plainLines[i], " \t"), ">"))
-		}
-		if t != "" {
-			hasText = true
-			if !agyLineAllGrey(rawLines[i], i == promptIdx) {
-				allGrey = false
-			}
-		}
+	chev := plainLines[promptIdx][0]
+	if agyBoxSpanHasUserDraft(rawLines, plainLines, promptIdx, bot) {
+		return errDraft
 	}
-	if !hasText || allGrey {
-		return nil
+	if chev != '>' {
+		return errAgyModePrompt
 	}
-	return errDraft
+	return nil
 }
 
 // agyDraftText extracts recognizable non-grey unsent draft text from agy's
@@ -378,21 +709,41 @@ func agyIdleInputColor(ansiScreen string) error {
 // contains only grey/dim placeholder/suggestion text. Never strips plain-text
 // placeholder strings when styled as non-grey user input.
 func agyDraftText(colorScr string) (string, bool) {
-	rawLines, plainLines := splitAgyScreenLines(colorScr)
-	_, bot, promptIdx, ok := agyBoxBoundsWithPrompt(plainLines)
+	return agyDraftTextWithCols(colorScr, 0)
+}
+
+func agyDraftTextWithCols(colorScr string, paneCols int) (string, bool) {
+	body, hdrCols := unwrapAgyScreenColsStr(colorScr)
+	if paneCols < 12 && hdrCols >= 12 {
+		paneCols = hdrCols
+	}
+	rawLines, plainLines := splitAgyScreenLines(body)
+	_, bot, promptIdx, ok := agyBoxBoundsWithPromptCols(rawLines, plainLines, paneCols)
 	if !ok {
 		return "", false
 	}
+	chev := plainLines[promptIdx][0]
 	allGrey := true
 	var parts []string
 	for i := promptIdx; i < bot; i++ {
-		t := strings.TrimSpace(plainLines[i])
 		if i == promptIdx {
-			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(plainLines[i], " \t"), ">"))
+			after := trimAgyASCIISpace(plainLines[i][1:])
+			if after != "" {
+				if !agyLineAllGrey(rawLines[i], true) {
+					allGrey = false
+				}
+				if chev == '>' {
+					parts = append(parts, after)
+				} else {
+					parts = append(parts, trimAgyASCIISpace(plainLines[i]))
+				}
+			}
+			continue
 		}
+		t := trimAgyASCIISpace(plainLines[i])
 		if t != "" {
 			parts = append(parts, t)
-			if !agyLineAllGrey(rawLines[i], i == promptIdx) {
+			if !agyLineAllGrey(rawLines[i], false) {
 				allGrey = false
 			}
 		}
@@ -502,8 +853,16 @@ func agyFooterLooksLikePicker(tail []string) bool {
 // agyScreenAsks reports whether an Antigravity CLI screen is currently showing
 // a permission confirmation, question, or trust dialog in place of its input box.
 func agyScreenAsks(screen string) bool {
-	_, lines := splitAgyScreenLines(screen)
-	if _, _, ok := agyBoxBounds(lines); ok {
+	return agyScreenAsksWithCols(screen, 0)
+}
+
+func agyScreenAsksWithCols(screen string, paneCols int) bool {
+	body, hdrCols := unwrapAgyScreenColsStr(screen)
+	if paneCols < 12 && hdrCols >= 12 {
+		paneCols = hdrCols
+	}
+	_, lines := splitAgyScreenLines(body)
+	if _, _, _, ok := agyBoxBoundsWithPromptCols(nil, lines, paneCols); ok {
 		return false
 	}
 	return errors.Is(agyNotBoxedErr(lines), errAgyAsks)
@@ -609,16 +968,13 @@ func agyLineAllGrey(line string, firstLine bool) bool {
 		r, size := utf8.DecodeRuneInString(line)
 		line = line[size:]
 		if !pastPrompt {
-			if unicode.IsSpace(r) {
-				continue
-			}
-			if r == '>' {
+			if r == '>' || r == '!' || r == ':' {
 				pastPrompt = true
 				continue
 			}
 			return false
 		}
-		if unicode.IsSpace(r) {
+		if isAgyASCIISpace(r) {
 			continue
 		}
 		if !fgGrey && !(dim && !fgOther) {
@@ -629,65 +985,126 @@ func agyLineAllGrey(line string, firstLine bool) bool {
 }
 
 // agyBoxBounds finds the top and bottom horizontal rules enclosing agy's
-// input box near the bottom of the screen.
+// input box near the bottom of the screen (plain-text fallback: rawLines=nil
+// enables known placeholder recognition when ANSI SGR is unavailable).
 func agyBoxBounds(lines []string) (top, bot int, ok bool) {
-	top, bot, _, ok = agyBoxBoundsWithPrompt(lines)
+	top, bot, _, ok = agyBoxBoundsWithPromptCols(nil, lines, 0)
 	return top, bot, ok
 }
 
-// agyBoxBoundsWithPrompt locates agy's active input box (top divider, bottom
-// column-0 plain rule, and ">" prompt row) within the bottom 90-line capture
-// window. Every non-blank line below the bottom border must strictly match a
-// legitimate AGY footer line (status bar, shortcuts hint, decorative rule, or
-// ActiveItemsModel row, bounded at agyBoxMaxFooterLines) so stale scrollback
-// boxes above a permission prompt, ask_question, or picker NEVER match.
-// Multi-line drafts containing pasted rules are preserved in full up to
-// agyBoxMaxHeight (88 lines).
-func agyBoxBoundsWithPrompt(lines []string) (top, bot, promptIdx int, ok bool) {
-	bot = -1
-	footerNonBlank := 0
-	sawActiveAboveBot := false
-	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.TrimSpace(lines[i]) == "" {
-			continue
-		}
-		if footerNonBlank >= agyBoxMaxFooterLines {
-			break
-		}
-		if agyRule.MatchString(lines[i]) {
-			if bot < 0 || sawActiveAboveBot {
-				bot = i
-				sawActiveAboveBot = false
-				footerNonBlank++
-				continue
-			}
-			// Another rule directly above bot without an ActiveItemsModel strip
-			// between them belongs to the draft content above the outer bot.
-			break
-		}
-		if isAgyBoxFooterLine(lines[i]) {
-			if bot >= 0 {
-				if isAgyActiveItemFooterLine(lines[i]) {
-					sawActiveAboveBot = true
-					footerNonBlank++
-					continue
-				}
-				break
-			}
-			footerNonBlank++
-			continue
-		}
-		break
-	}
-	if bot < 2 {
+// agyBoxBoundsWithPromptCols locates agy's active PromptModel input box using
+// column-width-aware full-width divider matching, strict adjacent-divider
+// pairing (never crossing an internal full-width divider to swallow
+// ActiveItemsModel), and negative modal exclusion with an explicit exception
+// for SuggestionModel autocomplete menus ("tab complete" + non-empty draft).
+func agyBoxBoundsWithPromptCols(rawLines, plainLines []string, paneCols int) (top, bot, promptIdx int, ok bool) {
+	n := len(plainLines)
+	if n < 3 {
 		return 0, 0, 0, false
 	}
-	for i := bot - 2; i >= 0 && bot-i <= agyBoxMaxHeight; i-- {
-		if isAgyTopRule(lines[i]) {
-			if pi, found := agyBoxPromptLine(lines, i, bot); found {
-				return i, bot, pi, true
+	maxPlainCols := 0
+	if paneCols < 12 {
+		winStart := max(0, n-120)
+		for i := winStart; i < n; i++ {
+			if isAgyPlainRule(plainLines[i]) {
+				if w, _, valid := agyDividerMetrics(trimRightAgyASCIISpace(plainLines[i])); valid && w > maxPlainCols {
+					maxPlainCols = w
+				}
 			}
 		}
+	}
+	isCandDiv := func(line string) bool {
+		if !isAgyDivider(line) {
+			return false
+		}
+		w, _, valid := agyDividerMetrics(trimRightAgyASCIISpace(line))
+		if !valid {
+			return false
+		}
+		if paneCols >= 12 {
+			return w == paneCols
+		}
+		if !isAgyPlainRule(line) {
+			return true
+		}
+		return maxPlainCols >= 12 && w == maxPlainCols
+	}
+
+	candBot := -1
+	footerNonBlank := 0
+	hasTabComplete := false
+	hasUpDown := false
+	for i := n - 1; i >= 0; i-- {
+		l := plainLines[i]
+		if trimAgyASCIISpace(l) == "" {
+			continue
+		}
+		if isCandDiv(l) {
+			candBot = i
+			break
+		}
+		if agyHasCol0Chevron(l) {
+			return 0, 0, 0, false
+		}
+		footerNonBlank++
+		if footerNonBlank > agyBoxMaxFooterScan {
+			return 0, 0, 0, false
+		}
+		if isAgyModalHardLine(l) || isAgyPickerHardCloseLine(l) {
+			return 0, 0, 0, false
+		}
+		if strings.Contains(l, "↑/↓") {
+			hasUpDown = true
+		}
+		if strings.Contains(strings.ToLower(l), "tab complete") {
+			hasTabComplete = true
+		}
+	}
+	if candBot < 2 {
+		return 0, 0, 0, false
+	}
+	if hasUpDown && !hasTabComplete {
+		return 0, 0, 0, false
+	}
+	isAutocomplete := hasTabComplete
+	if isAutocomplete {
+		if footerNonBlank > agyBoxMaxAutocompleteLines {
+			return 0, 0, 0, false
+		}
+	} else if footerNonBlank > agyBoxMaxFooterLines {
+		return 0, 0, 0, false
+	}
+
+	for shift := 0; shift <= agyBoxMaxShifts; shift++ {
+		r := -1
+		for i := candBot - 1; i >= 0 && candBot-i <= agyBoxMaxHeight; i-- {
+			if isCandDiv(plainLines[i]) {
+				r = i
+				break
+			}
+		}
+		if r < 0 || candBot-r < 2 {
+			return 0, 0, 0, false
+		}
+		if pi, found := agyBoxPromptLine(plainLines, r, candBot); found {
+			if isAutocomplete && !agyBoxSpanHasUserDraft(rawLines, plainLines, pi, candBot) {
+				return 0, 0, 0, false
+			}
+			return r, candBot, pi, true
+		}
+		if shift == agyBoxMaxShifts {
+			return 0, 0, 0, false
+		}
+		for k := r + 1; k < candBot; k++ {
+			lk := plainLines[k]
+			if trimAgyASCIISpace(lk) == "" {
+				continue
+			}
+			if isAgyModalExclusionLine(lk) || agyHasCol0Chevron(lk) {
+				return 0, 0, 0, false
+			}
+		}
+		candBot = r
 	}
 	return 0, 0, 0, false
 }
@@ -695,22 +1112,22 @@ func agyBoxBoundsWithPrompt(lines []string) (top, bot, promptIdx int, ok bool) {
 // agyBox returns the normalized lines of agy's input box (from its top rule
 // through its bottom rule, ANSI stripped and trailing spaces trimmed), matching
 // agyBoxPipe on the host and corrald's agyBox byte-for-byte.
-//   - A top border strictly matching agyContextDividerRe is normalized to
-//     agyCanonicalTopRule so context-% ticks never cause false mismatches.
-//   - Prompt/body lines whose visible characters are confirmed ALL grey/dim by
-//     ANSI SGR (placeholders/suggestions) are normalized to ">" (prompt row)
-//     or "" (wrapped placeholder continuation), so grey placeholders and
-//     non-grey user drafts with identical literal words ALWAYS produce distinct
-//     digests and hasText states.
-//   - Plain (non-ANSI) non-empty lines are treated fail-safe as real user text.
 func agyBox(raw []byte) (box []string, ok bool) {
-	rawLines, plainLines := splitAgyScreenLines(string(raw))
-	top, bot, promptIdx, ok := agyBoxBoundsWithPrompt(plainLines)
+	return agyBoxWithCols(raw, 0)
+}
+
+func agyBoxWithCols(raw []byte, paneCols int) (box []string, ok bool) {
+	body, hdrCols := unwrapAgyScreenColsStr(string(raw))
+	if paneCols < 12 && hdrCols >= 12 {
+		paneCols = hdrCols
+	}
+	rawLines, plainLines := splitAgyScreenLines(body)
+	top, bot, promptIdx, ok := agyBoxBoundsWithPromptCols(rawLines, plainLines, paneCols)
 	if !ok {
 		return nil, false
 	}
 	out := make([]string, bot-top+1)
-	if isAgyContextDivider(plainLines[top]) {
+	if !isAgyPlainRule(plainLines[top]) {
 		out[0] = agyCanonicalTopRule
 	} else {
 		out[0] = plainLines[top]
@@ -718,14 +1135,15 @@ func agyBox(raw []byte) (box []string, ok bool) {
 	for i := top + 1; i < promptIdx; i++ {
 		out[i-top] = plainLines[i]
 	}
+	chev := plainLines[promptIdx][0]
 	for i := promptIdx; i < bot; i++ {
-		t := strings.TrimSpace(plainLines[i])
+		t := trimAgyASCIISpace(plainLines[i])
 		if i == promptIdx {
-			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(plainLines[i], " \t"), ">"))
+			t = trimAgyASCIISpace(plainLines[i][1:])
 		}
 		if t == "" || agyLineAllGrey(rawLines[i], i == promptIdx) {
 			if i == promptIdx {
-				out[i-top] = ">"
+				out[i-top] = string(chev)
 			} else {
 				out[i-top] = ""
 			}
@@ -733,12 +1151,20 @@ func agyBox(raw []byte) (box []string, ok bool) {
 			out[i-top] = plainLines[i]
 		}
 	}
-	out[bot-top] = plainLines[bot]
+	if !isAgyPlainRule(plainLines[bot]) {
+		out[bot-top] = agyCanonicalTopRule
+	} else {
+		out[bot-top] = plainLines[bot]
+	}
 	return out, true
 }
 
 func agyBoxDigest(raw []byte) (string, bool) {
-	box, ok := agyBox(raw)
+	return agyBoxDigestWithCols(raw, 0)
+}
+
+func agyBoxDigestWithCols(raw []byte, paneCols int) (string, bool) {
+	box, ok := agyBoxWithCols(raw, paneCols)
 	if !ok {
 		return "", false
 	}
@@ -746,8 +1172,21 @@ func agyBoxDigest(raw []byte) (string, bool) {
 	return hex.EncodeToString(sum[:]), true
 }
 
+// agyBoxChevron returns the column-0 prompt character ('>', '!', or ':') of an
+// extracted agy box, or 0 if invalid.
+func agyBoxChevron(box []string) byte {
+	if len(box) < 3 {
+		return 0
+	}
+	pi, ok := agyBoxPromptLine(box, 0, len(box)-1)
+	if !ok || len(box[pi]) == 0 {
+		return 0
+	}
+	return box[pi][0]
+}
+
 // agyBoxHasText reports whether an extracted agy box holds any non-whitespace
-// characters after the ">" prompt (ignoring auxiliary header lines).
+// characters after its column-0 prompt chevron (ignoring auxiliary header lines).
 func agyBoxHasText(box []string) bool {
 	if len(box) < 3 {
 		return false
@@ -757,9 +1196,9 @@ func agyBoxHasText(box []string) bool {
 		return false
 	}
 	for i := pi; i < len(box)-1; i++ {
-		t := strings.TrimSpace(box[i])
+		t := trimAgyASCIISpace(box[i])
 		if i == pi {
-			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(box[i], " \t"), ">"))
+			t = trimAgyASCIISpace(box[i][1:])
 		}
 		if t != "" {
 			return true
@@ -774,8 +1213,16 @@ func agyBoxHasText(box []string) bool {
 var agyModeRe = regexp.MustCompile(`(?:^|\s{2,})(auto|plan|accept-edits)\s+·`)
 
 func agyModeOnScreen(screen string) string {
-	_, lines := splitAgyScreenLines(screen)
-	_, bot, ok := agyBoxBounds(lines)
+	return agyModeOnScreenWithCols(screen, 0)
+}
+
+func agyModeOnScreenWithCols(screen string, paneCols int) string {
+	body, hdrCols := unwrapAgyScreenColsStr(screen)
+	if paneCols < 12 && hdrCols >= 12 {
+		paneCols = hdrCols
+	}
+	_, lines := splitAgyScreenLines(body)
+	_, bot, _, ok := agyBoxBoundsWithPromptCols(nil, lines, paneCols)
 	if !ok {
 		return ""
 	}
@@ -794,12 +1241,19 @@ func agyModeOnScreen(screen string) string {
 	return "default"
 }
 
-// agyInputText returns the trimmed text inside agy's input box (without its
-// leading ">" or auxiliary header lines), or ok=false when the input box is
-// not visible.
+// agyInputText returns the trimmed text inside agy's normal ">" input box
+// (without its leading ">" or auxiliary header lines), or ok=false when the
+// input box is not visible or is in "!" Bash mode / ":" search mode.
 func agyInputText(screen string) (string, bool) {
-	box, ok := agyBox([]byte(screen))
+	return agyInputTextWithCols(screen, 0)
+}
+
+func agyInputTextWithCols(screen string, paneCols int) (string, bool) {
+	box, ok := agyBoxWithCols([]byte(screen), paneCols)
 	if !ok || len(box) < 3 {
+		return "", false
+	}
+	if agyBoxChevron(box) != '>' {
 		return "", false
 	}
 	pi, found := agyBoxPromptLine(box, 0, len(box)-1)
@@ -808,9 +1262,9 @@ func agyInputText(screen string) (string, bool) {
 	}
 	var parts []string
 	for i := pi; i < len(box)-1; i++ {
-		t := strings.TrimSpace(box[i])
+		t := trimAgyASCIISpace(box[i])
 		if i == pi {
-			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(box[i], " \t"), ">"))
+			t = trimAgyASCIISpace(box[i][1:])
 		}
 		if t != "" {
 			parts = append(parts, t)
@@ -822,7 +1276,11 @@ func agyInputText(screen string) (string, bool) {
 // agyInInput reports whether a sent message is still sitting in agy's input
 // box (for sent-missing diagnosis).
 func agyInInput(screen, text string) (waiting, known bool) {
-	in, ok := agyInputText(screen)
+	return agyInInputWithCols(screen, text, 0)
+}
+
+func agyInInputWithCols(screen, text string, paneCols int) (waiting, known bool) {
+	in, ok := agyInputTextWithCols(screen, paneCols)
 	if !ok {
 		return false, false
 	}
@@ -844,7 +1302,11 @@ func agyInInput(screen, text string) (waiting, known bool) {
 // agyTypedWhole reports whether agy's input box currently begins with the
 // message that was sent (safe to re-press Enter).
 func agyTypedWhole(screen, text string) bool {
-	in, ok := agyInputText(screen)
+	return agyTypedWholeWithCols(screen, text, 0)
+}
+
+func agyTypedWholeWithCols(screen, text string, paneCols int) bool {
+	in, ok := agyInputTextWithCols(screen, paneCols)
 	if !ok {
 		return false
 	}
@@ -860,82 +1322,144 @@ func agyTypedWhole(screen, text string) bool {
 	return strings.HasPrefix(got, head)
 }
 
-// agyBoxPipe: agyBox on the host, accepting ANSI-coloured screen input and
-// printing the exact same normalized lines whose SHA-256 equals agyBoxDigest
-// (empty when the input box is absent, or when non-footer content such as a
-// permission prompt, ask_question, or picker sits below a stale scrollback box).
-// Kept in strict parity with Go agyBox and corrald's agyBox:
-//   - Column-0 borders only (no leading spaces), max box span 88 lines.
-//   - Strict bottom-anchored footer whitelist (<=16 non-blank footer lines).
-//   - Context-divider top border normalized to 12 box-drawing dashes.
-//   - ANSI-confirmed all-grey placeholder/suggestion lines normalized to ">"
-//     (prompt row) or "" (wrapped continuation); non-grey text preserved in full.
+// agyBoxPipe: agyBoxWithCols on the host, accepting ANSI-coloured screen input
+// (and optional pane column width via env `pcols`, defaulting to 0) and
+// printing the exact same normalized lines whose SHA-256 equals
+// agyBoxDigestWithCols. Kept in strict byte-for-byte parity with Go
+// agyBoxWithCols and corrald's agyBoxWithCols:
+//   - Column-width-aware full-width dividers (plain / context / themed).
+//   - Adjacent-divider pairing with up to 2 upward shifts (never crossing an
+//     internal divider to swallow ActiveItemsModel).
+//   - Negative modal exclusion with SuggestionModel autocomplete pass-through
+//     ("tab complete" + confirmed non-empty draft).
+//   - Both top and bottom non-plain dividers normalized to 12 box-drawing dashes.
+//   - Three-state column-0 prompt chevron (">", "!", ":"), all-grey lines
+//     normalized to the bare chevron or "".
 //
 // UTF-8 bytes of "─" (U+2500) are \342\224\200 (12 repeats = 36 bytes).
-const agyBoxPipe = `tr -d '\000\r' | LC_ALL=C awk '
+const agyBoxPipe = `tr -d '\000\r' | LC_ALL=C awk -v cols="${pcols:-0}" '
+BEGIN {
+  for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+}
 function strip_sgr(s,  p) {
   p = s
   gsub(/\033\[[0-9;:]*m/, "", p)
   sub(/[ 	]+$/, "", p)
   return p
 }
-function is_rule(s,  t) {
-  if (length(s) < 36) return 0
-  t = s
-  gsub(/\342\224\200/, "", t)
-  return t == ""
+function cp_width(cp) {
+  if (cp < 32 || cp == 127) return -1
+  if ((cp >= 768 && cp <= 879) || (cp >= 8203 && cp <= 8205) || (cp >= 65024 && cp <= 65039)) return 0
+  if (cp >= 65536) return 2
+  if ((cp >= 4352 && cp <= 4447) || (cp >= 9001 && cp <= 9002) || (cp >= 11904 && cp <= 42191 && cp != 12351) || (cp >= 44032 && cp <= 55203) || (cp >= 63744 && cp <= 64255) || (cp >= 65040 && cp <= 65049) || (cp >= 65072 && cp <= 65135) || (cp >= 65280 && cp <= 65376) || (cp >= 65504 && cp <= 65510)) return 2
+  if ((cp >= 8986 && cp <= 8987) || (cp >= 9193 && cp <= 9196) || cp == 9200 || cp == 9203 || (cp >= 9725 && cp <= 9726) || (cp >= 9748 && cp <= 9749) || (cp >= 9800 && cp <= 9811) || cp == 9855 || cp == 9875 || cp == 9889 || (cp >= 9898 && cp <= 9899) || (cp >= 9917 && cp <= 9918) || (cp >= 9924 && cp <= 9925) || cp == 9934 || cp == 9940 || cp == 9962 || (cp >= 9970 && cp <= 9971) || cp == 9973 || cp == 9978 || cp == 9981 || cp == 9989 || (cp >= 9994 && cp <= 9995) || cp == 10024 || cp == 10060 || cp == 10062 || (cp >= 10067 && cp <= 10069) || cp == 10071 || (cp >= 10133 && cp <= 10135) || cp == 10160 || cp == 10175 || (cp >= 11035 && cp <= 11036) || cp == 11088 || cp == 11093) return 2
+  return 1
+}
+function div_metrics(s,  i, n, b1, b2, b3, b4, cp, cw) {
+  div_w = 0; div_d = 0
+  n = length(s)
+  if (n == 0) return 0
+  i = 1
+  while (i <= n) {
+    b1 = ord[substr(s, i, 1)]
+    if (b1 < 128) {
+      cp = b1; i++
+    } else if (b1 >= 192 && b1 < 224 && i + 1 <= n) {
+      b2 = ord[substr(s, i + 1, 1)]
+      cp = (b1 - 192) * 64 + (b2 - 128); i += 2
+    } else if (b1 >= 224 && b1 < 240 && i + 2 <= n) {
+      b2 = ord[substr(s, i + 1, 1)]
+      b3 = ord[substr(s, i + 2, 1)]
+      cp = (b1 - 224) * 4096 + (b2 - 128) * 64 + (b3 - 128); i += 3
+    } else if (b1 >= 240 && b1 < 248 && i + 3 <= n) {
+      b2 = ord[substr(s, i + 1, 1)]
+      b3 = ord[substr(s, i + 2, 1)]
+      b4 = ord[substr(s, i + 3, 1)]
+      cp = (b1 - 240) * 262144 + (b2 - 128) * 4096 + (b3 - 128) * 64 + (b4 - 128); i += 4
+    } else {
+      cp = 65533; i++
+    }
+    cw = cp_width(cp)
+    if (cw < 0) return 0
+    if (cp == 9472) div_d++
+    div_w += cw
+  }
+  return 1
+}
+function is_plain_rule(s) {
+  if (!div_metrics(s)) return 0
+  return (div_w == div_d && div_d >= 12)
 }
 function is_ctx_div(s) {
-  return s ~ /^(\342\224\200)(\342\224\200)+[ 	]+[0-9][0-9]?[0-9]?%([ 	]*\302\267[ 	]*[0-9]+(\.[0-9]+)?[kKmM]?\/[0-9]+(\.[0-9]+)?[kKmM]?)?([ 	]+ctx)?[ 	]+(\342\224\200)(\342\224\200)+$/
+  if (s ~ /^(\342\224\200)(\342\224\200)+[ 	]+[0-9][0-9]?[0-9]?%([ 	]*\302\267[ 	]*[0-9]+(\.[0-9]+)?[kKmM]?\/[0-9]+(\.[0-9]+)?[kKmM]?)?([ 	]+ctx)?[ 	]+(\342\224\200)(\342\224\200)+$/) return 1
+  if (s ~ /^(\342\224\200)(\342\224\200)+[ 	]+ctx[ 	]+[0-9][0-9]?[0-9]?%([ 	]*\302\267[ 	]*[0-9]+(\.[0-9]+)?[kKmM]?\/[0-9]+(\.[0-9]+)?[kKmM]?)?[ 	]+(\342\224\200)(\342\224\200)+$/) return 1
+  return 0
 }
-function is_top_rule(s) {
-  return is_rule(s) || is_ctx_div(s)
+function is_themed_div(s) {
+  if (length(s) < 12) return 0
+  if (substr(s, 1, 6) != "\342\224\200\342\224\200") return 0
+  if (substr(s, length(s) - 5, 6) != "\342\224\200\342\224\200") return 0
+  if (!div_metrics(s)) return 0
+  if (div_w < 12) return 0
+  return (div_d >= int((div_w * 60) / 100))
+}
+function is_div(s) {
+  return is_plain_rule(s) || is_ctx_div(s) || is_themed_div(s)
+}
+function is_cand_div(s) {
+  if (!is_div(s)) return 0
+  if (!div_metrics(s)) return 0
+  if (pane_cols >= 12) return (div_w == pane_cols)
+  if (!is_plain_rule(s)) return 1
+  return (max_plain >= 12 && div_w == max_plain)
+}
+function is_col0_chev(s) {
+  return s ~ /^[>!:]([ 	]|$)/
 }
 function is_aux_hdr(s) {
   if (s ~ /^[ 	]*$/) return 1
   if (s ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) return 1
   if (s ~ /^[ 	]*((\342\226\270|\342\226\272|\342\226\266)[ 	]+)?\360\237\223\216/) return 1
-  if (s ~ /^[ 	]*\342\216\277[ 	]+Interrupted($|[ 	]|\302\267)/) return 1
+  if (s ~ /^[ 	]*\342\216\277[ 	]+(Interrupted|Compaction cancelled)($|[ 	]|\302\267)/) return 1
   return 0
 }
-function is_footer_forbidden(s,  low) {
+function is_modal_hard(s,  low) {
+  if (s ~ /^\342\227\217[ 	]/) return 1
   if (s ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) return 1
+  if (s ~ /^[ 	]*\[([ xX]|\342\234\223)\][ 	]/) return 1
   low = tolower(s)
   if (low ~ /^[ 	]*question[ 	]+[0-9]+\/[0-9]+/) return 1
   if (index(low, "requesting permission") > 0) return 1
   if (index(low, "allow once") > 0) return 1
   if (index(low, "allow always") > 0) return 1
-  if (index(low, "deny") > 0) return 1
+  if (index(low, "allow sandbox bypass") > 0) return 1
+  if (index(low, "accept this file edit?") > 0) return 1
+  if (index(low, "allow creation of this file?") > 0) return 1
+  if (index(low, "allow access to this file?") > 0) return 1
+  if (index(low, "allow administrator elevation?") > 0) return 1
+  if (index(low, "grant requested permission?") > 0) return 1
   if (index(low, "run this command?") > 0) return 1
   if (index(low, "do you trust") > 0) return 1
   if (index(low, "do you want to") > 0) return 1
   if (index(low, "enter confirm") > 0) return 1
   if (index(low, "esc skip") > 0) return 1
-  if (index(low, "esc back") > 0) return 1
-  if (index(low, "esc to close") > 0) return 1
-  if (index(low, "esc close") > 0) return 1
-  if (index(low, "\342\206\221/\342\206\223") > 0) return 1
   if (index(low, "tab amend") > 0) return 1
   if (index(low, "ctrl+g edit/expand") > 0) return 1
   if (index(low, "ctrl+r review") > 0) return 1
+  if (index(low, "scroll full command") > 0) return 1
+  if (index(low, "your answer:") > 0) return 1
+  if (index(low, "submit all") > 0) return 1
   return 0
 }
-function is_active_item_footer(s,  low) {
-  if (s ~ /^[ 	]*$/ || is_footer_forbidden(s)) return 0
+function is_picker_close(s,  low) {
   low = tolower(s)
-  if (low ~ /^[ 	]*(\342\227\217|\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266)[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\))[ 	]*$)/) return 1
-  if (low ~ /^[ 	]*(\302\267[ 	]*)?[0-9]+[ 	]+(background[ 	]+tasks?|task\(s\))([^a-z0-9_]|$)/) return 1
+  if (index(low, "esc to close") > 0) return 1
+  if (index(low, "esc close") > 0) return 1
+  if (index(low, "esc back") > 0) return 1
   return 0
 }
-function is_box_footer(s,  low) {
-  if (s ~ /^[ 	]*$/ || is_footer_forbidden(s)) return 0
-  if (is_active_item_footer(s)) return 1
-  low = tolower(s)
-  if (low ~ /^[ 	]*(\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)([ 	]|$)/) return 1
-  if (low ~ /^[ 	]*(auto|plan|accept-edits|default)[ 	]+\302\267[ 	]+/) return 1
-  if (low ~ /[ 	][ 	]+(auto|plan|accept-edits)[ 	]+\302\267[ 	]+/) return 1
-  if (low ~ /^[ 	]*(gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ 	]+\302\267[ 	]+(none|low|medium|high|xhigh|max|extra)([ 	]|\302\267|$)/) return 1
-  return 0
+function is_modal_excl(s) {
+  return is_modal_hard(s) || is_picker_close(s) || index(s, "\342\206\221/\342\206\223") > 0
 }
 function is_grey_256(s,  n) {
   if (s !~ /^[0-9]+$/) return 0
@@ -1003,8 +1527,7 @@ function line_all_grey(raw, first,  dim, fg_grey, fg_other, past, pos, n, j, ch,
     }
     ch = substr(raw, pos, 1); pos++
     if (!past) {
-      if (ch == " " || ch == "\t") continue
-      if (ch == ">") { past = 1; continue }
+      if (ch == ">" || ch == "!" || ch == ":") { past = 1; continue }
       return 0
     }
     if (ch == " " || ch == "\t") continue
@@ -1012,76 +1535,95 @@ function line_all_grey(raw, first,  dim, fg_grey, fg_other, past, pos, n, j, ch,
   }
   return past
 }
-function find_prompt(top, bot,  i, t) {
+function find_prompt(top, bot,  i) {
   for (i = top + 1; i < bot; i++) {
     if (is_aux_hdr(pl[i])) continue
-    t = pl[i]; sub(/^[ 	]+/, "", t)
-    if (substr(t, 1, 1) == ">") return i
+    if (is_col0_chev(pl[i])) return i
     return 0
+  }
+  return 0
+}
+function span_has_draft(pi, bot,  i, vis) {
+  for (i = pi; i < bot; i++) {
+    vis = (i == pi) ? substr(pl[i], 2) : pl[i]
+    gsub(/[ 	]+/, "", vis)
+    if (vis != "" && !line_all_grey(raw[i], i == pi)) return 1
   }
   return 0
 }
 { raw[NR] = $0; pl[NR] = strip_sgr($0) }
 END {
-  bot = 0; fn = 0; saw_act = 0
+  while (NR > 0 && raw[NR] == "") NR--
+  if (NR < 3) exit
+  pane_cols = (cols ~ /^[0-9]+$/) ? (cols + 0) : 0
+  max_plain = 0
+  if (pane_cols < 12) {
+    ws = NR - 119; if (ws < 1) ws = 1
+    for (i = ws; i <= NR; i++) {
+      if (is_plain_rule(pl[i]) && div_w > max_plain) max_plain = div_w
+    }
+  }
+  cand_bot = 0; fn = 0; has_tab = 0; has_ud = 0
   for (i = NR; i >= 1; i--) {
     if (pl[i] ~ /^[ 	]*$/) continue
-    if (fn >= 16) break
-    if (is_rule(pl[i])) {
-      if (!bot || saw_act) {
-        bot = i; saw_act = 0; fn++
-        continue
-      }
-      break
-    }
-    if (is_box_footer(pl[i])) {
-      if (bot) {
-        if (is_active_item_footer(pl[i])) {
-          saw_act = 1; fn++
-          continue
-        }
-        break
-      }
-      fn++
-      continue
-    }
-    break
+    if (is_cand_div(pl[i])) { cand_bot = i; break }
+    if (is_col0_chev(pl[i])) exit
+    fn++
+    if (fn > 24) exit
+    if (is_modal_hard(pl[i]) || is_picker_close(pl[i])) exit
+    if (index(pl[i], "\342\206\221/\342\206\223") > 0) has_ud = 1
+    if (index(tolower(pl[i]), "tab complete") > 0) has_tab = 1
   }
-  if (bot < 3) exit
+  if (cand_bot < 3) exit
+  if (has_ud && !has_tab) exit
+  if (has_tab) { if (fn > 20) exit } else { if (fn > 8) exit }
+
   canon = "\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200"
-  for (top = bot - 2; top >= 1 && bot - top <= 88; top--) {
-    if (!is_top_rule(pl[top])) continue
-    pi = find_prompt(top, bot)
+  for (shift = 0; shift <= 2; shift++) {
+    r = 0
+    for (i = cand_bot - 1; i >= 1 && cand_bot - i <= 88; i--) {
+      if (is_cand_div(pl[i])) { r = i; break }
+    }
+    if (r < 1 || cand_bot - r < 2) exit
+    pi = find_prompt(r, cand_bot)
     if (pi > 0) {
-      if (is_ctx_div(pl[top])) print canon
-      else print pl[top]
-      for (i = top + 1; i < pi; i++) print pl[i]
-      for (i = pi; i < bot; i++) {
-        vis = pl[i]
-        if (i == pi) sub(/^[ 	]*>/, "", vis)
+      if (has_tab && !span_has_draft(pi, cand_bot)) exit
+      if (!is_plain_rule(pl[r])) print canon
+      else print pl[r]
+      for (i = r + 1; i < pi; i++) print pl[i]
+      chev = substr(pl[pi], 1, 1)
+      for (i = pi; i < cand_bot; i++) {
+        vis = (i == pi) ? substr(pl[i], 2) : pl[i]
         gsub(/[ 	]+/, "", vis)
         if (vis == "" || line_all_grey(raw[i], i == pi)) {
-          if (i == pi) print ">"
+          if (i == pi) print chev
           else print ""
         } else {
           print pl[i]
         }
       }
-      print pl[bot]
+      if (!is_plain_rule(pl[cand_bot])) print canon
+      else print pl[cand_bot]
       exit
     }
+    if (shift == 2) exit
+    for (k = r + 1; k < cand_bot; k++) {
+      if (pl[k] ~ /^[ 	]*$/) continue
+      if (is_modal_excl(pl[k]) || is_col0_chev(pl[k])) exit
+    }
+    cand_bot = r
   }
 }'`
 
 // agyBoxHasTextPipe checks whether stdout of agyBoxPipe holds any non-whitespace
-// characters after the ">" prompt (ignoring auxiliary header lines). Exits 0 if
-// text is present, 1 if empty. Used by the host-side abox:<digest> gate.
+// characters after its column-0 prompt chevron (ignoring auxiliary header lines).
+// Exits 0 if text is present, 1 if empty. Used by the host-side abox:<digest> gate.
 const agyBoxHasTextPipe = `LC_ALL=C awk '
 function is_aux_hdr(s) {
   if (s ~ /^[ 	]*$/) return 1
   if (s ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) return 1
   if (s ~ /^[ 	]*((\342\226\270|\342\226\272|\342\226\266)[ 	]+)?\360\237\223\216/) return 1
-  if (s ~ /^[ 	]*\342\216\277[ 	]+Interrupted($|[ 	]|\302\267)/) return 1
+  if (s ~ /^[ 	]*\342\216\277[ 	]+(Interrupted|Compaction cancelled)($|[ 	]|\302\267)/) return 1
   return 0
 }
 { a[NR] = $0 }
@@ -1090,18 +1632,55 @@ END {
   pi = 0
   for (i = 2; i < NR; i++) {
     if (is_aux_hdr(a[i])) continue
-    t = a[i]; sub(/^[ 	]+/, "", t)
-    if (substr(t, 1, 1) == ">") { pi = i; break }
+    if (a[i] ~ /^[>!:]([ 	]|$)/) { pi = i; break }
     exit 1
   }
   if (!pi) exit 1
   for (i = pi; i < NR; i++) {
-    t = a[i]
-    if (i == pi) { sub(/^[ 	]*>/, "", t) }
+    t = (i == pi) ? substr(a[i], 2) : a[i]
     gsub(/[ 	]+/, "", t)
     if (t != "") exit 0
   }
   exit 1
+}'`
+
+// agyBoxMetaPipe inspects stdout of agyBoxPipe and prints "<chevron> <lines>"
+// (e.g. "> 3" or "! 2") where lines includes folded "↑/↓ N more lines" counts
+// (plus 2 lines of safety margin when folded lines are present) and is clamped
+// to [2, 256]. Prints nothing when invalid. Used by host-side agy mode
+// auto-recovery and two-stage draft clear.
+const agyBoxMetaPipe = `LC_ALL=C awk '
+function is_aux_hdr(s) {
+  if (s ~ /^[ 	]*$/) return 1
+  if (s ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) return 1
+  if (s ~ /^[ 	]*((\342\226\270|\342\226\272|\342\226\266)[ 	]+)?\360\237\223\216/) return 1
+  if (s ~ /^[ 	]*\342\216\277[ 	]+(Interrupted|Compaction cancelled)($|[ 	]|\302\267)/) return 1
+  return 0
+}
+{ a[NR] = $0 }
+END {
+  if (NR < 3) exit 1
+  pi = 0
+  for (i = 2; i < NR; i++) {
+    if (is_aux_hdr(a[i])) continue
+    if (a[i] ~ /^[>!:]([ 	]|$)/) { pi = i; break }
+    exit 1
+  }
+  if (!pi) exit 1
+  n = NR - pi
+  folded = 0
+  for (i = 2; i < NR; i++) {
+    if (a[i] ~ /^[ 	]*(\342\206\221|\342\206\223)[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
+      t = a[i]
+      sub(/^[ 	]*(\342\206\221|\342\206\223)[ 	]+/, "", t)
+      sub(/[ 	]+more[ 	]+lines?[ 	]*$/, "", t)
+      folded += (t + 0)
+    }
+  }
+  if (folded > 0) n += folded + 2
+  if (n < 2) n = 2
+  if (n > 256) n = 256
+  print substr(a[pi], 1, 1) " " n
 }'`
 
 // agyQueuedBulletRe matches queued user message lines agy renders directly
@@ -1116,9 +1695,10 @@ var (
 // agyQueuedOnScreen extracts queued user messages visible on an Antigravity CLI
 // pane screen so Chat Mode can render the same Queue UI as Claude Code.
 func agyQueuedOnScreen(screen string) []convo.Queued {
-	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	body, hdrCols := unwrapAgyScreenColsStr(screen)
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(body), "")
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	top, _, boxed := agyBoxBounds(lines)
+	top, _, _, boxed := agyBoxBoundsWithPromptCols(nil, lines, hdrCols)
 	hasFooterHint := false
 	footStart := max(0, len(lines)-10)
 	if boxed && top+1 < len(lines) {
@@ -1205,16 +1785,18 @@ func (s *Server) agyWaits(ctx context.Context, sess *term.Session, st *convoStat
 		var res sshx.ExecResult
 		res, err = sshx.Exec(rctx, sess.Client(), agyScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err == nil {
-			screen = string(res.Out)
+			clean, _ := s.unwrapAndNoteAgyScreen(sess, b.Pane, res.Out)
+			screen = string(clean)
 		}
 	}
-	waits := err == nil && agyScreenAsks(screen)
+	paneCols := s.agyPaneCols(sess, b.Pane)
+	waits := err == nil && agyScreenAsksWithCols(screen, paneCols)
 	var queued []convo.Queued
 	if err == nil && !waits {
 		queued = agyQueuedOnScreen(screen)
 	}
 	if err == nil {
-		if m := agyModeOnScreen(screen); m != "" {
+		if m := agyModeOnScreenWithCols(screen, paneCols); m != "" {
 			st.agyMode, st.agyModeAt, st.agyModeFor = m, began, who
 		}
 	}
@@ -1291,6 +1873,39 @@ func (s *Server) isAgyHerdrPane(sessID, pane string) bool {
 	}
 	v, ok := s.agyPanes.Load(sessID + "\x00" + pane)
 	return ok && v.(bool)
+}
+
+// unwrapAndNoteAgyScreen strips any leading CORRAL_PCOLS=<N>\n header emitted
+// by agyScreenCommandWithTmux / agyColorScreenCommandWithTmux, caches the
+// observed pane column width on the Server, and returns the clean screen bytes
+// together with the best known column width (>= 12, or 0).
+func (s *Server) unwrapAndNoteAgyScreen(sess *term.Session, pane string, raw []byte) ([]byte, int) {
+	clean, cols := unwrapAgyScreenCols(raw)
+	if cols >= 12 && s != nil && sess != nil && pane != "" {
+		s.agyPaneColsCache.Store(sess.ID+"\x00"+pane, cols)
+		return clean, cols
+	}
+	return clean, s.agyPaneCols(sess, pane)
+}
+
+// agyPaneCols returns the known column width of an Antigravity CLI pane when
+// available (e.g. from herdr's cached pane snapshot or recent tmux/herdr
+// screen capture), or 0 to fall back to automatic full-width divider inference.
+func (s *Server) agyPaneCols(sess *term.Session, pane string) int {
+	if s == nil || sess == nil || pane == "" {
+		return 0
+	}
+	if sess.CurrentPersistence() == "herdr" {
+		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && hp.Cols >= 12 {
+			return hp.Cols
+		}
+	}
+	if v, ok := s.agyPaneColsCache.Load(sess.ID + "\x00" + pane); ok {
+		if cols, ok2 := v.(int); ok2 && cols >= 12 {
+			return cols
+		}
+	}
+	return 0
 }
 
 func (s *Server) noteAgyPane(sessID, pane string, isAgy bool) {

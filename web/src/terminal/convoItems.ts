@@ -623,7 +623,7 @@ export function mcpTool(name: string): { server: string; tool: string } | null {
 export const toolName = (name: string) => mcpTool(name)?.tool ?? name
 
 // The word a step's line starts with: what it did, or (live) does.
-export type Verb = Category | 'cmdOut' | 'write' | 'task' | 'taskRead' | 'ask' | 'plan' | 'goal' | 'goalRead' | 'wait' | 'stop' | 'page' | 'send' | 'skill' | 'agents' | 'cron' | 'cronRead' | 'cronDelete' | 'advisor' | 'browser' | 'doc' | 'mcp'
+export type Verb = Category | 'cmdOut' | 'write' | 'task' | 'taskRead' | 'ask' | 'plan' | 'goal' | 'goalRead' | 'wait' | 'stop' | 'page' | 'send' | 'skill' | 'agents' | 'cron' | 'cronRead' | 'cronDelete' | 'swarm' | 'swarmWait' | 'advisor' | 'browser' | 'doc' | 'mcp'
 
 // Single shared tool-name -> verb table covering canonical and raw tool names
 // across Claude Code, Codex, Devin, OpenCode, and Antigravity. Both the step
@@ -770,6 +770,10 @@ export const TOOL_VERB_MAP: Readonly<Record<string, Verb>> = {
   ScheduleWakeup: 'cron',
   schedule: 'cron',
 
+  // Swarm collaboration (Antigravity)
+  swarm: 'swarm',
+  swarm_wait: 'swarmWait',
+
   // Advisor
   advisor: 'advisor',
 }
@@ -801,6 +805,8 @@ export const VERB_SAID: Record<Verb, { v: I18nKey; live: I18nKey; ing: I18nKey }
   cron: { v: 'convo.v.cron', live: 'convo.live.cron', ing: 'convo.ing.cron' },
   cronRead: { v: 'convo.v.cronRead', live: 'convo.live.cronRead', ing: 'convo.ing.cronRead' },
   cronDelete: { v: 'convo.v.cronDelete', live: 'convo.live.cronDelete', ing: 'convo.ing.cronDelete' },
+  swarm: { v: 'convo.v.swarm', live: 'convo.live.swarm', ing: 'convo.ing.swarm' },
+  swarmWait: { v: 'convo.v.swarmWait', live: 'convo.live.swarmWait', ing: 'convo.ing.swarmWait' },
   advisor: { v: 'convo.v.advisor', live: 'convo.live.advisor', ing: 'convo.ing.advisor' },
   browser: { v: 'convo.v.browser', live: 'convo.live.browser', ing: 'convo.ing.browser' },
   doc: { v: 'convo.v.doc', live: 'convo.live.doc', ing: 'convo.ing.doc' },

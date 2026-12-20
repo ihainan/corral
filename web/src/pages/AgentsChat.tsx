@@ -5352,7 +5352,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // Auto-triggered terminal blocker (native DraftCard when the terminal input draft
   // is recognized, or inline PanelWindow with explanation + auto-close when not).
   const [blocker, setBlocker] = useState<TerminalBlockerState | null>(null)
-  const [draftActionBusy, setDraftActionBusy] = useState<'' | 'send' | 'clear'>('')
+  const [draftActionBusy, setDraftActionBusy] = useState<'' | 'send' | 'clear' | 'clear_and_send'>('')
   const [draftCardError, setDraftCardError] = useState('')
   // (Before what waits on it reads it, below: effects run in order.)
   const panelHad = useRef(false)
@@ -6268,36 +6268,75 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     if (norm) dismissedLiveRef.current.set(bindKey, norm)
     setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: 'dismissed' } : cur))
   }
+  const draftNow = useRef(draft)
+  draftNow.current = draft
+  const upNow = useRef(up)
+  upNow.current = up
+  const panelOpenNow = useRef(panelOpen)
+  panelOpenNow.current = panelOpen
+  const mountedVisible = useRef(true)
+  useEffect(() => {
+    mountedVisible.current = true
+    return () => {
+      mountedVisible.current = false
+    }
+  }, [])
+  const sendMessageRef = useRef<
+    (
+      rawText: string,
+      opts?: {
+        queue?: boolean
+        queueIfBusy?: boolean
+        fromComposer?: boolean
+        putBackOnFail?: boolean
+        expectedIdentity?: BroadcastTargetIdentity
+        ignoreClearedDraftBlocker?: boolean
+      },
+    ) => Promise<ConversationSendOutcome>
+  >(() => Promise.resolve({ ok: false, status: 'rejected', error: '' }))
+  useEffect(() => {
+    setDraftActionBusy('')
+    setDraftCardError('')
+  }, [bindKey])
   const actOnDraft = (action: 'send' | 'clear') => {
     const b = convo.bind
     const cur = activeBlocker
     if (!b || !cur || !cur.digest || draftActionBusy) return
+    const startBind = bindKey
+    const startAccount = authGen()
+    const stillHere = () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind
     onInteract?.()
     setDraftActionBusy(action)
     setDraftCardError('')
     api<{ ok?: boolean }>('POST', `/api/sessions/${sid}/conversation/box-draft`, { ...pressBody(), action, digest: cur.digest }, { timeoutMs: PRESS_MS })
       .then(() => {
-        dismissedLiveRef.current.delete(bindKey)
-        setBlocker((prev) => (prev && prev.bind === bindKey ? null : prev))
-        toast(t(action === 'send' ? 'draftCard.sent' : 'draftCard.cleared'))
+        if (!stillHere()) return
+        dismissedLiveRef.current.delete(startBind)
+        setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
+        if (activeNow.current) toast(t(action === 'send' ? 'draftCard.sent' : 'draftCard.clearedUndoHint'))
         if (action === 'send') {
           convo.refresh()
-          setTimeout(() => convo.refresh(), 1500)
-          setTimeout(() => convo.refresh(), 4000)
+          setTimeout(() => {
+            if (stillHere()) convo.refresh()
+          }, 1500)
+          setTimeout(() => {
+            if (stillHere()) convo.refresh()
+          }, 4000)
         }
       })
       .catch((e) => {
+        if (!stillHere()) return
         if (e instanceof ApiError && e.code === 'draft_gone') {
-          dismissedLiveRef.current.delete(bindKey)
-          setBlocker((prev) => (prev && prev.bind === bindKey ? null : prev))
-          toast(t('draftCard.alreadyGone'))
+          dismissedLiveRef.current.delete(startBind)
+          setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
+          if (activeNow.current) toast(t('draftCard.alreadyGone'))
           return
         }
         if (e instanceof ApiError && e.code === 'screen_changed') {
           const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
           const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
           if (nextDraft && nextDigest) {
-            setBlocker((prev) => (prev && prev.bind === bindKey ? { ...prev, draft: nextDraft, digest: nextDigest } : prev))
+            setBlocker((prev) => (prev && prev.bind === startBind ? { ...prev, draft: nextDraft, digest: nextDigest } : prev))
           } else {
             checkBlockerNow.current?.()
           }
@@ -6308,14 +6347,77 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           const liveRes = applyLive(e.code, b.agent, e.extra)
           const msg = refusal(e, false)
           setDraftCardError(msg)
-          if (liveRes.decision !== 'draft_card') toast(msg, true, liveRes.action)
+          if (liveRes.decision !== 'draft_card' && activeNow.current) toast(msg, true, liveRes.action)
           return
         }
         const msg = errorText(e)
         setDraftCardError(msg)
-        toast(msg, true)
+        if (activeNow.current) toast(msg, true)
       })
-      .finally(() => setDraftActionBusy(''))
+      .finally(() => {
+        if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
+      })
+  }
+  const hasComposerText = Boolean(draft.trim() && !up)
+  const clearDraftAndSend = () => {
+    const b = convo.bind
+    const curBlocker = activeBlocker
+    if (!b || !curBlocker || !curBlocker.digest || draftActionBusy) return
+    const textToSend = field.current ? field.current.value : draftNow.current
+    if (!textToSend.trim() || upNow.current) return
+    const startBind = bindKey
+    const startAccount = authGen()
+    const expectedIdentity = broadcastIdentityFromBind(b, { terminalId: cur.row?.a.terminal_id })
+    const stillHere = () => mountedVisible.current && alive.current && authGen() === startAccount && bindKeyNow.current === startBind
+    onInteract?.()
+    setDraftActionBusy('clear_and_send')
+    setDraftCardError('')
+    api<{ ok?: boolean }>('POST', `/api/sessions/${sid}/conversation/box-draft`, { ...pressBody(), action: 'clear', digest: curBlocker.digest }, { timeoutMs: PRESS_MS })
+      .catch((e) => {
+        if (e instanceof ApiError && e.code === 'draft_gone') return { ok: true }
+        throw e
+      })
+      .then(() => {
+        if (!stillHere()) return
+        dismissedLiveRef.current.delete(startBind)
+        setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
+        setDraftActionBusy('')
+        if (!activeNow.current) return
+        const liveText = field.current ? field.current.value : draftNow.current
+        if (upNow.current || panelOpenNow.current || !liveText.trim()) return
+        void sendMessageRef.current(liveText, {
+          fromComposer: true,
+          ignoreClearedDraftBlocker: true,
+          expectedIdentity,
+        })
+      })
+      .catch((e) => {
+        if (!stillHere()) return
+        if (e instanceof ApiError && e.code === 'screen_changed') {
+          const nextDraft = typeof e.extra.draft === 'string' ? e.extra.draft : ''
+          const nextDigest = typeof e.extra.digest === 'string' ? e.extra.digest : ''
+          if (nextDraft && nextDigest) {
+            setBlocker((prev) => (prev && prev.bind === startBind ? { ...prev, draft: nextDraft, digest: nextDigest } : prev))
+          } else {
+            checkBlockerNow.current?.()
+          }
+          setDraftCardError(t('draftCard.changed'))
+          return
+        }
+        if (e instanceof ApiError) {
+          const liveRes = applyLive(e.code, b.agent, e.extra)
+          const msg = refusal(e, false)
+          setDraftCardError(msg)
+          if (liveRes.decision !== 'draft_card' && activeNow.current) toast(msg, true, liveRes.action)
+          return
+        }
+        const msg = errorText(e)
+        setDraftCardError(msg)
+        if (activeNow.current) toast(msg, true)
+      })
+      .finally(() => {
+        if (alive.current && authGen() === startAccount && bindKeyNow.current === startBind) setDraftActionBusy('')
+      })
   }
   useEffect(() => {
     if (shouldClearLiveTerminal({ waits, panelOpen })) {
@@ -6580,7 +6682,33 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     dialogOpen: !!agent?.dialog,
     activeBlockerKey,
   })
+  const composerBlockIgnoreDraft = resolveComposerBlockState({
+    hostReconnecting,
+    otherAgent: agent?.other,
+    exited: agent?.exited,
+    lost: agent?.lost,
+    starting: !!starting,
+    bound,
+    convoStatus: convo.status,
+    convoReason: convo.reason,
+    bindSession: convo.bind?.session,
+    rowSession: rowSessionId,
+    begunRefreshing,
+    agent,
+    unboundKey,
+    waitKind: rowWaitKind || convo.waitingFor,
+    waits,
+    answered,
+    dialogOpen: !!agent?.dialog,
+    activeBlockerKey:
+      activeBlocker && (activeBlocker.reason === 'box_draft' || activeBlocker.reason === 'draft')
+        ? null
+        : activeBlockerKey,
+  })
   const blocked = composerBlock.key ? t(composerBlock.key, composerBlock.params) : null
+  const blockedIgnoreDraft = composerBlockIgnoreDraft.key
+    ? t(composerBlockIgnoreDraft.key, composerBlockIgnoreDraft.params)
+    : null
   const composerDisabled = composerBlock.disabled
   // Send and stop are one button while it works: send with something to
   // send, else stop. Not stop for a moment after a send, though: the box
@@ -6619,11 +6747,19 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // classification stay strictly identical.
   const sendMessage = (
     rawText: string,
-    opts?: { queue?: boolean; queueIfBusy?: boolean; fromComposer?: boolean; putBackOnFail?: boolean; expectedIdentity?: BroadcastTargetIdentity },
+    opts?: {
+      queue?: boolean
+      queueIfBusy?: boolean
+      fromComposer?: boolean
+      putBackOnFail?: boolean
+      expectedIdentity?: BroadcastTargetIdentity
+      ignoreClearedDraftBlocker?: boolean
+    },
   ): Promise<ConversationSendOutcome> => {
     const fromComposer = !!opts?.fromComposer
     const queue = opts?.queue
     const expectedIdentity = opts?.expectedIdentity
+    const effBlocked = opts?.ignoreClearedDraftBlocker ? blockedIgnoreDraft : blocked
     if (fromComposer && dictation.busy) {
       const msg = t('speech.waitFinish')
       toast(msg, true)
@@ -6654,8 +6790,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const b = expectedIdentity && rawBind
       ? pinBroadcastBind(expectedIdentity, rawBind, { terminalId: cur.row?.a.terminal_id })
       : rawBind
-    if (blocked || !b) {
-      const msg = blocked ?? t('agents.cannotSend')
+    if (effBlocked || !b) {
+      const msg = effBlocked ?? t('agents.cannotSend')
       if (fromComposer) toast(msg, true)
       return Promise.resolve({ ok: false, status: 'rejected', error: msg })
     }
@@ -6909,6 +7045,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         if (focused && (!at || at === document.body || at === field.current)) field.current?.focus() // (null once another agent is shown)
       })
   }
+  sendMessageRef.current = sendMessage
   const send = (queue?: true) => {
     void sendMessage(draft, { queue, fromComposer: true })
   }
@@ -7018,6 +7155,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           draft={activeBlocker.draft}
           busy={draftActionBusy}
           error={draftCardError}
+          hasComposerText={hasComposerText}
+          onClearAndSend={clearDraftAndSend}
           onSend={() => actOnDraft('send')}
           onClear={() => actOnDraft('clear')}
           onTerminal={() => setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: 'terminal' } : cur))}
@@ -8364,6 +8503,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       }}
       onForkAt={forkOf(cur) ? forkHere : undefined}
       forkWhole={cur.row ? cur.row.status === 'idle' || cur.row.status === 'done' : cur.s.persistence === 'tmux' && (agent?.status === 'idle' || agent?.status === 'done')}
+      rewindPanel={!isExitedRow && convo.bind?.agent === 'agy' && !!convo.bind.session && convo.bind.session !== NO_SESSION}
       onRewindAt={
         !isExitedRow && convo.bind?.agent === 'claude' && convo.bind.session
           ? (entry, text) => {
@@ -8383,9 +8523,15 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                 files: rewindEditedFiles(convo.entries, entry.id),
               })
             }
-          : undefined
+          : !isExitedRow && convo.bind?.agent === 'agy' && convo.bind.session && convo.bind.session !== NO_SESSION
+            ? () => {
+                const b = convo.bind
+                if (!b || b.agent !== 'agy' || !b.session || b.session === NO_SESSION) return
+                void sendMessage('/rewind', { fromComposer: false, putBackOnFail: false, queueIfBusy: false })
+              }
+            : undefined
       }
-      rewindIdle={isRewindIdle(agent, cur.row?.status, cur.s.persistence)}
+      rewindIdle={isRewindIdle(agent, cur.row?.status, cur.s.persistence) && !sending && !panelOpen && !activeBlocker}
       review={{
         onSend: async (text) => {
           const outcome = await sendMessage(text, { fromComposer: false, putBackOnFail: true, queueIfBusy: true })

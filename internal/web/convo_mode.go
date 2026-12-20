@@ -133,7 +133,26 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
 	}
-	from := modeOnScreenOf(agent, string(res.Out))
+	scrOut := res.Out
+	if agent == "agy" {
+		clean, paneCols := s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
+		scrOut = clean
+		from := agyModeOnScreenWithCols(string(scrOut), paneCols)
+		if from == "" {
+			*outcome, *reason = "looked", "unsure"
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "", "pressed": false})
+			return
+		}
+		if from == target {
+			*outcome = "looked"
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": from, "pressed": false})
+			return
+		}
+	}
+	from := modeOnScreenOf(agent, string(scrOut))
+	if agent == "agy" {
+		from = agyModeOnScreenWithCols(string(scrOut), s.agyPaneCols(sess, pane))
+	}
 	if from == "" {
 		*outcome, *reason = "looked", "unsure"
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "", "pressed": false})
