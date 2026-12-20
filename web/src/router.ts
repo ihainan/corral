@@ -1657,6 +1657,18 @@ export function usePath(): string {
   return path
 }
 
+export function useSearch(): string {
+  const [search, setSearch] = useState(location.search)
+  useEffect(() => {
+    const l = () => setSearch(location.search)
+    listeners.add(l)
+    return () => {
+      listeners.delete(l)
+    }
+  }, [])
+  return search
+}
+
 export function useHash(): string {
   const [hash, setHash] = useState(location.hash)
   useEffect(() => {

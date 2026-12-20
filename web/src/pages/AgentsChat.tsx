@@ -188,6 +188,7 @@ import { findArrivingEntry, resolveCodexForkToasts, resolveProvisionalEntry, sho
 import { resolveAgentsEmptyPlan } from '../terminal/onboardingLogic'
 import { openPalette } from '../palette'
 import { noteRecentAgent, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
+import { SPLIT_TOGGLE_KEY, splitToggleKey, TAB_NEXT_KEY, TAB_PREV_KEY, tabStepKey, takenFromTerminal, terminalHasKeys } from '../terminal/pageKeys'
 import { isEarlierTmuxKeyForSession, migratePinnedKeys, SESSION_RENAMED_EVENT, tmuxRenameMigrationKeys, upgradeLegacyTmuxKeys, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { AgentIcon, agentMark } from '../terminal/agentIcons'
 import { useComposerFit } from '../terminal/autosize'
@@ -1387,23 +1388,61 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }, [])
   const paletteActRef = useRef<(a: PaletteAction) => void>(() => {})
   paletteActRef.current = (a) => {
-    if (!activeRef.current || stack || a.type === 'open-dock') return
+    if (!activeRef.current || stack) return
     const ws = workspaceRef.current
+    if (a.type === 'step-tab') {
+      const g = getFocusedGroup(ws)
+      const l = g.tabs
+      const at = l.findIndex((x) => x.id === g.front)
+      if (l.length > 1 && at >= 0) {
+        goTab(l[(at + a.dir + l.length) % l.length], g.id)
+      }
+      return
+    }
+    if (a.type === 'focus-other-split') {
+      if (ws.groups.length > 1) {
+        const other = ws.groups.find((g) => g.id !== ws.focusedGroupId)
+        if (other) focusGroup(other.id)
+      }
+      return
+    }
+    if (a.type === 'toggle-split') {
+      if (ws.groups.length > 1) {
+        const focusId = a.tabId && findTabInWorkspace(ws, a.tabId) ? a.tabId : (getFocusedTab(ws)?.id ?? undefined)
+        expandSplit(focusId)
+        return
+      }
+      const targetTab =
+        (a.tabId ? findTabInWorkspace(ws, a.tabId)?.tab : null) ?? getFocusedTab(ws)
+      if (targetTab && canSplit) splitTab(targetTab, 'row')
+      return
+    }
+    if (a.type !== 'close-tab' && a.type !== 'close-other-tabs' && a.type !== 'pin-tab' && a.type !== 'unpin-tab') {
+      return
+    }
     const targetId =
       a.tabId && findTabInWorkspace(ws, a.tabId) ? a.tabId : (getFocusedTab(ws)?.id ?? null)
     if (!targetId) return
     if (a.type === 'close-tab') closeTabs(new Set([targetId]))
-    else if (a.type === 'pin-tab') pinTab(targetId)
+    else if (a.type === 'close-other-tabs') {
+      const others = new Set(flattenWorkspaceTabs(ws).filter((x) => x.id !== targetId).map((x) => x.id))
+      if (others.size) closeTabs(others)
+    } else if (a.type === 'pin-tab') pinTab(targetId)
     else if (a.type === 'unpin-tab') unpinTab(targetId)
   }
   useEffect(() => {
     if (!active) return
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
     const onAct = (e: Event) => {
       const detail = (e as CustomEvent<PaletteAction>).detail
       if (detail) paletteActRef.current(detail)
     }
     window.addEventListener(PALETTE_ACTION_EVENT, onAct)
-    return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+      }
+    }
   }, [active])
   // When a tmux session is renamed, migrate open agent tabs across all groups,
   // current pick, and pinned agent keys so associations stay intact (handling
@@ -2338,6 +2377,52 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   })
+  // Browser-safe workspace shortcuts (work in both browser tabs and standalone PWA):
+  // ⌥[ / ⌥] (Alt+[ / Alt+]) step tabs in the focused group; ⌥\ (Alt+\) toggles split view.
+  const wsHotkeysRef = useRef<(e: KeyboardEvent) => void>(() => {})
+  wsHotkeysRef.current = (e) => {
+    if (!activeRef.current || !bar || stack || modalShown()) return
+    const el = e.target instanceof Element ? e.target : null
+    const inNonComposerField =
+      isMac &&
+      el instanceof HTMLElement &&
+      !el.classList.contains('xterm-helper-textarea') &&
+      !el.closest('.composer-input') &&
+      (el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'range', 'color', 'file'].includes((el as HTMLInputElement).type)))
+    const dir = tabStepKey(e)
+    if (dir !== 0) {
+      if (terminalHasKeys(e, prefs.keysFirst) || inNonComposerField) return
+      const g = getFocusedGroup(workspaceRef.current)
+      const l = g.tabs
+      const at = l.findIndex((x) => x.id === g.front)
+      if (l.length <= 1 || at < 0) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.repeat) return
+      takenFromTerminal(e, dir < 0 ? TAB_PREV_KEY : TAB_NEXT_KEY, (m) => toast(m), (key) => t('keys.taken', { key }))
+      goTab(l[(at + dir + l.length) % l.length], g.id)
+      return
+    }
+    if (splitToggleKey(e)) {
+      if (terminalHasKeys(e, prefs.keysFirst) || inNonComposerField) return
+      const ws = workspaceRef.current
+      const ft = getFocusedTab(ws)
+      if (!ft && ws.groups.length <= 1) return
+      if (ws.groups.length <= 1 && !canSplit) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.repeat) return
+      takenFromTerminal(e, SPLIT_TOGGLE_KEY, (m) => toast(m), (key) => t('keys.taken', { key }))
+      if (ws.groups.length > 1) expandSplit(ft?.id)
+      else if (ft) splitTab(ft, 'row')
+    }
+  }
+  useEffect(() => {
+    if (!active || !bar || stack) return
+    const onKey = (e: KeyboardEvent) => wsHotkeysRef.current(e)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [active, bar, stack])
   // Resolve the active Entry for each visible editor group.
   const lastGroupEntries = useRef(new Map<string, Entry>())
   const resolveGroupEntry = (g: AgentTabGroup<AgentTab>): Entry | undefined => {
@@ -8465,6 +8550,11 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       // (The top bar's stop is only shown when the composer itself is hidden
       // behind an approval card; otherwise Stop stays anchored in the composer.)
       onStop={stopPlacement.inHeader ? () => press('stop') : undefined}
+      onStopCommand={
+        !interruptDisabled && (stopPlacement.inComposer || stopPlacement.inHeader || stopPlacement.inHeaderMenu)
+          ? () => press('stop')
+          : undefined
+      }
       stop={stopNote}
       side={isSecondary ? undefined : { rows }}
       externalSide={externalSide}

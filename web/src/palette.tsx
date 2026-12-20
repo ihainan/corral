@@ -1,36 +1,59 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
+  ArrowLeft,
+  ArrowLeftRight,
+  ArrowRight,
+  Bell,
   Bot,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsUpDown,
+  Columns2,
+  Download,
+  ExternalLink,
+  Eye,
   FileDiff,
-  Film,
   FolderOpen,
+  Film,
   Gauge,
+  Globe,
+  History,
+  Import,
   KeyRound,
+  Keyboard,
   Languages,
   Link2,
+  MessageSquare,
   Monitor,
   Moon,
+  OctagonX,
+  Palette as PaletteIcon,
   PanelLeft,
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   ScrollText,
   Search,
   Server,
   ServerCog,
   Settings,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
   SquareTerminal,
   Sun,
+  User,
   Users,
   X,
 } from 'lucide-react'
 import { api, type Host } from './api'
 import { useSession } from './app'
 import { getLang, setLang, t, type I18nKey } from './i18n'
-import { match, navigate, usePath } from './router'
+import { match, navigate, usePath, useSearch } from './router'
 import { copyText, Dialog, keysInUse, useMedia, useToast } from './components/ui'
 import { useConnect } from './connect'
-import { knownSession, listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
+import { isPi, knownSession, listAgents, matchQuery, rowTitle, useRunningSessions, type AgentRow } from './terminal/agents'
 import { buildAgentAddress, sessionMuxKind } from './terminal/sessionName'
 import { rowFailedOf } from './terminal/agentOrder'
 import { countBgWork, formatBgRunningNote } from './terminal/sideState'
@@ -40,44 +63,75 @@ import { AgentIcon } from './terminal/agentIcons'
 import { askNewAgent } from './terminal/newAgent'
 import { buildTerminalNewAgentAsk, NEW_AGENT_KEY } from './terminal/newAgentPolicy'
 import { openSettingsModal } from './pages/Settings'
-import { readFront, readTabs } from './pages/agentTabs'
+import { OPEN_PICKER, readFront, readTabs, readWorkspace } from './pages/agentTabs'
+import { flattenWorkspaceTabs } from './terminal/agentTabPolicy'
 import { toggleConvoSidebar } from './terminal/Conversation'
 import { setPrefs, usePrefs } from './prefs'
 import { useWorkbench } from './workbench'
-import { composing, railKeyName } from './terminal/pageKeys'
+import {
+  CHANGES_PANEL_KEY,
+  composing,
+  FILES_PANEL_KEY,
+  FIND_IN_CONVO_KEY,
+  MODEL_PICK_KEY,
+  railKeyName,
+  SPLIT_TOGGLE_KEY,
+  SUBS_OPEN_KEY,
+  TAB_NEXT_KEY,
+  TAB_PREV_KEY,
+  TERM_VIEW_KEY,
+} from './terminal/pageKeys'
 import {
   agentPaletteStatus,
   applyPalettePrefix,
   capGroupItems,
+  clearRecentCommands,
   dispatchPaletteAction,
   highlightMatches,
   initialPaletteSelection,
+  isPaletteCommandShortcut,
   isPaletteShortcut,
   moreItemKey,
   noteRecentAgent,
+  noteRecentCommand,
   PALETTE_CAPS,
   paletteAriaKeyshortcuts,
+  paletteCommandAriaKeyshortcuts,
+  paletteCommandShortcutLabel,
+  paletteGroupOrder,
   paletteShortcutLabel,
   parsePaletteQuery,
+  queuePendingPaletteAction,
   readRecentAgents,
+  readRecentCommands,
   resolveActiveAgentTab,
   resolveFocusedAgentKey,
+  resolvePaletteContext,
   sortPaletteAgents,
+  sortPaletteCommands,
+  splitShortcutCaps,
   stepPaletteSelection,
+  type PaletteContext,
   type PaletteGroup,
   type PalettePrefix,
   type PaletteStatusTone,
 } from './paletteLogic'
 
-// The command palette (workbench 11-23): one box to go anywhere — an agent
-// by what it is doing, a host to connect to, a page, a command, a new agent.
-// ⌘K on Mac, Ctrl+Shift+K on Windows/Linux (avoids browser/terminal Ctrl+K).
+// The command palette (workbench 11-23, redesigned for compact desktop density):
+// one box to go anywhere — an agent by what it is doing, a host to connect to,
+// a page, a context-aware command, or a new agent.
+// ⌘K / Ctrl+Shift+K opens all-mode; ⌘⇧P / Ctrl+Shift+P opens '>' commands mode.
 export const OPEN_PALETTE = 'corral:open-palette'
-export const openPalette = () => window.dispatchEvent(new Event(OPEN_PALETTE))
+export const openPalette = (initialQuery?: unknown) => {
+  const q = typeof initialQuery === 'string' ? initialQuery : ''
+  window.dispatchEvent(new CustomEvent<{ initialQuery?: string }>(OPEN_PALETTE, { detail: { initialQuery: q } }))
+}
 export const PALETTE_IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
 const mac = PALETTE_IS_MAC
 export const PALETTE_KEY = paletteShortcutLabel(PALETTE_IS_MAC)
 export const PALETTE_ARIA_KEY = paletteAriaKeyshortcuts(PALETTE_IS_MAC)
+export const PALETTE_CMD_KEY = paletteCommandShortcutLabel(PALETTE_IS_MAC)
+export const PALETTE_CMD_ARIA_KEY = paletteCommandAriaKeyshortcuts(PALETTE_IS_MAC)
 
 type Group = PaletteGroup
 
@@ -89,12 +143,26 @@ type Item = {
   title: string
   sub?: string
   badge?: 'current' | 'open'
+  recent?: boolean
   statusLabel?: string
   statusSub?: string
   statusTone?: PaletteStatusTone
   shortcut?: string
   keywords?: string
+  contextBoost?: number
+  skipRecent?: boolean
   go: () => void
+}
+
+const CONTEXT_LABEL_KEYS: Partial<Record<PaletteContext, I18nKey>> = {
+  'agent-convo': 'palette.ctx.agentConvo',
+  'agents-list': 'palette.ctx.agentsList',
+  terminal: 'palette.ctx.terminal',
+  hosts: 'palette.ctx.hosts',
+  keys: 'palette.ctx.keys',
+  subscriptions: 'palette.ctx.subscriptions',
+  settings: 'palette.ctx.settings',
+  admin: 'palette.ctx.admin',
 }
 
 function Highlight({ text, query }: { text: string; query: string }) {
@@ -114,46 +182,100 @@ function Highlight({ text, query }: { text: string; query: string }) {
   )
 }
 
+function ShortcutCaps({ shortcut }: { shortcut: string }) {
+  const caps = splitShortcutCaps(shortcut)
+  if (!caps.length) return null
+  return (
+    <span className="palette-kbds" aria-hidden="true">
+      {caps.map((cap, idx) => (
+        <kbd key={`${cap}-${idx}`} className="palette-kbd">
+          {cap}
+        </kbd>
+      ))}
+    </span>
+  )
+}
+
 export function PaletteHost() {
-  const [open, setOpen] = useState(false)
+  const [state, setState] = useState<{ open: boolean; initialQuery: string; seq: number }>({
+    open: false,
+    initialQuery: '',
+    seq: 0,
+  })
   const wb = useWorkbench()
   const wbRef = useRef(wb)
   wbRef.current = wb
-  const openRef = useRef(open)
-  openRef.current = open
+  const stateRef = useRef(state)
+  stateRef.current = state
   // (Kept while closed: a host's connection asks its questions after the palette has gone.)
   const fresh = useConnect((s) => navigate('/t/' + s.id))
   useEffect(() => {
-    const onOpen = () => setOpen(true)
+    const onOpen = (e: Event) => {
+      const detail = (e as CustomEvent<{ initialQuery?: string }>).detail
+      const initialQuery = typeof detail?.initialQuery === 'string' ? detail.initialQuery : ''
+      setState((prev) => ({ open: true, initialQuery, seq: prev.seq + 1 }))
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (!wbRef.current || !isPaletteShortcut(e, PALETTE_IS_MAC) || composing(e)) return
+      if (!wbRef.current || composing(e)) return
+      const isAll = isPaletteShortcut(e, PALETTE_IS_MAC)
+      const isCmd = !isAll && isPaletteCommandShortcut(e, PALETTE_IS_MAC)
+      if (!isAll && !isCmd) return
       // (Not over another dialog — settings, a form half filled: going somewhere from
-      // here would leave it over the page, or drop what was typed. Itself open: closed.)
-      if (!openRef.current && document.documentElement.classList.contains('modal-open')) return
+      // here would leave it over the page, or drop what was typed. Itself open: toggle.)
+      if (!stateRef.current.open && document.documentElement.classList.contains('modal-open')) return
       e.preventDefault()
-      setOpen((v) => !v)
+      e.stopPropagation()
+      if (isCmd) {
+        setState((prev) => {
+          if (prev.open && prev.initialQuery.trimStart().startsWith('>')) {
+            return { ...prev, open: false }
+          }
+          return { open: true, initialQuery: '> ', seq: prev.seq + 1 }
+        })
+      } else {
+        setState((prev) => (prev.open ? { ...prev, open: false } : { open: true, initialQuery: '', seq: prev.seq + 1 }))
+      }
     }
     window.addEventListener(OPEN_PALETTE, onOpen)
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
     return () => {
       window.removeEventListener(OPEN_PALETTE, onOpen)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
     }
   }, [])
   return (
     <>
-      {open && <Palette onClose={() => setOpen(false)} onHost={(h) => fresh.connect(h)} />}
+      {state.open && (
+        <Palette
+          initialQuery={state.initialQuery}
+          openSeq={state.seq}
+          onClose={() => setState((prev) => ({ ...prev, open: false }))}
+          onHost={(h) => fresh.connect(h)}
+        />
+      )}
       {fresh.dialogs}
     </>
   )
 }
 
-function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) => void }) {
-  const [q, setQ] = useState('')
+function Palette({
+  initialQuery,
+  openSeq,
+  onClose,
+  onHost,
+}: {
+  initialQuery: string
+  openSeq: number
+  onClose: () => void
+  onHost: (h: Host) => void
+}) {
+  const [q, setQ] = useState(initialQuery)
   const [expanded, setExpanded] = useState<Partial<Record<Group, boolean>>>({})
   const [pickedKey, setPickedKey] = useState<string | null>(null)
   const [userMoved, setUserMoved] = useState(false)
+  const [recentCmds, setRecentCmds] = useState<Record<string, number>>(() => readRecentCommands())
   const path = usePath()
+  const urlSearch = useSearch()
   const { me, boot } = useSession()
   const prefs = usePrefs()
   const toast = useToast()
@@ -165,6 +287,20 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
   const showShortcuts = !coarse || keysInUse()
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    setQ(initialQuery)
+    const el = inputRef.current
+    if (el) {
+      el.focus()
+      const end = initialQuery.length
+      try {
+        el.setSelectionRange(end, end)
+      } catch {
+        /* ignore non-selectable input */
+      }
+    }
+  }, [initialQuery, openSeq])
 
   // (The agents as the list has them: read now, as the list reads them, while open.)
   const { sessions } = useRunningSessions(true, 5000)
@@ -182,9 +318,19 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
   }, [])
 
   const userId = me?.id ?? 0
-  const tabs = useMemo(() => readTabs(userId) ?? [], [userId])
+  const workspace = useMemo(() => readWorkspace(userId)?.state ?? null, [userId])
+  const tabs = useMemo(() => (workspace ? flattenWorkspaceTabs(workspace) : (readTabs(userId) ?? [])), [workspace, userId])
   const frontTabId = useMemo(() => readFront(), [])
   const frontTab = useMemo(() => tabs.find((x) => x.id === frontTabId) ?? null, [tabs, frontTabId])
+  const hasSplitGroups = (workspace?.groups.length ?? 0) > 1
+  const focusedGroupTabs = useMemo(() => {
+    if (!workspace) return tabs
+    const g = workspace.groups.find((x) => x.id === workspace.focusedGroupId) ?? workspace.groups[0]
+    return g?.tabs ?? tabs
+  }, [workspace, tabs])
+  const hasMultiTabs = tabs.length > 1
+  const hasMultiGroupTabs = focusedGroupTabs.length > 1
+
   const openTabKeys = useMemo(() => {
     const s = new Set<string>()
     for (const tab of tabs) {
@@ -197,6 +343,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
 
   const parsed = useMemo(() => parsePaletteQuery(q), [q])
   const search = parsed.query
+  const hasQuery = !!search.trim()
 
   const rows: AgentRow[] = useMemo(() => (sessions ? listAgents(sessions).rows : []), [sessions])
 
@@ -204,12 +351,12 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
     () =>
       resolveFocusedAgentKey({
         path,
-        search: location.search,
+        search: urlSearch,
         wide700,
         frontTab,
         rows,
       }),
-    [path, rows, frontTab, wide700],
+    [path, urlSearch, rows, frontTab, wide700],
   )
 
   const activeTab = useMemo(
@@ -220,6 +367,9 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
   const currentItemKey = currentAgentKey ? 'a ' + currentAgentKey : null
   const currentRow = useMemo(() => (currentAgentKey ? rows.find((r) => r.key === currentAgentKey) ?? null : null), [rows, currentAgentKey])
   const inAgentConvo = path === '/agents' && (!!currentAgentKey || (wide700 && !!activeTab))
+  const context = useMemo(() => resolvePaletteContext({ path, inAgentConvo }), [path, inAgentConvo])
+  const contextLabelKey = CONTEXT_LABEL_KEYS[context]
+  const termMatch = useMemo(() => match('/t/:id', path), [path])
 
   // Compute rail shortcut index map matching workbench.tsx Rail order.
   const railShortcut = useMemo(() => {
@@ -235,6 +385,11 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
 
   const { items, totalByGroup } = useMemo(() => {
     const go = (f: () => void) => () => {
+      onClose()
+      f()
+    }
+    const goCmd = (key: string, f: () => void, skipRecent = false) => () => {
+      if (!skipRecent) noteRecentCommand(key)
       onClose()
       f()
     }
@@ -289,7 +444,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
             return {
               key: 'a ' + r.key,
               group: 'agents',
-              icon: <AgentIcon program={r.a.agent} size={16} bare />,
+              icon: <AgentIcon program={r.a.agent} size={15} bare />,
               title,
               sub,
               badge: isCur ? 'current' : isOpen ? 'open' : undefined,
@@ -310,7 +465,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
           .map((h): Item => ({
             key: 'h ' + h.id,
             group: 'hosts',
-            icon: <Server size={16} strokeWidth={1.75} aria-hidden="true" />,
+            icon: <Server size={15} strokeWidth={1.75} aria-hidden="true" />,
             title: t('palette.connect', { name: h.name }),
             sub: `${h.username}@${h.address}${h.port === 22 ? '' : ':' + h.port}`,
             go: go(() => onHost(h)),
@@ -324,9 +479,9 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
       const nextLangLabel = nextLang === 'en' ? 'English' : '中文'
 
       const openNewAgent = (host?: { id: number; name: string }) => {
-        const termMatch = !host ? match('/t/:id', path) : null
-        const termSess = termMatch ? (sessions?.find((x) => x.id === termMatch.id) ?? knownSession(termMatch.id)) : null
-        const ask = host ? { hostId: host.id, hostName: host.name } : termMatch ? buildTerminalNewAgentAsk(termSess, termMatch.id) : undefined
+        const tm = !host ? match('/t/:id', path) : null
+        const termSess = tm ? (sessions?.find((x) => x.id === tm.id) ?? knownSession(tm.id)) : null
+        const ask = host ? { hostId: host.id, hostName: host.name } : tm ? buildTerminalNewAgentAsk(termSess, tm.id) : undefined
         if (path === '/agents') {
           askNewAgent(ask)
         } else {
@@ -353,273 +508,739 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
           const tabSess = (sessions ?? []).find((x) => x.id === activeTab.s)
           return location.origin + buildAgentAddress({ s: activeTab.s, pane: activeTab.pane, session: tabSess })
         }
-        if (path.startsWith('/t/')) return location.origin + location.pathname + location.search
+        if (path.startsWith('/t/')) return location.origin + path + urlSearch
         return ''
       })()
 
-      const coreCommands: Item[] = [
-        {
-          key: 'c new',
+      const fullTermUrl = (() => {
+        if (currentRow) {
+          const pane = currentRow.a.pane_id
+          return `/t/${encodeURIComponent(currentRow.s.id)}${pane ? '?pane=' + encodeURIComponent(pane) : ''}`
+        }
+        if (activeTab && path === '/agents' && (!currentAgentKey || activeTab.key === currentAgentKey)) {
+          return `/t/${encodeURIComponent(activeTab.s)}${activeTab.pane ? '?pane=' + encodeURIComponent(activeTab.pane) : ''}`
+        }
+        return ''
+      })()
+
+      const catConvo = t('palette.cat.convo')
+      const catTab = t('palette.cat.tab')
+      const catTerm = t('palette.cat.terminal')
+      const catHost = t('palette.cat.host')
+      const catKeys = t('palette.cat.keys')
+      const catSubs = t('palette.cat.subs')
+      const catSettings = t('palette.cat.settings')
+      const catNav = t('palette.cat.nav')
+      const catView = t('palette.cat.view')
+      const catAdmin = t('palette.cat.admin')
+
+      const rawCommands: Item[] = []
+      const pushCmd = (c: Omit<Item, 'group' | 'go' | 'recent'> & { run: () => void }) => {
+        rawCommands.push({
+          ...c,
           group: 'commands',
-          icon: <Plus size={16} aria-hidden="true" />,
-          title: t('palette.newAgent'),
-          shortcut: NEW_AGENT_KEY,
-          keywords: 'new agent create 新建 智能体',
-          go: go(() => openNewAgent()),
-        },
-        ...(inAgentConvo
-          ? ([
-              {
-                key: 'c files',
-                group: 'commands',
-                icon: <FolderOpen size={16} strokeWidth={1.75} aria-hidden="true" />,
-                title: t('palette.openFiles'),
-                keywords: 'files folder explorer dock 文件 面板',
-                go: go(() => dispatchPaletteAction({ type: 'open-dock', tab: 'files', targetKey: currentAgentKey ?? undefined })),
-              },
-              {
-                key: 'c changes',
-                group: 'commands',
-                icon: <FileDiff size={16} strokeWidth={1.75} aria-hidden="true" />,
-                title: t('palette.openChanges'),
-                keywords: 'changes diff git dock 改动 变更 面板',
-                go: go(() => dispatchPaletteAction({ type: 'open-dock', tab: 'changes', targetKey: currentAgentKey ?? undefined })),
-              },
-              ...(curLink
-                ? [
-                    {
-                      key: 'c copylink',
-                      group: 'commands' as const,
-                      icon: <Link2 size={16} strokeWidth={1.75} aria-hidden="true" />,
-                      title: t('palette.copyLink'),
-                      keywords: 'copy link url share 复制 链接 会话',
-                      go: go(() => void copyText(curLink).then((ok) => toast(ok ? t('tabs.menu.copied') : curLink))),
-                    },
-                  ]
-                : []),
-              ...(wide700 && activeTab
-                ? [
-                    {
-                      key: 'c pintab',
-                      group: 'commands' as const,
-                      icon: activeTab.preview ? <Pin size={16} strokeWidth={1.75} aria-hidden="true" /> : <PinOff size={16} strokeWidth={1.75} aria-hidden="true" />,
-                      title: t(activeTab.preview ? 'palette.pinTab' : 'palette.unpinTab'),
-                      keywords: 'pin unpin tab preview 固定 取消固定 标签',
-                      go: go(() =>
-                        dispatchPaletteAction({
-                          type: activeTab.preview ? 'pin-tab' : 'unpin-tab',
-                          tabId: activeTab.id,
-                          targetKey: currentAgentKey ?? undefined,
-                        }),
-                      ),
-                    },
-                    {
-                      key: 'c closetab',
-                      group: 'commands' as const,
-                      icon: <X size={16} strokeWidth={1.75} aria-hidden="true" />,
-                      title: t('palette.closeTab'),
-                      keywords: 'close tab 关闭 当前 标签',
-                      go: go(() =>
-                        dispatchPaletteAction({
-                          type: 'close-tab',
-                          tabId: activeTab.id,
-                          targetKey: currentAgentKey ?? undefined,
-                        }),
-                      ),
-                    },
-                  ]
-                : []),
-            ] as Item[])
-          : curLink
-            ? [
-                {
-                  key: 'c copylink',
-                  group: 'commands' as const,
-                  icon: <Link2 size={16} strokeWidth={1.75} aria-hidden="true" />,
-                  title: t('palette.copyLink'),
-                  keywords: 'copy link url share 复制 链接 会话',
-                  go: go(() => void copyText(curLink).then((ok) => toast(ok ? t('tabs.menu.copied') : curLink))),
-                },
-              ]
-            : []),
-        ...(path === '/agents' && wide900
-          ? [
-              {
-                key: 'c sidebar',
-                group: 'commands' as const,
-                icon: <PanelLeft size={16} strokeWidth={1.75} aria-hidden="true" />,
-                title: t('palette.toggleSidebar'),
-                shortcut: mac ? '⌘B' : 'Ctrl+B',
-                keywords: 'sidebar fold toggle list 侧栏 侧边栏 列表',
-                go: go(() => toggleConvoSidebar()),
-              },
-            ]
-          : []),
-        {
-          key: 'c theme-light',
-          group: 'commands',
-          icon: <Sun size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.themeLight'),
-          badge: prefs.theme === 'light' ? 'current' : undefined,
-          keywords: 'theme light appearance 主题 浅色 外观',
-          go: go(() => setPrefs({ theme: 'light' })),
-        },
-        {
-          key: 'c theme-dark',
-          group: 'commands',
-          icon: <Moon size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.themeDark'),
-          badge: prefs.theme === 'dark' ? 'current' : undefined,
-          keywords: 'theme dark appearance 主题 深色 暗色 外观',
-          go: go(() => setPrefs({ theme: 'dark' })),
-        },
-        {
-          key: 'c theme-system',
-          group: 'commands',
-          icon: <Monitor size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.themeSystem'),
-          badge: prefs.theme === 'system' ? 'current' : undefined,
-          keywords: 'theme system auto appearance 主题 跟随系统 自动 外观',
-          go: go(() => setPrefs({ theme: 'system' })),
-        },
-        {
-          key: 'c lang',
-          group: 'commands',
-          icon: <Languages size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.switchLang', { lang: nextLangLabel }),
-          keywords: 'language lang locale chinese english 切换 语言 中文 英文',
-          go: go(() => setLang(nextLang)),
-        },
-        {
-          key: 'c agents',
-          group: 'commands',
-          icon: <Bot size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.toAgents'),
+          recent: !c.skipRecent && (recentCmds[c.key] ?? 0) > 0,
+          go: goCmd(c.key, c.run, c.skipRecent),
+        })
+      }
+
+      // 1. Active agent conversation commands (contextBoost: 0)
+      if (inAgentConvo) {
+        pushCmd({
+          key: 'c term-view',
+          icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.toggleTermView'),
+          sub: catConvo,
+          shortcut: TERM_VIEW_KEY,
+          keywords: 'terminal chat view switch toggle 切换 聊天 终端 视图',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'toggle-term-view', targetKey: currentAgentKey ?? undefined }),
+        })
+        pushCmd({
+          key: 'c find-convo',
+          icon: <Search size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.findInConvo'),
+          sub: catConvo,
+          shortcut: FIND_IN_CONVO_KEY,
+          keywords: 'find search messages conversation 查找 搜索 消息 对话',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'find-in-convo', targetKey: currentAgentKey ?? undefined }),
+        })
+        pushCmd({
+          key: 'c files',
+          icon: <FolderOpen size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.openFiles'),
+          sub: catConvo,
+          shortcut: FILES_PANEL_KEY,
+          keywords: 'files folder explorer dock toggle 文件 面板',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'open-dock', tab: 'files', toggle: true, targetKey: currentAgentKey ?? undefined }),
+        })
+        pushCmd({
+          key: 'c changes',
+          icon: <FileDiff size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.openChanges'),
+          sub: catConvo,
+          shortcut: CHANGES_PANEL_KEY,
+          keywords: 'changes diff git dock toggle 改动 变更 面板',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'open-dock', tab: 'changes', toggle: true, targetKey: currentAgentKey ?? undefined }),
+        })
+        pushCmd({
+          key: 'c switch-model',
+          icon: <Sparkles size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.switchModel'),
+          sub: catConvo,
+          shortcut: MODEL_PICK_KEY,
+          keywords: 'model effort reasoning switch picker 模型 推理 强度 切换',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'open-model', targetKey: currentAgentKey ?? undefined }),
+        })
+        const prog = (currentRow?.a.agent ?? '').toLowerCase()
+        const supportsMode = !prog || /claude|codex|opencode|agy|antigravity|devin/.test(prog)
+        if (supportsMode) {
+          pushCmd({
+            key: 'c switch-mode',
+            icon: <ShieldCheck size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.switchMode'),
+            sub: catConvo,
+            keywords: 'mode permission auto plan manual execution 执行 模式 权限',
+            contextBoost: 0,
+            run: () => dispatchPaletteAction({ type: 'open-mode', targetKey: currentAgentKey ?? undefined }),
+          })
+        }
+        pushCmd({
+          key: 'c fold-all',
+          icon: <ChevronsUpDown size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.foldAll'),
+          sub: catConvo,
+          shortcut: mac ? 'Ctrl+O' : undefined,
+          keywords: 'fold unfold expand collapse steps tools 折叠 展开 步骤 工具',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'fold-all', targetKey: currentAgentKey ?? undefined }),
+        })
+        pushCmd({
+          key: 'c export-md',
+          icon: <Download size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.exportMarkdown'),
+          sub: catConvo,
+          keywords: 'export markdown md save download conversation 导出 对话',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'export-markdown', targetKey: currentAgentKey ?? undefined }),
+        })
+        if (fullTermUrl) {
+          pushCmd({
+            key: 'c open-full-term',
+            icon: <ExternalLink size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.openFullTerminal'),
+            sub: catConvo,
+            keywords: 'open full terminal page ssh 独立 完整 终端 打开',
+            contextBoost: 0,
+            run: () => navigate(fullTermUrl),
+          })
+        }
+        if (
+          currentRow?.status === 'working' &&
+          !currentRow.a.exited &&
+          !currentRow.lost &&
+          !currentRow.reconnecting &&
+          !isPi(currentRow.a.agent)
+        ) {
+          pushCmd({
+            key: 'c interrupt',
+            icon: <OctagonX size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.interruptAgent'),
+            sub: catConvo,
+            keywords: 'interrupt stop cancel abort running agent 中断 停止 智能体',
+            contextBoost: 0,
+            run: () => dispatchPaletteAction({ type: 'interrupt-agent', targetKey: currentAgentKey ?? undefined }),
+          })
+        }
+        if (curLink) {
+          pushCmd({
+            key: 'c copylink',
+            icon: <Link2 size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.copyLink'),
+            sub: catConvo,
+            keywords: 'copy link url share 复制 链接 会话',
+            contextBoost: 0,
+            run: () => void copyText(curLink).then((ok) => toast(ok ? t('tabs.menu.copied') : curLink)),
+          })
+        }
+        if (currentRow && currentRow.s.host_id > 0) {
+          pushCmd({
+            key: 'c new-here',
+            icon: <Plus size={15} aria-hidden="true" />,
+            title: t('palette.newAgentHere'),
+            sub: currentRow.s.host_name,
+            keywords: `new agent current workspace host ${currentRow.s.host_name} 新建 当前 工作区 主机 智能体`,
+            contextBoost: 0,
+            run: () => openNewAgent({ id: currentRow.s.host_id, name: currentRow.s.host_name }),
+          })
+        }
+        pushCmd({
+          key: 'c keys-help',
+          icon: <Keyboard size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.showShortcuts'),
+          sub: catConvo,
+          shortcut: '?',
+          keywords: 'keyboard shortcuts hotkeys help cheatsheet 快捷键 帮助 速查',
+          contextBoost: 1,
+          run: () => dispatchPaletteAction({ type: 'open-keys-help', targetKey: currentAgentKey ?? undefined }),
+        })
+
+        // 2. Tab & split workspace commands (contextBoost: 1)
+        if (wide700 && activeTab) {
+          pushCmd({
+            key: 'c split-toggle',
+            icon: <Columns2 size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t(hasSplitGroups ? 'palette.closeSplit' : 'palette.splitRight'),
+            sub: catTab,
+            shortcut: SPLIT_TOGGLE_KEY,
+            keywords: 'split right close unsplit editor group 分屏 向右 关闭',
+            contextBoost: 1,
+            run: () => dispatchPaletteAction({ type: 'toggle-split', tabId: activeTab.id }),
+          })
+          if (hasMultiGroupTabs) {
+            pushCmd({
+              key: 'c prev-tab',
+              icon: <ChevronLeft size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.prevTab'),
+              sub: catTab,
+              shortcut: TAB_PREV_KEY,
+              keywords: 'previous tab switch left 上一个 切换 标签',
+              contextBoost: 1,
+              run: () => dispatchPaletteAction({ type: 'step-tab', dir: -1 }),
+            })
+            pushCmd({
+              key: 'c next-tab',
+              icon: <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.nextTab'),
+              sub: catTab,
+              shortcut: TAB_NEXT_KEY,
+              keywords: 'next tab switch right 下一个 切换 标签',
+              contextBoost: 1,
+              run: () => dispatchPaletteAction({ type: 'step-tab', dir: 1 }),
+            })
+          }
+          if (hasSplitGroups) {
+            pushCmd({
+              key: 'c focus-other-split',
+              icon: <ArrowLeftRight size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.focusOtherSplit'),
+              sub: catTab,
+              keywords: 'focus other split group pane 切换 焦点 分屏',
+              contextBoost: 1,
+              run: () => dispatchPaletteAction({ type: 'focus-other-split' }),
+            })
+          }
+          pushCmd({
+            key: 'c pintab',
+            icon: activeTab.preview ? <Pin size={15} strokeWidth={1.75} aria-hidden="true" /> : <PinOff size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t(activeTab.preview ? 'palette.pinTab' : 'palette.unpinTab'),
+            sub: catTab,
+            keywords: 'pin unpin tab preview 固定 取消固定 标签',
+            contextBoost: 1,
+            run: () =>
+              dispatchPaletteAction({
+                type: activeTab.preview ? 'pin-tab' : 'unpin-tab',
+                tabId: activeTab.id,
+                targetKey: currentAgentKey ?? undefined,
+              }),
+          })
+          pushCmd({
+            key: 'c closetab',
+            icon: <X size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.closeTab'),
+            sub: catTab,
+            keywords: 'close tab 关闭 当前 标签',
+            contextBoost: 1,
+            run: () =>
+              dispatchPaletteAction({
+                type: 'close-tab',
+                tabId: activeTab.id,
+                targetKey: currentAgentKey ?? undefined,
+              }),
+          })
+          if (hasMultiTabs) {
+            pushCmd({
+              key: 'c close-other-tabs',
+              icon: <X size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.closeOtherTabs'),
+              sub: catTab,
+              keywords: 'close other tabs 关闭 其他 标签',
+              contextBoost: 1,
+              run: () =>
+                dispatchPaletteAction({
+                  type: 'close-other-tabs',
+                  tabId: activeTab.id,
+                  targetKey: currentAgentKey ?? undefined,
+                }),
+            })
+          }
+        }
+      }
+
+      // 3. Full terminal page commands (/t/:id or /t)
+      if (context === 'terminal') {
+        pushCmd({
+          key: 'c term-to-agents',
+          icon: <ArrowLeft size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.returnToAgents'),
+          sub: catTerm,
           shortcut: railShortcut.agents,
-          keywords: 'agents conversations 智能体 对话',
-          go: go(() => navigate('/agents')),
-        },
-        ...(wide700
-          ? [
-              {
-                key: 'c terms',
-                group: 'commands' as const,
-                icon: <SquareTerminal size={16} strokeWidth={1.75} aria-hidden="true" />,
-                title: t('palette.toTerminals'),
-                shortcut: railShortcut.terminals,
-                keywords: 'terminals ssh shell 终端',
-                go: go(() => navigate('/t')),
-              },
-            ]
-          : []),
-        {
-          key: 'c hosts',
-          group: 'commands',
-          icon: <Server size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.toHosts'),
-          shortcut: railShortcut.hosts,
-          keywords: 'hosts servers 主机',
-          go: go(() => navigate('/')),
-        },
-        {
-          key: 'c keys',
-          group: 'commands',
-          icon: <KeyRound size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.toKeys'),
-          shortcut: railShortcut.keys,
-          keywords: 'keys ssh 密钥',
-          go: go(() => navigate('/keys')),
-        },
-        ...(boot.recordings
-          ? [
-              {
-                key: 'c recordings',
-                group: 'commands' as const,
-                icon: <Film size={16} strokeWidth={1.75} aria-hidden="true" />,
-                title: t('palette.toRecordings'),
-                shortcut: railShortcut.recordings,
-                keywords: 'recordings replay 录像 回放',
-                go: go(() => navigate('/recordings')),
-              },
-            ]
-          : []),
-        {
-          key: 'c subscriptions',
-          group: 'commands',
-          icon: <Gauge size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.subscriptions'),
-          keywords: 'subscriptions quota usage 订阅 额度 用量',
-          go: go(() => openSettingsModal('subscriptions')),
-        },
-        {
-          key: 'c settings',
-          group: 'commands',
-          icon: <Settings size={16} strokeWidth={1.75} aria-hidden="true" />,
-          title: t('palette.settings'),
-          shortcut: mac ? '⌘,' : 'Ctrl+,',
-          keywords: 'settings preferences 设置 偏好',
-          go: go(() => openSettingsModal()),
-        },
-        ...(me?.role === 'admin'
-          ? ([
-              {
-                key: 'c admin-users',
-                group: 'commands',
-                icon: <Users size={16} strokeWidth={1.75} aria-hidden="true" />,
-                title: t('palette.adminUsers'),
-                keywords: 'admin users accounts 管理 用户 用户管理 账号',
-                go: go(() => navigate('/admin/users')),
-              },
-              {
-                key: 'c admin-audit',
-                group: 'commands',
-                icon: <ScrollText size={16} strokeWidth={1.75} aria-hidden="true" />,
-                title: t('palette.adminAudit'),
-                keywords: 'admin audit logs 管理 审计 日志',
-                go: go(() => navigate('/admin/audit')),
-              },
-              {
-                key: 'c admin-settings',
-                group: 'commands',
-                icon: <ServerCog size={16} strokeWidth={1.75} aria-hidden="true" />,
-                title: t('palette.adminSettings'),
-                keywords: 'admin system settings config 管理 系统设置',
-                go: go(() => openSettingsModal('sysconf')),
-              },
-            ] as Item[])
-          : []),
-      ]
+          keywords: 'return agents chat conversations 返回 智能体 对话',
+          contextBoost: 0,
+          run: () => navigate('/agents'),
+        })
+        if (termMatch) {
+          pushCmd({
+            key: 'c term-files',
+            icon: <FolderOpen size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.termFiles'),
+            sub: catTerm,
+            keywords: 'files host explorer upload download 主机 文件 管理器',
+            contextBoost: 0,
+            run: () => dispatchPaletteAction({ type: 'term-files' }),
+          })
+          if (boot.forwarding) {
+            pushCmd({
+              key: 'c term-ports',
+              icon: <Globe size={15} strokeWidth={1.75} aria-hidden="true" />,
+              title: t('palette.termPorts'),
+              sub: catTerm,
+              keywords: 'port forwards tunnel 端口 转发',
+              contextBoost: 0,
+              run: () => dispatchPaletteAction({ type: 'term-ports' }),
+            })
+          }
+          pushCmd({
+            key: 'c term-appearance',
+            icon: <PaletteIcon size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.termAppearance'),
+            sub: catTerm,
+            keywords: 'terminal theme scheme appearance font size 终端 外观 配色 字号',
+            contextBoost: 0,
+            run: () => dispatchPaletteAction({ type: 'term-appearance' }),
+          })
+          pushCmd({
+            key: 'c term-shortcuts',
+            icon: <Keyboard size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.termShortcuts'),
+            sub: catTerm,
+            keywords: 'terminal shortcuts keys help 终端 快捷键 说明',
+            contextBoost: 0,
+            run: () => dispatchPaletteAction({ type: 'term-shortcuts' }),
+          })
+          pushCmd({
+            key: 'c term-new',
+            icon: <Plus size={15} aria-hidden="true" />,
+            title: t('palette.termNewSession'),
+            sub: catTerm,
+            keywords: 'new terminal session connect 新建 终端 会话',
+            contextBoost: 0,
+            run: () => dispatchPaletteAction({ type: 'term-new' }),
+          })
+        }
+        if (curLink) {
+          pushCmd({
+            key: 'c copylink',
+            icon: <Link2 size={15} strokeWidth={1.75} aria-hidden="true" />,
+            title: t('palette.copyLink'),
+            sub: catTerm,
+            keywords: 'copy link url share terminal 复制 链接 终端',
+            contextBoost: 0,
+            run: () => void copyText(curLink).then((ok) => toast(ok ? t('tabs.menu.copied') : curLink)),
+          })
+        }
+      }
 
-      const hostCommands: Item[] = [
-        ...muxHosts.map(
-          (h): Item => ({
-            key: 'c new-host-' + h.id,
-            group: 'commands',
-            icon: <Plus size={16} aria-hidden="true" />,
-            title: t('palette.newAgentOn', { name: h.name }),
-            keywords: `new agent host ${h.name} 新建 智能体 主机`,
-            go: go(() => openNewAgent(h)),
-          }),
-        ),
-        ...(hosts ?? []).map(
-          (h): Item => ({
-            key: 'c term-host-' + h.id,
-            group: 'commands',
-            icon: <SquareTerminal size={16} strokeWidth={1.75} aria-hidden="true" />,
-            title: t('palette.openTerminalOn', { name: h.name }),
-            sub: `${h.username}@${h.address}${h.port === 22 ? '' : ':' + h.port}`,
-            keywords: `terminal ssh connect host ${h.name} ${h.address} 终端 打开 主机`,
-            go: go(() => onHost(h)),
-          }),
-        ),
-      ]
+      // 4. Global & context-boosted core commands
+      pushCmd({
+        key: 'c new',
+        icon: <Plus size={15} aria-hidden="true" />,
+        title: t('palette.newAgent'),
+        sub: catConvo,
+        shortcut: NEW_AGENT_KEY,
+        keywords: 'new agent create 新建 智能体',
+        contextBoost: context === 'agents-list' || context === 'terminal' ? 0 : 1,
+        run: () => openNewAgent(),
+      })
 
-      allCommands = [...coreCommands, ...hostCommands].filter((c) => matchQuery(search, c.title, c.sub, c.keywords))
+      if (path === '/agents') {
+        pushCmd({
+          key: 'c quick-switch',
+          icon: <ArrowRight size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.quickSwitchAgent'),
+          sub: catConvo,
+          shortcut: mac ? '⌘P' : 'Ctrl+P',
+          keywords: 'quick switch filter agent pick 快速 切换 筛选 智能体',
+          contextBoost: 1,
+          run: () => window.dispatchEvent(new Event(OPEN_PICKER)),
+        })
+      }
+
+      if (path === '/agents' && wide900) {
+        pushCmd({
+          key: 'c sidebar',
+          icon: <PanelLeft size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.toggleSidebar'),
+          sub: catConvo,
+          shortcut: mac ? '⌘B' : 'Ctrl+B',
+          keywords: 'sidebar fold toggle list 侧栏 侧边栏 列表',
+          contextBoost: 1,
+          run: () => toggleConvoSidebar(),
+        })
+      }
+
+      // Hosts / Keys / Subscriptions commands
+      pushCmd({
+        key: 'c add-host',
+        icon: <Plus size={15} aria-hidden="true" />,
+        title: t('palette.addHost'),
+        sub: catHost,
+        keywords: 'add new host server ssh 添加 新建 主机',
+        contextBoost: context === 'hosts' ? 0 : 2,
+        run: () => navigate('/hosts/new'),
+      })
+
+      pushCmd({
+        key: 'c new-key',
+        icon: <KeyRound size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.newKey'),
+        sub: catKeys,
+        keywords: 'new generate ssh key credential 新建 生成 密钥',
+        contextBoost: context === 'keys' ? 0 : 2,
+        run: () => {
+          if (path === '/keys') queuePendingPaletteAction({ type: 'keys-generate' })
+          else navigate('/keys', false, null, false, () => queuePendingPaletteAction({ type: 'keys-generate' }))
+        },
+      })
+
+      pushCmd({
+        key: 'c import-key',
+        icon: <Import size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.importKey'),
+        sub: catKeys,
+        keywords: 'import ssh key credential private 导入 密钥',
+        contextBoost: context === 'keys' ? 0 : 2,
+        run: () => {
+          if (path === '/keys') queuePendingPaletteAction({ type: 'keys-import' })
+          else navigate('/keys', false, null, false, () => queuePendingPaletteAction({ type: 'keys-import' }))
+        },
+      })
+
+      pushCmd({
+        key: 'c subscriptions',
+        icon: <Gauge size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.subscriptions'),
+        sub: catSubs,
+        shortcut: SUBS_OPEN_KEY,
+        keywords: 'subscriptions quota usage plan 订阅 额度 用量',
+        contextBoost: context === 'subscriptions' ? 0 : 2,
+        run: () => openSettingsModal('subscriptions'),
+      })
+
+      pushCmd({
+        key: 'c refresh-subs',
+        icon: <RefreshCw size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.refreshSubs'),
+        sub: catSubs,
+        keywords: 'refresh all subscriptions quota sync 刷新 全部 订阅 用量',
+        contextBoost: context === 'subscriptions' || context === 'settings' ? 0 : 2,
+        run: () => {
+          if (path !== '/subscriptions') openSettingsModal('subscriptions')
+          queuePendingPaletteAction({ type: 'subs-refresh-all' })
+        },
+      })
+
+      if (context === 'subscriptions') {
+        pushCmd({
+          key: 'c toggle-hidden-subs',
+          icon: <Eye size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.toggleHiddenSubs'),
+          sub: catSubs,
+          keywords: 'hidden subscriptions show hide fold 显示 折叠 隐藏 订阅',
+          contextBoost: 0,
+          run: () => dispatchPaletteAction({ type: 'subs-toggle-hidden' }),
+        })
+      }
+
+      if (!inAgentConvo) {
+        pushCmd({
+          key: 'c show-shortcuts',
+          icon: <Keyboard size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.showShortcuts'),
+          sub: catSettings,
+          keywords: 'keyboard shortcuts hotkeys help cheatsheet 快捷键 帮助 速查',
+          contextBoost: context === 'settings' ? 0 : 2,
+          run: () => openSettingsModal('general', 'shortcuts'),
+        })
+      }
+
+      // Theme & language
+      pushCmd({
+        key: 'c theme-light',
+        icon: <Sun size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.themeLight'),
+        sub: catView,
+        badge: prefs.theme === 'light' ? 'current' : undefined,
+        keywords: 'theme light appearance 主题 浅色 外观',
+        contextBoost: 2,
+        run: () => setPrefs({ theme: 'light' }),
+      })
+      pushCmd({
+        key: 'c theme-dark',
+        icon: <Moon size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.themeDark'),
+        sub: catView,
+        badge: prefs.theme === 'dark' ? 'current' : undefined,
+        keywords: 'theme dark appearance 主题 深色 暗色 外观',
+        contextBoost: 2,
+        run: () => setPrefs({ theme: 'dark' }),
+      })
+      pushCmd({
+        key: 'c theme-system',
+        icon: <Monitor size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.themeSystem'),
+        sub: catView,
+        badge: prefs.theme === 'system' ? 'current' : undefined,
+        keywords: 'theme system auto appearance 主题 跟随系统 自动 外观',
+        contextBoost: 2,
+        run: () => setPrefs({ theme: 'system' }),
+      })
+      pushCmd({
+        key: 'c lang',
+        icon: <Languages size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.switchLang', { lang: nextLangLabel }),
+        sub: catView,
+        keywords: 'language lang locale chinese english 切换 语言 中文 英文',
+        contextBoost: 2,
+        run: () => setLang(nextLang),
+      })
+
+      // Main page navigation
+      pushCmd({
+        key: 'c agents',
+        icon: <Bot size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.toAgents'),
+        sub: catNav,
+        shortcut: railShortcut.agents,
+        keywords: 'agents conversations 智能体 对话',
+        contextBoost: 2,
+        run: () => navigate('/agents'),
+      })
+      if (wide700) {
+        pushCmd({
+          key: 'c terms',
+          icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.toTerminals'),
+          sub: catNav,
+          shortcut: railShortcut.terminals,
+          keywords: 'terminals ssh shell 终端',
+          contextBoost: 2,
+          run: () => navigate('/t'),
+        })
+      }
+      pushCmd({
+        key: 'c hosts',
+        icon: <Server size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.toHosts'),
+        sub: catNav,
+        shortcut: railShortcut.hosts,
+        keywords: 'hosts servers 主机',
+        contextBoost: 2,
+        run: () => navigate('/'),
+      })
+      pushCmd({
+        key: 'c keys',
+        icon: <KeyRound size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.toKeys'),
+        sub: catNav,
+        shortcut: railShortcut.keys,
+        keywords: 'keys ssh 密钥',
+        contextBoost: 2,
+        run: () => navigate('/keys'),
+      })
+      if (boot.recordings) {
+        pushCmd({
+          key: 'c recordings',
+          icon: <Film size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.toRecordings'),
+          sub: catNav,
+          shortcut: railShortcut.recordings,
+          keywords: 'recordings replay 录像 回放',
+          contextBoost: 2,
+          run: () => navigate('/recordings'),
+        })
+      }
+
+      // Settings direct entry + subpages
+      pushCmd({
+        key: 'c settings',
+        icon: <Settings size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.settings'),
+        sub: catSettings,
+        shortcut: mac ? '⌘,' : 'Ctrl+,',
+        keywords: 'settings preferences 设置 偏好',
+        contextBoost: context === 'settings' ? 0 : 2,
+        run: () => openSettingsModal(),
+      })
+
+      const settingsBoost = context === 'settings' ? 0 : 3
+      pushCmd({
+        key: 'c settings-general',
+        icon: <SlidersHorizontal size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.settingsGeneral'),
+        sub: catSettings,
+        keywords: 'settings general appearance language 常规 设置 外观 语言',
+        contextBoost: settingsBoost,
+        run: () => openSettingsModal('general'),
+      })
+      pushCmd({
+        key: 'c settings-chat',
+        icon: <MessageSquare size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.settingsChat'),
+        sub: catSettings,
+        keywords: 'settings chat voice speech dictation sidebar 聊天 语音 输入 对话 设置',
+        contextBoost: settingsBoost,
+        run: () => openSettingsModal('chat'),
+      })
+      pushCmd({
+        key: 'c settings-notifications',
+        icon: <Bell size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.settingsNotifications'),
+        sub: catSettings,
+        keywords: 'settings notifications sound chime push webhook 通知 声音 推送 提醒 设置',
+        contextBoost: settingsBoost,
+        run: () => openSettingsModal('notifications'),
+      })
+      pushCmd({
+        key: 'c settings-terminal',
+        icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.settingsTerminal'),
+        sub: catSettings,
+        keywords: 'settings terminal appearance theme font size webgl 终端 外观 配色 字号 设置',
+        contextBoost: context === 'terminal' ? 1 : settingsBoost,
+        run: () => openSettingsModal('terminal'),
+      })
+      pushCmd({
+        key: 'c settings-touch',
+        icon: <Keyboard size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.settingsTouch'),
+        sub: catSettings,
+        keywords: 'settings touch keybar custom keys macro 触控 快捷栏 按键栏 设置',
+        contextBoost: settingsBoost,
+        run: () => openSettingsModal('touch'),
+      })
+      pushCmd({
+        key: 'c settings-account',
+        icon: <User size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.settingsAccount'),
+        sub: catSettings,
+        keywords: 'settings account security 2fa totp password token pat 账号 安全 两步验证 访问令牌 设置',
+        contextBoost: settingsBoost,
+        run: () => openSettingsModal('account'),
+      })
+      pushCmd({
+        key: 'c settings-shortcuts',
+        icon: <Keyboard size={15} strokeWidth={1.75} aria-hidden="true" />,
+        title: t('palette.settingsShortcuts'),
+        sub: catSettings,
+        keywords: 'settings keyboard shortcuts hotkeys 快捷键 一览 热键 设置',
+        contextBoost: settingsBoost,
+        run: () => openSettingsModal('general', 'shortcuts'),
+      })
+
+      // Admin commands (keys and keywords preserved for contract compatibility)
+      if (me?.role === 'admin') {
+        const adminBoost = context === 'admin' ? 0 : 3
+        pushCmd({
+          key: 'c admin-users',
+          icon: <Users size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.adminUsers'),
+          sub: catAdmin,
+          keywords: 'admin users accounts 管理 用户 用户管理 账号',
+          contextBoost: adminBoost,
+          run: () => navigate('/admin/users'),
+        })
+        pushCmd({
+          key: 'c admin-audit',
+          icon: <ScrollText size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.adminAudit'),
+          sub: catAdmin,
+          keywords: 'admin audit logs 管理 审计 日志',
+          contextBoost: adminBoost,
+          run: () => navigate('/admin/audit'),
+        })
+        pushCmd({
+          key: 'c admin-settings',
+          icon: <ServerCog size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.adminSettings'),
+          sub: catAdmin,
+          keywords: 'admin system settings config 管理 系统设置',
+          contextBoost: adminBoost,
+          run: () => openSettingsModal('sysconf'),
+        })
+      }
+
+      // Per-host generated commands
+      const hostCmdBoost = context === 'hosts' ? 1 : 3
+      for (const h of muxHosts) {
+        pushCmd({
+          key: 'c new-host-' + h.id,
+          icon: <Plus size={15} aria-hidden="true" />,
+          title: t('palette.newAgentOn', { name: h.name }),
+          sub: catHost,
+          keywords: `new agent host ${h.name} 新建 智能体 主机`,
+          contextBoost: hostCmdBoost,
+          run: () => openNewAgent(h),
+        })
+      }
+      for (const h of hosts ?? []) {
+        pushCmd({
+          key: 'c term-host-' + h.id,
+          icon: <SquareTerminal size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.openTerminalOn', { name: h.name }),
+          sub: `${h.username}@${h.address}${h.port === 22 ? '' : ':' + h.port}`,
+          keywords: `terminal ssh connect host ${h.name} ${h.address} 终端 打开 主机`,
+          contextBoost: hostCmdBoost,
+          run: () => onHost(h),
+        })
+      }
+
+      // Clear MRU history command (only when history is non-empty)
+      if (Object.keys(recentCmds).length > 0) {
+        pushCmd({
+          key: 'c clear-recent',
+          icon: <History size={15} strokeWidth={1.75} aria-hidden="true" />,
+          title: t('palette.clearRecent'),
+          sub: catSettings,
+          keywords: 'clear reset recent history commands mru 清除 最近 使用 历史 命令',
+          contextBoost: 4,
+          skipRecent: true,
+          run: () => {
+            clearRecentCommands()
+            setRecentCmds({})
+            toast(t('palette.recentCleared'))
+          },
+        })
+      }
+
+      const filteredCommands = rawCommands.filter((c) => matchQuery(search, c.title, c.sub, c.keywords))
+      allCommands = sortPaletteCommands(filteredCommands, {
+        recent: recentCmds,
+        context,
+        hasQuery,
+        query: search,
+      })
     }
 
-    const cappedAgents = capGroupItems(allAgents, caps.agents, !!expanded.agents)
-    const cappedHosts = capGroupItems(allHosts, caps.hosts, !!expanded.hosts)
-    const cappedCommands = capGroupItems(allCommands, caps.commands, !!expanded.commands)
+    const cappedByGroup: Record<Group, { shown: Item[]; more: number; firstMore: Item | null }> = {
+      agents: capGroupItems(allAgents, caps.agents, !!expanded.agents),
+      hosts: capGroupItems(allHosts, caps.hosts, !!expanded.hosts),
+      commands: capGroupItems(allCommands, caps.commands, !!expanded.commands),
+    }
 
     const withMore = (group: Group, capped: { shown: Item[]; more: number; firstMore: Item | null }): Item[] => {
       if (capped.more <= 0) return capped.shown
@@ -644,12 +1265,11 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
       ]
     }
 
+    const groupOrder = parsed.mode === 'all' ? paletteGroupOrder(context, hasQuery) : (['agents', 'hosts', 'commands'] as const)
+    const orderedItems = groupOrder.flatMap((g) => withMore(g, cappedByGroup[g]))
+
     return {
-      items: [
-        ...withMore('agents', cappedAgents),
-        ...withMore('hosts', cappedHosts),
-        ...withMore('commands', cappedCommands),
-      ],
+      items: orderedItems,
       totalByGroup: {
         agents: allAgents.length,
         hosts: allHosts.length,
@@ -663,10 +1283,15 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
     rows,
     parsed.mode,
     search,
+    hasQuery,
     path,
+    urlSearch,
+    termMatch,
+    context,
     onClose,
     onHost,
     recentMap,
+    recentCmds,
     currentAgentKey,
     currentRow,
     openTabKeys,
@@ -674,9 +1299,13 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
     wide700,
     wide900,
     activeTab,
+    hasSplitGroups,
+    hasMultiTabs,
+    hasMultiGroupTabs,
     prefs.theme,
     railShortcut,
     boot.recordings,
+    boot.forwarding,
     me?.role,
     expanded,
     toast,
@@ -691,10 +1320,10 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
       if (idx >= 0) return idx
     }
     return initialPaletteSelection(itemKeys, currentItemKey, {
-      hasQuery: !!search.trim(),
+      hasQuery,
       mode: parsed.mode,
     })
-  }, [items.length, userMoved, pickedKey, itemKeys, currentItemKey, search, parsed.mode])
+  }, [items.length, userMoved, pickedKey, itemKeys, currentItemKey, hasQuery, parsed.mode])
 
   useEffect(() => {
     setUserMoved(false)
@@ -791,7 +1420,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
   return (
     <Dialog title={t('palette.title')} onClose={onClose} sheet={phoneSheet} hideTitle pinFocus='[role="combobox"]' className="palette">
       <div className="palette-search">
-        <Search size={16} className="palette-search-ic" aria-hidden="true" />
+        <Search size={15} className="palette-search-ic" aria-hidden="true" />
         {/* (Focused by the dialog's trap, which first notes where the focus was, to give it back.) */}
         <input
           ref={inputRef}
@@ -819,7 +1448,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
               inputRef.current?.focus()
             }}
           >
-            <X size={14} aria-hidden="true" />
+            <X size={13} aria-hidden="true" />
           </button>
         )}
         {showShortcuts && !phoneSheet ? (
@@ -849,6 +1478,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
             </button>
           )
         })}
+        {contextLabelKey && <span className="palette-ctx">{t(contextLabelKey)}</span>}
       </div>
       <div className="palette-list" id="palette-list" role="listbox" ref={listRef} aria-label={t('palette.title')}>
         {!items.length && emptyBlock}
@@ -910,6 +1540,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                     )}
                   </span>
                   <span className="palette-trail">
+                    {it.recent && !hasQuery && <span className="palette-recent-tag">{t('palette.recent')}</span>}
                     {it.statusLabel && (
                       <span
                         className={'palette-status' + (it.statusTone ? ' is-' + it.statusTone : '')}
@@ -920,7 +1551,7 @@ function Palette({ onClose, onHost }: { onClose: () => void; onHost: (h: Host) =
                         {it.statusSub && <span className="palette-status-sub">· {it.statusSub}</span>}
                       </span>
                     )}
-                    {showShortcuts && it.shortcut && <kbd className="palette-kbd">{it.shortcut}</kbd>}
+                    {showShortcuts && it.shortcut && <ShortcutCaps shortcut={it.shortcut} />}
                   </span>
                 </div>
               )}

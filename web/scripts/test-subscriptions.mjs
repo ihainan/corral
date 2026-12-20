@@ -936,6 +936,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   }
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
   globalThis.document = { documentElement: { lang: 'zh-CN' }, hidden: false, addEventListener: () => {}, removeEventListener: () => {} }
+  const winListeners = new Map()
   globalThis.window = {
     setInterval: () => 1,
     clearInterval: () => {},
@@ -944,6 +945,22 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     requestAnimationFrame: (fn) => {
       fn()
       return 1
+    },
+    addEventListener: (type, fn) => {
+      let set = winListeners.get(type)
+      if (!set) {
+        set = new Set()
+        winListeners.set(type, set)
+      }
+      set.add(fn)
+    },
+    removeEventListener: (type, fn) => {
+      winListeners.get(type)?.delete(fn)
+    },
+    dispatchEvent: (ev) => {
+      const set = winListeners.get(ev?.type)
+      if (set) for (const fn of [...set]) fn(ev)
+      return true
     },
   }
 
@@ -1068,6 +1085,10 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     },
   }
 
+  const sideStateUrl = loadTsMod('../src/terminal/sideState.ts')
+  const paletteLogicUrl = loadTsMod('../src/paletteLogic.ts', { "'./terminal/sideState'": `'${sideStateUrl}'` })
+  const paletteLogicMod = await import(paletteLogicUrl)
+
   const pageUrl = loadTsMod(
     '../src/pages/Subscriptions.tsx',
     {
@@ -1083,6 +1104,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
       "'../terminal/agentIcons'": `'${agentIconStubUrl}'`,
       "'../terminal/quotaPlan'": `'${quotaPlanUrl}'`,
       "'./pageText'": `'${pageTextUrl}'`,
+      "'../paletteLogic'": `'${paletteLogicUrl}'`,
       "'../terminal/subscriptions'": `'${subsHelperUrl}'`,
     },
     true,
@@ -2042,6 +2064,135 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     assert.equal(cards[1].props.item.account_key, 'ws:promoted77', 'old host:77 must be replaced by ws:promoted77 without duplicates')
 
     for (const fn of cleanups) fn()
+  }
+
+  // Palette pending subs-refresh-all TTL & StrictMode lifecycle tests:
+  // 1) Normal mount within 15s executes refresh-all when initial GET finishes.
+  // 2) React StrictMode synthetic mount -> unmount -> remount within 15s preserves entry and executes.
+  // 3) Delayed load (> 15s after queue) drops the stale pending refresh-all.
+  // 4) Account switch during load drops the pending refresh-all.
+  {
+    const realDateNow = Date.now
+    const prevUid = globalThis.__corralStorageUid
+    const runScenario = async ({ strictMode, delayMs, switchUidDuringLoad = false, liveEvent = false }) => {
+      winListeners.clear()
+      let fakeNow = 1_700_000_000_000
+      Date.now = () => fakeNow
+      globalThis.__corralStorageUid = 42
+      toasts.length = 0
+      const refreshCalls = []
+      let resolveGet = null
+      const card = makeItem('claude', 'ttl-claude', {
+        can_refresh: true,
+        next_refresh_at: 0,
+        updated_at: Math.floor(fakeNow / 1000) - 600,
+      })
+      apiHandler = (method, path, body) => {
+        if (method === 'GET' && path === '/api/subscriptions') {
+          return new Promise((resolve) => {
+            resolveGet = resolve
+          })
+        }
+        if (method === 'POST' && path === '/api/subscriptions/refresh') {
+          refreshCalls.push(body)
+          return Promise.resolve({
+            item: { ...card, updated_at: Math.floor(fakeNow / 1000) },
+            changed: true,
+            server_time: Math.floor(fakeNow / 1000),
+          })
+        }
+        throw new Error(`unexpected api call in palette TTL test: ${method} ${path}`)
+      }
+
+      paletteLogicMod.clearPendingPaletteAction()
+      if (!liveEvent) {
+        paletteLogicMod.queuePendingPaletteAction({ type: 'subs-refresh-all' }, fakeNow)
+      }
+
+      hookStates.length = 0
+      sIdx = 0
+      hookEffects.length = 0
+      SubscriptionsSection({ heading: false })
+      const cleanups = []
+      const paletteMountIdx = hookEffects.length - 2
+      const subsLoadedIdx = hookEffects.length - 1
+      for (let i = 0; i < hookEffects.length; i++) {
+        const ret = hookEffects[i].fn()
+        if (typeof ret === 'function') cleanups[i] = ret
+      }
+
+      if (liveEvent) {
+        // Dispatch live PALETTE_ACTION_EVENT while items === null
+        paletteLogicMod.dispatchPaletteAction({ type: 'subs-refresh-all' })
+      }
+
+      if (strictMode) {
+        // Simulate StrictMode synthetic unmount -> remount before data finishes loading
+        cleanups[paletteMountIdx]?.()
+        const ret2 = hookEffects[paletteMountIdx].fn()
+        cleanups[paletteMountIdx] = typeof ret2 === 'function' ? ret2 : undefined
+      }
+
+      fakeNow += delayMs
+      if (switchUidDuringLoad) globalThis.__corralStorageUid = 99
+      assert.ok(resolveGet, 'initial GET /api/subscriptions must be started')
+      resolveGet({
+        items: [card],
+        server_time: Math.floor(fakeNow / 1000),
+        cooldown_seconds: 300,
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // Re-render now that items !== null (subsLoaded flips false -> true) and run subsLoaded effect
+      sIdx = 0
+      hookEffects.length = 0
+      SubscriptionsSection({ heading: false })
+      hookEffects[subsLoadedIdx].fn()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      for (const fn of cleanups) fn?.()
+      paletteLogicMod.clearPendingPaletteAction()
+      return refreshCalls.length
+    }
+
+    try {
+      assert.equal(await runScenario({ strictMode: false, delayMs: 5_000 }), 1, 'normal mount within 15s must trigger refresh-all')
+      assert.equal(await runScenario({ strictMode: true, delayMs: 5_000 }), 1, 'StrictMode remount within 15s must still trigger refresh-all')
+      assert.equal(
+        await runScenario({ strictMode: false, delayMs: paletteLogicMod.PENDING_PALETTE_ACTION_TTL_MS + 1_000 }),
+        0,
+        'delayed load > 15s must drop stale pending refresh-all',
+      )
+      assert.equal(
+        await runScenario({ strictMode: true, delayMs: paletteLogicMod.PENDING_PALETTE_ACTION_TTL_MS + 1_000 }),
+        0,
+        'StrictMode remount with delayed load > 15s must drop stale pending refresh-all',
+      )
+      assert.equal(
+        await runScenario({ strictMode: false, delayMs: 2_000, switchUidDuringLoad: true }),
+        0,
+        'uid change before load completes must drop pending refresh-all',
+      )
+      assert.equal(
+        await runScenario({ strictMode: false, delayMs: 5_000, liveEvent: true }),
+        1,
+        'live PALETTE_ACTION_EVENT while loading within 15s must trigger refresh-all',
+      )
+      assert.equal(
+        await runScenario({ strictMode: false, delayMs: paletteLogicMod.PENDING_PALETTE_ACTION_TTL_MS + 1_000, liveEvent: true }),
+        0,
+        'live PALETTE_ACTION_EVENT while loading > 15s must drop stale refresh-all',
+      )
+    } finally {
+      winListeners.clear()
+      Date.now = realDateNow
+      if (prevUid === undefined) delete globalThis.__corralStorageUid
+      else globalThis.__corralStorageUid = prevUid
+      paletteLogicMod.clearPendingPaletteAction()
+    }
   }
 }
 

@@ -37,8 +37,9 @@ import { TERMINALS, TerminalTabs, useTabsMode } from './pages/TerminalTabs'
 import { draftsFor } from './terminal/drafts'
 import { Rail, SkipToMain, StatusBar, useWorkbench } from './workbench'
 import { PaletteHost } from './palette'
+import { clearPendingPaletteAction } from './paletteLogic'
 import { modalShown } from './shown'
-import { onMac, takenFromTerminal } from './terminal/pageKeys'
+import { onMac, SUBS_OPEN_KEY, subsOpenKey, takenFromTerminal, terminalHasKeys } from './terminal/pageKeys'
 import { buildTerminalNewAgentAsk, decideNewAgentKey } from './terminal/newAgentPolicy'
 import { askNewAgent, clearNewAgentAsk } from './terminal/newAgent'
 import { AUTO_RELOAD_RETURN_WINDOW_MS, consumeAutoReloadRecord, createUpdateNoticeController, saveAutoReloadRecord, type UpdateNoticeController } from './updateNotice'
@@ -83,6 +84,7 @@ export function App() {
     const nextId = m?.id ?? null
     if (nextId !== prevId) {
       bumpAuthGen(!booted.current)
+      clearPendingPaletteAction()
       if (prevId !== null) {
         clearAllToasts()
         void clearUserStorage(prevId)
@@ -397,6 +399,18 @@ function NewAgentShortcutHost() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (subsOpenKey(e)) {
+        if (modalShown() || e.defaultPrevented || e.repeat) return
+        const inTerm = isTerminalTarget(e.target)
+        if (inTerm && terminalHasKeys(e, getPrefs().keysFirst)) return
+        const el = e.target instanceof Element ? e.target : null
+        if (onMac() && isTextFieldTarget(e.target) && !inTerm && !el?.closest('.composer-input')) return
+        e.preventDefault()
+        e.stopPropagation()
+        if (inTerm) takenFromTerminal(e, SUBS_OPEN_KEY, (m) => toast(m), (key) => t('keys.taken', { key }))
+        openSettingsModal('subscriptions')
+        return
+      }
       const decision = decideNewAgentKey(e, {
         modalOpen: modalShown(),
         mac: onMac(),

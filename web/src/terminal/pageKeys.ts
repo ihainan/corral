@@ -17,7 +17,7 @@ export interface KeyLike {
   keyCode: number
 }
 
-export const onMac = () => /Mac|iPhone|iPad/.test(navigator.platform)
+export const onMac = () => typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
 
 // A terminal focused and it first (the setting "keysFirst"): Corral's own
 // shortcuts that the terminal turns into input for its program — ⌥↑↓, as
@@ -89,3 +89,55 @@ export const pickKey = (e: KeyLike, mac: boolean) =>
 // has it. (Firefox's own is its bookmarks sidebar, little used: as "/".)
 export const sideKey = (e: KeyLike, mac: boolean) =>
   !composing(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b' && (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)
+
+// ⌘⇧E on a Mac, Ctrl+Shift+E elsewhere: toggle the Files dock panel (VS Code / Orca Explorer).
+export const filesPanelKey = (e: KeyLike & { code: string }, mac: boolean) =>
+  !composing(e) &&
+  !e.altKey &&
+  e.shiftKey &&
+  e.code === 'KeyE' &&
+  (mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)
+export const filesPanelKeyLabel = (mac: boolean) => (mac ? '⌘⇧E' : 'Ctrl+Shift+E')
+export const FILES_PANEL_KEY = filesPanelKeyLabel(onMac())
+
+// ⌥⇧D on a Mac, Alt+Shift+D elsewhere: toggle the Git Changes dock panel (T3 Code / Linear diff).
+// Matches by physical e.code and excludes Ctrl+Alt (AltGr) and Meta.
+export const changesPanelKey = (e: KeyLike & { code: string }) =>
+  !composing(e) && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyD'
+export const changesPanelKeyLabel = (mac: boolean) => (mac ? '⌥⇧D' : 'Alt+Shift+D')
+export const CHANGES_PANEL_KEY = changesPanelKeyLabel(onMac())
+
+// ⌥F on a Mac, Alt+F elsewhere: find messages in the current conversation.
+// Avoids browser ⌘F/Ctrl+F; must respect terminalHasKeys so bash/zsh Alt+F (forward-word) is preserved.
+export const findInConvoKey = (e: KeyLike & { code: string }) =>
+  !composing(e) && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyF'
+export const findInConvoKeyLabel = (mac: boolean) => (mac ? '⌥F' : 'Alt+F')
+export const FIND_IN_CONVO_KEY = findInConvoKeyLabel(onMac())
+
+// ⌥M on a Mac, Alt+M elsewhere: open the model & effort picker (T3 Code model picker).
+export const modelPickKey = (e: KeyLike & { code: string }) =>
+  !composing(e) && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyM'
+export const modelPickKeyLabel = (mac: boolean) => (mac ? '⌥M' : 'Alt+M')
+export const MODEL_PICK_KEY = modelPickKeyLabel(onMac())
+
+// ⌥[ / ⌥] on a Mac, Alt+[ / Alt+] elsewhere: previous / next open agent tab (Orca / T3 Code).
+export function tabStepKey(e: KeyLike & { code: string }): -1 | 0 | 1 {
+  if (composing(e) || !e.altKey || e.shiftKey || e.ctrlKey || e.metaKey) return 0
+  return e.code === 'BracketLeft' ? -1 : e.code === 'BracketRight' ? 1 : 0
+}
+export const tabPrevKeyLabel = (mac: boolean) => (mac ? '⌥[' : 'Alt+[')
+export const tabNextKeyLabel = (mac: boolean) => (mac ? '⌥]' : 'Alt+]')
+export const TAB_PREV_KEY = tabPrevKeyLabel(onMac())
+export const TAB_NEXT_KEY = tabNextKeyLabel(onMac())
+
+// ⌥\ on a Mac, Alt+\ elsewhere: split / unsplit the current agent tab (VS Code ⌘\ adapted for web).
+export const splitToggleKey = (e: KeyLike & { code: string }) =>
+  !composing(e) && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'Backslash'
+export const splitToggleKeyLabel = (mac: boolean) => (mac ? '⌥\\' : 'Alt+\\')
+export const SPLIT_TOGGLE_KEY = splitToggleKeyLabel(onMac())
+
+// ⌥U on a Mac, Alt+U elsewhere: open subscriptions & quota usage panel (T3 Code usage.open).
+export const subsOpenKey = (e: KeyLike & { code: string }) =>
+  !composing(e) && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyU'
+export const subsOpenKeyLabel = (mac: boolean) => (mac ? '⌥U' : 'Alt+U')
+export const SUBS_OPEN_KEY = subsOpenKeyLabel(onMac())
