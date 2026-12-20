@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,8 @@ func subscriptionRefreshErrorCode(err error) string {
 		return ""
 	case errors.Is(err, errSubscriptionAccountChanged):
 		return "account_changed"
+	case errors.Is(err, errSubscriptionSignedOut):
+		return "signed_out"
 	case errors.Is(err, errOpenCodeNotRunning):
 		return "opencode_not_running"
 	case errors.Is(err, errOpenCodeUnsupported):
@@ -65,7 +68,10 @@ func subscriptionRefreshErrorCode(err error) string {
 	}
 }
 
-var errSubscriptionAccountChanged = errors.New("subscription account changed on host")
+var (
+	errSubscriptionAccountChanged = errors.New("subscription account changed on host")
+	errSubscriptionSignedOut      = errors.New("subscription is signed out on host")
+)
 
 type agyThrottledError struct {
 	nextAt time.Time
@@ -88,7 +94,21 @@ type subscriptionItem struct {
 	RefreshReason string                   `json:"refresh_reason,omitempty"`
 	RefreshError  string                   `json:"refresh_error,omitempty"` // error code from latest background refresh attempt
 	NextRefreshAt int64                    `json:"next_refresh_at,omitempty"`
-	Refreshing    bool                     `json:"refreshing,omitempty"` // true while an on-demand background refresh is in flight
+	Refreshing      bool                     `json:"refreshing,omitempty"` // true while an on-demand background refresh is in flight
+	Hidden          bool                     `json:"hidden,omitempty"`
+	HiddenAt        int64                    `json:"hidden_at,omitempty"`
+	HiddenUpdatedAt int64                    `json:"hidden_updated_at,omitempty"`
+}
+
+type subscriptionHiddenRequest struct {
+	Provider   string `json:"provider"`
+	AccountKey string `json:"account_key"`
+	Hidden     bool   `json:"hidden"`
+}
+
+type subscriptionHiddenResponse struct {
+	Item       subscriptionItem `json:"item"`
+	ServerTime int64            `json:"server_time"`
 }
 
 type subscriptionsListResponse struct {
@@ -111,10 +131,13 @@ type subscriptionRefreshResponse struct {
 }
 
 // codexQuotaRecorded deduplicates in-memory writes of identical Codex rollout
-// quota snapshots so repeated conversation polls do not hammer SQLite.
+// quota snapshots and caches per-(owner, host) sign-out watermarks so repeated
+// conversation polls do not hammer SQLite or resurrect pruned snapshots from
+// historical rollout logs.
 type codexQuotaRecorded struct {
-	mu   sync.Mutex
-	last map[string]string
+	mu          sync.Mutex
+	last        map[string]string
+	signedOutAt map[string]int64
 }
 
 func (c *codexQuotaRecorded) changed(key, sig string) bool {
@@ -133,6 +156,39 @@ func (c *codexQuotaRecorded) changed(key, sig string) bool {
 	return true
 }
 
+func (c *codexQuotaRecorded) getSignedOut(key string) (int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.signedOutAt == nil {
+		return 0, false
+	}
+	ts, ok := c.signedOutAt[key]
+	return ts, ok
+}
+
+func (c *codexQuotaRecorded) setSignedOut(key string, ts int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.signedOutAt == nil {
+		c.signedOutAt = map[string]int64{}
+	}
+	if len(c.signedOutAt) > 256 {
+		clear(c.signedOutAt)
+	}
+	c.signedOutAt[key] = ts
+}
+
+func (c *codexQuotaRecorded) clearSignedOutIf(key string, prev int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.signedOutAt == nil {
+		return
+	}
+	if cur, ok := c.signedOutAt[key]; ok && cur == prev {
+		c.signedOutAt[key] = 0
+	}
+}
+
 func shortAccountLabel(accountKey string) string {
 	k := strings.TrimSpace(accountKey)
 	if k == "" || strings.HasPrefix(k, "host:") || strings.HasPrefix(k, "ws:") {
@@ -146,13 +202,13 @@ func shortAccountLabel(accountKey string) string {
 
 // recordSubscriptionSnapshot persists a non-secret quota snapshot in SQLite so
 // the Subscriptions overview can render it later with zero provider calls.
-func (s *Server) recordSubscriptionSnapshot(ownerID int64, provider, accountKey, accountLabel string, hostID int64, hostName string, q quotaInfo) {
+func (s *Server) recordSubscriptionSnapshot(ownerID int64, provider, accountKey, accountLabel string, hostID int64, hostName string, q quotaInfo) error {
 	if s.store == nil || ownerID <= 0 || provider == "" || accountKey == "" || !q.Known {
-		return
+		return nil
 	}
 	quotaBytes, err := json.Marshal(q)
 	if err != nil {
-		return
+		return err
 	}
 	now := s.subscriptionNow().Unix()
 	updatedAt := q.UpdatedAt
@@ -162,7 +218,7 @@ func (s *Server) recordSubscriptionSnapshot(ownerID int64, provider, accountKey,
 	label := strings.TrimSpace(accountLabel)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = s.store.UpsertSubscriptionSnapshot(ctx, store.SubscriptionSnapshot{
+	return s.store.UpsertSubscriptionSnapshot(ctx, store.SubscriptionSnapshot{
 		OwnerID:      ownerID,
 		Provider:     provider,
 		AccountKey:   accountKey,
@@ -195,7 +251,8 @@ func quotaInfoFromConvo(q *convo.Quota) quotaInfo {
 }
 
 // recordCodexQuotaSnapshot passively persists Codex quota observed from a
-// rollout log when its values or timestamp change.
+// rollout log when its values or timestamp change, refusing historical logs at
+// or before a recorded sign-out watermark for the host.
 func (s *Server) recordCodexQuotaSnapshot(sess *term.Session, q *convo.Quota) {
 	if sess == nil || q == nil {
 		return
@@ -205,11 +262,29 @@ func (s *Server) recordCodexQuotaSnapshot(sess *term.Session, q *convo.Quota) {
 		return
 	}
 	key := fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID)
+	signedOutAt, loaded := s.codexQuotaSeen.getSignedOut(key)
+	if !loaded && s.store != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		dbTS, err := s.store.GetSubscriptionHostSignedOutAt(rctx, sess.OwnerID, sess.HostID, "codex")
+		rcancel()
+		if err == nil {
+			signedOutAt = dbTS
+			s.codexQuotaSeen.setSignedOut(key, dbTS)
+		}
+	}
+	if signedOutAt > 0 && qi.UpdatedAt <= signedOutAt {
+		return
+	}
 	sig := fmt.Sprintf("%d|%s|%v|%v", qi.UpdatedAt, qi.Plan, qi.FiveHour, qi.Weekly)
 	if !s.codexQuotaSeen.changed(key, sig) {
 		return
 	}
-	s.recordSubscriptionSnapshot(sess.OwnerID, "codex", fmt.Sprintf("host:%d", sess.HostID), "", sess.HostID, sess.HostName, qi)
+	if err := s.recordSubscriptionSnapshot(sess.OwnerID, "codex", fmt.Sprintf("host:%d", sess.HostID), "", sess.HostID, sess.HostName, qi); err == nil && signedOutAt > 0 {
+		// UpsertSubscriptionSnapshot atomically checks and clears signed_out_at
+		// inside the SQLite transaction; only clear the in-memory cache if no
+		// concurrent sign-out has advanced it beyond signedOutAt.
+		s.codexQuotaSeen.clearSignedOutIf(key, signedOutAt)
+	}
 }
 
 func (s *Server) findRunningSessionForHosts(ownerID, primaryHostID int64, hosts []store.SubscriptionHost) *term.Session {
@@ -267,8 +342,11 @@ func (s *Server) subscriptionItemOf(sn *store.SubscriptionSnapshot, ownerID, now
 		HostName:     sn.HostName,
 		Hosts:        sn.Hosts,
 		Quota:        q,
-		UpdatedAt:    sn.UpdatedAt,
-		SeenAt:       sn.SeenAt,
+		UpdatedAt:       sn.UpdatedAt,
+		SeenAt:          sn.SeenAt,
+		Hidden:          sn.HiddenAt > 0,
+		HiddenAt:        sn.HiddenAt,
+		HiddenUpdatedAt: sn.HiddenUpdatedAt,
 	}
 	cooldownSec := int64(subscriptionCooldownFor(sn.Provider) / time.Second)
 	effectiveLastRefresh := sn.LastRefreshAt
@@ -374,7 +452,7 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 		}
 	}
 	for _, sn := range snaps {
-		if sn.Provider != "agy" {
+		if sn.Provider != "agy" || sn.HiddenAt > 0 {
 			continue
 		}
 		checkInFlight(sn.HostID)
@@ -382,9 +460,38 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 			checkInFlight(h.HostID)
 		}
 	}
+	hiddenAgyHosts := map[int64]bool{}
+	visibleAgyHosts := map[int64]bool{}
+	for _, sn := range snaps {
+		if sn.Provider != "agy" {
+			continue
+		}
+		if sn.HiddenAt > 0 {
+			if sn.HostID > 0 {
+				hiddenAgyHosts[sn.HostID] = true
+			}
+			for _, h := range sn.Hosts {
+				if h.HostID > 0 {
+					hiddenAgyHosts[h.HostID] = true
+				}
+			}
+		} else {
+			if sn.HostID > 0 {
+				visibleAgyHosts[sn.HostID] = true
+			}
+			for _, h := range sn.Hosts {
+				if h.HostID > 0 {
+					visibleAgyHosts[h.HostID] = true
+				}
+			}
+		}
+	}
 	runningAll := s.terms.RunningAll()
 	for _, sess := range runningAll {
 		if sess.OwnerID == ownerID && sess.State() == term.StateRunning && sess.HostID > 0 {
+			if hiddenAgyHosts[sess.HostID] && !visibleAgyHosts[sess.HostID] {
+				continue
+			}
 			checkInFlight(sess.HostID)
 		}
 	}
@@ -392,7 +499,7 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 	agyCooldownSec := int64(agyQuotaEvery / time.Second)
 	freshHosts := map[int64]bool{}
 	for _, sn := range snaps {
-		if sn.Provider != "agy" {
+		if sn.Provider != "agy" || sn.HiddenAt > 0 {
 			continue
 		}
 		if sn.UpdatedAt > 0 && nowSec-sn.UpdatedAt < agyCooldownSec {
@@ -408,7 +515,7 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 	}
 	targets := map[int64]*term.Session{}
 	for _, sn := range snaps {
-		if sn.Provider != "agy" || freshHosts[sn.HostID] {
+		if sn.Provider != "agy" || sn.HiddenAt > 0 || freshHosts[sn.HostID] {
 			continue
 		}
 		if sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts); sess != nil && !freshHosts[sess.HostID] {
@@ -419,7 +526,7 @@ func (s *Server) refreshStaleAgyOnSubscriptionsView(ctx context.Context, ownerID
 		if sess.OwnerID != ownerID || sess.State() != term.StateRunning || sess.HostID <= 0 {
 			continue
 		}
-		if freshHosts[sess.HostID] || targets[sess.HostID] != nil {
+		if freshHosts[sess.HostID] || targets[sess.HostID] != nil || (hiddenAgyHosts[sess.HostID] && !visibleAgyHosts[sess.HostID]) {
 			continue
 		}
 		if s.sessionHasAgyPane(sess.ID) {
@@ -545,7 +652,7 @@ func (s *Server) refreshStaleOpenCodeOnSubscriptionsView(ctx context.Context, ow
 	}
 
 	for _, sn := range snaps {
-		if sn.Provider != "opencode" {
+		if sn.Provider != "opencode" || sn.HiddenAt > 0 {
 			continue
 		}
 		sess := s.findRunningSessionForHosts(ownerID, sn.HostID, sn.Hosts)
@@ -585,7 +692,9 @@ func (s *Server) refreshStaleOpenCodeOnSubscriptionsView(ctx context.Context, ow
 			func(fctx context.Context) (string, error) {
 				resolved, err := s.fetchOpenCodeQuota(fctx, runSess, accountKey)
 				if err != nil {
-					if !errors.Is(err, context.Canceled) {
+					if errors.Is(err, errSubscriptionSignedOut) {
+						s.subRefreshErrors.clear(ownerID, "opencode", accountKey)
+					} else if !errors.Is(err, context.Canceled) {
 						s.subRefreshErrors.set(ownerID, "opencode", accountKey, subscriptionRefreshErrorCode(err), s.subscriptionNow().Unix())
 					}
 					return "", err
@@ -640,7 +749,7 @@ func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID in
 	targets := map[int64]*term.Session{}
 	targetAccounts := map[int64][]string{}
 	for _, sn := range snaps {
-		if sn.Provider != "devin" {
+		if sn.Provider != "devin" || sn.HiddenAt > 0 {
 			continue
 		}
 		checkInFlight(sn.HostID)
@@ -708,7 +817,7 @@ func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID in
 			for _, expKey := range expectedKeys {
 				if strings.HasPrefix(expKey, "host:") && accKey != expKey {
 					dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
-					_ = s.store.DeleteSubscriptionSnapshot(dctx, runSess.OwnerID, "devin", expKey)
+					_ = s.store.PromoteSubscriptionPlaceholder(dctx, runSess.OwnerID, "devin", expKey, accKey)
 					dcancel()
 					s.subRefreshErrors.clear(ownerID, "devin", expKey)
 				} else if expKey != accKey {
@@ -725,11 +834,107 @@ func (s *Server) refreshDevinOnSubscriptionsView(ctx context.Context, ownerID in
 	return refreshing
 }
 
-func (s *Server) subscriptionDoneGen() [3]uint64 {
-	return [3]uint64{
+func (s *Server) sweepClaudeLogoutOnSubscriptionsView(ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) map[int64]bool {
+	if s.terms == nil || s.store == nil || s.subscriptionRefreshFn != nil {
+		return nil
+	}
+	var refreshing map[int64]bool
+	markRefreshing := func(hid int64) {
+		if refreshing == nil {
+			refreshing = map[int64]bool{}
+		}
+		refreshing[hid] = true
+	}
+	targets := map[int64]*term.Session{}
+	for _, sn := range snaps {
+		if sn.Provider != "claude" || sn.HiddenAt > 0 {
+			continue
+		}
+		checkHost := func(hid int64) {
+			if hid <= 0 {
+				return
+			}
+			hostKey := fmt.Sprintf("%d\x00%d", ownerID, hid)
+			if s.claudeAuthSweep.isInFlight(hostKey) {
+				markRefreshing(hid)
+			}
+			for _, sess := range s.terms.Running(ownerID, hid) {
+				if sess.State() == term.StateRunning {
+					targets[hid] = sess
+					break
+				}
+			}
+		}
+		checkHost(sn.HostID)
+		for _, h := range sn.Hosts {
+			checkHost(h.HostID)
+		}
+	}
+	for hid, sess := range targets {
+		if refreshing[hid] {
+			continue
+		}
+		hostKey := fmt.Sprintf("%d\x00%d", ownerID, hid)
+		runSess := sess
+		if s.claudeAuthSweep.startAsync(hostKey, nowTime, func(fctx context.Context) {
+			if s.checkClaudeSignedOut(fctx, runSess) {
+				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.store.PruneSubscriptionHost(pctx, ownerID, "claude", runSess.HostID)
+				pcancel()
+			}
+		}) {
+			markRefreshing(hid)
+		}
+	}
+	return refreshing
+}
+
+func (s *Server) sweepCodexLogoutOnSubscriptionsView(ownerID int64, snaps []*store.SubscriptionSnapshot, nowTime time.Time) {
+	if s.terms == nil || s.store == nil || s.subscriptionRefreshFn != nil {
+		return
+	}
+	targets := map[int64]*term.Session{}
+	for _, sn := range snaps {
+		if sn.Provider != "codex" || sn.HiddenAt > 0 {
+			continue
+		}
+		checkHost := func(hid int64) {
+			if hid <= 0 {
+				return
+			}
+			for _, sess := range s.terms.Running(ownerID, hid) {
+				if sess.State() == term.StateRunning {
+					targets[hid] = sess
+					break
+				}
+			}
+		}
+		checkHost(sn.HostID)
+		for _, h := range sn.Hosts {
+			checkHost(h.HostID)
+		}
+	}
+	for hid, sess := range targets {
+		hostKey := fmt.Sprintf("%d\x00%d", ownerID, hid)
+		runSess := sess
+		s.codexAuthSweep.startAsync(hostKey, nowTime, func(fctx context.Context) {
+			if s.checkCodexSignedOut(fctx, runSess) {
+				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				if watermark, _, err := s.store.PruneCodexHostOnSignOut(pctx, ownerID, runSess.HostID, s.subscriptionNow().Unix()); err == nil {
+					s.codexQuotaSeen.setSignedOut(hostKey, watermark)
+				}
+				pcancel()
+			}
+		})
+	}
+}
+
+func (s *Server) subscriptionDoneGen() [4]uint64 {
+	return [4]uint64{
 		s.agyQuota.doneGen.Load(),
 		s.opencodeRefresh.doneGen.Load(),
 		s.devinQuota.doneGen.Load(),
+		s.claudeAuthSweep.doneGen.Load(),
 	}
 }
 
@@ -751,6 +956,7 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		refreshingAgyHosts     map[int64]bool
 		refreshingOpenCodeKeys map[string]bool
 		refreshingDevinHosts   map[int64]bool
+		refreshingClaudeHosts  map[int64]bool
 		forceRefreshing        bool
 	)
 	// Re-read snapshots and recompute refreshing sets if any background refresh
@@ -770,6 +976,8 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		refreshingAgyHosts = s.refreshStaleAgyOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 		refreshingOpenCodeKeys = s.refreshStaleOpenCodeOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
 		refreshingDevinHosts = s.refreshDevinOnSubscriptionsView(r.Context(), u.ID, snaps, nowTime)
+		refreshingClaudeHosts = s.sweepClaudeLogoutOnSubscriptionsView(u.ID, snaps, nowTime)
+		s.sweepCodexLogoutOnSubscriptionsView(u.ID, snaps, nowTime)
 		if s.subscriptionDoneGen() == genBefore {
 			forceRefreshing = false
 			break
@@ -780,18 +988,24 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 	items := make([]subscriptionItem, 0, len(snaps))
 	for _, sn := range snaps {
 		item := s.subscriptionItemOf(sn, u.ID, now)
-		switch sn.Provider {
-		case "agy":
-			if hostSetMatches(refreshingAgyHosts, sn.HostID, sn.Hosts) {
-				item.Refreshing = true
-			}
-		case "opencode":
-			if refreshingOpenCodeKeys[sn.AccountKey] {
-				item.Refreshing = true
-			}
-		case "devin":
-			if hostSetMatches(refreshingDevinHosts, sn.HostID, sn.Hosts) {
-				item.Refreshing = true
+		if sn.HiddenAt == 0 {
+			switch sn.Provider {
+			case "agy":
+				if hostSetMatches(refreshingAgyHosts, sn.HostID, sn.Hosts) {
+					item.Refreshing = true
+				}
+			case "opencode":
+				if refreshingOpenCodeKeys[sn.AccountKey] {
+					item.Refreshing = true
+				}
+			case "devin":
+				if hostSetMatches(refreshingDevinHosts, sn.HostID, sn.Hosts) {
+					item.Refreshing = true
+				}
+			case "claude":
+				if hostSetMatches(refreshingClaudeHosts, sn.HostID, sn.Hosts) {
+					item.Refreshing = true
+				}
 			}
 		}
 		if !item.Refreshing {
@@ -803,7 +1017,75 @@ func (s *Server) apiListSubscriptions(w http.ResponseWriter, r *http.Request) {
 		Items:           items,
 		ServerTime:      now,
 		CooldownSeconds: int64(subscriptionRefreshCooldown / time.Second),
-		Refreshing:      forceRefreshing || len(refreshingAgyHosts) > 0 || len(refreshingOpenCodeKeys) > 0 || len(refreshingDevinHosts) > 0,
+		Refreshing:      forceRefreshing || len(refreshingAgyHosts) > 0 || len(refreshingOpenCodeKeys) > 0 || len(refreshingDevinHosts) > 0 || len(refreshingClaudeHosts) > 0,
+	})
+}
+
+// POST /api/subscriptions/hidden — hides or unhides a subscription snapshot
+// owned by the signed-in user.
+func (s *Server) apiSetSubscriptionHidden(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var req subscriptionHiddenRequest
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid request body")
+		return
+	}
+	req.Provider = strings.TrimSpace(req.Provider)
+	req.AccountKey = strings.TrimSpace(req.AccountKey)
+	if req.Provider == "" || req.AccountKey == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "provider and account_key are required")
+		return
+	}
+	updated, err := s.store.SetSubscriptionHidden(r.Context(), u.ID, req.Provider, req.AccountKey, req.Hidden)
+	if errors.Is(err, store.ErrNotFound) && req.Provider == "opencode" && strings.HasPrefix(req.AccountKey, "host:") {
+		if hid, perr := strconv.ParseInt(strings.TrimPrefix(req.AccountKey, "host:"), 10, 64); perr == nil && hid > 0 {
+			if snaps, lerr := s.store.ListSubscriptionSnapshots(r.Context(), u.ID); lerr == nil {
+				var matchedKey string
+				matchCount := 0
+				for _, sn := range snaps {
+					if sn.Provider != "opencode" || !strings.HasPrefix(sn.AccountKey, "ws:") {
+						continue
+					}
+					found := sn.HostID == hid
+					if !found {
+						for _, h := range sn.Hosts {
+							if h.HostID == hid {
+								found = true
+								break
+							}
+						}
+					}
+					if found {
+						matchedKey = sn.AccountKey
+						matchCount++
+					}
+				}
+				if matchCount == 1 {
+					updated, err = s.store.SetSubscriptionHidden(r.Context(), u.ID, req.Provider, matchedKey, req.Hidden)
+				}
+			}
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "subscription not found")
+		return
+	}
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	action := "subscription.unhide"
+	if req.Hidden {
+		action = "subscription.hide"
+	}
+	s.audit(r, action, updated.HostName, map[string]any{
+		"provider": updated.Provider,
+		"account":  updated.AccountKey,
+	})
+	now := s.subscriptionNow().Unix()
+	writeJSON(w, http.StatusOK, subscriptionHiddenResponse{
+		Item:       s.subscriptionItemOf(updated, u.ID, now),
+		ServerTime: now,
 	})
 }
 
@@ -1071,7 +1353,7 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 					if strings.HasPrefix(req.AccountKey, "host:") && accKey != req.AccountKey && s.store != nil {
 						rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 						_, _, _, _ = s.store.TryClaimSubscriptionRefresh(rctx, sess.OwnerID, "devin", accKey, cooldownSec)
-						_ = s.store.DeleteSubscriptionSnapshot(rctx, sess.OwnerID, "devin", req.AccountKey)
+						_ = s.store.PromoteSubscriptionPlaceholder(rctx, sess.OwnerID, "devin", req.AccountKey, accKey)
 						rcancel()
 					}
 					return q, accKey, nil
@@ -1124,6 +1406,10 @@ func (s *Server) apiRefreshSubscription(w http.ResponseWriter, r *http.Request) 
 				rcancel()
 			}
 			writeError(w, http.StatusConflict, "account_changed", "another account is currently signed in on this host")
+			return
+		}
+		if errors.Is(refreshErr, errSubscriptionSignedOut) {
+			writeError(w, http.StatusConflict, "signed_out", "this subscription is signed out on the host")
 			return
 		}
 		if errors.Is(refreshErr, errOpenCodeNotRunning) {
@@ -1254,6 +1540,14 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 		if err != nil {
 			return "", false, err
 		}
+		if !signedIn && accUUID == "" && s.checkClaudeSignedOut(ctx, sess) {
+			if s.store != nil {
+				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.store.PruneSubscriptionHost(pctx, sess.OwnerID, "claude", sess.HostID)
+				pcancel()
+			}
+			return "", false, errSubscriptionSignedOut
+		}
 		if !accountMatches(accUUID, signedIn) {
 			recordOtherAccount(q, accUUID, signedIn)
 			return "", false, errSubscriptionAccountChanged
@@ -1278,6 +1572,14 @@ func (s *Server) refreshSubscriptionOnSession(ctx context.Context, sess *term.Se
 				return "", false, err2
 			}
 			q, accUUID, signedIn = q2, acc2, signedIn2
+		}
+		if !signedIn && accUUID == "" && s.checkClaudeSignedOut(ctx, sess) {
+			if s.store != nil {
+				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.store.PruneSubscriptionHost(pctx, sess.OwnerID, "claude", sess.HostID)
+				pcancel()
+			}
+			return "", false, errSubscriptionSignedOut
 		}
 		if !accountMatches(accUUID, signedIn) {
 			recordOtherAccount(q, accUUID, signedIn)

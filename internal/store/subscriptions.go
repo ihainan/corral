@@ -31,8 +31,10 @@ type SubscriptionSnapshot struct {
 	Hosts         []SubscriptionHost `json:"hosts"`
 	QuotaJSON     json.RawMessage    `json:"quota"`
 	UpdatedAt     int64              `json:"updated_at"`
-	SeenAt        int64              `json:"seen_at"`
-	LastRefreshAt int64              `json:"last_refresh_at,omitempty"`
+	SeenAt          int64              `json:"seen_at"`
+	LastRefreshAt   int64              `json:"last_refresh_at,omitempty"`
+	HiddenAt        int64              `json:"hidden_at,omitempty"`
+	HiddenUpdatedAt int64              `json:"hidden_updated_at,omitempty"`
 }
 
 func mergeSubscriptionHosts(existing []SubscriptionHost, hostID int64, hostName string, seenAt int64) []SubscriptionHost {
@@ -123,6 +125,31 @@ func (s *Store) UpsertSubscriptionSnapshot(ctx context.Context, in SubscriptionS
 		return err
 	}
 	defer tx.Rollback()
+
+	if in.Provider == "codex" && in.HostID > 0 {
+		var signedOutAt int64
+		qerr := tx.QueryRowContext(ctx,
+			`SELECT signed_out_at FROM subscription_host_cooldowns
+			 WHERE owner_id = ? AND host_id = ? AND provider = 'codex'`,
+			in.OwnerID, in.HostID,
+		).Scan(&signedOutAt)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return qerr
+		}
+		if signedOutAt > 0 {
+			if updatedAt <= signedOutAt {
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE subscription_host_cooldowns
+				 SET signed_out_at = 0
+				 WHERE owner_id = ? AND host_id = ? AND provider = 'codex'`,
+				in.OwnerID, in.HostID,
+			); err != nil {
+				return err
+			}
+		}
+	}
 
 	var (
 		exLabel, exPlan, exHostName, exHostsJSON, exQuotaJSON string
@@ -350,7 +377,7 @@ func scanSubscriptionSnapshot(row interface{ Scan(...any) error }) (*Subscriptio
 	if err := row.Scan(
 		&sn.OwnerID, &sn.Provider, &sn.AccountKey, &sn.AccountLabel, &sn.Plan,
 		&sn.HostID, &sn.HostName, &hostsJSON, &quotaJSON,
-		&sn.UpdatedAt, &sn.SeenAt, &sn.LastRefreshAt,
+		&sn.UpdatedAt, &sn.SeenAt, &sn.LastRefreshAt, &sn.HiddenAt, &sn.HiddenUpdatedAt,
 	); err != nil {
 		return nil, notFound(err)
 	}
@@ -371,7 +398,7 @@ func scanSubscriptionSnapshot(row interface{ Scan(...any) error }) (*Subscriptio
 // newest updated_at first.
 func (s *Store) ListSubscriptionSnapshots(ctx context.Context, ownerID int64) ([]*SubscriptionSnapshot, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT owner_id, provider, account_key, account_label, plan, host_id, host_name, hosts_json, quota_json, updated_at, seen_at, last_refresh_at
+		`SELECT owner_id, provider, account_key, account_label, plan, host_id, host_name, hosts_json, quota_json, updated_at, seen_at, last_refresh_at, hidden_at, hidden_updated_at
 		 FROM subscription_snapshots
 		 WHERE owner_id = ?
 		 ORDER BY updated_at DESC, provider ASC, account_key ASC`,
@@ -395,11 +422,292 @@ func (s *Store) ListSubscriptionSnapshots(ctx context.Context, ownerID int64) ([
 // GetSubscriptionSnapshot returns a single snapshot owned by ownerID.
 func (s *Store) GetSubscriptionSnapshot(ctx context.Context, ownerID int64, provider, accountKey string) (*SubscriptionSnapshot, error) {
 	return scanSubscriptionSnapshot(s.db.QueryRowContext(ctx,
-		`SELECT owner_id, provider, account_key, account_label, plan, host_id, host_name, hosts_json, quota_json, updated_at, seen_at, last_refresh_at
+		`SELECT owner_id, provider, account_key, account_label, plan, host_id, host_name, hosts_json, quota_json, updated_at, seen_at, last_refresh_at, hidden_at, hidden_updated_at
 		 FROM subscription_snapshots
 		 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
 		ownerID, provider, accountKey,
 	))
+}
+
+// SetSubscriptionHidden updates the hidden_at timestamp and strictly monotonic
+// hidden_updated_at revision for a single snapshot owned by ownerID (hidden_at
+// is unix seconds when hidden, 0 when visible) and returns the updated row, or
+// ErrNotFound if no matching row exists.
+func (s *Store) SetSubscriptionHidden(ctx context.Context, ownerID int64, provider, accountKey string, hidden bool) (*SubscriptionSnapshot, error) {
+	if ownerID <= 0 || provider == "" || accountKey == "" {
+		return nil, ErrNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var prevHiddenUpdatedAt int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT hidden_updated_at FROM subscription_snapshots
+		 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+		ownerID, provider, accountKey,
+	).Scan(&prevHiddenUpdatedAt)
+	if err != nil {
+		return nil, notFound(err)
+	}
+
+	now := s.unix()
+	var hiddenAt int64
+	if hidden {
+		hiddenAt = now
+	}
+	nextRev := now
+	if prevHiddenUpdatedAt+1 > nextRev {
+		nextRev = prevHiddenUpdatedAt + 1
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE subscription_snapshots
+		 SET hidden_at = ?, hidden_updated_at = ?
+		 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+		hiddenAt, nextRev, ownerID, provider, accountKey,
+	); err != nil {
+		return nil, err
+	}
+	sn, err := scanSubscriptionSnapshot(tx.QueryRowContext(ctx,
+		`SELECT owner_id, provider, account_key, account_label, plan, host_id, host_name, hosts_json, quota_json, updated_at, seen_at, last_refresh_at, hidden_at, hidden_updated_at
+		 FROM subscription_snapshots
+		 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+		ownerID, provider, accountKey,
+	))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return sn, nil
+}
+
+// PromoteSubscriptionPlaceholder atomically migrates any newer hide/unhide
+// state from a host:<id> placeholder row onto the promoted account row and
+// deletes the placeholder. If the target row already has an equally new or
+// newer hidden_updated_at revision, its hidden state is preserved.
+func (s *Store) PromoteSubscriptionPlaceholder(ctx context.Context, ownerID int64, provider, fromKey, toKey string) error {
+	if ownerID <= 0 || provider == "" || fromKey == "" || toKey == "" || fromKey == toKey {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var fromHiddenAt, fromHiddenUpdatedAt int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT hidden_at, hidden_updated_at FROM subscription_snapshots
+		 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+		ownerID, provider, fromKey,
+	).Scan(&fromHiddenAt, &fromHiddenUpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	var toHiddenAt, toHiddenUpdatedAt int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT hidden_at, hidden_updated_at FROM subscription_snapshots
+		 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+		ownerID, provider, toKey,
+	).Scan(&toHiddenAt, &toHiddenUpdatedAt)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		shouldCopy := fromHiddenUpdatedAt > toHiddenUpdatedAt ||
+			(fromHiddenUpdatedAt == 0 && toHiddenUpdatedAt == 0 && fromHiddenAt > 0 && toHiddenAt == 0)
+		if shouldCopy {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE subscription_snapshots
+				 SET hidden_at = ?, hidden_updated_at = ?
+				 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+				fromHiddenAt, fromHiddenUpdatedAt, ownerID, provider, toKey,
+			); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM subscription_snapshots
+		 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+		ownerID, provider, fromKey,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func pruneSubscriptionHostTx(ctx context.Context, tx *sql.Tx, ownerID int64, provider string, hostID int64) (maxUpdatedAt int64, changed bool, err error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT account_key, host_id, host_name, hosts_json, updated_at
+		 FROM subscription_snapshots
+		 WHERE owner_id = ? AND provider = ?`,
+		ownerID, provider,
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	type rowRec struct {
+		accountKey string
+		hostID     int64
+		hostName   string
+		hostsJSON  string
+		updatedAt  int64
+	}
+	var recs []rowRec
+	for rows.Next() {
+		var r rowRec
+		if serr := rows.Scan(&r.accountKey, &r.hostID, &r.hostName, &r.hostsJSON, &r.updatedAt); serr != nil {
+			rows.Close()
+			return 0, false, serr
+		}
+		recs = append(recs, r)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		rows.Close()
+		return 0, false, rerr
+	}
+	rows.Close()
+
+	for _, rec := range recs {
+		var hosts []SubscriptionHost
+		if rec.hostsJSON != "" {
+			_ = json.Unmarshal([]byte(rec.hostsJSON), &hosts)
+		}
+		references := rec.hostID == hostID
+		remaining := make([]SubscriptionHost, 0, len(hosts))
+		for _, h := range hosts {
+			if h.HostID == hostID {
+				references = true
+				continue
+			}
+			remaining = append(remaining, h)
+		}
+		if !references {
+			continue
+		}
+		if rec.updatedAt > maxUpdatedAt {
+			maxUpdatedAt = rec.updatedAt
+		}
+		if len(remaining) == 0 && rec.hostID > 0 && rec.hostID != hostID {
+			remaining = append(remaining, SubscriptionHost{HostID: rec.hostID, HostName: rec.hostName})
+		}
+		if len(remaining) == 0 {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM subscription_snapshots
+				 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+				ownerID, provider, rec.accountKey,
+			); err != nil {
+				return 0, false, err
+			}
+			changed = true
+			continue
+		}
+		hostsBytes, err := json.Marshal(remaining)
+		if err != nil {
+			return 0, false, err
+		}
+		newHostID, newHostName := rec.hostID, rec.hostName
+		if newHostID == hostID {
+			newHostID = remaining[0].HostID
+			newHostName = remaining[0].HostName
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE subscription_snapshots
+			 SET host_id = ?, host_name = ?, hosts_json = ?
+			 WHERE owner_id = ? AND provider = ? AND account_key = ?`,
+			newHostID, newHostName, string(hostsBytes), ownerID, provider, rec.accountKey,
+		); err != nil {
+			return 0, false, err
+		}
+		changed = true
+	}
+	return maxUpdatedAt, changed, nil
+}
+
+// PruneSubscriptionHost removes hostID from all subscription_snapshots rows for
+// (ownerID, provider). Rows with no remaining hosts are deleted; rows that
+// remain associated with other hosts keep those hosts and promote the first
+// remaining host when hostID was the primary host.
+func (s *Store) PruneSubscriptionHost(ctx context.Context, ownerID int64, provider string, hostID int64) (bool, error) {
+	if ownerID <= 0 || provider == "" || hostID <= 0 {
+		return false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	_, changed, err := pruneSubscriptionHostTx(ctx, tx, ownerID, provider, hostID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
+// PruneCodexHostOnSignOut atomically records the sign-out watermark
+// max(nowUnix, maxUpdatedAt, prevSignedOutAt) for (ownerID, hostID, "codex")
+// and prunes all Codex snapshots referencing hostID in a single SQLite
+// transaction so concurrent historical rollout upserts cannot resurrect them.
+func (s *Store) PruneCodexHostOnSignOut(ctx context.Context, ownerID, hostID, nowUnix int64) (int64, bool, error) {
+	if ownerID <= 0 || hostID <= 0 {
+		return 0, false, nil
+	}
+	if nowUnix <= 0 {
+		nowUnix = s.unix()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+
+	maxUpdatedAt, pruned, err := pruneSubscriptionHostTx(ctx, tx, ownerID, "codex", hostID)
+	if err != nil {
+		return 0, false, err
+	}
+	watermark := nowUnix
+	if maxUpdatedAt > watermark {
+		watermark = maxUpdatedAt
+	}
+	var prevWM int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT signed_out_at FROM subscription_host_cooldowns
+		 WHERE owner_id = ? AND host_id = ? AND provider = 'codex'`,
+		ownerID, hostID,
+	).Scan(&prevWM)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, err
+	}
+	if prevWM > watermark {
+		watermark = prevWM
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO subscription_host_cooldowns (owner_id, host_id, provider, last_refresh_at, signed_out_at)
+		 VALUES (?, ?, 'codex', 0, ?)
+		 ON CONFLICT(owner_id, host_id, provider) DO UPDATE SET signed_out_at = excluded.signed_out_at`,
+		ownerID, hostID, watermark,
+	); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return watermark, pruned, nil
 }
 
 // TryClaimSubscriptionRefresh enforces a per-account minimum cooldown (in
@@ -537,4 +845,41 @@ func (s *Store) GetSubscriptionHostRefreshAt(ctx context.Context, ownerID, hostI
 		return 0, nil
 	}
 	return last, err
+}
+
+// SetSubscriptionHostSignedOutAt persists the per-(owner, host, provider)
+// sign-out watermark in subscription_host_cooldowns while preserving any
+// existing last_refresh_at value.
+func (s *Store) SetSubscriptionHostSignedOutAt(ctx context.Context, ownerID, hostID int64, provider string, signedOutAt int64) error {
+	if ownerID <= 0 || hostID <= 0 || provider == "" {
+		return errors.New("host sign-out watermark requires owner, host and provider")
+	}
+	if signedOutAt < 0 {
+		signedOutAt = 0
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO subscription_host_cooldowns (owner_id, host_id, provider, last_refresh_at, signed_out_at)
+		 VALUES (?, ?, ?, 0, ?)
+		 ON CONFLICT(owner_id, host_id, provider) DO UPDATE SET signed_out_at = excluded.signed_out_at`,
+		ownerID, hostID, provider, signedOutAt,
+	)
+	return err
+}
+
+// GetSubscriptionHostSignedOutAt returns the persisted sign-out watermark
+// (unix seconds) for (owner, host, provider), or 0 if none is recorded.
+func (s *Store) GetSubscriptionHostSignedOutAt(ctx context.Context, ownerID, hostID int64, provider string) (int64, error) {
+	if ownerID <= 0 || hostID <= 0 || provider == "" {
+		return 0, nil
+	}
+	var ts int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT signed_out_at FROM subscription_host_cooldowns
+		 WHERE owner_id = ? AND host_id = ? AND provider = ?`,
+		ownerID, hostID, provider,
+	).Scan(&ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return ts, err
 }

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -473,7 +474,16 @@ case "$st" in
       ''|*[!0-9]*) exit 75 ;;
     esac
     [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || exit 75
-    exec timeout -k 5 30 opencode api experimental.usage.limits </dev/null 2>/dev/null
+    out=$(timeout -k 5 30 opencode api experimental.usage.limits </dev/null 2>/dev/null) || exit $?
+    printf '%s\n' "$out"
+    case "$out" in
+      *'"data":null'*|*'"data": null'*|*'"data" : null'*)
+        ig=$(timeout -k 5 10 opencode api integration.get opencode </dev/null 2>/dev/null || true)
+        if [ -n "$ig" ]; then
+          printf '%s\n%s\n' '===CORRAL_OPENCODE_INTEGRATION===' "$ig"
+        fi
+        ;;
+    esac
     ;;
   *) exit 75 ;;
 esac`
@@ -582,6 +592,259 @@ func quotaOfOpenCodeUsage(raw []byte, now time.Time) (q quotaInfo, wsKey string,
 		q.UpdatedAt = now.Unix()
 	}
 	return q, wsKey, true
+}
+
+const (
+	opencodeIntegrationMarker = "===CORRAL_OPENCODE_INTEGRATION==="
+	codexStatusSectionMarker  = "===CORRAL_CODEX_STATUS==="
+)
+
+func splitOpenCodeQuotaOutput(raw []byte) (usageJSON, integrationJSON []byte) {
+	if idx := bytes.Index(raw, []byte(opencodeIntegrationMarker)); idx >= 0 {
+		return bytes.TrimSpace(raw[:idx]), bytes.TrimSpace(raw[idx+len(opencodeIntegrationMarker):])
+	}
+	return bytes.TrimSpace(raw), nil
+}
+
+// isOpenCodeUsageDataNull returns true ONLY when `opencode api experimental.usage.limits`
+// returns a valid JSON object with an explicit `"data": null` field.
+func isOpenCodeUsageDataNull(raw []byte) bool {
+	var rawMap map[string]json.RawMessage
+	if json.Unmarshal(bytes.TrimSpace(raw), &rawMap) != nil {
+		return false
+	}
+	d, hasData := rawMap["data"]
+	if !hasData {
+		return false
+	}
+	return bytes.Equal(bytes.TrimSpace(d), []byte("null"))
+}
+
+// isOpenCodeIntegrationSignedOut returns true ONLY when `opencode api integration.get opencode`
+// returns valid non-secret integration metadata (`data.id == "opencode"` and `data.connections`
+// is a JSON array) with zero `method == "oauth"` connections remaining (either empty `[]` or
+// API-key/env-only without any saved OAuth credential). When an OAuth connection still exists
+// (user merely switched active connection to an API key/env/external credential without orgID)
+// or the output is missing/unparseable (e.g. older OpenCode CLI), it returns false.
+func isOpenCodeIntegrationSignedOut(raw []byte) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return false
+	}
+	var root struct {
+		Data *struct {
+			ID          string          `json:"id"`
+			Connections json.RawMessage `json:"connections"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &root) != nil || root.Data == nil || root.Data.ID != "opencode" {
+		return false
+	}
+	trimmedConns := bytes.TrimSpace(root.Data.Connections)
+	if len(trimmedConns) == 0 || trimmedConns[0] != '[' {
+		return false
+	}
+	var conns []struct {
+		Type   string `json:"type"`
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(trimmedConns, &conns) != nil {
+		return false
+	}
+	for _, c := range conns {
+		if strings.EqualFold(strings.TrimSpace(c.Method), "oauth") {
+			return false
+		}
+	}
+	return true
+}
+
+// isOpenCodeSignedOut returns true ONLY when `experimental.usage.limits`
+// explicitly returns `"data": null` AND `integration.get opencode` confirms no
+// saved OAuth connection remains on the host.
+func isOpenCodeSignedOut(raw []byte) bool {
+	usageOut, integrationOut := splitOpenCodeQuotaOutput(raw)
+	return isOpenCodeUsageDataNull(usageOut) && isOpenCodeIntegrationSignedOut(integrationOut)
+}
+
+// codexLogoutCheckCommand checks whether Codex CLI has been explicitly signed
+// out (or switched to an API key) across $HOME/.codex and any existing custom
+// CODEX_HOME directories observed in the current user's readable
+// /proc/[0-9]*/environ processes sharing the exact same $HOME (deduplicated,
+// capped at 8). Hosts with no existing Codex home directory exit 0 with empty
+// output so they never trigger pruning. Fixed script.
+func codexLogoutCheckCommand() string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+command -v codex >/dev/null 2>&1 || exit 0
+cd "$HOME" || exit 0
+nl=$(printf '\nx'); nl=${nl%x}
+dirs=
+count=0
+add_dir() {
+  d=${1%/}
+  [ -n "$d" ] || return 0
+  [ -d "$d" ] || return 0
+  case "$nl$dirs$nl" in
+    *"$nl$d$nl"*) return 0 ;;
+  esac
+  [ "$count" -lt 8 ] || return 0
+  if [ -n "$dirs" ]; then
+    dirs="$dirs$nl$d"
+  else
+    dirs=$d
+  fi
+  count=$((count + 1))
+}
+[ -d "$HOME/.codex" ] && add_dir "$HOME/.codex"
+if [ -d /proc ]; then
+  found=$(for e in /proc/[0-9]*/environ; do
+    [ -r "$e" ] || continue
+    tr '\0' '\001' <"$e" 2>/dev/null | awk -v want_home="$HOME" '
+      BEGIN { RS = "\001"; h = ""; c = "" }
+      /^HOME=/ { sub(/^HOME=/, ""); h = $0 }
+      /^CODEX_HOME=/ { sub(/^CODEX_HOME=/, ""); c = $0 }
+      END { if (h == want_home && c != "") print c }
+    '
+  done)
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    add_dir "$line"
+    [ "$count" -lt 8 ] || break
+  done <<EOF
+$found
+EOF
+fi
+[ "$count" -gt 0 ] || exit 0
+while IFS= read -r dir; do
+  [ -n "$dir" ] || continue
+  printf '%s\n' '` + codexStatusSectionMarker + `'
+  CODEX_HOME="$dir" codex login status </dev/null 2>&1 || true
+done <<EOF
+$dirs
+EOF`
+	return "sh -c " + sshx.QuoteShell(script)
+}
+
+func isCodexSingleStatusSignedOut(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "Logged in using ChatGPT") {
+		return false
+	}
+	return strings.Contains(s, "Not logged in") || strings.Contains(s, "Logged in using an API key")
+}
+
+// isCodexExplicitlySignedOut returns true ONLY when at least one candidate
+// CODEX_HOME was checked and EVERY checked status explicitly reports
+// "Not logged in" or "Logged in using an API key" (and none reports
+// "Logged in using ChatGPT" or empty/unrecognized output).
+func isCodexExplicitlySignedOut(raw []byte) bool {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return false
+	}
+	if !strings.Contains(s, codexStatusSectionMarker) {
+		return isCodexSingleStatusSignedOut(s)
+	}
+	parts := strings.Split(s, codexStatusSectionMarker)
+	checked := 0
+	for _, part := range parts[1:] {
+		checked++
+		if !isCodexSingleStatusSignedOut(part) {
+			return false
+		}
+	}
+	return checked > 0
+}
+
+func (s *Server) checkCodexSignedOut(ctx context.Context, sess *term.Session) bool {
+	if sess == nil || sess.State() != term.StateRunning || s.closed.Load() {
+		return false
+	}
+	res, err := sshx.Exec(ctx, sess.Client(), codexLogoutCheckCommand(), claudeAuthStatusMax, sshx.ExecOptions{})
+	if err != nil {
+		var exitErr *sshx.ExitError
+		if !errors.As(err, &exitErr) {
+			return false
+		}
+	}
+	return isCodexExplicitlySignedOut(res.Out)
+}
+
+const (
+	subscriptionAuthSweepEvery   = 60 * time.Second
+	subscriptionAuthSweepTimeout = 10 * time.Second
+)
+
+type subAuthSweepFlight struct {
+	done chan struct{}
+}
+
+// subAuthSweepTracker runs lightweight 60-second throttled singleflight logout
+// checks per (owner, host) on Subscriptions page views.
+type subAuthSweepTracker struct {
+	mu      sync.Mutex
+	last    map[string]time.Time
+	flight  map[string]*subAuthSweepFlight
+	doneGen atomic.Uint64
+}
+
+func (t *subAuthSweepTracker) isInFlight(key string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.flight[key]
+	return ok
+}
+
+func (t *subAuthSweepTracker) startAsync(key string, now time.Time, run func(context.Context)) bool {
+	t.mu.Lock()
+	if _, ok := t.flight[key]; ok {
+		t.mu.Unlock()
+		return true
+	}
+	if last, ok := t.last[key]; ok && now.Sub(last) < subscriptionAuthSweepEvery {
+		t.mu.Unlock()
+		return false
+	}
+	if t.last == nil {
+		t.last = map[string]time.Time{}
+	}
+	if len(t.last) > 256 {
+		for k, ts := range t.last {
+			if now.Sub(ts) >= subscriptionAuthSweepEvery {
+				delete(t.last, k)
+			}
+		}
+	}
+	t.last[key] = now
+	if t.flight == nil {
+		t.flight = map[string]*subAuthSweepFlight{}
+	}
+	fl := &subAuthSweepFlight{done: make(chan struct{})}
+	t.flight[key] = fl
+	t.mu.Unlock()
+	go func() {
+		fctx, cancel := context.WithTimeout(context.Background(), subscriptionAuthSweepTimeout)
+		run(fctx)
+		cancel()
+		t.mu.Lock()
+		t.doneGen.Add(1)
+		delete(t.flight, key)
+		close(fl.done)
+		t.mu.Unlock()
+	}()
+	return true
+}
+
+func (t *subAuthSweepTracker) drain(key string) {
+	t.mu.Lock()
+	fl := t.flight[key]
+	t.mu.Unlock()
+	if fl != nil {
+		<-fl.done
+	}
 }
 
 // hostThrottle deduplicates passive host probes and SQLite host-seen writes.
@@ -941,7 +1204,30 @@ func (s *Server) fetchOpenCodeQuota(ctx context.Context, sess *term.Session, exp
 		}
 		return "", err
 	}
-	q, wsKey, ok := quotaOfOpenCodeUsage(res.Out, s.subscriptionNow())
+	usageOut, integrationOut := splitOpenCodeQuotaOutput(res.Out)
+	if isOpenCodeUsageDataNull(usageOut) {
+		if isOpenCodeIntegrationSignedOut(integrationOut) {
+			if s.store != nil {
+				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.store.PruneSubscriptionHost(pctx, sess.OwnerID, "opencode", sess.HostID)
+				pcancel()
+			}
+			return "", errSubscriptionSignedOut
+		}
+		// Either a saved OAuth connection still exists (user temporarily switched active
+		// connection to an API key / env / external credential without orgID) or older
+		// OpenCode CLI did not return integration metadata: never prune existing ws:* rows.
+		if strings.HasPrefix(expectedAccountKey, "host:") {
+			if s.store != nil {
+				pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = s.store.DeleteSubscriptionSnapshot(pctx, sess.OwnerID, "opencode", expectedAccountKey)
+				pcancel()
+			}
+			return "", errSubscriptionSignedOut
+		}
+		return "", errSubscriptionAccountChanged
+	}
+	q, wsKey, ok := quotaOfOpenCodeUsage(usageOut, s.subscriptionNow())
 	if !ok || !q.Known || wsKey == "" {
 		return "", errors.New("opencode go usage unavailable")
 	}
@@ -950,12 +1236,13 @@ func (s *Server) fetchOpenCodeQuota(ctx context.Context, sess *term.Session, exp
 	cooldownSec := int64(subscriptionRefreshCooldown / time.Second)
 
 	if strings.HasPrefix(expectedAccountKey, "host:") {
-		// Promote the unfetched host placeholder to the real workspace key.
+		// Promote the unfetched host placeholder to the real workspace key while
+		// preserving any hide/unhide state applied to the placeholder during refresh.
 		s.recordSubscriptionSnapshot(sess.OwnerID, "opencode", wsKey, label, sess.HostID, sess.HostName, q)
 		if s.store != nil {
 			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_, _, _, _ = s.store.TryClaimSubscriptionRefresh(rctx, sess.OwnerID, "opencode", wsKey, cooldownSec)
-			_ = s.store.DeleteSubscriptionSnapshot(rctx, sess.OwnerID, "opencode", expectedAccountKey)
+			_ = s.store.PromoteSubscriptionPlaceholder(rctx, sess.OwnerID, "opencode", expectedAccountKey, wsKey)
 			rcancel()
 		}
 		return wsKey, nil

@@ -434,6 +434,49 @@ DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_
 	return "sh -c " + sshx.QuoteShell(script)
 }
 
+// claudeLogoutCheckCommand runs Claude Code's public `claude auth status` ONLY
+// when ~/.claude.json or ~/.claude exists on the host and `claude` is installed.
+// Uninitialized hosts exit 0 with empty output so they never trigger pruning.
+// Fixed script.
+func claudeLogoutCheckCommand() string {
+	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+[ -f "$HOME/.claude.json" ] || [ -d "$HOME/.claude" ] || exit 0
+command -v claude >/dev/null 2>&1 || exit 0
+cd "$HOME" || exit 0
+DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 exec claude auth status </dev/null 2>/dev/null`
+	return "sh -c " + sshx.QuoteShell(script)
+}
+
+// isClaudeExplicitlySignedOut returns true ONLY when raw is valid JSON from
+// `claude auth status` containing a "loggedIn" field that explicitly indicates
+// Claude Code is logged out or not using a first-party subscription account.
+// Empty or invalid output returns false so offline/uninitialized hosts never prune.
+func isClaudeExplicitlySignedOut(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var doc struct {
+		LoggedIn    *bool  `json:"loggedIn"`
+		AuthMethod  string `json:"authMethod"`
+		APIProvider string `json:"apiProvider"`
+	}
+	if json.Unmarshal(trimmed, &doc) != nil || doc.LoggedIn == nil {
+		return false
+	}
+	if !*doc.LoggedIn {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(doc.AuthMethod)) {
+	case "none", "api_key", "anthropic_api_key", "bedrock", "vertex", "foundry":
+		return true
+	}
+	if p := strings.ToLower(strings.TrimSpace(doc.APIProvider)); p != "" && p != "firstparty" {
+		return true
+	}
+	return false
+}
+
 // claudePlanName maps subscriptionType and optional rateLimitTier from
 // `claude auth status` to Anthropic's official Claude plan names.
 func claudePlanName(subType, rateLimitTier string) string {
@@ -623,6 +666,20 @@ func (s *Server) fetchClaudeAuthInfo(ctx context.Context, sess *term.Session) (s
 	return plan, email, nil
 }
 
+func (s *Server) checkClaudeSignedOut(ctx context.Context, sess *term.Session) bool {
+	if sess == nil || sess.State() != term.StateRunning || s.closed.Load() {
+		return false
+	}
+	res, err := sshx.Exec(ctx, sess.Client(), claudeLogoutCheckCommand(), claudeAuthStatusMax, sshx.ExecOptions{})
+	if err != nil {
+		var exitErr *sshx.ExitError
+		if !errors.As(err, &exitErr) {
+			return false
+		}
+	}
+	return isClaudeExplicitlySignedOut(res.Out)
+}
+
 const (
 	agyQuotaEvery      = quotaEvery // 15 * time.Minute — minimum interval per account on a host (including failed attempts)
 	agyQuotaFetchLimit = 30 * time.Second
@@ -700,6 +757,16 @@ func (c *agyQuotaCache) nextAllowed(key string, now time.Time) time.Time {
 	return time.Time{}
 }
 
+// evict removes cached Antigravity quota and error state for key (e.g. after
+// detecting explicit sign-out on the host) while keeping rate-limit timestamps
+// so an open logged-out pane does not trigger repeated polls.
+func (c *agyQuotaCache) evict(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.cache, key)
+	delete(c.lastErr, key)
+}
+
 // reset clears in-memory cache and throttle timestamps (used in tests to
 // simulate a gateway restart while keeping on-host marker files intact).
 func (c *agyQuotaCache) reset() {
@@ -775,6 +842,12 @@ func (c *agyQuotaCache) startFetchLocked(
 			c.cache[key] = agyQuotaEntry{q: q, at: doneAt}
 			delete(c.lastErr, key)
 			fl.q = q
+			fl.nextAt = c.last[key].Add(agyQuotaEvery)
+		} else if errors.Is(err, errSubscriptionSignedOut) {
+			delete(c.cache, key)
+			delete(c.lastErr, key)
+			fl.q = quotaInfo{}
+			fl.err = err
 			fl.nextAt = c.last[key].Add(agyQuotaEvery)
 		} else if err != nil {
 			// Failed attempts still count toward the 15-minute per-host limit on
@@ -902,6 +975,12 @@ func agyQuotaCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 command -v agy >/dev/null 2>&1 || exit 127
 [ -d "$HOME/.gemini/antigravity-cli" ] || exit 0
+if [ -d "$HOME/.gemini/antigravity-cli/conversations" ] || [ -f "$HOME/.gemini/antigravity-cli/installation_id" ] || [ -d "$HOME/.gemini/antigravity-cli/brain" ]; then
+  if [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
+    printf 'signed_out\n'
+    exit 0
+  fi
+fi
 [ -d "$HOME" ] && [ -O "$HOME" ] && cd "$HOME" || exit 1
 ` + quotaSafeCacheSh + `_qdir_mk .cache && _qdir_mk .cache/corral || exit 1
 s=.cache/corral/agy-usage-asked
@@ -1197,6 +1276,15 @@ func (s *Server) fetchAgyQuotaHost(ctx context.Context, sess *term.Session) (quo
 	if hostLast, throttled := parseAgyThrottled(res.Out, now); throttled {
 		return quotaInfo{}, true, hostLast, nil
 	}
+	if bytes.Equal(bytes.TrimSpace(res.Out), []byte("signed_out")) {
+		if s.store != nil && sess.OwnerID > 0 && sess.HostID > 0 {
+			pctx, pcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = s.store.PruneSubscriptionHost(pctx, sess.OwnerID, "agy", sess.HostID)
+			pcancel()
+		}
+		s.agyQuota.evict(fmt.Sprintf("%d\x00%d", sess.OwnerID, sess.HostID))
+		return quotaInfo{}, false, time.Time{}, errSubscriptionSignedOut
+	}
 	if len(bytes.TrimSpace(res.Out)) == 0 {
 		// Host has no ~/.gemini/antigravity-cli (not signed in / never initialized).
 		return quotaInfo{}, false, time.Time{}, nil
@@ -1230,7 +1318,9 @@ func (s *Server) startAgyQuotaAsync(ctx context.Context, sess *term.Session) boo
 		q, throttled, hostLastRun, err := s.fetchAgyQuotaHost(fctx, sess)
 		accKey := fmt.Sprintf("host:%d", sess.HostID)
 		if err != nil {
-			if !errors.Is(err, context.Canceled) {
+			if errors.Is(err, errSubscriptionSignedOut) {
+				s.subRefreshErrors.clear(sess.OwnerID, "agy", accKey)
+			} else if !errors.Is(err, context.Canceled) {
 				s.subRefreshErrors.set(sess.OwnerID, "agy", accKey, "refresh_failed", s.subscriptionNow().Unix())
 			}
 		} else if q.Known {
@@ -1281,6 +1371,10 @@ func (s *Server) apiConversationQuota(w http.ResponseWriter, r *http.Request) {
 		q, _, _, err := s.readAgyQuotaOnDemand(ctx, sess, r)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
+				return
+			}
+			if errors.Is(err, errSubscriptionSignedOut) {
+				writeJSON(w, http.StatusOK, quotaInfo{})
 				return
 			}
 			if q.Known {
