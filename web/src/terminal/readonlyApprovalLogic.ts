@@ -73,7 +73,7 @@ export function shouldShowReadonlyApproval(
     return true
   }
   const kind = (agent ?? '').trim().toLowerCase()
-  if (kind === 'agy' || kind === 'antigravity' || kind === 'devin') {
+  if (kind === 'devin') {
     return true
   }
   return false

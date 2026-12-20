@@ -280,6 +280,7 @@ while True:
 	herdrBin := filepath.Join(dir, "herdr")
 	herdrScript := "#!/bin/sh\n" +
 		`if [ "$1" = pane ] && [ "$2" = read ]; then cat ` + screenFile + `; exit 0; fi` + "\n" +
+		`if [ "$1" = pane ] && [ "$2" = process-info ]; then printf '{}'; exit 0; fi` + "\n" +
 		`if [ "$1" = pane ] && [ "$2" = layout ]; then printf '{"ok":true,"result":{"type":"pane_layout","layout":{"panes":[{"pane_id":"p1","focused":true,"rect":{"x":0,"y":0,"width":40,"height":24}}]}}}'; exit 0; fi` + "\n" +
 		`if [ "$1" = pane ] && [ "$2" = get ]; then printf '{}'; exit 0; fi` + "\n" +
 		`printf '%s\n' "$*" >> ` + typedFile + "\n"
@@ -431,6 +432,7 @@ while True:
 	herdrBin := filepath.Join(dir, "herdr")
 	herdrScript := "#!/bin/sh\n" +
 		`if [ "$1" = pane ] && [ "$2" = read ]; then cat ` + screenFile + `; exit 0; fi` + "\n" +
+		`if [ "$1" = pane ] && [ "$2" = process-info ]; then printf '{}'; exit 0; fi` + "\n" +
 		`if [ "$1" = pane ] && [ "$2" = layout ]; then printf '{"ok":true,"result":{"type":"pane_layout","layout":{"panes":[{"pane_id":"p1","focused":true,"rect":{"x":0,"y":0,"width":40,"height":24}}]}}}'; exit 0; fi` + "\n" +
 		`if [ "$1" = pane ] && [ "$2" = get ]; then printf '{}'; exit 0; fi` + "\n" +
 		`printf '%s\n' "$*" >> ` + typedFile + "\n"
@@ -633,6 +635,9 @@ sf, nf, mf, lf = sys.argv[1:5]
 args = sys.argv[5:]
 if args[:2] == ["pane", "read"]:
     sys.stdout.write(open(sf).read())
+    sys.exit(0)
+if args[:2] == ["pane", "process-info"]:
+    sys.stdout.write('{}')
     sys.exit(0)
 if args[:2] == ["pane", "layout"]:
     sys.stdout.write('{"ok":true,"result":{"type":"pane_layout","layout":{"panes":[{"pane_id":"p1","focused":true,"rect":{"x":0,"y":0,"width":48,"height":24}}]}}}')

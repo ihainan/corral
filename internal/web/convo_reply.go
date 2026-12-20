@@ -79,7 +79,18 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath, sid, cwd string, pid, start int64, loc convoLocated, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	shown, joined, err := s.execConvoScreenJoined(ctx, sess, pane, socket, release)
+	var shown []byte
+	var joined string
+	var err error
+	if agent == "agy" && sess.CurrentPersistence() == "herdr" {
+		shown, err = s.execAgyPlainScreen(ctx, sess, pane, socket)
+		joined = string(shown)
+		if release != nil {
+			release()
+		}
+	} else {
+		shown, joined, err = s.execConvoScreenJoined(ctx, sess, pane, socket, release)
+	}
 	if err != nil {
 		if isPaneMovedExit(err) {
 			*outcome, *reason = "refused", "pane_moved"
@@ -99,7 +110,7 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 	// (Shown with the lines the terminal wrapped joined; its digest that of
 	// the screen as the host reads it before an answer's keys.)
 	_, digest, _ := screenOf(shown)
-	if agent != "claude" && agent != "codex" && agent != "opencode" {
+	if agent != "claude" && agent != "codex" && agent != "opencode" && agent != "agy" {
 		s.countdowns.remember(digest, shown)
 	}
 	text, _, cut := screenOf([]byte(joined))
@@ -114,11 +125,72 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	if agent == "claude" || agent == "codex" || agent == "opencode" {
+	if agent == "claude" || agent == "codex" || agent == "opencode" || agent == "agy" {
 		if !s.screenMatchV2On() {
 			resp["approval_readonly"] = true
 			resp["approval_readonly_reason"] = "screen_match_v2_disabled"
-			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			if agent == "agy" {
+				resp["approval_summary"] = s.readAgyReadonlySummary(ctx, sess, pane, logPath, sid, cwd, "")
+			} else {
+				resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		if agent == "agy" {
+			evalScreen := string(shown)
+			rd := convo.CheckDialogReady("agy", evalScreen)
+			degradeAgyReadonly := func(roReason string, rawLog []byte) {
+				resp["approval_readonly"] = true
+				resp["approval_readonly_reason"] = roReason
+				resp["approval_summary"] = s.agySummaryFromBytesOrRead(ctx, sess, pane, logPath, sid, cwd, "", rawLog)
+				s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, evalScreen)
+			}
+			if !rd.Ready {
+				if rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view" {
+					degradeAgyReadonly(strings.TrimPrefix(rd.Reason, "agy_"), nil)
+				} else {
+					resp["screen_not_ready"] = true
+					if rd.Reason != "" {
+						resp["screen_not_ready_reason"] = rd.Reason
+					}
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			s.countdowns.remember(digest, shown)
+			agySID := normalizeRealSID(sid)
+			if agySID == "" || strings.TrimSpace(logPath) == "" {
+				degradeAgyReadonly("missing_call_id", nil)
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			agyMatch, rawLog := s.resolveAgyCallV2WithFlushRetry(ctx, sess, agySID, logPath, evalScreen)
+			switch agyMatch.Status {
+			case convo.InstanceOK:
+				if agyMatch.CallID == "" {
+					degradeAgyReadonly("missing_call_id", rawLog)
+					break
+				}
+				if !s.confirmConvoScreenDigestUnchangedFor(ctx, sess, pane, socket, digest, "agy") {
+					resp["screen_not_ready"] = true
+					resp["screen_not_ready_reason"] = "screen_changed"
+					break
+				}
+				resp["instance_id"] = agyMatch.CallID
+				resp["instance_status"] = convo.InstanceOK
+				setAgyLogCommandFields(resp, agyMatch)
+				if warn := convo.ExtractAgySecurityWarning(evalScreen); warn != "" {
+					resp["security_warning"] = warn
+				}
+			case convo.InstanceAmbiguous:
+				degradeAgyReadonly("ambiguous_call_id", rawLog)
+			default:
+				degradeAgyReadonly("missing_call_id", rawLog)
+			}
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, http.StatusOK, resp)
 			return
@@ -582,6 +654,7 @@ func isReplyGate(gate string) bool {
 		strings.HasPrefix(gate, "creply:") ||
 		strings.HasPrefix(gate, "preply:") ||
 		strings.HasPrefix(gate, "oreply:") ||
+		strings.HasPrefix(gate, "areplyv2:") ||
 		strings.HasPrefix(gate, "areply:") ||
 		strings.HasPrefix(gate, "dreply:")
 }
@@ -725,6 +798,10 @@ var (
 // digest sandwich check so a stale screen capture is never paired with a
 // newer tool call written after the first capture.
 func (s *Server) confirmConvoScreenDigestUnchanged(ctx context.Context, sess *term.Session, pane, socket, wantDigest string) bool {
+	return s.confirmConvoScreenDigestUnchangedFor(ctx, sess, pane, socket, wantDigest, "")
+}
+
+func (s *Server) confirmConvoScreenDigestUnchangedFor(ctx context.Context, sess *term.Session, pane, socket, wantDigest, agent string) bool {
 	convoScreenReReadMu.RLock()
 	hook := convoScreenReReadHook
 	convoScreenReReadMu.RUnlock()
@@ -739,12 +816,96 @@ func (s *Server) confirmConvoScreenDigestUnchanged(ctx context.Context, sess *te
 	if sess == nil || sess.Client() == nil {
 		return true
 	}
-	afterShown, _, err := s.execConvoScreenJoined(ctx, sess, pane, socket, nil)
+	var afterShown []byte
+	var err error
+	if agent == "agy" && sess.CurrentPersistence() == "herdr" {
+		afterShown, err = s.execAgyPlainScreen(ctx, sess, pane, socket)
+	} else {
+		afterShown, _, err = s.execConvoScreenJoined(ctx, sess, pane, socket, nil)
+	}
 	if err != nil {
 		return false
 	}
 	_, afterDigest, _ := screenOf(afterShown)
 	return afterDigest == wantDigest
+}
+
+// resolveAgyCallV2WithFlushRetry reads transcript_full.jsonl tail and binds to
+// a ready agy dialog, retrying briefly (150ms + 300ms) ONLY when the screen is
+// already ready but PLANNER_RESPONSE has not yet flushed to disk.
+func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.Session, sid, logPath, rawScreen string) (convo.AgyInstanceMatch, []byte) {
+	scope := convo.AgyCallScope(sid, logPath)
+	raw, ok := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
+	var match convo.AgyInstanceMatch
+	if ok {
+		match, _ = convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+		if match.Status != convo.InstanceNotFound {
+			return match, raw
+		}
+	}
+	agyTranscriptHookMu.RLock()
+	delays := append([]time.Duration(nil), agyLogFlushRetryDelays...)
+	agyTranscriptHookMu.RUnlock()
+	for _, d := range delays {
+		if d > 0 {
+			tm := time.NewTimer(d)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return match, raw
+			case <-tm.C:
+			}
+		}
+		raw2, ok2 := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
+		if !ok2 {
+			continue
+		}
+		raw = raw2
+		match, _ = convo.ResolveAgyCallV2Scoped(raw, scope, rawScreen)
+		if match.Status != convo.InstanceNotFound {
+			return match, raw
+		}
+	}
+	return match, raw
+}
+
+func agyLogCommandKind(toolName string) string {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "bash", "run_command":
+		return "command"
+	case "edit", "write", "multiedit", "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "read", "read_file":
+		return "file"
+	default:
+		return ""
+	}
+}
+
+func setAgyLogCommandFields(resp map[string]any, match convo.AgyInstanceMatch) {
+	if match.ToolName != "" {
+		resp["log_tool_name"] = match.ToolName
+	}
+	if isQuestionToolName(match.ToolName) {
+		return
+	}
+	if match.Command != "" {
+		if kind := agyLogCommandKind(match.ToolName); kind != "" {
+			resp["log_command"] = match.Command
+			resp["log_command_kind"] = kind
+		} else {
+			resp["log_command"] = match.Command
+		}
+	}
+}
+
+func stripAgyDraftFromStepKey(step string) string {
+	if idx := strings.Index(step, "|draft="); idx >= 0 {
+		return step[:idx]
+	}
+	return step
+}
+
+func agyCompactDraftText(s string) string {
+	return strings.Join(strings.Fields(s), "")
 }
 
 func (s *Server) resolveClaudeCallV2Expanded(ctx context.Context, sess *term.Session, logPath, rawScreen, joinedScreen string) (convo.ClaudeInstanceMatch, convo.DialogReadiness, bool) {
@@ -927,7 +1088,15 @@ function is_submit_row(s,   t) {
   sub(/^[ \t]*(\||│)*[ \t]*((↑|↓)[ \t]*)?(❯|›|>|▶|→|●|◉)?([ \t]*(↑|↓))?[ \t]*/, "", t)
   sub(/[ \t]*(\||│)?[ \t]*$/, "", t)
   t = tolower(t)
-  return (t == "submit" || t == "next")
+  return (t == "submit" || t == "submit all" || t == "next")
+}
+function is_agy_writein_or_amend(s,   t) {
+  t = s
+  sub(/^[ \t]*(\||│)*[ \t]*/, "", t)
+  sub(/[ \t]*(\||│)?[ \t]*$/, "", t)
+  if (tolower(t) == "your answer:") return 1
+  if (t ~ /^(>|❯|›)([ \t].*)?$/ && get_num_row(s) == 0 && !is_submit_row(s)) return 1
+  return 0
 }
 function get_num_row(s,   t) {
   t = s
@@ -955,8 +1124,13 @@ function is_footer_or_decor(s,   t, tl) {
   t = trim(s)
   if (t == "") return 1
   if (t ~ /^(\||│|╭|╮|╰|╯|─|━|┌|┐|└|┘|├|┤|═|-)+$/) return 1
+  if (t ~ /^(─)+[ \t]+[0-9]+%.*(─)+$/) return 1
   tl = tolower(t)
-  if (tl ~ /(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend|enter|tab|space to toggle|arrow|notes|ctrl\+|shift\+tab|more line|more option|shortcuts|bypass permissions|accept-edits|accept edits|auto mode|plan mode)/) return 1
+  if (t ~ /^(●|◐|○|◌|▸|►|▶)[ \t]+(\[[0-9:]+\]|.*(running|working|queued|in progress))/) return 1
+  if (tl ~ /^(·[ \t]*)?[0-9]+[ \t]+(background[ \t]+tasks?|task\(s\))/) return 1
+  if (tl ~ /(^|[ \t]{2,})(auto|plan|default|accept-edits)[ \t]+·/) return 1
+  if (tl ~ /(press up to edit queued messages|alt\+m to send immediately)/) return 1
+  if (tl ~ /(esc|cancel|confirm|continue|navigate|select|skip|back|submit|amend|enter|tab|space to toggle|space toggle|arrow|notes|ctrl\+|shift\+tab|more line|more option|shortcuts|bypass permissions|accept-edits|accept edits|auto mode|plan mode)/) return 1
   if (t ~ /^(↑|↓|⏵|⏸)/) return 1
   return 0
 }
@@ -970,8 +1144,9 @@ END {
 
   end = n
   skipped = 0
-  while (end > 0 && skipped < 24) {
+  while (end > 0 && skipped < 36) {
     l = lines[end]
+    if (is_agy_writein_or_amend(l)) exit 1
     if (get_num_row(l) > 0 || is_submit_row(l)) break
     if (is_footer_or_decor(l)) {
       end--

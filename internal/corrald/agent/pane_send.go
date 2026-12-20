@@ -161,6 +161,7 @@ func ActionCapForGate(gate string) string {
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "oreply:"),
+		strings.HasPrefix(gate, "areplyv2:"),
 		strings.HasPrefix(gate, "areply:"),
 		strings.HasPrefix(gate, "dreply:"),
 		strings.HasPrefix(gate, "card:"):
@@ -269,6 +270,7 @@ type parsedGate struct {
 	cxplan           bool
 	oc               string
 	ocreply          bool
+	agyreply         bool
 	agy              string
 	dv               string
 	menuWant         string
@@ -314,6 +316,9 @@ func parseGate(raw string) parsedGate {
 	case strings.HasPrefix(g.gate, "dfree:"):
 		g.dv = strings.TrimPrefix(g.gate, "dfree:")
 		g.gate = "free"
+	case strings.HasPrefix(g.gate, "areplyv2:"):
+		g.agyreply = true
+		g.gate = "reply:" + strings.TrimPrefix(g.gate, "areplyv2:")
 	case strings.HasPrefix(g.gate, "areply:"),
 		strings.HasPrefix(g.gate, "dreply:"),
 		strings.HasPrefix(g.gate, "sem:"):
@@ -1308,7 +1313,7 @@ func (r *gatedRun) codexAppServerHoldsSID(ownh, sid string) (bool, error) {
 }
 
 func (r *gatedRun) waiting() {
-	if r.pg.ocreply {
+	if r.pg.ocreply || r.pg.agyreply {
 		r.st, r.wf = "waiting", "permission prompt"
 		return
 	}
@@ -1578,7 +1583,7 @@ func (r *gatedRun) checkInitialGate() int {
 		default:
 			return 9
 		}
-		raw, ok := r.readPlainScreen(false)
+		raw, ok := r.readPlainScreen(r.pg.agyreply || r.kind == "agy")
 		if !ok {
 			return 10
 		}
@@ -1650,6 +1655,13 @@ func (r *gatedRun) agyPaneCols() int {
 	if r.ps != nil && r.ps.herdr != nil && r.p.Socket != "" {
 		if w := r.ps.herdr.GetPaneCols(r.ctx, r.p.Socket, r.p.Pane); w >= 12 {
 			return w
+		}
+	}
+	if r.p.PID > 0 && r.ps != nil && r.ps.locator != nil && r.ps.locator.rd != nil {
+		if pid := int(r.p.PID); int64(pid) == r.p.PID {
+			if w := ptyColsForPIDFn(r.ps.locator.rd, r.ps.locator.uid, pid); w >= 12 {
+				return w
+			}
 		}
 	}
 	return 0
@@ -2325,6 +2337,9 @@ func (r *gatedRun) replyAgentKind() string {
 	if r.pg.ocreply {
 		return "opencode"
 	}
+	if r.pg.agyreply {
+		return "agy"
+	}
 	return "claude"
 }
 
@@ -2375,7 +2390,7 @@ func (r *gatedRun) replyCheckDigit(digit string) int {
 		}
 		return 3
 	}
-	raw, ok := r.readPlainScreen(false)
+	raw, ok := r.readPlainScreen(r.pg.agyreply || r.kind == "agy")
 	if !ok {
 		if r.paneMoved {
 			return exitTmuxPaneMoved
@@ -2398,7 +2413,7 @@ func (r *gatedRun) replyCheckDigit(digit string) int {
 		}
 	}
 	menu, mok := convo.ParseChoiceMenuFor(r.replyAgentKind(), string(raw))
-	if !mok {
+	if !mok || menu.Kind == "agy_ask_writein" {
 		return 21
 	}
 	wantNum, err := strconv.Atoi(digit)
@@ -2419,7 +2434,7 @@ func (r *gatedRun) replyCheckDigit(digit string) int {
 }
 
 func (r *gatedRun) replyCheckSame() int {
-	raw, ok := r.readPlainScreen(false)
+	raw, ok := r.readPlainScreen(r.pg.agyreply || r.kind == "agy")
 	if !ok || len(raw) == 0 {
 		if r.paneMoved {
 			return exitTmuxPaneMoved
@@ -2497,7 +2512,7 @@ func (r *gatedRun) runReplyKeys(sendOne func(context.Context, string) error) pro
 			if agentKind == "opencode" {
 				raw, ok = r.readANSIScreen(false)
 			} else {
-				raw, ok = r.readPlainScreen(false)
+				raw, ok = r.readPlainScreen(agentKind == "agy")
 			}
 			if !ok {
 				if r.paneMoved {

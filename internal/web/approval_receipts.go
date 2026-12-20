@@ -159,7 +159,7 @@ func receiptLabelForVerdict(verdict string) string {
 
 func isQuestionToolName(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "askuserquestion", "request_user_input", "question":
+	case "askuserquestion", "ask_question", "request_user_input", "question":
 		return true
 	default:
 		return false

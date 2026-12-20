@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/proto"
+	"github.com/ihainan/corral/internal/herdr"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
@@ -191,7 +193,85 @@ func (s *Server) readonlyApprovalPolicyWithIdentity(sess *term.Session, pane, ag
 	}
 	switch kind {
 	case "agy":
-		return true, "agy"
+		if s == nil || !s.screenMatchV2On() {
+			return true, "agy"
+		}
+		if sess != nil {
+			wantSID := normalizeRealSID(id.SID)
+			wantTerm := sanitizeTermID(id.TerminalID)
+			var hp herdr.Pane
+			hasHP := false
+			if sess.CurrentPersistence() == "herdr" && pane != "" {
+				hp, hasHP = s.herdrSocks.paneOf(sess.ID, pane)
+				if hasHP {
+					if hpAgent := canonicalAgentKind(hp.Agent); hpAgent != "" && hpAgent != "agy" {
+						return true, "evidence_conflict"
+					}
+					if hpTerm := sanitizeTermID(hp.TerminalID); hpTerm != "" {
+						if wantTerm != "" && wantTerm != hpTerm {
+							return true, "evidence_conflict"
+						}
+						wantTerm = hpTerm
+					}
+					if hpSID := normalizeRealSID(agentSession(hp)); hpSID != "" {
+						if wantSID != "" && wantSID != hpSID {
+							return true, "evidence_conflict"
+						}
+						wantSID = hpSID
+					}
+				}
+			}
+			if st := s.peekConvoStateForPane(sess, pane); st != nil {
+				st.mu.Lock()
+				stAgent := canonicalAgentKind(st.agent)
+				stSID := normalizeRealSID(st.sid)
+				var bindCopy convoBind
+				hasBind := st.bind != nil
+				if hasBind {
+					bindCopy = *st.bind
+					if stSID == "" {
+						stSID = normalizeRealSID(bindCopy.Session)
+					}
+				}
+				st.mu.Unlock()
+				if (stAgent != "" && stAgent != "agy") || (hasBind && bindCopy.Agent != "" && canonicalAgentKind(bindCopy.Agent) != "agy") {
+					return true, "evidence_conflict"
+				}
+				if pane != "" && hasBind && bindCopy.Pane != "" && bindCopy.Pane != pane {
+					return true, "evidence_conflict"
+				}
+				if wantSID != "" && stSID != "" && stSID != wantSID {
+					return true, "evidence_conflict"
+				}
+				if id.PID > 0 && hasBind && bindCopy.PID > 0 && (bindCopy.PID != id.PID || (id.Start > 0 && bindCopy.Start > 0 && bindCopy.Start != id.Start)) {
+					return true, "evidence_conflict"
+				}
+				if wantTerm != "" && hasBind && bindCopy.TerminalID != "" && sanitizeTermID(bindCopy.TerminalID) != wantTerm {
+					return true, "evidence_conflict"
+				}
+				if sess.CurrentPersistence() == "herdr" && pane != "" {
+					if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+						locSID := normalizeRealSID(loc.sid)
+						if (loc.agent != "" && canonicalAgentKind(loc.agent) != "agy") ||
+							(locSID != "" && ((wantSID != "" && locSID != wantSID) || (stSID != "" && locSID != stSID))) ||
+							(hasBind && loc.pid > 0 && bindCopy.PID > 0 && (loc.pid != bindCopy.PID || (loc.start > 0 && bindCopy.Start > 0 && loc.start != bindCopy.Start))) ||
+							(hasBind && loc.termID != "" && bindCopy.TerminalID != "" && sanitizeTermID(loc.termID) != sanitizeTermID(bindCopy.TerminalID)) {
+							return true, "evidence_conflict"
+						}
+					}
+				}
+			} else if sess.CurrentPersistence() == "herdr" && pane != "" {
+				if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+					locSID := normalizeRealSID(loc.sid)
+					if (loc.agent != "" && canonicalAgentKind(loc.agent) != "agy") ||
+						(locSID != "" && wantSID != "" && locSID != wantSID) ||
+						(wantTerm != "" && loc.termID != "" && sanitizeTermID(loc.termID) != wantTerm) {
+						return true, "evidence_conflict"
+					}
+				}
+			}
+		}
+		return false, ""
 	case "devin":
 		if sess != nil && pane != "" {
 			if st := s.peekConvoStateForPane(sess, pane); st != nil {
@@ -327,6 +407,170 @@ func agyReadonlyTailCommand(logPath string, tailBytes int) string {
 	return "sh -c " + sshx.QuoteShell(`[ -f "$1" ] && [ ! -L "$1" ] && [ ! -L "${1%/*}" ] && tail -c `+strconv.Itoa(tailBytes)+` "$1" 2>/dev/null; exit 0`) + " corral " + sshx.QuoteShell(logPath)
 }
 
+var (
+	agyTranscriptHookMu   sync.RWMutex
+	agyTranscriptTailHook func(ctx context.Context, sess *term.Session, logPath string) ([]byte, bool)
+	agyLogFlushRetryDelays = []time.Duration{150 * time.Millisecond, 300 * time.Millisecond}
+)
+
+// readAgyTranscriptTailBytes reads the last agyReadonlyTailBytes of an
+// Antigravity CLI transcript_full.jsonl file using the single reviewed
+// sshx.Exec call site (or agyTranscriptTailHook in tests).
+func (s *Server) readAgyTranscriptTailBytes(ctx context.Context, sess *term.Session, logPath string) ([]byte, bool) {
+	agyTranscriptHookMu.RLock()
+	hook := agyTranscriptTailHook
+	agyTranscriptHookMu.RUnlock()
+	if hook != nil {
+		return hook(ctx, sess, logPath)
+	}
+	logPath = strings.TrimSpace(logPath)
+	if logPath == "" || sess == nil || sess.Client() == nil {
+		return nil, false
+	}
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := sshx.Exec(tctx, sess.Client(), agyReadonlyTailCommand(logPath, agyReadonlyTailBytes), agyReadonlyTailBytes+64, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
+	if err != nil || len(bytes.TrimSpace(res.Out)) == 0 {
+		return nil, false
+	}
+	return res.Out, true
+}
+
+func agyReadonlySummaryFromBytes(raw []byte, cwd string) readonlyApprovalSummary {
+	empty := readonlyApprovalSummary{Complete: false, Source: "none"}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return empty
+	}
+	got := convo.ExtractAgyPendingApproval(raw)
+	if !got.Complete {
+		if len(got.Candidates) == 0 {
+			return empty
+		}
+		cands := make([]readonlyApprovalCandidate, 0, len(got.Candidates))
+		for _, c := range got.Candidates {
+			candCWD := c.CWD
+			if candCWD == "" {
+				candCWD = strings.TrimSpace(cwd)
+			}
+			cands = append(cands, readonlyApprovalCandidate{
+				ToolName: c.ToolName,
+				Command:  c.Command,
+				CWD:      candCWD,
+			})
+		}
+		return readonlyApprovalSummary{
+			Complete:   false,
+			Candidates: cands,
+			Source:     "agy_log",
+		}
+	}
+	if got.CWD == "" {
+		got.CWD = strings.TrimSpace(cwd)
+	}
+	return readonlyApprovalSummary{
+		Complete: true,
+		ToolName: got.ToolName,
+		Command:  got.Command,
+		CWD:      got.CWD,
+		Asks:     got.Asks,
+		Source:   "agy_log",
+	}
+}
+
+func (s *Server) agySummaryFromBytesOrRead(ctx context.Context, sess *term.Session, pane, logPath, sid, cwd, termID string, raw []byte) readonlyApprovalSummary {
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if sum := agyReadonlySummaryFromBytes(raw, cwd); sum.Complete || len(sum.Candidates) > 0 {
+			return sum
+		}
+	}
+	return s.readAgyReadonlySummary(ctx, sess, pane, logPath, sid, cwd, termID)
+}
+
+// resolveAgyHerdrBinding extracts verified Antigravity CLI session ID,
+// transcript_full.jsonl path, cwd, and bound process identity for (sess, pane)
+// from cached conversation/locate state, failing closed on conflicts.
+func (s *Server) resolveAgyHerdrBinding(sess *term.Session, pane string, hp herdr.Pane) (sid, logPath, cwd string, pid, start int64, ok bool) {
+	if s == nil || sess == nil || pane == "" {
+		return "", "", "", 0, 0, false
+	}
+	hpSID := normalizeRealSID(agentSession(hp))
+	hpTerm := sanitizeTermID(hp.TerminalID)
+	hpCWD := strings.TrimSpace(hp.WorkCwd())
+
+	var stSID, stLog, stCWD string
+	var stPID, stStart int64
+	if st := s.peekConvoStateForPane(sess, pane); st != nil {
+		st.mu.Lock()
+		stAgent := canonicalAgentKind(st.agent)
+		stLog = strings.TrimSpace(st.log)
+		stSID = normalizeRealSID(st.sid)
+		var bindCopy convoBind
+		hasBind := st.bind != nil
+		if hasBind {
+			bindCopy = *st.bind
+			if stSID == "" {
+				stSID = normalizeRealSID(bindCopy.Session)
+			}
+		}
+		st.mu.Unlock()
+		if (stAgent != "" && stAgent != "agy") || (hasBind && bindCopy.Agent != "" && canonicalAgentKind(bindCopy.Agent) != "agy") {
+			return "", "", "", 0, 0, false
+		}
+		if hasBind && hpTerm != "" && bindCopy.TerminalID != "" && sanitizeTermID(bindCopy.TerminalID) != hpTerm {
+			return "", "", "", 0, 0, false
+		}
+		if hasBind {
+			stCWD = strings.TrimSpace(bindCopy.cwd)
+			stPID = bindCopy.PID
+			stStart = bindCopy.Start
+		}
+	}
+	var locSID, locLog string
+	var locPID, locStart int64
+	if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+		if loc.agent != "" && canonicalAgentKind(loc.agent) != "agy" {
+			return "", "", "", 0, 0, false
+		}
+		if hpTerm != "" && loc.termID != "" && sanitizeTermID(loc.termID) != hpTerm {
+			return "", "", "", 0, 0, false
+		}
+		if stPID > 0 && loc.pid > 0 && (loc.pid != stPID || (stStart > 0 && loc.start > 0 && loc.start != stStart)) {
+			return "", "", "", 0, 0, false
+		}
+		locSID = normalizeRealSID(loc.sid)
+		locLog = strings.TrimSpace(loc.log)
+		locPID = loc.pid
+		locStart = loc.start
+	}
+	// Multi-source SID agreement check.
+	for _, cand := range []string{hpSID, stSID, locSID} {
+		if cand == "" {
+			continue
+		}
+		if sid == "" {
+			sid = cand
+		} else if sid != cand {
+			return "", "", "", 0, 0, false
+		}
+	}
+	logPath = stLog
+	if logPath == "" {
+		logPath = locLog
+	}
+	cwd = stCWD
+	if cwd == "" {
+		cwd = hpCWD
+	}
+	pid, start = stPID, stStart
+	if pid <= 0 {
+		pid, start = locPID, locStart
+	}
+	if sid == "" || logPath == "" {
+		return "", "", cwd, pid, start, false
+	}
+	return sid, logPath, cwd, pid, start, true
+}
+
 func (s *Server) readAgyReadonlySummary(ctx context.Context, sess *term.Session, pane, logPath, sid, cwd, termID string) readonlyApprovalSummary {
 	empty := readonlyApprovalSummary{Complete: false, Source: "none"}
 	if s == nil || sess == nil {
@@ -405,55 +649,19 @@ func (s *Server) readAgyReadonlySummary(ctx context.Context, sess *term.Session,
 				(wantTerm != "" && loc.termID != "" && sanitizeTermID(loc.termID) != wantTerm) {
 				return empty
 			}
+			if strings.TrimSpace(logPath) == "" {
+				logPath = strings.TrimSpace(loc.log)
+			}
 		}
 	}
 	if strings.TrimSpace(cwd) == "" {
 		cwd = hpCWD
 	}
-	logPath = strings.TrimSpace(logPath)
-	if logPath == "" || sess.Client() == nil {
+	raw, ok := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
+	if !ok {
 		return empty
 	}
-	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	res, err := sshx.Exec(tctx, sess.Client(), agyReadonlyTailCommand(logPath, agyReadonlyTailBytes), agyReadonlyTailBytes+64, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	if err != nil || len(bytes.TrimSpace(res.Out)) == 0 {
-		return empty
-	}
-	got := convo.ExtractAgyPendingApproval(res.Out)
-	if !got.Complete {
-		if len(got.Candidates) == 0 {
-			return empty
-		}
-		cands := make([]readonlyApprovalCandidate, 0, len(got.Candidates))
-		for _, c := range got.Candidates {
-			candCWD := c.CWD
-			if candCWD == "" {
-				candCWD = strings.TrimSpace(cwd)
-			}
-			cands = append(cands, readonlyApprovalCandidate{
-				ToolName: c.ToolName,
-				Command:  c.Command,
-				CWD:      candCWD,
-			})
-		}
-		return readonlyApprovalSummary{
-			Complete:   false,
-			Candidates: cands,
-			Source:     "agy_log",
-		}
-	}
-	if got.CWD == "" {
-		got.CWD = strings.TrimSpace(cwd)
-	}
-	return readonlyApprovalSummary{
-		Complete: true,
-		ToolName: got.ToolName,
-		Command:  got.Command,
-		CWD:      got.CWD,
-		Asks:     got.Asks,
-		Source:   "agy_log",
-	}
+	return agyReadonlySummaryFromBytes(raw, cwd)
 }
 
 // dvPendingToolQueryScript opens Devin CLI's sessions.db strictly read-only

@@ -6435,11 +6435,12 @@ esac
 # box present, non-empty, and unchanged; "amode": input box present for
 # Shift+Tab / Enter; "areply:*" is disabled — approvals must be handled in the
 # terminal.)
-agy=
+agy= agyreply=
 case $gate in
   afree:*) agy=${gate#afree:} gate=free ;;
   abox:*) agy=${gate#abox:} gate=abox ;;
   amode) agy=present gate=free ;;
+  areplyv2:*) agyreply=1 gate=reply:${gate#areplyv2:} ;;
   areply:*) exit 28 ;;
 esac
 # ("dfree:<sha256>": a message to Devin — input box present and unchanged;
@@ -6830,7 +6831,7 @@ _agy_read_box() {
 }
 # (waiting: what the file says now, its status and what for.)
 waiting() {
-  if [ -n "$ocreply" ]; then
+  if [ -n "$ocreply" ] || [ -n "$agyreply" ]; then
     st=waiting wf="permission prompt"
     return 0
   fi
@@ -7606,6 +7607,8 @@ if [ -n "$gate" ]; then
     if [ "$mode" = tmux ]; then
       tmux_cap
       d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
+    elif [ -n "$agyreply" ] || [ "$kind" = agy ]; then
+      d=$(` + herdrTailSh(`"$p"`, false) + ` | steady_pipe | sha256sum)
     else d=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&- | steady_pipe | sha256sum); fi
     [ "${d%% *}" = "${gate#reply:}" ] || exit 10
     check_claude_inst ;;
@@ -7690,7 +7693,11 @@ reply_check_digit() {
     check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
   else
     lk=$(mktemp) || exit 21
-    HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 21; }
+    if [ -n "$agyreply" ] || [ "$kind" = agy ]; then
+      { ` + herdrTailSh(`"$p"`, false) + `; } >"$lk" || { rm -f "$lk"; lk=; exit 21; }
+    else
+      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 21; }
+    fi
   fi
   [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 21; }
   case $gate in
@@ -7716,7 +7723,11 @@ reply_check_same() {
     tmux_cap
   else
     lk=$(mktemp) || exit 10
-    HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 10; }
+    if [ -n "$agyreply" ] || [ "$kind" = agy ]; then
+      { ` + herdrTailSh(`"$p"`, false) + `; } >"$lk" || { rm -f "$lk"; lk=; exit 10; }
+    else
+      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 10; }
+    fi
   fi
   [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
   case $gate in
@@ -7936,7 +7947,7 @@ else
   screen
 fi`
 
-	isAgyGate := strings.HasPrefix(gate, "afree:") || strings.HasPrefix(gate, "abox:") || gate == "amode" || strings.HasPrefix(gate, "areply:")
+	isAgyGate := strings.HasPrefix(gate, "afree:") || strings.HasPrefix(gate, "abox:") || gate == "amode" || strings.HasPrefix(gate, "areply:") || strings.HasPrefix(gate, "areplyv2:")
 	subAgyBox, subAgyHasText, subAgyMeta := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe)
 	subOCBox, subDVBox, subDVSel, subCountdown := compactAwkPipe(ocBoxPipe), compactAwkPipe(devinBoxPipe), compactAwkPipe(devinApprovalSelectedPipe), compactAwkPipe(countdownPipe)
 	if gate != "" && !isAgyGate {
@@ -8954,7 +8965,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// to be another is not this conversation's.)
 	lookOnly := what == "suggest" && front != nil && front.agent == "codex"
 	if what == "reply" && front != nil && front.pid == b.PID && front.start == b.Start &&
-		(front.agent == "agy" || front.agent == "devin" || (front.agent == "opencode" && (!s.screenMatchV2On() || s.shouldRefuseOpenCodeHerdrReplyWithIdentity(sess, b.Pane, readonlyApprovalIdentity{
+		((front.agent == "agy" && (!s.screenMatchV2On() || b.InstanceID == "" || front.sid != b.Session)) || front.agent == "devin" || (front.agent == "opencode" && (!s.screenMatchV2On() || s.shouldRefuseOpenCodeHerdrReplyWithIdentity(sess, b.Pane, readonlyApprovalIdentity{
 			SID:   front.sid,
 			PID:   front.pid,
 			Start: front.start,
@@ -8992,8 +9003,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// (OpenCode's terminal, shown here as it is where a message to it was
 	// refused: its screen, and keys pressed there only on the screen shown —
 	// the "look" gate, whoever's the screen is.)
-	agyScreen := front.agent == "agy" && sess.CurrentPersistence() == "tmux" && what == "screen"
-	agyCommand := front.agent == "agy" && what == "command" && (text == "/compact" || text == "/clear" || strings.HasPrefix(text, "/rename "))
+	agyScreen := front.agent == "agy" && what == "screen" && (sess.CurrentPersistence() == "tmux" || s.screenMatchV2On())
+	agyReply := front.agent == "agy" && what == "reply" && s.screenMatchV2On()
+	agyCommand := front.agent == "agy" && what == "command" && (text == "/compact" || text == "/clear" || text == "/new" || strings.HasPrefix(text, "/rename "))
 	agyMode := front.agent == "agy" && what == "mode" && agyModes[b.Mode]
 	agyModel := front.agent == "agy" && (what == "models" || what == "model" || what == "effort")
 	agyLook := front.agent == "agy" && (what == "sent_missing" || what == "sent_enter" || what == "send_now" || what == "box_draft")
@@ -9010,12 +9022,12 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusConflict, "unsupported", "pi is read-only")
 		return
 	}
-	if what == "reply" && (front.agent == "agy" || front.agent == "devin" || (front.agent == "opencode" && !ocReply)) {
+	if what == "reply" && (front.agent == "devin" || (front.agent == "agy" && !agyReply) || (front.agent == "opencode" && !ocReply)) {
 		reason = errCodeApprovalTerminalOnly
 		writeApprovalTerminalOnly(w)
 		return
 	}
-	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !ocScreen && !ocReply && !agyScreen && !agyCommand && !agyMode && !agyModel && !agyLook && !devinScreen && !devinModel && !devinLook {
+	if (front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" || front.agent == "devin") && what != "send" && what != "interrupt" && !codexAnswer && !codexCommand && !codexModel && !codexLook && !ocLive && !ocMode && !ocModel && !ocScreen && !ocReply && !agyScreen && !agyReply && !agyCommand && !agyMode && !agyModel && !agyLook && !devinScreen && !devinModel && !devinLook {
 		reason = "unsupported"
 		writeError(w, http.StatusConflict, "unsupported", "not for this agent")
 		return
@@ -9258,7 +9270,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			writeApprovalTerminalOnly(w)
 			return
 		}
-		if front.agent == "claude" || front.agent == "codex" || front.agent == "opencode" {
+		if front.agent == "claude" || front.agent == "codex" || front.agent == "opencode" || front.agent == "agy" {
 			sid := normalizeRealSID(front.sid)
 			logPath := strings.TrimSpace(front.log)
 			cachedSem, hasSemCache := s.semScreens.get(semScreenKey(sess.ID, b.Pane, b.Digest))
@@ -9286,7 +9298,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				writeError(w, http.StatusBadRequest, "bad_request", "digit keys must be sent alone")
 				return
 			}
-			if answer != nil && time.Since(answer.at) < answeredFor {
+			if answer != nil && front.agent != "agy" && time.Since(answer.at) < answeredFor {
 				candState := ""
 				if front.agent == "codex" && hasCxCache {
 					candState = codexDedupStateHash(cachedCx.screen, b.Keys, text)
@@ -9304,6 +9316,8 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				var err error
 				if front.agent == "opencode" {
 					out, err = s.execConvoColorScreen(sctx, sess, b.Pane, socket)
+				} else if front.agent == "agy" && sess.CurrentPersistence() == "herdr" {
+					out, err = s.execAgyPlainScreen(sctx, sess, b.Pane, socket)
 				} else {
 					var res sshx.ExecResult
 					res, err = sshx.Exec(sctx, sess.Client(), convoScreenForSession(sess, b.Pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
@@ -9341,7 +9355,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 					cachedScreen = rawScr
 				}
 			}
-			if front.agent != "opencode" && s.corraldSupportsCallGate(sess) {
+			if front.agent != "opencode" && front.agent != "agy" && s.corraldSupportsCallGate(sess) {
 				if front.agent == "claude" && hasSemCache {
 					if cachedSem.sem != nil {
 						semExpected = cachedSem.sem
@@ -9647,6 +9661,44 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						writeApprovalTerminalOnly(w)
 						return
 					}
+				} else if front.agent == "agy" {
+					rawAgy, okAgy := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
+					if !okAgy {
+						ended.Done()
+						reason = "missing_call_id"
+						writeApprovalTerminalOnly(w)
+						return
+					}
+					agyChk, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(sid, logPath), wantCallID, liveStr)
+					switch agyChk.Status {
+					case convo.InstanceOK:
+						semInstanceID = wantCallID
+						semLogPath = logPath
+						semToolName = agyChk.ToolName
+						if agyChk.Command != "" && !isQuestionToolName(agyChk.ToolName) {
+							semCommand = agyChk.Command
+						}
+					case convo.InstanceAnswered:
+						ended.Done()
+						reason = "already_answered"
+						writeError(w, http.StatusConflict, "already_answered", "this prompt was already answered")
+						return
+					case convo.InstanceSuperseded:
+						ended.Done()
+						reason = "instance_changed"
+						writeError(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering")
+						return
+					case convo.InstanceAmbiguous:
+						ended.Done()
+						reason = "ambiguous_call_id"
+						writeApprovalTerminalOnly(w)
+						return
+					default:
+						ended.Done()
+						reason = "missing_call_id"
+						writeApprovalTerminalOnly(w)
+						return
+					}
 				} else if front.agent == "claude" {
 					if rd.Semantic == nil || rd.Semantic.TopClipped || strings.TrimSpace(rd.Semantic.AgentType) != "" {
 						ended.Done()
@@ -9757,6 +9809,20 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						writeError(w, http.StatusConflict, "menu_changed", "cursor is not on the custom input row; look again before answering")
 						return
 					}
+					if front.agent == "agy" {
+						if !(rd.AgyWriteInActive || (rd.Menu != nil && rd.Menu.Kind == "agy_ask_writein")) {
+							ended.Done()
+							reason = "menu_changed"
+							writeError(w, http.StatusConflict, "menu_changed", "free-text input is only supported while Write-in (Your answer:) is open; select an option or answer in the terminal")
+							return
+						}
+						if rd.Menu == nil || strings.TrimSpace(rd.Menu.OwnDraft) != "" {
+							ended.Done()
+							reason = "state_changed"
+							writeError(w, http.StatusConflict, "state_changed", "Your answer: already contains a draft in the terminal; clear or submit it in the terminal")
+							return
+						}
+					}
 				}
 				if !b.Fill && convo.KeysHaveOwnDraftClear(b.Keys) && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
 					ended.Done()
@@ -9856,6 +9922,16 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						return
 					}
 					gate = "oreply:" + plainLiveDigest
+				} else if front.agent == "agy" {
+					codexDedupState = convo.DialogStepKey("agy", rd) + "\x00" + codexDedupStateHash(liveStr, b.Keys, text)
+					if answer != nil && time.Since(answer.at) < answeredFor &&
+						(answer.repeats(b.Digest, s.dedupAgentSession(sid), wantCallID, codexDedupState) || answer.repeats(liveReplyDigest, s.dedupAgentSession(sid), wantCallID, codexDedupState)) {
+						ended.Done()
+						reason = "already_answered"
+						writeError(w, http.StatusConflict, "already_answered", "this screen was just answered; look again before answering")
+						return
+					}
+					gate = "areplyv2:" + liveDigest
 				} else if front.agent == "codex" {
 					codexDedupState = codexDedupStateHash(liveStr, b.Keys, text)
 					if answer != nil && time.Since(answer.at) < answeredFor &&
@@ -9880,11 +9956,13 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 				}
 				sshForceFallback = true
 				expectedAgent := front.agent
+				expectedSID := sid
 				expectedLogPath := logPath
 				expectedID := wantCallID
 				expectedStep := stepWant
 				expectedTarget := menuWant
 				expectedIsText := !b.Fill && text != ""
+				expectedText := text
 				expectedIsSpace := convo.KeysHaveSpace(b.Keys)
 				expectedBaseCursor := baseCursor
 				sshVerifyFinalWithReader = func(vctx context.Context, readScreen func(context.Context) ([]byte, error)) ([]byte, error) {
@@ -9978,8 +10056,15 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						if !finalRD.Ready {
 							return nil, &sshFinalRefusal{Status: 21, Reason: "screen_not_ready", Screen: finalRaw}
 						}
-						if expectedStep != "" && convo.DialogStepKey(expectedAgent, finalRD) != expectedStep {
-							return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+						if expectedStep != "" {
+							gotStep := convo.DialogStepKey(expectedAgent, finalRD)
+							if expectedAgent == "agy" && expectedIsText {
+								if stripAgyDraftFromStepKey(gotStep) != stripAgyDraftFromStepKey(expectedStep) {
+									return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+								}
+							} else if gotStep != expectedStep {
+								return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+							}
 						}
 						if expectedIsText {
 							if convo.ClassifyDialogKind(expectedAgent, finalRD) != convo.V2DialogQuestion {
@@ -9987,6 +10072,14 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 							}
 							if expectedAgent == "claude" && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
 								return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+							}
+							if expectedAgent == "agy" {
+								if !(finalRD.AgyWriteInActive || (finalRD.Menu != nil && finalRD.Menu.Kind == "agy_ask_writein")) {
+									return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
+								}
+								if finalRD.Menu == nil || agyCompactDraftText(finalRD.Menu.OwnDraft) != agyCompactDraftText(expectedText) {
+									return nil, &sshFinalRefusal{Status: 20, Reason: "state_changed", Screen: finalRaw}
+								}
 							}
 							if expectedAgent == "codex" && expectedTarget != "" {
 								if verr := convo.VerifyDialogEnterTarget("codex", finalRD, expectedTarget); verr != nil {
@@ -10000,6 +10093,47 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 									return nil, &sshFinalRefusal{Status: 20, Reason: "menu_changed", Screen: finalRaw}
 								}
 								return nil, &sshFinalRefusal{Status: 21, Reason: "menu_unreadable", Screen: finalRaw}
+							}
+						}
+						if expectedAgent == "agy" {
+							rawAgy, okAgy := s.readAgyTranscriptTailBytes(vctx, sess, expectedLogPath)
+							if !okAgy {
+								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
+							}
+							fAgy, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(expectedSID, expectedLogPath), expectedID, string(finalRaw))
+							curAfter := s.snapshotLogFileCursor(vctx, sess, expectedLogPath, 0)
+							if sess.Client() != nil {
+								if !curBefore.captured || !curAfter.captured {
+									if attempt == 0 {
+										continue
+									}
+									return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+								}
+								if !curBefore.mockMode && !curAfter.mockMode {
+									if curAfter.dev != curBefore.dev || curAfter.inode != curBefore.inode || curAfter.offset != curBefore.offset {
+										if attempt == 0 {
+											continue
+										}
+										return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+									}
+								} else if curAfter.offset != curBefore.offset {
+									if attempt == 0 {
+										continue
+									}
+									return nil, &sshFinalRefusal{Status: 10, Reason: "screen_changed", Screen: finalRaw}
+								}
+							}
+							switch fAgy.Status {
+							case convo.InstanceOK:
+								return finalRaw, nil
+							case convo.InstanceAnswered:
+								return nil, &sshFinalRefusal{Status: 10, Reason: "already_answered", Screen: finalRaw}
+							case convo.InstanceSuperseded:
+								return nil, &sshFinalRefusal{Status: 10, Reason: "instance_changed", Screen: finalRaw}
+							case convo.InstanceAmbiguous:
+								return nil, &sshFinalRefusal{Status: 11, Reason: "ambiguous_call_id", Screen: finalRaw}
+							default:
+								return nil, &sshFinalRefusal{Status: 11, Reason: "missing_call_id", Screen: finalRaw}
 							}
 						}
 						if expectedAgent == "claude" {
@@ -10895,8 +11029,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 						st.mu.Unlock()
 					}
 				}
-			} else if text == "/clear" {
+			} else if text == "/clear" || text == "/new" {
 				s.convos.clearAgyPaneSessionName(sess, b.Pane)
+				s.convoRelocNow(sess, b.Pane)
 			}
 		}
 		if what == "send" && b.Pane != "" {

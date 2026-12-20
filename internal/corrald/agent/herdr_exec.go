@@ -8,8 +8,12 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/proto"
@@ -172,28 +176,115 @@ func (e *HerdrExecutor) GetPaneTitle(ctx context.Context, sockPath, paneID strin
 	return "", false, nil
 }
 
-// GetPaneCols queries herdr pane.layout (preferred, matching real herdr's
-// layout rect width) and falls back to pane.get on a fresh connection when
-// pane.layout is unavailable or returns 0.
+type ttyWinsize struct {
+	Row    uint16
+	Col    uint16
+	Xpixel uint16
+	Ypixel uint16
+}
+
+func isTTYDevicePath(target string) bool {
+	return strings.HasPrefix(target, "/dev/pts/") || strings.HasPrefix(target, "/dev/tty")
+}
+
+// ptyColsForPIDFn is a package-level hook so unit tests can stub or observe
+// PTY TIOCGWINSZ lookup without weakening capReader boundaries.
+var ptyColsForPIDFn = ptyColsForPID
+
+// ptyColsForPID reads the real kernel PTY column width (TIOCGWINSZ) from
+// /proc/<pid>/fd/{0,1,2} for a process owned by uid. It verifies ownership and
+// symlink targets (/dev/pts/* or /dev/tty*) before opening non-blocking with
+// O_NOCTTY so FIFOs or regular files are never opened.
+func ptyColsForPID(rd *capReader, uid uint32, pid int) int {
+	if rd == nil || pid <= 0 {
+		return 0
+	}
+	assertDeclaredRead(proto.ReadProc)
+	procRoot := rd.procRoot
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	pidDir := filepath.Join(procRoot, strconv.Itoa(pid))
+	if !rd.ownedByUID(proto.ReadProc, pidDir, uid) {
+		return 0
+	}
+	for _, fdName := range []string{"0", "1", "2"} {
+		fdPath := filepath.Join(pidDir, "fd", fdName)
+		target, err := rd.readLink(proto.ReadProc, fdPath)
+		if err != nil || !isTTYDevicePath(target) {
+			continue
+		}
+		fd, err := syscall.Open(fdPath, syscall.O_RDONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			continue
+		}
+		var st syscall.Stat_t
+		fstatErr := syscall.Fstat(fd, &st)
+		var ws ttyWinsize
+		var errno syscall.Errno
+		if fstatErr == nil && st.Mode&syscall.S_IFMT == syscall.S_IFCHR {
+			_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.TIOCGWINSZ), uintptr(unsafe.Pointer(&ws)))
+		} else {
+			errno = syscall.ENOTTY
+		}
+		_ = syscall.Close(fd)
+		if errno == 0 && ws.Col >= 12 {
+			return int(ws.Col)
+		}
+	}
+	return 0
+}
+
+// GetPaneCols resolves a herdr pane's real PTY column width (>= 12, or 0).
+// Priority 1: query herdr pane.process_info for shell_pid and
+// foreground_processes[].pid and read kernel PTY TIOCGWINSZ on
+// /proc/<pid>/fd/{0,1,2} (never using pane.layout rect.width, which is the UI
+// outer box width and differs from the PTY column width).
+// Priority 2: fall back to a fresh pane.get connection only if an explicit
+// cols / size.cols >= 12 is returned; otherwise return 0.
 func (e *HerdrExecutor) GetPaneCols(ctx context.Context, sockPath, paneID string) int {
 	assertDeclaredRead(proto.ReadPaneScreenHerdr)
 	if c1, err := e.dial(ctx, sockPath); err == nil {
-		var layRes struct {
-			Layout *struct {
-				Panes []struct {
-					PaneID string `json:"pane_id"`
-					Rect   struct {
-						Width int `json:"width"`
-					} `json:"rect"`
-				} `json:"panes"`
-			} `json:"layout"`
+		var piRes struct {
+			ProcessInfo *struct {
+				ShellPID            int `json:"shell_pid"`
+				ForegroundProcesses []struct {
+					PID int `json:"pid"`
+				} `json:"foreground_processes"`
+			} `json:"process_info"`
+			ShellPID            int `json:"shell_pid"`
+			ForegroundProcesses []struct {
+				PID int `json:"pid"`
+			} `json:"foreground_processes"`
 		}
-		lerr := c1.CallWithin(ctx, e.callTimeoutDur(), "pane.layout", map[string]any{"pane_id": paneID}, &layRes)
+		perr := c1.CallWithin(ctx, e.callTimeoutDur(), "pane.process_info", map[string]any{"pane_id": paneID}, &piRes)
 		_ = c1.Close()
-		if lerr == nil && layRes.Layout != nil {
-			for _, lp := range layRes.Layout.Panes {
-				if lp.PaneID == paneID && lp.Rect.Width > 0 {
-					return lp.Rect.Width
+		if perr == nil && e.rd != nil {
+			var candPIDs []int
+			seen := make(map[int]struct{}, 4)
+			addPID := func(pid int) {
+				if pid <= 0 {
+					return
+				}
+				if _, ok := seen[pid]; ok {
+					return
+				}
+				seen[pid] = struct{}{}
+				candPIDs = append(candPIDs, pid)
+			}
+			if piRes.ProcessInfo != nil {
+				addPID(piRes.ProcessInfo.ShellPID)
+				for _, fp := range piRes.ProcessInfo.ForegroundProcesses {
+					addPID(fp.PID)
+				}
+			}
+			addPID(piRes.ShellPID)
+			for _, fp := range piRes.ForegroundProcesses {
+				addPID(fp.PID)
+			}
+			for _, pid := range candPIDs {
+				if w := ptyColsForPIDFn(e.rd, e.uid, pid); w >= 12 {
+					return w
 				}
 			}
 		}
@@ -221,17 +312,17 @@ func (e *HerdrExecutor) GetPaneCols(ctx context.Context, sockPath, paneID string
 		return 0
 	}
 	if res.Pane != nil {
-		if res.Pane.Cols > 0 {
+		if res.Pane.Cols >= 12 {
 			return res.Pane.Cols
 		}
-		if res.Pane.Size != nil && res.Pane.Size.Cols > 0 {
+		if res.Pane.Size != nil && res.Pane.Size.Cols >= 12 {
 			return res.Pane.Size.Cols
 		}
 	}
-	if res.Cols > 0 {
+	if res.Cols >= 12 {
 		return res.Cols
 	}
-	if res.Size != nil && res.Size.Cols > 0 {
+	if res.Size != nil && res.Size.Cols >= 12 {
 		return res.Size.Cols
 	}
 	return 0

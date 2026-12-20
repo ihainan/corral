@@ -174,11 +174,15 @@ const (
 	// non-interrupting draft clearing (agy_clear_draft), and shell-mode (!) /
 	// search-mode (:) Enter guards on afree:, abox:, and amode gates.
 	FeatureAgyPhase1 = "agy_phase1_box"
+	// FeatureAgyPhase2 indicates the daemon supports Antigravity CLI Phase 2
+	// areplyv2: approval/question send gates with ActiveItemsModel footer
+	// stripping and fail-closed Amend/Write-in checks.
+	FeatureAgyPhase2 = "agy_phase2"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

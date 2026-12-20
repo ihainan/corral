@@ -224,7 +224,14 @@ func (c *Conn) SendText(ctx context.Context, paneID, text string) error {
 
 // SendInput types text into paneID, then presses keys, via pane.send_input.
 func (c *Conn) SendInput(ctx context.Context, paneID, text string, keys []string) error {
-	return c.Call(ctx, "pane.send_input", map[string]any{"pane_id": paneID, "text": text, "keys": keys}, nil)
+	params := map[string]any{"pane_id": paneID}
+	if text != "" {
+		params["text"] = text
+	}
+	if len(keys) > 0 {
+		params["keys"] = keys
+	}
+	return c.Call(ctx, "pane.send_input", params, nil)
 }
 
 // ReadEvents reads raw newline-delimited event JSON frames until ctx ends or

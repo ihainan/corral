@@ -63,7 +63,7 @@ func TestNoIDPhaseAHerdrReplyRefusesAgyDevinAndOpenCodeStandalone(t *testing.T) 
 			screen:     agyAsk,
 			keys:       []string{"1"},
 			choice:     "Yes, run command",
-			wantReason: "agy",
+			wantReason: "missing_call_id",
 		},
 		{
 			name:       "devin_herdr",

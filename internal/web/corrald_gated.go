@@ -201,6 +201,7 @@ func gatedCapName(gate string) string {
 		strings.HasPrefix(gate, "creply:"),
 		strings.HasPrefix(gate, "preply:"),
 		strings.HasPrefix(gate, "oreply:"),
+		strings.HasPrefix(gate, "areplyv2:"),
 		strings.HasPrefix(gate, "areply:"),
 		strings.HasPrefix(gate, "dreply:"),
 		strings.HasPrefix(gate, "card:"):
@@ -323,7 +324,7 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	sshFallback := func() ([]byte, error) {
 		hasVerifyFinal := req.VerifyFinalScreen != nil || req.VerifyFinalScreenWithReader != nil
 		var hostInst claudeHostInstance
-		if hasVerifyFinal && !strings.EqualFold(req.Agent, "opencode") && (s.screenMatchV2On() || !strings.EqualFold(req.Agent, "codex")) {
+		if hasVerifyFinal && !strings.EqualFold(req.Agent, "opencode") && !strings.EqualFold(req.Agent, "agy") && (s.screenMatchV2On() || !strings.EqualFold(req.Agent, "codex")) {
 			if _, isSub := convo.ParseReleasedSubagentInstanceID(req.InstanceID); !isSub {
 				hostInst = claudeHostInstance{ID: req.InstanceID, LogPath: req.LogPath, V2: s.screenMatchV2On()}
 				if !hostInst.valid() {
@@ -425,6 +426,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					agentKind = "codex"
 				} else if strings.HasPrefix(req.Gate, "oreply:") {
 					agentKind = "opencode"
+				} else if strings.HasPrefix(req.Gate, "areplyv2:") {
+					agentKind = "agy"
 				}
 			}
 			readLiveScreen := func(pctx context.Context) (string, error) {
@@ -433,6 +436,8 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 					scrCmd := convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget)
 					if agentKind == "opencode" {
 						scrCmd = convoColorScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget)
+					} else if agentKind == "agy" && req.Mode == "herdr" {
+						scrCmd = agyScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget)
 					}
 					scrRes, serr := sshx.Exec(pctx, sess.Client(), scrCmd, 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
 					if serr != nil {
@@ -440,6 +445,10 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 							return nil, errPaneForbidden
 						}
 						return nil, convo.ErrMenuUnreadable
+					}
+					if agentKind == "agy" && req.Mode == "herdr" {
+						scr, _ := s.unwrapAndNoteAgyScreen(sess, req.Pane, scrRes.Out)
+						return scr, nil
 					}
 					return scrRes.Out, nil
 				}
@@ -1025,9 +1034,18 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 			}
 			readTextScreen := func(rctx context.Context) ([]byte, error) {
 				steps.Add(1)
-				scrRes, serr := sshx.Exec(ctx, sess.Client(), convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget), 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
+				scrCmd := convoScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget)
+				isAgyHerdr := (strings.EqualFold(req.Agent, "agy") || (req.Agent == "" && strings.HasPrefix(req.Gate, "areplyv2:"))) && req.Mode == "herdr"
+				if isAgyHerdr {
+					scrCmd = agyScreenCommandWithTmux(req.Mode, req.Pane, req.Socket, tmuxTarget)
+				}
+				scrRes, serr := sshx.Exec(rctx, sess.Client(), scrCmd, 512<<10, sshx.ExecOptions{Release: steps.Done, Interactive: true, AwaitSlot: req.AwaitSlot})
 				if serr != nil {
 					return nil, serr
+				}
+				if isAgyHerdr {
+					scr, _ := s.unwrapAndNoteAgyScreen(sess, req.Pane, scrRes.Out)
+					return scr, nil
 				}
 				return scrRes.Out, nil
 			}
@@ -1259,6 +1277,13 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 	if strings.HasPrefix(req.Gate, "afree:") || strings.HasPrefix(req.Gate, "abox:") || req.Gate == "amode" {
 		hello := cl.LastHello()
 		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase1) {
+			return sshFallback()
+		}
+	}
+
+	if strings.HasPrefix(req.Gate, "areplyv2:") {
+		hello := cl.LastHello()
+		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase2) {
 			return sshFallback()
 		}
 	}
