@@ -91,11 +91,6 @@ func agyRawAndTrimmedLines(rawScreen string) (rawLines, trimmed []string) {
 	return rawLines, trimmed
 }
 
-func agyCleanLines(rawScreen string) []string {
-	_, trimmed := agyRawAndTrimmedLines(rawScreen)
-	return trimmed
-}
-
 func agyHasExpandedView(lines []string) bool {
 	start := len(lines) - 50
 	if start < 0 {
