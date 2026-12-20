@@ -23,6 +23,8 @@ export const NOTHING_PRESSED: readonly string[] = [
   'forbidden',
   'subagent_view',
   'other_view',
+  'workspace_trust',
+  'auth_required',
   'no_input',
   'box_draft',
   'screen_changed',

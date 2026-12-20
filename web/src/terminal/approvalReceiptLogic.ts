@@ -150,7 +150,7 @@ export interface AuthoritativeCommandResult {
   fromLog: boolean
 }
 
-const FILE_EDIT_TOOLS = /^(?:Edit|MultiEdit|Write|NotebookEdit)$/i
+const FILE_EDIT_TOOLS = /^(?:Edit|MultiEdit|Write|NotebookEdit|edit_file|write_file|replace_file_content|multi_replace_file_content)$/i
 const RUN_COMMAND_TOOLS = /^(?:Bash|exec|exec_command|run_command|shell)$/i
 
 function isFileEditApproval(kind?: string, toolName?: string): boolean {
@@ -178,8 +178,8 @@ export function resolveAuthoritativeCommand(input: AuthoritativeCommandInput): A
       }
     }
     // Only replace the body when the server bound a command execution payload
-    // (either kind === 'run' or Codex log_command where kind is omitted).
-    if (!input.screenLogCommandKind || input.screenLogCommandKind === 'run') {
+    // (either kind === 'run' / 'command' or Codex log_command where kind is omitted).
+    if (!input.screenLogCommandKind || input.screenLogCommandKind === 'run' || input.screenLogCommandKind === 'command') {
       return {
         lines: serverCmd.split('\n'),
         desc: input.screenLogDescription || undefined,

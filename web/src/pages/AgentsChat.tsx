@@ -35,6 +35,7 @@ import { useCompletion } from '../terminal/Completion'
 import { PanelWindow } from '../terminal/PanelWindow'
 import { DraftCard } from '../terminal/DraftCard'
 import { convoTarget, herdrTarget, InlineReply } from '../terminal/ReplyDialog'
+import { classifyAgySlashCommand, type AgyRunsKind } from '../terminal/agySlash'
 import { resolveOpenTerminalPane } from '../terminal/readonlyApprovalLogic'
 import { applyConfirmedReceiptForLiveContext, formatReceiptText, mergeApprovalReceiptList, mergeApprovalReceipts, receiptMatchesConversation } from '../terminal/approvalReceiptLogic'
 import { createDevinTransientNotice, DEVIN_TRANSIENT_NOTICE_TTL_MS, formatDevinOutcomeText, isDevinTransientNoticeActive, type DevinTransientNotice } from '../terminal/devinPermLogic'
@@ -4501,6 +4502,8 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   const convoTitle = titleNow && titleNow.of === convoOf && titleNow.title !== convo.title && Date.now() < titleNow.until ? titleNow.title : convo.title
   const row = cur.row
   const [hostHistory, setHostHistory] = useState(false)
+  const [openRunsReq, setOpenRunsReq] = useState<{ seq: number; kind: AgyRunsKind } | null>(null)
+  const openRuns = (kind: AgyRunsKind) => setOpenRunsReq((prev) => ({ seq: (prev?.seq ?? 0) + 1, kind }))
   // A file the conversation names, shown in the files panel (its folder, it marked).
   const [filesAt, setFilesAt] = useState<string | null>(null)
   const [filesIn, setFilesIn] = useState(false) // (filesAt a folder to open, not a file to show in its folder)
@@ -6810,6 +6813,91 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     if (fromComposer) onInteract?.()
     const sentBind = bindKey
     const isWorkingNow = working || agent?.status === 'working'
+    if (fromComposer && b.agent === 'agy') {
+      const agyRoute = classifyAgySlashCommand(text)
+      const clearComposerDraft = () => {
+        const wentDraft = getDraft(draftKey) === was
+        if (wentDraft) keepDraft(draftKey, '')
+        if (histPos.current === was) showSent(null)
+        else if (wentDraft) setDraftShown((d) => (d === undefined || d === was ? '' : d))
+        return wentDraft
+      }
+      if (agyRoute.tier === 'A') {
+        switch (agyRoute.action) {
+          case 'open_runs': {
+            const targetKind: AgyRunsKind = agyRoute.kind === 'effort' ? (canEffort && !canModel ? 'effort' : 'model') : agyRoute.kind
+            clearComposerDraft()
+            openRuns(targetKind)
+            return Promise.resolve({ ok: true, status: 'sent' })
+          }
+          case 'pick_model': {
+            clearComposerDraft()
+            pickModel(agyRoute.model)
+            return Promise.resolve({ ok: true, status: 'sent' })
+          }
+          case 'pick_effort': {
+            clearComposerDraft()
+            pickEffort(agyRoute.effort)
+            return Promise.resolve({ ok: true, status: 'sent' })
+          }
+          case 'invalid_effort': {
+            const msg = t('convo.agyInvalidEffort')
+            toast(msg, true)
+            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+          }
+          case 'pick_mode': {
+            clearComposerDraft()
+            pickMode(agyRoute.mode)
+            return Promise.resolve({ ok: true, status: 'sent' })
+          }
+          case 'invalid_mode': {
+            const msg = t('convo.agyInvalidMode')
+            toast(msg, true)
+            return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+          }
+          case 'host_history': {
+            if (canHostHistory) {
+              clearComposerDraft()
+              setHostHistory(true)
+              return Promise.resolve({ ok: true, status: 'sent' })
+            }
+            // Fall through to Tier C when host history dialog is unavailable.
+            break
+          }
+        }
+      } else if (agyRoute.tier === 'B') {
+        if (isWorkingNow) {
+          const msg = t('ops.onlyIdle')
+          toast(msg, true)
+          return Promise.resolve({ ok: false, status: 'rejected', error: msg })
+        }
+        const key = draftKey
+        const wentDraft = clearComposerDraft()
+        const accountAtOp = authGen()
+        return runOp(b, agyRoute.command).then(
+          () => {
+            if (agyRoute.rebindAfter) {
+              convo.refresh()
+              window.setTimeout(() => {
+                if (alive.current && authGen() === accountAtOp && bindKeyNow.current === sentBind) {
+                  convo.refresh()
+                }
+              }, 600)
+            }
+            return { ok: true, status: 'sent' as const }
+          },
+          (e) => {
+            if (wentDraft && !getDraft(key).trim()) {
+              keepDraft(key, was)
+              if (draftKeyNow.current === key) setDraftShown((d) => (d === undefined || !d.trim() ? was : d))
+            }
+            const msg = errorText(e)
+            toast(msg, true)
+            return { ok: false, status: 'rejected' as const, error: msg }
+          },
+        )
+      }
+    }
     setSendErr(null)
     setSending(true)
     setSentAt(Date.now())
@@ -8241,6 +8329,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     {dragOver && <div className="term-drop">{t('term.dropHint')}</div>}
     <ConversationView
       onHostHistory={canHostHistory ? () => setHostHistory(true) : undefined}
+      openRunsRequest={openRunsReq}
       convo={shownConvo}
       diagHint={convoDiagHint}
       hostReconnect={
@@ -8328,6 +8417,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                 // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
                 const pane = cur.pane
                 if (yes && pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+              }}
+              onFocusComposer={() => {
+                if (activeNow.current) requestAnimationFrame(() => field.current?.focus())
               }}
               waitSince={cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined}
             />

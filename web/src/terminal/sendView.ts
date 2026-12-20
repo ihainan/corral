@@ -10,6 +10,10 @@ export function viewRefusal(code: string | undefined): string | null {
       return t('convo.err.subagentView')
     case 'other_view':
       return t('convo.err.otherView')
+    case 'workspace_trust':
+      return t('convo.err.workspaceTrust')
+    case 'auth_required':
+      return t('convo.err.authRequired')
     case 'no_input':
       return t('convo.err.noInput')
     case 'typed_other_view':
@@ -32,6 +36,8 @@ const TERMINAL_ACTION_CODES = new Set([
   'cannot_verify',
   'subagent_view',
   'other_view',
+  'workspace_trust',
+  'auth_required',
   'draft',
   'box_draft',
   'agent_waiting',

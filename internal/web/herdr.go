@@ -4167,7 +4167,7 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		full, text, digest, cut, err = paneScreenFullFor(ctx, c, pane, agyPane)
+		full, text, digest, cut, err = paneScreenFullFor(ctx, c, pane, agentKind == "agy" || agyPane)
 	}
 	if err != nil {
 		writeHerdrError(w, err)
@@ -4202,8 +4202,23 @@ func (s *Server) apiHerdrScreen(w http.ResponseWriter, r *http.Request) {
 	if agentKind == "" && !agyPane && !s.isDevinHerdrPane(sess.ID, pane) {
 		agentKind = s.probeHerdrV2AgentKind(ctx, sess, s.herdrSocks.get(sess.ID), pane, hp, full)
 	}
-	if agentKind == "claude" || agentKind == "codex" || agentKind == "opencode" {
+	if agentKind == "claude" || agentKind == "codex" || agentKind == "opencode" || agentKind == "agy" {
 		evalScreen := full
+		if agentKind == "agy" && !agyPane {
+			if ac, derr := herdrDialWaitFn(ctx, sess.Client(), s.herdrSocks.get(sess.ID), 2*time.Second); derr == nil {
+				if aFull, aText, aDig, aCut, aerr := paneScreenFullFor(ctx, ac, pane, true); aerr == nil {
+					full, text, digest, cut = aFull, aText, aDig, aCut
+					if !cut {
+						text = s.herdrJoined(ctx, sess, pane, text)
+					}
+					evalScreen = full
+					resp["text"] = text
+					resp["cut"] = cut
+					resp["digest"] = digest
+				}
+				_ = ac.Close()
+			}
+		}
 		if agentKind == "opencode" {
 			if ansiScreen != "" {
 				evalScreen = ansiScreen
@@ -4847,7 +4862,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	if agentKind != "" {
 		refAgent = agentKind
 	}
-	if agyPane || devinPane {
+	if devinPane {
 		reader.Close()
 		refReason = errCodeApprovalTerminalOnly
 		writeApprovalTerminalOnly(w)
@@ -4858,6 +4873,13 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			SID:        agentSession(hp),
 			TerminalID: hp.TerminalID,
 		}) {
+			reader.Close()
+			refReason = errCodeApprovalTerminalOnly
+			writeApprovalTerminalOnly(w)
+			return
+		}
+	} else if agentKind == "agy" {
+		if !s.screenMatchV2On() {
 			reader.Close()
 			refReason = errCodeApprovalTerminalOnly
 			writeApprovalTerminalOnly(w)
@@ -4892,7 +4914,7 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 			}
 		}
 	} else {
-		fullShown, shown, shownDigest, shownCut, err = paneScreenFullFor(ctx, reader, pane, false)
+		fullShown, shown, shownDigest, shownCut, err = paneScreenFullFor(ctx, reader, pane, agentKind == "agy" || agyPane)
 		menuInitScreen = fullShown
 	}
 	if err != nil {
@@ -4906,9 +4928,19 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 	if agentKind == "" && !agyPane && !devinPane {
 		agentKind = s.probeHerdrV2AgentKind(ctx, sess, socket, pane, hp, fullShown)
 	}
-	if agentKind == "claude" || agentKind == "codex" || agentKind == "opencode" {
+	if agentKind == "claude" || agentKind == "codex" || agentKind == "opencode" || agentKind == "agy" {
 		_ = reader.Close()
 		evalShown := fullShown
+		if agentKind == "agy" && !agyPane {
+			if ac, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
+				if aFull, aShown, aDig, aCut, aerr := paneScreenFullFor(ctx, ac, pane, true); aerr == nil {
+					fullShown, shown, shownDigest, shownCut = aFull, aShown, aDig, aCut
+					evalShown = fullShown
+					refScreenText = fullShown
+				}
+				_ = ac.Close()
+			}
+		}
 		if agentKind == "opencode" {
 			if readAsOCAnsi && menuInitScreen != "" {
 				evalShown = menuInitScreen

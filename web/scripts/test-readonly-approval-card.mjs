@@ -60,8 +60,17 @@ const cardUrl = toDataUrl(cardSrc, true)
 const { ReadonlyApprovalCard } = await import(cardUrl)
 
 // 1. Policy decisions for A+ read-only cards.
-assert.equal(logic.shouldShowReadonlyApproval('agy', null), true, 'Antigravity always uses A+ read-only card')
 assert.equal(logic.shouldShowReadonlyApproval('devin', null), true, 'Devin always uses A+ read-only card in phase A')
+assert.equal(
+  logic.shouldShowReadonlyApproval('agy', { approval_readonly: true, approval_readonly_reason: 'ambiguous_call_id' }),
+  true,
+  'Antigravity flagged approval_readonly=true renders A+ read-only card',
+)
+assert.equal(
+  logic.shouldShowReadonlyApproval('agy', { approval_readonly: false }),
+  false,
+  'Antigravity with bound V2 call_id (approval_readonly=false) stays interactive',
+)
 assert.equal(
   logic.shouldShowReadonlyApproval('opencode', { approval_readonly: true, approval_readonly_reason: 'opencode_standalone_v20_24' }),
   true,
@@ -378,6 +387,11 @@ function loadReplyComponents(hooks, extraEnv) {
     LoadError: () => React.createElement('div', { 'data-load-err': '1' }),
     MessageCircleReply: () => null,
     RotateCw: () => null,
+    ShieldAlert: () => null,
+    extractAgySecurityWarning: () => '',
+    isAgyWriteInOpen: () => false,
+    isAgyIntermediateReply: () => false,
+    isAgySteerChoice: () => false,
     AskHookHint: () => null,
     asksFromScreen: () => false,
     AskPanel: () => null,

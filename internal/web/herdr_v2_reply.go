@@ -78,6 +78,9 @@ func (s *Server) probeHerdrV2AgentKind(ctx context.Context, sess *term.Session, 
 		if canonicalAgentKind(probe.otherFGAgent) == "opencode" && probe.otherFGPID > 0 && probe.otherFGStart > 0 {
 			return "opencode"
 		}
+		if canonicalAgentKind(probe.otherFGAgent) == "agy" && probe.otherFGPID > 0 && probe.otherFGStart > 0 {
+			return "agy"
+		}
 	}
 	if cxProc := s.codexFrontForHerdrPaneAllowUntagged(ctx, sess, socket, pane); cxProc != nil && cxProc.fg && cxProc.pid > 0 && cxProc.start > 0 {
 		return "codex"
@@ -90,6 +93,9 @@ func (s *Server) probeHerdrV2AgentKind(ctx context.Context, sess *term.Session, 
 	}
 	if convo.CheckDialogReady("opencode", full).Ready {
 		return "opencode"
+	}
+	if convo.CheckDialogReady("agy", full).Ready {
+		return "agy"
 	}
 	return ""
 }
@@ -406,8 +412,12 @@ func (s *Server) resolveOpenCodeHerdrBinding(sess *term.Session, pane string, hp
 // digest sandwich check on herdr panes so a stale screen is never paired with
 // a newer tool call written after the first screen capture.
 func (s *Server) confirmHerdrScreenDigestUnchanged(ctx context.Context, sess *term.Session, socket, pane, wantDigest string) bool {
+	return s.confirmHerdrScreenDigestUnchangedFor(ctx, sess, socket, pane, wantDigest, false)
+}
+
+func (s *Server) confirmHerdrScreenDigestUnchangedFor(ctx context.Context, sess *term.Session, socket, pane, wantDigest string, agy bool) bool {
 	if vc, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
-		_, _, afterDigest, _, verr := paneScreenFullFor(ctx, vc, pane, false)
+		_, _, afterDigest, _, verr := paneScreenFullFor(ctx, vc, pane, agy)
 		_ = vc.Close()
 		return verr == nil && afterDigest == wantDigest
 	}
@@ -434,6 +444,52 @@ func (s *Server) populateHerdrScreenV2(
 	}
 	rd := convo.CheckDialogReady(agentKind, full)
 	if !rd.Ready {
+		if agentKind == "agy" && (rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view") {
+			roReason := strings.TrimPrefix(rd.Reason, "agy_")
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = roReason
+			emptySummary := readonlyApprovalSummary{Complete: false, Source: "none"}
+			agySID, agyLog, agyCWD, bindPID, bindStart, ok := s.resolveAgyHerdrBinding(sess, pane, hp)
+			if !ok {
+				resp["approval_summary"] = emptySummary
+				s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agentKind, roReason, full)
+				return
+			}
+			agyTranscriptHookMu.RLock()
+			hasAgyLogHook := agyTranscriptTailHook != nil
+			agyTranscriptHookMu.RUnlock()
+			notifyTimingMu.RLock()
+			hasProbeHook := herdrReplyProbeHook != nil
+			notifyTimingMu.RUnlock()
+			if hasProbeHook || !hasAgyLogHook {
+				probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, agySID, 64)
+				if !probed {
+					s.convoRelocNow(sess, pane)
+					resp["approval_summary"] = emptySummary
+					s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agentKind, roReason, full)
+					return
+				}
+				if !probe.noProc {
+					mismatch := probe.fgClaude != nil ||
+						probe.fgClaudeNoSess != nil ||
+						canonicalAgentKind(probe.otherFGAgent) != "agy" ||
+						probe.otherFGPID <= 0 ||
+						bindPID <= 0 ||
+						probe.otherFGPID != bindPID ||
+						(bindStart > 0 && probe.otherFGStart > 0 && probe.otherFGStart != bindStart)
+					if mismatch {
+						s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
+						s.convoRelocNow(sess, pane)
+						resp["approval_summary"] = emptySummary
+						s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agentKind, roReason, full)
+						return
+					}
+				}
+			}
+			resp["approval_summary"] = s.readAgyReadonlySummary(ctx, sess, pane, agyLog, agySID, agyCWD, hp.TerminalID)
+			s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agentKind, roReason, full)
+			return
+		}
 		resp["screen_not_ready"] = true
 		if rd.Reason != "" {
 			resp["screen_not_ready_reason"] = rd.Reason
@@ -449,6 +505,73 @@ func (s *Server) populateHerdrScreenV2(
 		resp["approval_readonly_reason"] = roReason
 		resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
 		s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agentKind, roReason, full)
+	}
+
+	if agentKind == "agy" {
+		agySID, agyLog, agyCWD, bindPID, bindStart, ok := s.resolveAgyHerdrBinding(sess, pane, hp)
+		degradeAgyReadonly := func(roReason string, rawLog []byte) {
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = roReason
+			resp["approval_summary"] = s.agySummaryFromBytesOrRead(ctx, sess, pane, agyLog, agySID, agyCWD, hp.TerminalID, rawLog)
+			s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agentKind, roReason, full)
+		}
+		if !ok {
+			degradeAgyReadonly("missing_call_id", nil)
+			return
+		}
+		agyTranscriptHookMu.RLock()
+		hasAgyLogHook := agyTranscriptTailHook != nil
+		agyTranscriptHookMu.RUnlock()
+		notifyTimingMu.RLock()
+		hasProbeHook := herdrReplyProbeHook != nil
+		notifyTimingMu.RUnlock()
+		if hasProbeHook || !hasAgyLogHook {
+			probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, agySID, 64)
+			if !probed {
+				s.convoRelocNow(sess, pane)
+				degradeReadonly("missing_call_id")
+				return
+			}
+			if !probe.noProc {
+				mismatch := probe.fgClaude != nil ||
+					probe.fgClaudeNoSess != nil ||
+					canonicalAgentKind(probe.otherFGAgent) != "agy" ||
+					probe.otherFGPID <= 0 ||
+					bindPID <= 0 ||
+					probe.otherFGPID != bindPID ||
+					(bindStart > 0 && probe.otherFGStart > 0 && probe.otherFGStart != bindStart)
+				if mismatch {
+					s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
+					s.convoRelocNow(sess, pane)
+					degradeReadonly("missing_call_id")
+					return
+				}
+			}
+		}
+		agyMatch, rawLog := s.resolveAgyCallV2WithFlushRetry(ctx, sess, agySID, agyLog, full)
+		switch agyMatch.Status {
+		case convo.InstanceOK:
+			if agyMatch.CallID == "" {
+				degradeAgyReadonly("missing_call_id", rawLog)
+				return
+			}
+			if !s.confirmHerdrScreenDigestUnchangedFor(ctx, sess, socket, pane, digest, true) {
+				resp["screen_not_ready"] = true
+				resp["screen_not_ready_reason"] = "screen_changed"
+				return
+			}
+			resp["instance_id"] = agyMatch.CallID
+			resp["instance_status"] = convo.InstanceOK
+			setAgyLogCommandFields(resp, agyMatch)
+			if warn := convo.ExtractAgySecurityWarning(full); warn != "" {
+				resp["security_warning"] = warn
+			}
+		case convo.InstanceAmbiguous:
+			degradeAgyReadonly("ambiguous_call_id", rawLog)
+		default:
+			degradeAgyReadonly("missing_call_id", rawLog)
+		}
+		return
 	}
 
 	if agentKind == "opencode" {
@@ -787,6 +910,18 @@ func (s *Server) replyToPaneV2(
 			writeErrorExtra(w, http.StatusConflict, "menu_changed", "cursor is not on the custom input row; look again before answering", screen)
 			return
 		}
+		if agentKind == "agy" {
+			if !(rd.AgyWriteInActive || (rd.Menu != nil && rd.Menu.Kind == "agy_ask_writein")) {
+				*refReason = "menu_changed"
+				writeErrorExtra(w, http.StatusConflict, "menu_changed", "free-text input is only supported while Write-in (Your answer:) is open; select an option or answer in the terminal", screen)
+				return
+			}
+			if rd.Menu == nil || strings.TrimSpace(rd.Menu.OwnDraft) != "" {
+				*refReason = "state_changed"
+				writeErrorExtra(w, http.StatusConflict, "state_changed", "Your answer: already contains a draft in the terminal; clear or submit it in the terminal", screen)
+				return
+			}
+		}
 	}
 	if text == "" && convo.KeysHaveOwnDraftClear(keys) && (rd.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(rd.Semantic)) {
 		*refReason = "state_changed"
@@ -863,6 +998,88 @@ func (s *Server) replyToPaneV2(
 				receiptCmd = ocChk.Command
 			}
 			ocBeforeTimeUpdated = ocChk.TimeUpdated
+		case convo.InstanceAnswered:
+			writeErrorExtra(w, http.StatusConflict, "already_answered", "this prompt was already answered", screen)
+			return
+		case convo.InstanceSuperseded:
+			writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", screen)
+			return
+		case convo.InstanceAmbiguous:
+			*refReason = "ambiguous_call_id"
+			writeApprovalTerminalOnly(w)
+			return
+		default:
+			*refReason = "missing_call_id"
+			writeApprovalTerminalOnly(w)
+			return
+		}
+	} else if agentKind == "agy" {
+		agySID, agyLog, _, bindPID, bindStart, ok := s.resolveAgyHerdrBinding(sess, pane, hp)
+		if !ok {
+			*refReason = "missing_call_id"
+			writeApprovalTerminalOnly(w)
+			return
+		}
+		agyTranscriptHookMu.RLock()
+		hasAgyLogHook := agyTranscriptTailHook != nil
+		agyTranscriptHookMu.RUnlock()
+		notifyTimingMu.RLock()
+		hasProbeHook := herdrReplyProbeHook != nil
+		notifyTimingMu.RUnlock()
+		if hasProbeHook || !hasAgyLogHook {
+			probe, probed := s.runHerdrClaudeProbe(ctx, sess, socket, pane, agySID, 64)
+			if !probed {
+				*refReason = "missing_call_id"
+				writeApprovalTerminalOnly(w)
+				return
+			}
+			if !probe.noProc {
+				if probe.fgClaude != nil || probe.fgClaudeNoSess != nil || canonicalAgentKind(probe.otherFGAgent) != "agy" || probe.otherFGPID <= 0 {
+					s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
+					s.convoRelocNow(sess, pane)
+					*refReason = "missing_call_id"
+					writeApprovalTerminalOnly(w)
+					return
+				}
+				if bindPID <= 0 {
+					s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
+					s.convoRelocNow(sess, pane)
+					*refReason = "missing_call_id"
+					writeApprovalTerminalOnly(w)
+					return
+				}
+				if probe.otherFGPID != bindPID || (bindStart > 0 && probe.otherFGStart > 0 && probe.otherFGStart != bindStart) {
+					s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
+					s.convoRelocNow(sess, pane)
+					*refReason = "instance_changed"
+					writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", screen)
+					return
+				}
+				procPID = probe.otherFGPID
+				procStart = probe.otherFGStart
+			} else {
+				procPID = bindPID
+				procStart = bindStart
+			}
+		} else {
+			procPID = bindPID
+			procStart = bindStart
+		}
+		agentSID = agySID
+		logPath = agyLog
+		rawAgy, okAgy := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
+		if !okAgy {
+			*refReason = "missing_call_id"
+			writeApprovalTerminalOnly(w)
+			return
+		}
+		agyChk, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(agentSID, logPath), reqInstID, fullShown)
+		switch agyChk.Status {
+		case convo.InstanceOK:
+			toolName = agyChk.ToolName
+			if agyChk.Command != "" && !isQuestionToolName(agyChk.ToolName) {
+				receiptCmd = agyChk.Command
+			}
 		case convo.InstanceAnswered:
 			writeErrorExtra(w, http.StatusConflict, "already_answered", "this prompt was already answered", screen)
 			return
@@ -1072,7 +1289,9 @@ func (s *Server) replyToPaneV2(
 	}
 
 	dedupState := ""
-	if agentKind == "codex" || agentKind == "opencode" {
+	if agentKind == "agy" {
+		dedupState = convo.DialogStepKey("agy", rd) + "\x00" + codexDedupStateHash(fullShown, keys, text)
+	} else if agentKind == "codex" || agentKind == "opencode" {
 		dedupState = codexDedupStateHash(fullShown, keys, text)
 	} else if rd.Semantic != nil {
 		dedupState = rd.Semantic.FullHash
@@ -1169,7 +1388,7 @@ func (s *Server) replyToPaneV2(
 	// (and we have host proc PID/Start + logPath), delegate via corrald call:
 	// gate so host-side pane lock, CheckDialogReady, verbatim call_id check,
 	// step binding, and pre-send LogCursor snapshotting execute atomically.
-	useCorraldCallGate := agentKind != "opencode" && s.corraldSupportsCallGate(sess) && procPID > 0 && procStart > 0 && logPath != ""
+	useCorraldCallGate := agentKind != "opencode" && agentKind != "agy" && s.corraldSupportsCallGate(sess) && procPID > 0 && procStart > 0 && logPath != ""
 	if useCorraldCallGate {
 		typer.Close()
 		gate := "call:" + agentKind + ":" + hex.EncodeToString([]byte(agentSID)) + ":" + hex.EncodeToString([]byte(reqInstID))
@@ -1331,8 +1550,11 @@ func (s *Server) replyToPaneV2(
 			codexInstanceLogMu.RLock()
 			hasCodexHook := codexInstanceLogHook != nil || codexFrontHook != nil
 			codexInstanceLogMu.RUnlock()
+			agyTranscriptHookMu.RLock()
+			hasAgyHook := agyTranscriptTailHook != nil
+			agyTranscriptHookMu.RUnlock()
 			requireRealSnap := sess.Client() != nil && logPath != "" &&
-				((agentKind == "claude" && !hasClaudeHook) || (agentKind == "codex" && !hasCodexHook))
+				((agentKind == "claude" && !hasClaudeHook) || (agentKind == "codex" && !hasCodexHook) || (agentKind == "agy" && !hasAgyHook))
 
 			for attempt := 0; attempt < 2; attempt++ {
 				if agentKind == "opencode" {
@@ -1415,7 +1637,7 @@ func (s *Server) replyToPaneV2(
 				if rerr != nil {
 					return "", convo.DialogReadiness{}, 21, "menu_unreadable"
 				}
-				afterFull, _, _, _, rerr := paneScreenFullFor(pctx, reReader, pane, false)
+				afterFull, _, _, _, rerr := paneScreenFullFor(pctx, reReader, pane, agentKind == "agy")
 				reReader.Close()
 				if rerr != nil {
 					return "", convo.DialogReadiness{}, 21, "menu_unreadable"
@@ -1455,8 +1677,52 @@ func (s *Server) replyToPaneV2(
 				if !finalRD.Ready {
 					return afterFull, finalRD, 21, "screen_not_ready"
 				}
-				if stepWant != "" && convo.DialogStepKey(agentKind, finalRD) != stepWant {
-					return afterFull, finalRD, 20, "menu_changed"
+				if stepWant != "" {
+					gotStep := convo.DialogStepKey(agentKind, finalRD)
+					if agentKind == "agy" && text != "" && *refStage == "before_enter" {
+						if stripAgyDraftFromStepKey(gotStep) != stripAgyDraftFromStepKey(stepWant) {
+							return afterFull, finalRD, 20, "menu_changed"
+						}
+					} else if gotStep != stepWant {
+						return afterFull, finalRD, 20, "menu_changed"
+					}
+				}
+				if agentKind == "agy" {
+					notifyTimingMu.RLock()
+					hasProbeHook := herdrReplyProbeHook != nil
+					notifyTimingMu.RUnlock()
+					if hasProbeHook || !hasAgyHook {
+						probe, pOK := s.runHerdrClaudeProbe(pctx, sess, socket, pane, agentSID, 64)
+						if !pOK {
+							return afterFull, finalRD, 11, "missing_call_id"
+						}
+						if !probe.noProc {
+							if probe.fgClaude != nil || probe.fgClaudeNoSess != nil || canonicalAgentKind(probe.otherFGAgent) != "agy" ||
+								probe.otherFGPID <= 0 || procPID <= 0 ||
+								probe.otherFGPID != procPID || (procStart > 0 && probe.otherFGStart > 0 && probe.otherFGStart != procStart) {
+								s.clearLocatedProcEverywhere(sess, pane, probe.scanAt)
+								s.convoRelocNow(sess, pane)
+								return afterFull, finalRD, 10, "instance_changed"
+							}
+						}
+					}
+					rawAgy, okAgy := s.readAgyTranscriptTailBytes(pctx, sess, logPath)
+					if !okAgy {
+						return afterFull, finalRD, 11, "missing_call_id"
+					}
+					fAgy, _ := convo.VerifyAgyCallPendingV2Scoped(rawAgy, convo.AgyCallScope(agentSID, logPath), reqInstID, afterFull)
+					switch fAgy.Status {
+					case convo.InstanceOK:
+						return afterFull, finalRD, 0, ""
+					case convo.InstanceAnswered:
+						return afterFull, finalRD, 10, "already_answered"
+					case convo.InstanceSuperseded:
+						return afterFull, finalRD, 10, "instance_changed"
+					case convo.InstanceAmbiguous:
+						return afterFull, finalRD, 11, "ambiguous_call_id"
+					default:
+						return afterFull, finalRD, 11, "missing_call_id"
+					}
 				}
 				if agentKind == "claude" {
 					if finalRD.Semantic == nil || finalRD.Semantic.TopClipped || strings.TrimSpace(finalRD.Semantic.AgentType) != "" {
@@ -1570,6 +1836,8 @@ func (s *Server) replyToPaneV2(
 				writeErrorExtra(w, http.StatusConflict, "already_answered", "this prompt was already answered", screen)
 			case reason == "instance_changed":
 				writeErrorExtra(w, http.StatusConflict, "instance_changed", "a newer prompt appeared; look again before answering", screen)
+			case reason == "state_changed":
+				writeErrorExtra(w, http.StatusConflict, "state_changed", "the prompt state changed; look again before answering", screen)
 			case code == 20 || reason == "menu_changed":
 				writeError(w, http.StatusConflict, "menu_changed", "the approval menu changed; choose again")
 			case code == 21 || reason == "menu_unreadable":
@@ -1593,6 +1861,16 @@ func (s *Server) replyToPaneV2(
 			if agentKind == "claude" && (finalRD.Semantic == nil || !convo.IsSemanticCursorOnOwnRow(finalRD.Semantic)) {
 				writeFinalRefusal(20, "menu_changed")
 				return
+			}
+			if agentKind == "agy" {
+				if !(finalRD.AgyWriteInActive || (finalRD.Menu != nil && finalRD.Menu.Kind == "agy_ask_writein")) {
+					writeFinalRefusal(20, "menu_changed")
+					return
+				}
+				if finalRD.Menu == nil || strings.TrimSpace(finalRD.Menu.OwnDraft) != "" {
+					writeFinalRefusal(10, "state_changed")
+					return
+				}
 			}
 			if agentKind == "codex" && menuWant != "" {
 				if verr := convo.VerifyDialogEnterTarget("codex", finalRD, menuWant); verr != nil {
@@ -1629,9 +1907,41 @@ func (s *Server) replyToPaneV2(
 					writeFinalRefusal(20, "menu_changed")
 					return
 				}
+				if agentKind == "agy" {
+					if !(postRD.AgyWriteInActive || (postRD.Menu != nil && postRD.Menu.Kind == "agy_ask_writein")) {
+						writeFinalRefusal(20, "menu_changed")
+						return
+					}
+					if postRD.Menu == nil || agyCompactDraftText(postRD.Menu.OwnDraft) != agyCompactDraftText(text) {
+						writeFinalRefusal(20, "state_changed")
+						return
+					}
+				}
 				if agentKind == "codex" && menuWant != "" {
 					if verr := convo.VerifyDialogEnterTarget("codex", postRD, menuWant); verr != nil {
 						writeFinalRefusal(20, "menu_changed")
+						return
+					}
+				}
+				if agentKind == "agy" {
+					latestReader, lerr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second)
+					if lerr != nil {
+						writeFinalRefusal(21, "dial_failed")
+						return
+					}
+					latestFull, _, _, _, rerr := paneScreenFullFor(ctx, latestReader, pane, true)
+					_ = latestReader.Close()
+					if rerr != nil {
+						writeFinalRefusal(21, "menu_unreadable")
+						return
+					}
+					*refScreenText = latestFull
+					latestRD := convo.CheckDialogReady("agy", latestFull)
+					if !latestRD.Ready ||
+						!(latestRD.AgyWriteInActive || (latestRD.Menu != nil && latestRD.Menu.Kind == "agy_ask_writein")) ||
+						latestRD.Menu == nil ||
+						agyCompactDraftText(latestRD.Menu.OwnDraft) != agyCompactDraftText(text) {
+						writeFinalRefusal(20, "state_changed")
 						return
 					}
 				}

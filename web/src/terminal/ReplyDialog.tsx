@@ -1,6 +1,6 @@
 import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import { modalShown, useWhenGone } from '../shown'
-import { MessageCircleReply, RotateCw } from 'lucide-react'
+import { MessageCircleReply, RotateCw, ShieldAlert } from 'lucide-react'
 import { api, ApiError, errorText, type HerdrAgent } from '../api'
 import { isCorraldUnknownResult } from '../corraldLogic'
 import { t } from '../i18n'
@@ -30,6 +30,7 @@ import { trimPlainLines } from './ansi'
 import { foldCommandLines, formatReceiptText, receiptMatchesActivePrompt, resolveAuthoritativeCommand } from './approvalReceiptLogic'
 import { ReadonlyApprovalCard } from './ReadonlyApprovalCard'
 import { shouldShowReadonlyApproval, type ReadonlyApprovalSummary } from './readonlyApprovalLogic'
+import { extractAgySecurityWarning, isAgyIntermediateReply, isAgySteerChoice, isAgyWriteInOpen } from './agySlash'
 import type { PushApprovalReceipt } from './pushEventsLogic'
 import { relTime } from '../i18n'
 
@@ -67,6 +68,7 @@ interface Screen {
   approval_readonly?: boolean
   approval_readonly_reason?: string
   approval_summary?: ReadonlyApprovalSummary | null
+  security_warning?: string
   screen_not_ready?: boolean
   screen_not_ready_reason?: string
 }
@@ -201,7 +203,7 @@ export function useReply(
   }: {
     onLoaded?: () => void
     resizedAt?: number
-    onSent: () => void
+    onSent: (meta?: { keys?: string[]; choice?: string; text?: string; sentScreen?: Screen }) => void
     onStart?: () => void
     onRefreshStatus?: () => void
     onNotWaitingDismiss?: () => void
@@ -374,7 +376,13 @@ export function useReply(
         if (live.current) setTextState((v) => (normalizeInlineText(v).trim() === body.text ? '' : v))
       }
       if (!quiet) toast(t('reply.sent'))
-      if (live.current) onSent()
+      if (live.current) {
+        onSent(
+          'keys' in body
+            ? { keys: body.keys, choice: body.choice, sentScreen }
+            : { text: body.text, sentScreen },
+        )
+      }
     } catch (e) {
       guardRef.current?.reset?.()
       if (!live.current) return
@@ -416,7 +424,7 @@ export function useReply(
         const extraLogCmd = typeof e.extra.log_command === 'string' ? e.extra.log_command : undefined
         const extraFocused = typeof e.extra.focused_choice === 'string' ? e.extra.focused_choice : undefined
         const extraAnsi = typeof e.extra.ansi_text === 'string' ? e.extra.ansi_text : undefined
-        const needsInst = targetRef.current.agent === 'claude' || targetRef.current.agent === 'codex' || targetRef.current.agent === 'opencode' || !targetRef.current.agent
+        const needsInst = targetRef.current.agent === 'claude' || targetRef.current.agent === 'codex' || targetRef.current.agent === 'opencode' || targetRef.current.agent === 'agy' || !targetRef.current.agent
         const needsFocused = targetRef.current.agent === 'opencode'
         if (typeof e.extra.digest === 'string' && (extraInst || !needsInst) && (extraFocused || !needsFocused)) {
           setScreen(
@@ -501,13 +509,32 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     },
   }
   const isDialogBusyRef = useRef<() => boolean>(() => false)
+  const fastReloadTimersRef = useRef<number[]>([])
+  const loadDialogRef = useRef<() => Promise<void>>(async () => {})
+  useEffect(() => {
+    return () => {
+      for (const id of fastReloadTimersRef.current) window.clearTimeout(id)
+      fastReloadTimersRef.current = []
+    }
+  }, [])
   const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
     onLoaded,
     resizedAt,
-    onSent: onClose,
+    onSent: (meta) => {
+      if (agent.agent === 'agy' && meta && isAgyIntermediateReply(meta.sentScreen?.text, meta)) {
+        for (const id of fastReloadTimersRef.current) window.clearTimeout(id)
+        fastReloadTimersRef.current = [
+          window.setTimeout(() => void loadDialogRef.current(), 120),
+          window.setTimeout(() => void loadDialogRef.current(), 350),
+        ]
+        return
+      }
+      onClose()
+    },
     guard: submitGuard,
     isBusy: () => isDialogBusyRef.current(),
   })
+  loadDialogRef.current = load
   // (Open still: a Codex answer in the person's words goes no further once it is closed — review p11-6.)
   const openNow = useRef(true)
   useEffect(() => {
@@ -565,6 +592,16 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
     }
   }, [serverScreenNotReady])
   const dv = screen && agent.agent === 'devin' ? devinAsk(screen.text) : null
+  const agyWriteInOpen = agent.agent === 'agy' && isAgyWriteInOpen(screen?.text)
+  const agyWriteInInputRef = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (agyWriteInOpen && !isTouchOnly) {
+      agyWriteInInputRef.current?.focus()
+    }
+  }, [agyWriteInOpen, screen?.digest])
+  const securityWarning =
+    (typeof screen?.security_warning === 'string' && screen.security_warning.trim()) ||
+    (agent.agent === 'agy' ? extractAgySecurityWarning(screen?.text) : '')
   // (Only a question of Claude Code's is all its choices: anything else, what
   // it asks to be allowed shows first, as read, else the screen.)
   const block = screen ? promptBlock(screen.text) : null
@@ -681,6 +718,12 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
             </p>
           )}
           {/* (What a permission asks to be allowed, before its choices.) */}
+          {securityWarning && (
+            <div className="convo-ask-security-warn" role="note">
+              <ShieldAlert size={15} className="convo-ask-security-warn-ic" aria-hidden="true" />
+              <p className="convo-ask-security-warn-text">{securityWarning}</p>
+            </div>
+          )}
           {opts.length > 0 && block && <Asked lines={block.lines} reason={block.reason} desc={block.desc} notes={block.notes} promptNote={block.promptNote} commandClipped={block.commandClipped} onOpenTerminal={openTerminal} />}
           {opts.length > 0 && !block && asked && asked.kind !== 'question' && (asked.lines.length > 0 || !!asked.reason) && <Asked lines={asked.lines} reason={asked.reason} commandClipped={asked.commandClipped} onOpenTerminal={openTerminal} />}
           {opts.length > 0 && codexPartial && (
@@ -805,7 +848,40 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               })}
             </div>
           )}
-          {!nonToolStartup && (
+          {agent.agent === 'agy' &&
+            !agyWriteInOpen &&
+            activeOpts.length > 0 &&
+            activeOpts.some((o) => /^\[[ ✔✓xX]\]\s/.test(o.rawLabel ?? o.label)) &&
+            !activeOpts.some((o) => /^(?:Submit(?:\s+All)?|Next)$/i.test((o.rawLabel ?? o.label).trim())) && (
+            <div className="reply-keys">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                data-agy-submit-multi="true"
+                disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'}
+                onClick={() => {
+                  if (busy) return
+                  const marks = screen ? [...screen.text.matchAll(/^[ \t│┃|]*[❯›>]\s*(\d)[.)]/gm)] : []
+                  const curKey = marks.length ? marks[marks.length - 1][1] : null
+                  const curIdx = curKey ? activeOpts.findIndex((o) => o.key === curKey) : -1
+                  if (
+                    curIdx > 0 &&
+                    /^(?:\[[ ✔✓xX]\]\s+)?Write-in(?:\.\.\.|…)?$/i.test((activeOpts[curIdx].rawLabel ?? activeOpts[curIdx].label).trim())
+                  ) {
+                    const prevOpt = activeOpts[curIdx - 1]
+                    if (!/^(?:\[[ ✔✓xX]\]\s+)?Write-in(?:\.\.\.|…)?$/i.test((prevOpt.rawLabel ?? prevOpt.label).trim())) {
+                      void send({ keys: ['up', 'enter'], choice: prevOpt.rawLabel ?? prevOpt.label })
+                      return
+                    }
+                  }
+                  confirm.enter()
+                }}
+              >
+                {t('convo.agySubmitMulti')}
+              </button>
+            </div>
+          )}
+          {!nonToolStartup && !(agent.agent === 'agy' && !agyWriteInOpen) && (
             <form
               className="reply-text"
               onSubmit={
@@ -818,16 +894,17 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               }
             >
               <input
+                ref={agyWriteInOpen ? agyWriteInInputRef : undefined}
                 className="input"
                 value={text}
                 maxLength={2000}
                 disabled={cxStuck || busy}
-                placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
-                aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
+                placeholder={t(agyWriteInOpen ? 'convo.agyWriteInPlaceholder' : cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
+                aria-label={t(agyWriteInOpen ? 'convo.agyWriteInPlaceholder' : cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'reply.other' : 'reply.placeholder')}
                 autoCapitalize="none"
                 autoCorrect="off"
                 onChange={(e) => setText(normalizeInlineText(e.target.value))}
-                data-touch-nofocus
+                data-touch-nofocus={agyWriteInOpen ? undefined : true}
               />
               {!(cxq && !cxOther) && (
                 <button className="btn btn-primary" disabled={!screen || busy || cxStuck || !cleanText}>
@@ -838,14 +915,14 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
           )}
           {!nonToolStartup && cxq && cxWords && <p className="reply-desc">{t(cxOther ? 'convo.askCodexOwn' : 'convo.askCodexNoteHint')}</p>}
           <div className="reply-keys">
-            {!termOnlyReason && (
+            {!termOnlyReason && !agyWriteInOpen && (
               <button type="button" className={'btn btn-ghost btn-sm' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => !busy && confirm.enter()}>
                 {t(confirm.asked === 'enter' ? 'reply.enterAgain' : 'reply.enter')}
               </button>
             )}
-            {!termOnlyReason && escAction !== 'none' && !(nonToolStartup && opts.length > 0 && escAction === 'reject') && (
+            {!termOnlyReason && (agyWriteInOpen || (escAction !== 'none' && !(nonToolStartup && opts.length > 0 && escAction === 'reject'))) && (
               <button type="button" className="btn btn-ghost btn-sm" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
-                {escAction !== 'reject' ? t(escLabelKey(escAction)) : t('reply.esc')}
+                {agyWriteInOpen ? t('convo.pressEscBack') : escAction !== 'reject' ? t(escLabelKey(escAction)) : t('reply.esc')}
               </button>
             )}
             {opts.length > 0 && (block || asked || questionOnly) && (
@@ -905,7 +982,7 @@ function useConfirm(
   const enter = () => {
     if (canAct && !canAct()) return
     onStart?.()
-    const marks = screen ? [...screen.text.matchAll(/^[\s│┃|]*❯\s*(\d)[.)]/gm)] : []
+    const marks = screen ? [...screen.text.matchAll(/^[ \t│┃|]*[❯›>]\s*(\d)[.)]/gm)] : []
     const m = marks.length ? marks[marks.length - 1][1] : null
     if (m && opts.some((o) => o.key === m)) return choose(m, ['enter'])
     const focused = screen?.focused_choice?.trim()
@@ -1151,6 +1228,7 @@ export function InlineReply({
   call,
   pending,
   onAnswered,
+  onFocusComposer,
   onRefreshStatus,
   onNotWaiting,
   onTyped,
@@ -1170,6 +1248,7 @@ export function InlineReply({
   call?: ConvoTool
   pending?: ConvoTool
   onAnswered?: (yes: boolean) => void
+  onFocusComposer?: () => void
   onRefreshStatus?: () => void
   onNotWaiting?: () => void
   onTyped?: () => void
@@ -1197,11 +1276,33 @@ export function InlineReply({
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
   const markSentRef = useRef<(digest: string) => void>(() => {})
+  const focusComposerRef = useRef(onFocusComposer)
+  focusComposerRef.current = onFocusComposer
+  const inlineFastReloadTimersRef = useRef<number[]>([])
+  useEffect(() => {
+    return () => {
+      for (const id of inlineFastReloadTimersRef.current) window.clearTimeout(id)
+      inlineFastReloadTimersRef.current = []
+    }
+  }, [])
   const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onStart: act,
-    onSent: () => markSentRef.current(answered.current),
+    onSent: (meta) => {
+      if (target.agent === 'agy' && meta && isAgyIntermediateReply(meta.sentScreen?.text, meta)) {
+        for (const id of inlineFastReloadTimersRef.current) window.clearTimeout(id)
+        inlineFastReloadTimersRef.current = [
+          window.setTimeout(() => void loadRef.current(), 120),
+          window.setTimeout(() => void loadRef.current(), 350),
+        ]
+        return
+      }
+      markSentRef.current(answered.current)
+      if (target.agent === 'agy' && meta?.choice && isAgySteerChoice(meta.choice)) {
+        focusComposerRef.current?.()
+      }
+    },
     onRefreshStatus,
     onNotWaitingDismiss: onNotWaiting,
     guard: submitGuard,
@@ -1465,6 +1566,17 @@ export function InlineReply({
   const activeOpts = opts
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
+  const agyWriteInOpen = target.agent === 'agy' && isAgyWriteInOpen(screen?.text)
+  const agyV2BoundReady = target.agent === 'agy' && Boolean(screen?.instance_id) && (opts.length > 0 || agyWriteInOpen)
+  const agyInlineWriteInRef = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (agyWriteInOpen && active && !isTouchOnly) {
+      agyInlineWriteInRef.current?.focus()
+    }
+  }, [agyWriteInOpen, active, screen?.digest])
+  const securityWarning =
+    (typeof screen?.security_warning === 'string' && screen.security_warning.trim()) ||
+    (target.agent === 'agy' ? extractAgySecurityWarning(screen?.text) : '')
   const waiting = t('convo.waiting', { agent: agentName(target.agent) })
   // C3 (hardened): Prefer server-verified log command ONLY for bound run
   // commands (no fuzzy substring match, never replace file-edit diffs with
@@ -1569,6 +1681,7 @@ export function InlineReply({
   const liveNow =
     !readonlyApproval &&
     !ocV2BoundReady &&
+    !agyV2BoundReady &&
     ((needScreen && !!target.live && !structured) || serverScreenNotReady) &&
     !failed &&
     sent === null &&
@@ -1610,7 +1723,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -1845,6 +1958,12 @@ export function InlineReply({
       <div className="convo-ask-q">{shownQ || waiting}</div>
       {cx?.kind === 'question' && cx.total > 1 && <p className="convo-ask-of">{t('convo.askQuestionOf', { i: cx.index, n: cx.total })}</p>}
       {driven.unsure && <p className="reply-changed" role="alert">{t('ask.unsure')}</p>}
+      {securityWarning && (
+        <div className="convo-ask-security-warn" role="note">
+          <ShieldAlert size={15} className="convo-ask-security-warn-ic" aria-hidden="true" />
+          <p className="convo-ask-security-warn-text">{securityWarning}</p>
+        </div>
+      )}
       {(() => {
         if (authCmd.lines && authCmd.lines.length > 0) {
           const descList = authCmd.desc ? [authCmd.desc] : block?.desc
@@ -1887,7 +2006,7 @@ export function InlineReply({
         </div>
       )}
       {/* (Not where its choices were read, as an arrow list's rows: the screen is there for what the question is about, not as a warning — 11-15.) */}
-      {!termOnlyReason && ((needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
+      {!termOnlyReason && ((!agyWriteInOpen && !agyV2BoundReady && needScreen && !(opts.length > 0 && opts.every((o) => o.keys))) || !!screen?.cut) && !failed && <p className="convo-ask-unread">{t(screen?.cut ? 'reply.cut' : 'convo.askUnread')}</p>}
       {!failed && hookHint}
       {failed ? (
         <LoadError onRetry={() => void load()} />
@@ -1939,6 +2058,39 @@ export function InlineReply({
               })}
             </div>
           )}
+          {target.agent === 'agy' &&
+            !agyWriteInOpen &&
+            activeOpts.length > 0 &&
+            activeOpts.some((o) => /^\[[ ✔✓xX]\]\s/.test(o.rawLabel ?? o.label)) &&
+            !activeOpts.some((o) => /^(?:Submit(?:\s+All)?|Next)$/i.test((o.rawLabel ?? o.label).trim())) && (
+            <div className="convo-ask-submit">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm convo-ask-act"
+                data-agy-submit-multi="true"
+                disabled={!screen || busy || changed === 'menu' || changed === 'unreadable'}
+                onClick={() => {
+                  if (busy) return
+                  const marks = screen ? [...screen.text.matchAll(/^[ \t│┃|]*[❯›>]\s*(\d)[.)]/gm)] : []
+                  const curKey = marks.length ? marks[marks.length - 1][1] : null
+                  const curIdx = curKey ? activeOpts.findIndex((o) => o.key === curKey) : -1
+                  if (
+                    curIdx > 0 &&
+                    /^(?:\[[ ✔✓xX]\]\s+)?Write-in(?:\.\.\.|…)?$/i.test((activeOpts[curIdx].rawLabel ?? activeOpts[curIdx].label).trim())
+                  ) {
+                    const prevOpt = activeOpts[curIdx - 1]
+                    if (!/^(?:\[[ ✔✓xX]\]\s+)?Write-in(?:\.\.\.|…)?$/i.test((prevOpt.rawLabel ?? prevOpt.label).trim())) {
+                      void send({ keys: ['up', 'enter'], choice: prevOpt.rawLabel ?? prevOpt.label })
+                      return
+                    }
+                  }
+                  confirm.enter()
+                }}
+              >
+                {t('convo.agySubmitMulti')}
+              </button>
+            </div>
+          )}
           {(() => {
             // (Claude Code's permission, amend offered: one note input + explicit Deny/Allow buttons,
             // replacing the redundant third free-text form below.)
@@ -1959,6 +2111,7 @@ export function InlineReply({
             }
             if (dv || nonToolStartup) return null
             if (ocV2BoundReady) return null
+            if (target.agent === 'agy' && !agyWriteInOpen) return null
             return (
               <form
                 className="convo-ask-text"
@@ -1972,12 +2125,13 @@ export function InlineReply({
                 }
               >
                 <input
+                  ref={agyWriteInOpen ? agyInlineWriteInRef : undefined}
                   className="input"
                   value={text}
                   maxLength={2000}
                   disabled={cxStuck || busy}
-                  placeholder={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
-                  aria-label={t(cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
+                  placeholder={t(agyWriteInOpen ? 'convo.agyWriteInPlaceholder' : cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
+                  aria-label={t(agyWriteInOpen ? 'convo.agyWriteInPlaceholder' : cxq && !cxOther ? 'convo.askCodexNote' : opts.length > 0 ? 'convo.askOwnText' : 'convo.askText')}
                   autoCapitalize="none"
                   autoCorrect="off"
                   onChange={(e) => {
@@ -2015,15 +2169,15 @@ export function InlineReply({
                   {t(shown ? 'convo.hideScreen' : 'convo.showScreen')}
                 </button>
               )}
-              {opts.length === 0 && !termOnlyReason && (
+              {opts.length === 0 && !termOnlyReason && !agyWriteInOpen && (
                 <button type="button" className={'btn btn-ghost btn-sm convo-ask-act' + (confirm.asked === 'enter' ? ' is-confirm' : '')} disabled={!screen || busy} onClick={() => !busy && confirm.enter()}>
                   {t(confirm.asked === 'enter' ? 'reply.enterAgain' : 'convo.pressEnter')}
                 </button>
               )}
-              {(opts.length === 0 || (codexPartial && !opts.some((o) => /^No\b/i.test(o.label)))) && !termOnlyReason && escAction !== 'none' && (
+              {(agyWriteInOpen || ((opts.length === 0 || (codexPartial && !opts.some((o) => /^No\b/i.test(o.label)))) && escAction !== 'none')) && !termOnlyReason && (
                 // (With choices, the last one says no, and Esc does too; without choices or when the No option fell off a short Codex pane, keep Esc available.)
                 <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
-                  {t(escLabelKey(escAction))}
+                  {agyWriteInOpen ? t('convo.pressEscBack') : t(escLabelKey(escAction))}
                 </button>
               )}
             </div>

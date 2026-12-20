@@ -2207,3 +2207,77 @@ func TestCorraldGatedAgyPhase1FeatureFallback(t *testing.T) {
 		})
 	}
 }
+
+// TestCorraldGatedAgyPhase2FeatureFallback verifies P0-3: when a connected
+// corrald daemon advertises all DefaultFeatures EXCEPT proto.FeatureAgyPhase2,
+// runGated(..., Gate: "areplyv2:...") does not issue pane.send RPCs to the old
+// daemon and transparently falls back to SSH.
+func TestCorraldGatedAgyPhase2FeatureFallback(t *testing.T) {
+	var oldFeatures []string
+	for _, f := range proto.DefaultFeatures() {
+		if f != proto.FeatureAgyPhase2 {
+			oldFeatures = append(oldFeatures, f)
+		}
+	}
+	var rpcSendCount atomic.Int32
+	env := newFakeGatedEnvWithFeatures(t, oldFeatures, func(conn net.Conn, req proto.Request) {
+		if req.Method == proto.MethodPaneSend {
+			rpcSendCount.Add(1)
+		}
+		resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 6})
+		_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+	})
+
+	scr := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  echo hi",
+		"Run this command?",
+		"› 1. Yes, run command",
+		"  2. No, cancel",
+		"Enter confirm · Esc cancel",
+	}, "\n") + "\n"
+	_, dig, _ := screenOf([]byte(scr))
+	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			if strings.Contains(cmd, "corral-send-") {
+				env.sshCount.Add(1)
+				_, _ = io.Copy(io.Discard, ch)
+				_, _ = ch.Write([]byte("ssh-fallback-ok\n"))
+			} else {
+				_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + scr))
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+
+	beforeSSH := env.sshCount.Load()
+	beforeRPC := rpcSendCount.Load()
+	out, err := env.srv.runGated(context.Background(), env.sess, gatedReq{
+		Gate:          "areplyv2:" + dig,
+		Mode:          "herdr",
+		Pane:          "w1:p1",
+		Socket:        "/run/herdr.sock",
+		PID:           1234,
+		Start:         5678,
+		SID:           "11111111-1111-4111-8111-111111111111",
+		LenSpec:       "keys",
+		Keys:          []string{"1"},
+		Agent:         "agy",
+		MenuWant:      "1. Yes, run command",
+		InitialScreen: scr,
+		MaxOut:        4096,
+	})
+	if err != nil {
+		t.Fatalf("runGated(areplyv2) err=%v, want nil via SSH fallback", err)
+	}
+	if strings.TrimSpace(string(out)) != "ssh-fallback-ok" {
+		t.Fatalf("runGated(areplyv2) out=%q, want ssh-fallback-ok", string(out))
+	}
+	if env.sshCount.Load() != beforeSSH+1 {
+		t.Fatalf("runGated(areplyv2) did not execute SSH fallback (sshCount=%d -> %d)", beforeSSH, env.sshCount.Load())
+	}
+	if rpcSendCount.Load() != beforeRPC {
+		t.Fatalf("runGated(areplyv2) sent %d pane.send RPCs to old corrald lacking FeatureAgyPhase2", rpcSendCount.Load()-beforeRPC)
+	}
+}

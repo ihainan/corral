@@ -128,6 +128,9 @@ func ClassifyDialogKind(agent string, rd DialogReadiness) V2DialogKind {
 		}
 		return V2DialogQuestion
 
+	case "agy":
+		return classifyAgyDialogKind(rd)
+
 	default:
 		return V2DialogUnknown
 	}
@@ -718,6 +721,9 @@ func DialogStepKey(agent string, rd DialogReadiness) string {
 		}
 		return b.String()
 
+	case "agy":
+		return agyDialogStepKey(rd)
+
 	default:
 		return ""
 	}
@@ -882,6 +888,9 @@ func ResolveDialogDigitTargetV2(agent string, rd DialogReadiness, keys []string,
 	digit, ok := menuDigitKey(keys)
 	if !rd.Ready || rd.Menu == nil || !ok {
 		return "", ErrMenuUnreadable
+	}
+	if strings.EqualFold(strings.TrimSpace(agent), "agy") && (rd.AgyWriteInActive || rd.Menu.Kind == "agy_ask_writein") {
+		return "", ErrMenuChanged
 	}
 	if strings.TrimSpace(wantChoice) == "" {
 		return "", ErrMenuUnreadable
@@ -1062,6 +1071,9 @@ func VerifyDialogDigitTarget(agent string, rd DialogReadiness, keys []string, wa
 	if !rd.Ready || rd.Menu == nil || !ok || wantTarget == "" {
 		return ErrMenuUnreadable
 	}
+	if strings.EqualFold(strings.TrimSpace(agent), "agy") && (rd.AgyWriteInActive || rd.Menu.Kind == "agy_ask_writein") {
+		return ErrMenuChanged
+	}
 	if rd.Menu.Selected < 0 || rd.Menu.Selected >= len(rd.Menu.Options) {
 		return ErrMenuUnreadable
 	}
@@ -1142,6 +1154,8 @@ func isIntermediateMultiQuestionStep(agent string, rd DialogReadiness) bool {
 		return len(rd.Semantic.Tabs) > 1
 	case "opencode":
 		return isOpenCodeIntermediateQuestionStep(rd)
+	case "agy":
+		return isAgyIntermediateQuestionStep(rd)
 	default:
 		return false
 	}
@@ -1161,12 +1175,21 @@ func IsDialogFinalSubmitAction(agent string, rd DialogReadiness, keys []string, 
 		if ClassifyDialogKind(agent, rd) != V2DialogQuestion {
 			return false
 		}
+		if strings.EqualFold(strings.TrimSpace(agent), "agy") {
+			if !(rd.AgyWriteInActive || rd.Menu.Kind == "agy_ask_writein") {
+				return false
+			}
+			return !isIntermediateMultiQuestionStep(agent, rd)
+		}
 		if isIntermediateMultiQuestionStep(agent, rd) || isMultiSelectDialog(rd) {
 			return false
 		}
 		return true
 	}
 	if len(keys) == 1 && (keys[0] == "esc" || keys[0] == "Escape") {
+		if strings.EqualFold(strings.TrimSpace(agent), "agy") && (rd.AgyWriteInActive || rd.Menu.Kind == "agy_ask_writein") {
+			return false
+		}
 		return true
 	}
 	hasEnter := false
@@ -1184,7 +1207,16 @@ func IsDialogFinalSubmitAction(agent string, rd DialogReadiness, keys []string, 
 		if isDigit {
 			return false
 		}
-		// Walk arrows from rd.Menu.Selected to see if Enter lands on IsSubmit.
+		isAgy := strings.EqualFold(strings.TrimSpace(agent), "agy")
+		hasSubmitRow := false
+		for _, opt := range rd.Menu.Options {
+			if opt.IsSubmit {
+				hasSubmitRow = true
+				break
+			}
+		}
+		// Walk arrows from rd.Menu.Selected to see if Enter lands on IsSubmit
+		// (or for agy 1.6.1 without a dedicated Submit row, any non-Write-in row).
 		cur := rd.Menu.Selected
 		for _, k := range keys {
 			switch k {
@@ -1196,13 +1228,37 @@ func IsDialogFinalSubmitAction(agent string, rd DialogReadiness, keys []string, 
 				if cur < 0 || cur >= len(rd.Menu.Options) {
 					return false
 				}
-				if !rd.Menu.Options[cur].IsSubmit {
-					return false
+				opt := rd.Menu.Options[cur]
+				if opt.IsSubmit {
+					return !isIntermediateMultiQuestionStep(agent, rd)
 				}
-				return !isIntermediateMultiQuestionStep(agent, rd)
+				if isAgy && !hasSubmitRow && !isAgyWriteInLabel(opt.Label) {
+					return !isIntermediateMultiQuestionStep(agent, rd)
+				}
+				return false
 			}
 		}
 		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(agent), "agy") {
+		if isDigit && isAgyWriteInDigitAction(rd, keys) {
+			return false
+		}
+		if hasEnter && ClassifyDialogKind(agent, rd) == V2DialogQuestion {
+			cur := rd.Menu.Selected
+			for _, k := range keys {
+				switch k {
+				case "Up", "up":
+					cur--
+				case "Down", "down":
+					cur++
+				case "Enter", "enter":
+					if cur >= 0 && cur < len(rd.Menu.Options) && isAgyWriteInLabel(rd.Menu.Options[cur].Label) {
+						return false
+					}
+				}
+			}
+		}
 	}
 	if isIntermediateMultiQuestionStep(agent, rd) {
 		return false

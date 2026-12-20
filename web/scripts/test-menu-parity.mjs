@@ -35,7 +35,7 @@ const menuSrc = readFileSync(join(repoRoot, 'web', 'src', 'terminal', 'menu.ts')
 const menuJs = ts.transpileModule(menuSrc, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText
-const { choices, codexAsk, codexMenu, codexQuestionKey, menuPromptSame, refineCodexChoiceLabel, refineCodexChoices, textCols } = await import(
+const { choices, codexAsk, codexMenu, codexQuestionKey, escActionOf, menuPromptSame, promptRegion, refineCodexChoiceLabel, refineCodexChoices, textCols } = await import(
   `data:text/javascript;base64,${Buffer.from(menuJs).toString('base64')}`,
 )
 
@@ -50,14 +50,21 @@ for (const tc of cases) {
     tc.labels.length,
     `${tc.name}: frontend option count ${got.length} != backend expected ${tc.labels.length} (${JSON.stringify(got)})`,
   )
+  const isAgyNumbered = tc.agent === 'agy' && /^\s*(?:[❯›>]\s*)?1[.)]\s+/m.test(screen)
   for (let i = 0; i < tc.labels.length; i++) {
     const base = (got[i].rawLabel ?? got[i].label).split('\t')[0]
     const raw = tc.agent === 'codex' ? base.trim() : base.replace(/\s+/g, ' ').trim()
     assert.equal(raw, tc.labels[i], `${tc.name}: option[${i}] rawLabel mismatch`)
-    assert.ok(Array.isArray(got[i].keys) && got[i].keys.at(-1) === 'enter', `${tc.name}: option[${i}] must navigate via arrow+enter`)
+    if (isAgyNumbered && !/^(?:Submit(?:\s+All)?|Next)$/i.test(raw)) {
+      assert.equal(got[i].keys, undefined, `${tc.name}: agy numbered option[${i}] must send direct digit`)
+    } else {
+      assert.ok(Array.isArray(got[i].keys) && got[i].keys.at(-1) === 'enter', `${tc.name}: option[${i}] must navigate via arrow+enter`)
+    }
   }
-  // Verify the selected option has keys = ['enter'] (0 arrow steps).
-  assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
+  // Verify the selected option has keys = ['enter'] (0 arrow steps) when arrow-navigated.
+  if (!isAgyNumbered) {
+    assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
+  }
   if (tc.check_ask_own) {
     const ask = readAskScreen(screen)
     assert.equal(ask.kind, 'question', `${tc.name}: readAskScreen must parse as question`)
@@ -303,6 +310,25 @@ for (const tc of cases) {
     ['down', 'down', 'down', 'down', 'enter'],
     `claude-multiselect-opt1 Submit keys = ${JSON.stringify(submitChoice.keys)}, want 4x down + enter`,
   )
+}
+
+// Verify real agy 1.6.1 herdr screens strip default/auto status bars, preserve options & selection, and recognize Write-in...
+{
+  const realRunCmd = readFileSync(join(parityDir, 'agy-161-real-run-command.txt'), 'utf8')
+  const runReg = promptRegion(realRunCmd)
+  assert.equal(runReg.found, true, 'promptRegion must recognize agy-161-real-run-command')
+  assert.doesNotMatch(runReg.lines.join('\n'), /esc to cancel|⚑ 1 needs you|alt\+\[ agents/, 'agy-161-real-run-command must strip status bar')
+  const narrowRunCmd = realRunCmd.replace(
+    'esc to cancel                                                 Gemini Carbon · high · ⚑ 1 needs you · alt+[ agents',
+    'Gemini Carbon · high · ⚑ 1 needs you · alt+[ agents',
+  )
+  assert.equal(choices(narrowRunCmd, 'agy').length, 4, 'narrow agy run_command without esc prefix must still strip status bar and parse 4 options')
+
+  const realAskSingle = readFileSync(join(parityDir, 'agy-161-real-ask-single.txt'), 'utf8')
+  const askReg = promptRegion(realAskSingle)
+  assert.equal(askReg.found, true, 'promptRegion must recognize agy-161-real-ask-single')
+  assert.doesNotMatch(askReg.lines.join('\n'), /esc to cancel|⚑ 1 needs you|alt\+\[ agents/, 'agy-161-real-ask-single must strip status bar')
+  assert.equal(escActionOf(realAskSingle), 'skip', 'agy-161-real-ask-single Esc action must be skip')
 }
 
 // Verify ReplyDialog sends `choice` on Enter replies, handles menu_unreadable in both structured and fallback cards, and askCard uses askRefusalText.

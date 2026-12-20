@@ -493,6 +493,7 @@ export function ConversationView({
   onClearSendError,
   diagHint,
   hostReconnect,
+  openRunsRequest,
   review,
   readOnly,
 }: {
@@ -568,6 +569,7 @@ export function ConversationView({
   } | null
   review?: ChangesReviewSend
   readOnly?: boolean
+  openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null
 }) {
   const kActive = keysActive ?? active
   const { working, waits } = resolveWorkRunningState(agent?.status, Boolean(awaitingApproval))
@@ -2019,6 +2021,16 @@ export function ConversationView({
   const sideBind = convo.of && convo.status === 'ready' && convo.bind?.agent === 'claude' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(convo.bind.session) && !/^0{8}-/.test(convo.bind.session) ? convo.bind : undefined
   const sideIdent = sideBind ? [convo.of, sideBind.pane, sideBind.pid, sideBind.start, sideBind.session].join(' ') : ''
   if (btwShown && btwShown !== sideIdent) setBtwShown('')
+  const lastSideRunsSeqRef = useRef(0)
+  useEffect(() => {
+    if (!openRunsRequest || openRunsRequest.seq <= lastSideRunsSeqRef.current) return
+    if (openRunsRequest.kind !== 'side') return
+    lastSideRunsSeqRef.current = openRunsRequest.seq
+    if (!sideBind) {
+      const runningCount = convo.running?.length ?? 0
+      setOpenStrip((cur) => (cur === 'running' || cur === 'tasks' ? null : runningCount > 0 ? 'running' : 'tasks'))
+    }
+  }, [openRunsRequest, sideBind, convo.running?.length])
   // The dock (dock.tsx): on a screen 768 wide or more; open, its tab and
   // width the person's. Beside the thread where the thread keeps DOCK_THREAD
   // of its own beside the list, else over it, from the right.
@@ -2798,6 +2810,7 @@ export function ConversationView({
           agentKind={convo.bind?.agent ?? agent?.program}
           compactPre={convo.entries.findLast((e) => e.role === 'note' && (e.parts[0]?.event?.kind === 'compact' || e.parts[0]?.event?.kind === 'idle_compact') && (e.parts[0]?.event?.pre ?? 0) > 0)?.parts[0]?.event?.pre}
           onSide={sideBind && !head ? () => setBtwShown(sideIdent) : undefined} // (on the workbench: in the header's menu)
+          openRunsRequest={openRunsRequest}
         />
     ) : null
   const sideNode = sideShown && !externalSide ? (
@@ -5088,8 +5101,16 @@ export function ComposerModelSlot({ shown }: { shown: boolean }) {
   return set && shown ? <span className="composer-model" ref={set} /> : null // (hidden, as by is-held, is-asked, is-paneled: none)
 }
 
-function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model, effort, quota, via, auth, agentKind, compactPre, onSide }: { head?: boolean; statusAt?: HTMLElement | null; modelAt?: HTMLElement | null; quiet?: boolean; meta: ConvoMeta; goal?: string; active: boolean; mode?: ModeSwitch; model?: ModelSwitch; effort?: EffortSwitch; quota?: QuotaOf; via?: string; auth?: string; agentKind?: string; compactPre?: number; onSide?: () => void }) {
+function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model, effort, quota, via, auth, agentKind, compactPre, onSide, openRunsRequest }: { head?: boolean; statusAt?: HTMLElement | null; modelAt?: HTMLElement | null; quiet?: boolean; meta: ConvoMeta; goal?: string; active: boolean; mode?: ModeSwitch; model?: ModelSwitch; effort?: EffortSwitch; quota?: QuotaOf; via?: string; auth?: string; agentKind?: string; compactPre?: number; onSide?: () => void; openRunsRequest?: { seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null }) {
   const [open, setOpen] = useState<false | 'ctx' | 'model' | 'effort' | 'mode'>(false) // (which of its pop-ups)
+  const lastOpenRunsSeqRef = useRef(0)
+  const openRunsRef = useRef<{
+    onSide?: () => void
+    model?: ModelSwitch
+    effort?: EffortSwitch
+    mode?: ModeSwitch
+    locked: boolean
+  }>({ locked: false })
   const [modelFilter, setModelFilter] = useState('')
   // (Another agent bound meanwhile — the pane's program changed: its model and effort menus, of the one before, closed;
   // opened again, the list read is the new one's.)
@@ -5475,6 +5496,36 @@ function Runs({ head, statusAt, modelAt, quiet, meta, goal, active, mode, model,
     hasModelSwitch: !!(model && !model.lockedNote),
     hasLockedNote: !!model?.lockedNote,
   })
+  openRunsRef.current = { onSide, model, effort, mode, locked: chipView.locked }
+  useEffect(() => {
+    if (!openRunsRequest || openRunsRequest.seq <= lastOpenRunsSeqRef.current) return
+    lastOpenRunsSeqRef.current = openRunsRequest.seq
+    const cur = openRunsRef.current
+    if (openRunsRequest.kind === 'side') {
+      cur.onSide?.()
+      return
+    }
+    if (openRunsRequest.kind === 'model') {
+      if (cur.model && !cur.model.busy && !cur.locked) {
+        cur.model.onOpen()
+      }
+      if (cur.model?.can || cur.model?.lockedNote) setOpen('model')
+      return
+    }
+    if (openRunsRequest.kind === 'effort') {
+      if (cur.effort?.can) setOpen('effort')
+      else if (cur.model?.can || cur.model?.lockedNote) {
+        if (cur.model && !cur.model.busy && !cur.locked) cur.model.onOpen()
+        setOpen('model')
+      }
+      return
+    }
+    if (openRunsRequest.kind === 'mode') {
+      if (cur.mode?.onPick) setOpen('mode')
+      return
+    }
+    setOpen('ctx')
+  }, [openRunsRequest])
   const chipModelLabel = (raw: string) => {
     if (model?.now && model.displayName) {
       return model.displayName

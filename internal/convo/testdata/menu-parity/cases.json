@@ -641,5 +641,28 @@
       "[ ] todo item",
       "Chat about this"
     ]
+  },
+  {
+    "name": "agy-161-real-run-command",
+    "agent": "agy",
+    "file": "agy-161-real-run-command.txt",
+    "selected": 0,
+    "labels": [
+      "Yes, run command",
+      "Yes, and always allow in this conversation for commands that start with 'touch'",
+      "Yes, and always allow for commands that start with 'touch' (Persist to settings.json)",
+      "No, cancel"
+    ]
+  },
+  {
+    "name": "agy-161-real-ask-single",
+    "agent": "agy",
+    "file": "agy-161-real-ask-single.txt",
+    "selected": 0,
+    "labels": [
+      "Alpha",
+      "Beta",
+      "Write-in..."
+    ]
   }
 ]

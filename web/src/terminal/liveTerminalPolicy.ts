@@ -31,6 +31,8 @@ export type LiveReason =
   | 'picker'
   | 'subagent_view'
   | 'other_view'
+  | 'workspace_trust'
+  | 'auth_required'
   | 'box_draft'
   | 'draft'
   | 'typed_not_sent'
@@ -42,6 +44,8 @@ export type LiveNoteKey =
   | 'panel.why.picker'
   | 'panel.why.subagentView'
   | 'panel.why.otherView'
+  | 'panel.why.workspaceTrust'
+  | 'panel.why.authRequired'
   | 'panel.why.draft'
   | 'panel.why.typedNotSent'
   | 'panel.why.typedOtherView'
@@ -53,6 +57,8 @@ export type ComposerBlockKey =
   | 'agents.blocked.picker'
   | 'agents.blocked.subagentView'
   | 'agents.blocked.otherView'
+  | 'agents.blocked.workspaceTrust'
+  | 'agents.blocked.authRequired'
   | 'agents.blocked.unsent'
 
 export interface ScreenBlocker {
@@ -98,6 +104,8 @@ export const CONFIRMED_LIVE_CODES: ReadonlySet<string> = new Set<LiveReason>([
   'picker',
   'subagent_view',
   'other_view',
+  'workspace_trust',
+  'auth_required',
   'box_draft',
   'draft',
   'typed_not_sent',
@@ -167,6 +175,10 @@ export function liveTerminalNoteKey(reason: LiveReason): LiveNoteKey {
       return 'panel.why.subagentView'
     case 'other_view':
       return 'panel.why.otherView'
+    case 'workspace_trust':
+      return 'panel.why.workspaceTrust'
+    case 'auth_required':
+      return 'panel.why.authRequired'
     case 'box_draft':
     case 'draft':
       return 'panel.why.draft'
@@ -192,6 +204,10 @@ export function composerBlockKey(reason: LiveReason): ComposerBlockKey {
       return 'agents.blocked.subagentView'
     case 'other_view':
       return 'agents.blocked.otherView'
+    case 'workspace_trust':
+      return 'agents.blocked.workspaceTrust'
+    case 'auth_required':
+      return 'agents.blocked.authRequired'
     case 'typed_not_sent':
     case 'typed_other_view':
     case 'enter_not_taken':
@@ -209,6 +225,8 @@ export function isBlockerResolved(reason: LiveReason, obs: BlockerObservation): 
     if (
       reason === 'agent_waiting' ||
       reason === 'picker' ||
+      reason === 'workspace_trust' ||
+      reason === 'auth_required' ||
       reason === 'typed_not_sent' ||
       reason === 'typed_other_view' ||
       reason === 'enter_not_taken'

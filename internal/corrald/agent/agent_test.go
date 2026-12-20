@@ -8,10 +8,15 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+
+	"github.com/ihainan/corral/internal/corrald/proto"
 )
 
 func TestAgyBoxContextDividerAndHasText(t *testing.T) {
@@ -392,7 +397,67 @@ func TestAgyPhase1GeometricLocatorParity(t *testing.T) {
 	}
 }
 
-func TestHerdrExecutorGetPaneColsLayoutAndFallback(t *testing.T) {
+func spawnTestPTYChild(t *testing.T, cols int) int {
+	t.Helper()
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("no /proc")
+	}
+	py := `
+import fcntl, os, pty, signal, struct, sys, termios, time
+cols = int(sys.argv[1])
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, cols, 0, 0))
+pid = os.fork()
+if pid == 0:
+    os.dup2(s, 0); os.dup2(s, 1); os.dup2(s, 2)
+    os.close(m); os.close(s)
+    os.write(3, f"{os.getpid()}\n".encode())
+    os.close(3)
+    while True:
+        time.sleep(10)
+os.close(s)
+os.close(3)
+signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGKILL), sys.exit(0)))
+while True:
+    time.sleep(10)
+`
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-c", py, strconv.Itoa(cols))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.ExtraFiles = []*os.File{pw}
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		t.Fatalf("start pty helper: %v", err)
+	}
+	_ = pw.Close()
+	pgid := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+	buf := make([]byte, 32)
+	n, err := pr.Read(buf)
+	_ = pr.Close()
+	if err != nil {
+		t.Fatalf("read pty child pid: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil || childPID <= 0 {
+		t.Fatalf("bad pty child pid %q: %v", string(buf[:n]), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+	return childPID
+}
+
+func TestHerdrExecutorGetPaneColsPTY(t *testing.T) {
+	pid150 := spawnTestPTYChild(t, 150)
+	pid94 := spawnTestPTYChild(t, 94)
+	pid44 := spawnTestPTYChild(t, 44)
+
 	home := t.TempDir()
 	sockPath := filepath.Join(home, "herdr.sock")
 	ln, err := net.Listen("unix", sockPath)
@@ -402,7 +467,7 @@ func TestHerdrExecutorGetPaneColsLayoutAndFallback(t *testing.T) {
 	defer ln.Close()
 
 	var mu sync.Mutex
-	mode := "layout"
+	mode := "shell_pid"
 	var methods []string
 	go func() {
 		for {
@@ -431,23 +496,55 @@ func TestHerdrExecutorGetPaneColsLayoutAndFallback(t *testing.T) {
 				var resp map[string]any
 				switch req.Method {
 				case "pane.layout":
-					if curMode == "layout" {
+					// Wrong UI outer layout width (151 vs real PTY 150) must NEVER be used.
+					resp = map[string]any{"id": req.ID, "result": map[string]any{
+						"type": "pane_layout",
+						"layout": map[string]any{
+							"panes": []map[string]any{
+								{"pane_id": "p1", "rect": map[string]any{"x": 0, "y": 0, "width": 151, "height": 40}},
+							},
+						},
+					}}
+				case "pane.process_info":
+					switch curMode {
+					case "shell_pid":
 						resp = map[string]any{"id": req.ID, "result": map[string]any{
-							"type": "pane_layout",
-							"layout": map[string]any{
-								"panes": []map[string]any{
-									{"pane_id": "other", "rect": map[string]any{"x": 0, "y": 0, "width": 60, "height": 24}},
-									{"pane_id": "p1", "rect": map[string]any{"x": 60, "y": 0, "width": 108, "height": 24}},
+							"process_info": map[string]any{
+								"pane_id":   "p1",
+								"shell_pid": pid150,
+								"foreground_processes": []map[string]any{
+									{"pid": pid94, "name": "agy"},
 								},
 							},
 						}}
-					} else {
+					case "fg_pid":
+						resp = map[string]any{"id": req.ID, "result": map[string]any{
+							"process_info": map[string]any{
+								"pane_id":   "p1",
+								"shell_pid": 0,
+								"foreground_processes": []map[string]any{
+									{"pid": pid94, "name": "agy"},
+								},
+							},
+						}}
+					default:
 						resp = map[string]any{"id": req.ID, "error": map[string]any{"code": "unknown_method", "message": "not supported"}}
 					}
 				case "pane.get":
-					resp = map[string]any{"id": req.ID, "result": map[string]any{
-						"pane": map[string]any{"pane_id": "p1", "cols": 84},
-					}}
+					switch curMode {
+					case "fallback_get":
+						resp = map[string]any{"id": req.ID, "result": map[string]any{
+							"pane": map[string]any{"pane_id": "p1", "cols": 84},
+						}}
+					case "small_cols":
+						resp = map[string]any{"id": req.ID, "result": map[string]any{
+							"pane": map[string]any{"pane_id": "p1", "cols": 8},
+						}}
+					default:
+						resp = map[string]any{"id": req.ID, "result": map[string]any{
+							"pane": map[string]any{"pane_id": "p1"},
+						}}
+					}
 				}
 				b, _ := json.Marshal(resp)
 				_, _ = conn.Write(append(b, '\n'))
@@ -460,25 +557,158 @@ func TestHerdrExecutorGetPaneColsLayoutAndFallback(t *testing.T) {
 	val.UpdateHerdrSockets("test", []string{sockPath})
 	exec := NewHerdrExecutorForTest(uid, "/proc", val)
 
-	// 1. Primary path: pane.layout returns 108 without dialing pane.get.
-	if got := exec.GetPaneCols(context.Background(), sockPath, "p1"); got != 108 {
-		t.Fatalf("GetPaneCols(layout) = %d, want 108", got)
+	// 1. Primary path: pane.process_info -> real PTY TIOCGWINSZ (150), never calling pane.layout or pane.get.
+	if got := exec.GetPaneCols(context.Background(), sockPath, "p1"); got != 150 {
+		t.Fatalf("GetPaneCols(shell_pid) = %d, want 150", got)
 	}
 	mu.Lock()
-	if len(methods) != 1 || methods[0] != "pane.layout" {
-		t.Fatalf("expected single pane.layout RPC, got %v", methods)
+	if len(methods) != 1 || methods[0] != "pane.process_info" {
+		t.Fatalf("expected single pane.process_info RPC, got %v", methods)
 	}
-	mode = "fallback"
+	mode = "fg_pid"
 	methods = nil
 	mu.Unlock()
 
-	// 2. Fallback path: pane.layout errors -> dials fresh connection for pane.get and returns 84.
-	if got := exec.GetPaneCols(context.Background(), sockPath, "p1"); got != 84 {
-		t.Fatalf("GetPaneCols(fallback) = %d, want 84", got)
+	// 2. Primary path via foreground_processes[].pid when shell_pid is absent (94).
+	if got := exec.GetPaneCols(context.Background(), sockPath, "p1"); got != 94 {
+		t.Fatalf("GetPaneCols(fg_pid) = %d, want 94", got)
 	}
 	mu.Lock()
-	if len(methods) != 2 || methods[0] != "pane.layout" || methods[1] != "pane.get" {
-		t.Fatalf("expected [pane.layout pane.get], got %v", methods)
+	if len(methods) != 1 || methods[0] != "pane.process_info" {
+		t.Fatalf("expected single pane.process_info RPC for fg_pid, got %v", methods)
 	}
+	mode = "fallback_get"
+	methods = nil
 	mu.Unlock()
+
+	// 3. Fallback path: pane.process_info errors -> dials fresh connection for pane.get and returns 84.
+	if got := exec.GetPaneCols(context.Background(), sockPath, "p1"); got != 84 {
+		t.Fatalf("GetPaneCols(fallback_get) = %d, want 84", got)
+	}
+	mu.Lock()
+	if len(methods) != 2 || methods[0] != "pane.process_info" || methods[1] != "pane.get" {
+		t.Fatalf("expected [pane.process_info pane.get], got %v", methods)
+	}
+	mode = "none"
+	methods = nil
+	mu.Unlock()
+
+	// 4. Both unavailable -> returns 0 (never falls back to pane.layout).
+	if got := exec.GetPaneCols(context.Background(), sockPath, "p1"); got != 0 {
+		t.Fatalf("GetPaneCols(none) = %d, want 0", got)
+	}
+	mu.Lock()
+	if len(methods) != 2 || methods[0] != "pane.process_info" || methods[1] != "pane.get" {
+		t.Fatalf("expected [pane.process_info pane.get], got %v", methods)
+	}
+	mode = "small_cols"
+	methods = nil
+	mu.Unlock()
+
+	// 5. pane.get cols < 12 is ignored -> returns 0.
+	if got := exec.GetPaneCols(context.Background(), sockPath, "p1"); got != 0 {
+		t.Fatalf("GetPaneCols(small_cols) = %d, want 0", got)
+	}
+
+	// 6. gatedRun.agyPaneCols falls back to r.p.PID PTY TIOCGWINSZ when GetPaneCols returns 0.
+	loc, err := NewLocator(LocatorOptions{Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := NewPaneSender(loc, val, NewTmuxExecutor(home), exec)
+	gr := &gatedRun{
+		ps:  ps,
+		ctx: context.Background(),
+		p: proto.PaneSendParams{
+			Mode:   "herdr",
+			Pane:   "p1",
+			Socket: sockPath,
+			PID:    int64(pid44),
+		},
+	}
+	if got := gr.agyPaneCols(); got != 44 {
+		t.Fatalf("gatedRun.agyPaneCols(pid44 fallback) = %d, want 44", got)
+	}
+}
+
+func TestAgyRealHerdrCapturesPTYColsRegression(t *testing.T) {
+	captures := []struct {
+		name         string
+		ptyCols      int
+		wrongLayoutW int
+		histCols     int
+		promptLine   string
+	}{
+		{
+			name:         "default_w46_p1_150",
+			ptyCols:      150,
+			wrongLayoutW: 151,
+			histCols:     60,
+			promptLine:   ">", // real capture has no trailing space after '>'
+		},
+		{
+			name:         "session3_w3Y_p5_94",
+			ptyCols:      94,
+			wrongLayoutW: 56,
+			histCols:     58,
+			promptLine:   "> ",
+		},
+		{
+			name:         "corral_ihainan_3_w5_p7_44",
+			ptyCols:      44,
+			wrongLayoutW: 149,
+			histCols:     41,
+			promptLine:   "> ",
+		},
+	}
+
+	for _, tc := range captures {
+		t.Run(tc.name, func(t *testing.T) {
+			rLive := strings.Repeat("─", tc.ptyCols)
+			rHist := strings.Repeat("─", tc.histCols)
+			scr := strings.Join([]string{
+				"● Previous output with history divider",
+				rHist,
+				"> old message",
+				rHist,
+				"● Done.",
+				rLive,
+				tc.promptLine,
+				rLive,
+				"? for shortcuts   auto · Gemini Neon · high",
+			}, "\n")
+
+			// Real PTY column width succeeds and recognizes empty ">" input box.
+			box, ok := agyBoxWithCols(scr, tc.ptyCols)
+			if !ok {
+				t.Fatalf("corrald agyBoxWithCols(ptyCols=%d) = false, want true", tc.ptyCols)
+			}
+			if agyBoxHasText(box) {
+				t.Fatalf("corrald agyBoxHasText = true, want false (box=%q)", box)
+			}
+			if got := agyBoxChevron(box); got != '>' {
+				t.Fatalf("corrald agyBoxChevron = %q, want '>'", got)
+			}
+			dig, okDig := agyBoxDigestWithCols(scr, tc.ptyCols)
+			if !okDig || dig == "" {
+				t.Fatalf("corrald agyBoxDigestWithCols(ptyCols=%d) = (%q, %v)", tc.ptyCols, dig, okDig)
+			}
+
+			// Wrong pane.layout rect.width reproduces the regression and fails.
+			if _, okWrong := agyBoxWithCols(scr, tc.wrongLayoutW); okWrong {
+				t.Fatalf("expected wrong layout width %d to fail matching %d-col dividers", tc.wrongLayoutW, tc.ptyCols)
+			}
+
+			// Stale history divider alone is STILL rejected when real PTY cols are supplied.
+			histOnly := strings.Join([]string{
+				rHist,
+				"> stale history prompt",
+				rHist,
+				"? for shortcuts   auto · Gemini Neon · high",
+			}, "\n")
+			if _, okHist := agyBoxWithCols(histOnly, tc.ptyCols); okHist {
+				t.Fatalf("stale %d-col history divider must be rejected at ptyCols=%d", tc.histCols, tc.ptyCols)
+			}
+		})
+	}
 }

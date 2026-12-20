@@ -1411,6 +1411,8 @@ func TestConvoGatedHerdrParity(t *testing.T) {
 				switch req.Method {
 				case "pane.read":
 					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": screen}}}
+				case "pane.process_info":
+					resp = map[string]any{"id": req.ID, "error": map[string]any{"code": "unknown_method", "message": "not supported"}}
 				case "pane.get":
 					if failPaneGet {
 						resp = map[string]any{"id": req.ID, "error": map[string]any{"code": "not_found", "message": "pane unavailable"}}
@@ -1849,6 +1851,8 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 							},
 						},
 					}}
+				case "pane.process_info":
+					resp = map[string]any{"id": req.ID, "error": map[string]any{"code": "unknown_method", "message": "not supported"}}
 				case "pane.get":
 					resp = map[string]any{"id": req.ID, "result": map[string]any{"pane": map[string]any{"pane_id": req.Params["pane_id"], "cols": 48}}}
 				case "pane.send_text":
@@ -1921,6 +1925,9 @@ sub = args[1]
 if sub == "layout":
     pane = args[3] if len(args) >= 4 and args[2] == "--pane" else args[2]
     req = {"id": "1", "method": "pane.layout", "params": {"pane_id": pane}}
+elif sub == "process-info":
+    pane = args[3] if len(args) >= 4 and args[2] == "--pane" else args[2]
+    req = {"id": "1", "method": "pane.process_info", "params": {"pane_id": pane}}
 elif sub == "read":
     pane = args[2]
     params = {"pane_id": pane, "source": "visible"}
@@ -1963,7 +1970,7 @@ if resp.get("error"):
     sys.exit(1)
 if sub == "read":
     sys.stdout.write(resp["result"]["read"]["text"])
-elif sub in ("get", "layout"):
+elif sub in ("get", "layout", "process-info"):
     sys.stdout.write(json.dumps(resp))
 `
 	if err := os.WriteFile(filepath.Join(shimDir, "herdr"), []byte(herdrShim), 0o755); err != nil {

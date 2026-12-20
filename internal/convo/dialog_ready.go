@@ -7,10 +7,11 @@ import "strings"
 // frame, missing key-hint footer, ambiguous focus, or history-boundary
 // conflict fails closed with Ready=false and a machine-readable Reason.
 type DialogReadiness struct {
-	Ready    bool            `json:"ready"`
-	Reason   string          `json:"reason,omitempty"`
-	Menu     *ParsedMenu     `json:"-"`
-	Semantic *PromptSemantic `json:"-"`
+	Ready            bool            `json:"ready"`
+	Reason           string          `json:"reason,omitempty"`
+	Menu             *ParsedMenu     `json:"-"`
+	Semantic         *PromptSemantic `json:"-"`
+	AgyWriteInActive bool            `json:"-"`
 }
 
 // CheckDialogReady runs strict fail-closed dialog readiness checks for an
@@ -86,11 +87,7 @@ func CheckDialogReady(agent, rawScreen string) DialogReadiness {
 		return DialogReadiness{Ready: false, Reason: "opencode_dialog_not_ready"}
 
 	case "agy":
-		m, ok := ParseChoiceMenuFor("agy", rawScreen)
-		if !ok || m == nil {
-			return DialogReadiness{Ready: false, Reason: "agy_dialog_not_ready"}
-		}
-		return DialogReadiness{Ready: true, Menu: m}
+		return checkAgyDialogReady(rawScreen)
 
 	case "devin":
 		m, ok := ParseChoiceMenuFor("devin", rawScreen)

@@ -105,7 +105,25 @@ func claudeScreenAsks(plain string) bool {
 	return false
 }
 
-// inspectScreenBlocker classifies whether a pane's ANSI screen currently has a
+var (
+	agyBlockerTrustRe    = regexp.MustCompile(`(?i)\b(?:Do you trust the files in this folder\?|Trust folder)\b`)
+	agyBlockerSubagentRe = regexp.MustCompile(`(?i)\b(?:Viewing subagent|esc to return|ctrl\+o\s+to\s+return)\b`)
+	agyBlockerAuthRe     = regexp.MustCompile(`(?i)\b(?:Sign in with Google|authentication required|run agy login)\b`)
+)
+
+func agyTopLevelBlocker(plain string) string {
+	if agyBlockerTrustRe.MatchString(plain) {
+		return "workspace_trust"
+	}
+	if agyBlockerSubagentRe.MatchString(plain) {
+		return "subagent_view"
+	}
+	if agyBlockerAuthRe.MatchString(plain) {
+		return "auth_required"
+	}
+	return ""
+}
+
 // terminal blocker (unsent draft, subagent/other view, picker, waiting dialog,
 // or missing input box) or is clear for chat sending (Code == "").
 func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker {
@@ -172,6 +190,9 @@ func inspectScreenBlockerWithCols(agent, ansiScreen string, waiting bool, paneCo
 		return screenBlocker{Code: "no_input"}
 
 	case "agy":
+		if top := agyTopLevelBlocker(plain); top != "" {
+			return screenBlocker{Code: top}
+		}
 		switch err := agyIdleInputColorWithCols(norm, paneCols); {
 		case err == nil, errors.Is(err, errAgyModePrompt):
 			if waiting {

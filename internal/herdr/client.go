@@ -264,32 +264,9 @@ func (c *Client) Snapshot(ctx context.Context) (*Snapshot, error) {
 	if res.Snapshot == nil || res.Snapshot.Panes == nil || res.Snapshot.Workspaces == nil {
 		return nil, errors.New("herdr snapshot missing panes or workspaces field")
 	}
-	if len(res.Snapshot.Layouts) > 0 {
-		widthByPane := make(map[string]int)
-		for _, lay := range res.Snapshot.Layouts {
-			for _, lp := range lay.Panes {
-				if lp.PaneID != "" && lp.Rect.Width > 0 {
-					widthByPane[lp.PaneID] = lp.Rect.Width
-				}
-			}
-		}
-		if len(widthByPane) > 0 {
-			for i := range res.Snapshot.Panes {
-				if res.Snapshot.Panes[i].Cols == 0 {
-					if w := widthByPane[res.Snapshot.Panes[i].ID]; w > 0 {
-						res.Snapshot.Panes[i].Cols = w
-					}
-				}
-			}
-			for i := range res.Snapshot.Agents {
-				if res.Snapshot.Agents[i].Cols == 0 {
-					if w := widthByPane[res.Snapshot.Agents[i].ID]; w > 0 {
-						res.Snapshot.Agents[i].Cols = w
-					}
-				}
-			}
-		}
-	}
+	// Do NOT backfill Pane.Cols / Agent.Cols from Snapshot.Layouts[].Rect.Width:
+	// layout rect.width is the UI outer frame width (including scrollbar/border
+	// or stale layout geometry) and differs from the real kernel PTY column width.
 	return res.Snapshot, nil
 }
 

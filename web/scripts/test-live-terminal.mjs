@@ -78,6 +78,8 @@ const expectedNotes = {
   picker: ['panel.why.picker', 'agents.blocked.picker'],
   subagent_view: ['panel.why.subagentView', 'agents.blocked.subagentView'],
   other_view: ['panel.why.otherView', 'agents.blocked.otherView'],
+  workspace_trust: ['panel.why.workspaceTrust', 'agents.blocked.workspaceTrust'],
+  auth_required: ['panel.why.authRequired', 'agents.blocked.authRequired'],
   box_draft: ['panel.why.draft', 'agents.blocked.draft'],
   draft: ['panel.why.draft', 'agents.blocked.draft'],
   typed_not_sent: ['panel.why.typedNotSent', 'agents.blocked.unsent'],

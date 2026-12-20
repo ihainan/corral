@@ -3179,6 +3179,7 @@ button.gch-ut:hover { background: var(--term-hover); }
   .convo-ask-amend-acts .btn { min-height: 44px; }
 }
 .convo-ask-more { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
+.convo-ask-submit { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-ask-more .convo-ask-go { align-self: auto; }
 .term-root .convo-ask-more:has(.convo-ask-go) .convo-ask-act { height: var(--h-btn); padding: 0 12px; font-size: var(--fs-ui); line-height: var(--lh-ui); }
 /* (What the card's foot does: buttons that look it, each saying what it presses) */
@@ -3271,6 +3272,9 @@ p.convo-ask-desc { margin: 0 0 8px; font-size: var(--fs-ui); line-height: var(--
 .convo-ask-conflict { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; max-width: 100%; padding: 8px 12px; border-radius: var(--r); border: 1px solid var(--term-warn-text, var(--warn)); background: color-mix(in srgb, var(--term-warn-text, var(--warn)) 8%, transparent); }
 .convo-ask-conflict-text { margin: 0; flex: 1 1 160px; min-width: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; color: var(--term-warn-text, var(--warn)); overflow-wrap: anywhere; }
 .convo-ask-conflict-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.convo-ask-security-warn { display: flex; align-items: flex-start; gap: 8px; min-width: 0; max-width: 100%; padding: 8px 12px; margin-bottom: 8px; border-radius: var(--r); border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--line)); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-sub); line-height: var(--lh-sub); font-weight: 500; }
+.convo-ask-security-warn-ic { flex: 0 0 auto; margin-top: 2px; }
+.convo-ask-security-warn-text { margin: 0; flex: 1 1 160px; min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
 .convo-ask-label { min-width: 0; line-height: 22px; font-weight: 500; overflow-wrap: anywhere; white-space: pre-wrap; }
 .convo-ask-keys { margin: 0; color: var(--term-fg-3); font-size: var(--fs-sub); line-height: var(--lh-sub); }
 /* What the agent set going and left to itself, over the composer */

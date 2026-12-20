@@ -72,55 +72,67 @@ func unwrapAgyScreenColsStr(raw string) (string, int) {
 	return rest, n
 }
 
-// herdrPaneColsSh emits a POSIX shell snippet that resolves a herdr pane's
-// column width into varName (defaulting to 0). It queries `herdr pane layout`
-// first using a key-order-independent JSON brace parser (handling nested
-// `rect` objects), and falls back to legacy `herdr pane get` `"cols"`.
+// herdrPaneColsSh emits a POSIX shell snippet that resolves a herdr pane's real
+// PTY column width into varName (defaulting to 0).
+// Priority 1: query `herdr pane process-info --pane <pane>`, extract shell_pid
+// and foreground_processes[].pid (key-order independent), and read the kernel
+// PTY column width via `stty size` on /proc/<pid>/fd/{0,1,2} (Linux) or
+// /dev/$(ps -o tty= -p <pid>) (macOS/BSD). Never uses `herdr pane layout`
+// rect.width (UI outer frame width, not PTY column width).
+// Priority 2: fall back to explicit `"cols"` from `herdr pane get <pane>` when
+// >= 12; otherwise leave varName=0.
 func herdrPaneColsSh(paneExpr, varName string) string {
 	return varName + `=0
-_hpl=$(HERDR_SOCKET_PATH=$sock herdr pane layout --pane ` + paneExpr + ` 2>/dev/null 9>&-)
-if [ -n "$_hpl" ]; then
-  ` + varName + `=$(printf '%s' "$_hpl" | LC_ALL=C awk -v pid=` + paneExpr + ` '
-    { buf = buf $0 }
+_hpi=$(HERDR_SOCKET_PATH=$sock herdr pane process-info --pane ` + paneExpr + ` 2>/dev/null 9>&-)
+if [ -n "$_hpi" ]; then
+  _hpids=$(printf '%s\n' "$_hpi" | LC_ALL=C awk '
+    { buf = buf " " $0 }
     END {
-      n = length(buf); depth = 0; inq = 0; esc = 0
-      for (i = 1; i <= n; i++) {
-        ch = substr(buf, i, 1)
-        if (inq) {
-          if (esc) esc = 0
-          else if (ch == "\\") esc = 1
-          else if (ch == "\"") inq = 0
-          continue
-        }
-        if (ch == "\"") { inq = 1; continue }
-        if (ch == "{") { depth++; stk[depth] = i; continue }
-        if (ch == "}" && depth > 0) {
-          s = substr(buf, stk[depth], i - stk[depth] + 1)
-          depth--
-          p1 = index(s, "\"pane_id\"")
-          if (p1 > 0) {
-            rest = substr(s, p1 + 9)
-            if (index(rest, "\"pane_id\"") == 0 && match(rest, /^[ 	]*:[ 	]*"[^"]*"/)) {
-              v = substr(rest, RSTART, RLENGTH)
-              sub(/^[ 	]*:[ 	]*"/, "", v)
-              sub(/"$/, "", v)
-              if (v == pid && match(s, /"width"[ 	]*:[ 	]*[0-9]+/)) {
-                w = substr(s, RSTART, RLENGTH)
-                sub(/^"width"[ 	]*:[ 	]*/, "", w)
-                print w
-                exit
-              }
-            }
-          }
+      if (match(buf, /"shell_pid"[ 	]*:[ 	]*[0-9]+/)) {
+        s = substr(buf, RSTART, RLENGTH)
+        sub(/^"shell_pid"[ 	]*:[ 	]*/, "", s)
+        if (s + 0 > 0 && !seen[s]++) print s
+      }
+      fp = index(buf, "\"foreground_processes\"")
+      if (fp > 0) {
+        rest = substr(buf, fp)
+        while (match(rest, /"pid"[ 	]*:[ 	]*[0-9]+/)) {
+          s = substr(rest, RSTART, RLENGTH)
+          sub(/^"pid"[ 	]*:[ 	]*/, "", s)
+          if (s + 0 > 0 && !seen[s]++) print s
+          rest = substr(rest, RSTART + RLENGTH)
+          if (++k >= 4) break
         }
       }
     }')
+  for _ppid in $_hpids; do
+    case $_ppid in ''|*[!0-9]*) continue ;; esac
+    if [ -d "/proc/$_ppid/fd" ]; then
+      for _pfd in 0 1 2; do
+        [ -c "/proc/$_ppid/fd/$_pfd" ] || continue
+        _sz=$(stty size <"/proc/$_ppid/fd/$_pfd" 2>/dev/null 9>&-)
+        case $_sz in *[0-9]" "[0-9]*) _cw=${_sz##* } ;; *) _cw=0 ;; esac
+        case $_cw in ''|*[!0-9]*) _cw=0 ;; esac
+        if [ "$_cw" -ge 12 ]; then ` + varName + `=$_cw; break; fi
+      done
+    else
+      _ptty=$(ps -o tty= -p "$_ppid" 2>/dev/null 9>&- | tr -d '[:space:]')
+      case $_ptty in ''|'?'|'??'|/*|*..*|*[!A-Za-z0-9_./-]*) _ptty= ;; esac
+      if [ -n "$_ptty" ] && [ -c "/dev/$_ptty" ]; then
+        _sz=$(stty size <"/dev/$_ptty" 2>/dev/null 9>&-)
+        case $_sz in *[0-9]" "[0-9]*) _cw=${_sz##* } ;; *) _cw=0 ;; esac
+        case $_cw in ''|*[!0-9]*) _cw=0 ;; esac
+        if [ "$_cw" -ge 12 ]; then ` + varName + `=$_cw; fi
+      fi
+    fi
+    [ "$` + varName + `" -ge 12 ] && break
+  done
 fi
-case $` + varName + ` in ''|*[!0-9]*) ` + varName + `=0 ;; esac
 if [ "$` + varName + `" -lt 12 ]; then
   _hpg=$(HERDR_SOCKET_PATH=$sock herdr pane get ` + paneExpr + ` 2>/dev/null 9>&-)
   ` + varName + `=$(printf '%s' "$_hpg" | sed -n 's/.*"cols" *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
   case $` + varName + ` in ''|*[!0-9]*) ` + varName + `=0 ;; esac
+  [ "$` + varName + `" -lt 12 ] && ` + varName + `=0
 fi`
 }
 
@@ -1895,14 +1907,14 @@ func (s *Server) agyPaneCols(sess *term.Session, pane string) int {
 	if s == nil || sess == nil || pane == "" {
 		return 0
 	}
-	if sess.CurrentPersistence() == "herdr" {
-		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && hp.Cols >= 12 {
-			return hp.Cols
-		}
-	}
 	if v, ok := s.agyPaneColsCache.Load(sess.ID + "\x00" + pane); ok {
 		if cols, ok2 := v.(int); ok2 && cols >= 12 {
 			return cols
+		}
+	}
+	if sess.CurrentPersistence() == "herdr" {
+		if hp, ok := s.herdrSocks.paneOf(sess.ID, pane); ok && hp.Cols >= 12 {
+			return hp.Cols
 		}
 	}
 	return 0

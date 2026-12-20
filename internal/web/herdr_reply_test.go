@@ -45,6 +45,7 @@ type fakeHerdr struct {
 	createTermID string
 	onRead       func(source string) string             // optional hook invoked under f.mu on pane.read; non-empty return overrides text
 	onKeys       func(keys []any)                       // optional hook invoked under f.mu after pane.send_keys
+	onInput      func(text string)                      // optional hook invoked under f.mu after pane.send_input
 	tabs         []any                                  // the snapshot's tabs
 	panes        []any                                  // the snapshot's panes
 	agents       []any                                  // the snapshot's agent panes
@@ -152,6 +153,20 @@ func (f *fakeHerdr) serve(c net.Conn) {
 			req.Params["method"] = req.Method
 			f.sent = append(f.sent, req.Params)
 		case "pane.send_keys", "pane.send_input":
+			if req.Method == "pane.send_input" {
+				if v, hasKeys := req.Params["keys"]; hasKeys && v == nil {
+					f.mu.Unlock()
+					b, _ := json.Marshal(map[string]any{
+						"id": req.ID,
+						"error": map[string]any{
+							"code":    "invalid_request",
+							"message": "invalid request: invalid type: null, expected a sequence",
+						},
+					})
+					c.Write(append(b, '\n'))
+					return
+				}
+			}
 			switch f.onSend {
 			case "refuse":
 				f.mu.Unlock()
@@ -169,6 +184,11 @@ func (f *fakeHerdr) serve(c net.Conn) {
 			if req.Method == "pane.send_keys" && f.onKeys != nil {
 				if ks, ok := req.Params["keys"].([]any); ok {
 					f.onKeys(ks)
+				}
+			}
+			if req.Method == "pane.send_input" && f.onInput != nil {
+				if txt, ok := req.Params["text"].(string); ok {
+					f.onInput(txt)
 				}
 			}
 		}
@@ -1904,5 +1924,37 @@ func TestHerdrOpenCodeHorizontalPermissionEnter(t *testing.T) {
 	mustStatus(t, rSwitched, 409, "OpenCode switched TerminalID must refuse")
 	if rSwitched.code() != errCodeApprovalTerminalOnly || len(hd.typed()) != 0 {
 		t.Fatalf("OpenCode switched TerminalID = (%q, typed=%v), want %s and 0 keys", rSwitched.code(), hd.typed(), errCodeApprovalTerminalOnly)
+	}
+}
+
+func TestHerdrReplyFakeRejectsNullKeys(t *testing.T) {
+	hd := newFakeHerdr(t)
+	conn, err := net.Dial("unix", hd.path)
+	if err != nil {
+		t.Fatalf("dial fakeHerdr: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(`{"id":"1","method":"pane.send_input","params":{"pane_id":"w1:p1","text":"a","keys":null}}` + "\n")); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	var resp struct {
+		ID    string `json:"id"`
+		Error *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(line, &resp); err != nil {
+		t.Fatalf("unmarshal response %q: %v", string(line), err)
+	}
+	if resp.Error == nil || resp.Error.Code != "invalid_request" {
+		t.Fatalf("expected invalid_request error for keys:null, got %s", string(line))
+	}
+	if len(hd.typed()) != 0 {
+		t.Fatalf("fakeHerdr recorded rejected send_input: %v", hd.typed())
 	}
 }

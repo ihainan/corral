@@ -500,7 +500,8 @@ const buildEnv = () => {
   const opts = choices(agyNarrowPath, 'agy')
   assert.equal(opts.length, 3, 'agy narrow path menu must parse 3 choices')
   assert.equal(opts[1].rawLabel, 'Always allow /work/long-directory/bin/tool', 'agy mid-path soft wrap must join without space')
-  assert.deepEqual(opts[1].keys, ['down', 'enter'], 'Esc to cancel menu uses arrow+enter')
+  assert.equal(opts[1].key, '2', 'agy numbered menu uses direct digit key')
+  assert.equal(opts[1].keys, undefined, 'agy numbered menu should not fall back to arrow+enter')
 
   // Column-0 wrap on the LAST numbered option (option 2 of 2), including hint keyword in path.
   const agyLastWrap = [
@@ -516,7 +517,8 @@ const buildEnv = () => {
   const lastOpts = choices(agyLastWrap, 'agy')
   assert.equal(lastOpts.length, 2, 'agy last-option wrap must parse 2 choices')
   assert.equal(lastOpts[1].rawLabel, 'Always allow /work/long-directory/bin/cancel-tool', 'agy last-option wrap must join without space')
-  assert.deepEqual(lastOpts[1].keys, ['down', 'enter'])
+  assert.equal(lastOpts[1].key, '2')
+  assert.equal(lastOpts[1].keys, undefined)
 
   // Stale menu followed by unrelated output must not parse.
   const staleOut = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nRunning command...\n'

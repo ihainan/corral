@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1893,24 +1894,109 @@ func TestAgyPhase1GeometricLocatorAndParity(t *testing.T) {
 		t.Fatalf("plain-text agyBoxBounds must treat known placeholder as empty for tab-complete exception")
 	}
 
-	// P0-2: unwrapAgyScreenCols and herdrPaneColsSh (key-order independent with nested rect + area).
+	// P0-2: unwrapAgyScreenCols and herdrPaneColsSh (process-info PTY TIOCGWINSZ/stty
+	// first, never using pane layout rect.width; fallback to pane get "cols", else 0).
 	rawWithHdr := []byte("CORRAL_PCOLS=104\n" + r48 + "\n> \n" + r48 + "\n")
 	cleanBytes, parsedCols := unwrapAgyScreenCols(rawWithHdr)
 	if parsedCols != 104 || strings.HasPrefix(string(cleanBytes), "CORRAL_PCOLS=") {
 		t.Fatalf("unwrapAgyScreenCols = (%q, %d), want stripped header and cols=104", string(cleanBytes), parsedCols)
 	}
+	spawnPTY := func(cols int) int {
+		t.Helper()
+		py := `
+import fcntl, os, pty, signal, struct, sys, termios, time
+cols = int(sys.argv[1])
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, cols, 0, 0))
+pid = os.fork()
+if pid == 0:
+    os.dup2(s, 0); os.dup2(s, 1); os.dup2(s, 2)
+    os.close(m); os.close(s)
+    os.write(3, f"{os.getpid()}\n".encode())
+    os.close(3)
+    while True:
+        time.sleep(10)
+os.close(s)
+os.close(3)
+signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGKILL), sys.exit(0)))
+while True:
+    time.sleep(10)
+`
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("python3", "-c", py, strconv.Itoa(cols))
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.ExtraFiles = []*os.File{pw}
+		if err := cmd.Start(); err != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+			t.Fatalf("start pty helper: %v", err)
+		}
+		_ = pw.Close()
+		pgid := cmd.Process.Pid
+		t.Cleanup(func() {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			_ = cmd.Wait()
+		})
+		buf := make([]byte, 32)
+		n, err := pr.Read(buf)
+		_ = pr.Close()
+		if err != nil {
+			t.Fatalf("read pty pid: %v", err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+		if err != nil || pid <= 0 {
+			t.Fatalf("bad pty pid %q: %v", string(buf[:n]), err)
+		}
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		return pid
+	}
+	pid150 := spawnPTY(150)
+	pid94 := spawnPTY(94)
+
 	dir := t.TempDir()
 	fakeHerdr := filepath.Join(dir, "herdr")
-	herdrLayoutJSON := `{"ok":true,"result":{"type":"pane_layout","layout":{"area":{"width":240,"height":50},"panes":[{"rect":{"x":0,"y":0,"width":96,"height":50},"pane_id":"p1"},{"pane_id":"p2","rect":{"x":96,"y":0,"width":144,"height":50}}]}}}`
-	if err := os.WriteFile(fakeHerdr, []byte("#!/bin/sh\nprintf '%s' '"+herdrLayoutJSON+"'\n"), 0o755); err != nil {
+	// Fake herdr supporting:
+	// - p1: process-info with reversed key order (foreground_processes before shell_pid), real 150-col PTY; layout lies with 151
+	// - p2: process-info with shell_pid=0, foreground_processes[0].pid real 94-col PTY; layout lies with 56
+	// - p3: process-info fails -> falls back to pane get "cols": 84
+	// - p4: both fail/empty -> returns 0 (never falls back to layout 149)
+	herdrBinScript := "#!/bin/sh\n" +
+		`sub=$2; pane=$4` + "\n" +
+		`[ "$sub" = "get" ] && pane=$3` + "\n" +
+		`if [ "$sub" = "layout" ]; then` + "\n" +
+		`  printf '{"ok":true,"result":{"type":"pane_layout","layout":{"panes":[{"pane_id":"p1","rect":{"width":151}},{"pane_id":"p2","rect":{"width":56}},{"pane_id":"p4","rect":{"width":149}}]}}}'` + "\n" +
+		`  exit 0` + "\n" +
+		`fi` + "\n" +
+		`if [ "$sub" = "process-info" ]; then` + "\n" +
+		`  case $pane in` + "\n" +
+		`    p1) printf '{"ok":true,"result":{"process_info":{"foreground_processes":[{"name":"agy","pid":` + strconv.Itoa(pid94) + `}],"pane_id":"p1","shell_pid":` + strconv.Itoa(pid150) + `}}}' ;;` + "\n" +
+		`    p2) printf '{"ok":true,"result":{"process_info":{"pane_id":"p2","shell_pid":0,"foreground_processes":[{"name":"agy","pid":` + strconv.Itoa(pid94) + `}]}}}' ;;` + "\n" +
+		`    *) exit 1 ;;` + "\n" +
+		`  esac` + "\n" +
+		`  exit 0` + "\n" +
+		`fi` + "\n" +
+		`if [ "$sub" = "get" ]; then` + "\n" +
+		`  case $pane in` + "\n" +
+		`    p3) printf '{"pane":{"pane_id":"p3","cols":84}}' ;;` + "\n" +
+		`    *) printf '{"pane":{"pane_id":"p4"}}' ;;` + "\n" +
+		`  esac` + "\n" +
+		`  exit 0` + "\n" +
+		`fi` + "\n" +
+		`exit 1` + "\n"
+	if err := os.WriteFile(fakeHerdr, []byte(herdrBinScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []struct {
 		pane string
 		cols string
 	}{
-		{"p1", "96"},
-		{"p2", "144"},
+		{"p1", "150"},
+		{"p2", "94"},
+		{"p3", "84"},
+		{"p4", "0"},
 	} {
 		shCmd := "sock=/tmp/x.sock; p=" + want.pane + "\n" + herdrPaneColsSh(`"$p"`, "got") + "\nprintf '%s' \"$got\"\n"
 		c := exec.Command("sh", "-c", shCmd)
@@ -1919,5 +2005,130 @@ func TestAgyPhase1GeometricLocatorAndParity(t *testing.T) {
 		if err != nil || string(out) != want.cols {
 			t.Fatalf("herdrPaneColsSh(%s) = (%q, %v), want %q", want.pane, string(out), err, want.cols)
 		}
+	}
+}
+
+// TestAgyRealHerdrCapturesPTYColsRegression locks in real captured herdr agy
+// screens where pane.layout rect.width differed from kernel PTY TIOCGWINSZ:
+//   - default/w46:p1: rect.width=151 vs real PTY=150 (with 60-col history divider & ">" without trailing space)
+//   - 3/w3Y:p5: rect.width=56 vs real PTY=94 (with 58-col history divider)
+//   - corral-ihainan-3/w5:p7: rect.width=149 vs real PTY=44 (with 41-col history divider)
+func TestAgyRealHerdrCapturesPTYColsRegression(t *testing.T) {
+	runPipe := func(t *testing.T, scr string, paneCols int) (out []byte, digest string, hasText bool) {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", agyBoxPipe)
+		cmd.Env = append(os.Environ(), "pcols="+strconv.Itoa(paneCols))
+		cmd.Stdin = strings.NewReader(scr)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("agyBoxPipe failed: %v", err)
+		}
+		if len(out) == 0 {
+			return nil, "", false
+		}
+		sum := sha256.Sum256(out)
+		digest = hex.EncodeToString(sum[:])
+		ht := exec.Command("sh", "-c", agyBoxHasTextPipe)
+		ht.Stdin = strings.NewReader(string(out))
+		return out, digest, ht.Run() == nil
+	}
+
+	captures := []struct {
+		name         string
+		ptyCols      int
+		wrongLayoutW int
+		histCols     int
+		promptLine   string
+	}{
+		{
+			name:         "default_w46_p1_150",
+			ptyCols:      150,
+			wrongLayoutW: 151,
+			histCols:     60,
+			promptLine:   ">", // real capture has no trailing space after '>'
+		},
+		{
+			name:         "session3_w3Y_p5_94",
+			ptyCols:      94,
+			wrongLayoutW: 56,
+			histCols:     58,
+			promptLine:   "> ",
+		},
+		{
+			name:         "corral_ihainan_3_w5_p7_44",
+			ptyCols:      44,
+			wrongLayoutW: 149,
+			histCols:     41,
+			promptLine:   "> ",
+		},
+	}
+
+	for _, tc := range captures {
+		t.Run(tc.name, func(t *testing.T) {
+			rLive := strings.Repeat("─", tc.ptyCols)
+			rHist := strings.Repeat("─", tc.histCols)
+			scr := strings.Join([]string{
+				"● Previous output with history divider",
+				rHist,
+				"> old message",
+				rHist,
+				"● Done.",
+				rLive,
+				tc.promptLine,
+				rLive,
+				"? for shortcuts   auto · Gemini Neon · high",
+			}, "\n") + "\n"
+
+			// 1. With real PTY column width: Go agyBoxWithCols, awk agyBoxPipe,
+			// agyIdleInputColorWithCols, and inspectScreenBlockerWithCols all succeed
+			// with identical SHA-256 digest.
+			box, ok := agyBoxWithCols([]byte(scr), tc.ptyCols)
+			if !ok {
+				t.Fatalf("agyBoxWithCols(ptyCols=%d) = false, want true", tc.ptyCols)
+			}
+			if agyBoxHasText(box) {
+				t.Fatalf("agyBoxHasText = true, want false (box=%q)", box)
+			}
+			goDig, okDig := agyBoxDigestWithCols([]byte(scr), tc.ptyCols)
+			pipeOut, pipeDig, pipeHas := runPipe(t, scr, tc.ptyCols)
+			if !okDig || pipeDig != goDig || pipeHas {
+				t.Fatalf("parity mismatch at ptyCols=%d: go=(%s,%v) pipe=(%s,%v) out=%q", tc.ptyCols, goDig, okDig, pipeDig, pipeHas, string(pipeOut))
+			}
+			if err := agyIdleInputColorWithCols(scr, tc.ptyCols); err != nil {
+				t.Fatalf("agyIdleInputColorWithCols(ptyCols=%d) = %v, want nil", tc.ptyCols, err)
+			}
+			sb := inspectScreenBlockerWithCols("agy", scr, false, tc.ptyCols)
+			if sb.Code != "" {
+				t.Fatalf("inspectScreenBlockerWithCols(ptyCols=%d) = %+v, want Code=\"\"", tc.ptyCols, sb)
+			}
+
+			// 2. Wrong pane.layout rect.width fails (reproducing the production bug).
+			if _, okWrong := agyBoxWithCols([]byte(scr), tc.wrongLayoutW); okWrong {
+				t.Fatalf("expected wrong layout width %d to fail matching %d-col dividers", tc.wrongLayoutW, tc.ptyCols)
+			}
+			if wrongOut, _, _ := runPipe(t, scr, tc.wrongLayoutW); len(wrongOut) != 0 {
+				t.Fatalf("expected agyBoxPipe with wrong layout width %d to emit empty, got %q", tc.wrongLayoutW, string(wrongOut))
+			}
+
+			// 3. Stale history dividers (60 / 58 / 41) are STILL rejected when real PTY cols are supplied.
+			histOnly := strings.Join([]string{
+				rHist,
+				"> stale history prompt",
+				rHist,
+				"? for shortcuts   auto · Gemini Neon · high",
+			}, "\n") + "\n"
+			if _, okHist := agyBoxWithCols([]byte(histOnly), tc.ptyCols); okHist {
+				t.Fatalf("stale %d-col history divider must be rejected at ptyCols=%d", tc.histCols, tc.ptyCols)
+			}
+			if histOut, _, _ := runPipe(t, histOnly, tc.ptyCols); len(histOut) != 0 {
+				t.Fatalf("agyBoxPipe must reject stale %d-col history divider at ptyCols=%d, got %q", tc.histCols, tc.ptyCols, string(histOut))
+			}
+			if err := agyIdleInputColorWithCols(histOnly, tc.ptyCols); err == nil {
+				t.Fatalf("agyIdleInputColorWithCols must reject stale %d-col history divider at ptyCols=%d", tc.histCols, tc.ptyCols)
+			}
+			if sbHist := inspectScreenBlockerWithCols("agy", histOnly, false, tc.ptyCols); sbHist.Code != "no_input" {
+				t.Fatalf("inspectScreenBlockerWithCols(histOnly, ptyCols=%d) = %+v, want Code=no_input", tc.ptyCols, sbHist)
+			}
+		})
 	}
 }
