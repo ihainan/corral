@@ -1605,6 +1605,17 @@ func (n *Notifier) nextSeqLocked(now time.Time) int64 {
 	return n.lastSeq
 }
 
+// NextSeq allocates a monotonically increasing microsecond sequence number in
+// the same domain as Note.Seq for out-of-band WebSocket alert_dismiss events.
+func (n *Notifier) NextSeq() int64 {
+	if n == nil {
+		return time.Now().UnixMicro()
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.nextSeqLocked(n.now())
+}
+
 func (n *Notifier) enqueueLocked(ctx context.Context, userID int64, gen uint64, now time.Time, note Note) (pushIdle, hookIdle bool) {
 	note.Seq = n.nextSeqLocked(now)
 	if note.At == 0 {

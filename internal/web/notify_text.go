@@ -1099,7 +1099,7 @@ func waitQuestionForMode(agent, text string, allowFallback bool) waitAsk {
 		// Check for unnumbered cursor-selected trust prompts (e.g. Antigravity's
 		// "> Yes, I trust this folder / No, exit / ↑/↓ Navigate · enter Confirm",
 		// or Claude Code's "❯ No, exit / Yes, I trust this folder").
-		if w, ok := cursorTrustWaitAsk(lines); ok {
+		if w, ok := cursorTrustWaitAsk(agent, lines); ok {
 			return w
 		}
 		if !allowFallback {
@@ -1303,13 +1303,13 @@ func hasTrustAndExitOptions(labels []string) bool {
 	return hasTrust && hasExit
 }
 
-func cursorTrustWaitAsk(lines []string) (waitAsk, bool) {
+func cursorTrustWaitAsk(agent string, lines []string) (waitAsk, bool) {
 	end := len(lines)
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
 		end--
 	}
 	footerIdx := -1
-	for i := end - 1; i >= 0 && end-1-i < 4; i-- {
+	for i := end - 1; i >= 0 && end-1-i < 8; i-- {
 		if strings.TrimSpace(lines[i]) == "" {
 			continue
 		}
@@ -1317,9 +1317,10 @@ func cursorTrustWaitAsk(lines []string) (waitAsk, bool) {
 			footerIdx = i
 			break
 		}
-		if !convo.IsDecorativeLine(lines[i]) && !waitBorder.MatchString(lines[i]) && !waitRuleLine.MatchString(lines[i]) {
-			break
+		if isHintOrStatus(agent, lines[i]) || convo.IsStatusFooterLine(lines[i]) {
+			continue
 		}
+		break
 	}
 	if footerIdx < 2 {
 		return waitAsk{}, false

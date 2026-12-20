@@ -2285,3 +2285,24 @@ func TestWebhookBacklog30DifferentPanesProtectsEarliestDone(t *testing.T) {
 		t.Fatal("Earliest Done was never delivered to webhook")
 	}
 }
+
+func TestNotifierNextSeqMonotonic(t *testing.T) {
+	var nilN *Notifier
+	if got := nilN.NextSeq(); got <= 0 {
+		t.Fatalf("nil Notifier.NextSeq() = %d, want > 0", got)
+	}
+
+	n, _ := newTestNotifier(t, Options{})
+
+	fixed := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	n.nowFn = func() time.Time { return fixed }
+
+	s1 := n.NextSeq()
+	s2 := n.NextSeq()
+	if s1 != fixed.UnixMicro() {
+		t.Fatalf("first NextSeq() = %d, want %d", s1, fixed.UnixMicro())
+	}
+	if s2 <= s1 {
+		t.Fatalf("second NextSeq() = %d, want > %d", s2, s1)
+	}
+}

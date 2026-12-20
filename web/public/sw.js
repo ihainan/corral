@@ -95,6 +95,7 @@ async function newest(pushed) {
     body_zh: n.body_zh,
     tag: n.tag,
     url: n.url,
+    ...(n.host ? { host: String(n.host) } : {}),
     targets,
     seq: n.seq,
     replace: !!n.replace,
@@ -251,6 +252,7 @@ async function recordDismiss(tag, rawSeq) {
   seen.delete(tag)
   seen.set(tag, keep)
   if (seen.size > ALERTS_KEPT) seen.delete(seen.keys().next().value)
+  await closeExistingNotifications(tag)
 }
 
 async function setAccount(id) {
@@ -382,6 +384,8 @@ async function showAlert(pushed) {
   const body = (zh && n.body_zh) || n.body || ''
   const url = n.url || '/'
   const tag = n.tag || ''
+  const host = typeof n.host === 'string' ? n.host.trim() : ''
+  const notificationData = { url, answer: null, ...(host ? { host } : {}) }
   // Quick-approve action buttons on push notifications are intentionally
   // omitted so users always review the full approval card before acting.
   const actions = []
@@ -511,7 +515,7 @@ async function showAlert(pushed) {
         icon: '/icons/icon-192.png',
         badge: '/icons/icon-192.png',
         actions: [],
-        data: { url, answer: null },
+        data: notificationData,
       })
     }
   }
@@ -525,7 +529,7 @@ async function showAlert(pushed) {
     icon: '/icons/icon-192.png',
     badge: '/icons/icon-192.png',
     actions,
-    data: { url, answer: null },
+    data: notificationData,
   })
 }
 
@@ -534,6 +538,21 @@ self.addEventListener('notificationclick', (e) => {
   const data = e.notification.data || {}
   const url = new URL(data.url || '/', self.location.origin)
   if (url.origin !== self.location.origin) return
+  if (url.pathname === '/agents' && !url.search) {
+    const tag = e.notification && typeof e.notification.tag === 'string' ? e.notification.tag.trim() : ''
+    if (tag) {
+      url.searchParams.set('group', 'needs')
+      url.searchParams.set('alert_tag', tag)
+      const title = e.notification && typeof e.notification.title === 'string' ? e.notification.title.trim() : ''
+      if (title) {
+        url.searchParams.set('alert_title', Array.from(title).slice(0, 80).join(''))
+      }
+      const host = typeof data.host === 'string' ? data.host.trim() : ''
+      if (host) {
+        url.searchParams.set('alert_host', Array.from(host).slice(0, 80).join(''))
+      }
+    }
+  }
   // Any tap (including legacy action buttons on notifications shown before
   // quick-reply removal) safely degrades to opening the approval card without
   // submitting an answer.
