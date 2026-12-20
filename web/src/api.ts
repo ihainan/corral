@@ -225,6 +225,9 @@ export interface SessionInfo {
   // Client-only marker for synthetic SessionInfo wrappers built from /api/exited-agents
   // when the original tmux/herdr session is no longer running.
   standalone_exited?: boolean | SessionMetaNotice // last side information published by the session
+  // Client-only exact corrald alert tag ("herdr-<8hex>-<pane>") propagated from
+  // /api/exited-agents for standalone exited herdr records.
+  alert_tag?: string
   persistence?: 'none' | 'tmux' | 'herdr' // what the shell runs in
   mux_session?: string // the tmux or herdr session ('' for herdr's default)
   tmux_session_id?: string // immutable tmux #{session_id} ($N)
@@ -944,6 +947,7 @@ export interface ExitedAgentItem {
   workspace_id?: string
   workspace_label?: string
   workspace_num?: number
+  alert_tag?: string
   agent: HerdrAgent
 }
 
@@ -961,6 +965,7 @@ export interface HerdrSummary {
   t: 'herdr'
   session: string
   version: string
+  alert_tag_prefix?: string
   workspaces: HerdrWorkspace[]
   waiting: number
   focused_agent?: string // the agent in the focused pane ("claude", "codex"…)

@@ -168,11 +168,12 @@ type herdrWorkspace struct {
 }
 
 type herdrSummary struct {
-	T          string           `json:"t"`
-	Session    string           `json:"session"`
-	Version    string           `json:"version"`
-	Workspaces []herdrWorkspace `json:"workspaces"`
-	Waiting    int              `json:"waiting"` // agents blocked on the user
+	T              string           `json:"t"`
+	Session        string           `json:"session"`
+	Version        string           `json:"version"`
+	AlertTagPrefix string           `json:"alert_tag_prefix,omitempty"`
+	Workspaces     []herdrWorkspace `json:"workspaces"`
+	Waiting        int              `json:"waiting"` // agents blocked on the user
 	// The agent in the focused pane ("claude", "codex"…), if any.
 	FocusedAgent string `json:"focused_agent,omitempty"`
 	FocusedPane  string `json:"focused_pane,omitempty"` // (what closing a pane closes)
@@ -3186,11 +3187,14 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 		scanSeq    uint64
 		fgInputSeq uint64
 	)
+	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
+	alertPrefix := corraldAlertPrefix(sess.OwnerID, acct, socket)
 	var lastPublished []byte
 	send := func(sum herdrSummary) { // (with mu held: none goes out of order)
 		if ctx.Err() != nil || sess.CurrentPersistence() != store.PersistHerdr {
 			return
 		}
+		sum.AlertTagPrefix = alertPrefix
 		sum.Keys, sum.KeysUnknown = keys, !keysRead
 		last = &sum
 		told := rounds.withSeen(sum)
@@ -3219,6 +3223,7 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 	publish := func(sum herdrSummary) {
 		mu.Lock()
 		defer mu.Unlock()
+		sum.AlertTagPrefix = alertPrefix
 		if !sum.Lost {
 			scanSeq++
 			if sum.FGInputSeq > fgInputSeq {
@@ -3566,7 +3571,6 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 	}()
 	s.herdrSocks.setServer(sess.ID, server, sess.OwnerID, w.LatestAt, w.Again)
 	s.herdrSocks.setExitScope(sess.ID, sess.OwnerID, sess.HostID, server, name)
-	acct := s.hostAccountOf(ctx, sess.OwnerID, sess.HostID, h)
 	s.herdrSocks.setServerAccount(sess.ID, acct)
 	rounds.setPoke(again)
 	bg.setPoke(again)

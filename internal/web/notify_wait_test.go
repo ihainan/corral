@@ -680,3 +680,33 @@ func TestWaitQuestionAgyNarrowWrappedAndIncompleteButtons(t *testing.T) {
 		t.Fatalf("truncated agy push alert must omit quick-reply actions/token, got %+v", got)
 	}
 }
+
+func TestCursorTrustWaitAskAgy161WithStatusBar(t *testing.T) {
+	screen := strings.Join([]string{
+		"╭──────────────────────────────────────────────────────────────────────────────╮",
+		"│ Do you trust the contents of this project?                                   │",
+		"│                                                                              │",
+		"│ /srv/proj                                                                    │",
+		"│                                                                              │",
+		"│   > Yes, I trust this folder                                                 │",
+		"│     No, exit                                                                 │",
+		"│                                                                              │",
+		"│ ↑/↓ Navigate · enter Confirm                                                 │",
+		"╰──────────────────────────────────────────────────────────────────────────────╯",
+		"? for shortcuts                                 auto · Gemini Carbon · high",
+	}, "\n")
+
+	w := waitQuestionFor("agy", screen)
+	if w.kind != waitKindConfirm {
+		t.Fatalf("waitQuestionFor(agy) kind = %q, want %q (full=%+v)", w.kind, waitKindConfirm, w)
+	}
+	if w.question != "Do you trust the contents of this project?" {
+		t.Fatalf("waitQuestionFor(agy) question = %q, want %q", w.question, "Do you trust the contents of this project?")
+	}
+	if strings.TrimSpace(w.questionZh) == "" {
+		t.Fatalf("waitQuestionFor(agy) questionZh is empty")
+	}
+	if !isStartupPromptScreen("agy", screen) {
+		t.Fatalf("isStartupPromptScreen(agy) = false, want true")
+	}
+}

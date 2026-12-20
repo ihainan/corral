@@ -2,6 +2,18 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import ts from 'typescript-api'
+
+function loadTS(relPath) {
+  const full = fileURLToPath(new URL(relPath, import.meta.url))
+  const src = readFileSync(full, 'utf8')
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+}
+
+const corraldAlertMod = await loadTS('../src/terminal/corraldAlertTarget.ts')
 
 const swSource = readFileSync(fileURLToPath(new URL('../public/sw.js', import.meta.url)), 'utf8')
 const settingsSource = readFileSync(fileURLToPath(new URL('../src/pages/Settings.tsx', import.meta.url)), 'utf8')
@@ -684,6 +696,693 @@ for (const path of ['/login', '/w/abc123']) {
     })
     assert.equal(displayed.length, 1, 'newer seq > dismissed seq displays normally')
     assert.equal(displayed[0].seq, 2500)
+  }
+
+  // 7e. SW receiving { t: 'alert_dismiss', tag, seq } closes any existing OS
+  // notifications for that tag (via registration.getNotifications({ tag })),
+  // while an older/stale dismiss seq does not close a newer active notification.
+  {
+    let closedTags = []
+    let queriedTags = []
+    const existing = [
+      { tag: 'herdr-12345678-w1-p1', close() { closedTags.push('herdr-12345678-w1-p1') } },
+      { tag: 'herdr-12345678-w1-p2', close() { closedTags.push('herdr-12345678-w1-p2') } },
+    ]
+    const sw = loadSw({ existingNotifications: existing })
+    const origGet = sw.selfObj.registration.getNotifications
+    sw.selfObj.registration.getNotifications = async (opts = {}) => {
+      queriedTags.push(opts.tag)
+      return origGet(opts)
+    }
+
+    await sw.emitMessage({ t: 'alert_dismiss', tag: 'herdr-12345678-w1-p1', seq: 5000 })
+    assert.deepEqual(queriedTags, ['herdr-12345678-w1-p1'], 'alert_dismiss queries getNotifications({ tag })')
+    assert.deepEqual(closedTags, ['herdr-12345678-w1-p1'], 'alert_dismiss closes matching existing OS notification only')
+
+    // A stale dismiss with lower seq than a newer notification must NOT close it.
+    closedTags = []
+    await sw.emitPush({
+      title: 'proj needs you',
+      body: '101 · Antigravity CLI\nContinue?',
+      url: '/agents',
+      tag: 'herdr-12345678-w1-p2',
+      kind: 'needs',
+      seq: 8000,
+    })
+    await sw.emitMessage({ t: 'alert_dismiss', tag: 'herdr-12345678-w1-p2', seq: 7000 })
+    assert.deepEqual(closedTags, [], 'stale alert_dismiss with lower seq must not close newer notification')
+  }
+
+  // 7f. Clicking a corrald notification (data.url === '/agents') with a tag
+  // appends group=needs, alert_tag, alert_title, and alert_host (when present)
+  // so even an already-open /agents window receives a postMessage({ t: 'open', url })
+  // to locate the target agent or show feedback.
+  {
+    const posted = []
+    let focused = 0
+    const openAgentsClient = {
+      url: 'https://corral.test/agents',
+      focused: false,
+      visibilityState: 'hidden',
+      postMessage(msg) {
+        posted.push(msg)
+      },
+      focus: async () => {
+        focused++
+        return openAgentsClient
+      },
+    }
+    const sw = loadSw({ clients: [openAgentsClient] })
+    await sw.emitPush({
+      title: 'proj needs you',
+      body: '101 · Antigravity CLI\nContinue?',
+      url: '/agents',
+      host: '101',
+      tag: 'herdr-12345678-w1-p1',
+      kind: 'needs',
+      seq: 9000,
+    })
+    assert.equal(sw.shown.length, 1, 'unfocused corrald push displays OS notification')
+    assert.deepEqual({ ...sw.shown[0].options.data }, { url: '/agents', answer: null, host: '101' }, 'showAlert stores host in notification data')
+
+    await sw.emitClick({
+      tag: 'herdr-12345678-w1-p1',
+      title: 'proj needs you',
+      data: sw.shown[0].options.data,
+    })
+    assert.equal(focused, 1, 'existing /agents window is focused')
+    assert.equal(posted.length, 1, 'existing /agents window receives open postMessage')
+    assert.equal(posted[0].t, 'open')
+    const openedUrl = new URL(posted[0].url)
+    assert.equal(openedUrl.pathname, '/agents')
+    assert.equal(openedUrl.searchParams.get('group'), 'needs')
+    assert.equal(openedUrl.searchParams.get('alert_tag'), 'herdr-12345678-w1-p1')
+    assert.equal(openedUrl.searchParams.get('alert_title'), 'proj needs you')
+    assert.equal(openedUrl.searchParams.get('alert_host'), '101')
+
+    // Safari focused silent downgrade also preserves host in notification data.
+    const sfPosted = []
+    const sfClient = makeAckingClient('https://corral.test/agents', sfPosted, { ack: true })
+    const swSafari = loadSw({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+      clients: [sfClient],
+    })
+    await swSafari.emitPush({
+      title: 'proj needs you',
+      body: '101 · Antigravity CLI\nContinue?',
+      url: '/agents',
+      host: '101',
+      tag: 'herdr-12345678-w1-p1',
+      kind: 'needs',
+      seq: 9001,
+    })
+    assert.equal(swSafari.shown.length, 1)
+    assert.deepEqual({ ...swSafari.shown[0].options.data }, { url: '/agents', answer: null, host: '101' })
+  }
+
+  // 7g. P1-1 regression: exact server-issued alert_tag_prefix / alert_tag
+  // matching eliminates all cross-socket, cross-host, workspace-name, and
+  // privacy-mode heuristic collisions.
+  {
+    const { resolveCorraldAlertTarget, evaluateCorraldAlertClick, entryAlertTag, primaryAlertName } = corraldAlertMod
+    const herdrAlpha = {
+      key: 'herdr:s1:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-aaaa1111', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'beta', a: { pane_id: 'w1:p1', label: 'alpha', agent: 'claude' } },
+    }
+    const herdrNoPrefix = {
+      key: 'herdr:noprefix:w1:p1',
+      pane: 'w1:p1',
+      s: { persistence: 'herdr', host_name: '101', state: 'running', meta: { t: 'herdr', workspaces: [{ id: 'w1' }] } },
+      row: { status: 'blocked', ws: 'beta', a: { pane_id: 'w1:p1', label: 'beta', agent: 'claude' } },
+    }
+    const tmuxBeta = {
+      key: 'tmux:s2:%1',
+      pane: 'w1:p1',
+      s: { persistence: 'tmux', host_name: '101', state: 'running', meta: { t: 'tmux' } },
+      row: { status: 'blocked', ws: 'beta', a: { pane_id: 'w1:p1', label: 'beta', agent: 'claude' } },
+    }
+    const herdrBetaOtherPane = {
+      key: 'herdr:s1:w2:p3',
+      pane: 'w2:p3',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-aaaa1111', workspaces: [{ id: 'w2' }] },
+      },
+      row: { status: 'blocked', ws: 'beta', a: { pane_id: 'w2:p3', label: 'beta', agent: 'claude' } },
+    }
+    const herdrAlphaOtherHost = {
+      key: 'herdr:s3:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '102',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-20202020', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'alpha', a: { pane_id: 'w1:p1', label: 'alpha', agent: 'claude' } },
+    }
+
+    assert.equal(entryAlertTag(herdrAlpha), 'herdr-aaaa1111-w1-p1')
+    assert.equal(entryAlertTag(herdrNoPrefix), '', 'entries without server alert_tag_prefix must never synthesize a tag')
+    assert.equal(primaryAlertName(herdrAlpha), 'alpha', 'pane label takes precedence over workspace matching agentAlertLabels')
+
+    // Round 2 P1-1a: same host 101, same pane w1:p1; attached instance A has
+    // label='alpha', ws='beta' (prefix herdr-aaaa1111). Unattached instance B
+    // sends "beta needs you" with tag herdr-bbbb2222-w1-p1 -> MUST NOT open
+    // instance A, prefix-less entry, tmux beta, or herdr w2:p3.
+    const unattachedHit = resolveCorraldAlertTarget(
+      { tag: 'herdr-bbbb2222-w1-p1', title: 'beta needs you', host: '101' },
+      [herdrAlpha, herdrNoPrefix, tmuxBeta, herdrBetaOtherPane],
+    )
+    assert.equal(unattachedHit, null, 'must never match another herdr instance even when ws name and pane id collide')
+
+    // Even with the same prefix, label='alpha' + ws='beta' has primaryAlertName='alpha',
+    // so "beta needs you" must not silently open the 'alpha' blocked prompt.
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-aaaa1111-w1-p1', title: 'beta needs you', host: '101' }, [herdrAlpha]),
+      null,
+      'specific task name mismatch against primaryAlertName (label > ws) must not match',
+    )
+
+    // Matching attached herdr w1:p1 ("alpha") on exact tag succeeds.
+    const exactHit = resolveCorraldAlertTarget(
+      { tag: 'herdr-aaaa1111-w1-p1', title: 'alpha needs you', host: '101' },
+      [herdrAlpha, tmuxBeta, herdrAlphaOtherHost],
+    )
+    assert.ok(exactHit, 'exact alert_tag + task match succeeds')
+    assert.equal(exactHit.entry.key, herdrAlpha.key)
+    assert.equal(exactHit.alreadyHandled, false)
+
+    // Chinese title format matches the same entry.
+    const zhHit = resolveCorraldAlertTarget(
+      { tag: 'herdr-aaaa1111-w1-p1', title: 'alpha 在等你处理', host: '101' },
+      [herdrAlpha, tmuxBeta],
+    )
+    assert.equal(zhHit?.entry.key, herdrAlpha.key)
+    assert.equal(zhHit?.alreadyHandled, false)
+
+    // Round 2 P1-1b: notifyTitleOnly privacy mode strips host and workspace
+    // ("Approval needed: Codex", no host). Host 101 alert herdr-10101010-w1-p1
+    // MUST NEVER open host 102 Codex pane herdr-20202020-w1-p1!
+    const herdrCodex101 = {
+      key: 'herdr:h101:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-10101010', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'proj-a', a: { pane_id: 'w1:p1', agent: 'codex' } },
+    }
+    const herdrCodex102 = {
+      key: 'herdr:h102:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '102',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-20202020', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'proj-b', a: { pane_id: 'w1:p1', agent: 'codex' } },
+    }
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-10101010-w1-p1', title: 'Approval needed: Codex' }, [herdrCodex102]),
+      null,
+      'privacy-mode Codex alert from host 101 must never open host 102 Codex pane',
+    )
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-10101010-w1-p1', title: 'Approval needed: Codex' }, [herdrCodex102, herdrCodex101])?.entry.key,
+      herdrCodex101.key,
+      'privacy-mode Codex alert opens exact matching host 101 pane by alert_tag_prefix',
+    )
+
+    // Privacy-mode Antigravity CLI program display name matches exact tag + program,
+    // and rejects a different CLI program on the same exact tag.
+    const herdrAgy = {
+      key: 'herdr:s4:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-11223344', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'secret-repo', a: { pane_id: 'w1:p1', agent: 'agy' } },
+    }
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-11223344-w1-p1', title: 'Approval needed: Antigravity CLI' }, [herdrAgy])?.entry.key,
+      herdrAgy.key,
+    )
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-11223344-w1-p1', title: '需要批准：Antigravity CLI' }, [herdrAgy])?.entry.key,
+      herdrAgy.key,
+    )
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-aaaa1111-w1-p1', title: 'Approval needed: Antigravity CLI' }, [herdrAlpha]),
+      null,
+      'program-only privacy title must not match a different CLI program even on same exact tag',
+    )
+
+    // Generic privacy titles match the exact alert_tag cleanly without cross-instance ambiguity.
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-aaaa1111-w1-p1', title: 'An agent needs you', host: '101' }, [herdrAlpha, herdrAgy])?.entry.key,
+      herdrAlpha.key,
+    )
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-11223344-w1-p1', title: '有智能体在等你处理', host: '101' }, [herdrAlpha, herdrAgy])?.entry.key,
+      herdrAgy.key,
+    )
+
+    // Same exact pane cohort disambiguation: old 'alpha' exited while new 'gamma' is
+    // live/blocked in the same pane -> clicking "alpha needs you" opens exited 'alpha'
+    // with alreadyHandled=true instead of opening 'gamma'.
+    const herdrGammaSamePane = {
+      key: 'herdr:s1:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-aaaa1111', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'gamma', a: { pane_id: 'w1:p1', label: 'gamma', agent: 'claude' } },
+    }
+    const exitedAlphaSamePane = {
+      key: 'exited-inst|1|herdr-alpha-old',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        standalone_exited: true,
+        alert_tag: 'herdr-aaaa1111-w1-p1',
+      },
+      row: { status: 'idle', ws: 'alpha', a: { pane_id: 'w1:p1', label: 'alpha', agent: 'claude', exited: true, since: 1000 } },
+    }
+    const samePaneDisambig = resolveCorraldAlertTarget(
+      { tag: 'herdr-aaaa1111-w1-p1', title: 'alpha needs you', host: '101' },
+      [herdrGammaSamePane, exitedAlphaSamePane],
+    )
+    assert.ok(samePaneDisambig, 'same-pane exited alpha should be selected over new gamma')
+    assert.equal(samePaneDisambig.entry.key, exitedAlphaSamePane.key)
+    assert.equal(samePaneDisambig.alreadyHandled, true)
+
+    // Standalone exited tmux record must NEVER match, while standalone exited herdr
+    // matches ONLY when its server-issued alert_tag equals req.tag.
+    const exitedTmuxBeta = {
+      key: 'exited-inst|1|tmux-beta',
+      pane: 'w1:p1',
+      s: { persistence: 'tmux', host_name: '101', state: 'running', standalone_exited: true },
+      row: { status: 'idle', ws: 'beta', a: { pane_id: 'w1:p1', label: 'beta', agent: 'claude', exited: true } },
+    }
+    const exitedHerdrBeta = {
+      key: 'exited-inst|1|herdr-beta',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        standalone_exited: true,
+        alert_tag: 'herdr-bbbb2222-w1-p1',
+      },
+      row: { status: 'idle', ws: 'beta', a: { pane_id: 'w1:p1', label: 'beta', agent: 'claude', exited: true } },
+    }
+    const exitedHerdrNoTag = {
+      key: 'exited-inst|1|herdr-notag',
+      pane: 'w1:p1',
+      s: { persistence: 'herdr', host_name: '101', state: 'running', standalone_exited: true },
+      row: { status: 'idle', ws: 'beta', a: { pane_id: 'w1:p1', label: 'beta', agent: 'claude', exited: true } },
+    }
+    assert.equal(
+      resolveCorraldAlertTarget({ tag: 'herdr-bbbb2222-w1-p1', title: 'beta needs you', host: '101' }, [exitedTmuxBeta, exitedHerdrNoTag]),
+      null,
+      'tmux exited record and herdr exited record without exact alert_tag must not match',
+    )
+
+    // 7h. P1-2 regression: readiness gating waits for initial /api/exited-agents,
+    // in-flight refreshExitedAgents() even when exitedSettled=true, missing herdr
+    // summary, and transient initial OnLost empty herdr summary.
+    const reqBeta = { tag: 'herdr-bbbb2222-w1-p1', title: 'beta needs you', host: '101' }
+    const waitWhileExitedInitial = evaluateCorraldAlertClick(reqBeta, [herdrAlpha], {
+      exitedAgentsOn: true,
+      exitedSettled: false,
+      exitedLoading: true,
+      sessions: [herdrAlpha.s],
+    })
+    assert.deepEqual(waitWhileExitedInitial, {
+      action: 'wait',
+      waitingExited: true,
+      waitingHerdrSummary: false,
+    })
+
+    // Round 2 gap #3: page was already open (exitedSettled=true), user clicked a
+    // push notification which triggered refreshExitedAgents() (exitedLoading=true):
+    // MUST keep waiting instead of prematurely concluding 'gone'!
+    const waitWhileExitedRefreshing = evaluateCorraldAlertClick(reqBeta, [herdrAlpha], {
+      exitedAgentsOn: true,
+      exitedSettled: true,
+      exitedLoading: true,
+      sessions: [herdrAlpha.s],
+    })
+    assert.deepEqual(waitWhileExitedRefreshing, {
+      action: 'wait',
+      waitingExited: true,
+      waitingHerdrSummary: false,
+    })
+
+    // Once refresh finishes (exitedLoading=false) and includes exitedHerdrBeta,
+    // open it immediately as alreadyHandled.
+    const openAfterExitedRefresh = evaluateCorraldAlertClick(reqBeta, [herdrAlpha, exitedTmuxBeta, exitedHerdrBeta], {
+      exitedAgentsOn: true,
+      exitedSettled: true,
+      exitedLoading: false,
+      sessions: [herdrAlpha.s],
+    })
+    assert.equal(openAfterExitedRefresh.action, 'open')
+    assert.equal(openAfterExitedRefresh.entry.key, exitedHerdrBeta.key)
+    assert.equal(openAfterExitedRefresh.alreadyHandled, true)
+
+    // Once settled and not loading with no matching entry, return 'gone'.
+    const goneAfterSettled = evaluateCorraldAlertClick(reqBeta, [herdrAlpha], {
+      exitedAgentsOn: true,
+      exitedSettled: true,
+      exitedLoading: false,
+      sessions: [herdrAlpha.s],
+    })
+    assert.deepEqual(goneAfterSettled, { action: 'gone' })
+
+    // Active (non-exited) match opens immediately without waiting for /api/exited-agents.
+    const immediateActiveOpen = evaluateCorraldAlertClick(
+      { tag: 'herdr-aaaa1111-w1-p1', title: 'alpha needs you', host: '101' },
+      [herdrAlpha],
+      {
+        exitedAgentsOn: true,
+        exitedSettled: false,
+        exitedLoading: true,
+        sessions: [herdrAlpha.s],
+      },
+    )
+    assert.equal(immediateActiveOpen.action, 'open')
+    assert.equal(immediateActiveOpen.entry.key, herdrAlpha.key)
+    assert.equal(immediateActiveOpen.alreadyHandled, false)
+
+    // Missing herdr summary keeps waiting until summary arrives or timedOut=true.
+    const pendingHerdrSession = { persistence: 'herdr', host_name: '101', state: 'running', meta: null }
+    const waitWhileSummaryMissing = evaluateCorraldAlertClick(reqBeta, [], {
+      exitedAgentsOn: false,
+      exitedSettled: true,
+      exitedLoading: false,
+      sessions: [pendingHerdrSession],
+    })
+    assert.deepEqual(waitWhileSummaryMissing, {
+      action: 'wait',
+      waitingExited: false,
+      waitingHerdrSummary: true,
+    })
+
+    // Round 2 gap #4: initial herdr summary transiently failed and triggered OnLost
+    // with meta: { t: 'herdr', lost: true, workspaces: [] } -> MUST stay 'wait',
+    // open target once real summary recovers, and settle to 'gone' after 4s timeout.
+    const initialLostHerdrSession = {
+      persistence: 'herdr',
+      host_name: '101',
+      state: 'running',
+      meta: { t: 'herdr', alert_tag_prefix: 'herdr-bbbb2222', lost: true, workspaces: [] },
+    }
+    const waitDuringInitialLost = evaluateCorraldAlertClick(reqBeta, [], {
+      exitedAgentsOn: false,
+      exitedSettled: true,
+      exitedLoading: false,
+      sessions: [initialLostHerdrSession],
+    })
+    assert.deepEqual(waitDuringInitialLost, {
+      action: 'wait',
+      waitingExited: false,
+      waitingHerdrSummary: true,
+    })
+
+    // Once summary recovers with the real pane, open immediately.
+    const recoveredHerdrBeta = {
+      key: 'herdr:sB:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-bbbb2222', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'beta', a: { pane_id: 'w1:p1', label: 'beta', agent: 'claude' } },
+    }
+    const openAfterInitialLostRecovers = evaluateCorraldAlertClick(reqBeta, [recoveredHerdrBeta], {
+      exitedAgentsOn: false,
+      exitedSettled: true,
+      exitedLoading: false,
+      sessions: [recoveredHerdrBeta.s],
+    })
+    assert.equal(openAfterInitialLostRecovers.action, 'open')
+    assert.equal(openAfterInitialLostRecovers.entry.key, recoveredHerdrBeta.key)
+    assert.equal(openAfterInitialLostRecovers.alreadyHandled, false)
+
+    // After 4s timeout while still initial-lost, settle cleanly to 'gone'.
+    const goneAfterInitialLostTimeout = evaluateCorraldAlertClick(reqBeta, [], {
+      exitedAgentsOn: false,
+      exitedSettled: true,
+      exitedLoading: false,
+      sessions: [initialLostHerdrSession],
+      timedOut: true,
+    })
+    assert.deepEqual(goneAfterInitialLostTimeout, { action: 'gone' })
+
+    // 7i. Round 3 boundary regressions:
+    // (1) herdr serializes Pane.Label into a.name (no a.label); both live and exited
+    // herdr entries with name='alpha', ws='beta' must report primaryAlertName='alpha'
+    // and never be mis-hit by "beta needs you".
+    const herdrNamedLive = {
+      key: 'herdr:s-name:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-cccc3333', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'beta', a: { pane_id: 'w1:p1', name: 'alpha', agent: 'claude' } },
+    }
+    const herdrNamedExited = {
+      key: 'exited-inst|1|herdr-name-old',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        standalone_exited: true,
+        alert_tag: 'herdr-cccc3333-w1-p1',
+      },
+      row: { status: 'idle', ws: 'beta', a: { pane_id: 'w1:p1', name: 'alpha', agent: 'claude', exited: true, since: 1000 } },
+    }
+    assert.equal(primaryAlertName(herdrNamedLive), 'alpha', 'herdr live a.name takes precedence over ws')
+    assert.equal(primaryAlertName(herdrNamedExited), 'alpha', 'herdr exited a.name takes precedence over ws')
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-cccc3333-w1-p1', title: 'beta needs you', host: '101' },
+        [herdrNamedLive, herdrNamedExited],
+      ),
+      null,
+      'herdr entries with a.name="alpha" and ws="beta" must not be mis-hit by "beta needs you"',
+    )
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-cccc3333-w1-p1', title: 'alpha needs you', host: '101' },
+        [herdrNamedLive, herdrNamedExited],
+      )?.entry.key,
+      herdrNamedLive.key,
+    )
+
+    // (2) Workspace named lowercase 'codex' or 'pi' must NOT fall through to
+    // broadly match a newer process with a different pane name (e.g. name='gamma').
+    const herdrNewCodexGamma = {
+      key: 'herdr:s-codex:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-dddd4444', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'other', a: { pane_id: 'w1:p1', name: 'gamma', agent: 'codex' } },
+    }
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-dddd4444-w1-p1', title: 'codex needs you', host: '101' },
+        [herdrNewCodexGamma],
+      ),
+      null,
+      'lowercase "codex needs you" is a specific workspace/pane name and must not match name="gamma" Codex',
+    )
+    const exitedClaudeInCodexWs = {
+      key: 'exited-inst|1|claude-in-codex-ws',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        standalone_exited: true,
+        alert_tag: 'herdr-dddd4444-w1-p1',
+      },
+      row: { status: 'idle', ws: 'codex', a: { pane_id: 'w1:p1', agent: 'claude', exited: true, since: 1500 } },
+    }
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-dddd4444-w1-p1', title: 'codex needs you', host: '101' },
+        [herdrNewCodexGamma, exitedClaudeInCodexWs],
+      )?.entry.key,
+      exitedClaudeInCodexWs.key,
+      'lowercase "codex needs you" selects exited Claude in ws="codex" over live Codex name="gamma"',
+    )
+
+    // Lowercase canonical program "pi": prefer exact primaryAlertName === 'pi' over
+    // a newer pi process named 'gamma', and reject 'gamma' even if exited 'pi' is absent.
+    const herdrNewPiGamma = {
+      key: 'herdr:s-pi:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-eeee5555', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: 'other', a: { pane_id: 'w1:p1', name: 'gamma', agent: 'pi' } },
+    }
+    const exitedClaudeInPiWs = {
+      key: 'exited-inst|1|claude-in-pi-ws',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        standalone_exited: true,
+        alert_tag: 'herdr-eeee5555-w1-p1',
+      },
+      row: { status: 'idle', ws: 'pi', a: { pane_id: 'w1:p1', agent: 'claude', exited: true, since: 1500 } },
+    }
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-eeee5555-w1-p1', title: 'pi needs you', host: '101' },
+        [herdrNewPiGamma, exitedClaudeInPiWs],
+      )?.entry.key,
+      exitedClaudeInPiWs.key,
+      '"pi needs you" prefers exact primaryAlertName="pi" over live pi process named "gamma"',
+    )
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-eeee5555-w1-p1', title: 'pi needs you', host: '101' },
+        [herdrNewPiGamma],
+      ),
+      null,
+      'unprefixed "pi needs you" must not broadly match a pi process with primaryAlertName="gamma"',
+    )
+    // Privacy-prefixed "Approval needed: pi" / "需要批准：pi" still matches by program.
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-eeee5555-w1-p1', title: 'Approval needed: pi' },
+        [herdrNewPiGamma],
+      )?.entry.key,
+      herdrNewPiGamma.key,
+    )
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-eeee5555-w1-p1', title: '需要批准：pi' },
+        [herdrNewPiGamma],
+      )?.entry.key,
+      herdrNewPiGamma.key,
+    )
+    // Unprefixed "Codex needs you" still matches an unnamed Codex pane in ws='~'.
+    const herdrUnnamedCodex = {
+      key: 'herdr:s-codex-tilde:w1:p1',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        meta: { t: 'herdr', alert_tag_prefix: 'herdr-ffff6666', workspaces: [{ id: 'w1' }] },
+      },
+      row: { status: 'blocked', ws: '~', a: { pane_id: 'w1:p1', agent: 'codex' } },
+    }
+    assert.equal(
+      resolveCorraldAlertTarget(
+        { tag: 'herdr-ffff6666-w1-p1', title: 'Codex needs you', host: '101' },
+        [herdrUnnamedCodex],
+      )?.entry.key,
+      herdrUnnamedCodex.key,
+    )
+
+    // (3) While exitedLoading=true (refresh in flight), do NOT prematurely open a
+    // cached older exited entry for the same pane; wait until refresh finishes so
+    // a newly exited same-name instance can win.
+    const exitedOldBeta = {
+      key: 'exited-inst|1|herdr-beta-old',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        standalone_exited: true,
+        alert_tag: 'herdr-bbbb2222-w1-p1',
+      },
+      row: { status: 'idle', ws: 'beta', a: { pane_id: 'w1:p1', name: 'beta', agent: 'claude', exited: true, since: 1000 } },
+    }
+    const exitedNewBeta = {
+      key: 'exited-inst|1|herdr-beta-new',
+      pane: 'w1:p1',
+      s: {
+        persistence: 'herdr',
+        host_name: '101',
+        state: 'running',
+        standalone_exited: true,
+        alert_tag: 'herdr-bbbb2222-w1-p1',
+      },
+      row: { status: 'idle', ws: 'beta', a: { pane_id: 'w1:p1', name: 'beta', agent: 'claude', exited: true, since: 2000 } },
+    }
+    const waitWhileCachedExitedRefreshing = evaluateCorraldAlertClick(reqBeta, [exitedOldBeta], {
+      exitedAgentsOn: true,
+      exitedSettled: true,
+      exitedLoading: true,
+      sessions: [herdrAlpha.s],
+    })
+    assert.deepEqual(waitWhileCachedExitedRefreshing, {
+      action: 'wait',
+      waitingExited: true,
+      waitingHerdrSummary: false,
+    })
+    const openNewestExitedAfterRefresh = evaluateCorraldAlertClick(reqBeta, [exitedOldBeta, exitedNewBeta], {
+      exitedAgentsOn: true,
+      exitedSettled: true,
+      exitedLoading: false,
+      sessions: [herdrAlpha.s],
+    })
+    assert.equal(openNewestExitedAfterRefresh.action, 'open')
+    assert.equal(openNewestExitedAfterRefresh.entry.key, exitedNewBeta.key)
+    assert.equal(openNewestExitedAfterRefresh.alreadyHandled, true)
+    // On timeout while still refreshing, fall back to opening the cached exited entry.
+    const openCachedExitedOnTimeout = evaluateCorraldAlertClick(reqBeta, [exitedOldBeta], {
+      exitedAgentsOn: true,
+      exitedSettled: true,
+      exitedLoading: true,
+      sessions: [herdrAlpha.s],
+      timedOut: true,
+    })
+    assert.equal(openCachedExitedOnTimeout.action, 'open')
+    assert.equal(openCachedExitedOnTimeout.entry.key, exitedOldBeta.key)
   }
 }
 

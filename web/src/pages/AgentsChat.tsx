@@ -77,7 +77,7 @@ import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
-import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
@@ -88,6 +88,12 @@ import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squee
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { classifyConvoExit, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
+import {
+  CORRALD_ALERT_EXITED_POLL_MS,
+  CORRALD_ALERT_WAIT_TIMEOUT_MS,
+  evaluateCorraldAlertClick,
+  type CorraldAlertRequest,
+} from '../terminal/corraldAlertTarget'
 
 // Tracks abnormal exits detected from conversation logs that the user has
 // already opened/viewed (keyed by agentKey -> exit signature), so switching
@@ -407,6 +413,19 @@ const sessionStablePickFields = (s: SessionInfo | undefined): Partial<Pick> => {
 }
 
 const hasUrlAgentTarget = (q: URLSearchParams): boolean => !!(q.get('s')?.trim() || parseStableSessionIdentity(q))
+
+function readPendingAlertClick(): CorraldAlertRequest | null {
+  if (typeof location === 'undefined' || location.pathname !== '/agents') return null
+  const q = new URLSearchParams(location.search)
+  if (hasUrlAgentTarget(q)) return null
+  const tag = q.get('alert_tag')?.trim() ?? ''
+  if (!tag) return null
+  return {
+    tag,
+    title: q.get('alert_title')?.trim() ?? '',
+    host: q.get('alert_host')?.trim() ?? '',
+  }
+}
 
 // What the agents page's view holds that is not in its address — the side
 // list's search, the agents closed from here, where the one shown is placed —
@@ -1866,7 +1885,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   // Summary notification jump (/agents?group=needs): show the agents list
   // (on phone: list screen; on desktop/tablet: sidebar/picker), clear any
   // search filter, and scroll to the "For you / 需要你" group once.
-  const [needsJump, setNeedsJump] = useState(() => (new URLSearchParams(location.search).get('group') === 'needs' ? 1 : 0))
+  const [needsJump, setNeedsJump] = useState(() => {
+    const q = new URLSearchParams(location.search)
+    return q.get('group') === 'needs' && !q.get('alert_tag')?.trim() ? 1 : 0
+  })
+  const [pendingAlertClick, setPendingAlertClick] = useState<CorraldAlertRequest | null>(readPendingAlertClick)
+  const [alertWaitTick, setAlertWaitTick] = useState(0)
+  const alertWaitStartedRef = useRef<{ req: CorraldAlertRequest; at: number } | null>(null)
   const pendingNeedsScroll = useRef(needsJump > 0)
   useEffect(() => {
     if (!needsJump) return
@@ -1906,6 +1931,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (location.pathname !== '/agents') return
       const q = new URLSearchParams(location.search)
       const hasTarget = hasUrlAgentTarget(q)
+      if (!hasTarget && q.get('alert_tag')?.trim()) return
       named.current = hasTarget
       if (q.get('group') === 'needs') {
         setNeedsJump((n) => n + 1)
@@ -1948,6 +1974,32 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       b()
     }
   }, [stack])
+  // Track pending corrald notification clicks (?alert_tag=...) outside `follow`
+  // so URL navigation/open requests keep pendingAlertClick in sync.
+  useEffect(() => {
+    const syncAlertClick = () => {
+      if (internalNav.current) return
+      if (location.pathname !== '/agents') return
+      const q = new URLSearchParams(location.search)
+      const hasTarget = hasUrlAgentTarget(q)
+      const alertTag = q.get('alert_tag')?.trim() ?? ''
+      if (!hasTarget && alertTag) {
+        setPendingAlertClick({
+          tag: alertTag,
+          title: q.get('alert_title')?.trim() ?? '',
+          host: q.get('alert_host')?.trim() ?? '',
+        })
+        return
+      }
+      if (hasTarget) setPendingAlertClick(null)
+    }
+    const offNav = onNavigate(syncAlertClick)
+    const offOpen = onOpenRequest(syncAlertClick)
+    return () => {
+      offNav()
+      offOpen()
+    }
+  }, [])
   // Offer push notifications when an agent first needs user attention on the
   // agents page (including tmux users and iOS Home Screen instructions).
   const hasNeedsAgent = entries.some((e) => e.row?.status === 'blocked')
@@ -2760,6 +2812,84 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
   const focusedRow = focusedKey ? sidebarRows.find((r) => r.key === focusedKey) : undefined
+  // Resolve a corrald push notification click (/agents?group=needs&alert_tag=...)
+  // once sessions are loaded: jump directly to the matching agent if present,
+  // wait for /api/exited-agents or pending herdr summaries before giving up,
+  // and show an explicit toast when it has already been handled or is gone.
+  useEffect(() => {
+    if (!active || !pendingAlertClick || sessions === null) return
+    const req = pendingAlertClick
+    const now = Date.now()
+    if (!alertWaitStartedRef.current || alertWaitStartedRef.current.req !== req) {
+      alertWaitStartedRef.current = { req, at: now }
+      if (exitedAgentsOn) refreshExitedAgents()
+    }
+    const startedAt = alertWaitStartedRef.current.at
+    const elapsed = now - startedAt
+    const timedOut = elapsed >= CORRALD_ALERT_WAIT_TIMEOUT_MS
+    const res = evaluateCorraldAlertClick(req, entries, {
+      exitedAgentsOn,
+      exitedSettled: isExitedAgentsSettled(),
+      exitedLoading: isExitedAgentsLoading(),
+      sessions,
+      timedOut,
+    })
+    if (res.action === 'wait') {
+      const remaining = Math.max(0, CORRALD_ALERT_WAIT_TIMEOUT_MS - elapsed)
+      if (res.waitingExited) {
+        const timer = setInterval(() => {
+          if (!isExitedAgentsLoading() || Date.now() - startedAt >= CORRALD_ALERT_WAIT_TIMEOUT_MS) {
+            setAlertWaitTick((n) => n + 1)
+          }
+        }, CORRALD_ALERT_EXITED_POLL_MS)
+        return () => clearInterval(timer)
+      }
+      const timer = setTimeout(() => {
+        setAlertWaitTick((n) => n + 1)
+      }, remaining)
+      return () => clearTimeout(timer)
+    }
+
+    alertWaitStartedRef.current = null
+    setPendingAlertClick(null)
+    const clearAlertParams = (fallbackEntry?: Entry) => {
+      if (location.pathname !== '/agents') return
+      const u = new URL(location.href)
+      if (
+        !u.searchParams.has('alert_tag') &&
+        !u.searchParams.has('alert_title') &&
+        !u.searchParams.has('alert_host') &&
+        u.searchParams.get('group') !== 'needs'
+      ) {
+        return
+      }
+      u.searchParams.delete('alert_tag')
+      u.searchParams.delete('alert_title')
+      u.searchParams.delete('alert_host')
+      if (u.searchParams.get('group') === 'needs') u.searchParams.delete('group')
+      const rest = u.searchParams.toString()
+      const nextUrl =
+        !rest && fallbackEntry && !(stack && screenRef.current === 'list')
+          ? chatAddress(fallbackEntry, exitedAgentsOn)
+          : u.pathname + (rest ? '?' + rest : '')
+      runInternalNav(() => history.replaceState(history.state, '', nextUrl))
+    }
+    if (res.action === 'open') {
+      clearAlertParams(res.entry)
+      choose(res.entry, 'tab')
+      if (stack) setScreen('chat')
+      if (res.alreadyHandled) {
+        toast(t('push.alertAlreadyHandled'))
+      }
+      return
+    }
+    clearAlertParams(cur)
+    if (entries.some((e) => e.row?.status === 'blocked')) {
+      setNeedsJump((n) => n + 1)
+    }
+    toast(t('push.alertTargetGone'))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, pendingAlertClick, sessions, entries, sidebarRows, stack, exitedAgentsOn, cur, toast, alertWaitTick])
   const focusedRowKnown = !!focusedRow && focusedRow.status !== 'unknown'
   useEffect(() => {
     if (!active || !focusedKey) return setPlacedAs(null)

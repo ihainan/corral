@@ -911,7 +911,7 @@ func isClaudeNonToolMenu(rawScreen string) bool {
 	// cursor trust dialog).
 	menu, hasMenu := convo.ParseChoiceMenuFor("claude", plain)
 	if !hasMenu {
-		if w, ok := cursorTrustWaitAsk(rawLines); ok && w.kind == waitKindConfirm {
+		if w, ok := cursorTrustWaitAsk("claude", rawLines); ok && w.kind == waitKindConfirm {
 			return true
 		}
 		return false

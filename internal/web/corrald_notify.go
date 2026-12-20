@@ -107,6 +107,24 @@ func agentAlertLabels(hostName, workspace, paneLabel, paneAgent string) (agent, 
 	return agent, agentZh, where
 }
 
+// corraldAlertPrefix builds the deterministic per-(user, hostAccount, socket)
+// prefix ("herdr-<8hex>") shared by corrald push notification tags, live
+// herdrSummary metadata, and /api/exited-agents records so the browser can
+// match a clicked notification to its exact herdr instance without heuristics
+// or leaking host/socket details.
+func corraldAlertPrefix(userID int64, acct hostAccountID, socket string) string {
+	if userID <= 0 || socket == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(
+		strconv.FormatInt(userID, 10) + "\x00" +
+			acct.fingerprint + "\x00" +
+			acct.username + "\x00" +
+			socket,
+	))
+	return "herdr-" + hex.EncodeToString(sum[:4])
+}
+
 // corraldAlertTag builds a deterministic, URL-safe notification tag
 // ("herdr-<8hex>-<pane>", <= 32 chars in typical herdr pane naming so Web Push
 // Topic preserves the pane id) scoped by (userID, hostAccountID, socket,
@@ -114,14 +132,11 @@ func agentAlertLabels(hostName, workspace, paneLabel, paneAgent string) (agent, 
 // aliases of the same user share one tag, and a later blocked alert naturally
 // replaces an earlier one on the device.
 func corraldAlertTag(userID int64, acct hostAccountID, socket, paneID string) string {
-	cleanPane := strings.ReplaceAll(paneID, ":", "-")
-	sum := sha256.Sum256([]byte(
-		strconv.FormatInt(userID, 10) + "\x00" +
-			acct.fingerprint + "\x00" +
-			acct.username + "\x00" +
-			socket,
-	))
-	return "herdr-" + hex.EncodeToString(sum[:4]) + "-" + cleanPane
+	prefix := corraldAlertPrefix(userID, acct, socket)
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "-" + strings.ReplaceAll(paneID, ":", "-")
 }
 
 // Tunables (vars for deterministic tests).
@@ -589,6 +604,18 @@ func (s *Server) cancelCorraldHeldSummaries(userID int64, refs ...notify.HeldRef
 	s.notifier.CancelHeldRefs(userID, refs...)
 }
 
+func (s *Server) dismissCorraldAlerts(userID int64, tags ...string) {
+	if s == nil || s.events == nil || s.notifier == nil || userID <= 0 || len(tags) == 0 {
+		return
+	}
+	for _, tag := range tags {
+		if tag == "" {
+			continue
+		}
+		s.events.BroadcastAlertDismiss(userID, "", tag, s.notifier.NextSeq())
+	}
+}
+
 func (s *Server) closeCorraldNotify() {
 	if s == nil {
 		return
@@ -797,6 +824,13 @@ func (s *Server) dropCorraldAccount(userID int64, acct hostAccountID) {
 	}
 	refs := s.corraldNotify.clearAccount(userID, acct)
 	s.cancelCorraldHeldSummaries(userID, refs...)
+	if len(refs) > 0 {
+		tags := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			tags = append(tags, ref.Tag)
+		}
+		s.dismissCorraldAlerts(userID, tags...)
+	}
 }
 
 func (s *Server) dropCorraldUser(userID int64) {
@@ -805,6 +839,13 @@ func (s *Server) dropCorraldUser(userID int64) {
 	}
 	refs := s.corraldNotify.dropUser(userID)
 	s.cancelCorraldHeldSummaries(userID, refs...)
+	if len(refs) > 0 {
+		tags := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			tags = append(tags, ref.Tag)
+		}
+		s.dismissCorraldAlerts(userID, tags...)
+	}
 }
 
 // onCorraldHostRemoved clears in-memory corrald blocked state for (userID, acct)
@@ -921,10 +962,12 @@ func (s *Server) onCorraldAgentStatus(refs []gw.HostUserRef, ev proto.AgentStatu
 		// counts stay accurate.
 		if ev.To != herdr.StatusBlocked {
 			if prevSeq, ok := s.corraldNotify.leaveBlocked(key); ok {
+				tag := corraldAlertTag(key.userID, key.acct, key.socket, key.paneID)
 				s.cancelCorraldHeldSummaries(key.userID, notify.HeldRef{
-					Tag:   corraldAlertTag(key.userID, key.acct, key.socket, key.paneID),
+					Tag:   tag,
 					Token: prevSeq,
 				})
+				s.dismissCorraldAlerts(key.userID, tag)
 			}
 			continue
 		}
@@ -1091,18 +1134,47 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 	}
 
 	agent, agentZh, where := agentAlertLabels(h.Name, ev.Workspace, ev.Label, ev.Agent)
+	fullProg, fullProgZh := agentProgram(ev.Agent)
+	whereZh := h.Name
+	if ev.Workspace != "" && ev.Workspace != "~" && ev.Workspace != agent {
+		whereZh += " · " + ev.Workspace
+	}
+	if agent != fullProg {
+		whereZh += " · " + fullProgZh
+	}
 	var progEn, progZh string
 	if strings.TrimSpace(ev.Agent) != "" {
-		progEn, progZh = agentProgram(ev.Agent)
+		progEn, progZh = fullProg, fullProgZh
+	}
+
+	var lineEn, lineZh string
+	if ev.ScreenText != "" {
+		w := waitQuestionFor(ev.Agent, ev.ScreenText)
+		if w.kind != waitKindUnknown {
+			rawEn, rawZh := w.reasonFor(ev.Agent)
+			lineEn, lineZh = shownAlertLine(rawEn), shownAlertLine(rawZh)
+		}
+	}
+	if lineEn == "" && lineZh == "" {
+		if titleSays(ev.Title, ev.Agent) {
+			tLine := shownAlertLine(strings.TrimSpace(ev.Title))
+			lineEn, lineZh = tLine, tLine
+		} else {
+			rawEn, rawZh := (waitAsk{kind: waitKindUnknown}).reasonFor(ev.Agent)
+			lineEn, lineZh = shownAlertLine(rawEn), shownAlertLine(rawZh)
+		}
 	}
 
 	note := notify.Note{
 		Title:       agent + " needs you",
 		TitleZh:     agentZh + " 在等你处理",
-		Body:        where,
-		BodyZh:      where,
+		Body:        where + "\n" + lineEn,
+		BodyZh:      whereZh + "\n" + lineZh,
+		Host:        h.Name,
 		Agent:       progEn,
 		AgentZh:     progZh,
+		Detail:      lineEn,
+		DetailZh:    lineZh,
 		Task:        agent,
 		TaskZh:      agentZh,
 		SummaryKind: notify.SummaryNeeds,
@@ -1113,15 +1185,6 @@ func (s *Server) deliverCorraldBlocked(key corraldAgentKey, primaryHostID int64,
 		Distinct:    true,
 		Kind:        "needs",
 	}
-	if ev.ScreenText != "" {
-		w := waitQuestion(ev.ScreenText)
-		if w.question != "" {
-			note.Body += "\n" + w.question
-		}
-	} else if ev.Title != "" {
-		note.Body += "\n" + truncate(ev.Title, 120)
-	}
-	note.BodyZh = note.Body
 
 	if !s.sendCorraldNotification(context.Background(), key.userID, note) && !s.corraldNotify.isBlockedSeq(key, seq) {
 		// If the alert was rate-limited into a pending summary while a

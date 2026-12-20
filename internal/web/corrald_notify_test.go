@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ihainan/corral/internal/corrald/gw"
@@ -2624,5 +2625,465 @@ func TestCorraldNotify_MultiUserCapIsolation_SharedAndIsolatedConns(t *testing.T
 				t.Fatalf("expected distinct tags per user, both got %q", byUser[env.uid].Note.Tag)
 			}
 		})
+	}
+}
+
+func TestCorraldNotify_BodyReasonBilingualAndFallback(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const herdrSock = "/tmp/herdr-test/reason-bilingual.sock"
+
+	// 1. Command approval box (waitKindApprove): command lives in w.command
+	//    while w.question may be empty or standard prompt; both English and
+	//    Chinese bodies must carry the command, mask secrets, and populate Detail.
+	approveScreen := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"Bash command",
+		"  go test ./internal/web/...",
+		"Do you want to proceed?",
+		"❯ 1. Yes",
+		"  2. No",
+		"Esc to cancel",
+	}, "\n")
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     herdrSock,
+		PaneID:     "w1:p1",
+		Workspace:  "corral",
+		Agent:      "claude",
+		Label:      "ci-run",
+		TerminalID: "term-approve",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+		ScreenText: approveScreen,
+	})
+	nApprove := waitNote(t, env.notes, 3*time.Second)
+	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+	if nApprove.Note.URL != "/agents" || nApprove.Note.Host != "devbox" {
+		t.Fatalf("approve note URL/Host = (%q, %q), want (/agents, devbox)", nApprove.Note.URL, nApprove.Note.Host)
+	}
+	if !strings.Contains(nApprove.Note.Body, "devbox · corral · Claude Code\n") ||
+		!strings.Contains(nApprove.Note.Body, "Claude Code wants to run: go test ./internal/web/...") {
+		t.Fatalf("approve note Body = %q, want host/where + command reason", nApprove.Note.Body)
+	}
+	if !strings.Contains(nApprove.Note.BodyZh, "devbox · corral · Claude Code\n") ||
+		!strings.Contains(nApprove.Note.BodyZh, "Claude Code 要运行命令：go test ./internal/web/...") {
+		t.Fatalf("approve note BodyZh = %q, want Chinese command reason", nApprove.Note.BodyZh)
+	}
+	if nApprove.Note.Detail == "" || nApprove.Note.DetailZh == "" {
+		t.Fatalf("approve note Detail/DetailZh empty: %+v", nApprove.Note)
+	}
+
+	// 2. Real agy 1.6.1 trust prompt with bottom status bar.
+	agyTrustScreen := strings.Join([]string{
+		"╭──────────────────────────────────────────────────────────────────────────────╮",
+		"│ Do you trust the contents of this project?                                   │",
+		"│                                                                              │",
+		"│ /srv/proj                                                                    │",
+		"│                                                                              │",
+		"│   > Yes, I trust this folder                                                 │",
+		"│     No, exit                                                                 │",
+		"│                                                                              │",
+		"│ ↑/↓ Navigate · enter Confirm                                                 │",
+		"╰──────────────────────────────────────────────────────────────────────────────╯",
+		"? for shortcuts                                 auto · Gemini Carbon · high",
+	}, "\n")
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     herdrSock,
+		PaneID:     "w1:p2",
+		Workspace:  "proj",
+		Agent:      "agy",
+		Label:      "proj",
+		TerminalID: "term-agy-trust",
+		StateSeq:   2,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+		ScreenText: agyTrustScreen,
+	})
+	nTrust := waitNote(t, env.notes, 3*time.Second)
+	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+	if nTrust.Note.URL != "/agents" || nTrust.Note.Host != "devbox" {
+		t.Fatalf("trust note URL/Host = (%q, %q), want (/agents, devbox)", nTrust.Note.URL, nTrust.Note.Host)
+	}
+	if !strings.Contains(nTrust.Note.Body, "devbox · Antigravity CLI\nDo you trust the contents of this project?") {
+		t.Fatalf("trust note Body = %q, want trust question on line 2", nTrust.Note.Body)
+	}
+	if !strings.HasPrefix(nTrust.Note.BodyZh, "devbox · Antigravity CLI\n") || len(strings.Split(nTrust.Note.BodyZh, "\n")) < 2 || strings.TrimSpace(strings.SplitN(nTrust.Note.BodyZh, "\n", 2)[1]) == "" {
+		t.Fatalf("trust note BodyZh = %q, want non-empty second line", nTrust.Note.BodyZh)
+	}
+	if nTrust.Note.Detail == "" || nTrust.Note.DetailZh == "" {
+		t.Fatalf("trust note Detail/DetailZh empty: %+v", nTrust.Note)
+	}
+
+	// 3. Unrecognized screen (waitKindUnknown) and empty ev.Title: MUST emit
+	//    bilingual fallback reason instead of a bare host · CLI line.
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     herdrSock,
+		PaneID:     "w1:p3",
+		Workspace:  "agy-bench",
+		Agent:      "agy",
+		Label:      "agy-bench",
+		TerminalID: "term-unknown",
+		StateSeq:   3,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+		ScreenText: "? for shortcuts                                 auto · Gemini Carbon · high",
+		Title:      "",
+	})
+	nUnknown := waitNote(t, env.notes, 3*time.Second)
+	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+	if nUnknown.Note.URL != "/agents" || nUnknown.Note.Host != "devbox" {
+		t.Fatalf("unknown note URL/Host = (%q, %q), want (/agents, devbox)", nUnknown.Note.URL, nUnknown.Note.Host)
+	}
+	if !strings.Contains(nUnknown.Note.Body, "devbox · Antigravity CLI\nAntigravity CLI stopped for your input") {
+		t.Fatalf("unknown note Body = %q, want English fallback reason on line 2", nUnknown.Note.Body)
+	}
+	if !strings.Contains(nUnknown.Note.BodyZh, "devbox · Antigravity CLI\nAntigravity CLI 停下来等你输入") {
+		t.Fatalf("unknown note BodyZh = %q, want Chinese fallback reason on line 2", nUnknown.Note.BodyZh)
+	}
+	if nUnknown.Note.Detail == "" || nUnknown.Note.DetailZh == "" {
+		t.Fatalf("unknown note Detail/DetailZh empty: %+v", nUnknown.Note)
+	}
+}
+
+func TestCorraldNotify_LeaveBlockedAndGoneBroadcastAlertDismiss(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const herdrSock = "/tmp/herdr-test/dismiss-ws.sock"
+
+	// Capture the real Note.Seq assigned by Notifier.enqueueLocked.
+	seqCh := make(chan notify.Note, 8)
+	env.h.srv.notifier.SetInPageAlert(func(_ int64, note notify.Note) map[string]struct{} {
+		seqCh <- note
+		return nil
+	})
+
+	ws, resp, err := dialEventsWS(t, env.h, env.admin, env.h.cfg.Origin())
+	if err != nil {
+		t.Fatalf("dial /api/events/ws: %v (resp=%v)", err, resp)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+	if m := readPushMsg(t, ws, 3*time.Second); m.T != "cover" {
+		t.Fatalf("first ws message = %+v, want cover", m)
+	}
+
+	readDismiss := func(wantTag string) int64 {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
+			_, data, rerr := ws.Read(ctx)
+			cancel()
+			if rerr != nil {
+				t.Fatalf("read ws alert_dismiss: %v", rerr)
+			}
+			var msg struct {
+				T   string `json:"t"`
+				Tag string `json:"tag"`
+				Seq int64  `json:"seq"`
+			}
+			if json.Unmarshal(data, &msg) == nil && msg.T == "alert_dismiss" && msg.Tag == wantTag {
+				return msg.Seq
+			}
+		}
+		t.Fatalf("timed out waiting for alert_dismiss for tag %q", wantTag)
+		return 0
+	}
+
+	transitions := []struct {
+		pane string
+		to   string
+		seq  int64
+	}{
+		{pane: "w1:p1", to: herdr.StatusWorking, seq: 10},
+		{pane: "w1:p2", to: herdr.StatusDone, seq: 20},
+		{pane: "w1:p3", to: herdr.StatusGone, seq: 30},
+	}
+
+	for _, tr := range transitions {
+		env.daemon.emitStatus(proto.AgentStatusEventData{
+			Socket:     herdrSock,
+			PaneID:     tr.pane,
+			Workspace:  "corral",
+			Agent:      "agy",
+			Label:      "task-" + tr.pane,
+			TerminalID: "term-" + tr.pane,
+			StateSeq:   tr.seq,
+			From:       herdr.StatusWorking,
+			To:         herdr.StatusBlocked,
+			ScreenText: "──────────\n Continue?\n ❯ 1. Yes\n   2. No",
+		})
+		sentNote := waitNote(t, env.notes, 3*time.Second)
+		_ = waitWebhook(t, env.webhooks, 3*time.Second)
+		var pushedNote notify.Note
+		select {
+		case pushedNote = <-seqCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for pushed Note.Seq on %s", tr.pane)
+		}
+		if pushedNote.Seq <= 0 {
+			t.Fatalf("pushedNote.Seq = %d, want > 0", pushedNote.Seq)
+		}
+
+		// Transition out of blocked -> 0 extra pushes, 0 extra webhooks,
+		// and WS client receives alert_dismiss with seq > pushedNote.Seq.
+		env.daemon.emitStatus(proto.AgentStatusEventData{
+			Socket:     herdrSock,
+			PaneID:     tr.pane,
+			Workspace:  "corral",
+			Agent:      "agy",
+			Label:      "task-" + tr.pane,
+			TerminalID: "term-" + tr.pane,
+			StateSeq:   tr.seq + 1,
+			From:       herdr.StatusBlocked,
+			To:         tr.to,
+		})
+		dismissSeq := readDismiss(sentNote.Note.Tag)
+		if dismissSeq <= pushedNote.Seq {
+			t.Fatalf("transition to %s: alert_dismiss seq = %d, want > pushedNote.Seq %d", tr.to, dismissSeq, pushedNote.Seq)
+		}
+		assertNoNote(t, env.notes, 150*time.Millisecond)
+		assertNoWebhook(t, env.webhooks, 50*time.Millisecond)
+	}
+}
+
+func TestCorraldNotify_AlertTagConsistencyAcrossPushSummaryAndExitedAPI(t *testing.T) {
+	env := setupCorraldNotifyEnv(t, true)
+	const (
+		sock1  = "/tmp/herdr-test/tag-consistency-1.sock"
+		sock2  = "/tmp/herdr-test/tag-consistency-2.sock"
+		paneID = "w1:p1"
+	)
+
+	ctx := context.Background()
+	h1, err := env.h.store.Host(ctx, env.uid, env.hostID)
+	if err != nil {
+		t.Fatalf("load host1: %v", err)
+	}
+	// Create a second distinct host with a different host-key fingerprint.
+	h2, err := env.h.store.CreateHost(ctx, &store.Host{
+		OwnerID:  env.uid,
+		Name:     "devbox-2",
+		Address:  "127.0.0.2",
+		Port:     22,
+		Username: "testuser",
+		Auth:     store.AuthPassword,
+	})
+	if err != nil {
+		t.Fatalf("create host2: %v", err)
+	}
+	if err := env.h.store.PinHostKey(ctx, env.uid, h2.ID, &store.HostKey{
+		Fingerprint: "SHA256:other-host-fingerprint",
+		KeyType:     "ssh-ed25519",
+		KeyData:     []byte("other-host-key"),
+	}); err != nil {
+		t.Fatalf("pin host2 key: %v", err)
+	}
+
+	// 1. Trigger a real corrald blocked notification for (uid, h1, sock1, w1:p1).
+	env.daemon.emitStatus(proto.AgentStatusEventData{
+		Socket:     sock1,
+		PaneID:     paneID,
+		Workspace:  "alpha",
+		Agent:      "claude",
+		Label:      "alpha",
+		TerminalID: "term-tag-1",
+		StateSeq:   1,
+		From:       herdr.StatusWorking,
+		To:         herdr.StatusBlocked,
+	})
+	sentNote := waitNote(t, env.notes, 3*time.Second)
+	_ = waitWebhook(t, env.webhooks, 3*time.Second)
+	pushTag := sentNote.Note.Tag
+	if !strings.HasPrefix(pushTag, "herdr-") || !strings.HasSuffix(pushTag, "-w1-p1") {
+		t.Fatalf("unexpected push tag %q", pushTag)
+	}
+
+	// 2. Verify herdrSummary.AlertTagPrefix produces the exact same tag when combined with cleanPane.
+	acct1 := env.h.srv.hostAccountOf(ctx, env.uid, h1.ID, h1)
+	sum := herdrSummary{
+		T:              "herdr",
+		Session:        "default",
+		AlertTagPrefix: corraldAlertPrefix(env.uid, acct1, sock1),
+		Workspaces:     []herdrWorkspace{},
+	}
+	rawSum, err := json.Marshal(sum)
+	if err != nil {
+		t.Fatalf("marshal herdrSummary: %v", err)
+	}
+	var decodedSum struct {
+		AlertTagPrefix string `json:"alert_tag_prefix"`
+	}
+	if err := json.Unmarshal(rawSum, &decodedSum); err != nil {
+		t.Fatalf("unmarshal herdrSummary: %v", err)
+	}
+	summaryTag := decodedSum.AlertTagPrefix + "-" + strings.ReplaceAll(paneID, ":", "-")
+	if summaryTag != pushTag {
+		t.Fatalf("summary alert_tag = %q, want push tag %q", summaryTag, pushTag)
+	}
+
+	// 3. Record exited agents for:
+	//    - same (h1, sock1, w1:p1) -> must equal pushTag
+	//    - same host, different socket (h1, sock2, w1:p1) -> must differ
+	//    - different host, same socket (h2, sock1, w1:p1) -> must differ
+	//    - tmux record on h1 -> alert_tag must be omitted/empty
+	nowMs := time.Now().UnixMilli()
+	code0 := 0
+	for _, rec := range []store.ExitedAgent{
+		{
+			OwnerID:        env.uid,
+			HostID:         h1.ID,
+			InstanceID:     "herdr-same-sock",
+			Backend:        store.PersistHerdr,
+			ServerKey:      herdrServerKey(h1, sock1),
+			MuxSession:     "default",
+			PaneID:         paneID,
+			StablePaneID:   "term:t1",
+			WorkspaceID:    "w1",
+			WorkspaceLabel: "alpha",
+			Agent:          "claude",
+			ExitCode:       &code0,
+			Confidence:     exitConfExplicit,
+			Source:         "herdr:exit",
+			Seq:            1,
+			Round:          1,
+			ExitedAt:       nowMs,
+		},
+		{
+			OwnerID:        env.uid,
+			HostID:         h1.ID,
+			InstanceID:     "herdr-other-sock",
+			Backend:        store.PersistHerdr,
+			ServerKey:      herdrServerKey(h1, sock2),
+			MuxSession:     "other",
+			PaneID:         paneID,
+			StablePaneID:   "term:t2",
+			WorkspaceID:    "w1",
+			WorkspaceLabel: "beta",
+			Agent:          "claude",
+			ExitCode:       &code0,
+			Confidence:     exitConfExplicit,
+			Source:         "herdr:exit",
+			Seq:            1,
+			Round:          1,
+			ExitedAt:       nowMs,
+		},
+		{
+			OwnerID:        env.uid,
+			HostID:         h2.ID,
+			InstanceID:     "herdr-other-host",
+			Backend:        store.PersistHerdr,
+			ServerKey:      herdrServerKey(h2, sock1),
+			MuxSession:     "default",
+			PaneID:         paneID,
+			StablePaneID:   "term:t3",
+			WorkspaceID:    "w1",
+			WorkspaceLabel: "alpha",
+			Agent:          "claude",
+			ExitCode:       &code0,
+			Confidence:     exitConfExplicit,
+			Source:         "herdr:exit",
+			Seq:            1,
+			Round:          1,
+			ExitedAt:       nowMs,
+		},
+		{
+			OwnerID:        env.uid,
+			HostID:         h1.ID,
+			InstanceID:     "tmux-same-host",
+			Backend:        store.PersistTmux,
+			ServerKey:      "999:1",
+			MuxSession:     "dev",
+			PaneID:         "%1",
+			StablePaneID:   "tmux:999:%1",
+			WorkspaceID:    "@0",
+			WorkspaceLabel: "alpha",
+			Agent:          "claude",
+			ExitCode:       &code0,
+			Confidence:     exitConfExplicit,
+			Source:         "tmux:hook",
+			Seq:            1,
+			Round:          1,
+			ExitedAt:       nowMs,
+		},
+	} {
+		env.h.srv.exitedAgents.recordExit(ctx, rec)
+	}
+
+	apiResp := env.admin.do("GET", "/api/exited-agents", nil)
+	if apiResp.Status != http.StatusOK {
+		t.Fatalf("GET /api/exited-agents status = %d, body = %s", apiResp.Status, apiResp.Body)
+	}
+	var resp struct {
+		Enabled bool                 `json:"enabled"`
+		Agents  []apiExitedAgentItem `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(apiResp.Body), &resp); err != nil {
+		t.Fatalf("unmarshal apiListExitedAgents: %v", err)
+	}
+	byInst := map[string]apiExitedAgentItem{}
+	for _, it := range resp.Agents {
+		byInst[it.Agent.InstanceID] = it
+	}
+
+	gotSame, ok := byInst["herdr-same-sock"]
+	if !ok {
+		t.Fatalf("missing herdr-same-sock in %+v", resp.Agents)
+	}
+	if gotSame.AlertTag != pushTag {
+		t.Fatalf("exited API alert_tag = %q, want push tag %q", gotSame.AlertTag, pushTag)
+	}
+
+	gotOtherSock, ok := byInst["herdr-other-sock"]
+	if !ok || gotOtherSock.AlertTag == "" {
+		t.Fatalf("missing alert_tag on herdr-other-sock: %+v", gotOtherSock)
+	}
+	if gotOtherSock.AlertTag == pushTag {
+		t.Fatalf("different socket produced identical alert_tag %q", gotOtherSock.AlertTag)
+	}
+
+	gotOtherHost, ok := byInst["herdr-other-host"]
+	if !ok || gotOtherHost.AlertTag == "" {
+		t.Fatalf("missing alert_tag on herdr-other-host: %+v", gotOtherHost)
+	}
+	if gotOtherHost.AlertTag == pushTag {
+		t.Fatalf("different host produced identical alert_tag %q", gotOtherHost.AlertTag)
+	}
+
+	gotTmux, ok := byInst["tmux-same-host"]
+	if !ok {
+		t.Fatalf("missing tmux-same-host in %+v", resp.Agents)
+	}
+	if gotTmux.AlertTag != "" {
+		t.Fatalf("tmux exited agent must not have alert_tag, got %q", gotTmux.AlertTag)
+	}
+
+	// 4. Retargeting h1 to a different machine address must NOT stamp historical
+	// exited records (recorded under the old ServerKey) with the new host's alert_tag.
+	h1.Address = "127.0.0.99"
+	if err := env.h.store.UpdateHost(ctx, h1, true); err != nil {
+		t.Fatalf("update host1 address: %v", err)
+	}
+	apiRespAfter := env.admin.do("GET", "/api/exited-agents", nil)
+	if apiRespAfter.Status != http.StatusOK {
+		t.Fatalf("GET /api/exited-agents after retarget status = %d, body = %s", apiRespAfter.Status, apiRespAfter.Body)
+	}
+	var respAfter struct {
+		Enabled bool                 `json:"enabled"`
+		Agents  []apiExitedAgentItem `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(apiRespAfter.Body), &respAfter); err != nil {
+		t.Fatalf("unmarshal apiListExitedAgents after retarget: %v", err)
+	}
+	byInstAfter := map[string]apiExitedAgentItem{}
+	for _, it := range respAfter.Agents {
+		byInstAfter[it.Agent.InstanceID] = it
+	}
+	if got := byInstAfter["herdr-same-sock"].AlertTag; got != "" {
+		t.Fatalf("retargeted host old exited record must have empty alert_tag, got %q", got)
+	}
+	if got := byInstAfter["herdr-other-sock"].AlertTag; got != "" {
+		t.Fatalf("retargeted host other-sock old exited record must have empty alert_tag, got %q", got)
+	}
+	if got := byInstAfter["herdr-other-host"].AlertTag; got == "" {
+		t.Fatalf("untouched host2 exited record should keep alert_tag")
 	}
 }
