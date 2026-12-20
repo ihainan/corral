@@ -6515,6 +6515,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
    two icons in a sunken track, the one shown raised (Orca's). */
 .convo-body { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .convo-body.is-term > :not(.convo-termview):not(.convo-overlay-back):not(.convo-overlay-panel) { visibility: hidden; }
+.convo-body.is-term > .convo-scroll-wrap { content-visibility: hidden; contain: strict; pointer-events: none; }
 .convo-termview { position: absolute; inset: 0; z-index: 4; display: flex; flex-direction: column; background: var(--term-bg); }
 .convo-termview.is-hidden { visibility: hidden; pointer-events: none; }
 .convo-panelwin.is-main { flex: 1; min-height: 0; border: 0; border-radius: 0; animation: none; }

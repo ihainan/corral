@@ -606,7 +606,9 @@ try {
       if (working) {
         assert.equal(draftSt.ariaHaspopup, 'menu', `${ctxDraft} working primary button exposes secondary menu`)
         if (agent === 'claude' || agent === 'agy') {
-          assert.equal(draftSt.text, '排队', `${ctxDraft} primary label must be 排队`)
+          assert.equal(draftSt.text, '', `${ctxDraft} primary button must omit Queue text label`)
+          assert.equal(draftSt.isLabeled, false, `${ctxDraft} primary button must not use pill .is-labeled class`)
+          assert.equal(draftSt.ariaLabel, '排队', `${ctxDraft} primary aria-label must stay 排队`)
         } else if (agent === 'codex') {
           assert.equal(draftSt.text, '插话', `${ctxDraft} primary label must be 插话`)
         } else {

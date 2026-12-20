@@ -3,6 +3,7 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebLinksAddon } from '@xterm/addon-web-links'
+import { WebglAddon } from '@xterm/addon-webgl'
 import { openTerminalLink } from '../components/AppLink'
 import { t } from '../i18n'
 import { isActiveTerminalStatus, setLeaveGuardTerminal } from '../leaveGuard'
@@ -177,6 +178,19 @@ export function PaneTerminal({
     term.loadAddon(links)
     term.unicode.activeVersion = '11'
     term.open(el)
+    let gl: WebglAddon | null = null
+    if (main && prefs.webgl) {
+      try {
+        gl = new WebglAddon()
+        gl.onContextLoss(() => {
+          gl?.dispose()
+          gl = null
+        })
+        term.loadAddon(gl)
+      } catch {
+        gl = null
+      }
+    }
 
     const keyGate = createTerminalKeyGate()
     term.attachCustomKeyEventHandler((e) => {
@@ -319,6 +333,8 @@ export function PaneTerminal({
       ta?.removeEventListener('paste', onPaste)
       ta?.removeEventListener('compositionend', onCompositionEnd)
       ta?.removeEventListener('beforeinput', onBeforeInput)
+      gl?.dispose()
+      gl = null
       term.dispose()
       termRef.current = null
       fitRef.current = null
@@ -369,16 +385,23 @@ export function PaneTerminal({
   useEffect(() => {
     let alive = true
     let opened = false
+    let gotOutput = false
     let receivedBytes = 0
     let fellBack = false
     let terminalError = false
     let ackPending = 0
     let pongTimer: ReturnType<typeof setTimeout> | undefined
+    let openFallbackTimer: ReturnType<typeof setTimeout> | undefined
     setStatus('connecting')
 
+    const el = hostRef.current
+    if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+      syncFit(false)
+    }
     const term = termRef.current
     const cols = term?.cols ?? 80
     const rows = term?.rows ?? 24
+    lastSentSizeRef.current = { cols, rows }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const url = `${proto}//${location.host}/api/sessions/${encodeURIComponent(sid)}/pane-ws?pane=${encodeURIComponent(pane)}&cols=${cols}&rows=${rows}`
     const ws = new WebSocket(url)
@@ -388,6 +411,10 @@ export function PaneTerminal({
     const clearPong = () => {
       clearTimeout(pongTimer)
       pongTimer = undefined
+    }
+    const clearOpenFallback = () => {
+      clearTimeout(openFallbackTimer)
+      openFallbackTimer = undefined
     }
 
     const flushAck = (force = false) => {
@@ -422,8 +449,16 @@ export function PaneTerminal({
     ws.onopen = () => {
       if (!alive) return
       opened = true
-      lastSentSizeRef.current = { cols, rows }
-      setStatus('open')
+      if (!liveRef.current?.main) {
+        gotOutput = true
+        setStatus('open')
+      } else {
+        openFallbackTimer = setTimeout(() => {
+          if (!alive || gotOutput || ws.readyState !== WebSocket.OPEN) return
+          gotOutput = true
+          setStatus('open')
+        }, 1500)
+      }
       syncFit(true)
     }
 
@@ -434,6 +469,11 @@ export function PaneTerminal({
         const bytes = new Uint8Array(ev.data)
         const len = bytes.byteLength
         receivedBytes += len
+        if (!gotOutput && len > 0) {
+          gotOutput = true
+          clearOpenFallback()
+          setStatus('open')
+        }
         const tRef = termRef.current
         if (tRef) {
           tRef.write(bytes, () => {
@@ -489,6 +529,7 @@ export function PaneTerminal({
       alive = false
       clearInterval(ping)
       clearPong()
+      clearOpenFallback()
       lastSentSizeRef.current = null
       if (wsRef.current === ws) wsRef.current = null
       try {

@@ -14,7 +14,7 @@ function loadTs(rel) {
 }
 
 const order = await loadTs('../src/terminal/agentOrder.ts')
-const { IDLE_CHILDREN_KEEP, isFoldableIdleChild, splitIdleChildren, splitIdleChildEntries, mergeAndSortChildren, rowTasks } = order
+const { IDLE_CHILDREN_KEEP, isFoldableIdleChild, splitIdleChildren, splitIdleChildEntries, mergeAndSortChildren, rowTasks, splitRowTasks } = order
 const sideState = await loadTs('../src/terminal/sideState.ts')
 const {
   applyActivePaneLiveStatus,
@@ -29,6 +29,7 @@ const {
   resolveWorkingSince,
   sameSessionBind,
   shouldKeepReadForSidebar,
+  subagentRequestUrl,
 } = sideState
 
 const row = (partial) => ({
@@ -737,6 +738,41 @@ const row = (partial) => ({
 
   const agentsChat = readSrc('../src/pages/AgentsChat.tsx')
   assert.match(agentsChat, /codex \|\| agy \? \(\['compact', 'rename', 'clear'\] as const\)/, 'AgentsChat must expose rename operation for agy')
+}
+
+// Native in-process subagents inherit parent runtime's AgentIcon at every UI
+// surface while keeping RowTask.agent undefined (so CLI vs native routing,
+// splitRowTasks, and subagentRequestUrl stay untouched).
+{
+  const nativeTask = { kind: 'agent', id: 'sub-native-1', name: 'Researcher', since: 1_700_000_000_000 }
+  const cliTask = { kind: 'agent', id: 'sub-cli-1', name: 'codex audit', agent: 'codex', since: 1_700_000_000_000 }
+  const nativeFromRow = rowTasks([
+    { kind: 'agent', id: 'sub-native-1', what: 'Researcher' },
+    { kind: 'agent', id: 'sub-cli-1', what: 'codex audit', agent: 'codex' },
+  ])
+  assert.equal(nativeFromRow?.[0]?.agent, undefined, 'native subagent must keep RowTask.agent undefined')
+  assert.equal(nativeFromRow?.[1]?.agent, 'codex', 'CLI subagent must keep RowTask.agent')
+
+  const split = splitRowTasks([nativeTask, cliTask])
+  assert.deepEqual(split.bgTasks.map((x) => x.id), ['sub-native-1'], 'native subagent must stay in bgTasks')
+  assert.deepEqual(split.cliAgents.map((x) => x.id), ['sub-cli-1'], 'CLI subagent must stay in cliAgents')
+
+  const nativeUrl = subagentRequestUrl('s1', 'pane-1', 'sub-native-1', 1, 1, false)
+  assert.doesNotMatch(nativeUrl, /[?&]cli=/, 'native subagent URL must not pass ?cli=')
+  const cliUrl = subagentRequestUrl('s1', 'pane-1', 'sub-cli-1', 1, 1, false, 'codex')
+  assert.match(cliUrl, /[?&]cli=codex/, 'CLI subagent URL must pass ?cli=codex')
+
+  const convoTsx = readSrc('../src/terminal/Conversation.tsx')
+  assert.match(convoTsx, /const subProg = x\.kind === 'cmd' \? x\.agentHint : \(x\.agent \|\| r\.program\)/, 'sidebar bgTasks row must resolve parent r.program for native subagents')
+  assert.match(convoTsx, /tipRow\.program && agentMark\(tipRow\.program\)/, 'sidebar hover tooltip must render parent program AgentIcon for native subagents')
+  assert.match(convoTsx, /const firstProg = first\.kind === 'agent' \? \(first\.agent \|\| agent\) : first\.agent_hint/, 'RunningStatusBar collapsed item must resolve parent agent')
+  assert.match(convoTsx, /const rowProg = r\.kind === 'agent' \? \(r\.agent \|\| agent\) : r\.agent_hint/, 'RunningStatusBar expanded items must resolve parent agent')
+  assert.match(convoTsx, /parentAgent=\{convoAgent\}/, 'Conversation.tsx must pass parentAgent={convoAgent} to BgTasksList and SubPanel')
+  assert.match(convoTsx, /const effAgent = isCli \? sub\.cli : parentAgent/, 'SubPanel must inherit parentAgent when !isCli')
+
+  const sessionCardTsx = readSrc('../src/terminal/sessionCard.tsx')
+  assert.match(sessionCardTsx, /const prog = x\.agent \|\| parentAgent/, 'BgTasksList must inherit parentAgent for native subagents')
+  assert.match(sessionCardTsx, /parentAgent=\{data\.agent\}/, 'SessionCard must pass parentAgent={data.agent} to BgTasksList')
 }
 
 console.log('sideFlash: all tests passed')

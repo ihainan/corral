@@ -66,7 +66,7 @@ export function resolveComposerSendTips(opts: {
     return {
       showPrimary: hasContent,
       primaryLabelKey: 'convo.sendQueue',
-      primaryShowLabel: true,
+      primaryShowLabel: false,
       primaryTipKey: 'convo.sendTip.queue',
       primaryShortcut,
       alt:
@@ -84,7 +84,7 @@ export function resolveComposerSendTips(opts: {
     return {
       showPrimary: hasContent,
       primaryLabelKey: 'convo.sendQueue',
-      primaryShowLabel: true,
+      primaryShowLabel: false,
       primaryTipKey: 'convo.sendTip.agyQueue',
       primaryShortcut,
       alt:

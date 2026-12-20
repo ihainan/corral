@@ -50,7 +50,7 @@ import { useObjectURL } from './picture'
 import { previewOf } from './convoTurns'
 import { itemKey } from './convoSearch'
 import { exportMarkdown } from './convoExport'
-import { AgentIcon, AgentIconBadge, ModelGlyph } from './agentIcons'
+import { AgentIcon, AgentIconBadge, agentMark, ModelGlyph } from './agentIcons'
 import { MuxBadge } from './muxIcons'
 import { isPi, matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
@@ -614,9 +614,13 @@ export function ConversationView({
   const termShownNow = useRef(termShown)
   termShownNow.current = termShown
   const [keptTermKey, setKeptTermKey] = useState<string | null>(null)
+  const termSavedScrollRef = useRef<{ of: string; top: number; pinned: boolean } | null>(null)
   const focusBack = useRef(false)
   const showTermView = (on: boolean) => {
     if (!viewOf || !canTermView) return
+    if (on && !termShown && box.current && convo.of) {
+      termSavedScrollRef.current = { of: convo.of, top: box.current.scrollTop, pinned: stuck.current }
+    }
     termViewsNow = withView(termViewsList(), viewOf, on)
     keepNames(TERM_VIEWS_KEY, withView(keptNames(TERM_VIEWS_KEY), viewOf, on))
     window.dispatchEvent(new Event(TERM_VIEWS_EVENT)) // (this view's too)
@@ -633,7 +637,20 @@ export function ConversationView({
   useLayoutEffect(() => {
     const was = wasTermL.current
     wasTermL.current = termShown
-    if (was && !termShown && activeNow.current) comeBackNow.current()
+    if (!was && termShown) {
+      if (box.current && convo.of && termSavedScrollRef.current?.of !== convo.of) {
+        termSavedScrollRef.current = { of: convo.of, top: box.current.scrollTop, pinned: stuck.current }
+      }
+      return
+    }
+    if (was && !termShown) {
+      const saved = termSavedScrollRef.current
+      termSavedScrollRef.current = null
+      if (box.current && saved && saved.of === convo.of) {
+        box.current.scrollTop = saved.pinned ? box.current.scrollHeight : saved.top
+      }
+      if (activeNow.current) comeBackNow.current()
+    }
   }, [termShown])
   useEffect(() => {
     const was = wasTerm.current
@@ -841,7 +858,9 @@ export function ConversationView({
   useOnHide(() => {
     setPicking(false)
     dropPickInTab()
-    if (!termShownNow.current) setKeptTermKey(null)
+    if (!termShownNow.current) {
+      setKeptTermKey(null)
+    }
   })
   const pickingNow = useRef(picking)
   pickingNow.current = picking
@@ -3315,6 +3334,7 @@ export function ConversationView({
                 ended={bgSummary.ended}
                 overflowCount={bgOverflowCount}
                 openTaskIds={openTaskIds}
+                parentAgent={convoAgent}
                 onOpen={openBgTask}
                 close={() => setBgSheet(false)}
               />
@@ -3498,6 +3518,7 @@ export function ConversationView({
             {showRunning && (
               <RunningWork
                 scanOf={active && supportsSubScan(convo.bind?.agent) ? convo.of : undefined}
+                agent={convoAgent}
                 items={runningItems}
                 waiting={waitingOn}
                 openCmd={openCmd}
@@ -3740,6 +3761,7 @@ export function ConversationView({
           key={(subs[subs.length - 1].cli ?? '') + ':' + subs[subs.length - 1].agent}
           of={convo.of}
           sub={subs[subs.length - 1]}
+          parentAgent={convoAgent}
           depth={subs.length}
           ancestors={[
             ...(convo.bind?.session ? [convo.bind.session.toLowerCase()] : []),
@@ -4049,7 +4071,7 @@ const scanNow = (a?: SubScanAgent) => (a?.tool ? (a.tool.done ? t('convo.live.th
 const scanModel = (a?: SubScanAgent) => (a?.model ? shortModelName(a.model) : '')
 const scanTokens = (a?: SubScanAgent) => (a?.tokens ? t('convo.bgTokens', { n: tokens(a.tokens) }) : '')
 
-function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, readOnlySubHint, open: openProp, onOpenChange }: { scanOf?: string; items: ConvoRunning[]; waiting?: number; openSub?: (s: Sub) => void; openCmd?: (r: ConvoRunning) => void; subsOk?: boolean; readOnlySubHint?: string; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+function RunningWork({ scanOf, agent, items, waiting, openSub, openCmd, subsOk = true, readOnlySubHint, open: openProp, onOpenChange }: { scanOf?: string; agent?: string; items: ConvoRunning[]; waiting?: number; openSub?: (s: Sub) => void; openCmd?: (r: ConvoRunning) => void; subsOk?: boolean; readOnlySubHint?: string; open?: boolean; onOpenChange?: (open: boolean) => void }) {
   const [localOpen, setLocalOpen] = useState(false)
   const controlled = openProp !== undefined
   const open = controlled ? openProp : localOpen
@@ -4106,18 +4128,24 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
       <div className="convo-running-head">
         <Loader size={14} className="convo-running-spin" aria-hidden="true" />
         {sum}
-        {!open && first && (
-          <span className="convo-running-first">
-            {((first.kind === 'agent' && first.agent) || (first.kind === 'cmd' && first.agent_hint)) && (
-              <span className="convo-running-first-ic" aria-hidden="true">
-                <AgentIcon program={first.kind === 'agent' ? first.agent : first.agent_hint} size={14} bare />
-              </span>
-            )}
-            {what(labelOf(first), openOf(first), hintOf(first), staticHintOf(first))}
-            {first.note && <span className="convo-running-note" title={first.note}>{first.note}</span>}
-            <span className="convo-running-since">{since(first.ts)}</span>
-          </span>
-        )}
+        {!open && first && (() => {
+          const firstProg = first.kind === 'agent' ? (first.agent || agent) : first.agent_hint
+          const showFirstIcon =
+            (first.kind === 'agent' && (!!first.agent || !!(firstProg && agentMark(firstProg)))) ||
+            (first.kind === 'cmd' && !!first.agent_hint)
+          return (
+            <span className="convo-running-first">
+              {showFirstIcon && (
+                <span className="convo-running-first-ic" aria-hidden="true">
+                  <AgentIcon program={firstProg} size={14} bare />
+                </span>
+              )}
+              {what(labelOf(first), openOf(first), hintOf(first), staticHintOf(first))}
+              {first.note && <span className="convo-running-note" title={first.note}>{first.note}</span>}
+              <span className="convo-running-since">{since(first.ts)}</span>
+            </span>
+          )
+        })()}
         {toggle}
       </div>
       {/* (Kept while shut, its height to nothing, so that it opens and shuts as a
@@ -4129,11 +4157,13 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
           {items.map((r) => {
             const a = r.agent ? undefined : scanned.get(r.id)
             const isCli = r.kind === 'agent' && !!r.agent
+            const rowProg = r.kind === 'agent' ? (r.agent || agent) : r.agent_hint
+            const showRowIcon = isCli || (r.kind === 'cmd' && !!r.agent_hint) || (r.kind === 'agent' && !!rowProg && !!agentMark(rowProg))
             return (
               <div key={r.id} className={'convo-running-row' + (isCli ? ' is-cli-agent' : '')} data-bg-cli={isCli ? r.agent : undefined}>
-                {(isCli || (r.kind === 'cmd' && !!r.agent_hint)) && (
+                {showRowIcon && (
                   <span className="convo-running-cli-ic" aria-hidden="true">
-                    <AgentIcon program={isCli ? r.agent : r.agent_hint} size={14} bare />
+                    <AgentIcon program={rowProg} size={14} bare />
                   </span>
                 )}
                 {what(labelOf(r), openOf(r), hintOf(r), staticHintOf(r))}
@@ -4146,6 +4176,11 @@ function RunningWork({ scanOf, items, waiting, openSub, openCmd, subsOk = true, 
           {nested.length > 0 && <div className="convo-running-label">{t('convo.bgNestedHead')}</div>}
           {nested.map((a) => (
             <div key={a.id} className="convo-running-row">
+              {agent && agentMark(agent) && (
+                <span className="convo-running-cli-ic" aria-hidden="true">
+                  <AgentIcon program={agent} size={14} bare />
+                </span>
+              )}
               {what(a.what || t('convo.bgAgent'), openSub ? () => openSub({ agent: a.id, title: a.what ?? '' }) : undefined, t('sub.open'))}
               <span className="convo-running-meta">{figures(a, a.ts)}</span>
               {scanNow(a) && <span className="convo-running-now" title={scanNow(a)}>{scanNow(a)}</span>}
@@ -8134,6 +8169,8 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                     const isLive = tf.state === 'live'
                     const isFailed = tf.state === 'failed'
                     const hasShort = tf.compactText !== tf.text
+                    const subProg = x.kind === 'cmd' ? x.agentHint : (x.agent || r.program)
+                    const hasSubIcon = !!(subProg && agentMark(subProg))
                     return (
                       <button
                         key={x.kind + x.id}
@@ -8155,7 +8192,9 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                           if (tok) queueMicrotask(() => clearSideScrollHold(tok))
                         }}
                       >
-                        {isLive ? (
+                        {hasSubIcon ? (
+                          <AgentIcon program={subProg} size={14} bare badge={tf.state === 'live' ? undefined : tf.state} muted={!isLive} />
+                        ) : isLive ? (
                           <span className="convo-bgdot is-live" aria-hidden="true" />
                         ) : isFailed ? (
                           <X size={11} strokeWidth={2.25} className="convo-bgmark is-failed" aria-hidden="true" />
@@ -8329,8 +8368,9 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
         // (A command or subagent it set going: its own card, plainer than an agent's — what it does in
         // the agent's words, how long it has run, the command's words whole, where its output goes. 11-26.)
         const x = rowTip.task
+        const tipRow = rows.find((r) => r.key === rowTip.key)
         // (Gone from its row since — ended, the row gone —: no card left over it. Review b5-4.)
-        if (!rows.find((r) => r.key === rowTip.key)?.tasks?.some((y) => y.kind === x.kind && y.id === x.id)) return null
+        if (!tipRow?.tasks?.some((y) => y.kind === x.kind && y.id === x.id)) return null
         const cardW = 320
         const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
         const vh = typeof window !== 'undefined' ? window.innerHeight : 800
@@ -8350,6 +8390,8 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
                   <AgentIcon program={x.agent} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
                 ) : isCmd ? (
                   <AgentIcon program={x.agentHint} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
+                ) : tipRow.program && agentMark(tipRow.program) ? (
+                  <AgentIcon program={tipRow.program} size={14} bare badge={tipState === 'live' ? undefined : tipState} muted={tipState !== 'live'} />
                 ) : (
                   <span className={'agent-icon is-bare is-plain' + (tipState !== 'live' ? ' is-muted' : '')} style={{ width: 14, height: 14 }} aria-hidden="true">
                     <Bot size={14} />
@@ -9772,9 +9814,10 @@ const isSubId = (id: string) => /^[a-z0-9]{6,40}$/.test(id) || /^[0-9a-f]{8}-[0-
 // read only: what it was asked, what it did and answered. Read when shown;
 // again while it is known to go on. One sent off by it opens here in turn
 // (back: to the one that sent it).
-function SubPanel({ of, sub, depth, ancestors, live, nav, onOpen, onBack, onClose, active, copy, renderAsk }: { of: string; sub: Sub; depth: number; ancestors?: readonly string[]; live: (agent: string) => boolean; nav?: WorkNav; onOpen: (s: Sub) => void; onBack: () => void; onClose: () => void; active: boolean; copy: (s: string) => void; renderAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode }) {
+function SubPanel({ of, sub, parentAgent, depth, ancestors, live, nav, onOpen, onBack, onClose, active, copy, renderAsk }: { of: string; sub: Sub; parentAgent?: string; depth: number; ancestors?: readonly string[]; live: (agent: string) => boolean; nav?: WorkNav; onOpen: (s: Sub) => void; onBack: () => void; onClose: () => void; active: boolean; copy: (s: string) => void; renderAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode }) {
   const [sessionId, pane = ''] = of.split(' ')
   const isCli = !!sub.cli
+  const effAgent = isCli ? sub.cli : parentAgent
   const cliNestedHint = isCli ? t('sub.cliNestedReadOnly') : undefined
   // (Of one sent off by the session's agent, as its running list says; of
   // one sent off by a subagent, while its log keeps growing.)
@@ -9804,7 +9847,7 @@ function SubPanel({ of, sub, depth, ancestors, live, nav, onOpen, onBack, onClos
   const toggle = useCallback((key: string, open: boolean) => setOpened((o) => ({ ...o, [key]: open })), [])
   // What it handed back is its answer, shown as one, not a step among the steps.
   const { steps, report } = useMemo(() => subReport(c.entries), [c.entries])
-  const list = useMemo(() => items(steps, going, going, { agent: isCli ? sub.cli : 'claude' }), [steps, going, isCli, sub.cli])
+  const list = useMemo(() => items(steps, going, going, { agent: effAgent || 'claude' }), [steps, going, effAgent])
   const subPanelSummaryCtx = useMemo(() => ({ running: c.running, scanOf: undefined, scope: `${of}:${sub.agent}` }), [c.running, of, sub.agent])
   const ancestorsKey = (ancestors ?? []).join('\0')
   const subConvoLinkCtx = useMemo(
@@ -9882,7 +9925,7 @@ function SubPanel({ of, sub, depth, ancestors, live, nav, onOpen, onBack, onClos
   return (
     <aside className={'convo-panel convo-sub' + (isCli ? ' is-cli' : '')} data-bg-cli={sub.cli || undefined} aria-label={t('sub.title')} tabIndex={-1} ref={panel}>
       <ReadOnlyPanelHead
-        icon={isCli ? <AgentIcon program={sub.cli} size={16} bare /> : undefined}
+        icon={effAgent && agentMark(effAgent) ? <AgentIcon program={effAgent} size={16} bare /> : isCli ? <AgentIcon program={sub.cli} size={16} bare /> : undefined}
         title={sub.title || t('sub.title')}
         subtitle={subMeta}
         nav={nav}
@@ -9912,7 +9955,7 @@ function SubPanel({ of, sub, depth, ancestors, live, nav, onOpen, onBack, onClos
           <OpenSub.Provider value={isCli ? undefined : onOpen}>
             <ConvoLinkOpenContext.Provider value={subConvoLinkCtx}>
             <SubSummaryCtx.Provider value={subPanelSummaryCtx}>
-            <WorkStepCtx.Provider value={{ scope: `${of}:${sub.agent}`, agent: isCli ? sub.cli : 'claude' }}>
+            <WorkStepCtx.Provider value={{ scope: `${of}:${sub.agent}`, agent: effAgent || 'claude' }}>
             <SubReadOnlyHint.Provider value={cliNestedHint}>
             <WordsAsWritten.Provider value={true}>
             {list.map((it) => (
@@ -9942,7 +9985,7 @@ function SubPanel({ of, sub, depth, ancestors, live, nav, onOpen, onBack, onClos
       })()}
       {going && c.running.length > 0 && (
         <div className="convo-sub-foot">
-          <RunningWork items={c.running} openSub={isCli ? undefined : onOpen} readOnlySubHint={cliNestedHint} />
+          <RunningWork agent={effAgent} items={c.running} openSub={isCli ? undefined : onOpen} readOnlySubHint={cliNestedHint} />
         </div>
       )}
     </aside>

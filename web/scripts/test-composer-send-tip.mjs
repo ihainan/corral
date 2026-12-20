@@ -48,7 +48,7 @@ const claudeWorking = resolveComposerSendTips({
 })
 assert.equal(claudeWorking.showPrimary, true)
 assert.equal(claudeWorking.primaryLabelKey, 'convo.sendQueue')
-assert.equal(claudeWorking.primaryShowLabel, true)
+assert.equal(claudeWorking.primaryShowLabel, false)
 assert.equal(claudeWorking.primaryTipKey, 'convo.sendTip.queue')
 assert.equal(claudeWorking.primaryShortcut, 'Enter')
 assert.deepEqual(claudeWorking.alt, {
@@ -69,7 +69,7 @@ const agyWorking = resolveComposerSendTips({
 })
 assert.equal(agyWorking.showPrimary, true)
 assert.equal(agyWorking.primaryLabelKey, 'convo.sendQueue')
-assert.equal(agyWorking.primaryShowLabel, true)
+assert.equal(agyWorking.primaryShowLabel, false)
 assert.equal(agyWorking.primaryTipKey, 'convo.sendTip.agyQueue')
 assert.equal(agyWorking.primaryShortcut, 'Return')
 assert.deepEqual(agyWorking.alt, {
