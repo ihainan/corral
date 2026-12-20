@@ -49,6 +49,9 @@ func compactAwkPipe(pipe string) string {
 		if t == "" {
 			continue
 		}
+		if len(t) < len(l) && strings.HasPrefix(t, "}") {
+			t = " " + t
+		}
 		out = append(out, t)
 	}
 	return strings.Join(out, "\n")
