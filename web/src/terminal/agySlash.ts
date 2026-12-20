@@ -145,7 +145,7 @@ const AGY_FOOTER_RULE_RE = /^[ \t]*─{12,}[ \t]*$/
 const AGY_FOOTER_CTX_DIV_RE = /^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?\/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$/
 const AGY_FOOTER_ACTIVE_ROW_RE = /^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))/i
 const AGY_FOOTER_ACTIVE_SUM_RE = /^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\))\b/i
-const AGY_FOOTER_STATUS_RE = /(?:^\s*(?:\? for shortcuts|esc to cancel)\b|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)/i
+const AGY_FOOTER_STATUS_RE = /(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)/i
 const AGY_FOOTER_KEY_HINT_RE = /\b(?:enter\s+(?:to\s+)?(?:submit|confirm|select|continue)|esc\s+(?:to\s+)?(?:cancel|skip|back|dismiss)|space\s+(?:to\s+)?toggle|tab\s+(?:to\s+)?amend|navigate|shortcuts)\b/i
 
 function stripAgyBoxEdge(l: string): string {

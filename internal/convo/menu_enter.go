@@ -1181,7 +1181,7 @@ var (
 	agyMenuCtxDivRe        = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
 	agyMenuActiveItemRowRe = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
 	agyMenuActiveSummaryRe = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\))\b`)
-	agyMenuFooterStatusRe  = regexp.MustCompile(`(?i)(?:^\s*(?:\? for shortcuts|esc to cancel)\b|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)`)
+	agyMenuFooterStatusRe  = regexp.MustCompile(`(?i)(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)`)
 )
 
 // trimAgyActiveItemsFooter anchors at the bottom of an Antigravity CLI screen

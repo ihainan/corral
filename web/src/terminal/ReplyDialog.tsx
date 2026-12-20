@@ -2063,7 +2063,7 @@ export function InlineReply({
             activeOpts.length > 0 &&
             activeOpts.some((o) => /^\[[ ✔✓xX]\]\s/.test(o.rawLabel ?? o.label)) &&
             !activeOpts.some((o) => /^(?:Submit(?:\s+All)?|Next)$/i.test((o.rawLabel ?? o.label).trim())) && (
-            <div className="convo-ask-more">
+            <div className="convo-ask-submit">
               <button
                 type="button"
                 className="btn btn-primary btn-sm convo-ask-act"

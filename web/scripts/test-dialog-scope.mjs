@@ -57,9 +57,17 @@ for (const tc of cases) {
     const base = (got[i].rawLabel ?? got[i].label).split('\t')[0]
     const raw = tc.agent === 'codex' ? base.trim() : base.replace(/\s+/g, ' ').trim()
     assert.equal(raw, tc.labels[i], `${tc.name}: option[${i}] rawLabel mismatch`)
-    assert.ok(Array.isArray(got[i].keys) && got[i].keys.at(-1) === 'enter', `${tc.name}: option[${i}] must end with enter`)
+    if (tc.agent === 'agy' && got[i].keys === undefined) {
+      assert.equal(got[i].key, String(i + 1), `${tc.name}: agy option[${i}] must map to direct digit key`)
+    } else {
+      assert.ok(Array.isArray(got[i].keys) && got[i].keys.at(-1) === 'enter', `${tc.name}: option[${i}] must end with enter`)
+    }
   }
-  assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
+  if (tc.agent === 'agy' && got[tc.selected].keys === undefined) {
+    assert.equal(got[tc.selected].key, String(tc.selected + 1), `${tc.name}: selected agy option ${tc.selected} must map to direct digit key`)
+  } else {
+    assert.deepEqual(got[tc.selected].keys, ['enter'], `${tc.name}: selected option ${tc.selected} must map to ['enter']`)
+  }
 
   for (const bad of tc.forbidden_substrings ?? []) {
     for (let i = 0; i < got.length; i++) {

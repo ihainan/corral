@@ -56,9 +56,37 @@ const agyMenuRuleRe = /^[ \t]*─{12,}[ \t]*$/
 const agyMenuCtxDivRe = /^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?\/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$/
 const agyMenuActiveItemRowRe = /^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))/i
 const agyMenuActiveSummaryRe = /^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\))\b/i
-const agyMenuFooterStatusRe = /(?:^\s*(?:\? for shortcuts|esc to cancel)\b|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)/i
+const agyMenuFooterStatusRe = /(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)/i
+const agyExclusiveFooterStatusRe = /(?:^\s*esc to cancel\s{2,}\S|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)/i
 const agyYourAnswerLineRe = /^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$/i
 const agyConfirmCueRe = /(?:^|\s)(?:Run this command\?|Accept this file edit\?|Allow creation of this file\?|Allow access to this file\?|(?:🔓\s*)?Allow sandbox bypass for command execution\?|Allow administrator elevation\?|Grant requested permission\?|Reason:\s*outside workspace\b|Question[ \t]+\d+\s*\/\s*\d+)/i
+
+function hasAgyTrailingFooter(lines: string[]): boolean {
+  let end = lines.length
+  let skipped = 0
+  while (end > 0 && skipped < 36) {
+    const l = lines[end - 1]
+    if (!l.trim()) {
+      end--
+      continue
+    }
+    if (
+      agyMenuCtxDivRe.test(l) ||
+      agyExclusiveFooterStatusRe.test(l) ||
+      agyMenuActiveSummaryRe.test(l) ||
+      agyMenuActiveItemRowRe.test(l)
+    ) {
+      return true
+    }
+    if (agyMenuRuleRe.test(l)) {
+      end--
+      skipped++
+      continue
+    }
+    break
+  }
+  return false
+}
 
 function trimAgyActiveItemsFooter(lines: string[]): string[] {
   let end = lines.length
@@ -2970,9 +2998,11 @@ export function terminalOnlyStartupReason(text: string): 'relogin' | 'setup' | n
 // escActionOf infers the semantic action of the Esc key from the menu footer so
 // cards never mislabel "esc back" or "esc skip" as "Press Esc to refuse".
 export type EscAction = 'back' | 'skip' | 'cancel' | 'dismiss' | 'reject' | 'none'
-export function escActionOf(text: string): EscAction {
+export function escActionOf(text: string, agent?: string): EscAction {
   if (/Accept this file edit\?|Esc disabled during file edits/i.test(text)) return 'none'
-  const lines = trimAgyActiveItemsFooter(text.replace(/\r/g, '').split('\n'))
+  const rawLines = text.replace(/\r/g, '').split('\n')
+  const trimmed = agent === 'agy' || hasAgyTrailingFooter(rawLines) ? trimAgyActiveItemsFooter(rawLines) : rawLines
+  const lines = trimmed
     .map((l) => stripBoxLine(l))
     .filter(Boolean)
   const tail = lines.slice(-3).join(' ')
@@ -3480,9 +3510,9 @@ export function promptRegionLines(text: string): string[] {
 
 // promptRegion is promptRegionLines, and whether a prompt was found in the
 // screen at all (when not, lines is the whole screen).
-export function promptRegion(text: string): { lines: string[]; found: boolean } {
+export function promptRegion(text: string, agent?: string): { lines: string[]; found: boolean } {
   const rawAll = text.replace(/\r/g, '').split('\n')
-  const all = trimAgyActiveItemsFooter(rawAll)
+  const all = agent === 'agy' || hasAgyTrailingFooter(rawAll) ? trimAgyActiveItemsFooter(rawAll) : rawAll
   // The prompt ends at its key hints: the last such line on the screen, so a
   // hint-like line in a command or an option above it does not end it early,
   // and what is under it (the input box, the status bar) is dropped without
