@@ -1892,16 +1892,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       if (location.pathname !== '/agents') return
       const q = new URLSearchParams(location.search)
       const hasTarget = hasUrlAgentTarget(q)
-      const alertTag = q.get('alert_tag')?.trim() ?? ''
-      if (alertTag && !hasTarget) {
-        setPendingAlertClick({
-          tag: alertTag,
-          title: q.get('alert_title')?.trim() ?? '',
-          host: q.get('alert_host')?.trim() ?? '',
-        })
-        return
-      }
-      if (hasTarget) setPendingAlertClick(null)
+      if (!hasTarget && q.get('alert_tag')?.trim()) return
       named.current = hasTarget
       if (q.get('group') === 'needs') {
         setNeedsJump((n) => n + 1)
@@ -1944,6 +1935,32 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       b()
     }
   }, [stack])
+  // Track pending corrald notification clicks (?alert_tag=...) outside `follow`
+  // so URL navigation/open requests keep pendingAlertClick in sync.
+  useEffect(() => {
+    const syncAlertClick = () => {
+      if (internalNav.current) return
+      if (location.pathname !== '/agents') return
+      const q = new URLSearchParams(location.search)
+      const hasTarget = hasUrlAgentTarget(q)
+      const alertTag = q.get('alert_tag')?.trim() ?? ''
+      if (!hasTarget && alertTag) {
+        setPendingAlertClick({
+          tag: alertTag,
+          title: q.get('alert_title')?.trim() ?? '',
+          host: q.get('alert_host')?.trim() ?? '',
+        })
+        return
+      }
+      if (hasTarget) setPendingAlertClick(null)
+    }
+    const offNav = onNavigate(syncAlertClick)
+    const offOpen = onOpenRequest(syncAlertClick)
+    return () => {
+      offNav()
+      offOpen()
+    }
+  }, [])
   // Offer push notifications when an agent first needs user attention on the
   // agents page (including tmux users and iOS Home Screen instructions).
   const hasNeedsAgent = entries.some((e) => e.row?.status === 'blocked')

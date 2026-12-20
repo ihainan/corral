@@ -686,7 +686,7 @@ func TestCursorTrustWaitAskAgy161WithStatusBar(t *testing.T) {
 		"╭──────────────────────────────────────────────────────────────────────────────╮",
 		"│ Do you trust the contents of this project?                                   │",
 		"│                                                                              │",
-		"│ /home/ihainan/proj                                                           │",
+		"│ /srv/proj                                                                    │",
 		"│                                                                              │",
 		"│   > Yes, I trust this folder                                                 │",
 		"│     No, exit                                                                 │",
