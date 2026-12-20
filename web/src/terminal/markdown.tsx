@@ -1,7 +1,7 @@
-import ReactBase, { createContext, Fragment, useContext, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties, type MouseEvent, type ReactNode, type RefObject } from 'react'
+import ReactBase, { createContext, Fragment, useContext, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from 'react'
 import { Code } from './Code'
 import { t } from '../i18n'
-import { Check } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight } from 'lucide-react'
 import { AppLink } from '../components/AppLink'
 import { classifyLink } from '../linkPolicy'
 import {
@@ -380,6 +380,146 @@ function decodeFileTarget(target: string): string {
 }
 
 const fence = /^\s{0,3}(`{3,}|~{3,})\s*([^`\s]*)/
+const carouselFenceOpen = /^ {0,3}(`{3,}|~{3,})(.*)$/
+const carouselFenceClose = /^ {0,3}(`{3,}|~{3,})[ \t]*$/
+const carouselSlideSep = /^\s*<!--\s*slide(?:\s+[^>]*)?-->\s*$/i
+
+// Split the body lines of a ````carousel fenced block on standalone
+// `<!-- slide -->` comments while ignoring any `<!-- slide -->` lines nested
+// inside inner fenced code blocks (following CommonMark fence rules).
+export function splitCarouselSlides(lines: string[]): string[][] {
+  const raw: string[][] = [[]]
+  let openChar = ''
+  let openLen = 0
+  for (const line of lines) {
+    if (openLen > 0) {
+      raw[raw.length - 1].push(line)
+      const cm = carouselFenceClose.exec(line)
+      if (cm && cm[1][0] === openChar && cm[1].length >= openLen) {
+        openChar = ''
+        openLen = 0
+      }
+      continue
+    }
+    const fm = carouselFenceOpen.exec(line)
+    if (fm && (fm[1][0] !== '`' || !fm[2].includes('`'))) {
+      openChar = fm[1][0]
+      openLen = fm[1].length
+      raw[raw.length - 1].push(line)
+      continue
+    }
+    if (carouselSlideSep.test(line)) {
+      raw.push([])
+      continue
+    }
+    raw[raw.length - 1].push(line)
+  }
+  const out: string[][] = []
+  for (const slide of raw) {
+    let s = 0
+    let e = slide.length
+    while (s < e && !slide[s].trim()) s++
+    while (e > s && !slide[e - 1].trim()) e--
+    if (s < e) out.push(slide.slice(s, e))
+  }
+  return out
+}
+
+function MarkdownCarousel({
+  slides,
+  renderSlide,
+  onCopy,
+}: {
+  slides: string[][]
+  renderSlide: (slide: string[]) => ReactNode[]
+  onCopy?: Copy
+}) {
+  const [idx, setIdx] = useState(0)
+  const cur = Math.min(Math.max(idx, 0), slides.length - 1)
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+    if (e.altKey || e.ctrlKey || e.metaKey) return
+    const target = e.target as HTMLElement | null
+    if (target && target !== e.currentTarget) {
+      if (target.closest('pre, code, input, textarea, select, [contenteditable]')) return
+      if (!target.closest('.md-carousel-head')) return
+    }
+    if (e.key === 'ArrowLeft' && cur > 0) {
+      e.preventDefault()
+      e.stopPropagation()
+      setIdx(cur - 1)
+    } else if (e.key === 'ArrowRight' && cur < slides.length - 1) {
+      e.preventDefault()
+      e.stopPropagation()
+      setIdx(cur + 1)
+    }
+  }
+  return (
+    <div
+      className="md-carousel"
+      role="region"
+      aria-roledescription="carousel"
+      aria-label={t('md.carousel.label')}
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+    >
+      <div className="md-carousel-head">
+        <div className="md-carousel-meta">
+          <span className="md-carousel-title">{t('md.carousel.title')}</span>
+          <span className="md-carousel-count" data-carousel-count="">
+            {cur + 1} / {slides.length}
+          </span>
+        </div>
+        <div className="md-carousel-controls">
+          {slides.length > 1 && slides.length <= 10 && (
+            <div className="md-carousel-steps">
+              {slides.map((_, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  className={'md-carousel-step' + (i === cur ? ' is-active' : '')}
+                  aria-current={i === cur ? 'step' : undefined}
+                  aria-label={t('md.carousel.page', { n: i + 1 })}
+                  onClick={() => setIdx(i)}
+                >
+                  {i + 1}
+                </button>
+              ))}
+            </div>
+          )}
+          <button
+            type="button"
+            className="md-carousel-btn"
+            disabled={cur === 0}
+            aria-label={t('md.carousel.prev')}
+            onClick={() => setIdx(cur - 1)}
+          >
+            <ChevronLeft size={15} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="md-carousel-btn"
+            disabled={cur >= slides.length - 1}
+            aria-label={t('md.carousel.next')}
+            onClick={() => setIdx(cur + 1)}
+          >
+            <ChevronRight size={15} aria-hidden="true" />
+          </button>
+          {onCopy && (
+            <button
+              type="button"
+              className="md-carousel-copy"
+              onClick={() => onCopy.fn(slides[cur].join('\n'))}
+            >
+              {onCopy.label}
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="md-carousel-body">{renderSlide(slides[cur])}</div>
+    </div>
+  )
+}
 const heading = /^ {0,3}(#{1,6})[ \t]+(.*)$/
 // Quotes and lists nest this deep at most; deeper is shown as text.
 const maxDepth = 8
@@ -524,6 +664,20 @@ function blocks(
       // When a preview message was truncated by the server, an unclosed trailing
       // fenced code block holds partial code and must not offer a copy button.
       const blockCopy = truncated && !closed ? undefined : copy
+      if (lang.toLowerCase() === 'carousel' && depth < maxDepth) {
+        const slides = splitCarouselSlides(code)
+        if (slides.length > 0) {
+          pushOut(
+            <MarkdownCarousel
+              key={nextKey()}
+              slides={slides}
+              renderSlide={(sl) => blocks(sl, blockCopy, depth + 1, soft, hl, truncated && !closed, hlQuery, htmlOpts)}
+              onCopy={blockCopy}
+            />,
+          )
+          continue
+        }
+      }
       pushOut(
         <div className="md-code" key={nextKey()}>
           {/* (A bar of its own: the button covers none of the code.) */}

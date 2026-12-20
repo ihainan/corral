@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1372,5 +1373,551 @@ func TestAgyRenameSessionNamePersistence(t *testing.T) {
 	cs.clearAgyPaneSessionName(sess, "w1:p3")
 	if got := cs.getAgySessionName(sess, "w1:p3", convoNoSession); got != "" {
 		t.Fatalf("after clearAgyPaneSessionName = %q, want empty", got)
+	}
+}
+
+// TestAgyPhase1GeometricLocatorAndParity verifies 18 adversarial cases across
+// Go web (agyBoxWithCols) and POSIX LC_ALL=C awk (agyBoxPipe with pcols),
+// covering DingTalk ActiveItemsModel live bug, multi-line ActiveItemsModel +
+// scroll hints, ctx-first bottom dividers, halloween themed dividers, history
+// userPromptSeparator across W=48/60/62/100, ToolConfirmationModel.ExpandedView,
+// SuggestionModel autocomplete menus, and three-state chevrons (>, !, :).
+func TestAgyPhase1GeometricLocatorAndParity(t *testing.T) {
+	if _, err := exec.LookPath("awk"); err != nil {
+		t.Skip("no awk")
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		t.Skip("no sha256sum")
+	}
+	runPipe := func(t *testing.T, scr string, cols int) (out []byte, digest string, hasText bool) {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", agyBoxPipe)
+		cmd.Env = append(os.Environ(), "pcols="+strconv.Itoa(cols))
+		cmd.Stdin = strings.NewReader(scr)
+		var err error
+		out, err = cmd.Output()
+		if err != nil {
+			t.Fatalf("agyBoxPipe(cols=%d) failed: %v", cols, err)
+		}
+		if len(out) == 0 {
+			return nil, "", false
+		}
+		sum := sha256.Sum256(out)
+		digest = hex.EncodeToString(sum[:])
+		hasCmd := exec.Command("sh", "-c", agyBoxHasTextPipe)
+		hasCmd.Stdin = strings.NewReader(string(out))
+		hasText = hasCmd.Run() == nil
+		return out, digest, hasText
+	}
+
+	r100 := strings.Repeat("─", 100)
+	r60 := strings.Repeat("─", 60)
+	r58 := strings.Repeat("─", 58)
+	r48 := strings.Repeat("─", 48)
+	r46 := strings.Repeat("─", 46)
+
+	// Helper to pad a context or themed divider to exact column width.
+	padDiv := func(left, mid string, total int) string {
+		// count runes in left+mid (all 1-col in our fixtures)
+		used := len([]rune(left)) + len([]rune(mid))
+		return left + mid + strings.Repeat("─", total-used)
+	}
+
+	cases := []struct {
+		name        string
+		scr         string
+		cols        int
+		wantOK      bool
+		wantHasText bool
+		wantChev    byte
+		wantErr     error
+		wantDraft   string
+		wantBlocker string
+	}{
+		{
+			name: "01_dingtalk_live_active_items_agent_duration",
+			scr: strings.Join([]string{
+				"● Investigating Wave 3 diff...",
+				r100,
+				">",
+				r100,
+				"  ● Agent(research: Adversarial Wave 3 Diff Reviewer) · Gemini 4 Carbon  Running command · 12m11s",
+				r100,
+				"auto · Gemini 4 Neon · xhigh",
+			}, "\n"),
+			cols:        100,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    '>',
+			wantErr:     nil,
+			wantBlocker: "",
+		},
+		{
+			name: "02_active_items_multiline_with_scroll_hints",
+			scr: strings.Join([]string{
+				r100,
+				"> \x1b[90mAsk anything...\x1b[0m",
+				r100,
+				"  ↑ 2 more",
+				"  ● Agent(research: Audit A) · Gemini 4 Carbon  Reading files · 4m05s",
+				"  ● Bash(go test ./...)  Running · 1m12s",
+				"  ↓ 3 more",
+				r100,
+				"esc to cancel                                              auto · Gemini 4 Neon · xhigh",
+			}, "\n"),
+			cols:        100,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    '>',
+			wantErr:     nil,
+			wantBlocker: "",
+		},
+		{
+			name: "03_two_shift_alert_card_plus_active_items",
+			scr: strings.Join([]string{
+				r100,
+				"> ",
+				r100,
+				"  ● Agent(research: Worker 1) · Gemini 4 Carbon  Thinking · 2m01s",
+				r100,
+				"  Subagent finished with warnings",
+				r100,
+				"auto · Gemini 4 Neon · xhigh",
+			}, "\n"),
+			cols:        100,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    '>',
+			wantErr:     nil,
+			wantBlocker: "",
+		},
+		{
+			name: "04_bottom_ctx_first_0_percent",
+			scr: strings.Join([]string{
+				r48,
+				"> ",
+				padDiv("────", " ctx 0% ", 48),
+				"? for shortcuts   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        48,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    '>',
+			wantErr:     nil,
+			wantBlocker: "",
+		},
+		{
+			name: "05_bottom_ctx_first_42_percent_with_tokens",
+			scr: strings.Join([]string{
+				r48,
+				"> ",
+				padDiv("────", " ctx 42% · 84k/200k ", 48),
+				"? for shortcuts   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        48,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    '>',
+			wantErr:     nil,
+			wantBlocker: "",
+		},
+		{
+			name: "06_halloween_themed_dividers",
+			scr: strings.Join([]string{
+				padDiv("──────────────────", " /^v^\\ ", 48),
+				"> ",
+				padDiv("──────────────────", " /^v^\\ ", 48),
+				"? for shortcuts   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        48,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    '>',
+			wantErr:     nil,
+			wantBlocker: "",
+		},
+		{
+			name: "07_history_separators_only_cols_48",
+			scr: strings.Join([]string{
+				r46,
+				"> old prompt 1",
+				"● Answer 1",
+				r46,
+				"> old prompt 2",
+				"● Answer 2",
+			}, "\n"),
+			cols:        48,
+			wantOK:      false,
+			wantErr:     errScreen,
+			wantBlocker: "no_input",
+		},
+		{
+			name: "08_history_separators_only_cols_60",
+			scr: strings.Join([]string{
+				r58,
+				"> old prompt 1",
+				r58,
+				"esc to cancel   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        60,
+			wantOK:      false,
+			wantErr:     errScreen,
+			wantBlocker: "no_input",
+		},
+		{
+			name: "09_real_prompt_at_exact_cols_60",
+			scr: strings.Join([]string{
+				r58,
+				"> old prompt in history",
+				r60,
+				"> ",
+				r60,
+				"? for shortcuts   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        60,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    '>',
+			wantErr:     nil,
+			wantBlocker: "",
+		},
+		{
+			name: "10_history_separators_only_cols_62",
+			scr: strings.Join([]string{
+				r60,
+				"> old prompt 1",
+				r60,
+				"esc to cancel   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        62,
+			wantOK:      false,
+			wantErr:     errScreen,
+			wantBlocker: "no_input",
+		},
+		{
+			name: "11_history_separators_only_cols_100",
+			scr: strings.Join([]string{
+				r60,
+				"> old prompt 1",
+				r60,
+				"esc to cancel   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        100,
+			wantOK:      false,
+			wantErr:     errScreen,
+			wantBlocker: "no_input",
+		},
+		{
+			name: "12_tool_confirmation_expanded_view",
+			scr: strings.Join([]string{
+				r60,
+				"  Full Command",
+				r60,
+				"> rm -rf /tmp/foo",
+				"  pgup/pgdn scroll Full Command · enter confirm · esc back",
+			}, "\n"),
+			cols:        60,
+			wantOK:      false,
+			wantErr:     errAgyAsks,
+			wantBlocker: "agent_waiting",
+		},
+		{
+			name: "13_autocomplete_slash_mo",
+			scr: strings.Join([]string{
+				r60,
+				"> /mo",
+				r60,
+				"  > /model         Switch active model",
+				"    /mode          Change execution mode",
+				"  ↑/↓ Navigate · enter Select · tab Complete",
+				"  esc to cancel",
+			}, "\n"),
+			cols:        60,
+			wantOK:      true,
+			wantHasText: true,
+			wantChev:    '>',
+			wantErr:     errDraft,
+			wantDraft:   "/mo",
+			wantBlocker: "draft",
+		},
+		{
+			name: "14_autocomplete_at_file",
+			scr: strings.Join([]string{
+				r60,
+				"> @src/main.go",
+				r60,
+				"  > src/main.go",
+				"    src/main_test.go",
+				"  ↑/↓ Navigate · enter Select · tab Complete",
+				"  esc to cancel",
+			}, "\n"),
+			cols:        60,
+			wantOK:      true,
+			wantHasText: true,
+			wantChev:    '>',
+			wantErr:     errDraft,
+			wantDraft:   "@src/main.go",
+			wantBlocker: "draft",
+		},
+		{
+			name: "15_autocomplete_footer_rejected_when_box_empty",
+			scr: strings.Join([]string{
+				r60,
+				"> \x1b[90mAsk anything...\x1b[0m",
+				r60,
+				"  > /model",
+				"  ↑/↓ Navigate · enter Select · tab Complete",
+			}, "\n"),
+			cols:        60,
+			wantOK:      false,
+			wantErr:     errAgyAsks,
+			wantBlocker: "agent_waiting",
+		},
+		{
+			name: "16_empty_bang_bash_mode_prompt",
+			scr: strings.Join([]string{
+				r48,
+				"! ",
+				r48,
+				"bash mode   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        48,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    '!',
+			wantErr:     errAgyModePrompt,
+			wantBlocker: "",
+		},
+		{
+			name: "17_empty_colon_search_mode_prompt",
+			scr: strings.Join([]string{
+				r48,
+				": ",
+				r48,
+				"reverse-i-search   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        48,
+			wantOK:      true,
+			wantHasText: false,
+			wantChev:    ':',
+			wantErr:     errAgyModePrompt,
+			wantBlocker: "",
+		},
+		{
+			name: "18_non_empty_bang_bash_draft_and_compaction_cancelled_aux",
+			scr: strings.Join([]string{
+				r48,
+				"  ⎿ Compaction cancelled",
+				"! ls -la",
+				r48,
+				"bash mode   auto · Gemini 4 Neon · high",
+			}, "\n"),
+			cols:        48,
+			wantOK:      true,
+			wantHasText: true,
+			wantChev:    '!',
+			wantErr:     errDraft,
+			wantDraft:   "! ls -la",
+			wantBlocker: "draft",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			box, ok := agyBoxWithCols([]byte(tc.scr), tc.cols)
+			if ok != tc.wantOK {
+				t.Fatalf("agyBoxWithCols ok=%v, want %v (box=%q)", ok, tc.wantOK, box)
+			}
+			goDig, okDig := agyBoxDigestWithCols([]byte(tc.scr), tc.cols)
+			if okDig != tc.wantOK {
+				t.Fatalf("agyBoxDigestWithCols ok=%v, want %v", okDig, tc.wantOK)
+			}
+			pipeOut, pipeDig, pipeHas := runPipe(t, tc.scr, tc.cols)
+			if (len(pipeOut) > 0) != tc.wantOK {
+				t.Fatalf("agyBoxPipe matched=%v, want %v (out=%q)", len(pipeOut) > 0, tc.wantOK, string(pipeOut))
+			}
+			if tc.wantOK {
+				if pipeDig != goDig {
+					t.Fatalf("digest mismatch: pipe=%s go=%s\npipe=%q\ngo=%q", pipeDig, goDig, string(pipeOut), strings.Join(box, "\n")+"\n")
+				}
+				if gotHas := agyBoxHasText(box); gotHas != tc.wantHasText {
+					t.Fatalf("agyBoxHasText=%v, want %v (box=%q)", gotHas, tc.wantHasText, box)
+				}
+				if pipeHas != tc.wantHasText {
+					t.Fatalf("agyBoxHasTextPipe=%v, want %v", pipeHas, tc.wantHasText)
+				}
+				if gotChev := agyBoxChevron(box); gotChev != tc.wantChev {
+					t.Fatalf("agyBoxChevron=%q, want %q", gotChev, tc.wantChev)
+				}
+			}
+			gotErr := agyIdleInputColorWithCols(tc.scr, tc.cols)
+			if !errors.Is(gotErr, tc.wantErr) {
+				t.Fatalf("agyIdleInputColorWithCols = %v, want %v", gotErr, tc.wantErr)
+			}
+			sb := inspectScreenBlockerWithCols("agy", tc.scr, false, tc.cols)
+			if sb.Code != tc.wantBlocker {
+				t.Fatalf("inspectScreenBlockerWithCols = %+v, want code=%q", sb, tc.wantBlocker)
+			}
+			if tc.wantDraft != "" && (sb.Draft != tc.wantDraft || sb.Digest != goDig) {
+				t.Fatalf("inspectScreenBlockerWithCols draft=(%q,%q), want (%q,%q)", sb.Draft, sb.Digest, tc.wantDraft, goDig)
+			}
+		})
+	}
+
+	// Verify bottom ctx-first 0% -> 15% tick yields identical digest on both Go and awk!
+	ctx0 := r48 + "\n> \n" + padDiv("────", " ctx 0% ", 48) + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	ctx15 := r48 + "\n> \n" + padDiv("────", " ctx 15% · 30k/200k ", 48) + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	d0, ok0 := agyBoxDigestWithCols([]byte(ctx0), 48)
+	d15, ok15 := agyBoxDigestWithCols([]byte(ctx15), 48)
+	_, pd0, _ := runPipe(t, ctx0, 48)
+	_, pd15, _ := runPipe(t, ctx15, 48)
+	if !ok0 || !ok15 || d0 != d15 || pd0 != d0 || pd15 != d15 {
+		t.Fatalf("bottom ctx tick digest mismatch: go=(%s,%s) pipe=(%s,%s)", d0, d15, pd0, pd15)
+	}
+
+	// P0-3: ASCII-only whitespace parity — non-grey NBSP (\u00A0) and CJK space (\u3000)
+	// MUST be treated as non-empty text with identical SHA-256 across web Go and awk!
+	for _, tc := range []struct {
+		name string
+		scr  string
+	}{
+		{
+			name: "nbsp_single_line",
+			scr:  r48 + "\n> \u00a0\n" + r48 + "\n? for shortcuts",
+		},
+		{
+			name: "nbsp_and_cjk_space_multiline",
+			scr:  r48 + "\n> line 1\n\u00a0\n\u3000\n" + r48 + "\n? for shortcuts",
+		},
+	} {
+		t.Run("p0_3_"+tc.name, func(t *testing.T) {
+			box, ok := agyBoxWithCols([]byte(tc.scr), 48)
+			if !ok || !agyBoxHasText(box) {
+				t.Fatalf("expected boxed hasText=true, got ok=%v box=%q", ok, box)
+			}
+			goDig, _ := agyBoxDigestWithCols([]byte(tc.scr), 48)
+			pipeOut, pipeDig, pipeHas := runPipe(t, tc.scr, 48)
+			if pipeDig != goDig || !pipeHas {
+				t.Fatalf("NBSP parity mismatch: go=(%s,true) pipe=(%s,%v) out=%q", goDig, pipeDig, pipeHas, string(pipeOut))
+			}
+			if err := agyIdleInputColorWithCols(tc.scr, 48); !errors.Is(err, errDraft) {
+				t.Fatalf("agyIdleInputColorWithCols = %v, want errDraft", err)
+			}
+		})
+	}
+
+	// P1-4: 100-col BMP East-Asian Wide ("── 上下文 12% ──") & BMP Emoji ("── ✨ ctx 5% ──")
+	// themed dividers at paneCols=100 must match across web Go and awk!
+	cjkDiv100 := "── 上下文 12% " + strings.Repeat("─", 86)    // 2 + 1 + 6 + 5 + 86 = 100
+	emojiDiv100 := "── ✨ ctx 5% " + strings.Repeat("─", 87) // 2 + 1 + 2 + 8 + 87 = 100
+	for _, tc := range []struct {
+		name string
+		div  string
+	}{
+		{"cjk_100", cjkDiv100},
+		{"bmp_emoji_100", emojiDiv100},
+	} {
+		t.Run("p1_4_"+tc.name, func(t *testing.T) {
+			if w, _, ok := agyDividerMetrics(tc.div); !ok || w != 100 {
+				t.Fatalf("agyDividerMetrics(%q) = (w=%d, ok=%v), want (100, true)", tc.div, w, ok)
+			}
+			scr := tc.div + "\n> \n" + r100 + "\n? for shortcuts\n"
+			goDig, ok := agyBoxDigestWithCols([]byte(scr), 100)
+			if !ok {
+				t.Fatalf("agyBoxDigestWithCols failed for %s", tc.name)
+			}
+			pipeOut, pipeDig, pipeHas := runPipe(t, scr, 100)
+			if pipeDig != goDig || pipeHas {
+				t.Fatalf("100-col divider parity mismatch: go=%s pipe=(%s,%v) out=%q", goDig, pipeDig, pipeHas, string(pipeOut))
+			}
+		})
+	}
+
+	// P0-5: agyInputText and agyTypedWhole MUST return false on "!" Bash mode and ":" search mode.
+	bangCmdScr := r48 + "\n! rm -rf /tmp/foo\n" + r48 + "\nbash mode\n"
+	if got, ok := agyInputText(bangCmdScr); ok || got != "" {
+		t.Fatalf("agyInputText on ! Bash mode = (%q, %v), want (\"\", false)", got, ok)
+	}
+	if agyTypedWhole(bangCmdScr, "rm -rf /tmp/foo") {
+		t.Fatalf("agyTypedWhole must return false on ! Bash mode")
+	}
+	colonCmdScr := r48 + "\n: rm -rf /tmp/foo\n" + r48 + "\nreverse-i-search\n"
+	if got, ok := agyInputText(colonCmdScr); ok || got != "" {
+		t.Fatalf("agyInputText on : search mode = (%q, %v), want (\"\", false)", got, ok)
+	}
+	if agyTypedWhole(colonCmdScr, "rm -rf /tmp/foo") {
+		t.Fatalf("agyTypedWhole must return false on : search mode")
+	}
+
+	// P0-2: Narrower real prompt box below an older wider divider (when paneCols=0)
+	// must NOT let the footer scan skip past column-0 ">" to match the older wider rule.
+	narrowBelowWide := strings.Join([]string{
+		r100,
+		"> old prompt in wider window",
+		r100,
+		"● response",
+		r48,
+		"> ",
+		r48,
+		"? for shortcuts",
+	}, "\n")
+	if _, ok := agyBoxWithCols([]byte(narrowBelowWide), 0); ok {
+		t.Fatalf("footer scan must abort on col-0 chevron rather than matching stale wider divider")
+	}
+	if out, _, _ := runPipe(t, narrowBelowWide, 0); len(out) != 0 {
+		t.Fatalf("agyBoxPipe footer scan must abort on col-0 chevron, got %q", string(out))
+	}
+
+	// P2-1: >=120-line capture with trailing newlines has identical winStart across Go and awk;
+	// plain-text agyBoxBounds rejects SuggestionModel autocomplete on placeholder text.
+	var tallLines []string
+	tallLines = append(tallLines, r100, "old wide history line")
+	for i := 0; i < 119; i++ {
+		tallLines = append(tallLines, "scrollback line "+strconv.Itoa(i))
+	}
+	tallLines = append(tallLines, r48, "> ", r48, "? for shortcuts")
+	tallScr := strings.Join(tallLines, "\n") + "\n\n\n"
+	goTallDig, okTall := agyBoxDigestWithCols([]byte(tallScr), 0)
+	pipeTallOut, pipeTallDig, _ := runPipe(t, tallScr, 0)
+	if !okTall || pipeTallDig != goTallDig {
+		t.Fatalf("trailing-newline >=120-line parity mismatch: go=(%s,%v) pipe=(%s,%q)", goTallDig, okTall, pipeTallDig, string(pipeTallOut))
+	}
+	plainPlaceholderAuto := []string{
+		r60,
+		"> Ask anything...",
+		r60,
+		"  > /model",
+		"  ↑/↓ Navigate · enter Select · tab Complete",
+	}
+	if _, _, ok := agyBoxBounds(plainPlaceholderAuto); ok {
+		t.Fatalf("plain-text agyBoxBounds must treat known placeholder as empty for tab-complete exception")
+	}
+
+	// P0-2: unwrapAgyScreenCols and herdrPaneColsSh (key-order independent with nested rect + area).
+	rawWithHdr := []byte("CORRAL_PCOLS=104\n" + r48 + "\n> \n" + r48 + "\n")
+	cleanBytes, parsedCols := unwrapAgyScreenCols(rawWithHdr)
+	if parsedCols != 104 || strings.HasPrefix(string(cleanBytes), "CORRAL_PCOLS=") {
+		t.Fatalf("unwrapAgyScreenCols = (%q, %d), want stripped header and cols=104", string(cleanBytes), parsedCols)
+	}
+	dir := t.TempDir()
+	fakeHerdr := filepath.Join(dir, "herdr")
+	herdrLayoutJSON := `{"ok":true,"result":{"type":"pane_layout","layout":{"area":{"width":240,"height":50},"panes":[{"rect":{"x":0,"y":0,"width":96,"height":50},"pane_id":"p1"},{"pane_id":"p2","rect":{"x":96,"y":0,"width":144,"height":50}}]}}}`
+	if err := os.WriteFile(fakeHerdr, []byte("#!/bin/sh\nprintf '%s' '"+herdrLayoutJSON+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct {
+		pane string
+		cols string
+	}{
+		{"p1", "96"},
+		{"p2", "144"},
+	} {
+		shCmd := "sock=/tmp/x.sock; p=" + want.pane + "\n" + herdrPaneColsSh(`"$p"`, "got") + "\nprintf '%s' \"$got\"\n"
+		c := exec.Command("sh", "-c", shCmd)
+		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		out, err := c.Output()
+		if err != nil || string(out) != want.cols {
+			t.Fatalf("herdrPaneColsSh(%s) = (%q, %v), want %q", want.pane, string(out), err, want.cols)
+		}
 	}
 }

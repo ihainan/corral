@@ -60,8 +60,29 @@ export interface ConvoTool {
   plan?: string
   plan_cut?: boolean
   plan_path?: string
+  swarm?: ConvoSwarm // (Antigravity swarm tool call args and parsed roster status)
   images?: number // (pictures read: a screenshot, a PDF's pages)
   refs?: number // (tools a search found)
+}
+
+export interface ConvoSwarmMember {
+  name: string
+  model?: string
+  state?: string // waiting, working, stopped, killed
+}
+
+export interface ConvoSwarm {
+  action: string
+  name?: string
+  title?: string
+  model?: string
+  workspace?: string
+  fork?: string
+  count?: number
+  tasks?: string[]
+  brief?: string
+  all?: boolean
+  members?: ConvoSwarmMember[]
 }
 
 // A question of an AskUserQuestion (cut: more of it than is kept).

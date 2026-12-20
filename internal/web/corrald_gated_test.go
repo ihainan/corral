@@ -2142,3 +2142,68 @@ time.sleep(30)`, holdSock))
 		}
 	})
 }
+
+// TestCorraldGatedAgyPhase1FeatureFallback verifies P0-4: when a connected
+// corrald daemon does NOT advertise proto.FeatureAgyPhase1, afree:, abox:
+// (both agy_clear_draft and Enter), and amode gates automatically fall back to
+// the gateway SSH path without ever issuing pane.send to the older daemon.
+func TestCorraldGatedAgyPhase1FeatureFallback(t *testing.T) {
+	var oldFeatures []string
+	for _, f := range proto.DefaultFeatures() {
+		if f != proto.FeatureAgyPhase1 {
+			oldFeatures = append(oldFeatures, f)
+		}
+	}
+	var rpcSendCount atomic.Int32
+	env := newFakeGatedEnvWithFeatures(t, oldFeatures, func(conn net.Conn, req proto.Request) {
+		if req.Method == proto.MethodPaneSend {
+			rpcSendCount.Add(1)
+		}
+		resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 6})
+		_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+	})
+
+	cases := []struct {
+		name    string
+		gate    string
+		lenSpec string
+		keys    []string
+		text    string
+	}{
+		{"afree_send", "afree:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "5", nil, "hello"},
+		{"abox_clear", "abox:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "keys", []string{"agy_clear_draft"}, ""},
+		{"abox_enter", "abox:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "keys", []string{"enter"}, ""},
+		{"amode_shift_tab", "amode", "keys", []string{"shift+tab"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeSSH := env.sshCount.Load()
+			beforeRPC := rpcSendCount.Load()
+			out, err := env.srv.runGated(context.Background(), env.sess, gatedReq{
+				Gate:    tc.gate,
+				Mode:    "herdr",
+				Pane:    "w1:p1",
+				Socket:  "/run/herdr.sock",
+				PID:     1234,
+				Start:   5678,
+				SID:     "11111111-1111-4111-8111-111111111111",
+				LenSpec: tc.lenSpec,
+				Keys:    tc.keys,
+				Text:    tc.text,
+				MaxOut:  4096,
+			})
+			if err != nil {
+				t.Fatalf("runGated(%s) err=%v, want nil via SSH fallback", tc.name, err)
+			}
+			if strings.TrimSpace(string(out)) != "ssh-fallback-ok" {
+				t.Fatalf("runGated(%s) out=%q, want ssh-fallback-ok", tc.name, string(out))
+			}
+			if env.sshCount.Load() != beforeSSH+1 {
+				t.Fatalf("runGated(%s) did not execute SSH fallback (sshCount=%d -> %d)", tc.name, beforeSSH, env.sshCount.Load())
+			}
+			if rpcSendCount.Load() != beforeRPC {
+				t.Fatalf("runGated(%s) sent %d pane.send RPCs to old corrald lacking FeatureAgyPhase1", tc.name, rpcSendCount.Load()-beforeRPC)
+			}
+		})
+	}
+}

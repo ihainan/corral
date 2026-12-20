@@ -193,6 +193,8 @@ uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 sub_id_re = re.compile(r'(?:conversation[_\s]?id\s*[:=]\s*"?|["\s(])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:$|[^0-9a-f/_-])', re.I)
 msg_sender_re = re.compile(r'^\[Message\]\s+[^\n]*?\bsender=([^\s]+)', re.M)
 bg_start_re = re.compile(r'^Tool is running as a background task with task id:\s*(\S+)', re.M)
+bg_desc_re = re.compile(r'^Task Description:[ \t]*([^\r\n]+)', re.M)
+dur_token_re = re.compile(r'(\d+)\s*(h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)', re.I)
 bg_done_re = re.compile(r'Task (?:id )?"([^"]+)" (?:finished with result:|cancelled|canceled|killed|stopped|terminated|failed|timed out)', re.I)
 bg_done_prefix_re = re.compile(r'^Task (?:id )?"([^"]+)"\s+[^\n]+', re.I)
 bg_cancel_re = re.compile(r'Task (?:id )?"([^"]+)" (?:cancelled|canceled|killed|stopped|terminated)', re.I)
@@ -388,6 +390,39 @@ def parse_ts_sec(s, fallback):
         except Exception:
             pass
     return int(fallback)
+
+def parse_sched_desc(desc):
+    s = (desc or '').strip()
+    if not s:
+        return False, False, 0
+    low = s.lower()
+    if low.startswith('cron:'):
+        return True, True, 0
+    if low.startswith('timer:'):
+        rest = s[6:].strip()
+        ci = rest.find(',')
+        if ci >= 0:
+            rest = rest[:ci]
+        pi = rest.lower().find('prompt:')
+        if pi >= 0:
+            rest = rest[:pi]
+        total = 0
+        for m in dur_token_re.finditer(rest):
+            n = int(m.group(1))
+            u = m.group(2)[:1].lower()
+            if u == 'h':
+                total += n * 3600
+            elif u == 'm':
+                total += n * 60
+            elif u == 's':
+                total += n
+        if total > 0:
+            return True, False, total
+        return False, False, 0
+    return False, False, 0
+
+def is_bg_still_running(body):
+    return (body or '').strip().lower().startswith('background command is still running after ')
 
 def find_standalone_open_tag(raw, tag):
     off = 0
@@ -632,6 +667,8 @@ for sid in cands:
     pend_tools = []
     bg_ids = set()
     sched_meta = {}
+    cron_iters = {}
+    last_row_ts = 0
     last_type = ''
     last_has_tc = False
     last_err = False
@@ -646,10 +683,11 @@ for sid in cands:
         for sk in list(sched_meta.keys()):
             if sender_matches(tid, sk):
                 sched_meta.pop(sk, None)
+                cron_iters.pop(sk, None)
 
     def cancel_timers(sender_val):
         s_low = (sender_val or '').strip().lower()
-        for sk, (is_cron, tcond, _max_it) in list(sched_meta.items()):
+        for sk, (is_cron, tcond, _max_it, _st_ts, _dur_s) in list(sched_meta.items()):
             if is_cron:
                 continue
             cond = (tcond or '').strip().lower()
@@ -673,6 +711,7 @@ for sid in cands:
         if match_global_stop(row_obj, raw_content):
             bg_ids.clear()
             sched_meta.clear()
+            cron_iters.clear()
             return
         if has_env and body:
             if timer_expired_re.match(body):
@@ -681,12 +720,35 @@ for sid in cands:
             cm = cron_triggered_re.match(body)
             if cm:
                 it = int(cm.group(1))
-                for sk, (_ic, _tc, max_it) in list(sched_meta.items()):
-                    if sender_matches(sk, sender) and max_it > 0 and it >= max_it:
-                        discard_bg(sk)
+                for sk, (_ic, _tc, max_it, _st_ts, _dur_s) in list(sched_meta.items()):
+                    if sender_matches(sk, sender):
+                        if it > cron_iters.get(sk, 0):
+                            cron_iters[sk] = it
+                        if max_it > 0 and it >= max_it:
+                            discard_bg(sk)
                 return
             if cron_done_re.match(body):
                 discard_bg(sender)
+                return
+            matched_sk = None
+            for sk in list(sched_meta.keys()):
+                if sender_matches(sk, sender):
+                    matched_sk = sk
+                    break
+            if matched_sk is not None:
+                if bg_done_prefix_re.match(body.strip()):
+                    discard_bg(matched_sk)
+                    return
+                if is_bg_still_running(body):
+                    return
+                is_cron, _tc, max_it, _st_ts, _dur_s = sched_meta[matched_sk]
+                if not is_cron:
+                    discard_bg(matched_sk)
+                    return
+                it = cron_iters.get(matched_sk, 0) + 1
+                cron_iters[matched_sk] = it
+                if max_it > 0 and it >= max_it:
+                    discard_bg(matched_sk)
                 return
             if '/task-' in sender or any(sender_matches(sender, bid) for bid in bg_ids):
                 pm = bg_done_prefix_re.match(body.strip())
@@ -706,6 +768,9 @@ for sid in cands:
             continue
         rt = r.get('type') or ''
         content = r.get('content') or ''
+        row_ts = parse_ts_sec(r.get('created_at'), 0)
+        if row_ts > last_row_ts:
+            last_row_ts = row_ts
         if rt in ('USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'ERROR_MESSAGE'):
             kept.append(raw)
         if rt == 'USER_INPUT':
@@ -728,6 +793,7 @@ for sid in cands:
                 is_cron = False
                 tcond = ''
                 max_it = 0
+                dur_sec = 0
                 if tname == 'manage_task':
                     mt_act = arg_str(args, 'Action', 'action').strip().lower()
                     if mt_act in ('kill', 'cancel', 'stop'):
@@ -739,25 +805,32 @@ for sid in cands:
                     is_cron = bool(arg_str(args, 'CronExpression', 'cron_expression').strip())
                     tcond = arg_str(args, 'TimerCondition', 'timer_condition').strip()
                     max_it = arg_int(args, 'MaxIterations', 'max_iterations')
-                pend_tools.append((tname, mt_act, kill_tid, is_daemon, is_cron, tcond, max_it))
+                    if not is_cron:
+                        dur_sec = arg_int(args, 'DurationSeconds', 'duration_seconds')
+                pend_tools.append((tname, mt_act, kill_tid, is_daemon, is_cron, tcond, max_it, dur_sec))
             last_type = rt
             last_has_tc = bool(tcs)
             last_err = (r.get('status') == 'ERROR') or bool((r.get('error') or '').strip())
         elif rt == 'GENERIC':
             item = pop_pending_item(pend_tools, r, content, lambda x: x[0])
-            tname, mt_act, kill_tid, is_daemon, is_cron, tcond, max_it = item if item else ('', '', '', False, False, '', 0)
+            tname, mt_act, kill_tid, is_daemon, is_cron, tcond, max_it, dur_sec = item if item else ('', '', '', False, False, '', 0, 0)
             failed = generic_failed(r, content)
             st_up = (r.get('status') or '').strip().upper()
             if not failed:
-                if tname == 'schedule':
+                dm = bg_desc_re.search(content)
+                desc = dm.group(1).strip() if dm else ''
+                d_sched, d_cron, d_dur = parse_sched_desc(desc)
+                if tname == 'schedule' or (item is None and d_sched and st_up == 'RUNNING'):
                     if (not is_daemon and st_up == 'RUNNING'
                             and 'Timer cancelled early:' not in content
                             and 'Scheduled timer' not in content):
                         m = bg_start_re.search(content)
                         if m:
                             tid = m.group(1).strip()
+                            eff_cron = (is_cron or d_cron) if tname == 'schedule' else d_cron
+                            eff_dur = dur_sec if dur_sec > 0 else d_dur
                             bg_ids.add(tid)
-                            sched_meta[tid] = (is_cron, tcond, max_it)
+                            sched_meta[tid] = (eff_cron, tcond, max_it, row_ts, eff_dur)
                 elif not is_daemon and (st_up == 'RUNNING' or 'Tool is running as a background task with task id:' in content):
                     m = bg_start_re.search(content)
                     if m:
@@ -770,6 +843,7 @@ for sid in cands:
                     if mt_act == 'list' and 'No background tasks are currently running.' in content:
                         bg_ids.clear()
                         sched_meta.clear()
+                        cron_iters.clear()
                     elif kill_tid:
                         discard_bg(kill_tid)
             elif tname == 'manage_task' and kill_tid:
@@ -785,6 +859,10 @@ for sid in cands:
             pend_tools = []
             last_type = rt
             last_err = True
+    ref_ts = max(last_row_ts, now)
+    for sk, (is_cron, _tc, _max_it, started_ts, dur_sec) in list(sched_meta.items()):
+        if not is_cron and dur_sec > 0 and started_ts > 0 and ref_ts >= started_ts + dur_sec + 120:
+            discard_bg(sk)
     ended = False
     if last_err and age > 30:
         ended = True

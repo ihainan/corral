@@ -885,7 +885,7 @@ func (s *Server) convoAgyModels(w http.ResponseWriter, ctx context.Context, sess
 		sctx, scancel := context.WithTimeout(ctx, 8*time.Second)
 		defer scancel()
 		scrRes, serr := sshx.Exec(sctx, sess.Client(), agyScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-		scr := scrRes.Out
+		scr, _ := s.unwrapAndNoteAgyScreen(sess, pane, scrRes.Out)
 		if serr == nil {
 			liveModel, liveEffort = agyStatusModelEffort(string(scr))
 		}
@@ -938,7 +938,7 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 	// Read live colored screen once to verify idle + empty input AND learn current effort.
 	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 	rawRes, err := sshx.Exec(sctx, sess.Client(), agyColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	rawAnsi := rawRes.Out
+	rawAnsi, paneCols := s.unwrapAndNoteAgyScreen(sess, pane, rawRes.Out)
 	scancel()
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
@@ -951,7 +951,7 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 		return
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
-	if ierr := agyIdleInputColor(string(rawAnsi)); ierr != nil {
+	if ierr := agyIdleInputColorWithCols(string(rawAnsi), paneCols); ierr != nil && !errors.Is(ierr, errAgyModePrompt) {
 		switch {
 		case errors.Is(ierr, errAgyAsks):
 			*outcome, *reason = "refused", "agent_waiting"
@@ -968,7 +968,7 @@ func (s *Server) convoAgyModel(w http.ResponseWriter, ctx context.Context, sess 
 		}
 		return
 	}
-	digest, okBox := agyBoxDigest(rawAnsi)
+	digest, okBox := agyBoxDigestWithCols(rawAnsi, paneCols)
 	if !okBox || digest == "" {
 		*outcome, *reason = "refused", "cannot_verify"
 		writeError(w, http.StatusConflict, "cannot_verify", "could not verify Antigravity's input box: nothing sent")
@@ -1017,7 +1017,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 
 	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 	rawRes, err := sshx.Exec(sctx, sess.Client(), agyColorScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true, AwaitSlot: 2 * time.Second})
-	rawAnsi := rawRes.Out
+	rawAnsi, paneCols := s.unwrapAndNoteAgyScreen(sess, pane, rawRes.Out)
 	scancel()
 	if err != nil {
 		if errors.Is(err, sshx.ErrBusy) {
@@ -1030,7 +1030,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 		return
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(string(rawAnsi)), "")
-	if ierr := agyIdleInputColor(string(rawAnsi)); ierr != nil {
+	if ierr := agyIdleInputColorWithCols(string(rawAnsi), paneCols); ierr != nil && !errors.Is(ierr, errAgyModePrompt) {
 		switch {
 		case errors.Is(ierr, errAgyAsks):
 			*outcome, *reason = "refused", "agent_waiting"
@@ -1047,7 +1047,7 @@ func (s *Server) convoAgyEffort(w http.ResponseWriter, ctx context.Context, sess
 		}
 		return
 	}
-	digest, okBox := agyBoxDigest(rawAnsi)
+	digest, okBox := agyBoxDigestWithCols(rawAnsi, paneCols)
 	if !okBox || digest == "" {
 		*outcome, *reason = "refused", "cannot_verify"
 		writeError(w, http.StatusConflict, "cannot_verify", "could not verify Antigravity's input box: nothing sent")
@@ -1222,7 +1222,7 @@ poll:
 		// AwaitSlot: 0 so a busy connection skips this tick and retries on the
 		// next iteration instead of burning 2s of the confirmation window.
 		scrRes, serr := sshx.Exec(pctx, sess.Client(), agyScreenForSession(sess, pane, socket), 512<<10, sshx.ExecOptions{Interactive: true})
-		scr := scrRes.Out
+		scr, _ := s.unwrapAndNoteAgyScreen(sess, pane, scrRes.Out)
 		pcancel()
 		if serr != nil {
 			continue

@@ -55,21 +55,25 @@ type Agy struct {
 	// non-daemon schedule timers/crons, and native subagents (invoke_subagent /
 	// send_message) until a SYSTEM_MESSAGE or manage_task/manage_subagents
 	// reports them finished.
-	running         map[string]Running
-	runOrder        []string
-	ranOut          map[string]bool
-	since           int64
-	scheduled       map[string]agyScheduled
-	daemonIDs       map[string]bool
-	cmdStart        map[string]agySubEvent
-	cmdsStoppedAt   agySubEvent
-	cmdsStoppedStat string
-	cronMaxIterSeen map[string]int
-	endedCmds       map[string]EndedCmd
-	endedOrder      []string
-	endedStubs      map[string]EndedCmd
-	sawAnyTrigger   bool
-	seenSenders     map[string]bool
+	running              map[string]Running
+	runOrder             []string
+	ranOut               map[string]bool
+	since                int64
+	latestUnix           int64
+	nowFn                func() time.Time
+	scheduled            map[string]agyScheduled
+	endedSched           map[string]bool
+	daemonIDs            map[string]bool
+	cmdStart             map[string]agySubEvent
+	cmdsStoppedAt        agySubEvent
+	cmdsStoppedStat      string
+	cronMaxIterSeen      map[string]int
+	unmatchedSenderCount map[string]int
+	endedCmds            map[string]EndedCmd
+	endedOrder           []string
+	endedStubs           map[string]EndedCmd
+	sawAnyTrigger        bool
+	seenSenders          map[string]bool
 
 	// tasks tracks the latest checklist set by update_steps (TodoWrite), and
 	// confirmedTasks tracks the last non-failed checklist so multiple failed
@@ -106,6 +110,9 @@ type agyScheduled struct {
 	isDaemon      bool
 	timerCond     string
 	maxIterations int
+	durationSec   int
+	startedUnix   int64
+	fromOrphan    bool
 	what          string
 }
 
@@ -139,6 +146,7 @@ type agyPending struct {
 	isCron        bool
 	timerCond     string
 	maxIterations int
+	durationSec   int
 	cmdCwd        string
 	manageTaskAct string
 	manageTaskID  string
@@ -206,12 +214,30 @@ func (c *Agy) Tasks() []Task {
 
 func (c *Agy) Queued() []Queued { return nil }
 
+func (c *Agy) nowUnix() int64 {
+	if c.nowFn != nil {
+		return c.nowFn().Unix()
+	}
+	return time.Now().Unix()
+}
+
 func (c *Agy) Running() []Running {
+	var nowUnix int64
+	if c.since > 0 {
+		nowUnix = c.nowUnix()
+	}
 	var out []Running
 	for _, id := range c.runOrder {
-		if r, ok := c.running[id]; ok && c.ofNow(r.Time) {
-			out = append(out, r)
+		r, ok := c.running[id]
+		if !ok || !c.ofNow(r.Time) {
+			continue
 		}
+		if s, isSched := c.scheduled[id]; isSched {
+			if agyTimerPastDeadline(s, c.latestUnix, 90) || (nowUnix > 0 && agyTimerPastDeadline(s, nowUnix, 120)) {
+				continue
+			}
+		}
+		out = append(out, r)
 	}
 	return out
 }
@@ -353,6 +379,10 @@ func (c *Agy) line(raw []byte) {
 		c.errorMessage(r)
 	default:
 		c.Skipped++
+	}
+	if ts := agyParseRFC3339Unix(r.CreatedAt); ts > c.latestUnix {
+		c.latestUnix = ts
+		c.expireOverdueTimers(c.latestUnix, 90)
 	}
 }
 
@@ -587,6 +617,24 @@ func (c *Agy) generic(r agyRow) {
 			for _, id := range agyParseBgCancel(body) {
 				c.endRunWithStatus(id, "stopped", nil, r.CreatedAt)
 			}
+			if strings.EqualFold(strings.TrimSpace(r.Status), "RUNNING") &&
+				!strings.Contains(body, "Timer cancelled early:") &&
+				!strings.Contains(body, "Scheduled timer") {
+				if id, desc, logPath := agyParseBgStart(body); id != "" {
+					if descSched, descCron, descDur := agyParseScheduleDesc(desc); descSched {
+						c.recordScheduled(agyScheduled{
+							id:          id,
+							isCron:      descCron,
+							durationSec: descDur,
+							startedUnix: agyParseRFC3339Unix(r.CreatedAt),
+							fromOrphan:  true,
+							what:        desc,
+						})
+						c.recordCmdStart(id, r.StepIndex, r.CreatedAt)
+						c.setGoing(id, "cmd", desc, "", false, "", logPath, r.CreatedAt)
+					}
+				}
+			}
 		}
 		// Read from the tail of a long log: keep for Prepend to pair.
 		if len(c.orphans) < maxAgyOrphans {
@@ -670,43 +718,56 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 
 	// Background task / schedule registration.
 	if !failed && !rejected {
+		statusRunning := strings.EqualFold(strings.TrimSpace(r.Status), "RUNNING")
+		id, desc, logPath := "", "", ""
+		descCron, descDur := false, 0
+		if statusRunning || strings.Contains(body, "Tool is running as a background task with task id:") {
+			id, desc, logPath = agyParseBgStart(body)
+			if p.isSchedule {
+				_, descCron, descDur = agyParseScheduleDesc(desc)
+			}
+		}
 		if p.isSchedule {
 			// In-place rewritten schedule GENERIC rows (status != RUNNING or
 			// already containing completion/cancellation text) must NOT be
 			// added to c.running.
-			if strings.EqualFold(strings.TrimSpace(r.Status), "RUNNING") &&
+			if statusRunning &&
 				!strings.Contains(body, "Timer cancelled early:") &&
-				!strings.Contains(body, "Scheduled timer") {
-				if id, desc, logPath := agyParseBgStart(body); id != "" {
-					what := firstNonEmpty(desc, firstNonEmpty(t.Title, t.Detail))
-					c.recordScheduled(agyScheduled{
-						id:            id,
-						isCron:        p.isCron,
-						isDaemon:      p.isDaemon,
-						timerCond:     p.timerCond,
-						maxIterations: p.maxIterations,
-						what:          what,
-					})
-					c.recordCmdStart(id, r.StepIndex, r.CreatedAt)
-					if p.isDaemon {
-						c.recordDaemon(id)
-					} else {
-						c.setGoing(id, "cmd", what, t.Detail, t.detailCut, "", logPath, r.CreatedAt)
-					}
+				!strings.Contains(body, "Scheduled timer") &&
+				id != "" {
+				isCron := p.isCron || descCron
+				durSec := p.durationSec
+				if durSec == 0 {
+					durSec = descDur
 				}
-			}
-		} else if strings.EqualFold(strings.TrimSpace(r.Status), "RUNNING") || strings.Contains(body, "Tool is running as a background task with task id:") {
-			if id, desc, logPath := agyParseBgStart(body); id != "" {
+				what := firstNonEmpty(desc, firstNonEmpty(t.Title, t.Detail))
+				c.recordScheduled(agyScheduled{
+					id:            id,
+					isCron:        isCron,
+					isDaemon:      p.isDaemon,
+					timerCond:     p.timerCond,
+					maxIterations: p.maxIterations,
+					durationSec:   durSec,
+					startedUnix:   agyParseRFC3339Unix(r.CreatedAt),
+					what:          what,
+				})
+				c.recordCmdStart(id, r.StepIndex, r.CreatedAt)
 				if p.isDaemon {
 					c.recordDaemon(id)
 				} else {
-					what := desc
-					if what == "" {
-						what = firstNonEmpty(t.Title, t.Detail)
-					}
-					c.recordCmdStart(id, r.StepIndex, r.CreatedAt)
-					c.setGoing(id, "cmd", what, t.Detail, t.detailCut, p.cmdCwd, logPath, r.CreatedAt)
+					c.setGoing(id, "cmd", what, t.Detail, t.detailCut, "", logPath, r.CreatedAt)
 				}
+			}
+		} else if id != "" {
+			if p.isDaemon {
+				c.recordDaemon(id)
+			} else {
+				what := desc
+				if what == "" {
+					what = firstNonEmpty(t.Title, t.Detail)
+				}
+				c.recordCmdStart(id, r.StepIndex, r.CreatedAt)
+				c.setGoing(id, "cmd", what, t.Detail, t.detailCut, p.cmdCwd, logPath, r.CreatedAt)
 			}
 		}
 	}
@@ -806,6 +867,18 @@ func (c *Agy) applyGeneric(p agyPending, r agyRow) {
 			}
 		case "kill_all":
 			c.killAllSubagents(ev)
+		}
+	}
+
+	// Structured roster/title parsing for Antigravity `swarm` tool results.
+	if p.rawName == "swarm" && t.Swarm != nil && !failed && !rejected {
+		if members, swarmTitle := agyParseSwarmResult(body); len(members) > 0 || swarmTitle != "" {
+			if len(members) > 0 {
+				t.Swarm.Members = members
+			}
+			if swarmTitle != "" && t.Swarm.Title == "" {
+				t.Swarm.Title = clip(clean(firstLineOf(swarmTitle)), maxTitle)
+			}
 		}
 	}
 
@@ -966,6 +1039,57 @@ func (c *Agy) systemMessage(r agyRow) {
 			})
 			return
 		}
+		if fullID, sched, ok := c.resolveScheduledID(sender); ok {
+			if id, _, _, _ := agyParseBgDonePrefixed(body, sender); id != "" {
+				c.endTimer(fullID)
+				c.working, c.known, c.sawWakeup = true, true, true
+				t, _ := cut(clean(firstLineOf(body)), maxNotice)
+				c.appendEntry(&Entry{
+					ID:    fmt.Sprintf("step-%d", r.StepIndex),
+					Role:  RoleNote,
+					Time:  clip(r.CreatedAt, 64),
+					Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventNotice, Level: "notice", Text: t}}},
+				})
+				return
+			}
+			if isAgyBgStillRunning(body) {
+				c.working, c.known, c.sawWakeup = true, true, true
+				t, _ := cut(clean(firstLineOf(body)), maxNotice)
+				c.appendEntry(&Entry{
+					ID:    fmt.Sprintf("step-%d", r.StepIndex),
+					Role:  RoleNote,
+					Time:  clip(r.CreatedAt, 64),
+					Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventNotice, Level: "notice", Text: t}}},
+				})
+				return
+			}
+			if !sched.isCron {
+				c.endTimer(fullID)
+				c.working, c.known, c.sawWakeup = true, true, true
+				t, cutOff := cut(clean(body), maxNotice)
+				c.appendEntry(&Entry{
+					ID:    fmt.Sprintf("step-%d", r.StepIndex),
+					Role:  RoleNote,
+					Time:  clip(r.CreatedAt, 64),
+					Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventScheduled, Loop: false, Text: t, Cut: cutOff}}},
+				})
+				return
+			}
+			iter := c.maxCronIterFor(fullID) + 1
+			c.recordCronIter(fullID, iter)
+			if sched.maxIterations > 0 && iter >= sched.maxIterations {
+				c.endTimer(fullID)
+			}
+			c.working, c.known, c.sawWakeup = true, true, true
+			t, cutOff := cut(clean(body), maxNotice)
+			c.appendEntry(&Entry{
+				ID:    fmt.Sprintf("step-%d", r.StepIndex),
+				Role:  RoleNote,
+				Time:  clip(r.CreatedAt, 64),
+				Parts: []Part{{Kind: KindEvent, Event: &Event{Kind: EventScheduled, Loop: true, Text: t, Cut: cutOff}}},
+			})
+			return
+		}
 	}
 
 	// 4. Enveloped background task notifications (`sender` has `/task-` or
@@ -995,6 +1119,9 @@ func (c *Agy) systemMessage(r agyRow) {
 				Parts: []Part{{Kind: KindEvent, Event: ev}},
 			})
 			return
+		}
+		if body != "" && !isAgyBgStillRunning(body) {
+			c.recordUnmatchedSender(sender)
 		}
 		// Keep task running; emit concise EventNotice without [Message] header.
 		if body != "" {
@@ -1038,6 +1165,9 @@ func (c *Agy) systemMessage(r agyRow) {
 	// 6. Other system wakeups/notices: strip [Message] header when enveloped.
 	if inner == "" {
 		return
+	}
+	if hasEnv && sender != "" && body != "" && !isAgyBgStillRunning(body) {
+		c.recordUnmatchedSender(sender)
 	}
 	msgText := inner
 	if hasEnv && body != "" {
@@ -1184,6 +1314,81 @@ func (c *Agy) hasRunningTask(id string) bool {
 	return ok && r.Kind == "cmd"
 }
 
+func agyParseRFC3339Unix(ts string) int64 {
+	ts = strings.TrimSpace(ts)
+	if ts == "" {
+		return 0
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil && parsed.Unix() > 0 {
+		return parsed.Unix()
+	}
+	return 0
+}
+
+func agyTimerPastDeadline(s agyScheduled, refUnix int64, graceSec int64) bool {
+	if s.isCron || s.durationSec <= 0 || s.startedUnix <= 0 || refUnix <= 0 {
+		return false
+	}
+	return refUnix >= s.startedUnix+int64(s.durationSec)+graceSec
+}
+
+var agyDurTokenRe = regexp.MustCompile(`(?i)(\d+)\s*(h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)`)
+
+func agyParseScheduleDesc(desc string) (isSchedule bool, isCron bool, durationSec int) {
+	s := strings.TrimSpace(desc)
+	if s == "" {
+		return false, false, 0
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "cron:") {
+		return true, true, 0
+	}
+	if strings.HasPrefix(low, "timer:") {
+		rest := strings.TrimSpace(s[len("timer:"):])
+		if ci := strings.IndexByte(rest, ','); ci >= 0 {
+			rest = rest[:ci]
+		}
+		if pi := strings.Index(strings.ToLower(rest), "prompt:"); pi >= 0 {
+			rest = rest[:pi]
+		}
+		total := 0
+		for _, m := range agyDurTokenRe.FindAllStringSubmatch(rest, -1) {
+			n, err := strconv.Atoi(m[1])
+			if err != nil || n <= 0 {
+				continue
+			}
+			switch strings.ToLower(m[2][:1]) {
+			case "h":
+				total += n * 3600
+			case "m":
+				total += n * 60
+			case "s":
+				total += n
+			}
+		}
+		if total > 0 {
+			return true, false, total
+		}
+		return false, false, 0
+	}
+	return false, false, 0
+}
+
+func (c *Agy) expireOverdueTimers(refUnix int64, graceSec int64) {
+	if refUnix <= 0 || len(c.scheduled) == 0 {
+		return
+	}
+	var toEnd []string
+	for id, s := range c.scheduled {
+		if agyTimerPastDeadline(s, refUnix, graceSec) {
+			toEnd = append(toEnd, id)
+		}
+	}
+	for _, id := range toEnd {
+		c.endTimer(id)
+	}
+}
+
 func (c *Agy) recordScheduled(s agyScheduled) {
 	if s.id == "" {
 		return
@@ -1201,12 +1406,9 @@ func (c *Agy) resolveScheduledID(id string) (string, agyScheduled, bool) {
 	if s, ok := c.scheduled[id]; ok {
 		return id, s, true
 	}
-	if !strings.Contains(id, "/") {
-		suf := "/" + id
-		for k, s := range c.scheduled {
-			if strings.HasSuffix(k, suf) {
-				return k, s, true
-			}
+	for k, s := range c.scheduled {
+		if agySenderMatches(id, k) {
+			return k, s, true
 		}
 	}
 	return "", agyScheduled{}, false
@@ -1222,15 +1424,42 @@ func (c *Agy) lookupScheduled(id string) (agyScheduled, bool) {
 	return s, ok
 }
 
+func (c *Agy) markEndedSched(id string) {
+	if id == "" {
+		return
+	}
+	if c.endedSched == nil {
+		c.endedSched = map[string]bool{}
+	}
+	c.endedSched[id] = true
+}
+
+func (c *Agy) isEndedSched(id string) bool {
+	if id == "" || len(c.endedSched) == 0 {
+		return false
+	}
+	if c.endedSched[id] {
+		return true
+	}
+	for eid := range c.endedSched {
+		if agySenderMatches(id, eid) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Agy) endTimer(id string) {
 	if id == "" {
 		return
 	}
 	if fullID, _, ok := c.resolveScheduledID(id); ok {
 		delete(c.scheduled, fullID)
+		c.markEndedSched(fullID)
 		c.endRun(fullID)
 		return
 	}
+	c.markEndedSched(id)
 	c.endRun(id)
 }
 
@@ -1251,6 +1480,7 @@ func (c *Agy) cancelTimersOnAny(excludeSender string) {
 	}
 	for _, id := range toEnd {
 		delete(c.scheduled, id)
+		c.markEndedSched(id)
 		c.endRun(id)
 	}
 }
@@ -1281,6 +1511,7 @@ func (c *Agy) cancelTimersForSender(sender string) {
 	}
 	for _, id := range toEnd {
 		delete(c.scheduled, id)
+		c.markEndedSched(id)
 		c.endRun(id)
 	}
 }
@@ -1362,6 +1593,47 @@ func (c *Agy) markCmdsStopped(ev agySubEvent, status string) {
 		c.cmdsStoppedAt = ev
 		if status != "" {
 			c.cmdsStoppedStat = status
+		}
+	}
+}
+
+func isAgyBgStillRunning(body string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(body)), "background command is still running after ")
+}
+
+func (c *Agy) recordUnmatchedSender(sender string) {
+	key := strings.ToLower(strings.TrimSpace(sender))
+	if key == "" {
+		return
+	}
+	if c.unmatchedSenderCount == nil {
+		c.unmatchedSenderCount = map[string]int{}
+	}
+	c.unmatchedSenderCount[key]++
+}
+
+func (c *Agy) consumeUnmatchedSenderCount(id string) int {
+	if id == "" || len(c.unmatchedSenderCount) == 0 {
+		return 0
+	}
+	total := 0
+	for k, n := range c.unmatchedSenderCount {
+		if agySenderMatches(id, k) {
+			total += n
+			delete(c.unmatchedSenderCount, k)
+		}
+	}
+	return total
+}
+
+func (c *Agy) removeRunningOnly(id string) {
+	if fullID, _, ok := c.resolveRunningID(id); ok {
+		delete(c.running, fullID)
+		for i, x := range c.runOrder {
+			if x == fullID {
+				c.runOrder = append(c.runOrder[:i:i], c.runOrder[i+1:]...)
+				break
+			}
 		}
 	}
 }
@@ -1575,6 +1847,7 @@ func (c *Agy) endRunWithStatus(id, status string, code *int, endedAt string) {
 		if c.isScheduledID(fullID) {
 			isTimer = true
 			delete(c.scheduled, fullID)
+			c.markEndedSched(fullID)
 		}
 		c.endRun(fullID)
 		if r.Kind == "cmd" && !isTimer {
@@ -1595,6 +1868,7 @@ func (c *Agy) endRunWithStatus(id, status string, code *int, endedAt string) {
 	}
 	if fullSched, _, ok := c.resolveScheduledID(id); ok {
 		delete(c.scheduled, fullSched)
+		c.markEndedSched(fullSched)
 		c.endRun(fullSched)
 		return
 	}
@@ -1971,8 +2245,15 @@ func (c *Agy) Prepend(other Parser) {
 		}
 	}
 
+	// Merge latest observed transcript timestamp so overdue timers across
+	// chunks expire deterministically.
+	if o.latestUnix > c.latestUnix {
+		c.latestUnix = o.latestUnix
+	}
+
 	// Merge daemon task IDs from o so late daemon notifications in c never
-	// appear in EndedCmds().
+	// appear in EndedCmds(), and orphan-registered daemon schedules in c are
+	// removed from c.running without deleting live isDaemon cron schedules.
 	if len(o.daemonIDs) > 0 {
 		if c.daemonIDs == nil {
 			c.daemonIDs = map[string]bool{}
@@ -1983,6 +2264,7 @@ func (c *Agy) Prepend(other Parser) {
 			if existingID, ok := c.findEndedCmdID(id); ok {
 				delete(c.endedCmds, existingID)
 			}
+			c.removeRunningOnly(id)
 		}
 	}
 
@@ -2002,21 +2284,31 @@ func (c *Agy) Prepend(other Parser) {
 	}
 
 	// Merge scheduled timers/crons from o, cancelling any older timer whose
-	// condition was satisfied by a message in c, any cron that reached
-	// MaxIterations in c, or any timer stopped by cStopped.
+	// firing message or condition was observed in c, any one-shot timer past
+	// deadline relative to c.latestUnix, any cron that reached MaxIterations
+	// across o+c, or any timer stopped by cStopped. Live isDaemon cron schedules
+	// are kept in c.scheduled (never put into c.running) so future wakeups still
+	// classify as EventScheduled.
 	if len(o.scheduled) > 0 {
 		if c.scheduled == nil {
 			c.scheduled = map[string]agyScheduled{}
 		}
 		for id, s := range o.scheduled {
-			if _, exists := c.scheduled[id]; exists {
+			cur, exists := c.scheduled[id]
+			if exists && !cur.fromOrphan {
 				continue
 			}
-			if c.isRanOut(id) {
+			unmatchedInC := c.consumeUnmatchedSenderCount(id)
+			if !exists && (c.isRanOut(id) || c.isEndedSched(id)) {
+				if c.ranOut == nil {
+					c.ranOut = map[string]bool{}
+				}
+				c.ranOut[id] = true
 				continue
 			}
+			isDaemonSched := s.isDaemon || c.isDaemonID(id)
 			cancelled := false
-			if cStopped.set {
+			if !cancelled && cStopped.set {
 				var fb string
 				if r, ok := o.running[id]; ok {
 					fb = r.Time
@@ -2026,32 +2318,86 @@ func (c *Agy) Prepend(other Parser) {
 					cancelled = true
 				}
 			}
-			if !cancelled && s.isCron && s.maxIterations > 0 && c.maxCronIterFor(id) >= s.maxIterations {
-				cancelled = true
-			}
-			if !cancelled && !s.isCron {
-				cond := strings.TrimSpace(s.timerCond)
-				if strings.EqualFold(cond, "any") && c.sawAnyTrigger {
+			if s.isCron {
+				cKnown := c.maxCronIterFor(id)
+				oIter := o.maxCronIterFor(id)
+				totalIter := max(cKnown, oIter) + unmatchedInC
+				if totalIter > 0 {
+					c.recordCronIter(id, totalIter)
+				}
+				if !cancelled && s.maxIterations > 0 && totalIter >= s.maxIterations {
 					cancelled = true
-				} else if cond != "" && !strings.EqualFold(cond, "never") && !strings.EqualFold(cond, "any") {
-					for seen := range c.seenSenders {
-						if agySenderMatches(cond, seen) {
-							cancelled = true
-							break
+				}
+			} else if !cancelled {
+				if unmatchedInC > 0 {
+					cancelled = true
+				}
+				if !cancelled && agyTimerPastDeadline(s, c.latestUnix, 90) {
+					cancelled = true
+				}
+				if !cancelled {
+					cond := strings.TrimSpace(s.timerCond)
+					if strings.EqualFold(cond, "any") && c.sawAnyTrigger {
+						cancelled = true
+					} else if cond != "" && !strings.EqualFold(cond, "never") && !strings.EqualFold(cond, "any") {
+						for seen := range c.seenSenders {
+							if agySenderMatches(cond, seen) {
+								cancelled = true
+								break
+							}
 						}
 					}
 				}
 			}
 			if cancelled {
+				if exists {
+					delete(c.scheduled, id)
+					c.endRun(id)
+				}
+				c.markEndedSched(id)
 				if c.ranOut == nil {
 					c.ranOut = map[string]bool{}
 				}
 				c.ranOut[id] = true
 				continue
 			}
+			if isDaemonSched {
+				s.isDaemon = true
+				c.removeRunningOnly(id)
+			}
+			// Idempotently install or upgrade orphan-derived metadata without
+			// duplicating runOrder (o.running merge skips already-running IDs).
 			c.scheduled[id] = s
+			if exists && !isDaemonSched {
+				if r, ok := c.running[id]; ok {
+					if s.what != "" && (r.What == "" || cur.fromOrphan) {
+						r.What = clip(clean(firstLineOf(s.what)), maxTitle)
+					}
+					if or, okO := o.running[id]; okO && r.Cmd == "" && or.Cmd != "" {
+						r.Cmd = or.Cmd
+						r.CmdCut = or.CmdCut
+					}
+					c.running[id] = r
+				}
+			}
 		}
 	}
+	if len(o.unmatchedSenderCount) > 0 {
+		if c.unmatchedSenderCount == nil {
+			c.unmatchedSenderCount = map[string]int{}
+		}
+		for k, n := range o.unmatchedSenderCount {
+			if n > 0 {
+				c.unmatchedSenderCount[k] += n
+			}
+		}
+	}
+	if len(o.endedSched) > 0 {
+		for id := range o.endedSched {
+			c.markEndedSched(id)
+		}
+	}
+	c.expireOverdueTimers(c.latestUnix, 90)
 
 	// Merge background commands ("cmd") using the existing ranOut / running rule,
 	// skipping native subagent UUIDs handled by the ordered lifecycle merge below.
@@ -2816,10 +3162,11 @@ func (c *Agy) buildToolPending(id string, tc agyToolCall, entry *Entry) (*Tool, 
 		pend.isDaemon = agyBoolArg(args, "IsDaemon", "is_daemon")
 		pend.timerCond = strings.TrimSpace(str("TimerCondition", "timer_condition"))
 		pend.maxIterations = agyIntArg(args, "MaxIterations", "max_iterations")
-		when := str("CronExpression", "cron_expression")
+		when := strings.TrimSpace(str("CronExpression", "cron_expression"))
 		if when != "" {
 			pend.isCron = true
 		} else if sec := agyIntArg(args, "DurationSeconds", "duration_seconds"); sec > 0 {
+			pend.durationSec = sec
 			when = fmt.Sprintf("%ds", sec)
 		}
 		t.Detail = d(strings.TrimSpace(when + " " + str("Prompt", "prompt")))
@@ -2894,7 +3241,86 @@ func (c *Agy) buildToolPending(id string, tc agyToolCall, entry *Entry) (*Tool, 
 			}
 			t.Detail = d(strings.TrimSpace(act + " " + strings.Join(labels, ", ")))
 		case "swarm":
-			t.Detail = d(strings.TrimSpace(str("action") + " " + str("name") + " " + str("title")))
+			act := strings.ToLower(strings.TrimSpace(str("action", "Action")))
+			swName := clip(clean(strings.TrimSpace(str("name", "Name"))), maxMeta)
+			swTitle := clip(clean(firstLineOf(str("title", "Title"))), maxTitle)
+			swModel := clip(clean(strings.TrimSpace(str("model", "Model"))), maxMeta)
+			swWorkspace := clip(clean(strings.TrimSpace(str("workspace", "Workspace"))), 32)
+			swFork := clip(clean(strings.TrimSpace(str("fork", "Fork"))), maxMeta)
+			swCount := agyIntArg(args, "n", "N")
+			rawTasks := agyArgStringSlice(args, "tasks", "Tasks")
+			var swTasks []string
+			if len(rawTasks) > 0 {
+				limit := min(len(rawTasks), 12)
+				swTasks = make([]string, 0, limit)
+				for _, item := range rawTasks[:limit] {
+					if ct := clip(clean(item), 160); ct != "" {
+						swTasks = append(swTasks, ct)
+					}
+				}
+			}
+			if swCount == 0 && len(swTasks) > 0 {
+				swCount = len(swTasks)
+			}
+			swBrief := clip(clean(str("brief", "Brief")), 600)
+			swAll := agyBoolArg(args, "all", "All")
+			if act != "" || swName != "" || swTitle != "" || swModel != "" || swBrief != "" || len(swTasks) > 0 {
+				t.Swarm = &SwarmInfo{
+					Action:    act,
+					Name:      swName,
+					Title:     swTitle,
+					Model:     swModel,
+					Workspace: swWorkspace,
+					Fork:      swFork,
+					Count:     swCount,
+					Tasks:     swTasks,
+					Brief:     swBrief,
+					All:       swAll,
+				}
+			}
+			switch act {
+			case "add":
+				lbl := swName
+				if swCount > 1 {
+					if lbl != "" {
+						lbl = fmt.Sprintf("%s ×%d", lbl, swCount)
+					} else {
+						lbl = fmt.Sprintf("×%d", swCount)
+					}
+				}
+				t.Detail = d(strings.TrimSpace("add " + lbl))
+			case "title":
+				if swTitle != "" {
+					t.Detail = d("title: " + swTitle)
+				} else {
+					t.Detail = "title"
+				}
+			case "model":
+				target := swName
+				if target == "" && swAll {
+					target = "all"
+				}
+				switch {
+				case target != "" && swModel != "":
+					t.Detail = d(fmt.Sprintf("model %s → %s", target, swModel))
+				case swModel != "":
+					t.Detail = d("model → " + swModel)
+				default:
+					t.Detail = d(strings.TrimSpace("model " + target))
+				}
+			case "kill":
+				t.Detail = d(strings.TrimSpace("kill " + swName))
+			case "status":
+				t.Detail = "status"
+			case "models":
+				if swAll {
+					t.Detail = "models (all)"
+				} else {
+					t.Detail = "models"
+				}
+			default:
+				t.Detail = d(strings.TrimSpace(act + " " + swName + " " + swTitle))
+			}
 		case "run_workflow":
 			t.Detail = d(firstNonEmpty(str("Description", "description"), firstNonEmpty(str("ScriptPath", "script_path"), firstLineOf(str("Script", "script")))))
 		default:
@@ -3342,7 +3768,7 @@ func agyStripTimestamps(s string) string {
 
 var (
 	agyBgIDRe   = regexp.MustCompile(`(?m)^Tool is running as a background task with task id:\s*(\S+)`)
-	agyBgDescRe = regexp.MustCompile(`(?m)^Task Description:\s*(.+)$`)
+	agyBgDescRe = regexp.MustCompile(`(?m)^Task Description:[ \t]*([^\r\n]+)`)
 	agyBgLogRe  = regexp.MustCompile(`(?m)^Task logs are available at:\s*(\S+)`)
 )
 
@@ -3516,6 +3942,223 @@ func agyParseAnswers(body string, count int) []string {
 		return nil
 	}
 	return ans
+}
+
+const (
+	maxAgySwarmMembers = 32
+	maxAgySwarmBody    = 65536
+)
+
+var (
+	agySwarmWorkerRe = regexp.MustCompile(`^(?:coordinator|[a-z0-9][a-z0-9_-]{0,31})$`)
+	agySwarmTitleRe  = regexp.MustCompile(`(?i)^(?:swarm\s+)?title\s*:\s*(.+)$`)
+	agySwarmKVNameRe = regexp.MustCompile(`(?i)\bname\s*=\s*["']?([a-z0-9][a-z0-9_-]{0,31})["']?`)
+	agySwarmKVModRe  = regexp.MustCompile(`(?i)\bmodel\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s,;]+))`)
+	agySwarmKVStatRe = regexp.MustCompile(`(?i)\b(?:state|status)\s*=\s*["']?(waiting|working|stopped|killed)["']?\b`)
+	agySwarmLineRe   = regexp.MustCompile(`^(?:[-*•]\s+|\d+\.\s+)?` + "`?" + `([a-z0-9][a-z0-9_-]{0,31})` + "`?" + `(?:\s*(?:\(([^)]+)\)|\[([^\]]+)\]))?\s*[:\-–—]\s*(?i:(waiting|working|stopped|killed))\b(?:\s*(?:\(([^)]+)\)|\[([^\]]+)\]))?[ \t]*$`)
+)
+
+func agyNormSwarmState(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "waiting":
+		return "waiting"
+	case "working":
+		return "working"
+	case "stopped":
+		return "stopped"
+	case "killed":
+		return "killed"
+	}
+	return ""
+}
+
+func agyValidSwarmWorker(name string) bool {
+	if !agySwarmWorkerRe.MatchString(name) {
+		return false
+	}
+	switch name {
+	case "name", "member", "members", "worker", "workers", "roster", "agent", "id", "model", "state", "status", "role":
+		return false
+	}
+	return true
+}
+
+func agySwarmCleanCell(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.Trim(s, "`*\"'")
+	return strings.TrimSpace(s)
+}
+
+func agyParseSwarmJSON(raw string) ([]SwarmMember, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, ""
+	}
+	tryParse := func(candidate string) ([]SwarmMember, string, bool) {
+		var obj map[string]any
+		if json.Unmarshal([]byte(candidate), &obj) == nil && obj != nil {
+			title := strings.TrimSpace(agyArgString(obj, "title", "Title"))
+			var items []any
+			for _, key := range []string{"members", "workers", "roster", "Members", "Workers", "Roster"} {
+				if arr, ok := obj[key].([]any); ok {
+					items = arr
+					break
+				}
+			}
+			members := agySwarmMembersFromJSON(items)
+			return members, title, len(members) > 0 || title != ""
+		}
+		var arr []any
+		if json.Unmarshal([]byte(candidate), &arr) == nil && len(arr) > 0 {
+			members := agySwarmMembersFromJSON(arr)
+			return members, "", len(members) > 0
+		}
+		return nil, "", false
+	}
+	if members, title, ok := tryParse(trimmed); ok {
+		return members, title
+	}
+	if i, j := strings.IndexByte(trimmed, '{'), strings.LastIndexByte(trimmed, '}'); i >= 0 && j > i {
+		if members, title, ok := tryParse(trimmed[i : j+1]); ok {
+			return members, title
+		}
+	}
+	if i, j := strings.IndexByte(trimmed, '['), strings.LastIndexByte(trimmed, ']'); i >= 0 && j > i {
+		if members, title, ok := tryParse(trimmed[i : j+1]); ok {
+			return members, title
+		}
+	}
+	return nil, ""
+}
+
+func agySwarmMembersFromJSON(items []any) []SwarmMember {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]SwarmMember, 0, min(len(items), maxAgySwarmMembers))
+	for _, it := range items {
+		if len(out) >= maxAgySwarmMembers {
+			break
+		}
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(agyArgString(m, "name", "Name", "id", "ID"))
+		low := strings.ToLower(name)
+		if !agyValidSwarmWorker(low) || seen[low] {
+			continue
+		}
+		stRaw := agyArgString(m, "state", "State", "status", "Status")
+		st := agyNormSwarmState(stRaw)
+		if st == "" {
+			continue
+		}
+		seen[low] = true
+		model := clip(clean(strings.TrimSpace(agyArgString(m, "model", "Model"))), maxMeta)
+		out = append(out, SwarmMember{
+			Name:  clip(clean(low), maxMeta),
+			Model: model,
+			State: st,
+		})
+	}
+	return out
+}
+
+func agyParseSwarmResult(body string) (members []SwarmMember, title string) {
+	if len(body) > maxAgySwarmBody {
+		body = body[:maxAgySwarmBody]
+	}
+	if m, t := agyParseSwarmJSON(body); len(m) > 0 || t != "" {
+		return m, t
+	}
+	seen := map[string]bool{}
+	add := func(name, model, state string) {
+		if len(members) >= maxAgySwarmMembers {
+			return
+		}
+		name = strings.TrimSpace(name)
+		if !agyValidSwarmWorker(name) || seen[name] {
+			return
+		}
+		st := agyNormSwarmState(state)
+		if st == "" {
+			return
+		}
+		seen[name] = true
+		members = append(members, SwarmMember{
+			Name:  clip(clean(name), maxMeta),
+			Model: clip(clean(strings.TrimSpace(model)), maxMeta),
+			State: st,
+		})
+	}
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if title == "" {
+			if tm := agySwarmTitleRe.FindStringSubmatch(line); tm != nil {
+				title = clip(clean(strings.TrimSpace(tm[1])), maxTitle)
+				continue
+			}
+		}
+		// 1. Key=value line: name=reviewer-1 model=pro state=waiting
+		if sm := agySwarmKVStatRe.FindStringSubmatch(line); sm != nil {
+			if nm := agySwarmKVNameRe.FindStringSubmatch(line); nm != nil {
+				mod := ""
+				if mm := agySwarmKVModRe.FindStringSubmatch(line); mm != nil {
+					mod = firstNonEmpty(mm[1], firstNonEmpty(mm[2], mm[3]))
+				}
+				add(strings.ToLower(nm[1]), mod, sm[1])
+				continue
+			}
+		}
+		// 2. Markdown / pipe-delimited table row: reviewer-1 | gemini-4-neon | waiting
+		if strings.Contains(line, "|") {
+			rawCells := strings.Split(strings.Trim(line, "|"), "|")
+			cells := make([]string, 0, len(rawCells))
+			for _, rc := range rawCells {
+				c := agySwarmCleanCell(rc)
+				if c != "" {
+					cells = append(cells, c)
+				}
+			}
+			if len(cells) >= 2 && agyValidSwarmWorker(cells[0]) {
+				stIdx := -1
+				stVal := ""
+				for idx := 1; idx < len(cells); idx++ {
+					if ns := agyNormSwarmState(cells[idx]); ns != "" {
+						stIdx = idx
+						stVal = ns
+						break
+					}
+				}
+				if stIdx > 0 {
+					mod := ""
+					for idx := 1; idx < len(cells); idx++ {
+						if idx == stIdx {
+							continue
+						}
+						if strings.Trim(cells[idx], "-: ") == "" {
+							continue
+						}
+						mod = cells[idx]
+						break
+					}
+					add(cells[0], mod, stVal)
+					continue
+				}
+			}
+		}
+		// 3. Bullet / colon line: - reviewer-1 (gemini-4-neon-high): working
+		if lm := agySwarmLineRe.FindStringSubmatch(line); lm != nil {
+			mod := firstNonEmpty(lm[2], firstNonEmpty(lm[3], firstNonEmpty(lm[5], lm[6])))
+			add(lm[1], mod, lm[4])
+		}
+	}
+	return members, title
 }
 
 // AgyPendingCandidate summarizes one pending tool call when a PLANNER_RESPONSE
@@ -3692,7 +4335,7 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, asks []As
 	case "TaskList":
 		cmd = "list"
 	case "CronCreate":
-		when := str("CronExpression", "cron_expression")
+		when := strings.TrimSpace(str("CronExpression", "cron_expression"))
 		if when == "" {
 			if sec := agyIntArg(args, "DurationSeconds", "duration_seconds"); sec > 0 {
 				when = fmt.Sprintf("%ds", sec)

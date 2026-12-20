@@ -643,3 +643,96 @@ func TestAgyRound2SubagentEdgeCases(t *testing.T) {
 		t.Fatalf("Round 4 DONE orphan GENERIC did not end bg task after Prepend: %+v", runs)
 	}
 }
+
+func TestAgyWave3ReviewClosure(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := func(off int) string { return now.Add(time.Duration(off) * time.Second).Format(time.RFC3339) }
+	parent := "77777777-1111-4222-8333-444444444444"
+
+	// P1-2a: Cross-chunk Prepend reconciles Cron MaxIterations across o + c
+	// without counting "Background command is still running after " heartbeats
+	// and without double-counting across 3 chunks.
+	o2 := NewAgy()
+	o2.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"CronExpression":"  */5 * * * *  ","MaxIterations":3,"Prompt":"Poll CI"}}]}`, ts(-300)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-c1\nTask Description: Cron: */5 * * * *, Prompt: Poll CI"}`, ts(-299), parent),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-c1 priority=MESSAGE_PRIORITY_HIGH content=Poll CI\n</SYSTEM_MESSAGE>"}`, ts(-200), ts(-200), parent),
+	}, "\n") + "\n"))
+	if len(o2.Running()) != 1 {
+		t.Fatalf("o2 cron should still be running after 1/3 triggers: %+v", o2.Running())
+	}
+
+	o1 := NewAgy()
+	o1.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-c1 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 30s:\n</SYSTEM_MESSAGE>"}`, ts(-150), ts(-150), parent),
+		fmt.Sprintf(`{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-c1 priority=MESSAGE_PRIORITY_HIGH content=Poll CI\n</SYSTEM_MESSAGE>"}`, ts(-120), ts(-120), parent),
+	}, "\n") + "\n"))
+
+	c := NewAgy()
+	c.Feed([]byte(fmt.Sprintf(`{"step_index":6,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-c1 priority=MESSAGE_PRIORITY_HIGH content=Poll CI\n</SYSTEM_MESSAGE>"}`+"\n", ts(-60), ts(-60), parent)))
+	c.Prepend(o1)
+	c.Prepend(o2)
+	if runs := c.Running(); len(runs) != 0 {
+		t.Fatalf("P1-2 cross-chunk cron reached 3/3 (1 in o2 + 1 in o1 + 1 in c), want 0 running, got %+v", runs)
+	}
+
+	// P1-2b: Prepend MUST preserve live IsDaemon cron in c.scheduled (not in Running),
+	// so future raw-prompt wakeups still emit EventScheduled (Loop: true).
+	od := NewAgy()
+	od.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"CronExpression":"*/10 * * * *","IsDaemon":true,"Prompt":"Heartbeat check"}}]}`, ts(-200)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-d1\nTask Description: Cron: */10 * * * *, Prompt: Heartbeat check"}`, ts(-199), parent),
+	}, "\n") + "\n"))
+	cd := NewAgy()
+	cd.Feed([]byte(fmt.Sprintf(`{"step_index":3,"source":"USER_INPUT","status":"DONE","created_at":%q,"content":"<USER_REQUEST>\nstatus?\n</USER_REQUEST>"}`+"\n", ts(-100))))
+	cd.Prepend(od)
+	if len(cd.Running()) != 0 {
+		t.Fatalf("daemon cron must not appear in Running(): %+v", cd.Running())
+	}
+	if _, _, ok := cd.resolveScheduledID(parent + "/task-d1"); !ok {
+		t.Fatalf("P1-2: Prepend dropped live IsDaemon cron from c.scheduled")
+	}
+	cd.Feed([]byte(fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-d1 priority=MESSAGE_PRIORITY_HIGH content=Heartbeat check\n</SYSTEM_MESSAGE>"}`+"\n", ts(-10), ts(-10), parent)))
+	entriesD := cd.Since(0)
+	lastEv := entriesD[len(entriesD)-1].Parts[0].Event
+	if lastEv == nil || lastEv.Kind != EventScheduled || !lastEv.Loop {
+		t.Fatalf("P1-2: daemon cron wakeup after Prepend = %+v, want EventScheduled(Loop=true)", lastEv)
+	}
+
+	// P1-3: Paired run_command containing "Task Description: Timer: 10s" MUST NOT be hijacked as schedule;
+	// Task Description must not cross newline; invalid Timer desc (total==0) must not match;
+	// "Background command is still running after " must not expire a one-shot timer.
+	ag3 := NewAgy()
+	ag3.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 60","toolSummary":"Fake timer cmd"}},{"name":"schedule","args":{"DurationSeconds":300,"Prompt":"Real timer"}}]}`, ts(-200)),
+		fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-cmd\nTask Description: Timer: 10s, Prompt: spoofed"}`, ts(-199), parent),
+		fmt.Sprintf(`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-tmr\nTask Description: Timer: 5m, Prompt: Real timer"}`, ts(-198), parent),
+		fmt.Sprintf(`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s/task-tmr priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 30s:\n</SYSTEM_MESSAGE>"}`, ts(-100), ts(-100), parent),
+	}, "\n") + "\n"))
+	if ag3.isScheduledID(parent + "/task-cmd") {
+		t.Fatalf("P1-3: paired run_command was hijacked as schedule by Task Description: Timer:")
+	}
+	if runs := ag3.Running(); len(runs) != 2 {
+		t.Fatalf("P1-3: both run_command and heartbeat-touched timer must remain running, got %+v", runs)
+	}
+	if _, desc, _ := agyParseBgStart("Tool is running as a background task with task id: t1\nTask Description:   \nTimer: 30s"); desc != "" {
+		t.Fatalf("P1-3: Task Description crossed newline and captured %q", desc)
+	}
+	if isS, _, _ := agyParseScheduleDesc("Timer: no duration here"); isS {
+		t.Fatalf("P1-3: agyParseScheduleDesc accepted zero-duration Timer")
+	}
+
+	// P1-4: swarm parser rejects prose "note: waiting for coordinator", filters
+	// stateless JSON model entries, and caps scan at 64 KiB.
+	if ms, _ := agyParseSwarmResult("note: waiting for coordinator\n- reviewer-1 (pro): working\n"); len(ms) != 1 || ms[0].Name != "reviewer-1" {
+		t.Fatalf("P1-4 swarm prose line leaked into members: %+v", ms)
+	}
+	modelsJSON := `[{"name":"gemini-4-neon","display":"Gemini 4 Neon"},{"name":"claude-opus","tier":"pro"}]`
+	if ms, _ := agyParseSwarmResult(modelsJSON); len(ms) != 0 {
+		t.Fatalf("P1-4 stateless models JSON misparsed as swarm members: %+v", ms)
+	}
+	hugeBody := strings.Repeat("x\n", 40000) + "\n- tail-worker (pro): waiting\n"
+	if ms, _ := agyParseSwarmResult(hugeBody); len(ms) != 0 {
+		t.Fatalf("P1-4 expected >64KiB body truncation to stop before tail-worker, got %+v", ms)
+	}
+}

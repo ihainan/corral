@@ -40,6 +40,8 @@ export default React
 const lucideStubUrl = `data:text/javascript;base64,${Buffer.from(
   `const React = globalThis.__TEST_REACT__
 export function Check() { return React.createElement('svg') }
+export function ChevronLeft() { return React.createElement('svg') }
+export function ChevronRight() { return React.createElement('svg') }
 `,
 ).toString('base64')}`
 

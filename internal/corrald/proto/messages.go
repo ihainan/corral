@@ -168,11 +168,17 @@ const (
 	// logs). Gateways only delegate call: directly to daemons advertising both
 	// FeatureCallIDSendGate and FeatureCallIDStrictGate.
 	FeatureCallIDStrictGate = "call_id_strict_gate"
+	// FeatureAgyPhase1 indicates the daemon implements Antigravity CLI Phase 1
+	// geometric input-box parsing (pane column width, dual-side divider
+	// normalization, modal/autocomplete rules, ASCII whitespace parity), two-stage
+	// non-interrupting draft clearing (agy_clear_draft), and shell-mode (!) /
+	// search-mode (:) Enter guards on afree:, abox:, and amode gates.
+	FeatureAgyPhase1 = "agy_phase1_box"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

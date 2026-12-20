@@ -109,6 +109,10 @@ func claudeScreenAsks(plain string) bool {
 // terminal blocker (unsent draft, subagent/other view, picker, waiting dialog,
 // or missing input box) or is clear for chat sending (Code == "").
 func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker {
+	return inspectScreenBlockerWithCols(agent, ansiScreen, waiting, 0)
+}
+
+func inspectScreenBlockerWithCols(agent, ansiScreen string, waiting bool, paneCols int) screenBlocker {
 	if agent == "" {
 		agent = "claude"
 	}
@@ -168,15 +172,15 @@ func inspectScreenBlocker(agent, ansiScreen string, waiting bool) screenBlocker 
 		return screenBlocker{Code: "no_input"}
 
 	case "agy":
-		switch err := agyIdleInputColor(norm); {
-		case err == nil:
+		switch err := agyIdleInputColorWithCols(norm, paneCols); {
+		case err == nil, errors.Is(err, errAgyModePrompt):
 			if waiting {
 				return screenBlocker{Code: "agent_waiting"}
 			}
 			return screenBlocker{}
 		case errors.Is(err, errDraft):
-			if d, ok := agyDraftText(norm); ok {
-				if dig, hasBox := agyBoxDigest([]byte(norm)); hasBox && dig != "" {
+			if d, ok := agyDraftTextWithCols(norm, paneCols); ok {
+				if dig, hasBox := agyBoxDigestWithCols([]byte(norm), paneCols); hasBox && dig != "" {
 					return screenBlocker{Code: "draft", Draft: clip(d, 200), Digest: dig}
 				}
 			}
@@ -262,7 +266,12 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
 	}
-	scr := strings.ReplaceAll(strings.ReplaceAll(string(res.Out), "\x00", ""), "\r", "")
+	rawOut := res.Out
+	paneCols := 0
+	if agent == "agy" {
+		rawOut, paneCols = s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
+	}
+	scr := strings.ReplaceAll(strings.ReplaceAll(string(rawOut), "\x00", ""), "\r", "")
 	plain := panelSGR.ReplaceAllString(scr, "")
 
 	var gate string
@@ -321,9 +330,12 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		gate = "cscreen:" + curDigest
 
 	case "agy":
-		d, ok := agyDraftText(scr)
+		if paneCols < 12 {
+			paneCols = s.agyPaneCols(sess, pane)
+		}
+		d, ok := agyDraftTextWithCols(scr, paneCols)
 		if !ok {
-			if agyIdleInputColor(scr) == nil {
+			if err := agyIdleInputColorWithCols(scr, paneCols); err == nil || errors.Is(err, errAgyModePrompt) {
 				*outcome, *reason = "refused", "draft_gone"
 				writeError(w, http.StatusConflict, "draft_gone", "the terminal input box is already empty")
 				return
@@ -332,7 +344,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before acting")
 			return
 		}
-		curDigest, hasBox := agyBoxDigest([]byte(scr))
+		curDigest, hasBox := agyBoxDigestWithCols([]byte(scr), paneCols)
 		if !hasBox || curDigest == "" || curDigest != wantDigest {
 			*outcome, *reason = "refused", "screen_changed"
 			extra := map[string]any{"draft": clip(d, 200)}
@@ -352,14 +364,18 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 
 	keys := []string{"enter"}
 	if action == "clear" {
-		keys = []string{"ctrl+c"}
-	}
-	if sess.CurrentPersistence() == "tmux" {
-		if action == "clear" {
+		if agent == "agy" {
+			// agy 1.6.1 does NOT clear drafts on Ctrl+C (Ctrl+C twice exits the
+			// process) and bare Esc interrupts running turns; use the atomic
+			// host-side two-stage non-interrupting clear protocol instead.
+			keys = []string{"agy_clear_draft"}
+		} else if sess.CurrentPersistence() == "tmux" {
 			keys = []string{"C-c"}
 		} else {
-			keys = []string{"Enter"}
+			keys = []string{"ctrl+c"}
 		}
+	} else if sess.CurrentPersistence() == "tmux" {
+		keys = []string{"Enter"}
 	}
 
 	held.Add(1)

@@ -1009,3 +1009,220 @@ func TestAgyEffortOfModelExtraAndNone(t *testing.T) {
 		}
 	}
 }
+
+func TestAgyScheduleRawPromptTriggerPrependOverdueAndCron(t *testing.T) {
+	base := time.Date(2026, 12, 19, 14, 35, 54, 0, time.UTC)
+	ts := func(off int) string { return base.Add(time.Duration(off) * time.Second).Format(time.RFC3339) }
+	convID := "95fae6e9-21c6-44dc-8ca8-ff0595a0c761"
+	taskID := convID + "/task-2598"
+	prompt := "Check buildq status and log tail for gate 20261219-143132.993-mh-gate-6eb1473d, then run live modelhub-test dual-track E2E acceptance."
+
+	// 1. Real agy 1.6.1 one-shot timer: DurationSeconds:"150" + GENERIC "Task Description: Timer: 2m 30s, Prompt: ..."
+	//    followed 152s later by raw prompt SYSTEM_MESSAGE without any "Scheduled timer ... has expired" prefix.
+	ag := NewAgy()
+	ag.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":2597,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":"150","Prompt":%q}}]}`, ts(0), fmt.Sprintf("%q", prompt)),
+		fmt.Sprintf(`{"step_index":2598,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s\nTask Description: Timer: 2m 30s, Prompt: %s"}`, ts(1), taskID, prompt),
+		fmt.Sprintf(`{"step_index":2599,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"Waiting 150s."}`, ts(2)),
+	}, "\n") + "\n"))
+	if runs := ag.Running(); len(runs) != 1 || runs[0].ID != taskID {
+		t.Fatalf("before raw trigger: Running() = %+v, want [%s]", runs, taskID)
+	}
+	rev := ag.Rev()
+	ag.Feed([]byte(fmt.Sprintf(`{"step_index":2600,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=%s\n</SYSTEM_MESSAGE>"}`, ts(152), ts(152), taskID, prompt) + "\n"))
+	if runs := ag.Running(); len(runs) != 0 {
+		t.Fatalf("after raw prompt trigger: timer stuck in Running(): %+v", runs)
+	}
+	if ended := EndedCmds(ag); len(ended) != 0 {
+		t.Fatalf("one-shot timer wrongly added to EndedCmds(): %+v", ended)
+	}
+	if ag.Status() != "busy" {
+		t.Fatalf("Status() after raw timer trigger = %q, want busy", ag.Status())
+	}
+	got := ag.Since(rev)
+	if len(got) != 1 || len(got[0].Parts) != 1 || got[0].Parts[0].Event == nil {
+		t.Fatalf("expected single EventScheduled entry, got %+v", got)
+	}
+	ev := got[0].Parts[0].Event
+	if ev.Kind != EventScheduled || ev.Loop || !strings.Contains(ev.Text, "Check buildq status") {
+		t.Fatalf("unexpected scheduled event: %+v", ev)
+	}
+
+	// 2. Cross-chunk Prepend: older chunk starts task-2598, newer chunk sees raw prompt trigger from sender=task-2598.
+	older := NewAgy()
+	older.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":2597,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":"150","Prompt":%q}}]}`, ts(0), prompt),
+		fmt.Sprintf(`{"step_index":2598,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s\nTask Description: Timer: 2m 30s, Prompt: %s"}`, ts(1), taskID, prompt),
+	}, "\n") + "\n"))
+	newer := NewAgy()
+	newer.Feed([]byte(fmt.Sprintf(`{"step_index":2600,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=%s\n</SYSTEM_MESSAGE>"}`, ts(152), ts(152), taskID, prompt) + "\n"))
+	newer.Prepend(older)
+	if runs := newer.Running(); len(runs) != 0 {
+		t.Fatalf("Prepend resurrected fired one-shot timer: %+v", runs)
+	}
+	if ended := EndedCmds(newer); len(ended) != 0 {
+		t.Fatalf("Prepend put fired one-shot timer into EndedCmds(): %+v", ended)
+	}
+
+	// 3. Orphan GENERIC Timer: 2m 30s + overdue fallback:
+	//    (a) Log timestamp advances past duration (150s) + 90s -> expires automatically.
+	orphanLog := NewAgy()
+	orphanLog.Feed([]byte(fmt.Sprintf(`{"step_index":10,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-10\nTask Description: Timer: 2m 30s, Prompt: Check build"}`, ts(0), convID) + "\n"))
+	if runs := orphanLog.Running(); len(runs) != 1 || runs[0].ID != convID+"/task-10" {
+		t.Fatalf("orphan timer should be active initially: %+v", runs)
+	}
+	// Still alive at +200s (< 150 + 90 = 240s).
+	orphanLog.Feed([]byte(fmt.Sprintf(`{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"still waiting"}`, ts(200)) + "\n"))
+	if runs := orphanLog.Running(); len(runs) != 1 {
+		t.Fatalf("orphan timer expired prematurely at +200s: %+v", runs)
+	}
+	// Expires at +245s (>= 150 + 90 = 240s).
+	orphanLog.Feed([]byte(fmt.Sprintf(`{"step_index":12,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"much later"}`, ts(245)) + "\n"))
+	if runs := orphanLog.Running(); len(runs) != 0 {
+		t.Fatalf("overdue orphan timer not dropped after log time +245s: %+v", runs)
+	}
+
+	//    (b) Live QueueSince session wall-clock fallback past duration (150s) + 120s without newer log rows.
+	liveClock := NewAgy()
+	liveClock.QueueSince(base.Add(-10 * time.Second).UnixMilli())
+	liveClock.nowFn = func() time.Time { return base.Add(200 * time.Second) }
+	liveClock.Feed([]byte(fmt.Sprintf(`{"step_index":10,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-11\nTask Description: Timer: 2m 30s, Prompt: Watch"}`, ts(0), convID) + "\n"))
+	if runs := liveClock.Running(); len(runs) != 1 || runs[0].ID != convID+"/task-11" {
+		t.Fatalf("live timer should stay active at wall +200s (< 270s): %+v", runs)
+	}
+	liveClock.nowFn = func() time.Time { return base.Add(275 * time.Second) }
+	if runs := liveClock.Running(); len(runs) != 0 {
+		t.Fatalf("live timer should expire at wall +275s (>= 270s): %+v", runs)
+	}
+
+	//    (c) Orphan GENERIC paired via Prepend with older PLANNER_RESPONSE updates idempotently without duplicating runOrder.
+	preOld := NewAgy()
+	preOld.Feed([]byte(fmt.Sprintf(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"DurationSeconds":"150","TimerCondition":"never","Prompt":"Wait"}}]}`, ts(0)) + "\n"))
+	preNew := NewAgy()
+	preNew.Feed([]byte(fmt.Sprintf(`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s/task-2\nTask Description: Timer: 2m 30s, Prompt: Wait"}`, ts(1), convID) + "\n"))
+	preNew.Prepend(preOld)
+	if runs := preNew.Running(); len(runs) != 1 || runs[0].ID != convID+"/task-2" {
+		t.Fatalf("orphan + Prepend duplicated or dropped timer: %+v", runs)
+	}
+
+	// 4. Cron raw prompt trigger (no "Cron schedule triggered" prefix) ends after reaching MaxIterations=2.
+	cronAg := NewAgy()
+	cronID := convID + "/task-300"
+	cronAg.Feed([]byte(strings.Join([]string{
+		fmt.Sprintf(`{"step_index":299,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"tool_calls":[{"name":"schedule","args":{"CronExpression":"*/5 * * * *","MaxIterations":2,"Prompt":"Check CI"}}]}`, ts(0)),
+		fmt.Sprintf(`{"step_index":300,"source":"SYSTEM","type":"GENERIC","status":"RUNNING","created_at":%q,"content":"Tool is running as a background task with task id: %s\nTask Description: Cron: */5 * * * *, Prompt: Check CI"}`, ts(1), cronID),
+	}, "\n") + "\n"))
+	rev = cronAg.Rev()
+	cronAg.Feed([]byte(fmt.Sprintf(`{"step_index":301,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=Check CI\n</SYSTEM_MESSAGE>"}`, ts(300), ts(300), cronID) + "\n"))
+	if runs := cronAg.Running(); len(runs) != 1 || runs[0].ID != cronID {
+		t.Fatalf("cron should stay alive after raw prompt iter 1/2: %+v", runs)
+	}
+	if entries := cronAg.Since(rev); len(entries) != 1 || entries[0].Parts[0].Event == nil || entries[0].Parts[0].Event.Kind != EventScheduled || !entries[0].Parts[0].Event.Loop {
+		t.Fatalf("cron raw trigger iter 1 event = %+v", entries)
+	}
+	cronAg.Feed([]byte(fmt.Sprintf(`{"step_index":302,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":%q,"content":"<SYSTEM_MESSAGE>\n[Message] timestamp=%s sender=%s priority=MESSAGE_PRIORITY_HIGH content=Check CI\n</SYSTEM_MESSAGE>"}`, ts(600), ts(600), cronID) + "\n"))
+	if runs := cronAg.Running(); len(runs) != 0 {
+		t.Fatalf("cron should end after raw prompt iter 2/2: %+v", runs)
+	}
+	if ended := EndedCmds(cronAg); len(ended) != 0 {
+		t.Fatalf("cron wrongly added to EndedCmds(): %+v", ended)
+	}
+
+	// 5. Duration parsing edge cases (hours, minutes, seconds, cron).
+	for _, tc := range []struct {
+		desc       string
+		wantSched  bool
+		wantCron   bool
+		wantDurSec int
+	}{
+		{"Timer: 2m 30s, Prompt: check in 5m", true, false, 150},
+		{"timer: 1h 5m 10s", true, false, 3910},
+		{"Timer: 45s", true, false, 45},
+		{"Cron: */5 * * * *, Prompt: poll", true, true, 0},
+		{"Build project", false, false, 0},
+	} {
+		isS, isC, dur := agyParseScheduleDesc(tc.desc)
+		if isS != tc.wantSched || isC != tc.wantCron || dur != tc.wantDurSec {
+			t.Fatalf("agyParseScheduleDesc(%q) = (%v,%v,%d), want (%v,%v,%d)", tc.desc, isS, isC, dur, tc.wantSched, tc.wantCron, tc.wantDurSec)
+		}
+	}
+}
+
+func TestAgySwarmToolParsing(t *testing.T) {
+	ag := NewAgy()
+	jsonStatus := `{"title":"Release Audit","members":[{"name":"coordinator","model":"gemini-4-neon-high","state":"working"},{"name":"reviewer-1","model":"gemini-4-neon","state":"waiting"},{"name":"reviewer-2","model":"gemini-4-neon","state":"stopped"}]}`
+	textStatus := "Title: Text Swarm\nThe coordinator is waiting for user approval.\n- reviewer-1 (gemini-4-neon-high): working\nreviewer-2 | gemini-4-neon | waiting\nname=worker-3 model=pro state=killed\n"
+	ag.Feed([]byte(strings.Join([]string{
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-20T01:00:00Z","tool_calls":[` +
+			`{"name":"swarm","args":{"action":"add","name":"reviewer","n":3,"tasks":["auth","billing","search"],"workspace":"share","model":"gemini-4-neon-high","fork":"coordinator","brief":"Audit each module for regressions."}},` +
+			`{"name":"swarm","args":{"action":"title","title":"Release Audit"}},` +
+			`{"name":"swarm","args":{"action":"model","name":"reviewer-1","model":"pro"}},` +
+			`{"name":"swarm","args":{"action":"kill","name":"reviewer-2"}},` +
+			`{"name":"swarm","args":{"action":"status"}},` +
+			`{"name":"swarm","args":{"action":"status"}}` +
+			`]}`,
+		`{"step_index":2,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-20T01:00:01Z","content":"Added reviewer-1, reviewer-2, reviewer-3"}`,
+		`{"step_index":3,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-20T01:00:02Z","content":"Title updated"}`,
+		`{"step_index":4,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-20T01:00:03Z","content":"Model switched"}`,
+		`{"step_index":5,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-20T01:00:04Z","content":"Killed reviewer-2"}`,
+		fmt.Sprintf(`{"step_index":6,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-20T01:00:05Z","content":%q}`, jsonStatus),
+		fmt.Sprintf(`{"step_index":7,"source":"SYSTEM","type":"GENERIC","status":"DONE","created_at":"2026-12-20T01:00:06Z","content":%q}`, textStatus),
+	}, "\n") + "\n"))
+
+	entries := ag.Since(0)
+	if len(entries) != 1 || len(entries[0].Parts) != 6 {
+		t.Fatalf("expected 1 entry with 6 swarm tool parts, got %+v", entries)
+	}
+	parts := entries[0].Parts
+
+	// 1. add
+	tAdd := parts[0].Tool
+	if tAdd == nil || tAdd.Swarm == nil {
+		t.Fatalf("add tool missing Swarm: %+v", tAdd)
+	}
+	if tAdd.Detail != "add reviewer ×3" || tAdd.Swarm.Action != "add" || tAdd.Swarm.Name != "reviewer" || tAdd.Swarm.Count != 3 ||
+		tAdd.Swarm.Workspace != "share" || tAdd.Swarm.Model != "gemini-4-neon-high" || tAdd.Swarm.Fork != "coordinator" ||
+		len(tAdd.Swarm.Tasks) != 3 || tAdd.Swarm.Brief != "Audit each module for regressions." {
+		t.Fatalf("unexpected add swarm tool: detail=%q swarm=%+v", tAdd.Detail, tAdd.Swarm)
+	}
+
+	// 2. title
+	tTitle := parts[1].Tool
+	if tTitle.Detail != "title: Release Audit" || tTitle.Swarm == nil || tTitle.Swarm.Title != "Release Audit" {
+		t.Fatalf("unexpected title swarm tool: detail=%q swarm=%+v", tTitle.Detail, tTitle.Swarm)
+	}
+
+	// 3. model
+	tModel := parts[2].Tool
+	if tModel.Detail != "model reviewer-1 → pro" || tModel.Swarm == nil || tModel.Swarm.Model != "pro" {
+		t.Fatalf("unexpected model swarm tool: detail=%q swarm=%+v", tModel.Detail, tModel.Swarm)
+	}
+
+	// 4. kill
+	tKill := parts[3].Tool
+	if tKill.Detail != "kill reviewer-2" || tKill.Swarm == nil || tKill.Swarm.Action != "kill" || tKill.Swarm.Name != "reviewer-2" {
+		t.Fatalf("unexpected kill swarm tool: detail=%q swarm=%+v", tKill.Detail, tKill.Swarm)
+	}
+
+	// 5. status (JSON)
+	tJSON := parts[4].Tool
+	if tJSON.Swarm == nil || tJSON.Swarm.Title != "Release Audit" || len(tJSON.Swarm.Members) != 3 {
+		t.Fatalf("unexpected JSON status swarm: %+v", tJSON.Swarm)
+	}
+	if tJSON.Swarm.Members[0].Name != "coordinator" || tJSON.Swarm.Members[0].State != "working" ||
+		tJSON.Swarm.Members[1].Name != "reviewer-1" || tJSON.Swarm.Members[1].State != "waiting" ||
+		tJSON.Swarm.Members[2].Name != "reviewer-2" || tJSON.Swarm.Members[2].State != "stopped" {
+		t.Fatalf("unexpected JSON status members: %+v", tJSON.Swarm.Members)
+	}
+
+	// 6. status (text / markdown table / key-value, ignoring English prose)
+	tText := parts[5].Tool
+	if tText.Swarm == nil || tText.Swarm.Title != "Text Swarm" || len(tText.Swarm.Members) != 3 {
+		t.Fatalf("unexpected text status swarm: %+v", tText.Swarm)
+	}
+	if tText.Swarm.Members[0] != (SwarmMember{Name: "reviewer-1", Model: "gemini-4-neon-high", State: "working"}) ||
+		tText.Swarm.Members[1] != (SwarmMember{Name: "reviewer-2", Model: "gemini-4-neon", State: "waiting"}) ||
+		tText.Swarm.Members[2] != (SwarmMember{Name: "worker-3", Model: "pro", State: "killed"}) {
+		t.Fatalf("unexpected text status members: %+v", tText.Swarm.Members)
+	}
+}

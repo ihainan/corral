@@ -1329,7 +1329,8 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 		if err != nil {
 			return "", false
 		}
-		return string(res.Out), true
+		clean, _ := s.unwrapAndNoteAgyScreen(sess, b.Pane, res.Out)
+		return string(clean), true
 	case "codex", "devin", "opencode":
 		res, err := sshx.Exec(ctx, sess.Client(), convoColorScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {

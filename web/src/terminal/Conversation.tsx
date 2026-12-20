@@ -62,6 +62,7 @@ import { computeCompactStripsBudget, hasVisibleTasks, shouldCompactDockStrips } 
 import { ShowTerminal } from './showTerminal'
 import { FileTypeIcon } from './fileIcons'
 import { categoryIcon, stepIcon, taskIcon, ThinkIcon, WorkIcon } from './stepIcons'
+import { shouldShowSwarmCard, SwarmCard } from './SwarmCard'
 import { deduplicateToolCalls, taskEventMeta, toolObjectIsCode, type FoldStepSummary } from './stepFormat'
 import { computeFolds } from './convoFolds'
 import { BgTasksList, SessionCard, type CardActs, type CardData } from './sessionCard'
@@ -479,6 +480,7 @@ export function ConversationView({
   forkWhole,
   onRewindAt,
   rewindIdle,
+  rewindPanel,
   onDraft,
   compacting,
   goal,
@@ -548,8 +550,9 @@ export function ConversationView({
   files?: FileActs // (its session live: a file it names can be shown, fetched, looked at)
   forkWhole?: boolean // (all of it can be forked now: its turn over and nothing of it running, as the list says)
   onForkAt?: (at: string | undefined) => void // (a copy of it up to the end of a turn can be started: cut before at, the next message typed; none, all of it)
-  rewindIdle?: boolean // (Claude Code is idle: rewind can be triggered now)
-  onRewindAt?: (entry: ConvoEntry, text: string) => void // (Claude Code in-place rewind to before this user message)
+  rewindIdle?: boolean // (agent is idle: rewind can be triggered now)
+  rewindPanel?: boolean // (true for Antigravity: opens interactive /rewind picker panel instead of direct message rewind)
+  onRewindAt?: (entry: ConvoEntry, text: string) => void // (in-place rewind to before this user message, or open /rewind picker)
   onDraft?: (text: string) => void // (words put in its composer, not sent: the session card's requests of the agent)
   compacting?: boolean // (its screen says it compacts the conversation: its log silent till done)
   goal?: string // (a Codex's goal, as its footer last said it: "Pursuing goal (141K / 200K)")
@@ -2643,8 +2646,8 @@ export function ConversationView({
   }, [onForkAt, atRest])
   const rewindAt = useMemo(() => {
     if (!onRewindAt) return undefined
-    return { idle: !!rewindIdle, go: onRewindAt }
-  }, [onRewindAt, rewindIdle])
+    return { idle: !!rewindIdle, go: onRewindAt, panel: !!rewindPanel }
+  }, [onRewindAt, rewindIdle, rewindPanel])
   const quotaOf: QuotaOf | undefined =
     convo.status === 'ready' && convo.meta
       ? convo.bind?.agent === 'codex'
@@ -9660,7 +9663,7 @@ const CopyOf = createContext<((s: string) => void) | undefined>(undefined)
 // (A copy of the conversation up to the end of one of the person's turns, where one can be started.)
 const ForkAtOf = createContext<{ go: (e: ConvoEntry) => void; can: (e: ConvoEntry) => boolean } | undefined>(undefined)
 // (Claude Code in-place rewind to before a user message.)
-const RewindAtOf = createContext<{ idle: boolean; go: (e: ConvoEntry, text: string) => void } | undefined>(undefined)
+const RewindAtOf = createContext<{ idle: boolean; go: (e: ConvoEntry, text: string) => void; panel?: boolean } | undefined>(undefined)
 type ExpandLevel = 0 | 1 | 2
 const OpenAllOf = createContext<ExpandLevel>(0)
 const ClaudeBangOf = createContext<boolean>(false)
@@ -10413,7 +10416,7 @@ function BangUserTurn({ e, bang, onCopy }: { e: ConvoEntry; bang: BangCardData; 
     <MetaActs
       copy={text ? () => onCopy(text) : undefined}
       fork={forkAt && !e.mid && !e.gone && e.id && forkAt.can(e) ? () => forkAt.go(e) : undefined}
-      rewind={rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, onSelect: () => rewindAt.go(e, text) } : undefined}
+      rewind={rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined}
     />
   )
   return (
@@ -10514,7 +10517,7 @@ function UserTurn({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void })
         <MetaActs
           copy={text ? () => onCopy(text) : undefined}
           fork={forkAt && !e.mid && !e.gone && e.id && forkAt.can(e) ? () => forkAt.go(e) : undefined}
-          rewind={rewindAt && !e.mid && !e.gone && !e.no_rewind && e.id && (text.trim() || images > 0) ? { disabled: !rewindAt.idle, onSelect: () => rewindAt.go(e, text) } : undefined}
+          rewind={rewindAt && !e.mid && !e.gone && !e.no_rewind && e.id && (text.trim() || images > 0) ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined}
         />
       </div>
     </div>
@@ -10524,8 +10527,18 @@ function UserTurn({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void })
 // What can be done with a message, after its time: words where a pointer
 // hovers (shown as it does, see terminal.css); behind a "···" on a touch
 // screen, so they take no line of their own under every message.
-function MetaActs({ copy, fork, rewind }: { copy?: () => void; fork?: () => void; rewind?: { disabled: boolean; onSelect: () => void } }) {
+function MetaActs({ copy, fork, rewind }: { copy?: () => void; fork?: () => void; rewind?: { disabled: boolean; panel?: boolean; onSelect: () => void } }) {
   if (!copy && !fork && !rewind) return null
+  const rewindLabel = rewind?.panel ? t('rewind.openPanel') : t('rewind.at')
+  const rewindHint = rewind
+    ? rewind.panel
+      ? rewind.disabled
+        ? t('rewind.openPanelOnlyIdle')
+        : t('rewind.openPanelHint')
+      : rewind.disabled
+        ? t('rewind.onlyIdle')
+        : t('rewind.atHint')
+    : ''
   return (
     <>
       <span className="convo-meta-acts">
@@ -10544,12 +10557,12 @@ function MetaActs({ copy, fork, rewind }: { copy?: () => void; fork?: () => void
             type="button"
             className="link-btn"
             aria-disabled={rewind.disabled || undefined}
-            title={rewind.disabled ? t('rewind.onlyIdle') : t('rewind.atHint')}
+            title={rewindHint}
             onClick={() => {
               if (!rewind.disabled) rewind.onSelect()
             }}
           >
-            {t('rewind.at')}
+            {rewindLabel}
           </button>
         )}
       </span>
@@ -10558,7 +10571,7 @@ function MetaActs({ copy, fork, rewind }: { copy?: () => void; fork?: () => void
         items={() => [
           copy ? { label: t('common.copy'), icon: <Copy size={16} />, onSelect: copy } : null,
           fork ? { label: t('fork.at'), icon: <GitBranch size={16} />, hint: t('fork.atHint'), onSelect: fork } : null,
-          rewind ? { label: t('rewind.at'), icon: <RotateCcw size={16} />, hint: rewind.disabled ? t('rewind.onlyIdle') : t('rewind.atHint'), disabled: rewind.disabled, onSelect: rewind.onSelect } : null,
+          rewind ? { label: rewindLabel, icon: <RotateCcw size={16} />, hint: rewindHint, disabled: rewind.disabled, onSelect: rewind.onSelect } : null,
         ]}
         button={(open, toggle) => (
           <button type="button" className="convo-meta-more" aria-expanded={open} aria-haspopup="menu" onClick={toggle} aria-label={t('common.more')}>
@@ -11865,6 +11878,7 @@ function ToolRow({
           onCopy={onCopy}
         />
       )}
+      {shouldShowSwarmCard(tool.swarm) && <SwarmCard swarm={tool.swarm} />}
       {open && (
         <div className="convo-step-body">
           {(cat === 'read' || (cat === 'edit' && !isArtifact)) && !!d && !d.includes('\n') && <FileCard path={d} onCopy={onCopy} />}

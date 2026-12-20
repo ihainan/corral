@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
@@ -672,71 +671,184 @@ func ocBoxDigest(ocs string) (string, bool) {
 }
 
 const (
-	agyCanonicalTopRule  = "────────────"
-	agyBoxMaxHeight      = 88
-	agyBoxMaxFooterLines = 16
+	agyCanonicalTopRule        = "────────────"
+	agyBoxMaxHeight            = 88
+	agyClearDraftMaxLines      = 256
+	agyBoxMaxFooterLines       = 8
+	agyBoxMaxAutocompleteLines = 20
+	agyBoxMaxFooterScan        = 24
+	agyBoxMaxShifts            = 2
 )
 
 var (
-	agyContextDividerRe   = regexp.MustCompile(`^─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
-	agyAuxMoreLinesRe     = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
-	agyAuxAttachRe        = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
-	agyAuxInterruptedRe   = regexp.MustCompile(`^[ \t]*⎿[ \t]+Interrupted(?:[ \t·]|$)`)
-	agyFooterOptionLineRe = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]`)
-	agyQuestionHeaderRe   = regexp.MustCompile(`(?im)^[ \t]*Question[ \t]+\d+/\d+`)
-	agyActiveItemRowRe    = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\))[ \t]*$)`)
-	agyActiveSummaryRe    = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\))(?:[^a-z0-9_]|$)`)
-	agyFooterStatusRe     = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)(?:[ \t]|$)|^[ \t]*(?:auto|plan|accept-edits|default)[ \t]+·[ \t]+|[ \t]{2,}(?:auto|plan|accept-edits)[ \t]+·[ \t]+|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$))`)
+	agyContextDividerRe         = regexp.MustCompile(`^─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+	agyContextDividerCtxFirstRe = regexp.MustCompile(`^─{2,}[ \t]+ctx[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?[ \t]+─{2,}[ \t]*$`)
+	agyAuxMoreLinesRe           = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
+	agyFoldedMoreLinesRe        = regexp.MustCompile(`^[ \t]*[↑↓][ \t]+([0-9]+)[ \t]+more[ \t]+lines?[ \t]*$`)
+	agyAuxAttachRe              = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
+	agyAuxInterruptedRe         = regexp.MustCompile(`^[ \t]*⎿[ \t]+(?:Interrupted|Compaction cancelled)(?:[ \t·]|$)`)
+	agyCol0ChevronRe            = regexp.MustCompile(`^[>!:](?:[ \t]|$)`)
+	agyFooterOptionLineRe       = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]`)
+	agyFooterCheckboxLineRe     = regexp.MustCompile(`^[ \t]*\[[ xX✓]\][ \t]`)
+	agyCol0AssistantRe          = regexp.MustCompile(`^●[ \t]`)
+	agyQuestionHeaderRe         = regexp.MustCompile(`(?im)^[ \t]*Question[ \t]+\d+/\d+`)
 )
 
-var agyFooterForbiddenPhrases = []string{
+var agyModalHardPhrases = []string{
 	"requesting permission",
 	"allow once",
 	"allow always",
-	"deny",
+	"allow sandbox bypass",
+	"accept this file edit?",
+	"allow creation of this file?",
+	"allow access to this file?",
+	"allow administrator elevation?",
+	"grant requested permission?",
 	"run this command?",
 	"do you trust",
 	"do you want to",
 	"enter confirm",
 	"esc skip",
-	"esc back",
-	"esc to close",
-	"esc close",
-	"↑/↓",
 	"tab amend",
 	"ctrl+g edit/expand",
 	"ctrl+r review",
+	"scroll full command",
+	"your answer:",
+	"submit all",
 }
 
-func isAgyRule(s string) bool {
-	t := strings.TrimRight(s, " \t")
-	if len(t) < 36 { // 12 × "─" (3 UTF-8 bytes each), column-0 only (no leading spaces)
-		return false
+var agyPickerClosePhrases = []string{
+	"esc to close",
+	"esc close",
+	"esc back",
+}
+
+func isAgyASCIISpace(r rune) bool {
+	return r == ' ' || r == '\t'
+}
+
+func trimAgyASCIISpace(s string) string {
+	return strings.Trim(s, " \t")
+}
+
+func trimRightAgyASCIISpace(s string) string {
+	return strings.TrimRight(s, " \t")
+}
+
+func agyRuneDisplayWidth(r rune) int {
+	if r < 0x20 || r == 0x7f {
+		return -1
 	}
-	return strings.ReplaceAll(t, "─", "") == ""
+	if (r >= 0x0300 && r <= 0x036F) ||
+		(r >= 0x200B && r <= 0x200D) ||
+		(r >= 0xFE00 && r <= 0xFE0F) {
+		return 0
+	}
+	if r >= 0x10000 {
+		return 2
+	}
+	if (r >= 0x1100 && r <= 0x115F) ||
+		(r >= 0x2329 && r <= 0x232A) ||
+		(r >= 0x2E80 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6F) ||
+		(r >= 0xFF00 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) {
+		return 2
+	}
+	if (r >= 0x231A && r <= 0x231B) ||
+		(r >= 0x23E9 && r <= 0x23EC) ||
+		r == 0x23F0 || r == 0x23F3 ||
+		(r >= 0x25FD && r <= 0x25FE) ||
+		(r >= 0x2614 && r <= 0x2615) ||
+		(r >= 0x2648 && r <= 0x2653) ||
+		r == 0x267F || r == 0x2693 || r == 0x26A1 ||
+		(r >= 0x26AA && r <= 0x26AB) ||
+		(r >= 0x26BD && r <= 0x26BE) ||
+		(r >= 0x26C4 && r <= 0x26C5) ||
+		r == 0x26CE || r == 0x26D4 || r == 0x26EA ||
+		(r >= 0x26F2 && r <= 0x26F3) ||
+		r == 0x26F5 || r == 0x26FA || r == 0x26FD ||
+		r == 0x2705 ||
+		(r >= 0x270A && r <= 0x270B) ||
+		r == 0x2728 ||
+		r == 0x274C || r == 0x274E ||
+		(r >= 0x2753 && r <= 0x2755) ||
+		r == 0x2757 ||
+		(r >= 0x2795 && r <= 0x2797) ||
+		r == 0x27B0 || r == 0x27BF ||
+		(r >= 0x2B1B && r <= 0x2B1C) ||
+		r == 0x2B50 || r == 0x2B55 {
+		return 2
+	}
+	return 1
+}
+
+func agyDividerMetrics(line string) (width, dashes int, ok bool) {
+	if line == "" {
+		return 0, 0, false
+	}
+	for _, r := range line {
+		cw := agyRuneDisplayWidth(r)
+		if cw < 0 {
+			return 0, 0, false
+		}
+		if r == '─' {
+			dashes++
+		}
+		width += cw
+	}
+	return width, dashes, true
+}
+
+func isAgyPlainRule(s string) bool {
+	t := trimRightAgyASCIISpace(s)
+	w, d, ok := agyDividerMetrics(t)
+	return ok && w == d && d >= 12
 }
 
 func isAgyContextDivider(s string) bool {
-	return agyContextDividerRe.MatchString(s)
+	return agyContextDividerRe.MatchString(s) || agyContextDividerCtxFirstRe.MatchString(s)
 }
 
-func isAgyTopRule(s string) bool {
-	return isAgyRule(s) || isAgyContextDivider(s)
+func isAgyThemedDivider(s string) bool {
+	t := trimRightAgyASCIISpace(s)
+	if !strings.HasPrefix(t, "──") || !strings.HasSuffix(t, "──") {
+		return false
+	}
+	w, d, ok := agyDividerMetrics(t)
+	if !ok || w < 12 {
+		return false
+	}
+	return d >= (w*60)/100
+}
+
+func isAgyDivider(s string) bool {
+	return isAgyPlainRule(s) || isAgyContextDivider(s) || isAgyThemedDivider(s)
 }
 
 func isAgyBoxAuxHeader(s string) bool {
-	if strings.TrimSpace(s) == "" {
+	if trimAgyASCIISpace(s) == "" {
 		return true
 	}
 	return agyAuxMoreLinesRe.MatchString(s) || agyAuxAttachRe.MatchString(s) || agyAuxInterruptedRe.MatchString(s)
 }
 
-func isAgyFooterForbidden(s string) bool {
-	if agyFooterOptionLineRe.MatchString(s) || agyQuestionHeaderRe.MatchString(s) {
+func agyHasCol0Chevron(s string) bool {
+	return agyCol0ChevronRe.MatchString(s)
+}
+
+func isAgyModalHardLine(s string) bool {
+	if agyCol0AssistantRe.MatchString(s) ||
+		agyFooterOptionLineRe.MatchString(s) ||
+		agyFooterCheckboxLineRe.MatchString(s) ||
+		agyQuestionHeaderRe.MatchString(s) {
 		return true
 	}
 	low := strings.ToLower(s)
-	for _, p := range agyFooterForbiddenPhrases {
+	for _, p := range agyModalHardPhrases {
 		if strings.Contains(low, p) {
 			return true
 		}
@@ -744,18 +856,21 @@ func isAgyFooterForbidden(s string) bool {
 	return false
 }
 
-func isAgyActiveItemFooterLine(s string) bool {
-	if strings.TrimSpace(s) == "" || isAgyFooterForbidden(s) {
-		return false
+func isAgyPickerHardCloseLine(s string) bool {
+	low := strings.ToLower(s)
+	for _, p := range agyPickerClosePhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
 	}
-	return agyActiveItemRowRe.MatchString(s) || agyActiveSummaryRe.MatchString(s)
+	return false
 }
 
-func isAgyBoxFooterLine(s string) bool {
-	if strings.TrimSpace(s) == "" || isAgyFooterForbidden(s) {
-		return false
+func isAgyModalExclusionLine(s string) bool {
+	if isAgyModalHardLine(s) || isAgyPickerHardCloseLine(s) {
+		return true
 	}
-	return agyFooterStatusRe.MatchString(s) || agyActiveItemRowRe.MatchString(s) || agyActiveSummaryRe.MatchString(s)
+	return strings.Contains(s, "↑/↓")
 }
 
 func isAgyGreyRGB(r, g, b int) bool {
@@ -853,16 +968,13 @@ func agyLineAllGrey(line string, firstLine bool) bool {
 		r, size := utf8.DecodeRuneInString(line)
 		line = line[size:]
 		if !pastPrompt {
-			if unicode.IsSpace(r) {
-				continue
-			}
-			if r == '>' {
+			if r == '>' || r == '!' || r == ':' {
 				pastPrompt = true
 				continue
 			}
 			return false
 		}
-		if unicode.IsSpace(r) {
+		if isAgyASCIISpace(r) {
 			continue
 		}
 		if !fgGrey && !(dim && !fgOther) {
@@ -877,7 +989,7 @@ func agyBoxPromptLine(lines []string, top, bot int) (int, bool) {
 		if isAgyBoxAuxHeader(lines[i]) {
 			continue
 		}
-		if strings.HasPrefix(strings.TrimLeft(lines[i], " \t"), ">") {
+		if agyHasCol0Chevron(lines[i]) {
 			return i, true
 		}
 		return 0, false
@@ -885,91 +997,215 @@ func agyBoxPromptLine(lines []string, top, bot int) (int, bool) {
 	return 0, false
 }
 
+func agyBoxSpanHasUserDraft(rawLines, plainLines []string, promptIdx, bot int) bool {
+	for i := promptIdx; i < bot; i++ {
+		var t string
+		if i == promptIdx {
+			if len(plainLines[i]) > 1 {
+				t = trimAgyASCIISpace(plainLines[i][1:])
+			}
+		} else {
+			t = trimAgyASCIISpace(plainLines[i])
+		}
+		if t != "" && !agyLineAllGrey(rawLines[i], i == promptIdx) {
+			return true
+		}
+	}
+	return false
+}
+
 // agyBox mirrors agyBoxPipe on `printf '%s\n' "$ags"` and web's agyBox
-// byte-for-byte. Accepts ANSI-coloured screen captures:
-//   - Column-0 borders only, max height 88 lines.
-//   - Every non-blank line below bot must strictly satisfy isAgyBoxFooterLine
-//     (<=16 lines) so stale scrollback boxes above prompts/pickers never match.
-//   - Context-divider top border normalized to agyCanonicalTopRule.
-//   - ANSI-confirmed all-grey placeholder/suggestion lines normalized to ">"
-//     (prompt row) or "" (wrapped continuation); non-grey text preserved in full.
+// byte-for-byte.
 func agyBox(ags string) ([]string, bool) {
-	clean := strings.NewReplacer("\x00", "", "\r", "").Replace(ags)
+	return agyBoxWithCols(ags, 0)
+}
+
+func agyBoxWithCols(ags string, paneCols int) ([]string, bool) {
+	clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(ags), "\n")
 	rawLines := strings.Split(clean, "\n")
 	plainLines := make([]string, len(rawLines))
 	for i, l := range rawLines {
-		plainLines[i] = strings.TrimRight(panelSGRRe.ReplaceAllString(l, ""), " \t")
+		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
 	}
-	bot := -1
-	footerNonBlank := 0
-	sawActiveAboveBot := false
-	for i := len(plainLines) - 1; i >= 0; i-- {
-		if strings.TrimSpace(plainLines[i]) == "" {
-			continue
-		}
-		if footerNonBlank >= agyBoxMaxFooterLines {
-			break
-		}
-		if isAgyRule(plainLines[i]) {
-			if bot < 0 || sawActiveAboveBot {
-				bot = i
-				sawActiveAboveBot = false
-				footerNonBlank++
-				continue
-			}
-			break
-		}
-		if isAgyBoxFooterLine(plainLines[i]) {
-			if bot >= 0 {
-				if isAgyActiveItemFooterLine(plainLines[i]) {
-					sawActiveAboveBot = true
-					footerNonBlank++
-					continue
-				}
-				break
-			}
-			footerNonBlank++
-			continue
-		}
-		break
-	}
-	if bot < 2 {
+	n := len(plainLines)
+	if n < 3 {
 		return nil, false
 	}
-	for top := bot - 2; top >= 0 && bot-top <= agyBoxMaxHeight; top-- {
-		if !isAgyTopRule(plainLines[top]) {
+	maxPlainCols := 0
+	if paneCols < 12 {
+		winStart := max(0, n-120)
+		for i := winStart; i < n; i++ {
+			if isAgyPlainRule(plainLines[i]) {
+				if w, _, valid := agyDividerMetrics(trimRightAgyASCIISpace(plainLines[i])); valid && w > maxPlainCols {
+					maxPlainCols = w
+				}
+			}
+		}
+	}
+	isCandDiv := func(line string) bool {
+		if !isAgyDivider(line) {
+			return false
+		}
+		w, _, valid := agyDividerMetrics(trimRightAgyASCIISpace(line))
+		if !valid {
+			return false
+		}
+		if paneCols >= 12 {
+			return w == paneCols
+		}
+		if !isAgyPlainRule(line) {
+			return true
+		}
+		return maxPlainCols >= 12 && w == maxPlainCols
+	}
+
+	candBot := -1
+	footerNonBlank := 0
+	hasTabComplete := false
+	hasUpDown := false
+	for i := n - 1; i >= 0; i-- {
+		l := plainLines[i]
+		if trimAgyASCIISpace(l) == "" {
 			continue
 		}
-		if pi, found := agyBoxPromptLine(plainLines, top, bot); found {
-			out := make([]string, bot-top+1)
-			if isAgyContextDivider(plainLines[top]) {
+		if isCandDiv(l) {
+			candBot = i
+			break
+		}
+		if agyHasCol0Chevron(l) {
+			return nil, false
+		}
+		footerNonBlank++
+		if footerNonBlank > agyBoxMaxFooterScan {
+			return nil, false
+		}
+		if isAgyModalHardLine(l) || isAgyPickerHardCloseLine(l) {
+			return nil, false
+		}
+		if strings.Contains(l, "↑/↓") {
+			hasUpDown = true
+		}
+		if strings.Contains(strings.ToLower(l), "tab complete") {
+			hasTabComplete = true
+		}
+	}
+	if candBot < 2 {
+		return nil, false
+	}
+	if hasUpDown && !hasTabComplete {
+		return nil, false
+	}
+	isAutocomplete := hasTabComplete
+	if isAutocomplete {
+		if footerNonBlank > agyBoxMaxAutocompleteLines {
+			return nil, false
+		}
+	} else if footerNonBlank > agyBoxMaxFooterLines {
+		return nil, false
+	}
+
+	for shift := 0; shift <= agyBoxMaxShifts; shift++ {
+		r := -1
+		for i := candBot - 1; i >= 0 && candBot-i <= agyBoxMaxHeight; i-- {
+			if isCandDiv(plainLines[i]) {
+				r = i
+				break
+			}
+		}
+		if r < 0 || candBot-r < 2 {
+			return nil, false
+		}
+		if pi, found := agyBoxPromptLine(plainLines, r, candBot); found {
+			if isAutocomplete && !agyBoxSpanHasUserDraft(rawLines, plainLines, pi, candBot) {
+				return nil, false
+			}
+			out := make([]string, candBot-r+1)
+			if !isAgyPlainRule(plainLines[r]) {
 				out[0] = agyCanonicalTopRule
 			} else {
-				out[0] = plainLines[top]
+				out[0] = plainLines[r]
 			}
-			for i := top + 1; i < pi; i++ {
-				out[i-top] = plainLines[i]
+			for i := r + 1; i < pi; i++ {
+				out[i-r] = plainLines[i]
 			}
-			for i := pi; i < bot; i++ {
-				t := strings.TrimSpace(plainLines[i])
+			chev := plainLines[pi][0]
+			for i := pi; i < candBot; i++ {
+				t := trimAgyASCIISpace(plainLines[i])
 				if i == pi {
-					t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(plainLines[i], " \t"), ">"))
+					t = trimAgyASCIISpace(plainLines[i][1:])
 				}
 				if t == "" || agyLineAllGrey(rawLines[i], i == pi) {
 					if i == pi {
-						out[i-top] = ">"
+						out[i-r] = string(chev)
 					} else {
-						out[i-top] = ""
+						out[i-r] = ""
 					}
 				} else {
-					out[i-top] = plainLines[i]
+					out[i-r] = plainLines[i]
 				}
 			}
-			out[bot-top] = plainLines[bot]
+			if !isAgyPlainRule(plainLines[candBot]) {
+				out[candBot-r] = agyCanonicalTopRule
+			} else {
+				out[candBot-r] = plainLines[candBot]
+			}
 			return out, true
 		}
+		if shift == agyBoxMaxShifts {
+			return nil, false
+		}
+		for k := r + 1; k < candBot; k++ {
+			lk := plainLines[k]
+			if trimAgyASCIISpace(lk) == "" {
+				continue
+			}
+			if isAgyModalExclusionLine(lk) || agyHasCol0Chevron(lk) {
+				return nil, false
+			}
+		}
+		candBot = r
 	}
 	return nil, false
+}
+
+func agyBoxChevron(box []string) byte {
+	if len(box) < 3 {
+		return 0
+	}
+	pi, ok := agyBoxPromptLine(box, 0, len(box)-1)
+	if !ok || len(box[pi]) == 0 {
+		return 0
+	}
+	return box[pi][0]
+}
+
+func agyBoxDraftLineCount(box []string) int {
+	if len(box) < 3 {
+		return 2
+	}
+	pi, ok := agyBoxPromptLine(box, 0, len(box)-1)
+	if !ok {
+		return 2
+	}
+	n := len(box) - 1 - pi
+	folded := 0
+	for i := 1; i < len(box)-1; i++ {
+		if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[i]); m != nil {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+				folded += v
+			}
+		}
+	}
+	if folded > 0 {
+		n += folded + 2
+	}
+	if n < 2 {
+		n = 2
+	}
+	if n > agyClearDraftMaxLines {
+		n = agyClearDraftMaxLines
+	}
+	return n
 }
 
 func agyBoxHasText(box []string) bool {
@@ -981,9 +1217,9 @@ func agyBoxHasText(box []string) bool {
 		return false
 	}
 	for i := pi; i < len(box)-1; i++ {
-		t := strings.TrimSpace(box[i])
+		t := trimAgyASCIISpace(box[i])
 		if i == pi {
-			t = strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(box[i], " \t"), ">"))
+			t = trimAgyASCIISpace(box[i][1:])
 		}
 		if t != "" {
 			return true
@@ -993,7 +1229,11 @@ func agyBoxHasText(box []string) bool {
 }
 
 func agyBoxDigest(ags string) (string, bool) {
-	box, ok := agyBox(ags)
+	return agyBoxDigestWithCols(ags, 0)
+}
+
+func agyBoxDigestWithCols(ags string, paneCols int) (string, bool) {
+	box, ok := agyBoxWithCols(ags, paneCols)
 	if !ok {
 		return "", false
 	}

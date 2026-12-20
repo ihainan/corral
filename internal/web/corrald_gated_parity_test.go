@@ -1243,19 +1243,31 @@ func TestConvoGatedTmuxParityCodexOpenCodeAgy(t *testing.T) {
 		t.Fatal(err)
 	}
 	ag := startIsolatedTmuxAgent(t, "agy", "", nil, []string{presLock})
-	agyRule := strings.Repeat("─", 40)
+	agyRule := strings.Repeat("─", 100)
 	agyEmpty := agyRule + "\n> Ask anything...\n" + agyRule + "\n  auto · Gemini\n"
 	agyDraft := agyRule + "\n> unsent text\n" + agyRule + "\n  auto · Gemini\n"
 	agyAsk := "Allow command?\n› 1. Allow\n  2. Deny\nEsc to cancel\n"
 
 	ag.setScreen(agyEmpty, "")
-	agyDig, ok := agyBoxDigest(ag.capture(false))
+	agyDig, ok := agyBoxDigestWithCols(ag.capture(false), 100)
 	if !ok {
 		t.Fatal("failed to compute agyBoxDigest")
 	}
 	ag.assertParity("agy_afree_immediate_0", func() {
 		ag.setScreen(agyEmpty, "")
 	}, "afree:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "3!", nil, 0, "now", 0)
+
+	// DingTalk live bug: ActiveItemsModel with "12m11s" between Rule 2 and Rule 3 must match empty box digest and succeed!
+	agyActiveItems := agyRule + "\n> Ask anything...\n" + agyRule + "\n  ● Agent(research: Diff Reviewer) · Gemini 4 Carbon  Running command · 12m11s\n" + agyRule + "\n  auto · Gemini 4 Neon · xhigh\n"
+	ag.assertParity("agy_afree_active_items_0", func() {
+		ag.setScreen(agyActiveItems, "")
+	}, "afree:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "2", nil, 0, "ok", 0)
+
+	// History separators (60 cols in 100-col pane) without active PromptModel must refuse (exit 9).
+	agyHistoryOnly := strings.Repeat("─", 60) + "\n> old prompt\n" + strings.Repeat("─", 60) + "\n  auto · Gemini\n"
+	ag.assertParity("agy_afree_history_only_9", func() {
+		ag.setScreen(agyHistoryOnly, "")
+	}, "afree:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "2", nil, 0, "ok", 9)
 
 	ag.assertParity("agy_afree_draft_17", func() {
 		ag.setScreen(agyDraft, "")
@@ -1710,6 +1722,529 @@ time.sleep(60)`, paneID, sockPath))
 		failPaneGet = true
 		mu.Unlock()
 	}, "cfree", "2", nil, 0, "hi", 11)
+}
+
+// TestConvoGatedHerdrParityAgyPhase1 verifies exact exit code and herdr RPC
+// parity between convoGated (shell) and corrald PaneSender (Go) for Antigravity
+// CLI Phase 1 behaviors: empty "!" / ":" auto-recovery, post-paste "!" Bash
+// mode refusal (exit 27), and two-stage agy_clear_draft (default Stage 1, Vim
+// Stage 2 ggdG, and stuck draft exit 11).
+func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only parity test")
+	}
+	for _, bin := range []string{"sh", "python3", "awk", "sha256sum"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip("missing " + bin)
+		}
+	}
+	home := t.TempDir()
+	uid := uint32(os.Getuid())
+	paneID := "w1:p9"
+	agySID := "44444444-4444-4444-8444-444444444444"
+	presDir := filepath.Join(home, ".gemini", "antigravity-cli", "presence")
+	if err := os.MkdirAll(presDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(presDir, agySID+".lock")
+	if err := os.WriteFile(lockPath, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("", "chp-agy-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "h.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var (
+		mu       sync.Mutex
+		screen   string
+		nextScr  string
+		simMode  string
+		recorded []recordedHerdrRPC
+	)
+	myPID := os.Getpid()
+	isTestPeer := func(conn net.Conn) bool {
+		uc, ok := conn.(*net.UnixConn)
+		if !ok {
+			return false
+		}
+		raw, err := uc.SyscallConn()
+		if err != nil {
+			return false
+		}
+		var peerPID int
+		_ = raw.Control(func(fd uintptr) {
+			if cred, cerr := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED); cerr == nil {
+				peerPID = int(cred.Pid)
+			}
+		})
+		cur := peerPID
+		for depth := 0; depth < 16 && cur > 1; depth++ {
+			if cur == myPID {
+				return true
+			}
+			b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cur))
+			if err != nil {
+				return false
+			}
+			idx := bytes.LastIndexByte(b, ')')
+			if idx < 0 || idx+2 >= len(b) {
+				return false
+			}
+			fields := strings.Fields(string(b[idx+2:]))
+			if len(fields) < 2 {
+				return false
+			}
+			ppid, err := strconv.Atoi(fields[1])
+			if err != nil || ppid == cur {
+				return false
+			}
+			cur = ppid
+		}
+		return false
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				if !isTestPeer(conn) {
+					return
+				}
+				sc := bufio.NewScanner(conn)
+				if !sc.Scan() {
+					return
+				}
+				var req struct {
+					ID     string         `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				if json.Unmarshal(sc.Bytes(), &req) != nil {
+					return
+				}
+				mu.Lock()
+				recorded = append(recorded, recordedHerdrRPC{Method: req.Method, Params: req.Params})
+				var resp map[string]any
+				switch req.Method {
+				case "pane.read":
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"read": map[string]any{"text": screen}}}
+				case "pane.layout":
+					resp = map[string]any{"id": req.ID, "result": map[string]any{
+						"type": "pane_layout",
+						"layout": map[string]any{
+							"panes": []map[string]any{
+								{"pane_id": req.Params["pane_id"], "focused": true, "rect": map[string]any{"x": 0, "y": 0, "width": 48, "height": 24}},
+							},
+						},
+					}}
+				case "pane.get":
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"pane": map[string]any{"pane_id": req.Params["pane_id"], "cols": 48}}}
+				case "pane.send_text":
+					txt, _ := req.Params["text"].(string)
+					if simMode == "default_clear" && strings.Contains(txt, "\x15\x7f") && nextScr != "" {
+						screen = nextScr
+						nextScr = ""
+					} else if simMode == "folded_clear" && strings.Contains(txt, "\x15\x7f") {
+						// Clear only after accumulating >= 35 pairs of Ctrl+U+BSpace.
+						pairs := 0
+						for _, r := range recorded {
+							if r.Method == "pane.send_text" {
+								if s, _ := r.Params["text"].(string); s != "" {
+									pairs += strings.Count(s, "\x15\x7f")
+								}
+							}
+						}
+						if pairs >= 35 && nextScr != "" {
+							screen = nextScr
+							nextScr = ""
+						}
+					} else if simMode == "insert_shrink" && strings.Contains(txt, "\x15\x7f") {
+						// Pass 1 shrinks draft (proving Insert mode); Pass 2 clears completely.
+						if strings.Contains(screen, "line two") {
+							screen = strings.Replace(screen, "\n  line two", "", 1)
+						} else if nextScr != "" {
+							screen = nextScr
+							nextScr = ""
+						}
+					} else if simMode == "colon_bspace_clear" && strings.Contains(txt, "\x15\x7f") && nextScr != "" {
+						screen = nextScr
+						nextScr = ""
+					} else if simMode == "vim_clear" && txt == "ggdG" && nextScr != "" {
+						screen = nextScr
+						nextScr = ""
+					} else if simMode == "bang_flip" && strings.HasPrefix(txt, "\x1b[200~") && nextScr != "" {
+						screen = nextScr
+						nextScr = ""
+					}
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
+				case "pane.send_keys":
+					keys, _ := req.Params["keys"].([]any)
+					if simMode == "recover_bang" && len(keys) == 1 && keys[0] == "backspace" && nextScr != "" {
+						screen = nextScr
+						nextScr = ""
+					} else if simMode == "recover_colon" && len(keys) == 1 && keys[0] == "esc" && nextScr != "" {
+						screen = nextScr
+						nextScr = ""
+					}
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
+				default:
+					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
+				}
+				mu.Unlock()
+				b, _ := json.Marshal(resp)
+				_, _ = conn.Write(append(b, '\n'))
+			}(c)
+		}
+	}()
+
+	shimDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(shimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	herdrShim := `#!/usr/bin/env python3
+import json, os, socket, sys
+sock = os.environ["HERDR_SOCKET_PATH"]
+args = sys.argv[1:]
+sub = args[1]
+if sub == "layout":
+    pane = args[3] if len(args) >= 4 and args[2] == "--pane" else args[2]
+    req = {"id": "1", "method": "pane.layout", "params": {"pane_id": pane}}
+elif sub == "read":
+    pane = args[2]
+    params = {"pane_id": pane, "source": "visible"}
+    fmt_ansi = False
+    i = 3
+    while i < len(args):
+        if args[i] == "--source":
+            params["source"] = args[i+1]; i += 2
+        elif args[i] == "--lines":
+            params["lines"] = int(args[i+1]); i += 2
+        elif args[i] == "--format" and args[i+1] == "ansi":
+            params["format"] = "ansi"; fmt_ansi = True; i += 2
+        else:
+            i += 1
+    if not fmt_ansi:
+        params["strip_ansi"] = True
+    req = {"id": "1", "method": "pane.read", "params": params}
+elif sub == "get":
+    pane = args[2]
+    req = {"id": "1", "method": "pane.get", "params": {"pane_id": pane}}
+elif sub == "send-text":
+    pane = args[2]
+    req = {"id": "1", "method": "pane.send_text", "params": {"pane_id": pane, "text": args[3]}}
+elif sub == "send-keys":
+    pane = args[2]
+    req = {"id": "1", "method": "pane.send_keys", "params": {"pane_id": pane, "keys": args[3:]}}
+else:
+    sys.exit(2)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock)
+s.sendall((json.dumps(req) + "\n").encode())
+data = b""
+while b"\n" not in data:
+    chunk = s.recv(65536)
+    if not chunk: break
+    data += chunk
+s.close()
+resp = json.loads(data.decode())
+if resp.get("error"):
+    sys.exit(1)
+if sub == "read":
+    sys.stdout.write(resp["result"]["read"]["text"])
+elif sub in ("get", "layout"):
+    sys.stdout.write(json.dumps(resp))
+`
+	if err := os.WriteFile(filepath.Join(shimDir, "herdr"), []byte(herdrShim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	child := exec.Command("python3", "-c", `
+import ctypes, os, pty, signal, sys, time
+m, s = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    import fcntl, termios
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    os.dup2(s, 0); os.dup2(s, 1); os.dup2(s, 2)
+    os.close(m); os.close(s)
+    libc = ctypes.CDLL("libc.so.6")
+    libc.prctl(15, b"agy\x00", 0, 0, 0)
+    lock_fd = os.open(sys.argv[1], os.O_RDONLY)
+    os.write(3, f"{os.getpid()}\n".encode())
+    os.close(3)
+    while True:
+        time.sleep(10)
+os.close(s)
+signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGTERM), sys.exit(0)))
+while True:
+    time.sleep(10)
+`, lockPath)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.ExtraFiles = []*os.File{pw}
+	child.Env = append(os.Environ(), "HERDR_PANE_ID="+paneID, "HERDR_SOCKET_PATH="+sockPath, "HOME="+home)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	buf := make([]byte, 32)
+	n, err := pr.Read(buf)
+	pr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidInt, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pidInt, syscall.SIGKILL) })
+	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pidInt))
+	if err != nil {
+		t.Skip("no /proc")
+	}
+	rest := strings.Fields(string(statBytes)[strings.LastIndex(string(statBytes), ") ")+2:])
+	start, err := strconv.ParseInt(rest[19], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := int64(pidInt)
+
+	val := agent.NewPathValidator(home, uid, "/proc")
+	loc, err := agent.NewLocator(agent.LocatorOptions{
+		Home: home,
+		UID:  &uid,
+		OnHerdrSockets: func(scope string, sockets []string) {
+			val.UpdateHerdrSockets(scope, sockets)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = loc.Locate(context.Background(), proto.AgentLocateParams{Mode: "herdr"})
+	if !val.HasHerdrSocket(sockPath) {
+		t.Fatalf("Locator did not discover herdr socket %q", sockPath)
+	}
+	herdrExec := agent.NewHerdrExecutorForTest(uid, "/proc", val)
+	sender := agent.NewPaneSender(loc, val, agent.NewTmuxExecutor(home), herdrExec)
+	missingSys := filepath.Join(home, "no-sys-run")
+	stateRun := filepath.Join(home, ".local", "state", "corral", "run")
+	if err := os.MkdirAll(stateRun, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sender.SetLockDirsForTest(missingSys, stateRun)
+	origSysRunBase := convoSystemRunBase
+	convoSystemRunBase = missingSys
+	t.Cleanup(func() { convoSystemRunBase = origSysRunBase })
+
+	runPair := func(name string, setup func(), gate, lenSpec string, keys []string, text string, wantExit int) {
+		t.Run(name, func(t *testing.T) {
+			setup()
+			mu.Lock()
+			recorded = nil
+			mu.Unlock()
+			cmdStr := convoGated(gate, "herdr", "", paneID, sockPath, pid, start, agySID, lenSpec, keys, 0)
+			c := exec.Command("sh", "-c", cmdStr)
+			c.Env = append(os.Environ(), "HOME="+home, "PATH="+shimDir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+home)
+			if lenSpec != "keys" {
+				c.Stdin = strings.NewReader(text)
+			}
+			_, shErr := c.Output()
+			shExit := 0
+			if shErr != nil {
+				var ee *exec.ExitError
+				if errors.As(shErr, &ee) {
+					shExit = ee.ExitCode()
+				} else {
+					t.Fatalf("shell err: %v", shErr)
+				}
+			}
+			mu.Lock()
+			shReqs := append([]recordedHerdrRPC(nil), recorded...)
+			mu.Unlock()
+
+			setup()
+			mu.Lock()
+			recorded = nil
+			mu.Unlock()
+			p := proto.PaneSendParams{
+				OpID:    proto.NewOpID(time.Now()),
+				Mode:    "herdr",
+				Pane:    paneID,
+				Socket:  sockPath,
+				PID:     pid,
+				Start:   start,
+				SID:     agySID,
+				LenSpec: lenSpec,
+				Keys:    keys,
+				Gate:    gate,
+			}
+			if lenSpec != "keys" {
+				p.Text = []byte(text)
+			}
+			goRes := sender.Send(context.Background(), p)
+			mu.Lock()
+			goReqs := append([]recordedHerdrRPC(nil), recorded...)
+			mu.Unlock()
+
+			if shExit != wantExit || goRes.Exit != wantExit {
+				t.Fatalf("exit mismatch: sh=%d go=%d want=%d", shExit, goRes.Exit, wantExit)
+			}
+			if !reflect.DeepEqual(shReqs, goReqs) {
+				t.Fatalf("herdr RPC sequence mismatch:\nshell: %+v\ngo:    %+v", shReqs, goReqs)
+			}
+		})
+	}
+
+	r48 := strings.Repeat("─", 48)
+	emptyScr := r48 + "\n> \n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	draftScr := r48 + "\n> line one\n  line two\n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	vimVisScr := r48 + "\n> line one\n  line two\n" + r48 + "\n-- VISUAL --   auto · Gemini 4 Neon · high\n"
+	emptyBangScr := r48 + "\n! \n" + r48 + "\nbash mode   auto · Gemini 4 Neon · high\n"
+	emptyColonScr := r48 + "\n: \n" + r48 + "\nreverse-i-search   auto · Gemini 4 Neon · high\n"
+	flippedBangScr := r48 + "\n! important\n" + r48 + "\nbash mode   auto · Gemini 4 Neon · high\n"
+
+	dEmpty, _ := agyBoxDigestWithCols([]byte(emptyScr), 48)
+	dDraft, _ := agyBoxDigestWithCols([]byte(draftScr), 48)
+	dVim, _ := agyBoxDigestWithCols([]byte(vimVisScr), 48)
+	dBang, _ := agyBoxDigestWithCols([]byte(emptyBangScr), 48)
+	dColon, _ := agyBoxDigestWithCols([]byte(emptyColonScr), 48)
+
+	runPair("agy_clear_default_stage1_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = draftScr, emptyScr, "default_clear"
+		mu.Unlock()
+	}, "abox:"+dDraft, "keys", []string{"agy_clear_draft"}, "", 0)
+
+	runPair("agy_clear_vim_visual_stage2_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = vimVisScr, emptyScr, "vim_clear"
+		mu.Unlock()
+	}, "abox:"+dVim, "keys", []string{"agy_clear_draft"}, "", 0)
+
+	runPair("agy_clear_stuck_refuse_11", func() {
+		mu.Lock()
+		screen, nextScr, simMode = draftScr, "", "stuck"
+		mu.Unlock()
+	}, "abox:"+dDraft, "keys", []string{"agy_clear_draft"}, "", 11)
+
+	runPair("agy_recover_empty_bang_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyBangScr, emptyScr, "recover_bang"
+		mu.Unlock()
+	}, "afree:"+dBang, "5", nil, "hello", 0)
+
+	runPair("agy_recover_empty_colon_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyColonScr, emptyScr, "recover_colon"
+		mu.Unlock()
+	}, "afree:"+dColon, "5", nil, "hello", 0)
+
+	runPair("agy_post_paste_bang_guard_27", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, flippedBangScr, "bang_flip"
+		mu.Unlock()
+	}, "afree:"+dEmpty, "10", nil, "!important", exitCheckFailedTyped)
+
+	// P1-1: 35-line Insert-mode draft showing "↑ 25 more lines" + 10 visible lines:
+	// Stage 1 sends >= 37 batched Ctrl+U+BSpace pairs and clears without ever sending "ggdG".
+	foldedLines := []string{r48, "  ↑ 25 more lines", "> line 26"}
+	for i := 27; i <= 35; i++ {
+		foldedLines = append(foldedLines, fmt.Sprintf("  line %d", i))
+	}
+	foldedLines = append(foldedLines, r48, "? for shortcuts   auto · Gemini 4 Neon · high")
+	foldedScr := strings.Join(foldedLines, "\n") + "\n"
+	dFolded, okFolded := agyBoxDigestWithCols([]byte(foldedScr), 48)
+	if !okFolded {
+		t.Fatal("dFolded failed")
+	}
+	runPair("agy_clear_folded_35_lines_stage1_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = foldedScr, emptyScr, "folded_clear"
+		mu.Unlock()
+	}, "abox:"+dFolded, "keys", []string{"agy_clear_draft"}, "", 0)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_text" {
+			if s, _ := r.Params["text"].(string); strings.Contains(s, "ggdG") {
+				mu.Unlock()
+				t.Fatalf("folded_clear must never send ggdG, got %+v", recorded)
+			}
+		}
+	}
+	mu.Unlock()
+
+	// P1-1: Insert-mode partial shrink (Stage 1 removes one line, box != initBox):
+	// Stage 2 runs another Stage-1 pass and NEVER types literal "ggdG" into Insert mode.
+	runPair("agy_clear_insert_shrink_no_ggdg_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = draftScr, emptyScr, "insert_shrink"
+		mu.Unlock()
+	}, "abox:"+dDraft, "keys", []string{"agy_clear_draft"}, "", 0)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_text" {
+			if s, _ := r.Params["text"].(string); strings.Contains(s, "ggdG") {
+				mu.Unlock()
+				t.Fatalf("insert_shrink must never send ggdG, got %+v", recorded)
+			}
+		}
+	}
+	mu.Unlock()
+
+	// P1-2: ":" search-mode draft cleared back to ">" during Stage-1 BSpace sends ZERO Escape keys.
+	colonDraftScr := r48 + "\n: search query\n" + r48 + "\nreverse-i-search   auto · Gemini 4 Neon · high\n"
+	dColonDraft, okColonDraft := agyBoxDigestWithCols([]byte(colonDraftScr), 48)
+	if !okColonDraft {
+		t.Fatal("dColonDraft failed")
+	}
+	runPair("agy_clear_colon_stage1_bspace_no_esc_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = colonDraftScr, emptyScr, "colon_bspace_clear"
+		mu.Unlock()
+	}, "abox:"+dColonDraft, "keys", []string{"agy_clear_draft"}, "", 0)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			if ks, _ := r.Params["keys"].([]any); len(ks) > 0 && ks[0] == "esc" {
+				mu.Unlock()
+				t.Fatalf("colon_bspace_clear must send zero Escape keys, got %+v", recorded)
+			}
+		}
+	}
+	mu.Unlock()
+
+	// P0-5: amode refuses Enter (exit 11) when chevron is "!" (Bash mode),
+	// while still allowing Shift+Tab mode cycling.
+	runPair("agy_amode_enter_refused_on_bang_11", func() {
+		mu.Lock()
+		screen, nextScr, simMode = flippedBangScr, "", ""
+		mu.Unlock()
+	}, "amode", "keys", []string{"enter"}, "", 11)
+
+	runPair("agy_amode_shift_tab_allowed_on_bang_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = flippedBangScr, "", ""
+		mu.Unlock()
+	}, "amode", "keys", []string{"shift+tab"}, "", 0)
 }
 
 // TestCorraldGatedLatencyComparison measures end-to-end latency on a real

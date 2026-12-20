@@ -106,6 +106,7 @@ type Server struct {
 	dvPressedMap             sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to a Devin pane (its screen wait check before, stale)
 	ocPressedMap             sync.Map                                                                  // convoReplyKey → time.Time: when keys or text last went to an OpenCode pane (its screen wait check before, stale)
 	agyPanes                 sync.Map                                                                  // sessID+"\x00"+pane → bool: herdr panes Corral bound to agy (fallback when herdr omits hp.Agent)
+	agyPaneColsCache         sync.Map                                                                  // sessID+"\x00"+pane → int: last observed pane width (>=12) from tmux/herdr screen captures
 	tmuxCmds                 sync.Map                                                                  // tmux session id → *cmdProber: commands its Claude Code left running (see convo_tmux_cmds.go)
 	picks                    pendingConns                                                              // connections kept while the user picks what to open
 	hostKeyTokens            pendingHostKeys                                                           // short-lived verified host keys from test/install-key to pin on host save
