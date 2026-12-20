@@ -22,7 +22,7 @@ import { recordGitInfoWorktree } from './worktreeCache'
 import { resolveCardSessionIdentity } from './sessionIdentity'
 import { formatCardWorktreeMeta, formatInspectWorktreeTag } from './worktreeLogic'
 import { duration } from './convoTime'
-import { AgentIcon } from './agentIcons'
+import { AgentIcon, agentMark } from './agentIcons'
 import type { ConvoTask } from './conversation'
 import { formatIdleFoldLabel, IDLE_CHILDREN_KEEP, mergeAndSortChildren, splitIdleChildEntries, type ChildRowEntry, type RowCmds, type RowTask } from './agentOrder'
 import {
@@ -322,6 +322,7 @@ export function BgTasksList({
   ended,
   overflowCount = 0,
   openTaskIds,
+  parentAgent,
   onOpen,
   close,
   heading,
@@ -330,6 +331,7 @@ export function BgTasksList({
   ended: readonly RowTask[]
   overflowCount?: number
   openTaskIds?: ReadonlySet<string>
+  parentAgent?: string
   onOpen: (task: RowTask) => void
   close: () => void
   heading?: boolean
@@ -370,8 +372,13 @@ export function BgTasksList({
     ) : (
       <span className="scard-one">{x.name || x.cmd || t(x.kind === 'agent' ? 'convo.bgAgent' : 'convo.bgCmd')}</span>
     )
-  const renderIcon = (x: RowTask) =>
-    x.kind === 'agent' ? (x.agent ? <AgentIcon program={x.agent} size={16} bare /> : <Bot size={16} />) : <SquareTerminal size={16} />
+  const renderIcon = (x: RowTask) => {
+    if (x.kind === 'agent') {
+      const prog = x.agent || parentAgent
+      return prog && agentMark(prog) ? <AgentIcon program={prog} size={16} bare /> : <Bot size={16} />
+    }
+    return x.agentHint && agentMark(x.agentHint) ? <AgentIcon program={x.agentHint} size={16} bare /> : <SquareTerminal size={16} />
+  }
   return (
     <>
       {heading && <h3 className="scard-head">{t('convo.bgListTitle')}</h3>}
@@ -676,6 +683,7 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
               ended={data.bgTasks.ended}
               overflowCount={data.bgTasks.overflowCount}
               openTaskIds={data.bgTasks.openTaskIds}
+              parentAgent={data.agent}
               onOpen={(task) => (acts.onBgTask ? acts.onBgTask(task) : acts.onRunning(task.id))}
               close={close}
               heading
@@ -686,11 +694,20 @@ export function CardBody({ data, acts, quota, close }: { data: CardData; acts: C
         (data.running.length > 0 || procCmds.length > 0) && (
           <section className="scard-sec" data-sec="running">
             <h3 className="scard-head">{t('card.running')}</h3>
-            {data.running.map((r) => (
-              <Row key={r.id} icon={r.kind === 'agent' ? (r.agent ? <AgentIcon program={r.agent} size={16} bare /> : <Bot size={16} />) : <Terminal size={16} />} onClick={act(() => acts.onRunning(r.id))} sub={r.ts ? t('convo.bgFor', { for: duration(Math.max(now - Date.parse(r.ts), 0)) }) : undefined}>
-                <span className="scard-one">{r.what || t(r.kind === 'agent' ? 'convo.bgAgent' : 'convo.bgCmd')}</span>
-              </Row>
-            ))}
+            {data.running.map((r) => {
+              const prog = r.kind === 'agent' ? (r.agent || data.agent) : undefined
+              const icon =
+                r.kind === 'agent'
+                  ? prog && agentMark(prog)
+                    ? <AgentIcon program={prog} size={16} bare />
+                    : <Bot size={16} />
+                  : <Terminal size={16} />
+              return (
+                <Row key={r.id} icon={icon} onClick={act(() => acts.onRunning(r.id))} sub={r.ts ? t('convo.bgFor', { for: duration(Math.max(now - Date.parse(r.ts), 0)) }) : undefined}>
+                  <span className="scard-one">{r.what || t(r.kind === 'agent' ? 'convo.bgAgent' : 'convo.bgCmd')}</span>
+                </Row>
+              )
+            })}
             {procCmds.map((c, i) => (
               <Row
                 key={c.task || i}

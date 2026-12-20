@@ -444,20 +444,28 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   })
   // Tried again with the next summary if herdr/tmux did not take it (busy, the
   // connection gone meanwhile), a few times.
-  const paneTries = useRef<{ pane: string; n: number; busy: boolean }>({ pane: '', n: 0, busy: false })
+  const paneTries = useRef<{ pane: string; n: number; busy: boolean; ctl?: AbortController }>({ pane: '', n: 0, busy: false })
+  useEffect(() => () => paneTries.current.ctl?.abort(), [])
   useEffect(() => {
-    if (!wantPane || status !== 'open') return
+    if (paneTries.current.ctl && (!active || paneTries.current.pane !== (wantPane ?? ''))) {
+      paneTries.current.ctl.abort()
+      paneTries.current.ctl = undefined
+      paneTries.current.busy = false
+    }
+    if (!active || !wantPane || status !== 'open') return
     const mux = herdr && herdrFresh ? 'herdr' : tmuxMeta && tmuxFresh ? 'tmux' : null
     if (!mux) return
     const sum = mux === 'herdr' ? herdr! : tmuxMeta!
     const pane = wantPane
     const tr = paneTries.current.pane === pane ? paneTries.current : (paneTries.current = { pane, n: 0, busy: false })
     if (tr.busy) return
-    const done = () => {
+    const done = (ctl?: AbortController) => {
+      if (ctl?.signal.aborted) return
       setWantPane((cur) => (cur === pane ? null : cur))
       dropParam(id, 'pane', pane)
     }
-    const fail = (drop: boolean) => {
+    const fail = (drop: boolean, ctl?: AbortController) => {
+      if (ctl?.signal.aborted) return
       setWantPane((cur) => (cur === pane ? null : cur))
       if (drop) dropParam(id, 'pane', pane)
       toast(t('term.paneFocusFailed'), true)
@@ -470,18 +478,29 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     if (tr.n >= 3) return fail(false)
     tr.n++
     tr.busy = true
+    const ctl = new AbortController()
+    tr.ctl = ctl
     const req =
       mux === 'herdr'
-        ? api('POST', `/api/sessions/${id}/herdr`, { action: 'focus_pane', target: pane })
-        : api('POST', `/api/sessions/${id}/tmux/focus-pane`, { pane })
+        ? api('POST', `/api/sessions/${id}/herdr`, { action: 'focus_pane', target: pane }, { signal: ctl.signal })
+        : api('POST', `/api/sessions/${id}/tmux/focus-pane`, { pane }, { signal: ctl.signal })
     req
-      .then(done, (e) => {
-        if (e instanceof ApiError && (e.code === 'pane_missing' || e.code === 'pane_other_session' || e.code === 'bad_request' || e.code === 'not_tmux')) {
-          fail(true)
+      .then(
+        () => done(ctl),
+        (e) => {
+          if (ctl.signal.aborted || (e instanceof ApiError && e.code === 'aborted')) return
+          if (e instanceof ApiError && (e.code === 'pane_missing' || e.code === 'pane_other_session' || e.code === 'bad_request' || e.code === 'not_tmux')) {
+            fail(true, ctl)
+          }
+        },
+      )
+      .finally(() => {
+        if (tr.ctl === ctl) {
+          tr.busy = false
+          tr.ctl = undefined
         }
       })
-      .finally(() => (tr.busy = false))
-  }, [wantPane, herdr, herdrFresh, tmuxMeta, tmuxFresh, status, id, toast])
+  }, [active, wantPane, herdr, herdrFresh, tmuxMeta, tmuxFresh, status, id, toast])
   // A pane not (yet) seen waiting gets a while: the summary shown may be one
   // from before the connection came back. Each new summary looks again.
   const replyGiveUp = useRef<{ pane: string; timer: number } | null>(null)
@@ -586,6 +605,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         return navigate(buildAgentAddress({ s: id, pane: q.get('pane') ?? undefined, session: info }), true)
       }
       if (q.get('pane')) {
+        paneTries.current.ctl?.abort()
         paneTries.current = { pane: '', n: 0, busy: false }
         setWantPane(q.get('pane'))
       }
@@ -1944,6 +1964,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       return
     }
     if (!active) {
+      paneTries.current.ctl?.abort()
+      paneTries.current = { pane: '', n: 0, busy: false }
+      setWantPane(null)
       window.dispatchEvent(new Event(CLOSE_MENUS))
       setShortcutsOpen(false) // (its listeners are on the window)
       return
@@ -1959,7 +1982,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     // answer it (?reply=).
     const q = new URLSearchParams(location.search)
     if (!watch && location.pathname === '/t/' + id) {
-      if (q.get('pane') && q.get('convo') !== '1') setWantPane(q.get('pane'))
+      setWantPane(q.get('convo') !== '1' ? q.get('pane') : null)
       if (q.get('reply')) setWantReply(q.get('reply'))
       if (q.get('convo') === '1') {
         // (From before the agents page: there, at that agent.)

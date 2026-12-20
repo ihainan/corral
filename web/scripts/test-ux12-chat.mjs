@@ -160,7 +160,7 @@ const micBtnSrc = readFileSync(fileURLToPath(new URL('../src/speech/MicButton.ts
 
   const claude = resolveComposerSendTips({ agent: 'claude', working: true, hasDraft: true, canShowAlt: true, showShortcut: false, sendKey: 'Enter', sendNowKey: 'Ctrl+Enter' })
   assert.equal(claude.primaryLabelKey, 'convo.sendQueue')
-  assert.equal(claude.primaryShowLabel, true)
+  assert.equal(claude.primaryShowLabel, false)
   assert.equal(claude.primaryTipKey, 'convo.sendTip.queue')
   assert.equal(claude.alt?.kind, 'sendNow')
   assert.equal(claude.alt?.labelKey, 'convo.claudeSendNow')
