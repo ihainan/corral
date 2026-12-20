@@ -10,6 +10,15 @@ import { AgentIcon } from '../terminal/agentIcons'
 import { emitSubscriptionQuotaInvalidate, emitSubscriptionQuotaSync, quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
 import {
+  consumePendingPaletteAction,
+  consumePendingPaletteActionEntry,
+  currentPaletteUid,
+  PALETTE_ACTION_EVENT,
+  PENDING_PALETTE_ACTION_TTL_MS,
+  type PaletteAction,
+  type PendingPaletteActionEntry,
+} from '../paletteLogic'
+import {
   applyAuthoritativeHiddenItem,
   effectiveWindowTone,
   formatCooldownShort,
@@ -1055,6 +1064,75 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       })
     }
   }
+
+  const pendingSubsActionRef = useRef<PendingPaletteActionEntry<Extract<PaletteAction, { type: 'subs-refresh-all' }>> | null>(null)
+  const subsPaletteRef = useRef<(a: PaletteAction) => void>(() => {})
+  subsPaletteRef.current = (a) => {
+    if (a.type === 'subs-refresh-all') {
+      if (itemsRef.current !== null) void onRefreshAll()
+    } else if (a.type === 'subs-toggle-hidden') {
+      if (hiddenItems.length > 0) onToggleHiddenPanel()
+    }
+  }
+  useEffect(() => {
+    const initial = consumePendingPaletteActionEntry(
+      (a): a is Extract<PaletteAction, { type: 'subs-refresh-all' }> => a.type === 'subs-refresh-all',
+    )
+    if (initial) pendingSubsActionRef.current = initial
+    const onAct = (e: Event) => {
+      const detail = (e as CustomEvent<PaletteAction>).detail
+      if (!detail) return
+      if (detail.type === 'subs-refresh-all') {
+        const queued = consumePendingPaletteActionEntry(
+          (a): a is Extract<PaletteAction, { type: 'subs-refresh-all' }> => a.type === 'subs-refresh-all',
+        )
+        if (itemsRef.current !== null) {
+          pendingSubsActionRef.current = null
+          subsPaletteRef.current(detail)
+        } else {
+          const now = Date.now()
+          pendingSubsActionRef.current = queued ?? {
+            action: detail,
+            uid: currentPaletteUid(),
+            queuedAt: now,
+            expiresAt: now + PENDING_PALETTE_ACTION_TTL_MS,
+          }
+        }
+      } else if (detail.type === 'subs-toggle-hidden') {
+        subsPaletteRef.current(detail)
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener(PALETTE_ACTION_EVENT, onAct)
+    }
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+      }
+      consumePendingPaletteAction(
+        (a): a is Extract<PaletteAction, { type: 'subs-refresh-all' | 'subs-toggle-hidden' }> =>
+          a.type === 'subs-refresh-all' || a.type === 'subs-toggle-hidden',
+      )
+    }
+  }, [])
+  const subsLoaded = items !== null
+  useEffect(() => {
+    if (!subsLoaded) return
+    const now = Date.now()
+    const cached = pendingSubsActionRef.current
+    pendingSubsActionRef.current = null
+    const validCached =
+      cached && cached.uid === currentPaletteUid() && now <= cached.expiresAt && now >= cached.queuedAt ? cached : null
+    const entry =
+      validCached ??
+      consumePendingPaletteActionEntry(
+        (a): a is Extract<PaletteAction, { type: 'subs-refresh-all' }> => a.type === 'subs-refresh-all',
+        now,
+      )
+    if (entry && entry.uid === currentPaletteUid() && now <= entry.expiresAt && now >= entry.queuedAt) {
+      subsPaletteRef.current(entry.action)
+    }
+  }, [subsLoaded])
 
   const headActions =
     sorted.length > 0 ? (

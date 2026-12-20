@@ -58,6 +58,8 @@ import { useCode } from '../terminal/CodeDialog'
 import { agentsAddress, consumeAlertAnswerError, onAlertAnswerError, onOpenRequest, takeTabs } from '../notifyopen'
 import { offerAlerts } from '../push'
 import { adoptComposer, composerWasOpen, rememberComposer } from '../terminal/composerOpen'
+import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
+import { openSettingsModal } from './Settings'
 import { promptSuggestion } from '../terminal/suggestion'
 import { agentKey, buildAgentAddress, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
@@ -3113,6 +3115,39 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     setNewOpen(false)
     navigate('/t/' + s.id)
   })
+  const termPaletteRef = useRef<(a: PaletteAction) => void>(() => {})
+  termPaletteRef.current = (a) => {
+    if (!active) return
+    if (a.type === 'term-files') {
+      if (!ended && !watch) {
+        setFilesReveal(undefined)
+        setFilesOpen(true)
+      }
+    } else if (a.type === 'term-ports') {
+      if (boot.forwarding && info) setPortsOpen(true)
+    } else if (a.type === 'term-appearance') {
+      setSchemesOpen(true)
+    } else if (a.type === 'term-new') {
+      setNewOpen(true)
+    } else if (a.type === 'term-shortcuts') {
+      if (showKeybar) setShortcutsOpen((o) => !o)
+      else openSettingsModal('general', 'shortcuts')
+    }
+  }
+  useEffect(() => {
+    if (!active) return
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const onAct = (e: Event) => {
+      const detail = (e as CustomEvent<PaletteAction>).detail
+      if (detail) termPaletteRef.current(detail)
+    }
+    window.addEventListener(PALETTE_ACTION_EVENT, onAct)
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+      }
+    }
+  }, [active])
 
   // Text size: the menu stays open, saying the size now, so a few presses
   // in a row need no reopening (ux1101 T19).

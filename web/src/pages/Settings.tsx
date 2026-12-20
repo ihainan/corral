@@ -2483,6 +2483,9 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                 <Setting label={t('settings.general.scPalette')}>
                   <span className="sm-kbd">{isMac ? '⌘K' : 'Ctrl+Shift+K'}</span>
                 </Setting>
+                <Setting label={t('settings.general.scPaletteCmd')}>
+                  <span className="sm-kbd">{isMac ? '⌘⇧P' : 'Ctrl+Shift+P'}</span>
+                </Setting>
                 <Setting
                   label={t('settings.general.scNewAgent')}
                   hint={t('settings.general.scNewAgentHint', { pwaKey: isMac ? '⌘N' : 'Ctrl+N' })}
@@ -2498,11 +2501,32 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                 <Setting label={t('settings.general.scSwitch')}>
                   <span className="sm-kbd">{isMac ? '⌥↑↓' : 'Alt+↑↓'}</span>
                 </Setting>
+                <Setting label={t('settings.general.scTabStep')}>
+                  <span className="sm-kbd">{isMac ? '⌥[ / ⌥]' : 'Alt+[ / Alt+]'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scSplitToggle')}>
+                  <span className="sm-kbd">{isMac ? '⌥\\' : 'Alt+\\'}</span>
+                </Setting>
                 <Setting label={t('settings.general.scRail')}>
                   <span className="sm-kbd">{isMac ? '⌥1–9' : 'Alt+1–9'}</span>
                 </Setting>
                 <Setting label={t('settings.general.scTermView')}>
                   <span className="sm-kbd">Ctrl+`</span>
+                </Setting>
+                <Setting label={t('settings.general.scFilesPanel')}>
+                  <span className="sm-kbd">{isMac ? '⌘⇧E' : 'Ctrl+Shift+E'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scChangesPanel')}>
+                  <span className="sm-kbd">{isMac ? '⌥⇧D' : 'Alt+Shift+D'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scFindConvo')}>
+                  <span className="sm-kbd">{isMac ? '⌥F' : 'Alt+F'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scModelPick')}>
+                  <span className="sm-kbd">{isMac ? '⌥M' : 'Alt+M'}</span>
+                </Setting>
+                <Setting label={t('settings.general.scSubs')}>
+                  <span className="sm-kbd">{isMac ? '⌥U' : 'Alt+U'}</span>
                 </Setting>
               </div>
             </section>

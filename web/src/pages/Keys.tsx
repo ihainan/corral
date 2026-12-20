@@ -8,6 +8,7 @@ import { Confirm, CopyButton, Dialog, EmptyState, Field, LoadError, Menu, copyTe
 import { HostKeyConfirmBody } from '../components/HostKeyDialog'
 import { AppLink } from '../components/AppLink'
 import { buildDeleteKeyConfirm, checkText, resolveInUseHosts, snapshotMatchesInUseNames, type HostCheck } from './pageText'
+import { consumePendingPaletteAction, PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 
 // "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5…Jk0q4"
 function shortKey(k: string) {
@@ -91,6 +92,33 @@ export function KeysPage() {
   const usedBy = (id: number) => (hosts ?? []).filter((h) => h.auth === 'key' && h.credential_id === id)
   const generate = () => setDialog(<GenerateDialog onClose={() => setDialog(null)} onDone={() => load()} hosts={hosts ?? []} />)
   const importKey = () => setDialog(<ImportDialog onClose={() => setDialog(null)} onDone={load} />)
+  const keysPaletteRef = useRef<(a: PaletteAction) => void>(() => {})
+  keysPaletteRef.current = (a) => {
+    if (a.type === 'keys-generate') generate()
+    else if (a.type === 'keys-import') importKey()
+  }
+  useEffect(() => {
+    const pending = consumePendingPaletteAction(
+      (a): a is Extract<PaletteAction, { type: 'keys-generate' | 'keys-import' }> =>
+        a.type === 'keys-generate' || a.type === 'keys-import',
+    )
+    if (pending) keysPaletteRef.current(pending)
+    const onAct = (e: Event) => {
+      const detail = (e as CustomEvent<PaletteAction>).detail
+      if (detail && (detail.type === 'keys-generate' || detail.type === 'keys-import')) {
+        consumePendingPaletteAction((a): a is PaletteAction => a.type === detail.type)
+        keysPaletteRef.current(detail)
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener(PALETTE_ACTION_EVENT, onAct)
+    }
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+      }
+    }
+  }, [])
   const keyMenu = (k: KeyCred) => [
     {
       label: t('keys.copyPublic'),

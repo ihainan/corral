@@ -9,7 +9,7 @@ import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/Settings'
 import { effectiveWindowTone, formatForecastSummary, isSubscriptionStale, quotaWindowCapturedAt, subscriptionWindowForecast, type ForecastWindowKind } from './subscriptions'
 import { dropPickInTab, OPEN_PICKER } from '../pages/agentTabs'
-import { openPalette, PALETTE_KEY } from '../palette'
+import { openPalette, PALETTE_CMD_KEY, PALETTE_KEY } from '../palette'
 import { NEW_AGENT_KEY } from './newAgentPolicy'
 import { PALETTE_ACTION_EVENT, type PaletteAction } from '../paletteLogic'
 import { ReconnectBanner } from './ReconnectBanner'
@@ -25,7 +25,7 @@ import { setSuppressedAlertTargets } from '../components/inPageAlertSuppress'
 import { useCorraldSideBanner } from '../components/CorraldHintBanner'
 import { saveFile } from '../saveFile'
 import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
-import { composing, foldAllKey, helpKey, jumpKey, onMac, pickKey, RAIL_KEYS, sideKey, switchKey, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
+import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, RAIL_KEYS, sideKey, SPLIT_TOGGLE_KEY, SUBS_OPEN_KEY, switchKey, TAB_NEXT_KEY, TAB_PREV_KEY, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
 import { PanelWindow } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
 import { firstShown, isShown, modalShown, useEffectOnChange, useOnHide } from '../shown'
@@ -438,6 +438,7 @@ export function ConversationView({
   awaitingApprovalSince,
   renderSubAsk,
   onStop,
+  onStopCommand,
   stop,
   side,
   externalSide,
@@ -507,6 +508,7 @@ export function ConversationView({
   awaitingApprovalSince?: number // (when the waiting approval request was created, ms)
   renderSubAsk?: (agentId: string, extra?: readonly ConvoPermissionRequest[]) => ReactNode
   onStop?: () => void // (it works: press Esc in its pane)
+  onStopCommand?: () => void // (interrupt running agent from command palette even when header Stop is hidden)
   stop?: string // what became of the last stop pressed, to say
   side?: { rows: ConvoListRow[] } // the agents to go to: beside the thread where there is room, else from the bar
   externalSide?: boolean // desktop workbench mounts one persistent AgentSidePane in .wb-side-slot instead of portaling per conversation
@@ -2179,40 +2181,17 @@ export function ConversationView({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [kActive])
-  const paletteDockRef = useRef<(tab: 'files' | 'changes') => void>(() => {})
-  paletteDockRef.current = (tab) => {
-    if (tab === 'files') {
-      if (dockHere) {
-        setChanges(null)
-        setSubs(null)
-        setBgCmd(null)
-        setDockTab('files')
-        setDockOpen(true)
-      } else {
-        files?.open?.('.')
-      }
-      return
-    }
-    if (!dockable) {
-      setGitChanges({ against: 'work' })
-      return
-    }
-    setChanges(null)
-    setSubs(null)
-    setBgCmd(null)
-    setDockStart({ against: 'work', n: ++dockTaps })
-    setDockTab('changes')
-    setDockOpen(true)
-  }
+  const [effectiveRunsReq, setEffectiveRunsReq] = useState<{ seq: number; kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side' } | null>(null)
+  const runsSeqRef = useRef(0)
+  const lastPropRunsSeqRef = useRef(0)
   useEffect(() => {
-    if (!active || !kActive) return
-    const onAct = (e: Event) => {
-      const detail = (e as CustomEvent<PaletteAction>).detail
-      if (detail?.type === 'open-dock') paletteDockRef.current(detail.tab)
-    }
-    window.addEventListener(PALETTE_ACTION_EVENT, onAct)
-    return () => window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
-  }, [active, kActive])
+    if (!openRunsRequest || openRunsRequest.seq <= lastPropRunsSeqRef.current) return
+    lastPropRunsSeqRef.current = openRunsRequest.seq
+    setEffectiveRunsReq({ seq: ++runsSeqRef.current, kind: openRunsRequest.kind })
+  }, [openRunsRequest])
+  const triggerRuns = useCallback((kind: 'ctx' | 'model' | 'effort' | 'mode' | 'side') => {
+    setEffectiveRunsReq({ seq: ++runsSeqRef.current, kind })
+  }, [])
 
   // What was sent, not in the log yet (also before a new conversation's log is written).
   const unqueuedStuckCount = pending.filter((q) => q.unqueued && q.state === 'stuck').length
@@ -2621,6 +2600,133 @@ export function ConversationView({
       },
     )
   }
+  const toggleDockPanel = (tab: 'files' | 'changes', toggle: boolean) => {
+    if (tab === 'files') {
+      if (dockHere) {
+        if (toggle && dockOpen && dockTab === 'files' && !changes && !subs?.length && !bgCmd) {
+          requestCloseDock()
+          return
+        }
+        setChanges(null)
+        setSubs(null)
+        setBgCmd(null)
+        setDockTab('files')
+        setDockOpen(true)
+      } else {
+        files?.open?.('.')
+      }
+      return
+    }
+    if (!dockable) {
+      setGitChanges((prev) => (toggle && prev ? null : { against: 'work' }))
+      return
+    }
+    if (toggle && dockOpen && dockTab === 'changes' && !changes && !subs?.length && !bgCmd) {
+      requestCloseDock()
+      return
+    }
+    setChanges(null)
+    setSubs(null)
+    setBgCmd(null)
+    setDockStart({ against: 'work', n: ++dockTaps })
+    setDockTab('changes')
+    setDockOpen(true)
+  }
+  const openModelPicker = () => {
+    if (model?.can || model?.lockedNote) triggerRuns('model')
+    else toast(t('palette.modelUnavailable'))
+  }
+  const openModePicker = () => {
+    if (mode?.onPick) triggerRuns('mode')
+    else toast(t('palette.modeUnavailable'))
+  }
+  const paletteActionRef = useRef<(a: PaletteAction) => void>(() => {})
+  paletteActionRef.current = (a) => {
+    if (a.type === 'open-dock') toggleDockPanel(a.tab, !!a.toggle)
+    else if (a.type === 'toggle-term-view') {
+      if (canTermView) termToggle.current()
+    } else if (a.type === 'find-in-convo') {
+      setTurnsShown(false)
+      setSearching(true)
+    } else if (a.type === 'open-model') openModelPicker()
+    else if (a.type === 'open-mode') openModePicker()
+    else if (a.type === 'fold-all') {
+      if (list.length) toggleAllOpen()
+    } else if (a.type === 'export-markdown') {
+      if (list.length) doExport()
+    } else if (a.type === 'interrupt-agent') {
+      ;(onStopCommand ?? onStop)?.()
+    } else if (a.type === 'open-keys-help') {
+      setKeysShown('key')
+    }
+  }
+  useEffect(() => {
+    if (!active || !kActive) return
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const onAct = (e: Event) => {
+      const detail = (e as CustomEvent<PaletteAction>).detail
+      if (detail) paletteActionRef.current(detail)
+    }
+    window.addEventListener(PALETTE_ACTION_EVENT, onAct)
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener(PALETTE_ACTION_EVENT, onAct)
+      }
+    }
+  }, [active, kActive])
+  const convoHotkeysRef = useRef<(e: KeyboardEvent) => void>(() => {})
+  convoHotkeysRef.current = (e) => {
+    if (underDialog(e) || subsNow.current) return
+    const el = e.target instanceof Element ? e.target : null
+    const inNonComposerField =
+      mac &&
+      editable(e.target) &&
+      !el?.classList.contains('xterm-helper-textarea') &&
+      !el?.closest('.composer-input')
+    if (filesPanelKey(e, mac)) {
+      if (terminalHasKeys(e, prefsKeysFirst.current)) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.repeat) return
+      takenFromTerminal(e, FILES_PANEL_KEY, (m) => toast(m), (key) => t('keys.taken', { key }))
+      toggleDockPanel('files', true)
+      return
+    }
+    if (changesPanelKey(e)) {
+      if (terminalHasKeys(e, prefsKeysFirst.current) || inNonComposerField) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.repeat) return
+      takenFromTerminal(e, CHANGES_PANEL_KEY, (m) => toast(m), (key) => t('keys.taken', { key }))
+      toggleDockPanel('changes', true)
+      return
+    }
+    if (findInConvoKey(e)) {
+      if (terminalHasKeys(e, prefsKeysFirst.current)) return
+      if (inNonComposerField && !el?.closest('.convo-search')) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.repeat) return
+      takenFromTerminal(e, FIND_IN_CONVO_KEY, (m) => toast(m), (key) => t('keys.taken', { key }))
+      setTurnsShown(false)
+      setSearching((v) => !v)
+      return
+    }
+    if (modelPickKey(e)) {
+      if (terminalHasKeys(e, prefsKeysFirst.current) || inNonComposerField) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.repeat) return
+      takenFromTerminal(e, MODEL_PICK_KEY, (m) => toast(m), (key) => t('keys.taken', { key }))
+      openModelPicker()
+    }
+  }
+  useEffect(() => {
+    if (!active || !kActive) return
+    const onKey = (e: KeyboardEvent) => convoHotkeysRef.current(e)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [active, kActive])
   const peerCtx = useMemo(
     () => ({ peers: convo.peers, peerTitles, okAt: convo.okAt, failing: convo.failing, onOpenPeer }),
     [convo.peers, peerTitles, convo.okAt, convo.failing, onOpenPeer],
@@ -2829,7 +2935,7 @@ export function ConversationView({
           agentKind={convo.bind?.agent ?? agent?.program}
           compactPre={convo.entries.findLast((e) => e.role === 'note' && (e.parts[0]?.event?.kind === 'compact' || e.parts[0]?.event?.kind === 'idle_compact') && (e.parts[0]?.event?.pre ?? 0) > 0)?.parts[0]?.event?.pre}
           onSide={sideBind && !head ? () => setBtwShown(sideIdent) : undefined} // (on the workbench: in the header's menu)
-          openRunsRequest={openRunsRequest}
+          openRunsRequest={effectiveRunsReq}
         />
     ) : null
   const sideNode = sideShown && !externalSide ? (
@@ -8669,8 +8775,42 @@ function PageKeysHelp({ onClose, side }: { onClose: () => void; side: boolean })
   // In groups by where they act, each a heading over its rows.
   type Row = [string[], I18nKey]
   const groups: [I18nKey, Row[]][] = [
-    ...(side ? ([['pageKeys.gAgents', [[mac ? ['⌥↑', '⌥↓'] : ['Alt+↑', 'Alt+↓'], 'pageKeys.switch'], [[keySearch(wb)], 'pageKeys.search'], [[KEY_SIDE], 'pageKeys.side'], [[NEW_AGENT_KEY], 'pageKeys.newAgent'], ...(wb ? ([[[RAIL_KEYS], 'pageKeys.rail'], [[TERM_VIEW_KEY], 'pageKeys.termView'], [[PALETTE_KEY], 'settings.general.scPalette']] as Row[]) : [])]]] as [I18nKey, Row[]][]) : []),
-    ['pageKeys.gConvo', [[['[', ']'], 'pageKeys.jump'], ...(mac ? ([[['Ctrl+O'], 'pageKeys.fold']] as Row[]) : []), [['?'], 'pageKeys.help']]],
+    ...(side
+      ? ([
+          [
+            'pageKeys.gAgents',
+            [
+              [mac ? ['⌥↑', '⌥↓'] : ['Alt+↑', 'Alt+↓'], 'pageKeys.switch'],
+              [[keySearch(wb)], 'pageKeys.search'],
+              [[KEY_SIDE], 'pageKeys.side'],
+              [[NEW_AGENT_KEY], 'pageKeys.newAgent'],
+              [[TAB_PREV_KEY, TAB_NEXT_KEY], 'pageKeys.tabStep'],
+              [[SPLIT_TOGGLE_KEY], 'pageKeys.splitToggle'],
+              ...(wb
+                ? ([
+                    [[RAIL_KEYS], 'pageKeys.rail'],
+                    [[TERM_VIEW_KEY], 'pageKeys.termView'],
+                    [[PALETTE_KEY], 'settings.general.scPalette'],
+                    [[PALETTE_CMD_KEY], 'pageKeys.paletteCmd'],
+                    [[SUBS_OPEN_KEY], 'pageKeys.subs'],
+                  ] as Row[])
+                : []),
+            ],
+          ],
+        ] as [I18nKey, Row[]][])
+      : []),
+    [
+      'pageKeys.gConvo',
+      [
+        [[FIND_IN_CONVO_KEY], 'pageKeys.findConvo'],
+        [[FILES_PANEL_KEY], 'pageKeys.filesPanel'],
+        [[CHANGES_PANEL_KEY], 'pageKeys.changesPanel'],
+        [[MODEL_PICK_KEY], 'pageKeys.modelPick'],
+        [['[', ']'], 'pageKeys.jump'],
+        ...(mac ? ([[['Ctrl+O'], 'pageKeys.fold']] as Row[]) : []),
+        [['?'], 'pageKeys.help'],
+      ],
+    ],
     [
       'pageKeys.gInput',
       [
