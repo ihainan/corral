@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -546,5 +547,135 @@ echo "SHOULD_NOT_RUN"
 	if _, statErr := os.Stat(argsLog); statErr == nil {
 		b, _ := os.ReadFile(argsLog)
 		t.Fatalf("opencode must NOT be invoked when working timeout is unavailable; got args=%q", string(b))
+	}
+
+	// Case 4: When experimental.usage.limits returns {"data": null}, opencodeQuotaCommand
+	//         invokes `timeout -k 5 10 opencode api integration.get opencode` and appends
+	//         the integration metadata after the marker.
+	os.Remove(argsLog)
+	os.Remove(timeoutLog)
+	os.WriteFile(filepath.Join(localBin, "timeout"), []byte(`#!/bin/sh
+if [ "$1" = "-k" ] && [ "$2" = "1" ] && [ "$3" = "1" ] && [ "$4" = "true" ]; then
+  exit 0
+fi
+printf '%s\n' "$*" >> `+timeoutLog+`
+shift 3
+exec "$@"
+`), 0o755)
+	os.WriteFile(fakeOC, []byte(`#!/bin/sh
+printf '%s\n' "$*" >> `+argsLog+`
+if [ "$1" = "service" ] && [ "$2" = "status" ]; then
+  echo "http://127.0.0.1:49374"
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "experimental.usage.limits" ]; then
+  echo '{"data": null}'
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "integration.get" ] && [ "$3" = "opencode" ]; then
+  echo '{"data":{"id":"opencode","connections":[{"type":"credential","id":"c1","method":"oauth"},{"type":"credential","id":"c2","method":"key"}]}}'
+  exit 0
+fi
+exit 1
+`), 0o755)
+	c = exec.Command("sh", "-c", cmdStr)
+	c.Env = append(os.Environ(), "HOME="+home)
+	out, err = c.Output()
+	if err != nil {
+		t.Fatalf("opencodeQuotaCommand (data:null + integration.get) failed: %v", err)
+	}
+	tBytes, _ = os.ReadFile(timeoutLog)
+	tLines = strings.Split(strings.TrimSpace(string(tBytes)), "\n")
+	if len(tLines) != 3 ||
+		tLines[0] != "-k 5 30 opencode service status" ||
+		tLines[1] != "-k 5 30 opencode api experimental.usage.limits" ||
+		tLines[2] != "-k 5 10 opencode api integration.get opencode" {
+		t.Fatalf("expected 3 bounded calls for data:null, got %q", string(tBytes))
+	}
+	usageOut, igOut := splitOpenCodeQuotaOutput(out)
+	if !isOpenCodeUsageDataNull(usageOut) {
+		t.Fatalf("expected usageOut data:null, got %q", usageOut)
+	}
+	if isOpenCodeIntegrationSignedOut(igOut) {
+		t.Fatalf("must NOT report signed out when oauth connection still exists: %q", igOut)
+	}
+}
+
+func TestSubscriptionsCodexLogoutCheckCommandCustomCodexHome(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cmdStr := codexLogoutCheckCommand()
+	chk := exec.Command("sh", "-n")
+	chk.Stdin = strings.NewReader(cmdStr)
+	if out, err := chk.CombinedOutput(); err != nil {
+		t.Fatalf("codexLogoutCheckCommand sh -n failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat("/proc/self/environ"); err != nil {
+		t.Skip("no /proc/self/environ on this platform")
+	}
+
+	home := t.TempDir()
+	defaultCodex := filepath.Join(home, ".codex")
+	customCodex := filepath.Join(home, "custom-codex")
+	if err := os.MkdirAll(defaultCodex, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(customCodex, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake `codex`: default ~/.codex is Not logged in, while custom CODEX_HOME is Logged in using ChatGPT.
+	fakeCodex := filepath.Join(localBin, "codex")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$CODEX_HOME" = %q ]; then
+  echo "Logged in using ChatGPT"
+  exit 0
+fi
+echo "Not logged in"
+exit 0
+`, customCodex)
+	if err := os.WriteFile(fakeCodex, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a background child process in the same $HOME carrying CODEX_HOME=customCodex so /proc/<pid>/environ exposes it.
+	holder := exec.Command("sleep", "30")
+	holder.Env = []string{"HOME=" + home, "CODEX_HOME=" + customCodex, "PATH=/usr/bin:/bin"}
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = holder.Process.Kill()
+		_ = holder.Wait()
+	}()
+
+	// Wait briefly until /proc/<pid>/environ is visible.
+	c := exec.Command("sh", "-c", cmdStr)
+	c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+	out, err := c.Output()
+	if err != nil {
+		t.Fatalf("codexLogoutCheckCommand failed: %v", err)
+	}
+	if isCodexExplicitlySignedOut(out) {
+		t.Fatalf("custom CODEX_HOME logged in using ChatGPT must NOT be treated as signed out; out=%q", out)
+	}
+
+	// Now make both default ~/.codex and custom CODEX_HOME explicitly signed out -> must return true.
+	if err := os.WriteFile(fakeCodex, []byte("#!/bin/sh\nif [ \"$CODEX_HOME\" = \""+customCodex+"\" ]; then\n  echo \"Logged in using an API key\"\nelse\n  echo \"Not logged in\"\nfi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c2 := exec.Command("sh", "-c", cmdStr)
+	c2.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+	out2, err := c2.Output()
+	if err != nil {
+		t.Fatalf("codexLogoutCheckCommand (all signed out) failed: %v", err)
+	}
+	if !isCodexExplicitlySignedOut(out2) {
+		t.Fatalf("all CODEX_HOME dirs explicitly signed out must return true; out=%q", out2)
 	}
 }

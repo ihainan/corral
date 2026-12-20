@@ -430,3 +430,453 @@ func TestMergeSubscriptionHostsDeterministicTieBreak(t *testing.T) {
 		}
 	}
 }
+
+func TestSubscriptionHiddenPersistenceAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+
+	alice, err := s.CreateUser(ctx, "alice", "Alice", "hash", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := s.CreateUser(ctx, "bob", "Bob", "hash", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "claude",
+		AccountKey: "acc-hide-1",
+		HostID:     10,
+		HostName:   "dev-1",
+		QuotaJSON:  json.RawMessage(`{"known":true,"five_hour":{"used":20,"resets_at":1900000000}}`),
+		UpdatedAt:  now.Unix(),
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-user isolation: bob cannot hide alice's snapshot.
+	if _, err := s.SetSubscriptionHidden(ctx, bob.ID, "claude", "acc-hide-1", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("bob hiding alice's snapshot: got %v, want ErrNotFound", err)
+	}
+	// Missing snapshot returns ErrNotFound.
+	if _, err := s.SetSubscriptionHidden(ctx, alice.ID, "claude", "missing", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hiding missing snapshot: got %v, want ErrNotFound", err)
+	}
+
+	// Hide alice's snapshot.
+	now = now.Add(30 * time.Second)
+	hiddenAt := now.Unix()
+	updated, err := s.SetSubscriptionHidden(ctx, alice.ID, "claude", "acc-hide-1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.HiddenAt != hiddenAt {
+		t.Fatalf("HiddenAt = %d, want %d", updated.HiddenAt, hiddenAt)
+	}
+
+	// Subsequent UpsertSubscriptionSnapshot and EnsureSubscriptionHost MUST preserve hidden_at.
+	now = now.Add(60 * time.Second)
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "claude",
+		AccountKey: "acc-hide-1",
+		HostID:     10,
+		HostName:   "dev-1",
+		QuotaJSON:  json.RawMessage(`{"known":true,"five_hour":{"used":55,"resets_at":1900000000}}`),
+		UpdatedAt:  now.Unix(),
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureSubscriptionHost(ctx, alice.ID, "claude", "acc-hide-1", 10, "dev-1"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "claude", "acc-hide-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HiddenAt != hiddenAt {
+		t.Fatalf("upsert/ensure reset HiddenAt: got %d, want %d", got.HiddenAt, hiddenAt)
+	}
+	if string(got.QuotaJSON) != `{"known":true,"five_hour":{"used":55,"resets_at":1900000000}}` {
+		t.Fatalf("quota was not updated while preserving hidden_at: %s", got.QuotaJSON)
+	}
+
+	// ListSubscriptionSnapshots also populates HiddenAt.
+	list, err := s.ListSubscriptionSnapshots(ctx, alice.ID)
+	if err != nil || len(list) != 1 || list[0].HiddenAt != hiddenAt {
+		t.Fatalf("ListSubscriptionSnapshots hidden_at mismatch: list=%+v err=%v", list, err)
+	}
+
+	// Unhide restores HiddenAt to 0 and strictly increments HiddenUpdatedAt even within the same second.
+	firstRev := updated.HiddenUpdatedAt
+	if firstRev <= 0 {
+		t.Fatalf("expected positive HiddenUpdatedAt on hide, got %d", firstRev)
+	}
+	unhidden, err := s.SetSubscriptionHidden(ctx, alice.ID, "claude", "acc-hide-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unhidden.HiddenAt != 0 {
+		t.Fatalf("unhidden HiddenAt = %d, want 0", unhidden.HiddenAt)
+	}
+	if unhidden.HiddenUpdatedAt <= firstRev {
+		t.Fatalf("unhide HiddenUpdatedAt = %d, want > %d", unhidden.HiddenUpdatedAt, firstRev)
+	}
+	rehidden, err := s.SetSubscriptionHidden(ctx, alice.ID, "claude", "acc-hide-1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rehidden.HiddenUpdatedAt <= unhidden.HiddenUpdatedAt {
+		t.Fatalf("rehide HiddenUpdatedAt = %d, want > %d", rehidden.HiddenUpdatedAt, unhidden.HiddenUpdatedAt)
+	}
+}
+
+func TestSubscriptionPromotePlaceholderAndSignedOutWatermark(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+
+	alice, err := s.CreateUser(ctx, "alice", "Alice", "hash", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Placeholder hidden during first refresh -> promoted ws:* inherits hidden state.
+	if err := s.EnsureSubscriptionHost(ctx, alice.ID, "opencode", "host:10", 10, "box-1"); err != nil {
+		t.Fatal(err)
+	}
+	hid, err := s.SetSubscriptionHidden(ctx, alice.ID, "opencode", "host:10", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "opencode",
+		AccountKey: "ws:abc",
+		HostID:     10,
+		HostName:   "box-1",
+		QuotaJSON:  json.RawMessage(`{"known":true}`),
+		UpdatedAt:  now.Unix(),
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PromoteSubscriptionPlaceholder(ctx, alice.ID, "opencode", "host:10", "ws:abc"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "opencode", "host:10"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("host:10 placeholder must be deleted after promotion, got err=%v", err)
+	}
+	ws, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "opencode", "ws:abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws.HiddenAt != hid.HiddenAt || ws.HiddenUpdatedAt != hid.HiddenUpdatedAt {
+		t.Fatalf("promoted ws:abc lost hidden state: got (%d,%d), want (%d,%d)", ws.HiddenAt, ws.HiddenUpdatedAt, hid.HiddenAt, hid.HiddenUpdatedAt)
+	}
+
+	// 2. Untouched placeholder must NOT clobber an already-hidden ws:abc.
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "opencode",
+		AccountKey: "host:10",
+		HostID:     10,
+		HostName:   "box-1",
+		QuotaJSON:  json.RawMessage(`{"known":false}`),
+		UpdatedAt:  0,
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PromoteSubscriptionPlaceholder(ctx, alice.ID, "opencode", "host:10", "ws:abc"); err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "opencode", "ws:abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws2.HiddenAt != hid.HiddenAt || ws2.HiddenUpdatedAt != hid.HiddenUpdatedAt {
+		t.Fatalf("untouched placeholder clobbered hidden ws:abc: got (%d,%d), want (%d,%d)", ws2.HiddenAt, ws2.HiddenUpdatedAt, hid.HiddenAt, hid.HiddenUpdatedAt)
+	}
+
+	// 3. Per-host signed_out_at persists alongside last_refresh_at without clobbering it.
+	allowed, _, _, err := s.TryClaimSubscriptionHostRefresh(ctx, alice.ID, 10, "codex", 300)
+	if err != nil || !allowed {
+		t.Fatalf("TryClaimSubscriptionHostRefresh failed: allowed=%v err=%v", allowed, err)
+	}
+	refreshAt, err := s.GetSubscriptionHostRefreshAt(ctx, alice.ID, 10, "codex")
+	if err != nil || refreshAt != now.Unix() {
+		t.Fatalf("GetSubscriptionHostRefreshAt = %d, want %d (err=%v)", refreshAt, now.Unix(), err)
+	}
+	if err := s.SetSubscriptionHostSignedOutAt(ctx, alice.ID, 10, "codex", now.Unix()+50); err != nil {
+		t.Fatal(err)
+	}
+	wm, err := s.GetSubscriptionHostSignedOutAt(ctx, alice.ID, 10, "codex")
+	if err != nil || wm != now.Unix()+50 {
+		t.Fatalf("GetSubscriptionHostSignedOutAt = %d, want %d (err=%v)", wm, now.Unix()+50, err)
+	}
+	refreshAtAfter, err := s.GetSubscriptionHostRefreshAt(ctx, alice.ID, 10, "codex")
+	if err != nil || refreshAtAfter != refreshAt {
+		t.Fatalf("SetSubscriptionHostSignedOutAt clobbered last_refresh_at: got %d, want %d", refreshAtAfter, refreshAt)
+	}
+	if err := s.SetSubscriptionHostSignedOutAt(ctx, alice.ID, 10, "codex", 0); err != nil {
+		t.Fatal(err)
+	}
+	wmCleared, err := s.GetSubscriptionHostSignedOutAt(ctx, alice.ID, 10, "codex")
+	if err != nil || wmCleared != 0 {
+		t.Fatalf("cleared signed_out_at = %d, want 0 (err=%v)", wmCleared, err)
+	}
+}
+
+func TestPruneSubscriptionHostSingleAndMultiHost(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+
+	alice, err := s.CreateUser(ctx, "alice", "Alice", "hash", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := s.CreateUser(ctx, "bob", "Bob", "hash", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Single-host Claude snapshot on host 10.
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "claude",
+		AccountKey: "single-host-acc",
+		HostID:     10,
+		HostName:   "gpu-1",
+		QuotaJSON:  json.RawMessage(`{"known":true}`),
+		UpdatedAt:  now.Unix(),
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Multi-host Claude snapshot seen on host 20 (primary) and host 30.
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "claude",
+		AccountKey: "multi-host-acc",
+		HostID:     30,
+		HostName:   "gpu-3",
+		QuotaJSON:  json.RawMessage(`{"known":true}`),
+		UpdatedAt:  now.Add(-5 * time.Minute).Unix(),
+		SeenAt:     now.Add(-5 * time.Minute).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "claude",
+		AccountKey: "multi-host-acc",
+		HostID:     20,
+		HostName:   "gpu-2",
+		QuotaJSON:  json.RawMessage(`{"known":true}`),
+		UpdatedAt:  now.Unix(),
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Another provider (codex) on host 10 must not be touched by pruning claude.
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "codex",
+		AccountKey: "host:10",
+		HostID:     10,
+		HostName:   "gpu-1",
+		QuotaJSON:  json.RawMessage(`{"known":true}`),
+		UpdatedAt:  now.Unix(),
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pruning host 10 for bob does nothing and leaves alice intact.
+	changed, err := s.PruneSubscriptionHost(ctx, bob.ID, "claude", 10)
+	if err != nil || changed {
+		t.Fatalf("bob prune should not change anything: changed=%v err=%v", changed, err)
+	}
+
+	// Pruning host 10 for alice/claude deletes single-host-acc, keeps codex and multi-host-acc.
+	changed, err = s.PruneSubscriptionHost(ctx, alice.ID, "claude", 10)
+	if err != nil || !changed {
+		t.Fatalf("prune host 10: changed=%v err=%v", changed, err)
+	}
+	if _, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "claude", "single-host-acc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("single-host-acc should be deleted, got err=%v", err)
+	}
+	if _, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "codex", "host:10"); err != nil {
+		t.Fatalf("codex on host 10 should remain intact, got err=%v", err)
+	}
+
+	// Pruning primary host 20 from multi-host-acc keeps row and promotes host 30 (gpu-3).
+	changed, err = s.PruneSubscriptionHost(ctx, alice.ID, "claude", 20)
+	if err != nil || !changed {
+		t.Fatalf("prune host 20: changed=%v err=%v", changed, err)
+	}
+	multi, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "claude", "multi-host-acc")
+	if err != nil {
+		t.Fatalf("multi-host-acc should survive pruning host 20: %v", err)
+	}
+	if multi.HostID != 30 || multi.HostName != "gpu-3" {
+		t.Fatalf("expected promoted host 30/gpu-3, got %d/%q", multi.HostID, multi.HostName)
+	}
+	if len(multi.Hosts) != 1 || multi.Hosts[0].HostID != 30 {
+		t.Fatalf("expected only host 30 remaining, got %+v", multi.Hosts)
+	}
+
+	// Pruning the last remaining host 30 deletes multi-host-acc.
+	changed, err = s.PruneSubscriptionHost(ctx, alice.ID, "claude", 30)
+	if err != nil || !changed {
+		t.Fatalf("prune host 30: changed=%v err=%v", changed, err)
+	}
+	if _, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "claude", "multi-host-acc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("multi-host-acc should be deleted after pruning last host, got err=%v", err)
+	}
+}
+
+func TestPruneCodexHostOnSignOutBlocksStaleUpsert(t *testing.T) {
+	ctx := context.Background()
+	s, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+
+	alice, err := s.CreateUser(ctx, "alice", "Alice", "hash", RoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapUpdated := now.Unix() + 25
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "codex",
+		AccountKey: "host:10",
+		HostID:     10,
+		HostName:   "codex-10",
+		QuotaJSON:  json.RawMessage(`{"known":true,"weekly":{"used":40,"resets_at":1900000000}}`),
+		UpdatedAt:  snapUpdated,
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Another host's Codex snapshot must stay untouched.
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "codex",
+		AccountKey: "host:20",
+		HostID:     20,
+		HostName:   "codex-20",
+		QuotaJSON:  json.RawMessage(`{"known":true,"weekly":{"used":10,"resets_at":1900000000}}`),
+		UpdatedAt:  now.Unix(),
+		SeenAt:     now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomically prune host 10 and persist watermark = max(nowUnix, maxUpdatedAt).
+	wm, pruned, err := s.PruneCodexHostOnSignOut(ctx, alice.ID, 10, now.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pruned {
+		t.Fatalf("expected pruned=true for host 10")
+	}
+	if wm != snapUpdated {
+		t.Fatalf("watermark = %d, want max(now=%d, snapUpdated=%d) = %d", wm, now.Unix(), snapUpdated, snapUpdated)
+	}
+	if _, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "codex", "host:10"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("host:10 should be deleted after PruneCodexHostOnSignOut, got err=%v", err)
+	}
+	if _, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "codex", "host:20"); err != nil {
+		t.Fatalf("host:20 must remain intact: %v", err)
+	}
+
+	// Simulate an interleaved stale poll that already passed in-memory checks
+	// before sign-out and now enters UpsertSubscriptionSnapshot concurrently.
+	var wg sync.WaitGroup
+	staleTimestamps := []int64{snapUpdated - 100, snapUpdated - 1, snapUpdated}
+	for _, ts := range staleTimestamps {
+		wg.Add(1)
+		go func(u int64) {
+			defer wg.Done()
+			if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+				OwnerID:    alice.ID,
+				Provider:   "codex",
+				AccountKey: "host:10",
+				HostID:     10,
+				HostName:   "codex-10",
+				QuotaJSON:  json.RawMessage(`{"known":true,"weekly":{"used":40,"resets_at":1900000000}}`),
+				UpdatedAt:  u,
+				SeenAt:     now.Unix(),
+			}); err != nil {
+				t.Errorf("stale upsert(%d) returned error: %v", u, err)
+			}
+		}(ts)
+	}
+	wg.Wait()
+
+	if _, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "codex", "host:10"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale UpsertSubscriptionSnapshot resurrected pruned codex snapshot: err=%v", err)
+	}
+	gotWM, err := s.GetSubscriptionHostSignedOutAt(ctx, alice.ID, 10, "codex")
+	if err != nil || gotWM != wm {
+		t.Fatalf("signed_out_at = %d, want %d (err=%v)", gotWM, wm, err)
+	}
+
+	// A strictly newer post-relogin snapshot clears signed_out_at and writes atomically.
+	newerTS := wm + 1
+	if err := s.UpsertSubscriptionSnapshot(ctx, SubscriptionSnapshot{
+		OwnerID:    alice.ID,
+		Provider:   "codex",
+		AccountKey: "host:10",
+		HostID:     10,
+		HostName:   "codex-10",
+		QuotaJSON:  json.RawMessage(`{"known":true,"weekly":{"used":5,"resets_at":1900000000}}`),
+		UpdatedAt:  newerTS,
+		SeenAt:     newerTS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := s.GetSubscriptionSnapshot(ctx, alice.ID, "codex", "host:10")
+	if err != nil {
+		t.Fatalf("expected restored snapshot after relogin: %v", err)
+	}
+	if restored.UpdatedAt != newerTS {
+		t.Fatalf("restored UpdatedAt = %d, want %d", restored.UpdatedAt, newerTS)
+	}
+	clearedWM, err := s.GetSubscriptionHostSignedOutAt(ctx, alice.ID, 10, "codex")
+	if err != nil || clearedWM != 0 {
+		t.Fatalf("signed_out_at after relogin = %d, want 0 (err=%v)", clearedWM, err)
+	}
+}

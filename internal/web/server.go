@@ -167,6 +167,8 @@ type Server struct {
 	codexQuotaSeen           codexQuotaRecorded                                                                               // deduplicates passive Codex rollout quota writes to SQLite
 	devinQuota               devinQuotaTracker                                                                                // throttles & singleflights Devin local cache reads per (owner, host)
 	opencodeRefresh          openCodeRefreshTracker                                                                           // singleflights OpenCode quota fetches per (owner, host)
+	claudeAuthSweep          subAuthSweepTracker                                                                              // 60s-throttled singleflight Claude logout checks on Subscriptions view
+	codexAuthSweep           subAuthSweepTracker                                                                              // 60s-throttled singleflight Codex logout checks on Subscriptions view
 	subRefreshErrors         subRefreshErrorStore                                                                             // records latest background refresh error code per subscription item
 	opencodeHostSeen         hostThrottle                                                                                     // deduplicates passive OpenCode host registration in SQLite
 	subscriptionRefreshFn    func(ctx context.Context, ownerID int64, provider, accountKey string) (quotaInfo, string, error) // test hook; nil uses real SSH refresh
@@ -583,6 +585,7 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/sessions/{id}/pane-env/reveal", SignedIn, s.apiPaneEnvReveal)
 	s.handle("GET /api/subscriptions", SignedIn, s.apiListSubscriptions)
 	s.handle("POST /api/subscriptions/refresh", SignedIn, s.apiRefreshSubscription)
+	s.handle("POST /api/subscriptions/hidden", SignedIn, s.apiSetSubscriptionHidden)
 	s.handle("GET /api/sessions/{id}/files/download", SignedIn, s.apiFilesDownload)
 	s.handle("GET /api/sessions/{id}/files/view", SignedIn, s.apiFilesView)
 	s.handle("GET /api/sessions/{id}/files/text", SignedIn, s.apiFilesText)

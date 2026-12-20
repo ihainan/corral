@@ -67,6 +67,14 @@ export interface SubscriptionItem {
   refresh_error?: string
   next_refresh_at?: number
   refreshing?: boolean
+  hidden?: boolean
+  hidden_at?: number
+  hidden_updated_at?: number
+}
+
+export interface SubscriptionHiddenResponse {
+  item: SubscriptionItem
+  server_time: number
 }
 
 export interface SubscriptionsListResponse {
@@ -751,29 +759,173 @@ export function subscriptionItemKey(item: Pick<SubscriptionItem, 'provider' | 'a
   return `${item.provider}\0${item.account_key}`
 }
 
+export function subscriptionDisplayName(
+  item: Pick<SubscriptionItem, 'provider' | 'account_label' | 'host_name'>,
+): string {
+  const provider = providerDisplayName(item.provider)
+  const detail = item.provider !== 'devin' && item.account_label?.trim()
+    ? item.account_label.trim()
+    : item.host_name?.trim() || ''
+  return detail ? `${provider} · ${detail}` : provider
+}
+
 // Merges an incoming subscription list (from load() or polling) with the
-// current list per card, keeping whichever snapshot has the newer updated_at
-// and preserving the later cooldown timestamp so stale GET responses never
-// overwrite a card that was just refreshed.
+// current list per card, keeping whichever snapshot has the newer updated_at,
+// preserving the later cooldown timestamp, and merging hidden state strictly by
+// monotonic hidden_updated_at (and in-flight pendingHiddenKeys) so stale GET
+// responses never overwrite a card that was just refreshed, hidden, restored,
+// or promoted from a host:<id> placeholder to a workspace/account key.
 export function mergeSubscriptionItems(
   current: readonly SubscriptionItem[] | null,
   incoming: readonly SubscriptionItem[],
+  pendingHiddenKeys?: ReadonlySet<string>,
 ): SubscriptionItem[] {
   if (!current || current.length === 0) return [...incoming]
   const curByKey = new Map<string, SubscriptionItem>()
   for (const item of current) {
     curByKey.set(subscriptionItemKey(item), item)
   }
-  return incoming.map((inc) => {
-    const cur = curByKey.get(subscriptionItemKey(inc))
-    if (!cur) return inc
+  const incomingKeys = new Set<string>()
+  for (const inc of incoming) {
+    incomingKeys.add(subscriptionItemKey(inc))
+  }
+
+  const mergePair = (
+    cur: SubscriptionItem,
+    inc: SubscriptionItem,
+    pendingKey: string,
+    preferCurBase: boolean,
+  ): SubscriptionItem => {
     const maxCooldown = Math.max(cur.next_refresh_at ?? 0, inc.next_refresh_at ?? 0)
     const nextRefreshAt = maxCooldown > 0 ? maxCooldown : undefined
-    if (cur.updated_at > inc.updated_at) {
-      return nextRefreshAt !== cur.next_refresh_at ? { ...cur, next_refresh_at: nextRefreshAt } : cur
+
+    const curKey = subscriptionItemKey(cur)
+    const isPendingHidden =
+      (pendingHiddenKeys?.has(curKey) ?? false) || (pendingHiddenKeys?.has(pendingKey) ?? false)
+    const curHiddenRev = cur.hidden_updated_at ?? 0
+    const incHiddenRev = inc.hidden_updated_at ?? 0
+    let keepCurHidden: boolean
+    if (isPendingHidden) {
+      keepCurHidden = true
+    } else if (curHiddenRev !== incHiddenRev) {
+      keepCurHidden = curHiddenRev > incHiddenRev
+    } else if (preferCurBase) {
+      keepCurHidden = true
+    } else if (cur.updated_at > inc.updated_at) {
+      keepCurHidden = (cur.hidden_at ?? 0) >= (inc.hidden_at ?? 0)
+    } else {
+      keepCurHidden = false
     }
-    return nextRefreshAt !== inc.next_refresh_at ? { ...inc, next_refresh_at: nextRefreshAt } : inc
-  })
+
+    const base = preferCurBase || cur.updated_at > inc.updated_at ? cur : inc
+    const nextHidden = keepCurHidden ? cur.hidden : inc.hidden
+    const nextHiddenAt = keepCurHidden ? cur.hidden_at : inc.hidden_at
+    const nextHiddenUpdatedAt = keepCurHidden ? cur.hidden_updated_at : inc.hidden_updated_at
+
+    if (
+      nextRefreshAt === base.next_refresh_at &&
+      nextHidden === base.hidden &&
+      nextHiddenAt === base.hidden_at &&
+      nextHiddenUpdatedAt === base.hidden_updated_at
+    ) {
+      return base
+    }
+    return {
+      ...base,
+      ...(nextRefreshAt !== undefined ? { next_refresh_at: nextRefreshAt } : {}),
+      hidden: nextHidden,
+      hidden_at: nextHiddenAt,
+      hidden_updated_at: nextHiddenUpdatedAt,
+    }
+  }
+
+  const out: SubscriptionItem[] = []
+  const emittedKeys = new Set<string>()
+  for (const inc of incoming) {
+    const key = subscriptionItemKey(inc)
+    const cur = curByKey.get(key)
+    if (cur) {
+      out.push(mergePair(cur, inc, key, false))
+      emittedKeys.add(key)
+      continue
+    }
+    if (
+      (inc.provider === 'opencode' || inc.provider === 'devin') &&
+      inc.host_id > 0 &&
+      inc.account_key === `host:${inc.host_id}`
+    ) {
+      const promoted = current.filter(
+        (c) =>
+          c.provider === inc.provider &&
+          !c.account_key.startsWith('host:') &&
+          (c.host_id === inc.host_id || (c.hosts?.some((h) => h.host_id === inc.host_id) ?? false)) &&
+          !incomingKeys.has(subscriptionItemKey(c)),
+      )
+      if (promoted.length > 0) {
+        for (const promotedCur of promoted) {
+          const pKey = subscriptionItemKey(promotedCur)
+          if (emittedKeys.has(pKey)) continue
+          out.push(mergePair(promotedCur, inc, key, true))
+          emittedKeys.add(pKey)
+        }
+        continue
+      }
+    }
+    out.push(inc)
+    emittedKeys.add(key)
+  }
+  return out
+}
+
+// Applies an authoritative POST /api/subscriptions/hidden response to the local
+// list, adopting the server's hidden/hidden_at/hidden_updated_at directly and
+// replacing any superseded host:<id> placeholder key when promoted to ws:<id>.
+export function applyAuthoritativeHiddenItem(
+  prev: readonly SubscriptionItem[] | null,
+  oldKey: string,
+  authItem: SubscriptionItem,
+): SubscriptionItem[] | null {
+  if (!prev) return prev
+  const newKey = subscriptionItemKey(authItem)
+  const mergeWithAuth = (cur: SubscriptionItem): SubscriptionItem => {
+    const maxCooldown = Math.max(cur.next_refresh_at ?? 0, authItem.next_refresh_at ?? 0)
+    const nextRefreshAt = maxCooldown > 0 ? maxCooldown : undefined
+    const promotedFromPlaceholder =
+      cur.account_key.startsWith('host:') && !authItem.account_key.startsWith('host:')
+    const base = promotedFromPlaceholder || authItem.updated_at >= cur.updated_at ? authItem : cur
+    return {
+      ...base,
+      ...(nextRefreshAt !== undefined ? { next_refresh_at: nextRefreshAt } : {}),
+      hidden: authItem.hidden,
+      hidden_at: authItem.hidden_at,
+      hidden_updated_at: authItem.hidden_updated_at,
+    }
+  }
+  const hasNewKey = prev.some((cur) => subscriptionItemKey(cur) === newKey)
+  const next: SubscriptionItem[] = []
+  let placed = false
+  for (const cur of prev) {
+    const curKey = subscriptionItemKey(cur)
+    if (curKey === newKey) {
+      if (!placed) {
+        next.push(mergeWithAuth(cur))
+        placed = true
+      }
+      continue
+    }
+    if (newKey !== oldKey && curKey === oldKey) {
+      if (!hasNewKey && !placed) {
+        next.push(mergeWithAuth(cur))
+        placed = true
+      }
+      continue
+    }
+    next.push(cur)
+  }
+  if (!placed) {
+    next.push(authItem)
+  }
+  return next
 }
 
 export interface RefreshAllSummaryCounts {
@@ -830,6 +982,7 @@ export function formatRefreshAllSummary(
 export function refreshableSubscriptions(items: readonly SubscriptionItem[], nowSec: number): SubscriptionItem[] {
   return items.filter(
     (item) =>
+      !item.hidden &&
       item.can_refresh &&
       !item.refreshing &&
       refreshCooldownRemaining(item.next_refresh_at, nowSec) === 0,
@@ -839,6 +992,7 @@ export function refreshableSubscriptions(items: readonly SubscriptionItem[], now
 export type SubscriptionRefreshErrorKey =
   | 'subs.hostOfflineHint'
   | 'subs.accountChanged'
+  | 'subs.errSignedOut'
   | 'subs.opencodeNotRunning'
   | 'subs.opencodeUnsupported'
   | 'subs.refreshFailedManual'
@@ -850,6 +1004,8 @@ export function subscriptionRefreshErrorKey(code?: string): SubscriptionRefreshE
       return 'subs.hostOfflineHint'
     case 'account_changed':
       return 'subs.accountChanged'
+    case 'signed_out':
+      return 'subs.errSignedOut'
     case 'opencode_not_running':
       return 'subs.opencodeNotRunning'
     case 'opencode_unsupported':
