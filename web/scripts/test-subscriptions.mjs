@@ -40,6 +40,7 @@ const {
   formatForecastSummary,
   formatRefreshAllSummary,
   mergeSubscriptionItems,
+  applyAuthoritativeHiddenItem,
   subscriptionWindowDetailMode,
   subscriptionWindowState,
   providerDisplayName,
@@ -628,6 +629,149 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.equal(byKey.get('devin:c').updated_at, 2500, 'newer GET response updates card')
   assert.equal(byKey.get('agy:d').updated_at, 1800, 'new card from GET is included')
 
+  // P1-4 / P1-5 regression: after hiding opencode host:77 and promoting via Undo
+  // (applyAuthoritativeHiddenItem replacing host:77 with visible ws:abc), a late
+  // pre-promotion GET returning hidden host:77 must NOT drop ws:abc or revert it.
+  {
+    const hiddenPlaceholder = {
+      provider: 'opencode',
+      account_key: 'host:77',
+      host_id: 77,
+      host_name: 'oc-77',
+      hosts: [{ host_id: 77, host_name: 'oc-77', seen_at: 90 }],
+      quota: { known: false },
+      updated_at: 0,
+      seen_at: 90,
+      can_refresh: true,
+      hidden: true,
+      hidden_at: 100,
+      hidden_updated_at: 100,
+    }
+    const promotedVisible = {
+      provider: 'opencode',
+      account_key: 'ws:abc',
+      host_id: 77,
+      host_name: 'oc-77',
+      hosts: [{ host_id: 77, host_name: 'oc-77', seen_at: 150 }],
+      quota: { known: true, weekly: { used: 18, resets_at: 9999 } },
+      updated_at: 150,
+      seen_at: 150,
+      can_refresh: true,
+      hidden: false,
+      hidden_at: 0,
+      hidden_updated_at: 200,
+      next_refresh_at: 450,
+    }
+    const afterUndo = applyAuthoritativeHiddenItem([hiddenPlaceholder], 'opencode\0host:77', promotedVisible)
+    assert.equal(afterUndo.length, 1)
+    assert.equal(afterUndo[0].account_key, 'ws:abc')
+    assert.equal(afterUndo[0].hidden, false)
+
+    const afterLateGet = mergeSubscriptionItems(afterUndo, [{ ...hiddenPlaceholder, next_refresh_at: 500 }])
+    assert.equal(afterLateGet.length, 1, 'late GET with host:77 must replace placeholder with promoted ws:abc')
+    assert.equal(afterLateGet[0].account_key, 'ws:abc', 'must keep promoted ws:abc instead of reverting to host:77')
+    assert.equal(afterLateGet[0].hidden, false, 'must keep visible state from newer hidden_updated_at=200')
+    assert.equal(afterLateGet[0].hidden_updated_at, 200)
+    assert.equal(afterLateGet[0].next_refresh_at, 500, 'must still keep max next_refresh_at cooldown')
+
+    // Multi-host promoted workspace (linked via hosts[]) and Devin placeholder promotion are also preserved.
+    const devinPromoted = {
+      provider: 'devin',
+      account_key: 'user-devin-88',
+      host_id: 99,
+      host_name: 'dv-99',
+      hosts: [
+        { host_id: 99, host_name: 'dv-99', seen_at: 200 },
+        { host_id: 88, host_name: 'dv-88', seen_at: 180 },
+      ],
+      quota: { known: true, daily: { used: 22, resets_at: 9999 } },
+      updated_at: 200,
+      seen_at: 200,
+      can_refresh: true,
+      hidden: false,
+      hidden_at: 0,
+      hidden_updated_at: 220,
+    }
+    const lateDevinPlaceholder = {
+      provider: 'devin',
+      account_key: 'host:88',
+      host_id: 88,
+      host_name: 'dv-88',
+      hosts: [{ host_id: 88, host_name: 'dv-88', seen_at: 100 }],
+      quota: { known: false },
+      updated_at: 0,
+      seen_at: 100,
+      can_refresh: true,
+      hidden: true,
+      hidden_at: 110,
+      hidden_updated_at: 110,
+    }
+    const mergedDevin = mergeSubscriptionItems([devinPromoted], [lateDevinPlaceholder])
+    assert.equal(mergedDevin.length, 1)
+    assert.equal(mergedDevin[0].account_key, 'user-devin-88')
+    assert.equal(mergedDevin[0].hidden, false)
+
+    // Devin cache snapshot timestamps can predate host:<id> placeholder wall-clock updated_at.
+    // Both mergeSubscriptionItems and applyAuthoritativeHiddenItem must preserve promoted org:acme.
+    const devinOrgAcme = {
+      provider: 'devin',
+      account_key: 'org:acme',
+      host_id: 5,
+      host_name: 'dv-5',
+      hosts: [{ host_id: 5, host_name: 'dv-5', seen_at: 1000 }],
+      quota: { known: true, weekly: { used: 12, resets_at: 9999 } },
+      updated_at: 1000,
+      seen_at: 1000,
+      can_refresh: true,
+      hidden: false,
+      hidden_at: 0,
+      hidden_updated_at: 0,
+    }
+    const devinNewerClockPlaceholder = {
+      provider: 'devin',
+      account_key: 'host:5',
+      host_id: 5,
+      host_name: 'dv-5',
+      hosts: [{ host_id: 5, host_name: 'dv-5', seen_at: 1200 }],
+      quota: { known: false },
+      updated_at: 1200,
+      seen_at: 1200,
+      can_refresh: true,
+      hidden: false,
+      hidden_at: 0,
+      hidden_updated_at: 0,
+      next_refresh_at: 1500,
+    }
+    const mergedDevinOlderCache = mergeSubscriptionItems([devinOrgAcme], [devinNewerClockPlaceholder])
+    assert.equal(mergedDevinOlderCache.length, 1, 'late host:5 GET with newer updated_at must not drop org:acme')
+    assert.equal(mergedDevinOlderCache[0].account_key, 'org:acme')
+    assert.equal(mergedDevinOlderCache[0].quota.weekly.used, 12)
+    assert.equal(mergedDevinOlderCache[0].updated_at, 1000)
+    assert.equal(mergedDevinOlderCache[0].hidden, false)
+    assert.equal(mergedDevinOlderCache[0].next_refresh_at, 1500)
+
+    const mergedDevinEqualHiddenRev = mergeSubscriptionItems(
+      [devinOrgAcme],
+      [{ ...devinNewerClockPlaceholder, hidden: true, hidden_at: 1200, hidden_updated_at: 0 }],
+    )
+    assert.equal(mergedDevinEqualHiddenRev.length, 1)
+    assert.equal(mergedDevinEqualHiddenRev[0].account_key, 'org:acme')
+    assert.equal(mergedDevinEqualHiddenRev[0].quota.weekly.used, 12)
+    assert.equal(mergedDevinEqualHiddenRev[0].hidden, false, 'promoted cur keeps hidden state on equal hidden_updated_at')
+
+    const appliedDevinOlderCache = applyAuthoritativeHiddenItem(
+      [devinNewerClockPlaceholder],
+      'devin\0host:5',
+      devinOrgAcme,
+    )
+    assert.equal(appliedDevinOlderCache.length, 1)
+    assert.equal(appliedDevinOlderCache[0].account_key, 'org:acme', 'authoritative promotion must not keep host:5 key')
+    assert.equal(appliedDevinOlderCache[0].quota.weekly.used, 12, 'authoritative promotion must adopt real quota')
+    assert.equal(appliedDevinOlderCache[0].updated_at, 1000)
+    assert.equal(appliedDevinOlderCache[0].hidden, false)
+    assert.equal(appliedDevinOlderCache[0].next_refresh_at, 1500)
+  }
+
   // Refresh-all summary formatting separates updated, unchanged, skipped (cooldown), and failed.
   assert.deepEqual(formatRefreshAllSummary({ updated: 1, unchanged: 0, skipped: 1, failed: 0 }, 'zh-CN'), {
     text: '已获取 1 个新数据，1 个冷却中已跳过',
@@ -792,7 +936,16 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   }
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true, writable: true })
   globalThis.document = { documentElement: { lang: 'zh-CN' }, hidden: false, addEventListener: () => {}, removeEventListener: () => {} }
-  globalThis.window = { setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {} }
+  globalThis.window = {
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: (fn) => {
+      fn()
+      return 1
+    },
+  }
 
   const i18nUrl = loadTsMod('../src/i18n.ts')
   const i18nMod = await import(i18nUrl)
@@ -806,7 +959,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   }
   const toasts = []
   globalThis.__SUBS_TEST_API__ = (...args) => apiHandler(...args)
-  globalThis.__SUBS_TEST_TOAST__ = (msg, err) => toasts.push({ msg, err: !!err })
+  globalThis.__SUBS_TEST_TOAST__ = (msg, err, action) => toasts.push({ msg, err: !!err, action })
 
   const apiStubUrl = toModUrl(`
     export class ApiError extends Error {
@@ -837,6 +990,7 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
       return {
         trigger: run,
         retryNow: run,
+        reload: run,
         onVisibilityChange: () => {},
         onOnline: () => {},
         markLoaded: () => {},
@@ -863,6 +1017,9 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     const icon = (name) => (props) => React.createElement('svg', { ...props, 'data-icon': name })
     export const AlertTriangle = icon('AlertTriangle')
     export const ChevronLeft = icon('ChevronLeft')
+    export const ChevronRight = icon('ChevronRight')
+    export const Eye = icon('Eye')
+    export const EyeOff = icon('EyeOff')
     export const Gauge = icon('Gauge')
     export const Info = icon('Info')
     export const RefreshCw = icon('RefreshCw')
@@ -1527,6 +1684,365 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.match(unfetchedOfflineClaudeHtml, /subs-card is-unfetched/, 'unfetched card must carry muted is-unfetched class')
   assert.match(unfetchedOfflineClaudeHtml, /未获取/, 'unfetched card must render Not fetched badge')
   assert.match(unfetchedOfflineClaudeHtml, /连接 dev-box 后可刷新/, 'offline Claude card must say connect to refresh, not auto-update')
+
+  // Helper checks for hidden subscriptions & signed_out error key.
+  {
+    const vis = makeItem('claude', 'vis-1', { updated_at: curNowSec - 10 })
+    const hid = makeItem('opencode', 'hid-1', { updated_at: curNowSec - 10, hidden: true, hidden_at: curNowSec - 5 })
+    assert.deepEqual(
+      refreshableSubscriptions([vis, hid], curNowSec).map((x) => x.account_key),
+      ['vis-1'],
+      'refreshableSubscriptions must exclude hidden items',
+    )
+    const mergedPreserved = mergeSubscriptionItems(
+      [makeItem('claude', 'vis-1', { updated_at: curNowSec, hidden: true, hidden_at: curNowSec })],
+      [makeItem('claude', 'vis-1', { updated_at: curNowSec - 60 })],
+    )
+    assert.equal(mergedPreserved[0].hidden, true, 'stale GET must preserve newer local hidden state')
+    assert.equal(mergedPreserved[0].hidden_at, curNowSec)
+    const mergedUnhidden = mergeSubscriptionItems(
+      [makeItem('claude', 'vis-1', { updated_at: curNowSec, hidden: true, hidden_at: curNowSec })],
+      [makeItem('claude', 'vis-1', { updated_at: curNowSec })],
+    )
+    assert.equal(mergedUnhidden[0].hidden, undefined, 'same/newer authoritative GET must clear hidden when unhidden')
+    assert.equal(subscriptionRefreshErrorKey('signed_out'), 'subs.errSignedOut')
+
+    // P1-5 pure regression: when updated_at is equal (or even newer on stale GET),
+    // a stale GET with an older hidden_updated_at must NOT revert a newly hidden
+    // or restored card, and hidden cards must stay excluded from refreshableSubscriptions.
+    const sameUpdatedHidden = mergeSubscriptionItems(
+      [makeItem('claude', 'p15-a', { updated_at: curNowSec, hidden: true, hidden_at: curNowSec, hidden_updated_at: curNowSec })],
+      [makeItem('claude', 'p15-a', { updated_at: curNowSec, hidden_updated_at: 0 })],
+    )
+    assert.equal(sameUpdatedHidden[0].hidden, true, 'stale GET with same updated_at and older hidden_updated_at must not unhide card')
+    assert.equal(sameUpdatedHidden[0].hidden_updated_at, curNowSec)
+    assert.deepEqual(refreshableSubscriptions(sameUpdatedHidden, curNowSec), [], 'hidden card must not re-enter refreshableSubscriptions after stale GET')
+
+    const sameUpdatedRestored = mergeSubscriptionItems(
+      [makeItem('claude', 'p15-a', { updated_at: curNowSec, hidden: undefined, hidden_at: undefined, hidden_updated_at: curNowSec + 1 })],
+      [makeItem('claude', 'p15-a', { updated_at: curNowSec, hidden: true, hidden_at: curNowSec, hidden_updated_at: curNowSec })],
+    )
+    assert.equal(sameUpdatedRestored[0].hidden, undefined, 'stale GET with older hidden_updated_at must not re-hide a restored card')
+    assert.equal(sameUpdatedRestored[0].hidden_updated_at, curNowSec + 1)
+    assert.equal(refreshableSubscriptions(sameUpdatedRestored, curNowSec).length, 1, 'restored card remains refreshable after stale GET')
+
+    // Stale GET carrying fresher quota updated_at still preserves newer hidden_updated_at.
+    const fresherQuotaStaleHidden = mergeSubscriptionItems(
+      [makeItem('claude', 'p15-b', { updated_at: curNowSec - 30, hidden: true, hidden_at: curNowSec, hidden_updated_at: curNowSec + 5 })],
+      [makeItem('claude', 'p15-b', { updated_at: curNowSec, hidden: undefined, hidden_updated_at: curNowSec, quota: { known: true, five_hour: { used: 88, resets_at: curNowSec + 3600 } } })],
+    )
+    assert.equal(fresherQuotaStaleHidden[0].quota.five_hour.used, 88, 'must adopt fresher quota')
+    assert.equal(fresherQuotaStaleHidden[0].hidden, true, 'must keep newer hidden state even when quota updated_at is newer')
+    assert.equal(fresherQuotaStaleHidden[0].hidden_updated_at, curNowSec + 5)
+
+    // In-flight pendingHiddenKeys lock protects optimistic hidden state against any concurrent GET.
+    const pendingKey = 'claude\0p15-c'
+    const lockedPending = mergeSubscriptionItems(
+      [makeItem('claude', 'p15-c', { updated_at: curNowSec, hidden: true, hidden_at: curNowSec, hidden_updated_at: curNowSec })],
+      [makeItem('claude', 'p15-c', { updated_at: curNowSec, hidden: undefined, hidden_updated_at: curNowSec + 10 })],
+      new Set([pendingKey]),
+    )
+    assert.equal(lockedPending[0].hidden, true, 'in-flight pending hidden key must not be overwritten by concurrent GET')
+
+    // P1-4 pure regression: applyAuthoritativeHiddenItem replaces promoted host:<id> with ws:<id> cleanly.
+    const promotedApplied = applyAuthoritativeHiddenItem(
+      [
+        makeItem('opencode', 'host:10', { updated_at: 0, quota: { known: false }, hidden: true, hidden_at: curNowSec, hidden_updated_at: curNowSec }),
+        makeItem('claude', 'other', { updated_at: curNowSec }),
+      ],
+      'opencode\0host:10',
+      makeItem('opencode', 'ws:abc123', { updated_at: curNowSec, hidden: true, hidden_at: curNowSec, hidden_updated_at: curNowSec }),
+    )
+    assert.deepEqual(promotedApplied.map((x) => x.account_key), ['ws:abc123', 'other'])
+    assert.equal(promotedApplied[0].hidden, true)
+  }
+
+  // Interactive hide / undo / expand hidden / all-hidden / signed_out reload flow.
+  {
+    i18nMod.setLang('zh-CN')
+    toasts.length = 0
+    const { ApiError: StubApiError } = await import(apiStubUrl)
+    const hiddenCalls = []
+    let serverList = [
+      makeItem('claude', 'sub-claude', { updated_at: curNowSec - 30 }),
+      makeItem('codex', 'sub-codex', { updated_at: curNowSec - 30, can_refresh: false, refresh_reason: 'passive_only' }),
+    ]
+    apiHandler = (method, path, body) => {
+      if (method === 'GET' && path === '/api/subscriptions') {
+        return Promise.resolve({ items: serverList, server_time: curNowSec, cooldown_seconds: 300 })
+      }
+      if (method === 'POST' && path === '/api/subscriptions/hidden') {
+        hiddenCalls.push(body)
+        serverList = serverList.map((it) => {
+          if (it.provider !== body.provider || it.account_key !== body.account_key) return it
+          const nextRev = Math.max(curNowSec, (it.hidden_updated_at ?? 0) + 1)
+          return {
+            ...it,
+            hidden: body.hidden || undefined,
+            hidden_at: body.hidden ? curNowSec : undefined,
+            hidden_updated_at: nextRev,
+          }
+        })
+        const updated = serverList.find((it) => it.provider === body.provider && it.account_key === body.account_key)
+        return Promise.resolve({ item: updated, server_time: curNowSec })
+      }
+      if (method === 'POST' && path === '/api/subscriptions/refresh') {
+        serverList = serverList.filter((it) => !(it.provider === body.provider && it.account_key === body.account_key))
+        return Promise.reject(new StubApiError(409, 'signed_out', 'signed out on host'))
+      }
+      throw new Error(`unexpected api call: ${method} ${path}`)
+    }
+
+    hookStates.length = 0
+    sIdx = 0
+    hookEffects.length = 0
+    SubscriptionsSection({ heading: false })
+    const cleanups = []
+    for (const eff of hookEffects) {
+      const ret = eff.fn()
+      if (typeof ret === 'function') cleanups.push(ret)
+    }
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const renderSec = () => {
+      sIdx = 0
+      hookEffects.length = 0
+      return SubscriptionsSection({ heading: false })
+    }
+
+    // Both cards visible initially; Refresh all uses redesigned .subs-toolbar-btn.
+    let tree = renderSec()
+    const initRefreshAll = findAll(tree, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-refresh-all-btn'))[0]
+    assert.ok(initRefreshAll, 'Refresh all button renders')
+    assert.match(String(initRefreshAll.props.className), /\bsubs-toolbar-btn\b/, 'Refresh all must use redesigned .subs-toolbar-btn')
+    let cardEls = findAll(tree, (el) => el.type === SubscriptionCard)
+    assert.equal(cardEls.length, 2)
+
+    // Hide Codex card (even though can_refresh=false, hide button must render).
+    const codexCardRendered = SubscriptionCard(cardEls[1].props)
+    const hideBtn = findAll(codexCardRendered, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-hide-btn'))[0]
+    assert.ok(hideBtn, 'passive Codex card must render hide button')
+    await hideBtn.props.onClick()
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(hiddenCalls.length, 1)
+    assert.deepEqual(hiddenCalls[0], { provider: 'codex', account_key: 'sub-codex', hidden: true })
+    assert.equal(toasts.length, 1)
+    assert.match(toasts[0].msg, /已隐藏 Codex/)
+    assert.equal(toasts[0].action?.label, '撤销', 'hide toast must include Undo action')
+
+    // Now 1 visible card + collapsed disclosure + header Hidden (1) toggle button.
+    tree = renderSec()
+    cardEls = findAll(tree, (el) => el.type === SubscriptionCard)
+    assert.equal(cardEls.length, 1)
+    assert.equal(cardEls[0].props.item.account_key, 'sub-claude')
+    const hiddenToggleBtn = findAll(tree, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-hidden-toggle-btn'))[0]
+    assert.ok(hiddenToggleBtn, 'header Hidden (N) button must render when hidden items exist')
+    assert.equal(textOf(hiddenToggleBtn), '已隐藏（1）')
+    assert.equal(findAll(tree, (el) => el.props?.className === 'subs-hidden-row').length, 0, 'hidden list must be collapsed by default')
+
+    // Expand hidden disclosure -> renders hidden row with Show button.
+    hiddenToggleBtn.props.onClick()
+    tree = renderSec()
+    const hiddenRows = findAll(tree, (el) => el.props?.className === 'subs-hidden-row')
+    assert.equal(hiddenRows.length, 1, 'expanding hidden toggle must reveal hidden rows')
+
+    // Hide the last remaining visible card -> renders all-hidden notice instead of EmptyState.
+    const claudeCardRendered = SubscriptionCard(cardEls[0].props)
+    const hideClaudeBtn = findAll(claudeCardRendered, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-hide-btn'))[0]
+    await hideClaudeBtn.props.onClick()
+    await Promise.resolve()
+    await Promise.resolve()
+    tree = renderSec()
+    assert.equal(findAll(tree, (el) => el.props?.className === 'subs-all-hidden').length, 1, 'hiding all items must render .subs-all-hidden instead of EmptyState')
+    assert.equal(findAll(tree, (el) => el.props?.className === 'empty').length, 0)
+
+    // Click Undo on the second toast -> restores Claude card.
+    await toasts[1].action.run()
+    await Promise.resolve()
+    await Promise.resolve()
+    tree = renderSec()
+    cardEls = findAll(tree, (el) => el.type === SubscriptionCard)
+    assert.equal(cardEls.length, 1)
+    assert.equal(cardEls[0].props.item.account_key, 'sub-claude')
+
+    // Refresh Claude when server reports 409 signed_out -> toasts subs.errSignedOut and reloads to remove it.
+    toasts.length = 0
+    const claudeRefreshedRendered = SubscriptionCard(cardEls[0].props)
+    const claudeRefreshBtn = findAll(claudeRefreshedRendered, (el) => el.type === 'button' && String(el.props.className || '').includes('subs-refresh-btn'))[0]
+    await claudeRefreshBtn.props.onClick()
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(toasts.length, 1)
+    assert.equal(toasts[0].msg, '该订阅已在主机上退出登录，已从列表移除。')
+    tree = renderSec()
+    assert.equal(findAll(tree, (el) => el.type === SubscriptionCard).length, 0, 'signed_out card must be removed after reload')
+
+    for (const fn of cleanups) fn()
+  }
+
+  // Interactive P1-4 & P1-5 regression:
+  // 1. Late GET /api/subscriptions (same updated_at) arriving AFTER hide or AFTER undo
+  //    must NOT revert hidden/restored state or re-add hidden card to refreshable count.
+  // 2. Late GET arriving WHILE POST /api/subscriptions/hidden is in flight must preserve
+  //    optimistic hidden state.
+  // 3. OpenCode host:<id> promoted to ws:<id> in POST /api/subscriptions/hidden response
+  //    replaces old key cleanly and Undo uses the promoted ws:<id> key without 404.
+  {
+    i18nMod.setLang('zh-CN')
+    toasts.length = 0
+    let getSeq = 0
+    let resolveLateGetBeforeHide = null
+    let resolveLateGetWhileHidden = null
+    let resolvePendingHide = null
+    const hiddenReqs = []
+    const cardA = makeItem('claude', 'race-claude', { updated_at: curNowSec - 30, hidden_updated_at: 0 })
+    const cardOC = makeItem('opencode', 'host:77', { updated_at: 0, quota: { known: false }, hidden_updated_at: 0 })
+    const promotedOC = makeItem('opencode', 'ws:promoted77', { updated_at: curNowSec, hidden: true, hidden_at: curNowSec, hidden_updated_at: curNowSec })
+    let serverHiddenRev = curNowSec
+
+    apiHandler = (method, path, body) => {
+      if (method === 'GET' && path === '/api/subscriptions') {
+        getSeq++
+        if (getSeq === 1) {
+          return Promise.resolve({ items: [cardA, cardOC], server_time: curNowSec, cooldown_seconds: 300 })
+        }
+        if (getSeq === 2) {
+          return new Promise((resolve) => {
+            resolveLateGetBeforeHide = resolve
+          })
+        }
+        return new Promise((resolve) => {
+          resolveLateGetWhileHidden = resolve
+        })
+      }
+      if (method === 'POST' && path === '/api/subscriptions/hidden') {
+        hiddenReqs.push(body)
+        if (body.provider === 'claude' && body.hidden === true) {
+          return new Promise((resolve) => {
+            resolvePendingHide = resolve
+          })
+        }
+        if (body.provider === 'claude' && body.hidden === false) {
+          serverHiddenRev += 1
+          return Promise.resolve({
+            item: { ...cardA, hidden: undefined, hidden_at: undefined, hidden_updated_at: serverHiddenRev },
+            server_time: curNowSec,
+          })
+        }
+        if (body.provider === 'opencode' && body.account_key === 'host:77' && body.hidden === true) {
+          return Promise.resolve({ item: promotedOC, server_time: curNowSec })
+        }
+        if (body.provider === 'opencode' && body.account_key === 'ws:promoted77' && body.hidden === false) {
+          return Promise.resolve({
+            item: { ...promotedOC, hidden: undefined, hidden_at: undefined, hidden_updated_at: curNowSec + 1 },
+            server_time: curNowSec,
+          })
+        }
+      }
+      throw new Error(`unexpected api call: ${method} ${path} ${JSON.stringify(body)}`)
+    }
+
+    hookStates.length = 0
+    sIdx = 0
+    hookEffects.length = 0
+    SubscriptionsSection({ heading: false })
+    const cleanups = []
+    for (const eff of hookEffects) {
+      const ret = eff.fn()
+      if (typeof ret === 'function') cleanups.push(ret)
+    }
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const renderSec = () => {
+      sIdx = 0
+      hookEffects.length = 0
+      return SubscriptionsSection({ heading: false })
+    }
+
+    // Start a GET before hiding (simulating background load/poll), then click Hide on Claude (stays in flight).
+    let tree = renderSec()
+    const loadEff = hookEffects[1]
+    loadEff.fn()
+    let cards = findAll(tree, (el) => el.type === SubscriptionCard)
+    assert.equal(cards.length, 2)
+    const claudeHideBtn = findAll(SubscriptionCard(cards[0].props), (el) => el.type === 'button' && String(el.props.className || '').includes('subs-hide-btn'))[0]
+    assert.ok(claudeHideBtn, 'claude card must render hide button')
+    const hidePromise = claudeHideBtn.props.onClick()
+    void hidePromise
+    await Promise.resolve()
+
+    // While POST /api/subscriptions/hidden is in flight, resolve the stale pre-hide GET!
+    resolveLateGetBeforeHide({ items: [cardA, cardOC], server_time: curNowSec, cooldown_seconds: 300 })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Claude MUST remain optimistically hidden (not overwritten by stale GET) and Refresh All count excludes it.
+    tree = renderSec()
+    cards = findAll(tree, (el) => el.type === SubscriptionCard)
+    assert.equal(cards.length, 1, 'stale GET during in-flight hide must not resurface hidden card')
+    assert.equal(cards[0].props.item.account_key, 'host:77')
+    const countBadge = findAll(tree, (el) => el.type === 'span' && String(el.props.className || '').includes('subs-toolbar-count'))[0]
+    assert.equal(textOf(countBadge), '1', 'refreshable count must stay 1 while hidden card is excluded')
+
+    // Now finish the hide POST with server hidden_updated_at = curNowSec, then trigger another GET (returning hidden=true, rev=curNowSec),
+    // then click Undo (rev=curNowSec+1), then resolve that stale hidden GET!
+    resolvePendingHide({
+      item: { ...cardA, hidden: true, hidden_at: curNowSec, hidden_updated_at: serverHiddenRev },
+      server_time: curNowSec,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(toasts.length, 1)
+
+    tree = renderSec()
+    hookEffects[1].fn() // starts GET #3 (resolveLateGetWhileHidden)
+    await toasts[0].action.run() // Undo -> rev = curNowSec + 1
+    await Promise.resolve()
+    await Promise.resolve()
+
+    resolveLateGetWhileHidden({
+      items: [{ ...cardA, hidden: true, hidden_at: curNowSec, hidden_updated_at: curNowSec }, cardOC],
+      server_time: curNowSec,
+      cooldown_seconds: 300,
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    tree = renderSec()
+    cards = findAll(tree, (el) => el.type === SubscriptionCard)
+    assert.equal(cards.length, 2, 'stale GET with hidden=true must not re-hide card after Undo')
+    assert.equal(cards[0].props.item.account_key, 'race-claude')
+
+    // P1-4 interactive: hide OpenCode host:77 -> server returns promoted ws:promoted77 ->
+    // old host:77 is replaced cleanly and Undo calls POST with ws:promoted77!
+    const ocHideBtn = findAll(SubscriptionCard(cards[1].props), (el) => el.type === 'button' && String(el.props.className || '').includes('subs-hide-btn'))[0]
+    await ocHideBtn.props.onClick()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    tree = renderSec()
+    cards = findAll(tree, (el) => el.type === SubscriptionCard)
+    assert.equal(cards.length, 1, 'promoted OpenCode card must stay hidden after replacement')
+    assert.equal(toasts.length, 2)
+
+    await toasts[1].action.run()
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.deepEqual(
+      hiddenReqs[hiddenReqs.length - 1],
+      { provider: 'opencode', account_key: 'ws:promoted77', hidden: false },
+      'Undo toast after promotion must target promoted ws:promoted77 key',
+    )
+    tree = renderSec()
+    cards = findAll(tree, (el) => el.type === SubscriptionCard)
+    assert.equal(cards.length, 2)
+    assert.equal(cards[1].props.item.account_key, 'ws:promoted77', 'old host:77 must be replaced by ws:promoted77 without duplicates')
+
+    for (const fn of cleanups) fn()
+  }
 }
 
 // 12. Subscriptions.tsx, Conversation.tsx, Settings.tsx, and app.tsx wiring checks.
@@ -1579,8 +2095,31 @@ assert.match(pageSrc, /emitSubscriptionQuotaInvalidate\(/, 'Subscriptions.tsx mu
 assert.match(pageSrc, /title=\{t\('subs\.forecastTip'\)\}/, 'Subscriptions.tsx must render pace forecast tooltip')
 assert.match(pageSrc, /subs\.cooldownWaitAgy/, 'Subscriptions.tsx must explain 15-minute provider rate limit on agy cooldown')
 
+assert.match(cssSrc, /\.subs-head-actions\s*\{/, 'subscriptions header must define .subs-head-actions toolbar layout')
+assert.match(cssSrc, /\.subs-toolbar-btn\s*\{/, 'subscriptions toolbar must define compact .subs-toolbar-btn styling')
+assert.match(cssSrc, /\.subs-hide-btn::after\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px/, 'hide icon button must expand touch hit area to 44px on coarse pointers')
+assert.match(cssSrc, /\.subs-hidden-disclosure\s*\{/, 'subscriptions must style collapsed hidden disclosure footer')
+assert.match(cssSrc, /\.subs-all-hidden\s*\{/, 'subscriptions must style all-hidden state card')
+assert.match(pageSrc, /\/api\/subscriptions\/hidden/, 'Subscriptions.tsx must call POST /api/subscriptions/hidden')
+assert.match(pageSrc, /err\.code === 'signed_out'/, 'Subscriptions.tsx must reload on signed_out')
+assert.match(pageSrc, /subs\.hiddenToast/, 'Subscriptions.tsx must show undoable toast on hide')
+
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 for (const key of [
+  'subs.hide',
+  'subs.show',
+  'subs.showAll',
+  'subs.hiddenCount',
+  'subs.hiddenToggleTip',
+  'subs.hiddenSectionLabel',
+  'subs.hiddenSectionLabelOne',
+  'subs.hiddenToast',
+  'subs.allHiddenTitle',
+  'subs.allHiddenTitleOne',
+  'subs.allHiddenHint',
+  'subs.manageHidden',
+  'subs.collapseHidden',
+  'subs.errSignedOut',
   'subs.forecastTip',
   'subs.cooldownWaitAgy',
   'subs.windowExpiredNote',

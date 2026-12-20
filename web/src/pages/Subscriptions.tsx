@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, Gauge, Info, RefreshCw } from 'lucide-react'
+import { AlertTriangle, ChevronRight, Eye, EyeOff, Gauge, Info, RefreshCw } from 'lucide-react'
 import { api, ApiError, authGen, errorText, onAuthChange, type Host } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { useConnect } from '../connect'
@@ -10,6 +10,7 @@ import { AgentIcon } from '../terminal/agentIcons'
 import { emitSubscriptionQuotaInvalidate, emitSubscriptionQuotaSync, quotaPlanLabel } from '../terminal/quotaPlan'
 import { whenText } from './pageText'
 import {
+  applyAuthoritativeHiddenItem,
   effectiveWindowTone,
   formatCooldownShort,
   formatCreditsAmount,
@@ -31,6 +32,7 @@ import {
   startSubscriptionRefreshPoll,
   subscriptionBackgroundErrorKey,
   subscriptionCreditsState,
+  subscriptionDisplayName,
   subscriptionHostsSummary,
   subscriptionItemKey,
   subscriptionPrimaryHost,
@@ -47,6 +49,7 @@ import {
   type SubQuotaCredits,
   type SubQuotaScopedLimit,
   type SubQuotaWindow,
+  type SubscriptionHiddenResponse,
   type SubscriptionItem,
   type SubscriptionRefreshResponse,
   type SubscriptionsListResponse,
@@ -250,16 +253,20 @@ export function SubscriptionCard({
   refreshing,
   otherRefreshing = false,
   openingHost,
+  hiding = false,
   onRefresh,
   onOpenHost,
+  onHide,
 }: {
   item: SubscriptionItem
   nowSec: number
   refreshing: boolean
   otherRefreshing?: boolean
   openingHost: boolean
+  hiding?: boolean
   onRefresh: (item: SubscriptionItem) => void
   onOpenHost: (hostId: number) => void
+  onHide?: (item: SubscriptionItem) => void
 }) {
   const lang = getLang()
   const refreshHintId = useId()
@@ -369,6 +376,18 @@ export function SubscriptionCard({
                   </span>
                 )}
               </div>
+            )}
+            {onHide && (
+              <button
+                type="button"
+                className="icon-btn subs-hide-btn"
+                disabled={hiding}
+                aria-label={t('subs.hide')}
+                title={t('subs.hide')}
+                onClick={() => onHide(item)}
+              >
+                <EyeOff size={13} aria-hidden="true" />
+              </button>
             )}
           </div>
         </div>
@@ -657,7 +676,7 @@ async function executeRefreshOne(
       return 'skipped'
     } else if (err instanceof ApiError) {
       const key = subscriptionRefreshErrorKey(err.code)
-      if (err.code === 'account_changed') {
+      if (err.code === 'account_changed' || err.code === 'signed_out') {
         emitRefreshEvent({ kind: 'reload' })
       }
       if (!silent) {
@@ -680,6 +699,16 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
   const [refreshLock, setRefreshLock] = useState<RefreshLockState>(() => ({ ...refreshLockState }))
   const [openingHostId, setOpeningHostId] = useState<number | null>(null)
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  const [showHidden, setShowHidden] = useState(false)
+  const [togglingKeys, setTogglingKeys] = useState<Record<string, boolean>>({})
+  const hiddenSectionRef = useRef<HTMLDivElement | null>(null)
+  const codexRecheckDoneRef = useRef(false)
+  const pendingHiddenByKeyRef = useRef<Map<string, number>>(new Map())
+
+  const getPendingHiddenKeys = useCallback((): ReadonlySet<string> | undefined => {
+    if (pendingHiddenByKeyRef.current.size === 0) return undefined
+    return new Set(pendingHiddenByKeyRef.current.keys())
+  }, [])
 
   const refreshingKey = refreshLock.refreshingKey
   const refreshingAll = refreshLock.refreshingAll
@@ -716,7 +745,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       onSuccess: (res) => {
         if (!res || typeof res !== 'object' || !Array.isArray(res.items)) throw new Error('invalid subscriptions payload')
         setItems((prev) => {
-          const merged = mergeSubscriptionItems(prev, res.items ?? [])
+          const merged = mergeSubscriptionItems(prev, res.items ?? [], getPendingHiddenKeys())
           itemsRef.current = merged
           recordLatestItems(merged)
           return merged
@@ -749,9 +778,11 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       if (ev.kind === 'item') {
         setItems((prev) => {
           if (!prev) return prev
+          const pending = getPendingHiddenKeys()
           const next = prev.map((cur) =>
-            subscriptionItemKey(cur) === ev.oldKey ? mergeSubscriptionItems([cur], [ev.item])[0] : cur,
+            subscriptionItemKey(cur) === ev.oldKey ? mergeSubscriptionItems([cur], [ev.item], pending)[0] : cur,
           )
+          itemsRef.current = next
           recordLatestItems(next)
           return next
         })
@@ -789,7 +820,8 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
         const res = await api<SubscriptionsListResponse>('GET', '/api/subscriptions')
         const still = hasRefreshingSubscriptions(res)
         setItems((prev) => {
-          const merged = mergeSubscriptionItems(prev, res.items ?? [])
+          const merged = mergeSubscriptionItems(prev, res.items ?? [], getPendingHiddenKeys())
+          itemsRef.current = merged
           recordLatestItems(merged)
           return merged
         })
@@ -805,7 +837,146 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
   }, [bgRefreshing])
 
   const sorted = useMemo(() => (items ? sortSubscriptions(items) : []), [items])
-  const refreshable = useMemo(() => refreshableSubscriptions(sorted, nowSec), [sorted, nowSec])
+  const visibleItems = useMemo(() => sorted.filter((it) => !it.hidden), [sorted])
+  const hiddenItems = useMemo(() => sorted.filter((it) => !!it.hidden), [sorted])
+  const refreshable = useMemo(() => refreshableSubscriptions(visibleItems, nowSec), [visibleItems, nowSec])
+
+  // If any visible Codex card is shown on initial mount, schedule one quiet
+  // re-fetch 1.5s later so any background logout sweep for Codex is reflected
+  // without marking passive Codex cards as refreshing.
+  const hasVisibleCodex = useMemo(
+    () => visibleItems.some((it) => it.provider === 'codex'),
+    [visibleItems],
+  )
+  useEffect(() => {
+    if (!hasVisibleCodex || codexRecheckDoneRef.current) return
+    codexRecheckDoneRef.current = true
+    const id = window.setTimeout(() => {
+      void api<SubscriptionsListResponse>('GET', '/api/subscriptions')
+        .then((res) => {
+          if (!res || typeof res !== 'object' || !Array.isArray(res.items)) return
+          setItems((prev) => {
+            const merged = mergeSubscriptionItems(prev, res.items ?? [], getPendingHiddenKeys())
+            itemsRef.current = merged
+            recordLatestItems(merged)
+            return merged
+          })
+          setNowSec(Math.floor(Date.now() / 1000))
+        })
+        .catch(() => {})
+    }, 1500)
+    return () => window.clearTimeout(id)
+  }, [hasVisibleCodex])
+
+  // Collapse the hidden disclosure automatically if the last hidden item is restored.
+  useEffect(() => {
+    if (hiddenItems.length === 0 && showHidden) {
+      setShowHidden(false)
+    }
+  }, [hiddenItems.length, showHidden])
+
+  const setItemHidden = useCallback(
+    async (item: SubscriptionItem, hidden: boolean, opts?: { showToast?: boolean }) => {
+      const key = subscriptionItemKey(item)
+      const currentItem = itemsRef.current?.find((cur) => subscriptionItemKey(cur) === key) ?? item
+      const prevHidden = !!currentItem.hidden
+      const prevHiddenAt = currentItem.hidden_at
+      const prevHiddenUpdatedAt = currentItem.hidden_updated_at
+      const nowSecLocal = Math.floor(Date.now() / 1000)
+      const optimisticAt = hidden ? nowSecLocal : 0
+      const optimisticRev = Math.max(nowSecLocal, (currentItem.hidden_updated_at ?? 0) + 1)
+
+      pendingHiddenByKeyRef.current.set(key, (pendingHiddenByKeyRef.current.get(key) ?? 0) + 1)
+      let released = false
+      const releasePending = () => {
+        if (released) return
+        released = true
+        const rem = (pendingHiddenByKeyRef.current.get(key) ?? 1) - 1
+        if (rem <= 0) pendingHiddenByKeyRef.current.delete(key)
+        else pendingHiddenByKeyRef.current.set(key, rem)
+      }
+
+      setTogglingKeys((prev) => ({ ...prev, [key]: true }))
+      setItems((prev) => {
+        if (!prev) return prev
+        const next = prev.map((cur) =>
+          subscriptionItemKey(cur) === key
+            ? {
+                ...cur,
+                hidden: hidden || undefined,
+                hidden_at: optimisticAt || undefined,
+                hidden_updated_at: optimisticRev,
+              }
+            : cur,
+        )
+        itemsRef.current = next
+        recordLatestItems(next)
+        return next
+      })
+      try {
+        const res = await api<SubscriptionHiddenResponse>('POST', '/api/subscriptions/hidden', {
+          provider: item.provider,
+          account_key: item.account_key,
+          hidden,
+        })
+        releasePending()
+        setItems((prev) => {
+          const next = applyAuthoritativeHiddenItem(prev, key, res.item)
+          if (!next) return prev
+          itemsRef.current = next
+          recordLatestItems(next)
+          return next
+        })
+        if (hidden && opts?.showToast) {
+          const name = subscriptionDisplayName(res.item)
+          toast(t('subs.hiddenToast', { name }), false, {
+            label: t('common.undo'),
+            run: () => void setItemHidden(res.item, false),
+          })
+        }
+      } catch (err) {
+        releasePending()
+        setItems((prev) => {
+          if (!prev) return prev
+          const next = prev.map((cur) =>
+            subscriptionItemKey(cur) === key
+              ? {
+                  ...cur,
+                  hidden: prevHidden || undefined,
+                  hidden_at: prevHiddenAt,
+                  hidden_updated_at: prevHiddenUpdatedAt,
+                }
+              : cur,
+          )
+          itemsRef.current = next
+          recordLatestItems(next)
+          return next
+        })
+        toast(errorText(err), true)
+      } finally {
+        releasePending()
+        setTogglingKeys((prev) => {
+          if (!prev[key]) return prev
+          const copy = { ...prev }
+          delete copy[key]
+          return copy
+        })
+      }
+    },
+    [toast],
+  )
+
+  const onHide = useCallback(
+    (item: SubscriptionItem) => {
+      void setItemHidden(item, true, { showToast: true })
+    },
+    [setItemHidden],
+  )
+
+  const onShowAllHidden = useCallback(async () => {
+    const list = [...hiddenItems]
+    await Promise.allSettled(list.map((it) => setItemHidden(it, false)))
+  }, [hiddenItems, setItemHidden])
 
   const onOpenHost = async (hostId: number) => {
     if (openingHostId !== null || busyHost !== null) return
@@ -850,7 +1021,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
         const nowCheck = Math.floor(Date.now() / 1000)
         if (
           latest &&
-          (!latest.can_refresh || latest.refreshing || refreshCooldownRemaining(latest.next_refresh_at, nowCheck) > 0)
+          (latest.hidden || !latest.can_refresh || latest.refreshing || refreshCooldownRemaining(latest.next_refresh_at, nowCheck) > 0)
         ) {
           skipped++
           continue
@@ -875,19 +1046,51 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
   const refreshAllTitle =
     refreshable.length === 0 && !refreshingAll ? t('subs.refreshAllNoneTip') : t('subs.refreshAllTip')
 
-  const refreshAllBtn = sorted.length > 0 ? (
-    <button
-      type="button"
-      className="btn btn-sm subs-refresh-all-btn"
-      disabled={refreshAllDisabled}
-      aria-busy={refreshingAll || undefined}
-      title={refreshAllTitle}
-      onClick={() => onRefreshAll()}
-    >
-      <RefreshCw size={13} className={refreshingAll ? 'spin' : undefined} aria-hidden="true" />
-      <span>{refreshingAll ? t('subs.refreshing') : t('subs.refreshAll')}</span>
-    </button>
-  ) : null
+  const onToggleHiddenPanel = () => {
+    const next = !showHidden
+    setShowHidden(next)
+    if (next) {
+      window.requestAnimationFrame(() => {
+        hiddenSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      })
+    }
+  }
+
+  const headActions =
+    sorted.length > 0 ? (
+      <div className="subs-head-actions">
+        {hiddenItems.length > 0 && (
+          <button
+            type="button"
+            className={'subs-toolbar-btn subs-hidden-toggle-btn' + (showHidden ? ' is-active' : '')}
+            aria-expanded={showHidden}
+            title={t('subs.hiddenToggleTip')}
+            onClick={onToggleHiddenPanel}
+          >
+            <EyeOff size={12} aria-hidden="true" />
+            <span>{t('subs.hiddenCount', { n: hiddenItems.length })}</span>
+          </button>
+        )}
+        {visibleItems.length > 0 && (
+          <button
+            type="button"
+            className="subs-toolbar-btn subs-refresh-all-btn"
+            disabled={refreshAllDisabled}
+            aria-busy={refreshingAll || undefined}
+            title={refreshAllTitle}
+            onClick={() => onRefreshAll()}
+          >
+            <RefreshCw size={12} className={refreshingAll ? 'spin' : undefined} aria-hidden="true" />
+            <span>{refreshingAll ? t('subs.refreshing') : t('subs.refreshAll')}</span>
+            {!refreshingAll && refreshable.length > 0 && (
+              <span className="subs-toolbar-count tnum" aria-hidden="true">
+                {refreshable.length}
+              </span>
+            )}
+          </button>
+        )}
+      </div>
+    ) : null
 
   return (
     <>
@@ -896,7 +1099,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
           <BackButton className="phone-only" onClick={() => navigate('/settings')} />
           <h1>{t('subs.title')}</h1>
           <div className="spacer" />
-          {refreshAllBtn}
+          {headActions}
         </div>
       )}
       <section className="section subs-section">
@@ -905,7 +1108,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
             {heading && !pageHead && <h2>{t('subs.title')}</h2>}
             <p className="hint">{t('subs.intro')}</p>
           </div>
-          {!pageHead && refreshAllBtn}
+          {!pageHead && headActions}
         </div>
       {via && (
         <div className="subs-via-banner" role="note">
@@ -933,24 +1136,126 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
           }
         />
       ) : (
-        <div className="subs-list">
-          {sorted.map((item) => {
-            const itemKey = `${item.provider}\0${item.account_key}`
-            const targetHostId = subscriptionPrimaryHost(item)?.hostId ?? 0
-            return (
-              <SubscriptionCard
-                key={itemKey}
-                item={item}
-                nowSec={nowSec}
-                refreshing={refreshingKey === itemKey}
-                otherRefreshing={refreshingKey !== '' && refreshingKey !== itemKey}
-                openingHost={targetHostId > 0 && (openingHostId === targetHostId || busyHost === targetHostId)}
-                onRefresh={onRefresh}
-                onOpenHost={onOpenHost}
-              />
-            )
-          })}
-        </div>
+        <>
+          {visibleItems.length > 0 ? (
+            <div className="subs-list">
+              {visibleItems.map((item) => {
+                const itemKey = `${item.provider}\0${item.account_key}`
+                const targetHostId = subscriptionPrimaryHost(item)?.hostId ?? 0
+                return (
+                  <SubscriptionCard
+                    key={itemKey}
+                    item={item}
+                    nowSec={nowSec}
+                    refreshing={refreshingKey === itemKey}
+                    otherRefreshing={refreshingKey !== '' && refreshingKey !== itemKey}
+                    openingHost={targetHostId > 0 && (openingHostId === targetHostId || busyHost === targetHostId)}
+                    hiding={!!togglingKeys[itemKey]}
+                    onRefresh={onRefresh}
+                    onOpenHost={onOpenHost}
+                    onHide={onHide}
+                  />
+                )
+              })}
+            </div>
+          ) : (
+            <div className="subs-all-hidden">
+              <div className="subs-all-hidden-icon" aria-hidden="true">
+                <EyeOff size={18} strokeWidth={1.75} />
+              </div>
+              <div className="subs-all-hidden-body">
+                <div className="subs-all-hidden-title">
+                  {hiddenItems.length === 1
+                    ? t('subs.allHiddenTitleOne')
+                    : t('subs.allHiddenTitle', { n: hiddenItems.length })}
+                </div>
+                <p className="hint">{t('subs.allHiddenHint')}</p>
+              </div>
+              <div className="subs-all-hidden-actions">
+                <button
+                  type="button"
+                  className={'subs-toolbar-btn' + (showHidden ? ' is-active' : '')}
+                  aria-expanded={showHidden}
+                  onClick={() => setShowHidden((v) => !v)}
+                >
+                  <Eye size={12} aria-hidden="true" />
+                  <span>{showHidden ? t('subs.collapseHidden') : t('subs.manageHidden')}</span>
+                </button>
+                <button type="button" className="subs-toolbar-btn" onClick={() => void onShowAllHidden()}>
+                  <span>{t('subs.showAll')}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {hiddenItems.length > 0 && (
+            <div ref={hiddenSectionRef} className={'subs-hidden-disclosure' + (showHidden ? ' is-open' : '')}>
+              <div className="subs-hidden-bar">
+                <button
+                  type="button"
+                  className="subs-hidden-trigger"
+                  aria-expanded={showHidden}
+                  onClick={() => setShowHidden((v) => !v)}
+                >
+                  <ChevronRight
+                    size={14}
+                    className={'subs-hidden-chev' + (showHidden ? ' is-open' : '')}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {hiddenItems.length === 1
+                      ? t('subs.hiddenSectionLabelOne')
+                      : t('subs.hiddenSectionLabel', { n: hiddenItems.length })}
+                  </span>
+                </button>
+                {showHidden && hiddenItems.length > 1 && (
+                  <button type="button" className="link-btn subs-show-all-btn" onClick={() => void onShowAllHidden()}>
+                    {t('subs.showAll')}
+                  </button>
+                )}
+              </div>
+              {showHidden && (
+                <div className="subs-hidden-list">
+                  {hiddenItems.map((item) => {
+                    const itemKey = subscriptionItemKey(item)
+                    const plan = quotaPlanLabel(item.plan || item.quota.plan)
+                    const hosts = subscriptionHostsSummary(item)
+                    const hostLabel = hosts.length > 1 ? `${hosts[0]} +${hosts.length - 1}` : hosts[0] ?? ''
+                    const accountLabel = item.provider !== 'devin' ? (item.account_label ?? '') : ''
+                    const updatedWhen =
+                      item.updated_at > 0 ? whenText(item.updated_at, nowSec * 1000) : t('subs.notRefreshedYet')
+                    const detailParts = [accountLabel, hostLabel, updatedWhen].filter(Boolean)
+                    return (
+                      <div key={itemKey} className="subs-hidden-row">
+                        <div className="subs-hidden-main">
+                          <div className="subs-hidden-title">
+                            <AgentIcon program={providerIconProgram(item.provider)} size={16} bare />
+                            <span className="subs-hidden-provider">{providerDisplayName(item.provider)}</span>
+                            {plan && <span className="subs-plan">{plan}</span>}
+                          </div>
+                          {detailParts.length > 0 && (
+                            <div className="subs-hidden-meta" title={detailParts.join(' · ')}>
+                              {detailParts.join(' · ')}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="subs-toolbar-btn subs-unhide-btn"
+                          disabled={!!togglingKeys[itemKey]}
+                          onClick={() => void setItemHidden(item, false)}
+                        >
+                          <Eye size={12} aria-hidden="true" />
+                          <span>{t('subs.show')}</span>
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </>
       )}
       {dialogs}
       </section>

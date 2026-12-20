@@ -84,6 +84,7 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"POST /api/sessions/{id}/pane-env/reveal":         false,
 		"GET /api/subscriptions":                          false,
 		"POST /api/subscriptions/refresh":                 false,
+		"POST /api/subscriptions/hidden":                  false,
 		"POST /api/sessions/{id}/conversation/permission": false,
 		"GET /api/sessions/{id}/git/worktrees":            false,
 	}
@@ -124,6 +125,16 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 	sessID := r.json()["id"].(string)
 	mustStatus(t, a.upload(sessID, []byte("\x89PNG\r\n\x1a\nfake")), 201, "owner upload")
 
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "claude", "alice-sub-1", "alice@example.com", hostID, "box", quotaInfo{
+		Known:     true,
+		UpdatedAt: time.Now().Unix(),
+		Plan:      "Claude Pro",
+	})
+
 	hostPath := fmt.Sprintf("/api/hosts/%d", hostID)
 	checks := []struct {
 		method, path string
@@ -154,6 +165,7 @@ func TestCrossUserAccessIsNotFound(t *testing.T) {
 		{"POST", "/api/sessions/" + sessID + "/herdr/panes/%250/seen", map[string]any{"round": 1, "session": "s1"}},
 		{"POST", "/api/sessions/" + sessID + "/conversation/permission", map[string]any{"request_id": "req-1", "behavior": "allow"}},
 		{"GET", "/api/sessions/" + sessID + "/git/worktrees?dir=/tmp", nil},
+		{"POST", "/api/subscriptions/hidden", map[string]any{"provider": "claude", "account_key": "alice-sub-1", "hidden": true}},
 	}
 	for _, c := range checks {
 		r := b.do(c.method, c.path, c.body)
@@ -514,6 +526,7 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), agyQuotaCommand(), quotaReadMax, sshx.ExecOptions{})":                                                                                                                                                                     true, // fixed read-only command running unmodified agy -p /usage and /credits --output-format json in parallel on demand, gated by 15-min gateway memory and ~/.cache/corral/agy-usage-asked host marker; nothing of the request in it
 		"web/convo_quota.go: _, _ = sshx.Exec(cctx, sess.Client(), agyQuotaClearMarkerCommand(), 256, sshx.ExecOptions{})":                                                                                                                                                                       true, // fixed cleanup removing only Corral's own ~/.cache/corral/agy-usage-asked marker after a timed-out or unparseable fetch; nothing of the request in it
 		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeAuthStatusCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                      true, // fixed read-only command running Claude Code's public `claude auth status`; prints non-secret subscription status JSON, nothing of the request in it
+		"web/convo_quota.go: res, err := sshx.Exec(ctx, sess.Client(), claudeLogoutCheckCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                                     true, // fixed read-only command running Claude Code's public `claude auth status` only when ~/.claude.json or ~/.claude exists; prints non-secret subscription status JSON to prune explicitly logged-out hosts, nothing of the request in it
 		"web/convo_agy_input.go: res, err = sshx.Exec(rctx, sess.Client(), agyScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                                true, // fixed read-only tmux capture-pane for agy waiting detection verifying #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane; nothing typed
 		"web/convo_devin_input.go: res, err = sshx.Exec(rctx, sess.Client(), devinScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                            true, // fixed read-only tmux capture-pane for Devin waiting detection verifying #{pid}+#{session_id}+#{pane_id} atomically before/after capture-pane; nothing typed
 		"web/convo_opencode_input.go: res, err := sshx.Exec(rctx, sess.Client(), convoScreenForSession(sess, b.Pane, \"\"), 256<<10, sshx.ExecOptions{})":                                                                                                                                        true, // the same fixed read-only screen capture as the conversation's (convoScreenCommandWithTmux: the bound tmux #{session_id}/socket checked, then capture-pane of a validated pane id, quoted), for OpenCode 2's waiting detection on plain tmux; output capped at 256 KiB; nothing typed
@@ -547,7 +560,8 @@ func TestRemoteExecCallSitesAreReviewed(t *testing.T) {
 		"web/subscriptions.go: res, err := sshx.Exec(ctx, sess.Client(), quotaReadCommand(), quotaReadMax, sshx.ExecOptions{})":                                                                                                                                                                  true, // same fixed quotaReadCommand as convo_quota.go on manual refresh, strictly 5-min rate-limited per account
 		"web/subscriptions.go: _, execErr := sshx.Exec(ctx, sess.Client(), quotaRefreshCommand(claudePID), 4<<10, sshx.ExecOptions{})":                                                                                                                                                           true, // same fixed quotaRefreshCommand(claudePID) as convo_quota.go on manual refresh, strictly 5-min rate-limited per account and gated by 15-min on-host & gateway limit
 		"web/subscriptions_providers.go: res, err := sshx.Exec(ctx, sess.Client(), devinQuotaReadCommand(), devinQuotaReadMax, sshx.ExecOptions{})":                                                                                                                                              true, // fixed read-only python3 -I script from cd / reading only $HOME/.cache/devin/cli one component at a time with O_DIRECTORY|O_NOFOLLOW + uid checks and file O_NOFOLLOW + fstat(S_ISREG, st_nlink==1, st_uid==getuid, <=4MiB) + bounded read; emits only numeric/bool plan/quota fields + user_id (no email), throttled per (owner, host)
-		"web/subscriptions_providers.go: res, err := sshx.Exec(ctx, sess.Client(), opencodeQuotaCommand(), opencodeQuotaMax, sshx.ExecOptions{})":                                                                                                                                                true, // fixed read-only command requiring coreutils timeout -k 5 30 (exits 76 if absent), validating localhost URL from opencode service status (exits 75 if not running, no --standalone), strictly on manual Refresh under both per-(user,host,provider) and per-workspace SQLite cooldowns, keeping only usage numbers
+		"web/subscriptions_providers.go: res, err := sshx.Exec(ctx, sess.Client(), opencodeQuotaCommand(), opencodeQuotaMax, sshx.ExecOptions{})":                                                                                                                                                true, // fixed read-only command requiring coreutils timeout -k 5 30 (exits 76 if absent), validating localhost URL from opencode service status (exits 75 if not running, no --standalone), querying experimental.usage.limits and (only when data is null) non-secret integration.get opencode metadata, strictly under both per-(user,host,provider) and per-workspace SQLite cooldowns
+		"web/subscriptions_providers.go: res, err := sshx.Exec(ctx, sess.Client(), codexLogoutCheckCommand(), claudeAuthStatusMax, sshx.ExecOptions{})":                                                                                                                                          true, // fixed read-only command running `codex login status` across existing ~/.codex and up to 8 custom CODEX_HOME dirs from current user's /proc/[0-9]*/environ; prints non-secret login status lines to prune explicitly logged-out hosts, nothing of the request in it
 		"web/agents_sessions_search.go: res, err := sshx.Exec(ctx, sess.Client(), agentSessionsListCommand(params), agentHistoryListOutMax, sshx.ExecOptions{":                                                                                                                                   true, // fixed read-only python3 -I script scanning claude/codex/devin/opencode/agy local session stores (?mode=ro) with bounded 384 KiB output and 5s soft deadline; JSON params shell-quoted, cached file manifest on stdin only
 		"web/agents_sessions_body.go: res, err := sshx.Exec(execCtx, sess.Client(), agentSessionsBodyCommand(params), agentBodySearchOutMax, sshx.ExecOptions{":                                                                                                                                  true, // fixed read-only python3 -I full-text search under nice/ionice scanning visible user/assistant text across claude/codex/devin/opencode/agy (?mode=ro) with 6s soft deadline, 32 MiB byte cap, 384 KiB output cap, stdin-EOF watchdog for immediate process termination, and 1-per-host concurrency; JSON params shell-quoted
 		"web/agents_sessions_preview.go: res, err := sshx.Exec(ctx, sess.Client(), agentSessionsPreviewCommand(params), agentPreviewOutMax, sshx.ExecOptions{":                                                                                                                                   true, // fixed read-only python3 -I preview script reading at most 2 MiB head+tail of one validated conversation across claude/codex/devin/opencode/agy (?mode=ro) with 128 KiB output cap; validated kind/session/dir/hit_loc JSON params shell-quoted

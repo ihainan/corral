@@ -2628,3 +2628,876 @@ func TestSubscriptionsQuotaInfoFromConvoPreservesPerWindowAt(t *testing.T) {
 		t.Fatalf("expected per-window At (%d, %d), got (%d, %d)", fiveAt, weekAt, qi.FiveHour.At, qi.Weekly.At)
 	}
 }
+
+func TestSubscriptionsHideUnhideAndSkipAutoRefresh(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	bob := h.member(admin, "bob")
+
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Truncate(time.Second)
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
+	var agyHits, ocHits, devinHits atomic.Int32
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case strings.Contains(cmd, "agy-usage-asked"):
+			agyHits.Add(1)
+		case strings.Contains(cmd, "experimental.usage.limits"):
+			ocHits.Add(1)
+		case strings.Contains(cmd, "user_status"):
+			devinHits.Add(1)
+			return func(ch ssh.Channel) {
+				out := fmt.Sprintf(
+					`{"fetched_at":%d,"user_id":"user-devin-vis","teams_tier":17,"is_devin":true,"hide_daily_quota":true,"has_weekly_remaining":true,"weekly_remaining_percent":60,"weekly_reset_at":%d}`,
+					now.Unix(), now.Add(48*time.Hour).Unix(),
+				)
+				_, _ = ch.Write([]byte(out + "\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "hide-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create host")
+	hostID := int64(rHost.json()["id"].(float64))
+
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+	sessID := rSess.json()["id"].(string)
+	h.srv.agyPanes.Store(sessID+"\x00p1", true)
+
+	staleAt := now.Add(-30 * time.Minute).Unix()
+	agyKey := fmt.Sprintf("host:%d", hostID)
+	ocKey := opencodeWorkspaceKey("wrk_hidden")
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "agy", agyKey, "", hostID, "hide-box", quotaInfo{
+		Known:     true,
+		UpdatedAt: staleAt,
+		Plan:      "Google AI Pro",
+		Groups:    []quotaGroup{{Name: "Gemini", FiveHour: &quotaWindow{Used: 20, ResetsAt: now.Add(time.Hour).Unix()}}},
+	})
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "opencode", ocKey, "hide-box", hostID, "hide-box", quotaInfo{
+		Known:     true,
+		UpdatedAt: staleAt,
+		Plan:      "OpenCode Go",
+		Weekly:    &quotaWindow{Used: 15, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "devin", "user-devin-hid", "", hostID, "hide-box", quotaInfo{
+		Known:     true,
+		UpdatedAt: staleAt,
+		Plan:      "Devin Max",
+		Weekly:    &quotaWindow{Used: 10, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+
+	// Validation & cross-user isolation.
+	mustStatus(t, alice.do("POST", "/api/subscriptions/hidden", map[string]any{"provider": "", "account_key": agyKey, "hidden": true}), http.StatusBadRequest, "missing provider")
+	mustStatus(t, alice.do("POST", "/api/subscriptions/hidden", map[string]any{"provider": "agy", "account_key": "missing", "hidden": true}), http.StatusNotFound, "missing account")
+	rBob := bob.do("POST", "/api/subscriptions/hidden", map[string]any{"provider": "agy", "account_key": agyKey, "hidden": true})
+	mustStatus(t, rBob, http.StatusNotFound, "bob cannot hide alice's subscription")
+	if rBob.code() != "not_found" {
+		t.Fatalf("bob error code = %q, want not_found", rBob.code())
+	}
+
+	// Hide all three stale snapshots.
+	for _, target := range [][2]string{{"agy", agyKey}, {"opencode", ocKey}, {"devin", "user-devin-hid"}} {
+		rHide := alice.do("POST", "/api/subscriptions/hidden", map[string]any{
+			"provider":    target[0],
+			"account_key": target[1],
+			"hidden":      true,
+		})
+		mustStatus(t, rHide, http.StatusOK, "hide "+target[0])
+		var hResp subscriptionHiddenResponse
+		if err := json.Unmarshal(rHide.Body, &hResp); err != nil {
+			t.Fatal(err)
+		}
+		if !hResp.Item.Hidden || hResp.Item.HiddenAt <= 0 {
+			t.Fatalf("expected hidden=true with hidden_at>0 for %s, got %+v", target[0], hResp.Item)
+		}
+	}
+
+	// GET /api/subscriptions must return hidden flags and start ZERO background auto-refreshes.
+	rList := alice.do("GET", "/api/subscriptions", nil)
+	mustStatus(t, rList, http.StatusOK, "list with all hidden")
+	var listResp subscriptionsListResponse
+	if err := json.Unmarshal(rList.Body, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if listResp.Refreshing {
+		t.Fatalf("hidden subscriptions must not trigger background refreshing, got %+v", listResp)
+	}
+	if len(listResp.Items) != 3 {
+		t.Fatalf("expected 3 items, got %d", len(listResp.Items))
+	}
+	for _, it := range listResp.Items {
+		if !it.Hidden || it.HiddenAt <= 0 {
+			t.Fatalf("expected item hidden=true, got %+v", it)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if agyHits.Load() != 0 || ocHits.Load() != 0 || devinHits.Load() != 0 {
+		t.Fatalf("hidden subscriptions triggered SSH calls: agy=%d oc=%d devin=%d", agyHits.Load(), ocHits.Load(), devinHits.Load())
+	}
+
+	// Adding a visible Devin snapshot on the same host allows Devin background refresh for that host.
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "devin", "user-devin-vis", "", hostID, "hide-box", quotaInfo{
+		Known:     true,
+		UpdatedAt: staleAt,
+		Plan:      "Devin Max",
+		Weekly:    &quotaWindow{Used: 10, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	rShared := alice.do("GET", "/api/subscriptions", nil)
+	mustStatus(t, rShared, http.StatusOK, "list with shared host visible devin")
+	var sharedResp subscriptionsListResponse
+	if err := json.Unmarshal(rShared.Body, &sharedResp); err != nil {
+		t.Fatal(err)
+	}
+	if !sharedResp.Refreshing {
+		t.Fatalf("visible devin sharing host with hidden devin must still refresh")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if devinHits.Load() > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if devinHits.Load() == 0 {
+		t.Fatalf("expected shared-host visible devin to trigger cache read")
+	}
+
+	// Unhide restores hidden=false.
+	rUnhide := alice.do("POST", "/api/subscriptions/hidden", map[string]any{
+		"provider":    "opencode",
+		"account_key": ocKey,
+		"hidden":      false,
+	})
+	mustStatus(t, rUnhide, http.StatusOK, "unhide opencode")
+	var uResp subscriptionHiddenResponse
+	if err := json.Unmarshal(rUnhide.Body, &uResp); err != nil {
+		t.Fatal(err)
+	}
+	if uResp.Item.Hidden || uResp.Item.HiddenAt != 0 {
+		t.Fatalf("expected unhidden item, got %+v", uResp.Item)
+	}
+}
+
+func TestSubscriptionsMultiProviderLogoutCleanup(t *testing.T) {
+	// 1. Unit tests for explicit sign-out parsers (empty/error/uninitialized must NEVER prune).
+	if isClaudeExplicitlySignedOut(nil) || isClaudeExplicitlySignedOut([]byte("  ")) || isClaudeExplicitlySignedOut([]byte("not json")) {
+		t.Fatalf("empty/invalid claude auth status must not report signed out")
+	}
+	if isClaudeExplicitlySignedOut([]byte(`{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstparty"}`)) {
+		t.Fatalf("firstparty loggedIn=true must not report signed out")
+	}
+	for _, raw := range []string{
+		`{"loggedIn":false,"authMethod":"none"}`,
+		`{"loggedIn":true,"authMethod":"api_key"}`,
+		`{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"bedrock"}`,
+	} {
+		if !isClaudeExplicitlySignedOut([]byte(raw)) {
+			t.Fatalf("expected claude signed out for %s", raw)
+		}
+	}
+
+	if isCodexExplicitlySignedOut(nil) || isCodexExplicitlySignedOut([]byte("Logged in using ChatGPT\n")) || isCodexExplicitlySignedOut([]byte("some unknown warning\n")) {
+		t.Fatalf("codex signed-in/empty/unknown output must not report signed out")
+	}
+	for _, raw := range []string{"Not logged in\n", "Logged in using an API key\n"} {
+		if !isCodexExplicitlySignedOut([]byte(raw)) {
+			t.Fatalf("expected codex signed out for %q", raw)
+		}
+	}
+	// Multi-CODEX_HOME sectioned output: signed out ONLY if every checked CODEX_HOME is explicitly signed out.
+	if isCodexExplicitlySignedOut([]byte(codexStatusSectionMarker + "\nNot logged in\n" + codexStatusSectionMarker + "\nLogged in using ChatGPT\n")) {
+		t.Fatalf("must not report codex signed out when any CODEX_HOME is logged in using ChatGPT")
+	}
+	if isCodexExplicitlySignedOut([]byte(codexStatusSectionMarker + "\nNot logged in\n" + codexStatusSectionMarker + "\nunexpected error\n")) {
+		t.Fatalf("must not report codex signed out when any CODEX_HOME returns unknown output")
+	}
+	if !isCodexExplicitlySignedOut([]byte(codexStatusSectionMarker + "\nNot logged in\n" + codexStatusSectionMarker + "\nLogged in using an API key\n")) {
+		t.Fatalf("expected codex signed out when all CODEX_HOME entries are explicitly signed out")
+	}
+
+	if !isOpenCodeUsageDataNull([]byte(`{"data":null}`)) || !isOpenCodeUsageDataNull([]byte(`{"location":{},"data": null}`)) {
+		t.Fatalf("expected opencode data:null helper to match")
+	}
+	for _, raw := range []string{`{}`, `{"error":"upstream 503"}`, `{"data":{"workspace":{"id":""}}}`, `{"data":{"workspace":{"id":"wrk_1"},"go":null}}`} {
+		if isOpenCodeUsageDataNull([]byte(raw)) {
+			t.Fatalf("must not report opencode data:null for %s", raw)
+		}
+	}
+	if !isOpenCodeSignedOut([]byte("{\"data\":null}\n" + opencodeIntegrationMarker + "\n{\"data\":{\"id\":\"opencode\",\"connections\":[]}}\n")) {
+		t.Fatalf("expected opencode data:null + empty connections to report signed out")
+	}
+	if !isOpenCodeSignedOut([]byte("{\"data\":null}\n" + opencodeIntegrationMarker + "\n{\"data\":{\"id\":\"opencode\",\"connections\":[{\"type\":\"credential\",\"id\":\"c1\",\"method\":\"key\"}]}}\n")) {
+		t.Fatalf("expected opencode data:null + key-only connections (no oauth) to report signed out")
+	}
+	if isOpenCodeSignedOut([]byte("{\"data\":null}\n" + opencodeIntegrationMarker + "\n{\"data\":{\"id\":\"opencode\",\"connections\":[{\"type\":\"credential\",\"id\":\"c1\",\"method\":\"oauth\"},{\"type\":\"credential\",\"id\":\"c2\",\"method\":\"key\"}]}}\n")) {
+		t.Fatalf("must not report opencode signed out when oauth connection still exists")
+	}
+	if isOpenCodeSignedOut([]byte(`{"data":null}`)) {
+		t.Fatalf("must not confirm opencode signed out without integration.get metadata")
+	}
+
+	// 2. Shell guard: empty $HOME without provider config dirs must exit 0 with empty output (never prune!).
+	emptyHome := t.TempDir()
+	fakeBin := filepath.Join(emptyHome, ".local", "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeBin, "claude"), []byte("#!/bin/sh\necho '{\"loggedIn\":false,\"authMethod\":\"none\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeBin, "codex"), []byte("#!/bin/sh\necho 'Not logged in'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, cmd := range map[string]string{
+		"claudeLogoutCheckCommand": claudeLogoutCheckCommand(),
+		"codexLogoutCheckCommand":  codexLogoutCheckCommand(),
+	} {
+		c := exec.Command("sh", "-c", cmd)
+		c.Env = []string{"HOME=" + emptyHome, "PATH=/usr/bin:/bin"}
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("%s on empty HOME failed: %v", name, err)
+		}
+		if strings.TrimSpace(string(out)) != "" {
+			t.Fatalf("%s on empty HOME must print nothing, got %q", name, out)
+		}
+	}
+
+	// 3. Antigravity shell guard: initialized ~/.gemini/antigravity-cli (installation_id present)
+	//    without oauth token files prints "signed_out" immediately without running agy.
+	agyHome := t.TempDir()
+	agyBin := filepath.Join(agyHome, ".local", "bin")
+	agyDir := filepath.Join(agyHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "installation_id"), []byte("inst-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agyCalledMarker := filepath.Join(agyHome, "agy-ran")
+	if err := os.WriteFile(filepath.Join(agyBin, "agy"), []byte("#!/bin/sh\ntouch "+agyCalledMarker+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cAgy := exec.Command("sh", "-c", agyQuotaCommand())
+	cAgy.Env = []string{"HOME=" + agyHome, "PATH=/usr/bin:/bin"}
+	agyOut, err := cAgy.Output()
+	if err != nil {
+		t.Fatalf("agyQuotaCommand signed_out failed: %v", err)
+	}
+	if strings.TrimSpace(string(agyOut)) != "signed_out" {
+		t.Fatalf("agyQuotaCommand signed_out output = %q, want signed_out", agyOut)
+	}
+	if _, err := os.Stat(agyCalledMarker); !os.IsNotExist(err) {
+		t.Fatalf("agy binary must not be invoked when oauth token files are missing")
+	}
+
+	// 4. End-to-end HTTP logout cleanup across Claude, Codex, Antigravity, and OpenCode.
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		switch {
+		case strings.Contains(cmd, "claude auth status"):
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte(`{"loggedIn":false,"authMethod":"none"}` + "\n"))
+				_ = ch.CloseWrite()
+				// Real `claude auth status` may exit 1 when logged out; must still parse JSON!
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 1})
+			}
+		case strings.Contains(cmd, ".claude.json"):
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte("{}\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		case strings.Contains(cmd, "codex login status"):
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte("Not logged in\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		case strings.Contains(cmd, "agy-usage-asked"):
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte("signed_out\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		case strings.Contains(cmd, "experimental.usage.limits"):
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte("{\"data\":null}\n" + opencodeIntegrationMarker + "\n{\"data\":{\"id\":\"opencode\",\"connections\":[]}}\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "logout-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create logout host")
+	hostID := int64(rHost.json()["id"].(float64))
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+
+	// 4a. Manual refresh on signed-out Claude returns 409 signed_out, deletes single-host snapshot,
+	//     and prunes only logout-box from a multi-host Claude snapshot.
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "claude", "claude-single", "a@example.com", hostID, "logout-box", quotaInfo{
+		Known: true, UpdatedAt: now.Add(-20 * time.Minute).Unix(), Plan: "Claude Pro",
+		Weekly: &quotaWindow{Used: 15, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "claude", "claude-multi", "m@example.com", 999, "other-box", quotaInfo{
+		Known: true, UpdatedAt: now.Add(-25 * time.Minute).Unix(), Plan: "Claude Max",
+		Weekly: &quotaWindow{Used: 20, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "claude", "claude-multi", "m@example.com", hostID, "logout-box", quotaInfo{
+		Known: true, UpdatedAt: now.Add(-20 * time.Minute).Unix(), Plan: "Claude Max",
+		Weekly: &quotaWindow{Used: 25, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+
+	rClaudeRef := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "claude",
+		"account_key": "claude-single",
+	})
+	mustStatus(t, rClaudeRef, http.StatusConflict, "signed-out claude manual refresh")
+	if rClaudeRef.code() != "signed_out" {
+		t.Fatalf("claude error code = %q, want signed_out", rClaudeRef.code())
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "claude", "claude-single"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("claude-single must be deleted after signed_out, got err=%v", err)
+	}
+	multiAfter, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "claude", "claude-multi")
+	if err != nil {
+		t.Fatalf("claude-multi should remain for other-box: %v", err)
+	}
+	if multiAfter.HostID != 999 || len(multiAfter.Hosts) != 1 || multiAfter.Hosts[0].HostID != 999 {
+		t.Fatalf("claude-multi should have promoted other-box (999), got %+v", multiAfter)
+	}
+
+	// 4b. Manual refresh on signed-out Antigravity returns 409 signed_out, prunes snapshot, and evicts memory cache.
+	agyKey := fmt.Sprintf("host:%d", hostID)
+	agyCacheKey := fmt.Sprintf("%d\x00%d", aliceUser.ID, hostID)
+	h.srv.agyQuota.mu.Lock()
+	h.srv.agyQuota.cache = map[string]agyQuotaEntry{
+		agyCacheKey: {q: quotaInfo{Known: true, UpdatedAt: now.Add(-30 * time.Minute).Unix()}, at: now.Add(-30 * time.Minute)},
+	}
+	h.srv.agyQuota.mu.Unlock()
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "agy", agyKey, "", hostID, "logout-box", quotaInfo{
+		Known: true, UpdatedAt: now.Add(-30 * time.Minute).Unix(), Plan: "Google AI Pro",
+		Groups: []quotaGroup{{Name: "Gemini", FiveHour: &quotaWindow{Used: 10, ResetsAt: now.Add(time.Hour).Unix()}}},
+	})
+	rAgyRef := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "agy",
+		"account_key": agyKey,
+	})
+	mustStatus(t, rAgyRef, http.StatusConflict, "signed-out agy manual refresh")
+	if rAgyRef.code() != "signed_out" {
+		t.Fatalf("agy error code = %q, want signed_out", rAgyRef.code())
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "agy", agyKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("agy snapshot must be deleted after signed_out, got err=%v", err)
+	}
+	if _, ok := h.srv.agyQuota.getCached(agyCacheKey); ok {
+		t.Fatalf("agy in-memory cache must be evicted after signed_out")
+	}
+
+	// 4c. Manual refresh on signed-out OpenCode ({"data": null}) returns 409 signed_out and prunes snapshot.
+	ocKey := opencodeWorkspaceKey("wrk_logged_out")
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "opencode", ocKey, "logout-box", hostID, "logout-box", quotaInfo{
+		Known: true, UpdatedAt: now.Add(-30 * time.Minute).Unix(), Plan: "OpenCode Go",
+		Weekly: &quotaWindow{Used: 30, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	rOCRef := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "opencode",
+		"account_key": ocKey,
+	})
+	mustStatus(t, rOCRef, http.StatusConflict, "signed-out opencode manual refresh")
+	if rOCRef.code() != "signed_out" {
+		t.Fatalf("opencode error code = %q, want signed_out", rOCRef.code())
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "opencode", ocKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("opencode snapshot must be deleted after signed_out, got err=%v", err)
+	}
+
+	// 4d. Automatic GET /api/subscriptions sweep prunes both signed-out Claude (with refreshing)
+	//     and signed-out Codex (without marking Codex refreshing).
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "claude", "claude-auto-prune", "auto@example.com", hostID, "logout-box", quotaInfo{
+		Known: true, UpdatedAt: now.Add(-10 * time.Minute).Unix(), Plan: "Claude Pro",
+		Weekly: &quotaWindow{Used: 12, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "codex", fmt.Sprintf("host:%d", hostID), "", hostID, "logout-box", quotaInfo{
+		Known: true, UpdatedAt: now.Add(-10 * time.Minute).Unix(), Plan: "ChatGPT Pro",
+		Weekly: &quotaWindow{Used: 30, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+
+	rSweep := alice.do("GET", "/api/subscriptions", nil)
+	mustStatus(t, rSweep, http.StatusOK, "GET /api/subscriptions triggers logout sweeps")
+	hostKey := fmt.Sprintf("%d\x00%d", aliceUser.ID, hostID)
+	h.srv.claudeAuthSweep.drain(hostKey)
+	h.srv.codexAuthSweep.drain(hostKey)
+
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "claude", "claude-auto-prune"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("claude-auto-prune must be pruned by GET sweep, got err=%v", err)
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "codex", fmt.Sprintf("host:%d", hostID)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("codex must be pruned by GET sweep, got err=%v", err)
+	}
+}
+
+// P1-1 regression: after Codex logout sweep prunes a host, historical rollout logs
+// (at or before the persisted sign-out watermark) must never recreate the deleted
+// snapshot — even across gateway restarts — while newer post-relogin quota restores it.
+func TestSubscriptionsCodexSignedOutWatermarkBlocksOldRollout(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "codex login status") {
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte(codexStatusSectionMarker + "\nNot logged in\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "codex-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create codex host")
+	hostID := int64(rHost.json()["id"].(float64))
+	rSess := alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
+	mustStatus(t, rSess, http.StatusCreated, "open session")
+	running := h.terms.Running(aliceUser.ID, hostID)
+	if len(running) == 0 {
+		t.Fatal("expected running session")
+	}
+	sess := running[0]
+
+	oldTS := now.Add(-5 * time.Minute).Unix()
+	h.srv.recordCodexQuotaSnapshot(sess, &convo.Quota{
+		UpdatedAt: oldTS,
+		Plan:      "pro",
+		Weekly:    &convo.QuotaWindow{Used: 42, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	codexKey := fmt.Sprintf("host:%d", hostID)
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "codex", codexKey); err != nil {
+		t.Fatalf("expected initial codex snapshot, got err=%v", err)
+	}
+
+	// Trigger GET /api/subscriptions sweep -> detects logout, sets watermark, prunes snapshot.
+	mustStatus(t, alice.do("GET", "/api/subscriptions", nil), http.StatusOK, "trigger codex sweep")
+	hostKey := fmt.Sprintf("%d\x00%d", aliceUser.ID, hostID)
+	h.srv.codexAuthSweep.drain(hostKey)
+
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "codex", codexKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("codex snapshot must be pruned after logout, got err=%v", err)
+	}
+	wm, err := h.store.GetSubscriptionHostSignedOutAt(context.Background(), aliceUser.ID, hostID, "codex")
+	if err != nil || wm < now.Unix() {
+		t.Fatalf("expected persisted signed_out_at >= %d, got %d (err=%v)", now.Unix(), wm, err)
+	}
+
+	// Replaying old rollout logs (same timestamp, older timestamp, or timestamp-less) must NOT resurrect snapshot.
+	for _, ts := range []int64{oldTS, oldTS - 300, wm, 0} {
+		h.srv.recordCodexQuotaSnapshot(sess, &convo.Quota{
+			UpdatedAt: ts,
+			Plan:      "pro",
+			Weekly:    &convo.QuotaWindow{Used: 42, ResetsAt: now.Add(24 * time.Hour).Unix()},
+		})
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "codex", codexKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("historical rollout log resurrected pruned codex snapshot (warm cache), got err=%v", err)
+	}
+
+	// Simulate gateway restart (empty in-memory codexQuotaSeen): DB watermark still blocks old rollout logs.
+	h.srv.codexQuotaSeen = codexQuotaRecorded{}
+	h.srv.recordCodexQuotaSnapshot(sess, &convo.Quota{
+		UpdatedAt: oldTS,
+		Plan:      "pro",
+		Weekly:    &convo.QuotaWindow{Used: 42, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "codex", codexKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("historical rollout log resurrected pruned codex snapshot after restart, got err=%v", err)
+	}
+
+	// User logs back in and generates a genuinely newer quota event (> watermark): snapshot is restored and watermark cleared.
+	newTS := wm + 30
+	h.srv.recordCodexQuotaSnapshot(sess, &convo.Quota{
+		UpdatedAt: newTS,
+		Plan:      "pro",
+		Weekly:    &convo.QuotaWindow{Used: 5, ResetsAt: now.Add(48 * time.Hour).Unix()},
+	})
+	restored, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "codex", codexKey)
+	if err != nil {
+		t.Fatalf("newer post-relogin codex quota should restore snapshot: %v", err)
+	}
+	if restored.UpdatedAt != newTS {
+		t.Fatalf("restored UpdatedAt = %d, want %d", restored.UpdatedAt, newTS)
+	}
+	wmAfter, err := h.store.GetSubscriptionHostSignedOutAt(context.Background(), aliceUser.ID, hostID, "codex")
+	if err != nil || wmAfter != 0 {
+		t.Fatalf("expected signed_out_at cleared to 0 after new quota, got %d (err=%v)", wmAfter, err)
+	}
+}
+
+// P1-3 regression: OpenCode returning {"data": null} when the user temporarily switched
+// active connection to an API key / env / external credential (while keeping an OAuth
+// connection) must NOT prune existing ws:* snapshots, whereas removing all OAuth
+// connections prunes them cleanly.
+func TestSubscriptionsOpenCodeApiKeySwitchKeepsWorkspaceSnapshot(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
+	var ocResponse atomic.Value
+	ocResponse.Store("{\"data\":null}\n" + opencodeIntegrationMarker + "\n{\"data\":{\"id\":\"opencode\",\"connections\":[{\"type\":\"credential\",\"id\":\"c1\",\"method\":\"oauth\"},{\"type\":\"credential\",\"id\":\"c2\",\"method\":\"key\"}]}}\n")
+
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "experimental.usage.limits") {
+			return func(ch ssh.Channel) {
+				_, _ = ch.Write([]byte(ocResponse.Load().(string)))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "oc-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create oc host")
+	hostID := int64(rHost.json()["id"].(float64))
+	mustStatus(t, alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID}), http.StatusCreated, "open session")
+
+	wsKey := opencodeWorkspaceKey("wrk_keep_me")
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "opencode", wsKey, "oc-box", hostID, "oc-box", quotaInfo{
+		Known: true, UpdatedAt: now.Add(-30 * time.Minute).Unix(), Plan: "OpenCode Go",
+		Weekly: &quotaWindow{Used: 25, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+
+	// 1. OAuth connection still saved, active connection switched to API key -> 409 account_changed, ws:* preserved!
+	r1 := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "opencode",
+		"account_key": wsKey,
+	})
+	mustStatus(t, r1, http.StatusConflict, "refresh ws:* while oauth connection exists")
+	if r1.code() != "account_changed" {
+		t.Fatalf("error code = %q, want account_changed", r1.code())
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "opencode", wsKey); err != nil {
+		t.Fatalf("ws:* snapshot must NOT be deleted when oauth connection still exists: %v", err)
+	}
+
+	// 2. Older OpenCode CLI without integration.get output -> also preserves ws:*, but deletes host:<id> placeholder.
+	now = now.Add(10 * time.Minute)
+	ocResponse.Store("{\"data\":null}\n")
+	r2 := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "opencode",
+		"account_key": wsKey,
+	})
+	mustStatus(t, r2, http.StatusConflict, "refresh ws:* without integration.get")
+	if r2.code() != "account_changed" {
+		t.Fatalf("error code without integration.get = %q, want account_changed", r2.code())
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "opencode", wsKey); err != nil {
+		t.Fatalf("ws:* snapshot must NOT be deleted when integration.get is missing: %v", err)
+	}
+
+	now = now.Add(10 * time.Minute)
+	phKey := fmt.Sprintf("host:%d", hostID)
+	if err := h.store.UpsertSubscriptionSnapshot(context.Background(), store.SubscriptionSnapshot{
+		OwnerID: aliceUser.ID, Provider: "opencode", AccountKey: phKey,
+		HostID: hostID, HostName: "oc-box", QuotaJSON: json.RawMessage(`{"known":false}`), UpdatedAt: 0, SeenAt: now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rPh := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "opencode",
+		"account_key": phKey,
+	})
+	mustStatus(t, rPh, http.StatusConflict, "refresh host:<id> placeholder when data:null")
+	if rPh.code() != "signed_out" {
+		t.Fatalf("placeholder error code = %q, want signed_out", rPh.code())
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "opencode", phKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("host:<id> placeholder should be deleted, got err=%v", err)
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "opencode", wsKey); err != nil {
+		t.Fatalf("ws:* snapshot must still remain intact after placeholder cleanup: %v", err)
+	}
+
+	// 3. OAuth connection removed (only API key/env left) -> 409 signed_out and ws:* IS pruned!
+	now = now.Add(10 * time.Minute)
+	ocResponse.Store("{\"data\":null}\n" + opencodeIntegrationMarker + "\n{\"data\":{\"id\":\"opencode\",\"connections\":[{\"type\":\"credential\",\"id\":\"c2\",\"method\":\"key\"},{\"type\":\"env\",\"name\":\"OPENCODE_API_KEY\"}]}}\n")
+	r3 := alice.do("POST", "/api/subscriptions/refresh", map[string]any{
+		"provider":    "opencode",
+		"account_key": wsKey,
+	})
+	mustStatus(t, r3, http.StatusConflict, "refresh ws:* with zero oauth connections")
+	if r3.code() != "signed_out" {
+		t.Fatalf("error code = %q, want signed_out", r3.code())
+	}
+	if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "opencode", wsKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ws:* snapshot should be pruned when all oauth connections are gone, got err=%v", err)
+	}
+}
+
+// P1-4 & P1-5 regression: hiding an OpenCode host:<id> placeholder during first
+// refresh preserves hidden state upon promotion to ws:<id>, undoing with the old
+// host:<id> key succeeds via fallback instead of 404, and hidden_updated_at is
+// strictly monotonic across hide/unhide calls in the same second.
+func TestSubscriptionsOpenCodePromotionPreservesHiddenAndFallback(t *testing.T) {
+	h := newHarness(t)
+	admin := h.admin()
+	alice := h.member(admin, "alice")
+	aliceUser, err := h.store.UserByName(context.Background(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	h.srv.agyQuota.nowFn = func() time.Time { return now }
+	h.store.SetClock(func() time.Time { return now })
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := h.sshServer(t.TempDir())
+	srv.HandleExec(func(cmd string) func(ssh.Channel) {
+		if strings.Contains(cmd, "experimental.usage.limits") {
+			return func(ch ssh.Channel) {
+				close(entered)
+				<-release
+				out := fmt.Sprintf(`{"data":{"workspace":{"id":"wrk_promo_1"},"go":{"rolling":{"percent":18,"limited":false,"resetsAt":%d}}}}`, now.Add(3*time.Hour).Unix()*1000)
+				_, _ = ch.Write([]byte(out + "\n"))
+				_ = ch.CloseWrite()
+				_, _ = ch.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+			}
+		}
+		return nil
+	})
+
+	rHost := alice.do("POST", "/api/hosts", map[string]any{
+		"name": "promo-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+		"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "none",
+	})
+	mustStatus(t, rHost, http.StatusCreated, "create promo host")
+	hostID := int64(rHost.json()["id"].(float64))
+	mustStatus(t, alice.do("POST", "/api/sessions", map[string]any{"host_id": hostID}), http.StatusCreated, "open session")
+
+	phKey := fmt.Sprintf("host:%d", hostID)
+	wsKey := opencodeWorkspaceKey("wrk_promo_1")
+	if err := h.store.EnsureSubscriptionHost(context.Background(), aliceUser.ID, "opencode", phKey, hostID, "promo-box"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start background first refresh via GET /api/subscriptions.
+	mustStatus(t, alice.do("GET", "/api/subscriptions", nil), http.StatusOK, "start initial opencode refresh")
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("opencode background refresh did not start")
+	}
+
+	// While refresh is in flight, user hides the host:<id> placeholder.
+	rHide := alice.do("POST", "/api/subscriptions/hidden", map[string]any{
+		"provider":    "opencode",
+		"account_key": phKey,
+		"hidden":      true,
+	})
+	mustStatus(t, rHide, http.StatusOK, "hide placeholder during refresh")
+	var hideResp subscriptionHiddenResponse
+	if err := json.Unmarshal(rHide.Body, &hideResp); err != nil {
+		t.Fatal(err)
+	}
+	if !hideResp.Item.Hidden || hideResp.Item.HiddenUpdatedAt <= 0 {
+		t.Fatalf("expected hidden=true and hidden_updated_at>0, got %+v", hideResp.Item)
+	}
+
+	// Let the background refresh complete and promote host:<id> -> ws:<id>.
+	close(release)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "opencode", phKey); errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	wsSnap, err := h.store.GetSubscriptionSnapshot(context.Background(), aliceUser.ID, "opencode", wsKey)
+	if err != nil {
+		t.Fatalf("expected promoted ws snapshot: %v", err)
+	}
+	if wsSnap.HiddenAt == 0 || wsSnap.HiddenUpdatedAt != hideResp.Item.HiddenUpdatedAt {
+		t.Fatalf("promoted ws snapshot lost hidden state: got (%d,%d), want hidden with rev=%d", wsSnap.HiddenAt, wsSnap.HiddenUpdatedAt, hideResp.Item.HiddenUpdatedAt)
+	}
+
+	// Toast Undo still carries old host:<id> key -> fallback resolves unique ws:<id> and returns 200!
+	rUndo := alice.do("POST", "/api/subscriptions/hidden", map[string]any{
+		"provider":    "opencode",
+		"account_key": phKey,
+		"hidden":      false,
+	})
+	mustStatus(t, rUndo, http.StatusOK, "undo with superseded host:<id> key")
+	var undoResp subscriptionHiddenResponse
+	if err := json.Unmarshal(rUndo.Body, &undoResp); err != nil {
+		t.Fatal(err)
+	}
+	if undoResp.Item.AccountKey != wsKey {
+		t.Fatalf("fallback response account_key = %q, want %q", undoResp.Item.AccountKey, wsKey)
+	}
+	if undoResp.Item.Hidden || undoResp.Item.HiddenAt != 0 {
+		t.Fatalf("expected unhidden item after undo, got %+v", undoResp.Item)
+	}
+	if undoResp.Item.HiddenUpdatedAt <= hideResp.Item.HiddenUpdatedAt {
+		t.Fatalf("hidden_updated_at must strictly increase on undo: got %d, prev %d", undoResp.Item.HiddenUpdatedAt, hideResp.Item.HiddenUpdatedAt)
+	}
+
+	// GET /api/subscriptions exposes hidden_updated_at.
+	rList := alice.do("GET", "/api/subscriptions", nil)
+	mustStatus(t, rList, http.StatusOK, "list after undo")
+	var listResp subscriptionsListResponse
+	if err := json.Unmarshal(rList.Body, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Items) != 1 || listResp.Items[0].HiddenUpdatedAt != undoResp.Item.HiddenUpdatedAt {
+		t.Fatalf("GET list hidden_updated_at mismatch: got %+v, want %d", listResp.Items, undoResp.Item.HiddenUpdatedAt)
+	}
+
+	// Ambiguous case: if two ws:* snapshots share hostID, host:<id> fallback must return 404.
+	wsKey2 := opencodeWorkspaceKey("wrk_promo_2")
+	h.srv.recordSubscriptionSnapshot(aliceUser.ID, "opencode", wsKey2, "promo-box", hostID, "promo-box", quotaInfo{
+		Known: true, UpdatedAt: now.Unix(), Plan: "OpenCode Go",
+		Weekly: &quotaWindow{Used: 10, ResetsAt: now.Add(24 * time.Hour).Unix()},
+	})
+	rAmbig := alice.do("POST", "/api/subscriptions/hidden", map[string]any{
+		"provider":    "opencode",
+		"account_key": phKey,
+		"hidden":      true,
+	})
+	mustStatus(t, rAmbig, http.StatusNotFound, "ambiguous host:<id> fallback must return 404")
+}
+
+// P1-2 regression: codexLogoutCheckCommand must only read CODEX_HOME from
+// /proc/[0-9]*/environ entries whose HOME exactly matches the session's $HOME,
+// so unrelated same-UID processes with a different HOME never leak into checks.
+func TestCodexLogoutCheckCommandFiltersProcByHome(t *testing.T) {
+	otherHome := t.TempDir()
+	otherCodexHome := filepath.Join(otherHome, "custom-codex")
+	if err := os.MkdirAll(otherCodexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Spawn a background helper process owned by the same UID with a DIFFERENT HOME and CODEX_HOME.
+	otherProc := exec.Command("sh", "-c", "sleep 30")
+	otherProc.Env = []string{"HOME=" + otherHome, "CODEX_HOME=" + otherCodexHome, "PATH=/usr/bin:/bin"}
+	if err := otherProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = otherProc.Process.Kill()
+		_ = otherProc.Wait()
+	})
+
+	emptyHome := t.TempDir()
+	fakeBin := filepath.Join(emptyHome, ".local", "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeBin, "codex"), []byte("#!/bin/sh\necho 'Not logged in'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cEmpty := exec.Command("sh", "-c", codexLogoutCheckCommand())
+	cEmpty.Env = []string{"HOME=" + emptyHome, "PATH=/usr/bin:/bin"}
+	outEmpty, err := cEmpty.Output()
+	if err != nil {
+		t.Fatalf("codexLogoutCheckCommand on isolated empty HOME failed: %v", err)
+	}
+	if strings.TrimSpace(string(outEmpty)) != "" {
+		t.Fatalf("isolated empty HOME must ignore other HOME's CODEX_HOME, got %q", outEmpty)
+	}
+
+	// Now verify a matching HOME process's CODEX_HOME IS discovered.
+	sameHome := t.TempDir()
+	sameCodexHome := filepath.Join(sameHome, "custom-codex")
+	sameBin := filepath.Join(sameHome, ".local", "bin")
+	if err := os.MkdirAll(sameCodexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sameBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sameBin, "codex"), []byte("#!/bin/sh\necho \"Not logged in ($CODEX_HOME)\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sameProc := exec.Command("sh", "-c", "sleep 30")
+	sameProc.Env = []string{"HOME=" + sameHome, "CODEX_HOME=" + sameCodexHome, "PATH=/usr/bin:/bin"}
+	if err := sameProc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = sameProc.Process.Kill()
+		_ = sameProc.Wait()
+	})
+
+	cSame := exec.Command("sh", "-c", codexLogoutCheckCommand())
+	cSame.Env = []string{"HOME=" + sameHome, "PATH=/usr/bin:/bin"}
+	outSame, err := cSame.Output()
+	if err != nil {
+		t.Fatalf("codexLogoutCheckCommand on matching HOME failed: %v", err)
+	}
+	if !strings.Contains(string(outSame), sameCodexHome) || !isCodexExplicitlySignedOut(outSame) {
+		t.Fatalf("matching HOME should discover sameCodexHome=%q and report signed out, got %q", sameCodexHome, outSame)
+	}
+	if strings.Contains(string(outSame), otherCodexHome) {
+		t.Fatalf("matching HOME must not include otherCodexHome=%q, got %q", otherCodexHome, outSame)
+	}
+}
