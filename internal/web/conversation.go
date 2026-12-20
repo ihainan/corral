@@ -7936,24 +7936,33 @@ else
   screen
 fi`
 
-	script = strings.ReplaceAll(script, "CARDAWK", cardRegionAwk) // (see convo_card.go)
-	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", rawLookDigestPipe)
-	script = strings.ReplaceAll(script, "LOOKDIGEST", lookDigestPipe)
-	script = strings.ReplaceAll(script, "LOOKNORM", lookNormPipe)
+	isAgyGate := strings.HasPrefix(gate, "afree:") || strings.HasPrefix(gate, "abox:") || gate == "amode" || strings.HasPrefix(gate, "areply:")
+	subAgyBox, subAgyHasText, subAgyMeta := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe)
+	subOCBox, subDVBox, subDVSel, subCountdown := compactAwkPipe(ocBoxPipe), compactAwkPipe(devinBoxPipe), compactAwkPipe(devinApprovalSelectedPipe), compactAwkPipe(countdownPipe)
+	if gate != "" && !isAgyGate {
+		subAgyBox, subAgyHasText, subAgyMeta = "return 1", "return 1", "return 1"
+	} else if isAgyGate {
+		subOCBox, subDVBox, subDVSel, subCountdown = "return 1", "return 1", "return 1", "return 1"
+	}
+
+	script = strings.ReplaceAll(script, "CARDAWK", compactAwkPipe(cardRegionAwk)) // (see convo_card.go)
+	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", compactAwkPipe(rawLookDigestPipe))
+	script = strings.ReplaceAll(script, "LOOKDIGEST", compactAwkPipe(lookDigestPipe))
+	script = strings.ReplaceAll(script, "LOOKNORM", compactAwkPipe(lookNormPipe))
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
-	script = strings.ReplaceAll(script, "STEADYSCREEN", steadyPipe)
-	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", countdownPipe)
-	script = strings.ReplaceAll(script, "OCBOXPIPE", ocBoxPipe)                 // (see convo_opencode_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXPIPE", agyBoxPipe)               // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", agyBoxHasTextPipe) // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXMETAPIPE", agyBoxMetaPipe)       // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "DVBOXPIPE", devinBoxPipe)              // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "DVSELPIPE", devinApprovalSelectedPipe) // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", replyDigitCheckPipe)  // (see convo_reply.go)
-	script = strings.ReplaceAll(script, "OWNERAWK", claudeOwnerAwk)             // (see convo_view.go)
-	script = strings.ReplaceAll(script, "PALETTEAWK", claudePaletteAwk)
-	script = strings.ReplaceAll(script, "BOXAWK", claudeBoxAwk)
-	script = strings.ReplaceAll(script, "SQUEEZEAWK", claudeBoxSqueezeAwk)
+	script = strings.ReplaceAll(script, "STEADYSCREEN", compactAwkPipe(steadyPipe))
+	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", subCountdown)
+	script = strings.ReplaceAll(script, "OCBOXPIPE", subOCBox)                                 // (see convo_opencode_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXPIPE", subAgyBox)                               // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", subAgyHasText)                    // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXMETAPIPE", subAgyMeta)                          // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "DVBOXPIPE", subDVBox)                                 // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "DVSELPIPE", subDVSel)                                 // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", compactAwkPipe(replyDigitCheckPipe)) // (see convo_reply.go)
+	script = strings.ReplaceAll(script, "OWNERAWK", compactAwkPipe(claudeOwnerAwk))            // (see convo_view.go)
+	script = strings.ReplaceAll(script, "PALETTEAWK", compactAwkPipe(claudePaletteAwk))
+	script = strings.ReplaceAll(script, "BOXAWK", compactAwkPipe(claudeBoxAwk))
+	script = strings.ReplaceAll(script, "SQUEEZEAWK", compactAwkPipe(claudeBoxSqueezeAwk))
 	script = stripShellCommentLines(script)
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(session) + " " + sshx.QuoteShell(pane) + " " +
 		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate) + " " + sshx.QuoteShell(inst.ID) + " " + sshx.QuoteShell(inst.LogPath)

@@ -27,24 +27,33 @@ import (
 )
 
 func TestScreenMatchPhase4ConvoGatedScriptSizeBudget(t *testing.T) {
-	cmd := convoGatedWithTmuxAndInstance(
-		"creply:"+strings.Repeat("a", 64),
-		"tmux",
-		"main-session",
-		"%3",
-		"",
-		12345,
-		67890,
-		"11111111-2222-4333-8444-555555555501",
-		"keys",
-		[]string{"Enter"},
-		0,
-		tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"},
-		claudeHostInstance{ID: "call_budget_check_1", LogPath: "/home/u/.codex/sessions/2026/12/19/rollout-11111111-2222-4333-8444-555555555501.jsonl"},
-	)
 	const budget = 116 * 1024
-	if len(cmd) >= budget {
-		t.Fatalf("convoGatedWithTmuxAndInstance length = %d bytes, want strictly < %d (116 KiB)", len(cmd), budget)
+	hex64 := strings.Repeat("a", 64)
+	gates := []string{
+		"creply:" + hex64,
+		"afree:" + hex64,
+		"abox:" + hex64,
+		"amode",
+	}
+	for _, g := range gates {
+		cmd := convoGatedWithTmuxAndInstance(
+			g,
+			"tmux",
+			"main-session",
+			"%3",
+			"",
+			12345,
+			67890,
+			"11111111-2222-4333-8444-555555555501",
+			"keys",
+			[]string{"Enter"},
+			0,
+			tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"},
+			claudeHostInstance{ID: "call_budget_check_1", LogPath: "/home/u/.codex/sessions/2026/12/19/rollout-11111111-2222-4333-8444-555555555501.jsonl"},
+		)
+		if len(cmd) >= budget {
+			t.Fatalf("convoGatedWithTmuxAndInstance(gate=%q) length = %d bytes, want strictly < %d (116 KiB)", g, len(cmd), budget)
+		}
 	}
 }
 

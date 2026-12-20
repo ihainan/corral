@@ -661,6 +661,11 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{"alt+enter"}); err != nil {`:        true,
 		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{k}); err != nil {`:                  true,
 		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{"alt+m"}); err != nil {`:            true,
+		// corrald/agent/pane_send.go: agy input-box mode recovery (BSpace/Escape on empty !/:) and two-stage draft clear (M->/BSpace/Escape/esc only — never Enter)
+		`corrald/agent/pane_send.go: if err := r.tmuxSendKey(r.ctx, key); err != nil {`:                     true,
+		`corrald/agent/pane_send.go: if err := r.herdrSendKeys(r.ctx, []string{"backspace"}); err != nil {`: true,
+		`corrald/agent/pane_send.go: return r.tmuxSendKey(r.ctx, tmuxKey)`:                                  true,
+		`corrald/agent/pane_send.go: return r.herdrSendKeys(r.ctx, []string{herdrKey})`:                     true,
 		// convo_panel.go: live terminal panel key passthrough (not approval card)
 		`web/convo_panel.go: serr = c.SendKeys(ctx, pane, []string{key})`: true,
 		// low-level transport declarations themselves
@@ -689,6 +694,10 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 6`:                                                                                                true,
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+m >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}m" >/dev/null 2>&1 9>&- || exit 5`:             true,
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$k" >/dev/null 2>&1 9>&- || exit 5`:                                                                                                true,
+		// conversation.go: agy input-box mode recovery (backspace/esc on empty !/:) and two-stage draft clear (esc on Vim visual or leftover ":" — never Enter)
+		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" backspace >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$(printf '\177')" >/dev/null 2>&1 9>&- || exit 6`: true,
+		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6`:                                                                                                    true,
+		`web/conversation.go: if [ "$_is_vis" = 1 ]; then HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi`:                                                                    true,
 	}
 	// (tmuxSendKey and herdrSendKeys are corrald's own wrappers: their callers are the sites to review.)
 	keyRe := regexp.MustCompile(`\bSendKeys?\(|\btmuxSendKey\(|\bherdrSendKeys\(|tmux send-keys|herdr pane send-keys`)

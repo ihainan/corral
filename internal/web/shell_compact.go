@@ -36,3 +36,20 @@ func stripShellCommentLines(script string) string {
 	}
 	return strings.Join(out, "\n")
 }
+
+// compactAwkPipe trims leading ASCII spaces and tabs on every line of an
+// embedded awk pipe/program constant and drops blank lines, shrinking host
+// scripts without altering runtime semantics (none of the embedded awk
+// constants contain multiline string literals).
+func compactAwkPipe(pipe string) string {
+	lines := strings.Split(pipe, "\n")
+	out := make([]string, 0, len(lines))
+	for _, l := range lines {
+		t := strings.TrimLeft(l, " \t")
+		if t == "" {
+			continue
+		}
+		out = append(out, t)
+	}
+	return strings.Join(out, "\n")
+}
