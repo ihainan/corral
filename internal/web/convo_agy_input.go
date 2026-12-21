@@ -1585,7 +1585,8 @@ func agyTailNumberedQAMenuIdx(tail24 []string, tail12Len int) int {
 	lowFoot := strings.ToLower(foot)
 	isConfirmFoot := strings.Contains(lowFoot, "enter confirm") || strings.Contains(lowFoot, "esc skip") || strings.Contains(lowFoot, "esc later")
 	isCancelFoot := strings.Contains(lowFoot, "esc cancel") && !agyPickerEnterActionRe.MatchString(foot)
-	if !isConfirmFoot && !isCancelFoot {
+	isAnyEscDialogFoot := isConfirmFoot || isCancelFoot || agyPickerEscWordRe.MatchString(foot)
+	if !isAnyEscDialogFoot {
 		return -1
 	}
 	menuStart := menuEnd
@@ -1634,10 +1635,13 @@ func agyTailNumberedQAMenuIdx(tail24 []string, tail12Len int) int {
 			}
 		}
 	}
-	if !hasCursor {
+	if !agyOptionOneLineRe.MatchString(tail24[menuStart]) {
+		return tail12Len - 1
+	}
+	if (!isConfirmFoot && !isCancelFoot) || !hasCursor {
 		return -1
 	}
-	if agyOptionOneLineRe.MatchString(tail24[menuStart]) && agyMenuHasActivePickerHeader(tail24, menuStart, isConfirmFoot) {
+	if agyMenuHasActivePickerHeader(tail24, menuStart, isConfirmFoot) {
 		return -1
 	}
 	return tail12Len - 1
@@ -3058,7 +3062,8 @@ END {
     lmf = tolower(mf)
     is_cf = (index(lmf, "enter confirm") > 0 || index(lmf, "esc skip") > 0 || index(lmf, "esc later") > 0)
     is_xf = (index(lmf, "esc cancel") > 0 && lmf !~ /(^|[^a-z0-9_])enter[ 	]+(to[ 	]+)?(select|open|resume|save|switch|apply|restore|rewind|view|toggle)([^a-z0-9_]|$)/)
-    if (is_cf || is_xf) {
+    is_ef = (is_cf || is_xf || lmf ~ /(^|[^a-z0-9_])esc(ape)?([^a-z0-9_]|$)/)
+    if (is_ef) {
       m_st = m_end; m_cur = (tl24[m_end] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/)
       for (i = m_end - 1; i >= 1; i--) {
         if (tl24[i] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) {
@@ -3091,9 +3096,12 @@ END {
           }
         }
       }
-      if (m_cur) {
+      is_one = (tl24[m_st] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?1\.[ 	]/)
+      if (!is_one) {
+        qa_idx = nt
+      } else if ((is_cf || is_xf) && m_cur) {
         has_ph = 0
-        if (m_st > 1 && tl24[m_st] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?1\.[ 	]/) {
+        if (m_st > 1) {
           if (is_pick(tolower(tl24[m_st - 1]))) {
             has_ph = 1
           } else if (!is_cf) {
@@ -3142,6 +3150,10 @@ function max_dw(p,  t, n1, n2, n0) {
   n0 = gsub(/[\200-\277]/, "", t)
   if (length(t) > 0) return -1
   return n1 + 2 * n2
+}
+function lead_ok(ld, wl, is_ps) {
+  if (is_ps) return (index(wl, "\t") == 0 ? ld == wl : length(ld) >= length(wl))
+  return (index(wl, "\t") == 0 ? length(ld) <= length(wl) : 1)
 }
 BEGIN {
   want = ""; fw = 1
@@ -3223,13 +3235,27 @@ END {
   }
   if (folded_up == 0) {
     if (vis_sq != want_sq) exit 1
-    pos = 1; wl_all = length(want)
+    pos = 1; wl_all = length(want); prev_r = 0
     for (r = 1; r <= m; r++) {
-      t = rl[r]; sub(/^[ 	]+/, "", t); sub(/[ 	]+$/, "", t)
+      t = rl[r]; sub(/^[ 	]+/, "", t)
       if (t == "") continue
-      while (pos <= wl_all && substr(want, pos, 1) ~ /[ 	\n]/) pos++
+      ld = substr(rl[r], 1, length(rl[r]) - length(t))
+      nlc = 0; lstart = pos
+      while (pos <= wl_all && substr(want, pos, 1) ~ /[ 	\n]/) {
+        if (substr(want, pos, 1) == "\n") { nlc++; lstart = pos + 1 }
+        pos++
+      }
+      wld = substr(want, lstart, pos - lstart)
       tl = length(t)
       if (pos + tl - 1 > wl_all || substr(want, pos, tl) != t) exit 1
+      if (prev_r == 0) {
+        if (r - 1 != nlc || !lead_ok(ld, wld, 1)) exit 1
+      } else if (nlc >= 1) {
+        if (r - prev_r - 1 != nlc - 1 || !lead_ok(ld, wld, 1)) exit 1
+      } else {
+        if (r - prev_r - 1 != 0 || !lead_ok(ld, wld, 0)) exit 1
+      }
+      prev_r = r
       pos += tl
     }
     while (pos <= wl_all && substr(want, pos, 1) ~ /[ 	\n]/) pos++
@@ -3240,15 +3266,39 @@ END {
   if (substr(want_sq, wl_sq - vl_sq + 1) != vis_sq) exit 1
   pos = length(want)
   while (pos >= 1 && substr(want, pos, 1) ~ /[ 	\n]/) pos--
+  next_r = 0; top_r = 0; top_k = 0
   for (r = m; r >= 1; r--) {
-    t = rl[r]; sub(/^[ 	]+/, "", t); sub(/[ 	]+$/, "", t)
+    t = rl[r]; sub(/^[ 	]+/, "", t)
     if (t == "") continue
+    ld = substr(rl[r], 1, length(rl[r]) - length(t))
+    if (next_r > 0) {
+      gnl = 0
+      while (pos >= 1 && substr(want, pos, 1) ~ /[ 	\n]/) {
+        if (substr(want, pos, 1) == "\n") gnl++
+        pos--
+      }
+      vb = next_r - r - 1
+      if (gnl >= 1) { if (vb != gnl - 1) exit 1 }
+      else { if (vb != 0) exit 1 }
+    }
     tl = length(t)
     if (pos < tl || substr(want, pos - tl + 1, tl) != t) exit 1
-    pos -= tl
-    if (r > 1) {
-      while (pos >= 1 && substr(want, pos, 1) ~ /[ 	\n]/) pos--
+    ms = pos - tl + 1
+    k = ms
+    while (k > 1 && substr(want, k - 1, 1) ~ /[ 	]/) k--
+    wld = substr(want, k, ms - k)
+    is_ps = (k == 1 || substr(want, k - 1, 1) == "\n") ? 1 : 0
+    if (!lead_ok(ld, wld, is_ps)) exit 1
+    pos = ms - 1
+    next_r = r; top_r = r; top_k = k
+  }
+  if (top_r > 1) {
+    lnl = 0; k = top_k - 1
+    while (k >= 1 && substr(want, k, 1) ~ /[ 	\n]/) {
+      if (substr(want, k, 1) == "\n") lnl++
+      k--
     }
+    if (lnl < top_r) exit 1
   }
   exit 0
 }'`
@@ -3305,8 +3355,7 @@ END {
   if (stop_i > 0) {
     sr = pl[stop_i]
     if (!is_div(sr) && sr !~ /^\342\227\217[ 	]/) {
-      lim_j = stop_i - 6; if (lim_j < 1) lim_j = 1
-      for (j = stop_i - 1; j >= lim_j; j--) {
+      for (j = stop_i - 1; j >= 1; j--) {
         if (is_div(pl[j]) || pl[j] ~ /^\342\227\217[ 	]/) break
         if (pl[j] ~ /^[ 	]*(\342\226\270|\342\226\272|\342\226\266)[ 	]+.+/) exit 1
       }
@@ -3360,7 +3409,7 @@ var (
 // integrity rules for both UI display (allowPaused=true) and send_now digest
 // verification (allowPaused=false). Fails closed (ok=false) on orphan
 // continuations, scan-limit truncation, or partial queues with another ▸ item
-// within 6 lines above the stop line without an intervening divider or col-0 ●.
+// anywhere above the stop line without an intervening divider or col-0 ●.
 func agyExtractQueuedItems(lines []string, top, bot int, allowPaused bool) ([]string, bool) {
 	hasFooterHint := false
 	for i := bot + 1; i < len(lines); i++ {
@@ -3433,8 +3482,7 @@ func agyExtractQueuedItems(lines []string, top, bot int, allowPaused bool) ([]st
 	if stopIdx >= 0 {
 		sr := lines[stopIdx]
 		if !isAgyDivider(sr) && !agyCol0AssistantRe.MatchString(sr) {
-			lim := max(0, stopIdx-6)
-			for j := stopIdx - 1; j >= lim; j-- {
+			for j := stopIdx - 1; j >= 0; j-- {
 				if isAgyDivider(lines[j]) || agyCol0AssistantRe.MatchString(lines[j]) {
 					break
 				}

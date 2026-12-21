@@ -3608,6 +3608,205 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	// --- Round 3 final review fixes: P0-A, P0-B, P1-A across Go + 4 AWK interpreters ---
+	t.Run("R3_final_review_4awk_parity", func(t *testing.T) {
+		awks := []struct {
+			name string
+			bin  string
+		}{
+			{"gawk", "gawk"},
+			{"gawk_posix", "gawk --posix"},
+			{"mawk", "mawk"},
+			{"busybox_awk", "busybox awk"},
+		}
+		withAwk := func(pipe, bin string) string {
+			out := strings.Replace(pipe, "LC_ALL=C awk ", "LC_ALL=C "+bin+" ", 1)
+			if out == pipe {
+				t.Fatalf("failed to substitute awk binary %q in pipe", bin)
+			}
+			return out
+		}
+
+		// 1. P0-A: !allShort explicit-newline leading indentation & blank-line counts across 4 AWKs.
+		runPostPasteAwk := func(bin, scr, want string, cols int) bool {
+			wf := filepath.Join(t.TempDir(), "want.txt")
+			if err := os.WriteFile(wf, []byte(want), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			boxCmd := exec.Command("sh", "-c", withAwk(agyBoxPipe, bin))
+			boxCmd.Env = append(os.Environ(), fmt.Sprintf("pcols=%d", cols))
+			boxCmd.Stdin = strings.NewReader(scr)
+			boxOut, err := boxCmd.Output()
+			if err != nil || len(boxOut) == 0 {
+				return false
+			}
+			ppCmd := exec.Command("sh", "-c", withAwk(agyPostPastePipe, bin), "sh", wf)
+			ppCmd.Env = append(os.Environ(), fmt.Sprintf("pcols=%d", cols))
+			ppCmd.Stdin = bytes.NewReader(boxOut)
+			return ppCmd.Run() == nil
+		}
+
+		pyMixedWant := "def calculate_invoice_total(items):\n    return 1"
+		pyMixedFoldWant := strings.Repeat("prefix ", 20) + "end\n" + pyMixedWant
+		pyBlankWant := "def calculate_invoice_total(items):\n\n    return 1"
+		pyBlankFoldWant := strings.Repeat("prefix ", 20) + "end\n" + pyBlankWant
+		softSingle := "def calculate_invoice_total(items): return 1"
+		softSingleFold := strings.Repeat("prefix ", 20) + "end\n" + softSingle
+		indentedSingle := "    def very_long_function_name_that_wraps(x): return x"
+		indentedSingleFold := strings.Repeat("prefix ", 20) + "end\n" + indentedSingle
+
+		for _, aw := range awks {
+			for _, tc := range []struct {
+				spaces int
+				wantOK bool
+			}{
+				{0, false},
+				{2, false},
+				{4, true},
+				{6, false},
+			} {
+				row2 := "  " + strings.Repeat(" ", tc.spaces) + "return 1"
+				unfoldedScr := r40 + "\n> def calculate_invoice_total(items):\n" + row2 + "\n" + r40 + "\n? for shortcuts\n"
+				if got := runPostPasteAwk(aw.bin, unfoldedScr, pyMixedWant, 40); got != tc.wantOK {
+					t.Fatalf("P0-A R3 [%s] unfolded spaces=%d got=%v want=%v", aw.name, tc.spaces, got, tc.wantOK)
+				}
+				foldedScr := r40 + "\n  ↑ 4 more lines\n> def calculate_invoice_total(items):\n" + row2 + "\n" + r40 + "\n? for shortcuts\n"
+				if got := runPostPasteAwk(aw.bin, foldedScr, pyMixedFoldWant, 40); got != tc.wantOK {
+					t.Fatalf("P0-A R3 [%s] folded spaces=%d got=%v want=%v", aw.name, tc.spaces, got, tc.wantOK)
+				}
+			}
+			// Missing vs exact blank line in !allShort (unfolded & folded).
+			if runPostPasteAwk(aw.bin, r40+"\n> def calculate_invoice_total(items):\n      return 1\n"+r40+"\n? for shortcuts\n", pyBlankWant, 40) {
+				t.Fatalf("P0-A R3 [%s] unfolded missing blank line must reject", aw.name)
+			}
+			if !runPostPasteAwk(aw.bin, r40+"\n> def calculate_invoice_total(items):\n  \n      return 1\n"+r40+"\n? for shortcuts\n", pyBlankWant, 40) {
+				t.Fatalf("P0-A R3 [%s] unfolded exact blank line should pass", aw.name)
+			}
+			if runPostPasteAwk(aw.bin, r40+"\n  ↑ 4 more lines\n> def calculate_invoice_total(items):\n      return 1\n"+r40+"\n? for shortcuts\n", pyBlankFoldWant, 40) {
+				t.Fatalf("P0-A R3 [%s] folded missing blank line must reject", aw.name)
+			}
+			if !runPostPasteAwk(aw.bin, r40+"\n  ↑ 4 more lines\n> def calculate_invoice_total(items):\n  \n      return 1\n"+r40+"\n? for shortcuts\n", pyBlankFoldWant, 40) {
+				t.Fatalf("P0-A R3 [%s] folded exact blank line should pass", aw.name)
+			}
+			// Natural single-paragraph soft wraps (unfolded & folded, unindented & indented).
+			if !runPostPasteAwk(aw.bin, r40+"\n> def calculate_invoice_total(items):\n  return 1\n"+r40+"\n? for shortcuts\n", softSingle, 40) {
+				t.Fatalf("P0-A R3 [%s] unfolded single-paragraph soft wrap should pass", aw.name)
+			}
+			if !runPostPasteAwk(aw.bin, r40+"\n  ↑ 4 more lines\n> def calculate_invoice_total(items):\n  return 1\n"+r40+"\n? for shortcuts\n", softSingleFold, 40) {
+				t.Fatalf("P0-A R3 [%s] folded single-paragraph soft wrap should pass", aw.name)
+			}
+			if !runPostPasteAwk(aw.bin, r40+"\n>     def very_long_function_name_that_wraps(x):\n  return x\n"+r40+"\n? for shortcuts\n", indentedSingle, 40) {
+				t.Fatalf("P0-A R3 [%s] unfolded indented single-paragraph soft wrap should pass", aw.name)
+			}
+			if runPostPasteAwk(aw.bin, r40+"\n> def very_long_function_name_that_wraps(x):\n  return x\n"+r40+"\n? for shortcuts\n", indentedSingle, 40) {
+				t.Fatalf("P0-A R3 [%s] unfolded indented single-paragraph missing lead must reject", aw.name)
+			}
+			if !runPostPasteAwk(aw.bin, r40+"\n  ↑ 4 more lines\n>     def very_long_function_name_that_wraps(x):\n  return x\n"+r40+"\n? for shortcuts\n", indentedSingleFold, 40) {
+				t.Fatalf("P0-A R3 [%s] folded indented single-paragraph soft wrap should pass", aw.name)
+			}
+			if runPostPasteAwk(aw.bin, r40+"\n  ↑ 4 more lines\n> def very_long_function_name_that_wraps(x):\n  return x\n"+r40+"\n? for shortcuts\n", indentedSingleFold, 40) {
+				t.Fatalf("P0-A R3 [%s] folded indented single-paragraph missing lead must reject", aw.name)
+			}
+		}
+
+		// 2. P0-B: Unbounded upward partial-queue check (6 & 15 continuation lines) + normal ● Bash boundary across Go & 4 AWKs.
+		idleEdit := r40 + "\n> \n" + r40 + "\nPress ↑ to edit queued messages\n"
+		for _, nCont := range []int{6, 15} {
+			lines := []string{"▸ old"}
+			for i := 0; i < nCont; i++ {
+				lines = append(lines, fmt.Sprintf("  continuation %02d", i+1))
+			}
+			lines = append(lines, "  ⎿ tool output", "▸ one")
+			scr := strings.Join(lines, "\n") + "\n" + idleEdit
+			if _, ok := agyActiveQueuedDigestWithCols(scr, 40); ok {
+				t.Fatalf("P0-B R3 Go (%d cont) digest must fail closed", nCont)
+			}
+			if got := agyQueuedOnScreenWithCols(scr, 40); len(got) != 0 {
+				t.Fatalf("P0-B R3 Go (%d cont) display must fail closed, got %+v", nCont, got)
+			}
+			for _, aw := range awks {
+				cmd := exec.Command("sh", "-c", withAwk(agyQueueDigestPipe, aw.bin))
+				cmd.Stdin = strings.NewReader(scr)
+				if cmd.Run() == nil {
+					t.Fatalf("P0-B R3 [%s] (%d cont) must exit non-zero", aw.name, nCont)
+				}
+			}
+		}
+		qAfterTool := "● Bash(go test)\n  ⎿ Running...\n▸ one (alt+m to send immediately)\n" + r40 + "\n> \n" + r40 + "\nesc to cancel\n"
+		dTool, okTool := agyActiveQueuedDigestWithCols(qAfterTool, 40)
+		if !okTool || dTool == "" {
+			t.Fatalf("P0-B R3 Go valid queue after ● Bash / ⎿ Running... failed")
+		}
+		if gotQ := agyQueuedOnScreenWithCols(qAfterTool, 40); len(gotQ) != 1 || gotQ[0].Text != "one" {
+			t.Fatalf("P0-B R3 Go display valid queue after ● Bash = %+v", gotQ)
+		}
+		for _, aw := range awks {
+			cmd := exec.Command("sh", "-c", withAwk(agyQueueDigestPipe, aw.bin))
+			cmd.Stdin = strings.NewReader(qAfterTool)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("P0-B R3 [%s] valid queue after ● Bash failed: %v", aw.name, err)
+			}
+			sum := sha256.Sum256(out)
+			if hex.EncodeToString(sum[:]) != dTool {
+				t.Fatalf("P0-B R3 [%s] digest mismatch: go=%s awk=%s out=%q", aw.name, dTool, hex.EncodeToString(sum[:]), string(out))
+			}
+		}
+
+		// 3. P1-A: All numbered menus with any Esc/confirm footer MUST start at "1." across Go & 4 AWKs.
+		for name, foot := range map[string]string{
+			"enter_confirm": "Enter confirm · Esc cancel",
+			"esc_cancel":    "Esc cancel",
+			"esc_to_close":  "Esc to close",
+			"enter_select":  "Enter select · Esc cancel",
+		} {
+			for _, variant := range []struct {
+				tag, opt string
+			}{
+				{"cursor_2", "> 2. Upgrade to keep going"},
+				{"nocursor_2", "  2. Upgrade to keep going"},
+			} {
+				truncScr := "Quota limit reached\n" + variant.opt + "\n" + foot + "\n"
+				if agyEscPanelSafe([]byte(truncScr), 40) {
+					t.Fatalf("P1-A R3 Go %s/%s must NOT be agyEscPanelSafe", name, variant.tag)
+				}
+				if _, pl := splitAgyScreenLines(truncScr); !errors.Is(agyNotBoxedErr(pl), errAgyAsks) {
+					t.Fatalf("P1-A R3 Go %s/%s must return errAgyAsks", name, variant.tag)
+				}
+				for _, aw := range awks {
+					cmd := exec.Command("sh", "-c", withAwk(agyScreenGuardPipe, aw.bin))
+					cmd.Stdin = strings.NewReader(truncScr)
+					out, err := cmd.Output()
+					if err != nil {
+						t.Fatalf("P1-A R3 [%s] %s/%s failed: %v", aw.name, name, variant.tag, err)
+					}
+					if got := strings.TrimSpace(string(out)); got != "waiting" {
+						t.Fatalf("P1-A R3 [%s] %s/%s = %q, want waiting", aw.name, name, variant.tag, got)
+					}
+				}
+			}
+
+			validScr := "Quota limit reached\n> 1. Upgrade to keep going\n" + foot + "\n"
+			if !agyEscPanelSafe([]byte(validScr), 40) {
+				t.Fatalf("P1-A R3 Go %s (> 1.) should be agyEscPanelSafe", name)
+			}
+			if _, pl := splitAgyScreenLines(validScr); !errors.Is(agyNotBoxedErr(pl), errAgyPicker) {
+				t.Fatalf("P1-A R3 Go %s (> 1.) must return errAgyPicker", name)
+			}
+			for _, aw := range awks {
+				cmd := exec.Command("sh", "-c", withAwk(agyScreenGuardPipe, aw.bin))
+				cmd.Stdin = strings.NewReader(validScr)
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("P1-A R3 [%s] %s (> 1.) failed: %v", aw.name, name, err)
+				}
+				if got := strings.TrimSpace(string(out)); got != "dialog" {
+					t.Fatalf("P1-A R3 [%s] %s (> 1.) = %q, want dialog", aw.name, name, got)
+				}
+			}
+		}
+	})
 }
 
 func TestAgyModeOnScreen47ColPlaceholder(t *testing.T) {

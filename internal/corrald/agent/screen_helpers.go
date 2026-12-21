@@ -1978,7 +1978,8 @@ func agyTailNumberedQAMenuIdx(tail24 []string, tail12Len int) int {
 	lowFoot := strings.ToLower(foot)
 	isConfirmFoot := strings.Contains(lowFoot, "enter confirm") || strings.Contains(lowFoot, "esc skip") || strings.Contains(lowFoot, "esc later")
 	isCancelFoot := strings.Contains(lowFoot, "esc cancel") && !agyPickerEnterActionRe.MatchString(foot)
-	if !isConfirmFoot && !isCancelFoot {
+	isAnyEscDialogFoot := isConfirmFoot || isCancelFoot || agyPickerEscWordRe.MatchString(foot)
+	if !isAnyEscDialogFoot {
 		return -1
 	}
 	menuStart := menuEnd
@@ -2027,10 +2028,13 @@ func agyTailNumberedQAMenuIdx(tail24 []string, tail12Len int) int {
 			}
 		}
 	}
-	if !hasCursor {
+	if !agyOptionOneLineRe.MatchString(tail24[menuStart]) {
+		return tail12Len - 1
+	}
+	if (!isConfirmFoot && !isCancelFoot) || !hasCursor {
 		return -1
 	}
-	if agyOptionOneLineRe.MatchString(tail24[menuStart]) && agyMenuHasActivePickerHeader(tail24, menuStart, isConfirmFoot) {
+	if agyMenuHasActivePickerHeader(tail24, menuStart, isConfirmFoot) {
 		return -1
 	}
 	return tail12Len - 1
@@ -2304,20 +2308,63 @@ func agyMaxDispW(p string) (int, bool) {
 	return w, true
 }
 
+func agyLeadMatchesWant(lead, wantLead string, isParaStart bool) bool {
+	if isParaStart {
+		if !strings.ContainsRune(wantLead, '\t') {
+			return lead == wantLead
+		}
+		return len(lead) >= len(wantLead)
+	}
+	if !strings.ContainsRune(wantLead, '\t') {
+		return len(lead) <= len(wantLead)
+	}
+	return true
+}
+
+func agySplitLeadingSpace(line string) (lead, trimmed string) {
+	ls := 0
+	for ls < len(line) && (line[ls] == ' ' || line[ls] == '\t') {
+		ls++
+	}
+	return line[:ls], trimRightAgyASCIISpace(line[ls:])
+}
+
 func agyRowsMatchWantForward(rawDraftLines []string, want string) bool {
 	pos := 0
 	wl := len(want)
-	for _, line := range rawDraftLines {
-		t := trimAgyASCIISpace(line)
+	prevR := -1
+	for r, line := range rawDraftLines {
+		lead, t := agySplitLeadingSpace(line)
 		if t == "" {
 			continue
 		}
+		nlCount := 0
+		leadStart := pos
 		for pos < wl && (want[pos] == ' ' || want[pos] == '\t' || want[pos] == '\n') {
+			if want[pos] == '\n' {
+				nlCount++
+				leadStart = pos + 1
+			}
 			pos++
 		}
+		wantLead := want[leadStart:pos]
 		if pos+len(t) > wl || want[pos:pos+len(t)] != t {
 			return false
 		}
+		if prevR < 0 {
+			if r != nlCount || !agyLeadMatchesWant(lead, wantLead, true) {
+				return false
+			}
+		} else if nlCount >= 1 {
+			if r-prevR-1 != nlCount-1 || !agyLeadMatchesWant(lead, wantLead, true) {
+				return false
+			}
+		} else {
+			if r-prevR-1 != 0 || !agyLeadMatchesWant(lead, wantLead, false) {
+				return false
+			}
+		}
+		prevR = r
 		pos += len(t)
 	}
 	for pos < wl && (want[pos] == ' ' || want[pos] == '\t' || want[pos] == '\n') {
@@ -2331,19 +2378,60 @@ func agyRowsMatchWantSuffix(rawDraftLines []string, want string) bool {
 	for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
 		pos--
 	}
+	nextVisR := -1
+	topVisR := -1
+	topK := 0
 	for r := len(rawDraftLines) - 1; r >= 0; r-- {
-		t := trimAgyASCIISpace(rawDraftLines[r])
+		lead, t := agySplitLeadingSpace(rawDraftLines[r])
 		if t == "" {
 			continue
+		}
+		if nextVisR >= 0 {
+			gapNL := 0
+			for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
+				if want[pos-1] == '\n' {
+					gapNL++
+				}
+				pos--
+			}
+			visBlank := nextVisR - r - 1
+			if gapNL >= 1 {
+				if visBlank != gapNL-1 {
+					return false
+				}
+			} else if visBlank != 0 {
+				return false
+			}
 		}
 		if pos < len(t) || want[pos-len(t):pos] != t {
 			return false
 		}
-		pos -= len(t)
-		if r > 0 {
-			for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
-				pos--
+		matchStart := pos - len(t)
+		k := matchStart
+		for k > 0 && (want[k-1] == ' ' || want[k-1] == '\t') {
+			k--
+		}
+		wantLead := want[k:matchStart]
+		isParaStart := k == 0 || want[k-1] == '\n'
+		if !agyLeadMatchesWant(lead, wantLead, isParaStart) {
+			return false
+		}
+		pos = matchStart
+		nextVisR = r
+		topVisR = r
+		topK = k
+	}
+	if topVisR > 0 {
+		leadNL := 0
+		k := topK
+		for k > 0 && (want[k-1] == ' ' || want[k-1] == '\t' || want[k-1] == '\n') {
+			if want[k-1] == '\n' {
+				leadNL++
 			}
+			k--
+		}
+		if leadNL < topVisR+1 {
+			return false
 		}
 	}
 	return true
@@ -2538,8 +2626,7 @@ func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
 	if stopIdx >= 0 {
 		sr := plainLines[stopIdx]
 		if !isAgyDivider(sr) && !agyCol0AssistantRe.MatchString(sr) {
-			lim := max(0, stopIdx-6)
-			for j := stopIdx - 1; j >= lim; j-- {
+			for j := stopIdx - 1; j >= 0; j-- {
 				if isAgyDivider(plainLines[j]) || agyCol0AssistantRe.MatchString(plainLines[j]) {
 					break
 				}

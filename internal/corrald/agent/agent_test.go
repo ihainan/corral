@@ -1213,6 +1213,36 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 		t.Fatalf("P1-2 R3: real wrapped picker directly under Quota limit reached should remain agyEscPanelSafe")
 	}
 
+	// P1-A R3: ALL numbered menus with any Esc/confirm footer MUST start at "1.".
+	for name, foot := range map[string]string{
+		"enter_confirm": "Enter confirm · Esc cancel",
+		"esc_cancel":    "Esc cancel",
+		"esc_to_close":  "Esc to close",
+		"enter_select":  "Enter select · Esc cancel",
+	} {
+		truncScr := "Quota limit reached\n> 2. Upgrade to keep going\n" + foot + "\n"
+		if agyEscPanelSafe(truncScr, 40) {
+			t.Fatalf("P1-A R3 %s (> 2.): must NOT be agyEscPanelSafe", name)
+		}
+		if got := agyStopGateState(truncScr, 40); got != "waiting" {
+			t.Fatalf("P1-A R3 %s (> 2.): agyStopGateState = %q, want waiting", name, got)
+		}
+		truncNoCur := "Quota limit reached\n  2. Upgrade to keep going\n" + foot + "\n"
+		if agyEscPanelSafe(truncNoCur, 40) {
+			t.Fatalf("P1-A R3 %s (  2. no cursor): must NOT be agyEscPanelSafe", name)
+		}
+		if got := agyStopGateState(truncNoCur, 40); got != "waiting" {
+			t.Fatalf("P1-A R3 %s (  2. no cursor): agyStopGateState = %q, want waiting", name, got)
+		}
+		validScr := "Quota limit reached\n> 1. Upgrade to keep going\n" + foot + "\n"
+		if !agyEscPanelSafe(validScr, 40) {
+			t.Fatalf("P1-A R3 %s (> 1.): should be agyEscPanelSafe", name)
+		}
+		if got := agyStopGateState(validScr, 40); got != "dialog" {
+			t.Fatalf("P1-A R3 %s (> 1.): agyStopGateState = %q, want dialog", name, got)
+		}
+	}
+
 	// P0-9 Round 3: active queue digest must never silently drop attachment bullets,
 	// must fail closed on (ctrl+o to expand/collapse), and must preserve literal "(alt+m to send immediately)".
 	r40 := strings.Repeat("─", 40)
@@ -1279,6 +1309,25 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 		if d, ok := agyActiveQueuedDigestWithCols(scr, 40); ok {
 			t.Fatalf("P0-B R2 %s must fail closed, got %q", name, d)
 		}
+	}
+
+	// P0-B R3: unbounded upward partial-queue check (6 and 15 continuation lines
+	// above unattributed ⎿ tool output) must fail closed, while normal col-0 ●
+	// boundary above ⎿ Running... still extracts cleanly.
+	for _, nCont := range []int{6, 15} {
+		lines := []string{"▸ old"}
+		for i := 0; i < nCont; i++ {
+			lines = append(lines, fmt.Sprintf("  continuation %02d", i+1))
+		}
+		lines = append(lines, "  ⎿ tool output", "▸ one")
+		scr := strings.Join(lines, "\n") + "\n" + idleBoxEdit40
+		if d, ok := agyActiveQueuedDigestWithCols(scr, 40); ok {
+			t.Fatalf("P0-B R3 (%d cont lines) must fail closed, got %q", nCont, d)
+		}
+	}
+	qAfterTool := "● Bash(go test)\n  ⎿ Running...\n▸ one (alt+m to send immediately)\n" + idleBox40
+	if d, ok := agyActiveQueuedDigestWithCols(qAfterTool, 40); !ok || d != dBase {
+		t.Fatalf("P0-B R3 valid queue below ● Bash / ⎿ Running... = (%q, %v), want (%q, true)", d, ok, dBase)
 	}
 }
 
@@ -1421,5 +1470,79 @@ func TestAgyPostPasteMatchesBox47ColCJKNarrow(t *testing.T) {
 	}
 	if agyPostPasteMatchesBox([]string{r40, "  ↑ 8 more lines", "> " + tenCJK[7], "  " + tenCJK[8], "  " + tenCJK[9], r40}, tenCJKText, 40) {
 		t.Fatalf("P0-A R2: 10x12-CJK 8+3 folded paste MUST reject")
+	}
+
+	// P0-A R3: !allShort mixed long+short paragraphs preserve explicit-newline leading
+	// indentation & blank-line counts (both unfolded and folded), while natural single-
+	// paragraph soft wraps (including indented long single lines) continue to pass.
+	pyMixedWant := "def calculate_invoice_total(items):\n    return 1"
+	for _, tc := range []struct {
+		spaces int
+		wantOK bool
+	}{
+		{0, false},
+		{2, false},
+		{4, true},
+		{6, false},
+	} {
+		row2 := "  " + strings.Repeat(" ", tc.spaces) + "return 1"
+		got := agyPostPasteMatchesBox([]string{r40, "> def calculate_invoice_total(items):", row2, r40}, pyMixedWant, 40)
+		if got != tc.wantOK {
+			t.Fatalf("P0-A R3 unfolded spaces=%d got=%v want=%v", tc.spaces, got, tc.wantOK)
+		}
+	}
+	pyMixedFoldWant := strings.Repeat("prefix ", 20) + "end\n" + pyMixedWant
+	for _, tc := range []struct {
+		spaces int
+		wantOK bool
+	}{
+		{0, false},
+		{2, false},
+		{4, true},
+		{6, false},
+	} {
+		row2 := "  " + strings.Repeat(" ", tc.spaces) + "return 1"
+		got := agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def calculate_invoice_total(items):", row2, r40}, pyMixedFoldWant, 40)
+		if got != tc.wantOK {
+			t.Fatalf("P0-A R3 folded spaces=%d got=%v want=%v", tc.spaces, got, tc.wantOK)
+		}
+	}
+	// Missing blank line in !allShort (unfolded & folded) MUST reject; exact blank line passes.
+	pyBlankWant := "def calculate_invoice_total(items):\n\n    return 1"
+	if agyPostPasteMatchesBox([]string{r40, "> def calculate_invoice_total(items):", "      return 1", r40}, pyBlankWant, 40) {
+		t.Fatalf("P0-A R3 unfolded missing blank line must reject")
+	}
+	if !agyPostPasteMatchesBox([]string{r40, "> def calculate_invoice_total(items):", "  ", "      return 1", r40}, pyBlankWant, 40) {
+		t.Fatalf("P0-A R3 unfolded exact blank line + 4-space indent should pass")
+	}
+	pyBlankFoldWant := strings.Repeat("prefix ", 20) + "end\n" + pyBlankWant
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def calculate_invoice_total(items):", "      return 1", r40}, pyBlankFoldWant, 40) {
+		t.Fatalf("P0-A R3 folded missing blank line must reject")
+	}
+	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def calculate_invoice_total(items):", "  ", "      return 1", r40}, pyBlankFoldWant, 40) {
+		t.Fatalf("P0-A R3 folded exact blank line + 4-space indent should pass")
+	}
+	// Natural single-paragraph soft wraps (unindented and 4-space indented, unfolded and folded) MUST pass.
+	softSingle := "def calculate_invoice_total(items): return 1"
+	if !agyPostPasteMatchesBox([]string{r40, "> def calculate_invoice_total(items):", "  return 1", r40}, softSingle, 40) {
+		t.Fatalf("P0-A R3 unfolded single-paragraph soft wrap should pass")
+	}
+	softSingleFold := strings.Repeat("prefix ", 20) + "end\n" + softSingle
+	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def calculate_invoice_total(items):", "  return 1", r40}, softSingleFold, 40) {
+		t.Fatalf("P0-A R3 folded single-paragraph soft wrap should pass")
+	}
+	indentedSingle := "    def very_long_function_name_that_wraps(x): return x"
+	if !agyPostPasteMatchesBox([]string{r40, ">     def very_long_function_name_that_wraps(x):", "  return x", r40}, indentedSingle, 40) {
+		t.Fatalf("P0-A R3 unfolded indented single-paragraph soft wrap should pass")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "> def very_long_function_name_that_wraps(x):", "  return x", r40}, indentedSingle, 40) {
+		t.Fatalf("P0-A R3 unfolded indented single-paragraph missing leading spaces must reject")
+	}
+	indentedSingleFold := strings.Repeat("prefix ", 20) + "end\n" + indentedSingle
+	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", ">     def very_long_function_name_that_wraps(x):", "  return x", r40}, indentedSingleFold, 40) {
+		t.Fatalf("P0-A R3 folded indented single-paragraph soft wrap should pass")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def very_long_function_name_that_wraps(x):", "  return x", r40}, indentedSingleFold, 40) {
+		t.Fatalf("P0-A R3 folded indented single-paragraph missing leading spaces must reject")
 	}
 }
