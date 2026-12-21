@@ -1010,8 +1010,9 @@ func (s *Server) waitAgyTurn1Rebind(ctx context.Context, sess *term.Session, pan
 }
 
 // resolveAgyCallV2WithFlushRetry reads transcript_full.jsonl tail and binds to
-// a ready agy dialog, retrying briefly (150ms + 300ms + 550ms) ONLY when the
-// screen is already ready but PLANNER_RESPONSE has not yet flushed to disk.
+// a ready agy dialog, retrying briefly (up to 3.0s: 150ms + 300ms + 550ms +
+// 800ms + 1200ms) ONLY when the screen is already ready but PLANNER_RESPONSE
+// has not yet flushed to disk.
 func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.Session, sid, logPath, rawScreen string) (convo.AgyInstanceMatch, []byte) {
 	scope := convo.AgyCallScope(sid, logPath)
 	raw, ok := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
