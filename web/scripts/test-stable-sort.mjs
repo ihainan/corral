@@ -67,6 +67,7 @@ const paletteLogicUrl = transpileToDataURL('../src/paletteLogic.ts', [
 const completeUrl = transpileToDataURL('../src/terminal/complete.ts', [
   ["import { getLang, t } from '../i18n'", 'const getLang = () => "en"; const t = (k) => k'],
 ])
+const convoPerfUrl = transpileToDataURL('../src/terminal/convoPerf.ts')
 
 const { listAgents } = await import(agentsUrl)
 const { splitIdleChildEntries } = await import(agentOrderUrl)
@@ -75,6 +76,7 @@ const { sortReviewComments } = await import(reviewCommentsUrl)
 const { groupSettings } = await import(adminSettingsUrl)
 const { noteRecentAgent, readRecentAgents } = await import(paletteLogicUrl)
 const { suggest } = await import(completeUrl)
+const { selectDrawnTabEvictions } = await import(convoPerfUrl)
 
 // 1. listAgents: same status, since, host_name, workspace -> deterministic tie-break by key.
 {
@@ -194,7 +196,23 @@ const { suggest } = await import(completeUrl)
   assert.deepEqual(s2, ['ab1.ts', 'ab2.ts', 'ab3.ts'])
 }
 
-// 8. Source contracts for component-inline comparators.
+// 8. selectDrawnTabEvictions: identical `seen` timestamps evict deterministically by tabId order.
+{
+  const mkEntries = (ids) => [{ tabId: 'tab-vis', seen: 2000 }, ...ids.map((tabId) => ({ tabId, seen: 1000 }))]
+  const visible = new Set(['tab-vis'])
+  const nonWait1 = selectDrawnTabEvictions(mkEntries(['tab-c', 'tab-a', 'tab-b']), visible, new Set(), 2, 2)
+  const nonWait2 = selectDrawnTabEvictions(mkEntries(['tab-b', 'tab-c', 'tab-a']), visible, new Set(), 2, 2)
+  assert.deepEqual(nonWait1, ['tab-a', 'tab-b'])
+  assert.deepEqual(nonWait2, ['tab-a', 'tab-b'])
+
+  const waiting = new Set(['w-a', 'w-b', 'w-c', 'w-d'])
+  const wait1 = selectDrawnTabEvictions(mkEntries(['w-d', 'w-b', 'w-a', 'w-c']), visible, waiting, 3, 2)
+  const wait2 = selectDrawnTabEvictions(mkEntries(['w-a', 'w-c', 'w-d', 'w-b']), visible, waiting, 3, 2)
+  assert.deepEqual(wait1, ['w-a', 'w-b'])
+  assert.deepEqual(wait2, ['w-a', 'w-b'])
+}
+
+// 9. Source contracts for component-inline comparators.
 {
   const termSrc = readSrc('../src/pages/Terminal.tsx')
   const createdSorts = termSrc.match(/\.sort\(\(a, b\) => a\.created_at - b\.created_at \|\| a\.id\.localeCompare\(b\.id\)\)/g) ?? []
@@ -211,7 +229,12 @@ const { suggest } = await import(completeUrl)
   assert.match(filesSrc, /collator\.compare\(a\.name, b\.name\) \|\| \(a\.name < b\.name \? -1 : a\.name > b\.name \? 1 : 0\)/)
 
   const agentsChatSrc = readSrc('../src/pages/AgentsChat.tsx')
-  assert.match(agentsChatSrc, /\.sort\(\(a, b\) => a\[1\]\.seen - b\[1\]\.seen \|\| a\[0\]\.localeCompare\(b\[0\]\)\)/)
+  assert.match(agentsChatSrc, /selectDrawnTabEvictions\(/)
+
+  const convoPerfSrc = readSrc('../src/terminal/convoPerf.ts')
+  assert.match(convoPerfSrc, /\.sort\(\(a, b\) => b\.seen - a\.seen \|\| b\.tabId\.localeCompare\(a\.tabId\)\)/)
+  const evictSorts = convoPerfSrc.match(/\.sort\(\(a, b\) => a\.seen - b\.seen \|\| a\.tabId\.localeCompare\(b\.tabId\)\)/g) ?? []
+  assert.equal(evictSorts.length, 2, 'convoPerf.ts nonWaiting and excessWaiting evictions must tie-break by tabId')
 
   const convoSrc = readSrc('../src/terminal/Conversation.tsx')
   assert.match(convoSrc, /pickMostUsedQuotaWindow\(groups, pick, now\)/)

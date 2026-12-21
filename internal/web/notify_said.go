@@ -680,7 +680,7 @@ func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turn
 		if hasTranscript {
 			minIdx = maxStep + 1
 		}
-		dbErrs = s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
+		dbErrs, _ = s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
 	}
 	res := agyTurnOutcome(out, dbErrs, notifyNow())
 	if len(out) >= saidAgyTail {

@@ -1895,6 +1895,9 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 /* (A new conversation: what was sent waits under its note, as it would in the thread.) */
 .convo-state-pending { align-self: stretch; display: flex; flex-direction: column; gap: 14px; text-align: start; color: var(--term-fg); margin-top: 4px; }
 .convo-older { margin: 0; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-way); text-align: center; }
+.convo-window-banner { margin: 0; text-align: center; }
+.term-root .convo-window-more { font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-2); padding: 4px 12px; border-radius: var(--r-md); }
+.term-root .convo-window-more:hover { color: var(--term-fg); background: color-mix(in srgb, var(--term-fg) 6%, transparent); }
 .convo-cut { margin: 0; font-size: var(--fs-note); line-height: var(--lh-note); color: var(--term-fg-way); }
 .convo-working, .convo-note { margin: 0; padding-left: 24px; font-size: var(--fs-sub); line-height: var(--lh-sub); color: var(--term-fg-2); }
 .convo-note { white-space: pre-wrap; }
@@ -1910,7 +1913,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 :is(.convo-col, .convo-sub-body) > .convo-answer + :not(.convo-held):not(.convo-user),
 :is(.convo-col, .convo-sub-body) > .convo-user + :not(.convo-held):not(.convo-user) { margin-top: 4px; }
 :is(.convo-col, .convo-sub-body) > * + .convo-user { margin-top: 20px; }
-:is(.convo-col, .convo-sub-body) > * + .convo-user.is-mid, :is(.convo-col, .convo-sub-body) > .convo-older + .convo-user { margin-top: 4px; }
+:is(.convo-col, .convo-sub-body) > * + .convo-user.is-mid, :is(.convo-col, .convo-sub-body) > :is(.convo-older, .convo-window-banner) + .convo-user { margin-top: 4px; }
 /* An item not shown (in a folded turn, or told on another's line): held in
    its place, of no height, its gap taken back — the column's children stay
    one to an item for the jumps and the scroll kept, which count them. */
