@@ -521,6 +521,32 @@ func (s *Server) populateHerdrScreenV2(
 			return
 		}
 		agySID, agyLog, agyCWD, bindPID, bindStart, ok := s.resolveAgyHerdrBinding(sess, pane, hp)
+		if !ok && sess != nil && sess.Client() != nil {
+			s.refreshAgyPaneBinding(ctx, sess, pane)
+			agySID, agyLog, agyCWD, bindPID, bindStart, ok = s.resolveAgyHerdrBinding(sess, pane, hp)
+			if !ok {
+			retryBind:
+				for _, d := range agyLogFlushRetryDelaysSnapshot() {
+					if d > 0 {
+						tm := time.NewTimer(d)
+						select {
+						case <-ctx.Done():
+							tm.Stop()
+							break retryBind
+						case <-tm.C:
+						}
+					}
+					if ctx.Err() != nil {
+						break
+					}
+					s.refreshAgyPaneBinding(ctx, sess, pane)
+					agySID, agyLog, agyCWD, bindPID, bindStart, ok = s.resolveAgyHerdrBinding(sess, pane, hp)
+					if ok {
+						break
+					}
+				}
+			}
+		}
 		degradeAgyReadonly := func(roReason string, rawLog []byte) {
 			resp["approval_readonly"] = true
 			resp["approval_readonly_reason"] = roReason
@@ -1027,6 +1053,10 @@ func (s *Server) replyToPaneV2(
 		}
 	} else if agentKind == "agy" {
 		agySID, agyLog, _, bindPID, bindStart, ok := s.resolveAgyHerdrBinding(sess, pane, hp)
+		if !ok && sess != nil && sess.Client() != nil {
+			s.refreshAgyPaneBinding(ctx, sess, pane)
+			agySID, agyLog, _, bindPID, bindStart, ok = s.resolveAgyHerdrBinding(sess, pane, hp)
+		}
 		if !ok {
 			*refReason = "missing_call_id"
 			writeApprovalTerminalOnly(w)

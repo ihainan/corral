@@ -410,8 +410,34 @@ func agyReadonlyTailCommand(logPath string, tailBytes int) string {
 var (
 	agyTranscriptHookMu    sync.RWMutex
 	agyTranscriptTailHook  func(ctx context.Context, sess *term.Session, logPath string) ([]byte, bool)
-	agyLogFlushRetryDelays = []time.Duration{150 * time.Millisecond, 300 * time.Millisecond}
+	agyLogFlushRetryDelays = []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, 550 * time.Millisecond}
 )
+
+func agyLogFlushRetryDelaysSnapshot() []time.Duration {
+	agyTranscriptHookMu.RLock()
+	delays := append([]time.Duration(nil), agyLogFlushRetryDelays...)
+	agyTranscriptHookMu.RUnlock()
+	return delays
+}
+
+// refreshAgyPaneBinding forces an immediate on-demand locateConvo for an agy
+// pane so Turn-1 dialogs that appear before the next conversation poll can
+// pick up the newly created transcript_full.jsonl without waiting for cached
+// scan TTLs.
+func (s *Server) refreshAgyPaneBinding(ctx context.Context, sess *term.Session, pane string) {
+	if s == nil || sess == nil || sess.Client() == nil || pane == "" || ctx.Err() != nil {
+		return
+	}
+	held := s.convos.get(convoStateKey(sess, pane))
+	defer held.done()
+	held.mu.Lock()
+	held.scanAfter = s.locateNow()
+	err := s.locateConvo(ctx, sess, held, pane)
+	if err == nil {
+		s.recordConvoHintBinding(sess, pane, held)
+	}
+	held.mu.Unlock()
+}
 
 // readAgyTranscriptTailBytes reads the last agyReadonlyTailBytes of an
 // Antigravity CLI transcript_full.jsonl file using the single reviewed

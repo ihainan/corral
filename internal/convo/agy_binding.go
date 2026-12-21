@@ -48,11 +48,10 @@ var (
 	agyExpandedScrollCmdRe   = regexp.MustCompile(`(?i)\bscroll Full Command\b`)
 	agyExpandedFullCmdLineRe = regexp.MustCompile(`(?i)\bFull Command:\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\)`)
 
-	agyEscDisabledHintRe = regexp.MustCompile(`(?i)\bEsc disabled during file edits\b`)
-	agyYourAnswerRe      = regexp.MustCompile(`(?i)^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$`)
-	agyAmendInputLineRe  = regexp.MustCompile(`^[ \t]*(?:[│|][ \t]*)?[>❯›](?:[ \t].*)?$`)
-	agyEnterSubmitRe     = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?submit\b`)
-	agyEnterConfirmRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
+	agyYourAnswerRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$`)
+	agyAmendInputLineRe = regexp.MustCompile(`^[ \t]*(?:[│|][ \t]*)?[>❯›](?:[ \t].*)?$`)
+	agyEnterSubmitRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?submit\b`)
+	agyEnterConfirmRe   = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
 
 	// Positive ToolConfirmationModel headers verified in agy 1.6.1.
 	agyPermCmdHeaderRe         = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Run this command\?|Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
@@ -89,7 +88,6 @@ var (
 	agyPreviewCmdLabelRe      = regexp.MustCompile(`(?i)^(?:Full command|Command|Requesting permission for)\s*:\s*(.*)$`)
 	agyPreviewPathTokenRe     = regexp.MustCompile(`(?:^|[\s"'(\[])((?:\.{0,2}/|~/|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8})(?:$|[\s"')\],:;])`)
 	agyPreviewURLRe           = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'<>]+`)
-	agyPreviewHostPortRe      = regexp.MustCompile(`(?i)\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?::(\d{2,5}))?(?:/[^\s"'<>)\]]*)?`)
 	agyPreviewToolLabelRe     = regexp.MustCompile(`(?i)^(?:Tool|MCP\s+tool|Function)\s*:\s*(\S.*?)\s*$`)
 	agyPreviewServerLabelRe   = regexp.MustCompile(`(?i)^(?:Server|MCP\s+server)\s*:\s*(\S.*?)\s*$`)
 	agyPreviewPortRe          = regexp.MustCompile(`(?i)(?::|\bport\s*[:=]?\s*)(\d{2,5})\b`)

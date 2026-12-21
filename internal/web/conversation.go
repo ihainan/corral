@@ -3757,9 +3757,10 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	// (A Codex not yet begun on its log is looked for again each time: its
-	// first message begins it, and what is sent next goes to that session.)
-	fresh := st.bind != nil && (st.bind.Session == convoNoSession || st.bind.Agent == "codex" && st.reason == convoNoLog)
+	// (A Codex or agy session not yet begun on its log is looked for again
+	// each time: its first message begins it, and what is sent next goes to
+	// that session.)
+	fresh := st.bind != nil && (st.bind.Session == convoNoSession || (st.bind.Agent == "codex" || st.bind.Agent == "agy") && st.reason == convoNoLog)
 	// What the pane runs, checked again now and then: where a log is read
 	// already, beside this request rather than before it (the scan of the
 	// host's processes takes a while; what is read meanwhile is of the
@@ -4632,7 +4633,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
 	}
 	var after time.Time
-	if st.bind != nil && st.bind.Agent == "codex" && (st.bind.Session == convoNoSession || st.reason == convoNoLog) {
+	if st.bind != nil && (st.bind.Agent == "codex" || st.bind.Agent == "agy") && (st.bind.Session == convoNoSession || st.reason == convoNoLog) {
 		after = now.Add(-time.Second)
 	}
 	hasScanAfter := !st.scanAfter.IsZero()

@@ -175,6 +175,14 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 			s.countdowns.remember(digest, shown)
 			agySID := normalizeRealSID(sid)
 			if agySID == "" || strings.TrimSpace(logPath) == "" {
+				if sid == convoNoSession && sess != nil && sess.Client() != nil && pane != "" && s.waitAgyTurn1Rebind(ctx, sess, pane, pid, start) {
+					s.convoRelocNow(sess, pane)
+					resp["screen_not_ready"] = true
+					resp["screen_not_ready_reason"] = "agy_session_rebinding"
+					w.Header().Set("Cache-Control", "no-store")
+					writeJSON(w, http.StatusOK, resp)
+					return
+				}
 				degradeAgyReadonly("missing_call_id", nil)
 				w.Header().Set("Cache-Control", "no-store")
 				writeJSON(w, http.StatusOK, resp)
@@ -842,9 +850,84 @@ func (s *Server) confirmConvoScreenDigestUnchangedFor(ctx context.Context, sess 
 	return afterDigest == wantDigest
 }
 
+// agySameProcHasRealBinding reports whether cached conversation or locate
+// state for (sess, pane) now binds the same agy process (pid, start) to a real
+// session ID and transcript log path.
+func (s *Server) agySameProcHasRealBinding(sess *term.Session, pane string, pid, start int64) bool {
+	if s == nil || sess == nil || pane == "" || pid <= 0 {
+		return false
+	}
+	if st := s.peekConvoStateForPane(sess, pane); st != nil {
+		st.mu.Lock()
+		stAgent := canonicalAgentKind(st.agent)
+		stLog := strings.TrimSpace(st.log)
+		stSID := normalizeRealSID(st.sid)
+		var bindCopy convoBind
+		hasBind := st.bind != nil
+		if hasBind {
+			bindCopy = *st.bind
+			if stSID == "" {
+				stSID = normalizeRealSID(bindCopy.Session)
+			}
+		}
+		st.mu.Unlock()
+		if (stAgent != "" && stAgent != "agy") || (hasBind && bindCopy.Agent != "" && canonicalAgentKind(bindCopy.Agent) != "agy") {
+			return false
+		}
+		if hasBind && bindCopy.PID > 0 {
+			if bindCopy.PID != pid || (start > 0 && bindCopy.Start > 0 && bindCopy.Start != start) {
+				return false
+			}
+			if stSID != "" && stLog != "" {
+				return true
+			}
+		}
+	}
+	if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+		if (loc.agent == "" || canonicalAgentKind(loc.agent) == "agy") &&
+			loc.pid == pid && (start <= 0 || loc.start <= 0 || loc.start == start) &&
+			normalizeRealSID(loc.sid) != "" && strings.TrimSpace(loc.log) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// waitAgyTurn1Rebind refreshes pane binding on demand across
+// agyLogFlushRetryDelays when a brand-new Turn-1 agy dialog appears while
+// the client still holds convoNoSession.
+func (s *Server) waitAgyTurn1Rebind(ctx context.Context, sess *term.Session, pane string, pid, start int64) bool {
+	if s == nil || sess == nil || sess.Client() == nil || pane == "" || pid <= 0 {
+		return false
+	}
+	s.refreshAgyPaneBinding(ctx, sess, pane)
+	if s.agySameProcHasRealBinding(sess, pane, pid, start) {
+		return true
+	}
+	for _, d := range agyLogFlushRetryDelaysSnapshot() {
+		if d > 0 {
+			tm := time.NewTimer(d)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return false
+			case <-tm.C:
+			}
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		s.refreshAgyPaneBinding(ctx, sess, pane)
+		if s.agySameProcHasRealBinding(sess, pane, pid, start) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveAgyCallV2WithFlushRetry reads transcript_full.jsonl tail and binds to
-// a ready agy dialog, retrying briefly (150ms + 300ms) ONLY when the screen is
-// already ready but PLANNER_RESPONSE has not yet flushed to disk.
+// a ready agy dialog, retrying briefly (150ms + 300ms + 550ms) ONLY when the
+// screen is already ready but PLANNER_RESPONSE has not yet flushed to disk.
 func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.Session, sid, logPath, rawScreen string) (convo.AgyInstanceMatch, []byte) {
 	scope := convo.AgyCallScope(sid, logPath)
 	raw, ok := s.readAgyTranscriptTailBytes(ctx, sess, logPath)
@@ -855,10 +938,7 @@ func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.
 			return match, raw
 		}
 	}
-	agyTranscriptHookMu.RLock()
-	delays := append([]time.Duration(nil), agyLogFlushRetryDelays...)
-	agyTranscriptHookMu.RUnlock()
-	for _, d := range delays {
+	for _, d := range agyLogFlushRetryDelaysSnapshot() {
 		if d > 0 {
 			tm := time.NewTimer(d)
 			select {

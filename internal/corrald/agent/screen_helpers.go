@@ -2174,16 +2174,10 @@ func agyBoxRawDraftLines(box []string) (chev byte, rawDraftLines []string) {
 		}
 		var s string
 		if i == pi {
-			after := box[i][1:]
-			if strings.HasPrefix(after, " ") {
-				after = after[1:]
-			}
+			after := strings.TrimPrefix(box[i][1:], " ")
 			s = trimRightAgyASCIISpace(after)
 		} else {
-			s = trimRightAgyASCIISpace(box[i])
-			if strings.HasPrefix(s, "  ") {
-				s = s[2:]
-			}
+			s = strings.TrimPrefix(trimRightAgyASCIISpace(box[i]), "  ")
 		}
 		rawDraftLines = append(rawDraftLines, s)
 		if trimAgyASCIISpace(s) != "" {

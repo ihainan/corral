@@ -390,7 +390,6 @@ func isAgyVirtualSurveyBox(box []string) bool {
 var (
 	agyAuxMoreLinesRe       = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyAuxMoreLinesDownRe   = regexp.MustCompile(`^[ \t]*↓[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
-	agyFoldedMoreLinesRe    = regexp.MustCompile(`^[ \t]*[↑↓][ \t]+([0-9]+)[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyAuxAttachCollapsedRe = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
 	agyAuxAttachExpandedRe  = regexp.MustCompile(`^[ \t]*▾[ \t]+📎`)
 	agyAuxAttachItemStartRe = regexp.MustCompile(`^[ \t]+[0-9]+\.[ \t]+[^ \t]`)
@@ -1130,14 +1129,14 @@ func agyFirstWordDisplayWidth(s string) int {
 }
 
 func agyFirstRuneDisplayWidth(s string) int {
-	for _, r := range s {
-		cw := agyRuneDisplayWidth(r)
-		if cw > 0 {
-			return cw
-		}
-		return 1
+	if s == "" {
+		return 0
 	}
-	return 0
+	r, _ := utf8.DecodeRuneInString(s)
+	if cw := agyRuneDisplayWidth(r); cw > 0 {
+		return cw
+	}
+	return 1
 }
 
 func agySpanAuxFlags(plainLines []string, top, promptIdx, bot int) (hasFolded, hasAttach bool) {
@@ -1538,24 +1537,10 @@ func agyTailLastSubagentIdx(tail []string) int {
 	return last
 }
 
-func agyTailHasSubagentView(tail []string) bool {
-	return agyTailLastSubagentIdx(tail) >= 0
-}
-
 func agyLineHasNonToolPickerPhrase(line string) bool {
 	low := strings.ToLower(line)
 	for _, w := range agyNonToolPickerPhrases {
 		if strings.Contains(low, w) {
-			return true
-		}
-	}
-	return false
-}
-
-func agyTailHasNonToolPickerPhrase(tail []string) bool {
-	lowFoot := strings.ToLower(strings.Join(tail, "\n"))
-	for _, w := range agyNonToolPickerPhrases {
-		if strings.Contains(lowFoot, w) {
 			return true
 		}
 	}
@@ -1639,10 +1624,6 @@ func agyTailNumberedQAMenuIdx(tail []string) int {
 		return len(tail) - 1
 	}
 	return -1
-}
-
-func agyTailHasNumberedQAMenu(tail []string) bool {
-	return agyTailNumberedQAMenuIdx(tail) >= 0
 }
 
 func agyTailLastStrongAskingIdx(tail []string) int {
@@ -1740,10 +1721,6 @@ func agyClassifyNonBoxed(plainLines []string) string {
 		return "working"
 	}
 	return "unknown"
-}
-
-func agyTailHasStrongAsking(tail []string) bool {
-	return agyTailLastStrongAskingIdx(tail) >= 0
 }
 
 func agyNotBoxedErr(lines []string) error {
@@ -2286,97 +2263,6 @@ func agyInputTextWithCols(screen string, paneCols int) (string, bool) {
 	return info.visibleDraft, true
 }
 
-// agyDraftMatchesExact reports whether rawDraftLines from agy's PromptModel
-// represent the exact sent text verbatim. Prefer agyDraftMatchesExactWithCols
-// whenever paneCols is known; with paneCols < 12, multi-line drafts fail closed
-// to prevent wrap vs newline ambiguity.
-func agyDraftMatchesExact(rawDraftLines []string, wantText string) bool {
-	return agyDraftMatchesExactWithCols(rawDraftLines, wantText, 0)
-}
-
-// agyWrapParagraph deterministically simulates agy PromptModel line wrapping
-// for a single newline-free paragraph at content width avail (= paneCols - 2)
-// for strict post-hoc draft recovery (agyDraftMatchesExactWithCols).
-func agyWrapParagraph(para string, avail int) []string {
-	if para == "" {
-		return []string{""}
-	}
-	var out []string
-	var cur strings.Builder
-	curW := 0
-	pushRunes := func(rs []rune) {
-		for _, r := range rs {
-			cw := agyRuneDisplayWidth(r)
-			if cw < 0 {
-				cw = 0
-			}
-			if curW > 0 && curW+cw > avail {
-				out = append(out, trimRightAgyASCIISpace(cur.String()))
-				cur.Reset()
-				curW = 0
-			}
-			cur.WriteRune(r)
-			curW += cw
-		}
-	}
-	runes := []rune(para)
-	n := len(runes)
-	i := 0
-	for i < n {
-		if runes[i] == ' ' || runes[i] == '\t' {
-			spStart := i
-			spW := 0
-			for i < n && (runes[i] == ' ' || runes[i] == '\t') {
-				spW++
-				i++
-			}
-			wStart := i
-			wW := 0
-			for i < n && runes[i] != ' ' && runes[i] != '\t' {
-				cw := agyRuneDisplayWidth(runes[i])
-				if cw > 0 {
-					wW += cw
-				}
-				i++
-			}
-			if wStart == i {
-				break
-			}
-			if curW == 0 {
-				pushRunes(runes[spStart:wStart])
-				pushRunes(runes[wStart:i])
-			} else if curW+spW+wW <= avail {
-				for _, r := range runes[spStart:i] {
-					cur.WriteRune(r)
-				}
-				curW += spW + wW
-			} else {
-				out = append(out, trimRightAgyASCIISpace(cur.String()))
-				cur.Reset()
-				curW = 0
-				pushRunes(runes[wStart:i])
-			}
-		} else {
-			wStart := i
-			for i < n && runes[i] != ' ' && runes[i] != '\t' {
-				i++
-			}
-			pushRunes(runes[wStart:i])
-		}
-	}
-	out = append(out, trimRightAgyASCIISpace(cur.String()))
-	return out
-}
-
-func agyWrapWantLines(want string, avail int) []string {
-	paras := strings.Split(want, "\n")
-	out := make([]string, 0, len(paras))
-	for _, p := range paras {
-		out = append(out, agyWrapParagraph(p, avail)...)
-	}
-	return out
-}
-
 // agyDraftHasWrapAmbiguity reports whether any physical line break in a
 // multi-line rawDraftLines slice at paneCols could represent BOTH an explicit
 // newline ("\n") AND either a soft word-wrap (" ") or exact-width hard wrap ("").
@@ -2446,14 +2332,6 @@ func agyDraftMatchesExactWithCols(rawDraftLines []string, wantText string, paneC
 		}
 	}
 	return true
-}
-
-func agyRunePrefix(s string, maxRunes int) string {
-	r := []rune(s)
-	if len(r) <= maxRunes {
-		return s
-	}
-	return string(r[:maxRunes])
 }
 
 // agyInInput reports whether a sent message is still sitting in agy's input
