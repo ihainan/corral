@@ -6,10 +6,11 @@
 //    payloads (order-independent object keys) and JSON edge cases.
 // 3. P1-1 & P1-2 async out-of-order regression tests for TerminalInfoCoordinator
 //    (loadInfo vs rename / sharedFeed race, foreground input-ack pending race,
-//    and WS reconnecting / scan_seq precedence) + selectTerminalChatMeta.
+//    WS reconnecting / scan_seq precedence, real agents.ts push-after-disconnect
+//    preservation, and bidirectional HTTP->WS scan_seq monotonicity) + selectTerminalChatMeta.
 // 4. Static contracts for Terminal.tsx (shared useSessionsFeed + coordinator +
-//    wsTmuxLive separation), conversation.ts (no redundant sort / JSON.stringify
-//    equality), and terminal.css (.convo-shimmer compositor-only opacity pulse).
+//    acceptWsTmux / onWsDisconnected), conversation.ts (no redundant sort /
+//    JSON.stringify equality), and terminal.css (.convo-shimmer opacity 0.63).
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -72,6 +73,69 @@ const readsLogStub = `data:text/javascript;base64,${Buffer.from(
 const { findTerminalChatTarget } = await import(
   transpileToDataUrl(readSrc('../src/terminal/viewSwitch.ts').replace(/from\s+['"]\.\/agents['"]/, `from '${readsLogStub}'`)),
 )
+
+async function loadRealAgentsModule() {
+  const hookState = { value: undefined, listeners: new Set() }
+  globalThis.__perfP2AgentsTest = {
+    useState(init) {
+      if (hookState.value === undefined) {
+        hookState.value = typeof init === 'function' ? init() : init
+      }
+      return [
+        hookState.value,
+        (next) => {
+          hookState.value = typeof next === 'function' ? next(hookState.value) : next
+          for (const fn of hookState.listeners) fn(hookState.value)
+        },
+      ]
+    },
+    useEffect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') hookState.cleanup = cleanup
+    },
+    getSnap: () => hookState.value,
+    reset() {
+      if (typeof hookState.cleanup === 'function') hookState.cleanup()
+      hookState.cleanup = undefined
+      hookState.value = undefined
+    },
+  }
+  const toUrl = (js) => `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`
+  const reactUrl = toUrl(
+    `const T = globalThis.__perfP2AgentsTest; export const useState = T.useState; export const useEffect = T.useEffect;`,
+  )
+  const apiUrl = toUrl(
+    `export const api = async () => []; export const authGen = () => 1; export const onAuthChange = () => () => {};`,
+  )
+  const loadRetryUrl = toUrl(
+    `export const bindLoadRetryBrowserEvents = () => () => {}; export const createLoadRetryController = () => ({ start() {}, stop() {}, onSuccess() {}, onError() {}, retryNow() {}, state: () => ({ failed: false }) });`,
+  )
+  const prefsUrl = toUrl(`export const getPrefs = () => ({ notifySubagents: 'all' }); export const usePrefs = getPrefs;`)
+  const pushEventsUrl = toUrl(
+    `export const isPushConnected = () => false; export const isPushHostCovered = () => false; export const onPushAgents = () => () => {}; export const onPushStateChange = () => () => {}; export const watchPushHosts = () => () => {};`,
+  )
+  const pushLogicUrl = transpileToDataUrl(readSrc('../src/terminal/pushEventsLogic.ts'))
+  const i18nUrl = toUrl(`export const t = (k) => k; export const formatList = (a) => a.join(', '); export const hasKey = () => true;`)
+  const sessionNameUrl = transpileToDataUrl(
+    readSrc('../src/terminal/sessionName.ts').replace(/from\s+['"]\.\.\/i18n['"]/, `from '${i18nUrl}'`),
+  )
+  const sideStateUrl = transpileToDataUrl(readSrc('../src/terminal/sideState.ts'))
+  const tmuxRowUrl = toUrl(
+    `export const fallbackAgentTitle = () => ''; export const herdrRowTitle = () => ''; export const isDefaultShellTitle = () => false; export const tmuxRowTitle = () => '';`,
+  )
+  const agentsSrc = readSrc('../src/terminal/agents.ts')
+    .replace("from 'react'", `from '${reactUrl}'`)
+    .replace(/from\s+['"]\.\.\/api['"]/g, `from '${apiUrl}'`)
+    .replace(/from\s+['"]\.\.\/loadRetry['"]/g, `from '${loadRetryUrl}'`)
+    .replace(/from\s+['"]\.\.\/prefs['"]/g, `from '${prefsUrl}'`)
+    .replace(/from\s+['"]\.\/pushEvents['"]/, `from '${pushEventsUrl}'`)
+    .replace(/from\s+['"]\.\/pushEventsLogic['"]/, `from '${pushLogicUrl}'`)
+    .replace(/from\s+['"]\.\/sessionName['"]/, `from '${sessionNameUrl}'`)
+    .replace(/from\s+['"]\.\/sideState['"]/, `from '${sideStateUrl}'`)
+    .replace(/from\s+['"]\.\/tmuxRow['"]/, `from '${tmuxRowUrl}'`)
+  const mod = await import(transpileToDataUrl(agentsSrc))
+  return { mod, getSnap: () => globalThis.__perfP2AgentsTest.getSnap(), resetHook: () => globalThis.__perfP2AgentsTest.reset() }
+}
 
 function entry(seq, text = `msg-${seq}`) {
   return { seq, role: 'assistant', parts: [{ text }] }
@@ -775,10 +839,12 @@ function choiceOf(s) {
     scan_seq: scanSeq,
     workspaces: [
       {
+        id: '@1',
+        label: 'main',
         agents: [
-          { pane_id: '%1', agent: 'claude', status: 'working' },
-          { pane_id: '%2', agent: 'codex', status: 'working' },
-          { pane_id: '%3', agent: 'claude', status: 'working' },
+          { pane_id: '%1', agent: 'claude', status: 'working', title: '', cwd: '/tmp' },
+          { pane_id: '%2', agent: 'codex', status: 'working', title: '', cwd: '/tmp' },
+          { pane_id: '%3', agent: 'claude', status: 'working', title: '', cwd: '/tmp' },
         ],
       },
     ],
@@ -802,14 +868,17 @@ function choiceOf(s) {
     { live: wsTmuxLive, meta: tmuxMeta, instance: wsInstance },
     h.getFeed().instance,
   )
-  coord.onTmuxMeta(h.currentSessionsReqSeq())
+  const initialFeedSession = h.getFeed().sessions[0]
+  tmuxMeta = coord.acceptWsTmux(meta1, wsInstance, h.currentSessionsReqSeq())
 
-  // WS disconnects -> enters 'reconnecting': clear wsTmuxLive and coordinator live watermark.
+  // WS disconnects -> enters 'reconnecting': revoke live WS precedence while preserving
+  // lastFeedSession and latestTmux watermark/scan_seq.
   status = 'reconnecting'
   wsTmuxLive = false
-  coord.clearLiveTmux()
-  assert.equal(coord.state().tmuxMetaReqId, 0)
-  assert.equal(coord.state().lastFeedSession, null)
+  coord.onWsDisconnected()
+  assert.equal(coord.state().lastFeedSession, initialFeedSession, 'onWsDisconnected must preserve lastFeedSession')
+  assert.equal(coord.state().latestTmux?.wsLive, false, 'onWsDisconnected must mark latestTmux.wsLive = false')
+  assert.equal(coord.state().latestTmux?.meta, meta1, 'onWsDisconnected must retain latestTmux.meta')
 
   // HTTP sharedFeed (reqId=2, then reqId=3) advances to %2 (scan_seq=2) while WS is reconnecting.
   h.beginSessionsFetch() // 2
@@ -844,7 +913,6 @@ function choiceOf(s) {
   status = 'open'
   wsTmuxLive = true
   tmuxMeta = meta1
-  coord.onTmuxMeta(h.currentSessionsReqSeq())
   assert.equal(
     preferTmuxMeta({ live: true, meta: meta1, instance: 'gw-1' }, meta3, 'gw-1', true)?.focused_pane,
     '%3',
@@ -862,6 +930,20 @@ function choiceOf(s) {
     { s: 's1', pane: '%3' },
   )
 
+  // Disconnected selectTerminalChatMeta still preserves strictly higher same-instance scan_seq
+  // if liveTmux.meta was ahead of infoMeta.
+  const selectedDisconnectedHigherWs = selectTerminalChatMeta({
+    connected: false,
+    liveTmux: { live: false, meta: meta3, instance: 'gw-1' },
+    infoMeta: meta1,
+    feedInstance: 'gw-1',
+  })
+  assert.equal(
+    selectedDisconnectedHigherWs?.focused_pane,
+    '%3',
+    'selectTerminalChatMeta must not roll back to lower same-instance scan_seq after disconnect',
+  )
+
   // Cross-instance guard: different gateway instances do not compare scan_seq across restarts.
   assert.equal(isSameTmuxIdentity(meta3, meta1, 'gw-1', 'gw-2'), false)
   assert.equal(
@@ -874,6 +956,315 @@ function choiceOf(s) {
     '%3',
     'pre-watermark response from different instance stays protected when protectByReqSeq is true',
   )
+}
+
+// 3g. Round-3 P1-1 (using REAL transpiled agents.ts):
+//     WS disconnects after advancing %1 -> %2; unrelated session state push keeps s1 ref unchanged
+//     -> acceptSharedFeed skips it; pre-switch late HTTP poll (%1) is rejected from rolling back %2;
+//     post-disconnect newer HTTP poll (%3, scan_seq=3) advances info.meta and chatTarget to %3.
+{
+  const { mod: realAgents, getSnap, resetHook } = await loadRealAgentsModule()
+  realAgents.forgetSessions()
+  realAgents.useSessionsFeed(false)
+
+  const coord = createTerminalInfoCoordinator(realAgents.currentSessionsReqSeq())
+  const makeTmuxMeta = (pane, agent, scanSeq) => ({
+    t: 'tmux',
+    server_pid: '8181',
+    session_id: '$8',
+    focused_pane: pane,
+    focused_agent: agent,
+    scan_seq: scanSeq,
+    workspaces: [
+      {
+        id: '@1',
+        label: 'main',
+        agents: [
+          { pane_id: '%1', agent: 'claude', status: 'working', title: '', cwd: '/tmp' },
+          { pane_id: '%2', agent: 'codex', status: 'working', title: '', cwd: '/tmp' },
+          { pane_id: '%3', agent: 'claude', status: 'working', title: '', cwd: '/tmp' },
+        ],
+      },
+    ],
+  })
+
+  const meta1 = makeTmuxMeta('%1', 'claude', 1)
+  const meta2 = makeTmuxMeta('%2', 'codex', 2)
+  const meta3 = makeTmuxMeta('%3', 'claude', 3)
+
+  let connected = true
+  let wsTmuxLive = false
+  let tmuxMeta = null
+  let info = null
+
+  const computeChatTarget = () =>
+    findTerminalChatTarget({
+      sessionId: 's1',
+      ended: false,
+      herdr: null,
+      meta: selectTerminalChatMeta({
+        connected,
+        liveTmux: { live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' },
+        infoMeta: info?.meta,
+        feedInstance: getSnap()?.instance,
+      }),
+    })
+
+  // Step 1: HTTP poll reqId=1 caches %1 (scan_seq=1) for s1 alongside s2.
+  const reqId1 = realAgents.beginSessionsFetch()
+  const s1Initial = {
+    id: 's1',
+    host_id: 10,
+    host_name: 'h10',
+    state: 'running',
+    persistence: 'tmux',
+    mux_session: 'dev',
+    viewers: 1,
+    meta: meta1,
+  }
+  const s2Initial = {
+    id: 's2',
+    host_id: 11,
+    host_name: 'h11',
+    state: 'running',
+    persistence: 'tmux',
+    mux_session: 'other',
+    viewers: 1,
+  }
+  assert.equal(
+    realAgents.noteSessions([s1Initial, s2Initial], Date.now(), {
+      reqId: reqId1,
+      fetchedAt: Date.now(),
+      instance: 'gw-1',
+    }),
+    true,
+  )
+  const snap1 = getSnap()
+  assert.equal(snap1.reqId, reqId1)
+  info = coord.acceptSharedFeed(
+    snap1.reqId,
+    snap1.sessions.find((x) => x.id === 's1'),
+    { live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' },
+    snap1.instance,
+  )
+  assert.equal(info?.meta?.focused_pane, '%1')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%1' })
+
+  // Step 2: pre-switch HTTP poll reqId=2 starts BEFORE WS delivers %2.
+  const reqId2 = realAgents.beginSessionsFetch()
+
+  // WS acceptWsTmux delivers %2 (scan_seq=2).
+  const chosen2 = coord.acceptWsTmux(meta2, 'gw-1', realAgents.currentSessionsReqSeq())
+  assert.equal(chosen2, meta2)
+  wsTmuxLive = true
+  tmuxMeta = chosen2
+  info = { ...info, meta: chosen2 }
+  assert.equal(info.meta.focused_pane, '%2')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' })
+
+  // Step 3: WS disconnects (onWsDisconnected, connected=false, wsTmuxLive=false).
+  connected = false
+  wsTmuxLive = false
+  coord.onWsDisconnected()
+  assert.equal(coord.state().lastFeedSession, s1Initial, 'lastFeedSession must stay intact on disconnect')
+  assert.equal(coord.state().latestTmux?.wsLive, false)
+  assert.equal(coord.state().latestTmux?.meta, meta2)
+
+  // Step 4: unrelated session s2 receives REAL applySessionStatePush -> s1 ref unchanged at reqId1.
+  realAgents.applySessionStatePush({ session: 's2', host: 11, state: 'reconnecting', attempt: 1 })
+  const snapAfterOtherPush = getSnap()
+  assert.equal(snapAfterOtherPush.reqId, reqId1, 'applySessionStatePush keeps existing reqId')
+  const s1AfterPush = snapAfterOtherPush.sessions.find((x) => x.id === 's1')
+  const s2AfterPush = snapAfterOtherPush.sessions.find((x) => x.id === 's2')
+  assert.equal(s2AfterPush?.state, 'reconnecting', 'real agents.ts push must update s2')
+  assert.equal(s1AfterPush, s1Initial, 'real agents.ts push must keep s1 object reference unchanged')
+  assert.equal(
+    coord.acceptSharedFeed(
+      snapAfterOtherPush.reqId,
+      s1AfterPush,
+      { live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' },
+      snapAfterOtherPush.instance,
+    ),
+    null,
+    'acceptSharedFeed must return null for unchanged s1 ref after WS disconnect',
+  )
+  assert.equal(info.meta.focused_pane, '%2', 'info.meta must stay %2 after unrelated session push while disconnected')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' }, 'chatTarget must stay %2 after unrelated push')
+
+  // Step 5: pre-switch late HTTP poll reqId=2 resolves after disconnect with stale %1 (scan_seq=1).
+  assert.equal(
+    realAgents.noteSessions(
+      [{ ...s1Initial, viewers: 2, meta: meta1 }, s2AfterPush],
+      Date.now(),
+      { reqId: reqId2, fetchedAt: Date.now(), instance: 'gw-1' },
+    ),
+    true,
+  )
+  const snapLatePoll = getSnap()
+  const afterLatePoll = coord.acceptSharedFeed(
+    snapLatePoll.reqId,
+    snapLatePoll.sessions.find((x) => x.id === 's1'),
+    { live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' },
+    snapLatePoll.instance,
+  )
+  assert.ok(afterLatePoll, 'non-meta fields (viewers) from reqId=2 still apply')
+  info = afterLatePoll
+  assert.equal(info.viewers, 2)
+  assert.equal(info.meta.focused_pane, '%2', 'late pre-switch HTTP poll after disconnect must NOT roll %2 back to %1')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' }, 'chatTarget must stay %2 after late poll')
+
+  // Step 6: post-disconnect genuinely newer HTTP poll reqId=3 resolves with %3 (scan_seq=3) while still disconnected.
+  const reqId3 = realAgents.beginSessionsFetch()
+  assert.equal(
+    realAgents.noteSessions(
+      [{ ...s1Initial, viewers: 2, meta: meta3 }, s2AfterPush],
+      Date.now(),
+      { reqId: reqId3, fetchedAt: Date.now(), instance: 'gw-1' },
+    ),
+    true,
+  )
+  const snapNewerPoll = getSnap()
+  const afterNewerPoll = coord.acceptSharedFeed(
+    snapNewerPoll.reqId,
+    snapNewerPoll.sessions.find((x) => x.id === 's1'),
+    { live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' },
+    snapNewerPoll.instance,
+  )
+  assert.ok(afterNewerPoll)
+  info = afterNewerPoll
+  assert.equal(info.meta.focused_pane, '%3', 'post-disconnect newer HTTP poll (scan_seq=3) must advance info.meta to %3')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%3' }, 'chatTarget must advance to %3 while disconnected')
+
+  // Also verify no-scan_seq legacy gateway behavior across disconnect:
+  // pre-switch reqId <= atReqId protects %2, post-disconnect reqId > atReqId advances to %3.
+  const legacyCoord = createTerminalInfoCoordinator(0)
+  const legacyM1 = { t: 'tmux', focused_pane: '%1', focused_agent: 'claude', workspaces: meta1.workspaces }
+  const legacyM2 = { t: 'tmux', focused_pane: '%2', focused_agent: 'codex', workspaces: meta2.workspaces }
+  const legacyM3 = { t: 'tmux', focused_pane: '%3', focused_agent: 'claude', workspaces: meta3.workspaces }
+  legacyCoord.acceptWsTmux(legacyM2, 'gw-1', 2)
+  legacyCoord.onWsDisconnected()
+  const legacyStale = legacyCoord.acceptSharedFeed(
+    2,
+    { id: 's1', host_id: 10, state: 'running', persistence: 'tmux', meta: legacyM1 },
+    { live: false, meta: legacyM2, instance: 'gw-1' },
+    'gw-1',
+  )
+  assert.equal(legacyStale?.meta?.focused_pane, '%2', 'without scan_seq, reqId <= atReqId stays protected after disconnect')
+  const legacyFresh = legacyCoord.acceptSharedFeed(
+    3,
+    { id: 's1', host_id: 10, state: 'running', persistence: 'tmux', meta: legacyM3 },
+    { live: false, meta: legacyM2, instance: 'gw-1' },
+    'gw-1',
+  )
+  assert.equal(legacyFresh?.meta?.focused_pane, '%3', 'without scan_seq, !wsLive && reqId > atReqId advances to %3')
+
+  resetHook()
+  realAgents.forgetSessions()
+}
+
+// 3h. Round-3 P1-2: HTTP sharedFeed arrives FIRST with %3 (scan_seq=3) before delayed WS %2 (scan_seq=2):
+//     onMuxSummary still advances fg_input_seq, while acceptWsTmux preserves %3 in tmuxMeta, info.meta,
+//     and chatTarget — and chatTarget still stays %3 if WS disconnects right afterward.
+{
+  const h = makeSessionSeqHarness('gw-1')
+  const coord = createTerminalInfoCoordinator(h.currentSessionsReqSeq())
+  const makeTmuxMeta = (pane, agent, scanSeq, fgInputSeq) => ({
+    t: 'tmux',
+    server_pid: '9001',
+    session_id: '$9',
+    focused_pane: pane,
+    focused_agent: agent,
+    scan_seq: scanSeq,
+    fg_input_seq: fgInputSeq,
+    workspaces: [
+      {
+        id: '@1',
+        label: 'main',
+        agents: [
+          { pane_id: '%1', agent: 'claude', status: 'working', title: '', cwd: '/tmp' },
+          { pane_id: '%2', agent: 'codex', status: 'working', title: '', cwd: '/tmp' },
+          { pane_id: '%3', agent: 'claude', status: 'working', title: '', cwd: '/tmp' },
+        ],
+      },
+    ],
+  })
+
+  const meta1 = makeTmuxMeta('%1', 'claude', 1, 1)
+  const meta2DelayedWs = makeTmuxMeta('%2', 'codex', 2, 2)
+  const meta3Http = makeTmuxMeta('%3', 'claude', 3, 2)
+
+  let connected = true
+  let wsTmuxLive = false
+  let tmuxMeta = null
+  let fgState = onMuxHello(1)
+  let info = { id: 's1', host_id: 10, state: 'running', persistence: 'tmux', mux_session: 'dev', viewers: 1, meta: meta1 }
+
+  const computeChatTarget = () =>
+    findTerminalChatTarget({
+      sessionId: 's1',
+      ended: false,
+      herdr: null,
+      meta: selectTerminalChatMeta({
+        connected,
+        liveTmux: { live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' },
+        infoMeta: info?.meta,
+        feedInstance: h.getFeed().instance,
+      }),
+    })
+
+  // Step 1: WS is on %1 (scan_seq=1, fg_input_seq=1).
+  const req1 = h.beginSessionsFetch()
+  assert.equal(h.noteSessions([info], req1, 'gw-1'), true)
+  info = coord.acceptSharedFeed(
+    h.getFeed().reqId,
+    h.getFeed().sessions[0],
+    { live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' },
+    h.getFeed().instance,
+  )
+  fgState = onMuxSummary(fgState, meta1)
+  assert.equal(isMuxForegroundFresh(fgState), true)
+  tmuxMeta = coord.acceptWsTmux(meta1, 'gw-1', h.currentSessionsReqSeq())
+  wsTmuxLive = true
+  info = { ...info, meta: tmuxMeta }
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%1' })
+
+  // Step 2: user triggers foreground input (requiring fg_input_seq >= 2); focus moves %2 -> %3.
+  fgState = onMuxTriggerInput(fgState)
+  assert.equal(isMuxForegroundFresh(fgState), false, 'input ack pending before WS frame with fg_input_seq=2')
+
+  // Step 3: HTTP sharedFeed arrives FIRST with %3 (scan_seq=3).
+  const req2 = h.beginSessionsFetch()
+  const sHttp3 = { ...info, viewers: 2, meta: meta3Http }
+  assert.equal(h.noteSessions([sHttp3], req2, 'gw-1'), true)
+  const afterHttp3 = coord.acceptSharedFeed(
+    h.getFeed().reqId,
+    h.getFeed().sessions[0],
+    { live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' },
+    h.getFeed().instance,
+  )
+  assert.ok(afterHttp3)
+  info = afterHttp3
+  assert.equal(info.meta.focused_pane, '%3', 'HTTP sharedFeed with scan_seq=3 must advance info.meta to %3')
+  assert.equal(coord.state().latestTmux?.meta, meta3Http)
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%3' }, 'chatTarget must advance to %3 on HTTP scan_seq=3')
+
+  // Step 4: delayed WS frame %2 (scan_seq=2, fg_input_seq=2) arrives AFTER HTTP %3.
+  fgState = onMuxSummary(fgState, meta2DelayedWs)
+  assert.equal(isMuxForegroundFresh(fgState), true, 'raw WS frame must still advance fg_input_seq freshness')
+  const chosenAfterDelayedWs = coord.acceptWsTmux(meta2DelayedWs, 'gw-1', h.currentSessionsReqSeq())
+  assert.equal(chosenAfterDelayedWs, meta3Http, 'acceptWsTmux must preserve higher scan_seq=3 over delayed WS scan_seq=2')
+  tmuxMeta = chosenAfterDelayedWs
+  wsTmuxLive = !meta2DelayedWs.lost
+  info = { ...info, meta: chosenAfterDelayedWs }
+  assert.equal(tmuxMeta.focused_pane, '%3', 'tmuxMeta must stay %3 after delayed WS %2')
+  assert.equal(info.meta.focused_pane, '%3', 'info.meta must stay %3 after delayed WS %2')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%3' }, 'chatTarget must stay %3 after delayed WS %2')
+
+  // Step 5: WS disconnects right afterward -> chatTarget STILL stays %3!
+  connected = false
+  wsTmuxLive = false
+  coord.onWsDisconnected()
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%3' }, 'chatTarget must remain %3 after immediate disconnect')
 }
 
 // --- 4. Source & style contract checks ---
@@ -906,8 +1297,8 @@ function choiceOf(s) {
   )
   assert.match(
     termSrc,
-    /onStatus:\s*\(st\)\s*=>\s*\{\s*if\s*\(st\s*!==\s*'open'\)\s*\{\s*wsTmuxLiveRef\.current\s*=\s*false\s*setWsTmuxLive\(false\)\s*infoSyncRef\.current\?\.clearLiveTmux\(\)\s*\}\s*setStatus\(st\)\s*\}/,
-    'Terminal.tsx onStatus must clear wsTmuxLive and coordinator live tmux state whenever status !== open',
+    /onStatus:\s*\(st\)\s*=>\s*\{\s*if\s*\(st\s*!==\s*'open'\)\s*\{\s*wsTmuxLiveRef\.current\s*=\s*false\s*setWsTmuxLive\(false\)\s*infoSyncRef\.current\?\.onWsDisconnected\(\)\s*\}\s*setStatus\(st\)\s*\}/,
+    'Terminal.tsx onStatus must revoke wsTmuxLive via infoSyncRef.onWsDisconnected() whenever status !== open',
   )
   assert.match(
     termSrc,
@@ -916,13 +1307,18 @@ function choiceOf(s) {
   )
   assert.match(
     termSrc,
-    /if\s*\(m\.t\s*===\s*'tmux'\)\s*\{[\s\S]*?wsTmuxLiveRef\.current\s*=\s*live[\s\S]*?infoSyncRef\.current\?\.onTmuxMeta\(currentSessionsReqSeq\(\)\)/,
-    'Terminal.tsx must separate wsTmuxLive from tmuxFresh and record WS tmux watermark via infoSyncRef.onTmuxMeta',
+    /if\s*\(m\.t\s*===\s*'tmux'\)\s*\{[\s\S]*?onMuxSummary\(tmuxFgFreshRef\.current,\s*sum\)[\s\S]*?const\s+chosen\s*=\s*infoSyncRef\.current\s*\?\s*infoSyncRef\.current\.acceptWsTmux\(sum,\s*helloInstance\.current,\s*currentSessionsReqSeq\(\)\)\s*:\s*sum[\s\S]*?wsTmuxLiveRef\.current\s*=\s*live[\s\S]*?tmuxMetaRef\.current\s*=\s*chosen[\s\S]*?setTmuxMeta\(chosen\)[\s\S]*?setInfo\(\(cur\)\s*=>\s*\(cur\s*\?\s*\{\s*\.\.\.cur,\s*meta:\s*chosen\s*\}\s*:\s*cur\)\)/,
+    'Terminal.tsx must feed raw sum to onMuxSummary and route WS tmux summary through infoSyncRef.acceptWsTmux',
   )
   assert.match(
     termSrc,
-    /onHello:[\s\S]*?wsTmuxLiveRef\.current\s*=\s*false[\s\S]*?infoSyncRef\.current\?\.clearLiveTmux\(\)[\s\S]*?setWsTmuxLive\(false\)/,
-    'Terminal.tsx onHello must reset wsTmuxLive and coordinator live tmux state',
+    /onHello:[\s\S]*?wsTmuxLiveRef\.current\s*=\s*false[\s\S]*?infoSyncRef\.current\?\.onWsDisconnected\(\)[\s\S]*?setWsTmuxLive\(false\)/,
+    'Terminal.tsx onHello must revoke wsTmuxLive via infoSyncRef.onWsDisconnected()',
+  )
+  assert.match(
+    termSrc,
+    /wsTmuxLiveRef\.current\s*=\s*false\s*infoSyncRef\.current\?\.onWsDisconnected\(\)\s*conn\.dispose\(\)/,
+    'Terminal.tsx connection cleanup must call infoSyncRef.onWsDisconnected()',
   )
   assert.match(
     termSrc,
@@ -1000,7 +1396,7 @@ function choiceOf(s) {
   )
   assert.ok(!cssSrc.includes('@keyframes convo-shimmer'), 'legacy background-position @keyframes convo-shimmer must be removed')
   assert.match(cssSrc, /\.term-root\.inactive\s+\.convo-shimmer\s*\{\s*animation-play-state:\s*paused\s*!important;\s*\}/)
-  assert.match(cssSrc, /@keyframes\s+convo-pulse\s*\{\s*from\s*\{\s*opacity:\s*1;\s*\}\s*to\s*\{\s*opacity:\s*0\.62;\s*\}\s*\}/)
+  assert.match(cssSrc, /@keyframes\s+convo-pulse\s*\{\s*from\s*\{\s*opacity:\s*1;\s*\}\s*to\s*\{\s*opacity:\s*0\.63;\s*\}\s*\}/)
   assert.match(cssSrc, /@keyframes\s+convo-breathe\s*\{/)
   assert.match(
     cssSrc,

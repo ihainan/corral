@@ -695,15 +695,32 @@ export interface LiveTmuxSnapshot<M> {
   instance?: string | null
 }
 
+export interface LatestTmuxState<M> {
+  meta: M
+  instance: string | null
+  atReqId: number
+  wsLive: boolean
+}
+
 interface TmuxSummaryLike {
   t?: string
   session_id?: string
   server_pid?: string
   scan_seq?: number
+  lost?: boolean
 }
 
 function isTmuxSummaryMeta(m: unknown): m is TmuxSummaryLike {
   return typeof m === 'object' && m !== null && (m as { t?: string }).t === 'tmux'
+}
+
+function positiveScanSeq(m: unknown): number {
+  if (!isTmuxSummaryMeta(m)) return 0
+  return typeof m.scan_seq === 'number' && Number.isFinite(m.scan_seq) && m.scan_seq > 0 ? m.scan_seq : 0
+}
+
+function normalizeInstance(inst: string | null | undefined): string | null {
+  return inst ? inst : null
 }
 
 export function isSameTmuxIdentity(
@@ -713,7 +730,9 @@ export function isSameTmuxIdentity(
   instB?: string | null,
 ): boolean {
   if (!isTmuxSummaryMeta(a) || !isTmuxSummaryMeta(b)) return false
-  if (instA && instB && instA !== instB) return false
+  const na = normalizeInstance(instA)
+  const nb = normalizeInstance(instB)
+  if (na && nb && na !== nb) return false
   const sameServer = !a.server_pid || !b.server_pid || a.server_pid === b.server_pid
   const sameSession = !a.session_id || !b.session_id || a.session_id === b.session_id
   return sameServer && sameSession
@@ -725,23 +744,31 @@ export function preferTmuxMeta<M>(
   incomingInstance: string | null | undefined,
   protectByReqSeq: boolean,
 ): M | undefined {
-  const wsMeta = liveTmux?.live ? liveTmux.meta : null
+  if (!liveTmux?.live) {
+    if (
+      liveTmux?.meta &&
+      incomingMeta &&
+      isSameTmuxIdentity(liveTmux.meta, incomingMeta, liveTmux.instance, incomingInstance)
+    ) {
+      const wsSeq = positiveScanSeq(liveTmux.meta)
+      const incSeq = positiveScanSeq(incomingMeta)
+      if (wsSeq > 0 && incSeq > 0 && wsSeq > incSeq) {
+        return liveTmux.meta
+      }
+    }
+    return incomingMeta
+  }
+  const wsMeta = liveTmux.meta
   if (!isTmuxSummaryMeta(wsMeta)) return incomingMeta
   if (isTmuxSummaryMeta(incomingMeta)) {
-    const wsInst = liveTmux?.instance ?? null
-    const incInst = incomingInstance ?? null
+    const wsInst = normalizeInstance(liveTmux.instance)
+    const incInst = normalizeInstance(incomingInstance)
     if (wsInst && incInst && wsInst !== incInst) {
       return protectByReqSeq ? (wsMeta as M) : incomingMeta
     }
     if (isSameTmuxIdentity(wsMeta, incomingMeta, wsInst, incInst)) {
-      const wsSeq =
-        typeof wsMeta.scan_seq === 'number' && Number.isFinite(wsMeta.scan_seq) && wsMeta.scan_seq > 0
-          ? wsMeta.scan_seq
-          : 0
-      const incSeq =
-        typeof incomingMeta.scan_seq === 'number' && Number.isFinite(incomingMeta.scan_seq) && incomingMeta.scan_seq > 0
-          ? incomingMeta.scan_seq
-          : 0
+      const wsSeq = positiveScanSeq(wsMeta)
+      const incSeq = positiveScanSeq(incomingMeta)
       if (wsSeq > 0 && incSeq > 0) {
         if (incSeq > wsSeq) return incomingMeta
         if (wsSeq > incSeq) return wsMeta as M
@@ -763,7 +790,9 @@ export function selectTerminalChatMeta<M>({
   infoMeta?: M
   feedInstance?: string | null
 }): M | undefined {
-  if (!connected || !liveTmux?.live || !liveTmux.meta) return infoMeta
+  if (!connected || !liveTmux?.live || !liveTmux.meta) {
+    return preferTmuxMeta(liveTmux ? { ...liveTmux, live: false } : undefined, infoMeta, feedInstance, false)
+  }
   return preferTmuxMeta(liveTmux, infoMeta, feedInstance, true)
 }
 
@@ -776,6 +805,8 @@ export interface TerminalInfoCoordinator<T extends { meta?: M }, M = unknown> {
   resetForSession(reqSeq: number): void
   onRenamed(reqSeq: number, upToFetchSeq?: number): void
   onFallback(reqSeq: number): void
+  acceptWsTmux<W extends M>(wsMeta: W, wsInstance: string | null | undefined, reqSeq: number): W
+  onWsDisconnected(): void
   onTmuxMeta(reqSeq: number): void
   clearLiveTmux(): void
   acceptLoadInfo(
@@ -796,20 +827,22 @@ export interface TerminalInfoCoordinator<T extends { meta?: M }, M = unknown> {
     minFeedReqId: number
     tmuxMetaReqId: number
     lastFeedSession: T | null
+    latestTmux: LatestTmuxState<M> | null
   }
 }
 
 // Unified pure state coordinator for Terminal.tsx session metadata updates.
 // Coordinates loadInfo(), shared useSessionsFeed snapshots, optimistic local
-// renames, plain-shell fallbacks, and live WebSocket tmux summaries so:
+// renames, plain-shell fallbacks, and bidirectional WebSocket/HTTP tmux
+// summaries so:
 // - Stale in-flight loadInfo() responses rejected by noteSessions() or
 //   predating a local rename/fallback never overwrite state or reconnect cache.
 // - Unchanged session object references emitted by unrelated session pushes
-//   are skipped without re-applying older metadata.
-// - /api/sessions responses started before or concurrently with a live WS tmux
-//   summary preserve the live tmux pane summary (independent of foreground
-//   input-ack freshness), while adopting strictly newer same-instance scan_seq
-//   updates or HTTP updates after WebSocket disconnect.
+//   are skipped without re-applying older metadata (including across WS
+//   disconnects).
+// - Same-instance, same-tmux-identity summaries advance monotonically by
+//   scan_seq across BOTH HTTP and WebSocket paths, while disconnect revokes
+//   live WS precedence without discarding the remembered watermark/scan_seq.
 export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknown>(
   initialReqSeq = 0,
 ): TerminalInfoCoordinator<T, M> {
@@ -817,6 +850,50 @@ export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknow
   let minFeedReqId = initialReqSeq
   let tmuxMetaReqId = 0
   let lastFeedSession: T | null = null
+  let latestTmux: LatestTmuxState<M> | null = null
+  let pendingLegacyWsSync = false
+
+  function acceptWsTmux<W extends M>(wsMeta: W, wsInstance: string | null | undefined, reqSeq: number): W {
+    pendingLegacyWsSync = false
+    const normInst = normalizeInstance(wsInstance)
+    const isTmux = isTmuxSummaryMeta(wsMeta)
+    const live = isTmux && !wsMeta.lost
+    if (latestTmux && isTmux && isSameTmuxIdentity(latestTmux.meta, wsMeta, latestTmux.instance, normInst)) {
+      const prevSeq = positiveScanSeq(latestTmux.meta)
+      const wsSeq = positiveScanSeq(wsMeta)
+      if (prevSeq > 0 && wsSeq > 0 && wsSeq < prevSeq) {
+        const nextAtReqId = Math.max(latestTmux.atReqId, reqSeq)
+        latestTmux = {
+          ...latestTmux,
+          instance: latestTmux.instance ?? normInst,
+          atReqId: nextAtReqId,
+          wsLive: live,
+        }
+        if (live && nextAtReqId > tmuxMetaReqId) tmuxMetaReqId = nextAtReqId
+        return latestTmux.meta as W
+      }
+    }
+    if (isTmux) {
+      const nextAtReqId = Math.max(latestTmux?.atReqId ?? 0, reqSeq)
+      latestTmux = {
+        meta: wsMeta,
+        instance: normInst,
+        atReqId: nextAtReqId,
+        wsLive: live,
+      }
+      if (live && nextAtReqId > tmuxMetaReqId) tmuxMetaReqId = nextAtReqId
+    } else {
+      latestTmux = null
+    }
+    return wsMeta
+  }
+
+  function onWsDisconnected() {
+    pendingLegacyWsSync = false
+    if (latestTmux) {
+      latestTmux = { ...latestTmux, wsLive: false }
+    }
+  }
 
   function mergeTmux(
     session: T,
@@ -824,8 +901,77 @@ export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknow
     liveTmux?: LiveTmuxSnapshot<M>,
     respInstance?: string | null,
   ): T {
-    const mergedMeta = preferTmuxMeta(liveTmux, session.meta, respInstance, reqId <= tmuxMetaReqId)
-    return mergedMeta === session.meta ? session : { ...session, meta: mergedMeta }
+    if (pendingLegacyWsSync && liveTmux?.live && isTmuxSummaryMeta(liveTmux.meta)) {
+      acceptWsTmux(liveTmux.meta, liveTmux.instance, tmuxMetaReqId)
+    }
+    const curTmux: LatestTmuxState<M> | null =
+      latestTmux ??
+      (liveTmux?.live && isTmuxSummaryMeta(liveTmux.meta)
+        ? {
+            meta: liveTmux.meta,
+            instance: normalizeInstance(liveTmux.instance),
+            atReqId: tmuxMetaReqId,
+            wsLive: true,
+          }
+        : null)
+    const inc = session.meta
+    const incInst = normalizeInstance(respInstance)
+
+    if (!curTmux) {
+      if (isTmuxSummaryMeta(inc) && !inc.lost) {
+        latestTmux = { meta: inc, instance: incInst, atReqId: reqId, wsLive: false }
+      }
+      return session
+    }
+
+    const keepCur = (): T => (curTmux.meta === inc ? session : { ...session, meta: curTmux.meta })
+
+    // Cross-instance: do not compare scan_seq across gateway restarts.
+    if (curTmux.instance && incInst && curTmux.instance !== incInst) {
+      if (reqId <= curTmux.atReqId) return keepCur()
+      latestTmux = isTmuxSummaryMeta(inc) ? { meta: inc, instance: incInst, atReqId: reqId, wsLive: false } : null
+      return session
+    }
+
+    // Same tmux identity: advance monotonically on scan_seq (even when !wsLive).
+    if (isSameTmuxIdentity(curTmux.meta, inc, curTmux.instance, incInst)) {
+      const curSeq = positiveScanSeq(curTmux.meta)
+      const incSeq = positiveScanSeq(inc)
+      if (curSeq > 0 && incSeq > 0) {
+        if (incSeq > curSeq) {
+          latestTmux = {
+            meta: inc as M,
+            instance: incInst ?? curTmux.instance,
+            atReqId: Math.max(curTmux.atReqId, reqId),
+            wsLive: curTmux.wsLive,
+          }
+          return session
+        }
+        if (incSeq < curSeq) return keepCur()
+        if (curTmux.wsLive || reqId <= curTmux.atReqId) return keepCur()
+        latestTmux = {
+          meta: inc as M,
+          instance: incInst ?? curTmux.instance,
+          atReqId: reqId,
+          wsLive: false,
+        }
+        return session
+      }
+      if (curTmux.wsLive || reqId <= curTmux.atReqId) return keepCur()
+      latestTmux = {
+        meta: inc as M,
+        instance: incInst ?? curTmux.instance,
+        atReqId: reqId,
+        wsLive: false,
+      }
+      return session
+    }
+
+    // Different tmux identity (e.g. tmux server restarted with new server_pid/session_id)
+    // or non-tmux incoming metadata.
+    if (reqId <= curTmux.atReqId) return keepCur()
+    latestTmux = isTmuxSummaryMeta(inc) ? { meta: inc, instance: incInst, atReqId: reqId, wsLive: false } : null
+    return session
   }
 
   return {
@@ -849,6 +995,8 @@ export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknow
       guard.invalidate()
       tmuxMetaReqId = 0
       lastFeedSession = null
+      latestTmux = null
+      pendingLegacyWsSync = false
     },
     onRenamed(reqSeq: number, upToFetchSeq?: number) {
       if (reqSeq > minFeedReqId) minFeedReqId = reqSeq
@@ -860,13 +1008,17 @@ export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknow
       guard.applyFallback()
       tmuxMetaReqId = 0
       lastFeedSession = null
+      latestTmux = null
+      pendingLegacyWsSync = false
     },
+    acceptWsTmux,
+    onWsDisconnected,
     onTmuxMeta(reqSeq: number) {
       if (reqSeq > tmuxMetaReqId) tmuxMetaReqId = reqSeq
+      pendingLegacyWsSync = true
     },
     clearLiveTmux() {
-      tmuxMetaReqId = 0
-      lastFeedSession = null
+      onWsDisconnected()
     },
     acceptLoadInfo(seq, reqId, noteAccepted, session, liveTmux, respInstance) {
       if (!noteAccepted || reqId <= minFeedReqId) return null
@@ -881,7 +1033,7 @@ export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknow
       return mergeTmux(session, reqId, liveTmux, respInstance)
     },
     state() {
-      return { minFeedReqId, tmuxMetaReqId, lastFeedSession }
+      return { minFeedReqId, tmuxMetaReqId, lastFeedSession, latestTmux }
     },
   }
 }

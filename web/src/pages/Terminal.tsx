@@ -1336,7 +1336,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         if (st !== 'open') {
           wsTmuxLiveRef.current = false
           setWsTmuxLive(false)
-          infoSyncRef.current?.clearLiveTmux()
+          infoSyncRef.current?.onWsDisconnected()
         }
         setStatus(st)
       },
@@ -1429,17 +1429,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         }
         if (m.t === 'tmux') {
           const sum = m as TmuxSummary
-          tmuxMetaRef.current = sum
           tmuxFgFreshRef.current = onMuxSummary(tmuxFgFreshRef.current, sum)
           tmuxFreshRef.current = isMuxForegroundFresh(tmuxFgFreshRef.current)
+          const chosen = infoSyncRef.current
+            ? infoSyncRef.current.acceptWsTmux(sum, helloInstance.current, currentSessionsReqSeq())
+            : sum
           const live = !sum.lost
           wsTmuxLiveRef.current = live
-          if (live) infoSyncRef.current?.onTmuxMeta(currentSessionsReqSeq())
-          else infoSyncRef.current?.clearLiveTmux()
-          setTmuxMeta(sum)
+          tmuxMetaRef.current = chosen
+          setTmuxMeta(chosen)
           setTmuxFresh(tmuxFreshRef.current)
           setWsTmuxLive(live)
-          setInfo((cur) => (cur ? { ...cur, meta: sum } : cur))
+          setInfo((cur) => (cur ? { ...cur, meta: chosen } : cur))
           return
         }
         const sum = m as HerdrSummary
@@ -1487,7 +1488,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         wsTmuxLiveRef.current = false
         tmuxFgFreshRef.current = onMuxHello(fgInputSeq)
         herdrFgFreshRef.current = onMuxHello(fgInputSeq)
-        infoSyncRef.current?.clearLiveTmux()
+        infoSyncRef.current?.onWsDisconnected()
         setHerdrFresh(false)
         setTmuxFresh(false)
         setWsTmuxLive(false)
@@ -2024,7 +2025,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       binSub.dispose()
       resizeSub.dispose()
       wsTmuxLiveRef.current = false
-      infoSyncRef.current?.clearLiveTmux()
+      infoSyncRef.current?.onWsDisconnected()
       conn.dispose()
       term.dispose()
       termRef.current = null
