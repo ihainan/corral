@@ -690,8 +690,81 @@ export function createSessionInfoGuard(): SessionInfoGuard {
 }
 
 export interface LiveTmuxSnapshot<M> {
-  fresh: boolean
+  live: boolean
   meta: M | null
+  instance?: string | null
+}
+
+interface TmuxSummaryLike {
+  t?: string
+  session_id?: string
+  server_pid?: string
+  scan_seq?: number
+}
+
+function isTmuxSummaryMeta(m: unknown): m is TmuxSummaryLike {
+  return typeof m === 'object' && m !== null && (m as { t?: string }).t === 'tmux'
+}
+
+export function isSameTmuxIdentity(
+  a: unknown,
+  b: unknown,
+  instA?: string | null,
+  instB?: string | null,
+): boolean {
+  if (!isTmuxSummaryMeta(a) || !isTmuxSummaryMeta(b)) return false
+  if (instA && instB && instA !== instB) return false
+  const sameServer = !a.server_pid || !b.server_pid || a.server_pid === b.server_pid
+  const sameSession = !a.session_id || !b.session_id || a.session_id === b.session_id
+  return sameServer && sameSession
+}
+
+export function preferTmuxMeta<M>(
+  liveTmux: LiveTmuxSnapshot<M> | undefined,
+  incomingMeta: M | undefined,
+  incomingInstance: string | null | undefined,
+  protectByReqSeq: boolean,
+): M | undefined {
+  const wsMeta = liveTmux?.live ? liveTmux.meta : null
+  if (!isTmuxSummaryMeta(wsMeta)) return incomingMeta
+  if (isTmuxSummaryMeta(incomingMeta)) {
+    const wsInst = liveTmux?.instance ?? null
+    const incInst = incomingInstance ?? null
+    if (wsInst && incInst && wsInst !== incInst) {
+      return protectByReqSeq ? (wsMeta as M) : incomingMeta
+    }
+    if (isSameTmuxIdentity(wsMeta, incomingMeta, wsInst, incInst)) {
+      const wsSeq =
+        typeof wsMeta.scan_seq === 'number' && Number.isFinite(wsMeta.scan_seq) && wsMeta.scan_seq > 0
+          ? wsMeta.scan_seq
+          : 0
+      const incSeq =
+        typeof incomingMeta.scan_seq === 'number' && Number.isFinite(incomingMeta.scan_seq) && incomingMeta.scan_seq > 0
+          ? incomingMeta.scan_seq
+          : 0
+      if (wsSeq > 0 && incSeq > 0) {
+        if (incSeq > wsSeq) return incomingMeta
+        if (wsSeq > incSeq) return wsMeta as M
+        return protectByReqSeq ? (wsMeta as M) : incomingMeta
+      }
+    }
+  }
+  return protectByReqSeq ? (wsMeta as M) : incomingMeta
+}
+
+export function selectTerminalChatMeta<M>({
+  connected,
+  liveTmux,
+  infoMeta,
+  feedInstance,
+}: {
+  connected: boolean
+  liveTmux?: LiveTmuxSnapshot<M>
+  infoMeta?: M
+  feedInstance?: string | null
+}): M | undefined {
+  if (!connected || !liveTmux?.live || !liveTmux.meta) return infoMeta
+  return preferTmuxMeta(liveTmux, infoMeta, feedInstance, true)
 }
 
 export interface TerminalInfoCoordinator<T extends { meta?: M }, M = unknown> {
@@ -704,17 +777,20 @@ export interface TerminalInfoCoordinator<T extends { meta?: M }, M = unknown> {
   onRenamed(reqSeq: number, upToFetchSeq?: number): void
   onFallback(reqSeq: number): void
   onTmuxMeta(reqSeq: number): void
+  clearLiveTmux(): void
   acceptLoadInfo(
     seq: number,
     reqId: number,
     noteAccepted: boolean,
     session: T | undefined,
     liveTmux?: LiveTmuxSnapshot<M>,
+    respInstance?: string | null,
   ): T | null
   acceptSharedFeed(
     reqId: number,
     session: T | undefined,
     liveTmux?: LiveTmuxSnapshot<M>,
+    respInstance?: string | null,
   ): T | null
   state(): {
     minFeedReqId: number
@@ -731,7 +807,9 @@ export interface TerminalInfoCoordinator<T extends { meta?: M }, M = unknown> {
 // - Unchanged session object references emitted by unrelated session pushes
 //   are skipped without re-applying older metadata.
 // - /api/sessions responses started before or concurrently with a live WS tmux
-//   summary preserve the live tmux pane summary instead of rolling it back.
+//   summary preserve the live tmux pane summary (independent of foreground
+//   input-ack freshness), while adopting strictly newer same-instance scan_seq
+//   updates or HTTP updates after WebSocket disconnect.
 export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknown>(
   initialReqSeq = 0,
 ): TerminalInfoCoordinator<T, M> {
@@ -740,11 +818,14 @@ export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknow
   let tmuxMetaReqId = 0
   let lastFeedSession: T | null = null
 
-  function mergeTmux(session: T, reqId: number, liveTmux?: LiveTmuxSnapshot<M>): T {
-    if (liveTmux && liveTmux.fresh && liveTmux.meta && reqId <= tmuxMetaReqId) {
-      return { ...session, meta: liveTmux.meta }
-    }
-    return session
+  function mergeTmux(
+    session: T,
+    reqId: number,
+    liveTmux?: LiveTmuxSnapshot<M>,
+    respInstance?: string | null,
+  ): T {
+    const mergedMeta = preferTmuxMeta(liveTmux, session.meta, respInstance, reqId <= tmuxMetaReqId)
+    return mergedMeta === session.meta ? session : { ...session, meta: mergedMeta }
   }
 
   return {
@@ -783,17 +864,21 @@ export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknow
     onTmuxMeta(reqSeq: number) {
       if (reqSeq > tmuxMetaReqId) tmuxMetaReqId = reqSeq
     },
-    acceptLoadInfo(seq, reqId, noteAccepted, session, liveTmux) {
+    clearLiveTmux() {
+      tmuxMetaReqId = 0
+      lastFeedSession = null
+    },
+    acceptLoadInfo(seq, reqId, noteAccepted, session, liveTmux, respInstance) {
       if (!noteAccepted || reqId <= minFeedReqId) return null
       if (!guard.acceptFetch(seq)) return null
       if (!session) return null
-      return mergeTmux(session, reqId, liveTmux)
+      return mergeTmux(session, reqId, liveTmux, respInstance)
     },
-    acceptSharedFeed(reqId, session, liveTmux) {
+    acceptSharedFeed(reqId, session, liveTmux, respInstance) {
       if (!session || reqId <= minFeedReqId) return null
       if (session === lastFeedSession) return null
       lastFeedSession = session
-      return mergeTmux(session, reqId, liveTmux)
+      return mergeTmux(session, reqId, liveTmux, respInstance)
     },
     state() {
       return { minFeedReqId, tmuxMetaReqId, lastFeedSession }

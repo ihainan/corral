@@ -2385,7 +2385,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
    and when inside an inactive tab). */
 .convo-shimmer {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--term-fg-2); background: none; animation: convo-pulse 1.2s ease-in-out infinite alternate; animation-play-state: paused;
+  color: var(--term-fg); background: none; animation: convo-pulse 1.2s ease-in-out infinite alternate; animation-play-state: paused;
 }
 .convo-shimmer[data-run] { animation-play-state: running; will-change: opacity; }
 /* (11-15: the line's mark breathes with the live status while in view.) */
@@ -2396,7 +2396,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 /* (A tab of the page sent to the back is hidden, not out of view: no observer says so.) */
 .term-root.inactive .convo-shimmer { animation-play-state: paused !important; }
 /* (Compositor-only opacity pulse: words dim and return in place without repaints.) */
-@keyframes convo-pulse { from { opacity: 1; } to { opacity: 0.72; } }
+@keyframes convo-pulse { from { opacity: 1; } to { opacity: 0.62; } }
 .convo-live-time { flex: none; color: var(--term-fg-way); font-size: var(--fs-note); line-height: var(--lh-note); font-variant-numeric: tabular-nums; }
 .convo-spin {
   display: inline-block; width: 11px; height: 11px; margin-right: 6px; vertical-align: -1px; border-radius: 50%;
@@ -2405,7 +2405,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 @keyframes convo-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
   /* (Kept against app.css's stop to all animation: a fade in place moves nothing, and without it nothing says it runs.) */
-  .convo-shimmer { animation: convo-pulse 1.2s ease-in-out infinite alternate !important; background: none; color: var(--term-fg-2); }
+  .convo-shimmer { animation: convo-pulse 1.2s ease-in-out infinite alternate !important; background: none; color: var(--term-fg); }
   .convo-shimmer:not([data-run]) { animation-play-state: paused !important; }
   .convo-spin { animation: none; }
   .convo-chev-box, .convo-chev-box > .convo-chev { transition: none; }

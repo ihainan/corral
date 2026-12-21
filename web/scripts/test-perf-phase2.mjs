@@ -5,11 +5,11 @@
 // 2. sameJsonValue: zero-allocation structural equality on conversation polling
 //    payloads (order-independent object keys) and JSON edge cases.
 // 3. P1-1 & P1-2 async out-of-order regression tests for TerminalInfoCoordinator
-//    (loadInfo vs rename / sharedFeed race, and live WS tmux meta vs unrelated
-//    push / pre-switch poll rollback) + chatTarget live tmux precedence.
-// 4. Static contracts for Terminal.tsx (shared useSessionsFeed + coordinator),
-//    conversation.ts (no redundant sort / JSON.stringify equality), and
-//    terminal.css (.convo-shimmer compositor-only opacity pulse >= 0.72).
+//    (loadInfo vs rename / sharedFeed race, foreground input-ack pending race,
+//    and WS reconnecting / scan_seq precedence) + selectTerminalChatMeta.
+// 4. Static contracts for Terminal.tsx (shared useSessionsFeed + coordinator +
+//    wsTmuxLive separation), conversation.ts (no redundant sort / JSON.stringify
+//    equality), and terminal.css (.convo-shimmer compositor-only opacity pulse).
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -50,7 +50,22 @@ async function loadConversationHelpers() {
 }
 
 const { mergeConvoEntries, sameJsonValue } = await loadConversationHelpers()
-const { createTerminalInfoCoordinator } = await import(transpileToDataUrl(readSrc('../src/terminal/accessHint.ts')))
+const {
+  createTerminalInfoCoordinator,
+  isSameTmuxIdentity,
+  preferTmuxMeta,
+  selectTerminalChatMeta,
+} = await import(transpileToDataUrl(readSrc('../src/terminal/accessHint.ts')))
+const sendTextUrl = transpileToDataUrl(readSrc('../src/terminal/sendText.ts'))
+const {
+  createMuxForegroundFreshness,
+  isMuxForegroundFresh,
+  onMuxHello,
+  onMuxSummary,
+  onMuxTriggerInput,
+} = await import(
+  transpileToDataUrl(readSrc('../src/terminal/composerMultiline.ts').replace(/from\s+['"]\.\/sendText['"]/, `from '${sendTextUrl}'`)),
+)
 const readsLogStub = `data:text/javascript;base64,${Buffer.from(
   `export const readsLog = (name) => !!name && /^(claude|codex|opencode|agy|antigravity|devin|pi(?:[-_]|$))/i.test(name.trim());`,
 ).toString('base64')}`
@@ -323,17 +338,17 @@ function deferred() {
   return { promise, resolve }
 }
 
-function makeSessionSeqHarness() {
+function makeSessionSeqHarness(defaultInstance = 'gw-1') {
   let reqSeq = 0
   let lastAppliedReqId = 0
-  let sharedFeed = { sessions: null, reqId: 0 }
+  let sharedFeed = { sessions: null, reqId: 0, instance: null }
   return {
     beginSessionsFetch: () => ++reqSeq,
     currentSessionsReqSeq: () => reqSeq,
-    noteSessions(list, reqId) {
+    noteSessions(list, reqId, instance = defaultInstance) {
       if (reqId < lastAppliedReqId) return false
       lastAppliedReqId = reqId
-      sharedFeed = { sessions: [...list], reqId }
+      sharedFeed = { sessions: [...list], reqId, instance }
       return true
     },
     pushOtherSessionUpdate(otherId, patch) {
@@ -341,6 +356,7 @@ function makeSessionSeqHarness() {
       // mutated session object, keeping unchanged session object references and reqId.
       sharedFeed = {
         reqId: sharedFeed.reqId,
+        instance: sharedFeed.instance,
         sessions: sharedFeed.sessions.map((x) => (x.id === otherId ? { ...x, ...patch } : x)),
       }
       return sharedFeed
@@ -379,7 +395,7 @@ function choiceOf(s) {
     loadInfoNoteCalls++
     const accepted = h.noteSessions(list, reqIdA)
     const s = list.find((x) => x.id === 's1')
-    const nextS = coord.acceptLoadInfo(seqA, reqIdA, accepted, s, { fresh: false, meta: null })
+    const nextS = coord.acceptLoadInfo(seqA, reqIdA, accepted, s, { live: false, meta: null, instance: 'gw-1' }, 'gw-1')
     if (!nextS) return false
     info = nextS
     local.set('corral.sessHost.s1', String(nextS.host_id))
@@ -398,10 +414,12 @@ function choiceOf(s) {
   const reqIdB = h.beginSessionsFetch() // 2
   const sB = { id: 's1', host_id: 10, mux_session: 'renamed-work', persistence: 'tmux', viewers: 3 }
   assert.equal(h.noteSessions([sB], reqIdB), true)
-  const appliedB = coord.acceptSharedFeed(h.getFeed().reqId, h.getFeed().sessions.find((x) => x.id === 's1'), {
-    fresh: false,
-    meta: null,
-  })
+  const appliedB = coord.acceptSharedFeed(
+    h.getFeed().reqId,
+    h.getFeed().sessions.find((x) => x.id === 's1'),
+    { live: false, meta: null, instance: 'gw-1' },
+    h.getFeed().instance,
+  )
   assert.ok(appliedB, 'post-rename shared feed B must apply')
   info = appliedB
   local.set('corral.sessHost.s1', String(appliedB.host_id))
@@ -432,7 +450,7 @@ function choiceOf(s) {
     if (!coord.canAcceptFetch(seqA)) return false
     const accepted = h.noteSessions(list, reqIdA)
     const s = list.find((x) => x.id === 's1')
-    const nextS = coord.acceptLoadInfo(seqA, reqIdA, accepted, s, { fresh: false, meta: null })
+    const nextS = coord.acceptLoadInfo(seqA, reqIdA, accepted, s, { live: false, meta: null, instance: 'gw-1' }, 'gw-1')
     if (!nextS) return false
     info = nextS
     local.set('corral.sessHost.s1', String(nextS.host_id))
@@ -444,10 +462,12 @@ function choiceOf(s) {
   const reqIdB = h.beginSessionsFetch() // 2
   const sB = { id: 's1', host_id: 10, mux_session: 'fresh-name', persistence: 'tmux', viewers: 4 }
   assert.equal(h.noteSessions([sB], reqIdB), true)
-  const appliedB = coord.acceptSharedFeed(h.getFeed().reqId, h.getFeed().sessions.find((x) => x.id === 's1'), {
-    fresh: false,
-    meta: null,
-  })
+  const appliedB = coord.acceptSharedFeed(
+    h.getFeed().reqId,
+    h.getFeed().sessions.find((x) => x.id === 's1'),
+    { live: false, meta: null, instance: 'gw-1' },
+    h.getFeed().instance,
+  )
   assert.ok(appliedB)
   info = appliedB
   local.set('corral.sessHost.s1', String(appliedB.host_id))
@@ -479,14 +499,20 @@ function choiceOf(s) {
     workspaces: [{ agents: [{ pane_id: '%1', agent: 'claude', status: 'working' }, { pane_id: '%2', agent: 'codex', status: 'working' }] }],
   }
 
-  let liveTmux = { fresh: false, meta: null }
+  let liveTmux = { live: false, meta: null, instance: 'gw-1' }
+  let connected = true
   let info = null
   const computeChatTarget = () =>
     findTerminalChatTarget({
       sessionId: 's1',
       ended: false,
       herdr: null,
-      meta: liveTmux.fresh && liveTmux.meta ? liveTmux.meta : info?.meta,
+      meta: selectTerminalChatMeta({
+        connected,
+        liveTmux,
+        infoMeta: info?.meta,
+        feedInstance: h.getFeed().instance,
+      }),
     })
 
   // Step 1: shared poll reqId=1 delivers %1 for s1 alongside s2.
@@ -494,7 +520,7 @@ function choiceOf(s) {
   const s1Initial = { id: 's1', host_id: 10, persistence: 'tmux', mux_session: 'dev', viewers: 1, meta: tmuxPane1 }
   const s2Initial = { id: 's2', host_id: 11, persistence: 'tmux', mux_session: 'other', viewers: 1 }
   assert.equal(h.noteSessions([s1Initial, s2Initial], reqId1), true)
-  info = coord.acceptSharedFeed(h.getFeed().reqId, h.getFeed().sessions.find((x) => x.id === 's1'), liveTmux)
+  info = coord.acceptSharedFeed(h.getFeed().reqId, h.getFeed().sessions.find((x) => x.id === 's1'), liveTmux, h.getFeed().instance)
   assert.equal(info?.meta?.focused_pane, '%1')
   assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%1' })
 
@@ -506,7 +532,7 @@ function choiceOf(s) {
   const reqId3 = h.beginSessionsFetch() // 3
 
   // Step 3: WS onMeta switches active tmux pane to %2 while currentSessionsReqSeq() === 3.
-  liveTmux = { fresh: true, meta: tmuxPane2 }
+  liveTmux = { live: true, meta: tmuxPane2, instance: 'gw-1' }
   coord.onTmuxMeta(h.currentSessionsReqSeq())
   info = { ...info, meta: tmuxPane2 }
   assert.equal(info.meta.focused_pane, '%2')
@@ -517,7 +543,7 @@ function choiceOf(s) {
   const s1AfterOtherPush = pushedFeed.sessions.find((x) => x.id === 's1')
   assert.equal(s1AfterOtherPush, s1Initial, 'unrelated session push keeps s1 object reference unchanged')
   assert.equal(
-    coord.acceptSharedFeed(pushedFeed.reqId, s1AfterOtherPush, liveTmux),
+    coord.acceptSharedFeed(pushedFeed.reqId, s1AfterOtherPush, liveTmux, pushedFeed.instance),
     null,
     'unchanged s1 reference from unrelated session push must be skipped',
   )
@@ -528,7 +554,12 @@ function choiceOf(s) {
   poll2.resolve([{ id: 's1', host_id: 10, persistence: 'tmux', mux_session: 'dev', viewers: 2, meta: tmuxPane1 }, s2Initial])
   const list2 = await poll2.promise
   assert.equal(h.noteSessions(list2, reqId2), true)
-  const merged2 = coord.acceptSharedFeed(h.getFeed().reqId, h.getFeed().sessions.find((x) => x.id === 's1'), liveTmux)
+  const merged2 = coord.acceptSharedFeed(
+    h.getFeed().reqId,
+    h.getFeed().sessions.find((x) => x.id === 's1'),
+    liveTmux,
+    h.getFeed().instance,
+  )
   assert.ok(merged2, 'newer poll reqId=2 should still update non-meta fields like viewers')
   info = merged2
   assert.equal(info.viewers, 2, 'non-meta fields from reqId=2 must still apply')
@@ -539,22 +570,22 @@ function choiceOf(s) {
   load3.resolve([{ id: 's1', host_id: 10, persistence: 'tmux', mux_session: 'dev', viewers: 3, meta: tmuxPane1 }, s2Initial])
   const list3 = await load3.promise
   const accepted3 = h.noteSessions(list3, reqId3)
-  const merged3 = coord.acceptLoadInfo(seq3, reqId3, accepted3, list3.find((x) => x.id === 's1'), liveTmux)
+  const merged3 = coord.acceptLoadInfo(seq3, reqId3, accepted3, list3.find((x) => x.id === 's1'), liveTmux, 'gw-1')
   assert.ok(merged3)
   info = merged3
   assert.equal(info.viewers, 3)
   assert.equal(info.meta.focused_pane, '%2', 'pre-switch loadInfo reqId=3 must preserve live WS tmux %2')
   assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' })
 
-  // Step 7: chatTarget still prefers fresh live tmuxMeta even if info.meta held an older pane.
+  // Step 7: chatTarget still prefers live tmuxMeta even if info.meta held an older pane.
   info = { ...info, meta: tmuxPane1 }
-  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' }, 'chatTarget must prefer fresh live tmuxMeta')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' }, 'chatTarget must prefer live tmuxMeta')
 
   // Step 8: fallback clears tmux watermark and invalidates pre-fallback loadInfo; post-fallback loadInfo applies.
   const preFbSeq = coord.beginFetch()
   const preFbReqId = h.beginSessionsFetch() // 4
   coord.onFallback(h.currentSessionsReqSeq())
-  liveTmux = { fresh: false, meta: null }
+  liveTmux = { live: false, meta: null, instance: 'gw-1' }
   assert.equal(coord.state().tmuxMetaReqId, 0)
   assert.equal(coord.state().lastFeedSession, null)
   assert.equal(coord.canAcceptFetch(preFbSeq), false, 'pre-fallback loadInfo must be invalidated')
@@ -562,9 +593,9 @@ function choiceOf(s) {
   const postFbReqId = h.beginSessionsFetch() // 5
   const plainS = { id: 's1', host_id: 10, persistence: 'none', no_mux: true, viewers: 1 }
   assert.equal(h.noteSessions([plainS], postFbReqId), true)
-  const appliedPostFb = coord.acceptLoadInfo(postFbSeq, postFbReqId, true, plainS, liveTmux)
+  const appliedPostFb = coord.acceptLoadInfo(postFbSeq, postFbReqId, true, plainS, liveTmux, 'gw-1')
   assert.equal(appliedPostFb?.persistence, 'none')
-  assert.equal(coord.acceptLoadInfo(preFbSeq, preFbReqId, false, s1Initial, liveTmux), null)
+  assert.equal(coord.acceptLoadInfo(preFbSeq, preFbReqId, false, s1Initial, liveTmux, 'gw-1'), null)
 }
 
 // 3d. Real-time push on THIS session at the same sharedFeed.reqId right after loadInfo() succeeds.
@@ -573,19 +604,20 @@ function choiceOf(s) {
   const coord = createTerminalInfoCoordinator(h.currentSessionsReqSeq())
   const seq1 = coord.beginFetch()
   const reqId1 = h.beginSessionsFetch() // 1
-  const s1 = { id: 's1', host_id: 10, persistence: 'tmux', mux_session: 'dev', state: 'connected', viewers: 1 }
-  const s2 = { id: 's2', host_id: 11, persistence: 'tmux', mux_session: 'other', state: 'connected', viewers: 1 }
+  const s1 = { id: 's1', host_id: 10, persistence: 'tmux', mux_session: 'dev', state: 'running', viewers: 1 }
+  const s2 = { id: 's2', host_id: 11, persistence: 'tmux', mux_session: 'other', state: 'running', viewers: 1 }
 
   const accepted = h.noteSessions([s1, s2], reqId1)
   assert.equal(accepted, true)
-  const fromLoad = coord.acceptLoadInfo(seq1, reqId1, accepted, s1, { fresh: false, meta: null })
-  assert.equal(fromLoad?.state, 'connected')
+  const fromLoad = coord.acceptLoadInfo(seq1, reqId1, accepted, s1, { live: false, meta: null, instance: 'gw-1' }, 'gw-1')
+  assert.equal(fromLoad?.state, 'running')
   assert.equal(coord.state().minFeedReqId, 0, 'acceptLoadInfo must not raise minFeedReqId above initial barrier')
 
   const fromFeedInit = coord.acceptSharedFeed(
     h.getFeed().reqId,
     h.getFeed().sessions.find((x) => x.id === 's1'),
-    { fresh: false, meta: null },
+    { live: false, meta: null, instance: 'gw-1' },
+    h.getFeed().instance,
   )
   assert.equal(fromFeedInit, s1)
 
@@ -594,10 +626,12 @@ function choiceOf(s) {
   assert.equal(afterOtherPush.reqId, reqId1)
   assert.equal(afterOtherPush.sessions.find((x) => x.id === 's1'), s1)
   assert.equal(
-    coord.acceptSharedFeed(afterOtherPush.reqId, afterOtherPush.sessions.find((x) => x.id === 's1'), {
-      fresh: false,
-      meta: null,
-    }),
+    coord.acceptSharedFeed(
+      afterOtherPush.reqId,
+      afterOtherPush.sessions.find((x) => x.id === 's1'),
+      { live: false, meta: null, instance: 'gw-1' },
+      afterOtherPush.instance,
+    ),
     null,
     'push on another session at same reqId must return null when s1 reference is unchanged',
   )
@@ -605,13 +639,241 @@ function choiceOf(s) {
   // Real-time push on THIS session s1 at the SAME reqId=1 -> must be accepted.
   const afterSelfPush = h.pushOtherSessionUpdate('s1', { state: 'reconnecting', reconnect_attempt: 1 })
   assert.equal(afterSelfPush.reqId, reqId1)
-  const merged = coord.acceptSharedFeed(afterSelfPush.reqId, afterSelfPush.sessions.find((x) => x.id === 's1'), {
-    fresh: false,
-    meta: null,
-  })
+  const merged = coord.acceptSharedFeed(
+    afterSelfPush.reqId,
+    afterSelfPush.sessions.find((x) => x.id === 's1'),
+    { live: false, meta: null, instance: 'gw-1' },
+    afterSelfPush.instance,
+  )
   assert.ok(merged, 'real-time push on THIS session at same reqId after loadInfo must be accepted')
   assert.equal(merged.state, 'reconnecting')
   assert.equal(merged.reconnect_attempt, 1)
+}
+
+// 3e. Round-2 P1-1: Real foreground input-ack state machine (composerMultiline) —
+//     while foreground input ack is pending (isMuxForegroundFresh === false),
+//     wsTmuxLive stays true and protects WS pane %2 from pre-switch poll/loadInfo/self-push %1.
+{
+  const h = makeSessionSeqHarness('gw-1')
+  const coord = createTerminalInfoCoordinator(h.currentSessionsReqSeq())
+  const makeTmuxMeta = (pane, agent, scanSeq, fgInputSeq) => ({
+    t: 'tmux',
+    server_pid: '4242',
+    session_id: '$1',
+    focused_pane: pane,
+    focused_agent: agent,
+    scan_seq: scanSeq,
+    fg_input_seq: fgInputSeq,
+    workspaces: [
+      {
+        agents: [
+          { pane_id: '%1', agent: 'claude', status: 'working' },
+          { pane_id: '%2', agent: 'codex', status: 'working' },
+        ],
+      },
+    ],
+  })
+
+  const meta1 = makeTmuxMeta('%1', 'claude', 1, 1)
+  const meta2Unacked = makeTmuxMeta('%2', 'codex', 2, 1)
+
+  let fgState = createMuxForegroundFreshness()
+  fgState = onMuxHello(1)
+  let wsTmuxLive = false
+  let tmuxMeta = null
+  let info = { id: 's1', host_id: 10, state: 'running', persistence: 'tmux', mux_session: 'dev', viewers: 1, meta: meta1 }
+
+  const liveSnapshot = () => ({ live: wsTmuxLive, meta: tmuxMeta, instance: 'gw-1' })
+  const computeChatTarget = () =>
+    findTerminalChatTarget({
+      sessionId: 's1',
+      ended: false,
+      herdr: null,
+      meta: selectTerminalChatMeta({
+        connected: true,
+        liveTmux: liveSnapshot(),
+        infoMeta: info?.meta,
+        feedInstance: h.getFeed().instance,
+      }),
+    })
+
+  // Step 1: initial shared feed & WS both report %1 (scan_seq=1, fg_input_seq=1).
+  const req1 = h.beginSessionsFetch() // 1
+  assert.equal(h.noteSessions([info], req1, 'gw-1'), true)
+  info = coord.acceptSharedFeed(h.getFeed().reqId, h.getFeed().sessions[0], liveSnapshot(), h.getFeed().instance)
+  fgState = onMuxSummary(fgState, meta1)
+  assert.equal(isMuxForegroundFresh(fgState), true, 'initial summary matching helloInputSeq is fg-fresh')
+  tmuxMeta = meta1
+  wsTmuxLive = true
+  coord.onTmuxMeta(h.currentSessionsReqSeq())
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%1' })
+
+  // Step 2: poll (reqId=2) and loadInfo (reqId=3) start BEFORE pane switch.
+  const pollReqId = h.beginSessionsFetch() // 2
+  const loadSeq = coord.beginFetch()
+  const loadReqId = h.beginSessionsFetch() // 3
+
+  // Step 3: user switches to %2 and presses Enter -> fg freshness becomes false,
+  //         WS delivers %2 with scan_seq=2, fg_input_seq=1 (still unacked for input seq 2).
+  fgState = onMuxTriggerInput(fgState)
+  fgState = onMuxSummary(fgState, meta2Unacked)
+  assert.equal(
+    isMuxForegroundFresh(fgState),
+    false,
+    'foreground input-ack must remain false until summary covers requiredInputSeq',
+  )
+  tmuxMeta = meta2Unacked
+  wsTmuxLive = true
+  coord.onTmuxMeta(h.currentSessionsReqSeq())
+  info = { ...info, meta: meta2Unacked }
+  assert.equal(info.meta.focused_pane, '%2')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' })
+
+  // Step 4: pre-switch shared poll (reqId=2) resolves with stale %1 (scan_seq=1).
+  assert.equal(
+    h.noteSessions([{ id: 's1', host_id: 10, state: 'running', persistence: 'tmux', mux_session: 'dev', viewers: 2, meta: meta1 }], pollReqId, 'gw-1'),
+    true,
+  )
+  const afterPoll = coord.acceptSharedFeed(h.getFeed().reqId, h.getFeed().sessions[0], liveSnapshot(), h.getFeed().instance)
+  assert.ok(afterPoll)
+  info = afterPoll
+  assert.equal(info.viewers, 2)
+  assert.equal(info.meta.focused_pane, '%2', 'pre-switch poll must NOT roll back %2 while fg input ack is pending')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' }, 'chatTarget must stay %2 while fg input ack is pending')
+
+  // Step 5: pre-switch loadInfo (reqId=3) resolves with stale %1 (scan_seq=1).
+  const loadList = [{ id: 's1', host_id: 10, state: 'running', persistence: 'tmux', mux_session: 'dev', viewers: 3, meta: meta1 }]
+  const loadAccepted = h.noteSessions(loadList, loadReqId, 'gw-1')
+  const afterLoad = coord.acceptLoadInfo(loadSeq, loadReqId, loadAccepted, loadList[0], liveSnapshot(), 'gw-1')
+  assert.ok(afterLoad)
+  info = afterLoad
+  assert.equal(info.viewers, 3)
+  assert.equal(info.meta.focused_pane, '%2', 'pre-switch loadInfo must NOT roll back %2 while fg input ack is pending')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' })
+
+  // Step 6: self session state push at same reqId=3 also keeps %2.
+  const pushedSelf = h.pushOtherSessionUpdate('s1', { state: 'reconnecting', reconnect_attempt: 1 })
+  const afterSelf = coord.acceptSharedFeed(pushedSelf.reqId, pushedSelf.sessions[0], liveSnapshot(), pushedSelf.instance)
+  assert.ok(afterSelf)
+  info = afterSelf
+  assert.equal(info.state, 'reconnecting')
+  assert.equal(info.meta.focused_pane, '%2', 'self push with stale meta must NOT roll back %2 while fg input ack is pending')
+  assert.deepEqual(computeChatTarget(), { s: 's1', pane: '%2' })
+}
+
+// 3f. Round-2 P1-2: WebSocket reconnecting while HTTP sharedFeed advances +
+//     same-instance higher scan_seq while connected + cross-instance guard.
+{
+  const h = makeSessionSeqHarness('gw-1')
+  const coord = createTerminalInfoCoordinator(h.currentSessionsReqSeq())
+  const makeTmuxMeta = (pane, agent, scanSeq) => ({
+    t: 'tmux',
+    server_pid: '7777',
+    session_id: '$2',
+    focused_pane: pane,
+    focused_agent: agent,
+    scan_seq: scanSeq,
+    workspaces: [
+      {
+        agents: [
+          { pane_id: '%1', agent: 'claude', status: 'working' },
+          { pane_id: '%2', agent: 'codex', status: 'working' },
+          { pane_id: '%3', agent: 'claude', status: 'working' },
+        ],
+      },
+    ],
+  })
+
+  const meta1 = makeTmuxMeta('%1', 'claude', 1)
+  const meta2 = makeTmuxMeta('%2', 'codex', 2)
+  const meta3 = makeTmuxMeta('%3', 'claude', 3)
+
+  let status = 'open'
+  let wsTmuxLive = true
+  let tmuxMeta = meta1
+  let wsInstance = 'gw-1'
+  let info = { id: 's1', host_id: 10, state: 'running', persistence: 'tmux', mux_session: 'dev', viewers: 1, meta: meta1 }
+
+  const req1 = h.beginSessionsFetch() // 1
+  assert.equal(h.noteSessions([info], req1, 'gw-1'), true)
+  info = coord.acceptSharedFeed(
+    h.getFeed().reqId,
+    h.getFeed().sessions[0],
+    { live: wsTmuxLive, meta: tmuxMeta, instance: wsInstance },
+    h.getFeed().instance,
+  )
+  coord.onTmuxMeta(h.currentSessionsReqSeq())
+
+  // WS disconnects -> enters 'reconnecting': clear wsTmuxLive and coordinator live watermark.
+  status = 'reconnecting'
+  wsTmuxLive = false
+  coord.clearLiveTmux()
+  assert.equal(coord.state().tmuxMetaReqId, 0)
+  assert.equal(coord.state().lastFeedSession, null)
+
+  // HTTP sharedFeed (reqId=2, then reqId=3) advances to %2 (scan_seq=2) while WS is reconnecting.
+  h.beginSessionsFetch() // 2
+  const req3 = h.beginSessionsFetch() // 3
+  const s2 = { id: 's1', host_id: 10, state: 'running', persistence: 'tmux', mux_session: 'dev', viewers: 1, meta: meta2 }
+  assert.equal(h.noteSessions([s2], req3, 'gw-1'), true)
+  const appliedWhileReconnecting = coord.acceptSharedFeed(
+    h.getFeed().reqId,
+    h.getFeed().sessions[0],
+    { live: wsTmuxLive, meta: tmuxMeta, instance: wsInstance },
+    h.getFeed().instance,
+  )
+  assert.ok(appliedWhileReconnecting)
+  info = appliedWhileReconnecting
+  assert.equal(info.meta.focused_pane, '%2', 'HTTP sharedFeed must advance info.meta to %2 while WS is reconnecting')
+
+  const selectedDisconnected = selectTerminalChatMeta({
+    connected: status === 'open',
+    liveTmux: { live: wsTmuxLive, meta: tmuxMeta, instance: wsInstance },
+    infoMeta: info.meta,
+    feedInstance: h.getFeed().instance,
+  })
+  assert.equal(selectedDisconnected?.focused_pane, '%2', 'selectTerminalChatMeta must return HTTP %2 when disconnected')
+  assert.deepEqual(
+    findTerminalChatTarget({ sessionId: 's1', ended: false, herdr: null, meta: selectedDisconnected }),
+    { s: 's1', pane: '%2' },
+    'chatTarget must advance to %2 while WS is reconnecting',
+  )
+
+  // Even while connected: true and wsTmuxLive: true (holding scan_seq=1 %1),
+  // a same-instance HTTP summary with strictly higher scan_seq=3 (%3) wins!
+  status = 'open'
+  wsTmuxLive = true
+  tmuxMeta = meta1
+  coord.onTmuxMeta(h.currentSessionsReqSeq())
+  assert.equal(
+    preferTmuxMeta({ live: true, meta: meta1, instance: 'gw-1' }, meta3, 'gw-1', true)?.focused_pane,
+    '%3',
+    'preferTmuxMeta must adopt strictly higher same-instance scan_seq',
+  )
+  const selectedHigherScan = selectTerminalChatMeta({
+    connected: true,
+    liveTmux: { live: true, meta: meta1, instance: 'gw-1' },
+    infoMeta: meta3,
+    feedInstance: 'gw-1',
+  })
+  assert.equal(selectedHigherScan?.focused_pane, '%3', 'selectTerminalChatMeta must adopt strictly higher same-instance scan_seq')
+  assert.deepEqual(
+    findTerminalChatTarget({ sessionId: 's1', ended: false, herdr: null, meta: selectedHigherScan }),
+    { s: 's1', pane: '%3' },
+  )
+
+  // Cross-instance guard: different gateway instances do not compare scan_seq across restarts.
+  assert.equal(isSameTmuxIdentity(meta3, meta1, 'gw-1', 'gw-2'), false)
+  assert.equal(
+    preferTmuxMeta({ live: true, meta: meta3, instance: 'gw-1' }, meta1, 'gw-2', false)?.focused_pane,
+    '%1',
+    'newer HTTP response from restarted gateway instance must not be blocked by old instance scan_seq',
+  )
+  assert.equal(
+    preferTmuxMeta({ live: true, meta: meta3, instance: 'gw-1' }, meta1, 'gw-2', true)?.focused_pane,
+    '%3',
+    'pre-watermark response from different instance stays protected when protectByReqSeq is true',
+  )
 }
 
 // --- 4. Source & style contract checks ---
@@ -639,8 +901,13 @@ function choiceOf(s) {
   )
   assert.match(
     termSrc,
-    /useEffect\(\(\)\s*=>\s*\{\s*infoSyncRef\.current\?\.resetForSession\(currentSessionsReqSeq\(\)\)\s*\},\s*\[id\]\)/,
-    'Terminal.tsx must reset infoSyncRef on id change',
+    /useEffect\(\(\)\s*=>\s*\{\s*wsTmuxLiveRef\.current\s*=\s*false\s*setWsTmuxLive\(false\)\s*infoSyncRef\.current\?\.resetForSession\(currentSessionsReqSeq\(\)\)\s*\},\s*\[id\]\)/,
+    'Terminal.tsx must reset wsTmuxLive and infoSyncRef on id change',
+  )
+  assert.match(
+    termSrc,
+    /onStatus:\s*\(st\)\s*=>\s*\{\s*if\s*\(st\s*!==\s*'open'\)\s*\{\s*wsTmuxLiveRef\.current\s*=\s*false\s*setWsTmuxLive\(false\)\s*infoSyncRef\.current\?\.clearLiveTmux\(\)\s*\}\s*setStatus\(st\)\s*\}/,
+    'Terminal.tsx onStatus must clear wsTmuxLive and coordinator live tmux state whenever status !== open',
   )
   assert.match(
     termSrc,
@@ -649,8 +916,13 @@ function choiceOf(s) {
   )
   assert.match(
     termSrc,
-    /if\s*\(m\.t\s*===\s*'tmux'\)\s*\{[\s\S]*?infoSyncRef\.current\?\.onTmuxMeta\(currentSessionsReqSeq\(\)\)/,
-    'Terminal.tsx must record WS tmux watermark via infoSyncRef.onTmuxMeta',
+    /if\s*\(m\.t\s*===\s*'tmux'\)\s*\{[\s\S]*?wsTmuxLiveRef\.current\s*=\s*live[\s\S]*?infoSyncRef\.current\?\.onTmuxMeta\(currentSessionsReqSeq\(\)\)/,
+    'Terminal.tsx must separate wsTmuxLive from tmuxFresh and record WS tmux watermark via infoSyncRef.onTmuxMeta',
+  )
+  assert.match(
+    termSrc,
+    /onHello:[\s\S]*?wsTmuxLiveRef\.current\s*=\s*false[\s\S]*?infoSyncRef\.current\?\.clearLiveTmux\(\)[\s\S]*?setWsTmuxLive\(false\)/,
+    'Terminal.tsx onHello must reset wsTmuxLive and coordinator live tmux state',
   )
   assert.match(
     termSrc,
@@ -669,18 +941,18 @@ function choiceOf(s) {
   )
   assert.match(
     termSrc,
-    /const\s+accepted\s*=\s*noteSessions\(list,\s*at,\s*\{\s*reqId,\s*fetchedAt,\s*instance,\s*signedIn:\s*gen\s*\}\)[\s\S]*?coord\.acceptLoadInfo\(seq,\s*reqId,\s*accepted,\s*s,/,
-    'Terminal.tsx loadInfo must gate setInfo/local cache on noteSessions acceptance and coordinator',
+    /const\s+accepted\s*=\s*noteSessions\(list,\s*at,\s*\{\s*reqId,\s*fetchedAt,\s*instance,\s*signedIn:\s*gen\s*\}\)[\s\S]*?coord\.acceptLoadInfo\(\s*seq,\s*reqId,\s*accepted,\s*s,\s*\{\s*live:\s*wsTmuxLiveRef\.current,\s*meta:\s*tmuxMetaRef\.current,\s*instance:\s*helloInstance\.current,?\s*\},\s*instance,?\s*\)/,
+    'Terminal.tsx loadInfo must gate setInfo/local cache on noteSessions acceptance and coordinator with wsTmuxLive + instance',
   )
   assert.match(
     termSrc,
-    /infoSyncRef\.current\?\.acceptSharedFeed\(sharedFeed\.reqId,\s*s,[\s\S]*?\[sharedFeed\.sessions,\s*sharedFeed\.reqId,\s*id,\s*watch\]/,
-    'Terminal.tsx sharedFeed sync must gate via infoSyncRef.acceptSharedFeed',
+    /infoSyncRef\.current\?\.acceptSharedFeed\(\s*sharedFeed\.reqId,\s*s,\s*\{\s*live:\s*wsTmuxLiveRef\.current,\s*meta:\s*tmuxMetaRef\.current,\s*instance:\s*helloInstance\.current,?\s*\},\s*sharedFeed\.instance,?\s*\)[\s\S]*?\[sharedFeed\.sessions,\s*sharedFeed\.reqId,\s*sharedFeed\.instance,\s*id,\s*watch\]/,
+    'Terminal.tsx sharedFeed sync must gate via infoSyncRef.acceptSharedFeed with wsTmuxLive + sharedFeed.instance',
   )
   assert.match(
     termSrc,
-    /findTerminalChatTarget\(\{\s*sessionId:\s*id,\s*ended,\s*herdr,\s*meta:\s*tmuxFresh\s*&&\s*tmuxMeta\s*\?\s*tmuxMeta\s*:\s*info\?\.meta\s*\}\),\s*\[id,\s*ended,\s*herdr,\s*tmuxFresh,\s*tmuxMeta,\s*info\?\.meta\]/,
-    'Terminal.tsx chatTarget must prefer live tmuxFresh && tmuxMeta',
+    /findTerminalChatTarget\(\{\s*sessionId:\s*id,\s*ended,\s*herdr,\s*meta:\s*selectTerminalChatMeta\(\{\s*connected:\s*status\s*===\s*'open',\s*liveTmux:\s*\{\s*live:\s*wsTmuxLive,\s*meta:\s*tmuxMeta,\s*instance:\s*helloInstance\.current\s*\},\s*infoMeta:\s*info\?\.meta,\s*feedInstance:\s*sharedFeed\.instance,?\s*\}\),?\s*\}\),\s*\[id,\s*ended,\s*herdr,\s*status,\s*wsTmuxLive,\s*tmuxMeta,\s*sharedFeed\.instance,\s*info\?\.meta\]/,
+    'Terminal.tsx chatTarget must select meta via selectTerminalChatMeta with status === open and wsTmuxLive',
   )
   assert.match(
     termSrc,
@@ -718,6 +990,7 @@ function choiceOf(s) {
   assert.ok(shimmerBlock.length > 0, 'terminal.css must define .convo-shimmer')
   assert.ok(!shimmerBlock.includes('background-clip'), '.convo-shimmer must not use background-clip: text')
   assert.ok(!shimmerBlock.includes('linear-gradient'), '.convo-shimmer must not use linear-gradient')
+  assert.match(shimmerBlock, /color:\s*var\(--term-fg\);/, '.convo-shimmer must use --term-fg for WCAG AA contrast at pulse minimum')
   assert.match(shimmerBlock, /animation:\s*convo-pulse\s+1\.2s/, '.convo-shimmer must use convo-pulse opacity animation')
   assert.match(shimmerBlock, /animation-play-state:\s*paused/, '.convo-shimmer must stay paused until data-run')
   assert.match(
@@ -727,9 +1000,13 @@ function choiceOf(s) {
   )
   assert.ok(!cssSrc.includes('@keyframes convo-shimmer'), 'legacy background-position @keyframes convo-shimmer must be removed')
   assert.match(cssSrc, /\.term-root\.inactive\s+\.convo-shimmer\s*\{\s*animation-play-state:\s*paused\s*!important;\s*\}/)
-  assert.match(cssSrc, /@keyframes\s+convo-pulse\s*\{\s*from\s*\{\s*opacity:\s*1;\s*\}\s*to\s*\{\s*opacity:\s*0\.72;\s*\}\s*\}/)
+  assert.match(cssSrc, /@keyframes\s+convo-pulse\s*\{\s*from\s*\{\s*opacity:\s*1;\s*\}\s*to\s*\{\s*opacity:\s*0\.62;\s*\}\s*\}/)
   assert.match(cssSrc, /@keyframes\s+convo-breathe\s*\{/)
-  assert.match(cssSrc, /@media\s*\(prefers-reduced-motion:\s*reduce\)/)
+  assert.match(
+    cssSrc,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.convo-shimmer\s*\{[^}]*color:\s*var\(--term-fg\);/,
+    'reduced-motion .convo-shimmer must also use --term-fg',
+  )
 }
 
 console.log('test-perf-phase2: all tests passed')

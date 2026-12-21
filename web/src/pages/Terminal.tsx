@@ -82,7 +82,7 @@ import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { readCachedCorrald, subscribeAdminCorraldPolicy, subscribeHostCorrald } from '../corraldApi'
 import { AccessTierBadge } from '../components/AccessTierBadge'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
-import { applySessionFallbackMeta, createTerminalInfoCoordinator, dismissPlainHintHost, installHintSyncSeq, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type TerminalInfoCoordinator } from '../terminal/accessHint'
+import { applySessionFallbackMeta, createTerminalInfoCoordinator, dismissPlainHintHost, installHintSyncSeq, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, selectTerminalChatMeta, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type TerminalInfoCoordinator } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -405,6 +405,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // False from a disconnect until this connection sends a new herdr/tmux summary.
   const [herdrFresh, setHerdrFresh] = useState(true)
   const [tmuxFresh, setTmuxFresh] = useState(false)
+  const [wsTmuxLive, setWsTmuxLive] = useState(false)
   const herdrRef = useRef<HerdrSummary | null>(herdr)
   herdrRef.current = herdr
   const herdrFreshRef = useRef(herdrFresh)
@@ -413,6 +414,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   tmuxMetaRef.current = tmuxMeta
   const tmuxFreshRef = useRef(tmuxFresh)
   tmuxFreshRef.current = tmuxFresh
+  const wsTmuxLiveRef = useRef(wsTmuxLive)
+  wsTmuxLiveRef.current = wsTmuxLive
   const tmuxFgFreshRef = useRef<MuxForegroundFreshness>(createMuxForegroundFreshness())
   const herdrFgFreshRef = useRef<MuxForegroundFreshness>(createMuxForegroundFreshness())
   const claudeFocusedRef = useRef(false)
@@ -725,10 +728,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         if (!coord.canAcceptFetch(seq) || gen !== authGen()) return
         const accepted = noteSessions(list, at, { reqId, fetchedAt, instance, signedIn: gen })
         const s = list.find((x) => x.id === id)
-        const nextS = coord.acceptLoadInfo(seq, reqId, accepted, s, {
-          fresh: tmuxFreshRef.current,
-          meta: tmuxMetaRef.current,
-        })
+        const nextS = coord.acceptLoadInfo(
+          seq,
+          reqId,
+          accepted,
+          s,
+          {
+            live: wsTmuxLiveRef.current,
+            meta: tmuxMetaRef.current,
+            instance: helloInstance.current,
+          },
+          instance,
+        )
         if (!nextS) return
         setInfo(nextS)
         local.set('corral.sessHost.' + id, String(nextS.host_id))
@@ -739,6 +750,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       .catch(() => {})
   }, [id, watch])
   useEffect(() => {
+    wsTmuxLiveRef.current = false
+    setWsTmuxLive(false)
     infoSyncRef.current?.resetForSession(currentSessionsReqSeq())
   }, [id])
   useEffect(() => {
@@ -758,10 +771,16 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   useEffect(() => {
     if (watch || !sharedFeed.sessions) return
     const s = sharedFeed.sessions.find((x) => x.id === id)
-    const nextS = infoSyncRef.current?.acceptSharedFeed(sharedFeed.reqId, s, {
-      fresh: tmuxFreshRef.current,
-      meta: tmuxMetaRef.current,
-    })
+    const nextS = infoSyncRef.current?.acceptSharedFeed(
+      sharedFeed.reqId,
+      s,
+      {
+        live: wsTmuxLiveRef.current,
+        meta: tmuxMetaRef.current,
+        instance: helloInstance.current,
+      },
+      sharedFeed.instance,
+    )
     if (!nextS) return
     const hostVal = String(nextS.host_id)
     if (local.get('corral.sessHost.' + id) !== hostVal) local.set('corral.sessHost.' + id, hostVal)
@@ -800,7 +819,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       }
       return nextS
     })
-  }, [sharedFeed.sessions, sharedFeed.reqId, id, watch])
+  }, [sharedFeed.sessions, sharedFeed.reqId, sharedFeed.instance, id, watch])
   // Sync local session info immediately when renamed from tab menu or terminal menu.
   useEffect(() => {
     if (watch) return
@@ -1313,7 +1332,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           return false // xterm's write buffer is full; resume later from here
         }
       },
-      onStatus: setStatus,
+      onStatus: (st) => {
+        if (st !== 'open') {
+          wsTmuxLiveRef.current = false
+          setWsTmuxLive(false)
+          infoSyncRef.current?.clearLiveTmux()
+        }
+        setStatus(st)
+      },
       onWsHandshakeFailed: setWsProxyHint,
       onEnd: setEnd,
       onHostReconnect: (hr) => {
@@ -1388,12 +1414,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           herdrFreshRef.current = false
           tmuxMetaRef.current = null
           tmuxFreshRef.current = false
+          wsTmuxLiveRef.current = false
           tmuxFgFreshRef.current = createMuxForegroundFreshness()
           herdrFgFreshRef.current = createMuxForegroundFreshness()
           setHerdr(null)
           setHerdrFresh(false)
           setTmuxMeta(null)
           setTmuxFresh(false)
+          setWsTmuxLive(false)
           setInfo((cur) => applySessionFallbackMeta(cur, m))
           local.set('corral.sessOpen.' + id, JSON.stringify({ kind: 'shell' }))
           loadInfoRef.current()
@@ -1404,9 +1432,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           tmuxMetaRef.current = sum
           tmuxFgFreshRef.current = onMuxSummary(tmuxFgFreshRef.current, sum)
           tmuxFreshRef.current = isMuxForegroundFresh(tmuxFgFreshRef.current)
-          infoSyncRef.current?.onTmuxMeta(currentSessionsReqSeq())
+          const live = !sum.lost
+          wsTmuxLiveRef.current = live
+          if (live) infoSyncRef.current?.onTmuxMeta(currentSessionsReqSeq())
+          else infoSyncRef.current?.clearLiveTmux()
           setTmuxMeta(sum)
           setTmuxFresh(tmuxFreshRef.current)
+          setWsTmuxLive(live)
           setInfo((cur) => (cur ? { ...cur, meta: sum } : cur))
           return
         }
@@ -1452,10 +1484,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         settling = true
         herdrFreshRef.current = false
         tmuxFreshRef.current = false
+        wsTmuxLiveRef.current = false
         tmuxFgFreshRef.current = onMuxHello(fgInputSeq)
         herdrFgFreshRef.current = onMuxHello(fgInputSeq)
+        infoSyncRef.current?.clearLiveTmux()
         setHerdrFresh(false)
         setTmuxFresh(false)
+        setWsTmuxLive(false)
         lastSize = { cols: 0, rows: 0 }
         setSized(0)
       },
@@ -1988,6 +2023,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       userSub?.dispose()
       binSub.dispose()
       resizeSub.dispose()
+      wsTmuxLiveRef.current = false
+      infoSyncRef.current?.clearLiveTmux()
       conn.dispose()
       term.dispose()
       termRef.current = null
@@ -3237,8 +3274,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     ...fontItems(),
   ]
   const chatTarget = useMemo(
-    () => findTerminalChatTarget({ sessionId: id, ended, herdr, meta: tmuxFresh && tmuxMeta ? tmuxMeta : info?.meta }),
-    [id, ended, herdr, tmuxFresh, tmuxMeta, info?.meta],
+    () =>
+      findTerminalChatTarget({
+        sessionId: id,
+        ended,
+        herdr,
+        meta: selectTerminalChatMeta({
+          connected: status === 'open',
+          liveTmux: { live: wsTmuxLive, meta: tmuxMeta, instance: helloInstance.current },
+          infoMeta: info?.meta,
+          feedInstance: sharedFeed.instance,
+        }),
+      }),
+    [id, ended, herdr, status, wsTmuxLive, tmuxMeta, sharedFeed.instance, info?.meta],
   )
   const pasteFromClipboard = useCallback(async () => {
     if (watch || ended) return
