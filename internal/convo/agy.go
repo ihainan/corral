@@ -2758,6 +2758,7 @@ var agyTools = map[string]string{
 	"search_web":                 "WebSearch",
 	"read_url_content":           "WebFetch",
 	"web_fetch":                  "WebFetch",
+	"fetch_url":                  "WebFetch",
 	"ask_question":               "AskUserQuestion",
 	"invoke_subagent":            "Agent",
 	"send_message":               "SendMessage",
@@ -2878,7 +2879,7 @@ func agySanitizeMCPPart(s string) string {
 			b.WriteByte('_')
 		}
 	}
-	return strings.Trim(b.String(), "_")
+	return b.String()
 }
 
 func agyFormatMCPArgs(args map[string]any) string {
@@ -4236,26 +4237,32 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, asks []As
 	if name == "" {
 		return "", "", "", nil, false
 	}
-	cwd = strings.TrimSpace(str("Cwd", "cwd", "WorkingDirectory", "working_directory", "DirectoryPath", "SearchDirectory"))
+	cwd = strings.TrimSpace(str("Cwd", "cwd", "WorkingDirectory", "working_directory", "DirectoryPath", "SearchDirectory", "SearchPath", "search_path", "Directory", "directory"))
 	complete = true
 	switch name {
 	case "Bash":
 		cmd = str("CommandLine", "command")
 	case "Read", "Write", "Edit", "MultiEdit":
-		cmd = str("Path", "TargetFile", "AbsolutePath", "file_path", "path")
+		cmd = str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path")
 	case "LS":
-		cmd = str("DirectoryPath", "path")
+		cmd = str("DirectoryPath", "Directory", "directory", "SearchDirectory", "SearchPath", "search_path", "Path", "path")
 	case "Grep":
 		cmd = str("Query", "pattern", "query")
+		if sp := strings.TrimSpace(str("SearchPath", "search_path", "SearchDirectory", "DirectoryPath", "Directory", "directory", "Path", "path")); sp != "" {
+			cwd = sp
+		}
 	case "Glob":
 		cmd = str("Pattern", "pattern")
+		if sp := strings.TrimSpace(str("SearchPath", "search_path", "SearchDirectory", "DirectoryPath", "Directory", "directory", "Path", "path")); sp != "" {
+			cwd = sp
+		}
 	case "WebSearch":
 		cmd = str("query", "Query")
 		if dom := strings.TrimSpace(str("domain", "Domain")); dom != "" && cmd != "" {
 			cmd = cmd + " site:" + dom
 		}
 	case "WebFetch":
-		cmd = str("Url", "url")
+		cmd = str("Url", "url", "URL", "Uri", "uri")
 	case "AskUserQuestion":
 		rawQs, rawOK := agyParseJSONSlice(args, "questions", "Questions")
 		parsedAsks := agyParseAsks(args)
@@ -4346,7 +4353,24 @@ func agyExtractPendingCall(tc agyToolCall) (toolName, cmd, cwd string, asks []As
 		if strings.HasPrefix(name, "mcp__") {
 			cmd = firstNonEmpty(agyFormatMCPArgs(args), name)
 		} else {
-			cmd = str("CommandLine", "command", "Path", "TargetFile", "file_path", "path", "Url", "url", "Prompt", "prompt", "Description", "description", "ScriptPath", "script_path")
+			cmd = str("CommandLine", "command", "Path", "TargetFile", "file_path", "path", "Url", "url", "URL", "BrowserUrl", "browser_url", "WsUrl", "ws_url", "Endpoint", "endpoint", "Target", "target", "Prompt", "prompt", "Description", "description", "ScriptPath", "script_path")
+			if cmd == "" {
+				host := strings.TrimSpace(str("Host", "host"))
+				port := strings.TrimSpace(str("Port", "port"))
+				if port == "" {
+					if p := agyIntArg(args, "Port", "port"); p > 0 {
+						port = strconv.Itoa(p)
+					}
+				}
+				switch {
+				case host != "" && port != "":
+					cmd = host + ":" + port
+				case port != "":
+					cmd = ":" + port
+				case host != "":
+					cmd = host
+				}
+			}
 		}
 	}
 	cleaned := clean(cmd)

@@ -1309,7 +1309,7 @@ func cursorTrustWaitAsk(agent string, lines []string) (waitAsk, bool) {
 		end--
 	}
 	footerIdx := -1
-	for i := end - 1; i >= 0 && end-1-i < 8; i-- {
+	for i := end - 1; i >= 0 && end-1-i < 10; i-- {
 		if strings.TrimSpace(lines[i]) == "" {
 			continue
 		}
@@ -1317,7 +1317,15 @@ func cursorTrustWaitAsk(agent string, lines []string) (waitAsk, bool) {
 			footerIdx = i
 			break
 		}
-		if isHintOrStatus(agent, lines[i]) || convo.IsStatusFooterLine(lines[i]) {
+		if i > 0 {
+			a := strings.TrimSpace(strings.Trim(lines[i-1], " \t│|"))
+			b := strings.TrimSpace(strings.Trim(lines[i], " \t│|"))
+			if a != "" && b != "" && (cursorTrustFooterRe.MatchString(a+" "+b) || cursorTrustFooterRe.MatchString(a+b)) {
+				footerIdx = i - 1
+				break
+			}
+		}
+		if isHintOrStatus(agent, lines[i]) || convo.IsStatusFooterLine(lines[i]) || convo.IsDecorativeLine(lines[i]) {
 			continue
 		}
 		break
@@ -1375,8 +1383,28 @@ func cursorTrustWaitAsk(agent string, lines []string) (waitAsk, bool) {
 		return waitAsk{}, false
 	}
 
-	// Check single and wrapped-pair header lines for an explicit trust question.
+	// Check single and wrapped-pair header lines (soft " " and mid-word hard "")
+	// for an explicit trust question, including agy's "Do you trust the contents
+	// of this project?" and "Do you trust the files in this folder?".
 	for i := len(hdr) - 1; i >= 0; i-- {
+		if cat, canonical, _, ok := convo.MatchAgyDialogHeaderAt(hdr, i); ok && cat == "workspace_trust" {
+			zh := translateQuestionZh(canonical)
+			return waitAsk{
+				kind:       waitKindConfirm,
+				question:   clipWords(canonical, waitQuestionMax),
+				questionZh: clipWords(zh, waitQuestionMax),
+			}, true
+		}
+		if i > 0 {
+			if cat, canonical, span, ok := convo.MatchAgyDialogHeaderAt(hdr, i-1); ok && cat == "workspace_trust" && span == 2 {
+				zh := translateQuestionZh(canonical)
+				return waitAsk{
+					kind:       waitKindConfirm,
+					question:   clipWords(canonical, waitQuestionMax),
+					questionZh: clipWords(zh, waitQuestionMax),
+				}, true
+			}
+		}
 		if reConfirmText.MatchString(hdr[i]) {
 			q := hdr[i]
 			if m := reTrustFolderLine.FindStringSubmatch(q); m != nil {
@@ -1390,14 +1418,15 @@ func cursorTrustWaitAsk(agent string, lines []string) (waitAsk, bool) {
 			}, true
 		}
 		if i > 0 {
-			pair := hdr[i-1] + " " + hdr[i]
-			if reConfirmText.MatchString(pair) && (strings.HasSuffix(hdr[i], "?") || strings.HasSuffix(hdr[i], "？")) {
-				zh := translateQuestionZh(pair)
-				return waitAsk{
-					kind:       waitKindConfirm,
-					question:   clipWords(pair, waitQuestionMax),
-					questionZh: clipWords(zh, waitQuestionMax),
-				}, true
+			for _, pair := range []string{hdr[i-1] + " " + hdr[i], hdr[i-1] + hdr[i]} {
+				if reConfirmText.MatchString(pair) && (strings.HasSuffix(hdr[i], "?") || strings.HasSuffix(hdr[i], "？")) {
+					zh := translateQuestionZh(pair)
+					return waitAsk{
+						kind:       waitKindConfirm,
+						question:   clipWords(pair, waitQuestionMax),
+						questionZh: clipWords(zh, waitQuestionMax),
+					}, true
+				}
 			}
 		}
 	}
@@ -1557,7 +1586,14 @@ func classifyWait(qLines []string, menu []waitChoice) waitKind {
 			break
 		}
 	}
-	if reConfirmText.MatchString(joined) && hasExitOpt && !hasToolApproveHeader {
+	hasAgyTrust := false
+	for i := 0; i < len(qLines); i++ {
+		if cat, _, _, ok := convo.MatchAgyDialogHeaderAt(qLines, i); ok && cat == "workspace_trust" {
+			hasAgyTrust = true
+			break
+		}
+	}
+	if (reConfirmText.MatchString(joined) || hasAgyTrust) && hasExitOpt && !hasToolApproveHeader {
 		return waitKindConfirm
 	}
 	// Check explicit approval options/headers before trust confirmation text so

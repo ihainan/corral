@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -52,8 +53,24 @@ func TestAgyBoxContextDividerAndHasText(t *testing.T) {
 		t.Fatalf("literal draft must report agyBoxHasText=true")
 	}
 
-	// 3. Auxiliary header lines before ">" are supported and do not count as user text on an empty prompt.
-	auxEmpty := strings.Join([]string{
+	// 3. Auxiliary header lines before ">": "⎿ Interrupted" alone is empty,
+	//    while folded draft lines ("↑ N more lines") or attachments ("📎") MUST
+	//    mark agyBoxHasText=true so hidden drafts/media are never overwritten (P0-2).
+	auxNoticeOnly := strings.Join([]string{
+		ctx1m,
+		"  ⎿ Interrupted",
+		">   ",
+		rule,
+	}, "\n")
+	boxAuxNotice, ok := agyBox(auxNoticeOnly)
+	if !ok {
+		t.Fatalf("agyBox(auxNoticeOnly) = false, want true")
+	}
+	if agyBoxHasText(boxAuxNotice) {
+		t.Fatalf("agyBoxHasText(auxNoticeOnly) = true, want false")
+	}
+
+	auxFoldedAttachEmptyPrompt := strings.Join([]string{
 		ctx1m,
 		"  ↑ 3 more lines",
 		"  📎 1 image(s) (12 KB)",
@@ -61,12 +78,12 @@ func TestAgyBoxContextDividerAndHasText(t *testing.T) {
 		">   ",
 		rule,
 	}, "\n")
-	boxAuxEmpty, ok := agyBox(auxEmpty)
+	boxAuxHidden, ok := agyBox(auxFoldedAttachEmptyPrompt)
 	if !ok {
-		t.Fatalf("agyBox(auxEmpty) = false, want true")
+		t.Fatalf("agyBox(auxFoldedAttachEmptyPrompt) = false, want true")
 	}
-	if agyBoxHasText(boxAuxEmpty) {
-		t.Fatalf("agyBoxHasText(auxEmpty) = true, want false")
+	if !agyBoxHasText(boxAuxHidden) {
+		t.Fatalf("agyBoxHasText(auxFoldedAttachEmptyPrompt) = false, want true (P0-2)")
 	}
 
 	auxDraft := strings.Join([]string{
@@ -257,7 +274,7 @@ func TestAgyPhase1GeometricLocatorParity(t *testing.T) {
 				r100,
 				"  ● Agent(research: Worker 1) · Gemini 4 Carbon  Thinking · 2m01s",
 				r100,
-				"  Subagent finished with warnings",
+				"  ⚑ 1 needs you · Alt+[ agents",
 				r100,
 				"auto · Gemini 4 Neon · xhigh",
 			}, "\n"),
@@ -881,5 +898,296 @@ func TestCorraldAgyProactiveFeedbackSurveyVirtualBox(t *testing.T) {
 		if _, ok := agyBoxWithCols(tc.scr, 80); ok {
 			t.Fatalf("corrald agyBoxWithCols matched %s, want false", tc.name)
 		}
+	}
+}
+
+func wrapAgyTextAt(prefix, contIndent, body string, cols int, hard bool) []string {
+	firstW := cols - len([]rune(prefix))
+	contW := cols - len([]rune(contIndent))
+	if firstW < 6 {
+		firstW = 6
+	}
+	if contW < 6 {
+		contW = 6
+	}
+	if hard {
+		rs := []rune(body)
+		var out []string
+		for idx := 0; len(rs) > 0; idx++ {
+			w := firstW
+			ind := prefix
+			if idx > 0 {
+				w = contW
+				ind = contIndent
+			}
+			if len(rs) <= w {
+				out = append(out, ind+string(rs))
+				break
+			}
+			out = append(out, ind+string(rs[:w]))
+			rs = rs[w:]
+		}
+		return out
+	}
+	words := strings.Fields(body)
+	var out []string
+	cur := ""
+	for _, w := range words {
+		lim := firstW
+		ind := prefix
+		if len(out) > 0 {
+			lim = contW
+			ind = contIndent
+		}
+		if cur == "" {
+			cur = w
+			continue
+		}
+		if len([]rune(cur))+1+len([]rune(w)) <= lim {
+			cur += " " + w
+		} else {
+			out = append(out, ind+cur)
+			cur = w
+		}
+	}
+	if cur != "" {
+		ind := prefix
+		if len(out) > 0 {
+			ind = contIndent
+		}
+		out = append(out, ind+cur)
+	}
+	return out
+}
+
+func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
+	widths := []int{36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 57, 58, 59, 60, 80, 120}
+
+	// 1. 36-48, 57-60, 80, 120 col soft & hard wrapped aux headers + expanded attachments.
+	for _, cols := range widths {
+		rule := strings.Repeat("─", cols)
+		for _, hard := range []bool{false, true} {
+			// Interrupted notice wrapped.
+			intLines := wrapAgyTextAt("  ⎿ ", "    ", "Interrupted · What should Antigravity CLI do instead?", cols, hard)
+			scrInt := strings.Join(append(append([]string{rule}, intLines...), "> ", rule, "? for shortcuts"), "\n")
+			box, ok := agyBoxWithCols(scrInt, cols)
+			if !ok || agyBoxHasText(box) || agyBoxChevron(box) != '>' {
+				t.Fatalf("cols=%d hard=%v interrupted: ok=%v hasText=%v chev=%q", cols, hard, ok, agyBoxHasText(box), agyBoxChevron(box))
+			}
+
+			// Compaction cancelled. notice wrapped.
+			cmpLines := wrapAgyTextAt("  ⎿ ", "    ", "Compaction cancelled. Conversation was not compacted.", cols, hard)
+			scrCmp := strings.Join(append(append([]string{rule}, cmpLines...), "> ", rule, "? for shortcuts"), "\n")
+			boxCmp, okCmp := agyBoxWithCols(scrCmp, cols)
+			if !okCmp || agyBoxHasText(boxCmp) || agyBoxChevron(boxCmp) != '>' {
+				t.Fatalf("cols=%d hard=%v compaction: ok=%v hasText=%v chev=%q", cols, hard, okCmp, agyBoxHasText(boxCmp), agyBoxChevron(boxCmp))
+			}
+
+			// Expanded attachment header + numbered attachment detail row MUST mark hasText=true.
+			attHdr := wrapAgyTextAt("  ▾ 📎 ", "    ", "1 media attached (ctrl+o to collapse)", cols, hard)
+			attRow := wrapAgyTextAt("    1. ", "      ", "demo.png · image/png · 24 KB", cols, hard)
+			attAll := append([]string{rule}, attHdr...)
+			attAll = append(attAll, attRow...)
+			attAll = append(attAll, "> ", rule, "? for shortcuts")
+			boxAtt, okAtt := agyBoxWithCols(strings.Join(attAll, "\n"), cols)
+			if !okAtt || !agyBoxHasText(boxAtt) {
+				t.Fatalf("cols=%d hard=%v expanded attach: ok=%v hasText=%v", cols, hard, okAtt, agyBoxHasText(boxAtt))
+			}
+		}
+
+		// Negative: arbitrary 3 indented lines MUST be rejected.
+		arb := strings.Join([]string{
+			rule,
+			"    arbitrary line one",
+			"    arbitrary line two",
+			"    arbitrary line three",
+			"> ",
+			rule,
+			"? for shortcuts",
+		}, "\n")
+		if _, ok := agyBoxWithCols(arb, cols); ok {
+			t.Fatalf("cols=%d arbitrary indented aux lines must be rejected", cols)
+		}
+
+		// Negative: numbered attachment detail row after COLLAPSED ▸ 📎 MUST be rejected.
+		badCollapsed := strings.Join([]string{
+			rule,
+			"  ▸ 📎 1 media attached (ctrl+o to expand)",
+			"    1. demo.png · image/png · 24 KB",
+			"> ",
+			rule,
+			"? for shortcuts",
+		}, "\n")
+		if _, ok := agyBoxWithCols(badCollapsed, cols); ok {
+			t.Fatalf("cols=%d numbered row after collapsed attachment must be rejected", cols)
+		}
+	}
+
+	// 2. Hidden folded lines (↑/↓ N more lines, even grey ↓ line) MUST report agyBoxHasText=true.
+	r48 := strings.Repeat("─", 48)
+	foldedDownGrey := strings.Join([]string{
+		r48,
+		"> \x1b[90mType a message\x1b[0m",
+		"  \x1b[90m↓ 4 more lines\x1b[0m",
+		r48,
+		"? for shortcuts",
+	}, "\n")
+	boxFD, okFD := agyBoxWithCols(foldedDownGrey, 48)
+	if !okFD || !agyBoxHasText(boxFD) {
+		t.Fatalf("folded ↓ 4 more lines (grey): ok=%v hasText=%v", okFD, agyBoxHasText(boxFD))
+	}
+
+	// 3. Strict 14-line validated active footer passes; unknown footer line rejects.
+	r80 := strings.Repeat("─", 80)
+	valid14 := []string{
+		r80, "> ", r80,
+		"  ↑ 2 more",
+		"  ● Agent(a) running",
+		"  ● Agent(b) running",
+		"  ● Agent(c) running",
+		"  ● Agent(d) running",
+		"  ● Agent(e) running",
+		"  ● Agent(f) running",
+		"  ↓ 3 more",
+		"  2 subagents · /agents",
+		"  AI Credits: 420",
+		"  Press Ctrl+C again to exit",
+		"  Press ↑ to edit queued messages",
+		"accept edits · Gemini Carbon",
+		"· high",
+	}
+	if _, ok := agyBoxWithCols(strings.Join(valid14, "\n"), 80); !ok {
+		t.Fatalf("valid 14-line active footer should match")
+	}
+	invalidFoot := strings.Join([]string{
+		r80, "> ", r80,
+		"Some unexpected modal body line",
+		"accept edits · Gemini Carbon · high",
+	}, "\n")
+	if _, ok := agyBoxWithCols(invalidFoot, 80); ok {
+		t.Fatalf("unknown non-active footer line must reject box")
+	}
+
+	// 4. New approvals, 2-line wrapped approval/trust, Esc later, /btw, subagent views excluded.
+	for _, tc := range []struct {
+		name string
+		foot []string
+	}{
+		{"tool_call", []string{"Allow calling this tool?", "> 1. Yes"}},
+		{"url_access", []string{"Allow access to this URL?", "> 1. Yes"}},
+		{"remote_debug", []string{"Allow remote debugging?", "> 1. Yes"}},
+		{"wrapped_trust_36", []string{"Do you trust the contents of this", "project?"}},
+		{"wrapped_bypass_38", []string{"Allow sandbox bypass for command", "execution?"}},
+		{"esc_later", []string{"Esc later"}},
+		{"btw_card", []string{"Quick answer", "Press Enter/Esc to dismiss"}},
+		{"subagent_readonly", []string{"Trajectory — Worker (3 steps)", "Read-only trajectory view · use /bots to return"}},
+	} {
+		scr := strings.Join(append([]string{r48, "> ", r48}, tc.foot...), "\n")
+		if _, ok := agyBoxWithCols(scr, 48); ok {
+			t.Fatalf("exclusion %s should reject box", tc.name)
+		}
+	}
+
+	// 5. astop and aescp gate state classification + parseGate.
+	if pg := parseGate("astop"); pg.gate != "astop" || pg.agy != "stop" {
+		t.Fatalf("parseGate(astop) = %+v", pg)
+	}
+	if pg := parseGate("aescp"); pg.gate != "aescp" || pg.agy != "escp" {
+		t.Fatalf("parseGate(aescp) = %+v", pg)
+	}
+	dig64 := strings.Repeat("a", 64)
+	if pg := parseGate("aescp:" + dig64); pg.gate != "aescp" || pg.agy != dig64 {
+		t.Fatalf("parseGate(aescp:<dig>) = %+v", pg)
+	}
+
+	workingScr := "● Running tests...\nesc to cancel   auto · Gemini Carbon · high\n"
+	approvalScr := "Allow access to this URL?\n  https://example.com\n> 1. Allow once\n  2. Deny\n"
+	pickerScr := "Quota limit reached\n> 1. Upgrade\n  2. Dismiss\nEsc to close\n"
+	btwScr := "BTW note\nPress Enter/Esc to dismiss\n"
+	subScr := "Trajectory — research (4 steps)\nRead-only trajectory view\nuse /bots to return\n"
+	idleBoxScr := r48 + "\n> \n" + r48 + "\n? for shortcuts\n"
+
+	if got := agyStopGateState(workingScr, 80); got != "ok" {
+		t.Fatalf("agyStopGateState(working) = %q, want ok", got)
+	}
+	if got := agyStopGateState(approvalScr, 80); got != "waiting" {
+		t.Fatalf("agyStopGateState(approval) = %q, want waiting", got)
+	}
+	for _, tc := range []struct {
+		name, scr string
+	}{{"picker", pickerScr}, {"btw", btwScr}, {"subagent", subScr}} {
+		if got := agyStopGateState(tc.scr, 80); got != "dialog" {
+			t.Fatalf("agyStopGateState(%s) = %q, want dialog", tc.name, got)
+		}
+		if !agyEscPanelSafe(tc.scr, 80) {
+			t.Fatalf("agyEscPanelSafe(%s) = false, want true", tc.name)
+		}
+	}
+	for _, tc := range []struct {
+		name, scr string
+	}{{"idle_box", idleBoxScr}, {"working", workingScr}, {"approval", approvalScr}} {
+		if agyEscPanelSafe(tc.scr, 80) {
+			t.Fatalf("agyEscPanelSafe(%s) = true, want false", tc.name)
+		}
+	}
+
+	// 6. Round 2 (P1-1, P1-2, P2-1): cumulative footer whitelist, active-item col-0 ●,
+	//    second status-bar wrap form, numbered Q&A exclusion, and wrapped subagent view.
+	for _, cols := range []int{36, 40, 48} {
+		r := strings.Repeat("─", cols)
+		for _, mid := range []string{"Quota limit reached", "Esc cancel", "Esc to return", "Unknown modal notice"} {
+			bad := r + "\n>\n" + r + "\n" + mid + "\n" + r + "\n"
+			if box, ok := agyBoxWithCols(bad, cols); ok {
+				t.Fatalf("P1-1 cols=%d mid=%q: agyBoxWithCols must reject abnormal footer, got %q", cols, mid, box)
+			}
+		}
+		// Valid col-0 ● ActiveItemsModel row and trailing-dot wrapped status bar MUST pass.
+		okActive := r + "\n>\n" + r + "\n● [00:12] Worker 1 running\n"
+		if _, ok := agyBoxWithCols(okActive, cols); !ok {
+			t.Fatalf("P2-1 cols=%d: col-0 ● active item row must pass agyBoxWithCols", cols)
+		}
+		okWrap2 := r + "\n>\n" + r + "\naccept edits · Gemini Carbon ·\nhigh\n"
+		if _, ok := agyBoxWithCols(okWrap2, cols); !ok {
+			t.Fatalf("P2-1 cols=%d: trailing-dot wrapped status bar must pass agyBoxWithCols", cols)
+		}
+	}
+	// Cumulative > 14 non-blank footer lines across upward shift MUST be rejected.
+	var manyFooter []string
+	manyFooter = append(manyFooter, r48, ">", r48)
+	for i := 0; i < 10; i++ {
+		manyFooter = append(manyFooter, fmt.Sprintf("  ● [00:%02d] Worker %d running", i, i))
+	}
+	manyFooter = append(manyFooter, r48)
+	for i := 0; i < 5; i++ {
+		manyFooter = append(manyFooter, fmt.Sprintf("  ● [01:%02d] Task %d running", i, i))
+	}
+	if _, ok := agyBoxWithCols(strings.Join(manyFooter, "\n")+"\n", 48); ok {
+		t.Fatalf("P1-1: >14 cumulative footer lines across shift must be rejected")
+	}
+
+	// P1-2: AskQuestionModel without strong heading -> waiting (not closable picker!).
+	qaNoHeading := "Which color?\n› 1. Red\n  2. Blue\nEnter confirm · Esc cancel\n"
+	if agyEscPanelSafe(qaNoHeading, 48) {
+		t.Fatalf("P1-2: numbered Q&A menu with Enter confirm · Esc cancel must NOT be agyEscPanelSafe")
+	}
+	if got := agyStopGateState(qaNoHeading, 48); got != "waiting" {
+		t.Fatalf("P1-2: agyStopGateState(numbered Q&A) = %q, want waiting", got)
+	}
+	// P1-2: Subagent view + working cancel -> astop=dialog, aescp=false.
+	subWorking := "Viewing subagent: Researcher\nesc to cancel\n"
+	if agyEscPanelSafe(subWorking, 48) {
+		t.Fatalf("P1-2: subagent + esc to cancel must NOT be agyEscPanelSafe")
+	}
+	if got := agyStopGateState(subWorking, 48); got != "dialog" {
+		t.Fatalf("P1-2: agyStopGateState(subagent+working) = %q, want dialog", got)
+	}
+	// P1-2: Long subagent trajectory with wrapped read-only footer -> astop=dialog.
+	wrappedSub := "step 40: reading file\nstep 41: done\nRead-only trajectory\nview · use /bots\nto return\n"
+	if got := agyStopGateState(wrappedSub, 40); got != "dialog" {
+		t.Fatalf("P1-2: agyStopGateState(wrapped subagent) = %q, want dialog", got)
+	}
+	// P1-2: Unknown non-working non-boxed screen -> astop=dialog (refuse blind Esc).
+	if got := agyStopGateState("Unrecognized panel\nPlease choose an action\n", 48); got != "dialog" {
+		t.Fatalf("P1-2: agyStopGateState(unknown non-working) = %q, want dialog", got)
 	}
 }

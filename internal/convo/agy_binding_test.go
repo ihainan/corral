@@ -72,8 +72,8 @@ func TestAgyToolConfirmationHeadersWarningsAndCompat(t *testing.T) {
 			body:     "  /etc/hosts\n  Reason: outside workspace",
 			footer:   "Enter confirm · Esc cancel",
 			wantCat:  "file_access",
-			okTools:  []string{"Read", "Bash", "Edit", "mcp__fs__read"},
-			badTools: []string{"AskUserQuestion", "ask_question"},
+			okTools:  []string{"Read", "read_file", "Edit", "Write", "LS", "Grep", "Glob"},
+			badTools: []string{"Bash", "run_command", "WebFetch", "mcp__fs__read", "AskUserQuestion", "ask_question"},
 			wantWarn: "Reason: outside workspace",
 		},
 		{
@@ -325,11 +325,14 @@ func TestAgyResolveAndVerifyTranscriptBinding(t *testing.T) {
 		}, "\n")
 		log1 := `{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"pwd"}}]}` + "\n"
 		rd := CheckDialogReady("agy", trustScr)
-		if !rd.Ready || ClassifyDialogKind("agy", rd) != V2DialogNonTool {
-			t.Fatalf("trust dialog classify = (%v, %q), want Ready=true V2DialogNonTool", rd.Ready, ClassifyDialogKind("agy", rd))
+		if !rd.Ready || !IsAgyWorkspaceTrustDialog(rd) {
+			t.Fatalf("trust dialog readiness = (%v, %q, trust=%v), want Ready=true IsAgyWorkspaceTrustDialog=true", rd.Ready, rd.Reason, IsAgyWorkspaceTrustDialog(rd))
 		}
 		if m, _ := ResolveAgyCallV2([]byte(log1), trustScr); m.Status != InstanceNotFound {
 			t.Fatalf("non-tool trust dialog bound unexpectedly: %+v", m)
+		}
+		if m, _ := VerifyAgyCallPendingV2([]byte(log1), "agy:1:0:Bash:0000000000000000", trustScr); m.Status != InstanceNotFound {
+			t.Fatalf("VerifyAgyCallPendingV2 bound trust dialog unexpectedly: %+v", m)
 		}
 	})
 }

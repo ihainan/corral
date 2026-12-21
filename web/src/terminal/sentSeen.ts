@@ -14,39 +14,77 @@ const IMAGE_TOKEN = /\[Image #\d+\]/g
 const picturesIn = (s: string) => (s.match(PICTURE) ?? []).map((p) => p.replace(/^['"]|['"]$/g, ''))
 const wordsOf = (s: string) => s.replace(IMAGE_TOKEN, ' ').replace(PICTURE, ' ').replace(/\s+/g, '')
 
+function mergedLoggedPictures(logged: string, loggedImagePaths?: string[]): string[] {
+  const fromText = picturesIn(logged)
+  if (!loggedImagePaths || loggedImagePaths.length === 0) return fromText
+  // Start with concrete structured imagePaths, then include any additional
+  // picture paths written directly in text that are not already represented.
+  const out = [...loggedImagePaths]
+  const remaining = [...loggedImagePaths]
+  for (const p of fromText) {
+    const idx = remaining.indexOf(p)
+    if (idx >= 0) {
+      remaining.splice(idx, 1)
+    } else {
+      out.push(p)
+    }
+  }
+  return out
+}
+
 // The same message, however it was written down: the same words, and each
 // path it was sent with still there as a path or gone for a placeholder. (A
 // path the log has that was not sent is another message's: "delete a.png" is
-// not "delete b.png". Nothing but pictures: nothing to tell it by.)
-export function sameMessage(logged: string, sent: string): boolean {
+// not "delete b.png". Image-only turns match ONLY when concrete imagePaths
+// match count and order verbatim — NEVER on bare "[Image #0]" placeholders.)
+export function sameMessage(logged: string, sent: string, loggedImagePaths?: string[]): boolean {
   const w = wordsOf(sent)
-  if (!w || wordsOf(logged) !== w) return false
-  const rest = picturesIn(sent)
-  for (const k of picturesIn(logged)) {
+  const sentPics = picturesIn(sent)
+  const loggedTokens = logged.match(IMAGE_TOKEN)?.length ?? 0
+  if (!w) {
+    if (!sentPics.length || wordsOf(logged)) return false
+    if (loggedTokens > 0) return false
+    const actualPics = mergedLoggedPictures(logged, loggedImagePaths)
+    return actualPics.length === sentPics.length && actualPics.every((p, i) => p === sentPics[i])
+  }
+  if (wordsOf(logged) !== w) return false
+  const rest = [...sentPics]
+  for (const k of mergedLoggedPictures(logged, loggedImagePaths)) {
     const at = rest.indexOf(k)
     if (at < 0) return false
     rest.splice(at, 1)
   }
-  return rest.length === (logged.match(IMAGE_TOKEN)?.length ?? 0)
+  return rest.length === loggedTokens
 }
 
 // Whether a sent message was merged into a combined user turn (for example,
 // when an agent dequeues multiple queued messages into one turn separated by
-// newlines). Matches either the message's words + pictures, or exact picture
-// paths when a message has no text.
-export function containedInMessage(logged: string, sent: string): boolean {
+// newlines). Matches either the message's words + pictures, or exact concrete
+// picture paths (never bare "[Image #0]") when a message has no text.
+export function containedInMessage(logged: string, sent: string, loggedImagePaths?: string[]): boolean {
   const w = wordsOf(sent)
   const sentPics = picturesIn(sent)
-  const loggedPics = picturesIn(logged)
+  const loggedPics = mergedLoggedPictures(logged, loggedImagePaths)
   const loggedTokens = logged.match(IMAGE_TOKEN)?.length ?? 0
   if (!w) {
-    if (!sentPics.length) return false
-    return sentPics.every((k) => loggedPics.includes(k))
+    if (!sentPics.length || !loggedPics.length) return false
+    if (loggedTokens > 0) return false
+    // Require every sent image path to appear in order in loggedPics.
+    let cursor = 0
+    for (const k of sentPics) {
+      const idx = loggedPics.indexOf(k, cursor)
+      if (idx < 0) return false
+      cursor = idx + 1
+    }
+    return true
   }
   if (!wordsOf(logged).includes(w)) return false
+  const remaining = [...loggedPics]
   let unmatchedPics = 0
   for (const k of sentPics) {
-    if (!loggedPics.includes(k)) unmatchedPics++
+    const idx = remaining.indexOf(k)
+    if (idx >= 0) remaining.splice(idx, 1)
+    else unmatchedPics++
   }
   return unmatchedPics <= loggedTokens
 }
@@ -57,6 +95,7 @@ export interface Submission {
   seq?: number // (a turn's; a message still queued has none)
   ts?: string
   text: string
+  imagePaths?: string[]
 }
 export interface Waiting {
   id: number
@@ -164,4 +203,45 @@ export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], us
     out.push({ p, s })
   }
   return out
+}
+
+// Reconcile logged turns that merged multiple queued pending messages into one
+// TranscriptTurn. A logged turn already accounted for 1-to-1 by its paired
+// pending message (`sameMessage(s, p)`) is NEVER reused to consume another
+// pending message (e.g. two identical image sends when the log recorded only
+// one). Only when a logged turn holds multiple messages in exact order and
+// multiplicity (`sameMessage(s, group.join('\n'))`) are those additional
+// pending messages consumed together.
+export function matchMergedSent<P extends Waiting>(
+  waiting: P[],
+  paired: { p: P; s: Submission }[],
+  alreadyGone: Set<number>,
+): { p: P; s: Submission }[] {
+  const extra: { p: P; s: Submission }[] = []
+  const consumed = new Set<number>(alreadyGone)
+  for (const { p, s } of paired) {
+    if (s.seq === undefined || isCommand(p.text)) continue
+    // Exact 1-to-1 match: this turn is completely accounted for by p alone.
+    if (sameMessage(s.text, p.text, s.imagePaths)) continue
+    const candidates = waiting.filter(
+      (q) => q.id !== p.id && !consumed.has(q.id) && !isCommand(q.text) && camesAfter(s, q),
+    )
+    if (candidates.length === 0) continue
+    const group: P[] = [p]
+    let matchedGroup: P[] | null = null
+    const limit = Math.min(candidates.length, 16)
+    for (let i = 0; i < limit; i++) {
+      group.push(candidates[i])
+      if (sameMessage(s.text, group.map((x) => x.text).join('\n'), s.imagePaths)) {
+        matchedGroup = [...group]
+        break
+      }
+    }
+    if (!matchedGroup) continue
+    for (const q of matchedGroup) {
+      consumed.add(q.id)
+      extra.push({ p: q, s })
+    }
+  }
+  return extra
 }

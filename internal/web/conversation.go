@@ -2827,6 +2827,8 @@ type convoState struct {
 	agyWaitFor    string
 	agyWait       bool
 	agyQueued     []convo.Queued
+	agyQueuedAt   time.Time
+	agyQueuedFor  string
 	agyWaitFail   bool
 	agyWaitFailAt time.Time
 	agyMode       string
@@ -3832,6 +3834,8 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		if st.reason == convoNoLog && st.bind != nil && st.agent == "agy" && !st.sub {
 			if s.agyWaits(ctx, sess, st) {
 				ans.AgentStatus, ans.WaitingFor = "waiting", "permission prompt"
+			} else if len(st.agyQueued) > 0 {
+				ans.Queued = st.agyQueued
 			}
 		}
 		if st.reason == convoNoLog && st.bind != nil && st.agent == "devin" && !st.sub {
@@ -3907,16 +3911,29 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		}
 	}
 	// Antigravity CLI: herdr may miss or drop "waiting" to "idle" while a tool
-	// confirmation sits on screen, and agy keeps queued follow-up prompts on
-	// screen (not in transcript_full.jsonl) until consumed. In herdr mode the
-	// Unix socket read takes ~1ms (cached 2s), so check whenever busy/unknown.
-	if st.agent == "agy" && st.bind != nil && !st.sub && (sess.CurrentPersistence() == "herdr" || ((st.status == "busy" || st.status == "") && (st.agyWait || len(st.agyQueued) > 0 || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond))) {
-		if s.agyWaits(ctx, sess, st) {
-			st.status = "waiting:permission prompt"
+	// confirmation sits on screen, and agy keeps queued follow-up prompts (both
+	// active while working and paused while idle/done) on screen rather than in
+	// transcript_full.jsonl. Refresh in herdr mode always (~1ms, cached 2s),
+	// and in tmux mode during working/unknown, recent sends (within 10s of
+	// agyPressed), or while cached queued/waiting items need refreshing.
+	if st.agent == "agy" && st.bind != nil && !st.sub {
+		who := strings.Join([]string{st.bind.Pane, strconv.FormatInt(st.bind.PID, 10), strconv.FormatInt(st.bind.Start, 10), st.bind.Session}, "\x00")
+		firstIdleInit := st.agyWaitAt.IsZero() || st.agyWaitFor != who
+		recentPress := false
+		if pv, ok := s.agyPressedMap.Load(s.convoReplyKey(sess, st.bind.Pane)); ok {
+			if pt, ok2 := pv.(time.Time); ok2 && time.Since(pt) < 10*time.Second {
+				recentPress = true
+			}
 		}
-	}
-	if st.agent == "agy" && st.status != "busy" && st.status != "" && !strings.HasPrefix(st.status, "waiting:") {
-		st.agyQueued = nil
+		needRefresh := sess.CurrentPersistence() == "herdr" ||
+			firstIdleInit ||
+			((st.status == "busy" || st.status == "") && (st.agyWait || len(st.agyQueued) > 0 || recentPress || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond)) ||
+			(st.agyWait || len(st.agyQueued) > 0 || recentPress)
+		if needRefresh {
+			if s.agyWaits(ctx, sess, st) {
+				st.status = "waiting:permission prompt"
+			}
+		}
 	}
 	if st.agent == "devin" && st.bind != nil && !st.sub && (sess.CurrentPersistence() == "herdr" || ((st.status == "busy" || st.status == "" || st.dvWait) && (st.dvWait || st.grewAt.IsZero() || time.Since(st.grewAt) >= 1500*time.Millisecond))) {
 		waits, notifyFn := s.devinWaits(ctx, sess, st)
@@ -4044,7 +4061,7 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 		}
 	}
 	ans.Queued = st.parser.Queued()
-	if st.agent == "agy" && len(ans.Queued) == 0 && len(st.agyQueued) > 0 && (st.status == "busy" || st.status == "") {
+	if st.agent == "agy" && len(ans.Queued) == 0 && len(st.agyQueued) > 0 && !strings.HasPrefix(st.status, "waiting:") {
 		ans.Queued = st.agyQueued
 	}
 	var keptCLIs []bgAgent
@@ -6433,13 +6450,18 @@ esac
 # ("afree:<sha256>": a message or command to agy — input box present and
 # unchanged; "abox:<sha256>": send/clear an unsent draft in agy's input box —
 # box present, non-empty, and unchanged; "amode": input box present for
-# Shift+Tab / Enter; "areply:*" is disabled — approvals must be handled in the
-# terminal.)
-agy= agyreply=
+# Shift+Tab / Enter; "astop": interrupt only when no approval/picker/subagent
+# modal is open; "aescp[:<sha256>]": close non-input panel via Esc only while
+# still non-input, non-working, non-approval; "areply:*" is disabled.)
+agy= agy_q= agyreply=
 case $gate in
   afree:*) agy=${gate#afree:} gate=free ;;
   abox:*) agy=${gate#abox:} gate=abox ;;
   amode) agy=present gate=free ;;
+  astop) agy=stop gate=astop ;;
+  aescp) agy=escp gate=aescp ;;
+  aescp:*) agy=${gate#aescp:} gate=aescp ;;
+  asendnow:*) _ar=${gate#asendnow:}; agy=${_ar%%:*}; agy_q=${_ar#*:}; [ "$agy_q" = "$_ar" ] && agy_q=; gate=asendnow ;;
   areplyv2:*) agyreply=1 gate=reply:${gate#areplyv2:} ;;
   areply:*) exit 28 ;;
 esac
@@ -6805,6 +6827,9 @@ _ocbox_pipe() { OCBOXPIPE; }
 _agybox_pipe() { AGYBOXPIPE; }
 _agybox_hastext() { AGYBOXHASTEXTPIPE; }
 _agybox_meta() { AGYBOXMETAPIPE; }
+_agy_guard_pipe() { AGYSCREENGUARDPIPE; }
+_agy_postpaste_pipe() { AGYPOSTPASTEPIPE; }
+_agy_qdig_pipe() { AGYQDIGPIPE; }
 _agy_read_box() {
   ags= box= agy_chev= agy_lines=2 agy_raw= pcols=0
   if [ "$mode" = tmux ]; then
@@ -6857,8 +6882,49 @@ waiting() {
   if [ -n "$agy" ]; then
     st=title-unread wf=
     _agy_read_box || return 0
+    if [ "$gate" = astop ]; then
+      if [ -n "$box" ]; then
+        if [ "$agy_chev" = '?' ]; then st=dialog; else st=idle; fi
+        return 0
+      fi
+      _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+      case $_ag in
+        waiting) st=waiting ;;
+        working) st=idle ;;
+        *) st=dialog ;;
+      esac
+      return 0
+    fi
+    if [ "$gate" = aescp ]; then
+      if [ -n "$box" ]; then st=draft; return 0; fi
+      if [ "$agy" != escp ]; then
+        command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
+        d=$(printf '%s\n' "$ags" | LOOKDIGEST)
+        [ "${d%% *}" = "$agy" ] || { st=draft; return 0; }
+      fi
+      _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+      if [ "$_ag" = dialog ]; then st=idle; else st=draft; fi
+      return 0
+    fi
     st=waiting
     [ -n "$box" ] || return 0
+    if [ "$gate" = asendnow ]; then
+      if [ "$agy_chev" != '>' ] || printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then
+        st=draft
+        return 0
+      fi
+      command -v sha256sum >/dev/null 2>&1 || { st=title-unread; return 0; }
+      d=$(printf '%s\n' "$box" | sha256sum)
+      [ "${d%% *}" = "$agy" ] || { st=draft; return 0; }
+      _qtxt=$(printf '%s\n' "$ags" | _agy_qdig_pipe 2>/dev/null) || { st=draft; return 0; }
+      [ -n "$_qtxt" ] || { st=draft; return 0; }
+      if [ -n "$agy_q" ]; then
+        _qd=$(printf '%s\n' "$_qtxt" | sha256sum)
+        [ "${_qd%% *}" = "$agy_q" ] || { st=draft; return 0; }
+      fi
+      st=idle
+      return 0
+    fi
     if [ "$agy" = present ]; then
       st=idle
       return 0
@@ -7033,10 +7099,25 @@ gate_enter() {
   idle) [ "$st" = idle ] || exit 5 ;;
   reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
-  # (Antigravity CLI: never press Enter when post-paste screen unexpectedly
-  # switched into "!" Bash mode — e.g. if bracketed paste failed on a leading "!".)
-  if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ] && [ "$agy_chev" = '!' ]; then
-    exit 27
+  # (Antigravity CLI P0-5: verify post-paste box is col-0 ">", has no
+  # attachments or unexplained folded lines, and matches pasted file "$f"
+  # before pressing Enter or Alt+M.)
+  if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ]; then
+    _app_ok=0
+    if [ -n "$box" ] && [ "$agy_chev" = '>' ] && [ -n "${f:-}" ] && [ -f "$f" ] && printf '%s\n' "$box" | _agy_postpaste_pipe "$f" 2>/dev/null; then
+      _app_ok=1
+    fi
+    _app_t=0
+    while [ "$_app_ok" = 0 ] && [ "$st" = idle ] && [ "$_app_t" -lt 4 ]; do
+      _app_t=$((_app_t + 1))
+      sleep 0.05 2>/dev/null || sleep 1
+      waiting
+      case $st in waiting|title-unread) exit 5 ;; esac
+      if [ -n "$box" ] && [ "$agy_chev" = '>' ] && [ -n "${f:-}" ] && [ -f "$f" ] && printf '%s\n' "$box" | _agy_postpaste_pipe "$f" 2>/dev/null; then
+        _app_ok=1
+      fi
+    done
+    [ "$_app_ok" = 1 ] || exit 27
   fi
   if [ "${_pesc:-0}" = 1 ] && [ "${_phadst:-0}" = 1 ] && [ -z "$st" ]; then
     exit 16
@@ -7199,11 +7280,42 @@ _agy_clear_pass() {
     fi
   fi
 }
+_agy_footer_has_vim() {
+  printf '%s\n' "$1" | tr -d '\000\r' | LC_ALL=C awk '
+  function strip_sgr(s,  p) { p = s; gsub(/\033\[[0-9;:]*m/, "", p); sub(/[ 	]+$/, "", p); return p }
+  function is_div(s) { return (s ~ /^(\342\224\200)(\342\224\200)+.*(\342\224\200)(\342\224\200)+$/ && length(s) >= 12) }
+  { pl[NR] = strip_sgr($0) }
+  END {
+    bot = 0
+    for (i = NR; i >= 2; i--) {
+      if (pl[i] ~ /^[>!:]([ 	]|$)/) {
+        for (j = i + 1; j <= NR && j - i <= 88; j++) { if (is_div(pl[j])) { bot = j; break } }
+        break
+      }
+    }
+    if (!bot) exit 1
+    for (i = bot + 1; i <= NR; i++) {
+      if (pl[i] ~ /-- (NORMAL|VISUAL|V-LINE|V-BLOCK) --|\[(NORMAL|VISUAL|V-LINE|V-BLOCK)\]/) exit 0
+    }
+    exit 1
+  }'
+}
+_agy_box_has_attach() {
+  _att=$(printf '\360\237\223\216')
+  case $1 in *"$_att"*) return 0 ;; esac
+  return 1
+}
+_agy_box_has_folded() {
+  printf '%s\n' "$1" | LC_ALL=C awk '/^[ 	]*(\342\206\221|\342\206\223)[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/ { found=1; exit } END { exit (found ? 0 : 1) }'
+}
 agy_clear_draft() {
   [ "$gate" = abox ] || exit 4
   front_or_exit 3
   _init_box=$box
   _init_chev=${agy_chev:-'>'}
+  if _agy_box_has_attach "$_init_box"; then exit 10; fi
+  _init_folded=0
+  if _agy_box_has_folded "$_init_box"; then _init_folded=1; fi
   _esc=$(printf '\033')
   _cu=$(printf '\025')
   _bs=$(printf '\177')
@@ -7212,45 +7324,51 @@ agy_clear_draft() {
   sleep 0.12
   front_or_exit 27
   _agy_read_box || exit 11
+  [ -n "$box" ] || exit 11
+  if _agy_box_has_attach "$box"; then exit 10; fi
   _ht=0
-  if [ -n "$box" ] && printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then _ht=1; fi
-  # Stage 2: Vim visual/normal fallback ONLY when visual indicator is present
-  # or Stage 1 deleted zero characters (box == init_box). Otherwise run one
-  # additional Stage-1 pass so Insert mode never receives literal "ggdG".
-  if [ -n "$box" ] && { [ "$_ht" = 1 ] || [ "$agy_chev" != '>' ]; }; then
+  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then _ht=1; fi
+  # Stage 2 (P0-8): NEVER guess residual draft ownership via prefix/suffix or
+  # send blind ggdG without an explicit Vim mode marker in the footer below the
+  # box. Only send Esc + ggdG when Vim mode marker is present, curBox == initBox,
+  # and no folded lines or attachments exist; otherwise stop immediately (exit 11).
+  if [ "$_ht" = 1 ] || [ "$agy_chev" != '>' ]; then
     front_or_exit 27
-    _plain=$(printf '%s\n' "$ags" | LC_ALL=C sed "s/${_esc}\[[0-9;:]*m//g")
-    _is_vis=0
-    case $_plain in *'-- VISUAL --'*|*'-- V-LINE --'*) _is_vis=1 ;; esac
+    _has_vim=0
+    if _agy_footer_has_vim "$ags" 2>/dev/null; then _has_vim=1; fi
     _same_box=0
     [ "$box" = "$_init_box" ] && _same_box=1
     if [ "$_ht" = 1 ]; then
-      if [ "$_is_vis" = 1 ] || [ "$_same_box" = 1 ]; then
+      _cur_folded=0
+      if _agy_box_has_folded "$box"; then _cur_folded=1; fi
+      if [ "$_has_vim" = 1 ] && [ "$_same_box" = 1 ] && [ "$agy_chev" = "$_init_chev" ] && [ "$_init_folded" = 0 ] && [ "$_cur_folded" = 0 ]; then
         if [ "$mode" = tmux ]; then
           check_tmux_pane || exit 22
-          if [ "$_is_vis" = 1 ]; then tcmd send-keys -t "$p" Escape 9>&- || exit 6; fi
+          tcmd send-keys -t "$p" Escape 9>&- || exit 6
           tcmd send-keys -t "$p" g g d G 9>&- || exit 6
         else
-          if [ "$_is_vis" = 1 ]; then HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi
+          HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6
           HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "ggdG" >/dev/null 2>&1 9>&- || exit 6
         fi
       else
-        _agy_clear_pass "${agy_lines:-2}" "$agy_chev"
+        exit 11
       fi
-    elif [ "$agy_chev" = '!' ]; then
+    elif [ "$agy_chev" = '!' ] && [ "$_init_chev" = '!' ]; then
       if [ "$mode" = tmux ]; then
         check_tmux_pane || exit 22
         tcmd send-keys -t "$p" BSpace 9>&- || exit 6
       else
         HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_bs}" >/dev/null 2>&1 9>&- || exit 6
       fi
-    elif [ "$agy_chev" = ':' ]; then
+    elif [ "$agy_chev" = ':' ] && [ "$_init_chev" = ':' ]; then
       if [ "$mode" = tmux ]; then
         check_tmux_pane || exit 22
         tcmd send-keys -t "$p" Escape 9>&- || exit 6
       else
         HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6
       fi
+    else
+      exit 11
     fi
     sleep 0.12
     front_or_exit 27
@@ -7520,6 +7638,9 @@ if [ -n "$gate" ]; then
   case $gate in
   free|enter) [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11; [ "$st" = draft ] && exit 17 ;;
   abox) [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11; [ "$st" = idle ] || exit 10 ;;
+  astop) [ "$st" = waiting ] && exit 9; [ "$st" = dialog ] && exit 10; [ "$st" = title-unread ] && exit 11 ;;
+  aescp) [ "$st" = title-unread ] && exit 11; [ "$st" = idle ] || exit 10 ;;
+  asendnow) [ "$st" = waiting ] && exit 9; [ "$st" = title-unread ] && exit 11; [ "$st" = idle ] || exit 10 ;;
   # (Stop, Claude Code's: whatever its session file says — only who has
   # its box, owned below: a subagent's shown, Escape would stop that one.)
   stop) ;;
@@ -7767,11 +7888,11 @@ if [ "$mode" = tmux ]; then
   if [ "$len" = keys ]; then
     front_or_exit 3
     if [ "$#" -eq 1 ] && [ "$1" = agy_clear_draft ]; then agy_clear_draft; fi
-    if [ "$agy" = present ]; then
+    if [ "$agy" = present ] || [ "$gate" = abox ]; then
       for _ak in "$@"; do
         case $_ak in Enter|enter) [ "$agy_chev" = '>' ] || exit 11 ;; esac
       done
-      if [ "$agy_chev" = '?' ]; then agy_recover_mode; fi
+      if [ "$agy" = present ] && [ "$agy_chev" = '?' ]; then agy_recover_mode; fi
     fi
     case $gate in
     reply:*|replycd:*)
@@ -7861,11 +7982,11 @@ else
   if [ "$len" = keys ]; then
     front || exit 3
     if [ "$#" -eq 1 ] && [ "$1" = agy_clear_draft ]; then agy_clear_draft; fi
-    if [ "$agy" = present ]; then
+    if [ "$agy" = present ] || [ "$gate" = abox ]; then
       for _ak in "$@"; do
         case $_ak in Enter|enter) [ "$agy_chev" = '>' ] || exit 11 ;; esac
       done
-      if [ "$agy_chev" = '?' ]; then agy_recover_mode; fi
+      if [ "$agy" = present ] && [ "$agy_chev" = '?' ]; then agy_recover_mode; fi
     fi
     case $gate in
     reply:*|replycd:*)
@@ -7916,6 +8037,29 @@ else
           esac
         fi
         dv_moved=1
+      elif [ "$k" = alt+m ]; then
+        _kerr=$(HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+m 2>&1 9>&-)
+        _krc=$?
+        if [ "$_krc" -ne 0 ]; then
+          case $(printf '%s' "$_kerr" | tr 'A-Z' 'a-z') in
+            *invalid_key*|*unsupported_key*|*unknown_key*|*"invalid key"*|*"unsupported key"*|*"unknown key"*)
+              front || exit 3
+              if [ -n "$agy" ]; then
+                waiting
+                if [ "$gate" = asendnow ]; then
+                  [ "$st" = waiting ] && exit 9
+                  [ "$st" = title-unread ] && exit 11
+                  [ "$st" = idle ] || exit 10
+                else
+                  case $st in waiting|title-unread) exit 9 ;; esac
+                fi
+              fi
+              HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}m" >/dev/null 2>&1 9>&- || exit 6 ;;
+            *)
+              exit 6 ;;
+          esac
+        fi
+        dv_moved=1
       else
         if [ "$dv" = reply ] && { [ "$k" = enter ] || [ "$k" = Enter ]; }; then dv_check_enter; fi
         case $gate:$k in reply:*:[1-9]|replycd:*:[1-9]) reply_check_digit "$k" ;; esac
@@ -7957,7 +8101,18 @@ else
   pasted
   gate_enter
   if [ -n "$altmsend" ]; then
-    HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+m >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}m" >/dev/null 2>&1 9>&- || exit 5
+    _merr=$(HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" alt+m 2>&1 9>&-)
+    _mrc=$?
+    if [ "$_mrc" -ne 0 ]; then
+      case $(printf '%s' "$_merr" | tr 'A-Z' 'a-z') in
+        *invalid_key*|*unsupported_key*|*unknown_key*|*"invalid key"*|*"unsupported key"*|*"unknown key"*)
+          front || exit 5
+          gate_enter
+          HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${e}m" >/dev/null 2>&1 9>&- || exit 5 ;;
+        *)
+          exit 5 ;;
+      esac
+    fi
   else
     k=enter
     [ -n "$tabsend" ] && k=tab
@@ -7967,34 +8122,74 @@ else
   screen
 fi`
 
-	isAgyGate := strings.HasPrefix(gate, "afree:") || strings.HasPrefix(gate, "abox:") || gate == "amode" || strings.HasPrefix(gate, "areply:") || strings.HasPrefix(gate, "areplyv2:")
-	subAgyBox, subAgyHasText, subAgyMeta := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe)
+	isAgySendNowGate := strings.HasPrefix(gate, "asendnow:")
+	isAgyBoxGate := strings.HasPrefix(gate, "afree:") || strings.HasPrefix(gate, "abox:") || gate == "amode" || isAgySendNowGate
+	isAgyGuardGate := gate == "astop" || gate == "aescp" || strings.HasPrefix(gate, "aescp:")
+	isAgyGate := isAgyBoxGate || isAgyGuardGate || strings.HasPrefix(gate, "areply:") || strings.HasPrefix(gate, "areplyv2:")
+	subAgyBox, subAgyHasText, subAgyMeta, subAgyGuard := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe), compactAwkPipe(agyScreenGuardPipe)
+	subAgyPostPaste := "return 1"
+	subAgyQDig := "return 1"
+	if strings.HasPrefix(gate, "afree:") && n != "keys" {
+		subAgyPostPaste = compactAwkPipe(agyPostPastePipe)
+	}
+	if isAgySendNowGate {
+		subAgyQDig = compactAwkPipe(agyQueueDigestPipe)
+	}
 	subOCBox, subDVBox, subDVSel, subCountdown := compactAwkPipe(ocBoxPipe), compactAwkPipe(devinBoxPipe), compactAwkPipe(devinApprovalSelectedPipe), compactAwkPipe(countdownPipe)
 	if !isAgyGate {
-		subAgyBox, subAgyHasText, subAgyMeta = "return 1", "return 1", "return 1"
+		subAgyBox, subAgyHasText, subAgyMeta, subAgyGuard = "return 1", "return 1", "return 1", "return 1"
+	} else {
+		if !isAgyGuardGate {
+			subAgyGuard = "return 1"
+		}
+		if strings.HasPrefix(gate, "areplyv2:") || strings.HasPrefix(gate, "areply:") {
+			subAgyBox, subAgyHasText, subAgyMeta = "return 1", "return 1", "return 1"
+		} else if isAgyGuardGate {
+			subAgyHasText = "return 1"
+		}
 	}
 	if gate == "" || isAgyGate {
 		subOCBox, subDVBox, subDVSel, subCountdown = "return 1", "return 1", "return 1", "return 1"
 	}
 
-	script = strings.ReplaceAll(script, "CARDAWK", compactAwkPipe(cardRegionAwk)) // (see convo_card.go)
-	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", compactAwkPipe(rawLookDigestPipe))
-	script = strings.ReplaceAll(script, "LOOKDIGEST", compactAwkPipe(lookDigestPipe))
-	script = strings.ReplaceAll(script, "LOOKNORM", compactAwkPipe(lookNormPipe))
+	subCardAwk := compactAwkPipe(cardRegionAwk)
+	subOwnerAwk := compactAwkPipe(claudeOwnerAwk)
+	subPaletteAwk := compactAwkPipe(claudePaletteAwk)
+	subBoxAwk := compactAwkPipe(claudeBoxAwk)
+	subSqueezeAwk := compactAwkPipe(claudeBoxSqueezeAwk)
+	subReplyDigit := compactAwkPipe(replyDigitCheckPipe)
+	subSteady := compactAwkPipe(steadyPipe)
+	subLookDigest := compactAwkPipe(lookDigestPipe)
+	subLookNorm := compactAwkPipe(lookNormPipe)
+	subRawLook := compactAwkPipe(rawLookDigestPipe)
+	if isAgyBoxGate || isAgyGuardGate {
+		subCardAwk, subOwnerAwk, subPaletteAwk, subBoxAwk, subSqueezeAwk, subReplyDigit, subSteady, subLookNorm, subRawLook = "exit 1", "exit 1", "exit 1", "exit 1", "exit 1", "return 1", "return 1", "return 1", "return 1"
+		if !strings.HasPrefix(gate, "aescp:") {
+			subLookDigest = "return 1"
+		}
+	}
+
+	script = strings.ReplaceAll(script, "CARDAWK", subCardAwk) // (see convo_card.go)
+	script = strings.ReplaceAll(script, "RAWLOOKDIGEST", subRawLook)
+	script = strings.ReplaceAll(script, "LOOKDIGEST", subLookDigest)
+	script = strings.ReplaceAll(script, "LOOKNORM", subLookNorm)
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
-	script = strings.ReplaceAll(script, "STEADYSCREEN", compactAwkPipe(steadyPipe))
+	script = strings.ReplaceAll(script, "STEADYSCREEN", subSteady)
 	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", subCountdown)
-	script = strings.ReplaceAll(script, "OCBOXPIPE", subOCBox)                                 // (see convo_opencode_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXPIPE", subAgyBox)                               // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", subAgyHasText)                    // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXMETAPIPE", subAgyMeta)                          // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "DVBOXPIPE", subDVBox)                                 // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "DVSELPIPE", subDVSel)                                 // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", compactAwkPipe(replyDigitCheckPipe)) // (see convo_reply.go)
-	script = strings.ReplaceAll(script, "OWNERAWK", compactAwkPipe(claudeOwnerAwk))            // (see convo_view.go)
-	script = strings.ReplaceAll(script, "PALETTEAWK", compactAwkPipe(claudePaletteAwk))
-	script = strings.ReplaceAll(script, "BOXAWK", compactAwkPipe(claudeBoxAwk))
-	script = strings.ReplaceAll(script, "SQUEEZEAWK", compactAwkPipe(claudeBoxSqueezeAwk))
+	script = strings.ReplaceAll(script, "OCBOXPIPE", subOCBox)                 // (see convo_opencode_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXPIPE", subAgyBox)               // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", subAgyHasText)    // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXMETAPIPE", subAgyMeta)          // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYSCREENGUARDPIPE", subAgyGuard)     // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYPOSTPASTEPIPE", subAgyPostPaste)   // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYQDIGPIPE", subAgyQDig)             // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "DVBOXPIPE", subDVBox)              // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "DVSELPIPE", subDVSel)              // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", subReplyDigit)    // (see convo_reply.go)
+	script = strings.ReplaceAll(script, "OWNERAWK", subOwnerAwk)            // (see convo_view.go)
+	script = strings.ReplaceAll(script, "PALETTEAWK", subPaletteAwk)
+	script = strings.ReplaceAll(script, "BOXAWK", subBoxAwk)
+	script = strings.ReplaceAll(script, "SQUEEZEAWK", subSqueezeAwk)
 	script = stripShellCommentLines(script)
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(session) + " " + sshx.QuoteShell(pane) + " " +
 		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate) + " " + sshx.QuoteShell(inst.ID) + " " + sshx.QuoteShell(inst.LogPath)
@@ -9258,6 +9453,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	}()
 	ended.Add(1)
 	gate := ""
+	inBox := false
 	codexQueueNow := false
 	menuWant := ""
 	initialReplyScreen := ""
@@ -10303,10 +10499,11 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			return
 		}
 		gate = "dfree:" + box
-	case front.agent == "agy" && (what == "send" || what == "command"):
+	case front.agent == "agy" && (what == "send" || what == "command" || what == "send_now"):
 		// (Antigravity CLI: verify its input box is present and empty before
-		// typing so messages and slash commands never land on a prompt or draft;
-		// ANSI colour distinguishes grey placeholders/suggestions from drafts.)
+		// typing or Alt+M send_now so messages/commands never land on a prompt
+		// or draft; ANSI colour distinguishes grey placeholders/suggestions
+		// from user drafts, folded lines, and attachments.)
 		refuse := func(status int, code, msg string) {
 			ended.Done()
 			reason = code
@@ -10330,33 +10527,86 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			return
 		}
 		cleanOut, paneCols := s.unwrapAndNoteAgyScreen(sess, b.Pane, res.Out)
-		box, boxed := agyBoxDigestWithCols(cleanOut, paneCols)
+		info, boxed := agyBoxInspectWithCols(cleanOut, paneCols)
+		box := info.digest
 		switch err := agyIdleInputColorWithCols(string(cleanOut), paneCols); {
 		case errors.Is(err, errAgyAsks):
 			refuse(http.StatusConflict, "agent_waiting", "it asks for an answer: answer it in the terminal first")
+			return
+		case errors.Is(err, errAgySubagentView):
+			refuse(http.StatusConflict, "subagent_view", "a subagent view is open in the terminal")
 			return
 		case errors.Is(err, errAgyPicker):
 			refuse(http.StatusConflict, "picker", "an interactive panel is open in the terminal")
 			return
 		case errors.Is(err, errDraft):
+			// Support in_box submit for agy send ONLY when the box is on col-0
+			// ">", complete (no folded lines or attachments), and holds the
+			// exact full message verbatim (respecting blank lines, indent & cols).
+			if what == "send" && boxed && !info.isSurvey && info.chevron == '>' && info.complete && info.hasVisibleDraft && box != "" && agyDraftMatchesExactWithCols(info.rawDraftLines, text, info.paneCols) {
+				inBox = true
+				gate = "abox:" + box
+				press = []string{"enter"}
+				if sess.CurrentPersistence() == "tmux" {
+					press = []string{"Enter"}
+				}
+				break
+			}
 			ended.Done()
 			reason = "draft"
-			if d, ok := agyDraftTextWithCols(string(cleanOut), paneCols); ok && boxed && box != "" {
-				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{"draft": clip(d, 200), "digest": box})
+			if boxed && !info.isSurvey && info.hasVisibleDraft && info.visibleDraft != "" && box != "" {
+				clipped := clip(info.visibleDraft, 200)
+				truncated := clipped != info.visibleDraft || !info.complete
+				complete := info.exactComplete() && !truncated
+				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
+					"draft":     clipped,
+					"digest":    box,
+					"complete":  complete,
+					"truncated": truncated,
+					"chevron":   string(info.chevron),
+				})
+			} else if boxed && !info.isSurvey && box != "" {
+				writeErrorExtra(w, http.StatusConflict, "draft", err.Error(), map[string]any{
+					"digest":    box,
+					"complete":  false,
+					"truncated": true,
+					"chevron":   string(info.chevron),
+				})
 			} else {
 				writeError(w, http.StatusConflict, "draft", err.Error())
 			}
 			return
 		case errors.Is(err, errAgyModePrompt):
-			if !boxed {
+			if what == "send_now" {
+				refuse(http.StatusConflict, "screen_changed", "the input box is not ready for send now")
+				return
+			}
+			if !boxed || box == "" {
 				refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
 				return
 			}
-		case err != nil || !boxed:
+		case err != nil || !boxed || box == "":
 			refuse(http.StatusConflict, "cannot_verify", "its input is not seen on its screen: send it in the terminal")
 			return
 		}
-		gate = "afree:" + box
+		if what == "send_now" {
+			if info.isSurvey || info.chevron != '>' || info.hasVisibleDraft || info.hasFoldedDraft || info.hasAttachments {
+				refuse(http.StatusConflict, "draft", "its input box must be empty before sending queued messages")
+				return
+			}
+			qDig, okQ := agyActiveQueuedDigestWithCols(string(cleanOut), paneCols)
+			if !okQ || qDig == "" {
+				refuse(http.StatusConflict, "screen_changed", "no active queued messages remain on screen")
+				return
+			}
+			gate = "asendnow:" + box + ":" + qDig
+			break
+		}
+		if !inBox {
+			gate = "afree:" + box
+		}
+	case front.agent == "agy" && what == "interrupt":
+		gate = "astop"
 	case front.agent == "claude" && (what == "send" || what == "send_now" || what == "mode"):
 		gate = "free" // (not while it waits: what is typed would go to its question)
 	case front.agent == "claude" && what == "interrupt":
@@ -10528,6 +10778,19 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		if b.Live {
 			gate = "look" // (the terminal shown as it is, whatever is up there: see convo_panel.go)
 		}
+		if front.agent == "agy" && len(b.Keys) == 1 && b.Keys[0] == "esc" {
+			// Race-free Esc guard for agy panels (P1-2): ALWAYS require a
+			// client-supplied frame digest matching the panel view the user
+			// saw; never synthesize a fresh digest on the server.
+			if !hexDigest.MatchString(b.Digest) {
+				ended.Done()
+				reason = "screen_changed"
+				writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
+				return
+			}
+			gate = "aescp:" + b.Digest
+			break
+		}
 		// (Codex's terminal: a letter too — its approvals answer to "y", "p":
 		// only on the screen shown — review p4b.)
 		codexLetter := front.agent == "codex" && b.Live && panelLetter.MatchString(b.Keys[0])
@@ -10556,7 +10819,6 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	// its colours first (the conversation's own box in front): the same
 	// words, Enter only; others, refused, said what they are; greyed ones (a
 	// suggestion) are none. Not read: as before.
-	inBox := false
 	if front.agent == "claude" && (what == "send" || what == "command") {
 		look := func() (string, bool, bool) {
 			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
@@ -10653,9 +10915,10 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		lenSpec = strconv.Itoa(len(text)) + "-"
 		press = nil
 	}
-	if what == "send" && front.agent == "agy" && b.Immediate {
+	if what == "send" && front.agent == "agy" && b.Immediate && !inBox {
 		// (Antigravity CLI 1.4.0+: Alt+M submits using the opposite of Queued
-		// Messages — Send Immediately while in default Queue mode.)
+		// Messages — Send Immediately while in default Queue mode. When inBox
+		// is true, keep Enter-only submission on the already-typed draft.)
 		lenSpec = strconv.Itoa(len(text)) + "!"
 		press = nil
 	}
@@ -10895,6 +11158,11 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusConflict, "draft", "its input changed since it was seen empty (words typed there?): nothing typed")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 10:
+		if what == "interrupt" && gate == "astop" {
+			reason = "dialog_open"
+			writeError(w, http.StatusConflict, "dialog_open", "a dialog or panel is open in the terminal: close it first")
+			return
+		}
 		if refusalMeta != nil && what == "reply" {
 			switch refusalMeta.Reason {
 			case "already_answered":

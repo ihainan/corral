@@ -173,8 +173,17 @@ func (s *Server) convoHerdrPanelScreen(w http.ResponseWriter, ctx context.Contex
 // because herdr closes a connection after one request).
 // Returns false if the socket cannot be reached so the caller can fall back.
 func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket string, claude, agy, codex bool, key, digest string, outcome, reason *string, release func()) bool {
+	agyEscGuard := agy && key == "esc"
+	if agyEscGuard && !hexDigest.MatchString(digest) {
+		// Never send a digest-less blind Esc to an agy panel: force the client
+		// to refresh the panel view and pass the verified frame digest.
+		release()
+		*outcome, *reason = "refused", "screen_changed"
+		writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
+		return true
+	}
 	needDigest := panelSettles(key) || (codex && panelLetter.MatchString(key))
-	if needDigest {
+	if needDigest || agyEscGuard {
 		raw, dialed, err := herdrReadPanelANSI(ctx, sess, socket, pane, agy)
 		if !dialed {
 			return false
@@ -185,7 +194,14 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 			writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 			return true
 		}
-		if lookDigest(raw) != digest {
+		if agyEscGuard {
+			if lookDigest(raw) != digest || !agyEscPanelSafe(raw, s.agyPaneCols(sess, pane)) {
+				release()
+				*outcome, *reason = "refused", "screen_changed"
+				writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before answering")
+				return true
+			}
+		} else if lookDigest(raw) != digest {
 			if !claude || !s.lookCountdowns.matchesNormalized(digest, lookNormalized(raw), time.Now()) {
 				release()
 				*outcome, *reason = "refused", "screen_changed"
@@ -196,7 +212,7 @@ func (s *Server) convoHerdrPanelKey(w http.ResponseWriter, ctx context.Context, 
 	}
 	c, err := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
 	if err != nil {
-		if needDigest {
+		if needDigest || agyEscGuard {
 			release()
 			*outcome, *reason = "refused", "send_failed"
 			writeError(w, http.StatusBadGateway, "send_failed", "could not send key to pane")

@@ -148,7 +148,11 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 				s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, evalScreen)
 			}
 			if !rd.Ready {
-				if rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view" {
+				if rd.Reason == "agy_subagent_view" {
+					resp["approval_readonly"] = true
+					resp["approval_readonly_reason"] = "subagent_view"
+					resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+				} else if rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view" {
 					degradeAgyReadonly(strings.TrimPrefix(rd.Reason, "agy_"), nil)
 				} else {
 					resp["screen_not_ready"] = true
@@ -156,6 +160,14 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 						resp["screen_not_ready_reason"] = rd.Reason
 					}
 				}
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			if convo.IsAgyWorkspaceTrustDialog(rd) {
+				resp["approval_readonly"] = true
+				resp["approval_readonly_reason"] = "workspace_trust"
+				resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
 				w.Header().Set("Cache-Control", "no-store")
 				writeJSON(w, http.StatusOK, resp)
 				return

@@ -1,10 +1,14 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -604,7 +608,19 @@ func TestAgyContextDividerTruecolorGreyAndBoxParity(t *testing.T) {
 		t.Fatalf("truecolor grey placeholder should not extract draft text")
 	}
 
-	colonTruecolor := strings.Join([]string{
+	colonTruecolorNoticeOnly := strings.Join([]string{
+		ctxDiv1m,
+		"  ⎿ Interrupted",
+		"> \x1b[38:2::132:130:128mType your message or @path/to/file\x1b[0m",
+		rule,
+	}, "\n")
+	if err := agyIdleInputColor(colonTruecolorNoticeOnly); err != nil {
+		t.Fatalf("colon truecolor grey placeholder with Interrupted aux = %v, want nil", err)
+	}
+
+	// P0-2: Folded lines ("↑ 3 more lines") or attachments ("📎") above a grey
+	// placeholder MUST NOT be treated as an empty idle box.
+	colonTruecolorHidden := strings.Join([]string{
 		ctxDiv1m,
 		"  ↑ 3 more lines",
 		"  📎 1 image(s) (24 KB)",
@@ -612,8 +628,8 @@ func TestAgyContextDividerTruecolorGreyAndBoxParity(t *testing.T) {
 		"> \x1b[38:2::132:130:128mType your message or @path/to/file\x1b[0m",
 		rule,
 	}, "\n")
-	if err := agyIdleInputColor(colonTruecolor); err != nil {
-		t.Fatalf("colon truecolor grey placeholder with aux headers = %v, want nil", err)
+	if err := agyIdleInputColor(colonTruecolorHidden); !errors.Is(err, errDraft) {
+		t.Fatalf("colon truecolor grey placeholder with folded lines + attachment = %v, want errDraft (P0-2)", err)
 	}
 
 	colon256 := strings.Join([]string{
@@ -1481,7 +1497,7 @@ func TestAgyPhase1GeometricLocatorAndParity(t *testing.T) {
 				r100,
 				"  ● Agent(research: Worker 1) · Gemini 4 Carbon  Thinking · 2m01s",
 				r100,
-				"  Subagent finished with warnings",
+				"  ⚑ 1 needs you · Alt+[ agents",
 				r100,
 				"auto · Gemini 4 Neon · xhigh",
 			}, "\n"),
@@ -2414,4 +2430,836 @@ func TestAgyProactiveFeedbackSurveyVirtualBoxAndParity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func wrapAgyWebTextAt(prefix, contIndent, body string, cols int, hard bool) []string {
+	firstW := cols - len([]rune(prefix))
+	contW := cols - len([]rune(contIndent))
+	if firstW < 6 {
+		firstW = 6
+	}
+	if contW < 6 {
+		contW = 6
+	}
+	if hard {
+		rs := []rune(body)
+		var out []string
+		for idx := 0; len(rs) > 0; idx++ {
+			w := firstW
+			ind := prefix
+			if idx > 0 {
+				w = contW
+				ind = contIndent
+			}
+			if len(rs) <= w {
+				out = append(out, ind+string(rs))
+				break
+			}
+			out = append(out, ind+string(rs[:w]))
+			rs = rs[w:]
+		}
+		return out
+	}
+	words := strings.Fields(body)
+	var out []string
+	cur := ""
+	for _, w := range words {
+		lim := firstW
+		ind := prefix
+		if len(out) > 0 {
+			lim = contW
+			ind = contIndent
+		}
+		if cur == "" {
+			cur = w
+			continue
+		}
+		if len([]rune(cur))+1+len([]rune(w)) <= lim {
+			cur += " " + w
+		} else {
+			out = append(out, ind+cur)
+			cur = w
+		}
+	}
+	if cur != "" {
+		ind := prefix
+		if len(out) > 0 {
+			ind = contIndent
+		}
+		out = append(out, ind+cur)
+	}
+	return out
+}
+
+func TestAgyClassfixV3MatrixAwkBudgetAndParity(t *testing.T) {
+	// 1. Verify POSIX LC_ALL=C awk regex compliance and < 116 KiB (118,784 B)
+	//    expanded SSH command budget across all agy gates on both herdr & tmux.
+	for name, pipe := range map[string]string{
+		"agyBoxPipe":         agyBoxPipe,
+		"agyBoxHasTextPipe":  agyBoxHasTextPipe,
+		"agyBoxMetaPipe":     agyBoxMetaPipe,
+		"agyScreenGuardPipe": agyScreenGuardPipe,
+		"agyPostPastePipe":   agyPostPastePipe,
+		"agyQueueDigestPipe": agyQueueDigestPipe,
+	} {
+		for _, forbidden := range []string{"(?:", `\s`, `\b`} {
+			if strings.Contains(pipe, forbidden) {
+				t.Fatalf("%s contains non-POSIX regex token %q", name, forbidden)
+			}
+		}
+	}
+
+	const maxBudget = 118784 // 116 KiB
+	dig := strings.Repeat("a", 64)
+	gates := []struct {
+		name string
+		gate string
+		spec string
+		keys []string
+	}{
+		{"afree", "afree:" + dig, "5", nil},
+		{"afree_immediate", "afree:" + dig, "5!", nil},
+		{"abox", "abox:" + dig, "keys", []string{"enter"}},
+		{"amode", "amode", "keys", []string{"shift+tab"}},
+		{"areplyv2", "areplyv2:" + dig, "keys", []string{"1"}},
+		{"astop", "astop", "keys", []string{"esc"}},
+		{"aescp", "aescp", "keys", []string{"esc"}},
+		{"aescp_digest", "aescp:" + dig, "keys", []string{"esc"}},
+		{"asendnow", "asendnow:" + dig + ":" + dig, "keys", []string{"alt+m"}},
+	}
+	for _, mode := range []string{"herdr", "tmux"} {
+		for _, g := range gates {
+			cmd := convoGated(g.gate, mode, "sess0", "w1:p1", "/run/herdr.sock", 1234, 5678, "11111111-1111-4111-8111-111111111111", g.spec, g.keys, 40)
+			if len(cmd) >= maxBudget {
+				t.Fatalf("convoGated(%s, %s) length = %d bytes, must be < %d", mode, g.name, len(cmd), maxBudget)
+			}
+			t.Logf("convoGated(%s, %s) length = %d bytes (< %d)", mode, g.name, len(cmd), maxBudget)
+			if out, err := exec.Command("sh", "-n", "-c", cmd).CombinedOutput(); err != nil {
+				t.Fatalf("convoGated(%s, %s) sh -n syntax failed: %v\n%s", mode, g.name, err, out)
+			}
+			if g.name == "astop" || strings.HasPrefix(g.name, "aescp") {
+				if !strings.Contains(cmd, "strip_sgr") {
+					t.Fatalf("convoGated(%s, %s) missing agy awk helper injection", mode, g.name)
+				}
+			}
+		}
+	}
+
+	// 2. 36-48, 57, 58, 59, 60, 80, 120 column matrix: Go vs POSIX AWK parity.
+	runAwk := func(t *testing.T, scr string, cols int) (boxOut []byte, hasText bool, meta string) {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", agyBoxPipe)
+		cmd.Env = append(os.Environ(), fmt.Sprintf("pcols=%d", cols))
+		cmd.Stdin = strings.NewReader(scr)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("agyBoxPipe(cols=%d) failed: %v", cols, err)
+		}
+		if len(out) == 0 {
+			return nil, false, ""
+		}
+		htCmd := exec.Command("sh", "-c", agyBoxHasTextPipe)
+		htCmd.Stdin = bytes.NewReader(out)
+		hasText = htCmd.Run() == nil
+		mCmd := exec.Command("sh", "-c", agyBoxMetaPipe)
+		mCmd.Stdin = bytes.NewReader(out)
+		mOut, _ := mCmd.Output()
+		return out, hasText, strings.TrimSpace(string(mOut))
+	}
+
+	widths := []int{36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 57, 58, 59, 60, 80, 120}
+	for _, cols := range widths {
+		rule := strings.Repeat("─", cols)
+		for _, hard := range []bool{false, true} {
+			// Wrapped Interrupted notice.
+			intLines := wrapAgyWebTextAt("  ⎿ ", "    ", "Interrupted · What should Antigravity CLI do instead?", cols, hard)
+			scrInt := strings.Join(append(append([]string{rule}, intLines...), "> ", rule, "? for shortcuts"), "\n") + "\n"
+			infoInt, okInt := agyBoxInspectWithCols([]byte(scrInt), cols)
+			awkOut, awkHT, awkMeta := runAwk(t, scrInt, cols)
+			if !okInt || string(awkOut) != strings.Join(infoInt.box, "\n")+"\n" || awkHT || agyBoxHasText(infoInt.box) || !strings.HasPrefix(awkMeta, "> ") {
+				t.Fatalf("cols=%d hard=%v interrupted parity mismatch: ok=%v awkHT=%v meta=%q", cols, hard, okInt, awkHT, awkMeta)
+			}
+
+			// Wrapped Compaction cancelled. notice.
+			cmpLines := wrapAgyWebTextAt("  ⎿ ", "    ", "Compaction cancelled. Conversation was not compacted.", cols, hard)
+			scrCmp := strings.Join(append(append([]string{rule}, cmpLines...), "> ", rule, "? for shortcuts"), "\n") + "\n"
+			infoCmp, okCmp := agyBoxInspectWithCols([]byte(scrCmp), cols)
+			awkOut, awkHT, _ = runAwk(t, scrCmp, cols)
+			if !okCmp || string(awkOut) != strings.Join(infoCmp.box, "\n")+"\n" || awkHT || agyBoxHasText(infoCmp.box) {
+				t.Fatalf("cols=%d hard=%v compaction parity mismatch: ok=%v awkHT=%v", cols, hard, okCmp, awkHT)
+			}
+
+			// Expanded attachment + numbered row -> non-empty & complete=false.
+			attHdr := wrapAgyWebTextAt("  ▾ 📎 ", "    ", "1 media attached (ctrl+o to collapse)", cols, hard)
+			attRow := wrapAgyWebTextAt("    1. ", "      ", "demo.png · image/png · 24 KB", cols, hard)
+			attLines := append([]string{rule}, attHdr...)
+			attLines = append(attLines, attRow...)
+			attLines = append(attLines, "> ", rule, "? for shortcuts")
+			scrAtt := strings.Join(attLines, "\n") + "\n"
+			infoAtt, okAtt := agyBoxInspectWithCols([]byte(scrAtt), cols)
+			awkOut, awkHT, _ = runAwk(t, scrAtt, cols)
+			if !okAtt || !infoAtt.hasAttachments || infoAtt.complete || !agyBoxHasText(infoAtt.box) || !awkHT || string(awkOut) != strings.Join(infoAtt.box, "\n")+"\n" {
+				t.Fatalf("cols=%d hard=%v expanded attach parity mismatch: ok=%v attach=%v complete=%v awkHT=%v", cols, hard, okAtt, infoAtt.hasAttachments, infoAtt.complete, awkHT)
+			}
+			if err := agyIdleInputColorWithCols(scrAtt, cols); !errors.Is(err, errDraft) {
+				t.Fatalf("cols=%d hard=%v expanded attach idle err = %v, want errDraft", cols, hard, err)
+			}
+		}
+
+		// Negative: arbitrary 3 indented lines MUST be rejected by both Go & AWK.
+		arb := strings.Join([]string{rule, "    foo one", "    bar two", "    baz three", "> ", rule, "? for shortcuts"}, "\n") + "\n"
+		if _, ok := agyBoxWithCols([]byte(arb), cols); ok {
+			t.Fatalf("cols=%d Go accepted arbitrary indented lines", cols)
+		}
+		if awkOut, _, _ := runAwk(t, arb, cols); len(awkOut) != 0 {
+			t.Fatalf("cols=%d AWK accepted arbitrary indented lines", cols)
+		}
+
+		// Negative: numbered attachment row after collapsed ▸ 📎 MUST be rejected.
+		badCol := strings.Join([]string{rule, "  ▸ 📎 1 media attached (ctrl+o to expand)", "    1. demo.png · image/png · 24 KB", "> ", rule, "? for shortcuts"}, "\n") + "\n"
+		if _, ok := agyBoxWithCols([]byte(badCol), cols); ok {
+			t.Fatalf("cols=%d Go accepted numbered row after collapsed attach", cols)
+		}
+		if awkOut, _, _ := runAwk(t, badCol, cols); len(awkOut) != 0 {
+			t.Fatalf("cols=%d AWK accepted numbered row after collapsed attach", cols)
+		}
+	}
+
+	// 3. Folded ↓ 4 more lines (even styled grey) strips from agyDraftText, sets
+	//    complete=false, and makes agyBoxHasText / agyBoxHasTextPipe true.
+	r48 := strings.Repeat("─", 48)
+	scrFoldDown := strings.Join([]string{
+		r48,
+		"> first visible line",
+		"  \x1b[90m↓ 4 more lines\x1b[0m",
+		r48,
+		"? for shortcuts",
+	}, "\n") + "\n"
+	infoFD, okFD := agyBoxInspectWithCols([]byte(scrFoldDown), 48)
+	if !okFD || !infoFD.hasFoldedDraft || infoFD.complete || infoFD.visibleDraft != "first visible line" {
+		t.Fatalf("folded ↓ inspect = %+v ok=%v", infoFD, okFD)
+	}
+	if d, okD := agyDraftTextWithCols(scrFoldDown, 48); !okD || d != "first visible line" {
+		t.Fatalf("agyDraftText(folded ↓) = (%q, %v), want ('first visible line', true)", d, okD)
+	}
+	awkOut, awkHT, awkMeta := runAwk(t, scrFoldDown, 48)
+	if string(awkOut) != strings.Join(infoFD.box, "\n")+"\n" || !awkHT || awkMeta != "> 8" {
+		t.Fatalf("folded ↓ AWK parity: ht=%v meta=%q", awkHT, awkMeta)
+	}
+	if sb := inspectScreenBlockerWithCols("agy", scrFoldDown, false, 48); sb.Code != "draft" || sb.Complete || !sb.Truncated {
+		t.Fatalf("folded ↓ blocker = %+v, want draft with Complete=false Truncated=true", sb)
+	}
+
+	// 4. Wrapped 2-line status bar on 36-53 col screens preserves mode, model, and effort.
+	for _, cols := range []int{36, 40, 44, 48, 53} {
+		r := strings.Repeat("─", cols)
+		scrWrappedStatus := strings.Join([]string{
+			fmt.Sprintf("CORRAL_PCOLS=%d", cols),
+			r,
+			"> ",
+			r,
+			"accept edits · Gemini Carbon",
+			"· high",
+		}, "\n")
+		if got := agyModeOnScreenWithCols(scrWrappedStatus, cols); got != "acceptEdits" {
+			t.Fatalf("cols=%d agyModeOnScreen = %q, want acceptEdits", cols, got)
+		}
+		m, e := agyStatusModelEffort(scrWrappedStatus)
+		if m != "Gemini Carbon" || e != "high" {
+			t.Fatalf("cols=%d agyStatusModelEffort = (%q, %q), want ('Gemini Carbon', 'high')", cols, m, e)
+		}
+	}
+}
+
+func TestAgyClassfixV3NonToolPanelsTrustAndGopclntabNegatives(t *testing.T) {
+	// 1. Trust prompt regex fix (including 36-48 col 2-line soft/hard wraps).
+	for _, tc := range []struct {
+		name string
+		scr  string
+	}{
+		{"project_single", "Do you trust the contents of this project?\n> 1. Yes, trust folder\n  2. No\n"},
+		{"folder_single", "Do you trust the files in this folder?\n> 1. Yes\n  2. No\n"},
+		{"project_soft_38", "Do you trust the contents of this\nproject?\n> 1. Yes\n  2. No\n"},
+		{"project_hard_36", "Do you trust the contents of this pr\noject?\n> 1. Yes\n  2. No\n"},
+		{"trust_folder_btn", "Workspace check\n> 1. Trust folder\n  2. Exit\n"},
+	} {
+		if sb := inspectScreenBlocker("agy", tc.scr, false); sb.Code != "workspace_trust" {
+			t.Fatalf("%s: inspectScreenBlocker = %+v, want workspace_trust", tc.name, sb)
+		}
+	}
+
+	// 2. Non-tool panels MUST classify as errAgyPicker BEFORE agyChoiceCursorRe.
+	nonToolPanels := []struct {
+		name string
+		scr  string
+	}{
+		{"LimitOptionsModel_quota", "Quota limit reached\n> 1. Switch model\n  2. Upgrade to keep going\nEsc to close\n"},
+		{"LimitOptionsModel_credits", "Out of AI credits\n> 1. Buy credits\n  2. Cancel\n"},
+		{"FeedbackModel_cat", "What went wrong? Select a category\n> 1. Incorrect answer\n  2. Slow response\n"},
+		{"FeedbackModel_more", "Mind telling us more?\n> 1. Submit\n  2. Skip\n"},
+		{"McpAuthModel", "Authenticate MCP server: docs-server\n> 1. Open browser\n  2. Cancel\n"},
+		{"SettingsErrorModel", "Could not overwrite the file: /workspace/demo/settings.json\n> 1. Retry\n  2. Cancel\n"},
+		{"UnpairPanelModel", "⚠ Unpair remote device?\n> 1. Unpair\n  2. Cancel\n"},
+		{"btwModel", "Side answer: go test -p 2\nPress Enter/Esc to dismiss\n"},
+		{"esc_cancel_picker", "Select theme\n> 1. Dark\n  2. Light\n↑/↓ Navigate · Enter Select · Esc Cancel\n"},
+	}
+	for _, tc := range nonToolPanels {
+		_, lines := splitAgyScreenLines(tc.scr)
+		if err := agyNotBoxedErr(lines); !errors.Is(err, errAgyPicker) {
+			t.Fatalf("%s: agyNotBoxedErr = %v, want errAgyPicker", tc.name, err)
+		}
+		if agyScreenAsks(tc.scr) {
+			t.Fatalf("%s: agyScreenAsks = true, want false", tc.name)
+		}
+		if sb := inspectScreenBlocker("agy", tc.scr, false); sb.Code != "picker" {
+			t.Fatalf("%s: inspectScreenBlocker = %+v, want picker", tc.name, sb)
+		}
+	}
+
+	// 3. SubagentDetailModel -> errAgySubagentView / subagent_view (not approval, not idle box).
+	subScr := "Trajectory — research-1 (6 steps)\nRead-only trajectory view\nuse /bots to return\n"
+	if agyScreenAsks(subScr) {
+		t.Fatalf("subagent view must not trigger agyScreenAsks")
+	}
+	if sb := inspectScreenBlocker("agy", subScr, false); sb.Code != "subagent_view" {
+		t.Fatalf("subagent view blocker = %+v, want subagent_view", sb)
+	}
+
+	// 4. Negative tests for remaining .gopclntab view types: must NEVER match as idle ">" box.
+	r60 := strings.Repeat("─", 60)
+	gopclntabViews := []struct {
+		name string
+		scr  string
+	}{
+		{"CodeSearchModel", r60 + "\nSearch files in /workspace/demo\n> query\n  1. main.go\n" + r60 + "\n↑/↓ Navigate · Enter Open · Esc Close\n"},
+		{"CommentInputModel", r60 + "\nAdd review comment on line 42\n> looks good\n" + r60 + "\nEnter Save · Esc Cancel\n"},
+		{"ArtifactDetailModel", r60 + "\nArtifact: plan.md\n  # Plan\n" + r60 + "\n↑/↓ Scroll · Esc Back\n"},
+		{"AuthModel", r60 + "\nAuthentication required\nSign in with Google or run agy login\n" + r60 + "\nEnter Continue · Esc Quit\n"},
+		{"VariantsModel", r60 + "\nSelect reasoning variant\n> 1. High\n  2. Medium\n" + r60 + "\n↑/↓ Navigate · Enter Select · Esc Back\n"},
+		{"ConversationPickerModel", r60 + "\nResume conversation\n> 1. Fix parser (2m ago)\n  2. Add tests (1h ago)\n" + r60 + "\n↑/↓ Navigate · Enter Resume · Esc Close\n"},
+	}
+	for _, tc := range gopclntabViews {
+		if err := agyIdleInputColorWithCols(tc.scr, 60); err == nil {
+			t.Fatalf("%s must NEVER be classified as idle input box", tc.name)
+		}
+		if _, ok := agyBoxWithCols([]byte(tc.scr), 60); ok {
+			t.Fatalf("%s must NEVER match agyBoxWithCols", tc.name)
+		}
+	}
+}
+
+func TestAgyClassfixV3RuneSafeDraftAndPausedQueuedLifecycle(t *testing.T) {
+	r48 := strings.Repeat("─", 48)
+
+	// 1. UTF-8 multi-byte rune safety & exact intra-line whitespace preservation (P0-9).
+	cjkMsg := "请严格核对多字节中文字符不会被按字节截断并完整匹配到末尾"
+	cjkScr := r48 + "\n> " + cjkMsg + "\n" + r48 + "\n? for shortcuts\n"
+	if !agyTypedWholeWithCols(cjkScr, cjkMsg, 48) {
+		t.Fatalf("agyTypedWhole failed on valid multi-byte UTF-8 message")
+	}
+	if w, k := agyInInputWithCols(cjkScr, cjkMsg, 48); !w || !k {
+		t.Fatalf("agyInInput(UTF-8) = (%v, %v), want (true, true)", w, k)
+	}
+
+	// Same 40-char prefix with different tail MUST NOT authorize sentEnter / in_box.
+	longPrefix := "0123456789012345678901234567890123456789"
+	scrTailA := r48 + "\n> " + longPrefix + " alpha\n" + r48 + "\n? for shortcuts\n"
+	if agyTypedWholeWithCols(scrTailA, longPrefix+" beta", 48) {
+		t.Fatalf("agyTypedWhole must reject same-prefix different-tail message")
+	}
+
+	// Meaningful intra-line spaces MUST NOT be collapsed.
+	scrDoubleSpace := r48 + "\n> printf \"a  b\"\n" + r48 + "\n? for shortcuts\n"
+	if !agyTypedWholeWithCols(scrDoubleSpace, `printf "a  b"`, 48) {
+		t.Fatalf("agyTypedWhole should match exact double-space text")
+	}
+	if agyTypedWholeWithCols(scrDoubleSpace, `printf "a b"`, 48) {
+		t.Fatalf("agyTypedWhole must reject single-space vs double-space mismatch")
+	}
+
+	// Folded lines or attachments MUST reject agyTypedWhole (complete=false).
+	scrFolded := r48 + "\n  ↑ 2 more lines\n> hello\n" + r48 + "\n? for shortcuts\n"
+	if agyTypedWholeWithCols(scrFolded, "hello", 48) {
+		t.Fatalf("agyTypedWhole must reject folded box (complete=false)")
+	}
+	if _, known := agyInInputWithCols(scrFolded, "hello", 48); known {
+		t.Fatalf("agyInInput must return known=false on incomplete folded box")
+	}
+
+	// 2. Paused & multi-line queued block anchored directly above PromptModel;
+	//    historical scrollback ▸ bullets MUST NEVER be ingested (P1-7).
+	pausedQueueScr := strings.Join([]string{
+		"● Earlier assistant response:",
+		"▸ historical bullet one in scrollback",
+		"▸ historical bullet two in scrollback",
+		"",
+		"● Done explaining.",
+		"Queued messages are paused",
+		"▸ first paused prompt that wraps onto",
+		"  a second indented line",
+		"▸ second paused prompt",
+		r48,
+		"> ",
+		r48,
+		"Press ↑ to edit queued messages",
+		"auto · Gemini Carbon · high",
+	}, "\n")
+	q := agyQueuedOnScreenWithCols(pausedQueueScr, 48)
+	if len(q) != 2 {
+		t.Fatalf("agyQueuedOnScreenWithCols(paused) = %+v, want 2 items", q)
+	}
+	if q[0].Text != "first paused prompt that wraps onto a second indented line" || q[1].Text != "second paused prompt" {
+		t.Fatalf("agyQueuedOnScreenWithCols(paused) items = %+v", q)
+	}
+
+	// Historical ▸ bullets separated by assistant text without active queue block -> empty.
+	histOnlyScr := strings.Join([]string{
+		"▸ old bullet in scrollback (alt+m to send immediately)",
+		"● Assistant finished work.",
+		r48,
+		"> ",
+		r48,
+		"? for shortcuts   auto · Gemini Carbon · high",
+	}, "\n")
+	if got := agyQueuedOnScreenWithCols(histOnlyScr, 48); len(got) != 0 {
+		t.Fatalf("historical scrollback ▸ bullet must not be ingested as queued: %+v", got)
+	}
+
+	// 3. SSH agyScreenGuardPipe parity for astop & aescp.
+	runGuard := func(scr string) string {
+		cmd := exec.Command("sh", "-c", agyScreenGuardPipe)
+		cmd.Stdin = strings.NewReader(scr)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("agyScreenGuardPipe failed: %v", err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if got := runGuard("Allow calling this tool?\n> 1. Yes\n"); got != "waiting" {
+		t.Fatalf("guard(approval) = %q, want waiting", got)
+	}
+	if got := runGuard("Quota limit reached\n> 1. Switch\nEsc to close\n"); got != "dialog" {
+		t.Fatalf("guard(picker) = %q, want dialog", got)
+	}
+	if got := runGuard("Trajectory — sub (2 steps)\nRead-only trajectory view\nuse /bots to return\n"); got != "dialog" {
+		t.Fatalf("guard(subagent) = %q, want dialog", got)
+	}
+	if got := runGuard("● Running build...\nesc to cancel   auto · Gemini Carbon · high\n"); got != "working" {
+		t.Fatalf("guard(working) = %q, want working", got)
+	}
+}
+
+func TestAgyRound2TrackBRegressions(t *testing.T) {
+	r40 := strings.Repeat("─", 40)
+
+	// --- P0-6: Exact draft matching preserves blank lines, indentation, and true wrap boundaries ---
+	t.Run("P0_6_blank_lines_short_lines_indent_and_unknown_cols", func(t *testing.T) {
+		blankScr := r40 + "\n> foo\n\n  bar\n" + r40 + "\n? for shortcuts\n"
+		if agyTypedWholeWithCols(blankScr, "foobar", 40) {
+			t.Fatalf("P0-6: > foo\\n\\n  bar must NOT match foobar")
+		}
+		if agyTypedWholeWithCols(blankScr, "foo bar", 40) {
+			t.Fatalf("P0-6: > foo\\n\\n  bar must NOT match foo bar")
+		}
+		if agyTypedWholeWithCols(blankScr, "foo\nbar", 40) {
+			t.Fatalf("P0-6: > foo\\n\\n  bar must NOT match foo\\nbar")
+		}
+		if !agyTypedWholeWithCols(blankScr, "foo\n\nbar", 40) {
+			t.Fatalf("P0-6: > foo\\n\\n  bar must match foo\\n\\nbar")
+		}
+
+		shortNewlineScr := r40 + "\n> foo\n  bar\n" + r40 + "\n? for shortcuts\n"
+		if agyTypedWholeWithCols(shortNewlineScr, "foobar", 40) {
+			t.Fatalf("P0-6: > foo\\n  bar (40 cols) must NOT match foobar")
+		}
+		if agyTypedWholeWithCols(shortNewlineScr, "foo bar", 40) {
+			t.Fatalf("P0-6: > foo\\n  bar (40 cols) must NOT match foo bar")
+		}
+		if !agyTypedWholeWithCols(shortNewlineScr, "foo\nbar", 40) {
+			t.Fatalf("P0-6: > foo\\n  bar (40 cols) must match foo\\nbar")
+		}
+
+		// Unknown cols (< 12) with multi-line draft MUST fail closed.
+		if agyTypedWholeWithCols(shortNewlineScr, "foo\nbar", 0) {
+			t.Fatalf("P0-6: multi-line draft with paneCols=0 must fail closed")
+		}
+		if _, known := agyInInputWithCols(shortNewlineScr, "foo\nbar", 0); known {
+			t.Fatalf("P0-6: agyInInput multi-line with paneCols=0 must return known=false")
+		}
+		if sb := inspectScreenBlockerWithCols("agy", shortNewlineScr, false, 0); sb.Complete {
+			t.Fatalf("P0-6: multi-line blocker with paneCols=0 must set Complete=false, got %+v", sb)
+		}
+
+		// Extra leading indentation (> foo\n     bar -> 3 user spaces) must NEVER match "foo bar" or set Complete=true.
+		indentScr := r40 + "\n> foo\n     bar\n" + r40 + "\n? for shortcuts\n"
+		if agyTypedWholeWithCols(indentScr, "foo bar", 40) {
+			t.Fatalf("P0-6: > foo\\n     bar must NOT match foo bar")
+		}
+		if agyTypedWholeWithCols(indentScr, "foo\nbar", 40) {
+			t.Fatalf("P0-6: > foo\\n     bar must NOT match foo\\nbar")
+		}
+		if !agyTypedWholeWithCols(indentScr, "foo\n   bar", 40) {
+			t.Fatalf("P0-6: > foo\\n     bar must match foo\\n   bar")
+		}
+		if sb := inspectScreenBlockerWithCols("agy", indentScr, false, 40); sb.Complete {
+			t.Fatalf("P0-6: extra-indented draft blocker must set Complete=false, got %+v", sb)
+		}
+
+		// P0-6 Round 2 counterexample: 40-col screen "> abcdefghijklmnopqrstuvwxyz0123456789\n  bar"
+		// has wrap-vs-newline ambiguity -> MUST reject ALL THREE in sentEnter / in_box!
+		ambigScr := r40 + "\n> abcdefghijklmnopqrstuvwxyz0123456789\n  bar\n" + r40 + "\n? for shortcuts\n"
+		for _, cand := range []string{
+			"abcdefghijklmnopqrstuvwxyz0123456789bar",
+			"abcdefghijklmnopqrstuvwxyz0123456789 bar",
+			"abcdefghijklmnopqrstuvwxyz0123456789\nbar",
+		} {
+			if agyTypedWholeWithCols(ambigScr, cand, 40) {
+				t.Fatalf("P0-6: ambiguous 40-col screen must NOT auto-authorize %q", cand)
+			}
+			if w, k := agyInInputWithCols(ambigScr, cand, 40); w || k {
+				t.Fatalf("P0-6: agyInInput on ambiguous 40-col screen (%q) = (%v,%v), want (false,false)", cand, w, k)
+			}
+		}
+
+		// Soft-wrap and CJK hard-wrap multi-line screens also have wrap-vs-newline ambiguity
+		// for sentEnter/in_box (refused for auto-Enter so user confirms manually).
+		softWrapScr := r40 + "\n> please fix the failing unit test in\n  behavior check\n" + r40 + "\n? for shortcuts\n"
+		if agyTypedWholeWithCols(softWrapScr, "please fix the failing unit test in behavior check", 40) {
+			t.Fatalf("P0-6: ambiguous 40-col soft-wrap screen must NOT auto-authorize sentEnter")
+		}
+		cjk1 := "请严格核对多字节中文字符不会被按字节截断" // 19 CJK = 38 cols
+		cjk2 := "并完整匹配到末尾"
+		hardWrapScr := r40 + "\n> " + cjk1 + "\n  " + cjk2 + "\n" + r40 + "\n? for shortcuts\n"
+		if agyTypedWholeWithCols(hardWrapScr, cjk1+cjk2, 40) {
+			t.Fatalf("P0-6: ambiguous 40-col CJK hard-wrap screen must NOT auto-authorize sentEnter")
+		}
+	})
+
+	// --- P0-5 & P0-6 & P2 BMP: SSH agyPostPastePipe exact wrapped-line & folded verification ---
+	t.Run("P0_5_ssh_postpaste_pipe", func(t *testing.T) {
+		runPostPaste := func(scr, want string, cols int) bool {
+			wf := filepath.Join(t.TempDir(), "want.txt")
+			if err := os.WriteFile(wf, []byte(want), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			boxCmd := exec.Command("sh", "-c", agyBoxPipe)
+			boxCmd.Env = append(os.Environ(), fmt.Sprintf("pcols=%d", cols))
+			boxCmd.Stdin = strings.NewReader(scr)
+			boxOut, err := boxCmd.Output()
+			if err != nil || len(boxOut) == 0 {
+				return false
+			}
+			ppCmd := exec.Command("sh", "-c", agyPostPastePipe, "sh", wf)
+			ppCmd.Env = append(os.Environ(), fmt.Sprintf("pcols=%d", cols))
+			ppCmd.Stdin = bytes.NewReader(boxOut)
+			return ppCmd.Run() == nil
+		}
+
+		if !runPostPaste(r40+"\n> hello\n"+r40+"\n? for shortcuts\n", "hello", 40) {
+			t.Fatalf("P0-5 SSH: exact single-line paste should pass")
+		}
+		for _, tc := range []struct {
+			name, scr string
+		}{
+			{"different", r40 + "\n> different\n" + r40 + "\n? for shortcuts\n"},
+			{"colon_find", r40 + "\n: find\n" + r40 + "\nsearch mode\n"},
+			{"folded_1_line", r40 + "\n  ↑ 1 more line\n> hello\n" + r40 + "\n? for shortcuts\n"},
+			{"folded_2_lines", r40 + "\n  ↑ 2 more lines\n> hello\n" + r40 + "\n? for shortcuts\n"},
+			{"folded_4_lines", r40 + "\n  ↑ 4 more lines\n> hello\n" + r40 + "\n? for shortcuts\n"},
+			{"attached_media", r40 + "\n  ▸ 📎 1 media attached\n> hello\n" + r40 + "\n? for shortcuts\n"},
+		} {
+			if runPostPaste(tc.scr, "hello", 40) {
+				t.Fatalf("P0-5 SSH %s must fail post-paste check", tc.name)
+			}
+		}
+
+		// P0-5 10-line folded paste: exact 7+3==10 passes, 8+3==11 rejects!
+		var tenLines []string
+		for i := 1; i <= 10; i++ {
+			tenLines = append(tenLines, fmt.Sprintf("line %02d of long paste", i))
+		}
+		tenText := strings.Join(tenLines, "\n")
+		goodFold := r40 + "\n  ↑ 7 more lines\n> line 08 of long paste\n  line 09 of long paste\n  line 10 of long paste\n" + r40 + "\n? for shortcuts\n"
+		badFold := r40 + "\n  ↑ 8 more lines\n> line 08 of long paste\n  line 09 of long paste\n  line 10 of long paste\n" + r40 + "\n? for shortcuts\n"
+		if !runPostPaste(goodFold, tenText, 40) {
+			t.Fatalf("P0-5 SSH: exact 7+3=10 folded paste should pass")
+		}
+		if runPostPaste(badFold, tenText, 40) {
+			t.Fatalf("P0-5 SSH: 8+3=11!=10 folded paste must reject")
+		}
+
+		// P0-6 SSH: 40-col screen "> abcdefghijklmnopqrstuvwxyz0123456789\n  bar" MUST reject "...89bar"!
+		ambigScr := r40 + "\n> abcdefghijklmnopqrstuvwxyz0123456789\n  bar\n" + r40 + "\n? for shortcuts\n"
+		if runPostPaste(ambigScr, "abcdefghijklmnopqrstuvwxyz0123456789bar", 40) {
+			t.Fatalf("P0-6 SSH: non-full hardwrap ...89bar must reject")
+		}
+
+		// P2 BMP double-width parity: 19 ✨ (38 cols) + abc wraps cleanly at 40 cols in AWK just like Go/corrald!
+		sparkles := strings.Repeat("✨", 19)
+		sparkScr := r40 + "\n> " + sparkles + "\n  abc\n" + r40 + "\n? for shortcuts\n"
+		if !runPostPaste(sparkScr, sparkles+"abc", 40) {
+			t.Fatalf("P2 BMP SSH: 19 ✨ + abc at 40 cols must pass post-paste check")
+		}
+	})
+
+	// --- P1-1 & P2-1: Go + AWK parity for cumulative 14-line footer whitelist, col-0 ● active item, trailing-dot wrap ---
+	t.Run("P1_1_and_P2_1_go_and_awk_parity", func(t *testing.T) {
+		runBoxAwk := func(scr string, cols int) bool {
+			cmd := exec.Command("sh", "-c", agyBoxPipe)
+			cmd.Env = append(os.Environ(), fmt.Sprintf("pcols=%d", cols))
+			cmd.Stdin = strings.NewReader(scr)
+			out, err := cmd.Output()
+			return err == nil && len(out) > 0
+		}
+		for _, cols := range []int{36, 40, 48} {
+			r := strings.Repeat("─", cols)
+			for _, mid := range []string{"Quota limit reached", "Esc cancel", "Esc to return", "Unknown banner", "● Everything is working", "● The tests are running"} {
+				bad := r + "\n>\n" + r + "\n" + mid + "\n" + r + "\n"
+				if _, ok := agyBoxWithCols([]byte(bad), cols); ok {
+					t.Fatalf("P1-1 Go cols=%d mid=%q: must reject abnormal shifted footer", cols, mid)
+				}
+				if runBoxAwk(bad, cols) {
+					t.Fatalf("P1-1 AWK cols=%d mid=%q: must reject abnormal shifted footer", cols, mid)
+				}
+			}
+			activeScr := r + "\n>\n" + r + "\n● [00:12] Worker 1 running\n"
+			if _, ok := agyBoxWithCols([]byte(activeScr), cols); !ok {
+				t.Fatalf("P2-1 Go cols=%d: col-0 ● active item must pass", cols)
+			}
+			if !runBoxAwk(activeScr, cols) {
+				t.Fatalf("P2-1 AWK cols=%d: col-0 ● active item must pass", cols)
+			}
+			activeParenScr := r + "\n>\n" + r + "\n● Worker 1 (running)\n"
+			if _, ok := agyBoxWithCols([]byte(activeParenScr), cols); !ok {
+				t.Fatalf("P1-1 Go cols=%d: col-0 ● (running) active item must pass", cols)
+			}
+			if !runBoxAwk(activeParenScr, cols) {
+				t.Fatalf("P1-1 AWK cols=%d: col-0 ● (running) active item must pass", cols)
+			}
+			wrap2Scr := r + "\n>\n" + r + "\naccept edits · Gemini Carbon ·\nhigh\n"
+			if _, ok := agyBoxWithCols([]byte(wrap2Scr), cols); !ok {
+				t.Fatalf("P2-1 Go cols=%d: trailing-dot wrapped status bar must pass", cols)
+			}
+			if !runBoxAwk(wrap2Scr, cols) {
+				t.Fatalf("P2-1 AWK cols=%d: trailing-dot wrapped status bar must pass", cols)
+			}
+			if m, e := agyStatusModelEffort(fmt.Sprintf("%s%d\n%s", agyPaneColsPrefix, cols, wrap2Scr)); m != "Gemini Carbon" || e != "high" {
+				t.Fatalf("P2-1 cols=%d agyStatusModelEffort = (%q, %q), want (Gemini Carbon, high)", cols, m, e)
+			}
+			if mode := agyModeOnScreenWithCols(wrap2Scr, cols); mode != "acceptEdits" {
+				t.Fatalf("P2-1 cols=%d agyModeOnScreenWithCols = %q, want acceptEdits", cols, mode)
+			}
+		}
+
+		// Cumulative > 14 non-blank footer lines across shift MUST be rejected in Go and AWK.
+		var many []string
+		many = append(many, r40, ">", r40)
+		for i := 0; i < 10; i++ {
+			many = append(many, fmt.Sprintf("  ● [00:%02d] Worker %d running", i, i))
+		}
+		many = append(many, r40)
+		for i := 0; i < 5; i++ {
+			many = append(many, fmt.Sprintf("  ● [01:%02d] Task %d running", i, i))
+		}
+		manyScr := strings.Join(many, "\n") + "\n"
+		if _, ok := agyBoxWithCols([]byte(manyScr), 40); ok {
+			t.Fatalf("P1-1 Go: >14 cumulative shifted footer lines must be rejected")
+		}
+		if runBoxAwk(manyScr, 40) {
+			t.Fatalf("P1-1 AWK: >14 cumulative shifted footer lines must be rejected")
+		}
+	})
+
+	// --- P1-2: Unified Go + AWK classification for numbered Q&A, subagent+working, wrapped subagent, unknown ---
+	t.Run("P1_2_unified_guard_and_esc_panel", func(t *testing.T) {
+		runGuard := func(scr string) string {
+			cmd := exec.Command("sh", "-c", agyScreenGuardPipe)
+			cmd.Stdin = strings.NewReader(scr)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("agyScreenGuardPipe err: %v", err)
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		qaNoHeading := "Which color?\n› 1. Red\n  2. Blue\nEnter confirm · Esc cancel\n"
+		if agyEscPanelSafe([]byte(qaNoHeading), 48) {
+			t.Fatalf("P1-2 Go: numbered Q&A must NOT be agyEscPanelSafe")
+		}
+		if _, pl := splitAgyScreenLines(qaNoHeading); !errors.Is(agyNotBoxedErr(pl), errAgyAsks) {
+			t.Fatalf("P1-2 Go: numbered Q&A must return errAgyAsks")
+		}
+		if got := runGuard(qaNoHeading); got != "waiting" {
+			t.Fatalf("P1-2 AWK: numbered Q&A = %q, want waiting", got)
+		}
+
+		subWorking := "Viewing subagent: Researcher\nesc to cancel\n"
+		if agyEscPanelSafe([]byte(subWorking), 48) {
+			t.Fatalf("P1-2 Go: subagent+working must NOT be agyEscPanelSafe")
+		}
+		if got := runGuard(subWorking); got != "dialog_working" {
+			t.Fatalf("P1-2 AWK: subagent+working = %q, want dialog_working", got)
+		}
+
+		wrappedSub := "step 40: reading\nRead-only trajectory\nview · use /bots\nto return\n"
+		if got := runGuard(wrappedSub); got != "dialog" {
+			t.Fatalf("P1-2 AWK: wrapped subagent = %q, want dialog", got)
+		}
+
+		unknownPanel := "Custom unknown modal\nPress something\n"
+		if agyEscPanelSafe([]byte(unknownPanel), 48) {
+			t.Fatalf("P1-2 Go: unknown panel must NOT be agyEscPanelSafe")
+		}
+		if got := runGuard(unknownPanel); got != "unknown" {
+			t.Fatalf("P1-2 AWK: unknown panel = %q, want unknown", got)
+		}
+
+		// P1-2 Round 2 counterexamples: historical subagent / quota lines above active approval or numbered Q&A MUST return waiting & agyEscPanelSafe=false!
+		for _, tc := range []struct {
+			name, scr string
+		}{
+			{
+				"hist_subagent_above_approval",
+				"Viewing subagent: Researcher\n● Returned to main session.\nRun this command?\n› 1. Allow once\n  2. Deny\nEnter confirm · Esc cancel\n",
+			},
+			{
+				"hist_quota_above_numbered_qa",
+				"Quota limit reached\nWhich color?\n› 1. Red\n  2. Blue\nEnter confirm · Esc cancel\n",
+			},
+		} {
+			if agyEscPanelSafe([]byte(tc.scr), 48) {
+				t.Fatalf("P1-2 Go %s: must NOT be agyEscPanelSafe", tc.name)
+			}
+			if _, pl := splitAgyScreenLines(tc.scr); !errors.Is(agyNotBoxedErr(pl), errAgyAsks) {
+				t.Fatalf("P1-2 Go %s: must classify as errAgyAsks", tc.name)
+			}
+			if got := runGuard(tc.scr); got != "waiting" {
+				t.Fatalf("P1-2 AWK %s: got %q, want waiting", tc.name, got)
+			}
+		}
+
+		// P1-2 mandatory client digest: agy panel Esc without a valid hex digest MUST return 409 screen_changed!
+		rec := httptest.NewRecorder()
+		outcome, reason := "", ""
+		released := false
+		srv := &Server{}
+		handled := srv.convoHerdrPanelKey(rec, context.Background(), nil, "w1:p1", "", false, true, false, "esc", "", &outcome, &reason, func() { released = true })
+		if !handled || rec.Code != http.StatusConflict || reason != "screen_changed" || !released {
+			t.Fatalf("P1-2 digest-less agy panel esc = (handled=%v, code=%d, reason=%q, released=%v), want (true, 409, screen_changed, true)", handled, rec.Code, reason, released)
+		}
+	})
+
+	// --- P1-6 & P0-9: Paused queue strict upper boundary + active queue digest Go/AWK parity ---
+	t.Run("P1_6_and_P0_9_queue_upper_boundary_and_active_digest", func(t *testing.T) {
+		staleAbovePaused := strings.Join([]string{
+			"▸ stale",
+			"Queued messages are paused",
+			"▸ current",
+			r40,
+			"> ",
+			r40,
+			"Press ↑ to edit queued messages",
+		}, "\n")
+		gotQ := agyQueuedOnScreenWithCols(staleAbovePaused, 40)
+		if len(gotQ) != 1 || gotQ[0].Text != "current" {
+			t.Fatalf("P1-6: paused queue must stop at paused header and exclude stale above it, got %+v", gotQ)
+		}
+		// Paused queue MUST NOT produce an active send_now digest.
+		if _, ok := agyActiveQueuedDigestWithCols(staleAbovePaused, 40); ok {
+			t.Fatalf("P0-9 Go: paused queue must not return active queue digest")
+		}
+		cmdPaused := exec.Command("sh", "-c", agyQueueDigestPipe)
+		cmdPaused.Stdin = strings.NewReader(staleAbovePaused)
+		if cmdPaused.Run() == nil {
+			t.Fatalf("P0-9 AWK: paused queue must exit non-zero")
+		}
+
+		activeQ := strings.Join([]string{
+			"▸ first follow-up (alt+m to send immediately)",
+			"▸ second follow-up",
+			r40,
+			"> ",
+			r40,
+			"esc to cancel   auto · Gemini",
+		}, "\n")
+		goDig, ok := agyActiveQueuedDigestWithCols(activeQ, 40)
+		if !ok || goDig == "" {
+			t.Fatalf("P0-9 Go: expected active queue digest")
+		}
+		cmdAct := exec.Command("sh", "-c", agyQueueDigestPipe)
+		cmdAct.Stdin = strings.NewReader(activeQ)
+		awkOut, err := cmdAct.Output()
+		if err != nil {
+			t.Fatalf("P0-9 AWK active queue failed: %v", err)
+		}
+		awkSum := sha256.Sum256(awkOut)
+		if hex.EncodeToString(awkSum[:]) != goDig {
+			t.Fatalf("P0-9 Go/AWK active queue digest mismatch: go=%s awk=%s (out=%q)", goDig, hex.EncodeToString(awkSum[:]), string(awkOut))
+		}
+
+		// P0-9 Round 2 counterexample 1: ▸ item containing "Press ↑ to edit queued messages" is NOT skipped as hint!
+		qOne := "▸ one (alt+m to send immediately)\n" + r40 + "\n> \n" + r40 + "\nesc to cancel\n"
+		qTwo := "▸ one (alt+m to send immediately)\n▸ Explain Press ↑ to edit queued messages\n" + r40 + "\n> \n" + r40 + "\nesc to cancel\n"
+		dOne, ok1 := agyActiveQueuedDigestWithCols(qOne, 40)
+		dTwo, ok2 := agyActiveQueuedDigestWithCols(qTwo, 40)
+		if !ok1 || !ok2 || dOne == dTwo {
+			t.Fatalf("P0-9 Go bullet-first digest failed: ok1=%v ok2=%v dOne=%s dTwo=%s", ok1, ok2, dOne, dTwo)
+		}
+		cmdQTwo := exec.Command("sh", "-c", agyQueueDigestPipe)
+		cmdQTwo.Stdin = strings.NewReader(qTwo)
+		awkQTwo, err := cmdQTwo.Output()
+		if err != nil {
+			t.Fatalf("P0-9 AWK qTwo failed: %v", err)
+		}
+		awkQTwoSum := sha256.Sum256(awkQTwo)
+		if hex.EncodeToString(awkQTwoSum[:]) != dTwo {
+			t.Fatalf("P0-9 Go/AWK qTwo mismatch: go=%s awk=%s (out=%q)", dTwo, hex.EncodeToString(awkQTwoSum[:]), string(awkQTwo))
+		}
+		if gotTwo := agyQueuedOnScreenWithCols(qTwo, 40); len(gotTwo) != 2 || gotTwo[1].Text != "Explain Press ↑ to edit queued messages" {
+			t.Fatalf("P0-9 agyQueuedOnScreen skipped bullet with hint text: %+v", gotTwo)
+		}
+
+		// P0-9 Round 2 counterexample 2: 17-item queue covers item 17 in both Go & AWK; >64 lines fails closed!
+		buildQ := func(n int, tailItem string) string {
+			ls := []string{"● Earlier response", ""}
+			for i := 1; i <= n; i++ {
+				txt := fmt.Sprintf("item-%02d", i)
+				if i == n && tailItem != "" {
+					txt = tailItem
+				}
+				if i == 1 {
+					ls = append(ls, "▸ "+txt+" (alt+m to send immediately)")
+				} else {
+					ls = append(ls, "▸ "+txt)
+				}
+			}
+			ls = append(ls, r40, "> ", r40, "esc to cancel")
+			return strings.Join(ls, "\n") + "\n"
+		}
+		q17a, q17b := buildQ(17, "tail-a"), buildQ(17, "tail-b")
+		d17a, ok17a := agyActiveQueuedDigestWithCols(q17a, 40)
+		d17b, ok17b := agyActiveQueuedDigestWithCols(q17b, 40)
+		if !ok17a || !ok17b || d17a == d17b {
+			t.Fatalf("P0-9 Go 17-item queue digest must differ: ok17a=%v ok17b=%v", ok17a, ok17b)
+		}
+		cmd17a := exec.Command("sh", "-c", agyQueueDigestPipe)
+		cmd17a.Stdin = strings.NewReader(q17a)
+		out17a, err := cmd17a.Output()
+		if err != nil {
+			t.Fatalf("P0-9 AWK 17-item failed: %v", err)
+		}
+		sum17a := sha256.Sum256(out17a)
+		if hex.EncodeToString(sum17a[:]) != d17a {
+			t.Fatalf("P0-9 Go/AWK 17-item mismatch: go=%s awk=%s", d17a, hex.EncodeToString(sum17a[:]))
+		}
+		q70 := buildQ(70, "tail-70")
+		if _, ok70 := agyActiveQueuedDigestWithCols(q70, 40); ok70 {
+			t.Fatalf("P0-9 Go >64-line queue must fail closed")
+		}
+		cmd70 := exec.Command("sh", "-c", agyQueueDigestPipe)
+		cmd70.Stdin = strings.NewReader(q70)
+		if cmd70.Run() == nil {
+			t.Fatalf("P0-9 AWK >64-line queue must fail closed")
+		}
+	})
 }

@@ -157,11 +157,22 @@ type bgPane struct {
 	sawIdle     bool          // true once StatusIdle was observed after this pane's Done round
 }
 
+type agyTurnErrEntry struct {
+	session  string
+	round    int64
+	failKind string
+	probeSeq uint64
+}
+
 // bgProber is one herdr watcher's: of its Claude panes, what each left
 // running.
 type bgProber struct {
 	mu    sync.Mutex
 	panes map[string]*bgPane
+	// agyErrs records structured Antigravity CLI turn-end errors keyed by pane
+	// and verified against (session, round, probeSeq), independent of push
+	// notification settings.
+	agyErrs map[string]*agyTurnErrEntry
 	taken map[string]string // agent session → the uuid of its last turn record taken
 	// takenInterrupt: agent session → key of the last interrupt marker already
 	// consumed by an interrupted round, so a subsequent completed round does
@@ -226,7 +237,112 @@ type bgRecord struct {
 type paneModel struct{ session, model string }
 
 func newBgProber(read func(context.Context, []string, int) (map[string]bgRecord, error)) *bgProber {
-	return &bgProber{panes: map[string]*bgPane{}, taken: map[string]string{}, takenInterrupt: map[string]string{}, workSince: map[string]time.Time{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
+	return &bgProber{panes: map[string]*bgPane{}, agyErrs: map[string]*agyTurnErrEntry{}, taken: map[string]string{}, takenInterrupt: map[string]string{}, workSince: map[string]time.Time{}, models: map[string]paneModel{}, wake: make(chan struct{}, 1), read: read}
+}
+
+func (p *bgProber) ensureAgyErrLocked(pane string) *agyTurnErrEntry {
+	if p.agyErrs == nil {
+		p.agyErrs = map[string]*agyTurnErrEntry{}
+	}
+	e := p.agyErrs[pane]
+	if e == nil {
+		e = &agyTurnErrEntry{}
+		p.agyErrs[pane] = e
+	}
+	return e
+}
+
+func (p *bgProber) clearAgyTurnErrLocked(pane, session string, round int64) bool {
+	if pane == "" {
+		return false
+	}
+	e := p.ensureAgyErrLocked(pane)
+	had := e.failKind != ""
+	e.probeSeq++
+	e.session = strings.ToLower(strings.TrimSpace(session))
+	e.round = round
+	e.failKind = ""
+	return had
+}
+
+// clearAgyTurnErr clears any recorded Antigravity turn error for pane and
+// advances its monotonic probeSeq barrier so any in-flight slow DB query from
+// an earlier round is dropped on return.
+func (p *bgProber) clearAgyTurnErr(pane, session string, round int64) bool {
+	if p == nil || pane == "" {
+		return false
+	}
+	p.mu.Lock()
+	changed := p.clearAgyTurnErrLocked(pane, session, round)
+	p.mu.Unlock()
+	return changed
+}
+
+// beginAgyTurnErrProbe reserves a monotonic probe sequence for an Antigravity
+// turn-end outcome lookup on (pane, session, round).
+func (p *bgProber) beginAgyTurnErrProbe(pane, session string, round int64) uint64 {
+	if p == nil || pane == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.ensureAgyErrLocked(pane)
+	normSess := strings.ToLower(strings.TrimSpace(session))
+	if !strings.EqualFold(e.session, normSess) || (round > 0 && e.round != round) {
+		e.failKind = ""
+	}
+	e.session = normSess
+	e.round = round
+	e.probeSeq++
+	if len(p.agyErrs) > maxBgTaken {
+		for k, v := range p.agyErrs {
+			if k != pane && v.failKind == "" && len(p.agyErrs) > maxBgTaken {
+				delete(p.agyErrs, k)
+			}
+		}
+	}
+	return e.probeSeq
+}
+
+// recordAgyTurnErr stores a structured Antigravity turn error ONLY when
+// (session, round, probeSeq) still matches the active idle/done round, so a
+// delayed 429 DB query from a prior round can never overwrite a newer turn.
+func (p *bgProber) recordAgyTurnErr(pane, session string, round int64, probeSeq uint64, failKind string) bool {
+	if p == nil || pane == "" || probeSeq == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.agyErrs[pane]
+	if e == nil || e.probeSeq != probeSeq {
+		return false
+	}
+	normSess := strings.ToLower(strings.TrimSpace(session))
+	if e.round > 0 && round > 0 && e.round != round {
+		return false
+	}
+	if e.session != "" && normSess != "" && !strings.EqualFold(e.session, normSess) {
+		return false
+	}
+	nextKind := normalizeAgyTurnFailKind(failKind)
+	if e.failKind == nextKind {
+		return false
+	}
+	e.failKind = nextKind
+	return true
+}
+
+func (p *bgProber) pruneAgyErrs(seen map[string]bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	for id := range p.agyErrs {
+		if !seen[id] {
+			delete(p.agyErrs, id)
+		}
+	}
+	p.mu.Unlock()
 }
 
 // consider: pane's agent is in status (in round, of agent session session):
@@ -262,6 +378,11 @@ func (p *bgProber) consider(pane, agent, status, session string, round int64) {
 			b.sawIdle = true
 		}
 		return
+	}
+	if isAgyAgent(agent) {
+		if status == herdr.StatusWorking || status == herdr.StatusBlocked || status == herdr.StatusGone {
+			p.clearAgyTurnErrLocked(pane, session, round)
+		}
 	}
 	if !strings.Contains(strings.ToLower(agent), "claude") || !convoUUID.MatchString(session) || !ended {
 		if b != nil {
@@ -467,6 +588,18 @@ func (p *bgProber) decorate(sum *herdrSummary) {
 				a.Bg, a.BgN, a.BgSince = b.state, b.n, b.since
 				if b.state == bgNone {
 					a.Failed = b.failed // (with subagents out, its turn is not over: not failed yet)
+				}
+			}
+			if !a.Exited && isAgyAgent(a.Agent) {
+				if e := p.agyErrs[a.PaneID]; e != nil && e.failKind != "" {
+					ended := a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle
+					roundOK := e.round <= 0 || a.Round <= 0 || e.round == a.Round
+					sessOK := a.Session == "" || e.session == "" || matchSess(a.PaneID, e.session, a.Session)
+					if ended && roundOK && sessOK {
+						a.Failed = e.failKind
+					} else if a.Status == herdr.StatusWorking || a.Status == herdr.StatusBlocked {
+						a.Failed = ""
+					}
 				}
 			}
 		}

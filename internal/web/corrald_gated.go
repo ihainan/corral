@@ -1226,98 +1226,23 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		return sshFallback()
 	}
 
-	if isCallGate {
-		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) || !hello.HasFeature(proto.FeatureCallIDStrictGate) {
-			return corraldDone(nil, &sshx.ExitError{Status: 11})
-		}
-	}
-
-	if strings.HasPrefix(req.Gate, "sem:") {
-		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureReplySemanticGate) {
-			return corraldDone(nil, &sshx.ExitError{Status: 11})
-		}
-		if convo.IsMenuDigitKeys(req.Keys) && !hello.HasFeature(proto.FeatureReplyMenuVerify) {
-			return corraldDone(nil, &sshx.ExitError{Status: 11})
-		}
-	}
-
-	// Protocol compatibility: older corrald daemons that do not advertise
-	// FeatureReplyMenuVerify skip the final live re-read for single-digit menu
-	// replies and do not verify prompt subject, multi-select checkbox state, or
-	// scrolled/gapped Claude menus before Enter. Fall back to the gateway's
-	// fully verified SSH path (which runs convo.PressMenuDigitFor /
-	// convo.PressMenuEnterFor with atomic host gating) rather than skipping
-	// those checks.
-	if !isCallGate && lenSpec == "keys" && isReplyGate(req.Gate) && (convo.IsMenuDigitKeys(req.Keys) || keysHasEnter(req.Keys)) {
-		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureReplyMenuVerify) {
-			return sshFallback()
-		}
-		if (strings.HasPrefix(req.Gate, "preply:") || strings.HasPrefix(req.Gate, "creply:") || strings.EqualFold(req.Agent, "codex")) &&
-			(!hello.HasFeature(proto.FeatureReplyMenuVerifyPlan) || !hello.HasFeature(proto.FeatureReplyMenuVerifyCodexPartial)) {
-			return sshFallback()
-		}
-	}
-
-	if strings.HasPrefix(req.Gate, "replycd:") {
-		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureReplyCountdownGate) {
-			return sshFallback()
-		}
-	}
-
-	if strings.HasPrefix(req.Gate, "lookcd:") {
-		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureLookCountdownGate) {
-			return sshFallback()
-		}
-	}
-
-	if strings.HasPrefix(req.Gate, "afree:") || strings.HasPrefix(req.Gate, "abox:") || req.Gate == "amode" {
-		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase1) {
-			return sshFallback()
-		}
-		if (req.Gate == "afree:"+agySurveyBoxDigest || (req.Gate == "amode" && req.AgySurveyRecover)) && !hello.HasFeature(proto.FeatureAgySurveyRecover) {
-			return sshFallback()
-		}
-	}
-
-	if strings.HasPrefix(req.Gate, "areplyv2:") {
-		hello := cl.LastHello()
-		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase2) {
-			return sshFallback()
-		}
-	}
-
-	// Protocol compatibility: older corrald daemons that do not advertise
-	// FeatureTmuxPaneOwnership ignore PaneSendParams.SessionID/ServerPID and
-	// would check mutable session_name instead. Fall back to SSH (which
-	// enforces atomic #{pid}+#{session_id}+#{pane_id}) rather than skipping
-	// ownership verification.
+	customSock := false
 	tmuxSockParam := ""
 	if req.Mode == "tmux" {
-		hello := cl.LastHello()
-		customSock := (tmuxTarget.SocketPath != "" && !isDefaultTmuxSocketPath(tmuxTarget.SocketPath)) || sess.CurrentTmuxSocket() != ""
+		customSock = (tmuxTarget.SocketPath != "" && !isDefaultTmuxSocketPath(tmuxTarget.SocketPath)) || sess.CurrentTmuxSocket() != ""
+	}
+	if supported, canFB := corraldSupportsGate(cl, req, lenSpec, isCallGate, customSock); !supported {
+		if canFB {
+			return sshFallback()
+		}
+		return corraldDone(nil, &sshx.ExitError{Status: 11})
+	}
+	if req.Mode == "tmux" {
 		if customSock {
-			if hello == nil || !hello.HasFeature(proto.FeatureTmuxCustomSocket) {
-				if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
-					return corraldDone(nil, &sshx.ExitError{Status: 11}) // (the SSH path has no semantic/call gate)
-				}
-				return sshFallback()
-			}
 			tmuxSockParam = tmuxTarget.SocketPath
 			if tmuxSockParam == "" {
 				tmuxSockParam = sess.CurrentTmuxSocket()
 			}
-		}
-		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
-			if strings.HasPrefix(req.Gate, "sem:") || isCallGate {
-				return corraldDone(nil, &sshx.ExitError{Status: 11})
-			}
-			return sshFallback()
 		}
 		if tmuxTarget.SessionID == "" {
 			return corraldDone(nil, &sshx.ExitError{Status: exitTmuxPaneMoved})
@@ -1432,19 +1357,15 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 						return corraldDone(nil, ctx.Err())
 					}
 				}
-				if isCallGate {
-					nh := cl.LastHello()
-					if nh == nil || !nh.HasFeature(proto.FeatureCallIDSendGate) || !nh.HasFeature(proto.FeatureCallIDStrictGate) {
-						return corraldDone(nil, &sshx.ExitError{Status: 11})
+				// Re-verify full gate capabilities (including FeatureAgyClassfixV3
+				// for all V3 agy gates) on the replacement client before retrying
+				// PaneSend. Because inProgressEpoch == "", nothing was written yet,
+				// so SSH fallback is safe when the replacement daemon lacks V3.
+				if supported, canFB := corraldSupportsGate(cl, req, lenSpec, isCallGate, customSock); !supported {
+					if canFB {
+						return sshFallback()
 					}
-					if req.Mode == "tmux" {
-						if !nh.HasFeature(proto.FeatureTmuxPaneOwnership) {
-							return corraldDone(nil, &sshx.ExitError{Status: 11})
-						}
-						if tmuxSockParam != "" && !nh.HasFeature(proto.FeatureTmuxCustomSocket) {
-							return corraldDone(nil, &sshx.ExitError{Status: 11})
-						}
-					}
+					return corraldDone(nil, &sshx.ExitError{Status: 11})
 				}
 				continue
 
@@ -1507,4 +1428,77 @@ func (s *Server) runGated(ctx context.Context, sess *term.Session, req gatedReq)
 		}
 		return corraldDone(nil, fmt.Errorf("%w: %w", gw.ErrUnknownResult, err))
 	}
+}
+
+func isAgyV3Gate(gate string) bool {
+	return strings.HasPrefix(gate, "afree:") ||
+		strings.HasPrefix(gate, "abox:") ||
+		gate == "amode" ||
+		gate == "astop" ||
+		gate == "aescp" ||
+		strings.HasPrefix(gate, "aescp:") ||
+		strings.HasPrefix(gate, "asendnow:")
+}
+
+// corraldSupportsGate verifies that cl advertises every protocol feature
+// required to execute req safely on corrald. Returns (supported, canFallbackSSH).
+// Called BOTH before the first PaneSend AND after any ErrHandoffInProgress
+// client replacement (when inProgressEpoch == "", before any write starts).
+func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate, customSock bool) (supported, canFallbackSSH bool) {
+	hello := cl.LastHello()
+	if isCallGate {
+		if hello == nil || !hello.HasFeature(proto.FeatureCallIDSendGate) || !hello.HasFeature(proto.FeatureCallIDStrictGate) {
+			return false, false
+		}
+	}
+	if strings.HasPrefix(req.Gate, "sem:") {
+		if hello == nil || !hello.HasFeature(proto.FeatureReplySemanticGate) {
+			return false, false
+		}
+		if convo.IsMenuDigitKeys(req.Keys) && !hello.HasFeature(proto.FeatureReplyMenuVerify) {
+			return false, false
+		}
+	}
+	if !isCallGate && lenSpec == "keys" && isReplyGate(req.Gate) && (convo.IsMenuDigitKeys(req.Keys) || keysHasEnter(req.Keys)) {
+		if hello == nil || !hello.HasFeature(proto.FeatureReplyMenuVerify) {
+			return false, true
+		}
+		if (strings.HasPrefix(req.Gate, "preply:") || strings.HasPrefix(req.Gate, "creply:") || strings.EqualFold(req.Agent, "codex")) &&
+			(!hello.HasFeature(proto.FeatureReplyMenuVerifyPlan) || !hello.HasFeature(proto.FeatureReplyMenuVerifyCodexPartial)) {
+			return false, true
+		}
+	}
+	if strings.HasPrefix(req.Gate, "replycd:") {
+		if hello == nil || !hello.HasFeature(proto.FeatureReplyCountdownGate) {
+			return false, true
+		}
+	}
+	if strings.HasPrefix(req.Gate, "lookcd:") {
+		if hello == nil || !hello.HasFeature(proto.FeatureLookCountdownGate) {
+			return false, true
+		}
+	}
+	if isAgyV3Gate(req.Gate) {
+		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase1) || !hello.HasFeature(proto.FeatureAgyClassfixV3) {
+			return false, true
+		}
+		if (req.Gate == "afree:"+agySurveyBoxDigest || (req.Gate == "amode" && req.AgySurveyRecover)) && !hello.HasFeature(proto.FeatureAgySurveyRecover) {
+			return false, true
+		}
+	}
+	if strings.HasPrefix(req.Gate, "areplyv2:") {
+		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase2) {
+			return false, true
+		}
+	}
+	if req.Mode == "tmux" {
+		canFB := !strings.HasPrefix(req.Gate, "sem:") && !isCallGate
+		if customSock && (hello == nil || !hello.HasFeature(proto.FeatureTmuxCustomSocket)) {
+			return false, canFB
+		}
+		if hello == nil || !hello.HasFeature(proto.FeatureTmuxPaneOwnership) {
+			return false, canFB
+		}
+	}
+	return true, false
 }

@@ -62,7 +62,7 @@ var (
 	menuNumberedRowRe       = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?([❯›>▶→●◉])?(?:\s*[↑↓])?\s*([1-9])[.)]\s+(\S.*?)\s*[│|]?\s*$`)
 	menuScrolledRowRe       = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*(?:[❯›>▶→●◉])?|[❯›>▶→●◉]\s*[↑↓])\s*[1-9][.)]\s+`)
 	menuMoreLineRe          = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
-	menuKeyHintRe           = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)`)
+	menuKeyHintRe           = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|later|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|later|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)`)
 	menuStrictHintSplitRe   = regexp.MustCompile(`(?i)\s*[,·•|]\s*|\s+or\s+|\s{2,}`)
 	menuStrictHintSegRe     = regexp.MustCompile(`(?i)^(?:(?:press\s+)?(?:esc|escape)\s+(?:to\s+)?(?:cancel|close|skip|later|go\s+back|back|dismiss|interrupt|exit|quit)|(?:press\s+)?enter\s+(?:to\s+)?(?:select|confirm|continue|submit(?:\s+(?:all|answer))?|write-in)|(?:press\s+)?(?:1-[2-9]|(?:number|digit)s?)\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:tab(?:/arrow\s+keys)?|arrow\s+keys|[↑↓←→]+(?:/[↑↓←→]+)?)\s+(?:to\s+)?(?:navigate(?:\s+questions)?|switch(?:\s+questions)?|select|move|amend|add\s+notes|back|next|go\s+back)|space\s+(?:to\s+)?(?:toggle(?:\s+[\w-]+)?|select)|(?:shift\+tab|ctrl\+[a-z](?:\s+[a-z])?|alt\+[a-z]|\^[a-z])\s+(?:to\s+)?(?:approve(?:\s+with\s+this\s+feedback)?|edit(?:/expand(?:\s+command)?|\s+in\s+vim|\s+command)?|expand(?:\s+command)?|review(?:\s+artifacts)?|cycle(?:\s+[\w-]+)?|quit|exit|cancel|interrupt|toggle(?:\s+[\w-]+)?|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)|(?:notes:\s*press\s+)?n\s+to\s+add\s+notes|f\s+(?:to\s+)?(?:see\s+)?full\s+diff)$`)
 	menuHintOrBlankRe       = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|quit|dismiss|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
@@ -106,7 +106,7 @@ var (
 	menuChatRowRe      = regexp.MustCompile(`(?i)^\s*(?:❯\s+)?Chat about this\s*$`)
 	menuSubmitRowRe    = regexp.MustCompile(`^(?:\s*([❯›>])\s+|\s+)(Submit(?:\s+All)?|Next)\s*$`)
 	menuAskFooterCueRe = regexp.MustCompile(`(?i)\bto\s+navigate\b|\bto\s+switch\b|\bspace\s+(?:to\s+)?toggle\b|\benter\s+(?:to\s+)?(?:select|submit(?:\s+all)?)\b|\bsubmit\s+all\b|\bnotes:\s*press\s+n\b`)
-	menuFooterHintRe   = regexp.MustCompile(`(?i)^(?:(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:/[↑↓←→]+)?)(?:/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to\s+(?:cancel|close|skip|go\s+back|back|dismiss|interrupt|exit|quit|select|confirm|continue|submit(?:\s+(?:all|answer))?|choose|pick|navigate(?:\s+questions)?|switch(?:\s+questions)?|move|amend|add\s+notes|toggle(?:\s+[\w-]+)?|cycle(?:\s+[\w-]+)?|approve(?:\s+with\s+this\s+feedback)?|edit(?:\s+in\s+vim)?|expand|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)$`)
+	menuFooterHintRe   = regexp.MustCompile(`(?i)^(?:(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:/[↑↓←→]+)?)(?:/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to\s+(?:cancel|close|skip|later|go\s+back|back|dismiss|interrupt|exit|quit|select|confirm|continue|submit(?:\s+(?:all|answer))?|choose|pick|navigate(?:\s+questions)?|switch(?:\s+questions)?|move|amend|add\s+notes|toggle(?:\s+[\w-]+)?|cycle(?:\s+[\w-]+)?|approve(?:\s+with\s+this\s+feedback)?|edit(?:\s+in\s+vim)?|expand|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)$`)
 	menuFooterEscEntRe = regexp.MustCompile(`(?i)^(?:esc|enter)\s`)
 )
 
@@ -151,7 +151,7 @@ func isStrictMenuKeyHintLine(line string) bool {
 		menuCodexDanglingSepRe.MatchString(t) {
 		return false
 	}
-	if IsAskKeyHintLine(t) || isCompleteMenuFooter(t) || agyEscDisabledHintRe.MatchString(t) {
+	if IsAskKeyHintLine(t) || isCompleteMenuFooter(t) || IsAgyEscDisabledFooter(t) {
 		return true
 	}
 	parts := menuStrictHintSplitRe.Split(t, -1)
@@ -1180,9 +1180,9 @@ func ParseChoiceMenu(screen string) (*ParsedMenu, bool) {
 var (
 	agyMenuRuleRe          = regexp.MustCompile(`^[ \t]*─{12,}[ \t]*$`)
 	agyMenuCtxDivRe        = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
-	agyMenuActiveItemRowRe = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
-	agyMenuActiveSummaryRe = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\))\b`)
-	agyMenuFooterStatusRe  = regexp.MustCompile(`(?i)(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)`)
+	agyMenuActiveItemRowRe = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)))`)
+	agyMenuActiveSummaryRe = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more\b)`)
+	agyMenuFooterStatusRe  = regexp.MustCompile(`(?i)(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|none|/agents|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)`)
 )
 
 // trimAgyActiveItemsFooter anchors at the bottom of an Antigravity CLI screen
@@ -1909,6 +1909,18 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 				footerLimit++
 				continue
 			}
+			if st, joined, ok := MatchWrappedAgyEscDisabledFooter(lines, end-1); ok {
+				hasFooterCue = true
+				seenRealFooter = true
+				if footerLine == "" {
+					footerLine = strings.TrimSpace(joined)
+				}
+				span := end - st
+				end = st
+				totalSkipped += span
+				footerLimit++
+				continue
+			}
 			if st, joined, ok := JoinWrappedAskKeyHint(lines, end-1); ok && st < end-1 {
 				lowJoined := strings.ToLower(joined)
 				if strings.Contains(lowJoined, "space to toggle") || strings.Contains(lowJoined, "space toggle") {
@@ -1928,15 +1940,20 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			if end >= 2 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
 				!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) {
 				a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
-				if a != "" && b != "" && !IsAskKeyHintLine(a) && !isCompleteMenuFooter(a) && isCompleteMenuFooter(a+" "+b) {
-					lowAB := strings.ToLower(a + " " + b)
+				if a != "" && b != "" && !IsAskKeyHintLine(a) && !isCompleteMenuFooter(a) &&
+					(isCompleteMenuFooter(a+" "+b) || isStrictMenuKeyHintLine(a+" "+b) || isStrictMenuKeyHintLine(a+b)) {
+					joined := a + " " + b
+					if !isCompleteMenuFooter(joined) && !isStrictMenuKeyHintLine(joined) {
+						joined = a + b
+					}
+					lowAB := strings.ToLower(joined)
 					if strings.Contains(lowAB, "space to toggle") || strings.Contains(lowAB, "space toggle") {
 						hasSpaceToggle = true
 					}
 					hasFooterCue = true
 					seenRealFooter = true
 					if footerLine == "" {
-						footerLine = strings.TrimSpace(a + " " + b)
+						footerLine = strings.TrimSpace(joined)
 					}
 					end -= 2
 					totalSkipped += 2
@@ -1946,6 +1963,30 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			}
 		}
 		if !hasAskFooter {
+			if st, joined, ok := MatchWrappedAgyEscDisabledFooter(lines, end-1); ok {
+				hasFooterCue = true
+				seenRealFooter = true
+				if footerLine == "" {
+					footerLine = strings.TrimSpace(joined)
+				}
+				span := end - st
+				end = st
+				totalSkipped += span
+				footerLimit++
+				continue
+			}
+			if st, joined, ok := MatchWrappedAgyEscDisabledFooter(lines, end-1); ok {
+				hasFooterCue = true
+				seenRealFooter = true
+				if footerLine == "" {
+					footerLine = strings.TrimSpace(joined)
+				}
+				span := end - st
+				end = st
+				totalSkipped += span
+				footerLimit++
+				continue
+			}
 			if st, joined, ok := JoinWrappedAskKeyHint(lines, end-1); ok && st < end-1 {
 				hasFooterCue = true
 				seenRealFooter = true
@@ -1961,11 +2002,15 @@ func parseNumberedChoiceMenu(lines []string, told, codex, hasCodexFooter, hasCod
 			if end >= 2 && !strings.Contains(l, "❯") && !menuNumberedRowRe.MatchString(l) &&
 				!strings.Contains(lines[end-2], "❯") && !menuNumberedRowRe.MatchString(lines[end-2]) {
 				a, b := strings.TrimSpace(lines[end-2]), strings.TrimSpace(l)
-				if a != "" && b != "" && !IsAskKeyHintLine(a) && isCompleteMenuFooter(a+" "+b) {
+				if a != "" && b != "" && !IsAskKeyHintLine(a) && (isCompleteMenuFooter(a+" "+b) || isStrictMenuKeyHintLine(a+" "+b) || isStrictMenuKeyHintLine(a+b)) {
+					joined := a + " " + b
+					if !isCompleteMenuFooter(joined) && !isStrictMenuKeyHintLine(joined) {
+						joined = a + b
+					}
 					hasFooterCue = true
 					seenRealFooter = true
 					if footerLine == "" {
-						footerLine = strings.TrimSpace(a + " " + b)
+						footerLine = strings.TrimSpace(joined)
 					}
 					end -= 2
 					totalSkipped += 2

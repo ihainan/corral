@@ -49,6 +49,72 @@ function escLabelKey(action: EscAction): 'convo.pressEscBack' | 'convo.pressEscS
   }
 }
 
+export function escActionLabel(action: EscAction, fallbackRejectKey: 'reply.esc' | 'convo.pressEsc' = 'convo.pressEsc'): string {
+  if (action === 'later') {
+    const isZh = /[\u4e00-\u9fff]/.test(t('convo.pressEscSkip'))
+    return isZh ? '稍后回答 (Esc)' : 'Answer later (Esc)'
+  }
+  if (action === 'reject') return t(fallbackRejectKey)
+  return t(escLabelKey(action))
+}
+
+function AgySpecialReadonlyCard({
+  reason,
+  onOpenTerminal,
+  fresh = false,
+  inDialog = false,
+}: {
+  reason: 'subagent_view' | 'workspace_trust'
+  onOpenTerminal?: () => void
+  fresh?: boolean
+  inDialog?: boolean
+}) {
+  const isZh = /[\u4e00-\u9fff]/.test(t('approval.readonlyIncomplete'))
+  const heading =
+    reason === 'subagent_view'
+      ? isZh
+        ? '正在查看子智能体轨迹'
+        : 'Viewing subagent trajectory'
+      : isZh
+        ? '需要确认工作区信任'
+        : 'Workspace trust confirmation required'
+  const desc =
+    reason === 'subagent_view'
+      ? isZh
+        ? '当前终端正处于 Antigravity 只读子智能体轨迹视图，无法在对话卡片中执行工具审批。请打开终端并使用 /bots 返回主会话。'
+        : 'This terminal is displaying a read-only Antigravity subagent trajectory view. Open the terminal and use /bots to return to the main session.'
+      : isZh
+        ? 'Antigravity CLI 正在询问是否信任当前项目工作区，请打开终端确认后再继续。'
+        : 'Antigravity CLI is asking whether to trust this workspace. Open the terminal to confirm and continue.'
+  const inner = (
+    <>
+      <div className="convo-ask-ro-head">
+        <div className="convo-ask-q">{heading}</div>
+        <p className="convo-ask-ro-desc">{desc}</p>
+      </div>
+      {onOpenTerminal && (
+        <div className="convo-ask-ro-actions">
+          <button type="button" className="btn btn-primary convo-ask-ro-open" onClick={() => onOpenTerminal()}>
+            {t('convo.openTerminal')}
+          </button>
+        </div>
+      )}
+    </>
+  )
+  if (inDialog) {
+    return (
+      <div className="convo-ask-ro is-dialog" data-readonly-reason={reason}>
+        {inner}
+      </div>
+    )
+  }
+  return (
+    <div className={'convo-ask convo-ask-ro' + (fresh ? ' is-new' : '')} role="group" aria-label={heading} data-readonly-reason={reason}>
+      {inner}
+    </div>
+  )
+}
+
 interface Screen {
   text: string
   ansi_text?: string // (ANSI-preserved visible screen for OpenCode v2 horizontal focus parsing; never rendered in <ScreenText>)
@@ -566,7 +632,14 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const region = screen ? promptRegion(screen.text) : { lines: [], found: false }
   const dialogLines = trimPlainLines(whole || region.found ? region.lines : region.lines.slice(-shownLines))
   const title = agent.agent || t('reply.terminal')
-  const readonlyApproval = forcedReadonly || refusalCode === 'approval_terminal_only' || shouldShowReadonlyApproval(agent.agent, screen)
+  const readonlyReason = screen?.approval_readonly_reason
+  const agySpecialReadonlyReason =
+    readonlyReason === 'subagent_view' || readonlyReason === 'workspace_trust' ? readonlyReason : null
+  const readonlyApproval =
+    forcedReadonly ||
+    refusalCode === 'approval_terminal_only' ||
+    agySpecialReadonlyReason !== null ||
+    shouldShowReadonlyApproval(agent.agent, screen)
   const serverScreenNotReady = !readonlyApproval && !!screen && screen.screen_not_ready === true && !failed
   const loadModalNow = useRef(load)
   loadModalNow.current = load
@@ -608,7 +681,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const q = asked ? asked.question : dv ? dv.title : (screen ? question(screen.text) : '') || block?.question || ''
   const nonToolStartup = !!screen && isNonToolStartupMenu(screen.text, agent.agent)
   const termOnlyReason = !!screen && opts.length === 0 ? terminalOnlyStartupReason(screen.text) : null
-  const escAction = screen ? escActionOf(screen.text) : 'reject'
+  const escAction = screen ? escActionOf(screen.text, agent.agent) : 'reject'
   const questionOnly = !!screen && folds(screen)
   // (A Codex question: the person's own words as "None of the above"'s, or as
   // a note to the choice clicked — as in the chat's card, codexAnswer.ts.)
@@ -677,6 +750,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
       {readonlyApproval ? (
         !screen && !failed ? (
           <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+        ) : agySpecialReadonlyReason ? (
+          <AgySpecialReadonlyCard reason={agySpecialReadonlyReason} onOpenTerminal={openTerminal} inDialog />
         ) : (
           <ReadonlyApprovalCard
             agent={agent.agent}
@@ -922,7 +997,7 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
             )}
             {!termOnlyReason && (agyWriteInOpen || (escAction !== 'none' && !(nonToolStartup && opts.length > 0 && escAction === 'reject'))) && (
               <button type="button" className="btn btn-ghost btn-sm" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
-                {agyWriteInOpen ? t('convo.pressEscBack') : escAction !== 'reject' ? t(escLabelKey(escAction)) : t('reply.esc')}
+                {agyWriteInOpen ? t('convo.pressEscBack') : escActionLabel(escAction, 'reply.esc')}
               </button>
             )}
             {opts.length > 0 && (block || asked || questionOnly) && (
@@ -1619,10 +1694,14 @@ export function InlineReply({
     // (Its end: what it asks is drawn last, at the bottom of the screen.)
     if (pre.current) pre.current.scrollTop = pre.current.scrollHeight
   }, [screen, shown, !block])
+  const inlineReadonlyReason = screen?.approval_readonly_reason
+  const inlineAgySpecialReadonlyReason =
+    inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust' ? inlineReadonlyReason : null
   const readonlyApproval =
     Boolean(forcedReadonly) ||
     sendRefusalCode === 'approval_terminal_only' ||
     driven.refusalCode === 'approval_terminal_only' ||
+    inlineAgySpecialReadonlyReason !== null ||
     shouldShowReadonlyApproval(target.agent, screen)
   // While an approval/question/trust dialog is first opening, the agent's
   // session file or herdr status may flip to waiting before the terminal screen
@@ -1767,6 +1846,9 @@ export function InlineReply({
   }
   if (readonlyApproval) {
     if (!screen && !failed) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+    if (inlineAgySpecialReadonlyReason) {
+      return <AgySpecialReadonlyCard reason={inlineAgySpecialReadonlyReason} onOpenTerminal={showTerminal} fresh={fresh} />
+    }
     return (
       <ReadonlyApprovalCard
         agent={target.agent}
@@ -1925,7 +2007,7 @@ export function InlineReply({
   const q = cx ? cx.question : dv ? dv.title : (screen ? question(screen.text) : '') || block?.question || ''
   const nonToolStartup = !!screen && isNonToolStartupMenu(screen.text, target.agent)
   const termOnlyReason = !!screen && opts.length === 0 ? terminalOnlyStartupReason(screen.text) : null
-  const escAction = screen ? escActionOf(screen.text) : 'reject'
+  const escAction = screen ? escActionOf(screen.text, target.agent) : 'reject'
   const shownQ = block?.agent
     ? formatScreenSubagentHeading(block, t)
     : (block && /^Bash command$/i.test(block.head)) || (!block && authCmd.fromLog && !!authCmd.lines)
@@ -2177,7 +2259,7 @@ export function InlineReply({
               {(agyWriteInOpen || ((opts.length === 0 || (codexPartial && !opts.some((o) => /^No\b/i.test(o.label)))) && escAction !== 'none')) && !termOnlyReason && (
                 // (With choices, the last one says no, and Esc does too; without choices or when the No option fell off a short Codex pane, keep Esc available.)
                 <button type="button" className="btn btn-ghost btn-sm convo-ask-act" disabled={!screen || busy} onClick={() => !busy && void send({ keys: ['esc'] })}>
-                  {agyWriteInOpen ? t('convo.pressEscBack') : t(escLabelKey(escAction))}
+                  {agyWriteInOpen ? t('convo.pressEscBack') : escActionLabel(escAction, 'convo.pressEsc')}
                 </button>
               )}
             </div>

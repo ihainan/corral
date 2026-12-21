@@ -659,23 +659,33 @@ func (s *Server) agyLogOfPane(sess *term.Session, pane herdr.Pane) (logPath, sid
 	return "", ""
 }
 
-// agyTurnOutcomeForPane reads the tail of an Antigravity pane's
+var agyTurnOutcomeLogHook func(sess *term.Session, logPath, sid string) (turnOutcome, bool)
+
+// agyTurnOutcomeForLog reads the tail of a verified Antigravity
 // transcript_full.jsonl and any step_type=17 ERROR_MESSAGE rows from
 // conversations/<sid>.db that occurred after the latest transcript step.
-func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
-	l, sid := s.agyLogOfPane(sess, pane)
-	if l == "" {
+func (s *Server) agyTurnOutcomeForLog(sess *term.Session, logPath, sid string) turnOutcome {
+	cl, ok := cleanRemotePath(logPath)
+	if !ok || !convoLogOf("agy", cl, sid) {
+		return turnOutcome{}
+	}
+	if agyTurnOutcomeLogHook != nil {
+		if res, handled := agyTurnOutcomeLogHook(sess, cl, sid); handled {
+			return res
+		}
+	}
+	if sess == nil || sess.Client() == nil {
 		return turnOutcome{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), saidCodexWait)
 	defer cancel()
-	out, err := sshx.Output(ctx, sess.Client(), agyTailCommand(l, saidAgyTail), saidAgyTail+1024)
+	out, err := sshx.Output(ctx, sess.Client(), agyTailCommand(cl, saidAgyTail), saidAgyTail+1024)
 	if err != nil {
 		out = nil
 	}
 	maxStep, hasTranscript := agyTranscriptMaxStep(out)
 	var dbErrs []convo.AgyErrorStep
-	if dbPath := agyDBPathFromLog(l, sid); dbPath != "" {
+	if dbPath := agyDBPathFromLog(cl, sid); dbPath != "" {
 		minIdx := 0
 		if hasTranscript {
 			minIdx = maxStep + 1
@@ -687,6 +697,33 @@ func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turn
 		res.checkedNoUser = false
 	}
 	return res
+}
+
+// agyTurnOutcomeForPaneWithLog probes an Antigravity CLI pane's turn outcome,
+// preferring a caller-supplied verified (hintLog, hintSID) from tmux process
+// scanning before falling back to open chat state or herdr lineage.
+func (s *Server) agyTurnOutcomeForPaneWithLog(sess *term.Session, pane herdr.Pane, hintLog, hintSID string) turnOutcome {
+	if cl, ok := cleanRemotePath(hintLog); ok {
+		useSID := strings.TrimSpace(hintSID)
+		if useSID == "" && pane.AgentSession != nil {
+			useSID = strings.TrimSpace(pane.AgentSession.Value)
+		}
+		if convoLogOf("agy", cl, useSID) {
+			return s.agyTurnOutcomeForLog(sess, cl, useSID)
+		}
+	}
+	l, sid := s.agyLogOfPane(sess, pane)
+	if l == "" {
+		return turnOutcome{}
+	}
+	return s.agyTurnOutcomeForLog(sess, l, sid)
+}
+
+// agyTurnOutcomeForPane reads the tail of an Antigravity pane's
+// transcript_full.jsonl and any step_type=17 ERROR_MESSAGE rows from
+// conversations/<sid>.db that occurred after the latest transcript step.
+func (s *Server) agyTurnOutcomeForPane(sess *term.Session, pane herdr.Pane) turnOutcome {
+	return s.agyTurnOutcomeForPaneWithLog(sess, pane, "", "")
 }
 
 // agyTailCommand prints the end of an Antigravity transcript — its last n
@@ -733,6 +770,27 @@ func agyTranscriptMaxStep(tail []byte) (int, bool) {
 		}
 	}
 	return maxStep, found
+}
+
+// normalizeAgyTurnFailKind maps an Antigravity turn error classification onto
+// the canonical badge taxonomy (or "" when empty).
+func normalizeAgyTurnFailKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "":
+		return ""
+	case "rate_limit":
+		return "rate_limit"
+	case "authentication_failed":
+		return "authentication_failed"
+	case "billing_error":
+		return "billing_error"
+	case "server_error":
+		return "server_error"
+	case "invalid_request":
+		return "invalid_request"
+	default:
+		return "unknown"
+	}
 }
 
 // agyErrorStepFailKind classifies an explicit Antigravity ERROR_MESSAGE step

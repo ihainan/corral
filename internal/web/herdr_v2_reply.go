@@ -444,6 +444,12 @@ func (s *Server) populateHerdrScreenV2(
 	}
 	rd := convo.CheckDialogReady(agentKind, full)
 	if !rd.Ready {
+		if agentKind == "agy" && rd.Reason == "agy_subagent_view" {
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = "subagent_view"
+			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			return
+		}
 		if agentKind == "agy" && (rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view") {
 			roReason := strings.TrimPrefix(rd.Reason, "agy_")
 			resp["approval_readonly"] = true
@@ -508,6 +514,12 @@ func (s *Server) populateHerdrScreenV2(
 	}
 
 	if agentKind == "agy" {
+		if convo.IsAgyWorkspaceTrustDialog(rd) {
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = "workspace_trust"
+			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			return
+		}
 		agySID, agyLog, agyCWD, bindPID, bindStart, ok := s.resolveAgyHerdrBinding(sess, pane, hp)
 		degradeAgyReadonly := func(roReason string, rawLog []byte) {
 			resp["approval_readonly"] = true

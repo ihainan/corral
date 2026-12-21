@@ -28,9 +28,11 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-21",
 		Zh: []string{
 			"当 Antigravity 终端在回合结束后弹出体验反馈问卷时，主机辅助进程会在发送对话消息或切换权限模式前自动跳过该问卷并恢复输入框，兼容窄屏折行状态栏，无需切回终端手动处理。",
+			"升级 Antigravity 终端的输入框与安全门禁核对：兼容窄屏下中断提示、压缩取消提示及展开态附件列表的折行显示；存在折叠草稿行或已附加媒体时不再误判为空输入框；为中断、面板关闭 Esc 与立即发送增加发键前实时画面核对，防止面板或审批切换瞬间误按；同时补齐新审批标题与子智能体只读视图的排除规则。",
 		},
 		En: []string{
 			"When Antigravity displays its post-turn experience feedback prompt in the terminal, the host helper now automatically skips it and restores the input box before sending chat messages or switching permission modes, including on narrow wrapped status bars.",
+			"Upgraded Antigravity terminal input-box and send-gate verification: handles narrow-width wrapped interrupted/compaction headers and expanded attachment rows, treats folded draft lines and attached media as non-empty so new messages cannot overwrite them, adds live pre-send screen gates for interrupt, panel Escape, and send-now actions so rapid UI transitions cannot misdeliver keys, and expands exclusions for new approval prompts and read-only subagent views.",
 		},
 	},
 	{

@@ -12,6 +12,8 @@ export interface RecentInterrupt {
   text: string
   at: number
   afterSeq: number
+  userSeq?: number
+  round?: number
 }
 
 // normalizeDraftCompare preserves all whitespace verbatim (only normalizing
@@ -36,26 +38,55 @@ function sameInterruptBind(recentBind: string, bind: string): boolean {
 
 // isInterruptedReturnedDraft reports whether a Claude Code or Antigravity
 // terminal box_draft matches the exact message that was just interrupted on the
-// same bound process. Never matches truncated drafts or partial prefixes so
-// user edits are preserved.
+// same bound process. Fail-closed: never matches truncated/incomplete drafts,
+// non-">" prompts, folded/attached boxes, round changes, or when newer user
+// input/queued messages arrived after the interrupt.
 export function isInterruptedReturnedDraft(input: {
   agent?: string
   bind: string
   draft?: string
+  complete?: boolean
   truncated?: boolean
+  chevron?: string
   recent: RecentInterrupt | null
+  entries?: EntryLikeForInterrupt[]
+  round?: number
+  hasNewInputAfter?: boolean
   now?: number
 }): boolean {
-  const { agent, bind, draft, truncated, recent, now = Date.now() } = input
+  const { agent, bind, draft, complete, truncated, chevron, recent, entries, round, hasNewInputAfter, now = Date.now() } = input
   const kind = agent ?? 'claude'
   if (kind !== 'claude' && kind !== 'agy') return false
   if (!recent || !sameInterruptBind(recent.bind, bind)) return false
   if (now - recent.at > INTERRUPT_DRAFT_WINDOW_MS || now < recent.at - 1000) return false
-  if (truncated) return false
+  if (truncated || complete === false || hasNewInputAfter) return false
+  if (kind === 'agy') {
+    if (complete !== true) return false
+    if (chevron !== '>') return false
+    if (recent.userSeq === undefined) return false
+    if (recent.round === undefined || round === undefined || round !== recent.round) return false
+  } else if (recent.round !== undefined && round !== undefined && round !== recent.round) {
+    return false
+  }
   const got = normalizeDraftCompare(draft ?? '')
   const sent = normalizeDraftCompare(recent.text)
   if (!got || !sent) return false
-  return got === sent
+  if (got !== sent) return false
+  if (entries) {
+    let usersAfter = 0
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i]
+      if (e.gone) continue
+      const newerThanInterrupt =
+        e.seq > recent.afterSeq || (recent.userSeq !== undefined && e.seq > recent.userSeq)
+      if (newerThanInterrupt && e.role === 'user') {
+        if (kind === 'agy') return false
+        usersAfter++
+        if (usersAfter > 1 || entryUserText(e) !== sent) return false
+      }
+    }
+  }
+  return true
 }
 
 const isInterruptNoteText = (s?: string) =>

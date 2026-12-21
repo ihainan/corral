@@ -1894,6 +1894,9 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 					} else if simMode == "recover_survey" && txt == "0" && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
+					} else if (simMode == "recover_bang" || simMode == "recover_colon" || simMode == "recover_survey") && strings.HasPrefix(txt, "\x1b[200~") && strings.HasSuffix(txt, "\x1b[201~") {
+						pastedTxt := strings.TrimSuffix(strings.TrimPrefix(txt, "\x1b[200~"), "\x1b[201~")
+						screen = strings.Replace(screen, "\n> \n", "\n> "+pastedTxt+"\n", 1)
 					}
 					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
 				case "pane.send_keys":
@@ -2202,13 +2205,14 @@ while True:
 	}
 	mu.Unlock()
 
-	// P1-1: Insert-mode partial shrink (Stage 1 removes one line, box != initBox):
-	// Stage 2 runs another Stage-1 pass and NEVER types literal "ggdG" into Insert mode.
-	runPair("agy_clear_insert_shrink_no_ggdg_0", func() {
+	// P0-8: Insert-mode partial shrink (Stage 1 leaves residual text without Vim
+	// footer marker): MUST stop immediately after Stage 1 with exit 11 and NEVER
+	// send a second deletion pass or literal "ggdG" into Insert mode.
+	runPair("agy_clear_insert_shrink_refuse_11", func() {
 		mu.Lock()
 		screen, nextScr, simMode = draftScr, emptyScr, "insert_shrink"
 		mu.Unlock()
-	}, "abox:"+dDraft, "keys", []string{"agy_clear_draft"}, "", 0)
+	}, "abox:"+dDraft, "keys", []string{"agy_clear_draft"}, "", 11)
 	mu.Lock()
 	for _, r := range recorded {
 		if r.Method == "pane.send_text" {

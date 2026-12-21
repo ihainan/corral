@@ -109,6 +109,12 @@ type tmuxPaneRecord struct {
 	Ephemeral           bool
 	HostShort           string
 	PaneTitle           string
+	// Pre-collected live Antigravity CLI evidence (populated during tmux scan).
+	AgyTurnState      string // "working" | "complete" | ""
+	AgyTurnMark       string // monotonic step mark from transcript_full.jsonl
+	AgyScreenWaitKind string // "approve" | "question" | ""
+	AgyScreenIdle     bool   // true when live capture shows idle PromptModel box
+	AgyScreenActive   bool   // true when live capture shows active working footer/spinner
 }
 
 func sanitizeTmuxText(s string, maxRunes int) string {
@@ -787,9 +793,165 @@ type tmuxRawInference struct {
 	aborted            bool
 	abortedInterrupted bool
 	codexTurnMark      string
+	agyIdleConflict    bool
+}
+
+var agyTmuxWorkingTitleRe = regexp.MustCompile(`(?i)(?:^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿⏳]\s|\b(?:working|thinking|running)\b)`)
+
+func agyTmuxTitleWorking(title string) bool {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return false
+	}
+	return agyTmuxWorkingTitleRe.MatchString(t)
+}
+
+// parseTmuxAgyTranscriptTail infers Antigravity CLI's current turn state and a
+// monotonic step mark from the tail of transcript_full.jsonl.
+//   - "working": latest real turn is still executing (USER_INPUT, PLANNER_RESPONSE
+//     with pending tool_calls, or GENERIC tool result awaiting next planner step).
+//   - "complete": latest real turn ended explicitly (PLANNER_RESPONSE with no
+//     tool_calls, ERROR_MESSAGE, or final swarm_wait DONE).
+//   - "": no parseable real turn row in tail.
+func parseTmuxAgyTranscriptTail(raw []byte) (turnState, turnMark string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var (
+		maxStep    = -1
+		lastType   string
+		state      string
+		pendingCnt int
+		pendingRaw []string
+	)
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var r struct {
+			StepIndex *int   `json:"step_index"`
+			Type      string `json:"type"`
+			Status    string `json:"status"`
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				Name string `json:"name"`
+			} `json:"tool_calls"`
+		}
+		if json.Unmarshal(line, &r) != nil || r.Type == "" {
+			continue
+		}
+		if r.StepIndex != nil && *r.StepIndex > maxStep {
+			maxStep = *r.StepIndex
+		}
+		switch r.Type {
+		case "USER_INPUT":
+			if !strings.Contains(r.Content, "<USER_REQUEST>") && strings.Contains(r.Content, "<SYSTEM_MESSAGE>") {
+				continue
+			}
+			pendingCnt = 0
+			pendingRaw = nil
+			state = "working"
+			lastType = r.Type
+		case "PLANNER_RESPONSE":
+			pendingCnt = len(r.ToolCalls)
+			pendingRaw = pendingRaw[:0]
+			for _, tc := range r.ToolCalls {
+				pendingRaw = append(pendingRaw, tc.Name)
+			}
+			if pendingCnt > 0 {
+				state = "working"
+			} else {
+				state = "complete"
+			}
+			lastType = r.Type
+		case "GENERIC":
+			rawTool := ""
+			if len(pendingRaw) > 0 {
+				rawTool = pendingRaw[0]
+				pendingRaw = pendingRaw[1:]
+			}
+			if pendingCnt > 0 {
+				pendingCnt--
+			}
+			if rawTool == "swarm_wait" && strings.EqualFold(strings.TrimSpace(r.Status), "DONE") && pendingCnt == 0 {
+				state = "complete"
+			} else {
+				state = "working"
+			}
+			lastType = r.Type
+		case "ERROR_MESSAGE":
+			pendingCnt = 0
+			pendingRaw = nil
+			state = "complete"
+			lastType = r.Type
+		}
+	}
+	if state == "" {
+		return "", ""
+	}
+	if maxStep >= 0 {
+		turnMark = fmt.Sprintf("agy:%d:%s:%s", maxStep, lastType, state)
+	}
+	return state, turnMark
+}
+
+var agyTmuxActiveFooterRe = regexp.MustCompile(`(?i)^[ \t]*esc[ \t]+to[ \t]+cancel\b|^[ \t]*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏][ \t]+\S|^[ \t]*(?:working|thinking)\.{0,3}(?:[ \t]*\([0-9]+s\)|[ \t]+·|[ \t]*$)`)
+
+// classifyTmuxAgyScreen evaluates a live Antigravity CLI tmux pane capture for
+// active waiting dialogs, active execution cues, or an idle PromptModel box.
+func classifyTmuxAgyScreen(screen string) (waitKind string, isIdle bool, isActive bool) {
+	if strings.TrimSpace(screen) == "" {
+		return "", false, false
+	}
+	if waits, kind, _ := classifyAgyBgWait(screen); waits {
+		return string(kind), false, false
+	}
+	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	if _, bot, ok := agyBoxBounds(lines); ok {
+		for i := bot + 1; i < len(lines); i++ {
+			if agyWorkingCancelRe.MatchString(lines[i]) {
+				return "", false, true
+			}
+		}
+		return "", true, false
+	}
+	tailStart := len(lines) - 10
+	if tailStart < 0 {
+		tailStart = 0
+	}
+	for i := tailStart; i < len(lines); i++ {
+		if agyCol0AssistantRe.MatchString(lines[i]) {
+			continue
+		}
+		if agyTmuxActiveFooterRe.MatchString(strings.TrimSpace(lines[i])) {
+			return "", false, true
+		}
+	}
+	return "", false, false
 }
 
 func inferTmuxRawStatus(pane tmuxPaneRecord, p *convoProc, cands []convoCand, hostNow int64, prev *tmuxPaneState, now time.Time) tmuxRawInference {
+	// Live Antigravity CLI screen evidence: when the live tmux capture shows an
+	// idle PromptModel input box with no active spinner, waiting dialog, or
+	// working title, it overrides a stale JSONL "working" tail (e.g. a 429 or
+	// API error whose step_type=17 ERROR_MESSAGE is written only to
+	// conversations/<sid>.db and omitted from transcript_full.jsonl).
+	agyScreenShowsIdle := p.agent == "agy" &&
+		pane.AgyScreenIdle &&
+		!pane.AgyScreenActive &&
+		pane.AgyScreenWaitKind == "" &&
+		!agyTmuxTitleWorking(pane.PaneTitle)
+
+	// Live Antigravity CLI working/waiting evidence takes precedence over a
+	// cached idle prev.convoStatus so newly opened dialogs or active tool calls
+	// are never masked by a stale idle snapshot.
+	hasLiveAgyActiveOrWait := p.agent == "agy" && (pane.AgyScreenWaitKind != "" ||
+		(pane.AgyTurnState == "working" && !agyScreenShowsIdle) ||
+		pane.AgyScreenActive ||
+		agyTmuxTitleWorking(pane.PaneTitle))
+
 	// Prefer fresh live conversation status when it matches the exact same process.
 	if prev != nil && prev.convoPID == p.pid && prev.convoStart == p.start && prev.convoStatus != "" && now.Sub(prev.convoAt) < tmuxConvoStatusFresh {
 		switch prev.convoStatus {
@@ -799,13 +961,68 @@ func inferTmuxRawStatus(pane tmuxPaneRecord, p *convoProc, cands []convoCand, ho
 			}
 			return tmuxRawInference{status: herdr.StatusIdle}
 		case "busy", "shell":
+			if p.agent == "agy" && pane.AgyScreenWaitKind != "" {
+				return tmuxRawInference{status: herdr.StatusBlocked, waitKind: pane.AgyScreenWaitKind, codexTurnMark: pane.AgyTurnMark}
+			}
+			if agyScreenShowsIdle {
+				return tmuxRawInference{
+					status:           herdr.StatusIdle,
+					explicitComplete: true,
+					codexTurnMark:    pane.AgyTurnMark,
+					agyIdleConflict:  pane.AgyTurnState == "working",
+				}
+			}
 			return tmuxRawInference{status: herdr.StatusWorking}
 		case "idle":
-			return tmuxRawInference{status: herdr.StatusIdle, explicitComplete: true}
+			if !hasLiveAgyActiveOrWait {
+				return tmuxRawInference{
+					status:           herdr.StatusIdle,
+					explicitComplete: true,
+					codexTurnMark:    pane.AgyTurnMark,
+					agyIdleConflict:  agyScreenShowsIdle && pane.AgyTurnState == "working",
+				}
+			}
 		}
 	}
 
 	switch p.agent {
+	case "agy":
+		if pane.AgyScreenWaitKind != "" {
+			return tmuxRawInference{status: herdr.StatusBlocked, waitKind: pane.AgyScreenWaitKind, codexTurnMark: pane.AgyTurnMark}
+		}
+		if pane.AgyScreenActive || agyTmuxTitleWorking(pane.PaneTitle) {
+			return tmuxRawInference{status: herdr.StatusWorking, codexTurnMark: pane.AgyTurnMark}
+		}
+		if pane.AgyScreenIdle {
+			return tmuxRawInference{
+				status:           herdr.StatusIdle,
+				explicitComplete: true,
+				codexTurnMark:    pane.AgyTurnMark,
+				agyIdleConflict:  pane.AgyTurnState == "working",
+			}
+		}
+		if pane.AgyTurnState == "working" {
+			return tmuxRawInference{status: herdr.StatusWorking, codexTurnMark: pane.AgyTurnMark}
+		}
+		if pane.AgyTurnState == "complete" {
+			return tmuxRawInference{status: herdr.StatusIdle, explicitComplete: true, codexTurnMark: pane.AgyTurnMark}
+		}
+		switch p.procStatus {
+		case "waiting":
+			if tmuxWaitingAnswerable(p.waitingFor) {
+				return tmuxRawInference{status: herdr.StatusBlocked, waitKind: tmuxWaitKindFor(p.agent, p.waitingFor), codexTurnMark: pane.AgyTurnMark}
+			}
+			return tmuxRawInference{status: herdr.StatusIdle, explicitComplete: true, codexTurnMark: pane.AgyTurnMark}
+		case "busy", "shell":
+			return tmuxRawInference{status: herdr.StatusWorking, codexTurnMark: pane.AgyTurnMark}
+		case "idle":
+			return tmuxRawInference{status: herdr.StatusIdle, explicitComplete: true, codexTurnMark: pane.AgyTurnMark}
+		}
+		wrote := procWrote(*p, cands)
+		if wrote > 0 && hostNow > 0 && hostNow-wrote <= tmuxActiveWriteWindow.Milliseconds() {
+			return tmuxRawInference{status: herdr.StatusWorking, codexTurnMark: pane.AgyTurnMark}
+		}
+		return tmuxRawInference{status: herdr.StatusIdle, codexTurnMark: pane.AgyTurnMark}
 	case "claude":
 		switch p.procStatus {
 		case "waiting":
@@ -886,6 +1103,12 @@ type tmuxPaneState struct {
 	exitConfidence   int
 	exitSource       string
 	failed           string
+	agyFailedRound   int64
+	agyFailedSeq     uint64
+	agyLogPath       string
+	agyErrProbeAt    time.Time
+	agyErrProbeMark  string
+	agyErrProbeTries int
 	suppressArmFrom  int64
 	suppressArmUntil time.Time
 	codexTurnMark    string
@@ -1142,12 +1365,27 @@ type tmuxTransitionEvent struct {
 	round     int64
 }
 
+type tmuxAgyErrProbe struct {
+	paneID    string
+	pane      herdr.Pane
+	serverPID string
+	round     int64
+	logPath   string
+	sid       string
+}
+
+const (
+	tmuxAgyErrProbeMinInterval = 10 * time.Second
+	tmuxAgyErrProbeMaxTries    = 3
+)
+
 type tmuxTransitionResult struct {
 	summary         tmuxSummary
 	summaryBytes    []byte
 	changed         bool
 	notifyChanged   bool
 	transitions     []tmuxTransitionEvent
+	agyErrProbes    []tmuxAgyErrProbe
 	relocPanes      []string
 	gonePanes       []string
 	exitedPersists  []*tmuxExitedAgent
@@ -1866,6 +2104,12 @@ func (tr *tmuxSessionTracker) applyScanFull(
 				since = wrote
 			}
 			newInstID := tr.computeInstanceID(pane.ServerPID, pane.ServerStart, pane.PaneID, proc.pid, proc.start, pane.PanePID)
+			verifiedAgyLog := ""
+			if isAgyAgent(proc.agent) {
+				if cl, ok := cleanRemotePath(proc.log); ok && convoLogOf("agy", cl, sid) {
+					verifiedAgyLog = cl
+				}
+			}
 			st = &tmuxPaneState{
 				instanceID:    newInstID,
 				occupantID:    occID,
@@ -1876,6 +2120,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 				pid:           proc.pid,
 				start:         proc.start,
 				sid:           sid,
+				agyLogPath:    verifiedAgyLog,
 				status:        nextStatus,
 				waitKind:      waitKind,
 				round:         rn,
@@ -1906,6 +2151,19 @@ func (tr *tmuxSessionTracker) applyScanFull(
 					round:     st.round,
 				})
 			}
+			if isAgyAgent(proc.agent) && inf.agyIdleConflict && (nextStatus == herdr.StatusDone || nextStatus == herdr.StatusIdle) {
+				st.agyErrProbeAt = now
+				st.agyErrProbeMark = inf.codexTurnMark
+				st.agyErrProbeTries = 1
+				res.agyErrProbes = append(res.agyErrProbes, tmuxAgyErrProbe{
+					paneID:    pane.PaneID,
+					pane:      makeTmuxHerdrPane(pane.PaneID, proc.agent, nextStatus, pane.PaneTitle, cwd, sid, termID),
+					serverPID: pane.ServerPID,
+					round:     st.round,
+					logPath:   st.agyLogPath,
+					sid:       st.sid,
+				})
+			}
 		} else {
 			// Same occupant in the same pane.
 			st = prev
@@ -1913,14 +2171,26 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			if !sameSession {
 				// /clear, /new, /resume inside the same agent process.
 				st.sid = sid
+				st.agyLogPath = ""
 				st.round = tr.nextRound(allocRound, pane.ServerPID, pane.PaneID)
 				st.seenRound = 0
 				st.suppressedRound = 0
 				st.interrupted = false
+				st.failed = ""
+				st.agyFailedRound = 0
+				st.agyFailedSeq++
+				st.agyErrProbeAt = time.Time{}
+				st.agyErrProbeMark = ""
+				st.agyErrProbeTries = 0
 				st.suppressArmFrom = 0
 				st.suppressArmUntil = time.Time{}
 				st.codexTurnMark = inf.codexTurnMark
 				res.relocPanes = append(res.relocPanes, pane.PaneID)
+			}
+			if isAgyAgent(proc.agent) {
+				if cl, ok := cleanRemotePath(proc.log); ok && convoLogOf("agy", cl, sid) {
+					st.agyLogPath = cl
+				}
 			}
 			prevStatus := st.status
 			prevRound := st.round
@@ -1956,6 +2226,12 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			if nextStatus == herdr.StatusWorking || nextStatus == herdr.StatusBlocked {
 				if nextStatus != prevStatus {
 					st.interrupted = false
+					st.failed = ""
+					st.agyFailedRound = 0
+					st.agyFailedSeq++
+					st.agyErrProbeAt = time.Time{}
+					st.agyErrProbeMark = ""
+					st.agyErrProbeTries = 0
 					st.suppressArmFrom = 0
 					st.suppressArmUntil = time.Time{}
 				}
@@ -2019,9 +2295,54 @@ func (tr *tmuxSessionTracker) applyScanFull(
 							round:     st.round,
 						})
 					}
+					// Trigger structured Antigravity CLI turn-end error probe on
+					// any working/blocked -> done/idle transition (including
+					// working -> idle when priorMatched/conflict converged),
+					// reusing the verified proc.log directly.
+					if isAgyAgent(proc.agent) && !st.interrupted &&
+						(nextStatus == herdr.StatusDone || nextStatus == herdr.StatusIdle) &&
+						(transFrom == herdr.StatusWorking || prevStatus == herdr.StatusBlocked) {
+						st.agyErrProbeAt = now
+						st.agyErrProbeMark = inf.codexTurnMark
+						st.agyErrProbeTries = 1
+						res.agyErrProbes = append(res.agyErrProbes, tmuxAgyErrProbe{
+							paneID:    pane.PaneID,
+							pane:      makeTmuxHerdrPane(pane.PaneID, proc.agent, nextStatus, pane.PaneTitle, cwd, sid, termID),
+							serverPID: pane.ServerPID,
+							round:     st.round,
+							logPath:   st.agyLogPath,
+							sid:       st.sid,
+						})
+					}
 				}
 			} else if st.since == 0 && wrote > 0 {
 				st.since = wrote
+			}
+			// Throttled conflict probe: if JSONL still says "working" while the
+			// live tmux screen shows an idle PromptModel box (DB-only step 17
+			// error) and no error badge has been applied yet, re-probe with
+			// debounce and bounded retries.
+			if isAgyAgent(proc.agent) && inf.agyIdleConflict && !st.interrupted &&
+				(st.status == herdr.StatusDone || st.status == herdr.StatusIdle) &&
+				st.failed == "" {
+				markChanged := st.agyErrProbeMark != inf.codexTurnMark
+				if markChanged {
+					st.agyErrProbeTries = 0
+				}
+				if st.agyErrProbeTries < tmuxAgyErrProbeMaxTries &&
+					(st.agyErrProbeAt.IsZero() || markChanged || now.Sub(st.agyErrProbeAt) >= tmuxAgyErrProbeMinInterval) {
+					st.agyErrProbeAt = now
+					st.agyErrProbeMark = inf.codexTurnMark
+					st.agyErrProbeTries++
+					res.agyErrProbes = append(res.agyErrProbes, tmuxAgyErrProbe{
+						paneID:    pane.PaneID,
+						pane:      makeTmuxHerdrPane(pane.PaneID, proc.agent, st.status, pane.PaneTitle, cwd, sid, termID),
+						serverPID: pane.ServerPID,
+						round:     st.round,
+						logPath:   st.agyLogPath,
+						sid:       st.sid,
+					})
+				}
 			}
 			st.waitKind = waitKind
 			st.lastTitle = pane.PaneTitle
@@ -2081,6 +2402,10 @@ func (tr *tmuxSessionTracker) applyScanFull(
 		if tr.exitedAgentsEnabled {
 			liveInstID = st.instanceID
 		}
+		liveFailed := ""
+		if isAgyAgent(proc.agent) && st.failed != "" && (st.status == herdr.StatusDone || st.status == herdr.StatusIdle) && (st.agyFailedRound == 0 || st.agyFailedRound == st.round) {
+			liveFailed = st.failed
+		}
 		ws.Agents = append(ws.Agents, herdrAgent{
 			PaneID:      pane.PaneID,
 			PaneIndex:   &pIdx,
@@ -2098,6 +2423,7 @@ func (tr *tmuxSessionTracker) applyScanFull(
 			TerminalID:  termID,
 			WaitKind:    st.waitKind,
 			Interrupted: st.interrupted,
+			Failed:      liveFailed,
 			Worktree:    wt,
 		})
 	}
@@ -2604,6 +2930,39 @@ func (tr *tmuxSessionTracker) markInterruptedLocked(paneID string, round int64, 
 	return b, changed, true
 }
 
+func (tr *tmuxSessionTracker) applyAgyTurnErrorLocked(paneID, occID, sid string, round int64, seq uint64, failKind string) ([]byte, bool) {
+	st := tr.panes[paneID]
+	if st == nil || !isAgyAgent(st.agent) || st.exited {
+		return nil, false
+	}
+	if occID != "" && st.occupantID != occID {
+		return nil, false
+	}
+	if sid != "" && st.sid != "" && !strings.EqualFold(st.sid, sid) {
+		return nil, false
+	}
+	if round > 0 && st.round != round {
+		return nil, false
+	}
+	if seq > 0 && st.agyFailedSeq != seq {
+		return nil, false
+	}
+	if st.status != herdr.StatusDone && st.status != herdr.StatusIdle {
+		return nil, false
+	}
+	norm := normalizeAgyTurnFailKind(failKind)
+	if st.failed == norm && (norm == "" || st.agyFailedRound == st.round) {
+		return nil, false
+	}
+	st.failed = norm
+	if norm != "" {
+		st.agyFailedRound = st.round
+	} else {
+		st.agyFailedRound = 0
+	}
+	return tr.rebuildSummaryLocked()
+}
+
 func (tr *tmuxSessionTracker) clearSuppressLocked(paneID string) ([]byte, bool) {
 	st := tr.panes[paneID]
 	if st == nil {
@@ -2671,6 +3030,11 @@ func (tr *tmuxSessionTracker) rebuildSummaryWithWorktreeLocked(lookup func(cwd s
 				na.Since = ps.since
 				na.WaitKind = ps.waitKind
 				na.Interrupted = ps.interrupted
+				if isAgyAgent(ps.agent) && ps.failed != "" && (ps.status == herdr.StatusDone || ps.status == herdr.StatusIdle) && (ps.agyFailedRound == 0 || ps.agyFailedRound == ps.round) {
+					na.Failed = ps.failed
+				} else if !a.Exited {
+					na.Failed = ""
+				}
 			}
 			if lookup != nil {
 				na.Worktree = lookup(na.Cwd)
@@ -5941,6 +6305,9 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 	}
 
 	matched := matchTmuxPaneProcs(panes, located.procs)
+	if client != nil && (w.mgr == nil || w.mgr.scanFn == nil) {
+		populateTmuxAgyEvidence(ctx, client, sock, panes, matched)
+	}
 	hostNow := located.now()
 	var exitFiles map[string]tmuxExitFileRecord
 	if exitsOn && len(located.tmuxExits) > 0 {
@@ -6012,6 +6379,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 		notifyChanged   bool
 		cwds            []string
 		transitions     []tmuxTransitionEvent
+		agyErrProbes    []tmuxAgyErrProbe
 		relocPanes      []string
 		gonePanes       []string
 		boundID         string
@@ -6761,6 +7129,7 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			notifyChanged:   res.notifyChanged,
 			cwds:            cwds,
 			transitions:     res.transitions,
+			agyErrProbes:    res.agyErrProbes,
 			relocPanes:      res.relocPanes,
 			gonePanes:       res.gonePanes,
 			boundID:         res.boundID,
@@ -7344,6 +7713,69 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 				seenTrans[tk] = struct{}{}
 				w.mgr.s.onHerdrTransition(sess, it.ws.host, tev.tr)
 			}
+			// Independent of push notification settings and whether a chat tab
+			// is open: probe structured Antigravity CLI turn-end errors using
+			// tmux's already-verified proc.log and sid, and update the tmux
+			// pane failed badge strictly checked against (occID, sid, round, seq).
+			seenAgyErrProbe := map[string]struct{}{}
+			for _, pr := range it.agyErrProbes {
+				if sess.Client() == nil && agyTurnOutcomeLogHook == nil {
+					continue
+				}
+				pk := fmt.Sprintf("%s\x00%s\x00%d", pr.serverPID, pr.paneID, pr.round)
+				if _, dup := seenAgyErrProbe[pk]; dup {
+					continue
+				}
+				seenAgyErrProbe[pk] = struct{}{}
+				wsRef := it.ws
+				paneID := pr.paneID
+				paneCopy := pr.pane
+				roundN := pr.round
+				hintLog := pr.logPath
+				hintSID := pr.sid
+				w.mu.Lock()
+				var occID, sid string
+				var errSeq uint64
+				if wsRef != nil && wsRef.tracker != nil {
+					if ps := wsRef.tracker.panes[paneID]; ps != nil && ps.round == roundN {
+						ps.agyFailedSeq++
+						errSeq = ps.agyFailedSeq
+						occID = ps.occupantID
+						sid = ps.sid
+						if hintLog == "" {
+							hintLog = ps.agyLogPath
+						}
+						if hintSID == "" {
+							hintSID = ps.sid
+						}
+					}
+				}
+				w.mu.Unlock()
+				if errSeq > 0 {
+					go func() {
+						outcome := w.mgr.s.agyTurnOutcomeForPaneWithLog(sess, paneCopy, hintLog, hintSID)
+						if outcome.failKind == "" {
+							return
+						}
+						var (
+							pubBytes []byte
+							pubSeq   uint64
+							changed  bool
+						)
+						w.mu.Lock()
+						if wsRef != nil && wsRef.tracker != nil {
+							pubBytes, changed = wsRef.tracker.applyAgyTurnErrorLocked(paneID, occID, sid, roundN, errSeq, outcome.failKind)
+							if changed {
+								pubSeq = wsRef.tracker.scanSeq
+							}
+						}
+						w.mu.Unlock()
+						if changed && len(pubBytes) > 0 {
+							wsRef.publishMeta(pubSeq, pubBytes, events)
+						}
+					}()
+				}
+			}
 			if it.serverLost && sess.Client() != nil && sessRunning(sess) {
 				go w.mgr.s.rebindTmuxAfterServerChange(sess)
 			}
@@ -7365,6 +7797,159 @@ func (w *tmuxHostWatcher) scanOnce(ctx context.Context) {
 			w.mgr.s.agentWorktrees.observeDirs(w.key.ownerID, w.key.hostID, client, allCwds, w.worktreeWatcherID(), w.refreshWorktrees)
 		}
 	}
+}
+
+const (
+	tmuxAgyEvidenceTimeout  = 4 * time.Second
+	tmuxAgyEvidenceMaxBytes = 512 << 10
+	tmuxAgyEvidenceMaxPanes = 16
+	tmuxAgyLogTailBytes     = 32768
+)
+
+type tmuxAgyEvidenceTarget struct {
+	paneIdx int
+	paneID  string
+	sock    string
+	logPath string
+}
+
+func buildTmuxAgyEvidenceTargets(defaultSock string, panes []tmuxPaneRecord, matched map[string]*convoProc) []tmuxAgyEvidenceTarget {
+	if len(panes) == 0 || len(matched) == 0 {
+		return nil
+	}
+	var targets []tmuxAgyEvidenceTarget
+	for i := range panes {
+		p := &panes[i]
+		if p.PaneDead || !tmuxPane.MatchString(p.PaneID) {
+			continue
+		}
+		k := tmuxPaneMatchKey(p.ServerPID, p.PaneID)
+		proc := matched[k]
+		if proc == nil || !isAgyAgent(proc.agent) {
+			continue
+		}
+		sock := p.SocketPath
+		if !isValidReportedTmuxSocketPath(sock) {
+			sock = defaultSock
+		}
+		logPath := ""
+		if cl, ok := cleanRemotePath(proc.log); ok && convoLogOf("agy", cl, proc.sid) {
+			logPath = cl
+		}
+		targets = append(targets, tmuxAgyEvidenceTarget{
+			paneIdx: i,
+			paneID:  p.PaneID,
+			sock:    sock,
+			logPath: logPath,
+		})
+		if len(targets) >= tmuxAgyEvidenceMaxPanes {
+			break
+		}
+	}
+	return targets
+}
+
+// buildTmuxAgyEvidenceCmd builds a NUL-free, format-string-safe POSIX sh
+// command using pure decimal pane indices (0, 1, 2, ...) as section markers so
+// pane IDs containing '%' (e.g. "%5") or internal NUL-delimited keys are NEVER
+// interpolated into printf format strings or shell arguments.
+func buildTmuxAgyEvidenceCmd(targets []tmuxAgyEvidenceTarget) string {
+	if len(targets) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, tg := range targets {
+		tmuxBin := "tmux"
+		if tg.sock != "" && isValidReportedTmuxSocketPath(tg.sock) {
+			tmuxBin = "tmux -S " + sshx.QuoteShell(tg.sock)
+		}
+		fmt.Fprintf(&b, "printf '@@corral-agy-scr %%d\\n' %d; %s capture-pane -p -S -60 -t %s 2>/dev/null; printf '\\n@@corral-agy-end\\n'; ",
+			tg.paneIdx, tmuxBin, sshx.QuoteShell(tg.paneID))
+		if tg.logPath != "" {
+			fmt.Fprintf(&b, "printf '@@corral-agy-log %%d\\n' %d; tail -c %d -- %s 2>/dev/null; printf '\\n@@corral-agy-end\\n'; ",
+				tg.paneIdx, tmuxAgyLogTailBytes, sshx.QuoteShell(tg.logPath))
+		}
+	}
+	return b.String()
+}
+
+// populateTmuxAgyEvidence pre-collects live screen and transcript tail evidence
+// for matched Antigravity CLI panes in a single batched read-only SSH command.
+func populateTmuxAgyEvidence(ctx context.Context, client *ssh.Client, defaultSock string, panes []tmuxPaneRecord, matched map[string]*convoProc) {
+	if client == nil || len(panes) == 0 || len(matched) == 0 {
+		return
+	}
+	targets := buildTmuxAgyEvidenceTargets(defaultSock, panes, matched)
+	cmd := buildTmuxAgyEvidenceCmd(targets)
+	if cmd == "" {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, tmuxAgyEvidenceTimeout)
+	defer cancel()
+	res, err := sshx.Exec(rctx, client, cmd, tmuxAgyEvidenceMaxBytes, sshx.ExecOptions{Interactive: false, AwaitSlot: 0})
+	if err != nil || len(res.Out) == 0 {
+		return
+	}
+	applyTmuxAgyEvidenceOutput(panes, res.Out)
+}
+
+func applyTmuxAgyEvidenceOutput(panes []tmuxPaneRecord, out []byte) {
+	if len(panes) == 0 || len(out) == 0 {
+		return
+	}
+	lines := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
+	var (
+		mode   string
+		curIdx = -1
+		buf    []string
+	)
+	flush := func() {
+		if mode == "" || curIdx < 0 || curIdx >= len(panes) {
+			buf = buf[:0]
+			return
+		}
+		payload := strings.Join(buf, "\n")
+		switch mode {
+		case "scr":
+			wk, isIdle, isActive := classifyTmuxAgyScreen(payload)
+			panes[curIdx].AgyScreenWaitKind = wk
+			panes[curIdx].AgyScreenIdle = isIdle
+			panes[curIdx].AgyScreenActive = isActive
+		case "log":
+			ts, tm := parseTmuxAgyTranscriptTail([]byte(payload))
+			panes[curIdx].AgyTurnState = ts
+			panes[curIdx].AgyTurnMark = tm
+		}
+		buf = buf[:0]
+	}
+	parseIdx := func(raw string) int {
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n < 0 || n >= len(panes) {
+			return -1
+		}
+		return n
+	}
+	for _, l := range lines {
+		switch {
+		case strings.HasPrefix(l, "@@corral-agy-scr "):
+			flush()
+			mode = "scr"
+			curIdx = parseIdx(strings.TrimPrefix(l, "@@corral-agy-scr "))
+		case strings.HasPrefix(l, "@@corral-agy-log "):
+			flush()
+			mode = "log"
+			curIdx = parseIdx(strings.TrimPrefix(l, "@@corral-agy-log "))
+		case l == "@@corral-agy-end":
+			flush()
+			mode = ""
+			curIdx = -1
+		default:
+			if mode != "" && curIdx >= 0 {
+				buf = append(buf, l)
+			}
+		}
+	}
+	flush()
 }
 
 func (s *Server) rebindTmuxAfterServerChange(sess *term.Session) {
