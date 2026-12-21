@@ -410,13 +410,7 @@ func agyReadonlyTailCommand(logPath string, tailBytes int) string {
 var (
 	agyTranscriptHookMu    sync.RWMutex
 	agyTranscriptTailHook  func(ctx context.Context, sess *term.Session, logPath string) ([]byte, bool)
-	agyLogFlushRetryDelays = []time.Duration{
-		150 * time.Millisecond,
-		300 * time.Millisecond,
-		550 * time.Millisecond,
-		800 * time.Millisecond,
-		1200 * time.Millisecond,
-	}
+	agyLogFlushRetryDelays = []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, 550 * time.Millisecond}
 )
 
 func agyLogFlushRetryDelaysSnapshot() []time.Duration {

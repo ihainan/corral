@@ -215,6 +215,11 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 			case convo.InstanceAmbiguous:
 				degradeAgyReadonly("ambiguous_call_id", rawLog)
 			default:
+				if s.convoScreenDigestChangedFor(ctx, sess, pane, socket, digest, "agy") {
+					resp["screen_not_ready"] = true
+					resp["screen_not_ready_reason"] = "screen_changed"
+					break
+				}
 				degradeAgyReadonly("missing_call_id", rawLog)
 			}
 			w.Header().Set("Cache-Control", "no-store")
@@ -856,6 +861,39 @@ func (s *Server) confirmConvoScreenDigestUnchangedFor(ctx context.Context, sess 
 	return afterDigest == wantDigest
 }
 
+// convoScreenDigestChangedFor re-reads the pane screen and reports true ONLY
+// when the re-read succeeds and observes a different digest than wantDigest
+// (e.g. a torn read where the dialog cleared while the transcript was read).
+// Read errors or missing SSH clients return false so callers fail closed.
+func (s *Server) convoScreenDigestChangedFor(ctx context.Context, sess *term.Session, pane, socket, wantDigest, agent string) bool {
+	convoScreenReReadMu.RLock()
+	hook := convoScreenReReadHook
+	convoScreenReReadMu.RUnlock()
+	if hook != nil {
+		afterShown, err := hook(ctx, sess, pane, socket)
+		if err != nil {
+			return false
+		}
+		_, afterDigest, _ := screenOf(afterShown)
+		return afterDigest != wantDigest
+	}
+	if sess == nil || sess.Client() == nil {
+		return false
+	}
+	var afterShown []byte
+	var err error
+	if agent == "agy" && sess.CurrentPersistence() == "herdr" {
+		afterShown, err = s.execAgyPlainScreen(ctx, sess, pane, socket)
+	} else {
+		afterShown, _, err = s.execConvoScreenJoined(ctx, sess, pane, socket, nil)
+	}
+	if err != nil {
+		return false
+	}
+	_, afterDigest, _ := screenOf(afterShown)
+	return afterDigest != wantDigest
+}
+
 // agySameProcHasRealBinding reports whether cached conversation or locate
 // state for (sess, pane) now binds the same agy process (pid, start) to a real
 // session ID and transcript log path.
@@ -1010,9 +1048,8 @@ func (s *Server) waitAgyTurn1Rebind(ctx context.Context, sess *term.Session, pan
 }
 
 // resolveAgyCallV2WithFlushRetry reads transcript_full.jsonl tail and binds to
-// a ready agy dialog, retrying briefly (up to 3.0s: 150ms + 300ms + 550ms +
-// 800ms + 1200ms) ONLY when the screen is already ready but PLANNER_RESPONSE
-// has not yet flushed to disk.
+// a ready agy dialog, retrying briefly (150ms + 300ms + 550ms) ONLY when the
+// screen is already ready but PLANNER_RESPONSE has not yet flushed to disk.
 func (s *Server) resolveAgyCallV2WithFlushRetry(ctx context.Context, sess *term.Session, sid, logPath, rawScreen string) (convo.AgyInstanceMatch, []byte) {
 	scope := convo.AgyCallScope(sid, logPath)
 	raw, ok := s.readAgyTranscriptTailBytes(ctx, sess, logPath)

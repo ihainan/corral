@@ -424,6 +424,22 @@ func (s *Server) confirmHerdrScreenDigestUnchangedFor(ctx context.Context, sess 
 	return false
 }
 
+// herdrScreenDigestChangedFor re-reads the herdr pane screen and reports true
+// ONLY when the re-read succeeds and observes a different digest than
+// wantDigest (e.g. a torn read where the dialog cleared while reading logs).
+// Dial or read errors return false so callers fail closed.
+func (s *Server) herdrScreenDigestChangedFor(ctx context.Context, sess *term.Session, socket, pane, wantDigest string, agy bool) bool {
+	if sess == nil {
+		return false
+	}
+	if vc, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
+		_, _, afterDigest, _, verr := paneScreenFullFor(ctx, vc, pane, agy)
+		_ = vc.Close()
+		return verr == nil && afterDigest != wantDigest
+	}
+	return false
+}
+
 // populateHerdrScreenV2 handles CORRAL_SCREEN_MATCH_V2=on call-ID binding and
 // fail-closed readonly degradation for Claude Code and Codex in apiHerdrScreen.
 func (s *Server) populateHerdrScreenV2(
@@ -607,6 +623,11 @@ func (s *Server) populateHerdrScreenV2(
 		case convo.InstanceAmbiguous:
 			degradeAgyReadonly("ambiguous_call_id", rawLog)
 		default:
+			if s.herdrScreenDigestChangedFor(ctx, sess, socket, pane, digest, true) {
+				resp["screen_not_ready"] = true
+				resp["screen_not_ready_reason"] = "screen_changed"
+				return
+			}
 			degradeAgyReadonly("missing_call_id", rawLog)
 		}
 		return
