@@ -35,13 +35,54 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
 const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:\/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:\/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|later|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|later|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)/i
 const strictHintSplitRe = /\s*[,·•|]\s*|\s+or\s+|\s{2,}/i
+const rightClippedHintSplitRe = /\s*[·•|]\s*/
 const agyEscDisabledExactRe = /^Esc disabled during file edits\s*[—–-]+\s*press 1 to accept or 2 to reject\.?$/i
+const agyEscDisabledMinPrefix = 'esc disabled during file edits'
+const agyEscDisabledCanonical = 'esc disabled during file edits - press 1 to accept or 2 to reject.'
 const strictHintSegRe = /^(?:(?:press\s+)?(?:esc|escape)\s+(?:to\s+)?(?:cancel|close|skip|later|go\s+back|back|dismiss|interrupt|exit|quit)|(?:press\s+)?enter\s+(?:to\s+)?(?:select|confirm|continue|submit(?:\s+(?:all|answer))?|write-in)|(?:press\s+)?(?:1-[2-9]|(?:number|digit)s?)\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:tab(?:\/arrow\s+keys)?|arrow\s+keys|[↑↓←→]+(?:\/[↑↓←→]+)?)\s+(?:to\s+)?(?:navigate(?:\s+questions)?|switch(?:\s+questions)?|select|move|amend|add\s+notes|back|next|go\s+back)|space\s+(?:to\s+)?(?:toggle(?:\s+[\w-]+)?|select)|(?:shift\+tab|ctrl\+[a-z](?:\s+[a-z])?|alt\+[a-z]|\^[a-z])\s+(?:to\s+)?(?:approve(?:\s+with\s+this\s+feedback)?|edit(?:\/expand(?:\s+command)?|\s+in\s+vim|\s+command)?|expand(?:\s+command)?|review(?:\s+artifacts)?|cycle(?:\s+[\w-]+)?|quit|exit|cancel|interrupt|toggle(?:\s+[\w-]+)?|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)|(?:notes:\s*press\s+)?n\s+to\s+add\s+notes|f\s+(?:to\s+)?(?:see\s+)?full\s+diff)$/i
+const rightClippedHintCanonSegs = [
+  'tab amend',
+  'ctrl+g edit/expand',
+  'ctrl+g edit/expand command',
+  'ctrl+g edit',
+  'ctrl+g expand',
+  'ctrl+r review',
+  'ctrl+r review artifacts',
+  'enter confirm',
+  'enter to confirm',
+  'enter select',
+  'enter to select',
+  'enter submit',
+  'enter submit all',
+  'enter to submit',
+  'enter write-in',
+  'esc cancel',
+  'esc to cancel',
+  'esc skip',
+  'esc to skip',
+  'esc later',
+  'esc to later',
+  'esc back',
+  'esc to go back',
+  'esc dismiss',
+  'space toggle',
+  'space to toggle',
+  '←/→ switch',
+  '←/→ navigate',
+  '← back',
+  '→ next',
+]
 
 function isAgyEscDisabledFooter(s: string): boolean {
   const t = s.replace(/^[ \t]*│(.*?)│[ \t]*$/, '$1').replace(/\s+/g, ' ').trim()
   if (!t || t.includes('❯') || t.includes('›')) return false
-  return agyEscDisabledExactRe.test(t)
+  if (agyEscDisabledExactRe.test(t)) return true
+  const norm = t
+    .replace(/[—–-]+/g, '-')
+    .toLowerCase()
+    .replace(/(?:\.{3}|…)\s*$/, '')
+    .trim()
+  return norm.startsWith(agyEscDisabledMinPrefix) && agyEscDisabledCanonical.startsWith(norm)
 }
 
 function isAgyEscDisabledPartCandidate(l: string): boolean {
@@ -98,26 +139,47 @@ function matchWrappedAgyEscDisabledFooter(lines: string[], end: number): { start
   return null
 }
 
+function isRightClippedMenuKeyHintLine(t: string): boolean {
+  if (!t || t.includes('❯') || t.includes('›')) return false
+  const segs = t.split(rightClippedHintSplitRe)
+  if (segs.length < 2) return false
+  // A 2-segment line shorter than 32 code points (e.g. "Enter to select · esc to")
+  // is a partial mid-frame render, not a >=36-col lipgloss.MaxWidth right clip.
+  if (segs.length === 2 && [...t].length < 32) return false
+  for (let i = 0; i < segs.length - 1; i++) {
+    const s = segs[i].trim()
+    if (!s || !strictHintSegRe.test(s)) return false
+  }
+  const rawLast = segs[segs.length - 1].trim()
+  if (!rawLast) return true
+  const last = rawLast.replace(/[.…]+$/, '').trim()
+  if (!last) return false
+  const lowLast = last.replace(/\s+/g, ' ').toLowerCase()
+  return rightClippedHintCanonSegs.some((canon) => canon.startsWith(lowLast))
+}
+
 function isStrictMenuKeyHintLine(line: string): boolean {
   const t = line.replace(/^[ \t]*│(.*?)│[ \t]*$/, '$1').trim()
   if (!t || t.includes('❯') || t.includes('›')) return false
-  if (/^[·•|,]|[·•|,]$|(?:^|\s)or$/i.test(t)) return false
+  if (/^[·•|,]/.test(t)) return false
+  if (/[·•|]$/.test(t)) return isRightClippedMenuKeyHintLine(t)
+  if (/,$|(?:^|\s)or$/i.test(t)) return false
   if (isAskKeyHintLine(t) || isCompleteFooter(t) || isAgyEscDisabledFooter(t)) return true
   const parts = t.split(strictHintSplitRe)
-  if (!parts.length) return false
-  for (const p of parts) {
-    const s = p.trim()
-    if (!s || !strictHintSegRe.test(s)) return false
+  if (parts.length > 0 && parts.every((p) => { const s = p.trim(); return Boolean(s) && strictHintSegRe.test(s) })) {
+    return true
   }
-  return true
+  return isRightClippedMenuKeyHintLine(t)
 }
 
 const agyMenuRuleRe = /^[ \t]*─{12,}[ \t]*$/
 const agyMenuCtxDivRe = /^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?\/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$/
 const agyMenuActiveItemRowRe = /^(?:●[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)))/i
 const agyMenuActiveSummaryRe = /^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more\b)/i
-const agyMenuFooterStatusRe = /(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|none|\/agents|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)/i
-const agyExclusiveFooterStatusRe = /(?:^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|none|\/agents|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)/i
+const agyMenuFooterStatusRe = /(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|\/agents|\/tasks|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)/i
+const agyExclusiveFooterStatusRe = /(?:^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|\/agents|\/tasks|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)/i
+const agyMenuStatusPairHeadRe = /(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$/i
+const agyMenuStatusPairTailRe = /^\s*(?:none|low|medium|high|xhigh|max|extra)(?:[\s·].*)?$/i
 const agyYourAnswerLineRe = /^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$/i
 const agyAmendInputLineRe = /^[ \t]*(?:[│|][ \t]*)?[>❯›](?:[ \t].*)?$/
 const agyExpandedTitleRe = /\bExpanded Tool Permission Editor\b/i
@@ -351,7 +413,8 @@ function hasAgyTrailingFooter(lines: string[]): boolean {
       agyMenuCtxDivRe.test(l) ||
       agyExclusiveFooterStatusRe.test(l) ||
       agyMenuActiveSummaryRe.test(l) ||
-      agyMenuActiveItemRowRe.test(l)
+      agyMenuActiveItemRowRe.test(l) ||
+      (end >= 2 && agyMenuStatusPairHeadRe.test(lines[end - 2]) && agyMenuStatusPairTailRe.test(l))
     ) {
       return true
     }
@@ -383,6 +446,11 @@ function trimAgyActiveItemsFooter(lines: string[]): string[] {
     ) {
       end--
       skipped++
+      continue
+    }
+    if (end >= 2 && agyMenuStatusPairHeadRe.test(lines[end - 2]) && agyMenuStatusPairTailRe.test(l)) {
+      end -= 2
+      skipped += 2
       continue
     }
     break

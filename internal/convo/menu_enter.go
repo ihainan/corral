@@ -64,6 +64,7 @@ var (
 	menuMoreLineRe          = regexp.MustCompile(`^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$`)
 	menuKeyHintRe           = regexp.MustCompile(`(?i)^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|later|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|later|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)`)
 	menuStrictHintSplitRe   = regexp.MustCompile(`(?i)\s*[,·•|]\s*|\s+or\s+|\s{2,}`)
+	menuRightClippedSplitRe = regexp.MustCompile(`\s*[·•|]\s*`)
 	menuStrictHintSegRe     = regexp.MustCompile(`(?i)^(?:(?:press\s+)?(?:esc|escape)\s+(?:to\s+)?(?:cancel|close|skip|later|go\s+back|back|dismiss|interrupt|exit|quit)|(?:press\s+)?enter\s+(?:to\s+)?(?:select|confirm|continue|submit(?:\s+(?:all|answer))?|write-in)|(?:press\s+)?(?:1-[2-9]|(?:number|digit)s?)\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:tab(?:/arrow\s+keys)?|arrow\s+keys|[↑↓←→]+(?:/[↑↓←→]+)?)\s+(?:to\s+)?(?:navigate(?:\s+questions)?|switch(?:\s+questions)?|select|move|amend|add\s+notes|back|next|go\s+back)|space\s+(?:to\s+)?(?:toggle(?:\s+[\w-]+)?|select)|(?:shift\+tab|ctrl\+[a-z](?:\s+[a-z])?|alt\+[a-z]|\^[a-z])\s+(?:to\s+)?(?:approve(?:\s+with\s+this\s+feedback)?|edit(?:/expand(?:\s+command)?|\s+in\s+vim|\s+command)?|expand(?:\s+command)?|review(?:\s+artifacts)?|cycle(?:\s+[\w-]+)?|quit|exit|cancel|interrupt|toggle(?:\s+[\w-]+)?|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)|(?:notes:\s*press\s+)?n\s+to\s+add\s+notes|f\s+(?:to\s+)?(?:see\s+)?full\s+diff)$`)
 	menuHintOrBlankRe       = regexp.MustCompile(`(?i)^[\s│|╭╮╰╯─━┌┐└┘├┤]*$|\b(esc|cancel|confirm|continue|navigate|select|skip|back|quit|dismiss|submit|amend)\b|^\s*(?:auto|plan|accept-edits)\s*·`)
 	menuBetweenRuleRe       = regexp.MustCompile(`^[\s│|]*[─━]{4,}[\s─━]*$`)
@@ -138,6 +139,81 @@ type ParsedMenu struct {
 	OwnDraft      string // rejoined draft text already typed into OwnNumber (empty for placeholder)
 }
 
+var menuRightClippedCanonSegs = []string{
+	"tab amend",
+	"ctrl+g edit/expand",
+	"ctrl+g edit/expand command",
+	"ctrl+g edit",
+	"ctrl+g expand",
+	"ctrl+r review",
+	"ctrl+r review artifacts",
+	"enter confirm",
+	"enter to confirm",
+	"enter select",
+	"enter to select",
+	"enter submit",
+	"enter submit all",
+	"enter to submit",
+	"enter write-in",
+	"esc cancel",
+	"esc to cancel",
+	"esc skip",
+	"esc to skip",
+	"esc later",
+	"esc to later",
+	"esc back",
+	"esc to go back",
+	"esc dismiss",
+	"space toggle",
+	"space to toggle",
+	"←/→ switch",
+	"←/→ navigate",
+	"← back",
+	"→ next",
+}
+
+// isRightClippedMenuKeyHintLine reports whether t is a multi-segment key-hint
+// footer clipped on the right by narrow-screen lipgloss.MaxWidth truncation.
+// Every leading segment before the last explicit separator (·, •, |) must
+// strictly match menuStrictHintSegRe, and the trailing segment must either be
+// empty (clipped directly on a separator) or be a non-empty prefix of a known
+// canonical key-hint segment.
+func isRightClippedMenuKeyHintLine(t string) bool {
+	if t == "" || strings.Contains(t, "❯") || strings.Contains(t, "›") {
+		return false
+	}
+	segs := menuRightClippedSplitRe.Split(t, -1)
+	if len(segs) < 2 {
+		return false
+	}
+	// A 2-segment line shorter than 32 runes (e.g. "Enter to select · esc to")
+	// is a partial mid-frame render, not a >=36-col lipgloss.MaxWidth right clip.
+	if len(segs) == 2 && len([]rune(t)) < 32 {
+		return false
+	}
+	for i := 0; i < len(segs)-1; i++ {
+		s := strings.TrimSpace(segs[i])
+		if s == "" || !menuStrictHintSegRe.MatchString(s) {
+			return false
+		}
+	}
+	rawLast := strings.TrimSpace(segs[len(segs)-1])
+	if rawLast == "" {
+		return true
+	}
+	last := strings.TrimSpace(strings.TrimRight(rawLast, ".…"))
+	if last == "" {
+		return false
+	}
+	lowLast := strings.ToLower(strings.Join(strings.Fields(last), " "))
+	for _, canon := range menuRightClippedCanonSegs {
+		if strings.HasPrefix(canon, lowLast) {
+			return true
+		}
+	}
+	return false
+}
+
 // isStrictMenuKeyHintLine reports whether line is a complete key-hint footer
 // composed exclusively of valid key-action hint segments (rejecting prose like
 // "1-3 files copied" or "Enter your name" and dangling separators).
@@ -146,30 +222,35 @@ func isStrictMenuKeyHintLine(line string) bool {
 	if t == "" || strings.Contains(t, "❯") || strings.Contains(t, "›") {
 		return false
 	}
-	if strings.HasPrefix(t, "·") || strings.HasPrefix(t, "•") || strings.HasPrefix(t, "|") || strings.HasPrefix(t, ",") ||
-		strings.HasSuffix(t, "·") || strings.HasSuffix(t, "•") || strings.HasSuffix(t, "|") || strings.HasSuffix(t, ",") ||
-		menuCodexDanglingSepRe.MatchString(t) {
+	if strings.HasPrefix(t, "·") || strings.HasPrefix(t, "•") || strings.HasPrefix(t, "|") || strings.HasPrefix(t, ",") {
+		return false
+	}
+	if strings.HasSuffix(t, "·") || strings.HasSuffix(t, "•") || strings.HasSuffix(t, "|") {
+		return isRightClippedMenuKeyHintLine(t)
+	}
+	if strings.HasSuffix(t, ",") || menuCodexDanglingSepRe.MatchString(t) {
 		return false
 	}
 	if IsAskKeyHintLine(t) || isCompleteMenuFooter(t) || IsAgyEscDisabledFooter(t) {
 		return true
 	}
 	parts := menuStrictHintSplitRe.Split(t, -1)
-	if len(parts) == 0 {
-		return false
-	}
-	count := 0
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return false
+	if len(parts) > 0 {
+		allMatch := true
+		count := 0
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" || !menuStrictHintSegRe.MatchString(p) {
+				allMatch = false
+				break
+			}
+			count++
 		}
-		if !menuStrictHintSegRe.MatchString(p) {
-			return false
+		if allMatch && count > 0 {
+			return true
 		}
-		count++
 	}
-	return count > 0
+	return isRightClippedMenuKeyHintLine(t)
 }
 
 // cleanMenuScreen strips NUL, CR, and ANSI SGR escape sequences.
@@ -1178,11 +1259,13 @@ func ParseChoiceMenu(screen string) (*ParsedMenu, bool) {
 }
 
 var (
-	agyMenuRuleRe          = regexp.MustCompile(`^[ \t]*─{12,}[ \t]*$`)
-	agyMenuCtxDivRe        = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
-	agyMenuActiveItemRowRe = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)))`)
-	agyMenuActiveSummaryRe = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more\b)`)
-	agyMenuFooterStatusRe  = regexp.MustCompile(`(?i)(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|none|/agents|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)`)
+	agyMenuRuleRe           = regexp.MustCompile(`^[ \t]*─{12,}[ \t]*$`)
+	agyMenuCtxDivRe         = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+	agyMenuActiveItemRowRe  = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)))`)
+	agyMenuActiveSummaryRe  = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more\b)`)
+	agyMenuFooterStatusRe   = regexp.MustCompile(`(?i)(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|/agents|/tasks|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)`)
+	agyMenuStatusPairHeadRe = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$`)
+	agyMenuStatusPairTailRe = regexp.MustCompile(`(?i)^\s*(?:none|low|medium|high|xhigh|max|extra)(?:[\s·].*)?$`)
 )
 
 // trimAgyActiveItemsFooter anchors at the bottom of an Antigravity CLI screen
@@ -1204,6 +1287,11 @@ func trimAgyActiveItemsFooter(lines []string) []string {
 			agyMenuActiveItemRowRe.MatchString(l) {
 			end--
 			skipped++
+			continue
+		}
+		if end >= 2 && agyMenuStatusPairHeadRe.MatchString(lines[end-2]) && agyMenuStatusPairTailRe.MatchString(l) {
+			end -= 2
+			skipped += 2
 			continue
 		}
 		break

@@ -1103,3 +1103,122 @@ func TestAgyClassFixRound2BindingHardeningCounterexamples(t *testing.T) {
 		}
 	})
 }
+
+func TestAgyClassFixReal230Narrow47ColDefaultFooterAndRightClippedHints(t *testing.T) {
+	// 1. Real .230 47-col WorkspaceTrustModel with default-mode status bar
+	//    ("                      Gemini Hydrogen · medium").
+	trustScr := strings.Join([]string{
+		"Accessing workspace:",
+		"",
+		"/tmp/agy-dbg-1797844692",
+		"",
+		"Do you trust the contents of this project?",
+		"",
+		"Antigravity CLI requires permission to read,",
+		"edit, and execute files here.",
+		"",
+		"> Yes, I trust this folder",
+		"  No, exit",
+		"",
+		"  ↑/↓ Navigate · enter Confirm",
+		"                      Gemini Hydrogen · medium",
+	}, "\n")
+	rdTrust := CheckDialogReady("agy", trustScr)
+	if !rdTrust.Ready || rdTrust.Menu == nil {
+		t.Fatalf("real .230 WorkspaceTrustModel failed CheckDialogReady: %+v", rdTrust)
+	}
+	if !IsAgyWorkspaceTrustDialog(rdTrust) {
+		t.Fatalf("real .230 WorkspaceTrustModel not recognized by IsAgyWorkspaceTrustDialog: %+v", rdTrust)
+	}
+	if len(rdTrust.Menu.Options) != 2 || rdTrust.Menu.Selected != 0 {
+		t.Fatalf("real .230 WorkspaceTrustModel options=%+v selected=%d", rdTrust.Menu.Options, rdTrust.Menu.Selected)
+	}
+
+	// Also verify 2-line wrapped default-mode status bar pair and colon model name.
+	trustWrappedStatus := strings.Replace(trustScr, "                      Gemini Hydrogen · medium", "                      Gemini Hydrogen ·\n  medium", 1)
+	if rd := CheckDialogReady("agy", trustWrappedStatus); !rd.Ready || !IsAgyWorkspaceTrustDialog(rd) {
+		t.Fatalf("2-line wrapped default-mode status pair failed: %+v", rd)
+	}
+	trustColonModel := strings.Replace(trustScr, "                      Gemini Hydrogen · medium", "                  gemini-api:v1beta · none", 1)
+	if rd := CheckDialogReady("agy", trustColonModel); !rd.Ready || !IsAgyWorkspaceTrustDialog(rd) {
+		t.Fatalf("colon model name default-mode status failed: %+v", rd)
+	}
+
+	// 2. Real .230 47-col command approval (`sleep 25`) with lipgloss right-clipped
+	//    key hint ("  ↑/↓ Navigate · tab Amend · ctrl+g edit/expan") and unindented
+	//    col-0 option continuations on options 2 and 3.
+	cmdScr := strings.Join([]string{
+		"Command",
+		"──────────────────────────────────────────────",
+		"",
+		"Requesting permission for:",
+		"   sleep 25",
+		"",
+		"Run this command?",
+		"> 1. Yes, run command",
+		"  2. Yes, and always allow in this",
+		"conversation for commands that start with",
+		"'sleep'",
+		"  3. Yes, and always allow for commands that",
+		"start with 'sleep' (Persist to",
+		"settings.json)",
+		"  4. No, cancel",
+		"",
+		"  ↑/↓ Navigate · tab Amend · ctrl+g edit/expan",
+		"esc to cancel     ⚑ 1 needs you · alt+[ agents",
+	}, "\n")
+	rdCmd := CheckDialogReady("agy", cmdScr)
+	if !rdCmd.Ready || rdCmd.Menu == nil {
+		t.Fatalf("real .230 47-col sleep 25 approval failed CheckDialogReady: %+v", rdCmd)
+	}
+	metaCmd := ParseAgyDialogMeta(cmdScr)
+	if !metaCmd.IsPermission || metaCmd.PermCategory != "command" {
+		t.Fatalf("real .230 sleep 25 ParseAgyDialogMeta = %+v, want IsPermission=true PermCategory=command", metaCmd)
+	}
+	if len(rdCmd.Menu.Options) != 4 || rdCmd.Menu.Selected != 0 {
+		t.Fatalf("real .230 sleep 25 options=%d selected=%d (%+v)", len(rdCmd.Menu.Options), rdCmd.Menu.Selected, rdCmd.Menu.Options)
+	}
+	wantLabels := []string{
+		"Yes, run command",
+		"Yes, and always allow in this conversation for commands that start with 'sleep'",
+		"Yes, and always allow for commands that start with 'sleep' (Persist to settings.json)",
+		"No, cancel",
+	}
+	for i, want := range wantLabels {
+		if rdCmd.Menu.Options[i].Label != want {
+			t.Fatalf("option[%d].Label = %q, want %q", i, rdCmd.Menu.Options[i].Label, want)
+		}
+	}
+
+	// Narrower right-clipped variants (including clip directly on trailing '·').
+	for _, clipped := range []string{
+		"  ↑/↓ Navigate · tab Amend · ctrl+g edit/ex",
+		"  ↑/↓ Navigate · tab Amend · ctrl+g",
+		"  ↑/↓ Navigate · tab Amend ·",
+		"  ↑/↓ Navigate · enter Select · esc Sk",
+	} {
+		scr := strings.Replace(cmdScr, "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expan", clipped, 1)
+		if rd := CheckDialogReady("agy", scr); !rd.Ready || rd.Menu == nil || len(rd.Menu.Options) != 4 {
+			t.Fatalf("clipped hint %q failed CheckDialogReady: %+v", clipped, rd)
+		}
+	}
+
+	// 3. Right-clipped 66-col file-edit Esc-disabled footer.
+	fileEditClippedScr := strings.Join([]string{
+		"──────────────────────────────────────────────",
+		"  Edit: /workspace/demo/main.go",
+		"Accept this file edit?",
+		"> 1. Yes, accept",
+		"  2. No, reject",
+		"",
+		"  Esc disabled during file edits — press 1 to ",
+	}, "\n")
+	rdEdit := CheckDialogReady("agy", fileEditClippedScr)
+	if !rdEdit.Ready || rdEdit.Menu == nil {
+		t.Fatalf("right-clipped file-edit footer failed CheckDialogReady: %+v", rdEdit)
+	}
+	metaEdit := ParseAgyDialogMeta(fileEditClippedScr)
+	if !metaEdit.IsPermission || metaEdit.PermCategory != "file_edit" || !metaEdit.EscDisabled {
+		t.Fatalf("right-clipped file-edit ParseAgyDialogMeta = %+v, want IsPermission=true file_edit EscDisabled=true", metaEdit)
+	}
+}

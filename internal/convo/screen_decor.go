@@ -41,6 +41,8 @@ var (
 	decorVimPlanHintRe         = regexp.MustCompile(`(?i)^ctrl\+g to edit in Vim(?: [·•] (?:[~./\\]|[A-Za-z]:\\)\S.*)?$`)
 	decorAskHintSegRe          = regexp.MustCompile(`(?i)^(?:shift\+tab to approve with this feedback|ctrl\+g to edit in Vim|Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab/Arrow keys|Arrow keys)\s+to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc (?:to )?(?:cancel|later))$`)
 	decorAgyEscDisabledExactRe = regexp.MustCompile(`(?i)^Esc disabled during file edits\s*[—–-]+\s*press 1 to accept or 2 to reject\.?$`)
+	decorDashNormRe            = regexp.MustCompile(`[—–-]+`)
+	decorTrailEllipsisRe       = regexp.MustCompile(`(?:\.{3}|…)\s*$`)
 	decorAskNavCueRe           = regexp.MustCompile(`(?i)Enter to (?:select|confirm|submit)|to navigate|to switch|Space to toggle|Tab to switch questions`)
 	decorHintSplitRe           = regexp.MustCompile(`\s*[·•]\s*`)
 	decorNumberedOptChkRe      = regexp.MustCompile(`^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+`)
@@ -230,15 +232,26 @@ func isWrappedHintPartCandidate(l string) bool {
 	return true
 }
 
+const (
+	agyEscDisabledMinPrefix = "esc disabled during file edits"
+	agyEscDisabledCanonical = "esc disabled during file edits - press 1 to accept or 2 to reject."
+)
+
 // IsAgyEscDisabledFooter reports whether s is the canonical Antigravity CLI
 // file-edit footer ("Esc disabled during file edits — press 1 to accept or 2 to
-// reject.") using a strict anchored grammar (never matching arbitrary body text).
+// reject.") or a right-clipped narrow-screen prefix of it starting with the
+// complete "Esc disabled during file edits" clause.
 func IsAgyEscDisabledFooter(s string) bool {
 	t := strings.Join(strings.Fields(strings.TrimSpace(StripBar(s))), " ")
 	if t == "" || strings.Contains(t, "❯") || strings.Contains(t, "›") {
 		return false
 	}
-	return decorAgyEscDisabledExactRe.MatchString(t)
+	if decorAgyEscDisabledExactRe.MatchString(t) {
+		return true
+	}
+	norm := strings.ToLower(decorDashNormRe.ReplaceAllString(t, "-"))
+	norm = strings.TrimSpace(decorTrailEllipsisRe.ReplaceAllString(norm, ""))
+	return strings.HasPrefix(norm, agyEscDisabledMinPrefix) && strings.HasPrefix(agyEscDisabledCanonical, norm)
 }
 
 func isAgyEscDisabledPartCandidate(l string) bool {

@@ -1498,6 +1498,7 @@ while b"\n" not in data:
 s.close()
 resp = json.loads(data.decode())
 if resp.get("error"):
+    sys.stderr.write(json.dumps(resp["error"]) + "\n")
     sys.exit(1)
 if sub == "read":
     sys.stdout.write(resp["result"]["read"]["text"])
@@ -1975,6 +1976,7 @@ while b"\n" not in data:
 s.close()
 resp = json.loads(data.decode())
 if resp.get("error"):
+    sys.stderr.write(json.dumps(resp["error"]) + "\n")
     sys.exit(1)
 if sub == "read":
     sys.stdout.write(resp["result"]["read"]["text"])
@@ -3326,6 +3328,7 @@ while b"\n" not in data:
 s.close()
 resp = json.loads(data.decode())
 if resp.get("error"):
+    sys.stderr.write(json.dumps(resp["error"]) + "\n")
     sys.exit(1)
 if sub == "read":
     sys.stdout.write(resp["result"]["read"]["text"])

@@ -401,4 +401,110 @@ const widths = [36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 60, 80, 120]
   assert.ok(!replySrc.includes("case 'later':\n      return 'convo.pressEscSkip'"), 'later must not fall back to pressEscSkip')
 }
 
+// 6. Real .230 47-col narrow-screen payloads: default-mode status bar,
+//    lipgloss right-clipped key hints, and right-clipped file-edit Esc-disabled footer.
+{
+  const realTrust47 = [
+    'Accessing workspace:',
+    '',
+    '/tmp/agy-dbg-1797844692',
+    '',
+    'Do you trust the contents of this project?',
+    '',
+    'Antigravity CLI requires permission to read,',
+    'edit, and execute files here.',
+    '',
+    '> Yes, I trust this folder',
+    '  No, exit',
+    '',
+    '  ↑/↓ Navigate · enter Confirm',
+    '                      Gemini Hydrogen · medium',
+  ].join('\n')
+
+  const rdTrust = checkDialogReady('agy', realTrust47)
+  assert.equal(rdTrust.ready, true, `real .230 WorkspaceTrustModel failed: ${JSON.stringify(rdTrust)}`)
+  assert.equal(rdTrust.choices.length, 2)
+  assert.equal(rdTrust.selected, 0)
+  assert.equal(question(realTrust47), 'Do you trust the contents of this project?')
+
+  // 2-line wrapped default-mode status bar pair and colon model name
+  const wrappedTrust47 = realTrust47.replace(
+    '                      Gemini Hydrogen · medium',
+    '                      Gemini Hydrogen ·\n  medium',
+  )
+  assert.equal(checkDialogReady('agy', wrappedTrust47).ready, true, '2-line wrapped default-mode status bar must strip cleanly')
+  const colonTrust47 = realTrust47.replace(
+    '                      Gemini Hydrogen · medium',
+    '                  gemini-api:v1beta · none',
+  )
+  assert.equal(checkDialogReady('agy', colonTrust47).ready, true, 'colon model default-mode status bar must strip cleanly')
+
+  const realSleep25_47 = [
+    'Command',
+    '──────────────────────────────────────────────',
+    '',
+    'Requesting permission for:',
+    '   sleep 25',
+    '',
+    'Run this command?',
+    '> 1. Yes, run command',
+    '  2. Yes, and always allow in this',
+    'conversation for commands that start with',
+    "'sleep'",
+    '  3. Yes, and always allow for commands that',
+    "start with 'sleep' (Persist to",
+    'settings.json)',
+    '  4. No, cancel',
+    '',
+    '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expan',
+    'esc to cancel     ⚑ 1 needs you · alt+[ agents',
+  ].join('\n')
+
+  const rdCmd = checkDialogReady('agy', realSleep25_47)
+  assert.equal(rdCmd.ready, true, `real .230 47-col sleep 25 approval failed: ${JSON.stringify(rdCmd)}`)
+  assert.equal(rdCmd.choices.length, 4, `expected 4 parsed options, got ${JSON.stringify(rdCmd.choices)}`)
+  assert.equal(rdCmd.selected, 0)
+  assert.deepEqual(
+    rdCmd.choices.map((c) => c.rawLabel ?? c.label),
+    [
+      'Yes, run command',
+      "Yes, and always allow in this conversation for commands that start with 'sleep'",
+      "Yes, and always allow for commands that start with 'sleep' (Persist to settings.json)",
+      'No, cancel',
+    ],
+  )
+  assert.equal(question(realSleep25_47), 'Run this command?')
+  const pbCmd = promptBlock(realSleep25_47)
+  assert.ok(
+    pbCmd && pbCmd.head === 'Requesting permission for:' && pbCmd.lines.includes('sleep 25'),
+    `unexpected promptBlock for sleep 25: ${JSON.stringify(pbCmd)}`,
+  )
+
+  for (const clipped of [
+    '  ↑/↓ Navigate · tab Amend · ctrl+g edit/ex',
+    '  ↑/↓ Navigate · tab Amend · ctrl+g',
+    '  ↑/↓ Navigate · tab Amend ·',
+    '  ↑/↓ Navigate · enter Select · esc Sk',
+  ]) {
+    const scr = realSleep25_47.replace('  ↑/↓ Navigate · tab Amend · ctrl+g edit/expan', clipped)
+    const rd = checkDialogReady('agy', scr)
+    assert.equal(rd.ready, true, `clipped hint ${JSON.stringify(clipped)} failed: ${JSON.stringify(rd)}`)
+    assert.equal(rd.choices.length, 4)
+  }
+
+  const clippedFileEdit47 = [
+    '──────────────────────────────────────────────',
+    '  Edit: /workspace/demo/main.go',
+    'Accept this file edit?',
+    '> 1. Yes, accept',
+    '  2. No, reject',
+    '',
+    '  Esc disabled during file edits — press 1 to ',
+  ].join('\n')
+  const rdEdit = checkDialogReady('agy', clippedFileEdit47)
+  assert.equal(rdEdit.ready, true, `right-clipped file-edit footer failed: ${JSON.stringify(rdEdit)}`)
+  assert.equal(rdEdit.choices.length, 2)
+  assert.equal(escActionOf(clippedFileEdit47, 'agy'), 'none')
+}
+
 console.log('test-agy-classfix-dialog.mjs: ALL PASSED')
