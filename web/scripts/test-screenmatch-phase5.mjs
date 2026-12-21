@@ -533,12 +533,20 @@ async function runRealDomOpenCodeInlineReplyTest() {
       const deadline = Date.now() + 10_000
       let last = null
       while (Date.now() < deadline) {
-        last = await cdp.evalJs(`(() => {
-          const ask = document.querySelector('.convo-ask');
-          const live = document.querySelector('.convo-ask-live');
-          const opts = [...document.querySelectorAll('.convo-ask .convo-ask-opt')].map((b) => (b.textContent || '').trim());
-          return { hasAsk: !!ask, hasLive: !!live, count: opts.length, opts };
-        })()`)
+        try {
+          last = await cdp.evalJs(`(() => {
+            const ask = document.querySelector('.convo-ask');
+            const live = document.querySelector('.convo-ask-live');
+            const opts = [...document.querySelectorAll('.convo-ask .convo-ask-opt')].map((b) => (b.textContent || '').trim());
+            return { hasAsk: !!ask, hasLive: !!live, count: opts.length, opts };
+          })()`)
+        } catch (err) {
+          if (/navigated|context was destroyed|Cannot find context/i.test(String(err))) {
+            await new Promise((r) => setTimeout(r, 150))
+            continue
+          }
+          throw err
+        }
         if (last.hasAsk && !last.hasLive && last.count === wantCount && last.opts.some((t) => labelMatch.test(t))) {
           return last
         }

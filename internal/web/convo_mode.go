@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -115,7 +116,7 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	ended.Add(1)
 	scrCmd := convoScreenForSession(sess, pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenForSession(sess, pane, socket)
+		scrCmd = agyColorScreenForSession(sess, pane, socket)
 	}
 	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: ended.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
@@ -262,9 +263,13 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		}
 		// (A Codex's: one press goes to its other mode, its footer drawn a while
 		// after — longer in 0.169 —: read again for it before taking it for
-		// missing, or pressing again, back where it began.)
-		for j := 0; (agent == "codex" || agent == "agy") && now == prev && j < 6; j++ {
-			time.Sleep(400 * time.Millisecond)
+		// missing, or pressing again, back where it began. For agy, if runGated
+		// returned plain text without ANSI, re-read once with scrCmd so narrow-
+		// screen grey mode placeholders are verified with ANSI styling.)
+		for j := 0; (agent == "codex" || agent == "agy") && (now == prev || (agent == "agy" && j == 0 && !bytes.Contains(outBytes, []byte("\x1b[")))) && j < 6; j++ {
+			if j > 0 || now == prev {
+				time.Sleep(400 * time.Millisecond)
+			}
 			// Fast 400ms screen-redraw poll loop: intentionally AwaitSlot: 0 so
 			// a busy tick yields immediately to the next poll iteration.
 			if r, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Interactive: true}); err == nil {

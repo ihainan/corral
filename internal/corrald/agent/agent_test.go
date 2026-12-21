@@ -1191,13 +1191,21 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 		t.Fatalf("P1-2: agyStopGateState(unknown non-working) = %q, want dialog", got)
 	}
 
-	// P1-2 Round 3: 40-col wrapped numbered Q&A first option with historical "Quota limit reached" above it.
-	wrappedQA40 := "Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\n     and links\n  2. Blue\nEnter confirm · Esc cancel\n"
-	if agyEscPanelSafe(wrappedQA40, 40) {
-		t.Fatalf("P1-2 R3: 40-col wrapped numbered Q&A with historical quota line must NOT be agyEscPanelSafe")
-	}
-	if got := agyStopGateState(wrappedQA40, 40); got != "waiting" {
-		t.Fatalf("P1-2 R3: agyStopGateState(wrapped numbered Q&A) = %q, want waiting", got)
+	// P1-2 Round 3 + acceptance review: col-0 wrapped continuation, '?' continuation,
+	// 5-line continuation, and historical "Quota limit reached" above "Which color?".
+	for name, scr := range map[string]string{
+		"indented_cont":   "Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\n     and links\n  2. Blue\nEnter confirm · Esc cancel\n",
+		"col0_cont":       "Which color?\n› 1. Red for all of the primary buttons\nand links\n  2. Blue\nEnter confirm · Esc cancel\n",
+		"qmark_cont":      "Which color?\n› 1. Red for all of the primary buttons\n   ?\n  2. Blue\nEnter confirm · Esc cancel\n",
+		"five_line_cont":  "Which color?\n› 1. Red for all of the primary buttons\n  cont 1\n  cont 2\n  cont 3\n  cont 4\n  cont 5\n  2. Blue\nEnter confirm · Esc cancel\n",
+		"hist_quota_col0": "Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\nand links\n  2. Blue\nEnter confirm · Esc cancel\n",
+	} {
+		if agyEscPanelSafe(scr, 40) {
+			t.Fatalf("P1-A %s: numbered Q&A must NOT be agyEscPanelSafe", name)
+		}
+		if got := agyStopGateState(scr, 40); got != "waiting" {
+			t.Fatalf("P1-A %s: agyStopGateState = %q, want waiting", name, got)
+		}
 	}
 	wrappedRealPicker40 := "Quota limit reached\n› 1. Upgrade your plan for higher\n     monthly limits\n  2. Dismiss\nEsc cancel\n"
 	if !agyEscPanelSafe(wrappedRealPicker40, 40) {
@@ -1232,6 +1240,25 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 	dLit, okLit := agyActiveQueuedDigestWithCols(qLitHint, 40)
 	if !okLit || dLit != sha256Hex([]byte("one\n(alt+m to send immediately)\n")) || dLit == dBase {
 		t.Fatalf("P0-9 R3 literal hint bullet digest = (%q, %v), want sha256(one\\n(alt+m to send immediately)\\n)", dLit, okLit)
+	}
+
+	// P0-B acceptance review: '?' continuation, hint-prefix continuation, and partial-queue guard.
+	idleBoxEdit40 := r40 + "\n> \n" + r40 + "\nPress ↑ to edit queued messages\n"
+	qQOld := "▸ old\n   ?\n▸ one\n" + idleBoxEdit40
+	qQNew := "▸ new\n   ?\n▸ one\n" + idleBoxEdit40
+	dQOld, okQOld := agyActiveQueuedDigestWithCols(qQOld, 40)
+	dQNew, okQNew := agyActiveQueuedDigestWithCols(qQNew, 40)
+	if !okQOld || !okQNew || dQOld == dQNew || dQOld == dBase || dQOld != sha256Hex([]byte("old ?\none\n")) {
+		t.Fatalf("P0-B '?' continuation digest failed: old=(%q,%v) new=(%q,%v)", dQOld, okQOld, dQNew, okQNew)
+	}
+	qHintCont := "▸ one\n  Press ↑ to edit queued messages xyz\n" + idleBoxEdit40
+	dHintCont, okHintCont := agyActiveQueuedDigestWithCols(qHintCont, 40)
+	if !okHintCont || dHintCont != sha256Hex([]byte("one Press ↑ to edit queued messages xyz\n")) || dHintCont == dBase {
+		t.Fatalf("P0-B hint-prefix continuation must stay verbatim in digest: (%q,%v)", dHintCont, okHintCont)
+	}
+	qPartial := "▸ old\nunparsed col0 continuation\n▸ one\n" + idleBoxEdit40
+	if d, ok := agyActiveQueuedDigestWithCols(qPartial, 40); ok {
+		t.Fatalf("P0-B partial queue with unparsed line below bullet must fail closed, got %q", d)
 	}
 }
 
@@ -1279,5 +1306,54 @@ func TestAgyPostPasteMatchesBox47ColCJKNarrow(t *testing.T) {
 	}
 	if agyPostPasteMatchesBox([]string{r46, "  ▸ 📎 1 media attached", "> hello", r46}, "hello", 47) {
 		t.Fatalf("agyPostPasteMatchesBox(unexpected attachment) = true, want false")
+	}
+
+	// P0-A acceptance review: single-line space fidelity, intra-row space preservation,
+	// and exact folded row count + visible suffix verification.
+	r40 := strings.Repeat("─", 40)
+	if agyPostPasteMatchesBox([]string{r40, "> a b", r40}, "ab", 40) {
+		t.Fatalf("P0-A: single-line 'a b' must NOT match 'ab'")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "> ab", r40}, "a b", 40) {
+		t.Fatalf("P0-A: single-line 'ab' must NOT match 'a b'")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "> a b", "  cd", r40}, "ab\ncd", 40) {
+		t.Fatalf("P0-A: multi-line 'a b\\ncd' must NOT match 'ab\\ncd'")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "> ab", "  cd", r40}, "a b\ncd", 40) {
+		t.Fatalf("P0-A: multi-line 'ab\\ncd' must NOT match 'a b\\ncd'")
+	}
+	var tenLines []string
+	for i := 1; i <= 10; i++ {
+		tenLines = append(tenLines, fmt.Sprintf("line %02d of long paste", i))
+	}
+	tenText := strings.Join(tenLines, "\n")
+	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 7 more lines", "> line 08 of long paste", "  line 09 of long paste", "  line 10 of long paste", r40}, tenText, 40) {
+		t.Fatalf("P0-A: exact 7+3=10 short folded paste should pass")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> line 08 of long paste", "  line 09 of long paste", "  line 10 of long paste", r40}, tenText, 40) {
+		t.Fatalf("P0-A: 6+3=9 < 10 short folded paste MUST reject")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 8 more lines", "> line 08 of long paste", "  line 09 of long paste", "  line 10 of long paste", r40}, tenText, 40) {
+		t.Fatalf("P0-A: 8+3=11 > 10 short folded paste MUST reject")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 7 more lines", "> line08 of long paste", "  line 09 of long paste", "  line 10 of long paste", r40}, tenText, 40) {
+		t.Fatalf("P0-A: mutated visible suffix space in short folded paste MUST reject")
+	}
+	longParas := strings.Join([]string{
+		strings.Repeat("alpha ", 10) + "p1",
+		strings.Repeat("beta ", 10) + "p2",
+		strings.Repeat("gamma ", 10) + "p3",
+		strings.Repeat("delta ", 10) + "p4",
+		"tail end ab",
+	}, "\n")
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 2 more lines", "> p4", "  tail end ab", r40}, longParas, 40) {
+		t.Fatalf("P0-A: !allShort foldedUp+m < len(paras) (2+2 < 5) MUST reject")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> delta p4", "  tail end a b", r40}, longParas, 40) {
+		t.Fatalf("P0-A: !allShort visible suffix 'a b' must NOT match 'ab'")
+	}
+	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> delta p4", "  tail end ab", r40}, longParas, 40) {
+		t.Fatalf("P0-A: valid !allShort folded suffix should pass")
 	}
 }

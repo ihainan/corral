@@ -4992,18 +4992,20 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 }
 
 var (
-	agyActiveItemsStripRe   = regexp.MustCompile(`(?i)^[ \t]*(?:[·•▸►▶●◐○◌⏳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:\d+\s+(?:background(?:\s+tasks?)?|running|active|task\(s\)|subagents?)\b|background\s+tasks?\b|running\s+background\b|active\s+tasks?\b|[↑↓]\s+\d+\s+more\b|ctrl\+b\b|shift\+tab\b|\?\s+for\s+shortcuts\b)`)
-	agyActiveItemsRowRe     = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
-	agyFooterStatusBarRe    = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|\besc\s+to\s+cancel\b|\bpress\s+(?:up|↑)\s+to\s+edit\s+queued\b|\balt\+m\s+to\s+send\s+immediately\b|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b`)
-	agyFooterCtxDivRe       = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
-	agyFooterStatusContRe   = regexp.MustCompile(`(?i)^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|none|/agents|\?\s+for\s+shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$`)
-	agyNonToolPanelExclRe   = regexp.MustCompile(`(?i)\b(?:quota\s+limit\s+reached\b|out\s+of\s+ai\s+credits\b|upgrade\s+to\s+keep\s+going\b|what\s+went\s+wrong\?\s*select\s+a\s+category\b|mind\s+telling\s+us\s+more\?|authenticate\s+mcp\s+server:|could\s+not\s+overwrite\s+the\s+file:|press\s+enter/esc\s+to\s+dismiss\b)|⚠\x{fe0f}?\s*unpair\s+`)
-	agyMenuOptionLineRe     = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?(?:\d+\.[ \t]+\S|\[[ ✔✓xX]\][ \t]+\S)`)
-	agyCursorOptLineRe      = regexp.MustCompile(`^[ \t│|]*[>›❯][ \t]+(\S.*?)[ \t│|]*$`)
-	agyMenuBoxBorderRe      = regexp.MustCompile(`^[─╭╮╰╯│┌┐└┘├┤┬┴┼ \t]+$`)
-	agyActiveOutputLineRe   = regexp.MustCompile(`(?i)^[ \t]*(?:[●○◌⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿✓✗✕][ \t]+(?:running|ran|read|write|edit|search|working|thinking|thought|done|completed|failed|cancelled|denied|approved)\b|working\.{0,3}$|thinking\.{0,3}$|running\s+command\b)`)
-	agyBgEscLaterRe         = regexp.MustCompile(`(?i)\besc\s+(?:to\s+)?later\b`)
-	agyBgExtraStrongApprove = []string{
+	agyActiveItemsStripRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[·•▸►▶●◐○◌⏳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:\d+\s+(?:background(?:\s+tasks?)?|running|active|task\(s\)|subagents?)\b|background\s+tasks?\b|running\s+background\b|active\s+tasks?\b|[↑↓]\s+\d+\s+more\b|ctrl\+b\b|shift\+tab\b|\?\s+for\s+shortcuts\b)`)
+	agyActiveItemsRowRe       = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
+	agyFooterStatusBarRe      = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|\besc\s+to\s+cancel\b|\bpress\s+(?:up|↑)\s+to\s+edit\s+queued\b|\balt\+m\s+to\s+send\s+immediately\b|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b`)
+	agyFooterStatusPairHeadRe = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$`)
+	agyFooterStatusPairTailRe = regexp.MustCompile(`(?i)^\s*(?:none|low|medium|high|xhigh|max|extra)(?:[\s·].*)?$`)
+	agyFooterCtxDivRe         = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+	agyFooterStatusContRe     = regexp.MustCompile(`(?i)^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|/agents|/tasks|\?\s+for\s+shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$`)
+	agyNonToolPanelExclRe     = regexp.MustCompile(`(?i)\b(?:quota\s+limit\s+reached\b|out\s+of\s+ai\s+credits\b|upgrade\s+to\s+keep\s+going\b|what\s+went\s+wrong\?\s*select\s+a\s+category\b|mind\s+telling\s+us\s+more\?|authenticate\s+mcp\s+server:|could\s+not\s+overwrite\s+the\s+file:|press\s+enter/esc\s+to\s+dismiss\b)|⚠\x{fe0f}?\s*unpair\s+`)
+	agyMenuOptionLineRe       = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?(?:\d+\.[ \t]+\S|\[[ ✔✓xX]\][ \t]+\S)`)
+	agyCursorOptLineRe        = regexp.MustCompile(`^[ \t│|]*[>›❯][ \t]+(\S.*?)[ \t│|]*$`)
+	agyMenuBoxBorderRe        = regexp.MustCompile(`^[─╭╮╰╯│┌┐└┘├┤┬┴┼ \t]+$`)
+	agyActiveOutputLineRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[●○◌⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿✓✗✕][ \t]+(?:running|ran|read|write|edit|search|working|thinking|thought|done|completed|failed|cancelled|denied|approved)\b|working\.{0,3}$|thinking\.{0,3}$|running\s+command\b)`)
+	agyBgEscLaterRe           = regexp.MustCompile(`(?i)\besc\s+(?:to\s+)?later\b`)
+	agyBgExtraStrongApprove   = []string{
 		"allow external directory access?",
 		"allow calling this tool?",
 		"allow access to this url?",
@@ -5332,6 +5334,16 @@ func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) 
 			end--
 			skipped++
 			continue
+		}
+		if end >= 1 && skipped+2 <= 14 && agyFooterStatusPairTailRe.MatchString(t) {
+			prevTrim := strings.TrimSpace(lines[end-1])
+			if prevTrim != "" && !strings.Contains(prevTrim, "↑/↓") &&
+				(agyFooterStatusPairHeadRe.MatchString(lines[end-1]) ||
+					(agyFooterStatusBarRe.MatchString(prevTrim) && strings.HasSuffix(prevTrim, "·"))) {
+				end -= 2
+				skipped += 2
+				continue
+			}
 		}
 		break
 	}

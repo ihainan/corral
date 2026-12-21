@@ -1103,42 +1103,6 @@ func (info agyBoxInfo) exactComplete() bool {
 	return true
 }
 
-func agyDisplayWidth(s string) int {
-	w := 0
-	for _, r := range s {
-		cw := agyRuneDisplayWidth(r)
-		if cw > 0 {
-			w += cw
-		}
-	}
-	return w
-}
-
-func agyFirstWordDisplayWidth(s string) int {
-	w := 0
-	for _, r := range s {
-		if isAgyASCIISpace(r) {
-			break
-		}
-		cw := agyRuneDisplayWidth(r)
-		if cw > 0 {
-			w += cw
-		}
-	}
-	return w
-}
-
-func agyFirstRuneDisplayWidth(s string) int {
-	if s == "" {
-		return 0
-	}
-	r, _ := utf8.DecodeRuneInString(s)
-	if cw := agyRuneDisplayWidth(r); cw > 0 {
-		return cw
-	}
-	return 1
-}
-
 func agySpanAuxFlags(plainLines []string, top, promptIdx, bot int) (hasFolded, hasAttach bool) {
 	for i := top + 1; i < promptIdx; i++ {
 		if agyAuxMoreLinesRe.MatchString(plainLines[i]) {
@@ -1458,15 +1422,14 @@ func agyDraftTextWithCols(colorScr string, paneCols int) (string, bool) {
 	return info.visibleDraft, true
 }
 
-func agyAnchoredTailLines(lines []string) ([]string, bool) {
+func agyAnchoredTailLinesWith24(lines []string) (tail12, tail24 []string, hasWorkingCancel bool) {
 	// Anchor strictly at the bottom of the screen: skip only contiguous
 	// trailing blank lines, status bars, and ActiveItemsModel task/subagent
-	// rows (bounded at 32 lines), then inspect at most 14 non-blank lines
-	// immediately above that anchor so stale scrollback can never trigger a
-	// false "waiting for you" popup.
+	// rows (bounded at 32 lines), then inspect at most 12 non-blank lines for
+	// general dialog/picker checks and up to 24 non-blank lines for wrapped
+	// numbered Q&A menus so stale scrollback can never trigger a false popup.
 	end := len(lines) - 1
 	skipped := 0
-	hasWorkingCancel := false
 	for end >= 0 && skipped < 32 {
 		l := lines[end]
 		if strings.TrimSpace(l) == "" {
@@ -1483,21 +1446,30 @@ func agyAnchoredTailLines(lines []string) ([]string, bool) {
 		}
 		break
 	}
-	var tail []string
-	for i := end; i >= 0 && len(tail) < 12; i-- {
+	for i := end; i >= 0 && len(tail24) < 24; i-- {
 		if strings.TrimSpace(lines[i]) == "" {
 			continue
 		}
-		if agyWorkingCancelRe.MatchString(lines[i]) {
+		if len(tail24) < 12 && agyWorkingCancelRe.MatchString(lines[i]) {
 			hasWorkingCancel = true
 		}
-		tail = append(tail, lines[i])
+		tail24 = append(tail24, lines[i])
 	}
 	// Restore top-to-bottom order for line-anchored patterns.
-	for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
-		tail[l], tail[r] = tail[r], tail[l]
+	for l, r := 0, len(tail24)-1; l < r; l, r = l+1, r-1 {
+		tail24[l], tail24[r] = tail24[r], tail24[l]
 	}
-	return tail, hasWorkingCancel
+	if len(tail24) > 12 {
+		tail12 = tail24[len(tail24)-12:]
+	} else {
+		tail12 = tail24
+	}
+	return tail12, tail24, hasWorkingCancel
+}
+
+func agyAnchoredTailLines(lines []string) ([]string, bool) {
+	tail12, _, hasWorkingCancel := agyAnchoredTailLinesWith24(lines)
+	return tail12, hasWorkingCancel
 }
 
 func agyTailLastSubagentIdx(tail []string) int {
@@ -1547,55 +1519,98 @@ func agyLineHasNonToolPickerPhrase(line string) bool {
 	return false
 }
 
-var agyNumberedQAContRe = regexp.MustCompile(`^(?:  |\t| \t)[ \t]*[^ \t]`)
+var agyQANonContMarkerRe = regexp.MustCompile(`^(?:[>!:●⎿▸►▶▾⋮]|[ \t]*(?:●|⎿|▸|►|▶|▾|⋮|─|━)|(?i)\?[ \t]+for[ \t]+shortcuts(?:[ \t]|$))`)
 
 func agyIsNumberedQAContLine(line string) bool {
-	return agyNumberedQAContRe.MatchString(line) && !agyQueuedNonCont.MatchString(line) && !isAgyDivider(line)
+	if trimAgyASCIISpace(line) == "" || isAgyDivider(line) {
+		return false
+	}
+	if agyQANonContMarkerRe.MatchString(line) || agyFooterOptionLineRe.MatchString(line) {
+		return false
+	}
+	if agyLineHasNonToolPickerPhrase(line) {
+		return false
+	}
+	return true
 }
 
-// agyTailNumberedQAMenuIdx reports the bottom-most line index of an active
-// numbered Q&A / confirmation menu anchored at the bottom of tail (e.g.
-// "Which color?\n› 1. Red\n  2. Blue\nEnter confirm · Esc cancel"), immune to
+func agyMenuHasActivePickerHeader(tail24 []string, menuStart int, isConfirmFoot bool) bool {
+	if menuStart <= 0 {
+		return false
+	}
+	if agyLineHasNonToolPickerPhrase(tail24[menuStart-1]) {
+		return true
+	}
+	if isConfirmFoot {
+		return false
+	}
+	// Allow at most 2 non-question subtitle lines between a picker title and
+	// option 1 (never crossing a question line ending in '?', divider, or
+	// assistant bullet such as "Which color?").
+	for k := 1; k <= 3 && menuStart-k >= 0; k++ {
+		l := tail24[menuStart-k]
+		if agyLineHasNonToolPickerPhrase(l) {
+			return true
+		}
+		t := trimAgyASCIISpace(l)
+		if t == "" || strings.HasSuffix(t, "?") || isAgyDivider(l) || agyCol0AssistantRe.MatchString(l) {
+			return false
+		}
+	}
+	return false
+}
+
+// agyTailNumberedQAMenuIdx reports the bottom-most line index (in tail12
+// coordinates) of an active numbered Q&A / confirmation menu anchored at the
+// bottom of tail24 (e.g. "Which color?\n› 1. Red\n  2. Blue\nEnter confirm ·
+// Esc cancel"), immune to col-0 / multi-line wrapped option continuations and
 // historical non-tool picker headings such as "Quota limit reached" further up
 // in scrollback.
-func agyTailNumberedQAMenuIdx(tail []string) int {
-	if len(tail) == 0 {
+func agyTailNumberedQAMenuIdx(tail24 []string, tail12Len int) int {
+	if len(tail24) == 0 || tail12Len <= 0 {
 		return -1
 	}
 	menuEnd := -1
-	for i := len(tail) - 1; i >= 0; i-- {
-		if agyFooterOptionLineRe.MatchString(tail[i]) {
+	for i := len(tail24) - 1; i >= 0; i-- {
+		if agyFooterOptionLineRe.MatchString(tail24[i]) {
 			menuEnd = i
 			break
 		}
 	}
-	if menuEnd < 0 {
+	if menuEnd < 0 || menuEnd+1 >= len(tail24) {
+		return -1
+	}
+	foot := strings.Join(tail24[menuEnd+1:], "\n")
+	lowFoot := strings.ToLower(foot)
+	isConfirmFoot := strings.Contains(lowFoot, "enter confirm") || strings.Contains(lowFoot, "esc skip") || strings.Contains(lowFoot, "esc later")
+	isCancelFoot := strings.Contains(lowFoot, "esc cancel") && !agyPickerEnterActionRe.MatchString(foot)
+	if !isConfirmFoot && !isCancelFoot {
 		return -1
 	}
 	menuStart := menuEnd
-	hasCursor := agyChoiceCursorRe.MatchString(tail[menuEnd])
+	hasCursor := agyChoiceCursorRe.MatchString(tail24[menuEnd])
 	for i := menuEnd - 1; i >= 0; i-- {
-		if agyFooterOptionLineRe.MatchString(tail[i]) {
+		if agyFooterOptionLineRe.MatchString(tail24[i]) {
 			menuStart = i
-			if agyChoiceCursorRe.MatchString(tail[i]) {
+			if agyChoiceCursorRe.MatchString(tail24[i]) {
 				hasCursor = true
 			}
 			continue
 		}
-		if agyIsNumberedQAContLine(tail[i]) {
+		if agyIsNumberedQAContLine(tail24[i]) {
 			optIdx := -1
-			for j := i - 1; j >= 0 && i-j <= 4; j-- {
-				if agyFooterOptionLineRe.MatchString(tail[j]) {
+			for j := i - 1; j >= 0 && i-j <= 10; j-- {
+				if agyFooterOptionLineRe.MatchString(tail24[j]) {
 					optIdx = j
 					break
 				}
-				if !agyIsNumberedQAContLine(tail[j]) {
+				if !agyIsNumberedQAContLine(tail24[j]) {
 					break
 				}
 			}
 			if optIdx >= 0 {
 				menuStart = optIdx
-				if agyChoiceCursorRe.MatchString(tail[optIdx]) {
+				if agyChoiceCursorRe.MatchString(tail24[optIdx]) {
 					hasCursor = true
 				}
 				i = optIdx
@@ -1605,25 +1620,26 @@ func agyTailNumberedQAMenuIdx(tail []string) int {
 		break
 	}
 	if !hasCursor {
-		return -1
-	}
-	if menuEnd+1 >= len(tail) {
-		return -1
-	}
-	foot := strings.Join(tail[menuEnd+1:], "\n")
-	lowFoot := strings.ToLower(foot)
-	if strings.Contains(lowFoot, "enter confirm") || strings.Contains(lowFoot, "esc skip") || strings.Contains(lowFoot, "esc later") {
-		return len(tail) - 1
-	}
-	if strings.Contains(lowFoot, "esc cancel") && !agyPickerEnterActionRe.MatchString(foot) {
-		// Only yield to a non-tool picker if its title sits immediately above
-		// this numbered menu block (never historical scrollback further up).
-		if menuStart > 0 && agyLineHasNonToolPickerPhrase(tail[menuStart-1]) {
-			return -1
+		for i := menuEnd - 1; i >= 0; i-- {
+			if isAgyDivider(tail24[i]) || agyCol0AssistantRe.MatchString(tail24[i]) {
+				break
+			}
+			if agyChoiceCursorRe.MatchString(tail24[i]) {
+				hasCursor = true
+				if i < menuStart {
+					menuStart = i
+				}
+				break
+			}
 		}
-		return len(tail) - 1
 	}
-	return -1
+	if !hasCursor {
+		return -1
+	}
+	if agyMenuHasActivePickerHeader(tail24, menuStart, isConfirmFoot) {
+		return -1
+	}
+	return tail12Len - 1
 }
 
 func agyTailLastStrongAskingIdx(tail []string) int {
@@ -1683,14 +1699,14 @@ func agyTailLastStrongAskingIdx(tail []string) int {
 //  5. Active working turn ("esc to cancel") -> "working"
 //  6. Unrecognized non-boxed screen -> "unknown"
 func agyClassifyNonBoxed(plainLines []string) string {
-	tail, hasWorkingCancel := agyAnchoredTailLines(plainLines)
+	tail, tail24, hasWorkingCancel := agyAnchoredTailLinesWith24(plainLines)
 	if len(tail) == 0 {
 		if hasWorkingCancel {
 			return "working"
 		}
 		return "unknown"
 	}
-	strongIdx := max(agyTailLastStrongAskingIdx(tail), agyTailNumberedQAMenuIdx(tail))
+	strongIdx := max(agyTailLastStrongAskingIdx(tail), agyTailNumberedQAMenuIdx(tail24, len(tail)))
 	subIdx := agyTailLastSubagentIdx(tail)
 	if strongIdx >= 0 && strongIdx >= subIdx {
 		return "waiting"
@@ -2228,7 +2244,7 @@ func agyModeOnScreenWithCols(screen string, paneCols int) string {
 	}
 	if ok && promptIdx == bot-1 && len(lines[promptIdx]) > 1 && lines[promptIdx][0] == '>' {
 		hasFolded, hasAttach := agySpanAuxFlags(lines, top, promptIdx, bot)
-		if !hasFolded && !hasAttach && (!hasANSI || agyLineAllGrey(rawLines[promptIdx], true)) {
+		if !hasFolded && !hasAttach && hasANSI && agyLineAllGrey(rawLines[promptIdx], true) {
 			if m := agyModePlaceholderRe.FindStringSubmatch(trimAgyASCIISpace(lines[promptIdx][1:])); m != nil {
 				switch strings.ToLower(m[1]) {
 				case "auto mode":
@@ -2263,75 +2279,32 @@ func agyInputTextWithCols(screen string, paneCols int) (string, bool) {
 	return info.visibleDraft, true
 }
 
-// agyDraftHasWrapAmbiguity reports whether any physical line break in a
-// multi-line rawDraftLines slice at paneCols could represent BOTH an explicit
-// newline ("\n") AND either a soft word-wrap (" ") or exact-width hard wrap ("").
-//   - Hard wrap ("") is possible ONLY when the previous physical line fills the
-//     exact available content width (curW == avail, or curW == avail-1 before a
-//     2-column rune).
-//   - Soft word-wrap (" ") is possible ONLY when curW + 1 + firstWordW > avail
-//     (i.e. 2 + curW + 1 + firstWordW > paneCols) and the next line is not
-//     user-indented.
+// agyDraftHasWrapAmbiguity reports whether rawDraftLines has multi-line wrap
+// vs explicit-newline ambiguity. Because bubbles/textarea strips arbitrary
+// trailing spaces on soft-wrapped rows (so e.g. 40-col 34*'x' + "  bar" renders
+// identically to 34*'x' + "\nbar"), any multi-line physical screen fails closed
+// for asynchronous Enter-only auto-submit (sentEnter / in_box).
 func agyDraftHasWrapAmbiguity(rawDraftLines []string, paneCols int) bool {
-	if len(rawDraftLines) <= 1 {
-		return false
-	}
-	if paneCols < 12 {
-		return true
-	}
-	avail := paneCols - 2
-	for i := 0; i+1 < len(rawDraftLines); i++ {
-		seg := rawDraftLines[i]
-		nxt := rawDraftLines[i+1]
-		if seg == "" || nxt == "" {
-			continue
-		}
-		curW := agyDisplayWidth(seg)
-		canSoft := !isAgyASCIISpace(rune(nxt[0])) && curW+1+agyFirstWordDisplayWidth(nxt) > avail
-		canHard := curW == avail || (curW == avail-1 && agyFirstRuneDisplayWidth(nxt) == 2)
-		if canSoft || canHard {
-			return true
-		}
-	}
-	return false
+	return len(rawDraftLines) > 1
 }
 
 // agyDraftMatchesExactWithCols reports whether rawDraftLines (physical rows
-// inside agy's input box with only the 2-col "> "/"  " gutter removed,
-// preserving internal blank lines and user indentation) unambiguously match
-// wantText under paneCols for sentEnter / in_box authorization:
-//   - Single-line drafts match exact verbatim text (right-trimmed of ASCII spaces).
-//   - Multi-line drafts fail closed whenever paneCols < 12 OR whenever ANY
-//     physical line break has wrap-vs-newline ambiguity (so e.g. 40-col
-//     "> abcdefghijklmnopqrstuvwxyz0123456789\n  bar" NEVER auto-authorizes
-//     Enter for "...89bar", "...89 bar", or "...89\nbar").
-//   - Unambiguous multi-line drafts (short lines, blank lines, indented lines)
-//     match strictly line-by-line against explicit "\n" paragraphs.
+// inside agy's input box with only the 2-col "> "/"  " gutter removed)
+// unambiguously match wantText for sentEnter / in_box authorization:
+//   - Only single-line drafts without explicit newlines or trailing ASCII
+//     spaces (which terminals strip) can be verified verbatim.
+//   - Any multi-line draft fails closed because soft-wrap trailing-space
+//     stripping makes wrapped vs newline-separated drafts indistinguishable.
 func agyDraftMatchesExactWithCols(rawDraftLines []string, wantText string, paneCols int) bool {
 	want := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(wantText)
 	want = strings.TrimRight(want, "\n")
 	if want == "" || len(rawDraftLines) == 0 {
 		return false
 	}
-	if len(rawDraftLines) == 1 {
-		if strings.ContainsRune(want, '\n') {
-			return false
-		}
-		return rawDraftLines[0] == trimRightAgyASCIISpace(want)
-	}
-	if paneCols < 12 || agyDraftHasWrapAmbiguity(rawDraftLines, paneCols) {
-		return false
-	}
-	wantLines := strings.Split(want, "\n")
-	if len(wantLines) != len(rawDraftLines) {
-		return false
-	}
-	for i, wl := range wantLines {
-		if rawDraftLines[i] != trimRightAgyASCIISpace(wl) {
-			return false
-		}
-	}
-	return true
+	return len(rawDraftLines) == 1 &&
+		!strings.ContainsRune(want, '\n') &&
+		want == trimRightAgyASCIISpace(want) &&
+		rawDraftLines[0] == want
 }
 
 // agyInInput reports whether a sent message is still sitting in agy's input
@@ -2368,7 +2341,10 @@ func agyInInputWithCols(screen, text string, paneCols int) (waiting, known bool)
 	if !info.hasVisibleDraft || len(info.rawDraftLines) == 0 {
 		return false, true
 	}
-	if len(info.rawDraftLines) > 1 && (info.paneCols < 12 || agyDraftHasWrapAmbiguity(info.rawDraftLines, info.paneCols)) {
+	if agyDraftHasWrapAmbiguity(info.rawDraftLines, info.paneCols) {
+		return false, false
+	}
+	if len(info.rawDraftLines) == 1 && !strings.ContainsRune(want, '\n') && want != trimRightAgyASCIISpace(want) && info.rawDraftLines[0] == trimRightAgyASCIISpace(want) {
 		return false, false
 	}
 	if agyDraftMatchesExactWithCols(info.rawDraftLines, want, info.paneCols) {
@@ -2987,8 +2963,15 @@ const agyScreenGuardPipe = `tr -d '\000\r' | LC_ALL=C awk '
 function strip_sgr(s,  p) { p = s; gsub(/\033\[[0-9;:]*m/, "", p); sub(/[ 	]+$/, "", p); return p }
 function trim_sp(s,  t) { t = s; sub(/^[ 	]+/, "", t); sub(/[ 	]+$/, "", t); return t }
 function is_div(s) { return (s ~ /^(\342\224\200)(\342\224\200)+.*(\342\224\200)(\342\224\200)+$/ && length(s) >= 12) }
-function is_qacont(s) {
-  return ((s ~ /^(  |\t| \t)[ 	]*[^ 	]/) && s !~ /^[ 	]*(\342\227\217|\342\216\277|\342\226\270|\342\226\272|\342\226\266|\342\226\276|\342\213\256|\342\224\200|\342\224\201|\?)/ && !is_div(s))
+function is_qacont(s,  t, low) {
+  t = trim_sp(s)
+  if (t == "" || is_div(s)) return 0
+  if (s ~ /^[>!:]/ || s ~ /^[ 	]*(\342\227\217|\342\216\277|\342\226\270|\342\226\272|\342\226\266|\342\226\276|\342\213\256|\342\224\200|\342\224\201)/) return 0
+  low = tolower(s)
+  if (low ~ /^\?[ 	]+for[ 	]+shortcuts([ 	]|$)/) return 0
+  if (s ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) return 0
+  if (is_pick(low)) return 0
+  return 1
 }
 function is_wc(s) { return tolower(s) ~ /^[ 	]*esc[ 	]+to[ 	]+cancel([^a-z0-9_]|$)/ }
 function is_ask(low) {
@@ -3026,16 +3009,19 @@ END {
     if (is_af(pl[end_i])) { end_i--; skipped++; continue }
     break
   }
-  nt = 0
-  for (i = end_i; i >= 1 && nt < 12; i--) {
+  nt24 = 0
+  for (i = end_i; i >= 1 && nt24 < 24; i--) {
     if (pl[i] ~ /^[ 	]*$/) continue
-    if (is_wc(pl[i])) has_wc = 1
-    rev[++nt] = pl[i]
+    if (nt24 < 12 && is_wc(pl[i])) has_wc = 1
+    rev24[++nt24] = pl[i]
   }
-  if (nt == 0) { print (has_wc ? "working" : "unknown"); exit }
+  if (nt24 == 0) { print (has_wc ? "working" : "unknown"); exit }
+  for (i = 1; i <= nt24; i++) tl24[i] = rev24[nt24 - i + 1]
+  nt = (nt24 > 12 ? 12 : nt24)
+  off12 = nt24 - nt
   foot = ""
   for (i = 1; i <= nt; i++) {
-    tl[i] = rev[nt - i + 1]
+    tl[i] = tl24[off12 + i]
     tr[i] = trim_sp(tl[i])
     foot = (i == 1 ? tl[i] : foot "\n" tl[i])
   }
@@ -3061,41 +3047,64 @@ END {
     if (m_idx > str_idx) str_idx = m_idx
   }
   m_end = 0
-  for (i = nt; i >= 1; i--) {
-    if (tl[i] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) { m_end = i; break }
+  for (i = nt24; i >= 1; i--) {
+    if (tl24[i] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) { m_end = i; break }
   }
   qa_idx = 0
-  if (m_end > 0 && m_end < nt) {
-    m_st = m_end; m_cur = (tl[m_end] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/)
-    for (i = m_end - 1; i >= 1; i--) {
-      if (tl[i] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) {
-        m_st = i
-        if (tl[i] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/) m_cur = 1
-        continue
-      }
-      if (is_qacont(tl[i])) {
-        opt_j = 0
-        for (j = i - 1; j >= 1 && i - j <= 4; j--) {
-          if (tl[j] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) { opt_j = j; break }
-          if (!is_qacont(tl[j])) break
-        }
-        if (opt_j > 0) {
-          m_st = opt_j
-          if (tl[opt_j] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/) m_cur = 1
-          i = opt_j
+  if (m_end > 0 && m_end < nt24) {
+    mf = ""
+    for (i = m_end + 1; i <= nt24; i++) mf = (mf == "" ? tl24[i] : mf "\n" tl24[i])
+    lmf = tolower(mf)
+    is_cf = (index(lmf, "enter confirm") > 0 || index(lmf, "esc skip") > 0 || index(lmf, "esc later") > 0)
+    is_xf = (index(lmf, "esc cancel") > 0 && lmf !~ /(^|[^a-z0-9_])enter[ 	]+(to[ 	]+)?(select|open|resume|save|switch|apply|restore|rewind|view|toggle)([^a-z0-9_]|$)/)
+    if (is_cf || is_xf) {
+      m_st = m_end; m_cur = (tl24[m_end] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/)
+      for (i = m_end - 1; i >= 1; i--) {
+        if (tl24[i] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) {
+          m_st = i
+          if (tl24[i] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/) m_cur = 1
           continue
         }
+        if (is_qacont(tl24[i])) {
+          opt_j = 0
+          for (j = i - 1; j >= 1 && i - j <= 10; j--) {
+            if (tl24[j] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) { opt_j = j; break }
+            if (!is_qacont(tl24[j])) break
+          }
+          if (opt_j > 0) {
+            m_st = opt_j
+            if (tl24[opt_j] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/) m_cur = 1
+            i = opt_j
+            continue
+          }
+        }
+        break
       }
-      break
-    }
-    if (m_cur) {
-      mf = ""
-      for (i = m_end + 1; i <= nt; i++) mf = (mf == "" ? tl[i] : mf "\n" tl[i])
-      lmf = tolower(mf)
-      if (index(lmf, "enter confirm") > 0 || index(lmf, "esc skip") > 0 || index(lmf, "esc later") > 0) {
-        qa_idx = nt
-      } else if (index(lmf, "esc cancel") > 0 && lmf !~ /(^|[^a-z0-9_])enter[ 	]+(to[ 	]+)?(select|open|resume|save|switch|apply|restore|rewind|view|toggle)([^a-z0-9_]|$)/) {
-        if (!(m_st > 1 && is_pick(tolower(tl[m_st - 1])))) qa_idx = nt
+      if (!m_cur) {
+        for (i = m_end - 1; i >= 1; i--) {
+          if (is_div(tl24[i]) || tl24[i] ~ /^\342\227\217[ 	]/) break
+          if (tl24[i] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/) {
+            m_cur = 1
+            if (i < m_st) m_st = i
+            break
+          }
+        }
+      }
+      if (m_cur) {
+        has_ph = 0
+        if (m_st > 1) {
+          if (is_pick(tolower(tl24[m_st - 1]))) {
+            has_ph = 1
+          } else if (!is_cf) {
+            for (k = 1; k <= 3 && m_st - k >= 1; k++) {
+              hl = tl24[m_st - k]
+              if (is_pick(tolower(hl))) { has_ph = 1; break }
+              ht = trim_sp(hl)
+              if (ht == "" || substr(ht, length(ht), 1) == "?" || is_div(hl) || hl ~ /^\342\227\217[ 	]/) break
+            }
+          }
+        }
+        if (!has_ph) qa_idx = nt
       }
     }
   }
@@ -3157,15 +3166,22 @@ END {
     if (i > pi && a[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) exit 1
     if (i == pi) {
       s = substr(a[i], 2)
+      sub(/^ /, "", s)
       sub(/[ 	]+$/, "", s)
     } else {
       s = a[i]
       sub(/[ 	]+$/, "", s)
+      sub(/^  /, "", s)
     }
     rl[++m] = s
   }
   while (m > 0 && rl[m] ~ /^[ 	]*$/) m--
   if (m == 0) exit 1
+  np_cnt = split(want, paras, "\n")
+  if (folded_up == 0 && m == 1 && np_cnt == 1 && index(want, "\t") == 0) {
+    w0 = want; sub(/[ 	]+$/, "", w0)
+    exit (rl[1] == w0 ? 0 : 1)
+  }
   want_sq = want
   gsub(/[ 	\r\n]+/, "", want_sq)
   vis_sq = ""
@@ -3174,14 +3190,34 @@ END {
   wl_sq = length(want_sq)
   vl_sq = length(vis_sq)
   if (wl_sq == 0 || vl_sq == 0) exit 1
-  if (folded_up == 0) exit (vis_sq == want_sq ? 0 : 1)
-  if (wl_sq <= vl_sq) exit 1
-  if (wl_sq - vl_sq < folded_up) exit 1
-  if (substr(want_sq, wl_sq - vl_sq + 1) != vis_sq) exit 1
+  if (folded_up == 0) {
+    if (vis_sq != want_sq) exit 1
+    pos = 1; wl_all = length(want)
+    for (r = 1; r <= m; r++) {
+      t = rl[r]; sub(/^[ 	]+/, "", t); sub(/[ 	]+$/, "", t)
+      if (t == "") continue
+      nch = split(t, ch, /[ 	]+/)
+      for (k = 1; k <= nch; k++) {
+        if (k == 1) {
+          while (pos <= wl_all && substr(want, pos, 1) ~ /[ 	\n]/) pos++
+        } else {
+          sp = 0
+          while (pos <= wl_all && substr(want, pos, 1) ~ /[ 	]/) { pos++; sp++ }
+          if (sp == 0) exit 1
+        }
+        cl = length(ch[k])
+        if (pos + cl - 1 > wl_all || substr(want, pos, cl) != ch[k]) exit 1
+        pos += cl
+      }
+    }
+    while (pos <= wl_all && substr(want, pos, 1) ~ /[ 	\n]/) pos++
+    exit (pos > wl_all ? 0 : 1)
+  }
+  if (folded_up + m < np_cnt) exit 1
   pcols = (cols ~ /^[0-9]+$/) ? (cols + 0) : 0
   if (pcols < 12 && a[1] ~ /^(\342\224\200)+$/ && length(a[1]) >= 36) pcols = int(length(a[1]) / 3)
+  all_short = 0
   if (pcols >= 16) {
-    np_cnt = split(want, paras, "\n")
     lim = pcols - 8
     all_short = 1
     for (i = 1; i <= np_cnt; i++) {
@@ -3189,7 +3225,36 @@ END {
         all_short = 0; break
       }
     }
-    if (all_short && folded_up + m > np_cnt) exit 1
+  }
+  if (all_short) {
+    if (folded_up + m != np_cnt) exit 1
+    for (i = 1; i <= m; i++) {
+      p0 = paras[folded_up + i]; sub(/[ 	]+$/, "", p0)
+      if (rl[i] != p0) exit 1
+    }
+    exit 0
+  }
+  if (wl_sq <= vl_sq) exit 1
+  if (wl_sq - vl_sq < folded_up) exit 1
+  if (substr(want_sq, wl_sq - vl_sq + 1) != vis_sq) exit 1
+  pos = length(want)
+  while (pos >= 1 && substr(want, pos, 1) ~ /[ 	\n]/) pos--
+  for (r = m; r >= 1; r--) {
+    t = rl[r]; sub(/^[ 	]+/, "", t); sub(/[ 	]+$/, "", t)
+    if (t == "") continue
+    nch = split(t, ch, /[ 	]+/)
+    for (k = nch; k >= 1; k--) {
+      cl = length(ch[k])
+      if (pos < cl || substr(want, pos - cl + 1, cl) != ch[k]) exit 1
+      pos -= cl
+      if (k > 1) {
+        sp = 0
+        while (pos >= 1 && substr(want, pos, 1) ~ /[ 	]/) { pos--; sp++ }
+        if (sp == 0) exit 1
+      } else if (r > 1) {
+        while (pos >= 1 && substr(want, pos, 1) ~ /[ 	\n]/) pos--
+      }
+    }
   }
   exit 0
 }'`
@@ -3225,7 +3290,7 @@ END {
   if (end_i >= 1 && pl[end_i] ~ /^[ 	]*$/) end_i--
   if (end_i < 1) exit 1
   min_s = end_i - 64; if (min_s < 1) min_s = 1
-  bs = end_i + 1; saw_hint = 0; pend = 0; bounded = 0
+  bs = end_i + 1; saw_hint = 0; pend = 0; bounded = 0; stop_i = 0
   for (i = end_i; i >= min_s; i--) {
     r = pl[i]; low = tolower(r)
     if (r ~ /^[ 	]*$/) { bounded = 1; break }
@@ -3235,17 +3300,27 @@ END {
       if (index(b, "(ctrl+o to expand)") > 0 || index(b, "(ctrl+o to collapse)") > 0) exit 1
       pend = 0; bs = i; continue
     }
-    if (low ~ /^[ 	]*press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages/) { if (pend) { bounded = 1; break } saw_hint = 1; bs = i; continue }
-    if ((r ~ /^(  |\t)[ 	]*[^ 	]/) && r !~ /^[ 	]*(\342\227\217|\342\216\277|\342\226\270|\342\226\272|\342\226\266|\342\226\276|\342\213\256|\342\224\200|\342\224\201|\?)/ && !is_div(r)) {
+    if (low ~ /^[ 	]*press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages[ 	]*$/) { if (pend) { stop_i = i; bounded = 1; break } saw_hint = 1; bs = i; continue }
+    if ((r ~ /^(  |\t)[ 	]*[^ 	]/) && r !~ /^[ 	]*(\342\227\217|\342\216\277|\342\226\270|\342\226\272|\342\226\266|\342\226\276|\342\213\256|\342\224\200|\342\224\201)/ && !is_div(r)) {
       pend = 1; bs = i; continue
     }
-    bounded = 1; break
+    stop_i = i; bounded = 1; break
   }
   if (!bounded && min_s > 1) exit 1
+  if (stop_i > 0) {
+    sr = pl[stop_i]
+    is_ub = (is_div(sr) || sr ~ /^(\342\227\217|\342\226\276|\342\213\256|[ 	]*\342\216\277|[ 	]*(\342\224\200|\342\224\201))/ || sr ~ /^[>!:]([ 	]|$)/)
+    if (!is_ub) {
+      lim_j = stop_i - 6; if (lim_j < 1) lim_j = 1
+      for (j = stop_i - 1; j >= lim_j; j--) {
+        if (pl[j] ~ /^[ 	]*(\342\226\270|\342\226\272|\342\226\266)[ 	]+.+/) exit 1
+      }
+    }
+  }
   if (bs > end_i) exit 1
   while (bs <= end_i) {
     r = pl[bs]; low = tolower(r)
-    if (r ~ /^[ 	]*(\342\226\270|\342\226\272|\342\226\266)[ 	]+.+/ || low ~ /^[ 	]*press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages/) break
+    if (r ~ /^[ 	]*(\342\226\270|\342\226\272|\342\226\266)[ 	]+.+/ || low ~ /^[ 	]*press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages[ 	]*$/) break
     bs++
   }
   ni = 0; has_inline = 0
@@ -3255,7 +3330,7 @@ END {
       b = r; sub(/^[ 	]*(\342\226\270|\342\226\272|\342\226\266)[ 	]+/, "", b); b = trim_sp(b)
       items[++ni] = b; continue
     }
-    if (low ~ /^[ 	]*press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages/) continue
+    if (low ~ /^[ 	]*press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages[ 	]*$/) continue
     if (ni > 0 && r ~ /^(  |\t)[ 	]*[^ 	]/) items[ni] = items[ni] " " trim_sp(r)
   }
   if (ni == 0) exit 1
@@ -3281,13 +3356,19 @@ END {
 //	▸ first queued message
 //	  wrapped continuation line
 var (
-	agyQueuedBulletRe = regexp.MustCompile(`^[ \t]*[▸►▶][ \t]+(.+?)\s*$`)
-	agyQueuedHintRe   = regexp.MustCompile(`\s*\(alt\+m to send immediately\)\s*$`)
-	agyQueuedPausedRe = regexp.MustCompile(`(?i)^[ \t]*queued[ \t]+messages[ \t]+are[ \t]+paused\b`)
-	agyQueuedEditRe   = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages\b`)
-	agyQueuedContRe   = regexp.MustCompile(`^(?:  |\t)[ \t]*[^ \t]`)
-	agyQueuedNonCont  = regexp.MustCompile(`^[ \t]*(?:●|⎿|▸|►|▶|▾|⋮|─|━|\?)`)
+	agyQueuedBulletRe       = regexp.MustCompile(`^[ \t]*[▸►▶][ \t]+(.+?)\s*$`)
+	agyQueuedHintRe         = regexp.MustCompile(`\s*\(alt\+m to send immediately\)\s*$`)
+	agyQueuedPausedRe       = regexp.MustCompile(`(?i)^[ \t]*queued[ \t]+messages[ \t]+are[ \t]+paused\b`)
+	agyQueuedEditRe         = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages[ \t]*$`)
+	agyQueuedEditFooterRe   = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages(?:[ \t]|$)`)
+	agyQueuedContRe         = regexp.MustCompile(`^(?:  |\t)[ \t]*[^ \t]`)
+	agyQueuedNonCont        = regexp.MustCompile(`^[ \t]*(?:●|⎿|▸|►|▶|▾|⋮|─|━)`)
+	agyQueueUpperBoundaryRe = regexp.MustCompile(`^(?:●|▾|⋮|[ \t]*⎿|[ \t]*[─━])|^[>!:](?:[ \t]|$)`)
 )
+
+func isAgyQueueUpperBoundary(line string) bool {
+	return trimAgyASCIISpace(line) == "" || isAgyDivider(line) || agyQueueUpperBoundaryRe.MatchString(line)
+}
 
 // agyQueuedOnScreen extracts queued user messages visible in the contiguous
 // queue block immediately above agy's active PromptModel input box.
@@ -3308,7 +3389,7 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 	}
 	hasFooterHint := false
 	for i := bot + 1; i < len(lines); i++ {
-		if agyQueuedEditRe.MatchString(lines[i]) || strings.Contains(strings.ToLower(lines[i]), "alt+m to send immediately") {
+		if agyQueuedEditFooterRe.MatchString(lines[i]) || strings.Contains(strings.ToLower(lines[i]), "alt+m to send immediately") {
 			hasFooterHint = true
 			break
 		}
@@ -3317,8 +3398,8 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 	// skip at most 1 blank line directly above the top rule, then walk upward
 	// only across valid queue lines (paused header, ▸ items, standalone edit
 	// hint, and indented continuations of ▸ items) — stopping immediately on
-	// any non-queue line (assistant output, dividers, blank breaks, attachments)
-	// so historical scrollback ▸ bullets are NEVER ingested.
+	// any non-queue line (assistant output, dividers, blank breaks) so
+	// historical scrollback ▸ bullets are NEVER ingested.
 	end := top - 1
 	if end >= 0 && trimAgyASCIISpace(lines[end]) == "" {
 		end--
@@ -3331,6 +3412,7 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 	sawPausedHeader := false
 	sawBlockHint := false
 	pendingCont := false
+	stopIdx := -1
 	for i := end; i >= minStart; i-- {
 		raw := lines[i]
 		if trimAgyASCIISpace(raw) == "" {
@@ -3338,6 +3420,7 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 		}
 		if agyQueuedPausedRe.MatchString(raw) {
 			if pendingCont {
+				stopIdx = i
 				break
 			}
 			sawPausedHeader = true
@@ -3349,8 +3432,8 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 		}
 		if m := agyQueuedBulletRe.FindStringSubmatch(raw); m != nil {
 			b := strings.TrimSpace(m[1])
-			if strings.Contains(b, "(ctrl+o to expand)") || strings.Contains(b, "(ctrl+o to collapse)") || strings.HasPrefix(b, "📎") {
-				break
+			if strings.Contains(b, "(ctrl+o to expand)") || strings.Contains(b, "(ctrl+o to collapse)") {
+				return nil
 			}
 			pendingCont = false
 			blockStart = i
@@ -3358,6 +3441,7 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 		}
 		if agyQueuedEditRe.MatchString(raw) {
 			if pendingCont {
+				stopIdx = i
 				break
 			}
 			sawBlockHint = true
@@ -3369,7 +3453,16 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 			blockStart = i
 			continue
 		}
+		stopIdx = i
 		break
+	}
+	if stopIdx >= 0 && !isAgyQueueUpperBoundary(lines[stopIdx]) {
+		lim := max(0, stopIdx-6)
+		for j := stopIdx - 1; j >= lim; j-- {
+			if agyQueuedBulletRe.MatchString(lines[j]) {
+				return nil
+			}
+		}
 	}
 	if blockStart > end {
 		return nil
@@ -3405,9 +3498,11 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 	}
 	hasInlineHint := false
 	for _, it := range rawItems {
+		if strings.Contains(it, "(ctrl+o to expand)") || strings.Contains(it, "(ctrl+o to collapse)") {
+			return nil
+		}
 		if agyQueuedHintRe.MatchString(it) {
 			hasInlineHint = true
-			break
 		}
 	}
 	if !sawPausedHeader && !sawBlockHint && !hasFooterHint && !hasInlineHint {
@@ -3416,6 +3511,9 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 	out := make([]convo.Queued, 0, len(rawItems))
 	for _, it := range rawItems {
 		text := strings.TrimSpace(agyQueuedHintRe.ReplaceAllString(it, ""))
+		if text == "" {
+			text = strings.TrimSpace(it)
+		}
 		if text == "" {
 			continue
 		}
@@ -3449,7 +3547,7 @@ func agyActiveQueuedDigestWithCols(screen string, paneCols int) (string, bool) {
 	top, bot := info.top, info.bot
 	hasFooterHint := false
 	for i := bot + 1; i < len(lines); i++ {
-		if agyQueuedEditRe.MatchString(lines[i]) || strings.Contains(strings.ToLower(lines[i]), "alt+m to send immediately") {
+		if agyQueuedEditFooterRe.MatchString(lines[i]) || strings.Contains(strings.ToLower(lines[i]), "alt+m to send immediately") {
 			hasFooterHint = true
 			break
 		}
@@ -3466,6 +3564,7 @@ func agyActiveQueuedDigestWithCols(screen string, paneCols int) (string, bool) {
 	sawBlockHint := false
 	pendingCont := false
 	bounded := false
+	stopIdx := -1
 	for i := end; i >= minStart; i-- {
 		raw := lines[i]
 		if trimAgyASCIISpace(raw) == "" {
@@ -3486,6 +3585,7 @@ func agyActiveQueuedDigestWithCols(screen string, paneCols int) (string, bool) {
 		}
 		if agyQueuedEditRe.MatchString(raw) {
 			if pendingCont {
+				stopIdx = i
 				bounded = true
 				break
 			}
@@ -3498,11 +3598,20 @@ func agyActiveQueuedDigestWithCols(screen string, paneCols int) (string, bool) {
 			blockStart = i
 			continue
 		}
+		stopIdx = i
 		bounded = true
 		break
 	}
 	if !bounded && minStart > 0 {
 		return "", false
+	}
+	if stopIdx >= 0 && !isAgyQueueUpperBoundary(lines[stopIdx]) {
+		lim := max(0, stopIdx-6)
+		for j := stopIdx - 1; j >= lim; j-- {
+			if agyQueuedBulletRe.MatchString(lines[j]) {
+				return "", false
+			}
+		}
 	}
 	if blockStart > end {
 		return "", false

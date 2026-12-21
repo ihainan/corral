@@ -952,6 +952,27 @@ const widths = [36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 60, 80, 120]
         needsGiveUp: false,
       },
       {
+        name: 'hooks_overlay_below_historical_esc_to_cancel',
+        text: [
+          'esc to cancel     Gemini · medium',
+          'Hooks',
+          '> pre-tool-use',
+          '  post-tool-use',
+          '  ↑/↓ Navigate · Esc close',
+        ].join('\n'),
+        needsGiveUp: false,
+      },
+      {
+        name: 'hooks_overlay_below_historical_esc_to_cancel_cursor_only',
+        text: [
+          'esc to cancel     Gemini · medium',
+          'Hooks',
+          '> pre-tool-use',
+          '  post-tool-use',
+        ].join('\n'),
+        needsGiveUp: true,
+      },
+      {
         name: 'feedback_survey_modal',
         text: [
           "How's the CLI experience so far? Help us improve:",

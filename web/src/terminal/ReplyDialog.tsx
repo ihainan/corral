@@ -1650,11 +1650,38 @@ export function InlineReply({
     if (end === 0) return false
 
     const workingBarRe = /^[ \t]*esc to cancel[ \t]{2,}\S/i
+    const modalHintRe =
+      /↑\/?↓\s*Navigate|\b(?:enter\s+(?:to\s+)?(?:select|confirm|continue|submit)|esc\s+(?:to\s+)?(?:cancel|close|skip|later|dismiss|back)|esc\s+disabled\s+during\s+file\s+edits|space\s+(?:to\s+)?toggle)\b|\[1\]\s+\S.*\[2\]\s+\S/i
+    const cursorMenuRowRe = /^[ \t]*(?:[›❯>])[ \t]+\S/
+    const fullRuleRe = /^[ \t]*─{12,}[ \t]*$/
+    const isPromptBoxRow = (idx: number): boolean => {
+      if (!/^>[ \t]+\S/.test(rawLines[idx])) return false
+      let topRule = -1
+      for (let k = idx - 1; k >= Math.max(0, idx - 12); k--) {
+        if (fullRuleRe.test(rawLines[k])) {
+          topRule = k
+          break
+        }
+      }
+      let botRule = -1
+      for (let k = idx + 1; k <= Math.min(end - 1, idx + 12); k++) {
+        if (fullRuleRe.test(rawLines[k])) {
+          botRule = k
+          break
+        }
+      }
+      return topRule >= 0 && botRule > topRule && botRule - topRule <= 13
+    }
     let nonBlankSeen = 0
+    let sawOverlayBelow = false
     for (let i = end - 1; i >= 0 && nonBlankSeen < 12; i--) {
-      if (!rawLines[i].trim()) continue
+      const l = rawLines[i]
+      if (!l.trim()) continue
       nonBlankSeen++
-      if (workingBarRe.test(rawLines[i])) return true
+      if (workingBarRe.test(l)) return !sawOverlayBelow
+      if (modalHintRe.test(l) || (cursorMenuRowRe.test(l) && !isPromptBoxRow(i))) {
+        sawOverlayBelow = true
+      }
     }
 
     const statusLineRe =
@@ -1671,8 +1698,6 @@ export function InlineReply({
     const queueHintRe = /\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b/i
     const queueItemRe = /^[ \t]+[↳•][ \t]+\S/
     const bareCancelRe = /^[ \t]*esc to cancel[ \t]*$/i
-    const modalHintRe =
-      /↑\/?↓\s*Navigate|\b(?:enter\s+(?:to\s+)?(?:select|confirm|continue|submit)|esc\s+(?:to\s+)?(?:cancel|close|skip|later|dismiss|back)|space\s+(?:to\s+)?toggle)\b|\[1\]\s+\S.*\[2\]\s+\S/i
 
     let bot = end
     let peeled = 0
@@ -1715,7 +1740,6 @@ export function InlineReply({
     }
 
     if (bot < 3) return false
-    const fullRuleRe = /^[ \t]*─{12,}[ \t]*$/
     if (!fullRuleRe.test(rawLines[bot - 1])) return false
 
     const menuRowRe = /^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s+\S/

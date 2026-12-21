@@ -930,9 +930,9 @@ func classifyTmuxAgyScreen(screen string) (waitKind string, isIdle bool, isActiv
 			}
 		}
 		aboveStart := max(0, top-10)
-		for i := aboveStart; i < top; i++ {
+		for i := top - 1; i >= aboveStart; i-- {
 			if agyCol0AssistantRe.MatchString(lines[i]) {
-				continue
+				break
 			}
 			if agyTmuxActiveAboveRe.MatchString(lines[i]) {
 				return "", false, true

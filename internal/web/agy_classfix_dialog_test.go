@@ -222,6 +222,35 @@ func TestAgyClassFixBgWait10Headers14LineFooterExclusionsAndStableSig(t *testing
 		t.Fatalf("esc later = (%v, %q), want true/question", waits, kind)
 	}
 
+	// 3b. P1-D: Default-mode model-only status bars (47-col, colon model name, and
+	//     2-line wrapped pairs) beneath approval/trust dialogs MUST strip cleanly.
+	realTrust47Base := strings.Join([]string{
+		"Accessing workspace:",
+		"",
+		"/tmp/agy-dbg-1797844692",
+		"",
+		"Do you trust the contents of this project?",
+		"",
+		"Antigravity CLI requires permission to read,",
+		"edit, and execute files here.",
+		"",
+		"> Yes, I trust this folder",
+		"  No, exit",
+		"",
+		"  ↑/↓ Navigate · enter Confirm",
+	}, "\n")
+	for name, footer := range map[string]string{
+		"default_model_only": "                      Gemini Hydrogen · medium",
+		"colon_model_name":   "                  gemini-api:v1beta · none",
+		"wrapped_model_pair": "                      Gemini Hydrogen ·\n  medium",
+		"wrapped_mode_pair":  "accept edits · Gemini Carbon ·\n  high",
+	} {
+		waits, kind, sig := classifyAgyBgWait(realTrust47Base + "\n" + footer + "\n")
+		if !waits || kind != waitKindApprove || sig == "" {
+			t.Fatalf("P1-D classifyAgyBgWait(%s) = (%v, %q, %q), want true/approve", name, waits, kind, sig)
+		}
+	}
+
 	// 4. Non-tool panels MUST be excluded from background wait alerts.
 	excluded := map[string]string{
 		"limit_quota":   "Quota limit reached\nUpgrade to keep going\n› 1. Upgrade\n  2. Dismiss\nEnter confirm · Esc cancel",
@@ -553,6 +582,21 @@ func TestInferTmuxRawStatusAgyEvidenceAndErrorBadge(t *testing.T) {
 	}, "\n") + "\n"
 	if wk, idle, active := classifyTmuxAgyScreen(completedRanIdle); wk != "" || !idle || active {
 		t.Fatalf("classifyTmuxAgyScreen(● Ran + idle box) = (%q,%v,%v), want ('',true,false)", wk, idle, active)
+	}
+
+	// Historical "○ Running (...)" above a newer completed "● Ran (...)" + idle
+	// PromptModel box MUST stop upward scan at "● Ran" and classify as idle (NOT active).
+	histRunningAboveCompleted := strings.Join([]string{
+		"○ Running (old-cmd)",
+		"● Ran (python3 -c \"print('ok')\")",
+		"  ok",
+		r47,
+		"> ",
+		r47,
+		"? for shortcuts",
+	}, "\n") + "\n"
+	if wk, idle, active := classifyTmuxAgyScreen(histRunningAboveCompleted); wk != "" || !idle || active {
+		t.Fatalf("classifyTmuxAgyScreen(historical ○ Running above ● Ran + idle box) = (%q,%v,%v), want ('',true,false)", wk, idle, active)
 	}
 
 	// Paused queued messages above idle box MUST still classify as idle so

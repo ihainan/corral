@@ -713,10 +713,12 @@ var (
 	agyQueuedBulletRe           = regexp.MustCompile(`^[ \t]*[▸►▶][ \t]+(.+?)\s*$`)
 	agyQueuedHintRe             = regexp.MustCompile(`\s*\(alt\+m to send immediately\)\s*$`)
 	agyQueuedPausedRe           = regexp.MustCompile(`(?i)^[ \t]*queued[ \t]+messages[ \t]+are[ \t]+paused\b`)
-	agyQueuedEditRe             = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages\b`)
+	agyQueuedEditRe             = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages[ \t]*$`)
+	agyQueuedEditFooterRe       = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages(?:[ \t]|$)`)
 	agyVimModeFooterRe          = regexp.MustCompile(`-- (?:NORMAL|VISUAL|V-LINE|V-BLOCK) --|\[(?:NORMAL|VISUAL|V-LINE|V-BLOCK)\]`)
 	agyQueuedContRe             = regexp.MustCompile(`^(?:  |\t)[ \t]*[^ \t]`)
-	agyQueuedNonCont            = regexp.MustCompile(`^[ \t]*(?:●|⎿|▸|►|▶|▾|⋮|─|━|\?)`)
+	agyQueuedNonCont            = regexp.MustCompile(`^[ \t]*(?:●|⎿|▸|►|▶|▾|⋮|─|━)`)
+	agyQueueUpperBoundaryRe     = regexp.MustCompile(`^(?:●|▾|⋮|[ \t]*⎿|[ \t]*[─━])|^[>!:](?:[ \t]|$)`)
 )
 
 var agyAuxNoticeCanonicals = []string{
@@ -1778,10 +1780,9 @@ func agyBoxDigestWithCols(ags string, paneCols int) (string, bool) {
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
 }
 
-func agyAnchoredTailLines(plainLines []string) ([]string, bool) {
+func agyAnchoredTailLinesWith24(plainLines []string) (tail12, tail24 []string, hasWorkingCancel bool) {
 	end := len(plainLines) - 1
 	skipped := 0
-	hasWorkingCancel := false
 	for end >= 0 && skipped < 32 {
 		l := plainLines[end]
 		if trimAgyASCIISpace(l) == "" {
@@ -1798,20 +1799,24 @@ func agyAnchoredTailLines(plainLines []string) ([]string, bool) {
 		}
 		break
 	}
-	var tail []string
-	for i := end; i >= 0 && len(tail) < 12; i-- {
+	for i := end; i >= 0 && len(tail24) < 24; i-- {
 		if trimAgyASCIISpace(plainLines[i]) == "" {
 			continue
 		}
-		if agyWorkingCancelRe.MatchString(plainLines[i]) {
+		if len(tail24) < 12 && agyWorkingCancelRe.MatchString(plainLines[i]) {
 			hasWorkingCancel = true
 		}
-		tail = append(tail, plainLines[i])
+		tail24 = append(tail24, plainLines[i])
 	}
-	for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
-		tail[l], tail[r] = tail[r], tail[l]
+	for l, r := 0, len(tail24)-1; l < r; l, r = l+1, r-1 {
+		tail24[l], tail24[r] = tail24[r], tail24[l]
 	}
-	return tail, hasWorkingCancel
+	if len(tail24) > 12 {
+		tail12 = tail24[len(tail24)-12:]
+	} else {
+		tail12 = tail24
+	}
+	return tail12, tail24, hasWorkingCancel
 }
 
 func agyTailLastStrongAskingIdx(tail []string) int {
@@ -1917,50 +1922,89 @@ func agyTailHasNonToolPickerPhrase(tail []string) bool {
 	return false
 }
 
-var agyNumberedQAContRe = regexp.MustCompile(`^(?:  |\t| \t)[ \t]*[^ \t]`)
+var agyQANonContMarkerRe = regexp.MustCompile(`^(?:[>!:●⎿▸►▶▾⋮]|[ \t]*(?:●|⎿|▸|►|▶|▾|⋮|─|━)|(?i)\?[ \t]+for[ \t]+shortcuts(?:[ \t]|$))`)
 
 func agyIsNumberedQAContLine(line string) bool {
-	return agyNumberedQAContRe.MatchString(line) && !agyQueuedNonCont.MatchString(line) && !isAgyDivider(line)
+	if trimAgyASCIISpace(line) == "" || isAgyDivider(line) {
+		return false
+	}
+	if agyQANonContMarkerRe.MatchString(line) || agyFooterOptionLineRe.MatchString(line) {
+		return false
+	}
+	if agyLineHasNonToolPickerPhrase(line) {
+		return false
+	}
+	return true
 }
 
-func agyTailNumberedQAMenuIdx(tail []string) int {
-	if len(tail) == 0 {
+func agyMenuHasActivePickerHeader(tail24 []string, menuStart int, isConfirmFoot bool) bool {
+	if menuStart <= 0 {
+		return false
+	}
+	if agyLineHasNonToolPickerPhrase(tail24[menuStart-1]) {
+		return true
+	}
+	if isConfirmFoot {
+		return false
+	}
+	for k := 1; k <= 3 && menuStart-k >= 0; k++ {
+		l := tail24[menuStart-k]
+		if agyLineHasNonToolPickerPhrase(l) {
+			return true
+		}
+		t := trimAgyASCIISpace(l)
+		if t == "" || strings.HasSuffix(t, "?") || isAgyDivider(l) || agyCol0AssistantRe.MatchString(l) {
+			return false
+		}
+	}
+	return false
+}
+
+func agyTailNumberedQAMenuIdx(tail24 []string, tail12Len int) int {
+	if len(tail24) == 0 || tail12Len <= 0 {
 		return -1
 	}
 	menuEnd := -1
-	for i := len(tail) - 1; i >= 0; i-- {
-		if agyFooterOptionLineRe.MatchString(tail[i]) {
+	for i := len(tail24) - 1; i >= 0; i-- {
+		if agyFooterOptionLineRe.MatchString(tail24[i]) {
 			menuEnd = i
 			break
 		}
 	}
-	if menuEnd < 0 {
+	if menuEnd < 0 || menuEnd+1 >= len(tail24) {
+		return -1
+	}
+	foot := strings.Join(tail24[menuEnd+1:], "\n")
+	lowFoot := strings.ToLower(foot)
+	isConfirmFoot := strings.Contains(lowFoot, "enter confirm") || strings.Contains(lowFoot, "esc skip") || strings.Contains(lowFoot, "esc later")
+	isCancelFoot := strings.Contains(lowFoot, "esc cancel") && !agyPickerEnterActionRe.MatchString(foot)
+	if !isConfirmFoot && !isCancelFoot {
 		return -1
 	}
 	menuStart := menuEnd
-	hasCursor := agyChoiceCursorRe.MatchString(tail[menuEnd])
+	hasCursor := agyChoiceCursorRe.MatchString(tail24[menuEnd])
 	for i := menuEnd - 1; i >= 0; i-- {
-		if agyFooterOptionLineRe.MatchString(tail[i]) {
+		if agyFooterOptionLineRe.MatchString(tail24[i]) {
 			menuStart = i
-			if agyChoiceCursorRe.MatchString(tail[i]) {
+			if agyChoiceCursorRe.MatchString(tail24[i]) {
 				hasCursor = true
 			}
 			continue
 		}
-		if agyIsNumberedQAContLine(tail[i]) {
+		if agyIsNumberedQAContLine(tail24[i]) {
 			optIdx := -1
-			for j := i - 1; j >= 0 && i-j <= 4; j-- {
-				if agyFooterOptionLineRe.MatchString(tail[j]) {
+			for j := i - 1; j >= 0 && i-j <= 10; j-- {
+				if agyFooterOptionLineRe.MatchString(tail24[j]) {
 					optIdx = j
 					break
 				}
-				if !agyIsNumberedQAContLine(tail[j]) {
+				if !agyIsNumberedQAContLine(tail24[j]) {
 					break
 				}
 			}
 			if optIdx >= 0 {
 				menuStart = optIdx
-				if agyChoiceCursorRe.MatchString(tail[optIdx]) {
+				if agyChoiceCursorRe.MatchString(tail24[optIdx]) {
 					hasCursor = true
 				}
 				i = optIdx
@@ -1969,32 +2013,38 @@ func agyTailNumberedQAMenuIdx(tail []string) int {
 		}
 		break
 	}
-	if !hasCursor || menuEnd+1 >= len(tail) {
+	if !hasCursor {
+		for i := menuEnd - 1; i >= 0; i-- {
+			if isAgyDivider(tail24[i]) || agyCol0AssistantRe.MatchString(tail24[i]) {
+				break
+			}
+			if agyChoiceCursorRe.MatchString(tail24[i]) {
+				hasCursor = true
+				if i < menuStart {
+					menuStart = i
+				}
+				break
+			}
+		}
+	}
+	if !hasCursor {
 		return -1
 	}
-	foot := strings.Join(tail[menuEnd+1:], "\n")
-	lowFoot := strings.ToLower(foot)
-	if strings.Contains(lowFoot, "enter confirm") || strings.Contains(lowFoot, "esc skip") || strings.Contains(lowFoot, "esc later") {
-		return len(tail) - 1
+	if agyMenuHasActivePickerHeader(tail24, menuStart, isConfirmFoot) {
+		return -1
 	}
-	if strings.Contains(lowFoot, "esc cancel") && !agyPickerEnterActionRe.MatchString(foot) {
-		if menuStart > 0 && agyLineHasNonToolPickerPhrase(tail[menuStart-1]) {
-			return -1
-		}
-		return len(tail) - 1
-	}
-	return -1
+	return tail12Len - 1
 }
 
 func agyClassifyNonBoxed(plainLines []string) string {
-	tail, hasWorkingCancel := agyAnchoredTailLines(plainLines)
+	tail, tail24, hasWorkingCancel := agyAnchoredTailLinesWith24(plainLines)
 	if len(tail) == 0 {
 		if hasWorkingCancel {
 			return "working"
 		}
 		return "unknown"
 	}
-	strongIdx := max(agyTailLastStrongAskingIdx(tail), agyTailNumberedQAMenuIdx(tail))
+	strongIdx := max(agyTailLastStrongAskingIdx(tail), agyTailNumberedQAMenuIdx(tail24, len(tail)))
 	subIdx := agyTailLastSubagentIdx(tail)
 	if strongIdx >= 0 && strongIdx >= subIdx {
 		return "waiting"
@@ -2235,17 +2285,103 @@ func agyStripASCIISpace(s string) string {
 	return b.String()
 }
 
+func agySplitASCIIHorizChunks(line string) []string {
+	var chunks []string
+	n := len(line)
+	for i := 0; i < n; {
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && line[i] != ' ' && line[i] != '\t' {
+			i++
+		}
+		chunks = append(chunks, line[start:i])
+	}
+	return chunks
+}
+
+func agyRowsMatchWantForward(rawDraftLines []string, want string) bool {
+	pos := 0
+	wl := len(want)
+	for _, line := range rawDraftLines {
+		chunks := agySplitASCIIHorizChunks(line)
+		for k, ch := range chunks {
+			if k == 0 {
+				for pos < wl && (want[pos] == ' ' || want[pos] == '\t' || want[pos] == '\n') {
+					pos++
+				}
+			} else {
+				sp := 0
+				for pos < wl && (want[pos] == ' ' || want[pos] == '\t') {
+					pos++
+					sp++
+				}
+				if sp == 0 {
+					return false
+				}
+			}
+			if pos+len(ch) > wl || want[pos:pos+len(ch)] != ch {
+				return false
+			}
+			pos += len(ch)
+		}
+	}
+	for pos < wl && (want[pos] == ' ' || want[pos] == '\t' || want[pos] == '\n') {
+		pos++
+	}
+	return pos == wl
+}
+
+func agyRowsMatchWantSuffix(rawDraftLines []string, want string) bool {
+	pos := len(want)
+	for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
+		pos--
+	}
+	for r := len(rawDraftLines) - 1; r >= 0; r-- {
+		chunks := agySplitASCIIHorizChunks(rawDraftLines[r])
+		for k := len(chunks) - 1; k >= 0; k-- {
+			ch := chunks[k]
+			if pos < len(ch) || want[pos-len(ch):pos] != ch {
+				return false
+			}
+			pos -= len(ch)
+			if k > 0 {
+				sp := 0
+				for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t') {
+					pos--
+					sp++
+				}
+				if sp == 0 {
+					return false
+				}
+			} else if r > 0 {
+				for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
+					pos--
+				}
+			}
+		}
+	}
+	return true
+}
+
 // agyPostPasteMatchesBox verifies that a post-paste extracted box holds the
 // expected pasted text on a col-0 ">" prompt with no unexpected attachments
-// ("📎") and no downward fold ("↓ N more line(s)"), using column-width-agnostic
-// ASCII-whitespace-stripped matching so narrow terminals and CJK/punctuation
-// wrapping differences never false-reject valid pastes.
+// ("📎") and no downward fold ("↓ N more line(s)"), enforcing exact single-line
+// equality, intra-row horizontal-whitespace preservation, and exact line count
+// + visible suffix matching for short folded paragraphs.
 func agyPostPasteMatchesBox(box []string, wantText string, paneCols int) bool {
 	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
 		return false
 	}
 	want := strings.NewReplacer("\x00", "", "\r\n", "\n", "\r", "\n").Replace(wantText)
 	want = strings.TrimRight(want, "\n")
+	if want == "" {
+		return false
+	}
 	if !strings.Contains(want, "📎") && agyBoxHasAttachments(box) {
 		return false
 	}
@@ -2256,6 +2392,10 @@ func agyPostPasteMatchesBox(box []string, wantText string, paneCols int) bool {
 	chev, rawDraftLines := agyBoxRawDraftLines(box)
 	if chev != '>' || len(rawDraftLines) == 0 {
 		return false
+	}
+	paras := strings.Split(want, "\n")
+	if foldedUp == 0 && len(rawDraftLines) == 1 && len(paras) == 1 && !strings.ContainsRune(want, '\t') {
+		return trimRightAgyASCIISpace(rawDraftLines[0]) == trimRightAgyASCIISpace(want)
 	}
 	wantSq := agyStripASCIISpace(want)
 	if wantSq == "" {
@@ -2270,7 +2410,37 @@ func agyPostPasteMatchesBox(box []string, wantText string, paneCols int) bool {
 		return false
 	}
 	if foldedUp == 0 {
-		return visSq == wantSq
+		return visSq == wantSq && agyRowsMatchWantForward(rawDraftLines, want)
+	}
+	if foldedUp+len(rawDraftLines) < len(paras) {
+		return false
+	}
+	if paneCols < 12 && isAgyPlainRule(box[0]) {
+		if w, d, ok := agyDividerMetrics(trimRightAgyASCIISpace(box[0])); ok && w == d && w >= 12 {
+			paneCols = w
+		}
+	}
+	allShort := false
+	if paneCols >= 16 {
+		limit := paneCols - 8
+		allShort = true
+		for _, p := range paras {
+			if len(p) > limit || strings.ContainsRune(p, '\t') {
+				allShort = false
+				break
+			}
+		}
+	}
+	if allShort {
+		if foldedUp+len(rawDraftLines) != len(paras) {
+			return false
+		}
+		for i := range rawDraftLines {
+			if trimRightAgyASCIISpace(rawDraftLines[i]) != trimRightAgyASCIISpace(paras[foldedUp+i]) {
+				return false
+			}
+		}
+		return true
 	}
 	if len(wantSq) <= len(visSq) {
 		return false
@@ -2281,26 +2451,11 @@ func agyPostPasteMatchesBox(box []string, wantText string, paneCols int) bool {
 	if !strings.HasSuffix(wantSq, visSq) {
 		return false
 	}
-	if paneCols < 12 && isAgyPlainRule(box[0]) {
-		if w, d, ok := agyDividerMetrics(trimRightAgyASCIISpace(box[0])); ok && w == d && w >= 12 {
-			paneCols = w
-		}
-	}
-	if paneCols >= 16 {
-		paras := strings.Split(want, "\n")
-		limit := paneCols - 8
-		allShort := true
-		for _, p := range paras {
-			if len(p) > limit || strings.ContainsRune(p, '\t') {
-				allShort = false
-				break
-			}
-		}
-		if allShort && foldedUp+len(rawDraftLines) > len(paras) {
-			return false
-		}
-	}
-	return true
+	return agyRowsMatchWantSuffix(rawDraftLines, want)
+}
+
+func isAgyQueueUpperBoundary(line string) bool {
+	return trimAgyASCIISpace(line) == "" || isAgyDivider(line) || agyQueueUpperBoundaryRe.MatchString(line)
 }
 
 // agyActiveQueuedDigestWithCols returns a SHA-256 hex digest of ALL active
@@ -2343,7 +2498,7 @@ func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
 	}
 	hasFooterHint := false
 	for i := bot + 1; i < n; i++ {
-		if agyQueuedEditRe.MatchString(plainLines[i]) || strings.Contains(strings.ToLower(plainLines[i]), "alt+m to send immediately") {
+		if agyQueuedEditFooterRe.MatchString(plainLines[i]) || strings.Contains(strings.ToLower(plainLines[i]), "alt+m to send immediately") {
 			hasFooterHint = true
 			break
 		}
@@ -2360,6 +2515,7 @@ func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
 	sawBlockHint := false
 	pendingCont := false
 	bounded := false
+	stopIdx := -1
 	for i := end; i >= minStart; i-- {
 		raw := plainLines[i]
 		if trimAgyASCIISpace(raw) == "" {
@@ -2380,6 +2536,7 @@ func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
 		}
 		if agyQueuedEditRe.MatchString(raw) {
 			if pendingCont {
+				stopIdx = i
 				bounded = true
 				break
 			}
@@ -2392,11 +2549,20 @@ func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
 			blockStart = i
 			continue
 		}
+		stopIdx = i
 		bounded = true
 		break
 	}
 	if !bounded && minStart > 0 {
 		return "", false
+	}
+	if stopIdx >= 0 && !isAgyQueueUpperBoundary(plainLines[stopIdx]) {
+		lim := max(0, stopIdx-6)
+		for j := stopIdx - 1; j >= lim; j-- {
+			if agyQueuedBulletRe.MatchString(plainLines[j]) {
+				return "", false
+			}
+		}
 	}
 	if blockStart > end {
 		return "", false

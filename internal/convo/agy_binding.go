@@ -2281,11 +2281,15 @@ func agyParseStructuredURL(raw string, allowEllipsis bool) (agyParsedURL, bool) 
 	truncated := false
 	if allowEllipsis {
 		if strings.HasSuffix(s, "...") {
-			truncated = true
-			s = strings.TrimSuffix(s, "...")
+			if prefix := strings.TrimSuffix(s, "..."); len(prefix) >= 36 {
+				truncated = true
+				s = prefix
+			}
 		} else if strings.HasSuffix(s, "…") {
-			truncated = true
-			s = strings.TrimSuffix(s, "…")
+			if prefix := strings.TrimSuffix(s, "…"); len(prefix) >= 36 {
+				truncated = true
+				s = prefix
+			}
 		}
 	}
 	if s == "" || strings.ContainsAny(s, " \t\r\n") {
@@ -2606,7 +2610,7 @@ func agySplitCompositeToolLabel(raw string) (srv, tool string) {
 	return "", s
 }
 
-var agyCompositeToolPairRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]+)[/:]([A-Za-z0-9_.-]+)(?:$|[^A-Za-z0-9_.-])`)
+var agyCompositeToolTokenRe = regexp.MustCompile(`^([A-Za-z0-9_.-]+)[/:]([A-Za-z0-9_.-]+)$`)
 
 // agyToolCallMatchesPreview verifies positive exact-case, underscore-preserving
 // server and tool identifier evidence on screen for "Allow calling this tool?"
@@ -2710,19 +2714,17 @@ func agyToolCallMatchesPreview(subject string, cand agyTrackedCall) bool {
 		}
 		sawCompositePair = true
 		if wantServer != "" {
-			if sTok == wantServer && matchWantTool(tTok) {
-				serverMatched = true
-				toolMatched = true
-				return true
-			}
-			if (matchWantTool(tTok) && sTok != wantServer) || (sTok == wantServer && !matchWantTool(tTok)) {
+			if sTok != wantServer || !matchWantTool(tTok) {
 				return false
 			}
+			serverMatched = true
+			toolMatched = true
 			return true
 		}
-		if matchWantTool(tTok) {
-			toolMatched = true
+		if !matchWantTool(tTok) {
+			return false
 		}
+		toolMatched = true
 		return true
 	}
 
@@ -2730,19 +2732,26 @@ func agyToolCallMatchesPreview(subject string, cand agyTrackedCall) bool {
 		if agyPreviewServerLabelRe.MatchString(l) || agyPreviewToolLabelRe.MatchString(l) {
 			continue
 		}
-		for _, pair := range agyExtractUnlabelledMCPTokens(l) {
-			if !checkCompositePair(pair[0], pair[1]) {
-				return false
+		for _, field := range strings.Fields(l) {
+			mcpPairs := agyExtractUnlabelledMCPTokens(field)
+			if len(mcpPairs) > 0 {
+				for _, pair := range mcpPairs {
+					if !checkCompositePair(pair[0], pair[1]) {
+						return false
+					}
+				}
+				continue
 			}
-		}
-		if strings.Contains(l, "://") {
-			continue
-		}
-		for _, m := range agyCompositeToolPairRe.FindAllStringSubmatch(l, -1) {
-			sTok := agyExactIdent(m[1])
-			tTok := agyExactIdent(m[2])
-			if !checkCompositePair(sTok, tTok) {
-				return false
+			if strings.Contains(field, "://") {
+				continue
+			}
+			tok := agyExactIdent(field)
+			if m := agyCompositeToolTokenRe.FindStringSubmatch(tok); m != nil {
+				sTok := agyExactIdent(m[1])
+				tTok := agyExactIdent(m[2])
+				if !checkCompositePair(sTok, tTok) {
+					return false
+				}
 			}
 		}
 	}

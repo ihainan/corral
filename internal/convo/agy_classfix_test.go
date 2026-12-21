@@ -690,6 +690,7 @@ func TestAgyClassFixRound2BindingHardeningCounterexamples(t *testing.T) {
 			"case_path_diff":          "  https://docs.example.org/A/b",
 			"parent_path_untruncated": "  https://docs.example.org/a",
 			"truncated_before_slash":  "  https://docs.example.org...",
+			"short_ellipsis_lt36":     "  https://docs.example.org/a/...",
 		}
 		for name, line := range badURLScreens {
 			scr := strings.Join([]string{
@@ -704,23 +705,63 @@ func TestAgyClassFixRound2BindingHardeningCounterexamples(t *testing.T) {
 				t.Fatalf("url_access %s must fail closed, got %+v", name, m)
 			}
 		}
-		// Default port normalization (https == https:443) and controlled post-slash ellipsis truncation succeed.
-		goodURLScreens := map[string]string{
-			"default_https_port":    "  https://docs.example.org:443/a/b",
-			"controlled_truncation": "  https://docs.example.org/a/...",
+		// Default port normalization (https == https:443) succeeds.
+		defaultPortScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  https://docs.example.org:443/a/b",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(logAB), defaultPortScr); m.Status != InstanceOK {
+			t.Fatalf("url_access default_https_port should succeed, got %+v", m)
 		}
-		for name, line := range goodURLScreens {
-			scr := strings.Join([]string{
-				"────────────────────────────────────────────",
-				line,
-				"Allow access to this URL?",
-				"› 1. Allow once",
-				"  2. Deny",
-				"Enter confirm · Esc cancel",
-			}, "\n")
-			if m, _ := ResolveAgyCallV2([]byte(logAB), scr); m.Status != InstanceOK {
-				t.Fatalf("url_access %s should succeed, got %+v", name, m)
-			}
+		// Controlled post-slash ellipsis truncation requires >= 36 chars before "...".
+		longURLLog := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_url_content","args":{"Url":"https://docs.example.org/api/v2/resources/items/detail"}}]}` + "\n"
+		longTruncScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  https://docs.example.org/api/v2/resources/items/...",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(longURLLog), longTruncScr); m.Status != InstanceOK {
+			t.Fatalf("url_access controlled_truncation (>=36 chars) should succeed, got %+v", m)
+		}
+		// Short (< 36 chars before "...") URL ending in "..." must match literally,
+		// NEVER prefix-matching a different query/path like ?x=123.
+		shortQ123Log := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_url_content","args":{"Url":"https://docs.example.org/a?x=123"}}]}` + "\n"
+		shortQ123GoodScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  https://docs.example.org/a?x=123",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		mQ123, _ := ResolveAgyCallV2([]byte(shortQ123Log), shortQ123GoodScr)
+		if mQ123.Status != InstanceOK {
+			t.Fatalf("url_access exact ?x=123 baseline should succeed, got %+v", mQ123)
+		}
+		shortDotsScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  https://docs.example.org/a?x=1...",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(shortQ123Log), shortDotsScr); m.Status != InstanceNotFound {
+			t.Fatalf("url_access short <36 char ellipsis must NOT prefix-match ?x=123, got %+v", m)
+		}
+		if vm, _ := VerifyAgyCallPendingV2([]byte(shortQ123Log), mQ123.CallID, shortDotsScr); vm.Status != InstanceNotFound {
+			t.Fatalf("url_access verify short <36 char ellipsis must NOT prefix-match ?x=123, got %+v", vm)
+		}
+		shortDotsLitLog := `{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_url_content","args":{"Url":"https://docs.example.org/a?x=1..."}}]}` + "\n"
+		if m, _ := ResolveAgyCallV2([]byte(shortDotsLitLog), shortDotsScr); m.Status != InstanceOK {
+			t.Fatalf("url_access short <36 char ellipsis should match literal candidate, got %+v", m)
 		}
 
 		// 3. Remote debugging bare endpoint boundary (127.0.0.1:9222 vs 127.0.0.10:9222) MUST reject!
@@ -995,6 +1036,30 @@ func TestAgyClassFixRound2BindingHardeningCounterexamples(t *testing.T) {
 		}
 		if m, _ := ResolveAgyCallV2([]byte(bareToolLog), mcpSuffixListScr); m.Status != InstanceNotFound {
 			t.Fatalf("P0-3 R3: bare tool search_pages must NOT match mcp__notion__search_pages__list, got %+v", m)
+		}
+
+		// Multi-composite token conflicts on a single line (single-space separated) and
+		// both-server-and-tool-different tokens MUST fail closed on bind and verify.
+		for name, line := range map[string]string{
+			"same_line_single_space_conflict": "  notion/search_pages notion/update_pages",
+			"same_line_both_diff":             "  notion/search_pages other/other_tool",
+			"same_line_mcp_both_diff":         "  mcp__notion__search_pages mcp__other__other_tool",
+			"same_line_colon_conflict":        "  notion:search_pages notion:update_pages",
+		} {
+			scr := strings.Join([]string{
+				"────────────────────────────────────────────",
+				line,
+				"Allow calling this tool?",
+				"› 1. Allow once",
+				"  2. Deny",
+				"Enter confirm · Esc cancel",
+			}, "\n")
+			if m, _ := ResolveAgyCallV2([]byte(mcpLog), scr); m.Status != InstanceNotFound {
+				t.Fatalf("P0-3 multi-composite %s must fail closed on bind, got %+v", name, m)
+			}
+			if vm, _ := VerifyAgyCallPendingV2([]byte(mcpLog), mMCPGood.CallID, scr); vm.Status != InstanceNotFound {
+				t.Fatalf("P0-3 multi-composite %s must fail closed on verify, got %+v", name, vm)
+			}
 		}
 	})
 

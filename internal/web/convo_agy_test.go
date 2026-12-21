@@ -2852,31 +2852,26 @@ func TestAgyClassfixV3RuneSafeDraftAndPausedQueuedLifecycle(t *testing.T) {
 func TestAgyRound2TrackBRegressions(t *testing.T) {
 	r40 := strings.Repeat("─", 40)
 
-	// --- P0-6: Exact draft matching preserves blank lines, indentation, and true wrap boundaries ---
+	// --- P0-6: Multi-line drafts fail closed in sentEnter / in_box due to soft-wrap trailing-space ambiguity ---
 	t.Run("P0_6_blank_lines_short_lines_indent_and_unknown_cols", func(t *testing.T) {
 		blankScr := r40 + "\n> foo\n\n  bar\n" + r40 + "\n? for shortcuts\n"
-		if agyTypedWholeWithCols(blankScr, "foobar", 40) {
-			t.Fatalf("P0-6: > foo\\n\\n  bar must NOT match foobar")
-		}
-		if agyTypedWholeWithCols(blankScr, "foo bar", 40) {
-			t.Fatalf("P0-6: > foo\\n\\n  bar must NOT match foo bar")
-		}
-		if agyTypedWholeWithCols(blankScr, "foo\nbar", 40) {
-			t.Fatalf("P0-6: > foo\\n\\n  bar must NOT match foo\\nbar")
-		}
-		if !agyTypedWholeWithCols(blankScr, "foo\n\nbar", 40) {
-			t.Fatalf("P0-6: > foo\\n\\n  bar must match foo\\n\\nbar")
+		for _, cand := range []string{"foobar", "foo bar", "foo\nbar", "foo\n\nbar"} {
+			if agyTypedWholeWithCols(blankScr, cand, 40) {
+				t.Fatalf("P0-6: multi-line > foo\\n\\n  bar must fail closed for %q", cand)
+			}
+			if w, k := agyInInputWithCols(blankScr, cand, 40); w || k {
+				t.Fatalf("P0-6: agyInInput multi-line > foo\\n\\n  bar (%q) = (%v,%v), want (false,false)", cand, w, k)
+			}
 		}
 
 		shortNewlineScr := r40 + "\n> foo\n  bar\n" + r40 + "\n? for shortcuts\n"
-		if agyTypedWholeWithCols(shortNewlineScr, "foobar", 40) {
-			t.Fatalf("P0-6: > foo\\n  bar (40 cols) must NOT match foobar")
-		}
-		if agyTypedWholeWithCols(shortNewlineScr, "foo bar", 40) {
-			t.Fatalf("P0-6: > foo\\n  bar (40 cols) must NOT match foo bar")
-		}
-		if !agyTypedWholeWithCols(shortNewlineScr, "foo\nbar", 40) {
-			t.Fatalf("P0-6: > foo\\n  bar (40 cols) must match foo\\nbar")
+		for _, cand := range []string{"foobar", "foo bar", "foo\nbar"} {
+			if agyTypedWholeWithCols(shortNewlineScr, cand, 40) {
+				t.Fatalf("P0-6: multi-line > foo\\n  bar must fail closed for %q", cand)
+			}
+			if w, k := agyInInputWithCols(shortNewlineScr, cand, 40); w || k {
+				t.Fatalf("P0-6: agyInInput multi-line > foo\\n  bar (%q) = (%v,%v), want (false,false)", cand, w, k)
+			}
 		}
 
 		// Unknown cols (< 12) with multi-line draft MUST fail closed.
@@ -2890,19 +2885,43 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 			t.Fatalf("P0-6: multi-line blocker with paneCols=0 must set Complete=false, got %+v", sb)
 		}
 
-		// Extra leading indentation (> foo\n     bar -> 3 user spaces) must NEVER match "foo bar" or set Complete=true.
+		// Extra leading indentation (> foo\n     bar -> 3 user spaces) must fail closed too.
 		indentScr := r40 + "\n> foo\n     bar\n" + r40 + "\n? for shortcuts\n"
-		if agyTypedWholeWithCols(indentScr, "foo bar", 40) {
-			t.Fatalf("P0-6: > foo\\n     bar must NOT match foo bar")
-		}
-		if agyTypedWholeWithCols(indentScr, "foo\nbar", 40) {
-			t.Fatalf("P0-6: > foo\\n     bar must NOT match foo\\nbar")
-		}
-		if !agyTypedWholeWithCols(indentScr, "foo\n   bar", 40) {
-			t.Fatalf("P0-6: > foo\\n     bar must match foo\\n   bar")
+		for _, cand := range []string{"foo bar", "foo\nbar", "foo\n   bar"} {
+			if agyTypedWholeWithCols(indentScr, cand, 40) {
+				t.Fatalf("P0-6: multi-line > foo\\n     bar must fail closed for %q", cand)
+			}
+			if w, k := agyInInputWithCols(indentScr, cand, 40); w || k {
+				t.Fatalf("P0-6: agyInInput multi-line > foo\\n     bar (%q) = (%v,%v), want (false,false)", cand, w, k)
+			}
 		}
 		if sb := inspectScreenBlockerWithCols("agy", indentScr, false, 40); sb.Complete {
 			t.Fatalf("P0-6: extra-indented draft blocker must set Complete=false, got %+v", sb)
+		}
+
+		// P0-6 explicit double-space soft-wrap vs newline regression: 40-col
+		// 34*'x' + "  bar" renders identically to 34*'x' + "\nbar".
+		x34 := strings.Repeat("x", 34)
+		dblSpaceWrapScr := r40 + "\n> " + x34 + "\n  bar\n" + r40 + "\n? for shortcuts\n"
+		for _, cand := range []string{x34 + "  bar", x34 + "\nbar", x34 + " bar", x34 + "bar"} {
+			if agyTypedWholeWithCols(dblSpaceWrapScr, cand, 40) {
+				t.Fatalf("P0-6: 40-col 34*'x'+bar screen must NOT auto-authorize %q", cand)
+			}
+			if w, k := agyInInputWithCols(dblSpaceWrapScr, cand, 40); w || k {
+				t.Fatalf("P0-6: agyInInput 40-col 34*'x'+bar (%q) = (%v,%v), want (false,false)", cand, w, k)
+			}
+		}
+
+		// Trailing spaces in single-line wantText are invisible on screen -> fail closed.
+		singleScr := r40 + "\n> hello\n" + r40 + "\n? for shortcuts\n"
+		if !agyTypedWholeWithCols(singleScr, "hello", 40) {
+			t.Fatalf("P0-6: exact single-line 'hello' without trailing spaces should match")
+		}
+		if agyTypedWholeWithCols(singleScr, "hello ", 40) {
+			t.Fatalf("P0-6: single-line want with trailing space 'hello ' must fail closed")
+		}
+		if w, k := agyInInputWithCols(singleScr, "hello ", 40); w || k {
+			t.Fatalf("P0-6: agyInInput single-line trailing space = (%v,%v), want (false,false)", w, k)
 		}
 
 		// P0-6 Round 2 counterexample: 40-col screen "> abcdefghijklmnopqrstuvwxyz0123456789\n  bar"
@@ -2973,19 +2992,58 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 			}
 		}
 
-		// P0-5 10-line folded paste: exact 7+3==10 passes, 8+3==11 rejects!
+		// P0-5 + P0-A 10-line folded paste: exact 7+3==10 passes, 6+3==9 AND 8+3==11 AND mutated suffix reject!
 		var tenLines []string
 		for i := 1; i <= 10; i++ {
 			tenLines = append(tenLines, fmt.Sprintf("line %02d of long paste", i))
 		}
 		tenText := strings.Join(tenLines, "\n")
 		goodFold := r40 + "\n  ↑ 7 more lines\n> line 08 of long paste\n  line 09 of long paste\n  line 10 of long paste\n" + r40 + "\n? for shortcuts\n"
+		lessFold := r40 + "\n  ↑ 6 more lines\n> line 08 of long paste\n  line 09 of long paste\n  line 10 of long paste\n" + r40 + "\n? for shortcuts\n"
 		badFold := r40 + "\n  ↑ 8 more lines\n> line 08 of long paste\n  line 09 of long paste\n  line 10 of long paste\n" + r40 + "\n? for shortcuts\n"
+		mutFold := r40 + "\n  ↑ 7 more lines\n> line08 of long paste\n  line 09 of long paste\n  line 10 of long paste\n" + r40 + "\n? for shortcuts\n"
 		if !runPostPaste(goodFold, tenText, 40) {
 			t.Fatalf("P0-5 SSH: exact 7+3=10 folded paste should pass")
 		}
+		if runPostPaste(lessFold, tenText, 40) {
+			t.Fatalf("P0-A SSH: 6+3=9<10 folded paste must reject")
+		}
 		if runPostPaste(badFold, tenText, 40) {
 			t.Fatalf("P0-5 SSH: 8+3=11!=10 folded paste must reject")
+		}
+		if runPostPaste(mutFold, tenText, 40) {
+			t.Fatalf("P0-A SSH: mutated visible suffix space in folded paste must reject")
+		}
+
+		// P0-A single-line and intra-row horizontal whitespace preservation:
+		// "ab" must NEVER match "a b", and "a b" must NEVER match "ab".
+		if runPostPaste(r40+"\n> a b\n"+r40+"\n? for shortcuts\n", "ab", 40) {
+			t.Fatalf("P0-A SSH: single-line 'a b' must NOT match 'ab'")
+		}
+		if runPostPaste(r40+"\n> ab\n"+r40+"\n? for shortcuts\n", "a b", 40) {
+			t.Fatalf("P0-A SSH: single-line 'ab' must NOT match 'a b'")
+		}
+		if runPostPaste(r40+"\n> a b\n  cd\n"+r40+"\n? for shortcuts\n", "ab\ncd", 40) {
+			t.Fatalf("P0-A SSH: multi-line 'a b\\ncd' must NOT match 'ab\\ncd'")
+		}
+		if runPostPaste(r40+"\n> ab\n  cd\n"+r40+"\n? for shortcuts\n", "a b\ncd", 40) {
+			t.Fatalf("P0-A SSH: multi-line 'ab\\ncd' must NOT match 'a b\\ncd'")
+		}
+		longParas := strings.Join([]string{
+			strings.Repeat("alpha ", 10) + "p1",
+			strings.Repeat("beta ", 10) + "p2",
+			strings.Repeat("gamma ", 10) + "p3",
+			strings.Repeat("delta ", 10) + "p4",
+			"tail end ab",
+		}, "\n")
+		if runPostPaste(r40+"\n  ↑ 2 more lines\n> p4\n  tail end ab\n"+r40+"\n? for shortcuts\n", longParas, 40) {
+			t.Fatalf("P0-A SSH: !allShort foldedUp+m < len(paras) must reject")
+		}
+		if runPostPaste(r40+"\n  ↑ 6 more lines\n> delta p4\n  tail end a b\n"+r40+"\n? for shortcuts\n", longParas, 40) {
+			t.Fatalf("P0-A SSH: !allShort visible suffix 'a b' must NOT match 'ab'")
+		}
+		if !runPostPaste(r40+"\n  ↑ 6 more lines\n> delta p4\n  tail end ab\n"+r40+"\n? for shortcuts\n", longParas, 40) {
+			t.Fatalf("P0-A SSH: valid !allShort folded suffix should pass")
 		}
 
 		// P0-6 SSH squeezed post-paste parity: width-agnostic early wrap passes when non-whitespace
@@ -3165,6 +3223,22 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 			{
 				"hist_quota_above_wrapped_numbered_qa_40col",
 				"Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\n     and links\n  2. Blue\nEnter confirm · Esc cancel\n",
+			},
+			{
+				"col0_wrapped_numbered_qa",
+				"Which color?\n› 1. Red for all of the primary buttons\nand links\n  2. Blue\nEnter confirm · Esc cancel\n",
+			},
+			{
+				"qmark_indented_cont_numbered_qa",
+				"Which color?\n› 1. Red for all of the primary buttons\n   ?\n  2. Blue\nEnter confirm · Esc cancel\n",
+			},
+			{
+				"five_line_cont_numbered_qa",
+				"Which color?\n› 1. Red for all of the primary buttons\n  cont 1\n  cont 2\n  cont 3\n  cont 4\n  cont 5\n  2. Blue\nEnter confirm · Esc cancel\n",
+			},
+			{
+				"hist_quota_above_col0_wrapped_numbered_qa",
+				"Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\nand links\n  2. Blue\nEnter confirm · Esc cancel\n",
 			},
 		} {
 			if agyEscPanelSafe([]byte(tc.scr), 40) {
@@ -3370,6 +3444,71 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 		if hex.EncodeToString(sumLit[:]) != dLit {
 			t.Fatalf("P0-9 R3 Go/AWK literal hint mismatch: go=%s awk=%s out=%q", dLit, hex.EncodeToString(sumLit[:]), string(outLit))
 		}
+		// UI display parser parity: includes ▸ 📎 ..., preserves literal "(alt+m to send immediately)",
+		// and fails closed on (ctrl+o to expand/collapse).
+		if gotAttach := agyQueuedOnScreenWithCols(qAttachOld, 40); len(gotAttach) != 2 || gotAttach[0].Text != "📎 old.txt" || gotAttach[1].Text != "one" {
+			t.Fatalf("P0-B display parser must include ▸ 📎 ... item, got %+v", gotAttach)
+		}
+		if gotLit := agyQueuedOnScreenWithCols(qLitHint, 40); len(gotLit) != 2 || gotLit[1].Text != "(alt+m to send immediately)" {
+			t.Fatalf("P0-B display parser must preserve literal (alt+m to send immediately), got %+v", gotLit)
+		}
+		if gotCtrlO := agyQueuedOnScreenWithCols("▸ Explain (ctrl+o to expand)\n▸ one (alt+m to send immediately)\n"+r40+"\n> \n"+r40+"\nesc to cancel\n", 40); len(gotCtrlO) != 0 {
+			t.Fatalf("P0-B display parser must fail closed on (ctrl+o to expand), got %+v", gotCtrlO)
+		}
+
+		// P0-B acceptance review: '?' continuation, hint-prefix continuation, and partial-queue guard.
+		idleEdit := r40 + "\n> \n" + r40 + "\nPress ↑ to edit queued messages\n"
+		qQOld := "▸ old\n   ?\n▸ one\n" + idleEdit
+		qQNew := "▸ new\n   ?\n▸ one\n" + idleEdit
+		dQOld, okQOld := agyActiveQueuedDigestWithCols(qQOld, 40)
+		dQNew, okQNew := agyActiveQueuedDigestWithCols(qQNew, 40)
+		if !okQOld || !okQNew || dQOld == dQNew || dQOld == dOne {
+			t.Fatalf("P0-B Go '?' continuation digest failed: okOld=%v okNew=%v dOld=%s dNew=%s", okQOld, okQNew, dQOld, dQNew)
+		}
+		for name, tc := range map[string]struct {
+			scr, wantDig string
+		}{
+			"qmark_old": {qQOld, dQOld},
+			"qmark_new": {qQNew, dQNew},
+		} {
+			cmd := exec.Command("sh", "-c", agyQueueDigestPipe)
+			cmd.Stdin = strings.NewReader(tc.scr)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("P0-B AWK %s failed: %v", name, err)
+			}
+			sum := sha256.Sum256(out)
+			if hex.EncodeToString(sum[:]) != tc.wantDig {
+				t.Fatalf("P0-B Go/AWK %s mismatch: go=%s awk=%s out=%q", name, tc.wantDig, hex.EncodeToString(sum[:]), string(out))
+			}
+		}
+		qHintCont := "▸ one\n  Press ↑ to edit queued messages xyz\n" + idleEdit
+		dHintCont, okHintCont := agyActiveQueuedDigestWithCols(qHintCont, 40)
+		if !okHintCont || dHintCont == dOne {
+			t.Fatalf("P0-B Go hint-prefix continuation must stay in digest and differ from qOne: ok=%v d=%s", okHintCont, dHintCont)
+		}
+		cmdHC := exec.Command("sh", "-c", agyQueueDigestPipe)
+		cmdHC.Stdin = strings.NewReader(qHintCont)
+		outHC, err := cmdHC.Output()
+		if err != nil {
+			t.Fatalf("P0-B AWK hint-prefix continuation failed: %v", err)
+		}
+		sumHC := sha256.Sum256(outHC)
+		if hex.EncodeToString(sumHC[:]) != dHintCont {
+			t.Fatalf("P0-B Go/AWK hint-prefix continuation mismatch: go=%s awk=%s out=%q", dHintCont, hex.EncodeToString(sumHC[:]), string(outHC))
+		}
+		qPartial := "▸ old\nunparsed col0 continuation\n▸ one\n" + idleEdit
+		if _, ok := agyActiveQueuedDigestWithCols(qPartial, 40); ok {
+			t.Fatalf("P0-B Go partial queue with unparsed line below bullet must fail closed")
+		}
+		cmdPartial := exec.Command("sh", "-c", agyQueueDigestPipe)
+		cmdPartial.Stdin = strings.NewReader(qPartial)
+		if cmdPartial.Run() == nil {
+			t.Fatalf("P0-B AWK partial queue with unparsed line below bullet must fail closed")
+		}
+		if gotPartial := agyQueuedOnScreenWithCols(qPartial, 40); len(gotPartial) != 0 {
+			t.Fatalf("P0-B display parser partial queue must fail closed, got %+v", gotPartial)
+		}
 	})
 }
 
@@ -3382,22 +3521,22 @@ func TestAgyModeOnScreen47ColPlaceholder(t *testing.T) {
 		want string
 	}{
 		{
-			name: "47col_plain_accept_edits_placeholder",
+			name: "47col_plain_accept_edits_stays_default_without_ansi",
 			scr:  r47 + "\n> Accept-edits mode: file edits auto-approv...\n" + r47 + "\n? for shortcuts\n",
 			cols: 47,
-			want: "acceptEdits",
+			want: "default",
 		},
 		{
-			name: "47col_plain_plan_placeholder",
-			scr:  r47 + "\n> Plan mode: research & plan only (shift+ta...\n" + r47 + "\n? for shortcuts\n",
+			name: "47col_plain_plan_user_draft_stays_default_without_ansi",
+			scr:  r47 + "\n> Plan mode: test\n" + r47 + "\n? for shortcuts\n",
 			cols: 47,
-			want: "plan",
+			want: "default",
 		},
 		{
-			name: "47col_plain_auto_placeholder",
+			name: "47col_plain_auto_stays_default_without_ansi",
 			scr:  r47 + "\n> Auto mode: autonomous execution...\n" + r47 + "\n? for shortcuts\n",
 			cols: 47,
-			want: "auto",
+			want: "default",
 		},
 		{
 			name: "47col_ansi_grey_accept_edits_placeholder",
@@ -3410,6 +3549,12 @@ func TestAgyModeOnScreen47ColPlaceholder(t *testing.T) {
 			scr:  r47 + "\n\x1b[36m>\x1b[0m \x1b[38;5;244mPlan mode: research & plan only (shift+ta...\x1b[0m\n" + r47 + "\n? for shortcuts\n",
 			cols: 47,
 			want: "plan",
+		},
+		{
+			name: "47col_ansi_grey_auto_placeholder",
+			scr:  r47 + "\n\x1b[36m>\x1b[0m \x1b[90mAuto mode: autonomous execution...\x1b[0m\n" + r47 + "\n? for shortcuts\n",
+			cols: 47,
+			want: "auto",
 		},
 		{
 			name: "47col_ansi_white_user_draft_plan_prefix_stays_default",
