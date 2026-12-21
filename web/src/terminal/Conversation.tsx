@@ -495,7 +495,12 @@ const ConvoItemsList = memo(function ConvoItemsList({
             )}
             {/* (Not shown, held in its place: the column's children stay one to an item, as jumps and the scroll kept count them.) */}
             {windowed || compactSum.taken.has(it) || foldShut(folds.of.get(it)) || shouldSuppressInlineLiveWork(it, showRunbar) ? (
-              <div className="convo-held" aria-hidden="true" />
+              <div
+                className="convo-held"
+                aria-hidden="true"
+                data-window-held={windowed ? '' : undefined}
+                data-suppressed-held={!windowed ? '' : undefined}
+              />
             ) : (
               <ListItem
                 it={it}
@@ -2114,6 +2119,10 @@ export function ConversationView({
       if (!ours) {
         jumpedTo.current = null
         upAfterOlder.current = null
+        if (theirs || g.drag || g.touch) {
+          pendingGoToRef.current = null
+          pendingLandRef.current = null
+        }
         if (!g.moving) {
           g.moving = true
           setScrolling(true)
@@ -2248,6 +2257,8 @@ export function ConversationView({
   )
   const jump = useCallback((dir: 1 | -1) => {
     upAfterOlder.current = null
+    pendingGoToRef.current = null
+    pendingLandRef.current = null
     const el = box.current
     const c = col.current
     if (!el || !c) return
@@ -2305,6 +2316,8 @@ export function ConversationView({
   const goTurn = useCallback(
     (key: string) => {
       upAfterOlder.current = null
+      pendingGoToRef.current = null
+      pendingLandRef.current = null
       const idx = listNow.current.findIndex((it) => itemKey(it) === key)
       if (idx < 0) return
       const floorAfterClose = Math.max(0, listNow.current.length - visibleTailCountNow.current)
@@ -2516,6 +2529,12 @@ export function ConversationView({
           if (to && !to.classList.contains('convo-held')) {
             pendingLandRef.current = null
             land(to)
+          } else if (to && to.hasAttribute('data-window-held')) {
+            const nextTail = visibleTailCountForIndex(list.length, idx, visibleTailCountNow.current)
+            visibleTailCountNow.current = nextTail
+            setVisibleTailCount((cur) => visibleTailCountForIndex(list.length, idx, cur))
+          } else {
+            pendingLandRef.current = null
           }
         }
       }
@@ -2542,7 +2561,28 @@ export function ConversationView({
     if (!c) return
     const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
     const to = kids[curIdx] as HTMLElement | undefined
-    if (!to || to.classList.contains('convo-held')) return
+    if (!to) {
+      pendingGoToRef.current = null
+      return
+    }
+    if (to.classList.contains('convo-held')) {
+      if (to.hasAttribute('data-window-held')) {
+        const nextTail = visibleTailCountForIndex(list.length, curIdx, visibleTailCountNow.current)
+        visibleTailCountNow.current = nextTail
+        setVisibleTailCount((cur) => visibleTailCountForIndex(list.length, curIdx, cur))
+        return
+      }
+      pendingGoToRef.current = null
+      if (shouldSuppressInlineLiveWork(list[curIdx], showRunbar)) {
+        stuck.current = true
+        did.current.glide = false
+        pinnedFloorKeyRef.current = null
+        pinnedFloorIdxRef.current = -1
+        setAway(false)
+        pin()
+      }
+      return
+    }
     const cardIn = (root: HTMLElement) =>
       (p.stepKey ? root.querySelector<HTMLElement>(`[data-step-key="${CSS.escape(p.stepKey)}"]`) : null) ??
       (p.tool ? root.querySelector<HTMLElement>(`[data-tool="${CSS.escape(p.tool)}"]`) : null)
@@ -2581,7 +2621,7 @@ export function ConversationView({
     }
     pendingGoToRef.current = null
     placeGoToTarget(cardIn(to) ?? to)
-  }, [goToTick, list, renderFloor, opened, allOpen, unfolded, searching, convo.of, convo.gen, land, placeGoToTarget])
+  }, [goToTick, list, renderFloor, opened, allOpen, unfolded, searching, showRunbar, convo.of, convo.gen, land, placeGoToTarget, pin])
   // (The part before read in, with something in it: on up, once.)
   useEffect(() => {
     const was = upAfterOlder.current
@@ -4263,6 +4303,8 @@ export function ConversationView({
                 if (!el) return
                 // (Following again: the end is glided to, not jumped to, on the way.)
                 upAfterOlder.current = null
+                pendingGoToRef.current = null
+                pendingLandRef.current = null
                 stuck.current = true
                 did.current.glide = true
                 pinnedFloorKeyRef.current = null

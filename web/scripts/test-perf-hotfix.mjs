@@ -385,4 +385,178 @@ assert.equal(perf.DRAWN_MAX, 3)
   }
 }
 
+// 6. P1-N1 regression: suppressed .convo-held placeholders must never strand pendingGoToRef.
+{
+  const makeNode = ({ held = false, windowHeld = false, suppressedHeld = false, id = '' } = {}) => {
+    const classes = new Set(held ? ['convo-held'] : ['convo-item'])
+    const attrs = new Map()
+    if (windowHeld) attrs.set('data-window-held', '')
+    if (suppressedHeld) attrs.set('data-suppressed-held', '')
+    return {
+      id,
+      classList: { contains: (c) => classes.has(c) },
+      hasAttribute: (a) => attrs.has(a),
+    }
+  }
+
+  let listLen = 1000
+  let renderFloor = 800
+  let visibleTailCount = 200
+  let pendingGoTo = null
+  let pendingLand = null
+  let going = 0
+  let stuck = false
+  let pinnedCount = 0
+  const placed = []
+  const anchorRestores = []
+  const suppressedIdx = new Set([999]) // Live work suppressed by running status bar.
+
+  const buildKids = () =>
+    Array.from({ length: listLen }, (_, i) => {
+      const windowed = i < renderFloor
+      const suppressed = !windowed && suppressedIdx.has(i)
+      if (windowed || suppressed) {
+        return makeNode({ held: true, windowHeld: windowed, suppressedHeld: suppressed, id: `e${i}` })
+      }
+      return makeNode({ held: false, id: `e${i}` })
+    })
+
+  const runAnchorEffect = () => {
+    if (!stuck && !pendingGoTo && !pendingLand) {
+      anchorRestores.push(renderFloor)
+    }
+  }
+
+  const runPendingCommitEffect = (kids) => {
+    const p = pendingGoTo
+    if (!p) return
+    if (p.n !== going) {
+      pendingGoTo = null
+      return
+    }
+    if (p.idx < renderFloor) {
+      visibleTailCount = perf.visibleTailCountForIndex(listLen, p.idx, visibleTailCount)
+      renderFloor = perf.computeRenderFloor({ listLength: listLen, visibleTailCount, searchOpen: false, unreadAt: -1 })
+      return
+    }
+    const to = kids[p.idx]
+    if (!to) {
+      pendingGoTo = null
+      return
+    }
+    if (to.classList.contains('convo-held')) {
+      if (to.hasAttribute('data-window-held')) {
+        visibleTailCount = perf.visibleTailCountForIndex(listLen, p.idx, visibleTailCount)
+        renderFloor = perf.computeRenderFloor({ listLength: listLen, visibleTailCount, searchOpen: false, unreadAt: -1 })
+        return
+      }
+      pendingGoTo = null
+      if (suppressedIdx.has(p.idx)) {
+        stuck = true
+        pinnedCount++
+      }
+      return
+    }
+    pendingGoTo = null
+    placed.push(to.id)
+  }
+
+  const onUserScroll = ({ ours = false, laidOut = false, drag = false, touch = false } = {}) => {
+    const theirs = !ours && !laidOut
+    if (!ours && (theirs || drag || touch)) {
+      pendingGoTo = null
+      pendingLand = null
+    }
+    if (theirs) stuck = false
+  }
+  const goTurn = () => {
+    pendingGoTo = null
+    pendingLand = null
+  }
+  const jump = () => {
+    pendingGoTo = null
+    pendingLand = null
+  }
+
+  // Case A: search click on suppressed live-work item (idx=999 >= renderFloor=800).
+  pendingGoTo = { n: ++going, idx: 999 }
+  runPendingCommitEffect(buildKids())
+  assert.equal(pendingGoTo, null, 'P1-N1: suppressed live-work .convo-held must clear pendingGoToRef immediately')
+  assert.equal(pinnedCount, 1, 'P1-N1: suppressed live-work jump aligns viewport to bottom runbar')
+
+  // User scrolls up to history and triggers top-of-window expansion: anchor restore must NOT be blocked.
+  onUserScroll({ ours: false, laidOut: false })
+  assert.equal(stuck, false)
+  renderFloor = 600
+  runAnchorEffect()
+  assert.deepEqual(anchorRestores, [600], 'P1-N1: scroll anchor restoration must run after suppressed goTo')
+
+  // Later, tool finishes and item 999 mounts as a real ListItem: must NOT yank user back to bottom.
+  suppressedIdx.delete(999)
+  runPendingCommitEffect(buildKids())
+  assert.deepEqual(placed, [], 'P1-N1: completing live tool must never fire a stale pendingGoTo jump')
+
+  // Case B: search click on window-held item (idx=120 < renderFloor=600) waits for expansion, then lands.
+  pendingGoTo = { n: ++going, idx: 120 }
+  runPendingCommitEffect(buildKids())
+  assert.notEqual(pendingGoTo, null, 'P1-N1: window-held target keeps pendingGoToRef while expanding')
+  assert.ok(renderFloor <= 120, 'P1-N1: renderFloor expands to include idx=120')
+  // Layout-driven scroll during expansion must NOT cancel pendingGoTo.
+  onUserScroll({ ours: false, laidOut: true })
+  assert.notEqual(pendingGoTo, null, 'P1-N1: layout scroll must not cancel in-flight window expansion goTo')
+  runPendingCommitEffect(buildKids())
+  assert.equal(pendingGoTo, null, 'P1-N1: pendingGoToRef clears once window-held target mounts')
+  assert.deepEqual(placed, ['e120'])
+
+  // Case C: user manual scroll, goTurn, and jump each cancel an in-flight pendingGoTo.
+  pendingGoTo = { n: ++going, idx: 10 }
+  onUserScroll({ ours: false, laidOut: false })
+  assert.equal(pendingGoTo, null, 'P1-N1: manual scroll clears pendingGoToRef')
+
+  pendingGoTo = { n: ++going, idx: 10 }
+  goTurn()
+  assert.equal(pendingGoTo, null, 'P1-N1: goTurn clears pendingGoToRef')
+
+  pendingGoTo = { n: ++going, idx: 10 }
+  jump()
+  assert.equal(pendingGoTo, null, 'P1-N1: jump clears pendingGoToRef')
+
+  // Static guard on web/src/terminal/Conversation.tsx.
+  const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
+  assert.match(
+    convoSrc,
+    /data-window-held=\{windowed \? '' : undefined\}/,
+    'P1-N1: Conversation.tsx must mark window-held placeholders with data-window-held',
+  )
+  assert.match(
+    convoSrc,
+    /data-suppressed-held=\{!windowed \? '' : undefined\}/,
+    'P1-N1: Conversation.tsx must mark suppressed placeholders with data-suppressed-held',
+  )
+  assert.ok(
+    !convoSrc.includes("if (!to || to.classList.contains('convo-held')) return"),
+    'P1-N1: legacy unguarded .convo-held early return must be removed',
+  )
+  assert.match(
+    convoSrc,
+    /if \(to\.classList\.contains\('convo-held'\)\) \{\s*if \(to\.hasAttribute\('data-window-held'\)\)/,
+    'P1-N1: pendingGoTo commit effect must only wait on data-window-held placeholders',
+  )
+  assert.match(
+    convoSrc,
+    /const jump = useCallback\(\(dir: 1 \| -1\) => \{\s*upAfterOlder\.current = null\s*pendingGoToRef\.current = null/,
+    'P1-N1: jump must clear pendingGoToRef unconditionally',
+  )
+  assert.match(
+    convoSrc,
+    /const goTurn = useCallback\(\s*\(key: string\) => \{\s*upAfterOlder\.current = null\s*pendingGoToRef\.current = null/,
+    'P1-N1: goTurn must clear pendingGoToRef unconditionally',
+  )
+  assert.match(
+    convoSrc,
+    /if \(theirs \|\| g\.drag \|\| g\.touch\) \{\s*pendingGoToRef\.current = null\s*pendingLandRef\.current = null\s*\}/,
+    'P1-N1: manual scroll must clear pendingGoToRef and pendingLandRef',
+  )
+}
+
 console.log('perf-hotfix: all tests passed')
