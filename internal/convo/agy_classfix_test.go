@@ -862,6 +862,140 @@ func TestAgyClassFixRound2BindingHardeningCounterexamples(t *testing.T) {
 		if m, _ := ResolveAgyCallV2([]byte(urlParenCand), urlWrappedParenScr); m.Status != InstanceOK {
 			t.Fatalf("P0-2: outer-parenthesized balanced URL should still match, got %+v", m)
 		}
+
+		// P0-2 Round 3 counterexamples: NEVER strip trailing ',', ';', '.', '!', ')' or one-sided wrappers;
+		// allow only paired outer wrappers and single trailing '?' on "Allow fetching <url>?" title lines.
+		urlX1GoodScr := strings.Join([]string{
+			"URL: https://docs.example.org/a?x=1",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		mX1Good, _ := ResolveAgyCallV2([]byte(urlBangCand), urlX1GoodScr)
+		if mX1Good.Status != InstanceOK {
+			t.Fatalf("P0-2 R3: exact ?x=1 baseline should bind, got %+v", mX1Good)
+		}
+		for name, badToken := range map[string]string{
+			"trailing_bang":   "https://docs.example.org/a?x=1!",
+			"trailing_comma":  "https://docs.example.org/a?x=1,",
+			"trailing_semi":   "https://docs.example.org/a?x=1;",
+			"trailing_dot":    "https://docs.example.org/a?x=1.",
+			"trailing_rparen": "https://docs.example.org/a?x=1)",
+			"one_sided_quote": `"https://docs.example.org/a?x=1`,
+		} {
+			badScr := strings.Join([]string{
+				"URL: " + badToken,
+				"Allow access to this URL?",
+				"› 1. Allow once",
+				"  2. Deny",
+				"Enter confirm · Esc cancel",
+			}, "\n")
+			if m, _ := ResolveAgyCallV2([]byte(urlBangCand), badScr); m.Status != InstanceNotFound {
+				t.Fatalf("P0-2 R3 %s: first bind must fail closed (not_found), got %+v", name, m)
+			}
+			if vm, _ := VerifyAgyCallPendingV2([]byte(urlBangCand), mX1Good.CallID, badScr); vm.Status != InstanceNotFound {
+				t.Fatalf("P0-2 R3 %s: pre-submit verify must fail closed (not_found), got %+v", name, vm)
+			}
+		}
+		for name, goodToken := range map[string]string{
+			"paired_parens": "(https://docs.example.org/a?x=1)",
+			"paired_angles": "<https://docs.example.org/a?x=1>",
+			"paired_quotes": `"https://docs.example.org/a?x=1"`,
+		} {
+			goodScr := strings.Join([]string{
+				"URL: " + goodToken,
+				"Allow access to this URL?",
+				"› 1. Allow once",
+				"  2. Deny",
+				"Enter confirm · Esc cancel",
+			}, "\n")
+			if m, _ := ResolveAgyCallV2([]byte(urlBangCand), goodScr); m.Status != InstanceOK {
+				t.Fatalf("P0-2 R3 %s: paired wrapper should bind, got %+v", name, m)
+			}
+		}
+		urlParenDirectScr := strings.Join([]string{
+			"URL: https://docs.example.org/wiki/Go_(programming_language)",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(urlParenCand), urlParenDirectScr); m.Status != InstanceOK {
+			t.Fatalf("P0-2 R3: balanced Wikipedia paren URL should bind, got %+v", m)
+		}
+		urlNoQueryLog := `{"step_index":11,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_url_content","args":{"Url":"https://docs.example.org/a"}}]}` + "\n"
+		allowFetchTitleScr := strings.Join([]string{
+			"Allow fetching https://docs.example.org/a?",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(urlNoQueryLog), allowFetchTitleScr); m.Status != InstanceOK {
+			t.Fatalf("P0-2 R3: Allow fetching <url>? title line should strip trailing sentence '?', got %+v", m)
+		}
+		structuredTrailingQScr := strings.Join([]string{
+			"URL: https://docs.example.org/a?",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(urlNoQueryLog), structuredTrailingQScr); m.Status != InstanceNotFound {
+			t.Fatalf("P0-2 R3: structured URL: line must NOT strip trailing '?', got %+v", m)
+		}
+
+		// P0-3 Round 3 counterexamples: unlabelled mcp__<server>__<tool> structured pairing & no "__" word-boundary split.
+		mcpUnlabelledGoodScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  mcp__notion__search_pages",
+			"Allow calling this tool?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		mMCPGood, _ := ResolveAgyCallV2([]byte(mcpLog), mcpUnlabelledGoodScr)
+		if mMCPGood.Status != InstanceOK {
+			t.Fatalf("P0-3 R3: unlabelled mcp__notion__search_pages should bind notion/search_pages, got %+v", mMCPGood)
+		}
+		mcpStitchedScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  mcp__notion__update_pages",
+			"  Source: search_pages",
+			"Allow calling this tool?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(mcpLog), mcpStitchedScr); m.Status != InstanceNotFound {
+			t.Fatalf("P0-3 R3: mcp__notion__update_pages + Source: search_pages must NOT bind notion/search_pages, got %+v", m)
+		}
+		if vm, _ := VerifyAgyCallPendingV2([]byte(mcpLog), mMCPGood.CallID, mcpStitchedScr); vm.Status != InstanceNotFound {
+			t.Fatalf("P0-3 R3: verify must reject mcp__notion__update_pages + Source: search_pages, got %+v", vm)
+		}
+		mcpSuffixListScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"  mcp__notion__search_pages__list",
+			"Allow calling this tool?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(mcpLog), mcpSuffixListScr); m.Status != InstanceNotFound {
+			t.Fatalf("P0-3 R3: mcp__notion__search_pages__list must NOT bind notion/search_pages, got %+v", m)
+		}
+		if vm, _ := VerifyAgyCallPendingV2([]byte(mcpLog), mMCPGood.CallID, mcpSuffixListScr); vm.Status != InstanceNotFound {
+			t.Fatalf("P0-3 R3: verify must reject mcp__notion__search_pages__list, got %+v", vm)
+		}
+		// Standalone tool (wantServer == "") must also refuse conflicting unlabelled composite pairs.
+		bareToolLog := `{"step_index":12,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"search_pages","args":{"query":"plan"}}]}` + "\n"
+		if m, _ := ResolveAgyCallV2([]byte(bareToolLog), mcpStitchedScr); m.Status != InstanceNotFound {
+			t.Fatalf("P0-3 R3: bare tool search_pages must NOT stitch across mcp__notion__update_pages, got %+v", m)
+		}
+		if m, _ := ResolveAgyCallV2([]byte(bareToolLog), mcpSuffixListScr); m.Status != InstanceNotFound {
+			t.Fatalf("P0-3 R3: bare tool search_pages must NOT match mcp__notion__search_pages__list, got %+v", m)
+		}
 	})
 
 	// P0-4: file_access explicit tool allowlist, mandatory explicit-path verification, and conflicting header rejection.

@@ -1562,6 +1562,12 @@ func agyTailHasNonToolPickerPhrase(tail []string) bool {
 	return false
 }
 
+var agyNumberedQAContRe = regexp.MustCompile(`^(?:  |\t| \t)[ \t]*[^ \t]`)
+
+func agyIsNumberedQAContLine(line string) bool {
+	return agyNumberedQAContRe.MatchString(line) && !agyQueuedNonCont.MatchString(line) && !isAgyDivider(line)
+}
+
 // agyTailNumberedQAMenuIdx reports the bottom-most line index of an active
 // numbered Q&A / confirmation menu anchored at the bottom of tail (e.g.
 // "Which color?\n› 1. Red\n  2. Blue\nEnter confirm · Esc cancel"), immune to
@@ -1590,6 +1596,26 @@ func agyTailNumberedQAMenuIdx(tail []string) int {
 				hasCursor = true
 			}
 			continue
+		}
+		if agyIsNumberedQAContLine(tail[i]) {
+			optIdx := -1
+			for j := i - 1; j >= 0 && i-j <= 4; j-- {
+				if agyFooterOptionLineRe.MatchString(tail[j]) {
+					optIdx = j
+					break
+				}
+				if !agyIsNumberedQAContLine(tail[j]) {
+					break
+				}
+			}
+			if optIdx >= 0 {
+				menuStart = optIdx
+				if agyChoiceCursorRe.MatchString(tail[optIdx]) {
+					hasCursor = true
+				}
+				i = optIdx
+				continue
+			}
 		}
 		break
 	}
@@ -3057,6 +3083,10 @@ END {
 const agyScreenGuardPipe = `tr -d '\000\r' | LC_ALL=C awk '
 function strip_sgr(s,  p) { p = s; gsub(/\033\[[0-9;:]*m/, "", p); sub(/[ 	]+$/, "", p); return p }
 function trim_sp(s,  t) { t = s; sub(/^[ 	]+/, "", t); sub(/[ 	]+$/, "", t); return t }
+function is_div(s) { return (s ~ /^(\342\224\200)(\342\224\200)+.*(\342\224\200)(\342\224\200)+$/ && length(s) >= 12) }
+function is_qacont(s) {
+  return ((s ~ /^(  |\t| \t)[ 	]*[^ 	]/) && s !~ /^[ 	]*(\342\227\217|\342\216\277|\342\226\270|\342\226\272|\342\226\266|\342\226\276|\342\213\256|\342\224\200|\342\224\201|\?)/ && !is_div(s))
+}
 function is_wc(s) { return tolower(s) ~ /^[ 	]*esc[ 	]+to[ 	]+cancel([^a-z0-9_]|$)/ }
 function is_ask(low) {
   return (low ~ /requesting permission|allow sandbox bypass|accept this file edit\?|allow creation of this file\?|allow access to this file\?|allow administrator elevation\?|grant requested permission\?|run this command\?|allow calling this tool\?|allow access to this url\?|allow remote debugging\?|allow external directory access\?|do you trust|do you want to|tab amend|ctrl\+g edit\/expand|ctrl\+r review|scroll full command|your answer:|submit all|esc skip|esc later/)
@@ -3139,6 +3169,19 @@ END {
         m_st = i
         if (tl[i] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/) m_cur = 1
         continue
+      }
+      if (is_qacont(tl[i])) {
+        opt_j = 0
+        for (j = i - 1; j >= 1 && i - j <= 4; j--) {
+          if (tl[j] ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) { opt_j = j; break }
+          if (!is_qacont(tl[j])) break
+        }
+        if (opt_j > 0) {
+          m_st = opt_j
+          if (tl[opt_j] ~ /^[ 	]*(>|\342\200\272|\342\235\257)[ 	]*[0-9]+\.[ 	]+[^ 	]/) m_cur = 1
+          i = opt_j
+          continue
+        }
       }
       break
     }
@@ -3352,7 +3395,7 @@ END {
     if (low ~ /^[ 	]*queued[ 	]+messages[ 	]+are[ 	]+paused([^a-z0-9_]|$)/) exit 1
     if (r ~ /^[ 	]*(\342\226\270|\342\226\272|\342\226\266)[ 	]+.+/) {
       b = r; sub(/^[ 	]*(\342\226\270|\342\226\272|\342\226\266)[ 	]+/, "", b); b = trim_sp(b)
-      if (index(b, "(ctrl+o to expand)") > 0 || index(b, "(ctrl+o to collapse)") > 0 || substr(b, 1, 4) == "\360\237\223\216") { bounded = 1; break }
+      if (index(b, "(ctrl+o to expand)") > 0 || index(b, "(ctrl+o to collapse)") > 0) exit 1
       pend = 0; bs = i; continue
     }
     if (low ~ /^[ 	]*press[ 	]+(\342\206\221|up)[ 	]+to[ 	]+edit[ 	]+queued[ 	]+messages/) { if (pend) { bounded = 1; break } saw_hint = 1; bs = i; continue }
@@ -3380,12 +3423,14 @@ END {
   }
   if (ni == 0) exit 1
   for (i = 1; i <= ni; i++) {
+    if (index(items[i], "(ctrl+o to expand)") > 0 || index(items[i], "(ctrl+o to collapse)") > 0) exit 1
     if (items[i] ~ /[ 	]*\(alt\+m to send immediately\)[ 	]*$/) has_inline = 1
   }
   if (!saw_hint && !has_foot && !has_inline) exit 1
   out_n = 0
   for (i = 1; i <= ni; i++) {
     t = items[i]; sub(/[ 	]*\(alt\+m to send immediately\)[ 	]*$/, "", t); t = trim_sp(t)
+    if (t == "") t = trim_sp(items[i])
     if (t != "") { print t; out_n++ }
   }
   if (out_n == 0) exit 1
@@ -3595,9 +3640,8 @@ func agyActiveQueuedDigestWithCols(screen string, paneCols int) (string, bool) {
 		}
 		if m := agyQueuedBulletRe.FindStringSubmatch(raw); m != nil {
 			b := strings.TrimSpace(m[1])
-			if strings.Contains(b, "(ctrl+o to expand)") || strings.Contains(b, "(ctrl+o to collapse)") || strings.HasPrefix(b, "📎") {
-				bounded = true
-				break
+			if strings.Contains(b, "(ctrl+o to expand)") || strings.Contains(b, "(ctrl+o to collapse)") {
+				return "", false
 			}
 			pendingCont = false
 			blockStart = i
@@ -3652,9 +3696,11 @@ func agyActiveQueuedDigestWithCols(screen string, paneCols int) (string, bool) {
 	}
 	hasInlineHint := false
 	for _, it := range rawItems {
+		if strings.Contains(it, "(ctrl+o to expand)") || strings.Contains(it, "(ctrl+o to collapse)") {
+			return "", false
+		}
 		if agyQueuedHintRe.MatchString(it) {
 			hasInlineHint = true
-			break
 		}
 	}
 	if !sawBlockHint && !hasFooterHint && !hasInlineHint {
@@ -3663,6 +3709,9 @@ func agyActiveQueuedDigestWithCols(screen string, paneCols int) (string, bool) {
 	items := make([]string, 0, len(rawItems))
 	for _, it := range rawItems {
 		text := strings.TrimSpace(agyQueuedHintRe.ReplaceAllString(it, ""))
+		if text == "" {
+			text = strings.TrimSpace(it)
+		}
 		if text == "" {
 			continue
 		}

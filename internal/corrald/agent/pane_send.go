@@ -455,10 +455,11 @@ type gatedRun struct {
 	oVal  string
 
 	// Last waiting() result.
-	st       string
-	wf       string
+	st          string
+	wf          string
 	agyChev     byte
 	agyLines    int
+	agyCols     int
 	agyRaw      string
 	agyBox      string
 	agyBoxSlice []string
@@ -1361,7 +1362,7 @@ func (r *gatedRun) waiting() {
 	}
 	if r.pg.agy != "" {
 		r.st, r.wf = "title-unread", ""
-		r.agyChev, r.agyLines, r.agyRaw, r.agyBox, r.agyBoxSlice = 0, 2, "", "", nil
+		r.agyChev, r.agyLines, r.agyCols, r.agyRaw, r.agyBox, r.agyBoxSlice = 0, 2, 0, "", "", nil
 		raw, ok := r.readANSIScreen(true)
 		if !ok {
 			return
@@ -1372,6 +1373,7 @@ func (r *gatedRun) waiting() {
 		}
 		r.agyRaw = ags
 		cols := r.agyPaneCols()
+		r.agyCols = cols
 		if r.pg.gate == "astop" {
 			switch agyStopGateState(ags, cols) {
 			case "waiting":
@@ -2322,8 +2324,7 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	// briefly only if the box still matches the pre-paste empty digest).
 	if r.pg.agy != "" && r.pg.agy != "present" && !r.ls.isKeys && len(r.p.Text) > 0 {
 		wantText := string(r.p.Text)
-		cols := r.agyPaneCols()
-		matched := len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteMatchesBox(r.agyBoxSlice, wantText, cols)
+		matched := len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteMatchesBox(r.agyBoxSlice, wantText, r.agyCols)
 		for tries := 0; !matched && r.st == "idle" && tries < 4; tries++ {
 			if !r.sleep(gatedPastePause) {
 				return exitCheckFailedTyped, false
@@ -2338,7 +2339,7 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 			if r.st == "waiting" || r.st == "title-unread" {
 				return 5, false
 			}
-			matched = len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteMatchesBox(r.agyBoxSlice, wantText, r.agyPaneCols())
+			matched = len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteMatchesBox(r.agyBoxSlice, wantText, r.agyCols)
 		}
 		if !matched {
 			return exitCheckFailedTyped, false

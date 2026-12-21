@@ -3126,8 +3126,12 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 				"hist_quota_above_numbered_qa",
 				"Quota limit reached\nWhich color?\n› 1. Red\n  2. Blue\nEnter confirm · Esc cancel\n",
 			},
+			{
+				"hist_quota_above_wrapped_numbered_qa_40col",
+				"Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\n     and links\n  2. Blue\nEnter confirm · Esc cancel\n",
+			},
 		} {
-			if agyEscPanelSafe([]byte(tc.scr), 48) {
+			if agyEscPanelSafe([]byte(tc.scr), 40) {
 				t.Fatalf("P1-2 Go %s: must NOT be agyEscPanelSafe", tc.name)
 			}
 			if _, pl := splitAgyScreenLines(tc.scr); !errors.Is(agyNotBoxedErr(pl), errAgyAsks) {
@@ -3136,6 +3140,16 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 			if got := runGuard(tc.scr); got != "waiting" {
 				t.Fatalf("P1-2 AWK %s: got %q, want waiting", tc.name, got)
 			}
+		}
+
+		// Positive check: a real wrapped non-tool picker directly under "Quota limit reached"
+		// with "Esc cancel" (no "Enter confirm") MUST still yield to the picker (dialog / safe).
+		wrappedRealPicker := "Quota limit reached\n› 1. Upgrade your plan for higher\n     monthly limits\n  2. Dismiss\nEsc cancel\n"
+		if !agyEscPanelSafe([]byte(wrappedRealPicker), 40) {
+			t.Fatalf("P1-2 Go wrappedRealPicker: real picker under Quota limit reached should be agyEscPanelSafe")
+		}
+		if got := runGuard(wrappedRealPicker); got != "dialog" {
+			t.Fatalf("P1-2 AWK wrappedRealPicker: got %q, want dialog", got)
 		}
 
 		// P1-2 mandatory client digest: agy panel Esc without a valid hex digest MUST return 409 screen_changed!
@@ -3260,6 +3274,65 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 		cmd70.Stdin = strings.NewReader(q70)
 		if cmd70.Run() == nil {
 			t.Fatalf("P0-9 AWK >64-line queue must fail closed")
+		}
+
+		// P0-9 Round 3 counterexamples (4 groups, Go + AWK parity):
+		// 1. Attachment bullet ▸ 📎 old.txt vs ▸ 📎 new.txt MUST stay in queue digest and differ.
+		qAttachOld := "▸ 📎 old.txt\n▸ one (alt+m to send immediately)\n" + r40 + "\n> \n" + r40 + "\nesc to cancel\n"
+		qAttachNew := "▸ 📎 new.txt\n▸ one (alt+m to send immediately)\n" + r40 + "\n> \n" + r40 + "\nesc to cancel\n"
+		dAOld, okAOld := agyActiveQueuedDigestWithCols(qAttachOld, 40)
+		dANew, okANew := agyActiveQueuedDigestWithCols(qAttachNew, 40)
+		if !okAOld || !okANew || dAOld == dANew || dAOld == dOne {
+			t.Fatalf("P0-9 R3 Go attachment bullets must stay in digest and differ: okOld=%v okNew=%v dOld=%s dNew=%s dOne=%s", okAOld, okANew, dAOld, dANew, dOne)
+		}
+		for name, tc := range map[string]struct {
+			scr, wantDig string
+		}{
+			"attach_old": {qAttachOld, dAOld},
+			"attach_new": {qAttachNew, dANew},
+		} {
+			cmd := exec.Command("sh", "-c", agyQueueDigestPipe)
+			cmd.Stdin = strings.NewReader(tc.scr)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("P0-9 R3 AWK %s failed: %v", name, err)
+			}
+			sum := sha256.Sum256(out)
+			if hex.EncodeToString(sum[:]) != tc.wantDig {
+				t.Fatalf("P0-9 R3 Go/AWK %s mismatch: go=%s awk=%s out=%q", name, tc.wantDig, hex.EncodeToString(sum[:]), string(out))
+			}
+		}
+
+		// 2 & 3. Contiguous ▸ line containing (ctrl+o to expand) or (ctrl+o to collapse) MUST fail closed!
+		for name, scr := range map[string]string{
+			"ctrl_o_expand":   "▸ Explain (ctrl+o to expand)\n▸ one (alt+m to send immediately)\n" + r40 + "\n> \n" + r40 + "\nesc to cancel\n",
+			"ctrl_o_collapse": "▸ Explain (ctrl+o to collapse)\n▸ one (alt+m to send immediately)\n" + r40 + "\n> \n" + r40 + "\nesc to cancel\n",
+		} {
+			if _, ok := agyActiveQueuedDigestWithCols(scr, 40); ok {
+				t.Fatalf("P0-9 R3 Go %s must fail closed", name)
+			}
+			cmd := exec.Command("sh", "-c", agyQueueDigestPipe)
+			cmd.Stdin = strings.NewReader(scr)
+			if cmd.Run() == nil {
+				t.Fatalf("P0-9 R3 AWK %s must exit non-zero", name)
+			}
+		}
+
+		// 4. Literal "(alt+m to send immediately)" bullet MUST NOT be stripped to empty and skipped.
+		qLitHint := "▸ one (alt+m to send immediately)\n▸ (alt+m to send immediately)\n" + r40 + "\n> \n" + r40 + "\nesc to cancel\n"
+		dLit, okLit := agyActiveQueuedDigestWithCols(qLitHint, 40)
+		if !okLit || dLit == dOne {
+			t.Fatalf("P0-9 R3 Go literal hint bullet must stay in digest and differ from qOne: ok=%v dLit=%s dOne=%s", okLit, dLit, dOne)
+		}
+		cmdLit := exec.Command("sh", "-c", agyQueueDigestPipe)
+		cmdLit.Stdin = strings.NewReader(qLitHint)
+		outLit, err := cmdLit.Output()
+		if err != nil {
+			t.Fatalf("P0-9 R3 AWK literal hint bullet failed: %v", err)
+		}
+		sumLit := sha256.Sum256(outLit)
+		if hex.EncodeToString(sumLit[:]) != dLit {
+			t.Fatalf("P0-9 R3 Go/AWK literal hint mismatch: go=%s awk=%s out=%q", dLit, hex.EncodeToString(sumLit[:]), string(outLit))
 		}
 	})
 }

@@ -1917,6 +1917,12 @@ func agyTailHasNonToolPickerPhrase(tail []string) bool {
 	return false
 }
 
+var agyNumberedQAContRe = regexp.MustCompile(`^(?:  |\t| \t)[ \t]*[^ \t]`)
+
+func agyIsNumberedQAContLine(line string) bool {
+	return agyNumberedQAContRe.MatchString(line) && !agyQueuedNonCont.MatchString(line) && !isAgyDivider(line)
+}
+
 func agyTailNumberedQAMenuIdx(tail []string) int {
 	if len(tail) == 0 {
 		return -1
@@ -1940,6 +1946,26 @@ func agyTailNumberedQAMenuIdx(tail []string) int {
 				hasCursor = true
 			}
 			continue
+		}
+		if agyIsNumberedQAContLine(tail[i]) {
+			optIdx := -1
+			for j := i - 1; j >= 0 && i-j <= 4; j-- {
+				if agyFooterOptionLineRe.MatchString(tail[j]) {
+					optIdx = j
+					break
+				}
+				if !agyIsNumberedQAContLine(tail[j]) {
+					break
+				}
+			}
+			if optIdx >= 0 {
+				menuStart = optIdx
+				if agyChoiceCursorRe.MatchString(tail[optIdx]) {
+					hasCursor = true
+				}
+				i = optIdx
+				continue
+			}
 		}
 		break
 	}
@@ -2407,9 +2433,8 @@ func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
 		}
 		if m := agyQueuedBulletRe.FindStringSubmatch(raw); m != nil {
 			b := strings.TrimSpace(m[1])
-			if strings.Contains(b, "(ctrl+o to expand)") || strings.Contains(b, "(ctrl+o to collapse)") || strings.HasPrefix(b, "📎") {
-				bounded = true
-				break
+			if strings.Contains(b, "(ctrl+o to expand)") || strings.Contains(b, "(ctrl+o to collapse)") {
+				return "", false
 			}
 			pendingCont = false
 			blockStart = i
@@ -2464,9 +2489,11 @@ func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
 	}
 	hasInlineHint := false
 	for _, it := range rawItems {
+		if strings.Contains(it, "(ctrl+o to expand)") || strings.Contains(it, "(ctrl+o to collapse)") {
+			return "", false
+		}
 		if agyQueuedHintRe.MatchString(it) {
 			hasInlineHint = true
-			break
 		}
 	}
 	if !sawBlockHint && !hasFooterHint && !hasInlineHint {
@@ -2475,6 +2502,9 @@ func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
 	items := make([]string, 0, len(rawItems))
 	for _, it := range rawItems {
 		text := strings.TrimSpace(agyQueuedHintRe.ReplaceAllString(it, ""))
+		if text == "" {
+			text = strings.TrimSpace(it)
+		}
 		if text == "" {
 			continue
 		}

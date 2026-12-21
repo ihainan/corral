@@ -802,6 +802,39 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 		}
 	})
 
+	// P0-9 Round 3 counterexamples: attachment mutation, ctrl+o expand/collapse fail-closed, literal hint bullet.
+	t.Run("P0_9_round3_no_silent_drop_and_literal_hint_refuses_stale", func(t *testing.T) {
+		qAttachOld := "▸ 📎 old.txt\n▸ one (alt+m to send immediately)\n" + idleEmpty
+		qAttachNew := "▸ 📎 new.txt\n▸ one (alt+m to send immediately)\n" + idleEmpty
+		dOld, okOld := agyActiveQueuedDigestWithCols(qAttachOld, 40)
+		dNew, okNew := agyActiveQueuedDigestWithCols(qAttachNew, 40)
+		if !okOld || !okNew || dOld == dNew {
+			t.Fatalf("P0-9 R3 attachment digests must differ: okOld=%v okNew=%v", okOld, okNew)
+		}
+		curScreen = qAttachNew
+		onSendKeys = nil
+		onSendText = nil
+		if res := runSend("asendnow:"+idleDig+":"+dOld, "keys", []string{"alt+m"}, ""); res.Exit != 10 || len(sentKeys) != 0 {
+			t.Fatalf("P0-9 R3 attachment change must refuse alt+m: %+v keys=%v", res, sentKeys)
+		}
+
+		oneQ := "▸ one (alt+m to send immediately)\n" + idleEmpty
+		dOne, okOne := agyActiveQueuedDigestWithCols(oneQ, 40)
+		if !okOne {
+			t.Fatalf("P0-9 R3 baseline oneQ digest failed")
+		}
+		for name, scr := range map[string]string{
+			"ctrl_o_expand":   "▸ Explain (ctrl+o to expand)\n▸ one (alt+m to send immediately)\n" + idleEmpty,
+			"ctrl_o_collapse": "▸ Explain (ctrl+o to collapse)\n▸ one (alt+m to send immediately)\n" + idleEmpty,
+			"literal_hint":    "▸ one (alt+m to send immediately)\n▸ (alt+m to send immediately)\n" + idleEmpty,
+		} {
+			curScreen = scr
+			if res := runSend("asendnow:"+idleDig+":"+dOne, "keys", []string{"alt+m"}, ""); res.Exit != 10 || len(sentKeys) != 0 {
+				t.Fatalf("P0-9 R3 %s must refuse stale oneQ digest with Exit=10: %+v keys=%v", name, res, sentKeys)
+			}
+		}
+	})
+
 	// P1-1 Round 2 counterexample: col-0 "● Everything is working" / "● The tests are running" MUST reject box & astop Esc!
 	for _, prose := range []string{"● Everything is working", "● The tests are running"} {
 		t.Run("P1_1_prose_footer_rejected_"+prose, func(t *testing.T) {
@@ -832,6 +865,10 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 			"hist_quota_above_numbered_qa",
 			"Quota limit reached\nWhich color?\n› 1. Red\n  2. Blue\nEnter confirm · Esc cancel\n",
 		},
+		{
+			"hist_quota_above_wrapped_numbered_qa_40col",
+			"Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\n     and links\n  2. Blue\nEnter confirm · Esc cancel\n",
+		},
 	} {
 		t.Run("P1_2_"+tc.name+"_refuses_aescp", func(t *testing.T) {
 			if agyEscPanelSafe(tc.scr, 40) {
@@ -842,8 +879,8 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 			onSendText = nil
 			dig := lookDigest([]byte(tc.scr))
 			res := runSend("aescp:"+dig, "keys", []string{"esc"}, "")
-			if res.Exit == 0 || len(sentKeys) != 0 {
-				t.Fatalf("P1-2 aescp must refuse Esc on %s: res=%+v keys=%v", tc.name, res, sentKeys)
+			if res.Exit != 10 || len(sentKeys) != 0 {
+				t.Fatalf("P1-2 aescp must refuse Esc on %s with Exit=10: res=%+v keys=%v", tc.name, res, sentKeys)
 			}
 		})
 	}

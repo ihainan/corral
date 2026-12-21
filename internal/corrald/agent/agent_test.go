@@ -1190,4 +1190,47 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 	if got := agyStopGateState("Unrecognized panel\nPlease choose an action\n", 48); got != "dialog" {
 		t.Fatalf("P1-2: agyStopGateState(unknown non-working) = %q, want dialog", got)
 	}
+
+	// P1-2 Round 3: 40-col wrapped numbered Q&A first option with historical "Quota limit reached" above it.
+	wrappedQA40 := "Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\n     and links\n  2. Blue\nEnter confirm · Esc cancel\n"
+	if agyEscPanelSafe(wrappedQA40, 40) {
+		t.Fatalf("P1-2 R3: 40-col wrapped numbered Q&A with historical quota line must NOT be agyEscPanelSafe")
+	}
+	if got := agyStopGateState(wrappedQA40, 40); got != "waiting" {
+		t.Fatalf("P1-2 R3: agyStopGateState(wrapped numbered Q&A) = %q, want waiting", got)
+	}
+	wrappedRealPicker40 := "Quota limit reached\n› 1. Upgrade your plan for higher\n     monthly limits\n  2. Dismiss\nEsc cancel\n"
+	if !agyEscPanelSafe(wrappedRealPicker40, 40) {
+		t.Fatalf("P1-2 R3: real wrapped picker directly under Quota limit reached should remain agyEscPanelSafe")
+	}
+
+	// P0-9 Round 3: active queue digest must never silently drop attachment bullets,
+	// must fail closed on (ctrl+o to expand/collapse), and must preserve literal "(alt+m to send immediately)".
+	r40 := strings.Repeat("─", 40)
+	idleBox40 := r40 + "\n> \n" + r40 + "\nesc to cancel\n"
+	qBase := "▸ one (alt+m to send immediately)\n" + idleBox40
+	dBase, okBase := agyActiveQueuedDigestWithCols(qBase, 40)
+	if !okBase || dBase != sha256Hex([]byte("one\n")) {
+		t.Fatalf("P0-9 R3 baseline digest = (%q, %v), want sha256(one\\n)", dBase, okBase)
+	}
+	qAttachOld := "▸ 📎 old.txt\n▸ one (alt+m to send immediately)\n" + idleBox40
+	qAttachNew := "▸ 📎 new.txt\n▸ one (alt+m to send immediately)\n" + idleBox40
+	dOld, okOld := agyActiveQueuedDigestWithCols(qAttachOld, 40)
+	dNew, okNew := agyActiveQueuedDigestWithCols(qAttachNew, 40)
+	if !okOld || !okNew || dOld != sha256Hex([]byte("📎 old.txt\none\n")) || dNew != sha256Hex([]byte("📎 new.txt\none\n")) || dOld == dNew {
+		t.Fatalf("P0-9 R3 attachment queue digests mismatch: old=(%q,%v) new=(%q,%v)", dOld, okOld, dNew, okNew)
+	}
+	for name, scr := range map[string]string{
+		"ctrl_o_expand":   "▸ Explain (ctrl+o to expand)\n▸ one (alt+m to send immediately)\n" + idleBox40,
+		"ctrl_o_collapse": "▸ Explain (ctrl+o to collapse)\n▸ one (alt+m to send immediately)\n" + idleBox40,
+	} {
+		if d, ok := agyActiveQueuedDigestWithCols(scr, 40); ok {
+			t.Fatalf("P0-9 R3 %s must fail closed, got digest=%q", name, d)
+		}
+	}
+	qLitHint := "▸ one (alt+m to send immediately)\n▸ (alt+m to send immediately)\n" + idleBox40
+	dLit, okLit := agyActiveQueuedDigestWithCols(qLitHint, 40)
+	if !okLit || dLit != sha256Hex([]byte("one\n(alt+m to send immediately)\n")) || dLit == dBase {
+		t.Fatalf("P0-9 R3 literal hint bullet digest = (%q, %v), want sha256(one\\n(alt+m to send immediately)\\n)", dLit, okLit)
+	}
 }

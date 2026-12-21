@@ -173,7 +173,7 @@ type bgProber struct {
 	// and verified against (session, round, probeSeq), independent of push
 	// notification settings.
 	agyErrs map[string]*agyTurnErrEntry
-	taken map[string]string // agent session → the uuid of its last turn record taken
+	taken   map[string]string // agent session → the uuid of its last turn record taken
 	// takenInterrupt: agent session → key of the last interrupt marker already
 	// consumed by an interrupted round, so a subsequent completed round does
 	// not mistake the previous round's interrupt for its own while waiting for

@@ -55,21 +55,21 @@ var (
 	agyEnterConfirmRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
 
 	// Positive ToolConfirmationModel headers verified in agy 1.6.1.
-	agyPermCmdHeaderRe          = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Run this command\?|Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
-	agyPermEditHeaderRe         = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Accept this file edit\?|Allow creation of this file\?)\s*$`)
-	agyPermAccessHeaderRe       = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Allow access to this file\?|Allow external directory access\?)\s*$`)
-	agyPermURLAccessHeaderRe    = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow access to this URL\?\s*$`)
-	agyPermToolCallHeaderRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow calling this tool\?\s*$`)
-	agyPermRemoteDebugHeaderRe  = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow remote debugging\?\s*$`)
-	agyPermGenericHeaderRe      = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Grant requested permission\?|Requesting permission for:)\s*`)
-	agyWorkspaceTrustHeaderRe   = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Do you trust the contents of this project\?|Do you trust the files in this folder\?)\s*$`)
+	agyPermCmdHeaderRe         = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Run this command\?|Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
+	agyPermEditHeaderRe        = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Accept this file edit\?|Allow creation of this file\?)\s*$`)
+	agyPermAccessHeaderRe      = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Allow access to this file\?|Allow external directory access\?)\s*$`)
+	agyPermURLAccessHeaderRe   = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow access to this URL\?\s*$`)
+	agyPermToolCallHeaderRe    = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow calling this tool\?\s*$`)
+	agyPermRemoteDebugHeaderRe = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow remote debugging\?\s*$`)
+	agyPermGenericHeaderRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Grant requested permission\?|Requesting permission for:)\s*`)
+	agyWorkspaceTrustHeaderRe  = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Do you trust the contents of this project\?|Do you trust the files in this folder\?)\s*$`)
 
 	// SubagentDetailModel / Agent View markers verified in agy 1.6.1.
-	agySubagentTrajectoryRe     = regexp.MustCompile(`(?i)^Trajectory\s*[—–-]+\s*.+\(\s*\d+\s+steps?\s*\)\s*$`)
-	agySubagentReadOnlyRe       = regexp.MustCompile(`(?i)\bRead-only trajectory view\b`)
-	agySubagentBotsReturnRe     = regexp.MustCompile(`(?i)\buse\s+/bots\s+to\s+return\b`)
-	agySubagentViewingRe        = regexp.MustCompile(`(?i)^(?:[🔓⚠●◉▸►▶]\x{fe0f}?\s*)?Viewing subagent\b`)
-	agyParentPromptLineRe       = regexp.MustCompile(`^>(?:[ \t].*)?$`)
+	agySubagentTrajectoryRe = regexp.MustCompile(`(?i)^Trajectory\s*[—–-]+\s*.+\(\s*\d+\s+steps?\s*\)\s*$`)
+	agySubagentReadOnlyRe   = regexp.MustCompile(`(?i)\bRead-only trajectory view\b`)
+	agySubagentBotsReturnRe = regexp.MustCompile(`(?i)\buse\s+/bots\s+to\s+return\b`)
+	agySubagentViewingRe    = regexp.MustCompile(`(?i)^(?:[🔓⚠●◉▸►▶]\x{fe0f}?\s*)?Viewing subagent\b`)
+	agyParentPromptLineRe   = regexp.MustCompile(`^>(?:[ \t].*)?$`)
 
 	// Security warning cues rendered by ToolConfirmationModel.
 	agySecSandboxBypassRe = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow sandbox bypass for command execution\?\s*$`)
@@ -2215,68 +2215,46 @@ func agyIsValidBareHostname(h string) bool {
 	return hasAlpha
 }
 
+func agyBalancedDelim(s string, open, close byte) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
 func agyStripOuterURLWrappers(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
-	// Strip outer paired wrappers (quotes/brackets/parens) and trailing prose
-	// punctuation, NEVER stripping trailing "!" or balanced ")" belonging to
-	// the URL itself (e.g. Wikipedia "/wiki/Go_(programming_language)" or
-	// query "?x=1!").
-	for len(s) > 0 {
-		changed := false
-		if len(s) >= 2 {
-			first, last := s[0], s[len(s)-1]
-			if (first == '"' && last == '"') ||
-				(first == '\'' && last == '\'') ||
-				(first == '`' && last == '`') ||
-				(first == '(' && last == ')') ||
-				(first == '[' && last == ']') ||
-				(first == '<' && last == '>') {
-				s = s[1 : len(s)-1]
-				changed = true
-				continue
-			}
-		}
-		if s[0] == '"' || s[0] == '\'' || s[0] == '`' || s[0] == '(' || s[0] == '[' || s[0] == '<' {
-			s = s[1:]
-			changed = true
-			continue
-		}
-		last := s[len(s)-1]
-		switch last {
-		case ',', ';':
-			s = s[:len(s)-1]
-			changed = true
-		case '.':
-			if !strings.HasSuffix(s, "...") {
-				s = s[:len(s)-1]
-				changed = true
-			}
-		case ')':
-			if strings.Count(s, ")") > strings.Count(s, "(") {
-				s = s[:len(s)-1]
-				changed = true
-			}
-		case ']':
-			if strings.Count(s, "]") > strings.Count(s, "[") {
-				s = s[:len(s)-1]
-				changed = true
-			}
-		case '>':
-			if strings.Count(s, ">") > strings.Count(s, "<") {
-				s = s[:len(s)-1]
-				changed = true
-			}
-		case '"', '\'', '`':
-			if strings.Count(s, string(last))%2 == 1 {
-				s = s[:len(s)-1]
-				changed = true
-			}
-		}
-		if !changed {
-			break
+	// Strip ONLY outer paired wrappers ("...", '...', `...`, (...), [...], <...>).
+	// Never strip one-sided leading delimiters or trailing characters such as
+	// ',', ';', '.', '!', '?', ')', ']', '>', '"', '\'', or '`' that may be part
+	// of a distinct URL path or query string.
+	for len(s) >= 2 {
+		first, last := s[0], s[len(s)-1]
+		switch {
+		case (first == '"' && last == '"') ||
+			(first == '\'' && last == '\'') ||
+			(first == '`' && last == '`'):
+			s = s[1 : len(s)-1]
+		case first == '(' && last == ')' && agyBalancedDelim(s[1:len(s)-1], '(', ')'):
+			s = s[1 : len(s)-1]
+		case first == '[' && last == ']' && agyBalancedDelim(s[1:len(s)-1], '[', ']'):
+			s = s[1 : len(s)-1]
+		case first == '<' && last == '>' && agyBalancedDelim(s[1:len(s)-1], '<', '>'):
+			s = s[1 : len(s)-1]
+		default:
+			return strings.TrimSpace(s)
 		}
 	}
 	return strings.TrimSpace(s)
@@ -2464,13 +2442,19 @@ func agyRejoinWrappedURLBodyLines(bodyLines []string) []string {
 	return joined
 }
 
+var agyAllowFetchingURLTitleRe = regexp.MustCompile("(?i)^(?:[🔓⚠]\\x{fe0f}?\\s*)?allow\\s+fetching\\s+[\"'`(\\[<]*(?:https?|wss?)://\\S+\\?$")
+
 // agyExtractScreenURLs extracts all structured full URLs and bare host/endpoint
 // tokens from screen body lines using strict whitespace/delimiter boundaries so
 // "127.0.0.1:9222" can never substring-match "127.0.0.10:9222".
 func agyExtractScreenURLs(bodyLines []string, requirePortForBare bool) (fullURLs, bareURLs []agyParsedURL) {
 	joined := agyRejoinWrappedURLBodyLines(bodyLines)
 	for _, line := range joined {
-		for _, field := range strings.Fields(line) {
+		trimmedLine := strings.TrimSpace(line)
+		if agyAllowFetchingURLTitleRe.MatchString(trimmedLine) {
+			trimmedLine = strings.TrimSuffix(trimmedLine, "?")
+		}
+		for _, field := range strings.Fields(trimmedLine) {
 			u, ok := agyParseStructuredURL(field, true)
 			if !ok {
 				continue
@@ -2555,9 +2539,8 @@ func agyIsIdentChar(b byte) bool {
 
 // agyContainsWholeIdent reports whether ident appears as a complete, exact-case
 // identifier token (preserving leading/trailing underscores and never matching
-// as a prefix/substring of a longer identifier such as "notion-dev") inside
-// text, also recognizing MCP composite forms like "server/tool", "server:tool",
-// and "mcp__server__tool".
+// as a prefix/substring of a longer identifier such as "notion-dev" or inside
+// a composite "mcp__server__tool__suffix" token) inside text.
 func agyContainsWholeIdent(text, ident string) bool {
 	id := agyExactIdent(ident)
 	if id == "" {
@@ -2570,14 +2553,41 @@ func agyContainsWholeIdent(text, ident string) bool {
 		}
 		start := off + idx
 		end := start + len(id)
-		leftOK := start == 0 || !agyIsIdentChar(text[start-1]) || (start >= 2 && text[start-2:start] == "__" && !strings.HasPrefix(id, "_"))
-		rightOK := end == len(text) || !agyIsIdentChar(text[end]) || (end+2 <= len(text) && text[end:end+2] == "__" && !strings.HasSuffix(id, "_"))
+		leftOK := start == 0 || !agyIsIdentChar(text[start-1])
+		rightOK := end == len(text) || !agyIsIdentChar(text[end])
 		if leftOK && rightOK {
 			return true
 		}
 		off = start + 1
 	}
 	return false
+}
+
+// agyExtractUnlabelledMCPTokens extracts all standalone "mcp__<server>__<tool>"
+// identifier tokens from line, splitting at the first "__" after "mcp__" so
+// the tool part preserves any remaining "__" segments (e.g. "search_pages__list").
+func agyExtractUnlabelledMCPTokens(line string) [][2]string {
+	var pairs [][2]string
+	n := len(line)
+	for i := 0; i < n; {
+		if !agyIsIdentChar(line[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < n && agyIsIdentChar(line[i]) {
+			i++
+		}
+		tok := line[start:i]
+		if !strings.HasPrefix(tok, "mcp__") {
+			continue
+		}
+		rest := strings.TrimPrefix(tok, "mcp__")
+		if idx := strings.Index(rest, "__"); idx > 0 && idx+2 < len(rest) {
+			pairs = append(pairs, [2]string{rest[:idx], rest[idx+2:]})
+		}
+	}
+	return pairs
 }
 
 func agySplitCompositeToolLabel(raw string) (srv, tool string) {
@@ -2687,40 +2697,59 @@ func agyToolCallMatchesPreview(subject string, cand agyTrackedCall) bool {
 		}
 	}
 
-	// Enforce paired matching for any unlabelled "server/tool" or "server:tool"
-	// composite tokens on non-label lines: a mismatched pair rejects immediately,
-	// and presence of unlabelled composite pairs forbids stitching server and
-	// tool from separate unrelated lines.
+	// Enforce paired matching for any unlabelled "server/tool", "server:tool",
+	// or "mcp__<server>__<tool>" composite tokens on non-label lines: a
+	// mismatched pair rejects immediately, and presence of any unlabelled
+	// composite pair forbids falling back to whole-body scattered-word stitching.
 	sawCompositePair := false
 	fullBody := strings.Join(bodyLines, "\n")
-	if wantServer != "" {
-		for _, l := range bodyLines {
-			if agyPreviewServerLabelRe.MatchString(l) || agyPreviewToolLabelRe.MatchString(l) {
-				continue
+	matchWantTool := func(tTok string) bool {
+		return tTok == wantTool || (wantRaw != "" && !agyIsGenericMCPWrapper(wantRaw) && tTok == wantRaw)
+	}
+	checkCompositePair := func(sTok, tTok string) bool {
+		if sTok == "" || tTok == "" {
+			return true
+		}
+		sawCompositePair = true
+		if wantServer != "" {
+			if sTok == wantServer && matchWantTool(tTok) {
+				serverMatched = true
+				toolMatched = true
+				return true
 			}
-			if strings.Contains(l, "://") {
-				continue
+			if (matchWantTool(tTok) && sTok != wantServer) || (sTok == wantServer && !matchWantTool(tTok)) {
+				return false
 			}
-			for _, m := range agyCompositeToolPairRe.FindAllStringSubmatch(l, -1) {
-				sTok := agyExactIdent(m[1])
-				tTok := agyExactIdent(m[2])
-				if sTok == "" || tTok == "" {
-					continue
-				}
-				sawCompositePair = true
-				if sTok == wantServer && tTok == wantTool {
-					serverMatched = true
-					toolMatched = true
-					continue
-				}
-				if (tTok == wantTool && sTok != wantServer) || (sTok == wantServer && tTok != wantTool) {
-					return false
-				}
+			return true
+		}
+		if matchWantTool(tTok) {
+			toolMatched = true
+		}
+		return true
+	}
+
+	for _, l := range bodyLines {
+		if agyPreviewServerLabelRe.MatchString(l) || agyPreviewToolLabelRe.MatchString(l) {
+			continue
+		}
+		for _, pair := range agyExtractUnlabelledMCPTokens(l) {
+			if !checkCompositePair(pair[0], pair[1]) {
+				return false
+			}
+		}
+		if strings.Contains(l, "://") {
+			continue
+		}
+		for _, m := range agyCompositeToolPairRe.FindAllStringSubmatch(l, -1) {
+			sTok := agyExactIdent(m[1])
+			tTok := agyExactIdent(m[2])
+			if !checkCompositePair(sTok, tTok) {
+				return false
 			}
 		}
 	}
 
-	if !sawExplicitTool && !sawExplicitServer && sawCompositePair {
+	if sawCompositePair {
 		return toolMatched && serverMatched
 	}
 	if !sawExplicitTool && !toolMatched {

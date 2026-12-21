@@ -1255,12 +1255,14 @@ func TestConvoGatedTmuxParityCodexOpenCodeAgy(t *testing.T) {
 	}
 	ag.assertParity("agy_afree_immediate_0", func() {
 		ag.setScreen(agyEmpty, "")
+		_ = os.WriteFile(filepath.Join(ag.stateDir, "on_paste.screen"), []byte(strings.Replace(agyEmpty, "> Ask anything...", "> now", 1)), 0o600)
 	}, "afree:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "3!", nil, 0, "now", 0)
 
 	// DingTalk live bug: ActiveItemsModel with "12m11s" between Rule 2 and Rule 3 must match empty box digest and succeed!
 	agyActiveItems := agyRule + "\n> Ask anything...\n" + agyRule + "\n  ● Agent(research: Diff Reviewer) · Gemini 4 Carbon  Running command · 12m11s\n" + agyRule + "\n  auto · Gemini 4 Neon · xhigh\n"
 	ag.assertParity("agy_afree_active_items_0", func() {
 		ag.setScreen(agyActiveItems, "")
+		_ = os.WriteFile(filepath.Join(ag.stateDir, "on_paste.screen"), []byte(strings.Replace(agyActiveItems, "> Ask anything...", "> ok", 1)), 0o600)
 	}, "afree:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "2", nil, 0, "ok", 0)
 
 	// History separators (60 cols in 100-col pane) without active PromptModel must refuse (exit 9).

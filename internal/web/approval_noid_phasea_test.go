@@ -265,15 +265,17 @@ except OSError:
 				pane = "w1:p1"
 			}
 			for _, tc := range []struct {
-				name   string
-				comm   string
-				gate   string
-				screen []byte
-				keys   []string
+				name    string
+				comm    string
+				gate    string
+				screen  []byte
+				lenSpec string
+				stdin   string
+				keys    []string
 			}{
-				{"agy_chat", "agy", "afree:" + agyDig, []byte(agyIdle), []string{"Enter"}},
-				{"agy_mode", "agy", "amode", []byte(agyIdle), []string{"BTab"}},
-				{"devin_chat", "devin", "dfree:" + dvDig, devinIdle, []string{"Enter"}},
+				{"agy_chat", "agy", "afree:" + agyDig, []byte(agyIdle), "2", "hi", []string{"Enter"}},
+				{"agy_mode", "agy", "amode", []byte(agyIdle), "keys", "", []string{"BTab"}},
+				{"devin_chat", "devin", "dfree:" + dvDig, devinIdle, "0", "", []string{"Enter"}},
 			} {
 				t.Run(mode+"_"+tc.name, func(t *testing.T) {
 					binDir := t.TempDir()
@@ -326,8 +328,14 @@ except OSError:
 					}
 
 					logFile := filepath.Join(t.TempDir(), "calls.log")
-					screenFile := filepath.Join(t.TempDir(), "screen.txt")
+					screenDir := t.TempDir()
+					screenFile := filepath.Join(screenDir, "screen.txt")
+					pastedFile := filepath.Join(screenDir, "screen_pasted.txt")
 					if err := os.WriteFile(screenFile, tc.screen, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					pastedScreen := strings.Replace(string(tc.screen), "> Type your message or /help", "> hi", 1)
+					if err := os.WriteFile(pastedFile, []byte(pastedScreen), 0o600); err != nil {
 						t.Fatal(err)
 					}
 					ptyTTY, _ := os.Readlink("/proc/" + strconv.Itoa(ptyPID) + "/fd/0")
@@ -340,6 +348,7 @@ case "$*" in
   *"#{pane_tty}"*) printf '%s\n' '` + ptyTTY + `' ;;
   *display-message*) printf '%s\n' '12345 $1 %1' ;;
   *capture-pane*) cat ` + screenFile + ` ;;
+  *paste-buffer*) cp ` + pastedFile + ` ` + screenFile + ` ;;
 esac
 exit 0
 `
@@ -347,6 +356,7 @@ exit 0
 echo "herdr $*" >> ` + logFile + `
 case "$*" in
   *"pane read"*) cat ` + screenFile + `; exit 0 ;;
+  *send-text*) cp ` + pastedFile + ` ` + screenFile + ` ;;
 esac
 exit 0
 `
@@ -356,8 +366,11 @@ exit 0
 					if err := os.WriteFile(filepath.Join(binDir, "herdr"), []byte(herdrStub), 0o755); err != nil {
 						t.Fatal(err)
 					}
-					script := convoGatedWithTmux(tc.gate, mode, "$1", pane, "/tmp/h.sock", int64(ptyPID), startTick, convoNoSession, "0", tc.keys, 0, tmuxTargetID{SessionID: "$1", ServerPID: "12345"})
+					script := convoGatedWithTmux(tc.gate, mode, "$1", pane, "/tmp/h.sock", int64(ptyPID), startTick, convoNoSession, tc.lenSpec, tc.keys, 0, tmuxTargetID{SessionID: "$1", ServerPID: "12345"})
 					cmd := exec.Command("sh", "-c", script)
+					if tc.stdin != "" {
+						cmd.Stdin = strings.NewReader(tc.stdin)
+					}
 					cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin", "HOME=" + t.TempDir(), "TMPDIR=" + t.TempDir()}
 					out, err := cmd.CombinedOutput()
 					if err != nil {

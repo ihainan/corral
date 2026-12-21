@@ -224,13 +224,13 @@ func TestAgyClassFixBgWait10Headers14LineFooterExclusionsAndStableSig(t *testing
 
 	// 4. Non-tool panels MUST be excluded from background wait alerts.
 	excluded := map[string]string{
-		"limit_quota":    "Quota limit reached\nUpgrade to keep going\n› 1. Upgrade\n  2. Dismiss\nEnter confirm · Esc cancel",
-		"limit_credits":  "Out of AI credits\n› 1. Buy credits\n  2. Close\nEnter confirm · Esc cancel",
-		"feedback":       "What went wrong? Select a category\n› 1. Bug\n  2. Slow\nEnter confirm · Esc cancel",
-		"feedback_more":  "Mind telling us more?\n› 1. Submit\n  2. Cancel\nEnter confirm · Esc cancel",
-		"mcp_auth":       "Authenticate MCP server: notion\n› 1. Open browser\n  2. Cancel\nEnter confirm · Esc cancel",
-		"settings_err":   "Could not overwrite the file: settings.json\n› 1. Retry\n  2. Cancel\nEnter confirm · Esc cancel",
-		"unpair":         "⚠ Unpair device workstation\n› 1. Confirm\n  2. Cancel\nEnter confirm · Esc cancel",
+		"limit_quota":   "Quota limit reached\nUpgrade to keep going\n› 1. Upgrade\n  2. Dismiss\nEnter confirm · Esc cancel",
+		"limit_credits": "Out of AI credits\n› 1. Buy credits\n  2. Close\nEnter confirm · Esc cancel",
+		"feedback":      "What went wrong? Select a category\n› 1. Bug\n  2. Slow\nEnter confirm · Esc cancel",
+		"feedback_more": "Mind telling us more?\n› 1. Submit\n  2. Cancel\nEnter confirm · Esc cancel",
+		"mcp_auth":      "Authenticate MCP server: notion\n› 1. Open browser\n  2. Cancel\nEnter confirm · Esc cancel",
+		"settings_err":  "Could not overwrite the file: settings.json\n› 1. Retry\n  2. Cancel\nEnter confirm · Esc cancel",
+		"unpair":        "⚠ Unpair device workstation\n› 1. Confirm\n  2. Cancel\nEnter confirm · Esc cancel",
 		"btw_dismiss":   "Quick answer\nPress Enter/Esc to dismiss",
 		"subagent_view": "Trajectory — Researcher (8 steps)\n  1. Read main.go\nRead-only trajectory view · use /bots to return",
 		"subagent_embedded_approval": strings.Join([]string{
@@ -631,23 +631,23 @@ esac
 }
 
 // TestTmuxAgyDBOnly429ConflictProbeReusesProcLog verifies P1-5:
-// 1. When JSONL ends in USER_INPUT ("working") while the live tmux screen
-//    returns to an idle PromptModel box (DB-only 429 error), tmuxSessionTracker
-//    converges from Working -> Done/Idle and emits a throttled agyErrProbe
-//    carrying tmux's verified proc.log + sid.
-// 2. Server.agyTurnOutcomeForPaneWithLog directly reuses that proc.log + sid
-//    WITHOUT requiring any open chat tab (s.convos) or herdr lineage.
+//  1. When JSONL ends in USER_INPUT ("working") while the live tmux screen
+//     returns to an idle PromptModel box (DB-only 429 error), tmuxSessionTracker
+//     converges from Working -> Done/Idle and emits a throttled agyErrProbe
+//     carrying tmux's verified proc.log + sid.
+//  2. Server.agyTurnOutcomeForPaneWithLog directly reuses that proc.log + sid
+//     WITHOUT requiring any open chat tab (s.convos) or herdr lineage.
 func TestTmuxAgyDBOnly429ConflictProbeReusesProcLog(t *testing.T) {
 	sid := "42904290-4290-4429-8429-429042904290"
 	logPath := "/home/dev/.gemini/antigravity-cli/brain/" + sid + "/.system_generated/logs/transcript_full.jsonl"
 	now := time.Now()
 	proc := &convoProc{
-		agent: "agy",
-		pid:   8801,
-		start: 123456,
-		sid:   sid,
-		log:   logPath,
-		fg:    true,
+		agent:   "agy",
+		pid:     8801,
+		start:   123456,
+		sid:     sid,
+		log:     logPath,
+		fg:      true,
 		fgKnown: true,
 	}
 
