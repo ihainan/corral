@@ -49,7 +49,7 @@ func encodeTestAgyErrorPayload(msg string) []byte {
 		return append(out, b...)
 	}
 	pbInt := func(fieldNum uint64, v uint64) []byte {
-		out := pbVarint((fieldNum << 3) | 0)
+		out := pbVarint(fieldNum << 3)
 		return append(out, pbVarint(v)...)
 	}
 	inner := append(pbBytes(1, []byte(msg)), pbInt(7, 429)...)
