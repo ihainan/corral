@@ -878,9 +878,12 @@ function isJsonOmitted(v: unknown): boolean {
   return v === undefined || typeof v === 'function' || typeof v === 'symbol'
 }
 
-// Zero-allocation structural equality matching JSON.stringify(a) === JSON.stringify(b)
-// semantics on JSON data structures (primitives, arrays, plain objects, null,
-// object properties with undefined values omitted, NaN/Infinity treated as null).
+// Zero-allocation structural equality for JSON data structures (primitives,
+// arrays, plain objects, null, object properties with omitted values such as
+// undefined/function/symbol ignored, and NaN/Infinity treated as null).
+// Unlike byte-for-byte JSON.stringify comparison, object key comparison is
+// property-order-independent, matching JSON value equivalence for polling
+// arrays and metadata payloads.
 export function sameJsonValue(a: unknown, b: unknown): boolean {
   if (a === b) return true
   if (typeof a === 'number' && !Number.isFinite(a)) a = null

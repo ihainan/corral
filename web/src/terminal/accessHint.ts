@@ -644,9 +644,11 @@ export function applySessionFallbackMeta<T extends PlainHintSession & { mux_sess
 
 export interface SessionInfoGuard {
   beginFetch(): number
+  currentSeq(): number
+  canAcceptFetch(seq: number): boolean
   acceptFetch(seq: number): boolean
   applyFallback(): number
-  invalidate(): void
+  invalidate(upToSeq?: number): void
 }
 
 // Sequence guard for session metadata queries. A response is accepted when
@@ -658,12 +660,18 @@ export interface SessionInfoGuard {
 // response, so call it once per response.
 export function createSessionInfoGuard(): SessionInfoGuard {
   let latest = 0 // last sequence handed out
-  let cut = 0 // responses at or below this were sent before a fallback
+  let cut = 0 // responses at or below this were sent before a fallback/invalidation
   let applied = 0 // last sequence whose response was applied
   return {
     beginFetch() {
       latest += 1
       return latest
+    },
+    currentSeq() {
+      return latest
+    },
+    canAcceptFetch(seq: number) {
+      return seq > cut && seq > applied
     },
     acceptFetch(seq: number) {
       if (seq <= cut || seq <= applied) return false
@@ -674,8 +682,121 @@ export function createSessionInfoGuard(): SessionInfoGuard {
       cut = latest
       return cut
     },
-    invalidate() {
-      cut = latest
+    invalidate(upToSeq?: number) {
+      const target = upToSeq === undefined ? latest : Math.min(latest, upToSeq)
+      if (target > cut) cut = target
+    },
+  }
+}
+
+export interface LiveTmuxSnapshot<M> {
+  fresh: boolean
+  meta: M | null
+}
+
+export interface TerminalInfoCoordinator<T extends { meta?: M }, M = unknown> {
+  beginFetch(): number
+  currentFetchSeq(): number
+  canAcceptFetch(seq: number): boolean
+  acceptWatchFetch(seq: number): boolean
+  invalidate(upToSeq?: number): void
+  resetForSession(reqSeq: number): void
+  onRenamed(reqSeq: number, upToFetchSeq?: number): void
+  onFallback(reqSeq: number): void
+  onTmuxMeta(reqSeq: number): void
+  acceptLoadInfo(
+    seq: number,
+    reqId: number,
+    noteAccepted: boolean,
+    session: T | undefined,
+    liveTmux?: LiveTmuxSnapshot<M>,
+  ): T | null
+  acceptSharedFeed(
+    reqId: number,
+    session: T | undefined,
+    liveTmux?: LiveTmuxSnapshot<M>,
+  ): T | null
+  state(): {
+    minFeedReqId: number
+    tmuxMetaReqId: number
+    lastFeedSession: T | null
+  }
+}
+
+// Unified pure state coordinator for Terminal.tsx session metadata updates.
+// Coordinates loadInfo(), shared useSessionsFeed snapshots, optimistic local
+// renames, plain-shell fallbacks, and live WebSocket tmux summaries so:
+// - Stale in-flight loadInfo() responses rejected by noteSessions() or
+//   predating a local rename/fallback never overwrite state or reconnect cache.
+// - Unchanged session object references emitted by unrelated session pushes
+//   are skipped without re-applying older metadata.
+// - /api/sessions responses started before or concurrently with a live WS tmux
+//   summary preserve the live tmux pane summary instead of rolling it back.
+export function createTerminalInfoCoordinator<T extends { meta?: M }, M = unknown>(
+  initialReqSeq = 0,
+): TerminalInfoCoordinator<T, M> {
+  const guard = createSessionInfoGuard()
+  let minFeedReqId = initialReqSeq
+  let tmuxMetaReqId = 0
+  let lastFeedSession: T | null = null
+
+  function mergeTmux(session: T, reqId: number, liveTmux?: LiveTmuxSnapshot<M>): T {
+    if (liveTmux && liveTmux.fresh && liveTmux.meta && reqId <= tmuxMetaReqId) {
+      return { ...session, meta: liveTmux.meta }
+    }
+    return session
+  }
+
+  return {
+    beginFetch() {
+      return guard.beginFetch()
+    },
+    currentFetchSeq() {
+      return guard.currentSeq()
+    },
+    canAcceptFetch(seq: number) {
+      return guard.canAcceptFetch(seq)
+    },
+    acceptWatchFetch(seq: number) {
+      return guard.acceptFetch(seq)
+    },
+    invalidate(upToSeq?: number) {
+      guard.invalidate(upToSeq)
+    },
+    resetForSession(reqSeq: number) {
+      minFeedReqId = reqSeq
+      guard.invalidate()
+      tmuxMetaReqId = 0
+      lastFeedSession = null
+    },
+    onRenamed(reqSeq: number, upToFetchSeq?: number) {
+      if (reqSeq > minFeedReqId) minFeedReqId = reqSeq
+      guard.invalidate(upToFetchSeq)
+      lastFeedSession = null
+    },
+    onFallback(reqSeq: number) {
+      if (reqSeq > minFeedReqId) minFeedReqId = reqSeq
+      guard.applyFallback()
+      tmuxMetaReqId = 0
+      lastFeedSession = null
+    },
+    onTmuxMeta(reqSeq: number) {
+      if (reqSeq > tmuxMetaReqId) tmuxMetaReqId = reqSeq
+    },
+    acceptLoadInfo(seq, reqId, noteAccepted, session, liveTmux) {
+      if (!noteAccepted || reqId <= minFeedReqId) return null
+      if (!guard.acceptFetch(seq)) return null
+      if (!session) return null
+      return mergeTmux(session, reqId, liveTmux)
+    },
+    acceptSharedFeed(reqId, session, liveTmux) {
+      if (!session || reqId <= minFeedReqId) return null
+      if (session === lastFeedSession) return null
+      lastFeedSession = session
+      return mergeTmux(session, reqId, liveTmux)
+    },
+    state() {
+      return { minFeedReqId, tmuxMetaReqId, lastFeedSession }
     },
   }
 }
