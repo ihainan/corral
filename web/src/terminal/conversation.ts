@@ -515,6 +515,7 @@ interface Kept {
   gen: number
   rev: number
   at: number // (ms) when it was kept
+  entries: ConvoEntry[] // full entries, oldest first (kept sorted incrementally)
   tail: ConvoEntry[] // its last entries, oldest first (see keptEntries)
   byseq: Map<number, ConvoEntry>
   a: Omit<Answer, 'entries' | 'gen' | 'rev' | 'reset' | 'more'>
@@ -633,6 +634,7 @@ function remember(
   key: string,
   gen: number,
   rev: number,
+  entries: ConvoEntry[],
   byseq: Map<number, ConvoEntry>,
   a: Answer,
   snap?: { gen: number; paneTitle: string },
@@ -640,11 +642,10 @@ function remember(
   const { entries: _e, gen: _g, rev: _r, reset: _x, more: _m, ...facts } = a
   const prev = kept.get(key)
   kept.delete(key) // (the latest last: the map keeps its order of use)
-  // (Sorted once here: full log for workingSince, tail for glance/asking.)
-  const allEntries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
-  const tail = allEntries.slice(-TAIL)
+  // `entries` is already maintained in ascending `seq` order by mergeConvoEntries.
+  const tail = entries.slice(-TAIL)
   const at = Date.now()
-  const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, allEntries, tail, facts, prev, pendingRenames.get(key))
+  const built = buildKeptSummary(at, snap?.gen, snap?.paneTitle, entries, tail, facts, prev, pendingRenames.get(key))
   if (built.summary.title && built.summary.bind?.session) {
     persistAgentTitle(built.summary.bind.session, built.summary.title)
   }
@@ -654,6 +655,7 @@ function remember(
     gen,
     rev,
     at,
+    entries,
     tail,
     byseq,
     a: facts,
@@ -721,11 +723,11 @@ export async function prefetchConversation(sessionId: string, pane: string | und
   const snapAfter = currentHerdrSnapshot(sessionId, pane)
   if (!shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)) return false
   if (!a.available) {
-    remember(key, a.gen, 0, new Map(), a, snapBefore)
+    remember(key, a.gen, 0, [], new Map(), a, snapBefore)
     return true
   }
-  const entries = a.entries.slice(-MAX)
-  remember(key, a.gen, a.rev, new Map(entries.map((e) => [e.seq, e])), a, snapBefore)
+  const merged = mergeConvoEntries([], new Map(), a.entries, true, MAX)
+  remember(key, a.gen, a.rev, merged.entries, merged.byseq, a, snapBefore)
   return true
 }
 
@@ -747,8 +749,8 @@ export async function conversationReadable(sessionId: string, pane: string | und
   if (!kept.has(key)) {
     const snapAfter = currentHerdrSnapshot(sessionId, pane)
     if (shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)) {
-      const entries = a.available ? a.entries.slice(-MAX) : []
-      remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, snapBefore)
+      const merged = a.available ? mergeConvoEntries([], new Map(), a.entries, true, MAX) : { entries: [] as ConvoEntry[], byseq: new Map<number, ConvoEntry>() }
+      remember(key, a.gen, a.available ? a.rev : 0, merged.entries, merged.byseq, a, snapBefore)
     }
   }
   return a.available
@@ -784,10 +786,11 @@ export async function fetchConversationBind(
     timeoutMs: 25000,
   })
   if (authGen() !== account) throw new ApiError(0, 'aborted', 'signed out meanwhile')
-  const entries = a.available ? a.entries.slice(-MAX) : []
+  const merged = a.available ? mergeConvoEntries([], new Map(), a.entries, true, MAX) : { entries: [] as ConvoEntry[], byseq: new Map<number, ConvoEntry>() }
+  const entries = merged.entries
   const snapAfter = currentHerdrSnapshot(sessionId, pane)
   if (shouldKeepReadForSidebar(snapBefore?.gen, snapAfter?.gen)) {
-    remember(key, a.gen, a.available ? a.rev : 0, new Map(entries.map((e) => [e.seq, e])), a, snapBefore)
+    remember(key, a.gen, a.available ? a.rev : 0, merged.entries, merged.byseq, a, snapBefore)
   }
   const last = entries.length ? entries[entries.length - 1] : undefined
   return {
@@ -871,15 +874,144 @@ export function forgetConversations() {
   notifyKept()
 }
 
+function isJsonOmitted(v: unknown): boolean {
+  return v === undefined || typeof v === 'function' || typeof v === 'symbol'
+}
+
+// Zero-allocation structural equality matching JSON.stringify(a) === JSON.stringify(b)
+// semantics on JSON data structures (primitives, arrays, plain objects, null,
+// object properties with undefined values omitted, NaN/Infinity treated as null).
+export function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a === 'number' && !Number.isFinite(a)) a = null
+  if (typeof b === 'number' && !Number.isFinite(b)) b = null
+  if (a === b) return true
+  if (isJsonOmitted(a) && isJsonOmitted(b)) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      const av = isJsonOmitted(a[i]) ? null : a[i]
+      const bv = isJsonOmitted(b[i]) ? null : b[i]
+      if (!sameJsonValue(av, bv)) return false
+    }
+    return true
+  }
+
+  const ao = a as Record<string, unknown>
+  const bo = b as Record<string, unknown>
+  let aCount = 0
+  for (const k in ao) {
+    if (!Object.prototype.hasOwnProperty.call(ao, k)) continue
+    const av = ao[k]
+    if (isJsonOmitted(av)) continue
+    aCount++
+    if (!Object.prototype.hasOwnProperty.call(bo, k)) return false
+    const bv = bo[k]
+    if (isJsonOmitted(bv)) return false
+    if (!sameJsonValue(av, bv)) return false
+  }
+  let bCount = 0
+  for (const k in bo) {
+    if (!Object.prototype.hasOwnProperty.call(bo, k)) continue
+    if (isJsonOmitted(bo[k])) continue
+    bCount++
+  }
+  return aCount === bCount
+}
+
 const sameBind = (a?: ConvoBind, b?: ConvoBind) =>
   a === b || (!!a && !!b && a.pane === b.pane && a.terminal_id === b.terminal_id && a.pid === b.pid && a.start === b.start && a.session === b.session && a.session_name === b.session_name && a.title === b.title && a.agent === b.agent && a.via === b.via && a.auth === b.auth)
 
 const sameMeta = (a?: ConvoMeta, b?: ConvoMeta) =>
-  a === b || (!!a && !!b && a.model === b.model && a.model_source === b.model_source && a.mode === b.mode && a.collab === b.collab && a.approvals_reviewer === b.approvals_reviewer && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && JSON.stringify(a.cost) === JSON.stringify(b.cost) && JSON.stringify(a.quota) === JSON.stringify(b.quota) && JSON.stringify(a.answer) === JSON.stringify(b.answer) && a.turn_out === b.turn_out)
+  a === b || (!!a && !!b && a.model === b.model && a.model_source === b.model_source && a.mode === b.mode && a.collab === b.collab && a.approvals_reviewer === b.approvals_reviewer && a.effort === b.effort && a.branch === b.branch && a.forked === b.forked && a.history_partial === b.history_partial && a.context === b.context && a.window === b.window && a.window_by === b.window_by && sameJsonValue(a.cost, b.cost) && sameJsonValue(a.quota, b.quota) && sameJsonValue(a.answer, b.answer) && a.turn_out === b.turn_out)
 
 const POLL = 2000
 const RETRY = 5000
 const MAX = 6000 // (entries kept, as the gateway keeps at most)
+
+// Incrementally merge incoming conversation entries into an already-sorted array
+// + seq index map, avoiding full O(N log N) copies/sorts on streaming tail
+// appends and in-place updates while keeping exact seq ordering and max windowing.
+export function mergeConvoEntries(
+  prevSorted: readonly ConvoEntry[],
+  byseq: Map<number, ConvoEntry>,
+  incoming: readonly ConvoEntry[],
+  fresh: boolean,
+  max = MAX,
+): { entries: ConvoEntry[]; byseq: Map<number, ConvoEntry> } {
+  const limit = Math.max(0, max)
+  if (fresh) {
+    const nextMap = new Map<number, ConvoEntry>()
+    let strictlyInc = true
+    let prevSeq = -Infinity
+    for (let i = 0; i < incoming.length; i++) {
+      const e = incoming[i]
+      if (!(e.seq > prevSeq)) strictlyInc = false
+      prevSeq = e.seq
+      nextMap.set(e.seq, e)
+    }
+    let next = strictlyInc ? incoming.slice() : [...nextMap.values()].sort((x, y) => x.seq - y.seq)
+    if (next.length > limit) {
+      const drop = next.length - limit
+      for (let i = 0; i < drop; i++) nextMap.delete(next[i].seq)
+      next = next.slice(drop)
+    }
+    return { entries: next, byseq: nextMap }
+  }
+
+  if (incoming.length === 0) {
+    return { entries: prevSorted as ConvoEntry[], byseq }
+  }
+
+  let next = prevSorted.slice()
+  let needSort = false
+  for (let i = 0; i < incoming.length; i++) {
+    const e = incoming[i]
+    if (needSort) {
+      byseq.set(e.seq, e)
+      continue
+    }
+    const len = next.length
+    if (len === 0 || e.seq > next[len - 1].seq) {
+      next.push(e)
+      byseq.set(e.seq, e)
+    } else if (e.seq === next[len - 1].seq) {
+      next[len - 1] = e
+      byseq.set(e.seq, e)
+    } else if (byseq.has(e.seq)) {
+      let lo = 0
+      let hi = len - 1
+      let idx = -1
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1
+        const midSeq = next[mid].seq
+        if (midSeq === e.seq) {
+          idx = mid
+          break
+        }
+        if (midSeq < e.seq) lo = mid + 1
+        else hi = mid - 1
+      }
+      byseq.set(e.seq, e)
+      if (idx >= 0) next[idx] = e
+      else needSort = true
+    } else {
+      byseq.set(e.seq, e)
+      needSort = true
+    }
+  }
+  if (needSort) {
+    next = [...byseq.values()].sort((x, y) => x.seq - y.seq)
+  }
+  if (next.length > limit) {
+    const drop = next.length - limit
+    for (let i = 0; i < drop; i++) byseq.delete(next[i].seq)
+    next = next.slice(drop)
+  }
+  return { entries: next, byseq }
+}
 
 function nextPermRequests(
   prev: ConvoPermissionRequest[] | undefined,
@@ -920,7 +1052,7 @@ function convoFromKept(key: string, was: Kept): Convo {
     )
     return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, queued: k.queued?.length ? k.queued : undefined, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: permOut, okAt: was.at, changedAt: was.at }
   }
-  const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
+  const entries = was.entries
   const older = !!k.older || entries.length === MAX
   const freshPeers = now - was.at <= 10 * 60 * 1000 ? nextConvoPeers(undefined, k.peers) : undefined
   // Only foreground agent_status === 'busy' counts as agent running; independent
@@ -996,6 +1128,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
     let gen = 0
     let rev = 0
     let byseq = new Map<number, ConvoEntry>()
+    let entriesArr: ConvoEntry[] = []
     let again = false // (asked for while one was on its way: once it is answered)
     let againSrc: ConvoRequestSource = 'other'
     let nextWaiters: Array<() => void> = []
@@ -1098,13 +1231,14 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           gen = a.gen
           rev = 0
           byseq = new Map()
+          entriesArr = []
           lastActive = false
           lastMore = false
           lastLocating = a.reason === 'locating'
           next = convoNonePollDelay(a.reason, covered, POLL, CONVO_POLL_COVERED)
           setConvo((c) => {
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
-            const queued = a.queued?.length ? (JSON.stringify(a.queued) === JSON.stringify(c.queued) ? c.queued : a.queued) : undefined
+            const queued = a.queued?.length ? (sameJsonValue(a.queued, c.queued) ? c.queued : a.queued) : undefined
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
             const permOut = resolveActivePermissionOutcome(
@@ -1121,39 +1255,36 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
               ? c
               : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, queued, agentStatus: a.agent_status, waitingFor: a.waiting_for, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, okAt: now, changedAt: now, defaultChanged: a.default_changed }
           })
-          if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
+          if (keepForSidebar) remember(key, gen, rev, entriesArr, byseq, a, snapBefore)
         } else {
           const fresh = a.reset || a.gen !== gen
           // (Answered, or another reading: asked of that no more. Asked of a
           // reading before this one, though it is still this gen: that too.)
           if (asksOlder || fresh || (wantOlder.current !== null && wantOlder.current !== a.gen)) wantOlder.current = null
-          if (fresh) byseq = new Map()
           gen = a.gen
           rev = a.rev
-          for (const e of a.entries) byseq.set(e.seq, e)
           const changed = fresh || a.entries.length > 0
           let entries: ConvoEntry[] | null = null
           if (changed) {
-            entries = [...byseq.values()].sort((x, y) => x.seq - y.seq)
-            if (entries.length > MAX) {
-              entries = entries.slice(-MAX)
-              byseq = new Map(entries.map((e) => [e.seq, e]))
-            }
+            const merged = mergeConvoEntries(entriesArr, byseq, a.entries, fresh, MAX)
+            entriesArr = merged.entries
+            byseq = merged.byseq
+            entries = entriesArr
           }
           // Nothing new: the same state (no rendering), unless its facts changed.
           setConvo((c) => {
             const older = !!a.older || (entries ?? c.entries).length === MAX
             const olderCut = older && (!!a.older_cut || (entries ?? c.entries).length === MAX)
             const loadingOlder = wantOlder.current !== null
-            const tasks = a.tasks?.length ? (JSON.stringify(a.tasks) === JSON.stringify(c.tasks) ? c.tasks : a.tasks) : undefined
+            const tasks = a.tasks?.length ? (sameJsonValue(a.tasks, c.tasks) ? c.tasks : a.tasks) : undefined
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
-            const queued = a.queued?.length ? (JSON.stringify(a.queued) === JSON.stringify(c.queued) ? c.queued : a.queued) : undefined
-            const running = a.running?.length ? (JSON.stringify(a.running) === JSON.stringify(c.running) ? c.running : a.running) : undefined
-            const endedCmds = a.ended_cmds?.length ? (JSON.stringify(a.ended_cmds) === JSON.stringify(c.endedCmds) ? c.endedCmds : a.ended_cmds) : undefined
+            const queued = a.queued?.length ? (sameJsonValue(a.queued, c.queued) ? c.queued : a.queued) : undefined
+            const running = a.running?.length ? (sameJsonValue(a.running, c.running) ? c.running : a.running) : undefined
+            const endedCmds = a.ended_cmds?.length ? (sameJsonValue(a.ended_cmds, c.endedCmds) ? c.endedCmds : a.ended_cmds) : undefined
             const told = a.quiet_ms !== undefined ? now - a.quiet_ms : undefined
             const fresh = cmdsOf(a)
-            const bgCmds = fresh && JSON.stringify(fresh) === JSON.stringify(c.bgCmds) ? c.bgCmds : fresh
-            const bgAgents = a.bg_agent_list?.length ? (JSON.stringify(a.bg_agent_list) === JSON.stringify(c.bgAgents) ? c.bgAgents : a.bg_agent_list) : undefined
+            const bgCmds = fresh && sameJsonValue(fresh, c.bgCmds) ? c.bgCmds : fresh
+            const bgAgents = a.bg_agent_list?.length ? (sameJsonValue(a.bg_agent_list, c.bgAgents) ? c.bgAgents : a.bg_agent_list) : undefined
             const peers = nextConvoPeers(c.peers, a.peers)
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
@@ -1172,7 +1303,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
             if (!entries && c.of === key && c.status === 'ready' && c.quietAt === quietAt && c.gen === a.gen && c.older === older && c.olderCut === olderCut && c.loadingOlder === loadingOlder && sameBind(c.bind, a.bind) && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.bgCmds === bgCmds && c.bgAgents === bgAgents && c.title === a.title && c.tasks === tasks && c.meta === meta && c.queued === queued && c.running === running && c.endedCmds === endedCmds && c.peers === peers && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut && !c.failing && c.defaultChanged === a.default_changed) return c
             return { ...initial(key), status: 'ready', entries: entries ?? c.entries, older, olderCut, loadingOlder, gen: a.gen, bind: a.bind, agentStatus: a.agent_status, waitingFor: a.waiting_for, bgCmds, bgAgents, quietAt, title: a.title || undefined, tasks, meta, queued, running, endedCmds, peers, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, failing: false, okAt: now, changedAt: entries ? now : c.changedAt, of: key, defaultChanged: a.default_changed }
           })
-          if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
+          if (keepForSidebar) remember(key, gen, rev, entriesArr, byseq, a, snapBefore)
           lastActive = a.entries.length > 0 && !fresh
           lastMore = !!a.more
           lastLocating = false
@@ -1244,7 +1375,9 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
       if (was) {
         gen = was.gen
         rev = was.rev
-        byseq = new Map(was.byseq)
+        entriesArr = was.entries
+        byseq = new Map()
+        for (let i = 0; i < was.entries.length; i++) byseq.set(was.entries[i].seq, was.entries[i])
         lastOk.current = was.at
         if (hydratedRef.current && hydratedRef.current.key === key && hydratedRef.current.kept === was) {
           hydratedRef.current = null
@@ -1257,6 +1390,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
         gen = 0
         rev = 0
         byseq = new Map()
+        entriesArr = []
         lastOk.current = 0
         setConvo(initial(key))
       }

@@ -68,7 +68,8 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { beginSessionsFetch, countSummaryAgents, noteSessions, paneName, readAt, sessionAgents, waitingAgents } from '../terminal/agents'
+import { beginSessionsFetch, countSummaryAgents, currentSessionsReqSeq, noteSessions, paneName, readAt, sessionAgents, useSessionsFeed, waitingAgents } from '../terminal/agents'
+import { sameJsonValue } from '../terminal/conversation'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
 import { screenReaderOn, useScreenReader } from '../terminal/screenReader'
@@ -695,6 +696,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // notice, while slow responses that overlap the next poll still apply.
   const infoGuardRef = useRef<SessionInfoGuard | null>(null)
   if (!infoGuardRef.current) infoGuardRef.current = createSessionInfoGuard()
+  const minFeedReqIdRef = useRef(currentSessionsReqSeq())
   const loadInfo = useCallback(() => {
     const guard = infoGuardRef.current!
     const seq = guard.beginFetch()
@@ -734,33 +736,84 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       .catch(() => {})
   }, [id, watch])
   useEffect(() => {
+    minFeedReqIdRef.current = currentSessionsReqSeq()
+  }, [id])
+  useEffect(() => {
     loadInfo()
     return () => infoGuardRef.current?.invalidate()
   }, [loadInfo])
-  const loadInfoRef = useRef(loadInfo)
-  loadInfoRef.current = loadInfo
-  // Kept current: a recording stops at its size limit, and others start or
-  // stop watching; the status says both.
   useEffect(() => {
+    if (!watch || !active) return
     const t = setInterval(() => document.visibilityState === 'visible' && loadInfo(), 30000)
     return () => clearInterval(t)
-  }, [loadInfo])
+  }, [watch, active, loadInfo])
+  const loadInfoRef = useRef(loadInfo)
+  loadInfoRef.current = loadInfo
+  // Share the global /api/sessions feed instead of running an independent 30s
+  // timer per mounted terminal tab (including hidden background tabs).
+  const sharedFeed = useSessionsFeed(active && !watch, 30000)
+  useEffect(() => {
+    if (watch || !sharedFeed.sessions || sharedFeed.reqId <= minFeedReqIdRef.current) return
+    const s = sharedFeed.sessions.find((x) => x.id === id)
+    if (!s) return
+    const hostVal = String(s.host_id)
+    if (local.get('corral.sessHost.' + id) !== hostVal) local.set('corral.sessHost.' + id, hostVal)
+    const c = choiceOf(s)
+    if (c) {
+      const openVal = JSON.stringify(c)
+      if (local.get('corral.sessOpen.' + id) !== openVal) local.set('corral.sessOpen.' + id, openVal)
+    }
+    setInfo((cur) => {
+      if (
+        cur &&
+        (cur === s ||
+          (cur.id === s.id &&
+            cur.host_id === s.host_id &&
+            cur.host_name === s.host_name &&
+            cur.state === s.state &&
+            cur.created_at === s.created_at &&
+            cur.viewers === s.viewers &&
+            cur.title === s.title &&
+            cur.recording === s.recording &&
+            cur.watching === s.watching &&
+            cur.persistence === s.persistence &&
+            cur.mux_session === s.mux_session &&
+            cur.tmux_session_id === s.tmux_session_id &&
+            cur.tmux_socket === s.tmux_socket &&
+            cur.no_mux === s.no_mux &&
+            cur.display_name === s.display_name &&
+            cur.tmux_prefix === s.tmux_prefix &&
+            cur.reason === s.reason &&
+            cur.reason_code === s.reason_code &&
+            cur.reconnect_attempt === s.reconnect_attempt &&
+            cur.next_retry_at === s.next_retry_at &&
+            sameJsonValue(cur.meta, s.meta)))
+      ) {
+        return cur
+      }
+      return s
+    })
+  }, [sharedFeed.sessions, sharedFeed.reqId, id, watch])
   // Sync local session info immediately when renamed from tab menu or terminal menu.
   useEffect(() => {
     if (watch) return
+    const matchesRenamed = (cur: SessionInfo, d: SessionRenamedPayload) =>
+      cur.id === d.id ||
+      matchesRenamedTmuxSession(cur, d) ||
+      (d.persistence === 'herdr' &&
+        cur.host_id === d.host_id &&
+        cur.persistence === 'herdr' &&
+        ((cur.mux_session ?? '') === 'default' ? '' : (cur.mux_session ?? '')) === (d.oldMuxSession === 'default' ? '' : d.oldMuxSession))
     const onRenamed = (e: Event) => {
       const d = (e as CustomEvent<SessionRenamedPayload>).detail
       if (!d) return
+      const reqSeq = currentSessionsReqSeq()
+      if (infoRef.current && matchesRenamed(infoRef.current, d)) {
+        minFeedReqIdRef.current = Math.max(minFeedReqIdRef.current, reqSeq)
+      }
       setInfo((cur) => {
-        if (!cur) return cur
-        const match =
-          cur.id === d.id ||
-          matchesRenamedTmuxSession(cur, d) ||
-          (d.persistence === 'herdr' &&
-            cur.host_id === d.host_id &&
-            cur.persistence === 'herdr' &&
-            ((cur.mux_session ?? '') === 'default' ? '' : (cur.mux_session ?? '')) === (d.oldMuxSession === 'default' ? '' : d.oldMuxSession))
-        if (!match) return cur
+        if (!cur || !matchesRenamed(cur, d)) return cur
+        minFeedReqIdRef.current = Math.max(minFeedReqIdRef.current, reqSeq)
         const next: SessionInfo = {
           ...cur,
           mux_session: d.persistence === 'tmux' ? d.newMuxSession : cur.mux_session,
@@ -1315,6 +1368,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       onMeta: (m) => {
         if (watch) return // herdr / session meta belongs to the owner
         if (isSessionFallbackMeta(m)) {
+          minFeedReqIdRef.current = currentSessionsReqSeq()
           infoGuardRef.current?.applyFallback()
           herdrRef.current = null
           herdrFreshRef.current = false
