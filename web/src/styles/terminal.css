@@ -2380,30 +2380,23 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 .convo-lines { flex: none; display: inline-flex; gap: 6px; font-family: var(--font-mono); font-size: var(--fs-sub); line-height: var(--lh-sub); }
 .convo-lines-add { color: var(--term-ok-text); }
 .convo-lines-del { color: var(--term-danger-text); }
-/* A band of light crosses the words of what runs, left to right, then a
-   pause: the image is 2.5 lines wide, the band in its middle fifth, so at
-   either end of the sweep it is off the line. In 30 steps rather than every
-   frame, and only while it can be seen (useRunWhileSeen sets data-run):
-   measured 11-13, 480 paints in 5 s every frame, 160 stepped, and as many
-   with the line out of view as in it. */
+/* Compositor-only opacity pulse for live running text (zero main-thread text
+   repaints; paused when out of view via useRunWhileSeen's data-run attribute
+   and when inside an inactive tab). */
 .convo-shimmer {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  background: linear-gradient(90deg, var(--term-fg-2) 0% 38%, var(--term-accent-text) 50%, var(--term-fg-2) 62% 100%) 100% 0 / 250% 100% no-repeat;
-  -webkit-background-clip: text; background-clip: text; color: transparent; animation: convo-shimmer 2.2s steps(30) infinite; animation-play-state: paused;
+  color: var(--term-fg); background: none; animation: convo-pulse 1.2s ease-in-out infinite alternate; animation-play-state: paused;
 }
-.convo-shimmer[data-run] { animation-play-state: running; }
-/* (11-15: the band was grey to black, barely seen on a word as short as
-   "Working": now the accent, and the line's mark breathes with it — while
-   the band runs only, so no more paints than it.) */
+.convo-shimmer[data-run] { animation-play-state: running; will-change: opacity; }
+/* (11-15: the line's mark breathes with the live status while in view.) */
 .convo-work-head.is-live .convo-step-ic, .convo-step-head.is-live .convo-step-ic { color: var(--term-accent-text); }
 .convo-work-head.is-live:has(.convo-shimmer[data-run]) .convo-step-ic, .convo-step-head.is-live:has(.convo-shimmer[data-run]) .convo-step-ic { animation: convo-breathe 1.1s ease-in-out infinite alternate; }
 .term-root.inactive .convo-work-head.is-live .convo-step-ic, .term-root.inactive .convo-step-head.is-live .convo-step-ic { animation-play-state: paused; }
 @keyframes convo-breathe { from { opacity: 1; } to { opacity: 0.3; } }
 /* (A tab of the page sent to the back is hidden, not out of view: no observer says so.) */
 .term-root.inactive .convo-shimmer { animation-play-state: paused !important; }
-@keyframes convo-shimmer { 0% { background-position: 100% 0; } 75%, 100% { background-position: 0% 0; } }
-/* (Less motion asked for: no band moving, the words dim and come back in place.) */
-@keyframes convo-pulse { from { opacity: 1; } to { opacity: 0.45; } }
+/* (Compositor-only opacity pulse: words dim and return in place without repaints.) */
+@keyframes convo-pulse { from { opacity: 1; } to { opacity: 0.63; } }
 .convo-live-time { flex: none; color: var(--term-fg-way); font-size: var(--fs-note); line-height: var(--lh-note); font-variant-numeric: tabular-nums; }
 .convo-spin {
   display: inline-block; width: 11px; height: 11px; margin-right: 6px; vertical-align: -1px; border-radius: 50%;
@@ -2412,7 +2405,7 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
 @keyframes convo-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
   /* (Kept against app.css's stop to all animation: a fade in place moves nothing, and without it nothing says it runs.) */
-  .convo-shimmer { animation: convo-pulse 1.2s ease-in-out infinite alternate !important; background: none; color: var(--term-fg-2); }
+  .convo-shimmer { animation: convo-pulse 1.2s ease-in-out infinite alternate !important; background: none; color: var(--term-fg); }
   .convo-shimmer:not([data-run]) { animation-play-state: paused !important; }
   .convo-spin { animation: none; }
   .convo-chev-box, .convo-chev-box > .convo-chev { transition: none; }

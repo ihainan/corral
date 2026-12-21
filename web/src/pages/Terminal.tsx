@@ -68,7 +68,8 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { beginSessionsFetch, countSummaryAgents, noteSessions, paneName, readAt, sessionAgents, waitingAgents } from '../terminal/agents'
+import { beginSessionsFetch, countSummaryAgents, currentSessionsReqSeq, noteSessions, paneName, readAt, readSessionsNow, sessionAgents, useSessionsFeed, waitingAgents } from '../terminal/agents'
+import { sameJsonValue } from '../terminal/conversation'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
 import { screenReaderOn, useScreenReader } from '../terminal/screenReader'
@@ -81,7 +82,7 @@ import { CorraldStatusBarItem } from '../components/CorraldStatusBarItem'
 import { readCachedCorrald, subscribeAdminCorraldPolicy, subscribeHostCorrald } from '../corraldApi'
 import { AccessTierBadge } from '../components/AccessTierBadge'
 import { HerdrInstallDialog } from '../components/HerdrInstallDialog'
-import { applySessionFallbackMeta, createSessionInfoGuard, dismissPlainHintHost, installHintSyncSeq, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type SessionInfoGuard } from '../terminal/accessHint'
+import { applySessionFallbackMeta, createTerminalInfoCoordinator, dismissPlainHintHost, installHintSyncSeq, isCorraldEffectivelyRunning, isSessionFallbackMeta, PLAIN_HINT_EVENT, plainTerminalBannerModel, selectTerminalChatMeta, sessionExperienceLevel, syncHostInstallHintMuted, tmuxInstallCommand, type TerminalInfoCoordinator } from '../terminal/accessHint'
 import { geminiPath, shellPath } from '../terminal/paths'
 import { agentWho, BellFilter, ChimeCounter, chime, oscNotice } from '../terminal/chime'
 import { keyboardIsUp } from '../keyboard'
@@ -404,6 +405,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // False from a disconnect until this connection sends a new herdr/tmux summary.
   const [herdrFresh, setHerdrFresh] = useState(true)
   const [tmuxFresh, setTmuxFresh] = useState(false)
+  const [wsTmuxLive, setWsTmuxLive] = useState(false)
   const herdrRef = useRef<HerdrSummary | null>(herdr)
   herdrRef.current = herdr
   const herdrFreshRef = useRef(herdrFresh)
@@ -412,6 +414,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   tmuxMetaRef.current = tmuxMeta
   const tmuxFreshRef = useRef(tmuxFresh)
   tmuxFreshRef.current = tmuxFresh
+  const wsTmuxLiveRef = useRef(wsTmuxLive)
+  wsTmuxLiveRef.current = wsTmuxLive
   const tmuxFgFreshRef = useRef<MuxForegroundFreshness>(createMuxForegroundFreshness())
   const herdrFgFreshRef = useRef<MuxForegroundFreshness>(createMuxForegroundFreshness())
   const claudeFocusedRef = useRef(false)
@@ -690,18 +694,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   }, [])
   const activeMods = (): Mods => ({ ctrl: mods.current.ctrl !== 'off', alt: mods.current.alt !== 'off', shift: false })
 
-  // Session metadata (host name, host id for reconnect). Guarded so an older
-  // response never overwrites a newer one or a WebSocket plain-shell fallback
-  // notice, while slow responses that overlap the next poll still apply.
-  const infoGuardRef = useRef<SessionInfoGuard | null>(null)
-  if (!infoGuardRef.current) infoGuardRef.current = createSessionInfoGuard()
+  // Session metadata (host name, host id for reconnect). Coordinated so stale
+  // in-flight loadInfo() responses, pre-rename/fallback polls, unchanged
+  // shared-feed references, and pre-switch /api/sessions responses never roll
+  // back newer state or live WebSocket tmux pane metadata.
+  const infoSyncRef = useRef<TerminalInfoCoordinator<SessionInfo, SessionInfo['meta']> | null>(null)
+  if (!infoSyncRef.current) infoSyncRef.current = createTerminalInfoCoordinator<SessionInfo, SessionInfo['meta']>(currentSessionsReqSeq())
   const loadInfo = useCallback(() => {
-    const guard = infoGuardRef.current!
-    const seq = guard.beginFetch()
+    const coord = infoSyncRef.current!
+    const seq = coord.beginFetch()
     if (watch) {
       api<SessionInfo & { owner_name: string }>('GET', '/api/shared/' + id)
         .then((s) => {
-          if (!guard.acceptFetch(seq)) return
+          if (!coord.acceptWatchFetch(seq)) return
           setInfo(s)
           setOwner(s.owner_name)
         })
@@ -720,47 +725,129 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       },
     })
       .then((list) => {
-        if (!guard.acceptFetch(seq) || gen !== authGen()) return
-        noteSessions(list, at, { reqId, fetchedAt, instance, signedIn: gen })
+        if (!coord.canAcceptFetch(seq) || gen !== authGen()) return
+        const accepted = noteSessions(list, at, { reqId, fetchedAt, instance, signedIn: gen })
         const s = list.find((x) => x.id === id)
-        if (s) {
-          setInfo(s)
-          local.set('corral.sessHost.' + id, String(s.host_id))
-          // What it was opened as, to open it again after it is gone.
-          const c = choiceOf(s)
-          if (c) local.set('corral.sessOpen.' + id, JSON.stringify(c))
-        }
+        const nextS = coord.acceptLoadInfo(
+          seq,
+          reqId,
+          accepted,
+          s,
+          {
+            live: wsTmuxLiveRef.current,
+            meta: tmuxMetaRef.current,
+            instance: helloInstance.current,
+          },
+          instance,
+        )
+        if (!nextS) return
+        setInfo(nextS)
+        local.set('corral.sessHost.' + id, String(nextS.host_id))
+        // What it was opened as, to open it again after it is gone.
+        const c = choiceOf(nextS)
+        if (c) local.set('corral.sessOpen.' + id, JSON.stringify(c))
       })
       .catch(() => {})
   }, [id, watch])
   useEffect(() => {
-    loadInfo()
-    return () => infoGuardRef.current?.invalidate()
-  }, [loadInfo])
-  const loadInfoRef = useRef(loadInfo)
-  loadInfoRef.current = loadInfo
-  // Kept current: a recording stops at its size limit, and others start or
-  // stop watching; the status says both.
+    wsTmuxLiveRef.current = false
+    setWsTmuxLive(false)
+    infoSyncRef.current?.resetForSession(currentSessionsReqSeq())
+  }, [id])
   useEffect(() => {
+    loadInfo()
+    return () => infoSyncRef.current?.invalidate()
+  }, [loadInfo])
+  useEffect(() => {
+    if (!watch || !active) return
     const t = setInterval(() => document.visibilityState === 'visible' && loadInfo(), 30000)
     return () => clearInterval(t)
-  }, [loadInfo])
+  }, [watch, active, loadInfo])
+  const loadInfoRef = useRef(loadInfo)
+  loadInfoRef.current = loadInfo
+  // Share the global /api/sessions feed instead of running an independent 30s
+  // timer per mounted terminal tab (including hidden background tabs).
+  const sharedFeed = useSessionsFeed(active && !watch, 30000)
+  useEffect(() => {
+    if (watch || !sharedFeed.sessions) return
+    const s = sharedFeed.sessions.find((x) => x.id === id)
+    const nextS = infoSyncRef.current?.acceptSharedFeed(
+      sharedFeed.reqId,
+      s,
+      {
+        live: wsTmuxLiveRef.current,
+        meta: tmuxMetaRef.current,
+        instance: helloInstance.current,
+      },
+      sharedFeed.instance,
+    )
+    if (!nextS) return
+    const hostVal = String(nextS.host_id)
+    if (local.get('corral.sessHost.' + id) !== hostVal) local.set('corral.sessHost.' + id, hostVal)
+    const c = choiceOf(nextS)
+    if (c) {
+      const openVal = JSON.stringify(c)
+      if (local.get('corral.sessOpen.' + id) !== openVal) local.set('corral.sessOpen.' + id, openVal)
+    }
+    setInfo((cur) => {
+      if (
+        cur &&
+        (cur === nextS ||
+          (cur.id === nextS.id &&
+            cur.host_id === nextS.host_id &&
+            cur.host_name === nextS.host_name &&
+            cur.state === nextS.state &&
+            cur.created_at === nextS.created_at &&
+            cur.viewers === nextS.viewers &&
+            cur.title === nextS.title &&
+            cur.recording === nextS.recording &&
+            cur.watching === nextS.watching &&
+            cur.persistence === nextS.persistence &&
+            cur.mux_session === nextS.mux_session &&
+            cur.tmux_session_id === nextS.tmux_session_id &&
+            cur.tmux_socket === nextS.tmux_socket &&
+            cur.no_mux === nextS.no_mux &&
+            cur.display_name === nextS.display_name &&
+            cur.tmux_prefix === nextS.tmux_prefix &&
+            cur.reason === nextS.reason &&
+            cur.reason_code === nextS.reason_code &&
+            cur.reconnect_attempt === nextS.reconnect_attempt &&
+            cur.next_retry_at === nextS.next_retry_at &&
+            sameJsonValue(cur.meta, nextS.meta)))
+      ) {
+        return cur
+      }
+      return nextS
+    })
+  }, [sharedFeed.sessions, sharedFeed.reqId, sharedFeed.instance, id, watch])
   // Sync local session info immediately when renamed from tab menu or terminal menu.
   useEffect(() => {
     if (watch) return
+    const matchesRenamed = (cur: SessionInfo, d: SessionRenamedPayload) =>
+      cur.id === d.id ||
+      matchesRenamedTmuxSession(cur, d) ||
+      (d.persistence === 'herdr' &&
+        cur.host_id === d.host_id &&
+        cur.persistence === 'herdr' &&
+        ((cur.mux_session ?? '') === 'default' ? '' : (cur.mux_session ?? '')) === (d.oldMuxSession === 'default' ? '' : d.oldMuxSession))
     const onRenamed = (e: Event) => {
       const d = (e as CustomEvent<SessionRenamedPayload>).detail
       if (!d) return
+      const reqSeq = currentSessionsReqSeq()
+      const fetchSeq = infoSyncRef.current?.currentFetchSeq()
+      let marked = false
+      const markRenamed = () => {
+        if (marked) return
+        marked = true
+        infoSyncRef.current?.onRenamed(reqSeq, fetchSeq)
+        readSessionsNow()
+      }
+      if (d.id === id || (infoRef.current && matchesRenamed(infoRef.current, d))) {
+        markRenamed()
+      }
       setInfo((cur) => {
-        if (!cur) return cur
-        const match =
-          cur.id === d.id ||
-          matchesRenamedTmuxSession(cur, d) ||
-          (d.persistence === 'herdr' &&
-            cur.host_id === d.host_id &&
-            cur.persistence === 'herdr' &&
-            ((cur.mux_session ?? '') === 'default' ? '' : (cur.mux_session ?? '')) === (d.oldMuxSession === 'default' ? '' : d.oldMuxSession))
-        if (!match) return cur
+        if (!cur || !matchesRenamed(cur, d)) return cur
+        markRenamed()
         const next: SessionInfo = {
           ...cur,
           mux_session: d.persistence === 'tmux' ? d.newMuxSession : cur.mux_session,
@@ -773,7 +860,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     }
     window.addEventListener(SESSION_RENAMED_EVENT, onRenamed)
     return () => window.removeEventListener(SESSION_RENAMED_EVENT, onRenamed)
-  }, [watch])
+  }, [id, watch])
 
   // Terminal + connection lifecycle.
   useEffect(() => {
@@ -1245,7 +1332,14 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
           return false // xterm's write buffer is full; resume later from here
         }
       },
-      onStatus: setStatus,
+      onStatus: (st) => {
+        if (st !== 'open') {
+          wsTmuxLiveRef.current = false
+          setWsTmuxLive(false)
+          infoSyncRef.current?.onWsDisconnected()
+        }
+        setStatus(st)
+      },
       onWsHandshakeFailed: setWsProxyHint,
       onEnd: setEnd,
       onHostReconnect: (hr) => {
@@ -1315,17 +1409,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       onMeta: (m) => {
         if (watch) return // herdr / session meta belongs to the owner
         if (isSessionFallbackMeta(m)) {
-          infoGuardRef.current?.applyFallback()
+          infoSyncRef.current?.onFallback(currentSessionsReqSeq())
           herdrRef.current = null
           herdrFreshRef.current = false
           tmuxMetaRef.current = null
           tmuxFreshRef.current = false
+          wsTmuxLiveRef.current = false
           tmuxFgFreshRef.current = createMuxForegroundFreshness()
           herdrFgFreshRef.current = createMuxForegroundFreshness()
           setHerdr(null)
           setHerdrFresh(false)
           setTmuxMeta(null)
           setTmuxFresh(false)
+          setWsTmuxLive(false)
           setInfo((cur) => applySessionFallbackMeta(cur, m))
           local.set('corral.sessOpen.' + id, JSON.stringify({ kind: 'shell' }))
           loadInfoRef.current()
@@ -1333,12 +1429,18 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         }
         if (m.t === 'tmux') {
           const sum = m as TmuxSummary
-          tmuxMetaRef.current = sum
           tmuxFgFreshRef.current = onMuxSummary(tmuxFgFreshRef.current, sum)
           tmuxFreshRef.current = isMuxForegroundFresh(tmuxFgFreshRef.current)
-          setTmuxMeta(sum)
+          const chosen = infoSyncRef.current
+            ? infoSyncRef.current.acceptWsTmux(sum, helloInstance.current, currentSessionsReqSeq())
+            : sum
+          const live = !sum.lost
+          wsTmuxLiveRef.current = live
+          tmuxMetaRef.current = chosen
+          setTmuxMeta(chosen)
           setTmuxFresh(tmuxFreshRef.current)
-          setInfo((cur) => (cur ? { ...cur, meta: sum } : cur))
+          setWsTmuxLive(live)
+          setInfo((cur) => (cur ? { ...cur, meta: chosen } : cur))
           return
         }
         const sum = m as HerdrSummary
@@ -1383,10 +1485,13 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         settling = true
         herdrFreshRef.current = false
         tmuxFreshRef.current = false
+        wsTmuxLiveRef.current = false
         tmuxFgFreshRef.current = onMuxHello(fgInputSeq)
         herdrFgFreshRef.current = onMuxHello(fgInputSeq)
+        infoSyncRef.current?.onWsDisconnected()
         setHerdrFresh(false)
         setTmuxFresh(false)
+        setWsTmuxLive(false)
         lastSize = { cols: 0, rows: 0 }
         setSized(0)
       },
@@ -1919,6 +2024,8 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       userSub?.dispose()
       binSub.dispose()
       resizeSub.dispose()
+      wsTmuxLiveRef.current = false
+      infoSyncRef.current?.onWsDisconnected()
       conn.dispose()
       term.dispose()
       termRef.current = null
@@ -3168,8 +3275,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     ...fontItems(),
   ]
   const chatTarget = useMemo(
-    () => findTerminalChatTarget({ sessionId: id, ended, herdr, meta: info?.meta }),
-    [id, ended, herdr, info?.meta],
+    () =>
+      findTerminalChatTarget({
+        sessionId: id,
+        ended,
+        herdr,
+        meta: selectTerminalChatMeta({
+          connected: status === 'open',
+          liveTmux: { live: wsTmuxLive, meta: tmuxMeta, instance: helloInstance.current },
+          infoMeta: info?.meta,
+          feedInstance: sharedFeed.instance,
+        }),
+      }),
+    [id, ended, herdr, status, wsTmuxLive, tmuxMeta, sharedFeed.instance, info?.meta],
   )
   const pasteFromClipboard = useCallback(async () => {
     if (watch || ended) return
