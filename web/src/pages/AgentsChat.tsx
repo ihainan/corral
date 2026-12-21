@@ -27,7 +27,7 @@ import { CorraldSideBannerContext, useCorraldHintController } from '../component
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { HostHistoryDialog, hostHistorySupported } from '../terminal/hostHistory'
 import { CardNotice, useClaudeCard, type ClaudeCard } from '../terminal/cardNotice'
-import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, unsendable } from '../terminal/drafts'
+import { attachedIn, getDraft, keepDraft, keepPaste, keepSent, keptSent, showDraft, subscribeDraftKey, unsendable } from '../terminal/drafts'
 import { buildAgentHistory, composerHistoryKeyDirection, stepComposerHistory } from '../terminal/composerHistory'
 import { geminiPath, shellPath, type LineSpan } from '../terminal/paths'
 import type { DockSink } from '../terminal/dock'
@@ -72,7 +72,7 @@ import { useCode } from '../terminal/CodeDialog'
 import { isLogPic, logPic, lookAt, PictureDialog, useDownload } from '../terminal/picture'
 import { IMAGE_EXT, TextPreview } from '../terminal/textPreview'
 import { attach, ATTACH_LABEL, attachHostImages, AttachStrip, PICTURE_PATH, takeOut, type Going } from '../terminal/attach'
-import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry } from '../terminal/conversation'
+import { answerable, asking, callOut, fetchConversationBind, keptConvoState, keptEndedCmds, keptScreen, noteOptimisticConvoTitle, useConversation, useKeptConvoVersion, type ConvoBind, type ConvoEntry, type ConvoPermissionRequest } from '../terminal/conversation'
 import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
@@ -84,7 +84,8 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { camesAfter, containedInMessage, isCommand, matchesUntimedQueueText, pairSent, queueRows, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { camesAfter, containedInMessage, isCommand, matchesUntimedQueueText, pairSent, queueRows, recentUserEntrySlice, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { classifyConvoExit, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
@@ -624,8 +625,6 @@ export function makeRoom(pins: string[], here: Set<string>, max: number): string
 export interface AgentsHead { title: string; program?: string; status: string }
 // (How long a tab's agent is missing from the list before the tab says it ended: as the one in front is waited for.)
 const MISSING_MS = 15000
-// (How many tabs' conversations are kept drawn: plans/agent-tabs.md 4.4 — a safety valve, not a limit on tabs.)
-const DRAWN_MAX = 20
 
 export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; active?: boolean; onHead?: (h: AgentsHead | null) => void }) {
   const toast = useToast()
@@ -2040,7 +2039,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const [sentBy, setSentBy] = useState<Record<string, Sent[]>>(restoreSent)
   useEffect(() => keepSent(sentBy), [sentBy])
   const [sendingBy, setSendingBy] = useState<Record<string, boolean>>({})
-  const [draftBy, setDraftBy] = useState<Record<string, string>>({})
   const usedBy = useRef(new Map<string, Map<string, Set<number>>>())
   // (Of agents gone: forgotten. A draft stays in drafts.ts's keeping. What
   // was sent and not seen yet is not: an agent out of the list may be back
@@ -2058,7 +2056,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return Object.values(all).some((ps) => ps.some(old)) ? Object.fromEntries(Object.entries(all).map(([k, ps]) => [k, ps.filter((p) => !old(p))]).filter(([, ps]) => ps.length)) : all
     })
     setSendingBy(prune)
-    setDraftBy(prune)
     for (const k of usedBy.current.keys()) if (!live(k)) usedBy.current.delete(k)
   }, [sessions, entries])
 
@@ -3155,6 +3152,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     }
   }
 
+  const uploadingTabIdsRef = useRef(new Set<string>())
+  const [, bumpUploadEvict] = useReducer((x: number) => x + 1, 0)
+  const handleTabUploadingChange = useCallback((tabId: string, uploading: boolean) => {
+    const set = uploadingTabIdsRef.current
+    const had = set.has(tabId)
+    if (uploading === had) return
+    if (uploading) {
+      set.add(tabId)
+    } else {
+      set.delete(tabId)
+      if (drawn.current.size > DRAWN_MAX) bumpUploadEvict()
+    }
+  }, [])
   const renderGroupContent = (g: AgentTabGroup<AgentTab>, gEntry: Entry | undefined, gFrontTab: AgentTab | undefined): ReactNode => {
     const isFocused = g.id === focusedGroup.id
     const ownsSidebar = g.id === sidebarOwnerGroupId
@@ -3486,10 +3496,13 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const siblingGroup = isSplitVisible ? visibleGroups.find((x) => x.id !== g.id) : undefined
     const siblingEntry = siblingGroup ? groupEntries.get(siblingGroup.id) : undefined
     const siblingFrontTab = siblingGroup?.tabs.find((x) => x.id === siblingGroup.front)
+    const chatTabId = !stack && gFrontTab && gEntry ? (g.tabs.find((x) => x.key === gEntry.key)?.id ?? gFrontTab.id) : gFrontTab?.id
     return (
       <AgentChat
         key={ident.view + ' ' + gEntry.s.id}
         cur={gEntry}
+        tabId={chatTabId}
+        onUploadingChange={handleTabUploadingChange}
         entries={entries}
         all={sessions ?? []}
         onPick={(e, how) => {
@@ -3528,8 +3541,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         setSent={(f) => setSentBy((all) => ({ ...all, [k]: f(all[k] ?? []) }))}
         sending={!!sendingBy[k]}
         setSending={(v) => setSendingBy((all) => ({ ...all, [k]: v }))}
-        draft={draftBy[k]}
-        setDraftShown={(f) => setDraftBy((all) => ({ ...all, [k]: f(all[k]) }))}
         used={usedBy.current.get(k) ?? usedBy.current.set(k, new Map()).get(k)!}
         query={sideQuery}
         onQuery={setSideQuery}
@@ -3566,6 +3577,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const d = next.get(tabId)
     if (d) goneBoxes.push(d.box)
     next.delete(tabId)
+    uploadingTabIdsRef.current.delete(tabId)
   }
 
   for (let idx = 0; idx < visibleGroups.length; idx++) {
@@ -3597,10 +3609,15 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   if (next.size > DRAWN_MAX) {
     const blocked = (k?: string) => !!k && entries.find((e) => e.key === k)?.row?.status === 'blocked'
     const waitingTabIds = new Set(tabs.filter((x) => blocked(x.key)).map((x) => x.id))
-    const old = [...next]
-      .filter(([tabId]) => !visibleIds.has(tabId) && !waitingTabIds.has(tabId))
-      .sort((a, b) => a[1].seen - b[1].seen || a[0].localeCompare(b[0]))
-    for (const [tabId] of old.slice(0, next.size - DRAWN_MAX)) letGo(tabId)
+    const evictIds = selectDrawnTabEvictions(
+      [...next].map(([tabId, v]) => ({ tabId, seen: v.seen })),
+      visibleIds,
+      waitingTabIds,
+      DRAWN_MAX,
+      undefined,
+      uploadingTabIdsRef.current,
+    )
+    for (const tabId of evictIds) letGo(tabId)
   }
 
   drawing.current = { next, gone: goneBoxes, visibleIds }
@@ -4592,19 +4609,19 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, draft: shownDraft, setDraftShown, used, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
   cur: Entry
+  tabId?: string
+  onUploadingChange?: (tabId: string, uploading: boolean) => void
   entries: Entry[]
   all: SessionInfo[]
   sent: Sent[]
   setSent: (f: (ps: Sent[]) => Sent[]) => void
   sending: boolean
   setSending: (v: boolean) => void
-  draft: string | undefined // (undefined: as kept in drafts.ts)
-  setDraftShown: (f: (d: string | undefined) => string) => void
   used: Map<string, Set<number>> // per reading: the turns that confirmed one
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
@@ -5729,12 +5746,14 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       if (q !== p) changed = true
       return q
     })
+    const mineForThis = mine.filter((p) => ofThis(p.bind))
+    const recentEntries = recentUserEntrySlice(convo.entries, mineForThis)
     const subs: Submission[] = [
-      ...convo.entries.filter((e: ConvoEntry) => e.role === 'user').map((e: ConvoEntry) => ({ key: e.seq, seq: e.seq, ts: e.ts, text: e.parts.map((x) => (x.kind === 'text' ? x.text : x.kind === 'image' ? '[Image #0]' : '')).join('\n') })),
+      ...recentEntries.filter((e: ConvoEntry) => e.role === 'user').map((e: ConvoEntry) => ({ key: e.seq, seq: e.seq, ts: e.ts, text: e.parts.map((x) => (x.kind === 'text' ? x.text : x.kind === 'image' ? '[Image #0]' : '')).join('\n') })),
       // (Not while the queue is not shown, or the message would show nowhere.)
       ...(queueShown ? queueRows(convo.queued) : []),
     ]
-    const found = pairSent(mine.filter((p) => ofThis(p.bind)), subs, u)
+    const found = pairSent(mineForThis, subs, u)
     for (const { p, s } of found) {
       u.add(s.key)
       if (sameMessage(s.text, p.text) || (s.seq === undefined && !s.ts && matchesUntimedQueueText(s.text, p.text))) {
@@ -5742,7 +5761,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
         if (p.was !== undefined && getDraft(draftKey) === p.was) {
           keepDraft(draftKey, '')
-          setDraftShown((d) => (d === undefined || d === p.was ? '' : d))
         }
       }
     }
@@ -5780,7 +5798,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       arrived.current.add(q.id)
       if (q.was !== undefined && getDraft(draftKey) === q.was) {
         keepDraft(draftKey, '')
-        setDraftShown((d) => (d === undefined || d === q.was ? '' : d))
       }
     }
     if (gone.size || changed) {
@@ -5892,7 +5909,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // (The box in front: what another agent's send puts back is not shown over this one's.)
   const draftKeyNow = useRef(draftKey)
   draftKeyNow.current = draftKey
-  const draft = shownDraft ?? getDraft(draftKey)
+  const subscribeStoredDraft = useCallback(
+    (onChange: () => void) => subscribeDraftKey(draftKey, onChange),
+    [draftKey],
+  )
+  const getStoredDraft = useCallback(() => getDraft(draftKey), [draftKey])
+  const storedDraft = useSyncExternalStore(subscribeStoredDraft, getStoredDraft, getStoredDraft)
+  // Local state holds ONLY the temporary history-browsing override; normal drafts
+  // live solely in drafts.ts via useSyncExternalStore so hidden <Activity> resume
+  // and tmux pane-binding key switches always reflect the live snapshot.
+  const [historyDraft, setHistoryDraft] = useState<{ key: string; text: string } | null>(null)
+  const draft = historyDraft && historyDraft.key === draftKey ? historyDraft.text : storedDraft
   useEffect(() => {
     showDraft(draftKey, draft)
     return () => showDraft(draftKey, '')
@@ -5903,9 +5930,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // of it, from here or from before, takes it), and comes back.
   const histPos = useRef<string | null>(null)
   const setDraft = (s: string) => {
+    const k = draftKeyNow.current
     histPos.current = null
-    setDraftShown(() => s)
-    keepDraft(draftKey, s)
+    setHistoryDraft(null)
+    keepDraft(k, s)
   }
   // (One picked from a history: in the composer, the cursor at its end; not sent.)
   const putBack = (h: string) => {
@@ -5919,10 +5947,15 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     })
   }
   const showSent = (h: string | null) => {
-    if (h === null) return setDraft(getDraft(draftKey))
-    if (histPos.current === null) keepDraft(draftKey, draft)
+    const k = draftKeyNow.current
+    if (h === null) {
+      histPos.current = null
+      setHistoryDraft(null)
+      return
+    }
+    if (histPos.current === null) keepDraft(k, draft)
     histPos.current = h
-    setDraftShown(() => h)
+    setHistoryDraft({ key: k, text: h })
   }
   const lastKey = useRef(draftKey)
   useEffect(() => {
@@ -5930,6 +5963,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     if (was === draftKey) return
     lastKey.current = draftKey
     histPos.current = null
+    setHistoryDraft(null)
     if (slashPut.current) {
       slashPut.current = false // (another agent shown with the keys: not left in front of that one's words)
       const left = unslash(getDraft(was))
@@ -5945,16 +5979,15 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       keepDraft(draftKey, getDraft(was))
       keepDraft(was, '')
     }
-    setDraftShown(() => getDraft(draftKey))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey])
   useEffect(
     () => () => {
-      // (Another agent shown: this one's draft is as it was put aside.)
-      if (histPos.current !== null) setDraftShown(() => getDraft(draftKey))
+      // (Another agent shown: drop only the history browsing overlay; stored
+      // drafts live in drafts.ts and resume automatically via useSyncExternalStore.)
+      if (histPos.current !== null) setHistoryDraft(null)
       histPos.current = null
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   )
   const field = useRef<HTMLTextAreaElement>(null)
@@ -6070,9 +6103,37 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
   // first — how far it has gone drawn on it; one that failed left there, to
   // be tried again or taken out — not a line of its own, nor "wait" for a
   // second file.
-  const [ups, setUps] = useState<(Going & { file: File; forKey: string; abort?: AbortController })[]>([])
+  const [ups, setUpsRaw] = useState<(Going & { file: File; forKey: string; abort?: AbortController })[]>([])
   const upsRef = useRef(ups)
   upsRef.current = ups
+  const tabIdRef = useRef(tabId)
+  const onUploadingChangeRef = useRef(onUploadingChange)
+  onUploadingChangeRef.current = onUploadingChange
+  const setUps = useCallback((nextOrFn: (Going & { file: File; forKey: string; abort?: AbortController })[] | ((prev: (Going & { file: File; forKey: string; abort?: AbortController })[]) => (Going & { file: File; forKey: string; abort?: AbortController })[])) => {
+    setUpsRaw((prev) => {
+      const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn
+      upsRef.current = next
+      const tid = tabIdRef.current
+      if (tid) {
+        const hasActive = next.some((u) => u.state === 'wait' || u.state === 'going')
+        queueMicrotask(() => {
+          onUploadingChangeRef.current?.(tid, alive.current && upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+        })
+        if (hasActive) onUploadingChangeRef.current?.(tid, true)
+      }
+      return next
+    })
+  }, [])
+  useEffect(() => {
+    const prevTid = tabIdRef.current
+    tabIdRef.current = tabId
+    if (prevTid && prevTid !== tabId) {
+      onUploadingChangeRef.current?.(prevTid, false)
+    }
+    if (tabId) {
+      onUploadingChangeRef.current?.(tabId, upsRef.current.some((u) => u.state === 'wait' || u.state === 'going'))
+    }
+  }, [tabId])
   const up = ups.find((u) => u.state !== 'failed') ?? null // (still to go up: sending waits)
   const upN = useRef(0)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -6092,6 +6153,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       kept.gone(() => {
         alive.current = false
         upAbort.current?.abort()
+        if (tabIdRef.current) onUploadingChangeRef.current?.(tabIdRef.current, false)
         offTransferRef.current?.()
         offTransferRef.current = null
       })
@@ -7022,7 +7084,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         const wentDraft = getDraft(draftKey) === was
         if (wentDraft) keepDraft(draftKey, '')
         if (histPos.current === was) showSent(null)
-        else if (wentDraft) setDraftShown((d) => (d === undefined || d === was ? '' : d))
         return wentDraft
       }
       if (agyRoute.tier === 'A') {
@@ -7092,7 +7153,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           (e) => {
             if (wentDraft && !getDraft(key).trim()) {
               keepDraft(key, was)
-              if (draftKeyNow.current === key) setDraftShown((d) => (d === undefined || !d.trim() ? was : d))
+              if (draftKeyNow.current === key) {
+                setHistoryDraft((prev) => (prev && prev.key === key && !prev.text.trim() ? null : prev))
+              }
             }
             const msg = errorText(e)
             toast(msg, true)
@@ -7123,7 +7186,6 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const went = fromComposer && getDraft(draftKey) === was
     if (went) keepDraft(draftKey, '')
     if (fromComposer && histPos.current === was) showSent(null) // (an entry sent again: the draft put aside is back)
-    else if (went) setDraftShown((d) => (d === undefined || d === was ? '' : d))
     // What was typed comes back to the box it was typed in, if nothing was
     // typed there since; shown again only while that box is the one in
     // front (another agent's is its own).
@@ -7132,7 +7194,9 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       // (Seen in the log since, whatever the request then said: it went.)
       if ((!went && !opts?.putBackOnFail) || arrived.current.has(id) || getDraft(key).trim()) return
       keepDraft(key, was)
-      if (draftKeyNow.current === key) setDraftShown((d) => (d === undefined || !d.trim() ? was : d))
+      if (draftKeyNow.current === key) {
+        setHistoryDraft((prev) => (prev && prev.key === key && !prev.text.trim() ? null : prev))
+      }
     }
 
     return postConversationSend({
@@ -8508,6 +8572,139 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
         ))}
       </div>
     ) : null
+  // Stabilize callbacks passed to <ConversationView> so typing in composer does
+  // not allocate new closures that break ForkAtOf/RewindAtOf/ShowTerminal context
+  // memoization and pierce ListItem's React.memo boundary.
+  const openTerminalRef = useRef(openTerminal)
+  openTerminalRef.current = openTerminal
+  const stableShowTerminal = useCallback(() => openTerminalRef.current(), [])
+
+  const forkHereRef = useRef(forkHere)
+  forkHereRef.current = forkHere
+  const stableForkHere = useCallback((at: string | undefined) => forkHereRef.current(at), [])
+  const canForkHere = !!forkOf(cur)
+
+  const rewindKind: 'claude' | 'agy' | null =
+    !isExitedRow && convo.bind?.agent === 'claude' && convo.bind.session
+      ? 'claude'
+      : !isExitedRow && convo.bind?.agent === 'agy' && convo.bind.session && convo.bind.session !== NO_SESSION
+        ? 'agy'
+        : null
+  const rewindActionRef = useRef<(entry: ConvoEntry, text: string) => void>(() => {})
+  rewindActionRef.current = (entry: ConvoEntry, text: string) => {
+    const b = convo.bind
+    if (b?.agent === 'claude' && b.session) {
+      setRewinding({
+        sessionId: sid,
+        hostId: cur.s.host_id,
+        draftKey,
+        pane: b.pane,
+        terminalId: b.terminal_id || cur.row?.a.terminal_id || '',
+        pid: b.pid,
+        start: b.start,
+        session: b.session,
+        messageId: entry.id,
+        text,
+        files: rewindEditedFiles(convo.entries, entry.id),
+      })
+    } else if (b?.agent === 'agy' && b.session && b.session !== NO_SESSION) {
+      void sendMessage('/rewind', { fromComposer: false, putBackOnFail: false, queueIfBusy: false })
+    }
+  }
+  const stableRewindAt = useCallback((entry: ConvoEntry, text: string) => rewindActionRef.current(entry, text), [])
+
+  const setSentRef = useRef(setSent)
+  setSentRef.current = setSent
+  const stableDismiss = useCallback((id: number) => setSentRef.current((ps) => ps.filter((p) => p.id !== id)), [])
+
+  const resendRef = useRef<(id: number) => void>(() => {})
+  resendRef.current = (id: number) => {
+    const p = sent.find((q) => q.id === id)
+    if (!p) return
+    setSent((ps) => ps.filter((q) => q.id !== id))
+    // Preserve image/file attachment chips when p.shown's labels are still valid on this host.
+    const raw =
+      p.shown && !unsendable(p.shown, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT, true)
+        ? p.shown
+        : p.text
+    // (After what is in the box already, if anything — without duplicating content auto-putBack already restored.)
+    const liveDraft = getDraft(draftKeyNow.current) || draft
+    const next = mergeResendDraft(liveDraft, raw, p.was)
+    setDraft(next)
+    requestAnimationFrame(() => {
+      const el = field.current
+      if (!el) return
+      el.focus()
+      el.selectionStart = el.selectionEnd = next.length
+    })
+  }
+  const stableResend = useCallback((id: number) => resendRef.current(id), [])
+
+  const enterRef = useRef<(id: number) => Promise<boolean>>(async () => false)
+  enterRef.current = async (id: number) => {
+    const p = sent.find((q) => q.id === id)
+    if (!p) return false
+    onInteract?.()
+    const enter = (text: string) => api<{ pressed: boolean }>('POST', `/api/sessions/${sid}/conversation/sent-enter`, { ...pressBody(), text }, { timeoutMs: PRESS_MS })
+    // (Several queued, their turn stopped: Codex puts them all back in its
+    // input, one after another, one message now — Enter sends them as one.
+    // Asked for as that, the box holding all of them and nothing else; else
+    // this one alone, as the box may hold it, the others taken out there.)
+    const group = p.unqueued ? sent.filter((q) => q.unqueued && q.state === 'stuck' && q.bind === p.bind).sort((a, b) => a.id - b.id) : []
+    const all = group.length > 1 ? group.map((q) => q.text).join('\n') : ''
+    let r = all ? await enter(all) : await enter(p.text)
+    const joined = !!all && r.pressed
+    if (all && !r.pressed) r = await enter(p.text)
+    if (r.pressed) {
+      // (Waited for in the log again, as when it was sent: all of them, as the one they now are.)
+      lookedAt.delete(id * 10 + (p.relook ?? 0))
+      const others = new Set(joined ? group.filter((q) => q.id !== id).map((q) => q.id) : [])
+      const shown = joined ? group.map((q) => q.shown ?? q.text).join('\n') : undefined
+      setSent((ps) =>
+        ps.flatMap((q) => (others.has(q.id) ? [] : q.id === id ? [{ ...q, ...(joined ? { text: all, shown } : {}), state: 'waiting' as const, look: undefined, looked: false, quiet: false, at: Date.now() }] : [q])),
+      )
+      // (Read now and a little later, as a send is: an answer quick enough
+      // may come and go between two of herdr's words, none to wake a read.)
+      convo.refresh()
+      setTimeout(() => convo.refresh(), 1500)
+      setTimeout(() => convo.refresh(), 4000)
+    }
+    return r.pressed
+  }
+  const stableEnter = useCallback((id: number) => enterRef.current(id), [])
+
+  const pressRef = useRef(press)
+  pressRef.current = press
+  const stableStop = useCallback(() => pressRef.current('stop'), [])
+
+  const renderSubAskRef = useRef<(subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => ReactNode>(() => null)
+  renderSubAskRef.current = (subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => {
+    const merged = mergeSubagentPermRequests(structuredPerms, subExtra, subAgentId, releasedPermIds)
+    if (merged.length === 0) return null
+    return (
+      <StructuredPermissionStack
+        sessionId={sid}
+        pane={cur.pane}
+        agentSession={receiptAgentSession}
+        requests={merged}
+        receipts={receipts}
+        latestEntryMs={latestEntryMs}
+        agentRunning={agentRunningForOutcome}
+        onReceiptConfirmed={handleReceiptConfirmed}
+        onAct={onInteract}
+        onDone={handlePermDone}
+      />
+    )
+  }
+  const stableRenderSubAsk = useCallback(
+    (subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => renderSubAskRef.current(subAgentId, subExtra),
+    [],
+  )
+
+  const toastRef = useRef(toast)
+  toastRef.current = toast
+  const stableCopied = useCallback(() => toastRef.current(t('common.copied')), [])
+
   // (Files dropped on the conversation go up as picked ones do; disabled for read-only agents.)
   const dropping = (e: React.DragEvent) => !pi && e.dataTransfer.types.includes('Files')
   return (
@@ -8647,30 +8844,13 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           </>
         ) : recentReceiptsNode ?? undefined
       }
-      renderSubAsk={(subAgentId, subExtra) => {
-        const merged = mergeSubagentPermRequests(structuredPerms, subExtra, subAgentId, releasedPermIds)
-        if (merged.length === 0) return null
-        return (
-          <StructuredPermissionStack
-            sessionId={sid}
-            pane={cur.pane}
-            agentSession={receiptAgentSession}
-            requests={merged}
-            receipts={receipts}
-            latestEntryMs={latestEntryMs}
-            agentRunning={agentRunningForOutcome}
-            onReceiptConfirmed={handleReceiptConfirmed}
-            onAct={onInteract}
-            onDone={handlePermDone}
-          />
-        )
-      }}
+      renderSubAsk={stableRenderSubAsk}
       // (The top bar's stop is only shown when the composer itself is hidden
       // behind an approval card; otherwise Stop stays anchored in the composer.)
-      onStop={stopPlacement.inHeader ? () => press('stop') : undefined}
+      onStop={stopPlacement.inHeader ? stableStop : undefined}
       onStopCommand={
         !interruptDisabled && (stopPlacement.inComposer || stopPlacement.inHeader || stopPlacement.inHeaderMenu)
-          ? () => press('stop')
+          ? stableStop
           : undefined
       }
       stop={stopNote}
@@ -8685,65 +8865,17 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
       active={active}
       keysActive={kActive}
       lineageBar={lineageBar}
-      onDismiss={(id) => setSent((ps) => ps.filter((p) => p.id !== id))}
-      onResend={(id) => {
-        const p = sent.find((q) => q.id === id)
-        if (!p) return
-        setSent((ps) => ps.filter((q) => q.id !== id))
-        // Preserve image/file attachment chips when p.shown's labels are still valid on this host.
-        const raw =
-          p.shown && !unsendable(p.shown, cur.s.host_id, ATTACH_LABEL, MAX_SEND_TEXT, true)
-            ? p.shown
-            : p.text
-        // (After what is in the box already, if anything — without duplicating content auto-putBack already restored.)
-        const liveDraft = getDraft(draftKeyNow.current) || draft
-        const next = mergeResendDraft(liveDraft, raw, p.was)
-        setDraft(next)
-        requestAnimationFrame(() => {
-          const el = field.current
-          if (!el) return
-          el.focus()
-          el.selectionStart = el.selectionEnd = next.length
-        })
-      }}
-      onEnter={async (id) => {
-        const p = sent.find((q) => q.id === id)
-        if (!p) return false
-        onInteract?.()
-        const enter = (text: string) => api<{ pressed: boolean }>('POST', `/api/sessions/${sid}/conversation/sent-enter`, { ...pressBody(), text }, { timeoutMs: PRESS_MS })
-        // (Several queued, their turn stopped: Codex puts them all back in its
-        // input, one after another, one message now — Enter sends them as one.
-        // Asked for as that, the box holding all of them and nothing else; else
-        // this one alone, as the box may hold it, the others taken out there.)
-        const group = p.unqueued ? sent.filter((q) => q.unqueued && q.state === 'stuck' && q.bind === p.bind).sort((a, b) => a.id - b.id) : []
-        const all = group.length > 1 ? group.map((q) => q.text).join('\n') : ''
-        let r = all ? await enter(all) : await enter(p.text)
-        const joined = !!all && r.pressed
-        if (all && !r.pressed) r = await enter(p.text)
-        if (r.pressed) {
-          // (Waited for in the log again, as when it was sent: all of them, as the one they now are.)
-          lookedAt.delete(id * 10 + (p.relook ?? 0))
-          const others = new Set(joined ? group.filter((q) => q.id !== id).map((q) => q.id) : [])
-          const shown = joined ? group.map((q) => q.shown ?? q.text).join('\n') : undefined
-          setSent((ps) =>
-            ps.flatMap((q) => (others.has(q.id) ? [] : q.id === id ? [{ ...q, ...(joined ? { text: all, shown } : {}), state: 'waiting' as const, look: undefined, looked: false, quiet: false, at: Date.now() }] : [q])),
-          )
-          // (Read now and a little later, as a send is: an answer quick enough
-          // may come and go between two of herdr's words, none to wake a read.)
-          convo.refresh()
-          setTimeout(() => convo.refresh(), 1500)
-          setTimeout(() => convo.refresh(), 4000)
-        }
-        return r.pressed
-      }}
-      onShowTerminal={openTerminal}
+      onDismiss={stableDismiss}
+      onResend={stableResend}
+      onEnter={stableEnter}
+      onShowTerminal={stableShowTerminal}
       dockSink={dockSink}
-      dockTerminal={{ can: liveFor(convo.bind?.agent) && !!convo.bind, press: pressBody, onFull: openTerminal, letters: convo.bind?.agent === 'codex', onInput: onInteract }}
+      dockTerminal={{ can: liveFor(convo.bind?.agent) && !!convo.bind, press: pressBody, onFull: stableShowTerminal, letters: convo.bind?.agent === 'codex', onInput: onInteract }}
       inlinePanel={panelOpen || showInlineLive}
       // (herdr's only: its pane's terminal is had live, tmux's not — review of c2ae00c.)
       viewOf={cur.s.persistence === 'herdr' ? cur.key : undefined}
       onLook={liveFor(convo.bind?.agent) && convo.bind ? () => setLiveOf(bindKey) : undefined}
-      onCopied={() => toast(t('common.copied'))}
+      onCopied={stableCopied}
       composer={composer}
       readOnly={pi}
       sendError={sendErr?.bind === bindKey ? sendErr.text : undefined}
@@ -8801,36 +8933,10 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           f.setSelectionRange(f.value.length, f.value.length)
         })
       }}
-      onForkAt={forkOf(cur) ? forkHere : undefined}
+      onForkAt={canForkHere ? stableForkHere : undefined}
       forkWhole={cur.row ? cur.row.status === 'idle' || cur.row.status === 'done' : cur.s.persistence === 'tmux' && (agent?.status === 'idle' || agent?.status === 'done')}
       rewindPanel={!isExitedRow && convo.bind?.agent === 'agy' && !!convo.bind.session && convo.bind.session !== NO_SESSION}
-      onRewindAt={
-        !isExitedRow && convo.bind?.agent === 'claude' && convo.bind.session
-          ? (entry, text) => {
-              const b = convo.bind
-              if (!b || b.agent !== 'claude' || !b.session) return
-              setRewinding({
-                sessionId: sid,
-                hostId: cur.s.host_id,
-                draftKey,
-                pane: b.pane,
-                terminalId: b.terminal_id || cur.row?.a.terminal_id || '',
-                pid: b.pid,
-                start: b.start,
-                session: b.session,
-                messageId: entry.id,
-                text,
-                files: rewindEditedFiles(convo.entries, entry.id),
-              })
-            }
-          : !isExitedRow && convo.bind?.agent === 'agy' && convo.bind.session && convo.bind.session !== NO_SESSION
-            ? () => {
-                const b = convo.bind
-                if (!b || b.agent !== 'agy' || !b.session || b.session === NO_SESSION) return
-                void sendMessage('/rewind', { fromComposer: false, putBackOnFail: false, queueIfBusy: false })
-              }
-            : undefined
-      }
+      onRewindAt={rewindKind ? stableRewindAt : undefined}
       rewindIdle={isRewindIdle(agent, cur.row?.status, cur.s.persistence) && !sending && !panelOpen && !activeBlocker}
       review={{
         onSend: async (text) => {
@@ -8948,7 +9054,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
           keepDraft(key, restoredDraft)
           if (draftKeyNow.current === key) {
             histPos.current = null
-            setDraftShown(() => restoredDraft)
+            setHistoryDraft(null)
             requestAnimationFrame(() => {
               const f = field.current
               if (!f) return
@@ -8965,7 +9071,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
                     keepDraft(key, prevDraft)
                     if (draftKeyNow.current === key) {
                       histPos.current = null
-                      setDraftShown(() => prevDraft)
+                      setHistoryDraft(null)
                       requestAnimationFrame(() => {
                         const f = field.current
                         if (!f) return

@@ -1,0 +1,388 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript-api'
+
+async function loadTs(relPath) {
+  const srcPath = fileURLToPath(new URL(relPath, import.meta.url))
+  const src = readFileSync(srcPath, 'utf8')
+  const { outputText } = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  })
+  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+}
+
+const perf = await loadTs('../src/terminal/convoPerf.ts')
+const sentSeen = await loadTs('../src/terminal/sentSeen.ts')
+
+// 1. Tail windowing floor computation.
+assert.equal(
+  perf.computeRenderFloor({ listLength: 150, visibleTailCount: 200, searchOpen: false, unreadAt: -1 }),
+  0,
+  'lists within visibleTailCount must render from 0',
+)
+assert.equal(
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: false, unreadAt: -1 }),
+  800,
+  'long list must hide items before listLength - visibleTailCount',
+)
+assert.equal(
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: true, unreadAt: -1 }),
+  0,
+  'searchOpen must reveal full list',
+)
+assert.equal(
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: false, unreadAt: 500 }),
+  500,
+  'unreadAt within 600 of tail must be included automatically',
+)
+assert.equal(
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: false, unreadAt: 100 }),
+  800,
+  'unreadAt more than 600 from tail must not force full render',
+)
+assert.equal(
+  perf.visibleTailCountForIndex(1000, 120, 200),
+  900,
+  'visibleTailCountForIndex must expand enough to include target + 20 margin',
+)
+// P1-5: 1000 -> 1001 append must NOT collapse mounted history when maxFloor is pinned.
+assert.equal(
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: false, unreadAt: 400 }),
+  400,
+  'initial open at 1000 with unreadAt=400 mounts from 400',
+)
+assert.equal(
+  perf.computeRenderFloor({ listLength: 1001, visibleTailCount: 200, searchOpen: false, unreadAt: 400, allowUnreadWindow: false, maxFloor: 400 }),
+  400,
+  'P1-5: appending 1000 -> 1001 must not shrink floor back to 801 once reading from 400',
+)
+assert.equal(
+  perf.computeRenderFloor({ listLength: 1030, visibleTailCount: 900, searchOpen: false, unreadAt: -1, maxFloor: 100 }),
+  100,
+  'P1-5: tail appends after jumping to e120 must keep pinned floor at 100',
+)
+
+// 2. DRAWN_MAX = 3, waiting-tab cap (at most 2 extra), and P2-4 upload protection.
+assert.equal(perf.DRAWN_MAX, 3)
+{
+  const entries = [
+    { tabId: 't1', seen: 100 }, // visible
+    { tabId: 't2', seen: 90 },
+    { tabId: 't3', seen: 80 },
+    { tabId: 't4', seen: 70 },
+    { tabId: 't5', seen: 60 },
+  ]
+  const evict = perf.selectDrawnTabEvictions(entries, new Set(['t1']), new Set())
+  assert.deepEqual(evict, ['t5', 't4'], 'evicts oldest hidden tabs down to DRAWN_MAX=3')
+}
+{
+  // 2 visible (split) + 4 hidden waiting tabs -> keeps 2 visible + 2 newest hidden waiting, evicts 2 oldest waiting.
+  const entries = [
+    { tabId: 'v1', seen: 200 },
+    { tabId: 'v2', seen: 190 },
+    { tabId: 'w1', seen: 180 },
+    { tabId: 'w2', seen: 170 },
+    { tabId: 'w3', seen: 160 },
+    { tabId: 'w4', seen: 150 },
+  ]
+  const evict = perf.selectDrawnTabEvictions(
+    entries,
+    new Set(['v1', 'v2']),
+    new Set(['w1', 'w2', 'w3', 'w4']),
+  )
+  assert.deepEqual(evict, ['w4', 'w3'], 'even with many waiting tabs, keeps at most 2 extra hidden waiting tabs')
+}
+{
+  // Non-waiting hidden tabs are evicted before excess waiting tabs.
+  const entries = [
+    { tabId: 'v1', seen: 300 },
+    { tabId: 'n1', seen: 290 },
+    { tabId: 'w1', seen: 200 },
+    { tabId: 'w2', seen: 190 },
+    { tabId: 'w3', seen: 180 },
+  ]
+  const evict = perf.selectDrawnTabEvictions(
+    entries,
+    new Set(['v1']),
+    new Set(['w1', 'w2', 'w3']),
+  )
+  assert.deepEqual(evict, ['n1', 'w3'], 'evicts non-waiting first, then excess waiting beyond cap 2')
+}
+{
+  // P2-4: uploading hidden tabs are skipped during eviction until upload completes.
+  const entries = [
+    { tabId: 'v1', seen: 300 },
+    { tabId: 'n1', seen: 200 },
+    { tabId: 'n2', seen: 150 },
+    { tabId: 'u1', seen: 50 }, // oldest, but actively uploading
+  ]
+  const evictWhileUploading = perf.selectDrawnTabEvictions(entries, new Set(['v1']), new Set(), 3, 2, new Set(['u1']))
+  assert.deepEqual(evictWhileUploading, ['n2'], 'P2-4: skips oldest hidden tab while uploading')
+  const evictAfterDone = perf.selectDrawnTabEvictions(entries, new Set(['v1']), new Set(), 3, 2, new Set())
+  assert.deepEqual(evictAfterDone, ['u1'], 'P2-4: evicts tab normally once upload finishes')
+
+  // Terminal tabs eviction also skips uploading tabs.
+  const termKeptUploading = perf.selectMountedTerminalTabs(['t1', 't2'], 't3', new Set(['t1']), 2)
+  assert.deepEqual(termKeptUploading, ['t1', 't3'], 'P2-4: terminal tab eviction skips uploading t1 and evicts t2')
+  const termKeptAllProtected = perf.selectMountedTerminalTabs(['t1', 't2'], 't3', new Set(['t1', 't2']), 2)
+  assert.deepEqual(termKeptAllProtected, ['t1', 't2', 't3'], 'P2-4: keeps all uploading terminal tabs temporarily')
+  const termAfterFinish = perf.selectMountedTerminalTabs(['t1', 't2', 't3'], null, new Set(['t3']), 2)
+  assert.deepEqual(termAfterFinish, ['t2', 't3'], 'P2-4: evicts oldest terminal tab once upload completes')
+}
+
+// 3. computeQuietTiming threshold scheduling (replaces 1 Hz top-level tick).
+{
+  const t0 = 1_700_000_000_000
+  const idle = perf.computeQuietTiming({
+    working: false,
+    now: t0 + 100_000,
+    changedAt: t0,
+    since: t0,
+    failing: false,
+    quietAt: t0,
+    hintAfterMs: 20_000,
+    quietLongMs: 300_000,
+  })
+  assert.deepEqual(idle, { quiet: false, quietLong: 0, nextDelayMs: null })
+
+  const beforeHint = perf.computeQuietTiming({
+    working: true,
+    now: t0 + 5_000,
+    changedAt: t0,
+    since: t0,
+    failing: false,
+    quietAt: t0,
+    hintAfterMs: 20_000,
+    quietLongMs: 300_000,
+  })
+  assert.equal(beforeHint.quiet, false)
+  assert.equal(beforeHint.quietLong, 0)
+  assert.equal(beforeHint.nextDelayMs, 15_010, 'schedules exactly at HINT_AFTER boundary')
+
+  const afterHint = perf.computeQuietTiming({
+    working: true,
+    now: t0 + 25_000,
+    changedAt: t0,
+    since: t0,
+    failing: false,
+    quietAt: t0,
+    hintAfterMs: 20_000,
+    quietLongMs: 300_000,
+  })
+  assert.equal(afterHint.quiet, true)
+  assert.equal(afterHint.quietLong, 0)
+  assert.equal(afterHint.nextDelayMs, 275_010, 'schedules next wakeup at QUIET_LONG (5 min), not 1s')
+
+  const afterQuietLong = perf.computeQuietTiming({
+    working: true,
+    now: t0 + 310_000,
+    changedAt: t0,
+    since: t0,
+    failing: false,
+    quietAt: t0,
+    hintAfterMs: 20_000,
+    quietLongMs: 300_000,
+  })
+  assert.equal(afterQuietLong.quiet, true)
+  assert.equal(afterQuietLong.quietLong, 300_000)
+  assert.equal(afterQuietLong.nextDelayMs, 50_010, 'after QUIET_LONG, wakes only once per minute')
+}
+
+// 4. recentUserEntrySlice clips 6,000-entry history to tail window while covering sent window.
+{
+  const baseMs = Date.parse('2026-12-20T00:00:00Z')
+  const entries = Array.from({ length: 6000 }, (_, i) => ({
+    role: i % 10 === 0 ? 'user' : 'assistant',
+    seq: i + 1,
+    ts: new Date(baseMs + i * 1000).toISOString(),
+  }))
+  const latestMs = baseMs + 5999 * 1000
+  const sliced = sentSeen.recentUserEntrySlice(entries, [{ at: latestMs, after: 5999 }])
+  assert.equal(sliced.length, 200, 'recent sent item only scans tail 200 entries instead of 6000')
+  assert.equal(sliced[0].seq, 5801)
+
+  // If 350 entries arrived after `after`, expands back to cover them without dropping matches.
+  const burstSliced = sentSeen.recentUserEntrySlice(entries, [{ at: latestMs, after: 5650 }])
+  assert.equal(burstSliced.length, 350)
+  assert.equal(burstSliced[0].seq, 5651)
+
+  // P1-2 regression: 202 entries where entry #1 is the delivered user turn, entry #2 has no
+  // timestamp, and pending sent has after = -Infinity (reload / log rewrite). Must fall back
+  // to full scan so pairSent matches the delivered turn instead of dropping it.
+  const untimed202 = [
+    { role: 'user', seq: 1, ts: new Date(baseMs).toISOString(), text: 'delivered prompt' },
+    { role: 'assistant', seq: 2, text: 'untimestamped assistant reply' },
+    ...Array.from({ length: 200 }, (_, i) => ({
+      role: 'assistant',
+      seq: i + 3,
+      ts: new Date(baseMs + (i + 3) * 1000).toISOString(),
+      text: `output-${i}`,
+    })),
+  ]
+  const fallbackReload = sentSeen.recentUserEntrySlice(untimed202, [{ at: baseMs, after: -Infinity }])
+  assert.equal(fallbackReload.length, 202, 'P1-2: after=-Infinity must fall back to full entries scan')
+  const subs = fallbackReload
+    .filter((e) => e.role === 'user')
+    .map((e) => ({ key: e.seq, seq: e.seq, ts: e.ts, text: e.text }))
+  const paired = sentSeen.pairSent([{ id: 1, text: 'delivered prompt', at: baseMs, after: -Infinity }], subs, new Set())
+  assert.equal(paired.length, 1, 'P1-2: pairSent must match delivered turn after reload with untimestamped entry')
+
+  // after <= 0 or non-monotonic seq must also fall back to full scan.
+  const fallbackZero = sentSeen.recentUserEntrySlice(untimed202, [{ at: baseMs, after: 0 }])
+  assert.equal(fallbackZero.length, 202, 'P1-2: after=0 must fall back to full entries scan')
+  const nonMonotonic = entries.map((e) => ({ ...e }))
+  nonMonotonic[0].seq = 99999
+  const fallbackNonMono = sentSeen.recentUserEntrySlice(nonMonotonic, [{ at: latestMs, after: 5999 }])
+  assert.equal(fallbackNonMono.length, 6000, 'P1-2: non-monotonic seq boundary must fall back to full scan')
+}
+
+// 4b. P1-1 regression: 5-step tmux pane-binding + history browse + Activity hide/show draft lifecycle.
+{
+  // Replicate AgentsChat's useSyncExternalStore + historyDraft model against drafts.ts store semantics.
+  const store = new Map()
+  const listeners = new Map()
+  const getDraft = (k) => store.get(k) ?? ''
+  const keepDraft = (k, v) => {
+    const prev = store.get(k) ?? ''
+    if (v) store.set(k, v)
+    else store.delete(k)
+    if (prev !== v) {
+      for (const fn of [...(listeners.get(k) ?? [])]) fn()
+    }
+  }
+  const subscribeDraftKey = (k, fn) => {
+    let set = listeners.get(k)
+    if (!set) {
+      set = new Set()
+      listeners.set(k, set)
+    }
+    set.add(fn)
+    return () => set.delete(fn)
+  }
+
+  let draftKey = 'agents tmux1'
+  let histPos = null
+  let historyDraft = null
+  let unsub = subscribeDraftKey(draftKey, () => {})
+  const readVisibleDraft = () => (historyDraft && historyDraft.key === draftKey ? historyDraft.text : getDraft(draftKey))
+  const setDraft = (s) => {
+    histPos = null
+    historyDraft = null
+    keepDraft(draftKey, s)
+  }
+  const showSent = (h) => {
+    if (h === null) {
+      histPos = null
+      historyDraft = null
+      return
+    }
+    if (histPos === null) keepDraft(draftKey, readVisibleDraft())
+    histPos = h
+    historyDraft = { key: draftKey, text: h }
+  }
+  const switchDraftKey = (nextKey) => {
+    unsub()
+    draftKey = nextKey
+    histPos = null
+    historyDraft = null
+    unsub = subscribeDraftKey(draftKey, () => {})
+  }
+  const hideActivity = () => {
+    unsub()
+    if (histPos !== null) historyDraft = null
+    histPos = null
+  }
+  const showActivity = () => {
+    unsub = subscribeDraftKey(draftKey, () => {})
+  }
+
+  // Step 1-2: initial baseKey -> pane binds -> draftKey changes.
+  switchDraftKey('agents tmux1 %1')
+  // Step 3: type 'hello', then browse history 'past'.
+  setDraft('hello')
+  showSent('past')
+  assert.equal(readVisibleDraft(), 'past')
+  assert.equal(getDraft('agents tmux1 %1'), 'hello')
+  // Step 4: switch tab away (hide Activity) and switch back.
+  hideActivity()
+  showActivity()
+  assert.equal(readVisibleDraft(), 'hello', 'P1-1: returning from hidden tab must restore stored pane draft, not empty baseKey')
+  assert.equal(getDraft('agents tmux1 %1'), 'hello')
+  // Step 5: type '!' -> appends to 'hello', never overwrites with '!'.
+  setDraft(readVisibleDraft() + '!')
+  assert.equal(readVisibleDraft(), 'hello!')
+  assert.equal(getDraft('agents tmux1 %1'), 'hello!')
+
+  // Hidden-period external draft update must be reflected immediately on resume (no stale snapshot).
+  hideActivity()
+  keepDraft('agents tmux1 %1', 'updated-while-hidden')
+  showActivity()
+  assert.equal(readVisibleDraft(), 'updated-while-hidden', 'P1-1: useSyncExternalStore reads live snapshot on Activity resume')
+
+  // Static guard: verify AgentsChat.tsx uses useSyncExternalStore for drafts and has no stale setDraftShown cleanup.
+  const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
+  assert.match(agentsChatSrc, /useSyncExternalStore\(subscribeStoredDraft,\s*getStoredDraft/, 'P1-1: AgentsChat must subscribe stored draft via useSyncExternalStore')
+  assert.ok(!agentsChatSrc.includes('setDraftShown('), 'P1-1: legacy setDraftShown local mirror must be removed')
+  assert.ok(!agentsChatSrc.includes('if (histPos.current !== null) setDraftShown(() => getDraft(draftKey))'), 'P1-1: stale cleanup closure must be removed')
+}
+
+// 5. fitComposer caches 29 style copies per (el, clientWidth) and skips getComputedStyle when width unchanged.
+{
+  let computedStyleCalls = 0
+  const origDoc = globalThis.document
+  const origGetCS = globalThis.getComputedStyle
+  const appended = []
+  const makeFakeTextarea = (clientWidth) => ({
+    isConnected: true,
+    clientWidth,
+    clientHeight: 24,
+    scrollHeight: 24,
+    rows: 1,
+    value: '',
+    placeholder: '',
+    tabIndex: 0,
+    style: {},
+    setAttribute() {},
+  })
+  const fakeCopy = makeFakeTextarea(300)
+  fakeCopy.isConnected = false
+  globalThis.document = {
+    createElement: () => fakeCopy,
+    body: {
+      appendChild(node) {
+        node.isConnected = true
+        appended.push(node)
+      },
+    },
+  }
+  globalThis.getComputedStyle = () => {
+    computedStyleCalls++
+    return new Proxy({}, { get: (_t, prop) => `val-${String(prop)}` })
+  }
+  try {
+    const autosizeSrc = readFileSync(fileURLToPath(new URL('../src/terminal/autosize.ts', import.meta.url)), 'utf8')
+    const stripped = autosizeSrc.replace(/^import\s+.*from\s+['"]react['"];?\n/m, 'const useEffect = () => {};\n')
+    const { outputText } = ts.transpileModule(stripped, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    })
+    const { fitComposer } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+    const el = makeFakeTextarea(400)
+    el.value = 'a'
+    fitComposer(el, 200)
+    assert.equal(computedStyleCalls, 1, 'initial fitComposer reads computed style once')
+    el.value = 'ab'
+    fitComposer(el, 200)
+    el.value = 'abc'
+    fitComposer(el, 200)
+    assert.equal(computedStyleCalls, 1, 'typing at same width skips getComputedStyle completely')
+    el.clientWidth = 360
+    fitComposer(el, 200)
+    assert.equal(computedStyleCalls, 2, 'width change invalidates style cache and refreshes computed style')
+  } finally {
+    globalThis.document = origDoc
+    globalThis.getComputedStyle = origGetCS
+  }
+}
+
+console.log('perf-hotfix: all tests passed')

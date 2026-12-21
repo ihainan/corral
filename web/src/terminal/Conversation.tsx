@@ -28,6 +28,7 @@ import { StatusItem, usePhoneScreen, useWorkbench } from '../workbench'
 import { CHANGES_PANEL_KEY, changesPanelKey, composing, FILES_PANEL_KEY, filesPanelKey, FIND_IN_CONVO_KEY, findInConvoKey, foldAllKey, helpKey, jumpKey, MODEL_PICK_KEY, modelPickKey, onMac, pickKey, RAIL_KEYS, sideKey, SPLIT_TOGGLE_KEY, SUBS_OPEN_KEY, switchKey, TAB_NEXT_KEY, TAB_PREV_KEY, takenFromTerminal, TERM_VIEW_KEY, terminalHasKeys, termViewKey } from './pageKeys'
 import { PanelWindow } from './PanelWindow'
 import { onPaneTerminalClaim, resolveTermViewKeep } from './termViewKeep'
+import { computeQuietTiming, computeRenderFloor, INITIAL_VISIBLE_ITEMS, UNREAD_TAIL_INCLUDE_MAX, VISIBLE_ITEMS_STEP, visibleTailCountForIndex } from './convoPerf'
 import { firstShown, isShown, modalShown, useEffectOnChange, useOnHide } from '../shown'
 import { keepNames, keptNames, local, onClearUserStorage, subscribeKeptNames, toggleKeptName } from '../storage'
 import { useFlip } from '../flip'
@@ -328,6 +329,191 @@ function useTick(on: boolean): number {
   return now
 }
 
+// Schedule quiet / quietLong transitions only at exact threshold boundaries
+// (HINT_AFTER, QUIET_LONG, and subsequent 60s minutes), avoiding 1 Hz top-level
+// re-renders of ConversationView while an agent is working.
+function useQuietState(
+  working: boolean,
+  changedAt: number,
+  since: number,
+  failing: boolean,
+  quietAt: number | undefined,
+): { quiet: boolean; quietLong: number } {
+  const [, setTick] = useState(0)
+  const res = computeQuietTiming({
+    working,
+    now: Date.now(),
+    changedAt,
+    since,
+    failing,
+    quietAt,
+    hintAfterMs: HINT_AFTER,
+    quietLongMs: QUIET_LONG,
+  })
+  const latestRef = useRef({ quiet: res.quiet, quietLong: res.quietLong })
+  latestRef.current = { quiet: res.quiet, quietLong: res.quietLong }
+  useEffect(() => {
+    if (!working) return
+    let timer: number | undefined
+    const schedule = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        timer = undefined
+      }
+      const next = computeQuietTiming({
+        working,
+        now: Date.now(),
+        changedAt,
+        since,
+        failing,
+        quietAt,
+        hintAfterMs: HINT_AFTER,
+        quietLongMs: QUIET_LONG,
+      })
+      if (next.quiet !== latestRef.current.quiet || next.quietLong !== latestRef.current.quietLong) {
+        setTick((n) => n + 1)
+      }
+      if (next.nextDelayMs !== null) {
+        timer = window.setTimeout(schedule, next.nextDelayMs)
+      }
+    }
+    schedule()
+    const onWake = () => {
+      if (typeof document === 'undefined' || !document.hidden) schedule()
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onWake)
+      window.addEventListener('pageshow', onWake)
+    }
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onWake)
+        window.removeEventListener('pageshow', onWake)
+      }
+    }
+  }, [working, changedAt, since, failing, quietAt])
+  return { quiet: res.quiet, quietLong: res.quietLong }
+}
+
+// Leaf 1 Hz elapsed clock for header status bar so ConversationView never ticks at 1 Hz.
+function WorkedForSpan({ start }: { start: number }) {
+  const now = useTick(true)
+  if (now < start) return null
+  return <span className="convo-bar-dur"> · {duration(now - start)}</span>
+}
+
+// Leaf 1 Hz elapsed clock for RunningStatusBar so neither ConversationView nor RunningStatusBar ticks at 1 Hz.
+function RunBarElapsed({ startedAt }: { startedAt: number }) {
+  const now = useTick(true)
+  const elapsedText = formatElapsedClock(computeElapsedMs(startedAt, now))
+  return (
+    <span className="convo-runbar-time" role="status" aria-live="off" aria-label={t('convo.runbar.elapsed', { d: elapsedText })}>
+      {elapsedText}
+    </span>
+  )
+}
+
+// Memoized item list inside `.convo-col` (excludes `composer` prop) so typing
+// in the composer never re-maps or reconciles thousands of history items.
+const ConvoItemsList = memo(function ConvoItemsList({
+  list,
+  renderFloor,
+  unreadAt,
+  folds,
+  unfolded,
+  compactSum,
+  showRunbar,
+  opened,
+  allOpen,
+  canForkEnabled,
+  forkAtRest,
+  lastForkUserSeq,
+  copy,
+  onToggle,
+  onShow,
+  onToggleFold,
+  onShowEarlier,
+  windowBannerRef,
+}: {
+  list: readonly Item[]
+  renderFloor: number
+  unreadAt: number
+  folds: ReturnType<typeof computeFolds>
+  unfolded: Record<string, boolean>
+  compactSum: { sum: Map<Item, ConvoEntry>; taken: Set<Item> }
+  showRunbar: boolean
+  opened: Record<string, boolean>
+  allOpen: ExpandLevel
+  canForkEnabled: boolean
+  forkAtRest: boolean
+  lastForkUserSeq: number
+  copy: (s: string) => void
+  onToggle: (key: string, open: boolean) => void
+  onShow: (key: string, path?: string) => void
+  onToggleFold: (key: string, open: boolean) => void
+  onShowEarlier: () => void
+  windowBannerRef: { current: HTMLDivElement | null }
+}) {
+  const foldShut = (key: string | undefined) => !!key && !(unfolded[key] ?? (allOpen >= 2))
+  return (
+    <>
+      {list.map((it, i) => {
+        const windowed = i < renderFloor
+        const foldMeta = !windowed ? folds.at.get(i) : undefined
+        const canFork =
+          !windowed &&
+          it.kind === 'user' &&
+          canForkEnabled &&
+          !it.e.mid &&
+          !it.e.gone &&
+          !!it.e.id &&
+          (forkAtRest || (lastForkUserSeq >= 0 && it.e.seq < lastForkUserSeq))
+        return (
+          <Fragment key={itemKey(it)}>
+            {i === unreadAt && (
+              <p className="convo-unread" data-aside="" role="separator">
+                <span>{t('convo.unread')}</span>
+              </p>
+            )}
+            {renderFloor > 0 && i === renderFloor && (
+              <div className="convo-window-banner" data-aside="" ref={windowBannerRef}>
+                <button type="button" className="link-btn convo-window-more" onClick={onShowEarlier}>
+                  {t('convo.windowHidden', { n: renderFloor })}
+                </button>
+              </div>
+            )}
+            {foldMeta && (
+              <FoldLine
+                label={foldMeta.label}
+                summary={foldMeta.summary}
+                open={!foldShut(foldMeta.key)}
+                onToggle={(o) => onToggleFold(foldMeta.key, o)}
+              />
+            )}
+            {/* (Not shown, held in its place: the column's children stay one to an item, as jumps and the scroll kept count them.) */}
+            {windowed || compactSum.taken.has(it) || foldShut(folds.of.get(it)) || shouldSuppressInlineLiveWork(it, showRunbar) ? (
+              <div className="convo-held" aria-hidden="true" />
+            ) : (
+              <ListItem
+                it={it}
+                sum={compactSum.sum.get(it)}
+                copy={copy}
+                open={it.kind === 'work' ? (opened[it.key] ?? (allOpen >= 1)) : false}
+                canFork={canFork}
+                onToggle={onToggle}
+                onShow={onShow}
+              />
+            )}
+          </Fragment>
+        )
+      })}
+    </>
+  )
+})
+
 // An animation run only while it can be seen: on the screen, the page in
 // front (data-run on the element; terminal.css pauses it without). Measured
 // 11-13: the live line's band of light, scrolled out of view, still painted
@@ -591,7 +777,7 @@ export function ConversationView({
     const sideSlot = on && side && !externalSide ? page!.querySelector('.wb-side-slot') : null
     setWbSlot((was) => (was === slot ? was : slot))
     setWbSideSlot((was) => (was === sideSlot ? was : sideSlot))
-  })
+  }, [wbWide, Boolean(side), Boolean(externalSide), active])
   const inWb = wbWide && !!wbSlot
   const wbWideNow = useRef(wbWide)
   wbWideNow.current = wbWide
@@ -960,10 +1146,9 @@ export function ConversationView({
   // line (nothing to gain). 11-13, the person's choice: before, every turn
   // showed its way there in full, a step quieter than the answer.
   const [unfolded, setUnfolded] = useState<Record<string, boolean>>({})
+  const onToggleFold = useCallback((key: string, open: boolean) => setUnfolded((u) => ({ ...u, [key]: open })), [])
   const langKey = getLang()
   const folds = useMemo(() => computeFolds(list, t, { foldLatest: !(working || waits), lang: langKey }), [list, working, waits, langKey])
-  // (As a run's line: opened or shut by hand, else as all are — Ctrl+O.)
-  const foldShut = (key: string | undefined) => !!key && !(unfolded[key] ?? (allOpen >= 2))
   const heldNow = useRef({ compactSum, folds })
   heldNow.current = { compactSum, folds }
   // The rail's turns, and where each is in the list: of the same turns as
@@ -1186,7 +1371,10 @@ export function ConversationView({
   // (where they can be looked into) and commands — one after another from a
   // panel, whichever it is (11-14). By the log's ids only.
   const subsOk = !convo.bind?.agent || convo.bind.agent === 'claude' || convo.bind.agent === 'codex' || convo.bind.agent === 'agy'
-  const work = buildWorkItems(runningItems, bgLiveCmds, { subsOk, isSubId, endedCmds: convo.endedCmds })
+  const work = useMemo(
+    () => buildWorkItems(runningItems, bgLiveCmds, { subsOk, isSubId, endedCmds: convo.endedCmds }),
+    [runningItems, bgLiveCmds, subsOk, convo.endedCmds],
+  )
   const workHasAgents = work.some((r) => r.kind === 'agent')
   const workHasCmds = work.some((r) => r.kind === 'cmd')
   const workMixed = workHasAgents && workHasCmds
@@ -1222,11 +1410,7 @@ export function ConversationView({
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
   }, [working])
-  const now = useTick(working)
-  const quiet = working && now - Math.max(convo.changedAt, since) > HINT_AFTER
-  // (Long: by how long since its log last grew, as the gateway counts it;
-  // not while reading fails, which is said otherwise.)
-  const quietLong = working && !convo.failing && convo.quietAt !== undefined && now - convo.quietAt >= QUIET_LONG ? now - convo.quietAt : 0
+  const { quiet, quietLong } = useQuietState(working, convo.changedAt, since, convo.failing, convo.quietAt)
   // (Compacting long after its log's last word: Claude Code's while it sat
   // idle — its turn was over, nothing comes after it.)
   const compactIdle = !!compacting && convo.quietAt !== undefined && since - convo.quietAt > IDLE_COMPACT_GAP
@@ -1263,6 +1447,46 @@ export function ConversationView({
   // line before the first item that begins after it), for this visit.
   const [unreadAfter, setUnreadAfter] = useState<number | null>(null)
   const unreadAt = unreadAfter === null ? -1 : list.findIndex((it) => startSeq(it) > unreadAfter)
+  const unreadAtNow = useRef(unreadAt)
+  unreadAtNow.current = unreadAt
+  const [visibleTailCount, setVisibleTailCount] = useState(INITIAL_VISIBLE_ITEMS)
+  const visibleTailCountNow = useRef(visibleTailCount)
+  visibleTailCountNow.current = visibleTailCount
+  // Pin the starting item key of the mounted window while reading history or
+  // after initial unread inclusion so tail appends never re-collapse items.
+  const pinnedFloorKeyRef = useRef<string | null>(null)
+  const pinnedFloorIdxRef = useRef(-1)
+  const initialUnreadDecidedRef = useRef<string | null>(null)
+  const expandingWindowRef = useRef(false)
+  const expandPrevFloorRef = useRef(0)
+  const expandUnlockFrameRef = useRef<number | null>(null)
+  const pendingUnreadScrollRef = useRef<{ of?: string; gen: number; auto: boolean; readAt?: number } | null>(null)
+  const [unreadJumpTick, setUnreadJumpTick] = useState(0)
+  const going = useRef(0)
+  const pendingLandRef = useRef<{ n: number; of?: string; gen: number; key: string } | null>(null)
+  const pendingGoToRef = useRef<{
+    n: number
+    of?: string
+    gen: number
+    key: string
+    idx: number
+    field: string
+    tool?: string
+    stepKey?: string
+    needsExpand: boolean
+    expanded: boolean
+    gone: () => void
+  } | null>(null)
+  const [goToTick, setGoToTick] = useState(0)
+  useEffect(() => {
+    return () => {
+      if (expandUnlockFrameRef.current !== null) {
+        cancelAnimationFrame(expandUnlockFrameRef.current)
+        expandUnlockFrameRef.current = null
+      }
+      expandingWindowRef.current = false
+    }
+  }, [])
   // (Coming back to it while following: shown from that line, if there is
   // more than a screen of it; once, as soon as the line is known.)
   const toUnread = useRef<{ after: number; until: number; readAt: number } | null>(null)
@@ -1302,7 +1526,20 @@ export function ConversationView({
       leftRead.set(was.of, r.at)
       while (leftRead.size > 50) leftRead.delete(leftRead.keys().next().value!)
     }
-    if (was?.of) keepAt(was.of, { gen: was.gen, stuck: stuck.current, anchors: anchors.current, noted: notedList.current, opened: openedNow.current, allOpen: allOpenNow.current, unfolded: unfoldedNow.current })
+    if (was?.of) {
+      const shownCount = Math.max(visibleTailCountNow.current, Math.max(0, listNow.current.length - renderFloorNow.current))
+      keepAt(was.of, {
+        gen: was.gen,
+        stuck: stuck.current,
+        anchors: anchors.current,
+        noted: notedList.current,
+        opened: openedNow.current,
+        allOpen: allOpenNow.current,
+        unfolded: unfoldedNow.current,
+        visibleTailCount: shownCount,
+        pinnedFloorKey: pinnedFloorKeyRef.current,
+      })
+    }
   }, [])
   useLayoutEffect(() => {
     // (The same conversation shown again — from a tab behind, its state kept —: only where it was put back, as
@@ -1316,11 +1553,31 @@ export function ConversationView({
       } else {
         anchors.current = p.anchors
         restoring.current = p
+        if (p.pinnedFloorKey !== undefined) {
+          pinnedFloorKeyRef.current = p.pinnedFloorKey
+          pinnedFloorIdxRef.current = -1
+        }
+        if (p.visibleTailCount && p.visibleTailCount > visibleTailCountNow.current) {
+          visibleTailCountNow.current = p.visibleTailCount
+          setVisibleTailCount((cur) => Math.max(cur, p.visibleTailCount!))
+        }
       }
       comeBack() // (what came while it was behind: marked as on coming back to it — its active stayed true, frozen)
       return
     }
-    if (shownOf.current?.of !== convo.of) keepPlace()
+    if (shownOf.current?.of !== convo.of) {
+      keepPlace()
+    }
+    expandingWindowRef.current = false
+    expandPrevFloorRef.current = 0
+    if (expandUnlockFrameRef.current !== null) {
+      cancelAnimationFrame(expandUnlockFrameRef.current)
+      expandUnlockFrameRef.current = null
+    }
+    pendingUnreadScrollRef.current = null
+    pendingGoToRef.current = null
+    pendingLandRef.current = null
+    initialUnreadDecidedRef.current = null
     shownOf.current = { of: convo.of, gen: convo.gen }
     const seen = convo.of ? reads.get(convo.of) : undefined
     // (What is new may come with the next read, after what was kept shows.)
@@ -1334,6 +1591,25 @@ export function ConversationView({
       // what is put back is what will be drawn.)
       const keys = new Set(list.flatMap((it) => (it.kind === 'work' ? [it.key] : [])))
       if (!Object.keys(p.opened).every((k) => keys.has(k))) p.opened = Object.fromEntries(Object.entries(p.opened).filter(([k]) => keys.has(k)))
+    }
+    if (back) {
+      let restoredTail = Math.max(INITIAL_VISIBLE_ITEMS, p.visibleTailCount ?? INITIAL_VISIBLE_ITEMS)
+      const anchorKey = p.anchors[0]?.key
+      if (anchorKey) {
+        const anchorIdx = list.findIndex((it) => placeKey(it) === anchorKey)
+        if (anchorIdx >= 0) {
+          restoredTail = visibleTailCountForIndex(list.length, anchorIdx, restoredTail)
+        }
+      }
+      visibleTailCountNow.current = restoredTail
+      setVisibleTailCount(restoredTail)
+      pinnedFloorKeyRef.current = p.pinnedFloorKey ?? null
+      pinnedFloorIdxRef.current = -1
+    } else {
+      visibleTailCountNow.current = INITIAL_VISIBLE_ITEMS
+      setVisibleTailCount(INITIAL_VISIBLE_ITEMS)
+      pinnedFloorKeyRef.current = null
+      pinnedFloorIdxRef.current = -1
     }
     stuck.current = !back
     setAway(back)
@@ -1377,6 +1653,58 @@ export function ConversationView({
   // for the search, its top near, does not read on by itself.)
   const [searching, setSearching] = useState(false)
   const [turnsShown, setTurnsShown] = useState(false) // (the panel of the person's turns in the whole log: convoTurnsPanel)
+  let maxFloor: number | null = null
+  const pinnedKey = pinnedFloorKeyRef.current
+  if (pinnedKey && list.length > 0) {
+    const prevIdx = pinnedFloorIdxRef.current
+    if (prevIdx >= 0 && prevIdx < list.length && itemKey(list[prevIdx]) === pinnedKey) {
+      maxFloor = prevIdx
+    } else {
+      const foundIdx = list.findIndex((it) => itemKey(it) === pinnedKey)
+      if (foundIdx >= 0) {
+        // When already expanded to 0 and loadOlder prepended earlier items, keep
+        // the newly prepended history mounted instead of hiding it behind a floor.
+        if (prevIdx === 0 && foundIdx > 0) {
+          pinnedFloorKeyRef.current = itemKey(list[0])
+          pinnedFloorIdxRef.current = 0
+          maxFloor = 0
+        } else {
+          pinnedFloorIdxRef.current = foundIdx
+          maxFloor = foundIdx
+        }
+      } else {
+        pinnedFloorIdxRef.current = -1
+      }
+    }
+  }
+  const unreadDecisionKey = `${convo.of ?? ''}:${convo.gen}:${unreadAfter ?? ''}`
+  const allowUnreadWindow = unreadAt >= 0 && initialUnreadDecidedRef.current !== unreadDecisionKey
+  const renderFloor = computeRenderFloor({
+    listLength: list.length,
+    visibleTailCount,
+    searchOpen: searching,
+    unreadAt,
+    allowUnreadWindow,
+    maxFloor,
+  })
+  if (!searching && list.length > 0) {
+    if (allowUnreadWindow) {
+      initialUnreadDecidedRef.current = unreadDecisionKey
+      const baseFloor = Math.max(0, list.length - visibleTailCount)
+      if (renderFloor === unreadAt && renderFloor < baseFloor && renderFloor < list.length) {
+        pinnedFloorKeyRef.current = itemKey(list[renderFloor])
+        pinnedFloorIdxRef.current = renderFloor
+      }
+    }
+    if (!stuck.current && renderFloor < list.length) {
+      if (pinnedFloorKeyRef.current === null || (maxFloor !== null && renderFloor < maxFloor)) {
+        pinnedFloorKeyRef.current = itemKey(list[renderFloor])
+        pinnedFloorIdxRef.current = renderFloor
+      }
+    }
+  }
+  const renderFloorNow = useRef(renderFloor)
+  renderFloorNow.current = renderFloor
   olderPausedNow.current = olderPaused || searching || turnsShown // (the turns panel reads back on its own, as asked: not the top's reading too — review517)
   // (Brought something: the first entry is an earlier one. What came at the end meanwhile does not count.)
   const firstSeq = convo.entries.length ? convo.entries[0].seq : 0
@@ -1397,6 +1725,7 @@ export function ConversationView({
   // The part before, read in when its line comes near (as the top is
   // scrolled to): what was in view stays where it was as it goes in above.
   const olderRef = useRef<HTMLParagraphElement>(null)
+  const windowBannerRef = useRef<HTMLDivElement>(null)
   const convoNow = useRef(convo)
   convoNow.current = convo
   useEffect(() => {
@@ -1406,13 +1735,14 @@ export function ConversationView({
     const io = new IntersectionObserver(
       (es) => {
         const c = convoNow.current
+        if (renderFloorNow.current > 0) return
         if (es.some((e) => e.isIntersecting) && c.older && !c.olderCut && !c.loadingOlder && !olderPausedNow.current) c.loadOlder()
       },
       { root, rootMargin: '600px 0px 0px 0px' },
     )
     io.observe(el)
     return () => io.disconnect()
-  }, [convo.older, convo.olderCut, convo.loadingOlder, convo.of, olderPaused, searching, turnsShown])
+  }, [convo.older, convo.olderCut, convo.loadingOlder, convo.of, olderPaused, searching, turnsShown, renderFloor])
   // What is in view stays where it is as items come in or change above it
   // (the part before read in, a turn opened higher up), unless the end is
   // kept in view: a few items in view are noted with where they are, and
@@ -1439,8 +1769,10 @@ export function ConversationView({
     const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
     const out: Anchor[] = []
     const last = listNow.current.length ? placeKey(listNow.current[listNow.current.length - 1]) : ''
-    // (The first in view by halving: a long conversation has thousands.)
-    let lo = 0
+    const floor = Math.max(0, renderFloorNow.current)
+    // (The first in view by halving: start at renderFloor so zero-height
+    // .convo-held placeholders before it never become scroll anchors.)
+    let lo = Math.min(floor, kids.length)
     let hi = kids.length
     while (lo < hi) {
       const mid = (lo + hi) >> 1
@@ -1448,9 +1780,13 @@ export function ConversationView({
       else hi = mid
     }
     for (let i = lo; i < kids.length && out.length < 5; i++) {
+      if (i < floor) continue
+      const node = kids[i]
+      if (node.classList.contains('convo-held')) continue
       const it = listNow.current[i]
-      const r = kids[i].getBoundingClientRect()
+      const r = node.getBoundingClientRect()
       if (!it || r.top >= view.bottom) break
+      if (r.bottom <= view.top) continue
       out.push({ key: placeKey(it), top: r.top - view.top, fromEnd: listNow.current.length - i, last })
     }
     anchors.current = out
@@ -1466,8 +1802,17 @@ export function ConversationView({
     // (Of the list, the last item begun in the view's top quarter — the
     // first in it, at least; at the end, the last of all.)
     let upTo = lo
+    while (upTo < kids.length && kids[upTo].classList.contains('convo-held')) upTo++
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 4) upTo = kids.length - 1
-    else while (upTo + 1 < kids.length && kids[upTo + 1].getBoundingClientRect().top < view.top + view.height / 4) upTo++
+    else {
+      let cur = upTo
+      while (cur + 1 < kids.length) {
+        cur++
+        if (kids[cur].classList.contains('convo-held')) continue
+        if (kids[cur].getBoundingClientRect().top < view.top + view.height / 4) upTo = cur
+        else break
+      }
+    }
     // (The last turn at or before it: by halving.)
     let a = 0
     let b = r.at.length
@@ -1478,16 +1823,55 @@ export function ConversationView({
     }
     railAt.set(a > 0 ? r.turns[a - 1].key : '')
   }, [railAt])
+  const requestUnreadJump = useCallback((opts: { auto: boolean; readAt?: number }) => {
+    const uAt = unreadAtNow.current
+    if (uAt < 0) return
+    const { of, gen } = convoNow.current
+    if (uAt < renderFloorNow.current) {
+      if (opts.auto && listNow.current.length - uAt > UNREAD_TAIL_INCLUDE_MAX && opts.readAt !== undefined && Date.now() - opts.readAt > UNREAD_STALE_MS) {
+        setFarUnread(true)
+        return
+      }
+      const nextTail = visibleTailCountForIndex(listNow.current.length, uAt, visibleTailCountNow.current)
+      visibleTailCountNow.current = nextTail
+      const nextFloor = Math.max(0, listNow.current.length - nextTail)
+      if (listNow.current[nextFloor]) {
+        pinnedFloorKeyRef.current = itemKey(listNow.current[nextFloor])
+        pinnedFloorIdxRef.current = nextFloor
+      }
+      pendingUnreadScrollRef.current = { of, gen, auto: opts.auto, readAt: opts.readAt }
+      setVisibleTailCount((cur) => visibleTailCountForIndex(listNow.current.length, uAt, cur))
+      setUnreadJumpTick((x) => x + 1)
+      return
+    }
+    pendingUnreadScrollRef.current = { of, gen, auto: opts.auto, readAt: opts.readAt }
+    setUnreadJumpTick((x) => x + 1)
+  }, [])
   useLayoutEffect(() => {
     const el = box.current
     const c = col.current
     // (Being put back: not before its items are opened as they were, nor noted till then.)
     const r = restoring.current
     if (r && (opened !== r.opened || allOpen !== r.allOpen || unfolded !== r.unfolded)) return
-    if (el && c && !stuck.current && anchors.current.length) {
+    const kids = c ? [...c.children].filter((k) => !k.hasAttribute('data-aside')) : []
+    const at = new Map(list.map((it, i) => [placeKey(it), i]))
+    const mountedAt = (idx: number): HTMLElement | undefined => {
+      if (idx < renderFloor || idx < 0 || idx >= kids.length) return undefined
+      const node = kids[idx] as HTMLElement | undefined
+      if (!node || node.classList.contains('convo-held')) return undefined
+      return node
+    }
+    if (r && r.anchors.length) {
+      const wantedIdx = r.anchors.map((a) => at.get(a.key)).find((idx): idx is number => idx !== undefined)
+      if (wantedIdx !== undefined && wantedIdx < renderFloor) {
+        const nextTail = visibleTailCountForIndex(list.length, wantedIdx, visibleTailCountNow.current)
+        visibleTailCountNow.current = nextTail
+        setVisibleTailCount((cur) => visibleTailCountForIndex(list.length, wantedIdx, cur))
+        return
+      }
+    }
+    if (el && c && !stuck.current && anchors.current.length && !pendingGoToRef.current && !pendingLandRef.current) {
       const view = el.getBoundingClientRect()
-      const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
-      const at = new Map(list.map((it, i) => [placeKey(it), i]))
       const lastNow = list.length ? placeKey(list[list.length - 1]) : ''
       // (None there by its key, the end as it was: by its place from the end,
       // if what is there now is new: one there before is another item, moved.)
@@ -1495,12 +1879,16 @@ export function ConversationView({
         const before = new Set(notedList.current.map(placeKey))
         return anchors.current.find((a) => {
           const j = list.length - a.fromEnd
-          return a.last === lastNow && j >= 0 && j < list.length && !before.has(placeKey(list[j]))
+          return a.last === lastNow && j >= 0 && j < list.length && !!mountedAt(j) && !before.has(placeKey(list[j]))
         })
       }
-      const hit = anchors.current.find((a) => at.has(a.key)) ?? byPlace()
+      const hit =
+        anchors.current.find((a) => {
+          const idx = at.get(a.key)
+          return idx !== undefined && !!mountedAt(idx)
+        }) ?? byPlace()
       const i = hit ? (at.get(hit.key) ?? list.length - hit.fromEnd) : -1
-      const k = hit ? kids[i] : undefined
+      const k = hit ? mountedAt(i) : undefined
       if (hit && k) {
         const d = k.getBoundingClientRect().top - view.top - hit.top
         if (Math.abs(d) >= 1) {
@@ -1515,27 +1903,145 @@ export function ConversationView({
       }
     }
     restoring.current = null
+    if (expandingWindowRef.current && (renderFloor < expandPrevFloorRef.current || renderFloor === 0)) {
+      if (expandUnlockFrameRef.current !== null) cancelAnimationFrame(expandUnlockFrameRef.current)
+      expandUnlockFrameRef.current = requestAnimationFrame(() => {
+        expandUnlockFrameRef.current = null
+        expandingWindowRef.current = false
+      })
+    }
     const tu = toUnread.current
     if (tu && Date.now() > tu.until) toUnread.current = null // (too late: what comes now is followed as it comes)
     else if (tu && tu.after === unreadAfter && el && c && unreadAt >= 0) {
       toUnread.current = null
-      const line = stuck.current ? c.querySelector<HTMLElement>(':scope > .convo-unread') : null
-      const below = line ? el.scrollHeight - (line.offsetTop - c.offsetTop) : 0
-      // (More than a screen of it: shown from that line — unless it is far up
-      // and was read long ago, then from the end, a button to it — 11-05:
-      // back on an iPad three hours after reading on a Mac, it went sixteen
-      // screens up. Back soon, read on from there however much came.)
-      if (line && below > el.clientHeight * UNREAD_FAR && Date.now() - tu.readAt > UNREAD_STALE_MS) setFarUnread(true)
-      else if (line && below > el.clientHeight) {
-        stuck.current = false
-        setAway(true)
-        el.scrollTop += line.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
-        did.current.set = el.scrollTop
+      if (stuck.current) {
+        if (unreadAt < renderFloor) {
+          if (list.length - unreadAt > UNREAD_TAIL_INCLUDE_MAX && Date.now() - tu.readAt > UNREAD_STALE_MS) {
+            setFarUnread(true)
+          } else {
+            const nextTail = visibleTailCountForIndex(list.length, unreadAt, visibleTailCountNow.current)
+            visibleTailCountNow.current = nextTail
+            const nextFloor = Math.max(0, list.length - nextTail)
+            if (list[nextFloor]) {
+              pinnedFloorKeyRef.current = itemKey(list[nextFloor])
+              pinnedFloorIdxRef.current = nextFloor
+            }
+            pendingUnreadScrollRef.current = { of: convo.of, gen: convo.gen, auto: true, readAt: tu.readAt }
+            setVisibleTailCount((cur) => visibleTailCountForIndex(list.length, unreadAt, cur))
+          }
+        } else {
+          pendingUnreadScrollRef.current = { of: convo.of, gen: convo.gen, auto: true, readAt: tu.readAt }
+        }
+      }
+    }
+    const pu = pendingUnreadScrollRef.current
+    if (pu && el && c) {
+      if (pu.of !== convo.of || pu.gen !== convo.gen || unreadAt < 0) {
+        pendingUnreadScrollRef.current = null
+      } else if (unreadAt < renderFloor) {
+        const nextTail = visibleTailCountForIndex(list.length, unreadAt, visibleTailCountNow.current)
+        visibleTailCountNow.current = nextTail
+        setVisibleTailCount((cur) => visibleTailCountForIndex(list.length, unreadAt, cur))
+      } else {
+        pendingUnreadScrollRef.current = null
+        const line = c.querySelector<HTMLElement>(':scope > .convo-unread')
+        if (line) {
+          if (pu.auto) {
+            const below = el.scrollHeight - (line.offsetTop - c.offsetTop)
+            if (stuck.current) {
+              // (More than a screen of it: shown from that line — unless it is far up
+              // and was read long ago, then from the end, a button to it — 11-05:
+              // back on an iPad three hours after reading on a Mac, it went sixteen
+              // screens up. Back soon, read on from there however much came.)
+              if (below > el.clientHeight * UNREAD_FAR && pu.readAt !== undefined && Date.now() - pu.readAt > UNREAD_STALE_MS) {
+                setFarUnread(true)
+              } else if (below > el.clientHeight) {
+                stuck.current = false
+                setAway(true)
+                if (list[renderFloor]) {
+                  pinnedFloorKeyRef.current = itemKey(list[renderFloor])
+                  pinnedFloorIdxRef.current = renderFloor
+                }
+                el.scrollTop += line.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
+                did.current.set = el.scrollTop
+              }
+            }
+          } else {
+            stuck.current = false
+            did.current.glide = false
+            setAway(true)
+            if (list[renderFloor]) {
+              pinnedFloorKeyRef.current = itemKey(list[renderFloor])
+              pinnedFloorIdxRef.current = renderFloor
+            }
+            el.scrollTop += line.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
+            did.current.set = el.scrollTop
+          }
+        }
       }
     }
     note()
     markRead()
-  })
+  }, [list, opened, allOpen, unfolded, renderFloor, unreadAfter, unreadAt, unreadJumpTick, searching, active, termShown, convo.of, convo.gen, note, markRead, pin])
+  const showEarlier = useCallback(() => {
+    const floor = renderFloorNow.current
+    if (expandingWindowRef.current || floor <= 0) return
+    expandingWindowRef.current = true
+    expandPrevFloorRef.current = floor
+    if (expandUnlockFrameRef.current !== null) {
+      cancelAnimationFrame(expandUnlockFrameRef.current)
+      expandUnlockFrameRef.current = null
+    }
+    const el = box.current
+    const c = col.current
+    let firstAnchor: Anchor | null = null
+    if (el && c) {
+      const view = el.getBoundingClientRect()
+      const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
+      const last = listNow.current.length ? placeKey(listNow.current[listNow.current.length - 1]) : ''
+      for (let i = floor; i < kids.length; i++) {
+        const node = kids[i] as HTMLElement
+        if (node.classList.contains('convo-held')) continue
+        const r = node.getBoundingClientRect()
+        if (r.bottom > view.top) {
+          const it = listNow.current[i]
+          if (it) firstAnchor = { key: placeKey(it), top: r.top - view.top, fromEnd: listNow.current.length - i, last }
+          break
+        }
+      }
+    }
+    note()
+    if (firstAnchor) {
+      anchors.current = [firstAnchor, ...anchors.current.filter((a) => a.key !== firstAnchor!.key)]
+      notedList.current = listNow.current
+    }
+    stuck.current = false
+    const currentShown = Math.max(0, listNow.current.length - floor)
+    const nextTail = Math.max(visibleTailCountNow.current, currentShown) + VISIBLE_ITEMS_STEP
+    visibleTailCountNow.current = nextTail
+    const nextFloor = Math.max(0, listNow.current.length - nextTail)
+    if (listNow.current[nextFloor]) {
+      pinnedFloorKeyRef.current = itemKey(listNow.current[nextFloor])
+      pinnedFloorIdxRef.current = nextFloor
+    }
+    setVisibleTailCount((n) => Math.max(n, currentShown) + VISIBLE_ITEMS_STEP)
+  }, [note])
+  useEffect(() => {
+    const el = windowBannerRef.current
+    const root = box.current
+    if (!el || !root || renderFloor <= 0 || !active) return
+    const io = new IntersectionObserver(
+      (es) => {
+        if (expandingWindowRef.current) return
+        if (!stuck.current && es.some((e) => e.isIntersecting) && renderFloorNow.current > 0) {
+          showEarlier()
+        }
+      },
+      { root, rootMargin: '400px 0px 0px 0px' },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [renderFloor, active, convo.of, showEarlier])
   const isStandaloneEmptyState =
     (Boolean(starting) && (convo.status === 'loading' || (convo.status === 'none' && !convo.bind)) && pending.length === 0) ||
     convo.status === 'loading' ||
@@ -1578,6 +2084,8 @@ export function ConversationView({
     const follow = () => {
       stuck.current = true
       g.glide = false
+      pinnedFloorKeyRef.current = null
+      pinnedFloorIdxRef.current = -1
       setAway(false)
     }
     let noting = 0
@@ -1623,6 +2131,11 @@ export function ConversationView({
         } else if (theirs) {
           stuck.current = false
           g.glide = false
+          const f = renderFloorNow.current
+          if (pinnedFloorKeyRef.current === null && f < listNow.current.length && listNow.current[f]) {
+            pinnedFloorKeyRef.current = itemKey(listNow.current[f])
+            pinnedFloorIdxRef.current = f
+          }
         } else if (!ours) pin()
       } else if (end && down) follow()
       setAway(!stuck.current && !atEnd())
@@ -1720,6 +2233,11 @@ export function ConversationView({
       stuck.current = false
       did.current.glide = false
       setAway(true)
+      const f = renderFloorNow.current
+      if (f < listNow.current.length && listNow.current[f]) {
+        pinnedFloorKeyRef.current = itemKey(listNow.current[f])
+        pinnedFloorIdxRef.current = f
+      }
       const topOffset = overlayPadRef.current.top > 0 ? overlayPadRef.current.top : 8
       el.scrollTop += to.getBoundingClientRect().top - el.getBoundingClientRect().top - topOffset
       did.current.set = el.scrollTop
@@ -1735,7 +2253,11 @@ export function ConversationView({
     if (!el || !c) return
     const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
     const top = el.getBoundingClientRect().top
-    const mine = listNow.current.flatMap((it, i) => (it.kind === 'user' && !it.e.mid && kids[i] ? [kids[i] as HTMLElement] : []))
+    const floor = renderFloorNow.current
+    const mine = listNow.current.flatMap((it, i) => {
+      const node = kids[i] as HTMLElement | undefined
+      return i >= floor && it.kind === 'user' && !it.e.mid && node && !node.classList.contains('convo-held') ? [node] : []
+    })
     const at = (k: HTMLElement) => k.getBoundingClientRect().top - top
     const from = jumpedTo.current && jumpedTo.current.isConnected ? mine.indexOf(jumpedTo.current) : -1
     let to: HTMLElement | undefined
@@ -1744,6 +2266,32 @@ export function ConversationView({
     else if (dir < 0) to = mine.filter((k) => (stuck.current ? at(k) < el.clientHeight - 24 && Math.abs(at(k) - 8) > 4 : at(k) < 4)).pop()
     else to = mine.find((k) => at(k) > 12)
     if (!to) {
+      if (dir < 0 && floor > 0) {
+        let prevUserIdx = -1
+        for (let idx = floor - 1; idx >= 0; idx--) {
+          const it = listNow.current[idx]
+          if (it.kind === 'user' && !it.e.mid) {
+            prevUserIdx = idx
+            break
+          }
+        }
+        if (prevUserIdx >= 0) {
+          const targetKey = itemKey(listNow.current[prevUserIdx])
+          const n = ++going.current
+          pendingGoToRef.current = null
+          const nextTail = visibleTailCountForIndex(listNow.current.length, prevUserIdx, visibleTailCountNow.current)
+          visibleTailCountNow.current = nextTail
+          const nextFloor = Math.max(0, listNow.current.length - nextTail)
+          if (listNow.current[nextFloor]) {
+            pinnedFloorKeyRef.current = itemKey(listNow.current[nextFloor])
+            pinnedFloorIdxRef.current = nextFloor
+          }
+          pendingLandRef.current = { n, of: convoNow.current.of, gen: convoNow.current.gen, key: targetKey }
+          setVisibleTailCount((cur) => visibleTailCountForIndex(listNow.current.length, prevUserIdx, cur))
+          setGoToTick((x) => x + 1)
+          return
+        }
+      }
       const cv = convoNow.current
       if (dir < 0 && cv.older && !cv.olderCut && !cv.loadingOlder && !olderPausedNow.current) {
         upAfterOlder.current = { seq: cv.entries[0]?.seq ?? 0, of: cv.of, gen: cv.gen }
@@ -1757,11 +2305,28 @@ export function ConversationView({
   const goTurn = useCallback(
     (key: string) => {
       upAfterOlder.current = null
+      const idx = listNow.current.findIndex((it) => itemKey(it) === key)
+      if (idx < 0) return
+      const floorAfterClose = Math.max(0, listNow.current.length - visibleTailCountNow.current)
       const c = col.current
-      if (!c) return
-      const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
-      const to = kids[listNow.current.findIndex((it) => itemKey(it) === key)] as HTMLElement | undefined
-      if (to) land(to)
+      const kids = c ? [...c.children].filter((k) => !k.hasAttribute('data-aside')) : []
+      const existing = kids[idx] as HTMLElement | undefined
+      if (idx < renderFloorNow.current || idx < floorAfterClose || !existing || existing.classList.contains('convo-held')) {
+        const n = ++going.current
+        pendingGoToRef.current = null
+        const nextTail = visibleTailCountForIndex(listNow.current.length, idx, visibleTailCountNow.current)
+        visibleTailCountNow.current = nextTail
+        const nextFloor = Math.max(0, listNow.current.length - nextTail)
+        if (listNow.current[nextFloor]) {
+          pinnedFloorKeyRef.current = itemKey(listNow.current[nextFloor])
+          pinnedFloorIdxRef.current = nextFloor
+        }
+        pendingLandRef.current = { n, of: convoNow.current.of, gen: convoNow.current.gen, key }
+        setVisibleTailCount((cur) => visibleTailCountForIndex(listNow.current.length, idx, cur))
+        setGoToTick((x) => x + 1)
+        return
+      }
+      land(existing)
     },
     [land],
   )
@@ -1847,10 +2412,36 @@ export function ConversationView({
   // brought to the top of the view as jump brings one; false (or gone
   // told, by then), it is not among those read in. A later one, another log
   // in front meanwhile: this one called off.
-  const going = useRef(0)
+  const placeGoToTarget = useCallback(
+    (to: HTMLElement) => {
+      const el = box.current
+      if (!el) return
+      stuck.current = false
+      did.current.glide = false
+      setAway(true)
+      const f = renderFloorNow.current
+      if (f < listNow.current.length && listNow.current[f]) {
+        pinnedFloorKeyRef.current = itemKey(listNow.current[f])
+        pinnedFloorIdxRef.current = f
+      }
+      const pad = measureOverlayPad(el)
+      syncOverlayPad(pad.top, pad.bottom)
+      const elRect = el.getBoundingClientRect()
+      const topOffset = pad.top > 0 ? pad.top : 8
+      el.scrollTop += to.getBoundingClientRect().top - elRect.top - topOffset
+      did.current.set = el.scrollTop
+      jumpedTo.current = null
+      note()
+      col.current?.querySelectorAll('.convo-found').forEach((x) => x.classList.remove('convo-found'))
+      void to.offsetWidth
+      to.classList.add('convo-found')
+    },
+    [measureOverlayPad, syncOverlayPad, note],
+  )
   const goTo = useCallback(
     (hit: { key: string; field: string; tool?: string; stepKey?: string }, gone: () => void): boolean => {
       const n = ++going.current
+      pendingLandRef.current = null
       const { of, gen } = convoNow.current
       let i = listNow.current.findIndex((it) => itemKey(it) === hit.key)
       if (i < 0) return false
@@ -1865,6 +2456,21 @@ export function ConversationView({
       }
       const fk = fs.of.get(listNow.current[i])
       if (fk) setUnfolded((u) => ({ ...u, [fk]: true }))
+      // Unconditionally size visibleTailCount for the post-close window
+      // (searchOpen: false) so closing the search panel immediately after goTo
+      // never re-collapses the target into a zero-height .convo-held placeholder.
+      const floorAfterClose = Math.max(0, listNow.current.length - visibleTailCountNow.current)
+      const willBeWindowed = i < floorAfterClose || i < renderFloorNow.current
+      if (willBeWindowed) {
+        const nextTail = visibleTailCountForIndex(listNow.current.length, i, visibleTailCountNow.current)
+        visibleTailCountNow.current = nextTail
+        const nextFloor = Math.max(0, listNow.current.length - nextTail)
+        if (listNow.current[nextFloor]) {
+          pinnedFloorKeyRef.current = itemKey(listNow.current[nextFloor])
+          pinnedFloorIdxRef.current = nextFloor
+        }
+        setVisibleTailCount((cur) => visibleTailCountForIndex(listNow.current.length, i, cur))
+      }
       if (listNow.current[i].kind === 'work') toggle(key, true)
       const hitKey = hit.stepKey || (hit.tool ? `tool:${hit.tool}` : '')
       if (hitKey) {
@@ -1872,60 +2478,110 @@ export function ConversationView({
         if (sk) keepShown(sk, { open: true, full: toolShown.get(sk)?.full ?? false })
       }
       const needsExpand = Boolean(fk || listNow.current[i].kind === 'work' || hit.stepKey || hit.tool || field === 'output' || field === 'summary')
-      const oneFrame = (f: () => void) =>
-        requestAnimationFrame(() => n === going.current && convoNow.current.of === of && convoNow.current.gen === gen && f())
-      const kidOf = () => {
-        const c = col.current
-        if (!c) return undefined
-        const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
-        return kids[listNow.current.findIndex((it) => itemKey(it) === key)] as HTMLElement | undefined
+      pendingGoToRef.current = {
+        n,
+        of,
+        gen,
+        key,
+        idx: i,
+        field,
+        tool: hit.tool,
+        stepKey: hit.stepKey,
+        needsExpand,
+        expanded: false,
+        gone,
       }
-      const place = (to: HTMLElement) => {
-        const el = box.current
-        if (!el) return
-        stuck.current = false
-        did.current.glide = false
-        setAway(true)
-        const pad = measureOverlayPad(el)
-        syncOverlayPad(pad.top, pad.bottom)
-        const elRect = el.getBoundingClientRect()
-        const topOffset = pad.top > 0 ? pad.top : 8
-        el.scrollTop += to.getBoundingClientRect().top - elRect.top - topOffset
-        did.current.set = el.scrollTop
-        jumpedTo.current = null
-        note()
-        col.current?.querySelectorAll('.convo-found').forEach((x) => x.classList.remove('convo-found'))
-        void to.offsetWidth
-        to.classList.add('convo-found')
-      }
-      const cardIn = (to: HTMLElement) =>
-        (hit.stepKey ? to.querySelector<HTMLElement>(`[data-step-key="${CSS.escape(hit.stepKey)}"]`) : null) ??
-        (hit.tool ? to.querySelector<HTMLElement>(`[data-tool="${CSS.escape(hit.tool)}"]`) : null)
-      oneFrame(() => {
-        const to = kidOf()
-        if (!to) return gone()
-        if (!needsExpand) {
-          place(to)
-          return
-        }
-        // (A card already shown keeps its own state: opened here.)
-        cardIn(to)?.querySelector<HTMLElement>(':scope > .convo-step-head[aria-expanded="false"]')?.click()
-        if (field === 'output') to.querySelector<HTMLElement>('.convo-shell-card-toggle[aria-expanded="false"]')?.click()
-        if (field === 'summary') {
-          if (to instanceof HTMLDetailsElement) to.open = true
-          to.querySelectorAll('details:not([open])').forEach((d) => d.setAttribute('open', ''))
-        }
-        oneFrame(() => {
-          // (Found again: gone meanwhile, or drawn anew.)
-          const now = kidOf()
-          if (!now) return gone()
-          place(cardIn(now) ?? now)
-        })
-      })
+      setGoToTick((x) => x + 1)
       return true
     },
-    [note, toggle, measureOverlayPad, syncOverlayPad],
+    [toggle],
   )
+  useLayoutEffect(() => {
+    const pl = pendingLandRef.current
+    if (pl) {
+      if (pl.n !== going.current || convo.of !== pl.of || convo.gen !== pl.gen) {
+        pendingLandRef.current = null
+      } else {
+        const idx = list.findIndex((it) => itemKey(it) === pl.key)
+        if (idx < 0) {
+          pendingLandRef.current = null
+        } else if (idx < renderFloor) {
+          const nextTail = visibleTailCountForIndex(list.length, idx, visibleTailCountNow.current)
+          visibleTailCountNow.current = nextTail
+          setVisibleTailCount((cur) => visibleTailCountForIndex(list.length, idx, cur))
+        } else {
+          const c = col.current
+          const kids = c ? [...c.children].filter((k) => !k.hasAttribute('data-aside')) : []
+          const to = kids[idx] as HTMLElement | undefined
+          if (to && !to.classList.contains('convo-held')) {
+            pendingLandRef.current = null
+            land(to)
+          }
+        }
+      }
+    }
+    const p = pendingGoToRef.current
+    if (!p) return
+    if (p.n !== going.current || convo.of !== p.of || convo.gen !== p.gen) {
+      pendingGoToRef.current = null
+      return
+    }
+    const curIdx = list.findIndex((it) => itemKey(it) === p.key)
+    if (curIdx < 0) {
+      pendingGoToRef.current = null
+      p.gone()
+      return
+    }
+    if (curIdx < renderFloor) {
+      const nextTail = visibleTailCountForIndex(list.length, curIdx, visibleTailCountNow.current)
+      visibleTailCountNow.current = nextTail
+      setVisibleTailCount((cur) => visibleTailCountForIndex(list.length, curIdx, cur))
+      return
+    }
+    const c = col.current
+    if (!c) return
+    const kids = [...c.children].filter((k) => !k.hasAttribute('data-aside'))
+    const to = kids[curIdx] as HTMLElement | undefined
+    if (!to || to.classList.contains('convo-held')) return
+    const cardIn = (root: HTMLElement) =>
+      (p.stepKey ? root.querySelector<HTMLElement>(`[data-step-key="${CSS.escape(p.stepKey)}"]`) : null) ??
+      (p.tool ? root.querySelector<HTMLElement>(`[data-tool="${CSS.escape(p.tool)}"]`) : null)
+    if (p.needsExpand && !p.expanded) {
+      p.expanded = true
+      let toggledSub = false
+      const stepBtn = cardIn(to)?.querySelector<HTMLElement>(':scope > .convo-step-head[aria-expanded="false"]')
+      if (stepBtn) {
+        stepBtn.click()
+        toggledSub = true
+      }
+      if (p.field === 'output') {
+        const shBtn = to.querySelector<HTMLElement>('.convo-shell-card-toggle[aria-expanded="false"]')
+        if (shBtn) {
+          shBtn.click()
+          toggledSub = true
+        }
+      }
+      if (p.field === 'summary') {
+        if (to instanceof HTMLDetailsElement && !to.open) {
+          to.open = true
+          toggledSub = true
+        }
+        to.querySelectorAll('details:not([open])').forEach((d) => {
+          d.setAttribute('open', '')
+          toggledSub = true
+        })
+      }
+      if (toggledSub) {
+        const targetN = p.n
+        requestAnimationFrame(() => {
+          if (pendingGoToRef.current?.n === targetN) setGoToTick((x) => x + 1)
+        })
+        return
+      }
+    }
+    pendingGoToRef.current = null
+    placeGoToTarget(cardIn(to) ?? to)
+  }, [goToTick, list, renderFloor, opened, allOpen, unfolded, searching, convo.of, convo.gen, land, placeGoToTarget])
   // (The part before read in, with something in it: on up, once.)
   useEffect(() => {
     const was = upAfterOlder.current
@@ -2111,6 +2767,13 @@ export function ConversationView({
     if (!termKeep.mounted || termKeep.visible || !termSid || !termPane) return
     return onPaneTerminalClaim(termSid, termPane, () => setKeptTermKey(null))
   }, [termKeep.mounted, termKeep.visible, termSid, termPane])
+  // Unmount hidden embedded terminal after 5s in Chat Mode so it does not keep
+  // consuming PTY streams or holding a WebGL context; toggling back reconnects.
+  useEffect(() => {
+    if (!termKeep.mounted || termKeep.visible) return
+    const timer = window.setTimeout(() => setKeptTermKey(null), 5000)
+    return () => window.clearTimeout(timer)
+  }, [termKeep.mounted, termKeep.visible])
   // (The Files tab asked for a file or a folder: by the page's file acts, while there is a dock.)
   const [filesAsk, setFilesAsk] = useState<FilesAsk | undefined>()
   useEffectOnChange(() => {
@@ -2249,6 +2912,15 @@ export function ConversationView({
   const isReadOnlyConvo = Boolean(readOnly || isPi(stateProgram))
   const switchToTerminal = canTermView && !splitShown ? () => showTermView(true) : onShowTerminal
   const terminalAction = { label: t('convo.switchToTerminal'), onClick: switchToTerminal }
+  const atRest = !!forkWhole
+  const lastForkUserSeq = useMemo(() => {
+    if (!onForkAt) return -1
+    for (let i = convo.entries.length - 1; i >= 0; i--) {
+      const x = convo.entries[i]
+      if (x.role === 'user' && !x.mid && !x.gone && x.id) return x.seq
+    }
+    return -1
+  }, [onForkAt, convo.entries])
   let body: ReactNode
   if (starting && (convo.status === 'loading' || (convo.status === 'none' && !convo.bind)))
     body = (
@@ -2403,29 +3075,26 @@ export function ConversationView({
             </p>
           )
         )}
-        {list.map((it, i) => (
-          <Fragment key={itemKey(it)}>
-            {i === unreadAt && (
-              <p className="convo-unread" data-aside="" role="separator">
-                <span>{t('convo.unread')}</span>
-              </p>
-            )}
-            {folds.at.has(i) && (
-              <FoldLine
-                label={folds.at.get(i)!.label}
-                summary={folds.at.get(i)!.summary}
-                open={!foldShut(folds.at.get(i)!.key)}
-                onToggle={(o) => setUnfolded((u) => ({ ...u, [folds.at.get(i)!.key]: o }))}
-              />
-            )}
-            {/* (Not shown, held in its place: the column's children stay one to an item, as jumps and the scroll kept count them.) */}
-            {compactSum.taken.has(it) || foldShut(folds.of.get(it)) || shouldSuppressInlineLiveWork(it, showRunbar) ? (
-              <div className="convo-held" aria-hidden="true" />
-            ) : (
-              <ListItem it={it} sum={compactSum.sum.get(it)} copy={copy} open={it.kind === 'work' ? (opened[it.key] ?? (allOpen >= 1)) : false} onToggle={toggle} onShow={show} />
-            )}
-          </Fragment>
-        ))}
+        <ConvoItemsList
+          list={list}
+          renderFloor={renderFloor}
+          unreadAt={unreadAt}
+          folds={folds}
+          unfolded={unfolded}
+          compactSum={compactSum}
+          showRunbar={showRunbar}
+          opened={opened}
+          allOpen={allOpen}
+          canForkEnabled={!!onForkAt}
+          forkAtRest={atRest}
+          lastForkUserSeq={lastForkUserSeq}
+          copy={copy}
+          onToggle={toggle}
+          onShow={show}
+          onToggleFold={onToggleFold}
+          onShowEarlier={showEarlier}
+          windowBannerRef={windowBannerRef}
+        />
         {pendingList}
         {working && (quiet || quietLong > 0 || compacting || !!retrying || !!reviewing) && !waitingOn && (
           <p className="convo-working">
@@ -2525,9 +3194,8 @@ export function ConversationView({
     agent && shouldShowHeaderBgNote({ bgBadgeShown: showLiveBgBadge, coveredByRunningStrip: bgCoveredByRunningStrip, barPrimary: barDisplay?.primary, hasBg: barDisplay?.hasBg })
       ? formatBgRunningNote(countBgWork({ bgN: agent.bgN, cmds: agent.cmds, tasks: bgSummary.tasks ?? agent.tasks, bgOverflow: bgSummary.overflowCount }), t, 'convo.status.bg')
       : ''
-  let workedFor = ''
   // (Not while compacting idle: the time since the person's last word is not how long that takes.)
-  if (working && lastUser && now >= lastUser && !compactIdle) workedFor = duration(now - lastUser)
+  const workedStart = working && lastUser && !compactIdle ? lastUser : 0
   // (Its name as the list names its row — the workspace's or pane's name first, the
   // session's title under it — so the bar and the list say one thing: 11-13, the
   // bar had them the other way round. Where the list has no row of it, fall back
@@ -2762,7 +3430,6 @@ export function ConversationView({
   // next message they typed (one taken in during that turn is of it).
   const entriesRef = useRef(convo.entries)
   entriesRef.current = convo.entries
-  const atRest = !!forkWhole
   const forkAt = useMemo(() => {
     if (!onForkAt) return undefined
     const next = (e: ConvoEntry) => {
@@ -2853,17 +3520,21 @@ export function ConversationView({
     return () => visibleOpenTasks.remove(openTaskSourceId)
   }, [active, openTaskSourceId, localOpenTaskIds])
   const openTaskIds = useVisibleOpenTaskIds(active ? localOpenTaskIds : undefined)
-  const sessionCardData = convo.of && convo.status === 'ready'
-    ? cardData(convo, list, mode, effort, hostCmds, runningItems, {
-        live: bgSummary.live,
-        ended: bgSummary.ended,
-        overflowCount: bgOverflowCount,
-        openTaskIds,
-      }, agent?.hostId)
-    : null
-  const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
   const dockInfoVisible =
     active && dockable && dockOpen && !(changes && shownEdits) && !subs?.length && !bgCmd && dockTab === 'info'
+  const sessionCardData = useMemo(
+    () =>
+      convo.of && convo.status === 'ready' && (card || dockInfoVisible)
+        ? cardData(convo, list, mode, effort, hostCmds, runningItems, {
+            live: bgSummary.live,
+            ended: bgSummary.ended,
+            overflowCount: bgOverflowCount,
+            openTaskIds,
+          }, agent?.hostId)
+        : null,
+    [convo.of, convo.status, card, dockInfoVisible, convo, list, mode, effort, hostCmds, runningItems, bgSummary.live, bgSummary.ended, bgOverflowCount, openTaskIds, agent?.hostId],
+  )
+  const quotaWhere = convo.bind?.via || (convo.bind?.auth === 'bedrock' ? 'Amazon Bedrock' : convo.bind?.auth === 'vertex' ? 'Google Vertex AI' : '')
   const sessionCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={active && !!card} /> : undefined
   const dockCardQuota = quotaOf || quotaWhere ? <QuotaSection quota={quotaOf} where={quotaWhere} passive active={dockInfoVisible} /> : undefined
   const hideDesktopLineage = !!(sideShown && !isTouchOnly)
@@ -3078,7 +3749,7 @@ export function ConversationView({
               return null
             }
             const showSpin = working && !convo.failing && !stop
-            const showDur = Boolean(workedFor && !agent?.bg)
+            const showDur = Boolean(workedStart && !agent?.bg)
             if (!convo.failing && !stop && !showSpin && !status && !barBgNote && !showDur) {
               return null
             }
@@ -3105,7 +3776,7 @@ export function ConversationView({
                       {status && <span className="convo-bar-status-main">{status}</span>}
                       {barBgNote && <span className="convo-bar-bg-sub"> · {barBgNote}</span>}
                       {/* (How long: dropped where the bar is narrow, the name needing the room.) */}
-                      {showDur && <span className="convo-bar-dur"> · {workedFor}</span>}
+                      {showDur && <WorkedForSpan start={workedStart} />}
                     </>
                   )
                 )}
@@ -3552,16 +4223,8 @@ export function ConversationView({
             type="button"
             className="convo-latest convo-to-unread"
             onClick={() => {
-              const el = box.current
-              const line = col.current?.querySelector<HTMLElement>(':scope > .convo-unread')
               setFarUnread(false)
-              if (!el || !line) return
-              stuck.current = false
-              did.current.glide = false
-              setAway(true)
-              el.scrollTop += line.getBoundingClientRect().top - el.getBoundingClientRect().top - 8
-              did.current.set = el.scrollTop
-              note()
+              requestUnreadJump({ auto: false })
             }}
           >
             <ArrowUp size={15} aria-hidden="true" />
@@ -3602,6 +4265,8 @@ export function ConversationView({
                 upAfterOlder.current = null
                 stuck.current = true
                 did.current.glide = true
+                pinnedFloorKeyRef.current = null
+                pinnedFloorIdxRef.current = -1
                 setAway(false)
                 el.scrollTo({ top: el.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
               }}
@@ -3723,7 +4388,6 @@ export function ConversationView({
             agentSince={agent?.since}
             agent={convoAgent}
             waitingToolName={waitingToolName}
-            now={now}
             turnTokens={convo.meta?.turn_out}
           />
         )}
@@ -4019,7 +4683,6 @@ function RunningStatusBar({
   agentSince,
   agent,
   waitingToolName,
-  now,
   turnTokens,
 }: {
   list: readonly Item[]
@@ -4027,7 +4690,6 @@ function RunningStatusBar({
   agentSince?: number
   agent?: string
   waitingToolName?: string
-  now: number
   turnTokens?: number
 }) {
   const mountedAtRef = useRef(Date.now())
@@ -4056,7 +4718,6 @@ function RunningStatusBar({
 
   const hasDetail = Boolean(info.fullText || info.desc)
   const startedAt = info.startedAt || mountedAtRef.current
-  const elapsedText = formatElapsedClock(computeElapsedMs(startedAt, now))
   const tokensText = resolveRunningBarTokensText(turnTokens, (n) => t('convo.live.tokens', { n: tokens(n) }))
 
   useEffect(() => {
@@ -4150,9 +4811,7 @@ function RunningStatusBar({
               <span className="convo-runbar-meta-sep" aria-hidden="true">·</span>
             </>
           )}
-          <span className="convo-runbar-time" role="status" aria-live="off" aria-label={t('convo.runbar.elapsed', { d: elapsedText })}>
-            {elapsedText}
-          </span>
+          <RunBarElapsed startedAt={startedAt} />
           {info.queuedCount > 0 && (
             <>
               <span className="convo-runbar-meta-sep" aria-hidden="true">·</span>
@@ -7218,7 +7877,7 @@ export function ListOrderMenu({ disabled }: { disabled?: boolean } = {}) {
   )
 }
 
-export function AgentList({ rows, totalCount, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, statusFilters, beforeGroups, empty, openTaskIds }: { rows: ConvoListRow[]; totalCount?: number; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; statusFilters?: ReactNode; beforeGroups?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
+export const AgentList = memo(function AgentList({ rows, totalCount, menus, onPicked, placed, query: given, onQuery, search, showSearch, onSearchLeft, hint, compact, showNew, showHintBanner = true, highlightCurrent, tools, statusFilters, beforeGroups, empty, openTaskIds }: { rows: ConvoListRow[]; totalCount?: number; menus?: boolean; onPicked?: () => void; placed?: Map<string, ConvoListRow>; query?: string; onQuery?: (q: string) => void; search?: number; showSearch?: boolean; onSearchLeft?: () => void; hint?: boolean; compact?: boolean; showNew?: boolean; showHintBanner?: boolean; highlightCurrent?: boolean; tools?: ReactNode; statusFilters?: ReactNode; beforeGroups?: ReactNode; empty?: ReactNode; openTaskIds?: ReadonlySet<string> }) {
   const wbList = useWorkbench()
   const sideBanner = useCorraldSideBanner()
   // (compact: one line a row, its name, the session's title in grey after it, its
@@ -7308,7 +7967,6 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
   }, [])
   const now = Math.max(tickNow, Date.now())
   const prefs = usePrefs()
-  const orderOpts: OrderOpts = { group: prefs.sidebarGroup, sort: prefs.sidebarSort, pinFixed: prefs.pinFixedOrder, nestChildren: prefs.sidebarNestChildren }
   // Which of the long groups are opened out (by their name; shut again at
   // a tap).
   // (Groups opened out stay so as another agent is gone to, and across a reload: SIDE_OPEN_KEY.)
@@ -7418,9 +8076,6 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
     const p = placed?.get(r.key)
     return p ? { ...p, liveStatus: r.liveStatus ?? r.status, pinned: r.pinned, failed: r.failed, interrupted: r.interrupted, inSplit: r.inSplit, parentKey: r.parentKey, lineageSource: r.lineageSource, createdAt: r.createdAt, worktree: r.worktree } : asHeld(r)
   }
-  // (Placed: in their order then, ties too; new ones after.)
-  const first = placed ? [...placed.keys()] : []
-  const place = (r: ConvoListRow) => (first.includes(r.key) ? first.indexOf(r.key) : first.length)
   const [searchExpanded, setSearchExpanded] = useState(false)
   const [searchFocusTick, setSearchFocusTick] = useState(0)
   const [hostFilter, setHostFilter] = useState<number | null>(null)
@@ -7451,16 +8106,29 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
     () => (activeHostFilter === null ? rows : rows.filter((r) => r.hostId === activeHostFilter)),
     [rows, activeHostFilter],
   )
-  const found = query.trim() ? rankSearchMatches(hostRows.filter((r) => rowMatchesQuery(r, query, matchQuery)), query) : hostRows
-  const foundKeys = new Set(found.map((r) => r.key))
-  // Global approval protection: blocked agents filtered out by search or host filter remain 1 click away.
-  const hiddenBlocked = query.trim() || activeHostFilter !== null ? rows.filter((r) => isLiveBlocked(r) && !foundKeys.has(r.key)) : []
-  const inOrder = query.trim() ? found : placed ? [...found].sort((a, b) => place(a) - place(b)) : found
-  const groups: AgentGroup[] = query.trim()
-    ? inOrder.length
-      ? [{ id: 'search', kind: 'other', collapsible: false, rows: inOrder.map(at), headerCount: inOrder.length }]
-      : []
-    : buildAgentGroups(inOrder.map(at), { ...orderOpts, allKeys: rows.map((r) => r.key) })
+  const { found, hiddenBlocked, groups } = useMemo(() => {
+    const trimmed = query.trim()
+    const foundList = trimmed ? rankSearchMatches(hostRows.filter((r) => rowMatchesQuery(r, query, matchQuery)), query) : hostRows
+    const foundKeysSet = new Set(foundList.map((r) => r.key))
+    // Global approval protection: blocked agents filtered out by search or host filter remain 1 click away.
+    const nextHiddenBlocked = trimmed || activeHostFilter !== null ? rows.filter((r) => isLiveBlocked(r) && !foundKeysSet.has(r.key)) : []
+    const firstKeys = placed ? [...placed.keys()] : []
+    const placeOf = (r: ConvoListRow) => (firstKeys.includes(r.key) ? firstKeys.indexOf(r.key) : firstKeys.length)
+    const ordered = trimmed ? foundList : placed ? [...foundList].sort((a, b) => placeOf(a) - placeOf(b)) : foundList
+    const mapped = ordered.map(at)
+    const nextGroups: AgentGroup[] = trimmed
+      ? mapped.length
+        ? [{ id: 'search', kind: 'other', collapsible: false, rows: mapped, headerCount: mapped.length }]
+        : []
+      : buildAgentGroups(mapped, {
+          group: prefs.sidebarGroup,
+          sort: prefs.sidebarSort,
+          pinFixed: prefs.pinFixedOrder,
+          nestChildren: prefs.sidebarNestChildren,
+          allKeys: rows.map((r) => r.key),
+        })
+    return { found: foundList, hiddenBlocked: nextHiddenBlocked, groups: nextGroups }
+  }, [query, hostRows, activeHostFilter, rows, placed, prefs.sidebarGroup, prefs.sidebarSort, prefs.pinFixedOrder, prefs.sidebarNestChildren])
   useEffect(() => {
     if (!groups.length) return
     if (folded.length) {
@@ -8683,7 +9351,7 @@ export function AgentList({ rows, totalCount, menus, onPicked, placed, query: gi
       })()}
     </>
   )
-}
+})
 
 // (A dialog open over the page.)
 const modalNow = () => firstShown('[role="dialog"][aria-modal="true"]')
@@ -9436,10 +10104,10 @@ function ShellOut({ sh, onCopy }: { sh: ConvoShell; onCopy: (s: string) => void 
 // One item of the list. Memoised: a poll that changed one entry renders
 // that one (the others keep their objects, see conversation.ts).
 const ListItem = memo(
-  function ListItem({ it, sum, copy, open, onToggle, onShow }: { it: Item; sum?: ConvoEntry; copy: (s: string) => void; open: boolean; onToggle: (key: string, open: boolean) => void; onShow: (key: string, path?: string) => void }) {
+  function ListItem({ it, sum, copy, open, canFork, onToggle, onShow }: { it: Item; sum?: ConvoEntry; copy: (s: string) => void; open: boolean; canFork?: boolean; onToggle: (key: string, open: boolean) => void; onShow: (key: string, path?: string) => void }) {
     switch (it.kind) {
       case 'user':
-        return it.bang ? <BangUserTurn e={it.e} bang={it.bang} onCopy={copy} /> : <UserTurn e={it.e} onCopy={copy} />
+        return it.bang ? <BangUserTurn e={it.e} bang={it.bang} canFork={canFork} onCopy={copy} /> : <UserTurn e={it.e} canFork={canFork} onCopy={copy} />
       case 'note': {
         const p = it.e.parts[0]
         if (p?.event) return <EventNote ev={p.event} idle={it.idle} sum={sum} />
@@ -9477,7 +10145,7 @@ const ListItem = memo(
         return <Gone it={it} copy={copy} />
     }
   },
-  (a, b) => a.copy === b.copy && a.open === b.open && a.onToggle === b.onToggle && a.onShow === b.onShow && a.sum === b.sum && sameItem(a.it, b.it),
+  (a, b) => a.copy === b.copy && a.open === b.open && a.canFork === b.canFork && a.onToggle === b.onToggle && a.onShow === b.onShow && a.sum === b.sum && sameItem(a.it, b.it),
 )
 
 function sameItem(a: Item, b: Item): boolean {
@@ -10301,7 +10969,7 @@ type Anchor = { key: string; top: number; fromEnd: number; last: string }
 
 // Where each conversation was left, for this page's life: as many as are
 // kept to be shown at once (conversation.ts), the latest last.
-type Place = { gen: number; stuck: boolean; anchors: Anchor[]; noted: Item[]; opened: Record<string, boolean>; allOpen: ExpandLevel; unfolded: Record<string, boolean> }
+type Place = { gen: number; stuck: boolean; anchors: Anchor[]; noted: Item[]; opened: Record<string, boolean>; allOpen: ExpandLevel; unfolded: Record<string, boolean>; visibleTailCount?: number; pinnedFloorKey?: string | null }
 const CONVO_OPEN_ALL_KEY = 'corral.convo.allOpen'
 const CONVO_EXPAND_LEVEL_KEY = 'corral.convo.expandLevel'
 function readExpandMap(): Record<string, ExpandLevel> {
@@ -10639,17 +11307,18 @@ function PicTile({ path, n, one, thumb, onOpen }: { path: string | null; n: numb
   )
 }
 
-function BangUserTurn({ e, bang, onCopy }: { e: ConvoEntry; bang: BangCardData; onCopy: (s: string) => void }) {
+function BangUserTurn({ e, bang, canFork, onCopy }: { e: ConvoEntry; bang: BangCardData; canFork?: boolean; onCopy: (s: string) => void }) {
   const text = e.parts
     .filter((p) => p.kind === 'text')
     .map((p) => p.text)
     .join('\n')
   const forkAt = useContext(ForkAtOf)
   const rewindAt = useContext(RewindAtOf)
+  const allowFork = !!forkAt && !e.mid && !e.gone && !!e.id && (canFork !== undefined ? canFork : forkAt.can(e))
   const metaActs = (
     <MetaActs
       copy={text ? () => onCopy(text) : undefined}
-      fork={forkAt && !e.mid && !e.gone && e.id && forkAt.can(e) ? () => forkAt.go(e) : undefined}
+      fork={allowFork ? () => forkAt.go(e) : undefined}
       rewind={rewindAt && !e.mid && !e.gone && e.id && text.trim() ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined}
     />
   )
@@ -10672,7 +11341,7 @@ function BangUserTurn({ e, bang, onCopy }: { e: ConvoEntry; bang: BangCardData; 
   )
 }
 
-function UserTurn({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void }) {
+function UserTurn({ e, canFork, onCopy }: { e: ConvoEntry; canFork?: boolean; onCopy: (s: string) => void }) {
   const text = e.parts
     .filter((p) => p.kind === 'text')
     .map((p) => p.text)
@@ -10750,7 +11419,7 @@ function UserTurn({ e, onCopy }: { e: ConvoEntry; onCopy: (s: string) => void })
         <span>{clock(e.ts)}</span>
         <MetaActs
           copy={text ? () => onCopy(text) : undefined}
-          fork={forkAt && !e.mid && !e.gone && e.id && forkAt.can(e) ? () => forkAt.go(e) : undefined}
+          fork={forkAt && !e.mid && !e.gone && e.id && (canFork !== undefined ? canFork : forkAt.can(e)) ? () => forkAt.go(e) : undefined}
           rewind={rewindAt && !e.mid && !e.gone && !e.no_rewind && e.id && (text.trim() || images > 0) ? { disabled: !rewindAt.idle, panel: rewindAt.panel, onSelect: () => rewindAt.go(e, text) } : undefined}
         />
       </div>

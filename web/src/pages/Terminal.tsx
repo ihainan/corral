@@ -236,6 +236,7 @@ export interface TabInfo {
   working: number // herdr agents at work
   hasAgents?: boolean // true when this tab owns a live herdr summary (tmux tabs fall back to sessionAgents)
   reopening?: boolean // being opened again by itself (see autoAgain): kept mounted meanwhile
+  uploading?: boolean // file upload in flight: protected from hidden-tab eviction until complete
 }
 
 // active: shown (with tabs, the others stay connected but hidden: they take
@@ -2221,6 +2222,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   const uploadRef = useRef<(files: File[], paste?: (s: string) => void, toTerm?: boolean) => Promise<void>>(async () => {})
   // The file going up now, shown over the terminal until it is there.
   const [sending, setSending] = useState<{ name: string; p: number; abort: AbortController } | null>(null)
+  const [uploadPendingCount, setUploadPendingCount] = useState(0)
   // One upload at a time, in the order asked for; leaving the page stops the
   // one going up and those waiting.
   const uploadTurn = useRef<Promise<void>>(Promise.resolve())
@@ -2241,6 +2243,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       const toDraft = !paste && !toTerm && !!composerRef.current
       const opens = connRef.current?.opens
       uploadPendingRef.current++
+      setUploadPendingCount((n) => n + 1)
       const before = uploadTurn.current
       let done = () => {}
       uploadTurn.current = new Promise<void>((r) => (done = r))
@@ -2286,6 +2289,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
         }
       } finally {
         uploadPendingRef.current = Math.max(0, uploadPendingRef.current - 1)
+        setUploadPendingCount((n) => Math.max(0, n - 1))
         done()
       }
       if (!uploadsLive.current) return
@@ -2977,6 +2981,7 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     herdr && !herdrStale && !ended && !watch
       ? countSummaryAgents(herdr, { notifySubagents: prefs.notifySubagents })
       : { waiting: 0, working: 0, done: 0, lost: false }
+  const uploading = !!sending || uploadPendingCount > 0
   useEffect(() => {
     onInfo?.(id, {
       status: statusClass,
@@ -2986,8 +2991,9 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
       working: herdrCounts.working,
       hasAgents: hasLiveHerdr,
       reopening: probing || autoIn !== null || autoWaiting || connecting || hostReconnecting,
+      uploading,
     })
-  }, [onInfo, id, statusClass, statusText, herdrCounts.waiting, herdrCounts.done, herdrCounts.working, hasLiveHerdr, probing, autoIn, autoWaiting, connecting, hostReconnecting])
+  }, [onInfo, id, statusClass, statusText, herdrCounts.waiting, herdrCounts.done, herdrCounts.working, hasLiveHerdr, probing, autoIn, autoWaiting, connecting, hostReconnecting, uploading])
 
   const endBanner = useMemo(() => {
     if (!ended) return null
