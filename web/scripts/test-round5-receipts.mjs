@@ -1032,6 +1032,7 @@ for (const kind of ['claude', 'codex', 'opencode']) {
     shownLines: 40,
     escActionOf: () => 'cancel',
     escLabelKey: () => 'convo.pressEsc',
+    escActionLabel: () => 'convo.pressEsc',
     useConfirm: () => ({ choose: () => {}, pending: null, cancel: () => {} }),
     useAnswerKeys: () => {},
     readNoticeDialog: () => false,

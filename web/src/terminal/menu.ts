@@ -175,7 +175,7 @@ function isStrictMenuKeyHintLine(line: string): boolean {
 const agyMenuRuleRe = /^[ \t]*─{12,}[ \t]*$/
 const agyMenuCtxDivRe = /^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?\/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$/
 const agyMenuActiveItemRowRe = /^(?:●[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)))/i
-const agyMenuActiveSummaryRe = /^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more\b)/i
+const agyMenuActiveSummaryRe = /^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more(?:[ \t]+(?:background[ \t]+tasks?|tasks?|items?|subagents?|agents?))?[ \t]*$)/i
 const agyMenuFooterStatusRe = /(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|\/agents|\/tasks|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)/i
 const agyExclusiveFooterStatusRe = /(?:^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|\/agents|\/tasks|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)/i
 const agyMenuStatusPairHeadRe = /(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$/i
@@ -412,13 +412,13 @@ function hasAgyTrailingFooter(lines: string[]): boolean {
     if (
       agyMenuCtxDivRe.test(l) ||
       agyExclusiveFooterStatusRe.test(l) ||
-      agyMenuActiveSummaryRe.test(l) ||
       agyMenuActiveItemRowRe.test(l) ||
+      /^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b/i.test(l) ||
       (end >= 2 && agyMenuStatusPairHeadRe.test(lines[end - 2]) && agyMenuStatusPairTailRe.test(l))
     ) {
       return true
     }
-    if (agyMenuRuleRe.test(l)) {
+    if (agyMenuRuleRe.test(l) || agyMenuActiveSummaryRe.test(l)) {
       end--
       skipped++
       continue
@@ -1713,11 +1713,105 @@ function readMenu(
   return { out, top, scrolled: startNum > 1 || hasScrollCue, selected: at }
 }
 
-// asksQuestion: the menu is a question of Claude Code's (AskUserQuestion),
-// its choices all there is to it: no command or edit to be shown first.
+const agyQuestionHdrRe = /^(?:─+\s*)?Question\s+(\d+)\s*\/\s*(\d+)(?:\s*─+)?(?:\s*[:：]\s*(.*))?$/i
+const agyQuestionPrefixRe = /^(?:─+\s*)?(?:Q(?:u(?:e(?:s(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?|Question(?:\s+\d*(?:\s*\/\s*\d*)?)?)$/i
+const agyQuestionParenHintRe = /^[(（].*[)）]$/
+
+function matchAgyQuestionHeader(lines: string[], top: number): { question: string; index: number; total: number } | null {
+  if (top <= 0 || !lines.length) return null
+  const floor = agyDialogFloor(lines, top)
+  const minIdx = Math.max(floor, top - 16)
+  const turnBoundaryRe = /^(?:● |⏺ |• |■ |⎿ )/
+  const isStopLine = (raw: string) =>
+    turnBoundaryRe.test(raw) || menuLine.test(raw) || isStrictMenuKeyHintLine(raw)
+
+  let matched: RegExpExecArray | null = null
+  let hdrEnd = -1
+  for (let i = top - 1; i >= minIdx; i--) {
+    const raw = lines[i]
+    if (isStopLine(raw) || matchAgyDialogHeaderAt(lines, i)) break
+    const cur = stripAgyBoxSides(raw).trim()
+    if (!cur) continue
+    const m = agyQuestionHdrRe.exec(cur)
+    if (m) {
+      matched = m
+      hdrEnd = i
+      break
+    }
+    // Support 2-line hard/soft wrapped header prefix at narrow 36-col panes
+    // (e.g. "Question" on i-1 + "1/2: ..." on i, or "── Question 1/" + "2 ──").
+    if (i - 1 >= minIdx) {
+      const prevRaw = lines[i - 1]
+      if (!isStopLine(prevRaw) && !isDecorativeLine(prevRaw) && !isRuleLine(prevRaw)) {
+        const prev = stripAgyBoxSides(prevRaw).trim()
+        if (prev && !agyQuestionHdrRe.test(prev) && agyQuestionPrefixRe.test(prev)) {
+          const m2 = agyQuestionHdrRe.exec(`${prev} ${cur}`) ?? agyQuestionHdrRe.exec(`${prev}${cur}`)
+          if (m2) {
+            matched = m2
+            hdrEnd = i
+            break
+          }
+        }
+      }
+    }
+  }
+  if (!matched || hdrEnd < 0) return null
+  const index = Number(matched[1])
+  const total = Number(matched[2])
+  if (!Number.isFinite(index) || !Number.isFinite(total) || index < 1 || total < 1 || index > total) return null
+
+  const parts: string[] = []
+  const inline = (matched[3] ?? '').replace(/\s+/g, ' ').trim()
+  if (inline) parts.push(inline)
+  for (let k = hdrEnd + 1; k < top; k++) {
+    const raw = lines[k]
+    if (isDecorativeLine(raw) || isRuleLine(raw)) continue
+    const t = stripAgyBoxSides(raw).replace(/\s+/g, ' ').trim()
+    if (!t || agyQuestionParenHintRe.test(t)) continue
+    parts.push(t)
+  }
+  if (!parts.length) return null
+  const cjk = /[\u3000-\u9fff\uff00-\uffef]/
+  const qText = parts
+    .reduce((a, b) => (cjk.test(a.slice(-1)) || cjk.test(b[0]) ? a + b : a + ' ' + b))
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!qText) return null
+  return { question: qText, index, total }
+}
+
+// asksQuestion: the menu is a question of Claude Code's (AskUserQuestion) or
+// Antigravity's (AskQuestionModel), its choices all there is to it: no command
+// or edit to be shown first.
 export function asksQuestion(text: string): boolean {
-  const m = menuAt(text.split('\n'))
-  return m.top >= 0 && m.asks
+  const rawLines = text.replace(/\r/g, '').split('\n')
+  const m = menuAt(rawLines)
+  if (m.top >= 0 && m.asks) return true
+  const isAgy = hasAgyTrailingFooter(rawLines)
+  const lines = isAgy ? trimAgyActiveItemsFooter(rawLines) : rawLines
+  if (
+    isAgySubagentOrAgentView(lines) ||
+    isAgySubagentOrAgentView(rawLines) ||
+    hasAgyExpandedView(lines) ||
+    hasAgyExpandedView(rawLines) ||
+    hasAgyAmendInputBelowOptions(lines) ||
+    hasAgyAmendInputBelowOptions(rawLines) ||
+    hasAgyWriteInOpen(lines) ||
+    hasAgyWriteInOpen(rawLines)
+  ) {
+    return false
+  }
+  const ma = menuAt(lines, false, true, undefined, false, true, true, true)
+  if (ma.top > 0 && ma.out.length >= 2 && matchAgyQuestionHeader(lines, ma.top) !== null) {
+    return true
+  }
+  if (isAgy && lines.length < rawLines.length) {
+    const maRaw = menuAt(rawLines, false, true, undefined, false, true, true, true)
+    if (maRaw.top > 0 && maRaw.out.length >= 2 && matchAgyQuestionHeader(rawLines, maRaw.top) !== null) {
+      return true
+    }
+  }
+  return false
 }
 
 export function codexMenu(text: string): { out: Choice[]; top: number; scrolled: boolean } {
@@ -2520,18 +2614,25 @@ const terminalReloginRe = /(?:paste\s+(?:the\s+)?(?:auth(?:entication)?\s+)?code
 const terminalSetupRe = /(?:connect\s+a\s+provider|select\s+(?:a\s+)?provider|enter\s+your\s+api\s+key|configure\s+(?:your\s+)?api\s+key)/i
 
 export function question(text: string): string {
-  let lines = text.split('\n')
+  let lines = text.replace(/\r/g, '').split('\n')
   let { out: opts, top, asks } = menuAt(lines)
-  if (top < 0) {
+  if (top < 0 || hasAgyTrailingFooter(lines)) {
     const trimmed = trimAgyActiveItemsFooter(lines)
     if (trimmed.length < lines.length) {
-      const m2 = menuAt(trimmed)
+      const m2 = menuAt(trimmed, false, true)
       if (m2.top >= 0) {
         lines = trimmed
         opts = m2.out
         top = m2.top
         asks = m2.asks
       }
+    }
+  }
+  if (top > 0) {
+    const agyQ = matchAgyQuestionHeader(lines, top)
+    if (agyQ) {
+      const formatted = agyQ.total > 1 ? `Question ${agyQ.index}/${agyQ.total}: ${agyQ.question}` : agyQ.question
+      return formatted.length <= 600 ? formatted : '…' + formatted.slice(-599)
     }
   }
   const strip = (l: string) => l.replace(/^[\s│|╭╮╰╯─━┌┐└┘├┤]+|[\s│|╭╮╰╯─━┌┐└┘├┤]+$/g, '')
@@ -3957,7 +4058,7 @@ function agyDialogFloor(lines: string[], top: number): number {
       }
       continue
     }
-    if (/^[ \t]*(?:─+[ \t]+)?Question(?:[ \t]+\d+\s*\/\s*\d+|[ \t]+─+|[ \t]*:.*)?[ \t]*$/i.test(trimmed)) {
+    if (/^[ \t]*(?:─+[ \t]*)?Question(?:[ \t]+\d+\s*\/\s*\d+)?(?:[ \t]*─+|[ \t]*[:：].*)?[ \t]*$/i.test(trimmed)) {
       seenContent = true
       continue
     }

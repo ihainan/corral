@@ -565,6 +565,10 @@ func (p *bgProber) setSameSession(f func(pane, a, b string) bool) {
 	p.mu.Unlock()
 }
 
+func isHerdrEndedStatus(st string) bool {
+	return st == herdr.StatusDone || st == herdr.StatusIdle
+}
+
 // decorate tells sum's agents what they left running. It NEVER mutates
 // StatusDone to StatusIdle directly: interrupt suppression flows strictly
 // through the whitelist gate (mayMarkRoundInterrupted → seenRounds.withSeen).
@@ -592,7 +596,7 @@ func (p *bgProber) decorate(sum *herdrSummary) {
 			}
 			if !a.Exited && isAgyAgent(a.Agent) {
 				if e := p.agyErrs[a.PaneID]; e != nil && e.failKind != "" {
-					ended := a.Status == herdr.StatusDone || a.Status == herdr.StatusIdle
+					ended := isHerdrEndedStatus(a.Status)
 					roundOK := e.round <= 0 || a.Round <= 0 || e.round == a.Round
 					sessOK := a.Session == "" || e.session == "" || matchSess(a.PaneID, e.session, a.Session)
 					if ended && roundOK && sessOK {

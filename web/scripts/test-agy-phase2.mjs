@@ -420,6 +420,7 @@ assert.doesNotMatch(secWarnCssMatch[0], /var\(--err\)|var\(--border\)/, 'securit
   const loadInline = (hooks) => {
     const code = [
       extractDecl(replyDialogSrc, 'escLabelKey'),
+      extractDecl(replyDialogSrc, 'escActionLabel'),
       extractDecl(replyDialogSrc, 'useReply'),
       extractDecl(replyDialogSrc, 'useConfirm'),
       extractDecl(replyDialogSrc, 'InlineReply'),

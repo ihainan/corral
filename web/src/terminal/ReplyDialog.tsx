@@ -146,7 +146,9 @@ function folds(screen: Screen): boolean {
   if (screen.cut || !asksQuestion(screen.text)) return false
   const q = question(screen.text)
   // (A choice, or what it is, too long to be shown whole: the screen too.)
-  const cutShort = choices(screen.text).some((c) => c.label.endsWith('…') || !!c.desc?.endsWith('…'))
+  const parsedChoices = choices(screen.text)
+  const effectiveChoices = parsedChoices.length > 0 ? parsedChoices : choices(screen.text, 'agy')
+  const cutShort = effectiveChoices.some((c) => c.label.endsWith('…') || !!c.desc?.endsWith('…'))
   return !!q && !q.startsWith('…') && !cutShort
 }
 
@@ -1621,15 +1623,128 @@ export function InlineReply({
       clearTimeout(timer)
     }
   }, [pollActive])
+  const inlineReadonlyReason = screen?.approval_readonly_reason
+  const inlineAgySpecialReadonlyReason =
+    inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust' ? inlineReadonlyReason : null
+  const readonlyApproval =
+    Boolean(forcedReadonly) ||
+    sendRefusalCode === 'approval_terminal_only' ||
+    driven.refusalCode === 'approval_terminal_only' ||
+    inlineAgySpecialReadonlyReason !== null ||
+    shouldShowReadonlyApproval(target.agent, screen)
+  const serverScreenNotReady =
+    !readonlyApproval &&
+    !!screen &&
+    screen.screen_not_ready === true &&
+    !failed &&
+    sent === null
+  const agyWriteInOpen = target.agent === 'agy' && isAgyWriteInOpen(screen?.text)
+  // Local-only helper (no new outer identifiers, required by AST-extraction tests):
+  // detects when agy has already moved on to an active working turn or idle
+  // PromptModel so InlineReply does not flash PanelWindow or fire false
+  // no_matching_dialog telemetry while waiting for the next status poll.
+  const isAgyMovedOnText = (rawText: string): boolean => {
+    const rawLines = rawText.replace(/\r/g, '').split('\n')
+    let end = rawLines.length
+    while (end > 0 && !rawLines[end - 1].trim()) end--
+    if (end === 0) return false
+
+    const workingBarRe = /^[ \t]*esc to cancel[ \t]{2,}\S/i
+    let nonBlankSeen = 0
+    for (let i = end - 1; i >= 0 && nonBlankSeen < 12; i--) {
+      if (!rawLines[i].trim()) continue
+      nonBlankSeen++
+      if (workingBarRe.test(rawLines[i])) return true
+    }
+
+    const statusLineRe =
+      /(?:^\s*\? for shortcuts\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|\/agents|\/tasks|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b)/i
+    const pairHeadRe =
+      /(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$/i
+    const pairTailRe = /^\s*(?:none|low|medium|high|xhigh|max|extra)(?:[\s·].*)?$/i
+    const ctxDivRe =
+      /^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?\/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$/
+    const activeRowRe =
+      /^(?:●[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)))/i
+    const activeSumRe =
+      /^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more\b)/i
+    const queueHintRe = /\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b/i
+    const queueItemRe = /^[ \t]+[↳•][ \t]+\S/
+    const modalHintRe =
+      /↑\/?↓\s*Navigate|\b(?:enter\s+(?:to\s+)?(?:select|confirm|continue|submit)|esc\s+(?:to\s+)?(?:cancel|close|skip|later|dismiss|back)|space\s+(?:to\s+)?toggle)\b|\[1\]\s+\S.*\[2\]\s+\S/i
+
+    let bot = end
+    let peeled = 0
+    let sawQueueHint = false
+    while (bot > 0 && peeled < 24) {
+      const l = rawLines[bot - 1]
+      if (!l.trim()) {
+        bot--
+        peeled++
+        continue
+      }
+      if (modalHintRe.test(l)) break
+      if (queueHintRe.test(l)) {
+        sawQueueHint = true
+        bot--
+        peeled++
+        continue
+      }
+      if (sawQueueHint && queueItemRe.test(l)) {
+        bot--
+        peeled++
+        continue
+      }
+      if (statusLineRe.test(l) || ctxDivRe.test(l) || activeRowRe.test(l) || activeSumRe.test(l)) {
+        bot--
+        peeled++
+        continue
+      }
+      if (bot >= 2 && pairHeadRe.test(rawLines[bot - 2]) && pairTailRe.test(l) && !modalHintRe.test(rawLines[bot - 2])) {
+        bot -= 2
+        peeled += 2
+        continue
+      }
+      break
+    }
+
+    if (bot < 3) return false
+    const fullRuleRe = /^[ \t]*─{12,}[ \t]*$/
+    if (!fullRuleRe.test(rawLines[bot - 1])) return false
+
+    const menuRowRe = /^[\s│|]*(?:[↑↓]\s*)?(?:[❯›>▶→●◉])?(?:\s*[↑↓])?\s*[1-9][.)]\s+\S/
+    const modalHdrRe =
+      /^[ \t]*(?:(?:─+[ \t]*)?Question[ \t]+\d+\s*\/\s*\d+|Run this command\?|Accept this file edit\?|Allow\s+.+\?|Do you trust\b|Grant requested permission\?|Requesting permission for:|Expanded Tool Permission Editor|Your answer:)/i
+    let sawPrompt = false
+    const minTop = Math.max(0, bot - 1 - 13)
+    for (let i = bot - 2; i >= minTop; i--) {
+      const l = rawLines[i]
+      if (fullRuleRe.test(l)) {
+        const interiorCount = bot - 2 - i
+        return sawPrompt && interiorCount >= 1 && interiorCount <= 12
+      }
+      if (menuRowRe.test(l) || modalHdrRe.test(l) || modalHintRe.test(l)) return false
+      if (/^>(?:[ \t].*)?$/.test(l)) sawPrompt = true
+    }
+    return false
+  }
+  const agyMovedOn =
+    target.agent === 'agy' &&
+    !!screen &&
+    !readonlyApproval &&
+    !serverScreenNotReady &&
+    opts.length === 0 &&
+    !agyWriteInOpen &&
+    isAgyMovedOnText(screen.text)
   const otherReads = useRef(0)
   useEffect(() => {
-    if (sent === null || !screen) return
+    if (sent === null || !screen || agyMovedOn) return
     otherReads.current = screen.digest === sent ? 0 : otherReads.current + 1
     if (otherReads.current > 0 && (opts.length > 0 || otherReads.current >= 2)) {
       otherReads.current = 0
       clearSent()
     }
-  }, [sent, screen, opts.length])
+  }, [sent, screen, opts.length, agyMovedOn])
   const pre = useRef<HTMLPreElement>(null)
   const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
@@ -1641,7 +1756,6 @@ export function InlineReply({
   const activeOpts = opts
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
-  const agyWriteInOpen = target.agent === 'agy' && isAgyWriteInOpen(screen?.text)
   const agyV2BoundReady = target.agent === 'agy' && Boolean(screen?.instance_id) && (opts.length > 0 || agyWriteInOpen)
   const agyInlineWriteInRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
@@ -1694,15 +1808,6 @@ export function InlineReply({
     // (Its end: what it asks is drawn last, at the bottom of the screen.)
     if (pre.current) pre.current.scrollTop = pre.current.scrollHeight
   }, [screen, shown, !block])
-  const inlineReadonlyReason = screen?.approval_readonly_reason
-  const inlineAgySpecialReadonlyReason =
-    inlineReadonlyReason === 'subagent_view' || inlineReadonlyReason === 'workspace_trust' ? inlineReadonlyReason : null
-  const readonlyApproval =
-    Boolean(forcedReadonly) ||
-    sendRefusalCode === 'approval_terminal_only' ||
-    driven.refusalCode === 'approval_terminal_only' ||
-    inlineAgySpecialReadonlyReason !== null ||
-    shouldShowReadonlyApproval(target.agent, screen)
   // While an approval/question/trust dialog is first opening, the agent's
   // session file or herdr status may flip to waiting before the terminal screen
   // has finished painting the prompt and its choices. Hold off showing raw
@@ -1712,12 +1817,18 @@ export function InlineReply({
   // When the backend explicitly marks screen_not_ready: true, interactive
   // option buttons and log-derived AskCard buttons remain suppressed until
   // screen_not_ready clears (even after the 3.5s initial paint timer expires).
-  const serverScreenNotReady =
-    !readonlyApproval &&
-    !!screen &&
-    screen.screen_not_ready === true &&
-    !failed &&
-    sent === null
+  const settledTailText = (() => {
+    if (!screen) return ''
+    const raw = screen.text.replace(/\r/g, '').split('\n')
+    const tail: string[] = []
+    for (let i = raw.length - 1; i >= 0 && tail.length < 8; i--) {
+      const line = raw[i]
+      if (!line.trim()) continue
+      if (target.agent === 'agy' && /^[ \t]*esc to cancel[ \t]{2,}\S/i.test(line)) continue
+      tail.push(line)
+    }
+    return tail.join('\n')
+  })()
   const waitingPaint =
     !readonlyApproval &&
     !!screen &&
@@ -1730,7 +1841,7 @@ export function InlineReply({
         !dv &&
         !folds(screen) &&
         opts.length === 0 &&
-        !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|esc back|\^c quit|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter continue|enter submit|esc dismiss/i.test(screen.text)))
+        !/Enter to (?:select|confirm|continue)|Esc to cancel|Esc to skip|esc back|\^c quit|Review your answers|Would you like to proceed\?|Tab to amend|↑↓ select|↑\/↓ Navigate|Permission required|Allow once|enter confirm|enter continue|enter submit|esc dismiss/i.test(settledTailText)))
   const [paintGaveUp, setPaintGaveUp] = useState(false)
   const paintKey = waitSince ? `@${waitSince}` : (call?.id ?? pending?.id ?? target.key)
   useEffect(() => {
@@ -1761,6 +1872,7 @@ export function InlineReply({
     !readonlyApproval &&
     !ocV2BoundReady &&
     !agyV2BoundReady &&
+    !agyMovedOn &&
     ((needScreen && !!target.live && !structured) || serverScreenNotReady) &&
     !failed &&
     sent === null &&
@@ -1802,7 +1914,7 @@ export function InlineReply({
   const cardRef = useRef<HTMLDivElement>(null)
   // (Not while the terminal itself is shown for it: its keys are the terminal's
   // — taken here first, a digit or Esc pressed there went nowhere.)
-  const shownLive = !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && needScreen && !!target.live && !failed && !structured && !settlingAsk
+  const shownLive = !readonlyApproval && !serverScreenNotReady && !ocV2BoundReady && !agyV2BoundReady && !agyMovedOn && needScreen && !!target.live && !failed && !structured && !settlingAsk
   // Record structural shape telemetry (never raw text) when falling back to the
   // live terminal view (`panel.waiting`) for an unrecognized waiting screen.
   useEffect(() => {
@@ -1810,6 +1922,12 @@ export function InlineReply({
     if (readNoticeDialog(screen.text.split('\n'))) return
     reportScreenFallback(target.agent, screen.text, target.live.sid)
   }, [shownLive, target.live, target.agent, screen, active])
+  const refreshStatusRef = useRef(onRefreshStatus)
+  refreshStatusRef.current = onRefreshStatus
+  useEffect(() => {
+    if (!agyMovedOn || !active) return
+    refreshStatusRef.current?.()
+  }, [agyMovedOn, active, screen?.digest])
   useAnswerKeys(
     active && !readonlyApproval && !serverScreenNotReady && !structured && !shownLive && !settlingAsk,
     ready,
@@ -1860,6 +1978,7 @@ export function InlineReply({
     )
   }
   if (settlingAsk || (!screen && !failed)) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
+  if (agyMovedOn && !failed) return null
   if (serverScreenNotReady) {
     return (
       <div className="convo-ask-conflict" role="status">

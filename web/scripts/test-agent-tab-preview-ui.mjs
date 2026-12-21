@@ -300,6 +300,7 @@ function loadInlineReplyEnv(hooks, { screen, opts, readState, target, capturedKe
     terminalOnlyStartupReason: () => null,
     escActionOf: () => 'reject',
     escLabelKey: () => 'convo.pressEsc',
+    escActionLabel: () => 'convo.pressEsc',
     codexQuestionKey: () => null,
     codexOptions: (l) => l.map((label) => ({ label })),
     question: () => 'Allow bash?',

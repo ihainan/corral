@@ -372,6 +372,7 @@ function loadReplyComponents(hooks, extraEnv) {
     terminalOnlyStartupReason: () => null,
     escActionOf: () => 'cancel',
     escLabelKey: () => 'convo.pressEscCancel',
+    escActionLabel: () => 'convo.pressEscCancel',
     codexAsk: () => null,
     codexMenu: () => null,
     codexOptions: () => [],
