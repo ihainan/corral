@@ -1747,4 +1747,126 @@ func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
 			t.Fatalf("body = %v, want approval_readonly=true reason=missing_call_id", body)
 		}
 	})
+
+	t.Run("real_sid_empty_log_refreshes_and_binds_instance_id_directly", func(t *testing.T) {
+		logBytes := []byte(`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo turn1-convo","Cwd":"/repo"}}]}` + "\n")
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, gotPath string) ([]byte, bool) {
+			if gotPath != logPath {
+				return nil, false
+			}
+			return logBytes, true
+		})
+		agyTranscriptHookMu.Lock()
+		agyLogFlushRetryDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
+		agyTranscriptHookMu.Unlock()
+
+		var locateCalls atomic.Int32
+		env := newFakeGatedEnv(t, nil)
+		env.srv.corrald = nil
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				switch {
+				case strings.Contains(cmd, "--source recent"):
+					_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + scr))
+				case strings.Contains(cmd, "CORRAL_LOGSNAP"):
+					_, _ = ch.Write([]byte("CORRAL_LOGSNAP\t1\t2\t128\t1\n"))
+				default:
+					if locateCalls.Add(1) == 1 {
+						// Presence lock exists (real sid), but transcript_full.jsonl not created yet.
+						locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+						_, _ = ch.Write([]byte(locateOut))
+					} else {
+						// Next refresh picks up the newly created transcript_full.jsonl.
+						locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=" + logPath + "\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+						_, _ = ch.Write([]byte(locateOut))
+					}
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sess := env.sess
+		sess.Persistence = store.PersistHerdr
+		env.srv.cfg = &config.Config{ScreenMatchV2: true}
+		env.srv.screenMatchV2Enabled = true
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
+
+		st := env.srv.convos.get(convoStateKey(sess, "w1:p1"))
+		defer st.done()
+		st.mu.Lock()
+		st.agent = "agy"
+		st.sid = sid
+		st.log = ""
+		st.reason = convoNoLog
+		st.bind = &convoBind{Pane: "w1:p1", PID: 100, Start: 200, Session: sid, Agent: "agy", cwd: "/repo"}
+		st.mu.Unlock()
+
+		rec := httptest.NewRecorder()
+		var outcome, reason string
+		env.srv.convoScreenWithLocate(rec, context.Background(), sess, "w1:p1", "/tmp/herdr.sock", "agy", "", sid, "/repo", 100, 200, convoLocated{}, &outcome, &reason, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if ro, _ := body["approval_readonly"].(bool); ro {
+			t.Fatalf("must bind instance_id directly without missing_call_id degradation: %v", body)
+		}
+		if notReady, _ := body["screen_not_ready"].(bool); notReady {
+			t.Fatalf("expected direct instance_id binding, got screen_not_ready=true: %v", body)
+		}
+		if inst, _ := body["instance_id"].(string); !strings.HasPrefix(inst, "agy:2:0:Bash:") {
+			t.Fatalf("instance_id = %q, want agy:2:0:Bash:* (body=%v)", inst, body)
+		}
+		if locateCalls.Load() < 2 {
+			t.Fatalf("expected retry across agyLogFlushRetryDelays (locateCalls=%d >= 2)", locateCalls.Load())
+		}
+	})
+
+	t.Run("real_sid_empty_log_never_appears_falls_back_missing_call_id", func(t *testing.T) {
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, _ string) ([]byte, bool) {
+			return nil, false
+		})
+		agyTranscriptHookMu.Lock()
+		agyLogFlushRetryDelays = []time.Duration{5 * time.Millisecond}
+		agyTranscriptHookMu.Unlock()
+
+		env := newFakeGatedEnv(t, nil)
+		env.srv.corrald = nil
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				if strings.Contains(cmd, "--source recent") {
+					_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + scr))
+				} else {
+					locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+					_, _ = ch.Write([]byte(locateOut))
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sess := env.sess
+		sess.Persistence = store.PersistHerdr
+		env.srv.cfg = &config.Config{ScreenMatchV2: true}
+		env.srv.screenMatchV2Enabled = true
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
+
+		rec := httptest.NewRecorder()
+		var outcome, reason string
+		env.srv.convoScreenWithLocate(rec, context.Background(), sess, "w1:p1", "/tmp/herdr.sock", "agy", "", sid, "/repo", 100, 200, convoLocated{}, &outcome, &reason, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if ro, _ := body["approval_readonly"].(bool); !ro || body["approval_readonly_reason"] != "missing_call_id" {
+			t.Fatalf("body = %v, want approval_readonly=true reason=missing_call_id", body)
+		}
+	})
 }

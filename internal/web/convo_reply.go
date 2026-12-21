@@ -174,6 +174,12 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 			}
 			s.countdowns.remember(digest, shown)
 			agySID := normalizeRealSID(sid)
+			if agySID != "" && strings.TrimSpace(logPath) == "" && sess != nil && sess.Client() != nil && pane != "" {
+				if newLog := s.waitAgyTurn1LogForSID(ctx, sess, pane, agySID, pid, start); newLog != "" {
+					logPath = newLog
+					s.convoRelocNow(sess, pane)
+				}
+			}
 			if agySID == "" || strings.TrimSpace(logPath) == "" {
 				if sid == convoNoSession && sess != nil && sess.Client() != nil && pane != "" && s.waitAgyTurn1Rebind(ctx, sess, pane, pid, start) {
 					s.convoRelocNow(sess, pane)
@@ -891,6 +897,84 @@ func (s *Server) agySameProcHasRealBinding(sess *term.Session, pane string, pid,
 		}
 	}
 	return false
+}
+
+// agySameProcLogForSID returns the transcript log path bound to (sess, pane)
+// when cached conversation or locate state matches the same agy process
+// (pid, start) and session ID wantSID.
+func (s *Server) agySameProcLogForSID(sess *term.Session, pane, wantSID string, pid, start int64) string {
+	wantSID = normalizeRealSID(wantSID)
+	if s == nil || sess == nil || pane == "" || wantSID == "" || pid <= 0 {
+		return ""
+	}
+	if st := s.peekConvoStateForPane(sess, pane); st != nil {
+		st.mu.Lock()
+		stAgent := canonicalAgentKind(st.agent)
+		stLog := strings.TrimSpace(st.log)
+		stSID := normalizeRealSID(st.sid)
+		var bindCopy convoBind
+		hasBind := st.bind != nil
+		if hasBind {
+			bindCopy = *st.bind
+			if stSID == "" {
+				stSID = normalizeRealSID(bindCopy.Session)
+			}
+		}
+		st.mu.Unlock()
+		if (stAgent != "" && stAgent != "agy") || (hasBind && bindCopy.Agent != "" && canonicalAgentKind(bindCopy.Agent) != "agy") {
+			return ""
+		}
+		if hasBind && bindCopy.PID > 0 {
+			if bindCopy.PID != pid || (start > 0 && bindCopy.Start > 0 && bindCopy.Start != start) {
+				return ""
+			}
+			if stSID == wantSID && stLog != "" {
+				return stLog
+			}
+		}
+	}
+	if loc, hasLoc := s.locatedProcAcross(sess, sess.ID, pane); hasLoc {
+		if (loc.agent == "" || canonicalAgentKind(loc.agent) == "agy") &&
+			loc.pid == pid && (start <= 0 || loc.start <= 0 || loc.start == start) &&
+			normalizeRealSID(loc.sid) == wantSID && strings.TrimSpace(loc.log) != "" {
+			return strings.TrimSpace(loc.log)
+		}
+	}
+	return ""
+}
+
+// waitAgyTurn1LogForSID refreshes pane binding on demand across
+// agyLogFlushRetryDelays when Turn-1 agy already holds a real session ID (from
+// presence/<uuid>.lock) but transcript_full.jsonl has not yet been created on
+// disk when the first approval dialog renders.
+func (s *Server) waitAgyTurn1LogForSID(ctx context.Context, sess *term.Session, pane, agySID string, pid, start int64) string {
+	agySID = normalizeRealSID(agySID)
+	if s == nil || sess == nil || sess.Client() == nil || pane == "" || agySID == "" || pid <= 0 {
+		return ""
+	}
+	s.refreshAgyPaneBinding(ctx, sess, pane)
+	if lp := s.agySameProcLogForSID(sess, pane, agySID, pid, start); lp != "" {
+		return lp
+	}
+	for _, d := range agyLogFlushRetryDelaysSnapshot() {
+		if d > 0 {
+			tm := time.NewTimer(d)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return ""
+			case <-tm.C:
+			}
+		}
+		if ctx.Err() != nil {
+			return ""
+		}
+		s.refreshAgyPaneBinding(ctx, sess, pane)
+		if lp := s.agySameProcLogForSID(sess, pane, agySID, pid, start); lp != "" {
+			return lp
+		}
+	}
+	return ""
 }
 
 // waitAgyTurn1Rebind refreshes pane binding on demand across

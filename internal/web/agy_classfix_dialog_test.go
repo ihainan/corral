@@ -490,6 +490,85 @@ func TestInferTmuxRawStatusAgyEvidenceAndErrorBadge(t *testing.T) {
 		t.Fatalf("P1-5 classifyTmuxAgyScreen(esc to cancel below box) = (%q,%v,%v), want ('',false,true)", wk, idle, active)
 	}
 
+	// 5c-bis. 47-col narrow screen with running tool + queued message replacing
+	// "esc to cancel" with "press ↑ to edit queued messages" MUST NOT report
+	// isIdle=true (would override AgyTurnState=="working").
+	r47 := strings.Repeat("─", 47)
+	narrowRunningWithQueue := strings.Join([]string{
+		"○ Running (python3 -c \"import time; time.sleep(12)\")",
+		"▸ 这是一条超过二十四个字节的中文排队消息",
+		"  (alt+m to send immediately)",
+		r47,
+		"> ",
+		r47,
+		"press ↑ to edit queued messages",
+		"auto · Gemini 4 Neon · high",
+	}, "\n") + "\n"
+	if wk, idle, active := classifyTmuxAgyScreen(narrowRunningWithQueue); wk != "" || idle || !active {
+		t.Fatalf("classifyTmuxAgyScreen(47-col ○ Running + queued) = (%q,%v,%v), want ('',false,true)", wk, idle, active)
+	}
+	paneRunningQueued := tmuxPaneRecord{
+		PaneID:          "%1",
+		AgyTurnState:    "working",
+		AgyTurnMark:     "agy:9:PLANNER_RESPONSE:working",
+		AgyScreenIdle:   false,
+		AgyScreenActive: true,
+	}
+	if inf := inferTmuxRawStatus(paneRunningQueued, proc, nil, hostNow, prevBusy, now); inf.status != herdr.StatusWorking {
+		t.Fatalf("47-col ○ Running + queued inference = %+v, want StatusWorking", inf)
+	}
+
+	// When ○ Running has scrolled off above top-10, unpaused queued message cues
+	// still prevent asserting isIdle=true, deferring to AgyTurnState=="working".
+	narrowQueuedOnly := strings.Join([]string{
+		"▸ 这是一条排队消息 (alt+m to send immediately)",
+		r47,
+		"> ",
+		r47,
+		"press ↑ to edit queued messages",
+	}, "\n") + "\n"
+	if wk, idle, active := classifyTmuxAgyScreen(narrowQueuedOnly); wk != "" || idle || active {
+		t.Fatalf("classifyTmuxAgyScreen(47-col unpaused queued only) = (%q,%v,%v), want ('',false,false)", wk, idle, active)
+	}
+	paneQueuedOnly := tmuxPaneRecord{
+		PaneID:          "%1",
+		AgyTurnState:    "working",
+		AgyTurnMark:     "agy:9:PLANNER_RESPONSE:working",
+		AgyScreenIdle:   false,
+		AgyScreenActive: false,
+	}
+	if inf := inferTmuxRawStatus(paneQueuedOnly, proc, nil, hostNow, prevBusy, now); inf.status != herdr.StatusWorking {
+		t.Fatalf("47-col unpaused queued + working JSONL inference = %+v, want StatusWorking", inf)
+	}
+
+	// Completed history ("● Ran (...)") above empty PromptModel box with no
+	// active cues or unpaused queue still classifies as idle.
+	completedRanIdle := strings.Join([]string{
+		"● Ran (python3 -c \"print('ok')\")",
+		"  ok",
+		r47,
+		"> ",
+		r47,
+		"? for shortcuts",
+	}, "\n") + "\n"
+	if wk, idle, active := classifyTmuxAgyScreen(completedRanIdle); wk != "" || !idle || active {
+		t.Fatalf("classifyTmuxAgyScreen(● Ran + idle box) = (%q,%v,%v), want ('',true,false)", wk, idle, active)
+	}
+
+	// Paused queued messages above idle box MUST still classify as idle so
+	// paused queues do not pin tmux status to working forever.
+	pausedQueueIdle := strings.Join([]string{
+		"Queued messages are paused",
+		"▸ queued follow-up",
+		r47,
+		"> ",
+		r47,
+		"press ↑ to edit queued messages",
+	}, "\n") + "\n"
+	if wk, idle, active := classifyTmuxAgyScreen(pausedQueueIdle); wk != "" || !idle || active {
+		t.Fatalf("classifyTmuxAgyScreen(paused queued + idle box) = (%q,%v,%v), want ('',true,false)", wk, idle, active)
+	}
+
 	// 5d. P1-5 Round 2 counterexample 2: JSONL "working" + live AgyScreenIdle=true
 	// with FRESH cached prev.convoStatus=="idle" MUST still set agyIdleConflict=true
 	// and preserve AgyTurnMark so throttled agyErrProbes fire!

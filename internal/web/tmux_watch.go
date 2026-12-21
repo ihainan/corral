@@ -896,7 +896,12 @@ func parseTmuxAgyTranscriptTail(raw []byte) (turnState, turnMark string) {
 	return state, turnMark
 }
 
-var agyTmuxActiveFooterRe = regexp.MustCompile(`(?i)^[ \t]*esc[ \t]+to[ \t]+cancel\b|^[ \t]*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏][ \t]+\S|^[ \t]*(?:working|thinking)\.{0,3}(?:[ \t]*\([0-9]+s\)|[ \t]+·|[ \t]*$)`)
+var (
+	agyTmuxActiveFooterRe = regexp.MustCompile(`(?i)^[ \t]*esc[ \t]+to[ \t]+cancel\b|^[ \t]*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏][ \t]+\S|^[ \t]*(?:working|thinking)\.{0,3}(?:[ \t]*\([0-9]+s\)|[ \t]+·|[ \t]*$)`)
+	agyTmuxActiveAboveRe  = regexp.MustCompile(`(?i)^[ \t]*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏][ \t]+\S|^[ \t]*[○◐◌][ \t]+(?:running|working|thinking|generating)\b`)
+	agyTmuxQueuedCueRe    = regexp.MustCompile(`(?i)\b(?:alt\+m[ \t]+to[ \t]+send[ \t]+immediately|press[ \t]+(?:up|↑)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages)\b`)
+	agyTmuxPausedCueRe    = regexp.MustCompile(`(?i)\bpaused\b`)
+)
 
 // classifyTmuxAgyScreen evaluates a live Antigravity CLI tmux pane capture for
 // active waiting dialogs, active execution cues, or an idle PromptModel box.
@@ -909,11 +914,43 @@ func classifyTmuxAgyScreen(screen string) (waitKind string, isIdle bool, isActiv
 	}
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
-	if _, bot, ok := agyBoxBounds(lines); ok {
+	if top, bot, ok := agyBoxBounds(lines); ok {
+		hasQueuedCue := false
+		hasPausedCue := false
 		for i := bot + 1; i < len(lines); i++ {
-			if agyWorkingCancelRe.MatchString(lines[i]) {
+			trimmed := strings.TrimSpace(lines[i])
+			if agyWorkingCancelRe.MatchString(lines[i]) || agyTmuxActiveFooterRe.MatchString(trimmed) {
 				return "", false, true
 			}
+			if agyTmuxQueuedCueRe.MatchString(lines[i]) {
+				hasQueuedCue = true
+			}
+			if agyTmuxPausedCueRe.MatchString(lines[i]) {
+				hasPausedCue = true
+			}
+		}
+		aboveStart := max(0, top-10)
+		for i := aboveStart; i < top; i++ {
+			if agyCol0AssistantRe.MatchString(lines[i]) {
+				continue
+			}
+			if agyTmuxActiveAboveRe.MatchString(lines[i]) {
+				return "", false, true
+			}
+			if agyQueuedPausedRe.MatchString(lines[i]) {
+				hasPausedCue = true
+				continue
+			}
+			if agyTmuxQueuedCueRe.MatchString(lines[i]) {
+				if agyTmuxPausedCueRe.MatchString(lines[i]) {
+					hasPausedCue = true
+				} else {
+					hasQueuedCue = true
+				}
+			}
+		}
+		if hasQueuedCue && !hasPausedCue {
+			return "", false, false
 		}
 		return "", true, false
 	}
