@@ -25,6 +25,15 @@ type ChangelogEntry struct {
 // shown the same "0.2.0" notes because nothing made anyone add new ones.)
 var defaultChangelog = []ChangelogEntry{
 	{
+		Version: "2026-12-21",
+		Zh: []string{
+			"当 Antigravity 终端在回合结束后弹出体验反馈问卷时，主机辅助进程会在发送对话消息或切换权限模式前自动跳过该问卷并恢复输入框，兼容窄屏折行状态栏，无需切回终端手动处理。",
+		},
+		En: []string{
+			"When Antigravity displays its post-turn experience feedback prompt in the terminal, the host helper now automatically skips it and restores the input box before sending chat messages or switching permission modes, including on narrow wrapped status bars.",
+		},
+	},
+	{
 		Version: "2026-12-20",
 		Zh: []string{
 			"主机辅助进程默认启用基于日志调用编号的严格审批核对，在向 Claude Code 与 Codex 终端发送审批按键前逐字确认当前待决调用仍未变化，并移除了旧版基于屏幕折行文本的匹配路径，进一步防止审批界面切换瞬间发生误按。",

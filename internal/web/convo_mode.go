@@ -134,9 +134,15 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		return
 	}
 	scrOut := res.Out
+	isSurvey := false
+	paneCols := 0
 	if agent == "agy" {
-		clean, paneCols := s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
+		clean, cols := s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
 		scrOut = clean
+		paneCols = cols
+		if box, ok := agyBoxWithCols(scrOut, paneCols); ok && agyBoxChevron(box) == '?' {
+			isSurvey = true
+		}
 		from := agyModeOnScreenWithCols(string(scrOut), paneCols)
 		if from == "" {
 			*outcome, *reason = "looked", "unsure"
@@ -151,7 +157,7 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	}
 	from := modeOnScreenOf(agent, string(scrOut))
 	if agent == "agy" {
-		from = agyModeOnScreenWithCols(string(scrOut), s.agyPaneCols(sess, pane))
+		from = agyModeOnScreenWithCols(string(scrOut), paneCols)
 	}
 	if from == "" {
 		*outcome, *reason = "looked", "unsure"
@@ -170,19 +176,20 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		// Terminal keypress after checking screen mode: intentionally AwaitSlot: 0
 		// so a busy connection refuses immediately rather than pressing against a stale screen.
 		outBytes, err := s.runGated(ctx, sess, gatedReq{
-			Gate:    gate,
-			Mode:    sess.CurrentPersistence(),
-			Session: sess.CurrentTmuxSession(),
-			Pane:    pane,
-			Socket:  socket,
-			PID:     pid,
-			Start:   start,
-			SID:     sid,
-			Keys:    press,
-			Read:    convoModeLines,
-			MaxOut:  16 << 10,
-			Release: ended.Done,
-			What:    "mode",
+			Gate:             gate,
+			Mode:             sess.CurrentPersistence(),
+			Session:          sess.CurrentTmuxSession(),
+			Pane:             pane,
+			Socket:           socket,
+			PID:              pid,
+			Start:            start,
+			SID:              sid,
+			Keys:             press,
+			Read:             convoModeLines,
+			MaxOut:           16 << 10,
+			Release:          ended.Done,
+			What:             "mode",
+			AgySurveyRecover: isSurvey,
 		})
 		var exitErr *sshx.ExitError
 		switch {
@@ -241,7 +248,17 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 			writeError(w, http.StatusBadGateway, "unknown", "it is not known whether the key arrived")
 			return
 		}
-		now = modeOnScreenOf(agent, string(outBytes))
+		if agent == "agy" {
+			clean, cols := s.unwrapAndNoteAgyScreen(sess, pane, outBytes)
+			if cols >= 12 {
+				paneCols = cols
+			}
+			now = agyModeOnScreenWithCols(string(clean), paneCols)
+			box, ok := agyBoxWithCols(clean, paneCols)
+			isSurvey = ok && agyBoxChevron(box) == '?'
+		} else {
+			now = modeOnScreenOf(agent, string(outBytes))
+		}
 		// (A Codex's: one press goes to its other mode, its footer drawn a while
 		// after — longer in 0.169 —: read again for it before taking it for
 		// missing, or pressing again, back where it began.)
@@ -250,7 +267,17 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 			// Fast 400ms screen-redraw poll loop: intentionally AwaitSlot: 0 so
 			// a busy tick yields immediately to the next poll iteration.
 			if r, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Interactive: true}); err == nil {
-				now = modeOnScreenOf(agent, string(r.Out))
+				if agent == "agy" {
+					clean, cols := s.unwrapAndNoteAgyScreen(sess, pane, r.Out)
+					if cols >= 12 {
+						paneCols = cols
+					}
+					now = agyModeOnScreenWithCols(string(clean), paneCols)
+					box, ok := agyBoxWithCols(clean, paneCols)
+					isSurvey = ok && agyBoxChevron(box) == '?'
+				} else {
+					now = modeOnScreenOf(agent, string(r.Out))
+				}
 			}
 		}
 		switch now {

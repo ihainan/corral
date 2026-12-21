@@ -107,7 +107,7 @@ func claudeScreenAsks(plain string) bool {
 
 var (
 	agyBlockerTrustRe    = regexp.MustCompile(`(?i)\b(?:Do you trust the files in this folder\?|Trust folder)\b`)
-	agyBlockerSubagentRe = regexp.MustCompile(`(?i)\b(?:Viewing subagent|esc to return|ctrl\+o\s+to\s+return)\b`)
+	agyBlockerSubagentRe = regexp.MustCompile(`(?i)(?:\b(?:Viewing subagent|esc to return|ctrl\+o\s+to\s+return)\b|\btranscript\s*·\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\))`)
 	agyBlockerAuthRe     = regexp.MustCompile(`(?i)\b(?:Sign in with Google|authentication required|run agy login)\b`)
 )
 

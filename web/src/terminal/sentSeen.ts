@@ -91,6 +91,56 @@ export const squeezed = (t: string) => t.replace(/\s+/g, ' ').trim()
 // "! echo ..." (as parsed from Claude Code's <bash-input>) compare equal.
 const pairWords = (t: string) => squeezed(t).replace(/^!\s*/, '!')
 
+function untimedQueueKey(norm: string, occ: number): number {
+  const s = norm + '\0' + occ
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return -(((h >>> 0) % 0x7ffffffe) + 1)
+}
+
+// A queue's rows as submissions: placed by their time, apart from the seqs by
+// their sign, and of the same millisecond by their order. Untimed rows scraped
+// from a terminal queue (e.g. Antigravity) get stable negative hash keys in
+// [-2147483647, -1], disjoint from timestamp keys (< -1e14) and seq keys (>= 1).
+// Not another session's, nor a notice.
+export function queueRows(queued: { text: string; ts?: string; from?: string; note?: boolean }[] | undefined): Submission[] {
+  const seen = new Map<number, number>()
+  const untimedSeen = new Map<string, number>()
+  return (queued ?? []).flatMap((q) => {
+    if (q.from || q.note) return []
+    const ms = q.ts ? Date.parse(q.ts) : NaN
+    if (!isNaN(ms)) {
+      const n = seen.get(ms) ?? 0
+      seen.set(ms, n + 1)
+      return [{ key: -(ms * 100 + n), ts: q.ts, text: q.text }]
+    }
+    const norm = squeezed(q.text)
+    if (!norm) return []
+    const occ = untimedSeen.get(norm) ?? 0
+    untimedSeen.set(norm, occ + 1)
+    return [{ key: untimedQueueKey(norm, occ), text: q.text }]
+  })
+}
+
+export function matchesUntimedQueueText(queuedText: string, sentText: string): boolean {
+  if (isCommand(sentText)) return false
+  if (sameMessage(queuedText, sentText)) return true
+  const qNorm = pairWords(queuedText)
+  const sNorm = pairWords(sentText)
+  if (qNorm && qNorm === sNorm) return true
+  if (/(\.\.\.|…)$/.test(qNorm)) {
+    const prefix = qNorm.replace(/\s*(?:\.\.\.|…)$/, '')
+    const pWords = wordsOf(prefix)
+    const pCmp = pWords || prefix.replace(/\s+/g, '')
+    const sCmp = pWords ? wordsOf(sentText) : sNorm.replace(/\s+/g, '')
+    return pCmp.length >= 6 && sCmp.startsWith(pCmp)
+  }
+  return false
+}
+
 // Oldest message first, each the first submission since it went that no other
 // has: which ones the log now shows gone, and with what.
 export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], used: Set<number>): { p: P; s: Submission }[] {
@@ -102,7 +152,13 @@ export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], us
     // its own words only, not the next in the log — review q-1; put back
     // in its input, the same: another sent into that turn may come later — p14-1.)
     const words = p.queued || p.unqueued ? pairWords(p.text).slice(0, 40) : ''
-    const s = subs.find((x) => !used.has(x.key) && !taken.has(x.key) && camesAfter(x, p) && (!command || x.text.trimStart().split(/\s/, 1)[0] === command) && (!words || pairWords(x.text).startsWith(words)))
+    const s = subs.find((x) => {
+      if (used.has(x.key) || taken.has(x.key) || !camesAfter(x, p)) return false
+      if (x.seq === undefined && !x.ts) {
+        return !command && matchesUntimedQueueText(x.text, p.text)
+      }
+      return (!command || x.text.trimStart().split(/\s/, 1)[0] === command) && (!words || pairWords(x.text).startsWith(words))
+    })
     if (!s) continue
     taken.add(s.key)
     out.push({ p, s })

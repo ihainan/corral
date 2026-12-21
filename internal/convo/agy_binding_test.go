@@ -274,17 +274,32 @@ func TestAgyResolveAndVerifyTranscriptBinding(t *testing.T) {
 	})
 
 	t.Run("multi_pending_unique_disambiguation_vs_ambiguous", func(t *testing.T) {
+		runLabeledScr := strings.Join([]string{
+			"Requesting permission for:",
+			"  go test ./internal/convo/...",
+			"",
+			"Run this command?",
+			"› 1. Yes, run command",
+			"  2. No, and tell Antigravity CLI what to do differently",
+			"",
+			"Enter confirm · Tab amend · Esc cancel",
+		}, "\n")
 		logDistinct := `{"step_index":20,"type":"PLANNER_RESPONSE","tool_calls":[` +
 			`{"name":"run_command","args":{"CommandLine":"echo alpha-one"}},` +
 			`{"name":"run_command","args":{"CommandLine":"go test ./internal/convo/..."}}` +
 			`]}` + "\n"
-		m, _ := ResolveAgyCallV2([]byte(logDistinct), runScr)
+		m, _ := ResolveAgyCallV2([]byte(logDistinct), runLabeledScr)
 		if m.Status != InstanceOK || !strings.HasPrefix(m.CallID, "agy:20:1:Bash:") {
 			t.Fatalf("multi-pending unique disambiguation = %+v, want InstanceOK agy:20:1:Bash:*", m)
 		}
+		// Without Requesting permission for: header, concurrent multi-pending MUST fail closed.
+		mUnlabeled, _ := ResolveAgyCallV2([]byte(logDistinct), runScr)
+		if mUnlabeled.Status != InstanceAmbiguous || len(mUnlabeled.Candidates) != 2 {
+			t.Fatalf("unlabeled multi-pending = %+v, want InstanceAmbiguous with 2 candidates", mUnlabeled)
+		}
 		// After call 0 completes with GENERIC, call 1 MUST keep its original callIdx=1 synthID!
 		logAfter0 := logDistinct + `{"step_index":21,"type":"GENERIC","content":"alpha-one"}` + "\n"
-		vStill, _ := VerifyAgyCallPendingV2([]byte(logAfter0), m.CallID, runScr)
+		vStill, _ := VerifyAgyCallPendingV2([]byte(logAfter0), m.CallID, runLabeledScr)
 		if vStill.Status != InstanceOK || vStill.CallID != m.CallID {
 			t.Fatalf("callIdx shifted after sibling GENERIC: got %+v, want %q", vStill, m.CallID)
 		}
@@ -294,7 +309,7 @@ func TestAgyResolveAndVerifyTranscriptBinding(t *testing.T) {
 			`{"name":"run_command","args":{"CommandLine":"go test ./internal/convo/... -count=1"}},` +
 			`{"name":"run_command","args":{"CommandLine":"go test ./internal/convo/... -count=2"}}` +
 			`]}` + "\n"
-		mAmb, _ := ResolveAgyCallV2([]byte(logAmbig), runScr)
+		mAmb, _ := ResolveAgyCallV2([]byte(logAmbig), runLabeledScr)
 		if mAmb.Status != InstanceAmbiguous || len(mAmb.Candidates) != 2 {
 			t.Fatalf("ambiguous multi-pending = %+v, want InstanceAmbiguous with 2 candidates", mAmb)
 		}
@@ -496,14 +511,35 @@ func TestAgyPhase2Round2ScopedIDsLayoutPreviewsAndDraft(t *testing.T) {
 		if warn := ExtractAgySecurityWarning(scr); !strings.Contains(warn, "Reason: outside workspace") {
 			t.Fatalf("ExtractAgySecurityWarning missed Reason above Run this command?: %q", warn)
 		}
-		// Multi-pending disambiguation must work with preview above question!
+		// Multi-pending disambiguation must work with real agy 1.6.1 labeled preview above question!
+		labeledScr := strings.Join([]string{
+			"Earlier output above divider",
+			"────────────────────────────────────────────",
+			"Reason: outside workspace",
+			"Requesting permission for:",
+			"  curl https://api.example.com/v1/deploy",
+			"",
+			"Run this command?",
+			"› 1. Yes, allow once",
+			"  2. No, and tell Antigravity CLI what to do differently",
+			"Enter confirm · Tab amend · Esc cancel",
+		}, "\n")
 		logMulti := []byte(`{"step_index":12,"type":"PLANNER_RESPONSE","tool_calls":[` +
 			`{"name":"run_command","args":{"CommandLine":"curl https://api.example.com/v1/status"}},` +
 			`{"name":"run_command","args":{"CommandLine":"curl https://api.example.com/v1/deploy"}}` +
 			`]}` + "\n")
-		m, _ := ResolveAgyCallV2(logMulti, scr)
+		m, _ := ResolveAgyCallV2(logMulti, labeledScr)
 		if m.Status != InstanceOK || !strings.HasPrefix(m.CallID, "agy:12:1:Bash:") {
 			t.Fatalf("multi-pending disambiguation on preview-above-question = %+v, want callIdx=1", m)
+		}
+		// Unlabeled concurrent command preview must fail closed to InstanceAmbiguous.
+		if mUnlabeled, _ := ResolveAgyCallV2(logMulti, scr); mUnlabeled.Status != InstanceAmbiguous {
+			t.Fatalf("unlabeled multi-pending preview-above-question = %+v, want InstanceAmbiguous", mUnlabeled)
+		}
+		// Single-pending without label still resolves InstanceOK.
+		logSingle := []byte(`{"step_index":12,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"curl https://api.example.com/v1/deploy"}}]}` + "\n")
+		if mSingle, _ := ResolveAgyCallV2(logSingle, scr); mSingle.Status != InstanceOK {
+			t.Fatalf("unlabeled single-pending preview-above-question = %+v, want InstanceOK", mSingle)
 		}
 	})
 
@@ -527,6 +563,23 @@ func TestAgyPhase2Round2ScopedIDsLayoutPreviewsAndDraft(t *testing.T) {
 			`{"name":"run_command","args":{"CommandLine":"./scripts/deploy-environment --target staging"}},` +
 			`{"name":"run_command","args":{"CommandLine":"./scripts/deploy-environment --target production"}}` +
 			`]}` + "\n")
+		prodLabeledScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"Requesting permission for:",
+			"  ./scripts/deploy-environment --target production",
+			"",
+			"Run this command?",
+			"› 1. Yes, allow once",
+			"  2. No, cancel",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		mProd, _ := ResolveAgyCallV2(longLog, prodLabeledScr)
+		if mProd.Status != InstanceOK || !strings.HasPrefix(mProd.CallID, "agy:15:1:Bash:") {
+			t.Fatalf("long prefix full command (with label) = %+v, want callIdx=1 production", mProd)
+		}
+		// Without Requesting permission for: label, concurrent pending MUST fail closed
+		// even on an exact match (tail could be the last line of another scrolled command),
+		// while single-pending without label still returns InstanceOK.
 		prodScr := strings.Join([]string{
 			"────────────────────────────────────────────",
 			"  ./scripts/deploy-environment --target production",
@@ -535,14 +588,34 @@ func TestAgyPhase2Round2ScopedIDsLayoutPreviewsAndDraft(t *testing.T) {
 			"  2. No, cancel",
 			"Enter confirm · Esc cancel",
 		}, "\n")
-		mProd, _ := ResolveAgyCallV2(longLog, prodScr)
-		if mProd.Status != InstanceOK || !strings.HasPrefix(mProd.CallID, "agy:15:1:Bash:") {
-			t.Fatalf("long prefix full command = %+v, want callIdx=1 production", mProd)
+		mProdUnlabeled, _ := ResolveAgyCallV2(longLog, prodScr)
+		if mProdUnlabeled.Status != InstanceAmbiguous || len(mProdUnlabeled.Candidates) != 2 {
+			t.Fatalf("long prefix full command (without label, concurrent) = %+v, want InstanceAmbiguous with 2 candidates", mProdUnlabeled)
 		}
-		prodTruncScr := strings.Replace(prodScr, "--target production", "--target prod...", 1)
-		mTrunc, _ := ResolveAgyCallV2(longLog, prodTruncScr)
+		singleProdLog := []byte(`{"step_index":15,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"./scripts/deploy-environment --target production"}}]}` + "\n")
+		if mProdSingle, _ := ResolveAgyCallV2(singleProdLog, prodScr); mProdSingle.Status != InstanceOK {
+			t.Fatalf("long prefix full command (without label, single-pending) = %+v, want InstanceOK", mProdSingle)
+		}
+		prodTruncLabeledScr := strings.Join([]string{
+			"────────────────────────────────────────────",
+			"Requesting permission for:",
+			"  ./scripts/deploy-environment --target prod...",
+			"",
+			"Run this command?",
+			"› 1. Yes, allow once",
+			"  2. No, cancel",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		mTrunc, _ := ResolveAgyCallV2(longLog, prodTruncLabeledScr)
 		if mTrunc.Status != InstanceOK || !strings.HasPrefix(mTrunc.CallID, "agy:15:1:Bash:") {
-			t.Fatalf("long prefix truncated command = %+v, want callIdx=1 production", mTrunc)
+			t.Fatalf("long prefix truncated command (with label) = %+v, want callIdx=1 production", mTrunc)
+		}
+		// Without Requesting permission for: label, concurrent truncated preview
+		// must fail closed because distinguishing prefix flags may have scrolled off.
+		prodTruncUnlabeledScr := strings.Replace(prodScr, "--target production", "--target prod...", 1)
+		mTruncUnlabeled, _ := ResolveAgyCallV2(longLog, prodTruncUnlabeledScr)
+		if mTruncUnlabeled.Status != InstanceAmbiguous || len(mTruncUnlabeled.Candidates) != 2 {
+			t.Fatalf("long prefix truncated command (without label) = %+v, want InstanceAmbiguous with 2 candidates", mTruncUnlabeled)
 		}
 	})
 
@@ -644,8 +717,10 @@ func TestAgyPhase2Round3PipeMakefileAndStepKeyDraftLast(t *testing.T) {
 	t.Run("wrapped_pipe_command_preserves_ascii_pipe", func(t *testing.T) {
 		scr := strings.Join([]string{
 			"────────────────────────────────────────────",
+			"Requesting permission for:",
 			"  echo ready |",
 			"  ./deploy.sh",
+			"",
 			"Run this command?",
 			"› 1. Yes, allow once",
 			"  2. No, cancel",
@@ -848,6 +923,622 @@ func TestAgy161RealHerdrRunCommandAndSingleAskQuestion(t *testing.T) {
 		}
 		if meta := ParseAgyDialogMeta(accessWithGeneric); !meta.IsPermission || meta.PermCategory != "file_access" {
 			t.Fatalf("ParseAgyDialogMeta(accessWithGeneric) = %+v, want PermCategory=file_access", meta)
+		}
+	})
+}
+
+func TestAgyWrappedReasonAndScrolledMidCommandApprovalBinding(t *testing.T) {
+	fullCmd := "ENV=test REPO=/srv/workspace/Projects/AI/ZGCAI-Model-Hub-prepaid-p1 /srv/workspace/scripts/test-deploy.sh --commit 655055c9bc2299d2970fdae62b0df92b0c03aa8c"
+
+	mobile48Screen := strings.Join([]string{
+		"────────────────────────────────────────────────",
+		"",
+		"Reason: The command requests BypassSandbox to",
+		"access ~/.kube and deploy test cluster (rule",
+		"requires BypassSandbox: true in standard sandbox",
+		"mode). Confirming safety per Rule 4: single",
+		"step command without chaining; running",
+		"test-deploy for commit",
+		"655055c9bc2299d2970fdae62b0df92b0c03aa8c.",
+		"Requesting permission for:",
+		"   ENV=test",
+		"REPO=/srv/workspace/Projects/AI/ZGCA",
+		"I-Model-Hub-prepaid-p1...",
+		"",
+		"Run this command?",
+		"> 1. Yes, run command",
+		"  2. Yes, and always allow in this conversation...",
+		"  3. Yes, and always allow...",
+		"  4. No, cancel",
+		"",
+		"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+		"esc to cancel       ● 1bg · auto · Gemini Carbon",
+	}, "\n")
+
+	desktop80Screen := strings.Join([]string{
+		"────────────────────────────────────────────────────────────────────────────────",
+		"",
+		"Reason: The command requests BypassSandbox to access ~/.kube and deploy test",
+		"cluster (rule requires BypassSandbox: true in standard sandbox mode). Confirming",
+		"safety per Rule 4: single step command without chaining; running test-deploy for",
+		"commit 655055c9bc2299d2970fdae62b0df92b0c03aa8c.",
+		"Requesting permission for:",
+		"   ENV=test REPO=/srv/workspace/Projects/AI/ZGCAI-Model-Hub-prepaid-p1...",
+		"",
+		"Run this command?",
+		"> 1. Yes, run command",
+		"  2. Yes, and always allow in this conversation for commands that start with 'ENV=test'",
+		"  3. Yes, and always allow for commands that start with 'ENV=test'",
+		"  4. No, cancel",
+		"",
+		"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+		"esc to cancel                                   ● 1bg · auto · Gemini Carbon",
+	}, "\n")
+
+	singleLog := []byte(`{"step_index":41,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"` + fullCmd + `","Cwd":"/srv/workspace"}}]}` + "\n")
+	wrongCmdLog := []byte(`{"step_index":41,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo something_else","Cwd":"/srv/workspace"}}]}` + "\n")
+	multiLog := []byte(`{"step_index":42,"type":"PLANNER_RESPONSE","tool_calls":[` +
+		`{"name":"run_command","args":{"CommandLine":"echo something_else","Cwd":"/srv/workspace"}},` +
+		`{"name":"run_command","args":{"CommandLine":"` + fullCmd + `","Cwd":"/srv/workspace"}}` +
+		`]}` + "\n")
+
+	for _, tc := range []struct {
+		name string
+		scr  string
+	}{
+		{"mobile_48col", mobile48Screen},
+		{"desktop_80col", desktop80Screen},
+	} {
+		t.Run(tc.name+"_single_and_multi_pending", func(t *testing.T) {
+			scope := AgyCallScope("sid-prod-wrapped", "")
+			m, rd := ResolveAgyCallV2Scoped(singleLog, scope, tc.scr)
+			if !rd.Ready || m.Status != InstanceOK || !strings.HasPrefix(m.CallID, "agy:41:0:Bash:") {
+				t.Fatalf("%s single pending = (%+v, ready=%v), want InstanceOK", tc.name, m, rd.Ready)
+			}
+			mMulti, _ := ResolveAgyCallV2Scoped(multiLog, scope, tc.scr)
+			if mMulti.Status != InstanceOK || !strings.HasPrefix(mMulti.CallID, "agy:42:1:Bash:") {
+				t.Fatalf("%s multi pending = %+v, want InstanceOK callIdx=1", tc.name, mMulti)
+			}
+			mWrong, _ := ResolveAgyCallV2Scoped(wrongCmdLog, scope, tc.scr)
+			if mWrong.Status != InstanceNotFound {
+				t.Fatalf("%s mismatched command = %+v, want InstanceNotFound", tc.name, mWrong)
+			}
+		})
+	}
+
+	t.Run("scrolled_20row_mobile_tail_only_command", func(t *testing.T) {
+		tallCmd := "helm upgrade --install model-hub ./charts/model-hub \\\n  --namespace zgcai-test \\\n  --set image.tag=655055c9bc2299d2970fdae62b0df92b0c03aa8c \\\n  --wait --timeout 5m"
+		scrolledScr := strings.Join([]string{
+			"  --namespace zgcai-test \\",
+			"  --set image.tag=655055c9bc2299d2970fdae62b0df92b0c03aa8c \\",
+			"  --wait --timeout 5m",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel       auto · Gemini Carbon · high",
+		}, "\n")
+		escapedCmd := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(tallCmd)
+		tallSingle := []byte(`{"step_index":50,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"` + escapedCmd + `"}}]}` + "\n")
+		tallMulti := []byte(`{"step_index":51,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"echo unrelated-command"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + escapedCmd + `"}}` +
+			`]}` + "\n")
+		tallWrong := []byte(`{"step_index":50,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo something_else"}}]}` + "\n")
+
+		scope := AgyCallScope("sid-scrolled-mobile", "")
+		m1, rd1 := ResolveAgyCallV2Scoped(tallSingle, scope, scrolledScr)
+		if !rd1.Ready || m1.Status != InstanceOK {
+			t.Fatalf("scrolled mobile single = (%+v, ready=%v), want InstanceOK", m1, rd1.Ready)
+		}
+		m2, _ := ResolveAgyCallV2Scoped(tallMulti, scope, scrolledScr)
+		if m2.Status != InstanceAmbiguous || len(m2.Candidates) != 2 {
+			t.Fatalf("scrolled mobile multi = %+v, want InstanceAmbiguous with 2 candidates", m2)
+		}
+		mWrong, _ := ResolveAgyCallV2Scoped(tallWrong, scope, scrolledScr)
+		if mWrong.Status != InstanceNotFound {
+			t.Fatalf("scrolled mobile mismatched command = %+v, want InstanceNotFound", mWrong)
+		}
+	})
+
+	t.Run("wrapped_reason_paths_excluded_from_file_tool_loose_paths", func(t *testing.T) {
+		scr := strings.Join([]string{
+			"────────────────────────────────────────────────",
+			"Reason: Checking deployment configuration after",
+			"inspecting ~/.kube/config and /etc/hosts in prose.",
+			"Requesting permission for:",
+			"   /opt/app/config/service.yaml",
+			"",
+			"Allow access to this file?",
+			"> 1. Yes, allow access",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Enter confirm · Esc cancel",
+		}, "\n")
+		logMulti := []byte(`{"step_index":60,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"read_file","args":{"Path":"/etc/hosts"}},` +
+			`{"name":"read_file","args":{"Path":"/opt/app/config/service.yaml"}}` +
+			`]}` + "\n")
+		m, rd := ResolveAgyCallV2Scoped(logMulti, AgyCallScope("sid-file-reason", ""), scr)
+		if !rd.Ready || m.Status != InstanceOK || !strings.HasPrefix(m.CallID, "agy:60:1:Read:") {
+			t.Fatalf("file access with wrapped Reason paths = (%+v, ready=%v), want InstanceOK callIdx=1", m, rd.Ready)
+		}
+	})
+
+	t.Run("concurrent_multiline_commit_with_dash_line_no_misbinding", func(t *testing.T) {
+		cmd1 := "git commit -m \"Release notes\n- Update docs\n\""
+		cmd2 := "git commit -m \"Release notes\" --dry-run"
+		esc1 := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(cmd1)
+		esc2 := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(cmd2)
+		logBoth := []byte(`{"step_index":70,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc2 + `"}}` +
+			`]}` + "\n")
+
+		// Full preview with Requesting permission for: showing command #1 (including "- Update docs").
+		// Must NOT strip "- Update docs" as a diff line and MUST bind uniquely to command #1.
+		fullCmd1Scr := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			`   git commit -m "Release notes`,
+			`   - Update docs`,
+			`   "`,
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+
+		scope := AgyCallScope("sid-p0-multiline-commit", "")
+		m1, rd1 := ResolveAgyCallV2Scoped(logBoth, scope, fullCmd1Scr)
+		if !rd1.Ready || m1.Status != InstanceOK || !strings.HasPrefix(m1.CallID, "agy:70:0:Bash:") {
+			t.Fatalf("full multiline command #1 = (%+v, ready=%v), want InstanceOK callIdx=0 (NOT callIdx=1)", m1, rd1.Ready)
+		}
+
+		// Truncated preview before "- Update docs": matches BOTH command #1 and command #2 as prefix,
+		// so MUST fail closed with InstanceAmbiguous (NOT misbind to command #2).
+		truncBeforeDashScr := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			`   git commit -m "Release notes...`,
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		mTrunc, rdTrunc := ResolveAgyCallV2Scoped(logBoth, scope, truncBeforeDashScr)
+		if !rdTrunc.Ready || mTrunc.Status != InstanceAmbiguous {
+			t.Fatalf("truncated before dash = (%+v, ready=%v), want InstanceAmbiguous", mTrunc, rdTrunc.Ready)
+		}
+
+		// Non-truncated preview of a shorter prefix command with Requesting permission for: visible
+		// must NEVER substring-match a longer command with extra flags (--dry-run).
+		shortCmd1 := "git commit -m 'Release notes'"
+		shortCmd2 := "git commit -m 'Release notes' --dry-run"
+		logPrefixPair := []byte(`{"step_index":71,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + shortCmd1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + shortCmd2 + `"}}` +
+			`]}` + "\n")
+		shortCmd1Scr := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   git commit -m 'Release notes'",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		mShort, rdShort := ResolveAgyCallV2Scoped(logPrefixPair, scope, shortCmd1Scr)
+		if !rdShort.Ready || mShort.Status != InstanceOK || !strings.HasPrefix(mShort.CallID, "agy:71:0:Bash:") {
+			t.Fatalf("non-truncated prefix pair = (%+v, ready=%v), want InstanceOK callIdx=0", mShort, rdShort.Ready)
+		}
+
+		// Scrolled non-truncated tail without header: suffix-only in strict mode, so
+		// "git commit -m 'Release notes'" CANNOT match "git commit -m 'Release notes' --dry-run".
+		scrolledNoHeaderScr := strings.Join([]string{
+			"   git commit -m 'Release notes'",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		logOnlyDryRun := []byte(`{"step_index":72,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"echo unrelated-task"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + shortCmd2 + `"}}` +
+			`]}` + "\n")
+		mScrolledWrong, _ := ResolveAgyCallV2Scoped(logOnlyDryRun, scope, scrolledNoHeaderScr)
+		if mScrolledWrong.Status == InstanceOK {
+			t.Fatalf("scrolled non-truncated preview falsely bound to --dry-run candidate: %+v", mScrolledWrong)
+		}
+	})
+
+	t.Run("concurrent_yaml_heredoc_path_label_and_stat_line_no_misbinding", func(t *testing.T) {
+		cmdWithPath := "cat > routes.yaml <<'EOF'\n- name: api\n  path: /admin\nEOF"
+		cmdWithoutPath := "cat > routes.yaml <<'EOF'\n- name: api\nEOF"
+		esc1 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmdWithPath)
+		esc2 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmdWithoutPath)
+		logBoth := []byte(`{"step_index":80,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc2 + `"}}` +
+			`]}` + "\n")
+
+		scr1 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   cat > routes.yaml <<'EOF'",
+			"   - name: api",
+			"     path: /admin",
+			"   EOF",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		scr2 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   cat > routes.yaml <<'EOF'",
+			"   - name: api",
+			"   EOF",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+
+		scope := AgyCallScope("sid-p0-1-yaml-heredoc", "")
+		m1, rd1 := ResolveAgyCallV2Scoped(logBoth, scope, scr1)
+		if !rd1.Ready || m1.Status != InstanceOK || !strings.HasPrefix(m1.CallID, "agy:80:0:Bash:") {
+			t.Fatalf("heredoc #1 with path: /admin = (%+v, ready=%v), want InstanceOK callIdx=0 (NOT callIdx=1)", m1, rd1.Ready)
+		}
+		m2, rd2 := ResolveAgyCallV2Scoped(logBoth, scope, scr2)
+		if !rd2.Ready || m2.Status != InstanceOK || !strings.HasPrefix(m2.CallID, "agy:80:1:Bash:") {
+			t.Fatalf("heredoc #2 without path: /admin = (%+v, ready=%v), want InstanceOK callIdx=1 (NOT callIdx=0)", m2, rd2.Ready)
+		}
+
+		// Also ensure a file-stat-shaped line inside a heredoc ("foo.yaml +1")
+		// is never stripped by agyPreviewFileStatLineRe.
+		statCmd1 := "cat > notes.txt <<'EOF'\nfoo.yaml +1\nEOF"
+		statCmd2 := "cat > notes.txt <<'EOF'\nEOF"
+		sEsc1 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(statCmd1)
+		sEsc2 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(statCmd2)
+		logStat := []byte(`{"step_index":81,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + sEsc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + sEsc2 + `"}}` +
+			`]}` + "\n")
+		scrStat1 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   cat > notes.txt <<'EOF'",
+			"   foo.yaml +1",
+			"   EOF",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		mStat, rdStat := ResolveAgyCallV2Scoped(logStat, scope, scrStat1)
+		if !rdStat.Ready || mStat.Status != InstanceOK || !strings.HasPrefix(mStat.CallID, "agy:81:0:Bash:") {
+			t.Fatalf("heredoc with stat-like line foo.yaml +1 = (%+v, ready=%v), want InstanceOK callIdx=0", mStat, rdStat.Ready)
+		}
+	})
+
+	t.Run("concurrent_multiline_warning_and_scrolled_fail_closed", func(t *testing.T) {
+		cmd1 := "git commit -m 'Release notes\n- Update documentation\n  Warning: API break\n'"
+		cmd2 := "git commit --dry-run -m 'Release notes\n- Update documentation\n'"
+		esc1 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmd1)
+		esc2 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmd2)
+		logBoth := []byte(`{"step_index":90,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc2 + `"}}` +
+			`]}` + "\n")
+		logSingle1 := []byte(`{"step_index":91,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc1 + `"}}` +
+			`]}` + "\n")
+		logSingle2 := []byte(`{"step_index":92,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc2 + `"}}` +
+			`]}` + "\n")
+
+		// 1. With Requesting permission for: visible showing #1 -> MUST bind InstanceOK to #1
+		// (must NOT strip indented "Warning: API break").
+		fullScr1 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   git commit -m 'Release notes",
+			"   - Update documentation",
+			"     Warning: API break",
+			"   '",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+
+		scope := AgyCallScope("sid-p0-2-warning-scrolled", "")
+		mFull, rdFull := ResolveAgyCallV2Scoped(logBoth, scope, fullScr1)
+		if !rdFull.Ready || mFull.Status != InstanceOK || !strings.HasPrefix(mFull.CallID, "agy:90:0:Bash:") {
+			t.Fatalf("full multiline commit with Warning: = (%+v, ready=%v), want InstanceOK callIdx=0", mFull, rdFull.Ready)
+		}
+
+		// Also verify a column-0 metadata notice AFTER a blank line is still excluded
+		// from cmdLines and does not break exact matching of #1.
+		fullWithTrailingNotice := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   git commit -m 'Release notes",
+			"   - Update documentation",
+			"     Warning: API break",
+			"   '",
+			"",
+			"Warning: Command will run outside the standard sandbox",
+			"with network access enabled.",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		mNotice, rdNotice := ResolveAgyCallV2Scoped(logBoth, scope, fullWithTrailingNotice)
+		if !rdNotice.Ready || mNotice.Status != InstanceOK || !strings.HasPrefix(mNotice.CallID, "agy:90:0:Bash:") {
+			t.Fatalf("full commit with trailing col-0 Warning notice = (%+v, ready=%v), want InstanceOK callIdx=0", mNotice, rdNotice.Ready)
+		}
+
+		// 2. With Requesting permission for: scrolled off leaving only tail:
+		scrolledTailScr := strings.Join([]string{
+			"   - Update documentation",
+			"     Warning: API break",
+			"   '",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+
+		// Concurrent pending (#1 and #2) -> MUST fail closed to InstanceAmbiguous (NEVER InstanceOK for #2!).
+		mBothScrolled, rdBothScrolled := ResolveAgyCallV2Scoped(logBoth, scope, scrolledTailScr)
+		if !rdBothScrolled.Ready || mBothScrolled.Status != InstanceAmbiguous || len(mBothScrolled.Candidates) != 2 {
+			t.Fatalf("scrolled concurrent pending = (%+v, ready=%v), want InstanceAmbiguous with 2 candidates", mBothScrolled, rdBothScrolled.Ready)
+		}
+
+		// Single pending (#1 only) -> scrolled tail binds InstanceOK to #1!
+		mSingle1, rdSingle1 := ResolveAgyCallV2Scoped(logSingle1, scope, scrolledTailScr)
+		if !rdSingle1.Ready || mSingle1.Status != InstanceOK || !strings.HasPrefix(mSingle1.CallID, "agy:91:0:Bash:") {
+			t.Fatalf("scrolled single pending #1 = (%+v, ready=%v), want InstanceOK callIdx=0", mSingle1, rdSingle1.Ready)
+		}
+
+		// Single pending (#2 only) -> MUST NOT match because "Warning: API break" is preserved!
+		mSingle2, rdSingle2 := ResolveAgyCallV2Scoped(logSingle2, scope, scrolledTailScr)
+		if !rdSingle2.Ready || mSingle2.Status != InstanceNotFound {
+			t.Fatalf("scrolled single pending #2 = (%+v, ready=%v), want InstanceNotFound", mSingle2, rdSingle2.Ready)
+		}
+	})
+
+	// R3-1: Concurrent scrolled command whose remaining visible tail exactly equals a sibling command.
+	t.Run("r3_scrolled_tail_exact_match_sibling_fails_closed", func(t *testing.T) {
+		cmd1 := "git add -A\ngit status --short"
+		cmd2 := "git status --short"
+		esc1 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmd1)
+		logBoth := []byte(`{"step_index":100,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + cmd2 + `"}}` +
+			`]}` + "\n")
+
+		// #1 scrolled its header & first line off-screen, leaving only "git status --short".
+		scrolledScr := strings.Join([]string{
+			"   git status --short",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		scope := AgyCallScope("sid-r3-1-scrolled-exact", "")
+		m, rd := ResolveAgyCallV2Scoped(logBoth, scope, scrolledScr)
+		if !rd.Ready || m.Status != InstanceAmbiguous || len(m.Candidates) != 2 {
+			t.Fatalf("scrolled tail matching sibling = (%+v, ready=%v), want InstanceAmbiguous with 2 candidates (NEVER #2)", m, rd.Ready)
+		}
+
+		// With Requesting permission for: visible showing #2, it uniquely binds #2.
+		labeledScr2 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   git status --short",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		m2, rd2 := ResolveAgyCallV2Scoped(logBoth, scope, labeledScr2)
+		if !rd2.Ready || m2.Status != InstanceOK || !strings.HasPrefix(m2.CallID, "agy:100:1:Bash:") {
+			t.Fatalf("labeled #2 = (%+v, ready=%v), want InstanceOK callIdx=1", m2, rd2.Ready)
+		}
+	})
+
+	// R3-2: Unindented "Warning: API break" inside scrolled multi-line command without blank line.
+	t.Run("r3_scrolled_unindented_warning_in_multiline_command_preserved", func(t *testing.T) {
+		cmd1 := "git add -A\ngit commit -m 'Release notes\nWarning: API break\n'"
+		cmd2 := "git commit -m 'Release notes\n'"
+		esc1 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmd1)
+		esc2 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmd2)
+		logBoth := []byte(`{"step_index":101,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc2 + `"}}` +
+			`]}` + "\n")
+		logOnly2 := []byte(`{"step_index":102,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc2 + `"}}` +
+			`]}` + "\n")
+		scope := AgyCallScope("sid-r3-2-unindented-warning", "")
+
+		// With Requesting permission for: visible showing #1 -> binds InstanceOK to #1.
+		labeledScr1 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   git add -A",
+			"git commit -m 'Release notes",
+			"Warning: API break",
+			"'",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		mFull, rdFull := ResolveAgyCallV2Scoped(logBoth, scope, labeledScr1)
+		if !rdFull.Ready || mFull.Status != InstanceOK || !strings.HasPrefix(mFull.CallID, "agy:101:0:Bash:") {
+			t.Fatalf("labeled #1 with unindented Warning: = (%+v, ready=%v), want InstanceOK callIdx=0", mFull, rdFull.Ready)
+		}
+
+		// Scrolled without header leaving git commit -m 'Release notes\nWarning: API break\n'.
+		scrolledScr := strings.Join([]string{
+			"git commit -m 'Release notes",
+			"Warning: API break",
+			"'",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		// Concurrent -> InstanceAmbiguous.
+		mConc, rdConc := ResolveAgyCallV2Scoped(logBoth, scope, scrolledScr)
+		if !rdConc.Ready || mConc.Status != InstanceAmbiguous || len(mConc.Candidates) != 2 {
+			t.Fatalf("scrolled concurrent with unindented Warning: = (%+v, ready=%v), want InstanceAmbiguous with 2 candidates", mConc, rdConc.Ready)
+		}
+		// Single-pending with only #2 -> Warning: API break is preserved so #2 is REJECTED (InstanceNotFound)!
+		mOnly2, rdOnly2 := ResolveAgyCallV2Scoped(logOnly2, scope, scrolledScr)
+		if !rdOnly2.Ready || mOnly2.Status != InstanceNotFound {
+			t.Fatalf("scrolled single-pending #2 with Warning: on screen = (%+v, ready=%v), want InstanceNotFound", mOnly2, rdOnly2.Ready)
+		}
+	})
+
+	// R3-3: Indented YAML "command: ..." inside scrolled heredoc must NOT set hasCmdLabel=true.
+	t.Run("r3_scrolled_indented_yaml_command_key_not_cmd_label", func(t *testing.T) {
+		cmd1 := "cat > compose.yaml <<'EOF'\nservices:\n  web:\n    command: npm run start -- --port 8081\nEOF"
+		cmd2 := "npm run start -- --port 8081"
+		esc1 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmd1)
+		logBoth := []byte(`{"step_index":103,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + cmd2 + `"}}` +
+			`]}` + "\n")
+		scrolledYamlScr := strings.Join([]string{
+			"   web:",
+			"     command: npm run start...",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		scope := AgyCallScope("sid-r3-3-yaml-command-key", "")
+		rdCheck := CheckDialogReady("agy", scrolledYamlScr)
+		if !rdCheck.Ready || rdCheck.Menu == nil {
+			t.Fatalf("CheckDialogReady failed on scrolledYamlScr: %+v", rdCheck)
+		}
+		if _, _, _, _, hasLabel := agySubjectPreviewLines(rdCheck.Menu.agyRawSubject); hasLabel {
+			t.Fatalf("indented YAML 'command:' falsely set hasCmdLabel=true")
+		}
+		m, rd := ResolveAgyCallV2Scoped(logBoth, scope, scrolledYamlScr)
+		if !rd.Ready || m.Status != InstanceAmbiguous || len(m.Candidates) != 2 {
+			t.Fatalf("scrolled YAML heredoc with indented command: = (%+v, ready=%v), want InstanceAmbiguous with 2 candidates (NEVER #2)", m, rd.Ready)
+		}
+	})
+
+	// R3-4: Shell comment "# Run this command?" or indented "   Run this command?" must NOT truncate cmdLines.
+	t.Run("r3_comment_or_indented_run_this_command_does_not_truncate", func(t *testing.T) {
+		cmd1 := "git status --short\n# Run this command?\ngit add -A"
+		cmd2 := "git status --short"
+		esc1 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(cmd1)
+		logBoth := []byte(`{"step_index":104,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + esc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + cmd2 + `"}}` +
+			`]}` + "\n")
+		scr1 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   git status --short",
+			"   # Run this command?",
+			"   git add -A",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		scope := AgyCallScope("sid-r3-4-comment-header", "")
+		m1, rd1 := ResolveAgyCallV2Scoped(logBoth, scope, scr1)
+		if !rd1.Ready || m1.Status != InstanceOK || !strings.HasPrefix(m1.CallID, "agy:104:0:Bash:") {
+			t.Fatalf("command containing '# Run this command?' = (%+v, ready=%v), want InstanceOK callIdx=0 (NEVER #2)", m1, rd1.Ready)
+		}
+
+		// Also verify an indented literal "   Run this command?" inside a heredoc does NOT terminate inCmdSection.
+		heredoc1 := "cat <<'EOF'\nRun this command?\nEOF"
+		heredoc2 := "cat <<'EOF'"
+		hEsc1 := strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(heredoc1)
+		logHeredoc := []byte(`{"step_index":105,"type":"PLANNER_RESPONSE","tool_calls":[` +
+			`{"name":"run_command","args":{"CommandLine":"` + hEsc1 + `"}},` +
+			`{"name":"run_command","args":{"CommandLine":"` + heredoc2 + `"}}` +
+			`]}` + "\n")
+		scrHeredoc1 := strings.Join([]string{
+			"────────────────────────────────────────────────────────────────────────────────",
+			"Requesting permission for:",
+			"   cat <<'EOF'",
+			"   Run this command?",
+			"   EOF",
+			"",
+			"Run this command?",
+			"> 1. Yes, run command",
+			"  2. No, cancel",
+			"",
+			"  ↑/↓ Navigate · Tab Amend · Ctrl+G Edit/Expand",
+			"esc to cancel                                   auto · Gemini Carbon · high",
+		}, "\n")
+		mH1, rdH1 := ResolveAgyCallV2Scoped(logHeredoc, scope, scrHeredoc1)
+		if !rdH1.Ready || mH1.Status != InstanceOK || !strings.HasPrefix(mH1.CallID, "agy:105:0:Bash:") {
+			t.Fatalf("heredoc containing indented 'Run this command?' = (%+v, ready=%v), want InstanceOK callIdx=0 (NEVER #2)", mH1, rdH1.Ready)
 		}
 	})
 }

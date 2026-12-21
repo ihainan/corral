@@ -178,11 +178,16 @@ const (
 	// areplyv2: approval/question send gates with ActiveItemsModel footer
 	// stripping and fail-closed Amend/Write-in checks.
 	FeatureAgyPhase2 = "agy_phase2"
+	// FeatureAgySurveyRecover indicates the daemon detects agy 1.6.1's post-turn
+	// ProactiveFeedbackModel survey ("How's the CLI experience so far? ... [0] Skip")
+	// as the canonical "?" virtual box and atomically dismisses it with '0'
+	// before pasting or switching mode.
+	FeatureAgySurveyRecover = "agy_survey_recover"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyRecover}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

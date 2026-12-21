@@ -1667,15 +1667,22 @@ func (r *gatedRun) agyPaneCols() int {
 	return 0
 }
 
-// agyRecoverMode auto-recovers an empty "!" Bash-mode or ":" search-mode prompt
-// back to empty ">" before bracketed pasting a message under afree:<digest>.
+// agyRecoverMode auto-recovers an empty "!" Bash-mode, ":" search-mode, or
+// "?" ProactiveFeedbackModel survey back to empty ">" before bracketed pasting
+// a message under afree:<digest> or switching mode under amode.
 // Returns 0 on success (or no-op), or a non-zero exit code on failure.
 func (r *gatedRun) agyRecoverMode() int {
-	if r.pg.agy == "" || r.pg.agy == "present" || r.pg.gate != "free" || r.ls.isKeys {
+	if r.pg.agy == "" || r.pg.gate != "free" {
 		return 0
 	}
-	if r.agyChev != '!' && r.agyChev != ':' {
-		return 0
+	isSurvey := r.agyChev == '?'
+	if !isSurvey {
+		if r.pg.agy == "present" || r.ls.isKeys {
+			return 0
+		}
+		if r.agyChev != '!' && r.agyChev != ':' {
+			return 0
+		}
 	}
 	if fc := r.checkFront(); fc.outcome != frontSame {
 		if fc.paneMoved {
@@ -1696,12 +1703,18 @@ func (r *gatedRun) agyRecoverMode() int {
 		key := "BSpace"
 		if r.agyChev == ':' {
 			key = "Escape"
+		} else if isSurvey {
+			key = "0"
 		}
 		if err := r.tmuxSendKey(r.ctx, key); err != nil {
 			return 6
 		}
 	} else {
-		if r.agyChev == '!' {
+		if isSurvey {
+			if err := r.herdrSendText(r.ctx, "0"); err != nil {
+				return 6
+			}
+		} else if r.agyChev == '!' {
 			if err := r.herdrSendKeys(r.ctx, []string{"backspace"}); err != nil {
 				if !isHerdrUnsupportedKeyErr(err) {
 					return 6
@@ -1716,25 +1729,29 @@ func (r *gatedRun) agyRecoverMode() int {
 			}
 		}
 	}
+	failCode := exitCheckFailedTyped
+	if isSurvey {
+		failCode = 5
+	}
 	if !r.sleep(150 * time.Millisecond) {
-		return exitCheckFailedTyped
+		return failCode
 	}
 	if fc := r.checkFront(); fc.outcome != frontSame {
 		if fc.paneMoved {
 			return exitTmuxPaneMoved
 		}
-		return exitCheckFailedTyped
+		return failCode
 	}
 	raw, ok := r.readANSIScreen(true)
 	if !ok {
 		if r.paneMoved {
 			return exitTmuxPaneMoved
 		}
-		return exitCheckFailedTyped
+		return failCode
 	}
 	box, hasBox := agyBoxWithCols(strings.TrimRight(string(raw), "\n"), r.agyPaneCols())
 	if !hasBox || agyBoxChevron(box) != '>' || agyBoxHasText(box) {
-		return exitCheckFailedTyped
+		return failCode
 	}
 	r.agyChev = '>'
 	return 0
@@ -2664,6 +2681,14 @@ func (r *gatedRun) runTmux() proto.PaneSendResult {
 		if fc := r.checkFront(); fc.outcome != frontSame {
 			return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
 		}
+		if r.pg.agy == "present" && r.agyChev == '?' {
+			if code := r.agyRecoverMode(); code != 0 {
+				if code == exitTmuxPaneMoved {
+					return r.refusalResult(exitTmuxPaneMoved, "pre_submit", 0, 0, "pane_moved", nil)
+				}
+				return proto.PaneSendResult{Exit: code}
+			}
+		}
 		keysSent := 0
 		enterSent := false
 		for idx, k := range r.p.Keys {
@@ -2908,6 +2933,11 @@ func (r *gatedRun) runHerdr() proto.PaneSendResult {
 		}
 		if fc := r.checkFront(); fc.outcome != frontSame {
 			return r.frontRefusalResult(fc, "pre_submit", 0, 0, nil)
+		}
+		if r.pg.agy == "present" && r.agyChev == '?' {
+			if code := r.agyRecoverMode(); code != 0 {
+				return proto.PaneSendResult{Exit: code}
+			}
 		}
 		keysSent := 0
 		enterSent := false

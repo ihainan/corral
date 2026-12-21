@@ -84,7 +84,7 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { camesAfter, containedInMessage, isCommand, pairSent, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { camesAfter, containedInMessage, isCommand, matchesUntimedQueueText, pairSent, queueRows, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
 import { classifyConvoExit, isInterruptedReturnedDraft, isInterruptedTurn, shouldShowLocalInterruptNote, type RecentInterrupt } from '../terminal/interruptDraft'
@@ -4158,18 +4158,6 @@ const PREFETCH_MOST = 3
 const PREFETCH_AFTER_MS = 1500
 
 const SENT_KEPT_MS = 24 * 3600 * 1000
-// A queue's rows as submissions: placed by their time, apart from the seqs by
-// their sign, and of the same millisecond by their order. Not another session's, nor a notice.
-function queueRows(queued: { text: string; ts?: string; from?: string; note?: boolean }[] | undefined): Submission[] {
-  const seen = new Map<number, number>()
-  return (queued ?? []).flatMap((q) => {
-    const ms = q.ts ? Date.parse(q.ts) : NaN
-    if (q.from || q.note || isNaN(ms)) return []
-    const n = seen.get(ms) ?? 0
-    seen.set(ms, n + 1)
-    return [{ key: -(ms * 100 + n), ts: q.ts, text: q.text }]
-  })
-}
 // (A Codex's commands that only show something in its terminal, and their menu words.)
 const CODEX_LOOKS: [string, 'ops.codexStatus' | 'ops.codexPs' | 'ops.codexDiff' | 'ops.codexMcp'][] = [
   ['/status', 'ops.codexStatus'],
@@ -5749,7 +5737,7 @@ function AgentChat({ cur, entries, all, onPick, onOpenTab, previewTabKey, onPinT
     const found = pairSent(mine.filter((p) => ofThis(p.bind)), subs, u)
     for (const { p, s } of found) {
       u.add(s.key)
-      if (sameMessage(s.text, p.text)) {
+      if (sameMessage(s.text, p.text) || (s.seq === undefined && !s.ts && matchesUntimedQueueText(s.text, p.text))) {
         arrived.current.add(p.id)
         if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
         if (p.was !== undefined && getDraft(draftKey) === p.was) {
