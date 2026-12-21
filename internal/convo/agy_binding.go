@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // AgyInstanceMatch is the resolved v2 synthetic call-ID binding result for an
@@ -2281,12 +2282,12 @@ func agyParseStructuredURL(raw string, allowEllipsis bool) (agyParsedURL, bool) 
 	truncated := false
 	if allowEllipsis {
 		if strings.HasSuffix(s, "...") {
-			if prefix := strings.TrimSuffix(s, "..."); len(prefix) >= 36 {
+			if prefix := strings.TrimSuffix(s, "..."); utf8.RuneCountInString(prefix) >= 36 {
 				truncated = true
 				s = prefix
 			}
 		} else if strings.HasSuffix(s, "…") {
-			if prefix := strings.TrimSuffix(s, "…"); len(prefix) >= 36 {
+			if prefix := strings.TrimSuffix(s, "…"); utf8.RuneCountInString(prefix) >= 36 {
 				truncated = true
 				s = prefix
 			}

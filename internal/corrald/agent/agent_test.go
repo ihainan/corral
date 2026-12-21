@@ -1199,6 +1199,7 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 		"qmark_cont":      "Which color?\n› 1. Red for all of the primary buttons\n   ?\n  2. Blue\nEnter confirm · Esc cancel\n",
 		"five_line_cont":  "Which color?\n› 1. Red for all of the primary buttons\n  cont 1\n  cont 2\n  cont 3\n  cont 4\n  cont 5\n  2. Blue\nEnter confirm · Esc cancel\n",
 		"hist_quota_col0": "Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\nand links\n  2. Blue\nEnter confirm · Esc cancel\n",
+		"quota_cont_opt2": "Which error?\n  1. Retry after\nQuota limit reached\n› 2. Skip\nEnter confirm · Esc cancel\n",
 	} {
 		if agyEscPanelSafe(scr, 40) {
 			t.Fatalf("P1-A %s: numbered Q&A must NOT be agyEscPanelSafe", name)
@@ -1259,6 +1260,25 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 	qPartial := "▸ old\nunparsed col0 continuation\n▸ one\n" + idleBoxEdit40
 	if d, ok := agyActiveQueuedDigestWithCols(qPartial, 40); ok {
 		t.Fatalf("P0-B partial queue with unparsed line below bullet must fail closed, got %q", d)
+	}
+	// P0-B R2: indented "  ─ item" is a continuation line (not upper boundary),
+	// orphan continuation above topmost ▸ fails closed, and indented ⎿ between
+	// two ▸ items fails closed.
+	qDashOld := "▸ old\n  ─ item\n▸ one\n" + idleBoxEdit40
+	qDashNew := "▸ new\n  ─ item\n▸ one\n" + idleBoxEdit40
+	dDashOld, okDashOld := agyActiveQueuedDigestWithCols(qDashOld, 40)
+	dDashNew, okDashNew := agyActiveQueuedDigestWithCols(qDashNew, 40)
+	if !okDashOld || !okDashNew || dDashOld == dDashNew || dDashOld == dBase || dDashOld != sha256Hex([]byte("old ─ item\none\n")) {
+		t.Fatalf("P0-B R2 indented dash continuation failed: old=(%q,%v) new=(%q,%v)", dDashOld, okDashOld, dDashNew, okDashNew)
+	}
+	for name, scr := range map[string]string{
+		"orphan_top":      "  remaining text\n▸ one\n" + idleBoxEdit40,
+		"orphan_after_nl": "● Done\n\n  remaining text\n▸ one\n" + idleBoxEdit40,
+		"partial_lcorner": "▸ old\n  ⎿ tool output\n▸ one\n" + idleBoxEdit40,
+	} {
+		if d, ok := agyActiveQueuedDigestWithCols(scr, 40); ok {
+			t.Fatalf("P0-B R2 %s must fail closed, got %q", name, d)
+		}
 	}
 }
 
@@ -1355,5 +1375,51 @@ func TestAgyPostPasteMatchesBox47ColCJKNarrow(t *testing.T) {
 	}
 	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> delta p4", "  tail end ab", r40}, longParas, 40) {
 		t.Fatalf("P0-A: valid !allShort folded suffix should pass")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> delta p4", "  tail   end ab", r40}, longParas, 40) {
+		t.Fatalf("P0-A R2: !allShort extra internal spaces 'tail   end ab' must NOT match 'tail end ab'")
+	}
+
+	// P0-A R2: exact short-paragraph matching (folded & unfolded) + UTF-8 display-width allShort.
+	if agyPostPasteMatchesBox([]string{r40, "> a", "  b", r40}, "ab", 40) {
+		t.Fatalf("P0-A R2: 'a\\nb' must NOT match 'ab'")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "> foo", "  bar", r40}, "foo\n\nbar", 40) {
+		t.Fatalf("P0-A R2: 'foo\\nbar' must NOT match 'foo\\n\\nbar'")
+	}
+	if !agyPostPasteMatchesBox([]string{r40, "> foo", "  ", "  bar", r40}, "foo\n\nbar", 40) {
+		t.Fatalf("P0-A R2: exact 'foo\\n\\nbar' with blank row should pass")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "> def f():", "  return 1", r40}, "def f():\n    return 1", 40) {
+		t.Fatalf("P0-A R2: unindented 'def f():\\nreturn 1' must NOT match 'def f():\\n    return 1'")
+	}
+	if !agyPostPasteMatchesBox([]string{r40, "> def f():", "      return 1", r40}, "def f():\n    return 1", 40) {
+		t.Fatalf("P0-A R2: indented 'def f():\\n    return 1' should pass")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "> a   b", "  cd", r40}, "a b\ncd", 40) {
+		t.Fatalf("P0-A R2: 'a   b\\ncd' must NOT match 'a b\\ncd'")
+	}
+	// Each line is 12 CJK chars (36 UTF-8 bytes, display width 24 <= 40-8=32).
+	tenCJK := []string{
+		"第一行汉字短段落测试文本",
+		"第二行汉字短段落测试文本",
+		"第三行汉字短段落测试文本",
+		"第四行汉字短段落测试文本",
+		"第五行汉字短段落测试文本",
+		"第六行汉字短段落测试文本",
+		"第七行汉字短段落测试文本",
+		"第八行汉字短段落测试文本",
+		"第九行汉字短段落测试文本",
+		"第十行汉字短段落测试文本",
+	}
+	tenCJKText := strings.Join(tenCJK, "\n")
+	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 7 more lines", "> " + tenCJK[7], "  " + tenCJK[8], "  " + tenCJK[9], r40}, tenCJKText, 40) {
+		t.Fatalf("P0-A R2: 10x12-CJK 7+3 folded paste should pass")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> " + tenCJK[7], "  " + tenCJK[8], "  " + tenCJK[9], r40}, tenCJKText, 40) {
+		t.Fatalf("P0-A R2: 10x12-CJK 6+3 folded paste MUST reject")
+	}
+	if agyPostPasteMatchesBox([]string{r40, "  ↑ 8 more lines", "> " + tenCJK[7], "  " + tenCJK[8], "  " + tenCJK[9], r40}, tenCJKText, 40) {
+		t.Fatalf("P0-A R2: 10x12-CJK 8+3 folded paste MUST reject")
 	}
 }

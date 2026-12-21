@@ -908,6 +908,18 @@ const widths = [36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 60, 80, 120]
           'esc to cancel',
         ].join('\n'),
       },
+      {
+        name: 'prompt_model_separating_hist_modal_from_esc_to_cancel',
+        text: [
+          'Question 1/1: Earlier question',
+          '> 1. First',
+          '  ↑/↓ Navigate · enter Select · esc Skip',
+          '───────────────────────────────────────────────',
+          '> ',
+          '───────────────────────────────────────────────',
+          'esc to cancel              Gemini Hydrogen · medium',
+        ].join('\n'),
+      },
     ]) {
       const fallbackCalls = []
       let refreshCount = 0
@@ -971,6 +983,30 @@ const widths = [36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 60, 80, 120]
           '  post-tool-use',
         ].join('\n'),
         needsGiveUp: true,
+      },
+      {
+        name: 'hooks_overlay_above_esc_to_cancel_needs_you',
+        text: [
+          'esc to cancel     Gemini · medium',
+          'Hooks',
+          '> pre-tool-use',
+          '  post-tool-use',
+          '  ↑/↓ Navigate · Esc close',
+          'esc to cancel     ⚑ 1 needs you · alt+[ agents',
+        ].join('\n'),
+        needsGiveUp: false,
+      },
+      {
+        name: 'hooks_overlay_above_esc_to_cancel_gemini_status',
+        text: [
+          'esc to cancel     Gemini · medium',
+          'Hooks',
+          '> pre-tool-use',
+          '  post-tool-use',
+          '  ↑/↓ Navigate · Esc close',
+          'esc to cancel     Gemini · medium',
+        ].join('\n'),
+        needsGiveUp: false,
       },
       {
         name: 'feedback_survey_modal',

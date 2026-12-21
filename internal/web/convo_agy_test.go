@@ -3045,6 +3045,51 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 		if !runPostPaste(r40+"\n  ↑ 6 more lines\n> delta p4\n  tail end ab\n"+r40+"\n? for shortcuts\n", longParas, 40) {
 			t.Fatalf("P0-A SSH: valid !allShort folded suffix should pass")
 		}
+		if runPostPaste(r40+"\n  ↑ 6 more lines\n> delta p4\n  tail   end ab\n"+r40+"\n? for shortcuts\n", longParas, 40) {
+			t.Fatalf("P0-A R2 SSH: !allShort extra internal spaces 'tail   end ab' must NOT match 'tail end ab'")
+		}
+
+		// P0-A R2 counterexamples: short paragraphs unfolded & folded + UTF-8 display-width allShort.
+		if runPostPaste(r40+"\n> a\n  b\n"+r40+"\n? for shortcuts\n", "ab", 40) {
+			t.Fatalf("P0-A R2 SSH: 'a\\nb' must NOT match 'ab'")
+		}
+		if runPostPaste(r40+"\n> foo\n  bar\n"+r40+"\n? for shortcuts\n", "foo\n\nbar", 40) {
+			t.Fatalf("P0-A R2 SSH: 'foo\\nbar' must NOT match 'foo\\n\\nbar'")
+		}
+		if !runPostPaste(r40+"\n> foo\n  \n  bar\n"+r40+"\n? for shortcuts\n", "foo\n\nbar", 40) {
+			t.Fatalf("P0-A R2 SSH: exact 'foo\\n\\nbar' with blank row should pass")
+		}
+		if runPostPaste(r40+"\n> def f():\n  return 1\n"+r40+"\n? for shortcuts\n", "def f():\n    return 1", 40) {
+			t.Fatalf("P0-A R2 SSH: unindented 'def f():\\nreturn 1' must NOT match 'def f():\\n    return 1'")
+		}
+		if !runPostPaste(r40+"\n> def f():\n      return 1\n"+r40+"\n? for shortcuts\n", "def f():\n    return 1", 40) {
+			t.Fatalf("P0-A R2 SSH: indented 'def f():\\n    return 1' should pass")
+		}
+		if runPostPaste(r40+"\n> a   b\n  cd\n"+r40+"\n? for shortcuts\n", "a b\ncd", 40) {
+			t.Fatalf("P0-A R2 SSH: 'a   b\\ncd' must NOT match 'a b\\ncd'")
+		}
+		tenCJK := []string{
+			"第一行汉字短段落测试文本",
+			"第二行汉字短段落测试文本",
+			"第三行汉字短段落测试文本",
+			"第四行汉字短段落测试文本",
+			"第五行汉字短段落测试文本",
+			"第六行汉字短段落测试文本",
+			"第七行汉字短段落测试文本",
+			"第八行汉字短段落测试文本",
+			"第九行汉字短段落测试文本",
+			"第十行汉字短段落测试文本",
+		}
+		tenCJKText := strings.Join(tenCJK, "\n")
+		if !runPostPaste(r40+"\n  ↑ 7 more lines\n> "+tenCJK[7]+"\n  "+tenCJK[8]+"\n  "+tenCJK[9]+"\n"+r40+"\n? for shortcuts\n", tenCJKText, 40) {
+			t.Fatalf("P0-A R2 SSH: 10x12-CJK 7+3 folded paste should pass")
+		}
+		if runPostPaste(r40+"\n  ↑ 6 more lines\n> "+tenCJK[7]+"\n  "+tenCJK[8]+"\n  "+tenCJK[9]+"\n"+r40+"\n? for shortcuts\n", tenCJKText, 40) {
+			t.Fatalf("P0-A R2 SSH: 10x12-CJK 6+3 folded paste MUST reject")
+		}
+		if runPostPaste(r40+"\n  ↑ 8 more lines\n> "+tenCJK[7]+"\n  "+tenCJK[8]+"\n  "+tenCJK[9]+"\n"+r40+"\n? for shortcuts\n", tenCJKText, 40) {
+			t.Fatalf("P0-A R2 SSH: 10x12-CJK 8+3 folded paste MUST reject")
+		}
 
 		// P0-6 SSH squeezed post-paste parity: width-agnostic early wrap passes when non-whitespace
 		// bytes match verbatim, while any mutated/extra non-whitespace byte MUST reject.
@@ -3239,6 +3284,10 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 			{
 				"hist_quota_above_col0_wrapped_numbered_qa",
 				"Quota limit reached\nWhich color?\n› 1. Red for all of the primary buttons\nand links\n  2. Blue\nEnter confirm · Esc cancel\n",
+			},
+			{
+				"quota_cont_before_opt2_numbered_qa",
+				"Which error?\n  1. Retry after\nQuota limit reached\n› 2. Skip\nEnter confirm · Esc cancel\n",
 			},
 		} {
 			if agyEscPanelSafe([]byte(tc.scr), 40) {
@@ -3508,6 +3557,55 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 		}
 		if gotPartial := agyQueuedOnScreenWithCols(qPartial, 40); len(gotPartial) != 0 {
 			t.Fatalf("P0-B display parser partial queue must fail closed, got %+v", gotPartial)
+		}
+		if got70 := agyQueuedOnScreenWithCols(q70, 40); len(got70) != 0 {
+			t.Fatalf("P0-B display parser >64-line queue must fail closed like digest, got %+v", got70)
+		}
+
+		// P0-B R2: indented "  ─ item" continuation + orphan continuation + ⎿ partial-queue guard.
+		qDashOld := "▸ old\n  ─ item\n▸ one\n" + idleEdit
+		qDashNew := "▸ new\n  ─ item\n▸ one\n" + idleEdit
+		dDashOld, okDashOld := agyActiveQueuedDigestWithCols(qDashOld, 40)
+		dDashNew, okDashNew := agyActiveQueuedDigestWithCols(qDashNew, 40)
+		if !okDashOld || !okDashNew || dDashOld == dDashNew || dDashOld == dOne {
+			t.Fatalf("P0-B R2 Go indented dash continuation failed: okOld=%v okNew=%v dOld=%s dNew=%s", okDashOld, okDashNew, dDashOld, dDashNew)
+		}
+		if gotDash := agyQueuedOnScreenWithCols(qDashOld, 40); len(gotDash) != 2 || gotDash[0].Text != "old ─ item" || gotDash[1].Text != "one" {
+			t.Fatalf("P0-B R2 display parser indented dash continuation = %+v", gotDash)
+		}
+		for name, tc := range map[string]struct {
+			scr, wantDig string
+		}{
+			"dash_old": {qDashOld, dDashOld},
+			"dash_new": {qDashNew, dDashNew},
+		} {
+			cmd := exec.Command("sh", "-c", agyQueueDigestPipe)
+			cmd.Stdin = strings.NewReader(tc.scr)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("P0-B R2 AWK %s failed: %v", name, err)
+			}
+			sum := sha256.Sum256(out)
+			if hex.EncodeToString(sum[:]) != tc.wantDig {
+				t.Fatalf("P0-B R2 Go/AWK %s mismatch: go=%s awk=%s out=%q", name, tc.wantDig, hex.EncodeToString(sum[:]), string(out))
+			}
+		}
+		for name, scr := range map[string]string{
+			"orphan_top":      "  remaining text\n▸ one\n" + idleEdit,
+			"orphan_after_nl": "● Done\n\n  remaining text\n▸ one\n" + idleEdit,
+			"partial_lcorner": "▸ old\n  ⎿ tool output\n▸ one\n" + idleEdit,
+		} {
+			if _, ok := agyActiveQueuedDigestWithCols(scr, 40); ok {
+				t.Fatalf("P0-B R2 Go %s must fail closed", name)
+			}
+			if got := agyQueuedOnScreenWithCols(scr, 40); len(got) != 0 {
+				t.Fatalf("P0-B R2 display parser %s must fail closed, got %+v", name, got)
+			}
+			cmd := exec.Command("sh", "-c", agyQueueDigestPipe)
+			cmd.Stdin = strings.NewReader(scr)
+			if cmd.Run() == nil {
+				t.Fatalf("P0-B R2 AWK %s must exit non-zero", name)
+			}
 		}
 	})
 }

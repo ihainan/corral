@@ -986,6 +986,31 @@ func TestAgyClassFixRound2BindingHardeningCounterexamples(t *testing.T) {
 		if m, _ := ResolveAgyCallV2([]byte(urlNoQueryLog), structuredTrailingQScr); m.Status != InstanceNotFound {
 			t.Fatalf("P0-2 R3: structured URL: line must NOT strip trailing '?', got %+v", m)
 		}
+		// URL truncation threshold must count Unicode runes (not UTF-8 bytes):
+		// "https://docs.example.org/中文测试?x=1" is 33 runes (41 bytes) < 36 runes,
+		// so trailing "..." MUST NOT enter truncated prefix matching for "?x=123".
+		urlCJKLog := `{"step_index":11,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_url_content","args":{"Url":"https://docs.example.org/中文测试?x=123"}}]}` + "\n"
+		urlCJKShortEllipsisScr := strings.Join([]string{
+			"URL: https://docs.example.org/中文测试?x=1...",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(urlCJKLog), urlCJKShortEllipsisScr); m.Status != InstanceNotFound {
+			t.Fatalf("URL truncation threshold must count runes (<36 runes CJK must NOT prefix-match), got %+v", m)
+		}
+		urlCJKLongLog := `{"step_index":11,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_url_content","args":{"Url":"https://docs.example.org/中文测试路径长?x=12345"}}]}` + "\n"
+		urlCJKLongEllipsisScr := strings.Join([]string{
+			"URL: https://docs.example.org/中文测试路径长?x=1...",
+			"Allow access to this URL?",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+		}, "\n")
+		if m, _ := ResolveAgyCallV2([]byte(urlCJKLongLog), urlCJKLongEllipsisScr); m.Status != InstanceOK {
+			t.Fatalf("URL truncation >=36 runes CJK should prefix-match, got %+v", m)
+		}
 
 		// P0-3 Round 3 counterexamples: unlabelled mcp__<server>__<tool> structured pairing & no "__" word-boundary split.
 		mcpUnlabelledGoodScr := strings.Join([]string{

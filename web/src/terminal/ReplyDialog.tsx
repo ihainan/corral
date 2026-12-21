@@ -1650,6 +1650,7 @@ export function InlineReply({
     if (end === 0) return false
 
     const workingBarRe = /^[ \t]*esc to cancel[ \t]{2,}\S/i
+    const needsYouRe = /⚑|\bneeds\s+you\b/i
     const modalHintRe =
       /↑\/?↓\s*Navigate|\b(?:enter\s+(?:to\s+)?(?:select|confirm|continue|submit)|esc\s+(?:to\s+)?(?:cancel|close|skip|later|dismiss|back)|esc\s+disabled\s+during\s+file\s+edits|space\s+(?:to\s+)?toggle)\b|\[1\]\s+\S.*\[2\]\s+\S/i
     const cursorMenuRowRe = /^[ \t]*(?:[›❯>])[ \t]+\S/
@@ -1672,13 +1673,43 @@ export function InlineReply({
       }
       return topRule >= 0 && botRule > topRule && botRule - topRule <= 13
     }
+    const isPromptBoxBottom = (botIdx: number): boolean => {
+      if (!fullRuleRe.test(rawLines[botIdx])) return false
+      let sawP = false
+      const minT = Math.max(0, botIdx - 13)
+      for (let k = botIdx - 1; k >= minT; k--) {
+        const kl = rawLines[k]
+        if (fullRuleRe.test(kl)) {
+          const cnt = botIdx - 1 - k
+          return sawP && cnt >= 1 && cnt <= 12
+        }
+        if (modalHintRe.test(kl)) return false
+        if (/^>(?:[ \t].*)?$/.test(kl)) sawP = true
+      }
+      return false
+    }
     let nonBlankSeen = 0
     let sawOverlayBelow = false
     for (let i = end - 1; i >= 0 && nonBlankSeen < 12; i--) {
       const l = rawLines[i]
       if (!l.trim()) continue
       nonBlankSeen++
-      if (workingBarRe.test(l)) return !sawOverlayBelow
+      if (workingBarRe.test(l)) {
+        if (needsYouRe.test(l)) {
+          sawOverlayBelow = true
+          continue
+        }
+        if (sawOverlayBelow) return false
+        let aboveSeen = 0
+        for (let j = i - 1; j >= 0 && aboveSeen < 8; j--) {
+          const al = rawLines[j]
+          if (!al.trim()) continue
+          aboveSeen++
+          if (fullRuleRe.test(al) && isPromptBoxBottom(j)) break
+          if (modalHintRe.test(al)) return false
+        }
+        return true
+      }
       if (modalHintRe.test(l) || (cursorMenuRowRe.test(l) && !isPromptBoxRow(i))) {
         sawOverlayBelow = true
       }
