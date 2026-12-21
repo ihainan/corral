@@ -2227,95 +2227,32 @@ func agyScreenHasVimModeFooter(plain string) bool {
 	return false
 }
 
-func agyWrapParagraph(para string, avail int) []string {
-	if para == "" {
-		return []string{""}
-	}
-	var out []string
-	var cur strings.Builder
-	curW := 0
-	pushRunes := func(rs []rune) {
-		for _, r := range rs {
-			cw := agyRuneDisplayWidth(r)
-			if cw < 0 {
-				cw = 0
-			}
-			if curW > 0 && curW+cw > avail {
-				out = append(out, trimRightAgyASCIISpace(cur.String()))
-				cur.Reset()
-				curW = 0
-			}
-			cur.WriteRune(r)
-			curW += cw
+func agyStripASCIISpace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			b.WriteByte(s[i])
 		}
 	}
-	runes := []rune(para)
-	n := len(runes)
-	i := 0
-	for i < n {
-		if runes[i] == ' ' || runes[i] == '\t' {
-			spStart := i
-			spW := 0
-			for i < n && (runes[i] == ' ' || runes[i] == '\t') {
-				spW++
-				i++
-			}
-			wStart := i
-			wW := 0
-			for i < n && runes[i] != ' ' && runes[i] != '\t' {
-				cw := agyRuneDisplayWidth(runes[i])
-				if cw > 0 {
-					wW += cw
-				}
-				i++
-			}
-			if wStart == i {
-				break
-			}
-			if curW == 0 {
-				pushRunes(runes[spStart:wStart])
-				pushRunes(runes[wStart:i])
-			} else if curW+spW+wW <= avail {
-				for _, r := range runes[spStart:i] {
-					cur.WriteRune(r)
-				}
-				curW += spW + wW
-			} else {
-				out = append(out, trimRightAgyASCIISpace(cur.String()))
-				cur.Reset()
-				curW = 0
-				pushRunes(runes[wStart:i])
-			}
-		} else {
-			wStart := i
-			for i < n && runes[i] != ' ' && runes[i] != '\t' {
-				i++
-			}
-			pushRunes(runes[wStart:i])
-		}
-	}
-	out = append(out, trimRightAgyASCIISpace(cur.String()))
-	return out
-}
-
-func agyWrapWantLines(want string, avail int) []string {
-	paras := strings.Split(want, "\n")
-	out := make([]string, 0, len(paras))
-	for _, p := range paras {
-		out = append(out, agyWrapParagraph(p, avail)...)
-	}
-	return out
+	return b.String()
 }
 
 // agyPostPasteMatchesBox verifies that a post-paste extracted box holds the
-// expected pasted text on a col-0 ">" prompt with no attachments ("📎") and
-// exact wrapped line count & line-by-line verification (including strict
-// foldedUp + len(rawDraftLines) == expectedLines for "↑ F more line(s)").
+// expected pasted text on a col-0 ">" prompt with no unexpected attachments
+// ("📎") and no downward fold ("↓ N more line(s)"), using column-width-agnostic
+// ASCII-whitespace-stripped matching so narrow terminals and CJK/punctuation
+// wrapping differences never false-reject valid pastes.
 func agyPostPasteMatchesBox(box []string, wantText string, paneCols int) bool {
 	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
 		return false
 	}
-	if agyBoxHasAttachments(box) {
+	want := strings.NewReplacer("\x00", "", "\r\n", "\n", "\r", "\n").Replace(wantText)
+	want = strings.TrimRight(want, "\n")
+	if !strings.Contains(want, "📎") && agyBoxHasAttachments(box) {
 		return false
 	}
 	foldedUp, foldedDown := agyBoxFoldedCounts(box)
@@ -2326,39 +2263,46 @@ func agyPostPasteMatchesBox(box []string, wantText string, paneCols int) bool {
 	if chev != '>' || len(rawDraftLines) == 0 {
 		return false
 	}
-	want := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(wantText)
-	want = strings.TrimRight(want, "\n")
-	if want == "" {
+	wantSq := agyStripASCIISpace(want)
+	if wantSq == "" {
 		return false
 	}
-	if foldedUp == 0 && len(rawDraftLines) == 1 && !strings.ContainsRune(want, '\n') {
-		return rawDraftLines[0] == trimRightAgyASCIISpace(want)
+	var visBuf strings.Builder
+	for _, line := range rawDraftLines {
+		visBuf.WriteString(line)
+	}
+	visSq := agyStripASCIISpace(visBuf.String())
+	if visSq == "" {
+		return false
+	}
+	if foldedUp == 0 {
+		return visSq == wantSq
+	}
+	if len(wantSq) <= len(visSq) {
+		return false
+	}
+	if len(wantSq)-len(visSq) < foldedUp {
+		return false
+	}
+	if !strings.HasSuffix(wantSq, visSq) {
+		return false
 	}
 	if paneCols < 12 && isAgyPlainRule(box[0]) {
 		if w, d, ok := agyDividerMetrics(trimRightAgyASCIISpace(box[0])); ok && w == d && w >= 12 {
 			paneCols = w
 		}
 	}
-	if paneCols < 12 {
-		return false
-	}
-	expected := agyWrapWantLines(want, paneCols-2)
-	if foldedUp == 0 {
-		if len(rawDraftLines) != len(expected) {
-			return false
-		}
-		for i := range rawDraftLines {
-			if rawDraftLines[i] != expected[i] {
-				return false
+	if paneCols >= 16 {
+		paras := strings.Split(want, "\n")
+		limit := paneCols - 8
+		allShort := true
+		for _, p := range paras {
+			if len(p) > limit || strings.ContainsRune(p, '\t') {
+				allShort = false
+				break
 			}
 		}
-		return true
-	}
-	if len(expected) <= len(rawDraftLines) || foldedUp+len(rawDraftLines) != len(expected) {
-		return false
-	}
-	for i := range rawDraftLines {
-		if rawDraftLines[i] != expected[foldedUp+i] {
+		if allShort && foldedUp+len(rawDraftLines) > len(paras) {
 			return false
 		}
 	}

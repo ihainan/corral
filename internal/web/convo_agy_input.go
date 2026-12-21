@@ -2193,9 +2193,14 @@ func agyJoinFooterStatusLines(lines []string, bot int) string {
 }
 
 // agyModeOnScreen reads agy's active execution mode from the status bar below
-// its input box: "auto", "plan", "acceptEdits", or "default" when the input
-// box is present with no mode prefix; "" when the input box is absent.
-var agyModeRe = regexp.MustCompile(`(?:^|\s{2,})(auto|plan|accept[- ]edits)\s+·`)
+// its input box (or, when a narrow status bar omits the right-hand mode label,
+// from the empty input box's grey mode placeholder): "auto", "plan",
+// "acceptEdits", or "default" when the input box is present with no mode
+// indicator; "" when the input box is absent.
+var (
+	agyModeRe            = regexp.MustCompile(`(?:^|\s{2,})(auto|plan|accept[- ]edits)\s+·`)
+	agyModePlaceholderRe = regexp.MustCompile(`(?i)^(auto mode|accept[- ]edits(?: mode)?|plan mode):`)
+)
 
 func agyModeOnScreen(screen string) string {
 	return agyModeOnScreenWithCols(screen, 0)
@@ -2206,8 +2211,13 @@ func agyModeOnScreenWithCols(screen string, paneCols int) string {
 	if paneCols < 12 && hdrCols >= 12 {
 		paneCols = hdrCols
 	}
-	_, lines := splitAgyScreenLines(body)
-	_, bot, _, ok := agyBoxBoundsWithPromptCols(nil, lines, paneCols)
+	rawLines, lines := splitAgyScreenLines(body)
+	hasANSI := strings.Contains(body, "\x1b[")
+	var optRaw []string
+	if hasANSI {
+		optRaw = rawLines
+	}
+	top, bot, promptIdx, ok := agyBoxBoundsWithPromptCols(optRaw, lines, paneCols)
 	if !ok {
 		footerStart, isSurvey := agyFeedbackSurveyFooterStart(lines)
 		if !isSurvey {
@@ -2236,6 +2246,21 @@ func agyModeOnScreenWithCols(screen string, paneCols int) string {
 				return "plan"
 			case "accept-edits", "accept edits":
 				return "acceptEdits"
+			}
+		}
+	}
+	if ok && promptIdx == bot-1 && len(lines[promptIdx]) > 1 && lines[promptIdx][0] == '>' {
+		hasFolded, hasAttach := agySpanAuxFlags(lines, top, promptIdx, bot)
+		if !hasFolded && !hasAttach && (!hasANSI || agyLineAllGrey(rawLines[promptIdx], true)) {
+			if m := agyModePlaceholderRe.FindStringSubmatch(trimAgyASCIISpace(lines[promptIdx][1:])); m != nil {
+				switch strings.ToLower(m[1]) {
+				case "auto mode":
+					return "auto"
+				case "plan mode":
+					return "plan"
+				default:
+					return "acceptEdits"
+				}
 			}
 		}
 	}
@@ -2270,8 +2295,8 @@ func agyDraftMatchesExact(rawDraftLines []string, wantText string) bool {
 }
 
 // agyWrapParagraph deterministically simulates agy PromptModel line wrapping
-// for a single newline-free paragraph at content width avail (= paneCols - 2).
-// Kept in strict parity with corrald's agyWrapParagraph and SSH agyPostPastePipe.
+// for a single newline-free paragraph at content width avail (= paneCols - 2)
+// for strict post-hoc draft recovery (agyDraftMatchesExactWithCols).
 func agyWrapParagraph(para string, avail int) []string {
 	if para == "" {
 		return []string{""}
@@ -3217,94 +3242,20 @@ END {
 
 // agyPostPastePipe verifies that the post-paste extracted box on stdin holds
 // the expected text from want-file "$1" on a col-0 ">" prompt with no
-// attachments ("📎") and strict exact wrapped line count & tail verification
-// for folded boxes ("↑ F more line(s)").
+// unexpected attachments ("📎") and no downward fold ("↓ N more line(s)"),
+// using column-width-agnostic ASCII-whitespace-stripped matching in strict
+// parity with corrald's agyPostPasteMatchesBox.
 // Only injected into SSH scripts for afree: paste sends (never on key sends).
 const agyPostPastePipe = `LC_ALL=C awk -v cols="${pcols:-0}" -v wf="$1" '
 BEGIN {
-  for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
   want = ""; fw = 1
   while ((getline wl < wf) > 0) {
     gsub(/\000/, "", wl); sub(/\r$/, "", wl)
     if (fw) { want = wl; fw = 0 } else { want = want "\n" wl }
   }
   close(wf)
+  gsub(/\r/, "\n", want)
   sub(/\n+$/, "", want)
-}
-function cpw(cp) {
-  if (cp < 32 || cp == 127) return 0
-  if ((cp >= 768 && cp <= 879) || (cp >= 8203 && cp <= 8205) || (cp >= 65024 && cp <= 65039)) return 0
-  if (cp >= 65536) return 2
-  if ((cp >= 4352 && cp <= 4447) || (cp >= 9001 && cp <= 9002) || (cp >= 11904 && cp <= 42191 && cp != 12351) || (cp >= 44032 && cp <= 55203) || (cp >= 63744 && cp <= 64255) || (cp >= 65040 && cp <= 65049) || (cp >= 65072 && cp <= 65135) || (cp >= 65280 && cp <= 65376) || (cp >= 65504 && cp <= 65510)) return 2
-  if ((cp >= 8986 && cp <= 8987) || (cp >= 9193 && cp <= 9196) || cp == 9200 || cp == 9203 || (cp >= 9725 && cp <= 9726) || (cp >= 9748 && cp <= 9749) || (cp >= 9800 && cp <= 9811) || cp == 9855 || cp == 9875 || cp == 9889 || (cp >= 9898 && cp <= 9899) || (cp >= 9917 && cp <= 9918) || (cp >= 9924 && cp <= 9925) || cp == 9934 || cp == 9940 || cp == 9962 || (cp >= 9970 && cp <= 9971) || cp == 9973 || cp == 9978 || cp == 9981 || cp == 9989 || (cp >= 9994 && cp <= 9995) || cp == 10024 || cp == 10060 || cp == 10062 || (cp >= 10067 && cp <= 10069) || cp == 10071 || (cp >= 10133 && cp <= 10135) || cp == 10160 || cp == 10175 || (cp >= 11035 && cp <= 11036) || cp == 11088 || cp == 11093) return 2
-  return 1
-}
-function next_cp(s, pos, n,  b1, b2, b3, b4) {
-  b1 = ord[substr(s, pos, 1)]
-  if (b1 < 128) { nc_cp = b1; nc_len = 1; return }
-  if (b1 >= 192 && b1 < 224 && pos + 1 <= n) { b2 = ord[substr(s, pos+1, 1)]; nc_cp = (b1-192)*64+(b2-128); nc_len = 2; return }
-  if (b1 >= 224 && b1 < 240 && pos + 2 <= n) { b2 = ord[substr(s, pos+1, 1)]; b3 = ord[substr(s, pos+2, 1)]; nc_cp = (b1-224)*4096+(b2-128)*64+(b3-128); nc_len = 3; return }
-  if (b1 >= 240 && b1 < 248 && pos + 3 <= n) { b2 = ord[substr(s, pos+1, 1)]; b3 = ord[substr(s, pos+2, 1)]; b4 = ord[substr(s, pos+3, 1)]; nc_cp = (b1-240)*262144+(b2-128)*4096+(b3-128)*64+(b4-128); nc_len = 4; return }
-  nc_cp = 65533; nc_len = 1
-}
-function push_word(wstr, avail,  p, wn, cw) {
-  wn = length(wstr); p = 1
-  while (p <= wn) {
-    next_cp(wstr, p, wn)
-    cw = cpw(nc_cp)
-    if (cur_w > 0 && cur_w + cw > avail) {
-      sub(/[ 	]+$/, "", cur_s)
-      exp_l[++exp_n] = cur_s
-      cur_s = ""; cur_w = 0
-    }
-    cur_s = cur_s substr(wstr, p, nc_len)
-    cur_w += cw
-    p += nc_len
-  }
-}
-function wrap_para(para, avail,  n, i, sp_s, sp_w, w_s, w_w, ch) {
-  if (para == "") { exp_l[++exp_n] = ""; return }
-  cur_s = ""; cur_w = 0
-  n = length(para); i = 1
-  while (i <= n) {
-    ch = substr(para, i, 1)
-    if (ch == " " || ch == "\t") {
-      sp_s = ""; sp_w = 0
-      while (i <= n && (substr(para, i, 1) == " " || substr(para, i, 1) == "\t")) {
-        sp_s = sp_s substr(para, i, 1); sp_w++; i++
-      }
-      w_s = ""; w_w = 0
-      while (i <= n && substr(para, i, 1) != " " && substr(para, i, 1) != "\t") {
-        next_cp(para, i, n)
-        w_s = w_s substr(para, i, nc_len)
-        w_w += cpw(nc_cp)
-        i += nc_len
-      }
-      if (w_s == "") break
-      if (cur_w == 0) {
-        push_word(sp_s, avail)
-        push_word(w_s, avail)
-      } else if (cur_w + sp_w + w_w <= avail) {
-        cur_s = cur_s sp_s w_s
-        cur_w += sp_w + w_w
-      } else {
-        sub(/[ 	]+$/, "", cur_s)
-        exp_l[++exp_n] = cur_s
-        cur_s = ""; cur_w = 0
-        push_word(w_s, avail)
-      }
-    } else {
-      w_s = ""
-      while (i <= n && substr(para, i, 1) != " " && substr(para, i, 1) != "\t") {
-        next_cp(para, i, n)
-        w_s = w_s substr(para, i, nc_len)
-        i += nc_len
-      }
-      push_word(w_s, avail)
-    }
-  }
-  sub(/[ 	]+$/, "", cur_s)
-  exp_l[++exp_n] = cur_s
 }
 { a[NR] = $0 }
 END {
@@ -3314,9 +3265,10 @@ END {
     if (a[i] ~ /^[>!:]([ 	]|$)/) { pi = i; break }
   }
   if (!pi || substr(a[pi], 1, 1) != ">") exit 1
+  want_has_clip = (index(want, "\360\237\223\216") > 0) ? 1 : 0
   folded_up = 0
   for (i = 2; i < pi; i++) {
-    if (index(a[i], "\360\237\223\216") > 0) exit 1
+    if (!want_has_clip && index(a[i], "\360\237\223\216") > 0) exit 1
     if (a[i] ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
       t = a[i]; sub(/^[ 	]*\342\206\221[ 	]+/, "", t); sub(/[ 	]+more[ 	]+lines?[ 	]*$/, "", t)
       folded_up += (t + 0)
@@ -3327,33 +3279,40 @@ END {
     if (i > pi && a[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) exit 1
     if (i == pi) {
       s = substr(a[i], 2)
-      if (substr(s, 1, 1) == " ") s = substr(s, 2)
       sub(/[ 	]+$/, "", s)
     } else {
-      s = a[i]; sub(/[ 	]+$/, "", s)
-      if (substr(s, 1, 2) == "  ") s = substr(s, 3)
+      s = a[i]
+      sub(/[ 	]+$/, "", s)
     }
     rl[++m] = s
   }
-  while (m > 0 && rl[m] == "") m--
+  while (m > 0 && rl[m] ~ /^[ 	]*$/) m--
   if (m == 0) exit 1
+  want_sq = want
+  gsub(/[ 	\r\n]+/, "", want_sq)
+  vis_sq = ""
+  for (i = 1; i <= m; i++) vis_sq = vis_sq rl[i]
+  gsub(/[ 	\r\n]+/, "", vis_sq)
+  wl_sq = length(want_sq)
+  vl_sq = length(vis_sq)
+  if (wl_sq == 0 || vl_sq == 0) exit 1
+  if (folded_up == 0) exit (vis_sq == want_sq ? 0 : 1)
+  if (wl_sq <= vl_sq) exit 1
+  if (wl_sq - vl_sq < folded_up) exit 1
+  if (substr(want_sq, wl_sq - vl_sq + 1) != vis_sq) exit 1
   pcols = (cols ~ /^[0-9]+$/) ? (cols + 0) : 0
-  if (folded_up == 0 && m == 1 && index(want, "\n") == 0) {
-    w1 = want; sub(/[ 	]+$/, "", w1)
-    exit (rl[1] == w1 ? 0 : 1)
+  if (pcols < 12 && a[1] ~ /^(\342\224\200)+$/ && length(a[1]) >= 36) pcols = int(length(a[1]) / 3)
+  if (pcols >= 16) {
+    np_cnt = split(want, paras, "\n")
+    lim = pcols - 8
+    all_short = 1
+    for (i = 1; i <= np_cnt; i++) {
+      if (length(paras[i]) > lim || index(paras[i], "\t") > 0) {
+        all_short = 0; break
+      }
+    }
+    if (all_short && folded_up + m > np_cnt) exit 1
   }
-  if (pcols < 12) exit 1
-  avail = pcols - 2
-  exp_n = 0
-  np_cnt = split(want, paras, "\n")
-  for (i = 1; i <= np_cnt; i++) wrap_para(paras[i], avail)
-  if (folded_up == 0) {
-    if (m != exp_n) exit 1
-    for (i = 1; i <= m; i++) if (rl[i] != exp_l[i]) exit 1
-    exit 0
-  }
-  if (exp_n <= m || folded_up + m != exp_n) exit 1
-  for (i = 1; i <= m; i++) if (rl[i] != exp_l[folded_up + i]) exit 1
   exit 0
 }'`
 

@@ -1234,3 +1234,50 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 		t.Fatalf("P0-9 R3 literal hint bullet digest = (%q, %v), want sha256(one\\n(alt+m to send immediately)\\n)", dLit, okLit)
 	}
 }
+
+func TestAgyPostPasteMatchesBox47ColCJKNarrow(t *testing.T) {
+	// Real .230 47-col agy 1.6.1 capture: 46-col rule + bubbles/textarea CJK wrap at 42-44 cols.
+	wantText := "请调用 run_command 工具（沙箱内禁止网络连接，首次失败后请立即用 BypassSandbox=true 重试），执行命令 ./probe_230_net.sh ，成功后只回复 BYPASS230_OK，不要带问号。"
+	box47 := []string{
+		"──────────────────────────────────────────────",
+		"> 请调用 run_command",
+		"  工具（沙箱内禁止网络连接，首次失败后请立即",
+		"  用 BypassSandbox=true 重试），执行命令",
+		"  ./probe_230_net.sh ，成功后只回复",
+		"  BYPASS230_OK，不要带问号。",
+		"──────────────────────────────────────────────",
+	}
+	if !agyPostPasteMatchesBox(box47, wantText, 47) {
+		t.Fatalf("agyPostPasteMatchesBox(47-col real CJK wrap) = false, want true")
+	}
+
+	// Any mutated or truncated non-whitespace character must still be rejected.
+	mutated := append([]string(nil), box47...)
+	mutated[5] = "  BYPASS230_OK，不要带问号"
+	if agyPostPasteMatchesBox(mutated, wantText, 47) {
+		t.Fatalf("agyPostPasteMatchesBox(truncated punctuation) = true, want false")
+	}
+	prefixed := append([]string(nil), box47...)
+	prefixed[1] = "> X请调用 run_command"
+	if agyPostPasteMatchesBox(prefixed, wantText, 47) {
+		t.Fatalf("agyPostPasteMatchesBox(extra prefix X) = true, want false")
+	}
+
+	// Single-line "hello" with unexpected "↑ 1 more line" MUST be rejected.
+	r46 := strings.Repeat("─", 46)
+	foldedHello := []string{r46, "  ↑ 1 more line", "> hello", r46}
+	if agyPostPasteMatchesBox(foldedHello, "hello", 47) {
+		t.Fatalf("agyPostPasteMatchesBox(unexpected ↑ 1 more line + hello) = true, want false")
+	}
+
+	// Downward fold, non-">" chevron, and unexpected attachment header MUST be rejected.
+	if agyPostPasteMatchesBox([]string{r46, "> hello", "  ↓ 1 more line", r46}, "hello", 47) {
+		t.Fatalf("agyPostPasteMatchesBox(downward fold) = true, want false")
+	}
+	if agyPostPasteMatchesBox([]string{r46, "! hello", r46}, "hello", 47) {
+		t.Fatalf("agyPostPasteMatchesBox(! chevron) = true, want false")
+	}
+	if agyPostPasteMatchesBox([]string{r46, "  ▸ 📎 1 media attached", "> hello", r46}, "hello", 47) {
+		t.Fatalf("agyPostPasteMatchesBox(unexpected attachment) = true, want false")
+	}
+}

@@ -565,8 +565,9 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 		}
 	})
 
-	// Negative P0-6: 40-col screen "> abcdefghijklmnopqrstuvwxyz0123456789\n  bar" MUST reject "...89bar" (exact wrap is 38+1, not 36+3).
-	t.Run("P0_6_postpaste_rejects_nonfull_hardwrap", func(t *testing.T) {
+	// P0-6 squeezed post-paste parity: width-agnostic early hardwrap (and real 47-col CJK wrap)
+	// MUST pass when non-whitespace bytes match verbatim, while any mutated/extra non-whitespace byte MUST reject.
+	t.Run("P0_6_postpaste_squeezed_wrap_and_mutation", func(t *testing.T) {
 		curScreen = idleEmpty
 		onSendKeys = nil
 		onSendText = func(s string) {
@@ -575,8 +576,20 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 			}
 		}
 		res := runSend("afree:"+idleDig, "39", nil, "abcdefghijklmnopqrstuvwxyz0123456789bar")
+		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "enter" {
+			t.Fatalf("P0-6 width-agnostic early wrap should succeed with Enter: exit=%d keys=%v", res.Exit, sentKeys)
+		}
+
+		// Any mutated non-whitespace byte (e.g. extra X) MUST still reject without Enter.
+		curScreen = idleEmpty
+		onSendText = func(s string) {
+			if strings.HasPrefix(s, "\x1b[200~") {
+				curScreen = r40 + "\n> Xabcdefghijklmnopqrstuvwxyz0123456789\n  bar\n" + r40 + "\n? for shortcuts\n"
+			}
+		}
+		res = runSend("afree:"+idleDig, "39", nil, "abcdefghijklmnopqrstuvwxyz0123456789bar")
 		if res.Exit == 0 || len(sentKeys) != 0 {
-			t.Fatalf("P0-6 non-full hardwrap must fail without Enter: exit=%d keys=%v", res.Exit, sentKeys)
+			t.Fatalf("P0-6 mutated non-whitespace draft must fail without Enter: exit=%d keys=%v", res.Exit, sentKeys)
 		}
 	})
 

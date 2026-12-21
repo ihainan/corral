@@ -171,6 +171,7 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 	}
 	now := from
 	for i := 0; i < convoModeMost; i++ {
+		prev := now
 		ended.Add(1)
 		// (Not while it waits: Shift+Tab is a question's then. Exit 9.)
 		// Terminal keypress after checking screen mode: intentionally AwaitSlot: 0
@@ -262,7 +263,7 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		// (A Codex's: one press goes to its other mode, its footer drawn a while
 		// after — longer in 0.169 —: read again for it before taking it for
 		// missing, or pressing again, back where it began.)
-		for j := 0; (agent == "codex" || agent == "agy") && now == from && j < 6; j++ {
+		for j := 0; (agent == "codex" || agent == "agy") && now == prev && j < 6; j++ {
 			time.Sleep(400 * time.Millisecond)
 			// Fast 400ms screen-redraw poll loop: intentionally AwaitSlot: 0 so
 			// a busy tick yields immediately to the next poll iteration.
