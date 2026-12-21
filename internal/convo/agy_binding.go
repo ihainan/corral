@@ -6,11 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // AgyInstanceMatch is the resolved v2 synthetic call-ID binding result for an
@@ -34,7 +37,7 @@ type AgyDialogMeta struct {
 	EscDisabled     bool
 	IsAskQuestion   bool
 	IsPermission    bool
-	PermCategory    string // "command" | "file_edit" | "file_access" | "generic" | ""
+	PermCategory    string // "command" | "file_edit" | "file_access" | "url_access" | "tool_call" | "remote_debugging" | "generic" | ""
 	QuestionCur     int
 	QuestionTotal   int
 	SecurityWarning string
@@ -46,43 +49,442 @@ var (
 	agyExpandedScrollCmdRe   = regexp.MustCompile(`(?i)\bscroll Full Command\b`)
 	agyExpandedFullCmdLineRe = regexp.MustCompile(`(?i)\bFull Command:\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\)`)
 
-	agyEscDisabledHintRe = regexp.MustCompile(`(?i)\bEsc disabled during file edits\b`)
-	agyYourAnswerRe      = regexp.MustCompile(`(?i)^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$`)
-	agyAmendInputLineRe  = regexp.MustCompile(`^[ \t]*(?:[│|][ \t]*)?[>❯›](?:[ \t].*)?$`)
-	agyEnterSubmitRe     = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?submit\b`)
-	agyEnterConfirmRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
+	agyYourAnswerRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$`)
+	agyAmendInputLineRe = regexp.MustCompile(`^[ \t]*(?:[│|][ \t]*)?[>❯›](?:[ \t].*)?$`)
+	agyEnterSubmitRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?submit\b`)
+	agyEnterConfirmRe   = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
 
 	// Positive ToolConfirmationModel headers verified in agy 1.6.1.
-	agyPermCmdHeaderRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Run this command\?|Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
-	agyPermEditHeaderRe    = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Accept this file edit\?|Allow creation of this file\?)\s*$`)
-	agyPermAccessHeaderRe  = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow access to this file\?\s*$`)
-	agyPermGenericHeaderRe = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Grant requested permission\?|Requesting permission for:)\s*`)
+	agyPermCmdHeaderRe         = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Run this command\?|Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
+	agyPermEditHeaderRe        = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Accept this file edit\?|Allow creation of this file\?)\s*$`)
+	agyPermAccessHeaderRe      = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Allow access to this file\?|Allow external directory access\?)\s*$`)
+	agyPermURLAccessHeaderRe   = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow access to this URL\?\s*$`)
+	agyPermToolCallHeaderRe    = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow calling this tool\?\s*$`)
+	agyPermRemoteDebugHeaderRe = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow remote debugging\?\s*$`)
+	agyPermGenericHeaderRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Grant requested permission\?|Requesting permission for:)\s*`)
+	agyWorkspaceTrustHeaderRe  = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Do you trust the contents of this project\?|Do you trust the files in this folder\?)\s*$`)
+
+	// SubagentDetailModel / Agent View markers verified in agy 1.6.1.
+	agySubagentTrajectoryRe = regexp.MustCompile(`(?i)^Trajectory\s*[—–-]+\s*.+\(\s*\d+\s+steps?\s*\)\s*$`)
+	agySubagentReadOnlyRe   = regexp.MustCompile(`(?i)\bRead-only trajectory view\b`)
+	agySubagentBotsReturnRe = regexp.MustCompile(`(?i)\buse\s+/bots\s+to\s+return\b`)
+	agySubagentViewingRe    = regexp.MustCompile(`(?i)^(?:[🔓⚠●◉▸►▶]\x{fe0f}?\s*)?Viewing subagent\b`)
+	agyParentPromptLineRe   = regexp.MustCompile(`^>(?:[ \t].*)?$`)
 
 	// Security warning cues rendered by ToolConfirmationModel.
-	agySecSandboxBypassRe = regexp.MustCompile(`(?i)Allow sandbox bypass for command execution\?`)
-	agySecSandboxSafeRe   = regexp.MustCompile(`(?i)Confirm the command is safe to run outside the sandbox\.?`)
-	agySecOutsideWsRe     = regexp.MustCompile(`(?i)Reason:\s*outside workspace\b`)
-	agySecAdminElevRe     = regexp.MustCompile(`(?i)Allow administrator elevation\?`)
+	agySecSandboxBypassRe = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow sandbox bypass for command execution\?\s*$`)
+	agySecSandboxSafeRe   = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Confirm the command is safe to run outside the sandbox\.?\s*$`)
+	agySecOutsideWsRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Reason:\s*outside workspace\b`)
+	agySecAdminElevRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow administrator elevation\?\s*$`)
 
 	// Positive AskQuestionModel headers & cues verified in agy 1.6.1.
 	agyQuestionFractionHeaderRe = regexp.MustCompile(`(?i)^[ \t]*(?:─+[ \t]+)?Question[ \t]+(\d+)\s*/\s*(\d+)(?:[ \t]*:[ \t]*(.*))?$`)
 	agyQuestionRuleHeaderRe     = regexp.MustCompile(`(?i)^[ \t]*(?:─+[ \t]+)?Question(?:[ \t]+─+|[ \t]*:.*)?[ \t]*$`)
-	agyAskFooterCueRe           = regexp.MustCompile(`(?i)\b(?:space\s+(?:to\s+)?toggle|submit\s+all|esc\s+(?:to\s+)?skip|←\s*back|→\s*next)\b`)
+	agyAskFooterCueRe           = regexp.MustCompile(`(?i)\b(?:space\s+(?:to\s+)?toggle|submit\s+all|esc\s+(?:to\s+)?(?:skip|later)|←\s*back|→\s*next)\b`)
 
 	// Preview extraction helpers for ToolConfirmationModel subjects.
-	agyPreviewPathLabelRe     = regexp.MustCompile(`(?i)^(?:Edit|New file|Create file|File|Path|Read|Write|Access)\s*:\s*(\S.*?)\s*$`)
+	agyPreviewPathLabelRe     = regexp.MustCompile(`(?i)^(?:Edit|New file|Create file|File|Directory|Dir|Folder|Path|Read|Write|Access)\s*:\s*(\S.*?)\s*$`)
 	agyPreviewPathStatsTailRe = regexp.MustCompile(`\s+\+\d+(?:\s+-\d+)?\s*$`)
 	agyPreviewFileStatLineRe  = regexp.MustCompile(`^(\S+?)\s+\+\d+(?:\s+-\d+)?$`)
 	agyPreviewCmdLabelRe      = regexp.MustCompile(`(?i)^(?:Full command|Command|Requesting permission for)\s*:\s*(.*)$`)
 	agyPreviewPathTokenRe     = regexp.MustCompile(`(?:^|[\s"'(\[])((?:\.{0,2}/|~/|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8})(?:$|[\s"')\],:;])`)
+	agyPreviewURLRe           = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'<>]+`)
+	agyPreviewToolLabelRe     = regexp.MustCompile(`(?i)^(?:Tool|MCP\s+tool|Function)\s*:\s*(\S.*?)\s*$`)
+	agyPreviewServerLabelRe   = regexp.MustCompile(`(?i)^(?:Server|MCP\s+server)\s*:\s*(\S.*?)\s*$`)
+	agyPreviewPortRe          = regexp.MustCompile(`(?i)(?::|\bport\s*[:=]?\s*)(\d{2,5})\b`)
 	agyDiffNumLineRe          = regexp.MustCompile(`^\d+\s+[-+|│]`)
 	agyDiffUnifiedLineRe      = regexp.MustCompile(`^(?:[-+](?:\s|$)|@@\s|diff --git\s|index [0-9a-f]+\.\.[0-9a-f]+|---\s|\+\+\+\s)`)
 	agyCmdHintSkipRe          = regexp.MustCompile(`(?i)^(?:reason\s*:|warning\s*:|⚠️?|to make auto\b|open antigravity\b|confirm the command is safe\b)`)
 	agyWriteInPromptPrefixRe  = regexp.MustCompile(`^[>❯›](?:[ \t]+|$)`)
 	agyBrainUUIDRe            = regexp.MustCompile(`(?i)(?:^|/)brain/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)`)
+	agyHeaderIconPrefixRe     = regexp.MustCompile(`^(?:[🔓⚠]\x{fe0f}?\s*)`)
 
 	agySanitizeIDPartRe = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
 )
+
+func agyLeadSpaceCount(unboxed string) int {
+	n := 0
+	for _, r := range unboxed {
+		if r == ' ' {
+			n++
+		} else if r == '\t' {
+			n += 2
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func agyIsHeaderReflowCandidate(raw string) (string, bool) {
+	if isMenuTurnBoundary(raw) || strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") {
+		return "", false
+	}
+	if menuNumberedRowRe.MatchString(raw) || menuSubmitRowRe.MatchString(raw) || agyYourAnswerRe.MatchString(raw) {
+		return "", false
+	}
+	if IsDecorativeLine(raw) || IsBoxLine(raw) || IsRuleLine(raw) || IsScrollHint(raw) || IsStatusFooterLine(raw) {
+		return "", false
+	}
+	unboxed := stripBoxBorders(raw)
+	if agyLeadSpaceCount(unboxed) > 1 {
+		return "", false
+	}
+	t := strings.TrimSpace(unboxed)
+	if t == "" {
+		return "", false
+	}
+	if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+		return "", false
+	}
+	if strings.HasPrefix(t, "> ") || t == ">" || strings.HasPrefix(t, "! ") || t == "!" ||
+		strings.HasPrefix(t, "❯ ") || t == "❯" || strings.HasPrefix(t, "› ") || t == "›" {
+		return "", false
+	}
+	return normMenuText(t), true
+}
+
+func agyMatchSingleHeaderText(s string) (cat, canonical string, ok bool) {
+	t := normMenuText(s)
+	if t == "" {
+		return "", "", false
+	}
+	bare := strings.TrimSpace(agyHeaderIconPrefixRe.ReplaceAllString(t, ""))
+	switch {
+	case agyPermCmdHeaderRe.MatchString(t):
+		return "command", bare, true
+	case agyPermEditHeaderRe.MatchString(t):
+		return "file_edit", bare, true
+	case agyPermAccessHeaderRe.MatchString(t):
+		return "file_access", bare, true
+	case agyPermURLAccessHeaderRe.MatchString(t):
+		return "url_access", bare, true
+	case agyPermToolCallHeaderRe.MatchString(t):
+		return "tool_call", bare, true
+	case agyPermRemoteDebugHeaderRe.MatchString(t):
+		return "remote_debugging", bare, true
+	case agyWorkspaceTrustHeaderRe.MatchString(t):
+		return "workspace_trust", bare, true
+	case agyPermGenericHeaderRe.MatchString(t):
+		return "generic", bare, true
+	default:
+		return "", "", false
+	}
+}
+
+// MatchAgyDialogHeaderAt tests lines[i] (1 line) and lines[i..i+1] (2 lines
+// joined via both soft space wrap " " and mid-word hard wrap "") against the
+// finite catalog of agy 1.6.1 confirmation and workspace-trust headers without
+// crossing numbered options, input rows, code fences, or turn boundaries.
+func MatchAgyDialogHeaderAt(lines []string, i int) (cat, canonical string, span int, ok bool) {
+	if i < 0 || i >= len(lines) {
+		return "", "", 0, false
+	}
+	a, aOK := agyIsHeaderReflowCandidate(lines[i])
+	if !aOK {
+		return "", "", 0, false
+	}
+	if cat, canonical, ok := agyMatchSingleHeaderText(a); ok {
+		return cat, canonical, 1, true
+	}
+	if i+1 < len(lines) {
+		if b, bOK := agyIsHeaderReflowCandidate(lines[i+1]); bOK {
+			// Do not merge with a line that is already a standalone header.
+			if _, _, bIsHead := agyMatchSingleHeaderText(b); !bIsHead {
+				if cat, canonical, ok := agyMatchSingleHeaderText(a + " " + b); ok {
+					return cat, canonical, 2, true
+				}
+				if cat, canonical, ok := agyMatchSingleHeaderText(a + b); ok {
+					return cat, canonical, 2, true
+				}
+			}
+		}
+	}
+	return "", "", 0, false
+}
+
+func agyMatchSingleSecWarnText(s string) (string, bool) {
+	t := normMenuText(s)
+	if t == "" {
+		return "", false
+	}
+	if agySecSandboxBypassRe.MatchString(t) || agySecSandboxSafeRe.MatchString(t) ||
+		agySecOutsideWsRe.MatchString(t) || agySecAdminElevRe.MatchString(t) {
+		return t, true
+	}
+	return "", false
+}
+
+func agyIsSecWarnReflowCandidate(raw string) (string, bool) {
+	if isMenuTurnBoundary(raw) || strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") {
+		return "", false
+	}
+	if menuNumberedRowRe.MatchString(raw) || menuSubmitRowRe.MatchString(raw) || agyYourAnswerRe.MatchString(raw) {
+		return "", false
+	}
+	if IsDecorativeLine(raw) || IsBoxLine(raw) || IsRuleLine(raw) || IsScrollHint(raw) || IsStatusFooterLine(raw) {
+		return "", false
+	}
+	t := strings.TrimSpace(stripBoxBorders(raw))
+	if t == "" {
+		return "", false
+	}
+	if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+		return "", false
+	}
+	if strings.HasPrefix(t, "> ") || t == ">" || strings.HasPrefix(t, "! ") || t == "!" ||
+		strings.HasPrefix(t, "❯ ") || t == "❯" || strings.HasPrefix(t, "› ") || t == "›" {
+		return "", false
+	}
+	return normMenuText(t), true
+}
+
+func agyMatchSecWarnAt(lines []string, i int) (canonical string, span int, ok bool) {
+	if i < 0 || i >= len(lines) {
+		return "", 0, false
+	}
+	a, aOK := agyIsSecWarnReflowCandidate(lines[i])
+	if !aOK {
+		return "", 0, false
+	}
+	if m, ok := agyMatchSingleSecWarnText(a); ok {
+		return m, 1, true
+	}
+	if i+1 < len(lines) {
+		if b, bOK := agyIsSecWarnReflowCandidate(lines[i+1]); bOK {
+			if _, bSelf := agyMatchSingleSecWarnText(b); !bSelf {
+				if m, ok := agyMatchSingleSecWarnText(a + " " + b); ok {
+					return m, 2, true
+				}
+				if m, ok := agyMatchSingleSecWarnText(a + b); ok {
+					return m, 2, true
+				}
+			}
+		}
+	}
+	return "", 0, false
+}
+
+func agyMatchSubagentCueText(s string) (isStrongFooter bool, isTrajectory bool) {
+	t := normMenuText(s)
+	if t == "" {
+		return false, false
+	}
+	if agySubagentReadOnlyRe.MatchString(t) || agySubagentBotsReturnRe.MatchString(t) || agySubagentViewingRe.MatchString(t) {
+		return true, false
+	}
+	if agySubagentTrajectoryRe.MatchString(t) {
+		return false, true
+	}
+	return false, false
+}
+
+// agyHasParentReturnBoundaryAfter reports whether lines[afterIdx+1:] contains
+// a complete parent-session PromptModel input box (top solid rule + col-0 ">"
+// line that is not a numbered menu option + closing solid rule) proving a
+// subagent view above afterIdx is historical scrollback rather than an active
+// subagent view.
+//
+// ToolConfirmationModel headers, numbered menus, "Enter confirm" footers, and
+// loose prose lines (e.g. "echo back to parent session") NEVER qualify because
+// a subagent view itself can render command previews and approval menus.
+func agyHasParentReturnBoundaryAfter(lines []string, afterIdx int) bool {
+	if afterIdx+1 >= len(lines) {
+		return false
+	}
+	for j := afterIdx + 1; j < len(lines); j++ {
+		raw := lines[j]
+		if IsSolidRuleLine(raw) {
+			// Look for a complete PromptModel box: solid rule -> col-0 ">"
+			// prompt (not a numbered choice row) -> closing solid rule within
+			// a bounded vertical window.
+			sawPrompt := false
+			limit := j + 10
+			if limit > len(lines) {
+				limit = len(lines)
+			}
+			for k := j + 1; k < limit; k++ {
+				lk := lines[k]
+				if menuNumberedRowRe.MatchString(lk) {
+					break
+				}
+				if IsSolidRuleLine(lk) {
+					if sawPrompt {
+						return true
+					}
+					break
+				}
+				if agyParentPromptLineRe.MatchString(lk) {
+					sawPrompt = true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsAgySubagentOrAgentViewScreen reports whether the active bottom screen block
+// is Antigravity CLI's read-only SubagentDetailModel / Agent View, anchored to
+// the live bottom view so historical scrollback occurrences never lock out an
+// active parent session dialog, while subagent-embedded approval menus MUST
+// remain isolated from parent session call binding.
+func IsAgySubagentOrAgentViewScreen(lines []string) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if end == 0 {
+		return false
+	}
+	// Strip trailing ActiveItems / status lines before examining the active view.
+	trimmed := trimAgyActiveItemsFooter(lines[:end])
+	end = len(trimmed)
+	for end > 0 && strings.TrimSpace(trimmed[end-1]) == "" {
+		end--
+	}
+	if end == 0 {
+		return false
+	}
+
+	// Scan the entire visible capture upward, deliberately scanning right
+	// through any numbered approval menu or long trajectory trace (>50 lines)
+	// to locate the bottom-most subagent view marker.
+	start := 0
+	subEnd := -1
+	for i := end - 1; i >= start; i-- {
+		raw := trimmed[i]
+		t := normMenuText(stripBoxBorders(raw))
+		if t == "" {
+			continue
+		}
+		if strong, traj := agyMatchSubagentCueText(t); strong || traj {
+			subEnd = i
+			break
+		}
+		if i > start && !IsDecorativeLine(trimmed[i-1]) && !IsDecorativeLine(raw) &&
+			!menuNumberedRowRe.MatchString(trimmed[i-1]) && !menuNumberedRowRe.MatchString(raw) &&
+			!isMenuTurnBoundary(raw) {
+			prev := normMenuText(stripBoxBorders(trimmed[i-1]))
+			if prev != "" {
+				if pStrong, pTraj := agyMatchSubagentCueText(prev); !pStrong && !pTraj {
+					if strong, traj := agyMatchSubagentCueText(prev + " " + t); strong || traj {
+						subEnd = i
+						break
+					}
+					if strong, traj := agyMatchSubagentCueText(prev + t); strong || traj {
+						subEnd = i
+						break
+					}
+				}
+			}
+		}
+	}
+	if subEnd < 0 {
+		return false
+	}
+	// Only treat the subagent marker as historical scrollback when a complete
+	// parent-session PromptModel input box appears strictly below it.
+	return !agyHasParentReturnBoundaryAfter(trimmed[:end], subEnd)
+}
+
+// IsAgyWorkspaceTrustDialog reports whether a ready Antigravity CLI dialog is
+// WorkspaceTrustModel ("Do you trust the contents of this project?" / "Do you
+// trust the files in this folder?"), including 36-48 col 2-line soft/hard
+// wraps. WorkspaceTrustModel is a valid rendered dialog (Ready=true) but MUST
+// never bind to a transcript tool call_id.
+func IsAgyWorkspaceTrustDialog(rd DialogReadiness) bool {
+	if !rd.Ready || rd.Menu == nil {
+		return false
+	}
+	subj := agyMenuRawSubject(rd.Menu)
+	if subj == "" {
+		return false
+	}
+	lines := strings.Split(subj, "\n")
+	lastCat := ""
+	for i := 0; i < len(lines); i++ {
+		if cat, _, span, ok := MatchAgyDialogHeaderAt(lines, i); ok {
+			lastCat = cat
+			if span > 1 {
+				i += span - 1
+			}
+		}
+	}
+	return lastCat == "workspace_trust"
+}
+
+// IsAgyWorkspaceTrustScreen reports whether the active bottom dialog is
+// Antigravity CLI's WorkspaceTrustModel ("Do you trust the contents of this
+// project?" / "Do you trust the files in this folder?"), including 36-48 col
+// 2-line soft/hard wraps, without triggering on historical scrollback.
+func IsAgyWorkspaceTrustScreen(lines []string) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	trimmed := trimAgyActiveItemsFooter(lines)
+	end := len(trimmed)
+	for end > 0 && strings.TrimSpace(trimmed[end-1]) == "" {
+		end--
+	}
+	if end == 0 {
+		return false
+	}
+	limit := end - 26
+	if limit < 0 {
+		limit = 0
+	}
+	trustIdx := -1
+	trustSpan := 0
+	for i := end - 1; i >= limit; i-- {
+		raw := trimmed[i]
+		if isMenuTurnBoundary(raw) || strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") {
+			break
+		}
+		if cat, _, span, ok := MatchAgyDialogHeaderAt(trimmed, i); ok {
+			if cat == "workspace_trust" {
+				trustIdx = i
+				trustSpan = span
+			}
+			break
+		}
+	}
+	if trustIdx < 0 {
+		return false
+	}
+	// Ensure no active conversation output or tool confirmation follows below
+	// the trust prompt (only options, short explanation, chrome, or footer).
+	sawOptionOrFooter := false
+	for j := trustIdx + trustSpan; j < end; j++ {
+		raw := trimmed[j]
+		t := strings.TrimSpace(stripBoxBorders(raw))
+		if t == "" || IsDecorativeLine(raw) || IsBoxLine(raw) || IsRuleLine(raw) || IsScrollHint(raw) || IsStatusFooterLine(raw) {
+			continue
+		}
+		if isMenuTurnBoundary(raw) || strings.HasPrefix(raw, "• ") || strings.HasPrefix(raw, "■ ") {
+			return false
+		}
+		if menuNumberedRowRe.MatchString(raw) || menuCursorRowRe.MatchString(raw) || isAgyFooterLine(raw) || menuCursorFootRe.MatchString(raw) {
+			sawOptionOrFooter = true
+			continue
+		}
+		if sawOptionOrFooter && !strings.HasPrefix(raw, "  ") && !strings.HasPrefix(raw, "\t") {
+			// Check for wrapped 2-line footer after options.
+			if j+1 < end {
+				a := strings.TrimSpace(stripBoxBorders(raw))
+				b := strings.TrimSpace(stripBoxBorders(trimmed[j+1]))
+				if isAgyFooterLine(a+" "+b) || isAgyFooterLine(a+b) {
+					j++
+					continue
+				}
+			}
+			return false
+		}
+	}
+	return true
+}
 
 func agyRawAndTrimmedLines(rawScreen string) (rawLines, trimmed []string) {
 	plain := cleanMenuScreen(rawScreen)
@@ -126,7 +528,7 @@ func isAgyFooterLine(l string) bool {
 	if menuNumberedRowRe.MatchString(l) || menuSubmitRowRe.MatchString(l) || agyAmendInputLineRe.MatchString(l) {
 		return false
 	}
-	if agyEscDisabledHintRe.MatchString(t) {
+	if IsAgyEscDisabledFooter(t) {
 		return true
 	}
 	return isStrictMenuKeyHintLine(l)
@@ -151,6 +553,22 @@ func agySplitTrailingFooter(lines []string) (bodyEnd int, footerLines []string, 
 		if menuNumberedRowRe.MatchString(l) || menuSubmitRowRe.MatchString(l) || agyYourAnswerRe.MatchString(l) || agyAmendInputLineRe.MatchString(l) {
 			break
 		}
+		if st, joined, ok := MatchWrappedAgyEscDisabledFooter(lines, end-1); ok {
+			footerLines = append([]string{joined}, footerLines...)
+			hasRealFooter = true
+			span := end - st
+			end = st
+			skipped += span
+			continue
+		}
+		if st, joined, ok := JoinWrappedAskKeyHint(lines, end-1); ok && st < end-1 {
+			footerLines = append([]string{joined}, footerLines...)
+			hasRealFooter = true
+			span := end - st
+			end = st
+			skipped += span
+			continue
+		}
 		if isAgyFooterLine(l) {
 			footerLines = append([]string{t}, footerLines...)
 			hasRealFooter = true
@@ -158,15 +576,25 @@ func agySplitTrailingFooter(lines []string) (bodyEnd int, footerLines []string, 
 			skipped++
 			continue
 		}
-		// Allow two-line wrapped key-hint footer (e.g. narrow pane).
+		// Allow two-line wrapped key-hint footer (both word-wrapped " " and
+		// mid-word hard-wrapped "" on narrow 36-48 col panes).
 		if end >= 2 && !menuNumberedRowRe.MatchString(lines[end-2]) && !agyAmendInputLineRe.MatchString(lines[end-2]) && !agyYourAnswerRe.MatchString(lines[end-2]) {
 			a := strings.TrimSpace(stripBoxBorders(lines[end-2]))
-			if a != "" && isAgyFooterLine(a+" "+t) {
-				footerLines = append([]string{a + " " + t}, footerLines...)
-				hasRealFooter = true
-				end -= 2
-				skipped += 2
-				continue
+			if a != "" {
+				if isAgyFooterLine(a + " " + t) {
+					footerLines = append([]string{a + " " + t}, footerLines...)
+					hasRealFooter = true
+					end -= 2
+					skipped += 2
+					continue
+				}
+				if isAgyFooterLine(a + t) {
+					footerLines = append([]string{a + t}, footerLines...)
+					hasRealFooter = true
+					end -= 2
+					skipped += 2
+					continue
+				}
 			}
 		}
 		if IsDecorativeLine(l) || IsStatusFooterLine(l) || IsScrollHint(l) {
@@ -264,33 +692,44 @@ func agyHasAmendInputBelowOptions(lines []string, bodyEnd int) bool {
 	return false
 }
 
+func agyMenuRawSubject(m *ParsedMenu) string {
+	if m == nil {
+		return ""
+	}
+	if m.agyRawSubject != "" {
+		return m.agyRawSubject
+	}
+	return m.Subject
+}
+
 func agyClassifySubject(subject, footer string, menu *ParsedMenu, writeInActive bool) (isPerm bool, permCat string, isAsk bool, qCur, qTotal int) {
 	lines := strings.Split(subject, "\n")
 	hasQuestionRule := false
-	for _, raw := range lines {
+	specificCat := ""
+	hasConflict := false
+	for i := 0; i < len(lines); i++ {
+		raw := lines[i]
 		t := strings.TrimSpace(stripBoxBorders(raw))
 		if t == "" {
 			continue
 		}
-		switch {
-		case agyPermCmdHeaderRe.MatchString(t):
+		if cat, _, span, ok := MatchAgyDialogHeaderAt(lines, i); ok && cat != "workspace_trust" {
 			isPerm = true
-			permCat = "command"
-		case agyPermEditHeaderRe.MatchString(t):
-			isPerm = true
-			if permCat == "" || permCat == "generic" {
-				permCat = "file_edit"
+			if cat == "generic" {
+				if permCat == "" {
+					permCat = "generic"
+				}
+			} else {
+				if specificCat != "" && specificCat != cat {
+					hasConflict = true
+				}
+				specificCat = cat
+				permCat = cat
 			}
-		case agyPermAccessHeaderRe.MatchString(t):
-			isPerm = true
-			if permCat == "" || permCat == "generic" {
-				permCat = "file_access"
+			if span > 1 {
+				i += span - 1
 			}
-		case agyPermGenericHeaderRe.MatchString(t):
-			isPerm = true
-			if permCat == "" {
-				permCat = "generic"
-			}
+			continue
 		}
 		if m := agyQuestionFractionHeaderRe.FindStringSubmatch(t); m != nil {
 			c, err1 := strconv.Atoi(m[1])
@@ -302,6 +741,9 @@ func agyClassifySubject(subject, footer string, menu *ParsedMenu, writeInActive 
 		if agyQuestionRuleHeaderRe.MatchString(t) {
 			hasQuestionRule = true
 		}
+	}
+	if hasConflict {
+		return true, "conflict", false, 0, 0
 	}
 	if isPerm {
 		return true, permCat, false, 0, 0
@@ -437,13 +879,21 @@ func agyDialogSubjectSlice(lines []string, top int) (int, []string) {
 				break
 			}
 		}
-		if permHeadIdx < 0 && leadSpaces <= 1 && menuPromptHeaderRe.MatchString(clean) && !isRuleInsideHeredoc(lines, i, top, 0) {
-			permHeadIdx = i
-			hasPreviewBelowHead = seenContent
-			seenContent = true
-			continue
+		if permHeadIdx < 0 && leadSpaces <= 1 && !isRuleInsideHeredoc(lines, i, top, 0) {
+			if menuPromptHeaderRe.MatchString(clean) {
+				permHeadIdx = i
+				hasPreviewBelowHead = seenContent
+				seenContent = true
+				continue
+			}
+			if _, _, span, ok := MatchAgyDialogHeaderAt(lines[:top], i); ok && span >= 1 {
+				permHeadIdx = i
+				hasPreviewBelowHead = seenContent && span == 1
+				seenContent = true
+				continue
+			}
 		}
-		if !agySecSandboxSafeRe.MatchString(clean) {
+		if _, _, ok := agyMatchSecWarnAt(lines[:top], i); !ok {
 			seenContent = true
 		}
 	}
@@ -510,12 +960,11 @@ func ExtractAgySecurityWarning(rawScreen string) string {
 		out = append(out, s)
 	}
 	for i := start; i < len(lines); i++ {
-		t := strings.TrimSpace(stripBoxBorders(lines[i]))
-		if t == "" {
-			continue
-		}
-		if agySecSandboxBypassRe.MatchString(t) || agySecSandboxSafeRe.MatchString(t) || agySecOutsideWsRe.MatchString(t) || agySecAdminElevRe.MatchString(t) {
-			add(t)
+		if canonical, span, ok := agyMatchSecWarnAt(lines, i); ok {
+			add(canonical)
+			if span > 1 {
+				i += span - 1
+			}
 		}
 	}
 	return strings.Join(out, "\n")
@@ -532,13 +981,6 @@ func ParseAgyDialogMeta(rawScreen string) AgyDialogMeta {
 		return meta
 	}
 	meta.SecurityWarning = ExtractAgySecurityWarning(rawScreen)
-	for _, l := range rawLines[max(0, len(rawLines)-40):] {
-		t := strings.TrimSpace(stripBoxBorders(l))
-		if agyEscDisabledHintRe.MatchString(t) || strings.Contains(t, "Accept this file edit?") {
-			meta.EscDisabled = true
-			break
-		}
-	}
 	rd := checkAgyDialogReady(rawScreen)
 	switch rd.Reason {
 	case "agy_expanded_view":
@@ -547,9 +989,14 @@ func ParseAgyDialogMeta(rawScreen string) AgyDialogMeta {
 	case "agy_amend_active":
 		meta.AmendActive = true
 		return meta
+	case "agy_subagent_view":
+		return meta
 	}
 	meta.WriteInActive = rd.AgyWriteInActive
 	if rd.Ready && rd.Menu != nil {
+		if IsAgyWorkspaceTrustDialog(rd) {
+			return meta
+		}
 		footer := rd.Menu.Footer
 		if footer == "" {
 			_, footerLines, _ := agySplitTrailingFooter(trimmed)
@@ -558,12 +1005,37 @@ func ParseAgyDialogMeta(rawScreen string) AgyDialogMeta {
 			}
 			footer = strings.Join(footerLines, " · ")
 		}
-		isPerm, permCat, isAsk, qCur, qTotal := agyClassifySubject(rd.Menu.Subject, footer, rd.Menu, meta.WriteInActive)
+		rawSubj := agyMenuRawSubject(rd.Menu)
+		if IsAgyEscDisabledFooter(footer) {
+			meta.EscDisabled = true
+		} else {
+			subjLines := strings.Split(rawSubj, "\n")
+			for i := 0; i < len(subjLines); i++ {
+				if cat, canonical, _, ok := MatchAgyDialogHeaderAt(subjLines, i); ok && cat == "file_edit" && strings.EqualFold(canonical, "Accept this file edit?") {
+					meta.EscDisabled = true
+					break
+				}
+			}
+		}
+		isPerm, permCat, isAsk, qCur, qTotal := agyClassifySubject(rawSubj, footer, rd.Menu, meta.WriteInActive)
 		meta.IsPermission = isPerm
 		meta.PermCategory = permCat
 		meta.IsAskQuestion = isAsk
 		meta.QuestionCur = qCur
 		meta.QuestionTotal = qTotal
+	} else {
+		tailStart := max(0, len(rawLines)-40)
+		tailLines := rawLines[tailStart:]
+		for i := 0; i < len(tailLines); i++ {
+			if _, _, ok := MatchWrappedAgyEscDisabledFooter(tailLines, i); ok {
+				meta.EscDisabled = true
+				break
+			}
+			if cat, canonical, _, ok := MatchAgyDialogHeaderAt(tailLines, i); ok && cat == "file_edit" && strings.EqualFold(canonical, "Accept this file edit?") {
+				meta.EscDisabled = true
+				break
+			}
+		}
 	}
 	return meta
 }
@@ -687,20 +1159,24 @@ func parseAgyWriteInMenu(lines []string, yaIdx, bodyEnd int, footerLines []strin
 	return m, true
 }
 
-// parseAgyChoiceMenu parses an Antigravity CLI approval or AskQuestion menu
-// while failing closed on ExpandedView and active ToolConfirmationModel Amend
-// prompts, and preserving AskQuestionModel Write-in state as Kind="agy_ask_writein".
+// parseAgyChoiceMenu parses an Antigravity CLI approval, workspace-trust, or
+// AskQuestion menu while failing closed on SubagentDetailModel, ExpandedView,
+// and active ToolConfirmationModel Amend prompts, and preserving
+// AskQuestionModel Write-in state as Kind="agy_ask_writein".
 func parseAgyChoiceMenu(rawScreen string) (*ParsedMenu, bool) {
 	rd := checkAgyDialogReady(rawScreen)
-	if !rd.Ready || rd.Menu == nil {
-		return nil, false
+	if rd.Ready && rd.Menu != nil {
+		return rd.Menu, true
 	}
-	return rd.Menu, true
+	return nil, false
 }
 
 func checkAgyDialogReadyOnLines(lines []string) (DialogReadiness, bool) {
 	if len(lines) == 0 {
 		return DialogReadiness{Ready: false, Reason: "empty_screen"}, false
+	}
+	if IsAgySubagentOrAgentViewScreen(lines) {
+		return DialogReadiness{Ready: false, Reason: "agy_subagent_view"}, true
 	}
 	if agyHasExpandedView(lines) {
 		return DialogReadiness{Ready: false, Reason: "agy_expanded_view"}, true
@@ -715,7 +1191,7 @@ func checkAgyDialogReadyOnLines(lines []string) (DialogReadiness, bool) {
 		if !mok || m == nil {
 			return DialogReadiness{Ready: false, Reason: "agy_dialog_not_ready"}, false
 		}
-		isPerm, _, isAsk, _, _ := agyClassifySubject(m.Subject, footerJoined, m, true)
+		isPerm, _, isAsk, _, _ := agyClassifySubject(agyMenuRawSubject(m), footerJoined, m, true)
 		if isPerm || !isAsk {
 			return DialogReadiness{Ready: false, Reason: "agy_dialog_not_ready"}, false
 		}
@@ -745,7 +1221,7 @@ func checkAgyDialogReadyOnLines(lines []string) (DialogReadiness, bool) {
 	if m.Footer == "" && footerJoined != "" {
 		m.Footer = footerJoined
 	}
-	isPerm, _, isAsk, _, _ := agyClassifySubject(m.Subject, m.Footer, m, false)
+	isPerm, _, isAsk, _, _ := agyClassifySubject(agyMenuRawSubject(m), m.Footer, m, false)
 	if isPerm && !isAsk && agyEnterSubmitRe.MatchString(m.Footer) && !agyEnterConfirmRe.MatchString(m.Footer) {
 		return DialogReadiness{Ready: false, Reason: "agy_amend_active"}, true
 	}
@@ -770,8 +1246,11 @@ func classifyAgyDialogKind(rd DialogReadiness) V2DialogKind {
 	if !rd.Ready || rd.Menu == nil {
 		return V2DialogUnknown
 	}
+	if IsAgyWorkspaceTrustDialog(rd) {
+		return V2DialogNonTool
+	}
 	writeIn := rd.AgyWriteInActive || rd.Menu.Kind == "agy_ask_writein"
-	isPerm, _, isAsk, _, _ := agyClassifySubject(rd.Menu.Subject, rd.Menu.Footer, rd.Menu, writeIn)
+	isPerm, _, isAsk, _, _ := agyClassifySubject(agyMenuRawSubject(rd.Menu), rd.Menu.Footer, rd.Menu, writeIn)
 	if isPerm {
 		return V2DialogPermission
 	}
@@ -801,7 +1280,82 @@ func isAgyCommandToolName(toolName string) bool {
 
 func isAgyFileEditToolName(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "edit", "write", "multiedit", "edit_file", "write_file", "replace_file_content", "multi_replace_file_content":
+	case "edit", "write", "multiedit", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAgyFileAccessToolName(toolName string) bool {
+	if isAgyFileEditToolName(toolName) {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+		"ls", "list_dir", "list_directory",
+		"glob", "find_by_name",
+		"grep", "grep_search", "code_search",
+		"delete_file", "remove_file", "stat_file":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAgyURLAccessToolName(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "webfetch", "read_url_content", "fetch_url", "web_fetch", "open_url", "browse_url", "http_get", "http_fetch", "get_url":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAgyRemoteDebuggingToolName(toolName string) bool {
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "remote_debug") || strings.Contains(low, "devtools") ||
+		strings.Contains(low, "attach_browser") || strings.Contains(low, "browser_attach") ||
+		strings.Contains(low, "browser_debug") || strings.Contains(low, "debug_browser") ||
+		strings.Contains(low, "chrome_debug") || strings.Contains(low, "connect_cdp") ||
+		strings.Contains(low, "cdp_") || strings.HasSuffix(low, "_cdp") || low == "cdp" {
+		return true
+	}
+	return false
+}
+
+func isAgyToolCallToolName(toolName string) bool {
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	if low == "" {
+		return false
+	}
+	if low == "call_mcp_tool" || strings.HasPrefix(low, "mcp__") {
+		return true
+	}
+	// Exclude built-in command, file, question, and URL tools from the generic
+	// MCP/extension "Allow calling this tool?" class.
+	if isAgyQuestionToolName(low) || isAgyCommandToolName(low) || isAgyFileEditToolName(low) || isAgyURLAccessToolName(low) || isAgyRemoteDebuggingToolName(low) {
+		return false
+	}
+	switch low {
+	case "read", "read_file", "view_file", "ls", "list_dir", "list_directory",
+		"grep", "grep_search", "code_search", "glob", "find_by_name",
+		"websearch", "search_web", "todowrite", "update_steps",
+		"agent", "invoke_subagent", "sendmessage", "send_message",
+		"croncreate", "schedule", "taskstop", "tasklist", "taskget",
+		"manage_task", "manage_subagents", "listmcpresources", "readmcpresource",
+		"list_resources", "read_resource":
+		return false
+	}
+	return true
+}
+
+func isAgyStrictEvidenceCategory(permCat string) bool {
+	switch permCat {
+	case "url_access", "tool_call", "remote_debugging":
 		return true
 	default:
 		return false
@@ -812,6 +1366,9 @@ func isAgyFileEditToolName(toolName string) bool {
 // call name is compatible with the ready dialog currently rendered on screen.
 func AgyToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 	if !rd.Ready || rd.Menu == nil {
+		return false
+	}
+	if IsAgyWorkspaceTrustDialog(rd) {
 		return false
 	}
 	name := strings.TrimSpace(toolName)
@@ -826,15 +1383,24 @@ func AgyToolCompatibleWithDialog(toolName string, rd DialogReadiness) bool {
 		if isAgyQuestionToolName(name) {
 			return false
 		}
-		_, permCat, _, _, _ := agyClassifySubject(rd.Menu.Subject, rd.Menu.Footer, rd.Menu, false)
+		_, permCat, _, _, _ := agyClassifySubject(agyMenuRawSubject(rd.Menu), rd.Menu.Footer, rd.Menu, false)
 		switch permCat {
 		case "command":
 			return isAgyCommandToolName(name)
 		case "file_edit":
 			return isAgyFileEditToolName(name)
-		case "file_access", "generic", "":
+		case "url_access":
+			return isAgyURLAccessToolName(name)
+		case "tool_call":
+			return isAgyToolCallToolName(name)
+		case "remote_debugging":
+			return isAgyRemoteDebuggingToolName(name)
+		case "file_access":
+			return isAgyFileAccessToolName(name)
+		case "generic", "":
 			return true
 		default:
+			// Includes "conflict" and any unknown category -> fail closed.
 			return false
 		}
 	default:
@@ -931,15 +1497,44 @@ func isAgyWriteInDigitAction(rd DialogReadiness, keys []string) bool {
 }
 
 type agyTrackedCall struct {
-	synthID  string
-	stepIdx  int
-	callIdx  int
-	rawName  string
-	toolName string
-	cmd      string
-	cwd      string
-	asks     []Ask
-	complete bool
+	synthID    string
+	stepIdx    int
+	callIdx    int
+	rawName    string
+	toolName   string
+	mcpServer  string
+	mcpTool    string
+	fileTarget string
+	cmd        string
+	cwd        string
+	asks       []Ask
+	complete   bool
+}
+
+func agyExtractCallTargets(tc agyToolCall, mappedName string) (mcpServer, mcpTool, fileTarget string) {
+	var args map[string]any
+	if len(tc.Args) == 0 || json.Unmarshal(tc.Args, &args) != nil || args == nil {
+		return "", "", ""
+	}
+	str := func(keys ...string) string {
+		return strings.TrimSpace(agyArgString(args, keys...))
+	}
+	if tc.Name == "call_mcp_tool" {
+		return str("ServerName", "server_name"), str("ToolName", "tool_name"), ""
+	}
+	switch mappedName {
+	case "Read", "Write", "Edit", "MultiEdit":
+		return "", "", str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path")
+	case "LS", "Grep", "Glob":
+		return "", "", str("SearchPath", "search_path", "SearchDirectory", "DirectoryPath", "Directory", "directory", "Path", "path")
+	}
+	switch strings.ToLower(strings.TrimSpace(tc.Name)) {
+	case "read_file", "view_file", "write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content":
+		return "", "", str("Path", "TargetFile", "FilePath", "AbsolutePath", "file_path", "path")
+	case "grep_search", "code_search", "grep", "find_by_name", "glob", "list_dir", "list_directory":
+		return "", "", str("SearchPath", "search_path", "SearchDirectory", "DirectoryPath", "Directory", "directory", "Path", "path")
+	}
+	return "", "", ""
 }
 
 // AgyCallScope derives a canonical session scope string from sid / logPath so
@@ -1044,17 +1639,25 @@ func parseAgyTranscriptPending(raw []byte, scope string) agyTranscriptPendingSta
 				st.pending = make([]agyTrackedCall, 0, len(r.ToolCalls))
 				for idx, tc := range r.ToolCalls {
 					tn, cmd, cwd, asks, complete := agyExtractPendingCall(tc)
-					synthID := agySynthesizeCallID(scope, stepIdx, idx, tc.Name, tn, cmd, asks)
+					mcpSrv, mcpTool, fileTarget := agyExtractCallTargets(tc, tn)
+					synthKey := tc.Name
+					if mcpSrv != "" || mcpTool != "" {
+						synthKey = tc.Name + "\x00" + mcpSrv + "\x00" + mcpTool
+					}
+					synthID := agySynthesizeCallID(scope, stepIdx, idx, synthKey, tn, cmd, asks)
 					st.pending = append(st.pending, agyTrackedCall{
-						synthID:  synthID,
-						stepIdx:  stepIdx,
-						callIdx:  idx,
-						rawName:  tc.Name,
-						toolName: tn,
-						cmd:      cmd,
-						cwd:      cwd,
-						asks:     asks,
-						complete: complete,
+						synthID:    synthID,
+						stepIdx:    stepIdx,
+						callIdx:    idx,
+						rawName:    tc.Name,
+						toolName:   tn,
+						mcpServer:  mcpSrv,
+						mcpTool:    mcpTool,
+						fileTarget: fileTarget,
+						cmd:        cmd,
+						cwd:        cwd,
+						asks:       asks,
+						complete:   complete,
 					})
 				}
 			}
@@ -1174,18 +1777,33 @@ func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths
 	cmdLabelIdx := -1
 	hasPermCmdHeader := false
 	hasPermFileHeader := false
-	for i, raw := range rawLines {
+	headerSkip := make([]bool, len(rawLines))
+	for i := 0; i < len(rawLines); i++ {
+		raw := rawLines[i]
 		unboxed := stripBoxBorders(raw)
 		t := strings.TrimSpace(unboxed)
 		if t == "" || IsDecorativeLine(raw) {
 			continue
 		}
 		isIndented := strings.HasPrefix(unboxed, "  ") || strings.HasPrefix(unboxed, "\t")
-		if !isIndented && agyPermCmdHeaderRe.MatchString(t) {
-			hasPermCmdHeader = true
-		}
-		if !isIndented && (agyPermEditHeaderRe.MatchString(t) || agyPermAccessHeaderRe.MatchString(t)) {
-			hasPermFileHeader = true
+		if !isIndented {
+			if cat, _, span, ok := MatchAgyDialogHeaderAt(rawLines, i); ok {
+				if cat == "command" {
+					hasPermCmdHeader = true
+				} else if cat == "file_edit" || cat == "file_access" {
+					hasPermFileHeader = true
+				}
+				if cat != "generic" {
+					for k := i; k < i+span && k < len(rawLines); k++ {
+						headerSkip[k] = true
+					}
+				}
+			}
+			if _, span, ok := agyMatchSecWarnAt(rawLines, i); ok {
+				for k := i; k < i+span && k < len(rawLines); k++ {
+					headerSkip[k] = true
+				}
+			}
 		}
 		if !isIndented && cmdLabelIdx < 0 && agyPreviewCmdLabelRe.MatchString(t) {
 			cmdLabelIdx = i
@@ -1211,10 +1829,19 @@ func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths
 			inMetaParagraph = false
 			continue
 		}
+		if headerSkip[i] {
+			inMetaParagraph = false
+			if cmdLabelIdx >= 0 && i > cmdLabelIdx {
+				inCmdSection = false
+			}
+			continue
+		}
 		isIndented := strings.HasPrefix(unboxed, "  ") || strings.HasPrefix(unboxed, "\t")
 		if isCmdDialog && cmdLabelIdx >= 0 && i > cmdLabelIdx && inCmdSection {
 			if !isIndented && (agyPermCmdHeaderRe.MatchString(t) || agyPermGenericHeaderRe.MatchString(t) ||
 				agyPermEditHeaderRe.MatchString(t) || agyPermAccessHeaderRe.MatchString(t) ||
+				agyPermURLAccessHeaderRe.MatchString(t) || agyPermToolCallHeaderRe.MatchString(t) ||
+				agyPermRemoteDebugHeaderRe.MatchString(t) ||
 				agySecSandboxSafeRe.MatchString(t) || agySecOutsideWsRe.MatchString(t)) {
 				inMetaParagraph = false
 				inCmdSection = false
@@ -1469,10 +2096,10 @@ func agySinglePathMatchesCandidate(cp, rawHint string, strict bool) bool {
 
 func agyFilePathMatchesCandidate(explicitPaths, loosePaths []string, candPath string, strict bool) bool {
 	cp := normalizePatchMatchPath(candPath)
-	if cp == "" {
-		return !strict
-	}
 	if len(explicitPaths) > 0 {
+		if cp == "" {
+			return false
+		}
 		matchedAny := false
 		for _, rawHint := range explicitPaths {
 			if strings.TrimSpace(rawHint) == "" {
@@ -1483,9 +2110,9 @@ func agyFilePathMatchesCandidate(explicitPaths, loosePaths []string, candPath st
 			}
 			matchedAny = true
 		}
-		if matchedAny {
-			return true
-		}
+		return matchedAny
+	}
+	if cp == "" {
 		return !strict
 	}
 	if len(loosePaths) == 0 {
@@ -1499,16 +2126,751 @@ func agyFilePathMatchesCandidate(explicitPaths, loosePaths []string, candPath st
 	return false
 }
 
+func agyStripSubjectHeaders(subject string) []string {
+	rawLines := strings.Split(subject, "\n")
+	skip := make([]bool, len(rawLines))
+	for i := 0; i < len(rawLines); i++ {
+		if cat, _, span, ok := MatchAgyDialogHeaderAt(rawLines, i); ok && cat != "generic" {
+			for k := i; k < i+span && k < len(rawLines); k++ {
+				skip[k] = true
+			}
+		}
+		if _, span, ok := agyMatchSecWarnAt(rawLines, i); ok {
+			for k := i; k < i+span && k < len(rawLines); k++ {
+				skip[k] = true
+			}
+		}
+	}
+	var out []string
+	for i, raw := range rawLines {
+		if skip[i] || IsDecorativeLine(raw) {
+			continue
+		}
+		t := strings.TrimSpace(stripBoxBorders(raw))
+		if t == "" {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+type agyParsedURL struct {
+	scheme          string // lowercased scheme ("http", "https", "ws", "wss") or ""
+	hasScheme       bool
+	host            string // lowercased hostname (IPv6 brackets stripped)
+	port            string // effective port (explicit or 80/443 default when hasScheme)
+	explicitPort    string // explicit port in raw input, if any
+	path            string // case-sensitive EscapedPath ("" normalized to "/")
+	hasExplicitPath bool   // true when non-empty path (including "/" after host) was present
+	hadSlashAfter   bool   // true when "/" appeared after host[:port] in raw input
+	rawQuery        string // case-sensitive RawQuery
+	hasQuery        bool
+	truncated       bool // true when input explicitly ended in "..." or "…"
+}
+
+var agyURLFieldPrefixRe = regexp.MustCompile(`(?i)^(?:url|uri|endpoint|target|address|host)\s*:\s*`)
+
+func agyDefaultPortForScheme(scheme string) string {
+	switch strings.ToLower(scheme) {
+	case "http", "ws":
+		return "80"
+	case "https", "wss":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func agyIsValidBareHostname(h string) bool {
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return true
+	}
+	if !strings.Contains(h, ".") {
+		return false
+	}
+	hasAlpha := false
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if lbl == "" || strings.HasPrefix(lbl, "-") || strings.HasSuffix(lbl, "-") {
+			return false
+		}
+		for _, r := range lbl {
+			if r >= 'a' && r <= 'z' {
+				hasAlpha = true
+			} else if (r >= '0' && r <= '9') || r == '-' {
+				// ok
+			} else {
+				return false
+			}
+		}
+	}
+	return hasAlpha
+}
+
+func agyBalancedDelim(s string, open, close byte) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func agyStripOuterURLWrappers(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// Strip ONLY outer paired wrappers ("...", '...', `...`, (...), [...], <...>).
+	// Never strip one-sided leading delimiters or trailing characters such as
+	// ',', ';', '.', '!', '?', ')', ']', '>', '"', '\'', or '`' that may be part
+	// of a distinct URL path or query string.
+	for len(s) >= 2 {
+		first, last := s[0], s[len(s)-1]
+		switch {
+		case (first == '"' && last == '"') ||
+			(first == '\'' && last == '\'') ||
+			(first == '`' && last == '`'):
+			s = s[1 : len(s)-1]
+		case first == '(' && last == ')' && agyBalancedDelim(s[1:len(s)-1], '(', ')'):
+			s = s[1 : len(s)-1]
+		case first == '[' && last == ']' && agyBalancedDelim(s[1:len(s)-1], '[', ']'):
+			s = s[1 : len(s)-1]
+		case first == '<' && last == '>' && agyBalancedDelim(s[1:len(s)-1], '<', '>'):
+			s = s[1 : len(s)-1]
+		default:
+			return strings.TrimSpace(s)
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func agyParseStructuredURL(raw string, allowEllipsis bool) (agyParsedURL, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return agyParsedURL{}, false
+	}
+	if allowEllipsis {
+		s = agyStripOuterURLWrappers(s)
+		if s == "" {
+			return agyParsedURL{}, false
+		}
+	}
+	// Strip leading "URL:" / "Endpoint:" / "Target:" when glued to the token.
+	if allowEllipsis {
+		if loc := agyURLFieldPrefixRe.FindStringIndex(s); loc != nil {
+			rest := agyStripOuterURLWrappers(s[loc[1]:])
+			if rest != "" {
+				s = rest
+			}
+		}
+	}
+	truncated := false
+	if allowEllipsis {
+		if strings.HasSuffix(s, "...") {
+			if prefix := strings.TrimSuffix(s, "..."); utf8.RuneCountInString(prefix) >= 36 {
+				truncated = true
+				s = prefix
+			}
+		} else if strings.HasSuffix(s, "…") {
+			if prefix := strings.TrimSuffix(s, "…"); utf8.RuneCountInString(prefix) >= 36 {
+				truncated = true
+				s = prefix
+			}
+		}
+	}
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return agyParsedURL{}, false
+	}
+	hasScheme := strings.Contains(s, "://")
+	parseInput := s
+	if !hasScheme {
+		// Reject filesystem paths and tokens starting with / or . or ~.
+		if strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
+			return agyParsedURL{}, false
+		}
+		parseInput = "http://" + s
+	}
+	u, err := url.Parse(parseInput)
+	if err != nil || u.Host == "" || u.User != nil {
+		return agyParsedURL{}, false
+	}
+	scheme := ""
+	if hasScheme {
+		scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+		switch scheme {
+		case "http", "https", "ws", "wss":
+		default:
+			return agyParsedURL{}, false
+		}
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return agyParsedURL{}, false
+	}
+	if !hasScheme && !agyIsValidBareHostname(host) {
+		return agyParsedURL{}, false
+	}
+	expPort := strings.TrimSpace(u.Port())
+	if expPort != "" {
+		if pn, perr := strconv.Atoi(expPort); perr != nil || pn <= 0 || pn > 65535 {
+			return agyParsedURL{}, false
+		}
+	}
+	effPort := expPort
+	if effPort == "" && hasScheme {
+		effPort = agyDefaultPortForScheme(scheme)
+	}
+	afterAuth := s
+	if hasScheme {
+		if idx := strings.Index(afterAuth, "://"); idx >= 0 {
+			afterAuth = afterAuth[idx+3:]
+		}
+	}
+	hadSlash := strings.Contains(afterAuth, "/")
+	rawPath := u.EscapedPath()
+	hasExplicitPath := rawPath != ""
+	normPath := rawPath
+	if normPath == "" {
+		normPath = "/"
+	}
+	return agyParsedURL{
+		scheme:          scheme,
+		hasScheme:       hasScheme,
+		host:            host,
+		port:            effPort,
+		explicitPort:    expPort,
+		path:            normPath,
+		hasExplicitPath: hasExplicitPath,
+		hadSlashAfter:   hadSlash,
+		rawQuery:        u.RawQuery,
+		hasQuery:        u.ForceQuery || u.RawQuery != "",
+		truncated:       truncated,
+	}, true
+}
+
+func agyMatchStructuredURL(cand, scr agyParsedURL, allowBareHostPortOnly bool) bool {
+	if scr.host != cand.host {
+		return false
+	}
+	if scr.hasScheme && cand.hasScheme && scr.scheme != cand.scheme {
+		return false
+	}
+	// Effective port comparison: default ports (80/443) normalize cleanly when
+	// both sides have schemes, and explicit non-default ports are strictly enforced.
+	switch {
+	case scr.hasScheme && cand.hasScheme:
+		if scr.port != cand.port {
+			return false
+		}
+	case scr.explicitPort != "":
+		if cand.port != "" {
+			if scr.explicitPort != cand.port {
+				return false
+			}
+		} else if cand.explicitPort != scr.explicitPort {
+			return false
+		}
+	default:
+		// Bare host preview without explicit port: candidate must NOT carry a
+		// non-default explicit port.
+		if cand.explicitPort != "" {
+			defPort := agyDefaultPortForScheme(cand.scheme)
+			if defPort == "" || cand.explicitPort != defPort {
+				return false
+			}
+		}
+	}
+
+	// For remote_debugging, allow a bare "host:port" summary without scheme,
+	// path, or query to match a candidate like "http://127.0.0.1:9222/json"
+	// once exact host + port match is already verified above.
+	if allowBareHostPortOnly && !scr.hasScheme && !scr.hasExplicitPath && !scr.hasQuery && scr.explicitPort != "" {
+		return !scr.truncated
+	}
+
+	if !scr.truncated {
+		if scr.path != cand.path {
+			return false
+		}
+		if scr.hasQuery != cand.hasQuery || scr.rawQuery != cand.rawQuery {
+			return false
+		}
+		return true
+	}
+
+	// Controlled narrow-pane ellipsis truncation: host + effective port MUST
+	// already be complete and closed by "/" (never accept "https://example.org..."
+	// which could have truncated "example.org.evil.com").
+	if !scr.hadSlashAfter {
+		return false
+	}
+	if scr.hasQuery {
+		if scr.path != cand.path {
+			return false
+		}
+		return cand.hasQuery && strings.HasPrefix(cand.rawQuery, scr.rawQuery)
+	}
+	return strings.HasPrefix(cand.path, scr.path)
+}
+
+func agyRejoinWrappedURLBodyLines(bodyLines []string) []string {
+	var joined []string
+	for _, l := range bodyLines {
+		if len(joined) > 0 {
+			prev := joined[len(joined)-1]
+			isLabel := agyURLFieldPrefixRe.MatchString(l) || agyPreviewServerLabelRe.MatchString(l) || agyPreviewToolLabelRe.MatchString(l)
+			if agyPreviewURLRe.MatchString(prev) && !strings.ContainsAny(l, " \t") && !isLabel &&
+				(!strings.Contains(l, ":") || strings.HasPrefix(l, ":")) {
+				joined[len(joined)-1] = prev + l
+				continue
+			}
+		}
+		joined = append(joined, l)
+	}
+	return joined
+}
+
+var agyAllowFetchingURLTitleRe = regexp.MustCompile("(?i)^(?:[🔓⚠]\\x{fe0f}?\\s*)?allow\\s+fetching\\s+[\"'`(\\[<]*(?:https?|wss?)://\\S+\\?$")
+
+// agyExtractScreenURLs extracts all structured full URLs and bare host/endpoint
+// tokens from screen body lines using strict whitespace/delimiter boundaries so
+// "127.0.0.1:9222" can never substring-match "127.0.0.10:9222".
+func agyExtractScreenURLs(bodyLines []string, requirePortForBare bool) (fullURLs, bareURLs []agyParsedURL) {
+	joined := agyRejoinWrappedURLBodyLines(bodyLines)
+	for _, line := range joined {
+		trimmedLine := strings.TrimSpace(line)
+		if agyAllowFetchingURLTitleRe.MatchString(trimmedLine) {
+			trimmedLine = strings.TrimSuffix(trimmedLine, "?")
+		}
+		for _, field := range strings.Fields(trimmedLine) {
+			u, ok := agyParseStructuredURL(field, true)
+			if !ok {
+				continue
+			}
+			if u.hasScheme {
+				fullURLs = append(fullURLs, u)
+			} else {
+				if requirePortForBare && u.explicitPort == "" {
+					continue
+				}
+				// Require either explicit port or explicit path (or bare domain token)
+				// so prose words with trailing periods never parse as hosts.
+				if u.explicitPort != "" || u.hasExplicitPath || strings.Contains(u.host, ".") {
+					bareURLs = append(bareURLs, u)
+				}
+			}
+		}
+	}
+	return fullURLs, bareURLs
+}
+
+// agyURLAccessMatchesPreview verifies positive structured URL evidence on
+// screen for "Allow access to this URL?" dialogs: scheme, host, effective port,
+// case-sensitive path, and visible query parameters are strictly compared.
+// Missing, truncated-host, or contradictory URL previews fail closed even for a
+// single pending candidate.
+func agyURLAccessMatchesPreview(subject, candURL string) bool {
+	cand, ok := agyParseStructuredURL(candURL, false)
+	if !ok {
+		return false
+	}
+	bodyLines := agyStripSubjectHeaders(subject)
+	if len(bodyLines) == 0 {
+		return false
+	}
+	fullURLs, bareURLs := agyExtractScreenURLs(bodyLines, false)
+	if len(fullURLs) > 0 {
+		for _, scr := range fullURLs {
+			if !agyMatchStructuredURL(cand, scr, false) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(bareURLs) == 0 {
+		return false
+	}
+	for _, scr := range bareURLs {
+		if !agyMatchStructuredURL(cand, scr, false) {
+			return false
+		}
+	}
+	return true
+}
+
+func agyCanonIdent(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.Trim(s, "\"'`()[]<>,;:!?")
+	return strings.TrimSpace(s)
+}
+
+// agyExactIdent preserves original case and leading/trailing underscores for
+// MCP server and tool identifier binding (P0-3).
+func agyExactIdent(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.Trim(s, "\"'`()[]<>,;:!?")
+	return strings.TrimSpace(s)
+}
+
+func agyIsGenericMCPWrapper(name string) bool {
+	switch agyCanonIdent(name) {
+	case "call_mcp_tool", "callmcptool":
+		return true
+	default:
+		return false
+	}
+}
+
+func agyIsIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+// agyContainsWholeIdent reports whether ident appears as a complete, exact-case
+// identifier token (preserving leading/trailing underscores and never matching
+// as a prefix/substring of a longer identifier such as "notion-dev" or inside
+// a composite "mcp__server__tool__suffix" token) inside text.
+func agyContainsWholeIdent(text, ident string) bool {
+	id := agyExactIdent(ident)
+	if id == "" {
+		return false
+	}
+	for off := 0; off < len(text); {
+		idx := strings.Index(text[off:], id)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(id)
+		leftOK := start == 0 || !agyIsIdentChar(text[start-1])
+		rightOK := end == len(text) || !agyIsIdentChar(text[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+	return false
+}
+
+// agyExtractUnlabelledMCPTokens extracts all standalone "mcp__<server>__<tool>"
+// identifier tokens from line, splitting at the first "__" after "mcp__" so
+// the tool part preserves any remaining "__" segments (e.g. "search_pages__list").
+func agyExtractUnlabelledMCPTokens(line string) [][2]string {
+	var pairs [][2]string
+	n := len(line)
+	for i := 0; i < n; {
+		if !agyIsIdentChar(line[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < n && agyIsIdentChar(line[i]) {
+			i++
+		}
+		tok := line[start:i]
+		if !strings.HasPrefix(tok, "mcp__") {
+			continue
+		}
+		rest := strings.TrimPrefix(tok, "mcp__")
+		if idx := strings.Index(rest, "__"); idx > 0 && idx+2 < len(rest) {
+			pairs = append(pairs, [2]string{rest[:idx], rest[idx+2:]})
+		}
+	}
+	return pairs
+}
+
+func agySplitCompositeToolLabel(raw string) (srv, tool string) {
+	s := agyExactIdent(raw)
+	if s == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(s, "mcp__") {
+		rest := strings.TrimPrefix(s, "mcp__")
+		if idx := strings.Index(rest, "__"); idx > 0 {
+			return rest[:idx], rest[idx+2:]
+		}
+		return "", rest
+	}
+	if idx := strings.IndexAny(s, "/:"); idx > 0 && idx+1 < len(s) {
+		return agyExactIdent(s[:idx]), agyExactIdent(s[idx+1:])
+	}
+	return "", s
+}
+
+var agyCompositeToolTokenRe = regexp.MustCompile(`^([A-Za-z0-9_.-]+)[/:]([A-Za-z0-9_.-]+)$`)
+
+// agyToolCallMatchesPreview verifies positive exact-case, underscore-preserving
+// server and tool identifier evidence on screen for "Allow calling this tool?"
+// dialogs.
+//   - Server and tool names are matched strictly with original case, leading/
+//     trailing underscores, and separators preserved ("notion/_search_pages" !=
+//     "notion/search_pages", "Notion" != "notion", "Search_Pages" != "search_pages").
+//   - Unlabelled "server/tool" pairs on screen MUST match as a single pair
+//     (never allowing "notion/update_pages" + "Source: search_pages" to stitch
+//     together "notion/search_pages").
+//   - The generic wrapper name "call_mcp_tool" is NEVER accepted as positive
+//     tool-target evidence.
+func agyToolCallMatchesPreview(subject string, cand agyTrackedCall) bool {
+	bodyLines := agyStripSubjectHeaders(subject)
+	if len(bodyLines) == 0 {
+		return false
+	}
+	var wantServer, wantTool string
+	if cand.mcpServer != "" || cand.mcpTool != "" {
+		wantServer = agyExactIdent(cand.mcpServer)
+		wantTool = agyExactIdent(cand.mcpTool)
+	} else {
+		exactTool := agyExactIdent(cand.toolName)
+		if strings.HasPrefix(exactTool, "mcp__") {
+			rest := strings.TrimPrefix(exactTool, "mcp__")
+			if idx := strings.Index(rest, "__"); idx > 0 {
+				wantServer = rest[:idx]
+				wantTool = rest[idx+2:]
+			} else {
+				wantTool = rest
+			}
+		} else if idx := strings.Index(exactTool, "/"); idx > 0 && idx+1 < len(exactTool) {
+			wantServer = agyExactIdent(exactTool[:idx])
+			wantTool = agyExactIdent(exactTool[idx+1:])
+		} else {
+			wantTool = exactTool
+		}
+	}
+	wantRaw := agyExactIdent(cand.rawName)
+	if wantTool == "" || agyIsGenericMCPWrapper(wantTool) {
+		if wantRaw != "" && !agyIsGenericMCPWrapper(wantRaw) {
+			wantTool = wantRaw
+		} else {
+			return false
+		}
+	}
+	if len(wantTool) < 2 {
+		return false
+	}
+
+	toolMatched := false
+	serverMatched := wantServer == ""
+	sawExplicitTool := false
+	sawExplicitServer := false
+
+	for _, l := range bodyLines {
+		if m := agyPreviewServerLabelRe.FindStringSubmatch(l); m != nil {
+			sawExplicitServer = true
+			gotSrv := agyExactIdent(m[1])
+			if wantServer != "" {
+				if gotSrv != wantServer {
+					return false
+				}
+				serverMatched = true
+			} else if gotSrv == "" {
+				return false
+			}
+		}
+		if m := agyPreviewToolLabelRe.FindStringSubmatch(l); m != nil {
+			sawExplicitTool = true
+			gotSrv, gotTool := agySplitCompositeToolLabel(m[1])
+			if gotTool == "" || agyIsGenericMCPWrapper(gotTool) {
+				return false
+			}
+			if gotSrv != "" {
+				if wantServer == "" || gotSrv != wantServer {
+					return false
+				}
+				serverMatched = true
+			}
+			if gotTool == wantTool || (wantRaw != "" && !agyIsGenericMCPWrapper(wantRaw) && gotTool == wantRaw) {
+				toolMatched = true
+			} else {
+				return false
+			}
+		}
+	}
+
+	// Enforce paired matching for any unlabelled "server/tool", "server:tool",
+	// or "mcp__<server>__<tool>" composite tokens on non-label lines: a
+	// mismatched pair rejects immediately, and presence of any unlabelled
+	// composite pair forbids falling back to whole-body scattered-word stitching.
+	sawCompositePair := false
+	fullBody := strings.Join(bodyLines, "\n")
+	matchWantTool := func(tTok string) bool {
+		return tTok == wantTool || (wantRaw != "" && !agyIsGenericMCPWrapper(wantRaw) && tTok == wantRaw)
+	}
+	checkCompositePair := func(sTok, tTok string) bool {
+		if sTok == "" || tTok == "" {
+			return true
+		}
+		sawCompositePair = true
+		if wantServer != "" {
+			if sTok != wantServer || !matchWantTool(tTok) {
+				return false
+			}
+			serverMatched = true
+			toolMatched = true
+			return true
+		}
+		if !matchWantTool(tTok) {
+			return false
+		}
+		toolMatched = true
+		return true
+	}
+
+	for _, l := range bodyLines {
+		if agyPreviewServerLabelRe.MatchString(l) || agyPreviewToolLabelRe.MatchString(l) {
+			continue
+		}
+		for _, field := range strings.Fields(l) {
+			mcpPairs := agyExtractUnlabelledMCPTokens(field)
+			if len(mcpPairs) > 0 {
+				for _, pair := range mcpPairs {
+					if !checkCompositePair(pair[0], pair[1]) {
+						return false
+					}
+				}
+				continue
+			}
+			if strings.Contains(field, "://") {
+				continue
+			}
+			tok := agyExactIdent(field)
+			if m := agyCompositeToolTokenRe.FindStringSubmatch(tok); m != nil {
+				sTok := agyExactIdent(m[1])
+				tTok := agyExactIdent(m[2])
+				if !checkCompositePair(sTok, tTok) {
+					return false
+				}
+			}
+		}
+	}
+
+	if sawCompositePair {
+		return toolMatched && serverMatched
+	}
+	if !sawExplicitTool && !toolMatched {
+		if agyContainsWholeIdent(fullBody, wantTool) {
+			toolMatched = true
+		} else if wantRaw != "" && !agyIsGenericMCPWrapper(wantRaw) && agyContainsWholeIdent(fullBody, wantRaw) {
+			toolMatched = true
+		}
+	}
+	if !sawExplicitServer && !serverMatched && wantServer != "" {
+		if agyContainsWholeIdent(fullBody, wantServer) {
+			serverMatched = true
+		}
+	}
+	return toolMatched && serverMatched
+}
+
+// agyRemoteDebuggingMatchesPreview verifies positive structured endpoint/port
+// evidence on screen for "Allow remote debugging?" dialogs. Bare endpoints such
+// as "127.0.0.1:9222" are parsed with strict token boundaries so
+// "127.0.0.10:9222" is strictly rejected.
+func agyRemoteDebuggingMatchesPreview(subject string, cand agyTrackedCall) bool {
+	bodyLines := agyStripSubjectHeaders(subject)
+	if len(bodyLines) == 0 {
+		return false
+	}
+	fullText := strings.Join(bodyLines, "\n")
+
+	// Extract expected ports from candidate command.
+	candPorts := map[string]bool{}
+	for _, m := range agyPreviewPortRe.FindAllStringSubmatch(cand.cmd, -1) {
+		candPorts[m[1]] = true
+	}
+	screenPorts := map[string]bool{}
+	for _, m := range agyPreviewPortRe.FindAllStringSubmatch(fullText, -1) {
+		screenPorts[m[1]] = true
+	}
+	if len(candPorts) > 0 && len(screenPorts) > 0 {
+		for sp := range screenPorts {
+			if !candPorts[sp] {
+				return false
+			}
+		}
+	}
+
+	// If candidate specifies a structured URL or host:port endpoint, require
+	// exact structured endpoint match (no substring matching on host/IP!).
+	if candURL, ok := agyParseStructuredURL(cand.cmd, false); ok {
+		fullURLs, bareURLs := agyExtractScreenURLs(bodyLines, true)
+		allEndpoints := make([]agyParsedURL, 0, len(fullURLs)+len(bareURLs))
+		allEndpoints = append(allEndpoints, fullURLs...)
+		allEndpoints = append(allEndpoints, bareURLs...)
+		if len(allEndpoints) == 0 {
+			return false
+		}
+		for _, scr := range allEndpoints {
+			if !agyMatchStructuredURL(candURL, scr, true) {
+				return false
+			}
+		}
+		return true
+	}
+
+	if len(candPorts) > 0 {
+		for cp := range candPorts {
+			if screenPorts[cp] {
+				return true
+			}
+		}
+		return false
+	}
+	// Fallback when candidate has a non-URL target string (must match positively).
+	if strings.TrimSpace(cand.cmd) != "" && agyTextMatchesCandidatePreview(strings.Join(bodyLines, " "), cand.cmd, true) {
+		return true
+	}
+	return false
+}
+
+func agyFileCandidatePaths(cand agyTrackedCall) []string {
+	if p := strings.TrimSpace(cand.fileTarget); p != "" {
+		return []string{p}
+	}
+	if isAgyFileAccessToolName(cand.toolName) {
+		return nil
+	}
+	if p := strings.TrimSpace(cand.cmd); p != "" {
+		return []string{p}
+	}
+	return nil
+}
+
 // agyCallMatchesScreenPreview checks whether cand is consistent with the
 // visible dialog preview on rd. When strict is true (multi-pending
-// disambiguation), a concrete, non-empty preview match is required.
+// disambiguation or strict-evidence permission categories), a concrete,
+// non-empty positive preview match is required.
 func agyCallMatchesScreenPreview(cand agyTrackedCall, rd DialogReadiness, strict bool) bool {
 	if !rd.Ready || rd.Menu == nil {
 		return false
 	}
-	subj := rd.Menu.agyRawSubject
-	if subj == "" {
-		subj = rd.Menu.Subject
+	if IsAgyWorkspaceTrustDialog(rd) {
+		return false
+	}
+	subj := agyMenuRawSubject(rd.Menu)
+	_, permCat, _, _, _ := agyClassifySubject(subj, rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
+	switch permCat {
+	case "conflict":
+		return false
+	case "url_access":
+		return agyURLAccessMatchesPreview(subj, cand.cmd)
+	case "tool_call":
+		return agyToolCallMatchesPreview(subj, cand)
+	case "remote_debugging":
+		return agyRemoteDebuggingMatchesPreview(subj, cand)
 	}
 	cmdLines, explicitPaths, loosePaths, qLines, hasCmdLabel := agySubjectPreviewLines(subj)
 	switch {
@@ -1534,18 +2896,57 @@ func agyCallMatchesScreenPreview(cand agyTrackedCall, rd DialogReadiness, strict
 		return false
 
 	case isAgyCommandToolName(cand.toolName):
+		// If the screen shows explicit File:/Directory:/Path: lines with no
+		// command preview lines, NEVER pass via empty-preview !strict fallback.
+		if len(explicitPaths) > 0 && len(cmdLines) == 0 {
+			return false
+		}
 		return agyCommandMatchesScreenPreview(cmdLines, hasCmdLabel, rd.Menu.Subject, cand.cmd, strict)
 
-	case isAgyFileEditToolName(cand.toolName) || strings.EqualFold(cand.toolName, "Read") || strings.EqualFold(cand.toolName, "read_file"):
-		if len(explicitPaths) > 0 || len(loosePaths) > 0 {
-			return agyFilePathMatchesCandidate(explicitPaths, loosePaths, cand.cmd, strict)
+	case isAgyFileAccessToolName(cand.toolName):
+		candPaths := agyFileCandidatePaths(cand)
+		if len(explicitPaths) > 0 {
+			if len(candPaths) == 0 {
+				return false
+			}
+			for _, cp := range candPaths {
+				if agyFilePathMatchesCandidate(explicitPaths, nil, cp, strict) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(loosePaths) > 0 {
+			for _, cp := range candPaths {
+				if agyFilePathMatchesCandidate(nil, loosePaths, cp, strict) {
+					return true
+				}
+			}
+			return false
 		}
 		if len(cmdLines) > 0 {
-			return agyTextMatchesCandidatePreview(strings.Join(cmdLines, " "), cand.cmd, strict)
+			for _, cp := range candPaths {
+				if agyTextMatchesCandidatePreview(strings.Join(cmdLines, " "), cp, strict) {
+					return true
+				}
+			}
+			return false
 		}
 		return !strict
 
 	default:
+		if len(explicitPaths) > 0 {
+			candPaths := agyFileCandidatePaths(cand)
+			if len(candPaths) == 0 {
+				return false
+			}
+			for _, cp := range candPaths {
+				if agyFilePathMatchesCandidate(explicitPaths, nil, cp, strict) {
+					return true
+				}
+			}
+			return false
+		}
 		if len(cmdLines) == 0 {
 			return !strict
 		}
@@ -1568,16 +2969,22 @@ func ResolveAgyCallV2(raw []byte, rawScreen string) (AgyInstanceMatch, DialogRea
 // call_id for a ready Antigravity CLI dialog from transcript_full.jsonl tail bytes.
 //
 // Fail-closed contract:
-//   - Non-ready dialog or non-tool dialog -> InstanceNotFound.
+//   - Non-ready dialog, WorkspaceTrustModel, or non-tool dialog -> InstanceNotFound.
 //   - Malformed JSONL after PLANNER_RESPONSE -> InstanceNotFound.
 //   - Single pending call: must be complete, compatible with dialog kind/category,
-//     and non-contradicting with any visible screen preview -> InstanceOK.
+//     and non-contradicting with any visible screen preview (and for url_access /
+//     tool_call / remote_debugging, or whenever explicit paths are extracted,
+//     MUST have positive preview evidence) -> InstanceOK.
 //   - Multiple pending calls: binds ONLY when strictly 1 compatible complete
 //     candidate positively and uniquely matches the concrete screen preview;
 //     otherwise fails closed with InstanceAmbiguous and returns Candidates.
 func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMatch, DialogReadiness) {
 	rd := CheckDialogReady("agy", rawScreen)
 	if !rd.Ready {
+		return AgyInstanceMatch{Status: InstanceNotFound}, rd
+	}
+	_, trimmed := agyRawAndTrimmedLines(rawScreen)
+	if IsAgyWorkspaceTrustDialog(rd) || IsAgyWorkspaceTrustScreen(trimmed) {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
 	dk := classifyAgyDialogKind(rd)
@@ -1588,12 +2995,17 @@ func ResolveAgyCallV2Scoped(raw []byte, scope, rawScreen string) (AgyInstanceMat
 	if st.sawMalBad || len(st.pending) == 0 {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
+	_, permCat, _, _, _ := agyClassifySubject(agyMenuRawSubject(rd.Menu), rd.Menu.Footer, rd.Menu, rd.AgyWriteInActive)
+	if permCat == "conflict" {
+		return AgyInstanceMatch{Status: InstanceNotFound}, rd
+	}
 	if len(st.pending) == 1 {
 		cand := st.pending[0]
 		if !cand.complete || !AgyToolCompatibleWithDialog(cand.toolName, rd) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}
-		if !agyCallMatchesScreenPreview(cand, rd, false) {
+		strictSingle := isAgyStrictEvidenceCategory(permCat)
+		if !agyCallMatchesScreenPreview(cand, rd, strictSingle) {
 			return AgyInstanceMatch{Status: InstanceNotFound}, rd
 		}
 		return AgyInstanceMatch{
@@ -1665,6 +3077,10 @@ func VerifyAgyCallPendingV2(raw []byte, wantCallID, rawScreen string) (AgyInstan
 func VerifyAgyCallPendingV2Scoped(raw []byte, scope, wantCallID, rawScreen string) (AgyInstanceMatch, DialogReadiness) {
 	rd := CheckDialogReady("agy", rawScreen)
 	if wantCallID == "" {
+		return AgyInstanceMatch{Status: InstanceNotFound}, rd
+	}
+	_, trimmed := agyRawAndTrimmedLines(rawScreen)
+	if IsAgyWorkspaceTrustDialog(rd) || IsAgyWorkspaceTrustScreen(trimmed) {
 		return AgyInstanceMatch{Status: InstanceNotFound}, rd
 	}
 	st := parseAgyTranscriptPending(raw, scope)

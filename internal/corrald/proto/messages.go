@@ -183,11 +183,18 @@ const (
 	// as the canonical "?" virtual box and atomically dismisses it with '0'
 	// before pasting or switching mode.
 	FeatureAgySurveyRecover = "agy_survey_recover"
+	// FeatureAgyClassfixV3 indicates the daemon implements the agy 1.6.1
+	// class-level fixes: 36–58 col wrapped auxiliary header and expanded
+	// attachment parsing, non-empty folded-draft/attachment box semantics,
+	// strict 14-line validated active footers, 3 new approval + subagent/btw
+	// exclusions, astop interrupt gate, aescp panel-Esc gate, abox Enter '>'
+	// guard, and safe alt+m fallback.
+	FeatureAgyClassfixV3 = "agy_classfix_v3"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyRecover}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyRecover, FeatureAgyClassfixV3}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

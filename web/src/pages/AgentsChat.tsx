@@ -84,7 +84,7 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { camesAfter, containedInMessage, isCommand, matchesUntimedQueueText, pairSent, queueRows, recentUserEntrySlice, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { isCommand, matchMergedSent, matchesUntimedQueueText, pairSent, queueRows, recentUserEntrySlice, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
@@ -326,7 +326,34 @@ const PASTE_LINES = 12
 const standalone = window.matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true
 // A finished one not seen yet whose turn ended on an API error (a rate
 // limit, the server's error): told apart from one that finished well.
-const failedOf = (r: AgentRow, st: AgentStatus) => rowFailedOf(r, st)
+const failedOf = (r: AgentRow, st: AgentStatus, trailingTrouble?: string) =>
+  rowFailedOf(r, st) ||
+  ((!r.lost && !r.reconnecting && r.bg !== 'stale' && (st === 'done' || st === 'idle') && trailingTrouble) || undefined)
+
+function trailingTroubleOf(entries: ConvoEntry[] | undefined): string | undefined {
+  if (!entries || entries.length === 0) return undefined
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    if (e.gone || e.parts.length === 0) continue
+    if (e.role === 'user') return undefined
+    for (let j = e.parts.length - 1; j >= 0; j--) {
+      const p = e.parts[j]
+      if (p.kind === 'trouble' && p.trouble) {
+        switch (p.trouble.kind) {
+          case 'limit':
+            return 'rate_limit'
+          case 'api':
+            return 'server_error'
+          default:
+            return p.trouble.kind
+        }
+      }
+      if (p.kind === 'text' && p.text?.trim()) return undefined
+    }
+    if (e.role === 'assistant') return undefined
+  }
+  return undefined
+}
 // Someone at the window: it has the focus, and was touched — a key, the
 // pointer, a scroll — in the last minute. A finished agent shown on a screen
 // nobody is at is not looked at (workbench 11-23: a page left open on a
@@ -4919,6 +4946,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     })
     const tasks = bgTasks.tasks
     const logBound = !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
+    const trailingTrouble = logBound ? trailingTroubleOf(convo.entries) : undefined
     const interrupted =
       !rowUnavailable &&
       !reconciled.bg &&
@@ -4927,7 +4955,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       (!!row.a.interrupted || (logBound && convoEndedInterrupted))
     const viewStatus = interrupted && reconciled.viewStatus === 'done' ? 'idle' : reconciled.viewStatus
     const cmds = liveRowCmds(tasks, { rawCmds: cmdsOf(row) ?? tmuxFallbackCmds, endedCmds: liveConvoEndedCmds, turnOver: reconciled.sideStatus === 'done' || reconciled.sideStatus === 'idle', blocked: reconciled.sideStatus === 'blocked', lost: rowUnavailable })
-    const failed = failedOf(row, viewStatus) || (exitedAgentsOn && reconciled.exitAbnormal ? (row.a.failed || 'exit_unknown') : undefined)
+    const failed = failedOf(row, viewStatus, !interrupted ? trailingTrouble : undefined) || (exitedAgentsOn && reconciled.exitAbnormal ? (row.a.failed || 'exit_unknown') : undefined)
     const exitUnknown = exitedAgentsOn && !!reconciled.exited && !reconciled.exitAbnormal && row.a.exit_code === undefined && !row.a.exit_signal
     return { hostId: cur.s.host_id, where, cwd: row.a.cwd, title, status: viewStatus, lost: row.lost, reconnecting: row.reconnecting || sessReconnecting, interrupted, exited: reconciled.exited, exitAbnormal: reconciled.exitAbnormal, exitUnknown: exitUnknown || undefined, exitUnknownReason: exitUnknown ? row.a.exit_unknown_reason : undefined, exitCode: exitedAgentsOn ? row.a.exit_code : undefined, exitSignal: exitedAgentsOn ? row.a.exit_signal : undefined, since: reconciled.since, bg: reconciled.bg, bgN: rowUnavailable ? undefined : row.a.bg_n, failed, dialog: reconciled.dialog, cmds, tasks, bgTasks, other: readsLog(row.a.agent) ? undefined : row.a.agent, program: row.a.agent }
   }, [cur.s.host_id, latestSession.state, cur.pane, herdr, row, reconciled, convo.bind, convo.agentStatus, convo.waitingFor, convo.bgCmds, convo.bgAgents, convo.failing, convoTitle, convo.entries, liveConvoRunning, liveConvoEndedCmds, starting, convoEndedInterrupted, convoEndedExited, convoEndedExitedAt, convoWorkingSince, exitedAgentsOn])
@@ -4972,13 +5000,15 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         const bgInfo = agent?.bgTasks ?? resolveAgentBgTasks({ herdrTasks: tasksOf(row), convoRunning: liveConvoRunning, endedCmds: liveConvoEndedCmds, rawCmds: rawCmdsOf(row), lost: rowUnavailable })
         const mergedTasks = agent ? agent.tasks : bgInfo.tasks
         const mergedCmds = agent ? agent.cmds : liveRowCmds(mergedTasks, { rawCmds: cmdsOf(row), endedCmds: liveConvoEndedCmds, turnOver: liveRowStatus === 'done' || liveRowStatus === 'idle', blocked: liveRowStatus === 'blocked', lost: rowUnavailable })
+        const liveLogBound = !rowUnavailable && !convo.failing && (!cur.pane || convo.bind?.pane === row.a.pane_id)
+        const liveTrailingTrouble = liveLogBound && !agent?.interrupted ? trailingTroubleOf(convo.entries) : undefined
         const d = resolveAgentDisplayStatus({
           status: liveRowStatus,
           bg: reconciled ? reconciled.bg : (rowUnavailable ? undefined : row.bg),
           cmds: mergedCmds,
           tasks: mergedTasks,
           bgOverflow: bgInfo.overflowCount,
-          failed: failedOf(row, liveRowStatus as AgentStatus),
+          failed: failedOf(row, liveRowStatus as AgentStatus, liveTrailingTrouble),
           lost: row.lost,
           reconnecting: row.reconnecting,
         })
@@ -5285,9 +5315,54 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const agentKindNow = useRef<string | undefined>(undefined)
   const activeBlockerNow = useRef<TerminalBlockerState | null>(null)
   const checkBlockerNow = useRef<(() => void) | null>(null)
+  const interruptEntriesNow = useRef(convo.entries)
+  interruptEntriesNow.current = convo.entries
+  const interruptQueuedNow = useRef(convo.queued)
+  interruptQueuedNow.current = convo.queued
+  const interruptSentNow = useRef(sent)
+  interruptSentNow.current = sent
+  const interruptRoundNow = useRef(row?.a.round)
+  interruptRoundNow.current = row?.a.round
+  const interruptBindKeyNow = useRef(bindKey)
+  interruptBindKeyNow.current = bindKey
+  const interruptOfThisNow = useRef(ofThis)
+  interruptOfThisNow.current = ofThis
+  const interruptPressBodyNow = useRef<() => Record<string, unknown>>(() => ({}))
   const applyLive = (code: string | undefined, agentKind?: string, extra?: Record<string, unknown> | ScreenBlocker): { action?: ToastAction; decision: ReturnType<typeof decideLiveTerminal> } => {
-    const draftText = typeof extra?.draft === 'string' ? extra.draft : undefined
-    const digest = typeof extra?.digest === 'string' ? extra.digest : undefined
+    const extraObj = extra as Record<string, unknown> | undefined
+    const draftText = typeof extraObj?.draft === 'string' ? extraObj.draft : undefined
+    const digest = typeof extraObj?.digest === 'string' ? extraObj.digest : undefined
+    const complete = extraObj?.complete === true
+    const truncated = extraObj?.truncated === true
+    const chevron = typeof extraObj?.chevron === 'string' ? extraObj.chevron : undefined
+    const curBindKey = interruptBindKeyNow.current
+    if (
+      (agentKind ?? agentKindNow.current) === 'agy' &&
+      (code === 'draft' || code === 'box_draft') &&
+      draftText &&
+      digest &&
+      isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: curBindKey,
+        draft: draftText,
+        complete,
+        truncated,
+        chevron,
+        recent: recentInterruptRef.current,
+        entries: interruptEntriesNow.current,
+        round: interruptRoundNow.current,
+        hasNewInputAfter:
+          interruptSentNow.current.some((p) => interruptOfThisNow.current(p.bind)) ||
+          (interruptQueuedNow.current?.length ?? 0) > 0,
+      })
+    ) {
+      const clearKey = `${curBindKey}:${digest}`
+      if (autoClearedDraftRef.current !== clearKey) {
+        autoClearedDraftRef.current = clearKey
+        void api('POST', `/api/sessions/${sid}/conversation/box-draft`, { ...interruptPressBodyNow.current(), action: 'clear', digest }, { timeoutMs: PRESS_MS }).catch(() => {})
+      }
+      return { decision: 'none' }
+    }
     const dismissedReason = dismissedLiveRef.current.get(bindKey) ?? null
     const decision = decideLiveTerminal({
       code,
@@ -5393,20 +5468,27 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     onInteract?.()
     const n = ++saidN.current
     const bind = bindKey // (what becomes of it is of that process: another in the pane shows none of it)
-    const lastSentText =
-      sent.findLast((p) => ofThis(p.bind))?.text ??
-      convo.entries.findLast((e) => !e.gone && e.role === 'user')?.parts.map((p) => p.text ?? '').join('\n').trim() ??
-      ''
-    const afterSeq = convo.entries[convo.entries.length - 1]?.seq ?? 0
+    const confirmedUser = interruptEntriesNow.current.findLast((e) => !e.gone && e.role === 'user')
+    const confirmedUserText = confirmedUser?.parts.map((p) => p.text ?? '').join('\n') ?? ''
+    // Bind recentInterrupt strictly to the confirmed logged USER_INPUT verbatim
+    // (no .trim() and no unconfirmed pending fallback), so missing userSeq or
+    // leading/trailing whitespace differences never authorize auto-clear.
+    const lastSentText = confirmedUser ? confirmedUserText : ''
+    const afterSeq = interruptEntriesNow.current[interruptEntriesNow.current.length - 1]?.seq ?? 0
+    const userSeq = confirmedUser?.seq
+    const stopRound = interruptRoundNow.current
     setSaid({ what, text: t(what === 'stop' ? 'convo.stopping' : 'convo.sendingNow'), busy: true, n, bind })
     const settle = (text: string) => setSaid((cur) => (cur?.n === n ? { what, text, busy: false, n, bind } : cur))
     api('POST', `/api/sessions/${sid}/conversation/${what === 'stop' ? 'interrupt' : 'send-now'}`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
       .then(() => {
         if (what === 'stop') {
-          const rec: RecentInterrupt = { bind, text: lastSentText, at: Date.now(), afterSeq }
+          const rec: RecentInterrupt = { bind, text: lastSentText, at: Date.now(), afterSeq, userSeq, round: stopRound }
           recentInterruptRef.current = rec
           setRecentInterrupt(rec)
           autoClearedDraftRef.current = ''
+        } else {
+          recentInterruptRef.current = null
+          setRecentInterrupt(null)
         }
         settle(t(what === 'stop' ? 'convo.stopped' : 'convo.sentNow'))
       })
@@ -5558,6 +5640,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const b = convo.bind!
     return { pane: b.pane, pid: b.pid, start: b.start, session: b.session }
   }
+  interruptPressBodyNow.current = pressBody
   // Going through a picker of its own from here (a model, an effort): that it
   // has a dialog open then is this, not a panel to show.
   const [ownPicker, setOwnPicker] = useState(0)
@@ -5721,7 +5804,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       .finally(() => setModelBusy(false))
   }
 
-  const queueShown = agent?.status !== 'idle' && agent?.status !== 'done'
+  const queueShown =
+    (agy && (agent?.status === 'idle' || agent?.status === 'done')) ||
+    (agent?.status !== 'idle' && agent?.status !== 'done')
   // What was sent, until the log shows a submission after it: see sentSeen.
   // Only what the page shows goes by that; a draft is let go of by the words.
   const sentN = useRef(0)
@@ -5729,7 +5814,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // of its own that ends badly is no reason to type it again.
   const arrived = useRef(new Set<number>())
   useEffect(() => {
-    if (convo.status !== 'ready' || !sent.some((p) => ofThis(p.bind))) return
+    const canReconcileSent =
+      convo.status === 'ready' || (agy && convo.status === 'none' && (convo.queued?.length ?? 0) > 0)
+    if (!canReconcileSent || !sent.some((p) => ofThis(p.bind))) return
     const key = bindKey + ' ' + convo.gen
     let u = used.get(key)
     if (!u) {
@@ -5749,14 +5836,32 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const mineForThis = mine.filter((p) => ofThis(p.bind))
     const recentEntries = recentUserEntrySlice(convo.entries, mineForThis)
     const subs: Submission[] = [
-      ...recentEntries.filter((e: ConvoEntry) => e.role === 'user').map((e: ConvoEntry) => ({ key: e.seq, seq: e.seq, ts: e.ts, text: e.parts.map((x) => (x.kind === 'text' ? x.text : x.kind === 'image' ? '[Image #0]' : '')).join('\n') })),
+      ...recentEntries
+        .filter((e: ConvoEntry) => e.role === 'user')
+        .map((e: ConvoEntry) => {
+          const imagePaths: string[] = []
+          const text = e.parts
+            .map((x) => {
+              if (x.kind === 'text') return x.text ?? ''
+              if (x.kind === 'image') {
+                if (x.path) {
+                  imagePaths.push(x.path)
+                  return /\s/.test(x.path) ? `"${x.path}"` : x.path
+                }
+                return '[Image #0]'
+              }
+              return ''
+            })
+            .join('\n')
+          return { key: e.seq, seq: e.seq, ts: e.ts, text, ...(imagePaths.length > 0 ? { imagePaths } : {}) }
+        }),
       // (Not while the queue is not shown, or the message would show nowhere.)
       ...(queueShown ? queueRows(convo.queued) : []),
     ]
     const found = pairSent(mineForThis, subs, u)
     for (const { p, s } of found) {
       u.add(s.key)
-      if (sameMessage(s.text, p.text) || (s.seq === undefined && !s.ts && matchesUntimedQueueText(s.text, p.text))) {
+      if (sameMessage(s.text, p.text, s.imagePaths) || (s.seq === undefined && !s.ts && matchesUntimedQueueText(s.text, p.text))) {
         arrived.current.add(p.id)
         if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
         if (p.was !== undefined && getDraft(draftKey) === p.was) {
@@ -5787,13 +5892,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     }
     // (When an agent — e.g. Antigravity CLI — combines multiple queued messages
     // into a single logged user turn, pairSent only pairs the first pending row
-    // with that submission; clear any remaining pending rows whose content is
-    // already included in a newer logged user turn.)
-    const loggedSubs = subs.filter((s) => s.seq !== undefined)
-    for (const q of mine) {
-      if (!ofThis(q.bind) || gone.has(q.id) || isCommand(q.text)) continue
-      const merged = loggedSubs.find((s) => camesAfter(s, q) && containedInMessage(s.text, q.text))
-      if (!merged) continue
+    // with that submission. Reconcile exact multi-message merges in order and
+    // multiplicity so a single logged turn can NEVER consume duplicate pending
+    // sends beyond what the turn actually contains.)
+    const mergedMatches = matchMergedSent(mine.filter((p) => ofThis(p.bind)), found, gone)
+    for (const { p: q } of mergedMatches) {
       gone.add(q.id)
       arrived.current.add(q.id)
       if (q.was !== undefined && getDraft(draftKey) === q.was) {
@@ -5803,7 +5906,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (gone.size || changed) {
       setSent(() => mine.filter((p) => !gone.has(p.id)))
     }
-  }, [convo.entries, convo.queued, convo.gen, convo.status, sent, bindKey, queueShown])
+  }, [convo.entries, convo.queued, convo.gen, convo.status, sent, bindKey, queueShown, agy])
   // Nothing in the log a moment on, which is rare (it writes a row on taking
   // Enter): the screen read once, for the one thing it can show for sure, the
   // words still in its box. A command writes no row of its own, and its note
@@ -6718,6 +6821,40 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             if (!alive) return
             fails = 0
             const cur = activeBlockerNow.current
+            const rb = r.blocker as (ScreenBlocker & { complete?: boolean; truncated?: boolean; chevron?: string }) | undefined
+            const curBindKey = interruptBindKeyNow.current
+            if (
+              agentKindNow.current === 'agy' &&
+              rb &&
+              (rb.code === 'draft' || rb.code === 'box_draft') &&
+              rb.draft &&
+              rb.digest &&
+              isInterruptedReturnedDraft({
+                agent: 'agy',
+                bind: curBindKey,
+                draft: rb.draft,
+                complete: rb.complete,
+                truncated: rb.truncated,
+                chevron: rb.chevron,
+                recent: recentInterruptRef.current,
+                entries: interruptEntriesNow.current,
+                round: interruptRoundNow.current,
+                hasNewInputAfter:
+                  interruptSentNow.current.some((p) => interruptOfThisNow.current(p.bind)) ||
+                  (interruptQueuedNow.current?.length ?? 0) > 0,
+              })
+            ) {
+              const clearKey = `${curBindKey}:${rb.digest}`
+              if (autoClearedDraftRef.current !== clearKey) {
+                autoClearedDraftRef.current = clearKey
+                void api('POST', `/api/sessions/${sid}/conversation/box-draft`, { ...interruptPressBodyNow.current(), action: 'clear', digest: rb.digest }, { timeoutMs: PRESS_MS })
+                  .then(() => {
+                    if (alive) setBlocker((prev) => (prev && prev.bind === curBindKey ? null : prev))
+                  })
+                  .catch(() => {})
+              }
+              return
+            }
             const logAdvanced = !!cur && endSeqNow.current > cur.openedEndSeq
             applyBlockerObs({
               waits: liveUiNow.current.waits,
@@ -6794,17 +6931,34 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             if (!at.text) [...at.views][0]?.next() // (any left: looked for again, by a view still there)
           }
           const card = claudeCard.shared() // (the card above its box, read off the same screen)
-          api<{ suggestion: string; card?: ClaudeCard; box_draft?: { text: string; digest: string; truncated?: boolean } }>('POST', `/api/sessions/${sid}/conversation/suggestion`, pressBody(), { timeoutMs: PRESS_MS }).then(
+          api<{ suggestion: string; card?: ClaudeCard; box_draft?: { text: string; digest: string; truncated?: boolean; complete?: boolean; chevron?: string } }>('POST', `/api/sessions/${sid}/conversation/suggestion`, pressBody(), { timeoutMs: PRESS_MS }).then(
             (r) => {
               card?.took(r.card ?? null)
               done(r.suggestion)
               if (!live) return
               if (r.box_draft?.text && r.box_draft?.digest) {
-                if (isInterruptedReturnedDraft({ agent: convo.bind?.agent, bind: bindKey, draft: r.box_draft.text, truncated: r.box_draft.truncated, recent: recentInterruptRef.current })) {
-                  const clearKey = `${bindKey}:${r.box_draft.digest}`
+                const curBindKey = interruptBindKeyNow.current
+                const curAgent = agentKindNow.current
+                if (
+                  isInterruptedReturnedDraft({
+                    agent: curAgent,
+                    bind: curBindKey,
+                    draft: r.box_draft.text,
+                    complete: curAgent === 'agy' ? r.box_draft.complete === true && !r.box_draft.truncated : undefined,
+                    truncated: r.box_draft.truncated,
+                    chevron: r.box_draft.chevron,
+                    recent: recentInterruptRef.current,
+                    entries: interruptEntriesNow.current,
+                    round: interruptRoundNow.current,
+                    hasNewInputAfter:
+                      interruptSentNow.current.some((p) => interruptOfThisNow.current(p.bind)) ||
+                      (interruptQueuedNow.current?.length ?? 0) > 0,
+                  })
+                ) {
+                  const clearKey = `${curBindKey}:${r.box_draft.digest}`
                   if (autoClearedDraftRef.current !== clearKey) {
                     autoClearedDraftRef.current = clearKey
-                    void api('POST', `/api/sessions/${sid}/conversation/box-draft`, { ...pressBody(), action: 'clear', digest: r.box_draft.digest }, { timeoutMs: PRESS_MS }).catch(() => {})
+                    void api('POST', `/api/sessions/${sid}/conversation/box-draft`, { ...interruptPressBodyNow.current(), action: 'clear', digest: r.box_draft.digest }, { timeoutMs: PRESS_MS }).catch(() => {})
                   }
                   return
                 }
@@ -8883,7 +9037,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onClearSendError={() => setSendErr(null)}
       onSendNow={!pi && canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
-      sendNowKey={!isTouch && !notClaude ? sendNowKey : undefined}
+      sendNowKey={!isTouch ? (!notClaude ? sendNowKey : agy && working ? 'Alt+M' : undefined) : undefined}
       mode={{ now: modeNow?.bind === bindKey ? modeNow.mode : undefined, busy: modeBusy, onPick: canMode ? pickMode : undefined, codex, agy, opencode, devin }}
       model={
         canModel || modelBusy

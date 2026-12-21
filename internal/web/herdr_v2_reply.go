@@ -424,6 +424,22 @@ func (s *Server) confirmHerdrScreenDigestUnchangedFor(ctx context.Context, sess 
 	return false
 }
 
+// herdrScreenDigestChangedFor re-reads the herdr pane screen and reports true
+// ONLY when the re-read succeeds and observes a different digest than
+// wantDigest (e.g. a torn read where the dialog cleared while reading logs).
+// Dial or read errors return false so callers fail closed.
+func (s *Server) herdrScreenDigestChangedFor(ctx context.Context, sess *term.Session, socket, pane, wantDigest string, agy bool) bool {
+	if sess == nil {
+		return false
+	}
+	if vc, derr := herdrDialWaitFn(ctx, sess.Client(), socket, 2*time.Second); derr == nil {
+		_, _, afterDigest, _, verr := paneScreenFullFor(ctx, vc, pane, agy)
+		_ = vc.Close()
+		return verr == nil && afterDigest != wantDigest
+	}
+	return false
+}
+
 // populateHerdrScreenV2 handles CORRAL_SCREEN_MATCH_V2=on call-ID binding and
 // fail-closed readonly degradation for Claude Code and Codex in apiHerdrScreen.
 func (s *Server) populateHerdrScreenV2(
@@ -444,6 +460,12 @@ func (s *Server) populateHerdrScreenV2(
 	}
 	rd := convo.CheckDialogReady(agentKind, full)
 	if !rd.Ready {
+		if agentKind == "agy" && rd.Reason == "agy_subagent_view" {
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = "subagent_view"
+			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			return
+		}
 		if agentKind == "agy" && (rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view") {
 			roReason := strings.TrimPrefix(rd.Reason, "agy_")
 			resp["approval_readonly"] = true
@@ -508,7 +530,39 @@ func (s *Server) populateHerdrScreenV2(
 	}
 
 	if agentKind == "agy" {
+		if convo.IsAgyWorkspaceTrustDialog(rd) {
+			resp["approval_readonly"] = true
+			resp["approval_readonly_reason"] = "workspace_trust"
+			resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+			return
+		}
 		agySID, agyLog, agyCWD, bindPID, bindStart, ok := s.resolveAgyHerdrBinding(sess, pane, hp)
+		if !ok && sess != nil && sess.Client() != nil {
+			s.refreshAgyPaneBinding(ctx, sess, pane)
+			agySID, agyLog, agyCWD, bindPID, bindStart, ok = s.resolveAgyHerdrBinding(sess, pane, hp)
+			if !ok {
+			retryBind:
+				for _, d := range agyLogFlushRetryDelaysSnapshot() {
+					if d > 0 {
+						tm := time.NewTimer(d)
+						select {
+						case <-ctx.Done():
+							tm.Stop()
+							break retryBind
+						case <-tm.C:
+						}
+					}
+					if ctx.Err() != nil {
+						break
+					}
+					s.refreshAgyPaneBinding(ctx, sess, pane)
+					agySID, agyLog, agyCWD, bindPID, bindStart, ok = s.resolveAgyHerdrBinding(sess, pane, hp)
+					if ok {
+						break
+					}
+				}
+			}
+		}
 		degradeAgyReadonly := func(roReason string, rawLog []byte) {
 			resp["approval_readonly"] = true
 			resp["approval_readonly_reason"] = roReason
@@ -569,6 +623,11 @@ func (s *Server) populateHerdrScreenV2(
 		case convo.InstanceAmbiguous:
 			degradeAgyReadonly("ambiguous_call_id", rawLog)
 		default:
+			if s.herdrScreenDigestChangedFor(ctx, sess, socket, pane, digest, true) {
+				resp["screen_not_ready"] = true
+				resp["screen_not_ready_reason"] = "screen_changed"
+				return
+			}
 			degradeAgyReadonly("missing_call_id", rawLog)
 		}
 		return
@@ -1015,6 +1074,10 @@ func (s *Server) replyToPaneV2(
 		}
 	} else if agentKind == "agy" {
 		agySID, agyLog, _, bindPID, bindStart, ok := s.resolveAgyHerdrBinding(sess, pane, hp)
+		if !ok && sess != nil && sess.Client() != nil {
+			s.refreshAgyPaneBinding(ctx, sess, pane)
+			agySID, agyLog, _, bindPID, bindStart, ok = s.resolveAgyHerdrBinding(sess, pane, hp)
+		}
 		if !ok {
 			*refReason = "missing_call_id"
 			writeApprovalTerminalOnly(w)

@@ -307,32 +307,54 @@ func resolveAgyModelID(groups []agyModelGroup, target, effort, fallbackEffort st
 	return agyModelVariant{}, "", false
 }
 
+var agyStatusExtraChipRe = regexp.MustCompile(`(?i)^(?:[0-9]+\s+(?:background\s+tasks?|task\(s\)|subagents?)|/(?:tasks|agents)|ai(?:\s+credits)?:\s*[0-9].*|alt\+\[\s*agents|⚑\s*[0-9]+\s+needs\s+you)$`)
+
 // agyStatusModelEffort parses the current model display name and reasoning
-// effort from the status bar below agy's input box, e.g.:
+// effort from the status bar below agy's input box (including 2-line wrapped
+// status bars on 36–53 col screens such as "accept edits · Gemini Carbon\n· high"), e.g.:
 //
 //	"? for shortcuts   auto · Gemini 4 Neon · high" -> ("Gemini 4 Neon", "high")
 //	"esc to cancel     auto · Gemini 4 Neon · high · 1 task(s) · /tasks" -> ("Gemini 4 Neon", "high")
 //	"? for shortcuts   auto · Orchestrator (Neon)" -> ("Orchestrator (Neon)", "")
 func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
-	_, lines := splitAgyScreenLines(screen)
-	_, bot, ok := agyBoxBounds(lines)
-	if !ok || bot+1 >= len(lines) {
+	body, hdrCols := unwrapAgyScreenColsStr(screen)
+	_, lines := splitAgyScreenLines(body)
+	_, bot, _, ok := agyBoxBoundsWithPromptCols(nil, lines, hdrCols)
+	if !ok {
+		footerStart, isSurvey := agyFeedbackSurveyFooterStart(lines)
+		if !isSurvey {
+			return "", ""
+		}
+		bot = footerStart - 1
+	}
+	if bot+1 >= len(lines) {
 		return "", ""
 	}
-	var status string
-	for i := len(lines) - 1; i > bot; i-- {
+	var statusLines []string
+	var prevRaw string
+	for i := bot + 1; i < len(lines); i++ {
 		t := strings.TrimSpace(lines[i])
-		if t == "" || agyRule.MatchString(t) {
+		if t == "" || isAgyDivider(lines[i]) {
+			prevRaw = ""
 			continue
 		}
-		if strings.Contains(t, "·") || strings.Contains(t, "? for shortcuts") || strings.Contains(t, "esc to cancel") {
-			status = t
-			break
+		if agyActiveItemRowRe.MatchString(lines[i]) || agyFooterMoreRe.MatchString(lines[i]) {
+			prevRaw = ""
+			continue
+		}
+		low := strings.ToLower(t)
+		isStatus := strings.Contains(t, "·") || strings.Contains(low, "? for shortcuts") || strings.Contains(low, "esc to cancel") || strings.Contains(low, "edit queued messages")
+		if isStatus || (prevRaw != "" && isAgyWrappedStatusPair(prevRaw, lines[i])) {
+			statusLines = append(statusLines, t)
+			prevRaw = lines[i]
+		} else {
+			prevRaw = ""
 		}
 	}
-	if status == "" {
+	if len(statusLines) == 0 {
 		return "", ""
 	}
+	status := strings.Join(statusLines, " ")
 	parts := strings.Split(status, "·")
 	segs := make([]string, 0, len(parts))
 	for _, p := range parts {
@@ -340,11 +362,11 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 			segs = append(segs, s)
 		}
 	}
-	// Strip trailing task/shortcut chips.
+	// Strip trailing task/agent/credit/shortcut chips.
 	for len(segs) > 0 {
 		last := segs[len(segs)-1]
 		low := strings.ToLower(last)
-		if low == "/tasks" || agyStatusTaskRe.MatchString(low) || strings.HasPrefix(low, "ctrl+") || strings.HasPrefix(low, "esc to ") {
+		if low == "/tasks" || low == "/agents" || agyStatusTaskRe.MatchString(low) || agyStatusExtraChipRe.MatchString(low) || strings.HasPrefix(low, "ctrl+") || strings.HasPrefix(low, "esc to ") {
 			segs = segs[:len(segs)-1]
 			continue
 		}
@@ -367,7 +389,7 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 	if chunks := agyStatusWideGap.Split(m, -1); len(chunks) > 1 {
 		m = strings.TrimSpace(chunks[len(chunks)-1])
 	}
-	for _, prefix := range []string{"? for shortcuts ", "esc to cancel "} {
+	for _, prefix := range []string{"? for shortcuts ", "esc to cancel ", "press up to edit queued messages ", "press ↑ to edit queued messages "} {
 		if strings.HasPrefix(strings.ToLower(m), prefix) {
 			m = strings.TrimSpace(m[len(prefix):])
 		}
@@ -384,7 +406,7 @@ func agyStatusModelEffort(screen string) (modelDisplay, effort string) {
 		}
 	}
 	lowM := strings.ToLower(m)
-	if lowM == "auto" || lowM == "plan" || lowM == "accept-edits" || lowM == "? for shortcuts" || lowM == "esc to cancel" {
+	if lowM == "auto" || lowM == "plan" || lowM == "accept-edits" || lowM == "accept edits" || lowM == "default" || lowM == "? for shortcuts" || lowM == "esc to cancel" {
 		return "", effort
 	}
 	return m, effort

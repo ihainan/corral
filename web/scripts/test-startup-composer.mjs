@@ -610,7 +610,8 @@ assert.match(agentsChatSrc, /<MicButton dictation=\{dictation\} isTouch=\{isTouc
 const replyDialogSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
 assert.match(replyDialogSrc, /if \(dv \|\| nonToolStartup\) return null/, 'InlineReply must omit free-text input on non-tool startup menus')
 assert.match(replyDialogSrc, /\{!nonToolStartup && (?:!\((?:agent|target)\.agent === 'agy' && !agyWriteInOpen\) && )?\(\s*<form\s+className="reply-text"/, 'ReplyDialog must omit free-text input on non-tool startup menus')
-assert.match(replyDialogSrc, /escLabelKey\(escAction\)/, 'ReplyDialog and InlineReply must label Esc according to menu footer semantics')
+assert.match(replyDialogSrc, /escActionLabel\(escAction/, 'ReplyDialog and InlineReply must label Esc according to menu footer semantics')
+assert.match(replyDialogSrc, /return t\(escLabelKey\(action\)\)/, 'escActionLabel must delegate standard actions to escLabelKey(action)')
 assert.match(replyDialogSrc, /convo\.startupReloginTerminal/, 'terminal-only startup login screen must explain reason and offer Answer in terminal')
 
 const cssSrc = readFileSync(fileURLToPath(new URL('../src/styles/terminal.css', import.meta.url)), 'utf8')

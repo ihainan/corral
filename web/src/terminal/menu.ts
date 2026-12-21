@@ -33,33 +33,372 @@ const maxCodexLabel = 400 // (Codex's: its command's prefix in it, read to the e
 // its text does (a narrow pane, a phone's). A key hint ("Esc to cancel") is
 // none of them; a key's name alone may be.
 const moreLine = /^[\s│|]{3,}(\S.*?)\s*[│|]?\s*$/
-const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:\/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:\/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)/i
+const keyHint = /^[\s│|]*(?:(?:press\s+)?(?:esc|escape|enter|tab(?:\/arrow\s+keys)?|arrow\s+keys|ctrl\+\S+|shift\+tab|alt\+\S+|space|\^[a-z]|1-[2-9]|(?:number|digit)s?)\b|(?:[↑↓←→]+(?:\/[↑↓←→]+)?))\s+(?:to\s+(?:select|choose|pick|confirm|continue|cancel|close|skip|later|go\s+back|back|quit|exit|dismiss|navigate|switch|add|submit|interrupt|toggle|amend|approve|edit|expand|hide|move|view)\b|(?:select|choose|pick|confirm|continue|cancel|close|skip|later|go\s+back|back|quit|exit|dismiss|navigate|switch|add\s+notes|submit|interrupt|toggle|amend)\b)/i
 const strictHintSplitRe = /\s*[,·•|]\s*|\s+or\s+|\s{2,}/i
-const agyEscDisabledHintRe = /\bEsc disabled during file edits\b/i
+const rightClippedHintSplitRe = /\s*[·•|]\s*/
+const agyEscDisabledExactRe = /^Esc disabled during file edits\s*[—–-]+\s*press 1 to accept or 2 to reject\.?$/i
+const agyEscDisabledMinPrefix = 'esc disabled during file edits'
+const agyEscDisabledCanonical = 'esc disabled during file edits - press 1 to accept or 2 to reject.'
 const strictHintSegRe = /^(?:(?:press\s+)?(?:esc|escape)\s+(?:to\s+)?(?:cancel|close|skip|later|go\s+back|back|dismiss|interrupt|exit|quit)|(?:press\s+)?enter\s+(?:to\s+)?(?:select|confirm|continue|submit(?:\s+(?:all|answer))?|write-in)|(?:press\s+)?(?:1-[2-9]|(?:number|digit)s?)\s+(?:to\s+)?(?:select|choose|pick|confirm|continue)|(?:tab(?:\/arrow\s+keys)?|arrow\s+keys|[↑↓←→]+(?:\/[↑↓←→]+)?)\s+(?:to\s+)?(?:navigate(?:\s+questions)?|switch(?:\s+questions)?|select|move|amend|add\s+notes|back|next|go\s+back)|space\s+(?:to\s+)?(?:toggle(?:\s+[\w-]+)?|select)|(?:shift\+tab|ctrl\+[a-z](?:\s+[a-z])?|alt\+[a-z]|\^[a-z])\s+(?:to\s+)?(?:approve(?:\s+with\s+this\s+feedback)?|edit(?:\/expand(?:\s+command)?|\s+in\s+vim|\s+command)?|expand(?:\s+command)?|review(?:\s+artifacts)?|cycle(?:\s+[\w-]+)?|quit|exit|cancel|interrupt|toggle(?:\s+[\w-]+)?|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)|(?:notes:\s*press\s+)?n\s+to\s+add\s+notes|f\s+(?:to\s+)?(?:see\s+)?full\s+diff)$/i
+const rightClippedHintCanonSegs = [
+  'tab amend',
+  'ctrl+g edit/expand',
+  'ctrl+g edit/expand command',
+  'ctrl+g edit',
+  'ctrl+g expand',
+  'ctrl+r review',
+  'ctrl+r review artifacts',
+  'enter confirm',
+  'enter to confirm',
+  'enter select',
+  'enter to select',
+  'enter submit',
+  'enter submit all',
+  'enter to submit',
+  'enter write-in',
+  'esc cancel',
+  'esc to cancel',
+  'esc skip',
+  'esc to skip',
+  'esc later',
+  'esc to later',
+  'esc back',
+  'esc to go back',
+  'esc dismiss',
+  'space toggle',
+  'space to toggle',
+  '←/→ switch',
+  '←/→ navigate',
+  '← back',
+  '→ next',
+]
+
+function isAgyEscDisabledFooter(s: string): boolean {
+  const t = s.replace(/^[ \t]*│(.*?)│[ \t]*$/, '$1').replace(/\s+/g, ' ').trim()
+  if (!t || t.includes('❯') || t.includes('›')) return false
+  if (agyEscDisabledExactRe.test(t)) return true
+  const norm = t
+    .replace(/[—–-]+/g, '-')
+    .toLowerCase()
+    .replace(/(?:\.{3}|…)\s*$/, '')
+    .trim()
+  return norm.startsWith(agyEscDisabledMinPrefix) && agyEscDisabledCanonical.startsWith(norm)
+}
+
+function isAgyEscDisabledPartCandidate(l: string): boolean {
+  if (l.includes('❯') || l.includes('›')) return false
+  const t = l.replace(/^[ \t]*│(.*?)│[ \t]*$/, '$1').trim()
+  if (!t || menuLine.test(l) || submitRowRe.test(l) || agyYourAnswerLineRe.test(l)) return false
+  if (/^(?:>|!)(?:\s|$)/.test(t) || t.startsWith('```') || t.startsWith('~~~')) return false
+  if (/^(?:● |⏺ |• |■ |⎿ )/.test(l) || isRuleLine(l) || isBoxLine(l) || isScrollHint(l) || isStatusFooterLine(l)) return false
+  return true
+}
+
+// Strict bounded grammar matching the 66-column file-edit footer across 1-4
+// wrapped lines (both soft space wrap " " and mid-word hard wrap ""), never
+// crossing options/prompts/turn boundaries or swallowing arbitrary body prose.
+function matchWrappedAgyEscDisabledFooter(lines: string[], end: number): { start: number; joined: string } | null {
+  if (end < 0 || end >= lines.length || !isAgyEscDisabledPartCandidate(lines[end])) return null
+  const maxSpan = Math.min(4, end + 1)
+  for (let span = 1; span <= maxSpan; span++) {
+    const start = end - span + 1
+    const parts: string[] = []
+    let valid = true
+    for (let i = start; i <= end; i++) {
+      if (!isAgyEscDisabledPartCandidate(lines[i])) {
+        valid = false
+        break
+      }
+      const t = lines[i].replace(/^[ \t]*│(.*?)│[ \t]*$/, '$1').replace(/^[│|]+|[│|]+$/g, '').trim()
+      if (!t) {
+        valid = false
+        break
+      }
+      parts.push(t)
+    }
+    if (!valid) break
+    if (span === 1) {
+      if (isAgyEscDisabledFooter(parts[0])) {
+        return { start, joined: parts[0].replace(/\s+/g, ' ').trim() }
+      }
+      continue
+    }
+    const seams = span - 1
+    const combos = 1 << seams
+    for (let mask = 0; mask < combos; mask++) {
+      let cand = parts[0]
+      for (let k = 0; k < seams; k++) {
+        cand += ((mask >> k) & 1) === 0 ? ' ' + parts[k + 1] : parts[k + 1]
+      }
+      const norm = cand.replace(/\s+/g, ' ').trim()
+      if (isAgyEscDisabledFooter(norm)) {
+        return { start, joined: norm }
+      }
+    }
+  }
+  return null
+}
+
+function isRightClippedMenuKeyHintLine(t: string): boolean {
+  if (!t || t.includes('❯') || t.includes('›')) return false
+  const segs = t.split(rightClippedHintSplitRe)
+  if (segs.length < 2) return false
+  // A 2-segment line shorter than 32 code points (e.g. "Enter to select · esc to")
+  // is a partial mid-frame render, not a >=36-col lipgloss.MaxWidth right clip.
+  if (segs.length === 2 && [...t].length < 32) return false
+  for (let i = 0; i < segs.length - 1; i++) {
+    const s = segs[i].trim()
+    if (!s || !strictHintSegRe.test(s)) return false
+  }
+  const rawLast = segs[segs.length - 1].trim()
+  if (!rawLast) return true
+  const last = rawLast.replace(/[.…]+$/, '').trim()
+  if (!last) return false
+  const lowLast = last.replace(/\s+/g, ' ').toLowerCase()
+  return rightClippedHintCanonSegs.some((canon) => canon.startsWith(lowLast))
+}
 
 function isStrictMenuKeyHintLine(line: string): boolean {
   const t = line.replace(/^[ \t]*│(.*?)│[ \t]*$/, '$1').trim()
   if (!t || t.includes('❯') || t.includes('›')) return false
-  if (/^[·•|,]|[·•|,]$|(?:^|\s)or$/i.test(t)) return false
-  if (isAskKeyHintLine(t) || isCompleteFooter(t) || agyEscDisabledHintRe.test(t)) return true
+  if (/^[·•|,]/.test(t)) return false
+  if (/[·•|]$/.test(t)) return isRightClippedMenuKeyHintLine(t)
+  if (/,$|(?:^|\s)or$/i.test(t)) return false
+  if (isAskKeyHintLine(t) || isCompleteFooter(t) || isAgyEscDisabledFooter(t)) return true
   const parts = t.split(strictHintSplitRe)
-  if (!parts.length) return false
-  for (const p of parts) {
-    const s = p.trim()
-    if (!s || !strictHintSegRe.test(s)) return false
+  if (parts.length > 0 && parts.every((p) => { const s = p.trim(); return Boolean(s) && strictHintSegRe.test(s) })) {
+    return true
   }
-  return true
+  return isRightClippedMenuKeyHintLine(t)
 }
 
 const agyMenuRuleRe = /^[ \t]*─{12,}[ \t]*$/
 const agyMenuCtxDivRe = /^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?\/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$/
-const agyMenuActiveItemRowRe = /^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))/i
-const agyMenuActiveSummaryRe = /^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\))\b/i
-const agyMenuFooterStatusRe = /(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)/i
-const agyExclusiveFooterStatusRe = /(?:^\s*esc to cancel\s{2,}\S|\b(?:press up to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b)/i
+const agyMenuActiveItemRowRe = /^(?:●[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)))/i
+const agyMenuActiveSummaryRe = /^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more(?:[ \t]+(?:background[ \t]+tasks?|tasks?|items?|subagents?|agents?))?[ \t]*$)/i
+const agyMenuFooterStatusRe = /(?:^\s*\? for shortcuts\b|^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|\/agents|\/tasks|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)/i
+const agyExclusiveFooterStatusRe = /(?:^\s*esc to cancel\s{2,}\S|\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b|(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b|^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|\/agents|\/tasks|\? for shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$)/i
+const agyMenuStatusPairHeadRe = /(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$/i
+const agyMenuStatusPairTailRe = /^\s*(?:none|low|medium|high|xhigh|max|extra)(?:[\s·].*)?$/i
 const agyYourAnswerLineRe = /^[ \t]*(?:[│|][ \t]*)?Your answer:[ \t]*$/i
-const agyConfirmCueRe = /(?:^|\s)(?:Run this command\?|Accept this file edit\?|Allow creation of this file\?|Allow access to this file\?|(?:🔓\s*)?Allow sandbox bypass for command execution\?|Allow administrator elevation\?|Grant requested permission\?|Reason:\s*outside workspace\b|Question[ \t]+\d+\s*\/\s*\d+)/i
+const agyAmendInputLineRe = /^[ \t]*(?:[│|][ \t]*)?[>❯›](?:[ \t].*)?$/
+const agyExpandedTitleRe = /\bExpanded Tool Permission Editor\b/i
+const agyExpandedReqPermRe = /\bRequested Permission \(Editable\):/i
+const agyExpandedScrollCmdRe = /\bscroll Full Command\b/i
+const agyExpandedFullCmdLineRe = /\bFull Command:\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\)/i
+const agySubagentTrajectoryRe = /^Trajectory\s*[—–-]+\s*.+\(\s*\d+\s+steps?\s*\)\s*$/i
+const agySubagentReadOnlyRe = /\bRead-only trajectory view\b/i
+const agySubagentBotsReturnRe = /\buse\s+\/bots\s+to\s+return\b/i
+const agySubagentViewingRe = /^(?:(?:🔓|⚠|●|◉|▸|►|▶)\uFE0F?\s*)?Viewing subagent\b/i
+const agyParentPromptLineRe = /^>(?:[ \t].*)?$/
+const agyHeaderIconPrefixRe = /^(?:(?:🔓|⚠)\uFE0F?\s*)/
+const agyConfirmHeaderTable: { re: RegExp; cat: 'command' | 'file_edit' | 'file_access' | 'url_access' | 'tool_call' | 'remote_debugging' | 'workspace_trust' | 'generic' }[] = [
+  { re: /^(?:Run this command\?|Allow sandbox bypass for command execution\?|Allow administrator elevation\?)$/i, cat: 'command' },
+  { re: /^(?:Accept this file edit\?|Allow creation of this file\?)$/i, cat: 'file_edit' },
+  { re: /^(?:Allow access to this file\?|Allow external directory access\?)$/i, cat: 'file_access' },
+  { re: /^Allow access to this URL\?$/i, cat: 'url_access' },
+  { re: /^Allow calling this tool\?$/i, cat: 'tool_call' },
+  { re: /^Allow remote debugging\?$/i, cat: 'remote_debugging' },
+  { re: /^(?:Do you trust the contents of this project\?|Do you trust the files in this folder\?)$/i, cat: 'workspace_trust' },
+  { re: /^(?:Grant requested permission\?|Requesting permission for:)/i, cat: 'generic' },
+]
+const agyConfirmCueRe = /(?:^|\s)(?:Run this command\?|Accept this file edit\?|Allow creation of this file\?|Allow access to this file\?|Allow external directory access\?|Allow access to this URL\?|Allow calling this tool\?|Allow remote debugging\?|(?:🔓\s*)?Allow sandbox bypass for command execution\?|Allow administrator elevation\?|Grant requested permission\?|Reason:\s*outside workspace\b|Question[ \t]+\d+\s*\/\s*\d+)/i
+
+function stripAgyBoxSides(l: string): string {
+  const m = /^[ \t]*│(.*?)│[ \t]*$/.exec(l)
+  return m ? m[1] : l
+}
+
+function isAgyHeaderReflowCandidate(raw: string): string | null {
+  if (/^(?:● |⏺ |• |■ |⎿ )/.test(raw) || (/^(?:❯ |› )/.test(raw) && !menuLine.test(raw))) return null
+  if (menuLine.test(raw) || submitRowRe.test(raw) || agyYourAnswerLineRe.test(raw)) return null
+  if (isDecorativeLine(raw) || isBoxLine(raw) || isRuleLine(raw) || isScrollHint(raw) || isStatusFooterLine(raw)) return null
+  const unboxed = stripAgyBoxSides(raw)
+  let leadSpaces = 0
+  for (const ch of unboxed) {
+    if (ch === ' ') leadSpaces++
+    else if (ch === '\t') leadSpaces += 2
+    else break
+  }
+  if (leadSpaces > 1) return null
+  const t = unboxed.replace(/\s+/g, ' ').trim()
+  if (!t) return null
+  if (t.startsWith('```') || t.startsWith('~~~')) return null
+  if (/^(?:>|!|❯|›)(?:\s|$)/.test(t)) return null
+  return t
+}
+
+function matchAgySingleHeaderText(s: string): { cat: (typeof agyConfirmHeaderTable)[number]['cat']; canonical: string } | null {
+  const norm = s.replace(/\s+/g, ' ').trim()
+  if (!norm) return null
+  const bare = norm.replace(agyHeaderIconPrefixRe, '').trim()
+  for (const row of agyConfirmHeaderTable) {
+    if (row.re.test(bare)) return { cat: row.cat, canonical: bare }
+  }
+  return null
+}
+
+function matchAgyDialogHeaderAt(lines: string[], i: number): { cat: (typeof agyConfirmHeaderTable)[number]['cat']; canonical: string; span: number } | null {
+  if (i < 0 || i >= lines.length) return null
+  const a = isAgyHeaderReflowCandidate(lines[i])
+  if (!a) return null
+  const single = matchAgySingleHeaderText(a)
+  if (single) return { ...single, span: 1 }
+  if (i + 1 < lines.length) {
+    const b = isAgyHeaderReflowCandidate(lines[i + 1])
+    if (b && !matchAgySingleHeaderText(b)) {
+      const soft = matchAgySingleHeaderText(`${a} ${b}`)
+      if (soft) return { ...soft, span: 2 }
+      const hard = matchAgySingleHeaderText(`${a}${b}`)
+      if (hard) return { ...hard, span: 2 }
+    }
+  }
+  return null
+}
+
+function hasAgyExpandedView(lines: string[]): boolean {
+  const start = Math.max(0, lines.length - 50)
+  let sawFullCmd = false
+  for (let i = start; i < lines.length; i++) {
+    const t = stripAgyBoxSides(lines[i]).trim()
+    if (!t) continue
+    if (agyExpandedTitleRe.test(t) || agyExpandedReqPermRe.test(t) || agyExpandedScrollCmdRe.test(t) || agyExpandedFullCmdLineRe.test(t)) {
+      return true
+    }
+    if (t.includes('Full Command:')) sawFullCmd = true
+    if (sawFullCmd && /\(\d+[–-]\d+\s+of\s+\d+\s+lines\)/i.test(t)) return true
+  }
+  return false
+}
+
+function matchAgySubagentCueText(s: string): { strong: boolean; traj: boolean } {
+  const t = s.replace(/\s+/g, ' ').trim()
+  if (!t) return { strong: false, traj: false }
+  if (agySubagentReadOnlyRe.test(t) || agySubagentBotsReturnRe.test(t) || agySubagentViewingRe.test(t)) {
+    return { strong: true, traj: false }
+  }
+  if (agySubagentTrajectoryRe.test(t)) return { strong: false, traj: true }
+  return { strong: false, traj: false }
+}
+
+function hasAgyParentReturnBoundaryAfter(lines: string[], afterIdx: number): boolean {
+  if (afterIdx + 1 >= lines.length) return false
+  for (let j = afterIdx + 1; j < lines.length; j++) {
+    const raw = lines[j]
+    if (isSolidRuleLine(raw)) {
+      let sawPrompt = false
+      const limit = Math.min(lines.length, j + 10)
+      for (let k = j + 1; k < limit; k++) {
+        const lk = lines[k]
+        if (menuLine.test(lk)) break
+        if (isSolidRuleLine(lk)) {
+          if (sawPrompt) return true
+          break
+        }
+        if (agyParentPromptLineRe.test(lk)) sawPrompt = true
+      }
+    }
+  }
+  return false
+}
+
+function isAgySubagentOrAgentView(lines: string[]): boolean {
+  if (!lines.length) return false
+  const trimmed = trimAgyActiveItemsFooter(lines)
+  let end = trimmed.length
+  while (end > 0 && !trimmed[end - 1].trim()) end--
+  if (end === 0) return false
+  const start = 0
+
+  let subEnd = -1
+  for (let i = end - 1; i >= start; i--) {
+    const raw = trimmed[i]
+    const t = stripAgyBoxSides(raw).replace(/\s+/g, ' ').trim()
+    if (!t) continue
+    const cue = matchAgySubagentCueText(t)
+    if (cue.strong || cue.traj) {
+      subEnd = i
+      break
+    }
+    if (
+      i > start &&
+      !isDecorativeLine(trimmed[i - 1]) &&
+      !isDecorativeLine(raw) &&
+      !menuLine.test(trimmed[i - 1]) &&
+      !menuLine.test(raw) &&
+      !/^(?:● |⏺ |• |■ )/.test(raw)
+    ) {
+      const prev = stripAgyBoxSides(trimmed[i - 1]).replace(/\s+/g, ' ').trim()
+      if (prev) {
+        const prevCue = matchAgySubagentCueText(prev)
+        if (!prevCue.strong && !prevCue.traj) {
+          const soft = matchAgySubagentCueText(`${prev} ${t}`)
+          const hard = matchAgySubagentCueText(`${prev}${t}`)
+          if (soft.strong || soft.traj || hard.strong || hard.traj) {
+            subEnd = i
+            break
+          }
+        }
+      }
+    }
+  }
+  if (subEnd < 0) return false
+  return !hasAgyParentReturnBoundaryAfter(trimmed.slice(0, end), subEnd)
+}
+
+function hasAgyAmendInputBelowOptions(lines: string[]): boolean {
+  let end = lines.length
+  while (end > 0 && !lines[end - 1].trim()) end--
+  // Peel trailing footer lines first.
+  let skipped = 0
+  while (end > 0 && skipped < 12) {
+    const l = lines[end - 1]
+    const t = stripAgyBoxSides(l).trim()
+    if (!t) {
+      end--
+      skipped++
+      continue
+    }
+    if (menuLine.test(l) || submitRowRe.test(l) || agyYourAnswerLineRe.test(l) || agyAmendInputLineRe.test(l)) break
+    const escDis = matchWrappedAgyEscDisabledFooter(lines, end - 1)
+    if (escDis) {
+      skipped += end - escDis.start
+      end = escDis.start
+      continue
+    }
+    if (isStrictMenuKeyHintLine(l) || isDecorativeLine(l) || isStatusFooterLine(l) || isScrollHint(l)) {
+      end--
+      skipped++
+      continue
+    }
+    if (end >= 2 && !menuLine.test(lines[end - 2]) && !agyAmendInputLineRe.test(lines[end - 2]) && !agyYourAnswerLineRe.test(lines[end - 2])) {
+      const a = stripAgyBoxSides(lines[end - 2]).trim()
+      if (a && (isStrictMenuKeyHintLine(`${a} ${t}`) || isStrictMenuKeyHintLine(`${a}${t}`))) {
+        end -= 2
+        skipped += 2
+        continue
+      }
+    }
+    break
+  }
+  if (end <= 1) return false
+  const limit = Math.max(0, end - 12)
+  let sawPrompt = false
+  for (let i = end - 1; i >= limit; i--) {
+    const l = lines[i]
+    if (menuLine.test(l)) return sawPrompt
+    if (submitRowRe.test(l) || agyYourAnswerLineRe.test(l)) return false
+    if (isScrollHint(l)) continue
+    if (agyAmendInputLineRe.test(l)) {
+      sawPrompt = true
+      continue
+    }
+    const t = stripAgyBoxSides(l).trim()
+    if (!t || isDecorativeLine(l)) continue
+    if (sawPrompt) break
+  }
+  return false
+}
 
 function hasAgyTrailingFooter(lines: string[]): boolean {
   let end = lines.length
@@ -73,12 +412,13 @@ function hasAgyTrailingFooter(lines: string[]): boolean {
     if (
       agyMenuCtxDivRe.test(l) ||
       agyExclusiveFooterStatusRe.test(l) ||
-      agyMenuActiveSummaryRe.test(l) ||
-      agyMenuActiveItemRowRe.test(l)
+      agyMenuActiveItemRowRe.test(l) ||
+      /^[ \t]*(?:·[ \t]*)?\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b/i.test(l) ||
+      (end >= 2 && agyMenuStatusPairHeadRe.test(lines[end - 2]) && agyMenuStatusPairTailRe.test(l))
     ) {
       return true
     }
-    if (agyMenuRuleRe.test(l)) {
+    if (agyMenuRuleRe.test(l) || agyMenuActiveSummaryRe.test(l)) {
       end--
       skipped++
       continue
@@ -106,6 +446,11 @@ function trimAgyActiveItemsFooter(lines: string[]): string[] {
     ) {
       end--
       skipped++
+      continue
+    }
+    if (end >= 2 && agyMenuStatusPairHeadRe.test(lines[end - 2]) && agyMenuStatusPairTailRe.test(l)) {
+      end -= 2
+      skipped += 2
       continue
     }
     break
@@ -153,7 +498,7 @@ const notesContRe = /^\s+(?:to\s+add\s+notes|add\s+notes|notes)\s*$/i
 const chatFooterRe = /^\s*Chat about this\s*$/i
 const chatRowRe = /^\s*(?:❯\s+)?Chat about this\s*$/i
 const submitRowRe = /^(?:\s*([❯›>])\s+|\s+)(Submit(?:\s+All)?|Next)\s*$/
-const askFooterCueRe = /\bto\s+navigate\b|\bto\s+switch\b|\bspace\s+(?:to\s+)?toggle\b|\benter\s+(?:to\s+)?(?:select|submit(?:\s+all)?)\b|\bnotes:\s*press\s+n\b|←\s*back|→\s*next|\besc\s+(?:to\s+)?skip\b/i
+const askFooterCueRe = /\bto\s+navigate\b|\bto\s+switch\b|\bspace\s+(?:to\s+)?toggle\b|\benter\s+(?:to\s+)?(?:select|submit(?:\s+all)?)\b|\bnotes:\s*press\s+n\b|←\s*back|→\s*next|\besc\s+(?:to\s+)?(?:skip|later)\b/i
 
 const maxContLines = 12
 const menuFooterLimit = 6
@@ -1065,6 +1410,16 @@ function readMenu(
         footerLimit++
         continue
       }
+      const escDis = matchWrappedAgyEscDisabledFooter(lines, end - 1)
+      if (escDis) {
+        const span = end - escDis.start
+        end = escDis.start
+        totalSkipped += span
+        footerLimit++
+        hasFooterCue = true
+        seenRealFooter = true
+        continue
+      }
       const wrappedAskHint = joinWrappedAskHintEnd(lines, end - 1)
       if (wrappedAskHint && wrappedAskHint.start < end - 1) {
         const span = end - wrappedAskHint.start
@@ -1084,7 +1439,13 @@ function readMenu(
       ) {
         const a = lines[end - 2].trim()
         const b = l.trim()
-        if (a && b && !isAskKeyHintLine(a) && !isCompleteFooter(a) && isCompleteFooter(`${a} ${b}`)) {
+        if (
+          a &&
+          b &&
+          !isAskKeyHintLine(a) &&
+          !isCompleteFooter(a) &&
+          (isCompleteFooter(`${a} ${b}`) || isStrictMenuKeyHintLine(`${a} ${b}`) || isStrictMenuKeyHintLine(`${a}${b}`))
+        ) {
           hasFooterCue = true
           seenRealFooter = true
           end -= 2
@@ -1095,6 +1456,16 @@ function readMenu(
       }
     }
     if (!hasAskFooter) {
+      const escDis = matchWrappedAgyEscDisabledFooter(lines, end - 1)
+      if (escDis) {
+        const span = end - escDis.start
+        end = escDis.start
+        totalSkipped += span
+        footerLimit++
+        hasFooterCue = true
+        seenRealFooter = true
+        continue
+      }
       const wrappedHint = joinWrappedAskHintEnd(lines, end - 1)
       if (wrappedHint && wrappedHint.start < end - 1) {
         const span = end - wrappedHint.start
@@ -1114,7 +1485,12 @@ function readMenu(
       ) {
         const prev = lines[end - 2].trim()
         const cur = l.trim()
-        if (prev && cur && !isAskKeyHintLine(prev) && isCompleteFooter(`${prev} ${cur}`)) {
+        if (
+          prev &&
+          cur &&
+          !isAskKeyHintLine(prev) &&
+          (isCompleteFooter(`${prev} ${cur}`) || isStrictMenuKeyHintLine(`${prev} ${cur}`) || isStrictMenuKeyHintLine(`${prev}${cur}`))
+        ) {
           hasFooterCue = true
           seenRealFooter = true
           end -= 2
@@ -1337,11 +1713,105 @@ function readMenu(
   return { out, top, scrolled: startNum > 1 || hasScrollCue, selected: at }
 }
 
-// asksQuestion: the menu is a question of Claude Code's (AskUserQuestion),
-// its choices all there is to it: no command or edit to be shown first.
+const agyQuestionHdrRe = /^(?:─+\s*)?Question\s+(\d+)\s*\/\s*(\d+)(?:\s*─+)?(?:\s*[:：]\s*(.*))?$/i
+const agyQuestionPrefixRe = /^(?:─+\s*)?(?:Q(?:u(?:e(?:s(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?|Question(?:\s+\d*(?:\s*\/\s*\d*)?)?)$/i
+const agyQuestionParenHintRe = /^[(（].*[)）]$/
+
+function matchAgyQuestionHeader(lines: string[], top: number): { question: string; index: number; total: number } | null {
+  if (top <= 0 || !lines.length) return null
+  const floor = agyDialogFloor(lines, top)
+  const minIdx = Math.max(floor, top - 16)
+  const turnBoundaryRe = /^(?:● |⏺ |• |■ |⎿ )/
+  const isStopLine = (raw: string) =>
+    turnBoundaryRe.test(raw) || menuLine.test(raw) || isStrictMenuKeyHintLine(raw)
+
+  let matched: RegExpExecArray | null = null
+  let hdrEnd = -1
+  for (let i = top - 1; i >= minIdx; i--) {
+    const raw = lines[i]
+    if (isStopLine(raw) || matchAgyDialogHeaderAt(lines, i)) break
+    const cur = stripAgyBoxSides(raw).trim()
+    if (!cur) continue
+    const m = agyQuestionHdrRe.exec(cur)
+    if (m) {
+      matched = m
+      hdrEnd = i
+      break
+    }
+    // Support 2-line hard/soft wrapped header prefix at narrow 36-col panes
+    // (e.g. "Question" on i-1 + "1/2: ..." on i, or "── Question 1/" + "2 ──").
+    if (i - 1 >= minIdx) {
+      const prevRaw = lines[i - 1]
+      if (!isStopLine(prevRaw) && !isDecorativeLine(prevRaw) && !isRuleLine(prevRaw)) {
+        const prev = stripAgyBoxSides(prevRaw).trim()
+        if (prev && !agyQuestionHdrRe.test(prev) && agyQuestionPrefixRe.test(prev)) {
+          const m2 = agyQuestionHdrRe.exec(`${prev} ${cur}`) ?? agyQuestionHdrRe.exec(`${prev}${cur}`)
+          if (m2) {
+            matched = m2
+            hdrEnd = i
+            break
+          }
+        }
+      }
+    }
+  }
+  if (!matched || hdrEnd < 0) return null
+  const index = Number(matched[1])
+  const total = Number(matched[2])
+  if (!Number.isFinite(index) || !Number.isFinite(total) || index < 1 || total < 1 || index > total) return null
+
+  const parts: string[] = []
+  const inline = (matched[3] ?? '').replace(/\s+/g, ' ').trim()
+  if (inline) parts.push(inline)
+  for (let k = hdrEnd + 1; k < top; k++) {
+    const raw = lines[k]
+    if (isDecorativeLine(raw) || isRuleLine(raw)) continue
+    const t = stripAgyBoxSides(raw).replace(/\s+/g, ' ').trim()
+    if (!t || agyQuestionParenHintRe.test(t)) continue
+    parts.push(t)
+  }
+  if (!parts.length) return null
+  const cjk = /[\u3000-\u9fff\uff00-\uffef]/
+  const qText = parts
+    .reduce((a, b) => (cjk.test(a.slice(-1)) || cjk.test(b[0]) ? a + b : a + ' ' + b))
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!qText) return null
+  return { question: qText, index, total }
+}
+
+// asksQuestion: the menu is a question of Claude Code's (AskUserQuestion) or
+// Antigravity's (AskQuestionModel), its choices all there is to it: no command
+// or edit to be shown first.
 export function asksQuestion(text: string): boolean {
-  const m = menuAt(text.split('\n'))
-  return m.top >= 0 && m.asks
+  const rawLines = text.replace(/\r/g, '').split('\n')
+  const m = menuAt(rawLines)
+  if (m.top >= 0 && m.asks) return true
+  const isAgy = hasAgyTrailingFooter(rawLines)
+  const lines = isAgy ? trimAgyActiveItemsFooter(rawLines) : rawLines
+  if (
+    isAgySubagentOrAgentView(lines) ||
+    isAgySubagentOrAgentView(rawLines) ||
+    hasAgyExpandedView(lines) ||
+    hasAgyExpandedView(rawLines) ||
+    hasAgyAmendInputBelowOptions(lines) ||
+    hasAgyAmendInputBelowOptions(rawLines) ||
+    hasAgyWriteInOpen(lines) ||
+    hasAgyWriteInOpen(rawLines)
+  ) {
+    return false
+  }
+  const ma = menuAt(lines, false, true, undefined, false, true, true, true)
+  if (ma.top > 0 && ma.out.length >= 2 && matchAgyQuestionHeader(lines, ma.top) !== null) {
+    return true
+  }
+  if (isAgy && lines.length < rawLines.length) {
+    const maRaw = menuAt(rawLines, false, true, undefined, false, true, true, true)
+    if (maRaw.top > 0 && maRaw.out.length >= 2 && matchAgyQuestionHeader(rawLines, maRaw.top) !== null) {
+      return true
+    }
+  }
+  return false
 }
 
 export function codexMenu(text: string): { out: Choice[]; top: number; scrolled: boolean } {
@@ -1807,7 +2277,18 @@ export function choices(text: string, agent?: string): Choice[] {
   if (agent === 'agy') {
     const rawLines = text.replace(/\r/g, '').split('\n')
     const trimmed = trimAgyActiveItemsFooter(rawLines)
-    if (hasAgyWriteInOpen(trimmed) || hasAgyWriteInOpen(rawLines)) return []
+    if (
+      isAgySubagentOrAgentView(trimmed) ||
+      isAgySubagentOrAgentView(rawLines) ||
+      hasAgyExpandedView(trimmed) ||
+      hasAgyExpandedView(rawLines) ||
+      hasAgyAmendInputBelowOptions(trimmed) ||
+      hasAgyAmendInputBelowOptions(rawLines) ||
+      hasAgyWriteInOpen(trimmed) ||
+      hasAgyWriteInOpen(rawLines)
+    ) {
+      return []
+    }
     const out = menuAt(trimmed, false, true, undefined, false, true, true, true).out
     if (out.length) return out
     if (trimmed.length < rawLines.length) {
@@ -2133,12 +2614,12 @@ const terminalReloginRe = /(?:paste\s+(?:the\s+)?(?:auth(?:entication)?\s+)?code
 const terminalSetupRe = /(?:connect\s+a\s+provider|select\s+(?:a\s+)?provider|enter\s+your\s+api\s+key|configure\s+(?:your\s+)?api\s+key)/i
 
 export function question(text: string): string {
-  let lines = text.split('\n')
+  let lines = text.replace(/\r/g, '').split('\n')
   let { out: opts, top, asks } = menuAt(lines)
-  if (top < 0) {
+  if (top < 0 || hasAgyTrailingFooter(lines)) {
     const trimmed = trimAgyActiveItemsFooter(lines)
     if (trimmed.length < lines.length) {
-      const m2 = menuAt(trimmed)
+      const m2 = menuAt(trimmed, false, true)
       if (m2.top >= 0) {
         lines = trimmed
         opts = m2.out
@@ -2147,15 +2628,34 @@ export function question(text: string): string {
       }
     }
   }
+  if (top > 0) {
+    const agyQ = matchAgyQuestionHeader(lines, top)
+    if (agyQ) {
+      const formatted = agyQ.total > 1 ? `Question ${agyQ.index}/${agyQ.total}: ${agyQ.question}` : agyQ.question
+      return formatted.length <= 600 ? formatted : '…' + formatted.slice(-599)
+    }
+  }
   const strip = (l: string) => l.replace(/^[\s│|╭╮╰╯─━┌┐└┘├┤]+|[\s│|╭╮╰╯─━┌┐└┘├┤]+$/g, '')
   for (let i = top - 1, n = 0; top > 0 && i >= 0 && n < 6; i--, n++) {
     const l = strip(lines[i])
     if (!l || (asks && /^[(（].*[)）]$/.test(l))) continue // (a question's "(Choose one)" under it)
+    if (i > 0) {
+      const wrappedHdr = matchAgyDialogHeaderAt(lines, i - 1)
+      if (wrappedHdr && wrappedHdr.span === 2 && /[?？]$/.test(wrappedHdr.canonical)) {
+        return wrappedHdr.canonical
+      }
+    }
+    const singleHdr = matchAgyDialogHeaderAt(lines, i)
+    if (singleHdr && /[?？]$/.test(singleHdr.canonical)) {
+      return singleHdr.canonical
+    }
     if (!/[?？]$/.test(l)) {
       // Allow explanation lines or wrapped/structural trust & startup headers above the menu.
       const tb = trustPromptBlock(lines, top, opts) ?? nonToolStartupBlock(lines, top, opts, asks)
       if (tb?.question) return tb.question
       for (let k = i - 1; k >= 0 && i - k <= 6; k--) {
+        const hdr = matchAgyDialogHeaderAt(lines, k)
+        if (hdr && hdr.cat === 'workspace_trust') return hdr.canonical
         const above = strip(lines[k])
         if (!above) continue
         const tm = trustQuestionRe.exec(above)
@@ -2171,8 +2671,8 @@ export function question(text: string): string {
       if (quoted ? !/^\s*│/.test(lines[j]) : !strip(lines[j]) || dashedRule.test(lines[j]) || (asks && (isRuleLine(lines[j]) || isAskTabBoundaryAt(lines, j)))) break
       const above = strip(lines[j])
       // (Another menu's: only what it goes on from, wrapped: a line not
-      // ended, the next going on in lower case or in Chinese.)
-      if (!asks && (/[.。!！?？:：]$/.test(above) || !/^[a-z\u3000-\u9fff]/.test(parts[0]))) break
+      // ended, the next going on in lower case, Chinese, or an uppercase acronym/token like "URL?".)
+      if (!asks && (/[.。!！?？:：]$/.test(above) || !/^(?:[a-z\u3000-\u9fff]|[A-Z]{2,}(?:\b|[?？]))/.test(parts[0]))) break
       if (above) parts.unshift(above)
     }
     const cut = asks && j >= 0 && i - j > (quoted ? 24 : 3) && (quoted ? /^\s*│/.test(lines[j]) : !!strip(lines[j]))
@@ -2684,14 +3184,102 @@ function isRuleInsideHeredoc(lines: string[], ruleIdx: number, endIdx: number, f
   return false
 }
 
+function agyPromptBlock(lines: string[], top: number): PromptBlock | null {
+  if (top <= 0) return null
+  // Locate a ToolConfirmationModel header (1-2 lines, soft or hard wrapped)
+  // directly above the menu options.
+  let hdrIdx = -1
+  let hdrSpan = 0
+  let hdrCanonical = ''
+  let hdrCat: (typeof agyConfirmHeaderTable)[number]['cat'] | '' = ''
+  for (let i = top - 1, nonBlank = 0; i >= 0 && nonBlank < 6; i--) {
+    const t = stripAgyBoxSides(lines[i]).trim()
+    if (!t || isDecorativeLine(lines[i])) continue
+    nonBlank++
+    if (i > 0) {
+      const m2 = matchAgyDialogHeaderAt(lines, i - 1)
+      if (m2 && m2.span === 2 && m2.cat !== 'workspace_trust' && m2.cat !== 'generic') {
+        hdrIdx = i - 1
+        hdrSpan = 2
+        hdrCanonical = m2.canonical
+        hdrCat = m2.cat
+        break
+      }
+    }
+    const m1 = matchAgyDialogHeaderAt(lines, i)
+    if (m1 && m1.cat !== 'workspace_trust' && m1.cat !== 'generic') {
+      hdrIdx = i
+      hdrSpan = 1
+      hdrCanonical = m1.canonical
+      hdrCat = m1.cat
+      break
+    }
+    if (!/Confirm the command is safe/i.test(t) && !/^Reason:/i.test(t)) {
+      break
+    }
+  }
+  if (hdrIdx < 0 || !hdrCat) return null
+
+  const bound = agyDialogFloor(lines, top)
+  const above = lines.slice(bound, hdrIdx).map((l) => stripAgyBoxSides(l).replace(/\s+$/, ''))
+  const below = lines.slice(hdrIdx + hdrSpan, top).map((l) => stripAgyBoxSides(l).replace(/\s+$/, ''))
+  const previewRaw = [...above, ...below]
+  const bodyLines: string[] = []
+  const reasonParts: string[] = []
+  const noteParts: string[] = []
+  for (let i = 0; i < previewRaw.length; i++) {
+    const raw = previewRaw[i]
+    const t = raw.trim()
+    if (!t || isDecorativeLine(raw)) continue
+    if (/^Requesting permission for:?$/i.test(t)) continue
+    if (/^(?:Reason|Safety check|Warning):/i.test(t)) {
+      reasonParts.push(t)
+      continue
+    }
+    if (/^Confirm the command is safe to run outside the sandbox\.?$/i.test(t)) {
+      noteParts.push(t)
+      continue
+    }
+    if (
+      i + 1 < previewRaw.length &&
+      /^Confirm the command is safe to run outside the sandbox\.?$/i.test(`${t} ${previewRaw[i + 1].trim()}`)
+    ) {
+      noteParts.push(`${t} ${previewRaw[i + 1].trim()}`)
+      i++
+      continue
+    }
+    bodyLines.push(raw.replace(/^ {2}/, ''))
+  }
+  if (bodyLines.length === 0 && reasonParts.length === 0 && noteParts.length === 0) {
+    return null
+  }
+  const head = hdrCanonical
+  const reason = reasonParts.join(' ').trim()
+  const promptNote = noteParts.join(' ').trim()
+  return {
+    head,
+    lines: bodyLines,
+    promptBody: bodyLines.join('\n'),
+    question: hdrCanonical,
+    ...(promptNote ? { promptNote } : {}),
+    ...(reason ? { reason } : {}),
+  }
+}
+
 export function promptBlock(text: string): PromptBlock | null {
-  const lines = text.split('\n')
-  const { out: opts, top, asks } = menuAt(lines)
+  const rawLines = text.replace(/\r/g, '').split('\n')
+  const trimmed = hasAgyTrailingFooter(rawLines) ? trimAgyActiveItemsFooter(rawLines) : rawLines
+  let lines = trimmed
+  let { out: opts, top, asks } = menuAt(lines)
+  if (top < 0 && trimmed.length < rawLines.length) {
+    lines = rawLines
+    ;({ out: opts, top, asks } = menuAt(lines))
+  }
   if (top < 0) return null
   let q = top - 1
   while (q >= 0 && !lines[q].trim()) q--
   if (q < 1 || !/[?？]\s*$/.test(lines[q])) {
-    return trustPromptBlock(lines, top, opts, asks) ?? nonToolStartupBlock(lines, top, opts, asks)
+    return agyPromptBlock(lines, top) ?? trustPromptBlock(lines, top, opts, asks) ?? nonToolStartupBlock(lines, top, opts, asks)
   }
   const isPermHeadLine = (raw: string): boolean => {
     if (/^(?:  |\t)/.test(raw)) return false
@@ -2751,7 +3339,12 @@ export function promptBlock(text: string): PromptBlock | null {
     }
   }
   if (start < 0) {
-    return clippedClaudePermBlock(lines, top, q, opts, asks) ?? trustPromptBlock(lines, top, opts, asks) ?? nonToolStartupBlock(lines, top, opts, asks)
+    return (
+      agyPromptBlock(lines, top) ??
+      clippedClaudePermBlock(lines, top, q, opts, asks) ??
+      trustPromptBlock(lines, top, opts, asks) ??
+      nonToolStartupBlock(lines, top, opts, asks)
+    )
   }
   let body = lines.slice(start, q).map((l) => l.replace(/\s+$/, ''))
   while (body.length && !body[0].trim()) body.shift()
@@ -2777,7 +3370,7 @@ export function promptBlock(text: string): PromptBlock | null {
     }
   }
   if (body.length < 2 || !promptHead.test(body[0].trim())) {
-    return trustPromptBlock(lines, top, opts, asks) ?? nonToolStartupBlock(lines, top, opts, asks)
+    return agyPromptBlock(lines, top) ?? trustPromptBlock(lines, top, opts, asks) ?? nonToolStartupBlock(lines, top, opts, asks)
   }
   const head = body[0].trim()
   const parts = extractPromptParts(body.slice(1), head, false)
@@ -2996,21 +3589,46 @@ export function terminalOnlyStartupReason(text: string): 'relogin' | 'setup' | n
 }
 
 // escActionOf infers the semantic action of the Esc key from the menu footer so
-// cards never mislabel "esc back" or "esc skip" as "Press Esc to refuse".
-export type EscAction = 'back' | 'skip' | 'cancel' | 'dismiss' | 'reject' | 'none'
+// cards never mislabel "esc back", "esc skip", or "esc later" as "Press Esc to refuse".
+export type EscAction = 'back' | 'skip' | 'later' | 'cancel' | 'dismiss' | 'reject' | 'none'
 export function escActionOf(text: string, agent?: string): EscAction {
-  if (/Accept this file edit\?|Esc disabled during file edits/i.test(text)) return 'none'
   const rawLines = text.replace(/\r/g, '').split('\n')
-  const trimmed = agent === 'agy' || hasAgyTrailingFooter(rawLines) ? trimAgyActiveItemsFooter(rawLines) : rawLines
-  const lines = trimmed
+  const isAgy = agent === 'agy' || hasAgyTrailingFooter(rawLines)
+  const trimmed = isAgy ? trimAgyActiveItemsFooter(rawLines) : rawLines
+  // Scope file-edit Esc-disabled detection strictly to the current active
+  // bottom dialog block so historical file-edit approvals in scrollback never
+  // override the current dialog's footer (e.g. "Esc Later").
+  let activeLines: string[]
+  const activeMenu = menuAt(trimmed, false, isAgy)
+  if (activeMenu.top >= 0) {
+    const floor = isAgy ? agyDialogFloor(trimmed, activeMenu.top) : activeDialogFloor(trimmed, activeMenu.top)
+    activeLines = trimmed.slice(floor)
+  } else {
+    const pr = promptRegion(text, agent)
+    activeLines = pr.found ? pr.lines : trimmed.slice(-12)
+  }
+  const activeNonEmpty = activeLines.filter((l) => l.trim().length > 0)
+  for (let i = 0; i < activeNonEmpty.length; i++) {
+    if (matchWrappedAgyEscDisabledFooter(activeNonEmpty, i)) return 'none'
+    const hdr = matchAgyDialogHeaderAt(activeNonEmpty, i)
+    if (hdr && hdr.cat === 'file_edit' && /^Accept this file edit\?$/i.test(hdr.canonical)) return 'none'
+  }
+  const lines = activeLines
     .map((l) => stripBoxLine(l))
     .filter(Boolean)
-  const tail = lines.slice(-3).join(' ')
-  if (/\besc\s+(?:to\s+)?(?:go\s+)?back\b/i.test(tail)) return 'back'
-  if (/\besc\s+(?:to\s+)?skip\b/i.test(tail)) return 'skip'
-  if (/\besc\s+(?:to\s+)?dismiss\b/i.test(tail)) return 'dismiss'
-  if (/\besc\s+(?:to\s+)?(?:cancel|close|interrupt)\b/i.test(tail)) return 'cancel'
-  if (/(?:↑\/↓|↑↓)\s+navigate\s*·\s*enter\s+confirm\b/i.test(tail) && !/\besc\b/i.test(tail)) return 'none'
+  const tailLines = lines.slice(-4)
+  const tailSoft = tailLines.join(' ')
+  const tailCandidates = [tailSoft]
+  for (let i = 0; i + 1 < tailLines.length; i++) {
+    tailCandidates.push(`${tailLines[i]}${tailLines[i + 1]}`)
+  }
+  const tailMatches = (re: RegExp) => tailCandidates.some((s) => re.test(s))
+  if (tailMatches(/\besc\s+(?:to\s+)?(?:go\s+)?back\b/i)) return 'back'
+  if (tailMatches(/\besc\s+(?:to\s+)?skip\b/i)) return 'skip'
+  if (tailMatches(/\besc\s+(?:to\s+)?later\b/i)) return 'later'
+  if (tailMatches(/\besc\s+(?:to\s+)?dismiss\b/i)) return 'dismiss'
+  if (tailMatches(/\besc\s+(?:to\s+)?(?:cancel|close|interrupt)\b/i)) return 'cancel'
+  if (tailMatches(/(?:↑\/↓|↑↓)\s+navigate\s*·\s*enter\s+confirm\b/i) && !tailMatches(/\besc\b/i)) return 'none'
   return 'reject'
 }
 
@@ -3407,6 +4025,96 @@ function menuSubjectOf(lines: string[], top: number, codex: boolean): string {
     .join('\n')
 }
 
+function agyDialogFloor(lines: string[], top: number): number {
+  if (top <= 0 || !lines.length) return 0
+  let bound = 0
+  let hasRuleBound = false
+  let permHeadIdx = -1
+  let hasPreviewBelowHead = false
+  let boxDepth = 0
+  let seenContent = false
+  for (let i = top - 1; i >= 0; i--) {
+    const l = lines[i]
+    const trimmed = l.trim()
+    if (/^[ \t]*[╰└][─━]/.test(l)) {
+      boxDepth++
+      continue
+    }
+    if (/^[ \t]*[╭┌][─━]/.test(l)) {
+      if (boxDepth > 0) {
+        boxDepth--
+        continue
+      }
+      bound = i
+      hasRuleBound = true
+      break
+    }
+    if (boxDepth > 0) continue
+    const indented = /^(?:  |\t)/.test(l)
+    if (/^(?:● |⏺ |⎿ )/.test(l) || (/^(?:❯ |› )/.test(l) && !menuLine.test(l))) {
+      if (seenContent) {
+        bound = i + 1
+        break
+      }
+      continue
+    }
+    if (/^[ \t]*(?:─+[ \t]*)?Question(?:[ \t]+\d+\s*\/\s*\d+)?(?:[ \t]*─+|[ \t]*[:：].*)?[ \t]*$/i.test(trimmed)) {
+      seenContent = true
+      continue
+    }
+    if (!indented && isSolidRuleLine(l)) {
+      if (seenContent) {
+        if (isRuleInsideHeredoc(lines, i, top, 0)) continue
+        bound = i + 1
+        hasRuleBound = true
+        break
+      }
+      continue
+    }
+    if (seenContent && (menuLine.test(l) || submitRowRe.test(l) || isAgyCompleteFooter(trimmed) || isAskKeyHintLine(trimmed) || isCompleteFooter(trimmed))) {
+      if (!isRuleInsideHeredoc(lines, i, top, 0)) {
+        bound = i + 1
+        break
+      }
+    }
+    if (!trimmed || isDecorativeLine(l) || isBoxLine(l)) continue
+    const unboxed = stripAgyBoxSides(l)
+    const clean = unboxed.trim()
+    const leadSpaces = /^ */.exec(unboxed)![0].length
+    if (permHeadIdx < 0 && leadSpaces <= 1 && !isRuleInsideHeredoc(lines, i, top, 0)) {
+      const m = matchAgyDialogHeaderAt(lines.slice(0, top), i)
+      if (m) {
+        permHeadIdx = i
+        hasPreviewBelowHead = seenContent && m.span === 1
+        seenContent = true
+        continue
+      }
+    }
+    if (!/^Confirm the command is safe to run outside the sandbox\.?$/i.test(clean)) {
+      seenContent = true
+    }
+  }
+  if (!hasRuleBound && permHeadIdx >= bound && hasPreviewBelowHead) {
+    return permHeadIdx
+  }
+  return bound
+}
+
+// agySubjectOf extracts an agy dialog's subject WITHOUT truncating away the
+// command/file/URL preview sitting above "Run this command?" or other headers.
+function agySubjectOf(lines: string[], top: number): string {
+  const bound = agyDialogFloor(lines, top)
+  return lines
+    .slice(bound, top)
+    .filter((l) => {
+      const t = l.trim()
+      return t && !isDecorativeLine(l) && !isBoxLine(l)
+    })
+    .map((l) => stripBoxLine(l))
+    .filter(Boolean)
+    .join('\n')
+}
+
 // menuPromptSame mirrors Go's MenuPromptSameFor: compares two screens of the
 // same agent's menu allowing whitespace differences ONLY at '\n' wrap points
 // (both subject and option labels), while staying strict on option count,
@@ -3429,8 +4137,24 @@ export function menuPromptSame(a: string, b: string, agent?: string): boolean {
       if (m.top < 0 || !m.out.length) return null
       return { opts: m.out, subject: menuSubjectOf(cx.lines, m.top, true) }
     }
+    if (agent === 'agy') {
+      const rawLines = text.replace(/\x00/g, '').replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
+      const trimmed = trimAgyActiveItemsFooter(rawLines)
+      const tryLines = (ls: string[]) => {
+        if (isAgySubagentOrAgentView(ls) || hasAgyExpandedView(ls) || hasAgyAmendInputBelowOptions(ls)) return null
+        const m = menuAt(ls, false, true, undefined, false, true)
+        if (m.top < 0 || !m.out.length) return null
+        return { opts: m.out, subject: agySubjectOf(ls, m.top) }
+      }
+      if (trimmed.length < rawLines.length) {
+        if (isAgySubagentOrAgentView(trimmed) || hasAgyExpandedView(trimmed) || hasAgyAmendInputBelowOptions(trimmed)) return null
+        const res = tryLines(trimmed)
+        if (res) return res
+      }
+      return tryLines(rawLines)
+    }
     const lines = text.replace(/\r/g, '').replace(/\x1b\[[0-9;:]*m/g, '').replace(/\n+$/, '').split('\n')
-    const m = menuAt(lines, false, agent === 'agy', undefined, false, agent === 'agy')
+    const m = menuAt(lines, false, false, undefined, false, false)
     if (m.top < 0 || !m.out.length) return null
     return { opts: m.out, subject: menuSubjectOf(lines, m.top, false) }
   }
@@ -3557,7 +4281,7 @@ function ruleAbove(lines: string[], top: number): number {
 
 function isAgyCompleteFooter(t: string): boolean {
   if (!t || t.includes('❯') || t.includes('›')) return false
-  if (agyEscDisabledHintRe.test(t)) return true
+  if (isAgyEscDisabledFooter(t)) return true
   return isStrictMenuKeyHintLine(t) && /\b(?:esc|enter)\b/i.test(t)
 }
 
@@ -3567,7 +4291,7 @@ function isAgyCompleteFooter(t: string): boolean {
 // key, then "to" and what it does ("enter the room to see" is not one). A footer line is made of these
 // alone, joined by "·".
 const footerKey = String.raw`(?:esc|enter|tab|space|shift\+tab|ctrl\+\w+|alt\+\w+|[↑↓←→]+(?:\/[↑↓←→]+)?)`
-const footerAction = String.raw`(?:cancel|close|skip|go\s+back|back|dismiss|interrupt|exit|quit|select|confirm|continue|submit(?:\s+(?:all|answer))?|choose|pick|navigate(?:\s+questions)?|switch(?:\s+questions)?|move|amend|add\s+notes|toggle(?:\s+[\w-]+)?|cycle(?:\s+[\w-]+)?|approve(?:\s+with\s+this\s+feedback)?|edit(?:\s+in\s+vim)?|expand|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)`
+const footerAction = String.raw`(?:cancel|close|skip|later|go\s+back|back|dismiss|interrupt|exit|quit|select|confirm|continue|submit(?:\s+(?:all|answer))?|choose|pick|navigate(?:\s+questions)?|switch(?:\s+questions)?|move|amend|add\s+notes|toggle(?:\s+[\w-]+)?|cycle(?:\s+[\w-]+)?|approve(?:\s+with\s+this\s+feedback)?|edit(?:\s+in\s+vim)?|expand|hide|view(?:\s+all)?|report(?:\s+unwanted\s+prompt)?|manage)`
 const footerHint = new RegExp(String.raw`^(?:${footerKey}(?:\/[\w↑↓←→]+)?(?:\s+(?:keys|[a-z]|\w+\+\w+))?|n)\s+to\s+${footerAction}$`, 'i')
 
 function isCompleteFooter(s: string): boolean {
@@ -3597,6 +4321,7 @@ function lastFooter(lines: string[]): { end: number } | -1 {
     if (!t) continue
     if (isCompleteFooter(t) || isAgyCompleteFooter(t)) return { end: i + 1 }
     if (lines[i].includes('❯') || menuLine.test(lines[i])) continue
+    if (matchWrappedAgyEscDisabledFooter(lines, i)) return { end: i + 1 }
     const wrappedAsk = joinWrappedAskHintEnd(lines, i)
     if (wrappedAsk && wrappedAsk.start < i) return { end: i + 1 }
     // "Esc to cancel · ctrl+x r to report" / "unwanted prompt":
@@ -3712,14 +4437,27 @@ export function checkDialogReady(agent: string, rawScreen: string): DialogReadin
   }
 
   if (ag === 'agy') {
-    const m = menuAt(lines, false, true, undefined, false, true)
-    if (m.top < 0 || m.out.length < 2 || m.selected < 0) return notReady('agy_dialog_not_ready')
-    return {
-      ready: true,
-      choices: m.out,
-      selected: m.selected,
-      subject: menuSubjectOf(lines, m.top, false),
+    const trimmed = trimAgyActiveItemsFooter(lines)
+    const checkLines = (ls: string[]): DialogReadiness | null => {
+      if (isAgySubagentOrAgentView(ls)) return notReady('agy_subagent_view')
+      if (hasAgyExpandedView(ls)) return notReady('agy_expanded_view')
+      if (hasAgyAmendInputBelowOptions(ls)) return notReady('agy_amend_active')
+      const m = menuAt(ls, false, true, undefined, false, true)
+      if (m.top < 0 || m.out.length < 2 || m.selected < 0) return null
+      return {
+        ready: true,
+        choices: m.out,
+        selected: m.selected,
+        subject: agySubjectOf(ls, m.top),
+      }
     }
+    if (trimmed.length < lines.length) {
+      const res = checkLines(trimmed)
+      if (res) return res
+    }
+    const res = checkLines(lines)
+    if (res) return res
+    return notReady('agy_dialog_not_ready')
   }
 
   const dv = devinAsk(plain)

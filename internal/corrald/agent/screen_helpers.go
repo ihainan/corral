@@ -674,7 +674,7 @@ const (
 	agyCanonicalTopRule        = "────────────"
 	agyBoxMaxHeight            = 88
 	agyClearDraftMaxLines      = 256
-	agyBoxMaxFooterLines       = 8
+	agyBoxMaxFooterLines       = 14
 	agyBoxMaxAutocompleteLines = 20
 	agyBoxMaxFooterScan        = 24
 	agyBoxMaxShifts            = 2
@@ -684,19 +684,50 @@ var (
 	agyContextDividerRe         = regexp.MustCompile(`^─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
 	agyContextDividerCtxFirstRe = regexp.MustCompile(`^─{2,}[ \t]+ctx[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?[ \t]+─{2,}[ \t]*$`)
 	agyAuxMoreLinesRe           = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
+	agyAuxMoreLinesDownRe       = regexp.MustCompile(`^[ \t]*↓[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyFoldedMoreLinesRe        = regexp.MustCompile(`^[ \t]*[↑↓][ \t]+([0-9]+)[ \t]+more[ \t]+lines?[ \t]*$`)
-	agyAuxAttachRe              = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
-	agyAuxInterruptedRe         = regexp.MustCompile(`^[ \t]*⎿[ \t]+(?:Interrupted|Compaction cancelled)(?:[ \t·]|$)`)
+	agyAuxAttachCollapsedRe     = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
+	agyAuxAttachExpandedRe      = regexp.MustCompile(`^[ \t]*▾[ \t]+📎`)
+	agyAuxAttachItemStartRe     = regexp.MustCompile(`^[ \t]+[0-9]+\.[ \t]+[^ \t]`)
+	agyAuxAttachItemFullRe      = regexp.MustCompile(`(?i)^[0-9]+\.[ \t]+.+[ \t]*·[ \t]*[a-z0-9.+-]+/[a-z0-9.+-]+[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[ \t]*(?:b|kb|mb|gb|tb|bytes?)$`)
+	agyAuxAttachTailHintRe      = regexp.MustCompile(`(?i)(?:\(ctrl\+o[ \t]+to[ \t]+(?:expand|collapse)\)|[0-9]+(?:\.[0-9]+)?[ \t]*(?:b|kb|mb|gb|tb|bytes?)\))$`)
+	agyAuxNoticeStartRe         = regexp.MustCompile(`^[ \t]*⎿[ \t]+`)
+	agyAuxBlockStarterRe        = regexp.MustCompile(`^[ \t]*(?:↑|↓|▸|►|▶|▾|📎|⎿)`)
 	agyCol0ChevronRe            = regexp.MustCompile(`^[>!:](?:[ \t]|$)`)
 	agyFooterOptionLineRe       = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?[0-9]+\.[ \t]`)
+	agyOptionOneLineRe          = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?1\.[ \t]`)
 	agyFooterCheckboxLineRe     = regexp.MustCompile(`^[ \t]*\[[ xX✓]\][ \t]`)
 	agyCol0AssistantRe          = regexp.MustCompile(`^●[ \t]`)
 	agyQuestionHeaderRe         = regexp.MustCompile(`(?im)^[ \t]*Question[ \t]+\d+/\d+`)
 	agyWorkingCancelRe          = regexp.MustCompile(`(?i)^\s*esc\s+to\s+cancel\b`)
-	agyActiveItemRowRe          = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|[0-9]+[hms][0-9hms]*)[ \t]*$)`)
-	agyActiveSummaryRe          = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\))(?:[^a-z0-9_]|$)`)
-	agyFooterStatusRe           = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)(?:[ \t]|$)|^[ \t]*(?:auto|plan|accept[- ]edits|default)[ \t]+·[ \t]+|[ \t]{2,}(?:auto|plan|accept[- ]edits)[ \t]+·[ \t]+|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$)|^[ \t]*·[ \t]*(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$)|⚑[ \t]*[0-9]+[ \t]+needs[ \t]+you|alt\+\[[ \t]*agents)`)
+	agyActiveItemRowRe          = regexp.MustCompile(`(?i)^(?:●[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|(?:.*[ \t]+)?\((?:running|working|queued|in progress)\)[ \t]*$)|(?:[ \t]+●|[ \t]*[◐○◌▸►▶])[ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|\(in progress\)|[0-9]+[hms][0-9hms]*)[ \t]*$))`)
+	agyActiveSummaryRe          = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)(?:[^a-z0-9_]|$)`)
+	agyFooterMoreRe             = regexp.MustCompile(`(?i)^[ \t]*[↑↓][ \t]+[0-9]+[ \t]+more(?:[ \t]+(?:lines?|items?|tasks?|subagents?|agents?))?[ \t]*$`)
+	agyFooterStatusRe           = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|press (?:↑|up) to edit queued messages|press \? for help|update available|shift\+tab|bash mode|reverse-i-search|search mode|-- (?:normal|insert|visual|v-line|replace) --)(?:[ \t]|$)|^[ \t]*press[ \t]+[^ \t]+(?:[ \t]+[^ \t]+)?[ \t]+again[ \t]+to[ \t]+(?:exit|detach|send|clear|interrupt|cancel|quit)(?:[^a-z0-9_]|$)|^[ \t]*(?:auto|plan|accept[- ]edits|default)[ \t]+·(?:[ \t]|$)|[ \t]{2,}(?:auto|plan|accept[- ]edits)[ \t]+·(?:[ \t]|$)|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$)|^[ \t]*·[ \t]*(?:none|low|medium|high|xhigh|max|extra|/agents|/tasks|ai(?:[ \t]+credits)?:[ \t]*[0-9]|[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?))(?:[ \t·]|$)|^[ \t]*(?:·[ \t]*)?ai(?:[ \t]+credits)?:[ \t]*[0-9]|^[ \t]*(?:·[ \t]*)?/(?:agents|tasks)(?:[ \t·]|$)|⚑[ \t]*[0-9]+[ \t]+needs[ \t]+you|alt\+\[[ \t]*agents)`)
+	agyStatusTailRe             = regexp.MustCompile(`(?i)^(?:(?:none|low|medium|high|xhigh|max|extra)(?:[ \t]+·|[ \t]*$)|(?:auto|plan|accept[- ]edits|default)[ \t]+·|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*(?:[ \t]+·|[ \t]*$)|(?:[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)|/(?:agents|tasks)|ai(?:[ \t]+credits)?:[ \t]*[0-9]|⚑[ \t]*[0-9]+[ \t]+needs[ \t]+you|alt\+\[[ \t]*agents)(?:[ \t·]|$))`)
+	agyStatusHeadOnlyRe         = regexp.MustCompile(`(?i)^(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*$|^(?:auto|plan|accept[- ]edits|default)$`)
+	agyPickerEnterActionRe      = regexp.MustCompile(`(?i)\benter[ \t]+(?:to[ \t]+)?(?:select|open|resume|save|switch|apply|restore|rewind|view|toggle)\b`)
+	agyPickerEscCloseRe         = regexp.MustCompile(`(?i)\besc(?:ape)?\s+(?:to\s+)?(?:close|back|go\s+back|dismiss|exit|return|quit|cancel)\b`)
+	agyPickerNavRe              = regexp.MustCompile(`(?i)(?:↑/?↓|↑↓|←/?→|j/k)\s*(?:to\s+)?(?:move|select|navigate|scroll|switch|browse)|enter\s+(?:to\s+)?(?:select|open|switch|view|apply|restore|rewind|resume|toggle)`)
+	agyPickerEscWordRe          = regexp.MustCompile(`(?i)\besc(?:ape)?\b`)
+	agyChoiceCursorRe           = regexp.MustCompile(`(?m)^[ \t]*[>›❯][ \t]*\d+\.[ \t]+\S`)
+	agyQueuedBulletRe           = regexp.MustCompile(`^[ \t]*[▸►▶][ \t]+(.+?)\s*$`)
+	agyQueuedHintRe             = regexp.MustCompile(`\s*\(alt\+m to send immediately\)\s*$`)
+	agyQueuedPausedRe           = regexp.MustCompile(`(?i)^[ \t]*queued[ \t]+messages[ \t]+are[ \t]+paused\b`)
+	agyQueuedEditRe             = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages[ \t]*$`)
+	agyQueuedEditFooterRe       = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages(?:[ \t]|$)`)
+	agyVimModeFooterRe          = regexp.MustCompile(`-- (?:NORMAL|VISUAL|V-LINE|V-BLOCK) --|\[(?:NORMAL|VISUAL|V-LINE|V-BLOCK)\]`)
+	agyQueuedContRe             = regexp.MustCompile(`^(?:  |\t)[ \t]*[^ \t]`)
+	agyQueuedNonCont            = regexp.MustCompile(`^[ \t]*(?:●|⎿|▸|►|▶|▾|⋮)`)
 )
+
+var agyAuxNoticeCanonicals = []string{
+	"Interrupted · What should Antigravity CLI do instead?",
+	"Compaction cancelled. Conversation was not compacted.",
+	"Interrupted",
+	"Compaction cancelled.",
+	"Compaction cancelled",
+}
 
 var agyModalHardPhrases = []string{
 	"requesting permission",
@@ -709,22 +740,83 @@ var agyModalHardPhrases = []string{
 	"allow administrator elevation?",
 	"grant requested permission?",
 	"run this command?",
+	"allow calling this tool?",
+	"allow access to this url?",
+	"allow remote debugging?",
+	"allow external directory access?",
 	"do you trust",
 	"do you want to",
 	"enter confirm",
 	"esc skip",
+	"esc later",
 	"tab amend",
 	"ctrl+g edit/expand",
 	"ctrl+r review",
 	"scroll full command",
 	"your answer:",
 	"submit all",
+	"press enter/esc to dismiss",
+	"esc to dismiss",
+	"read-only trajectory view",
+	"use /bots to return",
+	"viewing subagent",
+	"trajectory — ",
+}
+
+var agyStrongAskingPhrases = []string{
+	"requesting permission for:",
+	"requesting permission",
+	"allow sandbox bypass",
+	"accept this file edit?",
+	"allow creation of this file?",
+	"allow access to this file?",
+	"allow administrator elevation?",
+	"grant requested permission?",
+	"run this command?",
+	"allow calling this tool?",
+	"allow access to this url?",
+	"allow remote debugging?",
+	"allow external directory access?",
+	"do you trust the contents of this project?",
+	"do you trust the files in this folder?",
+	"do you trust",
+	"do you want to",
+	"tab amend",
+	"ctrl+g edit/expand",
+	"ctrl+r review",
+	"scroll full command",
+	"your answer:",
+	"submit all",
+	"esc skip",
+	"esc later",
+}
+
+var agyNonToolPickerPhrases = []string{
+	"quota limit reached",
+	"out of ai credits",
+	"upgrade to keep going",
+	"what went wrong? select a category",
+	"mind telling us more?",
+	"authenticate mcp server:",
+	"could not overwrite the file:",
+	"⚠ unpair ",
+	"press enter/esc to dismiss",
+}
+
+var agySubagentViewPhrases = []string{
+	"read-only trajectory view",
+	"use /bots to return",
+	"viewing subagent",
+	"trajectory — ",
+	"esc to return",
+	"ctrl+o to return",
 }
 
 var agyPickerClosePhrases = []string{
 	"esc to close",
 	"esc close",
 	"esc back",
+	"esc to dismiss",
 }
 
 func isAgyASCIISpace(r rune) bool {
@@ -833,31 +925,169 @@ func isAgyDivider(s string) bool {
 	return isAgyPlainRule(s) || isAgyContextDivider(s) || isAgyThemedDivider(s)
 }
 
-func isAgyBoxAuxHeader(s string) bool {
-	if trimAgyASCIISpace(s) == "" {
-		return true
-	}
-	return agyAuxMoreLinesRe.MatchString(s) || agyAuxAttachRe.MatchString(s) || agyAuxInterruptedRe.MatchString(s)
-}
-
 func agyHasCol0Chevron(s string) bool {
 	return agyCol0ChevronRe.MatchString(s)
 }
 
-func isAgyModalHardLine(s string) bool {
-	if agyCol0AssistantRe.MatchString(s) ||
-		agyFooterOptionLineRe.MatchString(s) ||
-		agyFooterCheckboxLineRe.MatchString(s) ||
-		agyQuestionHeaderRe.MatchString(s) {
-		return true
+func isAgyAuxIndentedCont(s string) bool {
+	if len(s) == 0 || (s[0] != ' ' && s[0] != '\t') {
+		return false
 	}
-	low := strings.ToLower(s)
+	if trimAgyASCIISpace(s) == "" || agyHasCol0Chevron(s) || isAgyDivider(s) || agyAuxBlockStarterRe.MatchString(s) {
+		return false
+	}
+	return true
+}
+
+func agyJoinCombosMatch(parts []string, pred func(string) bool) bool {
+	n := len(parts)
+	if n == 0 || n > 4 {
+		return false
+	}
+	seams := n - 1
+	combos := 1 << seams
+	for mask := 0; mask < combos; mask++ {
+		var b strings.Builder
+		b.WriteString(parts[0])
+		for i := 0; i < seams; i++ {
+			if (mask>>i)&1 == 1 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(parts[i+1])
+		}
+		if pred(b.String()) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAgyAuxNoticeCanonical(s string) bool {
+	for _, c := range agyAuxNoticeCanonicals {
+		if s == c {
+			return true
+		}
+	}
+	return false
+}
+
+func agyMatchAuxNoticeBlock(lines []string, start, bot int) int {
+	loc := agyAuxNoticeStartRe.FindStringIndex(lines[start])
+	if loc == nil {
+		return 0
+	}
+	first := trimAgyASCIISpace(lines[start][loc[1]:])
+	if first == "" {
+		return 0
+	}
+	maxEnd := min(bot-1, start+3)
+	for end := maxEnd; end >= start; end-- {
+		valid := true
+		parts := make([]string, 0, end-start+1)
+		parts = append(parts, first)
+		for k := start + 1; k <= end; k++ {
+			if !isAgyAuxIndentedCont(lines[k]) {
+				valid = false
+				break
+			}
+			parts = append(parts, trimAgyASCIISpace(lines[k]))
+		}
+		if !valid {
+			continue
+		}
+		if agyJoinCombosMatch(parts, isAgyAuxNoticeCanonical) {
+			return end + 1
+		}
+	}
+	return 0
+}
+
+func agyMatchAuxAttachHeader(lines []string, start, bot int) (nextIdx int, expanded bool) {
+	if agyAuxAttachExpandedRe.MatchString(lines[start]) {
+		expanded = true
+	} else if !agyAuxAttachCollapsedRe.MatchString(lines[start]) {
+		return 0, false
+	}
+	first := trimAgyASCIISpace(lines[start])
+	maxEnd := min(bot-1, start+2)
+	for end := maxEnd; end > start; end-- {
+		valid := true
+		parts := make([]string, 0, end-start+1)
+		parts = append(parts, first)
+		for k := start + 1; k <= end; k++ {
+			if !isAgyAuxIndentedCont(lines[k]) || agyAuxAttachItemStartRe.MatchString(lines[k]) {
+				valid = false
+				break
+			}
+			parts = append(parts, trimAgyASCIISpace(lines[k]))
+		}
+		if !valid {
+			continue
+		}
+		if agyJoinCombosMatch(parts, func(joined string) bool {
+			return agyAuxAttachTailHintRe.MatchString(joined)
+		}) {
+			return end + 1, expanded
+		}
+	}
+	return start + 1, expanded
+}
+
+func agyMatchAuxAttachItem(lines []string, start, bot int) int {
+	if !agyAuxAttachItemStartRe.MatchString(lines[start]) {
+		return 0
+	}
+	first := trimAgyASCIISpace(lines[start])
+	maxEnd := min(bot-1, start+2)
+	for end := maxEnd; end >= start; end-- {
+		valid := true
+		parts := make([]string, 0, end-start+1)
+		parts = append(parts, first)
+		for k := start + 1; k <= end; k++ {
+			if !isAgyAuxIndentedCont(lines[k]) || agyAuxAttachItemStartRe.MatchString(lines[k]) {
+				valid = false
+				break
+			}
+			parts = append(parts, trimAgyASCIISpace(lines[k]))
+		}
+		if !valid {
+			continue
+		}
+		if agyJoinCombosMatch(parts, func(joined string) bool {
+			return agyAuxAttachItemFullRe.MatchString(joined)
+		}) {
+			return end + 1
+		}
+	}
+	return 0
+}
+
+func isAgyModalHardPhrase(low string) bool {
 	for _, p := range agyModalHardPhrases {
 		if strings.Contains(low, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func isAgyModalHardPair(topLine, botLine string) bool {
+	a := trimAgyASCIISpace(topLine)
+	b := trimAgyASCIISpace(botLine)
+	if a == "" || b == "" {
+		return false
+	}
+	return isAgyModalHardPhrase(strings.ToLower(a+" "+b)) || isAgyModalHardPhrase(strings.ToLower(a+b))
+}
+
+func isAgyModalHardLine(s string) bool {
+	if (agyCol0AssistantRe.MatchString(s) && !agyActiveItemRowRe.MatchString(s)) ||
+		agyFooterOptionLineRe.MatchString(s) ||
+		agyFooterCheckboxLineRe.MatchString(s) ||
+		agyQuestionHeaderRe.MatchString(s) {
+		return true
+	}
+	return isAgyModalHardPhrase(strings.ToLower(s))
 }
 
 func isAgyPickerHardCloseLine(s string) bool {
@@ -888,16 +1118,66 @@ func isAgyActiveFooterLine(line string) bool {
 		strings.Contains(line, "↑/↓") {
 		return false
 	}
-	low := strings.ToLower(line)
-	for _, p := range agyModalHardPhrases {
-		if strings.Contains(low, p) {
-			return false
-		}
+	if isAgyModalHardPhrase(strings.ToLower(line)) {
+		return false
 	}
 	if isAgyDivider(line) {
 		return true
 	}
-	return agyFooterStatusRe.MatchString(line) || agyActiveItemRowRe.MatchString(line) || agyActiveSummaryRe.MatchString(line)
+	return agyFooterStatusRe.MatchString(line) || agyActiveItemRowRe.MatchString(line) || agyActiveSummaryRe.MatchString(line) || agyFooterMoreRe.MatchString(line)
+}
+
+func isAgyWrappedStatusPair(a, b string) bool {
+	ta := trimAgyASCIISpace(a)
+	tb := trimAgyASCIISpace(b)
+	if ta == "" || tb == "" {
+		return false
+	}
+	if isAgyDivider(a) || isAgyDivider(b) || agyActiveItemRowRe.MatchString(a) || agyActiveItemRowRe.MatchString(b) {
+		return false
+	}
+	if isAgyModalExclusionLine(a) || isAgyModalExclusionLine(b) || agyHasCol0Chevron(a) || agyHasCol0Chevron(b) || isAgyModalHardPair(a, b) {
+		return false
+	}
+	if strings.HasSuffix(ta, "·") && agyStatusTailRe.MatchString(tb) {
+		return isAgyActiveFooterLine(ta + " " + tb)
+	}
+	if strings.HasPrefix(tb, "·") && (isAgyActiveFooterLine(a) || agyStatusHeadOnlyRe.MatchString(ta)) {
+		return isAgyActiveFooterLine(ta + " " + tb)
+	}
+	return false
+}
+
+func isAgyActiveFooterBlock(plainLines []string, start, end int) (nonBlank int, ok bool) {
+	if start > end {
+		return 0, true
+	}
+	var nb []string
+	for i := start; i <= end; i++ {
+		l := plainLines[i]
+		if trimAgyASCIISpace(l) == "" {
+			continue
+		}
+		if agyHasCol0Chevron(l) || isAgyModalExclusionLine(l) {
+			return 0, false
+		}
+		if len(nb) > 0 && isAgyModalHardPair(nb[len(nb)-1], l) {
+			return 0, false
+		}
+		nb = append(nb, l)
+	}
+	for i := 0; i < len(nb); {
+		if i+1 < len(nb) && isAgyWrappedStatusPair(nb[i], nb[i+1]) {
+			i += 2
+			continue
+		}
+		if isAgyActiveFooterLine(nb[i]) {
+			i++
+			continue
+		}
+		return 0, false
+	}
+	return len(nb), true
 }
 
 func isAgyFeedbackSurveyLineExcluded(line string) bool {
@@ -910,17 +1190,14 @@ func isAgyFeedbackSurveyLineExcluded(line string) bool {
 		(agyHasCol0Chevron(line) && trimAgyASCIISpace(line) != ":") {
 		return true
 	}
-	low := strings.ToLower(line)
-	for _, p := range agyModalHardPhrases {
-		if strings.Contains(low, p) {
-			return true
-		}
-	}
-	return false
+	return isAgyModalHardPhrase(strings.ToLower(line))
 }
 
 var agySurveyBlockerPhrases = []string{
 	"viewing subagent",
+	"read-only trajectory view",
+	"use /bots to return",
+	"trajectory — ",
 	"esc to return",
 	"ctrl+o to return",
 	"transcript · (",
@@ -939,6 +1216,7 @@ var agySurveyFooterRejectPhrases = []string{
 	"esc back",
 	"esc to dismiss",
 	"esc skip",
+	"esc later",
 	"transcript · (",
 }
 
@@ -1005,6 +1283,15 @@ func agyScreenShowsFeedbackSurvey(plainLines []string) bool {
 		if isAgyActiveFooterLine(l) {
 			end--
 			skipped++
+			continue
+		}
+		prev := end - 1
+		for prev >= 0 && trimAgyASCIISpace(plainLines[prev]) == "" {
+			prev--
+		}
+		if prev >= 0 && !agyWorkingCancelRe.MatchString(plainLines[prev]) && !isAgySurveyFooterRejectLine(plainLines[prev]) && isAgyWrappedStatusPair(plainLines[prev], l) {
+			end = prev - 1
+			skipped += 2
 			continue
 		}
 		break
@@ -1157,20 +1444,53 @@ func agyLineAllGrey(line string, firstLine bool) bool {
 }
 
 func agyBoxPromptLine(lines []string, top, bot int) (int, bool) {
-	for i := top + 1; i < bot; i++ {
-		if isAgyBoxAuxHeader(lines[i]) {
+	inExpandedAttach := false
+	for i := top + 1; i < bot; {
+		l := lines[i]
+		if trimAgyASCIISpace(l) == "" {
+			inExpandedAttach = false
+			i++
 			continue
 		}
-		if agyHasCol0Chevron(lines[i]) {
+		if agyHasCol0Chevron(l) {
 			return i, true
+		}
+		if agyAuxMoreLinesRe.MatchString(l) {
+			inExpandedAttach = false
+			i++
+			continue
+		}
+		if next := agyMatchAuxNoticeBlock(lines, i, bot); next > i {
+			inExpandedAttach = false
+			i = next
+			continue
+		}
+		if next, expanded := agyMatchAuxAttachHeader(lines, i, bot); next > i {
+			inExpandedAttach = expanded
+			i = next
+			continue
+		}
+		if inExpandedAttach {
+			if next := agyMatchAuxAttachItem(lines, i, bot); next > i {
+				i = next
+				continue
+			}
 		}
 		return 0, false
 	}
 	return 0, false
 }
 
-func agyBoxSpanHasUserDraft(rawLines, plainLines []string, promptIdx, bot int) bool {
+func agyBoxSpanHasUserDraft(rawLines, plainLines []string, top, promptIdx, bot int) bool {
+	for i := top + 1; i < promptIdx; i++ {
+		if agyAuxMoreLinesRe.MatchString(plainLines[i]) || strings.Contains(plainLines[i], "📎") {
+			return true
+		}
+	}
 	for i := promptIdx; i < bot; i++ {
+		if i > promptIdx && agyAuxMoreLinesDownRe.MatchString(plainLines[i]) {
+			return true
+		}
 		var t string
 		if i == promptIdx {
 			if len(plainLines[i]) > 1 {
@@ -1245,6 +1565,7 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 	footerNonBlank := 0
 	hasTabComplete := false
 	hasUpDown := false
+	prevFooterNB := ""
 	for i := n - 1; i >= 0; i-- {
 		l := plainLines[i]
 		if trimAgyASCIISpace(l) == "" {
@@ -1261,7 +1582,7 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 		if footerNonBlank > agyBoxMaxFooterScan {
 			return nil, false
 		}
-		if isAgyModalHardLine(l) || isAgyPickerHardCloseLine(l) {
+		if isAgyModalHardLine(l) || isAgyPickerHardCloseLine(l) || (prevFooterNB != "" && isAgyModalHardPair(l, prevFooterNB)) {
 			return nil, false
 		}
 		if strings.Contains(l, "↑/↓") {
@@ -1270,6 +1591,7 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 		if strings.Contains(strings.ToLower(l), "tab complete") {
 			hasTabComplete = true
 		}
+		prevFooterNB = l
 	}
 	if candBot < 2 {
 		return nil, false
@@ -1282,8 +1604,13 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 		if footerNonBlank > agyBoxMaxAutocompleteLines {
 			return nil, false
 		}
-	} else if footerNonBlank > agyBoxMaxFooterLines {
-		return nil, false
+	} else {
+		if footerNonBlank > agyBoxMaxFooterLines {
+			return nil, false
+		}
+		if _, okFooter := isAgyActiveFooterBlock(plainLines, candBot+1, n-1); !okFooter {
+			return nil, false
+		}
 	}
 
 	for shift := 0; shift <= agyBoxMaxShifts; shift++ {
@@ -1298,7 +1625,7 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 			return nil, false
 		}
 		if pi, found := agyBoxPromptLine(plainLines, r, candBot); found {
-			if isAutocomplete && !agyBoxSpanHasUserDraft(rawLines, plainLines, pi, candBot) {
+			if isAutocomplete && !agyBoxSpanHasUserDraft(rawLines, plainLines, r, pi, candBot) {
 				return nil, false
 			}
 			out := make([]string, candBot-r+1)
@@ -1312,6 +1639,10 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 			}
 			chev := plainLines[pi][0]
 			for i := pi; i < candBot; i++ {
+				if i > pi && agyAuxMoreLinesDownRe.MatchString(plainLines[i]) {
+					out[i-r] = plainLines[i]
+					continue
+				}
 				t := trimAgyASCIISpace(plainLines[i])
 				if i == pi {
 					t = trimAgyASCIISpace(plainLines[i][1:])
@@ -1336,14 +1667,17 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 		if shift == agyBoxMaxShifts {
 			return nil, false
 		}
-		for k := r + 1; k < candBot; k++ {
-			lk := plainLines[k]
-			if trimAgyASCIISpace(lk) == "" {
-				continue
-			}
-			if isAgyModalExclusionLine(lk) || agyHasCol0Chevron(lk) {
-				return nil, false
-			}
+		spanNB, okSpan := isAgyActiveFooterBlock(plainLines, r+1, candBot-1)
+		if !okSpan {
+			return nil, false
+		}
+		footerNonBlank += 1 + spanNB
+		maxFooter := agyBoxMaxFooterLines
+		if isAutocomplete {
+			maxFooter = agyBoxMaxAutocompleteLines
+		}
+		if footerNonBlank > maxFooter {
+			return nil, false
 		}
 		candBot = r
 	}
@@ -1357,19 +1691,26 @@ func agyBoxChevron(box []string) byte {
 	if len(box) < 3 {
 		return 0
 	}
-	pi, ok := agyBoxPromptLine(box, 0, len(box)-1)
-	if !ok || len(box[pi]) == 0 {
-		return 0
+	for i := 1; i < len(box)-1; i++ {
+		if agyHasCol0Chevron(box[i]) {
+			return box[i][0]
+		}
 	}
-	return box[pi][0]
+	return 0
 }
 
 func agyBoxDraftLineCount(box []string) int {
 	if len(box) < 3 {
 		return 2
 	}
-	pi, ok := agyBoxPromptLine(box, 0, len(box)-1)
-	if !ok {
+	pi := 0
+	for i := 1; i < len(box)-1; i++ {
+		if agyHasCol0Chevron(box[i]) {
+			pi = i
+			break
+		}
+	}
+	if pi == 0 {
 		return 2
 	}
 	n := len(box) - 1 - pi
@@ -1394,14 +1735,28 @@ func agyBoxDraftLineCount(box []string) int {
 }
 
 func agyBoxHasText(box []string) bool {
-	if len(box) < 3 {
+	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
 		return false
 	}
-	pi, ok := agyBoxPromptLine(box, 0, len(box)-1)
-	if !ok {
+	pi := 0
+	for i := 1; i < len(box)-1; i++ {
+		if agyHasCol0Chevron(box[i]) {
+			pi = i
+			break
+		}
+	}
+	if pi == 0 {
 		return false
+	}
+	for i := 1; i < pi; i++ {
+		if agyAuxMoreLinesRe.MatchString(box[i]) || strings.Contains(box[i], "📎") {
+			return true
+		}
 	}
 	for i := pi; i < len(box)-1; i++ {
+		if i > pi && agyAuxMoreLinesDownRe.MatchString(box[i]) {
+			return true
+		}
 		t := trimAgyASCIISpace(box[i])
 		if i == pi {
 			t = trimAgyASCIISpace(box[i][1:])
@@ -1423,6 +1778,911 @@ func agyBoxDigestWithCols(ags string, paneCols int) (string, bool) {
 		return "", false
 	}
 	return sha256Hex([]byte(strings.Join(box, "\n") + "\n")), true
+}
+
+func agyAnchoredTailLinesWith24(plainLines []string) (tail12, tail24 []string, hasWorkingCancel bool) {
+	end := len(plainLines) - 1
+	skipped := 0
+	for end >= 0 && skipped < 32 {
+		l := plainLines[end]
+		if trimAgyASCIISpace(l) == "" {
+			end--
+			continue
+		}
+		if agyWorkingCancelRe.MatchString(l) {
+			hasWorkingCancel = true
+		}
+		if isAgyActiveFooterLine(l) {
+			end--
+			skipped++
+			continue
+		}
+		break
+	}
+	for i := end; i >= 0 && len(tail24) < 24; i-- {
+		if trimAgyASCIISpace(plainLines[i]) == "" {
+			continue
+		}
+		if len(tail24) < 12 && agyWorkingCancelRe.MatchString(plainLines[i]) {
+			hasWorkingCancel = true
+		}
+		tail24 = append(tail24, plainLines[i])
+	}
+	for l, r := 0, len(tail24)-1; l < r; l, r = l+1, r-1 {
+		tail24[l], tail24[r] = tail24[r], tail24[l]
+	}
+	if len(tail24) > 12 {
+		tail12 = tail24[len(tail24)-12:]
+	} else {
+		tail12 = tail24
+	}
+	return tail12, tail24, hasWorkingCancel
+}
+
+func agyTailLastStrongAskingIdx(tail []string) int {
+	if len(tail) == 0 {
+		return -1
+	}
+	last := -1
+	for i, l := range tail {
+		low := strings.ToLower(l)
+		for _, w := range agyStrongAskingPhrases {
+			if strings.Contains(low, w) {
+				last = i
+			}
+		}
+		if agyQuestionHeaderRe.MatchString(l) {
+			last = i
+		}
+		if i > 0 {
+			a := trimAgyASCIISpace(tail[i-1])
+			b := trimAgyASCIISpace(l)
+			sp := strings.ToLower(a + " " + b)
+			tight := strings.ToLower(a + b)
+			for _, w := range agyStrongAskingPhrases {
+				if strings.Contains(sp, w) || strings.Contains(tight, w) {
+					last = i
+				}
+			}
+		}
+	}
+	allowOnceIdx := -1
+	allowPairIdx := -1
+	for i, l := range tail {
+		low := strings.ToLower(l)
+		if strings.Contains(low, "allow once") {
+			allowOnceIdx = i
+		}
+		if strings.Contains(low, "allow always") || strings.Contains(low, "deny") || strings.Contains(low, "reject") || strings.Contains(low, "confirm") || strings.Contains(low, "skip") {
+			allowPairIdx = i
+		}
+	}
+	if allowOnceIdx >= 0 && allowPairIdx >= 0 {
+		if m := max(allowOnceIdx, allowPairIdx); m > last {
+			last = m
+		}
+	}
+	return last
+}
+
+func agyTailLastSubagentIdx(tail []string) int {
+	if len(tail) == 0 {
+		return -1
+	}
+	trimmed := make([]string, len(tail))
+	for i, l := range tail {
+		trimmed[i] = trimAgyASCIISpace(l)
+	}
+	last := -1
+	for i, l := range trimmed {
+		low := strings.ToLower(l)
+		for _, w := range agySubagentViewPhrases {
+			if strings.Contains(low, w) {
+				last = i
+			}
+		}
+		if i > 0 && trimmed[i-1] != "" && l != "" {
+			sp := strings.ToLower(trimmed[i-1] + " " + l)
+			tight := strings.ToLower(trimmed[i-1] + l)
+			for _, w := range agySubagentViewPhrases {
+				if strings.Contains(sp, w) || strings.Contains(tight, w) {
+					last = i
+				}
+			}
+		}
+		if i >= 2 && trimmed[i-2] != "" && trimmed[i-1] != "" && l != "" {
+			sp3 := strings.ToLower(trimmed[i-2] + " " + trimmed[i-1] + " " + l)
+			for _, w := range agySubagentViewPhrases {
+				if strings.Contains(sp3, w) {
+					last = i
+				}
+			}
+		}
+	}
+	return last
+}
+
+func agyLineHasNonToolPickerPhrase(line string) bool {
+	low := strings.ToLower(line)
+	for _, w := range agyNonToolPickerPhrases {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func agyTailHasNonToolPickerPhrase(tail []string) bool {
+	lowFoot := strings.ToLower(strings.Join(tail, "\n"))
+	for _, w := range agyNonToolPickerPhrases {
+		if strings.Contains(lowFoot, w) {
+			return true
+		}
+	}
+	return false
+}
+
+var agyQANonContMarkerRe = regexp.MustCompile(`^(?:[>!:●⎿▸►▶▾⋮]|[ \t]*(?:●|⎿|▸|►|▶|▾|⋮|─|━)|(?i)\?[ \t]+for[ \t]+shortcuts(?:[ \t]|$))`)
+
+func agyIsNumberedQAContLine(line string) bool {
+	if trimAgyASCIISpace(line) == "" || isAgyDivider(line) {
+		return false
+	}
+	if agyQANonContMarkerRe.MatchString(line) || agyFooterOptionLineRe.MatchString(line) {
+		return false
+	}
+	if agyLineHasNonToolPickerPhrase(line) {
+		return false
+	}
+	return true
+}
+
+func agyMenuHasActivePickerHeader(tail24 []string, menuStart int, isConfirmFoot bool) bool {
+	if menuStart <= 0 {
+		return false
+	}
+	if agyLineHasNonToolPickerPhrase(tail24[menuStart-1]) {
+		return true
+	}
+	if isConfirmFoot {
+		return false
+	}
+	for k := 1; k <= 3 && menuStart-k >= 0; k++ {
+		l := tail24[menuStart-k]
+		if agyLineHasNonToolPickerPhrase(l) {
+			return true
+		}
+		t := trimAgyASCIISpace(l)
+		if t == "" || strings.HasSuffix(t, "?") || isAgyDivider(l) || agyCol0AssistantRe.MatchString(l) {
+			return false
+		}
+	}
+	return false
+}
+
+func agyTailNumberedQAMenuIdx(tail24 []string, tail12Len int) int {
+	if len(tail24) == 0 || tail12Len <= 0 {
+		return -1
+	}
+	menuEnd := -1
+	for i := len(tail24) - 1; i >= 0; i-- {
+		if agyFooterOptionLineRe.MatchString(tail24[i]) {
+			menuEnd = i
+			break
+		}
+	}
+	if menuEnd < 0 || menuEnd+1 >= len(tail24) {
+		return -1
+	}
+	foot := strings.Join(tail24[menuEnd+1:], "\n")
+	lowFoot := strings.ToLower(foot)
+	isConfirmFoot := strings.Contains(lowFoot, "enter confirm") || strings.Contains(lowFoot, "esc skip") || strings.Contains(lowFoot, "esc later")
+	isCancelFoot := strings.Contains(lowFoot, "esc cancel") && !agyPickerEnterActionRe.MatchString(foot)
+	isAnyEscDialogFoot := isConfirmFoot || isCancelFoot || agyPickerEscWordRe.MatchString(foot)
+	if !isAnyEscDialogFoot {
+		return -1
+	}
+	menuStart := menuEnd
+	hasCursor := agyChoiceCursorRe.MatchString(tail24[menuEnd])
+	for i := menuEnd - 1; i >= 0; i-- {
+		if agyFooterOptionLineRe.MatchString(tail24[i]) {
+			menuStart = i
+			if agyChoiceCursorRe.MatchString(tail24[i]) {
+				hasCursor = true
+			}
+			continue
+		}
+		if agyIsNumberedQAContLine(tail24[i]) {
+			optIdx := -1
+			for j := i - 1; j >= 0 && i-j <= 10; j-- {
+				if agyFooterOptionLineRe.MatchString(tail24[j]) {
+					optIdx = j
+					break
+				}
+				if !agyIsNumberedQAContLine(tail24[j]) {
+					break
+				}
+			}
+			if optIdx >= 0 {
+				menuStart = optIdx
+				if agyChoiceCursorRe.MatchString(tail24[optIdx]) {
+					hasCursor = true
+				}
+				i = optIdx
+				continue
+			}
+		}
+		break
+	}
+	if !hasCursor {
+		for i := menuEnd - 1; i >= 0; i-- {
+			if isAgyDivider(tail24[i]) || agyCol0AssistantRe.MatchString(tail24[i]) {
+				break
+			}
+			if agyChoiceCursorRe.MatchString(tail24[i]) {
+				hasCursor = true
+				if i < menuStart {
+					menuStart = i
+				}
+				break
+			}
+		}
+	}
+	if !agyOptionOneLineRe.MatchString(tail24[menuStart]) {
+		return tail12Len - 1
+	}
+	if (!isConfirmFoot && !isCancelFoot) || !hasCursor {
+		return -1
+	}
+	if agyMenuHasActivePickerHeader(tail24, menuStart, isConfirmFoot) {
+		return -1
+	}
+	return tail12Len - 1
+}
+
+func agyClassifyNonBoxed(plainLines []string) string {
+	tail, tail24, hasWorkingCancel := agyAnchoredTailLinesWith24(plainLines)
+	if len(tail) == 0 {
+		if hasWorkingCancel {
+			return "working"
+		}
+		return "unknown"
+	}
+	strongIdx := max(agyTailLastStrongAskingIdx(tail), agyTailNumberedQAMenuIdx(tail24, len(tail)))
+	subIdx := agyTailLastSubagentIdx(tail)
+	if strongIdx >= 0 && strongIdx >= subIdx {
+		return "waiting"
+	}
+	if subIdx >= 0 {
+		if hasWorkingCancel {
+			return "subagent_working"
+		}
+		return "subagent"
+	}
+	if agyTailLooksLikePicker(tail) {
+		if hasWorkingCancel {
+			return "dialog_working"
+		}
+		return "dialog"
+	}
+	foot := strings.Join(tail, "\n")
+	lowFoot := strings.ToLower(foot)
+	if strings.Contains(lowFoot, "enter confirm") || strings.Contains(lowFoot, "↑/↓ navigate") || agyChoiceCursorRe.MatchString(foot) {
+		return "waiting"
+	}
+	if hasWorkingCancel {
+		return "working"
+	}
+	return "unknown"
+}
+
+func agyTailLooksLikePicker(tail []string) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	if agyTailHasNonToolPickerPhrase(tail) {
+		return true
+	}
+	start := max(0, len(tail)-4)
+	hasNav := false
+	hasEsc := false
+	for _, l := range tail[start:] {
+		t := strings.TrimSpace(l)
+		if t == "" || agyWorkingCancelRe.MatchString(t) {
+			continue
+		}
+		if agyPickerEscCloseRe.MatchString(t) {
+			return true
+		}
+		if agyPickerNavRe.MatchString(t) {
+			hasNav = true
+		}
+		if agyPickerEscWordRe.MatchString(t) {
+			hasEsc = true
+		}
+	}
+	return hasNav && hasEsc
+}
+
+// agyStopGateState classifies a live agy screen for the astop interrupt gate:
+//   - "waiting": active approval/question/trust/numbered-QA dialog (refuse, exit 9)
+//   - "dialog":  non-tool picker, /btw, survey, subagent view, or unrecognized
+//     non-working screen (refuse, exit 10)
+//   - "ok":      safe to send Esc to interrupt a running turn
+func agyStopGateState(ags string, paneCols int) string {
+	clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(ags), "\n")
+	rawLines := strings.Split(clean, "\n")
+	plainLines := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
+	}
+	if _, ok := agyPromptBoxWithCols(rawLines, plainLines, paneCols); ok {
+		return "ok"
+	}
+	if agyScreenShowsFeedbackSurvey(plainLines) {
+		return "dialog"
+	}
+	switch agyClassifyNonBoxed(plainLines) {
+	case "waiting":
+		return "waiting"
+	case "working":
+		return "ok"
+	default:
+		return "dialog"
+	}
+}
+
+// agyEscPanelSafe reports whether an agy screen is currently showing an active
+// non-input, non-working, non-approval panel where sending Esc is safe
+// (i.e. has NOT closed back to PromptModel, entered a working turn, or switched
+// to an approval/question dialog).
+func agyEscPanelSafe(ags string, paneCols int) bool {
+	clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(ags), "\n")
+	if strings.TrimSpace(panelSGRRe.ReplaceAllString(clean, "")) == "" {
+		return false
+	}
+	rawLines := strings.Split(clean, "\n")
+	plainLines := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
+	}
+	if _, ok := agyPromptBoxWithCols(rawLines, plainLines, paneCols); ok {
+		return false
+	}
+	if agyScreenShowsFeedbackSurvey(plainLines) {
+		return false
+	}
+	switch agyClassifyNonBoxed(plainLines) {
+	case "dialog", "subagent":
+		return true
+	default:
+		return false
+	}
+}
+
+func agyBoxHasAttachments(box []string) bool {
+	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
+		return false
+	}
+	for i := 1; i < len(box)-1; i++ {
+		if agyHasCol0Chevron(box[i]) {
+			break
+		}
+		if strings.Contains(box[i], "📎") {
+			return true
+		}
+	}
+	return false
+}
+
+func agyBoxFoldedCounts(box []string) (up, down int) {
+	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
+		return 0, 0
+	}
+	pi := 0
+	for i := 1; i < len(box)-1; i++ {
+		if agyHasCol0Chevron(box[i]) {
+			pi = i
+			break
+		}
+	}
+	if pi == 0 {
+		return 0, 0
+	}
+	for i := 1; i < pi; i++ {
+		if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[i]); m != nil && strings.Contains(box[i], "↑") {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+				up += v
+			}
+		}
+	}
+	for i := pi + 1; i < len(box)-1; i++ {
+		if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[i]); m != nil && strings.Contains(box[i], "↓") {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+				down += v
+			}
+		}
+	}
+	return up, down
+}
+
+func agyBoxRawDraftLines(box []string) (chev byte, rawDraftLines []string) {
+	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
+		return 0, nil
+	}
+	pi := 0
+	for i := 1; i < len(box)-1; i++ {
+		if agyHasCol0Chevron(box[i]) {
+			pi = i
+			break
+		}
+	}
+	if pi == 0 {
+		return 0, nil
+	}
+	chev = box[pi][0]
+	lastNonEmpty := -1
+	for i := pi; i < len(box)-1; i++ {
+		if i > pi && agyAuxMoreLinesDownRe.MatchString(box[i]) {
+			continue
+		}
+		var s string
+		if i == pi {
+			after := strings.TrimPrefix(box[i][1:], " ")
+			s = trimRightAgyASCIISpace(after)
+		} else {
+			s = strings.TrimPrefix(trimRightAgyASCIISpace(box[i]), "  ")
+		}
+		rawDraftLines = append(rawDraftLines, s)
+		if trimAgyASCIISpace(s) != "" {
+			lastNonEmpty = len(rawDraftLines) - 1
+		}
+	}
+	if lastNonEmpty < 0 {
+		return chev, nil
+	}
+	return chev, rawDraftLines[:lastNonEmpty+1]
+}
+
+// agyScreenHasVimModeFooter reports whether the status footer strictly below
+// agy's active PromptModel box carries an explicit Vim mode marker
+// ("-- NORMAL --", "-- VISUAL --", "-- V-LINE --", "-- V-BLOCK --", "[NORMAL]",
+// etc.) so Stage 2 ggdG can NEVER be spoofed by user draft text or triggered
+// blindly in Insert mode.
+func agyScreenHasVimModeFooter(plain string) bool {
+	lines := strings.Split(strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(plain), "\n"), "\n")
+	n := len(lines)
+	bot := -1
+	for i := n - 1; i >= 1; i-- {
+		if agyHasCol0Chevron(lines[i]) {
+			for j := i + 1; j < n && j-i <= agyBoxMaxHeight; j++ {
+				if isAgyDivider(lines[j]) {
+					bot = j
+					break
+				}
+			}
+			break
+		}
+	}
+	if bot < 0 {
+		return false
+	}
+	for i := bot + 1; i < n; i++ {
+		if agyVimModeFooterRe.MatchString(lines[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func agyStripASCIISpace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func agyMaxDispW(p string) (int, bool) {
+	w := 0
+	for i := 0; i < len(p); i++ {
+		b := p[i]
+		switch {
+		case b >= 0x20 && b <= 0x7E:
+			w++
+		case b >= 0xC0:
+			w += 2
+		case b >= 0x80:
+			// UTF-8 continuation byte (0x80..0xBF): +0
+		default:
+			// Control byte (0x00..0x1F, 0x7F), including '\t'
+			return 0, false
+		}
+	}
+	return w, true
+}
+
+func agyLeadMatchesWant(lead, wantLead string, isParaStart bool) bool {
+	if isParaStart {
+		if !strings.ContainsRune(wantLead, '\t') {
+			return lead == wantLead
+		}
+		return len(lead) >= len(wantLead)
+	}
+	if !strings.ContainsRune(wantLead, '\t') {
+		return len(lead) <= len(wantLead)
+	}
+	return true
+}
+
+func agySplitLeadingSpace(line string) (lead, trimmed string) {
+	ls := 0
+	for ls < len(line) && (line[ls] == ' ' || line[ls] == '\t') {
+		ls++
+	}
+	return line[:ls], trimRightAgyASCIISpace(line[ls:])
+}
+
+func agyRowsMatchWantForward(rawDraftLines []string, want string) bool {
+	pos := 0
+	wl := len(want)
+	prevR := -1
+	for r, line := range rawDraftLines {
+		lead, t := agySplitLeadingSpace(line)
+		if t == "" {
+			continue
+		}
+		nlCount := 0
+		leadStart := pos
+		for pos < wl && (want[pos] == ' ' || want[pos] == '\t' || want[pos] == '\n') {
+			if want[pos] == '\n' {
+				nlCount++
+				leadStart = pos + 1
+			}
+			pos++
+		}
+		wantLead := want[leadStart:pos]
+		if pos+len(t) > wl || want[pos:pos+len(t)] != t {
+			return false
+		}
+		if prevR < 0 {
+			if r != nlCount || !agyLeadMatchesWant(lead, wantLead, true) {
+				return false
+			}
+		} else if nlCount >= 1 {
+			if r-prevR-1 != nlCount-1 || !agyLeadMatchesWant(lead, wantLead, true) {
+				return false
+			}
+		} else {
+			if r-prevR-1 != 0 || !agyLeadMatchesWant(lead, wantLead, false) {
+				return false
+			}
+		}
+		prevR = r
+		pos += len(t)
+	}
+	for pos < wl && (want[pos] == ' ' || want[pos] == '\t' || want[pos] == '\n') {
+		pos++
+	}
+	return pos == wl
+}
+
+func agyRowsMatchWantSuffix(rawDraftLines []string, want string) bool {
+	pos := len(want)
+	for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
+		pos--
+	}
+	nextVisR := -1
+	topVisR := -1
+	topK := 0
+	for r := len(rawDraftLines) - 1; r >= 0; r-- {
+		lead, t := agySplitLeadingSpace(rawDraftLines[r])
+		if t == "" {
+			continue
+		}
+		if nextVisR >= 0 {
+			gapNL := 0
+			for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
+				if want[pos-1] == '\n' {
+					gapNL++
+				}
+				pos--
+			}
+			visBlank := nextVisR - r - 1
+			if gapNL >= 1 {
+				if visBlank != gapNL-1 {
+					return false
+				}
+			} else if visBlank != 0 {
+				return false
+			}
+		}
+		if pos < len(t) || want[pos-len(t):pos] != t {
+			return false
+		}
+		matchStart := pos - len(t)
+		k := matchStart
+		for k > 0 && (want[k-1] == ' ' || want[k-1] == '\t') {
+			k--
+		}
+		wantLead := want[k:matchStart]
+		isParaStart := k == 0 || want[k-1] == '\n'
+		if !agyLeadMatchesWant(lead, wantLead, isParaStart) {
+			return false
+		}
+		pos = matchStart
+		nextVisR = r
+		topVisR = r
+		topK = k
+	}
+	if topVisR > 0 {
+		leadNL := 0
+		k := topK
+		for k > 0 && (want[k-1] == ' ' || want[k-1] == '\t' || want[k-1] == '\n') {
+			if want[k-1] == '\n' {
+				leadNL++
+			}
+			k--
+		}
+		if leadNL < topVisR+1 {
+			return false
+		}
+	}
+	return true
+}
+
+// agyPostPasteMatchesBox verifies that a post-paste extracted box holds the
+// expected pasted text on a col-0 ">" prompt with no unexpected attachments
+// ("📎") and no downward fold ("↓ N more line(s)"), enforcing minimum paragraph
+// row count, display-width exact line-by-line matching for all short paragraphs
+// (folded and unfolded), and exact intra-row horizontal whitespace preservation.
+func agyPostPasteMatchesBox(box []string, wantText string, paneCols int) bool {
+	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
+		return false
+	}
+	want := strings.NewReplacer("\x00", "", "\r\n", "\n", "\r", "\n").Replace(wantText)
+	want = strings.TrimRight(want, "\n")
+	if want == "" {
+		return false
+	}
+	if !strings.Contains(want, "📎") && agyBoxHasAttachments(box) {
+		return false
+	}
+	foldedUp, foldedDown := agyBoxFoldedCounts(box)
+	if foldedDown > 0 {
+		return false
+	}
+	chev, rawDraftLines := agyBoxRawDraftLines(box)
+	if chev != '>' || len(rawDraftLines) == 0 {
+		return false
+	}
+	paras := strings.Split(want, "\n")
+	if foldedUp+len(rawDraftLines) < len(paras) {
+		return false
+	}
+	wantSq := agyStripASCIISpace(want)
+	if wantSq == "" {
+		return false
+	}
+	var visBuf strings.Builder
+	for _, line := range rawDraftLines {
+		visBuf.WriteString(line)
+	}
+	visSq := agyStripASCIISpace(visBuf.String())
+	if visSq == "" {
+		return false
+	}
+	if paneCols < 12 && isAgyPlainRule(box[0]) {
+		if w, d, ok := agyDividerMetrics(trimRightAgyASCIISpace(box[0])); ok && w == d && w >= 12 {
+			paneCols = w
+		}
+	}
+	allShort := false
+	if paneCols >= 16 {
+		limit := paneCols - 8
+		allShort = true
+		for _, p := range paras {
+			dw, ok := agyMaxDispW(p)
+			if !ok || dw > limit {
+				allShort = false
+				break
+			}
+		}
+	}
+	if allShort {
+		if foldedUp+len(rawDraftLines) != len(paras) {
+			return false
+		}
+		for i := range rawDraftLines {
+			if trimRightAgyASCIISpace(rawDraftLines[i]) != trimRightAgyASCIISpace(paras[foldedUp+i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if foldedUp == 0 && len(rawDraftLines) == 1 && len(paras) == 1 && !strings.ContainsRune(want, '\t') {
+		return trimRightAgyASCIISpace(rawDraftLines[0]) == trimRightAgyASCIISpace(want)
+	}
+	if foldedUp == 0 {
+		return visSq == wantSq && agyRowsMatchWantForward(rawDraftLines, want)
+	}
+	if len(wantSq) <= len(visSq) {
+		return false
+	}
+	if len(wantSq)-len(visSq) < foldedUp {
+		return false
+	}
+	if !strings.HasSuffix(wantSq, visSq) {
+		return false
+	}
+	return agyRowsMatchWantSuffix(rawDraftLines, want)
+}
+
+// agyActiveQueuedDigestWithCols returns a SHA-256 hex digest of ALL active
+// (non-paused) queued messages directly above agy's empty ">" input box, or
+// ok=false if the box is absent/non-empty/non-">" or the queue is paused,
+// gone, or extends past the scan limit.
+func agyActiveQueuedDigestWithCols(ags string, paneCols int) (string, bool) {
+	clean := strings.TrimRight(strings.NewReplacer("\x00", "", "\r", "").Replace(ags), "\n")
+	rawLines := strings.Split(clean, "\n")
+	plainLines := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		plainLines[i] = trimRightAgyASCIISpace(panelSGRRe.ReplaceAllString(l, ""))
+	}
+	box, ok := agyPromptBoxWithCols(rawLines, plainLines, paneCols)
+	if !ok || isAgyVirtualSurveyBox(box) || agyBoxChevron(box) != '>' || agyBoxHasText(box) {
+		return "", false
+	}
+	// Locate the exact top & bottom line indices of the active prompt box.
+	n := len(plainLines)
+	top, bot := -1, -1
+	for i := n - 1; i >= 1; i-- {
+		if agyHasCol0Chevron(plainLines[i]) && plainLines[i][0] == '>' {
+			for j := i - 1; j >= 0 && i-j <= 12; j-- {
+				if isAgyDivider(plainLines[j]) {
+					top = j
+					break
+				}
+			}
+			for j := i + 1; j < n && j-i <= agyBoxMaxHeight; j++ {
+				if isAgyDivider(plainLines[j]) {
+					bot = j
+					break
+				}
+			}
+			break
+		}
+	}
+	if top < 1 || bot <= top {
+		return "", false
+	}
+	hasFooterHint := false
+	for i := bot + 1; i < n; i++ {
+		if agyQueuedEditFooterRe.MatchString(plainLines[i]) || strings.Contains(strings.ToLower(plainLines[i]), "alt+m to send immediately") {
+			hasFooterHint = true
+			break
+		}
+	}
+	end := top - 1
+	if end >= 0 && trimAgyASCIISpace(plainLines[end]) == "" {
+		end--
+	}
+	if end < 0 {
+		return "", false
+	}
+	minStart := max(0, end-64)
+	blockStart := end + 1
+	sawBlockHint := false
+	pendingCont := false
+	bounded := false
+	stopIdx := -1
+	for i := end; i >= minStart; i-- {
+		raw := plainLines[i]
+		if trimAgyASCIISpace(raw) == "" {
+			bounded = true
+			break
+		}
+		if agyQueuedPausedRe.MatchString(raw) {
+			return "", false
+		}
+		if m := agyQueuedBulletRe.FindStringSubmatch(raw); m != nil {
+			b := strings.TrimSpace(m[1])
+			if strings.Contains(b, "(ctrl+o to expand)") || strings.Contains(b, "(ctrl+o to collapse)") {
+				return "", false
+			}
+			pendingCont = false
+			blockStart = i
+			continue
+		}
+		if agyQueuedEditRe.MatchString(raw) {
+			if pendingCont {
+				return "", false
+			}
+			sawBlockHint = true
+			blockStart = i
+			continue
+		}
+		if agyQueuedContRe.MatchString(raw) && !agyQueuedNonCont.MatchString(raw) && !isAgyDivider(raw) {
+			pendingCont = true
+			blockStart = i
+			continue
+		}
+		stopIdx = i
+		bounded = true
+		break
+	}
+	if !bounded && minStart > 0 {
+		return "", false
+	}
+	if pendingCont {
+		return "", false
+	}
+	if stopIdx >= 0 {
+		sr := plainLines[stopIdx]
+		if !isAgyDivider(sr) && !agyCol0AssistantRe.MatchString(sr) {
+			for j := stopIdx - 1; j >= 0; j-- {
+				if isAgyDivider(plainLines[j]) || agyCol0AssistantRe.MatchString(plainLines[j]) {
+					break
+				}
+				if agyQueuedBulletRe.MatchString(plainLines[j]) {
+					return "", false
+				}
+			}
+		}
+	}
+	if blockStart > end {
+		return "", false
+	}
+	var rawItems []string
+	for i := blockStart; i <= end; i++ {
+		raw := plainLines[i]
+		if m := agyQueuedBulletRe.FindStringSubmatch(raw); m != nil {
+			rawItems = append(rawItems, strings.TrimSpace(m[1]))
+			continue
+		}
+		if agyQueuedEditRe.MatchString(raw) {
+			continue
+		}
+		if len(rawItems) > 0 && agyQueuedContRe.MatchString(raw) {
+			rawItems[len(rawItems)-1] += " " + strings.TrimSpace(raw)
+		}
+	}
+	if len(rawItems) == 0 {
+		return "", false
+	}
+	hasInlineHint := false
+	for _, it := range rawItems {
+		if strings.Contains(it, "(ctrl+o to expand)") || strings.Contains(it, "(ctrl+o to collapse)") {
+			return "", false
+		}
+		if agyQueuedHintRe.MatchString(it) {
+			hasInlineHint = true
+		}
+	}
+	if !sawBlockHint && !hasFooterHint && !hasInlineHint {
+		return "", false
+	}
+	items := make([]string, 0, len(rawItems))
+	for _, it := range rawItems {
+		text := strings.TrimSpace(agyQueuedHintRe.ReplaceAllString(it, ""))
+		if text == "" {
+			text = strings.TrimSpace(it)
+		}
+		if text == "" {
+			continue
+		}
+		items = append(items, text)
+	}
+	if len(items) == 0 {
+		return "", false
+	}
+	return sha256Hex([]byte(strings.Join(items, "\n") + "\n")), true
 }
 
 func devinRuneWidth(r rune) int {

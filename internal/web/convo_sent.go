@@ -69,7 +69,7 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 	}
 	scrCmd := convoScreenForSession(sess, pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenForSession(sess, pane, socket)
+		scrCmd = agyColorScreenForSession(sess, pane, socket)
 	} else if agent == "devin" {
 		scrCmd = devinColorScreenForSession(sess, pane, socket)
 	}
@@ -99,6 +99,7 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 		waiting, known = codexInInput(screen, text)
 	} else if agent == "agy" {
 		waiting, known = agyInInputWithCols(screen, text, s.agyPaneCols(sess, pane))
+		screen = panelSGR.ReplaceAllString(screen, "")
 	} else if agent == "devin" {
 		waiting, known = devinInInput(screen, text)
 		screen = panelSGR.ReplaceAllString(screen, "")
@@ -149,7 +150,7 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 	}()
 	scrCmd := convoScreenForSession(sess, pane, socket)
 	if agent == "agy" {
-		scrCmd = agyScreenForSession(sess, pane, socket)
+		scrCmd = agyColorScreenForSession(sess, pane, socket)
 	} else if agent == "devin" {
 		scrCmd = devinColorScreenForSession(sess, pane, socket)
 	}
@@ -171,10 +172,18 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 	}
 	whole := typedWhole
 	screenRaw := res.Out
+	var agyBoxDig string
 	if agent == "agy" {
 		screenRaw, _ = s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
 		paneCols := s.agyPaneCols(sess, pane)
-		whole = func(screen, text string) bool { return agyTypedWholeWithCols(screen, text, paneCols) }
+		info, boxed := agyBoxInspectWithCols(screenRaw, paneCols)
+		if !boxed || info.isSurvey || info.chevron != '>' || !info.complete || !info.hasVisibleDraft || info.digest == "" || !agyDraftMatchesExactWithCols(info.rawDraftLines, text, info.paneCols) {
+			*outcome, *reason = "refused", "not_in_input"
+			writeJSON(w, http.StatusOK, map[string]any{"pressed": false})
+			return
+		}
+		agyBoxDig = info.digest
+		whole = func(_, _ string) bool { return true }
 	} else if agent == "codex" {
 		whole = func(screen, text string) bool { return codexTypedIn(screen, text, true) }
 	} else if agent == "devin" {
@@ -193,7 +202,9 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 	if agent == "codex" {
 		freeGate = "cfree" // (whether Codex waits, its title says — an approval come meanwhile is not answered by this Enter: review502)
 	} else if agent == "agy" {
-		freeGate = "amode" // (agy's input box present: Enter goes there, never into a prompt)
+		// Require host-side abox:<digest> verification (col-0 '>' prompt, non-empty,
+		// unchanged draft box) right before pressing Enter.
+		freeGate = "abox:" + agyBoxDig
 	} else if agent == "devin" {
 		// Require the host-side input box digest right before pressing Enter to
 		// match the exact draft verified above, so edits or replacements after
@@ -207,6 +218,15 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		freeGate = "dfree:" + boxDigest
 	}
 	held.Add(1)
+	done := held.Done
+	if agent == "agy" {
+		s.agyPressed(sess, pane)
+		defer s.agyPressed(sess, pane)
+		done = func() {
+			s.agyPressed(sess, pane)
+			held.Done()
+		}
+	}
 	// Terminal keypress after verifying the input box: intentionally AwaitSlot: 0
 	// so a busy connection refuses immediately instead of sending Enter after the
 	// user may have edited the input box.
@@ -222,7 +242,7 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		Keys:    enter,
 		Read:    sendLines,
 		MaxOut:  sendOut,
-		Release: held.Done,
+		Release: done,
 		What:    "sent_enter",
 	})
 	var exitErr *sshx.ExitError
@@ -260,7 +280,7 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		*outcome, *reason = "refused", "agent_waiting"
 		writeError(w, http.StatusConflict, "agent_waiting", "it waits for an answer, or has a dialog open: answer it first")
 		return
-	case errors.As(err, &exitErr) && exitErr.Status == 17:
+	case errors.As(err, &exitErr) && (exitErr.Status == 17 || exitErr.Status == 10):
 		*outcome, *reason = "refused", "screen_changed"
 		writeError(w, http.StatusConflict, "screen_changed", "the input box changed since it was checked: nothing pressed")
 		return

@@ -102,7 +102,7 @@ const PTY_TRIES = 2
 // active: in sight (its screen read, said when old); keys: whether it may take the keys as it comes — not so the side
 // of a split without them (review of 36e1069). Unsaid, as active.
 export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast, live, onFull, onInput, allowPty = true }: { live?: PanelLive; sid: string; agent?: string; active: boolean; keys?: boolean; press: () => Record<string, unknown>; onSettled: () => void; toast: (s: string, bad?: boolean) => void; onFull?: () => void; onInput?: () => void; allowPty?: boolean }) {
-  const [screen, setScreen] = useState({ text: '', digest: '' })
+  const [screen, setScreen] = useState({ text: '', digest: '', look: '' })
   const [loaded, setLoaded] = useState(false)
   const [pumping, setPumping] = useState(false)
   const [rawView, setRawView] = useState(false)
@@ -157,12 +157,13 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
   const [taking, setTaking] = useState(false)
   const box = useRef<HTMLPreElement>(null)
   const screenId = useId()
-  const at = useRef({ shown: '', stale: true, reading: false, pumping: false, queue: [] as Pressed[], fails: 0, escDone: 0, escGoing: false, alive: true, looks: 0, look: null as AbortController | null, readAt: 0 }) // (looks: which run of the looking is the current)
+  const at = useRef({ shown: '', shownLook: '', stale: true, reading: false, pumping: false, queue: [] as Pressed[], fails: 0, escDone: 0, escGoing: false, alive: true, looks: 0, look: null as AbortController | null, readAt: 0 }) // (looks: which run of the looking is the current)
   const isLive = useRef(!!live)
   const kept = useWhenGone()
   const letters = useRef(!!live?.letters)
   letters.current = !!live?.letters
   const settlesHere = (k: string) => settles(k) || (letters.current && /^[A-Za-z0-9._/]$/.test(k))
+  const agyEscNeedsDigest = (k: string) => agentNow.current === 'agy' && k === 'esc'
   isLive.current = !!live
   const allowNoticeNow = useRef(allowNotice)
   allowNoticeNow.current = allowNotice
@@ -202,8 +203,9 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
       setLoaded(true)
       setLost(false)
       const nextDigest = (isLive.current ? r.look : r.digest) ?? r.digest
+      const nextLook = r.look ?? r.digest
       rememberPanelScreen(r.text, nextDigest)
-      setScreen({ text: r.text, digest: nextDigest })
+      setScreen({ text: r.text, digest: nextDigest, look: nextLook })
       if (r.blocker !== undefined) onBlockerNow.current?.(r.blocker)
     } catch (e) {
       // (Given up for a key, or another of its presses / SSH channel cap busy: no failure to read.)
@@ -246,7 +248,7 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
             api<{ text?: string; digest?: string; look?: string }>(
               'POST',
               `/api/sessions/${sid}/conversation/panel`,
-              { ...pressNow.current(), keys: [k], ...(settlesHere(k) ? { digest: dig } : {}), ...(isLive.current ? { live: true } : {}) },
+              { ...pressNow.current(), keys: [k], ...(settlesHere(k) || agyEscNeedsDigest(k) ? { digest: dig } : {}), ...(isLive.current ? { live: true } : {}) },
               { timeoutMs: 15000 },
             )
           const r = settlesHere(k)
@@ -260,12 +262,14 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
                     { timeoutMs: 12000 },
                   )
                   const nextDigest = (isLive.current ? s.look : s.digest) ?? s.digest
+                  const nextLook = s.look ?? s.digest
                   if (a.alive) {
                     a.readAt = Date.now()
                     a.shown = nextDigest
+                    a.shownLook = nextLook
                     setLoaded(true)
                     setLost(false)
-                    setScreen({ text: s.text, digest: nextDigest })
+                    setScreen({ text: s.text, digest: nextDigest, look: nextLook })
                     if (s.blocker !== undefined) onBlockerNow.current?.(s.blocker)
                   }
                   return { text: s.text, digest: nextDigest }
@@ -280,13 +284,15 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
           if (a.alive) sayKey(t('panel.sent', { key: keyWord(k) }), false, true)
           if (a.alive && typeof r?.text === 'string' && typeof r.digest === 'string') {
             const nextDigest = (isLive.current ? r.look : r.digest) ?? r.digest
+            const nextLook = r.look ?? r.digest
             rememberPanelScreen(r.text, nextDigest)
             a.stale = false
             a.readAt = Date.now()
             a.shown = nextDigest
+            a.shownLook = nextLook
             setLoaded(true)
             setLost(false)
-            setScreen({ text: r.text, digest: nextDigest })
+            setScreen({ text: r.text, digest: nextDigest, look: nextLook })
             if (fromNotice) {
               const nextPlain = ansiLines(r.text).map((runs) => runs.map((x) => x.text).join(''))
               if (!readNoticeDialog(nextPlain)) {
@@ -332,10 +338,11 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
     (k: string) => {
       const a = at.current
       if (k === 'esc' && (a.escGoing || a.queue.some((x) => x.k === 'esc'))) return
-      if (settlesHere(k) && !a.shown) return // (nothing on show yet)
+      const keyDigest = agyEscNeedsDigest(k) ? a.shownLook : a.shown
+      if ((settlesHere(k) || agyEscNeedsDigest(k)) && !keyDigest) return // (nothing on show yet)
       if (a.queue.length >= QUEUE) return sayKey(t('panel.tooFast', { key: keyWord(k) }), true)
       onInputNow.current?.()
-      a.queue.push({ k, digest: a.shown })
+      a.queue.push({ k, digest: keyDigest })
       a.look?.abort() // (a look under way would hold it up behind it)
       void pump()
     },
@@ -451,7 +458,8 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
   // (What a key goes with: what has been drawn, not what was read.)
   useLayoutEffect(() => {
     at.current.shown = screen.digest
-  }, [screen.digest])
+    at.current.shownLook = screen.look
+  }, [screen.digest, screen.look])
   // (Its foot in view, where a panel is: unless read further up.)
   const pinned = useRef(true)
   useLayoutEffect(() => {

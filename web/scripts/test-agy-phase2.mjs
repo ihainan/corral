@@ -199,7 +199,12 @@ assert.equal(livePolicy.composerBlockKey('auth_required'), 'agents.blocked.authR
 
 // 7. Static wiring verification: file-edit Esc guard, security warning banner (no border-left > 1px),
 //    openRunsRequest forwarding, and composer focus wiring.
-assert.match(menuSrc, /Accept this file edit\\\?\|Esc disabled during file edits/, 'menu.ts escActionOf must guard file-edit Esc')
+assert.match(menuSrc, /matchWrappedAgyEscDisabledFooter[\s\S]*matchAgyDialogHeaderAt[\s\S]*cat === 'file_edit'[\s\S]*Accept this file edit\\\?/, 'menu.ts escActionOf must guard file-edit Esc in active block')
+assert.equal(
+  menu.escActionOf('Accept this file edit?\n› 1. Yes, accept edit\n  2. No, reject edit', 'agy'),
+  'none',
+  'escActionOf must return none for Accept this file edit? even without footer',
+)
 assert.match(replyDialogSrc, /convo-ask-security-warn/, 'ReplyDialog.tsx must render security warning banner')
 assert.match(replyDialogSrc, /target\.agent === 'agy' && !agyWriteInOpen/, 'InlineReply must hide raw free-text input unless Your answer: is open')
 assert.match(replyDialogSrc, /onFocusComposer/, 'InlineReply must support onFocusComposer for steering denial')
@@ -415,6 +420,7 @@ assert.doesNotMatch(secWarnCssMatch[0], /var\(--err\)|var\(--border\)/, 'securit
   const loadInline = (hooks) => {
     const code = [
       extractDecl(replyDialogSrc, 'escLabelKey'),
+      extractDecl(replyDialogSrc, 'escActionLabel'),
       extractDecl(replyDialogSrc, 'useReply'),
       extractDecl(replyDialogSrc, 'useConfirm'),
       extractDecl(replyDialogSrc, 'InlineReply'),
@@ -791,6 +797,211 @@ assert.doesNotMatch(secWarnCssMatch[0], /var\(--err\)|var\(--border\)/, 'securit
     assert.deepEqual(sentPayloads[0].keys, ['up', 'enter'])
     assert.equal(sentPayloads[0].choice, '[ ] Web')
     runner.cleanup()
+  }
+
+  // 13. Track 2 (P0-8, P0-11, P1-7): Fail-closed agy returned-draft auto-clear,
+  //     paused queue strip wiring, desktop Alt+M shortcut badge, and trailing KindTrouble fallback.
+  {
+    const interruptDraftSrc = readFileSync(fileURLToPath(new URL('../src/terminal/interruptDraft.ts', import.meta.url)), 'utf8')
+    const interruptDraft = await import(toDataUrl(interruptDraftSrc))
+    const now = Date.now()
+    const recent = { bind: 'pane-1 100 200 sess-1', text: 'printf "a  b"', at: now - 1000, afterSeq: 10, userSeq: 10, round: 3 }
+
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: recent.bind,
+        draft: 'printf "a  b"',
+        complete: true,
+        truncated: false,
+        chevron: '>',
+        recent,
+        round: 3,
+        hasNewInputAfter: false,
+        entries: [{ seq: 10, role: 'user', parts: [{ kind: 'text', text: 'printf "a  b"' }] }],
+        now,
+      }),
+      true,
+      'exact complete agy returned draft on > prompt passes',
+    )
+
+    // Round 2 (P0-7): missing chevron, missing round, or ANY newer user entry (even same text) MUST fail closed!
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: recent.bind,
+        draft: 'printf "a  b"',
+        complete: true,
+        truncated: false,
+        recent,
+        round: 3,
+        entries: [{ seq: 10, role: 'user', parts: [{ kind: 'text', text: 'printf "a  b"' }] }],
+        now,
+      }),
+      false,
+      'agy missing chevron (undefined) must fail closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: recent.bind,
+        draft: 'printf "a  b"',
+        complete: true,
+        truncated: false,
+        chevron: '>',
+        recent: { ...recent, round: undefined },
+        round: 3,
+        entries: [{ seq: 10, role: 'user', parts: [{ kind: 'text', text: 'printf "a  b"' }] }],
+        now,
+      }),
+      false,
+      'agy missing recent.round must fail closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: recent.bind,
+        draft: 'printf "a  b"',
+        complete: true,
+        truncated: false,
+        chevron: '>',
+        recent,
+        round: undefined,
+        entries: [{ seq: 10, role: 'user', parts: [{ kind: 'text', text: 'printf "a  b"' }] }],
+        now,
+      }),
+      false,
+      'agy missing live round must fail closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: recent.bind,
+        draft: 'printf "a  b"',
+        complete: true,
+        truncated: false,
+        chevron: '>',
+        recent,
+        round: 3,
+        entries: [
+          { seq: 10, role: 'user', parts: [{ kind: 'text', text: 'printf "a  b"' }] },
+          { seq: 11, role: 'user', parts: [{ kind: 'text', text: 'printf "a  b"' }] },
+        ],
+        now,
+      }),
+      false,
+      'agy with newer user turn AFTER interrupt (even identical text) must fail closed',
+    )
+
+    // Missing complete=true, truncated, non-">" chevron, whitespace edit, round mismatch,
+    // newer input, or newer user turn MUST fail closed.
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({ agent: 'agy', bind: recent.bind, draft: 'printf "a  b"', recent, now }),
+      false,
+      'agy without complete=true fails closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({ agent: 'agy', bind: recent.bind, draft: 'printf "a  b"', complete: false, recent, now }),
+      false,
+      'agy with complete=false (folded/attachments) fails closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({ agent: 'agy', bind: recent.bind, draft: 'printf "a  b"', complete: true, truncated: true, chevron: '>', recent, now }),
+      false,
+      'agy truncated draft fails closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({ agent: 'agy', bind: recent.bind, draft: 'printf "a  b"', complete: true, chevron: '!', recent, now }),
+      false,
+      'agy bash-mode ! chevron fails closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({ agent: 'agy', bind: recent.bind, draft: 'printf "a b"', complete: true, chevron: '>', recent, now }),
+      false,
+      'agy whitespace-altered draft fails closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({ agent: 'agy', bind: recent.bind, draft: 'printf "a  b"', complete: true, chevron: '>', recent, round: 4, now }),
+      false,
+      'agy newer round fails closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({ agent: 'agy', bind: recent.bind, draft: 'printf "a  b"', complete: true, chevron: '>', recent, hasNewInputAfter: true, now }),
+      false,
+      'agy with new input/queue after interrupt fails closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: recent.bind,
+        draft: 'printf "a  b"',
+        complete: true,
+        chevron: '>',
+        recent,
+        entries: [
+          { seq: 11, role: 'user', parts: [{ kind: 'text', text: 'printf "a  b"' }] },
+          { seq: 12, role: 'user', parts: [{ kind: 'text', text: 'follow-up' }] },
+        ],
+        now,
+      }),
+      false,
+      'agy with subsequent user turn fails closed',
+    )
+
+    // Round 2 P0-7 residual closure: missing userSeq MUST fail closed and leading/trailing whitespace is preserved (no .trim()).
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: recent.bind,
+        draft: 'printf "a  b"',
+        complete: true,
+        truncated: false,
+        chevron: '>',
+        recent: { ...recent, userSeq: undefined },
+        round: 3,
+        entries: [],
+        now,
+      }),
+      false,
+      'agy missing confirmed userSeq must fail closed',
+    )
+    assert.equal(
+      interruptDraft.isInterruptedReturnedDraft({
+        agent: 'agy',
+        bind: recent.bind,
+        draft: 'A',
+        complete: true,
+        truncated: false,
+        chevron: '>',
+        recent: { ...recent, text: ' A' },
+        round: 3,
+        entries: [{ seq: 10, role: 'user', parts: [{ kind: 'text', text: ' A' }] }],
+        now,
+      }),
+      false,
+      'agy leading space " A" must NOT match trimmed "A"',
+    )
+
+    // Static wiring checks for P0-8 (structured imagePaths), P1-7 (paused queue, Alt+M, trailingTroubleOf),
+    // and Round 2 (P0-7 live refs + no pending fallback/trim, P1-2 PanelWindow agy Esc digest, P1-6 no_log queued display + reconcile).
+    assert.match(agentsChatSrc, /sameMessage\(s\.text, p\.text, s\.imagePaths\)/, 'AgentsChat.tsx passes structured imagePaths to sameMessage')
+    assert.match(agentsChatSrc, /matchMergedSent\(/, 'AgentsChat.tsx uses matchMergedSent for 1-to-1 merged turn consumption')
+    assert.match(agentsChatSrc, /interruptEntriesNow\.current/, 'AgentsChat.tsx uses live interruptEntriesNow ref in interrupt draft check')
+    assert.match(agentsChatSrc, /return \{ decision: 'none' \}/, 'AgentsChat.tsx applyLive returns valid LiveDecision none')
+    assert.match(agentsChatSrc, /const lastSentText = confirmedUser \? confirmedUserText : ''/, 'AgentsChat.tsx binds recentInterrupt strictly to confirmed user message')
+    assert.doesNotMatch(agentsChatSrc, /confirmedUser\?\.parts\.map\([^)]+\)\.join\('\\n'\)\.trim\(\)/, 'AgentsChat.tsx does not .trim() confirmedUserText')
+    assert.match(agentsChatSrc, /agy && convo\.status === 'none' && \(convo\.queued\?\.length \?\? 0\) > 0/, 'AgentsChat.tsx reconciles sent queue during agy no_log')
+    const convoTsxSrc = readFileSync(new URL('../src/terminal/Conversation.tsx', import.meta.url), 'utf8')
+    assert.match(convoTsxSrc, /hasAgyNoLogQueue/, 'Conversation.tsx displays agy queue during no_log status=none')
+    assert.doesNotMatch(agentsChatSrc, /decision:\s*'ignore'/, 'AgentsChat.tsx must not return invalid LiveDecision ignore')
+    const panelWindowSrc = readFileSync(fileURLToPath(new URL('../src/terminal/PanelWindow.tsx', import.meta.url)), 'utf8')
+    assert.match(panelWindowSrc, /agyEscNeedsDigest/, 'PanelWindow.tsx sends digest on agy Esc')
+    const convoTsSrc = readFileSync(fileURLToPath(new URL('../src/terminal/conversation.ts', import.meta.url)), 'utf8')
+    assert.match(convoTsSrc, /status: 'none'[^\n]*queued/, 'conversation.ts preserves queued on no_log none state')
+    assert.match(agentsChatSrc, /trailingTroubleOf\(convo\.entries\)/, 'AgentsChat.tsx maps trailing KindTrouble fallback on bound conversation')
+    assert.match(agentsChatSrc, /agy && working \? 'Alt\+M' : undefined/, 'AgentsChat.tsx shows Alt+M sendNowKey on working desktop agy')
+    assert.match(convoSrc, /isAgyPausedQueue/, 'Conversation.tsx renders paused queue strip for idle/done agy')
+    assert.match(convoSrc, /onSendNow=\{working && !isAgyPausedQueue \? onSendNow : undefined\}/, 'Conversation.tsx disables Alt+M sendNow when agy queue is paused')
   }
 }
 

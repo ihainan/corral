@@ -918,7 +918,7 @@ function convoFromKept(key: string, was: Kept): Convo {
       },
       key,
     )
-    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: permOut, okAt: was.at, changedAt: was.at }
+    return { ...initial(key), status: 'none', reason: k.reason, gen: was.gen, bind: k.bind, meta: k.meta, queued: k.queued?.length ? k.queued : undefined, agentStatus: k.agent_status, waitingFor: k.waiting_for, permissionRequest: permReqs?.[0], permissionRequests: permReqs, permissionOutcome: permOut, okAt: was.at, changedAt: was.at }
   }
   const entries = [...was.byseq.values()].sort((x, y) => x.seq - y.seq)
   const older = !!k.older || entries.length === MAX
@@ -1104,6 +1104,7 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
           next = convoNonePollDelay(a.reason, covered, POLL, CONVO_POLL_COVERED)
           setConvo((c) => {
             const meta = a.meta ? (sameMeta(a.meta, c.meta) ? c.meta : a.meta) : undefined
+            const queued = a.queued?.length ? (JSON.stringify(a.queued) === JSON.stringify(c.queued) ? c.queued : a.queued) : undefined
             const permReqs = nextPermRequests(c.permissionRequests, a.permission_requests, a.permission_request)
             const permReq = permReqs?.[0]
             const permOut = resolveActivePermissionOutcome(
@@ -1116,9 +1117,9 @@ export function useConversation(sessionId: string, enabled: boolean, pane: strin
               key,
             )
             // (A new conversation's agent says what it does too: a dialog of its own open, say, or its configured default model.)
-            return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut
+            return c.of === key && c.status === 'none' && c.reason === a.reason && c.gen === a.gen && sameBind(c.bind, a.bind) && c.meta === meta && c.queued === queued && !c.failing && c.defaultChanged === a.default_changed && c.agentStatus === a.agent_status && c.waitingFor === a.waiting_for && c.permissionRequest === permReq && c.permissionRequests === permReqs && c.permissionOutcome === permOut
               ? c
-              : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, agentStatus: a.agent_status, waitingFor: a.waiting_for, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, okAt: now, changedAt: now, defaultChanged: a.default_changed }
+              : { ...initial(key), status: 'none', reason: a.reason, gen: a.gen, bind: a.bind, meta, queued, agentStatus: a.agent_status, waitingFor: a.waiting_for, permissionRequest: permReq, permissionRequests: permReqs, permissionOutcome: permOut, okAt: now, changedAt: now, defaultChanged: a.default_changed }
           })
           if (keepForSidebar) remember(key, gen, rev, byseq, a, snapBefore)
         } else {

@@ -218,6 +218,7 @@ async function runInlineRefusalScenario(errToThrow) {
     terminalOnlyStartupReason: () => null,
     escActionOf: () => 'reject',
     escLabelKey: () => 'convo.pressEsc',
+    escActionLabel: () => 'convo.pressEsc',
     codexOptions: () => [],
     codexQuestionKey: () => null,
     devinAsk: () => null,

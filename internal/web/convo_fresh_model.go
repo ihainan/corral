@@ -266,7 +266,11 @@ func sanitizeFreshEffort(s string) string {
 // is idle and holds no unsent draft, with truncation/whitelist guards.
 func agyScreenModelEffort(screen string) (model, effort string) {
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
-	if agyIdleInput(plain) != nil {
+	if strings.Contains(screen, "\x1b[") {
+		if agyIdleInputColor(screen) != nil {
+			return "", ""
+		}
+	} else if agyIdleInput(plain) != nil {
 		return "", ""
 	}
 	m, eff := agyStatusModelEffort(plain)
@@ -1273,7 +1277,7 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 		}
 		switch b.Agent {
 		case "agy":
-			scr, rerr := c.ReadPaneSource(ctx, b.Pane, "recent", 90)
+			scr, rerr := c.ReadPaneANSI(ctx, b.Pane, "recent", 90)
 			c.Close()
 			if rerr == nil {
 				return scr, true
@@ -1282,8 +1286,17 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 			if derr != nil {
 				return "", false
 			}
-			scr, rerr = c2.ReadPane(ctx, b.Pane, 0)
+			scr, rerr = c2.ReadPaneSource(ctx, b.Pane, "recent", 90)
 			c2.Close()
+			if rerr == nil {
+				return scr, true
+			}
+			c3, derr := herdr.DialWait(ctx, sess.Client(), socket, 2*time.Second)
+			if derr != nil {
+				return "", false
+			}
+			scr, rerr = c3.ReadPane(ctx, b.Pane, 0)
+			c3.Close()
 			return scr, rerr == nil
 		case "codex":
 			// Codex requires ANSI color to distinguish grey/dim placeholder
@@ -1325,7 +1338,7 @@ func (s *Server) readFreshAgentScreen(ctx context.Context, sess *term.Session, b
 	}
 	switch b.Agent {
 	case "agy":
-		res, err := sshx.Exec(ctx, sess.Client(), agyScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
+		res, err := sshx.Exec(ctx, sess.Client(), agyColorScreenForSession(sess, b.Pane, ""), 256<<10, sshx.ExecOptions{})
 		if err != nil {
 			return "", false
 		}

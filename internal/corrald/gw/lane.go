@@ -346,7 +346,7 @@ func (m *Manager) withLane(ctx context.Context, acct accountKey, kind laneJobKin
 	}
 	jobCtx, jobCancel := context.WithCancel(waitCtx)
 	m.mu.Lock()
-	if kind != laneJobClose && m.closed {
+	if kind != laneJobClose && (m.closed || m.closing.Load()) {
 		m.mu.Unlock()
 		jobCancel()
 		<-lane.ch

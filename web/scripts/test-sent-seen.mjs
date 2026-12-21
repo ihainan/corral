@@ -8,7 +8,7 @@ const src = readFileSync(srcPath, 'utf8')
 const { outputText } = ts.transpileModule(src, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 })
-const { matchesUntimedQueueText, pairSent, queueRows, sameMessage, squeezed } = await import(
+const { containedInMessage, matchMergedSent, matchesUntimedQueueText, pairSent, queueRows, sameMessage, squeezed } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 )
 
@@ -168,6 +168,115 @@ assert.equal(squeezed('!  echo   hi '), '! echo hi')
   // Degenerate short truncated prefix (< 6 non-space chars) must not false-match.
   assert.equal(matchesUntimedQueueText('a...', 'another unrelated message'), false)
   assert.equal(matchesUntimedQueueText('测试一下…', '测试一下后面的内容'), false)
+}
+
+// 12. P0-8: Structured imagePaths confirmation for image-only messages; NEVER confirm on bare [Image #0].
+{
+  assert.equal(sameMessage('[Image #0]', '/workspace/demo/shot.png'), false, 'bare [Image #0] must never confirm image-only message')
+  assert.equal(sameMessage('[Image #0]', '/workspace/demo/shot.png', undefined), false)
+  assert.equal(sameMessage('[Image #0]', '/workspace/demo/shot.png', []), false)
+  assert.equal(sameMessage('[Image #0]', '/workspace/demo/shot.png', ['/workspace/demo/shot.png']), false, 'mixed unresolved token + path must not confirm image-only')
+
+  // Exact path count and order match succeeds (including whitespace-quoted paths).
+  assert.equal(
+    sameMessage('"/workspace/demo/my shot.png"\n/workspace/demo/b.webp', '"/workspace/demo/my shot.png" /workspace/demo/b.webp', [
+      '/workspace/demo/my shot.png',
+      '/workspace/demo/b.webp',
+    ]),
+    true,
+  )
+  // Order mismatch or path mismatch must fail.
+  assert.equal(
+    sameMessage('/workspace/demo/b.webp\n/workspace/demo/a.png', '/workspace/demo/a.png /workspace/demo/b.webp', [
+      '/workspace/demo/b.webp',
+      '/workspace/demo/a.png',
+    ]),
+    false,
+  )
+  assert.equal(
+    sameMessage('/workspace/demo/other.png', '/workspace/demo/a.png', ['/workspace/demo/other.png']),
+    false,
+  )
+  assert.equal(
+    sameMessage('/workspace/demo/a.png', '/workspace/demo/a.png /workspace/demo/b.png', ['/workspace/demo/a.png']),
+    false,
+  )
+
+  // Mixed text + image still works both with legacy [Image #0] and concrete imagePaths.
+  assert.equal(sameMessage('[Image #0]\nexplain this', '/workspace/demo/a.png explain this'), true)
+  assert.equal(
+    sameMessage('"/workspace/demo/my shot.png"\nexplain this', '"/workspace/demo/my shot.png" explain this', ['/workspace/demo/my shot.png']),
+    true,
+  )
+
+  // containedInMessage for merged turns: image-only requires concrete imagePaths, never bare [Image #0].
+  assert.equal(containedInMessage('[Image #0]\n[Image #1]', '/workspace/demo/a.png'), false)
+  assert.equal(
+    containedInMessage('/workspace/demo/a.png\n/workspace/demo/b.png', '/workspace/demo/b.png', [
+      '/workspace/demo/a.png',
+      '/workspace/demo/b.png',
+    ]),
+    true,
+  )
+}
+
+// 13. Round 2 (P1-6): Full merged image set comparison & 1-to-1 logged turn consumption.
+{
+  // Logged text contains /a.png AND /b.png while structured imagePaths only has /a.png:
+  // must NOT false-match single /a.png!
+  assert.equal(
+    sameMessage('/workspace/demo/a.png\n/workspace/demo/b.png', '/workspace/demo/a.png', ['/workspace/demo/a.png']),
+    false,
+    'sameMessage must merge structured imagePaths with text image paths and reject extra /b.png',
+  )
+  assert.equal(
+    sameMessage('/workspace/demo/a.png\n/workspace/demo/b.png', '/workspace/demo/a.png /workspace/demo/b.png', [
+      '/workspace/demo/a.png',
+    ]),
+    true,
+    'sameMessage matches when both /a.png and /b.png were sent',
+  )
+
+  // Sending /a.png twice while the log records only ONE /a.png turn:
+  // pairSent consumes the first, and matchMergedSent MUST NOT consume the second!
+  const waiting = [
+    { id: 101, text: '/workspace/demo/a.png', at: now, after: 20 },
+    { id: 102, text: '/workspace/demo/a.png', at: now + 500, after: 20 },
+  ]
+  const oneTurn = [{ key: 21, seq: 21, ts: laterTs, text: '/workspace/demo/a.png', imagePaths: ['/workspace/demo/a.png'] }]
+  const paired = pairSent(waiting, oneTurn, new Set())
+  assert.equal(paired.length, 1)
+  assert.equal(paired[0].p.id, 101)
+  const gone = new Set(paired.map((f) => f.p.id))
+  const extra = matchMergedSent(waiting, paired, gone)
+  assert.equal(extra.length, 0, 'single logged /a.png turn must NOT consume duplicate second /a.png send')
+
+  // When a logged turn legitimately merges two queued image sends (/a.png + /b.png),
+  // matchMergedSent consumes both in exact order and multiplicity, leaving any 3rd pending send intact.
+  const waiting3 = [
+    { id: 201, text: '/workspace/demo/a.png', at: now, after: 20 },
+    { id: 202, text: '/workspace/demo/b.png', at: now + 200, after: 20 },
+    { id: 203, text: '/workspace/demo/b.png', at: now + 400, after: 20 },
+  ]
+  const mergedTurn = [
+    {
+      key: 22,
+      seq: 22,
+      ts: laterTs,
+      text: '/workspace/demo/a.png\n/workspace/demo/b.png',
+      imagePaths: ['/workspace/demo/a.png', '/workspace/demo/b.png'],
+    },
+  ]
+  const paired2 = pairSent(waiting3, mergedTurn, new Set())
+  assert.equal(paired2.length, 1)
+  assert.equal(paired2[0].p.id, 201)
+  const gone2 = new Set(paired2.map((f) => f.p.id))
+  const extra2 = matchMergedSent(waiting3, paired2, gone2)
+  assert.deepEqual(
+    extra2.map((x) => x.p.id),
+    [201, 202],
+    'exact merged turn consumes 201 and 202, leaving duplicate 203 pending',
+  )
 }
 
 console.log('sentSeen: all tests passed')

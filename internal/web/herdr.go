@@ -3369,7 +3369,11 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 			}
 			if isAgyAgent(tr.Pane.Agent) {
 				switch tr.To {
+				case herdr.StatusWorking, herdr.StatusBlocked:
+					agyWaitState.advanceBarrier(tr.Pane.ID, sid, r.n)
+					bg.clearAgyTurnErr(tr.Pane.ID, sid, r.n)
 				case herdr.StatusGone:
+					bg.clearAgyTurnErr(tr.Pane.ID, sid, r.n)
 					if agyWaitState.clearIfOverride(waitKinds, tr.Pane.ID) {
 						gp := tr.Pane
 						gp.AgentStatus = herdr.StatusGone
@@ -3387,17 +3391,27 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 						fromSt := tr.From
 						toSt := tr.To
 						roundN := r.n
+						probeSID := sid
+						waitSeq := agyWaitState.beginProbe(pane.ID, probeSID, roundN)
+						errSeq := bg.beginAgyTurnErrProbe(pane.ID, probeSID, roundN)
 						go func() {
 							screen, ok := s.probeAgyScreen(ctx, sess, pane.ID)
-							if !ok {
-								return
+							if ok {
+								if cur, okCur := rounds.current(pane.ID); okCur && (roundN <= 0 || cur.n == roundN) {
+									applyAgyBgWaitProbeOrdered(waitKinds, agyWaitState, pane, probeSID, roundN, waitSeq, wsName, fromSt, toSt, screen, func(nt herdr.Transition) {
+										s.onHerdrTransition(sess, h, nt)
+									})
+								}
 							}
+							// Independent of push notification settings: record
+							// structured turn-end error badge keyed by (pane, session, round).
+							outcome := s.agyTurnOutcomeForPane(sess, pane)
 							if cur, okCur := rounds.current(pane.ID); !okCur || (roundN > 0 && cur.n != roundN) {
 								return
 							}
-							applyAgyBgWaitProbe(waitKinds, agyWaitState, pane, wsName, fromSt, toSt, screen, func(nt herdr.Transition) {
-								s.onHerdrTransition(sess, h, nt)
-							})
+							if bg.recordAgyTurnErr(pane.ID, probeSID, roundN, errSeq, outcome.failKind) {
+								again()
+							}
 						}()
 					}
 				}
@@ -3552,16 +3566,27 @@ func (s *Server) watchHerdrWithHandle(ctx context.Context, cancel context.Cancel
 					if !needProbe {
 						continue
 					}
+					curRound, _ := rounds.current(p.ID)
+					fallbackSID := curRound.session
+					if fallbackSID == "" {
+						fallbackSID = agentSession(p)
+					}
+					pSID := s.bgSession(sess, p.ID, fallbackSID)
+					probeSeq := agyWaitState.beginProbe(p.ID, pSID, curRound.n)
 					screen, ok := s.probeAgyScreen(ctx, sess, p.ID)
 					if !ok {
 						continue
 					}
-					applyAgyBgWaitProbe(waitKinds, agyWaitState, p, wsLabels[p.WorkspaceID], p.AgentStatus, p.AgentStatus, screen, func(nt herdr.Transition) {
+					if afterRound, okCur := rounds.current(p.ID); okCur && curRound.n > 0 && afterRound.n != curRound.n {
+						continue
+					}
+					applyAgyBgWaitProbeOrdered(waitKinds, agyWaitState, p, pSID, curRound.n, probeSeq, wsLabels[p.WorkspaceID], p.AgentStatus, p.AgentStatus, screen, func(nt herdr.Transition) {
 						s.onHerdrTransition(sess, h, nt)
 					})
 				}
 			}
 			agyWaitState.prune(seenAgy)
+			bg.pruneAgyErrs(seenAgy)
 			for id := range agyIdleLastProbe {
 				if !seenAgy[id] {
 					delete(agyIdleLastProbe, id)
@@ -4967,20 +4992,111 @@ func (s *Server) replyToPaneWithInstance(w http.ResponseWriter, r *http.Request,
 }
 
 var (
-	agyActiveItemsStripRe = regexp.MustCompile(`(?i)^[ \t]*(?:[·•▸►▶●○◌⏳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:\d+\s+(?:background|running|active)\b|background\s+tasks?\b|running\s+background\b|active\s+tasks?\b|ctrl\+b\b|shift\+tab\b|\?\s+for\s+shortcuts\b)`)
-	agyFooterStatusBarRe  = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:auto|plan|accept-edits|default)\s+·|\besc\s+to\s+cancel\b|\bpress\s+up\s+to\s+edit\s+queued\b`)
-	agyMenuOptionLineRe   = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?(?:\d+\.[ \t]+\S|\[[ xX]\][ \t]+\S)`)
-	agyMenuBoxBorderRe    = regexp.MustCompile(`^[─╭╮╰╯│┌┐└┘├┤┬┴┼ \t]+$`)
-	agyActiveOutputLineRe = regexp.MustCompile(`(?i)^[ \t]*(?:[●○◌⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿✓✗✕][ \t]+(?:running|ran|read|write|edit|search|working|thinking|thought|done|completed|failed|cancelled|denied|approved)\b|working\.{0,3}$|thinking\.{0,3}$|running\s+command\b)`)
+	agyActiveItemsStripRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[·•▸►▶●◐○◌⏳⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s*)?(?:\d+\s+(?:background(?:\s+tasks?)?|running|active|task\(s\)|subagents?)\b|background\s+tasks?\b|running\s+background\b|active\s+tasks?\b|[↑↓]\s+\d+\s+more\b|ctrl\+b\b|shift\+tab\b|\?\s+for\s+shortcuts\b)`)
+	agyActiveItemsRowRe       = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|.*(?:\b(?:running|working|queued|in progress)\b|\(running\)|\(working\)))`)
+	agyFooterStatusBarRe      = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:auto|plan|accept[- ]edits|default)\s+·|(?:^|\s{2,})(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*\s+·\s+(?:none|low|medium|high|xhigh|max|extra)(?:[\s·]|$)|\besc\s+to\s+cancel\b|\bpress\s+(?:up|↑)\s+to\s+edit\s+queued\b|\balt\+m\s+to\s+send\s+immediately\b|⚑\s+\d+\s+needs\s+you\b|\balt\+\[\s+agents\b|\bAI(?:\s+Credits)?:\s*[0-9][0-9,.\s%kKmM]*\b`)
+	agyFooterStatusPairHeadRe = regexp.MustCompile(`(?i)(?:^|\s{2,})(?:(?:auto|plan|accept[- ]edits|default)|(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .():_-]*)\s+·\s*$`)
+	agyFooterStatusPairTailRe = regexp.MustCompile(`(?i)^\s*(?:none|low|medium|high|xhigh|max|extra)(?:[\s·].*)?$`)
+	agyFooterCtxDivRe         = regexp.MustCompile(`^[ \t]*─{2,}[ \t]+[0-9]{1,3}%(?:[ \t]*·[ \t]*[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)?(?:[ \t]+ctx)?[ \t]+─{2,}[ \t]*$`)
+	agyFooterStatusContRe     = regexp.MustCompile(`(?i)^[ \t]*·[ \t]*(?:low|medium|high|xhigh|max|extra|none|/agents|/tasks|\?\s+for\s+shortcuts|AI(?:\s+Credits)?:\s*\S+)(?:[ \t]*·[ \t]*\S.*)?[ \t]*$`)
+	agyNonToolPanelExclRe     = regexp.MustCompile(`(?i)\b(?:quota\s+limit\s+reached\b|out\s+of\s+ai\s+credits\b|upgrade\s+to\s+keep\s+going\b|what\s+went\s+wrong\?\s*select\s+a\s+category\b|mind\s+telling\s+us\s+more\?|authenticate\s+mcp\s+server:|could\s+not\s+overwrite\s+the\s+file:|press\s+enter/esc\s+to\s+dismiss\b)|⚠\x{fe0f}?\s*unpair\s+`)
+	agyMenuOptionLineRe       = regexp.MustCompile(`^[ \t]*(?:[>›❯][ \t]*)?(?:\d+\.[ \t]+\S|\[[ ✔✓xX]\][ \t]+\S)`)
+	agyCursorOptLineRe        = regexp.MustCompile(`^[ \t│|]*[>›❯][ \t]+(\S.*?)[ \t│|]*$`)
+	agyMenuBoxBorderRe        = regexp.MustCompile(`^[─╭╮╰╯│┌┐└┘├┤┬┴┼ \t]+$`)
+	agyActiveOutputLineRe     = regexp.MustCompile(`(?i)^[ \t]*(?:[●○◌⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿✓✗✕][ \t]+(?:running|ran|read|write|edit|search|working|thinking|thought|done|completed|failed|cancelled|denied|approved)\b|working\.{0,3}$|thinking\.{0,3}$|running\s+command\b)`)
+	agyBgEscLaterRe           = regexp.MustCompile(`(?i)\besc\s+(?:to\s+)?later\b`)
+	agyBgExtraStrongApprove   = []string{
+		"allow external directory access?",
+		"allow calling this tool?",
+		"allow access to this url?",
+		"allow remote debugging?",
+		"allow sandbox bypass for command execution?",
+		"allow administrator elevation?",
+		"accept this file edit?",
+		"allow creation of this file?",
+		"allow access to this file?",
+		"grant requested permission?",
+		"do you trust the contents of this project?",
+		"do you trust the files in this folder?",
+	}
 )
+
+type agyBgWaitPaneState struct {
+	session  string
+	round    int64
+	probeSeq uint64
+	sig      string
+}
 
 type agyBgWaitState struct {
 	mu          sync.Mutex
 	notifiedSig map[string]string
+	panes       map[string]*agyBgWaitPaneState
 }
 
 func newAgyBgWaitState() *agyBgWaitState {
-	return &agyBgWaitState{notifiedSig: map[string]string{}}
+	return &agyBgWaitState{
+		notifiedSig: map[string]string{},
+		panes:       map[string]*agyBgWaitPaneState{},
+	}
+}
+
+func (st *agyBgWaitState) ensurePaneLocked(paneID string) *agyBgWaitPaneState {
+	if st.panes == nil {
+		st.panes = map[string]*agyBgWaitPaneState{}
+	}
+	if st.notifiedSig == nil {
+		st.notifiedSig = map[string]string{}
+	}
+	ps := st.panes[paneID]
+	if ps == nil {
+		ps = &agyBgWaitPaneState{}
+		st.panes[paneID] = ps
+	}
+	return ps
+}
+
+// beginProbe allocates a monotonic probeSeq for (paneID, session, round) so
+// slower out-of-order probes never overwrite newer transition or periodic reads.
+func (st *agyBgWaitState) beginProbe(paneID, session string, round int64) uint64 {
+	if st == nil || paneID == "" {
+		return 0
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ps := st.ensurePaneLocked(paneID)
+	normSess := strings.ToLower(strings.TrimSpace(session))
+	if (normSess != "" && ps.session != "" && ps.session != normSess) || (round > 0 && ps.round > 0 && round > ps.round) {
+		ps.sig = ""
+		delete(st.notifiedSig, paneID)
+	}
+	if normSess != "" {
+		ps.session = normSess
+	}
+	if round > ps.round {
+		ps.round = round
+	}
+	ps.probeSeq++
+	return ps.probeSeq
+}
+
+// advanceBarrier bumps probeSeq on a state/round change (e.g. pane resumed
+// working) so in-flight older probes are discarded when they return.
+func (st *agyBgWaitState) advanceBarrier(paneID, session string, round int64) {
+	if st == nil || paneID == "" {
+		return
+	}
+	st.mu.Lock()
+	ps := st.ensurePaneLocked(paneID)
+	normSess := strings.ToLower(strings.TrimSpace(session))
+	if normSess != "" {
+		ps.session = normSess
+	}
+	if round > ps.round {
+		ps.round = round
+	}
+	ps.probeSeq++
+	st.mu.Unlock()
 }
 
 func (st *agyBgWaitState) clearIfOverride(waitKinds *waitKindTracker, paneID string) bool {
@@ -4993,6 +5109,10 @@ func (st *agyBgWaitState) clearIfOverride(waitKinds *waitKindTracker, paneID str
 		waitKinds.clearOverrideBlocked(paneID)
 	}
 	delete(st.notifiedSig, paneID)
+	if ps := st.panes[paneID]; ps != nil {
+		ps.sig = ""
+		ps.probeSeq++
+	}
 	st.mu.Unlock()
 	return had
 }
@@ -5005,6 +5125,11 @@ func (st *agyBgWaitState) prune(seen map[string]bool) {
 	for id := range st.notifiedSig {
 		if !seen[id] {
 			delete(st.notifiedSig, id)
+		}
+	}
+	for id := range st.panes {
+		if !seen[id] {
+			delete(st.panes, id)
 		}
 	}
 	st.mu.Unlock()
@@ -5026,12 +5151,60 @@ func applyAgyBgWaitProbe(
 	if waitKinds == nil || state == nil || pane.ID == "" {
 		return
 	}
-	if waits, kind, sig := classifyAgyBgWait(screen); waits {
-		state.mu.Lock()
+	sid := agentSession(pane)
+	seq := state.beginProbe(pane.ID, sid, 0)
+	applyAgyBgWaitProbeOrdered(waitKinds, state, pane, sid, 0, seq, wsName, rawFrom, rawTo, screen, notify)
+}
+
+// applyAgyBgWaitProbeOrdered enforces monotonic (session, round, probeSeq)
+// ordering before mutating waitKinds or emitting notifications. Returns true
+// when the probe was accepted, false when dropped as stale.
+func applyAgyBgWaitProbeOrdered(
+	waitKinds *waitKindTracker,
+	state *agyBgWaitState,
+	pane herdr.Pane,
+	session string,
+	round int64,
+	probeSeq uint64,
+	wsName, rawFrom, rawTo, screen string,
+	notify func(herdr.Transition),
+) bool {
+	if waitKinds == nil || state == nil || pane.ID == "" {
+		return false
+	}
+	waits, kind, sig := classifyAgyBgWait(screen)
+	normSess := strings.ToLower(strings.TrimSpace(session))
+
+	state.mu.Lock()
+	ps := state.ensurePaneLocked(pane.ID)
+	if probeSeq > 0 && probeSeq < ps.probeSeq {
+		state.mu.Unlock()
+		return false
+	}
+	if round > 0 && ps.round > 0 && round < ps.round {
+		state.mu.Unlock()
+		return false
+	}
+	if normSess != "" && ps.session != "" && normSess != ps.session && probeSeq <= ps.probeSeq {
+		state.mu.Unlock()
+		return false
+	}
+	if probeSeq > ps.probeSeq {
+		ps.probeSeq = probeSeq
+	}
+	if round > ps.round {
+		ps.round = round
+	}
+	if normSess != "" {
+		ps.session = normSess
+	}
+
+	if waits {
 		had := waitKinds.hasOverrideBlocked(pane.ID)
 		waitKinds.setOverrideBlocked(pane.ID, kind)
-		needNotify := !had || state.notifiedSig[pane.ID] != sig
+		needNotify := !had || ps.sig != sig || state.notifiedSig[pane.ID] != sig
 		if needNotify {
+			ps.sig = sig
 			state.notifiedSig[pane.ID] = sig
 		}
 		state.mu.Unlock()
@@ -5045,9 +5218,17 @@ func applyAgyBgWaitProbe(
 				To:        herdr.StatusBlocked,
 			})
 		}
-		return
+		return true
 	}
-	if state.clearIfOverride(waitKinds, pane.ID) && notify != nil {
+
+	had := waitKinds.hasOverrideBlocked(pane.ID)
+	if had {
+		waitKinds.clearOverrideBlocked(pane.ID)
+	}
+	ps.sig = ""
+	delete(state.notifiedSig, pane.ID)
+	state.mu.Unlock()
+	if had && notify != nil {
 		np := pane
 		np.AgentStatus = rawTo
 		notify(herdr.Transition{
@@ -5057,6 +5238,7 @@ func applyAgyBgWaitProbe(
 			To:        rawTo,
 		})
 	}
+	return true
 }
 
 // probeAgyScreen reads an Antigravity CLI herdr pane's recent tail (90 lines)
@@ -5091,38 +5273,91 @@ func (s *Server) probeAgyScreen(ctx context.Context, sess *term.Session, pane st
 	return screen, true
 }
 
+func isAgyBgActiveFooterLine(raw, trimmed string) bool {
+	if agyRule.MatchString(raw) || agyFooterCtxDivRe.MatchString(raw) {
+		return true
+	}
+	if agyActiveItemsStripRe.MatchString(trimmed) || agyActiveItemsRowRe.MatchString(raw) ||
+		agyFooterStatusBarRe.MatchString(trimmed) || agyFooterStatusContRe.MatchString(raw) {
+		return true
+	}
+	return false
+}
+
+func isAgyBgExcludedPanel(tail []string) bool {
+	for i := 0; i < len(tail); i++ {
+		t := strings.TrimSpace(strings.Trim(tail[i], " \t│|"))
+		if t == "" {
+			continue
+		}
+		if agyNonToolPanelExclRe.MatchString(t) {
+			return true
+		}
+		if i+1 < len(tail) {
+			next := strings.TrimSpace(strings.Trim(tail[i+1], " \t│|"))
+			if next != "" {
+				if agyNonToolPanelExclRe.MatchString(t+" "+next) || agyNonToolPanelExclRe.MatchString(t+next) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // classifyAgyBgWait determines whether an unfocused Antigravity CLI pane is
 // actively waiting on a permission confirmation, trust dialog, or ask_question
-// prompt. It anchors strictly to the bottom of the screen, skips any trailing
-// ActiveItemsModel / footer status strips (up to 6 non-blank lines), and
-// inspects only the immediately adjacent 12 non-blank lines so stale scrollback
-// never triggers false waiting alerts.
+// prompt. It anchors strictly to the bottom of the screen, skips up to 14
+// strictly validated ActiveItemsModel / footer status lines, excludes non-tool
+// panels (SubagentDetailModel, LimitOptionsModel, FeedbackModel, /model, etc.),
+// handles 36-48 col 2-line wrapped headers and 1-4 line wrapped file-edit
+// footers, and builds a timer-free dedup signature from normalized header +
+// option labels.
 func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) {
 	plain := panelSGR.ReplaceAllString(strings.NewReplacer("\x00", "", "\r", "").Replace(screen), "")
 	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
 	if _, _, ok := agyBoxBounds(lines); ok {
 		return false, "", ""
 	}
-	// Walk bottom-up, skipping at most 6 trailing ActiveItemsModel / status bar
-	// / horizontal rule lines so a background-task strip beneath an approval or
-	// question prompt does not mask it, while stale scrollback stays excluded.
+	// Walk bottom-up, skipping at most 14 strictly validated ActiveItemsModel /
+	// status bar / 2-line status continuation / divider lines so a busy footer
+	// beneath an approval or question prompt does not mask it.
 	end := len(lines) - 1
 	skipped := 0
-	for end >= 0 && skipped < 6 {
+	for end >= 0 && skipped < 14 {
 		t := strings.TrimSpace(lines[end])
 		if t == "" {
 			end--
 			continue
 		}
-		if agyRule.MatchString(lines[end]) || agyActiveItemsStripRe.MatchString(t) || agyFooterStatusBarRe.MatchString(t) {
+		if isAgyBgActiveFooterLine(lines[end], t) {
 			end--
 			skipped++
 			continue
 		}
+		if end >= 1 && skipped+2 <= 14 && agyFooterStatusPairTailRe.MatchString(t) {
+			prevTrim := strings.TrimSpace(lines[end-1])
+			if prevTrim != "" && !strings.Contains(prevTrim, "↑/↓") &&
+				(agyFooterStatusPairHeadRe.MatchString(lines[end-1]) ||
+					(agyFooterStatusBarRe.MatchString(prevTrim) && strings.HasSuffix(prevTrim, "·"))) {
+				end -= 2
+				skipped += 2
+				continue
+			}
+		}
 		break
 	}
+	if end < 0 {
+		return false, "", ""
+	}
+	activeLines := lines[:end+1]
+	// Never report read-only SubagentDetailModel / Agent View as a waiting dialog.
+	if convo.IsAgySubagentOrAgentViewScreen(activeLines) {
+		return false, "", ""
+	}
+
 	var tailRev []string
-	for i := end; i >= 0 && len(tailRev) < 12; i-- {
+	for i := end; i >= 0 && len(tailRev) < 16; i-- {
 		if strings.TrimSpace(lines[i]) == "" {
 			continue
 		}
@@ -5134,17 +5369,60 @@ func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) 
 	for l, r := 0, len(tailRev)-1; l < r; l, r = l+1, r-1 {
 		tailRev[l], tailRev[r] = tailRev[r], tailRev[l]
 	}
-	foot := strings.Join(tailRev, "\n")
 
+	if isAgyBgExcludedPanel(tailRev) {
+		return false, "", ""
+	}
 	isPicker := agyFooterLooksLikePicker(tailRev)
 	matched := false
 	strongMatched := false
 	isApprove := false
 	isQuestion := false
 	anchorIdx := -1
-	for idx, line := range tailRev {
+	canonicalHeader := ""
+
+	// Check for 1-4 line wrapped "Esc disabled during file edits — press 1 to accept or 2 to reject."
+	escDisabledStart := -1
+	escDisabledEnd := -1
+	for i := len(tailRev) - 1; i >= 0; i-- {
+		if stIdx, _, ok := convo.MatchWrappedAgyEscDisabledFooter(tailRev, i); ok {
+			escDisabledStart = stIdx
+			escDisabledEnd = i
+			matched = true
+			strongMatched = true
+			isApprove = true
+			if i > anchorIdx {
+				anchorIdx = i
+			}
+			break
+		}
+	}
+
+	sawActiveOutputAfterAnchor := false
+	for idx := 0; idx < len(tailRev); idx++ {
+		line := tailRev[idx]
 		lineMatched := false
 		low := strings.ToLower(line)
+
+		// Match all 10 ToolConfirmationModel headers + 2 WorkspaceTrustModel
+		// headers across 1-2 lines (soft " " and mid-word hard "" wraps).
+		if cat, canonical, span, ok := convo.MatchAgyDialogHeaderAt(tailRev, idx); ok {
+			lineMatched = true
+			strongMatched = true
+			isApprove = true
+			canonicalHeader = canonical
+			sawActiveOutputAfterAnchor = false
+			if idx+span-1 > anchorIdx {
+				anchorIdx = idx + span - 1
+			}
+			if span > 1 {
+				idx += span - 1
+			}
+			matched = true
+			_ = cat
+			continue
+		}
+
 		for _, w := range agyStrongAsking {
 			if strings.Contains(low, w) {
 				lineMatched = true
@@ -5157,27 +5435,68 @@ func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) 
 				}
 			}
 		}
-		if agyQuestionHeaderRe.MatchString(line) {
+		for _, w := range agyBgExtraStrongApprove {
+			if strings.Contains(low, w) {
+				lineMatched = true
+				strongMatched = true
+				isApprove = true
+				if canonicalHeader == "" {
+					canonicalHeader = w
+				}
+			}
+		}
+		if agyBgEscLaterRe.MatchString(line) {
 			lineMatched = true
 			strongMatched = true
 			isQuestion = true
 		}
-		if !isPicker {
+		if idx+1 < len(tailRev) && !agyMenuOptionLineRe.MatchString(line) && !agyMenuOptionLineRe.MatchString(tailRev[idx+1]) {
+			a := strings.TrimSpace(strings.Trim(line, " \t│|"))
+			b := strings.TrimSpace(strings.Trim(tailRev[idx+1], " \t│|"))
+			if a != "" && b != "" && (agyBgEscLaterRe.MatchString(a+" "+b) || agyBgEscLaterRe.MatchString(a+b)) {
+				lineMatched = true
+				strongMatched = true
+				isQuestion = true
+				if idx+1 > anchorIdx {
+					anchorIdx = idx + 1
+				}
+			}
+		}
+		if agyQuestionHeaderRe.MatchString(line) {
+			lineMatched = true
+			strongMatched = true
+			isQuestion = true
+			if canonicalHeader == "" {
+				canonicalHeader = strings.Join(strings.Fields(strings.TrimSpace(strings.Trim(line, " \t│|─"))), " ")
+			}
+		}
+		if matched && !lineMatched && agyActiveOutputLineRe.MatchString(line) {
+			sawActiveOutputAfterAnchor = true
+		}
+		if (!isPicker || strongMatched) && !sawActiveOutputAfterAnchor {
 			for _, w := range agyWeakAsking {
 				if strings.Contains(low, w) {
 					lineMatched = true
-					if w == "enter confirm" {
+					if w == "enter confirm" && !isApprove {
 						isQuestion = true
 					}
 				}
 			}
-			if agyChoiceCursorRe.MatchString(line) {
+			if agyChoiceCursorRe.MatchString(line) || agyCursorOptLineRe.MatchString(line) {
 				lineMatched = true
+			}
+			if strongMatched && !lineMatched && !agyWorkingCancelRe.MatchString(line) {
+				if convo.IsAskKeyHintLine(line) || agyPickerEscCloseRe.MatchString(line) {
+					lineMatched = true
+				}
 			}
 		}
 		if lineMatched {
 			matched = true
-			anchorIdx = idx
+			sawActiveOutputAfterAnchor = false
+			if idx > anchorIdx {
+				anchorIdx = idx
+			}
 		}
 	}
 	if !strongMatched && isPicker {
@@ -5191,16 +5510,19 @@ func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) 
 	// the approval/question has already been answered and merely scrolled up a
 	// short distance in scrollback.
 	for j := anchorIdx + 1; j < len(tailRev); j++ {
+		if escDisabledStart >= 0 && j >= escDisabledStart && j <= escDisabledEnd {
+			continue
+		}
 		below := tailRev[j]
 		if agyActiveOutputLineRe.MatchString(below) {
 			return false, "", ""
 		}
-		if agyMenuOptionLineRe.MatchString(below) || agyMenuBoxBorderRe.MatchString(below) {
+		if agyMenuOptionLineRe.MatchString(below) || agyCursorOptLineRe.MatchString(below) || agyMenuBoxBorderRe.MatchString(below) {
 			continue
 		}
 		// Allow at most a single indented description continuation right under
 		// a menu option line (never unindented execution output).
-		if strings.HasPrefix(below, "    ") && j > 0 && agyMenuOptionLineRe.MatchString(tailRev[j-1]) {
+		if strings.HasPrefix(below, "    ") && j > 0 && (agyMenuOptionLineRe.MatchString(tailRev[j-1]) || agyCursorOptLineRe.MatchString(tailRev[j-1])) {
 			continue
 		}
 		return false, "", ""
@@ -5210,7 +5532,21 @@ func classifyAgyBgWait(screen string) (waiting bool, kind waitKind, sig string) 
 	} else {
 		kind = waitKindApprove
 	}
-	sum := sha256.Sum256([]byte(string(kind) + "\n" + foot))
+
+	// Build a stable dedup signature purely from normalized dialog header and
+	// option labels (excluding ticking footer timers / active item durations).
+	var normOpts []string
+	for _, line := range tailRev {
+		clean := strings.TrimSpace(strings.Trim(line, " \t│|"))
+		if agyMenuOptionLineRe.MatchString(clean) || agyCursorOptLineRe.MatchString(line) {
+			normOpts = append(normOpts, strings.Join(strings.Fields(clean), " "))
+		}
+	}
+	sigPayload := string(kind) + "\n" + strings.ToLower(strings.TrimSpace(canonicalHeader)) + "\n" + strings.Join(normOpts, "\n")
+	if canonicalHeader == "" && len(normOpts) == 0 {
+		sigPayload = string(kind) + "\n" + strings.Join(tailRev, "\n")
+	}
+	sum := sha256.Sum256([]byte(sigPayload))
 	return true, kind, hex.EncodeToString(sum[:8])
 }
 

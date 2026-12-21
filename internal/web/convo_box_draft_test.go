@@ -673,6 +673,12 @@ if args[:2] == ["pane", "send-text"]:
         open(sf, "w").write(open(nf).read())
     elif mode == "bang_flip_on_paste" and txt.startswith("\x1b[200~") and os.path.exists(nf):
         open(sf, "w").write(open(nf).read())
+    elif mode in ("recover_bang", "recover_colon") and txt.startswith("\x1b[200~"):
+        pasted = txt[len("\x1b[200~"):]
+        if pasted.endswith("\x1b[201~"):
+            pasted = pasted[:-len("\x1b[201~")]
+        cur = open(sf).read()
+        open(sf, "w").write(cur.replace("\n> \n", f"\n> {pasted}\n", 1))
 elif args[:2] == ["pane", "send-keys"]:
     keys = args[3:]
     if mode == "recover_bang" and keys == ["backspace"] and os.path.exists(nf):

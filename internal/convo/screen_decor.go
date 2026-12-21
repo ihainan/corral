@@ -24,30 +24,33 @@ import (
 // header.
 
 var (
-	decorPureRuleRe           = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
-	decorSolidPureRuleRe      = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
-	decorUnindSolidPureRuleRe = regexp.MustCompile(`^ ?[─━▔]{8,}[ \t]*$`)
-	decorDashedRuleRe         = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
-	decorTitledRuleRe         = regexp.MustCompile(`^[ \t]*(?:[─━╌┄┈▔]{2,}.*[─━╌┄┈▔]|[─━╌┄┈▔].*[─━╌┄┈▔]{2,})[ \t]*$`)
-	decorSolidTitledRe        = regexp.MustCompile(`^[ \t]*(?:[─━▔]{2,}.*[─━▔]|[─━▔].*[─━▔]{2,})[ \t]*$`)
-	decorPureBoxLineRe        = regexp.MustCompile(`^[ \t]*[│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔][ \t│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔]*$`)
-	decorFramedTitledRe       = regexp.MustCompile(`^[ \t]*[╭┌╰└├┣][─━╌┄┈▔]+.*[─━╌┄┈▔]+[╮┐╯┘┤┫][ \t]*$`)
-	decorBoxTopRe             = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
-	decorBoxTopTitledRe       = regexp.MustCompile(`^[ \t]*[╭┌][─━]+.*[─━]+[╮┐][ \t]*$`)
-	decorBoxBotRe             = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
-	decorBoxBotTitledRe       = regexp.MustCompile(`^[ \t]*[╰└][─━]+.*[─━]+[╯┘][ \t]*$`)
-	decorStripBarRe           = regexp.MustCompile(`^[ \t\x{00a0}]*│[ \t\x{00a0}]?`)
-	decorScrollHintRe         = regexp.MustCompile(`(?i)^[↑↓][ \t\x{00a0}]+[0-9]+[ \t\x{00a0}]+more[ \t\x{00a0}]+lines?$`)
-	decorVimPlanHintRe        = regexp.MustCompile(`(?i)^ctrl\+g to edit in Vim(?: [·•] (?:[~./\\]|[A-Za-z]:\\)\S.*)?$`)
-	decorAskHintSegRe         = regexp.MustCompile(`(?i)^(?:shift\+tab to approve with this feedback|ctrl\+g to edit in Vim|Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab/Arrow keys|Arrow keys)\s+to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc to cancel)$`)
-	decorAskNavCueRe          = regexp.MustCompile(`(?i)Enter to (?:select|confirm|submit)|to navigate|to switch|Space to toggle|Tab to switch questions`)
-	decorHintSplitRe          = regexp.MustCompile(`\s*[·•]\s*`)
-	decorNumberedOptChkRe     = regexp.MustCompile(`^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+`)
-	decorCursorMenuRowRe      = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+\S`)
-	decorAnyMenuRowRe         = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›])?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+\S`)
-	decorTurnBoundaryRe       = regexp.MustCompile(`^(?:● |⏺ |• |■ |[❯›] )`)
-	decorPermConfirmQRe       = regexp.MustCompile(`(?i)^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$`)
-	decorDialogTopHeadRe      = regexp.MustCompile(`(?i)^(?:` +
+	decorPureRuleRe            = regexp.MustCompile(`^[ \t]*[─━╌┄┈▔]{8,}[ \t]*$`)
+	decorSolidPureRuleRe       = regexp.MustCompile(`^[ \t]*[─━▔]{8,}[ \t]*$`)
+	decorUnindSolidPureRuleRe  = regexp.MustCompile(`^ ?[─━▔]{8,}[ \t]*$`)
+	decorDashedRuleRe          = regexp.MustCompile(`^[ \t]*[╌┄┈]{8,}[ \t]*$`)
+	decorTitledRuleRe          = regexp.MustCompile(`^[ \t]*(?:[─━╌┄┈▔]{2,}.*[─━╌┄┈▔]|[─━╌┄┈▔].*[─━╌┄┈▔]{2,})[ \t]*$`)
+	decorSolidTitledRe         = regexp.MustCompile(`^[ \t]*(?:[─━▔]{2,}.*[─━▔]|[─━▔].*[─━▔]{2,})[ \t]*$`)
+	decorPureBoxLineRe         = regexp.MustCompile(`^[ \t]*[│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔][ \t│┃╭╮╰╯┌┐└┘├┤┣┫─━╌┄┈▔]*$`)
+	decorFramedTitledRe        = regexp.MustCompile(`^[ \t]*[╭┌╰└├┣][─━╌┄┈▔]+.*[─━╌┄┈▔]+[╮┐╯┘┤┫][ \t]*$`)
+	decorBoxTopRe              = regexp.MustCompile(`^[ \t]*[╭┌][─━]{4,}[╮┐][ \t]*$`)
+	decorBoxTopTitledRe        = regexp.MustCompile(`^[ \t]*[╭┌][─━]+.*[─━]+[╮┐][ \t]*$`)
+	decorBoxBotRe              = regexp.MustCompile(`^[ \t]*[╰└][─━]{4,}[╯┘][ \t]*$`)
+	decorBoxBotTitledRe        = regexp.MustCompile(`^[ \t]*[╰└][─━]+.*[─━]+[╯┘][ \t]*$`)
+	decorStripBarRe            = regexp.MustCompile(`^[ \t\x{00a0}]*│[ \t\x{00a0}]?`)
+	decorScrollHintRe          = regexp.MustCompile(`(?i)^[↑↓][ \t\x{00a0}]+[0-9]+[ \t\x{00a0}]+more[ \t\x{00a0}]+lines?$`)
+	decorVimPlanHintRe         = regexp.MustCompile(`(?i)^ctrl\+g to edit in Vim(?: [·•] (?:[~./\\]|[A-Za-z]:\\)\S.*)?$`)
+	decorAskHintSegRe          = regexp.MustCompile(`(?i)^(?:shift\+tab to approve with this feedback|ctrl\+g to edit in Vim|Enter to (?:select|confirm|submit)|(?:[↑↓←→/]+|Tab/Arrow keys|Arrow keys)\s+to (?:navigate|switch)|Tab to (?:switch questions|amend)|Space to toggle|n to add notes|Esc (?:to )?(?:cancel|later))$`)
+	decorAgyEscDisabledExactRe = regexp.MustCompile(`(?i)^Esc disabled during file edits\s*[—–-]+\s*press 1 to accept or 2 to reject\.?$`)
+	decorDashNormRe            = regexp.MustCompile(`[—–-]+`)
+	decorTrailEllipsisRe       = regexp.MustCompile(`(?:\.{3}|…)\s*$`)
+	decorAskNavCueRe           = regexp.MustCompile(`(?i)Enter to (?:select|confirm|submit)|to navigate|to switch|Space to toggle|Tab to switch questions`)
+	decorHintSplitRe           = regexp.MustCompile(`\s*[·•]\s*`)
+	decorNumberedOptChkRe      = regexp.MustCompile(`^\s*(?:[↑↓]\s*)?(?:❯)?(?:\s*[↑↓])?\s*\d{1,2}\.\s+`)
+	decorCursorMenuRowRe       = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?[❯›](?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+\S`)
+	decorAnyMenuRowRe          = regexp.MustCompile(`^[\s│|]*(?:[↑↓]\s*)?(?:[❯›])?(?:\s*[↑↓])?\s*([1-9][0-9]?)[.)]\s+\S`)
+	decorTurnBoundaryRe        = regexp.MustCompile(`^(?:● |⏺ |• |■ |[❯›] )`)
+	decorPermConfirmQRe        = regexp.MustCompile(`(?i)^(?:do you want to|would you like to|allow\s+\S|run\s+(?:this\s+)?command\??$)\b.*[?？]\s*$`)
+	decorDialogTopHeadRe       = regexp.MustCompile(`(?i)^(?:` +
 		`bash command|edit file|update file|write file|create file|overwrite file|delete file|read file|edit notebook|` +
 		`webfetch|web fetch|websearch|web search|fetch|notebookedit|multiedit|mcp tool|tool call|command|file edit|shell command|run command|` +
 		`requesting permission for:?|(?:reason|safety check|warning):|` +
@@ -227,6 +230,103 @@ func isWrappedHintPartCandidate(l string) bool {
 		return false
 	}
 	return true
+}
+
+const (
+	agyEscDisabledMinPrefix = "esc disabled during file edits"
+	agyEscDisabledCanonical = "esc disabled during file edits - press 1 to accept or 2 to reject."
+)
+
+// IsAgyEscDisabledFooter reports whether s is the canonical Antigravity CLI
+// file-edit footer ("Esc disabled during file edits — press 1 to accept or 2 to
+// reject.") or a right-clipped narrow-screen prefix of it starting with the
+// complete "Esc disabled during file edits" clause.
+func IsAgyEscDisabledFooter(s string) bool {
+	t := strings.Join(strings.Fields(strings.TrimSpace(StripBar(s))), " ")
+	if t == "" || strings.Contains(t, "❯") || strings.Contains(t, "›") {
+		return false
+	}
+	if decorAgyEscDisabledExactRe.MatchString(t) {
+		return true
+	}
+	norm := strings.ToLower(decorDashNormRe.ReplaceAllString(t, "-"))
+	norm = strings.TrimSpace(decorTrailEllipsisRe.ReplaceAllString(norm, ""))
+	return strings.HasPrefix(norm, agyEscDisabledMinPrefix) && strings.HasPrefix(agyEscDisabledCanonical, norm)
+}
+
+func isAgyEscDisabledPartCandidate(l string) bool {
+	if strings.Contains(l, "❯") || strings.Contains(l, "›") {
+		return false
+	}
+	t := strings.TrimSpace(StripBar(l))
+	if t == "" || decorNumberedOptChkRe.MatchString(l) || decorAnyMenuRowRe.MatchString(l) {
+		return false
+	}
+	if strings.HasPrefix(t, "> ") || t == ">" || strings.HasPrefix(t, "! ") || t == "!" || strings.HasPrefix(t, "```") {
+		return false
+	}
+	if decorTurnBoundaryRe.MatchString(l) || IsRuleLine(l) || IsBoxLine(l) || IsScrollHint(l) || IsStatusFooterLine(l) {
+		return false
+	}
+	return true
+}
+
+// MatchWrappedAgyEscDisabledFooter matches the 66-column Antigravity file-edit
+// footer ("Esc disabled during file edits — press 1 to accept or 2 to reject.")
+// across 1 to 4 contiguous wrapped lines ending at index end, testing both
+// word-boundary soft wraps (" ") and mid-word hard wraps ("") without greedy
+// wildcards or crossing numbered options / prompts / turn boundaries.
+func MatchWrappedAgyEscDisabledFooter(lines []string, end int) (start int, joined string, ok bool) {
+	if end < 0 || end >= len(lines) || !isAgyEscDisabledPartCandidate(lines[end]) {
+		return 0, "", false
+	}
+	maxSpan := 4
+	if end+1 < maxSpan {
+		maxSpan = end + 1
+	}
+	for span := 1; span <= maxSpan; span++ {
+		s := end - span + 1
+		valid := true
+		parts := make([]string, 0, span)
+		for i := s; i <= end; i++ {
+			if !isAgyEscDisabledPartCandidate(lines[i]) {
+				valid = false
+				break
+			}
+			t := strings.TrimSpace(strings.Trim(StripBar(lines[i]), "│|"))
+			if t == "" {
+				valid = false
+				break
+			}
+			parts = append(parts, t)
+		}
+		if !valid {
+			break
+		}
+		if span == 1 {
+			if IsAgyEscDisabledFooter(parts[0]) {
+				return s, strings.Join(strings.Fields(parts[0]), " "), true
+			}
+			continue
+		}
+		seams := span - 1
+		combos := 1 << seams
+		for mask := 0; mask < combos; mask++ {
+			var b strings.Builder
+			b.WriteString(parts[0])
+			for k := 0; k < seams; k++ {
+				if (mask>>k)&1 == 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(parts[k+1])
+			}
+			cand := strings.Join(strings.Fields(b.String()), " ")
+			if IsAgyEscDisabledFooter(cand) {
+				return s, cand, true
+			}
+		}
+	}
+	return 0, "", false
 }
 
 // JoinWrappedAskKeyHint matches the longest contiguous wrapped Ask/Review/Plan
@@ -612,6 +712,11 @@ func IsDecorativeTail(rest []string, maxLines int) bool {
 		}
 		if _, ok := MatchWrappedAskKeyHint(block); ok {
 			continue
+		}
+		if len(block) <= 4 {
+			if _, _, ok := MatchWrappedAgyEscDisabledFooter(block, len(block)-1); ok {
+				continue
+			}
 		}
 		allSingle := true
 		for _, b := range block {

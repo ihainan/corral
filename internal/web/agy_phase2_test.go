@@ -1530,3 +1530,493 @@ func TestAgyPhase2Round3LogCommandKindByTool(t *testing.T) {
 		})
 	}
 }
+
+func TestAgyTurn1PopulateHerdrScreenRefreshesBinding(t *testing.T) {
+	scr := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  echo turn1-ready",
+		"Run this command?",
+		"› 1. Yes, run command",
+		"  2. No, cancel",
+		"Enter confirm · Esc cancel",
+	}, "\n")
+	sid := "55555555-5555-4555-8555-555555555555"
+	logPath := "/home/alice/.gemini/antigravity-cli/brain/" + sid + "/.system_generated/logs/transcript_full.jsonl"
+	logBytes := []byte(`{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo turn1-ready","Cwd":"/repo"}}]}` + "\n")
+
+	setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, p string) ([]byte, bool) {
+		if p != logPath {
+			return nil, false
+		}
+		return logBytes, true
+	})
+	agyTranscriptHookMu.Lock()
+	agyLogFlushRetryDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
+	agyTranscriptHookMu.Unlock()
+
+	hd := newFakeHerdr(t)
+	hd.setScreen(scr)
+	hd.setRecent(scr)
+
+	var locateCalls atomic.Int32
+	env := newFakeGatedEnv(t, nil)
+	env.srv.corrald = nil
+	env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+		return func(ch ssh.Channel) {
+			defer ch.Close()
+			if strings.Contains(cmd, "CORRAL_LOGSNAP") {
+				_, _ = ch.Write([]byte("CORRAL_LOGSNAP\t1\t2\t128\t1\n"))
+			} else {
+				n := locateCalls.Add(1)
+				if n == 1 {
+					// First locate still sees brand-new agy before Turn-1 transcript exists.
+					locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + convoNoSession + "\nlog=\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=" + hd.path + "\ntty=/dev/pts/1\x00"
+					_, _ = ch.Write([]byte(locateOut))
+				} else {
+					// Second locate picks up the newly created Turn-1 transcript_full.jsonl.
+					locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=" + logPath + "\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=" + hd.path + "\ntty=/dev/pts/1\x00"
+					_, _ = ch.Write([]byte(locateOut))
+				}
+			}
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+		}
+	})
+
+	sess := env.sess
+	sess.Persistence = store.PersistHerdr
+	env.srv.cfg = &config.Config{ScreenMatchV2: true}
+	env.srv.screenMatchV2Enabled = true
+	env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+	env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: hd.path}}
+
+	// Seed Turn-1 pre-prompt state: bound to convoNoSession with no log yet.
+	st := env.srv.convos.get(convoStateKey(sess, "w1:p1"))
+	defer st.done()
+	st.mu.Lock()
+	st.agent = "agy"
+	st.sid = convoNoSession
+	st.log = ""
+	st.reason = convoNoLog
+	st.bind = &convoBind{
+		Pane:    "w1:p1",
+		PID:     100,
+		Start:   200,
+		Session: convoNoSession,
+		Agent:   "agy",
+		cwd:     "/repo",
+	}
+	st.mu.Unlock()
+
+	text, dig, _ := screenOf([]byte(scr))
+	resp := map[string]any{"text": text, "digest": dig}
+	hp := herdr.Pane{ID: "w1:p1", Agent: "agy", AgentStatus: herdr.StatusBlocked, Cwd: "/repo"}
+	env.srv.populateHerdrScreenV2(context.Background(), sess, hd.path, "w1:p1", "agy", hp, scr, text, dig, resp)
+
+	if ro, _ := resp["approval_readonly"].(bool); ro {
+		t.Fatalf("expected Turn-1 herdr screen to refresh binding and succeed, got approval_readonly=true (%v)", resp)
+	}
+	if inst, _ := resp["instance_id"].(string); !strings.HasPrefix(inst, "agy:") {
+		t.Fatalf("instance_id = %q, want agy:* (resp=%v)", inst, resp)
+	}
+	if locateCalls.Load() < 2 {
+		t.Fatalf("expected retry across agyLogFlushRetryDelays (locateCalls=%d >= 2)", locateCalls.Load())
+	}
+}
+
+func TestAgyTurn1ConvoScreenRebindingAvoidsMissingCallID(t *testing.T) {
+	scr := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  echo turn1-convo",
+		"Run this command?",
+		"› 1. Yes, run command",
+		"  2. No, cancel",
+		"Enter confirm · Esc cancel",
+	}, "\n") + "\n"
+	sid := "66666666-6666-4666-8666-666666666666"
+	logPath := "/home/alice/.gemini/antigravity-cli/brain/" + sid + "/.system_generated/logs/transcript_full.jsonl"
+
+	t.Run("rebinds_same_proc_returns_screen_not_ready", func(t *testing.T) {
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, _ string) ([]byte, bool) {
+			return nil, false
+		})
+		agyTranscriptHookMu.Lock()
+		agyLogFlushRetryDelays = []time.Duration{5 * time.Millisecond}
+		agyTranscriptHookMu.Unlock()
+
+		var locateCalls atomic.Int32
+		env := newFakeGatedEnv(t, nil)
+		env.srv.corrald = nil
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				switch {
+				case strings.Contains(cmd, "--source recent"):
+					_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + scr))
+				case strings.Contains(cmd, "CORRAL_LOGSNAP"):
+					_, _ = ch.Write([]byte("CORRAL_LOGSNAP\t1\t2\t128\t1\n"))
+				default:
+					if locateCalls.Add(1) == 1 {
+						locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + convoNoSession + "\nlog=\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+						_, _ = ch.Write([]byte(locateOut))
+					} else {
+						locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=" + logPath + "\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+						_, _ = ch.Write([]byte(locateOut))
+					}
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sess := env.sess
+		sess.Persistence = store.PersistHerdr
+		env.srv.cfg = &config.Config{ScreenMatchV2: true}
+		env.srv.screenMatchV2Enabled = true
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
+
+		st := env.srv.convos.get(convoStateKey(sess, "w1:p1"))
+		defer st.done()
+		st.mu.Lock()
+		st.agent = "agy"
+		st.sid = convoNoSession
+		st.log = ""
+		st.reason = convoNoLog
+		st.bind = &convoBind{Pane: "w1:p1", PID: 100, Start: 200, Session: convoNoSession, Agent: "agy", cwd: "/repo"}
+		st.mu.Unlock()
+
+		rec := httptest.NewRecorder()
+		var outcome, reason string
+		env.srv.convoScreenWithLocate(rec, context.Background(), sess, "w1:p1", "/tmp/herdr.sock", "agy", "", convoNoSession, "/repo", 100, 200, convoLocated{}, &outcome, &reason, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if notReady, _ := body["screen_not_ready"].(bool); !notReady || body["screen_not_ready_reason"] != "agy_session_rebinding" {
+			t.Fatalf("body = %v, want screen_not_ready=true reason=agy_session_rebinding", body)
+		}
+		if ro, _ := body["approval_readonly"].(bool); ro {
+			t.Fatalf("must not degrade to approval_readonly during agy_session_rebinding: %v", body)
+		}
+		if st.relocAfter.Load() == 0 {
+			t.Fatalf("expected convoRelocNow to set relocAfter != 0")
+		}
+	})
+
+	t.Run("still_unbound_falls_back_to_missing_call_id", func(t *testing.T) {
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, _ string) ([]byte, bool) {
+			return nil, false
+		})
+		agyTranscriptHookMu.Lock()
+		agyLogFlushRetryDelays = []time.Duration{5 * time.Millisecond}
+		agyTranscriptHookMu.Unlock()
+
+		env := newFakeGatedEnv(t, nil)
+		env.srv.corrald = nil
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				if strings.Contains(cmd, "--source recent") {
+					_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + scr))
+				} else {
+					locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + convoNoSession + "\nlog=\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+					_, _ = ch.Write([]byte(locateOut))
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sess := env.sess
+		sess.Persistence = store.PersistHerdr
+		env.srv.cfg = &config.Config{ScreenMatchV2: true}
+		env.srv.screenMatchV2Enabled = true
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
+
+		rec := httptest.NewRecorder()
+		var outcome, reason string
+		env.srv.convoScreenWithLocate(rec, context.Background(), sess, "w1:p1", "/tmp/herdr.sock", "agy", "", convoNoSession, "/repo", 100, 200, convoLocated{}, &outcome, &reason, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if ro, _ := body["approval_readonly"].(bool); !ro || body["approval_readonly_reason"] != "missing_call_id" {
+			t.Fatalf("body = %v, want approval_readonly=true reason=missing_call_id", body)
+		}
+	})
+
+	t.Run("real_sid_empty_log_refreshes_and_binds_instance_id_directly", func(t *testing.T) {
+		logBytes := []byte(`{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo turn1-convo","Cwd":"/repo"}}]}` + "\n")
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, gotPath string) ([]byte, bool) {
+			if gotPath != logPath {
+				return nil, false
+			}
+			return logBytes, true
+		})
+		agyTranscriptHookMu.Lock()
+		agyLogFlushRetryDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
+		agyTranscriptHookMu.Unlock()
+
+		var locateCalls atomic.Int32
+		env := newFakeGatedEnv(t, nil)
+		env.srv.corrald = nil
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				switch {
+				case strings.Contains(cmd, "--source recent"):
+					_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + scr))
+				case strings.Contains(cmd, "CORRAL_LOGSNAP"):
+					_, _ = ch.Write([]byte("CORRAL_LOGSNAP\t1\t2\t128\t1\n"))
+				default:
+					if locateCalls.Add(1) == 1 {
+						// Presence lock exists (real sid), but transcript_full.jsonl not created yet.
+						locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+						_, _ = ch.Write([]byte(locateOut))
+					} else {
+						// Next refresh picks up the newly created transcript_full.jsonl.
+						locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=" + logPath + "\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+						_, _ = ch.Write([]byte(locateOut))
+					}
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sess := env.sess
+		sess.Persistence = store.PersistHerdr
+		env.srv.cfg = &config.Config{ScreenMatchV2: true}
+		env.srv.screenMatchV2Enabled = true
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
+
+		st := env.srv.convos.get(convoStateKey(sess, "w1:p1"))
+		defer st.done()
+		st.mu.Lock()
+		st.agent = "agy"
+		st.sid = sid
+		st.log = ""
+		st.reason = convoNoLog
+		st.bind = &convoBind{Pane: "w1:p1", PID: 100, Start: 200, Session: sid, Agent: "agy", cwd: "/repo"}
+		st.mu.Unlock()
+
+		rec := httptest.NewRecorder()
+		var outcome, reason string
+		env.srv.convoScreenWithLocate(rec, context.Background(), sess, "w1:p1", "/tmp/herdr.sock", "agy", "", sid, "/repo", 100, 200, convoLocated{}, &outcome, &reason, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if ro, _ := body["approval_readonly"].(bool); ro {
+			t.Fatalf("must bind instance_id directly without missing_call_id degradation: %v", body)
+		}
+		if notReady, _ := body["screen_not_ready"].(bool); notReady {
+			t.Fatalf("expected direct instance_id binding, got screen_not_ready=true: %v", body)
+		}
+		if inst, _ := body["instance_id"].(string); !strings.HasPrefix(inst, "agy:2:0:Bash:") {
+			t.Fatalf("instance_id = %q, want agy:2:0:Bash:* (body=%v)", inst, body)
+		}
+		if locateCalls.Load() < 2 {
+			t.Fatalf("expected retry across agyLogFlushRetryDelays (locateCalls=%d >= 2)", locateCalls.Load())
+		}
+	})
+
+	t.Run("real_sid_empty_log_never_appears_falls_back_missing_call_id", func(t *testing.T) {
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, _ string) ([]byte, bool) {
+			return nil, false
+		})
+		agyTranscriptHookMu.Lock()
+		agyLogFlushRetryDelays = []time.Duration{5 * time.Millisecond}
+		agyTranscriptHookMu.Unlock()
+
+		env := newFakeGatedEnv(t, nil)
+		env.srv.corrald = nil
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				if strings.Contains(cmd, "--source recent") {
+					_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + scr))
+				} else {
+					locateOut := "panetty=/dev/pts/1\x00pid=100\nstart=200\nprocstart=200\nfg=1\nsid=" + sid + "\nlog=\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=/tmp/herdr.sock\ntty=/dev/pts/1\x00"
+					_, _ = ch.Write([]byte(locateOut))
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sess := env.sess
+		sess.Persistence = store.PersistHerdr
+		env.srv.cfg = &config.Config{ScreenMatchV2: true}
+		env.srv.screenMatchV2Enabled = true
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
+
+		rec := httptest.NewRecorder()
+		var outcome, reason string
+		env.srv.convoScreenWithLocate(rec, context.Background(), sess, "w1:p1", "/tmp/herdr.sock", "agy", "", sid, "/repo", 100, 200, convoLocated{}, &outcome, &reason, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if ro, _ := body["approval_readonly"].(bool); !ro || body["approval_readonly_reason"] != "missing_call_id" {
+			t.Fatalf("body = %v, want approval_readonly=true reason=missing_call_id", body)
+		}
+	})
+}
+
+func TestAgyTornReadDismissedDialogAvoidsMissingCallID(t *testing.T) {
+	menuScr := strings.Join([]string{
+		"────────────────────────────────────────────",
+		"  printf 'CMD230_OK\\n' > cmd_ok.txt",
+		"Run this command?",
+		"› 1. Yes, run command",
+		"  2. No, cancel",
+		"Enter confirm · Esc cancel",
+	}, "\n") + "\n"
+	idleScr := strings.Join([]string{
+		"● CMD230_DONE",
+		"────────────────────────────────────────────",
+		"> ",
+		"────────────────────────────────────────────",
+		"? for shortcuts",
+	}, "\n") + "\n"
+	settledLog := []byte(strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"printf 'CMD230_OK\\n' > cmd_ok.txt","Cwd":"/repo"}}]}`,
+		`{"step_index":2,"type":"GENERIC","status":"DONE"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","content":"CMD230_DONE"}`,
+	}, "\n") + "\n")
+	sid := "77777777-7777-4777-8777-777777777777"
+	logPath := "/home/alice/.gemini/antigravity-cli/brain/" + sid + "/.system_generated/logs/transcript_full.jsonl"
+
+	t.Run("convo_screen_torn_read_returns_screen_changed_zero_fallbacks", func(t *testing.T) {
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, _ string) ([]byte, bool) {
+			return settledLog, true
+		})
+		var screenReads atomic.Int32
+		env := newFakeGatedEnv(t, nil)
+		env.srv.corrald = nil
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				if strings.Contains(cmd, "--source recent") {
+					if screenReads.Add(1) == 1 {
+						_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + menuScr))
+					} else {
+						_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + idleScr))
+					}
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sess := env.sess
+		sess.Persistence = store.PersistHerdr
+		env.srv.cfg = &config.Config{ScreenMatchV2: true}
+		env.srv.screenMatchV2Enabled = true
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
+
+		rec := httptest.NewRecorder()
+		var outcome, reason string
+		env.srv.convoScreenWithLocate(rec, context.Background(), sess, "w1:p1", "/tmp/herdr.sock", "agy", logPath, sid, "/repo", 100, 200, convoLocated{}, &outcome, &reason, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if notReady, _ := body["screen_not_ready"].(bool); !notReady || body["screen_not_ready_reason"] != "screen_changed" {
+			t.Fatalf("body = %v, want screen_not_ready=true reason=screen_changed", body)
+		}
+		if ro, _ := body["approval_readonly"].(bool); ro {
+			t.Fatalf("torn read must not degrade to approval_readonly: %v", body)
+		}
+		env.srv.screenFallbacks.mu.Lock()
+		gotFallbacks := len(env.srv.screenFallbacks.pending) + len(env.srv.screenFallbacks.seen)
+		env.srv.screenFallbacks.mu.Unlock()
+		if gotFallbacks != 0 {
+			t.Fatalf("expected 0 screen_fallbacks on torn read, got %d", gotFallbacks)
+		}
+	})
+
+	t.Run("convo_screen_unchanged_still_reports_missing_call_id", func(t *testing.T) {
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, _ string) ([]byte, bool) {
+			return settledLog, true
+		})
+		env := newFakeGatedEnv(t, nil)
+		env.srv.corrald = nil
+		env.sshSrv.HandleExec(func(cmd string) func(ssh.Channel) {
+			return func(ch ssh.Channel) {
+				defer ch.Close()
+				if strings.Contains(cmd, "--source recent") {
+					_, _ = ch.Write([]byte("CORRAL_PCOLS=80\n" + menuScr))
+				}
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(&struct{ Status uint32 }{0}))
+			}
+		})
+		sess := env.sess
+		sess.Persistence = store.PersistHerdr
+		env.srv.cfg = &config.Config{ScreenMatchV2: true}
+		env.srv.screenMatchV2Enabled = true
+		env.srv.pending = map[int64]map[*liveSocket]struct{}{}
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{sess.ID: "/tmp/herdr.sock"}}
+
+		rec := httptest.NewRecorder()
+		var outcome, reason string
+		env.srv.convoScreenWithLocate(rec, context.Background(), sess, "w1:p1", "/tmp/herdr.sock", "agy", logPath, sid, "/repo", 100, 200, convoLocated{}, &outcome, &reason, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if ro, _ := body["approval_readonly"].(bool); !ro || body["approval_readonly_reason"] != "missing_call_id" {
+			t.Fatalf("body = %v, want approval_readonly=true reason=missing_call_id", body)
+		}
+	})
+
+	t.Run("herdr_screen_torn_read_returns_screen_changed_zero_fallbacks", func(t *testing.T) {
+		h, admin, hd, base, _ := setupHerdrAgyEnv(t, menuScr, func() []byte { return settledLog })
+		setTestAgyLogHook(t, func(_ context.Context, _ *term.Session, _ string) ([]byte, bool) {
+			// Simulate terminal clearing to idle while transcript_full.jsonl is read.
+			hd.setScreen(idleScr)
+			hd.setRecent(idleScr)
+			return settledLog, true
+		})
+
+		res := admin.do("GET", base+"screen", nil)
+		mustStatus(t, res, 200, "GET herdr torn-read screen")
+		body := res.json()
+		if notReady, _ := body["screen_not_ready"].(bool); !notReady || body["screen_not_ready_reason"] != "screen_changed" {
+			t.Fatalf("herdr torn-read body = %v, want screen_not_ready=true reason=screen_changed", body)
+		}
+		if ro, _ := body["approval_readonly"].(bool); ro {
+			t.Fatalf("herdr torn read must not degrade to approval_readonly: %v", body)
+		}
+		h.srv.screenFallbacks.mu.Lock()
+		gotFallbacks := len(h.srv.screenFallbacks.pending) + len(h.srv.screenFallbacks.seen)
+		h.srv.screenFallbacks.mu.Unlock()
+		if gotFallbacks != 0 {
+			t.Fatalf("expected 0 screen_fallbacks on herdr torn read, got %d", gotFallbacks)
+		}
+	})
+
+	t.Run("herdr_screen_unchanged_still_reports_missing_call_id", func(t *testing.T) {
+		_, admin, _, base, _ := setupHerdrAgyEnv(t, menuScr, func() []byte { return settledLog })
+
+		res := admin.do("GET", base+"screen", nil)
+		mustStatus(t, res, 200, "GET herdr unchanged missing_call_id screen")
+		body := res.json()
+		if ro, _ := body["approval_readonly"].(bool); !ro || body["approval_readonly_reason"] != "missing_call_id" {
+			t.Fatalf("herdr unchanged body = %v, want approval_readonly=true reason=missing_call_id", body)
+		}
+	})
+}

@@ -4274,7 +4274,14 @@ export function ConversationView({
       </div>
       {!termShown && (() => {
         const showTasks = convo.status === 'ready' && hasVisibleTasks(convo.tasks)
-        const showQueue = convo.status === 'ready' && agent?.status !== 'idle' && agent?.status !== 'done' && !!convo.queued && convo.queued.length > 0
+        const isAgy = convo.bind?.agent === 'agy'
+        const isAgyPausedQueue = isAgy && (agent?.status === 'idle' || agent?.status === 'done')
+        const hasAgyNoLogQueue = isAgy && convo.status === 'none' && (convo.queued?.length ?? 0) > 0
+        const showQueue =
+          (convo.status === 'ready' || hasAgyNoLogQueue) &&
+          !!convo.queued &&
+          convo.queued.length > 0 &&
+          (isAgyPausedQueue || (agent?.status !== 'idle' && agent?.status !== 'done'))
         const showWaiting = !!(waits && !ask && convo.status === 'ready')
         const showWaitingChildren = waitingChildren.length > 0
         const hasScrollStrips = showTasks || showRunning || showQueue
@@ -4347,11 +4354,12 @@ export function ConversationView({
                 <Queue
                   items={convo.queued}
                   compact={compactStrips}
+                  paused={isAgyPausedQueue}
                   open={compactStrips ? openStrip === 'queue' : undefined}
                   onOpenChange={compactStrips ? toggleStrip('queue') : undefined}
-                  onSendNow={working ? onSendNow : undefined}
+                  onSendNow={working && !isAgyPausedQueue ? onSendNow : undefined}
                   said={sendNow}
-                  sendNowKey={sendNowKey}
+                  sendNowKey={working && !isAgyPausedQueue ? sendNowKey : undefined}
                 />
               </PeerCtx.Provider>
             )}
@@ -5545,7 +5553,7 @@ function DockStripsStack({ compact, children }: { compact: boolean; children: Re
   )
 }
 
-function Queue({ items, compact = false, open: openProp, onOpenChange, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; compact?: boolean; open?: boolean; onOpenChange?: (open: boolean) => void; onSendNow?: () => void; said?: string; sendNowKey?: string }) {
+function Queue({ items, compact = false, paused = false, open: openProp, onOpenChange, onSendNow, said, sendNowKey }: { items: ConvoQueued[]; compact?: boolean; paused?: boolean; open?: boolean; onOpenChange?: (open: boolean) => void; onSendNow?: () => void; said?: string; sendNowKey?: string }) {
   // The person's own, and what another session (or the system) sent: told
   // apart (11-14) — the others' not the person's to hurry, nor counted as
   // theirs; shown as from where they came, a few lines, the whole at a tap.
@@ -5565,7 +5573,7 @@ function Queue({ items, compact = false, open: openProp, onOpenChange, onSendNow
   const mine = items.filter((q) => !q.note)
   const others = items.filter((q) => q.note)
   const folded = compact && !expanded
-  const sumText = folded
+  const baseSumText = folded
     ? mine.length && others.length
       ? t('convo.queuedShortWithOthers', { total: mine.length + others.length, others: others.length })
       : mine.length
@@ -5574,10 +5582,13 @@ function Queue({ items, compact = false, open: openProp, onOpenChange, onSendNow
     : mine.length
       ? t('convo.queued', { n: mine.length })
       : t('convo.queuedOthers', { n: others.length })
+  const pausedSuffix = paused ? (typeof document !== 'undefined' && document.documentElement.lang?.startsWith('zh') ? '（已暂停）' : ' (Paused)') : ''
+  const sumText = baseSumText + pausedSuffix
   return (
     <div
-      className={'convo-queue' + (folded ? ' is-compact' : '')}
+      className={'convo-queue' + (folded ? ' is-compact' : '') + (paused ? ' is-paused' : '')}
       data-strip-expanded={compact && expanded ? '1' : undefined}
+      data-paused={paused ? '1' : undefined}
       role="status"
     >
       <div className="convo-queue-head">

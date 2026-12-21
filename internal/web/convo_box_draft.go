@@ -18,9 +18,12 @@ import (
 // messages from the web composer, as read off a pane's ANSI screen.
 // Code == "" means the main input box is visible and empty (clear to send).
 type screenBlocker struct {
-	Code   string `json:"code"`
-	Draft  string `json:"draft,omitempty"`
-	Digest string `json:"digest,omitempty"`
+	Code      string `json:"code"`
+	Draft     string `json:"draft,omitempty"`
+	Digest    string `json:"digest,omitempty"`
+	Complete  bool   `json:"complete,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+	Chevron   string `json:"chevron,omitempty"`
 }
 
 // POST /api/sessions/{id}/conversation/box-draft
@@ -106,19 +109,43 @@ func claudeScreenAsks(plain string) bool {
 }
 
 var (
-	agyBlockerTrustRe    = regexp.MustCompile(`(?i)\b(?:Do you trust the files in this folder\?|Trust folder)\b`)
-	agyBlockerSubagentRe = regexp.MustCompile(`(?i)(?:\b(?:Viewing subagent|esc to return|ctrl\+o\s+to\s+return)\b|\btranscript\s*·\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\))`)
+	agyBlockerTrustRe    = regexp.MustCompile(`(?i)(?:do you trust the (?:contents of this project|files in this folder)\?|\btrust folder\b)`)
+	agyBlockerSubagentRe = regexp.MustCompile(`(?i)(?:\b(?:viewing subagent|read-only trajectory view|use /bots to return|esc to return|ctrl\+o\s+to\s+return)\b|trajectory\s+—\s+|\btranscript\s*·\s*\(\d+[–-]\d+\s+of\s+\d+\s+lines\))`)
 	agyBlockerAuthRe     = regexp.MustCompile(`(?i)\b(?:Sign in with Google|authentication required|run agy login)\b`)
 )
 
+func agyPlainHasTrustPrompt(lines []string) bool {
+	if agyBlockerTrustRe.MatchString(strings.Join(lines, "\n")) {
+		return true
+	}
+	for i := 0; i+1 < len(lines); i++ {
+		a := trimAgyASCIISpace(lines[i])
+		b := trimAgyASCIISpace(lines[i+1])
+		if a == "" || b == "" {
+			continue
+		}
+		if agyBlockerTrustRe.MatchString(a+" "+b) || agyBlockerTrustRe.MatchString(a+b) {
+			return true
+		}
+	}
+	return false
+}
+
 func agyTopLevelBlocker(plain string) string {
-	if agyBlockerTrustRe.MatchString(plain) {
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	tail, _ := agyAnchoredTailLines(lines)
+	if len(tail) == 0 {
+		// Fall back to the bottom 30 lines if active footer skipping consumed all lines.
+		tail = lines[max(0, len(lines)-30):]
+	}
+	if agyPlainHasTrustPrompt(tail) {
 		return "workspace_trust"
 	}
-	if agyBlockerSubagentRe.MatchString(plain) {
+	joined := strings.Join(tail, "\n")
+	if agyBlockerSubagentRe.MatchString(joined) {
 		return "subagent_view"
 	}
-	if agyBlockerAuthRe.MatchString(plain) {
+	if agyBlockerAuthRe.MatchString(joined) {
 		return "auth_required"
 	}
 	return ""
@@ -190,9 +217,6 @@ func inspectScreenBlockerWithCols(agent, ansiScreen string, waiting bool, paneCo
 		return screenBlocker{Code: "no_input"}
 
 	case "agy":
-		if top := agyTopLevelBlocker(plain); top != "" {
-			return screenBlocker{Code: top}
-		}
 		switch err := agyIdleInputColorWithCols(norm, paneCols); {
 		case err == nil, errors.Is(err, errAgyModePrompt):
 			if waiting {
@@ -200,17 +224,46 @@ func inspectScreenBlockerWithCols(agent, ansiScreen string, waiting bool, paneCo
 			}
 			return screenBlocker{}
 		case errors.Is(err, errDraft):
-			if d, ok := agyDraftTextWithCols(norm, paneCols); ok {
-				if dig, hasBox := agyBoxDigestWithCols([]byte(norm), paneCols); hasBox && dig != "" {
-					return screenBlocker{Code: "draft", Draft: clip(d, 200), Digest: dig}
+			if info, ok := agyBoxInspectWithCols([]byte(norm), paneCols); ok && !info.isSurvey {
+				chev := string(info.chevron)
+				if info.hasVisibleDraft && info.visibleDraft != "" && info.digest != "" {
+					clipped := clip(info.visibleDraft, 200)
+					truncated := clipped != info.visibleDraft || !info.complete
+					complete := info.exactComplete() && !truncated
+					return screenBlocker{
+						Code:      "draft",
+						Draft:     clipped,
+						Digest:    info.digest,
+						Complete:  complete,
+						Truncated: truncated,
+						Chevron:   chev,
+					}
+				}
+				return screenBlocker{
+					Code:      "draft",
+					Digest:    info.digest,
+					Complete:  false,
+					Truncated: true,
+					Chevron:   chev,
 				}
 			}
 			return screenBlocker{Code: "draft"}
+		case errors.Is(err, errAgySubagentView):
+			return screenBlocker{Code: "subagent_view"}
 		case errors.Is(err, errAgyPicker):
+			if top := agyTopLevelBlocker(plain); top != "" {
+				return screenBlocker{Code: top}
+			}
 			return screenBlocker{Code: "picker"}
 		case errors.Is(err, errAgyAsks):
+			if top := agyTopLevelBlocker(plain); top != "" {
+				return screenBlocker{Code: top}
+			}
 			return screenBlocker{Code: "agent_waiting"}
 		default:
+			if top := agyTopLevelBlocker(plain); top != "" {
+				return screenBlocker{Code: top}
+			}
 			return screenBlocker{Code: "no_input"}
 		}
 
@@ -354,8 +407,8 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		if paneCols < 12 {
 			paneCols = s.agyPaneCols(sess, pane)
 		}
-		d, ok := agyDraftTextWithCols(scr, paneCols)
-		if !ok {
+		info, ok := agyBoxInspectWithCols([]byte(scr), paneCols)
+		if !ok || info.isSurvey {
 			if err := agyIdleInputColorWithCols(scr, paneCols); err == nil || errors.Is(err, errAgyModePrompt) {
 				*outcome, *reason = "refused", "draft_gone"
 				writeError(w, http.StatusConflict, "draft_gone", "the terminal input box is already empty")
@@ -365,10 +418,31 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before acting")
 			return
 		}
-		curDigest, hasBox := agyBoxDigestWithCols([]byte(scr), paneCols)
-		if !hasBox || curDigest == "" || curDigest != wantDigest {
+		if !info.hasVisibleDraft && !info.hasFoldedDraft && !info.hasAttachments {
+			*outcome, *reason = "refused", "draft_gone"
+			writeError(w, http.StatusConflict, "draft_gone", "the terminal input box is already empty")
+			return
+		}
+		if action == "send" && (info.chevron != '>' || !info.complete || !info.hasVisibleDraft) {
 			*outcome, *reason = "refused", "screen_changed"
-			extra := map[string]any{"draft": clip(d, 200)}
+			writeError(w, http.StatusConflict, "screen_changed", "the terminal input box cannot be submitted from here; review it in the terminal")
+			return
+		}
+		if action == "clear" && !info.complete {
+			*outcome, *reason = "refused", "screen_changed"
+			writeError(w, http.StatusConflict, "screen_changed", "the terminal input box has folded lines or attachments; clear it in the terminal")
+			return
+		}
+		curDigest := info.digest
+		if curDigest == "" || curDigest != wantDigest {
+			*outcome, *reason = "refused", "screen_changed"
+			extra := map[string]any{}
+			if info.visibleDraft != "" {
+				clipped := clip(info.visibleDraft, 200)
+				extra["draft"] = clipped
+				extra["truncated"] = clipped != info.visibleDraft || !info.complete
+				extra["complete"] = info.exactComplete() && clipped == info.visibleDraft
+			}
 			if curDigest != "" {
 				extra["digest"] = curDigest
 			}
