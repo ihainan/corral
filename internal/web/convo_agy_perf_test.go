@@ -387,10 +387,10 @@ func TestAgyMergeDBErrorsThrottleAndStatCache(t *testing.T) {
 
 // TestAgyMergeDBErrorsRealSQLiteExclusiveLock verifies P1-6 with a real SQLite
 // database and the actual agyDBErrorsScript running under python3:
-// 1. While another connection holds BEGIN EXCLUSIVE, python3 exits non-zero (2)
-//    and agyMergeDBErrors does NOT cache (size, mtime) or agyDBQueriedAt.
-// 2. Once the lock is released (with identical .db size and mtime), the very next
-//    call immediately retrieves and merges the step_type = 17 error.
+//  1. While another connection holds BEGIN EXCLUSIVE, python3 exits non-zero (2)
+//     and agyMergeDBErrors does NOT cache (size, mtime) or agyDBQueriedAt.
+//  2. Once the lock is released (with identical .db size and mtime), the very next
+//     call immediately retrieves and merges the step_type = 17 error.
 func TestAgyMergeDBErrorsRealSQLiteExclusiveLock(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not installed")
