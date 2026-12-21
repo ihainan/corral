@@ -1670,6 +1670,7 @@ export function InlineReply({
       /^[ \t]*(?:·[ \t]*)?(?:\d+[ \t]+(?:background[ \t]+tasks?|task\(s\)|subagents?)\b|[↑↓][ \t]+\d+[ \t]+more\b)/i
     const queueHintRe = /\b(?:press (?:up|↑) to edit queued messages|alt\+m to send immediately)\b/i
     const queueItemRe = /^[ \t]+[↳•][ \t]+\S/
+    const bareCancelRe = /^[ \t]*esc to cancel[ \t]*$/i
     const modalHintRe =
       /↑\/?↓\s*Navigate|\b(?:enter\s+(?:to\s+)?(?:select|confirm|continue|submit)|esc\s+(?:to\s+)?(?:cancel|close|skip|later|dismiss|back)|space\s+(?:to\s+)?toggle)\b|\[1\]\s+\S.*\[2\]\s+\S/i
 
@@ -1679,6 +1680,11 @@ export function InlineReply({
     while (bot > 0 && peeled < 24) {
       const l = rawLines[bot - 1]
       if (!l.trim()) {
+        bot--
+        peeled++
+        continue
+      }
+      if (bareCancelRe.test(l)) {
         bot--
         peeled++
         continue
@@ -1819,6 +1825,7 @@ export function InlineReply({
   // screen_not_ready clears (even after the 3.5s initial paint timer expires).
   const settledTailText = (() => {
     if (!screen) return ''
+    if (target.agent === 'agy' && agyMovedOn) return ''
     const raw = screen.text.replace(/\r/g, '').split('\n')
     const tail: string[] = []
     for (let i = raw.length - 1; i >= 0 && tail.length < 8; i--) {

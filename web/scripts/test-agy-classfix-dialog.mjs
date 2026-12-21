@@ -898,6 +898,16 @@ const widths = [36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 60, 80, 120]
           '? for shortcuts      Gemini Hydrogen · medium',
         ].join('\n'),
       },
+      {
+        name: 'narrow_47col_busy_prompt_model_bare_esc_to_cancel',
+        text: [
+          ...histScrollback,
+          '───────────────────────────────────────────────',
+          '>',
+          '───────────────────────────────────────────────',
+          'esc to cancel',
+        ].join('\n'),
+      },
     ]) {
       const fallbackCalls = []
       let refreshCount = 0
@@ -949,6 +959,15 @@ const widths = [36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 60, 80, 120]
           '? for shortcuts   auto · Gemini Carbon · high',
         ].join('\n'),
         needsGiveUp: true,
+      },
+      {
+        name: 'unrecognized_notice_bare_esc_to_cancel_no_prompt_box',
+        text: [
+          '───────────────────────────────────────────────',
+          'Some notice',
+          'esc to cancel',
+        ].join('\n'),
+        needsGiveUp: false,
       },
     ]) {
       const fallbackCalls = []
