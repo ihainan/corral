@@ -337,6 +337,20 @@ var (
 // cause false mismatches. Never applied to arbitrary text inside the input box.
 const agyCanonicalTopRule = "────────────"
 
+// agySurveyBox is the canonical 3-line virtual box emitted by agyBoxWithCols,
+// agyBoxPipe, and corrald when agy 1.6.1's idle ProactiveFeedbackModel survey
+// replaces PromptModel.View, enabling atomic '0' auto-skip under afree:<digest>.
+var agySurveyBox = []string{agyCanonicalTopRule, "?", agyCanonicalTopRule}
+
+var agySurveyBoxDigest = func() string {
+	sum := sha256.Sum256([]byte(strings.Join(agySurveyBox, "\n") + "\n"))
+	return hex.EncodeToString(sum[:])
+}()
+
+func isAgyVirtualSurveyBox(box []string) bool {
+	return len(box) == 3 && box[0] == agyCanonicalTopRule && box[1] == "?" && box[2] == agyCanonicalTopRule
+}
+
 // agyAuxMoreLinesRe, agyAuxAttachRe, agyAuxInterruptedRe match auxiliary header
 // lines agy 1.6.1 may draw inside the top of its input box before the prompt row.
 var (
@@ -354,7 +368,7 @@ var (
 	agyCol0AssistantRe      = regexp.MustCompile(`^●[ \t]`)
 	agyActiveItemRowRe      = regexp.MustCompile(`(?i)^[ \t]*[●◐○◌▸►▶][ \t]+(?:\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]|.*[ \t]+(?:running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|[0-9]+[hms][0-9hms]*)[ \t]*$)`)
 	agyActiveSummaryRe      = regexp.MustCompile(`(?i)^[ \t]*(?:·[ \t]*)?[0-9]+[ \t]+(?:background[ \t]+tasks?|task\(s\))(?:[^a-z0-9_]|$)`)
-	agyFooterStatusRe       = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)(?:[ \t]|$)|^[ \t]*(?:auto|plan|accept-edits|default)[ \t]+·[ \t]+|[ \t]{2,}(?:auto|plan|accept-edits)[ \t]+·[ \t]+|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$))`)
+	agyFooterStatusRe       = regexp.MustCompile(`(?i)(?:^[ \t]*(?:\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)(?:[ \t]|$)|^[ \t]*(?:auto|plan|accept[- ]edits|default)[ \t]+·[ \t]+|[ \t]{2,}(?:auto|plan|accept[- ]edits)[ \t]+·[ \t]+|^[ \t]*(?:gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ \t]+·[ \t]+(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$)|^[ \t]*·[ \t]*(?:none|low|medium|high|xhigh|max|extra)(?:[ \t·]|$)|⚑[ \t]*[0-9]+[ \t]+needs[ \t]+you|alt\+\[[ \t]*agents)`)
 )
 
 var agyModalHardPhrases = []string{
@@ -542,8 +556,162 @@ func isAgyBoxAuxHeader(line string) bool {
 	return agyAuxMoreLinesRe.MatchString(line) || agyAuxAttachRe.MatchString(line) || agyAuxInterruptedRe.MatchString(line)
 }
 
+func isAgyFeedbackSurveyLineExcluded(line string) bool {
+	if agyFooterOptionLineRe.MatchString(line) ||
+		agyFooterCheckboxLineRe.MatchString(line) ||
+		agyQuestionHeaderRe.MatchString(line) ||
+		isAgyPickerHardCloseLine(line) ||
+		strings.Contains(line, "↑/↓") ||
+		agyWorkingCancelRe.MatchString(line) ||
+		(agyHasCol0Chevron(line) && trimAgyASCIISpace(line) != ":") {
+		return true
+	}
+	low := strings.ToLower(line)
+	for _, p := range agyModalHardPhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	return false
+}
+
+var agySurveyBlockerPhrases = []string{
+	"viewing subagent",
+	"esc to return",
+	"ctrl+o to return",
+	"transcript · (",
+	"prev/next prompt",
+	"do you trust",
+	"sign in with google",
+	"authentication required",
+	"run agy login",
+}
+
+var agySurveyFooterRejectPhrases = []string{
+	"esc to return",
+	"ctrl+o to return",
+	"esc to close",
+	"esc close",
+	"esc back",
+	"esc to dismiss",
+	"esc skip",
+	"transcript · (",
+}
+
+func isAgySurveyBlockerLine(line string) bool {
+	low := strings.ToLower(line)
+	for _, p := range agySurveyBlockerPhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAgySurveyFooterRejectLine(line string) bool {
+	low := strings.ToLower(line)
+	for _, p := range agySurveyFooterRejectPhrases {
+		if strings.Contains(low, p) {
+			return true
+		}
+	}
+	return false
+}
+
+const agySurveyCanonicalSqueezed = "how'sthecliexperiencesofar?helpusimprove:[1]good[2]fine[3]bad[0]skip"
+
+func agySurveySqueeze(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' {
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// agyFeedbackSurveyFooterStart reports whether plainLines (when no PromptModel
+// box is present) ends with agy 1.6.1's idle ProactiveFeedbackModel view
+// ("How's the CLI experience so far? Help us improve:" + "[1] Good ... [0] Skip")
+// directly above an optional status/ActiveItems footer, with no "esc to cancel"
+// working footer, no top-level non-main-convo view markers, and no
+// approval/question/picker modal exclusion lines.
+// Kept in strict 3-way parity with agyBoxPipe and corrald's screen_helpers.go.
+func agyFeedbackSurveyFooterStart(plainLines []string) (footerStart int, ok bool) {
+	n := len(plainLines)
+	if n < 2 {
+		return 0, false
+	}
+	scanStart := max(0, n-50)
+	for i := scanStart; i < n; i++ {
+		if isAgySurveyBlockerLine(plainLines[i]) {
+			return 0, false
+		}
+	}
+	end := n - 1
+	skipped := 0
+	for end >= 0 && skipped < 16 {
+		l := plainLines[end]
+		if trimAgyASCIISpace(l) == "" {
+			end--
+			continue
+		}
+		if agyWorkingCancelRe.MatchString(l) || isAgySurveyFooterRejectLine(l) {
+			return 0, false
+		}
+		if isAgyActiveFooterLine(l) {
+			end--
+			skipped++
+			continue
+		}
+		break
+	}
+	if end < 0 {
+		return 0, false
+	}
+	footerStart = end + 1
+	nb := 0
+	acc := ""
+	for i := end; i >= 0 && nb < 10; i-- {
+		l := plainLines[i]
+		if trimAgyASCIISpace(l) == "" {
+			continue
+		}
+		if agyCol0AssistantRe.MatchString(l) {
+			break
+		}
+		if isAgyFeedbackSurveyLineExcluded(l) {
+			return 0, false
+		}
+		bsq := agySurveySqueeze(l)
+		if bsq == "" {
+			continue
+		}
+		acc = bsq + acc
+		nb++
+		if len(acc) > len(agySurveyCanonicalSqueezed) || !strings.HasSuffix(agySurveyCanonicalSqueezed, acc) {
+			return 0, false
+		}
+		if acc == agySurveyCanonicalSqueezed {
+			return footerStart, true
+		}
+	}
+	return 0, false
+}
+
+func agyScreenShowsFeedbackSurvey(plainLines []string) bool {
+	_, ok := agyFeedbackSurveyFooterStart(plainLines)
+	return ok
+}
+
 func isAgyActiveFooterLine(line string) bool {
-	if strings.TrimSpace(line) == "" {
+	if trimAgyASCIISpace(line) == "" {
 		return true
 	}
 	if agyFooterOptionLineRe.MatchString(line) ||
@@ -664,6 +832,9 @@ func agyIdleInputWithCols(screen string, paneCols int) error {
 	_, plainLines := splitAgyScreenLines(body)
 	_, bot, promptIdx, ok := agyBoxBoundsWithPromptCols(nil, plainLines, paneCols)
 	if !ok {
+		if agyScreenShowsFeedbackSurvey(plainLines) {
+			return errAgyModePrompt
+		}
 		return agyNotBoxedErr(plainLines)
 	}
 	chev := plainLines[promptIdx][0]
@@ -704,6 +875,9 @@ func agyIdleInputColorWithCols(ansiScreen string, paneCols int) error {
 	rawLines, plainLines := splitAgyScreenLines(body)
 	_, bot, promptIdx, ok := agyBoxBoundsWithPromptCols(rawLines, plainLines, paneCols)
 	if !ok {
+		if agyScreenShowsFeedbackSurvey(plainLines) {
+			return errAgyModePrompt
+		}
 		return agyNotBoxedErr(plainLines)
 	}
 	chev := plainLines[promptIdx][0]
@@ -875,6 +1049,9 @@ func agyScreenAsksWithCols(screen string, paneCols int) bool {
 	}
 	_, lines := splitAgyScreenLines(body)
 	if _, _, _, ok := agyBoxBoundsWithPromptCols(nil, lines, paneCols); ok {
+		return false
+	}
+	if agyScreenShowsFeedbackSurvey(lines) {
 		return false
 	}
 	return errors.Is(agyNotBoxedErr(lines), errAgyAsks)
@@ -1136,6 +1313,9 @@ func agyBoxWithCols(raw []byte, paneCols int) (box []string, ok bool) {
 	rawLines, plainLines := splitAgyScreenLines(body)
 	top, bot, promptIdx, ok := agyBoxBoundsWithPromptCols(rawLines, plainLines, paneCols)
 	if !ok {
+		if agyScreenShowsFeedbackSurvey(plainLines) {
+			return []string{agyCanonicalTopRule, "?", agyCanonicalTopRule}, true
+		}
 		return nil, false
 	}
 	out := make([]string, bot-top+1)
@@ -1184,9 +1364,13 @@ func agyBoxDigestWithCols(raw []byte, paneCols int) (string, bool) {
 	return hex.EncodeToString(sum[:]), true
 }
 
-// agyBoxChevron returns the column-0 prompt character ('>', '!', or ':') of an
-// extracted agy box, or 0 if invalid.
+// agyBoxChevron returns the column-0 prompt character ('>', '!', ':', or '?'
+// for the virtual ProactiveFeedbackModel box) of an extracted agy box, or 0 if
+// invalid.
 func agyBoxChevron(box []string) byte {
+	if isAgyVirtualSurveyBox(box) {
+		return '?'
+	}
 	if len(box) < 3 {
 		return 0
 	}
@@ -1222,7 +1406,7 @@ func agyBoxHasText(box []string) bool {
 // agyModeOnScreen reads agy's active execution mode from the status bar below
 // its input box: "auto", "plan", "acceptEdits", or "default" when the input
 // box is present with no mode prefix; "" when the input box is absent.
-var agyModeRe = regexp.MustCompile(`(?:^|\s{2,})(auto|plan|accept-edits)\s+·`)
+var agyModeRe = regexp.MustCompile(`(?:^|\s{2,})(auto|plan|accept[- ]edits)\s+·`)
 
 func agyModeOnScreen(screen string) string {
 	return agyModeOnScreenWithCols(screen, 0)
@@ -1236,7 +1420,11 @@ func agyModeOnScreenWithCols(screen string, paneCols int) string {
 	_, lines := splitAgyScreenLines(body)
 	_, bot, _, ok := agyBoxBoundsWithPromptCols(nil, lines, paneCols)
 	if !ok {
-		return ""
+		footerStart, isSurvey := agyFeedbackSurveyFooterStart(lines)
+		if !isSurvey {
+			return ""
+		}
+		bot = footerStart - 1
 	}
 	for i := bot + 1; i < len(lines); i++ {
 		if m := agyModeRe.FindStringSubmatch(lines[i]); m != nil {
@@ -1245,7 +1433,7 @@ func agyModeOnScreenWithCols(screen string, paneCols int) string {
 				return "auto"
 			case "plan":
 				return "plan"
-			case "accept-edits":
+			case "accept-edits", "accept edits":
 				return "acceptEdits"
 			}
 		}
@@ -1435,43 +1623,83 @@ function is_aux_hdr(s) {
   if (s ~ /^[ 	]*\342\216\277[ 	]+(Interrupted|Compaction cancelled)($|[ 	]|\302\267)/) return 1
   return 0
 }
-function is_modal_hard(s,  low) {
-  if (s ~ /^\342\227\217[ 	]/) return 1
-  if (s ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/) return 1
-  if (s ~ /^[ 	]*\[([ xX]|\342\234\223)\][ 	]/) return 1
-  low = tolower(s)
-  if (low ~ /^[ 	]*question[ 	]+[0-9]+\/[0-9]+/) return 1
-  if (index(low, "requesting permission") > 0) return 1
-  if (index(low, "allow once") > 0) return 1
-  if (index(low, "allow always") > 0) return 1
-  if (index(low, "allow sandbox bypass") > 0) return 1
-  if (index(low, "accept this file edit?") > 0) return 1
-  if (index(low, "allow creation of this file?") > 0) return 1
-  if (index(low, "allow access to this file?") > 0) return 1
-  if (index(low, "allow administrator elevation?") > 0) return 1
-  if (index(low, "grant requested permission?") > 0) return 1
-  if (index(low, "run this command?") > 0) return 1
-  if (index(low, "do you trust") > 0) return 1
-  if (index(low, "do you want to") > 0) return 1
-  if (index(low, "enter confirm") > 0) return 1
-  if (index(low, "esc skip") > 0) return 1
-  if (index(low, "tab amend") > 0) return 1
-  if (index(low, "ctrl+g edit/expand") > 0) return 1
-  if (index(low, "ctrl+r review") > 0) return 1
-  if (index(low, "scroll full command") > 0) return 1
-  if (index(low, "your answer:") > 0) return 1
-  if (index(low, "submit all") > 0) return 1
-  return 0
+function is_modal_phrase(low) {
+  return (low ~ /requesting permission|allow once|allow always|allow sandbox bypass|accept this file edit\?|allow creation of this file\?|allow access to this file\?|allow administrator elevation\?|grant requested permission\?|run this command\?|do you trust|do you want to|enter confirm|esc skip|tab amend|ctrl\+g edit\/expand|ctrl\+r review|scroll full command|your answer:|submit all/)
+}
+function is_opt_or_q(s, low) {
+  return (s ~ /^[ 	]*((>|\342\200\272|\342\235\257)[ 	]*)?[0-9]+\.[ 	]/ || s ~ /^[ 	]*\[([ xX]|\342\234\223)\][ 	]/ || low ~ /^[ 	]*question[ 	]+[0-9]+\/[0-9]+/)
 }
 function is_picker_close(s,  low) {
   low = tolower(s)
-  if (index(low, "esc to close") > 0) return 1
-  if (index(low, "esc close") > 0) return 1
-  if (index(low, "esc back") > 0) return 1
-  return 0
+  return (low ~ /esc (to )?close|esc back/)
+}
+function is_modal_excl_nb(s,  low) {
+  low = tolower(s)
+  return (is_opt_or_q(s, low) || is_picker_close(s) || index(s, "\342\206\221/\342\206\223") > 0 || is_modal_phrase(low))
+}
+function is_modal_hard(s,  low) {
+  if (s ~ /^\342\227\217[ 	]/) return 1
+  low = tolower(s)
+  return (is_opt_or_q(s, low) || is_modal_phrase(low))
 }
 function is_modal_excl(s) {
   return is_modal_hard(s) || is_picker_close(s) || index(s, "\342\206\221/\342\206\223") > 0
+}
+function is_working_cancel(s) {
+  return (tolower(s) ~ /^[ 	]*esc[ 	]+to[ 	]+cancel([^a-z0-9_]|$)/)
+}
+function is_active_footer(s,  low) {
+  if (s ~ /^[ 	]*$/) return 1
+  if (is_modal_excl_nb(s)) return 0
+  if (is_div(s)) return 1
+  low = tolower(s)
+  if (low ~ /^[ 	]*(\? for shortcuts|esc to cancel|press up to edit queued messages|press \? for help|update available|shift\+tab)([ 	]|$)/) return 1
+  if (low ~ /(^[ 	]*(auto|plan|accept[- ]edits|default)|[ 	][ 	]+(auto|plan|accept[- ]edits))[ 	]+\302\267[ 	]+/) return 1
+  if (low ~ /^[ 	]*(gemini|orchestrator|gpt-oss|claude)[a-z0-9 .()_-]*[ 	]+\302\267[ 	]+(none|low|medium|high|xhigh|max|extra)([ 	]|\302\267|$)/) return 1
+  if (low ~ /^[ 	]*\302\267[ 	]*(none|low|medium|high|xhigh|max|extra)([ 	]|\302\267|$)/) return 1
+  if (low ~ /(\342\232\221[ 	]*[0-9]+[ 	]+needs[ 	]+you|alt\+\[[ 	]*agents)/) return 1
+  if (low ~ /^[ 	]*(\342\227\217|\342\227\220|\342\227\213|\342\227\214|\342\226\270|\342\226\272|\342\226\266)[ 	]+(\[[0-9][0-9]?:[0-9][0-9](:[0-9][0-9])?\]|.*[ 	]+(running|working|queued|in progress|\(running\)|\(working\)|\(queued\)|[0-9]+[hms][0-9hms]*)[ 	]*$)/) return 1
+  return (low ~ /^[ 	]*(\302\267[ 	]*)?[0-9]+[ 	]+(background[ 	]+tasks?|task\(s\))([^a-z0-9_]|$)/)
+}
+function is_survey_blocker(s,  low) {
+  low = tolower(s)
+  return (index(low, "viewing subagent") > 0 || index(low, "esc to return") > 0 || index(low, "ctrl+o to return") > 0 || index(low, "transcript \302\267 (") > 0 || index(low, "prev/next prompt") > 0 || index(low, "do you trust") > 0 || index(low, "sign in with google") > 0 || index(low, "authentication required") > 0 || index(low, "run agy login") > 0)
+}
+function is_survey_footer_reject(s,  low) {
+  low = tolower(s)
+  return (index(low, "esc to return") > 0 || index(low, "ctrl+o to return") > 0 || index(low, "esc to close") > 0 || index(low, "esc close") > 0 || index(low, "esc back") > 0 || index(low, "esc to dismiss") > 0 || index(low, "esc skip") > 0 || index(low, "transcript \302\267 (") > 0)
+}
+function is_feedback_survey(  ws, end_i, skipped, i, nb, canon, clen, acc, bsq) {
+  if (NR < 2) return 0
+  ws = NR - 49; if (ws < 1) ws = 1
+  for (i = ws; i <= NR; i++) {
+    if (is_survey_blocker(pl[i])) return 0
+  }
+  end_i = NR; skipped = 0
+  while (end_i >= 1 && skipped < 16) {
+    if (pl[end_i] ~ /^[ 	]*$/) { end_i--; continue }
+    if (is_working_cancel(pl[end_i]) || is_survey_footer_reject(pl[end_i])) return 0
+    if (is_active_footer(pl[end_i])) { end_i--; skipped++; continue }
+    break
+  }
+  if (end_i < 1) return 0
+  canon = "how\047sthecliexperiencesofar?helpusimprove:[1]good[2]fine[3]bad[0]skip"
+  clen = length(canon)
+  nb = 0; acc = ""
+  for (i = end_i; i >= 1 && nb < 10; i--) {
+    if (pl[i] ~ /^[ 	]*$/) continue
+    if (pl[i] ~ /^\342\227\217[ 	]/) break
+    if (is_modal_excl_nb(pl[i]) || is_working_cancel(pl[i]) || (is_col0_chev(pl[i]) && pl[i] !~ /^:[ 	]*$/)) return 0
+    bsq = pl[i]
+    gsub(/[ 	]+/, "", bsq)
+    bsq = tolower(bsq)
+    if (bsq == "") continue
+    acc = bsq acc
+    nb++
+    if (length(acc) > clen || substr(canon, clen - length(acc) + 1) != acc) return 0
+    if (acc == canon) return 1
+  }
+  return 0
 }
 function is_grey_256(s,  n) {
   if (s !~ /^[0-9]+$/) return 0
@@ -1563,11 +1791,8 @@ function span_has_draft(pi, bot,  i, vis) {
   }
   return 0
 }
-{ raw[NR] = $0; pl[NR] = strip_sgr($0) }
-END {
-  while (NR > 0 && raw[NR] == "") NR--
-  if (NR < 3) exit
-  pane_cols = (cols ~ /^[0-9]+$/) ? (cols + 0) : 0
+function emit_prompt_box(canon,  ws, i, cand_bot, fn, has_tab, has_ud, shift, r, pi, chev, vis, k) {
+  if (NR < 3) return 0
   max_plain = 0
   if (pane_cols < 12) {
     ws = NR - 119; if (ws < 1) ws = 1
@@ -1579,27 +1804,26 @@ END {
   for (i = NR; i >= 1; i--) {
     if (pl[i] ~ /^[ 	]*$/) continue
     if (is_cand_div(pl[i])) { cand_bot = i; break }
-    if (is_col0_chev(pl[i])) exit
+    if (is_col0_chev(pl[i])) return 0
     fn++
-    if (fn > 24) exit
-    if (is_modal_hard(pl[i]) || is_picker_close(pl[i])) exit
+    if (fn > 24) return 0
+    if (is_modal_hard(pl[i]) || is_picker_close(pl[i])) return 0
     if (index(pl[i], "\342\206\221/\342\206\223") > 0) has_ud = 1
     if (index(tolower(pl[i]), "tab complete") > 0) has_tab = 1
   }
-  if (cand_bot < 3) exit
-  if (has_ud && !has_tab) exit
-  if (has_tab) { if (fn > 20) exit } else { if (fn > 8) exit }
+  if (cand_bot < 3) return 0
+  if (has_ud && !has_tab) return 0
+  if (has_tab) { if (fn > 20) return 0 } else { if (fn > 8) return 0 }
 
-  canon = "\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200"
   for (shift = 0; shift <= 2; shift++) {
     r = 0
     for (i = cand_bot - 1; i >= 1 && cand_bot - i <= 88; i--) {
       if (is_cand_div(pl[i])) { r = i; break }
     }
-    if (r < 1 || cand_bot - r < 2) exit
+    if (r < 1 || cand_bot - r < 2) return 0
     pi = find_prompt(r, cand_bot)
     if (pi > 0) {
-      if (has_tab && !span_has_draft(pi, cand_bot)) exit
+      if (has_tab && !span_has_draft(pi, cand_bot)) return 0
       if (!is_plain_rule(pl[r])) print canon
       else print pl[r]
       for (i = r + 1; i < pi; i++) print pl[i]
@@ -1616,14 +1840,28 @@ END {
       }
       if (!is_plain_rule(pl[cand_bot])) print canon
       else print pl[cand_bot]
-      exit
+      return 1
     }
-    if (shift == 2) exit
+    if (shift == 2) return 0
     for (k = r + 1; k < cand_bot; k++) {
       if (pl[k] ~ /^[ 	]*$/) continue
-      if (is_modal_excl(pl[k]) || is_col0_chev(pl[k])) exit
+      if (is_modal_excl(pl[k]) || is_col0_chev(pl[k])) return 0
     }
     cand_bot = r
+  }
+  return 0
+}
+{ raw[NR] = $0; pl[NR] = strip_sgr($0) }
+END {
+  while (NR > 0 && raw[NR] == "") NR--
+  if (NR < 2) exit
+  pane_cols = (cols ~ /^[0-9]+$/) ? (cols + 0) : 0
+  canon = "\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200"
+  if (emit_prompt_box(canon)) exit
+  if (is_feedback_survey()) {
+    print canon
+    print "?"
+    print canon
   }
 }'`
 
@@ -1671,6 +1909,11 @@ function is_aux_hdr(s) {
 }
 { a[NR] = $0 }
 END {
+  canon = "\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200"
+  if (NR == 3 && a[1] == canon && a[2] == "?" && a[3] == canon) {
+    print "? 2"
+    exit
+  }
   if (NR < 3) exit 1
   pi = 0
   for (i = 2; i < NR; i++) {

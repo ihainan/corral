@@ -7106,10 +7106,28 @@ boxread() {
     bx=$(printf '%s\n' "$bs" | _box_awk)
   fi
 }
-# (Antigravity CLI: auto-recover an empty "!" Bash-mode or ":" search-mode
-# prompt back to empty ">" before bracketed-pasting a chat message.)
+# (Antigravity CLI: auto-recover an empty "!" Bash-mode, ":" search-mode, or
+# "?" ProactiveFeedbackModel survey back to empty ">" before bracketed-pasting
+# a chat message or switching mode.)
 agy_recover_mode() {
-  [ -n "$agy" ] && [ "$agy" != present ] && [ "$gate" = free ] && [ "$len" != keys ] || return 0
+  [ -n "$agy" ] && [ "$gate" = free ] || return 0
+  if [ "$agy_chev" = '?' ]; then
+    front_or_exit 3
+    typing=1
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      tcmd send-keys -t "$p" -l '0' 9>&- || exit 6
+    else
+      HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" '0' >/dev/null 2>&1 9>&- || exit 6
+    fi
+    sleep 0.15
+    front_or_exit 5
+    _agy_read_box || exit 5
+    [ -n "$box" ] && [ "$agy_chev" = '>' ] || exit 5
+    if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then exit 5; fi
+    return 0
+  fi
+  [ "$agy" != present ] && [ "$len" != keys ] || return 0
   case ${agy_chev:-} in '!'|':') ;; *) return 0 ;; esac
   front_or_exit 3
   typing=1
@@ -7753,6 +7771,7 @@ if [ "$mode" = tmux ]; then
       for _ak in "$@"; do
         case $_ak in Enter|enter) [ "$agy_chev" = '>' ] || exit 11 ;; esac
       done
+      if [ "$agy_chev" = '?' ]; then agy_recover_mode; fi
     fi
     case $gate in
     reply:*|replycd:*)
@@ -7846,6 +7865,7 @@ else
       for _ak in "$@"; do
         case $_ak in Enter|enter) [ "$agy_chev" = '>' ] || exit 11 ;; esac
       done
+      if [ "$agy_chev" = '?' ]; then agy_recover_mode; fi
     fi
     case $gate in
     reply:*|replycd:*)
@@ -7950,9 +7970,10 @@ fi`
 	isAgyGate := strings.HasPrefix(gate, "afree:") || strings.HasPrefix(gate, "abox:") || gate == "amode" || strings.HasPrefix(gate, "areply:") || strings.HasPrefix(gate, "areplyv2:")
 	subAgyBox, subAgyHasText, subAgyMeta := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe)
 	subOCBox, subDVBox, subDVSel, subCountdown := compactAwkPipe(ocBoxPipe), compactAwkPipe(devinBoxPipe), compactAwkPipe(devinApprovalSelectedPipe), compactAwkPipe(countdownPipe)
-	if gate != "" && !isAgyGate {
+	if !isAgyGate {
 		subAgyBox, subAgyHasText, subAgyMeta = "return 1", "return 1", "return 1"
-	} else if isAgyGate {
+	}
+	if gate == "" || isAgyGate {
 		subOCBox, subDVBox, subDVSel, subCountdown = "return 1", "return 1", "return 1", "return 1"
 	}
 

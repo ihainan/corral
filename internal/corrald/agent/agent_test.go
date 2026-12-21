@@ -712,3 +712,174 @@ func TestAgyRealHerdrCapturesPTYColsRegression(t *testing.T) {
 		})
 	}
 }
+
+func TestCorraldAgyProactiveFeedbackSurveyVirtualBox(t *testing.T) {
+	wantDigest := sha256Hex([]byte(agyCanonicalTopRule + "\n?\n" + agyCanonicalTopRule + "\n"))
+
+	survey80 := strings.Join([]string{
+		"● Done.",
+		"",
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
+		"",
+		"? for shortcuts           auto · Gemini Carbon · high",
+	}, "\n")
+	survey48 := strings.Join([]string{
+		"● Done.",
+		"",
+		"How's the CLI experience so far? Help us",
+		"improve:",
+		"[1] Good   [2] Fine",
+		"[3] Bad   [0] Skip",
+		"",
+		"? for shortcuts   auto · Gemini Carbon · high",
+	}, "\n")
+	surveyAfterNumberedList := strings.Join([]string{
+		"● Done. Summary:",
+		"1. Update docs",
+		"2. Add tests",
+		"",
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"? for shortcuts           auto · Gemini Carbon · high",
+	}, "\n")
+	survey48PTYHardWrap := strings.Join([]string{
+		"  SURVEY_ANCHOR_READY_9921",
+		"",
+		"How's the CLI experience so far? Help us improve",
+		":",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"? for shortcuts   auto · Gemini Carbon · high",
+	}, "\n")
+	survey32NarrowWithNumberedList := strings.Join([]string{
+		"● Done. Summary:",
+		"  1. First item",
+		"How's the CLI experience so",
+		"far? Help us improve:",
+		"[1] Good  [2] Fine  [3] Bad",
+		"[0] Skip",
+		"",
+		"? for shortcuts   auto · Gemini Carbon · high",
+	}, "\n")
+	survey47WrappedAcceptEdits := strings.Join([]string{
+		"● Done.",
+		"",
+		"How's the CLI experience so far? Help us",
+		"improve:",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"? for shortcuts   accept edits · Gemini Carbon",
+		"· high",
+	}, "\n")
+	survey47NarrowAcceptEdits := strings.Join([]string{
+		"● Done.",
+		"",
+		"How's the CLI experience so far? Help us",
+		"improve:",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"   accept edits · Gemini Carbon · high",
+	}, "\n")
+	survey47NarrowAgentBadge := strings.Join([]string{
+		"● Done.",
+		"",
+		"How's the CLI experience so far? Help us",
+		"improve:",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"   ⚑ 1 needs you · alt+[ agents",
+	}, "\n")
+	survey47AltAgentsOnly := strings.Join([]string{
+		"● Done.",
+		"",
+		"How's the CLI experience so far? Help us",
+		"improve:",
+		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"",
+		"   alt+[ agents",
+	}, "\n")
+
+	for _, tc := range []struct {
+		name string
+		scr  string
+		cols int
+	}{
+		{"80col", survey80, 80},
+		{"48col_wrapped", survey48, 48},
+		{"after_numbered_list", surveyAfterNumberedList, 80},
+		{"48col_pty_hard_wrap_colon", survey48PTYHardWrap, 48},
+		{"32col_narrow_wrap_after_numbered_list", survey32NarrowWithNumberedList, 32},
+		{"47col_wrapped_accept_edits_space", survey47WrappedAcceptEdits, 47},
+		{"47col_narrow_accept_edits_space", survey47NarrowAcceptEdits, 47},
+		{"47col_narrow_agent_badge", survey47NarrowAgentBadge, 47},
+		{"47col_alt_agents_only", survey47AltAgentsOnly, 47},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			box, ok := agyBoxWithCols(tc.scr, tc.cols)
+			if !ok {
+				t.Fatalf("corrald agyBoxWithCols(%s) = false, want true", tc.name)
+			}
+			if got := agyBoxChevron(box); got != '?' {
+				t.Fatalf("corrald agyBoxChevron = %q, want '?'", got)
+			}
+			if agyBoxHasText(box) {
+				t.Fatalf("corrald agyBoxHasText = true, want false")
+			}
+			if dig, okDig := agyBoxDigestWithCols(tc.scr, tc.cols); !okDig || dig != wantDigest {
+				t.Fatalf("corrald agyBoxDigest = (%q, %v), want %q", dig, okDig, wantDigest)
+			}
+		})
+	}
+
+	// Running turn with "esc to cancel", subagent views, and transcript views quoting
+	// survey text MUST NOT match as an idle feedback survey.
+	runningWithFeedback := strings.Join([]string{
+		"● Running (cd /srv/workspace/app && node scripts/check.mjs)",
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
+		"",
+		"esc to cancel                                          auto · Gemini Carbon · high",
+	}, "\n")
+	subagentQuotingSurvey := strings.Join([]string{
+		"Viewing subagent (research-1)",
+		"● Example:",
+		"  How's the CLI experience so far? Help us improve:",
+		"  [1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"esc to return · ctrl+o",
+	}, "\n")
+	transcriptQuotingSurvey := strings.Join([]string{
+		"transcript · (1–40 of 120 lines)",
+		"● Example:",
+		"  How's the CLI experience so far? Help us improve:",
+		"  [1] Good  [2] Fine  [3] Bad  [0] Skip",
+		"ctrl+o to return · ↑/↓ scroll",
+	}, "\n")
+	bareColonPrompt := strings.Join([]string{
+		"● Done.",
+		":",
+		"? for shortcuts           auto · Gemini Carbon · high",
+	}, "\n")
+	runningWithAgentBadge := strings.Join([]string{
+		"● Running command...",
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
+		"",
+		"esc to cancel      ⚑ 1 needs you · alt+[ agents",
+	}, "\n")
+	for _, tc := range []struct {
+		name string
+		scr  string
+	}{
+		{"running_with_esc_to_cancel", runningWithFeedback},
+		{"running_with_esc_to_cancel_and_agent_badge", runningWithAgentBadge},
+		{"subagent_quoting_survey", subagentQuotingSurvey},
+		{"transcript_quoting_survey", transcriptQuotingSurvey},
+		{"bare_colon_line_not_survey", bareColonPrompt},
+	} {
+		if _, ok := agyBoxWithCols(tc.scr, 80); ok {
+			t.Fatalf("corrald agyBoxWithCols matched %s, want false", tc.name)
+		}
+	}
+}

@@ -53,10 +53,10 @@ var (
 	agyEnterConfirmRe    = regexp.MustCompile(`(?i)\benter\s+(?:to\s+)?confirm\b`)
 
 	// Positive ToolConfirmationModel headers verified in agy 1.6.1.
-	agyPermCmdHeaderRe     = regexp.MustCompile(`(?i)(?:^|\s)(?:Run this command\?|(?:🔓\s*)?Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
-	agyPermEditHeaderRe    = regexp.MustCompile(`(?i)(?:^|\s)(?:Accept this file edit\?|Allow creation of this file\?)\s*$`)
-	agyPermAccessHeaderRe  = regexp.MustCompile(`(?i)(?:^|\s)Allow access to this file\?\s*$`)
-	agyPermGenericHeaderRe = regexp.MustCompile(`(?i)(?:^|\s)(?:Grant requested permission\?|Requesting permission for:)\s*`)
+	agyPermCmdHeaderRe     = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Run this command\?|Allow sandbox bypass for command execution\?|Allow administrator elevation\?)\s*$`)
+	agyPermEditHeaderRe    = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Accept this file edit\?|Allow creation of this file\?)\s*$`)
+	agyPermAccessHeaderRe  = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?Allow access to this file\?\s*$`)
+	agyPermGenericHeaderRe = regexp.MustCompile(`(?i)^(?:[🔓⚠]\x{fe0f}?\s*)?(?:Grant requested permission\?|Requesting permission for:)\s*`)
 
 	// Security warning cues rendered by ToolConfirmationModel.
 	agySecSandboxBypassRe = regexp.MustCompile(`(?i)Allow sandbox bypass for command execution\?`)
@@ -77,7 +77,7 @@ var (
 	agyPreviewPathTokenRe     = regexp.MustCompile(`(?:^|[\s"'(\[])((?:\.{0,2}/|~/|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8})(?:$|[\s"')\],:;])`)
 	agyDiffNumLineRe          = regexp.MustCompile(`^\d+\s+[-+|│]`)
 	agyDiffUnifiedLineRe      = regexp.MustCompile(`^(?:[-+](?:\s|$)|@@\s|diff --git\s|index [0-9a-f]+\.\.[0-9a-f]+|---\s|\+\+\+\s)`)
-	agyCmdHintSkipRe          = regexp.MustCompile(`(?i)^(?:reason:\s*|⚠️?|to make auto\b|open antigravity\b)`)
+	agyCmdHintSkipRe          = regexp.MustCompile(`(?i)^(?:reason\s*:|warning\s*:|⚠️?|to make auto\b|open antigravity\b|confirm the command is safe\b)`)
 	agyWriteInPromptPrefixRe  = regexp.MustCompile(`^[>❯›](?:[ \t]+|$)`)
 	agyBrainUUIDRe            = regexp.MustCompile(`(?i)(?:^|/)brain/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)`)
 
@@ -656,6 +656,7 @@ func parseAgyWriteInMenu(lines []string, yaIdx, bodyEnd int, footerLines []strin
 	if m.MenuTop > 0 {
 		_, subjSlice := agyDialogSubjectSlice(head, m.MenuTop)
 		m.Subject = agySubjectFromLines(subjSlice)
+		m.agyRawSubject = strings.Join(subjSlice, "\n")
 	}
 	m.Kind = "agy_ask_writein"
 	if m.Footer == "" && len(footerLines) > 0 {
@@ -739,6 +740,7 @@ func checkAgyDialogReadyOnLines(lines []string) (DialogReadiness, bool) {
 	if m.MenuTop > 0 {
 		_, subjSlice := agyDialogSubjectSlice(lines, m.MenuTop)
 		m.Subject = agySubjectFromLines(subjSlice)
+		m.agyRawSubject = strings.Join(subjSlice, "\n")
 	}
 	if m.Footer == "" && footerJoined != "" {
 		m.Footer = footerJoined
@@ -1162,72 +1164,188 @@ func isAgyStatFilenameToken(p string) bool {
 	return true
 }
 
-func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths, questionLines []string) {
-	for _, raw := range strings.Split(subject, "\n") {
-		t := strings.TrimSpace(stripBoxBorders(raw))
+func agySubjectPreviewLines(subject string) (cmdLines, explicitPaths, loosePaths, questionLines []string, hasCmdLabel bool) {
+	rawLines := strings.Split(subject, "\n")
+
+	// Locate the first structural command label ("Requesting permission for:",
+	// "Full command:", or "Command:"). When present, command preview lines MUST
+	// only be collected from cmdLabelIdx onward so wrapped Reason:/Warning:
+	// paragraphs above it never pollute cmdLines.
+	cmdLabelIdx := -1
+	hasPermCmdHeader := false
+	hasPermFileHeader := false
+	for i, raw := range rawLines {
+		unboxed := stripBoxBorders(raw)
+		t := strings.TrimSpace(unboxed)
 		if t == "" || IsDecorativeLine(raw) {
+			continue
+		}
+		isIndented := strings.HasPrefix(unboxed, "  ") || strings.HasPrefix(unboxed, "\t")
+		if !isIndented && agyPermCmdHeaderRe.MatchString(t) {
+			hasPermCmdHeader = true
+		}
+		if !isIndented && (agyPermEditHeaderRe.MatchString(t) || agyPermAccessHeaderRe.MatchString(t)) {
+			hasPermFileHeader = true
+		}
+		if !isIndented && cmdLabelIdx < 0 && agyPreviewCmdLabelRe.MatchString(t) {
+			cmdLabelIdx = i
+		}
+	}
+	hasCmdLabel = cmdLabelIdx >= 0
+	isCmdDialog := hasPermCmdHeader || (cmdLabelIdx >= 0 && !hasPermFileHeader)
+
+	inMetaParagraph := false
+	inCmdSection := cmdLabelIdx < 0
+	sawBlankInCmd := false
+	for i, raw := range rawLines {
+		unboxed := stripBoxBorders(raw)
+		t := strings.TrimSpace(unboxed)
+		if t == "" {
+			inMetaParagraph = false
+			if inCmdSection && len(cmdLines) > 0 {
+				sawBlankInCmd = true
+			}
+			continue
+		}
+		if IsDecorativeLine(raw) {
+			inMetaParagraph = false
+			continue
+		}
+		isIndented := strings.HasPrefix(unboxed, "  ") || strings.HasPrefix(unboxed, "\t")
+		if isCmdDialog && cmdLabelIdx >= 0 && i > cmdLabelIdx && inCmdSection {
+			if !isIndented && (agyPermCmdHeaderRe.MatchString(t) || agyPermGenericHeaderRe.MatchString(t) ||
+				agyPermEditHeaderRe.MatchString(t) || agyPermAccessHeaderRe.MatchString(t) ||
+				agySecSandboxSafeRe.MatchString(t) || agySecOutsideWsRe.MatchString(t)) {
+				inMetaParagraph = false
+				inCmdSection = false
+				continue
+			}
+			if sawBlankInCmd && !isIndented && agyCmdHintSkipRe.MatchString(t) {
+				inCmdSection = false
+				inMetaParagraph = true
+				continue
+			}
+			sawBlankInCmd = false
+			cmdLines = append(cmdLines, t)
+			questionLines = append(questionLines, t)
+			for _, pm := range agyPreviewPathTokenRe.FindAllStringSubmatch(t, -1) {
+				if p := strings.TrimSpace(pm[1]); p != "" {
+					loosePaths = append(loosePaths, p)
+				}
+			}
 			continue
 		}
 		if agyPermCmdHeaderRe.MatchString(t) || agyPermEditHeaderRe.MatchString(t) || agyPermAccessHeaderRe.MatchString(t) ||
 			agySecSandboxSafeRe.MatchString(t) || agySecOutsideWsRe.MatchString(t) {
+			inMetaParagraph = false
+			if cmdLabelIdx >= 0 && i > cmdLabelIdx {
+				inCmdSection = false
+			}
 			continue
 		}
 		if m := agyQuestionFractionHeaderRe.FindStringSubmatch(t); m != nil {
+			inMetaParagraph = false
 			if rest := strings.TrimSpace(m[3]); rest != "" {
 				questionLines = append(questionLines, rest)
 			}
 			continue
 		}
 		if agyQuestionRuleHeaderRe.MatchString(t) {
+			inMetaParagraph = false
 			continue
 		}
-		if m := agyPreviewPathLabelRe.FindStringSubmatch(t); m != nil {
-			p := strings.TrimSpace(agyPreviewPathStatsTailRe.ReplaceAllString(m[1], ""))
-			if p != "" {
-				explicitPaths = append(explicitPaths, p)
+		inCmdPreview := isCmdDialog && (cmdLabelIdx < 0 || (i > cmdLabelIdx && inCmdSection))
+		if !inCmdPreview {
+			if m := agyPreviewPathLabelRe.FindStringSubmatch(t); m != nil {
+				inMetaParagraph = false
+				p := strings.TrimSpace(agyPreviewPathStatsTailRe.ReplaceAllString(m[1], ""))
+				if p != "" {
+					explicitPaths = append(explicitPaths, p)
+				}
+				continue
 			}
-			continue
+			if m := agyPreviewFileStatLineRe.FindStringSubmatch(t); m != nil {
+				p := strings.TrimSpace(m[1])
+				if isAgyStatFilenameToken(p) {
+					inMetaParagraph = false
+					explicitPaths = append(explicitPaths, p)
+					continue
+				}
+			}
 		}
-		if m := agyPreviewFileStatLineRe.FindStringSubmatch(t); m != nil {
-			p := strings.TrimSpace(m[1])
-			if isAgyStatFilenameToken(p) {
-				explicitPaths = append(explicitPaths, p)
+		if !isIndented {
+			if m := agyPreviewCmdLabelRe.FindStringSubmatch(t); m != nil {
+				inMetaParagraph = false
+				if i == cmdLabelIdx {
+					inCmdSection = true
+				}
+				if rest := strings.TrimSpace(m[1]); rest != "" && inCmdSection {
+					sawBlankInCmd = false
+					cmdLines = append(cmdLines, rest)
+				}
 				continue
 			}
 		}
-		if m := agyPreviewCmdLabelRe.FindStringSubmatch(t); m != nil {
-			if rest := strings.TrimSpace(m[1]); rest != "" {
-				cmdLines = append(cmdLines, rest)
+		if agyPermGenericHeaderRe.MatchString(t) {
+			inMetaParagraph = false
+			if cmdLabelIdx >= 0 && i > cmdLabelIdx {
+				inCmdSection = false
 			}
 			continue
 		}
-		if agyPermGenericHeaderRe.MatchString(t) {
+		if !inCmdPreview && isAgyDiffBodyLine(raw, t) {
+			inMetaParagraph = false
 			continue
 		}
-		if isAgyDiffBodyLine(raw, t) {
+		if agyCmdHintSkipRe.MatchString(t) && (!isCmdDialog || (!isIndented && (len(cmdLines) == 0 || sawBlankInCmd))) {
+			if cmdLabelIdx >= 0 && i > cmdLabelIdx {
+				inCmdSection = false
+			}
+			if !isIndented {
+				inMetaParagraph = true
+			}
 			continue
 		}
-		cmdLines = append(cmdLines, t)
+		if inMetaParagraph {
+			if !isIndented {
+				continue
+			}
+			inMetaParagraph = false
+		}
+		if inCmdSection {
+			sawBlankInCmd = false
+			cmdLines = append(cmdLines, t)
+		}
 		questionLines = append(questionLines, t)
-		for _, pm := range agyPreviewPathTokenRe.FindAllStringSubmatch(t, -1) {
-			if p := strings.TrimSpace(pm[1]); p != "" {
-				loosePaths = append(loosePaths, p)
+		if cmdLabelIdx < 0 || inCmdSection {
+			for _, pm := range agyPreviewPathTokenRe.FindAllStringSubmatch(t, -1) {
+				if p := strings.TrimSpace(pm[1]); p != "" {
+					loosePaths = append(loosePaths, p)
+				}
 			}
 		}
 	}
-	return cmdLines, explicitPaths, loosePaths, questionLines
+	return cmdLines, explicitPaths, loosePaths, questionLines, hasCmdLabel
 }
 
-func agyCommandMatchesScreenPreview(cmdLines []string, rawSubject, candCmd string, strict bool) bool {
+func agyCommandMatchesScreenPreview(cmdLines []string, hasCmdLabel bool, rawSubject, candCmd string, strict bool) bool {
 	ct := collapseStepWhitespace(candCmd)
 	if ct == "" {
+		return false
+	}
+	// !hasCmdLabel: command header scrolled off the top of a short viewport.
+	// Concurrent multi-command disambiguation MUST fail closed before any
+	// exact/suffix/substring comparison because the leading lines of a
+	// multi-line command may have scrolled off, leaving a tail identical to a
+	// sibling pending command.
+	if strict && !hasCmdLabel {
 		return false
 	}
 	cleaned := make([]string, 0, len(cmdLines))
 	truncated := false
 	for _, raw := range cmdLines {
 		t := strings.TrimSpace(raw)
-		if t == "" || agyCmdHintSkipRe.MatchString(t) {
+		if t == "" {
 			continue
 		}
 		if t == "..." || t == "…" {
@@ -1258,24 +1376,37 @@ func agyCommandMatchesScreenPreview(cmdLines []string, rawSubject, candCmd strin
 	if joinedComp != "" && joinedComp == ctComp {
 		return true
 	}
-	if !truncated {
-		return false
-	}
 	sp := agyStripPreviewEllipsis(joined)
 	spComp := agyCompactCommand(sp)
 	if sp == "" || spComp == "" {
 		return !strict
 	}
-	if strict && len([]rune(spComp)) < 6 {
+	if hasCmdLabel {
+		// "Requesting permission for:" / "Full command:" / "Command:" is visible
+		// on screen, so the command did not scroll off the top: non-truncated
+		// previews require exact match (already checked above); truncated
+		// previews may ONLY prefix-match and NEVER arbitrary substring-match.
+		if !truncated {
+			return false
+		}
+		if strict && len([]rune(spComp)) < 6 {
+			return false
+		}
+		return strings.HasPrefix(strings.ToLower(ct), strings.ToLower(sp)) || strings.HasPrefix(ctComp, spComp)
+	}
+	// !hasCmdLabel: command header scrolled off the top of a short viewport.
+	// Concurrent multi-command disambiguation MUST fail closed because
+	// distinguishing command binary/flags at the start may have scrolled off.
+	if strict {
 		return false
 	}
-	if strings.HasPrefix(strings.ToLower(ct), strings.ToLower(sp)) {
-		return true
+	if len([]rune(spComp)) < 12 {
+		return false
 	}
-	if strings.HasPrefix(ctComp, spComp) {
-		return true
+	if !truncated {
+		return strings.HasSuffix(ctComp, spComp)
 	}
-	return false
+	return strings.Contains(ctComp, spComp)
 }
 
 func agyTextMatchesCandidatePreview(screenPreview, candText string, strict bool) bool {
@@ -1375,7 +1506,11 @@ func agyCallMatchesScreenPreview(cand agyTrackedCall, rd DialogReadiness, strict
 	if !rd.Ready || rd.Menu == nil {
 		return false
 	}
-	cmdLines, explicitPaths, loosePaths, qLines := agySubjectPreviewLines(rd.Menu.Subject)
+	subj := rd.Menu.agyRawSubject
+	if subj == "" {
+		subj = rd.Menu.Subject
+	}
+	cmdLines, explicitPaths, loosePaths, qLines, hasCmdLabel := agySubjectPreviewLines(subj)
 	switch {
 	case isAgyQuestionToolName(cand.toolName):
 		qPreview := strings.Join(qLines, " ")
@@ -1399,7 +1534,7 @@ func agyCallMatchesScreenPreview(cand agyTrackedCall, rd DialogReadiness, strict
 		return false
 
 	case isAgyCommandToolName(cand.toolName):
-		return agyCommandMatchesScreenPreview(cmdLines, rd.Menu.Subject, cand.cmd, strict)
+		return agyCommandMatchesScreenPreview(cmdLines, hasCmdLabel, rd.Menu.Subject, cand.cmd, strict)
 
 	case isAgyFileEditToolName(cand.toolName) || strings.EqualFold(cand.toolName, "Read") || strings.EqualFold(cand.toolName, "read_file"):
 		if len(explicitPaths) > 0 || len(loosePaths) > 0 {

@@ -126,15 +126,16 @@ type MenuOption struct {
 
 // ParsedMenu holds the parsed options and cursor index of an on-screen menu.
 type ParsedMenu struct {
-	Kind      string // "devin" | "numbered" | "cursor" | "opencode_horizontal"
-	Options   []MenuOption
-	Selected  int
-	MenuTop   int    // starting line index of the menu block (-1 for non-line menus)
-	Subject   string // normalized multi-line prompt subject above the menu (or Devin approval body)
-	Footer    string // raw key-hint footer text when captured (e.g. OpenCode question steps)
-	Scrolled  bool   // true when options are a scrolled/partial slice or have a numbering gap
-	OwnNumber int    // 1-based number of the free-text "Type something" row when identified from screen
-	OwnDraft  string // rejoined draft text already typed into OwnNumber (empty for placeholder)
+	Kind          string // "devin" | "numbered" | "cursor" | "opencode_horizontal"
+	Options       []MenuOption
+	Selected      int
+	MenuTop       int    // starting line index of the menu block (-1 for non-line menus)
+	Subject       string // normalized multi-line prompt subject above the menu (or Devin approval body)
+	agyRawSubject string // unstripped agy subject lines preserving blank lines and indentation
+	Footer        string // raw key-hint footer text when captured (e.g. OpenCode question steps)
+	Scrolled      bool   // true when options are a scrolled/partial slice or have a numbering gap
+	OwnNumber     int    // 1-based number of the free-text "Type something" row when identified from screen
+	OwnDraft      string // rejoined draft text already typed into OwnNumber (empty for placeholder)
 }
 
 // isStrictMenuKeyHintLine reports whether line is a complete key-hint footer

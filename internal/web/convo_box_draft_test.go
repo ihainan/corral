@@ -158,6 +158,23 @@ func TestInspectScreenBlockerOtherAgents(t *testing.T) {
 	if got := inspectScreenBlocker("agy", agyAsk, false); got.Code != "agent_waiting" {
 		t.Fatalf("agy ask: got %+v, want agent_waiting", got)
 	}
+	// Post-turn ProactiveFeedbackModel survey is auto-skipped on send -> clear (Code == "").
+	agySurvey := "● Done.\n\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n\n? for shortcuts           auto · Gemini Carbon · high\n"
+	if got := inspectScreenBlocker("agy", agySurvey, false); got.Code != "" {
+		t.Fatalf("agy feedback survey: got %+v, want clear", got)
+	}
+	// Ctrl+O renderTranscriptBar scrollback view reports subagent_view (not no_input).
+	for _, tc := range []struct {
+		name string
+		scr  string
+	}{
+		{"en_dash", "● Tool output line\ntranscript · (1–40 of 120 lines)\nesc close · prev/next prompt · copy prompt\n"},
+		{"ascii_hyphen", "● Tool output line\ntranscript · (1-40 of 120 lines)\nesc close · prev/next prompt\n"},
+	} {
+		if got := inspectScreenBlocker("agy", tc.scr, false); got.Code != "subagent_view" {
+			t.Fatalf("agy transcript bar (%s): got %+v, want subagent_view", tc.name, got)
+		}
+	}
 
 	// OpenCode: empty placeholder clear, typed text draft, permission prompt agent_waiting.
 	ocClear := "  ┃\n  ┃  Ask anything…\n  ┃\n  ┃  Build · DeepSeek V4.1\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
