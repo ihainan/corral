@@ -9,14 +9,44 @@ import { expandLabelsNormalized } from './sendText'
 // localStorage. A change of account or sign-out clears all of it.
 const drafts = new Map<string, string>()
 const touchedDrafts = new Set<string>()
+const draftKeyListeners = new Map<string, Set<() => void>>()
+
+function notifyDraftKey(session: string) {
+  const listeners = draftKeyListeners.get(session)
+  if (!listeners) return
+  for (const fn of [...listeners]) fn()
+}
+
+function notifyAllDraftKeys() {
+  for (const listeners of [...draftKeyListeners.values()]) {
+    for (const fn of [...listeners]) fn()
+  }
+}
+
+export function subscribeDraftKey(session: string, fn: () => void): () => void {
+  let set = draftKeyListeners.get(session)
+  if (!set) {
+    set = new Set()
+    draftKeyListeners.set(session, set)
+  }
+  set.add(fn)
+  return () => {
+    const cur = draftKeyListeners.get(session)
+    if (!cur) return
+    cur.delete(fn)
+    if (cur.size === 0) draftKeyListeners.delete(session)
+  }
+}
 
 export const getDraft = (session: string) => drafts.get(session) ?? ''
 export function keepDraft(session: string, text: string) {
+  const prev = drafts.get(session) ?? ''
   const had = drafts.has(session)
   touchedDrafts.add(session)
   if (text) drafts.set(session, text)
   else drafts.delete(session)
   saveSoon()
+  if (prev !== text) notifyDraftKey(session)
   if (had !== !!text) draftsChanged()
 }
 
@@ -281,6 +311,7 @@ function disarmForAuthChange() {
   shown.clear()
   historyBySession.clear()
   sent = {}
+  notifyAllDraftKeys()
   draftsChanged()
 }
 
@@ -324,6 +355,7 @@ export function draftsFor(uid: number | null) {
   if (uid === null) {
     localStore.remove(DRAFT_STORE)
     tabStore.remove(STORE)
+    notifyAllDraftKeys()
     draftsChanged()
     return
   }
@@ -332,6 +364,7 @@ export function draftsFor(uid: number | null) {
   if (!localValid && savedLocal) localStore.remove(DRAFT_STORE)
   if (!tabValid && savedTab) tabStore.remove(STORE)
   if (!localValid && !tabValid) {
+    notifyAllDraftKeys()
     draftsChanged()
     return
   }
@@ -363,6 +396,7 @@ export function draftsFor(uid: number | null) {
       if (items.length) historyBySession.set(k, items)
     }
   }
+  notifyAllDraftKeys()
   draftsChanged()
 }
 

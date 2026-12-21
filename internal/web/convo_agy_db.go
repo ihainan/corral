@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
+	"os"
 	"path"
 	"regexp"
 	"strconv"
@@ -12,27 +14,37 @@ import (
 	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/convo"
+	"github.com/ihainan/corral/internal/sftplite"
 	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/term"
 )
 
 const (
-	agyDBErrorsMax    = 512 << 10
-	agyDBBusyEvery    = 2 * time.Second
-	agyDBIdleEvery    = 15 * time.Second
-	agyDBQueryTimeout = 5 * time.Second
+	agyDBErrorsMax        = 512 << 10
+	agyDBBusyEvery        = 15 * time.Second
+	agyDBIdleEvery        = 15 * time.Second
+	agyDBForceQueryEvery  = 45 * time.Second
+	agyDBGrewStopMinEvery = 3 * time.Second
+	agyDBStatTimeout      = 3 * time.Second
+	agyDBQueryTimeout     = 5 * time.Second
 )
 
 const agyDBErrorsScript = `import os, sqlite3, sys, urllib.parse
 db, lo = sys.argv[1], int(sys.argv[2])
-if not os.path.isfile(db):
+if not os.path.exists(db):
     sys.exit(0)
+if not os.path.isfile(db):
+    sys.exit(2)
 try:
     con = sqlite3.connect('file:' + urllib.parse.quote(db) + '?mode=ro', uri=True, timeout=2)
-    rows = con.execute('SELECT idx, hex(step_payload) FROM steps WHERE step_type = 17 AND idx >= ? ORDER BY idx DESC LIMIT 64', (lo,)).fetchall()
-    con.close()
-except Exception:
+    try:
+        rows = con.execute('SELECT idx, hex(step_payload) FROM steps WHERE step_type = 17 AND idx >= ? ORDER BY idx DESC LIMIT 64', (lo,)).fetchall()
+    finally:
+        con.close()
+except FileNotFoundError:
     sys.exit(0)
+except Exception:
+    sys.exit(2)
 for idx, hx in reversed(rows):
     if hx:
         print(f"{idx}\t{hx}")
@@ -86,19 +98,69 @@ func parseAgyDBErrors(out []byte) []convo.AgyErrorStep {
 	return steps
 }
 
+type agyDBStatMeta struct {
+	size      int64
+	mtime     time.Time
+	walExists bool
+	walSize   int64
+	walMtime  time.Time
+}
+
+// statAgyDB performs a lightweight Stat(dbPath) (and optional -wal sidecar)
+// over the session's shared SFTP channel so unchanged SQLite files never spawn
+// remote python3 processes or consume SessionAux SSH exec channels.
+// Any WAL Stat error other than explicit os.ErrNotExist fails statOK so callers
+// never treat permission/transport errors as "no WAL".
+func (s *Server) statAgyDB(ctx context.Context, sess *term.Session, dbPath string) (meta agyDBStatMeta, ok bool, notExist bool) {
+	if s == nil || s.files == nil || sess == nil || sess.Client() == nil || dbPath == "" {
+		return agyDBStatMeta{}, false, false
+	}
+	err := s.withSFTPBackground(ctx, sess, agyDBStatTimeout, func(c *sftplite.Client) error {
+		fi, serr := c.Stat(dbPath)
+		if serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				notExist = true
+				return nil
+			}
+			return serr
+		}
+		meta.size = fi.Size()
+		meta.mtime = fi.ModTime()
+		wfi, werr := c.Stat(dbPath + "-wal")
+		if werr == nil {
+			meta.walExists = true
+			meta.walSize = wfi.Size()
+			meta.walMtime = wfi.ModTime()
+		} else if !errors.Is(werr, os.ErrNotExist) {
+			return werr
+		}
+		ok = true
+		return nil
+	})
+	if err != nil {
+		return agyDBStatMeta{}, false, false
+	}
+	return meta, ok, notExist
+}
+
 // readAgyDBErrors queries step_type = 17 (ERROR_MESSAGE) rows with idx >= minIdx
 // from agy's per-conversation SQLite database in read-only mode.
-func (s *Server) readAgyDBErrors(ctx context.Context, sess *term.Session, dbPath string, minIdx int) []convo.AgyErrorStep {
+// It returns (steps, true) only when the query explicitly succeeded (exit 0);
+// lock contention, operational errors, or SSH errors return (nil, false).
+func (s *Server) readAgyDBErrors(ctx context.Context, sess *term.Session, dbPath string, minIdx int) ([]convo.AgyErrorStep, bool) {
 	if sess == nil || sess.Client() == nil || dbPath == "" {
-		return nil
+		return nil, false
 	}
 	qctx, cancel := context.WithTimeout(ctx, agyDBQueryTimeout)
 	defer cancel()
 	out, err := sshx.Output(qctx, sess.Client(), agyDBErrorsCommand(dbPath, minIdx), agyDBErrorsMax)
-	if err != nil || len(out) == 0 {
-		return nil
+	if err != nil {
+		return nil, false
 	}
-	return parseAgyDBErrors(out)
+	if len(out) == 0 {
+		return nil, true
+	}
+	return parseAgyDBErrors(out), true
 }
 
 // agyMergeDBErrors reads step_type = 17 (ERROR_MESSAGE) rows from agy's
@@ -118,21 +180,77 @@ func (s *Server) agyMergeDBErrors(ctx context.Context, sess *term.Session, st *c
 	if dbPath == "" {
 		return
 	}
+	now := time.Now()
 	minIdx := ag.MinStepIndex()
-	due := st.agyDBAt.IsZero() || grew || (minIdx < st.agyDBMinIdx)
+	isBusy := st.status == "busy" || ag.Status() == "busy"
+	becameIdle := st.agyDBWasBusy && !isBusy
+	grewStopped := st.agyDBWasGrew && !grew
+	st.agyDBWasBusy = isBusy
+	st.agyDBWasGrew = grew
+
+	// Force a real SQLite query (bypassing second-resolution SFTP Stat dedup)
+	// on first load, backward pagination, busy->idle turn completion, or once
+	// the force-requery ceiling (45s since last successful query) has elapsed.
+	forceRequery := st.agyDBQueriedAt.IsZero() ||
+		minIdx < st.agyDBMinIdx ||
+		becameIdle ||
+		now.Sub(st.agyDBQueriedAt) >= agyDBForceQueryEvery
+
+	// Streaming pause (grew -> !grew) checks promptly, guarded by a 3s minimum
+	// interval since the last successful query so bursty streaming does not
+	// repeatedly spawn python3.
+	grewStopDue := grewStopped &&
+		(st.agyDBQueriedAt.IsZero() || now.Sub(st.agyDBQueriedAt) >= agyDBGrewStopMinEvery)
+
+	due := forceRequery || grewStopDue
 	if !due {
 		every := agyDBIdleEvery
-		if st.status == "busy" || ag.Status() == "busy" {
+		if isBusy {
 			every = agyDBBusyEvery
 		}
-		if time.Since(st.agyDBAt) < every {
+		if !st.agyDBStatAt.IsZero() && now.Sub(st.agyDBStatAt) < every {
 			return
 		}
 	}
-	st.agyDBAt = time.Now()
-	st.agyDBMinIdx = minIdx
 
-	errs := s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
+	meta, statOK, notExist := s.statAgyDB(ctx, sess, dbPath)
+	if notExist {
+		st.agyDBStatAt = now
+		st.agyDBQueriedAt = now
+		st.agyDBMinIdx = minIdx
+		st.agyDBChecked = false
+		return
+	}
+	if !forceRequery && statOK && st.agyDBChecked &&
+		meta.size == st.agyDBSize && meta.mtime.Equal(st.agyDBMtime) &&
+		meta.walExists == st.agyDBWalExist &&
+		meta.walSize == st.agyDBWalSize && meta.walMtime.Equal(st.agyDBWalMtime) &&
+		minIdx >= st.agyDBMinIdx {
+		st.agyDBStatAt = now
+		return
+	}
+
+	st.agyDBStatAt = now
+	errs, queryOK := s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
+	if !queryOK {
+		// Leave agyDBQueriedAt / cached stat metadata / agyDBMinIdx untouched
+		// and invalidate agyDBChecked so lock contention or transient errors
+		// never poison the stat cache.
+		st.agyDBChecked = false
+		return
+	}
+	st.agyDBQueriedAt = now
+	st.agyDBMinIdx = minIdx
+	if statOK {
+		st.agyDBChecked = true
+		st.agyDBSize = meta.size
+		st.agyDBMtime = meta.mtime
+		st.agyDBWalExist = meta.walExists
+		st.agyDBWalSize = meta.walSize
+		st.agyDBWalMtime = meta.walMtime
+	} else {
+		st.agyDBChecked = false
+	}
 	if len(errs) == 0 {
 		return
 	}
@@ -142,6 +260,7 @@ func (s *Server) agyMergeDBErrors(ctx context.Context, sess *term.Session, st *c
 	}
 	if added && ag.Status() == "idle" && st.status == "busy" {
 		st.status = "idle"
+		st.agyDBWasBusy = false
 	}
 }
 

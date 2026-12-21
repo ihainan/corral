@@ -111,6 +111,48 @@ export interface Waiting {
 // (Clocks of the host and the browser may differ this much.)
 const CLOCK_LEEWAY_MS = 60000
 
+export const SENT_SUB_TAIL_MIN = 200
+
+// Narrow large entry arrays to the recent tail window needed to cover all
+// pending sent items ONLY when every pending item has a reliable positive
+// finite `after` seq lower bound and the entries array exhibits a valid
+// monotonic seq boundary (`entries[cut].seq <= minAfter`). Otherwise fall
+// back to scanning the full `entries` array so reloads (`after = -Infinity`),
+// generation resets, or untimestamped entries never miss a delivered message.
+export function recentUserEntrySlice<E extends { role: string; seq: number; ts?: string }>(
+  entries: readonly E[],
+  waiting: readonly Pick<Waiting, 'at' | 'after'>[],
+): readonly E[] {
+  const n = entries.length
+  if (n <= SENT_SUB_TAIL_MIN || waiting.length === 0) return entries
+  let minAfter = Infinity
+  for (const p of waiting) {
+    if (!Number.isFinite(p.after) || p.after <= 0) return entries
+    if (p.after < minAfter) minAfter = p.after
+  }
+  if (!Number.isFinite(minAfter) || minAfter <= 0) return entries
+
+  const firstSeq = entries[0].seq
+  const lastSeq = entries[n - 1].seq
+  if (!Number.isFinite(firstSeq) || !Number.isFinite(lastSeq) || firstSeq > lastSeq) return entries
+  if (firstSeq > minAfter) return entries
+
+  let start = n - SENT_SUB_TAIL_MIN
+  while (start > 0) {
+    const prevSeq = entries[start - 1].seq
+    if (!Number.isFinite(prevSeq)) return entries
+    if (prevSeq <= minAfter) break
+    start--
+  }
+  if (start <= 0) return entries
+
+  const cutSeq = entries[start - 1].seq
+  const startSeq = entries[start].seq
+  if (!Number.isFinite(cutSeq) || !Number.isFinite(startSeq)) return entries
+  if (cutSeq > minAfter || firstSeq > cutSeq || cutSeq > startSeq || startSeq > lastSeq) return entries
+  return entries.slice(start)
+}
+
 export const camesAfter = (s: Submission, p: Waiting) => {
   if (s.seq !== undefined && s.seq <= p.after) return false
   if (s.seq === undefined && p.beforeQueued?.includes(s.key)) return false

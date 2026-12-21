@@ -2847,9 +2847,18 @@ type convoState struct {
 	ocWait       bool
 	ocWaitFail   bool
 	ocWaitFailAt time.Time
-	// (An Antigravity CLI conversation: last read of step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db.)
-	agyDBAt     time.Time
-	agyDBMinIdx int
+	// (An Antigravity CLI conversation: last stat / successful query of step_type=17 ERROR_MESSAGE rows from conversations/<sid>.db.)
+	agyDBStatAt    time.Time
+	agyDBQueriedAt time.Time
+	agyDBMinIdx    int
+	agyDBChecked   bool
+	agyDBSize      int64
+	agyDBMtime     time.Time
+	agyDBWalExist  bool
+	agyDBWalSize   int64
+	agyDBWalMtime  time.Time
+	agyDBWasBusy   bool
+	agyDBWasGrew   bool
 	// (An Antigravity CLI transcript: 64-byte content anchors detecting
 	// in-place TranscriptAppender.Rewrite when SFTP Stat().Sys() is nil and
 	// ModTime() has only second-level resolution.)
@@ -5232,7 +5241,10 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 		st.offset, st.size, st.mtime, st.older, st.skipping, st.from = 0, -1, time.Time{}, false, false, 0
 		st.olderLog, st.olderChecked, st.hops, st.olderSeen, st.chainStart = "", false, 0, nil, false
 		st.grewAt = time.Time{} // (another log's: its own, from its first look)
-		st.agyDBAt, st.agyDBMinIdx = time.Time{}, 0
+		st.agyDBStatAt, st.agyDBQueriedAt, st.agyDBMinIdx = time.Time{}, time.Time{}, 0
+		st.agyDBChecked, st.agyDBSize, st.agyDBMtime = false, 0, time.Time{}
+		st.agyDBWalExist, st.agyDBWalSize, st.agyDBWalMtime = false, 0, time.Time{}
+		st.agyDBWasBusy, st.agyDBWasGrew = false, false
 		st.clearAgyAnchors()
 		st.long, st.strip, st.ocCursor, st.ocCursorK, st.ocCursorID = nil, b64Strip{}, 0, 0, ""
 		st.dvTip = 0
@@ -5273,9 +5285,40 @@ func (st *convoState) resetForLogRewrite() {
 	st.offset, st.older, st.skipping, st.from = 0, codexChains(st), false, 0
 	st.olderLog, st.olderChecked, st.hops, st.olderSeen, st.chainStart = "", false, 0, nil, false
 	st.long, st.strip = nil, b64Strip{}
+	st.agyDBStatAt, st.agyDBQueriedAt, st.agyDBChecked = time.Time{}, time.Time{}, false
 	st.clearAgyAnchors()
 	if st.bind != nil {
 		st.parser.QueueSince(st.bind.started) // (as locateConvo says it)
+	}
+}
+
+// seekTailForLargeLog positions a freshly opened or rewritten large log
+// (> convoTail) at size-convoTail so reads only transfer the latest tail
+// window instead of replaying tens of megabytes from byte 0.
+func (st *convoState) seekTailForLargeLog(c *sftplite.Client, sess *term.Session, size int64) {
+	if size <= convoTail {
+		return
+	}
+	st.offset, st.older, st.skipping, st.from = size-convoTail, true, true, -1
+	// The name the person gave it may be further back than what
+	// is read: its latest there, looked for beside (a long log
+	// takes the host a while to go through, and what is read is
+	// shown meanwhile), taken in by a later request.
+	if st.agent == "claude" && !st.sub {
+		st.lookEarlierTitle(sess, st.offset+convoTitleSlack)
+	} else if ag, ok := st.parser.(*convo.Agy); ok && !st.sub {
+		if head, herr := c.ReadRange(st.log, 0, 16<<10); herr == nil {
+			st.updateAgyHead(head)
+			tmp := convo.NewAgy()
+			tmp.Feed(head)
+			ag.SetTitle(tmp.Title())
+		}
+	} else if pi, ok := st.parser.(*convo.Pi); ok && !st.sub {
+		if head, herr := c.ReadRange(st.log, 0, 128<<10); herr == nil {
+			tmp := convo.NewPi()
+			tmp.Feed(head)
+			pi.SetTitle(tmp.Title())
+		}
 	}
 }
 
@@ -5390,38 +5433,18 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			return nil
 		}
 		wasIncremental := st.size >= 0 && !st.more
+		rewrote := false
 		if size < st.offset || size < st.size {
 			st.resetForLogRewrite()
+			rewrote = true
 		}
 		limit := int64(convoStep)
-		if st.size < 0 { // first read: the end of a long log
+		if st.size < 0 || rewrote { // first read or truncated rewrite: the end of a long log
 			limit = convoTail
 			// (A Codex's read from its start: what it goes on from, if
 			// anything — told by readOlder, asked for as anything before.)
 			st.older = codexChains(st)
-			if size > convoTail {
-				st.offset, st.older, st.skipping, st.from = size-convoTail, true, true, -1
-				// The name the person gave it may be further back than what
-				// is read: its latest there, looked for beside (a long log
-				// takes the host a while to go through, and what is read is
-				// shown meanwhile), taken in by a later request.
-				if st.agent == "claude" && !st.sub {
-					st.lookEarlierTitle(sess, st.offset+convoTitleSlack)
-				} else if ag, ok := st.parser.(*convo.Agy); ok && !st.sub {
-					if head, herr := c.ReadRange(st.log, 0, 16<<10); herr == nil {
-						st.updateAgyHead(head)
-						tmp := convo.NewAgy()
-						tmp.Feed(head)
-						ag.SetTitle(tmp.Title())
-					}
-				} else if pi, ok := st.parser.(*convo.Pi); ok && !st.sub {
-					if head, herr := c.ReadRange(st.log, 0, 128<<10); herr == nil {
-						tmp := convo.NewPi()
-						tmp.Feed(head)
-						pi.SetTitle(tmp.Title())
-					}
-				}
-			}
+			st.seekTailForLargeLog(c, sess, size)
 		}
 		n := min(size-st.offset, limit)
 		var data []byte
@@ -5454,12 +5477,16 @@ func (s *Server) readConvoWithCtx(parentCtx context.Context, sess *term.Session,
 			}
 			if mismatch {
 				st.resetForLogRewrite()
-				n = min(size, limit)
-				data, err = c.ReadRange(st.log, 0, int(n))
+				limit = convoTail
+				st.seekTailForLargeLog(c, sess, size)
+				n = min(size-st.offset, limit)
+				data, err = c.ReadRange(st.log, st.offset, int(n))
 				if err != nil {
 					return err
 				}
-				st.updateAgyHead(data)
+				if st.offset == 0 {
+					st.updateAgyHead(data)
+				}
 			} else {
 				if anchorOff == 0 {
 					st.updateAgyHead(raw)
@@ -5743,8 +5770,9 @@ func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st 
 			}
 			if mismatch {
 				// TranscriptAppender.Rewrite invalidated the pagination cursor:
-				// reset state and replay cleanly from offset 0 so callers get a
-				// fresh generation without torn JSON lines or stale entries.
+				// reset state and replay cleanly from the tail window (or offset 0
+				// for logs <= convoTail) so callers get a fresh generation without
+				// torn JSON lines or a full-file replay storm.
 				st.resetForLogRewrite()
 				fi, serr := c.Stat(log)
 				if serr != nil {
@@ -5752,24 +5780,43 @@ func (s *Server) readOlderCtx(parentCtx context.Context, sess *term.Session, st 
 					return errLogChanged
 				}
 				fsize := fi.Size()
-				rn := min(fsize, int64(convoTail))
-				rdata, rerr2 := c.ReadRange(log, 0, int(rn))
+				st.seekTailForLargeLog(c, sess, fsize)
+				rn := min(fsize-st.offset, int64(convoTail))
+				rdata, rerr2 := c.ReadRange(log, st.offset, int(rn))
 				if rerr2 != nil {
 					st.size = -1
 					return rerr2
 				}
 				st.size, st.mtime = fsize, fi.ModTime()
-				st.updateAgyHead(rdata)
-				st.updateAgyFrom(rdata)
-				if rend := bytes.LastIndexByte(rdata, '\n'); rend >= 0 {
-					st.parser.Feed(rdata[:rend+1])
-					s.feedConvoLineage(sess, st, rdata[:rend+1])
-					st.offset = int64(rend + 1)
-					st.updateAgyTail(0, rdata[:rend+1], st.offset)
+				prevOff := st.offset
+				if prevOff == 0 {
+					st.updateAgyHead(rdata)
+				}
+				pos := 0
+				if st.skipping {
+					i := bytes.IndexByte(rdata, '\n')
+					if i < 0 {
+						st.offset += int64(len(rdata))
+						st.updateAgyTail(prevOff, rdata, st.offset)
+						st.more = st.offset < fsize
+						return nil
+					}
+					pos, st.skipping = i+1, false
+					st.from = prevOff + int64(pos)
+					st.updateAgyFrom(rdata[pos:])
+				} else {
+					st.updateAgyFrom(rdata)
+				}
+				body := rdata[pos:]
+				if rend := bytes.LastIndexByte(body, '\n'); rend >= 0 {
+					st.parser.Feed(body[:rend+1])
+					s.feedConvoLineage(sess, st, body[:rend+1])
+					st.offset = prevOff + int64(pos+rend+1)
+					st.updateAgyTail(prevOff, rdata[:pos+rend+1], st.offset)
 				} else if int64(len(rdata)) >= int64(convoTail) {
-					st.long = st.strip.write(make([]byte, 0, 64<<10), rdata)
-					st.offset = int64(len(rdata))
-					st.updateAgyTail(0, rdata, st.offset)
+					st.long = st.strip.write(make([]byte, 0, 64<<10), body)
+					st.offset = prevOff + int64(len(rdata))
+					st.updateAgyTail(prevOff, rdata, st.offset)
 				}
 				st.more = st.offset < fsize
 				return nil

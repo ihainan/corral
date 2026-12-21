@@ -88,6 +88,7 @@ function fadeIn(el: HTMLElement, afterSlide: boolean) {
 
 export function useFlip(box: RefObject<HTMLElement | null>, quiet?: unknown) {
   const was = useRef<Map<string, number> | null>(null)
+  const prevKeys = useRef<string[] | null>(null)
   const quietWas = useRef(quiet)
   const born = useRef(performance.now())
   const active = useRef<Set<HTMLElement>>(new Set())
@@ -96,17 +97,42 @@ export function useFlip(box: RefObject<HTMLElement | null>, quiet?: unknown) {
     const root = box.current
     if (!root) {
       was.current = null
+      prevKeys.current = null
       active.current.clear()
       return
     }
 
     const els = root.querySelectorAll<HTMLElement>('[data-flip]')
-    const base = laidAt(root)
     const n = els.length
     const before = was.current
     const asked = quietWas.current !== quiet
     quietWas.current = quiet
 
+    // Fast-path signature comparison: when key order and count are completely
+    // unchanged, quiet did not change, and no FLIP/emphasis animations are in
+    // flight, skip forced synchronous offsetParent/offsetTop layout reads.
+    let hasActiveAnim = false
+    for (const el of active.current) {
+      if (hasRunning(el, FLIP) || hasRunning(el, EMPH)) {
+        hasActiveAnim = true
+      } else {
+        active.current.delete(el)
+      }
+    }
+    const prevSeq = prevKeys.current
+    const nextSeq = new Array<string>(n)
+    let sameOrder = before !== null && !asked && prevSeq !== null && prevSeq.length === n
+    for (let i = 0; i < n; i++) {
+      const k = els[i].getAttribute('data-flip')!
+      nextSeq[i] = k
+      if (sameOrder && prevSeq![i] !== k) sameOrder = false
+    }
+    prevKeys.current = nextSeq
+    if (sameOrder && !hasActiveAnim) {
+      return
+    }
+
+    const base = laidAt(root)
     const now = new Map<string, number>()
     const tos = new Float64Array(n)
     const existIdx: number[] = []
@@ -126,7 +152,7 @@ export function useFlip(box: RefObject<HTMLElement | null>, quiet?: unknown) {
         lastParY = laidAt(par)
       }
       const y = el.offsetTop + lastParY - base
-      const key = el.getAttribute('data-flip')!
+      const key = nextSeq[i]
       tos[i] = y
       now.set(key, y)
       if (!before) continue

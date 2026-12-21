@@ -7,6 +7,8 @@ import { useEffect, type RefObject } from 'react'
 // not put back when the box grew again, so the thread jumped at each change,
 // at each letter an input method sends. Set only when it changes.
 let copy: HTMLTextAreaElement | null = null
+let copyStyleEl: HTMLTextAreaElement | null = null
+let copyStyleWidth = -1
 const COPIED = [
   'boxSizing',
   'width',
@@ -40,17 +42,27 @@ const COPIED = [
   'tabSize',
 ] as const
 
-export function fitComposer(el: HTMLTextAreaElement, max: number) {
-  if (!el.isConnected || el.clientWidth === 0) return // (not shown: measured when it is)
+export function fitComposer(el: HTMLTextAreaElement, max: number, forceStyle = false) {
+  const width = el.clientWidth
+  if (!el.isConnected || width === 0) return // (not shown: measured when it is)
+  let needsStyle = forceStyle || copyStyleEl !== el || copyStyleWidth !== width
   if (!copy) {
     copy = document.createElement('textarea')
     copy.setAttribute('aria-hidden', 'true')
     copy.tabIndex = -1
     Object.assign(copy.style, { position: 'absolute', top: '0', left: '-9999px', visibility: 'hidden', pointerEvents: 'none', overflow: 'hidden', height: '0', maxHeight: 'none', borderStyle: 'solid' })
+    needsStyle = true
   }
-  if (!copy.isConnected) document.body.appendChild(copy) // (not among the page's own: React keeps those)
-  const cs = getComputedStyle(el)
-  for (const k of COPIED) copy.style[k] = cs[k]
+  if (!copy.isConnected) {
+    document.body.appendChild(copy) // (not among the page's own: React keeps those)
+    needsStyle = true
+  }
+  if (needsStyle) {
+    const cs = getComputedStyle(el)
+    for (const k of COPIED) copy.style[k] = cs[k]
+    copyStyleEl = el
+    copyStyleWidth = width
+  }
   copy.rows = el.rows
   copy.value = el.value
   copy.placeholder = el.placeholder // (shown when empty, and as tall as it wraps)
@@ -70,15 +82,16 @@ export function fitComposer(el: HTMLTextAreaElement, max: number) {
 // visible, less on very short screens (a phone on its side with the
 // keyboard up), so that what is over it keeps some room. on: whether it
 // is there.
+function fitMaxHeight(): number {
+  const vh = window.visualViewport?.height ?? window.innerHeight
+  return Math.max(40, Math.min(vh * 0.4, vh - 260))
+}
+
 export function useComposerFit(ref: RefObject<HTMLTextAreaElement | null>, text: string, placeholder: string, on = true) {
   useEffect(() => {
     const el = ref.current
     if (!el || !on) return
-    const fit = () => {
-      const vh = window.visualViewport?.height ?? window.innerHeight
-      fitComposer(el, Math.max(40, Math.min(vh * 0.4, vh - 260)))
-    }
-    fit()
+    const fit = () => fitComposer(el, fitMaxHeight(), true)
     let width = el.clientWidth
     const ro = new ResizeObserver(() => {
       if (el.clientWidth === width) return // (its own height set: nothing to measure)
@@ -92,5 +105,11 @@ export function useComposerFit(ref: RefObject<HTMLTextAreaElement | null>, text:
       ro.disconnect()
       vv?.removeEventListener('resize', fit)
     }
+  }, [ref, on])
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el || !on) return
+    fitComposer(el, fitMaxHeight())
   }, [ref, text, placeholder, on])
 }

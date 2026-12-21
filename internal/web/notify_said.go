@@ -690,7 +690,7 @@ func (s *Server) agyTurnOutcomeForLog(sess *term.Session, logPath, sid string) t
 		if hasTranscript {
 			minIdx = maxStep + 1
 		}
-		dbErrs = s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
+		dbErrs, _ = s.readAgyDBErrors(ctx, sess, dbPath, minIdx)
 	}
 	res := agyTurnOutcome(out, dbErrs, notifyNow())
 	if len(out) >= saidAgyTail {

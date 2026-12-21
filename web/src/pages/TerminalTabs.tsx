@@ -29,6 +29,7 @@ import { holdTermMode } from '../terminal/chatSend'
 import { chromeVars, corralDark, corralLight } from '../terminal/themes'
 import { isDark, setChromeColor, usePrefs } from '../prefs'
 import { Rail, StatusBar, useWorkbench } from '../workbench'
+import { selectMountedTerminalTabs } from '../terminal/convoPerf'
 
 // Tabs where there is room for them: desktops and tablets (an iPad with a
 // keyboard switches with Ctrl+Tab too). Phones keep the session switcher.
@@ -53,7 +54,7 @@ export function useTabsMode(): boolean {
 }
 
 // Terminals kept connected in the back; the one used longest ago goes first.
-const MAX_MOUNTED = 8
+const MAX_MOUNTED = 2
 
 // An installed app's window (no tabs of the browser's) passes on the keys a
 // terminal app uses for its tabs; a browser keeps them for its own, and some
@@ -394,18 +395,31 @@ export function TerminalTabs({ current }: { current: string }) {
     triggerLoad()
   }, [current, triggerLoad])
 
-  // The current one moves to the end of the mounted list; the oldest is let go.
+  // The current one moves to the end of the mounted list; the oldest non-uploading tab is let go.
   const mountedAt = useRef(new Map<string, number>())
+  const infosRef = useRef(infos)
+  infosRef.current = infos
   useEffect(() => {
     if (!termId) return // (no terminal of its own: the others stay as they are)
     if (!mountedAt.current.has(termId)) mountedAt.current.set(termId, Date.now())
+    const uploadingIds = new Set(Object.entries(infosRef.current).filter(([, i]) => i.uploading).map(([k]) => k))
     setMounted((m) => {
-      const next = [...m.filter((x) => x !== termId), termId]
-      const kept = next.length > MAX_MOUNTED ? next.slice(next.length - MAX_MOUNTED) : next
-      for (const id of next) if (!kept.includes(id)) mountedAt.current.delete(id)
-      return kept
+      const kept = selectMountedTerminalTabs(m, termId, uploadingIds, MAX_MOUNTED)
+      for (const id of m) if (!kept.includes(id)) mountedAt.current.delete(id)
+      return kept.length === m.length && kept.every((x, i) => x === m[i]) ? m : kept
     })
   }, [termId])
+  // Once a protected upload finishes on a background tab, evict any excess tabs beyond MAX_MOUNTED.
+  useEffect(() => {
+    const uploadingIds = new Set(Object.entries(infos).filter(([, i]) => i.uploading).map(([k]) => k))
+    if (termId) uploadingIds.add(termId)
+    setMounted((m) => {
+      if (m.length <= MAX_MOUNTED) return m
+      const kept = selectMountedTerminalTabs(m, null, uploadingIds, MAX_MOUNTED)
+      for (const id of m) if (!kept.includes(id)) mountedAt.current.delete(id)
+      return kept.length === m.length && kept.every((x, i) => x === m[i]) ? m : kept
+    })
+  }, [infos, termId])
   // A mounted session that ended goes (unless shown): one missing from a list
   // asked for after it was opened (an older list may simply not have it yet).
   useEffect(() => {
@@ -429,7 +443,7 @@ export function TerminalTabs({ current }: { current: string }) {
   const onInfo = useCallback((id: string, i: TabInfo) => {
     setInfos((all) => {
       const old = all[id]
-      return old && old.status === i.status && old.statusText === i.statusText && old.waiting === i.waiting && old.done === i.done && old.working === i.working && old.hasAgents === i.hasAgents && old.reopening === i.reopening ? all : { ...all, [id]: i }
+      return old && old.status === i.status && old.statusText === i.statusText && old.waiting === i.waiting && old.done === i.done && old.working === i.working && old.hasAgents === i.hasAgents && old.reopening === i.reopening && old.uploading === i.uploading ? all : { ...all, [id]: i }
     })
   }, [])
 
