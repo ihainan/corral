@@ -5466,8 +5466,8 @@ func (m *Manager) runRecoveryLoop(recCtx context.Context, sc *sharedConn, skipIf
 			// not automatically re-queued for recovery.
 			// Known limitation: an isolated sibling's recovery does not re-check whether
 			// an account-wide uninstall just reset its DB row to off before restarting.
-			if jobCtx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) || m.hasRunningOpForConn(sc) {
-				if recCtx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) || m.hasRunningOpForConn(sc) {
+			if m.closing.Load() || jobCtx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) || m.hasRunningOpForConn(sc) {
+				if m.closing.Load() || recCtx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) || m.hasRunningOpForConn(sc) {
 					done = true
 				} else {
 					interrupted = true
@@ -5492,7 +5492,7 @@ func (m *Manager) runRecoveryLoop(recCtx context.Context, sc *sharedConn, skipIf
 				done = true
 				// Client is already published; commit running and instance ID even if
 				// jobCtx was cancelled after publishing so state and live client stay aligned.
-				if m.AdminDisabled() || !m.isConnRegistered(sc) {
+				if m.closing.Load() || m.AdminDisabled() || !m.isConnRegistered(sc) {
 					return nil
 				}
 				sc.mu.Lock()
@@ -5552,7 +5552,7 @@ func (m *Manager) runRecoveryLoop(recCtx context.Context, sc *sharedConn, skipIf
 				}
 				return nil
 			}
-			if m.AdminDisabled() || !m.isConnRegistered(sc) {
+			if m.closing.Load() || m.AdminDisabled() || !m.isConnRegistered(sc) {
 				done = true
 				return nil
 			}
@@ -5677,6 +5677,9 @@ func (m *Manager) attemptPostUpdateRollback(
 	uid int64,
 	stateDir, sockPath, machineID string,
 ) bool {
+	if m.closing.Load() {
+		return false
+	}
 	rctx, cancel := context.WithTimeout(m.bgCtx, 30*time.Second)
 	defer cancel()
 	var ok bool
@@ -5700,7 +5703,7 @@ func (m *Manager) attemptPostUpdateRollbackLocked(
 	stateDir, sockPath, machineID string,
 	fx *laneEffects,
 ) bool {
-	if rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
+	if m.closing.Load() || rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
 		return false
 	}
 	sshClient, relFn, matchedHostID, err := m.acquireMatchingSSHWithHostID(rctx, sc.key, refs, fx)
@@ -5715,7 +5718,7 @@ func (m *Manager) attemptPostUpdateRollbackLocked(
 		firstHostID = refs[0].HostID
 	}
 
-	if rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
+	if m.closing.Load() || rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
 		return false
 	}
 	if stateDir != "" && badRel > 0 {
@@ -5762,23 +5765,23 @@ func (m *Manager) attemptPostUpdateRollbackLocked(
 		}
 	}
 
-	if rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
+	if m.closing.Load() || rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
 		return false
 	}
 	if allowed, _ := m.checkColdStartCandidateScope(rctx, sshClient, sc, firstHostID, sc.key.Fingerprint, sc.key.Username, rbCand); !allowed {
 		return false
 	}
 	// Re-check context right before stopping the running daemon; cancel seen here does nothing.
-	if rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
+	if m.closing.Load() || rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
 		return false
 	}
 	_, _ = runSSH(rctx, sshClient, StopCommand(rbCand.Path), 4096, sshx.ExecOptions{})
 	// Re-check between stop and serve: never start or record running if cancelled here.
-	if rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
+	if m.closing.Load() || rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
 		return false
 	}
 	_, startedSock, sfail := RunServeWithRetry(rctx, sshClient, rbCand.Path, m.gatewayID, machineID, "Linux", "", m.busyRetry)
-	if sfail != nil || rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
+	if sfail != nil || m.closing.Load() || rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
 		return false
 	}
 	if startedSock != "" {
@@ -5793,7 +5796,7 @@ func (m *Manager) attemptPostUpdateRollbackLocked(
 	if m.cfg.AfterRollbackReconnect != nil {
 		m.cfg.AfterRollbackReconnect(sc.key.Fingerprint, sc.key.Username)
 	}
-	if rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
+	if m.closing.Load() || rctx.Err() != nil || m.AdminDisabled() || !m.isConnRegistered(sc) {
 		return false
 	}
 
@@ -5863,7 +5866,7 @@ func (m *Manager) tryRestartSharedConn(sc *sharedConn, refs []*hostRef) bool {
 }
 
 func (m *Manager) tryRestartSharedConnLocked(ctx context.Context, sc *sharedConn, refs []*hostRef, fx *laneEffects) (*proto.HelloResult, bool) {
-	if m.AdminDisabled() || ctx.Err() != nil {
+	if m.closing.Load() || m.AdminDisabled() || ctx.Err() != nil {
 		return nil, false
 	}
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -5876,12 +5879,12 @@ func (m *Manager) tryRestartSharedConnLocked(ctx context.Context, sc *sharedConn
 	own := newSSHOwnership(relFn)
 	defer own.releaseIfOwned()
 
-	if m.AdminDisabled() || rctx.Err() != nil {
+	if m.closing.Load() || m.AdminDisabled() || rctx.Err() != nil {
 		return nil, false
 	}
 	if hello, err := m.reconnectSharedConnLocked(rctx, sc, sshClient, own, matchedHostID, fx); err == nil {
 		return hello, true
-	} else if errors.Is(err, ErrAdminDisabled) || rctx.Err() != nil {
+	} else if errors.Is(err, ErrAdminDisabled) || m.closing.Load() || rctx.Err() != nil {
 		return nil, false
 	}
 
@@ -5905,14 +5908,17 @@ func (m *Manager) tryRestartSharedConnLocked(ctx context.Context, sc *sharedConn
 	}
 	sc.mu.Unlock()
 
-	if m.AdminDisabled() || rctx.Err() != nil {
+	if m.closing.Load() || m.AdminDisabled() || rctx.Err() != nil {
 		return nil, false
 	}
 	if allowed, _ := m.checkColdStartCandidateScope(rctx, sshClient, sc, firstHostID, sc.key.Fingerprint, sc.key.Username, cand); !allowed {
 		return nil, false
 	}
+	if m.closing.Load() || m.AdminDisabled() || rctx.Err() != nil {
+		return nil, false
+	}
 	_, sock, fail := RunServeWithRetry(rctx, sshClient, cand.Path, m.gatewayID, probe.MachineID, probe.OS, probe.Arch, m.busyRetry)
-	if fail != nil || rctx.Err() != nil {
+	if fail != nil || m.closing.Load() || rctx.Err() != nil {
 		return nil, false
 	}
 	if m.AdminDisabled() {
