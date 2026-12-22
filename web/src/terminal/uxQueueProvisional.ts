@@ -7,10 +7,13 @@ import {
   type ProvisionalSessionRef,
 } from './newAgentPolicy'
 import {
+  camesAfter,
   matchMergedSent,
+  matchesUntimedQueueText,
   pairSent,
   queueRows,
   recentUserEntrySlice,
+  sameMessage,
   squeezed,
   type Submission,
   type Waiting,
@@ -225,8 +228,21 @@ export function isQueueHandoffActive(
 }
 
 // ---------------------------------------------------------------------------
-// #7B: Render-time synchronous deduplication for `shownSent`
+// #7B: Render-time synchronous deduplication & queued-to-entry carry claim
 // ---------------------------------------------------------------------------
+
+export const QUEUED_CARRY_MAX = 50
+export const QUEUED_CARRY_LEFT_TTL_MS = 15_000
+
+export interface QueuedConsumedCarry {
+  id: number
+  text: string
+  after: number
+  afterTs?: string
+  at: number
+  queueKey: number
+  leftQueueAtMs?: number
+}
 
 export interface PendingSentLike extends Waiting {
   bind: string
@@ -257,6 +273,152 @@ export interface ReconcilePendingInput<P extends PendingSentLike> {
   zeroKey: string
   sent: readonly P[]
   used?: ReadonlySet<number>
+  queuedCarry?: readonly QueuedConsumedCarry[]
+  nowMs?: number
+}
+
+export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): Submission[] {
+  return entries
+    .filter((e) => e.role === 'user')
+    .map((e) => {
+      const imagePaths: string[] = []
+      const text = e.parts
+        .map((x) => {
+          if (x.kind === 'text') return x.text ?? ''
+          if (x.kind === 'image') {
+            if (x.path) {
+              imagePaths.push(x.path)
+              return /\s/.test(x.path) ? `"${x.path}"` : x.path
+            }
+            return '[Image #0]'
+          }
+          return ''
+        })
+        .join('\n')
+      return { key: e.seq, seq: e.seq, ts: e.ts, text, ...(imagePaths.length > 0 ? { imagePaths } : {}) }
+    })
+}
+
+export function appendQueuedCarry(
+  carry: readonly QueuedConsumedCarry[],
+  item: QueuedConsumedCarry,
+  max = QUEUED_CARRY_MAX,
+): QueuedConsumedCarry[] {
+  if (carry.some((c) => c.id === item.id)) return [...carry].slice(-max)
+  return [...carry, item].slice(-max)
+}
+
+export interface ClaimQueuedCarryInput {
+  carry: readonly QueuedConsumedCarry[]
+  entrySubs: readonly Submission[]
+  allQueueSubs: readonly Submission[]
+  used: ReadonlySet<number>
+  nowMs: number
+  leftTtlMs?: number
+}
+
+export interface ClaimQueuedCarryResult {
+  nextCarry: QueuedConsumedCarry[]
+  claimedKeys: Set<number>
+}
+
+function queueSubMatchesCarry(q: Submission, c: QueuedConsumedCarry): boolean {
+  return q.key === c.queueKey || sameMessage(q.text, c.text) || matchesUntimedQueueText(q.text, c.text)
+}
+
+/**
+ * Claims newly logged user entries (`s.seq !== undefined`) that correspond to
+ * previously queue-consumed messages before `pairSent` runs, preventing a
+ * dequeued earlier message from falsely consuming a later still-pending send
+ * (e.g. one holding a `409 corrald_unknown_result` warning).
+ *
+ * Pure function: never mutates `carry`, `entrySubs`, `allQueueSubs`, or `used`.
+ */
+export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueuedCarryResult {
+  const { carry, entrySubs, allQueueSubs, used, nowMs } = input
+  const leftTtlMs = input.leftTtlMs ?? QUEUED_CARRY_LEFT_TTL_MS
+  const claimedKeys = new Set<number>()
+  if (carry.length === 0) return { nextCarry: [], claimedKeys }
+
+  // Drop carries that already left `convo.queued` longer than `leftTtlMs` ago
+  // (unless still present in `allQueueSubs`) before matching against `entrySubs`,
+  // so a cancelled queue item never steals a fresh resend later.
+  const liveCarry: QueuedConsumedCarry[] = []
+  for (const c of carry) {
+    if (
+      c.leftQueueAtMs !== undefined &&
+      nowMs - c.leftQueueAtMs >= leftTtlMs &&
+      !allQueueSubs.some((q) => queueSubMatchesCarry(q, c))
+    ) {
+      continue
+    }
+    liveCarry.push(c)
+  }
+  if (liveCarry.length === 0) return { nextCarry: [], claimedKeys }
+
+  const unmatched: QueuedConsumedCarry[] = []
+  let i = 0
+  while (i < liveCarry.length) {
+    const c = liveCarry[i]
+    let consumedCount = 0
+    for (const s of entrySubs) {
+      if (s.seq === undefined || used.has(s.key) || claimedKeys.has(s.key) || !camesAfter(s, c)) continue
+      if (sameMessage(s.text, c.text, s.imagePaths) || matchesUntimedQueueText(c.text, s.text)) {
+        claimedKeys.add(s.key)
+        consumedCount = 1
+        break
+      }
+      // Support multi-message merges (e.g. Antigravity combining consecutive
+      // queued turns into one logged user turn separated by newlines).
+      const maxEnd = Math.min(liveCarry.length, i + 16)
+      for (let j = i + 1; j < maxEnd; j++) {
+        if (!camesAfter(s, liveCarry[j])) break
+        const combined = liveCarry
+          .slice(i, j + 1)
+          .map((x) => x.text)
+          .join('\n')
+        if (sameMessage(s.text, combined, s.imagePaths)) {
+          claimedKeys.add(s.key)
+          consumedCount = j - i + 1
+          break
+        }
+      }
+      if (consumedCount > 0) break
+    }
+    if (consumedCount > 0) {
+      i += consumedCount
+    } else {
+      unmatched.push(c)
+      i++
+    }
+  }
+
+  // Track which unmatched carries are still sitting in `convo.queued` (with
+  // multiplicity) and start/advance the 15s expiry clock for those that left.
+  const remainingQueue = [...allQueueSubs]
+  const consumeStillInQueue = (c: QueuedConsumedCarry): boolean => {
+    let idx = remainingQueue.findIndex((q) => q.key === c.queueKey)
+    if (idx < 0) {
+      idx = remainingQueue.findIndex((q) => sameMessage(q.text, c.text) || matchesUntimedQueueText(q.text, c.text))
+    }
+    if (idx < 0) return false
+    remainingQueue.splice(idx, 1)
+    return true
+  }
+
+  const nextCarry: QueuedConsumedCarry[] = []
+  for (const c of unmatched) {
+    if (consumeStillInQueue(c)) {
+      nextCarry.push(c.leftQueueAtMs !== undefined ? { ...c, leftQueueAtMs: undefined } : c)
+      continue
+    }
+    const leftAt = c.leftQueueAtMs ?? nowMs
+    if (nowMs - leftAt < leftTtlMs) {
+      nextCarry.push(c.leftQueueAtMs === leftAt ? c : { ...c, leftQueueAtMs: leftAt })
+    }
+  }
+
+  return { nextCarry: nextCarry.slice(-QUEUED_CARRY_MAX), claimedKeys }
 }
 
 /**
@@ -264,7 +426,7 @@ export interface ReconcilePendingInput<P extends PendingSentLike> {
  * effect. Called synchronously during render to exclude pending optimistic
  * sends that are already present in `convo.entries` or visible `convo.queued`,
  * eliminating the 1-frame double-bubble flash and scroll-height jump without
- * mutating `used`, `arrived`, drafts, or React state.
+ * mutating `used`, `queuedCarry`, `arrived`, drafts, or React state.
  */
 export function computeMatchedPendingIds<P extends PendingSentLike>(
   input: ReconcilePendingInput<P>,
@@ -285,32 +447,25 @@ export function computeMatchedPendingIds<P extends PendingSentLike>(
   }
   if (mineForThis.length === 0) return new Set()
 
-  const recentEntries = recentUserEntrySlice(input.convoEntries, mineForThis)
-  const subs: Submission[] = [
-    ...recentEntries
-      .filter((e) => e.role === 'user')
-      .map((e) => {
-        const imagePaths: string[] = []
-        const text = e.parts
-          .map((x) => {
-            if (x.kind === 'text') return x.text ?? ''
-            if (x.kind === 'image') {
-              if (x.path) {
-                imagePaths.push(x.path)
-                return /\s/.test(x.path) ? `"${x.path}"` : x.path
-              }
-              return '[Image #0]'
-            }
-            return ''
-          })
-          .join('\n')
-        return { key: e.seq, seq: e.seq, ts: e.ts, text, ...(imagePaths.length > 0 ? { imagePaths } : {}) }
-      }),
-    ...(input.queueShown ? queueRows(input.convoQueued) : []),
-  ]
+  const carry = input.queuedCarry ?? []
+  const recentEntries = recentUserEntrySlice(input.convoEntries, carry.length > 0 ? [...mineForThis, ...carry] : mineForThis)
+  const entrySubs = buildUserEntrySubmissions(recentEntries)
+  const allQueueSubs = queueRows(input.convoQueued)
 
   // Clone `used` so render-time matching never mutates external state.
   const usedClone = new Set<number>(input.used ?? [])
+  if (carry.length > 0) {
+    const { claimedKeys } = claimQueuedCarryEntries({
+      carry,
+      entrySubs,
+      allQueueSubs,
+      used: usedClone,
+      nowMs: input.nowMs ?? Date.now(),
+    })
+    for (const k of claimedKeys) usedClone.add(k)
+  }
+
+  const subs: Submission[] = [...entrySubs, ...(input.queueShown ? allQueueSubs : [])]
   const found = pairSent(mineForThis, subs, usedClone)
   if (found.length === 0) return new Set()
 

@@ -25,9 +25,13 @@ const agentOrderUrl = transpileToDataUrl('../src/terminal/agentOrder.ts', (src) 
 
 const {
   QUEUE_HANDOFF_GRACE_MS,
+  QUEUED_CARRY_LEFT_TTL_MS,
   advanceQueueHandoffState,
+  appendQueuedCarry,
   buildArrivingKeyUpgradeMap,
   buildEntriesWithArriving,
+  buildUserEntrySubmissions,
+  claimQueuedCarryEntries,
   computeMatchedPendingIds,
   isAgyPausedQueueState,
   isQueueHandoffActive,
@@ -37,6 +41,7 @@ const {
   visibleArrivingBanners,
 } = await import(uxModUrl)
 
+const { pairSent, queueRows } = await import(sentSeenUrl)
 const { buildAgentGroups, normalizeProjectPath } = await import(agentOrderUrl)
 
 const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
@@ -571,6 +576,263 @@ const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta
     })
     assert.deepEqual([...matched].sort((a, b) => a - b), [401, 402])
   }
+
+  // 8. P1 regression (different-text B protection):
+  //    A ("msg A") is reconciled via convo.queued during 12s done handoff grace,
+  //    then B ("msg B", 409 unknownResult) stays pending in `sent`. When A
+  //    dequeues to `seq = 3`, A's carry claims `seq = 3` so B is NEVER falsely
+  //    deleted in render-time `computeMatchedPendingIds` or commit-time `pairSent`.
+  {
+    const t0 = now
+    const used = new Set()
+    let carry = []
+    const qSubsA = queueRows([{ text: 'msg A', ts: new Date(t0 + 500).toISOString() }])
+    const sentA = [{ id: 501, text: 'msg A', bind: bindKey, after: 2, gen: 1, at: t0 }]
+
+    // Step 1: A matches convo.queued during done handoff grace (queueShown=true).
+    const firstPairs = pairSent(sentA, qSubsA, used)
+    assert.equal(firstPairs.length, 1)
+    assert.equal(firstPairs[0].s.seq, undefined)
+    used.add(firstPairs[0].s.key)
+    carry = appendQueuedCarry(carry, {
+      id: firstPairs[0].p.id,
+      text: firstPairs[0].p.text,
+      after: firstPairs[0].p.after,
+      afterTs: firstPairs[0].p.afterTs,
+      at: firstPairs[0].p.at,
+      queueKey: firstPairs[0].s.key,
+    })
+
+    // Step 2: B ("msg B", unknownResult) stays in `sent` with old `after: 2`.
+    const sentB = [{ id: 502, text: 'msg B', bind: bindKey, after: 2, gen: 1, at: t0 + 1000, unknownResult: true }]
+
+    // Step 3: Next turn starts, A dequeues into convo.entries as seq=3.
+    const entriesAfterDequeue = [{ role: 'user', seq: 3, ts: new Date(t0 + 2000).toISOString(), parts: [{ kind: 'text', text: 'msg A' }] }]
+
+    // Render-time check: B MUST NOT be matched/hidden; external `used` and `carry` stay untouched.
+    const usedSnap = [...used]
+    const matchedRender = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesAfterDequeue,
+      convoQueued: [],
+      agy: false,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: sentB,
+      used,
+      queuedCarry: carry,
+      nowMs: t0 + 2100,
+    })
+    assert.deepEqual([...matchedRender], [], 'dequeued A (seq=3) must NOT falsely hide pending unknownResult B')
+    assert.deepEqual([...used], usedSnap, 'render-time check must not mutate external used')
+
+    // Commit-time reconciliation: claimQueuedCarryEntries claims seq=3 and consumes A from carry; pairSent skips seq=3.
+    const entrySubs = buildUserEntrySubmissions(entriesAfterDequeue)
+    const claimed = claimQueuedCarryEntries({
+      carry,
+      entrySubs,
+      allQueueSubs: [],
+      used,
+      nowMs: t0 + 2100,
+    })
+    assert.deepEqual([...claimed.claimedKeys], [3])
+    assert.equal(claimed.nextCarry.length, 0)
+    for (const ck of claimed.claimedKeys) used.add(ck)
+    carry = claimed.nextCarry
+    assert.deepEqual(pairSent(sentB, entrySubs, used), [], 'commit-time pairSent must preserve pending B')
+
+    // Step 4: When B genuinely lands as seq=4, B reconciles normally.
+    const entriesWithB = [
+      ...entriesAfterDequeue,
+      { role: 'user', seq: 4, ts: new Date(t0 + 4000).toISOString(), parts: [{ kind: 'text', text: 'msg B' }] },
+    ]
+    const matchedB = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesWithB,
+      convoQueued: [],
+      agy: false,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: sentB,
+      used,
+      queuedCarry: carry,
+      nowMs: t0 + 4100,
+    })
+    assert.deepEqual([...matchedB], [502], 'B must reconcile once its own entry (seq=4) lands')
+  }
+
+  // 9. P1 regression (same-text duplicate send protection):
+  //    A ("ping") consumed via queue -> B ("ping", unknownResult) added before A dequeues ->
+  //    A lands as seq=3 (only 1 "ping") -> seq=3 claims A, B stays pending until 2nd "ping" (seq=4).
+  {
+    const t0 = now
+    const used = new Set()
+    const qSubsA = queueRows([{ text: 'ping', ts: new Date(t0 + 200).toISOString() }])
+    used.add(qSubsA[0].key)
+    let carry = [
+      { id: 601, text: 'ping', after: 2, at: t0, queueKey: qSubsA[0].key },
+    ]
+    const sentB = [{ id: 602, text: 'ping', bind: bindKey, after: 2, gen: 1, at: t0 + 800, unknownResult: true }]
+    const entriesOnePing = [{ role: 'user', seq: 3, ts: new Date(t0 + 1500).toISOString(), parts: [{ kind: 'text', text: 'ping' }] }]
+
+    const matchedOne = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesOnePing,
+      convoQueued: [],
+      agy: false,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: sentB,
+      used,
+      queuedCarry: carry,
+      nowMs: t0 + 1600,
+    })
+    assert.deepEqual([...matchedOne], [], 'single dequeued "ping" (seq=3) must claim A, keeping duplicate B pending')
+
+    // Commit seq=3 claim for A:
+    const claimed = claimQueuedCarryEntries({
+      carry,
+      entrySubs: buildUserEntrySubmissions(entriesOnePing),
+      allQueueSubs: [],
+      used,
+      nowMs: t0 + 1600,
+    })
+    assert.deepEqual([...claimed.claimedKeys], [3])
+    for (const ck of claimed.claimedKeys) used.add(ck)
+    carry = claimed.nextCarry
+    assert.equal(carry.length, 0)
+
+    // Second "ping" lands as seq=4 -> now B reconciles!
+    const entriesTwoPings = [
+      ...entriesOnePing,
+      { role: 'user', seq: 4, ts: new Date(t0 + 3000).toISOString(), parts: [{ kind: 'text', text: 'ping' }] },
+    ]
+    const matchedTwo = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesTwoPings,
+      convoQueued: [],
+      agy: false,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: sentB,
+      used,
+      queuedCarry: carry,
+      nowMs: t0 + 3100,
+    })
+    assert.deepEqual([...matchedTwo], [602], 'second "ping" (seq=4) must reconcile B')
+  }
+
+  // 10. P1 regression (terminal queue cancel -> 15s TTL eviction):
+  //     A reconciled via queue, then cancelled in terminal (queue empties, no entry written).
+  //     After > 15s carry auto-evicts so a fresh resend C ("msg A") landing at seq=3 reconciles C.
+  {
+    const t0 = now
+    const used = new Set()
+    const qSubsA = queueRows([{ text: 'msg A', ts: new Date(t0 + 100).toISOString() }])
+    used.add(qSubsA[0].key)
+    let carry = [{ id: 701, text: 'msg A', after: 2, at: t0, queueKey: qSubsA[0].key }]
+
+    // Queue empties at t0 + 1000 without any entry written -> stamps leftQueueAtMs.
+    const leftRes = claimQueuedCarryEntries({
+      carry,
+      entrySubs: [],
+      allQueueSubs: [],
+      used,
+      nowMs: t0 + 1000,
+    })
+    assert.equal(leftRes.claimedKeys.size, 0)
+    assert.equal(leftRes.nextCarry.length, 1)
+    assert.equal(leftRes.nextCarry[0].leftQueueAtMs, t0 + 1000)
+    carry = leftRes.nextCarry
+
+    // At +10s (< 15s), carry is still retained (handles slow dequeue).
+    const midRes = claimQueuedCarryEntries({
+      carry,
+      entrySubs: [],
+      allQueueSubs: [],
+      used,
+      nowMs: t0 + 1000 + 10_000,
+    })
+    assert.equal(midRes.nextCarry.length, 1)
+
+    // At > 15s, user resends same-text C ("msg A") which lands at seq=3.
+    const tExpired = t0 + 1000 + QUEUED_CARRY_LEFT_TTL_MS + 1
+    const sentC = [{ id: 702, text: 'msg A', bind: bindKey, after: 2, gen: 1, at: tExpired - 500 }]
+    const entriesC = [{ role: 'user', seq: 3, ts: new Date(tExpired).toISOString(), parts: [{ kind: 'text', text: 'msg A' }] }]
+
+    // Even before an intermediate eviction poll, render-time computeMatchedPendingIds evicts expired carry and matches C!
+    const matchedC = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesC,
+      convoQueued: [],
+      agy: false,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: sentC,
+      used,
+      queuedCarry: carry,
+      nowMs: tExpired,
+    })
+    assert.deepEqual([...matchedC], [702], 'expired cancelled carry (> 15s) must not steal fresh resend C (seq=3)')
+
+    const evictedRes = claimQueuedCarryEntries({
+      carry,
+      entrySubs: buildUserEntrySubmissions(entriesC),
+      allQueueSubs: [],
+      used,
+      nowMs: tExpired,
+    })
+    assert.equal(evictedRes.nextCarry.length, 0)
+    assert.equal(evictedRes.claimedKeys.size, 0)
+    assert.equal(pairSent(sentC, buildUserEntrySubmissions(entriesC), used).length, 1)
+  }
+
+  // 11. Consecutive multi-carry merge (agy merging two queued carries into one turn) claims both without touching B.
+  {
+    const t0 = now
+    const used = new Set()
+    const carry = [
+      { id: 801, text: 'alpha', after: 2, at: t0, queueKey: -101 },
+      { id: 802, text: 'beta', after: 2, at: t0 + 100, queueKey: -102 },
+    ]
+    const sentB = [{ id: 803, text: 'gamma', bind: bindKey, after: 2, gen: 1, at: t0 + 200, unknownResult: true }]
+    const entriesMerged = [{ role: 'user', seq: 5, ts: new Date(t0 + 1500).toISOString(), parts: [{ kind: 'text', text: 'alpha\nbeta' }] }]
+
+    const matched = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesMerged,
+      convoQueued: [],
+      agy: true,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: sentB,
+      used,
+      queuedCarry: carry,
+      nowMs: t0 + 1600,
+    })
+    assert.deepEqual([...matched], [], 'merged dequeue of A1+A2 must not consume unrelated B')
+    const claimed = claimQueuedCarryEntries({
+      carry,
+      entrySubs: buildUserEntrySubmissions(entriesMerged),
+      allQueueSubs: [],
+      used,
+      nowMs: t0 + 1600,
+    })
+    assert.deepEqual([...claimed.claimedKeys], [5])
+    assert.equal(claimed.nextCarry.length, 0)
+  }
 }
 
 // ===========================================================================
@@ -809,6 +1071,9 @@ const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta
   assert.match(agentsChatSrc, /advanceQueueHandoffState\(/, 'AgentsChat.tsx must track queue handoff grace')
   assert.match(agentsChatSrc, /queueHandoffActive=\{queueHandoffActive\}/, 'AgentsChat.tsx must pass queueHandoffActive to ConversationView')
   assert.match(agentsChatSrc, /computeMatchedPendingIds\(/, 'AgentsChat.tsx must synchronously dedupe shownSent during render')
+  assert.match(agentsChatSrc, /claimQueuedCarryEntries\(/, 'AgentsChat.tsx must claim dequeued carry entries before pairSent')
+  assert.match(agentsChatSrc, /appendQueuedCarry\(/, 'AgentsChat.tsx must record queue-consumed sends into queuedCarry')
+  assert.match(agentsChatSrc, /queuedCarryBy/, 'AgentsChat.tsx must persist queuedCarry per agent key')
   assert.match(agentsChatSrc, /buildEntriesWithArriving\(/, 'AgentsChat.tsx must build displayEntries with arriving placeholders')
   assert.match(agentsChatSrc, /buildArrivingKeyUpgradeMap\(/, 'AgentsChat.tsx must map tmux key upgrades synchronously')
   assert.match(agentsChatSrc, /visibleArrivingBanners\(arriving\)/, 'AgentsChat.tsx must render arriving banners only when late')
