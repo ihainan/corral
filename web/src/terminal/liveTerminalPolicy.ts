@@ -61,6 +61,22 @@ export type ComposerBlockKey =
   | 'agents.blocked.authRequired'
   | 'agents.blocked.unsent'
 
+export type DismissedBlockerActionKey =
+  | 'agents.blockedAction.trust'
+  | 'agents.blockedAction.auth'
+  | 'agents.blockedAction.mainView'
+  | 'agents.blockedAction.draft'
+  | 'convo.pending.viewLive'
+
+export interface BlockedBannerActions {
+  showCloseMenu: boolean
+  dismissedAction: {
+    labelKey: DismissedBlockerActionKey
+    targetMode: 'draft_card' | 'terminal'
+  } | null
+  reloginInlineAction: boolean
+}
+
 export interface ScreenBlocker {
   code: string
   draft?: string
@@ -98,6 +114,66 @@ export interface BlockerObservation {
 
 export const liveFor = (agent?: string): boolean =>
   (agent ?? 'claude') === 'claude' || agent === 'opencode' || agent === 'codex' || agent === 'agy'
+
+// Backend /conversation/close-dialog currently supports Claude Code panes only.
+export const supportsCloseDialog = (agent?: string): boolean => (agent ?? 'claude') === 'claude'
+
+export function dismissedBlockerActionKey(
+  blocker: Pick<TerminalBlockerState, 'reason' | 'draft' | 'digest'>,
+): DismissedBlockerActionKey {
+  switch (blocker.reason) {
+    case 'workspace_trust':
+      return 'agents.blockedAction.trust'
+    case 'auth_required':
+      return 'agents.blockedAction.auth'
+    case 'subagent_view':
+    case 'other_view':
+      return 'agents.blockedAction.mainView'
+    case 'box_draft':
+    case 'draft':
+      return blocker.draft?.trim() && blocker.digest ? 'agents.blockedAction.draft' : 'convo.pending.viewLive'
+    default:
+      return 'convo.pending.viewLive'
+  }
+}
+
+/**
+ * Resolves structured quick-action buttons for the composer blocked banner
+ * without fragile comparisons against translated strings.
+ */
+export function resolveBlockedBannerActions(input: {
+  reasonCode?: string
+  activeBlocker?: TerminalBlockerState | null
+  agent?: string
+  waitKind?: string
+  canInlineLive?: boolean
+}): BlockedBannerActions {
+  const { reasonCode, activeBlocker, agent, waitKind, canInlineLive } = input
+  const isDialogOrPicker =
+    reasonCode === 'dialog_open' ||
+    (reasonCode === 'blocker' && activeBlocker?.reason === 'picker')
+  const showCloseMenu = isDialogOrPicker && supportsCloseDialog(agent)
+
+  let dismissedAction: BlockedBannerActions['dismissedAction'] = null
+  if (reasonCode === 'blocker' && activeBlocker?.mode === 'dismissed') {
+    const useDraftCard =
+      (activeBlocker.reason === 'box_draft' || activeBlocker.reason === 'draft') &&
+      !!activeBlocker.draft?.trim() &&
+      !!activeBlocker.digest
+    dismissedAction = {
+      labelKey: dismissedBlockerActionKey(activeBlocker),
+      targetMode: useDraftCard ? 'draft_card' : 'terminal',
+    }
+  }
+
+  const reloginInlineAction =
+    !dismissedAction &&
+    reasonCode === 'blocked_terminal' &&
+    waitKind === 'relogin' &&
+    !!canInlineLive
+
+  return { showCloseMenu, dismissedAction, reloginInlineAction }
+}
 
 export const CONFIRMED_LIVE_CODES: ReadonlySet<string> = new Set<LiveReason>([
   'agent_waiting',

@@ -84,7 +84,7 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice } from '../terminal/sentSeen'
+import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage, sameSubmissionMessage } from '../terminal/sentSeen'
 import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
@@ -156,12 +156,22 @@ import {
   liveTerminalNoteKey,
   normalizeLiveReason,
   reduceBlockerOnScreen,
+  resolveBlockedBannerActions,
   sameBlockerReason,
   shouldClearLiveTerminal,
   type BlockerObservation,
   type ScreenBlocker,
   type TerminalBlockerState,
 } from '../terminal/liveTerminalPolicy'
+import {
+  canAutoContinueInitialSession,
+  canWithdrawStuckDraft,
+  classifyWithdrawDraftErrorCode,
+  isStuckSendErrorCode,
+  shouldHydrateInitialSessionBind,
+  validateInitialSessionRebind,
+  type WithdrawDraftResult,
+} from '../terminal/uxStep2Actions'
 import { agentKey, buildAgentAddress, hasPendingTmuxServerIdentity, legacySessionWhich, normalizeMuxSessionName, parseStableSessionIdentity, resolveAgentDeepLink, sessionGroupKey, sessionMatchesStableIdentity, sessionMuxKind, sessionOptionLabel, sessionOptionParts, sessionWhich, type MuxKind } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
 import { adoptsTab, nextViewIdentity, type ViewIdentity } from '../terminal/convoCarry'
@@ -5329,6 +5339,27 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const [answered, setAnswered] = useState(false)
   const [answeredGrace, setAnsweredGrace] = useState<PostAnswerGraceSnapshot | null>(null)
   const bindKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${convo.bind.session}` : ''
+  const liveSendCtxRef = useRef({
+    sid,
+    hostId: cur.s.host_id,
+    terminalId: cur.row?.a.terminal_id,
+    bind: convo.bind,
+    gen: convo.gen,
+    entries: convo.entries,
+  })
+  liveSendCtxRef.current = {
+    sid,
+    hostId: cur.s.host_id,
+    terminalId: cur.row?.a.terminal_id,
+    bind: convo.bind,
+    gen: convo.gen,
+    entries: convo.entries,
+  }
+  const initialBindWaitersRef = useRef<Set<() => void>>(new Set())
+  useEffect(() => {
+    if (initialBindWaitersRef.current.size === 0) return
+    for (const fn of [...initialBindWaitersRef.current]) fn()
+  }, [sid, cur.s.host_id, cur.row?.a.terminal_id, convo.bind, convo.gen])
   // (A Codex's first message goes before its session is known: sent to the
   // zero one, it is of the session the same process then has.)
   const zeroKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${NO_SESSION}` : ''
@@ -5601,6 +5632,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     // tick; pressed again only once that read had time to come.)
     const settle = () => setTimeout(() => {
       convo.refresh()
+      checkBlockerNow.current?.()
       setTimeout(() => setShutting(false), 1500)
     }, 700)
     api('POST', `/api/sessions/${sid}/conversation/close-dialog`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
@@ -6031,6 +6063,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       nowMs: Date.now(),
       agentKind: convo.bind?.agent ?? (agy ? 'agy' : undefined),
       agentStatus: agent?.status,
+      isSameMessage: (s, p) => (s.hasMixedImageSources ? sameSubmissionMessage(s, p.text) : sameMessage(s.text, p.text, s.imagePaths)),
       resolveMerged: (waiting, paired, gone) => matchMergedSent(waiting, paired, gone),
     })
     for (const ck of res.claimedUsedKeys) u.add(ck)
@@ -7328,11 +7361,37 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bound, convo.bind?.session, rowSessionId])
+  // UX-2: preemptively hydrate real session IDs via a debounced silent refresh
+  // whenever the sidebar/snapshot row already reports a real session while the
+  // open conversation bind is still empty or NO_SESSION for the same pane.
+  const hydratedInitialRef = useRef('')
+  useEffect(() => {
+    if (
+      !shouldHydrateInitialSessionBind({
+        active,
+        switching: !alive.current,
+        rowSession: rowSessionId,
+        rowPane: row && !row.lost ? row.a.pane_id : undefined,
+        curPane: cur.pane,
+        bind: convo.bind,
+      })
+    ) {
+      return
+    }
+    const hydrateKey = `${cur.key}:${rowSessionId}`
+    if (hydratedInitialRef.current === hydrateKey) return
+    const timer = window.setTimeout(() => {
+      if (!alive.current) return
+      hydratedInitialRef.current = hydrateKey
+      convo.refresh()
+    }, 120)
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, cur.key, cur.pane, convo.bind?.pane, convo.bind?.pid, convo.bind?.start, convo.bind?.session, rowSessionId, row?.lost, row?.a.pane_id])
   // Why it cannot send now, if it cannot.
   // (Waiting for an answer, a message's Enter could take an option of its
   // question, or of a permission it asks: the answer first.)
   const activeBlockerKey = activeBlocker ? composerBlockKey(activeBlocker.reason) : null
-  const blockerMsg = activeBlockerKey ? t(activeBlockerKey) : null
   const hostReconnecting = latestSession.state === 'reconnecting'
   const unboundKey = composerUnboundCopyKey(convo.status, convo.reason, agent)
   const composerBlock = resolveComposerBlockState({
@@ -7382,6 +7441,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   const blockedIgnoreDraft = composerBlockIgnoreDraft.key
     ? t(composerBlockIgnoreDraft.key, composerBlockIgnoreDraft.params)
     : null
+  const blockedBannerActions = resolveBlockedBannerActions({
+    reasonCode: composerBlock.reasonCode,
+    activeBlocker,
+    agent: convo.bind?.agent ?? agent?.program,
+    waitKind: rowWaitKind || convo.waitingFor,
+    canInlineLive: liveFor(convo.bind?.agent) && !!convo.bind,
+  })
   const composerDisabled = composerBlock.disabled
   // Send and stop are one button while it works: send with something to
   // send, else stop. Not stop for a moment after a send, though: the box
@@ -7427,6 +7493,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       putBackOnFail?: boolean
       expectedIdentity?: BroadcastTargetIdentity
       ignoreClearedDraftBlocker?: boolean
+      _autoContinued?: boolean
     },
   ): Promise<ConversationSendOutcome> => {
     const fromComposer = !!opts?.fromComposer
@@ -7620,221 +7687,318 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       }
     }
 
-    return postConversationSend({
-      sessionId: sid,
-      bind: b,
-      text,
-      queue,
-      queueIfBusy: opts?.queueIfBusy,
-      timeoutMs: SEND_MS,
-    })
-      .then((r): Promise<ConversationSendOutcome> | ConversationSendOutcome => {
-        if (authGen() !== account) {
-          drop()
-          return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
+    const origSessionId = sid
+    const origHostId = cur.s.host_id
+    const origTerminalId = cur.row?.a.terminal_id
+    const waitForInitialSessionRebind = (origBind: ConvoBind): Promise<{ bind: ConvoBind; gen: number; entries: ConvoEntry[] } | null> =>
+      new Promise((resolve) => {
+        let settled = false
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const finish = (val: { bind: ConvoBind; gen: number; entries: ConvoEntry[] } | null) => {
+          if (settled) return
+          settled = true
+          initialBindWaitersRef.current.delete(check)
+          if (timer !== undefined) clearTimeout(timer)
+          resolve(val)
         }
-        // (The same words were in its box already — put back there by a stop: Enter only.)
-        if (r?.in_box) toast(t('convo.inBoxSent'))
-        recentInterruptRef.current = null
-        setRecentInterrupt(null)
-        // (Queued: said so once it is — Tab pressed — not before: review q-2.)
-        const codexQueued = b.agent === 'codex' && (!!queue || !!r?.queued)
-        const isSteering = isWorkingNow && !codexQueued && (b.agent === 'codex' ? true : !!queue)
-        const isQueuedAfter = isWorkingNow && !codexQueued && !isSteering
-        mark({
-          state: 'waiting',
-          ...(codexQueued ? { queued: true } : {}),
-          ...(isQueuedAfter ? { queuedAfterTurn: true } : {}),
-          ...(isSteering ? { steeringTurn: true } : {}),
+        const check = () => {
+          const snap = liveSendCtxRef.current
+          if (!alive.current || authGen() !== account) {
+            finish(null)
+            return
+          }
+          if (snap.sid !== origSessionId || snap.hostId !== origHostId || (origTerminalId && snap.terminalId !== origTerminalId)) {
+            finish(null)
+            return
+          }
+          if (
+            snap.bind &&
+            validateInitialSessionRebind({
+              alive: alive.current,
+              accountMatched: authGen() === account,
+              origSessionId,
+              curSessionId: snap.sid,
+              origHostId,
+              curHostId: snap.hostId,
+              origTerminalId,
+              curTerminalId: snap.terminalId,
+              origBind,
+              nextBind: snap.bind,
+            })
+          ) {
+            finish({ bind: snap.bind, gen: snap.gen, entries: snap.entries })
+          }
+        }
+        initialBindWaitersRef.current.add(check)
+        timer = setTimeout(() => finish(null), 1500)
+        convo.refresh(() => {
+          if (!settled) setTimeout(check, 0)
         })
-        convo.refresh() // (it is in its log already: read now, not at the next tick)
-        if (isFirstMessage) {
-          clearTimeout(firstMsgRefreshTimerRef.current)
-          firstMsgRefreshTimerRef.current = setTimeout(() => {
-            if (alive.current && authGen() === account && bindKeyNow.current === sentBind) {
-              convo.refresh()
-            }
-          }, 650)
-        }
-        agySlashProbeRef.current?.cancel()
-        agySlashProbeRef.current = null
-        if (b.agent === 'agy' && isCommand(text)) {
-          // Antigravity interactive slash commands (/usage, /tasks, /rewind, /resume, /model)
-          // open a terminal picker without writing a new JSONL line; probe panel-screen
-          // shortly after send succeeds so the inline PanelWindow pops open right away.
-          dismissedLiveRef.current.delete(sentBind)
-          const probeDelays = [300, 950]
-          const probeStart = Date.now()
-          let cancelled = false
-          let timer: ReturnType<typeof setTimeout> | undefined
-          let ctl: AbortController | null = null
-          const cancel = () => {
-            cancelled = true
-            if (timer !== undefined) clearTimeout(timer)
-            timer = undefined
-            ctl?.abort()
-            ctl = null
+        check()
+      })
+
+    const attemptSend = (b: ConvoBind, sentBind: string, autoContinued: boolean): Promise<ConversationSendOutcome> =>
+      postConversationSend({
+        sessionId: sid,
+        bind: b,
+        text,
+        queue,
+        queueIfBusy: opts?.queueIfBusy,
+        timeoutMs: SEND_MS,
+      })
+        .then((r): Promise<ConversationSendOutcome> | ConversationSendOutcome => {
+          if (authGen() !== account) {
+            drop()
+            return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
           }
-          const probe = { cancel }
-          agySlashProbeRef.current = probe
-          const runProbe = (attempt: number) => {
-            if (cancelled || !alive.current) return
-            const wait = Math.max(0, probeDelays[attempt] - (Date.now() - probeStart))
-            timer = setTimeout(() => {
+          // (The same words were in its box already — put back there by a stop: Enter only.)
+          if (r?.in_box) toast(t('convo.inBoxSent'))
+          recentInterruptRef.current = null
+          setRecentInterrupt(null)
+          // (Queued: said so once it is — Tab pressed — not before: review q-2.)
+          const codexQueued = b.agent === 'codex' && (!!queue || !!r?.queued)
+          const isSteering = isWorkingNow && !codexQueued && (b.agent === 'codex' ? true : !!queue)
+          const isQueuedAfter = isWorkingNow && !codexQueued && !isSteering
+          mark({
+            state: 'waiting',
+            ...(codexQueued ? { queued: true } : {}),
+            ...(isQueuedAfter ? { queuedAfterTurn: true } : {}),
+            ...(isSteering ? { steeringTurn: true } : {}),
+          })
+          convo.refresh() // (it is in its log already: read now, not at the next tick)
+          if (isFirstMessage) {
+            clearTimeout(firstMsgRefreshTimerRef.current)
+            firstMsgRefreshTimerRef.current = setTimeout(() => {
+              if (alive.current && authGen() === account && bindKeyNow.current === sentBind) {
+                convo.refresh()
+              }
+            }, 650)
+          }
+          agySlashProbeRef.current?.cancel()
+          agySlashProbeRef.current = null
+          if (b.agent === 'agy' && isCommand(text)) {
+            // Antigravity interactive slash commands (/usage, /tasks, /rewind, /resume, /model)
+            // open a terminal picker without writing a new JSONL line; probe panel-screen
+            // shortly after send succeeds so the inline PanelWindow pops open right away.
+            dismissedLiveRef.current.delete(sentBind)
+            const probeDelays = [300, 950]
+            const probeStart = Date.now()
+            let cancelled = false
+            let timer: ReturnType<typeof setTimeout> | undefined
+            let ctl: AbortController | null = null
+            const cancel = () => {
+              cancelled = true
+              if (timer !== undefined) clearTimeout(timer)
               timer = undefined
-              if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
-              if (liveUiNow.current.panelOpen || liveUiNow.current.waits || activeBlockerNow.current) return
-              const nextCtl = new AbortController()
-              ctl = nextCtl
-              void api<{ blocker?: ScreenBlocker }>(
-                'POST',
-                `/api/sessions/${sid}/conversation/panel-screen`,
-                { pane: b.pane, pid: b.pid, start: b.start, session: b.session },
-                { timeoutMs: 8000, signal: nextCtl.signal },
-              ).then(
-                (res) => {
-                  if (ctl === nextCtl) ctl = null
-                  if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
-                  if (res?.blocker?.code) {
-                    if (!liveUiNow.current.panelOpen && !liveUiNow.current.waits && !activeBlockerNow.current) {
-                      applyLive(res.blocker.code, b.agent, res.blocker)
+              ctl?.abort()
+              ctl = null
+            }
+            const probe = { cancel }
+            agySlashProbeRef.current = probe
+            const runProbe = (attempt: number) => {
+              if (cancelled || !alive.current) return
+              const wait = Math.max(0, probeDelays[attempt] - (Date.now() - probeStart))
+              timer = setTimeout(() => {
+                timer = undefined
+                if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+                if (liveUiNow.current.panelOpen || liveUiNow.current.waits || activeBlockerNow.current) return
+                const nextCtl = new AbortController()
+                ctl = nextCtl
+                void api<{ blocker?: ScreenBlocker }>(
+                  'POST',
+                  `/api/sessions/${sid}/conversation/panel-screen`,
+                  { pane: b.pane, pid: b.pid, start: b.start, session: b.session },
+                  { timeoutMs: 8000, signal: nextCtl.signal },
+                ).then(
+                  (res) => {
+                    if (ctl === nextCtl) ctl = null
+                    if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+                    if (res?.blocker?.code) {
+                      if (!liveUiNow.current.panelOpen && !liveUiNow.current.waits && !activeBlockerNow.current) {
+                        applyLive(res.blocker.code, b.agent, res.blocker)
+                      }
+                      if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                      return
                     }
-                    if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
-                    return
-                  }
-                  if (attempt + 1 < probeDelays.length) runProbe(attempt + 1)
-                  else if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
-                },
-                () => {
-                  if (ctl === nextCtl) ctl = null
-                  if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
-                  if (attempt + 1 < probeDelays.length) runProbe(attempt + 1)
-                  else if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
-                },
-              )
-            }, wait)
+                    if (attempt + 1 < probeDelays.length) runProbe(attempt + 1)
+                    else if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                  },
+                  () => {
+                    if (ctl === nextCtl) ctl = null
+                    if (cancelled || !alive.current || authGen() !== account || bindKeyNow.current !== sentBind) return
+                    if (attempt + 1 < probeDelays.length) runProbe(attempt + 1)
+                    else if (agySlashProbeRef.current === probe) agySlashProbeRef.current = null
+                  },
+                )
+              }, wait)
+            }
+            runProbe(0)
           }
-          runProbe(0)
-        }
-        const outcome: ConversationSendOutcome = {
-          ok: true,
-          status: b.agent === 'codex' ? (codexQueued ? 'queued' : 'sent') : isWorkingNow ? 'queued' : 'sent',
-          inBox: r?.in_box,
-        }
-        // Claude Code "send now" with text: only after the message is confirmed
-        // queued in Claude Code do we trigger Ctrl+X Ctrl+S to interrupt the step
-        // and deliver it immediately. Errors here never put back the sent draft.
-        if (queue && (b.agent ?? 'claude') === 'claude') {
-          const n = ++saidN.current
-          const bind = bindKey
-          setSaid({ what: 'now', text: t('convo.sendingNow'), busy: true, n, bind })
-          const settle = (msg: string) => setSaid((cur) => (cur?.n === n ? { what: 'now', text: msg, busy: false, n, bind } : cur))
-          return api('POST', `/api/sessions/${sid}/conversation/send-now`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
-            .then(() => {
-              if (authGen() !== account) return outcome
-              settle(t('convo.sentNow'))
-              convo.refresh()
-              return outcome
+          const outcome: ConversationSendOutcome = {
+            ok: true,
+            status: b.agent === 'codex' ? (codexQueued ? 'queued' : 'sent') : isWorkingNow ? 'queued' : 'sent',
+            inBox: r?.in_box,
+          }
+          // Claude Code "send now" with text: only after the message is confirmed
+          // queued in Claude Code do we trigger Ctrl+X Ctrl+S to interrupt the step
+          // and deliver it immediately. Errors here never put back the sent draft.
+          if (queue && (b.agent ?? 'claude') === 'claude') {
+            const n = ++saidN.current
+            const bind = sentBind
+            setSaid({ what: 'now', text: t('convo.sendingNow'), busy: true, n, bind })
+            const settle = (msg: string) => setSaid((cur) => (cur?.n === n ? { what: 'now', text: msg, busy: false, n, bind } : cur))
+            return api('POST', `/api/sessions/${sid}/conversation/send-now`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
+              .then(() => {
+                if (authGen() !== account) return outcome
+                settle(t('convo.sentNow'))
+                convo.refresh()
+                return outcome
+              })
+              .catch((e) => {
+                if (authGen() !== account) return outcome
+                const msg = refusal(e)
+                settle(msg)
+                toast(msg, true)
+                return outcome
+              })
+          }
+          return outcome
+        })
+        .catch(async (e): Promise<ConversationSendOutcome> => {
+          if (authGen() !== account) {
+            drop()
+            return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
+          }
+          // UX-2: controlled single auto-continue when the exact same process
+          // bound on NO_SESSION just initialized its first 0-turn session.
+          if (
+            e instanceof ApiError &&
+            canAutoContinueInitialSession({
+              code: e.code,
+              extraReason: e.extra?.reason,
+              isBroadcast: !!expectedIdentity,
+              isSlashCommand: isCommand(text),
+              isImmediate: !!(queue && b.agent === 'agy'),
+              alreadyAutoContinued: autoContinued,
+              origBind: b,
             })
-            .catch((e) => {
-              if (authGen() !== account) return outcome
-              const msg = refusal(e)
-              settle(msg)
-              toast(msg, true)
-              return outcome
-            })
-        }
-        return outcome
-      })
-      .catch((e): ConversationSendOutcome => {
-        if (authGen() !== account) {
+          ) {
+            const rebound = await waitForInitialSessionRebind(b)
+            if (
+              rebound &&
+              validateInitialSessionRebind({
+                alive: alive.current,
+                accountMatched: authGen() === account,
+                origSessionId,
+                curSessionId: liveSendCtxRef.current.sid,
+                origHostId,
+                curHostId: liveSendCtxRef.current.hostId,
+                origTerminalId,
+                curTerminalId: liveSendCtxRef.current.terminalId,
+                origBind: b,
+                nextBind: rebound.bind,
+              })
+            ) {
+              const nextBindKey = `${rebound.bind.pane} ${rebound.bind.pid} ${rebound.bind.start} ${rebound.bind.session}`
+              const nextLast = rebound.entries.length ? rebound.entries[rebound.entries.length - 1] : undefined
+              mark({
+                bind: nextBindKey,
+                gen: rebound.gen,
+                after: nextLast ? nextLast.seq : 0,
+                afterTs: nextLast?.ts,
+              })
+              return attemptSend(rebound.bind, nextBindKey, true)
+            }
+            drop()
+            putBack()
+            const msg = t('agents.initialSessionRetry')
+            reportSendError(sentBind, msg)
+            return { ok: false, status: 'rejected', error: msg }
+          }
+          const liveRes = e instanceof ApiError ? applyLive(e.code, b.agent, e.extra) : undefined
+          const liveHint =
+            liveRes?.action ??
+            (e instanceof ApiError && needsTerminalActionOnSendError(e.code)
+              ? { label: t('convo.showTerminal'), run: openTerminal }
+              : undefined)
+          // Whether it went is not known (the gateway lost the host on the way,
+          // or the answer was lost on its way here): it is looked for as one
+          // sent, the draft staying until it is seen.
+          if (e instanceof ApiError && (e.code === 'typed_not_sent' || e.code === 'typed_other_view' || e.code === 'typed_check_failed' || e.code === 'enter_not_taken')) {
+            // UX-5: typed_not_sent / enter_not_taken transition immediately to
+            // 'stuck' with in-page Submit now / Withdraw to input box actions
+            // (preserving `was` without duplicating draft back into composer).
+            const msg =
+              e.code === 'typed_not_sent'
+                ? t('agents.typedNotSent')
+                : e.code === 'enter_not_taken'
+                  ? t('agents.enterNotTaken')
+                  : e.code === 'typed_check_failed'
+                    ? t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
+                    : t('convo.err.typedOtherView')
+            reportSendError(sentBind, msg, liveHint)
+            mark({ state: isStuckSendErrorCode(e.code) ? 'stuck' : 'waiting', was })
+            return { ok: false, status: 'rejected', error: msg, uncertain: true }
+          }
+          if (isCorraldUnknownResult(e)) {
+            // Helper daemon write result unconfirmed (409 corrald_unknown_result):
+            // do not auto-resend; show warning right below the message in the thread.
+            mark({ state: 'waiting', unknownResult: true })
+            return { ok: false, status: 'rejected', error: t('convo.pending.unknownResult'), uncertain: true }
+          }
+          if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
+            // (It is looked for as one sent; the draft comes back until it is seen.)
+            const msg = t('agents.sendUnknown')
+            reportSendError(sentBind, msg, liveHint)
+            putBack()
+            mark({ state: 'waiting', was })
+            return { ok: false, status: 'rejected', error: msg, uncertain: true }
+          }
           drop()
-          return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
-        }
-        const liveRes = e instanceof ApiError ? applyLive(e.code, b.agent, e.extra) : undefined
-        const liveHint =
-          liveRes?.action ??
-          (e instanceof ApiError && needsTerminalActionOnSendError(e.code)
-            ? { label: t('convo.showTerminal'), run: openTerminal }
-            : undefined)
-        // Whether it went is not known (the gateway lost the host on the way,
-        // or the answer was lost on its way here): it is looked for as one
-        // sent, the draft staying until it is seen.
-        if (e instanceof ApiError && (e.code === 'typed_not_sent' || e.code === 'typed_other_view' || e.code === 'typed_check_failed' || e.code === 'enter_not_taken')) {
-          // (In its input, not sent: it came to ask first, the terminal went
-          // to another view before Enter, or the agent could not be verified
-          // before submitting. Not typed again from here — sent again, it would
-          // be there twice: check in the terminal. Looked for as one sent meanwhile.)
-          const msg =
-            e.code === 'typed_not_sent'
-              ? t('agents.typedNotSent')
-              : e.code === 'enter_not_taken'
-                ? t('agents.enterNotTaken')
-                : e.code === 'typed_check_failed'
-                  ? t(e.extra.stage === 'after_enter' ? 'error.typed_check_failed_after_enter' : 'error.typed_check_failed')
-                  : t('convo.err.typedOtherView')
-          reportSendError(sentBind, msg, liveHint)
-          mark({ state: 'waiting', was })
-          return { ok: false, status: 'rejected', error: msg, uncertain: true }
-        }
-        if (isCorraldUnknownResult(e)) {
-          // Helper daemon write result unconfirmed (409 corrald_unknown_result):
-          // do not auto-resend; show warning right below the message in the thread.
-          mark({ state: 'waiting', unknownResult: true })
-          return { ok: false, status: 'rejected', error: t('convo.pending.unknownResult'), uncertain: true }
-        }
-        if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
-          // (It is looked for as one sent; the draft comes back until it is seen.)
-          const msg = t('agents.sendUnknown')
-          reportSendError(sentBind, msg, liveHint)
-          putBack()
-          mark({ state: 'waiting', was })
-          return { ok: false, status: 'rejected', error: msg, uncertain: true }
-        }
-        drop()
-        putBack() // (it never went: what was typed comes back, to be sent again)
-        if (liveRes?.decision === 'draft_card') {
-          return { ok: false, status: 'rejected', error: refusal(e, false) }
-        }
-        // (A Codex read with no log, which has begun one since — its first
-        // message: not typed to the one it began, which the page has not
-        // read yet; read now, to be sent again there.)
-        if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
-          const reqId = ++begunRefreshN.current
-          const req: BegunRefreshState = { bind: sentBind, since: document.hidden ? null : Date.now(), id: reqId }
-          setBegunRefresh(req)
-          convo.refresh(() => setBegunRefresh((cur) => (cur?.id === reqId ? null : cur)))
-          const msg = t('agents.codexBegun')
-          reportSendError(sentBind, msg)
-          return { ok: false, status: 'rejected', error: msg }
-        }
-        // (Words typed in its terminal input: not sent onto them — what to do, said.)
-        if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
-          const msg = t('agents.codexDraft')
-          reportSendError(sentBind, msg, liveHint)
-          return { ok: false, status: 'rejected', error: msg }
-        }
-        // (Another agent in the pane now: the page reads it at once — the
-        // gateway looks again for it — to be seen before sending there.)
-        if (e instanceof ApiError && e.code === 'agent_changed') {
-          convo.refresh()
-          if (expectedIdentity) {
-            return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+          putBack() // (it never went: what was typed comes back, to be sent again)
+          if (liveRes?.decision === 'draft_card') {
+            return { ok: false, status: 'rejected', error: refusal(e, false) }
           }
-          const msg = t('agents.changedRefresh')
-          reportSendError(sentBind, msg)
+          // (A Codex read with no log, which has begun one since — its first
+          // message: not typed to the one it began, which the page has not
+          // read yet; read now, to be sent again there.)
+          if (e instanceof ApiError && e.code === 'agent_changed' && (b.agent === 'codex' || b.agent === 'agy') && b.session === NO_SESSION) {
+            const reqId = ++begunRefreshN.current
+            const req: BegunRefreshState = { bind: sentBind, since: document.hidden ? null : Date.now(), id: reqId }
+            setBegunRefresh(req)
+            convo.refresh(() => setBegunRefresh((cur) => (cur?.id === reqId ? null : cur)))
+            const msg = t('agents.codexBegun')
+            reportSendError(sentBind, msg)
+            return { ok: false, status: 'rejected', error: msg }
+          }
+          // (Words typed in its terminal input: not sent onto them — what to do, said.)
+          if (e instanceof ApiError && e.code === 'draft' && (b.agent === 'codex' || b.agent === 'agy' || b.agent === 'devin')) {
+            const msg = t('agents.codexDraft')
+            reportSendError(sentBind, msg, liveHint)
+            return { ok: false, status: 'rejected', error: msg }
+          }
+          // (Another agent in the pane now: the page reads it at once — the
+          // gateway looks again for it — to be seen before sending there.)
+          if (e instanceof ApiError && e.code === 'agent_changed') {
+            convo.refresh()
+            if (expectedIdentity) {
+              return { ok: false, status: 'skipped', error: t('broadcast.skippedAgentChanged') }
+            }
+            const msg = t('agents.changedRefresh')
+            reportSendError(sentBind, msg)
+            return { ok: false, status: 'rejected', error: msg }
+          }
+          const msg = refusal(e, false)
+          reportSendError(sentBind, msg, liveHint)
           return { ok: false, status: 'rejected', error: msg }
-        }
-        const msg = refusal(e, false)
-        reportSendError(sentBind, msg, liveHint)
-        return { ok: false, status: 'rejected', error: msg }
-      })
-      .finally(() => {
-        setSending(false)
-        // (Back to the box only from it, and only if the focus went nowhere meanwhile.)
-        const at = document.activeElement
-        if (focused && (!at || at === document.body || at === field.current)) field.current?.focus() // (null once another agent is shown)
-      })
+        })
+
+    return attemptSend(b, sentBind, !!opts?._autoContinued).finally(() => {
+      setSending(false)
+      // (Back to the box only from it, and only if the focus went nowhere meanwhile.)
+      const at = document.activeElement
+      if (focused && (!at || at === document.body || at === field.current)) field.current?.focus() // (null once another agent is shown)
+    })
   }
   sendMessageRef.current = sendMessage
   const send = (queue?: true) => {
@@ -8011,24 +8175,26 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           <div className={'composer-blocked-bar is-' + (composerBlock.tone ?? 'waiting')} role="status" aria-live="polite">
             <span className={'composer-blocked-dot' + (composerBlock.tone === 'progress' ? ' is-pulse' : '')} aria-hidden="true" />
             <span className="composer-blocked-text">{blocked}</span>
-            {blocked === t('agents.dialogOpen') && (
+            {blockedBannerActions.showCloseMenu && (
               <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" disabled={shutting} onClick={closeDialog}>
-                {t('agents.closeDialog')}
+                {t('agents.closeMenu')}
               </button>
             )}
-            {blocked === blockerMsg && activeBlocker?.mode === 'dismissed' && (
+            {blockedBannerActions.dismissedAction && (
               <button
                 type="button"
                 className="btn btn-ghost btn-sm composer-blocked-act"
-                onClick={() =>
-                  setBlocker((cur) =>
-                    cur && cur.bind === bindKey
-                      ? { ...cur, mode: cur.draft && cur.digest && (cur.reason === 'box_draft' || cur.reason === 'draft') ? 'draft_card' : 'terminal' }
-                      : cur,
-                  )
-                }
+                onClick={() => {
+                  const targetMode = blockedBannerActions.dismissedAction!.targetMode
+                  setBlocker((cur) => (cur && cur.bind === bindKey ? { ...cur, mode: targetMode } : cur))
+                }}
               >
-                {t('convo.showTerminal')}
+                {t(blockedBannerActions.dismissedAction.labelKey)}
+              </button>
+            )}
+            {blockedBannerActions.reloginInlineAction && (
+              <button type="button" className="btn btn-ghost btn-sm composer-blocked-act" onClick={() => setLiveOf(bindKey)}>
+                {t('agents.blockedAction.auth')}
               </button>
             )}
             {composerBlock.showTerminalAction && !cur.s.standalone_exited && (
@@ -9149,6 +9315,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       // (Read now and a little later, as a send is: an answer quick enough
       // may come and go between two of herdr's words, none to wake a read.)
       setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
+      setBlocker((cur) =>
+        cur &&
+        cur.bind === bindKey &&
+        (cur.reason === 'typed_not_sent' || cur.reason === 'enter_not_taken' || cur.reason === 'box_draft' || cur.reason === 'draft')
+          ? null
+          : cur,
+      )
       convo.refresh()
       setTimeout(() => convo.refresh(), 1500)
       setTimeout(() => convo.refresh(), 4000)
@@ -9156,6 +9329,59 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     return r.pressed
   }
   const stableEnter = useCallback((id: number) => enterRef.current(id), [])
+
+  const withdrawDraftRef = useRef<(id: number) => Promise<WithdrawDraftResult>>(async () => 'failed')
+  withdrawDraftRef.current = async (id: number): Promise<WithdrawDraftResult> => {
+    const p = sent.find((q) => q.id === id)
+    if (!p) return 'gone'
+    const b = convo.bind
+    if (!b || !canWithdrawStuckDraft(b.agent, p)) return 'failed'
+    onInteract?.()
+    const account = authGen()
+    const targetBind = bindKey
+    const targetDraftKey = draftKey
+    const targetHostId = cur.s.host_id
+    try {
+      await api<{ ok?: boolean }>(
+        'POST',
+        `/api/sessions/${sid}/conversation/box-draft`,
+        { ...pressBody(), action: 'clear', expected_text: p.text },
+        { timeoutMs: PRESS_MS },
+      )
+    } catch (e) {
+      if (authGen() !== account) return 'failed'
+      return classifyWithdrawDraftErrorCode(e instanceof ApiError ? e.code : undefined)
+    }
+    if (authGen() !== account) return 'failed'
+    setSent((ps) => ps.filter((q) => q.id !== id))
+    setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
+    setBlocker((cur) =>
+      cur &&
+      cur.bind === targetBind &&
+      (cur.reason === 'typed_not_sent' || cur.reason === 'enter_not_taken' || cur.reason === 'box_draft' || cur.reason === 'draft')
+        ? null
+        : cur,
+    )
+    const raw =
+      p.shown && !unsendable(p.shown, targetHostId, ATTACH_LABEL, MAX_SEND_TEXT, true)
+        ? p.shown
+        : p.text
+    const liveDraft = getDraft(targetDraftKey)
+    const next = mergeResendDraft(liveDraft, raw, p.was)
+    keepDraft(targetDraftKey, next)
+    if (draftKeyNow.current === targetDraftKey) {
+      setHistoryDraft((prev) => (prev && prev.key === targetDraftKey && !prev.text.trim() ? null : prev))
+      requestAnimationFrame(() => {
+        const el = field.current
+        if (!el || draftKeyNow.current !== targetDraftKey) return
+        el.focus()
+        el.selectionStart = el.selectionEnd = next.length
+      })
+    }
+    convo.refresh()
+    return 'ok'
+  }
+  const stableWithdrawDraft = useCallback((id: number) => withdrawDraftRef.current(id), [])
 
   const pressRef = useRef(press)
   pressRef.current = press
@@ -9384,6 +9610,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onDismiss={stableDismiss}
       onResend={stableResend}
       onEnter={stableEnter}
+      onWithdrawDraft={convo.bind && canWithdrawStuckDraft(convo.bind.agent) ? stableWithdrawDraft : undefined}
       onShowTerminal={stableShowTerminal}
       onReturnFromTerminal={stableReturnFromTerminal}
       dockSink={dockSink}

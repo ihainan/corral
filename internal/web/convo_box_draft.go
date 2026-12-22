@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/sshx"
@@ -307,9 +308,10 @@ func inspectScreenBlockerWithCols(agent, ansiScreen string, waiting bool, paneCo
 }
 
 // boxDraftAction safely sends (Enter) or clears (Ctrl+C) an unsent terminal
-// draft after verifying the pane screen matches wantDigest both on the gateway
-// and atomically on the host before pressing any key.
-func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent string, pid, start int64, sid, action, wantDigest string, outcome, reason *string, release func()) {
+// draft after verifying the pane screen matches wantDigest (or exact
+// expectedText on clear) both on the gateway and atomically on the host before
+// pressing any key.
+func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent string, pid, start int64, sid, action, wantDigest, expectedText string, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var held sync.WaitGroup
@@ -368,7 +370,18 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			return
 		}
 		curDigest := boxDigest(plain)
-		if curDigest == "" || curDigest != wantDigest {
+		if action == "clear" && expectedText != "" {
+			if !claudeDraftMatchesExpected(plain, ls, expectedText) {
+				*outcome, *reason = "refused", "draft_modified"
+				extra := map[string]any{"draft": clip(strings.Join(ls, " "), 200)}
+				if curDigest != "" {
+					extra["digest"] = curDigest
+				}
+				writeErrorExtra(w, http.StatusConflict, "draft_modified", "the terminal input was modified; not cleared", extra)
+				return
+			}
+		}
+		if curDigest == "" || (wantDigest != "" && curDigest != wantDigest) {
 			*outcome, *reason = "refused", "screen_changed"
 			extra := map[string]any{"draft": clip(strings.Join(ls, " "), 200)}
 			if curDigest != "" {
@@ -387,12 +400,28 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 				writeError(w, http.StatusConflict, "draft_gone", "the terminal input box is already empty")
 				return
 			}
+			if action == "clear" && expectedText != "" && codexHasDraft(scr) {
+				*outcome, *reason = "refused", "draft_modified"
+				writeError(w, http.StatusConflict, "draft_modified", "the terminal input was modified or folded; not cleared")
+				return
+			}
 			*outcome, *reason = "refused", "screen_changed"
 			writeError(w, http.StatusConflict, "screen_changed", "the screen changed; look again before acting")
 			return
 		}
 		_, curDigest, _ := screenOf([]byte(plain))
-		if curDigest == "" || curDigest != wantDigest {
+		if action == "clear" && expectedText != "" {
+			if !codexDraftMatchesExpected(plain, d, expectedText) {
+				*outcome, *reason = "refused", "draft_modified"
+				extra := map[string]any{"draft": clip(d, 200)}
+				if curDigest != "" {
+					extra["digest"] = curDigest
+				}
+				writeErrorExtra(w, http.StatusConflict, "draft_modified", "the terminal input was modified; not cleared", extra)
+				return
+			}
+		}
+		if curDigest == "" || (wantDigest != "" && curDigest != wantDigest) {
 			*outcome, *reason = "refused", "screen_changed"
 			extra := map[string]any{"draft": clip(d, 200)}
 			if curDigest != "" {
@@ -428,13 +457,30 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 			writeError(w, http.StatusConflict, "screen_changed", "the terminal input box cannot be submitted from here; review it in the terminal")
 			return
 		}
+		curDigest := info.digest
+		if action == "clear" && expectedText != "" {
+			if !info.exactComplete() || info.hasAttachments || !agyDraftMatchesExactWithCols(info.rawDraftLines, expectedText, info.paneCols) {
+				*outcome, *reason = "refused", "draft_modified"
+				extra := map[string]any{}
+				if info.visibleDraft != "" {
+					clipped := clip(info.visibleDraft, 200)
+					extra["draft"] = clipped
+					extra["truncated"] = clipped != info.visibleDraft || !info.complete
+					extra["complete"] = info.exactComplete() && clipped == info.visibleDraft
+				}
+				if curDigest != "" {
+					extra["digest"] = curDigest
+				}
+				writeErrorExtra(w, http.StatusConflict, "draft_modified", "the terminal input was modified; not cleared", extra)
+				return
+			}
+		}
 		if action == "clear" && !info.complete {
 			*outcome, *reason = "refused", "screen_changed"
 			writeError(w, http.StatusConflict, "screen_changed", "the terminal input box has folded lines or attachments; clear it in the terminal")
 			return
 		}
-		curDigest := info.digest
-		if curDigest == "" || curDigest != wantDigest {
+		if curDigest == "" || (wantDigest != "" && curDigest != wantDigest) {
 			*outcome, *reason = "refused", "screen_changed"
 			extra := map[string]any{}
 			if info.visibleDraft != "" {
@@ -567,4 +613,49 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 	}
 	*outcome = "typed"
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": action})
+}
+
+func normDraftCompare(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || r == '\u00a0' }), " ")
+}
+
+// claudeDraftMatchesExpected verifies that Claude Code's visible input box
+// lines strictly match expectedText without folded pastes or extra attachments,
+// matching sentEnter's ownership standard (boxSame for plain text, plus
+// typedWhole when expectedText itself contains picture paths rendered as
+// "[Image #N]").
+func claudeDraftMatchesExpected(plain string, ls []string, expectedText string) bool {
+	if len(ls) == 0 || strings.TrimSpace(expectedText) == "" {
+		return false
+	}
+	joined := strings.Join(ls, " ")
+	if strings.Contains(joined, "[Pasted text #") {
+		return false
+	}
+	if boxSame(ls, expectedText) {
+		return true
+	}
+	return hasPicturePath(expectedText) && typedWhole(plain, expectedText)
+}
+
+// codexDraftMatchesExpected verifies that Codex's visible input box text
+// strictly matches expectedText without folded pastes or extra attachments,
+// matching sentEnter's codexTypedIn(whole=true) ownership standard while also
+// supporting short (< sentMark) plain messages.
+func codexDraftMatchesExpected(plain, draftText, expectedText string) bool {
+	if strings.TrimSpace(draftText) == "" || strings.TrimSpace(expectedText) == "" {
+		return false
+	}
+	if codexPasted.MatchString(squeeze(draftText)) {
+		return false
+	}
+	want := normDraftCompare(expectedText)
+	got := normDraftCompare(draftText)
+	if want == "" || got == "" {
+		return false
+	}
+	if got == want {
+		return true
+	}
+	return hasPicturePath(expectedText) && codexTypedIn(plain, expectedText, true)
 }

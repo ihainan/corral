@@ -8625,8 +8625,11 @@ type convoPressBody struct {
 	// (card: its key, and the card as the page shows it.)
 	Key  string     `json:"key"`
 	Card *convoCard `json:"card"`
-	// (box_draft: "send" or "clear", with the digest of the box/screen shown.)
-	Action string `json:"action"`
+	// (box_draft: "send" or "clear", with the digest of the box/screen shown;
+	// on "clear", optional expected_text verifies exact draft ownership before
+	// clearing so edited terminal drafts are never wiped.)
+	Action       string `json:"action"`
+	ExpectedText string `json:"expected_text,omitempty"`
 	// (sent_missing: how long ago it was sent (ms, by the page's clock),
 	// and "log" to look only in the subagents' logs for where it went,
 	// not at the screen.)
@@ -8650,29 +8653,162 @@ var (
 	sendCheckFailedRetryWindow = 2 * time.Second
 	sendCheckFailedNow         = time.Now
 	sendCheckFailedSleep       = gatedSleep
+
+	sendScreenChangedMaxRetries = 2
+	sendScreenChangedRetryDelay = 180 * time.Millisecond
+
+	initialSessionLogMaxBytes   = 256 << 10
+	initialSessionLogReaderMu   sync.RWMutex
+	initialSessionLogReaderHook func(ctx context.Context, sess *term.Session, agent, logPath string) ([]byte, bool)
+)
+
+const (
+	pressRetryNone          = 0
+	pressRetryCheckFailed   = 1
+	pressRetryScreenChanged = 2
 )
 
 // convoPressWithBody: a plain message that the host could not check (exit 24,
-// nothing written) is tried again from the start, every check made anew, at
-// most sendCheckFailedMaxRetries times within sendCheckFailedRetryWindow.
+// nothing written) or refused before typing due to a transient screen refresh
+// (exit 10 in pre_type/pre_submit with 0 keys sent) is tried again from the
+// start, every check made anew, within sendCheckFailedRetryWindow.
 func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
 	deadline := sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
 	tries := sendCheckFailedMaxRetries
-	if what != "send" || b.Queue || err != nil {
+	screenTries := sendScreenChangedMaxRetries
+	if what != "send" || b.Queue || b.Fill || err != nil {
 		tries = 0
+		screenTries = 0
 	}
-	for n := 0; s.convoPressAttempt(w, r, what, sess, b, err, sendAttempt{repeat: n > 0, last: n >= tries, deadline: deadline}); n++ {
+	checkN, screenN := 0, 0
+	for {
+		kind := s.convoPressAttempt(w, r, what, sess, b, err, sendAttempt{
+			repeat:     checkN+screenN > 0,
+			last:       checkN >= tries,
+			lastScreen: screenN >= screenTries,
+			deadline:   deadline,
+		})
+		switch kind {
+		case pressRetryCheckFailed:
+			checkN++
+		case pressRetryScreenChanged:
+			screenN++
+		default:
+			return
+		}
 	}
 }
 
 // sendAttempt: which try of a message this is (convoPressWithBody).
 type sendAttempt struct {
-	repeat   bool // (one was refused before this: what could not be read is no longer let pass)
-	last     bool
-	deadline time.Time
+	repeat     bool // (one was refused before this: what could not be read is no longer let pass)
+	last       bool
+	lastScreen bool
+	deadline   time.Time
 }
 
-func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error, try sendAttempt) (retry24 bool) {
+func isInitialNoSession(sid string) bool {
+	return sid == "" || sid == convoNoSession || sid == "NO_SESSION"
+}
+
+func initialSessionLogCommand(logPath string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = initialSessionLogMaxBytes
+	}
+	return "sh -c " + sshx.QuoteShell(`[ ! -L "$1" ] && [ -f "$1" ] && [ ! -L "${1%/*}" ] || exit 1; sz=$(wc -c < "$1" 2>/dev/null) || exit 1; [ "$sz" -le `+strconv.Itoa(maxBytes)+` ] || exit 2; cat -- "$1"`) + " corral " + sshx.QuoteShell(logPath)
+}
+
+func (s *Server) readInitialSessionLog(ctx context.Context, sess *term.Session, agent, logPath string) ([]byte, bool) {
+	initialSessionLogReaderMu.RLock()
+	hook := initialSessionLogReaderHook
+	initialSessionLogReaderMu.RUnlock()
+	if hook != nil {
+		return hook(ctx, sess, agent, logPath)
+	}
+	logPath = strings.TrimSpace(logPath)
+	if logPath == "" || sess == nil || sess.Client() == nil {
+		return nil, false
+	}
+	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	res, err := sshx.Exec(tctx, sess.Client(), initialSessionLogCommand(logPath, initialSessionLogMaxBytes), initialSessionLogMaxBytes+64, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	if err != nil {
+		return nil, false
+	}
+	return res.Out, true
+}
+
+// initialSessionLogHasZeroUserTurns reports whether raw log bytes represent a
+// brand-new initial session with 0 user/assistant/summary turns and 0 queued
+// messages. Any existing user turn (e.g. /resume of an older session or a
+// message already sent in the terminal) fails closed.
+func initialSessionLogHasZeroUserTurns(agent string, raw []byte) bool {
+	switch agent {
+	case "claude", "codex", "agy":
+	default:
+		return false
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return true
+	}
+	data := raw
+	if data[len(data)-1] != '\n' {
+		data = append(append([]byte(nil), data...), '\n')
+	}
+	p := convo.New(agent)
+	p.Feed(data)
+	if p.Trimmed() || len(p.Queued()) > 0 {
+		return false
+	}
+	for _, e := range p.Since(0) {
+		if e.Role == convo.RoleUser || e.Role == convo.RoleAssistant || e.Role == convo.RoleSummary {
+			return false
+		}
+	}
+	return true
+}
+
+// isInitialSessionCreated proves that a 409 agent_changed during what=="send"
+// occurred solely because the exact same running process (pid, start) bound on
+// NO_SESSION just initialized its first empty session (0 completed user turns),
+// never because of a process restart or /new / /resume onto a non-empty session.
+func (s *Server) isInitialSessionCreated(ctx context.Context, sess *term.Session, b convoPressBody, front *convoProc) bool {
+	if front == nil || !front.fg || front.agent == "pi" {
+		return false
+	}
+	if b.PID <= 0 || b.Start <= 0 || front.pid != b.PID || front.start != b.Start {
+		return false
+	}
+	if !isInitialNoSession(b.Session) {
+		return false
+	}
+	if front.sid == "" || isInitialNoSession(front.sid) || strings.TrimSpace(front.log) == "" {
+		return false
+	}
+	// Reject sessions whose recorded last write predates this process start
+	// (e.g. /resume of an older empty session file).
+	if front.started > 0 && front.wrote > 0 && front.wrote+5000 < front.started {
+		return false
+	}
+	raw, ok := s.readInitialSessionLog(ctx, sess, front.agent, front.log)
+	if !ok {
+		return false
+	}
+	return initialSessionLogHasZeroUserTurns(front.agent, raw)
+}
+
+func isPreTypeScreenChanged(what string, b convoPressBody, gate string, press []string, inBox, codexQueued bool, err error, meta *gatedRefusalMeta) bool {
+	if what != "send" || b.Fill || b.Queue || codexQueued || inBox || gate == "" || press != nil {
+		return false
+	}
+	if meta != nil && meta.KeysSent > 0 {
+		return false
+	}
+	stage := gatedErrorStage(err, meta)
+	return stage == "pre_type" || stage == "pre_submit"
+}
+
+func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error, try sendAttempt) (retryKind int) {
 	keys := convoKeys[what]
 	var text string
 	var textCode string
@@ -8705,10 +8841,23 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 			otherBad = true
 		}
 	}
+	expectedText := ""
 	if what == "box_draft" {
-		if b.Text != "" || (b.Action != "send" && b.Action != "clear") || !hexDigest.MatchString(b.Digest) {
+		if b.Text != "" || (b.Action != "send" && b.Action != "clear") {
+			otherBad = true
+		} else if b.Action == "clear" && b.ExpectedText != "" {
+			if b.Digest != "" && !hexDigest.MatchString(b.Digest) {
+				otherBad = true
+			} else {
+				expectedText, textCode = sendTextCheck(b.ExpectedText)
+				textOK = textCode == ""
+			}
+		} else if !hexDigest.MatchString(b.Digest) {
 			otherBad = true
 		}
+	}
+	if b.ExpectedText != "" && (what != "box_draft" || b.Action != "clear") {
+		otherBad = true
 	}
 	if b.Action != "" && what != "box_draft" {
 		otherBad = true
@@ -8781,7 +8930,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	replyAgentVersion := ""
 	var replyLogExpected *ReplyRefusalLogExpected
 	defer func() {
-		if retry24 {
+		if retryKind != pressRetryNone {
 			return
 		}
 		s.perfRecordPress(what, perfStart, outcome, reason, modelsFastKept, sess.HostID)
@@ -9279,6 +9428,12 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	}
 	if front == nil || front.pid != b.PID || front.start != b.Start || (front.sid != b.Session && !(lookOnly && front.sid == "")) {
 		reason = "agent_changed"
+		if what == "send" && s.isInitialSessionCreated(ctx, sess, b, front) {
+			writeErrorExtra(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent", map[string]any{
+				"reason": "initial_session_created",
+			})
+			return
+		}
 		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
 		return
 	}
@@ -9447,7 +9602,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		}
 		release := turn
 		turn = func() {}
-		s.boxDraftAction(w, ctx, sess, b.Pane, socket, front.agent, b.PID, b.Start, b.Session, b.Action, b.Digest, &outcome, &reason, release)
+		s.boxDraftAction(w, ctx, sess, b.Pane, socket, front.agent, b.PID, b.Start, b.Session, b.Action, b.Digest, expectedText, &outcome, &reason, release)
 		return
 	}
 	if what == "sent_missing" {
@@ -9526,7 +9681,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	var ended sync.WaitGroup
 	answerHeld = true
 	defer func() {
-		if retry24 {
+		if retryKind != pressRetryNone {
 			ended.Wait()
 			release()
 			unlockAnswer()
@@ -11199,7 +11354,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		if !try.last && gate != "" && press == nil && !codexQueued && front.agent != "opencode" &&
 			!sendCheckFailedNow().Add(sendCheckFailedRetryDelay).After(try.deadline) &&
 			sendCheckFailedSleep(r.Context(), sendCheckFailedRetryDelay) {
-			retry24 = true
+			retryKind = pressRetryCheckFailed
 			return
 		}
 		reason = "check_failed"
@@ -11245,6 +11400,12 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		writeError(w, http.StatusConflict, "draft", "its input changed since it was seen empty (words typed there?): nothing typed")
 		return
 	case errors.As(err, &exitErr) && exitErr.Status == 10:
+		if !try.lastScreen && isPreTypeScreenChanged(what, b, gate, press, inBox, codexQueued, err, refusalMeta) &&
+			!sendCheckFailedNow().Add(sendScreenChangedRetryDelay).After(try.deadline) &&
+			sendCheckFailedSleep(r.Context(), sendScreenChangedRetryDelay) {
+			retryKind = pressRetryScreenChanged
+			return
+		}
 		if what == "interrupt" && gate == "astop" {
 			reason = "dialog_open"
 			writeError(w, http.StatusConflict, "dialog_open", "a dialog or panel is open in the terminal: close it first")
@@ -11514,7 +11675,7 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		}
 		writeError(w, http.StatusBadGateway, "unknown", "it is not known whether the key arrived")
 	}
-	return false
+	return pressRetryNone
 }
 
 // GET /api/sessions/{id}/conversation/subagent?pane=&agent=<id>&gen=&rev=&older=
