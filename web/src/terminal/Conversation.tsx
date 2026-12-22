@@ -57,6 +57,7 @@ import { isPi, matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, convoNoneTitleKey, convoReadyEmptyCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
 import { shouldRenderPendingStreamForConvoNone, shouldTriggerReturnFromTerminal } from './uxStaleTransitions'
+import { shouldShowConvoQueue } from './uxQueueProvisional'
 import { diagIssueKey, diagReasonKey, hostDiagnosticsHref, type ConvoDiagHint } from './hostDiagnostics'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
@@ -663,6 +664,7 @@ export function ConversationView({
   onSendNow,
   sendNow,
   sendNowKey,
+  queueHandoffActive,
   mode,
   model,
   effort,
@@ -738,6 +740,7 @@ export function ConversationView({
   onSendNow?: () => void // (messages wait to be taken in: Claude Code's "send now")
   sendNow?: string // what became of the last "send now", to say
   sendNowKey?: string // active keyboard shortcut for "send now" (omitted on touch devices)
+  queueHandoffActive?: boolean // keeps non-agy <Queue> visible across brief working -> done/idle turn handoffs
   mode?: ModeSwitch // (its permission mode can be switched from here)
   more?: () => (MenuItem | null)[] // (a menu at the bar's end: what else is done with it)
   moreSub?: () => (MenuItem | null)[] // (infrequent items tucked into the "More" submenu)
@@ -4323,9 +4326,14 @@ export function ConversationView({
         const hasAgyNoLogQueue = isAgy && convo.status === 'none' && (convo.queued?.length ?? 0) > 0
         const showQueue =
           (convo.status === 'ready' || hasAgyNoLogQueue) &&
-          !!convo.queued &&
-          convo.queued.length > 0 &&
-          (isAgyPausedQueue || (agent?.status !== 'idle' && agent?.status !== 'done'))
+          shouldShowConvoQueue({
+            convoStatus: convo.status,
+            agentKind: convo.bind?.agent,
+            agentStatus: agent?.status,
+            agentExited: agent?.exited,
+            queuedCount: convo.queued?.length ?? 0,
+            queueHandoffActive,
+          })
         const showWaiting = !!(waits && !ask && convo.status === 'ready')
         const showWaitingChildren = waitingChildren.length > 0
         const hasScrollStrips = showTasks || showRunning || showQueue

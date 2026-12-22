@@ -1265,6 +1265,7 @@ export interface ArrivingAgentState<S extends ProvisionalSessionRef = Provisiona
   s: S
   pane: string
   key: string
+  startedAt?: number
   until: number
   late?: boolean
   openInSplit?: boolean
