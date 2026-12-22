@@ -105,6 +105,18 @@ import {
   shouldShowStartingCanvas,
   type PostAnswerGraceSnapshot,
 } from '../terminal/uxStaleTransitions'
+import {
+  advanceQueueHandoffState,
+  buildArrivingKeyUpgradeMap,
+  buildEntriesWithArriving,
+  computeMatchedPendingIds,
+  isQueueHandoffActive,
+  resolveEffectiveDisplayKey,
+  resolveEffectiveSplitKeys,
+  shouldShowConvoQueue,
+  visibleArrivingBanners,
+  type QueueHandoffState,
+} from '../terminal/uxQueueProvisional'
 
 // Tracks abnormal exits detected from conversation logs that the user has
 // already opened/viewed (keyed by agentKey -> exit signature), so switching
@@ -532,7 +544,7 @@ function readPick(fallback: Pick | null | 'last' = 'last', exitedEnabled = isExi
 
 // One entry of the list: a herdr agent, or a tmux session (whose agent is
 // whatever runs in it; only the one shown has a known state).
-type Entry = { key: string; s: SessionInfo; pane?: string; row?: AgentRow }
+type Entry = { key: string; s: SessionInfo; pane?: string; row?: AgentRow; provisional?: true }
 interface LiveAgentHandle {
   sendDirect: (
     rawText: string,
@@ -1747,12 +1759,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       forStarted: true,
     })
     const reqId = `${key}#${++arrivingSeq.current}`
+    const startedAt = Date.now()
     const nextArriving: ArrivingAgentState<SessionInfo> = {
       reqId,
       s,
       pane,
       key,
-      until: Date.now() + 30000,
+      startedAt,
+      until: startedAt + 30000,
       openInSplit: autoFocusAtStart ? openInSplit : false,
       parentKey: autoFocusAtStart ? parentKey : undefined,
       kind: meta?.kind,
@@ -2705,6 +2719,28 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     : ''
   const fallbackRowMenuRef = useRef<(e: Entry) => (MenuItem | null)[]>(() => [])
   fallbackRowMenuRef.current = (e: Entry): (MenuItem | null)[] => {
+    if (e.provisional) {
+      return [
+        !stack && previewTabKey !== e.key
+          ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => choose(e, 'tab') }
+          : null,
+        !e.s.standalone_exited
+          ? {
+              label: t('convo.showTerminal'),
+              icon: <SquareTerminal size={16} />,
+              onSelect: () =>
+                navigate(
+                  buildTerminalUrlFromChat(e.s.id, {
+                    pane: e.pane,
+                    isHerdr: e.s.persistence === 'herdr',
+                    isTmux: e.s.persistence === 'tmux',
+                    returnTo: chatAddress(e, exitedAgentsOn),
+                  }),
+                ),
+            }
+          : null,
+      ]
+    }
     const pins = prefs.pinnedAgents
     const pinnedNow = pins.includes(e.key)
     const here = new Set(entries.map((x) => x.key))
@@ -2829,14 +2865,18 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   }
   const chooseFromListRef = useRef(chooseFromList)
   chooseFromListRef.current = chooseFromList
+  const displayEntries = useMemo((): Entry[] => buildEntriesWithArriving(entries, arriving, gone), [entries, arriving, gone])
+  const arrivingKeyUpgrades = useMemo(() => buildArrivingKeyUpgradeMap(entries, arriving), [entries, arriving])
+  const effectiveFocusedKey = resolveEffectiveDisplayKey(focusedKey, arrivingKeyUpgrades)
   const sidebarRows = useMemo((): ConvoListRow[] => {
     if (sessions === null) return []
-    const splitKeys = splitKeysSig ? new Set(splitKeysSig.split('\0')) : undefined
+    const rawSplitKeys = splitKeysSig ? new Set(splitKeysSig.split('\0')) : undefined
+    const splitKeys = resolveEffectiveSplitKeys(rawSplitKeys, arrivingKeyUpgrades, effectiveFocusedKey)
     return buildAgentListRows({
-      entries,
+      entries: displayEntries,
       all: sessions,
       pins: prefs.pinnedAgents,
-      currentKey: focusedKey,
+      currentKey: effectiveFocusedKey,
       splitKeys,
       placedAs,
       liveStatuses,
@@ -2845,8 +2885,8 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       exitedAgentsOn,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessions, entries, prefs.pinnedAgents, focusedKey, splitKeysSig, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
-  const focusedRow = focusedKey ? sidebarRows.find((r) => r.key === focusedKey) : undefined
+  }, [sessions, displayEntries, prefs.pinnedAgents, effectiveFocusedKey, splitKeysSig, arrivingKeyUpgrades, placedAs, liveStatuses, keptConvoVer, wtCacheVer, lang, exitedAgentsOn])
+  const focusedRow = effectiveFocusedKey ? sidebarRows.find((r) => r.key === effectiveFocusedKey) : undefined
   // Resolve a corrald push notification click (/agents?group=needs&alert_tag=...)
   // once sessions are loaded: jump directly to the matching agent if present,
   // wait for /api/exited-agents or pending herdr summaries before giving up,
@@ -3207,10 +3247,10 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     const isFocused = g.id === focusedGroup.id
     const ownsSidebar = g.id === sidebarOwnerGroupId
     const gView = gFrontTab ? tabViewById.get(gFrontTab.id) : undefined
-    if (stack && screen === 'list' && sessions !== null && entries.length) {
+    if (stack && screen === 'list' && sessions !== null && displayEntries.length) {
       return (
         <PhoneList
-          entries={entries}
+          entries={displayEntries}
           all={sessions}
           query={sideQuery}
           onQuery={setSideQuery}
@@ -3231,7 +3271,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       hasPick: !!pick,
       hasFrontTab: !!gFrontTab,
       hadTabs: hadTabs.current,
-      hasAnyEntries: entries.length > 0,
+      hasAnyEntries: displayEntries.length > 0,
       pickedSessionState: gSession?.state,
       pickedSessionSummaryMissing: gSession ? summaryMissing(gSession) : undefined,
       waiting,
@@ -3680,63 +3720,55 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           </button>
         </p>
       )}
-      {/* (A new agent on its way: said over the page wherever the person is, until it shows in the list.) */}
-      {[...arriving.entries()]
-        .filter(([, item]) => !item.tabClosed)
-        .map(([reqId, item]) => (
-          <p key={reqId} className={'agents-chat-stale' + (item.late ? ' is-warn' : '')} role="status">
-            {item.late ? (
-              <>
-                {t('newAgent.late')}
-                <button
-                  type="button"
-                  className="link-btn agents-chat-stale-act"
-                  onClick={() =>
-                    setArriving((prev) => {
-                      const curItem = prev.get(reqId)
-                      if (!curItem) return prev
-                      const next = new Map(prev)
-                      next.set(reqId, { ...curItem, late: false, until: Date.now() + 30000 })
-                      return next
-                    })
-                  }
-                >
-                  {t('newAgent.again')}
-                </button>
-                <button
-                  type="button"
-                  className="link-btn agents-chat-stale-act"
-                  onClick={() =>
-                    navigate(
-                      buildTerminalUrlFromChat(item.s.id, {
-                        pane: item.pane,
-                        isHerdr: item.s.persistence === 'herdr',
-                        returnTo: '/agents',
-                      }),
-                    )
-                  }
-                >
-                  {t('convo.showTerminal')}
-                </button>
-                <button
-                  type="button"
-                  className="link-btn agents-chat-stale-act"
-                  onClick={() =>
-                    setArriving((prev) => {
-                      const next = new Map(prev)
-                      next.delete(reqId)
-                      return next
-                    })
-                  }
-                >
-                  {t('common.close')}
-                </button>
-              </>
-            ) : (
-              t('newAgent.arriving')
-            )}
-          </p>
-        ))}
+      {/* (A new agent that exceeded its startup window: offer retry / terminal / dismiss without shifting layout during normal startup.) */}
+      {visibleArrivingBanners(arriving).map(([reqId, item]) => (
+        <p key={reqId} className="agents-chat-stale is-warn" role="status">
+          {t('newAgent.late')}
+          <button
+            type="button"
+            className="link-btn agents-chat-stale-act"
+            onClick={() =>
+              setArriving((prev) => {
+                const curItem = prev.get(reqId)
+                if (!curItem) return prev
+                const next = new Map(prev)
+                next.set(reqId, { ...curItem, late: false, until: Date.now() + 30000 })
+                return next
+              })
+            }
+          >
+            {t('newAgent.again')}
+          </button>
+          <button
+            type="button"
+            className="link-btn agents-chat-stale-act"
+            onClick={() =>
+              navigate(
+                buildTerminalUrlFromChat(item.s.id, {
+                  pane: item.pane,
+                  isHerdr: item.s.persistence === 'herdr',
+                  returnTo: '/agents',
+                }),
+              )
+            }
+          >
+            {t('convo.showTerminal')}
+          </button>
+          <button
+            type="button"
+            className="link-btn agents-chat-stale-act"
+            onClick={() =>
+              setArriving((prev) => {
+                const next = new Map(prev)
+                next.delete(reqId)
+                return next
+              })
+            }
+          >
+            {t('common.close')}
+          </button>
+        </p>
+      ))}
     </>
   )
 
@@ -5864,9 +5896,59 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       .finally(() => setModelBusy(false))
   }
 
-  const queueShown =
-    (agy && (agent?.status === 'idle' || agent?.status === 'done')) ||
-    (agent?.status !== 'idle' && agent?.status !== 'done')
+  const queueHandoffRef = useRef<QueueHandoffState | null>(null)
+  const [queueHandoffTick, setQueueHandoffTick] = useState(0)
+  const queueHandoffNowMs = Date.now()
+  const hasPendingForThisBind = sent.some((p) => ofThis(p.bind))
+  const hasActiveInterrupt = !!recentInterrupt && recentInterrupt.bind === bindKey
+  const nextQueueHandoff = advanceQueueHandoffState(queueHandoffRef.current, {
+    bindKey,
+    convoStatus: convo.status,
+    agentKind: convo.bind?.agent,
+    agentStatus: agent?.status,
+    agentExited: agent?.exited,
+    queued: convo.queued,
+    hasPending: hasPendingForThisBind,
+    interrupted: hasActiveInterrupt,
+    nowMs: queueHandoffNowMs,
+  })
+  const queueHandoffActive = isQueueHandoffActive(nextQueueHandoff, {
+    bindKey,
+    agentKind: convo.bind?.agent,
+    agentExited: agent?.exited,
+    interrupted: hasActiveInterrupt,
+    nowMs: queueHandoffNowMs,
+  })
+  useEffect(() => {
+    queueHandoffRef.current = nextQueueHandoff
+    if (!queueHandoffActive || (agent?.status !== 'idle' && agent?.status !== 'done') || nextQueueHandoff.until <= 0) {
+      return
+    }
+    const waitMs = nextQueueHandoff.until - Date.now()
+    if (waitMs <= 0) {
+      setQueueHandoffTick((n) => n + 1)
+      return
+    }
+    const timer = setTimeout(() => setQueueHandoffTick((n) => n + 1), waitMs + 25)
+    return () => clearTimeout(timer)
+  }, [
+    nextQueueHandoff.bind,
+    nextQueueHandoff.readySeen,
+    nextQueueHandoff.wasActiveWithQueue,
+    nextQueueHandoff.until,
+    nextQueueHandoff.queuedSig,
+    queueHandoffActive,
+    agent?.status,
+    queueHandoffTick,
+  ])
+  const queueShown = shouldShowConvoQueue({
+    convoStatus: convo.status,
+    agentKind: convo.bind?.agent,
+    agentStatus: agent?.status,
+    agentExited: agent?.exited,
+    queuedCount: convo.queued?.length ?? 0,
+    queueHandoffActive,
+  })
   // What was sent, until the log shows a submission after it: see sentSeen.
   // Only what the page shows goes by that; a draft is let go of by the words.
   const sentN = useRef(0)
@@ -6053,7 +6135,26 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [working, codex, bindKey])
-  const shownSent = useMemo(() => sent.filter((p) => p.bind === bindKey || (!!zeroKey && p.bind === zeroKey)), [sent, bindKey, zeroKey])
+  const matchedPendingIds = useMemo(
+    () =>
+      computeMatchedPendingIds({
+        convoStatus: convo.status,
+        convoGen: convo.gen,
+        convoEntries: convo.entries,
+        convoQueued: convo.queued,
+        agy,
+        queueShown,
+        bindKey,
+        zeroKey,
+        sent,
+        used: used.get(bindKey + ' ' + convo.gen),
+      }),
+    [convo.status, convo.gen, convo.entries, convo.queued, agy, queueShown, bindKey, zeroKey, sent, used],
+  )
+  const shownSent = useMemo(
+    () => sent.filter((p) => (p.bind === bindKey || (!!zeroKey && p.bind === zeroKey)) && !matchedPendingIds.has(p.id)),
+    [sent, bindKey, zeroKey, matchedPendingIds],
+  )
   // Gone to a subagent: when it is first shown (this agent's view in front,
   // the page not hidden), and let go of WENT_SHOWN_MS after.
   const wentOf = (p: Sent) => !!(p.look && typeof p.look === 'object' && p.look.went)
@@ -8543,23 +8644,34 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   }
   // (Claude Code's own commands on it are not there: they are of the one
   // shown, its process known.)
-  rowMenu.current = (e) => [
-    onOpenTab && e.key !== cur.key && previewTabKey !== e.key
-      ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
-      : null,
-    markUnreadItem(e),
-    !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
-    splitRowItem(e),
-    pinItem(e.key),
-    ...pinReorderItems(e.key),
-    forkItem(e),
-    newSubagentItem(e),
-    renameItem(e),
-    copySessionItem(e),
-    linkItem(e),
-    unlinkItem(e),
-    closable(e) ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setClosing(e) } : null,
-  ]
+  rowMenu.current = (e) => {
+    if (e.provisional) {
+      return [
+        onOpenTab && e.key !== cur.key && previewTabKey !== e.key
+          ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
+          : null,
+        !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
+        splitRowItem(e),
+      ]
+    }
+    return [
+      onOpenTab && e.key !== cur.key && previewTabKey !== e.key
+        ? { label: t('agentTabs.newTab'), icon: <Plus size={16} />, onSelect: () => onOpenTab(e) }
+        : null,
+      markUnreadItem(e),
+      !e.s.standalone_exited ? { label: t('convo.showTerminal'), icon: <SquareTerminal size={16} />, onSelect: terminalOf(e) } : null,
+      splitRowItem(e),
+      pinItem(e.key),
+      ...pinReorderItems(e.key),
+      forkItem(e),
+      newSubagentItem(e),
+      renameItem(e),
+      copySessionItem(e),
+      linkItem(e),
+      unlinkItem(e),
+      closable(e) ? { label: t('agents.close'), icon: <Power size={16} />, danger: true, separator: true, onSelect: () => setClosing(e) } : null,
+    ]
+  }
   const rowMenuBridge = useCallback((e: Entry) => rowMenu.current(e), [])
   useLayoutEffect(() => {
     if (!sidebarRowMenuRef || !active) return
@@ -9228,6 +9340,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onSendNow={!pi && canPress && (!notClaude || agy) ? () => press('now') : undefined}
       sendNow={said?.what === 'now' && said.bind === bindKey ? said.text : undefined}
       sendNowKey={!isTouch ? (!notClaude ? sendNowKey : agy && working ? 'Alt+M' : undefined) : undefined}
+      queueHandoffActive={queueHandoffActive}
       mode={{ now: modeNow?.bind === bindKey ? modeNow.mode : undefined, busy: modeBusy, onPick: canMode ? pickMode : undefined, codex, agy, opencode, devin }}
       model={
         canModel || modelBusy
