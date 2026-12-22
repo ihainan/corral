@@ -1662,31 +1662,47 @@ window.__measureSubscriptionsEn = function() {
           '<article class="subs-card" id="sub-card-1">' +
             '<header class="subs-card-head">' +
               '<div class="subs-card-top">' +
-                '<div class="subs-id"><span class="subs-provider">Claude Code</span><span class="subs-plan">Max</span></div>' +
+                '<div class="subs-id"><span class="subs-icon-box">' + SVG_SM + '</span><span class="subs-provider">Claude Code</span><span class="subs-plan">Max</span></div>' +
                 '<div class="subs-card-right">' +
-                  '<span class="subs-head-meta">dev-1 · just now</span>' +
                   '<div class="subs-act">' +
-                    '<span class="subs-cooldown-tag tnum" id="cd-tag">Wait 4m 12s</span>' +
                     '<button type="button" class="icon-btn subs-refresh-btn" disabled>' + SVG_SM + '</button>' +
                   '</div>' +
+                  '<button type="button" class="icon-btn subs-hide-btn">' + SVG_SM + '</button>' +
+                '</div>' +
+              '</div>' +
+              '<div class="subs-card-sub">' +
+                '<div class="subs-sub-left"><span class="subs-host">dev-1</span><span class="subs-sub-dot">·</span><span class="subs-mode">Manual</span></div>' +
+                '<div class="subs-sub-right">' +
+                  '<span class="subs-cooldown-tag tnum" id="cd-tag">Wait 4m 12s</span>' +
+                  '<span class="subs-head-meta tnum">just now</span>' +
                 '</div>' +
               '</div>' +
             '</header>' +
             '<div class="subs-windows">' +
-              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">5h</span><div class="subs-bar" id="sb1"></div><span class="subs-win-val tnum">42% · 2h 10m</span></div></div>' +
-              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">Today</span><div class="subs-bar" id="sb2"></div><span class="subs-win-val tnum">30% · 12h</span></div></div>' +
-              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">This week</span><div class="subs-bar" id="sb3"></div><span class="subs-win-val tnum">87% · 10h 39m</span></div></div>' +
-              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">This month</span><div class="subs-bar" id="sb4"></div><span class="subs-win-val tnum">65% · 14d</span></div></div>' +
-              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">Credits</span><div class="subs-bar" id="sb5"></div><span class="subs-win-val tnum">$12.50</span></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name"><span class="subs-win-title">5h</span><span class="subs-win-reset tnum">· resets in 2h 10m</span></span><span class="subs-win-val tnum">42%</span><div class="subs-bar" id="sb1"></div></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name"><span class="subs-win-title">Daily</span><span class="subs-win-reset tnum">· resets in 12h</span></span><span class="subs-win-val tnum">30%</span><div class="subs-bar" id="sb2"></div></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name"><span class="subs-win-title">This week</span><span class="subs-win-reset tnum">· resets in 10h 39m</span></span><span class="subs-win-val tnum">87%</span><div class="subs-bar" id="sb3"></div></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name"><span class="subs-win-title">This month</span><span class="subs-win-reset tnum">· resets in 14d</span></span><span class="subs-win-val tnum">65%</span><div class="subs-bar" id="sb4"></div></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name"><span class="subs-win-title">Credits</span></span><span class="subs-win-val tnum">$12.50</span><div class="subs-bar" id="sb5"></div></div></div>' +
               '<div class="subs-scoped-list">' +
-                '<div class="subs-win is-scoped"><div class="subs-win-row"><span class="subs-win-name">Sonnet</span><div class="subs-bar is-scoped" id="sb6"></div><span class="subs-win-val tnum">18%</span></div></div>' +
-                '<div class="subs-win is-scoped"><div class="subs-win-row"><span class="subs-win-name">Opus 4.5</span><div class="subs-bar is-scoped" id="sb7"></div><span class="subs-win-val tnum">5%</span></div></div>' +
+                '<div class="subs-win is-scoped"><div class="subs-win-row"><span class="subs-win-name"><span class="subs-scoped-glyph">↳</span><span class="subs-win-title">Sonnet</span></span><span class="subs-win-val tnum">18%</span><div class="subs-bar is-scoped" id="sb6"></div></div></div>' +
+                '<div class="subs-win is-scoped"><div class="subs-win-row"><span class="subs-win-name"><span class="subs-scoped-glyph">↳</span><span class="subs-win-title">Opus 4.5</span></span><span class="subs-win-val tnum">5%</span><div class="subs-bar is-scoped" id="sb7"></div></div></div>' +
               '</div>' +
             '</div>' +
           '</article>' +
           '<article class="subs-card" id="sub-card-2">' +
+            '<header class="subs-card-head">' +
+              '<div class="subs-card-top">' +
+                '<div class="subs-id"><span class="subs-icon-box">' + SVG_SM + '</span><span class="subs-provider">Codex</span><span class="subs-plan">ChatGPT Pro Lite</span></div>' +
+                '<div class="subs-card-right"><button type="button" class="icon-btn subs-hide-btn">' + SVG_SM + '</button></div>' +
+              '</div>' +
+              '<div class="subs-card-sub">' +
+                '<div class="subs-sub-left"><span class="subs-host">101</span><span class="subs-sub-dot">·</span><span class="subs-mode">Session logs</span></div>' +
+                '<div class="subs-sub-right"><span class="subs-head-meta tnum">2m ago</span></div>' +
+              '</div>' +
+            '</header>' +
             '<div class="subs-windows">' +
-              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name">This week</span><div class="subs-bar"></div><span class="subs-win-val tnum">14% · 5d 23h</span></div></div>' +
+              '<div class="subs-win"><div class="subs-win-row"><span class="subs-win-name"><span class="subs-win-title">This week</span><span class="subs-win-reset tnum">· resets in 5d 23h</span></span><span class="subs-win-val tnum">14%</span><div class="subs-bar"></div></div></div>' +
             '</div>' +
           '</article>' +
         '</div>' +
@@ -1698,13 +1714,15 @@ window.__measureSubscriptionsEn = function() {
   const cdR = rect(cdTag);
   const labels = [...card.querySelectorAll('.subs-win-row')].map((row) => {
     const el = row.querySelector('.subs-win-name');
+    const val = row.querySelector('.subs-win-val');
     const bar = row.querySelector('.subs-bar');
     const r = rect(el);
+    const vr = rect(val);
     const br = rect(bar);
     return {
       text: el.textContent,
       width: Math.round(r.width),
-      noOverlapBar: r.right <= br.left + 1,
+      noOverlapBar: (r.bottom <= br.top + 1 || r.top >= br.bottom - 1 || r.right <= br.left + 1 || r.left >= br.right - 1) && r.right <= vr.left + 1,
     };
   });
   const bars = ['sb1', 'sb2', 'sb3', 'sb4', 'sb5', 'sb6', 'sb7'].map((id) => rect(document.getElementById(id)));
@@ -2347,8 +2365,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         assert.ok(lbl.width > 0, `[${theme} 390 en] subscription label "${lbl.text}" is visible (got ${lbl.width})`)
         assert.equal(lbl.noOverlapBar, true, `[${theme} 390 en] subscription label "${lbl.text}" does not overlap bar`)
       }
-      assert.ok(subs390.barDeltaLeft <= 1.5 && subs390.barDeltaRight <= 1.5, `[${theme} 390 en] subscription bars align start & end (dL=${subs390.barDeltaLeft}, dR=${subs390.barDeltaRight})`)
-      assert.ok(subs390.minBarW >= 40, `[${theme} 390 en] subscription bars keep >= 40px width (got ${subs390.minBarW})`)
+      assert.ok(subs390.barDeltaLeft <= 1 && subs390.barDeltaRight <= 1, `[${theme} 390 en] subscription bars align start & end (dL=${subs390.barDeltaLeft}, dR=${subs390.barDeltaRight})`)
+      assert.ok(subs390.minBarW >= 220, `[${theme} 390 en] subscription bars keep >= 220px width (got ${subs390.minBarW})`)
       assert.equal(subs390.cdVisible, true, `[${theme} 390 en] cooldown tag visible inside card`)
 
       const mlPhone = await evalJson(`window.__measureMediumAndLight()`)
@@ -2413,7 +2431,8 @@ window.__measureConvoEmptyState = function(lang, variant, narrowSplit) {
         assert.ok(lbl.width > 0, `[${theme} 820 en] subscription label "${lbl.text}" is visible (got ${lbl.width})`)
         assert.equal(lbl.noOverlapBar, true, `[${theme} 820 en] subscription label "${lbl.text}" does not overlap bar`)
       }
-      assert.ok(subs820.barDeltaLeft <= 1.5 && subs820.barDeltaRight <= 1.5, `[${theme} 820 en] subscription bars align start & end`)
+      assert.ok(subs820.barDeltaLeft <= 1 && subs820.barDeltaRight <= 1, `[${theme} 820 en] subscription bars align start & end`)
+      assert.ok(subs820.minBarW >= 220, `[${theme} 820 en] subscription bars keep >= 220px width (got ${subs820.minBarW})`)
       assert.ok(subs820.cardHeightDelta <= 1, `[${theme} 820 en] subscription row cards equal height`)
 
       // A2/A8 at 820: trail meta + inline copy visible, meta-sub hidden

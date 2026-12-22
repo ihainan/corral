@@ -1940,4 +1940,73 @@ for (const err of [{ status: 500, code: 'internal' }]) {
   }
 }
 
+// 19. resumeIfNeeded() via visibilitychange / online must honor 429 Retry-After (pollUntil)
+//     for both hasData()===true (refreshRetrying) and hasData()===false (autoRetrying),
+//     re-arming the timer for the remaining window and firing only at the 60s mark.
+for (const startWithData of [true, false]) {
+  const clk = makeClock()
+  let hidden = false
+  let hasData = startWithData
+  let reqs = 0
+  let mode = '429'
+  const ctl = m.createLoadRetryController({
+    load: () => {
+      reqs++
+      if (mode === '429') return Promise.reject({ status: 429, code: 'rate_limited', retryAfter: '60' })
+      return Promise.resolve(['recovered'])
+    },
+    hasData: () => hasData,
+    isHidden: () => hidden,
+    onSuccess: () => {
+      hasData = true
+    },
+    onError: () => {},
+    now: clk.now,
+    random: () => 0.5,
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+  })
+
+  // Trigger request that fails with 429 Retry-After: 60
+  ctl.trigger()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 1, `hasData=${startWithData}: initial attempt must run once`)
+
+  // Advance +1s: hide tab (clears timer) then return visible, and fire online -> must NOT send early request
+  await clk.advance(1000)
+  hidden = true
+  ctl.onVisibilityChange()
+  assert.equal(clk.timers.size, 0, `hasData=${startWithData}: hiding tab must clear retry timer`)
+  hidden = false
+  ctl.onVisibilityChange()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 1, `hasData=${startWithData}: visibilitychange during 429 Retry-After must not fire early`)
+  assert.equal(clk.timers.size, 1, `hasData=${startWithData}: visibilitychange must re-arm remaining Retry-After timer`)
+
+  // Trigger online at +2s -> still must NOT send early request, timer stays armed for remaining 58s
+  await clk.advance(1000)
+  ctl.onOnline()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 1, `hasData=${startWithData}: onOnline during 429 Retry-After must not fire early`)
+  assert.equal(clk.timers.size, 1, `hasData=${startWithData}: onOnline must keep remaining Retry-After timer armed`)
+
+  // Advance to 59.999s total (57.999s more) -> still must NOT fire
+  await clk.advance(57_999)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 1, `hasData=${startWithData}: must not fire before 60s Retry-After expires`)
+
+  // At exactly 60s -> timer fires and succeeds
+  mode = 'ok'
+  await clk.advance(1)
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(reqs, 2, `hasData=${startWithData}: re-armed timer must fire at 60s Retry-After boundary`)
+  assert.equal(hasData, true)
+  ctl.cancel()
+}
+
 console.log('load-retry unit tests: all passed')

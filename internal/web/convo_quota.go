@@ -953,30 +953,48 @@ func (c *agyQuotaCache) getOrFetch(
 	}
 }
 
-// agyQuotaCommand runs the unmodified `agy -p /usage --output-format json` and
-// `agy -p /credits --output-format json` in parallel (both official read-only
-// print-mode slash commands that print quota buckets and plan_name as JSON
-// without starting a turn or spending any tokens), writing each to an
-// owner-only mktemp file under ~/.cache/corral/ (after verifying the cache
-// directories and marker are non-symlinks owned by the current user) and
-// printing /usage, a blank line, and /credits so the parser format is
-// unchanged. A `/credits` failure is ignored while `/usage` exit code decides
-// success.
+// agyQuotaCommand fetches Antigravity quota and credits JSON in parallel on
+// the remote host. For usage, it prefers the native silent-auth read-only
+// `agy usage --output-format json` (agy >= 1.5.22) and falls back to
+// `agy -p /usage --output-format json` (older agy releases) ONLY when
+// `agy usage` exits non-zero with an unknown-subcommand stderr error (e.g.
+// `Error: unexpected argument "usage".`) or exits 0 without `"groups"` in
+// stdout — never on auth or runtime errors, preserving silent-auth boundaries.
+// Before fallback, it truncates the temp file so output has no dirty prefix.
+// In parallel, it runs `agy -p /credits --output-format json` best-effort for
+// plan_name / tier_display_name. Every `agy` invocation sets
+// `AGY_CLI_DISABLE_AUTO_UPDATE=true` so background quota checks never block on
+// CLI auto-update checks.
+//
+// Outputs are written to owner-only mktemp files under ~/.cache/corral/ (after
+// verifying the cache directories and marker are non-symlinks owned by the
+// current user) and printed as usage JSON, a newline, and optional credits
+// JSON so quotaOfAgyUsage parsing stays unchanged. A `/credits` failure is
+// ignored while usage decides success.
 //
 // Like quotaRefreshCommand, it enforces the 15-minute minimum interval on the
 // host via ~/.cache/corral/agy-usage-asked (touched before running to guard
 // against concurrent gateways, and removed on failure/signal via trap so a
-// failed or timed-out read does not lock out the host for 15 minutes).
-// Compatible with POSIX sh (dash and macOS /bin/sh). Never reads token or
-// credential files and passes no flags or env vars that alter agy's behavior.
-// If agy is absent (exit 127) or ~/.gemini/antigravity-cli does not exist,
-// nothing is run. Fixed script.
+// failed or timed-out read does not lock out the host for 15 minutes). Each
+// background job enters its own process group without requiring a controlling
+// TTY (/dev/tty) via `_pg_exec` (trying `setsid`, then `perl` `setpgrp(0,0)`,
+// then `python3` `os.setpgrp()`, falling back in minimal environments lacking
+// all three to plain `exec` with `kill_tree` traversal cleanup), keeping job
+// control (`set -m`) off so the backgrounded child is not yet a process-group
+// leader and `setsid`/`setpgrp` succeeds in-place with pgid == $!. On exit or
+// signal, cleanup terminates both any live process tree (via non-recursive BFS
+// kill_tree as fallback) and the job's full process group (`kill -TERM -$g`),
+// so orphaned descendants (e.g. stdio MCP servers reparented to PID 1 after agy
+// exits) are reliably terminated. Compatible with POSIX sh (dash, busybox sh,
+// and macOS /bin/sh). Never reads token or credential files directly. If agy
+// is absent (exit 127) or ~/.gemini/antigravity-cli does not exist, nothing is
+// run. Fixed script.
 func agyQuotaCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 command -v agy >/dev/null 2>&1 || exit 127
 [ -d "$HOME/.gemini/antigravity-cli" ] || exit 0
 if [ -d "$HOME/.gemini/antigravity-cli/conversations" ] || [ -f "$HOME/.gemini/antigravity-cli/installation_id" ] || [ -d "$HOME/.gemini/antigravity-cli/brain" ]; then
-  if [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
+  if [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
     printf 'signed_out\n'
     exit 0
   fi
@@ -993,18 +1011,60 @@ fi
 umask 077
 u=
 c=
+e=
 ok=0
 touched=0
 p1=
 p2=
+g1=
+g2=
+_pg_exec() {
+  if command -v setsid >/dev/null 2>&1; then
+    exec setsid "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    exec perl -e 'setpgrp(0,0); exec @ARGV' -- "$@"
+  elif command -v python3 >/dev/null 2>&1; then
+    exec python3 -c 'import os,sys; os.setpgrp(); os.execvp(sys.argv[1],sys.argv[1:])' "$@"
+  else
+    exec "$@"
+  fi
+}
+kill_tree() {
+  [ -n "$1" ] || return 0
+  _kt_all=
+  _kt_q="$1"
+  while [ -n "$_kt_q" ]; do
+    _kt_next=
+    for _kt_p in $_kt_q; do
+      _kt_all="$_kt_all $_kt_p"
+      _kt_ch=
+      if command -v pgrep >/dev/null 2>&1; then
+        _kt_rc=0
+        _kt_ch=$(pgrep -P "$_kt_p" 2>/dev/null) || _kt_rc=$?
+        [ "$_kt_rc" -lt 2 ] || _kt_ch=$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$_kt_p" '$2 == p { print $1 }')
+      else
+        _kt_ch=$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$_kt_p" '$2 == p { print $1 }')
+      fi
+      for _kt_c in $_kt_ch; do
+        [ "$_kt_c" = "$_kt_p" ] || _kt_next="$_kt_next $_kt_c"
+      done
+    done
+    _kt_q="$_kt_next"
+  done
+  for _kt_p in $_kt_all; do
+    kill "$_kt_p" 2>/dev/null || true
+  done
+}
 cleanup() {
   trap - EXIT
-  [ -n "$p1" ] && kill "$p1" 2>/dev/null || true
-  [ -n "$p2" ] && kill "$p2" 2>/dev/null || true
-  exec 3>&- 4>&- 2>/dev/null || true
+  [ -n "$p1" ] && kill_tree "$p1"
+  [ -n "$g1" ] && kill -TERM -"$g1" 2>/dev/null || true
+  [ -n "$p2" ] && kill_tree "$p2"
+  [ -n "$g2" ] && kill -TERM -"$g2" 2>/dev/null || true
   if _qdir_ok .cache && _qdir_ok .cache/corral; then
     _qrm_file "$u"
     _qrm_file "$c"
+    _qrm_file "$e"
     [ "$ok" = 1 ] || [ "$touched" != 1 ] || _qrm_file "$s"
   fi
 }
@@ -1012,16 +1072,35 @@ trap cleanup EXIT
 trap 'exit 143' INT TERM HUP
 u=$(mktemp .cache/corral/agy-usage.XXXXXX) || exit 1
 c=$(mktemp .cache/corral/agy-credits.XXXXXX) || exit 1
-_qfile_ok "$u" && [ -f "$u" ] && _qfile_ok "$c" && [ -f "$c" ] || exit 1
+e=$(mktemp .cache/corral/agy-err.XXXXXX) || exit 1
+_qfile_ok "$u" && [ -f "$u" ] && _qfile_ok "$c" && [ -f "$c" ] && _qfile_ok "$e" && [ -f "$e" ] || exit 1
 _qfile_ok "$s" || exit 1
 touch "$s" 2>/dev/null || exit 1
 touched=1
-command exec 3>"$u" 4>"$c" || exit 1
-agy -p /usage --output-format json </dev/null >&3 2>/dev/null 3>&- 4>&- &
+(
+  trap - EXIT INT TERM HUP
+  _pg_exec sh -c '
+    u=$1; e=$2
+    _qfile_ok() { [ ! -L "$1" ] || return 1; [ ! -e "$1" ] || { [ -f "$1" ] && [ -O "$1" ]; }; }
+    AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage --output-format json </dev/null >"$u" 2>"$e"
+    _rc=$?
+    if { [ "$_rc" -ne 0 ] && grep -qiE "unexpected argument|unknown (sub)?command|unrecognized" "$e" 2>/dev/null; } || { [ "$_rc" -eq 0 ] && ! grep -q "\"groups\"" "$u" 2>/dev/null; }; then
+      _qfile_ok "$u" || exit 1
+      : >"$u"
+      AGY_CLI_DISABLE_AUTO_UPDATE=true agy -p /usage --output-format json </dev/null >"$u" 2>/dev/null
+      _rc=$?
+    fi
+    exit "$_rc"
+  ' sh "$u" "$e"
+) &
 p1=$!
-agy -p /credits --output-format json </dev/null >&4 2>/dev/null 3>&- 4>&- &
+g1=$p1
+(
+  trap - EXIT INT TERM HUP
+  AGY_CLI_DISABLE_AUTO_UPDATE=true _pg_exec agy -p /credits --output-format json </dev/null >"$c" 2>/dev/null
+) &
 p2=$!
-exec 3>&- 4>&-
+g2=$p2
 rc=0
 wait "$p1" || rc=$?
 p1=

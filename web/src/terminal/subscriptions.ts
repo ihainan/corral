@@ -597,6 +597,21 @@ export function subscriptionHostsSummary(item: Pick<SubscriptionItem, 'host_name
   return out
 }
 
+// Returns the account label for card subtitle rendering, omitting Devin labels
+// and suppressing duplicates that already match any host name shown on the card.
+export function dedupedSubscriptionAccountLabel(
+  item: Pick<SubscriptionItem, 'provider' | 'account_label' | 'host_name' | 'hosts'>,
+  hosts?: readonly string[],
+): string {
+  if (item.provider === 'devin') return ''
+  const clean = (item.account_label ?? '').trim()
+  if (!clean) return ''
+  const hostNames = hosts ?? subscriptionHostsSummary(item)
+  if (hostNames.some((h) => h.trim() === clean)) return ''
+  if (item.host_name && item.host_name.trim() === clean) return ''
+  return clean
+}
+
 // Returns the primary host target (ID + display name) for opening an offline
 // host directly from a subscription card.
 export function subscriptionPrimaryHost(

@@ -143,6 +143,8 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   let pushUntil = 0
   let pollWaitMs = 0
   let pushWaitMs = 0
+  let retryAfterUntil = 0
+  let retryAfterWaitMs = 0
   let startGen = opts.getAuthGen ? opts.getAuthGen() : 0
   let retryTimer: ReturnType<typeof setTimeout> | null = null
   let activeCtl: AbortController | null = null
@@ -172,6 +174,8 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
     pushUntil = 0
     pollWaitMs = 0
     pushWaitMs = 0
+    retryAfterUntil = 0
+    retryAfterWaitMs = 0
   }
 
   // Bound backoff deadlines so a backward wall-clock jump (e.g. NTP step)
@@ -179,6 +183,7 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
   const clampBackoff = (t: number) => {
     if (pollUntil > 0 && pollUntil - t > pollWaitMs) pollUntil = t + pollWaitMs
     if (pushUntil > 0 && pushUntil - t > pushWaitMs) pushUntil = t + pushWaitMs
+    if (retryAfterUntil > 0 && retryAfterUntil - t > retryAfterWaitMs) retryAfterUntil = t + retryAfterWaitMs
   }
 
   const cancel = () => {
@@ -209,6 +214,8 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
     const t = now()
     const retryable = isRetryableBootError(err)
     const ra = extractRetryAfterMs(err, t, maxRetryAfterMs) ?? 0
+    retryAfterWaitMs = ra > 0 ? ra : 0
+    retryAfterUntil = retryAfterWaitMs > 0 ? t + retryAfterWaitMs : 0
     if (!retryable) {
       pollWaitMs = maxDelayMs
       pushWaitMs = maxDelayMs
@@ -365,17 +372,41 @@ export function createLoadRetryController<T>(opts: LoadRetryControllerOptions<T>
 
   const resumeIfNeeded = () => {
     if (fatalStopped) return
+    const cur = now()
+    clampBackoff(cur)
     if (opts.hasData()) {
       autoRetrying = false
       attempt = 0
       errorRevealed = false
       clearRetryTimer()
-      if (refreshRetrying && !inFlight) runAttempt()
+      if (refreshRetrying && !inFlight) {
+        if (cur < retryAfterUntil) {
+          if (!disposed && !opts.isHidden()) {
+            retryTimer = setTimer(() => {
+              retryTimer = null
+              if (disposed || opts.isHidden()) return
+              runAttempt()
+            }, retryAfterUntil - cur)
+          }
+        } else {
+          runAttempt()
+        }
+      }
       return
     }
     if (autoRetrying && !inFlight) {
       clearRetryTimer()
-      runAttempt()
+      if (cur < retryAfterUntil) {
+        if (!disposed && !opts.isHidden()) {
+          retryTimer = setTimer(() => {
+            retryTimer = null
+            if (disposed || opts.isHidden() || opts.hasData()) return
+            runAttempt()
+          }, retryAfterUntil - cur)
+        }
+      } else {
+        runAttempt()
+      }
     }
   }
 

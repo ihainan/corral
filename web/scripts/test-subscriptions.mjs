@@ -46,6 +46,7 @@ const {
   providerDisplayName,
   providerIconProgram,
   subscriptionHostsSummary,
+  dedupedSubscriptionAccountLabel,
   subscriptionPrimaryHost,
   subscriptionRefreshButtonState,
   subscriptionSourceCopy,
@@ -1707,6 +1708,96 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.match(unfetchedOfflineClaudeHtml, /未获取/, 'unfetched card must render Not fetched badge')
   assert.match(unfetchedOfflineClaudeHtml, /连接 dev-box 后可刷新/, 'offline Claude card must say connect to refresh, not auto-update')
 
+  // Account label deduplication against host names (e.g. OpenCode account_label === "101" on host "101").
+  {
+    assert.equal(
+      dedupedSubscriptionAccountLabel({
+        provider: 'opencode',
+        account_label: '101',
+        host_name: '101',
+        hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+      }),
+      '',
+      'OpenCode account_label matching host name must be suppressed to avoid duplicate "101 · Auto · 101"',
+    )
+    assert.equal(
+      dedupedSubscriptionAccountLabel({
+        provider: 'opencode',
+        account_label: '  node-b  ',
+        host_name: 'node-a',
+        hosts: [
+          { host_id: 1, host_name: 'node-a', seen_at: curNowSec },
+          { host_id: 2, host_name: 'node-b', seen_at: curNowSec },
+        ],
+      }),
+      '',
+      'account_label matching any secondary host name must also be suppressed',
+    )
+    assert.equal(
+      dedupedSubscriptionAccountLabel({
+        provider: 'claude',
+        account_label: 'alice@example.com',
+        host_name: '101',
+        hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+      }),
+      'alice@example.com',
+      'distinct account_label must be preserved',
+    )
+    assert.equal(
+      dedupedSubscriptionAccountLabel({
+        provider: 'devin',
+        account_label: 'devin-org',
+        host_name: '101',
+        hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+      }),
+      '',
+      'Devin account_label must remain suppressed',
+    )
+
+    // SSR: OpenCode card with account_label="101" on host "101" must show "101" once in card header;
+    // Antigravity refreshing card must keep host name and avoid dual RefreshCw icons in subs-head-meta.
+    i18nMod.setLang('en')
+    const openCodeDupHtml = renderToStaticMarkup(
+      React.createElement(SubscriptionCard, {
+        item: makeItem('opencode', 'oc-101', {
+          plan: 'Go',
+          account_label: '101',
+          host_name: '101',
+          hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+          updated_at: curNowSec - 120,
+        }),
+        nowSec: curNowSec,
+        refreshing: false,
+        openingHost: false,
+        onRefresh: () => {},
+        onOpenHost: () => {},
+      }),
+    )
+    assert.doesNotMatch(openCodeDupHtml, /class="subs-account"/, 'OpenCode duplicate host label must not render .subs-account')
+    assert.match(openCodeDupHtml, /class="subs-host"[^>]*>101<\/span>/, 'OpenCode card must still show host name once')
+
+    const agyUpdatingHtml = renderToStaticMarkup(
+      React.createElement(SubscriptionCard, {
+        item: makeItem('agy', 'host:1', {
+          host_name: '101',
+          hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+          refreshing: true,
+          can_refresh: true,
+          updated_at: curNowSec - 3600,
+        }),
+        nowSec: curNowSec,
+        refreshing: false,
+        openingHost: false,
+        onRefresh: () => {},
+        onOpenHost: () => {},
+      }),
+    )
+    assert.match(agyUpdatingHtml, /class="subs-host"[^>]*>101<\/span>/, 'updating Antigravity card must keep host name visible')
+    assert.match(agyUpdatingHtml, /class="subs-updating-dot"/, 'updating Antigravity status must use pulse dot instead of second RefreshCw')
+    assert.doesNotMatch(agyUpdatingHtml, /subs-head-meta subs-updating[\s\S]*?<svg/, 'updating status badge must not duplicate spinner SVG')
+    i18nMod.setLang('zh-CN')
+  }
+
   // Helper checks for hidden subscriptions & signed_out error key.
   {
     const vis = makeItem('claude', 'vis-1', { updated_at: curNowSec - 10 })
@@ -2194,6 +2285,237 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
       paletteLogicMod.clearPendingPaletteAction()
     }
   }
+
+  // P1-3 regression: window focus / visibilitychange / online must strictly respect
+  // HTTP 429 Retry-After: 60 backoff in real LoadRetryController for both
+  // hasData()===true (refreshRetrying) and hasData()===false (autoRetrying),
+  // re-arming the timer for the remaining window and firing only at the 60s mark.
+  {
+    const realDateNow = Date.now
+    const realSetTimeout = globalThis.setTimeout
+    const realClearTimeout = globalThis.clearTimeout
+    const realDoc = globalThis.document
+    let fakeNow = 1_700_000_000_000
+    const scheduledTimers = new Map()
+    let nextTimerId = 1
+    const docListeners = new Map()
+
+    const bootRetryUrl = loadTsMod('../src/bootRetry.ts')
+    const realLoadRetryUrl = loadTsMod('../src/loadRetry.ts', { "'./bootRetry'": `'${bootRetryUrl}'` })
+    const realPageUrl = loadTsMod(
+      '../src/pages/Subscriptions.tsx',
+      {
+        "import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'":
+          'const { useCallback, useEffect, useId, useMemo, useRef, useState } = globalThis.__SUBS_HOOKS__',
+        "'lucide-react'": `'${iconsStubUrl}'`,
+        "'../api'": `'${apiStubUrl}'`,
+        "'../loadRetry'": `'${realLoadRetryUrl}'`,
+        "'../connect'": `'${connectStubUrl}'`,
+        "'../i18n'": `'${i18nUrl}'`,
+        "'../router'": `'${routerStubUrl}'`,
+        "'../components/ui'": `'${uiStubUrl}'`,
+        "'../terminal/agentIcons'": `'${agentIconStubUrl}'`,
+        "'../terminal/quotaPlan'": `'${quotaPlanUrl}'`,
+        "'./pageText'": `'${pageTextUrl}'`,
+        "'../paletteLogic'": `'${paletteLogicUrl}'`,
+        "'../terminal/subscriptions'": `'${subsHelperUrl}'`,
+      },
+      true,
+    )
+    const { SubscriptionsSection: RealSubscriptionsSection } = await import(realPageUrl)
+    const { ApiError: StubApiError } = await import(apiStubUrl)
+
+    Date.now = () => fakeNow
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextTimerId++
+      scheduledTimers.set(id, { fn, at: fakeNow + ms })
+      return id
+    }
+    globalThis.clearTimeout = (id) => {
+      scheduledTimers.delete(id)
+    }
+    globalThis.document = {
+      documentElement: { lang: 'zh-CN' },
+      hidden: false,
+      addEventListener(type, fn) {
+        let set = docListeners.get(type)
+        if (!set) {
+          set = new Set()
+          docListeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn)
+      },
+      dispatchEvent(ev) {
+        const set = docListeners.get(ev?.type)
+        if (set) for (const fn of [...set]) fn(ev)
+        return true
+      },
+    }
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve()
+    }
+    const advanceTimers = async (ms) => {
+      const target = fakeNow + ms
+      while (true) {
+        let nextId = null
+        let nextAt = Infinity
+        for (const [id, entry] of scheduledTimers) {
+          if (entry.at <= target && entry.at < nextAt) {
+            nextAt = entry.at
+            nextId = id
+          }
+        }
+        if (nextId === null) break
+        const entry = scheduledTimers.get(nextId)
+        scheduledTimers.delete(nextId)
+        fakeNow = entry.at
+        entry.fn()
+        await flushMicrotasks()
+      }
+      fakeNow = target
+    }
+
+    const cleanups = []
+    try {
+      // Sub-case A: hasData() === true -> focus triggers 429 Retry-After: 60 ->
+      // hide/show visibilitychange, online, and repeated focus at +1s..+59s must NOT
+      // fire early; remaining timer fires at exactly +60s.
+      winListeners.clear()
+      docListeners.clear()
+      scheduledTimers.clear()
+      globalThis.document.hidden = false
+      let getCount = 0
+      const card = makeItem('claude', 'p13-claude', { updated_at: Math.floor(fakeNow / 1000) - 60 })
+      apiHandler = (method, path) => {
+        if (method === 'GET' && path === '/api/subscriptions') {
+          getCount++
+          if (getCount === 1) {
+            return Promise.resolve({ items: [card], server_time: Math.floor(fakeNow / 1000), cooldown_seconds: 300 })
+          }
+          if (getCount === 2) {
+            const err = new StubApiError(429, 'rate_limited', 'too many requests', { retry_after: 60 })
+            err.retryAfter = '60'
+            return Promise.reject(err)
+          }
+          return Promise.resolve({ items: [card], server_time: Math.floor(fakeNow / 1000), cooldown_seconds: 300 })
+        }
+        throw new Error(`unexpected api call in P1-3 test: ${method} ${path}`)
+      }
+
+      hookStates.length = 0
+      sIdx = 0
+      hookEffects.length = 0
+      RealSubscriptionsSection({ heading: false })
+      for (const eff of hookEffects) {
+        const ret = eff.fn()
+        if (typeof ret === 'function') cleanups.push(ret)
+      }
+      await flushMicrotasks()
+      assert.equal(getCount, 1, 'initial mount load must succeed once')
+
+      // Advance > 5 minutes (300s): first focus check triggers GET #2 which returns HTTP 429 Retry-After: 60.
+      await advanceTimers(300_000)
+      window.dispatchEvent({ type: 'focus' })
+      await flushMicrotasks()
+      assert.equal(getCount, 2, 'focus after 5 minutes must trigger one freshness check')
+
+      // At +1s: hide tab then return visible, and fire online -> must NOT fire early and must re-arm 59s timer.
+      await advanceTimers(1000)
+      globalThis.document.hidden = true
+      document.dispatchEvent({ type: 'visibilitychange' })
+      assert.equal(scheduledTimers.size, 0, 'P1-3 (hasData=true): hiding tab must clear retry timer')
+      globalThis.document.hidden = false
+      document.dispatchEvent({ type: 'visibilitychange' })
+      await flushMicrotasks()
+      assert.equal(getCount, 2, 'P1-3 (hasData=true): visibilitychange during 60s 429 backoff must not fire early')
+      assert.equal(scheduledTimers.size, 1, 'P1-3 (hasData=true): visibilitychange must re-arm remaining 59s timer')
+
+      window.dispatchEvent({ type: 'online' })
+      await flushMicrotasks()
+      assert.equal(getCount, 2, 'P1-3 (hasData=true): online during 60s 429 backoff must not fire early')
+
+      // Repeated window focuses during remaining backoff up to 59.999s MUST obey the 60s Retry-After backoff.
+      for (const deltaMs of [1000, 1000, 1000, 55_999]) {
+        await advanceTimers(deltaMs)
+        window.dispatchEvent({ type: 'focus' })
+        await flushMicrotasks()
+        assert.equal(
+          getCount,
+          2,
+          `P1-3 (hasData=true): focus during 60s 429 Retry-After backoff must not fire duplicate GET`,
+        )
+      }
+
+      // At exactly +60s (1ms later): re-armed retry timer itself fires GET #3!
+      await advanceTimers(1)
+      assert.equal(getCount, 3, 'P1-3 (hasData=true): re-armed timer must fire at 60s Retry-After boundary')
+
+      for (const fn of cleanups.splice(0)) fn()
+
+      // Sub-case B: hasData() === false -> initial mount GET returns 429 Retry-After: 60 ->
+      // hide/show visibilitychange and online at +1s must NOT fire early; re-armed 59s timer fires at +60s.
+      winListeners.clear()
+      docListeners.clear()
+      scheduledTimers.clear()
+      globalThis.document.hidden = false
+      let initGetCount = 0
+      apiHandler = (method, path) => {
+        if (method === 'GET' && path === '/api/subscriptions') {
+          initGetCount++
+          if (initGetCount === 1) {
+            const err = new StubApiError(429, 'rate_limited', 'too many requests', { retry_after: 60 })
+            err.retryAfter = '60'
+            return Promise.reject(err)
+          }
+          return Promise.resolve({ items: [card], server_time: Math.floor(fakeNow / 1000), cooldown_seconds: 300 })
+        }
+        throw new Error(`unexpected api call in P1-3 initial test: ${method} ${path}`)
+      }
+
+      hookStates.length = 0
+      sIdx = 0
+      hookEffects.length = 0
+      RealSubscriptionsSection({ heading: false })
+      for (const eff of hookEffects) {
+        const ret = eff.fn()
+        if (typeof ret === 'function') cleanups.push(ret)
+      }
+      await flushMicrotasks()
+      assert.equal(initGetCount, 1, 'P1-3 (hasData=false): initial GET runs once and hits 429')
+
+      await advanceTimers(1000)
+      globalThis.document.hidden = true
+      document.dispatchEvent({ type: 'visibilitychange' })
+      assert.equal(scheduledTimers.size, 0, 'P1-3 (hasData=false): hiding tab must clear retry timer')
+      globalThis.document.hidden = false
+      document.dispatchEvent({ type: 'visibilitychange' })
+      await flushMicrotasks()
+      assert.equal(initGetCount, 1, 'P1-3 (hasData=false): visibilitychange during 60s 429 backoff must not fire early')
+      assert.equal(scheduledTimers.size, 1, 'P1-3 (hasData=false): visibilitychange must re-arm remaining 59s timer')
+
+      window.dispatchEvent({ type: 'online' })
+      await flushMicrotasks()
+      assert.equal(initGetCount, 1, 'P1-3 (hasData=false): online during 60s 429 backoff must not fire early')
+
+      await advanceTimers(58_999)
+      assert.equal(initGetCount, 1, 'P1-3 (hasData=false): must not fire before 60s Retry-After expires')
+      await advanceTimers(1)
+      assert.equal(initGetCount, 2, 'P1-3 (hasData=false): re-armed timer must fire at 60s Retry-After boundary')
+    } finally {
+      for (const fn of cleanups) fn()
+      winListeners.clear()
+      docListeners.clear()
+      scheduledTimers.clear()
+      Date.now = realDateNow
+      globalThis.setTimeout = realSetTimeout
+      globalThis.clearTimeout = realClearTimeout
+      globalThis.document = realDoc
+    }
+  }
 }
 
 // 12. Subscriptions.tsx, Conversation.tsx, Settings.tsx, and app.tsx wiring checks.
@@ -2297,6 +2619,9 @@ for (const key of [
   'subs.offlineAutoUpdate',
   'subs.openHost',
   'subs.refreshFailed',
+  'subs.resetsInShort',
+  'wb.quotaResetFiveHour',
+  'wb.quotaResetWeekly',
 ]) {
   const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
   assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
