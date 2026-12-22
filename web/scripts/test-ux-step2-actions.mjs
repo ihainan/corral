@@ -114,11 +114,12 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
     false,
   )
 
-  // 1b. Controlled single auto-continue gate.
+  // 1b. Controlled single auto-continue gate (requires verified_session).
   assert.equal(
     uxStep2.canAutoContinueInitialSession({
       code: 'agent_changed',
       extraReason: 'initial_session_created',
+      extraVerifiedSession: REAL_SID_1,
       isBroadcast: false,
       isSlashCommand: false,
       isImmediate: false,
@@ -127,11 +128,29 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
     }),
     true,
   )
+  // P0-1: Missing or NO_SESSION verified_session MUST NOT allow auto-continue.
+  for (const badVS of [undefined, '', CONVO_NO_SESSION, 'NO_SESSION']) {
+    assert.equal(
+      uxStep2.canAutoContinueInitialSession({
+        code: 'agent_changed',
+        extraReason: 'initial_session_created',
+        extraVerifiedSession: badVS,
+        isBroadcast: false,
+        isSlashCommand: false,
+        isImmediate: false,
+        alreadyAutoContinued: false,
+        origBind: baseBindNoSess,
+      }),
+      false,
+      `must require real verified_session, rejected ${String(badVS)}`,
+    )
+  }
   // Never auto-continue on plain agent_changed (/new, /resume non-0-turn, process restart).
   assert.equal(
     uxStep2.canAutoContinueInitialSession({
       code: 'agent_changed',
       extraReason: undefined,
+      extraVerifiedSession: REAL_SID_1,
       isBroadcast: false,
       isSlashCommand: false,
       isImmediate: false,
@@ -154,6 +173,7 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
       uxStep2.canAutoContinueInitialSession({
         code: 'agent_changed',
         extraReason: 'initial_session_created',
+        extraVerifiedSession: REAL_SID_1,
         isBroadcast: false,
         isSlashCommand: false,
         isImmediate: false,
@@ -166,7 +186,8 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
     )
   }
 
-  // 1c. Strict rebind validation before resending (cross-account, cross-process, cross-session, still NO_SESSION).
+  // 1c. Strict rebind validation before resending (P0-1: verifiedSession match + 0 history/queued).
+  const OTHER_SID = '22222222-3333-4444-8555-666666666666'
   const validRebindBase = {
     alive: true,
     accountMatched: true,
@@ -176,8 +197,11 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
     curHostId: 7,
     origTerminalId: 'term-1',
     curTerminalId: 'term-1',
+    expectedVerifiedSession: REAL_SID_1,
     origBind: baseBindNoSess,
     nextBind: baseBindReal,
+    entries: [],
+    queued: [],
   }
   assert.equal(uxStep2.validateInitialSessionRebind(validRebindBase), true)
   for (const overrides of [
@@ -186,13 +210,20 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
     { curSessionId: 's-2' },
     { curHostId: 8 },
     { curTerminalId: 'term-2' },
+    { expectedVerifiedSession: '' },
+    { expectedVerifiedSession: CONVO_NO_SESSION },
     { nextBind: null },
     { nextBind: { ...baseBindReal, pane: 'p2' } },
     { nextBind: { ...baseBindReal, pid: 101 } },
     { nextBind: { ...baseBindReal, start: 201 } },
+    { nextBind: { ...baseBindReal, session: OTHER_SID } },
     { nextBind: { ...baseBindReal, session: CONVO_NO_SESSION } },
     { nextBind: { ...baseBindReal, session: 'NO_SESSION' } },
     { nextBind: { ...baseBindReal, session: '' } },
+    { entries: [{ role: 'user' }] },
+    { entries: [{ role: 'assistant' }] },
+    { entries: [{ role: 'summary' }] },
+    { queued: [{ text: 'pending' }] },
   ]) {
     assert.equal(
       uxStep2.validateInitialSessionRebind({ ...validRebindBase, ...overrides }),
@@ -201,12 +232,25 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
     )
   }
 
-  // 1d. Simulated single-retry flow: keeps same bubble id, updates bind/gen/after, never retries twice.
-  const runAutoContinueSim = async ({ nextBind, accountMatched = true, secondAttemptErr = null }) => {
+  // 1d. Simulated single-retry flow: P0-1 verified_session, P1-2 cross-account isolation, P1-5 concurrent typing merge.
+  const runAutoContinueSim = async ({
+    nextBind,
+    accountMatched = true,
+    secondAttemptErr = null,
+    concurrentTypedDraft = '',
+    entries = [],
+  }) => {
     let calls = 0
     let dropped = false
     let putBackCalled = false
+    let storedDraft = concurrentTypedDraft
     let bubble = { id: 42, bind: `p1 100 200 ${CONVO_NO_SESSION}`, gen: 1, after: 0, state: 'sending' }
+    const origText = 'original message A'
+    const putBack = () => {
+      if (!accountMatched) return
+      putBackCalled = true
+      storedDraft = storedDraft.trim() ? rewindFiles.mergeResendDraft(storedDraft, origText) : origText
+    }
     const attempt = async (b, autoContinued) => {
       calls++
       if (calls === 1) {
@@ -214,6 +258,7 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
           uxStep2.canAutoContinueInitialSession({
             code: 'agent_changed',
             extraReason: 'initial_session_created',
+            extraVerifiedSession: REAL_SID_1,
             isBroadcast: false,
             isSlashCommand: false,
             isImmediate: false,
@@ -221,28 +266,33 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
             origBind: b,
           })
         ) {
+          if (!accountMatched) {
+            dropped = true
+            return { ok: false, key: 'broadcast.sendFailed' }
+          }
           if (
             uxStep2.validateInitialSessionRebind({
               ...validRebindBase,
               accountMatched,
               origBind: b,
               nextBind,
+              entries,
             })
           ) {
             bubble = { ...bubble, bind: `${nextBind.pane} ${nextBind.pid} ${nextBind.start} ${nextBind.session}`, gen: 2, after: 0 }
             return attempt(nextBind, true)
           }
           dropped = true
-          putBackCalled = true
+          putBack()
           return { ok: false, key: 'agents.initialSessionRetry' }
         }
       }
       if (secondAttemptErr) {
-        // Must NEVER retry a second time even if backend returned initial_session_created again.
         assert.equal(
           uxStep2.canAutoContinueInitialSession({
             code: secondAttemptErr.code,
             extraReason: secondAttemptErr.reason,
+            extraVerifiedSession: REAL_SID_1,
             isBroadcast: false,
             isSlashCommand: false,
             isImmediate: false,
@@ -252,14 +302,14 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
           false,
         )
         dropped = true
-        putBackCalled = true
+        putBack()
         return { ok: false, key: 'agents.changedRefresh' }
       }
       bubble = { ...bubble, state: 'waiting' }
       return { ok: true }
     }
     const res = await attempt(baseBindNoSess, false)
-    return { res, calls, dropped, putBackCalled, bubble }
+    return { res, calls, dropped, putBackCalled, storedDraft, bubble }
   }
 
   const okSim = await runAutoContinueSim({ nextBind: baseBindReal })
@@ -271,13 +321,34 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
   assert.equal(okSim.bubble.bind, `p1 100 200 ${REAL_SID_1}`)
   assert.equal(okSim.bubble.gen, 2)
 
-  // Cross-account switch during wait -> aborts resend, drops bubble, restores draft, shows friendly copy.
+  // P1-2: Cross-account switch during wait -> aborts resend, drops bubble, NEVER writes old draft into new account!
   const acctSim = await runAutoContinueSim({ nextBind: baseBindReal, accountMatched: false })
   assert.equal(acctSim.res.ok, false)
-  assert.equal(acctSim.res.key, 'agents.initialSessionRetry')
+  assert.equal(acctSim.res.key, 'broadcast.sendFailed')
   assert.equal(acctSim.calls, 1)
   assert.equal(acctSim.dropped, true)
-  assert.equal(acctSim.putBackCalled, true)
+  assert.equal(acctSim.putBackCalled, false, 'P1-2: cross-account must NOT call putBack')
+  assert.equal(acctSim.storedDraft, '', 'P1-2: new account draft must remain untouched')
+
+  // P0-1: Refreshed to different session B (e.g. /resume) -> refuses resend, restores draft safely!
+  const resumeSim = await runAutoContinueSim({
+    nextBind: { ...baseBindReal, session: OTHER_SID },
+    entries: [{ role: 'user' }],
+  })
+  assert.equal(resumeSim.res.ok, false)
+  assert.equal(resumeSim.res.key, 'agents.initialSessionRetry')
+  assert.equal(resumeSim.calls, 1)
+  assert.equal(resumeSim.storedDraft, 'original message A')
+
+  // P1-5: Concurrent typing B while auto-continue fails -> merges both B and A without losing A!
+  const mergeSim = await runAutoContinueSim({
+    nextBind: null,
+    concurrentTypedDraft: 'new message B',
+  })
+  assert.equal(mergeSim.res.ok, false)
+  assert.equal(mergeSim.dropped, true)
+  assert.equal(mergeSim.putBackCalled, true)
+  assert.equal(mergeSim.storedDraft, 'new message B\noriginal message A', 'P1-5: must preserve both B and A')
 
   // Max 1 auto-continue cap even if 2nd send also returns initial_session_created.
   const capSim = await runAutoContinueSim({
@@ -369,6 +440,7 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
     [{ reason: 'other_view' }, 'agents.blockedAction.mainView', 'terminal', '打开面板切回主对话', 'Open panel to return to main chat'],
     [{ reason: 'box_draft', draft: 'hello', digest: DIGEST_64 }, 'agents.blockedAction.draft', 'draft_card', '处理未发草稿', 'Review unsent draft'],
     [{ reason: 'draft', draft: 'hello', digest: DIGEST_64 }, 'agents.blockedAction.draft', 'draft_card', '处理未发草稿', 'Review unsent draft'],
+    [{ reason: 'draft', draft: 'hello', digest: DIGEST_64, draftComplete: false }, 'convo.pending.viewLive', 'terminal', '查看实时画面', 'View live screen'],
     [{ reason: 'box_draft', draft: '', digest: DIGEST_64 }, 'convo.pending.viewLive', 'terminal', '查看实时画面', 'View live screen'],
     [{ reason: 'draft', draft: 'hello' }, 'convo.pending.viewLive', 'terminal', '查看实时画面', 'View live screen'],
     [{ reason: 'agent_waiting' }, 'convo.pending.viewLive', 'terminal', '查看实时画面', 'View live screen'],
@@ -394,6 +466,16 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
   i18nMod.setLang('en')
   assert.equal(i18nMod.t('agents.closeMenu'), 'Close menu (Esc)')
 
+  // P2-3: incomplete/truncated agy draft must NOT route to DraftCard.
+  assert.equal(
+    livePolicy.canUseDraftCard({ code: 'draft', agent: 'agy', draft: 'folded preview', digest: DIGEST_64, complete: false, truncated: true }),
+    false,
+  )
+  assert.equal(
+    livePolicy.decideLiveTerminal({ code: 'draft', agent: 'agy', draft: 'folded preview', digest: DIGEST_64, complete: false, truncated: true }),
+    'open',
+  )
+
   // Relogin blocked_terminal offers inline panel action when live panel is supported.
   assert.equal(
     livePolicy.resolveBlockedBannerActions({
@@ -414,6 +496,18 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
   assert.equal(uxStep2.isStuckSendErrorCode('enter_not_taken'), true)
   assert.equal(uxStep2.isStuckSendErrorCode('typed_other_view'), false)
   assert.equal(uxStep2.isStuckSendErrorCode('typed_check_failed'), false)
+
+  // P2-2: Submit-now (sent_enter) capability matrix.
+  assert.equal(uxStep2.canSubmitStuckDraft('claude', 'hello world'), true)
+  assert.equal(uxStep2.canSubmitStuckDraft('claude', '继续'), false, 'Claude < 6 non-ws runes cannot pass sent_enter')
+  assert.equal(uxStep2.canSubmitStuckDraft('codex', '123456'), true)
+  assert.equal(uxStep2.canSubmitStuckDraft('codex', '1 2 3 4 5'), false, 'Codex < 6 non-ws runes cannot pass sent_enter')
+  assert.equal(uxStep2.canSubmitStuckDraft('agy', 'hi'), true)
+  assert.equal(uxStep2.canSubmitStuckDraft('agy', 'line1\nline2'), false, 'agy multiline cannot pass exact sent_enter')
+  assert.equal(uxStep2.canSubmitStuckDraft('agy', 'hi '), false, 'agy trailing space cannot pass exact sent_enter')
+  assert.equal(uxStep2.canSubmitStuckDraft('opencode', 'hello world'), false, 'opencode has no sent_enter')
+  assert.equal(uxStep2.canSubmitStuckDraft('devin', 'hello world'), false, 'devin excluded from Submit now button')
+  assert.equal(uxStep2.canSubmitStuckDraft('pi', 'hello world'), false)
 
   // Agent & batch support matrix for Withdraw to input box.
   for (const ag of ['claude', 'codex', 'agy', undefined]) {
@@ -477,8 +571,13 @@ const i18nMod = loadTsModule('../src/i18n.ts', {
   assert.equal(i18nMod.t('convo.missing.withdrawDraft'), 'Withdraw to input box')
   assert.match(i18nMod.t('convo.missing.withdrawModified'), /modified/i)
 
-  // Verify wiring in AgentsChat.tsx & Conversation.tsx.
+  // Verify wiring in AgentsChat.tsx & Conversation.tsx (P0-1, P1-2, P1-5, P2-1, P2-2).
   assert.match(agentsChatSrc, /expected_text:\s*p\.text/, 'AgentsChat withdraw must pass expected_text: p.text')
+  assert.match(agentsChatSrc, /requireInitialSession:\s*autoContinued/, 'P0-1: auto-continue must send require_initial_session: true')
+  assert.match(agentsChatSrc, /if \(authGen\(\) !== account\) return/, 'P1-2: putBack must guard authGen() !== account')
+  assert.match(agentsChatSrc, /curDraft\.trim\(\)\s*\?\s*mergeResendDraft\(curDraft, was\)\s*:\s*was/, 'P1-5: putBack must merge with concurrent draft')
+  assert.match(agentsChatSrc, /showSent\(null\)/, 'P2-1: withdraw must exit history browsing overlay via showSent(null)')
+  assert.match(agentsChatSrc, /canEnter=\{\(p\) => canSubmitStuckDraft\(convo\.bind\?\.agent, p\.text\)\}/, 'P2-2: AgentsChat must pass per-item canEnter guard')
   assert.match(agentsChatSrc, /state:\s*isStuckSendErrorCode\(e\.code\)\s*\?\s*'stuck'\s*:\s*'waiting'/, 'AgentsChat must mark typed_not_sent/enter_not_taken as stuck')
   assert.match(agentsChatSrc, /onWithdrawDraft=\{convo\.bind && canWithdrawStuckDraft\(convo\.bind\.agent\)/, 'AgentsChat must pass onWithdrawDraft only for supported agents')
   assert.match(convoSrc, /convo-missing-withdraw/, 'SentNote must render withdraw button')

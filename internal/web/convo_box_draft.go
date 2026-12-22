@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/ihainan/corral/internal/corrald/gw"
 	"github.com/ihainan/corral/internal/sshx"
@@ -371,7 +371,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		}
 		curDigest := boxDigest(plain)
 		if action == "clear" && expectedText != "" {
-			if !claudeDraftMatchesExpected(plain, ls, expectedText) {
+			if !claudeDraftMatchesExpected(scr, expectedText) {
 				*outcome, *reason = "refused", "draft_modified"
 				extra := map[string]any{"draft": clip(strings.Join(ls, " "), 200)}
 				if curDigest != "" {
@@ -411,7 +411,7 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 		}
 		_, curDigest, _ := screenOf([]byte(plain))
 		if action == "clear" && expectedText != "" {
-			if !codexDraftMatchesExpected(plain, d, expectedText) {
+			if !codexDraftMatchesExpected(plain, expectedText) {
 				*outcome, *reason = "refused", "draft_modified"
 				extra := map[string]any{"draft": clip(d, 200)}
 				if curDigest != "" {
@@ -615,47 +615,241 @@ func (s *Server) boxDraftAction(w http.ResponseWriter, ctx context.Context, sess
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": action})
 }
 
-func normDraftCompare(s string) string {
-	return strings.Join(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || r == '\u00a0' }), " ")
+func containsFoldedOrImageToken(s string) bool {
+	return strings.Contains(s, "[Image #") ||
+		strings.Contains(s, "[Pasted text #") ||
+		strings.Contains(s, "[Pasted Content") ||
+		codexPasted.MatchString(squeeze(s))
 }
 
-// claudeDraftMatchesExpected verifies that Claude Code's visible input box
-// lines strictly match expectedText without folded pastes or extra attachments,
-// matching sentEnter's ownership standard (boxSame for plain text, plus
-// typedWhole when expectedText itself contains picture paths rendered as
-// "[Image #N]").
-func claudeDraftMatchesExpected(plain string, ls []string, expectedText string) bool {
-	if len(ls) == 0 || strings.TrimSpace(expectedText) == "" {
-		return false
+func firstTokenRuneLen(s string) int {
+	s = strings.TrimLeft(s, " \t")
+	if idx := strings.IndexAny(s, " \t"); idx >= 0 {
+		return utf8.RuneCountInString(s[:idx])
 	}
-	joined := strings.Join(ls, " ")
-	if strings.Contains(joined, "[Pasted text #") {
-		return false
-	}
-	if boxSame(ls, expectedText) {
-		return true
-	}
-	return hasPicturePath(expectedText) && typedWhole(plain, expectedText)
+	return utf8.RuneCountInString(s)
 }
 
-// codexDraftMatchesExpected verifies that Codex's visible input box text
-// strictly matches expectedText without folded pastes or extra attachments,
-// matching sentEnter's codexTypedIn(whole=true) ownership standard while also
-// supporting short (< sentMark) plain messages.
-func codexDraftMatchesExpected(plain, draftText, expectedText string) bool {
-	if strings.TrimSpace(draftText) == "" || strings.TrimSpace(expectedText) == "" {
+// strictDraftLinesMatch compares raw terminal input lines against expectedText
+// without collapsing consecutive spaces or flattening explicit short-line
+// newlines. Only unambiguous soft wraps near the terminal column width
+// (availWidth >= 20, where the next line's leading token could not fit on the
+// previous line) may join across physical screen rows; image paths, folded
+// pastes, or any whitespace/newline ambiguity fail closed.
+func strictDraftLinesMatch(gotLines []string, expectedText string, availWidth int) bool {
+	if len(gotLines) == 0 || hasPicturePath(expectedText) {
 		return false
 	}
-	if codexPasted.MatchString(squeeze(draftText)) {
+	wantNorm := strings.TrimRight(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(expectedText), "\n")
+	if strings.TrimSpace(wantNorm) == "" {
 		return false
 	}
-	want := normDraftCompare(expectedText)
-	got := normDraftCompare(draftText)
-	if want == "" || got == "" {
+	for _, l := range gotLines {
+		if containsFoldedOrImageToken(l) {
+			return false
+		}
+	}
+	wantLines := strings.Split(wantNorm, "\n")
+	for i := range wantLines {
+		wantLines[i] = strings.TrimRight(wantLines[i], " \t")
+	}
+	// Exact line-for-line verbatim match (handles all single-line and explicit
+	// multi-line drafts while preserving consecutive internal spaces).
+	if len(gotLines) == len(wantLines) {
+		allSame := true
+		for i := range gotLines {
+			if gotLines[i] != wantLines[i] {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			return true
+		}
+	}
+	// Soft-wrap match: only when there are more physical screen rows than
+	// logical lines and we know a valid column width (>= 20).
+	if len(gotLines) <= len(wantLines) || availWidth < 20 {
 		return false
 	}
-	if got == want {
-		return true
+	gi := 0
+	for wi, want := range wantLines {
+		if gi >= len(gotLines) {
+			return false
+		}
+		acc := gotLines[gi]
+		gi++
+		for acc != want && gi < len(gotLines) {
+			// Remaining screen rows must still cover remaining logical lines.
+			if len(gotLines)-gi < len(wantLines)-wi-1 {
+				return false
+			}
+			next := gotLines[gi]
+			if next == "" {
+				return false
+			}
+			// Only allow joining if next's leading token could not fit on the
+			// previous physical row (proving a soft wrap, never an explicit \n).
+			prevLen := utf8.RuneCountInString(gotLines[gi-1])
+			nextTok := firstTokenRuneLen(next)
+			if prevLen+1+nextTok <= availWidth {
+				return false
+			}
+			if strings.HasPrefix(want, acc+" "+next) {
+				acc += " " + next
+				gi++
+			} else if strings.HasPrefix(want, acc+next) {
+				acc += next
+				gi++
+			} else {
+				return false
+			}
+		}
+		if acc != want {
+			return false
+		}
 	}
-	return hasPicturePath(expectedText) && codexTypedIn(plain, expectedText, true)
+	return gi == len(gotLines)
+}
+
+// claudeBoxRawDraftLines extracts raw visible draft lines from Claude Code's
+// bottom input box, preserving internal consecutive spaces and explicit blank
+// lines (stripping only the prompt prefix on row 0 and trailing right padding).
+func claudeBoxRawDraftLines(scr string) ([]string, int, bool) {
+	lines := strings.Split(strings.TrimRight(scr, "\r\n"), "\n")
+	plain := make([]string, len(lines))
+	for i, l := range lines {
+		plain[i] = strings.TrimRight(sgr.ReplaceAllString(l, ""), "\r")
+	}
+	for i := len(plain) - 1; i >= 1; i-- {
+		if !strings.HasPrefix(strings.TrimSpace(plain[i]), "❯") || !boxTop(plain[i-1]) {
+			continue
+		}
+		end := -1
+		for j := i + 1; j < len(plain); j++ {
+			if pickerRule.MatchString(plain[j]) {
+				end = j
+				break
+			}
+		}
+		if end < 0 || !boxFootClear(plain[end+1:], typedFoot) {
+			return nil, 0, false
+		}
+		var st sgrState
+		for j := 0; j < i; j++ {
+			st = st.through(lines[j])
+		}
+		greyed := true
+		out := make([]string, 0, end-i)
+		for j := i; j < end; j++ {
+			l, p := strings.TrimRight(lines[j], "\r"), plain[j]
+			if j == i {
+				k := strings.Index(l, "❯")
+				st = st.through(l[:k])
+				l = l[k+len("❯"):]
+				p = p[strings.Index(p, "❯")+len("❯"):]
+				if strings.HasPrefix(p, "\u00a0") {
+					p = p[len("\u00a0"):]
+				} else if strings.HasPrefix(p, " ") {
+					p = p[1:]
+				}
+			}
+			if _, ok, next := st.greyed(l); ok {
+				st = next
+			} else {
+				greyed = false
+				st = st.through(l)
+			}
+			out = append(out, strings.TrimRight(p, " \t"))
+		}
+		for len(out) > 0 && out[len(out)-1] == "" {
+			out = out[:len(out)-1]
+		}
+		if greyed || len(out) == 0 {
+			return nil, 0, false
+		}
+		boxWidth := utf8.RuneCountInString(strings.TrimRight(plain[i-1], " \t"))
+		availWidth := boxWidth - 2
+		if availWidth < 0 {
+			availWidth = 0
+		}
+		return out, availWidth, true
+	}
+	return nil, 0, false
+}
+
+// claudeDraftMatchesExpected strictly verifies that Claude Code's visible input
+// box holds expectedText verbatim (preserving internal spaces and explicit
+// newlines, rejecting image paths, [Image #N], folded pastes, or edits).
+func claudeDraftMatchesExpected(scr, expectedText string) bool {
+	gotLines, availWidth, ok := claudeBoxRawDraftLines(scr)
+	if !ok {
+		return false
+	}
+	return strictDraftLinesMatch(gotLines, expectedText, availWidth)
+}
+
+// codexDraftMatchesExpected strictly verifies that Codex's entire input box
+// (including any non-footer lines after a blank line, e.g. newly appended
+// paragraphs or [Image #N] tokens) holds expectedText verbatim.
+func codexDraftMatchesExpected(plain, expectedText string) bool {
+	if strings.Contains(plain, "esc to interrupt") || strings.Contains(plain, "Browsing transcript") {
+		return false
+	}
+	lines := strings.Split(strings.TrimRight(plain, "\n"), "\n")
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	at, foot, footed, ok := codexInputSpan(lines)
+	if !ok {
+		return false
+	}
+	contentEnd := foot
+	if footed {
+		// Check EVERY non-empty line in the trailing block after the blank line:
+		// only confirmed Codex footer lines (codexFooter) may be excluded. Any
+		// unrecognized text or [Image #N] token after a blank line counts as
+		// draft content so clearing can NEVER wipe appended paragraphs/images.
+		allKnownFooter := true
+		for i := foot; i < end; i++ {
+			t := strings.TrimSpace(lines[i])
+			if t == "" {
+				continue
+			}
+			if !codexFooter.MatchString(t) {
+				allKnownFooter = false
+				break
+			}
+		}
+		if !allKnownFooter {
+			contentEnd = end
+		}
+	}
+	gotLines := make([]string, 0, contentEnd-at)
+	maxWidth := 0
+	for i := at; i < contentEnd; i++ {
+		l := strings.TrimRight(lines[i], " \t")
+		if w := utf8.RuneCountInString(l); w > maxWidth {
+			maxWidth = w
+		}
+		if i == at {
+			l = strings.TrimPrefix(l, "›")
+			l = strings.TrimPrefix(l, " ")
+		} else if strings.HasPrefix(l, "  ") {
+			l = l[2:]
+		}
+		gotLines = append(gotLines, l)
+	}
+	for len(gotLines) > 0 && gotLines[len(gotLines)-1] == "" {
+		gotLines = gotLines[:len(gotLines)-1]
+	}
+	if len(gotLines) == 0 || codexEmptyInput(strings.TrimSpace(strings.Join(gotLines, " "))) {
+		return false
+	}
+	availWidth := maxWidth - 2
+	if availWidth < 0 {
+		availWidth = 0
+	}
+	return strictDraftLinesMatch(gotLines, expectedText, availWidth)
 }

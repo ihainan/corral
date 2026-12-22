@@ -165,6 +165,7 @@ import {
 } from '../terminal/liveTerminalPolicy'
 import {
   canAutoContinueInitialSession,
+  canSubmitStuckDraft,
   canWithdrawStuckDraft,
   classifyWithdrawDraftErrorCode,
   isStuckSendErrorCode,
@@ -5346,6 +5347,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     bind: convo.bind,
     gen: convo.gen,
     entries: convo.entries,
+    queued: convo.queued,
   })
   liveSendCtxRef.current = {
     sid,
@@ -5354,12 +5356,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     bind: convo.bind,
     gen: convo.gen,
     entries: convo.entries,
+    queued: convo.queued,
   }
   const initialBindWaitersRef = useRef<Set<() => void>>(new Set())
   useEffect(() => {
     if (initialBindWaitersRef.current.size === 0) return
     for (const fn of [...initialBindWaitersRef.current]) fn()
-  }, [sid, cur.s.host_id, cur.row?.a.terminal_id, convo.bind, convo.gen])
+  }, [sid, cur.s.host_id, cur.row?.a.terminal_id, convo.bind, convo.gen, convo.entries, convo.queued])
   // (A Codex's first message goes before its session is known: sent to the
   // zero one, it is of the session the same process then has.)
   const zeroKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${NO_SESSION}` : ''
@@ -5477,6 +5480,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       return { decision: 'none' }
     }
     const dismissedReason = dismissedLiveRef.current.get(bindKey) ?? null
+    const draftComplete = extraObj?.complete === false || truncated ? false : extraObj?.complete === true ? true : undefined
     const decision = decideLiveTerminal({
       code,
       agent: agentKind,
@@ -5485,6 +5489,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       panelOpen: liveUiNow.current.panelOpen,
       draft: draftText,
       digest,
+      complete: typeof extraObj?.complete === 'boolean' ? extraObj.complete : undefined,
+      truncated,
       dismissedReason,
     })
     if (decision === 'refresh') convo.refresh()
@@ -5496,6 +5502,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         mode: 'draft_card',
         draft: draftText,
         digest,
+        draftComplete,
         openedEndSeq: endSeqNow.current,
       })
     } else if (decision === 'open' && isLiveReason(code)) {
@@ -5505,6 +5512,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         mode: 'terminal',
         draft: draftText,
         digest,
+        draftComplete,
         openedEndSeq: endSeqNow.current,
       })
     } else if (decision === 'hint') {
@@ -5512,7 +5520,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         setBlocker((cur) =>
           cur && cur.bind === bindKey && sameBlockerReason(cur.reason, code)
             ? cur
-            : { bind: bindKey, reason: code, mode: 'dismissed', draft: draftText, digest, openedEndSeq: endSeqNow.current },
+            : { bind: bindKey, reason: code, mode: 'dismissed', draft: draftText, digest, draftComplete, openedEndSeq: endSeqNow.current },
         )
       }
       return {
@@ -7679,22 +7687,32 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     // front (another agent's is its own).
     const key = draftKey
     const putBack = () => {
+      // P1-2: never write an old account's draft into a newly signed-in account.
+      if (authGen() !== account) return
       // (Seen in the log since, whatever the request then said: it went.)
-      if ((!went && !opts?.putBackOnFail) || arrived.current.has(id) || getDraft(key).trim()) return
-      keepDraft(key, was)
+      if ((!went && !opts?.putBackOnFail) || arrived.current.has(id)) return
+      // P1-5: if the user already started typing a new draft B while the send
+      // or auto-continue was in flight, safely merge A and B so neither is lost.
+      const curDraft = getDraft(key)
+      const next = curDraft.trim() ? mergeResendDraft(curDraft, was) : was
+      keepDraft(key, next)
       if (draftKeyNow.current === key) {
-        setHistoryDraft((prev) => (prev && prev.key === key && !prev.text.trim() ? null : prev))
+        histPos.current = null
+        setHistoryDraft(null)
       }
     }
 
     const origSessionId = sid
     const origHostId = cur.s.host_id
     const origTerminalId = cur.row?.a.terminal_id
-    const waitForInitialSessionRebind = (origBind: ConvoBind): Promise<{ bind: ConvoBind; gen: number; entries: ConvoEntry[] } | null> =>
+    const waitForInitialSessionRebind = (
+      origBind: ConvoBind,
+      expectedVerifiedSession: string,
+    ): Promise<{ bind: ConvoBind; gen: number; entries: ConvoEntry[]; queued: typeof convo.queued } | null> =>
       new Promise((resolve) => {
         let settled = false
         let timer: ReturnType<typeof setTimeout> | undefined
-        const finish = (val: { bind: ConvoBind; gen: number; entries: ConvoEntry[] } | null) => {
+        const finish = (val: { bind: ConvoBind; gen: number; entries: ConvoEntry[]; queued: typeof convo.queued } | null) => {
           if (settled) return
           settled = true
           initialBindWaitersRef.current.delete(check)
@@ -7722,11 +7740,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               curHostId: snap.hostId,
               origTerminalId,
               curTerminalId: snap.terminalId,
+              expectedVerifiedSession,
               origBind,
               nextBind: snap.bind,
+              entries: snap.entries,
+              queued: snap.queued,
             })
           ) {
-            finish({ bind: snap.bind, gen: snap.gen, entries: snap.entries })
+            finish({ bind: snap.bind, gen: snap.gen, entries: snap.entries, queued: snap.queued })
           }
         }
         initialBindWaitersRef.current.add(check)
@@ -7744,6 +7765,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         text,
         queue,
         queueIfBusy: opts?.queueIfBusy,
+        requireInitialSession: autoContinued,
         timeoutMs: SEND_MS,
       })
         .then((r): Promise<ConversationSendOutcome> | ConversationSendOutcome => {
@@ -7871,11 +7893,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           }
           // UX-2: controlled single auto-continue when the exact same process
           // bound on NO_SESSION just initialized its first 0-turn session.
+          const verifiedSession = e instanceof ApiError && typeof e.extra?.verified_session === 'string' ? e.extra.verified_session : ''
           if (
             e instanceof ApiError &&
             canAutoContinueInitialSession({
               code: e.code,
               extraReason: e.extra?.reason,
+              extraVerifiedSession: verifiedSession,
               isBroadcast: !!expectedIdentity,
               isSlashCommand: isCommand(text),
               isImmediate: !!(queue && b.agent === 'agy'),
@@ -7883,7 +7907,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
               origBind: b,
             })
           ) {
-            const rebound = await waitForInitialSessionRebind(b)
+            const rebound = await waitForInitialSessionRebind(b, verifiedSession)
+            // P1-2: if the user signed out or switched account while waiting,
+            // exit immediately without touching the new account's draft or UI.
+            if (authGen() !== account) {
+              drop()
+              return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
+            }
             if (
               rebound &&
               validateInitialSessionRebind({
@@ -7895,8 +7925,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 curHostId: liveSendCtxRef.current.hostId,
                 origTerminalId,
                 curTerminalId: liveSendCtxRef.current.terminalId,
+                expectedVerifiedSession: verifiedSession,
                 origBind: b,
                 nextBind: rebound.bind,
+                entries: rebound.entries,
+                queued: rebound.queued,
               })
             ) {
               const nextBindKey = `${rebound.bind.pane} ${rebound.bind.pid} ${rebound.bind.start} ${rebound.bind.session}`
@@ -9370,7 +9403,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const next = mergeResendDraft(liveDraft, raw, p.was)
     keepDraft(targetDraftKey, next)
     if (draftKeyNow.current === targetDraftKey) {
-      setHistoryDraft((prev) => (prev && prev.key === targetDraftKey && !prev.text.trim() ? null : prev))
+      // P2-1: exit any active ↑ history-browsing overlay so the composer
+      // immediately shows the withdrawn draft instead of a stale history item.
+      showSent(null)
       requestAnimationFrame(() => {
         const el = field.current
         if (!el || draftKeyNow.current !== targetDraftKey) return
@@ -9610,6 +9645,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onDismiss={stableDismiss}
       onResend={stableResend}
       onEnter={stableEnter}
+      canEnter={(p) => canSubmitStuckDraft(convo.bind?.agent, p.text)}
       onWithdrawDraft={convo.bind && canWithdrawStuckDraft(convo.bind.agent) ? stableWithdrawDraft : undefined}
       onShowTerminal={stableShowTerminal}
       onReturnFromTerminal={stableReturnFromTerminal}

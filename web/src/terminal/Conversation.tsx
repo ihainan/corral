@@ -656,6 +656,7 @@ export function ConversationView({
   lineageBar,
   onDismiss,
   onEnter,
+  canEnter,
   onWithdrawDraft,
   onResend,
   onLook,
@@ -729,6 +730,7 @@ export function ConversationView({
   lineageBar?: ConvoLineageBar // (parent/child quick-jump & split actions)
   onDismiss: (id: number) => void
   onEnter?: (id: number) => Promise<boolean> // (a message seen still in the input: Enter for it, where it still is)
+  canEnter?: (p: ConvoPending) => boolean // (per-item sent_enter eligibility guard)
   onWithdrawDraft?: (id: number) => Promise<WithdrawDraftResult> // (safely clear verified terminal draft and return it to composer)
   onResend?: (id: number) => void // (one a subagent took in: back in the composer, to send to this one)
   onLook?: () => void // (its terminal shown here, where it can be)
@@ -2986,7 +2988,7 @@ export function ConversationView({
         reconnecting={isReconnecting}
         exited={isAgentExited}
         unqueuedCount={p.unqueued && p.state === 'stuck' ? unqueuedStuckCount : undefined}
-        onEnter={onEnter && (() => onEnter(p.id))}
+        onEnter={onEnter && (!canEnter || canEnter(p)) ? () => onEnter(p.id) : undefined}
         onWithdrawDraft={onWithdrawDraft && (() => onWithdrawDraft(p.id))}
         onResend={onResend && (() => onResend(p.id))}
         onShowTerminal={onLook ?? onShowTerminal}

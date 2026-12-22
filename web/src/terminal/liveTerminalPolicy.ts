@@ -81,6 +81,8 @@ export interface ScreenBlocker {
   code: string
   draft?: string
   digest?: string
+  complete?: boolean
+  truncated?: boolean
 }
 
 export interface TerminalBlockerState {
@@ -89,6 +91,7 @@ export interface TerminalBlockerState {
   mode: 'draft_card' | 'terminal' | 'dismissed'
   draft?: string
   digest?: string
+  draftComplete?: boolean
   openedEndSeq: number
 }
 
@@ -100,6 +103,8 @@ export interface LiveTerminalInput {
   panelOpen?: boolean
   draft?: string
   digest?: string
+  complete?: boolean
+  truncated?: boolean
   dismissedReason?: string | null
 }
 
@@ -119,7 +124,7 @@ export const liveFor = (agent?: string): boolean =>
 export const supportsCloseDialog = (agent?: string): boolean => (agent ?? 'claude') === 'claude'
 
 export function dismissedBlockerActionKey(
-  blocker: Pick<TerminalBlockerState, 'reason' | 'draft' | 'digest'>,
+  blocker: Pick<TerminalBlockerState, 'reason' | 'draft' | 'digest' | 'draftComplete'>,
 ): DismissedBlockerActionKey {
   switch (blocker.reason) {
     case 'workspace_trust':
@@ -131,7 +136,9 @@ export function dismissedBlockerActionKey(
       return 'agents.blockedAction.mainView'
     case 'box_draft':
     case 'draft':
-      return blocker.draft?.trim() && blocker.digest ? 'agents.blockedAction.draft' : 'convo.pending.viewLive'
+      return blocker.draft?.trim() && blocker.digest && blocker.draftComplete !== false
+        ? 'agents.blockedAction.draft'
+        : 'convo.pending.viewLive'
     default:
       return 'convo.pending.viewLive'
   }
@@ -159,7 +166,8 @@ export function resolveBlockedBannerActions(input: {
     const useDraftCard =
       (activeBlocker.reason === 'box_draft' || activeBlocker.reason === 'draft') &&
       !!activeBlocker.draft?.trim() &&
-      !!activeBlocker.digest
+      !!activeBlocker.digest &&
+      activeBlocker.draftComplete !== false
     dismissedAction = {
       labelKey: dismissedBlockerActionKey(activeBlocker),
       targetMode: useDraftCard ? 'draft_card' : 'terminal',
@@ -211,22 +219,41 @@ export function sameBlockerReason(a?: string | null, b?: string | null): boolean
   return !!na && na === normalizeLiveReason(b)
 }
 
-export function canUseDraftCard(input: { code?: string; agent?: string; draft?: string; digest?: string }): boolean {
+export function canUseDraftCard(input: {
+  code?: string
+  agent?: string
+  draft?: string
+  digest?: string
+  complete?: boolean
+  truncated?: boolean
+}): boolean {
   if (input.code !== 'box_draft' && input.code !== 'draft') return false
   const kind = input.agent ?? 'claude'
   if (kind !== 'claude' && kind !== 'codex' && kind !== 'agy') return false
+  if (input.complete === false || input.truncated === true) return false
   return !!input.draft?.trim() && !!input.digest
 }
 
 export function decideLiveTerminal(input: LiveTerminalInput): LiveDecision {
-  const { code, agent, hasBind = true, waits = false, panelOpen = false, draft, digest, dismissedReason } = input
+  const {
+    code,
+    agent,
+    hasBind = true,
+    waits = false,
+    panelOpen = false,
+    draft,
+    digest,
+    complete,
+    truncated,
+    dismissedReason,
+  } = input
   if (!hasBind || !code) return 'none'
   if (code === 'agent_waiting' && agent === 'agy') return 'refresh'
   if (!liveFor(agent)) return 'none'
   if (waits || panelOpen) return 'none'
   if (CONFIRMED_LIVE_CODES.has(code)) {
     if (sameBlockerReason(dismissedReason, code)) return 'hint'
-    if (canUseDraftCard({ code, agent, draft, digest })) return 'draft_card'
+    if (canUseDraftCard({ code, agent, draft, digest, complete, truncated })) return 'draft_card'
     return 'open'
   }
   if (HINT_LIVE_CODES.has(code)) return 'hint'
@@ -331,25 +358,37 @@ export function reduceBlockerOnScreen(
     return { next: cur, resolved: false }
   }
   if (cur.mode === 'draft_card') {
-    if (canUseDraftCard({ code: sb.code, agent, draft: sb.draft, digest: sb.digest })) {
-      if (sb.draft !== cur.draft || sb.digest !== cur.digest) {
+    if (
+      canUseDraftCard({
+        code: sb.code,
+        agent,
+        draft: sb.draft,
+        digest: sb.digest,
+        complete: sb.complete,
+        truncated: sb.truncated,
+      })
+    ) {
+      const draftComplete = sb.complete === false || sb.truncated === true ? false : sb.complete === true ? true : undefined
+      if (sb.draft !== cur.draft || sb.digest !== cur.digest || draftComplete !== cur.draftComplete) {
         return {
-          next: { ...cur, reason: sb.code as LiveReason, draft: sb.draft, digest: sb.digest },
+          next: { ...cur, reason: sb.code as LiveReason, draft: sb.draft, digest: sb.digest, draftComplete },
           resolved: false,
         }
       }
       return { next: cur, resolved: false }
     }
     if (isLiveReason(sb.code)) {
+      const draftComplete = sb.complete === false || sb.truncated === true ? false : undefined
       return {
-        next: { ...cur, reason: sb.code, mode: 'terminal', draft: undefined, digest: undefined },
+        next: { ...cur, reason: sb.code, mode: 'terminal', draft: undefined, digest: undefined, draftComplete },
         resolved: false,
       }
     }
   } else if (cur.mode === 'terminal') {
-    if (isLiveReason(sb.code) && !sameBlockerReason(cur.reason, sb.code)) {
+    const draftComplete = sb.complete === false || sb.truncated === true ? false : sb.complete === true ? true : undefined
+    if (isLiveReason(sb.code) && (!sameBlockerReason(cur.reason, sb.code) || draftComplete !== cur.draftComplete)) {
       return {
-        next: { ...cur, reason: sb.code, draft: sb.draft, digest: sb.digest },
+        next: { ...cur, reason: sb.code, draft: sb.draft, digest: sb.digest, draftComplete },
         resolved: false,
       }
     }

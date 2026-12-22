@@ -136,6 +136,14 @@ func (ps *PaneSender) SetLockUIDForTest(uid uint32) {
 	ps.uid = uid
 }
 
+// SetSleepForTest overrides the internal sleep function for deterministic unit
+// tests (including cross-package producer-to-gateway contract tests).
+func (ps *PaneSender) SetSleepForTest(fn func(ctx context.Context, d time.Duration) error) {
+	if fn != nil {
+		ps.sleepFn = fn
+	}
+}
+
 func contextSleep(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
@@ -1438,6 +1446,13 @@ func (r *gatedRun) waiting() {
 		d := sha256Hex([]byte(r.agyBox + "\n"))
 		if d == r.pg.agy {
 			r.st = "idle"
+		} else if r.pg.gate == "free" && r.agyChev == '>' && !agyBoxHasText(box) && !agyBoxHasAttachments(box) {
+			up, down := agyBoxFoldedCounts(box)
+			if up == 0 && down == 0 {
+				r.st = "screen_changed"
+			} else {
+				r.st = "draft"
+			}
 		} else {
 			r.st = "draft"
 		}
@@ -1552,6 +1567,11 @@ func (r *gatedRun) checkInitialGate() int {
 		}
 		if r.st == "title-unread" {
 			return 11
+		}
+		if r.st == "screen_changed" {
+			r.refusalStage = "pre_type"
+			r.refusalReason = "screen_changed"
+			return 10
 		}
 		if r.st == "draft" {
 			return 17

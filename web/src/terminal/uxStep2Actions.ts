@@ -3,6 +3,10 @@ import { CONVO_NO_SESSION } from './conversationSend'
 
 export type WithdrawDraftResult = 'ok' | 'modified' | 'gone' | 'failed'
 
+// Mirrors internal/web/convo_sent.go sentMark = 6 (minimum non-whitespace runes
+// required by Claude Code and Codex sent_enter whole-text verification).
+export const SENT_ENTER_MIN_RUNES = 6
+
 export function isNoSessionId(session?: string | null): boolean {
   return !session || session === CONVO_NO_SESSION || session === 'NO_SESSION'
 }
@@ -40,6 +44,7 @@ export function shouldHydrateInitialSessionBind(input: HydrateInitialSessionInpu
 export interface AutoContinueInitialSessionInput {
   code?: string
   extraReason?: unknown
+  extraVerifiedSession?: unknown
   isBroadcast: boolean
   isSlashCommand: boolean
   isImmediate: boolean
@@ -50,12 +55,14 @@ export interface AutoContinueInitialSessionInput {
 /**
  * UX-2 controlled single auto-continue gate: only allows one automatic resend
  * when the backend explicitly proved `409 agent_changed` was caused by the
- * same process initializing its first 0-turn session (`initial_session_created`),
- * and the send is a regular single-target chat message (not broadcast, not
- * slash command, not immediate, not already retried).
+ * same process initializing its first 0-turn session (`initial_session_created`)
+ * AND returned the exact `verified_session` ID, and the send is a regular
+ * single-target chat message (not broadcast, not slash command, not immediate,
+ * not already retried).
  */
 export function canAutoContinueInitialSession(input: AutoContinueInitialSessionInput): boolean {
   if (input.code !== 'agent_changed' || input.extraReason !== 'initial_session_created') return false
+  if (typeof input.extraVerifiedSession !== 'string' || isNoSessionId(input.extraVerifiedSession)) return false
   if (input.isBroadcast || input.isSlashCommand || input.isImmediate || input.alreadyAutoContinued) return false
   const b = input.origBind
   if (!b || !b.pane || !(b.pid > 0) || !(b.start > 0)) return false
@@ -71,25 +78,38 @@ export interface ValidateInitialSessionRebindInput {
   curHostId: number
   origTerminalId?: string
   curTerminalId?: string
+  expectedVerifiedSession: string
   origBind: Pick<ConvoBind, 'pane' | 'pid' | 'start' | 'session'>
   nextBind?: Pick<ConvoBind, 'pane' | 'pid' | 'start' | 'session'> | null
+  entries?: ReadonlyArray<{ role?: string }>
+  queued?: ReadonlyArray<unknown>
 }
 
 /**
  * Verifies after `convo.refresh()` that the view is still mounted on the exact
  * same account, session, host, terminal, pane, and OS process `(pid, start)`,
- * and that `bind.session` has transitioned to a real non-empty session ID.
+ * that `bind.session` matches the exact backend-verified `verified_session`,
+ * and that the refreshed conversation has 0 user/assistant/summary entries and
+ * 0 queued messages.
  */
 export function validateInitialSessionRebind(input: ValidateInitialSessionRebindInput): boolean {
   if (!input.alive || !input.accountMatched) return false
   if (!input.origSessionId || input.curSessionId !== input.origSessionId) return false
   if (input.curHostId !== input.origHostId) return false
   if (input.origTerminalId && input.curTerminalId !== input.origTerminalId) return false
+  if (isNoSessionId(input.expectedVerifiedSession)) return false
   const orig = input.origBind
   const next = input.nextBind
   if (!next || !orig.pane || !(orig.pid > 0) || !(orig.start > 0)) return false
   if (next.pane !== orig.pane || next.pid !== orig.pid || next.start !== orig.start) return false
-  return !isNoSessionId(next.session)
+  if (next.session !== input.expectedVerifiedSession) return false
+  if (input.queued && input.queued.length > 0) return false
+  if (input.entries) {
+    for (const e of input.entries) {
+      if (e.role === 'user' || e.role === 'assistant' || e.role === 'summary') return false
+    }
+  }
+  return true
 }
 
 /**
@@ -100,6 +120,27 @@ export function validateInitialSessionRebind(input: ValidateInitialSessionRebind
  */
 export function isStuckSendErrorCode(code?: string): boolean {
   return code === 'typed_not_sent' || code === 'enter_not_taken'
+}
+
+/**
+ * P2-2: Reports whether backend `/conversation/sent-enter` can verify and
+ * submit this stuck draft: excludes opencode/devin/pi, requires >= 6
+ * non-whitespace runes for Claude/Codex (matching backend `sentMark`), and
+ * single-line non-empty text without trailing spaces for Antigravity.
+ */
+export function canSubmitStuckDraft(agent?: string, text?: string): boolean {
+  const kind = agent ?? 'claude'
+  const raw = text ?? ''
+  if (kind === 'claude' || kind === 'codex') {
+    const compact = raw.replace(/\s+/gu, '')
+    return [...compact].length >= SENT_ENTER_MIN_RUNES
+  }
+  if (kind === 'agy') {
+    const norm = raw.replace(/\r\n?/g, '\n').replace(/\n+$/g, '')
+    if (!norm || norm.includes('\n')) return false
+    return norm === norm.replace(/[ \t]+$/g, '')
+  }
+  return false
 }
 
 /**

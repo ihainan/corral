@@ -1,12 +1,16 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +22,7 @@ import (
 
 	"github.com/ihainan/corral/internal/auth"
 	"github.com/ihainan/corral/internal/config"
+	corraldagent "github.com/ihainan/corral/internal/corrald/agent"
 	"github.com/ihainan/corral/internal/corrald/proto"
 	"github.com/ihainan/corral/internal/store"
 	"github.com/ihainan/corral/internal/term"
@@ -187,14 +192,71 @@ func TestUXStep2_InitialSessionCreated(t *testing.T) {
 				})
 				code, _, body := decodeErrResp(t, rec)
 				ex, _ := body["extra"].(map[string]any)
-				if rec.Code != http.StatusConflict || code != "agent_changed" || ex["reason"] != "initial_session_created" {
-					t.Fatalf("got (%d, %q, %v), want 409 agent_changed reason=initial_session_created", rec.Code, code, body)
+				if rec.Code != http.StatusConflict || code != "agent_changed" || ex["reason"] != "initial_session_created" || ex["verified_session"] != newSID {
+					t.Fatalf("got (%d, %q, %v), want 409 agent_changed reason=initial_session_created verified_session=%s", rec.Code, code, body, newSID)
 				}
 			})
 		}
 	})
 
-	t.Run("non_empty_history_session_never_marked_initial", func(t *testing.T) {
+	t.Run("require_initial_session_rechecks_zero_history_before_sending", func(t *testing.T) {
+		claudeEmptyScreen := "────────────────────\n❯ \n────────────────────\n"
+		wantLog := logPathFor("claude", newSID)
+		var logBody atomic.Value
+		logBody.Store("")
+		withInitialSessionLogHook(t, func(_ context.Context, _ *term.Session, agent, logPath string) ([]byte, bool) {
+			if agent == "claude" && logPath == wantLog {
+				return []byte(logBody.Load().(string)), true
+			}
+			return nil, false
+		})
+		var sends atomic.Int32
+		env, lh := newUXStep2TestEnv(
+			t,
+			locateFor("claude", 100, 200, newSID, wantLog, 1700000000, 1700000005),
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return claudeEmptyScreen, 0
+				}
+				return "", 0
+			},
+			func(proto.PaneSendParams) proto.PaneSendResult {
+				sends.Add(1)
+				return proto.PaneSendResult{Exit: 0}
+			},
+		)
+
+		// 1) Still empty 0-turn session -> require_initial_session=true succeeds (200 OK).
+		recOK := callUXStep2Press(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": newSID,
+			"text": "hello", "require_initial_session": true,
+		})
+		if recOK.Code != http.StatusOK || sends.Load() != 1 {
+			t.Fatalf("empty session require_initial_session: status=%d sends=%d body=%s", recOK.Code, sends.Load(), recOK.Body.String())
+		}
+
+		// 2) Meanwhile a user message landed in the session -> require_initial_session=true refuses with plain 409 agent_changed (0 extra sends).
+		logBody.Store(`{"type":"user","uuid":"u1","timestamp":"2026-12-22T00:00:00Z","message":{"role":"user","content":"already wrote"}}` + "\n")
+		recRefused := callUXStep2Press(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": newSID,
+			"text": "hello", "require_initial_session": true,
+		})
+		code, _, resp := decodeErrResp(t, recRefused)
+		ex, _ := resp["extra"].(map[string]any)
+		if recRefused.Code != http.StatusConflict || code != "agent_changed" || ex["reason"] != nil || sends.Load() != 1 {
+			t.Fatalf("non-empty session with require_initial_session must refuse without initial_session_created: got (%d, %q, %v) sends=%d", recRefused.Code, code, resp, sends.Load())
+		}
+
+		// 3) require_initial_session rejected on non-send actions.
+		recBad := callUXStep2Press(env, lh, "interrupt", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": newSID, "require_initial_session": true,
+		})
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("require_initial_session on interrupt: status=%d, want 400", recBad.Code)
+		}
+	})
+
+	t.Run("non_empty_history_or_fork_or_partial_json_never_marked_initial", func(t *testing.T) {
 		for _, tc := range []struct {
 			name  string
 			agent string
@@ -206,9 +268,34 @@ func TestUXStep2_InitialSessionCreated(t *testing.T) {
 				`{"type":"user","uuid":"u1","timestamp":"2026-12-22T00:00:00Z","message":{"role":"user","content":"previous turn"}}` + "\n",
 			},
 			{
+				"claude_truncated_trailing_json",
+				"claude",
+				`{"type":"system","subtype":"init"}` + "\n" + `{"type":"user","message":{"role":"user","content":"half`,
+			},
+			{
 				"codex_has_user_turn",
 				"codex",
 				`{"type":"event_msg","timestamp":"2026-12-22T00:00:00Z","payload":{"type":"user_message","message":"previous turn"}}` + "\n",
+			},
+			{
+				"codex_history_base_rewind_or_fork",
+				"codex",
+				`{"type":"session_meta","payload":{"id":"` + newSID + `","history_mode":"paginated","history_base":{"thread_id":"` + oldSID + `","end_byte_offset":128,"end_ordinal_exclusive":4}}}` + "\n",
+			},
+			{
+				"codex_forked_from_id",
+				"codex",
+				`{"type":"session_meta","payload":{"id":"` + newSID + `","forked_from_id":"` + oldSID + `"}}` + "\n",
+			},
+			{
+				"codex_unpaired_response_item",
+				"codex",
+				`{"type":"session_meta","payload":{"id":"` + newSID + `"}}` + "\n" + `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}` + "\n",
+			},
+			{
+				"agy_has_user_input_step",
+				"agy",
+				`{"step_index":0,"step_type":"USER_INPUT","user_input":{"items":[{"text":"hi"}]}}` + "\n",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -227,9 +314,17 @@ func TestUXStep2_InitialSessionCreated(t *testing.T) {
 				code, _, body := decodeErrResp(t, rec)
 				ex, _ := body["extra"].(map[string]any)
 				if rec.Code != http.StatusConflict || code != "agent_changed" || ex["reason"] != nil {
-					t.Fatalf("non-empty history must NOT set initial_session_created: got (%d, %q, %v)", rec.Code, code, body)
+					t.Fatalf("%s must NOT set initial_session_created: got (%d, %q, %v)", tc.name, rec.Code, code, body)
 				}
 			})
+		}
+
+		// Verify initialSessionLogCommand checks non-symlink, regular file, and /proc/$pid mtime.
+		cmd := initialSessionLogCommand(1234, "/home/alice/.codex/sessions/2026/12/22/rollout-x.jsonl", 262144)
+		for _, want := range []string{`[ ! -L "$1" ]`, `[ -f "$1" ]`, `[ ! -L "${1%/*}" ]`, `/proc/$2`, `'1234'`} {
+			if !strings.Contains(cmd, want) {
+				t.Fatalf("initialSessionLogCommand missing %q: %s", want, cmd)
+			}
 		}
 	})
 
@@ -430,6 +525,229 @@ func TestUXStep2_PreTypeScreenChangedRetry(t *testing.T) {
 			t.Fatalf("non-plain sends must never retry screen_changed: sends=%d sleeps=%v", sends.Load(), *sleeps)
 		}
 	})
+
+	t.Run("mixed_exit24_and_exit10_respect_combined_cap_of_2_retries", func(t *testing.T) {
+		_, _, sleeps := withUXStep2FakeClock(t)
+		var sends atomic.Int32
+		env, lh := newUXStep2TestEnv(
+			t,
+			claudeLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "capture-pane") {
+					return claudeEmptyScreen, 0
+				}
+				return claudeLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				n := sends.Add(1)
+				if n%2 == 1 {
+					return proto.PaneSendResult{Exit: exitCheckFailed, Reason: "check_failed"}
+				}
+				return proto.PaneSendResult{Exit: 10, Stage: "pre_type", Reason: "screen_changed"}
+			},
+		)
+		rec := callUXStep2Press(env, lh, "send", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID, "text": "hello",
+		})
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("mixed retries: status=%d, want 409", rec.Code)
+		}
+		if sends.Load() != 3 || len(*sleeps) != 2 {
+			t.Fatalf("mixed exit 24 + exit 10 must cap at 2 retries (3 attempts): sends=%d sleeps=%v", sends.Load(), *sleeps)
+		}
+	})
+
+	t.Run("real_corrald_afree_producer_transient_empty_chrome_redraw_retries_and_succeeds", func(t *testing.T) {
+		_, _, sleeps := withUXStep2FakeClock(t)
+		const agySID = "55555555-6666-4777-8888-999999999999"
+		ruleA := strings.Repeat("─", 40)
+		ruleB := strings.Repeat("─", 44)
+		// Gateway pre-read sees 40-col empty box, host sees transient 44-col redraw (e.g. pane resize,
+		// box still provably empty!) on attempt 1 -> real corraldagent.PaneSender returns Exit=10
+		// Stage="pre_type" KeysSent=0 Reason="screen_changed"; gateway retries once (180ms), re-reads
+		// 44-col screen, and real PaneSender matches afree:<digestB>, pastes, presses enter -> 200 OK!
+		screenA := "Done.\n" + ruleA + "\n> \x1b[90mType your message\x1b[0m\n" + ruleA + "\n"
+		screenB := "Done.\n" + ruleB + "\n> \x1b[90mType your message\x1b[0m\n" + ruleB + "\n"
+		screenDraft := "Done.\n" + ruleB + "\n> user typed real draft\n" + ruleB + "\n"
+
+		home := t.TempDir()
+		procRoot := t.TempDir()
+		const (
+			pid   int64 = 51001
+			start int64 = 9876543
+		)
+		presDir := filepath.Join(home, ".gemini", "antigravity-cli", "presence")
+		if err := os.MkdirAll(presDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(presDir, agySID+".lock")
+		if err := os.WriteFile(lockPath, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pdir := filepath.Join(procRoot, strconv.FormatInt(pid, 10))
+		if err := os.MkdirAll(filepath.Join(pdir, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(pdir, "comm"), []byte("agy\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(pdir, "cmdline"), []byte("agy\x00"), 0o644)
+		statLine := fmt.Sprintf("%d (agy) S 1 %d 1 0 %d 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 0 0\n", pid, pid, pid, start)
+		_ = os.WriteFile(filepath.Join(pdir, "stat"), []byte(statLine), 0o644)
+		_ = os.WriteFile(filepath.Join(pdir, "environ"), []byte(fmt.Sprintf("HOME=%s\x00HERDR_PANE_ID=w1:p1\x00", home)), 0o644)
+		if err := os.Symlink(lockPath, filepath.Join(pdir, "fd", "7")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Start a real Unix socket fake herdr server for the real corraldagent.PaneSender.
+		sockDir, err := os.MkdirTemp("", "ux2-hd-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sock := filepath.Join(sockDir, "h.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		var hostMu sync.Mutex
+		curHostScreen := screenB
+		var pastedTexts []string
+		var sentKeys []string
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					sc := bufio.NewScanner(c)
+					if !sc.Scan() {
+						return
+					}
+					var req struct {
+						ID     string         `json:"id"`
+						Method string         `json:"method"`
+						Params map[string]any `json:"params"`
+					}
+					if json.Unmarshal(sc.Bytes(), &req) != nil {
+						return
+					}
+					var res any = map[string]any{"ok": true}
+					hostMu.Lock()
+					switch req.Method {
+					case "pane.read":
+						res = map[string]any{"read": map[string]any{"text": curHostScreen}}
+					case "pane.send_text":
+						if s, ok := req.Params["text"].(string); ok {
+							pastedTexts = append(pastedTexts, s)
+							pasted := strings.TrimSuffix(strings.TrimPrefix(s, "\x1b[200~"), "\x1b[201~")
+							curHostScreen = "Done.\n" + ruleB + "\n> " + pasted + "\n" + ruleB + "\n"
+						}
+					case "pane.send_keys":
+						if ks, ok := req.Params["keys"].([]any); ok {
+							for _, k := range ks {
+								sentKeys = append(sentKeys, fmt.Sprint(k))
+							}
+						}
+						// Simulate agy consuming the submitted message and clearing the input box.
+						curHostScreen = screenB
+					}
+					hostMu.Unlock()
+					b, _ := json.Marshal(map[string]any{"id": req.ID, "result": res})
+					_, _ = c.Write(append(b, '\n'))
+				}(conn)
+			}
+		}()
+
+		uid := uint32(os.Geteuid())
+		loc, err := corraldagent.NewLocator(corraldagent.LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+		if err != nil {
+			t.Fatal(err)
+		}
+		val := corraldagent.NewPathValidator(home, uid, procRoot)
+		val.UpdateHerdrSockets(corraldagent.LocateScopeFull, []string{sock})
+		ps := corraldagent.NewPaneSender(loc, val, corraldagent.NewTmuxExecutor(home), corraldagent.NewHerdrExecutorForTest(uid, procRoot, val))
+		ps.SetRuntimeDirForTest(t.TempDir())
+		ps.SetSleepForTest(func(context.Context, time.Duration) error { return nil })
+
+		agyLocate := func() string {
+			return fmt.Sprintf("panetty=/dev/pts/1\x00pid=%d\nstart=%d\nprocstart=%d\nfg=1\nsid=%s\nlog=%s/.gemini/antigravity-cli/brain/%s/.system_generated/logs/transcript_full.jsonl\ncwd=/repo\nagent=agy\nanc=50:bash,10:herdr\nHERDR_PANE_ID=w1:p1\nHERDR_SOCKET_PATH=%s\ntty=/dev/pts/1\x00",
+				pid, start, start, agySID, home, agySID, sock)
+		}
+
+		var gwCaptures atomic.Int32
+		var hostCalls atomic.Int32
+		var firstRes proto.PaneSendResult
+		env, lh := newUXStep2TestEnv(
+			t,
+			agyLocate,
+			func(cmd string) (string, uint32) {
+				if strings.Contains(cmd, "pane read") || strings.Contains(cmd, "herdr") || strings.Contains(cmd, "capture-pane") {
+					n := gwCaptures.Add(1)
+					if n == 1 {
+						return screenA, 0
+					}
+					hostMu.Lock()
+					out := curHostScreen
+					hostMu.Unlock()
+					return out, 0
+				}
+				return agyLocate(), 0
+			},
+			func(p proto.PaneSendParams) proto.PaneSendResult {
+				n := hostCalls.Add(1)
+				res := ps.Send(context.Background(), p)
+				if n == 1 {
+					firstRes = res
+				}
+				return res
+			},
+		)
+		env.sess.Persistence = store.PersistHerdr
+		env.srv.herdrSocks = herdrSockets{path: map[string]string{env.sess.ID: sock}}
+
+		// 1) Transient chrome redraw (14% -> 15%, box still empty):
+		//    Real PaneSender.Send returns Exit=10, Stage="pre_type", KeysSent=0, Reason="screen_changed".
+		//    Gateway retries once (180ms), re-reads 15% screen, and real PaneSender sends & returns Exit=0 -> 200 OK!
+		rec := callUXStep2Press(env, lh, "send", map[string]any{
+			"pane": "w1:p1", "pid": pid, "start": start, "session": agySID, "text": "hello agy",
+		})
+		if firstRes.Exit != 10 || firstRes.Stage != "pre_type" || firstRes.KeysSent != 0 || firstRes.Reason != "screen_changed" {
+			t.Fatalf("real PaneSender attempt 1 = %+v, want exit=10 stage=pre_type keys_sent=0 reason=screen_changed", firstRes)
+		}
+		if rec.Code != http.StatusOK || hostCalls.Load() != 2 || len(*sleeps) != 1 || (*sleeps)[0] != 180*time.Millisecond {
+			t.Fatalf("afree transient chrome retry: status=%d hostCalls=%d sleeps=%v body=%s", rec.Code, hostCalls.Load(), *sleeps, rec.Body.String())
+		}
+		hostMu.Lock()
+		gotPasted := append([]string(nil), pastedTexts...)
+		hostMu.Unlock()
+		if len(gotPasted) != 1 || !strings.Contains(gotPasted[0], "hello agy") {
+			t.Fatalf("expected exactly 1 paste of 'hello agy', got %v", gotPasted)
+		}
+
+		// 2) Real user draft appeared -> real PaneSender returns Exit 17 draft, ZERO retries, ZERO pastes!
+		gwCaptures.Store(0)
+		hostCalls.Store(0)
+		*sleeps = nil
+		hostMu.Lock()
+		curHostScreen = screenDraft
+		pastedTexts = nil
+		hostMu.Unlock()
+		rec2 := callUXStep2Press(env, lh, "send", map[string]any{
+			"pane": "w1:p1", "pid": pid, "start": start, "session": agySID, "text": "hello agy",
+		})
+		if code, _, _ := decodeErrResp(t, rec2); rec2.Code != http.StatusConflict || code != "draft" || hostCalls.Load() != 1 || len(*sleeps) != 0 {
+			t.Fatalf("afree real draft must NOT retry: status=%d code=%q hostCalls=%d sleeps=%v", rec2.Code, code, hostCalls.Load(), *sleeps)
+		}
+		hostMu.Lock()
+		gotPasted2 := len(pastedTexts)
+		hostMu.Unlock()
+		if gotPasted2 != 0 {
+			t.Fatalf("afree real draft must send 0 pastes, got %d", gotPasted2)
+		}
+	})
 }
 
 func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
@@ -506,7 +824,39 @@ func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
 			t.Fatalf("folded paste must NOT call PaneSend: sends=%d", sends.Load())
 		}
 
-		// 4. expected_text rejected for action=="send" -> 400 bad_request.
+		// 4. P1-4: double spaces, short-line newlines, and picture paths must return 409 draft_modified (0 keys).
+		doubleSpaceScreen := "────────────────────\n❯ a  b\n────────────────────\n"
+		curScreen.Store(doubleSpaceScreen)
+		recSpace := callUXStep2Press(env, lh, "box_draft", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID,
+			"action": "clear", "expected_text": "a b",
+		})
+		if code, _, _ := decodeErrResp(t, recSpace); recSpace.Code != http.StatusConflict || code != "draft_modified" || sends.Load() != 1 {
+			t.Fatalf("claude double-space mismatch: status=%d code=%q sends=%d", recSpace.Code, code, sends.Load())
+		}
+
+		shortNewlineScreen := "────────────────────────────────────────\n❯ a\n  b\n────────────────────────────────────────\n"
+		curScreen.Store(shortNewlineScreen)
+		recNL := callUXStep2Press(env, lh, "box_draft", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID,
+			"action": "clear", "expected_text": "a b",
+		})
+		if code, _, _ := decodeErrResp(t, recNL); recNL.Code != http.StatusConflict || code != "draft_modified" || sends.Load() != 1 {
+			t.Fatalf("claude short-line newline mismatch: status=%d code=%q sends=%d", recNL.Code, code, sends.Load())
+		}
+
+		imgScreen := "────────────────────\n❯ [Image #1] check this\n────────────────────\n"
+		curScreen.Store(imgScreen)
+		recImg := callUXStep2Press(env, lh, "box_draft", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID,
+			"action": "clear", "expected_text": "/tmp/shot.png check this",
+		})
+		if code, _, _ := decodeErrResp(t, recImg); recImg.Code != http.StatusConflict || code != "draft_modified" || sends.Load() != 1 {
+			t.Fatalf("claude image replacement must refuse: status=%d code=%q sends=%d", recImg.Code, code, sends.Load())
+		}
+
+		// 5. expected_text rejected for action=="send" -> 400 bad_request.
+		curScreen.Store(draftScreen)
 		rec4 := callUXStep2Press(env, lh, "box_draft", map[string]any{
 			"pane": "%0", "pid": 100, "start": 200, "session": claudeSID,
 			"action": "send", "expected_text": "hello claude draft",
@@ -568,6 +918,38 @@ func TestUXStep2_BoxDraftExpectedTextWithdraw(t *testing.T) {
 		})
 		if code, _, _ := decodeErrResp(t, recFold); recFold.Code != http.StatusConflict || code != "draft_modified" || sends.Load() != 1 {
 			t.Fatalf("codex folded: status=%d code=%q sends=%d", recFold.Code, code, sends.Load())
+		}
+
+		// P1-3: blank line + appended paragraph or [Image #1] without real footer MUST return 409 draft_modified (0 keys).
+		for _, tc := range []struct {
+			name string
+			scr  string
+			want string
+		}{
+			{"blank_line_extra_para", "› 继续\n\n  新增段落\n", "继续"},
+			{"blank_line_image_token", "› 继续\n\n  [Image #1]\n", "继续"},
+			{"double_space_mismatch", "› a  b\n\n  ? for shortcuts\n", "a b"},
+			{"short_newline_mismatch", "› a\n  b\n\n  ? for shortcuts\n", "a b"},
+			{"picture_path_rejected", "› [Image #1] ok\n\n  ? for shortcuts\n", "/tmp/a.png ok"},
+		} {
+			curScreen.Store(tc.scr)
+			recBad := callUXStep2Press(env, lh, "box_draft", map[string]any{
+				"pane": "%0", "pid": 100, "start": 200, "session": codexSID,
+				"action": "clear", "expected_text": tc.want,
+			})
+			if code, _, _ := decodeErrResp(t, recBad); recBad.Code != http.StatusConflict || code != "draft_modified" || sends.Load() != 1 {
+				t.Fatalf("codex %s: status=%d code=%q sends=%d, want 409 draft_modified with 0 extra sends", tc.name, recBad.Code, code, sends.Load())
+			}
+		}
+
+		// Genuine multi-paragraph draft without footer matches verbatim -> 200 OK.
+		curScreen.Store("› 第一段\n\n  第二段\n")
+		recMulti := callUXStep2Press(env, lh, "box_draft", map[string]any{
+			"pane": "%0", "pid": 100, "start": 200, "session": codexSID,
+			"action": "clear", "expected_text": "第一段\n\n第二段",
+		})
+		if recMulti.Code != http.StatusOK || sends.Load() != 2 {
+			t.Fatalf("codex genuine multi-paragraph match: status=%d sends=%d body=%s", recMulti.Code, sends.Load(), recMulti.Body.String())
 		}
 	})
 

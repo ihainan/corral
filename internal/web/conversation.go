@@ -8621,7 +8621,11 @@ type convoPressBody struct {
 	// Immediate: (a message to Antigravity CLI) submitted with Alt+M to
 	// bypass queuing and join the current turn right away.
 	Immediate bool `json:"immediate"`
-	Live      bool `json:"live"` // (panel: the terminal shown as it is, not a panel of its own)
+	// RequireInitialSession: (send auto-continue after initial_session_created)
+	// re-verifies on the server that the bound session is still an empty 0-turn
+	// initial session before typing anything.
+	RequireInitialSession bool `json:"require_initial_session,omitempty"`
+	Live                  bool `json:"live"` // (panel: the terminal shown as it is, not a panel of its own)
 	// (card: its key, and the card as the page shows it.)
 	Key  string     `json:"key"`
 	Card *convoCard `json:"card"`
@@ -8656,6 +8660,7 @@ var (
 
 	sendScreenChangedMaxRetries = 2
 	sendScreenChangedRetryDelay = 180 * time.Millisecond
+	sendCombinedMaxRetries      = 2
 
 	initialSessionLogMaxBytes   = 256 << 10
 	initialSessionLogReaderMu   sync.RWMutex
@@ -8671,21 +8676,25 @@ const (
 // convoPressWithBody: a plain message that the host could not check (exit 24,
 // nothing written) or refused before typing due to a transient screen refresh
 // (exit 10 in pre_type/pre_submit with 0 keys sent) is tried again from the
-// start, every check made anew, within sendCheckFailedRetryWindow.
+// start, every check made anew, at most sendCombinedMaxRetries times total
+// within sendCheckFailedRetryWindow.
 func (s *Server) convoPressWithBody(w http.ResponseWriter, r *http.Request, what string, sess *term.Session, b convoPressBody, err error) {
 	deadline := sendCheckFailedNow().Add(sendCheckFailedRetryWindow)
 	tries := sendCheckFailedMaxRetries
 	screenTries := sendScreenChangedMaxRetries
+	totalCap := sendCombinedMaxRetries
 	if what != "send" || b.Queue || b.Fill || err != nil {
 		tries = 0
 		screenTries = 0
+		totalCap = 0
 	}
 	checkN, screenN := 0, 0
 	for {
+		total := checkN + screenN
 		kind := s.convoPressAttempt(w, r, what, sess, b, err, sendAttempt{
-			repeat:     checkN+screenN > 0,
-			last:       checkN >= tries,
-			lastScreen: screenN >= screenTries,
+			repeat:     total > 0,
+			last:       checkN >= tries || total >= totalCap,
+			lastScreen: screenN >= screenTries || total >= totalCap,
 			deadline:   deadline,
 		})
 		switch kind {
@@ -8711,14 +8720,24 @@ func isInitialNoSession(sid string) bool {
 	return sid == "" || sid == convoNoSession || sid == "NO_SESSION"
 }
 
-func initialSessionLogCommand(logPath string, maxBytes int) string {
+func initialSessionLogCommand(pid int64, logPath string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = initialSessionLogMaxBytes
 	}
-	return "sh -c " + sshx.QuoteShell(`[ ! -L "$1" ] && [ -f "$1" ] && [ ! -L "${1%/*}" ] || exit 1; sz=$(wc -c < "$1" 2>/dev/null) || exit 1; [ "$sz" -le `+strconv.Itoa(maxBytes)+` ] || exit 2; cat -- "$1"`) + " corral " + sshx.QuoteShell(logPath)
+	script := `[ ! -L "$1" ] && [ -f "$1" ] && [ ! -L "${1%/*}" ] || exit 1; ` +
+		`if [ -n "$2" ] && [ -d "/proc/$2" ]; then ` +
+		`pm=$(stat -c %Y "/proc/$2" 2>/dev/null); fm=$(stat -c %Y "$1" 2>/dev/null); ` +
+		`if [ -n "$pm" ] && [ -n "$fm" ] && [ $((fm + 5)) -lt "$pm" ]; then exit 3; fi; ` +
+		`fi; ` +
+		`sz=$(wc -c < "$1" 2>/dev/null) || exit 1; [ "$sz" -le ` + strconv.Itoa(maxBytes) + ` ] || exit 2; cat -- "$1"`
+	pidArg := ""
+	if pid > 0 {
+		pidArg = strconv.FormatInt(pid, 10)
+	}
+	return "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(logPath) + " " + sshx.QuoteShell(pidArg)
 }
 
-func (s *Server) readInitialSessionLog(ctx context.Context, sess *term.Session, agent, logPath string) ([]byte, bool) {
+func (s *Server) readInitialSessionLog(ctx context.Context, sess *term.Session, agent string, pid int64, logPath string) ([]byte, bool) {
 	initialSessionLogReaderMu.RLock()
 	hook := initialSessionLogReaderHook
 	initialSessionLogReaderMu.RUnlock()
@@ -8731,17 +8750,104 @@ func (s *Server) readInitialSessionLog(ctx context.Context, sess *term.Session, 
 	}
 	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	res, err := sshx.Exec(tctx, sess.Client(), initialSessionLogCommand(logPath, initialSessionLogMaxBytes), initialSessionLogMaxBytes+64, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
+	res, err := sshx.Exec(tctx, sess.Client(), initialSessionLogCommand(pid, logPath, initialSessionLogMaxBytes), initialSessionLogMaxBytes+64, sshx.ExecOptions{Interactive: true, AwaitSlot: time.Second})
 	if err != nil {
 		return nil, false
 	}
 	return res.Out, true
 }
 
+func jsonFieldNonEmpty(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`)) && !bytes.Equal(trimmed, []byte("{}")) && !bytes.Equal(trimmed, []byte("[]"))
+}
+
+func initialSessionLineAllowed(agent string, line []byte) bool {
+	if !json.Valid(line) {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(line, &obj); err != nil || obj == nil {
+		return false
+	}
+	readStr := func(m map[string]json.RawMessage, k string) string {
+		var s string
+		if raw, ok := m[k]; ok {
+			_ = json.Unmarshal(raw, &s)
+		}
+		return s
+	}
+	switch agent {
+	case "codex":
+		switch readStr(obj, "type") {
+		case "session_meta":
+			// Reject paginated/rewound/forked sessions that inherit history from a parent log.
+			if !codexHeadStarts(append(append([]byte(nil), line...), '\n')) {
+				return false
+			}
+			var payload map[string]json.RawMessage
+			if raw, ok := obj["payload"]; ok && len(bytes.TrimSpace(raw)) > 0 {
+				if err := json.Unmarshal(raw, &payload); err != nil {
+					return false
+				}
+				for _, k := range []string{"history_base", "forked_from_id", "parent_thread_id", "parent_session_id", "parent_id"} {
+					if jsonFieldNonEmpty(payload[k]) {
+						return false
+					}
+				}
+			}
+			return true
+		case "turn_context":
+			var payload map[string]json.RawMessage
+			if raw, ok := obj["payload"]; ok && len(bytes.TrimSpace(raw)) > 0 {
+				if err := json.Unmarshal(raw, &payload); err != nil {
+					return false
+				}
+				for _, k := range []string{"message", "user_message", "prompt", "input"} {
+					if jsonFieldNonEmpty(payload[k]) {
+						return false
+					}
+				}
+			}
+			return true
+		default:
+			// Reject response_item, event_msg, compacted, or any unknown record type.
+			return false
+		}
+	case "claude":
+		switch readStr(obj, "type") {
+		case "system":
+			sub := readStr(obj, "subtype")
+			if sub != "" && sub != "init" {
+				return false
+			}
+			if jsonFieldNonEmpty(obj["message"]) || jsonFieldNonEmpty(obj["content"]) || jsonFieldNonEmpty(obj["summary"]) {
+				return false
+			}
+			return true
+		case "file-history-snapshot", "permission-mode", "custom-title", "agent-name":
+			return !jsonFieldNonEmpty(obj["message"]) && !jsonFieldNonEmpty(obj["summary"])
+		default:
+			return false
+		}
+	case "agy":
+		// Antigravity transcript_full.jsonl only writes conversation steps
+		// (USER_INPUT, PLANNER_RESPONSE, GENERIC, SYSTEM_MESSAGE, CHECKPOINT);
+		// an initial 0-turn session has 0 lines (empty file) or pure metadata
+		// lines with no step_type/content.
+		if jsonFieldNonEmpty(obj["step_type"]) || jsonFieldNonEmpty(obj["type"]) || jsonFieldNonEmpty(obj["user_input"]) || jsonFieldNonEmpty(obj["planner_response"]) || jsonFieldNonEmpty(obj["message"]) {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 // initialSessionLogHasZeroUserTurns reports whether raw log bytes represent a
-// brand-new initial session with 0 user/assistant/summary turns and 0 queued
-// messages. Any existing user turn (e.g. /resume of an older session or a
-// message already sent in the terminal) fails closed.
+// brand-new initial session with strictly allowed initialization metadata only,
+// 0 incomplete JSON lines, 0 parent/history chains, 0 user/assistant/summary
+// turns, and 0 queued messages. Any ambiguity fails closed.
 func initialSessionLogHasZeroUserTurns(agent string, raw []byte) bool {
 	switch agent {
 	case "claude", "codex", "agy":
@@ -8751,19 +8857,23 @@ func initialSessionLogHasZeroUserTurns(agent string, raw []byte) bool {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return true
 	}
+	for _, rawLine := range bytes.Split(raw, []byte("\n")) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
+			continue
+		}
+		if !initialSessionLineAllowed(agent, line) {
+			return false
+		}
+	}
 	data := raw
 	if data[len(data)-1] != '\n' {
 		data = append(append([]byte(nil), data...), '\n')
 	}
 	p := convo.New(agent)
 	p.Feed(data)
-	if p.Trimmed() || len(p.Queued()) > 0 {
+	if p.Trimmed() || len(p.Queued()) > 0 || len(p.Since(0)) > 0 {
 		return false
-	}
-	for _, e := range p.Since(0) {
-		if e.Role == convo.RoleUser || e.Role == convo.RoleAssistant || e.Role == convo.RoleSummary {
-			return false
-		}
 	}
 	return true
 }
@@ -8773,13 +8883,22 @@ func initialSessionLogHasZeroUserTurns(agent string, raw []byte) bool {
 // NO_SESSION just initialized its first empty session (0 completed user turns),
 // never because of a process restart or /new / /resume onto a non-empty session.
 func (s *Server) isInitialSessionCreated(ctx context.Context, sess *term.Session, b convoPressBody, front *convoProc) bool {
+	if !isInitialNoSession(b.Session) {
+		return false
+	}
+	return s.verifyZeroTurnInitialSession(ctx, sess, b, front)
+}
+
+// verifyZeroTurnInitialSession checks that front is the exact same foreground
+// process (pid, start) with a real newly created non-empty log path whose
+// mtime does not predate process start and whose contents strictly satisfy
+// initialSessionLogHasZeroUserTurns. Used both when emitting
+// initial_session_created and when re-verifying require_initial_session=true.
+func (s *Server) verifyZeroTurnInitialSession(ctx context.Context, sess *term.Session, b convoPressBody, front *convoProc) bool {
 	if front == nil || !front.fg || front.agent == "pi" {
 		return false
 	}
 	if b.PID <= 0 || b.Start <= 0 || front.pid != b.PID || front.start != b.Start {
-		return false
-	}
-	if !isInitialNoSession(b.Session) {
 		return false
 	}
 	if front.sid == "" || isInitialNoSession(front.sid) || strings.TrimSpace(front.log) == "" {
@@ -8790,7 +8909,7 @@ func (s *Server) isInitialSessionCreated(ctx context.Context, sess *term.Session
 	if front.started > 0 && front.wrote > 0 && front.wrote+5000 < front.started {
 		return false
 	}
-	raw, ok := s.readInitialSessionLog(ctx, sess, front.agent, front.log)
+	raw, ok := s.readInitialSessionLog(ctx, sess, front.agent, front.pid, front.log)
 	if !ok {
 		return false
 	}
@@ -8857,6 +8976,9 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		}
 	}
 	if b.ExpectedText != "" && (what != "box_draft" || b.Action != "clear") {
+		otherBad = true
+	}
+	if b.RequireInitialSession && what != "send" {
 		otherBad = true
 	}
 	if b.Action != "" && what != "box_draft" {
@@ -9428,14 +9550,25 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 	}
 	if front == nil || front.pid != b.PID || front.start != b.Start || (front.sid != b.Session && !(lookOnly && front.sid == "")) {
 		reason = "agent_changed"
-		if what == "send" && s.isInitialSessionCreated(ctx, sess, b, front) {
+		if what == "send" && !b.RequireInitialSession && s.isInitialSessionCreated(ctx, sess, b, front) {
 			writeErrorExtra(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent", map[string]any{
-				"reason": "initial_session_created",
+				"reason":           "initial_session_created",
+				"verified_session": front.sid,
 			})
 			return
 		}
 		writeError(w, http.StatusConflict, "agent_changed", "that pane no longer runs this agent")
 		return
+	}
+	// P0-1: When the frontend auto-continues with require_initial_session=true,
+	// re-verify right before typing that the target session is STILL a 0-turn
+	// initial session (never switched via /resume or already written to).
+	if what == "send" && b.RequireInitialSession {
+		if !s.verifyZeroTurnInitialSession(ctx, sess, b, front) {
+			reason = "agent_changed"
+			writeError(w, http.StatusConflict, "agent_changed", "that session is no longer empty; review before sending")
+			return
+		}
 	}
 	replyAgentName = front.agent
 	// (Claude Code's own keys and picker: not for Codex or OpenCode. A
