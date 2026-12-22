@@ -333,15 +333,15 @@ export function matchMergedSent<P extends Waiting>(
     if (s.seq === undefined || isCommand(p.text)) continue
     // Exact 1-to-1 match (including 64 KiB truncated turns): this turn is completely accounted for by p alone.
     if (sameOrTruncatedMessage(s.text, p.text, s.imagePaths, s.truncated)) continue
-    const candidates = waiting.filter(
-      (q) => q.id !== p.id && !consumed.has(q.id) && !isCommand(q.text) && camesAfter(s, q),
-    )
-    if (candidates.length === 0) continue
+    const pIdx = waiting.findIndex((w) => w.id === p.id)
+    if (pIdx < 0) continue
     const group: P[] = [p]
     let matchedGroup: P[] | null = null
-    const limit = Math.min(candidates.length, 16)
-    for (let i = 0; i < limit; i++) {
-      group.push(candidates[i])
+    const limit = Math.min(waiting.length, pIdx + 17)
+    for (let i = pIdx + 1; i < limit; i++) {
+      const q = waiting[i]
+      if (consumed.has(q.id) || isCommand(q.text) || !camesAfter(s, q)) break
+      group.push(q)
       if (sameOrTruncatedMessage(s.text, group.map((x) => x.text).join('\n'), s.imagePaths, s.truncated)) {
         matchedGroup = [...group]
         break

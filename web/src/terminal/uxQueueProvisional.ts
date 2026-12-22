@@ -338,10 +338,6 @@ export interface ClaimQueuedCarryResult {
   claimedKeys: Set<number>
 }
 
-function queueSubMatchesCarry(q: Submission, c: QueuedConsumedCarry): boolean {
-  return q.key === c.queueKey || sameMessage(q.text, c.text) || matchesUntimedQueueText(q.text, c.text)
-}
-
 /**
  * Claims newly logged user entries (`s.seq !== undefined`) that correspond to
  * previously queue-consumed messages before `pairSent` runs, preventing a
@@ -361,15 +357,11 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
   if (carry.length === 0) return { nextCarry: [], claimedKeys }
 
   // Unconditionally drop carries that already expired (`>= leftTtlMs` since
-  // leaving `convo.queued` and not currently back in `allQueueSubs`) so an
-  // expired item can NEVER resurrect on a later status transition.
+  // leaving `convo.queued`) so an expired item can NEVER resurrect on a later
+  // status transition or when a new same-text message enters `allQueueSubs`.
   const liveCarry: QueuedConsumedCarry[] = []
   for (const c of carry) {
-    if (
-      c.leftQueueAtMs !== undefined &&
-      nowMs - c.leftQueueAtMs >= leftTtlMs &&
-      !allQueueSubs.some((q) => queueSubMatchesCarry(q, c))
-    ) {
+    if (c.leftQueueAtMs !== undefined && nowMs - c.leftQueueAtMs >= leftTtlMs) {
       continue
     }
     liveCarry.push(c)

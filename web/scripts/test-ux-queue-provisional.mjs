@@ -1357,4 +1357,123 @@ const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta
   )
 }
 
+// ===========================================================================
+// Final boundary regressions: expired carry eviction & forward-only merged match
+// ===========================================================================
+{
+  const bindKey = 'w1:p1 300 20 sess-final'
+  const zeroKey = 'w1:p1 300 20 00000000-0000-0000-0000-000000000000'
+  const t0 = Date.parse('2026-12-22T11:00:00Z')
+
+  // Case A: An expired carry ("repeat", leftQueueAtMs >= 16s ago) must be
+  // unconditionally evicted even when a brand-new same-text message (different
+  // queueKey) enters `allQueueSubs`, so the old carry never resurrects or steals
+  // the new message's eventual logged entry.
+  {
+    const oldQueueSub = queueRows([{ text: 'repeat', ts: new Date(t0 + 100).toISOString() }])[0]
+    const newQueueSub = queueRows([{ text: 'repeat', ts: new Date(t0 + 17_000).toISOString() }])[0]
+    assert.notEqual(newQueueSub.key, oldQueueSub.key, 'new queued message must have a distinct queueKey')
+
+    const leftAt = t0 + 1_000
+    const tExpired = leftAt + 16_000
+    assert.ok(tExpired - leftAt >= QUEUED_CARRY_LEFT_TTL_MS)
+
+    const expiredCarry = [
+      { id: 1301, text: 'repeat', after: 2, at: t0, queueKey: oldQueueSub.key, leftQueueAtMs: leftAt },
+    ]
+    const used = new Set([oldQueueSub.key])
+
+    const evictRes = claimQueuedCarryEntries({
+      carry: expiredCarry,
+      entrySubs: [],
+      allQueueSubs: [newQueueSub],
+      used,
+      nowMs: tExpired,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(evictRes.nextCarry.length, 0, 'expired carry must be evicted even when a new same-text item is in allQueueSubs')
+    assert.equal(evictRes.claimedKeys.size, 0)
+
+    // When the new same-text message lands at seq=8, the expired carry must not
+    // resurrect or steal seq=8; the new pending send reconciles cleanly.
+    const sentNew = [{ id: 1302, text: 'repeat', bind: bindKey, after: 2, gen: 1, at: tExpired - 200 }]
+    const entriesNew = [
+      { role: 'user', seq: 8, ts: new Date(tExpired + 500).toISOString(), parts: [{ kind: 'text', text: 'repeat' }] },
+    ]
+    const claimAtLog = claimQueuedCarryEntries({
+      carry: expiredCarry,
+      entrySubs: buildUserEntrySubmissions(entriesNew),
+      allQueueSubs: [newQueueSub],
+      used,
+      nowMs: tExpired + 600,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(claimAtLog.nextCarry.length, 0)
+    assert.equal(claimAtLog.claimedKeys.size, 0, 'expired carry must not claim seq=8 belonging to new message')
+
+    const matchedNew = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesNew,
+      convoQueued: [{ text: 'repeat', ts: new Date(t0 + 17_000).toISOString() }],
+      agy: false,
+      queueShown: false,
+      agentStatus: 'working',
+      bindKey,
+      zeroKey,
+      sent: sentNew,
+      used,
+      queuedCarry: expiredCarry,
+      nowMs: tExpired + 600,
+    })
+    assert.deepEqual([...matchedNew], [1302], 'new same-text send must reconcile cleanly without being stolen by expired carry')
+  }
+
+  // Case B: waiting = [B1(id=1, "B", unknownResult), A(id=2, "A", unknownResult), B2(id=3, "B")]
+  // with single merged logged turn "A\nB" (seq=10) must consume ONLY A(id=2) and B2(id=3),
+  // preserving the earlier skipped B1(id=1) warning intact.
+  {
+    const waiting = [
+      { id: 1, text: 'B', bind: bindKey, after: 2, gen: 1, at: t0, unknownResult: true },
+      { id: 2, text: 'A', bind: bindKey, after: 2, gen: 1, at: t0 + 200, unknownResult: true },
+      { id: 3, text: 'B', bind: bindKey, after: 2, gen: 1, at: t0 + 400 },
+    ]
+    const mergedSub = [{ key: 10, seq: 10, ts: new Date(t0 + 1_000).toISOString(), text: 'A\nB' }]
+
+    const paired = pairSent(waiting, mergedSub, new Set())
+    assert.equal(paired.length, 1)
+    assert.equal(paired[0].p.id, 2, 'pairSent must pair merged "A\\nB" with A(id=2)')
+    const gone = new Set(paired.map((f) => f.p.id))
+    const mergedExtra = matchMergedSent(waiting, paired, gone)
+    for (const { p: q } of mergedExtra) gone.add(q.id)
+    assert.deepEqual(
+      [...gone].sort((a, b) => a - b),
+      [2, 3],
+      'pairSent + matchMergedSent must consume only A(id=2) and consecutive successor B2(id=3), preserving earlier B1(id=1)',
+    )
+
+    const matchedRender = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: [
+        { role: 'user', seq: 10, ts: new Date(t0 + 1_000).toISOString(), parts: [{ kind: 'text', text: 'A\nB' }] },
+      ],
+      convoQueued: [],
+      agy: true,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: waiting,
+      used: new Set(),
+    })
+    assert.deepEqual(
+      [...matchedRender].sort((a, b) => a - b),
+      [2, 3],
+      'computeMatchedPendingIds must consume only A(id=2) and B2(id=3), preserving earlier B1(id=1)',
+    )
+  }
+}
+
 console.log('test-ux-queue-provisional.mjs: all assertions passed')
