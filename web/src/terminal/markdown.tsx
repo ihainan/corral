@@ -1,4 +1,4 @@
-import ReactBase, { createContext, Fragment, useContext, useLayoutEffect, useRef, useState, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from 'react'
+import ReactBase, { createContext, Fragment, useContext, useEffect, useRef, useState, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from 'react'
 import { Code } from './Code'
 import { t } from '../i18n'
 import { Check, ChevronLeft, ChevronRight } from 'lucide-react'
@@ -56,6 +56,122 @@ export interface HtmlRenderOptions {
 
 let nextHeadingScope = 0
 
+// Optional test-only observer for verifying committed MarkdownChunk memo hits.
+let chunkRenderListener: ((chunkIndex: number) => void) | null = null
+export function __setMarkdownChunkRenderListener(fn: ((chunkIndex: number) => void) | null): void {
+  chunkRenderListener = fn
+}
+
+export interface MarkdownChunkSpec {
+  text: string
+  committed: boolean
+}
+
+interface MarkdownChunkProps {
+  chunkIndex: number
+  text: string
+  copyFn?: (code: string) => void
+  copyLabel: string
+  soft: boolean
+  highlight?: (text: string) => ReactNode
+  highlightQuery?: string
+  truncated: boolean
+}
+
+// Unified chunk component used for BOTH committed chunks and the trailing chunk
+// (always keyed by stable numeric chunkIndex). Memoizing the returned <Fragment>
+// element via useRef lets React 19 bail out of the entire child subtree on
+// unchanged committed chunks (0 re-parses, 0 child renders) while keeping
+// `typeof MarkdownChunk === 'function'` for lightweight test walkers and
+// eliminating unmount/remount when a trailing chunk transitions to committed.
+function MarkdownChunk({
+  chunkIndex,
+  text,
+  copyFn,
+  copyLabel,
+  soft,
+  highlight,
+  highlightQuery,
+  truncated,
+}: MarkdownChunkProps) {
+  const cacheRef = useRef<{
+    text: string
+    copyFn: ((code: string) => void) | undefined
+    copyLabel: string
+    soft: boolean
+    highlight: ((text: string) => ReactNode) | undefined
+    highlightQuery: string | undefined
+    truncated: boolean
+    out: ReactNode
+  } | null>(null)
+  const prev = cacheRef.current
+  if (
+    prev &&
+    prev.text === text &&
+    prev.copyFn === copyFn &&
+    prev.copyLabel === copyLabel &&
+    prev.soft === soft &&
+    prev.highlight === highlight &&
+    prev.highlightQuery === highlightQuery &&
+    prev.truncated === truncated
+  ) {
+    return prev.out
+  }
+  if (chunkRenderListener) chunkRenderListener(chunkIndex)
+  const copy = copyFn ? { fn: copyFn, label: copyLabel } : undefined
+  const out = <>{blocks(text.split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, undefined)}</>
+  cacheRef.current = {
+    text,
+    copyFn,
+    copyLabel,
+    soft,
+    highlight,
+    highlightQuery,
+    truncated,
+    out,
+  }
+  return out
+}
+
+// Test-only single-pass renderer for byte-for-byte parity assertions against
+// chunked Markdown rendering.
+export function __renderMarkdownUnchunkedForTest({
+  text,
+  onCopyCode,
+  copyLabel = 'Copy',
+  soft = false,
+  highlight,
+  highlightQuery,
+  truncated = false,
+  headingScope,
+}: {
+  text: string
+  onCopyCode?: (code: string) => void
+  copyLabel?: string
+  soft?: boolean
+  highlight?: (text: string) => ReactNode
+  highlightQuery?: string
+  truncated?: boolean
+  headingScope?: string
+}): ReactNode {
+  const copy = onCopyCode ? { fn: onCopyCode, label: copyLabel } : undefined
+  const slugOpts: HtmlRenderOptions | undefined = headingScope
+    ? {
+        allowHtml: false,
+        dark: false,
+        headingScope,
+        slugger: createSlugger(),
+      }
+    : undefined
+  const content = <>{blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, slugOpts)}</>
+  if (!highlight) return content
+  return (
+    <HighlightOf.Provider value={highlight}>
+      <HighlightQueryOf.Provider value={highlightQuery}>{content}</HighlightQueryOf.Provider>
+    </HighlightOf.Provider>
+  )
+}
+
 // soft: a paragraph's lines are one line, as Markdown files mean them (a file
 // looked at); else each line break is kept, as an agent's words mean theirs.
 // allowHtml: render a strict sanitised subset of inline HTML (used for Markdown
@@ -73,6 +189,7 @@ export function Markdown({
   resolveImageSrc,
   ImageComponent,
   scrollRef,
+  headingScope: headingScopeProp,
 }: {
   text: string
   onCopyCode?: (code: string) => void
@@ -86,13 +203,36 @@ export function Markdown({
   resolveImageSrc?: (rawRelPath: string) => string | null
   ImageComponent?: ComponentType<PreviewImgProps>
   scrollRef?: RefObject<HTMLElement | null>
+  headingScope?: string
 }) {
   const scopeRef = useRef<string | null>(null)
-  if (allowHtml && scopeRef.current === null) {
+  if (allowHtml && !headingScopeProp && scopeRef.current === null) {
     scopeRef.current = `md-${++nextHeadingScope}`
   }
-  const headingScope = allowHtml ? scopeRef.current! : undefined
-  const copy = onCopyCode ? { fn: onCopyCode, label: copyLabel } : undefined
+  const headingScope = headingScopeProp ?? (allowHtml ? scopeRef.current! : undefined)
+
+  // Wrap onCopyCode in a ref so parent re-renders or inline arrow props never
+  // invalidate React.memo on committed Markdown chunks.
+  const onCopyCodeRef = useRef(onCopyCode)
+  onCopyCodeRef.current = onCopyCode
+  const stableCopyFnRef = useRef<((code: string) => void) | null>(null)
+  if (stableCopyFnRef.current === null) {
+    stableCopyFnRef.current = (code: string) => onCopyCodeRef.current?.(code)
+  }
+  const stableCopyFn = onCopyCode ? stableCopyFnRef.current : undefined
+  const copy = stableCopyFn ? { fn: stableCopyFn, label: copyLabel } : undefined
+
+  const splitCacheRef = useRef<{ text: string; chunks: MarkdownChunkSpec[] } | null>(null)
+  const chunkElemsCacheRef = useRef<{
+    copyFn: ((code: string) => void) | undefined
+    copyLabel: string
+    soft: boolean
+    highlight: ((text: string) => ReactNode) | undefined
+    highlightQuery: string | undefined
+    texts: string[]
+    elements: ReactNode[]
+  } | null>(null)
+
   const htmlOpts: HtmlRenderOptions | undefined = allowHtml
     ? {
         allowHtml: true,
@@ -131,7 +271,85 @@ export function Markdown({
       }
     : undefined
   try {
-    const rendered = blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, htmlOpts)
+    let rendered: ReactNode
+    if (allowHtml || headingScope) {
+      const singlePassOpts: HtmlRenderOptions | undefined =
+        htmlOpts ??
+        (headingScope
+          ? {
+              allowHtml: false,
+              dark: false,
+              headingScope,
+              slugger: createSlugger(),
+            }
+          : undefined)
+      rendered = blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, singlePassOpts)
+    } else {
+      let chunks: MarkdownChunkSpec[]
+      if (splitCacheRef.current && splitCacheRef.current.text === text) {
+        chunks = splitCacheRef.current.chunks
+      } else {
+        chunks = splitStableMarkdownChunks(text)
+        splitCacheRef.current = { text, chunks }
+      }
+      const lastIdx = chunks.length - 1
+      const prevElems = chunkElemsCacheRef.current
+      const sameSharedProps =
+        prevElems !== null &&
+        prevElems.copyFn === stableCopyFn &&
+        prevElems.copyLabel === copyLabel &&
+        prevElems.soft === soft &&
+        prevElems.highlight === highlight &&
+        prevElems.highlightQuery === highlightQuery
+      const nextTexts: string[] = new Array(lastIdx)
+      const nextElems: ReactNode[] = new Array(chunks.length)
+      for (let idx = 0; idx < lastIdx; idx++) {
+        const chText = chunks[idx].text
+        nextTexts[idx] = chText
+        if (sameSharedProps && idx < prevElems.texts.length && prevElems.texts[idx] === chText) {
+          // Reuse identical ReactElement object so React bails out before even
+          // invoking MarkdownChunk (zero renderWithHooks / zero allocations).
+          nextElems[idx] = prevElems.elements[idx]
+        } else {
+          nextElems[idx] = (
+            <MarkdownChunk
+              key={idx}
+              chunkIndex={idx}
+              text={chText}
+              copyFn={stableCopyFn}
+              copyLabel={copyLabel}
+              soft={soft}
+              highlight={highlight}
+              highlightQuery={highlightQuery}
+              truncated={false}
+            />
+          )
+        }
+      }
+      chunkElemsCacheRef.current = {
+        copyFn: stableCopyFn,
+        copyLabel,
+        soft,
+        highlight,
+        highlightQuery,
+        texts: nextTexts,
+        elements: nextElems,
+      }
+      nextElems[lastIdx] = (
+        <MarkdownChunk
+          key={lastIdx}
+          chunkIndex={lastIdx}
+          text={chunks[lastIdx].text}
+          copyFn={stableCopyFn}
+          copyLabel={copyLabel}
+          soft={soft}
+          highlight={highlight}
+          highlightQuery={highlightQuery}
+          truncated={truncated}
+        />
+      )
+      rendered = nextElems
+    }
     const content = allowHtml ? (
       <div className="md-doc" data-md-scope={headingScope}>
         {rendered}
@@ -578,6 +796,158 @@ function renderContainerFrame(
   )
 }
 
+const partialListMarker = /^\s*([-*+]|\d{1,9}[.)]?)$/
+
+// Split Markdown (for !allowHtml && !headingScope — the default chat streaming
+// path) into immutable CommittedChunks plus one TrailingChunk in O(N) linear
+// time with zero heading slug pre-scanning or state-string allocation. Splits
+// ONLY at top-level blank-line boundaries after the next block's first
+// non-blank line has arrived.
+export function splitStableMarkdownChunks(text: string): MarkdownChunkSpec[] {
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const lines = normalized.split('\n')
+  const out: MarkdownChunkSpec[] = []
+
+  let chunkStart = 0
+  let lastBlockEnd = -1
+  let lastBlockKind: 'none' | 'fence' | 'list' | 'other' = 'none'
+  let sawBlankAfterBlock = false
+  let blankCountAfterBlock = 0
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i]
+    if (!line.trim()) {
+      if (lastBlockEnd > chunkStart) {
+        sawBlankAfterBlock = true
+        blankCountAfterBlock++
+      }
+      i++
+      continue
+    }
+
+    if (sawBlankAfterBlock && lastBlockEnd > chunkStart) {
+      // Guard against a half-streamed list marker ("-", "1.") on the very last
+      // line after a single blank line following a list (which could still turn
+      // into a list item and merge into the preceding list on the next token).
+      const holdForStreamingList =
+        lastBlockKind === 'list' &&
+        blankCountAfterBlock === 1 &&
+        i === lines.length - 1 &&
+        partialListMarker.test(line)
+      if (!holdForStreamingList) {
+        out.push({ text: lines.slice(chunkStart, lastBlockEnd).join('\n'), committed: true })
+        chunkStart = i
+        lastBlockEnd = -1
+        lastBlockKind = 'none'
+        sawBlankAfterBlock = false
+        blankCountAfterBlock = 0
+      }
+    }
+
+    let m: RegExpExecArray | null
+    if ((m = fence.exec(line))) {
+      const mark = m[1]
+      i++
+      while (i < lines.length && !lines[i].trimStart().startsWith(mark)) i++
+      if (i < lines.length) i++
+      lastBlockEnd = i
+      lastBlockKind = 'fence'
+      sawBlankAfterBlock = false
+      blankCountAfterBlock = 0
+      continue
+    }
+    if (heading.test(line)) {
+      i++
+      lastBlockEnd = i
+      lastBlockKind = 'other'
+      sawBlankAfterBlock = false
+      blankCountAfterBlock = 0
+      continue
+    }
+    if (rule.test(line) && !listItem.test(line)) {
+      i++
+      lastBlockEnd = i
+      lastBlockKind = 'other'
+      sawBlankAfterBlock = false
+      blankCountAfterBlock = 0
+      continue
+    }
+    if (quote.test(line)) {
+      while (i < lines.length && quote.test(lines[i])) i++
+      lastBlockEnd = i
+      lastBlockKind = 'other'
+      sawBlankAfterBlock = false
+      blankCountAfterBlock = 0
+      continue
+    }
+    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headCols = Math.max(1, Math.min(cells(line).length, maxCols))
+      const maxRows = Math.floor(maxCells / headCols) - 1
+      i += 2
+      let rows = 0
+      while (i < lines.length && rows < maxRows && lines[i].includes('|') && lines[i].trim()) {
+        i++
+        rows++
+      }
+      lastBlockEnd = i
+      lastBlockKind = 'other'
+      sawBlankAfterBlock = false
+      blankCountAfterBlock = 0
+      continue
+    }
+    if ((m = listItem.exec(line))) {
+      const base = indentOf(line)
+      const ordered = /\d/.test(m[2])
+      while (i < lines.length) {
+        const l = lines[i]
+        const lm = listItem.exec(l)
+        if (lm && indentOf(l) <= base + 1) {
+          if (/\d/.test(lm[2]) !== ordered) break
+          i++
+          continue
+        }
+        if (!l.trim()) {
+          const next = lines[i + 1]
+          if (next === undefined || (!(indentOf(next) > base) && !(listItem.test(next) && indentOf(next) <= base + 1))) break
+          i++
+          continue
+        }
+        if (indentOf(l) > base) {
+          i++
+          continue
+        }
+        break
+      }
+      // If the list broke on an indented whitespace-only line (e.g. "  ") that
+      // caused a prior blank line to be absorbed into the list item, preserve
+      // that witness blank line inside the list chunk so blocks() reproduces the
+      // exact same trailing newline (e.g. inside an unclosed nested code fence).
+      if (i < lines.length && !lines[i].trim() && indentOf(lines[i]) > base) {
+        i++
+        lastBlockEnd = i
+        lastBlockKind = 'list'
+        sawBlankAfterBlock = true
+        blankCountAfterBlock = 1
+      } else {
+        lastBlockEnd = i
+        lastBlockKind = 'list'
+        sawBlankAfterBlock = false
+        blankCountAfterBlock = 0
+      }
+      continue
+    }
+    i++
+    lastBlockEnd = i
+    lastBlockKind = 'other'
+    sawBlankAfterBlock = false
+    blankCountAfterBlock = 0
+  }
+
+  out.push({ text: lines.slice(chunkStart).join('\n'), committed: false })
+  return out
+}
+
 function blocks(
   lines: string[],
   copy: Copy,
@@ -691,7 +1061,7 @@ function blocks(
               )}
             </div>
           )}
-          <CodePre text={body} lang={lang || undefined} />
+          <CodePre text={body} lang={lang || undefined} closed={closed} />
         </div>,
       )
       continue
@@ -1332,31 +1702,90 @@ function inline(
   return out
 }
 
+// Module-level shared ResizeObserver for all CodePre blocks: avoids allocating
+// one ResizeObserver per code block and tearing it down on every streaming token.
+let sharedCodePreRO: ResizeObserver | null = null
+let sharedCodePreCount = 0
+const codePreCallbacks = new WeakMap<Element, () => void>()
+
+function observeCodePreResize(el: Element, cb: () => void): () => void {
+  if (typeof ResizeObserver === 'undefined') return () => {}
+  if (!sharedCodePreRO) {
+    sharedCodePreRO = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        codePreCallbacks.get(entry.target)?.()
+      }
+    })
+  }
+  codePreCallbacks.set(el, cb)
+  sharedCodePreRO.observe(el)
+  sharedCodePreCount++
+  return () => {
+    codePreCallbacks.delete(el)
+    sharedCodePreRO?.unobserve(el)
+    sharedCodePreCount = Math.max(0, sharedCodePreCount - 1)
+    if (sharedCodePreCount === 0 && sharedCodePreRO) {
+      sharedCodePreRO.disconnect()
+      sharedCodePreRO = null
+    }
+  }
+}
+
 // A code block's lines: where they run past its right edge, that edge
 // fades, so a line cut there is seen to go on (it scrolls sideways), not
 // taken for its end.
-function CodePre({ text, lang }: { text: string; lang?: string }) {
+function CodePre({ text, lang, closed = true }: { text: string; lang?: string; closed?: boolean }) {
   const ref = useRef<HTMLPreElement>(null)
   const [more, setMore] = useState(false)
+  const rafRef = useRef<number | null>(null)
   const hl = useContext(HighlightOf)
   const highlighted = hl ? hl(text) : text
   const useHl = hl !== undefined && highlighted !== text
-  useLayoutEffect(() => {
+
+  const scheduleLookRef = useRef<(() => void) | null>(null)
+  if (scheduleLookRef.current === null) {
+    scheduleLookRef.current = () => {
+      if (rafRef.current !== null) return
+      const run = () => {
+        rafRef.current = null
+        const el = ref.current
+        if (!el) return
+        const next = el.scrollWidth - el.scrollLeft - el.clientWidth > 1
+        setMore((prev) => (prev === next ? prev : next))
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        rafRef.current = requestAnimationFrame(run)
+      } else {
+        run()
+      }
+    }
+  }
+
+  useEffect(() => {
     const el = ref.current
     if (!el) return
-    const look = () => setMore(el.scrollWidth - el.scrollLeft - el.clientWidth > 2)
+    const look = scheduleLookRef.current!
     look()
     el.addEventListener('scroll', look, { passive: true })
-    const ro = new ResizeObserver(look)
-    ro.observe(el)
+    const unobserve = observeCodePreResize(el, look)
     return () => {
       el.removeEventListener('scroll', look)
-      ro.disconnect()
+      unobserve()
+      if (rafRef.current !== null) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
     }
+  }, [])
+
+  useEffect(() => {
+    if (!ref.current) return
+    scheduleLookRef.current!()
   }, [text])
+
   return (
     <pre ref={ref} className={more ? 'is-more' : undefined}>
-      {useHl ? <code>{highlighted}</code> : <Code text={text} lang={lang} />}
+      {useHl ? <code>{highlighted}</code> : <Code text={text} lang={lang} closed={closed} />}
     </pre>
   )
 }
