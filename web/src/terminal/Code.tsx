@@ -22,6 +22,9 @@ export const WORKER_HIGHLIGHT_FROM = 40_000
 export const WORKER_TIMEOUT_MS = 5_000
 export const WORKER_BACKOFF_BASE_MS = 1_500
 export const WORKER_BACKOFF_MAX_MS = 30_000
+export const CHAT_STREAM_HIGHLIGHT_MAX = 4_000
+export const CHAT_STREAM_THROTTLE_MS = 180
+export const CHAT_WORKER_HIGHLIGHT_FROM = 8_000
 
 const PLAIN_CHUNK_LINES = 120
 const WRAP_BLOCK_LINES = 80
@@ -54,9 +57,31 @@ const load = () =>
     },
   ))
 
-// (The same code is coloured once: a poll draws its turn again.)
+// (The same code is coloured once: a poll draws its turn again. True LRU.)
 const done = new Map<string, ReactNode>()
 const KEEP = 300
+
+function getCachedColour(key: string): ReactNode | undefined {
+  if (!done.has(key)) return undefined
+  const val = done.get(key)
+  done.delete(key)
+  done.set(key, val)
+  return val
+}
+
+function setCachedColour(key: string, val: ReactNode): void {
+  done.delete(key)
+  done.set(key, val)
+  if (done.size > KEEP) done.delete(done.keys().next().value!)
+}
+
+export function getColourCacheInfo(): { size: number; max: number } {
+  return { size: done.size, max: KEEP }
+}
+
+export function hasCachedColour(code: string, lang: string, maxChars = DEFAULT_HIGHLIGHT_MAX): boolean {
+  return done.has(lang + '\u0000' + maxChars + '\u0000' + code)
+}
 
 // Successful packed-highlight cache for file previews (only successes are cached;
 // worker errors, timeouts, and cancellations are NEVER cached).
@@ -263,21 +288,240 @@ export function createHighlightScheduler(opts?: {
 
 const scheduler = createHighlightScheduler()
 
+export type ChatHighlightResult =
+  | { ok: true; packed: PackedHighlights | null }
+  | { ok: false; reason: 'timeout' | 'error' | 'unavailable' }
+
+type ChatWorkerJob = {
+  id: number
+  code: string
+  lang: string
+  maxChars: number
+  cancelled: boolean
+  onDone: (res: ChatHighlightResult) => void
+}
+
+// Independent shared Web Worker queue for closed chat code blocks (> 8 KB).
+// Unlike PreviewCodeBody's createHighlightScheduler, cancelling one message's
+// code block NEVER terminates the shared Worker (other messages may be queued);
+// the Worker is only recreated if a single job exceeds timeoutMs (5s) or errors.
+export function createChatHighlightQueue(opts?: {
+  createWorker?: () => WorkerLike | null
+  timeoutMs?: number
+  backoffBaseMs?: number
+  backoffMaxMs?: number
+  now?: () => number
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+  clearTimer?: (t: ReturnType<typeof setTimeout>) => void
+}) {
+  const createWorker =
+    opts?.createWorker ??
+    (() => {
+      if (typeof Worker === 'undefined') return null
+      return new Worker(new URL('./highlight.worker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerLike
+    })
+  const timeoutMs = opts?.timeoutMs ?? WORKER_TIMEOUT_MS
+  const backoffBaseMs = opts?.backoffBaseMs ?? WORKER_BACKOFF_BASE_MS
+  const backoffMaxMs = opts?.backoffMaxMs ?? WORKER_BACKOFF_MAX_MS
+  const now = opts?.now ?? (() => Date.now())
+  const setTimer = opts?.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
+  const clearTimer = opts?.clearTimer ?? ((t) => clearTimeout(t))
+
+  let worker: WorkerLike | null = null
+  let nextId = 1
+  let active: { job: ChatWorkerJob; timer: ReturnType<typeof setTimeout> } | null = null
+  const queue: ChatWorkerJob[] = []
+  let failCount = 0
+  let backoffUntil = 0
+
+  const dropWorker = () => {
+    if (!worker) return
+    const w = worker
+    worker = null
+    w.onmessage = null
+    w.onerror = null
+    try {
+      w.terminate()
+    } catch {
+      // ignore
+    }
+  }
+
+  const failAll = (reason: 'error' | 'unavailable') => {
+    if (active) {
+      const a = active
+      active = null
+      clearTimer(a.timer)
+      if (!a.job.cancelled) a.job.onDone({ ok: false, reason })
+    }
+    while (queue.length > 0) {
+      const j = queue.shift()!
+      if (!j.cancelled) j.onDone({ ok: false, reason })
+    }
+  }
+
+  const recordWorkerFailure = () => {
+    failCount++
+    const delay = Math.min(backoffMaxMs, backoffBaseMs * 2 ** (failCount - 1))
+    backoffUntil = now() + delay
+    dropWorker()
+    failAll('error')
+  }
+
+  const ensureWorker = (): { worker: WorkerLike | null; reason?: 'error' | 'unavailable' } => {
+    if (worker) return { worker }
+    if (now() < backoffUntil) return { worker: null, reason: 'error' }
+    try {
+      const w = createWorker()
+      if (!w) return { worker: null, reason: 'unavailable' }
+      w.onmessage = (ev: MessageEvent<HighlightRes>) => {
+        if (!active || ev.data.id !== active.job.id) return
+        const { job, timer } = active
+        active = null
+        clearTimer(timer)
+        failCount = 0
+        backoffUntil = 0
+        if (!job.cancelled) {
+          if (ev.data.ok) job.onDone({ ok: true, packed: ev.data.packed })
+          else job.onDone({ ok: false, reason: 'error' })
+        }
+        pump()
+      }
+      w.onerror = () => {
+        if (worker !== w) return
+        recordWorkerFailure()
+      }
+      worker = w
+      return { worker: w }
+    } catch {
+      recordWorkerFailure()
+      return { worker: null, reason: 'error' }
+    }
+  }
+
+  const pump = () => {
+    while (!active && queue.length > 0) {
+      if (queue[0].cancelled) {
+        queue.shift()
+        continue
+      }
+      const ensured = ensureWorker()
+      if (!ensured.worker) {
+        failAll(ensured.reason ?? 'unavailable')
+        return
+      }
+      const job = queue.shift()!
+      const timer = setTimer(() => {
+        if (!active || active.job.id !== job.id) return
+        active = null
+        dropWorker()
+        if (!job.cancelled) job.onDone({ ok: false, reason: 'timeout' })
+        pump()
+      }, timeoutMs)
+      active = { job, timer }
+      try {
+        ensured.worker.postMessage({ id: job.id, code: job.code, lang: job.lang, maxChars: job.maxChars })
+      } catch {
+        recordWorkerFailure()
+      }
+      return
+    }
+  }
+
+  return {
+    enqueue(code: string, lang: string, maxChars: number, onDone: (res: ChatHighlightResult) => void): () => void {
+      const id = nextId++
+      const job: ChatWorkerJob = { id, code, lang, maxChars, cancelled: false, onDone }
+      queue.push(job)
+      pump()
+      return () => {
+        job.cancelled = true
+        const qi = queue.indexOf(job)
+        if (qi >= 0) queue.splice(qi, 1)
+      }
+    },
+    reset() {
+      if (active) {
+        clearTimer(active.timer)
+        active = null
+      }
+      queue.length = 0
+      failCount = 0
+      backoffUntil = 0
+      dropWorker()
+    },
+    getState() {
+      return { failCount, backoffUntil, hasWorker: !!worker, hasActive: !!active, queued: queue.length }
+    },
+  }
+}
+
+const defaultChatQueue = createChatHighlightQueue()
+let activeChatQueue = defaultChatQueue
+
+export function __setChatHighlightQueueForTest(q: ReturnType<typeof createChatHighlightQueue> | null): void {
+  activeChatQueue = q ?? defaultChatQueue
+}
+
+export function __setHighlightModForTest(mod: HighlightMod | null): void {
+  readyMod = mod
+  loading = mod ? Promise.resolve() : null
+}
+
+// Convert Worker PackedHighlights into flat ReactNode spans for chat <Code>.
+export function renderPackedToNodes(code: string, packed: PackedHighlights): ReactNode {
+  const toks = packed.tokens
+  const classes = packed.classes
+  const totalToks = toks.length / 3
+  if (totalToks === 0) return code
+  const out: ReactNode[] = []
+  let cursor = 0
+  for (let i = 0; i < totalToks; i++) {
+    const s = toks[i * 3]
+    const e = toks[i * 3 + 1]
+    const clsId = toks[i * 3 + 2]
+    if (s > cursor) out.push(code.slice(cursor, s))
+    if (e > s) {
+      out.push(
+        <span key={i} className={classes[clsId]}>
+          {code.slice(s, e)}
+        </span>,
+      )
+      cursor = e
+    }
+  }
+  if (cursor < code.length) out.push(code.slice(cursor))
+  return out
+}
+
+function scheduleIdle(fn: () => void): () => void {
+  const g = globalThis as unknown as {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number
+    cancelIdleCallback?: (id: number) => void
+  }
+  if (typeof g.requestIdleCallback === 'function') {
+    const id = g.requestIdleCallback(fn, { timeout: 200 })
+    return () => g.cancelIdleCallback?.(id)
+  }
+  const id = setTimeout(fn, 0)
+  return () => clearTimeout(id)
+}
+
 // (Another account signed in: none of the code it saw stays in memory.)
 export function forgetColours() {
   done.clear()
   donePacked.clear()
   scheduler.reset()
+  activeChatQueue.reset()
 }
 
-function colour(code: string, lang: string, mod: HighlightMod, maxChars: number): ReactNode | null {
+function colour(code: string, lang: string, mod: HighlightMod, maxChars: number, writeCache = true): ReactNode | null {
   const key = lang + '\u0000' + maxChars + '\u0000' + code
-  const had = done.get(key)
+  const had = writeCache ? getCachedColour(key) : done.get(key)
   if (had !== undefined) return had
   const tree = mod.tokens(code, lang, maxChars)
   const out = tree ? tree.children.map(node) : null
-  done.set(key, out)
-  if (done.size > KEEP) done.delete(done.keys().next().value!)
+  if (writeCache) setCachedColour(key, out)
   return out
 }
 
@@ -292,18 +536,144 @@ function node(n: RootContent, i: number): ReactNode {
   )
 }
 
-export function useColoured(code: string, lang: string | undefined, maxChars = DEFAULT_HIGHLIGHT_MAX): ReactNode | null {
-  const [, setReady] = useState(!!readyMod)
+export function useColoured(
+  code: string,
+  lang: string | undefined,
+  maxChars = DEFAULT_HIGHLIGHT_MAX,
+  closed = true,
+): ReactNode | null {
+  const eligible = !!lang && code.length > 0 && code.length <= maxChars
+  const key = eligible ? lang + '\u0000' + maxChars + '\u0000' + code : ''
+  const cached = eligible && closed ? getCachedColour(key) : undefined
+
+  const useWorkerPath = eligible && closed && code.length > CHAT_WORKER_HIGHLIGHT_FROM && cached === undefined
+  const useStreamThrottlePath = eligible && !closed && code.length <= CHAT_STREAM_HIGHLIGHT_MAX
+  const useSyncClosedPath = eligible && closed && code.length <= CHAT_WORKER_HIGHLIGHT_FROM && cached === undefined
+
+  const [, setModReady] = useState(!!readyMod)
+  const [asyncRes, setAsyncRes] = useState<{ key: string; nodes: ReactNode | null } | null>(null)
+  const [streamSnap, setStreamSnap] = useState<{ lang: string; maxChars: number; code: string; nodes: ReactNode | null } | null>(null)
+
+  const streamLatestRef = useRef<{ code: string; lang: string; maxChars: number } | null>(null)
+  const streamLastAtRef = useRef(0)
+  const streamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   useEffect(() => {
-    if (!lang || readyMod) return
-    const onDone = () => setReady(true)
+    if ((!useSyncClosedPath && !useStreamThrottlePath) || readyMod) return
+    const onDone = () => setModReady(true)
     waiting.add(onDone)
     void load()
     return () => {
       waiting.delete(onDone)
     }
-  }, [lang])
-  return lang && readyMod ? colour(code, lang, readyMod, maxChars) : null
+  }, [useSyncClosedPath, useStreamThrottlePath])
+
+  useEffect(() => {
+    if (!useStreamThrottlePath || !lang) {
+      streamLatestRef.current = null
+      if (streamTimerRef.current !== null) {
+        clearTimeout(streamTimerRef.current)
+        streamTimerRef.current = null
+      }
+      return
+    }
+    streamLatestRef.current = { code, lang, maxChars }
+    if (!readyMod) return
+    const runHighlight = () => {
+      streamTimerRef.current = null
+      const latest = streamLatestRef.current
+      if (!latest || !readyMod) return
+      streamLastAtRef.current = Date.now()
+      // Unclosed streaming code MUST NOT write to the global `done` LRU cache.
+      const nodes = colour(latest.code, latest.lang, readyMod, latest.maxChars, false)
+      setStreamSnap({ lang: latest.lang, maxChars: latest.maxChars, code: latest.code, nodes })
+    }
+    if (streamTimerRef.current !== null) return
+    const elapsed = Date.now() - streamLastAtRef.current
+    if (elapsed >= CHAT_STREAM_THROTTLE_MS) {
+      runHighlight()
+    } else {
+      streamTimerRef.current = setTimeout(runHighlight, CHAT_STREAM_THROTTLE_MS - elapsed)
+    }
+  }, [useStreamThrottlePath, code, lang, maxChars, !!readyMod])
+
+  useEffect(() => {
+    return () => {
+      if (streamTimerRef.current !== null) {
+        clearTimeout(streamTimerRef.current)
+        streamTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!useWorkerPath || !lang) return
+    let cancelled = false
+    let cancelFallback: (() => void) | null = null
+    let onWaitReady: (() => void) | null = null
+
+    const runFallback = () => {
+      if (cancelled) return
+      const finish = () => {
+        if (cancelled || !readyMod) return
+        const nodes = colour(code, lang, readyMod, maxChars, true)
+        setAsyncRes({ key, nodes })
+      }
+      if (readyMod) {
+        cancelFallback = scheduleIdle(finish)
+      } else {
+        onWaitReady = () => {
+          onWaitReady = null
+          setModReady(true)
+          if (!cancelled) cancelFallback = scheduleIdle(finish)
+        }
+        waiting.add(onWaitReady)
+        void load()
+      }
+    }
+
+    const cancelJob = activeChatQueue.enqueue(code, lang, maxChars, (res) => {
+      if (cancelled) return
+      if (res.ok) {
+        const nodes = res.packed ? renderPackedToNodes(code, res.packed) : null
+        setCachedColour(key, nodes)
+        setAsyncRes({ key, nodes })
+        return
+      }
+      if (res.reason === 'unavailable' || res.reason === 'error') {
+        runFallback()
+      }
+    })
+
+    return () => {
+      cancelled = true
+      cancelJob()
+      cancelFallback?.()
+      if (onWaitReady) waiting.delete(onWaitReady)
+    }
+  }, [useWorkerPath, key, code, lang, maxChars])
+
+  if (!eligible) return null
+  if (!closed) {
+    if (code.length > CHAT_STREAM_HIGHLIGHT_MAX) return null
+    if (streamSnap && streamSnap.lang === lang && streamSnap.maxChars === maxChars && streamSnap.nodes !== null) {
+      if (code === streamSnap.code) return streamSnap.nodes
+      if (code.startsWith(streamSnap.code)) {
+        return (
+          <>
+            {streamSnap.nodes}
+            {code.slice(streamSnap.code.length)}
+          </>
+        )
+      }
+    }
+    return null
+  }
+  if (cached !== undefined) return cached
+  if (code.length > CHAT_WORKER_HIGHLIGHT_FROM) {
+    return asyncRes && asyncRes.key === key ? asyncRes.nodes : null
+  }
+  return readyMod ? colour(code, lang!, readyMod, maxChars, true) : null
 }
 
 export type HighlightState = 'plain' | 'pending' | 'ready' | 'failed'
@@ -901,7 +1271,19 @@ export function PreviewCodeBody({
 }
 
 // <code> of a code block, a command.
-export function Code({ text, lang, className, maxChars }: { text: string; lang?: string; className?: string; maxChars?: number }) {
-  const c = useColoured(text, lang, maxChars)
+export function Code({
+  text,
+  lang,
+  className,
+  maxChars,
+  closed = true,
+}: {
+  text: string
+  lang?: string
+  className?: string
+  maxChars?: number
+  closed?: boolean
+}) {
+  const c = useColoured(text, lang, maxChars, closed)
   return <code className={className}>{c ?? text}</code>
 }
