@@ -473,21 +473,31 @@ console.log('[perf-md] stage 1: byte-for-byte HTML parity (headings, tables, lis
   }
 
   // R2 P1 regression: 4,000 repeated headings in chat mode (!headingScope) must
-  // split in linear O(N) time with zero quadratic slug state-string blowup (< 25 ms).
+  // split and stream-append in linear O(N) time with zero quadratic slug blowup
+  // and zero re-mount of the 4,000 committed heading nodes.
   {
+    const medianOf = (samples) => [...samples].sort((a, b) => a - b)[Math.floor(samples.length / 2)]
     const hugeHeadings = '# A\n\n'.repeat(4000)
-    // Warm up JIT once on a tiny sample, then time streaming +1 char append.
+
+    // Warm up JIT twice, then measure 5 runs and assert median < 100ms (pre-fix quadratic ~570ms).
     splitStableMarkdownChunks('# A\n\n# A')
-    const t0 = performance.now()
-    const hugeChunks = splitStableMarkdownChunks(`${hugeHeadings}x`)
-    const splitElapsedMs = performance.now() - t0
+    splitStableMarkdownChunks(`${hugeHeadings}w`)
+    const splitSamples = []
+    let hugeChunks = []
+    for (let i = 0; i < 5; i++) {
+      const t0 = performance.now()
+      hugeChunks = splitStableMarkdownChunks(`${hugeHeadings}x${i}`)
+      splitSamples.push(performance.now() - t0)
+    }
+    const splitMedianMs = medianOf(splitSamples)
     assert.equal(hugeChunks.length, 4001, '4000 repeated headings + trailing char must split into 4001 chunks')
     assert.ok(
-      splitElapsedMs < 25,
-      `R2 P1: splitStableMarkdownChunks on 4000 repeated headings + 1 char took ${splitElapsedMs.toFixed(2)}ms (must be < 25ms)`,
+      splitMedianMs < 100,
+      `R2 P1: splitStableMarkdownChunks median on 4000 repeated headings + 1 char took ${splitMedianMs.toFixed(2)}ms (samples=${splitSamples.map((v) => v.toFixed(1)).join(',')}, must be < 100ms)`,
     )
 
-    // Also measure React 19 incremental update (+1 char on trailing chunk 4000): must be < 25ms.
+    // Also measure React 19 incremental streaming +1 char appends (warm up 1x, 5 samples median < 100ms;
+    // pre-fix quadratic ~744ms) AND assert committed heading DOM nodes [0] and [3999] keep identity.
     const perfBox = doc.createElement('div')
     doc.body.appendChild(perfBox)
     const perfRoot = createRoot(perfBox)
@@ -495,14 +505,46 @@ console.log('[perf-md] stage 1: byte-for-byte HTML parity (headings, tables, lis
       flushSync(() => {
         perfRoot.render(React.createElement(Markdown, { text: `${hugeHeadings}x` }))
       })
-      const r0 = performance.now()
+      const initialHeadings = perfBox.querySelectorAll('h3')
+      assert.equal(initialHeadings.length, 4000, 'initial mount must render 4000 committed h3 headings (# -> h3)')
+      const h0 = initialHeadings[0]
+      const hLast = initialHeadings[3999]
+      assert.ok(h0 && hLast && h0 !== hLast)
+
+      // Warm up 1 incremental append before sampling.
+      let tail = 'xy'
       flushSync(() => {
-        perfRoot.render(React.createElement(Markdown, { text: `${hugeHeadings}xy` }))
+        perfRoot.render(React.createElement(Markdown, { text: `${hugeHeadings}${tail}` }))
       })
-      const appendElapsedMs = performance.now() - r0
+
+      const appendSamples = []
+      const renderedDuringAppend = []
+      __setMarkdownChunkRenderListener((idx) => renderedDuringAppend.push(idx))
+      try {
+        for (let i = 0; i < 5; i++) {
+          tail += String(i)
+          const r0 = performance.now()
+          flushSync(() => {
+            perfRoot.render(React.createElement(Markdown, { text: `${hugeHeadings}${tail}` }))
+          })
+          appendSamples.push(performance.now() - r0)
+        }
+      } finally {
+        __setMarkdownChunkRenderListener(null)
+      }
+      const appendMedianMs = medianOf(appendSamples)
+      const afterHeadings = perfBox.querySelectorAll('h3')
+      assert.equal(afterHeadings.length, 4000)
+      assert.strictEqual(afterHeadings[0], h0, 'R2 P1: committed heading[0] DOM node must not remount on streaming +1 char')
+      assert.strictEqual(afterHeadings[3999], hLast, 'R2 P1: committed heading[3999] DOM node must not remount on streaming +1 char')
+      assert.deepEqual(
+        renderedDuringAppend,
+        [4000, 4000, 4000, 4000, 4000],
+        'R2 P1: only trailing chunk 4000 may re-render during streaming +1 char appends',
+      )
       assert.ok(
-        appendElapsedMs < 25,
-        `R2 P1: streaming +1 char append on 4000 repeated headings took ${appendElapsedMs.toFixed(2)}ms (must be < 25ms)`,
+        appendMedianMs < 100,
+        `R2 P1: streaming +1 char append median on 4000 repeated headings took ${appendMedianMs.toFixed(2)}ms (samples=${appendSamples.map((v) => v.toFixed(1)).join(',')}, must be < 100ms)`,
       )
     } finally {
       flushSync(() => perfRoot.unmount())
