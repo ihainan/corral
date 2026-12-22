@@ -815,7 +815,7 @@ func TestV1ConversationTargetAndSendExpect(t *testing.T) {
 	st.mu.Lock()
 	st.pane = "w1:p1"
 	st.agent = "opencode"
-	st.reason = convoNoLog
+	st.reason = convoNoReader // skip both locateConvo (unlike convoNoLog) and log read
 	st.located = time.Now()
 	st.bind = &convoBind{
 		Pane:    "w1:p1",

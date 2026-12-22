@@ -124,7 +124,7 @@ const i18nSrc = readSrc('../src/i18n.ts')
   }
 
   // Wiring & unified labels
-  assert.match(convoSrc, /!canTermView && dockTerminal\?\.onFull[\s\S]*convo-bar-term/)
+  assert.match(convoSrc, /\(!canTermView \|\| splitShown\) && dockTerminal\?\.onFull[\s\S]*convo-bar-term/)
   assert.match(terminalSrc, /term-chat-btn/)
   assert.match(terminalSrc, /returnTarget\.isAgents \? 'term\.backToChat' : 'term\.backToHosts'/)
   assert.match(agentsChatSrc, /buildTerminalUrlFromChat/)

@@ -2781,6 +2781,7 @@ type convoState struct {
 	relocating  atomic.Bool  // a check of what the pane runs is under way beside (see relocateLater)
 	relocFailed atomic.Bool  // the last such check failed: the next is made before answering
 	relocAfter  atomic.Int64 // a press found another process in the pane, then (unix ns): checked again before the next answer, by a scan begun after, till one succeeds
+	noLog       atomic.Bool  // true while the pane has no bound log file yet (reason == convoNoLog || log == "")
 	scanAfter   time.Time    // (under mu) the next look takes a scan begun after this, not one shared from before
 	mu          sync.Mutex
 	located     time.Time
@@ -3757,10 +3758,11 @@ func (s *Server) readConversation(w http.ResponseWriter, r *http.Request, sess *
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	// (A Codex or agy session not yet begun on its log is looked for again
-	// each time: its first message begins it, and what is sent next goes to
-	// that session.)
-	fresh := st.bind != nil && (st.bind.Session == convoNoSession || (st.bind.Agent == "codex" || st.bind.Agent == "agy") && st.reason == convoNoLog)
+	// (Any agent session not yet begun on its log is looked for again each
+	// time: its first message begins the log, and what is sent next goes to
+	// that session. High-frequency polling is coalesced by locateScan's 1s
+	// shared-scan window unless relocAfter forces a newer scan.)
+	fresh := st.bind != nil && (st.bind.Session == convoNoSession || st.reason == convoNoLog)
 	// What the pane runs, checked again now and then: where a log is read
 	// already, beside this request rather than before it (the scan of the
 	// host's processes takes a while; what is read meanwhile is of the
@@ -4633,7 +4635,7 @@ func (s *Server) locateScan(ctx context.Context, sess *term.Session, st *convoSt
 		st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
 	}
 	var after time.Time
-	if st.bind != nil && (st.bind.Agent == "codex" || st.bind.Agent == "agy") && (st.bind.Session == convoNoSession || st.reason == convoNoLog) {
+	if st.bind != nil && (st.bind.Session == convoNoSession || st.reason == convoNoLog) {
 		after = now.Add(-time.Second)
 	}
 	hasScanAfter := !st.scanAfter.IsZero()
@@ -5253,6 +5255,7 @@ func (st *convoState) adopt(sid, log, agent, reason string) {
 		st.rewindTarget = ""
 	}
 	st.reason = reason
+	st.noLog.Store(reason == convoNoLog || log == "")
 	if reason != convoLocating && reason != convoNotFound {
 		st.locatingSince, st.locatingMissBegan = time.Time{}, time.Time{}
 	}
@@ -8788,6 +8791,12 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		// the answer goes out: written, it is sent once this returns.)
 		if reason == "agent_changed" {
 			s.convoRelocNow(sess, b.Pane)
+		}
+		if outcome == "typed" {
+			switch what {
+			case "send", "sent_enter", "box_draft", "reply":
+				s.convoRelocIfNoLog(sess, b.Pane)
+			}
 		}
 		if reason == "pane_moved" || reason == "pane_not_in_session" {
 			s.revokeTmuxPaneMoved(sess, b.Pane)
@@ -12325,6 +12334,41 @@ func markConvoRelocAt(st *convoState, now int64) {
 		was := st.relocAfter.Load()
 		if was >= now || st.relocAfter.CompareAndSwap(was, now) {
 			break
+		}
+	}
+}
+
+func (st *convoState) isNoLogNonBlocking() bool {
+	if st == nil {
+		return false
+	}
+	if st.noLog.Load() {
+		return true
+	}
+	if st.mu.TryLock() {
+		noLog := st.reason == convoNoLog || st.log == ""
+		st.mu.Unlock()
+		return noLog
+	}
+	return false
+}
+
+// convoRelocIfNoLog marks a pane's convoState for immediate relocation on the
+// next conversation read when the pane has not yet bound a log file (e.g.
+// right after sending the first message to a fresh Claude Code session), so
+// the subsequent GET /conversation does not reuse a pre-send scan.
+func (s *Server) convoRelocIfNoLog(sess *term.Session, pane string) {
+	if s == nil || sess == nil {
+		return
+	}
+	now := s.locateNow().UnixNano()
+	key := convoStateKey(sess, pane)
+	if st := s.convos.peek(key); st.isNoLogNonBlocking() {
+		markConvoRelocAt(st, now)
+	}
+	if sess.CurrentPersistence() == "tmux" && pane != "" {
+		if st := s.convos.peek(sess.ID + "\x00"); st.isNoLogNonBlocking() {
+			markConvoRelocAt(st, now)
 		}
 	}
 }

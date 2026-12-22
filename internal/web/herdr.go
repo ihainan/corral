@@ -3871,7 +3871,10 @@ func (s *Server) apiHerdrAction(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "bad pane")
 			return
 		}
-		err = c.ClosePane(ctx, b.Target)
+		if err = c.ClosePane(ctx, b.Target); err == nil {
+			s.herdrSocks.poke(sess.ID)
+			s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+		}
 	case "new_workspace":
 		// (One request per connection: the snapshot for the focused
 		// workspace, whose folder the new one follows, then a new one.)
@@ -4374,6 +4377,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 			} else {
 				s.onPaneMarkedSeen(sess, pane)
 			}
+			s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"seen": marked})
 		return
@@ -4401,6 +4405,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		if matchedExit {
 			if exitMarked {
 				s.onInstanceMarkedSeen(sess, pane, matchedInstID, true)
+				s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 			}
 			writeJSON(w, http.StatusOK, map[string]bool{"seen": exitMarked})
 			return
@@ -4427,6 +4432,7 @@ func (s *Server) apiHerdrSeen(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.onPaneMarkedSeen(sess, pane)
 		}
+		s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 		if wasHerdrDone {
 			go s.syncHerdrSeen(sess, socket, pane)
 		}
@@ -4484,6 +4490,9 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 			return
 		}
+		if marked {
+			s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"unread": marked})
 		return
 	}
@@ -4503,6 +4512,9 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if matchedExit {
+			if exitMarked {
+				s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
+			}
 			writeJSON(w, http.StatusOK, map[string]bool{"unread": exitMarked})
 			return
 		}
@@ -4517,6 +4529,9 @@ func (s *Server) apiHerdrUnread(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "not_kept", "it could not be noted")
 		return
+	}
+	if marked {
+		s.events.NotifyAgentsChanged(sess.OwnerID, sess.HostID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"unread": marked})
 }
