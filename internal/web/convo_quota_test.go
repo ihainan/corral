@@ -787,6 +787,83 @@ func TestAgyQuotaCommandHostMarkerAndLoginChecks(t *testing.T) {
 	if b, _ := os.ReadFile(logFile); strings.Count(string(b), "\n") != 4 {
 		t.Fatalf("expected 4 total agy invocations after 15m, got %q", b)
 	}
+
+	// 6. installation_id present with all three OAuth token files missing -> prints signed_out without invoking agy.
+	t.Run("installation_id_without_oauth_tokens_signed_out", func(t *testing.T) {
+		h := t.TempDir()
+		bDir := filepath.Join(h, ".local", "bin")
+		if err := os.MkdirAll(bDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		agyDir := filepath.Join(h, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(agyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agyDir, "installation_id"), []byte("inst-1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		subLog := filepath.Join(h, "agy-calls.log")
+		subScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + subLog + "\n"
+		if err := os.WriteFile(filepath.Join(bDir, "agy"), []byte(subScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("sh", "-c", agyQuotaCommand())
+		c.Env = []string{"HOME=" + h, "PATH=/usr/bin:/bin"}
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("signed_out run failed: %v", err)
+		}
+		if strings.TrimSpace(string(out)) != "signed_out" {
+			t.Fatalf("expected signed_out when all oauth token files are missing, got %q", out)
+		}
+		if b, _ := os.ReadFile(subLog); len(b) != 0 {
+			t.Fatalf("agy must not run when signed_out, got %q", b)
+		}
+	})
+
+	// 7. Standalone CLI login (only legacy non-empty antigravity-oauth-token alongside installation_id,
+	//    no -unified / -unified-session) must NOT report signed_out and must invoke `agy usage --output-format json`.
+	t.Run("installation_id_with_legacy_oauth_token_runs_usage", func(t *testing.T) {
+		h := t.TempDir()
+		bDir := filepath.Join(h, ".local", "bin")
+		if err := os.MkdirAll(bDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		agyDir := filepath.Join(h, ".gemini", "antigravity-cli")
+		if err := os.MkdirAll(agyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agyDir, "installation_id"), []byte("inst-legacy\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agyDir, "antigravity-oauth-token"), []byte("tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		subLog := filepath.Join(h, "agy-calls.log")
+		subScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + subLog + "\nif [ \"$1\" = \"usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+		if err := os.WriteFile(filepath.Join(bDir, "agy"), []byte(subScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("sh", "-c", agyQuotaCommand())
+		c.Env = []string{"HOME=" + h, "PATH=/usr/bin:/bin"}
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("legacy oauth token run failed: %v", err)
+		}
+		if strings.TrimSpace(string(out)) == "signed_out" {
+			t.Fatalf("legacy antigravity-oauth-token was misclassified as signed_out")
+		}
+		if q, ok := quotaOfAgyUsage(out, now); !ok || !q.Known || q.Plan != "Google AI Ultra" {
+			t.Fatalf("legacy oauth token parse failed: ok=%v q=%+v out=%q", ok, q, out)
+		}
+		logBytes, err := os.ReadFile(subLog)
+		if err != nil {
+			t.Fatalf("read agy log: %v", err)
+		}
+		if !strings.Contains(string(logBytes), "usage --output-format json") {
+			t.Fatalf("expected `agy usage --output-format json` invocation, got %q", string(logBytes))
+		}
+	})
 }
 
 func TestAgyQuotaCommandParallelAndCleanupOnFailure(t *testing.T) {

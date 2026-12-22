@@ -986,7 +986,7 @@ func agyQuotaCommand() string {
 command -v agy >/dev/null 2>&1 || exit 127
 [ -d "$HOME/.gemini/antigravity-cli" ] || exit 0
 if [ -d "$HOME/.gemini/antigravity-cli/conversations" ] || [ -f "$HOME/.gemini/antigravity-cli/installation_id" ] || [ -d "$HOME/.gemini/antigravity-cli/brain" ]; then
-  if [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
+  if [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] && [ ! -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
     printf 'signed_out\n'
     exit 0
   fi
