@@ -41,7 +41,7 @@ const {
   visibleArrivingBanners,
 } = await import(uxModUrl)
 
-const { pairSent, queueRows } = await import(sentSeenUrl)
+const { pairSent, queueRows, sameOrTruncatedMessage } = await import(sentSeenUrl)
 const { buildAgentGroups, normalizeProjectPath } = await import(agentOrderUrl)
 
 const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
@@ -832,6 +832,162 @@ const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta
     })
     assert.deepEqual([...claimed.claimedKeys], [5])
     assert.equal(claimed.nextCarry.length, 0)
+  }
+
+  // 12. P1 round-2 regression (agy approval blocked > 15s):
+  //     A reconciled via queue -> agy hits approval dialog (`agentStatus='blocked'`,
+  //     backend temporarily returns `convo.queued = []`) for 45s (> 15s) while B
+  //     (`unknownResult: true`) and a normal `waiting` message C enter `sent`.
+  //     When approved at +45s and A lands as seq=3, A's carry is NOT expired and
+  //     claims seq=3, so neither B nor C is falsely deleted!
+  {
+    const t0 = now
+    const used = new Set()
+    const qSubsA = queueRows([{ text: 'queued before approval' }])
+    used.add(qSubsA[0].key)
+    let carry = [{ id: 901, text: 'queued before approval', after: 2, at: t0, queueKey: qSubsA[0].key }]
+
+    // During approval dialog (agentStatus='blocked'), convo.queued=[] for 45s (> 15s).
+    for (const dt of [1_000, 16_000, 30_000, 45_000]) {
+      const blockedStep = claimQueuedCarryEntries({
+        carry,
+        entrySubs: [],
+        allQueueSubs: [],
+        used,
+        nowMs: t0 + dt,
+        agentStatus: 'blocked',
+      })
+      assert.equal(blockedStep.nextCarry.length, 1, `carry must not expire while blocked at +${dt}ms`)
+      assert.equal(blockedStep.nextCarry[0].leftQueueAtMs, undefined, 'leftQueueAtMs must stay unset while blocked')
+      carry = blockedStep.nextCarry
+    }
+
+    // User approves at +45s: A lands as seq=3 while B (unknownResult) and normal C are pending.
+    const sentPending = [
+      { id: 902, text: 'msg B unknown', bind: bindKey, after: 2, gen: 1, at: t0 + 20_000, unknownResult: true },
+      { id: 903, text: 'msg C normal', bind: bindKey, after: 2, gen: 1, at: t0 + 25_000 },
+    ]
+    const entriesAfterApprove = [
+      { role: 'user', seq: 3, ts: new Date(t0 + 46_000).toISOString(), parts: [{ kind: 'text', text: 'queued before approval' }] },
+    ]
+    const matchedRender = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesAfterApprove,
+      convoQueued: [],
+      agy: true,
+      queueShown: false,
+      agentStatus: 'working',
+      bindKey,
+      zeroKey,
+      sent: sentPending,
+      used,
+      queuedCarry: carry,
+      nowMs: t0 + 46_000,
+    })
+    assert.deepEqual([...matchedRender], [], 'approved A (seq=3) after 45s block must claim carry and not delete B or C')
+
+    const claimed = claimQueuedCarryEntries({
+      carry,
+      entrySubs: buildUserEntrySubmissions(entriesAfterApprove),
+      allQueueSubs: [],
+      used,
+      nowMs: t0 + 46_000,
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...claimed.claimedKeys], [3])
+    assert.equal(claimed.nextCarry.length, 0)
+  }
+
+  // 13. P1 round-2 regression (80 KiB text truncated to 64 KiB by backend `part.truncated = true`):
+  //     A (80 KiB) reconciled via queue -> B (`unknownResult: true`) in `sent` ->
+  //     A dequeues as 64 KiB `truncated: true` seq=3 -> sameOrTruncatedMessage +
+  //     claimQueuedCarryEntries claim seq=3 so B stays intact!
+  {
+    const t0 = now
+    const body80k = 'A'.repeat(80 * 1024)
+    const trunc64k = body80k.slice(0, 64 * 1024)
+    assert.equal(sameOrTruncatedMessage(trunc64k, body80k, undefined, true), true)
+    assert.equal(sameOrTruncatedMessage(trunc64k, body80k, undefined, false), true, '64 KiB byte-length fallback must match')
+    assert.equal(sameOrTruncatedMessage('short prefix', body80k, undefined, false), false, 'short non-truncated text must not prefix-match')
+    assert.equal(sameOrTruncatedMessage(trunc64k, 'B'.repeat(80 * 1024), undefined, true), false)
+
+    const used = new Set([-999])
+    const carry = [{ id: 1001, text: body80k, after: 2, at: t0, queueKey: -999 }]
+    const sentB = [{ id: 1002, text: 'msg B after long A', bind: bindKey, after: 2, gen: 1, at: t0 + 500, unknownResult: true }]
+    const entriesTrunc = [
+      {
+        role: 'user',
+        seq: 3,
+        ts: new Date(t0 + 1500).toISOString(),
+        parts: [{ kind: 'text', text: trunc64k, truncated: true }],
+      },
+    ]
+    const entrySubs = buildUserEntrySubmissions(entriesTrunc)
+    assert.equal(entrySubs[0].truncated, true)
+
+    const matchedRender = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesTrunc,
+      convoQueued: [],
+      agy: false,
+      queueShown: false,
+      agentStatus: 'working',
+      bindKey,
+      zeroKey,
+      sent: sentB,
+      used,
+      queuedCarry: carry,
+      nowMs: t0 + 1600,
+    })
+    assert.deepEqual([...matchedRender], [], 'truncated 64 KiB dequeue of 80 KiB A must not delete B')
+
+    const claimed = claimQueuedCarryEntries({
+      carry,
+      entrySubs,
+      allQueueSubs: [],
+      used,
+      nowMs: t0 + 1600,
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...claimed.claimedKeys], [3], 'claimQueuedCarryEntries must claim 64 KiB truncated seq=3 for 80 KiB A')
+    assert.equal(claimed.nextCarry.length, 0)
+  }
+
+  // 14. P1 round-2 regression (standalone `pairSent` content-confirmation guard for `unknownResult: true`):
+  //     Even with ZERO `queuedCarry`, `pairSent` must NEVER consume an `unknownResult: true`
+  //     pending send against a non-matching entry by seq order alone; it reconciles only
+  //     when its own message (exact or 64 KiB truncated) actually appears.
+  {
+    const t0 = now
+    const longB = 'B'.repeat(70 * 1024)
+    const truncLongB = longB.slice(0, 64 * 1024)
+    const sentUnknownShort = [{ id: 1101, text: 'msg B', at: t0, after: 2, unknownResult: true }]
+    const sentUnknownLong = [{ id: 1102, text: longB, at: t0, after: 2, unknownResult: true }]
+
+    // Non-matching entry seq=3 ("msg A") must NOT consume unknownResult B.
+    const wrongSubs = [{ key: 3, seq: 3, ts: new Date(t0 + 1000).toISOString(), text: 'msg A' }]
+    assert.deepEqual(pairSent(sentUnknownShort, wrongSubs, new Set()), [], 'pairSent must not blind-pair unknownResult B with msg A')
+    assert.deepEqual(pairSent(sentUnknownLong, wrongSubs, new Set()), [], 'pairSent must not blind-pair unknownResult long B with msg A')
+
+    // Exact match ("msg B") reconciles B.
+    const matchShortSubs = [
+      ...wrongSubs,
+      { key: 4, seq: 4, ts: new Date(t0 + 2000).toISOString(), text: 'msg B' },
+    ]
+    const pairsShort = pairSent(sentUnknownShort, matchShortSubs, new Set())
+    assert.equal(pairsShort.length, 1)
+    assert.equal(pairsShort[0].s.key, 4)
+
+    // 64 KiB truncated match reconciles long B.
+    const matchLongSubs = [
+      ...wrongSubs,
+      { key: 5, seq: 5, ts: new Date(t0 + 2500).toISOString(), text: truncLongB, truncated: true },
+    ]
+    const pairsLong = pairSent(sentUnknownLong, matchLongSubs, new Set())
+    assert.equal(pairsLong.length, 1)
+    assert.equal(pairsLong[0].s.key, 5)
   }
 }
 

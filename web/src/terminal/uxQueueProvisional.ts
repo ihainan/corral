@@ -14,6 +14,7 @@ import {
   queueRows,
   recentUserEntrySlice,
   sameMessage,
+  sameOrTruncatedMessage,
   squeezed,
   type Submission,
   type Waiting,
@@ -253,6 +254,7 @@ export interface ConvoEntryPartLike {
   kind: string
   text?: string
   path?: string
+  truncated?: boolean
 }
 
 export interface ConvoEntryLike {
@@ -269,6 +271,7 @@ export interface ReconcilePendingInput<P extends PendingSentLike> {
   convoQueued?: { text: string; ts?: string; from?: string; note?: boolean }[]
   agy: boolean
   queueShown: boolean
+  agentStatus?: string | null
   bindKey: string
   zeroKey: string
   sent: readonly P[]
@@ -282,9 +285,13 @@ export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): S
     .filter((e) => e.role === 'user')
     .map((e) => {
       const imagePaths: string[] = []
+      let truncated = false
       const text = e.parts
         .map((x) => {
-          if (x.kind === 'text') return x.text ?? ''
+          if (x.kind === 'text') {
+            if (x.truncated) truncated = true
+            return x.text ?? ''
+          }
           if (x.kind === 'image') {
             if (x.path) {
               imagePaths.push(x.path)
@@ -295,7 +302,14 @@ export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): S
           return ''
         })
         .join('\n')
-      return { key: e.seq, seq: e.seq, ts: e.ts, text, ...(imagePaths.length > 0 ? { imagePaths } : {}) }
+      return {
+        key: e.seq,
+        seq: e.seq,
+        ts: e.ts,
+        text,
+        ...(imagePaths.length > 0 ? { imagePaths } : {}),
+        ...(truncated ? { truncated: true } : {}),
+      }
     })
 }
 
@@ -314,6 +328,7 @@ export interface ClaimQueuedCarryInput {
   allQueueSubs: readonly Submission[]
   used: ReadonlySet<number>
   nowMs: number
+  agentStatus?: string | null
   leftTtlMs?: number
 }
 
@@ -335,17 +350,20 @@ function queueSubMatchesCarry(q: Submission, c: QueuedConsumedCarry): boolean {
  * Pure function: never mutates `carry`, `entrySubs`, `allQueueSubs`, or `used`.
  */
 export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueuedCarryResult {
-  const { carry, entrySubs, allQueueSubs, used, nowMs } = input
+  const { carry, entrySubs, allQueueSubs, used, nowMs, agentStatus } = input
   const leftTtlMs = input.leftTtlMs ?? QUEUED_CARRY_LEFT_TTL_MS
+  const isActiveOrBlocked = agentStatus === 'working' || agentStatus === 'blocked'
   const claimedKeys = new Set<number>()
   if (carry.length === 0) return { nextCarry: [], claimedKeys }
 
   // Drop carries that already left `convo.queued` longer than `leftTtlMs` ago
-  // (unless still present in `allQueueSubs`) before matching against `entrySubs`,
-  // so a cancelled queue item never steals a fresh resend later.
+  // (only while settled in idle/done and not present in `allQueueSubs`) before
+  // matching against `entrySubs`, so a cancelled queue item never steals a
+  // fresh resend later while an approval-blocked agy queue never expires early.
   const liveCarry: QueuedConsumedCarry[] = []
   for (const c of carry) {
     if (
+      !isActiveOrBlocked &&
       c.leftQueueAtMs !== undefined &&
       nowMs - c.leftQueueAtMs >= leftTtlMs &&
       !allQueueSubs.some((q) => queueSubMatchesCarry(q, c))
@@ -363,7 +381,7 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
     let consumedCount = 0
     for (const s of entrySubs) {
       if (s.seq === undefined || used.has(s.key) || claimedKeys.has(s.key) || !camesAfter(s, c)) continue
-      if (sameMessage(s.text, c.text, s.imagePaths) || matchesUntimedQueueText(c.text, s.text)) {
+      if (sameOrTruncatedMessage(s.text, c.text, s.imagePaths, s.truncated) || matchesUntimedQueueText(c.text, s.text)) {
         claimedKeys.add(s.key)
         consumedCount = 1
         break
@@ -377,7 +395,7 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
           .slice(i, j + 1)
           .map((x) => x.text)
           .join('\n')
-        if (sameMessage(s.text, combined, s.imagePaths)) {
+        if (sameOrTruncatedMessage(s.text, combined, s.imagePaths, s.truncated)) {
           claimedKeys.add(s.key)
           consumedCount = j - i + 1
           break
@@ -394,7 +412,8 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
   }
 
   // Track which unmatched carries are still sitting in `convo.queued` (with
-  // multiplicity) and start/advance the 15s expiry clock for those that left.
+  // multiplicity). While `working`/`blocked` (e.g. agy approval dialog hiding
+  // queued items), pause expiry completely; only start the 15s TTL once settled.
   const remainingQueue = [...allQueueSubs]
   const consumeStillInQueue = (c: QueuedConsumedCarry): boolean => {
     let idx = remainingQueue.findIndex((q) => q.key === c.queueKey)
@@ -408,7 +427,7 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
 
   const nextCarry: QueuedConsumedCarry[] = []
   for (const c of unmatched) {
-    if (consumeStillInQueue(c)) {
+    if (consumeStillInQueue(c) || isActiveOrBlocked) {
       nextCarry.push(c.leftQueueAtMs !== undefined ? { ...c, leftQueueAtMs: undefined } : c)
       continue
     }
@@ -461,6 +480,7 @@ export function computeMatchedPendingIds<P extends PendingSentLike>(
       allQueueSubs,
       used: usedClone,
       nowMs: input.nowMs ?? Date.now(),
+      agentStatus: input.agentStatus,
     })
     for (const k of claimedKeys) usedClone.add(k)
   }

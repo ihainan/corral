@@ -84,7 +84,7 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { isCommand, matchMergedSent, matchesUntimedQueueText, pairSent, queueRows, recentUserEntrySlice, sameMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { isCommand, matchMergedSent, matchesUntimedQueueText, pairSent, queueRows, recentUserEntrySlice, sameMessage, sameOrTruncatedMessage, squeezed, type Submission } from '../terminal/sentSeen'
 import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
@@ -6006,6 +6006,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         allQueueSubs,
         used: u,
         nowMs: Date.now(),
+        agentStatus: agent?.status,
       })
       for (const ck of claimed.claimedKeys) u.add(ck)
       nextCarry = claimed.nextCarry
@@ -6035,7 +6036,11 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           queueKey: s.key,
         })
       }
-      if (sameMessage(s.text, p.text, s.imagePaths) || (s.seq === undefined && !s.ts && matchesUntimedQueueText(s.text, p.text))) {
+      if (
+        sameMessage(s.text, p.text, s.imagePaths) ||
+        sameOrTruncatedMessage(s.text, p.text, s.imagePaths, s.truncated) ||
+        (s.seq === undefined && !s.ts && matchesUntimedQueueText(s.text, p.text))
+      ) {
         arrived.current.add(p.id)
         anyArrived = true
         if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
@@ -6087,7 +6092,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     if (gone.size || changed) {
       setSent(() => mine.filter((p) => !gone.has(p.id)))
     }
-  }, [convo.entries, convo.queued, convo.gen, convo.status, sent, bindKey, queueShown, agy])
+  }, [convo.entries, convo.queued, convo.gen, convo.status, sent, bindKey, queueShown, agy, agent?.status])
   // Nothing in the log a moment on, which is rare (it writes a row on taking
   // Enter): the screen read once, for the one thing it can show for sure, the
   // words still in its box. A command writes no row of its own, and its note
@@ -6182,6 +6187,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             convoQueued: convo.queued,
             agy,
             queueShown,
+            agentStatus: agent?.status,
             bindKey,
             zeroKey,
             sent,
@@ -6189,7 +6195,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             queuedCarry: currentQueuedCarry,
             nowMs: matchedNowMs || Date.now(),
           }),
-    [hasPendingForThisBind, convo.status, convo.gen, convo.entries, convo.queued, agy, queueShown, bindKey, zeroKey, sent, used, currentQueuedCarry, matchedNowMs],
+    [hasPendingForThisBind, convo.status, convo.gen, convo.entries, convo.queued, agy, queueShown, agent?.status, bindKey, zeroKey, sent, used, currentQueuedCarry, matchedNowMs],
   )
   const shownSent = useMemo(
     () => sent.filter((p) => (p.bind === bindKey || (!!zeroKey && p.bind === zeroKey)) && !matchedPendingIds.has(p.id)),

@@ -10,6 +10,23 @@
 // (A path to a picture, as the composer or a person writes one.)
 const PICTURE = /'[^']*\.(?:png|jpe?g|gif|webp)'|"[^"]*\.(?:png|jpe?g|gif|webp)"|(?:~|\/)[^\s'"]*\.(?:png|jpe?g|gif|webp)\b/gi
 const IMAGE_TOKEN = /\[Image #\d+\]/g
+const BACKEND_TRUNCATE_MIN_BYTES = 65532 // internal/convo maxText (64 KiB) minus max 4-byte UTF-8 rune boundary
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
+
+function utf8ByteLength(s: string): number {
+  if (utf8Encoder) return utf8Encoder.encode(s).length
+  let bytes = 0
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code <= 0x7f) bytes += 1
+    else if (code <= 0x7ff) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4
+      i++
+    } else bytes += 3
+  }
+  return bytes
+}
 
 const picturesIn = (s: string) => (s.match(PICTURE) ?? []).map((p) => p.replace(/^['"]|['"]$/g, ''))
 const wordsOf = (s: string) => s.replace(IMAGE_TOKEN, ' ').replace(PICTURE, ' ').replace(/\s+/g, '')
@@ -57,6 +74,30 @@ export function sameMessage(logged: string, sent: string, loggedImagePaths?: str
   return rest.length === loggedTokens
 }
 
+// Same as `sameMessage`, plus prefix matching when the backend truncated a
+// long user message (64 KiB..100 KiB) at `maxText = 64 KiB` on a UTF-8 rune
+// boundary (`part.truncated === true` or UTF-8 byte length >= 65532).
+export function sameOrTruncatedMessage(
+  logged: string,
+  sent: string,
+  loggedImagePaths?: string[],
+  loggedTruncated?: boolean,
+): boolean {
+  if (sameMessage(logged, sent, loggedImagePaths)) return true
+  const isTruncated = loggedTruncated === true || utf8ByteLength(logged) >= BACKEND_TRUNCATE_MIN_BYTES
+  if (!isTruncated) return false
+  const loggedWords = wordsOf(logged)
+  if (!loggedWords) return false
+  if (!wordsOf(sent).startsWith(loggedWords)) return false
+  const rest = picturesIn(sent)
+  for (const k of mergedLoggedPictures(logged, loggedImagePaths)) {
+    const at = rest.indexOf(k)
+    if (at < 0) return false
+    rest.splice(at, 1)
+  }
+  return true
+}
+
 // Whether a sent message was merged into a combined user turn (for example,
 // when an agent dequeues multiple queued messages into one turn separated by
 // newlines). Matches either the message's words + pictures, or exact concrete
@@ -96,6 +137,7 @@ export interface Submission {
   ts?: string
   text: string
   imagePaths?: string[]
+  truncated?: boolean
 }
 export interface Waiting {
   id: number
@@ -106,6 +148,7 @@ export interface Waiting {
   afterTs?: string // and that row's time: read anew (other seqs), only later ones count
   queued?: boolean // (a Codex's, queued after its turn: in the log later than ones sent after it)
   unqueued?: boolean // (that one, its turn stopped, put back in its input: paired as it, still by its words)
+  unknownResult?: boolean // (409 corrald_unknown_result: delivery unconfirmed; never consume by seq order alone)
 }
 
 // (Clocks of the host and the browser may differ this much.)
@@ -238,6 +281,13 @@ export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], us
       if (x.seq === undefined && !x.ts) {
         return !command && matchesUntimedQueueText(x.text, p.text)
       }
+      if (p.unknownResult) {
+        if (command && x.text.trimStart().split(/\s/, 1)[0] !== command) return false
+        return (
+          sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated) ||
+          (x.seq === undefined && matchesUntimedQueueText(x.text, p.text))
+        )
+      }
       return (!command || x.text.trimStart().split(/\s/, 1)[0] === command) && (!words || pairWords(x.text).startsWith(words))
     })
     if (!s) continue
@@ -263,8 +313,8 @@ export function matchMergedSent<P extends Waiting>(
   const consumed = new Set<number>(alreadyGone)
   for (const { p, s } of paired) {
     if (s.seq === undefined || isCommand(p.text)) continue
-    // Exact 1-to-1 match: this turn is completely accounted for by p alone.
-    if (sameMessage(s.text, p.text, s.imagePaths)) continue
+    // Exact 1-to-1 match (including 64 KiB truncated turns): this turn is completely accounted for by p alone.
+    if (sameOrTruncatedMessage(s.text, p.text, s.imagePaths, s.truncated)) continue
     const candidates = waiting.filter(
       (q) => q.id !== p.id && !consumed.has(q.id) && !isCommand(q.text) && camesAfter(s, q),
     )
