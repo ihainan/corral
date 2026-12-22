@@ -19,6 +19,7 @@ import { fitToEdge } from './fit'
 import { terminalCtrlEnterBytes } from './sendNowKeys'
 import { remeasureTerminalOnFontLoad } from './termFont'
 import { createTerminalKeyGate, isTerminalBeforeInput, measurePtyBlankTrim, paneFocusAction, shouldResizePty, type TermDims } from './termViewKeep'
+import { shouldScheduleTerminalSettle } from './uxStaleTransitions'
 
 const FONT_STACK = "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', monospace"
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -134,7 +135,7 @@ export function PaneTerminal({
       for (let off = 0; off < encoded.byteLength; off += MAX_INPUT_CHUNK) {
         ws.send(encoded.subarray(off, Math.min(off + MAX_INPUT_CHUNK, encoded.byteLength)))
       }
-      if (s.includes('\r') || s.includes('\x1b') || s.includes('\x03') || s.includes('\x7f') || s.includes('\x18\x13')) scheduleSettle()
+      if (shouldScheduleTerminalSettle(s)) scheduleSettle()
     },
     [scheduleSettle],
   )

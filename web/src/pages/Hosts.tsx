@@ -48,6 +48,7 @@ import { useCode } from '../terminal/CodeDialog'
 import { beginSessionsFetch, noteCachedHosts, noteSessions, noteVisibleHosts, readAt, sessionAgents, sessionsUpdateSeq, waitingAgents } from '../terminal/agents'
 import { onPushAgents, onPushSessionState, watchPushHosts } from '../terminal/pushEvents'
 import { createAgentsHintCoalescer } from '../terminal/pushEventsLogic'
+import { removeSessionById } from '../terminal/uxStaleTransitions'
 import { sessionMuxKind, sessionWhich } from '../terminal/sessionName'
 import { MuxBadge } from '../terminal/muxIcons'
 import { sessionClosePolicy } from '../terminal/endSessionPolicy'
@@ -412,7 +413,8 @@ export function HostsPage() {
         onClose={() => setConfirm(null)}
         onConfirm={async () => {
           await api('DELETE', '/api/sessions/' + s.id)
-          load()
+          setSessions((prev) => removeSessionById(prev, s.id) ?? [])
+          void load()
         }}
       />,
     )

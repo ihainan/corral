@@ -95,6 +95,16 @@ import {
   evaluateCorraldAlertClick,
   type CorraldAlertRequest,
 } from '../terminal/corraldAlertTarget'
+import {
+  isPostAnswerGraceActive,
+  POST_ANSWER_GRACE_MS,
+  shouldBuildSuggestionAskKey,
+  shouldClearModelSwitchError,
+  shouldClearSendError,
+  shouldHideClaudeCard,
+  shouldShowStartingCanvas,
+  type PostAnswerGraceSnapshot,
+} from '../terminal/uxStaleTransitions'
 
 // Tracks abnormal exits detected from conversation logs that the user has
 // already opened/viewed (keyed by agentKey -> exit signature), so switching
@@ -1407,6 +1417,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
       return changed ? next : prev
     })
     setGone((g) => new Set(g).add(key))
+    readSessionsNow()
     if (stack) {
       if (lastCur.current?.key === key) toList()
       return
@@ -5153,7 +5164,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       'POST',
       `/api/sessions/${sid}/herdr/panes/${encodeURIComponent(pane)}/seen`,
       exitedAgentsOn ? { round, session, instance_id: instanceId } : { round, session },
-    ).catch(() => {})
+    )
+      .then(() => readSessionsNow())
+      .catch(() => {})
   }, [sid, doneKey])
   // Gone on from a "done" one before its conversation came (a read there
   // can take seconds: a Codex that keeps no log open, say), after it was in
@@ -5225,6 +5238,19 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     }
     return undefined
   }, [convo.entries])
+  const waitingEntrySeq = useMemo(() => {
+    for (let i = convo.entries.length - 1; i >= 0; i--) {
+      const e = convo.entries[i]
+      if (e.gone || (e.role === 'note' && !e.parts.some((p) => p.text))) continue
+      if (e.role !== 'assistant') return 0
+      const last = e.parts[e.parts.length - 1]?.tool
+      if (last && !last.done) return e.seq
+      const plan = e.parts.findLast((p) => p.tool)?.tool
+      if (plan && !plan.done && plan.name === 'ExitPlanMode' && convo.bind?.agent === 'codex') return e.seq
+      return 0
+    }
+    return 0
+  }, [convo.entries, convo.bind?.agent])
   const replyTo = useMemo(
     () => {
       let to = viaConvo && convo.bind ? convoTarget(sid, convo.bind, cur.s.persistence === 'tmux' || cur.s.persistence === 'herdr') : herdr && row ? herdrTarget(sid, row.a) : null
@@ -5246,6 +5272,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // (Answered from the card: till the agent's state moves on — read every few
   // seconds — the page says so, not "answer the question above".)
   const [answered, setAnswered] = useState(false)
+  const [answeredGrace, setAnsweredGrace] = useState<PostAnswerGraceSnapshot | null>(null)
   const bindKey = convo.bind ? `${convo.bind.pane} ${convo.bind.pid} ${convo.bind.start} ${convo.bind.session}` : ''
   // (A Codex's first message goes before its session is known: sent to the
   // zero one, it is of the session the same process then has.)
@@ -5477,6 +5504,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const afterSeq = interruptEntriesNow.current[interruptEntriesNow.current.length - 1]?.seq ?? 0
     const userSeq = confirmedUser?.seq
     const stopRound = interruptRoundNow.current
+    const pressAccount = authGen()
     setSaid({ what, text: t(what === 'stop' ? 'convo.stopping' : 'convo.sendingNow'), busy: true, n, bind })
     const settle = (text: string) => setSaid((cur) => (cur?.n === n ? { what, text, busy: false, n, bind } : cur))
     api('POST', `/api/sessions/${sid}/conversation/${what === 'stop' ? 'interrupt' : 'send-now'}`, { pane: b.pane, pid: b.pid, start: b.start, session: b.session }, { timeoutMs: PRESS_MS })
@@ -5491,6 +5519,15 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           setRecentInterrupt(null)
         }
         settle(t(what === 'stop' ? 'convo.stopped' : 'convo.sentNow'))
+        convo.refresh()
+        readSessionsNow()
+        clearTimeout(pressRefreshTimerRef.current)
+        pressRefreshTimerRef.current = setTimeout(() => {
+          if (alive.current && authGen() === pressAccount && bindKeyNow.current === bind) {
+            convo.refresh()
+            readSessionsNow()
+          }
+        }, 700)
       })
       .catch((e) => settle(refusal(e)))
   }
@@ -5597,24 +5634,47 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // only. Only while it is at rest: the picker takes over its input.
   const [models, setModels] = useState<{ list: ModelOpt[] | null; bind: string; at?: number; unread?: boolean; error?: string; byLog?: boolean } | null>(null)
   const [modelBusy, setModelBusy] = useState(false)
-  const [modelSwitchErr, setModelSwitchErr] = useState<{ bind: string; text: string } | null>(null)
-  const [sendErr, setSendErr] = useState<{ bind: string; text: string; action?: ToastAction } | null>(null)
+  const [modelSwitchErr, setModelSwitchErr] = useState<{ bind: string; text: string; model: string; effort: string } | null>(null)
+  const [sendErr, setSendErr] = useState<{ bind: string; text: string; action?: ToastAction; endSeq: number; entryCount: number } | null>(null)
+  const metaNowRef = useRef({ model: convo.meta?.model ?? '', effort: convo.meta?.effort ?? '' })
+  metaNowRef.current = { model: convo.meta?.model ?? '', effort: convo.meta?.effort ?? '' }
   if (sendErr && sendErr.bind !== bindKey) setSendErr(null)
   const bindKeyNow = useRef(bindKey)
   bindKeyNow.current = bindKey
   const agySlashProbeRef = useRef<{ cancel: () => void } | null>(null)
+  const firstMsgRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const inlineAnswerRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const pressRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(() => () => {
     agySlashProbeRef.current?.cancel()
     agySlashProbeRef.current = null
+    clearTimeout(firstMsgRefreshTimerRef.current)
+    clearTimeout(inlineAnswerRefreshTimerRef.current)
+    clearTimeout(pressRefreshTimerRef.current)
   }, [bindKey, sid])
   const reportSendError = (sentBind: string, msg: string, action?: ToastAction) => {
     if (shouldToastSendError({ sameBind: bindKeyNow.current === sentBind, active: activeNow.current })) {
       toast(msg, true, action)
     } else {
-      setSendErr({ bind: sentBind, text: msg, action })
+      setSendErr({
+        bind: sentBind,
+        text: msg,
+        action,
+        endSeq: endSeqNow.current,
+        entryCount: interruptEntriesNow.current.length,
+      })
     }
   }
-  if (modelSwitchErr && modelSwitchErr.bind !== bindKey) setModelSwitchErr(null)
+  if (
+    modelSwitchErr &&
+    shouldClearModelSwitchError(modelSwitchErr, {
+      bindKey,
+      model: convo.meta?.model,
+      effort: convo.meta?.effort,
+    })
+  ) {
+    setModelSwitchErr(null)
+  }
   // (Said once: a switch here left the default of new sessions changed, as
   // where its request was given up and it was found after.)
   const warnedDefault = useRef(false)
@@ -5686,7 +5746,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       })
       .catch((e) => {
         const why = refusal(e, false, true)
-        setModelSwitchErr({ bind, text: why })
+        setModelSwitchErr({ bind, text: why, model: metaNowRef.current.model, effort: metaNowRef.current.effort })
         toastRefusal(e, true)
       })
       .finally(() => setEffortBusy(false))
@@ -5798,7 +5858,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       })
       .catch((e) => {
         const why = refusal(e, false, true)
-        setModelSwitchErr({ bind, text: why })
+        setModelSwitchErr({ bind, text: why, model: metaNowRef.current.model, effort: metaNowRef.current.effort })
         toastRefusal(e, true)
       })
       .finally(() => setModelBusy(false))
@@ -5859,10 +5919,12 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       ...(queueShown ? queueRows(convo.queued) : []),
     ]
     const found = pairSent(mineForThis, subs, u)
+    let anyArrived = false
     for (const { p, s } of found) {
       u.add(s.key)
       if (sameMessage(s.text, p.text, s.imagePaths) || (s.seq === undefined && !s.ts && matchesUntimedQueueText(s.text, p.text))) {
         arrived.current.add(p.id)
+        anyArrived = true
         if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
         if (p.was !== undefined && getDraft(draftKey) === p.was) {
           keepDraft(draftKey, '')
@@ -5899,9 +5961,13 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     for (const { p: q } of mergedMatches) {
       gone.add(q.id)
       arrived.current.add(q.id)
+      anyArrived = true
       if (q.was !== undefined && getDraft(draftKey) === q.was) {
         keepDraft(draftKey, '')
       }
+    }
+    if (anyArrived) {
+      setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
     }
     if (gone.size || changed) {
       setSent(() => mine.filter((p) => !gone.has(p.id)))
@@ -6342,9 +6408,22 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // again, Claude Code taking a while to think of it), shown in the box
   // while it is empty, taken with Tab or its button. Of that turn's end only.
   const endSeq = convo.entries.length ? convo.entries[convo.entries.length - 1].seq : 0
+  if (sendErr && shouldClearSendError(sendErr, { bindKey, endSeq, entryCount: convo.entries.length })) {
+    setSendErr(null)
+  }
   // (A rewind takes back what is there with nothing new, at times: another turn's end too.)
   const goneN = useMemo(() => convo.entries.reduce((n: number, e: ConvoEntry) => n + (e.gone ? 1 : 0), 0), [convo.entries])
-  const askKey = bound && !notClaude && active && (agent?.status === 'idle' || agent?.status === 'done') && !agent?.other ? `${bindKey} ${convo.gen} ${endSeq} ${goneN}` : ''
+  const askKey = shouldBuildSuggestionAskKey({
+    bound,
+    notClaude,
+    active,
+    agentStatus: agent?.status,
+    otherAgent: agent?.other,
+    sending,
+    pendingCount: shownSent.length,
+  })
+    ? `${bindKey} ${convo.gen} ${endSeq} ${goneN}`
+    : ''
   // (The page come to the front again: what was left to ask for, asked.)
   const [inFront, setInFront] = useState(0)
   useEffect(() => {
@@ -6358,6 +6437,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   // Claude Code's card above its box (Heads up, You should know): looked
   // for on its own times, besides what the suggestion's looks bring.
   const claudeCard = useClaudeCard(sid, bound && !notClaude && active ? `${bindKey} ${convo.gen}` : '', askKey, () => (convo.bind ? pressBody() : null))
+  const hideClaudeCard = shouldHideClaudeCard({ sending, pendingCount: shownSent.length, agentStatus: agent?.status })
+  const claudeCardClearRef = useRef(claudeCard.clear)
+  claudeCardClearRef.current = claudeCard.clear
+  const claudeCardRefreshRef = useRef(claudeCard.refresh)
+  claudeCardRefreshRef.current = claudeCard.refresh
+  useEffect(() => {
+    if (hideClaudeCard) claudeCardClearRef.current()
+  }, [hideClaudeCard])
   // Compacting (its log silent a minute or two meanwhile): read off its
   // screen while it works with nothing new; forgotten at the log's next word.
   const [compacting, setCompacting] = useState(false)
@@ -6608,6 +6695,28 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   )
   const waits = waitsFor || (lookPlan && planAsked) || suppressScreenCard
   if (answered && !waits && agent?.status !== 'blocked') setAnswered(false)
+  const currentWaitSince = cur.row && !cur.row.lost && cur.row.a.since ? cur.row.a.since : undefined
+  const currentWaitingCallId = asked?.id ?? pendingCall?.id ?? ''
+  const [answeredGraceNow, setAnsweredGraceNow] = useState(() => Date.now())
+  const postAnswerGraceActive = isPostAnswerGraceActive(answeredGrace, {
+    bindKey,
+    nowMs: Math.max(answeredGraceNow, Date.now()),
+    waitingEntrySeq,
+    waitingCallId: currentWaitingCallId,
+    waitSince: currentWaitSince,
+  })
+  if (answeredGrace && ((!waits && agent?.status !== 'blocked') || !postAnswerGraceActive)) {
+    setAnsweredGrace(null)
+  }
+  useEffect(() => {
+    if (!answeredGrace) return
+    const left = Math.max(0, answeredGrace.atMs + POST_ANSWER_GRACE_MS - Date.now())
+    const timer = window.setTimeout(() => {
+      setAnsweredGraceNow(Date.now())
+      setAnsweredGrace((prev) => (prev === answeredGrace ? null : prev))
+    }, left + 20)
+    return () => window.clearTimeout(timer)
+  }, [answeredGrace])
   liveUiNow.current = { waits, panelOpen }
   endSeqNow.current = endSeq
   agentStatusNow.current = agent?.status
@@ -6686,6 +6795,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         setBlocker((prev) => (prev && prev.bind === startBind ? null : prev))
         if (activeNow.current) toast(t(action === 'send' ? 'draftCard.sent' : 'draftCard.clearedUndoHint'))
         if (action === 'send') {
+          setSendErr((prev) => (prev && prev.bind === startBind ? null : prev))
           convo.refresh()
           setTimeout(() => {
             if (stillHere()) convo.refresh()
@@ -6802,8 +6912,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     applyBlockerObs({ waits, panelOpen, agentStatus: agent?.status, logAdvanced })
     if (logAdvanced) checkBlockerNow.current?.()
   }, [activeBlocker, waits, panelOpen, agent?.status, endSeq, applyBlockerObs])
+  const prevActiveForBlockerRef = useRef(active)
   const blockerWatchMode = activeBlocker && active && bound ? activeBlocker.mode : null
   useEffect(() => {
+    const returnedToActive = !prevActiveForBlockerRef.current && active
+    prevActiveForBlockerRef.current = active
+    if (returnedToActive && !document.hidden) {
+      claudeCardRefreshRef.current()
+    }
     if (!blockerWatchMode) {
       checkBlockerNow.current = null
       return
@@ -6879,6 +6995,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         })
     }
     checkBlockerNow.current = check
+    if (returnedToActive && !document.hidden) {
+      check()
+    }
     const onVisible = () => {
       if (!document.hidden) check()
     }
@@ -6892,7 +7011,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       gone.abort()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [blockerWatchMode, bindKey, sid, applyBlockerObs])
+  }, [blockerWatchMode, active, bindKey, sid, applyBlockerObs])
   useEffect(() => {
     if (!askKey) return
     let a = suggestAsks.get(askKey)
@@ -7322,6 +7441,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     setSending(true)
     setSentAt(Date.now())
     const last = convo.entries.length ? convo.entries[convo.entries.length - 1] : undefined
+    const isFirstMessage = convo.status !== 'ready' || convo.entries.length === 0
     const after = last ? last.seq : 0
     const afterTs = last?.ts
     const at = Date.now()
@@ -7374,6 +7494,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         const codexQueued = b.agent === 'codex' && (!!queue || !!r?.queued)
         mark({ state: 'waiting', ...(codexQueued ? { queued: true } : {}) })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
+        if (isFirstMessage) {
+          clearTimeout(firstMsgRefreshTimerRef.current)
+          firstMsgRefreshTimerRef.current = setTimeout(() => {
+            if (alive.current && authGen() === account && bindKeyNow.current === sentBind) {
+              convo.refresh()
+            }
+          }, 650)
+        }
         agySlashProbeRef.current?.cancel()
         agySlashProbeRef.current = null
         if (b.agent === 'agy' && isCommand(text)) {
@@ -7636,7 +7764,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         (composerDisabled && !askHides && !draft.trim() && !up ? ' is-empty-draft' : '')
       }
     >
-      {claudeCard.card && (
+      {claudeCard.card && !hideClaudeCard && (
         <CardNotice
           card={claudeCard.card}
           stale={claudeCard.stale}
@@ -7658,7 +7786,23 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       )}
       {/* (Something written while it works: what will become of it, said while it is typed — the placeholder that said so is gone by then.) */}
       {!blocked && draft.trim() && agent?.status === 'working' && <p className="agents-chat-why is-note is-queue-hint">{t(steers ? 'convo.steerNote' : 'convo.queueNote')}</p>}
-      {panelOpen && <PanelWindow key={bindKey} sid={sid} agent={convo.bind?.agent} active={active} allowPty={herdr} press={pressBody} onSettled={convo.refresh} onInput={onInteract} onFull={() => openTerminal()} toast={toast} />}
+      {panelOpen && (
+        <PanelWindow
+          key={bindKey}
+          sid={sid}
+          agent={convo.bind?.agent}
+          active={active}
+          allowPty={herdr}
+          press={pressBody}
+          onSettled={() => {
+            convo.refresh()
+            readSessionsNow()
+          }}
+          onInput={onInteract}
+          onFull={() => openTerminal()}
+          toast={toast}
+        />
+      )}
       {showDraftCard && activeBlocker?.draft && (
         <DraftCard
           draft={activeBlocker.draft}
@@ -7682,6 +7826,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           press={pressBody}
           onSettled={() => {
             convo.refresh()
+            readSessionsNow()
             checkBlockerNow.current?.()
           }}
           onInput={onInteract}
@@ -8819,6 +8964,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       )
       // (Read now and a little later, as a send is: an answer quick enough
       // may come and go between two of herdr's words, none to wake a read.)
+      setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
       convo.refresh()
       setTimeout(() => convo.refresh(), 1500)
       setTimeout(() => convo.refresh(), 4000)
@@ -8854,6 +9000,15 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     (subAgentId: string, subExtra?: readonly ConvoPermissionRequest[]) => renderSubAskRef.current(subAgentId, subExtra),
     [],
   )
+
+  const returnFromTerminalRef = useRef<() => void>(() => {})
+  returnFromTerminalRef.current = () => {
+    convo.refresh()
+    readSessionsNow()
+    claudeCardRefreshRef.current()
+    checkBlockerNow.current?.()
+  }
+  const stableReturnFromTerminal = useCallback(() => returnFromTerminalRef.current(), [])
 
   const toastRef = useRef(toast)
   toastRef.current = toast
@@ -8959,6 +9114,8 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 readSessionsNow()
                 convo.refresh()
               }}
+              onRefreshConvo={() => convo.refresh()}
+              postAnswerGraceActive={postAnswerGraceActive}
               onNotWaiting={() => {
                 setAnswered(true)
                 const pane = cur.pane
@@ -8970,7 +9127,28 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
                 setAnswered(yes)
                 // (Answered: not waiting in the list and the title either, at once — not at its next read. 11-14.)
                 const pane = cur.pane
-                if (yes && pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+                if (yes) {
+                  setAnsweredGrace({
+                    bind: bindKey,
+                    atMs: Date.now(),
+                    endSeq: endSeqNow.current,
+                    waitSince: currentWaitSince,
+                    waitingCallId: currentWaitingCallId,
+                  })
+                  if (pane) expectSession(cur.s.id, (s) => answeredHerdr(s, pane), (s) => !paneWaits(s, pane), 4000)
+                  convo.refresh()
+                  readSessionsNow()
+                  clearTimeout(inlineAnswerRefreshTimerRef.current)
+                  const refreshBind = bindKey
+                  const refreshAccount = authGen()
+                  inlineAnswerRefreshTimerRef.current = setTimeout(() => {
+                    if (alive.current && authGen() === refreshAccount && bindKeyNow.current === refreshBind) {
+                      convo.refresh()
+                    }
+                  }, 750)
+                } else {
+                  setAnsweredGrace((prev) => (prev && prev.bind === bindKey ? null : prev))
+                }
               }}
               onFocusComposer={() => {
                 if (activeNow.current) requestAnimationFrame(() => field.current?.focus())
@@ -9023,8 +9201,20 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       onResend={stableResend}
       onEnter={stableEnter}
       onShowTerminal={stableShowTerminal}
+      onReturnFromTerminal={stableReturnFromTerminal}
       dockSink={dockSink}
-      dockTerminal={{ can: liveFor(convo.bind?.agent) && !!convo.bind, press: pressBody, onFull: stableShowTerminal, letters: convo.bind?.agent === 'codex', onInput: onInteract }}
+      dockTerminal={{
+        can: liveFor(convo.bind?.agent) && !!convo.bind,
+        press: pressBody,
+        onFull: stableShowTerminal,
+        onSettled: () => {
+          convo.refresh()
+          readSessionsNow()
+          checkBlockerNow.current?.()
+        },
+        letters: convo.bind?.agent === 'codex',
+        onInput: onInteract,
+      }}
       inlinePanel={panelOpen || showInlineLive}
       // (herdr's only: its pane's terminal is had live, tmux's not — review of c2ae00c.)
       viewOf={cur.s.persistence === 'herdr' ? cur.key : undefined}
@@ -9066,7 +9256,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
             ? { list: null, fresh: false, busy: false, can: false, lockedNote: t('convo.opencodeModelAfterFirst'), onOpen: () => {}, onPick: () => {}, of: bindKey }
             : undefined
       }
-      starting={!!starting && !row && !convo.bind}
+      starting={shouldShowStartingCanvas({
+        starting: !!starting,
+        hasRow: !!row,
+        hasBind: !!convo.bind,
+        composerBlock,
+        entryCount: convo.entries.length,
+        pendingCount: shownSent.length,
+      })}
       effort={{ now: effortNow?.bind === bindKey ? effortNow.effort : undefined, busy: effortBusy, can: canEffort, onPick: pickEffort }}
       lead={lead}
       more={more}

@@ -1307,6 +1307,8 @@ export function InlineReply({
   onAnswered,
   onFocusComposer,
   onRefreshStatus,
+  onRefreshConvo,
+  postAnswerGraceActive,
   onNotWaiting,
   onTyped,
   onAct,
@@ -1327,6 +1329,8 @@ export function InlineReply({
   onAnswered?: (yes: boolean) => void
   onFocusComposer?: () => void
   onRefreshStatus?: () => void
+  onRefreshConvo?: () => void
+  postAnswerGraceActive?: boolean
   onNotWaiting?: () => void
   onTyped?: () => void
   onAct?: () => void
@@ -1339,6 +1343,10 @@ export function InlineReply({
   const [sent, setSent] = useState<string | null>(null) // (the screen answered)
   const answeredRef = useRef(onAnswered)
   answeredRef.current = onAnswered
+  const refreshConvoRef = useRef(onRefreshConvo)
+  refreshConvoRef.current = onRefreshConvo
+  const postAnswerGraceRef = useRef(Boolean(postAnswerGraceActive))
+  postAnswerGraceRef.current = Boolean(postAnswerGraceActive)
   const [shown, setShown] = useState(false)
   const answered = useRef('')
   const lastSubmitAt = useRef(0)
@@ -1797,15 +1805,6 @@ export function InlineReply({
     opts.length === 0 &&
     !agyWriteInOpen &&
     isAgyMovedOnText(screen.text)
-  const otherReads = useRef(0)
-  useEffect(() => {
-    if (sent === null || !screen || agyMovedOn) return
-    otherReads.current = screen.digest === sent ? 0 : otherReads.current + 1
-    if (otherReads.current > 0 && (opts.length > 0 || otherReads.current >= 2)) {
-      otherReads.current = 0
-      clearSent()
-    }
-  }, [sent, screen, opts.length, agyMovedOn])
   const pre = useRef<HTMLPreElement>(null)
   const block = screen ? promptBlock(screen.text) : null
   // (Codex's: its approval's words, or its question, as its screen draws them.)
@@ -1817,6 +1816,39 @@ export function InlineReply({
   const activeOpts = opts
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
+  const otherReads = useRef(0)
+  const deferredClearSentRef = useRef(false)
+  const hasNewPromptOnScreen = opts.length > 0 || structured || !!block || !!cx || !!dv || agyWriteInOpen
+  useEffect(() => {
+    if (sent === null) {
+      otherReads.current = 0
+      deferredClearSentRef.current = false
+      return
+    }
+    if (!screen || agyMovedOn) return
+    otherReads.current = screen.digest === sent ? 0 : otherReads.current + 1
+    if (otherReads.current > 0 && hasNewPromptOnScreen) {
+      otherReads.current = 0
+      deferredClearSentRef.current = false
+      clearSent()
+      return
+    }
+    if (otherReads.current >= 2) {
+      otherReads.current = 0
+      refreshConvoRef.current?.()
+      if (postAnswerGraceRef.current) {
+        deferredClearSentRef.current = true
+      } else {
+        clearSent()
+      }
+    }
+  }, [sent, screen, hasNewPromptOnScreen, agyMovedOn])
+  useEffect(() => {
+    if (!postAnswerGraceActive && deferredClearSentRef.current && sent !== null) {
+      deferredClearSentRef.current = false
+      clearSent()
+    }
+  }, [postAnswerGraceActive, sent])
   const agyV2BoundReady = target.agent === 'agy' && Boolean(screen?.instance_id) && (opts.length > 0 || agyWriteInOpen)
   const agyInlineWriteInRef = useRef<HTMLInputElement>(null)
   useEffect(() => {

@@ -109,6 +109,8 @@ export function useClaudeCard(sid: string, key: string, turnKey: string, body: (
   }, [settleUntil, update])
   // (A look of the suggestion's begun, the card in its answer: see cardLooker's shared.)
   const shared = useCallback(() => looker.shared(), [looker])
+  const refresh = useCallback(() => looker.look(), [looker])
+  const clear = useCallback(() => commit(resetCardState(viewRef.current)), [commit])
   const press = useCallback(
     async (k: string, label = ''): Promise<void> => {
       const b = now.current.body()
@@ -145,6 +147,8 @@ export function useClaudeCard(sid: string, key: string, turnKey: string, body: (
     error: view.error,
     errorSeq: view.errorSeq,
     shared,
+    refresh,
+    clear,
     press,
   }
 }

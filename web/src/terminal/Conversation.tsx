@@ -56,6 +56,7 @@ import { MuxBadge } from './muxIcons'
 import { isPi, matchQuery } from './agents'
 import { callOut, keptEntries } from './conversation'
 import { convoNoneCopy, convoNoneTitleKey, convoReadyEmptyCopy, shouldHideConvoNoneForAsk } from './convoLocateState'
+import { shouldRenderPendingStreamForConvoNone, shouldTriggerReturnFromTerminal } from './uxStaleTransitions'
 import { diagIssueKey, diagReasonKey, hostDiagnosticsHref, type ConvoDiagHint } from './hostDiagnostics'
 import { collectWaitingAlertTargets, selectWaitingConfirmedChildren } from './waitingSubagents'
 import { WaitingSubagentsBar } from './WaitingSubagentsBar'
@@ -652,6 +653,7 @@ export function ConversationView({
   onResend,
   onLook,
   onShowTerminal,
+  onReturnFromTerminal,
   dockTerminal,
   inlinePanel,
   viewOf,
@@ -722,7 +724,8 @@ export function ConversationView({
   onResend?: (id: number) => void // (one a subagent took in: back in the composer, to send to this one)
   onLook?: () => void // (its terminal shown here, where it can be)
   onShowTerminal: () => void
-  dockTerminal?: { can: boolean; press: () => Record<string, unknown>; onFull: () => void; letters?: boolean; onInput?: () => void } // (main view's Chat/Terminal switch: the pane's live terminal, where it can be shown)
+  onReturnFromTerminal?: () => void
+  dockTerminal?: { can: boolean; press: () => Record<string, unknown>; onFull: () => void; onSettled?: () => void; letters?: boolean; onInput?: () => void } // (main view's Chat/Terminal switch: the pane's live terminal, where it can be shown)
   inlinePanel?: boolean // (composer shows its own PanelWindow for this pane: hidden main terminal yields the pane-ws slot)
   viewOf?: string // (the agent's, as its tab is: which of its views — conversation or terminal — it was left in, on this device)
   dockSink?: { set: (s: DockSink | null) => void; insert: (path: string) => void } // (the page's file acts given to the dock's Files tab, while there is one; a path put in the composer from it)
@@ -830,6 +833,24 @@ export function ConversationView({
   // (What came under the terminal: marked, as coming back from another tab — before the list's own layout effect
   // further on takes all of it as read, a short one at its end as it comes back: reviews of 36e1069, 5bee264.)
   const wasTermL = useRef(termShown)
+  const onReturnFromTerminalRef = useRef(onReturnFromTerminal)
+  onReturnFromTerminalRef.current = onReturnFromTerminal
+  const prevTermViewRef = useRef({ shown: termShown, of: convo.of })
+  useEffect(() => {
+    const prev = prevTermViewRef.current
+    prevTermViewRef.current = { shown: termShown, of: convo.of }
+    if (
+      shouldTriggerReturnFromTerminal({
+        prevShown: prev.shown,
+        nextShown: termShown,
+        prevOf: prev.of,
+        nextOf: convo.of,
+        active: activeNow.current,
+      })
+    ) {
+      onReturnFromTerminalRef.current?.()
+    }
+  }, [termShown, convo.of])
   useLayoutEffect(() => {
     const was = wasTermL.current
     wasTermL.current = termShown
@@ -2050,8 +2071,12 @@ export function ConversationView({
     io.observe(el)
     return () => io.disconnect()
   }, [renderFloor, active, convo.of, showEarlier])
+  const showStartingEmpty =
+    Boolean(starting) &&
+    (convo.status === 'loading' ||
+      (convo.status === 'none' && (!convo.bind || (convo.reason === 'no_log' && convo.entries.length === 0 && pending.length === 0 && !ask))))
   const isStandaloneEmptyState =
-    (Boolean(starting) && (convo.status === 'loading' || (convo.status === 'none' && !convo.bind)) && pending.length === 0) ||
+    (showStartingEmpty && pending.length === 0) ||
     convo.status === 'loading' ||
     convo.status === 'error' ||
     (convo.status === 'none' &&
@@ -2965,7 +2990,7 @@ export function ConversationView({
     return -1
   }, [onForkAt, convo.entries])
   let body: ReactNode
-  if (starting && (convo.status === 'loading' || (convo.status === 'none' && !convo.bind)))
+  if (showStartingEmpty)
     body = (
       <ConvoEmptyState
         icon={<AgentIcon program={stateProgram} size={40} />}
@@ -3008,6 +3033,22 @@ export function ConversationView({
   else if (convo.status === 'none') {
     if (shouldHideConvoNoneForAsk(convo.reason, !!ask, pending.length)) {
       body = null
+    } else if (
+      shouldRenderPendingStreamForConvoNone({
+        exited: agent?.exited,
+        reason: convo.reason,
+        isReadOnly: isReadOnlyConvo,
+        pendingCount: pending.length,
+      })
+    ) {
+      body = (
+        <>
+          <p className="convo-older" data-aside="">
+            {t(convo.meta?.history_partial ? 'convo.afterRewind' : convo.meta?.forked ? 'convo.atFork' : 'convo.atStart')}
+          </p>
+          {pendingList}
+        </>
+      )
     } else if (agent?.exited) {
       const exitedUnknown = !!agent.exitUnknown
       const exitedBody = agent.exitAbnormal
@@ -3067,7 +3108,7 @@ export function ConversationView({
         />
       )
     }
-  } else if (list.length === 0 && !convo.older) {
+  } else if (list.length === 0 && !convo.older && pending.length === 0) {
     // An agent whose session record exists before the first message (e.g. Devin or pi)
     // reports status === 'ready' with zero entries: show the matching empty-state copy
     // (read-only wording for pi/read-only agents) and terminal shortcut instead of a blank screen.
@@ -3112,7 +3153,7 @@ export function ConversationView({
             )}
           </p>
         ) : (
-          convo.entries.length > 0 && (
+          (convo.entries.length > 0 || pending.length > 0) && (
             <p className="convo-older" data-aside="">
               {t(convo.meta?.history_partial ? 'convo.afterRewind' : convo.meta?.forked ? 'convo.atFork' : 'convo.atStart')}
             </p>
@@ -3900,7 +3941,7 @@ export function ConversationView({
               ))}
             </div>
           )}
-          {!canTermView && dockTerminal?.onFull && (
+          {(!canTermView || splitShown) && dockTerminal?.onFull && (
             <button
               type="button"
               className="icon-btn convo-bar-term"
@@ -4462,7 +4503,7 @@ export function ConversationView({
             active={active && termKeep.visible}
             keys={kActive && termKeep.visible}
             press={dockTerminal.press}
-            onSettled={convo.refresh}
+            onSettled={dockTerminal.onSettled ?? convo.refresh}
             onInput={dockTerminal.onInput}
             toast={toast}
             live={{
