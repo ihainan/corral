@@ -1466,6 +1466,16 @@ export function shouldPreserveNewAgentKey(err?: { code?: string; extra?: Record<
   return isUncertainNewAgentError(err.code)
 }
 
+// Computes the idempotency signature for a new-agent / fork request payload,
+// excluding `confirm_duplicate` so that a retry with `confirm_duplicate: true`
+// that later fails post-pane (preserving its key) keeps the exact same
+// signature when the user clicks normal Start / Fork again.
+export function newAgentRequestSig(body: Record<string, unknown>, sessionId?: string): string {
+  const { confirm_duplicate: _ignored, ...rest } = body
+  const json = JSON.stringify(rest)
+  return sessionId !== undefined ? `${sessionId}\n${json}` : json
+}
+
 // Builds the POST /api/sessions open payload for a forked tmux session.
 // Normal forks omit session_id so opening does not trigger an extra remote
 // display-message SSH probe; uncertain/reconciled paths include session_id

@@ -13,6 +13,7 @@ const {
   isPrePaneCreateStage,
   isPrePaneUnknownNewAgentError,
   isUncertainNewAgentError,
+  newAgentRequestSig,
   reconcileUncertainNewAgent,
   resolveCodexForkToasts,
   resolveNewAgentDraft,
@@ -119,6 +120,124 @@ assert.equal(
   true,
   'post-pane unknown must preserve key for Check again reconciliation',
 )
+
+assert.match(
+  dialogSrc,
+  /const reqKey = keyOf\(newAgentRequestSig\(body, targetSess\.id\)\)/,
+  'NewAgentDialog must compute idempotency signature via newAgentRequestSig (excluding confirm_duplicate)',
+)
+assert.match(
+  agentOpsSrc,
+  /const reqKey = keyOf\(newAgentRequestSig\(body\)\)/,
+  'ForkDialog must compute idempotency signature via newAgentRequestSig (excluding confirm_duplicate)',
+)
+
+// 1b-3. Regression (P1-2): confirm_duplicate must be excluded from idempotency sig so that:
+//       Attempt 1 pre-pane 502 [key A] -> Retry confirm_duplicate=true post-pane 502 [key B]
+//       -> Check again [key B] -> normal Start / Fork without confirm_duplicate [STILL key B].
+{
+  const baseNewBody = { dir: '/home/dev/repo', kind: 'codex', label: 'demo', resume: '', fork: false, worktree: false }
+  assert.equal(
+    newAgentRequestSig({ ...baseNewBody, confirm_duplicate: true }, 'sess-1'),
+    newAgentRequestSig(baseNewBody, 'sess-1'),
+    'NewAgentDialog sig must ignore confirm_duplicate',
+  )
+  assert.notEqual(
+    newAgentRequestSig({ ...baseNewBody, dir: '/home/dev/other' }, 'sess-1'),
+    newAgentRequestSig(baseNewBody, 'sess-1'),
+    'NewAgentDialog sig must still change when launch parameters change',
+  )
+
+  const baseForkBody = { dir: '/home/dev/repo', kind: 'codex', label: 'forked', resume: '11111111-2222-4333-8444-555555555555', fork: true, at: '' }
+  assert.equal(
+    newAgentRequestSig({ ...baseForkBody, confirm_duplicate: true }),
+    newAgentRequestSig(baseForkBody),
+    'ForkDialog sig must ignore confirm_duplicate',
+  )
+
+  for (const mode of ['newAgent', 'fork']) {
+    let seq = 0
+    const mintKey = () => `key-${++seq}`
+    const keyFor = { sig: '', key: '' }
+    const keyOf = (sig) => {
+      if (keyFor.sig !== sig) {
+        keyFor.sig = sig
+        keyFor.key = mintKey()
+      }
+      return keyFor.key
+    }
+    let uncertainRec = null
+    const baseBody = mode === 'newAgent' ? baseNewBody : baseForkBody
+    const sessionPrefix = mode === 'newAgent' ? 'sess-1' : undefined
+
+    const submitAttempt = async (opts, serverResponse) => {
+      const confirmDuplicate = Boolean(opts?.confirmDuplicate || uncertainRec?.noPane)
+      if (confirmDuplicate) {
+        keyFor.sig = ''
+      }
+      uncertainRec = null
+      const body = { ...baseBody, ...(confirmDuplicate ? { confirm_duplicate: true } : {}) }
+      const reqKey = keyOf(newAgentRequestSig(body, sessionPrefix))
+      const err = serverResponse
+      if (!shouldPreserveNewAgentKey(err)) {
+        keyFor.sig = ''
+      }
+      if (isPrePaneUnknownNewAgentError(err)) {
+        uncertainRec = { key: reqKey, noPane: true }
+        return { reqKey, confirmDuplicate, polled: false }
+      }
+      const checkedKeys = []
+      const reconciled = await reconcileUncertainNewAgent({
+        maxAttempts: 2,
+        delayMs: 0,
+        sleep: async () => {},
+        check: async () => {
+          checkedKeys.push(reqKey)
+          return { status: 'uncertain' }
+        },
+      })
+      assert.equal(reconciled.outcome, 'unknown')
+      uncertainRec = { key: reqKey, pane: err.extra.pane, workspace: err.extra.workspace }
+      return { reqKey, confirmDuplicate, polled: true, checkedKeys }
+    }
+
+    // Step 1: Attempt 1 fails pre-pane 502 -> key A minted and discarded.
+    const step1 = await submitAttempt(undefined, { code: 'unknown', extra: { workspace: '', pane: '', stage: 'create_workspace' } })
+    assert.equal(step1.reqKey, 'key-1', `${mode}: Attempt 1 mints key A`)
+    assert.equal(step1.confirmDuplicate, false)
+    assert.equal(step1.polled, false)
+    assert.equal(keyFor.sig, '', `${mode}: pre-pane 502 discards key A`)
+
+    // Step 2: Retry (confirm_duplicate=true) fails post-pane 502 -> key B minted and preserved.
+    const step2 = await submitAttempt({ confirmDuplicate: true }, { code: 'unknown', extra: { workspace: 'w9', pane: 'w9:p1', stage: 'start_agent' } })
+    assert.equal(step2.reqKey, 'key-2', `${mode}: Retry mints fresh key B`)
+    assert.equal(step2.confirmDuplicate, true)
+    assert.equal(step2.polled, true)
+    assert.deepEqual(step2.checkedKeys, ['key-2', 'key-2'])
+    assert.equal(uncertainRec.noPane, undefined)
+
+    // Step 3: Check again polls with key B and preserves key B.
+    const checkAgainKeys = []
+    const recheck = await reconcileUncertainNewAgent({
+      maxAttempts: 2,
+      delayMs: 0,
+      sleep: async () => {},
+      check: async () => {
+        checkAgainKeys.push(uncertainRec.key)
+        return { status: 'uncertain' }
+      },
+    })
+    assert.equal(recheck.outcome, 'unknown')
+    assert.deepEqual(checkAgainKeys, ['key-2', 'key-2'], `${mode}: Check again uses key B`)
+
+    // Step 4: Normal Start / Fork (without confirm_duplicate) MUST reuse key B, NOT mint key C!
+    const confirmDuplicate4 = Boolean(uncertainRec?.noPane)
+    assert.equal(confirmDuplicate4, false)
+    const body4 = { ...baseBody }
+    const reqKey4 = keyOf(newAgentRequestSig(body4, sessionPrefix))
+    assert.equal(reqKey4, 'key-2', `${mode}: normal Start/Fork after post-pane 502 must reuse key B instead of minting key C`)
+  }
+}
 
 // 1c. Tmux fork open payload: normal fork omits session_id (no extra display-message SSH probe);
 //     reconciled/uncertain path includes session_id for verification.

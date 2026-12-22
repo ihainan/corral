@@ -10,6 +10,7 @@ import {
   isPrePaneCreateStage,
   isPrePaneUnknownNewAgentError,
   isUncertainNewAgentError,
+  newAgentRequestSig,
   reconcileUncertainNewAgent,
   shouldPreserveNewAgentKey,
   type NewAgentCheckResult,
@@ -213,7 +214,7 @@ export function ForkDialog({
       ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear, at_images: rw.images ?? 0 } : {}),
       ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
-    const reqKey = keyOf(JSON.stringify(body))
+    const reqKey = keyOf(newAgentRequestSig(body))
     try {
       const r = await api<{ pane?: string; tmux?: string; tmux_session_id?: string; tmux_socket?: string; rewound?: boolean; rewound_cleared?: boolean; named?: boolean }>('POST', `/api/sessions/${sessionId}/agents`, { ...body, key: reqKey }, { timeoutMs: 90000 })
       await finishFork(r, rw)

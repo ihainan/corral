@@ -176,6 +176,7 @@ type newAgentRun struct {
 }
 
 type uncertainLaunch struct {
+	run       *newAgentRun
 	key       string
 	pane      string
 	workspace string
@@ -183,6 +184,41 @@ type uncertainLaunch struct {
 	dir       string
 	kind      string
 	expiresAt time.Time
+}
+
+// classifyNewAgentLaunchErr maps a launch failure error to a bounded,
+// controlled classification token for structured server logs. It never emits
+// raw error text, remote API messages, or terminal output.
+func classifyNewAgentLaunchErr(err error) string {
+	switch {
+	case err == nil:
+		return "launch_protocol_failed"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, sshx.ErrBusy):
+		return "ssh_busy"
+	}
+	var apiErr *herdr.APIError
+	if errors.As(err, &apiErr) {
+		var b strings.Builder
+		for i := 0; i < len(apiErr.Code) && b.Len() < 40; i++ {
+			ch := apiErr.Code[i]
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-' {
+				b.WriteByte(ch)
+			}
+		}
+		if b.Len() > 0 {
+			return "herdr_api:" + b.String()
+		}
+		return "herdr_api"
+	}
+	var exitErr *sshx.ExitError
+	if errors.As(err, &exitErr) {
+		return fmt.Sprintf("ssh_exit:%d", exitErr.Status)
+	}
+	return "rpc_or_exec_error"
 }
 
 type cachedHome struct {
@@ -657,7 +693,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 			s.newAgents.markDefiniteFail(run)
 			s.newAgents.setRunStage(run, "tmux_create")
-			s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "tmux", "kind", kind, "stage", "tmux_create", "elapsed_ms", time.Since(tmuxCreateAt).Milliseconds(), "err", err)
+			s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "tmux", "kind", kind, "stage", "tmux_create", "elapsed_ms", time.Since(tmuxCreateAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(err))
 			writeSSHChannelsBusy(w)
 			return
 		}
@@ -675,7 +711,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				}
 				safeWhy := truncate(maskSecrets(why), 600)
 				s.newAgents.setRunStage(run, "tmux_create")
-				s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "tmux", "kind", kind, "stage", "tmux_create", "elapsed_ms", time.Since(tmuxCreateAt).Milliseconds(), "err", safeWhy)
+				s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "tmux", "kind", kind, "stage", "tmux_create", "elapsed_ms", time.Since(tmuxCreateAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(err))
 				var exitErr *sshx.ExitError
 				if res.Ended && errors.As(err, &exitErr) && exitErr.Status == 1 {
 					if how.exitTok != "" {
@@ -870,7 +906,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 				s.newAgents.markDefiniteFail(run)
 				s.newAgents.setRunStage(run, "tmux_launch")
 				safeDetail := truncate(maskSecrets(detail), 600)
-				s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "tmux", "kind", kind, "stage", "tmux_launch", "elapsed_ms", time.Since(tmuxCreateAt).Milliseconds(), "err", safeDetail)
+				s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "tmux", "kind", kind, "stage", "tmux_launch", "elapsed_ms", time.Since(tmuxCreateAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(err))
 				writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", safeDetail, map[string]any{"closed": true, "launch_failed": true, "stage": "tmux_launch"})
 				return
 
@@ -1112,7 +1148,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 			}
 			safeWhy := truncate(maskSecrets(why), 600)
 			s.newAgents.setRunStage(run, "tmux_create")
-			s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "tmux", "kind", kind, "stage", "tmux_create", "elapsed_ms", time.Since(tmuxCreateAt).Milliseconds(), "err", safeWhy)
+			s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "tmux", "kind", kind, "stage", "tmux_create", "elapsed_ms", time.Since(tmuxCreateAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(err))
 			var exitErr *sshx.ExitError
 			var extra map[string]any
 			if res.Ended && errors.As(err, &exitErr) {
@@ -1271,7 +1307,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		s.newAgents.setRunStage(run, createStage)
-		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", createStage, "elapsed_ms", time.Since(createAt).Milliseconds(), "err", err)
+		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", createStage, "elapsed_ms", time.Since(createAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(err))
 		writeErrorExtra(w, http.StatusUnprocessableEntity, "start_failed", apiErr.Message, map[string]any{"closed": true, "stage": createStage})
 		return
 	case err != nil || ws == "" || !herdrPaneID.MatchString(pane):
@@ -1280,11 +1316,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		keep = false
 		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.setRunStage(run, createStage)
-		logErr := err
-		if logErr == nil {
-			logErr = fmt.Errorf("herdr returned invalid target workspace=%q pane=%q", ws, pane)
-		}
-		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", createStage, "elapsed_ms", time.Since(createAt).Milliseconds(), "err", logErr)
+		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", createStage, "elapsed_ms", time.Since(createAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(err))
 		writeErrorExtra(w, http.StatusBadGateway, "unknown", "herdr did not say what it made", map[string]any{"workspace": ws, "pane": "", "stage": createStage})
 		return
 	}
@@ -1326,7 +1358,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		s.newAgents.setRunStage(run, "start_agent")
-		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", "start_agent", "elapsed_ms", time.Since(startAgentAt).Milliseconds(), "err", sshx.ErrBusy)
+		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", "start_agent", "elapsed_ms", time.Since(startAgentAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(sshx.ErrBusy))
 		if how.placement == "split" {
 			_ = s.closePane(sess, socket, pane)
 		} else if how.herdrWorktree {
@@ -1343,7 +1375,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		s.cleanupDevinLaunch(ctx, sess.OwnerID, sess.HostID, kind, how.permHookLaunch)
 		s.newAgents.markDefiniteFail(run)
 		s.newAgents.setRunStage(run, "start_agent")
-		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", "start_agent", "elapsed_ms", time.Since(startAgentAt).Milliseconds(), "err", truncate(maskSecrets(why), 600))
+		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", "start_agent", "elapsed_ms", time.Since(startAgentAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(ctx.Err()))
 		var closed bool
 		if how.placement == "split" {
 			closed = s.closePane(sess, socket, pane) == nil
@@ -1380,7 +1412,7 @@ func (s *Server) newAgent(ctx context.Context, w http.ResponseWriter, sess *term
 		}
 		// (Started or not, it cannot be told: left as it is, for the person to see.)
 		s.newAgents.setRunStage(run, "start_agent")
-		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", "start_agent", "elapsed_ms", time.Since(startAgentAt).Milliseconds(), "err", truncate(maskSecrets(why), 600))
+		s.log.Warn("new agent launch failed", "session", sess.ID, "mux", "herdr", "kind", kind, "stage", "start_agent", "elapsed_ms", time.Since(startAgentAt).Milliseconds(), "err_class", classifyNewAgentLaunchErr(ctx.Err()))
 		writeErrorExtra(w, http.StatusBadGateway, "unknown", why, map[string]any{"workspace": ws, "pane": pane, "stage": "start_agent"})
 		return
 	}
@@ -2820,6 +2852,7 @@ func (a *newAgents) recordUncertainLocked(who string, r *newAgentRun, now time.T
 		delete(a.uncertain, uncertainMapKey(who, d, r.kind))
 	}
 	a.uncertain[uncertainMapKey(who, normDir, r.kind)] = &uncertainLaunch{
+		run:       r,
 		key:       r.reqKey,
 		pane:      r.pane,
 		workspace: r.workspace,
@@ -2842,13 +2875,25 @@ func (a *newAgents) clearUncertainByKeyLocked(who, reqKey string) {
 	}
 }
 
+func (a *newAgents) clearUncertainForRunLocked(who string, r *newAgentRun) {
+	if r == nil || len(a.uncertain) == 0 {
+		return
+	}
+	prefix := who + "\x00"
+	for k, u := range a.uncertain {
+		if strings.HasPrefix(k, prefix) && u.run == r {
+			delete(a.uncertain, k)
+		}
+	}
+}
+
 func (a *newAgents) clearUncertainForRun(who string, r *newAgentRun) {
 	if r == nil {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.clearUncertainByKeyLocked(who, r.reqKey)
+	a.clearUncertainForRunLocked(who, r)
 }
 
 func (a *newAgents) markUncertain(who string, r *newAgentRun) {
@@ -2873,14 +2918,14 @@ func (a *newAgents) finishRun(key, who string, r *newAgentRun, status int, body 
 	case status == http.StatusOK && (clientLost || r.unconfirmed):
 		a.recordUncertainLocked(who, r, now)
 	case status == http.StatusOK:
-		a.clearUncertainByKeyLocked(who, r.reqKey)
+		a.clearUncertainForRunLocked(who, r)
 		if r.confirmedKey != "" {
 			a.clearUncertainByKeyLocked(who, r.confirmedKey)
 		}
 	case status >= 500 && !r.definiteFail:
 		a.recordUncertainLocked(who, r, now)
 	case status >= 400 && status < 500:
-		a.clearUncertainByKeyLocked(who, r.reqKey)
+		a.clearUncertainForRunLocked(who, r)
 	}
 	close(r.done)
 	delete(a.busy, who)

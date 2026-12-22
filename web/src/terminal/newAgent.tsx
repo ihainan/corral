@@ -51,6 +51,7 @@ import {
   matchRunningAgentSession,
   mergePreflightAgents,
   modelRefreshErrorKey,
+  newAgentRequestSig,
   normalizeLaunchDir,
   normalizeLaunchInfoResponse,
   openCodeDisplayModelName,
@@ -2703,7 +2704,7 @@ export function NewAgentDialog({
       ...(useInSession ? { in_session: true } : {}),
       ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
-    const reqKey = keyOf(targetSess.id + '\n' + JSON.stringify(body))
+    const reqKey = keyOf(newAgentRequestSig(body, targetSess.id))
     try {
       const r = await api<{
         pane?: string

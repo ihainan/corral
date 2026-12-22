@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/sshx"
 	"github.com/ihainan/corral/internal/store"
 	"golang.org/x/crypto/ssh"
 )
@@ -1839,12 +1842,15 @@ func TestNewAgentPrePaneTimeoutNoReplayDeadlockAndObservability(t *testing.T) {
 			t.Fatalf("expected extra.workspace for backwards compatibility, got %+v", ex1)
 		}
 
-		// Structured warn log recorded with session, mux, kind, stage, elapsed_ms, err.
+		// Structured warn log recorded with session, mux, kind, stage, elapsed_ms, err_class (never raw err).
 		logText := logBuf.String()
-		for _, want := range []string{`"msg":"new agent launch failed"`, `"mux":"herdr"`, `"kind":"codex"`, `"stage":"create_workspace"`, `"elapsed_ms":`} {
+		for _, want := range []string{`"msg":"new agent launch failed"`, `"mux":"herdr"`, `"kind":"codex"`, `"stage":"create_workspace"`, `"elapsed_ms":`, `"err_class":`} {
 			if !strings.Contains(logText, want) {
 				t.Fatalf("warn log missing %s; got:\n%s", want, logText)
 			}
+		}
+		if strings.Contains(logText, `"err":`) {
+			t.Fatalf("warn log must not emit raw err field; got:\n%s", logText)
 		}
 
 		// Audit log recorded outcome="failed" and stage="create_workspace".
@@ -1992,5 +1998,188 @@ func TestNewAgentPrePaneTimeoutNoReplayDeadlockAndObservability(t *testing.T) {
 		if chk.json()["status"] != "found" || chk.json()["pane"] != "w9:p1" {
 			t.Fatalf("got %+v, want status=found pane=w9:p1", chk.json())
 		}
+	})
+
+	t.Run("warn logs classify errors without leaking API messages or terminal secrets", func(t *testing.T) {
+		const secretDB = "DB_PASSWORD=supersecret"
+		const secretCodex = "CODEX_HOME=/secret/path"
+
+		// Unit check for every classifyNewAgentLaunchErr branch.
+		if got := classifyNewAgentLaunchErr(nil); got != "launch_protocol_failed" {
+			t.Fatalf("nil => %q, want launch_protocol_failed", got)
+		}
+		if got := classifyNewAgentLaunchErr(context.DeadlineExceeded); got != "timeout" {
+			t.Fatalf("DeadlineExceeded => %q, want timeout", got)
+		}
+		if got := classifyNewAgentLaunchErr(fmt.Errorf("wrapped: %w", context.Canceled)); got != "canceled" {
+			t.Fatalf("Canceled => %q, want canceled", got)
+		}
+		if got := classifyNewAgentLaunchErr(sshx.ErrBusy); got != "ssh_busy" {
+			t.Fatalf("ErrBusy => %q, want ssh_busy", got)
+		}
+		if got := classifyNewAgentLaunchErr(&herdr.APIError{Code: "bad_cwd", Message: secretDB + " " + secretCodex}); got != "herdr_api:bad_cwd" {
+			t.Fatalf("APIError => %q, want herdr_api:bad_cwd", got)
+		}
+		if got := classifyNewAgentLaunchErr(&herdr.APIError{Code: "bad=code!@# " + strings.Repeat("a", 50), Message: secretDB}); got != "herdr_api:badcode"+strings.Repeat("a", 33) {
+			t.Fatalf("APIError sanitized => %q", got)
+		}
+		if got := classifyNewAgentLaunchErr(&herdr.APIError{Code: "!!!", Message: secretDB}); got != "herdr_api" {
+			t.Fatalf("APIError empty sanitized code => %q, want herdr_api", got)
+		}
+		if got := classifyNewAgentLaunchErr(&sshx.ExitError{Status: 1}); got != "ssh_exit:1" {
+			t.Fatalf("ExitError => %q, want ssh_exit:1", got)
+		}
+		if got := classifyNewAgentLaunchErr(errors.New(secretDB + " " + secretCodex)); got != "rpc_or_exec_error" {
+			t.Fatalf("generic error => %q, want rpc_or_exec_error", got)
+		}
+
+		assertNoSecrets := func(t *testing.T, logText string) {
+			t.Helper()
+			for _, forbidden := range []string{secretDB, "supersecret", secretCodex, "/secret/path", `"err":`} {
+				if strings.Contains(logText, forbidden) {
+					t.Fatalf("warn log leaked forbidden substring %q:\n%s", forbidden, logText)
+				}
+			}
+		}
+
+		// 1. herdr.APIError carrying secret env vars in Message + start_agent failure carrying secrets.
+		h := newHarness(t)
+		var herdrLog lockedLogBuf
+		h.srv.log = slog.New(slog.NewJSONHandler(&herdrLog, nil))
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		projDir := t.TempDir()
+
+		hd.mu.Lock()
+		hd.createErr = &herdr.APIError{
+			Code:    "create_failed",
+			Message: "spawn failed: " + secretDB + " " + secretCodex,
+		}
+		hd.mu.Unlock()
+
+		sessID := herdrExecEnv(t, h, adm, hd, projDir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "herdr agent start") {
+				hd.setSnapshot([]any{
+					map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "", "cwd": projDir},
+				}, nil)
+				return sshExecReply(`{"error":{"code":"timeout","message":"`+secretDB+` `+secretCodex+`"}}`+"\n", 1)
+			}
+			return nil
+		})
+
+		rAPI := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "secret-herdr-api-0001",
+		})
+		mustStatus(t, rAPI, http.StatusUnprocessableEntity, "herdr APIError returns 422")
+		apiLogText := herdrLog.String()
+		if !strings.Contains(apiLogText, `"err_class":"herdr_api:create_failed"`) {
+			t.Fatalf("expected err_class=herdr_api:create_failed in log, got:\n%s", apiLogText)
+		}
+		assertNoSecrets(t, apiLogText)
+
+		// Now allow workspace.create so start_agent hits the failure path with secrets in output.
+		hd.mu.Lock()
+		hd.createErr = nil
+		hd.mu.Unlock()
+		rStart := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "secret-herdr-start-0002",
+		})
+		mustStatus(t, rStart, http.StatusBadGateway, "herdr start_agent unknown returns 502")
+		startLogText := herdrLog.String()
+		if !strings.Contains(startLogText, `"err_class":"launch_protocol_failed"`) {
+			t.Fatalf("expected err_class=launch_protocol_failed in log, got:\n%s", startLogText)
+		}
+		assertNoSecrets(t, startLogText)
+
+		// 2. tmux launch failure carrying secret env vars in captured terminal output.
+		hTmux := newHarness(t)
+		var tmuxLog lockedLogBuf
+		hTmux.srv.log = slog.New(slog.NewJSONHandler(&tmuxLog, nil))
+		admTmux := hTmux.admin()
+		tmuxDir := t.TempDir()
+		srv := hTmux.sshServer(tmuxDir)
+		srv.HandleExec(func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "new-session -d -P") {
+				return sshExecReply("exited\n"+secretDB+"\n"+secretCodex+"\n", 1)
+			}
+			return nil
+		})
+		hostResp := admTmux.do("POST", "/api/hosts", map[string]any{
+			"name": "tmux-secret-box", "address": "127.0.0.1", "port": srv.Addr.Port,
+			"username": "alice", "auth": "password", "password": "alice-pass", "persistence": "tmux",
+		})
+		mustStatus(t, hostResp, 201, "create tmux host")
+		sessResp := admTmux.do("POST", "/api/sessions", map[string]any{"host_id": int64(hostResp.json()["id"].(float64))})
+		mustStatus(t, sessResp, 201, "open tmux session")
+		tmuxSessID := sessResp.json()["id"].(string)
+
+		rTmux := admTmux.do("POST", "/api/sessions/"+tmuxSessID+"/agents", map[string]any{
+			"dir":  tmuxDir,
+			"kind": "codex",
+			"key":  "secret-tmux-fail-0001",
+		})
+		mustStatus(t, rTmux, http.StatusUnprocessableEntity, "tmux create failure returns 422")
+		tmuxLogText := tmuxLog.String()
+		if !strings.Contains(tmuxLogText, `"err_class":"ssh_exit:1"`) {
+			t.Fatalf("expected err_class=ssh_exit:1 in tmux warn log, got:\n%s", tmuxLogText)
+		}
+		assertNoSecrets(t, tmuxLogText)
+	})
+
+	t.Run("delayed clearUncertainForRun on old run never clears new run guard sharing same key", func(t *testing.T) {
+		a := &newAgents{}
+		const who = "sess-1\x001"
+		const reqKey = "same-key-0001"
+		const runKey = who + "\x00" + reqKey
+		opts := newAgentTakeOpts{
+			sessionID: "sess-1",
+			userID:    1,
+			reqKey:    reqKey,
+			kind:      "codex",
+			dir:       "/home/alice/repo",
+		}
+
+		// 1. Old run fails with a pre-pane definite 504 (no pane attempted).
+		oldRun, first, busy, dup := a.takeWithOpts(runKey, who, opts)
+		if !first || busy || dup != nil || oldRun == nil {
+			t.Fatalf("old take failed: first=%v busy=%v dup=%+v", first, busy, dup)
+		}
+		a.finish(runKey, who, oldRun, http.StatusGatewayTimeout, nil)
+		staleCheckRef := a.lookup(runKey)
+		if staleCheckRef != oldRun || !oldRun.definiteFail {
+			t.Fatalf("expected staleCheckRef==oldRun with definiteFail=true")
+		}
+
+		// 2. Same-key retry replaces oldRun, creates a pane, and finishes 502 uncertain.
+		newRun, first, busy, dup := a.takeWithOpts(runKey, who, opts)
+		if !first || busy || dup != nil || newRun == nil || newRun == oldRun {
+			t.Fatalf("new take failed: first=%v busy=%v dup=%+v same=%v", first, busy, dup, newRun == oldRun)
+		}
+		a.markPaneAttempted(newRun)
+		a.setRunTarget(newRun, "w9", "w9:p1", "t9", "", "", "")
+		a.finish(runKey, who, newRun, http.StatusBadGateway, nil)
+
+		// 3. Delayed /agents/check holding oldRun calls clearUncertainForRun(who, oldRun).
+		//    Because u.run == newRun != oldRun, newRun's uncertain guard MUST survive!
+		a.clearUncertainForRun(who, staleCheckRef)
+
+		probeOpts := opts
+		probeOpts.reqKey = "other-key-0002"
+		probeRun, first, busy, dup := a.takeWithOpts(who+"\x00"+probeOpts.reqKey, who, probeOpts)
+		if probeRun != nil || first || busy || dup == nil || dup.key != reqKey || dup.pane != "w9:p1" {
+			t.Fatalf("delayed clearUncertainForRun(oldRun) cleared newRun's guard: run=%v first=%v busy=%v dup=%+v", probeRun, first, busy, dup)
+		}
+
+		// 4. Clearing with newRun's own pointer DOES clear the guard.
+		a.clearUncertainForRun(who, newRun)
+		probeRun, first, busy, dup = a.takeWithOpts(who+"\x00"+probeOpts.reqKey, who, probeOpts)
+		if !first || busy || dup != nil || probeRun == nil {
+			t.Fatalf("clearUncertainForRun(newRun) should release guard: run=%v first=%v busy=%v dup=%+v", probeRun, first, busy, dup)
+		}
+		a.finish(who+"\x00"+probeOpts.reqKey, who, probeRun, http.StatusOK, nil)
 	})
 }
