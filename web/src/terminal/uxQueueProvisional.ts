@@ -18,7 +18,7 @@ import {
   recentUserEntrySlice,
   sameMessage,
   sameOrTruncatedMessage,
-  type ImageConflictShadow,
+  sameSubmissionMessage,
   type PairMatch,
   type Submission,
   type Waiting,
@@ -238,10 +238,7 @@ export function isQueueHandoffActive(
 
 export const QUEUED_CARRY_MAX = 64
 export const QUEUED_CARRY_LEFT_TTL_MS = 15_000
-export const EXPIRED_IMAGE_SHADOW_MAX = 64
 export const AMBIGUOUS_IMAGE_SUBS_MAX = 200
-
-export type { ImageConflictShadow }
 
 export interface QueuedConsumedCarry {
   id: number
@@ -295,7 +292,6 @@ export interface ReconcilePendingInput<P extends PendingSentLike> {
   used?: ReadonlySet<number>
   queuedCarry?: readonly QueuedConsumedCarry[]
   ambiguousImageSubs?: ReadonlyMap<number, number>
-  expiredImageShadows?: readonly ImageConflictShadow[]
   nowMs?: number
 }
 
@@ -304,6 +300,8 @@ export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): S
     .filter((e) => e.role === 'user')
     .map((e) => {
       const orderedPics: string[] = []
+      const inlinePics: string[] = []
+      const structuredPics: string[] = []
       let hasStructuredImagePath = false
       let truncated = false
       const text = e.parts
@@ -312,7 +310,10 @@ export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): S
             if (x.truncated) truncated = true
             const body = x.text ?? ''
             if (body) {
-              for (const p of picturesIn(body)) orderedPics.push(p)
+              for (const p of picturesIn(body)) {
+                orderedPics.push(p)
+                inlinePics.push(p)
+              }
             }
             return body
           }
@@ -320,6 +321,7 @@ export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): S
             if (x.path) {
               hasStructuredImagePath = true
               orderedPics.push(x.path)
+              structuredPics.push(x.path)
               return /\s/.test(x.path) ? `"${x.path}"` : x.path
             }
             return '[Image #0]'
@@ -327,12 +329,32 @@ export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): S
           return ''
         })
         .join('\n')
+      let hasExtraStructured = false
+      if (inlinePics.length > 0 && structuredPics.length > 0) {
+        const rem = [...inlinePics]
+        for (const p of structuredPics) {
+          const idx = rem.indexOf(p)
+          if (idx >= 0) rem.splice(idx, 1)
+          else {
+            hasExtraStructured = true
+            break
+          }
+        }
+      }
+      const hasMixedImageSources = inlinePics.length > 0 && hasExtraStructured
       return {
         key: e.seq,
         seq: e.seq,
         ts: e.ts,
         text,
         ...(hasStructuredImagePath ? { imagePaths: orderedPics } : {}),
+        ...(hasMixedImageSources
+          ? {
+              inlineImagePaths: inlinePics,
+              structuredImagePaths: structuredPics,
+              hasMixedImageSources: true,
+            }
+          : {}),
         ...(truncated ? { truncated: true } : {}),
       }
     })
@@ -509,7 +531,6 @@ export function computePendingMatches<P extends PendingSentLike>(
     used: input.used ?? new Set<number>(),
     existingCarry: carry,
     ambiguousImageSubs: input.ambiguousImageSubs,
-    expiredImageShadows: input.expiredImageShadows,
     nowMs: input.nowMs ?? Date.now(),
     agentKind: input.agy ? 'agy' : undefined,
     agentStatus: input.agentStatus,
@@ -557,7 +578,6 @@ export interface ReconcileCommitResult<P extends PendingSentLike> {
   claimedUsedKeys: Set<number>
   nextCarry: QueuedConsumedCarry[]
   nextAmbiguousImageSubs: Map<number, number>
-  nextExpiredImageShadows: ImageConflictShadow[]
   anyArrived: boolean
 }
 
@@ -565,32 +585,17 @@ type UnifiedCandidate<P extends PendingSentLike> =
   | (QueuedConsumedCarry & { _kind: 'carry'; _carry: QueuedConsumedCarry })
   | (P & { _kind: 'sent'; _sent: P })
 
-function appendExpiredImageShadow(
-  shadows: ImageConflictShadow[],
-  c: QueuedConsumedCarry,
-): void {
-  if (picturesIn(c.text).length === 0) return
-  if (shadows.some((s) => s.text === c.text && s.at === c.at && s.after === c.after)) return
-  shadows.push({
-    text: c.text,
-    at: c.at,
-    after: c.after,
-    ...(c.afterTs !== undefined ? { afterTs: c.afterTs } : {}),
-  })
-}
-
 /**
  * Single source of truth for commit-time and render-time reconciliation,
  * enforcing strong/weak evidence separation and unified `carry + sent`
  * 3-phase matching:
  * - Step 1: Drop already-expired carries (`leftQueueAtMs >= QUEUED_CARRY_LEFT_TTL_MS`)
- *   so expired items never resurrect or steal new sends, while recording
- *   expired image-bearing carries into `nextExpiredImageShadows` so late bare
- *   `[Image #N]` logs still detect conflicts.
+ *   so expired items never resurrect or steal new sends.
  * - Step 2: Run ONE unified 3-phase `pairSent` pass on `entrySubs` against
  *   `[...liveCarry, ...mineForThis]` sorted in original send order (`id`, `at`),
- *   persisting sticky `ambiguousImageSubs` latches whenever a bare `[Image #N]`
- *   submission triggers a conflict until concrete `imagePaths` arrive.
+ *   enforcing concrete image identity for protected items and persisting
+ *   sticky `ambiguousImageSubs` latches whenever a bare `[Image #N]`
+ *   submission triggers a conflict among competing unprotected candidates.
  * - Step 3: Update remaining unconsumed carry TTLs (`leftQueueAtMs`) against
  *   `allQueueSubs` (respecting `agy` approval-blocked `holdExpiry`).
  * - Step 4: Match remaining unmatched `mineForThis` against visible queue rows
@@ -607,7 +612,6 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
   used: ReadonlySet<number>
   existingCarry: readonly QueuedConsumedCarry[]
   ambiguousImageSubs?: ReadonlyMap<number, number>
-  expiredImageShadows?: readonly ImageConflictShadow[]
   nowMs: number
   agentKind?: string | null
   agentStatus?: string | null
@@ -619,7 +623,7 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
     alreadyGone: Set<number>,
   ) => { p: P; s: Submission }[]
 }): ReconcileCommitResult<P> {
-  const checkSame = input.isSameMessage ?? ((s: Submission, p: P) => sameMessage(s.text, p.text, s.imagePaths))
+  const checkSame = input.isSameMessage ?? ((s: Submission, p: P) => sameSubmissionMessage(s, p.text))
   const resolveMerged = input.resolveMerged ?? matchMergedSent
   const leftTtlMs = input.leftTtlMs ?? QUEUED_CARRY_LEFT_TTL_MS
   const holdExpiry = input.agentKind === 'agy' && input.agentStatus === 'blocked'
@@ -627,7 +631,6 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
   const claimedUsedKeys = new Set<number>()
   const workingUsed = new Set<number>(input.used)
   const nextAmbiguousImageSubs = new Map<number, number>(input.ambiguousImageSubs ?? [])
-  const nextExpiredImageShadows: ImageConflictShadow[] = [...(input.expiredImageShadows ?? [])]
 
   const recordAmbiguousSub = (subKey: number, imagePathCount: number) => {
     const prev = nextAmbiguousImageSubs.get(subKey)
@@ -636,13 +639,10 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
     }
   }
 
-  // Step 1: Unconditionally drop already-expired carries; record image-bearing
-  // carries into `nextExpiredImageShadows` so late bare `[Image #N]` logs
-  // cannot falsely clear a different-image failed draft.
+  // Step 1: Unconditionally drop already-expired carries.
   const liveCarry: QueuedConsumedCarry[] = []
   for (const c of input.existingCarry) {
     if (c.leftQueueAtMs !== undefined && input.nowMs - c.leftQueueAtMs >= leftTtlMs) {
-      appendExpiredImageShadow(nextExpiredImageShadows, c)
       continue
     }
     liveCarry.push(c)
@@ -676,7 +676,6 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
     const entryMatches = pairSent(unified, [...input.entrySubs], workingUsed, {
       ambiguousImageSubs: nextAmbiguousImageSubs,
       onAmbiguousImageSub: recordAmbiguousSub,
-      expiredImageShadows: nextExpiredImageShadows,
     })
     for (const m of entryMatches) {
       if (m.strength !== 'strong') continue
@@ -715,7 +714,7 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
         if (
           isMerged ||
           checkSame(m.s, q) ||
-          sameOrTruncatedMessage(m.s.text, q.text, m.s.imagePaths, m.s.truncated)
+          sameSubmissionMessage(m.s, q.text)
         ) {
           arrivedIds.add(q.id)
           anyArrived = true
@@ -751,8 +750,6 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
     const leftAt = c.leftQueueAtMs ?? input.nowMs
     if (input.nowMs - leftAt < leftTtlMs) {
       nextCarry.push(c.leftQueueAtMs === leftAt ? c : { ...c, leftQueueAtMs: leftAt })
-    } else {
-      appendExpiredImageShadow(nextExpiredImageShadows, c)
     }
   }
 
@@ -762,7 +759,6 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
     const queueMatches = pairSent(remainingSent, [...input.allQueueSubs], workingUsed, {
       ambiguousImageSubs: nextAmbiguousImageSubs,
       onAmbiguousImageSub: recordAmbiguousSub,
-      expiredImageShadows: nextExpiredImageShadows,
     })
     for (const m of queueMatches) {
       if (m.strength === 'weak') {
@@ -784,7 +780,7 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
       })
       if (
         checkSame(m.s, m.p) ||
-        sameOrTruncatedMessage(m.s.text, m.p.text, m.s.imagePaths, m.s.truncated)
+        sameSubmissionMessage(m.s, m.p.text)
       ) {
         arrivedIds.add(m.p.id)
         anyArrived = true
@@ -813,7 +809,6 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
     claimedUsedKeys,
     nextCarry: nextCarry.slice(-QUEUED_CARRY_MAX),
     nextAmbiguousImageSubs,
-    nextExpiredImageShadows: nextExpiredImageShadows.slice(-EXPIRED_IMAGE_SHADOW_MAX),
     anyArrived,
   }
 }

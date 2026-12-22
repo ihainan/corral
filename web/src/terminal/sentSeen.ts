@@ -8,10 +8,110 @@
 // a mistake would cost something: letting go of a draft (sameMessage).
 
 // (A path to a picture, as the composer or a person writes one.)
-const PICTURE = /'[^']*\.(?:png|jpe?g|gif|webp)'|"[^"]*\.(?:png|jpe?g|gif|webp)"|(?:~|\/)[^\s'"]*\.(?:png|jpe?g|gif|webp)\b/gi
+// Strictly O(L) linear scanner (zero regex backtracking on long runs of '/' or quotes).
+const HAS_PIC_EXT = /\.(?:png|jpe?g|gif|webp)/i
+const PIC_EXT_END = /\.(?:png|jpe?g|gif|webp)$/i
 const IMAGE_TOKEN = /\[Image #\d+\]/g
 const BACKEND_TRUNCATE_MIN_BYTES = 65532 // internal/convo maxText (64 KiB) minus max 4-byte UTF-8 rune boundary
 const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
+
+function isAsciiWs(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12
+}
+
+function isWsAt(s: string, idx: number): boolean {
+  const c = s.charCodeAt(idx)
+  if (c <= 32) return isAsciiWs(c)
+  if (c < 0x80) return false
+  return /\s/.test(s[idx])
+}
+
+function isWordCharCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95
+}
+
+// Match ".png", ".jpg", ".gif", ".jpeg", ".webp" (case-insensitive) at `dot`
+// inside `[start, tokEnd)` followed by a regex word boundary (`\b`).
+function matchPicExtEndAt(s: string, dot: number, tokEnd: number): number {
+  if (dot + 4 > tokEnd) return -1
+  const c1 = s.charCodeAt(dot + 1) | 32
+  const c2 = s.charCodeAt(dot + 2) | 32
+  const c3 = s.charCodeAt(dot + 3) | 32
+  // 3-char extensions: png, jpg, gif
+  if (
+    (c1 === 112 && c2 === 110 && c3 === 103) || // png
+    (c1 === 106 && c2 === 112 && c3 === 103) || // jpg
+    (c1 === 103 && c2 === 105 && c3 === 102) // gif
+  ) {
+    const end = dot + 4
+    if (end === tokEnd || !isWordCharCode(s.charCodeAt(end))) return end
+  }
+  // 4-char extensions: jpeg, webp
+  if (dot + 5 <= tokEnd) {
+    const c4 = s.charCodeAt(dot + 4) | 32
+    if (
+      (c1 === 106 && c2 === 112 && c3 === 101 && c4 === 103) || // jpeg
+      (c1 === 119 && c2 === 101 && c3 === 98 && c4 === 112) // webp
+    ) {
+      const end = dot + 5
+      if (end === tokEnd || !isWordCharCode(s.charCodeAt(end))) return end
+    }
+  }
+  return -1
+}
+
+// Returns matched picture spans `[start, end, innerStart, innerEnd]` in strictly O(L) time.
+function scanPictureSpans(s: string): number[] {
+  if (!s || !HAS_PIC_EXT.test(s)) return []
+  const n = s.length
+  const out: number[] = []
+  let noMoreSingle = false
+  let noMoreDouble = false
+  let i = 0
+  while (i < n) {
+    const ch = s.charCodeAt(i)
+    if (isWsAt(s, i)) {
+      i++
+      continue
+    }
+    if (ch === 39 || ch === 34) {
+      const isSingle = ch === 39
+      if ((isSingle && !noMoreSingle) || (!isSingle && !noMoreDouble)) {
+        const close = s.indexOf(isSingle ? "'" : '"', i + 1)
+        if (close < 0) {
+          if (isSingle) noMoreSingle = true
+          else noMoreDouble = true
+        } else if (close > i + 4 && PIC_EXT_END.test(s.slice(i + 1, close))) {
+          out.push(i, close + 1, i + 1, close)
+          i = close + 1
+          continue
+        }
+      }
+      i++
+      continue
+    }
+    let tokEnd = i + 1
+    let firstPrefix = ch === 47 || ch === 126 ? i : -1
+    while (tokEnd < n) {
+      const c = s.charCodeAt(tokEnd)
+      if (c === 39 || c === 34 || isWsAt(s, tokEnd)) break
+      if (firstPrefix < 0 && (c === 47 || c === 126)) firstPrefix = tokEnd
+      tokEnd++
+    }
+    if (firstPrefix >= 0 && tokEnd - firstPrefix >= 5) {
+      for (let dot = tokEnd - 4; dot >= firstPrefix; dot--) {
+        if (s.charCodeAt(dot) !== 46) continue
+        const end = matchPicExtEndAt(s, dot, tokEnd)
+        if (end > 0) {
+          out.push(firstPrefix, end, firstPrefix, end)
+          break
+        }
+      }
+    }
+    i = tokEnd
+  }
+  return out
+}
 
 function utf8ByteLength(s: string): number {
   if (utf8Encoder) return utf8Encoder.encode(s).length
@@ -28,8 +128,31 @@ function utf8ByteLength(s: string): number {
   return bytes
 }
 
-export const picturesIn = (s: string) => (s.match(PICTURE) ?? []).map((p) => p.replace(/^['"]|['"]$/g, ''))
-const wordsOf = (s: string) => s.replace(IMAGE_TOKEN, ' ').replace(PICTURE, ' ').replace(/\s+/g, '')
+export const picturesIn = (s: string): string[] => {
+  const spans = scanPictureSpans(s)
+  if (spans.length === 0) return []
+  const out: string[] = []
+  for (let i = 0; i < spans.length; i += 4) {
+    out.push(s.slice(spans[i + 2], spans[i + 3]))
+  }
+  return out
+}
+
+const wordsOf = (s: string): string => {
+  const noTok = s.replace(IMAGE_TOKEN, ' ')
+  if (!HAS_PIC_EXT.test(noTok)) return noTok.replace(/\s+/g, '')
+  const spans = scanPictureSpans(noTok)
+  if (spans.length === 0) return noTok.replace(/\s+/g, '')
+  let stripped = ''
+  let last = 0
+  for (let i = 0; i < spans.length; i += 4) {
+    if (spans[i] > last) stripped += noTok.slice(last, spans[i])
+    stripped += ' '
+    last = spans[i + 1]
+  }
+  if (last < noTok.length) stripped += noTok.slice(last)
+  return stripped.replace(/\s+/g, '')
+}
 
 function basenameOf(p: string): string {
   const clean = p.replace(/^['"]|['"]$/g, '')
@@ -136,19 +259,61 @@ function contentLineWords(s: string): string[] {
   return out
 }
 
-// Line-structure-preserving 1-to-1 match: after ignoring blank lines and
-// standalone image-path / `[Image #N]` placeholder lines, non-empty word lines
-// must match 1-to-1 in line count and per-line normalized words (with 64 KiB
-// truncation prefix tolerance on the final line), AND images must satisfy
-// `sameOrTruncatedMessage` in relative order. This prevents single-line
-// `"继续检查"` from falsely matching a two-line merged turn `"继续\n检查"`.
-export function sameLineStructureMessage(
-  logged: string,
-  sent: string,
-  loggedImagePaths?: string[],
-  loggedTruncated?: boolean,
+function isOrderedSubsequence(needle: readonly string[], haystack: readonly string[]): boolean {
+  let cursor = 0
+  for (let i = 0; i < needle.length; i++) {
+    const at = haystack.indexOf(needle[i], cursor)
+    if (at < 0) return false
+    cursor = at + 1
+  }
+  return true
+}
+
+function matchesMixedImageSources(
+  sub: Pick<Submission, 'text' | 'imagePaths' | 'inlineImagePaths' | 'structuredImagePaths' | 'hasMixedImageSources' | 'truncated'>,
+  sentPics: readonly string[],
+  loggedTokens: number,
+  allowTruncated: boolean,
 ): boolean {
-  if (!sameOrTruncatedMessage(logged, sent, loggedImagePaths, loggedTruncated)) return false
+  const inlinePics = sub.inlineImagePaths ?? []
+  const structuredPics = sub.structuredImagePaths ?? []
+  if (!isOrderedSubsequence(inlinePics, sentPics)) return false
+  if (!isOrderedSubsequence(structuredPics, sentPics)) return false
+  const merged = mergedLoggedPictures(sub.text, sub.imagePaths)
+  const remaining = [...sentPics]
+  for (const p of merged) {
+    const idx = remaining.indexOf(p)
+    if (idx < 0) return false
+    remaining.splice(idx, 1)
+  }
+  if (allowTruncated) return true
+  return remaining.length === loggedTokens
+}
+
+export function sameSubmissionMessage(
+  sub: Pick<Submission, 'text' | 'imagePaths' | 'inlineImagePaths' | 'structuredImagePaths' | 'hasMixedImageSources' | 'truncated'>,
+  sent: string,
+): boolean {
+  if (!sub.hasMixedImageSources) {
+    return sameOrTruncatedMessage(sub.text, sent, sub.imagePaths, sub.truncated)
+  }
+  const w = wordsOf(sent)
+  const sentPics = picturesIn(sent)
+  const loggedWords = wordsOf(sub.text)
+  const loggedTokens = sub.text.match(IMAGE_TOKEN)?.length ?? 0
+  if (!w) {
+    if (!sentPics.length || loggedWords || loggedTokens > 0) return false
+    return matchesMixedImageSources(sub, sentPics, loggedTokens, false)
+  }
+  if (loggedWords === w) {
+    return matchesMixedImageSources(sub, sentPics, loggedTokens, false)
+  }
+  const isTruncated = sub.truncated === true || utf8ByteLength(sub.text) >= BACKEND_TRUNCATE_MIN_BYTES
+  if (!isTruncated || !loggedWords || !w.startsWith(loggedWords)) return false
+  return matchesMixedImageSources(sub, sentPics, loggedTokens, true)
+}
+
+function lineWordsMatch(logged: string, sent: string, loggedTruncated?: boolean): boolean {
   const sLines = contentLineWords(logged)
   const pLines = contentLineWords(sent)
   if (sLines.length === 0 && pLines.length === 0) return true
@@ -168,6 +333,22 @@ export function sameLineStructureMessage(
     if (sLines[i] !== pLines[i]) return false
   }
   return pLines[sLines.length - 1].startsWith(sLines[sLines.length - 1])
+}
+
+// Line-structure-preserving 1-to-1 match: after ignoring blank lines and
+// standalone image-path / `[Image #N]` placeholder lines, non-empty word lines
+// must match 1-to-1 in line count and per-line normalized words (with 64 KiB
+// truncation prefix tolerance on the final line), AND images must satisfy
+// `sameOrTruncatedMessage` in relative order. This prevents single-line
+// `"继续检查"` from falsely matching a two-line merged turn `"继续\n检查"`.
+export function sameLineStructureMessage(
+  logged: string,
+  sent: string,
+  loggedImagePaths?: string[],
+  loggedTruncated?: boolean,
+): boolean {
+  if (!sameOrTruncatedMessage(logged, sent, loggedImagePaths, loggedTruncated)) return false
+  return lineWordsMatch(logged, sent, loggedTruncated)
 }
 
 // Whether a sent message was merged into a combined user turn (for example,
@@ -209,6 +390,9 @@ export interface Submission {
   ts?: string
   text: string
   imagePaths?: string[]
+  inlineImagePaths?: string[]
+  structuredImagePaths?: string[]
+  hasMixedImageSources?: boolean
   truncated?: boolean
   imageCount?: number // (untimed screen-scraped queue attachment count, e.g. agy "📎 N image(s)")
 }
@@ -433,26 +617,16 @@ function unresolvedImageTokenCount(
   return Math.min(loggedTokens, sentPics.length - matched)
 }
 
-export interface ImageConflictShadow {
-  text: string
-  at: number
-  after: number
-  afterTs?: string
-}
-
 export interface PairSentOptions {
   // Sticky latch: submission key -> `imagePaths.length` recorded when an
-  // unresolved `[Image #N]` placeholder conflict was detected. While the
-  // submission has no new concrete `imagePaths` (`curLen <= recordedLen`),
-  // unresolved placeholder matching remains blocked even if a competing carry
-  // later expires.
+  // unresolved `[Image #N]` placeholder conflict was detected among competing
+  // unprotected candidates. While the submission has no new concrete
+  // `imagePaths` (`curLen <= recordedLen`), unresolved placeholder matching
+  // remains blocked even if a competing carry later expires.
   ambiguousImageSubs?: ReadonlyMap<number, number>
   // Optional callback invoked whenever a submission triggers an unresolved
   // `[Image #N]` placeholder conflict so callers can persist the sticky latch.
   onAmbiguousImageSub?: (subKey: number, imagePathCount: number) => void
-  // Non-claimable shadows of expired image-bearing carries so a late-arriving
-  // bare `[Image #N]` log (> 15s after leaving queue) still sees the conflict.
-  expiredImageShadows?: readonly ImageConflictShadow[]
 }
 
 interface PrecomputedSubLines {
@@ -618,21 +792,23 @@ function matchesLineSeparatedMergedGroupPre(
   pre: PrecomputedSubLines,
   groupWords: readonly string[],
   groupPics: readonly (readonly string[])[],
-): boolean {
+  groupProtected?: readonly boolean[],
+): number[] | null {
   const k = groupWords.length
-  if (k < 2) return false
+  if (k < 2) return null
   const nLines = pre.contentWords.length
-  if (pre.rawLineCount < k || nLines < k) return false
+  if (pre.rawLineCount < k || nLines < k) return null
 
   for (let i = 0; i < k; i++) {
-    if (groupWords[i].length === 0 && groupPics[i].length === 0) return false
+    if (groupWords[i].length === 0 && groupPics[i].length === 0) return null
   }
 
   if (!matchesCombinedSummary(pre, groupWords, groupPics)) {
-    return false
+    return null
   }
 
   const failed = new Set<number>()
+  const segUnresolved = new Array<number>(k).fill(0)
 
   function matchFrom(msgIdx: number, lineIdx: number): boolean {
     if (msgIdx === k) {
@@ -645,6 +821,7 @@ function matchesLineSeparatedMergedGroupPre(
 
     const target = groupWords[msgIdx]
     const pics = groupPics[msgIdx]
+    const isProt = Boolean(groupProtected?.[msgIdx])
     const isLast = msgIdx === k - 1
     const maxEnd = nLines - remainingMsgs
 
@@ -688,7 +865,12 @@ function matchesLineSeparatedMergedGroupPre(
           offset === target.length ||
           (isLast && pre.isTruncated && j === nLines - 1 && offset > 0)
         if (wordsDone) {
-          if (isLast && pre.isTruncated && j === nLines - 1) {
+          if (isProt && pics.length > 0) {
+            // Protected image-bearing members must match concrete image paths
+            // within their own segment (never via `[Image #N]` placeholders or
+            // borrowing another merged member's picture path).
+            segComplete = matchedPics === pics.length && tokenCount === 0
+          } else if (isLast && pre.isTruncated && j === nLines - 1) {
             segComplete = true
           } else if (pre.textHasAllStructured) {
             segComplete = pics.length - matchedPics === tokenCount
@@ -702,8 +884,11 @@ function matchesLineSeparatedMergedGroupPre(
           : pics.length > 0 && tokenCount === 0
       }
 
-      if (segComplete && matchFrom(msgIdx + 1, j + 1)) {
-        return true
+      if (segComplete) {
+        segUnresolved[msgIdx] = Math.min(tokenCount, Math.max(0, pics.length - matchedPics))
+        if (matchFrom(msgIdx + 1, j + 1)) {
+          return true
+        }
       }
     }
 
@@ -711,7 +896,7 @@ function matchesLineSeparatedMergedGroupPre(
     return false
   }
 
-  return matchFrom(0, 0)
+  return matchFrom(0, 0) ? segUnresolved : null
 }
 
 /**
@@ -735,10 +920,14 @@ export function matchesLineSeparatedMergedGroup(
     groupWords[i] = wordsOf(group[i].text)
     groupPics[i] = picturesIn(group[i].text)
   }
-  return matchesLineSeparatedMergedGroupPre(pre, groupWords, groupPics)
+  return matchesLineSeparatedMergedGroupPre(pre, groupWords, groupPics) !== null
 }
 
 const MERGED_GROUP_MAX = 64
+
+function isProtectedWaiting(p: Waiting): boolean {
+  return Boolean(p.unknownResult || p.was !== undefined || p.state === 'sending')
+}
 
 function hasUnresolvedPlaceholderConflict<P extends Waiting>(
   x: Submission,
@@ -750,15 +939,19 @@ function hasUnresolvedPlaceholderConflict<P extends Waiting>(
   claimedWaitingIdx: ReadonlySet<number>,
   opts?: PairSentOptions,
   ignoreIdxs?: ReadonlySet<number>,
+  overrideUnresolvedCount?: number,
 ): boolean {
-  if (unresolvedImageTokenCount(x, p.text) === 0) return false
+  const unresolved = overrideUnresolvedCount ?? unresolvedImageTokenCount(x, p.text)
+  if (unresolved === 0) return false
+  // Core invariant: protected items (`unknownResult`, preserved `was` draft, or
+  // in-flight `sending`) with images NEVER settle on unresolved `[Image #N]`
+  // placeholders — regardless of page refresh, `convo.gen` reset, or carry TTL.
+  if (isProtectedWaiting(p)) {
+    return true
+  }
   const curPathCount = x.imagePaths?.length ?? 0
   const latchedCount = opts?.ambiguousImageSubs?.get(x.key)
   if (latchedCount !== undefined && curPathCount <= latchedCount) {
-    return true
-  }
-  if (p.unknownResult) {
-    opts?.onAmbiguousImageSub?.(x.key, curPathCount)
     return true
   }
   const pWords = wWords[pIdx]
@@ -772,17 +965,6 @@ function hasUnresolvedPlaceholderConflict<P extends Waiting>(
     if (qPics.length === pPics.length && !samePictureList(qPics, pPics)) {
       opts?.onAmbiguousImageSub?.(x.key, curPathCount)
       return true
-    }
-  }
-  if (opts?.expiredImageShadows && opts.expiredImageShadows.length > 0) {
-    for (const sh of opts.expiredImageShadows) {
-      if (!camesAfter(x, { id: -1, text: sh.text, at: sh.at, after: sh.after, afterTs: sh.afterTs })) continue
-      if (wordsOf(sh.text) !== pWords) continue
-      const shPics = picturesIn(sh.text)
-      if (shPics.length === pPics.length && !samePictureList(shPics, pPics)) {
-        opts?.onAmbiguousImageSub?.(x.key, curPathCount)
-        return true
-      }
     }
   }
   return false
@@ -842,7 +1024,13 @@ export function pairSent<P extends Waiting>(
     wCmdHead[i] = cmd ? txt.trimStart().split(/\s/, 1)[0] : ''
   }
 
-  const isProtectedItem = (p: P): boolean => Boolean(p.unknownResult || p.was !== undefined)
+  const isProtectedItem = (p: P): boolean => isProtectedWaiting(p)
+
+  const hasMixedOrderRisk = (x: Submission, p: P, pIdx: number): boolean => {
+    if (!x.hasMixedImageSources || !isProtectedItem(p)) return false
+    const pics = wPics[pIdx]
+    return pics.length > 1 && new Set(pics).size > 1
+  }
 
   const matchesOneToOneLineExact = (x: Submission, p: P, pIdx: number): boolean => {
     if (used.has(x.key) || takenSubs.has(x.key) || isUntimedQueueSub(x) || !camesAfter(x, p)) {
@@ -851,7 +1039,14 @@ export function pairSent<P extends Waiting>(
     if (wIsCmd[pIdx]) {
       return matchesCommandSubmission(x, p, wCmdHead[pIdx])
     }
-    if (!sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)) {
+    if (hasMixedOrderRisk(x, p, pIdx)) {
+      return false
+    }
+    if (x.hasMixedImageSources) {
+      if (!sameSubmissionMessage(x, p.text) || !lineWordsMatch(x.text, p.text, x.truncated)) {
+        return false
+      }
+    } else if (!sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)) {
       return false
     }
     if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
@@ -866,7 +1061,9 @@ export function pairSent<P extends Waiting>(
     }
     if (isProtectedItem(p)) return false
     if (wIsCmd[pIdx]) return false
-    if (!sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)) {
+    if (x.hasMixedImageSources) {
+      if (!sameSubmissionMessage(x, p.text)) return false
+    } else if (!sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)) {
       return false
     }
     if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
@@ -879,16 +1076,31 @@ export function pairSent<P extends Waiting>(
     const usedOtherSubs = new Set<number>([excludeSubKey])
     for (const mIdx of memberIdxs) {
       const m = waiting[mIdx]
-      const hit = subs.find(
-        (other) =>
-          !usedOtherSubs.has(other.key) &&
-          !used.has(other.key) &&
-          !takenSubs.has(other.key) &&
-          !isUntimedQueueSub(other) &&
-          matchesOneToOneLineExact(other, m, mIdx),
-      )
-      if (!hit) return false
-      usedOtherSubs.add(hit.key)
+      // Collect all available future 1:1 submissions matching this member.
+      const availSubs: Submission[] = []
+      let distinctHit: Submission | undefined
+      for (const other of subs) {
+        if (other.key === excludeSubKey || used.has(other.key) || takenSubs.has(other.key) || isUntimedQueueSub(other)) {
+          continue
+        }
+        if (!matchesOneToOneLineExact(other, m, mIdx)) continue
+        availSubs.push(other)
+        if (!distinctHit && !usedOtherSubs.has(other.key)) distinctHit = other
+      }
+      if (!distinctHit) return false
+      // Ensure future 1:1 submissions are numerous enough to cover ALL
+      // unclaimed non-protected waiting items competing for those same logs
+      // (prevents duplicate merged groups `[A1, B1, A2, B2]` from both
+      // deferring to the same single pair of future `["A", "B"]` logs).
+      let needCount = 0
+      for (let j = 0; j < nWaiting; j++) {
+        if (claimedWaitingIdx.has(j) || isProtectedItem(waiting[j])) continue
+        if (availSubs.some((other) => matchesOneToOneLineExact(other, waiting[j], j))) {
+          needCount++
+        }
+      }
+      if (availSubs.length < needCount) return false
+      usedOtherSubs.add(distinctHit.key)
     }
     return true
   }
@@ -925,10 +1137,30 @@ export function pairSent<P extends Waiting>(
     ) => {
       const idxKey = idxs.join(',')
       if (seenIndexKeys.has(idxKey)) return
-      if (!matchesLineSeparatedMergedGroupPre(pre, gWords, gPics)) return
+      const gProtected = group.map(isProtectedItem)
+      if (x.hasMixedImageSources) {
+        for (let k = 0; k < group.length; k++) {
+          if (hasMixedOrderRisk(x, group[k], idxs[k])) return
+        }
+      }
+      const segUnresolved = matchesLineSeparatedMergedGroupPre(pre, gWords, gPics, gProtected)
+      if (!segUnresolved) return
       const memberSet = new Set(idxs)
       for (let k = 0; k < group.length; k++) {
-        if (hasUnresolvedPlaceholderConflict(x, group[k], idxs[k], waiting, wWords, wPics, claimedWaitingIdx, opts, memberSet)) {
+        if (
+          hasUnresolvedPlaceholderConflict(
+            x,
+            group[k],
+            idxs[k],
+            waiting,
+            wWords,
+            wPics,
+            claimedWaitingIdx,
+            opts,
+            memberSet,
+            segUnresolved[k],
+          )
+        ) {
           return
         }
       }
@@ -936,7 +1168,7 @@ export function pairSent<P extends Waiting>(
       candidates.push({
         idxs: [...idxs],
         group: [...group],
-        touchesProtected: group.some(isProtectedItem),
+        touchesProtected: gProtected.some(Boolean),
       })
     }
 

@@ -84,7 +84,7 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage } from '../terminal/sentSeen'
+import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice } from '../terminal/sentSeen'
 import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
@@ -124,7 +124,6 @@ import {
   shouldShowConvoQueue,
   syncPendingIdleAnchors,
   visibleArrivingBanners,
-  type ImageConflictShadow,
   type QueuedConsumedCarry,
   type QueueHandoffState,
 } from '../terminal/uxQueueProvisional'
@@ -2105,7 +2104,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const usedBy = useRef(new Map<string, Map<string, Set<number>>>())
   const queuedCarryBy = useRef(new Map<string, Map<string, QueuedConsumedCarry[]>>())
   const ambiguousImageSubsBy = useRef(new Map<string, Map<string, Map<number, number>>>())
-  const expiredImageShadowsBy = useRef(new Map<string, Map<string, ImageConflictShadow[]>>())
   // (Of agents gone: forgotten. A draft stays in drafts.ts's keeping. What
   // was sent and not seen yet is not: an agent out of the list may be back
   // (a gateway restarted), and only its own process is shown what was sent
@@ -2125,7 +2123,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     for (const k of usedBy.current.keys()) if (!live(k)) usedBy.current.delete(k)
     for (const k of queuedCarryBy.current.keys()) if (!live(k)) queuedCarryBy.current.delete(k)
     for (const k of ambiguousImageSubsBy.current.keys()) if (!live(k)) ambiguousImageSubsBy.current.delete(k)
-    for (const k of expiredImageShadowsBy.current.keys()) if (!live(k)) expiredImageShadowsBy.current.delete(k)
   }, [sessions, entries])
 
   // The ones likely to be gone to next (waiting for an answer, done and not
@@ -3644,7 +3641,6 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         used={usedBy.current.get(k) ?? usedBy.current.set(k, new Map()).get(k)!}
         queuedCarry={queuedCarryBy.current.get(k) ?? queuedCarryBy.current.set(k, new Map()).get(k)!}
         ambiguousImageSubs={ambiguousImageSubsBy.current.get(k) ?? ambiguousImageSubsBy.current.set(k, new Map()).get(k)!}
-        expiredImageShadows={expiredImageShadowsBy.current.get(k) ?? expiredImageShadowsBy.current.set(k, new Map()).get(k)!}
         query={sideQuery}
         onQuery={setSideQuery}
         onStarted={started}
@@ -4704,7 +4700,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, expiredImageShadows, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -4720,7 +4716,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   used: Map<string, Set<number>>
   queuedCarry: Map<string, QueuedConsumedCarry[]> // per reading: the turns that confirmed one
   ambiguousImageSubs: Map<string, Map<number, number>> // sticky latch for unresolved [Image #N] conflicts
-  expiredImageShadows: Map<string, ImageConflictShadow[]> // conflict shadows of expired image-bearing carries
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
@@ -5989,7 +5984,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const key = bindKey + ' ' + convo.gen
     const existingCarry = queuedCarry.get(key) ?? []
     const existingAmbiguous = ambiguousImageSubs.get(key)
-    const existingShadows = expiredImageShadows.get(key) ?? []
     const hasMineSent = sent.some((p) => ofThis(p.bind))
     if (!canReconcileSent || (!hasMineSent && existingCarry.length === 0)) return
     let u = used.get(key)
@@ -6002,9 +5996,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     }
     if (!ambiguousImageSubs.has(key) && ambiguousImageSubs.size > 0) {
       ambiguousImageSubs.clear()
-    }
-    if (!expiredImageShadows.has(key) && expiredImageShadows.size > 0) {
-      expiredImageShadows.clear()
     }
     let changed = false
     const mine = hasMineSent
@@ -6037,11 +6028,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       used: u,
       existingCarry,
       ambiguousImageSubs: existingAmbiguous,
-      expiredImageShadows: existingShadows,
       nowMs: Date.now(),
       agentKind: convo.bind?.agent ?? (agy ? 'agy' : undefined),
       agentStatus: agent?.status,
-      isSameMessage: (s, p) => sameMessage(s.text, p.text, s.imagePaths),
       resolveMerged: (waiting, paired, gone) => matchMergedSent(waiting, paired, gone),
     })
     for (const ck of res.claimedUsedKeys) u.add(ck)
@@ -6049,8 +6038,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     else queuedCarry.delete(key)
     if (res.nextAmbiguousImageSubs.size > 0) ambiguousImageSubs.set(key, res.nextAmbiguousImageSubs)
     else ambiguousImageSubs.delete(key)
-    if (res.nextExpiredImageShadows.length > 0) expiredImageShadows.set(key, res.nextExpiredImageShadows)
-    else expiredImageShadows.delete(key)
     if (u.size > 200) for (const q of [...u].sort((x, y) => Math.abs(x) - Math.abs(y)).slice(0, 100)) u.delete(q)
     if (!hasMineSent) return
     const mineById = new Map(mineForThis.map((p) => [p.id, p]))
@@ -6093,7 +6080,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         used: used.get(bindKey + ' ' + convo.gen),
         queuedCarry: currentQueuedCarry,
         ambiguousImageSubs: ambiguousImageSubs.get(bindKey + ' ' + convo.gen),
-        expiredImageShadows: expiredImageShadows.get(bindKey + ' ' + convo.gen),
         nowMs: matchedNowMs || Date.now(),
       },
       weak,

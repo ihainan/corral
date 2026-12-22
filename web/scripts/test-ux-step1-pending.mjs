@@ -25,6 +25,7 @@ const {
   matchesLineSeparatedMergedGroup,
   matchesUntimedQueueText,
   pairSent,
+  picturesIn,
   queueRows,
   sameLineStructureMessage,
   sameMessage,
@@ -340,12 +341,11 @@ const tsLater = '2026-12-22T12:00:05Z'
   assert.equal(pairsSkip[0].s.seq, 22)
   assert.equal(pairsSkip[0].strength, 'strong')
 
-  // Claude Code `[Image #1]` placeholder for standalone image path + text pairs cleanly.
+  // Normal 200 OK Claude Code `[Image #1]` placeholder (`was: undefined`) pairs cleanly.
   const claudeImgPending = [
     {
       id: 41,
       text: '/workspace/shot.png\n请检查这个报错堆栈',
-      was: '/workspace/shot.png\n请检查这个报错堆栈',
       bind: bindKey,
       after: 30,
       gen: 1,
@@ -373,7 +373,45 @@ const tsLater = '2026-12-22T12:00:05Z'
   })
   assert.deepEqual([...claudeRec.goneIds], [41])
   assert.deepEqual([...claudeRec.arrivedIds], [41])
-  assert.deepEqual([...claudeRec.clearDraftIds], [41])
+
+  // Protected Claude image send (`was !== undefined`, i.e. send failed/uncertain)
+  // MUST wait for concrete `imagePaths` before clearing `was`.
+  const claudeProtectedPending = [
+    {
+      id: 42,
+      text: '/workspace/shot.png\n请检查这个报错堆栈',
+      was: '/workspace/shot.png\n请检查这个报错堆栈',
+      bind: bindKey,
+      after: 30,
+      gen: 1,
+      at: t0,
+      state: 'waiting',
+    },
+  ]
+  const claudeProtBare = reconcileStrongSent({
+    mineForThis: claudeProtectedPending,
+    entrySubs: claudeLogged,
+    allQueueSubs: [],
+    queueShown: false,
+    used: new Set(),
+    existingCarry: [],
+    nowMs: t0 + 5000,
+  })
+  assert.equal(claudeProtBare.goneIds.size, 0, 'protected was-draft image send must not clear on bare [Image #1]')
+  assert.equal(claudeProtBare.clearDraftIds.size, 0)
+
+  const claudeProtEnriched = reconcileStrongSent({
+    mineForThis: claudeProtectedPending,
+    entrySubs: [{ key: 31, seq: 31, ts: tsLater, text: '/workspace/shot.png\n请检查这个报错堆栈', imagePaths: ['/workspace/shot.png'] }],
+    allQueueSubs: [],
+    queueShown: false,
+    used: new Set(),
+    existingCarry: [],
+    nowMs: t0 + 5000,
+  })
+  assert.deepEqual([...claudeProtEnriched.goneIds], [42])
+  assert.deepEqual([...claudeProtEnriched.arrivedIds], [42])
+  assert.deepEqual([...claudeProtEnriched.clearDraftIds], [42])
 }
 
 // ===========================================================================
@@ -1409,7 +1447,6 @@ const tsLater = '2026-12-22T12:00:05Z'
       used: new Set([-5001]),
       existingCarry: r0.nextCarry,
       ambiguousImageSubs: r0.nextAmbiguousImageSubs,
-      expiredImageShadows: r0.nextExpiredImageShadows,
       nowMs: t0 + 1000 + 14_999,
       agentKind: 'claude',
       agentStatus: 'working',
@@ -1417,7 +1454,7 @@ const tsLater = '2026-12-22T12:00:05Z'
     assert.equal(r14.goneIds.size, 0)
     assert.equal(r14.clearDraftIds.size, 0)
 
-    // t = +15,001ms: carry A expires -> B MUST STILL NOT be cleared (both latch & shadow protect B!)
+    // t = +15,001ms: carry A expires -> B MUST STILL NOT be cleared (protected concrete-image invariant + latch)
     const r15 = reconcileStrongSent({
       mineForThis: sentB,
       entrySubs: bareEntry,
@@ -1426,17 +1463,15 @@ const tsLater = '2026-12-22T12:00:05Z'
       used: new Set([-5001]),
       existingCarry: r14.nextCarry,
       ambiguousImageSubs: r14.nextAmbiguousImageSubs,
-      expiredImageShadows: r14.nextExpiredImageShadows,
       nowMs: t0 + 1000 + 15_001,
       agentKind: 'claude',
       agentStatus: 'working',
     })
     assert.equal(r15.nextCarry.length, 0, 'carry A expired at +15,001ms')
-    assert.equal(r15.nextExpiredImageShadows.length, 1, 'expired image carry A recorded as conflict shadow')
     assert.equal(r15.goneIds.size, 0, 'R3 P0-C: B must NOT be falsely confirmed after carry A expires at 15,001ms')
     assert.equal(r15.clearDraftIds.size, 0, 'R3 P0-C: B was draft must NOT be cleared at 15,001ms')
 
-    // Render-time computeMatchedPendingIds also respects latch + shadow!
+    // Render-time computeMatchedPendingIds also protects B!
     const hiddenAt15 = computeMatchedPendingIds({
       convoStatus: 'ready',
       convoGen: 1,
@@ -1452,12 +1487,11 @@ const tsLater = '2026-12-22T12:00:05Z'
       used: new Set([-5001]),
       queuedCarry: r15.nextCarry,
       ambiguousImageSubs: r15.nextAmbiguousImageSubs,
-      expiredImageShadows: r15.nextExpiredImageShadows,
       nowMs: t0 + 1000 + 15_500,
     })
     assert.equal(hiddenAt15.size, 0, 'R3 P0-C: render-time match must also keep B visible')
 
-    // Later backend enriches seq=221 with concrete `imagePaths: ['/b.png']` -> latch unlocks and B reconciles!
+    // Later backend enriches seq=221 with concrete `imagePaths: ['/b.png']` -> B reconciles!
     const enrichedB = buildUserEntrySubmissions([
       {
         role: 'user',
@@ -1477,7 +1511,6 @@ const tsLater = '2026-12-22T12:00:05Z'
       used: new Set([-5001]),
       existingCarry: r15.nextCarry,
       ambiguousImageSubs: r15.nextAmbiguousImageSubs,
-      expiredImageShadows: r15.nextExpiredImageShadows,
       nowMs: t0 + 1000 + 16_000,
       agentKind: 'claude',
       agentStatus: 'working',
@@ -1487,7 +1520,7 @@ const tsLater = '2026-12-22T12:00:05Z'
     assert.equal(rEnriched.nextAmbiguousImageSubs.has(221), false, 'latch cleared once seq=221 reconciled')
 
     // Late log arrival case: carry A expires at +15,001ms BEFORE bare log ever appears,
-    // then bare `[Image #1]\n看看` arrives for the first time at +16,000ms -> shadow still protects B!
+    // then bare `[Image #1]\n看看` arrives for the first time at +16,000ms -> protected B still blocked!
     const rNoLog0 = reconcileStrongSent({
       mineForThis: sentB,
       entrySubs: [],
@@ -1507,13 +1540,11 @@ const tsLater = '2026-12-22T12:00:05Z'
       used: new Set([-5001]),
       existingCarry: rNoLog0.nextCarry,
       ambiguousImageSubs: rNoLog0.nextAmbiguousImageSubs,
-      expiredImageShadows: rNoLog0.nextExpiredImageShadows,
       nowMs: t0 + 1000 + 15_001,
       agentKind: 'claude',
       agentStatus: 'working',
     })
     assert.equal(rNoLog15.nextCarry.length, 0)
-    assert.equal(rNoLog15.nextExpiredImageShadows.length, 1)
     const rLateLog = reconcileStrongSent({
       mineForThis: sentB,
       entrySubs: bareEntry,
@@ -1522,12 +1553,11 @@ const tsLater = '2026-12-22T12:00:05Z'
       used: new Set([-5001]),
       existingCarry: rNoLog15.nextCarry,
       ambiguousImageSubs: rNoLog15.nextAmbiguousImageSubs,
-      expiredImageShadows: rNoLog15.nextExpiredImageShadows,
       nowMs: t0 + 1000 + 16_000,
       agentKind: 'claude',
       agentStatus: 'working',
     })
-    assert.equal(rLateLog.goneIds.size, 0, 'R3 P0-C: late bare log after 16s must still be blocked by expired image shadow')
+    assert.equal(rLateLog.goneIds.size, 0, 'R3 P0-C: late bare log after 16s must still be blocked for protected B')
     assert.equal(rLateLog.clearDraftIds.size, 0)
   }
 
@@ -1633,6 +1663,267 @@ const tsLater = '2026-12-22T12:00:05Z'
 }
 
 // ===========================================================================
+// 11. Round-4 Review Final Invariant Regressions
+//     (P0-A reverse Claude, P0-B-1, P0-B-2, P0-C-1, P0-C-2, P1-1, P1-6)
+// ===========================================================================
+{
+  // 11a. R4 P0-A reverse (Claude strips leading `/a.png` into trailing KindImage):
+  //      A sent `/a.png\n参考 /b.png` (200 OK), B sent `参考 /b.png\n/a.png` (failed with `was`).
+  //      Claude log parts: `[{kind:'text', text:'参考 /b.png'}, {kind:'image', path:'/a.png'}]`.
+  //      Must confirm A and preserve B + B.was! Also if only B is present, B must NOT be cleared.
+  {
+    const claudeMixedSubs = buildUserEntrySubmissions([
+      {
+        role: 'user',
+        seq: 301,
+        ts: tsLater,
+        parts: [
+          { kind: 'text', text: '参考 /b.png' },
+          { kind: 'image', path: '/a.png' },
+        ],
+      },
+    ])
+    assert.equal(claudeMixedSubs[0].hasMixedImageSources, true)
+    assert.deepEqual(claudeMixedSubs[0].inlineImagePaths, ['/b.png'])
+    assert.deepEqual(claudeMixedSubs[0].structuredImagePaths, ['/a.png'])
+
+    const sentClaudeAB = [
+      { id: 1301, text: '/a.png\n参考 /b.png', bind: bindKey, after: 300, gen: 1, at: t0, state: 'waiting' },
+      { id: 1302, text: '参考 /b.png\n/a.png', was: '参考 /b.png\n/a.png', bind: bindKey, after: 300, gen: 1, at: t0 + 100, state: 'waiting' },
+    ]
+    const recClaude = reconcileStrongSent({
+      mineForThis: sentClaudeAB,
+      entrySubs: claudeMixedSubs,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...recClaude.goneIds], [1301], 'R4 P0-A: Claude reverse mixed sources must confirm A')
+    assert.deepEqual([...recClaude.arrivedIds], [1301], 'R4 P0-A: A must be recorded in arrivedIds')
+    assert.equal(recClaude.clearDraftIds.size, 0, 'R4 P0-A: failed B draft must NOT be cleared')
+
+    // Even when ONLY protected B is present, mixed cross-source order loss must NOT clear B.was!
+    const recOnlyB = reconcileStrongSent({
+      mineForThis: [sentClaudeAB[1]],
+      entrySubs: claudeMixedSubs,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recOnlyB.goneIds.size, 0, 'R4 P0-A: standalone protected multi-image B must NOT be cleared by mixed-source log')
+    assert.equal(recOnlyB.clearDraftIds.size, 0)
+  }
+
+  // 11b. R4 P0-B-1: Duplicate merged groups `[carry:A1, carry:B1, carry:A2, carry:B2]` +
+  //      failed `C("A\nB", was)` facing `["A\nB", "A", "B"]`:
+  //      Must consume all 4 carries (`[A1,B1]` -> `"A\nB"`, `A2` -> `"A"`, `B2` -> `"B"`)
+  //      and preserve failed C + C.was!
+  {
+    const carryABAB = [
+      { id: 1310, text: 'A', after: 310, at: t0, queueKey: -7001 },
+      { id: 1311, text: 'B', after: 310, at: t0 + 10, queueKey: -7002 },
+      { id: 1312, text: 'A', after: 310, at: t0 + 20, queueKey: -7003 },
+      { id: 1313, text: 'B', after: 310, at: t0 + 30, queueKey: -7004 },
+    ]
+    const failedC = [
+      { id: 1314, text: 'A\nB', was: 'A\nB', bind: bindKey, after: 310, gen: 1, at: t0 + 40, state: 'waiting' },
+    ]
+    const recABAB = reconcileStrongSent({
+      mineForThis: failedC,
+      entrySubs: [
+        { key: 311, seq: 311, ts: tsLater, text: 'A\nB' },
+        { key: 312, seq: 312, ts: tsLater, text: 'A' },
+        { key: 313, seq: 313, ts: tsLater, text: 'B' },
+      ],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-7001, -7002, -7003, -7004]),
+      existingCarry: carryABAB,
+      nowMs: t0 + 1000,
+      agentKind: 'agy',
+      agentStatus: 'working',
+    })
+    assert.equal(recABAB.nextCarry.length, 0, 'R4 P0-B-1: all 4 carries [A1,B1,A2,B2] must be consumed')
+    assert.equal(recABAB.goneIds.size, 0, 'R4 P0-B-1: failed C must NOT be consumed')
+    assert.equal(recABAB.clearDraftIds.size, 0, 'R4 P0-B-1: failed C draft must NOT be cleared')
+  }
+
+  // 11c. R4 P0-B-2: In-flight `state: 'sending'` item C("A\nB") competing with
+  //      queued carries `[carry:A, carry:B]` facing merged log `"A\nB"`:
+  //      Unprotected `[carry:A, carry:B]` must win; in-flight C must NOT be deleted
+  //      or added to `arrivedIds` before its HTTP response returns.
+  {
+    const carryAB = [
+      { id: 1320, text: '继续', after: 320, at: t0, queueKey: -7101 },
+      { id: 1321, text: '检查', after: 320, at: t0 + 10, queueKey: -7102 },
+    ]
+    const inflightC = [
+      { id: 1322, text: '继续\n检查', bind: bindKey, after: 320, gen: 1, at: t0 + 20, state: 'sending' },
+    ]
+    const recInflight = reconcileStrongSent({
+      mineForThis: inflightC,
+      entrySubs: [{ key: 321, seq: 321, ts: tsLater, text: '继续\n检查' }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-7101, -7102]),
+      existingCarry: carryAB,
+      nowMs: t0 + 1000,
+      agentKind: 'agy',
+      agentStatus: 'working',
+    })
+    assert.equal(recInflight.nextCarry.length, 0, 'R4 P0-B-2: queued [A,B] must claim merged log')
+    assert.equal(recInflight.goneIds.size, 0, 'R4 P0-B-2: in-flight sending C must stay intact for 409/network handling')
+    assert.equal(recInflight.arrivedIds.size, 0, 'R4 P0-B-2: in-flight sending C must NOT be written to arrivedIds')
+  }
+
+  // 11d. R4 P0-C-1: Simulated page refresh (`restoreSent()` with empty refs) and
+  //      `convo.gen` bump must STILL refuse to clear protected `B.was` on bare `[Image #0]\n看看`.
+  {
+    const restoredB = [
+      { id: 1330, text: '/b.png\n看看', was: '/b.png\n看看', bind: bindKey, after: -Infinity, gen: 2, at: t0, state: 'waiting' },
+    ]
+    const bareSub = buildUserEntrySubmissions([
+      { role: 'user', seq: 331, ts: tsLater, parts: [{ kind: 'image' }, { kind: 'text', text: '看看' }] },
+    ])
+    const recRefresh = reconcileStrongSent({
+      mineForThis: restoredB,
+      entrySubs: bareSub,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [], // empty refs after reload / gen change
+      ambiguousImageSubs: new Map(),
+      nowMs: t0 + 20_000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recRefresh.goneIds.size, 0, 'R4 P0-C-1: restored protected B must NEVER reconcile on bare [Image #0]')
+    assert.equal(recRefresh.clearDraftIds.size, 0, 'R4 P0-C-1: B.was must stay preserved after refresh / gen bump')
+  }
+
+  // 11e. R4 P0-C-2: Merged cross-member image borrowing:
+  //      `carry:A('/a.png\n看看')`, `failed:B('/b.png\n看看', was)`, `sent:D('/b.png\n继续')`
+  //      facing merged log `"[Image #0]\n看看\n/b.png\n继续"`.
+  //      B must NOT borrow D's `/b.png` to bypass placeholder check and clear B.was!
+  {
+    const carryA = [{ id: 1340, text: '/a.png\n看看', after: 340, at: t0, queueKey: -7201 }]
+    const sentBD = [
+      { id: 1341, text: '/b.png\n看看', was: '/b.png\n看看', bind: bindKey, after: 340, gen: 1, at: t0 + 10, state: 'waiting' },
+      { id: 1342, text: '/b.png\n继续', bind: bindKey, after: 340, gen: 1, at: t0 + 20, state: 'waiting' },
+    ]
+    const mergedBorrowSub = [{ key: 341, seq: 341, ts: tsLater, text: '[Image #0]\n看看\n/b.png\n继续' }]
+    const recBorrow = reconcileStrongSent({
+      mineForThis: sentBD,
+      entrySubs: mergedBorrowSub,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-7201]),
+      existingCarry: carryA,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recBorrow.goneIds.has(1341), false, 'R4 P0-C-2: failed B must NOT borrow D image path to settle')
+    assert.equal(recBorrow.clearDraftIds.has(1341), false, 'R4 P0-C-2: B.was draft must NOT be cleared')
+  }
+
+  // 11f. R4 P1-1: 1 hour after an old image carry `/a.png\n看看` expired, a brand-new
+  //      normal `200 OK` send `/b.png\n看看` facing a fresh `[Image #1]\n看看` log MUST
+  //      reconcile normally (no stale `expiredImageShadows` blocking future messages!).
+  {
+    const oldCarry = [{ id: 1350, text: '/a.png\n看看', after: 350, at: t0, queueKey: -7301, leftQueueAtMs: t0 }]
+    const tOneHourLater = t0 + 3_600_000
+    const tsOneHourLater = new Date(tOneHourLater + 1000).toISOString()
+    const freshNormalB = [
+      { id: 1351, text: '/b.png\n看看', bind: bindKey, after: 360, gen: 1, at: tOneHourLater, state: 'waiting' },
+    ]
+    const freshLog = [{ key: 361, seq: 361, ts: tsOneHourLater, text: '[Image #1]\n看看' }]
+    const recLater = reconcileStrongSent({
+      mineForThis: freshNormalB,
+      entrySubs: freshLog,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-7301]),
+      existingCarry: oldCarry,
+      nowMs: tOneHourLater + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...recLater.goneIds], [1351], 'R4 P1-1: fresh normal send 1h later must reconcile cleanly')
+    assert.deepEqual([...recLater.arrivedIds], [1351])
+  }
+
+  // 11g. R4 P1-6: Strictly O(L) linear picture scanner — 8,000 consecutive `/` and
+  //      8,000-char repeated `a/b/` history entries must run in < 50 ms median (pre-fix ~513 ms).
+  {
+    // Verify scanner equivalence on tricky paths/quotes/punctuation
+    assert.deepEqual(picturesIn('"/dir with space/a b.PNG" and (/x/y.webp), ~/z.jpeg'), [
+      '/dir with space/a b.PNG',
+      '/x/y.webp',
+      '~/z.jpeg',
+    ])
+    assert.deepEqual(picturesIn("'see /a.png here'"), ['/a.png'])
+    assert.deepEqual(picturesIn('/a.pngx /b.png.txt'), ['/b.png'])
+
+    const measureMedianMs = (fn) => {
+      fn(-1) // 1x warm-up
+      const samples = []
+      for (let i = 0; i < 5; i++) {
+        const startNs = process.hrtime.bigint()
+        fn(i)
+        samples.push(Number(process.hrtime.bigint() - startNs) / 1e6)
+      }
+      samples.sort((a, b) => a - b)
+      return { median: samples[2], samples }
+    }
+
+    const slashes8k = '/'.repeat(8000)
+    const ab8k = 'a/b/'.repeat(2000)
+    const ab8kWithPic = ab8k + 'x.png'
+    const slashEntries = [
+      { role: 'user', seq: 1, ts: tsLater, parts: [{ kind: 'text', text: ab8k }] },
+      { role: 'user', seq: 2, ts: tsLater, parts: [{ kind: 'text', text: slashes8k }] },
+      { role: 'user', seq: 3, ts: tsLater, parts: [{ kind: 'text', text: ab8kWithPic }] },
+    ]
+    const slashPending = [
+      { id: 1360, text: slashes8k + '\n' + 'tail', bind: bindKey, after: 400, gen: 1, at: t0, state: 'waiting' },
+      { id: 1361, text: 'other', bind: bindKey, after: 400, gen: 1, at: t0 + 10, state: 'waiting' },
+    ]
+    const perfSlash = measureMedianMs((i) => {
+      const hidden = computeMatchedPendingIds({
+        convoStatus: 'ready',
+        convoGen: 1,
+        convoEntries: [
+          ...slashEntries,
+          { role: 'user', seq: 402 + i, ts: tsLater, parts: [{ kind: 'text', text: slashes8k + '\ntail\nother' }] },
+        ],
+        convoQueued: [],
+        agy: true,
+        queueShown: false,
+        bindKey,
+        zeroKey,
+        sent: slashPending,
+        used: new Set(),
+        nowMs: t0 + 1000,
+      })
+      assert.equal(hidden.size, 2)
+    })
+    assert.ok(
+      perfSlash.median < 50,
+      `R4 P1-6: 8,000-slash + repeated a/b/ reconcile median took ${perfSlash.median.toFixed(2)} ms (samples=${perfSlash.samples.map((v) => v.toFixed(2)).join(',')}, expected < 50 ms)`,
+    )
+  }
+}
+
+// ===========================================================================
 // 7. Goal 4: Copy hygiene & guarded i18n keys verification (zh & en)
 // ===========================================================================
 {
@@ -1640,8 +1931,8 @@ const tsLater = '2026-12-22T12:00:05Z'
     // New & updated Step 1 keys
     "'convo.sent': '已发送'",
     "'convo.sent': 'Sent'",
-    "'convo.notCaughtUp': '已发送 · 正在同步对话记录'",
-    "'convo.notCaughtUp': 'Sent · syncing conversation history'",
+    "'convo.notCaughtUp': '正在同步对话记录'",
+    "'convo.notCaughtUp': 'Syncing conversation history'",
     "'convo.stuck': '草稿尚未提交'",
     "'convo.stuck': 'Draft not submitted yet'",
     "'convo.pending.queuedBusy': '已加入排队 · 当前轮次结束后处理'",
