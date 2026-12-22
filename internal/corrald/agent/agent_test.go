@@ -1393,8 +1393,8 @@ func TestAgyPostPasteHasDraftInvariants(t *testing.T) {
 	if !ok {
 		t.Fatalf("agyBoxWithCols(inline grey > ↑ 10 more lines) returned ok=false")
 	}
-	if box999[1] != "> ↑ 10 more lines" {
-		t.Fatalf("agyBoxWithCols erased inline fold header: got %q, want %q", box999[1], "> ↑ 10 more lines")
+	if box999[1] != "> ↑ 10 more lines\t" {
+		t.Fatalf("agyBoxWithCols inline fold header: got %q, want %q", box999[1], "> ↑ 10 more lines\t")
 	}
 	up, down := agyBoxFoldedCounts(box999)
 	if up != 10 || down != 0 {
@@ -1405,5 +1405,33 @@ func TestAgyPostPasteHasDraftInvariants(t *testing.T) {
 	}
 	if !agyPostPasteHasDraft(box999) {
 		t.Fatalf("agyPostPasteHasDraft(inline grey > ↑ 10 more lines) = false, want true")
+	}
+
+	// Literal non-grey "> ↑ 2 more lines\n  tail" vs SGR-90 grey inline fold:
+	// MUST produce distinct canonical boxes/digests, and literal non-grey text
+	// MUST report folded count 0 so Vim stage-2 clear is not blocked.
+	litScr := r40 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  tail\n" + r40 + "\n? for shortcuts\n"
+	greyScr := r40 + "\n\x1b[94m>\x1b[39m \x1b[90m↑ 2 more lines\x1b[39m\n  tail\n" + r40 + "\n? for shortcuts\n"
+	litBox, okLit := agyBoxWithCols(litScr, 40)
+	greyBox, okGrey := agyBoxWithCols(greyScr, 40)
+	if !okLit || !okGrey {
+		t.Fatalf("agyBoxWithCols failed: okLit=%v okGrey=%v", okLit, okGrey)
+	}
+	if litBox[1] != "> ↑ 2 more lines" || greyBox[1] != "> ↑ 2 more lines\t" {
+		t.Fatalf("canonical inline row mismatch: lit=%q grey=%q", litBox[1], greyBox[1])
+	}
+	litDig, _ := agyBoxDigestWithCols(litScr, 40)
+	greyDig, _ := agyBoxDigestWithCols(greyScr, 40)
+	if litDig == greyDig {
+		t.Fatalf("P1 regression: literal and grey inline fold share digest %s", litDig)
+	}
+	if u, d := agyBoxFoldedCounts(litBox); u != 0 || d != 0 {
+		t.Fatalf("P2-1 regression: literal non-grey agyBoxFoldedCounts = (%d, %d), want (0, 0)", u, d)
+	}
+	if cnt := agyBoxDraftLineCount(litBox); cnt != 2 {
+		t.Fatalf("P2-1 regression: literal non-grey agyBoxDraftLineCount = %d, want 2", cnt)
+	}
+	if u, d := agyBoxFoldedCounts(greyBox); u != 2 || d != 0 {
+		t.Fatalf("grey inline fold agyBoxFoldedCounts = (%d, %d), want (2, 0)", u, d)
 	}
 }

@@ -7145,7 +7145,14 @@ gate_enter() {
   fi
   waiting
   case $gate in
-  free|enter|screen:*) case $st in waiting|title-unread) exit 5;; esac ;;
+  free|enter|screen:*)
+    case $st in
+    waiting|title-unread)
+      if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ] && [ "$st" = waiting ]; then
+        if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
+      fi
+      exit 5 ;;
+    esac ;;
   idle) [ "$st" = idle ] || exit 5 ;;
   reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
@@ -7163,7 +7170,13 @@ gate_enter() {
       sleep 0.05 2>/dev/null || sleep 1
       front_or_exit 27
       waiting
-      case $st in waiting|title-unread) exit 5 ;; esac
+      case $st in
+      waiting|title-unread)
+        if [ "$st" = waiting ]; then
+          if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
+        fi
+        exit 5 ;;
+      esac
       if _agy_box_has_draft; then
         _app_ok=1
       fi
@@ -7357,7 +7370,7 @@ _agy_box_has_attach() {
   return 1
 }
 _agy_box_has_folded() {
-  printf '%s\n' "$1" | LC_ALL=C awk '{a[NR]=$0} END {pi=0; for(i=2;i<NR;i++) if(a[i]~/^[>!:]([ 	]|$)/){pi=i;break}; if(!pi)exit 1; for(i=2;i<pi;i++) if(a[i]~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; if(pi+1<NR&&substr(a[pi],2)~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; for(i=pi+1;i<NR;i++) if(a[i]~/^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; exit 1}'
+  printf '%s\n' "$1" | LC_ALL=C awk '{a[NR]=$0} END {pi=0; for(i=2;i<NR;i++) if(a[i]~/^[>!:]([ 	]|$)/){pi=i;break}; if(!pi)exit 1; for(i=2;i<pi;i++) if(a[i]~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; if(pi+1<NR&&a[pi]~/^[>!:][ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?\t$/)exit 0; for(i=pi+1;i<NR;i++) if(a[i]~/^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; exit 1}'
 }
 _agy_box_has_draft() {
   [ -n "$box" ] && [ "$agy_chev" = '>' ] || return 1
@@ -8193,7 +8206,8 @@ fi`
 	if !isAgyGate {
 		subAgyBox, subAgyHasText, subAgyMeta, subAgyGuard = "return 1", "return 1", "return 1", "return 1"
 	} else {
-		if !isAgyGuardGate {
+		needAgyGuard := isAgyGuardGate || (strings.HasPrefix(gate, "afree:") && n != "keys")
+		if !needAgyGuard {
 			subAgyGuard = "return 1"
 		}
 		if strings.HasPrefix(gate, "areplyv2:") || strings.HasPrefix(gate, "areply:") {
@@ -8230,16 +8244,16 @@ fi`
 	script = strings.ReplaceAll(script, "9>&-", "8>&- 9>&-")
 	script = strings.ReplaceAll(script, "STEADYSCREEN", subSteady)
 	script = strings.ReplaceAll(script, "COUNTDOWNSCREEN", subCountdown)
-	script = strings.ReplaceAll(script, "OCBOXPIPE", subOCBox)               // (see convo_opencode_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXPIPE", subAgyBox)             // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", subAgyHasText)  // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYBOXMETAPIPE", subAgyMeta)        // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYSCREENGUARDPIPE", subAgyGuard)   // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYQDIGPIPE", subAgyQDig)           // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "DVBOXPIPE", subDVBox)               // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "DVSELPIPE", subDVSel)               // (see convo_devin_input.go)
-	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", subReplyDigit)     // (see convo_reply.go)
-	script = strings.ReplaceAll(script, "OWNERAWK", subOwnerAwk)             // (see convo_view.go)
+	script = strings.ReplaceAll(script, "OCBOXPIPE", subOCBox)              // (see convo_opencode_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXPIPE", subAgyBox)            // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", subAgyHasText) // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYBOXMETAPIPE", subAgyMeta)       // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYSCREENGUARDPIPE", subAgyGuard)  // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "AGYQDIGPIPE", subAgyQDig)          // (see convo_agy_input.go)
+	script = strings.ReplaceAll(script, "DVBOXPIPE", subDVBox)              // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "DVSELPIPE", subDVSel)              // (see convo_devin_input.go)
+	script = strings.ReplaceAll(script, "REPLYDIGITPIPE", subReplyDigit)    // (see convo_reply.go)
+	script = strings.ReplaceAll(script, "OWNERAWK", subOwnerAwk)            // (see convo_view.go)
 	script = strings.ReplaceAll(script, "PALETTEAWK", subPaletteAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", subBoxAwk)
 	script = strings.ReplaceAll(script, "SQUEEZEAWK", subSqueezeAwk)

@@ -686,6 +686,7 @@ var (
 	agyAuxMoreLinesRe           = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyAuxMoreLinesDownRe       = regexp.MustCompile(`^[ \t]*↓[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyFoldedMoreLinesRe        = regexp.MustCompile(`^[ \t]*[↑↓][ \t]+([0-9]+)[ \t]+more[ \t]+lines?[ \t]*$`)
+	agyTaggedInlineFoldUpRe     = regexp.MustCompile("^[>!:][ \t]*↑[ \t]+([0-9]+)[ \t]+more[ \t]+lines?\t$")
 	agyAuxAttachCollapsedRe     = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
 	agyAuxAttachExpandedRe      = regexp.MustCompile(`^[ \t]*▾[ \t]+📎`)
 	agyAuxAttachItemStartRe     = regexp.MustCompile(`^[ \t]+[0-9]+\.[ \t]+[^ \t]`)
@@ -1491,7 +1492,7 @@ func agyBoxSpanHasUserDraft(rawLines, plainLines []string, top, promptIdx, bot i
 			return true
 		}
 	}
-	if agyIsInlineFoldUp(plainLines, promptIdx, bot) {
+	if agyIsInlineFoldUp(plainLines, promptIdx, bot) && (rawLines == nil || agyLineAllGrey(rawLines[promptIdx], true)) {
 		return true
 	}
 	for i := promptIdx; i < bot; i++ {
@@ -1646,8 +1647,8 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 			}
 			chev := plainLines[pi][0]
 			for i := pi; i < candBot; i++ {
-				if i == pi && agyIsInlineFoldUp(plainLines, pi, candBot) {
-					out[i-r] = plainLines[i]
+				if i == pi && agyIsInlineFoldUp(plainLines, pi, candBot) && rawLines != nil && agyLineAllGrey(rawLines[pi], true) {
+					out[i-r] = string(chev) + " " + trimAgyASCIISpace(plainLines[i][1:]) + "\t"
 					continue
 				}
 				if i > pi && agyAuxMoreLinesDownRe.MatchString(plainLines[i]) {
@@ -1733,8 +1734,8 @@ func agyBoxDraftLineCount(box []string) int {
 					folded += v
 				}
 			}
-		} else if i == pi && agyIsInlineFoldUp(box, pi, len(box)-1) {
-			if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[i][1:]); m != nil {
+		} else if i == pi && pi+1 < len(box)-1 {
+			if m := agyTaggedInlineFoldUpRe.FindStringSubmatch(box[i]); m != nil {
 				if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
 					folded += v
 				}
@@ -2221,8 +2222,8 @@ func agyBoxFoldedCounts(box []string) (up, down int) {
 			}
 		}
 	}
-	if agyIsInlineFoldUp(box, pi, len(box)-1) {
-		if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[pi][1:]); m != nil {
+	if pi+1 < len(box)-1 {
+		if m := agyTaggedInlineFoldUpRe.FindStringSubmatch(box[pi]); m != nil {
 			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
 				up += v
 			}

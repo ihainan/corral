@@ -3804,8 +3804,8 @@ func TestAgyClassfixV4CollapsedAndInlineFoldUp(t *testing.T) {
 	if !ok || !info999.hasFoldedDraft || info999.complete || !info999.hasVisibleDraft {
 		t.Fatalf("inline fold info unexpected: ok=%v folded=%v complete=%v vis=%v", ok, info999.hasFoldedDraft, info999.complete, info999.hasVisibleDraft)
 	}
-	if info999.box[1] != "> ↑ 10 more lines" {
-		t.Fatalf("inline fold box[1] = %q, want %q", info999.box[1], "> ↑ 10 more lines")
+	if info999.box[1] != "> ↑ 10 more lines\t" {
+		t.Fatalf("inline fold box[1] = %q, want %q", info999.box[1], "> ↑ 10 more lines\t")
 	}
 	if len(info999.rawDraftLines) != 17 || info999.rawDraftLines[0] != strings.Repeat("a", 37) {
 		t.Fatalf("inline fold rawDraftLines = len %d first=%q, want 17 rows of 37 'a's", len(info999.rawDraftLines), info999.rawDraftLines[0])
@@ -3821,11 +3821,23 @@ func TestAgyClassfixV4CollapsedAndInlineFoldUp(t *testing.T) {
 		t.Fatalf("inline fold agyTypedWholeWithCols = true, want false")
 	}
 
-	// Non-grey literal "> ↑ 2 more lines\n  foo" is NOT marked folded in ANSI mode.
-	scrLit := r40 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  foo\n" + r40 + "\n? for shortcuts\n"
+	// Non-grey literal "> ↑ 2 more lines\n  tail" vs SGR-90 grey inline fold "> ↑ 2 more lines\n  tail":
+	// MUST produce distinct canonical boxes & digests (R1 P1) and literal MUST report complete=true, hasFoldedDraft=false (R1 P2-1).
+	scrLit := r40 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  tail\n" + r40 + "\n? for shortcuts\n"
+	scrGreyInline := r40 + "\n\x1b[94m>\x1b[39m \x1b[90m↑ 2 more lines\x1b[39m\n  tail\n" + r40 + "\n? for shortcuts\n"
 	infoLit, okLit := agyBoxInspectWithCols([]byte(scrLit), 40)
-	if !okLit || infoLit.hasFoldedDraft || len(infoLit.rawDraftLines) != 2 || infoLit.rawDraftLines[0] != "↑ 2 more lines" || infoLit.rawDraftLines[1] != "foo" {
-		t.Fatalf("non-grey literal ↑ line unexpected: ok=%v folded=%v rows=%q", okLit, infoLit.hasFoldedDraft, infoLit.rawDraftLines)
+	infoGreyInline, okGreyInline := agyBoxInspectWithCols([]byte(scrGreyInline), 40)
+	if !okLit || !infoLit.complete || infoLit.hasFoldedDraft || len(infoLit.rawDraftLines) != 2 || infoLit.rawDraftLines[0] != "↑ 2 more lines" || infoLit.rawDraftLines[1] != "tail" {
+		t.Fatalf("non-grey literal ↑ line unexpected: ok=%v complete=%v folded=%v rows=%q", okLit, infoLit.complete, infoLit.hasFoldedDraft, infoLit.rawDraftLines)
+	}
+	if !okGreyInline || infoGreyInline.complete || !infoGreyInline.hasFoldedDraft {
+		t.Fatalf("grey inline ↑ line unexpected: ok=%v complete=%v folded=%v", okGreyInline, infoGreyInline.complete, infoGreyInline.hasFoldedDraft)
+	}
+	if infoLit.box[1] != "> ↑ 2 more lines" || infoGreyInline.box[1] != "> ↑ 2 more lines\t" {
+		t.Fatalf("P1 canonical inline box rows mismatch: lit=%q grey=%q", infoLit.box[1], infoGreyInline.box[1])
+	}
+	if infoLit.digest == infoGreyInline.digest {
+		t.Fatalf("P1 regression: literal and grey inline fold share digest %s", infoLit.digest)
 	}
 
 	// 3. 4-AWK engine parity (gawk, gawk --posix, mawk, busybox awk).
@@ -3892,6 +3904,50 @@ func TestAgyClassfixV4CollapsedAndInlineFoldUp(t *testing.T) {
 			}
 			if got := strings.TrimSpace(string(metaOut)); got != "> 30" {
 				t.Fatalf("[%s] agyBoxMetaPipe(inline fold) = %q, want \"> 30\" (18+10+2)", aw.name, got)
+			}
+
+			// R1 P1 + P2-1 4-AWK parity: literal non-grey vs grey inline fold produce distinct digests,
+			// literal reports meta "> 2" (unfolded) and grey reports meta "> 6" (2+2+2 folded).
+			boxLitOut := runBoxAwk(aw.bin, scrLit, 40)
+			boxGreyOut := runBoxAwk(aw.bin, scrGreyInline, 40)
+			sumLit := sha256.Sum256(boxLitOut)
+			sumGrey := sha256.Sum256(boxGreyOut)
+			if hex.EncodeToString(sumLit[:]) != infoLit.digest {
+				t.Fatalf("[%s] literal box digest mismatch: awk=%s go=%s", aw.name, hex.EncodeToString(sumLit[:]), infoLit.digest)
+			}
+			if hex.EncodeToString(sumGrey[:]) != infoGreyInline.digest {
+				t.Fatalf("[%s] grey inline fold box digest mismatch: awk=%s go=%s", aw.name, hex.EncodeToString(sumGrey[:]), infoGreyInline.digest)
+			}
+			if sumLit == sumGrey {
+				t.Fatalf("[%s] P1 regression: literal and grey inline fold share digest", aw.name)
+			}
+			metaLitCmd := exec.Command("sh", "-c", withAwk(agyBoxMetaPipe, aw.bin))
+			metaLitCmd.Stdin = bytes.NewReader(boxLitOut)
+			metaLitOut, err := metaLitCmd.Output()
+			if err != nil || strings.TrimSpace(string(metaLitOut)) != "> 2" {
+				t.Fatalf("[%s] agyBoxMetaPipe(literal non-grey) = (%q, %v), want \"> 2\"", aw.name, strings.TrimSpace(string(metaLitOut)), err)
+			}
+			metaGreyCmd := exec.Command("sh", "-c", withAwk(agyBoxMetaPipe, aw.bin))
+			metaGreyCmd.Stdin = bytes.NewReader(boxGreyOut)
+			metaGreyOut, err := metaGreyCmd.Output()
+			if err != nil || strings.TrimSpace(string(metaGreyOut)) != "> 6" {
+				t.Fatalf("[%s] agyBoxMetaPipe(grey inline fold) = (%q, %v), want \"> 6\"", aw.name, strings.TrimSpace(string(metaGreyOut)), err)
+			}
+
+			// R1 P2-2 4-AWK parity: model picker -> "dialog" (!= "waiting"), approval -> "waiting".
+			pickerScr := "Select model...\n> 1. Gemini Carbon\n  2. Gemini Neon\n↑/↓ Navigate · Enter Select · Esc to close\n"
+			approvalScr := "Run this command?\n› 1. Allow once\n  2. Deny\nEnter confirm · Esc cancel\n"
+			gPickCmd := exec.Command("sh", "-c", withAwk(agyScreenGuardPipe, aw.bin))
+			gPickCmd.Stdin = strings.NewReader(pickerScr)
+			gPickOut, err := gPickCmd.Output()
+			if err != nil || strings.TrimSpace(string(gPickOut)) == "waiting" {
+				t.Fatalf("[%s] agyScreenGuardPipe(model picker) = (%q, %v), want != waiting", aw.name, strings.TrimSpace(string(gPickOut)), err)
+			}
+			gApprCmd := exec.Command("sh", "-c", withAwk(agyScreenGuardPipe, aw.bin))
+			gApprCmd.Stdin = strings.NewReader(approvalScr)
+			gApprOut, err := gApprCmd.Output()
+			if err != nil || strings.TrimSpace(string(gApprOut)) != "waiting" {
+				t.Fatalf("[%s] agyScreenGuardPipe(approval) = (%q, %v), want \"waiting\"", aw.name, strings.TrimSpace(string(gApprOut)), err)
 			}
 
 			// Valid PromptModel boxes on ">" pass post-paste safety gate across all 4 AWKs.

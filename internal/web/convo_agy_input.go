@@ -1129,7 +1129,8 @@ func agyIsInlineFoldUp(plainLines []string, promptIdx, bot int) bool {
 
 func agyBoxSpanHasUserDraft(rawLines, plainLines []string, top, promptIdx, bot int) bool {
 	hasFolded, hasAttach := agySpanAuxFlags(plainLines, top, promptIdx, bot)
-	if hasFolded || hasAttach || agyIsInlineFoldUp(plainLines, promptIdx, bot) {
+	inlineFoldUp := agyIsInlineFoldUp(plainLines, promptIdx, bot) && (rawLines == nil || agyLineAllGrey(rawLines[promptIdx], true))
+	if hasFolded || hasAttach || inlineFoldUp {
 		return true
 	}
 	if rawLines == nil {
@@ -1222,7 +1223,11 @@ func agyInspectBoxLines(rawLines, plainLines []string, paneCols int) (agyBoxInfo
 	lastVisibleRawIdx := -1
 	for i := promptIdx; i < bot; i++ {
 		if i == promptIdx && inlineFoldUp {
-			out[i-top] = plainLines[i]
+			if rawLines != nil {
+				out[i-top] = string(chev) + " " + trimAgyASCIISpace(plainLines[i][1:]) + "\t"
+			} else {
+				out[i-top] = plainLines[i]
+			}
 			continue
 		}
 		if i > promptIdx && agyAuxMoreLinesDownRe.MatchString(plainLines[i]) {
@@ -2821,7 +2826,7 @@ function span_has_draft(top, pi, bot,  i, vis) {
   for (i = top + 1; i < pi; i++) {
     if (pl[i] ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/ || index(pl[i], "\360\237\223\216") > 0) return 1
   }
-  if (pi + 1 < bot && substr(pl[pi], 2) ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) return 1
+  if (pi + 1 < bot && substr(pl[pi], 2) ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/ && line_all_grey(raw[pi], 1)) return 1
   for (i = pi; i < bot; i++) {
     if (i > pi && pl[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) return 1
     vis = (i == pi) ? substr(pl[i], 2) : pl[i]
@@ -2873,8 +2878,8 @@ function emit_prompt_box(canon,  ws, i, cand_bot, fn, has_tab, has_ud, prev_nb, 
       for (i = r + 1; i < pi; i++) print pl[i]
       chev = substr(pl[pi], 1, 1)
       for (i = pi; i < cand_bot; i++) {
-        if (i == pi && pi + 1 < cand_bot && substr(pl[i], 2) ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
-          print pl[i]
+        if (i == pi && pi + 1 < cand_bot && substr(pl[i], 2) ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/ && line_all_grey(raw[i], 1)) {
+          print chev " " trim_sp(substr(pl[i], 2)) "\t"
           continue
         }
         if (i > pi && pl[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
@@ -2971,10 +2976,10 @@ END {
       sub(/^[ 	]*\342\206\221[ 	]+/, "", t)
       sub(/[ 	]+more[ 	]+lines?[ 	]*$/, "", t)
       folded += (t + 0)
-    } else if (i == pi && pi + 1 < NR && substr(a[i], 2) ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
+    } else if (i == pi && pi + 1 < NR && a[i] ~ /^[>!:][ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?\t$/) {
       t = substr(a[i], 2)
       sub(/^[ 	]*\342\206\221[ 	]+/, "", t)
-      sub(/[ 	]+more[ 	]+lines?[ 	]*$/, "", t)
+      sub(/[ 	]+more[ 	]+lines?\t$/, "", t)
       folded += (t + 0)
     } else if (i > pi && a[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
       t = a[i]

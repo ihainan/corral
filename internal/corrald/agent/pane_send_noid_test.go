@@ -513,6 +513,7 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 		{"approval_opened", "Run this command?\n› 1. Allow once\n  2. Deny\nEnter confirm · Esc cancel\n", 5},
 		{"subagent_view_opened", "Read-only trajectory view — use /bots to return\n● Subagent output\n", exitCheckFailedTyped},
 		{"picker_opened", "Quota limit reached\n> 1. Switch model\n  2. Dismiss\nEsc to close\n", exitCheckFailedTyped},
+		{"model_picker_opened", "Select model...\n> 1. Gemini Carbon\n  2. Gemini Neon\n↑/↓ Navigate · Enter Select · Esc to close\n", exitCheckFailedTyped},
 	}
 	for _, tc := range postPasteBad {
 		for _, lenSpec := range []string{"5", "5!"} {
@@ -682,6 +683,44 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 		res := runSend("abox:"+vimDig, "keys", []string{"agy_clear_draft"}, "")
 		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "esc" {
 			t.Fatalf("P0-8 explicit Vim NORMAL clear = (exit=%d, keys=%v, text=%q), want exit 0 + esc + ggdG", res.Exit, sentKeys, sentText)
+		}
+	})
+
+	// --- R1 P1 counterexample: literal non-grey "> ↑ 2 more lines\n  tail" digest MUST NOT match SGR-90 grey inline fold ---
+	t.Run("R1_P1_literal_digest_rejected_on_grey_inline_fold", func(t *testing.T) {
+		litScr := r40 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  tail\n" + r40 + "\n? for shortcuts\n"
+		greyScr := r40 + "\n\x1b[94m>\x1b[39m \x1b[90m↑ 2 more lines\x1b[39m\n  tail\n" + r40 + "\n? for shortcuts\n"
+		litDig, okLit := agyBoxDigestWithCols(litScr, 40)
+		greyDig, okGrey := agyBoxDigestWithCols(greyScr, 40)
+		if !okLit || !okGrey || litDig == greyDig {
+			t.Fatalf("P1 digests must both succeed and differ: okLit=%v okGrey=%v lit=%s grey=%s", okLit, okGrey, litDig, greyDig)
+		}
+		curScreen = greyScr
+		onSendKeys = nil
+		onSendText = nil
+		res := runSend("abox:"+litDig, "keys", []string{"agy_clear_draft"}, "")
+		if res.Exit != 10 || len(sentText) != 0 || len(sentKeys) != 0 {
+			t.Fatalf("R1 P1 literal digest on grey inline fold = (exit=%d, reason=%q, text=%q, keys=%v), want exit 10 + 0 delete keys", res.Exit, res.Reason, sentText, sentKeys)
+		}
+	})
+
+	// --- R1 P2-1 counterexample: literal non-grey "> ↑ 2 more lines\n  tail" in Vim NORMAL mode MUST allow stage-2 clear ---
+	t.Run("R1_P2_1_literal_arrow_vim_normal_clears_stage2", func(t *testing.T) {
+		vimLitScr := r40 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  tail\n" + r40 + "\n-- NORMAL --   auto · Gemini\n"
+		vimLitDig, ok := agyBoxDigestWithCols(vimLitScr, 40)
+		if !ok {
+			t.Fatal("failed to compute vimLitDig")
+		}
+		curScreen = vimLitScr
+		onSendKeys = nil
+		onSendText = func(s string) {
+			if s == "ggdG" {
+				curScreen = idleEmpty
+			}
+		}
+		res := runSend("abox:"+vimLitDig, "keys", []string{"agy_clear_draft"}, "")
+		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "esc" {
+			t.Fatalf("R1 P2-1 literal arrow Vim NORMAL clear = (exit=%d, reason=%q, keys=%v, text=%q), want exit 0 + esc + ggdG", res.Exit, res.Reason, sentKeys, sentText)
 		}
 	})
 

@@ -2258,6 +2258,73 @@ while True:
 		mu.Unlock()
 	}, "amode", "keys", []string{"enter"}, "", 11)
 
+	// R1 P1 counterexample: literal non-grey "> ↑ 2 more lines\n  tail" digest MUST
+	// be rejected with exit 10 and 0 delete keys when screen transitions to SGR-90 grey inline fold.
+	litArrowScr := r48 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  tail\n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	greyArrowScr := r48 + "\n\x1b[94m>\x1b[39m \x1b[90m↑ 2 more lines\x1b[39m\n  tail\n" + r48 + "\n? for shortcuts   auto · Gemini 4 Neon · high\n"
+	dLitArrow, okLitArrow := agyBoxDigestWithCols([]byte(litArrowScr), 48)
+	if !okLitArrow {
+		t.Fatal("dLitArrow failed")
+	}
+	runPair("agy_r1_p1_literal_digest_refused_on_grey_inline_fold_10", func() {
+		mu.Lock()
+		screen, nextScr, simMode = greyArrowScr, emptyScr, "default_clear"
+		mu.Unlock()
+	}, "abox:"+dLitArrow, "keys", []string{"agy_clear_draft"}, "", 10)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_text" || r.Method == "pane.send_keys" {
+			mu.Unlock()
+			t.Fatalf("R1 P1 must send 0 delete keys on grey inline fold mismatch, got %+v", recorded)
+		}
+	}
+	mu.Unlock()
+
+	// R1 P2-1 counterexample: literal non-grey "> ↑ 2 more lines\n  tail" in Vim
+	// NORMAL mode MUST allow stage-2 Esc + ggdG clear (exit 0) on BOTH SSH and corrald.
+	vimLitArrowScr := r48 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  tail\n" + r48 + "\n-- NORMAL --   auto · Gemini 4 Neon · high\n"
+	dVimLitArrow, okVimLitArrow := agyBoxDigestWithCols([]byte(vimLitArrowScr), 48)
+	if !okVimLitArrow {
+		t.Fatal("dVimLitArrow failed")
+	}
+	runPair("agy_r1_p2_1_literal_arrow_vim_normal_stage2_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = vimLitArrowScr, emptyScr, "vim_clear"
+		mu.Unlock()
+	}, "abox:"+dVimLitArrow, "keys", []string{"agy_clear_draft"}, "", 0)
+
+	// R1 P2-2 counterexample: post-paste model picker MUST return exit 27 (0 Enter keys)
+	// and post-paste approval prompt MUST return exit 5 (0 Enter keys) on BOTH SSH and corrald.
+	modelPickerScr := "Select model...\n> 1. Gemini Carbon\n  2. Gemini Neon\n↑/↓ Navigate · Enter Select · Esc to close\n"
+	approvalPromptScr := "Run this command?\n› 1. Allow once\n  2. Deny\nEnter confirm · Esc cancel\n"
+	runPair("agy_r1_p2_2_post_paste_picker_27", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, modelPickerScr, "bang_flip"
+		mu.Unlock()
+	}, "afree:"+dEmpty, "5", nil, "hello", exitCheckFailedTyped)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			mu.Unlock()
+			t.Fatalf("R1 P2-2 post-paste model picker must send 0 Enter keys, got %+v", recorded)
+		}
+	}
+	mu.Unlock()
+
+	runPair("agy_r1_p2_2_post_paste_approval_5", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, approvalPromptScr, "bang_flip"
+		mu.Unlock()
+	}, "afree:"+dEmpty, "5", nil, "hello", 5)
+	mu.Lock()
+	for _, r := range recorded {
+		if r.Method == "pane.send_keys" {
+			mu.Unlock()
+			t.Fatalf("R1 P2-2 post-paste approval prompt must send 0 Enter keys, got %+v", recorded)
+		}
+	}
+	mu.Unlock()
+
 	runPair("agy_amode_shift_tab_allowed_on_bang_0", func() {
 		mu.Lock()
 		screen, nextScr, simMode = flippedBangScr, "", ""
