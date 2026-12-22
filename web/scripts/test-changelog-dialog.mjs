@@ -337,6 +337,102 @@ try {
     overlaySrc.includes('details > summary:first-of-type:not([tabindex="-1"])'),
     'ConvoOverlayPanel FOCUSABLE selector must include details > summary:first-of-type:not([tabindex="-1"])',
   )
+  assert.ok(
+    overlaySrc.includes('isHiddenInClosedDetails'),
+    'ConvoOverlayPanel must filter out descendants hidden inside closed <details>',
+  )
+  assert.ok(
+    (uiSrc.match(/!isHiddenInClosedDetails\(el\)/g) ?? []).length >= 3,
+    'useFocusTrap, Alert, and ToastProvider restoreOutside in ui.tsx must guard with !isHiddenInClosedDetails(el)',
+  )
+
+  // 5b. isHiddenInClosedDetails accurately filters collapsed <details> descendants including nested <details>.
+  {
+    const mkEl = (tag, attrs = {}, children = []) => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        parentElement: null,
+        children: [],
+        hasAttribute: (name) => Object.prototype.hasOwnProperty.call(attrs, name) && attrs[name] !== false && attrs[name] !== null,
+      }
+      for (const child of children) {
+        child.parentElement = el
+        el.children.push(child)
+      }
+      return el
+    }
+
+    // (a) Top-level closed <details>: first direct <summary> is focusable; second <summary> and body controls are hidden.
+    {
+      const summaryBtn = mkEl('button')
+      const summary1 = mkEl('summary', {}, [summaryBtn])
+      const summary2 = mkEl('summary')
+      const bodyBtn = mkEl('button')
+      const bodyLink = mkEl('a', { href: '#x' })
+      const bodyWrap = mkEl('div', {}, [bodyBtn, bodyLink])
+      mkEl('details', {}, [mkEl('p'), summary1, summary2, bodyWrap])
+
+      assert.equal(uiMod.isHiddenInClosedDetails(summary1), false, 'first direct summary of closed details is focusable')
+      assert.equal(uiMod.isHiddenInClosedDetails(summaryBtn), false, 'control inside first direct summary of closed details is focusable')
+      assert.equal(uiMod.isHiddenInClosedDetails(summary2), true, 'second summary of closed details is hidden')
+      assert.equal(uiMod.isHiddenInClosedDetails(bodyBtn), true, 'body button of closed details is hidden')
+      assert.equal(uiMod.isHiddenInClosedDetails(bodyLink), true, 'body link of closed details is hidden')
+    }
+
+    // (b) Closed outer <details> containing nested <details> (both closed and open): all nested summaries & controls are hidden.
+    {
+      const outerSummary = mkEl('summary')
+      const innerClosedSummary = mkEl('summary')
+      const innerClosedBtn = mkEl('button')
+      const innerClosedDetails = mkEl('details', {}, [innerClosedSummary, innerClosedBtn])
+
+      const innerOpenSummary = mkEl('summary')
+      const innerOpenBtn = mkEl('button')
+      const innerOpenDetails = mkEl('details', { open: '' }, [innerOpenSummary, innerOpenBtn])
+
+      mkEl('details', {}, [outerSummary, innerClosedDetails, innerOpenDetails])
+
+      assert.equal(uiMod.isHiddenInClosedDetails(outerSummary), false, 'outer closed details summary stays focusable')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerClosedSummary), true, 'nested closed details summary inside closed outer details is hidden')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerClosedBtn), true, 'nested closed details body control inside closed outer details is hidden')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerOpenSummary), true, 'nested open details summary inside closed outer details is hidden')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerOpenBtn), true, 'nested open details body control inside closed outer details is hidden')
+    }
+
+    // (c) Open outer <details open> containing a closed nested <details>: outer & nested first summary are focusable; nested body is hidden.
+    {
+      const outerSummary = mkEl('summary')
+      const innerSummary1 = mkEl('summary')
+      const innerSummary2 = mkEl('summary')
+      const innerBodyBtn = mkEl('button')
+      const innerBodyLink = mkEl('a', { href: '#nested' })
+      const innerDetails = mkEl('details', {}, [innerSummary1, innerSummary2, innerBodyBtn, innerBodyLink])
+
+      mkEl('details', { open: '' }, [outerSummary, innerDetails])
+
+      assert.equal(uiMod.isHiddenInClosedDetails(outerSummary), false, 'open outer summary is focusable')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerSummary1), false, 'closed nested first summary inside open outer details is focusable')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerSummary2), true, 'closed nested second summary inside open outer details is hidden')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerBodyBtn), true, 'closed nested body button is hidden')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerBodyLink), true, 'closed nested body link is hidden')
+    }
+
+    // (d) Open outer <details open> containing an open nested <details open>: all summaries & body controls are focusable.
+    {
+      const outerSummary = mkEl('summary')
+      const innerSummary = mkEl('summary')
+      const innerBodyBtn = mkEl('button')
+      const innerBodyLink = mkEl('a', { href: '#open-nested' })
+      const innerDetails = mkEl('details', { open: '' }, [innerSummary, innerBodyBtn, innerBodyLink])
+
+      mkEl('details', { open: '' }, [outerSummary, innerDetails])
+
+      assert.equal(uiMod.isHiddenInClosedDetails(outerSummary), false, 'open outer summary is focusable')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerSummary), false, 'open nested summary is focusable')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerBodyBtn), false, 'open nested body button is focusable')
+      assert.equal(uiMod.isHiddenInClosedDetails(innerBodyLink), false, 'open nested body link is focusable')
+    }
+  }
 
   // 6. UpdateNotice hides sticky update toast while ChangelogDialog is open and restores it on close.
   {

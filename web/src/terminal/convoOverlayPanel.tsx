@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useId, useRef, type MutableRefObject, type ReactNode } from 'react'
 import { X } from 'lucide-react'
-import { useMedia } from '../components/ui'
+import { isHiddenInClosedDetails, useMedia } from '../components/ui'
 import { t } from '../i18n'
 
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], details > summary:first-of-type:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])'
 
 function isShown(el: Element): boolean {
+  if (isHiddenInClosedDetails(el)) return false
   const r = el.getBoundingClientRect()
   return r.width > 0 && r.height > 0
 }

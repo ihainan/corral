@@ -46,10 +46,27 @@ export function leaveField() {
   const a = document.activeElement
   if (isCoarse() && !lastWasKey && isTextEntry(a)) (a as HTMLElement).blur()
 }
+export function isHiddenInClosedDetails(el: Element): boolean {
+  let cur: Element | null = el
+  while (cur) {
+    const parent: Element | null = cur.parentElement
+    if (!parent) break
+    if (parent.tagName?.toUpperCase() === 'DETAILS' && !parent.hasAttribute('open')) {
+      const firstSummary = Array.from(parent.children ?? []).find(
+        (c) => c.tagName?.toUpperCase() === 'SUMMARY',
+      )
+      if (cur !== firstSummary) return true
+    }
+    cur = parent
+  }
+  return false
+}
+
 function isFocusableVisible(el: HTMLElement | null): el is HTMLElement {
   if (!el || !el.isConnected) return false
   if ((el as HTMLButtonElement).disabled) return false
   if (typeof el.closest === 'function' && el.closest('[inert], .inactive, [hidden]')) return false
+  if (isHiddenInClosedDetails(el)) return false
   const boxEl = el.classList?.contains('xterm-helper-textarea') ? el.closest<HTMLElement>('.xterm') : el
   if (!boxEl || !boxEl.isConnected) return false
   if (typeof getComputedStyle === 'function') {
@@ -174,7 +191,7 @@ export function useFocusTrap<T extends HTMLElement>(
     const focusables = () =>
       [
         ...(root?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []),
-      ].filter((el) => el.offsetParent !== null || el === document.activeElement)
+      ].filter((el) => !isHiddenInClosedDetails(el) && (el.offsetParent !== null || el === document.activeElement))
     // Fields marked data-touch-nofocus (or dialogs marked with it on their root)
     // skip auto-focusing text inputs on touch screens, where focusing them would
     // pop the soft keyboard over the content.
@@ -542,7 +559,7 @@ export function Alert(props: {
     const focusables = () =>
       [
         ...(root?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []),
-      ].filter((el) => el.offsetParent !== null || el === document.activeElement)
+      ].filter((el) => !isHiddenInClosedDetails(el) && (el.offsetParent !== null || el === document.activeElement))
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
       if (e.key === 'Escape') {
@@ -1838,7 +1855,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         )
         for (const el of candidates) {
           if (root && typeof root.contains === 'function' && root.contains(el)) continue
-          if (isFocusableVisible(el)) return el
+          if (!isHiddenInClosedDetails(el) && isFocusableVisible(el)) return el
         }
         return null
       })
