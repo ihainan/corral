@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -720,7 +721,7 @@ func TestAgyQuotaCommandHostMarkerAndLoginChecks(t *testing.T) {
 
 	// Install fake agy binary.
 	fakeAgy := filepath.Join(bin, "agy")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\nif [ \"$1\" = \"usage\" ] || [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
 	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -768,7 +769,7 @@ func TestAgyQuotaCommandHostMarkerAndLoginChecks(t *testing.T) {
 	}
 
 	// 5. Backdate marker past 15 minutes and test /credits failure tolerance.
-	failCreditsScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelse\n  exit 1\nfi\n"
+	failCreditsScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\nif [ \"$1\" = \"usage\" ] || [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelse\n  exit 1\nfi\n"
 	if err := os.WriteFile(fakeAgy, []byte(failCreditsScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -820,7 +821,7 @@ func TestAgyQuotaCommandParallelAndCleanupOnFailure(t *testing.T) {
 		t.Helper()
 		entries, _ := os.ReadDir(corralCache)
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "agy-usage.") || strings.HasPrefix(e.Name(), "agy-credits.") {
+			if strings.HasPrefix(e.Name(), "agy-usage.") || strings.HasPrefix(e.Name(), "agy-credits.") || strings.HasPrefix(e.Name(), "agy-err.") {
 				t.Fatalf("%s: leftover temp file %q in %s", label, e.Name(), corralCache)
 			}
 		}
@@ -833,7 +834,7 @@ func TestAgyQuotaCommandParallelAndCleanupOnFailure(t *testing.T) {
 	//    leaves "serial" behind. (A <550ms bound on two 300ms calls failed under
 	//    load on the build server — 593ms, 12-10.)
 	meet := t.TempDir()
-	parallelScript := "#!/bin/sh\nn=$(printf '%s' \"$2\" | tr -d /)\n: > '" + meet + "'/started.$n\ni=0\nwhile [ ! -e '" + meet + "'/started.usage ] || [ ! -e '" + meet + "'/started.credits ]; do\n  i=$((i+1))\n  if [ $i -gt 200 ]; then : > '" + meet + "'/serial; exit 3; fi\n  sleep 0.05\ndone\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+	parallelScript := "#!/bin/sh\nif [ \"$1\" = \"usage\" ]; then n=usage; else n=$(printf '%s' \"$2\" | tr -d /); fi\n: > '" + meet + "'/started.$n\ni=0\nwhile [ ! -e '" + meet + "'/started.usage ] || [ ! -e '" + meet + "'/started.credits ]; do\n  i=$((i+1))\n  if [ $i -gt 200 ]; then : > '" + meet + "'/serial; exit 3; fi\n  sleep 0.05\ndone\nif [ \"$n\" = \"usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$n\" = \"credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
 	if err := os.WriteFile(fakeAgy, []byte(parallelScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -852,7 +853,7 @@ func TestAgyQuotaCommandParallelAndCleanupOnFailure(t *testing.T) {
 	_ = os.Remove(markerPath)
 
 	// 2. Non-zero /usage exit removes marker and temp files so host is not locked out.
-	failScript := "#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  exit 2\nelse\n  sleep 0.5\nfi\n"
+	failScript := "#!/bin/sh\nif [ \"$1\" = \"usage\" ] || [ \"$2\" = \"/usage\" ]; then\n  exit 2\nelse\n  sleep 0.5\nfi\n"
 	if err := os.WriteFile(fakeAgy, []byte(failScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -865,7 +866,7 @@ func TestAgyQuotaCommandParallelAndCleanupOnFailure(t *testing.T) {
 	assertNoTempFiles("non-zero usage")
 
 	// 3. Invalid /usage payload (missing "groups") removes marker and temp files.
-	badJSONScript := "#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then\n  printf 'not json\\n'\nfi\n"
+	badJSONScript := "#!/bin/sh\nif [ \"$1\" = \"usage\" ] || [ \"$2\" = \"/usage\" ]; then\n  printf 'not json\\n'\nfi\n"
 	if err := os.WriteFile(fakeAgy, []byte(badJSONScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1072,7 +1073,7 @@ func TestQuotaScriptsRefuseSymlinksAndUseMktemp(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nprintf 'ran\\n' >> "+claudeLog+"\n"), 0o755); err != nil {
 					t.Fatal(err)
 				}
-				agyScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + agyLog + "\nif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
+				agyScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + agyLog + "\nif [ \"$1\" = \"usage\" ] || [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\nelif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\nfi\n"
 				if err := os.WriteFile(filepath.Join(bin, "agy"), []byte(agyScript), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -1309,7 +1310,7 @@ func TestQuotaScriptsRefuseSymlinksAndUseMktemp(t *testing.T) {
 				}
 				entries, _ := os.ReadDir(filepath.Join(home, ".cache", "corral"))
 				for _, e := range entries {
-					if strings.HasPrefix(e.Name(), "agy-usage.") || strings.HasPrefix(e.Name(), "agy-credits.") {
+					if strings.HasPrefix(e.Name(), "agy-usage.") || strings.HasPrefix(e.Name(), "agy-credits.") || strings.HasPrefix(e.Name(), "agy-err.") {
 						t.Fatalf("leftover mktemp file under %s: %s", sh.name, e.Name())
 					}
 				}
@@ -1337,4 +1338,339 @@ func TestQuotaScriptsRefuseSymlinksAndUseMktemp(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAgyQuotaCommandUsageFallbackAutoUpdateAndProcessTreeCleanup(t *testing.T) {
+	cmdStr := agyQuotaCommand()
+	for _, want := range []string{
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"agy usage --output-format json",
+		"agy -p /usage --output-format json",
+		"kill_tree",
+	} {
+		if !strings.Contains(cmdStr, want) {
+			t.Fatalf("agyQuotaCommand missing %q:\n%s", want, cmdStr)
+		}
+	}
+
+	usageJSON := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.6,"reset_time":"2026-12-22T17:00:00Z"}]}]}}}`
+	creditsJSON := `{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":1200,"plan_name":"Google AI Ultra"}}}`
+	now := time.Now()
+
+	newHome := func(t *testing.T) (home, fakeAgy, markerPath, corralCache, logFile string) {
+		t.Helper()
+		home = t.TempDir()
+		bin := filepath.Join(home, ".local", "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fakeAgy = filepath.Join(bin, "agy")
+		corralCache = filepath.Join(home, ".cache", "corral")
+		markerPath = filepath.Join(corralCache, "agy-usage-asked")
+		logFile = filepath.Join(home, "agy.log")
+		return home, fakeAgy, markerPath, corralCache, logFile
+	}
+
+	assertNoTempFiles := func(t *testing.T, corralCache string) {
+		t.Helper()
+		entries, _ := os.ReadDir(corralCache)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "agy-usage.") || strings.HasPrefix(e.Name(), "agy-credits.") || strings.HasPrefix(e.Name(), "agy-err.") {
+				t.Fatalf("leftover temp file %q in %s", e.Name(), corralCache)
+			}
+		}
+	}
+
+	// 1. Modern agy (>= 1.5.22): `agy usage --output-format json` succeeds directly
+	//    without calling `-p /usage`, with AGY_CLI_DISABLE_AUTO_UPDATE=true set.
+	t.Run("modern_usage_direct_success", func(t *testing.T) {
+		home, fakeAgy, markerPath, corralCache, logFile := newHome(t)
+		script := "#!/bin/sh\nprintf 'auto=%s args=%s\\n' \"$AGY_CLI_DISABLE_AUTO_UPDATE\" \"$*\" >> " + logFile + "\n" +
+			"if [ \"$1\" = \"usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\n" +
+			"elif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\n" +
+			"else\n  exit 99\nfi\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("sh", "-c", cmdStr)
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("modern usage run failed: %v", err)
+		}
+		q, ok := quotaOfAgyUsage(out, now)
+		if !ok || !q.Known || q.Plan != "Google AI Ultra" || len(q.Groups) != 1 {
+			t.Fatalf("unexpected parsed quota: ok=%v q=%+v out=%q", ok, q, out)
+		}
+		logBytes, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 agy calls (usage + credits), got %d: %q", len(lines), string(logBytes))
+		}
+		var sawUsage, sawCredits bool
+		for _, line := range lines {
+			if !strings.HasPrefix(line, "auto=true ") {
+				t.Fatalf("missing AGY_CLI_DISABLE_AUTO_UPDATE=true in call %q", line)
+			}
+			if line == "auto=true args=usage --output-format json" {
+				sawUsage = true
+			}
+			if line == "auto=true args=-p /credits --output-format json" {
+				sawCredits = true
+			}
+		}
+		if !sawUsage || !sawCredits {
+			t.Fatalf("unexpected agy calls: %q", string(logBytes))
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("expected marker after success: %v", err)
+		}
+		assertNoTempFiles(t, corralCache)
+	})
+
+	// 2. Legacy agy: `agy usage` writes an unknown-subcommand error to stderr
+	//    (and partial stdout) and exits 2 -> seamlessly truncates temp file and
+	//    falls back to `agy -p /usage` with clean output.
+	t.Run("legacy_fallback_on_nonzero_clean_output", func(t *testing.T) {
+		home, fakeAgy, markerPath, corralCache, logFile := newHome(t)
+		script := "#!/bin/sh\nprintf 'auto=%s args=%s\\n' \"$AGY_CLI_DISABLE_AUTO_UPDATE\" \"$*\" >> " + logFile + "\n" +
+			"if [ \"$1\" = \"usage\" ]; then\n  printf '{\"partial\":'\n  printf 'Error: unexpected argument \"usage\".\\n' >&2\n  exit 2\n" +
+			"elif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\n" +
+			"elif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\n" +
+			"fi\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("sh", "-c", cmdStr)
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("legacy fallback run failed: %v", err)
+		}
+		if bytes.Contains(out, []byte("unexpected argument")) || bytes.Contains(out, []byte("partial")) || bytes.IndexByte(out, 0) >= 0 {
+			t.Fatalf("dirty prefix leaked into fallback output: %q", out)
+		}
+		if !bytes.HasPrefix(out, []byte(usageJSON)) {
+			t.Fatalf("fallback output does not start cleanly with usage JSON: %q", out)
+		}
+		q, ok := quotaOfAgyUsage(out, now)
+		if !ok || !q.Known || q.Plan != "Google AI Ultra" {
+			t.Fatalf("fallback parse failed: ok=%v q=%+v out=%q", ok, q, out)
+		}
+		logBytes, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(logBytes), "auto=true args=usage --output-format json") ||
+			!strings.Contains(string(logBytes), "auto=true args=-p /usage --output-format json") ||
+			!strings.Contains(string(logBytes), "auto=true args=-p /credits --output-format json") {
+			t.Fatalf("expected usage -> -p /usage fallback + credits calls, got %q", string(logBytes))
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("expected marker after fallback success: %v", err)
+		}
+		assertNoTempFiles(t, corralCache)
+	})
+
+	// 2a. Auth or runtime failure on modern `agy usage` must NOT fall back to
+	//     `agy -p /usage` (preserving silent-auth boundaries) and must remove
+	//     the marker and temp files.
+	t.Run("no_fallback_on_auth_or_runtime_error", func(t *testing.T) {
+		home, fakeAgy, markerPath, corralCache, logFile := newHome(t)
+		script := "#!/bin/sh\nprintf 'auto=%s args=%s\\n' \"$AGY_CLI_DISABLE_AUTO_UPDATE\" \"$*\" >> " + logFile + "\n" +
+			"if [ \"$1\" = \"usage\" ]; then\n  printf 'Error: authentication expired\\n' >&2\n  exit 1\n" +
+			"elif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\n" +
+			"elif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\n" +
+			"fi\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("sh", "-c", cmdStr)
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		_, err := c.Output()
+		if err == nil {
+			t.Fatal("expected failure when `agy usage` fails with auth error")
+		}
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+			t.Fatalf("expected exit code 1, got %v", err)
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("marker must be deleted when `agy usage` fails with auth error")
+		}
+		logBytes, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(logBytes), "-p /usage") {
+			t.Fatalf("auth/runtime error must NOT fall back to `agy -p /usage`, got log:\n%s", string(logBytes))
+		}
+		assertNoTempFiles(t, corralCache)
+	})
+
+	// 2b. `agy usage` exits 0 without `"groups"` -> also falls back cleanly.
+	t.Run("fallback_when_usage_lacks_groups", func(t *testing.T) {
+		home, fakeAgy, _, corralCache, _ := newHome(t)
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"usage\" ]; then\n  printf '{\"status\":\"ERROR\",\"message\":\"unsupported\"}\\n'\n  exit 0\n" +
+			"elif [ \"$2\" = \"/usage\" ]; then\n  printf '%s\\n' '" + usageJSON + "'\n" +
+			"elif [ \"$2\" = \"/credits\" ]; then\n  printf '%s\\n' '" + creditsJSON + "'\n" +
+			"fi\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("sh", "-c", cmdStr)
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("missing-groups fallback failed: %v", err)
+		}
+		if bytes.Contains(out, []byte("unsupported")) || !bytes.HasPrefix(out, []byte(usageJSON)) {
+			t.Fatalf("dirty prefix leaked on missing-groups fallback: %q", out)
+		}
+		if q, ok := quotaOfAgyUsage(out, now); !ok || !q.Known || q.Plan != "Google AI Ultra" {
+			t.Fatalf("missing-groups fallback parse failed: ok=%v q=%+v", ok, q)
+		}
+		assertNoTempFiles(t, corralCache)
+	})
+
+	// 3. Both `agy usage` and fallback `agy -p /usage` fail -> deletes marker and temp files.
+	t.Run("both_fail_removes_marker", func(t *testing.T) {
+		home, fakeAgy, markerPath, corralCache, _ := newHome(t)
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"usage\" ]; then\n  printf 'Error: unexpected argument \"usage\".\\n' >&2\n  exit 2\n" +
+			"elif [ \"$2\" = \"/usage\" ]; then\n  printf 'auth failed\\n'\n  exit 3\n" +
+			"else\n  sleep 0.5\nfi\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command("sh", "-c", cmdStr)
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		_, err := c.Output()
+		if err == nil {
+			t.Fatal("expected failure when both usage and -p /usage fail")
+		}
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 3 {
+			t.Fatalf("expected fallback exit code 3, got %v", err)
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("marker must be deleted when both usage commands fail")
+		}
+		assertNoTempFiles(t, corralCache)
+	})
+
+	// 4. Descendant processes spawned by agy (simulating stdio MCP servers) are
+	//    cleaned up by kill_tree on SIGTERM without racing into fallback.
+	t.Run("cleanup_kills_descendant_process_tree", func(t *testing.T) {
+		home, fakeAgy, markerPath, corralCache, _ := newHome(t)
+		pidDir := t.TempDir()
+		fallbackFlag := filepath.Join(pidDir, "fallback-ran")
+		script := "#!/bin/sh\n" +
+			"if [ \"$2\" = \"/usage\" ]; then\n  : > '" + fallbackFlag + "'\n  exit 0\nfi\n" +
+			"if [ \"$1\" = \"usage\" ]; then tag=usage; else tag=credits; fi\n" +
+			"sleep 30 </dev/null >/dev/null 2>&1 &\n" +
+			"gc=$!\n" +
+			"printf '%s\\n' \"$gc\" > '" + pidDir + "'/$tag.pid.tmp\n" +
+			"mv '" + pidDir + "'/$tag.pid.tmp '" + pidDir + "'/$tag.pid\n" +
+			"exec sleep 30\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		c := exec.Command("sh", "-c", "exec "+cmdStr)
+		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+
+		readPID := func(name string) (int, bool) {
+			b, err := os.ReadFile(filepath.Join(pidDir, name))
+			if err != nil {
+				return 0, false
+			}
+			p, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			if err != nil || p <= 0 {
+				return 0, false
+			}
+			return p, true
+		}
+
+		var usageGC, creditsGC int
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			uPID, uOK := readPID("usage.pid")
+			cPID, cOK := readPID("credits.pid")
+			if uOK && cOK {
+				usageGC, creditsGC = uPID, cPID
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if usageGC == 0 || creditsGC == 0 {
+			_ = c.Process.Kill()
+			_ = c.Wait()
+			t.Fatalf("grandchild PIDs did not appear in time (usage=%d credits=%d)", usageGC, creditsGC)
+		}
+		t.Cleanup(func() {
+			_ = syscall.Kill(usageGC, syscall.SIGKILL)
+			_ = syscall.Kill(creditsGC, syscall.SIGKILL)
+		})
+
+		if err := syscall.Kill(usageGC, 0); err != nil {
+			t.Fatalf("usage grandchild %d not alive before SIGTERM: %v", usageGC, err)
+		}
+		if err := syscall.Kill(creditsGC, 0); err != nil {
+			t.Fatalf("credits grandchild %d not alive before SIGTERM: %v", creditsGC, err)
+		}
+
+		_ = c.Process.Signal(syscall.SIGTERM)
+		_ = c.Wait()
+
+		isDead := func(pid int) bool {
+			if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+				return true
+			}
+			// In container/sandbox PID namespaces PID 1 may not reap reparented
+			// children immediately, leaving terminated processes as zombies (Z/X).
+			b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+			if err != nil {
+				return false
+			}
+			if idx := bytes.LastIndexByte(b, ')'); idx >= 0 {
+				rest := bytes.TrimSpace(b[idx+1:])
+				if len(rest) > 0 && (rest[0] == 'Z' || rest[0] == 'X') {
+					return true
+				}
+			}
+			return false
+		}
+		waitDead := func(pid int, label string) {
+			t.Helper()
+			end := time.Now().Add(1500 * time.Millisecond)
+			for time.Now().Before(end) {
+				if isDead(pid) {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Fatalf("%s grandchild PID %d survived cleanup after SIGTERM", label, pid)
+		}
+		waitDead(usageGC, "usage")
+		waitDead(creditsGC, "credits")
+
+		if _, err := os.Stat(fallbackFlag); err == nil {
+			t.Fatalf("p1 raced into fallback `agy -p /usage` after SIGTERM")
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("marker must be deleted after SIGTERM")
+		}
+		assertNoTempFiles(t, corralCache)
+	})
 }

@@ -178,7 +178,7 @@ function makeHarness({ hidden = false, nowMs = 1_000_000 } = {}) {
 }
 
 // 4. Context popover QuotaPart keeps original 680649a polling behavior, while Dock & SessionCard use passive mode
-// and QuotaChip reads Antigravity cached-only so keeping an agy pane open never runs `agy -p`.
+// and QuotaChip gates Antigravity live refresh behind watched visibility/focus + 15-min freshness rules.
 assert.match(
   convoSrc,
   /function QuotaPart\(\{ sid, session, agent \}: \{ sid: string; session: string; agent\?: 'agy' \}\) \{[\s\S]*?useRedraw\(30000\)[\s\S]*?const timer = setInterval\(\(\) => look\(false\), QUOTA_EVERY\)/,
@@ -186,8 +186,23 @@ assert.match(
 )
 assert.match(
   convoSrc,
-  /askQuota\(of\.sid, of\.session, key, of\.agent, of\.agent === 'agy'\)/,
-  'QuotaChip must pass cachedOnly=true for agy so idle open panes never trigger agy -p',
+  /shouldTriggerWatchedAgyLiveRefresh\(\{[\s\S]*?visible:\s*!document\.hidden,[\s\S]*?focused,[\s\S]*?lastLiveAskedAtMs:\s*agyWatchedLiveAskedAt\.get\(hostScopeKey\)/,
+  'QuotaChip must gate agy live refresh on watched visibility/focus and per-host 15-min throttle',
+)
+assert.match(
+  convoSrc,
+  /askQuota\(of\.sid, of\.session, key, 'agy', true\)/,
+  'QuotaChip must read cached gateway snapshot first for agy',
+)
+assert.match(
+  convoSrc,
+  /window\.addEventListener\('focus', look\)[\s\S]*?window\.removeEventListener\('focus', look\)/,
+  'QuotaChip must listen and clean up window focus events to refresh immediately on return',
+)
+assert.match(
+  convoSrc,
+  /isExpired\s*\?\s*t\(kind === 'five_hour' \? 'wb\.quotaResetFiveHour' : 'wb\.quotaResetWeekly'\)/,
+  'QuotaChip must display honest reset copy instead of fabricating 0% for expired windows',
 )
 assert.match(
   convoSrc,

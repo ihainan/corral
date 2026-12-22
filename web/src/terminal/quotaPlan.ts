@@ -44,6 +44,49 @@ export interface SyncedQuota {
   groups?: SyncedQuotaGroup[]
 }
 
+export const AGY_WATCHED_LIVE_EVERY_MS = 15 * 60_000
+
+function isQuotaWindowExpiredSinceCapture(w: QuotaWindowLike | undefined, fallbackUpdatedAt: number, nowSec: number): boolean {
+  if (!w || !Number.isFinite(w.resets_at) || w.resets_at <= 0 || w.resets_at > nowSec) return false
+  const capturedAt = typeof w.at === 'number' && Number.isFinite(w.at) && w.at > 0 ? w.at : fallbackUpdatedAt
+  return capturedAt < w.resets_at
+}
+
+export function isAgyQuotaSnapshotStaleForWatchedRefresh(
+  q: SyncedQuota | undefined,
+  nowSec: number,
+  maxAgeSec = 15 * 60,
+): boolean {
+  if (!q || !q.known) return true
+  const updatedAt = typeof q.updated_at === 'number' && Number.isFinite(q.updated_at) && q.updated_at > 0 ? q.updated_at : 0
+  if (updatedAt <= 0 || nowSec - updatedAt >= maxAgeSec) return true
+  if (isQuotaWindowExpiredSinceCapture(q.five_hour, updatedAt, nowSec)) return true
+  if (isQuotaWindowExpiredSinceCapture(q.weekly, updatedAt, nowSec)) return true
+  if (Array.isArray(q.groups)) {
+    for (const g of q.groups) {
+      if (isQuotaWindowExpiredSinceCapture(g.five_hour, updatedAt, nowSec)) return true
+      if (isQuotaWindowExpiredSinceCapture(g.weekly, updatedAt, nowSec)) return true
+    }
+  }
+  return false
+}
+
+export function shouldTriggerWatchedAgyLiveRefresh(opts: {
+  visible: boolean
+  focused: boolean
+  nowMs: number
+  lastLiveAskedAtMs: number
+  q?: SyncedQuota
+  minIntervalMs?: number
+}): boolean {
+  if (!opts.visible || !opts.focused) return false
+  const minIntervalMs = opts.minIntervalMs ?? AGY_WATCHED_LIVE_EVERY_MS
+  if (opts.lastLiveAskedAtMs > 0 && opts.nowMs - opts.lastLiveAskedAtMs < minIntervalMs) {
+    return false
+  }
+  return isAgyQuotaSnapshotStaleForWatchedRefresh(opts.q, opts.nowMs / 1000, minIntervalMs / 1000)
+}
+
 export type SyncQuotaProvider = 'agy' | 'claude'
 
 export interface SubscriptionQuotaSyncEvent {

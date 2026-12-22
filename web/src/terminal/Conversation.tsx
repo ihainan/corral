@@ -79,6 +79,7 @@ import { parseApiError, type ParsedApiError } from './apiError'
 import {
   buildSyncedQuotaEntry,
   clearLatestSyncedQuota,
+  emitSubscriptionQuotaSync,
   getLatestSyncedQuota,
   mergeQuotaSeen,
   onSubscriptionQuotaInvalidate,
@@ -88,6 +89,7 @@ import {
   quotaPlanLabel,
   quotaTitleText,
   shouldApplyQuotaSync,
+  shouldTriggerWatchedAgyLiveRefresh,
   type SubscriptionQuotaSyncEvent,
   type SyncQuotaProvider,
 } from './quotaPlan'
@@ -6994,7 +6996,18 @@ const quotaObservers = new Set<QuotaObserver>()
 // one answered late never stands over a later one.)
 const quotaAsked = new Map<string, Promise<QuotaSeen>>()
 const quotaInvalidatedFloorN = new Map<string, number>()
+const agyWatchedLiveAskedAt = new Map<string, number>()
 let quotaN = 0
+
+function agyHostScopeKey(sid: string, hostId?: number): string {
+  return hostId && hostId > 0 ? 'host:' + hostId : 'sid:' + sid
+}
+
+function noteAgyWatchedLiveAt(scopeKey: string, atMs: number) {
+  const prev = agyWatchedLiveAskedAt.get(scopeKey) ?? 0
+  if (atMs > prev) agyWatchedLiveAskedAt.set(scopeKey, atMs)
+  if (agyWatchedLiveAskedAt.size > 100) agyWatchedLiveAskedAt.delete(agyWatchedLiveAskedAt.keys().next().value!)
+}
 
 function applySyncedQuotaToKey(key: string, ev: SubscriptionQuotaSyncEvent): QuotaSeen | undefined {
   if (ev.provider !== 'agy') return quotaSeen.get(key)
@@ -7022,6 +7035,9 @@ function registerQuotaKeyMeta(key: string, meta: QuotaKeyMeta): QuotaSeen | unde
 
 onSubscriptionQuotaSync((ev) => {
   if (ev.provider !== 'agy') return
+  if (ev.host_id > 0 && ev.updated_at > 0) {
+    noteAgyWatchedLiveAt('host:' + ev.host_id, ev.updated_at * 1000)
+  }
   const keysToCheck = new Set<string>([...quotaSeen.keys(), ...quotaKeyMeta.keys()])
   for (const obs of quotaObservers) keysToCheck.add(obs.key)
   for (const key of keysToCheck) {
@@ -7100,9 +7116,13 @@ onAuthChange(() => {
   quotaSeen.clear()
   quotaKeyMeta.clear()
   quotaInvalidatedFloorN.clear()
+  agyWatchedLiveAskedAt.clear()
   clearLatestSyncedQuota()
 })
 function askQuota(sid: string, session: string, key: string, agent?: 'agy', cachedOnly = false): Promise<QuotaSeen> {
+  if (agent === 'agy' && !cachedOnly) {
+    noteAgyWatchedLiveAt(agyHostScopeKey(sid, quotaKeyMeta.get(key)?.hostId), Date.now())
+  }
   const reqKey = cachedOnly ? key + ' cached' : key
   const going = quotaAsked.get(reqKey)
   if (going) return going
@@ -7316,7 +7336,8 @@ const quotaTone = (used: number) => (used >= 95 ? ' is-danger' : used >= 80 ? ' 
 // coloured as their bars are. Read as the details read it, less often (a
 // read is the host's): what the details read meanwhile is taken. Not read
 // behind another tab. (A Codex's: as its log said it, nothing read; an agy's:
-// cached-only so keeping a pane open never triggers `agy -p`.)
+// reads gateway cache first, then triggers a watched live refresh at most once
+// per 15 min per host only while visible and window-focused.)
 const QUOTA_BAR_EVERY = 5 * 60000
 export function QuotaChip({ of }: { of: QuotaOf }) {
   useRedraw(30000)
@@ -7358,20 +7379,71 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
     const look = () => {
       if (document.hidden) return
       const was = quotaSeen.get(key)
-      if (was && Date.now() - was.at < QUOTA_BAR_EVERY) return setSeen(was) // (failed too: not asked again sooner)
-      // Antigravity status-bar chip reads cache only (never triggers `agy -p`).
-      void askQuota(of.sid, of.session, key, of.agent, of.agent === 'agy').then((v) => live && setSeen(v))
+      if (of.agent !== 'agy') {
+        if (was && Date.now() - was.at < QUOTA_BAR_EVERY) return setSeen(was) // (failed too: not asked again sooner)
+        void askQuota(of.sid, of.session, key, of.agent, false).then((v) => live && setSeen(v))
+        return
+      }
+      const curHostId = quotaKeyMeta.get(key)?.hostId ?? of.hostId
+      const hostScopeKey = agyHostScopeKey(of.sid, curHostId)
+      const maybeLiveRefresh = (v: QuotaSeen) => {
+        const curQ = v.q === 'failed' ? v.last : v.q.known ? v.q : undefined
+        const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true
+        const nowMs = Date.now()
+        if (
+          !shouldTriggerWatchedAgyLiveRefresh({
+            visible: !document.hidden,
+            focused,
+            nowMs,
+            lastLiveAskedAtMs: agyWatchedLiveAskedAt.get(hostScopeKey) ?? 0,
+            q: curQ,
+          })
+        ) {
+          return
+        }
+        noteAgyWatchedLiveAt(hostScopeKey, nowMs)
+        void askQuota(of.sid, of.session, key, 'agy', false).then((liveV) => {
+          if (live) setSeen(liveV)
+          if (
+            liveV.q !== 'failed' &&
+            liveV.q.known &&
+            !liveV.q.read_failed &&
+            liveV.q.updated_at &&
+            curHostId &&
+            curHostId > 0
+          ) {
+            emitSubscriptionQuotaSync({
+              provider: 'agy',
+              host_id: curHostId,
+              updated_at: liveV.q.updated_at,
+              quota: liveV.q,
+            })
+          }
+        })
+      }
+      if (!was || Date.now() - was.at >= QUOTA_BAR_EVERY) {
+        void askQuota(of.sid, of.session, key, 'agy', true).then((v) => {
+          if (!live) return
+          setSeen(v)
+          maybeLiveRefresh(v)
+        })
+      } else {
+        setSeen(was)
+        maybeLiveRefresh(was)
+      }
     }
     look()
     const timer = setInterval(look, QUOTA_EVERY)
     document.addEventListener('visibilitychange', look)
+    window.addEventListener('focus', look)
     return () => {
       live = false
       quotaObservers.delete(obs)
       clearInterval(timer)
       document.removeEventListener('visibilitychange', look)
+      window.removeEventListener('focus', look)
     }
-  }, [key]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [key, hostId]) // eslint-disable-line react-hooks/exhaustive-deps
   const failed = !codex && (seen?.q === 'failed' || (seen !== undefined && !!seen.q.read_failed))
   const rawQuota = !codex && seen ? (seen.q === 'failed' ? seen.last : seen.q.known ? seen.q : undefined) : undefined
   const shown = codex ? of.said : rawQuota
@@ -7408,14 +7480,17 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
   const at = failed ? (seen?.lastAt ?? 0) / 1000 : shown?.updated_at
   const lang = getLang()
   const winViews = wins.map(([name, kind, used, end, winAt, groupName]) => {
+    const isExpired = end > 0 && end <= now
     const winStale = failed || winAt <= 0 || isSubscriptionStale(winAt, now)
     const fc = subscriptionWindowForecast(kind, used, end, winAt, now, winStale)
-    const baseTone = used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
-    const tone = effectiveWindowTone(baseTone, fc)
-    const fcText = formatForecastSummary(fc, now, lang)
+    const baseTone = isExpired ? '' : used >= 95 ? 'danger' : used >= 80 ? 'warn' : ''
+    const tone = isExpired ? '' : effectiveWindowTone(baseTone, fc)
+    const fcText = isExpired ? null : formatForecastSummary(fc, now, lang)
     const pct = Math.round(used)
-    const usedText = t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: pct })
-    const resetText = end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
+    const usedText = isExpired
+      ? t(kind === 'five_hour' ? 'wb.quotaResetFiveHour' : 'wb.quotaResetWeekly')
+      : t(kind === 'five_hour' ? 'wb.quotaUsedFiveHour' : 'wb.quotaUsedWeekly', { n: pct })
+    const resetText = !isExpired && end > now ? t('wb.quotaResetsIn', { d: untilShort(end - now) }) : ''
     return { name, kind, used, pct, end, tone, fcText, usedText, resetText, groupName }
   })
   const agentProgram = codex ? 'codex' : 'agent' in of && of.agent === 'agy' ? 'antigravity' : 'claude'

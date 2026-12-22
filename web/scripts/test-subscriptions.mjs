@@ -46,6 +46,7 @@ const {
   providerDisplayName,
   providerIconProgram,
   subscriptionHostsSummary,
+  dedupedSubscriptionAccountLabel,
   subscriptionPrimaryHost,
   subscriptionRefreshButtonState,
   subscriptionSourceCopy,
@@ -1707,6 +1708,96 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
   assert.match(unfetchedOfflineClaudeHtml, /未获取/, 'unfetched card must render Not fetched badge')
   assert.match(unfetchedOfflineClaudeHtml, /连接 dev-box 后可刷新/, 'offline Claude card must say connect to refresh, not auto-update')
 
+  // Account label deduplication against host names (e.g. OpenCode account_label === "101" on host "101").
+  {
+    assert.equal(
+      dedupedSubscriptionAccountLabel({
+        provider: 'opencode',
+        account_label: '101',
+        host_name: '101',
+        hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+      }),
+      '',
+      'OpenCode account_label matching host name must be suppressed to avoid duplicate "101 · Auto · 101"',
+    )
+    assert.equal(
+      dedupedSubscriptionAccountLabel({
+        provider: 'opencode',
+        account_label: '  node-b  ',
+        host_name: 'node-a',
+        hosts: [
+          { host_id: 1, host_name: 'node-a', seen_at: curNowSec },
+          { host_id: 2, host_name: 'node-b', seen_at: curNowSec },
+        ],
+      }),
+      '',
+      'account_label matching any secondary host name must also be suppressed',
+    )
+    assert.equal(
+      dedupedSubscriptionAccountLabel({
+        provider: 'claude',
+        account_label: 'alice@example.com',
+        host_name: '101',
+        hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+      }),
+      'alice@example.com',
+      'distinct account_label must be preserved',
+    )
+    assert.equal(
+      dedupedSubscriptionAccountLabel({
+        provider: 'devin',
+        account_label: 'devin-org',
+        host_name: '101',
+        hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+      }),
+      '',
+      'Devin account_label must remain suppressed',
+    )
+
+    // SSR: OpenCode card with account_label="101" on host "101" must show "101" once in card header;
+    // Antigravity refreshing card must keep host name and avoid dual RefreshCw icons in subs-head-meta.
+    i18nMod.setLang('en')
+    const openCodeDupHtml = renderToStaticMarkup(
+      React.createElement(SubscriptionCard, {
+        item: makeItem('opencode', 'oc-101', {
+          plan: 'Go',
+          account_label: '101',
+          host_name: '101',
+          hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+          updated_at: curNowSec - 120,
+        }),
+        nowSec: curNowSec,
+        refreshing: false,
+        openingHost: false,
+        onRefresh: () => {},
+        onOpenHost: () => {},
+      }),
+    )
+    assert.doesNotMatch(openCodeDupHtml, /class="subs-account"/, 'OpenCode duplicate host label must not render .subs-account')
+    assert.match(openCodeDupHtml, /class="subs-host"[^>]*>101<\/span>/, 'OpenCode card must still show host name once')
+
+    const agyUpdatingHtml = renderToStaticMarkup(
+      React.createElement(SubscriptionCard, {
+        item: makeItem('agy', 'host:1', {
+          host_name: '101',
+          hosts: [{ host_id: 1, host_name: '101', seen_at: curNowSec }],
+          refreshing: true,
+          can_refresh: true,
+          updated_at: curNowSec - 3600,
+        }),
+        nowSec: curNowSec,
+        refreshing: false,
+        openingHost: false,
+        onRefresh: () => {},
+        onOpenHost: () => {},
+      }),
+    )
+    assert.match(agyUpdatingHtml, /class="subs-host"[^>]*>101<\/span>/, 'updating Antigravity card must keep host name visible')
+    assert.match(agyUpdatingHtml, /class="subs-updating-dot"/, 'updating Antigravity status must use pulse dot instead of second RefreshCw')
+    assert.doesNotMatch(agyUpdatingHtml, /subs-head-meta subs-updating[\s\S]*?<svg/, 'updating status badge must not duplicate spinner SVG')
+    i18nMod.setLang('zh-CN')
+  }
+
   // Helper checks for hidden subscriptions & signed_out error key.
   {
     const vis = makeItem('claude', 'vis-1', { updated_at: curNowSec - 10 })
@@ -2297,6 +2388,9 @@ for (const key of [
   'subs.offlineAutoUpdate',
   'subs.openHost',
   'subs.refreshFailed',
+  'subs.resetsInShort',
+  'wb.quotaResetFiveHour',
+  'wb.quotaResetWeekly',
 ]) {
   const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g')) ?? []
   assert.equal(matches.length, 2, `i18n key ${key} must exist in both zh-CN and en`)

@@ -20,6 +20,7 @@ import {
 } from '../paletteLogic'
 import {
   applyAuthoritativeHiddenItem,
+  dedupedSubscriptionAccountLabel,
   effectiveWindowTone,
   formatCooldownShort,
   formatCreditsAmount,
@@ -99,7 +100,7 @@ function WindowRow({
     detail = `${st.usedPct}%`
     fullTitle = t('subs.windowUsedStale', { n: st.usedPct })
   } else if (mode === 'countdown') {
-    detail = t('subs.windowCompactUsed', { n: st.usedPct, in: countdown })
+    detail = `${st.usedPct}%`
     fullTitle = resetAtText
       ? `${t('subs.windowUsed', { n: st.usedPct, in: countdown })} (${resetAtText})`
       : t('subs.windowUsed', { n: st.usedPct, in: countdown })
@@ -114,7 +115,15 @@ function WindowRow({
   return (
     <div className="subs-win">
       <div className="subs-win-row">
-        <span className="subs-win-name" title={label}>{label}</span>
+        <span className="subs-win-name" title={fullTitle}>
+          <span className="subs-win-title">{label}</span>
+          {mode === 'countdown' && countdown && (
+            <span className="subs-win-reset tnum">{t('subs.resetsInShort', { in: countdown })}</span>
+          )}
+        </span>
+        <span className={'subs-win-val tnum' + toneCls} title={fullTitle}>
+          {detail}
+        </span>
         <div className={'subs-bar' + toneCls} aria-hidden="true">
           <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : rawUsed}%` }} />
           {showProj && (
@@ -124,9 +133,6 @@ function WindowRow({
             />
           )}
         </div>
-        <span className={'subs-win-val tnum' + toneCls} title={fullTitle}>
-          {detail}
-        </span>
       </div>
       {secondaryNote && <div className="subs-win-note">{secondaryNote}</div>}
       {forecastText && (
@@ -167,7 +173,7 @@ function ScopedWindowRow({
     detail = `${st.usedPct}%`
     fullTitle = cap !== undefined ? t('subs.scopedUsedStale', { n: st.usedPct, cap }) : t('subs.windowUsedStale', { n: st.usedPct })
   } else if (mode === 'countdown') {
-    detail = t('subs.windowCompactUsed', { n: st.usedPct, in: countdown })
+    detail = `${st.usedPct}%`
     const base =
       cap !== undefined
         ? t('subs.scopedUsed', { n: st.usedPct, cap, in: countdown })
@@ -187,8 +193,15 @@ function ScopedWindowRow({
   return (
     <div className="subs-win is-scoped">
       <div className="subs-win-row">
-        <span className="subs-win-name" title={entry.name}>
-          {entry.name}
+        <span className="subs-win-name" title={fullTitle}>
+          <span className="subs-scoped-glyph" aria-hidden="true">↳</span>
+          <span className="subs-win-title">{entry.name}</span>
+          {mode === 'countdown' && countdown && (
+            <span className="subs-win-reset tnum">{t('subs.resetsInShort', { in: countdown })}</span>
+          )}
+        </span>
+        <span className={'subs-win-val tnum' + toneCls} title={fullTitle}>
+          {detail}
         </span>
         <div className={'subs-bar is-scoped' + toneCls} aria-hidden="true">
           <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : rawUsed}%` }} />
@@ -199,9 +212,6 @@ function ScopedWindowRow({
             />
           )}
         </div>
-        <span className={'subs-win-val tnum' + toneCls} title={fullTitle}>
-          {detail}
-        </span>
       </div>
       {secondaryNote && <div className="subs-win-note">{secondaryNote}</div>}
       {forecastText && (
@@ -230,7 +240,7 @@ function CreditsRow({ credits, nowSec, stale }: { credits: SubQuotaCredits; nowS
     detail = amt
     fullTitle = t('subs.creditsUsedStale', { amt })
   } else if (mode === 'countdown') {
-    detail = t('subs.creditsCompactUsed', { amt, in: countdown })
+    detail = amt
     fullTitle = resetAtText
       ? `${t('subs.creditsUsed', { amt, in: countdown })} (${resetAtText})`
       : t('subs.creditsUsed', { amt, in: countdown })
@@ -243,13 +253,18 @@ function CreditsRow({ credits, nowSec, stale }: { credits: SubQuotaCredits; nowS
   return (
     <div className="subs-win">
       <div className="subs-win-row">
-        <span className="subs-win-name" title={t('subs.windowCredits')}>{t('subs.windowCredits')}</span>
-        <div className={'subs-bar' + toneCls} aria-hidden="true">
-          <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : st.usedPct}%` }} />
-        </div>
+        <span className="subs-win-name" title={fullTitle}>
+          <span className="subs-win-title">{t('subs.windowCredits')}</span>
+          {mode === 'countdown' && countdown && (
+            <span className="subs-win-reset tnum">{t('subs.resetsInShort', { in: countdown })}</span>
+          )}
+        </span>
         <span className={'subs-win-val tnum' + toneCls} title={fullTitle}>
           {detail}
         </span>
+        <div className={'subs-bar' + toneCls} aria-hidden="true">
+          <span className="subs-bar-used" style={{ width: `${st.expired ? 0 : st.usedPct}%` }} />
+        </div>
       </div>
       {secondaryNote && <div className="subs-win-note">{secondaryNote}</div>}
     </div>
@@ -319,15 +334,16 @@ export function SubscriptionCard({
 
   const updatedTitle = item.updated_at > 0 ? formatDateTime(item.updated_at * 1000) : ''
   const updatedWhen = item.updated_at > 0 ? whenText(item.updated_at, nowSec * 1000) : ''
+  const modeLabel = t(updateMode.labelKey)
   const hostShort =
     hosts.length > 1
       ? `${hosts[0]} +${hosts.length - 1}`
       : hosts.length === 1
         ? hosts[0]
-        : item.provider === 'codex'
-          ? t('subs.modePassive')
-          : ''
-  const metaText = [hostShort, unfetched ? t('subs.notRefreshedYet') : updatedWhen].filter(Boolean).join(' · ')
+        : ''
+  const showHost = !!hostShort && hostShort !== modeLabel
+  const dedupedAccount = dedupedSubscriptionAccountLabel(item, hosts)
+  const freshnessText = unfetched ? t('subs.notRefreshedYet') : updatedWhen
   const sourceFull = source ? (source.host ? t(source.key, { host: source.host }) : t(source.key)) : ''
   const metaTitle = [sourceFull, updatedTitle ? t('subs.updatedAt', { at: updatedTitle }) : ''].filter(Boolean).join(' · ')
 
@@ -336,9 +352,15 @@ export function SubscriptionCard({
       <header className="subs-card-head">
         <div className="subs-card-top">
           <div className="subs-id">
-            <AgentIcon program={providerIconProgram(item.provider)} size={18} bare />
+            <span className="subs-icon-box" aria-hidden="true">
+              <AgentIcon program={providerIconProgram(item.provider)} size={16} bare />
+            </span>
             <span className="subs-provider">{providerDisplayName(item.provider)}</span>
-            {plan && <span className="subs-plan">{plan}</span>}
+            {plan && (
+              <span className="subs-plan" title={plan}>
+                {plan}
+              </span>
+            )}
             {stale && (
               <span className="subs-badge is-stale" title={t('subs.staleHint')}>
                 <AlertTriangle size={11} aria-hidden="true" />
@@ -348,18 +370,6 @@ export function SubscriptionCard({
             {unfetched && <span className="subs-badge is-unfetched">{t('subs.unfetchedBadge')}</span>}
           </div>
           <div className="subs-card-right">
-            {isUpdating ? (
-              <span className="subs-head-meta subs-updating" role="status">
-                <RefreshCw size={11} className="spin" aria-hidden="true" />
-                <span>{t('subs.updating')}</span>
-              </span>
-            ) : (
-              metaText && (
-                <span className="subs-head-meta" title={metaTitle || undefined}>
-                  {metaText}
-                </span>
-              )
-            )}
             {item.can_refresh && (
               <div className="subs-act">
                 {refreshBtn.labelKind === 'cooldown' && cooldownLeft > 0 && (
@@ -371,13 +381,13 @@ export function SubscriptionCard({
                   type="button"
                   className="icon-btn subs-refresh-btn"
                   disabled={refreshBtn.disabled}
-                  aria-busy={refreshing || undefined}
+                  aria-busy={refreshing || isUpdating || undefined}
                   aria-label={refreshAriaLabel}
                   aria-describedby={refreshBtn.blockedByOther ? refreshHintId : undefined}
                   title={refreshTitle}
                   onClick={() => onRefresh(item)}
                 >
-                  <RefreshCw size={13} className={refreshing ? 'spin' : undefined} aria-hidden="true" />
+                  <RefreshCw size={13} className={refreshing || isUpdating ? 'spin' : undefined} aria-hidden="true" />
                 </button>
                 {refreshBtn.blockedByOther && (
                   <span id={refreshHintId} className="sr-only">
@@ -401,18 +411,42 @@ export function SubscriptionCard({
           </div>
         </div>
         <div className="subs-card-sub">
-          <span className="subs-mode" title={t(updateMode.tipKey)}>
-            {t(updateMode.labelKey)}
-          </span>
-          {item.provider !== 'devin' && item.account_label && (
-            <>
-              <span className="subs-sub-dot" aria-hidden="true">
-                ·
+          <div className="subs-sub-left">
+            {showHost && (
+              <>
+                <span className="subs-host" title={sourceFull || hostShort}>
+                  {hostShort}
+                </span>
+                <span className="subs-sub-dot" aria-hidden="true">
+                  ·
+                </span>
+              </>
+            )}
+            <span className="subs-mode" title={t(updateMode.tipKey)}>
+              {modeLabel}
+            </span>
+            {dedupedAccount && (
+              <>
+                <span className="subs-sub-dot" aria-hidden="true">
+                  ·
+                </span>
+                <span className="subs-account" title={dedupedAccount}>
+                  {dedupedAccount}
+                </span>
+              </>
+            )}
+          </div>
+          {isUpdating ? (
+            <span className="subs-head-meta subs-updating" role="status">
+              <span className="subs-updating-dot" aria-hidden="true" />
+              <span>{t('subs.updating')}</span>
+            </span>
+          ) : (
+            freshnessText && (
+              <span className="subs-head-meta tnum" title={metaTitle || undefined}>
+                {freshnessText}
               </span>
-              <span className="subs-account" title={item.account_label}>
-                {item.account_label}
-              </span>
-            </>
+            )
           )}
         </div>
       </header>
@@ -732,6 +766,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
   const itemsRef = useRef<SubscriptionItem[] | null>(null)
   itemsRef.current = items
   const ctlRef = useRef<LoadRetryController | null>(null)
+  const lastLoadedAtRef = useRef<number>(0)
 
   // Load subscription snapshots immediately on mount; the server returns cached
   // data right away and marks `refreshing: true` while any background
@@ -753,6 +788,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       getAuthGen: authGen,
       onSuccess: (res) => {
         if (!res || typeof res !== 'object' || !Array.isArray(res.items)) throw new Error('invalid subscriptions payload')
+        lastLoadedAtRef.current = Date.now()
         setItems((prev) => {
           const merged = mergeSubscriptionItems(prev, res.items ?? [], getPendingHiddenKeys())
           itemsRef.current = merged
@@ -883,6 +919,32 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       setShowHidden(false)
     }
   }, [hiddenItems.length, showHidden])
+
+  // Re-check freshness silently on window focus or tab return when the page
+  // has been open for more than 5 minutes with no refresh currently running.
+  useEffect(() => {
+    const checkFresh = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (lastLoadedAtRef.current <= 0 || Date.now() - lastLoadedAtRef.current < 5 * 60_000) return
+      if (bgRefreshing || refreshLockState.refreshingKey || refreshLockState.refreshingAll) return
+      if (ctlRef.current?.isInFlight()) return
+      void load()
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', checkFresh)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', checkFresh)
+    }
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', checkFresh)
+      }
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', checkFresh)
+      }
+    }
+  }, [bgRefreshing, load])
 
   const setItemHidden = useCallback(
     async (item: SubscriptionItem, hidden: boolean, opts?: { showToast?: boolean }) => {
