@@ -145,6 +145,9 @@ export function useLayer() {
 // navigated with Arrow keys instead of Tab).
 // initialFocus: optional selector for the control to focus on open WITHOUT
 // pinning Tab/Shift+Tab (so keyboard users can still Tab to footer actions).
+export const FOCUSABLE_SELECTOR =
+  'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), details > summary:first-of-type:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])'
+
 export function useFocusTrap<T extends HTMLElement>(
   onClose: () => void,
   pinFocus?: string,
@@ -170,9 +173,7 @@ export function useFocusTrap<T extends HTMLElement>(
     leaveField()
     const focusables = () =>
       [
-        ...(root?.querySelectorAll<HTMLElement>(
-          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
-        ) ?? []),
+        ...(root?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []),
       ].filter((el) => el.offsetParent !== null || el === document.activeElement)
     // Fields marked data-touch-nofocus (or dialogs marked with it on their root)
     // skip auto-focusing text inputs on touch screens, where focusing them would
@@ -540,9 +541,7 @@ export function Alert(props: {
     titleRef.current?.focus()
     const focusables = () =>
       [
-        ...(root?.querySelectorAll<HTMLElement>(
-          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
-        ) ?? []),
+        ...(root?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []),
       ].filter((el) => el.offsetParent !== null || el === document.activeElement)
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
@@ -1835,7 +1834,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       restoreFocus(prevEl, root, () => {
         if (typeof document.querySelectorAll !== 'function') return null
         const candidates = document.querySelectorAll<HTMLElement>(
-          'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), details > summary:first-of-type:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
         )
         for (const el of candidates) {
           if (root && typeof root.contains === 'function' && root.contains(el)) continue

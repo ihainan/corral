@@ -61,6 +61,7 @@ globalThis.document = {
 const i18nMod = await import(toDataUrl(readRel('../src/i18n.ts')))
 const linkPolicyMod = await import(toDataUrl(readRel('../src/linkPolicy.ts')))
 const docLinksMod = await import(toDataUrl(readRel('../src/lib/docLinks.ts')))
+const updateNoticeMod = await import(toDataUrl(readRel('../src/updateNotice.ts')))
 
 // Minimal React runtime to execute ChangelogDialog & ToastProvider helpers.
 function createReactHarness() {
@@ -299,7 +300,234 @@ try {
     uiMod.clearAllToasts()
   }
 
-  // 5. Static contracts & i18n completeness.
+  // 5. Focus-trap selectors include <details><summary> and skip summary[tabindex="-1"].
+  assert.ok(
+    uiMod.FOCUSABLE_SELECTOR.includes('details > summary:first-of-type:not([tabindex="-1"])'),
+    'FOCUSABLE_SELECTOR must include details > summary:first-of-type:not([tabindex="-1"])',
+  )
+  // Verify the selector parts cover <details><summary> accurately:
+  {
+    const parts = uiMod.FOCUSABLE_SELECTOR.split(',').map((s) => s.trim())
+    assert.ok(parts.includes('details > summary:first-of-type:not([tabindex="-1"])'))
+    const summaryPart = 'details > summary:first-of-type:not([tabindex="-1"])'
+    const matchesSummary = (el) => {
+      if (el.tag !== 'summary') return false
+      if (el.parent?.tag !== 'details') return false
+      if (!el.isFirstSummaryOfType) return false
+      if (el.tabindex === '-1') return false
+      return parts.includes(summaryPart)
+    }
+    assert.equal(matchesSummary({ tag: 'summary', parent: { tag: 'details' }, isFirstSummaryOfType: true, tabindex: null }), true)
+    assert.equal(matchesSummary({ tag: 'summary', parent: { tag: 'details' }, isFirstSummaryOfType: true, tabindex: '-1' }), false)
+    assert.equal(matchesSummary({ tag: 'summary', parent: { tag: 'details' }, isFirstSummaryOfType: false, tabindex: null }), false)
+    assert.equal(matchesSummary({ tag: 'summary', parent: { tag: 'div' }, isFirstSummaryOfType: true, tabindex: null }), false)
+  }
+  assert.ok(
+    (uiSrc.match(/querySelectorAll<HTMLElement>\(FOCUSABLE_SELECTOR\)/g) ?? []).length >= 2,
+    'useFocusTrap and Alert/Confirm in ui.tsx must both use FOCUSABLE_SELECTOR',
+  )
+  assert.ok(
+    uiSrc.includes(
+      `'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), details > summary:first-of-type:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])'`,
+    ),
+    'ToastProvider restoreOutside selector must include details > summary:first-of-type:not([tabindex="-1"])',
+  )
+  const overlaySrc = readRel('../src/terminal/convoOverlayPanel.tsx')
+  assert.ok(
+    overlaySrc.includes('details > summary:first-of-type:not([tabindex="-1"])'),
+    'ConvoOverlayPanel FOCUSABLE selector must include details > summary:first-of-type:not([tabindex="-1"])',
+  )
+
+  // 6. UpdateNotice hides sticky update toast while ChangelogDialog is open and restores it on close.
+  {
+    const appSrcForTest = readRel('../src/app.tsx')
+    const fnStart = appSrcForTest.indexOf('function UpdateNotice(')
+    assert.ok(fnStart > 0, 'UpdateNotice function must exist in app.tsx')
+    const updateNoticeFnSrc = appSrcForTest.slice(fnStart)
+
+    let reloadCount = 0
+    let hasDraftsFlag = false
+    let toastDismissCount = 0
+    const trackedCreateController = (deps) => {
+      const ctl = updateNoticeMod.createUpdateNoticeController(deps)
+      return {
+        ...ctl,
+        onToastDismiss: () => {
+          toastDismissCount++
+          ctl.onToastDismiss()
+        },
+      }
+    }
+
+    // Render ToastProvider + UpdateNotice together in the same harness.
+    const toastHarness = createReactHarness()
+    globalThis.__cdReact = toastHarness.React
+    const uiMod2 = await import(toDataUrl(transformedUi + '\nexport const __uiInstanceId = 2;\n', true))
+    let currentToast = () => () => {}
+
+    const updateHarness = createReactHarness()
+    globalThis.__unReact = updateHarness.React
+    globalThis.__unDeps = {
+      useToast: () => currentToast,
+      onClearToasts: uiMod2.onClearToasts,
+      t: i18nMod.t,
+      getLang: i18nMod.getLang,
+      corralChangelogUrl: docLinksMod.corralChangelogUrl,
+      openInNewTab: () => {},
+      openAppChangelog: changelogMod.openAppChangelog,
+      APP_CHANGELOG_OPEN_EVENT: changelogMod.APP_CHANGELOG_OPEN_EVENT,
+      AUTO_RELOAD_RETURN_WINDOW_MS: updateNoticeMod.AUTO_RELOAD_RETURN_WINDOW_MS,
+      createUpdateNoticeController: trackedCreateController,
+      saveAutoReloadRecord: () => {},
+      consumeAutoReloadRecord: () => null,
+      VERSION_EVENT: 'corral:version',
+      syncGatewayVersion: () => {},
+      api: () => Promise.resolve({}),
+      hasTrackedDrafts: () => hasDraftsFlag,
+      activeReloadBlocker: () => null,
+      hasActiveUploads: () => false,
+      hasActiveDownloads: () => false,
+      modalShown: () => false,
+      reloadPage: () => {
+        reloadCount++
+      },
+      ChangelogDialog: (props) => updateHarness.React.createElement('ChangelogDialogStub', props),
+      Confirm: (props) => updateHarness.React.createElement('ConfirmStub', props),
+    }
+
+    const wrappedUpdateNotice = `
+      const React = globalThis.__unReact;
+      const { Fragment, useEffect, useLayoutEffect, useRef, useState } = React;
+      const {
+        useToast, onClearToasts, t, getLang, corralChangelogUrl, openInNewTab,
+        openAppChangelog, APP_CHANGELOG_OPEN_EVENT, AUTO_RELOAD_RETURN_WINDOW_MS,
+        createUpdateNoticeController, saveAutoReloadRecord, consumeAutoReloadRecord,
+        VERSION_EVENT, syncGatewayVersion, api, hasTrackedDrafts, activeReloadBlocker,
+        hasActiveUploads, hasActiveDownloads, modalShown, reloadPage,
+        ChangelogDialog, Confirm,
+      } = globalThis.__unDeps;
+      export ${updateNoticeFnSrc}
+    `
+    const { UpdateNotice } = await import(toDataUrl(wrappedUpdateNotice, true))
+
+    const renderBoth = (props = { loaded: '0.4.1', signedIn: true }) => {
+      const providerTree = toastHarness.render(uiMod2.ToastProvider, { children: null })
+      currentToast = providerTree.props.value
+      const noticeTree = updateHarness.render(UpdateNotice, props)
+      const providerTreeAfter = toastHarness.render(uiMod2.ToastProvider, { children: null })
+      currentToast = providerTreeAfter.props.value
+      const toasts = findAll(
+        providerTreeAfter.props.children,
+        (n) => n.type === 'div' && typeof n.props?.className === 'string' && n.props.className.split(' ').includes('toast'),
+      )
+      const dialog = findAll(noticeTree, (n) => n.type === globalThis.__unDeps.ChangelogDialog)[0] ?? null
+      const confirm = findAll(noticeTree, (n) => n.type === globalThis.__unDeps.Confirm)[0] ?? null
+      return { toasts, dialog, confirm, toast: currentToast }
+    }
+
+    try {
+      // Initial render: no toast, no dialog.
+      let state = renderBoth()
+      assert.equal(state.toasts.length, 0)
+      assert.equal(state.dialog, null)
+
+      // 6a. VERSION_EVENT triggers sticky update toast.
+      window.dispatchEvent(new CustomEvent('corral:version', { detail: '0.4.2' }))
+      state = renderBoth()
+      assert.equal(state.toasts.length, 1, 'sticky update toast appears on newer version')
+      assert.equal(toastDismissCount, 0)
+
+      // 6b. Clicking .toast-link opens ChangelogDialog and hides the sticky toast WITHOUT dismissing controller.
+      const link = findAll(state.toasts[0], (n) => n.props?.className === 'toast-link')[0]
+      assert.ok(link, 'update toast renders .toast-link')
+      link.props.onClick({
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true },
+      })
+      state = renderBoth()
+      assert.ok(state.dialog, 'ChangelogDialog opens when .toast-link is clicked')
+      assert.equal(state.dialog.props.fromUpdateNotice, true)
+      assert.equal(typeof state.dialog.props.onReload, 'function')
+      assert.equal(state.toasts.length, 0, 'sticky update toast must be hidden while ChangelogDialog is open')
+      assert.equal(toastDismissCount, 0, 'programmatic hiding must NOT invoke ctl.onToastDismiss()')
+
+      // 6c. Closing ChangelogDialog without reloading restores the sticky update toast.
+      state.dialog.props.onClose()
+      state = renderBoth()
+      assert.equal(state.dialog, null)
+      assert.equal(state.toasts.length, 1, 'sticky update toast must be restored after closing ChangelogDialog')
+      assert.equal(toastDismissCount, 0)
+
+      // 6d. Opening ChangelogDialog from Settings -> About while update is pending hides toast & shows Reload button.
+      changelogMod.openAppChangelog()
+      state = renderBoth()
+      assert.ok(state.dialog)
+      assert.equal(state.dialog.props.fromUpdateNotice, true, 'Settings -> About changelog shows Reload while update is pending')
+      assert.equal(typeof state.dialog.props.onReload, 'function')
+      assert.equal(state.toasts.length, 0, 'sticky toast hidden even when opened from Settings -> About')
+      assert.equal(toastDismissCount, 0)
+
+      // Closing restores toast again.
+      state.dialog.props.onClose()
+      state = renderBoth()
+      assert.equal(state.toasts.length, 1)
+
+      // 6e. Explicitly closing toast via .toast-close DOES call onToastDismiss and does NOT resurrect after modal close.
+      const closeBtn = findAll(state.toasts[0], (n) => n.type === 'button' && n.props?.className?.includes('toast-close'))[0]
+      assert.ok(closeBtn)
+      closeBtn.props.onClick()
+      state = renderBoth()
+      assert.equal(state.toasts.length, 0)
+      assert.equal(toastDismissCount, 1, 'user clicking .toast-close must notify ctl.onToastDismiss()')
+
+      changelogMod.openAppChangelog()
+      state = renderBoth()
+      assert.ok(state.dialog)
+      assert.equal(state.dialog.props.fromUpdateNotice, true, 'pending update still offers Reload inside ChangelogDialog')
+      state.dialog.props.onClose()
+      state = renderBoth()
+      assert.equal(state.toasts.length, 0, 'closing ChangelogDialog must NOT resurrect a toast the user already dismissed')
+
+      // 6f. New update arriving WHILE ChangelogDialog is open stays hidden until dialog closes.
+      // Reset by rolling back version to loaded, then opening ChangelogDialog cleanly.
+      window.dispatchEvent(new CustomEvent('corral:version', { detail: '0.4.1' }))
+      state = renderBoth()
+      changelogMod.openAppChangelog()
+      state = renderBoth()
+      assert.ok(state.dialog)
+      assert.equal(state.dialog.props.fromUpdateNotice, false)
+      assert.equal(state.toasts.length, 0)
+
+      window.dispatchEvent(new CustomEvent('corral:version', { detail: '0.4.3' }))
+      state = renderBoth()
+      assert.equal(state.toasts.length, 0, 'new update arriving while ChangelogDialog is open must NOT overlap dialog')
+      assert.equal(state.dialog.props.fromUpdateNotice, true, 'open ChangelogDialog reactively reveals Reload button')
+
+      state.dialog.props.onClose()
+      state = renderBoth()
+      assert.equal(state.toasts.length, 1, 'deferred update toast appears once ChangelogDialog closes without reloading')
+
+      // 6g. Clicking Reload inside ChangelogDialog with no drafts reloads without flashing toast back.
+      changelogMod.openAppChangelog({ fromUpdateNotice: true })
+      state = renderBoth()
+      assert.equal(state.toasts.length, 0)
+      state.dialog.props.onReload()
+      state = renderBoth()
+      assert.equal(reloadCount, 1)
+      assert.equal(state.toasts.length, 0, 'confirmed reload must not restore update toast')
+    } finally {
+      updateHarness.unmount()
+      toastHarness.unmount()
+      globalThis.__cdReact = harness.React
+    }
+  }
+
+  // 7. Static contracts & i18n completeness.
   assert.ok(!changelogSrc.includes('dangerouslySetInnerHTML'), 'ChangelogDialog must never use dangerouslySetInnerHTML')
   assert.ok(!changelogSrc.includes('innerHTML'), 'ChangelogDialog must never use innerHTML')
   assert.ok(changelogSrc.includes('dlg corrald-changelog-dialog'), 'ChangelogDialog reuses corrald-changelog-dialog classes')

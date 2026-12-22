@@ -4,7 +4,7 @@ import { useMedia } from '../components/ui'
 import { t } from '../i18n'
 
 const FOCUSABLE =
-  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], details > summary:first-of-type:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])'
 
 function isShown(el: Element): boolean {
   const r = el.getBoundingClientRect()

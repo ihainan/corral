@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { forgetConversations } from './terminal/conversation'
 import { appBadge, applySessionStatePush, forgetSessions, knownSession, setExitedAgentsEnabled, useWaitingCount, useWaitingTitle } from './terminal/agents'
 import { clearPlainHintMemory } from './terminal/accessHint'
@@ -908,12 +908,24 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
   reloadAskRef.current = reloadAsk
   const signedInRef = useRef(signedIn)
   signedInRef.current = signedIn
+  const updatePendingRef = useRef(false)
+  updatePendingRef.current = updatePending
+  const isChangelogOpen = changelogOpen !== null
+  const changelogOpenRef = useRef(false)
+  changelogOpenRef.current = isChangelogOpen
   const confirmedReloadRef = useRef(false)
   const ctlRef = useRef<UpdateNoticeController | null>(null)
+  const closeUpdateToastRef = useRef<(() => void) | null>(null)
+  const suppressToastDismissRef = useRef(false)
+  const toastActiveRef = useRef(false)
+  const mountUpdateToastRef = useRef<(() => void) | null>(null)
+  const dismissUpdateToastSilentlyRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     if (!signedIn) {
       setChangelogOpen(null)
       setUpdatePending(false)
+      updatePendingRef.current = false
+      toastActiveRef.current = false
       return
     }
     const onOpen = (e: Event) => {
@@ -934,18 +946,20 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
       }
     ).__corralUpdateNotice
     const returnWindowMs = cfg?.autoReloadReturnWindowMs ?? AUTO_RELOAD_RETURN_WINDOW_MS
-    let closeUpdateToast: (() => void) | null = null
-    const hideUpdateToast = () => {
-      closeUpdateToast?.()
-      closeUpdateToast = null
-      confirmedReloadRef.current = false
-      setUpdatePending(false)
-      setReloadAsk(false)
+    const dismissUpdateToastSilently = () => {
+      const close = closeUpdateToastRef.current
+      if (!close) return
+      closeUpdateToastRef.current = null
+      suppressToastDismissRef.current = true
+      try {
+        close()
+      } finally {
+        suppressToastDismissRef.current = false
+      }
     }
-    const showUpdateToast = () => {
-      closeUpdateToast?.()
-      setUpdatePending(true)
-      closeUpdateToast = toast(
+    const mountUpdateToast = () => {
+      dismissUpdateToastSilently()
+      closeUpdateToastRef.current = toast(
         t('app.updated'),
         false,
         {
@@ -956,6 +970,7 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
               setReloadAsk(true)
               return
             }
+            confirmedReloadRef.current = true
             ctlRef.current?.onManualReload()
             reloadPage()
           },
@@ -974,11 +989,33 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
             },
           },
           onDismiss: () => {
-            closeUpdateToast = null
+            if (suppressToastDismissRef.current) return
+            closeUpdateToastRef.current = null
+            toastActiveRef.current = false
             ctlRef.current?.onToastDismiss()
           },
         },
       )
+    }
+    mountUpdateToastRef.current = mountUpdateToast
+    dismissUpdateToastSilentlyRef.current = dismissUpdateToastSilently
+    const hideUpdateToast = () => {
+      dismissUpdateToastSilently()
+      toastActiveRef.current = false
+      confirmedReloadRef.current = false
+      updatePendingRef.current = false
+      setUpdatePending(false)
+      setReloadAsk(false)
+    }
+    const showUpdateToast = () => {
+      updatePendingRef.current = true
+      setUpdatePending(true)
+      toastActiveRef.current = true
+      if (changelogOpenRef.current) {
+        dismissUpdateToastSilently()
+        return
+      }
+      mountUpdateToast()
     }
     const ctl = createUpdateNoticeController({
       loaded,
@@ -1010,7 +1047,8 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
     const onVisible = () => ctl.onVisibilityChange()
     const onInteract = () => ctl.onUserInteraction()
     const offClear = onClearToasts(() => {
-      closeUpdateToast = null
+      closeUpdateToastRef.current = null
+      toastActiveRef.current = false
       ctl.onToastsCleared()
     })
     window.addEventListener(VERSION_EVENT, onVersion)
@@ -1021,7 +1059,10 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
     return () => {
       ctl.dispose()
       ctlRef.current = null
-      closeUpdateToast = null
+      mountUpdateToastRef.current = null
+      dismissUpdateToastSilentlyRef.current = null
+      closeUpdateToastRef.current = null
+      toastActiveRef.current = false
       offClear()
       window.removeEventListener(VERSION_EVENT, onVersion)
       document.removeEventListener('visibilitychange', onVisible)
@@ -1030,6 +1071,22 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
       window.removeEventListener('wheel', onInteract, true)
     }
   }, [loaded, toast])
+  useLayoutEffect(() => {
+    if (isChangelogOpen) {
+      dismissUpdateToastSilentlyRef.current?.()
+      return
+    }
+    if (
+      !reloadAsk &&
+      signedIn &&
+      updatePendingRef.current &&
+      toastActiveRef.current &&
+      !confirmedReloadRef.current &&
+      !closeUpdateToastRef.current
+    ) {
+      mountUpdateToastRef.current?.()
+    }
+  }, [isChangelogOpen, reloadAsk, signedIn])
   const showReload = Boolean(changelogOpen?.fromUpdateNotice || updatePending)
   const requestReloadFromChangelog = () => {
     setChangelogOpen(null)
@@ -1038,6 +1095,7 @@ function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?:
       setReloadAsk(true)
       return
     }
+    confirmedReloadRef.current = true
     ctlRef.current?.onManualReload()
     reloadPage()
   }
