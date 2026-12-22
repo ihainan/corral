@@ -10,7 +10,6 @@ import {
   createSlugger,
   extractHtmlNodeText,
   findUnmatchedCrossBlockCloses,
-  githubSlug,
   MAX_HTML_DEPTH,
   parseOnlyCrossBlockCloses,
   parseSanitizedHtml,
@@ -66,60 +65,6 @@ export function __setMarkdownChunkRenderListener(fn: ((chunkIndex: number) => vo
 export interface MarkdownChunkSpec {
   text: string
   committed: boolean
-  /**
-   * Canonical snapshot of relevant heading slug state claimed by preceding chunks
-   * (JSON-encoded [seen, counts] subset). Empty string when this chunk has no
-   * headings or no prior collision so memo comparison stays O(1) and immutable.
-   */
-  priorSlugsKey: string
-}
-
-function buildPriorSlugsKey(bases: string[], seen: Set<string>, counts: Map<string, number>): string {
-  if (bases.length === 0 || seen.size === 0) return ''
-  const uniqueBases = [...new Set(bases.filter(Boolean))].sort()
-  if (uniqueBases.length === 0) return ''
-  const relSeen: string[] = []
-  for (const s of seen) {
-    for (const b of uniqueBases) {
-      if (s === b || s.startsWith(`${b}-`)) {
-        relSeen.push(s)
-        break
-      }
-    }
-  }
-  if (relSeen.length === 0) return ''
-  relSeen.sort()
-  const relCounts: [string, number][] = []
-  for (const b of uniqueBases) {
-    const c = counts.get(b)
-    if (c !== undefined) relCounts.push([b, c])
-  }
-  return JSON.stringify([relSeen, relCounts])
-}
-
-function createSeededSlugger(priorSlugsKey: string): (rawText: string) => string {
-  const seen = new Set<string>()
-  const counts = new Map<string, number>()
-  if (priorSlugsKey) {
-    const [relSeen, relCounts] = JSON.parse(priorSlugsKey) as [string[], [string, number][]]
-    for (const s of relSeen) seen.add(s)
-    for (const [k, v] of relCounts) counts.set(k, v)
-  }
-  return (rawText: string): string => {
-    const base = githubSlug(rawText)
-    if (!base) return ''
-    let candidate = base
-    if (seen.has(candidate)) {
-      let n = counts.get(base) ?? 1
-      while (seen.has(`${base}-${n}`)) n++
-      candidate = `${base}-${n}`
-      counts.set(base, n + 1)
-    } else {
-      counts.set(base, 1)
-    }
-    seen.add(candidate)
-    return candidate
-  }
 }
 
 interface MarkdownChunkProps {
@@ -131,8 +76,6 @@ interface MarkdownChunkProps {
   highlight?: (text: string) => ReactNode
   highlightQuery?: string
   truncated: boolean
-  headingScope?: string
-  priorSlugsKey: string
 }
 
 // Unified chunk component used for BOTH committed chunks and the trailing chunk
@@ -150,8 +93,6 @@ function MarkdownChunk({
   highlight,
   highlightQuery,
   truncated,
-  headingScope,
-  priorSlugsKey,
 }: MarkdownChunkProps) {
   const cacheRef = useRef<{
     text: string
@@ -161,8 +102,6 @@ function MarkdownChunk({
     highlight: ((text: string) => ReactNode) | undefined
     highlightQuery: string | undefined
     truncated: boolean
-    headingScope: string | undefined
-    priorSlugsKey: string
     out: ReactNode
   } | null>(null)
   const prev = cacheRef.current
@@ -174,23 +113,13 @@ function MarkdownChunk({
     prev.soft === soft &&
     prev.highlight === highlight &&
     prev.highlightQuery === highlightQuery &&
-    prev.truncated === truncated &&
-    prev.headingScope === headingScope &&
-    prev.priorSlugsKey === priorSlugsKey
+    prev.truncated === truncated
   ) {
     return prev.out
   }
   if (chunkRenderListener) chunkRenderListener(chunkIndex)
   const copy = copyFn ? { fn: copyFn, label: copyLabel } : undefined
-  const slugOpts: HtmlRenderOptions | undefined = headingScope
-    ? {
-        allowHtml: false,
-        dark: false,
-        headingScope,
-        slugger: createSeededSlugger(priorSlugsKey),
-      }
-    : undefined
-  const out = <>{blocks(text.split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, slugOpts)}</>
+  const out = <>{blocks(text.split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, undefined)}</>
   cacheRef.current = {
     text,
     copyFn,
@@ -199,8 +128,6 @@ function MarkdownChunk({
     highlight,
     highlightQuery,
     truncated,
-    headingScope,
-    priorSlugsKey,
     out,
   }
   return out
@@ -296,6 +223,15 @@ export function Markdown({
   const copy = stableCopyFn ? { fn: stableCopyFn, label: copyLabel } : undefined
 
   const splitCacheRef = useRef<{ text: string; chunks: MarkdownChunkSpec[] } | null>(null)
+  const chunkElemsCacheRef = useRef<{
+    copyFn: ((code: string) => void) | undefined
+    copyLabel: string
+    soft: boolean
+    highlight: ((text: string) => ReactNode) | undefined
+    highlightQuery: string | undefined
+    texts: string[]
+    elements: ReactNode[]
+  } | null>(null)
 
   const htmlOpts: HtmlRenderOptions | undefined = allowHtml
     ? {
@@ -336,8 +272,18 @@ export function Markdown({
     : undefined
   try {
     let rendered: ReactNode
-    if (allowHtml) {
-      rendered = blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, htmlOpts)
+    if (allowHtml || headingScope) {
+      const singlePassOpts: HtmlRenderOptions | undefined =
+        htmlOpts ??
+        (headingScope
+          ? {
+              allowHtml: false,
+              dark: false,
+              headingScope,
+              slugger: createSlugger(),
+            }
+          : undefined)
+      rendered = blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, singlePassOpts)
     } else {
       let chunks: MarkdownChunkSpec[]
       if (splitCacheRef.current && splitCacheRef.current.text === text) {
@@ -347,21 +293,62 @@ export function Markdown({
         splitCacheRef.current = { text, chunks }
       }
       const lastIdx = chunks.length - 1
-      rendered = chunks.map((ch, idx) => (
+      const prevElems = chunkElemsCacheRef.current
+      const sameSharedProps =
+        prevElems !== null &&
+        prevElems.copyFn === stableCopyFn &&
+        prevElems.copyLabel === copyLabel &&
+        prevElems.soft === soft &&
+        prevElems.highlight === highlight &&
+        prevElems.highlightQuery === highlightQuery
+      const nextTexts: string[] = new Array(lastIdx)
+      const nextElems: ReactNode[] = new Array(chunks.length)
+      for (let idx = 0; idx < lastIdx; idx++) {
+        const chText = chunks[idx].text
+        nextTexts[idx] = chText
+        if (sameSharedProps && idx < prevElems.texts.length && prevElems.texts[idx] === chText) {
+          // Reuse identical ReactElement object so React bails out before even
+          // invoking MarkdownChunk (zero renderWithHooks / zero allocations).
+          nextElems[idx] = prevElems.elements[idx]
+        } else {
+          nextElems[idx] = (
+            <MarkdownChunk
+              key={idx}
+              chunkIndex={idx}
+              text={chText}
+              copyFn={stableCopyFn}
+              copyLabel={copyLabel}
+              soft={soft}
+              highlight={highlight}
+              highlightQuery={highlightQuery}
+              truncated={false}
+            />
+          )
+        }
+      }
+      chunkElemsCacheRef.current = {
+        copyFn: stableCopyFn,
+        copyLabel,
+        soft,
+        highlight,
+        highlightQuery,
+        texts: nextTexts,
+        elements: nextElems,
+      }
+      nextElems[lastIdx] = (
         <MarkdownChunk
-          key={idx}
-          chunkIndex={idx}
-          text={ch.text}
+          key={lastIdx}
+          chunkIndex={lastIdx}
+          text={chunks[lastIdx].text}
           copyFn={stableCopyFn}
           copyLabel={copyLabel}
           soft={soft}
           highlight={highlight}
           highlightQuery={highlightQuery}
-          truncated={idx === lastIdx ? truncated : false}
-          headingScope={headingScope}
-          priorSlugsKey={ch.priorSlugsKey}
+          truncated={truncated}
         />
-      ))
+      )
+      rendered = nextElems
     }
     const content = allowHtml ? (
       <div className="md-doc" data-md-scope={headingScope}>
@@ -809,105 +796,17 @@ function renderContainerFrame(
   )
 }
 
-// Lightweight heading scanner mirroring blocks() traversal (respecting fences,
-// quotes, lists, tables, and carousel slide 0) so chunked heading slug numbers
-// match single-pass blocks() byte-for-byte.
-function collectChunkHeadingBases(lines: string[], depth: number, out: string[]): void {
-  let i = 0
-  while (i < lines.length) {
-    const line = lines[i]
-    let m: RegExpExecArray | null
-    if ((m = fence.exec(line))) {
-      const mark = m[1]
-      const lang = m[2].slice(0, 32)
-      const code: string[] = []
-      i++
-      while (i < lines.length && !lines[i].trimStart().startsWith(mark)) code.push(lines[i++])
-      if (i < lines.length) i++
-      if (lang.toLowerCase() === 'carousel' && depth < maxDepth) {
-        const slides = splitCarouselSlides(code)
-        if (slides.length > 0) collectChunkHeadingBases(slides[0], depth + 1, out)
-      }
-      continue
-    }
-    if (!line.trim()) {
-      i++
-      continue
-    }
-    if ((m = heading.exec(line))) {
-      out.push(githubSlug(stripMarkdownForSlug(headingText(m[2]))))
-      i++
-      continue
-    }
-    if (rule.test(line) && !listItem.test(line)) {
-      i++
-      continue
-    }
-    if (quote.test(line) && depth < maxDepth) {
-      const q: string[] = []
-      while (i < lines.length && quote.test(lines[i])) q.push(lines[i++].replace(quote, ''))
-      collectChunkHeadingBases(q, depth + 1, out)
-      continue
-    }
-    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
-      const headCols = Math.max(1, Math.min(cells(line).length, maxCols))
-      const maxRows = Math.floor(maxCells / headCols) - 1
-      i += 2
-      let rows = 0
-      while (i < lines.length && rows < maxRows && lines[i].includes('|') && lines[i].trim()) {
-        i++
-        rows++
-      }
-      continue
-    }
-    if (depth < maxDepth && (m = listItem.exec(line))) {
-      const base = indentOf(line)
-      const ordered = /\d/.test(m[2])
-      const items: string[][] = []
-      while (i < lines.length) {
-        const l = lines[i]
-        const lm = listItem.exec(l)
-        if (lm && indentOf(l) <= base + 1) {
-          if (/\d/.test(lm[2]) !== ordered) break
-          items.push([])
-          i++
-          continue
-        }
-        if (!l.trim()) {
-          const next = lines[i + 1]
-          if (next === undefined || (!(indentOf(next) > base) && !(listItem.test(next) && indentOf(next) <= base + 1))) break
-          items[items.length - 1].push('')
-          i++
-          continue
-        }
-        if (indentOf(l) > base) {
-          items[items.length - 1].push(l)
-          i++
-          continue
-        }
-        break
-      }
-      for (const rest of items) {
-        const sub = dedent(rest)
-        if (sub.some((s) => s.trim())) collectChunkHeadingBases(sub, depth + 1, out)
-      }
-      continue
-    }
-    i++
-  }
-}
-
 const partialListMarker = /^\s*([-*+]|\d{1,9}[.)]?)$/
 
-// Split Markdown (for allowHtml=false) into immutable CommittedChunks plus one
-// TrailingChunk. Splits ONLY at top-level blank-line boundaries after the next
-// block's first non-blank line has arrived (guaranteeing no open fence, list
-// continuation, blockquote, or table header can retroactively mutate a prior
-// chunk), and precomputes deterministic document-wide heading slugs per chunk.
+// Split Markdown (for !allowHtml && !headingScope — the default chat streaming
+// path) into immutable CommittedChunks plus one TrailingChunk in O(N) linear
+// time with zero heading slug pre-scanning or state-string allocation. Splits
+// ONLY at top-level blank-line boundaries after the next block's first
+// non-blank line has arrived.
 export function splitStableMarkdownChunks(text: string): MarkdownChunkSpec[] {
   const normalized = text.replace(/\r\n?/g, '\n')
   const lines = normalized.split('\n')
-  const rawChunks: { lines: string[]; committed: boolean }[] = []
+  const out: MarkdownChunkSpec[] = []
 
   let chunkStart = 0
   let lastBlockEnd = -1
@@ -937,7 +836,7 @@ export function splitStableMarkdownChunks(text: string): MarkdownChunkSpec[] {
         i === lines.length - 1 &&
         partialListMarker.test(line)
       if (!holdForStreamingList) {
-        rawChunks.push({ lines: lines.slice(chunkStart, lastBlockEnd), committed: true })
+        out.push({ text: lines.slice(chunkStart, lastBlockEnd).join('\n'), committed: true })
         chunkStart = i
         lastBlockEnd = -1
         lastBlockKind = 'none'
@@ -1045,35 +944,7 @@ export function splitStableMarkdownChunks(text: string): MarkdownChunkSpec[] {
     blankCountAfterBlock = 0
   }
 
-  rawChunks.push({ lines: lines.slice(chunkStart), committed: false })
-
-  // Deterministic document-wide heading slug state propagation across chunks.
-  const seen = new Set<string>()
-  const counts = new Map<string, number>()
-  const out: MarkdownChunkSpec[] = []
-  for (const rc of rawChunks) {
-    const bases: string[] = []
-    collectChunkHeadingBases(rc.lines, 0, bases)
-    const priorSlugsKey = buildPriorSlugsKey(bases, seen, counts)
-    for (const base of bases) {
-      if (!base) continue
-      let candidate = base
-      if (seen.has(candidate)) {
-        let n = counts.get(base) ?? 1
-        while (seen.has(`${base}-${n}`)) n++
-        candidate = `${base}-${n}`
-        counts.set(base, n + 1)
-      } else {
-        counts.set(base, 1)
-      }
-      seen.add(candidate)
-    }
-    out.push({
-      text: rc.lines.join('\n'),
-      committed: rc.committed,
-      priorSlugsKey,
-    })
-  }
+  out.push({ text: lines.slice(chunkStart).join('\n'), committed: false })
   return out
 }
 

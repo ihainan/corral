@@ -444,12 +444,14 @@ console.log('[perf-md] stage 1: byte-for-byte HTML parity (headings, tables, lis
     }
   }
 
-  // P2-3 regression: carousel headings + subsequent top-level headings with headingScope="doc"
-  // must match single-pass blocks() byte-for-byte (never swap A and C IDs).
+  // P2-3 regression: explicit headingScope="doc" (including cross-chunk carousel
+  // duplicate heading collisions `# A` + carousel(# A / # B) + `# A-1` + `# A`)
+  // uses single-pass blocks() and matches unchunked blocks() 100% byte-for-byte.
   for (const carouselDoc of [
     '~~~~carousel\n# A\n<!-- slide -->\n# B\n~~~~\n# C',
     '~~~~carousel\n# A\n<!-- slide -->\n# B\n~~~~\n\n# C',
     '~~~~carousel\n# A\n<!-- slide -->\n# B\n~~~~\n# A',
+    '# A\n\n~~~~carousel\n# A\n<!-- slide -->\n# B\n~~~~\n\n# A-1\n\n# A',
   ]) {
     const want = renderToStaticMarkup(
       React.createElement(__renderMarkdownUnchunkedForTest, { text: carouselDoc, headingScope: 'doc' }),
@@ -468,6 +470,44 @@ console.log('[perf-md] stage 1: byte-for-byte HTML parity (headings, tables, lis
     )
     assert.ok(gotAC.includes('id="doc-a" data-md-slug="a">A<'), `P2-3 heading A must keep id="doc-a": ${gotAC}`)
     assert.ok(gotAC.includes('id="doc-c" data-md-slug="c">C<'), `P2-3 heading C must keep id="doc-c": ${gotAC}`)
+  }
+
+  // R2 P1 regression: 4,000 repeated headings in chat mode (!headingScope) must
+  // split in linear O(N) time with zero quadratic slug state-string blowup (< 25 ms).
+  {
+    const hugeHeadings = '# A\n\n'.repeat(4000)
+    // Warm up JIT once on a tiny sample, then time streaming +1 char append.
+    splitStableMarkdownChunks('# A\n\n# A')
+    const t0 = performance.now()
+    const hugeChunks = splitStableMarkdownChunks(`${hugeHeadings}x`)
+    const splitElapsedMs = performance.now() - t0
+    assert.equal(hugeChunks.length, 4001, '4000 repeated headings + trailing char must split into 4001 chunks')
+    assert.ok(
+      splitElapsedMs < 25,
+      `R2 P1: splitStableMarkdownChunks on 4000 repeated headings + 1 char took ${splitElapsedMs.toFixed(2)}ms (must be < 25ms)`,
+    )
+
+    // Also measure React 19 incremental update (+1 char on trailing chunk 4000): must be < 25ms.
+    const perfBox = doc.createElement('div')
+    doc.body.appendChild(perfBox)
+    const perfRoot = createRoot(perfBox)
+    try {
+      flushSync(() => {
+        perfRoot.render(React.createElement(Markdown, { text: `${hugeHeadings}x` }))
+      })
+      const r0 = performance.now()
+      flushSync(() => {
+        perfRoot.render(React.createElement(Markdown, { text: `${hugeHeadings}xy` }))
+      })
+      const appendElapsedMs = performance.now() - r0
+      assert.ok(
+        appendElapsedMs < 25,
+        `R2 P1: streaming +1 char append on 4000 repeated headings took ${appendElapsedMs.toFixed(2)}ms (must be < 25ms)`,
+      )
+    } finally {
+      flushSync(() => perfRoot.unmount())
+      doc.body.removeChild(perfBox)
+    }
   }
 
   // Verify streaming half-typed list marker ("-" / "1.") after single blank line does NOT split list prematurely.
