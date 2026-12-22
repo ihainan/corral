@@ -84,7 +84,7 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { isCommand, matchMergedSent, matchesUntimedQueueText, pairSent, queueRows, recentUserEntrySlice, sameMessage, sameOrTruncatedMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage, sameSubmissionMessage } from '../terminal/sentSeen'
 import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
@@ -106,18 +106,23 @@ import {
   type PostAnswerGraceSnapshot,
 } from '../terminal/uxStaleTransitions'
 import {
+  advancePendingTimers,
   advanceQueueHandoffState,
-  appendQueuedCarry,
+  appendPendingSent,
+  applySentMissingResult,
   buildArrivingKeyUpgradeMap,
   buildEntriesWithArriving,
   buildUserEntrySubmissions,
-  claimQueuedCarryEntries,
   computeMatchedPendingIds,
+  computePendingTimerDues,
+  dismissPendingSent,
   isQueueHandoffActive,
   QUEUED_CARRY_MAX,
+  reconcileStrongSent,
   resolveEffectiveDisplayKey,
   resolveEffectiveSplitKeys,
   shouldShowConvoQueue,
+  syncPendingIdleAnchors,
   visibleArrivingBanners,
   type QueuedConsumedCarry,
   type QueueHandoffState,
@@ -2098,6 +2103,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const [sendingBy, setSendingBy] = useState<Record<string, boolean>>({})
   const usedBy = useRef(new Map<string, Map<string, Set<number>>>())
   const queuedCarryBy = useRef(new Map<string, Map<string, QueuedConsumedCarry[]>>())
+  const ambiguousImageSubsBy = useRef(new Map<string, Map<string, Map<number, number>>>())
   // (Of agents gone: forgotten. A draft stays in drafts.ts's keeping. What
   // was sent and not seen yet is not: an agent out of the list may be back
   // (a gateway restarted), and only its own process is shown what was sent
@@ -2116,6 +2122,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     setSendingBy(prune)
     for (const k of usedBy.current.keys()) if (!live(k)) usedBy.current.delete(k)
     for (const k of queuedCarryBy.current.keys()) if (!live(k)) queuedCarryBy.current.delete(k)
+    for (const k of ambiguousImageSubsBy.current.keys()) if (!live(k)) ambiguousImageSubsBy.current.delete(k)
   }, [sessions, entries])
 
   // The ones likely to be gone to next (waiting for an answer, done and not
@@ -3174,22 +3181,20 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         setTargetSent((ps) => ps.map((p) => (p.id === id ? { ...p, ...extra } : p)))
       const drop = () => setTargetSent((ps) => ps.filter((p) => p.id !== id))
       setTargetSent((ps) =>
-        [
-          ...ps,
-          {
-            id,
-            text: prepared.text,
-            shown: prepared.shown,
-            beforeQueued: queueRows(fetched.queued).map((q) => q.key),
-            state: 'sending' as const,
-            bind: bKey,
-            after: fetched.lastSeq,
-            afterTs: fetched.lastTs,
-            gen: fetched.gen,
-            at,
-            sinceAt: entry.row && !entry.row.lost ? entry.row.a.since : undefined,
-          },
-        ].slice(-5),
+        appendPendingSent(ps, {
+          id,
+          text: prepared.text,
+          shown: prepared.shown,
+          beforeQueued: queueRows(fetched.queued).map((q) => q.key),
+          state: 'sending' as const,
+          bind: bKey,
+          after: fetched.lastSeq,
+          afterTs: fetched.lastTs,
+          gen: fetched.gen,
+          at,
+          idleSinceMs: isBusy ? undefined : at,
+          sinceAt: entry.row && !entry.row.lost ? entry.row.a.since : undefined,
+        }),
       )
       try {
         const r = await postConversationSend({
@@ -3204,7 +3209,14 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
           return { ok: false, status: 'rejected', error: t('broadcast.sendFailed') }
         }
         const codexQueued = pinnedBind.agent === 'codex' && !!r?.queued
-        mark({ state: 'waiting', ...(codexQueued ? { queued: true } : {}) })
+        const isSteering = isBusy && !codexQueued && pinnedBind.agent === 'codex'
+        const isQueuedAfter = isBusy && !codexQueued && !isSteering
+        mark({
+          state: 'waiting',
+          ...(codexQueued ? { queued: true } : {}),
+          ...(isQueuedAfter ? { queuedAfterTurn: true } : {}),
+          ...(isSteering ? { steeringTurn: true } : {}),
+        })
         const wasQueued = pinnedBind.agent === 'codex' ? codexQueued : isBusy
         return { ok: true, status: wasQueued ? 'queued' : 'sent', inBox: r?.in_box }
       } catch (e) {
@@ -3628,6 +3640,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
         setSending={(v) => setSendingBy((all) => ({ ...all, [k]: v }))}
         used={usedBy.current.get(k) ?? usedBy.current.set(k, new Map()).get(k)!}
         queuedCarry={queuedCarryBy.current.get(k) ?? queuedCarryBy.current.set(k, new Map()).get(k)!}
+        ambiguousImageSubs={ambiguousImageSubsBy.current.get(k) ?? ambiguousImageSubsBy.current.set(k, new Map()).get(k)!}
         query={sideQuery}
         onQuery={setSideQuery}
         onStarted={started}
@@ -4241,7 +4254,7 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
 // afterTs: the time of the log's last entry when it went; read anew (other
 // seqs), only a turn after that can be it.)
 // (wentSeen: when one found gone to a subagent was first shown, its note let go of WENT_SHOWN_MS after.)
-type Sent = ConvoPending & { bind: string; after: number; gen: number; at: number; was?: string; afterTs?: string; beforeQueued?: number[]; looked?: boolean; wentSeen?: number; sinceAt?: number /* (the agent's state's time as the gateway said it when sent) */; relook?: number /* (looked at again: a queued one, its turn over) */ }
+type Sent = ConvoPending & { bind: string; after: number; gen: number; at: number; idleSinceMs?: number; was?: string; afterTs?: string; beforeQueued?: number[]; looked?: boolean; wentSeen?: number; sinceAt?: number /* (the agent's state's time as the gateway said it when sent) */; relook?: number /* (looked at again: a queued one, its turn over) */ }
 
 // What was sent and not seen in the log yet, as this tab kept it (the page
 // reloaded meanwhile): looked for again in all of the log, by its time as
@@ -4687,7 +4700,7 @@ function buildAgentListRows(opts: {
 
 // The conversation of one agent, and what is sent to it. Keyed by the
 // agent: nothing of another's (its draft, what was sent, a stop) carries over.
-function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
+function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpenTab, previewTabKey, onPinTab: _onPinTab, onInteract, active, keysActive, isSecondary, isInSplit, externalSide, sharedRows, sidebarRowMenuRef, tabTitle, tabProgram, splitKey, splitDir, onSplitDirToggle, onSplitOpen, onSplitParentChild, onSplitClose, onSplitSwap, onSplitExpand, onNewSubagent, onHead, onLiveMark, onLiveStatus, toast, composerEnter, sent, setSent, sending, setSending, used, queuedCarry, ambiguousImageSubs, lead, onClosed, onStarted, onViewList, liveAgentsRef, starting, query, onQuery }: {
   onHead?: (h: AgentsHead | null) => void
   onLiveMark?: (m: ({ key: string; clear: true } | ({ key: string; clear?: false } & LiveTabMark)) | null) => void
   onLiveStatus?: (s: ({ key: string; clear: true } | ({ key: string; clear?: false } & ActivePaneLiveStatus)) | null) => void
@@ -4702,6 +4715,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
   setSending: (v: boolean) => void
   used: Map<string, Set<number>>
   queuedCarry: Map<string, QueuedConsumedCarry[]> // per reading: the turns that confirmed one
+  ambiguousImageSubs: Map<string, Map<number, number>> // sticky latch for unresolved [Image #N] conflicts
   lead?: ReactNode
   onClosed: (key: string) => void // (a pane closed from here: this one's, or another's from its row's menu)
   onStarted: (s: SessionInfo, pane: string, first: string, parent?: NewSubagentParent, meta?: NewAgentStartMeta) => void // (a copy of one started: gone to, its first message in its composer)
@@ -5969,6 +5983,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       convo.status === 'ready' || (agy && convo.status === 'none' && (convo.queued?.length ?? 0) > 0)
     const key = bindKey + ' ' + convo.gen
     const existingCarry = queuedCarry.get(key) ?? []
+    const existingAmbiguous = ambiguousImageSubs.get(key)
     const hasMineSent = sent.some((p) => ofThis(p.bind))
     if (!canReconcileSent || (!hasMineSent && existingCarry.length === 0)) return
     let u = used.get(key)
@@ -5978,6 +5993,9 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     }
     if (!queuedCarry.has(key) && queuedCarry.size > 0) {
       queuedCarry.clear()
+    }
+    if (!ambiguousImageSubs.has(key) && ambiguousImageSubs.size > 0) {
+      ambiguousImageSubs.clear()
     }
     let changed = false
     const mine = hasMineSent
@@ -5998,131 +6016,132 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     )
     const entrySubs = buildUserEntrySubmissions(recentEntries)
     const allQueueSubs = queueRows(convo.queued)
-    let nextCarry = existingCarry
-    if (existingCarry.length > 0) {
-      const claimed = claimQueuedCarryEntries({
-        carry: existingCarry,
-        entrySubs,
-        allQueueSubs,
-        used: u,
-        nowMs: Date.now(),
-        agentKind: convo.bind?.agent ?? (agy ? 'agy' : undefined),
-        agentStatus: agent?.status,
-      })
-      for (const ck of claimed.claimedKeys) u.add(ck)
-      nextCarry = claimed.nextCarry
-    }
-    if (!hasMineSent) {
-      if (nextCarry.length > 0) queuedCarry.set(key, nextCarry.slice(-QUEUED_CARRY_MAX))
-      else queuedCarry.delete(key)
-      if (u.size > 200) for (const q of [...u].sort((x, y) => Math.abs(x) - Math.abs(y)).slice(0, 100)) u.delete(q)
-      return
-    }
-    const subs: Submission[] = [
-      ...entrySubs,
-      // (Not while the queue is not shown, or the message would show nowhere.)
-      ...(queueShown ? allQueueSubs : []),
-    ]
-    const found = pairSent(mineForThis, subs, u)
-    let anyArrived = false
-    for (const { p, s } of found) {
-      u.add(s.key)
-      if (s.seq === undefined) {
-        nextCarry = appendQueuedCarry(nextCarry, {
-          id: p.id,
-          text: p.text,
-          after: p.after,
-          afterTs: p.afterTs,
-          at: p.at,
-          queueKey: s.key,
-        })
-      }
-      if (
-        sameMessage(s.text, p.text, s.imagePaths) ||
-        sameOrTruncatedMessage(s.text, p.text, s.imagePaths, s.truncated) ||
-        (s.seq === undefined && !s.ts && matchesUntimedQueueText(s.text, p.text))
-      ) {
-        arrived.current.add(p.id)
-        anyArrived = true
-        if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
-        if (p.was !== undefined && getDraft(draftKey) === p.was) {
-          keepDraft(draftKey, '')
-        }
-      }
-    }
-    if (nextCarry.length > 0) queuedCarry.set(key, nextCarry.slice(-QUEUED_CARRY_MAX))
+    // Single source of truth (`reconcileStrongSent`): enforces strong/weak
+    // evidence separation, 1-to-1 priority before atomic newline-separated
+    // merged turns (including cross carry+sent and Codex unqueued batches),
+    // and never deletes `Sent` or clears `was` on weak untimed queue rows.
+    const res = reconcileStrongSent({
+      mineForThis,
+      entrySubs,
+      allQueueSubs,
+      queueShown,
+      used: u,
+      existingCarry,
+      ambiguousImageSubs: existingAmbiguous,
+      nowMs: Date.now(),
+      agentKind: convo.bind?.agent ?? (agy ? 'agy' : undefined),
+      agentStatus: agent?.status,
+      isSameMessage: (s, p) => (s.hasMixedImageSources ? sameSubmissionMessage(s, p.text) : sameMessage(s.text, p.text, s.imagePaths)),
+      resolveMerged: (waiting, paired, gone) => matchMergedSent(waiting, paired, gone),
+    })
+    for (const ck of res.claimedUsedKeys) u.add(ck)
+    if (res.nextCarry.length > 0) queuedCarry.set(key, res.nextCarry.slice(-QUEUED_CARRY_MAX))
     else queuedCarry.delete(key)
+    if (res.nextAmbiguousImageSubs.size > 0) ambiguousImageSubs.set(key, res.nextAmbiguousImageSubs)
+    else ambiguousImageSubs.delete(key)
     if (u.size > 200) for (const q of [...u].sort((x, y) => Math.abs(x) - Math.abs(y)).slice(0, 100)) u.delete(q)
-    const gone = new Set(found.map((f) => f.p.id))
-    // (Put back in its input together, sent by one Enter as one message: the
-    // others in it went too, whichever of them it was paired with — the log
-    // read before the Enter's answer came, the first by its own words. Only
-    // where that message is exactly a run of them, one after another, as
-    // Codex joins them: not one whose words merely appear in it — p14b-1.)
-    for (const { p, s } of found) {
-      if (!p.unqueued) continue
-      const whole = squeezed(s.text)
-      const group = mine.filter((q) => q.unqueued && ofThis(q.bind)).sort((a, b) => a.id - b.id)
-      const at = group.findIndex((q) => q.id === p.id)
-      run: for (let i = 0; i <= at; i++)
-        for (let j = at; j < group.length; j++) {
-          if (j === i) continue
-          if (squeezed(group.slice(i, j + 1).map((q) => q.text).join('\n')) === whole) {
-            for (const q of group.slice(i, j + 1)) gone.add(q.id)
-            break run
-          }
-        }
+    if (!hasMineSent) return
+    const mineById = new Map(mineForThis.map((p) => [p.id, p]))
+    for (const id of res.arrivedIds) {
+      arrived.current.add(id)
+      if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
     }
-    // (When an agent — e.g. Antigravity CLI — combines multiple queued messages
-    // into a single logged user turn, pairSent only pairs the first pending row
-    // with that submission. Reconcile exact multi-message merges in order and
-    // multiplicity so a single logged turn can NEVER consume duplicate pending
-    // sends beyond what the turn actually contains.)
-    const mergedMatches = matchMergedSent(mine.filter((p) => ofThis(p.bind)), found, gone)
-    for (const { p: q } of mergedMatches) {
-      gone.add(q.id)
-      arrived.current.add(q.id)
-      anyArrived = true
-      if (q.was !== undefined && getDraft(draftKey) === q.was) {
+    for (const id of res.clearDraftIds) {
+      const p = mineById.get(id)
+      if (p && p.was !== undefined && getDraft(draftKey) === p.was) {
         keepDraft(draftKey, '')
       }
     }
+    const anyArrived = res.anyArrived
     if (anyArrived) {
       setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
     }
-    if (gone.size || changed) {
-      setSent(() => mine.filter((p) => !gone.has(p.id)))
+    if (res.goneIds.size || changed) {
+      setSent(() => mine.filter((p) => !res.goneIds.has(p.id)))
     }
   }, [convo.entries, convo.queued, convo.gen, convo.status, sent, bindKey, queueShown, agy, agent?.status])
+  const currentQueuedCarry = queuedCarry.get(bindKey + ' ' + convo.gen)
+  const carryHasLeftTimer = !!currentQueuedCarry?.some((c) => c.leftQueueAtMs !== undefined)
+  const matchedNowMs = hasPendingForThisBind && carryHasLeftTimer ? queueHandoffNowMs : 0
+  const { matchedPendingIds, weakSuppressedIds } = useMemo(() => {
+    const weak = new Set<number>()
+    if (!hasPendingForThisBind) return { matchedPendingIds: new Set<number>(), weakSuppressedIds: weak }
+    const hidden = computeMatchedPendingIds(
+      {
+        convoStatus: convo.status,
+        convoGen: convo.gen,
+        convoEntries: convo.entries,
+        convoQueued: convo.queued,
+        agy,
+        queueShown,
+        agentStatus: agent?.status,
+        bindKey,
+        zeroKey,
+        sent,
+        used: used.get(bindKey + ' ' + convo.gen),
+        queuedCarry: currentQueuedCarry,
+        ambiguousImageSubs: ambiguousImageSubs.get(bindKey + ' ' + convo.gen),
+        nowMs: matchedNowMs || Date.now(),
+      },
+      weak,
+    )
+    return { matchedPendingIds: hidden, weakSuppressedIds: weak }
+  }, [hasPendingForThisBind, convo.status, convo.gen, convo.entries, convo.queued, agy, queueShown, agent?.status, bindKey, zeroKey, sent, used, currentQueuedCarry, matchedNowMs])
+  const weakSuppressedSig = weakSuppressedIds.size ? [...weakSuppressedIds].sort((a, b) => a - b).join(',') : ''
+  const isBusyForPending = Boolean(working || agent?.status === 'working')
+  // Anchor `idleSinceMs` for each waiting pending item: paused while the agent
+  // is actively working (or while hidden under a visible untimed queue), and
+  // anchored to the exact moment the agent transitions from working to idle.
+  useEffect(() => {
+    setSent((ps) => {
+      const next = syncPendingIdleAnchors(ps, {
+        ofThis,
+        isBusyNow: isBusyForPending,
+        nowMs: Date.now(),
+        weakHiddenIds: weakSuppressedIds,
+      })
+      return next ?? ps
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sent, isBusyForPending, bindKey, weakSuppressedSig])
   // Nothing in the log a moment on, which is rare (it writes a row on taking
   // Enter): the screen read once, for the one thing it can show for sure, the
   // words still in its box. A command writes no row of its own, and its note
   // is let go of soon (a panel it opened holds it, as that is its answer).
-  // Later still, one quiet line: the conversation has not caught up. Nothing
-  // here says a message did not arrive: nothing here can know that.
+  // Later still (only after QUIET_AFTER_MS of continuous non-working time),
+  // one calm sync note. Nothing here says a message did not arrive.
   useEffect(() => {
     const open = sent.filter((p) => p.state === 'waiting' && !p.unknownResult && ofThis(p.bind))
     if (!open.length) return
-    // (A command's note, while its panel is open: held, nothing to wake for.)
-    const dues = open.flatMap((p) => (isCommand(p.text) ? (panelOpen ? [] : [p.at + COMMAND_NOTE_MS]) : [...(p.looked ? [] : [p.at + LOOK_AFTER_MS]), ...(p.quiet ? [] : [p.at + QUIET_AFTER_MS])]))
+    const dues = computePendingTimerDues(open, {
+      panelOpen,
+      isBusyNow: isBusyForPending,
+      weakHiddenIds: weakSuppressedIds,
+      commandNoteMs: COMMAND_NOTE_MS,
+      lookAfterMs: LOOK_AFTER_MS,
+      quietAfterMs: QUIET_AFTER_MS,
+    })
     if (!dues.length) return
     const timer = setTimeout(() => {
       const now = Date.now()
       setSent((ps) => {
-        const next = ps.flatMap((p) => {
-          if (p.state !== 'waiting' || !ofThis(p.bind)) return [p]
-          if (isCommand(p.text)) return now - p.at >= COMMAND_NOTE_MS && !panelNow.current ? [] : [p]
-          let q = p
-          if (!q.looked && now - q.at >= LOOK_AFTER_MS) q = { ...q, looked: true, ...(now - q.at < LOOK_WITHIN_MS ? { look: 'looking' as const } : {}) }
-          if (!q.quiet && now - q.at >= QUIET_AFTER_MS) q = { ...q, quiet: true }
-          return [q]
+        const next = advancePendingTimers(ps, {
+          ofThis,
+          panelOpenNow: panelNow.current,
+          isBusyNow: isBusyForPending,
+          nowMs: now,
+          weakHiddenIds: weakSuppressedIds,
+          commandNoteMs: COMMAND_NOTE_MS,
+          lookAfterMs: LOOK_AFTER_MS,
+          lookWithinMs: LOOK_WITHIN_MS,
+          quietAfterMs: QUIET_AFTER_MS,
         })
-        return next.length === ps.length && next.every((p, i) => p === ps[i]) ? ps : next
+        return next ?? ps
       })
     }, Math.max(0, Math.min(...dues) - Date.now()) + 50)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sent, panelOpen])
+  }, [sent, panelOpen, working, agent?.status, bindKey, weakSuppressedSig])
   // (Which were asked after is kept outside this page: going to another
   // agent and back builds it anew, and the same read must not go twice.)
   useEffect(() => {
@@ -6137,17 +6156,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       const relook = p.relook ?? 0
       const after = (f: (q: Sent) => Sent) => setSent((ps) => ps.map((q) => (q.id === p.id && q.bind === bind && (q.relook ?? 0) === relook && q.state === 'waiting' ? f(q) : q)))
       api<{ waiting: boolean; known: boolean; view?: string; went?: ConvoWent | null }>('POST', `/api/sessions/${sid}/conversation/sent-missing`, { ...pressBody(), text: p.text, ago: Date.now() - p.at }, { timeoutMs: PRESS_MS })
-        .then((r) =>
-          after((q) =>
-            // (Found in a subagent's own log: where it went, for sure.)
-            r.went
-              ? { ...q, look: { went: r.went } }
-              : // (Its words, on the screen, in the box of this conversation.)
-                r.known && r.waiting && (!r.view || r.view === 'main')
-                ? { ...q, look: undefined, state: 'stuck' as const, queued: false, ...(q.queued ? { unqueued: true } : {}) }
-                : { ...q, look: undefined },
-          ),
-        )
+        .then((r) => after((q) => applySentMissingResult(q, r)))
         .catch(() => after((q) => ({ ...q, look: undefined })))
     }
   }, [sent, convo.bind, sid, bindKey])
@@ -6174,30 +6183,6 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [working, codex, bindKey])
-  const currentQueuedCarry = queuedCarry.get(bindKey + ' ' + convo.gen)
-  const carryHasLeftTimer = !!currentQueuedCarry?.some((c) => c.leftQueueAtMs !== undefined)
-  const matchedNowMs = hasPendingForThisBind && carryHasLeftTimer ? queueHandoffNowMs : 0
-  const matchedPendingIds = useMemo(
-    () =>
-      !hasPendingForThisBind
-        ? new Set<number>()
-        : computeMatchedPendingIds({
-            convoStatus: convo.status,
-            convoGen: convo.gen,
-            convoEntries: convo.entries,
-            convoQueued: convo.queued,
-            agy,
-            queueShown,
-            agentStatus: agent?.status,
-            bindKey,
-            zeroKey,
-            sent,
-            used: used.get(bindKey + ' ' + convo.gen),
-            queuedCarry: currentQueuedCarry,
-            nowMs: matchedNowMs || Date.now(),
-          }),
-    [hasPendingForThisBind, convo.status, convo.gen, convo.entries, convo.queued, agy, queueShown, agent?.status, bindKey, zeroKey, sent, used, currentQueuedCarry, matchedNowMs],
-  )
   const shownSent = useMemo(
     () => sent.filter((p) => (p.bind === bindKey || (!!zeroKey && p.bind === zeroKey)) && !matchedPendingIds.has(p.id)),
     [sent, bindKey, zeroKey, matchedPendingIds],
@@ -7601,7 +7586,22 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     const id = Date.now() * 100 + (++sentN.current % 100)
     const mark = (extra: Partial<Sent>) => setSent((ps) => ps.map((p) => (p.id === id ? { ...p, ...extra } : p)))
     const drop = () => setSent((ps) => ps.filter((p) => p.id !== id))
-    setSent((ps) => [...ps, { id, text, shown, beforeQueued: queueRows(convo.queued).map((q) => q.key), state: 'sending' as const, bind: bindKey, after, afterTs, gen: convo.gen, at, sinceAt: cur.row && !cur.row.lost ? cur.row.a.since : undefined }].slice(-5))
+    setSent((ps) =>
+      appendPendingSent(ps, {
+        id,
+        text,
+        shown,
+        beforeQueued: queueRows(convo.queued).map((q) => q.key),
+        state: 'sending' as const,
+        bind: bindKey,
+        after,
+        afterTs,
+        gen: convo.gen,
+        at,
+        idleSinceMs: isWorkingNow ? undefined : at,
+        sinceAt: cur.row && !cur.row.lost ? cur.row.a.since : undefined,
+      }),
+    )
     // The box is emptied with it (the draft kept too, even if put aside
     // meanwhile, or shown by another of this page since); what it held comes
     // back if the message is refused.
@@ -7640,7 +7640,14 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         setRecentInterrupt(null)
         // (Queued: said so once it is — Tab pressed — not before: review q-2.)
         const codexQueued = b.agent === 'codex' && (!!queue || !!r?.queued)
-        mark({ state: 'waiting', ...(codexQueued ? { queued: true } : {}) })
+        const isSteering = isWorkingNow && !codexQueued && (b.agent === 'codex' ? true : !!queue)
+        const isQueuedAfter = isWorkingNow && !codexQueued && !isSteering
+        mark({
+          state: 'waiting',
+          ...(codexQueued ? { queued: true } : {}),
+          ...(isQueuedAfter ? { queuedAfterTurn: true } : {}),
+          ...(isSteering ? { steeringTurn: true } : {}),
+        })
         convo.refresh() // (it is in its log already: read now, not at the next tick)
         if (isFirstMessage) {
           clearTimeout(firstMsgRefreshTimerRef.current)
@@ -7775,7 +7782,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
           // Helper daemon write result unconfirmed (409 corrald_unknown_result):
           // do not auto-resend; show warning right below the message in the thread.
           mark({ state: 'waiting', unknownResult: true })
-          return { ok: false, status: 'rejected', error: t('corrald.unknownResult'), uncertain: true }
+          return { ok: false, status: 'rejected', error: t('convo.pending.unknownResult'), uncertain: true }
         }
         if (e instanceof ApiError && (e.code === 'unknown' || e.code === 'network')) {
           // (It is looked for as one sent; the draft comes back until it is seen.)
@@ -9073,7 +9080,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
 
   const setSentRef = useRef(setSent)
   setSentRef.current = setSent
-  const stableDismiss = useCallback((id: number) => setSentRef.current((ps) => ps.filter((p) => p.id !== id)), [])
+  const stableDismiss = useCallback((id: number) => setSentRef.current((ps) => dismissPendingSent(ps, id)), [])
 
   const resendRef = useRef<(id: number) => void>(() => {})
   resendRef.current = (id: number) => {
@@ -9118,8 +9125,27 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       lookedAt.delete(id * 10 + (p.relook ?? 0))
       const others = new Set(joined ? group.filter((q) => q.id !== id).map((q) => q.id) : [])
       const shown = joined ? group.map((q) => q.shown ?? q.text).join('\n') : undefined
+      const now = Date.now()
+      const busyNow = agentNow.current ? agentNow.current.status === 'working' : working
       setSent((ps) =>
-        ps.flatMap((q) => (others.has(q.id) ? [] : q.id === id ? [{ ...q, ...(joined ? { text: all, shown } : {}), state: 'waiting' as const, look: undefined, looked: false, quiet: false, at: Date.now() }] : [q])),
+        ps.flatMap((q) =>
+          others.has(q.id)
+            ? []
+            : q.id === id
+              ? [
+                  {
+                    ...q,
+                    ...(joined ? { text: all, shown } : {}),
+                    state: 'waiting' as const,
+                    look: undefined,
+                    looked: false,
+                    quiet: false,
+                    at: now,
+                    idleSinceMs: busyNow ? undefined : now,
+                  },
+                ]
+              : [q],
+        ),
       )
       // (Read now and a little later, as a send is: an answer quick enough
       // may come and go between two of herdr's words, none to wake a read.)

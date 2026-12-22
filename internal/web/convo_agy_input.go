@@ -3265,14 +3265,216 @@ END {
 //	▸ first queued message
 //	  wrapped continuation line
 var (
-	agyQueuedBulletRe     = regexp.MustCompile(`^[ \t]*[▸►▶][ \t]+(.+?)\s*$`)
-	agyQueuedHintRe       = regexp.MustCompile(`\s*\(alt\+m to send immediately\)\s*$`)
-	agyQueuedPausedRe     = regexp.MustCompile(`(?i)^[ \t]*queued[ \t]+messages[ \t]+are[ \t]+paused\b`)
-	agyQueuedEditRe       = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages[ \t]*$`)
-	agyQueuedEditFooterRe = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages(?:[ \t]|$)`)
-	agyQueuedContRe       = regexp.MustCompile(`^(?:  |\t)[ \t]*[^ \t]`)
-	agyQueuedNonCont      = regexp.MustCompile(`^[ \t]*(?:●|⎿|▸|►|▶|▾|⋮)`)
+	agyQueuedBulletRe         = regexp.MustCompile(`^[ \t]*[▸►▶][ \t]+(.+?)\s*$`)
+	agyQueuedHintRe           = regexp.MustCompile(`\s*\(alt\+m to send immediately\)\s*$`)
+	agyQueuedPausedRe         = regexp.MustCompile(`(?i)^[ \t]*queued[ \t]+messages[ \t]+are[ \t]+paused\b`)
+	agyQueuedEditRe           = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages[ \t]*$`)
+	agyQueuedEditFooterRe     = regexp.MustCompile(`(?i)^[ \t]*press[ \t]+(?:↑|up)[ \t]+to[ \t]+edit[ \t]+queued[ \t]+messages(?:[ \t]|$)`)
+	agyQueuedContRe           = regexp.MustCompile(`^(?:  |\t)[ \t]*[^ \t]`)
+	agyQueuedNonCont          = regexp.MustCompile(`^[ \t]*(?:●|⎿|▸|►|▶|▾|⋮)`)
+	agyQueuedAttachCtrlORe    = regexp.MustCompile(`^[ \t]*[▸►▶▾][ \t]+📎\s*(.+?)\s*\(ctrl\+o to (?:expand|collapse)\)\s*$`)
+	agyQueuedAttachCountRe    = regexp.MustCompile(`(?i)\b(\d+)\s+(?:image\(s\)|images?|media\s+attached)\b`)
+	agyQueuedAttachImageExtRe = regexp.MustCompile(`(?i)\.(?:png|jpe?g|gif|webp)\b`)
+	agyQueuedIndentedRe       = regexp.MustCompile(`^[ \t]+`)
 )
+
+func agyAttachChipImageCount(label string) int {
+	if m := agyQueuedAttachCountRe.FindStringSubmatch(label); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			return n
+		}
+	}
+	if agyQueuedAttachImageExtRe.MatchString(label) {
+		return 1
+	}
+	low := strings.ToLower(label)
+	if strings.Contains(low, "image") || strings.Contains(low, "media") {
+		return 1
+	}
+	return 0
+}
+
+// agyExtractQueuedForDisplay extracts queued user messages directly above agy's
+// active input box [top..bot] for UI display and reconciliation. Unlike
+// agyExtractQueuedItems (used by agyActiveQueuedDigestWithCols, which stays
+// strictly fail-closed on any "(ctrl+o to expand|collapse)"), this recognizes
+// collapsible attachment chip lines ("▸ 📎 1 image(s) ... (ctrl+o to expand)")
+// inside the contiguous queue block and records ImageCount on the associated
+// convo.Queued item while still failing closed on non-attachment ctrl+o lines
+// and isolating historical chips above "●"/"⋮"/divider boundaries.
+func agyExtractQueuedForDisplay(lines []string, top, bot int) ([]convo.Queued, bool) {
+	hasFooterHint := false
+	for i := bot + 1; i < len(lines); i++ {
+		if agyQueuedEditFooterRe.MatchString(lines[i]) || strings.Contains(strings.ToLower(lines[i]), "alt+m to send immediately") {
+			hasFooterHint = true
+			break
+		}
+	}
+	end := top - 1
+	if end >= 0 && trimAgyASCIISpace(lines[end]) == "" {
+		end--
+	}
+	if end < 0 {
+		return nil, false
+	}
+	minStart := max(0, end-64)
+	blockStart := end + 1
+	sawPausedHeader := false
+	sawBlockHint := false
+	pendingCont := false
+	bounded := false
+	stopIdx := -1
+	for i := end; i >= minStart; i-- {
+		raw := lines[i]
+		if trimAgyASCIISpace(raw) == "" {
+			bounded = true
+			break
+		}
+		if agyQueuedPausedRe.MatchString(raw) {
+			if pendingCont {
+				return nil, false
+			}
+			sawPausedHeader = true
+			blockStart = i
+			bounded = true
+			break
+		}
+		if agyQueuedAttachCtrlORe.MatchString(raw) {
+			pendingCont = false
+			blockStart = i
+			continue
+		}
+		if m := agyQueuedBulletRe.FindStringSubmatch(raw); m != nil {
+			b := strings.TrimSpace(m[1])
+			if strings.Contains(b, "(ctrl+o to expand)") || strings.Contains(b, "(ctrl+o to collapse)") {
+				return nil, false
+			}
+			pendingCont = false
+			blockStart = i
+			continue
+		}
+		if agyQueuedEditRe.MatchString(raw) {
+			if pendingCont {
+				return nil, false
+			}
+			sawBlockHint = true
+			blockStart = i
+			continue
+		}
+		if agyQueuedContRe.MatchString(raw) && !agyQueuedNonCont.MatchString(raw) && !isAgyDivider(raw) {
+			pendingCont = true
+			blockStart = i
+			continue
+		}
+		stopIdx = i
+		bounded = true
+		break
+	}
+	if !bounded && minStart > 0 {
+		return nil, false
+	}
+	if pendingCont {
+		return nil, false
+	}
+	if stopIdx >= 0 {
+		sr := lines[stopIdx]
+		if !isAgyDivider(sr) && !agyCol0AssistantRe.MatchString(sr) {
+			for j := stopIdx - 1; j >= 0; j-- {
+				if isAgyDivider(lines[j]) || agyCol0AssistantRe.MatchString(lines[j]) {
+					break
+				}
+				if agyQueuedBulletRe.MatchString(lines[j]) {
+					return nil, false
+				}
+			}
+		}
+	}
+	if blockStart > end {
+		return nil, false
+	}
+	type rawQueued struct {
+		text       string
+		imageCount int
+	}
+	var rawItems []rawQueued
+	pendingImages := 0
+	lastChipLabel := ""
+	lastChipIndented := false
+	inAttachChip := false
+	for i := blockStart; i <= end; i++ {
+		raw := lines[i]
+		if agyQueuedPausedRe.MatchString(raw) {
+			inAttachChip = false
+			continue
+		}
+		if m := agyQueuedAttachCtrlORe.FindStringSubmatch(raw); m != nil {
+			label := strings.TrimSpace(m[1])
+			pendingImages += agyAttachChipImageCount(label)
+			lastChipLabel = "📎 " + label
+			lastChipIndented = agyQueuedIndentedRe.MatchString(raw)
+			inAttachChip = true
+			continue
+		}
+		if m := agyQueuedBulletRe.FindStringSubmatch(raw); m != nil {
+			inAttachChip = false
+			rawItems = append(rawItems, rawQueued{
+				text:       strings.TrimSpace(m[1]),
+				imageCount: pendingImages,
+			})
+			pendingImages = 0
+			lastChipLabel = ""
+			lastChipIndented = false
+			continue
+		}
+		if agyQueuedEditRe.MatchString(raw) {
+			inAttachChip = false
+			continue
+		}
+		if !inAttachChip && len(rawItems) > 0 && agyQueuedContRe.MatchString(raw) {
+			rawItems[len(rawItems)-1].text += " " + strings.TrimSpace(raw)
+		}
+	}
+	if pendingImages > 0 || lastChipLabel != "" {
+		if len(rawItems) > 0 && lastChipIndented {
+			rawItems[len(rawItems)-1].imageCount += pendingImages
+		} else if len(rawItems) == 0 && (sawPausedHeader || sawBlockHint || hasFooterHint) && lastChipLabel != "" {
+			rawItems = append(rawItems, rawQueued{
+				text:       lastChipLabel,
+				imageCount: pendingImages,
+			})
+		}
+	}
+	if len(rawItems) == 0 {
+		return nil, false
+	}
+	hasInlineHint := false
+	for _, it := range rawItems {
+		if strings.Contains(it.text, "(ctrl+o to expand)") || strings.Contains(it.text, "(ctrl+o to collapse)") {
+			return nil, false
+		}
+		if agyQueuedHintRe.MatchString(it.text) {
+			hasInlineHint = true
+		}
+	}
+	if !sawPausedHeader && !sawBlockHint && !hasFooterHint && !hasInlineHint {
+		return nil, false
+	}
+	out := make([]convo.Queued, 0, len(rawItems))
+	for _, it := range rawItems {
+		text := strings.TrimSpace(agyQueuedHintRe.ReplaceAllString(it.text, ""))
+		if text == "" {
+			text = strings.TrimSpace(it.text)
+		}
+		if text == "" {
+			continue
+		}
+		out = append(out, convo.Queued{Text: text, ImageCount: it.imageCount})
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
 
 // agyExtractQueuedItems extracts normalized queued messages directly above
 // agy's active input box [top..bot] using a single shared set of structure and
@@ -3431,13 +3633,9 @@ func agyQueuedOnScreenWithCols(screen string, paneCols int) []convo.Queued {
 	if !boxed {
 		return nil
 	}
-	items, ok := agyExtractQueuedItems(lines, top, bot, true)
+	out, ok := agyExtractQueuedForDisplay(lines, top, bot)
 	if !ok {
 		return nil
-	}
-	out := make([]convo.Queued, 0, len(items))
-	for _, text := range items {
-		out = append(out, convo.Queued{Text: text})
 	}
 	return out
 }
