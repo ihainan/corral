@@ -1394,6 +1394,8 @@ export function InlineReply({
       act?.()
     },
     onSent: (meta) => {
+      const pendingSnap = replySubmitRef.current
+      replySubmitRef.current = null
       if (target.agent === 'agy' && meta && isAgyIntermediateReply(meta.sentScreen?.text, meta)) {
         for (const id of inlineFastReloadTimersRef.current) window.clearTimeout(id)
         inlineFastReloadTimersRef.current = [
@@ -1402,11 +1404,11 @@ export function InlineReply({
         ]
         return
       }
-      const snap = replySubmitRef.current ?? {
+      const snap = pendingSnap ?? {
         gen: promptGenRef.current,
         approvalKey: approvalKeyNowRef.current,
-        digest: meta?.sentScreen?.digest ?? '',
-        instanceId: meta?.sentScreen?.instance_id ?? '',
+        digest: meta?.sentScreen?.digest ?? screenNowRef.current?.digest ?? '',
+        instanceId: meta?.sentScreen?.instance_id ?? screenNowRef.current?.instance_id ?? '',
       }
       const resolvedSnap = {
         gen: snap.gen,
@@ -1651,7 +1653,9 @@ export function InlineReply({
     setScreen,
     load,
     () => {
-      const snap = driveSubmitRef.current ?? {
+      const pendingSnap = driveSubmitRef.current
+      driveSubmitRef.current = null
+      const snap = pendingSnap ?? {
         gen: promptGenRef.current,
         approvalKey: approvalKeyNowRef.current,
         digest: screenNowRef.current?.digest ?? '',
