@@ -145,9 +145,25 @@ const markdownUrl = loadFile(
   true,
 )
 const mdMod = await import(markdownUrl)
-const { Markdown, SafeMarkdown, ConvoLinkOpenContext, splitStableMarkdownChunks, __setMarkdownChunkRenderListener } = mdMod
+const {
+  Markdown,
+  SafeMarkdown,
+  CodeSpanOf,
+  ConvoLinkOpenContext,
+  splitStableMarkdownChunks,
+  __setMarkdownChunkRenderListener,
+  __renderMarkdownUnchunkedForTest,
+} = mdMod
 assert.equal(typeof SafeMarkdown, 'function')
 assert.equal(typeof ConvoLinkOpenContext, 'object')
+
+function clickButton(btn) {
+  const key = Object.keys(btn).find((k) => k.startsWith('__reactProps$'))
+  assert.ok(key && typeof btn[key]?.onClick === 'function', 'button must have React onClick handler')
+  flushSync(() => {
+    btn[key].onClick({ preventDefault() {}, stopPropagation() {} })
+  })
+}
 
 // Lightweight in-memory DOM for real React 19 createRoot + flushSync
 function createMiniDOM() {
@@ -341,11 +357,38 @@ console.log('[perf-md] stage 1: byte-for-byte HTML parity (headings, tables, lis
   assert.equal(chunks[chunks.length - 1].committed, false, 'last chunk must be trailing')
   assert.ok(chunks[chunks.length - 1].text.includes('def unclosed_stream'), 'unclosed fence must stay in trailing chunk')
 
-  // Verify deterministic heading slug resolution across chunks including Setup-1 collision.
-  const allSlugs = chunks.flatMap((c) => (c.resolvedSlugsKey ? c.resolvedSlugsKey.split('\u0000') : []))
-  assert.deepEqual(allSlugs, ['setup', 'setup-1', 'setup-2', 'setup-1-1', 'setup-3'])
+  // Full byte-for-byte HTML parity against single-pass blocks() across all combinations.
+  for (const soft of [false, true]) {
+    for (const truncated of [false, true]) {
+      for (const headingScope of [undefined, 'doc']) {
+        const want = renderToStaticMarkup(
+          React.createElement(__renderMarkdownUnchunkedForTest, {
+            text: complexDoc,
+            onCopyCode: () => {},
+            soft,
+            truncated,
+            headingScope,
+          }),
+        )
+        const got = renderToStaticMarkup(
+          React.createElement(Markdown, {
+            text: complexDoc,
+            onCopyCode: () => {},
+            soft,
+            truncated,
+            headingScope,
+          }),
+        )
+        assert.equal(
+          got,
+          want,
+          `byte-for-byte parity drift (soft=${soft}, truncated=${truncated}, headingScope=${headingScope})`,
+        )
+      }
+    }
+  }
 
-  // Compare chunked Markdown with headingScope vs full single-pass allowHtml=true heading slugs.
+  // Verify exact heading IDs including Setup-1 collision.
   const chunkedHtmlWithIds = renderToStaticMarkup(
     React.createElement(Markdown, {
       text: complexDoc,
@@ -365,6 +408,68 @@ console.log('[perf-md] stage 1: byte-for-byte HTML parity (headings, tables, lis
   const copyButtons = chunkedHtmlWithIds.match(/class="md-code-copy"/g) ?? []
   assert.equal(copyButtons.length, 1, 'closed committed code block keeps copy button while truncated unclosed trailing hides it')
 
+  // P2-2 regression: list with unclosed nested fence followed by blank line + indented whitespace-only line.
+  for (const listEdge of [
+    '- a\n  ~~~js\n  code\n\n  \nend',
+    '- a\n  ~~~js\n  code\n\n  \n  \nend',
+    '- a\n  ~~~js\n  code\n  \nend',
+    '1. a\n   ~~~js\n   code\n\n   \n- b',
+  ]) {
+    const want = renderToStaticMarkup(
+      React.createElement(__renderMarkdownUnchunkedForTest, { text: listEdge, onCopyCode: () => {} }),
+    )
+    const got = renderToStaticMarkup(
+      React.createElement(Markdown, { text: listEdge, onCopyCode: () => {} }),
+    )
+    assert.equal(got, want, `P2-2 list blank-line parity drift on ${JSON.stringify(listEdge)}`)
+  }
+  // Verify exact copied text on minimal P2-2 repro is "code\n" (preserving trailing newline).
+  {
+    const p22Doc = '- a\n  ~~~js\n  code\n\n  \nend'
+    const copied = []
+    const box = doc.createElement('div')
+    doc.body.appendChild(box)
+    const r = createRoot(box)
+    try {
+      flushSync(() => {
+        r.render(React.createElement(Markdown, { text: p22Doc, onCopyCode: (s) => copied.push(s) }))
+      })
+      const btn = box.querySelectorAll('button').find((b) => b.className === 'md-code-copy')
+      assert.ok(btn, 'P2-2 must render copy button on committed list fence')
+      clickButton(btn)
+      assert.deepEqual(copied, ['code\n'], 'P2-2 copied code must preserve trailing newline "code\\n"')
+    } finally {
+      flushSync(() => r.unmount())
+      doc.body.removeChild(box)
+    }
+  }
+
+  // P2-3 regression: carousel headings + subsequent top-level headings with headingScope="doc"
+  // must match single-pass blocks() byte-for-byte (never swap A and C IDs).
+  for (const carouselDoc of [
+    '~~~~carousel\n# A\n<!-- slide -->\n# B\n~~~~\n# C',
+    '~~~~carousel\n# A\n<!-- slide -->\n# B\n~~~~\n\n# C',
+    '~~~~carousel\n# A\n<!-- slide -->\n# B\n~~~~\n# A',
+  ]) {
+    const want = renderToStaticMarkup(
+      React.createElement(__renderMarkdownUnchunkedForTest, { text: carouselDoc, headingScope: 'doc' }),
+    )
+    const got = renderToStaticMarkup(
+      React.createElement(Markdown, { text: carouselDoc, headingScope: 'doc' }),
+    )
+    assert.equal(got, want, `P2-3 carousel headingScope parity drift on ${JSON.stringify(carouselDoc)}`)
+  }
+  {
+    const gotAC = renderToStaticMarkup(
+      React.createElement(Markdown, {
+        text: '~~~~carousel\n# A\n<!-- slide -->\n# B\n~~~~\n# C',
+        headingScope: 'doc',
+      }),
+    )
+    assert.ok(gotAC.includes('id="doc-a" data-md-slug="a">A<'), `P2-3 heading A must keep id="doc-a": ${gotAC}`)
+    assert.ok(gotAC.includes('id="doc-c" data-md-slug="c">C<'), `P2-3 heading C must keep id="doc-c": ${gotAC}`)
+  }
+
   // Verify streaming half-typed list marker ("-" / "1.") after single blank line does NOT split list prematurely.
   const halfList = '- item 1\n\n-'
   const halfChunks = splitStableMarkdownChunks(halfList)
@@ -382,9 +487,9 @@ console.log('[perf-md] stage 1: byte-for-byte HTML parity (headings, tables, lis
 }
 
 // ============================================================================
-// 2. Real React 19 React.memo proof: 30 committed paragraphs, 20 stream updates
+// 2. Real React 19 chunk memoization + P2-1 trailing-to-committed DOM/state reuse
 // ============================================================================
-console.log('[perf-md] stage 2: real React 19 block-level React.memo skip verification')
+console.log('[perf-md] stage 2: real React 19 chunk memoization & P2-1 trailing-to-committed identity reuse')
 {
   const paraPrefix = Array.from({ length: 30 }, (_, i) => `Paragraph ${i + 1}: **bold-${i + 1}** and \`code_${i + 1}\`.`).join('\n\n')
   const container = doc.createElement('div')
@@ -392,23 +497,33 @@ console.log('[perf-md] stage 2: real React 19 block-level React.memo skip verifi
   const root = createRoot(container)
 
   const renderCounts = new Map()
+  const codeSpanCalls = new Map()
   __setMarkdownChunkRenderListener((idx) => {
     renderCounts.set(idx, (renderCounts.get(idx) ?? 0) + 1)
   })
+  const countCodeSpan = (txt) => {
+    codeSpanCalls.set(txt, (codeSpanCalls.get(txt) ?? 0) + 1)
+    return null
+  }
 
   try {
     let tail = 'Streaming paragraph 31: '
     flushSync(() => {
       root.render(
-        React.createElement(Markdown, {
-          text: `${paraPrefix}\n\n${tail}`,
-          onCopyCode: () => {},
-        }),
+        React.createElement(
+          CodeSpanOf.Provider,
+          { value: countCodeSpan },
+          React.createElement(Markdown, {
+            text: `${paraPrefix}\n\n${tail}`,
+            onCopyCode: () => {},
+          }),
+        ),
       )
     })
 
     for (let i = 0; i < 30; i++) {
       assert.equal(renderCounts.get(i), 1, `committed chunk ${i} must render exactly once initially`)
+      assert.equal(codeSpanCalls.get(`code_${i + 1}`), 1, `child InlineCode in chunk ${i} must render once`)
     }
 
     // Stream 20 incremental token appends to paragraph 31, passing a brand-new
@@ -417,10 +532,14 @@ console.log('[perf-md] stage 2: real React 19 block-level React.memo skip verifi
       tail += `tok${step} `
       flushSync(() => {
         root.render(
-          React.createElement(Markdown, {
-            text: `${paraPrefix}\n\n${tail}`,
-            onCopyCode: () => { void step },
-          }),
+          React.createElement(
+            CodeSpanOf.Provider,
+            { value: countCodeSpan },
+            React.createElement(Markdown, {
+              text: `${paraPrefix}\n\n${tail}`,
+              onCopyCode: () => { void step },
+            }),
+          ),
         )
       })
     }
@@ -430,21 +549,110 @@ console.log('[perf-md] stage 2: real React 19 block-level React.memo skip verifi
       const c = renderCounts.get(i) ?? 0
       totalCommittedRenders += c
       assert.equal(c, 1, `committed chunk ${i} re-rendered during streaming! count=${c}`)
+      assert.equal(codeSpanCalls.get(`code_${i + 1}`), 1, `React 19 Fiber bailout must skip child InlineCode in chunk ${i}`)
     }
     assert.equal(totalCommittedRenders, 30, 'total renders across 30 committed chunks over 21 renders must be 30 (600 skipped)')
     assert.ok(container.textContent.includes('tok20'), 'streamed trailing text must be rendered')
 
-    // Now start paragraph 32: chunk 30 commits once, chunks 0..29 STILL stay at 1!
+    // Now start paragraph 32: chunk 30 commits without re-parsing (same text),
+    // chunks 0..29 STILL stay at 1!
+    const chunk30BeforeCommit = renderCounts.get(30)
     flushSync(() => {
       root.render(
-        React.createElement(Markdown, {
-          text: `${paraPrefix}\n\n${tail}\n\nParagraph 32 starts.`,
-          onCopyCode: () => {},
-        }),
+        React.createElement(
+          CodeSpanOf.Provider,
+          { value: countCodeSpan },
+          React.createElement(Markdown, {
+            text: `${paraPrefix}\n\n${tail}\n\nParagraph 32 starts.`,
+            onCopyCode: () => {},
+          }),
+        ),
       )
     })
-    for (let i = 0; i <= 30; i++) {
+    for (let i = 0; i < 30; i++) {
       assert.equal(renderCounts.get(i), 1, `chunk ${i} must remain at render count 1 after committing chunk 30`)
+    }
+    assert.equal(renderCounts.get(30), chunk30BeforeCommit, 'chunk 30 must not re-parse when transitioning from trailing to committed with identical text')
+
+    // P2-1a: Trailing code block transitioning to committed preserves exact <pre> DOM node & scrollLeft=120.
+    const codeDoc = '```ts\nconst longLine = "0123456789".repeat(20)\n```'
+    flushSync(() => {
+      root.render(React.createElement(Markdown, { text: codeDoc }))
+    })
+    const preBefore = container.querySelectorAll('pre')[0]
+    assert.ok(preBefore, 'P2-1a must mount <pre>')
+    preBefore.scrollLeft = 120
+    flushSync(() => {
+      root.render(React.createElement(Markdown, { text: `${codeDoc}\n\nTrailing paragraph after code.` }))
+    })
+    const preAfter = container.querySelectorAll('pre')[0]
+    assert.equal(preAfter, preBefore, 'P2-1a trailing code block must reuse the exact same <pre> DOM instance on commit')
+    assert.equal(preAfter.scrollLeft, 120, 'P2-1a horizontal scrollLeft must not reset to 0 on commit')
+
+    // P2-1b: Trailing carousel on slide 2 keeps page 2 after appending text AND after appending a 2nd carousel.
+    const carousel1 = '````carousel\nSlide One Body\n<!-- slide -->\nSlide Two Body\n````'
+    const carousel2 = '````carousel\nSecond First\n<!-- slide -->\nSecond Second\n````'
+    flushSync(() => {
+      root.render(React.createElement(Markdown, { text: carousel1 }))
+    })
+    assert.ok(container.textContent.includes('Slide One Body'))
+    const nextBtn1 = container.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === 'md.carousel.next')
+    assert.ok(nextBtn1, 'P2-1b must render carousel Next button')
+    clickButton(nextBtn1)
+    assert.ok(container.textContent.includes('Slide Two Body'), 'P2-1b carousel must advance to slide 2')
+
+    flushSync(() => {
+      root.render(React.createElement(Markdown, { text: `${carousel1}\n\nStreamed prose after carousel.` }))
+    })
+    assert.ok(container.textContent.includes('Slide Two Body'), 'P2-1b carousel must stay on slide 2 after trailing prose arrives')
+    assert.ok(!container.textContent.includes('Slide One Body'), 'P2-1b carousel must not reset to slide 1')
+
+    flushSync(() => {
+      root.render(React.createElement(Markdown, { text: `${carousel1}\n\n${carousel2}` }))
+    })
+    assert.ok(container.textContent.includes('Slide Two Body'), 'P2-1b first carousel must keep slide 2 when second carousel arrives')
+    assert.ok(container.textContent.includes('Second First'), 'P2-1b newly appended second carousel must start on slide 1')
+    assert.ok(!container.textContent.includes('Second Second'), 'P2-1b second carousel must not inherit first carousel state')
+
+    // P2-1c: In-flight >8KB Worker highlight job on trailing code block must NOT cancel or re-enqueue on commit.
+    codeMod.forgetColours()
+    const workers2c = []
+    const q2c = codeMod.createChatHighlightQueue({
+      createWorker: () => {
+        const w = {
+          posted: [],
+          onmessage: null,
+          onerror: null,
+          postMessage(msg) { this.posted.push(msg) },
+          terminate() {},
+        }
+        workers2c.push(w)
+        return w
+      },
+    })
+    codeMod.__setChatHighlightQueueForTest(q2c)
+    try {
+      const bigBody = 'const streamingWorkerKeep = 1;\n'.repeat(300) // ~9,300 chars > 8,000
+      const bigMd = `\`\`\`ts\n${bigBody}\n\`\`\``
+      flushSync(() => {
+        root.render(React.createElement(Markdown, { text: bigMd }))
+      })
+      assert.equal(workers2c.length, 1)
+      assert.equal(workers2c[0].posted.length, 1, 'P2-1c initial closed >8KB block enqueues 1 Worker job')
+
+      // Stream next paragraph BEFORE Worker replies -> chunk 0 commits in-place with 0 duplicate enqueue!
+      flushSync(() => {
+        root.render(React.createElement(Markdown, { text: `${bigMd}\n\nExplanation after large code.` }))
+      })
+      assert.equal(workers2c[0].posted.length, 1, 'P2-1c committing trailing >8KB block must NOT re-enqueue duplicate Worker job')
+
+      const packedBig = globalThis.__TEST_HL_MOD__.packTokens(bigBody, 'ts')
+      flushSync(() => {
+        workers2c[0].onmessage({ data: { id: workers2c[0].posted[0].id, ok: true, packed: packedBig } })
+      })
+      assert.ok(container.querySelectorAll('span').length > 200, 'P2-1c original Worker reply must still hydrate committed code block')
+    } finally {
+      codeMod.__setChatHighlightQueueForTest(null)
     }
   } finally {
     __setMarkdownChunkRenderListener(null)
@@ -481,29 +689,68 @@ console.log('[perf-md] stage 3: unclosed code stream cache protection, throttle,
     assert.equal(codeMod.getColourCacheInfo().size, 250)
     assert.equal(codeMod.hasCachedColour(sentinel, 'ts'), true)
 
-    // Stream 350 unclosed updates (`closed=false`, <= 4000 chars).
+    // Stream 350 unclosed updates (`closed=false`, <= 4000 chars) with synchronized
+    // virtual clock + setTimeout/clearTimeout so 180ms throttle timers genuinely fire!
     const origNow = Date.now
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
     let fakeNow = 100_000
+    let fakeTimers = []
+    let fakeTid = 1
+    let firedThrottleTimers = 0
     Date.now = () => fakeNow
+    globalThis.setTimeout = (fn, ms = 0) => {
+      const id = fakeTid++
+      fakeTimers.push({ id, fn, at: fakeNow + ms, cleared: false })
+      return id
+    }
+    globalThis.clearTimeout = (id) => {
+      const item = fakeTimers.find((t) => t.id === id)
+      if (item) item.cleared = true
+    }
+    const flushDueTimers = () => {
+      for (const t of [...fakeTimers]) {
+        if (!t.cleared && t.at <= fakeNow) {
+          t.cleared = true
+          firedThrottleTimers++
+          flushSync(() => t.fn())
+        }
+      }
+      fakeTimers = fakeTimers.filter((t) => !t.cleared)
+    }
+
     const beforeStreamTok = tokenizeCalls
     try {
       let code = 'const a = 0'
       for (let i = 1; i <= 350; i++) {
         code += `\n// s${i}`
-        // Advance 20ms per token (so 350 updates span 7s; 180ms throttle triggers periodically)
+        // Advance 20ms per token (350 updates = 7,000ms -> ~39 throttle fires at 180ms cadence)
         fakeNow += 20
+        flushDueTimers()
         flushSync(() => {
           root.render(React.createElement(codeMod.Code, { text: code, lang: 'ts', closed: false }))
         })
       }
       // Verify latest appended tail is immediately visible even during throttle intervals.
       assert.ok(container.textContent.includes('// s350'), 'latest unclosed tail must be visible immediately')
+      // Advance past final throttle window to flush trailing edge.
+      fakeNow += 200
+      flushDueTimers()
     } finally {
       Date.now = origNow
+      globalThis.setTimeout = origSetTimeout
+      globalThis.clearTimeout = origClearTimeout
     }
 
     const streamTokCalls = tokenizeCalls - beforeStreamTok
-    assert.ok(streamTokCalls < 60, `expected 180ms throttle to coalesce 350 updates, got ${streamTokCalls} calls`)
+    assert.ok(
+      firedThrottleTimers >= 30 && firedThrottleTimers <= 45,
+      `P2-4: expected ~39 throttle timer fires over 7000ms/180ms, got ${firedThrottleTimers}`,
+    )
+    assert.ok(
+      streamTokCalls >= 30 && streamTokCalls <= 45,
+      `P2-4: expected 180ms throttle to run ~39-40 tokenizations across 350 updates, got ${streamTokCalls}`,
+    )
     assert.equal(codeMod.getColourCacheInfo().size, 250, 'unclosed streaming updates must NEVER write to done LRU')
     assert.equal(codeMod.hasCachedColour(sentinel, 'ts'), true, 'sentinel cached block must suffer 0 evictions')
 

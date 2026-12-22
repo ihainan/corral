@@ -67,21 +67,58 @@ export interface MarkdownChunkSpec {
   text: string
   committed: boolean
   /**
-   * Canonical resolved heading slugs for this chunk (joined by '\0'), computed
-   * deterministically from all preceding chunks' slug counts. Empty string when
-   * this chunk has no headings so React.memo stays O(1) and stable.
+   * Canonical snapshot of relevant heading slug state claimed by preceding chunks
+   * (JSON-encoded [seen, counts] subset). Empty string when this chunk has no
+   * headings or no prior collision so memo comparison stays O(1) and immutable.
    */
-  resolvedSlugsKey: string
+  priorSlugsKey: string
 }
 
-function createReplaySlugger(resolvedSlugsKey: string): (rawText: string) => string {
-  const precomputed = resolvedSlugsKey ? resolvedSlugsKey.split('\u0000') : []
-  let idx = 0
-  let fallback: ((rawText: string) => string) | null = null
+function buildPriorSlugsKey(bases: string[], seen: Set<string>, counts: Map<string, number>): string {
+  if (bases.length === 0 || seen.size === 0) return ''
+  const uniqueBases = [...new Set(bases.filter(Boolean))].sort()
+  if (uniqueBases.length === 0) return ''
+  const relSeen: string[] = []
+  for (const s of seen) {
+    for (const b of uniqueBases) {
+      if (s === b || s.startsWith(`${b}-`)) {
+        relSeen.push(s)
+        break
+      }
+    }
+  }
+  if (relSeen.length === 0) return ''
+  relSeen.sort()
+  const relCounts: [string, number][] = []
+  for (const b of uniqueBases) {
+    const c = counts.get(b)
+    if (c !== undefined) relCounts.push([b, c])
+  }
+  return JSON.stringify([relSeen, relCounts])
+}
+
+function createSeededSlugger(priorSlugsKey: string): (rawText: string) => string {
+  const seen = new Set<string>()
+  const counts = new Map<string, number>()
+  if (priorSlugsKey) {
+    const [relSeen, relCounts] = JSON.parse(priorSlugsKey) as [string[], [string, number][]]
+    for (const s of relSeen) seen.add(s)
+    for (const [k, v] of relCounts) counts.set(k, v)
+  }
   return (rawText: string): string => {
-    if (idx < precomputed.length) return precomputed[idx++]
-    fallback ??= createSlugger()
-    return fallback(rawText)
+    const base = githubSlug(rawText)
+    if (!base) return ''
+    let candidate = base
+    if (seen.has(candidate)) {
+      let n = counts.get(base) ?? 1
+      while (seen.has(`${base}-${n}`)) n++
+      candidate = `${base}-${n}`
+      counts.set(base, n + 1)
+    } else {
+      counts.set(base, 1)
+    }
+    seen.add(candidate)
+    return candidate
   }
 }
 
@@ -93,11 +130,18 @@ interface MarkdownChunkProps {
   soft: boolean
   highlight?: (text: string) => ReactNode
   highlightQuery?: string
+  truncated: boolean
   headingScope?: string
-  resolvedSlugsKey: string
+  priorSlugsKey: string
 }
 
-const MarkdownChunk = ReactBase.memo(function MarkdownChunk({
+// Unified chunk component used for BOTH committed chunks and the trailing chunk
+// (always keyed by stable numeric chunkIndex). Memoizing the returned <Fragment>
+// element via useRef lets React 19 bail out of the entire child subtree on
+// unchanged committed chunks (0 re-parses, 0 child renders) while keeping
+// `typeof MarkdownChunk === 'function'` for lightweight test walkers and
+// eliminating unmount/remount when a trailing chunk transitions to committed.
+function MarkdownChunk({
   chunkIndex,
   text,
   copyFn,
@@ -105,9 +149,37 @@ const MarkdownChunk = ReactBase.memo(function MarkdownChunk({
   soft,
   highlight,
   highlightQuery,
+  truncated,
   headingScope,
-  resolvedSlugsKey,
+  priorSlugsKey,
 }: MarkdownChunkProps) {
+  const cacheRef = useRef<{
+    text: string
+    copyFn: ((code: string) => void) | undefined
+    copyLabel: string
+    soft: boolean
+    highlight: ((text: string) => ReactNode) | undefined
+    highlightQuery: string | undefined
+    truncated: boolean
+    headingScope: string | undefined
+    priorSlugsKey: string
+    out: ReactNode
+  } | null>(null)
+  const prev = cacheRef.current
+  if (
+    prev &&
+    prev.text === text &&
+    prev.copyFn === copyFn &&
+    prev.copyLabel === copyLabel &&
+    prev.soft === soft &&
+    prev.highlight === highlight &&
+    prev.highlightQuery === highlightQuery &&
+    prev.truncated === truncated &&
+    prev.headingScope === headingScope &&
+    prev.priorSlugsKey === priorSlugsKey
+  ) {
+    return prev.out
+  }
   if (chunkRenderListener) chunkRenderListener(chunkIndex)
   const copy = copyFn ? { fn: copyFn, label: copyLabel } : undefined
   const slugOpts: HtmlRenderOptions | undefined = headingScope
@@ -115,11 +187,63 @@ const MarkdownChunk = ReactBase.memo(function MarkdownChunk({
         allowHtml: false,
         dark: false,
         headingScope,
-        slugger: createReplaySlugger(resolvedSlugsKey),
+        slugger: createSeededSlugger(priorSlugsKey),
       }
     : undefined
-  return <>{blocks(text.split('\n'), copy, 0, soft, highlight, false, highlightQuery, slugOpts)}</>
-})
+  const out = <>{blocks(text.split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, slugOpts)}</>
+  cacheRef.current = {
+    text,
+    copyFn,
+    copyLabel,
+    soft,
+    highlight,
+    highlightQuery,
+    truncated,
+    headingScope,
+    priorSlugsKey,
+    out,
+  }
+  return out
+}
+
+// Test-only single-pass renderer for byte-for-byte parity assertions against
+// chunked Markdown rendering.
+export function __renderMarkdownUnchunkedForTest({
+  text,
+  onCopyCode,
+  copyLabel = 'Copy',
+  soft = false,
+  highlight,
+  highlightQuery,
+  truncated = false,
+  headingScope,
+}: {
+  text: string
+  onCopyCode?: (code: string) => void
+  copyLabel?: string
+  soft?: boolean
+  highlight?: (text: string) => ReactNode
+  highlightQuery?: string
+  truncated?: boolean
+  headingScope?: string
+}): ReactNode {
+  const copy = onCopyCode ? { fn: onCopyCode, label: copyLabel } : undefined
+  const slugOpts: HtmlRenderOptions | undefined = headingScope
+    ? {
+        allowHtml: false,
+        dark: false,
+        headingScope,
+        slugger: createSlugger(),
+      }
+    : undefined
+  const content = <>{blocks(text.replace(/\r\n?/g, '\n').split('\n'), copy, 0, soft, highlight, truncated, highlightQuery, slugOpts)}</>
+  if (!highlight) return content
+  return (
+    <HighlightOf.Provider value={highlight}>
+      <HighlightQueryOf.Provider value={highlightQuery}>{content}</HighlightQueryOf.Provider>
+    </HighlightOf.Provider>
+  )
+}
 
 // soft: a paragraph's lines are one line, as Markdown files mean them (a file
 // looked at); else each line break is kept, as an agent's words mean theirs.
@@ -222,48 +346,22 @@ export function Markdown({
         chunks = splitStableMarkdownChunks(text)
         splitCacheRef.current = { text, chunks }
       }
-      const trailing = chunks[chunks.length - 1]
-      const trailingSlugOpts: HtmlRenderOptions | undefined = headingScope
-        ? {
-            allowHtml: false,
-            dark: false,
-            headingScope,
-            slugger: createReplaySlugger(trailing.resolvedSlugsKey),
-          }
-        : undefined
-      const renderedTrailing = blocks(
-        trailing.text.split('\n'),
-        copy,
-        0,
-        soft,
-        highlight,
-        truncated,
-        highlightQuery,
-        trailingSlugOpts,
-      )
-      if (chunks.length === 1) {
-        rendered = renderedTrailing
-      } else {
-        rendered = (
-          <>
-            {chunks.slice(0, -1).map((ch, idx) => (
-              <MarkdownChunk
-                key={idx}
-                chunkIndex={idx}
-                text={ch.text}
-                copyFn={stableCopyFn}
-                copyLabel={copyLabel}
-                soft={soft}
-                highlight={highlight}
-                highlightQuery={highlightQuery}
-                headingScope={headingScope}
-                resolvedSlugsKey={ch.resolvedSlugsKey}
-              />
-            ))}
-            <Fragment key="trailing">{renderedTrailing}</Fragment>
-          </>
-        )
-      }
+      const lastIdx = chunks.length - 1
+      rendered = chunks.map((ch, idx) => (
+        <MarkdownChunk
+          key={idx}
+          chunkIndex={idx}
+          text={ch.text}
+          copyFn={stableCopyFn}
+          copyLabel={copyLabel}
+          soft={soft}
+          highlight={highlight}
+          highlightQuery={highlightQuery}
+          truncated={idx === lastIdx ? truncated : false}
+          headingScope={headingScope}
+          priorSlugsKey={ch.priorSlugsKey}
+        />
+      ))
     }
     const content = allowHtml ? (
       <div className="md-doc" data-md-scope={headingScope}>
@@ -922,10 +1020,22 @@ export function splitStableMarkdownChunks(text: string): MarkdownChunkSpec[] {
         }
         break
       }
-      lastBlockEnd = i
-      lastBlockKind = 'list'
-      sawBlankAfterBlock = false
-      blankCountAfterBlock = 0
+      // If the list broke on an indented whitespace-only line (e.g. "  ") that
+      // caused a prior blank line to be absorbed into the list item, preserve
+      // that witness blank line inside the list chunk so blocks() reproduces the
+      // exact same trailing newline (e.g. inside an unclosed nested code fence).
+      if (i < lines.length && !lines[i].trim() && indentOf(lines[i]) > base) {
+        i++
+        lastBlockEnd = i
+        lastBlockKind = 'list'
+        sawBlankAfterBlock = true
+        blankCountAfterBlock = 1
+      } else {
+        lastBlockEnd = i
+        lastBlockKind = 'list'
+        sawBlankAfterBlock = false
+        blankCountAfterBlock = 0
+      }
       continue
     }
     i++
@@ -937,39 +1047,31 @@ export function splitStableMarkdownChunks(text: string): MarkdownChunkSpec[] {
 
   rawChunks.push({ lines: lines.slice(chunkStart), committed: false })
 
-  // Deterministic document-wide heading slug deduplication across chunks.
+  // Deterministic document-wide heading slug state propagation across chunks.
   const seen = new Set<string>()
   const counts = new Map<string, number>()
   const out: MarkdownChunkSpec[] = []
   for (const rc of rawChunks) {
     const bases: string[] = []
     collectChunkHeadingBases(rc.lines, 0, bases)
-    let resolvedSlugsKey = ''
-    if (bases.length > 0) {
-      const resolved: string[] = []
-      for (const base of bases) {
-        if (!base) {
-          resolved.push('')
-          continue
-        }
-        let candidate = base
-        if (seen.has(candidate)) {
-          let n = counts.get(base) ?? 1
-          while (seen.has(`${base}-${n}`)) n++
-          candidate = `${base}-${n}`
-          counts.set(base, n + 1)
-        } else {
-          counts.set(base, 1)
-        }
-        seen.add(candidate)
-        resolved.push(candidate)
+    const priorSlugsKey = buildPriorSlugsKey(bases, seen, counts)
+    for (const base of bases) {
+      if (!base) continue
+      let candidate = base
+      if (seen.has(candidate)) {
+        let n = counts.get(base) ?? 1
+        while (seen.has(`${base}-${n}`)) n++
+        candidate = `${base}-${n}`
+        counts.set(base, n + 1)
+      } else {
+        counts.set(base, 1)
       }
-      resolvedSlugsKey = resolved.join('\u0000')
+      seen.add(candidate)
     }
     out.push({
       text: rc.lines.join('\n'),
       committed: rc.committed,
-      resolvedSlugsKey,
+      priorSlugsKey,
     })
   }
   return out
