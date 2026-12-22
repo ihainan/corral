@@ -10,14 +10,14 @@ import {
   camesAfter,
   isCommand,
   matchMergedSent,
+  matchesLineSeparatedMergedGroup,
   matchesUntimedQueueText,
   pairSent,
   queueRows,
   recentUserEntrySlice,
   sameMessage,
   sameOrTruncatedMessage,
-  squeezed,
-  type MatchStrength,
+  type PairMatch,
   type Submission,
   type Waiting,
 } from './sentSeen'
@@ -393,14 +393,10 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
       }
       // Support multi-message merges (e.g. Antigravity combining consecutive
       // queued turns into one logged user turn separated by newlines).
-      const maxEnd = Math.min(liveCarry.length, i + 16)
+      const maxEnd = Math.min(liveCarry.length, i + 20)
       for (let j = i + 1; j < maxEnd; j++) {
         if (!camesAfter(s, liveCarry[j])) break
-        const combined = liveCarry
-          .slice(i, j + 1)
-          .map((x) => x.text)
-          .join('\n')
-        if (sameOrTruncatedMessage(s.text, combined, s.imagePaths, s.truncated)) {
+        if (matchesLineSeparatedMergedGroup(s, liveCarry.slice(i, j + 1))) {
           claimedKeys.add(s.key)
           consumedCount = j - i + 1
           break
@@ -491,53 +487,22 @@ export function computePendingMatches<P extends PendingSentLike>(
   const entrySubs = buildUserEntrySubmissions(recentEntries)
   const allQueueSubs = queueRows(input.convoQueued)
 
-  // Clone `used` so render-time matching never mutates external state.
-  const usedClone = new Set<number>(input.used ?? [])
-  if (carry.length > 0) {
-    const { claimedKeys } = claimQueuedCarryEntries({
-      carry,
-      entrySubs,
-      allQueueSubs,
-      used: usedClone,
-      nowMs: input.nowMs ?? Date.now(),
-      agentKind: input.agy ? 'agy' : undefined,
-      agentStatus: input.agentStatus,
-    })
-    for (const k of claimedKeys) usedClone.add(k)
-  }
+  const res = reconcileStrongSent({
+    mineForThis,
+    entrySubs,
+    allQueueSubs,
+    queueShown: input.queueShown,
+    used: input.used ?? new Set<number>(),
+    existingCarry: carry,
+    nowMs: input.nowMs ?? Date.now(),
+    agentKind: input.agy ? 'agy' : undefined,
+    agentStatus: input.agentStatus,
+  })
 
-  const subs: Submission[] = [...entrySubs, ...(input.queueShown ? allQueueSubs : [])]
-  const found = pairSent(mineForThis, subs, usedClone)
-  if (found.length === 0) return empty
-
-  const strongFound = found.filter((f) => f.strength === 'strong')
-  const weakFound = found.filter((f) => f.strength === 'weak')
-
-  const strongGone = new Set<number>(strongFound.map((f) => f.p.id))
-  for (const { p, s } of strongFound) {
-    if (!p.unqueued) continue
-    const whole = squeezed(s.text)
-    const group = mineForThis.filter((q) => q.unqueued).sort((a, b) => a.id - b.id)
-    const at = group.findIndex((q) => q.id === p.id)
-    run: for (let i = 0; i <= at; i++) {
-      for (let j = at; j < group.length; j++) {
-        if (j === i) continue
-        if (squeezed(group.slice(i, j + 1).map((q) => q.text).join('\n')) === whole) {
-          for (const q of group.slice(i, j + 1)) strongGone.add(q.id)
-          break run
-        }
-      }
-    }
-  }
-
-  const mergedMatches = matchMergedSent(mineForThis, strongFound, strongGone)
-  for (const { p: q } of mergedMatches) {
-    strongGone.add(q.id)
-  }
-
+  const strongGone = res.goneIds
   const weakSuppressed = new Set<number>()
   if (input.queueShown) {
-    for (const { p } of weakFound) {
+    for (const { p } of res.weakFound) {
       if (strongGone.has(p.id)) continue
       if (p.unknownResult || p.state === 'stuck' || p.was !== undefined) continue
       weakSuppressed.add(p.id)
@@ -568,8 +533,8 @@ export function computeMatchedPendingIds<P extends PendingSentLike>(
 }
 
 export interface ReconcileCommitResult<P extends PendingSentLike> {
-  strongFound: { p: P; s: Submission; strength: MatchStrength }[]
-  weakFound: { p: P; s: Submission; strength: MatchStrength }[]
+  strongFound: PairMatch<P>[]
+  weakFound: PairMatch<P>[]
   goneIds: Set<number>
   arrivedIds: Set<number>
   clearDraftIds: Set<number>
@@ -578,15 +543,25 @@ export interface ReconcileCommitResult<P extends PendingSentLike> {
   anyArrived: boolean
 }
 
+type UnifiedCandidate<P extends PendingSentLike> =
+  | (QueuedConsumedCarry & { _kind: 'carry'; _carry: QueuedConsumedCarry })
+  | (P & { _kind: 'sent'; _sent: P })
+
 /**
- * Pure commit-time reconciliation logic enforcing strong/weak evidence
- * separation:
- * - Only `strength === 'strong'` matches (logged turns `s.seq !== undefined` or
- *   exact timestamped structured queue rows `s.ts`) permanently remove `Sent`,
- *   record `arrived`, claim `used` keys, append `queuedCarry`, and clear `was`
- *   drafts.
- * - `strength === 'weak'` untimed screen-scraped queue rows NEVER remove `Sent`,
- *   NEVER clear `was` drafts, NEVER write `arrived`, and NEVER consume `used`.
+ * Single source of truth for commit-time and render-time reconciliation,
+ * enforcing strong/weak evidence separation and cross-carry/sent atomic
+ * newline-separated merged-turn reconciliation:
+ * - Step 1: Pure `existingCarry` claims (`claimQueuedCarryEntries`) run first
+ *   so expired carries evict cleanly and already-queued items claim their own
+ *   1-to-1 / multi-carry turns before later `sent` items.
+ * - Step 2: Logged user turns (`entrySubs`) match against remaining live carry
+ *   + `mineForThis` via two-phase `pairSent` (1-to-1 first, then atomic
+ *   newline-separated merged groups spanning carry + sent or sent + sent).
+ * - Step 3: Remaining unmatched `mineForThis` match against visible queue rows
+ *   (`allQueueSubs` when `queueShown`): exact timestamped queue rows are strong
+ *   (appended to `nextCarry`), while untimed screen-scraped queue rows are
+ *   strictly weak (NEVER delete `Sent`, NEVER clear `was`, NEVER record
+ *   `arrived`, NEVER claim `used`).
  */
 export function reconcileStrongSent<P extends PendingSentLike>(input: {
   mineForThis: P[]
@@ -598,7 +573,15 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
   nowMs: number
   agentKind?: string | null
   agentStatus?: string | null
+  isSameMessage?: (s: Submission, p: P) => boolean
+  resolveMerged?: (
+    waiting: P[],
+    paired: { p: P; s: Submission; mergedGroup?: P[] }[],
+    alreadyGone: Set<number>,
+  ) => { p: P; s: Submission }[]
 }): ReconcileCommitResult<P> {
+  const checkSame = input.isSameMessage ?? ((s: Submission, p: P) => sameMessage(s.text, p.text, s.imagePaths))
+  const resolveMerged = input.resolveMerged ?? matchMergedSent
   const claimedUsedKeys = new Set<number>()
   const workingUsed = new Set<number>(input.used)
   let nextCarry: QueuedConsumedCarry[] = [...input.existingCarry]
@@ -620,72 +603,116 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
     nextCarry = claimed.nextCarry
   }
 
-  const subs: Submission[] = [...input.entrySubs, ...(input.queueShown ? input.allQueueSubs : [])]
-  const found = pairSent(input.mineForThis, subs, workingUsed)
-  const strongFound = found.filter((f) => f.strength === 'strong')
-  const weakFound = found.filter((f) => f.strength === 'weak')
-
+  const strongFound: PairMatch<P>[] = []
+  const weakFound: PairMatch<P>[] = []
   const goneIds = new Set<number>()
   const arrivedIds = new Set<number>()
   const clearDraftIds = new Set<number>()
   let anyArrived = false
 
-  for (const { p, s } of strongFound) {
-    claimedUsedKeys.add(s.key)
-    workingUsed.add(s.key)
-    goneIds.add(p.id)
-    if (s.seq === undefined) {
-      nextCarry = appendQueuedCarry(nextCarry, {
-        id: p.id,
-        text: p.text,
-        after: p.after,
-        afterTs: p.afterTs,
-        at: p.at,
-        queueKey: s.key,
-      })
-    }
-    if (
-      sameMessage(s.text, p.text, s.imagePaths) ||
-      sameOrTruncatedMessage(s.text, p.text, s.imagePaths, s.truncated)
-    ) {
-      arrivedIds.add(p.id)
-      anyArrived = true
-      if (p.was !== undefined) {
-        clearDraftIds.add(p.id)
-      }
+  if (input.mineForThis.length === 0) {
+    return {
+      strongFound,
+      weakFound,
+      goneIds,
+      arrivedIds,
+      clearDraftIds,
+      claimedUsedKeys,
+      nextCarry: nextCarry.slice(-QUEUED_CARRY_MAX),
+      anyArrived,
     }
   }
 
-  // Codex unqueued batch submitted together via one Enter.
-  for (const { p, s } of strongFound) {
-    if (!p.unqueued) continue
-    const whole = squeezed(s.text)
-    const group = input.mineForThis.filter((q) => q.unqueued).sort((a, b) => a.id - b.id)
-    const at = group.findIndex((q) => q.id === p.id)
-    run: for (let i = 0; i <= at; i++) {
-      for (let j = at; j < group.length; j++) {
-        if (j === i) continue
-        if (squeezed(group.slice(i, j + 1).map((q) => q.text).join('\n')) === whole) {
-          for (const q of group.slice(i, j + 1)) {
-            goneIds.add(q.id)
-            arrivedIds.add(q.id)
-            anyArrived = true
-            if (q.was !== undefined) clearDraftIds.add(q.id)
+  const consumedCarryIds = new Set<number>()
+
+  // Step 2: Logged user turns (`entrySubs`) against remaining carry + `mineForThis`.
+  if (input.entrySubs.length > 0) {
+    const unified: UnifiedCandidate<P>[] = [
+      ...nextCarry.map((c) => ({ ...c, _kind: 'carry' as const, _carry: c })),
+      ...input.mineForThis.map((p) => ({ ...p, _kind: 'sent' as const, _sent: p })),
+    ]
+    const entryMatches = pairSent(unified, [...input.entrySubs], workingUsed)
+    for (const m of entryMatches) {
+      if (m.strength !== 'strong') continue
+      const members = m.mergedGroup && m.mergedGroup.length >= 2 ? m.mergedGroup : [m.p]
+      const sentMembers: P[] = []
+      const carryMembers: QueuedConsumedCarry[] = []
+      for (const item of members) {
+        if (item._kind === 'carry') carryMembers.push(item._carry)
+        else sentMembers.push(item._sent)
+      }
+      if (sentMembers.length === 0) continue
+
+      claimedUsedKeys.add(m.s.key)
+      workingUsed.add(m.s.key)
+      for (const c of carryMembers) consumedCarryIds.add(c.id)
+
+      const headSent = sentMembers[0]
+      const pairEntry: PairMatch<P> = {
+        p: headSent,
+        s: m.s,
+        strength: 'strong',
+        ...(sentMembers.length >= 2 ? { mergedGroup: sentMembers } : {}),
+      }
+      strongFound.push(pairEntry)
+
+      const isMerged = members.length >= 2
+      const resolvedSent =
+        carryMembers.length === 0 && sentMembers.length >= 2
+          ? resolveMerged(input.mineForThis, [pairEntry], goneIds).map((r) => r.p)
+          : sentMembers
+      for (const q of resolvedSent) {
+        goneIds.add(q.id)
+        if (
+          isMerged ||
+          checkSame(m.s, q) ||
+          sameOrTruncatedMessage(m.s.text, q.text, m.s.imagePaths, m.s.truncated)
+        ) {
+          arrivedIds.add(q.id)
+          anyArrived = true
+          if (q.was !== undefined) {
+            clearDraftIds.add(q.id)
           }
-          break run
         }
       }
     }
   }
 
-  // Multi-message merged logged user turns.
-  const mergedMatches = matchMergedSent(input.mineForThis, strongFound, goneIds)
-  for (const { p: q } of mergedMatches) {
-    goneIds.add(q.id)
-    arrivedIds.add(q.id)
-    anyArrived = true
-    if (q.was !== undefined) {
-      clearDraftIds.add(q.id)
+  if (consumedCarryIds.size > 0) {
+    nextCarry = nextCarry.filter((c) => !consumedCarryIds.has(c.id))
+  }
+
+  // Step 3: Visible queue rows (`allQueueSubs`) against still-unmatched `mineForThis`.
+  const remainingSent = input.mineForThis.filter((p) => !goneIds.has(p.id))
+  if (input.queueShown && input.allQueueSubs.length > 0 && remainingSent.length > 0) {
+    const queueMatches = pairSent(remainingSent, [...input.allQueueSubs], workingUsed)
+    for (const m of queueMatches) {
+      if (m.strength === 'weak') {
+        weakFound.push(m)
+        continue
+      }
+      strongFound.push(m)
+      claimedUsedKeys.add(m.s.key)
+      workingUsed.add(m.s.key)
+      goneIds.add(m.p.id)
+      nextCarry = appendQueuedCarry(nextCarry, {
+        id: m.p.id,
+        text: m.p.text,
+        after: m.p.after,
+        afterTs: m.p.afterTs,
+        at: m.p.at,
+        queueKey: m.s.key,
+      })
+      if (
+        checkSame(m.s, m.p) ||
+        sameOrTruncatedMessage(m.s.text, m.p.text, m.s.imagePaths, m.s.truncated)
+      ) {
+        arrivedIds.add(m.p.id)
+        anyArrived = true
+        if (m.p.was !== undefined) {
+          clearDraftIds.add(m.p.id)
+        }
+      }
     }
   }
 
@@ -705,8 +732,20 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
 // Step 1: Protected pending cap, P0-1 sent-missing safety, P1-1 idle timer
 // ---------------------------------------------------------------------------
 
-export const PENDING_NORMAL_MAX = 5
-export const PENDING_PROTECTED_MAX = 10
+export const PENDING_NORMAL_MAX = 20
+export const PENDING_PROTECTED_MAX = 20
+
+/**
+ * Removes a pending item only when it is NOT currently in flight (`sending`),
+ * ensuring an in-flight request that later resolves to `409 corrald_unknown_result`
+ * can still attach its warning to the pending item.
+ */
+export function dismissPendingSent<P extends { id: number; state: string }>(
+  list: readonly P[],
+  id: number,
+): P[] {
+  return list.filter((p) => p.id !== id || p.state === 'sending')
+}
 
 /**
  * Appends a pending sent item while protecting unresolved anomaly items
@@ -822,9 +861,9 @@ export function syncPendingIdleAnchors<P extends PendingTimerItem>(
     }
     const paused = opts.isBusyNow || Boolean(opts.weakHiddenIds?.has(p.id))
     if (paused) {
-      if (p.idleSinceMs !== undefined) {
+      if (p.idleSinceMs !== undefined || (opts.isBusyNow && p.quiet)) {
         changed = true
-        return { ...p, idleSinceMs: undefined }
+        return { ...p, idleSinceMs: undefined, ...(opts.isBusyNow && p.quiet ? { quiet: false } : {}) }
       }
       return p
     }

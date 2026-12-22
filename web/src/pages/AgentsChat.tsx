@@ -84,7 +84,7 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { isCommand, matchMergedSent, pairSent, queueRows, recentUserEntrySlice, sameMessage, sameOrTruncatedMessage, squeezed, type Submission } from '../terminal/sentSeen'
+import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage } from '../terminal/sentSeen'
 import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
@@ -109,16 +109,16 @@ import {
   advancePendingTimers,
   advanceQueueHandoffState,
   appendPendingSent,
-  appendQueuedCarry,
   applySentMissingResult,
   buildArrivingKeyUpgradeMap,
   buildEntriesWithArriving,
   buildUserEntrySubmissions,
-  claimQueuedCarryEntries,
   computeMatchedPendingIds,
   computePendingTimerDues,
+  dismissPendingSent,
   isQueueHandoffActive,
   QUEUED_CARRY_MAX,
+  reconcileStrongSent,
   resolveEffectiveDisplayKey,
   resolveEffectiveSplitKeys,
   shouldShowConvoQueue,
@@ -6008,105 +6008,45 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
     )
     const entrySubs = buildUserEntrySubmissions(recentEntries)
     const allQueueSubs = queueRows(convo.queued)
-    let nextCarry = existingCarry
-    if (existingCarry.length > 0) {
-      const claimed = claimQueuedCarryEntries({
-        carry: existingCarry,
-        entrySubs,
-        allQueueSubs,
-        used: u,
-        nowMs: Date.now(),
-        agentKind: convo.bind?.agent ?? (agy ? 'agy' : undefined),
-        agentStatus: agent?.status,
-      })
-      for (const ck of claimed.claimedKeys) u.add(ck)
-      nextCarry = claimed.nextCarry
-    }
-    if (!hasMineSent) {
-      if (nextCarry.length > 0) queuedCarry.set(key, nextCarry.slice(-QUEUED_CARRY_MAX))
-      else queuedCarry.delete(key)
-      if (u.size > 200) for (const q of [...u].sort((x, y) => Math.abs(x) - Math.abs(y)).slice(0, 100)) u.delete(q)
-      return
-    }
-    const subs: Submission[] = [
-      ...entrySubs,
-      // (Not while the queue is not shown, or the message would show nowhere.)
-      ...(queueShown ? allQueueSubs : []),
-    ]
-    const found = pairSent(mineForThis, subs, u)
-    // Only strong delivery evidence (logged user turns or exact timestamped
-    // structured queue rows) may permanently delete `Sent`, record `arrived`,
-    // claim `used` keys, or clear a `was` draft. Weak untimed screen-scraped
-    // queue rows are strictly render-time duplicate suppression until the
-    // message lands in `convo.entries`.
-    const strongFound = found.filter((f) => f.strength === 'strong')
-    let anyArrived = false
-    for (const { p, s } of strongFound) {
-      u.add(s.key)
-      if (s.seq === undefined) {
-        nextCarry = appendQueuedCarry(nextCarry, {
-          id: p.id,
-          text: p.text,
-          after: p.after,
-          afterTs: p.afterTs,
-          at: p.at,
-          queueKey: s.key,
-        })
-      }
-      if (
-        sameMessage(s.text, p.text, s.imagePaths) ||
-        sameOrTruncatedMessage(s.text, p.text, s.imagePaths, s.truncated)
-      ) {
-        arrived.current.add(p.id)
-        anyArrived = true
-        if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
-        if (p.was !== undefined && getDraft(draftKey) === p.was) {
-          keepDraft(draftKey, '')
-        }
-      }
-    }
-    if (nextCarry.length > 0) queuedCarry.set(key, nextCarry.slice(-QUEUED_CARRY_MAX))
+    // Single source of truth (`reconcileStrongSent`): enforces strong/weak
+    // evidence separation, 1-to-1 priority before atomic newline-separated
+    // merged turns (including cross carry+sent and Codex unqueued batches),
+    // and never deletes `Sent` or clears `was` on weak untimed queue rows.
+    const res = reconcileStrongSent({
+      mineForThis,
+      entrySubs,
+      allQueueSubs,
+      queueShown,
+      used: u,
+      existingCarry,
+      nowMs: Date.now(),
+      agentKind: convo.bind?.agent ?? (agy ? 'agy' : undefined),
+      agentStatus: agent?.status,
+      isSameMessage: (s, p) => sameMessage(s.text, p.text, s.imagePaths),
+      resolveMerged: (waiting, paired, gone) => matchMergedSent(waiting, paired, gone),
+    })
+    for (const ck of res.claimedUsedKeys) u.add(ck)
+    if (res.nextCarry.length > 0) queuedCarry.set(key, res.nextCarry.slice(-QUEUED_CARRY_MAX))
     else queuedCarry.delete(key)
     if (u.size > 200) for (const q of [...u].sort((x, y) => Math.abs(x) - Math.abs(y)).slice(0, 100)) u.delete(q)
-    const gone = new Set(strongFound.map((f) => f.p.id))
-    // (Put back in its input together, sent by one Enter as one message: the
-    // others in it went too, whichever of them it was paired with — the log
-    // read before the Enter's answer came, the first by its own words. Only
-    // where that message is exactly a run of them, one after another, as
-    // Codex joins them: not one whose words merely appear in it — p14b-1.)
-    for (const { p, s } of strongFound) {
-      if (!p.unqueued) continue
-      const whole = squeezed(s.text)
-      const group = mine.filter((q) => q.unqueued && ofThis(q.bind)).sort((a, b) => a.id - b.id)
-      const at = group.findIndex((q) => q.id === p.id)
-      run: for (let i = 0; i <= at; i++)
-        for (let j = at; j < group.length; j++) {
-          if (j === i) continue
-          if (squeezed(group.slice(i, j + 1).map((q) => q.text).join('\n')) === whole) {
-            for (const q of group.slice(i, j + 1)) gone.add(q.id)
-            break run
-          }
-        }
+    if (!hasMineSent) return
+    const mineById = new Map(mineForThis.map((p) => [p.id, p]))
+    for (const id of res.arrivedIds) {
+      arrived.current.add(id)
+      if (arrived.current.size > 200) arrived.current = new Set([...arrived.current].slice(-100))
     }
-    // (When an agent — e.g. Antigravity CLI — combines multiple queued messages
-    // into a single logged user turn, pairSent only pairs the first pending row
-    // with that submission. Reconcile exact multi-message merges in order and
-    // multiplicity so a single logged turn can NEVER consume duplicate pending
-    // sends beyond what the turn actually contains.)
-    const mergedMatches = matchMergedSent(mine.filter((p) => ofThis(p.bind)), strongFound, gone)
-    for (const { p: q } of mergedMatches) {
-      gone.add(q.id)
-      arrived.current.add(q.id)
-      anyArrived = true
-      if (q.was !== undefined && getDraft(draftKey) === q.was) {
+    for (const id of res.clearDraftIds) {
+      const p = mineById.get(id)
+      if (p && p.was !== undefined && getDraft(draftKey) === p.was) {
         keepDraft(draftKey, '')
       }
     }
+    const anyArrived = res.anyArrived
     if (anyArrived) {
       setSendErr((cur) => (cur && ofThis(cur.bind) ? null : cur))
     }
-    if (gone.size || changed) {
-      setSent(() => mine.filter((p) => !gone.has(p.id)))
+    if (res.goneIds.size || changed) {
+      setSent(() => mine.filter((p) => !res.goneIds.has(p.id)))
     }
   }, [convo.entries, convo.queued, convo.gen, convo.status, sent, bindKey, queueShown, agy, agent?.status])
   const currentQueuedCarry = queuedCarry.get(bindKey + ' ' + convo.gen)
@@ -9128,7 +9068,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
 
   const setSentRef = useRef(setSent)
   setSentRef.current = setSent
-  const stableDismiss = useCallback((id: number) => setSentRef.current((ps) => ps.filter((p) => p.id !== id)), [])
+  const stableDismiss = useCallback((id: number) => setSentRef.current((ps) => dismissPendingSent(ps, id)), [])
 
   const resendRef = useRef<(id: number) => void>(() => {})
   resendRef.current = (id: number) => {
@@ -9173,8 +9113,27 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       lookedAt.delete(id * 10 + (p.relook ?? 0))
       const others = new Set(joined ? group.filter((q) => q.id !== id).map((q) => q.id) : [])
       const shown = joined ? group.map((q) => q.shown ?? q.text).join('\n') : undefined
+      const now = Date.now()
+      const busyNow = agentNow.current ? agentNow.current.status === 'working' : working
       setSent((ps) =>
-        ps.flatMap((q) => (others.has(q.id) ? [] : q.id === id ? [{ ...q, ...(joined ? { text: all, shown } : {}), state: 'waiting' as const, look: undefined, looked: false, quiet: false, at: Date.now() }] : [q])),
+        ps.flatMap((q) =>
+          others.has(q.id)
+            ? []
+            : q.id === id
+              ? [
+                  {
+                    ...q,
+                    ...(joined ? { text: all, shown } : {}),
+                    state: 'waiting' as const,
+                    look: undefined,
+                    looked: false,
+                    quiet: false,
+                    at: now,
+                    idleSinceMs: busyNow ? undefined : now,
+                  },
+                ]
+              : [q],
+        ),
       )
       // (Read now and a little later, as a send is: an answer quick enough
       // may come and go between two of herdr's words, none to wake a read.)

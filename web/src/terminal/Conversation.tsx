@@ -2938,7 +2938,9 @@ export function ConversationView({
   const pendingList = pending.map((p) => {
     const went = wentOf(p)
     const isHideableRemote = Boolean(p.queued || p.state === 'stuck')
-    const canDismiss = Boolean(went || p.state === 'stuck' || p.unknownResult || p.queued || isReconnecting || isAgentExited)
+    const canDismiss =
+      p.state !== 'sending' &&
+      Boolean(went || p.state === 'stuck' || p.unknownResult || p.queued || isReconnecting || isAgentExited)
     const statusKey: I18nKey = p.unknownResult
       ? 'corrald.unknownResultLabel'
       : p.opened
