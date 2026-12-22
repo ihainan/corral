@@ -925,6 +925,10 @@ export function matchesLineSeparatedMergedGroup(
 
 const MERGED_GROUP_MAX = 64
 
+function isUncertainOrFailedWaiting(p: Waiting): boolean {
+  return Boolean(p.unknownResult || p.was !== undefined)
+}
+
 function isProtectedWaiting(p: Waiting): boolean {
   return Boolean(p.unknownResult || p.was !== undefined || p.state === 'sending')
 }
@@ -1024,6 +1028,7 @@ export function pairSent<P extends Waiting>(
     wCmdHead[i] = cmd ? txt.trimStart().split(/\s/, 1)[0] : ''
   }
 
+  const isUncertainOrFailed = (p: P): boolean => isUncertainOrFailedWaiting(p)
   const isProtectedItem = (p: P): boolean => isProtectedWaiting(p)
 
   const hasMixedOrderRisk = (x: Submission, p: P, pIdx: number): boolean => {
@@ -1032,25 +1037,50 @@ export function pairSent<P extends Waiting>(
     return pics.length > 1 && new Set(pics).size > 1
   }
 
+  // Memoize the static per-(sub.key, waitingIdx) line-exact predicate in an
+  // Int8Array (`0 = uncached, 1 = false, 2 = true`) so repeated checks across
+  // `allMembersHaveDedicatedOneToOne` and Pass 1A stay strictly linear.
+  const staticExactCache = new Map<number, Int8Array>()
+  const matchesOneToOneStatic = (x: Submission, p: P, pIdx: number): boolean => {
+    let row = staticExactCache.get(x.key)
+    if (!row) {
+      row = new Int8Array(nWaiting)
+      staticExactCache.set(x.key, row)
+    }
+    const cached = row[pIdx]
+    if (cached !== 0) return cached === 2
+
+    let ok = false
+    if (!isUntimedQueueSub(x) && camesAfter(x, p)) {
+      if (wIsCmd[pIdx]) {
+        ok = matchesCommandSubmission(x, p, wCmdHead[pIdx])
+      } else if (!hasMixedOrderRisk(x, p, pIdx)) {
+        // P0-C-1: Protected image-bearing items MUST have every image path
+        // concretely present in the log (never settle on a 64 KiB truncated
+        // log that dropped trailing image paths).
+        const pre = getPrecomputedSubLines(x)
+        const truncatedDroppedPics =
+          isProtectedItem(p) && wPics[pIdx].length > 0 && pre.mergedPics.length < wPics[pIdx].length
+        if (!truncatedDroppedPics) {
+          if (x.hasMixedImageSources) {
+            ok = sameSubmissionMessage(x, p.text) && lineWordsMatch(x.text, p.text, x.truncated)
+          } else {
+            ok = sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)
+          }
+        }
+      }
+    }
+    row[pIdx] = ok ? 2 : 1
+    return ok
+  }
+
   const matchesOneToOneLineExact = (x: Submission, p: P, pIdx: number): boolean => {
-    if (used.has(x.key) || takenSubs.has(x.key) || isUntimedQueueSub(x) || !camesAfter(x, p)) {
-      return false
-    }
-    if (wIsCmd[pIdx]) {
-      return matchesCommandSubmission(x, p, wCmdHead[pIdx])
-    }
-    if (hasMixedOrderRisk(x, p, pIdx)) {
-      return false
-    }
-    if (x.hasMixedImageSources) {
-      if (!sameSubmissionMessage(x, p.text) || !lineWordsMatch(x.text, p.text, x.truncated)) {
+    if (used.has(x.key) || takenSubs.has(x.key)) return false
+    if (!matchesOneToOneStatic(x, p, pIdx)) return false
+    if (!wIsCmd[pIdx] && getPrecomputedSubLines(x).totalTokens > 0) {
+      if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
         return false
       }
-    } else if (!sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)) {
-      return false
-    }
-    if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
-      return false
     }
     return true
   }
@@ -1066,8 +1096,10 @@ export function pairSent<P extends Waiting>(
     } else if (!sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)) {
       return false
     }
-    if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
-      return false
+    if (getPrecomputedSubLines(x).totalTokens > 0) {
+      if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, wWords, wPics, claimedWaitingIdx, opts)) {
+        return false
+      }
     }
     return true
   }
@@ -1095,9 +1127,13 @@ export function pairSent<P extends Waiting>(
       let needCount = 0
       for (let j = 0; j < nWaiting; j++) {
         if (claimedWaitingIdx.has(j) || isProtectedItem(waiting[j])) continue
-        if (availSubs.some((other) => matchesOneToOneLineExact(other, waiting[j], j))) {
-          needCount++
+        for (let a = 0; a < availSubs.length; a++) {
+          if (matchesOneToOneLineExact(availSubs[a], waiting[j], j)) {
+            needCount++
+            break
+          }
         }
+        if (needCount > availSubs.length) return false
       }
       if (availSubs.length < needCount) return false
       usedOtherSubs.add(distinctHit.key)
@@ -1105,11 +1141,16 @@ export function pairSent<P extends Waiting>(
     return true
   }
 
-  type MergedCand = { idxs: number[]; group: P[]; touchesProtected: boolean }
+  type MergedCand = {
+    idxs: number[]
+    group: P[]
+    touchesProtected: boolean
+    touchesUncertainOrFailed: boolean
+  }
   type MergedInspection =
     | { status: 'none'; candidates: [] }
-    | { status: 'ambiguous'; candidates: MergedCand[]; unprotected: MergedCand[] }
-    | { status: 'unique'; cand: MergedCand; candidates: MergedCand[]; unprotected: MergedCand[] }
+    | { status: 'ambiguous'; candidates: MergedCand[]; unprotected: MergedCand[]; nonFailed: MergedCand[] }
+    | { status: 'unique'; cand: MergedCand; candidates: MergedCand[]; unprotected: MergedCand[]; nonFailed: MergedCand[] }
 
   const inspectAtomicMergedGroups = (x: Submission): MergedInspection => {
     if (x.seq === undefined) return { status: 'none', candidates: [] }
@@ -1129,6 +1170,7 @@ export function pairSent<P extends Waiting>(
 
     const candidates: MergedCand[] = []
     const seenIndexKeys = new Set<string>()
+    let blockedProtectedPlaceholderMerged = false
     const tryAddCandidate = (
       idxs: number[],
       group: P[],
@@ -1142,6 +1184,15 @@ export function pairSent<P extends Waiting>(
         for (let k = 0; k < group.length; k++) {
           if (hasMixedOrderRisk(x, group[k], idxs[k])) return
         }
+      }
+      // P0-C-2: If the merged log still contains ANY unresolved `[Image #N]`
+      // placeholder, refuse any merged candidate containing an image-bearing
+      // protected member so it cannot borrow another member's concrete image.
+      if (pre.totalTokens > 0 && group.some((_, k) => gProtected[k] && gPics[k].length > 0)) {
+        if (matchesLineSeparatedMergedGroupPre(pre, gWords, gPics)) {
+          blockedProtectedPlaceholderMerged = true
+        }
+        return
       }
       const segUnresolved = matchesLineSeparatedMergedGroupPre(pre, gWords, gPics, gProtected)
       if (!segUnresolved) return
@@ -1169,6 +1220,7 @@ export function pairSent<P extends Waiting>(
         idxs: [...idxs],
         group: [...group],
         touchesProtected: gProtected.some(Boolean),
+        touchesUncertainOrFailed: group.some(isUncertainOrFailed),
       })
     }
 
@@ -1229,42 +1281,48 @@ export function pairSent<P extends Waiting>(
       scanRun(unqueuedIdxs)
     }
 
-    // C. Contiguous non-protected runs (a failed/unknownResult item interleaved
-    //    between A and B never entered the CLI queue, so A and B were contiguous
-    //    when dequeued together).
-    const nonProtectedIdxs = unmatchedIdxs.filter((i) => !isProtectedItem(waiting[i]))
-    if (nonProtectedIdxs.length >= 2 && nonProtectedIdxs.length < unmatchedIdxs.length) {
+    // C. Contiguous non-failed runs (a failed/unknownResult item interleaved
+    //    between A and an in-flight `sending` B never entered the CLI queue,
+    //    so `[A, B]` were contiguous when dequeued together).
+    const nonFailedIdxs = unmatchedIdxs.filter((i) => !isUncertainOrFailed(waiting[i]))
+    if (nonFailedIdxs.length >= 2 && nonFailedIdxs.length < unmatchedIdxs.length) {
+      scanRun(nonFailedIdxs)
+    }
+
+    // D. Contiguous settled non-protected runs (excluding both failed items and
+    //    in-flight `sending` items that have not yet reached the CLI queue).
+    const nonProtectedIdxs = nonFailedIdxs.filter((i) => !isProtectedItem(waiting[i]))
+    if (nonProtectedIdxs.length >= 2 && nonProtectedIdxs.length < nonFailedIdxs.length) {
       scanRun(nonProtectedIdxs)
     }
 
-    // D. Contiguous settled non-protected runs (excluding in-flight `sending`
-    //    items that have not yet reached the CLI queue).
-    const settledNonProtectedIdxs = nonProtectedIdxs.filter((i) => waiting[i].state !== 'sending')
-    if (settledNonProtectedIdxs.length >= 2 && settledNonProtectedIdxs.length < nonProtectedIdxs.length) {
-      scanRun(settledNonProtectedIdxs)
+    if (candidates.length === 0) {
+      if (blockedProtectedPlaceholderMerged) {
+        return { status: 'ambiguous', candidates: [], unprotected: [], nonFailed: [] }
+      }
+      return { status: 'none', candidates: [] }
     }
 
-    if (candidates.length === 0) return { status: 'none', candidates: [] }
-
     const unprotected = candidates.filter((c) => !c.touchesProtected)
+    const nonFailed = candidates.filter((c) => !c.touchesUncertainOrFailed)
 
     if (candidates.length > 1) {
       const touchesProtected = candidates.some((c) => c.touchesProtected)
       if (touchesProtected) {
-        return { status: 'ambiguous', candidates, unprotected }
+        return { status: 'ambiguous', candidates, unprotected, nonFailed }
       }
     }
 
     for (const cand of candidates) {
       if (allMembersHaveDedicatedOneToOne(cand.idxs, x.key)) continue
-      return { status: 'unique', cand, candidates, unprotected }
+      return { status: 'unique', cand, candidates, unprotected, nonFailed }
     }
     return { status: 'none', candidates: [] }
   }
 
   // Pass 1A & 1B: Strong submissions in chronological order — line-exact 1-to-1
-  // first (with protected-candidate deferral when an unprotected merged
-  // interpretation exists), then atomic newline-separated merged groups.
+  // first (with protected-candidate deferral when an unprotected or non-failed
+  // merged interpretation exists), then atomic newline-separated merged groups.
   for (const x of subs) {
     if (used.has(x.key) || takenSubs.has(x.key) || isUntimedQueueSub(x)) continue
 
@@ -1288,7 +1346,8 @@ export function pairSent<P extends Waiting>(
     if (protectedOnes.length > 0) {
       const mergedRes = inspectAtomicMergedGroups(x)
       // Prefer an unprotected complete merged interpretation (e.g. queued
-      // `[carry:A, carry:B]`) over clearing a protected draft/unknownResult C.
+      // `[carry:A, carry:B]`) over clearing any protected 1:1 candidate (failed,
+      // unknownResult, or in-flight `sending`).
       if (mergedRes.status !== 'none') {
         const unprotWinner = mergedRes.unprotected.find((c) => !allMembersHaveDedicatedOneToOne(c.idxs, x.key))
         if (unprotWinner) {
@@ -1299,6 +1358,22 @@ export function pairSent<P extends Waiting>(
             match: { p: unprotWinner.group[0], s: x, strength: 'strong', mergedGroup: unprotWinner.group },
           })
           continue
+        }
+        // If all 1:1 protected candidates are failed/unknownResult, a complete
+        // non-failed merged group (e.g. `[carry:A, sending:B]`) still beats
+        // clearing a failed draft or 409 warning.
+        const allProtectedFailed = protectedOnes.every((i) => isUncertainOrFailed(waiting[i]))
+        if (allProtectedFailed) {
+          const nonFailedWinner = mergedRes.nonFailed.find((c) => !allMembersHaveDedicatedOneToOne(c.idxs, x.key))
+          if (nonFailedWinner) {
+            for (const mIdx of nonFailedWinner.idxs) claimedWaitingIdx.add(mIdx)
+            takenSubs.add(x.key)
+            outWithIdx.push({
+              idx: nonFailedWinner.idxs[0],
+              match: { p: nonFailedWinner.group[0], s: x, strength: 'strong', mergedGroup: nonFailedWinner.group },
+            })
+            continue
+          }
         }
         // Competing merged interpretation involves protected items -> refuse.
         continue

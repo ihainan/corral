@@ -1924,6 +1924,184 @@ const tsLater = '2026-12-22T12:00:05Z'
 }
 
 // ===========================================================================
+// 12. Round-5 Final Micro-Polish Regressions
+//     (P0-B-2 layered sending/failed scan, P0-A dup-path mixed sources,
+//      P0-C-1 64KiB truncated dropped image, P0-C-2 merged unresolved token,
+//      P1 32-group memoized allMembersHaveDedicatedOneToOne < 30ms)
+// ===========================================================================
+{
+  // 12a. R5 P0-B-2: `carry:A` -> `failed:C("A\nB", was)` -> `sending:B` facing `"A\nB"`:
+  //      Non-failed merged `[A, B]` must win; failed C and C.was must stay untouched!
+  {
+    const carryA = [{ id: 1401, text: 'A', after: 500, at: t0, queueKey: -8001 }]
+    const sentCB = [
+      { id: 1402, text: 'A\nB', was: 'A\nB', bind: bindKey, after: 500, gen: 1, at: t0 + 10, state: 'waiting' },
+      { id: 1403, text: 'B', bind: bindKey, after: 500, gen: 1, at: t0 + 20, state: 'sending' },
+    ]
+    const rec = reconcileStrongSent({
+      mineForThis: sentCB,
+      entrySubs: [{ key: 501, seq: 501, ts: tsLater, text: 'A\nB' }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-8001]),
+      existingCarry: carryA,
+      nowMs: t0 + 1000,
+      agentKind: 'agy',
+      agentStatus: 'working',
+    })
+    assert.equal(rec.nextCarry.length, 0, 'R5 P0-B-2: carry A must be consumed in [A, B]')
+    assert.deepEqual([...rec.goneIds], [1403], 'R5 P0-B-2: sending B must be consumed in [A, B], NOT failed C')
+    assert.equal(rec.clearDraftIds.size, 0, 'R5 P0-B-2: failed C.was draft must remain untouched')
+  }
+
+  // 12b. R5 P0-A duplicate path in mixed sources:
+  //      A=`/a.png\n参考 /b.png /a.png` (200 OK), B=`参考 /b.png /a.png\n/a.png` (failed with `was`).
+  //      Claude log: `text: '参考 /b.png /a.png'`, `image: '/a.png'`.
+  //      `hasMixedImageSources` must be true even though `/a.png` also appears inline;
+  //      A reconciles cleanly and protected B (`Set.size === 2 > 1`) preserves its draft!
+  {
+    const dupMixedSubs = buildUserEntrySubmissions([
+      {
+        role: 'user',
+        seq: 511,
+        ts: tsLater,
+        parts: [
+          { kind: 'text', text: '参考 /b.png /a.png' },
+          { kind: 'image', path: '/a.png' },
+        ],
+      },
+    ])
+    assert.equal(dupMixedSubs[0].hasMixedImageSources, true)
+    const sentDupAB = [
+      { id: 1411, text: '/a.png\n参考 /b.png /a.png', bind: bindKey, after: 510, gen: 1, at: t0, state: 'waiting' },
+      { id: 1412, text: '参考 /b.png /a.png\n/a.png', was: '参考 /b.png /a.png\n/a.png', bind: bindKey, after: 510, gen: 1, at: t0 + 10, state: 'waiting' },
+    ]
+    const recDup = reconcileStrongSent({
+      mineForThis: sentDupAB,
+      entrySubs: dupMixedSubs,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...recDup.goneIds], [1411], 'R5 P0-A: unprotected A with repeated /a.png must confirm')
+    assert.equal(recDup.clearDraftIds.size, 0, 'R5 P0-A: protected B draft must stay preserved')
+
+    // Standalone protected B must also NOT be cleared
+    const recDupOnlyB = reconcileStrongSent({
+      mineForThis: [sentDupAB[1]],
+      entrySubs: dupMixedSubs,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recDupOnlyB.goneIds.size, 0, 'R5 P0-A: standalone protected B must stay preserved')
+  }
+
+  // 12c. R5 P0-C-1 (64 KiB truncation drops trailing image) & P0-C-2 (trailing unresolved `[Image #0]` in merged turn):
+  {
+    const longPrefix = 'x'.repeat(65_536)
+    const truncSub = { key: 521, seq: 521, ts: tsLater, text: longPrefix, truncated: true }
+    const sentTruncProt = [
+      { id: 1421, text: `${longPrefix}tail\n/b.png`, was: `${longPrefix}tail\n/b.png`, bind: bindKey, after: 520, gen: 1, at: t0, state: 'waiting' },
+    ]
+    const recTrunc = reconcileStrongSent({
+      mineForThis: sentTruncProt,
+      entrySubs: [truncSub],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recTrunc.goneIds.size, 0, 'R5 P0-C-1: 64KiB truncated log missing trailing /b.png must NOT clear protected draft')
+    assert.equal(recTrunc.clearDraftIds.size, 0)
+
+    // P0-C-2: Merged log with trailing unresolved `[Image #0]` (e.g. `看看\n/b.png\n继续\n[Image #0]`)
+    // must NOT settle protected image-bearing B even if `/b.png` appears in the merged turn.
+    const sentMergedTok = [
+      { id: 1422, text: '看看\n/b.png', was: '看看\n/b.png', bind: bindKey, after: 525, gen: 1, at: t0, state: 'waiting' },
+      { id: 1423, text: '继续\n/c.png', bind: bindKey, after: 525, gen: 1, at: t0 + 10, state: 'waiting' },
+    ]
+    const mergedTrailTok = [{ key: 526, seq: 526, ts: tsLater, text: '看看\n/b.png\n继续\n[Image #0]' }]
+    const recMergedTok = reconcileStrongSent({
+      mineForThis: sentMergedTok,
+      entrySubs: mergedTrailTok,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recMergedTok.goneIds.has(1422), false, 'R5 P0-C-2: protected image B must NOT settle while merged turn still has unresolved [Image #0]')
+    assert.equal(recMergedTok.clearDraftIds.has(1422), false)
+  }
+
+  // 12d. R5 P1: 32 duplicate `[A, B]` carry pairs (64 carries) + protected `A\nB`
+  //      facing `"A\nB"` + 31 `"A"` + 31 `"B"` must run in < 30 ms median (pre-fix ~90 ms).
+  {
+    const carries64 = []
+    for (let i = 0; i < 32; i++) {
+      carries64.push({ id: 1500 + i * 2, text: 'A', after: 600, at: t0 + i * 20, queueKey: -(9000 + i * 2) })
+      carries64.push({ id: 1501 + i * 2, text: 'B', after: 600, at: t0 + i * 20 + 10, queueKey: -(9001 + i * 2) })
+    }
+    const protAB = [
+      { id: 1600, text: 'A\nB', was: 'A\nB', bind: bindKey, after: 600, gen: 1, at: t0 + 1000, state: 'waiting' },
+    ]
+    const makeSubs63 = (seed) => {
+      const subs = [{ key: 601 + seed * 100, seq: 601 + seed * 100, ts: tsLater, text: 'A\nB' }]
+      for (let i = 0; i < 31; i++) {
+        subs.push({ key: 602 + seed * 100 + i * 2, seq: 602 + seed * 100 + i * 2, ts: tsLater, text: 'A' })
+        subs.push({ key: 603 + seed * 100 + i * 2, seq: 603 + seed * 100 + i * 2, ts: tsLater, text: 'B' })
+      }
+      return subs
+    }
+    const measureMedianMs = (fn) => {
+      fn(0) // 1x warm-up
+      const samples = []
+      for (let i = 1; i <= 5; i++) {
+        const startNs = process.hrtime.bigint()
+        fn(i)
+        samples.push(Number(process.hrtime.bigint() - startNs) / 1e6)
+      }
+      samples.sort((a, b) => a - b)
+      return { median: samples[2], samples }
+    }
+    const stats32 = measureMedianMs((seed) => {
+      const rec = reconcileStrongSent({
+        mineForThis: protAB,
+        entrySubs: makeSubs63(seed),
+        allQueueSubs: [],
+        queueShown: false,
+        used: new Set(),
+        existingCarry: carries64,
+        nowMs: t0 + 2000,
+        agentKind: 'agy',
+        agentStatus: 'working',
+      })
+      assert.equal(rec.nextCarry.length, 0, 'R5 P1: all 64 carries must be consumed')
+      assert.equal(rec.goneIds.size, 0, 'R5 P1: protected A\\nB draft must remain untouched')
+      assert.equal(rec.clearDraftIds.size, 0)
+    })
+    assert.ok(
+      stats32.median < 30,
+      `R5 P1: 32-group (64 carries) reconcile median took ${stats32.median.toFixed(2)} ms (samples=${stats32.samples.map((v) => v.toFixed(2)).join(',')}, expected < 30 ms)`,
+    )
+  }
+}
+
+// ===========================================================================
 // 7. Goal 4: Copy hygiene & guarded i18n keys verification (zh & en)
 // ===========================================================================
 {

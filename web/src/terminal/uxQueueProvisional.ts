@@ -329,19 +329,7 @@ export function buildUserEntrySubmissions(entries: readonly ConvoEntryLike[]): S
           return ''
         })
         .join('\n')
-      let hasExtraStructured = false
-      if (inlinePics.length > 0 && structuredPics.length > 0) {
-        const rem = [...inlinePics]
-        for (const p of structuredPics) {
-          const idx = rem.indexOf(p)
-          if (idx >= 0) rem.splice(idx, 1)
-          else {
-            hasExtraStructured = true
-            break
-          }
-        }
-      }
-      const hasMixedImageSources = inlinePics.length > 0 && hasExtraStructured
+      const hasMixedImageSources = inlinePics.length > 0 && structuredPics.length > 0
       return {
         key: e.seq,
         seq: e.seq,
