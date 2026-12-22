@@ -26,6 +26,7 @@ const {
   matchesUntimedQueueText,
   pairSent,
   queueRows,
+  sameLineStructureMessage,
   sameMessage,
 } = await import(sentSeenUrl)
 
@@ -589,42 +590,41 @@ const tsLater = '2026-12-22T12:00:05Z'
 }
 
 // ===========================================================================
-// 6. Goal 3 & P1-4/P1-5: Protected pending cap (20/20), Close button removal,
+// 6. Goal 3 & P1-4/P1-5: Protected pending cap (64/64), Close button removal,
 //    and forbidding dismissal of in-flight `sending` items
 // ===========================================================================
 {
-  assert.equal(PENDING_NORMAL_MAX, 20)
-  assert.equal(PENDING_PROTECTED_MAX, 20)
+  assert.equal(PENDING_NORMAL_MAX, 64)
+  assert.equal(PENDING_PROTECTED_MAX, 64)
 
   let list = [
     { id: 1, state: 'waiting', unknownResult: true },
     { id: 2, state: 'stuck' },
   ]
-  for (let i = 3; i <= 25; i++) {
+  for (let i = 3; i <= 70; i++) {
     list = appendPendingSent(list, { id: i, state: 'waiting' })
   }
-  // Both protected items (1, 2) must survive alongside the latest 20 normal items (6..25), in order!
-  assert.deepEqual(
-    list.map((x) => x.id),
-    [1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
-    'unknownResult and stuck items must never be silently evicted by 20-item normal cap',
-  )
+  // Both protected items (1, 2) must survive alongside the latest 64 normal items (7..70), in order!
+  assert.equal(list.length, 66)
+  assert.equal(list[0].id, 1)
+  assert.equal(list[1].id, 2)
+  assert.equal(list[2].id, 7)
+  assert.equal(list[list.length - 1].id, 70)
 
-  // Protected items themselves are capped at 20 (no unbounded growth).
+  // Protected items themselves are capped at 64 (no unbounded growth).
   let manyProt = []
-  for (let i = 1; i <= 23; i++) {
+  for (let i = 1; i <= 68; i++) {
     manyProt = appendPendingSent(manyProt, { id: i, state: 'waiting', unknownResult: true })
   }
-  assert.deepEqual(
-    manyProt.map((x) => x.id),
-    [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
-  )
+  assert.equal(manyProt.length, 64)
+  assert.equal(manyProt[0].id, 5)
+  assert.equal(manyProt[manyProt.length - 1].id, 68)
 
-  // P1-4: 6 consecutive queued normal sends survive appendPendingSent and
-  // reconcile cleanly when merged into a single newline-separated logged turn.
-  let sixSent = []
-  for (let i = 1; i <= 6; i++) {
-    sixSent = appendPendingSent(sixSent, {
+  // P1-4: 25 consecutive queued normal sends survive appendPendingSent (64-row cap)
+  // and reconcile cleanly when merged into a single newline-separated logged turn.
+  let batchSent = []
+  for (let i = 1; i <= 25; i++) {
+    batchSent = appendPendingSent(batchSent, {
       id: 700 + i,
       text: `排队消息第 ${i} 条`,
       bind: bindKey,
@@ -634,18 +634,18 @@ const tsLater = '2026-12-22T12:00:05Z'
       state: 'waiting',
     })
   }
-  assert.equal(sixSent.length, 6)
-  const mergedSixEntry = buildUserEntrySubmissions([
+  assert.equal(batchSent.length, 25)
+  const mergedBatchEntry = buildUserEntrySubmissions([
     {
       role: 'user',
       seq: 101,
       ts: tsLater,
-      parts: [{ kind: 'text', text: sixSent.map((m) => m.text).join('\n') }],
+      parts: [{ kind: 'text', text: batchSent.map((m) => m.text).join('\n') }],
     },
   ])
-  const recSix = reconcileStrongSent({
-    mineForThis: sixSent,
-    entrySubs: mergedSixEntry,
+  const recBatch = reconcileStrongSent({
+    mineForThis: batchSent,
+    entrySubs: mergedBatchEntry,
     allQueueSubs: [],
     queueShown: false,
     used: new Set(),
@@ -654,12 +654,8 @@ const tsLater = '2026-12-22T12:00:05Z'
     agentKind: 'agy',
     agentStatus: 'working',
   })
-  assert.deepEqual(
-    [...recSix.goneIds].sort((a, b) => a - b),
-    [701, 702, 703, 704, 705, 706],
-    'P1-4: all 6 queued messages must survive cap and reconcile atomically on merged turn',
-  )
-  assert.deepEqual([...recSix.arrivedIds].sort((a, b) => a - b), [701, 702, 703, 704, 705, 706])
+  assert.equal(recBatch.goneIds.size, 25, 'P1-4: all 25 queued messages must survive 64-item cap and reconcile atomically')
+  assert.equal(recBatch.arrivedIds.size, 25)
 
   // P1-5: dismissPendingSent refuses to remove `state === 'sending'`, allowing
   // late `409 corrald_unknown_result` mark() to still attach its warning.
@@ -1005,6 +1001,213 @@ const tsLater = '2026-12-22T12:00:05Z'
     i18nSrc.includes("'convo.pending.exitedNote': 'The agent exited before this message could be confirmed in history — check before resending.'"),
     'P2-5 en exitedNote wording',
   )
+}
+
+// ===========================================================================
+// 9. Round-2 Review Convergence Regressions (Symmetrical P0-1, P1-1..P1-6)
+// ===========================================================================
+{
+  // 9a. Symmetrical P0-1: A="继续" + B="检查" merged into two-line log "继续\n检查"
+  //     while single-line C="继续检查" (with `was` or `unknownResult`) is pending ->
+  //     A & B reconcile via Pass 1B, C stays intact and its `was` draft is NEVER cleared!
+  {
+    assert.equal(sameLineStructureMessage('继续\n检查', '继续检查'), false)
+    assert.equal(sameLineStructureMessage('继续检查', '继续检查'), true)
+    assert.equal(sameLineStructureMessage('继续\n检查', '继续\n检查'), true)
+    assert.equal(sameLineStructureMessage('[Image #1]\n看看', '/a.png\n看看'), true)
+
+    const sentReverse = [
+      { id: 1001, text: '继续', bind: bindKey, after: 10, gen: 1, at: t0, state: 'waiting' },
+      { id: 1002, text: '检查', bind: bindKey, after: 10, gen: 1, at: t0 + 100, state: 'waiting' },
+      { id: 1003, text: '继续检查', was: '继续检查', bind: bindKey, after: 10, gen: 1, at: t0 + 200, state: 'waiting' },
+    ]
+    const mergedLog = [{ key: 110, seq: 110, ts: tsLater, text: '继续\n检查' }]
+    const recRev = reconcileStrongSent({
+      mineForThis: sentReverse,
+      entrySubs: mergedLog,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+    })
+    assert.deepEqual([...recRev.goneIds].sort((a, b) => a - b), [1001, 1002], 'R2 P0-1: two-line 继续\\n检查 must match [A, B], NOT single-line C')
+    assert.deepEqual([...recRev.clearDraftIds], [], 'R2 P0-1: single-line C was draft must NEVER be cleared')
+
+    // Even if A & B are absent, single-line C with `was` or `unknownResult` must NOT be cleared by two-line "继续\n检查".
+    const recCOnly = reconcileStrongSent({
+      mineForThis: [
+        { id: 1004, text: '继续检查', was: '继续检查', unknownResult: true, bind: bindKey, after: 10, gen: 1, at: t0, state: 'waiting' },
+      ],
+      entrySubs: mergedLog,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+    })
+    assert.equal(recCOnly.goneIds.size, 0, 'R2 P0-1: Pass 1C fallback must never clear protected was/unknownResult across line-structure mismatch')
+    assert.equal(recCOnly.clearDraftIds.size, 0)
+
+    // Instance-level duplicate-slice ambiguity: [A1(unknownResult), B1, A2, B2] vs single "A\nB".
+    const dupSlices = [
+      { id: 1011, text: 'A', unknownResult: true, bind: bindKey, after: 10, gen: 1, at: t0, state: 'waiting' },
+      { id: 1012, text: 'B', bind: bindKey, after: 10, gen: 1, at: t0 + 100, state: 'waiting' },
+      { id: 1013, text: 'A', bind: bindKey, after: 10, gen: 1, at: t0 + 200, state: 'waiting' },
+      { id: 1014, text: 'B', bind: bindKey, after: 10, gen: 1, at: t0 + 300, state: 'waiting' },
+    ]
+    const recDupSlices = reconcileStrongSent({
+      mineForThis: dupSlices,
+      entrySubs: [{ key: 111, seq: 111, ts: tsLater, text: 'A\nB' }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+    })
+    assert.equal(recDupSlices.goneIds.size, 0, 'R2 P1-3: duplicate [A,B] slices touching unknownResult must refuse ambiguous single A\\nB match')
+  }
+
+  // 9b. R2 P1-1: In-flight `sending` `/rename alpha` MUST NOT be consumed by `/rename beta`.
+  {
+    const sendingCmd = [
+      { id: 1020, text: '/rename alpha', bind: bindKey, after: 10, gen: 1, at: t0, state: 'sending' },
+    ]
+    const betaEntry = [{ key: 120, seq: 120, ts: tsLater, text: '/rename beta' }]
+    const betaQueue = queueRows([{ text: '/rename beta', ts: tsLater }])
+    assert.deepEqual(pairSent(sendingCmd, betaEntry, new Set()), [], 'R2 P1-1: sending /rename alpha must not match /rename beta turn')
+    assert.deepEqual(pairSent(sendingCmd, betaQueue, new Set()), [], 'R2 P1-1: sending /rename alpha must not match /rename beta queue')
+
+    const alphaEntry = [{ key: 121, seq: 121, ts: tsLater, text: '/rename alpha' }]
+    assert.equal(pairSent(sendingCmd, alphaEntry, new Set()).length, 1)
+  }
+
+  // 9c. R2 P1-2: Cross `queuedCarry + sent` bare `[Image #1]` conflict + multi-image order check.
+  {
+    // Multi-image order: [a.png, b.png] MUST NOT match [b.png, a.png]!
+    assert.equal(sameMessage('/b.png /a.png 看看', '/a.png /b.png 看看'), false, 'R2 P1-2: image order mismatch must fail')
+    assert.equal(sameMessage('/a.png /b.png 看看', '/a.png /b.png 看看'), true, 'R2 P1-2: matching image order succeeds')
+    const recOrderMismatch = reconcileStrongSent({
+      mineForThis: [
+        { id: 1030, text: '/a.png /b.png 看看', was: '/a.png /b.png 看看', bind: bindKey, after: 10, gen: 1, at: t0, state: 'waiting' },
+      ],
+      entrySubs: [{ key: 130, seq: 130, ts: tsLater, text: '/b.png /a.png 看看', imagePaths: ['/b.png', '/a.png'] }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+    })
+    assert.equal(recOrderMismatch.goneIds.size, 0, 'R2 P1-2: reversed image order must not reconcile or clear draft')
+    assert.equal(recOrderMismatch.clearDraftIds.size, 0)
+
+    // Cross carry + sent bare `[Image #1]` conflict: carry=/a.png\n看看, sent=/b.png\n看看.
+    const carryImgA = [{ id: 1031, text: '/a.png\n看看', after: 10, at: t0, queueKey: -2001 }]
+    const sentImgB = [{ id: 1032, text: '/b.png\n看看', was: '/b.png\n看看', bind: bindKey, after: 10, gen: 1, at: t0 + 200, state: 'waiting' }]
+    const bareEntry = [{ key: 131, seq: 131, ts: tsLater, text: '[Image #1]\n看看' }]
+    const recCrossBare = reconcileStrongSent({
+      mineForThis: sentImgB,
+      entrySubs: bareEntry,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-2001]),
+      existingCarry: carryImgA,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recCrossBare.claimedUsedKeys.size, 0, 'R2 P1-2: seq=131 must NOT be claimed by carry=/a.png when sent=/b.png conflicts')
+    assert.equal(recCrossBare.goneIds.size, 0)
+    assert.equal(recCrossBare.nextCarry.length, 1)
+
+    // Next poll enriches seq=131 with `/b.png` -> sent=/b.png reconciles cleanly!
+    const enrichedB = buildUserEntrySubmissions([
+      {
+        role: 'user',
+        seq: 131,
+        ts: tsLater,
+        parts: [
+          { kind: 'image', path: '/b.png' },
+          { kind: 'text', text: '看看' },
+        ],
+      },
+    ])
+    const recCrossEnriched = reconcileStrongSent({
+      mineForThis: sentImgB,
+      entrySubs: enrichedB,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-2001]),
+      existingCarry: recCrossBare.nextCarry,
+      nowMs: t0 + 2000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...recCrossEnriched.goneIds], [1032], 'R2 P1-2: enriched /b.png reconciles sent B')
+    assert.deepEqual([...recCrossEnriched.clearDraftIds], [1032])
+  }
+
+  // 9d. R2 P1-3: `[carry:A, sent:B, sent:A2]` vs simultaneous `["A\nB", "A"]` reconciles ALL THREE!
+  {
+    const carryA = [{ id: 1040, text: 'A', after: 10, at: t0, queueKey: -3001 }]
+    const sentBA = [
+      { id: 1041, text: 'B', was: 'B', bind: bindKey, after: 10, gen: 1, at: t0 + 100, state: 'waiting' },
+      { id: 1042, text: 'A', was: 'A', bind: bindKey, after: 10, gen: 1, at: t0 + 200, state: 'waiting' },
+    ]
+    const simultaneousLogs = [
+      { key: 140, seq: 140, ts: tsLater, text: 'A\nB' },
+      { key: 141, seq: 141, ts: '2026-12-22T12:00:08Z', text: 'A' },
+    ]
+    const recSimult = reconcileStrongSent({
+      mineForThis: sentBA,
+      entrySubs: simultaneousLogs,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-3001]),
+      existingCarry: carryA,
+      nowMs: t0 + 2000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recSimult.nextCarry.length, 0, 'R2 P1-3: carry A consumed in A\\nB')
+    assert.deepEqual([...recSimult.goneIds].sort((a, b) => a - b), [1041, 1042], 'R2 P1-3: both sent B and sent A2 reconciled in one pass')
+    assert.deepEqual([...recSimult.clearDraftIds].sort((a, b) => a - b), [1041, 1042])
+    assert.deepEqual([...recSimult.claimedUsedKeys].sort((a, b) => a - b), [140, 141])
+  }
+
+  // 9e. R2 P1-6: O(L) linear performance — 6,000-line (~12 KB) message + short message
+  //     merged match must complete in < 15 ms (down from ~548 ms O(L^2)).
+  {
+    const bigLines = Array.from({ length: 6000 }, (_, i) => `x${i % 10}`).join('\n')
+    const shortTail = 'ok'
+    const mergedBig = { key: 150, seq: 150, ts: tsLater, text: `${bigLines}\n${shortTail}` }
+    const bigGroup = [
+      { id: 1050, text: bigLines, bind: bindKey, after: 10, gen: 1, at: t0, state: 'waiting' },
+      { id: 1051, text: shortTail, bind: bindKey, after: 10, gen: 1, at: t0 + 100, state: 'waiting' },
+    ]
+    // Warm up JIT once, then measure cold submission object (uncached WeakMap)
+    assert.equal(matchesLineSeparatedMergedGroup({ text: `${bigLines}\n${shortTail}` }, bigGroup), true)
+    const coldSub = { key: 151, seq: 151, ts: tsLater, text: `${bigLines}\n${shortTail}` }
+    const startNs = process.hrtime.bigint()
+    const okMerge = matchesLineSeparatedMergedGroup(coldSub, bigGroup)
+    const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6
+    assert.equal(okMerge, true)
+    assert.ok(elapsedMs < 15, `R2 P1-6: 6000-line merged match took ${elapsedMs.toFixed(2)} ms, expected < 15 ms`)
+
+    const startRecNs = process.hrtime.bigint()
+    const recBig = reconcileStrongSent({
+      mineForThis: bigGroup,
+      entrySubs: [mergedBig],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+    })
+    const recMs = Number(process.hrtime.bigint() - startRecNs) / 1e6
+    assert.deepEqual([...recBig.goneIds].sort((a, b) => a - b), [1050, 1051])
+    assert.ok(recMs < 15, `R2 P1-6: 6000-line reconcileStrongSent took ${recMs.toFixed(2)} ms, expected < 15 ms`)
+  }
 }
 
 // ===========================================================================

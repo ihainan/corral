@@ -234,7 +234,7 @@ export function isQueueHandoffActive(
 // #7B: Render-time synchronous deduplication & queued-to-entry carry claim
 // ---------------------------------------------------------------------------
 
-export const QUEUED_CARRY_MAX = 50
+export const QUEUED_CARRY_MAX = 64
 export const QUEUED_CARRY_LEFT_TTL_MS = 15_000
 
 export interface QueuedConsumedCarry {
@@ -393,7 +393,7 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
       }
       // Support multi-message merges (e.g. Antigravity combining consecutive
       // queued turns into one logged user turn separated by newlines).
-      const maxEnd = Math.min(liveCarry.length, i + 20)
+      const maxEnd = Math.min(liveCarry.length, i + 64)
       for (let j = i + 1; j < maxEnd; j++) {
         if (!camesAfter(s, liveCarry[j])) break
         if (matchesLineSeparatedMergedGroup(s, liveCarry.slice(i, j + 1))) {
@@ -549,15 +549,18 @@ type UnifiedCandidate<P extends PendingSentLike> =
 
 /**
  * Single source of truth for commit-time and render-time reconciliation,
- * enforcing strong/weak evidence separation and cross-carry/sent atomic
- * newline-separated merged-turn reconciliation:
- * - Step 1: Pure `existingCarry` claims (`claimQueuedCarryEntries`) run first
- *   so expired carries evict cleanly and already-queued items claim their own
- *   1-to-1 / multi-carry turns before later `sent` items.
- * - Step 2: Logged user turns (`entrySubs`) match against remaining live carry
- *   + `mineForThis` via two-phase `pairSent` (1-to-1 first, then atomic
- *   newline-separated merged groups spanning carry + sent or sent + sent).
- * - Step 3: Remaining unmatched `mineForThis` match against visible queue rows
+ * enforcing strong/weak evidence separation and unified `carry + sent`
+ * 3-phase matching:
+ * - Step 1: Drop already-expired carries (`leftQueueAtMs >= QUEUED_CARRY_LEFT_TTL_MS`)
+ *   so expired items never resurrect or steal new sends.
+ * - Step 2: Run ONE unified 3-phase `pairSent` pass on `entrySubs` against
+ *   `[...liveCarry, ...mineForThis]` — preventing `queuedCarry` from preempting
+ *   cross-boundary merged turns (`[carry:A, sent:B, sent:A]` vs `["A\nB", "A"]`)
+ *   and ensuring unresolved `[Image #N]` placeholder conflict checks span both
+ *   `carry` and `sent`.
+ * - Step 3: Update remaining unconsumed carry TTLs (`leftQueueAtMs`) against
+ *   `allQueueSubs` (respecting `agy` approval-blocked `holdExpiry`).
+ * - Step 4: Match remaining unmatched `mineForThis` against visible queue rows
  *   (`allQueueSubs` when `queueShown`): exact timestamped queue rows are strong
  *   (appended to `nextCarry`), while untimed screen-scraped queue rows are
  *   strictly weak (NEVER delete `Sent`, NEVER clear `was`, NEVER record
@@ -573,6 +576,7 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
   nowMs: number
   agentKind?: string | null
   agentStatus?: string | null
+  leftTtlMs?: number
   isSameMessage?: (s: Submission, p: P) => boolean
   resolveMerged?: (
     waiting: P[],
@@ -582,25 +586,19 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
 }): ReconcileCommitResult<P> {
   const checkSame = input.isSameMessage ?? ((s: Submission, p: P) => sameMessage(s.text, p.text, s.imagePaths))
   const resolveMerged = input.resolveMerged ?? matchMergedSent
+  const leftTtlMs = input.leftTtlMs ?? QUEUED_CARRY_LEFT_TTL_MS
+  const holdExpiry = input.agentKind === 'agy' && input.agentStatus === 'blocked'
+
   const claimedUsedKeys = new Set<number>()
   const workingUsed = new Set<number>(input.used)
-  let nextCarry: QueuedConsumedCarry[] = [...input.existingCarry]
 
-  if (input.existingCarry.length > 0) {
-    const claimed = claimQueuedCarryEntries({
-      carry: input.existingCarry,
-      entrySubs: input.entrySubs,
-      allQueueSubs: input.allQueueSubs,
-      used: workingUsed,
-      nowMs: input.nowMs,
-      agentKind: input.agentKind,
-      agentStatus: input.agentStatus,
-    })
-    for (const ck of claimed.claimedKeys) {
-      claimedUsedKeys.add(ck)
-      workingUsed.add(ck)
+  // Step 1: Unconditionally drop already-expired carries.
+  const liveCarry: QueuedConsumedCarry[] = []
+  for (const c of input.existingCarry) {
+    if (c.leftQueueAtMs !== undefined && input.nowMs - c.leftQueueAtMs >= leftTtlMs) {
+      continue
     }
-    nextCarry = claimed.nextCarry
+    liveCarry.push(c)
   }
 
   const strongFound: PairMatch<P>[] = []
@@ -610,25 +608,13 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
   const clearDraftIds = new Set<number>()
   let anyArrived = false
 
-  if (input.mineForThis.length === 0) {
-    return {
-      strongFound,
-      weakFound,
-      goneIds,
-      arrivedIds,
-      clearDraftIds,
-      claimedUsedKeys,
-      nextCarry: nextCarry.slice(-QUEUED_CARRY_MAX),
-      anyArrived,
-    }
-  }
-
   const consumedCarryIds = new Set<number>()
 
-  // Step 2: Logged user turns (`entrySubs`) against remaining carry + `mineForThis`.
-  if (input.entrySubs.length > 0) {
+  // Step 2: Single unified 3-phase pass for logged user turns (`entrySubs`)
+  // across BOTH `liveCarry` and `mineForThis`.
+  if (input.entrySubs.length > 0 && (liveCarry.length > 0 || input.mineForThis.length > 0)) {
     const unified: UnifiedCandidate<P>[] = [
-      ...nextCarry.map((c) => ({ ...c, _kind: 'carry' as const, _carry: c })),
+      ...liveCarry.map((c) => ({ ...c, _kind: 'carry' as const, _carry: c })),
       ...input.mineForThis.map((p) => ({ ...p, _kind: 'sent' as const, _sent: p })),
     ]
     const entryMatches = pairSent(unified, [...input.entrySubs], workingUsed)
@@ -641,11 +627,13 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
         if (item._kind === 'carry') carryMembers.push(item._carry)
         else sentMembers.push(item._sent)
       }
-      if (sentMembers.length === 0) continue
+      if (carryMembers.length === 0 && sentMembers.length === 0) continue
 
       claimedUsedKeys.add(m.s.key)
       workingUsed.add(m.s.key)
       for (const c of carryMembers) consumedCarryIds.add(c.id)
+
+      if (sentMembers.length === 0) continue
 
       const headSent = sentMembers[0]
       const pairEntry: PairMatch<P> = {
@@ -678,11 +666,34 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
     }
   }
 
-  if (consumedCarryIds.size > 0) {
-    nextCarry = nextCarry.filter((c) => !consumedCarryIds.has(c.id))
+  // Step 3: Update remaining carry TTLs against `allQueueSubs`.
+  const remainingQueue = [...input.allQueueSubs]
+  const consumeStillInQueue = (c: QueuedConsumedCarry): boolean => {
+    let idx = remainingQueue.findIndex((q) => q.key === c.queueKey)
+    if (idx < 0) {
+      idx = remainingQueue.findIndex(
+        (q) => sameMessage(q.text, c.text) || matchesUntimedQueueText(q.text, c.text, q.imageCount),
+      )
+    }
+    if (idx < 0) return false
+    remainingQueue.splice(idx, 1)
+    return true
   }
 
-  // Step 3: Visible queue rows (`allQueueSubs`) against still-unmatched `mineForThis`.
+  let nextCarry: QueuedConsumedCarry[] = []
+  for (const c of liveCarry) {
+    if (consumedCarryIds.has(c.id)) continue
+    if (consumeStillInQueue(c) || holdExpiry) {
+      nextCarry.push(c.leftQueueAtMs !== undefined ? { ...c, leftQueueAtMs: undefined } : c)
+      continue
+    }
+    const leftAt = c.leftQueueAtMs ?? input.nowMs
+    if (input.nowMs - leftAt < leftTtlMs) {
+      nextCarry.push(c.leftQueueAtMs === leftAt ? c : { ...c, leftQueueAtMs: leftAt })
+    }
+  }
+
+  // Step 4: Visible queue rows (`allQueueSubs`) against still-unmatched `mineForThis`.
   const remainingSent = input.mineForThis.filter((p) => !goneIds.has(p.id))
   if (input.queueShown && input.allQueueSubs.length > 0 && remainingSent.length > 0) {
     const queueMatches = pairSent(remainingSent, [...input.allQueueSubs], workingUsed)
@@ -732,8 +743,8 @@ export function reconcileStrongSent<P extends PendingSentLike>(input: {
 // Step 1: Protected pending cap, P0-1 sent-missing safety, P1-1 idle timer
 // ---------------------------------------------------------------------------
 
-export const PENDING_NORMAL_MAX = 20
-export const PENDING_PROTECTED_MAX = 20
+export const PENDING_NORMAL_MAX = 64
+export const PENDING_PROTECTED_MAX = 64
 
 /**
  * Removes a pending item only when it is NOT currently in flight (`sending`),

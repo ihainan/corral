@@ -73,10 +73,11 @@ function mergedLoggedPictures(logged: string, loggedImagePaths?: string[]): stri
 }
 
 // The same message, however it was written down: the same words, and each
-// path it was sent with still there as a path or gone for a placeholder. (A
-// path the log has that was not sent is another message's: "delete a.png" is
-// not "delete b.png". Image-only turns match ONLY when concrete imagePaths
-// match count and order verbatim — NEVER on bare "[Image #0]" placeholders.)
+// path it was sent with still there as a path (in the same relative order) or
+// gone for a placeholder. (A path the log has that was not sent is another
+// message's: "delete a.png" is not "delete b.png"; "[a.png, b.png]" is not
+// "[b.png, a.png]". Image-only turns match ONLY when concrete imagePaths match
+// count and order verbatim — NEVER on bare "[Image #0]" placeholders.)
 export function sameMessage(logged: string, sent: string, loggedImagePaths?: string[]): boolean {
   const w = wordsOf(sent)
   const sentPics = picturesIn(sent)
@@ -88,13 +89,15 @@ export function sameMessage(logged: string, sent: string, loggedImagePaths?: str
     return actualPics.length === sentPics.length && actualPics.every((p, i) => p === sentPics[i])
   }
   if (wordsOf(logged) !== w) return false
-  const rest = [...sentPics]
+  let cursor = 0
+  let matched = 0
   for (const k of mergedLoggedPictures(logged, loggedImagePaths)) {
-    const at = rest.indexOf(k)
+    const at = sentPics.indexOf(k, cursor)
     if (at < 0) return false
-    rest.splice(at, 1)
+    cursor = at + 1
+    matched++
   }
-  return rest.length === loggedTokens
+  return sentPics.length - matched === loggedTokens
 }
 
 // Same as `sameMessage`, plus prefix matching when the backend truncated a
@@ -112,13 +115,58 @@ export function sameOrTruncatedMessage(
   const loggedWords = wordsOf(logged)
   if (!loggedWords) return false
   if (!wordsOf(sent).startsWith(loggedWords)) return false
-  const rest = picturesIn(sent)
+  const sentPics = picturesIn(sent)
+  let cursor = 0
   for (const k of mergedLoggedPictures(logged, loggedImagePaths)) {
-    const at = rest.indexOf(k)
+    const at = sentPics.indexOf(k, cursor)
     if (at < 0) return false
-    rest.splice(at, 1)
+    cursor = at + 1
   }
   return true
+}
+
+function contentLineWords(s: string): string[] {
+  const lines = s.replace(/\r\n?/g, '\n').split('\n')
+  const out: string[] = []
+  for (const line of lines) {
+    const w = wordsOf(line)
+    if (w) out.push(w)
+  }
+  return out
+}
+
+// Line-structure-preserving 1-to-1 match: after ignoring blank lines and
+// standalone image-path / `[Image #N]` placeholder lines, non-empty word lines
+// must match 1-to-1 in line count and per-line normalized words (with 64 KiB
+// truncation prefix tolerance on the final line), AND images must satisfy
+// `sameOrTruncatedMessage` in relative order. This prevents single-line
+// `"继续检查"` from falsely matching a two-line merged turn `"继续\n检查"`.
+export function sameLineStructureMessage(
+  logged: string,
+  sent: string,
+  loggedImagePaths?: string[],
+  loggedTruncated?: boolean,
+): boolean {
+  if (!sameOrTruncatedMessage(logged, sent, loggedImagePaths, loggedTruncated)) return false
+  const sLines = contentLineWords(logged)
+  const pLines = contentLineWords(sent)
+  if (sLines.length === 0 && pLines.length === 0) return true
+  if (sLines.length === pLines.length) {
+    let exact = true
+    for (let i = 0; i < sLines.length; i++) {
+      if (sLines[i] !== pLines[i]) {
+        exact = false
+        break
+      }
+    }
+    if (exact) return true
+  }
+  const isTruncated = loggedTruncated === true || utf8ByteLength(logged) >= BACKEND_TRUNCATE_MIN_BYTES
+  if (!isTruncated || sLines.length === 0 || sLines.length > pLines.length) return false
+  for (let i = 0; i < sLines.length - 1; i++) {
+    if (sLines[i] !== pLines[i]) return false
+  }
+  return pLines[sLines.length - 1].startsWith(sLines[sLines.length - 1])
 }
 
 // Whether a sent message was merged into a combined user turn (for example,
@@ -175,6 +223,8 @@ export interface Waiting {
   queued?: boolean // (a Codex's, queued after its turn: in the log later than ones sent after it)
   unqueued?: boolean // (that one, its turn stopped, put back in its input: paired as it, still by its words)
   unknownResult?: boolean // (409 corrald_unknown_result: delivery unconfirmed; never consume by seq order alone)
+  state?: string // ('sending' | 'waiting' | 'stuck', optional for full-arg slash command protection)
+  was?: string // (preserved draft snapshot when delivery is uncertain)
 }
 
 // (Clocks of the host and the browser may differ this much.)
@@ -365,55 +415,71 @@ function unresolvedImageTokenCount(
   logged: Pick<Submission, 'text' | 'imagePaths'>,
   sentText: string,
 ): number {
+  const loggedTokens = logged.text.match(IMAGE_TOKEN)?.length ?? 0
+  if (loggedTokens === 0) return 0
   const sentPics = picturesIn(sentText)
   if (sentPics.length === 0) return 0
-  const rest = [...sentPics]
-  for (const k of mergedLoggedPictures(logged.text, logged.imagePaths)) {
-    const at = rest.indexOf(k)
-    if (at >= 0) rest.splice(at, 1)
+  const loggedPics = mergedLoggedPictures(logged.text, logged.imagePaths)
+  let cursor = 0
+  let matched = 0
+  for (const k of sentPics) {
+    const at = loggedPics.indexOf(k, cursor)
+    if (at >= 0) {
+      cursor = at + 1
+      matched++
+    }
   }
-  return rest.length
+  return Math.min(loggedTokens, sentPics.length - matched)
 }
 
-function distributeImagePathsForSegment(
-  seg: string,
-  sentText: string,
-  remainingImagePaths: readonly string[],
-): { segPaths: string[]; nextRemaining: string[] } {
-  if (remainingImagePaths.length === 0) {
-    return { segPaths: [], nextRemaining: [] }
+interface PrecomputedSubLines {
+  rawLines: string[]
+  lineWords: string[]
+  linePics: string[][]
+  lineTokens: number[]
+  isTruncated: boolean
+  imagePaths: readonly string[]
+  textHasAllStructured: boolean
+}
+
+const subLinesCache = new WeakMap<object, PrecomputedSubLines>()
+
+function getPrecomputedSubLines(
+  s: Pick<Submission, 'text' | 'imagePaths' | 'truncated'>,
+): PrecomputedSubLines {
+  const cached = subLinesCache.get(s as object)
+  if (cached) return cached
+  const rawLines = s.text.replace(/\r\n?/g, '\n').split('\n')
+  const n = rawLines.length
+  const lineWords = new Array<string>(n)
+  const linePics = new Array<string[]>(n)
+  const lineTokens = new Array<number>(n)
+  for (let i = 0; i < n; i++) {
+    const line = rawLines[i]
+    lineWords[i] = wordsOf(line)
+    linePics[i] = picturesIn(line)
+    lineTokens[i] = line.match(IMAGE_TOKEN)?.length ?? 0
   }
-  const sentPics = picturesIn(sentText)
-  if (sentPics.length === 0) {
-    return { segPaths: [], nextRemaining: [...remainingImagePaths] }
+  const imagePaths = s.imagePaths ?? []
+  const textHasAllStructured = imagePaths.length === 0 || imagePaths.every((p) => s.text.includes(p))
+  const res: PrecomputedSubLines = {
+    rawLines,
+    lineWords,
+    linePics,
+    lineTokens,
+    isTruncated: s.truncated === true || utf8ByteLength(s.text) >= BACKEND_TRUNCATE_MIN_BYTES,
+    imagePaths,
+    textHasAllStructured,
   }
-  const segTextPics = picturesIn(seg)
-  const nextRemaining = [...remainingImagePaths]
-  const segPaths: string[] = []
-  for (const tp of segTextPics) {
-    const idx = nextRemaining.indexOf(tp)
-    if (idx >= 0) {
-      segPaths.push(tp)
-      nextRemaining.splice(idx, 1)
-    }
-  }
-  if (segPaths.length === 0 && segTextPics.length === 0) {
-    for (const sp of sentPics) {
-      const idx = nextRemaining.indexOf(sp)
-      if (idx >= 0) {
-        segPaths.push(sp)
-        nextRemaining.splice(idx, 1)
-      }
-    }
-  }
-  return { segPaths, nextRemaining }
+  subLinesCache.set(s as object, res)
+  return res
 }
 
 /**
- * Verifies that a logged user turn `s` is an exact newline-separated merge of
- * `group` (`group.length >= 2`). Coding agents (`agy`, `codex`) always join
- * merged queued messages with `\n`, never concatenating two separate messages
- * on the same line without a newline boundary.
+ * Verifies in O(L) linear time that a logged user turn `s` is an exact
+ * newline-separated merge of `group` (`group.length >= 2`). Coding agents
+ * (`agy`, `codex`) always join merged queued messages with `\n`, never
+ * concatenating two separate messages on the same line without a newline.
  */
 export function matchesLineSeparatedMergedGroup(
   s: Pick<Submission, 'text' | 'imagePaths' | 'truncated'>,
@@ -421,61 +487,98 @@ export function matchesLineSeparatedMergedGroup(
 ): boolean {
   const k = group.length
   if (k < 2) return false
-  const norm = s.text.replace(/\r\n?/g, '\n')
-  const lines = norm.split('\n')
-  if (lines.length < k) return false
+  const pre = getPrecomputedSubLines(s)
+  const nLines = pre.rawLines.length
+  if (nLines < k) return false
 
   const combined = group.map((m) => m.text).join('\n')
   if (!sameOrTruncatedMessage(s.text, combined, s.imagePaths, s.truncated)) {
     return false
   }
 
-  const isTurnTruncated = s.truncated === true || utf8ByteLength(s.text) >= BACKEND_TRUNCATE_MIN_BYTES
-  const targetWordsList = group.map((m) => wordsOf(m.text))
-  const targetPicCounts = group.map((m) => picturesIn(m.text).length)
-  const failed = new Set<string>()
+  const mWords = new Array<string>(k)
+  const mPics = new Array<string[]>(k)
+  for (let i = 0; i < k; i++) {
+    mWords[i] = wordsOf(group[i].text)
+    mPics[i] = picturesIn(group[i].text)
+  }
 
-  function dfs(msgIdx: number, lineIdx: number, remainingPaths: readonly string[]): boolean {
+  const failed = new Set<number>()
+
+  function matchFrom(msgIdx: number, lineIdx: number): boolean {
     if (msgIdx === k) {
-      return lineIdx === lines.length && remainingPaths.length === 0
+      for (let j = lineIdx; j < nLines; j++) {
+        if (pre.lineWords[j] || pre.linePics[j].length > 0 || pre.lineTokens[j] > 0) {
+          return false
+        }
+      }
+      return true
     }
-    if (lineIdx >= lines.length) return false
     const remainingMsgs = k - msgIdx
-    if (lines.length - lineIdx < remainingMsgs) return false
-    const memoKey = `${msgIdx}:${lineIdx}:${remainingPaths.length}`
+    if (nLines - lineIdx < remainingMsgs) return false
+    const memoKey = msgIdx * (nLines + 1) + lineIdx
     if (failed.has(memoKey)) return false
 
-    const target = group[msgIdx].text
-    const targetWords = targetWordsList[msgIdx]
-    const targetPicCount = targetPicCounts[msgIdx]
+    const target = mWords[msgIdx]
+    const pics = mPics[msgIdx]
     const isLast = msgIdx === k - 1
-    const maxEnd = lines.length - remainingMsgs
+    const maxEnd = nLines - remainingMsgs
 
-    let seg = ''
-    for (let end = lineIdx; end <= maxEnd; end++) {
-      seg = end === lineIdx ? lines[end] : `${seg}\n${lines[end]}`
-      const segWords = wordsOf(seg)
+    let offset = 0
+    let picCursor = 0
+    let matchedPics = 0
+    let tokenCount = 0
 
-      if (targetWords) {
-        if (!targetWords.startsWith(segWords)) {
-          break
+    for (let j = lineIdx; j <= maxEnd; j++) {
+      const lw = pre.lineWords[j]
+      const lp = pre.linePics[j]
+      const lt = pre.lineTokens[j]
+
+      if (target.length > 0) {
+        if (lw.length > 0) {
+          if (offset + lw.length > target.length) break
+          if (!target.startsWith(lw, offset)) break
+          offset += lw.length
         }
-        const canTry =
-          segWords === targetWords ||
-          (isLast && isTurnTruncated && end === lines.length - 1 && segWords.length > 0)
-        if (!canTry) continue
       } else {
-        if (segWords) break
-        const segPicCount = picturesIn(seg).length
-        if (segPicCount > targetPicCount) break
+        if (lw.length > 0 || lt > 0) break
       }
 
-      const { segPaths, nextRemaining } = distributeImagePathsForSegment(seg, target, remainingPaths)
-      const matched =
-        isLast && isTurnTruncated && end === lines.length - 1
-          ? sameOrTruncatedMessage(seg, target, segPaths, true)
-          : sameMessage(seg, target, segPaths)
-      if (matched && dfs(msgIdx + 1, end + 1, nextRemaining)) {
+      let picOk = true
+      for (let pi = 0; pi < lp.length; pi++) {
+        const idx = pics.indexOf(lp[pi], picCursor)
+        if (idx < 0) {
+          picOk = false
+          break
+        }
+        picCursor = idx + 1
+        matchedPics++
+      }
+      if (!picOk) break
+      tokenCount += lt
+      if (tokenCount > pics.length) break
+
+      let segComplete = false
+      if (target.length > 0) {
+        const wordsDone =
+          offset === target.length ||
+          (isLast && pre.isTruncated && j === nLines - 1 && offset > 0)
+        if (wordsDone) {
+          if (isLast && pre.isTruncated && j === nLines - 1) {
+            segComplete = true
+          } else if (pre.textHasAllStructured) {
+            segComplete = pics.length - matchedPics === tokenCount
+          } else {
+            segComplete = true
+          }
+        }
+      } else {
+        segComplete = pre.textHasAllStructured
+          ? matchedPics === pics.length && pics.length > 0 && tokenCount === 0
+          : pics.length > 0 && tokenCount === 0
+      }
+
+      if (segComplete && matchFrom(msgIdx + 1, j + 1)) {
         return true
       }
     }
@@ -484,10 +587,10 @@ export function matchesLineSeparatedMergedGroup(
     return false
   }
 
-  return dfs(0, 0, s.imagePaths ?? [])
+  return matchFrom(0, 0)
 }
 
-const MERGED_GROUP_MAX = 20
+const MERGED_GROUP_MAX = 64
 
 function hasUnresolvedPlaceholderConflict<P extends Waiting>(
   x: Submission,
@@ -515,8 +618,10 @@ function hasUnresolvedPlaceholderConflict<P extends Waiting>(
 }
 
 function matchesCommandSubmission(x: Submission, p: Waiting, command: string): boolean {
-  if (p.unknownResult) {
-    return squeezed(x.text) === squeezed(p.text)
+  const sNorm = squeezed(p.text)
+  const hasArgs = sNorm.length > command.length
+  if (p.unknownResult || p.state === 'sending' || p.was !== undefined || hasArgs) {
+    return squeezed(x.text) === sNorm
   }
   return x.text.trimStart().split(/\s/, 1)[0] === command
 }
@@ -528,21 +633,21 @@ export interface PairMatch<P extends Waiting> {
   mergedGroup?: P[]
 }
 
-// Two-phase submission-ordered matcher:
-// - Phase 1 (per strong submission): exact 1-to-1 content/command/image match
-//   always takes precedence over any merged-turn interpretation, and protects
-//   `unknownResult` commands (full argument check) and unresolved `[Image #N]`
-//   placeholders (blocks ambiguous same-text/different-image siblings and
-//   `unknownResult`).
-// - Phase 2 (for logged user turns with no 1-to-1 match): atomic
-//   newline-separated merged-group matching (`matchesLineSeparatedMergedGroup`)
-//   claiming all members of the merged group together so subsequent turns
-//   cannot steal a member out of an earlier merge, while refusing ambiguous
-//   decompositions that touch `was`/`unknownResult` items and deferring when
-//   every member already has a dedicated 1-to-1 match.
-// - Phase 3: weak untimed terminal-scraped queue matching (`strength: 'weak'`),
-//   strictly forbidden for `unknownResult`, commands, and ambiguous
-//   different-image sends without explicit filenames.
+// Symmetrical 3-phase submission-ordered matcher:
+// - Phase 1A (per strong submission): line-structure-preserving 1-to-1 match
+//   (`sameLineStructureMessage`) + full-arg command check + unresolved
+//   `[Image #N]` placeholder conflict guard. Single-line `"继续检查"` ONLY
+//   matches single-line `"继续检查"`, and two-line `"继续\n检查"` ONLY matches
+//   two-line `"继续\n检查"`.
+// - Phase 1B (for logged turns with no 1A match): atomic O(L) newline-separated
+//   merged-group matching (`matchesLineSeparatedMergedGroup`) claiming all
+//   members atomically. Refuses instance-level ambiguous merges when multiple
+//   candidate slices match and any touches `unknownResult` or `was`.
+// - Phase 1C (after all 1A+1B passes): whitespace-collapsed 1-to-1 fallback
+//   (`sameOrTruncatedMessage`) strictly for non-protected remaining items
+//   (NEVER clears `was` or eliminates `unknownResult` across line-structure
+//   mismatches).
+// - Phase 2: weak untimed terminal-scraped queue matching (`strength: 'weak'`).
 export function pairSent<P extends Waiting>(
   waiting: P[],
   subs: Submission[],
@@ -552,7 +657,9 @@ export function pairSent<P extends Waiting>(
   const takenSubs = new Set<number>()
   const claimedWaitingIdx = new Set<number>()
 
-  const matchesOneToOneStrong = (x: Submission, p: P, pIdx: number): boolean => {
+  const isProtectedItem = (p: P): boolean => Boolean(p.unknownResult || p.was !== undefined)
+
+  const matchesOneToOneLineExact = (x: Submission, p: P, pIdx: number): boolean => {
     if (used.has(x.key) || takenSubs.has(x.key) || isUntimedQueueSub(x) || !camesAfter(x, p)) {
       return false
     }
@@ -560,6 +667,24 @@ export function pairSent<P extends Waiting>(
     if (command) {
       return matchesCommandSubmission(x, p, command)
     }
+    if (!sameLineStructureMessage(x.text, p.text, x.imagePaths, x.truncated)) {
+      return false
+    }
+    if (hasUnresolvedPlaceholderConflict(x, p, pIdx, waiting, claimedWaitingIdx)) {
+      return false
+    }
+    return true
+  }
+
+  const matchesOneToOneFallback = (x: Submission, p: P, pIdx: number): boolean => {
+    if (used.has(x.key) || takenSubs.has(x.key) || isUntimedQueueSub(x) || !camesAfter(x, p)) {
+      return false
+    }
+    // Never reconcile `unknownResult` or `was` draft items across mismatched
+    // line structures via whitespace-collapsed fallback.
+    if (isProtectedItem(p)) return false
+    const command = isCommand(p.text) ? p.text.trimStart().split(/\s/, 1)[0] : ''
+    if (command) return false
     if (!sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)) {
       return false
     }
@@ -579,7 +704,7 @@ export function pairSent<P extends Waiting>(
           !used.has(other.key) &&
           !takenSubs.has(other.key) &&
           !isUntimedQueueSub(other) &&
-          matchesOneToOneStrong(other, m, mIdx),
+          matchesOneToOneLineExact(other, m, mIdx),
       )
       if (!hit) return false
       usedOtherSubs.add(hit.key)
@@ -595,7 +720,7 @@ export function pairSent<P extends Waiting>(
     }
     if (unmatchedIdxs.length < 2) return null
 
-    const candidates: { idxs: number[]; group: P[]; sig: string }[] = []
+    const candidates: { idxs: number[]; group: P[] }[] = []
     const seenIndexKeys = new Set<string>()
     const tryAddCandidate = (idxs: number[], group: P[]) => {
       const idxKey = idxs.join(',')
@@ -611,7 +736,6 @@ export function pairSent<P extends Waiting>(
       candidates.push({
         idxs: [...idxs],
         group: [...group],
-        sig: group.map((m) => squeezed(m.text)).join('\0'),
       })
     }
 
@@ -654,32 +778,32 @@ export function pairSent<P extends Waiting>(
 
     if (candidates.length === 0) return null
 
-    // If multiple distinct text decompositions match the same logged turn,
-    // refuse to reconcile when any candidate involves `unknownResult` or a
-    // preserved `was` draft.
-    const distinctSigs = new Set(candidates.map((c) => c.sig))
-    if (distinctSigs.size > 1) {
-      const touchesProtected = candidates.some((c) =>
-        c.group.some((m) => Boolean(m.unknownResult || (m as { was?: string }).was !== undefined)),
-      )
+    // Instance-level ambiguity guard: if multiple distinct candidate slices
+    // (including duplicate-text slices `[A1(unknownResult), B1]` vs `[A2, B2]`
+    // or distinct decompositions `["A", "B\nC"]` vs `["A\nB", "C"]`) match the
+    // same single turn and any touches `unknownResult` or a `was` draft, refuse
+    // to clear or eliminate the protected items.
+    if (candidates.length > 1) {
+      const touchesProtected = candidates.some((c) => c.group.some(isProtectedItem))
       if (touchesProtected) return null
     }
 
     for (const cand of candidates) {
       if (allMembersHaveDedicatedOneToOne(cand.idxs, x.key)) continue
-      return { idxs: cand.idxs, group: cand.group }
+      return cand
     }
     return null
   }
 
-  // Pass 1 & 2: Strong submissions (logged turns & timestamped structured queue rows).
+  // Pass 1A & 1B: Strong submissions in chronological order — line-exact 1-to-1
+  // first, then atomic newline-separated merged groups.
   for (const x of subs) {
     if (used.has(x.key) || takenSubs.has(x.key) || isUntimedQueueSub(x)) continue
 
     let oneIdx = -1
     for (let i = 0; i < waiting.length; i++) {
       if (claimedWaitingIdx.has(i)) continue
-      if (matchesOneToOneStrong(x, waiting[i], i)) {
+      if (matchesOneToOneLineExact(x, waiting[i], i)) {
         oneIdx = i
         break
       }
@@ -702,7 +826,25 @@ export function pairSent<P extends Waiting>(
     }
   }
 
-  // Pass 3: Weak untimed terminal-scraped queue rows (`x.seq === undefined && !x.ts`).
+  // Pass 1C: Whitespace-collapsed 1-to-1 fallback for non-protected remaining items.
+  for (const x of subs) {
+    if (used.has(x.key) || takenSubs.has(x.key) || isUntimedQueueSub(x)) continue
+    let fallbackIdx = -1
+    for (let i = 0; i < waiting.length; i++) {
+      if (claimedWaitingIdx.has(i)) continue
+      if (matchesOneToOneFallback(x, waiting[i], i)) {
+        fallbackIdx = i
+        break
+      }
+    }
+    if (fallbackIdx >= 0) {
+      claimedWaitingIdx.add(fallbackIdx)
+      takenSubs.add(x.key)
+      outWithIdx.push({ idx: fallbackIdx, match: { p: waiting[fallbackIdx], s: x, strength: 'strong' } })
+    }
+  }
+
+  // Pass 2: Weak untimed terminal-scraped queue rows (`x.seq === undefined && !x.ts`).
   for (let idx = 0; idx < waiting.length; idx++) {
     if (claimedWaitingIdx.has(idx)) continue
     const p = waiting[idx]
