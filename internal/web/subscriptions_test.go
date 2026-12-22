@@ -817,7 +817,7 @@ func TestAgyQuotaOnDemandNoBackgroundAndHostMarker(t *testing.T) {
 		b, _ := os.ReadFile(usageLog)
 		n := 0
 		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-			if strings.Contains(line, "/usage") {
+			if strings.HasPrefix(line, "usage ") || line == "usage" || strings.Contains(line, "/usage") {
 				n++
 			}
 		}
@@ -829,7 +829,7 @@ func TestAgyQuotaOnDemandNoBackgroundAndHostMarker(t *testing.T) {
 	fakeAgy := filepath.Join(binDir, "agy")
 	fakeScript := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
-if [ "$2" = "/usage" ]; then
+if [ "$1" = "usage" ] || [ "$2" = "/usage" ]; then
   printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"g-5h","window":"5h","remaining_fraction":0.8,"reset_time":%q},{"id":"g-wk","window":"weekly","remaining_fraction":0.6,"reset_time":%q}]}]}}}\n'
 elif [ "$2" = "/credits" ]; then
   printf '{"status":"SUCCESS","command":{"name":"credits","data":{"remaining_credits":12000,"plan_name":"Google AI Ultra"}}}\n'
@@ -1173,7 +1173,7 @@ func TestAgyQuotaFailureRemovesHostMarker(t *testing.T) {
 		b, _ := os.ReadFile(usageLog)
 		n := 0
 		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-			if strings.Contains(line, "/usage") {
+			if strings.HasPrefix(line, "usage ") || line == "usage" || strings.Contains(line, "/usage") {
 				n++
 			}
 		}
@@ -1242,7 +1242,7 @@ func TestAgyQuotaFailureRemovesHostMarker(t *testing.T) {
 	//    and fake agy is now healthy, repeated popover requests MUST NOT run agy and still return 502.
 	h.srv.agyQuota.fetchLimit = 5 * time.Second
 	reset5h := clock().Add(4 * time.Hour).UTC().Format(time.RFC3339)
-	okScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nif [ \"$2\" = \"/usage\" ]; then\n  printf '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"g-5h\",\"window\":\"5h\",\"remaining_fraction\":0.9,\"reset_time\":%q}]}]}}}\\n'\nfi\n", usageLog, reset5h)
+	okScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nif [ \"$1\" = \"usage\" ] || [ \"$2\" = \"/usage\" ]; then\n  printf '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"g-5h\",\"window\":\"5h\",\"remaining_fraction\":0.9,\"reset_time\":%q}]}]}}}\\n'\nfi\n", usageLog, reset5h)
 	if err := os.WriteFile(fakeAgy, []byte(okScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1258,7 +1258,7 @@ func TestAgyQuotaFailureRemovesHostMarker(t *testing.T) {
 	// 3. Advance clock past 15 minutes -> malformed JSON parse failure runs once, removes host marker,
 	//    and consecutive failure is AGAIN limited to 15 minutes on the popover path.
 	advance(2 * time.Minute) // total +16m > 15m
-	parseFailScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nif [ \"$2\" = \"/usage\" ]; then printf '{\"groups\":[broken\\n'; fi\n", usageLog)
+	parseFailScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nif [ \"$1\" = \"usage\" ] || [ \"$2\" = \"/usage\" ]; then printf '{\"groups\":[broken\\n'; fi\n", usageLog)
 	if err := os.WriteFile(fakeAgy, []byte(parseFailScript), 0o755); err != nil {
 		t.Fatal(err)
 	}

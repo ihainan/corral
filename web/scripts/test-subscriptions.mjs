@@ -2285,6 +2285,120 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
       paletteLogicMod.clearPendingPaletteAction()
     }
   }
+
+  // P1-3 regression: window focus / visibilitychange checkFresh must use ctlRef.current?.trigger({ source: 'poll' })
+  // so an HTTP 429 Retry-After: 60 backoff window in real LoadRetryController is strictly respected across repeated focuses.
+  {
+    const realDateNow = Date.now
+    const realSetTimeout = globalThis.setTimeout
+    const realClearTimeout = globalThis.clearTimeout
+    let fakeNow = 1_700_000_000_000
+    const scheduledTimers = new Map()
+    let nextTimerId = 1
+
+    const bootRetryUrl = loadTsMod('../src/bootRetry.ts')
+    const realLoadRetryUrl = loadTsMod('../src/loadRetry.ts', { "'./bootRetry'": `'${bootRetryUrl}'` })
+    const realPageUrl = loadTsMod(
+      '../src/pages/Subscriptions.tsx',
+      {
+        "import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'":
+          'const { useCallback, useEffect, useId, useMemo, useRef, useState } = globalThis.__SUBS_HOOKS__',
+        "'lucide-react'": `'${iconsStubUrl}'`,
+        "'../api'": `'${apiStubUrl}'`,
+        "'../loadRetry'": `'${realLoadRetryUrl}'`,
+        "'../connect'": `'${connectStubUrl}'`,
+        "'../i18n'": `'${i18nUrl}'`,
+        "'../router'": `'${routerStubUrl}'`,
+        "'../components/ui'": `'${uiStubUrl}'`,
+        "'../terminal/agentIcons'": `'${agentIconStubUrl}'`,
+        "'../terminal/quotaPlan'": `'${quotaPlanUrl}'`,
+        "'./pageText'": `'${pageTextUrl}'`,
+        "'../paletteLogic'": `'${paletteLogicUrl}'`,
+        "'../terminal/subscriptions'": `'${subsHelperUrl}'`,
+      },
+      true,
+    )
+    const { SubscriptionsSection: RealSubscriptionsSection } = await import(realPageUrl)
+    const { ApiError: StubApiError } = await import(apiStubUrl)
+
+    Date.now = () => fakeNow
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextTimerId++
+      scheduledTimers.set(id, { fn, at: fakeNow + ms })
+      return id
+    }
+    globalThis.clearTimeout = (id) => {
+      scheduledTimers.delete(id)
+    }
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve()
+    }
+
+    const cleanups = []
+    try {
+      winListeners.clear()
+      let getCount = 0
+      const card = makeItem('claude', 'p13-claude', { updated_at: Math.floor(fakeNow / 1000) - 60 })
+      apiHandler = (method, path) => {
+        if (method === 'GET' && path === '/api/subscriptions') {
+          getCount++
+          if (getCount === 1) {
+            return Promise.resolve({ items: [card], server_time: Math.floor(fakeNow / 1000), cooldown_seconds: 300 })
+          }
+          if (getCount === 2) {
+            const err = new StubApiError(429, 'rate_limited', 'too many requests', { retry_after: 60 })
+            err.retryAfter = '60'
+            return Promise.reject(err)
+          }
+          return Promise.resolve({ items: [card], server_time: Math.floor(fakeNow / 1000), cooldown_seconds: 300 })
+        }
+        throw new Error(`unexpected api call in P1-3 test: ${method} ${path}`)
+      }
+
+      hookStates.length = 0
+      sIdx = 0
+      hookEffects.length = 0
+      RealSubscriptionsSection({ heading: false })
+      for (const eff of hookEffects) {
+        const ret = eff.fn()
+        if (typeof ret === 'function') cleanups.push(ret)
+      }
+      await flushMicrotasks()
+      assert.equal(getCount, 1, 'initial mount load must succeed once')
+
+      // Advance > 5 minutes (300s): first focus check triggers GET #2 which returns HTTP 429 Retry-After: 60.
+      fakeNow += 300_000
+      window.dispatchEvent({ type: 'focus' })
+      await flushMicrotasks()
+      assert.equal(getCount, 2, 'focus after 5 minutes must trigger one freshness check')
+
+      // Repeated window focuses at 301s, 302s, 303s, 304s (and 359s) MUST obey the 60s Retry-After backoff.
+      for (const deltaSec of [1, 1, 1, 1, 55]) {
+        fakeNow += deltaSec * 1000
+        window.dispatchEvent({ type: 'focus' })
+        await flushMicrotasks()
+        assert.equal(
+          getCount,
+          2,
+          `P1-3: focus during 60s 429 Retry-After backoff (t=${(fakeNow - 1_700_000_000_000) / 1000}s) must not fire duplicate GET`,
+        )
+      }
+
+      // After the 60s Retry-After window expires (t = 360s), focus check is allowed again.
+      fakeNow += 1000
+      window.dispatchEvent({ type: 'focus' })
+      await flushMicrotasks()
+      assert.equal(getCount, 3, 'focus after 60s Retry-After window expires must resume freshness check')
+    } finally {
+      for (const fn of cleanups) fn()
+      winListeners.clear()
+      scheduledTimers.clear()
+      Date.now = realDateNow
+      globalThis.setTimeout = realSetTimeout
+      globalThis.clearTimeout = realClearTimeout
+    }
+  }
 }
 
 // 12. Subscriptions.tsx, Conversation.tsx, Settings.tsx, and app.tsx wiring checks.

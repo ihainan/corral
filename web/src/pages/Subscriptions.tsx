@@ -347,6 +347,9 @@ export function SubscriptionCard({
   const sourceFull = source ? (source.host ? t(source.key, { host: source.host }) : t(source.key)) : ''
   const metaTitle = [sourceFull, updatedTitle ? t('subs.updatedAt', { at: updatedTitle }) : ''].filter(Boolean).join(' · ')
 
+  const showCooldown = item.can_refresh && refreshBtn.labelKind === 'cooldown' && cooldownLeft > 0
+  const showSubRight = stale || unfetched || showCooldown || isUpdating || !!freshnessText
+
   return (
     <article className={'subs-card' + (stale ? ' is-stale' : '') + (unfetched ? ' is-unfetched' : '')}>
       <header className="subs-card-head">
@@ -361,22 +364,10 @@ export function SubscriptionCard({
                 {plan}
               </span>
             )}
-            {stale && (
-              <span className="subs-badge is-stale" title={t('subs.staleHint')}>
-                <AlertTriangle size={11} aria-hidden="true" />
-                <span>{t('subs.staleBadge')}</span>
-              </span>
-            )}
-            {unfetched && <span className="subs-badge is-unfetched">{t('subs.unfetchedBadge')}</span>}
           </div>
           <div className="subs-card-right">
             {item.can_refresh && (
               <div className="subs-act">
-                {refreshBtn.labelKind === 'cooldown' && cooldownLeft > 0 && (
-                  <span className="subs-cooldown-tag tnum" title={refreshTitle} aria-hidden="true">
-                    {formatRefreshWaitButton(cooldownLeft, lang)}
-                  </span>
-                )}
                 <button
                   type="button"
                   className="icon-btn subs-refresh-btn"
@@ -436,17 +427,33 @@ export function SubscriptionCard({
               </>
             )}
           </div>
-          {isUpdating ? (
-            <span className="subs-head-meta subs-updating" role="status">
-              <span className="subs-updating-dot" aria-hidden="true" />
-              <span>{t('subs.updating')}</span>
-            </span>
-          ) : (
-            freshnessText && (
-              <span className="subs-head-meta tnum" title={metaTitle || undefined}>
-                {freshnessText}
-              </span>
-            )
+          {showSubRight && (
+            <div className="subs-sub-right">
+              {stale && (
+                <span className="subs-badge is-stale" title={t('subs.staleHint')}>
+                  <AlertTriangle size={11} aria-hidden="true" />
+                  <span>{t('subs.staleBadge')}</span>
+                </span>
+              )}
+              {unfetched && <span className="subs-badge is-unfetched">{t('subs.unfetchedBadge')}</span>}
+              {item.can_refresh && refreshBtn.labelKind === 'cooldown' && cooldownLeft > 0 && (
+                <span className="subs-cooldown-tag tnum" title={refreshTitle} aria-hidden="true">
+                  {formatRefreshWaitButton(cooldownLeft, lang)}
+                </span>
+              )}
+              {isUpdating ? (
+                <span className="subs-head-meta subs-updating" role="status">
+                  <span className="subs-updating-dot" aria-hidden="true" />
+                  <span>{t('subs.updating')}</span>
+                </span>
+              ) : (
+                freshnessText && (
+                  <span className="subs-head-meta tnum" title={metaTitle || undefined}>
+                    {freshnessText}
+                  </span>
+                )
+              )}
+            </div>
           )}
         </div>
       </header>
@@ -928,7 +935,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
       if (lastLoadedAtRef.current <= 0 || Date.now() - lastLoadedAtRef.current < 5 * 60_000) return
       if (bgRefreshing || refreshLockState.refreshingKey || refreshLockState.refreshingAll) return
       if (ctlRef.current?.isInFlight()) return
-      void load()
+      ctlRef.current?.trigger({ source: 'poll' })
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('focus', checkFresh)
@@ -944,7 +951,7 @@ export function SubscriptionsSection({ heading = true, pageHead = false, via }: 
         document.removeEventListener('visibilitychange', checkFresh)
       }
     }
-  }, [bgRefreshing, load])
+  }, [bgRefreshing])
 
   const setItemHidden = useCallback(
     async (item: SubscriptionItem, hidden: boolean, opts?: { showToast?: boolean }) => {

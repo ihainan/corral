@@ -3884,7 +3884,11 @@ details.adv > .form { margin-top: 16px; }
 .subs-card.is-stale .subs-provider,
 .subs-card.is-unfetched .subs-provider { color: var(--fg-2); }
 .subs-card.is-stale .subs-icon-box,
-.subs-card.is-unfetched .subs-icon-box { background: var(--surface); }
+.subs-card.is-unfetched .subs-icon-box,
+.subs-card.is-stale .subs-plan,
+.subs-card.is-unfetched .subs-plan,
+.subs-card.is-stale .subs-cooldown-tag,
+.subs-card.is-unfetched .subs-cooldown-tag { background: var(--surface); }
 .subs-card-head {
   display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px;
   border-bottom: 1px solid var(--line); min-width: 0;
@@ -3895,7 +3899,7 @@ details.adv > .form { margin-top: 16px; }
 }
 .subs-id {
   display: flex; align-items: center; gap: 8px;
-  min-width: 0; flex: 1 1 0; flex-wrap: nowrap;
+  min-width: 0; flex: 1 1 0; flex-wrap: nowrap; overflow: hidden;
 }
 .subs-icon-box {
   display: inline-flex; align-items: center; justify-content: center; flex: none;
@@ -3909,7 +3913,7 @@ details.adv > .form { margin-top: 16px; }
 .subs-plan {
   padding: 0 6px; border-radius: 999px; background: var(--bg-subtle); border: 1px solid var(--line);
   font-size: var(--fs-note); line-height: var(--lh-note); font-weight: 500; color: var(--fg-2);
-  min-width: min(46px, max-content); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto;
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto;
 }
 .subs-badge {
   display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border-radius: 999px;
@@ -3917,13 +3921,13 @@ details.adv > .form { margin-top: 16px; }
 }
 .subs-badge.is-stale { background: var(--surface); border: 1px solid var(--line-strong); color: var(--warn); }
 .subs-badge.is-unfetched { background: var(--surface); border: 1px solid var(--line); color: var(--fg-3); }
-.subs-card-right { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; }
-.subs-act { flex: 0 1 auto; display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.subs-card-right { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.subs-act { flex: none; display: inline-flex; align-items: center; }
 .subs-cooldown-tag {
   padding: 0 6px; border-radius: 999px;
   background: var(--bg-subtle); border: 1px solid var(--line);
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto;
 }
 .subs-refresh-btn {
   position: relative; width: 24px; height: 24px; padding: 0; border-radius: var(--r-sm);
@@ -3936,7 +3940,7 @@ details.adv > .form { margin-top: 16px; }
   .subs-id { gap: 6px; }
   .subs-icon-box { width: 24px; height: 24px; }
   .subs-plan { padding: 0 4px; }
-  .subs-card-right, .subs-act { gap: 2px; }
+  .subs-card-right { gap: 2px; }
   .subs-cooldown-tag { padding: 0 4px; }
 }
 @container subs-wrap (min-width: 560px) and (max-width: 780px) {
@@ -3945,7 +3949,7 @@ details.adv > .form { margin-top: 16px; }
   .subs-id { gap: 6px; }
   .subs-icon-box { width: 24px; height: 24px; }
   .subs-plan { padding: 0 4px; }
-  .subs-card-right, .subs-act { gap: 2px; }
+  .subs-card-right { gap: 2px; }
   .subs-cooldown-tag { padding: 0 4px; }
 }
 .subs-hide-btn {
@@ -3955,11 +3959,16 @@ details.adv > .form { margin-top: 16px; }
 .subs-hide-btn:hover:not(:disabled) { color: var(--fg); }
 .subs-hide-btn:disabled { opacity: 0.45; }
 .subs-card-sub {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0;
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 4px 8px; min-width: 0;
   font-size: var(--fs-note); line-height: var(--lh-note); color: var(--fg-3);
 }
 .subs-sub-left {
-  display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 0; overflow: hidden;
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; overflow: hidden;
+}
+.subs-sub-right {
+  display: inline-flex; align-items: center; flex-wrap: wrap; justify-content: flex-end;
+  gap: 4px 6px; min-width: 0; max-width: 100%; margin-left: auto;
 }
 .subs-host {
   min-width: 0; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

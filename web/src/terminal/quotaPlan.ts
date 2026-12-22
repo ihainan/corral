@@ -87,6 +87,22 @@ export function shouldTriggerWatchedAgyLiveRefresh(opts: {
   return isAgyQuotaSnapshotStaleForWatchedRefresh(opts.q, opts.nowMs / 1000, minIntervalMs / 1000)
 }
 
+// Decides whether QuotaChip should re-check the gateway cache (`?cached=1`) for
+// an Antigravity session. Uses the later of `was.at` and `lastCacheCheckedAtMs`
+// so that when `mergeQuotaSeen` preserves an active probe's `cachedOnly: false`
+// entry (refusing to overwrite `was.at` on equal `updated_at`), subsequent
+// 1-minute ticks and focus events still honor the 5-minute cache check throttle.
+export function shouldFetchAgyChipCache(
+  was: { at: number } | undefined,
+  lastCacheCheckedAtMs: number | undefined,
+  nowMs: number,
+  intervalMs: number,
+): boolean {
+  if (!was) return true
+  const lastCacheCheckAt = Math.max(was.at, lastCacheCheckedAtMs ?? 0)
+  return nowMs - lastCacheCheckAt >= intervalMs
+}
+
 export type SyncQuotaProvider = 'agy' | 'claude'
 
 export interface SubscriptionQuotaSyncEvent {

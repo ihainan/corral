@@ -89,6 +89,7 @@ import {
   quotaPlanLabel,
   quotaTitleText,
   shouldApplyQuotaSync,
+  shouldFetchAgyChipCache,
   shouldTriggerWatchedAgyLiveRefresh,
   type SubscriptionQuotaSyncEvent,
   type SyncQuotaProvider,
@@ -6997,6 +6998,7 @@ const quotaObservers = new Set<QuotaObserver>()
 const quotaAsked = new Map<string, Promise<QuotaSeen>>()
 const quotaInvalidatedFloorN = new Map<string, number>()
 const agyWatchedLiveAskedAt = new Map<string, number>()
+const agyChipCacheCheckedAt = new Map<string, number>()
 let quotaN = 0
 
 function agyHostScopeKey(sid: string, hostId?: number): string {
@@ -7007,6 +7009,12 @@ function noteAgyWatchedLiveAt(scopeKey: string, atMs: number) {
   const prev = agyWatchedLiveAskedAt.get(scopeKey) ?? 0
   if (atMs > prev) agyWatchedLiveAskedAt.set(scopeKey, atMs)
   if (agyWatchedLiveAskedAt.size > 100) agyWatchedLiveAskedAt.delete(agyWatchedLiveAskedAt.keys().next().value!)
+}
+
+function noteAgyChipCacheCheckedAt(key: string, atMs: number) {
+  const prev = agyChipCacheCheckedAt.get(key) ?? 0
+  if (atMs > prev) agyChipCacheCheckedAt.set(key, atMs)
+  if (agyChipCacheCheckedAt.size > 100) agyChipCacheCheckedAt.delete(agyChipCacheCheckedAt.keys().next().value!)
 }
 
 function applySyncedQuotaToKey(key: string, ev: SubscriptionQuotaSyncEvent): QuotaSeen | undefined {
@@ -7058,6 +7066,7 @@ onSubscriptionQuotaSync((ev) => {
       const cur = quotaSeen.get(key)
       if (!shouldApplyQuotaSync(cur?.q, cur?.last, ev.updated_at)) continue
       if (cur) quotaSeen.set(key, { ...cur, at: 0 })
+      agyChipCacheCheckedAt.delete(key)
       const matchingObs: QuotaObserver[] = []
       for (const obs of quotaObservers) {
         if (obs.key === key) matchingObs.push(obs)
@@ -7117,6 +7126,7 @@ onAuthChange(() => {
   quotaKeyMeta.clear()
   quotaInvalidatedFloorN.clear()
   agyWatchedLiveAskedAt.clear()
+  agyChipCacheCheckedAt.clear()
   clearLatestSyncedQuota()
 })
 function askQuota(sid: string, session: string, key: string, agent?: 'agy', cachedOnly = false): Promise<QuotaSeen> {
@@ -7403,6 +7413,7 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
         }
         noteAgyWatchedLiveAt(hostScopeKey, nowMs)
         void askQuota(of.sid, of.session, key, 'agy', false).then((liveV) => {
+          noteAgyChipCacheCheckedAt(key, Date.now())
           if (live) setSeen(liveV)
           if (
             liveV.q !== 'failed' &&
@@ -7421,8 +7432,11 @@ export function QuotaChip({ of }: { of: QuotaOf }) {
           }
         })
       }
-      if (!was || Date.now() - was.at >= QUOTA_BAR_EVERY) {
+      const nowMs = Date.now()
+      if (!was || shouldFetchAgyChipCache(was, agyChipCacheCheckedAt.get(key), nowMs, QUOTA_BAR_EVERY)) {
+        noteAgyChipCacheCheckedAt(key, nowMs)
         void askQuota(of.sid, of.session, key, 'agy', true).then((v) => {
+          noteAgyChipCacheCheckedAt(key, Date.now())
           if (!live) return
           setSeen(v)
           maybeLiveRefresh(v)

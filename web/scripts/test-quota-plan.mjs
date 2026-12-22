@@ -11,6 +11,7 @@ const { outputText } = ts.transpileModule(src, {
 const {
   AGY_WATCHED_LIVE_EVERY_MS,
   isAgyQuotaSnapshotStaleForWatchedRefresh,
+  shouldFetchAgyChipCache,
   shouldTriggerWatchedAgyLiveRefresh,
   quotaPlanLabel,
   pickQuotaPlan,
@@ -176,6 +177,20 @@ assert.equal(quotaTitleText('订阅额度', 'unknown'), '订阅额度')
     }),
     true,
   )
+}
+
+// P1-2: shouldFetchAgyChipCache honors Math.max(was.at, lastCacheCheckedAtMs).
+{
+  const EVERY = 5 * 60_000
+  const t0 = 1_700_000_000_000
+  assert.equal(shouldFetchAgyChipCache(undefined, undefined, t0, EVERY), true)
+  assert.equal(shouldFetchAgyChipCache({ at: t0 }, undefined, t0 + EVERY - 1, EVERY), false)
+  assert.equal(shouldFetchAgyChipCache({ at: t0 }, undefined, t0 + EVERY, EVERY), true)
+  // Even when was.at remains stuck at t0 (active probe protected from cachedOnly overwrite),
+  // recording lastCacheCheckedAtMs at t0 + 5m suppresses checks at 6m..9m and allows again at 10m.
+  assert.equal(shouldFetchAgyChipCache({ at: t0 }, t0 + EVERY, t0 + 6 * 60_000, EVERY), false)
+  assert.equal(shouldFetchAgyChipCache({ at: t0 }, t0 + EVERY, t0 + 9 * 60_000 + 59_999, EVERY), false)
+  assert.equal(shouldFetchAgyChipCache({ at: t0 }, t0 + EVERY, t0 + 10 * 60_000, EVERY), true)
 }
 
 console.log('quotaPlan: all tests passed')

@@ -1643,111 +1643,333 @@ func TestAgyQuotaCommandUsageFallbackAutoUpdateAndProcessTreeCleanup(t *testing.
 		assertNoTempFiles(t, corralCache)
 	})
 
-	// 4. Descendant processes spawned by agy (simulating stdio MCP servers) are
-	//    cleaned up by kill_tree on SIGTERM without racing into fallback.
-	t.Run("cleanup_kills_descendant_process_tree", func(t *testing.T) {
-		home, fakeAgy, markerPath, corralCache, _ := newHome(t)
-		pidDir := t.TempDir()
-		fallbackFlag := filepath.Join(pidDir, "fallback-ran")
-		script := "#!/bin/sh\n" +
-			"if [ \"$2\" = \"/usage\" ]; then\n  : > '" + fallbackFlag + "'\n  exit 0\nfi\n" +
-			"if [ \"$1\" = \"usage\" ]; then tag=usage; else tag=credits; fi\n" +
-			"sleep 30 </dev/null >/dev/null 2>&1 &\n" +
-			"gc=$!\n" +
-			"printf '%s\\n' \"$gc\" > '" + pidDir + "'/$tag.pid.tmp\n" +
-			"mv '" + pidDir + "'/$tag.pid.tmp '" + pidDir + "'/$tag.pid\n" +
-			"exec sleep 30\n"
-		if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	// 4. Descendant and orphaned processes spawned by agy (simulating stdio MCP
+	//    servers, including those reparented to PID 1 after agy exits) are
+	//    cleaned up via POSIX process groups + kill_tree under both sh and dash.
+	cleanupShells := []struct {
+		name string
+		bin  string
+	}{
+		{name: "sh", bin: "sh"},
+	}
+	if p, err := exec.LookPath("dash"); err == nil {
+		cleanupShells = append(cleanupShells, struct {
+			name string
+			bin  string
+		}{name: "dash", bin: p})
+	}
 
-		c := exec.Command("sh", "-c", "exec "+cmdStr)
-		c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
-		if err := c.Start(); err != nil {
-			t.Fatal(err)
+	readPID := func(dir, name string) (int, bool) {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return 0, false
 		}
-
-		readPID := func(name string) (int, bool) {
-			b, err := os.ReadFile(filepath.Join(pidDir, name))
-			if err != nil {
-				return 0, false
-			}
-			p, err := strconv.Atoi(strings.TrimSpace(string(b)))
-			if err != nil || p <= 0 {
-				return 0, false
-			}
-			return p, true
+		p, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil || p <= 0 {
+			return 0, false
 		}
-
-		var usageGC, creditsGC int
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			uPID, uOK := readPID("usage.pid")
-			cPID, cOK := readPID("credits.pid")
-			if uOK && cOK {
-				usageGC, creditsGC = uPID, cPID
-				break
-			}
-			time.Sleep(15 * time.Millisecond)
+		return p, true
+	}
+	isDead := func(pid int) bool {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return true
 		}
-		if usageGC == 0 || creditsGC == 0 {
-			_ = c.Process.Kill()
-			_ = c.Wait()
-			t.Fatalf("grandchild PIDs did not appear in time (usage=%d credits=%d)", usageGC, creditsGC)
-		}
-		t.Cleanup(func() {
-			_ = syscall.Kill(usageGC, syscall.SIGKILL)
-			_ = syscall.Kill(creditsGC, syscall.SIGKILL)
-		})
-
-		if err := syscall.Kill(usageGC, 0); err != nil {
-			t.Fatalf("usage grandchild %d not alive before SIGTERM: %v", usageGC, err)
-		}
-		if err := syscall.Kill(creditsGC, 0); err != nil {
-			t.Fatalf("credits grandchild %d not alive before SIGTERM: %v", creditsGC, err)
-		}
-
-		_ = c.Process.Signal(syscall.SIGTERM)
-		_ = c.Wait()
-
-		isDead := func(pid int) bool {
-			if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
-				return true
-			}
-			// In container/sandbox PID namespaces PID 1 may not reap reparented
-			// children immediately, leaving terminated processes as zombies (Z/X).
-			b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-			if err != nil {
-				return false
-			}
-			if idx := bytes.LastIndexByte(b, ')'); idx >= 0 {
-				rest := bytes.TrimSpace(b[idx+1:])
-				if len(rest) > 0 && (rest[0] == 'Z' || rest[0] == 'X') {
-					return true
-				}
-			}
+		// In container/sandbox PID namespaces PID 1 may not reap reparented
+		// children immediately, leaving terminated processes as zombies (Z/X).
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
 			return false
 		}
-		waitDead := func(pid int, label string) {
-			t.Helper()
-			end := time.Now().Add(1500 * time.Millisecond)
-			for time.Now().Before(end) {
-				if isDead(pid) {
-					return
-				}
-				time.Sleep(20 * time.Millisecond)
+		if idx := bytes.LastIndexByte(b, ')'); idx >= 0 {
+			rest := bytes.TrimSpace(b[idx+1:])
+			if len(rest) > 0 && (rest[0] == 'Z' || rest[0] == 'X') {
+				return true
 			}
-			t.Fatalf("%s grandchild PID %d survived cleanup after SIGTERM", label, pid)
 		}
-		waitDead(usageGC, "usage")
-		waitDead(creditsGC, "credits")
+		return false
+	}
+	waitDead := func(t *testing.T, pid int, label string) {
+		t.Helper()
+		end := time.Now().Add(1500 * time.Millisecond)
+		for time.Now().Before(end) {
+			if isDead(pid) {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("%s grandchild PID %d survived cleanup", label, pid)
+	}
+	isReparentedToInit := func(pid int) (bool, bool) {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			return false, false
+		}
+		idx := bytes.LastIndexByte(b, ')')
+		if idx < 0 {
+			return false, false
+		}
+		fields := strings.Fields(string(b[idx+1:]))
+		if len(fields) < 2 {
+			return false, false
+		}
+		return fields[1] == "1", true
+	}
 
-		if _, err := os.Stat(fallbackFlag); err == nil {
-			t.Fatalf("p1 raced into fallback `agy -p /usage` after SIGTERM")
-		}
-		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
-			t.Fatalf("marker must be deleted after SIGTERM")
-		}
-		assertNoTempFiles(t, corralCache)
-	})
+	for _, sh := range cleanupShells {
+		sh := sh
+		t.Run("cleanup_kills_descendant_process_tree_"+sh.name, func(t *testing.T) {
+			home, fakeAgy, markerPath, corralCache, _ := newHome(t)
+			pidDir := t.TempDir()
+			fallbackFlag := filepath.Join(pidDir, "fallback-ran")
+			script := "#!/bin/sh\n" +
+				"if [ \"$2\" = \"/usage\" ]; then\n  : > '" + fallbackFlag + "'\n  exit 0\nfi\n" +
+				"if [ \"$1\" = \"usage\" ]; then tag=usage; else tag=credits; fi\n" +
+				"sleep 30 </dev/null >/dev/null 2>&1 &\n" +
+				"gc=$!\n" +
+				"printf '%s\\n' \"$gc\" > '" + pidDir + "'/$tag.pid.tmp\n" +
+				"mv '" + pidDir + "'/$tag.pid.tmp '" + pidDir + "'/$tag.pid\n" +
+				"exec sleep 30\n"
+			if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			c := exec.Command(sh.bin, "-c", "exec "+cmdStr)
+			c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			if err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+
+			var usageGC, creditsGC int
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				uPID, uOK := readPID(pidDir, "usage.pid")
+				cPID, cOK := readPID(pidDir, "credits.pid")
+				if uOK && cOK {
+					usageGC, creditsGC = uPID, cPID
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if usageGC == 0 || creditsGC == 0 {
+				_ = c.Process.Kill()
+				_ = c.Wait()
+				t.Fatalf("grandchild PIDs did not appear in time (usage=%d credits=%d)", usageGC, creditsGC)
+			}
+			t.Cleanup(func() {
+				_ = syscall.Kill(usageGC, syscall.SIGKILL)
+				_ = syscall.Kill(creditsGC, syscall.SIGKILL)
+			})
+
+			if err := syscall.Kill(usageGC, 0); err != nil {
+				t.Fatalf("usage grandchild %d not alive before SIGTERM: %v", usageGC, err)
+			}
+			if err := syscall.Kill(creditsGC, 0); err != nil {
+				t.Fatalf("credits grandchild %d not alive before SIGTERM: %v", creditsGC, err)
+			}
+
+			_ = c.Process.Signal(syscall.SIGTERM)
+			_ = c.Wait()
+
+			waitDead(t, usageGC, "usage")
+			waitDead(t, creditsGC, "credits")
+
+			if _, err := os.Stat(fallbackFlag); err == nil {
+				t.Fatalf("p1 raced into fallback `agy -p /usage` after SIGTERM")
+			}
+			if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+				t.Fatalf("marker must be deleted after SIGTERM")
+			}
+			assertNoTempFiles(t, corralCache)
+		})
+
+		// 4a. Normal exit orphan cleanup: agy usage (and credits) spawn a background
+		//     sleep 30 child, print valid JSON, and exit 0 -> orphaned children
+		//     reparented to PID 1 are terminated on normal script exit.
+		t.Run("cleanup_kills_orphans_on_normal_exit_"+sh.name, func(t *testing.T) {
+			home, fakeAgy, markerPath, corralCache, _ := newHome(t)
+			pidDir := t.TempDir()
+			script := "#!/bin/sh\n" +
+				"if [ \"$1\" = \"usage\" ]; then\n" +
+				"  sleep 30 </dev/null >/dev/null 2>&1 &\n" +
+				"  gc=$!\n" +
+				"  printf '%s\\n' \"$gc\" > '" + pidDir + "'/usage.pid.tmp\n" +
+				"  mv '" + pidDir + "'/usage.pid.tmp '" + pidDir + "'/usage.pid\n" +
+				"  printf '%s\\n' '" + usageJSON + "'\n" +
+				"  exit 0\n" +
+				"elif [ \"$2\" = \"/credits\" ]; then\n" +
+				"  sleep 30 </dev/null >/dev/null 2>&1 &\n" +
+				"  gc=$!\n" +
+				"  printf '%s\\n' \"$gc\" > '" + pidDir + "'/credits.pid.tmp\n" +
+				"  mv '" + pidDir + "'/credits.pid.tmp '" + pidDir + "'/credits.pid\n" +
+				"  printf '%s\\n' '" + creditsJSON + "'\n" +
+				"  exit 0\n" +
+				"fi\n"
+			if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			c := exec.Command(sh.bin, "-c", cmdStr)
+			c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			out, err := c.Output()
+			if err != nil {
+				t.Fatalf("normal exit orphan run failed: %v", err)
+			}
+
+			usageGC, uOK := readPID(pidDir, "usage.pid")
+			creditsGC, cOK := readPID(pidDir, "credits.pid")
+			if !uOK || !cOK {
+				t.Fatalf("expected both orphan PIDs to be recorded (usageOK=%v creditsOK=%v)", uOK, cOK)
+			}
+			t.Cleanup(func() {
+				_ = syscall.Kill(usageGC, syscall.SIGKILL)
+				_ = syscall.Kill(creditsGC, syscall.SIGKILL)
+			})
+
+			waitDead(t, usageGC, "usage orphan")
+			waitDead(t, creditsGC, "credits orphan")
+
+			q, ok := quotaOfAgyUsage(out, now)
+			if !ok || !q.Known || q.Plan != "Google AI Ultra" {
+				t.Fatalf("unexpected quota on normal exit orphan test: ok=%v q=%+v out=%q", ok, q, out)
+			}
+			if _, err := os.Stat(markerPath); err != nil {
+				t.Fatalf("expected marker after successful run: %v", err)
+			}
+			assertNoTempFiles(t, corralCache)
+		})
+
+		// 4b. Failure exit orphan cleanup: agy usage spawns a background sleep 30
+		//     child, writes an auth error to stderr, and exits 1 -> orphan is
+		//     terminated and host marker is removed.
+		t.Run("cleanup_kills_orphans_on_failure_exit_"+sh.name, func(t *testing.T) {
+			home, fakeAgy, markerPath, corralCache, _ := newHome(t)
+			pidDir := t.TempDir()
+			fallbackFlag := filepath.Join(pidDir, "fallback-ran")
+			script := "#!/bin/sh\n" +
+				"if [ \"$1\" = \"usage\" ]; then\n" +
+				"  sleep 30 </dev/null >/dev/null 2>&1 &\n" +
+				"  gc=$!\n" +
+				"  printf '%s\\n' \"$gc\" > '" + pidDir + "'/usage.pid.tmp\n" +
+				"  mv '" + pidDir + "'/usage.pid.tmp '" + pidDir + "'/usage.pid\n" +
+				"  printf 'Error: authentication expired\\n' >&2\n" +
+				"  exit 1\n" +
+				"elif [ \"$2\" = \"/usage\" ]; then\n" +
+				"  : > '" + fallbackFlag + "'\n" +
+				"  exit 0\n" +
+				"else\n" +
+				"  exec sleep 30\n" +
+				"fi\n"
+			if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			c := exec.Command(sh.bin, "-c", cmdStr)
+			c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			_, err := c.Output()
+			if err == nil {
+				t.Fatal("expected failure exit when agy usage exits 1")
+			}
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+				t.Fatalf("expected exit code 1, got %v", err)
+			}
+
+			usageGC, uOK := readPID(pidDir, "usage.pid")
+			if !uOK {
+				t.Fatal("expected usage orphan PID to be recorded")
+			}
+			t.Cleanup(func() {
+				_ = syscall.Kill(usageGC, syscall.SIGKILL)
+			})
+
+			waitDead(t, usageGC, "usage failure orphan")
+
+			if _, err := os.Stat(fallbackFlag); err == nil {
+				t.Fatalf("auth failure must not trigger fallback `agy -p /usage`")
+			}
+			if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+				t.Fatalf("marker must be deleted after usage failure")
+			}
+			assertNoTempFiles(t, corralCache)
+		})
+
+		// 4c. Mixed completion SIGTERM cleanup: agy usage spawns a background
+		//     sleep 30 child and exits 0 quickly (so wait "$p1" completes and the
+		//     orphan is reparented to PID 1) while credits blocks on sleep 30 ->
+		//     SIGTERM kills both the reparented usage orphan and the live credits tree.
+		t.Run("cleanup_kills_mixed_completion_on_sigterm_"+sh.name, func(t *testing.T) {
+			home, fakeAgy, markerPath, corralCache, _ := newHome(t)
+			pidDir := t.TempDir()
+			script := "#!/bin/sh\n" +
+				"if [ \"$1\" = \"usage\" ]; then\n" +
+				"  sleep 30 </dev/null >/dev/null 2>&1 &\n" +
+				"  gc=$!\n" +
+				"  printf '%s\\n' \"$gc\" > '" + pidDir + "'/usage.pid.tmp\n" +
+				"  mv '" + pidDir + "'/usage.pid.tmp '" + pidDir + "'/usage.pid\n" +
+				"  printf '%s\\n' '" + usageJSON + "'\n" +
+				"  : > '" + pidDir + "'/usage.done\n" +
+				"  exit 0\n" +
+				"elif [ \"$2\" = \"/credits\" ]; then\n" +
+				"  sleep 30 </dev/null >/dev/null 2>&1 &\n" +
+				"  gc=$!\n" +
+				"  printf '%s\\n' \"$gc\" > '" + pidDir + "'/credits.pid.tmp\n" +
+				"  mv '" + pidDir + "'/credits.pid.tmp '" + pidDir + "'/credits.pid\n" +
+				"  exec sleep 30\n" +
+				"fi\n"
+			if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			c := exec.Command(sh.bin, "-c", "exec "+cmdStr)
+			c.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			if err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+
+			var usageGC, creditsGC int
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				uPID, uOK := readPID(pidDir, "usage.pid")
+				cPID, cOK := readPID(pidDir, "credits.pid")
+				_, uDoneErr := os.Stat(filepath.Join(pidDir, "usage.done"))
+				if uOK && cOK && uDoneErr == nil {
+					reparented, hasProc := isReparentedToInit(uPID)
+					if !hasProc || reparented {
+						usageGC, creditsGC = uPID, cPID
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if usageGC == 0 || creditsGC == 0 {
+				_ = c.Process.Kill()
+				_ = c.Wait()
+				t.Fatalf("mixed completion setup did not settle in time (usage=%d credits=%d)", usageGC, creditsGC)
+			}
+			t.Cleanup(func() {
+				_ = syscall.Kill(usageGC, syscall.SIGKILL)
+				_ = syscall.Kill(creditsGC, syscall.SIGKILL)
+			})
+			// Give outer shell a moment to finish wait "$p1" and enter wait "$p2".
+			time.Sleep(80 * time.Millisecond)
+
+			if err := syscall.Kill(usageGC, 0); err != nil {
+				t.Fatalf("usage orphan %d not alive before SIGTERM: %v", usageGC, err)
+			}
+			if err := syscall.Kill(creditsGC, 0); err != nil {
+				t.Fatalf("credits grandchild %d not alive before SIGTERM: %v", creditsGC, err)
+			}
+
+			_ = c.Process.Signal(syscall.SIGTERM)
+			_ = c.Wait()
+
+			waitDead(t, usageGC, "reparented usage orphan")
+			waitDead(t, creditsGC, "live credits grandchild")
+
+			if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+				t.Fatalf("marker must be deleted after mixed-completion SIGTERM")
+			}
+			assertNoTempFiles(t, corralCache)
+		})
+	}
 }

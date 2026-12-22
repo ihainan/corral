@@ -980,4 +980,241 @@ assert.match(
 const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta.url)), 'utf8')
 assert.equal((i18nSrc.match(/'convo\.ask\.waiting':/g) ?? []).length, 2, 'convo.ask.waiting must exist in both zh-CN and en')
 
+// 7. P1-2 simulated-clock regression test for real QuotaChip in Conversation.tsx:
+//    After initial empty-cache active refresh (cachedOnly=false) succeeds at t=0,
+//    subsequent ?cached=1 responses returning the same updated_at leave quotaSeen.at at t0
+//    (because mergeQuotaSeen protects cachedOnly=false), yet QuotaChip MUST throttle
+//    ?cached=1 strictly to minute 5 and minute 10 across 15 minutes of 1-min ticks + focus events.
+{
+  const quotaStartIdx = convoFile.statements.findIndex(
+    (s) => ts.isVariableStatement(s) && s.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === 'QUOTA_EVERY'),
+  )
+  const quotaEndIdx = convoFile.statements.findIndex(
+    (s) => ts.isFunctionDeclaration(s) && s.name?.text === 'askQuota',
+  )
+  const barEveryStmt = convoFile.statements.find(
+    (s) => ts.isVariableStatement(s) && s.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === 'QUOTA_BAR_EVERY'),
+  )
+  const quotaChipFn = convoFile.statements.find(
+    (s) => ts.isFunctionDeclaration(s) && s.name?.text === 'QuotaChip',
+  )
+  assert.ok(quotaStartIdx >= 0 && quotaEndIdx > quotaStartIdx && barEveryStmt && quotaChipFn)
+
+  const quotaBlockSrc = convoFile.statements
+    .slice(quotaStartIdx, quotaEndIdx + 1)
+    .map((s) => s.getText(convoFile))
+    .join('\n')
+  const qpDataUrl = `data:text/javascript;base64,${Buffer.from(qpOut).toString('base64')}`
+
+  const p12Src = `
+    import {
+      buildSyncedQuotaEntry,
+      clearLatestSyncedQuota,
+      emitSubscriptionQuotaSync,
+      getLatestSyncedQuota,
+      mergeQuotaSeen,
+      onSubscriptionQuotaInvalidate,
+      onSubscriptionQuotaSync,
+      pickMostUsedQuotaWindow,
+      shouldApplyQuotaSync,
+      shouldFetchAgyChipCache,
+      shouldTriggerWatchedAgyLiveRefresh,
+    } from '${qpDataUrl}';
+    const React = globalThis.__P12_REACT__;
+    const { useState, useEffect } = globalThis.__P12_HOOKS__;
+    const useRedraw = () => {};
+    const api = (...args) => globalThis.__P12_API__(...args);
+    const onAuthChange = (fn) => globalThis.__P12_AUTH__(fn);
+    const quotaWindowCapturedAt = (wAt, fallback) => (wAt && wAt > 0 ? wAt : fallback ?? 0);
+    const isSubscriptionStale = () => false;
+    const subscriptionWindowForecast = () => ({ status: 'none' });
+    const effectiveWindowTone = (tone) => tone;
+    const formatForecastSummary = () => null;
+    const quotaTone = () => '';
+    const untilShort = () => '';
+    const quotaClock = () => '';
+    const openSettingsModal = () => {};
+    const StatusItem = () => null;
+    const t = (k) => k;
+    const getLang = () => 'en';
+    ${quotaBlockSrc}
+    ${barEveryStmt.getText(convoFile)}
+    ${quotaChipFn.getText(convoFile)}
+    export { QuotaChip, quotaSeen, agyChipCacheCheckedAt, agyWatchedLiveAskedAt };
+  `
+  const { outputText: p12Out } = ts.transpileModule(p12Src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  })
+
+  const realDateNow = Date.now
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+
+  let fakeNow = 1_700_000_000_000
+  const t0 = fakeNow
+  const t0Sec = Math.floor(t0 / 1000)
+  const intervals = new Map()
+  let nextIntervalId = 1
+  const docListeners = new Map()
+  const winListeners = new Map()
+  const authListeners = new Set()
+  const apiCalls = []
+  let hasLiveSnapshot = false
+
+  const hookStates = []
+  const hookEffects = []
+  let sIdx = 0
+  globalThis.__P12_REACT__ = React
+  globalThis.__P12_HOOKS__ = {
+    useState(init) {
+      const i = sIdx++
+      if (i >= hookStates.length) hookStates.push(typeof init === 'function' ? init() : init)
+      return [
+        hookStates[i],
+        (v) => {
+          hookStates[i] = typeof v === 'function' ? v(hookStates[i]) : v
+        },
+      ]
+    },
+    useEffect(fn) {
+      hookEffects.push(fn)
+    },
+  }
+  globalThis.__P12_AUTH__ = (fn) => {
+    authListeners.add(fn)
+    return () => authListeners.delete(fn)
+  }
+  globalThis.__P12_API__ = (_method, path) => {
+    const isCached = path.includes('cached=1')
+    apiCalls.push({ atMs: fakeNow, minOffset: (fakeNow - t0) / 60_000, cached: isCached, path })
+    if (isCached && !hasLiveSnapshot) {
+      return Promise.resolve({ known: false })
+    }
+    hasLiveSnapshot = true
+    return Promise.resolve({
+      known: true,
+      updated_at: t0Sec,
+      plan: 'Google AI Ultra',
+      groups: [
+        {
+          name: 'Gemini Models',
+          five_hour: { used: 35, resets_at: t0Sec + 3600, at: t0Sec },
+          weekly: { used: 20, resets_at: t0Sec + 86400, at: t0Sec },
+        },
+      ],
+    })
+  }
+
+  Date.now = () => fakeNow
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextIntervalId++
+    intervals.set(id, { fn, ms })
+    return id
+  }
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id)
+  }
+  globalThis.document = {
+    hidden: false,
+    hasFocus: () => true,
+    addEventListener: (type, fn) => {
+      let s = docListeners.get(type)
+      if (!s) {
+        s = new Set()
+        docListeners.set(type, s)
+      }
+      s.add(fn)
+    },
+    removeEventListener: (type, fn) => docListeners.get(type)?.delete(fn),
+  }
+  globalThis.window = {
+    addEventListener: (type, fn) => {
+      let s = winListeners.get(type)
+      if (!s) {
+        s = new Set()
+        winListeners.set(type, s)
+      }
+      s.add(fn)
+    },
+    removeEventListener: (type, fn) => winListeners.get(type)?.delete(fn),
+  }
+
+  const flushMicrotasks = async () => {
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+  }
+  const fireFocus = async () => {
+    for (const fn of [...(winListeners.get('focus') ?? [])]) fn()
+    await flushMicrotasks()
+  }
+  const fireIntervals = async () => {
+    for (const { fn } of [...intervals.values()]) fn()
+    await flushMicrotasks()
+  }
+
+  try {
+    const p12 = await import(`data:text/javascript;base64,${Buffer.from(p12Out).toString('base64')}`)
+    const key = 's-agy sess-agy agy'
+
+    // Mount QuotaChip at t = 0: initial ?cached=1 returns { known: false } -> triggers active refresh (cachedOnly=false).
+    sIdx = 0
+    hookEffects.length = 0
+    p12.QuotaChip({ of: { sid: 's-agy', session: 'sess-agy', agent: 'agy', hostId: 88 } })
+    const cleanups = hookEffects.map((fn) => fn()).filter((c) => typeof c === 'function')
+    await flushMicrotasks()
+
+    assert.equal(apiCalls.length, 2, 'initial mount should do 1 cached=1 check + 1 live refresh when cache empty')
+    assert.equal(apiCalls[0].cached, true)
+    assert.equal(apiCalls[1].cached, false)
+    assert.equal(p12.quotaSeen.get(key)?.cachedOnly, false, 'active refresh must store cachedOnly=false')
+    assert.equal(p12.quotaSeen.get(key)?.at, t0)
+
+    apiCalls.length = 0
+
+    // Simulate minutes 1..14 with 1-min setInterval ticks AND multiple focus events per minute.
+    for (let m = 1; m <= 14; m++) {
+      fakeNow = t0 + m * 60_000
+      await fireIntervals()
+      // Focus events at +10s and +35s inside each minute must NOT trigger extra ?cached=1 requests.
+      fakeNow = t0 + m * 60_000 + 10_000
+      await fireFocus()
+      fakeNow = t0 + m * 60_000 + 35_000
+      await fireFocus()
+    }
+
+    const cachedMinutes = apiCalls.filter((c) => c.cached).map((c) => c.minOffset)
+    const liveMinutes = apiCalls.filter((c) => !c.cached).map((c) => c.minOffset)
+    assert.deepEqual(
+      cachedMinutes,
+      [5, 10],
+      `P1-2: ?cached=1 must fire strictly at minutes 5 and 10 over 1..14m (got ${JSON.stringify(cachedMinutes)})`,
+    )
+    assert.deepEqual(liveMinutes, [], 'no live refresh should fire before 15m throttle elapses')
+    assert.equal(p12.quotaSeen.get(key)?.cachedOnly, false, 'mergeQuotaSeen must keep cachedOnly=false untouched')
+    assert.equal(p12.quotaSeen.get(key)?.at, t0, 'mergeQuotaSeen must keep original active probe timestamp untouched')
+    assert.equal(p12.agyChipCacheCheckedAt.get(key), t0 + 10 * 60_000, 'agyChipCacheCheckedAt must track latest cache check')
+
+    // onAuthChange clears agyChipCacheCheckedAt.
+    for (const fn of authListeners) fn()
+    assert.equal(p12.agyChipCacheCheckedAt.size, 0, 'onAuthChange must clear agyChipCacheCheckedAt')
+
+    for (const c of cleanups) c()
+  } finally {
+    Date.now = realDateNow
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+    if (prevWin === undefined) delete globalThis.window
+    else globalThis.window = prevWin
+    delete globalThis.__P12_REACT__
+    delete globalThis.__P12_HOOKS__
+    delete globalThis.__P12_API__
+    delete globalThis.__P12_AUTH__
+    qp.clearLatestSyncedQuota()
+  }
+}
+
 console.log('quota-polling: all tests passed')

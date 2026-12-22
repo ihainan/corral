@@ -1665,7 +1665,6 @@ window.__measureSubscriptionsEn = function() {
                 '<div class="subs-id"><span class="subs-icon-box">' + SVG_SM + '</span><span class="subs-provider">Claude Code</span><span class="subs-plan">Max</span></div>' +
                 '<div class="subs-card-right">' +
                   '<div class="subs-act">' +
-                    '<span class="subs-cooldown-tag tnum" id="cd-tag">Wait 4m 12s</span>' +
                     '<button type="button" class="icon-btn subs-refresh-btn" disabled>' + SVG_SM + '</button>' +
                   '</div>' +
                   '<button type="button" class="icon-btn subs-hide-btn">' + SVG_SM + '</button>' +
@@ -1673,7 +1672,10 @@ window.__measureSubscriptionsEn = function() {
               '</div>' +
               '<div class="subs-card-sub">' +
                 '<div class="subs-sub-left"><span class="subs-host">dev-1</span><span class="subs-sub-dot">·</span><span class="subs-mode">Manual</span></div>' +
-                '<span class="subs-head-meta tnum">just now</span>' +
+                '<div class="subs-sub-right">' +
+                  '<span class="subs-cooldown-tag tnum" id="cd-tag">Wait 4m 12s</span>' +
+                  '<span class="subs-head-meta tnum">just now</span>' +
+                '</div>' +
               '</div>' +
             '</header>' +
             '<div class="subs-windows">' +
@@ -1696,7 +1698,7 @@ window.__measureSubscriptionsEn = function() {
               '</div>' +
               '<div class="subs-card-sub">' +
                 '<div class="subs-sub-left"><span class="subs-host">101</span><span class="subs-sub-dot">·</span><span class="subs-mode">Session logs</span></div>' +
-                '<span class="subs-head-meta tnum">2m ago</span>' +
+                '<div class="subs-sub-right"><span class="subs-head-meta tnum">2m ago</span></div>' +
               '</div>' +
             '</header>' +
             '<div class="subs-windows">' +

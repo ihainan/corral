@@ -975,12 +975,15 @@ func (c *agyQuotaCache) getOrFetch(
 // Like quotaRefreshCommand, it enforces the 15-minute minimum interval on the
 // host via ~/.cache/corral/agy-usage-asked (touched before running to guard
 // against concurrent gateways, and removed on failure/signal via trap so a
-// failed or timed-out read does not lock out the host for 15 minutes). On
-// exit or signal, cleanup terminates any live child/descendant process tree
-// (e.g. stdio MCP servers spawned by agy) via a non-recursive BFS kill_tree.
-// Compatible with POSIX sh (dash, busybox sh, and macOS /bin/sh). Never reads
-// token or credential files directly. If agy is absent (exit 127) or
-// ~/.gemini/antigravity-cli does not exist, nothing is run. Fixed script.
+// failed or timed-out read does not lock out the host for 15 minutes). Each
+// background job runs in its own POSIX process group (`set -m`), and on exit
+// or signal cleanup terminates both any live process tree (via non-recursive
+// BFS kill_tree as fallback) and the job's full process group (`kill -TERM
+// -$g`), so orphaned descendants (e.g. stdio MCP servers reparented to PID 1
+// after agy exits) are reliably terminated. Compatible with POSIX sh (dash,
+// busybox sh, and macOS /bin/sh). Never reads token or credential files
+// directly. If agy is absent (exit 127) or ~/.gemini/antigravity-cli does not
+// exist, nothing is run. Fixed script.
 func agyQuotaCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 command -v agy >/dev/null 2>&1 || exit 127
@@ -1008,6 +1011,8 @@ ok=0
 touched=0
 p1=
 p2=
+g1=
+g2=
 kill_tree() {
   [ -n "$1" ] || return 0
   _kt_all=
@@ -1037,7 +1042,9 @@ kill_tree() {
 cleanup() {
   trap - EXIT
   [ -n "$p1" ] && kill_tree "$p1"
+  [ -n "$g1" ] && kill -TERM -"$g1" 2>/dev/null || true
   [ -n "$p2" ] && kill_tree "$p2"
+  [ -n "$g2" ] && kill -TERM -"$g2" 2>/dev/null || true
   if _qdir_ok .cache && _qdir_ok .cache/corral; then
     _qrm_file "$u"
     _qrm_file "$c"
@@ -1054,7 +1061,9 @@ _qfile_ok "$u" && [ -f "$u" ] && _qfile_ok "$c" && [ -f "$c" ] && _qfile_ok "$e"
 _qfile_ok "$s" || exit 1
 touch "$s" 2>/dev/null || exit 1
 touched=1
+set -m 2>/dev/null || true
 (
+  set +m 2>/dev/null || true
   trap - EXIT INT TERM HUP
   AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage --output-format json </dev/null >"$u" 2>"$e"
   _rc=$?
@@ -1067,8 +1076,10 @@ touched=1
   exit "$_rc"
 ) &
 p1=$!
+g1=$p1
 AGY_CLI_DISABLE_AUTO_UPDATE=true agy -p /credits --output-format json </dev/null >"$c" 2>/dev/null &
 p2=$!
+g2=$p2
 rc=0
 wait "$p1" || rc=$?
 p1=
