@@ -767,6 +767,62 @@ class ReleaseNotesTest(unittest.TestCase):
             self.assertIn(f"[setup-zh]: {base}/docs/zh-CN/operations.md", text)
             self.assertIn(f"[`corral`-zh]: {base}/docs/zh-CN/hosts.md", text)
 
+    def test_repo_changelogs_stay_concise(self) -> None:
+        for name in ("CHANGELOG.md", "CHANGELOG.zh-CN.md"):
+            size = (REPO_ROOT / name).stat().st_size
+            self.assertLess(
+                size,
+                32_768,
+                f"{name} is {size} bytes; keep root changelogs concise (< 32 KiB) and archive older releases",
+            )
+
+    def test_archive_fallback_and_subdir_relative_link_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            en = root / "CHANGELOG.md"
+            zh = root / "CHANGELOG.zh-CN.md"
+            write(en, "## [0.4.0] - 2026-12-09\n\n### Added\n\n- Current.\n")
+            write(zh, "## [0.4.0] - 2026-12-09\n\n### 新增\n\n- 当前。\n")
+            write(
+                root / "docs" / "changelog-archive.md",
+                "**English** | [简体中文](zh-CN/changelog-archive.md)\n\n"
+                "# Changelog Archive\n\n"
+                "## [0.3.0] - 2026-12-06\n\n"
+                "### Upgrade notes\n\n"
+                "- See [Operations](operations.md#backup), [README](../README.md), "
+                "[RefSec][sec], and [External](https://example.com/a).\n\n"
+                "[sec]: security.md#isolation\n",
+            )
+            write(
+                root / "docs" / "zh-CN" / "changelog-archive.md",
+                "<!-- i18n-source: docs/changelog-archive.md sha256:000000000000 -->\n"
+                "[English](../changelog-archive.md) | **简体中文**\n\n"
+                "# 更新日志归档\n\n"
+                "## [0.3.0] - 2026-12-06\n\n"
+                "### 升级说明\n\n"
+                "- 见[运维指南](operations.md#备份)、[更新日志](../../CHANGELOG.zh-CN.md)、"
+                "[安全][sec]与 [外链](https://example.com/b)。\n\n"
+                "[sec]: security.md#隔离\n",
+            )
+            proc, notes_path, version_path = self.run_builder(
+                "v0.3.0", "ihainan/corral", en, zh, root
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(version_path.read_text(encoding="utf-8").strip(), "0.3.0")
+            text = notes_path.read_text(encoding="utf-8")
+            base = "https://github.com/ihainan/corral/blob/v0.3.0"
+
+            self.assertIn(f"[Operations]({base}/docs/operations.md#backup)", text)
+            self.assertIn(f"[README]({base}/README.md)", text)
+            self.assertIn(f"[sec]: {base}/docs/security.md#isolation", text)
+            self.assertIn("[External](https://example.com/a)", text)
+
+            self.assertIn(f"[运维指南]({base}/docs/zh-CN/operations.md#备份)", text)
+            self.assertIn(f"[更新日志]({base}/CHANGELOG.zh-CN.md)", text)
+            self.assertIn(f"[sec-zh]: {base}/docs/zh-CN/security.md#隔离", text)
+            self.assertIn("[安全][sec-zh]", text)
+            self.assertIn("[外链](https://example.com/b)", text)
+
 
 if __name__ == "__main__":
     unittest.main()

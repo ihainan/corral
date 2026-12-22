@@ -17,8 +17,9 @@ import { freezePrefs, getPrefs, resetPrefsSession, sendPendingPrefs, setPrefsErr
 import { isRouterTraversalPending, isServerRoute, match, navigate, onNavigate, safeNextPath, useHash, usePath } from './router'
 import { BackButton, BrandMark, clearAllToasts, Confirm, onClearToasts, ToastProvider, useToast } from './components/ui'
 import { CorraldUpdateNotices } from './components/CorraldUpdateNotices'
+import { APP_CHANGELOG_OPEN_EVENT, ChangelogDialog, openAppChangelog, type AppChangelogOpenDetail } from './components/ChangelogDialog'
 import { InPageAlerts } from './components/InPageAlerts'
-import { AppLink } from './components/AppLink'
+import { AppLink, openInNewTab } from './components/AppLink'
 import { isPlainPrimaryClick } from './linkPolicy'
 import { disablePush, syncPush } from './push'
 import { LoginPage, NewPasswordPage, SetupPage, InvitePage } from './pages/Auth'
@@ -343,7 +344,7 @@ export function App() {
         <PushSync userId={activeUserId} />
         <CorraldUpdateNotices userId={activeUserId} />
         <InPageAlerts userId={activeUserId} />
-        <UpdateNotice loaded={loadedVersion.current} />
+        <UpdateNotice loaded={loadedVersion.current} signedIn={Boolean(activeUserId)} />
         {activeUserId && <WaitingTitleSync />}
         {activeUserId && <SettingsModalHost />}
         {activeUserId && <PaletteHost />}
@@ -898,13 +899,30 @@ export function AdminBack({ size }: { size?: number }) {
 // - returning after >= 30 minutes in the background auto-reloads when no unsent
 //   drafts and no dialogs are open (otherwise prompts instead);
 // - both old and new versions are logged to the console for verification.
-function UpdateNotice({ loaded }: { loaded: string }) {
+function UpdateNotice({ loaded, signedIn = false }: { loaded: string; signedIn?: boolean }) {
   const toast = useToast()
   const [reloadAsk, setReloadAsk] = useState(false)
+  const [updatePending, setUpdatePending] = useState(false)
+  const [changelogOpen, setChangelogOpen] = useState<{ fromUpdateNotice: boolean } | null>(null)
   const reloadAskRef = useRef(false)
   reloadAskRef.current = reloadAsk
+  const signedInRef = useRef(signedIn)
+  signedInRef.current = signedIn
   const confirmedReloadRef = useRef(false)
   const ctlRef = useRef<UpdateNoticeController | null>(null)
+  useEffect(() => {
+    if (!signedIn) {
+      setChangelogOpen(null)
+      setUpdatePending(false)
+      return
+    }
+    const onOpen = (e: Event) => {
+      const detail = (e as CustomEvent<AppChangelogOpenDetail | undefined>).detail
+      setChangelogOpen({ fromUpdateNotice: Boolean(detail?.fromUpdateNotice) })
+    }
+    window.addEventListener(APP_CHANGELOG_OPEN_EVENT, onOpen)
+    return () => window.removeEventListener(APP_CHANGELOG_OPEN_EVENT, onOpen)
+  }, [signedIn])
   useEffect(() => {
     const cfg = (
       globalThis as {
@@ -921,10 +939,12 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       closeUpdateToast?.()
       closeUpdateToast = null
       confirmedReloadRef.current = false
+      setUpdatePending(false)
       setReloadAsk(false)
     }
     const showUpdateToast = () => {
       closeUpdateToast?.()
+      setUpdatePending(true)
       closeUpdateToast = toast(
         t('app.updated'),
         false,
@@ -945,6 +965,13 @@ function UpdateNotice({ loaded }: { loaded: string }) {
           link: {
             label: () => t('app.changelog'),
             href: () => corralChangelogUrl(getLang()),
+            onClick: () => {
+              if (signedInRef.current) {
+                openAppChangelog({ fromUpdateNotice: true })
+              } else {
+                openInNewTab(corralChangelogUrl(getLang()))
+              }
+            },
           },
           onDismiss: () => {
             closeUpdateToast = null
@@ -1003,24 +1030,46 @@ function UpdateNotice({ loaded }: { loaded: string }) {
       window.removeEventListener('wheel', onInteract, true)
     }
   }, [loaded, toast])
-  if (!reloadAsk) return null
+  const showReload = Boolean(changelogOpen?.fromUpdateNotice || updatePending)
+  const requestReloadFromChangelog = () => {
+    setChangelogOpen(null)
+    if (hasTrackedDrafts()) {
+      confirmedReloadRef.current = false
+      setReloadAsk(true)
+      return
+    }
+    ctlRef.current?.onManualReload()
+    reloadPage()
+  }
+  if (!changelogOpen && !reloadAsk) return null
   return (
-    <Confirm
-      title={t('settings.unsavedTitle')}
-      body={t('settings.unsavedBody')}
-      confirm={t('app.reload')}
-      danger
-      onClose={() => {
-        setReloadAsk(false)
-        if (!confirmedReloadRef.current) ctlRef.current?.onReloadConfirmCancel()
-        confirmedReloadRef.current = false
-      }}
-      onConfirm={() => {
-        confirmedReloadRef.current = true
-        setReloadAsk(false)
-        ctlRef.current?.onManualReload()
-        reloadPage()
-      }}
-    />
+    <>
+      {changelogOpen && (
+        <ChangelogDialog
+          fromUpdateNotice={showReload}
+          onReload={showReload ? requestReloadFromChangelog : undefined}
+          onClose={() => setChangelogOpen(null)}
+        />
+      )}
+      {reloadAsk && (
+        <Confirm
+          title={t('settings.unsavedTitle')}
+          body={t('settings.unsavedBody')}
+          confirm={t('app.reload')}
+          danger
+          onClose={() => {
+            setReloadAsk(false)
+            if (!confirmedReloadRef.current) ctlRef.current?.onReloadConfirmCancel()
+            confirmedReloadRef.current = false
+          }}
+          onConfirm={() => {
+            confirmedReloadRef.current = true
+            setReloadAsk(false)
+            ctlRef.current?.onManualReload()
+            reloadPage()
+          }}
+        />
+      )}
+    </>
   )
 }

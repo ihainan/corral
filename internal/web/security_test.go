@@ -61,6 +61,7 @@ func TestRouteTableIsExplicit(t *testing.T) {
 		"POST /api/hosts/{id}/code/stop":                  false,
 		"GET /api/hosts/{id}/install-herdr":               false,
 		"POST /api/hosts/{id}/install-herdr":              false,
+		"GET /api/changelog":                              false,
 		"GET /api/corrald/readme":                         false,
 		"GET /api/corrald/changelog":                      false,
 		"POST /api/corrald/changelog/seen":                false,

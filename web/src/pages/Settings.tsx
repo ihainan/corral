@@ -84,6 +84,7 @@ import { ConnectionSummary } from '../components/ConnectionSummary'
 import { SPEECH_PROVIDER_PRESETS, describeLlmConnection } from '../lib/llmProviders'
 import { corralDocLinks } from '../lib/docLinks'
 import { AppLink } from '../components/AppLink'
+import { openAppChangelog } from '../components/ChangelogDialog'
 import { isPlainPrimaryClick } from '../linkPolicy'
 import {
   buildSettingsPath,
@@ -2658,7 +2659,18 @@ function SettingsCategoryContent(props: SettingsContentProps) {
                   </span>
                   <ChevronRight size={15} className="chev" aria-hidden="true" />
                 </AppLink>
-                <AppLink className="setting setting-link" href={docs.changelog} newTab data-setting-item="doc-changelog">
+                <AppLink
+                  className="setting setting-link"
+                  href={docs.changelog}
+                  newTab
+                  data-setting-item="doc-changelog"
+                  onClick={(e) => {
+                    if (isPlainPrimaryClick(e)) {
+                      e.preventDefault()
+                      openAppChangelog()
+                    }
+                  }}
+                >
                   <span className="setting-row-ic" aria-hidden="true"><History {...ROW_ICON} /></span>
                   <span className="setting-label">
                     <span>{t('settings.about.changelog')}</span>

@@ -994,6 +994,7 @@ export interface ToastAction {
 export interface ToastLink {
   label: string | (() => string)
   href: string | (() => string)
+  onClick?: (e: ReactMouseEvent<HTMLAnchorElement>) => void
 }
 
 export interface ToastOptions {
@@ -2073,7 +2074,21 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               (probe ? (
                 <span className="toast-link">{typeof i.link.label === 'function' ? i.link.label() : i.link.label}</span>
               ) : (
-                <AppLink className="toast-link" href={typeof i.link.href === 'function' ? i.link.href() : i.link.href} newTab>
+                <AppLink
+                  className="toast-link"
+                  href={typeof i.link.href === 'function' ? i.link.href() : i.link.href}
+                  newTab
+                  onClick={
+                    i.link.onClick
+                      ? (e) => {
+                          if (isPlainPrimaryClick(e)) {
+                            e.preventDefault()
+                            i.link!.onClick!(e)
+                          }
+                        }
+                      : undefined
+                  }
+                >
                   {typeof i.link.label === 'function' ? i.link.label() : i.link.label}
                 </AppLink>
               ))}
