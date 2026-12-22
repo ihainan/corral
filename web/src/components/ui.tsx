@@ -46,10 +46,27 @@ export function leaveField() {
   const a = document.activeElement
   if (isCoarse() && !lastWasKey && isTextEntry(a)) (a as HTMLElement).blur()
 }
+export function isHiddenInClosedDetails(el: Element): boolean {
+  let cur: Element | null = el
+  while (cur) {
+    const parent: Element | null = cur.parentElement
+    if (!parent) break
+    if (parent.tagName?.toUpperCase() === 'DETAILS' && !parent.hasAttribute('open')) {
+      const firstSummary = Array.from(parent.children ?? []).find(
+        (c) => c.tagName?.toUpperCase() === 'SUMMARY',
+      )
+      if (cur !== firstSummary) return true
+    }
+    cur = parent
+  }
+  return false
+}
+
 function isFocusableVisible(el: HTMLElement | null): el is HTMLElement {
   if (!el || !el.isConnected) return false
   if ((el as HTMLButtonElement).disabled) return false
   if (typeof el.closest === 'function' && el.closest('[inert], .inactive, [hidden]')) return false
+  if (isHiddenInClosedDetails(el)) return false
   const boxEl = el.classList?.contains('xterm-helper-textarea') ? el.closest<HTMLElement>('.xterm') : el
   if (!boxEl || !boxEl.isConnected) return false
   if (typeof getComputedStyle === 'function') {
@@ -145,6 +162,9 @@ export function useLayer() {
 // navigated with Arrow keys instead of Tab).
 // initialFocus: optional selector for the control to focus on open WITHOUT
 // pinning Tab/Shift+Tab (so keyboard users can still Tab to footer actions).
+export const FOCUSABLE_SELECTOR =
+  'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), details > summary:first-of-type:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])'
+
 export function useFocusTrap<T extends HTMLElement>(
   onClose: () => void,
   pinFocus?: string,
@@ -170,10 +190,8 @@ export function useFocusTrap<T extends HTMLElement>(
     leaveField()
     const focusables = () =>
       [
-        ...(root?.querySelectorAll<HTMLElement>(
-          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
-        ) ?? []),
-      ].filter((el) => el.offsetParent !== null || el === document.activeElement)
+        ...(root?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []),
+      ].filter((el) => !isHiddenInClosedDetails(el) && (el.offsetParent !== null || el === document.activeElement))
     // Fields marked data-touch-nofocus (or dialogs marked with it on their root)
     // skip auto-focusing text inputs on touch screens, where focusing them would
     // pop the soft keyboard over the content.
@@ -540,10 +558,8 @@ export function Alert(props: {
     titleRef.current?.focus()
     const focusables = () =>
       [
-        ...(root?.querySelectorAll<HTMLElement>(
-          'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
-        ) ?? []),
-      ].filter((el) => el.offsetParent !== null || el === document.activeElement)
+        ...(root?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []),
+      ].filter((el) => !isHiddenInClosedDetails(el) && (el.offsetParent !== null || el === document.activeElement))
     const onKey = (e: KeyboardEvent) => {
       if (!isTop()) return
       if (e.key === 'Escape') {
@@ -994,6 +1010,7 @@ export interface ToastAction {
 export interface ToastLink {
   label: string | (() => string)
   href: string | (() => string)
+  onClick?: (e: ReactMouseEvent<HTMLAnchorElement>) => void
 }
 
 export interface ToastOptions {
@@ -1834,11 +1851,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       restoreFocus(prevEl, root, () => {
         if (typeof document.querySelectorAll !== 'function') return null
         const candidates = document.querySelectorAll<HTMLElement>(
-          'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), details > summary:first-of-type:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
         )
         for (const el of candidates) {
           if (root && typeof root.contains === 'function' && root.contains(el)) continue
-          if (isFocusableVisible(el)) return el
+          if (!isHiddenInClosedDetails(el) && isFocusableVisible(el)) return el
         }
         return null
       })
@@ -2073,7 +2090,21 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               (probe ? (
                 <span className="toast-link">{typeof i.link.label === 'function' ? i.link.label() : i.link.label}</span>
               ) : (
-                <AppLink className="toast-link" href={typeof i.link.href === 'function' ? i.link.href() : i.link.href} newTab>
+                <AppLink
+                  className="toast-link"
+                  href={typeof i.link.href === 'function' ? i.link.href() : i.link.href}
+                  newTab
+                  onClick={
+                    i.link.onClick
+                      ? (e) => {
+                          if (isPlainPrimaryClick(e)) {
+                            e.preventDefault()
+                            i.link!.onClick!(e)
+                          }
+                        }
+                      : undefined
+                  }
+                >
                   {typeof i.link.label === 'function' ? i.link.label() : i.link.label}
                 </AppLink>
               ))}

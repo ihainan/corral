@@ -23,6 +23,7 @@ zh_changelog="${ZH_CHANGELOG:-CHANGELOG.zh-CN.md}"
 v="${BASH_REMATCH[1]}"
 
 python3 - "$tag" "$v" "$repo" "$en_changelog" "$zh_changelog" "$notes_out" "$version_out" <<'PY'
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -30,13 +31,13 @@ from pathlib import Path
 tag, version, repo, en_path_str, zh_path_str, notes_out_str, version_out_str = sys.argv[1:]
 base_url = f"https://github.com/{repo}/blob/{tag}"
 REL_TARGETS = r"(?:docs|README|CHANGELOG\.zh-CN|CHANGELOG|LICENSE|SECURITY|CONTRIBUTING)"
+REPO_REL_TARGET_RE = re.compile(rf"^{REL_TARGETS}(?:/|\.|-|$)")
+EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "data:", "tel:")
 
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
-INLINE_ANGLE_RE = re.compile(rf"\]\(<(\./)?({REL_TARGETS}[^>]*)>([^)]*)\)")
-INLINE_PLAIN_RE = re.compile(rf"\]\((\./)?({REL_TARGETS}[^) \t]*)([ \t][^)]*)?\)")
+INLINE_ANGLE_RE = re.compile(r"\]\(<([^>\n]+)>([^)]*)\)")
+INLINE_PLAIN_RE = re.compile(r"\]\(([^) \t<>][^)\t ]*)([ \t][^)]*)?\)")
 REF_DEF_RE = re.compile(r"^([ \t]{0,3})\[([^\]\n]+)\]:([ \t]*)(<[^>\n]*>|[^ \t\n]+)(.*)$")
-REF_REL_ANGLE_RE = re.compile(rf"^<(\./)?({REL_TARGETS}[^>]*)>$")
-REF_REL_PLAIN_RE = re.compile(rf"^(\./)?({REL_TARGETS}[^ \t]*)$")
 
 REF_USE_RE = re.compile(
     r"(!?\[(?:\\.|[^\]\n])*\])\([^)\n]*\)"   # inline link: consume verbatim
@@ -151,7 +152,33 @@ def unmask_inline_code(text: str, placeholders: list[tuple[str, str]]) -> str:
     return text
 
 
-def rewrite_relative_links(text: str) -> str:
+def resolve_repo_relative_target(raw_target: str, source_subdir: str) -> str | None:
+    if not raw_target or raw_target.startswith("#") or raw_target.startswith("/"):
+        return None
+    if raw_target.lower().startswith(EXTERNAL_SCHEMES):
+        return None
+    q_idx = raw_target.find("?")
+    h_idx = raw_target.find("#")
+    split_indices = [i for i in (q_idx, h_idx) if i != -1]
+    if split_indices:
+        split_at = min(split_indices)
+        path_part = raw_target[:split_at]
+        suffix = raw_target[split_at:]
+    else:
+        path_part = raw_target
+        suffix = ""
+    if not path_part:
+        return None
+    joined = posixpath.join(source_subdir, path_part) if source_subdir else path_part
+    norm = posixpath.normpath(joined)
+    if norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    if not REPO_REL_TARGET_RE.match(norm):
+        return None
+    return f"{norm}{suffix}"
+
+
+def rewrite_relative_links(text: str, source_subdir: str = "") -> str:
     out: list[str] = []
     for line, in_fence in iter_fence_aware_lines(text):
         if in_fence:
@@ -162,18 +189,32 @@ def rewrite_relative_links(text: str) -> str:
         m_def = REF_DEF_RE.match(body)
         if m_def:
             indent, label, sep, dest, rest = m_def.groups()
-            ma = REF_REL_ANGLE_RE.match(dest)
-            mp = REF_REL_PLAIN_RE.match(dest)
-            if ma:
-                dest = f"<{base_url}/{ma.group(2)}>"
-            elif mp:
-                dest = f"{base_url}/{mp.group(2)}"
+            if dest.startswith("<") and dest.endswith(">"):
+                resolved = resolve_repo_relative_target(dest[1:-1], source_subdir)
+                if resolved is not None:
+                    dest = f"<{base_url}/{resolved}>"
+            else:
+                resolved = resolve_repo_relative_target(dest, source_subdir)
+                if resolved is not None:
+                    dest = f"{base_url}/{resolved}"
             out.append(f"{indent}[{label}]:{sep}{dest}{rest}{eol}")
             continue
         masked, placeholders = mask_inline_code(body)
-        masked = INLINE_ANGLE_RE.sub(rf"](<{base_url}/\2>\3)", masked)
+        masked = INLINE_ANGLE_RE.sub(
+            lambda m: (
+                f"](<{base_url}/{resolved}>{m.group(2)})"
+                if (resolved := resolve_repo_relative_target(m.group(1), source_subdir)) is not None
+                else m.group(0)
+            ),
+            masked,
+        )
         masked = INLINE_PLAIN_RE.sub(
-            lambda m: f"]({base_url}/{m.group(2)}{m.group(3) or ''})", masked
+            lambda m: (
+                f"]({base_url}/{resolved}{m.group(2) or ''})"
+                if (resolved := resolve_repo_relative_target(m.group(1), source_subdir)) is not None
+                else m.group(0)
+            ),
+            masked,
         )
         out.append(unmask_inline_code(masked, placeholders) + eol)
     return "".join(out)
@@ -285,18 +326,30 @@ def disambiguate_zh_refs(en_text: str, zh_text: str) -> str:
 
 en_path = Path(en_path_str)
 zh_path = Path(zh_path_str)
+en_subdir = ""
 en_sec = extract_version_section(en_path, version)
+if not en_sec.strip():
+    en_archive = en_path.parent / "docs" / "changelog-archive.md"
+    if en_archive.is_file():
+        en_sec = extract_version_section(en_archive, version)
+        en_subdir = "docs"
 if not en_sec.strip():
     print(f"{en_path_str} has no notes for {version}", file=sys.stderr)
     sys.exit(1)
 
+zh_subdir = ""
 zh_sec = extract_version_section(zh_path, version)
+if not zh_sec.strip():
+    zh_archive = zh_path.parent / "docs" / "zh-CN" / "changelog-archive.md"
+    if zh_archive.is_file():
+        zh_sec = extract_version_section(zh_archive, version)
+        zh_subdir = "docs/zh-CN"
 if not zh_sec.strip():
     print(f"{zh_path_str} has no notes for {version}", file=sys.stderr)
     sys.exit(1)
 
-en_rewritten = rewrite_relative_links(en_sec)
-zh_rewritten = rewrite_relative_links(zh_sec)
+en_rewritten = rewrite_relative_links(en_sec, en_subdir)
+zh_rewritten = rewrite_relative_links(zh_sec, zh_subdir)
 zh_rewritten = disambiguate_zh_refs(en_rewritten, zh_rewritten)
 
 combined = f"{en_rewritten}\n---\n\n## 中文\n\n{zh_rewritten}"

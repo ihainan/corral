@@ -616,6 +616,8 @@ func (s *Server) registerRoutes() {
 	s.handle("POST /api/hosts/{id}/code", SignedIn, s.apiCodeStart)
 	s.handle("POST /api/hosts/{id}/code/stop", SignedIn, s.apiCodeStop)
 
+	s.handle("GET /api/changelog", SignedIn, s.apiChangelog)
+
 	s.handle("GET /api/corrald/readme", SignedIn, s.apiCorraldReadme)
 	s.handle("GET /api/corrald/changelog", SignedIn, s.apiCorraldChangelog)
 	s.handle("POST /api/corrald/changelog/seen", SignedIn, s.apiCorraldChangelogSeen)
