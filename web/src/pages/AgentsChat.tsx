@@ -84,7 +84,7 @@ import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesF
 import { resolveAgentWorktreeBadge } from '../terminal/worktreeLogic'
 import { conversationReadable, prefetchConversation } from '../terminal/conversation'
 import { holdTermMode, tmuxKey } from '../terminal/chatSend'
-import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice } from '../terminal/sentSeen'
+import { isCommand, matchMergedSent, queueRows, recentUserEntrySlice, sameMessage, sameSubmissionMessage } from '../terminal/sentSeen'
 import { DRAWN_MAX, selectDrawnTabEvictions } from '../terminal/convoPerf'
 import { buildTerminalUrlFromChat } from '../terminal/viewSwitch'
 import { MAX_SEND_TEXT, needsPasteNormalize, normalizeSendText } from '../terminal/sendText'
@@ -6031,6 +6031,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       nowMs: Date.now(),
       agentKind: convo.bind?.agent ?? (agy ? 'agy' : undefined),
       agentStatus: agent?.status,
+      isSameMessage: (s, p) => (s.hasMixedImageSources ? sameSubmissionMessage(s, p.text) : sameMessage(s.text, p.text, s.imagePaths)),
       resolveMerged: (waiting, paired, gone) => matchMergedSent(waiting, paired, gone),
     })
     for (const ck of res.claimedUsedKeys) u.add(ck)
