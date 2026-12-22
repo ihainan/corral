@@ -976,14 +976,18 @@ func (c *agyQuotaCache) getOrFetch(
 // host via ~/.cache/corral/agy-usage-asked (touched before running to guard
 // against concurrent gateways, and removed on failure/signal via trap so a
 // failed or timed-out read does not lock out the host for 15 minutes). Each
-// background job runs in its own POSIX process group (`set -m`), and on exit
-// or signal cleanup terminates both any live process tree (via non-recursive
-// BFS kill_tree as fallback) and the job's full process group (`kill -TERM
-// -$g`), so orphaned descendants (e.g. stdio MCP servers reparented to PID 1
-// after agy exits) are reliably terminated. Compatible with POSIX sh (dash,
-// busybox sh, and macOS /bin/sh). Never reads token or credential files
-// directly. If agy is absent (exit 127) or ~/.gemini/antigravity-cli does not
-// exist, nothing is run. Fixed script.
+// background job enters its own process group without requiring a controlling
+// TTY (/dev/tty) via `_pg_exec` (`exec setsid` on Linux, falling back to
+// `exec perl -e 'setpgrp(0,0); exec @ARGV'` on macOS), keeping job control
+// (`set -m`) off so the backgrounded child is not yet a process-group leader
+// and `setsid`/`setpgrp` succeeds in-place with pgid == $!. On exit or signal,
+// cleanup terminates both any live process tree (via non-recursive BFS
+// kill_tree as fallback) and the job's full process group (`kill -TERM -$g`),
+// so orphaned descendants (e.g. stdio MCP servers reparented to PID 1 after agy
+// exits) are reliably terminated. Compatible with POSIX sh (dash, busybox sh,
+// and macOS /bin/sh). Never reads token or credential files directly. If agy
+// is absent (exit 127) or ~/.gemini/antigravity-cli does not exist, nothing is
+// run. Fixed script.
 func agyQuotaCommand() string {
 	script := `PATH="$HOME/.local/bin:$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 command -v agy >/dev/null 2>&1 || exit 127
@@ -1013,6 +1017,15 @@ p1=
 p2=
 g1=
 g2=
+_pg_exec() {
+  if command -v setsid >/dev/null 2>&1; then
+    exec setsid "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    exec perl -e 'setpgrp(0,0); exec @ARGV' -- "$@"
+  else
+    exec "$@"
+  fi
+}
 kill_tree() {
   [ -n "$1" ] || return 0
   _kt_all=
@@ -1061,23 +1074,28 @@ _qfile_ok "$u" && [ -f "$u" ] && _qfile_ok "$c" && [ -f "$c" ] && _qfile_ok "$e"
 _qfile_ok "$s" || exit 1
 touch "$s" 2>/dev/null || exit 1
 touched=1
-set -m 2>/dev/null || true
 (
-  set +m 2>/dev/null || true
   trap - EXIT INT TERM HUP
-  AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage --output-format json </dev/null >"$u" 2>"$e"
-  _rc=$?
-  if { [ "$_rc" -ne 0 ] && grep -qiE 'unexpected argument|unknown (sub)?command|unrecognized' "$e" 2>/dev/null; } || { [ "$_rc" -eq 0 ] && ! grep -q '"groups"' "$u" 2>/dev/null; }; then
-    _qfile_ok "$u" || exit 1
-    : >"$u"
-    AGY_CLI_DISABLE_AUTO_UPDATE=true agy -p /usage --output-format json </dev/null >"$u" 2>/dev/null
+  _pg_exec sh -c '
+    u=$1; e=$2
+    _qfile_ok() { [ ! -L "$1" ] || return 1; [ ! -e "$1" ] || { [ -f "$1" ] && [ -O "$1" ]; }; }
+    AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage --output-format json </dev/null >"$u" 2>"$e"
     _rc=$?
-  fi
-  exit "$_rc"
+    if { [ "$_rc" -ne 0 ] && grep -qiE "unexpected argument|unknown (sub)?command|unrecognized" "$e" 2>/dev/null; } || { [ "$_rc" -eq 0 ] && ! grep -q "\"groups\"" "$u" 2>/dev/null; }; then
+      _qfile_ok "$u" || exit 1
+      : >"$u"
+      AGY_CLI_DISABLE_AUTO_UPDATE=true agy -p /usage --output-format json </dev/null >"$u" 2>/dev/null
+      _rc=$?
+    fi
+    exit "$_rc"
+  ' sh "$u" "$e"
 ) &
 p1=$!
 g1=$p1
-AGY_CLI_DISABLE_AUTO_UPDATE=true agy -p /credits --output-format json </dev/null >"$c" 2>/dev/null &
+(
+  trap - EXIT INT TERM HUP
+  AGY_CLI_DISABLE_AUTO_UPDATE=true _pg_exec agy -p /credits --output-format json </dev/null >"$c" 2>/dev/null
+) &
 p2=$!
 g2=$p2
 rc=0
