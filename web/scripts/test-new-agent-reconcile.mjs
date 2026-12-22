@@ -10,7 +10,10 @@ const { outputText: policyJs } = ts.transpileModule(policySrc, {
 })
 const {
   buildForkTmuxOpen,
+  isPrePaneCreateStage,
+  isPrePaneUnknownNewAgentError,
   isUncertainNewAgentError,
+  newAgentRequestSig,
   reconcileUncertainNewAgent,
   resolveCodexForkToasts,
   resolveNewAgentDraft,
@@ -67,6 +70,174 @@ assert.equal(shouldPreserveNewAgentKey({ code: 'gone' }), false, '410 gone disca
 assert.equal(shouldPreserveNewAgentKey({ code: 'start_failed', extra: { closed: true } }), false, 'start_failed closed=true discards key')
 assert.equal(shouldPreserveNewAgentKey({ code: 'start_failed', extra: { closed: false } }), false, 'start_failed closed=false (confirmed not running) discards key')
 assert.equal(shouldPreserveNewAgentKey({ code: 'bad_folder' }), false, 'bad_folder discards key')
+
+// 1b-2. Pre-pane unknown errors (pane == "" from create_workspace / split_pane / create_worktree)
+//       are non-reconcilable and must discard the dead idempotency key, whereas start_agent
+//       with a known pane ID preserves the key and Check again flow.
+assert.equal(isPrePaneCreateStage('create_workspace'), true)
+assert.equal(isPrePaneCreateStage('split_pane'), true)
+assert.equal(isPrePaneCreateStage('create_worktree'), true)
+assert.equal(isPrePaneCreateStage('start_agent'), false)
+assert.equal(isPrePaneCreateStage(undefined), false)
+
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: '', pane: '', stage: 'create_workspace' } }),
+  true,
+  'create_workspace 502 with empty pane is non-reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: '', pane: '', stage: 'split_pane' } }),
+  true,
+  'split_pane 502 with empty pane is non-reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: '', pane: '', stage: 'create_worktree' } }),
+  true,
+  'create_worktree 502 with empty pane is non-reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: '' } }),
+  true,
+  'legacy server 502 unknown with workspace only and no pane is non-reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: 'w9', pane: 'w9:p1', stage: 'start_agent' } }),
+  false,
+  'start_agent 502 with known pane remains reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown' }),
+  false,
+  'bare unknown without extra stays reconcilable',
+)
+assert.equal(
+  shouldPreserveNewAgentKey({ code: 'unknown', extra: { workspace: '', pane: '', stage: 'create_workspace' } }),
+  false,
+  'pre-pane unknown must discard key so retry sends a fresh request',
+)
+assert.equal(
+  shouldPreserveNewAgentKey({ code: 'unknown', extra: { workspace: 'w9', pane: 'w9:p1', stage: 'start_agent' } }),
+  true,
+  'post-pane unknown must preserve key for Check again reconciliation',
+)
+
+assert.match(
+  dialogSrc,
+  /const reqKey = keyOf\(newAgentRequestSig\(body, targetSess\.id\)\)/,
+  'NewAgentDialog must compute idempotency signature via newAgentRequestSig (excluding confirm_duplicate)',
+)
+assert.match(
+  agentOpsSrc,
+  /const reqKey = keyOf\(newAgentRequestSig\(body\)\)/,
+  'ForkDialog must compute idempotency signature via newAgentRequestSig (excluding confirm_duplicate)',
+)
+
+// 1b-3. Regression (P1-2): confirm_duplicate must be excluded from idempotency sig so that:
+//       Attempt 1 pre-pane 502 [key A] -> Retry confirm_duplicate=true post-pane 502 [key B]
+//       -> Check again [key B] -> normal Start / Fork without confirm_duplicate [STILL key B].
+{
+  const baseNewBody = { dir: '/home/dev/repo', kind: 'codex', label: 'demo', resume: '', fork: false, worktree: false }
+  assert.equal(
+    newAgentRequestSig({ ...baseNewBody, confirm_duplicate: true }, 'sess-1'),
+    newAgentRequestSig(baseNewBody, 'sess-1'),
+    'NewAgentDialog sig must ignore confirm_duplicate',
+  )
+  assert.notEqual(
+    newAgentRequestSig({ ...baseNewBody, dir: '/home/dev/other' }, 'sess-1'),
+    newAgentRequestSig(baseNewBody, 'sess-1'),
+    'NewAgentDialog sig must still change when launch parameters change',
+  )
+
+  const baseForkBody = { dir: '/home/dev/repo', kind: 'codex', label: 'forked', resume: '11111111-2222-4333-8444-555555555555', fork: true, at: '' }
+  assert.equal(
+    newAgentRequestSig({ ...baseForkBody, confirm_duplicate: true }),
+    newAgentRequestSig(baseForkBody),
+    'ForkDialog sig must ignore confirm_duplicate',
+  )
+
+  for (const mode of ['newAgent', 'fork']) {
+    let seq = 0
+    const mintKey = () => `key-${++seq}`
+    const keyFor = { sig: '', key: '' }
+    const keyOf = (sig) => {
+      if (keyFor.sig !== sig) {
+        keyFor.sig = sig
+        keyFor.key = mintKey()
+      }
+      return keyFor.key
+    }
+    let uncertainRec = null
+    const baseBody = mode === 'newAgent' ? baseNewBody : baseForkBody
+    const sessionPrefix = mode === 'newAgent' ? 'sess-1' : undefined
+
+    const submitAttempt = async (opts, serverResponse) => {
+      const confirmDuplicate = Boolean(opts?.confirmDuplicate || uncertainRec?.noPane)
+      if (confirmDuplicate) {
+        keyFor.sig = ''
+      }
+      uncertainRec = null
+      const body = { ...baseBody, ...(confirmDuplicate ? { confirm_duplicate: true } : {}) }
+      const reqKey = keyOf(newAgentRequestSig(body, sessionPrefix))
+      const err = serverResponse
+      if (!shouldPreserveNewAgentKey(err)) {
+        keyFor.sig = ''
+      }
+      if (isPrePaneUnknownNewAgentError(err)) {
+        uncertainRec = { key: reqKey, noPane: true }
+        return { reqKey, confirmDuplicate, polled: false }
+      }
+      const checkedKeys = []
+      const reconciled = await reconcileUncertainNewAgent({
+        maxAttempts: 2,
+        delayMs: 0,
+        sleep: async () => {},
+        check: async () => {
+          checkedKeys.push(reqKey)
+          return { status: 'uncertain' }
+        },
+      })
+      assert.equal(reconciled.outcome, 'unknown')
+      uncertainRec = { key: reqKey, pane: err.extra.pane, workspace: err.extra.workspace }
+      return { reqKey, confirmDuplicate, polled: true, checkedKeys }
+    }
+
+    // Step 1: Attempt 1 fails pre-pane 502 -> key A minted and discarded.
+    const step1 = await submitAttempt(undefined, { code: 'unknown', extra: { workspace: '', pane: '', stage: 'create_workspace' } })
+    assert.equal(step1.reqKey, 'key-1', `${mode}: Attempt 1 mints key A`)
+    assert.equal(step1.confirmDuplicate, false)
+    assert.equal(step1.polled, false)
+    assert.equal(keyFor.sig, '', `${mode}: pre-pane 502 discards key A`)
+
+    // Step 2: Retry (confirm_duplicate=true) fails post-pane 502 -> key B minted and preserved.
+    const step2 = await submitAttempt({ confirmDuplicate: true }, { code: 'unknown', extra: { workspace: 'w9', pane: 'w9:p1', stage: 'start_agent' } })
+    assert.equal(step2.reqKey, 'key-2', `${mode}: Retry mints fresh key B`)
+    assert.equal(step2.confirmDuplicate, true)
+    assert.equal(step2.polled, true)
+    assert.deepEqual(step2.checkedKeys, ['key-2', 'key-2'])
+    assert.equal(uncertainRec.noPane, undefined)
+
+    // Step 3: Check again polls with key B and preserves key B.
+    const checkAgainKeys = []
+    const recheck = await reconcileUncertainNewAgent({
+      maxAttempts: 2,
+      delayMs: 0,
+      sleep: async () => {},
+      check: async () => {
+        checkAgainKeys.push(uncertainRec.key)
+        return { status: 'uncertain' }
+      },
+    })
+    assert.equal(recheck.outcome, 'unknown')
+    assert.deepEqual(checkAgainKeys, ['key-2', 'key-2'], `${mode}: Check again uses key B`)
+
+    // Step 4: Normal Start / Fork (without confirm_duplicate) MUST reuse key B, NOT mint key C!
+    const confirmDuplicate4 = Boolean(uncertainRec?.noPane)
+    assert.equal(confirmDuplicate4, false)
+    const body4 = { ...baseBody }
+    const reqKey4 = keyOf(newAgentRequestSig(body4, sessionPrefix))
+    assert.equal(reqKey4, 'key-2', `${mode}: normal Start/Fork after post-pane 502 must reuse key B instead of minting key C`)
+  }
+}
 
 // 1c. Tmux fork open payload: normal fork omits session_id (no extra display-message SSH probe);
 //     reconciled/uncertain path includes session_id for verification.
@@ -321,6 +492,7 @@ for (const key of [
   'newAgent.checking',
   'newAgent.viewList',
   'newAgent.checkAgain',
+  'newAgent.herdrCreateTimeout',
   'newAgent.dupWarn',
   'newAgent.startAnyway',
   'newAgent.paneGone',
@@ -330,6 +502,11 @@ for (const key of [
   const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))
   assert.equal(matches?.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
 }
+assert.match(dialogSrc, /isPrePaneUnknownNewAgentError\(/, 'NewAgentDialog must detect pre-pane unknown errors without polling /agents/check')
+assert.match(dialogSrc, /uncertainRec\.noPane/, 'NewAgentDialog must offer Retry instead of Check again when no pane ID exists')
+assert.match(dialogSrc, /t\('common\.retry'\)/, 'NewAgentDialog must render Retry button for pre-pane timeout')
+assert.match(agentOpsSrc, /isPrePaneUnknownNewAgentError\(/, 'ForkDialog must detect pre-pane unknown errors without polling /agents/check')
+assert.match(agentOpsSrc, /uncertainRec\.noPane/, 'ForkDialog must offer Retry instead of Check again when no pane ID exists')
 assert.match(dialogSrc, /\/api\/sessions\/\$\{.*\}\/agents\/check/, 'NewAgentDialog must reconcile via /agents/check')
 assert.match(dialogSrc, /newAgent\.viewList/, 'NewAgentDialog must provide an entry to view the agent list')
 assert.match(dialogSrc, /newAgent\.dupWarn/, 'NewAgentDialog must warn before duplicate start')

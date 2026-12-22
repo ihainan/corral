@@ -39,6 +39,7 @@ type fakeHerdr struct {
 	// closes the connection without answering.
 	onSend       string
 	dropCreate   bool
+	createErr    *herdr.APIError
 	failSnapshot bool
 	createWSID   string
 	createPaneID string
@@ -129,6 +130,13 @@ func (f *fakeHerdr) serve(c net.Conn) {
 		case "workspace.create":
 			if f.dropCreate {
 				f.mu.Unlock()
+				return
+			}
+			if f.createErr != nil {
+				ce := *f.createErr
+				f.mu.Unlock()
+				b, _ := json.Marshal(map[string]any{"id": req.ID, "error": map[string]any{"code": ce.Code, "message": ce.Message}})
+				c.Write(append(b, '\n'))
 				return
 			}
 			req.Params["method"] = req.Method

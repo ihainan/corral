@@ -241,6 +241,12 @@ type APIError = wire.APIError
 // callTimeout bounds one request/response exchange.
 var callTimeout = wire.DefaultCallTimeout
 
+// createCallTimeout bounds workspace/tab/pane/worktree creation RPCs, which
+// spawn a PTY/shell (or git worktree) on the host and can exceed callTimeout
+// during transient disk I/O spikes. Always bounded by ctx if ctx has a shorter
+// deadline.
+var createCallTimeout = 30 * time.Second
+
 // Call sends one request and waits for its response, for at most
 // callTimeout or until ctx ends. SSH channels have no deadlines, so giving up
 // means closing the client, which is unusable afterwards.
@@ -351,7 +357,7 @@ func (c *Client) NewTab(ctx context.Context, workspaceID string) error {
 	if workspaceID != "" {
 		params["workspace_id"] = workspaceID
 	}
-	return c.Call(ctx, "tab.create", params, nil)
+	return c.CallWithin(ctx, createCallTimeout, "tab.create", params, nil)
 }
 
 // NewWorkspace opens a workspace and focuses it; its folder follows the
@@ -361,7 +367,7 @@ func (c *Client) NewWorkspace(ctx context.Context, sourceWS string) error {
 	if sourceWS != "" {
 		params["source_workspace_id"] = sourceWS
 	}
-	return c.Call(ctx, "workspace.create", params, nil)
+	return c.CallWithin(ctx, createCallTimeout, "workspace.create", params, nil)
 }
 
 // CreateWorkspace opens a workspace in folder cwd, named label, not
@@ -388,7 +394,7 @@ func (c *Client) CreateWorkspaceWithEnv(ctx context.Context, cwd, label string, 
 	if len(env) > 0 {
 		params["env"] = env
 	}
-	if err := c.Call(ctx, "workspace.create", params, &res); err != nil {
+	if err := c.CallWithin(ctx, createCallTimeout, "workspace.create", params, &res); err != nil {
 		return "", "", "", err
 	}
 	return res.Workspace.ID, res.RootPane.ID, res.RootPane.TerminalID, nil
@@ -480,7 +486,7 @@ func (c *Client) CreateWorktreeWithEnv(ctx context.Context, cwd, branch, label s
 		params["env"] = env
 	}
 	// Creating a git worktree can take a few seconds on large repos.
-	if err := c.CallWithin(ctx, 30*time.Second, "worktree.create", params, &res); err != nil {
+	if err := c.CallWithin(ctx, createCallTimeout, "worktree.create", params, &res); err != nil {
 		return "", "", "", "", "", err
 	}
 	return res.Workspace.ID, res.RootPane.ID, res.RootPane.TerminalID, res.Worktree.Path, res.Worktree.Branch, nil
@@ -551,7 +557,7 @@ func (c *Client) AgentExplain(ctx context.Context, target string) (json.RawMessa
 
 // Split splits the focused pane, "right" or "down", focusing the new one.
 func (c *Client) Split(ctx context.Context, direction string) error {
-	return c.Call(ctx, "pane.split", map[string]any{"direction": direction, "focus": true}, nil)
+	return c.CallWithin(ctx, createCallTimeout, "pane.split", map[string]any{"direction": direction, "focus": true}, nil)
 }
 
 // SplitPaneWithEnv splits targetPaneID ("right" or "down") without stealing
@@ -579,7 +585,7 @@ func (c *Client) SplitPaneWithEnv(ctx context.Context, targetPaneID, direction, 
 	if len(env) > 0 {
 		params["env"] = env
 	}
-	if err := c.Call(ctx, "pane.split", params, &res); err != nil {
+	if err := c.CallWithin(ctx, createCallTimeout, "pane.split", params, &res); err != nil {
 		return "", "", "", err
 	}
 	return res.Pane.WorkspaceID, res.Pane.ID, res.Pane.TerminalID, nil

@@ -40,6 +40,8 @@ import {
   isAgentModelCacheStale,
   isBadFolderFormatError,
   isInteractiveEnterTarget,
+  isPrePaneCreateStage,
+  isPrePaneUnknownNewAgentError,
   isReadyHerdrMeta,
   isUncertainNewAgentError,
   isValidAgentDir,
@@ -49,6 +51,7 @@ import {
   matchRunningAgentSession,
   mergePreflightAgents,
   modelRefreshErrorKey,
+  newAgentRequestSig,
   normalizeLaunchDir,
   normalizeLaunchInfoResponse,
   openCodeDisplayModelName,
@@ -2602,7 +2605,15 @@ export function NewAgentDialog({
       }
     }
 
-    if (opts?.confirmDuplicate) {
+    const confirmDuplicate = Boolean(
+      opts?.confirmDuplicate ||
+        (uncertainRec?.noPane &&
+          uncertainRec.sessionId === (snap.sess?.id ?? '') &&
+          uncertainRec.kind === snap.useKind &&
+          normalizeLaunchDir(uncertainRec.dir) === normalizeLaunchDir(snap.useDir)),
+    )
+
+    if (confirmDuplicate) {
       keyFor.sig = ''
     }
 
@@ -2691,9 +2702,9 @@ export function NewAgentDialog({
       ...(snap.useSandbox ? { sandbox: true } : {}),
       ...(snap.useKind === 'devin' && !snap.useResume && snap.useFirst.trim() ? { prompt: snap.useFirst.trim() } : {}),
       ...(useInSession ? { in_session: true } : {}),
-      ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
+      ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
-    const reqKey = keyOf(targetSess.id + '\n' + JSON.stringify(body))
+    const reqKey = keyOf(newAgentRequestSig(body, targetSess.id))
     try {
       const r = await api<{
         pane?: string
@@ -2726,7 +2737,8 @@ export function NewAgentDialog({
         keyFor.sig = ''
         const prevKey = typeof err.extra.key === 'string' ? err.extra.key : ''
         const prevWorkspace = typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
-        const prevPane = typeof err.extra.pane === 'string' ? err.extra.pane : ''
+        const prevPane = typeof err.extra.pane === 'string' ? err.extra.pane.trim() : ''
+        const prevStage = typeof err.extra.stage === 'string' ? err.extra.stage : ''
         setDupConfirmRec({
           sessionId: targetSess.id,
           dir: snap.useDir,
@@ -2734,6 +2746,8 @@ export function NewAgentDialog({
           key: prevKey,
           workspace: prevWorkspace || undefined,
           pane: prevPane || undefined,
+          stage: prevStage || undefined,
+          noPane: !prevPane && isPrePaneCreateStage(prevStage),
         })
         setError('')
         setBusy(false)
@@ -2753,9 +2767,26 @@ export function NewAgentDialog({
       }
 
       // Uncertain outcome: ask the gateway to reconcile strictly by the
-      // server-recorded launch idempotency key.
+      // server-recorded launch idempotency key — unless herdr timed out before
+      // returning a pane ID, in which case /agents/check cannot match a pane.
       const errWorkspace = err instanceof ApiError && typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
-      const errPane = err instanceof ApiError && typeof err.extra.pane === 'string' ? err.extra.pane : ''
+      const errPane = err instanceof ApiError && typeof err.extra.pane === 'string' ? err.extra.pane.trim() : ''
+      const errStage = err instanceof ApiError && typeof err.extra.stage === 'string' ? err.extra.stage : ''
+      if (isPrePaneUnknownNewAgentError(err instanceof ApiError ? err : undefined)) {
+        setUncertainRec({
+          sessionId: targetSess.id,
+          dir: snap.useDir,
+          kind: snap.useKind,
+          key: reqKey,
+          workspace: errWorkspace || undefined,
+          stage: errStage || undefined,
+          noPane: true,
+        })
+        setError(t('newAgent.herdrCreateTimeout') + (errWorkspace ? ' ' + t('newAgent.which', { w: errWorkspace }) : ''))
+        setBusy(false)
+        submittingRef.current = false
+        return
+      }
       setCheckingUncertain(true)
       const reconciled = await reconcileUncertainNewAgent({
         maxAttempts: 4,
@@ -5050,7 +5081,7 @@ export function NewAgentDialog({
           <div className="new-agent-uncertain-box" role="alert">
             <p ref={errRef}>{error || t('newAgent.dupWarn')}</p>
             <div className="new-agent-uncertain-acts">
-              {dupConfirmRec.key && (
+              {dupConfirmRec.key && !dupConfirmRec.noPane && (
                 <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(dupConfirmRec, true)}>
                   {t('newAgent.checkAgain')}
                 </button>
@@ -5083,20 +5114,46 @@ export function NewAgentDialog({
             <div className="new-agent-uncertain-box" role="alert">
               <p ref={errRef}>{error}</p>
               <div className="new-agent-uncertain-acts">
-                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(uncertainRec)}>
-                  {t('newAgent.checkAgain')}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={busy}
-                  onClick={() => {
-                    if (onViewList) onViewList()
-                    else onClose()
-                  }}
-                >
-                  {t('newAgent.viewList')}
-                </button>
+                {uncertainRec.noPane ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy}
+                      onClick={() => void startSession(undefined, { confirmDuplicate: true })}
+                    >
+                      {t('common.retry')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => {
+                        if (onViewList) onViewList()
+                        else onClose()
+                      }}
+                    >
+                      {t('newAgent.viewList')}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(uncertainRec)}>
+                      {t('newAgent.checkAgain')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy}
+                      onClick={() => {
+                        if (onViewList) onViewList()
+                        else onClose()
+                      }}
+                    >
+                      {t('newAgent.viewList')}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           ) : (
