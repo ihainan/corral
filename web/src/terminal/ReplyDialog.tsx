@@ -1481,7 +1481,6 @@ export function InlineReply({
     prevApprovalKeyRef.current = approvalRefreshKey
     promptGenRef.current += 1
     clearSent()
-    submitGuard.reset?.()
     setForcedReadonly?.(false)
     setScreen(null)
     void loadRef.current()

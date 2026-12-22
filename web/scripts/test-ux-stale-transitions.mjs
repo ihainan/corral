@@ -27,6 +27,9 @@ const {
   shouldTriggerReturnFromTerminal,
 } = await loadTS('../src/terminal/uxStaleTransitions.ts', (s) => s.replace(/^import type .*\n/gm, ''))
 
+const { isAskCooldownActive } = await loadTS('../src/terminal/askGuard.ts', (s) =>
+  s.replace(/^import .*\n/gm, ''),
+)
 const convoSrc = readFileSync(fileURLToPath(new URL('../src/terminal/Conversation.tsx', import.meta.url)), 'utf8')
 const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
 const replyDialogSrc = readFileSync(fileURLToPath(new URL('../src/terminal/ReplyDialog.tsx', import.meta.url)), 'utf8')
@@ -455,7 +458,7 @@ assert.equal(
       appendRefusalRecorded: (s) => s,
       useFreshAsk: () => false,
       useAnswerKeys: () => {},
-      isAskCooldownActive: () => false,
+      isAskCooldownActive,
       classifyNotWaitingScreen: () => 'dismissed',
       agentName: (a) => a || 'Claude',
       choiceText: (l) => ({ text: l }),
@@ -744,7 +747,8 @@ assert.equal(
     for (let i = 0; i < 6; i++) await Promise.resolve()
     treeB1 = renderB1()
 
-    // Now stale reply A resolves!
+    // Now stale reply A resolves at +350ms!
+    runnerB1.advance(350)
     replyResolvers[0]()
     for (let i = 0; i < 6; i++) await Promise.resolve()
     treeB1 = renderB1()
@@ -752,7 +756,18 @@ assert.equal(
     assert.equal(answeredB1, false, 'Case B1: stale reply A must NOT mark approval B as answered')
     assert.equal(findNodes(treeB1, (el) => el.type === ApprovalStatusRowStub).length, 0)
 
-    // Advance from 0s to 30s and assert B remains interactive and un-answered throughout.
+    // Cross-prompt anti-double-click cooldown: clicking newly shown approval B within 350ms (< 1000ms)
+    // of clicking approval A must be blocked by isAskCooldownActive.
+    const btnsB1Early = findNodes(treeB1, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    assert.equal(btnsB1Early.length, 2, 'Case B1: approval B buttons must be visible at 350ms')
+    btnsB1Early[0].props.onClick()
+    assert.equal(replyCalls.length, 1, 'Case B1: rapid click on approval B within 350ms must be blocked by 1s cooldown')
+
+    // Advance past the 1s cooldown (total 1001ms after A click) and up through 30s:
+    // assert B remains interactive and un-answered throughout.
+    runnerB1.advance(651)
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+    treeB1 = renderB1()
     for (let t = 0; t < 15; t++) {
       runnerB1.advance(2000)
       for (let i = 0; i < 4; i++) await Promise.resolve()
@@ -763,10 +778,10 @@ assert.equal(
       assert.equal(Boolean(btnsNow[0].props.disabled), false, `Case B1: approval B button must remain clickable at ${(t + 1) * 2}s`)
     }
 
-    // Clicking approval B's button actually sends reply for B.
+    // Clicking approval B's button after >= 1001ms actually sends reply for B.
     const btnsB1B = findNodes(treeB1, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
     btnsB1B[0].props.onClick()
-    assert.equal(replyCalls.length, 2, 'Case B1: clicking approval B must issue a new reply')
+    assert.equal(replyCalls.length, 2, 'Case B1: clicking approval B after cooldown must issue a new reply')
     assert.equal(replyCalls[1].digest, 'dig-B1-B')
     assert.equal(replyCalls[1].instance_id, 'inst-B1-B')
     runnerB1.cleanup()
@@ -838,7 +853,8 @@ assert.equal(
     for (let i = 0; i < 6; i++) await Promise.resolve()
     treeB2 = renderB2()
 
-    // Now stale reply A resolves!
+    // Now stale reply A resolves at +350ms!
+    runnerB2.advance(350)
     resolveReplyA()
     for (let i = 0; i < 6; i++) await Promise.resolve()
     treeB2 = renderB2()
@@ -846,6 +862,16 @@ assert.equal(
     assert.equal(answeredB2, false, 'Case B2: stale reply A must NOT mark screen-refreshed approval B as answered')
     assert.equal(findNodes(treeB2, (el) => el.type === ApprovalStatusRowStub).length, 0)
 
+    // Cross-prompt anti-double-click cooldown: clicking B within 350ms of A must be blocked.
+    const btnsB2Early = findNodes(treeB2, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    assert.equal(btnsB2Early.length, 2, 'Case B2: approval B buttons must be visible at 350ms')
+    btnsB2Early[0].props.onClick()
+    assert.equal(replyCallsB2.length, 1, 'Case B2: rapid click on approval B within 350ms must be blocked by 1s cooldown')
+
+    // Advance past 1001ms and through 30s.
+    runnerB2.advance(651)
+    for (let i = 0; i < 4; i++) await Promise.resolve()
+    treeB2 = renderB2()
     for (let t = 0; t < 15; t++) {
       runnerB2.advance(2000)
       for (let i = 0; i < 4; i++) await Promise.resolve()
@@ -858,7 +884,7 @@ assert.equal(
 
     const btnsB2B = findNodes(treeB2, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
     btnsB2B[0].props.onClick()
-    assert.equal(replyCallsB2.length, 2, 'Case B2: approval B remains clickable and sends its own reply')
+    assert.equal(replyCallsB2.length, 2, 'Case B2: approval B remains clickable and sends its own reply after cooldown')
     assert.equal(replyCallsB2[1].digest, 'dig-B2-B')
     assert.equal(replyCallsB2[1].instance_id, 'inst-B2-B')
     runnerB2.cleanup()
