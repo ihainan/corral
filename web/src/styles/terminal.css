@@ -2332,25 +2332,34 @@ html.kb-open .convo-dock { padding-bottom: 6px; }
   display: flex; flex-direction: column; gap: 6px; padding: 2px 0;
 }
 .convo-thinking-loading-bar {
+  position: relative;
+  overflow: hidden;
   display: block; height: 10px; border-radius: 999px;
+  background: color-mix(in srgb, var(--term-fg) 8%, transparent);
+}
+.convo-thinking-loading-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
   background: linear-gradient(
     90deg,
-    color-mix(in srgb, var(--term-fg) 8%, transparent) 0%,
-    color-mix(in srgb, var(--term-fg) 16%, transparent) 50%,
-    color-mix(in srgb, var(--term-fg) 8%, transparent) 100%
+    transparent 0%,
+    color-mix(in srgb, var(--term-fg) 10%, transparent) 50%,
+    transparent 100%
   );
-  background-size: 200% 100%;
+  transform: translateX(-100%);
+  will-change: transform;
   animation: convo-thinking-shimmer 1.4s ease-in-out infinite;
 }
 .convo-thinking-loading-bar.is-primary { width: 78%; max-width: 340px; }
 .convo-thinking-loading-bar.is-secondary { width: 52%; max-width: 220px; }
 .convo-thinking-head-loading { color: var(--term-fg-way); font-style: italic; }
 @keyframes convo-thinking-shimmer {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .convo-thinking-loading-bar { animation: none; }
+  .convo-thinking-loading-bar::after { animation: none; opacity: 0; }
 }
 .convo-thinking-notice {
   margin-top: 6px;
@@ -3413,6 +3422,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 /* The agents to go to: beside the thread (wide), over it (narrow, or folded away) */
 .convo-side {
   flex: none; width: 288px; /* (as dragged: its style) */ display: flex; flex-direction: column; overflow: clip; /* (clip: as .agent-pane-view) */
+  contain: style;
   padding: 8px 8px 6px; border-right: 1px solid var(--term-line); background: var(--term-side, var(--term-chrome)); font-family: var(--font-ui);
 }
 /* (Its rows on its own surface: the one read lifted off it, as a card; a
@@ -3424,7 +3434,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 .term-root.dark .convo-side { --term-side: var(--term-bg); --term-row-hover: rgba(255, 255, 255, 0.04); --term-row-current: rgba(255, 255, 255, 0.08); --row-lift: none; }
 /* (+ New agent and Search toolbar stay pinned at the top; only the agent list scrolls.) */
 .convo-side > * { flex-shrink: 0; }
-.convo-side > .convo-list-groups { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 2px 4px 4px 0; margin-right: -8px; }
+.convo-side > .convo-list-groups { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; contain: layout style; padding: 2px 4px 4px 0; margin-right: -8px; }
 .convo-side > .list-toolbar { margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid color-mix(in srgb, var(--term-line) 65%, transparent); }
 /* Its edge, dragged to size it: over the line between, taking no room */
 .convo-side-grip {
@@ -3844,6 +3854,7 @@ button.convo-running-what { padding: 0; border: 0; background: none; font: inher
 }
 .convo-list-row {
   display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--r);
+  contain: layout style;
   background: none; color: var(--term-fg); font: inherit; text-align: left; cursor: pointer;
 }
 .convo-list-row.is-lost, .convo-list-row.is-reconnecting { opacity: 0.76; }
@@ -7182,6 +7193,29 @@ html.kb-open .convo-runs-pop.is-sheet { padding-bottom: 16px; }
     animation: reduced-pulse 2.4s ease-in-out infinite !important;
   }
   .speech-meter-col { transition: none; }
+}
+
+/* Pause infinite background animations when a terminal/agent tab is inactive
+   (placed after prefers-reduced-motion so reduced-pulse also pauses off-tab). */
+.term-root.inactive .convo-thinking-loading-bar::after,
+.term-root.inactive .convo-list-sdot.is-working,
+.term-root.inactive .agent-icon-dot.is-working,
+.term-root.inactive .convo-subbatch-dot.is-running,
+.term-root.inactive .convo-spin,
+.term-root.inactive .convo-running-spin,
+.term-root.inactive .convo-runbar-dot,
+.term-root.inactive .convo-runbar-pulse,
+.term-root.inactive .composer-blocked-dot.is-pulse,
+.term-root.inactive .convo-state-spin,
+.term-root.inactive .convo-ask-act.reading svg,
+.term-root.inactive .term-status.s-connecting .dot,
+.term-root.inactive .term-status.s-reconnecting .dot,
+.term-root.inactive .speech-dot,
+.term-root.inactive .speech-pulse,
+.term-root.inactive .speech-spin,
+.term-root.inactive .host-reconnect-icon,
+.term-root.inactive .spin {
+  animation-play-state: paused !important;
 }
 
 /* Diff review comments inside Changes view (desktop gutter click + phone/tablet tap-to-comment). */
