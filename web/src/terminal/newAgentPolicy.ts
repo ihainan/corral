@@ -1428,15 +1428,40 @@ export function isUncertainNewAgentError(code: string | undefined): boolean {
   return !DEFINITE_NEW_AGENT_ERROR_CODES.has(code)
 }
 
+const PRE_PANE_CREATE_STAGES = new Set(['create_workspace', 'split_pane', 'create_worktree'])
+
+// Reports whether a server-reported failure stage occurred before herdr
+// returned a pane ID (workspace.create, pane.split, or worktree.create).
+export function isPrePaneCreateStage(stage: unknown): boolean {
+  return typeof stage === 'string' && PRE_PANE_CREATE_STAGES.has(stage)
+}
+
+// Reports whether an uncertain launch error happened before herdr returned a
+// pane ID. Without a pane ID, POST /agents/check cannot reconcile the launch,
+// so the client skips futile polling, discards the dead idempotency key, and
+// offers Retry alongside View agent list instead of a broken Check again button.
+export function isPrePaneUnknownNewAgentError(err?: { code?: string; extra?: Record<string, unknown> }): boolean {
+  if (!err || err.code !== 'unknown' || !err.extra) return false
+  const pane = typeof err.extra.pane === 'string' ? err.extra.pane.trim() : ''
+  if (pane) return false
+  if (err.extra.pane === '') return true
+  if (isPrePaneCreateStage(err.extra.stage)) return true
+  return 'workspace' in err.extra
+}
+
 // Reports whether the client should preserve the original idempotency key so
 // retrying Start/Fork replays or checks the prior attempt. Only uncertain
 // outcomes keep the key; definite failures (pre-pane errors like
 // herdr_unavailable / sftp_timeout, confirmed start_failed with closed bool,
-// or gone) discard the key so the next click starts fresh with a new key.
+// gone, or pre-pane unknown errors where no pane ID exists to reconcile)
+// discard the key so the next click starts fresh with a new key.
 export function shouldPreserveNewAgentKey(err?: { code?: string; extra?: Record<string, unknown> }): boolean {
   if (!err || !err.code) return true
   if (err.code === 'start_failed') {
     return typeof err.extra?.closed !== 'boolean'
+  }
+  if (isPrePaneUnknownNewAgentError(err)) {
+    return false
   }
   return isUncertainNewAgentError(err.code)
 }
@@ -1493,6 +1518,8 @@ export interface UncertainNewAgentRef {
   key: string
   workspace?: string
   pane?: string
+  stage?: string
+  noPane?: boolean
 }
 
 export interface NewAgentCheckResult {

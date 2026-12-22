@@ -7,6 +7,8 @@ import { expectSession, readSessionsNow, renamedHerdr } from './agents'
 import { isPaneOwnershipErrorCode } from './busyCode'
 import {
   buildForkTmuxOpen,
+  isPrePaneCreateStage,
+  isPrePaneUnknownNewAgentError,
   isUncertainNewAgentError,
   reconcileUncertainNewAgent,
   shouldPreserveNewAgentKey,
@@ -185,7 +187,8 @@ export function ForkDialog({
     if (busy) return
     const no = check?.()
     if (no) return setError(no)
-    if (opts?.confirmDuplicate) {
+    const confirmDuplicate = Boolean(opts?.confirmDuplicate || uncertainRec?.noPane)
+    if (confirmDuplicate) {
       keyFor.sig = ''
     }
     setDupConfirmRec(null)
@@ -208,7 +211,7 @@ export function ForkDialog({
       fork: true,
       at: at ?? '',
       ...(rw ? { back: rw.back, at_text: rw.text, clear: rw.clear, at_images: rw.images ?? 0 } : {}),
-      ...(opts?.confirmDuplicate ? { confirm_duplicate: true } : {}),
+      ...(confirmDuplicate ? { confirm_duplicate: true } : {}),
     }
     const reqKey = keyOf(JSON.stringify(body))
     try {
@@ -219,7 +222,8 @@ export function ForkDialog({
         keyFor.sig = ''
         const prevKey = typeof err.extra.key === 'string' ? err.extra.key : ''
         const prevWorkspace = typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
-        const prevPane = typeof err.extra.pane === 'string' ? err.extra.pane : ''
+        const prevPane = typeof err.extra.pane === 'string' ? err.extra.pane.trim() : ''
+        const prevStage = typeof err.extra.stage === 'string' ? err.extra.stage : ''
         setDupConfirmRec({
           sessionId,
           dir,
@@ -227,6 +231,8 @@ export function ForkDialog({
           key: prevKey,
           workspace: prevWorkspace || undefined,
           pane: prevPane || undefined,
+          stage: prevStage || undefined,
+          noPane: !prevPane && isPrePaneCreateStage(prevStage),
         })
         setError('')
         setBusy(false)
@@ -248,7 +254,22 @@ export function ForkDialog({
       }
 
       const errWorkspace = err instanceof ApiError && typeof err.extra.workspace === 'string' ? err.extra.workspace : ''
-      const errPane = err instanceof ApiError && typeof err.extra.pane === 'string' ? err.extra.pane : ''
+      const errPane = err instanceof ApiError && typeof err.extra.pane === 'string' ? err.extra.pane.trim() : ''
+      const errStage = err instanceof ApiError && typeof err.extra.stage === 'string' ? err.extra.stage : ''
+      if (isPrePaneUnknownNewAgentError(err instanceof ApiError ? err : undefined)) {
+        setUncertainRec({
+          sessionId,
+          dir,
+          kind,
+          key: reqKey,
+          workspace: errWorkspace || undefined,
+          stage: errStage || undefined,
+          noPane: true,
+        })
+        setError(t('newAgent.herdrCreateTimeout') + (errWorkspace ? ' ' + t('newAgent.which', { w: errWorkspace }) : ''))
+        setBusy(false)
+        return
+      }
       setCheckingUncertain(true)
       const reconciled = await reconcileUncertainNewAgent({
         maxAttempts: 4,
@@ -331,7 +352,7 @@ export function ForkDialog({
           <div className="new-agent-uncertain-box" role="alert">
             <p>{error || t('newAgent.dupWarn')}</p>
             <div className="new-agent-uncertain-acts">
-              {dupConfirmRec.key && (
+              {dupConfirmRec.key && !dupConfirmRec.noPane && (
                 <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(dupConfirmRec, true)}>
                   {t('newAgent.checkAgain')}
                 </button>
@@ -355,12 +376,25 @@ export function ForkDialog({
             <div className="new-agent-uncertain-box" role="alert">
               <p>{error}</p>
               <div className="new-agent-uncertain-acts">
-                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(uncertainRec)}>
-                  {t('newAgent.checkAgain')}
-                </button>
-                <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={viewList}>
-                  {t('newAgent.viewList')}
-                </button>
+                {uncertainRec.noPane ? (
+                  <>
+                    <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void startFork({ confirmDuplicate: true })}>
+                      {t('common.retry')}
+                    </button>
+                    <button type="button" className="btn btn-sm" disabled={busy} onClick={viewList}>
+                      {t('newAgent.viewList')}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void recheckUncertain(uncertainRec)}>
+                      {t('newAgent.checkAgain')}
+                    </button>
+                    <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={viewList}>
+                      {t('newAgent.viewList')}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           ) : (

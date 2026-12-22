@@ -10,6 +10,8 @@ const { outputText: policyJs } = ts.transpileModule(policySrc, {
 })
 const {
   buildForkTmuxOpen,
+  isPrePaneCreateStage,
+  isPrePaneUnknownNewAgentError,
   isUncertainNewAgentError,
   reconcileUncertainNewAgent,
   resolveCodexForkToasts,
@@ -67,6 +69,56 @@ assert.equal(shouldPreserveNewAgentKey({ code: 'gone' }), false, '410 gone disca
 assert.equal(shouldPreserveNewAgentKey({ code: 'start_failed', extra: { closed: true } }), false, 'start_failed closed=true discards key')
 assert.equal(shouldPreserveNewAgentKey({ code: 'start_failed', extra: { closed: false } }), false, 'start_failed closed=false (confirmed not running) discards key')
 assert.equal(shouldPreserveNewAgentKey({ code: 'bad_folder' }), false, 'bad_folder discards key')
+
+// 1b-2. Pre-pane unknown errors (pane == "" from create_workspace / split_pane / create_worktree)
+//       are non-reconcilable and must discard the dead idempotency key, whereas start_agent
+//       with a known pane ID preserves the key and Check again flow.
+assert.equal(isPrePaneCreateStage('create_workspace'), true)
+assert.equal(isPrePaneCreateStage('split_pane'), true)
+assert.equal(isPrePaneCreateStage('create_worktree'), true)
+assert.equal(isPrePaneCreateStage('start_agent'), false)
+assert.equal(isPrePaneCreateStage(undefined), false)
+
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: '', pane: '', stage: 'create_workspace' } }),
+  true,
+  'create_workspace 502 with empty pane is non-reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: '', pane: '', stage: 'split_pane' } }),
+  true,
+  'split_pane 502 with empty pane is non-reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: '', pane: '', stage: 'create_worktree' } }),
+  true,
+  'create_worktree 502 with empty pane is non-reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: '' } }),
+  true,
+  'legacy server 502 unknown with workspace only and no pane is non-reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown', extra: { workspace: 'w9', pane: 'w9:p1', stage: 'start_agent' } }),
+  false,
+  'start_agent 502 with known pane remains reconcilable',
+)
+assert.equal(
+  isPrePaneUnknownNewAgentError({ code: 'unknown' }),
+  false,
+  'bare unknown without extra stays reconcilable',
+)
+assert.equal(
+  shouldPreserveNewAgentKey({ code: 'unknown', extra: { workspace: '', pane: '', stage: 'create_workspace' } }),
+  false,
+  'pre-pane unknown must discard key so retry sends a fresh request',
+)
+assert.equal(
+  shouldPreserveNewAgentKey({ code: 'unknown', extra: { workspace: 'w9', pane: 'w9:p1', stage: 'start_agent' } }),
+  true,
+  'post-pane unknown must preserve key for Check again reconciliation',
+)
 
 // 1c. Tmux fork open payload: normal fork omits session_id (no extra display-message SSH probe);
 //     reconciled/uncertain path includes session_id for verification.
@@ -321,6 +373,7 @@ for (const key of [
   'newAgent.checking',
   'newAgent.viewList',
   'newAgent.checkAgain',
+  'newAgent.herdrCreateTimeout',
   'newAgent.dupWarn',
   'newAgent.startAnyway',
   'newAgent.paneGone',
@@ -330,6 +383,11 @@ for (const key of [
   const matches = i18nSrc.match(new RegExp(`'${key.replace(/\./g, '\\.')}':`, 'g'))
   assert.equal(matches?.length, 2, `i18n key ${key} must exist in both zh-CN and en`)
 }
+assert.match(dialogSrc, /isPrePaneUnknownNewAgentError\(/, 'NewAgentDialog must detect pre-pane unknown errors without polling /agents/check')
+assert.match(dialogSrc, /uncertainRec\.noPane/, 'NewAgentDialog must offer Retry instead of Check again when no pane ID exists')
+assert.match(dialogSrc, /t\('common\.retry'\)/, 'NewAgentDialog must render Retry button for pre-pane timeout')
+assert.match(agentOpsSrc, /isPrePaneUnknownNewAgentError\(/, 'ForkDialog must detect pre-pane unknown errors without polling /agents/check')
+assert.match(agentOpsSrc, /uncertainRec\.noPane/, 'ForkDialog must offer Retry instead of Check again when no pane ID exists')
 assert.match(dialogSrc, /\/api\/sessions\/\$\{.*\}\/agents\/check/, 'NewAgentDialog must reconcile via /agents/check')
 assert.match(dialogSrc, /newAgent\.viewList/, 'NewAgentDialog must provide an entry to view the agent list')
 assert.match(dialogSrc, /newAgent\.dupWarn/, 'NewAgentDialog must warn before duplicate start')

@@ -1,6 +1,10 @@
 package web
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ihainan/corral/internal/herdr"
+	"github.com/ihainan/corral/internal/store"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -1763,4 +1768,229 @@ func TestAgentsNewAgyFlagsAndTmuxWorktree(t *testing.T) {
 	if !strings.Contains(cmdWrapper[lfIdx:], "branch -D") {
 		t.Errorf("P2-7: wrapper launchfail path must delete newly created branch")
 	}
+}
+
+type lockedLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestNewAgentPrePaneTimeoutNoReplayDeadlockAndObservability(t *testing.T) {
+	origStep := newAgentConfirmStep
+	origTTL := newAgentUncertainTTL
+	newAgentConfirmStep = 15 * time.Millisecond
+	t.Cleanup(func() {
+		newAgentConfirmStep = origStep
+		newAgentUncertainTTL = origTTL
+	})
+
+	t.Run("workspace.create 502 reports stage+empty pane, logs warn+audit, never replays 502, and allows retry", func(t *testing.T) {
+		h := newHarness(t)
+		var logBuf lockedLogBuf
+		h.srv.log = slog.New(slog.NewJSONHandler(&logBuf, nil))
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		projDir := t.TempDir()
+
+		hd.mu.Lock()
+		hd.dropCreate = true
+		hd.mu.Unlock()
+
+		var startCalls atomic.Int32
+		sessID := herdrExecEnv(t, h, adm, hd, projDir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "herdr agent start") {
+				startCalls.Add(1)
+				hd.setSnapshot(nil, []any{
+					map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "codex", "agent_status": "idle", "cwd": projDir},
+				})
+				return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+			}
+			return nil
+		})
+
+		// 1. First launch fails during workspace.create -> 502 unknown with stage="create_workspace" & pane="".
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "prepane-timeout-0001",
+		})
+		mustStatus(t, r1, http.StatusBadGateway, "dropped workspace.create returns 502 unknown")
+		b1 := r1.json()
+		if b1["error"] != "unknown" {
+			t.Fatalf("got error=%v, want unknown", b1["error"])
+		}
+		ex1, _ := b1["extra"].(map[string]any)
+		if ex1["stage"] != "create_workspace" || ex1["pane"] != "" {
+			t.Fatalf("got extra=%+v, want stage=create_workspace and pane=\"\"", ex1)
+		}
+		if _, hasWS := ex1["workspace"]; !hasWS {
+			t.Fatalf("expected extra.workspace for backwards compatibility, got %+v", ex1)
+		}
+
+		// Structured warn log recorded with session, mux, kind, stage, elapsed_ms, err.
+		logText := logBuf.String()
+		for _, want := range []string{`"msg":"new agent launch failed"`, `"mux":"herdr"`, `"kind":"codex"`, `"stage":"create_workspace"`, `"elapsed_ms":`} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("warn log missing %s; got:\n%s", want, logText)
+			}
+		}
+
+		// Audit log recorded outcome="failed" and stage="create_workspace".
+		audits, err := h.store.ListAudit(context.Background(), store.AuditQuery{Limit: 20})
+		if err != nil {
+			t.Fatalf("ListAudit: %v", err)
+		}
+		var foundAudit bool
+		for _, entry := range audits {
+			if entry.Action != "agents.new" {
+				continue
+			}
+			var detail map[string]any
+			if json.Unmarshal(entry.Detail, &detail) == nil && detail["outcome"] == "failed" && detail["stage"] == "create_workspace" {
+				foundAudit = true
+				break
+			}
+		}
+		if !foundAudit {
+			t.Fatalf("expected agents.new audit entry with outcome=failed and stage=create_workspace, got %+v", audits)
+		}
+
+		// 2. Retrying with the SAME key while uncertain TTL is active and confirm_duplicate=false
+		//    must NOT replay cached 502; it falls through to 409 recent_uncertain with stage="create_workspace".
+		r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "prepane-timeout-0001",
+		})
+		mustStatus(t, r2, http.StatusConflict, "same-key retry within TTL must return 409 recent_uncertain instead of cached 502")
+		b2 := r2.json()
+		if b2["error"] != "recent_uncertain" {
+			t.Fatalf("got %+v, want recent_uncertain", b2)
+		}
+		ex2, _ := b2["extra"].(map[string]any)
+		if ex2["stage"] != "create_workspace" {
+			t.Fatalf("expected recent_uncertain extra.stage=create_workspace, got %+v", ex2)
+		}
+		if _, hasPane := ex2["pane"]; hasPane {
+			t.Fatalf("expected recent_uncertain extra.pane omitted when empty, got %+v", ex2)
+		}
+
+		// 3. Restoring herdr and retrying with confirm_duplicate=true (even with the SAME key!)
+		//    executes a fresh launch and succeeds.
+		hd.mu.Lock()
+		hd.dropCreate = false
+		hd.mu.Unlock()
+		r3 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":               projDir,
+			"kind":              "codex",
+			"key":               "prepane-timeout-0001",
+			"confirm_duplicate": true,
+		})
+		mustStatus(t, r3, http.StatusOK, "confirm_duplicate=true with same key executes fresh launch")
+		if r3.json()["pane"] != "w9:p1" || startCalls.Load() != 1 {
+			t.Fatalf("got body=%+v startCalls=%d, want pane=w9:p1 startCalls=1", r3.json(), startCalls.Load())
+		}
+	})
+
+	t.Run("same-key retry after uncertain TTL expires executes fresh launch without 10m 502 replay", func(t *testing.T) {
+		newAgentUncertainTTL = 40 * time.Millisecond
+		h := newHarness(t)
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		projDir := t.TempDir()
+
+		hd.mu.Lock()
+		hd.dropCreate = true
+		hd.mu.Unlock()
+
+		sessID := herdrExecEnv(t, h, adm, hd, projDir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "herdr agent start") {
+				hd.setSnapshot(nil, []any{
+					map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "codex", "agent_status": "idle", "cwd": projDir},
+				})
+				return sshExecReply(`{"result":{"ok":true}}`+"\n", 0)
+			}
+			return nil
+		})
+
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "prepane-ttl-0001",
+		})
+		mustStatus(t, r1, http.StatusBadGateway, "initial create timeout returns 502")
+
+		hd.mu.Lock()
+		hd.dropCreate = false
+		hd.mu.Unlock()
+		time.Sleep(60 * time.Millisecond)
+
+		r2 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "prepane-ttl-0001",
+		})
+		mustStatus(t, r2, http.StatusOK, "same-key retry after TTL expires executes fresh launch")
+		if r2.json()["pane"] != "w9:p1" {
+			t.Fatalf("got %+v, want pane=w9:p1", r2.json())
+		}
+	})
+
+	t.Run("start_agent 502 includes pane and stage=start_agent and preserves /agents/check reconciliation", func(t *testing.T) {
+		newAgentUncertainTTL = origTTL
+		h := newHarness(t)
+		var logBuf lockedLogBuf
+		h.srv.log = slog.New(slog.NewJSONHandler(&logBuf, nil))
+		adm := h.admin()
+		hd := newFakeHerdr(t)
+		projDir := t.TempDir()
+
+		sessID := herdrExecEnv(t, h, adm, hd, projDir, func(cmd string) func(ssh.Channel) {
+			if strings.Contains(cmd, "herdr agent start") {
+				hd.setSnapshot([]any{
+					map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "", "cwd": projDir},
+				}, nil)
+				return sshExecReply(`{"error":{"code":"timeout","message":"timed out waiting for agent"}}`+"\n", 1)
+			}
+			return nil
+		})
+
+		r1 := adm.do("POST", "/api/sessions/"+sessID+"/agents", map[string]any{
+			"dir":  projDir,
+			"kind": "codex",
+			"key":  "start-agent-stage-0001",
+		})
+		mustStatus(t, r1, http.StatusBadGateway, "start_agent timeout returns 502 unknown")
+		ex1, _ := r1.json()["extra"].(map[string]any)
+		if ex1["pane"] != "w9:p1" || ex1["stage"] != "start_agent" || ex1["workspace"] != "w9" {
+			t.Fatalf("got extra=%+v, want workspace=w9 pane=w9:p1 stage=start_agent", ex1)
+		}
+		if !strings.Contains(logBuf.String(), `"stage":"start_agent"`) {
+			t.Fatalf("expected warn log with stage=start_agent, got:\n%s", logBuf.String())
+		}
+
+		// Once agent appears in w9:p1, /agents/check still finds it.
+		hd.setSnapshot(nil, []any{
+			map[string]any{"pane_id": "w9:p1", "workspace_id": "w9", "terminal_id": "t9", "agent": "codex", "agent_status": "idle", "cwd": projDir},
+		})
+		chk := adm.do("POST", "/api/sessions/"+sessID+"/agents/check", map[string]any{
+			"key": "start-agent-stage-0001",
+		})
+		mustStatus(t, chk, http.StatusOK, "check finds w9:p1")
+		if chk.json()["status"] != "found" || chk.json()["pane"] != "w9:p1" {
+			t.Fatalf("got %+v, want status=found pane=w9:p1", chk.json())
+		}
+	})
 }

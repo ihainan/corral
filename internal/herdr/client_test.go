@@ -554,3 +554,112 @@ func TestSnapshotDoesNotBackfillColsFromLayouts(t *testing.T) {
 		t.Fatalf("Agents[1].Cols = %d, want explicit 77 preserved", snap.Agents[1].Cols)
 	}
 }
+
+func TestCreateAndSplitUseExtendedTimeout(t *testing.T) {
+	if createCallTimeout != 30*time.Second {
+		t.Fatalf("default createCallTimeout = %v, want 30s", createCallTimeout)
+	}
+	oldCall, oldCreate := callTimeout, createCallTimeout
+	callTimeout = 60 * time.Millisecond
+	createCallTimeout = 500 * time.Millisecond
+	t.Cleanup(func() {
+		callTimeout = oldCall
+		createCallTimeout = oldCreate
+	})
+
+	const slowReply = 150 * time.Millisecond
+	srv := testutil.StartSSHServer(t, "alice", "alice-pass", t.TempDir())
+	srv.HandleChannel(func(nc ssh.NewChannel) bool {
+		if nc.ChannelType() != streamLocal {
+			return false
+		}
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return true
+		}
+		go ssh.DiscardRequests(reqs)
+		go func() {
+			defer ch.Close()
+			line, err := bufio.NewReader(ch).ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     string `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			time.Sleep(slowReply)
+			switch req.Method {
+			case "workspace.create":
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"workspace":{"workspace_id":"w7"},"root_pane":{"pane_id":"w7:p1","terminal_id":"term-7"}}}` + "\n"))
+			case "pane.split":
+				_, _ = ch.Write([]byte(`{"id":"` + req.ID + `","result":{"type":"pane_info","pane":{"pane_id":"w7:p2","workspace_id":"w7","terminal_id":"term-8"}}}` + "\n"))
+			}
+		}()
+		return true
+	})
+
+	c := dialTest(t, srv)
+	ctx := context.Background()
+
+	// CreateWorkspaceWithEnv succeeds past callTimeout (60ms) within createCallTimeout (500ms).
+	cl1, err := Dial(ctx, c, "/run/herdr-slow.sock")
+	if err != nil {
+		t.Fatalf("Dial 1: %v", err)
+	}
+	ws, pane, termID, err := cl1.CreateWorkspaceWithEnv(ctx, "/tmp", "slow", nil)
+	cl1.Close()
+	if err != nil || ws != "w7" || pane != "w7:p1" || termID != "term-7" {
+		t.Fatalf("CreateWorkspaceWithEnv slow: ws=%q pane=%q term=%q err=%v", ws, pane, termID, err)
+	}
+
+	// CreateWorkspace (delegates to CreateWorkspaceWithEnv) also succeeds past callTimeout.
+	cl2, err := Dial(ctx, c, "/run/herdr-slow.sock")
+	if err != nil {
+		t.Fatalf("Dial 2: %v", err)
+	}
+	ws2, pane2, err := cl2.CreateWorkspace(ctx, "/tmp", "slow2")
+	cl2.Close()
+	if err != nil || ws2 != "w7" || pane2 != "w7:p1" {
+		t.Fatalf("CreateWorkspace slow: ws=%q pane=%q err=%v", ws2, pane2, err)
+	}
+
+	// SplitPaneWithEnv succeeds past callTimeout within createCallTimeout.
+	cl3, err := Dial(ctx, c, "/run/herdr-slow.sock")
+	if err != nil {
+		t.Fatalf("Dial 3: %v", err)
+	}
+	sws, spane, sterm, err := cl3.SplitPaneWithEnv(ctx, "w7:p1", "right", "/tmp", nil)
+	cl3.Close()
+	if err != nil || sws != "w7" || spane != "w7:p2" || sterm != "term-8" {
+		t.Fatalf("SplitPaneWithEnv slow: ws=%q pane=%q term=%q err=%v", sws, spane, sterm, err)
+	}
+
+	// Shorter caller ctx deadline must still bound both CreateWorkspaceWithEnv and SplitPaneWithEnv.
+	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	cl4, err := Dial(ctx, c, "/run/herdr-slow.sock")
+	if err != nil {
+		t.Fatalf("Dial 4: %v", err)
+	}
+	if _, _, _, err := cl4.CreateWorkspaceWithEnv(shortCtx, "/tmp", "short", nil); !errors.Is(err, context.DeadlineExceeded) {
+		cl4.Close()
+		t.Fatalf("CreateWorkspaceWithEnv with shorter ctx: err=%v, want DeadlineExceeded", err)
+	}
+	cl4.Close()
+
+	shortCtx2, cancel2 := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel2()
+	cl5, err := Dial(ctx, c, "/run/herdr-slow.sock")
+	if err != nil {
+		t.Fatalf("Dial 5: %v", err)
+	}
+	if _, _, _, err := cl5.SplitPaneWithEnv(shortCtx2, "w7:p1", "right", "/tmp", nil); !errors.Is(err, context.DeadlineExceeded) {
+		cl5.Close()
+		t.Fatalf("SplitPaneWithEnv with shorter ctx: err=%v, want DeadlineExceeded", err)
+	}
+	cl5.Close()
+}
