@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -3994,4 +3995,210 @@ func TestAgyClassfixV4CollapsedAndInlineFoldUp(t *testing.T) {
 	if len(cmd) >= 118784 {
 		t.Fatalf("afree: convoGatedCommand exceeded 116 KiB budget: %d", len(cmd))
 	}
+}
+
+// TestAgyClassfixV4PostPasteBlankFrameRetrySSH verifies that the SSH convoGated
+// script retries transiently blank mid-redraw post-paste screens (exit 0 + Enter
+// when "> hello" appears on retry) and refuses persistent blank screens with
+// exit 5 + 0 Enter keys.
+func TestAgyClassfixV4PostPasteBlankFrameRetrySSH(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only /proc test")
+	}
+	for _, bin := range []string{"sh", "python3", "awk", "sha256sum"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip("missing " + bin)
+		}
+	}
+
+	home := t.TempDir()
+	paneID := "w1:p9"
+	sockPath := filepath.Join(home, "fake.sock")
+	agySID := "77777777-7777-4777-8777-777777777777"
+	presDir := filepath.Join(home, ".gemini", "antigravity-cli", "presence")
+	if err := os.MkdirAll(presDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(presDir, agySID+".lock")
+	if err := os.WriteFile(lockPath, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a dummy process named "agy" in its own PTY holding presence/<sid>.lock.
+	child := exec.Command("python3", "-c", `
+import ctypes, fcntl, os, pty, signal, sys, termios, time
+m, s = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    os.dup2(s, 0); os.dup2(s, 1); os.dup2(s, 2)
+    os.close(m); os.close(s)
+    libc = ctypes.CDLL("libc.so.6")
+    libc.prctl(15, b"agy\x00", 0, 0, 0)
+    lock_fd = os.open(sys.argv[1], os.O_RDONLY)
+    os.write(3, f"{os.getpid()}\n".encode())
+    os.close(3)
+    while True:
+        time.sleep(10)
+os.close(s)
+signal.signal(signal.SIGTERM, lambda *_: (os.kill(pid, signal.SIGTERM), sys.exit(0)))
+while True:
+    time.sleep(10)
+`, lockPath)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.ExtraFiles = []*os.File{pw}
+	child.Env = append(os.Environ(), "HERDR_PANE_ID="+paneID, "HERDR_SOCKET_PATH="+sockPath, "HOME="+home)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	buf := make([]byte, 32)
+	n, err := pr.Read(buf)
+	pr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidInt, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pidInt, syscall.SIGKILL) })
+	statBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pidInt))
+	if err != nil {
+		t.Skip("no /proc")
+	}
+	rest := strings.Fields(string(statBytes)[strings.LastIndex(string(statBytes), ") ")+2:])
+	start, err := strconv.ParseInt(rest[19], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r40 := strings.Repeat("─", 40)
+	idleEmpty := r40 + "\n> \n" + r40 + "\n? for shortcuts   auto · Gemini\n"
+	pastedScr := r40 + "\n> hello\n" + r40 + "\n? for shortcuts   auto · Gemini\n"
+	idleDig, ok := agyBoxDigestWithCols([]byte(idleEmpty), 40)
+	if !ok {
+		t.Fatal("failed to compute idleDig")
+	}
+
+	shimDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(shimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(home, "herdr_state")
+	keysLog := filepath.Join(home, "herdr_keys.log")
+	idleFile := filepath.Join(home, "idle.scr")
+	pastedFile := filepath.Join(home, "pasted.scr")
+	if err := os.WriteFile(idleFile, []byte(idleEmpty), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pastedFile, []byte(pastedScr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake herdr CLI driven by FAKE_MODE ("transient" | "persistent"):
+	// - Before send-text: returns idleEmpty.
+	// - After send-text:
+	//   * "transient": first capture returns "" (both recent and visible), subsequent captures return pastedScr.
+	//   * "persistent": every capture returns "".
+	herdrShim := fmt.Sprintf(`#!/bin/sh
+state=%q
+keyslog=%q
+idle=%q
+pasted=%q
+sub=$2
+case "$sub" in
+  layout)
+    printf '{"type":"pane_layout","layout":{"panes":[{"pane_id":"%s","focused":true,"rect":{"x":0,"y":0,"width":40,"height":24}}]}}\n'
+    exit 0 ;;
+  process-info)
+    exit 1 ;;
+  get)
+    printf '{"pane":{"pane_id":"%s","cols":40}}\n'
+    exit 0 ;;
+  send-text)
+    printf 'post0\n' >"$state"
+    exit 0 ;;
+  send-keys)
+    shift 3
+    printf '%%s\n' "$*" >>"$keyslog"
+    exit 0 ;;
+  read)
+    src=visible
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--source" ]; then src=$2; fi
+      shift
+    done
+    st=$(cat "$state" 2>/dev/null)
+    case "$st" in
+      post0)
+        if [ "$FAKE_MODE" = "transient" ] && [ "$src" = "visible" ]; then
+          printf 'post1\n' >"$state"
+        fi
+        exit 0 ;;
+      post1)
+        cat "$pasted"
+        exit 0 ;;
+      *)
+        cat "$idle"
+        exit 0 ;;
+    esac ;;
+esac
+exit 0
+`, stateFile, keysLog, idleFile, pastedFile, paneID, paneID)
+	if err := os.WriteFile(filepath.Join(shimDir, "herdr"), []byte(herdrShim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origSysRunBase := convoSystemRunBase
+	convoSystemRunBase = filepath.Join(home, "no-sys-run")
+	t.Cleanup(func() { convoSystemRunBase = origSysRunBase })
+
+	runSSH := func(mode string) (int, string) {
+		_ = os.Remove(stateFile)
+		_ = os.Remove(keysLog)
+		cmdStr := convoGated("afree:"+idleDig, "herdr", "", paneID, sockPath, int64(pidInt), start, agySID, "5", nil, 0)
+		c := exec.Command("sh", "-c", cmdStr)
+		c.Env = append(os.Environ(),
+			"HOME="+home,
+			"PATH="+shimDir+":"+os.Getenv("PATH"),
+			"XDG_RUNTIME_DIR="+home,
+			"FAKE_MODE="+mode,
+		)
+		c.Stdin = strings.NewReader("hello")
+		_, err := c.Output()
+		exitCode := 0
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				exitCode = ee.ExitCode()
+			} else {
+				t.Fatalf("ssh script err (%s): %v", mode, err)
+			}
+		}
+		kb, _ := os.ReadFile(keysLog)
+		return exitCode, strings.TrimSpace(string(kb))
+	}
+
+	t.Run("transient_blank_then_draft_succeeds", func(t *testing.T) {
+		code, keys := runSSH("transient")
+		if code != 0 || keys != "enter" {
+			t.Fatalf("SSH transient blank frame = (exit=%d, keys=%q), want exit 0 + enter", code, keys)
+		}
+	})
+
+	t.Run("persistent_blank_refuses_exit_5_no_enter", func(t *testing.T) {
+		code, keys := runSSH("persistent")
+		if code != 5 || keys != "" {
+			t.Fatalf("SSH persistent blank frame = (exit=%d, keys=%q), want exit 5 + empty keys", code, keys)
+		}
+	})
 }

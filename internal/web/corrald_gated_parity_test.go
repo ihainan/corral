@@ -44,10 +44,38 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 )
+
+func writeAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
 
 func isParentGone(pid int, wantStart string) bool {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
@@ -165,12 +193,15 @@ func main() {
 		sessPath = filepath.Join(cfg, "sessions", strconv.Itoa(os.Getpid())+".json")
 	}
 
-	_ = os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	_ = writeAtomic(pidPath, []byte(strconv.Itoa(os.Getpid())))
 
+	var refreshMu sync.Mutex
 	var lastScreen, lastTitle []byte
 	var flickerN int
 	flickerPath := filepath.Join(stateDir, "flicker")
 	refresh := func() {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
 		sc, _ := os.ReadFile(screenPath)
 		ti, _ := os.ReadFile(titlePath)
 		if _, ferr := os.Stat(flickerPath); ferr == nil {
@@ -184,7 +215,7 @@ func main() {
 		}
 	}
 	refresh()
-	_ = os.WriteFile(readyPath, []byte("ok"), 0o600)
+	_ = writeAtomic(readyPath, []byte("ok"))
 
 	go func() {
 		for {
@@ -222,18 +253,25 @@ func main() {
 						_ = os.Remove(statusPath)
 					}
 					genBefore, _ := os.ReadFile(genPath)
-					go func(nextScreen []byte, d int, st []byte, applySt bool, wantGen []byte) {
-						if d > 0 {
+					if delayMs > 0 {
+						go func(nextScreen []byte, d int, st []byte, applySt bool, wantGen []byte) {
 							time.Sleep(time.Duration(d) * time.Millisecond)
+							if curGen, _ := os.ReadFile(genPath); !bytes.Equal(curGen, wantGen) {
+								return
+							}
+							if applySt && sessPath != "" {
+								_ = writeAtomic(sessPath, st)
+							}
+							_ = writeAtomic(screenPath, nextScreen)
+							refresh()
+						}(b, delayMs, statusBytes, hasStatus == nil, genBefore)
+					} else {
+						if hasStatus == nil && sessPath != "" {
+							_ = writeAtomic(sessPath, statusBytes)
 						}
-						if curGen, _ := os.ReadFile(genPath); !bytes.Equal(curGen, wantGen) {
-							return
-						}
-						if applySt && sessPath != "" {
-							_ = os.WriteFile(sessPath, st, 0o600)
-						}
-						_ = os.WriteFile(screenPath, nextScreen, 0o600)
-					}(b, delayMs, statusBytes, hasStatus == nil, genBefore)
+						_ = writeAtomic(screenPath, b)
+						refresh()
+					}
 				}
 				acc = nil
 			}
@@ -261,15 +299,17 @@ func main() {
 								return
 							}
 							if applySt && sessPath != "" {
-								_ = os.WriteFile(sessPath, st, 0o600)
+								_ = writeAtomic(sessPath, st)
 							}
-							_ = os.WriteFile(screenPath, nextScreen, 0o600)
+							_ = writeAtomic(screenPath, nextScreen)
+							refresh()
 						}(b, delayMs, statusBytes, hasStatus == nil, genBefore)
 					} else {
 						if hasStatus == nil && sessPath != "" {
-							_ = os.WriteFile(sessPath, statusBytes, 0o600)
+							_ = writeAtomic(sessPath, statusBytes)
 						}
-						_ = os.WriteFile(screenPath, b, 0o600)
+						_ = writeAtomic(screenPath, b)
+						refresh()
 					}
 				}
 			}
@@ -281,11 +321,12 @@ func main() {
 					onEnter2 := filepath.Join(stateDir, "on_enter2.screen")
 					if b2, rerr2 := os.ReadFile(onEnter2); rerr2 == nil {
 						_ = os.Remove(onEnter2)
-						_ = os.WriteFile(onEnter, b2, 0o600)
+						_ = writeAtomic(onEnter, b2)
 					} else {
 						_ = os.Remove(onEnter)
 					}
-					_ = os.WriteFile(screenPath, b, 0o600)
+					_ = writeAtomic(screenPath, b)
+					refresh()
 				}
 			}
 		}
@@ -560,11 +601,38 @@ func startIsolatedTmuxAgent(t *testing.T, agentComm, claudeCfgSubdir string, ext
 	}
 }
 
+func writeAtomicTestFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
 func (h *isolatedTmuxHarness) setClaudeSession(sid, status, waitingFor string) {
 	h.t.Helper()
 	body := fmt.Sprintf(`{"pid":%d,"sessionId":%q,"procStart":"%d","status":%q,"waitingFor":%q}`,
 		h.agentPID, sid, h.agentStart, status, waitingFor)
-	if err := os.WriteFile(h.sessFile, []byte(body), 0o600); err != nil {
+	if err := writeAtomicTestFile(h.sessFile, []byte(body)); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -572,7 +640,7 @@ func (h *isolatedTmuxHarness) setClaudeSession(sid, status, waitingFor string) {
 func (h *isolatedTmuxHarness) setScreen(screen, title string) {
 	h.t.Helper()
 	h.screenGen++
-	_ = os.WriteFile(filepath.Join(h.stateDir, "gen"), []byte(strconv.Itoa(h.screenGen)), 0o600)
+	_ = writeAtomicTestFile(filepath.Join(h.stateDir, "gen"), []byte(strconv.Itoa(h.screenGen)))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_paste.screen"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_paste.delay_ms"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_paste.status_json"))
@@ -581,8 +649,8 @@ func (h *isolatedTmuxHarness) setScreen(screen, title string) {
 	_ = os.Remove(filepath.Join(h.stateDir, "on_esc.status_json"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_enter.screen"))
 	_ = os.Remove(filepath.Join(h.stateDir, "on_enter2.screen"))
-	_ = os.WriteFile(filepath.Join(h.stateDir, "screen.txt"), []byte(screen), 0o600)
-	_ = os.WriteFile(filepath.Join(h.stateDir, "title.txt"), []byte(title), 0o600)
+	_ = writeAtomicTestFile(filepath.Join(h.stateDir, "screen.txt"), []byte(screen))
+	_ = writeAtomicTestFile(filepath.Join(h.stateDir, "title.txt"), []byte(title))
 	// Wait for the tmux pane to reflect the updated frame and title. A fixed 60ms
 	// sleep was not enough on the loaded build server (gate alma3g3: the next
 	// capture still showed the previous frame, so ocBoxDigest failed), so poll
@@ -1255,14 +1323,14 @@ func TestConvoGatedTmuxParityCodexOpenCodeAgy(t *testing.T) {
 	}
 	ag.assertParity("agy_afree_immediate_0", func() {
 		ag.setScreen(agyEmpty, "")
-		_ = os.WriteFile(filepath.Join(ag.stateDir, "on_paste.screen"), []byte(strings.Replace(agyEmpty, "> Ask anything...", "> now", 1)), 0o600)
+		_ = writeAtomicTestFile(filepath.Join(ag.stateDir, "on_paste.screen"), []byte(strings.Replace(agyEmpty, "> Ask anything...", "> now", 1)))
 	}, "afree:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "3!", nil, 0, "now", 0)
 
 	// DingTalk live bug: ActiveItemsModel with "12m11s" between Rule 2 and Rule 3 must match empty box digest and succeed!
 	agyActiveItems := agyRule + "\n> Ask anything...\n" + agyRule + "\n  ● Agent(research: Diff Reviewer) · Gemini 4 Carbon  Running command · 12m11s\n" + agyRule + "\n  auto · Gemini 4 Neon · xhigh\n"
 	ag.assertParity("agy_afree_active_items_0", func() {
 		ag.setScreen(agyActiveItems, "")
-		_ = os.WriteFile(filepath.Join(ag.stateDir, "on_paste.screen"), []byte(strings.Replace(agyActiveItems, "> Ask anything...", "> ok", 1)), 0o600)
+		_ = writeAtomicTestFile(filepath.Join(ag.stateDir, "on_paste.screen"), []byte(strings.Replace(agyActiveItems, "> Ask anything...", "> ok", 1)))
 	}, "afree:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "2", nil, 0, "ok", 0)
 
 	// History separators (60 cols in 100-col pane) without active PromptModel must refuse (exit 9).

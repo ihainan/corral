@@ -6878,16 +6878,19 @@ _agybox_meta() { AGYBOXMETAPIPE; }
 _agy_guard_pipe() { AGYSCREENGUARDPIPE; }
 _agy_qdig_pipe() { AGYQDIGPIPE; }
 _agy_read_box() {
+  _agy_cap_ok=0
   ags= box= agy_chev= agy_lines=2 agy_raw= pcols=0
   if [ "$mode" = tmux ]; then
     check_tmux_pane || exit 22
     ags=$(tcmd capture-pane -p -e -t "$p" 2>/dev/null 9>&-) || return 1
     check_tmux_pane || exit 22
+    _agy_cap_ok=1
     [ -n "$ags" ] || return 1
     pcols=$(tcmd display-message -p -t "$p" '#{pane_width}' 2>/dev/null 9>&-)
     case $pcols in ''|*[!0-9]*) pcols=0 ;; esac
   else
     ags=$(` + herdrTailSh(`"$p"`, true) + `) || return 1
+    _agy_cap_ok=1
     [ -n "$ags" ] || return 1
     ` + herdrPaneColsSh(`"$p"`, "pcols") + `
   fi
@@ -7140,47 +7143,55 @@ gate_enter() {
     fi
   fi
   [ -n "$gate" ] || return 0
+  _agy_pp=0
   if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ]; then
+    _agy_pp=1
     front_or_exit 27
   fi
   waiting
   case $gate in
   free|enter|screen:*)
     case $st in
-    waiting|title-unread)
-      if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ] && [ "$st" = waiting ]; then
+    waiting)
+      if [ "$_agy_pp" = 1 ]; then
         if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
       fi
       exit 5 ;;
+    title-unread)
+      if [ "$_agy_pp" != 1 ] || [ "${_agy_cap_ok:-0}" != 1 ] || [ -n "$ags" ]; then
+        exit 5
+      fi ;;
     esac ;;
   idle) [ "$st" = idle ] || exit 5 ;;
   reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
   # (Antigravity CLI post-paste safety invariants: verify foreground process,
   # live PromptModel box on col-0 ">", and non-empty draft/fold/attachment
-  # before pressing Enter or Alt+M; retry briefly while still pre-paste empty.)
-  if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ]; then
+  # before pressing Enter or Alt+M; retry briefly while still pre-paste empty
+  # or transiently blank mid-redraw.)
+  if [ "$_agy_pp" = 1 ]; then
     _app_ok=0
     if _agy_box_has_draft; then
       _app_ok=1
     fi
     _app_t=0
-    while [ "$_app_ok" = 0 ] && [ "$st" = idle ] && [ "$_app_t" -lt 4 ]; do
+    while [ "$_app_ok" = 0 ] && { [ "$st" = idle ] || { [ "$st" = title-unread ] && [ "${_agy_cap_ok:-0}" = 1 ] && [ -z "$ags" ]; }; } && [ "$_app_t" -lt 4 ]; do
       _app_t=$((_app_t + 1))
       sleep 0.05 2>/dev/null || sleep 1
       front_or_exit 27
       waiting
       case $st in
-      waiting|title-unread)
-        if [ "$st" = waiting ]; then
-          if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
-        fi
+      waiting)
+        if [ "$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)" != waiting ]; then exit 27; fi
         exit 5 ;;
+      title-unread)
+        if [ "${_agy_cap_ok:-0}" != 1 ] || [ -n "$ags" ]; then exit 5; fi ;;
       esac
       if _agy_box_has_draft; then
         _app_ok=1
       fi
     done
+    [ "$st" = title-unread ] && exit 5
     [ "$_app_ok" = 1 ] || exit 27
   fi
   if [ "${_pesc:-0}" = 1 ] && [ "${_phadst:-0}" = 1 ] && [ -z "$st" ]; then

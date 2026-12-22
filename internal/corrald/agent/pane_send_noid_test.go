@@ -945,3 +945,107 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 		})
 	}
 }
+
+// TestPaneSendAgyPostPasteBlankFrameRetry verifies that corrald retries
+// transiently blank mid-redraw post-paste screens (exit 0 + Enter when the
+// draft appears on retry) and fails closed with exit 5 + 0 Enter keys when
+// the screen stays blank across all retries.
+func TestPaneSendAgyPostPasteBlankFrameRetry(t *testing.T) {
+	uid := uint32(os.Getuid())
+	home := t.TempDir()
+	agySID := "66666666-6666-4666-8666-666666666666"
+	procRoot, pid, start := makeFakeAgyProcRoot(t, home, "herdr", "w1:p1", agySID)
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := NewPathValidator(home, uid, procRoot)
+
+	r40 := strings.Repeat("─", 40)
+	idleEmpty := r40 + "\n> \n" + r40 + "\n? for shortcuts   auto · Gemini\n"
+	pastedScr := r40 + "\n> hello\n" + r40 + "\n? for shortcuts   auto · Gemini\n"
+	idleDig, ok := agyBoxDigestWithCols(idleEmpty, 40)
+	if !ok {
+		t.Fatal("failed to compute idleDig")
+	}
+
+	var (
+		curScreen      string
+		postPasteQueue []string
+		sentKeys       []string
+	)
+	sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+		switch method {
+		case "pane.get":
+			return map[string]any{"pane": map[string]any{"cols": 40, "rows": 24}}, nil
+		case "pane.read":
+			scr := curScreen
+			if len(postPasteQueue) > 0 {
+				scr = postPasteQueue[0]
+				if len(postPasteQueue) > 1 {
+					postPasteQueue = postPasteQueue[1:]
+				}
+			}
+			return map[string]any{"read": map[string]any{"text": scr}}, nil
+		case "pane.send_text":
+			return map[string]any{"ok": true}, nil
+		case "pane.send_keys":
+			if raw, ok := params["keys"].([]any); ok {
+				for _, k := range raw {
+					sentKeys = append(sentKeys, fmt.Sprint(k))
+				}
+			}
+			return map[string]any{"ok": true}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	})
+	val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+	ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+	ps.SetRuntimeDirForTest(t.TempDir())
+	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	t.Run("transient_blank_then_draft_succeeds", func(t *testing.T) {
+		curScreen = idleEmpty
+		// Read 1: initial gate check (idleEmpty); Read 2: post-paste blank redraw (""); Read 3: rendered draft.
+		postPasteQueue = []string{idleEmpty, "", pastedScr}
+		sentKeys = nil
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     agySID,
+			LenSpec: "5",
+			Text:    []byte("hello"),
+			Gate:    "afree:" + idleDig,
+		})
+		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "enter" {
+			t.Fatalf("transient blank frame = (exit=%d, reason=%q, keys=%v), want exit 0 + [enter]", res.Exit, res.Reason, sentKeys)
+		}
+	})
+
+	t.Run("persistent_blank_refuses_exit_5_no_enter", func(t *testing.T) {
+		curScreen = idleEmpty
+		// Read 1: initial gate check (idleEmpty); all post-paste reads remain blank ("").
+		postPasteQueue = []string{idleEmpty, ""}
+		sentKeys = nil
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     agySID,
+			LenSpec: "5",
+			Text:    []byte("hello"),
+			Gate:    "afree:" + idleDig,
+		})
+		if res.Exit != 5 || len(sentKeys) != 0 {
+			t.Fatalf("persistent blank frame = (exit=%d, reason=%q, keys=%v), want exit 5 + 0 keys", res.Exit, res.Reason, sentKeys)
+		}
+	})
+}

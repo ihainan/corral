@@ -457,6 +457,7 @@ type gatedRun struct {
 	// Last waiting() result.
 	st          string
 	wf          string
+	agyCapOK    bool
 	agyChev     byte
 	agyLines    int
 	agyCols     int
@@ -1362,11 +1363,13 @@ func (r *gatedRun) waiting() {
 	}
 	if r.pg.agy != "" {
 		r.st, r.wf = "title-unread", ""
+		r.agyCapOK = false
 		r.agyChev, r.agyLines, r.agyCols, r.agyRaw, r.agyBox, r.agyBoxSlice = 0, 2, 0, "", "", nil
 		raw, ok := r.readANSIScreen(true)
 		if !ok {
 			return
 		}
+		r.agyCapOK = true
 		ags := strings.TrimRight(string(raw), "\n")
 		if ags == "" {
 			return
@@ -2315,11 +2318,16 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	}
 	switch {
 	case r.pg.gate == "free" || r.pg.gate == "enter" || strings.HasPrefix(r.pg.gate, "screen:"):
-		if r.st == "waiting" || r.st == "title-unread" {
-			if isAgyPostPaste && r.st == "waiting" && agyStopGateState(r.agyRaw, r.agyCols) != "waiting" {
+		if r.st == "waiting" {
+			if isAgyPostPaste && agyStopGateState(r.agyRaw, r.agyCols) != "waiting" {
 				return exitCheckFailedTyped, false
 			}
 			return 5, false
+		}
+		if r.st == "title-unread" {
+			if !(isAgyPostPaste && r.agyCapOK && r.agyRaw == "") {
+				return 5, false
+			}
 		}
 	case r.pg.gate == "idle":
 		if r.st != "idle" {
@@ -2334,10 +2342,11 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	// Alt+M after pasting, verify only the hard safety invariants (foreground
 	// process unchanged, live PromptModel box on col-0 ">", and non-empty
 	// draft/fold/attachment content — retrying briefly while the box still
-	// matches the pre-paste empty digest). Never reverse-render wantText.
+	// matches the pre-paste empty digest or the screen is transiently blank
+	// mid-redraw). Never reverse-render wantText.
 	if isAgyPostPaste {
 		matched := len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteHasDraft(r.agyBoxSlice)
-		for tries := 0; !matched && r.st == "idle" && tries < 4; tries++ {
+		for tries := 0; !matched && (r.st == "idle" || (r.st == "title-unread" && r.agyCapOK && r.agyRaw == "")) && tries < 4; tries++ {
 			if !r.sleep(gatedPastePause) {
 				return exitCheckFailedTyped, false
 			}
@@ -2354,13 +2363,19 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 			if r.checkFailed {
 				return exitCheckFailedTyped, false
 			}
-			if r.st == "waiting" || r.st == "title-unread" {
-				if r.st == "waiting" && agyStopGateState(r.agyRaw, r.agyCols) != "waiting" {
+			if r.st == "waiting" {
+				if agyStopGateState(r.agyRaw, r.agyCols) != "waiting" {
 					return exitCheckFailedTyped, false
 				}
 				return 5, false
 			}
+			if r.st == "title-unread" && !(r.agyCapOK && r.agyRaw == "") {
+				return 5, false
+			}
 			matched = len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteHasDraft(r.agyBoxSlice)
+		}
+		if r.st == "title-unread" {
+			return 5, false
 		}
 		if !matched {
 			return exitCheckFailedTyped, false
