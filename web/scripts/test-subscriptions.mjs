@@ -2286,15 +2286,19 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     }
   }
 
-  // P1-3 regression: window focus / visibilitychange checkFresh must use ctlRef.current?.trigger({ source: 'poll' })
-  // so an HTTP 429 Retry-After: 60 backoff window in real LoadRetryController is strictly respected across repeated focuses.
+  // P1-3 regression: window focus / visibilitychange / online must strictly respect
+  // HTTP 429 Retry-After: 60 backoff in real LoadRetryController for both
+  // hasData()===true (refreshRetrying) and hasData()===false (autoRetrying),
+  // re-arming the timer for the remaining window and firing only at the 60s mark.
   {
     const realDateNow = Date.now
     const realSetTimeout = globalThis.setTimeout
     const realClearTimeout = globalThis.clearTimeout
+    const realDoc = globalThis.document
     let fakeNow = 1_700_000_000_000
     const scheduledTimers = new Map()
     let nextTimerId = 1
+    const docListeners = new Map()
 
     const bootRetryUrl = loadTsMod('../src/bootRetry.ts')
     const realLoadRetryUrl = loadTsMod('../src/loadRetry.ts', { "'./bootRetry'": `'${bootRetryUrl}'` })
@@ -2330,14 +2334,60 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
     globalThis.clearTimeout = (id) => {
       scheduledTimers.delete(id)
     }
+    globalThis.document = {
+      documentElement: { lang: 'zh-CN' },
+      hidden: false,
+      addEventListener(type, fn) {
+        let set = docListeners.get(type)
+        if (!set) {
+          set = new Set()
+          docListeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn)
+      },
+      dispatchEvent(ev) {
+        const set = docListeners.get(ev?.type)
+        if (set) for (const fn of [...set]) fn(ev)
+        return true
+      },
+    }
 
     const flushMicrotasks = async () => {
       for (let i = 0; i < 8; i++) await Promise.resolve()
     }
+    const advanceTimers = async (ms) => {
+      const target = fakeNow + ms
+      while (true) {
+        let nextId = null
+        let nextAt = Infinity
+        for (const [id, entry] of scheduledTimers) {
+          if (entry.at <= target && entry.at < nextAt) {
+            nextAt = entry.at
+            nextId = id
+          }
+        }
+        if (nextId === null) break
+        const entry = scheduledTimers.get(nextId)
+        scheduledTimers.delete(nextId)
+        fakeNow = entry.at
+        entry.fn()
+        await flushMicrotasks()
+      }
+      fakeNow = target
+    }
 
     const cleanups = []
     try {
+      // Sub-case A: hasData() === true -> focus triggers 429 Retry-After: 60 ->
+      // hide/show visibilitychange, online, and repeated focus at +1s..+59s must NOT
+      // fire early; remaining timer fires at exactly +60s.
       winListeners.clear()
+      docListeners.clear()
+      scheduledTimers.clear()
+      globalThis.document.hidden = false
       let getCount = 0
       const card = makeItem('claude', 'p13-claude', { updated_at: Math.floor(fakeNow / 1000) - 60 })
       apiHandler = (method, path) => {
@@ -2368,35 +2418,102 @@ assert.equal(subscriptionBackgroundErrorKey('unknown_err'), 'subs.refreshFailed'
       assert.equal(getCount, 1, 'initial mount load must succeed once')
 
       // Advance > 5 minutes (300s): first focus check triggers GET #2 which returns HTTP 429 Retry-After: 60.
-      fakeNow += 300_000
+      await advanceTimers(300_000)
       window.dispatchEvent({ type: 'focus' })
       await flushMicrotasks()
       assert.equal(getCount, 2, 'focus after 5 minutes must trigger one freshness check')
 
-      // Repeated window focuses at 301s, 302s, 303s, 304s (and 359s) MUST obey the 60s Retry-After backoff.
-      for (const deltaSec of [1, 1, 1, 1, 55]) {
-        fakeNow += deltaSec * 1000
+      // At +1s: hide tab then return visible, and fire online -> must NOT fire early and must re-arm 59s timer.
+      await advanceTimers(1000)
+      globalThis.document.hidden = true
+      document.dispatchEvent({ type: 'visibilitychange' })
+      assert.equal(scheduledTimers.size, 0, 'P1-3 (hasData=true): hiding tab must clear retry timer')
+      globalThis.document.hidden = false
+      document.dispatchEvent({ type: 'visibilitychange' })
+      await flushMicrotasks()
+      assert.equal(getCount, 2, 'P1-3 (hasData=true): visibilitychange during 60s 429 backoff must not fire early')
+      assert.equal(scheduledTimers.size, 1, 'P1-3 (hasData=true): visibilitychange must re-arm remaining 59s timer')
+
+      window.dispatchEvent({ type: 'online' })
+      await flushMicrotasks()
+      assert.equal(getCount, 2, 'P1-3 (hasData=true): online during 60s 429 backoff must not fire early')
+
+      // Repeated window focuses during remaining backoff up to 59.999s MUST obey the 60s Retry-After backoff.
+      for (const deltaMs of [1000, 1000, 1000, 55_999]) {
+        await advanceTimers(deltaMs)
         window.dispatchEvent({ type: 'focus' })
         await flushMicrotasks()
         assert.equal(
           getCount,
           2,
-          `P1-3: focus during 60s 429 Retry-After backoff (t=${(fakeNow - 1_700_000_000_000) / 1000}s) must not fire duplicate GET`,
+          `P1-3 (hasData=true): focus during 60s 429 Retry-After backoff must not fire duplicate GET`,
         )
       }
 
-      // After the 60s Retry-After window expires (t = 360s), focus check is allowed again.
-      fakeNow += 1000
-      window.dispatchEvent({ type: 'focus' })
+      // At exactly +60s (1ms later): re-armed retry timer itself fires GET #3!
+      await advanceTimers(1)
+      assert.equal(getCount, 3, 'P1-3 (hasData=true): re-armed timer must fire at 60s Retry-After boundary')
+
+      for (const fn of cleanups.splice(0)) fn()
+
+      // Sub-case B: hasData() === false -> initial mount GET returns 429 Retry-After: 60 ->
+      // hide/show visibilitychange and online at +1s must NOT fire early; re-armed 59s timer fires at +60s.
+      winListeners.clear()
+      docListeners.clear()
+      scheduledTimers.clear()
+      globalThis.document.hidden = false
+      let initGetCount = 0
+      apiHandler = (method, path) => {
+        if (method === 'GET' && path === '/api/subscriptions') {
+          initGetCount++
+          if (initGetCount === 1) {
+            const err = new StubApiError(429, 'rate_limited', 'too many requests', { retry_after: 60 })
+            err.retryAfter = '60'
+            return Promise.reject(err)
+          }
+          return Promise.resolve({ items: [card], server_time: Math.floor(fakeNow / 1000), cooldown_seconds: 300 })
+        }
+        throw new Error(`unexpected api call in P1-3 initial test: ${method} ${path}`)
+      }
+
+      hookStates.length = 0
+      sIdx = 0
+      hookEffects.length = 0
+      RealSubscriptionsSection({ heading: false })
+      for (const eff of hookEffects) {
+        const ret = eff.fn()
+        if (typeof ret === 'function') cleanups.push(ret)
+      }
       await flushMicrotasks()
-      assert.equal(getCount, 3, 'focus after 60s Retry-After window expires must resume freshness check')
+      assert.equal(initGetCount, 1, 'P1-3 (hasData=false): initial GET runs once and hits 429')
+
+      await advanceTimers(1000)
+      globalThis.document.hidden = true
+      document.dispatchEvent({ type: 'visibilitychange' })
+      assert.equal(scheduledTimers.size, 0, 'P1-3 (hasData=false): hiding tab must clear retry timer')
+      globalThis.document.hidden = false
+      document.dispatchEvent({ type: 'visibilitychange' })
+      await flushMicrotasks()
+      assert.equal(initGetCount, 1, 'P1-3 (hasData=false): visibilitychange during 60s 429 backoff must not fire early')
+      assert.equal(scheduledTimers.size, 1, 'P1-3 (hasData=false): visibilitychange must re-arm remaining 59s timer')
+
+      window.dispatchEvent({ type: 'online' })
+      await flushMicrotasks()
+      assert.equal(initGetCount, 1, 'P1-3 (hasData=false): online during 60s 429 backoff must not fire early')
+
+      await advanceTimers(58_999)
+      assert.equal(initGetCount, 1, 'P1-3 (hasData=false): must not fire before 60s Retry-After expires')
+      await advanceTimers(1)
+      assert.equal(initGetCount, 2, 'P1-3 (hasData=false): re-armed timer must fire at 60s Retry-After boundary')
     } finally {
       for (const fn of cleanups) fn()
       winListeners.clear()
+      docListeners.clear()
       scheduledTimers.clear()
       Date.now = realDateNow
       globalThis.setTimeout = realSetTimeout
       globalThis.clearTimeout = realClearTimeout
+      globalThis.document = realDoc
     }
   }
 }

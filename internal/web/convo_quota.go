@@ -977,11 +977,12 @@ func (c *agyQuotaCache) getOrFetch(
 // against concurrent gateways, and removed on failure/signal via trap so a
 // failed or timed-out read does not lock out the host for 15 minutes). Each
 // background job enters its own process group without requiring a controlling
-// TTY (/dev/tty) via `_pg_exec` (`exec setsid` on Linux, falling back to
-// `exec perl -e 'setpgrp(0,0); exec @ARGV'` on macOS), keeping job control
-// (`set -m`) off so the backgrounded child is not yet a process-group leader
-// and `setsid`/`setpgrp` succeeds in-place with pgid == $!. On exit or signal,
-// cleanup terminates both any live process tree (via non-recursive BFS
+// TTY (/dev/tty) via `_pg_exec` (trying `setsid`, then `perl` `setpgrp(0,0)`,
+// then `python3` `os.setpgrp()`, falling back in minimal environments lacking
+// all three to plain `exec` with `kill_tree` traversal cleanup), keeping job
+// control (`set -m`) off so the backgrounded child is not yet a process-group
+// leader and `setsid`/`setpgrp` succeeds in-place with pgid == $!. On exit or
+// signal, cleanup terminates both any live process tree (via non-recursive BFS
 // kill_tree as fallback) and the job's full process group (`kill -TERM -$g`),
 // so orphaned descendants (e.g. stdio MCP servers reparented to PID 1 after agy
 // exits) are reliably terminated. Compatible with POSIX sh (dash, busybox sh,
@@ -1022,6 +1023,8 @@ _pg_exec() {
     exec setsid "$@"
   elif command -v perl >/dev/null 2>&1; then
     exec perl -e 'setpgrp(0,0); exec @ARGV' -- "$@"
+  elif command -v python3 >/dev/null 2>&1; then
+    exec python3 -c 'import os,sys; os.setpgrp(); os.execvp(sys.argv[1],sys.argv[1:])' "$@"
   else
     exec "$@"
   fi
