@@ -1348,7 +1348,17 @@ export function InlineReply({
   const postAnswerGraceRef = useRef(Boolean(postAnswerGraceActive))
   postAnswerGraceRef.current = Boolean(postAnswerGraceActive)
   const [shown, setShown] = useState(false)
-  const answered = useRef('')
+  const approvalRefreshKey = [target.key, agentSession ?? '', waitSince ? `@${waitSince}` : '', call?.id ?? '', pending?.id ?? ''].join('|')
+  const promptGenRef = useRef(0)
+  const approvalKeyNowRef = useRef(approvalRefreshKey)
+  approvalKeyNowRef.current = approvalRefreshKey
+  const screenNowRef = useRef<Screen | null>(null)
+  const hasPromptNowRef = useRef(false)
+  const sentPromptRef = useRef<{ approvalKey: string; instanceId: string } | null>(null)
+  const replySubmitRef = useRef<{ gen: number; approvalKey: string; digest: string; instanceId: string } | null>(null)
+  const driveSubmitRef = useRef<{ gen: number; approvalKey: string; digest: string; instanceId: string } | null>(null)
+  const otherReads = useRef(0)
+  const deferredClearSentRef = useRef(false)
   const lastSubmitAt = useRef(0)
   const submitGuard: AskSubmitGuard = {
     canSubmit: () => !isAskCooldownActive(lastSubmitAt.current, Date.now()),
@@ -1360,7 +1370,8 @@ export function InlineReply({
     },
   }
   const isCardBusyRef = useRef<() => boolean>(() => false)
-  const markSentRef = useRef<(digest: string) => void>(() => {})
+  const markSentRef = useRef<(digest: string, meta?: { approvalKey?: string; instanceId?: string }) => void>(() => {})
+  const isSingleSubmitStaleRef = useRef<(snap: { gen: number; approvalKey: string; digest: string; instanceId: string }) => boolean>(() => false)
   const focusComposerRef = useRef(onFocusComposer)
   focusComposerRef.current = onFocusComposer
   const inlineFastReloadTimersRef = useRef<number[]>([])
@@ -1373,7 +1384,15 @@ export function InlineReply({
   const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode: sendRefusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, sendingKey, handleNotWaiting, busy: sending, inFlight: replyInFlight, error: sendError, text, setText, clearIf, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
-    onStart: act,
+    onStart: () => {
+      replySubmitRef.current = {
+        gen: promptGenRef.current,
+        approvalKey: approvalKeyNowRef.current,
+        digest: screenNowRef.current?.digest ?? '',
+        instanceId: screenNowRef.current?.instance_id ?? '',
+      }
+      act?.()
+    },
     onSent: (meta) => {
       if (target.agent === 'agy' && meta && isAgyIntermediateReply(meta.sentScreen?.text, meta)) {
         for (const id of inlineFastReloadTimersRef.current) window.clearTimeout(id)
@@ -1383,7 +1402,23 @@ export function InlineReply({
         ]
         return
       }
-      markSentRef.current(answered.current)
+      const snap = replySubmitRef.current ?? {
+        gen: promptGenRef.current,
+        approvalKey: approvalKeyNowRef.current,
+        digest: meta?.sentScreen?.digest ?? '',
+        instanceId: meta?.sentScreen?.instance_id ?? '',
+      }
+      const resolvedSnap = {
+        gen: snap.gen,
+        approvalKey: snap.approvalKey,
+        digest: meta?.sentScreen?.digest ?? snap.digest,
+        instanceId: meta?.sentScreen?.instance_id ?? snap.instanceId,
+      }
+      if (isSingleSubmitStaleRef.current(resolvedSnap)) return
+      markSentRef.current(resolvedSnap.digest, {
+        approvalKey: resolvedSnap.approvalKey,
+        instanceId: resolvedSnap.instanceId,
+      })
       if (target.agent === 'agy' && meta?.choice && isAgySteerChoice(meta.choice)) {
         focusComposerRef.current?.()
       }
@@ -1394,12 +1429,28 @@ export function InlineReply({
     isBusy: () => isCardBusyRef.current(),
     quiet: true,
   })
+  screenNowRef.current = screen
   const [sentAtMs, setSentAtMs] = useState(0)
   const [sentNowMs, setSentNowMs] = useState(() => Date.now())
   const dismissedSentAtRef = useRef(0)
-  const markSent = (digest: string) => {
+  const isSingleSubmitStale = (snap: { gen: number; approvalKey: string; digest: string; instanceId: string }) => {
+    if (promptGenRef.current !== snap.gen) return true
+    if (approvalKeyNowRef.current !== snap.approvalKey) return true
+    const curScreen = screenNowRef.current
+    if (snap.instanceId && curScreen?.instance_id && curScreen.instance_id !== snap.instanceId) return true
+    if (curScreen && curScreen.digest !== snap.digest && (hasPromptNowRef.current || Boolean(curScreen.instance_id))) return true
+    return false
+  }
+  isSingleSubmitStaleRef.current = isSingleSubmitStale
+  const markSent = (digest: string, meta?: { approvalKey?: string; instanceId?: string }) => {
     const now = Date.now()
     dismissedSentAtRef.current = 0
+    otherReads.current = 0
+    deferredClearSentRef.current = false
+    sentPromptRef.current = {
+      approvalKey: meta?.approvalKey ?? approvalKeyNowRef.current,
+      instanceId: meta?.instanceId ?? screenNowRef.current?.instance_id ?? '',
+    }
     setSent(digest)
     setSentAtMs(now)
     setSentNowMs(now)
@@ -1407,6 +1458,9 @@ export function InlineReply({
   markSentRef.current = markSent
   const clearSent = () => {
     dismissedSentAtRef.current = 0
+    sentPromptRef.current = null
+    otherReads.current = 0
+    deferredClearSentRef.current = false
     setSent(null)
     setSentAtMs(0)
   }
@@ -1421,11 +1475,13 @@ export function InlineReply({
   }, [sent, sentAtMs])
   const loadRef = useRef(load)
   loadRef.current = load
-  const approvalRefreshKey = [target.key, agentSession ?? '', waitSince ? `@${waitSince}` : '', call?.id ?? '', pending?.id ?? ''].join('|')
   const prevApprovalKeyRef = useRef(approvalRefreshKey)
   useEffect(() => {
     if (prevApprovalKeyRef.current === approvalRefreshKey) return
     prevApprovalKeyRef.current = approvalRefreshKey
+    promptGenRef.current += 1
+    clearSent()
+    submitGuard.reset?.()
     setForcedReadonly?.(false)
     setScreen(null)
     void loadRef.current()
@@ -1465,10 +1521,17 @@ export function InlineReply({
     setAmending(true)
     setAmendError('')
     const on = screen.digest
+    const snap = {
+      gen: promptGenRef.current,
+      approvalKey: approvalRefreshKey,
+      digest: on,
+      instanceId: screen.instance_id ?? '',
+    }
     ownWords(target, screen, permissionAmend(n, yes), words, stillHere)
       .then(() => {
-        answered.current = on
-        markSent(on)
+        if (!isSingleSubmitStaleRef.current(snap)) {
+          markSentRef.current(snap.digest, { approvalKey: snap.approvalKey, instanceId: snap.instanceId })
+        }
       })
       .catch((e) => {
         submitGuard.reset?.()
@@ -1520,11 +1583,18 @@ export function InlineReply({
     setAmending(true)
     setAmendError('')
     const on = screen.digest
+    const snap = {
+      gen: promptGenRef.current,
+      approvalKey: approvalRefreshKey,
+      digest: on,
+      instanceId: screen.instance_id ?? '',
+    }
     codexAnswerWith(target, screen, n, words, stillHere)
       .then(() => {
         clearIf(words)
-        answered.current = on
-        markSent(on)
+        if (!isSingleSubmitStaleRef.current(snap)) {
+          markSentRef.current(snap.digest, { approvalKey: snap.approvalKey, instanceId: snap.instanceId })
+        }
       })
       .catch((e) => {
         submitGuard.reset?.()
@@ -1581,9 +1651,35 @@ export function InlineReply({
     screen,
     setScreen,
     load,
-    () => markSent(answered.current),
+    () => {
+      const snap = driveSubmitRef.current ?? {
+        gen: promptGenRef.current,
+        approvalKey: approvalKeyNowRef.current,
+        digest: screenNowRef.current?.digest ?? '',
+        instanceId: screenNowRef.current?.instance_id ?? '',
+      }
+      const curScreen = screenNowRef.current
+      const stale =
+        promptGenRef.current !== snap.gen ||
+        approvalKeyNowRef.current !== snap.approvalKey ||
+        Boolean(snap.instanceId && curScreen?.instance_id && curScreen.instance_id !== snap.instanceId)
+      if (!stale) {
+        markSentRef.current(curScreen?.digest || snap.digest, {
+          approvalKey: snap.approvalKey,
+          instanceId: curScreen?.instance_id || snap.instanceId,
+        })
+      }
+    },
     logAsks ? (call!.id ?? '') : (fromScreen?.id ?? reviewId ?? (call && !call.done ? (call.id ?? '') : '')),
-    act,
+    () => {
+      driveSubmitRef.current = {
+        gen: promptGenRef.current,
+        approvalKey: approvalKeyNowRef.current,
+        digest: screenNowRef.current?.digest ?? '',
+        instanceId: screenNowRef.current?.instance_id ?? '',
+      }
+      act?.()
+    },
     { onNotWaiting: () => void handleNotWaiting(), onPaneOwnership: readSessionsNow, guard: submitGuard, isBusy: () => isCardBusyRef.current() },
   )
   const busy = sending || driven.busy || amending
@@ -1610,7 +1706,6 @@ export function InlineReply({
   useEffect(() => {
     if (driven.unsure) setShown(true)
   }, [driven.unsure])
-  if (screen) answered.current = screen.digest
   // Answered (or showing a receipt), read the screen again now and then while
   // the agent still waits: another question in the same pane, before the wait
   // was seen to end, clears the receipt and shows the new prompt's buttons.
@@ -1816,20 +1911,25 @@ export function InlineReply({
   const activeOpts = opts
   // (Devin's: its exec/edit approval menu and command/diff, parsed from screen.)
   const dv = screen && target.agent === 'devin' ? devinAsk(screen.text) : null
-  const otherReads = useRef(0)
-  const deferredClearSentRef = useRef(false)
   const hasNewPromptOnScreen = opts.length > 0 || structured || !!block || !!cx || !!dv || agyWriteInOpen
+  hasPromptNowRef.current = hasNewPromptOnScreen
   useEffect(() => {
     if (sent === null) {
       otherReads.current = 0
       deferredClearSentRef.current = false
       return
     }
+    const sentPrompt = sentPromptRef.current
+    if (
+      (sentPrompt && sentPrompt.approvalKey !== approvalRefreshKey) ||
+      Boolean(sentPrompt?.instanceId && screen?.instance_id && screen.instance_id !== sentPrompt.instanceId)
+    ) {
+      clearSent()
+      return
+    }
     if (!screen || agyMovedOn) return
     otherReads.current = screen.digest === sent ? 0 : otherReads.current + 1
     if (otherReads.current > 0 && hasNewPromptOnScreen) {
-      otherReads.current = 0
-      deferredClearSentRef.current = false
       clearSent()
       return
     }
@@ -1842,7 +1942,7 @@ export function InlineReply({
         clearSent()
       }
     }
-  }, [sent, screen, hasNewPromptOnScreen, agyMovedOn])
+  }, [sent, screen, hasNewPromptOnScreen, agyMovedOn, approvalRefreshKey])
   useEffect(() => {
     if (!postAnswerGraceActive && deferredClearSentRef.current && sent !== null) {
       deferredClearSentRef.current = false
@@ -2168,7 +2268,11 @@ export function InlineReply({
             note: t('panel.waiting'),
             onFull: showTerminal,
             canNotice: (target.agent ?? 'claude') === 'claude',
-            onNoticeSent: () => markSent(answered.current || 'notice'),
+            onNoticeSent: () =>
+              markSentRef.current(screenNowRef.current?.digest || 'notice', {
+                approvalKey: approvalKeyNowRef.current,
+                instanceId: screenNowRef.current?.instance_id ?? '',
+              }),
           }}
         />
       </div>

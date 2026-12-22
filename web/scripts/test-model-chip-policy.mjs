@@ -158,7 +158,7 @@ assert.ok(searchPos > explainPos && scrollPos > explainPos, 'defaultModelExplain
 assert.match(termCss, /@container convo-dock \(min-width:\s*560px\)\s*\{\s*\.convo-runs-model\s*\{\s*max-width:\s*none/)
 // 8. Verify session-only copy for ev.saved (never claims saved as default), empty ready-state UI, and inline model switch error banner.
 assert.match(convoTsx, /ev\.session \|\| ev\.saved \? 'convo\.model\.setSession'/)
-assert.match(convoTsx, /else if \(list\.length === 0 && !convo\.older\)/)
+assert.match(convoTsx, /else if \(list\.length === 0 && !convo\.older && pending\.length === 0\)/)
 assert.match(convoTsx, /className="convo-model-err-banner"/)
 
 // 9. Regression guards:
@@ -190,8 +190,8 @@ assert.match(i18nTs, /'convo\.err\.noEffort':/)
 assert.match(convoTsx, /sendError\?: string/)
 assert.match(convoTsx, /onClearSendError\?: \(\) => void/)
 assert.match(convoTsx, /className="convo-model-err-banner convo-send-err-banner" role="alert"/)
-assert.match(agentsChatTsx, /const \[sendErr, setSendErr\] = useState<\{ bind: string; text: string; action\?: ToastAction \} \| null>\(null\)/)
-assert.match(agentsChatTsx, /setSendErr\(\{ bind: sentBind, text: msg, action \}\)/)
+assert.match(agentsChatTsx, /const \[sendErr, setSendErr\] = useState<\{ bind: string; text: string; action\?: ToastAction; endSeq: number; entryCount: number \} \| null>\(null\)/)
+assert.match(agentsChatTsx, /setSendErr\(\{\s*bind: sentBind,\s*text: msg,\s*action,\s*endSeq: endSeqNow\.current,\s*entryCount: interruptEntriesNow\.current\.length,\s*\}\)/)
 assert.match(agentsChatTsx, /sendError=\{sendErr\?\.bind === bindKey \? sendErr\.text : undefined\}/)
 // - Round 5 #9: Model switch agent_changed uses model-specific copy (never "没有发送").
 assert.match(i18nTs, /'convo\.err\.modelAgentChanged': '那个窗格里的智能体状态变了，未能切换模型，正在刷新…'/)

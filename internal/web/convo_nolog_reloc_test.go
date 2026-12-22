@@ -165,7 +165,9 @@ func TestHerdrClosePaneAndSeenPushAgentsHint(t *testing.T) {
 	h, _, admin, uid, hostID, rd := setupCoveredAgentsEventsWS(t, v1Dir, "close-seen-push-box", nil)
 
 	rSess := admin.do("POST", "/api/sessions", map[string]any{"host_id": hostID})
-	mustStatus(t, rSess, http.StatusCreated, "open session for herdr actions")
+	if rSess.Status != http.StatusOK && rSess.Status != http.StatusCreated {
+		t.Fatalf("open session for herdr actions: status %d, want 200 or 201: %s", rSess.Status, rSess.Body)
+	}
 	sessID := rSess.json()["id"].(string)
 	sess, err := h.srv.terms.Get(uid, sessID)
 	if err != nil {

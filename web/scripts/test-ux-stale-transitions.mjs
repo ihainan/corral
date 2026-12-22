@@ -220,7 +220,7 @@ assert.equal(
   false,
 )
 
-assert.match(paneTerminalSrc, /if \(shouldScheduleTerminalSettle\(s\)\) scheduleSettle\(\)/)
+assert.match(paneTerminalSrc, /\(s\.length === 1 && \/\^\[1-9yYnN \]\$\/\.test\(s\)\)\) scheduleSettle\(\)/)
 assert.match(convoSrc, /onReturnFromTerminal\?: \(\) => void/)
 assert.match(agentsChatSrc, /onReturnFromTerminal=\{stableReturnFromTerminal\}/)
 assert.match(agentsChatSrc, /const returnedToActive = !prevActiveForBlockerRef\.current && active[\s\S]*?if \(returnedToActive && !document\.hidden\) \{\s*check\(\)\s*\}/)
@@ -374,7 +374,6 @@ assert.equal(
     return out
   }
 
-  const runner = makeRunner()
   const ApprovalStatusRowStub = ({ text }) => React.createElement('div', { 'data-status': text })
   const PanelWindowStub = () => React.createElement('div', { 'data-panel': '1' })
   const code = [
@@ -382,104 +381,108 @@ assert.equal(
     extractDecl(replyDialogSrc, 'useConfirm'),
     extractDecl(replyDialogSrc, 'InlineReply'),
   ].join('\n')
-  const { InlineReply } = new Function('env', `with (env) {\n${code}\nreturn { InlineReply }\n}`)({
-    React,
-    Fragment: React.Fragment,
-    ...runner.hooks,
-    t: (k) => k,
-    relTime: () => '',
-    ApiError: class ApiError extends Error {},
-    errorText: (e) => String(e),
-    isCorraldUnknownResult: () => false,
-    isPaneOwnershipErrorCode: () => false,
-    readSessionsNow: () => {},
-    useToast: () => () => {},
-    useWhenGone: () => ({ back() {}, gone() {} }),
-    getReplyDraft: () => '',
-    keepReplyDraft: () => {},
-    normalizeInlineText: (s) => s,
-    keepShown: (s) => s,
-    choices: (text) =>
-      text.includes('Allow once')
-        ? [
-            { key: '1', label: 'Allow once', rawLabel: 'Allow once' },
-            { key: '2', label: 'Reject', rawLabel: 'Reject' },
-          ]
-        : [],
-    asksQuestion: () => false,
-    question: (text) => (text.includes('Second tool?') ? 'Second tool?' : 'First tool?'),
-    promptBlock: (text) => (text.includes('Allow once') ? { head: 'Bash command', lines: ['ls -la'], question: text.split('\n')[0] } : null),
-    Asked: () => null,
-    ShieldAlert: () => null,
-    promptRegion: (text) => ({ lines: text.split('\n'), found: true }),
-    trimPlainLines: (lines) => lines,
-    screenColsOf: () => 80,
-    ScreenText: ({ lines }) => React.createElement('span', null, lines.join('\n')),
-    shownLines: 40,
-    isTouchOnly: false,
-    folds: () => false,
-    isNonToolStartupMenu: () => false,
-    terminalOnlyStartupReason: () => null,
-    escActionOf: () => 'cancel',
-    escLabelKey: () => 'convo.pressEscCancel',
-    escActionLabel: () => 'convo.pressEscCancel',
-    codexAsk: () => null,
-    codexMenu: () => null,
-    codexOptions: () => [],
-    codexQuestionKey: () => null,
-    devinAsk: () => null,
-    readAskScreen: () => ({ kind: 'unknown' }),
-    askLead: () => undefined,
-    reviewAsDrawn: () => false,
-    readNoticeDialog: () => false,
-    reportScreenFallback: () => {},
-    PanelWindow: PanelWindowStub,
-    RotateCw: () => null,
-    extractAgySecurityWarning: () => '',
-    isAgyWriteInOpen: () => false,
-    isAgyIntermediateReply: () => false,
-    isAgySteerChoice: () => false,
-    AskHookHint: () => null,
-    asksFromScreen: () => false,
-    AskPanel: () => null,
-    PlanPanel: () => null,
-    ReviewPanel: () => null,
-    AmendBox: () => null,
-    ApprovalStatusRow: ApprovalStatusRowStub,
-    askOn: () => -1,
-    planOn: () => false,
-    screenCall: () => undefined,
-    useDrive: () => ({ busy: false, inFlight: () => false, error: '', unsure: false, refusalCode: '', drive: async () => {} }),
-    askRefusalText: (e) => String(e),
-    isRefusalRecorded: () => false,
-    appendRefusalRecorded: (s) => s,
-    useFreshAsk: () => false,
-    useAnswerKeys: () => {},
-    isAskCooldownActive: () => false,
-    classifyNotWaitingScreen: () => 'dismissed',
-    agentName: (a) => a || 'Claude',
-    choiceText: (l) => ({ text: l }),
-    lasting: () => '',
-    questionText: (q) => q,
-    formatScreenSubagentHeading: () => '',
-    isLocalResolvedStatusActive: () => true,
-    PERM_OUTCOME_TTL_MS: 25000,
-    receiptMatchesActivePrompt: () => false,
-    formatReceiptText: () => '',
-    shouldShowReadonlyApproval: () => false,
-    resolveAuthoritativeCommand: () => ({ lines: null, fromLog: false }),
-    ShowTerminal: {},
-    AgySpecialReadonlyCard: () => null,
-    ReadonlyApprovalCard: () => null,
-    ownWords: async () => {},
-    permissionAmend: () => [],
-    codexAnswerWith: async () => {},
-    NotAsShown: class NotAsShown extends Error {},
-    Filled: class Filled extends Error {},
-    MaybeSent: class MaybeSent extends Error {},
-    CodexNotAsShown: class CodexNotAsShown extends Error {},
-    MaybeAnswered: class MaybeAnswered extends Error {},
-  })
+  const createInlineRuntime = (runner) =>
+    new Function('env', `with (env) {\n${code}\nreturn { InlineReply }\n}`)({
+      React,
+      Fragment: React.Fragment,
+      ...runner.hooks,
+      t: (k) => k,
+      relTime: () => '',
+      ApiError: class ApiError extends Error {},
+      errorText: (e) => String(e),
+      isCorraldUnknownResult: () => false,
+      isPaneOwnershipErrorCode: () => false,
+      readSessionsNow: () => {},
+      useToast: () => () => {},
+      useWhenGone: () => ({ back() {}, gone() {} }),
+      getReplyDraft: () => '',
+      keepReplyDraft: () => {},
+      normalizeInlineText: (s) => s,
+      keepShown: (s) => s,
+      choices: (text) =>
+        text.includes('Allow once')
+          ? [
+              { key: '1', label: 'Allow once', rawLabel: 'Allow once' },
+              { key: '2', label: 'Reject', rawLabel: 'Reject' },
+            ]
+          : [],
+      asksQuestion: () => false,
+      question: (text) => (text.includes('Second tool?') ? 'Second tool?' : 'First tool?'),
+      promptBlock: (text) => (text.includes('Allow once') ? { head: 'Bash command', lines: ['ls -la'], question: text.split('\n')[0] } : null),
+      Asked: () => null,
+      ShieldAlert: () => null,
+      promptRegion: (text) => ({ lines: text.split('\n'), found: true }),
+      trimPlainLines: (lines) => lines,
+      screenColsOf: () => 80,
+      ScreenText: ({ lines }) => React.createElement('span', null, lines.join('\n')),
+      shownLines: 40,
+      isTouchOnly: false,
+      folds: () => false,
+      isNonToolStartupMenu: () => false,
+      terminalOnlyStartupReason: () => null,
+      escActionOf: () => 'cancel',
+      escLabelKey: () => 'convo.pressEscCancel',
+      escActionLabel: () => 'convo.pressEscCancel',
+      codexAsk: () => null,
+      codexMenu: () => null,
+      codexOptions: () => [],
+      codexQuestionKey: () => null,
+      devinAsk: () => null,
+      readAskScreen: () => ({ kind: 'unknown' }),
+      askLead: () => undefined,
+      reviewAsDrawn: () => false,
+      readNoticeDialog: () => false,
+      reportScreenFallback: () => {},
+      PanelWindow: PanelWindowStub,
+      RotateCw: () => null,
+      extractAgySecurityWarning: () => '',
+      isAgyWriteInOpen: () => false,
+      isAgyIntermediateReply: () => false,
+      isAgySteerChoice: () => false,
+      AskHookHint: () => null,
+      asksFromScreen: () => false,
+      AskPanel: () => null,
+      PlanPanel: () => null,
+      ReviewPanel: () => null,
+      AmendBox: () => null,
+      ApprovalStatusRow: ApprovalStatusRowStub,
+      askOn: () => -1,
+      planOn: () => false,
+      screenCall: () => undefined,
+      useDrive: () => ({ busy: false, inFlight: () => false, error: '', unsure: false, refusalCode: '', drive: async () => {} }),
+      askRefusalText: (e) => String(e),
+      isRefusalRecorded: () => false,
+      appendRefusalRecorded: (s) => s,
+      useFreshAsk: () => false,
+      useAnswerKeys: () => {},
+      isAskCooldownActive: () => false,
+      classifyNotWaitingScreen: () => 'dismissed',
+      agentName: (a) => a || 'Claude',
+      choiceText: (l) => ({ text: l }),
+      lasting: () => '',
+      questionText: (q) => q,
+      formatScreenSubagentHeading: () => '',
+      isLocalResolvedStatusActive: () => true,
+      PERM_OUTCOME_TTL_MS: 25000,
+      receiptMatchesActivePrompt: () => false,
+      formatReceiptText: () => '',
+      shouldShowReadonlyApproval: () => false,
+      resolveAuthoritativeCommand: () => ({ lines: null, fromLog: false }),
+      ShowTerminal: {},
+      AgySpecialReadonlyCard: () => null,
+      ReadonlyApprovalCard: () => null,
+      ownWords: async () => {},
+      permissionAmend: () => [],
+      codexAnswerWith: async () => {},
+      NotAsShown: class NotAsShown extends Error {},
+      Filled: class Filled extends Error {},
+      MaybeSent: class MaybeSent extends Error {},
+      CodexNotAsShown: class CodexNotAsShown extends Error {},
+      MaybeAnswered: class MaybeAnswered extends Error {},
+    })
+
+  const runner = makeRunner()
+  const { InlineReply } = createInlineRuntime(runner)
 
   const screens = [
     { text: 'First tool?\n❯ 1. Allow once\n  2. Reject\nEnter to select', digest: 'dig-ask-1' },
@@ -580,6 +583,286 @@ assert.equal(
   tree = render()
   assert.equal(lastAnswered, false, 'expiring grace must flush deferred clearSent')
   runner.cleanup()
+
+  // Case A1 (same screen.digest, new call.id): consecutive approval with identical
+  // rendered terminal text must immediately clear sent, notify onAnswered(false),
+  // and display the second approval choices.
+  {
+    const runnerA1 = makeRunner()
+    const { InlineReply: InlineA1 } = createInlineRuntime(runnerA1)
+    const sameScreen = {
+      text: 'First tool?\n❯ 1. Allow once\n  2. Reject\nEnter to select',
+      digest: 'dig-identical-1',
+    }
+    let currentCall = { id: 'call-A', name: 'Bash', done: false }
+    let answeredA1 = false
+    const targetA1 = {
+      key: 'claude-same-digest-callid',
+      agent: 'claude',
+      live: { sid: 's1', press: () => ({}) },
+      screen: () => Promise.resolve({ ...sameScreen }),
+      reply: async () => {},
+    }
+    const renderA1 = () =>
+      runnerA1.renderOnce(() =>
+        InlineA1({
+          target: targetA1,
+          active: true,
+          held: () => false,
+          call: currentCall,
+          onAnswered: (yes) => {
+            answeredA1 = yes
+          },
+        }),
+      )
+    renderA1()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    let treeA1 = renderA1()
+    const btnsA1 = findNodes(treeA1, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    assert.equal(btnsA1.length, 2, 'Case A1: first approval renders 2 choices')
+    btnsA1[0].props.onClick()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    treeA1 = renderA1()
+    assert.equal(answeredA1, true, 'Case A1: answering first prompt marks answered')
+    assert.equal(findNodes(treeA1, (el) => el.type === ApprovalStatusRowStub).length, 1)
+
+    // Consecutive approval B arrives with new call.id but identical screen.digest.
+    currentCall = { id: 'call-B', name: 'Bash', done: false }
+    renderA1()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    treeA1 = renderA1()
+    treeA1 = renderA1()
+    assert.equal(answeredA1, false, 'Case A1: new call.id must clear answered even when digest is identical')
+    const btnsA1Next = findNodes(treeA1, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    assert.equal(btnsA1Next.length, 2, 'Case A1: second approval buttons must render immediately')
+    runnerA1.cleanup()
+  }
+
+  // Case A2 (same call.id & same screen.digest, new screen.instance_id):
+  // polling /screen returns a new instance_id with identical text/digest ->
+  // must immediately clear sent, call onAnswered(false), and render buttons.
+  {
+    const runnerA2 = makeRunner()
+    const { InlineReply: InlineA2 } = createInlineRuntime(runnerA2)
+    const seqA2 = [
+      { text: 'First tool?\n❯ 1. Allow once\n  2. Reject\nEnter to select', digest: 'dig-identical-2', instance_id: 'inst-A' },
+      { text: 'First tool?\n❯ 1. Allow once\n  2. Reject\nEnter to select', digest: 'dig-identical-2', instance_id: 'inst-B' },
+    ]
+    let idxA2 = 0
+    let answeredA2 = false
+    const targetA2 = {
+      key: 'claude-same-digest-instanceid',
+      agent: 'claude',
+      live: { sid: 's1', press: () => ({}) },
+      screen: () => Promise.resolve(seqA2[Math.min(idxA2++, seqA2.length - 1)]),
+      reply: async () => {},
+    }
+    const renderA2 = () =>
+      runnerA2.renderOnce(() =>
+        InlineA2({
+          target: targetA2,
+          active: true,
+          held: () => false,
+          call: { id: 'call-same', name: 'Bash', done: false },
+          onAnswered: (yes) => {
+            answeredA2 = yes
+          },
+        }),
+      )
+    renderA2()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    let treeA2 = renderA2()
+    const btnsA2 = findNodes(treeA2, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    assert.equal(btnsA2.length, 2, 'Case A2: first approval renders 2 choices')
+    btnsA2[0].props.onClick()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    treeA2 = renderA2()
+    assert.equal(answeredA2, true, 'Case A2: answering inst-A marks answered')
+
+    // Next poll returns inst-B with the exact same digest.
+    runnerA2.advance(2000)
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    treeA2 = renderA2()
+    treeA2 = renderA2()
+    assert.equal(answeredA2, false, 'Case A2: new instance_id must clear answered even when digest and call.id are identical')
+    const btnsA2Next = findNodes(treeA2, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    assert.equal(btnsA2Next.length, 2, 'Case A2: inst-B approval buttons must render immediately')
+    runnerA2.cleanup()
+  }
+
+  // Case B1 (in-flight reply for A resolves after approval B arrives via new call.id):
+  // stale A resolution must NOT mark B as answered; B's buttons stay clickable 0s..30s.
+  {
+    const runnerB1 = makeRunner()
+    const { InlineReply: InlineB1 } = createInlineRuntime(runnerB1)
+    const screensB1 = [
+      { text: 'First tool?\n❯ 1. Allow once\n  2. Reject\nEnter to select', digest: 'dig-B1-A', instance_id: 'inst-B1-A' },
+      { text: 'Second tool?\n❯ 1. Allow once\n  2. Reject\nEnter to select', digest: 'dig-B1-B', instance_id: 'inst-B1-B' },
+    ]
+    let idxB1 = 0
+    let callB1 = { id: 'call-B1-A', name: 'Bash', done: false }
+    let answeredB1 = false
+    const replyResolvers = []
+    const replyCalls = []
+    const targetB1 = {
+      key: 'claude-inflight-callid',
+      agent: 'claude',
+      live: { sid: 's1', press: () => ({}) },
+      screen: () => Promise.resolve(screensB1[Math.min(idxB1++, screensB1.length - 1)]),
+      reply: (body) => {
+        replyCalls.push(body)
+        return new Promise((resolve) => replyResolvers.push(resolve))
+      },
+    }
+    const renderB1 = () =>
+      runnerB1.renderOnce(() =>
+        InlineB1({
+          target: targetB1,
+          active: true,
+          held: () => false,
+          call: callB1,
+          onAnswered: (yes) => {
+            answeredB1 = yes
+          },
+        }),
+      )
+    renderB1()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    let treeB1 = renderB1()
+    const btnsB1A = findNodes(treeB1, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    assert.equal(btnsB1A.length, 2)
+
+    // Start in-flight reply for A (do not resolve yet).
+    btnsB1A[0].props.onClick()
+    treeB1 = renderB1()
+    assert.equal(replyCalls.length, 1)
+    assert.equal(replyCalls[0].digest, 'dig-B1-A')
+
+    // Approval B arrives while A's reply is still in flight.
+    callB1 = { id: 'call-B1-B', name: 'Bash', done: false }
+    renderB1()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    treeB1 = renderB1()
+
+    // Now stale reply A resolves!
+    replyResolvers[0]()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    treeB1 = renderB1()
+    treeB1 = renderB1()
+    assert.equal(answeredB1, false, 'Case B1: stale reply A must NOT mark approval B as answered')
+    assert.equal(findNodes(treeB1, (el) => el.type === ApprovalStatusRowStub).length, 0)
+
+    // Advance from 0s to 30s and assert B remains interactive and un-answered throughout.
+    for (let t = 0; t < 15; t++) {
+      runnerB1.advance(2000)
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+      treeB1 = renderB1()
+      assert.equal(answeredB1, false, `Case B1: onAnswered must stay false at ${(t + 1) * 2}s`)
+      const btnsNow = findNodes(treeB1, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+      assert.equal(btnsNow.length, 2, `Case B1: approval B buttons must remain visible at ${(t + 1) * 2}s`)
+      assert.equal(Boolean(btnsNow[0].props.disabled), false, `Case B1: approval B button must remain clickable at ${(t + 1) * 2}s`)
+    }
+
+    // Clicking approval B's button actually sends reply for B.
+    const btnsB1B = findNodes(treeB1, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    btnsB1B[0].props.onClick()
+    assert.equal(replyCalls.length, 2, 'Case B1: clicking approval B must issue a new reply')
+    assert.equal(replyCalls[1].digest, 'dig-B1-B')
+    assert.equal(replyCalls[1].instance_id, 'inst-B1-B')
+    runnerB1.cleanup()
+  }
+
+  // Case B2 (in-flight reply for A resolves after screen refreshes to B with new
+  // instance_id/menu while call.id stays unchanged, e.g. via resizedAt reload):
+  // stale A resolution must NOT hide B; B remains clickable 0s..30s.
+  {
+    const runnerB2 = makeRunner()
+    const { InlineReply: InlineB2 } = createInlineRuntime(runnerB2)
+    const screensB2 = [
+      { text: 'First tool?\n❯ 1. Allow once\n  2. Reject\nEnter to select', digest: 'dig-B2-A', instance_id: 'inst-B2-A' },
+      { text: 'Second tool?\n❯ 1. Allow once\n  2. Reject\nEnter to select', digest: 'dig-B2-B', instance_id: 'inst-B2-B' },
+    ]
+    let idxB2 = 0
+    let answeredB2 = false
+    let resolveReplyA = null
+    const replyCallsB2 = []
+    const targetB2 = {
+      key: 'claude-inflight-screen-refresh',
+      agent: 'claude',
+      live: { sid: 's1', press: () => ({}) },
+      screen: () => Promise.resolve(screensB2[Math.min(idxB2++, screensB2.length - 1)]),
+      reply: (body) => {
+        replyCallsB2.push(body)
+        if (replyCallsB2.length === 1) {
+          return new Promise((resolve) => {
+            resolveReplyA = resolve
+          })
+        }
+        return Promise.resolve()
+      },
+    }
+    const renderB2 = () =>
+      runnerB2.renderOnce(() =>
+        InlineB2({
+          target: targetB2,
+          active: true,
+          held: () => false,
+          call: { id: 'call-shared', name: 'Bash', done: false },
+          onAnswered: (yes) => {
+            answeredB2 = yes
+          },
+        }),
+      )
+    renderB2()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    let treeB2 = renderB2()
+    const btnsB2A = findNodes(treeB2, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    assert.equal(btnsB2A.length, 2)
+
+    // User clicks A -> reply A is in flight; meanwhile a refresh reads screen B
+    // (simulate clicking the Refresh screen button or external load before A resolves).
+    btnsB2A[0].props.onClick()
+    // Open screen toggle is not needed: trigger load via refresh button isn't mounted when folded,
+    // so simulate waitSince updating OR screen refreshing via showScreen -> refresh.
+    // Specifically, click "show screen" then "refresh" while reply A is still in flight
+    // (or change waitSince? Keep call.id unchanged and refresh screen directly by clicking showScreen).
+    treeB2 = renderB2()
+    const showScreenBtn = findNodes(treeB2, (el) => el.type === 'button' && el.props?.children === 'convo.showScreen')[0]
+    assert.ok(showScreenBtn, 'Case B2: showScreen button must exist')
+    showScreenBtn.props.onClick()
+    treeB2 = renderB2()
+    const refreshBtn = findNodes(treeB2, (el) => el.type === 'button' && el.props?.className?.includes('reply-refresh-btn'))[0]
+    assert.ok(refreshBtn, 'Case B2: refresh button must exist')
+    // Invoke screen refresh while A is still in flight (screen updates to inst-B2-B / dig-B2-B).
+    refreshBtn.props.onClick()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    treeB2 = renderB2()
+
+    // Now stale reply A resolves!
+    resolveReplyA()
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    treeB2 = renderB2()
+    treeB2 = renderB2()
+    assert.equal(answeredB2, false, 'Case B2: stale reply A must NOT mark screen-refreshed approval B as answered')
+    assert.equal(findNodes(treeB2, (el) => el.type === ApprovalStatusRowStub).length, 0)
+
+    for (let t = 0; t < 15; t++) {
+      runnerB2.advance(2000)
+      for (let i = 0; i < 4; i++) await Promise.resolve()
+      treeB2 = renderB2()
+      assert.equal(answeredB2, false, `Case B2: onAnswered must stay false at ${(t + 1) * 2}s`)
+      const btnsNow = findNodes(treeB2, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+      assert.equal(btnsNow.length, 2, `Case B2: approval B buttons must stay visible at ${(t + 1) * 2}s`)
+      assert.equal(Boolean(btnsNow[0].props.disabled), false, `Case B2: approval B button must stay clickable at ${(t + 1) * 2}s`)
+    }
+
+    const btnsB2B = findNodes(treeB2, (el) => el.type === 'button' && el.props?.className?.includes('convo-ask-opt'))
+    btnsB2B[0].props.onClick()
+    assert.equal(replyCallsB2.length, 2, 'Case B2: approval B remains clickable and sends its own reply')
+    assert.equal(replyCallsB2[1].digest, 'dig-B2-B')
+    assert.equal(replyCallsB2[1].instance_id, 'inst-B2-B')
+    runnerB2.cleanup()
+  }
 }
 
 // ---------------------------------------------------------------------------
