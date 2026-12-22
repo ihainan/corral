@@ -1176,37 +1176,459 @@ const tsLater = '2026-12-22T12:00:05Z'
   }
 
   // 9e. R2 P1-6: O(L) linear performance — 6,000-line (~12 KB) message + short message
-  //     merged match must complete in < 15 ms (down from ~548 ms O(L^2)).
+  //     merged match must complete well under 100ms median (down from ~548 ms O(L^2);
+  //     fresh Submission object per run so WeakMap `subLinesCache` is bypassed every time).
   {
+    const measureMedianMs = (fn) => {
+      fn(-1) // 1x JIT warm-up
+      const samples = []
+      for (let i = 0; i < 5; i++) {
+        const startNs = process.hrtime.bigint()
+        fn(i)
+        samples.push(Number(process.hrtime.bigint() - startNs) / 1e6)
+      }
+      samples.sort((a, b) => a - b)
+      return { median: samples[2], samples }
+    }
+
     const bigLines = Array.from({ length: 6000 }, (_, i) => `x${i % 10}`).join('\n')
     const shortTail = 'ok'
-    const mergedBig = { key: 150, seq: 150, ts: tsLater, text: `${bigLines}\n${shortTail}` }
+    const bigMergedText = `${bigLines}\n${shortTail}`
     const bigGroup = [
       { id: 1050, text: bigLines, bind: bindKey, after: 10, gen: 1, at: t0, state: 'waiting' },
       { id: 1051, text: shortTail, bind: bindKey, after: 10, gen: 1, at: t0 + 100, state: 'waiting' },
     ]
-    // Warm up JIT once, then measure cold submission object (uncached WeakMap)
-    assert.equal(matchesLineSeparatedMergedGroup({ text: `${bigLines}\n${shortTail}` }, bigGroup), true)
-    const coldSub = { key: 151, seq: 151, ts: tsLater, text: `${bigLines}\n${shortTail}` }
-    const startNs = process.hrtime.bigint()
-    const okMerge = matchesLineSeparatedMergedGroup(coldSub, bigGroup)
-    const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6
-    assert.equal(okMerge, true)
-    assert.ok(elapsedMs < 15, `R2 P1-6: 6000-line merged match took ${elapsedMs.toFixed(2)} ms, expected < 15 ms`)
+    const mergeStats = measureMedianMs((i) => {
+      const freshSub = { key: 151 + i, seq: 151 + i, ts: tsLater, text: bigMergedText }
+      assert.equal(matchesLineSeparatedMergedGroup(freshSub, bigGroup), true)
+    })
+    assert.ok(
+      mergeStats.median < 100,
+      `R2 P1-6: 6000-line merged match median took ${mergeStats.median.toFixed(2)} ms (samples=${mergeStats.samples.map((v) => v.toFixed(1)).join(',')}, expected < 100 ms)`,
+    )
 
-    const startRecNs = process.hrtime.bigint()
-    const recBig = reconcileStrongSent({
-      mineForThis: bigGroup,
-      entrySubs: [mergedBig],
+    const recStats = measureMedianMs((i) => {
+      const freshSub = { key: 160 + i, seq: 160 + i, ts: tsLater, text: bigMergedText }
+      const recBig = reconcileStrongSent({
+        mineForThis: bigGroup,
+        entrySubs: [freshSub],
+        allQueueSubs: [],
+        queueShown: false,
+        used: new Set(),
+        existingCarry: [],
+        nowMs: t0 + 1000,
+      })
+      assert.deepEqual([...recBig.goneIds].sort((a, b) => a - b), [1050, 1051])
+    })
+    assert.ok(
+      recStats.median < 100,
+      `R2 P1-6: 6000-line reconcileStrongSent median took ${recStats.median.toFixed(2)} ms (samples=${recStats.samples.map((v) => v.toFixed(1)).join(',')}, expected < 100 ms)`,
+    )
+  }
+}
+
+// ===========================================================================
+// 10. Round-3 Review Final Regressions (P0-A, P0-B, P0-C, P1-3, P1-6)
+// ===========================================================================
+{
+  // 10a. P0-A: Mixed inline text image path + trailing structured image part
+  //      (`[{kind:'text', text:'看看 /a.png'}, {kind:'image', path:'/b.png'}]`)
+  //      must preserve `[/a.png, /b.png]` order and match A (NOT failed B `/b.png\n/a.png`).
+  {
+    const mixedEntrySubs = buildUserEntrySubmissions([
+      {
+        role: 'user',
+        seq: 201,
+        ts: tsLater,
+        parts: [
+          { kind: 'text', text: '看看 /a.png' },
+          { kind: 'image', path: '/b.png' },
+        ],
+      },
+    ])
+    assert.deepEqual(mixedEntrySubs[0].imagePaths, ['/a.png', '/b.png'])
+    assert.equal(sameMessage('看看 /a.png\n/b.png', '看看 /a.png\n/b.png', ['/b.png']), true)
+    assert.equal(sameMessage('看看 /a.png\n/b.png', '看看 /b.png\n/a.png', ['/b.png']), false)
+
+    const sentAB = [
+      { id: 1101, text: '看看 /a.png\n/b.png', bind: bindKey, after: 200, gen: 1, at: t0, state: 'waiting' },
+      { id: 1102, text: '看看 /b.png\n/a.png', was: '看看 /b.png\n/a.png', bind: bindKey, after: 200, gen: 1, at: t0 + 100, state: 'waiting' },
+    ]
+    const recMixed = reconcileStrongSent({
+      mineForThis: sentAB,
+      entrySubs: mixedEntrySubs,
       allQueueSubs: [],
       queueShown: false,
       used: new Set(),
       existingCarry: [],
       nowMs: t0 + 1000,
+      agentKind: 'agy',
+      agentStatus: 'working',
     })
-    const recMs = Number(process.hrtime.bigint() - startRecNs) / 1e6
-    assert.deepEqual([...recBig.goneIds].sort((a, b) => a - b), [1050, 1051])
-    assert.ok(recMs < 15, `R2 P1-6: 6000-line reconcileStrongSent took ${recMs.toFixed(2)} ms, expected < 15 ms`)
+    assert.deepEqual([...recMixed.goneIds], [1101], 'R3 P0-A: must confirm A ([/a.png, /b.png]), NOT B')
+    assert.deepEqual([...recMixed.clearDraftIds], [], 'R3 P0-A: B was draft must remain intact')
+  }
+
+  // 10b. P0-B: Queued `[carry:A="继续", carry:B="检查"]` merged into `"继续\n检查"`
+  //      MUST win over protected failed/unknownResult two-line `C="继续\n检查"`,
+  //      preserving C's `was` draft and `unknownResult` warning!
+  {
+    const carryAB = [
+      { id: 1110, text: '继续', after: 210, at: t0, queueKey: -4001 },
+      { id: 1111, text: '检查', after: 210, at: t0 + 100, queueKey: -4002 },
+    ]
+    const sentProtectedC = [
+      {
+        id: 1112,
+        text: '继续\n检查',
+        was: '继续\n检查',
+        bind: bindKey,
+        after: 210,
+        gen: 1,
+        at: t0 + 200,
+        state: 'waiting',
+      },
+    ]
+    const recP0B = reconcileStrongSent({
+      mineForThis: sentProtectedC,
+      entrySubs: [{ key: 211, seq: 211, ts: tsLater, text: '继续\n检查' }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-4001, -4002]),
+      existingCarry: carryAB,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recP0B.nextCarry.length, 0, 'R3 P0-B: queued carry [A, B] must claim merged 继续\\n检查')
+    assert.equal(recP0B.goneIds.size, 0, 'R3 P0-B: protected C must NOT be deleted')
+    assert.equal(recP0B.clearDraftIds.size, 0, 'R3 P0-B: protected C was draft must NEVER be cleared')
+
+    // Same with `unknownResult: true` on C:
+    const recP0BUnknown = reconcileStrongSent({
+      mineForThis: [{ ...sentProtectedC[0], was: undefined, unknownResult: true }],
+      entrySubs: [{ key: 211, seq: 211, ts: tsLater, text: '继续\n检查' }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-4001, -4002]),
+      existingCarry: carryAB,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recP0BUnknown.nextCarry.length, 0)
+    assert.equal(recP0BUnknown.goneIds.size, 0, 'R3 P0-B: unknownResult C warning must stay intact')
+
+    // Interleaved send order: A(id=1, carry) -> C(id=2, failed was) -> B(id=3, carry)
+    // vs merged log `"继续\n检查"`: C never entered the CLI queue, so [A, B] must still win!
+    const interleavedCarry = [
+      { id: 1113, text: '继续', after: 210, at: t0, queueKey: -4003 },
+      { id: 1115, text: '检查', after: 210, at: t0 + 200, queueKey: -4004 },
+    ]
+    const interleavedC = [
+      {
+        id: 1114,
+        text: '继续\n检查',
+        was: '继续\n检查',
+        bind: bindKey,
+        after: 210,
+        gen: 1,
+        at: t0 + 100,
+        state: 'waiting',
+      },
+    ]
+    const recInterleaved = reconcileStrongSent({
+      mineForThis: interleavedC,
+      entrySubs: [{ key: 212, seq: 212, ts: tsLater, text: '继续\n检查' }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-4003, -4004]),
+      existingCarry: interleavedCarry,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(recInterleaved.nextCarry.length, 0, 'R3 P0-B interleaved: carry [A(1113), B(1115)] must claim 继续\\n检查 across failed C(1114)')
+    assert.equal(recInterleaved.goneIds.size, 0, 'R3 P0-B interleaved: failed C(1114) must stay intact')
+    assert.equal(recInterleaved.clearDraftIds.size, 0, 'R3 P0-B interleaved: failed C(1114) was draft must NEVER be cleared')
+
+    // Interleaved in-flight `sending` item between normal A and B: [A, D(sending), B] vs `"继续\n检查"`.
+    const interleavedSending = [
+      { id: 1116, text: '继续', bind: bindKey, after: 210, gen: 1, at: t0, state: 'waiting' },
+      { id: 1117, text: '在途请求', bind: bindKey, after: 210, gen: 1, at: t0 + 100, state: 'sending' },
+      { id: 1118, text: '检查', bind: bindKey, after: 210, gen: 1, at: t0 + 200, state: 'waiting' },
+    ]
+    const recInterleavedSending = reconcileStrongSent({
+      mineForThis: interleavedSending,
+      entrySubs: [{ key: 213, seq: 213, ts: tsLater, text: '继续\n检查' }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set(),
+      existingCarry: [],
+      nowMs: t0 + 1000,
+      agentKind: 'agy',
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...recInterleavedSending.goneIds].sort((a, b) => a - b), [1116, 1118], 'in-flight sending D must not split merged [A, B]')
+  }
+
+  // 10c. P0-C: Sticky ambiguous image latch & expired image carry shadows —
+  //      bare `[Image #1]\n看看` MUST NOT clear failed B's draft at +15,001 ms
+  //      (or when arriving late at +16,000 ms), and MUST reconcile cleanly once
+  //      backend later enriches `seq` with concrete `imagePaths: ['/b.png']`!
+  {
+    const carryA = [{ id: 1120, text: '/a.png\n看看', after: 220, at: t0, queueKey: -5001 }]
+    const sentB = [
+      { id: 1121, text: '/b.png\n看看', was: '/b.png\n看看', bind: bindKey, after: 220, gen: 1, at: t0 + 100, state: 'waiting' },
+    ]
+    const bareEntry = [{ key: 221, seq: 221, ts: tsLater, text: '[Image #1]\n看看' }]
+
+    // t = 0ms (queue just left -> stamps leftQueueAtMs = t0 + 1000, triggers conflict & latches seq=221):
+    const r0 = reconcileStrongSent({
+      mineForThis: sentB,
+      entrySubs: bareEntry,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-5001]),
+      existingCarry: carryA,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(r0.goneIds.size, 0)
+    assert.equal(r0.clearDraftIds.size, 0)
+    assert.equal(r0.nextAmbiguousImageSubs.get(221), 0, 'R3 P0-C: seq=221 must be latched at imagePathCount=0')
+    assert.equal(r0.nextCarry.length, 1)
+
+    // t = +14,999ms: still blocked
+    const r14 = reconcileStrongSent({
+      mineForThis: sentB,
+      entrySubs: bareEntry,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-5001]),
+      existingCarry: r0.nextCarry,
+      ambiguousImageSubs: r0.nextAmbiguousImageSubs,
+      expiredImageShadows: r0.nextExpiredImageShadows,
+      nowMs: t0 + 1000 + 14_999,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(r14.goneIds.size, 0)
+    assert.equal(r14.clearDraftIds.size, 0)
+
+    // t = +15,001ms: carry A expires -> B MUST STILL NOT be cleared (both latch & shadow protect B!)
+    const r15 = reconcileStrongSent({
+      mineForThis: sentB,
+      entrySubs: bareEntry,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-5001]),
+      existingCarry: r14.nextCarry,
+      ambiguousImageSubs: r14.nextAmbiguousImageSubs,
+      expiredImageShadows: r14.nextExpiredImageShadows,
+      nowMs: t0 + 1000 + 15_001,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(r15.nextCarry.length, 0, 'carry A expired at +15,001ms')
+    assert.equal(r15.nextExpiredImageShadows.length, 1, 'expired image carry A recorded as conflict shadow')
+    assert.equal(r15.goneIds.size, 0, 'R3 P0-C: B must NOT be falsely confirmed after carry A expires at 15,001ms')
+    assert.equal(r15.clearDraftIds.size, 0, 'R3 P0-C: B was draft must NOT be cleared at 15,001ms')
+
+    // Render-time computeMatchedPendingIds also respects latch + shadow!
+    const hiddenAt15 = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: [
+        { role: 'user', seq: 221, ts: tsLater, parts: [{ kind: 'image' }, { kind: 'text', text: '看看' }] },
+      ],
+      convoQueued: [],
+      agy: false,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: sentB,
+      used: new Set([-5001]),
+      queuedCarry: r15.nextCarry,
+      ambiguousImageSubs: r15.nextAmbiguousImageSubs,
+      expiredImageShadows: r15.nextExpiredImageShadows,
+      nowMs: t0 + 1000 + 15_500,
+    })
+    assert.equal(hiddenAt15.size, 0, 'R3 P0-C: render-time match must also keep B visible')
+
+    // Later backend enriches seq=221 with concrete `imagePaths: ['/b.png']` -> latch unlocks and B reconciles!
+    const enrichedB = buildUserEntrySubmissions([
+      {
+        role: 'user',
+        seq: 221,
+        ts: tsLater,
+        parts: [
+          { kind: 'image', path: '/b.png' },
+          { kind: 'text', text: '看看' },
+        ],
+      },
+    ])
+    const rEnriched = reconcileStrongSent({
+      mineForThis: sentB,
+      entrySubs: enrichedB,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-5001]),
+      existingCarry: r15.nextCarry,
+      ambiguousImageSubs: r15.nextAmbiguousImageSubs,
+      expiredImageShadows: r15.nextExpiredImageShadows,
+      nowMs: t0 + 1000 + 16_000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...rEnriched.goneIds], [1121], 'R3 P0-C: enriched /b.png unlocks latch and reconciles B')
+    assert.deepEqual([...rEnriched.clearDraftIds], [1121])
+    assert.equal(rEnriched.nextAmbiguousImageSubs.has(221), false, 'latch cleared once seq=221 reconciled')
+
+    // Late log arrival case: carry A expires at +15,001ms BEFORE bare log ever appears,
+    // then bare `[Image #1]\n看看` arrives for the first time at +16,000ms -> shadow still protects B!
+    const rNoLog0 = reconcileStrongSent({
+      mineForThis: sentB,
+      entrySubs: [],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-5001]),
+      existingCarry: carryA,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    const rNoLog15 = reconcileStrongSent({
+      mineForThis: sentB,
+      entrySubs: [],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-5001]),
+      existingCarry: rNoLog0.nextCarry,
+      ambiguousImageSubs: rNoLog0.nextAmbiguousImageSubs,
+      expiredImageShadows: rNoLog0.nextExpiredImageShadows,
+      nowMs: t0 + 1000 + 15_001,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(rNoLog15.nextCarry.length, 0)
+    assert.equal(rNoLog15.nextExpiredImageShadows.length, 1)
+    const rLateLog = reconcileStrongSent({
+      mineForThis: sentB,
+      entrySubs: bareEntry,
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-5001]),
+      existingCarry: rNoLog15.nextCarry,
+      ambiguousImageSubs: rNoLog15.nextAmbiguousImageSubs,
+      expiredImageShadows: rNoLog15.nextExpiredImageShadows,
+      nowMs: t0 + 1000 + 16_000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(rLateLog.goneIds.size, 0, 'R3 P0-C: late bare log after 16s must still be blocked by expired image shadow')
+    assert.equal(rLateLog.clearDraftIds.size, 0)
+  }
+
+  // 10d. R3 P1-3: Original send order preserved when B enters `queuedCarry` before A (`sent:A(id=1)` + `carry:B(id=2)` vs `"A\nB"`).
+  {
+    const sentAFirst = [
+      { id: 1130, text: 'A', was: 'A', bind: bindKey, after: 230, gen: 1, at: t0, state: 'waiting' },
+    ]
+    const carryBSecond = [{ id: 1131, text: 'B', after: 230, at: t0 + 100, queueKey: -6001 }]
+    const recOrder = reconcileStrongSent({
+      mineForThis: sentAFirst,
+      entrySubs: [{ key: 231, seq: 231, ts: tsLater, text: 'A\nB' }],
+      allQueueSubs: [],
+      queueShown: false,
+      used: new Set([-6001]),
+      existingCarry: carryBSecond,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.deepEqual([...recOrder.goneIds], [1130], 'R3 P1-3: sent A (id=1130) + carry B (id=1131) must match A\\nB in original send order')
+    assert.deepEqual([...recOrder.clearDraftIds], [1130])
+    assert.equal(recOrder.nextCarry.length, 0, 'R3 P1-3: carry B consumed together with sent A')
+  }
+
+  // 10e. R3 P1-6: Zero empty-line backtracking (`A` + 16,000 blank lines + `BC` vs `[A, B, C]`,
+  //      pre-fix quadratic > 800 ms, O(L) ~3 ms) AND 64-message 16.6 KB merged reconciliation
+  //      (pre-fix ~217 ms, O(L) ~4 ms). Warm up 1x + median of 5 runs with fresh Submission
+  //      objects (bypassing WeakMap `subLinesCache`), threshold < 100 ms for CI stability.
+  {
+    const measureMedianMs = (fn) => {
+      fn(-1) // 1x JIT warm-up
+      const samples = []
+      for (let i = 0; i < 5; i++) {
+        const startNs = process.hrtime.bigint()
+        fn(i)
+        samples.push(Number(process.hrtime.bigint() - startNs) / 1e6)
+      }
+      samples.sort((a, b) => a - b)
+      return { median: samples[2], samples }
+    }
+
+    const blanksText = 'A' + '\n'.repeat(16_000) + 'BC'
+    const abcWaiting = [
+      { id: 1140, text: 'A', bind: bindKey, after: 240, gen: 1, at: t0, state: 'waiting' },
+      { id: 1141, text: 'B', bind: bindKey, after: 240, gen: 1, at: t0 + 10, state: 'waiting' },
+      { id: 1142, text: 'C', bind: bindKey, after: 240, gen: 1, at: t0 + 20, state: 'waiting' },
+    ]
+    const blankStats = measureMedianMs((i) => {
+      const freshSub1 = { key: 241 + i * 2, seq: 241 + i * 2, ts: tsLater, text: blanksText }
+      const freshSub2 = { key: 242 + i * 2, seq: 242 + i * 2, ts: tsLater, text: blanksText }
+      assert.equal(matchesLineSeparatedMergedGroup(freshSub1, abcWaiting), false)
+      const blankRec = reconcileStrongSent({
+        mineForThis: abcWaiting,
+        entrySubs: [freshSub2],
+        allQueueSubs: [],
+        queueShown: false,
+        used: new Set(),
+        existingCarry: [],
+        nowMs: t0 + 1000,
+      })
+      assert.equal(blankRec.goneIds.size, 0)
+    })
+    assert.ok(
+      blankStats.median < 100,
+      `R3 P1-6: 16,000 blank-line fail match median took ${blankStats.median.toFixed(2)} ms (samples=${blankStats.samples.map((v) => v.toFixed(1)).join(',')}, expected < 100 ms)`,
+    )
+
+    // 64 messages totaling ~16.6 KB merged into one turn:
+    const chunk = '这是一段用于模拟真实长排队消息的测试正文内容，确保六十四条合计约十六点六千字节。'.repeat(2)
+    const sent64 = Array.from({ length: 64 }, (_, i) => ({
+      id: 1200 + i,
+      text: `msg-${i}: ${chunk}`,
+      bind: bindKey,
+      after: 250,
+      gen: 1,
+      at: t0 + i * 10,
+      state: 'waiting',
+    }))
+    const merged64Text = sent64.map((m) => m.text).join('\n')
+    assert.ok(Buffer.byteLength(merged64Text, 'utf8') > 15_000, '64-message payload must be ~16.6 KB+')
+    const stats64 = measureMedianMs((i) => {
+      const freshSub = { key: 260 + i, seq: 260 + i, ts: tsLater, text: merged64Text }
+      const rec64 = reconcileStrongSent({
+        mineForThis: sent64,
+        entrySubs: [freshSub],
+        allQueueSubs: [],
+        queueShown: false,
+        used: new Set(),
+        existingCarry: [],
+        nowMs: t0 + 5000,
+        agentKind: 'agy',
+        agentStatus: 'working',
+      })
+      assert.equal(rec64.goneIds.size, 64, 'R3 P1-6: all 64 merged messages must reconcile')
+      assert.equal(rec64.arrivedIds.size, 64)
+    })
+    assert.ok(
+      stats64.median < 100,
+      `R3 P1-6: 64-message 16.6KB reconcileStrongSent median took ${stats64.median.toFixed(2)} ms (samples=${stats64.samples.map((v) => v.toFixed(1)).join(',')}, expected < 100 ms)`,
+    )
   }
 }
 
