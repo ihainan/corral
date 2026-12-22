@@ -270,7 +270,8 @@ export function matchesUntimedQueueText(queuedText: string, sentText: string): b
 export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], used: Set<number>): { p: P; s: Submission }[] {
   const out: { p: P; s: Submission }[] = []
   const taken = new Set<number>()
-  for (const p of waiting) {
+  for (let idx = 0; idx < waiting.length; idx++) {
+    const p = waiting[idx]
     const command = isCommand(p.text) ? p.text.trimStart().split(/\s/, 1)[0] : ''
     // (Queued after a turn, it comes after what was sent into that turn later:
     // its own words only, not the next in the log — review q-1; put back
@@ -283,10 +284,27 @@ export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], us
       }
       if (p.unknownResult) {
         if (command && x.text.trimStart().split(/\s/, 1)[0] !== command) return false
-        return (
+        if (
           sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated) ||
           (x.seq === undefined && matchesUntimedQueueText(x.text, p.text))
-        )
+        ) {
+          return true
+        }
+        // Allow an unknownResult send to pair as the head of a consecutive
+        // merged user turn (`A\nB`) so `matchMergedSent` reconciles the group.
+        if (x.seq !== undefined && !command) {
+          const group: P[] = [p]
+          const limit = Math.min(waiting.length, idx + 17)
+          for (let j = idx + 1; j < limit; j++) {
+            const q = waiting[j]
+            if (isCommand(q.text) || !camesAfter(x, q)) break
+            group.push(q)
+            if (sameOrTruncatedMessage(x.text, group.map((m) => m.text).join('\n'), x.imagePaths, x.truncated)) {
+              return true
+            }
+          }
+        }
+        return false
       }
       return (!command || x.text.trimStart().split(/\s/, 1)[0] === command) && (!words || pairWords(x.text).startsWith(words))
     })
@@ -324,7 +342,7 @@ export function matchMergedSent<P extends Waiting>(
     const limit = Math.min(candidates.length, 16)
     for (let i = 0; i < limit; i++) {
       group.push(candidates[i])
-      if (sameMessage(s.text, group.map((x) => x.text).join('\n'), s.imagePaths)) {
+      if (sameOrTruncatedMessage(s.text, group.map((x) => x.text).join('\n'), s.imagePaths, s.truncated)) {
         matchedGroup = [...group]
         break
       }

@@ -6006,6 +6006,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
         allQueueSubs,
         used: u,
         nowMs: Date.now(),
+        agentKind: convo.bind?.agent ?? (agy ? 'agy' : undefined),
         agentStatus: agent?.status,
       })
       for (const ck of claimed.claimedKeys) u.add(ck)

@@ -328,6 +328,7 @@ export interface ClaimQueuedCarryInput {
   allQueueSubs: readonly Submission[]
   used: ReadonlySet<number>
   nowMs: number
+  agentKind?: string | null
   agentStatus?: string | null
   leftTtlMs?: number
 }
@@ -350,20 +351,21 @@ function queueSubMatchesCarry(q: Submission, c: QueuedConsumedCarry): boolean {
  * Pure function: never mutates `carry`, `entrySubs`, `allQueueSubs`, or `used`.
  */
 export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueuedCarryResult {
-  const { carry, entrySubs, allQueueSubs, used, nowMs, agentStatus } = input
+  const { carry, entrySubs, allQueueSubs, used, nowMs, agentKind, agentStatus } = input
   const leftTtlMs = input.leftTtlMs ?? QUEUED_CARRY_LEFT_TTL_MS
-  const isActiveOrBlocked = agentStatus === 'working' || agentStatus === 'blocked'
+  // Only `agy` in approval-blocked state temporarily hides `convo.queued` on the
+  // backend (`convo_agy_input.go`); during normal `working`/`idle`/`done`, a
+  // disappeared queue item means it was genuinely cancelled or already dequeued.
+  const holdExpiry = agentKind === 'agy' && agentStatus === 'blocked'
   const claimedKeys = new Set<number>()
   if (carry.length === 0) return { nextCarry: [], claimedKeys }
 
-  // Drop carries that already left `convo.queued` longer than `leftTtlMs` ago
-  // (only while settled in idle/done and not present in `allQueueSubs`) before
-  // matching against `entrySubs`, so a cancelled queue item never steals a
-  // fresh resend later while an approval-blocked agy queue never expires early.
+  // Unconditionally drop carries that already expired (`>= leftTtlMs` since
+  // leaving `convo.queued` and not currently back in `allQueueSubs`) so an
+  // expired item can NEVER resurrect on a later status transition.
   const liveCarry: QueuedConsumedCarry[] = []
   for (const c of carry) {
     if (
-      !isActiveOrBlocked &&
       c.leftQueueAtMs !== undefined &&
       nowMs - c.leftQueueAtMs >= leftTtlMs &&
       !allQueueSubs.some((q) => queueSubMatchesCarry(q, c))
@@ -427,7 +429,7 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
 
   const nextCarry: QueuedConsumedCarry[] = []
   for (const c of unmatched) {
-    if (consumeStillInQueue(c) || isActiveOrBlocked) {
+    if (consumeStillInQueue(c) || holdExpiry) {
       nextCarry.push(c.leftQueueAtMs !== undefined ? { ...c, leftQueueAtMs: undefined } : c)
       continue
     }
@@ -480,6 +482,7 @@ export function computeMatchedPendingIds<P extends PendingSentLike>(
       allQueueSubs,
       used: usedClone,
       nowMs: input.nowMs ?? Date.now(),
+      agentKind: input.agy ? 'agy' : undefined,
       agentStatus: input.agentStatus,
     })
     for (const k of claimedKeys) usedClone.add(k)

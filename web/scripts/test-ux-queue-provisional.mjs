@@ -41,7 +41,7 @@ const {
   visibleArrivingBanners,
 } = await import(uxModUrl)
 
-const { pairSent, queueRows, sameOrTruncatedMessage } = await import(sentSeenUrl)
+const { matchMergedSent, pairSent, queueRows, sameOrTruncatedMessage } = await import(sentSeenUrl)
 const { buildAgentGroups, normalizeProjectPath } = await import(agentOrderUrl)
 
 const agentsChatSrc = readFileSync(fileURLToPath(new URL('../src/pages/AgentsChat.tsx', import.meta.url)), 'utf8')
@@ -847,7 +847,7 @@ const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta
     used.add(qSubsA[0].key)
     let carry = [{ id: 901, text: 'queued before approval', after: 2, at: t0, queueKey: qSubsA[0].key }]
 
-    // During approval dialog (agentStatus='blocked'), convo.queued=[] for 45s (> 15s).
+    // During approval dialog (agentKind='agy', agentStatus='blocked'), convo.queued=[] for 45s (> 15s).
     for (const dt of [1_000, 16_000, 30_000, 45_000]) {
       const blockedStep = claimQueuedCarryEntries({
         carry,
@@ -855,10 +855,11 @@ const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta
         allQueueSubs: [],
         used,
         nowMs: t0 + dt,
+        agentKind: 'agy',
         agentStatus: 'blocked',
       })
-      assert.equal(blockedStep.nextCarry.length, 1, `carry must not expire while blocked at +${dt}ms`)
-      assert.equal(blockedStep.nextCarry[0].leftQueueAtMs, undefined, 'leftQueueAtMs must stay unset while blocked')
+      assert.equal(blockedStep.nextCarry.length, 1, `carry must not expire while agy blocked at +${dt}ms`)
+      assert.equal(blockedStep.nextCarry[0].leftQueueAtMs, undefined, 'leftQueueAtMs must stay unset while agy blocked')
       carry = blockedStep.nextCarry
     }
 
@@ -893,10 +894,82 @@ const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta
       allQueueSubs: [],
       used,
       nowMs: t0 + 46_000,
+      agentKind: 'agy',
       agentStatus: 'working',
     })
     assert.deepEqual([...claimed.claimedKeys], [3])
     assert.equal(claimed.nextCarry.length, 0)
+  }
+
+  // 12b. P1 round-3 regression (cancel during `working` expires after 15s; expired carry NEVER resurrects):
+  //      While Claude Code / OpenCode is `working`, cancelling a queued item A in
+  //      the terminal starts `leftQueueAtMs`; after 16s A is evicted so resending
+  //      same-text C reconciles C cleanly, and an expired carry never resurrects
+  //      even on subsequent `working` or `agy` `blocked` transitions.
+  {
+    const t0 = now
+    const used = new Set([-501])
+    let carry = [{ id: 951, text: 'cancelled while working', after: 2, at: t0, queueKey: -501 }]
+
+    // Disappears from convo.queued during `working` at t0 + 1000 -> starts TTL clock.
+    const step1 = claimQueuedCarryEntries({
+      carry,
+      entrySubs: [],
+      allQueueSubs: [],
+      used,
+      nowMs: t0 + 1000,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(step1.nextCarry.length, 1)
+    assert.equal(step1.nextCarry[0].leftQueueAtMs, t0 + 1000, 'working cancel must start leftQueueAtMs')
+    carry = step1.nextCarry
+
+    // At +16s while still `working`: expired carry must NOT resurrect (nor in `agy` `blocked`!).
+    const tExpired = t0 + 1000 + 16_000
+    const noResurrectWorking = claimQueuedCarryEntries({
+      carry,
+      entrySubs: [],
+      allQueueSubs: [],
+      used,
+      nowMs: tExpired,
+      agentKind: 'claude',
+      agentStatus: 'working',
+    })
+    assert.equal(noResurrectWorking.nextCarry.length, 0, 'expired carry must evict during working')
+
+    const noResurrectAgyBlocked = claimQueuedCarryEntries({
+      carry,
+      entrySubs: [],
+      allQueueSubs: [],
+      used,
+      nowMs: tExpired,
+      agentKind: 'agy',
+      agentStatus: 'blocked',
+    })
+    assert.equal(noResurrectAgyBlocked.nextCarry.length, 0, 'already-expired carry must NEVER resurrect in agy blocked')
+
+    // User resends same-text C at +16s and it lands at seq=3 while `working` -> C reconciles cleanly!
+    const sentC = [{ id: 952, text: 'cancelled while working', bind: bindKey, after: 2, gen: 1, at: tExpired - 200 }]
+    const entriesC = [
+      { role: 'user', seq: 3, ts: new Date(tExpired).toISOString(), parts: [{ kind: 'text', text: 'cancelled while working' }] },
+    ]
+    const matchedC = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: entriesC,
+      convoQueued: [],
+      agy: false,
+      queueShown: false,
+      agentStatus: 'working',
+      bindKey,
+      zeroKey,
+      sent: sentC,
+      used,
+      queuedCarry: carry,
+      nowMs: tExpired,
+    })
+    assert.deepEqual([...matchedC], [952], 'expired working-cancelled carry must not steal resent C')
   }
 
   // 13. P1 round-2 regression (80 KiB text truncated to 64 KiB by backend `part.truncated = true`):
@@ -988,6 +1061,49 @@ const i18nSrc = readFileSync(fileURLToPath(new URL('../src/i18n.ts', import.meta
     const pairsLong = pairSent(sentUnknownLong, matchLongSubs, new Set())
     assert.equal(pairsLong.length, 1)
     assert.equal(pairsLong[0].s.key, 5)
+  }
+
+  // 15. P2 round-3 regression (unknownResult A + normal B merged into single turn "part 1\npart 2"):
+  //     When logged turn is "part 1\npart 2", pairSent + matchMergedSent reconcile BOTH A and B.
+  //     When logged turn is only "part 2", ONLY B reconciles and A keeps its unknownResult warning!
+  {
+    const t0 = now
+    const waitingAB = [
+      { id: 1201, text: 'part 1', bind: bindKey, after: 2, gen: 1, at: t0, unknownResult: true },
+      { id: 1202, text: 'part 2', bind: bindKey, after: 2, gen: 1, at: t0 + 300 },
+    ]
+
+    // Case 1: merged turn "part 1\npart 2" reconciles both A and B.
+    const mergedSub = [{ key: 6, seq: 6, ts: new Date(t0 + 1000).toISOString(), text: 'part 1\npart 2' }]
+    const pairedMerged = pairSent(waitingAB, mergedSub, new Set())
+    assert.equal(pairedMerged.length, 1)
+    assert.equal(pairedMerged[0].p.id, 1201, 'pairSent must pair unknownResult head A with merged turn')
+    const goneMerged = new Set(pairedMerged.map((f) => f.p.id))
+    for (const { p: q } of matchMergedSent(waitingAB, pairedMerged, goneMerged)) goneMerged.add(q.id)
+    assert.deepEqual([...goneMerged].sort((a, b) => a - b), [1201, 1202], 'matchMergedSent must reconcile both A and B')
+
+    const renderMerged = computeMatchedPendingIds({
+      convoStatus: 'ready',
+      convoGen: 1,
+      convoEntries: [{ role: 'user', seq: 6, ts: new Date(t0 + 1000).toISOString(), parts: [{ kind: 'text', text: 'part 1\npart 2' }] }],
+      convoQueued: [],
+      agy: true,
+      queueShown: false,
+      bindKey,
+      zeroKey,
+      sent: waitingAB,
+      used: new Set(),
+    })
+    assert.deepEqual([...renderMerged].sort((a, b) => a - b), [1201, 1202])
+
+    // Case 2: only "part 2" lands -> only B reconciles, A stays pending with unknownResult warning!
+    const onlyBSub = [{ key: 7, seq: 7, ts: new Date(t0 + 1000).toISOString(), text: 'part 2' }]
+    const pairedOnlyB = pairSent(waitingAB, onlyBSub, new Set())
+    assert.equal(pairedOnlyB.length, 1)
+    assert.equal(pairedOnlyB[0].p.id, 1202, 'when only part 2 lands, only B may reconcile while A stays pending')
+    const goneOnlyB = new Set(pairedOnlyB.map((f) => f.p.id))
+    for (const { p: q } of matchMergedSent(waitingAB, pairedOnlyB, goneOnlyB)) goneOnlyB.add(q.id)
+    assert.deepEqual([...goneOnlyB], [1202])
   }
 }
 
