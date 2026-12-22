@@ -432,6 +432,7 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 	}
 
 	var curScreen string
+	curCols := 40
 	var onSendText func(string)
 	var onSendKeys func([]string) *struct{ Code, Message string }
 	var sentKeys []string
@@ -440,7 +441,7 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 	sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
 		switch method {
 		case "pane.get":
-			return map[string]any{"pane": map[string]any{"cols": 40, "rows": 24}}, nil
+			return map[string]any{"pane": map[string]any{"cols": curCols, "rows": 24}}, nil
 		case "pane.read":
 			return map[string]any{"read": map[string]any{"text": curScreen}}, nil
 		case "pane.send_keys":
@@ -492,21 +493,31 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 		})
 	}
 
-	// --- P0-5: 4 post-paste counterexamples (both normal send and immediate Alt+M send) ---
+	// --- Post-paste hard safety invariants (both normal send and immediate Alt+M send) ---
+	// Hard safety violations after paste MUST fail closed with zero Enter/Alt+M sent:
+	//   - ": find" (search_prompt) -> exit 27
+	//   - "! rm -rf /" (shell_prompt) -> exit 27
+	//   - empty box "> " (paste dropped / not ingested) -> exit 27
+	//   - post-turn feedback survey "?" -> exit 27
+	//   - approval prompt opened mid-paste -> exit 5
+	//   - subagent view / picker opened mid-paste -> exit 27
 	postPasteBad := []struct {
-		name  string
-		after string
+		name     string
+		after    string
+		wantExit int
 	}{
-		{"mutated_draft", r40 + "\n> different\n" + r40 + "\n? for shortcuts\n"},
-		{"search_prompt", r40 + "\n: find\n" + r40 + "\nsearch mode\n"},
-		{"unexpected_folded_1_line", r40 + "\n  ↑ 1 more line\n> hello\n" + r40 + "\n? for shortcuts\n"},
-		{"unexpected_folded_2_lines", r40 + "\n  ↑ 2 more lines\n> hello\n" + r40 + "\n? for shortcuts\n"},
-		{"unexpected_folded_lines", r40 + "\n  ↑ 4 more lines\n> hello\n" + r40 + "\n? for shortcuts\n"},
-		{"unexpected_attachment", r40 + "\n  ▸ 📎 1 media attached\n> hello\n" + r40 + "\n? for shortcuts\n"},
+		{"search_prompt", r40 + "\n: find\n" + r40 + "\nsearch mode\n", exitCheckFailedTyped},
+		{"shell_prompt", r40 + "\n! rm -rf /\n" + r40 + "\nbash mode\n", exitCheckFailedTyped},
+		{"empty_box_dropped", idleEmpty, exitCheckFailedTyped},
+		{"survey_opened", "How was that response? (0: Skip, 1: Good, 2: Bad)\n", exitCheckFailedTyped},
+		{"approval_opened", "Run this command?\n› 1. Allow once\n  2. Deny\nEnter confirm · Esc cancel\n", 5},
+		{"subagent_view_opened", "Read-only trajectory view — use /bots to return\n● Subagent output\n", exitCheckFailedTyped},
+		{"picker_opened", "Quota limit reached\n> 1. Switch model\n  2. Dismiss\nEsc to close\n", exitCheckFailedTyped},
+		{"model_picker_opened", "Select model...\n> 1. Gemini Carbon\n  2. Gemini Neon\n↑/↓ Navigate · Enter Select · Esc to close\n", exitCheckFailedTyped},
 	}
 	for _, tc := range postPasteBad {
 		for _, lenSpec := range []string{"5", "5!"} {
-			t.Run("P0_5_"+tc.name+"_"+lenSpec, func(t *testing.T) {
+			t.Run("PostPaste_Bad_"+tc.name+"_"+lenSpec, func(t *testing.T) {
 				curScreen = idleEmpty
 				onSendKeys = nil
 				onSendText = func(s string) {
@@ -515,83 +526,81 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 					}
 				}
 				res := runSend("afree:"+idleDig, lenSpec, nil, "hello")
-				if res.Exit == 0 {
-					t.Fatalf("P0-5 %s (%s): expected non-zero exit (no Enter/Alt+M), got Exit=0 keys=%v", tc.name, lenSpec, sentKeys)
+				if res.Exit != tc.wantExit {
+					t.Fatalf("PostPaste %s (%s): got Exit=%d (reason=%q), want Exit=%d keys=%v", tc.name, lenSpec, res.Exit, res.Reason, tc.wantExit, sentKeys)
 				}
 				if len(sentKeys) != 0 {
-					t.Fatalf("P0-5 %s (%s): must NOT send Enter/Alt+M after bad post-paste screen, got keys=%v", tc.name, lenSpec, sentKeys)
+					t.Fatalf("PostPaste %s (%s): must NOT send Enter/Alt+M after bad post-paste screen, got keys=%v", tc.name, lenSpec, sentKeys)
 				}
 			})
 		}
 	}
 
-	// Positive P0-5: genuine long paste triggering ↑ N more lines with matching visible tail succeeds.
-	t.Run("P0_5_long_folded_paste_ok", func(t *testing.T) {
-		var longLines []string
-		for i := 1; i <= 10; i++ {
-			longLines = append(longLines, fmt.Sprintf("line %02d of long paste", i))
-		}
-		longText := strings.Join(longLines, "\n")
-		curScreen = idleEmpty
-		onSendKeys = nil
-		onSendText = func(s string) {
-			if strings.HasPrefix(s, "\x1b[200~") {
-				curScreen = r40 + "\n  ↑ 7 more lines\n> line 08 of long paste\n  line 09 of long paste\n  line 10 of long paste\n" + r40 + "\n? for shortcuts\n"
-			}
-		}
-		res := runSend("afree:"+idleDig, fmt.Sprintf("%d", len(longText)), nil, longText)
-		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "enter" {
-			t.Fatalf("P0-5 long folded paste = (exit=%d, keys=%v), want exit 0 + enter", res.Exit, sentKeys)
-		}
-	})
+	// All valid PromptModel renderings on col-0 ">" MUST succeed (Exit == 0, Enter or Alt+M sent),
+	// without brittle reverse-rendering of wantText.
+	r24 := strings.Repeat("─", 24)
+	var inlineFoldLines []string
+	inlineFoldLines = append(inlineFoldLines,
+		"\x1b[90m"+r40,
+		"\x1b[94m>\x1b[39m \x1b[90m↑ 10 more lines\x1b[39m",
+	)
+	for i := 0; i < 17; i++ {
+		inlineFoldLines = append(inlineFoldLines, "  "+strings.Repeat("a", 37))
+	}
+	inlineFoldLines = append(inlineFoldLines, "\x1b[90m"+r40, "\x1b[39m                \x1b[2mGemini Hydrogen · medium")
+	inlineFoldScr := strings.Join(inlineFoldLines, "\n") + "\n"
 
-	// Negative P0-5: 10 explicit lines with ↑ 8 more lines + 3 visible (= 11 != 10) MUST reject!
-	t.Run("P0_5_long_folded_paste_off_by_one_rejected", func(t *testing.T) {
-		var longLines []string
-		for i := 1; i <= 10; i++ {
-			longLines = append(longLines, fmt.Sprintf("line %02d of long paste", i))
+	postPasteGood := []struct {
+		name  string
+		cols  int
+		text  string
+		after string
+	}{
+		{"collapsed_25_lines", 40, strings.Repeat("line\n", 25), r40 + "\n> [Pasted text #1 +25 lines]\n" + r40 + "\n? for shortcuts\n"},
+		{"collapsed_1001_chars", 40, strings.Repeat("汉", 1001), r40 + "\n> [Pasted text #1 1001 chars]\n" + r40 + "\n? for shortcuts\n"},
+		{"future_unknown_chip", 40, strings.Repeat("line\n", 25), r40 + "\n> [25 lines pasted]\n" + r40 + "\n? for shortcuts\n"},
+		{"inline_grey_fold_up", 40, strings.Repeat("a", 999), inlineFoldScr},
+		{"tab_expanded_code", 40, "func f() {\n\treturn 1\n}", r40 + "\n> func f() {\n      return 1\n  }\n" + r40 + "\n? for shortcuts\n"},
+		{"media_attachment_chip", 40, "/tmp/screenshot.png", r40 + "\n  ▸ 📎 1 media attached\n> \n" + r40 + "\n? for shortcuts\n"},
+		{"wrapped_narrow_24col_cjk_url", 24, "查看 https://example.com/very/long/path 中文测试", r24 + "\n> 查看 https://example.c\n  om/very/long/path 中文\n  测试\n" + r24 + "\n? for shortcuts\n"},
+		{"standalone_folded_lines", 40, strings.Repeat("line\n", 10), r40 + "\n  ↑ 7 more lines\n> line 08\n  line 09\n  line 10\n" + r40 + "\n? for shortcuts\n"},
+	}
+	for _, tc := range postPasteGood {
+		for _, spec := range []struct {
+			suffix  string
+			wantKey string
+		}{
+			{"", "enter"},
+			{"!", "alt+m"},
+		} {
+			t.Run("PostPaste_Good_"+tc.name+"_"+spec.wantKey, func(t *testing.T) {
+				curCols = tc.cols
+				defer func() { curCols = 40 }()
+				emptyScr := idleEmpty
+				dig := idleDig
+				if tc.cols == 24 {
+					emptyScr = r24 + "\n> \n" + r24 + "\n? for shortcuts\n"
+					var ok24 bool
+					dig, ok24 = agyBoxDigestWithCols(emptyScr, 24)
+					if !ok24 {
+						t.Fatal("failed to compute 24-col idleDig")
+					}
+				}
+				curScreen = emptyScr
+				onSendKeys = nil
+				onSendText = func(s string) {
+					if strings.HasPrefix(s, "\x1b[200~") {
+						curScreen = tc.after
+					}
+				}
+				lenSpec := fmt.Sprintf("%d%s", len(tc.text), spec.suffix)
+				res := runSend("afree:"+dig, lenSpec, nil, tc.text)
+				if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != spec.wantKey {
+					t.Fatalf("PostPaste good %s (%s) = (exit=%d, reason=%q, keys=%v), want exit 0 + %s", tc.name, spec.wantKey, res.Exit, res.Reason, sentKeys, spec.wantKey)
+				}
+			})
 		}
-		longText := strings.Join(longLines, "\n")
-		curScreen = idleEmpty
-		onSendKeys = nil
-		onSendText = func(s string) {
-			if strings.HasPrefix(s, "\x1b[200~") {
-				curScreen = r40 + "\n  ↑ 8 more lines\n> line 08 of long paste\n  line 09 of long paste\n  line 10 of long paste\n" + r40 + "\n? for shortcuts\n"
-			}
-		}
-		res := runSend("afree:"+idleDig, fmt.Sprintf("%d", len(longText)), nil, longText)
-		if res.Exit == 0 || len(sentKeys) != 0 {
-			t.Fatalf("P0-5 off-by-one folded paste must fail without Enter: exit=%d keys=%v", res.Exit, sentKeys)
-		}
-	})
-
-	// P0-6 squeezed post-paste parity: width-agnostic early hardwrap (and real 47-col CJK wrap)
-	// MUST pass when non-whitespace bytes match verbatim, while any mutated/extra non-whitespace byte MUST reject.
-	t.Run("P0_6_postpaste_squeezed_wrap_and_mutation", func(t *testing.T) {
-		curScreen = idleEmpty
-		onSendKeys = nil
-		onSendText = func(s string) {
-			if strings.HasPrefix(s, "\x1b[200~") {
-				curScreen = r40 + "\n> abcdefghijklmnopqrstuvwxyz0123456789\n  bar\n" + r40 + "\n? for shortcuts\n"
-			}
-		}
-		res := runSend("afree:"+idleDig, "39", nil, "abcdefghijklmnopqrstuvwxyz0123456789bar")
-		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "enter" {
-			t.Fatalf("P0-6 width-agnostic early wrap should succeed with Enter: exit=%d keys=%v", res.Exit, sentKeys)
-		}
-
-		// Any mutated non-whitespace byte (e.g. extra X) MUST still reject without Enter.
-		curScreen = idleEmpty
-		onSendText = func(s string) {
-			if strings.HasPrefix(s, "\x1b[200~") {
-				curScreen = r40 + "\n> Xabcdefghijklmnopqrstuvwxyz0123456789\n  bar\n" + r40 + "\n? for shortcuts\n"
-			}
-		}
-		res = runSend("afree:"+idleDig, "39", nil, "abcdefghijklmnopqrstuvwxyz0123456789bar")
-		if res.Exit == 0 || len(sentKeys) != 0 {
-			t.Fatalf("P0-6 mutated non-whitespace draft must fail without Enter: exit=%d keys=%v", res.Exit, sentKeys)
-		}
-	})
+	}
 
 	// --- P0-8: Clear races (> old -> > new, > go test -> > go / > test / > go test unmarked) MUST stop after Stage 1 with Exit=11 ---
 	t.Run("P0_8_clear_race_old_to_new_aborts_before_stage2", func(t *testing.T) {
@@ -674,6 +683,44 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 		res := runSend("abox:"+vimDig, "keys", []string{"agy_clear_draft"}, "")
 		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "esc" {
 			t.Fatalf("P0-8 explicit Vim NORMAL clear = (exit=%d, keys=%v, text=%q), want exit 0 + esc + ggdG", res.Exit, sentKeys, sentText)
+		}
+	})
+
+	// --- R1 P1 counterexample: literal non-grey "> ↑ 2 more lines\n  tail" digest MUST NOT match SGR-90 grey inline fold ---
+	t.Run("R1_P1_literal_digest_rejected_on_grey_inline_fold", func(t *testing.T) {
+		litScr := r40 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  tail\n" + r40 + "\n? for shortcuts\n"
+		greyScr := r40 + "\n\x1b[94m>\x1b[39m \x1b[90m↑ 2 more lines\x1b[39m\n  tail\n" + r40 + "\n? for shortcuts\n"
+		litDig, okLit := agyBoxDigestWithCols(litScr, 40)
+		greyDig, okGrey := agyBoxDigestWithCols(greyScr, 40)
+		if !okLit || !okGrey || litDig == greyDig {
+			t.Fatalf("P1 digests must both succeed and differ: okLit=%v okGrey=%v lit=%s grey=%s", okLit, okGrey, litDig, greyDig)
+		}
+		curScreen = greyScr
+		onSendKeys = nil
+		onSendText = nil
+		res := runSend("abox:"+litDig, "keys", []string{"agy_clear_draft"}, "")
+		if res.Exit != 10 || len(sentText) != 0 || len(sentKeys) != 0 {
+			t.Fatalf("R1 P1 literal digest on grey inline fold = (exit=%d, reason=%q, text=%q, keys=%v), want exit 10 + 0 delete keys", res.Exit, res.Reason, sentText, sentKeys)
+		}
+	})
+
+	// --- R1 P2-1 counterexample: literal non-grey "> ↑ 2 more lines\n  tail" in Vim NORMAL mode MUST allow stage-2 clear ---
+	t.Run("R1_P2_1_literal_arrow_vim_normal_clears_stage2", func(t *testing.T) {
+		vimLitScr := r40 + "\n\x1b[94m>\x1b[39m ↑ 2 more lines\n  tail\n" + r40 + "\n-- NORMAL --   auto · Gemini\n"
+		vimLitDig, ok := agyBoxDigestWithCols(vimLitScr, 40)
+		if !ok {
+			t.Fatal("failed to compute vimLitDig")
+		}
+		curScreen = vimLitScr
+		onSendKeys = nil
+		onSendText = func(s string) {
+			if s == "ggdG" {
+				curScreen = idleEmpty
+			}
+		}
+		res := runSend("abox:"+vimLitDig, "keys", []string{"agy_clear_draft"}, "")
+		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "esc" {
+			t.Fatalf("R1 P2-1 literal arrow Vim NORMAL clear = (exit=%d, reason=%q, keys=%v, text=%q), want exit 0 + esc + ggdG", res.Exit, res.Reason, sentKeys, sentText)
 		}
 	})
 
@@ -897,4 +944,108 @@ func TestPaneSendAgyRound2PostPasteClearRaceAndSendNowGates(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPaneSendAgyPostPasteBlankFrameRetry verifies that corrald retries
+// transiently blank mid-redraw post-paste screens (exit 0 + Enter when the
+// draft appears on retry) and fails closed with exit 5 + 0 Enter keys when
+// the screen stays blank across all retries.
+func TestPaneSendAgyPostPasteBlankFrameRetry(t *testing.T) {
+	uid := uint32(os.Getuid())
+	home := t.TempDir()
+	agySID := "66666666-6666-4666-8666-666666666666"
+	procRoot, pid, start := makeFakeAgyProcRoot(t, home, "herdr", "w1:p1", agySID)
+	loc, err := NewLocator(LocatorOptions{ProcRoot: procRoot, Home: home, UID: &uid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := NewPathValidator(home, uid, procRoot)
+
+	r40 := strings.Repeat("─", 40)
+	idleEmpty := r40 + "\n> \n" + r40 + "\n? for shortcuts   auto · Gemini\n"
+	pastedScr := r40 + "\n> hello\n" + r40 + "\n? for shortcuts   auto · Gemini\n"
+	idleDig, ok := agyBoxDigestWithCols(idleEmpty, 40)
+	if !ok {
+		t.Fatal("failed to compute idleDig")
+	}
+
+	var (
+		curScreen      string
+		postPasteQueue []string
+		sentKeys       []string
+	)
+	sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+		switch method {
+		case "pane.get":
+			return map[string]any{"pane": map[string]any{"cols": 40, "rows": 24}}, nil
+		case "pane.read":
+			scr := curScreen
+			if len(postPasteQueue) > 0 {
+				scr = postPasteQueue[0]
+				if len(postPasteQueue) > 1 {
+					postPasteQueue = postPasteQueue[1:]
+				}
+			}
+			return map[string]any{"read": map[string]any{"text": scr}}, nil
+		case "pane.send_text":
+			return map[string]any{"ok": true}, nil
+		case "pane.send_keys":
+			if raw, ok := params["keys"].([]any); ok {
+				for _, k := range raw {
+					sentKeys = append(sentKeys, fmt.Sprint(k))
+				}
+			}
+			return map[string]any{"ok": true}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	})
+	val.UpdateHerdrSockets(LocateScopeFull, []string{sock})
+	ps := NewPaneSender(loc, val, NewTmuxExecutor(home), NewHerdrExecutor(uid, newCapReader(procRoot), val))
+	ps.SetRuntimeDirForTest(t.TempDir())
+	ps.sleepFn = func(context.Context, time.Duration) error { return nil }
+
+	t.Run("transient_blank_then_draft_succeeds", func(t *testing.T) {
+		curScreen = idleEmpty
+		// Read 1: initial gate check (idleEmpty); Read 2: post-paste blank redraw (""); Read 3: rendered draft.
+		postPasteQueue = []string{idleEmpty, "", pastedScr}
+		sentKeys = nil
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     agySID,
+			LenSpec: "5",
+			Text:    []byte("hello"),
+			Gate:    "afree:" + idleDig,
+		})
+		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "enter" {
+			t.Fatalf("transient blank frame = (exit=%d, reason=%q, keys=%v), want exit 0 + [enter]", res.Exit, res.Reason, sentKeys)
+		}
+	})
+
+	t.Run("persistent_blank_refuses_exit_5_no_enter", func(t *testing.T) {
+		curScreen = idleEmpty
+		// Read 1: initial gate check (idleEmpty); all post-paste reads remain blank ("").
+		postPasteQueue = []string{idleEmpty, ""}
+		sentKeys = nil
+		res := ps.Send(context.Background(), proto.PaneSendParams{
+			OpID:    proto.NewOpID(time.Now()),
+			Mode:    "herdr",
+			Socket:  sock,
+			Pane:    "w1:p1",
+			PID:     pid,
+			Start:   start,
+			SID:     agySID,
+			LenSpec: "5",
+			Text:    []byte("hello"),
+			Gate:    "afree:" + idleDig,
+		})
+		if res.Exit != 5 || len(sentKeys) != 0 {
+			t.Fatalf("persistent blank frame = (exit=%d, reason=%q, keys=%v), want exit 5 + 0 keys", res.Exit, res.Reason, sentKeys)
+		}
+	})
 }

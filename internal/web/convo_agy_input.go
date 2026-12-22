@@ -390,6 +390,7 @@ func isAgyVirtualSurveyBox(box []string) bool {
 var (
 	agyAuxMoreLinesRe       = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyAuxMoreLinesDownRe   = regexp.MustCompile(`^[ \t]*↓[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
+	agyCollapsedPasteRe     = regexp.MustCompile(`\[Pasted text #[1-9][0-9]* (?:\+[1-9][0-9]* lines|[1-9][0-9]* chars)\]`)
 	agyAuxAttachCollapsedRe = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
 	agyAuxAttachExpandedRe  = regexp.MustCompile(`^[ \t]*▾[ \t]+📎`)
 	agyAuxAttachItemStartRe = regexp.MustCompile(`^[ \t]+[0-9]+\.[ \t]+[^ \t]`)
@@ -1069,6 +1070,7 @@ type agyBoxInfo struct {
 	hasVisibleDraft      bool
 	hasFoldedDraft       bool
 	hasAttachments       bool
+	hasCollapsedPaste    bool
 	hasExtraIndent       bool
 	hasBlankDraftLine    bool
 	hasNonStandardGutter bool
@@ -1121,9 +1123,14 @@ func agySpanAuxFlags(plainLines []string, top, promptIdx, bot int) (hasFolded, h
 	return hasFolded, hasAttach
 }
 
+func agyIsInlineFoldUp(plainLines []string, promptIdx, bot int) bool {
+	return promptIdx+1 < bot && len(plainLines[promptIdx]) > 1 && agyAuxMoreLinesRe.MatchString(plainLines[promptIdx][1:])
+}
+
 func agyBoxSpanHasUserDraft(rawLines, plainLines []string, top, promptIdx, bot int) bool {
 	hasFolded, hasAttach := agySpanAuxFlags(plainLines, top, promptIdx, bot)
-	if hasFolded || hasAttach {
+	inlineFoldUp := agyIsInlineFoldUp(plainLines, promptIdx, bot) && (rawLines == nil || agyLineAllGrey(rawLines[promptIdx], true))
+	if hasFolded || hasAttach || inlineFoldUp {
 		return true
 	}
 	if rawLines == nil {
@@ -1193,6 +1200,10 @@ func agyInspectBoxLines(rawLines, plainLines []string, paneCols int) (agyBoxInfo
 	}
 	chev := plainLines[promptIdx][0]
 	hasFolded, hasAttach := agySpanAuxFlags(plainLines, top, promptIdx, bot)
+	inlineFoldUp := agyIsInlineFoldUp(plainLines, promptIdx, bot) && (rawLines == nil || agyLineAllGrey(rawLines[promptIdx], true))
+	if inlineFoldUp {
+		hasFolded = true
+	}
 	out := make([]string, bot-top+1)
 	if !isAgyPlainRule(plainLines[top]) {
 		out[0] = agyCanonicalTopRule
@@ -1211,6 +1222,14 @@ func agyInspectBoxLines(rawLines, plainLines []string, paneCols int) (agyBoxInfo
 	hasNonStandardGutter := false
 	lastVisibleRawIdx := -1
 	for i := promptIdx; i < bot; i++ {
+		if i == promptIdx && inlineFoldUp {
+			if rawLines != nil {
+				out[i-top] = string(chev) + " " + trimAgyASCIISpace(plainLines[i][1:]) + "\t"
+			} else {
+				out[i-top] = plainLines[i]
+			}
+			continue
+		}
 		if i > promptIdx && agyAuxMoreLinesDownRe.MatchString(plainLines[i]) {
 			out[i-top] = plainLines[i]
 			continue
@@ -1304,7 +1323,9 @@ func agyInspectBoxLines(rawLines, plainLines []string, paneCols int) (agyBoxInfo
 		out[bot-top] = plainLines[bot]
 	}
 	sum := sha256.Sum256([]byte(strings.Join(out, "\n") + "\n"))
-	visDraft := strings.Join(displayParts, " ")
+	joinedDisplay := strings.Join(displayParts, " ")
+	hasCollapsedPaste := len(displayParts) > 0 && agyCollapsedPasteRe.MatchString(joinedDisplay)
+	visDraft := joinedDisplay
 	if len(rawDraftLines) == 1 && !hasExtraIndent {
 		visDraft = rawDraftLines[0]
 	}
@@ -1317,10 +1338,11 @@ func agyInspectBoxLines(rawLines, plainLines []string, paneCols int) (agyBoxInfo
 		hasVisibleDraft:      hasVisible,
 		hasFoldedDraft:       hasFolded,
 		hasAttachments:       hasAttach,
+		hasCollapsedPaste:    hasCollapsedPaste,
 		hasExtraIndent:       hasExtraIndent,
 		hasBlankDraftLine:    hasBlankDraftLine,
 		hasNonStandardGutter: hasNonStandardGutter,
-		complete:             !hasFolded && !hasAttach,
+		complete:             !hasFolded && !hasAttach && !hasCollapsedPaste,
 		visibleLines:         visLines,
 		rawDraftLines:        rawDraftLines,
 		visibleDraft:         visDraft,
@@ -2804,6 +2826,7 @@ function span_has_draft(top, pi, bot,  i, vis) {
   for (i = top + 1; i < pi; i++) {
     if (pl[i] ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/ || index(pl[i], "\360\237\223\216") > 0) return 1
   }
+  if (pi + 1 < bot && substr(pl[pi], 2) ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/ && line_all_grey(raw[pi], 1)) return 1
   for (i = pi; i < bot; i++) {
     if (i > pi && pl[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) return 1
     vis = (i == pi) ? substr(pl[i], 2) : pl[i]
@@ -2855,6 +2878,10 @@ function emit_prompt_box(canon,  ws, i, cand_bot, fn, has_tab, has_ud, prev_nb, 
       for (i = r + 1; i < pi; i++) print pl[i]
       chev = substr(pl[pi], 1, 1)
       for (i = pi; i < cand_bot; i++) {
+        if (i == pi && pi + 1 < cand_bot && substr(pl[i], 2) ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/ && line_all_grey(raw[i], 1)) {
+          print chev " " trim_sp(substr(pl[i], 2)) "\t"
+          continue
+        }
         if (i > pi && pl[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
           print pl[i]
           continue
@@ -2944,9 +2971,19 @@ END {
   n = NR - pi
   folded = 0
   for (i = 2; i < NR; i++) {
-    if (a[i] ~ /^[ 	]*(\342\206\221|\342\206\223)[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
+    if (i < pi && a[i] ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
       t = a[i]
-      sub(/^[ 	]*(\342\206\221|\342\206\223)[ 	]+/, "", t)
+      sub(/^[ 	]*\342\206\221[ 	]+/, "", t)
+      sub(/[ 	]+more[ 	]+lines?[ 	]*$/, "", t)
+      folded += (t + 0)
+    } else if (i == pi && pi + 1 < NR && a[i] ~ /^[>!:][ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?\t$/) {
+      t = substr(a[i], 2)
+      sub(/^[ 	]*\342\206\221[ 	]+/, "", t)
+      sub(/[ 	]+more[ 	]+lines?\t$/, "", t)
+      folded += (t + 0)
+    } else if (i > pi && a[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
+      t = a[i]
+      sub(/^[ 	]*\342\206\223[ 	]+/, "", t)
       sub(/[ 	]+more[ 	]+lines?[ 	]*$/, "", t)
       folded += (t + 0)
     }
@@ -3134,173 +3171,6 @@ END {
   if (is_p || (has_nav && has_esc)) { print (has_wc ? "dialog_working" : "dialog"); exit }
   if (index(lf, "enter confirm") > 0 || index(lf, "\342\206\221/\342\206\223 navigate") > 0 || has_choice) { print "waiting"; exit }
   print (has_wc ? "working" : "unknown")
-}'`
-
-// agyPostPastePipe verifies that the post-paste extracted box on stdin holds
-// the expected text from want-file "$1" on a col-0 ">" prompt with no
-// unexpected attachments ("📎") and no downward fold ("↓ N more line(s)"),
-// using column-width-agnostic ASCII-whitespace-stripped matching in strict
-// parity with corrald's agyPostPasteMatchesBox.
-// Only injected into SSH scripts for afree: paste sends (never on key sends).
-const agyPostPastePipe = `LC_ALL=C awk -v cols="${pcols:-0}" -v wf="$1" '
-function max_dw(p,  t, n1, n2, n0) {
-  t = p
-  n1 = gsub(/[\040-\176]/, "", t)
-  n2 = gsub(/[\300-\377]/, "", t)
-  n0 = gsub(/[\200-\277]/, "", t)
-  if (length(t) > 0) return -1
-  return n1 + 2 * n2
-}
-function lead_ok(ld, wl, is_ps) {
-  if (is_ps) return (index(wl, "\t") == 0 ? ld == wl : length(ld) >= length(wl))
-  return (index(wl, "\t") == 0 ? length(ld) <= length(wl) : 1)
-}
-BEGIN {
-  want = ""; fw = 1
-  while ((getline wl < wf) > 0) {
-    gsub(/\000/, "", wl); sub(/\r$/, "", wl)
-    if (fw) { want = wl; fw = 0 } else { want = want "\n" wl }
-  }
-  close(wf)
-  gsub(/\r/, "\n", want)
-  sub(/\n+$/, "", want)
-}
-{ a[NR] = $0 }
-END {
-  if (NR < 3 || want == "") exit 1
-  pi = 0
-  for (i = 2; i < NR; i++) {
-    if (a[i] ~ /^[>!:]([ 	]|$)/) { pi = i; break }
-  }
-  if (!pi || substr(a[pi], 1, 1) != ">") exit 1
-  want_has_clip = (index(want, "\360\237\223\216") > 0) ? 1 : 0
-  folded_up = 0
-  for (i = 2; i < pi; i++) {
-    if (!want_has_clip && index(a[i], "\360\237\223\216") > 0) exit 1
-    if (a[i] ~ /^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) {
-      t = a[i]; sub(/^[ 	]*\342\206\221[ 	]+/, "", t); sub(/[ 	]+more[ 	]+lines?[ 	]*$/, "", t)
-      folded_up += (t + 0)
-    }
-  }
-  m = 0
-  for (i = pi; i < NR; i++) {
-    if (i > pi && a[i] ~ /^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/) exit 1
-    if (i == pi) {
-      s = substr(a[i], 2)
-      sub(/^ /, "", s)
-      sub(/[ 	]+$/, "", s)
-    } else {
-      s = a[i]
-      sub(/[ 	]+$/, "", s)
-      sub(/^  /, "", s)
-    }
-    rl[++m] = s
-  }
-  while (m > 0 && rl[m] ~ /^[ 	]*$/) m--
-  if (m == 0) exit 1
-  np_cnt = split(want, paras, "\n")
-  if (folded_up + m < np_cnt) exit 1
-  want_sq = want
-  gsub(/[ 	\r\n]+/, "", want_sq)
-  vis_sq = ""
-  for (i = 1; i <= m; i++) vis_sq = vis_sq rl[i]
-  gsub(/[ 	\r\n]+/, "", vis_sq)
-  wl_sq = length(want_sq)
-  vl_sq = length(vis_sq)
-  if (wl_sq == 0 || vl_sq == 0) exit 1
-  pcols = (cols ~ /^[0-9]+$/) ? (cols + 0) : 0
-  if (pcols < 12 && a[1] ~ /^(\342\224\200)+$/ && length(a[1]) >= 36) pcols = int(length(a[1]) / 3)
-  all_short = 0
-  if (pcols >= 16) {
-    lim = pcols - 8
-    all_short = 1
-    for (i = 1; i <= np_cnt; i++) {
-      dw = max_dw(paras[i])
-      if (dw < 0 || dw > lim) {
-        all_short = 0; break
-      }
-    }
-  }
-  if (all_short) {
-    if (folded_up + m != np_cnt) exit 1
-    for (i = 1; i <= m; i++) {
-      p0 = paras[folded_up + i]; sub(/[ 	]+$/, "", p0)
-      if (rl[i] != p0) exit 1
-    }
-    exit 0
-  }
-  if (folded_up == 0 && m == 1 && np_cnt == 1 && index(want, "\t") == 0) {
-    w0 = want; sub(/[ 	]+$/, "", w0)
-    exit (rl[1] == w0 ? 0 : 1)
-  }
-  if (folded_up == 0) {
-    if (vis_sq != want_sq) exit 1
-    pos = 1; wl_all = length(want); prev_r = 0
-    for (r = 1; r <= m; r++) {
-      t = rl[r]; sub(/^[ 	]+/, "", t)
-      if (t == "") continue
-      ld = substr(rl[r], 1, length(rl[r]) - length(t))
-      nlc = 0; lstart = pos
-      while (pos <= wl_all && substr(want, pos, 1) ~ /[ 	\n]/) {
-        if (substr(want, pos, 1) == "\n") { nlc++; lstart = pos + 1 }
-        pos++
-      }
-      wld = substr(want, lstart, pos - lstart)
-      tl = length(t)
-      if (pos + tl - 1 > wl_all || substr(want, pos, tl) != t) exit 1
-      if (prev_r == 0) {
-        if (r - 1 != nlc || !lead_ok(ld, wld, 1)) exit 1
-      } else if (nlc >= 1) {
-        if (r - prev_r - 1 != nlc - 1 || !lead_ok(ld, wld, 1)) exit 1
-      } else {
-        if (r - prev_r - 1 != 0 || !lead_ok(ld, wld, 0)) exit 1
-      }
-      prev_r = r
-      pos += tl
-    }
-    while (pos <= wl_all && substr(want, pos, 1) ~ /[ 	\n]/) pos++
-    exit (pos > wl_all ? 0 : 1)
-  }
-  if (wl_sq <= vl_sq) exit 1
-  if (wl_sq - vl_sq < folded_up) exit 1
-  if (substr(want_sq, wl_sq - vl_sq + 1) != vis_sq) exit 1
-  pos = length(want)
-  while (pos >= 1 && substr(want, pos, 1) ~ /[ 	\n]/) pos--
-  next_r = 0; top_r = 0; top_k = 0
-  for (r = m; r >= 1; r--) {
-    t = rl[r]; sub(/^[ 	]+/, "", t)
-    if (t == "") continue
-    ld = substr(rl[r], 1, length(rl[r]) - length(t))
-    if (next_r > 0) {
-      gnl = 0
-      while (pos >= 1 && substr(want, pos, 1) ~ /[ 	\n]/) {
-        if (substr(want, pos, 1) == "\n") gnl++
-        pos--
-      }
-      vb = next_r - r - 1
-      if (gnl >= 1) { if (vb != gnl - 1) exit 1 }
-      else { if (vb != 0) exit 1 }
-    }
-    tl = length(t)
-    if (pos < tl || substr(want, pos - tl + 1, tl) != t) exit 1
-    ms = pos - tl + 1
-    k = ms
-    while (k > 1 && substr(want, k - 1, 1) ~ /[ 	]/) k--
-    wld = substr(want, k, ms - k)
-    is_ps = (k == 1 || substr(want, k - 1, 1) == "\n") ? 1 : 0
-    if (!lead_ok(ld, wld, is_ps)) exit 1
-    pos = ms - 1
-    next_r = r; top_r = r; top_k = k
-  }
-  if (top_r > 1) {
-    lnl = 0; k = top_k - 1
-    while (k >= 1 && substr(want, k, 1) ~ /[ 	\n]/) {
-      if (substr(want, k, 1) == "\n") lnl++
-      k--
-    }
-    if (lnl < top_r) exit 1
-  }
-  exit 0
 }'`
 
 // agyQueueDigestPipe extracts ALL active (non-paused) queued messages directly

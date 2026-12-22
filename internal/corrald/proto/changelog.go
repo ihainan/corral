@@ -28,9 +28,11 @@ var defaultChangelog = []ChangelogEntry{
 		Version: "2026-12-22",
 		Zh: []string{
 			"升级 Antigravity 终端的输入框与安全门禁核对：兼容窄屏下中断提示、压缩取消提示及展开态附件列表的折行显示；存在折叠草稿行或已附加媒体时不再误判为空输入框；为中断、面板关闭 Esc 与立即发送增加发键前实时画面核对，防止面板或审批切换瞬间误按；同时补齐新审批标题与子智能体只读视图的排除规则。",
+			"识别 Antigravity 终端对多行或超长单行粘贴内容的折叠占位显示以及输入框首行内联的向上折叠行提示，并将粘贴后、提交前的门禁收口为核对进程归属、普通输入态提示符、无审批或弹窗遮挡以及输入框非空四项硬安全不变量，避免因折叠占位、折行或媒体附件芯片触发误拦。",
 		},
 		En: []string{
 			"Upgraded Antigravity terminal input-box and send-gate verification: handles narrow-width wrapped interrupted/compaction headers and expanded attachment rows, treats folded draft lines and attached media as non-empty so new messages cannot overwrite them, adds live pre-send screen gates for interrupt, panel Escape, and send-now actions so rapid UI transitions cannot misdeliver keys, and expands exclusions for new approval prompts and read-only subagent views.",
+			"Recognizes Antigravity terminal collapsed paste placeholders and inline scrolled-up fold indicators on the prompt row, and aligns post-paste pre-submit checks on four hard safety invariants (foreground process identity, normal chat prompt chevron, no active approval/modal/subagent view, and non-empty draft box) so collapsed chips, wrapped lines, or media attachments no longer trigger false rejections.",
 		},
 	},
 	{

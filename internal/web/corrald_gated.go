@@ -1482,6 +1482,9 @@ func corraldSupportsGate(cl *gw.Client, req gatedReq, lenSpec string, isCallGate
 		if hello == nil || !hello.HasFeature(proto.FeatureAgyPhase1) || !hello.HasFeature(proto.FeatureAgyClassfixV3) {
 			return false, true
 		}
+		if (strings.HasPrefix(req.Gate, "afree:") || strings.HasPrefix(req.Gate, "abox:")) && !hello.HasFeature(proto.FeatureAgyClassfixV4) {
+			return false, true
+		}
 		if (req.Gate == "afree:"+agySurveyBoxDigest || (req.Gate == "amode" && req.AgySurveyRecover)) && !hello.HasFeature(proto.FeatureAgySurveyRecover) {
 			return false, true
 		}
