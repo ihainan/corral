@@ -8,6 +8,7 @@ import {
 } from './newAgentPolicy'
 import {
   camesAfter,
+  isCommand,
   matchMergedSent,
   matchesUntimedQueueText,
   pairSent,
@@ -16,6 +17,7 @@ import {
   sameMessage,
   sameOrTruncatedMessage,
   squeezed,
+  type MatchStrength,
   type Submission,
   type Waiting,
 } from './sentSeen'
@@ -248,6 +250,8 @@ export interface QueuedConsumedCarry {
 export interface PendingSentLike extends Waiting {
   bind: string
   gen: number
+  state?: string
+  was?: string
 }
 
 export interface ConvoEntryPartLike {
@@ -268,7 +272,14 @@ export interface ReconcilePendingInput<P extends PendingSentLike> {
   convoStatus: string
   convoGen: number
   convoEntries: readonly ConvoEntryLike[]
-  convoQueued?: { text: string; ts?: string; from?: string; note?: boolean }[]
+  convoQueued?: readonly {
+    text: string
+    ts?: string
+    from?: string
+    note?: boolean
+    image_count?: number
+    imageCount?: number
+  }[]
   agy: boolean
   queueShown: boolean
   agentStatus?: string | null
@@ -412,7 +423,9 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
   const consumeStillInQueue = (c: QueuedConsumedCarry): boolean => {
     let idx = remainingQueue.findIndex((q) => q.key === c.queueKey)
     if (idx < 0) {
-      idx = remainingQueue.findIndex((q) => sameMessage(q.text, c.text) || matchesUntimedQueueText(q.text, c.text))
+      idx = remainingQueue.findIndex(
+        (q) => sameMessage(q.text, c.text) || matchesUntimedQueueText(q.text, c.text, q.imageCount),
+      )
     }
     if (idx < 0) return false
     remainingQueue.splice(idx, 1)
@@ -434,20 +447,33 @@ export function claimQueuedCarryEntries(input: ClaimQueuedCarryInput): ClaimQueu
   return { nextCarry: nextCarry.slice(-QUEUED_CARRY_MAX), claimedKeys }
 }
 
+export interface PendingMatchResult {
+  strongGone: Set<number>
+  weakSuppressed: Set<number>
+  allHidden: Set<number>
+}
+
 /**
  * Pure, side-effect-free counterpart to `AgentsChat`'s `sent` reconciliation
- * effect. Called synchronously during render to exclude pending optimistic
- * sends that are already present in `convo.entries` or visible `convo.queued`,
- * eliminating the 1-frame double-bubble flash and scroll-height jump without
- * mutating `used`, `queuedCarry`, `arrived`, drafts, or React state.
+ * effect, splitting strong delivery matches (logged turns or exact timestamped
+ * queue rows) from weak untimed screen-scraped queue matches.
+ *
+ * Weak untimed matches are ONLY eligible to suppress the duplicate pending
+ * bubble during render while `<Queue>` is visible (`queueShown === true`), and
+ * NEVER suppress `unknownResult`, `stuck`, or uncertain-draft (`was`) items.
  */
-export function computeMatchedPendingIds<P extends PendingSentLike>(
+export function computePendingMatches<P extends PendingSentLike>(
   input: ReconcilePendingInput<P>,
-): Set<number> {
+): PendingMatchResult {
+  const empty: PendingMatchResult = {
+    strongGone: new Set(),
+    weakSuppressed: new Set(),
+    allHidden: new Set(),
+  }
   const canReconcileSent =
     input.convoStatus === 'ready' ||
     (input.agy && input.convoStatus === 'none' && (input.convoQueued?.length ?? 0) > 0)
-  if (!canReconcileSent) return new Set()
+  if (!canReconcileSent) return empty
 
   const ofThis = (bind: string) => bind === input.bindKey || (!!input.zeroKey && bind === input.zeroKey)
   const mineForThis: P[] = []
@@ -458,7 +484,7 @@ export function computeMatchedPendingIds<P extends PendingSentLike>(
     if (q.gen !== input.convoGen) q = { ...q, gen: input.convoGen, after: -Infinity }
     mineForThis.push(q)
   }
-  if (mineForThis.length === 0) return new Set()
+  if (mineForThis.length === 0) return empty
 
   const carry = input.queuedCarry ?? []
   const recentEntries = recentUserEntrySlice(input.convoEntries, carry.length > 0 ? [...mineForThis, ...carry] : mineForThis)
@@ -482,10 +508,13 @@ export function computeMatchedPendingIds<P extends PendingSentLike>(
 
   const subs: Submission[] = [...entrySubs, ...(input.queueShown ? allQueueSubs : [])]
   const found = pairSent(mineForThis, subs, usedClone)
-  if (found.length === 0) return new Set()
+  if (found.length === 0) return empty
 
-  const gone = new Set<number>(found.map((f) => f.p.id))
-  for (const { p, s } of found) {
+  const strongFound = found.filter((f) => f.strength === 'strong')
+  const weakFound = found.filter((f) => f.strength === 'weak')
+
+  const strongGone = new Set<number>(strongFound.map((f) => f.p.id))
+  for (const { p, s } of strongFound) {
     if (!p.unqueued) continue
     const whole = squeezed(s.text)
     const group = mineForThis.filter((q) => q.unqueued).sort((a, b) => a.id - b.id)
@@ -494,19 +523,397 @@ export function computeMatchedPendingIds<P extends PendingSentLike>(
       for (let j = at; j < group.length; j++) {
         if (j === i) continue
         if (squeezed(group.slice(i, j + 1).map((q) => q.text).join('\n')) === whole) {
-          for (const q of group.slice(i, j + 1)) gone.add(q.id)
+          for (const q of group.slice(i, j + 1)) strongGone.add(q.id)
           break run
         }
       }
     }
   }
 
-  const mergedMatches = matchMergedSent(mineForThis, found, gone)
+  const mergedMatches = matchMergedSent(mineForThis, strongFound, strongGone)
   for (const { p: q } of mergedMatches) {
-    gone.add(q.id)
+    strongGone.add(q.id)
   }
 
-  return gone
+  const weakSuppressed = new Set<number>()
+  if (input.queueShown) {
+    for (const { p } of weakFound) {
+      if (strongGone.has(p.id)) continue
+      if (p.unknownResult || p.state === 'stuck' || p.was !== undefined) continue
+      weakSuppressed.add(p.id)
+    }
+  }
+
+  const allHidden = new Set<number>(strongGone)
+  for (const id of weakSuppressed) allHidden.add(id)
+  return { strongGone, weakSuppressed, allHidden }
+}
+
+/**
+ * Pure, side-effect-free counterpart to `AgentsChat`'s `sent` reconciliation
+ * effect. Called synchronously during render to exclude pending optimistic
+ * sends that are already present in `convo.entries` or visible `convo.queued`,
+ * eliminating the 1-frame double-bubble flash and scroll-height jump without
+ * mutating `used`, `queuedCarry`, `arrived`, drafts, or React state.
+ */
+export function computeMatchedPendingIds<P extends PendingSentLike>(
+  input: ReconcilePendingInput<P>,
+  outWeakSuppressed?: Set<number>,
+): Set<number> {
+  const res = computePendingMatches(input)
+  if (outWeakSuppressed) {
+    for (const id of res.weakSuppressed) outWeakSuppressed.add(id)
+  }
+  return res.allHidden
+}
+
+export interface ReconcileCommitResult<P extends PendingSentLike> {
+  strongFound: { p: P; s: Submission; strength: MatchStrength }[]
+  weakFound: { p: P; s: Submission; strength: MatchStrength }[]
+  goneIds: Set<number>
+  arrivedIds: Set<number>
+  clearDraftIds: Set<number>
+  claimedUsedKeys: Set<number>
+  nextCarry: QueuedConsumedCarry[]
+  anyArrived: boolean
+}
+
+/**
+ * Pure commit-time reconciliation logic enforcing strong/weak evidence
+ * separation:
+ * - Only `strength === 'strong'` matches (logged turns `s.seq !== undefined` or
+ *   exact timestamped structured queue rows `s.ts`) permanently remove `Sent`,
+ *   record `arrived`, claim `used` keys, append `queuedCarry`, and clear `was`
+ *   drafts.
+ * - `strength === 'weak'` untimed screen-scraped queue rows NEVER remove `Sent`,
+ *   NEVER clear `was` drafts, NEVER write `arrived`, and NEVER consume `used`.
+ */
+export function reconcileStrongSent<P extends PendingSentLike>(input: {
+  mineForThis: P[]
+  entrySubs: readonly Submission[]
+  allQueueSubs: readonly Submission[]
+  queueShown: boolean
+  used: ReadonlySet<number>
+  existingCarry: readonly QueuedConsumedCarry[]
+  nowMs: number
+  agentKind?: string | null
+  agentStatus?: string | null
+}): ReconcileCommitResult<P> {
+  const claimedUsedKeys = new Set<number>()
+  const workingUsed = new Set<number>(input.used)
+  let nextCarry: QueuedConsumedCarry[] = [...input.existingCarry]
+
+  if (input.existingCarry.length > 0) {
+    const claimed = claimQueuedCarryEntries({
+      carry: input.existingCarry,
+      entrySubs: input.entrySubs,
+      allQueueSubs: input.allQueueSubs,
+      used: workingUsed,
+      nowMs: input.nowMs,
+      agentKind: input.agentKind,
+      agentStatus: input.agentStatus,
+    })
+    for (const ck of claimed.claimedKeys) {
+      claimedUsedKeys.add(ck)
+      workingUsed.add(ck)
+    }
+    nextCarry = claimed.nextCarry
+  }
+
+  const subs: Submission[] = [...input.entrySubs, ...(input.queueShown ? input.allQueueSubs : [])]
+  const found = pairSent(input.mineForThis, subs, workingUsed)
+  const strongFound = found.filter((f) => f.strength === 'strong')
+  const weakFound = found.filter((f) => f.strength === 'weak')
+
+  const goneIds = new Set<number>()
+  const arrivedIds = new Set<number>()
+  const clearDraftIds = new Set<number>()
+  let anyArrived = false
+
+  for (const { p, s } of strongFound) {
+    claimedUsedKeys.add(s.key)
+    workingUsed.add(s.key)
+    goneIds.add(p.id)
+    if (s.seq === undefined) {
+      nextCarry = appendQueuedCarry(nextCarry, {
+        id: p.id,
+        text: p.text,
+        after: p.after,
+        afterTs: p.afterTs,
+        at: p.at,
+        queueKey: s.key,
+      })
+    }
+    if (
+      sameMessage(s.text, p.text, s.imagePaths) ||
+      sameOrTruncatedMessage(s.text, p.text, s.imagePaths, s.truncated)
+    ) {
+      arrivedIds.add(p.id)
+      anyArrived = true
+      if (p.was !== undefined) {
+        clearDraftIds.add(p.id)
+      }
+    }
+  }
+
+  // Codex unqueued batch submitted together via one Enter.
+  for (const { p, s } of strongFound) {
+    if (!p.unqueued) continue
+    const whole = squeezed(s.text)
+    const group = input.mineForThis.filter((q) => q.unqueued).sort((a, b) => a.id - b.id)
+    const at = group.findIndex((q) => q.id === p.id)
+    run: for (let i = 0; i <= at; i++) {
+      for (let j = at; j < group.length; j++) {
+        if (j === i) continue
+        if (squeezed(group.slice(i, j + 1).map((q) => q.text).join('\n')) === whole) {
+          for (const q of group.slice(i, j + 1)) {
+            goneIds.add(q.id)
+            arrivedIds.add(q.id)
+            anyArrived = true
+            if (q.was !== undefined) clearDraftIds.add(q.id)
+          }
+          break run
+        }
+      }
+    }
+  }
+
+  // Multi-message merged logged user turns.
+  const mergedMatches = matchMergedSent(input.mineForThis, strongFound, goneIds)
+  for (const { p: q } of mergedMatches) {
+    goneIds.add(q.id)
+    arrivedIds.add(q.id)
+    anyArrived = true
+    if (q.was !== undefined) {
+      clearDraftIds.add(q.id)
+    }
+  }
+
+  return {
+    strongFound,
+    weakFound,
+    goneIds,
+    arrivedIds,
+    clearDraftIds,
+    claimedUsedKeys,
+    nextCarry: nextCarry.slice(-QUEUED_CARRY_MAX),
+    anyArrived,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: Protected pending cap, P0-1 sent-missing safety, P1-1 idle timer
+// ---------------------------------------------------------------------------
+
+export const PENDING_NORMAL_MAX = 5
+export const PENDING_PROTECTED_MAX = 10
+
+/**
+ * Appends a pending sent item while protecting unresolved anomaly items
+ * (`unknownResult` or `state === 'stuck'`) from being silently evicted by
+ * the 5-item cap for normal `sending`/`waiting` items. Chronological order is
+ * preserved.
+ */
+export function appendPendingSent<P extends { state: string; unknownResult?: boolean }>(
+  list: readonly P[],
+  item: P,
+  maxNormal = PENDING_NORMAL_MAX,
+  maxProtected = PENDING_PROTECTED_MAX,
+): P[] {
+  const combined = [...list, item]
+  const isProtected = (p: P) => Boolean(p.unknownResult || p.state === 'stuck')
+  let normCount = 0
+  let protCount = 0
+  const keep = new Array<boolean>(combined.length).fill(false)
+  for (let i = combined.length - 1; i >= 0; i--) {
+    if (isProtected(combined[i])) {
+      if (protCount < maxProtected) {
+        keep[i] = true
+        protCount++
+      }
+    } else {
+      if (normCount < maxNormal) {
+        keep[i] = true
+        normCount++
+      }
+    }
+  }
+  return combined.filter((_, i) => keep[i])
+}
+
+export interface SentMissingResultLike {
+  waiting: boolean
+  known: boolean
+  view?: string
+  went?: { agent: string; type?: string; description?: string } | null
+}
+
+/**
+ * Applies a `POST /conversation/sent-missing` response to a waiting `Sent`
+ * record. Enforces P0-1 strictly: `r.known && !r.waiting` ONLY records
+ * `notInInput: true` and clears `look`, NEVER deletes the item, NEVER clears
+ * `was`, and NEVER overwrites `unknownResult`.
+ */
+export function applySentMissingResult<
+  P extends {
+    state: 'sending' | 'waiting' | 'stuck'
+    queued?: boolean
+    unqueued?: boolean
+    unknownResult?: boolean
+    notInInput?: boolean
+    look?: { went: { agent: string; type?: string; description?: string } } | 'looking'
+  },
+>(q: P, r: SentMissingResultLike): P {
+  if (r.went) {
+    return { ...q, look: { went: r.went } }
+  }
+  if (r.known && r.waiting && (!r.view || r.view === 'main')) {
+    return {
+      ...q,
+      look: undefined,
+      notInInput: false,
+      state: 'stuck',
+      queued: false,
+      ...(q.queued ? { unqueued: true } : {}),
+    }
+  }
+  if (r.known && !r.waiting) {
+    return { ...q, look: undefined, notInInput: true }
+  }
+  return { ...q, look: undefined }
+}
+
+export interface PendingTimerItem {
+  id: number
+  bind: string
+  text: string
+  at: number
+  state: 'sending' | 'waiting' | 'stuck'
+  unknownResult?: boolean
+  looked?: boolean
+  quiet?: boolean
+  idleSinceMs?: number
+  look?: { went: { agent: string; type?: string; description?: string } } | 'looking'
+}
+
+/**
+ * Keeps each waiting item's `idleSinceMs` anchor synchronized with the agent's
+ * busy state:
+ * - While `isBusyNow` (`working || agent?.status === 'working'`) or suppressed
+ *   by a visible untimed queue (`weakHiddenIds`), clears `idleSinceMs` so the
+ *   30s sync-delay timer is paused.
+ * - When transitioning to non-working (`!isBusyNow`), stamps `idleSinceMs` to
+ *   `nowMs` if unset (preserving `p.at` when the message was sent while already
+ *   idle).
+ */
+export function syncPendingIdleAnchors<P extends PendingTimerItem>(
+  sent: readonly P[],
+  opts: {
+    ofThis: (bind: string) => boolean
+    isBusyNow: boolean
+    nowMs: number
+    weakHiddenIds?: ReadonlySet<number>
+  },
+): P[] | null {
+  let changed = false
+  const next = sent.map((p) => {
+    if (p.state !== 'waiting' || p.unknownResult || !opts.ofThis(p.bind) || isCommand(p.text)) {
+      return p
+    }
+    const paused = opts.isBusyNow || Boolean(opts.weakHiddenIds?.has(p.id))
+    if (paused) {
+      if (p.idleSinceMs !== undefined) {
+        changed = true
+        return { ...p, idleSinceMs: undefined }
+      }
+      return p
+    }
+    if (!p.quiet && p.idleSinceMs === undefined) {
+      changed = true
+      return { ...p, idleSinceMs: opts.nowMs }
+    }
+    return p
+  })
+  return changed ? next : null
+}
+
+/**
+ * Computes upcoming timer deadlines for waiting pending items. While
+ * `isBusyNow` is true, `quietAfterMs` (30s) is paused and NOT scheduled,
+ * preventing both false-positive sync warnings during long turns and expired
+ * timer spin loops.
+ */
+export function computePendingTimerDues<P extends PendingTimerItem>(
+  open: readonly P[],
+  opts: {
+    panelOpen: boolean
+    isBusyNow: boolean
+    weakHiddenIds?: ReadonlySet<number>
+    commandNoteMs: number
+    lookAfterMs: number
+    quietAfterMs: number
+  },
+): number[] {
+  const dues: number[] = []
+  for (const p of open) {
+    if (p.state !== 'waiting' || p.unknownResult) continue
+    if (opts.weakHiddenIds?.has(p.id)) continue
+    if (isCommand(p.text)) {
+      if (!opts.panelOpen) dues.push(p.at + opts.commandNoteMs)
+      continue
+    }
+    if (!p.looked) dues.push(p.at + opts.lookAfterMs)
+    if (!p.quiet && !opts.isBusyNow) {
+      const idleBase = p.idleSinceMs ?? p.at
+      dues.push(idleBase + opts.quietAfterMs)
+    }
+  }
+  return dues
+}
+
+/**
+ * Advances pending timer states at `nowMs` for items belonging to the active
+ * conversation. Returns `null` when nothing changed so callers avoid redundant
+ * React state updates.
+ */
+export function advancePendingTimers<P extends PendingTimerItem>(
+  sent: readonly P[],
+  opts: {
+    ofThis: (bind: string) => boolean
+    panelOpenNow: boolean
+    isBusyNow: boolean
+    nowMs: number
+    weakHiddenIds?: ReadonlySet<number>
+    commandNoteMs: number
+    lookAfterMs: number
+    lookWithinMs: number
+    quietAfterMs: number
+  },
+): P[] | null {
+  const next = sent.flatMap((p) => {
+    if (p.state !== 'waiting' || p.unknownResult || !opts.ofThis(p.bind)) return [p]
+    if (opts.weakHiddenIds?.has(p.id)) return [p]
+    if (isCommand(p.text)) {
+      return opts.nowMs - p.at >= opts.commandNoteMs && !opts.panelOpenNow ? [] : [p]
+    }
+    let q = p
+    if (!q.looked && opts.nowMs - q.at >= opts.lookAfterMs) {
+      q = {
+        ...q,
+        looked: true,
+        ...(opts.nowMs - q.at < opts.lookWithinMs ? { look: 'looking' as const } : {}),
+      }
+    }
+    if (!q.quiet && !opts.isBusyNow) {
+      const idleBase = q.idleSinceMs ?? q.at
+      if (opts.nowMs - idleBase >= opts.quietAfterMs) {
+        q = { ...q, quiet: true }
+      }
+    }
+    return [q]
+  })
+  const unchanged = next.length === sent.length && next.every((p, i) => p === sent[i])
+  return unchanged ? null : next
 }
 
 // ---------------------------------------------------------------------------

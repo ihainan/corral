@@ -210,6 +210,9 @@ export interface ConvoPending {
   opened?: boolean // (a command that has opened a panel: taken in; the log tells of it once that is shut)
   quiet?: boolean // (long since, nothing in the log: said so, quietly)
   queued?: boolean // (a Codex's, queued after its turn: in its log once that is over)
+  queuedAfterTurn?: boolean // (follow-up sent while agent worked, queued to run after current turn)
+  steeringTurn?: boolean // (sent while agent worked to steer/join the current turn immediately)
+  notInInput?: boolean // (sent-missing observed known && !waiting; informational only)
   unqueued?: boolean // (queued, then its turn stopped: Codex put it back in its input)
   unknownResult?: boolean // (corrald 409 corrald_unknown_result: may have been sent, not auto-resent)
   // The screen, looked at once it had not turned up: being read; or went: the
@@ -2929,20 +2932,43 @@ export function ConversationView({
 
   // What was sent, not in the log yet (also before a new conversation's log is written).
   const unqueuedStuckCount = pending.filter((q) => q.unqueued && q.state === 'stuck').length
+  const isReconnecting = Boolean(hostReconnect)
+  const isAgentExited = Boolean(agent?.exited)
+  const isAgentWorkingNow = Boolean((working || agent?.status === 'working') && !isAgentExited && !isReconnecting)
   const pendingList = pending.map((p) => {
     const went = wentOf(p)
-    const isHideableRemote = p.queued || p.state === 'stuck'
+    const isHideableRemote = Boolean(p.queued || p.state === 'stuck')
+    const canDismiss = Boolean(went || p.state === 'stuck' || p.unknownResult || p.queued || isReconnecting || isAgentExited)
+    const statusKey: I18nKey = p.unknownResult
+      ? 'corrald.unknownResultLabel'
+      : p.opened
+        ? 'convo.sentOnly'
+        : p.state === 'sending'
+          ? 'convo.sending'
+          : went
+            ? 'convo.wentSub'
+            : p.state === 'stuck'
+              ? 'convo.stuck'
+              : isReconnecting
+                ? 'convo.pending.reconnecting'
+                : isAgentExited
+                  ? 'convo.pending.exited'
+                  : isAgentWorkingNow && (p.queued || p.queuedAfterTurn)
+                    ? 'convo.pending.queuedBusy'
+                    : isAgentWorkingNow && p.steeringTurn
+                      ? 'convo.pending.steeringBusy'
+                      : 'convo.sent'
     const meta = (
       <div className="convo-meta">
-        <span role="status">{t(p.unknownResult ? 'corrald.unknownResultLabel' : p.opened ? 'convo.sentOnly' : p.state === 'sending' ? 'convo.sending' : went ? 'convo.wentSub' : p.state === 'stuck' ? 'convo.stuck' : 'convo.sent')}</span>
-        {(went || p.quiet || p.queued || p.state === 'stuck' || p.unknownResult) && (
+        <span role="status">{t(statusKey)}</span>
+        {canDismiss && (
           <button
             type="button"
             className="link-btn"
             title={isHideableRemote ? t('convo.pending.hideHint') : undefined}
             onClick={() => onDismiss(p.id)}
           >
-            {t(isHideableRemote ? 'convo.pending.hide' : 'common.close')}
+            {t(p.unknownResult ? 'convo.pending.confirmHide' : 'convo.pending.hide')}
           </button>
         )}
       </div>
@@ -2950,6 +2976,9 @@ export function ConversationView({
     const note = (
       <SentNote
         p={p}
+        working={isAgentWorkingNow}
+        reconnecting={isReconnecting}
+        exited={isAgentExited}
         unqueuedCount={p.unqueued && p.state === 'stuck' ? unqueuedStuckCount : undefined}
         onEnter={onEnter && (() => onEnter(p.id))}
         onResend={onResend && (() => onResend(p.id))}
@@ -11076,15 +11105,15 @@ function ConvoEmptyState({
 // for it here is the person's own); or only that the conversation has not
 // caught up, the terminal a tap away. Nothing else is said: not seeing it in
 // the log says nothing of whether it arrived.
-function SentNote({ p, unqueuedCount, onEnter, onResend, onShowTerminal }: { p: ConvoPending; unqueuedCount?: number; onEnter?: () => Promise<boolean>; onResend?: () => void; onShowTerminal: () => void }) {
+function SentNote({ p, working, reconnecting, exited, unqueuedCount, onEnter, onResend, onShowTerminal }: { p: ConvoPending; working?: boolean; reconnecting?: boolean; exited?: boolean; unqueuedCount?: number; onEnter?: () => Promise<boolean>; onResend?: () => void; onShowTerminal: () => void }) {
   // (Enter pressed from here: under way, or what became of it.)
   const [entering, setEntering] = useState<'' | 'busy' | 'gone' | 'failed'>('')
   const went = wentOf(p)
   if (p.unknownResult)
     return (
       <div className="convo-missing" role="alert">
-        <p>{t('corrald.unknownResult')}</p>
-        <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
+        <p>{t('convo.pending.unknownResult')}</p>
+        <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.pending.viewLive')}</button>
       </div>
     )
   if (went)
@@ -11129,22 +11158,36 @@ function SentNote({ p, unqueuedCount, onEnter, onResend, onShowTerminal }: { p: 
         )}
         {entering === 'gone' && <p role="status">{t('convo.missing.enterGone')}</p>}
         {entering === 'failed' && <p role="alert">{t('convo.missing.enterFailed')}</p>}
-        <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
+        <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.pending.viewLive')}</button>
       </div>
     )
   }
-  if (p.queued)
+  if (reconnecting)
     return (
-      <div className="convo-missing">
-        <p>{t('convo.queuedAfter')}</p>
-        {p.quiet && <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>}
+      <div className="convo-missing" role="alert">
+        <p>{t('convo.pending.reconnectingNote')}</p>
+        <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.pending.viewLive')}</button>
       </div>
     )
-  if (p.quiet && !p.opened)
+  if (exited)
+    return (
+      <div className="convo-missing" role="alert">
+        <p>{t('convo.pending.exitedNote')}</p>
+        <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.pending.viewLive')}</button>
+      </div>
+    )
+  if (p.queued && !working)
+    return (
+      <div className="convo-missing">
+        <p>{t(p.quiet ? 'convo.notCaughtUp' : 'convo.queuedAfter')}</p>
+        {p.quiet && <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.pending.viewLive')}</button>}
+      </div>
+    )
+  if (p.quiet && !p.opened && !working)
     return (
       <div className="convo-missing">
         <p>{t('convo.notCaughtUp')}</p>
-        <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.showTerminal')}</button>
+        <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.pending.viewLive')}</button>
       </div>
     )
   return null

@@ -149,6 +149,9 @@ type Queued struct {
 	// ID: its own, where the agent gives it one that stays when it is
 	// taken in (OpenCode 2's: the message it becomes has it).
 	ID string `json:"id,omitempty"`
+	// ImageCount records the number of attached images shown alongside a
+	// queued message on screen (e.g. agy's "📎 N image(s)" chip).
+	ImageCount int `json:"image_count,omitempty"`
 }
 
 // PeerRef is a verified process identity (PID + /proc/<pid>/stat field 22)

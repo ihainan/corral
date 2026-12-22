@@ -490,11 +490,53 @@ func TestAgyScreenAsksAndWaitCache(t *testing.T) {
 		"Press up to edit queued messages                                     auto · Gemini 4 Neon · high",
 	}, "\n")
 	q := agyQueuedOnScreen(queuedScreen)
-	if len(q) != 2 || q[0].Text != "以及基于 Herdr（90 个 RPC）与 tmux 接口还能做哪些高价值功能 -> 你来自行决定。" || q[1].Text != "第二条排队消息" {
+	if len(q) != 2 || q[0].Text != "以及基于 Herdr（90 个 RPC）与 tmux 接口还能做哪些高价值功能 -> 你来自行决定。" || q[1].Text != "第二条排队消息" || q[0].ImageCount != 0 || q[1].ImageCount != 0 {
 		t.Fatalf("agyQueuedOnScreen = %+v", q)
 	}
 	if qEmpty := agyQueuedOnScreen(idleAfterPerm); len(qEmpty) != 0 {
 		t.Fatalf("agyQueuedOnScreen(idle) = %+v, want empty", qEmpty)
+	}
+
+	// Queued follow-up message immediately preceded by a collapsed attachment chip
+	// ("▸ 📎 1 image(s) ... (ctrl+o to expand)") must be extracted for UI display
+	// with ImageCount populated, while agyActiveQueuedDigestWithCols stays fail-closed.
+	queuedWithAttach := strings.Join([]string{
+		"● Edited 1 file (main.go) (ctrl+o to expand)",
+		"⋮ Running tests...",
+		"  ▸ 📎 1 image(s) (277 KB) (ctrl+o to expand)",
+		"▸ 同时检查一下这段代码 (alt+m to send immediately)",
+		"▸ 第二条纯文本排队消息",
+		rule,
+		">",
+		rule,
+		"Press up to edit queued messages                                     auto · Gemini 4 Neon · high",
+	}, "\n")
+	qAtt := agyQueuedOnScreenWithCols(queuedWithAttach, 80)
+	if len(qAtt) != 2 || qAtt[0].Text != "同时检查一下这段代码" || qAtt[0].ImageCount != 1 || qAtt[1].Text != "第二条纯文本排队消息" || qAtt[1].ImageCount != 0 {
+		t.Fatalf("agyQueuedOnScreenWithCols(queuedWithAttach) = %+v", qAtt)
+	}
+	if _, okDig := agyActiveQueuedDigestWithCols(queuedWithAttach, 80); okDig {
+		t.Fatalf("agyActiveQueuedDigestWithCols(queuedWithAttach) = ok, want fail-closed false")
+	}
+
+	// Expanded attachment chip with numbered rows inside a queued block must attach
+	// ImageCount to the queued text without folding numbered rows into text.
+	queuedExpandedAttach := strings.Join([]string{
+		"  ▾ 📎 2 image(s) (512 KB) (ctrl+o to collapse)",
+		"    1. shot-a.png · image/png · 256 KB",
+		"    2. shot-b.png · image/png · 256 KB",
+		"▸ 对比这两张截图的布局差异 (alt+m to send immediately)",
+		rule,
+		">",
+		rule,
+		"Press up to edit queued messages",
+	}, "\n")
+	qExp := agyQueuedOnScreenWithCols(queuedExpandedAttach, 80)
+	if len(qExp) != 1 || qExp[0].Text != "对比这两张截图的布局差异" || qExp[0].ImageCount != 2 {
+		t.Fatalf("agyQueuedOnScreenWithCols(queuedExpandedAttach) = %+v", qExp)
+	}
+	if _, okDig := agyActiveQueuedDigestWithCols(queuedExpandedAttach, 80); okDig {
+		t.Fatalf("agyActiveQueuedDigestWithCols(queuedExpandedAttach) = ok, want fail-closed false")
 	}
 
 	// Wait cache: fresh within convoTitleTTL, invalidated by pressed >= agyWaitAt,

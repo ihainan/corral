@@ -28,8 +28,31 @@ function utf8ByteLength(s: string): number {
   return bytes
 }
 
-const picturesIn = (s: string) => (s.match(PICTURE) ?? []).map((p) => p.replace(/^['"]|['"]$/g, ''))
+export const picturesIn = (s: string) => (s.match(PICTURE) ?? []).map((p) => p.replace(/^['"]|['"]$/g, ''))
 const wordsOf = (s: string) => s.replace(IMAGE_TOKEN, ' ').replace(PICTURE, ' ').replace(/\s+/g, '')
+
+function basenameOf(p: string): string {
+  const clean = p.replace(/^['"]|['"]$/g, '')
+  const idx = clean.lastIndexOf('/')
+  return idx >= 0 ? clean.slice(idx + 1) : clean
+}
+
+function samePictureList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((p, i) => p === b[i])
+}
+
+function hasExplicitFilenames(queuedText: string, sentPics: readonly string[]): boolean {
+  if (sentPics.length === 0) return false
+  let rest = queuedText
+  for (const pic of sentPics) {
+    const base = basenameOf(pic)
+    if (!base) return false
+    const idx = rest.indexOf(base)
+    if (idx < 0) return false
+    rest = rest.slice(0, idx) + ' ' + rest.slice(idx + base.length)
+  }
+  return true
+}
 
 function mergedLoggedPictures(logged: string, loggedImagePaths?: string[]): string[] {
   const fromText = picturesIn(logged)
@@ -138,7 +161,10 @@ export interface Submission {
   text: string
   imagePaths?: string[]
   truncated?: boolean
+  imageCount?: number // (untimed screen-scraped queue attachment count, e.g. agy "📎 N image(s)")
 }
+export type MatchStrength = 'strong' | 'weak'
+export const isUntimedQueueSub = (s: Pick<Submission, 'seq' | 'ts'>): boolean => s.seq === undefined && !s.ts
 export interface Waiting {
   id: number
   text: string
@@ -230,87 +256,207 @@ function untimedQueueKey(norm: string, occ: number): number {
 // from a terminal queue (e.g. Antigravity) get stable negative hash keys in
 // [-2147483647, -1], disjoint from timestamp keys (< -1e14) and seq keys (>= 1).
 // Not another session's, nor a notice.
-export function queueRows(queued: { text: string; ts?: string; from?: string; note?: boolean }[] | undefined): Submission[] {
+export function queueRows(
+  queued:
+    | readonly {
+        text: string
+        ts?: string
+        from?: string
+        note?: boolean
+        image_count?: number
+        imageCount?: number
+      }[]
+    | undefined,
+): Submission[] {
   const seen = new Map<number, number>()
   const untimedSeen = new Map<string, number>()
   return (queued ?? []).flatMap((q) => {
     if (q.from || q.note) return []
+    const rawImageCount =
+      typeof q.imageCount === 'number'
+        ? q.imageCount
+        : typeof q.image_count === 'number'
+          ? q.image_count
+          : 0
+    const imageCount = rawImageCount > 0 ? Math.floor(rawImageCount) : undefined
     const ms = q.ts ? Date.parse(q.ts) : NaN
     if (!isNaN(ms)) {
       const n = seen.get(ms) ?? 0
       seen.set(ms, n + 1)
-      return [{ key: -(ms * 100 + n), ts: q.ts, text: q.text }]
+      return [{ key: -(ms * 100 + n), ts: q.ts, text: q.text, ...(imageCount ? { imageCount } : {}) }]
     }
     const norm = squeezed(q.text)
     if (!norm) return []
-    const occ = untimedSeen.get(norm) ?? 0
-    untimedSeen.set(norm, occ + 1)
-    return [{ key: untimedQueueKey(norm, occ), text: q.text }]
+    const keySeed = imageCount ? `${norm}\0img:${imageCount}` : norm
+    const occ = untimedSeen.get(keySeed) ?? 0
+    untimedSeen.set(keySeed, occ + 1)
+    return [{ key: untimedQueueKey(keySeed, occ), text: q.text, ...(imageCount ? { imageCount } : {}) }]
   })
 }
 
-export function matchesUntimedQueueText(queuedText: string, sentText: string): boolean {
+export function matchesUntimedQueueText(
+  queuedText: string,
+  sentText: string,
+  queuedImageCount?: number,
+): boolean {
   if (isCommand(sentText)) return false
-  if (sameMessage(queuedText, sentText)) return true
+  const sentPics = picturesIn(sentText)
+  const imgCount = queuedImageCount && queuedImageCount > 0 ? Math.floor(queuedImageCount) : 0
+  if (sameMessage(queuedText, sentText)) {
+    if (imgCount > 0 && imgCount !== sentPics.length) return false
+    return true
+  }
+
+  // Every concrete picture path present in the queue row must belong to sentPics.
+  const queuedPics = picturesIn(queuedText)
+  if (queuedPics.length > 0) {
+    const remaining = [...sentPics]
+    for (const qp of queuedPics) {
+      const idx = remaining.indexOf(qp)
+      if (idx < 0) return false
+      remaining.splice(idx, 1)
+    }
+  }
+
+  const w = wordsOf(sentText)
+  if (!w) {
+    // Pure image message with no text: NEVER match by attachment count alone.
+    // Require explicit filenames in queuedText (and matching count if provided).
+    if (!sentPics.length) return false
+    if (imgCount > 0 && imgCount !== sentPics.length) return false
+    return hasExplicitFilenames(queuedText, sentPics)
+  }
+
+  if (sentPics.length > 0) {
+    const countMatches = imgCount === sentPics.length
+    const namesMatch = hasExplicitFilenames(queuedText, sentPics)
+    if (!countMatches && !namesMatch) return false
+  } else if (imgCount > 0) {
+    // Queue row explicitly carries images, but sent message has none.
+    return false
+  }
+
   const qNorm = pairWords(queuedText)
   const sNorm = pairWords(sentText)
   if (qNorm && qNorm === sNorm) return true
-  if (/(\.\.\.|…)$/.test(qNorm)) {
-    const prefix = qNorm.replace(/\s*(?:\.\.\.|…)$/, '')
+
+  let qTextForWords = queuedText
+  if (sentPics.length > 0 && hasExplicitFilenames(queuedText, sentPics)) {
+    for (const pic of sentPics) {
+      const base = basenameOf(pic)
+      if (base) qTextForWords = qTextForWords.replace(base, ' ')
+    }
+  }
+  const qWords = wordsOf(qTextForWords)
+  if (qWords && qWords === w) return true
+
+  const qNormForPrefix = pairWords(qTextForWords)
+  if (/(\.\.\.|…)$/.test(qNormForPrefix)) {
+    const prefix = qNormForPrefix.replace(/\s*(?:\.\.\.|…)$/, '')
     const pWords = wordsOf(prefix)
     const pCmp = pWords || prefix.replace(/\s+/g, '')
-    const sCmp = pWords ? wordsOf(sentText) : sNorm.replace(/\s+/g, '')
+    const sCmp = pWords ? w : sNorm.replace(/\s+/g, '')
     return pCmp.length >= 6 && sCmp.startsWith(pCmp)
   }
   return false
 }
 
-// Oldest message first, each the first submission since it went that no other
-// has: which ones the log now shows gone, and with what.
-export function pairSent<P extends Waiting>(waiting: P[], subs: Submission[], used: Set<number>): { p: P; s: Submission }[] {
-  const out: { p: P; s: Submission }[] = []
+function matchesLoggedMergedGroup<P extends Waiting>(waiting: P[], idx: number, p: P, x: Submission): boolean {
+  // Consecutive merged user turn (`A\nB`) starting at `p`.
+  const group: P[] = [p]
+  const limit = Math.min(waiting.length, idx + 17)
+  for (let j = idx + 1; j < limit; j++) {
+    const q = waiting[j]
+    if (isCommand(q.text) || !camesAfter(x, q)) break
+    group.push(q)
+    if (sameOrTruncatedMessage(x.text, group.map((m) => m.text).join('\n'), x.imagePaths, x.truncated)) {
+      return true
+    }
+  }
+  // Codex unqueued batch submitted together by one Enter (even if a non-unqueued
+  // item sits in between in `waiting`).
+  if (p.unqueued) {
+    const uGroup: P[] = [p]
+    for (let j = idx + 1; j < waiting.length && uGroup.length < 17; j++) {
+      const q = waiting[j]
+      if (!q.unqueued) continue
+      if (isCommand(q.text) || !camesAfter(x, q)) break
+      uGroup.push(q)
+      if (sameOrTruncatedMessage(x.text, uGroup.map((m) => m.text).join('\n'), x.imagePaths, x.truncated)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+// Oldest message first, each paired with the first compatible submission since
+// it went that no other has:
+// - Strong match (`strength: 'strong'`): logged user turn (`x.seq !== undefined`)
+//   passing content/command/image or merged-turn verification, or a timestamped
+//   structured queue row (`x.ts` present) matching text + images.
+// - Weak match (`strength: 'weak'`): untimed terminal-scraped queue row
+//   (`x.seq === undefined && !x.ts`), strictly forbidden for `unknownResult`
+//   and for ambiguous image-bearing sends without explicit filenames. Weak
+//   matches are for render-time duplicate suppression only and must NEVER
+//   permanently delete `Sent`, write `arrived`, or clear a `was` draft.
+export function pairSent<P extends Waiting>(
+  waiting: P[],
+  subs: Submission[],
+  used: Set<number>,
+): { p: P; s: Submission; strength: MatchStrength }[] {
+  const out: { p: P; s: Submission; strength: MatchStrength }[] = []
   const taken = new Set<number>()
   for (let idx = 0; idx < waiting.length; idx++) {
     const p = waiting[idx]
     const command = isCommand(p.text) ? p.text.trimStart().split(/\s/, 1)[0] : ''
-    // (Queued after a turn, it comes after what was sent into that turn later:
-    // its own words only, not the next in the log — review q-1; put back
-    // in its input, the same: another sent into that turn may come later — p14-1.)
-    const words = p.queued || p.unqueued ? pairWords(p.text).slice(0, 40) : ''
+    const sentPics = picturesIn(p.text)
     const s = subs.find((x) => {
       if (used.has(x.key) || taken.has(x.key) || !camesAfter(x, p)) return false
-      if (x.seq === undefined && !x.ts) {
-        return !command && matchesUntimedQueueText(x.text, p.text)
-      }
-      if (p.unknownResult) {
-        if (command && x.text.trimStart().split(/\s/, 1)[0] !== command) return false
-        if (
-          sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated) ||
-          (x.seq === undefined && matchesUntimedQueueText(x.text, p.text))
-        ) {
-          return true
+
+      // 1. Weak untimed terminal-scraped queue row (`x.seq === undefined && !x.ts`).
+      if (isUntimedQueueSub(x)) {
+        if (p.unknownResult || command) return false
+        if (!matchesUntimedQueueText(x.text, p.text, x.imageCount)) return false
+        // If `p` carries images and the untimed queue row has no explicit filename
+        // or path (matched by count alone), refuse to steal the row when another
+        // pending message with different images also matches the same row.
+        if (sentPics.length > 0 && !sameMessage(x.text, p.text) && !hasExplicitFilenames(x.text, sentPics)) {
+          const ambiguous = waiting.some(
+            (q, qIdx) =>
+              qIdx !== idx &&
+              !q.unknownResult &&
+              !isCommand(q.text) &&
+              camesAfter(x, q) &&
+              !samePictureList(picturesIn(q.text), sentPics) &&
+              matchesUntimedQueueText(x.text, q.text, x.imageCount),
+          )
+          if (ambiguous) return false
         }
-        // Allow an unknownResult send to pair as the head of a consecutive
-        // merged user turn (`A\nB`) so `matchMergedSent` reconciles the group.
-        if (x.seq !== undefined && !command) {
-          const group: P[] = [p]
-          const limit = Math.min(waiting.length, idx + 17)
-          for (let j = idx + 1; j < limit; j++) {
-            const q = waiting[j]
-            if (isCommand(q.text) || !camesAfter(x, q)) break
-            group.push(q)
-            if (sameOrTruncatedMessage(x.text, group.map((m) => m.text).join('\n'), x.imagePaths, x.truncated)) {
-              return true
-            }
-          }
-        }
-        return false
+        return true
       }
-      return (!command || x.text.trimStart().split(/\s/, 1)[0] === command) && (!words || pairWords(x.text).startsWith(words))
+
+      // 2. Strong timestamped structured queue row (`x.seq === undefined && !!x.ts`).
+      if (x.seq === undefined) {
+        if (command) {
+          return x.text.trimStart().split(/\s/, 1)[0] === command
+        }
+        return sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)
+      }
+
+      // 3. Strong logged user turn (`x.seq !== undefined`): always require
+      //    content/command/image compatibility (never blind order-only pairing).
+      if (command) {
+        return x.text.trimStart().split(/\s/, 1)[0] === command
+      }
+      if (sameOrTruncatedMessage(x.text, p.text, x.imagePaths, x.truncated)) {
+        return true
+      }
+      return matchesLoggedMergedGroup(waiting, idx, p, x)
     })
     if (!s) continue
     taken.add(s.key)
-    out.push({ p, s })
+    out.push({ p, s, strength: isUntimedQueueSub(s) ? 'weak' : 'strong' })
   }
   return out
 }
