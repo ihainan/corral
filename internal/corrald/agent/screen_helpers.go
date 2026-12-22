@@ -686,6 +686,7 @@ var (
 	agyAuxMoreLinesRe           = regexp.MustCompile(`^[ \t]*↑[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyAuxMoreLinesDownRe       = regexp.MustCompile(`^[ \t]*↓[ \t]+[0-9]+[ \t]+more[ \t]+lines?[ \t]*$`)
 	agyFoldedMoreLinesRe        = regexp.MustCompile(`^[ \t]*[↑↓][ \t]+([0-9]+)[ \t]+more[ \t]+lines?[ \t]*$`)
+	agyTaggedInlineFoldUpRe     = regexp.MustCompile("^[>!:][ \t]*↑[ \t]+([0-9]+)[ \t]+more[ \t]+lines?\t$")
 	agyAuxAttachCollapsedRe     = regexp.MustCompile(`^[ \t]*(?:[▸►▶][ \t]+)?📎`)
 	agyAuxAttachExpandedRe      = regexp.MustCompile(`^[ \t]*▾[ \t]+📎`)
 	agyAuxAttachItemStartRe     = regexp.MustCompile(`^[ \t]+[0-9]+\.[ \t]+[^ \t]`)
@@ -1481,11 +1482,18 @@ func agyBoxPromptLine(lines []string, top, bot int) (int, bool) {
 	return 0, false
 }
 
+func agyIsInlineFoldUp(plainLines []string, promptIdx, bot int) bool {
+	return promptIdx+1 < bot && len(plainLines[promptIdx]) > 1 && agyAuxMoreLinesRe.MatchString(plainLines[promptIdx][1:])
+}
+
 func agyBoxSpanHasUserDraft(rawLines, plainLines []string, top, promptIdx, bot int) bool {
 	for i := top + 1; i < promptIdx; i++ {
 		if agyAuxMoreLinesRe.MatchString(plainLines[i]) || strings.Contains(plainLines[i], "📎") {
 			return true
 		}
+	}
+	if agyIsInlineFoldUp(plainLines, promptIdx, bot) && (rawLines == nil || agyLineAllGrey(rawLines[promptIdx], true)) {
+		return true
 	}
 	for i := promptIdx; i < bot; i++ {
 		if i > promptIdx && agyAuxMoreLinesDownRe.MatchString(plainLines[i]) {
@@ -1639,6 +1647,10 @@ func agyPromptBoxWithCols(rawLines, plainLines []string, paneCols int) ([]string
 			}
 			chev := plainLines[pi][0]
 			for i := pi; i < candBot; i++ {
+				if i == pi && agyIsInlineFoldUp(plainLines, pi, candBot) && rawLines != nil && agyLineAllGrey(rawLines[pi], true) {
+					out[i-r] = string(chev) + " " + trimAgyASCIISpace(plainLines[i][1:]) + "\t"
+					continue
+				}
 				if i > pi && agyAuxMoreLinesDownRe.MatchString(plainLines[i]) {
 					out[i-r] = plainLines[i]
 					continue
@@ -1716,9 +1728,23 @@ func agyBoxDraftLineCount(box []string) int {
 	n := len(box) - 1 - pi
 	folded := 0
 	for i := 1; i < len(box)-1; i++ {
-		if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[i]); m != nil {
-			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
-				folded += v
+		if i < pi && agyAuxMoreLinesRe.MatchString(box[i]) {
+			if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[i]); m != nil {
+				if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+					folded += v
+				}
+			}
+		} else if i == pi && pi+1 < len(box)-1 {
+			if m := agyTaggedInlineFoldUpRe.FindStringSubmatch(box[i]); m != nil {
+				if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+					folded += v
+				}
+			}
+		} else if i > pi && agyAuxMoreLinesDownRe.MatchString(box[i]) {
+			if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[i]); m != nil {
+				if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+					folded += v
+				}
 			}
 		}
 	}
@@ -2196,6 +2222,13 @@ func agyBoxFoldedCounts(box []string) (up, down int) {
 			}
 		}
 	}
+	if pi+1 < len(box)-1 {
+		if m := agyTaggedInlineFoldUpRe.FindStringSubmatch(box[pi]); m != nil {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+				up += v
+			}
+		}
+	}
 	for i := pi + 1; i < len(box)-1; i++ {
 		if m := agyFoldedMoreLinesRe.FindStringSubmatch(box[i]); m != nil && strings.Contains(box[i], "↓") {
 			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
@@ -2204,44 +2237,6 @@ func agyBoxFoldedCounts(box []string) (up, down int) {
 		}
 	}
 	return up, down
-}
-
-func agyBoxRawDraftLines(box []string) (chev byte, rawDraftLines []string) {
-	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
-		return 0, nil
-	}
-	pi := 0
-	for i := 1; i < len(box)-1; i++ {
-		if agyHasCol0Chevron(box[i]) {
-			pi = i
-			break
-		}
-	}
-	if pi == 0 {
-		return 0, nil
-	}
-	chev = box[pi][0]
-	lastNonEmpty := -1
-	for i := pi; i < len(box)-1; i++ {
-		if i > pi && agyAuxMoreLinesDownRe.MatchString(box[i]) {
-			continue
-		}
-		var s string
-		if i == pi {
-			after := strings.TrimPrefix(box[i][1:], " ")
-			s = trimRightAgyASCIISpace(after)
-		} else {
-			s = strings.TrimPrefix(trimRightAgyASCIISpace(box[i]), "  ")
-		}
-		rawDraftLines = append(rawDraftLines, s)
-		if trimAgyASCIISpace(s) != "" {
-			lastNonEmpty = len(rawDraftLines) - 1
-		}
-	}
-	if lastNonEmpty < 0 {
-		return chev, nil
-	}
-	return chev, rawDraftLines[:lastNonEmpty+1]
 }
 
 // agyScreenHasVimModeFooter reports whether the status footer strictly below
@@ -2275,253 +2270,28 @@ func agyScreenHasVimModeFooter(plain string) bool {
 	return false
 }
 
-func agyStripASCIISpace(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case ' ', '\t', '\r', '\n':
-			continue
-		default:
-			b.WriteByte(s[i])
-		}
-	}
-	return b.String()
-}
-
-func agyMaxDispW(p string) (int, bool) {
-	w := 0
-	for i := 0; i < len(p); i++ {
-		b := p[i]
-		switch {
-		case b >= 0x20 && b <= 0x7E:
-			w++
-		case b >= 0xC0:
-			w += 2
-		case b >= 0x80:
-			// UTF-8 continuation byte (0x80..0xBF): +0
-		default:
-			// Control byte (0x00..0x1F, 0x7F), including '\t'
-			return 0, false
-		}
-	}
-	return w, true
-}
-
-func agyLeadMatchesWant(lead, wantLead string, isParaStart bool) bool {
-	if isParaStart {
-		if !strings.ContainsRune(wantLead, '\t') {
-			return lead == wantLead
-		}
-		return len(lead) >= len(wantLead)
-	}
-	if !strings.ContainsRune(wantLead, '\t') {
-		return len(lead) <= len(wantLead)
-	}
-	return true
-}
-
-func agySplitLeadingSpace(line string) (lead, trimmed string) {
-	ls := 0
-	for ls < len(line) && (line[ls] == ' ' || line[ls] == '\t') {
-		ls++
-	}
-	return line[:ls], trimRightAgyASCIISpace(line[ls:])
-}
-
-func agyRowsMatchWantForward(rawDraftLines []string, want string) bool {
-	pos := 0
-	wl := len(want)
-	prevR := -1
-	for r, line := range rawDraftLines {
-		lead, t := agySplitLeadingSpace(line)
-		if t == "" {
-			continue
-		}
-		nlCount := 0
-		leadStart := pos
-		for pos < wl && (want[pos] == ' ' || want[pos] == '\t' || want[pos] == '\n') {
-			if want[pos] == '\n' {
-				nlCount++
-				leadStart = pos + 1
-			}
-			pos++
-		}
-		wantLead := want[leadStart:pos]
-		if pos+len(t) > wl || want[pos:pos+len(t)] != t {
-			return false
-		}
-		if prevR < 0 {
-			if r != nlCount || !agyLeadMatchesWant(lead, wantLead, true) {
-				return false
-			}
-		} else if nlCount >= 1 {
-			if r-prevR-1 != nlCount-1 || !agyLeadMatchesWant(lead, wantLead, true) {
-				return false
-			}
-		} else {
-			if r-prevR-1 != 0 || !agyLeadMatchesWant(lead, wantLead, false) {
-				return false
-			}
-		}
-		prevR = r
-		pos += len(t)
-	}
-	for pos < wl && (want[pos] == ' ' || want[pos] == '\t' || want[pos] == '\n') {
-		pos++
-	}
-	return pos == wl
-}
-
-func agyRowsMatchWantSuffix(rawDraftLines []string, want string) bool {
-	pos := len(want)
-	for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
-		pos--
-	}
-	nextVisR := -1
-	topVisR := -1
-	topK := 0
-	for r := len(rawDraftLines) - 1; r >= 0; r-- {
-		lead, t := agySplitLeadingSpace(rawDraftLines[r])
-		if t == "" {
-			continue
-		}
-		if nextVisR >= 0 {
-			gapNL := 0
-			for pos > 0 && (want[pos-1] == ' ' || want[pos-1] == '\t' || want[pos-1] == '\n') {
-				if want[pos-1] == '\n' {
-					gapNL++
-				}
-				pos--
-			}
-			visBlank := nextVisR - r - 1
-			if gapNL >= 1 {
-				if visBlank != gapNL-1 {
-					return false
-				}
-			} else if visBlank != 0 {
-				return false
-			}
-		}
-		if pos < len(t) || want[pos-len(t):pos] != t {
-			return false
-		}
-		matchStart := pos - len(t)
-		k := matchStart
-		for k > 0 && (want[k-1] == ' ' || want[k-1] == '\t') {
-			k--
-		}
-		wantLead := want[k:matchStart]
-		isParaStart := k == 0 || want[k-1] == '\n'
-		if !agyLeadMatchesWant(lead, wantLead, isParaStart) {
-			return false
-		}
-		pos = matchStart
-		nextVisR = r
-		topVisR = r
-		topK = k
-	}
-	if topVisR > 0 {
-		leadNL := 0
-		k := topK
-		for k > 0 && (want[k-1] == ' ' || want[k-1] == '\t' || want[k-1] == '\n') {
-			if want[k-1] == '\n' {
-				leadNL++
-			}
-			k--
-		}
-		if leadNL < topVisR+1 {
-			return false
-		}
-	}
-	return true
-}
-
-// agyPostPasteMatchesBox verifies that a post-paste extracted box holds the
-// expected pasted text on a col-0 ">" prompt with no unexpected attachments
-// ("📎") and no downward fold ("↓ N more line(s)"), enforcing minimum paragraph
-// row count, display-width exact line-by-line matching for all short paragraphs
-// (folded and unfolded), and exact intra-row horizontal whitespace preservation.
-func agyPostPasteMatchesBox(box []string, wantText string, paneCols int) bool {
+// agyPostPasteHasDraft verifies the post-paste PromptModel safety invariants:
+//   - box is a valid non-virtual PromptModel box (not a "?" feedback survey),
+//   - the prompt chevron is normal chat '>' (rejects '!' shell mode and ':' search mode),
+//   - the box holds non-empty draft content (visible non-grey draft row,
+//     standalone or inline '↑/↓ N more lines' folded draft, or '📎' attachment chip).
+//
+// Post-paste pre-Enter never reverse-renders wantText from terminal layout so
+// collapsed paste placeholders, inline fold indicators, tab expansion, narrow
+// wrapping, media attachment chips, and future CLI visual updates cannot cause
+// false refusals.
+func agyPostPasteHasDraft(box []string) bool {
 	if isAgyVirtualSurveyBox(box) || len(box) < 3 {
 		return false
 	}
-	want := strings.NewReplacer("\x00", "", "\r\n", "\n", "\r", "\n").Replace(wantText)
-	want = strings.TrimRight(want, "\n")
-	if want == "" {
+	if agyBoxChevron(box) != '>' {
 		return false
 	}
-	if !strings.Contains(want, "📎") && agyBoxHasAttachments(box) {
-		return false
-	}
-	foldedUp, foldedDown := agyBoxFoldedCounts(box)
-	if foldedDown > 0 {
-		return false
-	}
-	chev, rawDraftLines := agyBoxRawDraftLines(box)
-	if chev != '>' || len(rawDraftLines) == 0 {
-		return false
-	}
-	paras := strings.Split(want, "\n")
-	if foldedUp+len(rawDraftLines) < len(paras) {
-		return false
-	}
-	wantSq := agyStripASCIISpace(want)
-	if wantSq == "" {
-		return false
-	}
-	var visBuf strings.Builder
-	for _, line := range rawDraftLines {
-		visBuf.WriteString(line)
-	}
-	visSq := agyStripASCIISpace(visBuf.String())
-	if visSq == "" {
-		return false
-	}
-	if paneCols < 12 && isAgyPlainRule(box[0]) {
-		if w, d, ok := agyDividerMetrics(trimRightAgyASCIISpace(box[0])); ok && w == d && w >= 12 {
-			paneCols = w
-		}
-	}
-	allShort := false
-	if paneCols >= 16 {
-		limit := paneCols - 8
-		allShort = true
-		for _, p := range paras {
-			dw, ok := agyMaxDispW(p)
-			if !ok || dw > limit {
-				allShort = false
-				break
-			}
-		}
-	}
-	if allShort {
-		if foldedUp+len(rawDraftLines) != len(paras) {
-			return false
-		}
-		for i := range rawDraftLines {
-			if trimRightAgyASCIISpace(rawDraftLines[i]) != trimRightAgyASCIISpace(paras[foldedUp+i]) {
-				return false
-			}
-		}
+	if agyBoxHasText(box) {
 		return true
 	}
-	if foldedUp == 0 && len(rawDraftLines) == 1 && len(paras) == 1 && !strings.ContainsRune(want, '\t') {
-		return trimRightAgyASCIISpace(rawDraftLines[0]) == trimRightAgyASCIISpace(want)
-	}
-	if foldedUp == 0 {
-		return visSq == wantSq && agyRowsMatchWantForward(rawDraftLines, want)
-	}
-	if len(wantSq) <= len(visSq) {
-		return false
-	}
-	if len(wantSq)-len(visSq) < foldedUp {
-		return false
-	}
-	if !strings.HasSuffix(wantSq, visSq) {
-		return false
-	}
-	return agyRowsMatchWantSuffix(rawDraftLines, want)
+	up, down := agyBoxFoldedCounts(box)
+	return up > 0 || down > 0 || agyBoxHasAttachments(box)
 }
 
 // agyActiveQueuedDigestWithCols returns a SHA-256 hex digest of ALL active

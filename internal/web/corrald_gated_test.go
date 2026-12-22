@@ -2628,3 +2628,113 @@ func TestCorraldGatedHandoffInProgressDowngradeReverifiesAgyV3(t *testing.T) {
 		})
 	}
 }
+
+// TestCorraldGatedAgyClassfixV4FeatureFallback verifies that:
+//   - When corrald advertises FeatureAgyClassfixV3 but lacks FeatureAgyClassfixV4,
+//     afree: and abox: gates fall back cleanly to SSH before any RPC write starts
+//     while non-V4 gates (amode, astop, aescp, asendnow) still route to corrald.
+//   - When corrald advertises FeatureAgyClassfixV4, afree: and abox: use native RPC.
+//   - On ErrHandoffInProgress downgrade from V4 to V3-only, afree:/abox: re-verify
+//     and fall back to SSH with 0 RPCs on the V3-only daemon.
+func TestCorraldGatedAgyClassfixV4FeatureFallback(t *testing.T) {
+	origBase := gatedHandoffRetryBase
+	gatedHandoffRetryBase = 10 * time.Millisecond
+	t.Cleanup(func() { gatedHandoffRetryBase = origBase })
+
+	var v3OnlyFeatures []string
+	for _, f := range proto.DefaultFeatures() {
+		if f != proto.FeatureAgyClassfixV4 {
+			v3OnlyFeatures = append(v3OnlyFeatures, f)
+		}
+	}
+
+	var v3RPCCount atomic.Int32
+	envV3 := newFakeGatedEnvWithFeatures(t, v3OnlyFeatures, func(conn net.Conn, req proto.Request) {
+		if req.Method == proto.MethodPaneSend {
+			v3RPCCount.Add(1)
+		}
+		resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, Out: []byte("corrald-v3-ok\n")})
+		_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+	})
+
+	var v4RPCCount atomic.Int32
+	envV4 := newFakeGatedEnvWithFeatures(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+		if req.Method == proto.MethodPaneSend {
+			v4RPCCount.Add(1)
+		}
+		resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, Out: []byte("corrald-v4-ok\n")})
+		_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+	})
+
+	dig := strings.Repeat("d", 64)
+	v4Gates := []struct {
+		name string
+		req  gatedReq
+	}{
+		{"afree", gatedReq{Gate: "afree:" + dig, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", Text: "hello", MaxOut: 4096}},
+		{"abox", gatedReq{Gate: "abox:" + dig, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", LenSpec: "keys", Keys: []string{"enter"}, MaxOut: 4096}},
+	}
+	for _, tc := range v4Gates {
+		t.Run("v3_fallback_"+tc.name, func(t *testing.T) {
+			beforeSSH := envV3.sshCount.Load()
+			beforeRPC := v3RPCCount.Load()
+			out, err := envV3.srv.runGated(context.Background(), envV3.sess, tc.req)
+			if err != nil || strings.TrimSpace(string(out)) != "ssh-fallback-ok" {
+				t.Fatalf("v3 corrald %s: got (%q, %v), want ssh-fallback-ok", tc.name, string(out), err)
+			}
+			if envV3.sshCount.Load() != beforeSSH+1 || v3RPCCount.Load() != beforeRPC {
+				t.Fatalf("v3 corrald %s: ssh=%d->%d rpc=%d->%d, want +1 SSH and 0 RPC", tc.name, beforeSSH, envV3.sshCount.Load(), beforeRPC, v3RPCCount.Load())
+			}
+		})
+		t.Run("v4_native_"+tc.name, func(t *testing.T) {
+			beforeSSH := envV4.sshCount.Load()
+			beforeRPC := v4RPCCount.Load()
+			out, err := envV4.srv.runGated(context.Background(), envV4.sess, tc.req)
+			if err != nil || strings.TrimSpace(string(out)) != "corrald-v4-ok" {
+				t.Fatalf("v4 corrald %s: got (%q, %v), want corrald-v4-ok", tc.name, string(out), err)
+			}
+			if envV4.sshCount.Load() != beforeSSH || v4RPCCount.Load() != beforeRPC+1 {
+				t.Fatalf("v4 corrald %s: ssh=%d->%d rpc=%d->%d, want 0 SSH and +1 RPC", tc.name, beforeSSH, envV4.sshCount.Load(), beforeRPC, v4RPCCount.Load())
+			}
+		})
+		t.Run("handoff_downgrade_"+tc.name, func(t *testing.T) {
+			var firstRPCCount atomic.Int32
+			var oldRPCCount atomic.Int32
+			var useOld atomic.Bool
+			env := newFakeGatedEnvWithDynamicFeatures(t, func() []string {
+				if useOld.Load() {
+					return v3OnlyFeatures
+				}
+				return proto.DefaultFeatures()
+			}, func(conn net.Conn, req proto.Request) {
+				if req.Method == proto.MethodPaneSend {
+					if useOld.Load() {
+						oldRPCCount.Add(1)
+						resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 6})
+						_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+						return
+					}
+					firstRPCCount.Add(1)
+					useOld.Store(true)
+					_ = proto.WriteJSON(conn, proto.Response{
+						ID: req.ID,
+						Error: &proto.RPCError{
+							Code:      proto.ErrHandoffInProgress,
+							Message:   "draining",
+							Retryable: true,
+						},
+					})
+					_ = conn.Close()
+				}
+			})
+			beforeSSH := env.sshCount.Load()
+			out, err := env.srv.runGated(context.Background(), env.sess, tc.req)
+			if err != nil || strings.TrimSpace(string(out)) != "ssh-fallback-ok" {
+				t.Fatalf("v4->v3 handoff downgrade %s: got (%q, %v), want ssh-fallback-ok", tc.name, string(out), err)
+			}
+			if firstRPCCount.Load() != 1 || oldRPCCount.Load() != 0 || env.sshCount.Load() != beforeSSH+1 {
+				t.Fatalf("v4->v3 handoff downgrade %s: firstRPC=%d oldRPC=%d ssh=%d->%d", tc.name, firstRPCCount.Load(), oldRPCCount.Load(), beforeSSH, env.sshCount.Load())
+			}
+		})
+	}
+}
