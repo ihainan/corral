@@ -6876,7 +6876,6 @@ _agybox_pipe() { AGYBOXPIPE; }
 _agybox_hastext() { AGYBOXHASTEXTPIPE; }
 _agybox_meta() { AGYBOXMETAPIPE; }
 _agy_guard_pipe() { AGYSCREENGUARDPIPE; }
-_agy_postpaste_pipe() { AGYPOSTPASTEPIPE; }
 _agy_qdig_pipe() { AGYQDIGPIPE; }
 _agy_read_box() {
   ags= box= agy_chev= agy_lines=2 agy_raw= pcols=0
@@ -7141,27 +7140,31 @@ gate_enter() {
     fi
   fi
   [ -n "$gate" ] || return 0
+  if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ]; then
+    front_or_exit 27
+  fi
   waiting
   case $gate in
   free|enter|screen:*) case $st in waiting|title-unread) exit 5;; esac ;;
   idle) [ "$st" = idle ] || exit 5 ;;
   reply:*|replycd:*) [ "$st" = waiting ] || exit 5 ;;
   esac
-  # (Antigravity CLI P0-5: verify post-paste box is col-0 ">", has no
-  # attachments or unexplained folded lines, and matches pasted file "$f"
-  # before pressing Enter or Alt+M.)
+  # (Antigravity CLI post-paste safety invariants: verify foreground process,
+  # live PromptModel box on col-0 ">", and non-empty draft/fold/attachment
+  # before pressing Enter or Alt+M; retry briefly while still pre-paste empty.)
   if [ -n "$agy" ] && [ "$agy" != present ] && [ "$len" != keys ]; then
     _app_ok=0
-    if [ -n "$box" ] && [ "$agy_chev" = '>' ] && [ -n "${f:-}" ] && [ -f "$f" ] && printf '%s\n' "$box" | _agy_postpaste_pipe "$f" 2>/dev/null; then
+    if _agy_box_has_draft; then
       _app_ok=1
     fi
     _app_t=0
     while [ "$_app_ok" = 0 ] && [ "$st" = idle ] && [ "$_app_t" -lt 4 ]; do
       _app_t=$((_app_t + 1))
       sleep 0.05 2>/dev/null || sleep 1
+      front_or_exit 27
       waiting
       case $st in waiting|title-unread) exit 5 ;; esac
-      if [ -n "$box" ] && [ "$agy_chev" = '>' ] && [ -n "${f:-}" ] && [ -f "$f" ] && printf '%s\n' "$box" | _agy_postpaste_pipe "$f" 2>/dev/null; then
+      if _agy_box_has_draft; then
         _app_ok=1
       fi
     done
@@ -7354,7 +7357,14 @@ _agy_box_has_attach() {
   return 1
 }
 _agy_box_has_folded() {
-  printf '%s\n' "$1" | LC_ALL=C awk '/^[ 	]*(\342\206\221|\342\206\223)[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/ { found=1; exit } END { exit (found ? 0 : 1) }'
+  printf '%s\n' "$1" | LC_ALL=C awk '{a[NR]=$0} END {pi=0; for(i=2;i<NR;i++) if(a[i]~/^[>!:]([ 	]|$)/){pi=i;break}; if(!pi)exit 1; for(i=2;i<pi;i++) if(a[i]~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; if(pi+1<NR&&substr(a[pi],2)~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; for(i=pi+1;i<NR;i++) if(a[i]~/^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; exit 1}'
+}
+_agy_box_has_draft() {
+  [ -n "$box" ] && [ "$agy_chev" = '>' ] || return 1
+  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then return 0; fi
+  if _agy_box_has_folded "$box"; then return 0; fi
+  if _agy_box_has_attach "$box"; then return 0; fi
+  return 1
 }
 agy_clear_draft() {
   [ "$gate" = abox ] || exit 4
@@ -8175,11 +8185,7 @@ fi`
 	isAgyGuardGate := gate == "astop" || gate == "aescp" || strings.HasPrefix(gate, "aescp:")
 	isAgyGate := isAgyBoxGate || isAgyGuardGate || strings.HasPrefix(gate, "areply:") || strings.HasPrefix(gate, "areplyv2:")
 	subAgyBox, subAgyHasText, subAgyMeta, subAgyGuard := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe), compactAwkPipe(agyScreenGuardPipe)
-	subAgyPostPaste := "return 1"
 	subAgyQDig := "return 1"
-	if strings.HasPrefix(gate, "afree:") && n != "keys" {
-		subAgyPostPaste = compactAwkPipe(agyPostPastePipe)
-	}
 	if isAgySendNowGate {
 		subAgyQDig = compactAwkPipe(agyQueueDigestPipe)
 	}
@@ -8229,7 +8235,6 @@ fi`
 	script = strings.ReplaceAll(script, "AGYBOXHASTEXTPIPE", subAgyHasText)  // (see convo_agy_input.go)
 	script = strings.ReplaceAll(script, "AGYBOXMETAPIPE", subAgyMeta)        // (see convo_agy_input.go)
 	script = strings.ReplaceAll(script, "AGYSCREENGUARDPIPE", subAgyGuard)   // (see convo_agy_input.go)
-	script = strings.ReplaceAll(script, "AGYPOSTPASTEPIPE", subAgyPostPaste) // (see convo_agy_input.go)
 	script = strings.ReplaceAll(script, "AGYQDIGPIPE", subAgyQDig)           // (see convo_agy_input.go)
 	script = strings.ReplaceAll(script, "DVBOXPIPE", subDVBox)               // (see convo_devin_input.go)
 	script = strings.ReplaceAll(script, "DVSELPIPE", subDVSel)               // (see convo_devin_input.go)

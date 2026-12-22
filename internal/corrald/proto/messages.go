@@ -190,11 +190,16 @@ const (
 	// exclusions, astop interrupt gate, aescp panel-Esc gate, abox Enter '>'
 	// guard, and safe alt+m fallback.
 	FeatureAgyClassfixV3 = "agy_classfix_v3"
+	// FeatureAgyClassfixV4 indicates the daemon implements agy 1.6.1 post-paste
+	// verification for collapsed paste placeholders ([Pasted text #<id> +<M> lines]
+	// and [Pasted text #<id> <K> chars], including narrow wrapped rows) and
+	// inline grey upward fold indicators (> ↑ N more lines on the prompt row).
+	FeatureAgyClassfixV4 = "agy_classfix_v4"
 )
 
 // DefaultFeatures returns the protocol feature flags supported by this build.
 func DefaultFeatures() []string {
-	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyRecover, FeatureAgyClassfixV3}
+	return []string{FeatureConditionalShutdown, FeatureTmuxPaneOwnership, FeatureTmuxCustomSocket, FeatureReplyCountdownGate, FeatureLookCountdownGate, FeatureReplyMenuVerify, FeatureReplyMenuVerifyPlan, FeatureReplyMenuVerifyCodexPartial, FeaturePermissionHook, FeaturePermissionHookSubagent, FeatureCodexAppServer, FeaturePermissionOpenCode, FeaturePermissionDevin, FeatureReplyOwnDraft, FeatureCallIDSendGate, FeatureCallIDStrictGate, FeatureAgyPhase1, FeatureAgyPhase2, FeatureAgySurveyRecover, FeatureAgyClassfixV3, FeatureAgyClassfixV4}
 }
 
 // IsPreExecutionRejectionCode reports whether code is a daemon RPC error that

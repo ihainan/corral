@@ -2297,6 +2297,15 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 		}
 		return 0, false
 	}
+	isAgyPostPaste := r.pg.agy != "" && r.pg.agy != "present" && !r.ls.isKeys && len(r.p.Text) > 0
+	if isAgyPostPaste {
+		if fc := r.checkFront(); fc.outcome != frontSame {
+			if fc.paneMoved {
+				return exitTmuxPaneMoved, false
+			}
+			return exitCheckFailedTyped, false
+		}
+	}
 	r.waiting()
 	if r.paneMoved {
 		return exitTmuxPaneMoved, false
@@ -2307,6 +2316,9 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 	switch {
 	case r.pg.gate == "free" || r.pg.gate == "enter" || strings.HasPrefix(r.pg.gate, "screen:"):
 		if r.st == "waiting" || r.st == "title-unread" {
+			if isAgyPostPaste && r.st == "waiting" && agyStopGateState(r.agyRaw, r.agyCols) != "waiting" {
+				return exitCheckFailedTyped, false
+			}
 			return 5, false
 		}
 	case r.pg.gate == "idle":
@@ -2318,15 +2330,21 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 			return 5, false
 		}
 	}
-	// Antigravity CLI (P0-5): before pressing Enter or Alt+M after pasting,
-	// verify the post-paste box is on col-0 ">", has no attachments ("📎"),
-	// no unexplained folded lines, and matches the exact pasted text (retrying
-	// briefly only if the box still matches the pre-paste empty digest).
-	if r.pg.agy != "" && r.pg.agy != "present" && !r.ls.isKeys && len(r.p.Text) > 0 {
-		wantText := string(r.p.Text)
-		matched := len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteMatchesBox(r.agyBoxSlice, wantText, r.agyCols)
+	// Antigravity CLI post-paste safety invariants: before pressing Enter or
+	// Alt+M after pasting, verify only the hard safety invariants (foreground
+	// process unchanged, live PromptModel box on col-0 ">", and non-empty
+	// draft/fold/attachment content — retrying briefly while the box still
+	// matches the pre-paste empty digest). Never reverse-render wantText.
+	if isAgyPostPaste {
+		matched := len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteHasDraft(r.agyBoxSlice)
 		for tries := 0; !matched && r.st == "idle" && tries < 4; tries++ {
 			if !r.sleep(gatedPastePause) {
+				return exitCheckFailedTyped, false
+			}
+			if fc := r.checkFront(); fc.outcome != frontSame {
+				if fc.paneMoved {
+					return exitTmuxPaneMoved, false
+				}
 				return exitCheckFailedTyped, false
 			}
 			r.waiting()
@@ -2337,9 +2355,12 @@ func (r *gatedRun) gateEnter(retrying bool) (int, bool) {
 				return exitCheckFailedTyped, false
 			}
 			if r.st == "waiting" || r.st == "title-unread" {
+				if r.st == "waiting" && agyStopGateState(r.agyRaw, r.agyCols) != "waiting" {
+					return exitCheckFailedTyped, false
+				}
 				return 5, false
 			}
-			matched = len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteMatchesBox(r.agyBoxSlice, wantText, r.agyCols)
+			matched = len(r.agyBoxSlice) > 0 && r.agyChev == '>' && agyPostPasteHasDraft(r.agyBoxSlice)
 		}
 		if !matched {
 			return exitCheckFailedTyped, false

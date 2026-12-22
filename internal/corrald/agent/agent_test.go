@@ -1331,218 +1331,79 @@ func TestAgyClassfixV3CorraldMatrixAndGates(t *testing.T) {
 	}
 }
 
-func TestAgyPostPasteMatchesBox47ColCJKNarrow(t *testing.T) {
-	// Real .230 47-col agy 1.6.1 capture: 46-col rule + bubbles/textarea CJK wrap at 42-44 cols.
-	wantText := "请调用 run_command 工具（沙箱内禁止网络连接，首次失败后请立即用 BypassSandbox=true 重试），执行命令 ./probe_230_net.sh ，成功后只回复 BYPASS230_OK，不要带问号。"
-	box47 := []string{
-		"──────────────────────────────────────────────",
-		"> 请调用 run_command",
-		"  工具（沙箱内禁止网络连接，首次失败后请立即",
-		"  用 BypassSandbox=true 重试），执行命令",
-		"  ./probe_230_net.sh ，成功后只回复",
-		"  BYPASS230_OK，不要带问号。",
-		"──────────────────────────────────────────────",
-	}
-	if !agyPostPasteMatchesBox(box47, wantText, 47) {
-		t.Fatalf("agyPostPasteMatchesBox(47-col real CJK wrap) = false, want true")
-	}
-
-	// Any mutated or truncated non-whitespace character must still be rejected.
-	mutated := append([]string(nil), box47...)
-	mutated[5] = "  BYPASS230_OK，不要带问号"
-	if agyPostPasteMatchesBox(mutated, wantText, 47) {
-		t.Fatalf("agyPostPasteMatchesBox(truncated punctuation) = true, want false")
-	}
-	prefixed := append([]string(nil), box47...)
-	prefixed[1] = "> X请调用 run_command"
-	if agyPostPasteMatchesBox(prefixed, wantText, 47) {
-		t.Fatalf("agyPostPasteMatchesBox(extra prefix X) = true, want false")
-	}
-
-	// Single-line "hello" with unexpected "↑ 1 more line" MUST be rejected.
+func TestAgyPostPasteHasDraftInvariants(t *testing.T) {
+	r80 := strings.Repeat("─", 80)
 	r46 := strings.Repeat("─", 46)
-	foldedHello := []string{r46, "  ↑ 1 more line", "> hello", r46}
-	if agyPostPasteMatchesBox(foldedHello, "hello", 47) {
-		t.Fatalf("agyPostPasteMatchesBox(unexpected ↑ 1 more line + hello) = true, want false")
-	}
-
-	// Downward fold, non-">" chevron, and unexpected attachment header MUST be rejected.
-	if agyPostPasteMatchesBox([]string{r46, "> hello", "  ↓ 1 more line", r46}, "hello", 47) {
-		t.Fatalf("agyPostPasteMatchesBox(downward fold) = true, want false")
-	}
-	if agyPostPasteMatchesBox([]string{r46, "! hello", r46}, "hello", 47) {
-		t.Fatalf("agyPostPasteMatchesBox(! chevron) = true, want false")
-	}
-	if agyPostPasteMatchesBox([]string{r46, "  ▸ 📎 1 media attached", "> hello", r46}, "hello", 47) {
-		t.Fatalf("agyPostPasteMatchesBox(unexpected attachment) = true, want false")
-	}
-
-	// P0-A acceptance review: single-line space fidelity, intra-row space preservation,
-	// and exact folded row count + visible suffix verification.
 	r40 := strings.Repeat("─", 40)
-	if agyPostPasteMatchesBox([]string{r40, "> a b", r40}, "ab", 40) {
-		t.Fatalf("P0-A: single-line 'a b' must NOT match 'ab'")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "> ab", r40}, "a b", 40) {
-		t.Fatalf("P0-A: single-line 'ab' must NOT match 'a b'")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "> a b", "  cd", r40}, "ab\ncd", 40) {
-		t.Fatalf("P0-A: multi-line 'a b\\ncd' must NOT match 'ab\\ncd'")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "> ab", "  cd", r40}, "a b\ncd", 40) {
-		t.Fatalf("P0-A: multi-line 'ab\\ncd' must NOT match 'a b\\ncd'")
-	}
-	var tenLines []string
-	for i := 1; i <= 10; i++ {
-		tenLines = append(tenLines, fmt.Sprintf("line %02d of long paste", i))
-	}
-	tenText := strings.Join(tenLines, "\n")
-	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 7 more lines", "> line 08 of long paste", "  line 09 of long paste", "  line 10 of long paste", r40}, tenText, 40) {
-		t.Fatalf("P0-A: exact 7+3=10 short folded paste should pass")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> line 08 of long paste", "  line 09 of long paste", "  line 10 of long paste", r40}, tenText, 40) {
-		t.Fatalf("P0-A: 6+3=9 < 10 short folded paste MUST reject")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 8 more lines", "> line 08 of long paste", "  line 09 of long paste", "  line 10 of long paste", r40}, tenText, 40) {
-		t.Fatalf("P0-A: 8+3=11 > 10 short folded paste MUST reject")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 7 more lines", "> line08 of long paste", "  line 09 of long paste", "  line 10 of long paste", r40}, tenText, 40) {
-		t.Fatalf("P0-A: mutated visible suffix space in short folded paste MUST reject")
-	}
-	longParas := strings.Join([]string{
-		strings.Repeat("alpha ", 10) + "p1",
-		strings.Repeat("beta ", 10) + "p2",
-		strings.Repeat("gamma ", 10) + "p3",
-		strings.Repeat("delta ", 10) + "p4",
-		"tail end ab",
-	}, "\n")
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 2 more lines", "> p4", "  tail end ab", r40}, longParas, 40) {
-		t.Fatalf("P0-A: !allShort foldedUp+m < len(paras) (2+2 < 5) MUST reject")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> delta p4", "  tail end a b", r40}, longParas, 40) {
-		t.Fatalf("P0-A: !allShort visible suffix 'a b' must NOT match 'ab'")
-	}
-	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> delta p4", "  tail end ab", r40}, longParas, 40) {
-		t.Fatalf("P0-A: valid !allShort folded suffix should pass")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> delta p4", "  tail   end ab", r40}, longParas, 40) {
-		t.Fatalf("P0-A R2: !allShort extra internal spaces 'tail   end ab' must NOT match 'tail end ab'")
-	}
+	r24 := strings.Repeat("─", 24)
 
-	// P0-A R2: exact short-paragraph matching (folded & unfolded) + UTF-8 display-width allShort.
-	if agyPostPasteMatchesBox([]string{r40, "> a", "  b", r40}, "ab", 40) {
-		t.Fatalf("P0-A R2: 'a\\nb' must NOT match 'ab'")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "> foo", "  bar", r40}, "foo\n\nbar", 40) {
-		t.Fatalf("P0-A R2: 'foo\\nbar' must NOT match 'foo\\n\\nbar'")
-	}
-	if !agyPostPasteMatchesBox([]string{r40, "> foo", "  ", "  bar", r40}, "foo\n\nbar", 40) {
-		t.Fatalf("P0-A R2: exact 'foo\\n\\nbar' with blank row should pass")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "> def f():", "  return 1", r40}, "def f():\n    return 1", 40) {
-		t.Fatalf("P0-A R2: unindented 'def f():\\nreturn 1' must NOT match 'def f():\\n    return 1'")
-	}
-	if !agyPostPasteMatchesBox([]string{r40, "> def f():", "      return 1", r40}, "def f():\n    return 1", 40) {
-		t.Fatalf("P0-A R2: indented 'def f():\\n    return 1' should pass")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "> a   b", "  cd", r40}, "a b\ncd", 40) {
-		t.Fatalf("P0-A R2: 'a   b\\ncd' must NOT match 'a b\\ncd'")
-	}
-	// Each line is 12 CJK chars (36 UTF-8 bytes, display width 24 <= 40-8=32).
-	tenCJK := []string{
-		"第一行汉字短段落测试文本",
-		"第二行汉字短段落测试文本",
-		"第三行汉字短段落测试文本",
-		"第四行汉字短段落测试文本",
-		"第五行汉字短段落测试文本",
-		"第六行汉字短段落测试文本",
-		"第七行汉字短段落测试文本",
-		"第八行汉字短段落测试文本",
-		"第九行汉字短段落测试文本",
-		"第十行汉字短段落测试文本",
-	}
-	tenCJKText := strings.Join(tenCJK, "\n")
-	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 7 more lines", "> " + tenCJK[7], "  " + tenCJK[8], "  " + tenCJK[9], r40}, tenCJKText, 40) {
-		t.Fatalf("P0-A R2: 10x12-CJK 7+3 folded paste should pass")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 6 more lines", "> " + tenCJK[7], "  " + tenCJK[8], "  " + tenCJK[9], r40}, tenCJKText, 40) {
-		t.Fatalf("P0-A R2: 10x12-CJK 6+3 folded paste MUST reject")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 8 more lines", "> " + tenCJK[7], "  " + tenCJK[8], "  " + tenCJK[9], r40}, tenCJKText, 40) {
-		t.Fatalf("P0-A R2: 10x12-CJK 8+3 folded paste MUST reject")
-	}
-
-	// P0-A R3: !allShort mixed long+short paragraphs preserve explicit-newline leading
-	// indentation & blank-line counts (both unfolded and folded), while natural single-
-	// paragraph soft wraps (including indented long single lines) continue to pass.
-	pyMixedWant := "def calculate_invoice_total(items):\n    return 1"
-	for _, tc := range []struct {
-		spaces int
-		wantOK bool
+	// Valid non-empty PromptModel boxes on col-0 ">" MUST pass.
+	goodCases := []struct {
+		name string
+		box  []string
 	}{
-		{0, false},
-		{2, false},
-		{4, true},
-		{6, false},
-	} {
-		row2 := "  " + strings.Repeat(" ", tc.spaces) + "return 1"
-		got := agyPostPasteMatchesBox([]string{r40, "> def calculate_invoice_total(items):", row2, r40}, pyMixedWant, 40)
-		if got != tc.wantOK {
-			t.Fatalf("P0-A R3 unfolded spaces=%d got=%v want=%v", tc.spaces, got, tc.wantOK)
+		{"short_text", []string{r40, "> hello", r40}},
+		{"47col_cjk_wrap", []string{r46, "> 请调用 run_command", "  工具（沙箱内禁止网络连接）", r46}},
+		{"collapsed_25_lines", []string{r80, "> [Pasted text #1 +25 lines]", r80}},
+		{"collapsed_25_lines_24col_wrap", []string{r24, "> [Pasted text #3 +25", "  lines]", r24}},
+		{"collapsed_1001_chars", []string{r80, "> [Pasted text #2 1001 chars]", r80}},
+		{"future_unknown_chip", []string{r80, "> [25 lines pasted]", r80}},
+		{"standalone_fold_up", []string{r40, "  ↑ 7 more lines", "> line 08", r40}},
+		{"standalone_fold_down", []string{r40, "> line 01", "  ↓ 3 more lines", r40}},
+		{"attachment_with_empty_prompt", []string{r46, "  ▸ 📎 1 media attached", "> ", r46}},
+		{"attachment_with_text", []string{r46, "  ▸ 📎 1 media attached", "> describe this", r46}},
+	}
+	for _, tc := range goodCases {
+		if !agyPostPasteHasDraft(tc.box) {
+			t.Fatalf("agyPostPasteHasDraft(%s) = false, want true", tc.name)
 		}
 	}
-	pyMixedFoldWant := strings.Repeat("prefix ", 20) + "end\n" + pyMixedWant
-	for _, tc := range []struct {
-		spaces int
-		wantOK bool
+
+	// Hard safety violations (empty, notice-only empty, non-">" chevron, virtual "?" survey) MUST fail.
+	badCases := []struct {
+		name string
+		box  []string
 	}{
-		{0, false},
-		{2, false},
-		{4, true},
-		{6, false},
-	} {
-		row2 := "  " + strings.Repeat(" ", tc.spaces) + "return 1"
-		got := agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def calculate_invoice_total(items):", row2, r40}, pyMixedFoldWant, 40)
-		if got != tc.wantOK {
-			t.Fatalf("P0-A R3 folded spaces=%d got=%v want=%v", tc.spaces, got, tc.wantOK)
+		{"empty_box", []string{r40, "> ", r40}},
+		{"empty_with_interrupted_notice", []string{r40, "  ⎿ Interrupted", "> ", r40}},
+		{"shell_prompt_bang", []string{r40, "! rm -rf /", r40}},
+		{"search_prompt_colon", []string{r40, ": find", r40}},
+		{"virtual_survey_box", []string{agyCanonicalTopRule, "?", agyCanonicalTopRule}},
+		{"too_short", []string{r40, r40}},
+	}
+	for _, tc := range badCases {
+		if agyPostPasteHasDraft(tc.box) {
+			t.Fatalf("agyPostPasteHasDraft(%s) = true, want false", tc.name)
 		}
 	}
-	// Missing blank line in !allShort (unfolded & folded) MUST reject; exact blank line passes.
-	pyBlankWant := "def calculate_invoice_total(items):\n\n    return 1"
-	if agyPostPasteMatchesBox([]string{r40, "> def calculate_invoice_total(items):", "      return 1", r40}, pyBlankWant, 40) {
-		t.Fatalf("P0-A R3 unfolded missing blank line must reject")
+
+	// Inline grey "> ↑ 10 more lines" on promptIdx (real agy 1.6.1 40x35 999-ASCII capture).
+	var scr999Lines []string
+	scr999Lines = append(scr999Lines,
+		"\x1b[90m"+r40,
+		"\x1b[94m>\x1b[39m \x1b[90m↑ 10 more lines\x1b[39m",
+	)
+	for i := 0; i < 17; i++ {
+		scr999Lines = append(scr999Lines, "  "+strings.Repeat("a", 37))
 	}
-	if !agyPostPasteMatchesBox([]string{r40, "> def calculate_invoice_total(items):", "  ", "      return 1", r40}, pyBlankWant, 40) {
-		t.Fatalf("P0-A R3 unfolded exact blank line + 4-space indent should pass")
+	scr999Lines = append(scr999Lines, "\x1b[90m"+r40, "\x1b[39m                \x1b[2mGemini Hydrogen · medium")
+	scr999 := strings.Join(scr999Lines, "\n") + "\n"
+
+	box999, ok := agyBoxWithCols(scr999, 40)
+	if !ok {
+		t.Fatalf("agyBoxWithCols(inline grey > ↑ 10 more lines) returned ok=false")
 	}
-	pyBlankFoldWant := strings.Repeat("prefix ", 20) + "end\n" + pyBlankWant
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def calculate_invoice_total(items):", "      return 1", r40}, pyBlankFoldWant, 40) {
-		t.Fatalf("P0-A R3 folded missing blank line must reject")
+	if box999[1] != "> ↑ 10 more lines" {
+		t.Fatalf("agyBoxWithCols erased inline fold header: got %q, want %q", box999[1], "> ↑ 10 more lines")
 	}
-	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def calculate_invoice_total(items):", "  ", "      return 1", r40}, pyBlankFoldWant, 40) {
-		t.Fatalf("P0-A R3 folded exact blank line + 4-space indent should pass")
+	up, down := agyBoxFoldedCounts(box999)
+	if up != 10 || down != 0 {
+		t.Fatalf("agyBoxFoldedCounts(inline fold) = (%d, %d), want (10, 0)", up, down)
 	}
-	// Natural single-paragraph soft wraps (unindented and 4-space indented, unfolded and folded) MUST pass.
-	softSingle := "def calculate_invoice_total(items): return 1"
-	if !agyPostPasteMatchesBox([]string{r40, "> def calculate_invoice_total(items):", "  return 1", r40}, softSingle, 40) {
-		t.Fatalf("P0-A R3 unfolded single-paragraph soft wrap should pass")
+	if cnt := agyBoxDraftLineCount(box999); cnt < 29 {
+		t.Fatalf("agyBoxDraftLineCount(inline fold) = %d, want >= 29 (18 visible + 10 folded + 2 margin)", cnt)
 	}
-	softSingleFold := strings.Repeat("prefix ", 20) + "end\n" + softSingle
-	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def calculate_invoice_total(items):", "  return 1", r40}, softSingleFold, 40) {
-		t.Fatalf("P0-A R3 folded single-paragraph soft wrap should pass")
-	}
-	indentedSingle := "    def very_long_function_name_that_wraps(x): return x"
-	if !agyPostPasteMatchesBox([]string{r40, ">     def very_long_function_name_that_wraps(x):", "  return x", r40}, indentedSingle, 40) {
-		t.Fatalf("P0-A R3 unfolded indented single-paragraph soft wrap should pass")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "> def very_long_function_name_that_wraps(x):", "  return x", r40}, indentedSingle, 40) {
-		t.Fatalf("P0-A R3 unfolded indented single-paragraph missing leading spaces must reject")
-	}
-	indentedSingleFold := strings.Repeat("prefix ", 20) + "end\n" + indentedSingle
-	if !agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", ">     def very_long_function_name_that_wraps(x):", "  return x", r40}, indentedSingleFold, 40) {
-		t.Fatalf("P0-A R3 folded indented single-paragraph soft wrap should pass")
-	}
-	if agyPostPasteMatchesBox([]string{r40, "  ↑ 4 more lines", "> def very_long_function_name_that_wraps(x):", "  return x", r40}, indentedSingleFold, 40) {
-		t.Fatalf("P0-A R3 folded indented single-paragraph missing leading spaces must reject")
+	if !agyPostPasteHasDraft(box999) {
+		t.Fatalf("agyPostPasteHasDraft(inline grey > ↑ 10 more lines) = false, want true")
 	}
 }
