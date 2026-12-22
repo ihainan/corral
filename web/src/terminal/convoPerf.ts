@@ -69,6 +69,40 @@ export function visibleTailCountForIndex(listLength: number, targetIndex: number
   return Math.max(current, listLength - targetIndex + margin)
 }
 
+// If `rawFloor` lands inside a closed fold group whose FoldLine header sits at
+// `headIdx < rawFloor`, shift the effective render floor back to `headIdx` so
+// the single-line fold toggle button stays mounted (items inside the closed
+// fold remain empty `.convo-held` placeholders, adding zero heavy DOM).
+export function alignRenderFloorForClosedFold<T extends { kind: string }>(
+  rawFloor: number,
+  list: readonly T[],
+  foldOf: ReadonlyMap<T, string>,
+  foldAt: ReadonlyMap<number, { key: string }>,
+  isFoldOpen: (key: string) => boolean,
+): number {
+  if (rawFloor <= 0 || rawFloor >= list.length) return rawFloor
+  let foldKey = foldOf.get(list[rawFloor])
+  if (!foldKey) {
+    // Handle a note/summary item sitting inside a folded turn before the next folded step.
+    for (let j = rawFloor + 1; j < list.length; j++) {
+      const k = list[j].kind
+      if (k === 'user' || k === 'answer' || k === 'turnFooter') break
+      const fk = foldOf.get(list[j])
+      if (fk) {
+        foldKey = fk
+        break
+      }
+    }
+  }
+  if (!foldKey || isFoldOpen(foldKey)) return rawFloor
+  for (const [headIdx, entry] of foldAt) {
+    if (entry.key === foldKey) {
+      return headIdx < rawFloor ? headIdx : rawFloor
+    }
+  }
+  return rawFloor
+}
+
 export interface BottomCollapseGuardInput {
   stuck: boolean
   distanceFromBottom: number
@@ -193,7 +227,12 @@ export function sliceOversizedOutput(
       hasMoreThan12,
     }
   }
-  const preview = cutAt > 0 ? text.slice(0, cutAt) : text.slice(0, Math.min(len, chunkChars))
+  let fallbackCut = Math.min(len, chunkChars)
+  if (fallbackCut > 0 && fallbackCut < len) {
+    const hi = text.charCodeAt(fallbackCut - 1)
+    if (hi >= 0xd800 && hi <= 0xdbff) fallbackCut--
+  }
+  const preview = cutAt > 0 ? text.slice(0, cutAt) : text.slice(0, fallbackCut)
   const shownLines = cutAt > 0 ? cutLines : 1
   const remainingLines = Math.max(0, totalLines - shownLines)
   const remainingChars = Math.max(0, len - preview.length)

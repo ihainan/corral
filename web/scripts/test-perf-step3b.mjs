@@ -237,12 +237,27 @@ function createMiniDOM() {
       return this.tagName.toLowerCase() === sel.toLowerCase()
     }
     querySelectorAll(sel) {
-      const parts = sel.split(/(?=[.#\[])/).filter(Boolean)
+      const cleaned = sel.replace(/^:scope\s*>\s*/, '')
+      const tokens = cleaned.trim().split(/\s+/).filter(Boolean)
+      const matchSingle = (el, single) => {
+        const parts = single.split(/(?=[.#\[])/).filter(Boolean)
+        return parts.every((p) => el.matchesSelector(p))
+      }
       const out = []
       const walk = (n) => {
         for (const c of n.childNodes) {
           if (c.nodeType === 1) {
-            if (parts.every((p) => c.matchesSelector(p))) out.push(c)
+            if (tokens.length === 1) {
+              if (matchSingle(c, tokens[0])) out.push(c)
+            } else if (matchSingle(c, tokens[tokens.length - 1])) {
+              let anc = c.parentNode
+              let ti = tokens.length - 2
+              while (anc && anc.nodeType === 1 && ti >= 0) {
+                if (matchSingle(anc, tokens[ti])) ti--
+                anc = anc.parentNode
+              }
+              if (ti < 0) out.push(c)
+            }
             walk(c)
           }
         }
@@ -333,10 +348,19 @@ function findStmtText(name) {
 }
 
 const convoItemsListSrc = findStmtText('ConvoItemsList')
+const summaryUnfoldKeySrc = findStmtText('summaryUnfoldKey')
 const lazySummaryDetailsSrc = findStmtText('LazySummaryDetails')
 const toolRowSrc = findStmtText('ToolRow')
 const firstLineSrc = findStmtText('firstLine')
 const splitRecSrc = findStmtText('splitRecommendedLabel')
+
+// Extract real multi-pass pendingGoTo expansion block from Conversation.tsx
+// so P1-1 regression tests execute the exact production expand loop!
+const goToExpandMatch = convoSrc.match(
+  /const cardIn = \(root: HTMLElement\) =>[\s\S]*?pendingGoToRef\.current = null\s*\n\s*placeGoToTarget\(cardIn\(to\) \?\? to\)/,
+)
+assert.ok(goToExpandMatch, 'must locate pendingGoTo multi-pass expansion block in Conversation.tsx')
+const goToExpandBlockSrc = goToExpandMatch[0]
 
 const harnessMetrics = {
   markdownRenders: 0,
@@ -397,22 +421,48 @@ const harnessSrc = `
       paras.map((p, i) => React.createElement('p', { key: i, className: 'md-p' }, p)),
     );
   };
-  const FoldLine = ({ label }) => React.createElement('button', { className: 'convo-fold' }, label);
-  const ListItem = ({ it }) =>
-    React.createElement(
+  const CSS = { escape: (s) => String(s) };
+  const FoldLine = ({ label, open, onToggle }) =>
+    React.createElement('button', { className: 'convo-fold', 'aria-expanded': open, onClick: () => onToggle(!open) }, label);
+  const ListItem = ({ it, sum, summaryOpen, summaryKey, onToggleSummary }) => {
+    if (it.kind === 'summary') {
+      return React.createElement(LazySummaryDetails, {
+        className: 'convo-summary',
+        summary: 'summary',
+        text: it.e.parts[0]?.text ?? '',
+        open: summaryOpen,
+        onToggle: summaryKey && onToggleSummary ? (o) => onToggleSummary(summaryKey, o) : undefined,
+      });
+    }
+    if (sum) {
+      return React.createElement(LazySummaryDetails, {
+        className: 'convo-summary is-compact',
+        summary: 'compact',
+        text: sum.parts[0]?.text ?? '',
+        open: summaryOpen,
+        onToggle: summaryKey && onToggleSummary ? (o) => onToggleSummary(summaryKey, o) : undefined,
+      });
+    }
+    return React.createElement(
       'article',
       { className: 'convo-item', 'data-key': itemKey(it) },
       React.createElement('div', { className: 'convo-item-head' }, itemKey(it)),
       React.createElement('div', { className: 'convo-item-body' }, it.kind === 'answer' ? it.text : it.e?.parts?.[0]?.text ?? ''),
     );
+  };
+
+  function runProductionGoToExpandPass(p, to, pendingGoToRef, setGoToTick, placeGoToTarget, requestAnimationFrame) {
+    ${goToExpandBlockSrc}
+  }
 
   ${firstLineSrc}
   ${splitRecSrc}
+  ${summaryUnfoldKeySrc}
   ${convoItemsListSrc}
   ${lazySummaryDetailsSrc}
   ${toolRowSrc}
 
-  export { ConvoItemsList, HighlightOf, LazySummaryDetails, OpenAllOf, ToolRow, toolShown };
+  export { ConvoItemsList, HighlightOf, LazySummaryDetails, OpenAllOf, ToolRow, runProductionGoToExpandPass, summaryUnfoldKey, toolShown };
 `
 
 const ui = await import(transpileToDataUrl(harnessSrc, true))
@@ -902,10 +952,424 @@ doc.body.removeChild(hlBox)
 
 // Static contract checks on Conversation.tsx so critical wiring cannot regress.
 assert.match(convoSrc, /shouldCollapseWindowAtBottom\(/, 'Conversation.tsx must wire shouldCollapseWindowAtBottom')
+assert.match(convoSrc, /alignRenderFloorForClosedFold\(/, 'P2-2: Conversation.tsx must wire alignRenderFloorForClosedFold')
 assert.match(convoSrc, /function LazySummaryDetails\(/, 'Conversation.tsx must define LazySummaryDetails')
 assert.match(convoSrc, /<LazySummaryDetails[\s\S]*className="convo-summary"/, 'ListItem summary must use LazySummaryDetails')
 assert.match(convoSrc, /<LazySummaryDetails[\s\S]*className="convo-summary is-compact"/, 'EventNote compaction summary must use LazySummaryDetails')
 assert.match(convoSrc, /data-tool-expand-all=""/, 'ToolRow must expose data-tool-expand-all hook')
+assert.match(convoSrc, /toolShownStorageKey\(convoScopeNow\.current,/, 'P1-1: goTo must use latest convoScopeNow.current')
+assert.match(convoSrc, /p\.expandPasses < 3/, 'P1-1: pendingGoTo effect must run multi-pass progressive expand')
+assert.match(convoSrc, /preserveWindowFloor\(\)/, 'P1-2: follow and back-to-bottom button must preserve window floor until 600ms idle collapse')
+
+// =========================================================================
+// Test 6 (P1-1): Mounted closed ToolRow (450 lines, hit at line 440) ->
+// real multi-pass goTo expands card on pass 1, clicks show-all on pass 2,
+// lands with line 440 genuinely mounted in DOM on pass 3!
+// =========================================================================
+{
+  const lines450 = Array.from(
+    { length: 450 },
+    (_, i) => (i === 439 ? 'line-440: P1_1_UNIQUE_OUTPUT_NEEDLE' : `line-${i + 1}: output row`),
+  ).join('\n')
+  const detail450 = Array.from(
+    { length: 450 },
+    (_, i) => (i === 439 ? 'echo "P1_1_UNIQUE_DETAIL_NEEDLE"' : `echo "cmd-${i + 1}"`),
+  ).join('\n')
+  const p1Box = doc.createElement('div')
+  doc.body.appendChild(p1Box)
+  const p1Root = createRoot(p1Box)
+
+  // Verify both field='output' and field='tool' on already-mounted closed ToolRows.
+  for (const field of ['output', 'tool']) {
+    const id = `p1-tool-${field}`
+    flushSync(() => {
+      p1Root.render(
+        React.createElement(
+          ui.OpenAllOf.Provider,
+          { value: 0 },
+          React.createElement(
+            'div',
+            { className: 'convo-work' },
+            React.createElement(ui.ToolRow, {
+              key: id,
+              tool: {
+                id,
+                name: 'Bash',
+                title: `Closed oversized tool (${field})`,
+                detail: detail450,
+                done: true,
+                result: lines450,
+                result_lines: 450,
+              },
+              stepKey: `step-${id}`,
+              storageKey: `scope-new:${id}`,
+              onCopy: () => {},
+            }),
+          ),
+        ),
+      )
+    })
+    assert.equal(p1Box.querySelector('.convo-step-body'), null, `P1-1(${field}): ToolRow must start mounted & closed`)
+
+    const pendingGoToRef = {
+      current: {
+        n: 1,
+        key: 'w1',
+        idx: 0,
+        field,
+        tool: id,
+        stepKey: `step-${id}`,
+        needsExpand: true,
+        expandPasses: 0,
+        gone: () => {},
+      },
+    }
+    const rafQueue = []
+    let ticks = 0
+    const placed = []
+    const toNode = p1Box.querySelector('.convo-work')
+    const runPass = () => {
+      const p = pendingGoToRef.current
+      if (!p) return
+      flushSync(() => {
+        ui.runProductionGoToExpandPass(
+          p,
+          toNode,
+          pendingGoToRef,
+          () => { ticks++ },
+          (target) => { placed.push(target) },
+          (cb) => rafQueue.push(cb),
+        )
+      })
+    }
+
+    // Pass 1: clicks closed card header (.convo-step-head), commits body with show-all button.
+    runPass()
+    assert.ok(pendingGoToRef.current, `P1-1(${field}): must remain pending after pass 1`)
+    assert.equal(pendingGoToRef.current.expandPasses, 1)
+    assert.equal(rafQueue.length, 1)
+    rafQueue.shift()()
+    assert.equal(ticks, 1)
+
+    // Pass 2: clicks [data-tool-expand-all] / [data-tool-detail-expand-all], commits full 450 lines.
+    runPass()
+    assert.ok(pendingGoToRef.current, `P1-1(${field}): must remain pending after pass 2`)
+    assert.equal(pendingGoToRef.current.expandPasses, 2)
+    assert.equal(rafQueue.length, 1)
+    rafQueue.shift()()
+    assert.equal(ticks, 2)
+
+    // Pass 3: no more collapsed buttons -> clears pendingGoToRef and lands!
+    runPass()
+    assert.equal(pendingGoToRef.current, null, `P1-1(${field}): must clear pendingGoToRef on final pass`)
+    assert.equal(placed.length, 1, `P1-1(${field}): placeGoToTarget must be called once`)
+    const expectedNeedle = field === 'output' ? 'P1_1_UNIQUE_OUTPUT_NEEDLE' : 'P1_1_UNIQUE_DETAIL_NEEDLE'
+    assert.ok(
+      p1Box.textContent.includes(expectedNeedle),
+      `P1-1(${field}): line 440 needle ${expectedNeedle} must be genuinely mounted in DOM!`,
+    )
+  }
+  flushSync(() => p1Root.unmount())
+  doc.body.removeChild(p1Box)
+}
+
+// =========================================================================
+// Test 7 (P1-2 + P2-4): follow() & .convo-latest preserve floor across smooth
+// glide until 600ms timer + all 7 guards pass; glide end & search input edit
+// reschedule collapse cleanly.
+// =========================================================================
+{
+  const list = Array.from({ length: 1000 }, (_, i) => ({ kind: 'text', key: `e${i}` }))
+  const pinnedFloorKeyRef = { current: null }
+  const pinnedFloorIdxRef = { current: -1 }
+  let visibleTailCount = perf.INITIAL_VISIBLE_ITEMS
+  let stuck = true
+  let glide = false
+  let scheduledTimer = null
+  let collapseRuns = 0
+
+  const currentFloor = () => {
+    let maxFloor = null
+    if (pinnedFloorKeyRef.current) {
+      const idx = list.findIndex((it) => it.key === pinnedFloorKeyRef.current)
+      if (idx >= 0) maxFloor = idx
+    }
+    return perf.computeRenderFloor({
+      listLength: list.length,
+      visibleTailCount,
+      unreadAt: -1,
+      maxFloor,
+    })
+  }
+  const preserveWindowFloor = () => {
+    const defaultFloor = Math.max(0, list.length - perf.INITIAL_VISIBLE_ITEMS)
+    const curFloor = currentFloor()
+    if (curFloor < defaultFloor && pinnedFloorKeyRef.current === null && list[curFloor]) {
+      pinnedFloorKeyRef.current = list[curFloor].key
+      pinnedFloorIdxRef.current = curFloor
+    }
+  }
+  const scheduleCollapse = (distanceFromBottom = 0) => {
+    if (visibleTailCount <= perf.INITIAL_VISIBLE_ITEMS && pinnedFloorKeyRef.current === null) {
+      scheduledTimer = null
+      return
+    }
+    scheduledTimer = () => {
+      scheduledTimer = null
+      if (
+        !perf.shouldCollapseWindowAtBottom({
+          stuck,
+          distanceFromBottom,
+          visibleTailCount,
+          pinnedFloorKey: pinnedFloorKeyRef.current,
+          hasPendingGoTo: glide,
+          searchOpen: false,
+          activeSearchHitIndex: -1,
+          listLength: list.length,
+          hasSelectionInScroll: false,
+          genTransitioning: false,
+        })
+      ) {
+        return
+      }
+      collapseRuns++
+      visibleTailCount = perf.INITIAL_VISIBLE_ITEMS
+      pinnedFloorKeyRef.current = null
+      pinnedFloorIdxRef.current = -1
+    }
+  }
+
+  // Case A: reading history (pinned at e900) while 50 messages append -> click back-to-bottom (smooth glide).
+  stuck = false
+  pinnedFloorKeyRef.current = 'e900'
+  pinnedFloorIdxRef.current = 900
+  for (let i = 0; i < 50; i++) list.push({ kind: 'text', key: `e${1000 + i}` })
+  assert.equal(currentFloor(), 900, 'P1-2: history stays pinned at 900 after 50 appends')
+
+  // Simulate .convo-latest click with smooth glide: MUST NOT clear pinnedFloorKeyRef prematurely!
+  stuck = true
+  glide = true
+  preserveWindowFloor()
+  scheduleCollapse(0)
+  assert.equal(pinnedFloorKeyRef.current, 'e900', 'P1-2: .convo-latest click must NOT clear pinnedFloorKeyRef before 600ms idle')
+  assert.equal(currentFloor(), 900, 'P1-2: floor must stay at 900 during smooth glide (no mid-animation collapse)')
+  assert.ok(scheduledTimer, 'P1-2: collapse timer must be scheduled')
+
+  // Timer fires while still gliding -> Guard 4 blocks collapse!
+  scheduledTimer()
+  assert.equal(collapseRuns, 0, 'P1-2: glide=true must block collapse')
+  assert.equal(currentFloor(), 900)
+
+  // P2-4: g.rest ends glide and reschedules collapse -> timer fires and atomically collapses to 950!
+  glide = false
+  scheduleCollapse(0)
+  assert.ok(scheduledTimer, 'P2-4: glide end must reschedule collapse')
+  scheduledTimer()
+  assert.equal(collapseRuns, 1)
+  assert.equal(pinnedFloorKeyRef.current, null)
+  assert.equal(currentFloor(), 950, 'P1-2 + P2-4: atomic collapse shrinks floor from 900 to 950 after glide ends')
+
+  // Case B: follow() on initial unread window (e850) keeps floor pinned until 600ms timer fires!
+  pinnedFloorKeyRef.current = 'e850'
+  pinnedFloorIdxRef.current = 850
+  stuck = true
+  glide = false
+  preserveWindowFloor()
+  scheduleCollapse(0)
+  assert.equal(currentFloor(), 850, 'P1-2: follow() must NOT immediately collapse pinned unread floor')
+  assert.ok(scheduledTimer)
+  scheduledTimer()
+  assert.equal(currentFloor(), 950, 'P1-2: unread floor collapses cleanly once 600ms idle timer passes')
+}
+
+// =========================================================================
+// Test 8 (P2-2): Closed long fold straddling renderFloor boundary keeps
+// FoldLine header mounted instead of dropping it into window-held!
+// =========================================================================
+{
+  const foldItems = [
+    { kind: 'user', e: { seq: 1, parts: [{ kind: 'text', text: 'user prompt' }] } },
+    ...Array.from({ length: 110 }, (_, i) => ({
+      kind: 'text',
+      key: `step-${i + 1}`,
+      text: `intermediate step ${i + 1}`,
+    })),
+    { kind: 'answer', key: 'ans-1', text: 'final answer', ts: '2026-12-22T00:00:00Z', span: 0, edits: null },
+  ]
+  const foldKey = 'fold:step-1'
+  const foldAt = new Map([[1, { key: foldKey, label: '110 steps', summary: { parts: [], failedTotal: 0, rejectedTotal: 0 } }]])
+  const foldOf = new Map()
+  for (let i = 1; i <= 110; i++) foldOf.set(foldItems[i], foldKey)
+
+  const rawFloor = perf.computeRenderFloor({ listLength: foldItems.length, visibleTailCount: 100, unreadAt: -1 })
+  assert.equal(rawFloor, 12, 'rawFloor for 112 items is 12 (inside closed fold 1..110)')
+  const alignedFloor = perf.alignRenderFloorForClosedFold(rawFloor, foldItems, foldOf, foldAt, () => false)
+  assert.equal(alignedFloor, 1, 'P2-2: closed straddling fold aligns renderFloor to fold head index 1')
+
+  const foldBox = doc.createElement('div')
+  doc.body.appendChild(foldBox)
+  const foldRoot = createRoot(foldBox)
+  flushSync(() => {
+    foldRoot.render(
+      React.createElement(
+        'div',
+        { className: 'convo-col' },
+        React.createElement(ui.ConvoItemsList, {
+          list: foldItems,
+          renderFloor: alignedFloor,
+          unreadAt: -1,
+          folds: { at: foldAt, of: foldOf },
+          unfolded: {},
+          compactSum: emptyCompactSum,
+          showRunbar: false,
+          opened: {},
+          allOpen: 0,
+          canForkEnabled: false,
+          forkAtRest: false,
+          lastForkUserSeq: -1,
+          copy: () => {},
+          onToggle: () => {},
+          onShow: () => {},
+          onToggleFold: () => {},
+          onShowEarlier: () => {},
+          windowBannerRef: { current: null },
+        }),
+      ),
+    )
+  })
+  assert.equal(foldBox.querySelectorAll('.convo-fold').length, 1, 'P2-2: FoldLine toggle button must stay mounted')
+  assert.equal(foldBox.querySelectorAll('.convo-item').length, 1, 'P2-2: only final answer mounts as full item while fold is closed')
+  assert.equal(foldBox.querySelectorAll('.convo-held').length, 111, 'P2-2: 1 window-held user + 110 suppressed fold steps stay lightweight placeholders')
+  flushSync(() => foldRoot.unmount())
+  doc.body.removeChild(foldBox)
+}
+
+// =========================================================================
+// Test 9 (P2-3): Summary expansion state survives loadOlder compaction merge
+// =========================================================================
+{
+  const sumEntry = { id: 'sum-entry-7', seq: 7, role: 'summary', parts: [{ kind: 'text', text: 'Compacted context summary body' }] }
+  const sumItem = { kind: 'summary', e: sumEntry }
+  const compactItem = { kind: 'note', e: { id: 'cmp-6', seq: 6, role: 'note', parts: [{ kind: 'event', event: { kind: 'compact' } }] } }
+
+  const keyStandalone = ui.summaryUnfoldKey(sumEntry)
+  assert.equal(keyStandalone, 'sum:sum-entry-7')
+
+  const mergeBox = doc.createElement('div')
+  doc.body.appendChild(mergeBox)
+  const mergeRoot = createRoot(mergeBox)
+  const unfoldedMap = { [keyStandalone]: true }
+
+  // Before loadOlder: standalone summary is open.
+  flushSync(() => {
+    mergeRoot.render(
+      React.createElement(
+        ui.OpenAllOf.Provider,
+        { value: 0 },
+        React.createElement(ui.ConvoItemsList, {
+          list: [sumItem],
+          renderFloor: 0,
+          unreadAt: -1,
+          folds: emptyFolds,
+          unfolded: unfoldedMap,
+          compactSum: { sum: new Map(), taken: new Set() },
+          showRunbar: false,
+          opened: {},
+          allOpen: 0,
+          canForkEnabled: false,
+          forkAtRest: false,
+          lastForkUserSeq: -1,
+          copy: () => {},
+          onToggle: () => {},
+          onShow: () => {},
+          onToggleFold: () => {},
+          onShowEarlier: () => {},
+          windowBannerRef: { current: null },
+        }),
+      ),
+    )
+  })
+  assert.ok(mergeBox.querySelector('.convo-summary .convo-md'), 'P2-3: standalone opened summary renders .convo-md')
+
+  // After loadOlder: compact event e6 prepended -> merges sumEntry onto compactItem.
+  flushSync(() => {
+    mergeRoot.render(
+      React.createElement(
+        ui.OpenAllOf.Provider,
+        { value: 0 },
+        React.createElement(ui.ConvoItemsList, {
+          list: [compactItem, sumItem],
+          renderFloor: 0,
+          unreadAt: -1,
+          folds: emptyFolds,
+          unfolded: unfoldedMap,
+          compactSum: { sum: new Map([[compactItem, sumEntry]]), taken: new Set([sumItem]) },
+          showRunbar: false,
+          opened: {},
+          allOpen: 0,
+          canForkEnabled: false,
+          forkAtRest: false,
+          lastForkUserSeq: -1,
+          copy: () => {},
+          onToggle: () => {},
+          onShow: () => {},
+          onToggleFold: () => {},
+          onShowEarlier: () => {},
+          windowBannerRef: { current: null },
+        }),
+      ),
+    )
+  })
+  assert.ok(
+    mergeBox.querySelector('.convo-summary.is-compact .convo-md'),
+    'P2-3: merged compaction summary must keep exact open state and .convo-md mounted',
+  )
+  flushSync(() => mergeRoot.unmount())
+  doc.body.removeChild(mergeBox)
+}
+
+// =========================================================================
+// Test 10 (P2-5): UTF-16 surrogate pair boundary protection on single-line cut
+// =========================================================================
+{
+  const emojiSingleLine = 'a' + '😀'.repeat(15_000) // len=30001; index 15999 is high surrogate 0xd83d
+  const sliced = perf.sliceOversizedOutput(emojiSingleLine)
+  assert.equal(sliced.truncated, true)
+  assert.equal(sliced.text.length, 15_999, 'P2-5: sliceOversizedOutput must back off 1 code unit to avoid splitting surrogate pair')
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(sliced.text), false, 'P2-5: preview must contain zero lone high surrogates')
+
+  // Also verify ToolRow's self-contained sliceChunk protects surrogate pairs!
+  const surrBox = doc.createElement('div')
+  doc.body.appendChild(surrBox)
+  const surrRoot = createRoot(surrBox)
+  flushSync(() => {
+    surrRoot.render(
+      React.createElement(
+        ui.OpenAllOf.Provider,
+        { value: 0 },
+        React.createElement(ui.ToolRow, {
+          tool: {
+            id: 'tool-surr',
+            name: 'Bash',
+            title: 'Emoji single-line',
+            detail: 'echo emoji',
+            done: true,
+            result: emojiSingleLine,
+            result_lines: 1,
+          },
+          stepKey: 'step-surr',
+          storageKey: 'scope:tool-surr',
+          onCopy: () => {},
+        }),
+      ),
+    )
+  })
+  flushSync(() => surrBox.querySelector('.convo-step-head').click())
+  const surrText = surrBox.querySelector('.convo-result').textContent
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(surrText), false, 'P2-5: ToolRow chunked output must contain zero lone high surrogates')
+  flushSync(() => surrRoot.unmount())
+  doc.body.removeChild(surrBox)
+}
 
 console.log(
   JSON.stringify(
