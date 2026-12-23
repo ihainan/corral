@@ -1,8 +1,8 @@
-<!-- i18n-source: README.md sha256:ef06042d7129 -->
+<!-- i18n-source: README.md sha256:342cf9c3462f -->
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/corral-lockup-dark.svg">
-    <img src="docs/brand/corral-lockup.svg" height="88" alt="Corral">
+    <img src="docs/brand/corral-lockup.svg" height="80" alt="Corral">
   </picture>
 </p>
 
