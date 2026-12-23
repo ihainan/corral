@@ -32,6 +32,10 @@ const FAILS = 4
 // (The look for a notice before the live terminal, at most this long: not read by then — the host busy,
 // slow — the terminal as it was before the look, not "loading" till it answers. Review of 11-24.)
 const NOTICE_LOOK_MS = 4000
+// Upper bound for waiting on the very first screen read (even when every poll
+// hits transient busy / ssh_channels_busy and fails stays 0): surface a visible
+// error state while continuing background polling until the first read lands.
+const INITIAL_LOAD_TIMEOUT_MS = 8000
 
 // (Shift+Tab: under a plan, it approves.)
 const settles = (k: string) => k === 'enter' || k === 'space' || k === 'shift+tab' || /^[0-9]$/.test(k)
@@ -146,6 +150,7 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
   const [said, setSaid] = useState('')
   const [ptyFailed, setPtyFailed] = useState(false)
   const [paneComp, setPaneComp] = useState<PaneTerminalComp | null>(() => getLoadedPaneTerminal())
+  const [initialWaitExpired, setInitialWaitExpired] = useState(false)
   const allowNotice = !live || !!live.canNotice
   // (Wherever a notice may be shown as a card, the screen is read once before the live terminal takes over: the
   // panel opened from a conversation, not only the reply's. Since the PTY stream, 96d9b7c, that one went straight
@@ -167,6 +172,7 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
   useEffect(() => {
     setPtyFailed(false)
     setLookGaveUp(false)
+    setInitialWaitExpired(false)
     tries.current = 0
     return () => clearTimeout(retry.current)
   }, [sid, paneId])
@@ -238,6 +244,7 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
       a.readAt = Date.now()
       setLoaded(true)
       setLost(false)
+      setInitialWaitExpired(false)
       const nextDigest = (isLive.current ? r.look : r.digest) ?? r.digest
       const nextLook = r.look ?? r.digest
       rememberPanelScreen(r.text, nextDigest)
@@ -422,6 +429,12 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
     const timer = setTimeout(() => setLookGaveUp(true), NOTICE_LOOK_MS)
     return () => clearTimeout(timer)
   }, [waitingLook])
+  const waitingFirstScreen = active && !usePty && !loaded && !lost && !initialWaitExpired
+  useEffect(() => {
+    if (!waitingFirstScreen) return
+    const timer = setTimeout(() => setInitialWaitExpired(true), INITIAL_LOAD_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [waitingFirstScreen])
 
   // Read over and over while it is open and seen; skipped whenever the live
   // WebSocket PTY (PaneTerminal) is handling the terminal directly.
@@ -553,7 +566,7 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
       </div>
     )
   }
-  if (allowNotice && !loaded && !lost) {
+  if (allowNotice && !loaded && !lost && !initialWaitExpired) {
     return (
       <div className="convo-notice" role="status">
         <p className="convo-notice-clip">{t('notice.loading')}</p>
@@ -728,11 +741,11 @@ export function PanelWindow({ sid, agent, active, keys, press, onSettled, toast,
           </div>
         </pre>
       </div>
-      {(said || lost || old > 0) && (
+      {(said || lost || (!loaded && initialWaitExpired) || old > 0) && (
         // (What is said once: the seconds, which count on, beside it and not read out each time.)
         <p className="convo-panelwin-note">
-          <span role="status">{lost ? t('panel.lost') : said || t('panel.old')}</span>
-          {!lost && !said && old > 0 && <span aria-hidden="true">{' ' + t('panel.oldAgo', { s: old })}</span>}
+          <span role="status">{lost || (!loaded && initialWaitExpired) ? t('panel.lost') : said || t('panel.old')}</span>
+          {!lost && !(!loaded && initialWaitExpired) && !said && old > 0 && <span aria-hidden="true">{' ' + t('panel.oldAgo', { s: old })}</span>}
         </p>
       )}
       {keyBar ? (

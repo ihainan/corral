@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import React from 'react'
@@ -115,6 +115,7 @@ async function flushMicrotasks(rounds = 6) {
     let cursor = 0
     const states = []
     const refs = []
+    const callbacks = []
     const effects = []
     const pendingEffects = []
     const hooks = {
@@ -133,7 +134,15 @@ async function flushMicrotasks(rounds = 6) {
         if (!(idx in refs)) refs[idx] = { current: init }
         return refs[idx]
       },
-      useCallback: (fn) => fn,
+      useCallback(fn, deps) {
+        const idx = cursor++
+        const prev = callbacks[idx]
+        if (prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, i) => Object.is(d, prev.deps[i]))) {
+          return prev.fn
+        }
+        callbacks[idx] = { fn, deps }
+        return fn
+      },
       useMemo: (fn) => fn(),
       useId: () => 'pw-id',
       useLayoutEffect: () => {},
@@ -294,7 +303,7 @@ async function flushMicrotasks(rounds = 6) {
       // Realistic useWhenGone: immediately invokes gone(cb) on effect cleanup (mimicking shown.ts).
       .replace(/^import \{ useWhenGone \} from '\.\.\/shown'\r?\n/m, 'const useWhenGone = () => ({ back() {}, gone(fn) { fn(); } });\n')
       .replace(/^import \{ shouldIgnorePanelPollError \} from '\.\/busyCode'\r?\n/m, 'const shouldIgnorePanelPollError = () => false;\n')
-      .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'class ApiError extends Error { constructor(s, c, m) { super(m); this.status = s; this.code = c; } }\nconst errorText = (e) => String(e);\nconst api = (...args) => globalThis.__pwApi(...args);\n')
+      .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'class ApiError extends Error { constructor(s, c, m) { super(m); this.status = s; this.code = c; } }\nglobalThis.__pwApiError = ApiError;\nconst errorText = (e) => String(e);\nconst api = (...args) => globalThis.__pwApi(...args);\n')
       .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
       .replace(/^import \{ isCoarse \} from '\.\.\/components\/ui'\r?\n/m, 'const isCoarse = () => false;\n')
       .replace(/^import \{ AppLink \} from '\.\.\/components\/AppLink'\r?\n/m, 'const AppLink = (p) => React.createElement("a", p);\n')
@@ -395,13 +404,121 @@ async function flushMicrotasks(rounds = 6) {
     hRace.cleanup()
   }
 
+  // 1e. P2-2: continuous `busy` / `ssh_channels_busy` (using REAL shouldIgnorePanelPollError
+  // from busyCode.ts) surfaces visible `panel.lost` after INITIAL_LOAD_TIMEOUT_MS on BOTH
+  // normal and live panels while keeping polling alive, then clears once a read succeeds!
+  {
+    const busyCodeMod = await import(toDataUrl(transpile(readSrc('../src/terminal/busyCode.ts'))))
+    globalThis.__pwShouldIgnore = busyCodeMod.shouldIgnorePanelPollError
+    const busyPanelSrc = panelSrc
+      .replace(
+        /^import \{[^}]+\} from 'react'\r?\n/m,
+        'const React = { createElement: (...a) => globalThis.__pwReact.createElement(...a), Fragment: globalThis.__pwReact.Fragment };\n' +
+          'const Fragment = React.Fragment;\n' +
+          'const useCallback = (...a) => globalThis.__pwReact.useCallback(...a);\n' +
+          'const useEffect = (...a) => globalThis.__pwReact.useEffect(...a);\n' +
+          'const useId = (...a) => globalThis.__pwReact.useId(...a);\n' +
+          'const useLayoutEffect = (...a) => globalThis.__pwReact.useLayoutEffect(...a);\n' +
+          'const useMemo = (...a) => globalThis.__pwReact.useMemo(...a);\n' +
+          'const useRef = (...a) => globalThis.__pwReact.useRef(...a);\n' +
+          'const useState = (...a) => globalThis.__pwReact.useState(...a);\n',
+      )
+      .replace(/^import \{ useWhenGone \} from '\.\.\/shown'\r?\n/m, 'const useWhenGone = () => ({ back() {}, gone(fn) { fn(); } });\n')
+      .replace(/^import \{ shouldIgnorePanelPollError \} from '\.\/busyCode'\r?\n/m, 'const shouldIgnorePanelPollError = (...a) => globalThis.__pwShouldIgnore(...a);\n')
+      .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'class ApiError extends Error { constructor(s, c, m) { super(m); this.status = s; this.code = c; } }\nglobalThis.__pwApiError = ApiError;\nconst errorText = (e) => String(e);\nconst api = (...args) => globalThis.__pwApi(...args);\n')
+      .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
+      .replace(/^import \{ isCoarse \} from '\.\.\/components\/ui'\r?\n/m, 'const isCoarse = () => false;\n')
+      .replace(/^import \{ AppLink \} from '\.\.\/components\/AppLink'\r?\n/m, 'const AppLink = (p) => React.createElement("a", p);\n')
+      .replace(/^import \{[^}]+\} from '\.\/ansi'\r?\n/m, 'const ansiLines = (txt) => (txt || "").split("\\n").map((line) => [{ text: line }]);\nconst trimAnsiLines = (ls) => ls;\nconst uniformAnsiBg = () => undefined;\n')
+      .replace(/^import \{[^}]+\} from '\.\/noticeDialog'\r?\n/m, 'const readNoticeDialog = () => null;\n')
+      .replace(/^import type \{[^}]+\} from '\.\/PaneTerminal'\r?\n/m, '')
+      .replace(/^import \{[^}]+\} from '\.\/panelSteady'\r?\n/m, 'const rememberPanelScreen = () => {};\nconst sendPanelKeySteadily = async ({ send, digest }) => send({ digest });\n')
+      .replace(/^import \{[^}]+\} from '\.\/panelTouchKeys'\r?\n/m, 'const TOUCH_KEYS = [{ id: "enter", label: "Enter" }];\nconst PanelTouchKeys = (p) => React.createElement("PanelTouchKeysStub", p);\n')
+      .replace(/^import \{ claimPaneTerminal \} from '\.\/termViewKeep'\r?\n/m, 'const claimPaneTerminal = () => {};\n')
+      .replace(/^import type \{ ScreenBlocker \} from '\.\/liveTerminalPolicy'\r?\n/m, '')
+
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
+    const timers = []
+    let nextTimerId = 1
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextTimerId++
+      timers.push({ id, fn, ms, cleared: false })
+      return id
+    }
+    globalThis.clearTimeout = (id) => {
+      const hit = timers.find((x) => x.id === id)
+      if (hit) hit.cleared = true
+    }
+
+    try {
+      const busyMod = await import(toDataUrl(transpile(busyPanelSrc, true)))
+      busyMod.__setPaneTerminalLoaderForTest(async () => { throw new Error('chunk 404') }, true)
+
+      for (const [label, props, errCode] of [
+        ['normal panel + busy', { ...baseProps, live: undefined }, 'busy'],
+        ['live panel + ssh_channels_busy', { ...baseProps, live: { canNotice: false } }, 'ssh_channels_busy'],
+      ]) {
+        timers.length = 0
+        const hBusy = createHarness()
+        globalThis.__pwReact = hBusy.hooks
+        let recover = false
+        globalThis.__pwApi = async () => {
+          if (!recover) {
+            throw new globalThis.__pwApiError(503, errCode, errCode)
+          }
+          return { text: 'RECOVERED_SCREEN', digest: 'dig-ok', look: 'dig-ok' }
+        }
+        assert.equal(busyCodeMod.shouldIgnorePanelPollError(false, errCode), true)
+        hBusy.render(busyMod.PanelWindow, props)
+        await flushMicrotasks()
+        // Run 5 consecutive busy polls before 8000ms timeout: must stay ignored (not lost via fails >= 4).
+        for (let i = 0; i < 5; i++) {
+          const pt = [...timers].reverse().find((x) => !x.cleared && (x.ms === 800 || x.ms === 350))
+          assert.ok(pt, `P2-2 (${label}): poll timer present before timeout`)
+          pt.cleared = true
+          await pt.fn()
+          await flushMicrotasks()
+        }
+        const preTimeoutTree = hBusy.render(busyMod.PanelWindow, props)
+        assert.equal(
+          findAll(preTimeoutTree, (el) => el.type === 'span' && el.props?.role === 'status' && el.props?.children === 'panel.lost').length,
+          0,
+          `P2-2 (${label}): busy errors alone must not trip fails>=4 before 8000ms`,
+        )
+        const initTimeout = timers.find((x) => !x.cleared && x.ms === 8000)
+        assert.ok(initTimeout, `P2-2 (${label}): must schedule 8000ms initial first-screen timeout`)
+        initTimeout.fn()
+        const timedOutTree = hBusy.render(busyMod.PanelWindow, props)
+        const hasLostStatus = findAll(timedOutTree, (el) => el.type === 'span' && el.props?.role === 'status' && el.props?.children === 'panel.lost').length > 0
+        assert.equal(hasLostStatus, true, `P2-2 (${label}): must visibly render panel.lost after 8000ms of busy polls`)
+
+        // Background polling still running: trigger next poll timer with recovery enabled!
+        recover = true
+        const pollTimer = [...timers].reverse().find((x) => !x.cleared && (x.ms === 800 || x.ms === 350))
+        assert.ok(pollTimer, `P2-2 (${label}): background polling timer must stay alive after timeout`)
+        await pollTimer.fn()
+        await flushMicrotasks()
+        const recoveredTree = hBusy.render(busyMod.PanelWindow, props)
+        const stillLost = findAll(recoveredTree, (el) => el.type === 'span' && el.props?.role === 'status' && el.props?.children === 'panel.lost').length > 0
+        assert.equal(stillLost, false, `P2-2 (${label}): panel.lost clears immediately once first screen read succeeds`)
+        hBusy.cleanup()
+      }
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+      globalThis.clearTimeout = origClearTimeout
+      delete globalThis.__pwShouldIgnore
+      delete globalThis.__pwApiError
+    }
+  }
+
   hOk.cleanup()
   hCached.cleanup()
   resolveSlow?.({ PaneTerminal: StubPaneTerminal })
   globalThis.document = origDoc
   delete globalThis.__pwReact
   delete globalThis.__pwApi
-  console.log('PASS 1: PanelWindow dynamic PaneTerminal loading, offline fallback, queue drain & cache')
+  console.log('PASS 1: PanelWindow dynamic PaneTerminal loading, offline fallback, queue drain, busy timeout & cache')
 }
 
 // ============================================================================
@@ -571,6 +688,80 @@ async function flushMicrotasks(rounds = 6) {
   assert.equal(t('settings.title'), 'Settings')
   assert.equal(notifications, 2, 'subscribers notified once compensating retry finishes')
 
+  // 2f (P2-5): convoFolds.ts WeakMap cache invalidates when i18n-en finishes merging (getI18nRev bumps),
+  // and Conversation.tsx wires getI18nRev() into both folds and RunningStatusBar useMemo dependencies.
+  {
+    const i18nDataUrl = toDataUrl(transpile(readSrc('../src/i18n.ts')))
+    const loadWithDeps = (rel, deps = {}) => {
+      let src = readSrc(rel)
+      for (const [k, v] of Object.entries(deps)) {
+        src = src.replaceAll(`'${k}'`, `'${v}'`).replaceAll(`"${k}"`, `"${v}"`)
+      }
+      return toDataUrl(transpile(src))
+    }
+    const activeStepUrl = loadWithDeps('../src/terminal/activeStep.ts')
+    const rewindFilesUrl = loadWithDeps('../src/terminal/rewindFiles.ts')
+    const shellCardUrl = loadWithDeps('../src/terminal/shellCard.ts')
+    const stepFormatUrl = loadWithDeps('../src/terminal/stepFormat.ts')
+    const convoItemsUrl = loadWithDeps('../src/terminal/convoItems.ts', {
+      '../i18n': i18nDataUrl,
+      './activeStep': activeStepUrl,
+      './rewindFiles': rewindFilesUrl,
+      './shellCard': shellCardUrl,
+    })
+    const workGroupUrl = loadWithDeps('../src/terminal/workGroup.ts', { './activeStep': activeStepUrl })
+    const convoSearchUrl = loadWithDeps('../src/terminal/convoSearch.ts', {
+      './convoItems': convoItemsUrl,
+      './shellCard': shellCardUrl,
+      './workGroup': workGroupUrl,
+    })
+    const convoFoldsUrl = loadWithDeps('../src/terminal/convoFolds.ts', {
+      '../i18n': i18nDataUrl,
+      './convoItems': convoItemsUrl,
+      './convoSearch': convoSearchUrl,
+      './stepFormat': stepFormatUrl,
+    })
+    const freshI18n = await import(i18nDataUrl)
+    const { items: buildItems } = await import(convoItemsUrl)
+    const { computeFolds } = await import(convoFoldsUrl)
+
+    let resolveFoldEn
+    freshI18n.__setEnLoaderForTest(() => new Promise((r) => { resolveFoldEn = r }), syncEnSubset)
+    freshI18n.setLang('en')
+    const sampleEntries = [
+      { seq: 1, rev: 1, id: 'u1', role: 'user', ts: '2026-12-09T04:00:00Z', parts: [{ kind: 'text', text: 'first' }] },
+      { seq: 2, rev: 1, id: 'a1', role: 'assistant', ts: '2026-12-09T04:00:01Z', parts: [{ kind: 'text', text: 'note 1' }] },
+      { seq: 3, rev: 1, id: 't1', role: 'assistant', ts: '2026-12-09T04:00:02Z', parts: [{ kind: 'tool', tool: { id: 'tool_1', name: 'Read', title: 'app.tsx', done: true } }] },
+      { seq: 4, rev: 1, id: 'a2', role: 'assistant', ts: '2026-12-09T04:00:03Z', parts: [{ kind: 'text', text: 'note 2' }] },
+      { seq: 5, rev: 1, id: 't2', role: 'assistant', ts: '2026-12-09T04:00:04Z', parts: [{ kind: 'tool', tool: { id: 'tool_2', name: 'Read', title: 'i18n.ts', done: true } }] },
+      { seq: 6, rev: 1, id: 'a3', role: 'assistant', ts: '2026-12-09T04:00:05Z', parts: [{ kind: 'text', text: 'final answer' }] },
+      { seq: 7, rev: 1, id: 'u2', role: 'user', ts: '2026-12-09T04:01:00Z', parts: [{ kind: 'text', text: 'second' }] },
+    ]
+    const itemList = buildItems(sampleEntries)
+    const beforeMerge = computeFolds(itemList, freshI18n.t, { foldLatest: false, lang: 'en', i18nRev: freshI18n.getI18nRev() })
+    const beforeLabel = [...beforeMerge.at.values()][0]?.label
+    assert.ok(beforeLabel && beforeLabel.includes('段说明'), `before async en merge, fold label falls back to zh: ${beforeLabel}`)
+
+    resolveFoldEn({
+      default: {
+        'convo.n.read': 'Read {n} files',
+        'convo.n.read1': 'Read 1 file',
+        'convo.n.text': '{n} notes',
+        'convo.n.text1': '1 note',
+        'convo.listSep': ', ',
+        'convo.fold.way': 'Steps',
+      },
+    })
+    await flushMicrotasks()
+    const afterMerge = computeFolds(itemList, freshI18n.t, { foldLatest: false, lang: 'en', i18nRev: freshI18n.getI18nRev() })
+    const afterLabel = [...afterMerge.at.values()][0]?.label
+    assert.equal(afterLabel, 'Read 2 files, 2 notes', `P2-5: after async en merge, convoFolds WeakMap must recompute English label; got ${afterLabel}`)
+
+    const convoSrc = readSrc('../src/terminal/Conversation.tsx')
+    assert.match(convoSrc, /computeFolds\(list,\s*t,\s*\{\s*foldLatest:[^}]*i18nRev\s*\}\),\s*\[list,\s*working,\s*waits,\s*langKey,\s*i18nRev\]/, 'P2-5: Conversation.tsx folds useMemo must depend on i18nRev')
+    assert.match(convoSrc, /resolveRunningBarInfo\([\s\S]*?\[list,\s*fallbackStartedAt,\s*agentSince,\s*agent,\s*waitingToolName,\s*lang,\s*i18nRev\]/, 'P2-5: Conversation.tsx RunningStatusBar useMemo must depend on i18nRev')
+  }
+
   unsub()
   __setEnLoaderForTest(null)
   globalThis.localStorage = origLocalStorage
@@ -579,7 +770,7 @@ async function flushMicrotasks(rounds = 6) {
   }
   globalThis.window = origWindow
   globalThis.document = origDocument
-  console.log('PASS 2: i18n async en injection, langLoadSeq race guard, offline fallback & compensating retry')
+  console.log('PASS 2: i18n async en injection, langLoadSeq race guard, offline fallback, compensating retry & fold cache')
 }
 
 // ============================================================================
@@ -671,8 +862,22 @@ async function flushMicrotasks(rounds = 6) {
   const lfConfirm = hLF.render(lazyMod.LoadFailed, {})
   const confirmEl = findAll(lfConfirm, (el) => el.type?.name === 'Confirm')[0]
   assert.ok(confirmEl, 'P1-2: clicking reload with unsaved drafts must show Confirm dialog')
+  assert.equal(confirmEl.props.title, 'settings.unsavedTitle', 'draft confirm uses unsavedTitle')
+  assert.equal(confirmEl.props.body, 'settings.unsavedBody', 'draft confirm uses unsavedBody')
   confirmEl.props.onConfirm()
   assert.equal(globalThis.__lpGuard.reloadPageCalls, 1, 'P1-2: confirming reload proceeds via reloadPage()')
+
+  // P1-2a2: With active blocker (e.g. upload/download/plain-terminal/dictation) and NO drafts, uses active-work copy!
+  globalThis.__lpGuard = { drafts: false, blocker: 'transfer', uploads: true, downloads: false, reloadPageCalls: 0 }
+  const hLFAct = createSimpleHarness()
+  globalThis.__lpReact = hLFAct.hooks
+  const lfAct1 = hLFAct.render(lazyMod.LoadFailed, {})
+  findAll(lfAct1, (el) => el.type === 'button')[0].props.onClick()
+  const lfActConfirm = hLFAct.render(lazyMod.LoadFailed, {})
+  const actConfirmEl = findAll(lfActConfirm, (el) => el.type?.name === 'Confirm')[0]
+  assert.ok(actConfirmEl, 'P1-2: active transfer must show Confirm dialog')
+  assert.equal(actConfirmEl.props.title, 'app.reloadActiveTitle', 'active blocker confirm uses reloadActiveTitle')
+  assert.equal(actConfirmEl.props.body, 'app.reloadActiveBody', 'active blocker confirm uses reloadActiveBody')
 
   // P1-2b: With no drafts or active blockers, LoadFailed calls native location.reload() without allowLeave()
   // so browser beforeunload still protects open terminals when confirmLeave is enabled.
@@ -684,15 +889,25 @@ async function flushMicrotasks(rounds = 6) {
   assert.equal(nativeReloadCalls, 1, 'P1-2: clean LoadFailed calls location.reload()')
   assert.equal(globalThis.__lpGuard.reloadPageCalls, 0, 'P1-2: clean LoadFailed does not bypass beforeunload via allowLeave()')
 
-  // P2-1: SettingsDialog while loading handles Ctrl+, closeRequestNonce!
+  // P2-1: SettingsDialog while loading AND on the exact 1-frame handoff render (module resolves
+  // + closeRequestNonce increments in the same render) handles Ctrl+, without swallowing!
+  let resolveSettingsMod
+  globalThis.__lpSettingsImport = () => new Promise((r) => { resolveSettingsMod = r })
   const hDlg = createSimpleHarness()
   globalThis.__lpReact = hDlg.hooks
   let dlgClosed = 0
+  const InnerSettingsStub = (p) => React.createElement('InnerSettingsStub', p)
   const dlgProps = { initialCat: 'general', initialSub: null, initialFocusItem: null, targetNonce: 1, closeRequestNonce: 0, onClose: () => { dlgClosed++ } }
   const dlgLoading = hDlg.render(lazyMod.SettingsDialog, dlgProps)
   assert.ok(findAll(dlgLoading, (el) => el.type?.name === 'Dialog').length === 1, 'P2-1: SettingsDialog shows dismissible Dialog while loading')
+  // Resolve module AND bump closeRequestNonce in the exact same commit!
+  resolveSettingsMod({ SettingsDialog: InnerSettingsStub })
+  await flushMicrotasks()
   hDlg.render(lazyMod.SettingsDialog, { ...dlgProps, closeRequestNonce: 1 })
-  assert.equal(dlgClosed, 1, 'P2-1: Ctrl+, closeRequestNonce closes SettingsDialog while chunk is loading')
+  assert.equal(dlgClosed, 1, 'P2-1: handoff-frame Ctrl+, closeRequestNonce must NOT be swallowed')
+  // Once inner is committed, subsequent closeRequestNonce delegates to inner (outer does not bypass dirty check).
+  hDlg.render(lazyMod.SettingsDialog, { ...dlgProps, closeRequestNonce: 2 })
+  assert.equal(dlgClosed, 1, 'P2-1: after inner SettingsDialog is committed, outer delegates closeRequestNonce to inner')
 
   globalThis.location = origLocation
   delete globalThis.__lpReact
@@ -757,8 +972,8 @@ async function flushMicrotasks(rounds = 6) {
 // 3. Isolated production Vite build & bundle-split verification
 // ============================================================================
 {
-  // P1-3: portable unique temp directory (never hardcode a user-specific home path).
-  const tmpRoot = process.env.CORRAL_BUILD_VERIFY_TMP || tmpdir()
+  // P1-3: portable unique temp directory (resolve relative env paths to absolute before passing to Vite).
+  const tmpRoot = process.env.CORRAL_BUILD_VERIFY_TMP ? resolve(process.env.CORRAL_BUILD_VERIFY_TMP) : tmpdir()
   const viteBin = join(webDir, 'node_modules/.bin/vite')
   let outDir = ''
   try {
@@ -814,11 +1029,10 @@ async function flushMicrotasks(rounds = 6) {
       indexJs.includes('Cannot reach server') || indexJs.includes('Unable to reach') || indexJs.includes('Reconnecting'),
       `entry ${indexJsName} must retain sync English boot/error essentials`,
     )
-    // P2-3: auth / setup / invite / 2FA sync English strings remain inline for cold English auth pages.
-    assert.ok(
-      indexJs.includes('Two-step sign-in') || indexJs.includes('authenticator app'),
-      `entry ${indexJsName} must retain sync English 2FA/auth essentials (P2-3)`,
-    )
+    // P2-3: auth / setup / invite / 2FA / LoadFailed confirm English strings remain inline for cold English pages.
+    for (const needle of ['Two-step sign-in', 'New password', 'Saved as {name}.', 'Discard unsaved changes?', 'Interrupt active work and reload?']) {
+      assert.ok(indexJs.includes(needle), `entry ${indexJsName} must retain sync English essential "${needle}" (P2-3)`)
+    }
     // P2-6: vite.config.ts loader hook regex tolerates CRLF line endings.
     const viteCfgSrc = readSrc('../vite.config.ts')
     assert.match(viteCfgSrc, /\\r\?\\n/, 'P2-6: vite.config.ts split-i18n-en marker must tolerate CRLF')

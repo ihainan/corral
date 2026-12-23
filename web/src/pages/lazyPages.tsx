@@ -88,10 +88,14 @@ function useModule<M>(now: M | null, load: () => Promise<M>): { mod: M | null; f
 }
 
 export function LoadFailed() {
-  const [confirmReload, setConfirmReload] = useState(false)
+  const [confirmReason, setConfirmReason] = useState<'draft' | 'active' | null>(null)
   const requestReload = () => {
-    if (hasTrackedDrafts() || activeReloadBlocker() || hasActiveUploads() || hasActiveDownloads()) {
-      setConfirmReload(true)
+    if (hasTrackedDrafts()) {
+      setConfirmReason('draft')
+      return
+    }
+    if (activeReloadBlocker() || hasActiveUploads() || hasActiveDownloads()) {
+      setConfirmReason('active')
       return
     }
     // Reload without calling allowLeave() so installLeaveGuard's beforeunload
@@ -104,15 +108,15 @@ export function LoadFailed() {
       <button type="button" className="btn" onClick={requestReload}>
         {t('app.reload')}
       </button>
-      {confirmReload && (
+      {confirmReason && (
         <Confirm
-          title={t('settings.unsavedTitle')}
-          body={t('settings.unsavedBody')}
+          title={t(confirmReason === 'draft' ? 'settings.unsavedTitle' : 'app.reloadActiveTitle')}
+          body={t(confirmReason === 'draft' ? 'settings.unsavedBody' : 'app.reloadActiveBody')}
           confirm={t('app.reload')}
           danger
-          onClose={() => setConfirmReload(false)}
+          onClose={() => setConfirmReason(null)}
           onConfirm={() => {
-            setConfirmReload(false)
+            setConfirmReason(null)
             reloadPage()
           }}
         />
@@ -167,13 +171,20 @@ export function SettingsPage() {
 export function SettingsDialog(props: ComponentProps<SettingsModule['SettingsDialog']>) {
   const { mod: m, failed } = useModule(settingsLoader.get(), settingsLoader.load)
   const seenCloseNonce = useRef(props.closeRequestNonce ?? 0)
+  const innerMountedRef = useRef(Boolean(m))
   const onCloseRef = useRef(props.onClose)
   onCloseRef.current = props.onClose
   useEffect(() => {
+    const wasInnerMounted = innerMountedRef.current
+    innerMountedRef.current = Boolean(m)
     const next = props.closeRequestNonce ?? 0
     if (next === seenCloseNonce.current) return
     seenCloseNonce.current = next
-    if (!m) onCloseRef.current()
+    // Handle closeRequestNonce in the outer wrapper whenever the inner dialog
+    // was not yet committed before this render (loading, failed, or the exact
+    // handoff render where inner mounts for the first time and initializes its
+    // own handledCloseNonce to `next`).
+    if (!wasInnerMounted) onCloseRef.current()
   }, [props.closeRequestNonce, m])
   if (m) return <m.SettingsDialog {...props} />
   return (

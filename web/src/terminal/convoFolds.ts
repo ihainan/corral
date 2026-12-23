@@ -1,4 +1,4 @@
-import { t, type I18nKey } from '../i18n'
+import { getI18nRev, t, type I18nKey } from '../i18n'
 import type { ConvoEvent } from './conversation'
 import { category, type Item } from './convoItems'
 import { itemKey } from './convoSearch'
@@ -43,6 +43,8 @@ export interface ComputeFoldsOpts {
   foldLatest?: boolean
   /** Cache key (e.g. current UI language) for per-turn fold memoization. */
   lang?: string
+  /** Dictionary revision from getI18nRev() so async locale loads invalidate cached summaries. */
+  i18nRev?: number
 }
 
 // Per-turn memoization keyed by the turn's first user Item reference so long
@@ -51,6 +53,7 @@ interface CachedTurnFold {
   endItem: Item | null
   foldLatest: boolean
   lang: string
+  i18nRev: number
   at: [number, FoldEntry][] // offsets relative to turnStart
   of: [number, string][] // offsets relative to turnStart
 }
@@ -72,6 +75,7 @@ export function computeFolds(
   const of = new Map<Item, string>()
   const foldLatest = !!opts?.foldLatest
   const lang = opts?.lang ?? (tr === t ? '' : 'custom')
+  const i18nRev = opts?.i18nRev ?? (tr === t ? getI18nRev() : 0)
   const starts: number[] = []
   for (let i = 0; i < list.length; i++) {
     const it = list[i]
@@ -147,7 +151,7 @@ export function computeFolds(
     const endItem = b > a + 1 ? list[b - 1] : null
     if (isCompletedTurn && tr === t && lang !== 'custom') {
       const cached = turnFoldCache.get(turnAnchor)
-      if (cached && cached.endItem === endItem && cached.foldLatest === foldLatest && cached.lang === lang) {
+      if (cached && cached.endItem === endItem && cached.foldLatest === foldLatest && cached.lang === lang && cached.i18nRev === i18nRev) {
         for (const [off, entry] of cached.at) at.set(a + off, entry)
         for (const [off, k] of cached.of) of.set(list[a + off], k)
         continue
@@ -166,7 +170,7 @@ export function computeFolds(
     for (const [off, entry] of localAt) at.set(a + off, entry)
     for (const [off, k] of localOf) of.set(list[a + off], k)
     if (isCompletedTurn && tr === t && lang !== 'custom') {
-      turnFoldCache.set(turnAnchor, { endItem, foldLatest, lang, at: localAt, of: localOf })
+      turnFoldCache.set(turnAnchor, { endItem, foldLatest, lang, i18nRev, at: localAt, of: localOf })
     }
   }
 

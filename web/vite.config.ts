@@ -60,6 +60,14 @@ const I18N_EN_SYNC_PREFIXES = [
   'nav.',
   'toast.',
 ]
+// Exact cross-prefix keys used on auth / 2FA / LoadFailed confirm screens so
+// cold English boots and offline reload prompts never fall back to Chinese.
+const I18N_EN_SYNC_KEYS = new Set([
+  'settings.newPassword',
+  'file.saved',
+  'settings.unsavedTitle',
+  'settings.unsavedBody',
+])
 const I18N_LOADER_MARKER_RE = /let enFullLoaded = true\r?\nlet enLoader: LocaleTableLoader \| null = null/
 const I18N_LOADER_BUILD =
   `let enFullLoaded = false\n` +
@@ -116,7 +124,7 @@ function splitI18nEn(): Plugin {
         }
         const k = prop.name.text
         const v = prop.initializer.text
-        if (I18N_EN_SYNC_PREFIXES.some((p) => k.startsWith(p))) enSync[k] = v
+        if (I18N_EN_SYNC_KEYS.has(k) || I18N_EN_SYNC_PREFIXES.some((p) => k.startsWith(p))) enSync[k] = v
         else enAsync[k] = v
       }
       enAsyncJson = JSON.stringify(enAsync)

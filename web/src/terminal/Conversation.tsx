@@ -3,7 +3,7 @@ import { DRAFTS_EVENT, hasAgentDraft } from './drafts'
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Activity, ArrowDown, ArrowDownAZ, ArrowUp, ArrowUpDown, Ban, Bell, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, Clock, Columns2, Copy, Cpu, Download, Eye, FilePen, FileText, Folder, FolderOpen, Gauge as GaugeIcon, GitBranch, GitFork, Hand, History, Image as ImageIcon, ImageOff, Info, Keyboard, ListChecks, ListFilter, ListOrdered, Loader, LogOut, MessageSquarePlus, MessagesSquare, MoreHorizontal, MoreVertical, PanelLeft, PanelRight, PencilLine, Pin, Plus, Radar, RotateCcw, RotateCw, Search, Send, Server, Settings, ShieldOff, Sparkles, SquarePlus, SquareSlash, SquareTerminal, Target, TextCursorInput, TriangleAlert, Waypoints, WifiOff, X } from 'lucide-react'
-import { effortName, t, getLang, hasKey, relTime, type I18nKey } from '../i18n'
+import { effortName, getI18nRev, getLang, hasKey, relTime, t, type I18nKey } from '../i18n'
 import { api, errorText, onAuthChange } from '../api'
 import { refreshChromeColor, setPrefs, usePrefs } from '../prefs'
 import { openSettingsModal } from '../pages/settingsModal'
@@ -1198,7 +1198,8 @@ export function ConversationView({
   // showed its way there in full, a step quieter than the answer.
   const [unfolded, setUnfolded] = useState<Record<string, boolean>>({})
   const langKey = getLang()
-  const folds = useMemo(() => computeFolds(list, t, { foldLatest: !(working || waits), lang: langKey }), [list, working, waits, langKey])
+  const i18nRev = getI18nRev()
+  const folds = useMemo(() => computeFolds(list, t, { foldLatest: !(working || waits), lang: langKey, i18nRev }), [list, working, waits, langKey, i18nRev])
   const heldNow = useRef({ compactSum, folds })
   heldNow.current = { compactSum, folds }
   // The rail's turns, and where each is in the list: of the same turns as
@@ -5069,6 +5070,7 @@ function RunningStatusBar({
   const detailId = useId()
 
   const lang = getLang()
+  const i18nRev = getI18nRev()
   const info = useMemo(
     () =>
       resolveRunningBarInfo({
@@ -5083,7 +5085,7 @@ function RunningStatusBar({
         thoughtTitleOf: thoughtTitle,
         partTimeOf: (p) => partTime.get(p),
       }),
-    [list, fallbackStartedAt, agentSince, agent, waitingToolName, lang],
+    [list, fallbackStartedAt, agentSince, agent, waitingToolName, lang, i18nRev],
   )
 
   const hasDetail = Boolean(info.fullText || info.desc)
