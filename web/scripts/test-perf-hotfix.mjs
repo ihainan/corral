@@ -15,47 +15,71 @@ async function loadTs(relPath) {
 const perf = await loadTs('../src/terminal/convoPerf.ts')
 const sentSeen = await loadTs('../src/terminal/sentSeen.ts')
 
-// 1. Tail windowing floor computation.
+// 1. Tail windowing floor computation (Step 3B: INITIAL_VISIBLE_ITEMS = 100,
+//    searchOpen no longer forces full mount).
+assert.equal(perf.INITIAL_VISIBLE_ITEMS, 100, 'Step 3B: INITIAL_VISIBLE_ITEMS must be 100')
 assert.equal(
-  perf.computeRenderFloor({ listLength: 150, visibleTailCount: 200, searchOpen: false, unreadAt: -1 }),
+  perf.computeRenderFloor({ listLength: 80, visibleTailCount: 100, searchOpen: false, unreadAt: -1 }),
   0,
   'lists within visibleTailCount must render from 0',
 )
 assert.equal(
-  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: false, unreadAt: -1 }),
-  800,
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 100, searchOpen: false, unreadAt: -1 }),
+  900,
   'long list must hide items before listLength - visibleTailCount',
 )
 assert.equal(
-  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: true, unreadAt: -1 }),
-  0,
-  'searchOpen must reveal full list',
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 100, searchOpen: true, unreadAt: -1 }),
+  900,
+  'Step 3B: searchOpen must keep tail window floor instead of mounting all items',
 )
 assert.equal(
-  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: false, unreadAt: 500 }),
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 100, searchOpen: false, unreadAt: 500 }),
   500,
   'unreadAt within 600 of tail must be included automatically',
 )
 assert.equal(
-  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: false, unreadAt: 100 }),
-  800,
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 100, searchOpen: false, unreadAt: 100 }),
+  900,
   'unreadAt more than 600 from tail must not force full render',
 )
 assert.equal(
-  perf.visibleTailCountForIndex(1000, 120, 200),
+  perf.visibleTailCountForIndex(1000, 120, 100),
   900,
   'visibleTailCountForIndex must expand enough to include target + 20 margin',
 )
+assert.equal(
+  perf.computeRenderFloor({
+    listLength: 1000,
+    visibleTailCount: perf.visibleTailCountForIndex(1000, 50, 100),
+    searchOpen: true,
+    unreadAt: -1,
+    maxFloor: 30,
+  }),
+  30,
+  'Step 3B: goTo search hit expands tail window on demand to mount target',
+)
+assert.equal(
+  perf.computeRenderFloor({
+    listLength: 1000,
+    visibleTailCount: perf.visibleTailCountForIndex(1000, 50, 100),
+    searchOpen: false,
+    unreadAt: -1,
+    maxFloor: 30,
+  }),
+  30,
+  'Step 3B: closing search keeps pinned maxFloor at historical position',
+)
 // P1-5: 1000 -> 1001 append must NOT collapse mounted history when maxFloor is pinned.
 assert.equal(
-  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 200, searchOpen: false, unreadAt: 400 }),
+  perf.computeRenderFloor({ listLength: 1000, visibleTailCount: 100, searchOpen: false, unreadAt: 400 }),
   400,
   'initial open at 1000 with unreadAt=400 mounts from 400',
 )
 assert.equal(
-  perf.computeRenderFloor({ listLength: 1001, visibleTailCount: 200, searchOpen: false, unreadAt: 400, allowUnreadWindow: false, maxFloor: 400 }),
+  perf.computeRenderFloor({ listLength: 1001, visibleTailCount: 100, searchOpen: false, unreadAt: 400, allowUnreadWindow: false, maxFloor: 400 }),
   400,
-  'P1-5: appending 1000 -> 1001 must not shrink floor back to 801 once reading from 400',
+  'P1-5: appending 1000 -> 1001 must not shrink floor back to 901 once reading from 400',
 )
 assert.equal(
   perf.computeRenderFloor({ listLength: 1030, visibleTailCount: 900, searchOpen: false, unreadAt: -1, maxFloor: 100 }),
