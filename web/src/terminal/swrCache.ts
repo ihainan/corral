@@ -99,6 +99,18 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
     }
   }
 
+  const recordCommittedSeq = (key: string, seq: number) => {
+    lastCommittedSeq.delete(key)
+    lastCommittedSeq.set(key, seq)
+    // Keep auxiliary epoch/seq maps bounded; if trimmed, bump globalGen so no
+    // older in-flight token can regain write eligibility after its seq record is dropped.
+    if (keyGens.size > cap * 4 || lastCommittedSeq.size > cap * 4) {
+      keyGens.clear()
+      lastCommittedSeq.clear()
+      globalGen++
+    }
+  }
+
   const writeInternal = (key: string, value: T, now: number, revSig?: string) => {
     if (!key) return
     store.delete(key)
@@ -144,20 +156,14 @@ export function createBoundedSwrCache<T>(maxEntries = SWR_CACHE_MAX_ENTRIES): Bo
     },
     commit(token, value, now, revSig) {
       if (!tokenValid(token)) return false
-      lastCommittedSeq.delete(token.key)
-      lastCommittedSeq.set(token.key, token.reqSeq)
-      if (lastCommittedSeq.size > cap * 4) {
-        const oldest = lastCommittedSeq.keys().next().value
-        if (oldest !== undefined && oldest !== token.key) lastCommittedSeq.delete(oldest)
-      }
+      recordCommittedSeq(token.key, token.reqSeq)
       writeInternal(token.key, value, now, revSig)
       return true
     },
     write(key, value, now, revSig) {
       if (!key) return
       const seq = ++nextReqSeq
-      lastCommittedSeq.delete(key)
-      lastCommittedSeq.set(key, seq)
+      recordCommittedSeq(key, seq)
       writeInternal(key, value, now, revSig)
     },
     invalidate(key) {

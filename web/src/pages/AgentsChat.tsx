@@ -9935,7 +9935,11 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
   const lastSid = useRef(sid)
   const lastPane = useRef(curPane)
   const lastBoundPane = useRef(boundPane)
-  useEffect(() => {
+  // Run in useLayoutEffect (same commit phase as `insertNow.current`) so `lastKey`,
+  // `upsRef` `forKey` migration, `insertNow`, and `migrateDraftOnKeyChange` stay
+  // strictly atomic and an upload resolving in a microtask right after commit can
+  // never drop its attachment path.
+  useLayoutEffect(() => {
     const was = lastKey.current
     const wasBase = lastBaseKey.current
     const wasSid = lastSid.current

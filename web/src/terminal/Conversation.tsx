@@ -8086,8 +8086,13 @@ function useUpstream(
         .then(
           (g) => {
             if (!alive || c.signal.aborted || authGen() !== reqAccount) return
-            if (!gitSwrCache.commit(writeToken, g, Date.now(), branch ?? '')) return
-            setGot({ key: swrKey, up: upstreamFromGit(g, branch) })
+            let resolved: GitSwrSnapshot = g
+            if (!gitSwrCache.commit(writeToken, g, Date.now(), branch ?? '')) {
+              const latest = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+              if (!latest.hit || !latest.value) return
+              resolved = latest.value
+            }
+            setGot({ key: swrKey, up: upstreamFromGit(resolved, branch) })
           },
           () => {},
         )

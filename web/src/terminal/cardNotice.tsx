@@ -201,9 +201,11 @@ export function useClaudeCard(
     if (cached.hit) {
       commit(hydrateCachedCard(viewRef.current, cached.value ?? null, cached.fresh, cached.fetchedAt))
     } else if (viewRef.current.card !== null) {
-      // Preserve an in-flight card press (`pending`) on the same bound conversation so
-      // hiding/re-showing <Activity> before press resolves does not drop its opId or error.
-      if (viewRef.current.pending) {
+      // Preserve an in-flight card press (`pending`) or an undisplayed press
+      // failure (`error`) on the same bound conversation so hiding/re-showing
+      // <Activity> does not drop its opId or error banner; mark `stale: true`
+      // so the unverified card stays non-interactive until live poll confirms.
+      if (viewRef.current.pending || viewRef.current.error) {
         commit({ ...viewRef.current, stale: true })
       } else {
         commit(resetCardState(viewRef.current))

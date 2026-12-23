@@ -1867,4 +1867,555 @@ export const {
   console.log('6/6 Review R2 regressions (P1-1, P1-2, P2-A..C, DOM order): passed')
 }
 
+// =============================================================================
+// 7. Review R3 regressions (P1-1, P1-2, P2-A, P2-B, P2-C)
+// =============================================================================
+{
+  // 7a (R3 P1-1): Explicitly closing a duplicate cross-split tab MUST dispose its slot
+  // (even when protected and even when another split holds the same entryKey!)
+  {
+    const convoPerf = await import(transpileFile('src/terminal/convoPerf.ts'))
+    const { reconcileDrawnViewPool } = convoPerf
+    let seq = 0
+    const mkId = () => `r3-${++seq}`
+    const mkBox = (label) => ({ label })
+    let pool = new Map()
+
+    // 1. Left split formal tab t1 opens S:%1 (slot-1)
+    let res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [{ tabId: 't1', entryKey: 'S:%1', sid: 'S', pane: '%1', isPreview: false, renderEl: (id) => id }],
+      workspaceTabs: new Map([['t1', { key: 'S:%1', preview: false }]]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set(),
+      now: 100,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('left-t1'),
+    })
+    pool = res.next
+    const slot1 = res.visibleSlotByTabId.get('t1')
+
+    // 2. Left switches to B (tB); right opens pane-less S (t2 -> slot-3) and starts uploading (protected!)
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [
+        { tabId: 'tB', entryKey: 'B', sid: 'B', pane: '%2', isPreview: false, renderEl: (id) => id },
+        { tabId: 't2', entryKey: 'S', sid: 'S', pane: undefined, isPreview: false, renderEl: (id) => id },
+      ],
+      workspaceTabs: new Map([
+        ['t1', { key: 'S:%1', preview: false }],
+        ['tB', { key: 'B', preview: false }],
+        ['t2', { key: 'S', preview: false }],
+      ]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set(),
+      now: 200,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('right-t2-upload'),
+    })
+    pool = res.next
+    const slot2 = res.visibleSlotByTabId.get('t2')
+
+    // 3. Right pane recovers %1 -> slot2 upgrades to S:%1 while uploading (protectedSlotIds = [slot2])
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [
+        { tabId: 'tB', entryKey: 'B', sid: 'B', pane: '%2', isPreview: false, renderEl: (id) => id },
+        { tabId: 't2', entryKey: 'S:%1', sid: 'S', pane: '%1', isPreview: false, renderEl: (id) => id },
+      ],
+      workspaceTabs: new Map([
+        ['t1', { key: 'S:%1', preview: false }],
+        ['tB', { key: 'B', preview: false }],
+        ['t2', { key: 'S:%1', preview: false }],
+      ]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set([slot2]),
+      now: 300,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('unused'),
+    })
+    pool = res.next
+    assert.equal(pool.has(slot1), true)
+    assert.equal(pool.has(slot2), true)
+
+    // 4. Left refocuses t1 (S:%1 visible); user EXPLICITLY CLOSES right tab t2 (removed from workspaceTabs)
+    res = reconcileDrawnViewPool({
+      prev: pool,
+      visible: [{ tabId: 't1', entryKey: 'S:%1', sid: 'S', pane: '%1', isPreview: false, renderEl: (id) => id }],
+      workspaceTabs: new Map([
+        ['t1', { key: 'S:%1', preview: false }],
+        ['tB', { key: 'B', preview: false }],
+      ]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set([slot2]),
+      now: 400,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('unused'),
+    })
+    pool = res.next
+    assert.equal(pool.has(slot1), true, 'R3 P1-1: remaining live left tab slot1 must stay mounted')
+    assert.equal(pool.has(slot2), false, 'R3 P1-1: explicitly closed duplicate tab slot2 MUST be disposed even if protected')
+    assert.equal(res.removedSlotIds.includes(slot2), true, 'R3 P1-1: closed slot2 must appear in removedSlotIds')
+    assert.equal(res.goneBoxes.some((b) => b.label === 'right-t2-upload'), true, 'R3 P1-1: closed slot2 KeptBox must trigger letGoBox to abort uploads')
+
+    // Variant: even when closed slot2 precedes hidden open slot1 in Map order (neither visible),
+    // closed slot2 must NOT steal t1's ownership and MUST be disposed while slot1 stays intact.
+    const reversePool = new Map([
+      ['s-closed', { slotId: 's-closed', tabId: 't2', entryKey: 'S:%1', sid: 'S', pane: '%1', el: 'c', box: mkBox('closed-box'), seen: 10, warmPooled: false }],
+      ['s-open', { slotId: 's-open', tabId: 't1', entryKey: 'S:%1', sid: 'S', pane: '%1', el: 'o', box: mkBox('open-box'), seen: 20, warmPooled: false }],
+      ['s-other', { slotId: 's-other', tabId: 'tB', entryKey: 'B', sid: 'B', pane: '%2', el: 'b', box: mkBox('b-box'), seen: 30, warmPooled: false }],
+    ])
+    const revRes = reconcileDrawnViewPool({
+      prev: reversePool,
+      visible: [{ tabId: 'tB', entryKey: 'B', sid: 'B', pane: '%2', isPreview: false, renderEl: (id) => id }],
+      workspaceTabs: new Map([
+        ['t1', { key: 'S:%1', preview: false }],
+        ['tB', { key: 'B', preview: false }],
+      ]),
+      waitingEntryKeys: new Set(),
+      protectedSlotIds: new Set(['s-closed']),
+      now: 500,
+      makeSlotId: mkId,
+      makeBox: () => mkBox('unused'),
+    })
+    assert.equal(revRes.next.has('s-open'), true, 'R3 P1-1: hidden open formal tab slot must stay owned by t1')
+    assert.equal(revRes.next.get('s-open')?.tabId, 't1')
+    assert.equal(revRes.next.has('s-closed'), false, 'R3 P1-1: closed slot before hidden open slot must be disposed, not steal t1')
+    assert.equal(revRes.goneBoxes.some((b) => b.label === 'closed-box'), true)
+  }
+
+  // 7b (R3 P1-2): ComposerBox draftKey migration runs in useLayoutEffect (same commit phase as insertNow),
+  // so an upload resolving in a microtask between layout commit and passive useEffect NEVER drops its attachment path!
+  {
+    const agentsChatSrc = readSrc('src/pages/AgentsChat.tsx')
+    assert.match(
+      agentsChatSrc,
+      /const lastBoundPane = useRef\(boundPane\)[\s\S]{0,400}useLayoutEffect\(\(\) => \{\s*const was = lastKey\.current[\s\S]*?const migrateUploads =[\s\S]*?migrateDraftOnKeyChange\(/,
+      'R3 P1-2: ComposerBox draftKey/upload migration must run inside useLayoutEffect, not passive useEffect',
+    )
+
+    const ccMod = await import(
+      transpileFile('src/terminal/composerController.ts', {
+        './drafts': transpileToDataUrl(`export const getDraft = () => ''`),
+      }),
+    )
+    const { canUpgradePaneLessDraftKey, migrateDraftOnKeyChange } = ccMod
+
+    const drafts = new Map()
+    const getDraft = (k) => drafts.get(k) ?? ''
+    const keepDraft = (k, v) => drafts.set(k, v)
+
+    const deferredUploads = []
+    let abortCount = 0
+    let triggerMicrotaskResolveOnUpgrade = false
+    let passiveEffectRan = false
+
+    function UploadUpgradeHarness({ draftKey, baseKey, sid, curPane, boundPane }) {
+      const draftKeyNow = React.useRef(draftKey)
+      draftKeyNow.current = draftKey
+      const insertNow = React.useRef(null)
+      const insert = (text) => {
+        const k = draftKeyNow.current
+        keepDraft(k, getDraft(k) + text)
+      }
+      React.useLayoutEffect(() => {
+        insertNow.current = { key: draftKey, insert }
+      })
+
+      const [ups, setUpsRaw] = React.useState([])
+      const upsRef = React.useRef(ups)
+      const upAbort = React.useRef(null)
+      const setUps = React.useCallback((nextOrFn) => {
+        const next = typeof nextOrFn === 'function' ? nextOrFn(upsRef.current) : nextOrFn
+        upsRef.current = next
+        setUpsRaw(next)
+      }, [])
+
+      const lastKey = React.useRef(draftKey)
+      const lastBaseKey = React.useRef(baseKey)
+      const lastSid = React.useRef(sid)
+      const lastPane = React.useRef(curPane)
+      const lastBoundPane = React.useRef(boundPane)
+
+      React.useLayoutEffect(() => {
+        const was = lastKey.current
+        const wasBase = lastBaseKey.current
+        const wasSid = lastSid.current
+        const wasPane = lastPane.current
+        const wasBoundPane = lastBoundPane.current
+        lastBaseKey.current = baseKey
+        lastSid.current = sid
+        lastPane.current = curPane
+        lastBoundPane.current = boundPane
+        if (was === draftKey) return
+        lastKey.current = draftKey
+        const allowBaseKeyUpgrade = canUpgradePaneLessDraftKey({
+          prevSid: wasSid,
+          nextSid: sid,
+          prevPane: wasPane,
+          nextPane: curPane,
+          prevBoundPane: wasBoundPane,
+        })
+        const migrateUploads =
+          allowBaseKeyUpgrade || (wasSid === sid && wasBase === baseKey && was === wasBase && draftKey !== baseKey)
+        if (migrateUploads) {
+          setUps((l) => (l.length ? l.map((x) => (x.forKey === was || x.forKey === wasBase ? { ...x, forKey: draftKey } : x)) : l))
+        } else {
+          upAbort.current?.abort()
+          setUps([])
+        }
+        migrateDraftOnKeyChange({
+          prevKey: was,
+          nextKey: draftKey,
+          baseKey,
+          prevBaseKey: wasBase,
+          allowBaseKeyUpgrade,
+          read: getDraft,
+          write: keepDraft,
+          clearSlash: () => {},
+          hadSlashPut: false,
+        })
+        if (triggerMicrotaskResolveOnUpgrade && deferredUploads[0]) {
+          triggerMicrotaskResolveOnUpgrade = false
+          // Still inside layout commit phase (BEFORE passive useEffect runs):
+          // insertNow, lastKey, and upsRef MUST all already agree on the upgraded draftKey!
+          assert.equal(passiveEffectRan, false, 'migration must complete during layout phase before passive useEffect')
+          assert.equal(insertNow.current?.key, draftKey)
+          assert.equal(lastKey.current, draftKey)
+          assert.equal(upsRef.current[0]?.forKey, draftKey)
+          // Resolve upload #1 right at layout commit boundary so its `.then()` runs in the microtask right after commit.
+          deferredUploads[0].resolve({ path: '/a' })
+        }
+      }, [draftKey, baseKey, sid, curPane, boundPane])
+
+      React.useEffect(() => {
+        if (draftKey.includes('|%1')) passiveEffectRan = true
+      }, [draftKey])
+
+      const pumpRef = React.useRef(() => {})
+      pumpRef.current = () => {
+        const curUps = upsRef.current
+        if (curUps.some((x) => x.state === 'going')) return
+        const u = curUps.find((x) => x.state === 'wait')
+        if (!u) return
+        if (lastKey.current !== u.forKey) {
+          setUps((l) => l.filter((x) => x.forKey === lastKey.current))
+          return
+        }
+        const abort = new AbortController()
+        abort.signal.addEventListener('abort', () => { abortCount++ })
+        upAbort.current = abort
+        const mine = (f) => setUps((l) => l.flatMap((x) => (x.id === u.id ? (f(x) ?? []) : [x])))
+        mine((x) => ({ ...x, state: 'going', abort }))
+        new Promise((resolve) => {
+          deferredUploads.push({ id: u.id, resolve })
+        }).then((r) => {
+          if (abort.signal.aborted) return
+          const effectiveForKey = upsRef.current.find((x) => x.id === u.id)?.forKey ?? u.forKey
+          mine(() => null)
+          if (lastKey.current === effectiveForKey) {
+            const into = insertNow.current
+            if (into && into.key === effectiveForKey) into.insert(r.path + ' ')
+          }
+          queueMicrotask(() => pumpRef.current())
+        })
+      }
+
+      React.useEffect(() => {
+        UploadUpgradeHarness.enqueue = (files) => {
+          setUps((l) => [
+            ...l,
+            ...files.map((name, i) => ({ id: i + 1, name, state: 'wait', forKey: draftKeyNow.current })),
+          ])
+          queueMicrotask(() => pumpRef.current())
+        }
+      }, [setUps])
+
+      return React.createElement('div', null, draftKey)
+    }
+
+    const c = dom.document.createElement('div')
+    dom.document.body.appendChild(c)
+    const r = createRoot(c)
+    flushSync(() =>
+      r.render(
+        React.createElement(UploadUpgradeHarness, {
+          draftKey: 'agents 1|tmux|sock|$0 %1',
+          baseKey: 'agents 1|tmux|sock|$0',
+          sid: 's1',
+          curPane: undefined,
+          boundPane: '%1',
+        }),
+      ),
+    )
+    UploadUpgradeHarness.enqueue(['a.png', 'b.png'])
+    await new Promise((res) => setTimeout(res, 10))
+    assert.equal(deferredUploads.length, 1, 'upload #1 started')
+
+    // Trigger pane-less -> %1 upgrade while upload #1 resolves between layout commit & passive useEffect!
+    triggerMicrotaskResolveOnUpgrade = true
+    r.render(
+      React.createElement(UploadUpgradeHarness, {
+        draftKey: 'agents 1|tmux|sock|$0|%1 %1',
+        baseKey: 'agents 1|tmux|sock|$0|%1',
+        sid: 's1',
+        curPane: '%1',
+        boundPane: '%1',
+      }),
+    )
+    await new Promise((res) => setTimeout(res, 20))
+    assert.equal(deferredUploads.length, 2, 'upload #2 must start after upload #1 finishes')
+    deferredUploads[1].resolve({ path: '/b' })
+    await new Promise((res) => setTimeout(res, 20))
+
+    assert.equal(abortCount, 0, 'R3 P1-2: pane upgrade must NOT abort uploads')
+    assert.equal(
+      getDraft('agents 1|tmux|sock|$0|%1 %1'),
+      '/a /b ',
+      'R3 P1-2: BOTH /a (resolved between layout & passive effects) and /b must be written to upgraded draft',
+    )
+    flushSync(() => r.unmount())
+    c.parentNode?.removeChild(c)
+  }
+
+  // 7c (R3 P2-A): Card press failing while <Activity mode="hidden"> preserves error & errorSeq across reveal + live poll!
+  {
+    let authGenVal = 1
+    let pendingLook = []
+    let pendingPress = null
+
+    globalThis.__STEP5_R3_CARD_API__ = {
+      api: (method, url) => {
+        if (url.includes('/conversation/card')) {
+          return new Promise((resolve, reject) => {
+            pendingPress = { resolve, reject }
+          })
+        }
+        return new Promise((resolve, reject) => {
+          pendingLook.push({ method, url, resolve, reject })
+        })
+      },
+      ApiError: class FakeApiError extends Error {
+        constructor(code, msg) { super(msg); this.code = code }
+      },
+      authGen: () => authGenVal,
+      onAuthChange: () => () => {},
+    }
+
+    const apiStubUrl = transpileToDataUrl(`
+      export const api = (...args) => globalThis.__STEP5_R3_CARD_API__.api(...args)
+      export const ApiError = globalThis.__STEP5_R3_CARD_API__.ApiError
+      export const authGen = () => globalThis.__STEP5_R3_CARD_API__.authGen()
+      export const errorText = (e) => e?.message || 'err'
+      export const onAuthChange = (fn) => globalThis.__STEP5_R3_CARD_API__.onAuthChange(fn)
+    `)
+    const shownUrl = transpileFile('src/shown.ts', { react: reactStubUrl })
+    const swrUrl = transpileFile('src/terminal/swrCache.ts', { '../api': apiStubUrl })
+    const cardStateUrl = transpileFile('src/terminal/cardState.ts')
+    const cardLookerUrl = transpileFile('src/terminal/cardLooker.ts')
+    const cardNoticeMod = await import(
+      transpileFile(
+        'src/terminal/cardNotice.tsx',
+        {
+          react: reactStubUrl,
+          '../shown': shownUrl,
+          'lucide-react': transpileToDataUrl(`export const ChevronDown = () => null; export const ChevronRight = () => null`),
+          '../api': apiStubUrl,
+          '../i18n': transpileToDataUrl(`export const t = (k) => k`),
+          './cardLooker': cardLookerUrl,
+          './agents': transpileToDataUrl(`export const readSessionsNow = () => {}`),
+          './busyCode': transpileToDataUrl(`export const isPaneOwnershipErrorCode = () => false`),
+          './swrCache': swrUrl,
+          './cardState': cardStateUrl,
+        },
+        true,
+      ),
+    )
+    const { useClaudeCard } = cardNoticeMod
+    const bodyObj = { pane: '%1', pid: 55, start: 2000, session: 'sess-r3-err' }
+    const theCard = {
+      state: 'offer',
+      tag: 'Permission',
+      text: 'Allow command?',
+      choices: [{ key: '1', label: 'Allow' }],
+      actionable: true,
+      empty: true,
+    }
+    let hook = null
+    function Harness({ hidden }) {
+      return React.createElement(
+        Activity,
+        { mode: hidden ? 'hidden' : 'visible' },
+        React.createElement(Inner),
+      )
+    }
+    function Inner() {
+      hook = useClaudeCard('s-r3', 's-r3:%1 1', '1:0:wait', () => bodyObj, { gen: 1, revSig: '1:0:wait' })
+      return React.createElement('div', null, hook.error)
+    }
+
+    const c = dom.document.createElement('div')
+    dom.document.body.appendChild(c)
+    const r = createRoot(c)
+    flushSync(() => r.render(React.createElement(Harness, { hidden: false })))
+    pendingLook[0].resolve({ card: theCard })
+    await new Promise((res) => setTimeout(res, 15))
+    assert.equal(hook.card?.text, 'Allow command?')
+    assert.equal(hook.stale, false)
+
+    // User presses card (sync invalidates SWR cache), then switches away (<Activity mode="hidden">)
+    flushSync(() => { hook.press('1', 'Allow') })
+    assert.ok(pendingPress, 'card press POST started')
+    flushSync(() => r.render(React.createElement(Harness, { hidden: true })))
+
+    // POST fails while hidden!
+    pendingPress.reject(new globalThis.__STEP5_R3_CARD_API__.ApiError('failed', 'request failed'))
+    await new Promise((res) => setTimeout(res, 15))
+
+    // User returns (<Activity mode="visible">): cache is empty (invalidated by press),
+    // yet error & errorSeq MUST be preserved and card marked stale: true until live poll confirms!
+    flushSync(() => r.render(React.createElement(Harness, { hidden: false })))
+    assert.equal(hook.error, 'request failed', 'R3 P2-A: press error from hidden period must survive reveal')
+    assert.equal(hook.errorSeq, 1, 'R3 P2-A: errorSeq must remain 1 across reveal')
+    assert.equal(hook.stale, true, 'R3 P2-A: unverified card must stay stale: true until live poll confirms')
+
+    // Live poll restores the same card -> stale clears to false AND error/errorSeq stay visible!
+    assert.ok(pendingLook.length >= 2)
+    pendingLook[pendingLook.length - 1].resolve({ card: theCard })
+    await new Promise((res) => setTimeout(res, 15))
+    assert.equal(hook.stale, false)
+    assert.equal(hook.error, 'request failed', 'R3 P2-A: live poll restoring same card must keep failure error visible')
+    assert.equal(hook.errorSeq, 1)
+
+    flushSync(() => r.unmount())
+    c.parentNode?.removeChild(c)
+  }
+
+  // 7d (R3 P2-B): SessionCard useGit superseded by concurrent same-key /git commit MUST read winning cache
+  // (never stay stuck in loading with git === null and 0 PR queries!), while clear() still discards stale data.
+  {
+    const sessionCardSrc = readSrc('src/terminal/sessionCard.tsx')
+    const startIdx = sessionCardSrc.indexOf('function useGit(')
+    const endIdx = sessionCardSrc.indexOf('function usePaneInspect(')
+    assert.ok(startIdx > 0 && endIdx > startIdx, 'must locate useGit in sessionCard.tsx')
+    const useGitSrc = sessionCardSrc.slice(startIdx, endIdx)
+
+    let gitDeferred = []
+    let prCalls = []
+    let worktreeRecords = []
+    globalThis.__STEP5_R3_GIT__ = {
+      api: (method, url) => {
+        if (url.includes('/git/pr')) {
+          prCalls.push(url)
+          return Promise.resolve({ number: 42, title: 'PR 42', url: 'https://example/42', state: 'OPEN' })
+        }
+        return new Promise((resolve, reject) => {
+          gitDeferred.push({ url, resolve, reject })
+        })
+      },
+      ApiError: class FakeApiError extends Error {
+        constructor(code, msg) { super(msg); this.code = code }
+      },
+      authGen: () => 1,
+      recordGitInfoWorktree: (h, g) => worktreeRecords.push({ h, g }),
+    }
+    const apiStubUrl = transpileToDataUrl(`
+      export const api = (...args) => globalThis.__STEP5_R3_GIT__.api(...args)
+      export const ApiError = globalThis.__STEP5_R3_GIT__.ApiError
+      export const authGen = () => globalThis.__STEP5_R3_GIT__.authGen()
+      export const onAuthChange = () => () => {}
+    `)
+    const swrGitUrl = transpileFile('src/terminal/swrCache.ts', { '../api': apiStubUrl })
+    const useGitModUrl = transpileToDataUrl(`
+      import { useEffect, useState } from '${reactStubUrl}'
+      import { api, ApiError, authGen } from '${apiStubUrl}'
+      import { formatSwrKey, GIT_SWR_FRESH_MS, gitSwrCache } from '${swrGitUrl}'
+      const t = (k) => k
+      const recordGitInfoWorktree = (h, g) => globalThis.__STEP5_R3_GIT__.recordGitInfoWorktree(h, g)
+      ${useGitSrc}
+      export { useGit }
+    `)
+    const { useGit } = await import(useGitModUrl)
+    const { gitSwrCache, formatSwrKey } = await import(swrGitUrl)
+
+    let latest = null
+    function GitHarness({ sid, pane, gen }) {
+      latest = useGit(sid, pane, 1, { pid: 10, start: 100, agentSession: 'sess-g', gen })
+      return React.createElement('div', null, latest.git?.branch ?? 'loading')
+    }
+    const c = dom.document.createElement('div')
+    dom.document.body.appendChild(c)
+    const r = createRoot(c)
+
+    // 1. SessionCard starts request A on cache miss
+    flushSync(() => r.render(React.createElement(GitHarness, { sid: 's-git', pane: '%1', gen: 1 })))
+    assert.equal(gitDeferred.length, 1)
+    assert.equal(latest.git, null)
+
+    // 2. Concurrent StatusBar starts request B for exact same swrKey and commits FIRST!
+    const key = formatSwrKey({ accountGen: 1, sessionId: 's-git', pane: '%1', pid: 10, start: 100, agentSession: 'sess-g', gen: 1 })
+    const statusBarTok = gitSwrCache.beginRequest(key)
+    const winningGit = { repo: true, root: '/repo', branch: 'dev', upstream: 'origin/dev', ahead: 1, behind: 0 }
+    assert.equal(gitSwrCache.commit(statusBarTok, winningGit, Date.now(), 'dev'), true)
+
+    // 3. SessionCard's earlier request A resolves AFTER B -> commit() returns false -> MUST adopt winning cache + fetchPR!
+    gitDeferred[0].resolve({ repo: true, root: '/repo', branch: 'old-branch', upstream: 'origin/old', ahead: 0, behind: 0 })
+    await new Promise((res) => setTimeout(res, 15))
+    assert.equal(latest.git?.branch, 'dev', 'R3 P2-B: SessionCard must adopt winning cached git instead of staying null')
+    assert.equal(prCalls.length, 1, 'R3 P2-B: SessionCard must query PR using winning branch')
+    assert.match(prCalls[0], /branch=dev/)
+    assert.equal(worktreeRecords.length, 1)
+
+    // 4. Explicit clear() invalidation while request is in flight still discards late response (no stale revival)
+    gitSwrCache.clear()
+    flushSync(() => r.render(React.createElement(GitHarness, { sid: 's-git', pane: '%1', gen: 2 })))
+    assert.equal(gitDeferred.length, 2)
+    gitSwrCache.clear()
+    gitDeferred[1].resolve({ repo: true, root: '/repo', branch: 'stale-after-clear' })
+    await new Promise((res) => setTimeout(res, 15))
+    assert.equal(latest.git, null, 'R3 P2-B: after explicit cache clear, late response must still be discarded')
+
+    flushSync(() => r.unmount())
+    c.parentNode?.removeChild(c)
+  }
+
+  // 7e (R3 P2-C): When lastCommittedSeq exceeds cap * 4 (128+ distinct keys via commit or write),
+  // globalGen bumps so earlier in-flight tokens NEVER regain commit eligibility!
+  {
+    const apiStubUrl = transpileToDataUrl(`export const authGen = () => 1; export const onAuthChange = () => () => {}`)
+    const swrMod = await import(transpileFile('src/terminal/swrCache.ts', { '../api': apiStubUrl }))
+    const cache = swrMod.createBoundedSwrCache(32)
+
+    const oldTok = cache.beginRequest('target-k')
+    const newTok = cache.beginRequest('target-k')
+    assert.equal(cache.commit(newTok, 'newer', 1000), true)
+
+    // Commit 130 other distinct keys (> cap * 4 = 128), while keeping target-k hot via reads
+    for (let i = 0; i < 130; i++) {
+      const tk = cache.beginRequest(`other-${i}`)
+      assert.equal(cache.commit(tk, `val-${i}`, 1000 + i), true)
+      cache.read('target-k', 1000 + i)
+    }
+    assert.equal(
+      cache.commit(oldTok, 'stale-old', 2000),
+      false,
+      'R3 P2-C: old token must stay rejected even after > cap*4 other keys commit',
+    )
+
+    // Same guarantee when write() pushes lastCommittedSeq past cap * 4
+    const oldTok2 = cache.beginRequest('target-k2')
+    cache.write('target-k2', 'v-new', 3000)
+    for (let i = 0; i < 130; i++) {
+      cache.write(`w-other-${i}`, `wv-${i}`, 3000 + i)
+    }
+    assert.equal(
+      cache.commit(oldTok2, 'stale-after-write', 4000),
+      false,
+      'R3 P2-C: old token must stay rejected even after > cap*4 write() calls trim auxiliary maps',
+    )
+  }
+
+  console.log('7/7 Review R3 regressions (P1-1, P1-2, P2-A, P2-B, P2-C): passed')
+}
+
 console.log('test-perf-step5: all checks passed')

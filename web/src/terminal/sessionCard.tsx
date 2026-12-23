@@ -198,10 +198,15 @@ function useGit(
     api<GitInfo>('GET', `/api/sessions/${sid}/git${q}`, undefined, { signal: ctl.signal, timeoutMs: 20000 }).then(
       (g) => {
         if (ctl.signal.aborted || authGen() !== reqAccount) return
-        if (swrKey && !gitSwrCache.commit(writeToken, g, Date.now())) return
-        setGitState({ key: swrKey, git: g })
-        recordGitInfoWorktree(hostId, g)
-        fetchPR(g)
+        let resolved: GitInfo = g
+        if (swrKey && !gitSwrCache.commit(writeToken, g, Date.now())) {
+          const latest = gitSwrCache.read(swrKey, Date.now(), { freshMs: GIT_SWR_FRESH_MS })
+          if (!latest.hit || !latest.value) return
+          resolved = latest.value as GitInfo
+        }
+        setGitState({ key: swrKey, git: resolved })
+        recordGitInfoWorktree(hostId, resolved)
+        fetchPR(resolved)
       },
       (e) => !ctl.signal.aborted && setError(e instanceof ApiError && e.code === 'busy' ? t('card.gitBusy') : t('card.gitFailed')),
     )

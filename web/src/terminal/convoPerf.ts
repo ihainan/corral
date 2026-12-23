@@ -482,17 +482,44 @@ export function reconcileDrawnViewPool<TEl, TBox>(
     const s = next.get(id)
     if (s) activeEntryKeys.add(s.entryKey)
   }
+  // Track workspace tabIds already owned by a live non-warm slot so an orphaned
+  // or explicitly closed slot can never steal another tab's slot regardless of Map order.
+  const ownedTabIds = new Set<string>()
+  for (const s of next.values()) {
+    if (!s.warmPooled && s.tabId && workspaceTabs.has(s.tabId)) {
+      ownedTabIds.add(s.tabId)
+    }
+  }
 
   for (const [slotId, slot] of [...next.entries()]) {
     if (visibleSlotIds.has(slotId)) continue
 
-    // If an entry is already mounted in a visible slot, dispose ONLY unprotected
-    // pure warm-pool duplicates (warmPooled && tabId === null). Never destroy a
-    // protected slot (active upload / dictation) or a slot still owned by a
-    // workspace tab when another split group upgrades to the same entryKey.
+    // If an entry is already mounted in a visible or retained slot:
+    // - Dispose unprotected pure warm-pool copies immediately.
+    // - For tab-owned slots, ALWAYS verify workspaceTabs ownership: if the user
+    //   explicitly closed that tab (`!workspaceTabs.has(slot.tabId)`), dispose the
+    //   slot (cancelling its uploads/dictation) even if protected; only keep it if
+    //   it is still a real open background workspace tab.
     if (activeEntryKeys.has(slot.entryKey)) {
-      if (slot.warmPooled && slot.tabId === null && !protectedSlotIds.has(slotId)) {
+      if (slot.warmPooled && slot.tabId === null) {
+        if (!protectedSlotIds.has(slotId)) {
+          disposeSlot(slotId)
+        }
+        continue
+      }
+      const tab = slot.tabId ? workspaceTabs.get(slot.tabId) : undefined
+      if (!tab) {
         disposeSlot(slotId)
+        continue
+      }
+      if (tab.key !== slot.entryKey) {
+        if (protectedSlotIds.has(slotId)) {
+          ownedTabIds.delete(slot.tabId!)
+          slot.tabId = null
+          slot.warmPooled = true
+        } else {
+          disposeSlot(slotId)
+        }
       }
       continue
     }
@@ -507,7 +534,7 @@ export function reconcileDrawnViewPool<TEl, TBox>(
       // If another open (hidden) workspace tab now owns this entryKey, let that tab claim it.
       let claimedTabId: string | null = null
       for (const [tid, tab] of workspaceTabs) {
-        if (!visibleTabIds.has(tid) && tab.key === slot.entryKey) {
+        if (!visibleTabIds.has(tid) && !ownedTabIds.has(tid) && tab.key === slot.entryKey) {
           claimedTabId = tid
           break
         }
@@ -515,6 +542,7 @@ export function reconcileDrawnViewPool<TEl, TBox>(
       if (claimedTabId) {
         slot.tabId = claimedTabId
         slot.warmPooled = false
+        ownedTabIds.add(claimedTabId)
       }
       activeEntryKeys.add(slot.entryKey)
       continue
@@ -523,16 +551,18 @@ export function reconcileDrawnViewPool<TEl, TBox>(
     // Slot was owned by a workspace tab.
     const tab = slot.tabId ? workspaceTabs.get(slot.tabId) : undefined
     if (!tab) {
-      // Tab was explicitly closed (removed from workspace): dispose unless another tab holds its entryKey.
+      // Tab was explicitly closed (removed from workspace): dispose unless another
+      // unowned background tab holds its entryKey.
       let adoptedTabId: string | null = null
       for (const [tid, other] of workspaceTabs) {
-        if (!visibleTabIds.has(tid) && other.key === slot.entryKey) {
+        if (!visibleTabIds.has(tid) && !ownedTabIds.has(tid) && other.key === slot.entryKey) {
           adoptedTabId = tid
           break
         }
       }
       if (adoptedTabId) {
         slot.tabId = adoptedTabId
+        ownedTabIds.add(adoptedTabId)
         activeEntryKeys.add(slot.entryKey)
       } else {
         disposeSlot(slotId)
