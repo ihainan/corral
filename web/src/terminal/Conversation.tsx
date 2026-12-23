@@ -10616,6 +10616,7 @@ export type PickerPlacementInput = {
   hostRect: PickerRect
   boundsRect: PickerRect
   paneRect?: PickerRect | null
+  paneBodyRect?: PickerRect | null
   anchorRect?: PickerRect | null
   vAnchorRect?: PickerRect | null
   pickerWidth: number
@@ -10630,6 +10631,7 @@ export function computePickerPlacement({
   hostRect,
   boundsRect,
   paneRect,
+  paneBodyRect,
   anchorRect,
   vAnchorRect,
   pickerWidth,
@@ -10672,7 +10674,12 @@ export function computePickerPlacement({
   let maxHeight: number
   if (availBelow >= 220 || availBelow >= availAbove) {
     absTop = Math.max(boundsRect.top + 8, belowTop)
-    maxHeight = Math.max(160, Math.min(preferredMaxHeight, Math.floor(boundsRect.bottom - absTop - 8)))
+    const paneBottom = paneBodyRect?.bottom ?? (paneRect && paneRect.bottom > absTop ? paneRect.bottom : undefined)
+    const paneAvailBelow =
+      paneBottom !== undefined && paneBottom < boundsRect.bottom - 16 ? Math.floor(paneBottom - absTop - 8) : null
+    const effectiveAvailBelow =
+      paneAvailBelow !== null && paneAvailBelow >= 220 ? paneAvailBelow : Math.floor(boundsRect.bottom - absTop - 8)
+    maxHeight = Math.max(160, Math.min(preferredMaxHeight, effectiveAvailBelow))
   } else {
     maxHeight = Math.max(160, Math.min(preferredMaxHeight, Math.floor(availAbove)))
     absTop = Math.max(boundsRect.top + 8, (vRef?.top ?? boundsRect.bottom) - gap - maxHeight)
@@ -10682,11 +10689,19 @@ export function computePickerPlacement({
   return { left, top, maxHeight }
 }
 
-function findAgentGroupBar(root: ParentNode, groupId: string): HTMLElement | null {
-  for (const el of root.querySelectorAll<HTMLElement>('[data-agent-group]')) {
-    if (el.getAttribute('data-agent-group') === groupId) return el
+function findAgentGroupAttr(root: ParentNode, attr: string, groupId: string): HTMLElement | null {
+  for (const el of root.querySelectorAll<HTMLElement>(`[${attr}]`)) {
+    if (el.getAttribute(attr) === groupId) return el
   }
   return null
+}
+
+function findAgentGroupBar(root: ParentNode, groupId: string): HTMLElement | null {
+  return findAgentGroupAttr(root, 'data-agent-group', groupId)
+}
+
+function findAgentGroupBody(root: ParentNode, groupId: string): HTMLElement | null {
+  return findAgentGroupAttr(root, 'data-agent-group-body', groupId)
 }
 
 function Picker({
@@ -10735,6 +10750,12 @@ function Picker({
         host.querySelector<HTMLElement>('.agent-group-bar.is-focused') ??
         host.querySelector<HTMLElement>('.agent-group-bar')
       const paneRect = paneEl && paneEl.getClientRects().length > 0 ? paneEl.getBoundingClientRect() : null
+      const targetGroupId = paneEl?.getAttribute('data-agent-group') ?? trigger?.groupId ?? null
+      const paneBodyEl =
+        (targetGroupId ? findAgentGroupBody(host, targetGroupId) : null) ??
+        anchorEl?.closest<HTMLElement>('.agent-pane-view') ??
+        null
+      const paneBodyRect = paneBodyEl && paneBodyEl.getClientRects().length > 0 ? paneBodyEl.getBoundingClientRect() : null
       const anchorRect = anchorEl ? anchorEl.getBoundingClientRect() : null
       const vAnchorRect = anchorBar ? anchorBar.getBoundingClientRect() : anchorRect ?? paneRect
       const measuredW = el.offsetWidth || el.getBoundingClientRect().width || (isTouchOnly ? 360 : 420)
@@ -10743,6 +10764,7 @@ function Picker({
         hostRect,
         boundsRect,
         paneRect,
+        paneBodyRect,
         anchorRect,
         vAnchorRect,
         pickerWidth: measuredW,
@@ -10753,12 +10775,22 @@ function Picker({
     update()
     window.addEventListener('resize', update)
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null
-    if (ro && portalHost) {
-      ro.observe(portalHost)
-      const groupsEl = portalHost.querySelector<HTMLElement>('.agent-groups')
+    const observeRoot = portalHost ?? ((box.current?.offsetParent as HTMLElement | null) ?? null)
+    if (ro && observeRoot) {
+      ro.observe(observeRoot)
+      const groupsEl = observeRoot.querySelector<HTMLElement>('.agent-groups')
       if (groupsEl) ro.observe(groupsEl)
-      const mainEl = portalHost.querySelector<HTMLElement>('.wb-agent-main')
+      const mainEl = observeRoot.querySelector<HTMLElement>('.wb-agent-main')
       if (mainEl) ro.observe(mainEl)
+      for (const bar of observeRoot.querySelectorAll<HTMLElement>('[data-agent-group]')) {
+        ro.observe(bar)
+      }
+      for (const body of observeRoot.querySelectorAll<HTMLElement>('[data-agent-group-body]')) {
+        ro.observe(body)
+      }
+      if (trigger?.anchorEl && trigger.anchorEl.isConnected) {
+        ro.observe(trigger.anchorEl)
+      }
     }
     return () => {
       window.removeEventListener('resize', update)

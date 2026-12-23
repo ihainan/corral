@@ -22,7 +22,7 @@ const agentsChatSrc = readFileSync(join(webDir, 'src/pages/AgentsChat.tsx'), 'ut
 function extractComputePickerPlacementJs() {
   const start = convoSrc.indexOf('export function computePickerPlacement(')
   assert.ok(start >= 0, 'computePickerPlacement must be exported from Conversation.tsx')
-  const end = convoSrc.indexOf('\nfunction findAgentGroupBar(', start)
+  const end = convoSrc.indexOf('\nfunction findAgentGroupAttr(', start)
   assert.ok(end > start, 'unable to locate end of computePickerPlacement')
   const fnTs = convoSrc.slice(start, end)
   const typesStart = convoSrc.indexOf('export type PickerRect =')
@@ -56,6 +56,9 @@ function runSourceAndUnitChecks() {
   assert.match(agentsChatSrc, /onNew=\{\(el\)\s*=>\s*newTab\(g\.id,\s*el\)\}/, 'AgentsChat must pass group id and button element to newTab')
   assert.match(agentsChatSrc, /dispatchOpenPicker\(\{\s*groupId,\s*anchorEl:/, 'AgentsChat newTab must dispatchOpenPicker with groupId and anchorEl')
   assert.match(convoSrc, /createPortal\(content,\s*portalHost\)/, 'Picker must portal into .agents-chat host when present')
+  assert.match(convoSrc, /querySelectorAll<HTMLElement>\('\[data-agent-group\]'\)/, 'Picker ResizeObserver must observe [data-agent-group] bars for split ratio changes')
+  assert.match(convoSrc, /querySelectorAll<HTMLElement>\('\[data-agent-group-body\]'\)/, 'Picker ResizeObserver must observe [data-agent-group-body] slots for vertical split changes')
+  assert.match(convoSrc, /if\s*\(trigger\?\.anchorEl\s*&&\s*trigger\.anchorEl\.isConnected\)\s*\{\s*ro\.observe\(trigger\.anchorEl\)/, 'Picker ResizeObserver must observe connected anchorEl')
 
   // Pure placement unit checks across desktop, split, narrow split, vertical split, open sidebar
   const host1440 = { left: 0, top: 0, right: 1440, bottom: 900, width: 1440, height: 900 }
@@ -159,6 +162,38 @@ function runSourceAndUnitChecks() {
   })
   assert.ok(pVShort.top + pVShort.maxHeight <= shortBottomBar.top, 'short bottom pane flips picker above tab bar')
   assert.ok(pVShort.top >= 8)
+
+  // P2-1: Vertical split top pane (1440x900, 50/50 -> top pane bottom=437): maxHeight constrained to top pane (< 437) so it does not cover bottom tab bar
+  const vTopBar = { left: 48, top: 0, right: 1440, bottom: 38, width: 1392, height: 38 }
+  const vTopBody = { left: 48, top: 38, right: 1440, bottom: 437, width: 1392, height: 399 }
+  const pVTop = computePickerPlacement({
+    hostRect: host1440,
+    boundsRect: bounds1440,
+    paneRect: vTopBar,
+    paneBodyRect: vTopBody,
+    anchorRect: { left: 260, top: 5, right: 288, bottom: 33, width: 28, height: 28 },
+    vAnchorRect: vTopBar,
+    pickerWidth: 420,
+    preferredMaxHeight: 600,
+  })
+  assert.equal(pVTop.top, 44)
+  assert.equal(pVTop.maxHeight, 385)
+  assert.ok(pVTop.top + pVTop.maxHeight <= vTopBody.bottom - 8, 'vertical split top pane picker must not cross divider into bottom pane')
+
+  // P2-1 edge: Vertical split top pane dragged very flat (bottom=220 -> avail 168 < 220) relaxes maxHeight to boundsRect so list stays usable
+  const vTopFlatBody = { left: 48, top: 38, right: 1440, bottom: 220, width: 1392, height: 182 }
+  const pVTopFlat = computePickerPlacement({
+    hostRect: host1440,
+    boundsRect: bounds1440,
+    paneRect: vTopBar,
+    paneBodyRect: vTopFlatBody,
+    anchorRect: { left: 260, top: 5, right: 288, bottom: 33, width: 28, height: 28 },
+    vAnchorRect: vTopBar,
+    pickerWidth: 420,
+    preferredMaxHeight: 600,
+  })
+  assert.equal(pVTopFlat.top, 44)
+  assert.equal(pVTopFlat.maxHeight, 600)
 
   console.log('notion-chatui: source & placement unit checks passed')
 }
@@ -598,6 +633,8 @@ window.__renderSplitPicker = function(theme, mode) {
             '<div class="convo-split-grip agent-split-grip"><span class="convo-split-handle"></span></div>' +
             '<div class="term-body agent-pane-view is-slot-0' + (!rightFocused ? ' is-focused' : '') + '"><div class="convo"><div class="mock-convo-body">Left pane: Corral Dev</div></div></div>' +
             '<div class="term-body agent-pane-view is-slot-1' + (rightFocused ? ' is-focused' : '') + '"><div class="convo"><div class="mock-convo-body">Right pane: Model Hub Dev</div></div></div>' +
+            '<div class="term-body agent-group-slot is-slot-0 has-kept" data-agent-group-body="g-left"></div>' +
+            '<div class="term-body agent-group-slot is-slot-1 has-kept" data-agent-group-body="g-right"></div>' +
           '</div>' +
         '</div>' +
       '</div>' +
@@ -617,25 +654,49 @@ window.__renderSplitPicker = function(theme, mode) {
 
   const anchorEl = mode === 'left-many' ? btnLeft : mode === 'right-key' ? null : btnRight;
   const paneEl = mode === 'left-many' ? barLeft : barRight;
-  const hostRect = rect(host);
-  const boundsRect = rect(boundsEl);
-  const paneRect = rect(paneEl);
-  const anchorRect = anchorEl ? rect(anchorEl) : null;
-  const measuredW = box.offsetWidth || rect(box).width || 420;
-  const preferredMaxH = Math.min(600, Math.max(200, Math.floor(hostRect.height * 0.72)));
+  const targetGroupId = paneEl.getAttribute('data-agent-group');
+  const paneBodyEl = host.querySelector('[data-agent-group-body="' + targetGroupId + '"]');
+  const applyPlacement = () => {
+    const hostRect = rect(host);
+    const boundsRect = rect(boundsEl);
+    const paneRect = rect(paneEl);
+    const paneBodyRect = paneBodyEl ? rect(paneBodyEl) : null;
+    const anchorRect = anchorEl ? rect(anchorEl) : null;
+    const measuredW = box.offsetWidth || rect(box).width || 420;
+    const preferredMaxH = Math.min(600, Math.max(200, Math.floor(hostRect.height * 0.72)));
+    const placement = computePickerPlacement({
+      hostRect,
+      boundsRect,
+      paneRect,
+      paneBodyRect,
+      anchorRect,
+      vAnchorRect: paneRect,
+      pickerWidth: measuredW,
+      preferredMaxHeight: preferredMaxH,
+    });
+    box.style.left = placement.left + 'px';
+    box.style.top = placement.top + 'px';
+    box.style.maxHeight = placement.maxHeight + 'px';
+    return { boundsRect, placement, anchorRect };
+  };
 
-  const placement = computePickerPlacement({
-    hostRect,
-    boundsRect,
-    paneRect,
-    anchorRect,
-    vAnchorRect: paneRect,
-    pickerWidth: measuredW,
-    preferredMaxHeight: preferredMaxH,
+  if (window.__pickerRo) {
+    window.__pickerRo.disconnect();
+    window.__pickerRo = null;
+  }
+  window.__pickerRoFires = 0;
+  const ro = new ResizeObserver(() => {
+    window.__pickerRoFires++;
+    applyPlacement();
   });
-  box.style.left = placement.left + 'px';
-  box.style.top = placement.top + 'px';
-  box.style.maxHeight = placement.maxHeight + 'px';
+  ro.observe(host);
+  ro.observe(boundsEl);
+  for (const b of host.querySelectorAll('[data-agent-group]')) ro.observe(b);
+  for (const s of host.querySelectorAll('[data-agent-group-body]')) ro.observe(s);
+  if (anchorEl) ro.observe(anchorEl);
+  window.__pickerRo = ro;
+
+  const { boundsRect, placement, anchorRect } = applyPlacement();
 
   return {
     viewportW: window.innerWidth,
@@ -649,6 +710,11 @@ window.__renderSplitPicker = function(theme, mode) {
     placement,
     docOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
   };
+};
+
+window.__resizeSplitPct = function(pct) {
+  const groups = document.getElementById('agent-groups');
+  groups.style.setProperty('--split-pct', pct + '%');
 };
 </script>
 </head>
@@ -772,6 +838,7 @@ window.__renderSplitPicker = function(theme, mode) {
         // (B) Issue #6: Split-Pane Picker
         if (vp.w <= 640) {
           await evalJson(`window.__renderSplitPicker(${JSON.stringify(theme)}, 'mobile')`)
+          await evalJson(`(async () => { const b = document.getElementById('picker-box'); if (b && b.getAnimations) await Promise.all(b.getAnimations().map((a) => a.finished.catch(() => {}))); })()`)
           const mob = await waitGeometryStable(
             evalJson,
             `(() => { const b = document.getElementById('picker-box'); if (!b) return null; const r = b.getBoundingClientRect(); return { viewportW: window.innerWidth, viewportH: window.innerHeight, picker: { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) }, docOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1 }; })()`,
@@ -785,6 +852,7 @@ window.__renderSplitPicker = function(theme, mode) {
         } else {
           for (const mode of ['right-1tab', 'right-many', 'left-many', 'right-key']) {
             await evalJson(`window.__renderSplitPicker(${JSON.stringify(theme)}, ${JSON.stringify(mode)})`)
+            await evalJson(`(async () => { const b = document.getElementById('picker-box'); if (b && b.getAnimations) await Promise.all(b.getAnimations().map((a) => a.finished.catch(() => {}))); })()`)
             const sp = await waitGeometryStable(
               evalJson,
               `(() => { const r = (id) => { const el = document.getElementById(id); if (!el) return null; const b = el.getBoundingClientRect(); return { left: Math.round(b.left), top: Math.round(b.top), right: Math.round(b.right), bottom: Math.round(b.bottom), width: Math.round(b.width), height: Math.round(b.height) }; }; const picker = r('picker-box'); if (!picker) return null; return { bounds: r('agent-groups'), leftBar: r('bar-left'), rightBar: r('bar-right'), picker, back: r('picker-back'), docOverflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1 }; })()`,
@@ -816,6 +884,29 @@ window.__renderSplitPicker = function(theme, mode) {
             }
             if (mode === 'right-1tab' && (vp.w === 820 || vp.w === 1280 || vp.w === 1440 || vp.w === 2560)) {
               await saveShot(`picker-right-${vp.w}-${theme}.png`)
+            }
+            // P2-2: Verify ResizeObserver reacts when split ratio changes (50% -> 30% -> 75%, outer container unchanged)
+            if (mode === 'right-1tab' && vp.w === 1440 && theme === 'light') {
+              const beforeLeft = sp.picker.left
+              await evalJson(`window.__pickerRoFires = 0; window.__resizeSplitPct(30)`)
+              const wider = await waitGeometryStable(
+                evalJson,
+                `(() => { const b = document.getElementById('picker-box'); const rb = document.getElementById('bar-right'); const ag = document.getElementById('agent-groups'); if (!b || !rb || !ag) return null; const pr = b.getBoundingClientRect(); const rr = rb.getBoundingClientRect(); const gr = ag.getBoundingClientRect(); return { roFires: window.__pickerRoFires, left: Math.round(pr.left), right: Math.round(pr.right), rightBarLeft: Math.round(rr.left), boundsRight: Math.round(gr.right) }; })()`,
+                `${mtag}-split-30`,
+              )
+              assert.ok(wider.roFires > 0, 'ResizeObserver must fire when --split-pct changes from 50% to 30%')
+              assert.ok(wider.left < beforeLeft, `picker left must follow right pane leftward on 50%->30% (${beforeLeft} -> ${wider.left})`)
+              assert.ok(wider.left >= wider.rightBarLeft + 11 && wider.right <= wider.boundsRight - 11, `resized 30% picker must stay inside right pane`)
+
+              await evalJson(`window.__pickerRoFires = 0; window.__resizeSplitPct(75)`)
+              const narrower = await waitGeometryStable(
+                evalJson,
+                `(() => { const b = document.getElementById('picker-box'); const rb = document.getElementById('bar-right'); const ag = document.getElementById('agent-groups'); if (!b || !rb || !ag) return null; const pr = b.getBoundingClientRect(); const rr = rb.getBoundingClientRect(); const gr = ag.getBoundingClientRect(); return { roFires: window.__pickerRoFires, left: Math.round(pr.left), right: Math.round(pr.right), rightBarLeft: Math.round(rr.left), boundsRight: Math.round(gr.right) }; })()`,
+                `${mtag}-split-75`,
+              )
+              assert.ok(narrower.roFires > 0, 'ResizeObserver must fire when --split-pct changes from 30% to 75%')
+              assert.ok(narrower.left > wider.left, `picker left must shift rightward on 30%->75% (${wider.left} -> ${narrower.left})`)
+              assert.ok(narrower.right <= narrower.boundsRight - 11, `resized 75% picker right ${narrower.right} must not overflow ${narrower.boundsRight}`)
             }
           }
         }
