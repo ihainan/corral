@@ -215,6 +215,7 @@ func TestTranslateSummarizeMode(t *testing.T) {
 
 	var calls atomic.Int32
 	var lastSys string
+	var lastUser string
 	var mu sync.Mutex
 
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,13 +231,20 @@ func TestTranslateSummarizeMode(t *testing.T) {
 		calls.Add(1)
 		msgs, _ := req["messages"].([]any)
 		sysMsg := ""
+		userMsg := ""
 		if len(msgs) >= 1 {
 			if m, ok := msgs[0].(map[string]any); ok {
 				sysMsg, _ = m["content"].(string)
 			}
 		}
+		if len(msgs) >= 2 {
+			if m, ok := msgs[1].(map[string]any); ok {
+				userMsg, _ = m["content"].(string)
+			}
+		}
 		mu.Lock()
 		lastSys = sysMsg
+		lastUser = userMsg
 		mu.Unlock()
 		prefix := "译文："
 		if strings.Contains(sysMsg, "大白话") {
@@ -302,12 +310,19 @@ func TestTranslateSummarizeMode(t *testing.T) {
 	}
 	mu.Lock()
 	sys := lastSys
+	usr := lastUser
 	mu.Unlock()
-	// (Short and without internal names unless the name is the point — doc item 46, 11-24.)
-	for _, want := range []string{"大白话", "不超过 60 个字", "少用代号"} {
+	for _, want := range []string{"大白话", "不超过 55 个字", "无主语", "少用代号", "<reasoning_trace>"} {
 		if !strings.Contains(sys, want) {
-			t.Fatalf("expected the short plain-language summarize prompt (%s), got %q", want, sys)
+			t.Fatalf("expected the rewritten zero-subject summarize prompt (%s), got %q", want, sys)
 		}
+	}
+	wantWrapped := "<reasoning_trace>\n" + engText + "\n</reasoning_trace>"
+	if usr != wantWrapped {
+		t.Fatalf("summarize user message = %q, want %q", usr, wantWrapped)
+	}
+	if got := translateCacheLang("summarize", "zh-CN"); got != "sum3:zh-CN" {
+		t.Fatalf("translateCacheLang(summarize, zh-CN) = %q, want sum3:zh-CN", got)
 	}
 
 	// Second summarize call hits SQLite cache (0 new LLM calls).
@@ -320,6 +335,130 @@ func TestTranslateSummarizeMode(t *testing.T) {
 	}
 	if !strings.Contains(string(r3.Body), `"cached":true`) {
 		t.Fatalf("expected cached:true in summarize response: %s", r3.Body)
+	}
+}
+
+func TestCleanThoughtSummaryAndZeroSubjectContract(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		lang string
+		want string
+	}{
+		{
+			name: "strip zh bystander progressive 在",
+			raw:  "它在评估能否自动处理协议隔离，并与共享、独立协议端点配合。",
+			lang: "zh-CN",
+			want: "评估能否自动处理协议隔离，并与共享、独立协议端点配合。",
+		},
+		{
+			name: "strip zh bystander progressive 正在",
+			raw:  "它正在检查读取屏幕接口的超时分支。",
+			lang: "zh-CN",
+			want: "检查读取屏幕接口的超时分支。",
+		},
+		{
+			name: "strip zh bystander verb 发现",
+			raw:  "它发现分屏宽度按单窗格计算，准备改按外层容器判断。",
+			lang: "zh-CN",
+			want: "发现分屏宽度按单窗格计算，准备改按外层容器判断。",
+		},
+		{
+			name: "preserve 它们 unchanged",
+			raw:  "它们之间的协议边界已经隔离。",
+			lang: "zh-CN",
+			want: "它们之间的协议边界已经隔离。",
+		},
+		{
+			name: "preserve 其它 unchanged",
+			raw:  "其它模块不受此次改动影响。",
+			lang: "zh-CN",
+			want: "其它模块不受此次改动影响。",
+		},
+		{
+			name: "preserve domain noun 智能体发现",
+			raw:  "智能体发现逻辑漏了子进程。",
+			lang: "zh-CN",
+			want: "智能体发现逻辑漏了子进程。",
+		},
+		{
+			name: "preserve domain noun 模型在",
+			raw:  "模型在路由切换后仍命中旧缓存。",
+			lang: "zh-CN",
+			want: "模型在路由切换后仍命中旧缓存。",
+		},
+		{
+			name: "preserve domain noun 智能体在",
+			raw:  "智能体在退出后仍留在活动分组。",
+			lang: "zh-CN",
+			want: "智能体在退出后仍留在活动分组。",
+		},
+		{
+			name: "preserve domain noun The model is",
+			raw:  "The model is missing from the allowlist.",
+			lang: "en",
+			want: "The model is missing from the allowlist.",
+		},
+		{
+			name: "preserve domain noun The agent found",
+			raw:  "The agent found in /proc is already exited.",
+			lang: "en",
+			want: "The agent found in /proc is already exited.",
+		},
+		{
+			name: "flatten multiline bullets zh",
+			raw:  "- 排查协议隔离\n- 核对独立端点",
+			lang: "zh-CN",
+			want: "排查协议隔离；核对独立端点",
+		},
+		{
+			name: "strip leading think block",
+			raw:  "<think>internal chain</think>\n评估协议隔离方案。",
+			lang: "zh-CN",
+			want: "评估协议隔离方案。",
+		},
+		{
+			name: "strip outer quotes and bystander subject",
+			raw:  "「它目前正在排查缓存失效原因。」",
+			lang: "zh-CN",
+			want: "排查缓存失效原因。",
+		},
+		{
+			name: "strip en bystander progressive",
+			raw:  "It is evaluating automatic protocol isolation; checking standalone endpoints next.",
+			lang: "en",
+			want: "Evaluating automatic protocol isolation; checking standalone endpoints next.",
+		},
+		{
+			name: "strip en bystander verb",
+			raw:  "It found a race condition; adding a lock next.",
+			lang: "en",
+			want: "Found a race condition; adding a lock next.",
+		},
+	}
+	for _, tc := range cases {
+		if got := cleanThoughtSummary(tc.raw, tc.lang); got != tc.want {
+			t.Errorf("%s: cleanThoughtSummary(%q, %q) = %q, want %q", tc.name, tc.raw, tc.lang, got, tc.want)
+		}
+	}
+
+	// Verify lowered 90-rune threshold for same-language summarize mode.
+	monologue105 := "我先看看为什么分屏模式下侧栏没有自动折叠，再核对一下外层工作台宽度判断逻辑和子窗格布局边界，确认是不是按单窗格宽度算错了，接着检查对应测试有没有覆盖平板横屏尺寸，如果缺了就一并补上验证并看看有没有残留边界情况。"
+	if r := len([]rune(monologue105)); r < 90 || r >= 180 {
+		t.Fatalf("test fixture monologue length = %d runes, want in [90, 180)", r)
+	}
+	if !needsThoughtProcessing(monologue105, "zh-CN", "summarize") {
+		t.Fatalf("expected 105-rune Chinese monologue to be summarized in summarize mode")
+	}
+	if needsThoughtProcessing(monologue105, "zh-CN", "translate") {
+		t.Fatalf("expected 105-rune Chinese monologue to be skipped in translate mode")
+	}
+	shortZh := "先看下日志报错原因。"
+	if needsThoughtProcessing(shortZh, "zh-CN", "summarize") {
+		t.Fatalf("expected 10-rune Chinese note to be skipped in summarize mode")
+	}
+	if needsThoughtProcessing(shortZh, "zh-CN", "translate") {
+		t.Fatalf("expected 10-rune Chinese note to be skipped in translate mode")
 	}
 }
 

@@ -518,7 +518,7 @@ function clientNeedsProcessing(raw: string, targetLang: string, mode: TranslateM
   const trimmed = raw.trim()
   if (!trimmed || trimmed.length > MAX_THOUGHT_CHARS) return false
   if (clientNeedsTranslation(trimmed, targetLang)) return true
-  if (mode === 'summarize' && trimmed.length >= 180) return true
+  if (mode === 'summarize' && Array.from(trimmed).length >= 90) return true
   return false
 }
 
