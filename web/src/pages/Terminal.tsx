@@ -69,7 +69,7 @@ import { EndSessionConfirm } from '../terminal/EndSessionConfirm'
 import { notifyAgentClosed } from '../terminal/agentTabPolicy'
 import { matchesRenamedTmuxSession, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { beginSessionsFetch, countSummaryAgents, currentSessionsReqSeq, noteSessions, paneName, readAt, readSessionsNow, sessionAgents, useSessionsFeed, waitingAgents } from '../terminal/agents'
+import { beginSessionsFetch, countSummaryAgents, currentSessionsReqSeq, noteSessions, paneName, readAt, readSessionsNow, sessionAgents, setScopedLocationTitle, useSessionsFeed, waitingAgents } from '../terminal/agents'
 import { sameJsonValue } from '../terminal/conversation'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { NewTabDialog } from '../terminal/NewSessionDialog'
@@ -575,14 +575,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     if (!hasAgents || !active || watch) return
     void offerAlerts(
       (ask) =>
-        toast(t('push.offer'), false, {
-          label: t('push.offerAction'),
-          run: () =>
-            void ask()
-              .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
-              .catch(() => toast(t('push.failed'), true)),
-        }),
-      () => toast(t('push.needsHomeScreen')),
+        toast(
+          t('push.offer'),
+          false,
+          {
+            label: t('push.offerAction'),
+            run: () =>
+              void ask()
+                .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
+                .catch(() => toast(t('push.failed'), true)),
+          },
+          { background: true },
+        ),
+      () => toast(t('push.needsHomeScreen'), false, undefined, { background: true }),
     )
   }, [hasAgents, active, watch, toast])
   // Show failure reason when a quick-approval action from a push notification failed and opened this page.
@@ -769,6 +774,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // Share the global /api/sessions feed instead of running an independent 30s
   // timer per mounted terminal tab (including hidden background tabs).
   const sharedFeed = useSessionsFeed(active && !watch, 30000)
+  const titleSessions = sessions ?? sharedFeed.sessions ?? (info ? [info] : [])
+  const standaloneTermTitle =
+    !tabs && active && info?.host_name
+      ? `${info.host_name} · ${sessionWhich(info, titleSessions)}`
+      : null
+  useEffect(() => {
+    if (tabs || !active) return
+    setScopedLocationTitle('terminal', standaloneTermTitle)
+  }, [tabs, active, standaloneTermTitle])
+  useEffect(() => {
+    if (tabs) return
+    return () => setScopedLocationTitle('terminal', null)
+  }, [tabs])
   useEffect(() => {
     if (watch || !sharedFeed.sessions) return
     const s = sharedFeed.sessions.find((x) => x.id === id)

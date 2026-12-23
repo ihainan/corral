@@ -11,7 +11,7 @@ import { BackButton, CopyButton, Dialog, DialogHead, Field, LoadError, useToast 
 import { AppLink } from '../components/AppLink'
 import { checkText, clearFieldErrors, formatKeyOptionLabel, hasUnsavedHostConnectionChanges, hasUnsavedHostFormChanges, hostFormErrors, parseHostAddressInput, probeStatusText, addressSplitToastKey, type HostCheck, type SavedHostConnSnapshot } from './pageText'
 import { hasDuplicateHostName, hostDisambiguationText, mergeHostKeys, rememberJustAddedHost, rememberJustAddedHostKeyNotPinned, sessionHasAgents } from './hostsLogic'
-import { sessionAgents } from '../terminal/agents'
+import { sessionAgents, setScopedLocationTitle } from '../terminal/agents'
 import { ASK_AUTH_MISSING_KEYS, generatedKeyName, installHintSyncSeq, syncHostInstallHintMuted } from '../terminal/accessHint'
 import { AskHookRow, BellHookRow } from '../terminal/askHook'
 import { DevinHookRow } from '../terminal/devinHook'
@@ -73,6 +73,14 @@ export function HostEditPage({ id }: { id?: number }) {
       }
     })
   }, [editing])
+  const hostEditTitle = editing
+    ? `${(savedHost?.name || name || t('host.editTitle')).trim()} · ${tab === 'tools' ? t('host.tab.tools') : t('host.tab.connection')}`
+    : null
+  useEffect(() => {
+    if (!editing) return
+    setScopedLocationTitle('hosts', hostEditTitle)
+  }, [editing, hostEditTitle])
+  useEffect(() => () => setScopedLocationTitle('hosts', null), [])
   const [generatedKeyIds, setGeneratedKeyIds] = useState<number[]>([])
   const [installedKeyTargets, setInstalledKeyTargets] = useState<Record<number, string>>({})
   const [leavePrompt, setLeavePrompt] = useState(false)

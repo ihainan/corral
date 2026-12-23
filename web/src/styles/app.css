@@ -1220,6 +1220,10 @@ html.modal-open { overflow: hidden; overscroll-behavior: none; }
 }
 
 .toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--wb-status, 26px) + 12px); z-index: 200; display: flex; flex-direction: column; align-items: center; gap: 8px; width: min(560px, calc(100vw - 32px)); pointer-events: none; }
+/* While a modal Dialog or Alert is open, background sticky/notice toasts are
+   suspended by ToastProvider so only transient action feedback (e.g. "Copied",
+   form errors) renders here — above both .overlay (100) and .alert-overlay (300). */
+html.modal-open .toasts { z-index: 320; }
 .toasts-measure { position: absolute; top: 0; left: 0; right: 0; z-index: -1; display: flex; flex-direction: column; align-items: center; gap: 8px; visibility: hidden; pointer-events: none; }
 .toasts-measure .toast { animation: none; pointer-events: none; }
 @media (max-width: 759.98px) { .toasts { bottom: calc(49px + 16px + env(safe-area-inset-bottom, 0px)); } }
@@ -3002,13 +3006,19 @@ details.adv > .form { margin-top: 16px; }
   position: fixed;
   top: calc(var(--inpage-top, 0px) + 12px);
   right: calc(var(--inpage-right, 0px) + env(safe-area-inset-right, 0px) + 12px);
-  z-index: 310;
+  z-index: 95;
   max-width: min(400px, calc(100vw - var(--inpage-right, 0px) - var(--inpage-left, 0px) - 24px));
   max-height: calc(100vh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 24px);
   max-height: calc(100dvh - var(--inpage-top, 0px) - env(safe-area-inset-bottom, 0px) - 24px);
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  pointer-events: none;
+}
+html.modal-open .inpage-alerts {
+  pointer-events: none;
+}
+html.modal-open .inpage-alerts .inpage-card {
   pointer-events: none;
 }
 .inpage-card {

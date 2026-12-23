@@ -34,6 +34,7 @@ import {
   type InPageDisplayKind,
 } from './inPageAlertsLogic'
 import { isAlertTargetSuppressed, onSuppressedAlertTargetsChange } from './inPageAlertSuppress'
+import { isModalBackdropOpen, subscribeModalBackdrop } from './ui'
 
 export type { InPageAlertPayload }
 
@@ -148,6 +149,7 @@ export function InPageAlerts({ userId }: { userId?: number }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
+  const [modalOpen, setModalOpen] = useState(isModalBackdropOpen)
   const [pageActivity, setPageActivity] = useState(readPageActivity)
   const [anchor, setAnchor] = useState<MainContentAnchor>({ top: 0, right: 0, left: 0 })
   const [now, setNow] = useState(() => Date.now())
@@ -166,9 +168,16 @@ export function InPageAlerts({ userId }: { userId?: number }) {
     hovered,
     focused,
     menuOpen,
+    modalOpen,
     pageVisible: pageActivity.pageVisible,
     pageFocused: pageActivity.pageFocused,
   })
+
+  useEffect(() => {
+    const sync = () => setModalOpen(isModalBackdropOpen())
+    sync()
+    return subscribeModalBackdrop(sync)
+  }, [])
 
   const clearLeaving = useCallback(() => {
     if (leaveTimerRef.current !== null) {

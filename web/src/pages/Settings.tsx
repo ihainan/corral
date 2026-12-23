@@ -69,6 +69,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { currentPushEndpoint, disablePush, enablePush, pushState, syncPush, type PushState } from '../push'
+import { setScopedLocationTitle } from '../terminal/agents'
 import { api, ApiError, authGen, beginActiveUpload, errorText, onAuthChange, type Me, type PersonalAccessToken } from '../api'
 import { bindLoadRetryBrowserEvents, createLoadRetryController, type LoadRetryController } from '../loadRetry'
 import { getI18nRev, getLang, hasKey, setLang, subscribeLang, t, type Lang } from '../i18n'
@@ -3323,6 +3324,15 @@ function SettingsWorkbench({
   const activeCat = cat
   const activeDef = getCatDef(activeCat)
   const activeSubDef = sub ? getSubpageDef(activeCat, sub) : null
+  const workbenchWindowTitle = modal ? null : t((activeSubDef ?? activeDef).labelKey)
+  useEffect(() => {
+    if (modal) return
+    setScopedLocationTitle('settings', workbenchWindowTitle)
+  }, [modal, workbenchWindowTitle])
+  useEffect(() => {
+    if (modal) return
+    return () => setScopedLocationTitle('settings', null)
+  }, [modal])
   const searching = query.trim().length > 0
 
   const doSelectCat = (id: SettingsCatId, nextSub: SettingsSubId | null = null) => {
@@ -3937,6 +3947,11 @@ function MobileSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean)
 
   const activeCat = routeState.cat === 'sysconf' && !isAdmin ? null : routeState.cat
   const validSub = activeCat && routeState.sub ? getSubpageDef(activeCat, routeState.sub) : null
+  const mobileWindowTitle = activeCat ? t((validSub ?? getCatDef(activeCat)).labelKey) : null
+  useEffect(() => {
+    setScopedLocationTitle('settings', mobileWindowTitle)
+  }, [mobileWindowTitle, lang])
+  useEffect(() => () => setScopedLocationTitle('settings', null), [])
 
   const openCat = (c: SettingsCatId, s: SettingsSubId | null = null) => {
     if (activeCat === null) rememberSettingsScroll()

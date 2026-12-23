@@ -47,6 +47,7 @@ import {
   formatCapName,
   formatScopeItem,
 } from './CorraldDialogs'
+import { notifyCorraldChangelogOpened } from './CorraldUpdateNotices'
 
 function formatUptime(sec: number): string {
   if (sec < 60) return t('corrald.uptimeSeconds', { n: Math.max(1, Math.floor(sec)) })
@@ -834,7 +835,14 @@ export function CorraldSection({
           )}
           {model.showReadmeLink && model.showChangelogLink && <span className="corrald-foot-sep" aria-hidden="true">·</span>}
           {model.showChangelogLink && (
-            <button type="button" className="link-btn" onClick={() => setChangelogOpen(true)}>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => {
+                notifyCorraldChangelogOpened({ hostId, version: status.version || status.gateway_version })
+                setChangelogOpen(true)
+              }}
+            >
               {t('corrald.changelogLink')}
             </button>
           )}

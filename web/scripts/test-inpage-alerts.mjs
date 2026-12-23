@@ -548,8 +548,8 @@ const appCssSource = readFileSync(
   assert.ok(!inPageSource.includes('document.title'), 'InPageAlerts does not write document.title')
   assert.ok(!inPageSource.includes('pageTitle'), 'InPageAlerts has no stale pageTitle import')
   assert.ok(
-    agentsSource.includes("document.title = n ? `(${n}) Corral` : 'Corral'"),
-    'agents.ts waitingTitle directly owns document.title',
+    agentsSource.includes('document.title = formatWindowTitle(lastWaitingCount, effectiveLocationTitle())'),
+    'agents.ts waitingTitle / syncDocumentTitle directly owns document.title',
   )
 }
 
