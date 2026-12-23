@@ -673,7 +673,7 @@ function PushSync({ userId }: { userId?: number }) {
   const toast = useToast()
   useEffect(() => {
     if (!userId) return
-    void syncPush().then((ok) => ok || toast(t('push.syncFailed'), true))
+    void syncPush().then((ok) => ok || toast(t('push.syncFailed'), true, undefined, { background: true }))
   }, [userId, toast])
   return null
 }

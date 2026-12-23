@@ -69,8 +69,49 @@ function toDataUrl(tsSource, jsx = false) {
   const noticesSrc = readRel('../src/components/CorraldUpdateNotices.tsx')
   assert.match(
     noticesSrc,
-    /const shownEntry = shownToastsRef\.current\.get\(qKey\)/,
-    'Release notes action explicitly cleans up shown helper daemon notice toast',
+    /const dismissSuccessToastsForChangelog =/,
+    'CorraldUpdateNotices centralizes clearing matching success update toasts when changelog opens',
+  )
+  assert.match(
+    noticesSrc,
+    /CORRALD_CHANGELOG_OPENED_EVENT/,
+    'CorraldUpdateNotices listens for external changelog-open notifications',
+  )
+  const corraldSectionSrc = readRel('../src/components/CorraldSection.tsx')
+  assert.match(
+    corraldSectionSrc,
+    /notifyCorraldChangelogOpened\(\{ hostId, version:/,
+    'CorraldSection notifies CorraldUpdateNotices when opening release notes from host edit page',
+  )
+
+  // P2-1: InPageAlerts subscribes to modal backdrop state and pauses auto-dismiss while a modal is open.
+  const inPageSrc = readRel('../src/components/InPageAlerts.tsx')
+  assert.match(inPageSrc, /subscribeModalBackdrop/, 'InPageAlerts must subscribe to modal backdrop state')
+  assert.match(inPageSrc, /modalOpen,/, 'InPageAlerts must pass modalOpen to shouldPauseAutoDismiss')
+
+  // P2-2: Async push-subscription offer & background push sync toasts are marked background: true.
+  const agentsChatSrc = readRel('../src/pages/AgentsChat.tsx')
+  const terminalSrc = readRel('../src/pages/Terminal.tsx')
+  const appSrcCheck = readRel('../src/app.tsx')
+  assert.match(agentsChatSrc, /t\('push\.offer'\)[\s\S]*?\{\s*background:\s*true\s*\}/, 'AgentsChat push offer toast marks background: true')
+  assert.match(terminalSrc, /t\('push\.offer'\)[\s\S]*?\{\s*background:\s*true\s*\}/, 'Terminal push offer toast marks background: true')
+  assert.match(appSrcCheck, /t\('push\.syncFailed'\),\s*true,\s*undefined,\s*\{\s*background:\s*true\s*\}/, 'App PushSync failure toast marks background: true')
+
+  // P2-4: Internal sub-tabs in Admin, Settings, and HostEdit update scoped window titles & clean up on unmount.
+  const adminSrc = readRel('../src/pages/Admin.tsx')
+  const settingsSrc = readRel('../src/pages/Settings.tsx')
+  const hostEditSrc = readRel('../src/pages/HostEdit.tsx')
+  assert.match(adminSrc, /setScopedLocationTitle\('admin', usersTabTitle\)/, 'AdminUsersPage syncs sub-tab window title')
+  assert.match(adminSrc, /setScopedLocationTitle\('admin', auditTabTitle\)/, 'AdminAuditPage syncs sub-tab window title')
+  assert.match(settingsSrc, /setScopedLocationTitle\('settings', workbenchWindowTitle\)/, 'SettingsWorkbench syncs category/subpage window title')
+  assert.match(settingsSrc, /setScopedLocationTitle\('settings', mobileWindowTitle\)/, 'MobileSettingsPage syncs category/subpage window title')
+  assert.match(hostEditSrc, /setScopedLocationTitle\('hosts', hostEditTitle\)/, 'HostEditPage syncs connection/tools tab window title')
+
+  // P2-5: Standalone narrow-viewport TerminalPage passes full sessions list to sessionWhich for same-host numbering.
+  assert.match(
+    terminalSrc,
+    /const titleSessions = sessions \?\? sharedFeed\.sessions \?\? \(info \? \[info\] : \[\]\)/,
+    'TerminalPage uses full sessions list when computing narrow-screen standalone window title',
   )
 }
 
@@ -428,6 +469,11 @@ const uiMod = await import(toDataUrl(transformedUi, true))
     assert.equal(r.toasts.length, 1, 'transient action feedback toast renders while modal is open')
     assert.ok(textOf(r.toasts[0]).includes('Copied to clipboard'))
 
+    // P2-2: An async background toast (e.g. push-subscription offer) arriving while a modal is open must stay hidden.
+    toast('Turn on notifications?', false, { label: 'Enable', run: () => {} }, { background: true })
+    r = renderToasts()
+    assert.equal(r.toasts.length, 1, 'background: true toast must not overlap an open modal')
+
     // A new background notice arriving while modal is open stays hidden and does NOT fire onShown yet.
     toast.notice({
       title: 'Host-2 updated',
@@ -439,26 +485,48 @@ const uiMod = await import(toDataUrl(transformedUi, true))
     assert.equal(r.toasts.length, 1, 'newly arrived background notice stays hidden behind modal')
     assert.equal(notice2Shown, 0, 'deferred background notice must not fire onShown while hidden behind modal')
 
-    // 20s pass while modal stays open: transient toast expires at 2.6s, but suspended notices do NOT expire!
+    // 20s pass while modal stays open: transient toast expires at 2.6s, but suspended notices & background offer do NOT expire!
     advance(20000)
     r = renderToasts()
     assert.equal(r.toasts.length, 0, 'transient toast expires normally')
     assert.equal(notice2Shown, 0, 'background notice still deferred after 20s while modal stays open')
 
-    // Close the modal -> all 3 background notices restore cleanly; notice2 fires onShown now; notice1 still has 6s left!
+    // Close the modal -> suspended background toasts restore cleanly (up to max 3 visible; 4th waits in queue).
     document.documentElement.classList.remove('modal-open')
     r = renderToasts()
-    assert.equal(r.toasts.length, 3, 'all suspended background notices restore when modal closes')
+    assert.equal(r.toasts.length, 3, 'suspended background notices restore when modal closes (capped at 3 visible)')
     assert.equal(notice1Shown, 1, 'already-shown notice does not double-fire onShown')
-    assert.equal(notice2Shown, 1, 'newly arrived notice fires onShown once modal closes and it becomes visible')
+    assert.ok(r.toasts.some((el) => textOf(el).includes('Turn on notifications?')), 'deferred background push offer restores after modal closes')
 
     advance(5999)
     r = renderToasts()
-    assert.equal(r.toasts.length, 3, 'notice1 retains its remaining 6000ms and notice2 its full 6000ms')
+    assert.equal(r.toasts.length, 3, 'notice1 retains its remaining 6000ms after modal close')
     advance(1)
     r = renderToasts()
-    assert.equal(r.toasts.length, 1, 'timed notices expire cleanly after modal close while sticky remains')
+    assert.equal(notice2Shown, 1, '4th queued notice promotes and fires onShown once notice1 expires')
+    advance(6000)
+    r = renderToasts()
+    assert.equal(r.toasts.length, 1, 'timed notices and background push offer expire cleanly while sticky remains')
     assert.ok(textOf(r.toasts[0]).includes('Corral has been updated'))
+
+    // P2-1: subscribeModalBackdrop notifies on modal-open transitions and shouldPauseAutoDismiss pauses when modalOpen=true.
+    let modalCbCount = 0
+    const unsubModal = uiMod.subscribeModalBackdrop(() => modalCbCount++)
+    document.documentElement.classList.add('modal-open')
+    document.documentElement.classList.remove('modal-open')
+    unsubModal()
+    assert.equal(modalCbCount, 2, 'subscribeModalBackdrop notifies on modal open and close')
+
+    const inpageLogicMod = await import(toDataUrl(readRel('../src/components/inPageAlertsLogic.ts')))
+    assert.equal(
+      inpageLogicMod.shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false, modalOpen: true }),
+      true,
+      'P2-1: shouldPauseAutoDismiss must pause done-alert countdown while a modal is open',
+    )
+    assert.equal(
+      inpageLogicMod.shouldPauseAutoDismiss({ hovered: false, focused: false, menuOpen: false, modalOpen: false }),
+      false,
+    )
 
     uiMod.clearAllToasts()
     renderToasts()
@@ -554,6 +622,20 @@ const uiMod = await import(toDataUrl(transformedUi, true))
   agentsMod.setPageLocationTitle(null)
   agentsMod.waitingTitle(null)
   assert.equal(fakeTitle, 'Corral')
+
+  // P2-5: Narrow-screen standalone terminal sessionWhich preserves #1/#2 numbering when given full session list.
+  const sessionNameRealMod = await import(
+    toDataUrl(
+      readRel('../src/terminal/sessionName.ts').replace(
+        "import { t } from '../i18n'",
+        'const t = (k, p) => (k === "tabs.shellN" ? `Shell ${p.n}` : k === "tabs.shell" ? "Shell" : k)',
+      ),
+    ),
+  )
+  const plain1 = { id: 'p1', host_id: 10, host_name: '101', persistence: 'none', created_at: 100 }
+  const plain2 = { id: 'p2', host_id: 10, host_name: '101', persistence: 'none', created_at: 200 }
+  assert.equal(sessionNameRealMod.sessionWhich(plain2, [plain1, plain2]), 'Shell 2', 'P2-5: full session list preserves plain shell numbering')
+  assert.equal(sessionNameRealMod.sessionWhich(plain1, [plain1, plain2]), 'Shell 1')
 
   // Verify resolveRouteTitle from app.tsx in both en and zh-CN.
   const appSrc = readRel('../src/app.tsx')

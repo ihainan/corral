@@ -272,18 +272,6 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
 
   // (Known at once when the list of agents had it: the conversation view shows without the terminal first.)
   const [info, setInfo] = useState<SessionInfo | null>(() => (watch ? null : knownSession(id)))
-  const standaloneTermTitle =
-    !tabs && active && info?.host_name
-      ? `${info.host_name} · ${sessionWhich(info, [info])}`
-      : null
-  useEffect(() => {
-    if (tabs || !active) return
-    setScopedLocationTitle('terminal', standaloneTermTitle)
-  }, [tabs, active, standaloneTermTitle])
-  useEffect(() => {
-    if (tabs) return
-    return () => setScopedLocationTitle('terminal', null)
-  }, [tabs])
   // (For the sounds, terminal/chime.ts: whose agents these are; when the
   // person last pressed a key here, the key bar's too.)
   const infoRef = useRef(info)
@@ -587,14 +575,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
     if (!hasAgents || !active || watch) return
     void offerAlerts(
       (ask) =>
-        toast(t('push.offer'), false, {
-          label: t('push.offerAction'),
-          run: () =>
-            void ask()
-              .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
-              .catch(() => toast(t('push.failed'), true)),
-        }),
-      () => toast(t('push.needsHomeScreen')),
+        toast(
+          t('push.offer'),
+          false,
+          {
+            label: t('push.offerAction'),
+            run: () =>
+              void ask()
+                .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
+                .catch(() => toast(t('push.failed'), true)),
+          },
+          { background: true },
+        ),
+      () => toast(t('push.needsHomeScreen'), false, undefined, { background: true }),
     )
   }, [hasAgents, active, watch, toast])
   // Show failure reason when a quick-approval action from a push notification failed and opened this page.
@@ -781,6 +774,19 @@ export function TerminalPage({ id, watch = false, active = true, tabs, onInfo, o
   // Share the global /api/sessions feed instead of running an independent 30s
   // timer per mounted terminal tab (including hidden background tabs).
   const sharedFeed = useSessionsFeed(active && !watch, 30000)
+  const titleSessions = sessions ?? sharedFeed.sessions ?? (info ? [info] : [])
+  const standaloneTermTitle =
+    !tabs && active && info?.host_name
+      ? `${info.host_name} · ${sessionWhich(info, titleSessions)}`
+      : null
+  useEffect(() => {
+    if (tabs || !active) return
+    setScopedLocationTitle('terminal', standaloneTermTitle)
+  }, [tabs, active, standaloneTermTitle])
+  useEffect(() => {
+    if (tabs) return
+    return () => setScopedLocationTitle('terminal', null)
+  }, [tabs])
   useEffect(() => {
     if (watch || !sharedFeed.sessions) return
     const s = sharedFeed.sessions.find((x) => x.id === id)

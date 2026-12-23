@@ -598,15 +598,17 @@ export interface AutoDismissPauseState {
   hovered: boolean
   focused: boolean
   menuOpen: boolean
+  modalOpen?: boolean
   pageVisible?: boolean
   pageFocused?: boolean
 }
 
 // shouldPauseAutoDismiss pauses the 12s "done" auto-dismiss timer whenever the
-// page is hidden or unfocused, or while mouse hover, keyboard focus inside the
-// card/+N dropdown region, or the +N dropdown is active.
+// page is hidden or unfocused, a modal dialog/alert covers the card, or while
+// mouse hover, keyboard focus inside the card/+N dropdown region, or the +N
+// dropdown is active.
 export function shouldPauseAutoDismiss(state: AutoDismissPauseState): boolean {
-  if (state.pageVisible === false || state.pageFocused === false) return true
+  if (state.pageVisible === false || state.pageFocused === false || state.modalOpen) return true
   return state.hovered || state.focused || state.menuOpen
 }
 

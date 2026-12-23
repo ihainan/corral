@@ -285,6 +285,19 @@ export function isModalBackdropOpen(): boolean {
   return typeof document !== 'undefined' && Boolean(document.documentElement?.classList?.contains('modal-open'))
 }
 
+export function subscribeModalBackdrop(fn: () => void): () => void {
+  modalOpenListeners.add(fn)
+  let mo: MutationObserver | null = null
+  if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement) {
+    mo = new MutationObserver(() => fn())
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+  }
+  return () => {
+    modalOpenListeners.delete(fn)
+    mo?.disconnect()
+  }
+}
+
 function notifyModalOpenListeners() {
   for (const fn of [...modalOpenListeners]) fn()
 }
@@ -1031,6 +1044,9 @@ export interface ToastOptions {
   // Sticky toasts stay visible until the user runs the action or clicks close,
   // and are not evicted by subsequent transient toasts.
   sticky?: boolean
+  // Background toasts (e.g. async push-subscription offers) are suspended
+  // while a modal dialog or alert is open so they never cover modal content.
+  background?: boolean
   link?: ToastLink
   durationMs?: number
   onShown?: () => void
@@ -1048,6 +1064,7 @@ export interface ToastNotice {
   link?: ToastLink
   error?: boolean
   sticky?: boolean
+  background?: boolean
   durationMs?: number
   onShown?: () => void
   onDismiss?: () => void
@@ -1072,6 +1089,7 @@ interface ToastItem {
   action?: ToastAction
   link?: ToastLink
   sticky?: boolean
+  background?: boolean
   durationMs: number | null
   onShown?: () => void
 }
@@ -1082,7 +1100,8 @@ const TOAST_STACK_GAP = 8
 const TOAST_OVERFLOW_PILL_H = 30
 
 const isProtectedToast = (x: ToastItem): boolean => Boolean(x.sticky || x.error || x.action || x.link || x.notice)
-export const isBackgroundToast = (x: Pick<ToastItem, 'sticky' | 'notice'>): boolean => Boolean(x.sticky || x.notice)
+export const isBackgroundToast = (x: Pick<ToastItem, 'sticky' | 'notice' | 'background'>): boolean =>
+  Boolean(x.sticky || x.notice || x.background)
 
 export interface ToastAnchorRect {
   top: number
@@ -1417,17 +1436,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const syncModal = () => setModalOpen(isModalBackdropOpen())
-    modalOpenListeners.add(syncModal)
     syncModal()
-    let mo: MutationObserver | null = null
-    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement) {
-      mo = new MutationObserver(syncModal)
-      mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    }
-    return () => {
-      modalOpenListeners.delete(syncModal)
-      mo?.disconnect()
-    }
+    return subscribeModalBackdrop(syncModal)
   }, [])
 
   useEffect(() => {
@@ -1469,6 +1479,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         action: n.action,
         link: n.link,
         sticky,
+        background: !!n.background,
         durationMs,
         onShown: n.onShown,
       }),
@@ -1485,7 +1496,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         setItems((xs) =>
           appendToastItem(
             xs,
-            { id, text, error, action, link: opts?.link, sticky, durationMs, onShown: opts?.onShown },
+            { id, text, error, action, link: opts?.link, sticky, background: !!opts?.background, durationMs, onShown: opts?.onShown },
             new Set([...prevVisibleIdsRef.current, ...renderedVisibleIdsRef.current]),
           ),
         )
@@ -1509,6 +1520,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 action: n.action,
                 link: n.link,
                 sticky,
+                background: !!n.background,
                 durationMs,
                 onShown: n.onShown,
               },

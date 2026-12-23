@@ -2106,14 +2106,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!active || !hasNeedsAgent) return
     void offerAlerts(
       (ask) =>
-        toast(t('push.offer'), false, {
-          label: t('push.offerAction'),
-          run: () =>
-            void ask()
-              .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
-              .catch(() => toast(t('push.failed'), true)),
-        }),
-      () => toast(t('push.needsHomeScreen')),
+        toast(
+          t('push.offer'),
+          false,
+          {
+            label: t('push.offerAction'),
+            run: () =>
+              void ask()
+                .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
+                .catch(() => toast(t('push.failed'), true)),
+          },
+          { background: true },
+        ),
+      () => toast(t('push.needsHomeScreen'), false, undefined, { background: true }),
     )
   }, [active, hasNeedsAgent, toast])
   // Surface quick-approval failure reason passed back from the service worker (?answer_err=... or answer_err message).
