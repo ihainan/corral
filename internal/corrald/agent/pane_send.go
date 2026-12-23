@@ -136,6 +136,14 @@ func (ps *PaneSender) SetLockUIDForTest(uid uint32) {
 	ps.uid = uid
 }
 
+// SetSleepForTest overrides the internal sleep function for deterministic unit
+// tests (including cross-package producer-to-gateway contract tests).
+func (ps *PaneSender) SetSleepForTest(fn func(ctx context.Context, d time.Duration) error) {
+	if fn != nil {
+		ps.sleepFn = fn
+	}
+}
+
 func contextSleep(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
@@ -920,7 +928,7 @@ func (r *gatedRun) owned(after, typed bool) int {
 		return 0
 	}
 	switch {
-	case r.pg.gate == "free" || r.pg.gate == "enter" || r.pg.gate == "idle" || r.pg.gate == "stop" || strings.HasPrefix(r.pg.gate, "box:"):
+	case r.pg.gate == "free" || r.pg.gate == "enter" || r.pg.gate == "idle" || r.pg.gate == "stop" || strings.HasPrefix(r.pg.gate, "box:") || strings.HasPrefix(r.pg.gate, "rawbox:"):
 	default:
 		return 0
 	}
@@ -1438,6 +1446,13 @@ func (r *gatedRun) waiting() {
 		d := sha256Hex([]byte(r.agyBox + "\n"))
 		if d == r.pg.agy {
 			r.st = "idle"
+		} else if r.pg.gate == "free" && r.agyChev == '>' && !agyBoxHasText(box) && !agyBoxHasAttachments(box) {
+			up, down := agyBoxFoldedCounts(box)
+			if up == 0 && down == 0 {
+				r.st = "screen_changed"
+			} else {
+				r.st = "draft"
+			}
 		} else {
 			r.st = "draft"
 		}
@@ -1553,6 +1568,11 @@ func (r *gatedRun) checkInitialGate() int {
 		if r.st == "title-unread" {
 			return 11
 		}
+		if r.st == "screen_changed" {
+			r.refusalStage = "pre_type"
+			r.refusalReason = "screen_changed"
+			return 10
+		}
 		if r.st == "draft" {
 			return 17
 		}
@@ -1606,6 +1626,18 @@ func (r *gatedRun) checkInitialGate() int {
 		}
 		bs := strings.TrimRight(string(raw), "\n")
 		if claudeBoxDigest(bs) != strings.TrimPrefix(g, "box:") {
+			return 10
+		}
+	case strings.HasPrefix(g, "rawbox:"):
+		if r.st == "waiting" {
+			return 9
+		}
+		raw, ok := r.readPlainScreen(false)
+		if !ok {
+			return 10
+		}
+		bs := strings.TrimRight(string(raw), "\n")
+		if claudeBoxRawDigest(bs) != strings.TrimPrefix(g, "rawbox:") {
 			return 10
 		}
 	case strings.HasPrefix(g, "screen:"):
@@ -1722,7 +1754,7 @@ func (r *gatedRun) checkInitialGate() int {
 		return 4
 	}
 
-	if r.ls.isKeys && (g == "enter" || strings.HasPrefix(g, "box:")) {
+	if r.ls.isKeys && (g == "enter" || strings.HasPrefix(g, "box:") || strings.HasPrefix(g, "rawbox:")) {
 		return r.owned(true, false)
 	}
 	return r.owned(false, false)

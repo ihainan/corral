@@ -50,7 +50,13 @@ export function prepareConversationSendText(opts: {
   return { ok: true, text, shown: normalizeSendText(opts.rawText) }
 }
 
-export function buildConversationSendBody(bind: ConvoBind, text: string, queue?: boolean, queueIfBusy?: boolean) {
+export function buildConversationSendBody(
+  bind: ConvoBind,
+  text: string,
+  queue?: boolean,
+  queueIfBusy?: boolean,
+  requireInitialSession?: boolean,
+) {
   return {
     pane: bind.pane,
     pid: bind.pid,
@@ -60,6 +66,7 @@ export function buildConversationSendBody(bind: ConvoBind, text: string, queue?:
     ...(queue && bind.agent === 'codex' ? { queue: true } : {}),
     ...(!queue && queueIfBusy && bind.agent === 'codex' ? { queue_if_busy: true } : {}),
     ...(queue && bind.agent === 'agy' ? { immediate: true } : {}),
+    ...(requireInitialSession ? { require_initial_session: true } : {}),
   }
 }
 
@@ -69,12 +76,13 @@ export function postConversationSend(opts: {
   text: string
   queue?: boolean
   queueIfBusy?: boolean
+  requireInitialSession?: boolean
   timeoutMs?: number
 }): Promise<{ in_box?: boolean; queued?: boolean }> {
   return api<{ in_box?: boolean; queued?: boolean }>(
     'POST',
     `/api/sessions/${opts.sessionId}/conversation/send`,
-    buildConversationSendBody(opts.bind, opts.text, opts.queue, opts.queueIfBusy),
+    buildConversationSendBody(opts.bind, opts.text, opts.queue, opts.queueIfBusy, opts.requireInitialSession),
     { timeoutMs: opts.timeoutMs ?? CONVO_SEND_TIMEOUT_MS },
   )
 }

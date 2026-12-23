@@ -202,6 +202,8 @@ export interface ConvoAgent {
 // A message sent from the composer while the conversation shows: "waiting"
 // until the log has it (then it is dropped); "stuck" where the screen showed
 // its words still in the input of this conversation.
+export type WithdrawDraftResult = 'ok' | 'modified' | 'gone' | 'failed'
+
 export interface ConvoPending {
   id: number
   text: string
@@ -662,6 +664,8 @@ export function ConversationView({
   lineageBar,
   onDismiss,
   onEnter,
+  canEnter,
+  onWithdrawDraft,
   onResend,
   onLook,
   onShowTerminal,
@@ -734,6 +738,8 @@ export function ConversationView({
   lineageBar?: ConvoLineageBar // (parent/child quick-jump & split actions)
   onDismiss: (id: number) => void
   onEnter?: (id: number) => Promise<boolean> // (a message seen still in the input: Enter for it, where it still is)
+  canEnter?: (p: ConvoPending) => boolean // (per-item sent_enter eligibility guard)
+  onWithdrawDraft?: (id: number) => Promise<WithdrawDraftResult> // (safely clear verified terminal draft and return it to composer)
   onResend?: (id: number) => void // (one a subagent took in: back in the composer, to send to this one)
   onLook?: () => void // (its terminal shown here, where it can be)
   onShowTerminal: () => void
@@ -3210,7 +3216,8 @@ export function ConversationView({
         reconnecting={isReconnecting}
         exited={isAgentExited}
         unqueuedCount={p.unqueued && p.state === 'stuck' ? unqueuedStuckCount : undefined}
-        onEnter={onEnter && (() => onEnter(p.id))}
+        onEnter={onEnter && (!canEnter || canEnter(p)) ? () => onEnter(p.id) : undefined}
+        onWithdrawDraft={onWithdrawDraft && (() => onWithdrawDraft(p.id))}
         onResend={onResend && (() => onResend(p.id))}
         onShowTerminal={onLook ?? onShowTerminal}
       />
@@ -11453,9 +11460,17 @@ function ConvoEmptyState({
 // for it here is the person's own); or only that the conversation has not
 // caught up, the terminal a tap away. Nothing else is said: not seeing it in
 // the log says nothing of whether it arrived.
-function SentNote({ p, working, reconnecting, exited, unqueuedCount, onEnter, onResend, onShowTerminal }: { p: ConvoPending; working?: boolean; reconnecting?: boolean; exited?: boolean; unqueuedCount?: number; onEnter?: () => Promise<boolean>; onResend?: () => void; onShowTerminal: () => void }) {
-  // (Enter pressed from here: under way, or what became of it.)
-  const [entering, setEntering] = useState<'' | 'busy' | 'gone' | 'failed'>('')
+const SENT_NOTE_MSG = {
+  enter_gone: { k: 'convo.missing.enterGone' as const, r: 'status' as const },
+  enter_failed: { k: 'convo.missing.enterFailed' as const, r: 'alert' as const },
+  withdraw_modified: { k: 'convo.missing.withdrawModified' as const, r: 'alert' as const },
+  withdraw_gone: { k: 'convo.missing.withdrawGone' as const, r: 'status' as const },
+  withdraw_failed: { k: 'convo.missing.withdrawFailed' as const, r: 'alert' as const },
+}
+
+function SentNote({ p, working, reconnecting, exited, unqueuedCount, onEnter, onWithdrawDraft, onResend, onShowTerminal }: { p: ConvoPending; working?: boolean; reconnecting?: boolean; exited?: boolean; unqueuedCount?: number; onEnter?: () => Promise<boolean>; onWithdrawDraft?: () => Promise<WithdrawDraftResult>; onResend?: () => void; onShowTerminal: () => void }) {
+  const [busy, setBusy] = useState<'' | 'enter' | 'withdraw'>('')
+  const [note, setNote] = useState<'' | keyof typeof SENT_NOTE_MSG>('')
   const went = wentOf(p)
   if (p.unknownResult)
     return (
@@ -11468,44 +11483,42 @@ function SentNote({ p, working, reconnecting, exited, unqueuedCount, onEnter, on
     return (
       <div className="convo-missing">
         <p>{t('convo.missing.went', { name: went.description || went.type || went.agent })}</p>
-        {onResend && (
-          <button type="button" className="btn btn-ghost convo-missing-enter" onClick={onResend}>
-            {t('convo.missing.resend')}
-          </button>
-        )}
+        {onResend && <button type="button" className="btn btn-ghost convo-missing-enter" onClick={onResend}>{t('convo.missing.resend')}</button>}
       </div>
     )
   if (p.state === 'stuck') {
     const batchN = p.unqueued && (unqueuedCount ?? 0) > 1 ? unqueuedCount! : 0
+    const showWithdraw = !!onWithdrawDraft && batchN <= 1
+    const runEnter = () => {
+      setBusy('enter'); setNote('')
+      onEnter!().then((ok) => { setBusy(''); setNote(ok ? '' : 'enter_gone') }, () => { setBusy(''); setNote('enter_failed') })
+    }
+    const runWithdraw = () => {
+      setBusy('withdraw'); setNote('')
+      onWithdrawDraft!().then(
+        (res) => { setBusy(''); setNote(res === 'ok' ? '' : (`withdraw_${res}` as keyof typeof SENT_NOTE_MSG)) },
+        () => { setBusy(''); setNote('withdraw_failed') },
+      )
+    }
+    const noteMsg = note ? SENT_NOTE_MSG[note] : null
     return (
       <div className="convo-missing">
-        <p>
-          {batchN > 1
-            ? t('convo.missing.unqueuedMany', { n: batchN })
-            : t(p.unqueued ? 'convo.missing.unqueued' : onEnter ? 'convo.missing.waitingEnter' : 'convo.stuck')}
-        </p>
-        {onEnter && (
-          <button
-            type="button"
-            className="btn btn-ghost convo-missing-enter"
-            disabled={entering === 'busy'}
-            onClick={() => {
-              setEntering('busy')
-              onEnter().then(
-                (pressed) => setEntering(pressed ? '' : 'gone'),
-                () => setEntering('failed'),
-              )
-            }}
-          >
-            {entering === 'busy'
-              ? t('convo.missing.entering')
-              : batchN > 1
-                ? t('convo.missing.enterMany', { n: batchN })
-                : t('convo.missing.enter')}
-          </button>
+        <p>{batchN > 1 ? t('convo.missing.unqueuedMany', { n: batchN }) : t(p.unqueued ? 'convo.missing.unqueued' : onEnter ? 'convo.missing.waitingEnter' : 'convo.stuck')}</p>
+        {(onEnter || showWithdraw) && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 8px', marginTop: '4px' }}>
+            {onEnter && (
+              <button type="button" className="btn btn-ghost convo-missing-enter" disabled={busy !== ''} onClick={runEnter}>
+                {busy === 'enter' ? t('convo.missing.entering') : batchN > 1 ? t('convo.missing.enterMany', { n: batchN }) : t('convo.missing.enter')}
+              </button>
+            )}
+            {showWithdraw && (
+              <button type="button" className="btn btn-ghost convo-missing-withdraw" disabled={busy !== ''} onClick={runWithdraw}>
+                {busy === 'withdraw' ? t('convo.missing.withdrawing') : t('convo.missing.withdrawDraft')}
+              </button>
+            )}
+          </div>
         )}
-        {entering === 'gone' && <p role="status">{t('convo.missing.enterGone')}</p>}
-        {entering === 'failed' && <p role="alert">{t('convo.missing.enterFailed')}</p>}
+        {noteMsg && <p role={noteMsg.r}>{t(noteMsg.k)}</p>}
         <button type="button" className="link-btn" onClick={onShowTerminal}>{t('convo.pending.viewLive')}</button>
       </div>
     )
