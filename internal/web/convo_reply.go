@@ -79,10 +79,13 @@ func (s *Server) convoScreen(w http.ResponseWriter, ctx context.Context, sess *t
 func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Context, sess *term.Session, pane, socket, agent, logPath, sid, cwd string, pid, start int64, loc convoLocated, outcome, reason *string, release func()) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	tRead := time.Now()
 	var shown []byte
 	var joined string
 	var err error
+	via := "ssh_exec"
 	if agent == "agy" && sess.CurrentPersistence() == "herdr" {
+		via = "herdr"
 		shown, err = s.execAgyPlainScreen(ctx, sess, pane, socket)
 		joined = string(shown)
 		if release != nil {
@@ -102,6 +105,7 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 			writeSSHChannelsBusy(w)
 			return
 		}
+		logNoScreenWarn(sess, pane, agent, via, tRead, err)
 		*outcome, *reason = "unknown", "no_screen"
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
@@ -139,7 +143,15 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 			return
 		}
 		if agent == "agy" {
+			if pid > 0 {
+				resp["pid"] = pid
+			}
+			if start > 0 {
+				resp["start"] = start
+			}
 			evalScreen := string(shown)
+			paneCols := s.agyPaneCols(sess, pane)
+			plainScreen := sgr.ReplaceAllString(evalScreen, "")
 			rd := convo.CheckDialogReady("agy", evalScreen)
 			degradeAgyReadonly := func(roReason string, rawLog []byte) {
 				resp["approval_readonly"] = true
@@ -148,12 +160,25 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 				s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, evalScreen)
 			}
 			if !rd.Ready {
+				topView := ""
 				if rd.Reason == "agy_subagent_view" {
+					topView = agySubagentBlockerCode(plainScreen)
+				} else if tv := agyTopLevelBlocker(plainScreen); tv == "subagent_detail" || tv == "transcript_view" {
+					topView = tv
+				}
+				if topView != "" {
 					resp["approval_readonly"] = true
-					resp["approval_readonly_reason"] = "subagent_view"
+					resp["approval_readonly_reason"] = topView
 					resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+					if (topView == "subagent_detail" || topView == "transcript_view") && agyEscPanelSafe(shown, paneCols) {
+						resp["screen_digest"] = agyScreenDigest16(shown)
+					}
 				} else if rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view" {
 					degradeAgyReadonly(strings.TrimPrefix(rd.Reason, "agy_"), nil)
+				} else if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(shown, paneCols); okSurvey {
+					resp["waiting"] = false
+					resp["proactive_feedback"] = true
+					resp["survey_digest"] = sd
 				} else {
 					resp["screen_not_ready"] = true
 					if rd.Reason != "" {
@@ -165,6 +190,16 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 				return
 			}
 			if convo.IsAgyWorkspaceTrustDialog(rd) {
+				if trustInfo, ok := convo.ParseAgyWorkspaceTrust(evalScreen); ok {
+					resp["waiting"] = true
+					resp["prompt_kind"] = "agy_workspace_trust"
+					resp["workspace_path"] = trustInfo.WorkspacePath
+					resp["trust_digest"] = trustInfo.Digest
+					resp["approval_readonly"] = false
+					w.Header().Set("Cache-Control", "no-store")
+					writeJSON(w, http.StatusOK, resp)
+					return
+				}
 				resp["approval_readonly"] = true
 				resp["approval_readonly_reason"] = "workspace_trust"
 				resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}

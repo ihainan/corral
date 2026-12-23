@@ -322,6 +322,41 @@ func (c *Client) ReadPaneANSI(ctx context.Context, paneID, source string, lines 
 	return text, err
 }
 
+// ReadPaneCols queries pane.get for the pane's explicit real PTY column width
+// (>= 12, or 0 if not reported). Never copies UI layout rect.width.
+func (c *Client) ReadPaneCols(ctx context.Context, paneID string) (int, error) {
+	var res struct {
+		Pane *struct {
+			Cols int `json:"cols"`
+			Size *struct {
+				Cols int `json:"cols"`
+			} `json:"size"`
+		} `json:"pane"`
+		Cols int `json:"cols"`
+		Size *struct {
+			Cols int `json:"cols"`
+		} `json:"size"`
+	}
+	if err := c.Call(ctx, "pane.get", map[string]any{"pane_id": paneID}, &res); err != nil {
+		return 0, err
+	}
+	if res.Pane != nil {
+		if res.Pane.Cols >= 12 {
+			return res.Pane.Cols, nil
+		}
+		if res.Pane.Size != nil && res.Pane.Size.Cols >= 12 {
+			return res.Pane.Size.Cols, nil
+		}
+	}
+	if res.Cols >= 12 {
+		return res.Cols, nil
+	}
+	if res.Size != nil && res.Size.Cols >= 12 {
+		return res.Size.Cols, nil
+	}
+	return 0, nil
+}
+
 func (c *Client) SendKeys(ctx context.Context, paneID string, keys []string) error {
 	return c.w.SendKeys(ctx, paneID, keys)
 }

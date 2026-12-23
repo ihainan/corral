@@ -2344,56 +2344,89 @@ func TestAgyProactiveFeedbackSurveyVirtualBoxAndParity(t *testing.T) {
 			if agyScreenAsksWithCols(tc.scr, tc.cols) {
 				t.Fatalf("agyScreenAsks = true, want false")
 			}
-			if err := agyIdleInputWithCols(tc.scr, tc.cols); !errors.Is(err, errAgyModePrompt) {
-				t.Fatalf("agyIdleInput = %v, want errAgyModePrompt", err)
+			// Retired virtual '?' box: agyBoxWithCols and agyBoxPipe MUST NOT match surveys.
+			if _, ok := agyBoxWithCols([]byte(tc.scr), tc.cols); ok {
+				t.Fatalf("agyBoxWithCols = true, want false (virtual '?' box retired)")
 			}
-			if err := agyIdleInputColorWithCols(tc.scr, tc.cols); !errors.Is(err, errAgyModePrompt) {
-				t.Fatalf("agyIdleInputColor = %v, want errAgyModePrompt", err)
+			if pipeOut, _, _, _ := runPipe(t, tc.scr, tc.cols); len(pipeOut) != 0 {
+				t.Fatalf("agyBoxPipe emitted %q on survey, want empty", string(pipeOut))
 			}
-			if sb := inspectScreenBlockerWithCols("agy", tc.scr, false, tc.cols); sb.Code != "" {
-				t.Fatalf("inspectScreenBlocker = %+v, want empty Code", sb)
+			if err := agyIdleInputColorWithCols(tc.scr, tc.cols); errors.Is(err, errAgyModePrompt) {
+				t.Fatalf("agyIdleInputColor = errAgyModePrompt, must not treat survey as empty box")
+			}
+			// Dedicated survey detector & inspectScreenBlocker MUST detect proactive_feedback + 16-hex digest.
+			sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw([]byte(tc.scr), tc.cols)
+			if !okSurvey || !hex16Digest.MatchString(sd) {
+				t.Fatalf("agyDetectFeedbackSurveyFromRaw = (%q, %v), want valid 16-hex survey_digest", sd, okSurvey)
+			}
+			if sb := inspectScreenBlockerWithCols("agy", tc.scr, false, tc.cols); sb.Code != "proactive_feedback" || sb.SurveyDigest != sd || sb.ScreenDigest != sd {
+				t.Fatalf("inspectScreenBlocker = %+v, want proactive_feedback with digest %q", sb, sd)
 			}
 			if gotMode := agyModeOnScreenWithCols(tc.scr, tc.cols); gotMode != tc.wantMode {
 				t.Fatalf("agyModeOnScreen = %q, want %q", gotMode, tc.wantMode)
 			}
-			box, ok := agyBoxWithCols([]byte(tc.scr), tc.cols)
-			if !ok {
-				t.Fatalf("agyBoxWithCols = false, want true")
-			}
-			if gotChev := agyBoxChevron(box); gotChev != '?' {
-				t.Fatalf("agyBoxChevron = %q, want '?'", gotChev)
-			}
-			if agyBoxHasText(box) {
-				t.Fatalf("agyBoxHasText = true, want false")
-			}
 			if _, okIn := agyInputTextWithCols(tc.scr, tc.cols); okIn {
-				t.Fatalf("agyInputTextWithCols = true, want false for '?'")
-			}
-			goDig, okDig := agyBoxDigestWithCols([]byte(tc.scr), tc.cols)
-			if !okDig || goDig != agySurveyBoxDigest {
-				t.Fatalf("agyBoxDigest = (%q, %v), want %q", goDig, okDig, agySurveyBoxDigest)
-			}
-			pipeOut, pipeDig, pipeHas, pipeMeta := runPipe(t, tc.scr, tc.cols)
-			if pipeDig != agySurveyBoxDigest || pipeHas || pipeMeta != "? 2" {
-				t.Fatalf("pipe mismatch: dig=%q (want %q) has=%v meta=%q out=%q", pipeDig, agySurveyBoxDigest, pipeHas, pipeMeta, string(pipeOut))
+				t.Fatalf("agyInputTextWithCols = true, want false for survey")
 			}
 		})
 	}
 
-	// Negative cases: running turn with "esc to cancel", modal exclusion, and
-	// assistant bullet quoting survey text MUST NOT match as an idle survey.
+	// Survey with "esc to cancel" and/or agent badge MUST be detected as proactive_feedback
+	// (while STILL never matching agyBoxWithCols or agyBoxPipe).
 	runningWithFeedback := strings.Join([]string{
 		"● Running (cd /srv/workspace/app && node scripts/check.mjs) (ctrl+o to expand)",
 		"⋮ Running command...",
 		"└ Tip: Press ctrl+g to open an external editor for long prompts.",
+		"",
 		"How's the CLI experience so far? Help us improve:",
 		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
 		"",
 		"esc to cancel                                          auto · Gemini Carbon · high",
 	}, "\n") + "\n"
 
+	runningWithAgentBadge := strings.Join([]string{
+		"● Running command...",
+		"",
+		"How's the CLI experience so far? Help us improve:",
+		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
+		"",
+		"esc to cancel      ⚑ 1 needs you · alt+[ agents",
+	}, "\n") + "\n"
+
+	for _, tc := range []struct {
+		name string
+		scr  string
+	}{
+		{"running_with_esc_to_cancel", runningWithFeedback},
+		{"running_with_esc_to_cancel_and_agent_badge", runningWithAgentBadge},
+	} {
+		t.Run("active_footer_"+tc.name, func(t *testing.T) {
+			if _, ok := agyBoxWithCols([]byte(tc.scr), 80); ok {
+				t.Fatalf("agyBoxWithCols = true, want false")
+			}
+			if pipeOut, _, _, _ := runPipe(t, tc.scr, 80); len(pipeOut) != 0 {
+				t.Fatalf("agyBoxPipe emitted %q, want empty", string(pipeOut))
+			}
+			sd, hasWC, _, okSurvey := agyDetectFeedbackSurveyFromRaw([]byte(tc.scr), 80)
+			if !okSurvey || !hasWC || !hex16Digest.MatchString(sd) {
+				t.Fatalf("agyDetectFeedbackSurveyFromRaw(%s) = (sd=%q, hasWC=%v, ok=%v), want (16-hex, true, true)", tc.name, sd, hasWC, okSurvey)
+			}
+			if sb := inspectScreenBlocker("agy", tc.scr, false); sb.Code != "proactive_feedback" || sb.SurveyDigest != sd {
+				t.Fatalf("inspectScreenBlocker(%s) = %+v, want proactive_feedback", tc.name, sb)
+			}
+		})
+	}
+
 	assistantQuotingSurvey := strings.Join([]string{
 		"● How's the CLI experience so far? [1] Good [2] Fine [3] Bad [0] Skip",
+		"",
+		"? for shortcuts           auto · Gemini Carbon · high",
+	}, "\n") + "\n"
+
+	assistantIndentedQuote := strings.Join([]string{
+		"● Example:",
+		"  How's the CLI experience so far? Help us improve:",
+		"  [1] Good  [2] Fine  [3] Bad  [0] Skip",
 		"",
 		"? for shortcuts           auto · Gemini Carbon · high",
 	}, "\n") + "\n"
@@ -2423,8 +2456,8 @@ func TestAgyProactiveFeedbackSurveyVirtualBoxAndParity(t *testing.T) {
 		"ctrl+o to return · ↑/↓ scroll",
 	}, "\n") + "\n"
 
-	if got := agyTopLevelBlocker(subagentQuotingSurvey); got != "subagent_view" {
-		t.Fatalf("agyTopLevelBlocker(subagentQuotingSurvey) = %q, want subagent_view", got)
+	if got := agyTopLevelBlocker(subagentQuotingSurvey); got != "subagent_detail" {
+		t.Fatalf("agyTopLevelBlocker(subagentQuotingSurvey) = %q, want subagent_detail", got)
 	}
 
 	bareColonPrompt := strings.Join([]string{
@@ -2433,26 +2466,17 @@ func TestAgyProactiveFeedbackSurveyVirtualBoxAndParity(t *testing.T) {
 		"? for shortcuts           auto · Gemini Carbon · high",
 	}, "\n") + "\n"
 
-	runningWithAgentBadge := strings.Join([]string{
-		"● Running command...",
-		"How's the CLI experience so far? Help us improve:",
-		"[1] Good   [2] Fine   [3] Bad   [0] Skip",
-		"",
-		"esc to cancel      ⚑ 1 needs you · alt+[ agents",
-	}, "\n") + "\n"
-
 	for _, tc := range []struct {
 		name        string
 		scr         string
 		wantAsks    bool
 		wantBlocker string
 	}{
-		{"running_with_esc_to_cancel", runningWithFeedback, false, "no_input"},
-		{"running_with_esc_to_cancel_and_agent_badge", runningWithAgentBadge, false, "no_input"},
 		{"assistant_bullet_quoting_survey", assistantQuotingSurvey, false, "no_input"},
+		{"assistant_indented_quoting_survey", assistantIndentedQuote, false, "no_input"},
 		{"modal_below_survey", modalBelowSurvey, true, "agent_waiting"},
-		{"subagent_view_quoting_survey", subagentQuotingSurvey, false, "subagent_view"},
-		{"transcript_view_quoting_survey", transcriptQuotingSurvey, false, "subagent_view"},
+		{"subagent_view_quoting_survey", subagentQuotingSurvey, false, "subagent_detail"},
+		{"transcript_view_quoting_survey", transcriptQuotingSurvey, false, "transcript_view"},
 		{"bare_colon_line_not_survey", bareColonPrompt, false, "no_input"},
 	} {
 		t.Run("negative_"+tc.name, func(t *testing.T) {
@@ -2461,6 +2485,9 @@ func TestAgyProactiveFeedbackSurveyVirtualBoxAndParity(t *testing.T) {
 			}
 			if _, ok := agyBoxWithCols([]byte(tc.scr), 80); ok {
 				t.Fatalf("agyBoxWithCols = true, want false")
+			}
+			if _, _, _, okS := agyDetectFeedbackSurveyFromRaw([]byte(tc.scr), 80); okS {
+				t.Fatalf("agyDetectFeedbackSurveyFromRaw = true, want false")
 			}
 			if pipeOut, _, _, _ := runPipe(t, tc.scr, 80); len(pipeOut) != 0 {
 				t.Fatalf("agyBoxPipe emitted %q, want empty", string(pipeOut))
@@ -2543,6 +2570,7 @@ func TestAgyClassfixV3MatrixAwkBudgetAndParity(t *testing.T) {
 		"agyBoxMetaPipe":     agyBoxMetaPipe,
 		"agyScreenGuardPipe": agyScreenGuardPipe,
 		"agyQueueDigestPipe": agyQueueDigestPipe,
+		"agyTrustPipe":       agyTrustPipe,
 	} {
 		for _, forbidden := range []string{"(?:", `\s`, `\b`} {
 			if strings.Contains(pipe, forbidden) {
@@ -2553,6 +2581,7 @@ func TestAgyClassfixV3MatrixAwkBudgetAndParity(t *testing.T) {
 
 	const maxBudget = 118784 // 116 KiB
 	dig := strings.Repeat("a", 64)
+	dig16 := "0123456789abcdef"
 	gates := []struct {
 		name string
 		gate string
@@ -2562,12 +2591,17 @@ func TestAgyClassfixV3MatrixAwkBudgetAndParity(t *testing.T) {
 		{"afree", "afree:" + dig, "5", nil},
 		{"afree_immediate", "afree:" + dig, "5!", nil},
 		{"abox", "abox:" + dig, "keys", []string{"enter"}},
-		{"amode", "amode", "keys", []string{"shift+tab"}},
+		{"amode_digest", "amode:" + dig, "keys", []string{"shift+tab"}},
+		{"asurvey", "asurvey:" + dig16, "keys", []string{"0"}},
+		{"atrust_trust", "atrust:" + dig16 + ":trust", "keys", []string{}},
+		{"atrust_exit", "atrust:" + dig16 + ":exit", "keys", []string{}},
 		{"areplyv2", "areplyv2:" + dig, "keys", []string{"1"}},
 		{"astop", "astop", "keys", []string{"esc"}},
 		{"aescp", "aescp", "keys", []string{"esc"}},
-		{"aescp_digest", "aescp:" + dig, "keys", []string{"esc"}},
+		{"aescp_digest16", "aescp:" + dig16, "keys", []string{"esc"}},
+		{"aescp_digest64", "aescp:" + dig, "keys", []string{"esc"}},
 		{"asendnow", "asendnow:" + dig + ":" + dig, "keys", []string{"alt+m"}},
+		{"look_digest", "look:" + dig, "keys", []string{"1"}},
 	}
 	for _, mode := range []string{"herdr", "tmux"} {
 		for _, g := range gates {
@@ -2886,8 +2920,8 @@ func TestAgyClassfixV3RuneSafeDraftAndPausedQueuedLifecycle(t *testing.T) {
 	if got := runGuard("Trajectory — sub (2 steps)\nRead-only trajectory view\nuse /bots to return\n"); got != "dialog" {
 		t.Fatalf("guard(subagent) = %q, want dialog", got)
 	}
-	if got := runGuard("● Running build...\nesc to cancel   auto · Gemini Carbon · high\n"); got != "working" {
-		t.Fatalf("guard(working) = %q, want working", got)
+	if got := runGuard("⠋ Running build...\nesc to cancel   auto · Gemini Carbon · high\n"); got != "running" {
+		t.Fatalf("guard(working) = %q, want running", got)
 	}
 }
 
@@ -3243,7 +3277,7 @@ func TestAgyRound2TrackBRegressions(t *testing.T) {
 		outcome, reason := "", ""
 		released := false
 		srv := &Server{}
-		handled := srv.convoHerdrPanelKey(rec, context.Background(), nil, "w1:p1", "", false, true, false, "esc", "", &outcome, &reason, func() { released = true })
+		handled := srv.convoHerdrPanelKey(rec, context.Background(), nil, "w1:p1", "", false, true, false, "esc", "", 0, 0, &outcome, &reason, func() { released = true })
 		if !handled || rec.Code != http.StatusConflict || reason != "screen_changed" || !released {
 			t.Fatalf("P1-2 digest-less agy panel esc = (handled=%v, code=%d, reason=%q, released=%v), want (true, 409, screen_changed, true)", handled, rec.Code, reason, released)
 		}

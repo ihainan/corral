@@ -2178,7 +2178,7 @@ func TestCorraldGatedAgyPhase1FeatureFallback(t *testing.T) {
 		{"afree_send", "afree:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "5", nil, "hello"},
 		{"abox_clear", "abox:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "keys", []string{"agy_clear_draft"}, ""},
 		{"abox_enter", "abox:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "keys", []string{"enter"}, ""},
-		{"amode_shift_tab", "amode", "keys", []string{"shift+tab"}, ""},
+		{"amode_shift_tab", "amode:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "keys", []string{"shift+tab"}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2213,146 +2213,128 @@ func TestCorraldGatedAgyPhase1FeatureFallback(t *testing.T) {
 	}
 }
 
-// TestCorraldGatedAgySurveyRecoverFeatureFallback verifies that when a
-// connected corrald advertises FeatureAgyPhase1 (pre-update) without
-// FeatureAgySurveyRecover, afree:<agySurveyBoxDigest> falls back seamlessly to
-// SSH convoGated while normal afree:<otherDigest> still routes to corrald.
-func TestCorraldGatedAgySurveyRecoverFeatureFallback(t *testing.T) {
-	var oldFeatures []string
-	for _, f := range proto.DefaultFeatures() {
-		if f != proto.FeatureAgySurveyRecover {
-			oldFeatures = append(oldFeatures, f)
-		}
-	}
-	var rpcSendCount atomic.Int32
-	env := newFakeGatedEnvWithFeatures(t, oldFeatures, func(conn net.Conn, req proto.Request) {
-		if req.Method == proto.MethodPaneSend {
-			rpcSendCount.Add(1)
-		}
-		resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, Out: []byte("corrald-ok")})
-		_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
-	})
+// TestCorraldGatedAgyNewFeatureFlagsMixedVersionFallback verifies that when a
+// connected corrald lacks any of the 5 new protocol capabilities
+// (FeatureAgySurveyGateV1, FeatureAgyTrustGateV1, FeatureAgyModeDigestV1,
+// FeatureAgyStopStrictV1, FeatureAgyPanelGuardV1), the gateway NEVER delegates
+// those gates to the old daemon (0 pane.send RPCs) and transparently falls back
+// to the upgraded SSH script, while a daemon advertising DefaultFeatures()
+// handles all of them over corrald.
+func TestCorraldGatedAgyNewFeatureFlagsMixedVersionFallback(t *testing.T) {
+	dig64 := strings.Repeat("a", 64)
+	dig16 := "0123456789abcdef"
 
-	// Survey digest MUST fall back to SSH with 0 pane.send RPCs.
-	beforeSSH := env.sshCount.Load()
-	beforeRPC := rpcSendCount.Load()
-	out, err := env.srv.runGated(context.Background(), env.sess, gatedReq{
-		Gate:    "afree:" + agySurveyBoxDigest,
-		Mode:    "herdr",
-		Pane:    "w1:p1",
-		Socket:  "/run/herdr.sock",
-		PID:     1234,
-		Start:   5678,
-		SID:     "11111111-1111-4111-8111-111111111111",
-		LenSpec: "5",
-		Text:    "hello",
-		MaxOut:  4096,
-	})
-	if err != nil {
-		t.Fatalf("runGated(survey) err=%v, want nil via SSH fallback", err)
-	}
-	if strings.TrimSpace(string(out)) != "ssh-fallback-ok" {
-		t.Fatalf("runGated(survey) out=%q, want ssh-fallback-ok", string(out))
-	}
-	if env.sshCount.Load() != beforeSSH+1 || rpcSendCount.Load() != beforeRPC {
-		t.Fatalf("survey gate did not fall back cleanly: ssh=%d->%d rpc=%d->%d", beforeSSH, env.sshCount.Load(), beforeRPC, rpcSendCount.Load())
-	}
-
-	// Regular afree:<otherDigest> still routes to corrald over pane.send.
-	beforeSSH = env.sshCount.Load()
-	beforeRPC = rpcSendCount.Load()
-	out2, err := env.srv.runGated(context.Background(), env.sess, gatedReq{
-		Gate:    "afree:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		Mode:    "herdr",
-		Pane:    "w1:p1",
-		Socket:  "/run/herdr.sock",
-		PID:     1234,
-		Start:   5678,
-		SID:     "11111111-1111-4111-8111-111111111111",
-		LenSpec: "5",
-		Text:    "hello",
-		MaxOut:  4096,
-	})
-	if err != nil || strings.TrimSpace(string(out2)) != "corrald-ok" {
-		t.Fatalf("runGated(regular afree) = (%q, %v), want corrald-ok", string(out2), err)
-	}
-	if env.sshCount.Load() != beforeSSH || rpcSendCount.Load() != beforeRPC+1 {
-		t.Fatalf("regular afree did not route to corrald: ssh=%d->%d rpc=%d->%d", beforeSSH, env.sshCount.Load(), beforeRPC, rpcSendCount.Load())
-	}
-
-	// amode with AgySurveyRecover: true MUST fall back directly to SSH (0 RPCs).
-	beforeSSH = env.sshCount.Load()
-	beforeRPC = rpcSendCount.Load()
-	out3, err := env.srv.runGated(context.Background(), env.sess, gatedReq{
-		Gate:             "amode",
-		Mode:             "herdr",
-		Pane:             "w1:p1",
-		Socket:           "/run/herdr.sock",
-		PID:              1234,
-		Start:            5678,
-		SID:              "11111111-1111-4111-8111-111111111111",
-		Keys:             []string{"shift+tab"},
-		MaxOut:           4096,
-		AgySurveyRecover: true,
-	})
-	if err != nil || strings.TrimSpace(string(out3)) != "ssh-fallback-ok" {
-		t.Fatalf("runGated(amode AgySurveyRecover=true) = (%q, %v), want ssh-fallback-ok", string(out3), err)
-	}
-	if env.sshCount.Load() != beforeSSH+1 || rpcSendCount.Load() != beforeRPC {
-		t.Fatalf("amode with AgySurveyRecover=true did not fall back directly: ssh=%d->%d rpc=%d->%d", beforeSSH, env.sshCount.Load(), beforeRPC, rpcSendCount.Load())
+	cases := []struct {
+		name        string
+		dropFeature string
+		req         gatedReq
+	}{
+		{
+			name:        "asurvey_requires_FeatureAgySurveyGateV1",
+			dropFeature: proto.FeatureAgySurveyGateV1,
+			req: gatedReq{
+				Gate: "asurvey:" + dig16, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"0"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "afree_requires_FeatureAgySurveyGateV1",
+			dropFeature: proto.FeatureAgySurveyGateV1,
+			req: gatedReq{
+				Gate: "afree:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				LenSpec: "5", Text: "hello", Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "atrust_requires_FeatureAgyTrustGateV1",
+			dropFeature: proto.FeatureAgyTrustGateV1,
+			req: gatedReq{
+				Gate: "atrust:" + dig16 + ":trust", Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "amode_digest_requires_FeatureAgyModeDigestV1",
+			dropFeature: proto.FeatureAgyModeDigestV1,
+			req: gatedReq{
+				Gate: "amode:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"shift+tab"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "astop_requires_FeatureAgyStopStrictV1",
+			dropFeature: proto.FeatureAgyStopStrictV1,
+			req: gatedReq{
+				Gate: "astop", Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"esc"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "aescp_requires_FeatureAgyPanelGuardV1",
+			dropFeature: proto.FeatureAgyPanelGuardV1,
+			req: gatedReq{
+				Gate: "aescp:" + dig16, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"esc"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
+		{
+			name:        "look_agy_requires_FeatureAgyPanelGuardV1",
+			dropFeature: proto.FeatureAgyPanelGuardV1,
+			req: gatedReq{
+				Gate: "look:" + dig64, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
+				Keys: []string{"1"}, Agent: "agy", MaxOut: 4096,
+			},
+		},
 	}
 
-	// amode with AgySurveyRecover: false whose RPC succeeds (Exit: 0) stays on corrald (1 RPC, 0 SSH).
-	beforeSSH = env.sshCount.Load()
-	beforeRPC = rpcSendCount.Load()
-	out4, err := env.srv.runGated(context.Background(), env.sess, gatedReq{
-		Gate:             "amode",
-		Mode:             "herdr",
-		Pane:             "w1:p1",
-		Socket:           "/run/herdr.sock",
-		PID:              1234,
-		Start:            5678,
-		SID:              "11111111-1111-4111-8111-111111111111",
-		Keys:             []string{"shift+tab"},
-		MaxOut:           4096,
-		AgySurveyRecover: false,
-	})
-	if err != nil || strings.TrimSpace(string(out4)) != "corrald-ok" {
-		t.Fatalf("runGated(amode Exit=0) = (%q, %v), want corrald-ok", string(out4), err)
-	}
-	if env.sshCount.Load() != beforeSSH || rpcSendCount.Load() != beforeRPC+1 {
-		t.Fatalf("amode Exit=0 did not stay on corrald: ssh=%d->%d rpc=%d->%d", beforeSSH, env.sshCount.Load(), beforeRPC, rpcSendCount.Load())
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var oldFeatures []string
+			for _, f := range proto.DefaultFeatures() {
+				if f != tc.dropFeature {
+					oldFeatures = append(oldFeatures, f)
+				}
+			}
+			var rpcSendCount atomic.Int32
+			envOld := newFakeGatedEnvWithFeatures(t, oldFeatures, func(conn net.Conn, req proto.Request) {
+				if req.Method == proto.MethodPaneSend {
+					rpcSendCount.Add(1)
+				}
+				resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, Out: []byte("corrald-ok")})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			})
+			out, err := envOld.srv.runGated(context.Background(), envOld.sess, tc.req)
+			if err != nil || strings.TrimSpace(string(out)) != "ssh-fallback-ok" {
+				t.Fatalf("old daemon without %s: got (%q, %v), want ssh-fallback-ok", tc.dropFeature, string(out), err)
+			}
+			if envOld.sshCount.Load() != 1 || rpcSendCount.Load() != 0 {
+				t.Fatalf("old daemon without %s must NOT receive pane.send RPC: ssh=%d rpc=%d", tc.dropFeature, envOld.sshCount.Load(), rpcSendCount.Load())
+			}
 
-	// Race-window safety net: amode with AgySurveyRecover: false whose pre-update corrald
-	// RPC returns Exit: 9 (KeysSent: 0) MUST transparently retry via SSH fallback.
-	var rpcExit9Count atomic.Int32
-	envExit9 := newFakeGatedEnvWithFeatures(t, oldFeatures, func(conn net.Conn, req proto.Request) {
-		if req.Method == proto.MethodPaneSend {
-			rpcExit9Count.Add(1)
-		}
-		resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 9, KeysSent: 0})
-		_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
-	})
-	beforeSSH = envExit9.sshCount.Load()
-	beforeRPC = rpcExit9Count.Load()
-	out5, err := envExit9.srv.runGated(context.Background(), envExit9.sess, gatedReq{
-		Gate:             "amode",
-		Mode:             "herdr",
-		Pane:             "w1:p1",
-		Socket:           "/run/herdr.sock",
-		PID:              1234,
-		Start:            5678,
-		SID:              "11111111-1111-4111-8111-111111111111",
-		Keys:             []string{"shift+tab"},
-		MaxOut:           4096,
-		AgySurveyRecover: false,
-	})
-	if err != nil || strings.TrimSpace(string(out5)) != "ssh-fallback-ok" {
-		t.Fatalf("runGated(amode Exit=9 race retry) = (%q, %v), want ssh-fallback-ok", string(out5), err)
-	}
-	if envExit9.sshCount.Load() != beforeSSH+1 || rpcExit9Count.Load() != beforeRPC+1 {
-		t.Fatalf("amode Exit=9 race retry counts wrong: ssh=%d->%d rpc=%d->%d", beforeSSH, envExit9.sshCount.Load(), beforeRPC, rpcExit9Count.Load())
+			// Upgraded daemon advertising DefaultFeatures() runs directly on corrald (1 RPC, 0 SSH).
+			var newRPC atomic.Int32
+			envNew := newFakeGatedEnvWithFeatures(t, proto.DefaultFeatures(), func(conn net.Conn, req proto.Request) {
+				if req.Method == proto.MethodPaneSend {
+					newRPC.Add(1)
+				}
+				resBytes, _ := json.Marshal(proto.PaneSendResult{Exit: 0, Out: []byte("corrald-ok")})
+				_ = proto.WriteJSON(conn, proto.Response{ID: req.ID, Result: resBytes})
+			})
+			outNew, errNew := envNew.srv.runGated(context.Background(), envNew.sess, tc.req)
+			if errNew != nil || strings.TrimSpace(string(outNew)) != "corrald-ok" {
+				t.Fatalf("new daemon with DefaultFeatures: got (%q, %v), want corrald-ok", string(outNew), errNew)
+			}
+			if envNew.sshCount.Load() != 0 || newRPC.Load() != 1 {
+				t.Fatalf("new daemon should run over corrald: ssh=%d rpc=%d", envNew.sshCount.Load(), newRPC.Load())
+			}
+		})
 	}
 }
 
@@ -2484,7 +2466,7 @@ func TestCorraldGatedAgyClassfixV3FeatureFallback(t *testing.T) {
 		{
 			name: "amode",
 			req: gatedReq{
-				Gate: "amode", Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
+				Gate: "amode:" + dig, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock",
 				PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111",
 				LenSpec: "keys", Keys: []string{"shift+tab"}, MaxOut: 4096,
 			},
@@ -2575,7 +2557,7 @@ func TestCorraldGatedHandoffInProgressDowngradeReverifiesAgyV3(t *testing.T) {
 	}{
 		{"afree", gatedReq{Gate: "afree:" + dig, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", Text: "hello", MaxOut: 4096}},
 		{"abox", gatedReq{Gate: "abox:" + dig, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", LenSpec: "keys", Keys: []string{"enter"}, MaxOut: 4096}},
-		{"amode", gatedReq{Gate: "amode", Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", LenSpec: "keys", Keys: []string{"shift+tab"}, MaxOut: 4096}},
+		{"amode", gatedReq{Gate: "amode:" + dig, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", LenSpec: "keys", Keys: []string{"shift+tab"}, MaxOut: 4096}},
 		{"astop", gatedReq{Gate: "astop", Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", LenSpec: "keys", Keys: []string{"esc"}, MaxOut: 4096}},
 		{"aescp", gatedReq{Gate: "aescp:" + dig, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", LenSpec: "keys", Keys: []string{"esc"}, MaxOut: 4096}},
 		{"asendnow", gatedReq{Gate: "asendnow:" + dig + ":" + dig, Mode: "herdr", Pane: "w1:p1", Socket: "/run/herdr.sock", PID: 1234, Start: 5678, SID: "11111111-1111-4111-8111-111111111111", LenSpec: "keys", Keys: []string{"alt+m"}, MaxOut: 4096}},

@@ -67,13 +67,26 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 		writeJSON(w, http.StatusOK, map[string]any{"went": went})
 		return
 	}
-	scrCmd := convoScreenForSession(sess, pane, socket)
+	var screenRaw []byte
+	paneCols := 0
+	var err error
+	tRead := time.Now()
 	if agent == "agy" {
-		scrCmd = agyColorScreenForSession(sess, pane, socket)
-	} else if agent == "devin" {
-		scrCmd = devinColorScreenForSession(sess, pane, socket)
+		screenRaw, paneCols, _, err = s.readAgyColorScreenWithColsOpts(ctx, sess, pane, socket, agyReadScreenOpts{
+			Interactive: false,
+			AwaitSlot:   0,
+			MaxBytes:    256 << 10,
+			Release:     release,
+		})
+	} else {
+		scrCmd := convoScreenForSession(sess, pane, socket)
+		if agent == "devin" {
+			scrCmd = devinColorScreenForSession(sess, pane, socket)
+		}
+		var res sshx.ExecResult
+		res, err = sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: release})
+		screenRaw = res.Out
 	}
-	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: release})
 	if err != nil {
 		if isPaneMovedExit(err) {
 			*outcome, *reason = "refused", "pane_moved"
@@ -85,20 +98,22 @@ func (s *Server) sentMissing(w http.ResponseWriter, ctx context.Context, sess *t
 			writeSSHChannelsBusy(w)
 			return
 		}
+		if agent != "agy" {
+			logNoScreenWarn(sess, pane, agent, "ssh_exec", tRead, err)
+		}
 		*outcome, *reason = "unknown", "no_screen"
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
-	}
-	screenRaw := res.Out
-	if agent == "agy" {
-		screenRaw, _ = s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
 	}
 	screen := string(screenRaw)
 	waiting, known := inInput(screen, text)
 	if agent == "codex" {
 		waiting, known = codexInInput(screen, text)
 	} else if agent == "agy" {
-		waiting, known = agyInInputWithCols(screen, text, s.agyPaneCols(sess, pane))
+		if paneCols < 12 {
+			paneCols = s.agyPaneCols(sess, pane)
+		}
+		waiting, known = agyInInputWithCols(screen, text, paneCols)
 		screen = panelSGR.ReplaceAllString(screen, "")
 	} else if agent == "devin" {
 		waiting, known = devinInInput(screen, text)
@@ -148,13 +163,26 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 			release()
 		}()
 	}()
-	scrCmd := convoScreenForSession(sess, pane, socket)
+	var screenRaw []byte
+	paneCols := 0
+	var err error
+	tRead := time.Now()
 	if agent == "agy" {
-		scrCmd = agyColorScreenForSession(sess, pane, socket)
-	} else if agent == "devin" {
-		scrCmd = devinColorScreenForSession(sess, pane, socket)
+		screenRaw, paneCols, _, err = s.readAgyColorScreenWithColsOpts(ctx, sess, pane, socket, agyReadScreenOpts{
+			Interactive: true,
+			AwaitSlot:   2 * time.Second,
+			MaxBytes:    256 << 10,
+			Release:     held.Done,
+		})
+	} else {
+		scrCmd := convoScreenForSession(sess, pane, socket)
+		if agent == "devin" {
+			scrCmd = devinColorScreenForSession(sess, pane, socket)
+		}
+		var res sshx.ExecResult
+		res, err = sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
+		screenRaw = res.Out
 	}
-	res, err := sshx.Exec(ctx, sess.Client(), scrCmd, 256<<10, sshx.ExecOptions{Release: held.Done, Interactive: true, AwaitSlot: 2 * time.Second})
 	if err != nil {
 		if isPaneMovedExit(err) {
 			*outcome, *reason = "refused", "pane_moved"
@@ -166,16 +194,19 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 			writeSSHChannelsBusy(w)
 			return
 		}
+		if agent != "agy" {
+			logNoScreenWarn(sess, pane, agent, "ssh_exec", tRead, err)
+		}
 		*outcome, *reason = "unknown", "no_screen"
 		writeError(w, http.StatusBadGateway, "no_screen", "the pane's screen could not be read")
 		return
 	}
 	whole := typedWhole
-	screenRaw := res.Out
 	var agyBoxDig string
 	if agent == "agy" {
-		screenRaw, _ = s.unwrapAndNoteAgyScreen(sess, pane, res.Out)
-		paneCols := s.agyPaneCols(sess, pane)
+		if paneCols < 12 {
+			paneCols = s.agyPaneCols(sess, pane)
+		}
 		info, boxed := agyBoxInspectWithCols(screenRaw, paneCols)
 		if !boxed || info.isSurvey || info.chevron != '>' || !info.complete || !info.hasVisibleDraft || info.digest == "" || !agyDraftMatchesExactWithCols(info.rawDraftLines, text, info.paneCols) {
 			*outcome, *reason = "refused", "not_in_input"
@@ -209,7 +240,7 @@ func (s *Server) sentEnter(w http.ResponseWriter, ctx context.Context, sess *ter
 		// Require the host-side input box digest right before pressing Enter to
 		// match the exact draft verified above, so edits or replacements after
 		// this check are refused on the host.
-		boxDigest, boxed := convo.DevinBoxDigest(res.Out)
+		boxDigest, boxed := convo.DevinBoxDigest(screenRaw)
 		if !boxed {
 			*outcome, *reason = "refused", "not_in_input"
 			writeJSON(w, http.StatusOK, map[string]any{"pressed": false})

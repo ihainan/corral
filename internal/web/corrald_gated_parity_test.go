@@ -25,6 +25,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ihainan/corral/internal/convo"
 	"github.com/ihainan/corral/internal/corrald/agent"
 	"github.com/ihainan/corral/internal/corrald/daemon"
 	"github.com/ihainan/corral/internal/corrald/gw"
@@ -1343,13 +1344,17 @@ func TestConvoGatedTmuxParityCodexOpenCodeAgy(t *testing.T) {
 		ag.setScreen(agyDraft, "")
 	}, "afree:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "3", nil, 0, "now", 17)
 
-	ag.assertParity("agy_amode_present_0", func() {
+	ag.assertParity("agy_amode_digest_present_0", func() {
 		ag.setScreen(agyEmpty, "")
-	}, "amode", ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"BTab"}, 0, "", 0)
+	}, "amode:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"BTab"}, 0, "", 0)
 
-	ag.assertParity("agy_amode_absent_9", func() {
+	ag.assertParity("agy_amode_digest_absent_9", func() {
 		ag.setScreen(agyAsk, "")
-	}, "amode", ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"BTab"}, 0, "", 9)
+	}, "amode:"+agyDig, ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"BTab"}, 0, "", 9)
+
+	ag.assertParity("agy_amode_bare_retired_4", func() {
+		ag.setScreen(agyEmpty, "")
+	}, "amode", ag.session, ag.paneID, ag.agentPID, ag.agentStart, agySID, "keys", []string{"BTab"}, 0, "", 4)
 
 	ag.setScreen(agyAsk, "")
 	_, agAskDig, _ := screenOf(ag.capture(false))
@@ -1978,6 +1983,13 @@ func TestConvoGatedHerdrParityAgyPhase1(t *testing.T) {
 					} else if simMode == "recover_colon" && len(keys) == 1 && keys[0] == "esc" && nextScr != "" {
 						screen = nextScr
 						nextScr = ""
+					} else if simMode == "trust_confirm" && len(keys) == 1 {
+						if keys[0] == "up" {
+							screen = strings.Replace(screen, "    Yes, I trust this folder\n  > No, exit", "  > Yes, I trust this folder\n    No, exit", 1)
+						} else if (keys[0] == "enter" || keys[0] == "esc") && nextScr != "" {
+							screen = nextScr
+							nextScr = ""
+						}
 					}
 					resp = map[string]any{"id": req.ID, "result": map[string]any{"ok": true}}
 				default:
@@ -2212,6 +2224,7 @@ while True:
 	dVim, _ := agyBoxDigestWithCols([]byte(vimVisScr), 48)
 	dBang, _ := agyBoxDigestWithCols([]byte(emptyBangScr), 48)
 	dColon, _ := agyBoxDigestWithCols([]byte(emptyColonScr), 48)
+	dFlippedBang, _ := agyBoxDigestWithCols([]byte(flippedBangScr), 48)
 
 	runPair("agy_clear_default_stage1_0", func() {
 		mu.Lock()
@@ -2318,13 +2331,13 @@ while True:
 	}
 	mu.Unlock()
 
-	// P0-5: amode refuses Enter (exit 11) when chevron is "!" (Bash mode),
+	// P0-5: amode:<digest> refuses Enter (exit 11) when chevron is "!" (Bash mode),
 	// while still allowing Shift+Tab mode cycling.
 	runPair("agy_amode_enter_refused_on_bang_11", func() {
 		mu.Lock()
 		screen, nextScr, simMode = flippedBangScr, "", ""
 		mu.Unlock()
-	}, "amode", "keys", []string{"enter"}, "", 11)
+	}, "amode:"+dFlippedBang, "keys", []string{"enter"}, "", 11)
 
 	// R1 P1 counterexample: literal non-grey "> ↑ 2 more lines\n  tail" digest MUST
 	// be rejected with exit 10 and 0 delete keys when screen transitions to SGR-90 grey inline fold.
@@ -2397,7 +2410,7 @@ while True:
 		mu.Lock()
 		screen, nextScr, simMode = flippedBangScr, "", ""
 		mu.Unlock()
-	}, "amode", "keys", []string{"shift+tab"}, "", 0)
+	}, "amode:"+dFlippedBang, "keys", []string{"shift+tab"}, "", 0)
 
 	// ProactiveFeedbackModel survey ("?" virtual box): afree:<surveyDigest> sends
 	// literal '0', verifies restored empty ">" box, then pastes and submits.
@@ -2419,191 +2432,121 @@ while True:
 		"",
 		"? for shortcuts   auto · Gemini Carbon · high",
 	}, "\n") + "\n"
-	dSurvey80, okS80 := agyBoxDigestWithCols([]byte(survey80Scr), 48)
-	dSurvey48, okS48 := agyBoxDigestWithCols([]byte(survey48Scr), 48)
-	if !okS80 || !okS48 || dSurvey80 != agySurveyBoxDigest || dSurvey48 != agySurveyBoxDigest {
-		t.Fatalf("survey digest mismatch: 80=(%q,%v) 48=(%q,%v) want=%q", dSurvey80, okS80, dSurvey48, okS48, agySurveyBoxDigest)
+	// Retired: agyBoxDigestWithCols MUST NOT emit a virtual '?' box for surveys.
+	if _, okS80 := agyBoxDigestWithCols([]byte(survey80Scr), 48); okS80 {
+		t.Fatalf("survey80Scr must not produce a virtual box digest")
+	}
+	if _, okS48 := agyBoxDigestWithCols([]byte(survey48Scr), 48); okS48 {
+		t.Fatalf("survey48Scr must not produce a virtual box digest")
 	}
 
-	runPair("agy_recover_survey_80col_0", func() {
+	// Ordinary afree:, amode:<digest>, and astop MUST refuse surveys with 0 keys on BOTH SSH and corrald!
+	assertZeroKeys := func(label string) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, r := range recorded {
+			if r.Method == "pane.send_text" || r.Method == "pane.send_keys" {
+				t.Fatalf("%s sent key/text %+v, want 0 keys sent", label, r)
+			}
+		}
+	}
+	runPair("agy_retired_afree_on_idle_survey_zero_keys_9", func() {
 		mu.Lock()
 		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
 		mu.Unlock()
-	}, "afree:"+dSurvey80, "5", nil, "hello", 0)
+	}, "afree:"+dEmpty, "5", nil, "hello", 9)
+	assertZeroKeys("afree on idle survey")
 
-	runPair("agy_recover_survey_48col_wrapped_0", func() {
+	runPair("agy_retired_bare_amode_bad_gate_4", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "noop"
+		mu.Unlock()
+	}, "amode", "keys", []string{"shift+tab"}, "", 4)
+	assertZeroKeys("bare amode")
+
+	runPair("agy_amode_digest_succeeds_on_matching_box_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = emptyScr, "", "noop"
+		mu.Unlock()
+	}, "amode:"+dEmpty, "keys", []string{"shift+tab"}, "", 0)
+
+	runPair("agy_amode_digest_refuses_survey_zero_keys_9", func() {
+		mu.Lock()
+		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
+		mu.Unlock()
+	}, "amode:"+dEmpty, "keys", []string{"shift+tab"}, "", 9)
+	assertZeroKeys("amode:<digest> on survey")
+
+	runPair("agy_astop_refuses_idle_survey_zero_keys_10", func() {
+		mu.Lock()
+		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
+		mu.Unlock()
+	}, "astop", "keys", []string{"esc"}, "", 10)
+	assertZeroKeys("astop on idle survey")
+
+	// Explicit asurvey:<16-hex> dismisses BOTH idle survey and esc-to-cancel survey with single '0' across SSH and corrald!
+	survey80Dig16 := agyScreenDigest16([]byte(survey80Scr))
+	runPair("agy_asurvey_80col_explicit_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
+		mu.Unlock()
+	}, "asurvey:"+survey80Dig16, "keys", []string{"0"}, "", 0)
+
+	survey48Dig16 := agyScreenDigest16([]byte(survey48Scr))
+	runPair("agy_asurvey_48col_explicit_0", func() {
 		mu.Lock()
 		screen, nextScr, simMode = survey48Scr, emptyScr, "recover_survey"
 		mu.Unlock()
-	}, "afree:"+dSurvey48, "5", nil, "hello", 0)
+	}, "asurvey:"+survey48Dig16, "keys", []string{"0"}, "", 0)
 
-	// Fail closed with exit 5 if pressing '0' fails to dismiss the survey (or restores a non-empty draft).
-	runPair("agy_recover_survey_stuck_fail_5", func() {
+	// Reject rating keys '1'/'2'/'3' on asurvey: (exit 4, 0 keys).
+	runPair("agy_asurvey_rejects_rating_key_1", func() {
+		mu.Lock()
+		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
+		mu.Unlock()
+	}, "asurvey:"+survey80Dig16, "keys", []string{"1"}, "", 4)
+	assertZeroKeys("asurvey rating 1")
+
+	// Fail closed with exit 5 if pressing '0' fails to dismiss the survey.
+	runPair("agy_asurvey_stuck_fail_5", func() {
 		mu.Lock()
 		screen, nextScr, simMode = survey80Scr, "", "recover_survey"
 		mu.Unlock()
-	}, "afree:"+dSurvey80, "5", nil, "hello", 5)
+	}, "asurvey:"+survey80Dig16, "keys", []string{"0"}, "", 5)
 
-	runPair("agy_recover_survey_restored_nonempty_fail_5", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey80Scr, draftScr, "recover_survey"
-		mu.Unlock()
-	}, "afree:"+dSurvey80, "5", nil, "hello", 5)
-
-	// amode with shift+tab auto-skips the survey with '0' then cycles mode; Enter still refuses with exit 11.
-	runPair("agy_amode_shift_tab_recovers_survey_0", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "amode", "keys", []string{"shift+tab"}, "", 0)
-
-	runPair("agy_amode_enter_refused_on_survey_11", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey80Scr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "amode", "keys", []string{"enter"}, "", 11)
-
-	// Assistant reply ending with a numbered list directly above a real survey MUST still
-	// detect the survey and recover cleanly across both convoGated and corrald.
-	surveyAfterNumberedListScr := strings.Join([]string{
-		"● Done. Summary:",
-		"1. Update docs",
-		"2. Add tests",
-		"",
-		"How's the CLI experience so far? Help us improve:",
-		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
-		"",
-		"? for shortcuts           auto · Gemini Carbon · high",
-	}, "\n") + "\n"
-	if dNum, okNum := agyBoxDigestWithCols([]byte(surveyAfterNumberedListScr), 48); !okNum || dNum != agySurveyBoxDigest {
-		t.Fatalf("surveyAfterNumberedListScr digest = (%q, %v), want %q", dNum, okNum, agySurveyBoxDigest)
-	}
-	runPair("agy_recover_survey_after_numbered_list_0", func() {
-		mu.Lock()
-		screen, nextScr, simMode = surveyAfterNumberedListScr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "afree:"+agySurveyBoxDigest, "5", nil, "hello", 0)
-
-	// 48-col PTY hard wrap splits column 49 (':') onto its own line; 32-col narrow wrap
-	// splits across 4 lines directly below an assistant numbered list item.
-	survey48PTYHardWrapScr := strings.Join([]string{
-		"  SURVEY_ANCHOR_READY_9921",
-		"",
-		"How's the CLI experience so far? Help us improve",
-		":",
-		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
-		"",
-		"? for shortcuts   auto · Gemini Carbon · high",
-	}, "\n") + "\n"
-	if d48Hard, ok48Hard := agyBoxDigestWithCols([]byte(survey48PTYHardWrapScr), 48); !ok48Hard || d48Hard != agySurveyBoxDigest {
-		t.Fatalf("survey48PTYHardWrapScr digest = (%q, %v), want %q", d48Hard, ok48Hard, agySurveyBoxDigest)
-	}
-	runPair("agy_recover_survey_48col_pty_hard_wrap_0", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey48PTYHardWrapScr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "afree:"+agySurveyBoxDigest, "5", nil, "hello", 0)
-
-	survey32NarrowScr := strings.Join([]string{
-		"● Done. Summary:",
-		"  1. First item",
-		"How's the CLI experience so",
-		"far? Help us improve:",
-		"[1] Good  [2] Fine  [3] Bad",
-		"[0] Skip",
-		"",
-		"? for shortcuts   auto · Gemini Carbon · high",
-	}, "\n") + "\n"
-	if d32, ok32 := agyBoxDigestWithCols([]byte(survey32NarrowScr), 32); !ok32 || d32 != agySurveyBoxDigest {
-		t.Fatalf("survey32NarrowScr digest = (%q, %v), want %q", d32, ok32, agySurveyBoxDigest)
-	}
-	runPair("agy_recover_survey_32col_narrow_numbered_list_0", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey32NarrowScr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "afree:"+agySurveyBoxDigest, "5", nil, "hello", 0)
-
-	// 47-col narrow status bar cases: space-separated "accept edits" with wrapped
-	// "· high" effort line, "? for shortcuts" omitted, and idle agent-badge footer.
-	survey47WrappedAcceptEditsScr := strings.Join([]string{
-		"● Done.",
-		"",
-		"How's the CLI experience so far? Help us",
-		"improve:",
-		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
-		"",
-		"? for shortcuts   accept edits · Gemini Carbon",
-		"· high",
-	}, "\n") + "\n"
-	if d47Wrap, ok47Wrap := agyBoxDigestWithCols([]byte(survey47WrappedAcceptEditsScr), 47); !ok47Wrap || d47Wrap != agySurveyBoxDigest {
-		t.Fatalf("survey47WrappedAcceptEditsScr digest = (%q, %v), want %q", d47Wrap, ok47Wrap, agySurveyBoxDigest)
-	}
-	runPair("agy_recover_survey_47col_wrapped_accept_edits_0", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey47WrappedAcceptEditsScr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "afree:"+agySurveyBoxDigest, "5", nil, "hello", 0)
-
-	survey47NarrowAcceptEditsScr := strings.Join([]string{
-		"● Done.",
-		"",
-		"How's the CLI experience so far? Help us",
-		"improve:",
-		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
-		"",
-		"   accept edits · Gemini Carbon · high",
-	}, "\n") + "\n"
-	if d47Narrow, ok47Narrow := agyBoxDigestWithCols([]byte(survey47NarrowAcceptEditsScr), 47); !ok47Narrow || d47Narrow != agySurveyBoxDigest {
-		t.Fatalf("survey47NarrowAcceptEditsScr digest = (%q, %v), want %q", d47Narrow, ok47Narrow, agySurveyBoxDigest)
-	}
-	runPair("agy_recover_survey_47col_narrow_accept_edits_0", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey47NarrowAcceptEditsScr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "afree:"+agySurveyBoxDigest, "5", nil, "hello", 0)
-
-	survey47NarrowAgentBadgeScr := strings.Join([]string{
-		"● Done.",
-		"",
-		"How's the CLI experience so far? Help us",
-		"improve:",
-		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
-		"",
-		"   ⚑ 1 needs you · alt+[ agents",
-	}, "\n") + "\n"
-	if d47Badge, ok47Badge := agyBoxDigestWithCols([]byte(survey47NarrowAgentBadgeScr), 47); !ok47Badge || d47Badge != agySurveyBoxDigest {
-		t.Fatalf("survey47NarrowAgentBadgeScr digest = (%q, %v), want %q", d47Badge, ok47Badge, agySurveyBoxDigest)
-	}
-	runPair("agy_recover_survey_47col_narrow_agent_badge_0", func() {
-		mu.Lock()
-		screen, nextScr, simMode = survey47NarrowAgentBadgeScr, emptyScr, "recover_survey"
-		mu.Unlock()
-	}, "afree:"+agySurveyBoxDigest, "5", nil, "hello", 0)
-
-	// Busy "esc to cancel" line with agent badge MUST still be rejected with exit 9 and 0 keys sent.
+	// Busy "esc to cancel" + agent badge survey: afree/amode/astop refuse with 0 keys,
+	// while explicit asurvey:<16-hex> dismisses with single '0'!
 	runningAgentBadgeSurveyScr := strings.Join([]string{
 		"● Running command...",
+		"",
 		"How's the CLI experience so far? Help us improve:",
 		"[1] Good  [2] Fine  [3] Bad  [0] Skip",
 		"",
 		"esc to cancel      ⚑ 1 needs you · alt+[ agents",
 	}, "\n") + "\n"
-	runPair("agy_busy_esc_to_cancel_agent_badge_zero_keys_9", func() {
+	runPair("agy_busy_survey_afree_zero_keys_9", func() {
 		mu.Lock()
 		screen, nextScr, simMode = runningAgentBadgeSurveyScr, emptyScr, "recover_survey"
 		mu.Unlock()
-	}, "afree:"+agySurveyBoxDigest, "5", nil, "hello", 9)
-	mu.Lock()
-	for _, r := range recorded {
-		if r.Method == "pane.send_text" || r.Method == "pane.send_keys" {
-			mu.Unlock()
-			t.Fatalf("busy esc to cancel with agent badge sent key/text %+v, want 0 keys sent", r)
-		}
-	}
-	mu.Unlock()
+	}, "afree:"+dEmpty, "5", nil, "hello", 9)
+	assertZeroKeys("afree on busy survey")
 
-	// Subagent view quoting survey text MUST NOT match as a survey: both convoGated and
-	// corrald MUST refuse with exit 9 and send 0 keys (NEVER send '0' and fail with exit 5).
+	runPair("agy_busy_survey_astop_zero_keys_10", func() {
+		mu.Lock()
+		screen, nextScr, simMode = runningAgentBadgeSurveyScr, emptyScr, "recover_survey"
+		mu.Unlock()
+	}, "astop", "keys", []string{"esc"}, "", 10)
+	assertZeroKeys("astop on busy survey")
+
+	busySurveyDig16 := agyScreenDigest16([]byte(runningAgentBadgeSurveyScr))
+	runPair("agy_busy_survey_asurvey_explicit_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = runningAgentBadgeSurveyScr, emptyScr, "recover_survey"
+		mu.Unlock()
+	}, "asurvey:"+busySurveyDig16, "keys", []string{"0"}, "", 0)
+
+	// Subagent view quoting survey text MUST NOT match as a survey on ANY gate (0 keys).
 	subagentSurveyQuoteScr := strings.Join([]string{
 		"Viewing subagent (research-1)",
 		"● Example:",
@@ -2611,29 +2554,97 @@ while True:
 		"  [1] Good  [2] Fine  [3] Bad  [0] Skip",
 		"esc to return · ctrl+o",
 	}, "\n") + "\n"
+	subQuoteDig16 := agyScreenDigest16([]byte(subagentSurveyQuoteScr))
 	for _, tc := range []struct {
-		name    string
-		gate    string
-		lenSpec string
-		keys    []string
-		text    string
+		name     string
+		gate     string
+		lenSpec  string
+		keys     []string
+		text     string
+		wantExit int
 	}{
-		{"afree_subagent_quoting_survey_zero_keys_9", "afree:" + agySurveyBoxDigest, "5", nil, "hello"},
-		{"amode_subagent_quoting_survey_zero_keys_9", "amode", "keys", []string{"shift+tab"}, ""},
+		{"afree_subagent_quoting_survey_zero_keys_9", "afree:" + dEmpty, "5", nil, "hello", 9},
+		{"amode_subagent_quoting_survey_zero_keys_9", "amode:" + dEmpty, "keys", []string{"shift+tab"}, "", 9},
+		{"asurvey_subagent_quoting_survey_zero_keys_10", "asurvey:" + subQuoteDig16, "keys", []string{"0"}, "", 10},
 	} {
 		runPair(tc.name, func() {
 			mu.Lock()
 			screen, nextScr, simMode = subagentSurveyQuoteScr, emptyScr, "recover_survey"
 			mu.Unlock()
-		}, tc.gate, tc.lenSpec, tc.keys, tc.text, 9)
+		}, tc.gate, tc.lenSpec, tc.keys, tc.text, tc.wantExit)
+		assertZeroKeys(tc.name)
+	}
+
+	// WorkspaceTrustModel atrust:<16-hex>:<trust|exit> SSH & corrald parity!
+	trustScr0 := strings.Join([]string{
+		"Accessing workspace: /workspace/demo",
+		"",
+		"Do you trust the contents of this project?",
+		"",
+		"  > Yes, I trust this folder",
+		"    No, exit",
+		"",
+		"↑/↓ Navigate · enter Confirm",
+	}, "\n") + "\n"
+	trustScr1 := strings.Join([]string{
+		"Accessing workspace: /workspace/demo",
+		"",
+		"Do you trust the contents of this project?",
+		"",
+		"    Yes, I trust this folder",
+		"  > No, exit",
+		"",
+		"↑/↓ Navigate · enter Confirm",
+	}, "\n") + "\n"
+	trustInfo, okTrust := convo.ParseAgyWorkspaceTrust(trustScr0)
+	if !okTrust {
+		t.Fatal("expected ParseAgyWorkspaceTrust on trustScr0")
+	}
+	runPair("agy_atrust_wrong_digest_10", func() {
 		mu.Lock()
-		for _, r := range recorded {
-			if r.Method == "pane.send_text" || r.Method == "pane.send_keys" {
-				mu.Unlock()
-				t.Fatalf("%s sent key/text %+v on subagent view quoting survey, want 0 keys sent", tc.name, r)
-			}
-		}
+		screen, nextScr, simMode = trustScr0, emptyScr, "noop"
 		mu.Unlock()
+	}, "atrust:0000000000000000:trust", "keys", []string{}, "", 10)
+	assertZeroKeys("atrust wrong digest")
+
+	runPair("agy_atrust_sel0_trust_enter_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = trustScr0, emptyScr, "trust_confirm"
+		mu.Unlock()
+	}, "atrust:"+trustInfo.Digest+":trust", "keys", []string{}, "", 0)
+
+	runPair("agy_atrust_sel1_trust_up_then_enter_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = trustScr1, emptyScr, "trust_confirm"
+		mu.Unlock()
+	}, "atrust:"+trustInfo.Digest+":trust", "keys", []string{}, "", 0)
+
+	runPair("agy_atrust_exit_esc_0", func() {
+		mu.Lock()
+		screen, nextScr, simMode = trustScr0, emptyScr, "trust_confirm"
+		mu.Unlock()
+	}, "atrust:"+trustInfo.Digest+":exit", "keys", []string{}, "", 0)
+
+	// subagentApprovalCard MUST be rejected with exit 9 and 0 keys across look, look:<digest>, aescp:<16-hex>, astop on BOTH SSH and corrald!
+	subApprScr := "Subagent Researcher wants to run shell command\n  rm -rf /tmp/x\n↑/↓ navigate · 1-3 select · enter confirm · esc deny\n"
+	subApprLook64 := lookDigest([]byte(subApprScr))
+	subApprDig16 := agyScreenDigest16([]byte(subApprScr))
+	for _, tc := range []struct {
+		name string
+		gate string
+		keys []string
+	}{
+		{"subagent_appr_look_zero_keys_9", "look", []string{"1"}},
+		{"subagent_appr_look_digest_enter_zero_keys_9", "look:" + subApprLook64, []string{"enter"}},
+		{"subagent_appr_aescp16_zero_keys_9", "aescp:" + subApprDig16, []string{"esc"}},
+		{"subagent_appr_astop_zero_keys_9", "astop", []string{"esc"}},
+	} {
+		runPair(tc.name, func() {
+			mu.Lock()
+			screen, nextScr, simMode = subApprScr, "", "noop"
+			mu.Unlock()
+		}, tc.gate, "keys", tc.keys, "", 9)
+		assertZeroKeys(tc.name)
 	}
 }
 
