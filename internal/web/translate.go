@@ -406,24 +406,17 @@ func indexFoldASCII(s, substr string) int {
 	return -1
 }
 
-func extractSummaryAfterThink(raw string) (string, bool) {
-	cur := strings.TrimSpace(raw)
-	if cur == "" {
-		return "", false
-	}
+func stripLeadingThinkBlocks(s string) (after string, unclosed bool) {
+	cur := strings.TrimSpace(s)
 	for hasPrefixFoldASCII(cur, "<think>") {
 		end := indexFoldASCII(cur, "</think>")
 		if end < 0 {
 			// Unclosed <think> block (e.g. truncated reasoning with no final summary).
-			return "", false
+			return "", true
 		}
 		cur = strings.TrimSpace(cur[end+len("</think>"):])
-		if cur == "" {
-			// Pure <think>...</think> output with no summary text after it.
-			return "", false
-		}
 	}
-	return cur, true
+	return cur, false
 }
 
 func stripLeadingListMarker(line string) string {
@@ -567,11 +560,24 @@ func stripBystanderSubject(s, targetLang string) string {
 }
 
 func cleanThoughtSummary(raw, targetLang string) (string, bool) {
-	s, ok := extractSummaryAfterThink(raw)
-	if !ok {
+	s := strings.TrimSpace(raw)
+	if s == "" {
 		return "", false
 	}
-	s = stripOuterMatchingQuotes(s)
+	for {
+		prev := s
+		s = stripOuterMatchingQuotes(s)
+		if hasPrefixFoldASCII(s, "<think>") {
+			var unclosed bool
+			s, unclosed = stripLeadingThinkBlocks(s)
+			if unclosed || s == "" {
+				return "", false
+			}
+		}
+		if s == prev {
+			break
+		}
+	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 
@@ -579,7 +585,23 @@ func cleanThoughtSummary(raw, targetLang string) (string, bool) {
 	lines := make([]string, 0, len(rawLines))
 	for _, ln := range rawLines {
 		cleaned := stripLeadingListMarker(ln)
-		cleaned = stripOuterMatchingQuotes(cleaned)
+		for {
+			prev := cleaned
+			cleaned = stripOuterMatchingQuotes(cleaned)
+			if hasPrefixFoldASCII(cleaned, "<think>") {
+				var unclosed bool
+				cleaned, unclosed = stripLeadingThinkBlocks(cleaned)
+				if unclosed {
+					return "", false
+				}
+				if cleaned == "" {
+					break
+				}
+			}
+			if cleaned == prev {
+				break
+			}
+		}
 		if cleaned == "" {
 			continue
 		}
