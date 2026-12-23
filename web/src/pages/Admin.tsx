@@ -23,6 +23,7 @@ import { AdminSystemSettingsPage, SYSCONF_SAVED_EVENT } from './AdminSystemSetti
 import { adminEndSessionToastKey } from '../terminal/endSessionPolicy'
 import { MuxIcon } from '../terminal/muxIcons'
 import { sessionMuxKind } from '../terminal/sessionName'
+import { setScopedLocationTitle } from '../terminal/agents'
 
 export { AdminUserDetailPage, AdminSystemSettingsPage }
 
@@ -359,6 +360,18 @@ export function AdminUsersPage() {
   const [q, setQ] = useState('')
   const [only, setOnly] = useState<UserFilter>('all')
   const [activeTab, setActiveTab] = useState<AdminUsersTab>(initialAdminUsersTab)
+  const usersTabTitle =
+    activeTab === 'sessions'
+      ? t('admin.tabs.sessions')
+      : activeTab === 'invites'
+        ? t('admin.tabs.invites')
+        : activeTab === 'tokens'
+          ? t('admin.tabs.tokens')
+          : t('admin.users')
+  useEffect(() => {
+    setScopedLocationTitle('admin', usersTabTitle)
+  }, [usersTabTitle])
+  useEffect(() => () => setScopedLocationTitle('admin', null), [])
   const [usersVisible, setUsersVisible] = useState(USERS_PAGE_SIZE)
   useEffect(() => {
     setUsersVisible(USERS_PAGE_SIZE)
@@ -2235,6 +2248,16 @@ function formatRefusalSize(r: ReplyRefusalRecord): string {
 export function AdminAuditPage() {
   const toast = useToast()
   const [auditTab, setAuditTab] = useState<AdminAuditTab>(initialAdminAuditTab)
+  const auditTabTitle =
+    auditTab === 'refusals'
+      ? t('admin.auditTabRefusals')
+      : auditTab === 'fallbacks'
+        ? t('admin.auditTabFallbacks')
+        : t('admin.audit')
+  useEffect(() => {
+    setScopedLocationTitle('admin', auditTabTitle)
+  }, [auditTabTitle])
+  useEffect(() => () => setScopedLocationTitle('admin', null), [])
   const lastUrlTabRef = useRef<AdminAuditTab>(initialAdminAuditTab())
   const switchAuditTab = (next: AdminAuditTab) => {
     setAuditTab(next)

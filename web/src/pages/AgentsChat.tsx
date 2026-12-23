@@ -78,7 +78,7 @@ import { questionText, waitKindLabel } from '../terminal/askText'
 import { dedupeRowSubtitle, fallbackAgentTitle, resolveTmuxRowLabels, tmuxRowTitle, tmuxSessionGroupKey, tmuxSingleSubtitle, tmuxWaitingNow, tmuxWaitTextFromScreen, type TmuxLabelInput, type TmuxWaitFormatter } from '../terminal/tmuxRow'
 import { composerUnboundCopyKey } from '../terminal/convoLocateState'
 import { BEGUN_REFRESH_MAX_MS, isBegunRefreshActive, resolveComposerBlockState, type BegunRefreshState } from '../terminal/composerBlockState'
-import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
+import { ackBg, answeredHerdr, expectSession, herdrRowGen, isExitedAgentsEnabled, isExitedAgentsLoading, isExitedAgentsSettled, noteCachedHosts, paneWaits, isAgy, isCodex, isDevin, isOpenCode, isPi, listAgents, matchQuery, paneName, readCachedHosts, readPersistedAgentTitle, readSessionsNow, readsLog, refreshExitedAgents, setScopedLocationTitle, useRunningSessions, type AgentRow, type AgentStatus } from '../terminal/agents'
 import { buildStatusFilterChips, isUnseenDoneRow, isWaitingForUserRow, normalizeProjectPath, reorderPinned, rowFailedOf, rowMatchesQuery, rowTasks, visibleNestedChildKeys, type PhoneStatusFilter, type RowCmds, type RowTask } from '../terminal/agentOrder'
 import { applyActivePaneLiveStatus, canMarkConvoSeen, convoLastUserMs, countBgWork, formatBgRunningNote, keepTmuxBg, liveRowCmds, OPTIMISTIC_RENAME_TTL_MS, readTmuxBg, reconcileAgentStatus, resolveAgentBgTasks, resolveAgentDisplayStatus, resolveHerdrKeptOverlay, resolveIdleExpandedScope, shouldUseLiveTabMark, type ActivePaneLiveStatus, type AgentStatusMark, type LiveTabMark, type TmuxBgCacheEntry } from '../terminal/sideState'
 import { getCachedWorktreeForDir, getWorktreeCacheVersion, recordAgentWorktreesFromSessions, subscribeWorktreeCache } from '../terminal/worktreeCache'
@@ -2106,14 +2106,19 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
     if (!active || !hasNeedsAgent) return
     void offerAlerts(
       (ask) =>
-        toast(t('push.offer'), false, {
-          label: t('push.offerAction'),
-          run: () =>
-            void ask()
-              .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
-              .catch(() => toast(t('push.failed'), true)),
-        }),
-      () => toast(t('push.needsHomeScreen')),
+        toast(
+          t('push.offer'),
+          false,
+          {
+            label: t('push.offerAction'),
+            run: () =>
+              void ask()
+                .then((st) => toast(st === 'on' ? t('push.offerOn') : st === 'denied' ? t('push.denied') : t('push.offerLater'), st === 'denied'))
+                .catch(() => toast(t('push.failed'), true)),
+          },
+          { background: true },
+        ),
+      () => toast(t('push.needsHomeScreen'), false, undefined, { background: true }),
     )
   }, [active, hasNeedsAgent, toast])
   // Surface quick-approval failure reason passed back from the service worker (?answer_err=... or answer_err message).
@@ -2618,6 +2623,34 @@ export function AgentsChat({ bar, active = true, onHead }: { bar?: ReactNode; ac
   const sidebarOwnerGroupId = visibleGroups.find((g) => !!groupEntries.get(g.id))?.id ?? null
   const focusedEntry = groupEntries.get(focusedGroup.id)
   const currentConvoDir = (focusedEntry ?? cur)?.row?.a.cwd || undefined
+  const focusedFrontTab = focusedGroup.tabs.find((x) => x.id === focusedGroup.front)
+  const focusedWindowTitle = (() => {
+    if (stack && screen === 'list') return null
+    if (focusedFrontTab) {
+      return tabViewById.get(focusedFrontTab.id)?.title || focusedFrontTab.title || null
+    }
+    if (focusedEntry?.row) {
+      const r = focusedEntry.row
+      const hostShort = focusedEntry.s.meta?.t === 'tmux' ? focusedEntry.s.meta.host_short : undefined
+      const named =
+        ((isCodex(r.a.agent) || isAgy(r.a.agent)) && r.a.thread_title) ||
+        paneName(r.a, hostShort) ||
+        readPersistedAgentTitle(r.a.session) ||
+        ''
+      return focusedEntry.s.persistence === 'tmux'
+        ? tmuxRowTitle({ sessionTitle: named, cwd: r.a.cwd, agent: r.a.agent })
+        : labelOf(focusedEntry, named || fallbackAgentTitle(r.a.cwd, r.a.agent) || r.a.agent, hostCount(entries), !!named).title
+    }
+    if (focusedEntry) {
+      return `${focusedEntry.s.host_name} · ${sessionWhich(focusedEntry.s, sessions ?? [])}`
+    }
+    return null
+  })()
+  useEffect(() => {
+    if (!active) return
+    setScopedLocationTitle('agents', focusedWindowTitle)
+  }, [active, focusedWindowTitle])
+  useEffect(() => () => setScopedLocationTitle('agents', null), [])
 
   // Resizable splitter drag state for 2-group split layout (CSS Grid --split-pct).
   const groupsEl = useRef<HTMLDivElement>(null)

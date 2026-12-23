@@ -11,7 +11,7 @@ import { sessionMuxKind, sessionOptionLabel, sessionWhich } from '../terminal/se
 import { MuxIcon } from '../terminal/muxIcons'
 import { matchesRenamedTmuxSession, renameOrderEntries, SESSION_RENAMED_EVENT, type SessionRenamedPayload } from '../terminal/sessionRenamePolicy'
 import { RenameSessionDialog } from '../terminal/RenameSessionDialog'
-import { currentSessionsReqSeq, isExplicitlyClosedSession, markRead, readSessionsNow, sessionAgents, useSessionsFeed, useWaitingCount, type SessionsFeedSnapshot } from '../terminal/agents'
+import { currentSessionsReqSeq, isExplicitlyClosedSession, markRead, readSessionsNow, sessionAgents, setScopedLocationTitle, useSessionsFeed, useWaitingCount, type SessionsFeedSnapshot } from '../terminal/agents'
 import { usefulSessionTitle } from '../terminal/tmuxRow'
 import { formatList, joinClause, relTime, t } from '../i18n'
 import { local, onClearUserStorage } from '../storage'
@@ -573,6 +573,15 @@ export function TerminalTabs({ current }: { current: string }) {
   // (Read when it happens: the confirmation holds an older copy of this.)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
+  const activeTermSession = termId ? tabs.find((s) => s.id === termId) ?? null : null
+  const activeTerminalTitle = activeTermSession?.host_name
+    ? `${activeTermSession.host_name} · ${sessionWhich(activeTermSession, tabs)}`
+    : null
+  useEffect(() => {
+    if (agents) return
+    setScopedLocationTitle('terminal', activeTerminalTitle)
+  }, [agents, activeTerminalTitle])
+  useEffect(() => () => setScopedLocationTitle('terminal', null), [])
   const currentRef = useRef(current)
   currentRef.current = current
   const endTab = (id: string, snapTabs?: SessionInfo[]) => {

@@ -35,6 +35,17 @@ const POLL_MS = 60_000
 export const SEEN_RETRY_BACKOFF_MS = [500, 1500, 4000, 10_000, 20_000] as const
 export const MAX_SEEN_ATTEMPTS_PER_NOTICE = SEEN_RETRY_BACKOFF_MS.length + 1
 export const CORRALD_NOTICES_CHANNEL = 'corral.corrald-notices'
+export const CORRALD_CHANGELOG_OPENED_EVENT = 'corral.corraldChangelogOpened'
+
+export interface CorraldChangelogOpenedDetail {
+  hostId?: number
+  version?: string
+}
+
+export function notifyCorraldChangelogOpened(detail?: CorraldChangelogOpenedDetail): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent<CorraldChangelogOpenedDetail>(CORRALD_CHANGELOG_OPENED_EVENT, { detail: detail ?? {} }))
+}
 
 export interface SeenRetryEntry {
   attempts: number
@@ -458,6 +469,52 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     [resetNoticesState],
   )
 
+  const dismissSuccessToastsForChangelog = useCallback(
+    (detail?: CorraldChangelogOpenedDetail & { qKey?: number }) => {
+      const targetKey = detail?.qKey
+      const hostId = detail?.hostId
+      const version = detail?.version?.trim() || ''
+      const matchesEntry = (key: number, entry: { kind: 'success' | 'failure'; notices: CorraldUpdateNotice[] }) => {
+        if (targetKey !== undefined && key === targetKey) return true
+        if (entry.kind !== 'success') return false
+        if (hostId !== undefined && entry.notices.some((n) => n.host_id === hostId)) return true
+        if (version && entry.notices.some((n) => n.new_version === version)) return true
+        return targetKey === undefined && hostId === undefined && !version
+      }
+      const markMatchedSeen = (notices: readonly CorraldUpdateNotice[]) => {
+        const reqUser = latestUserIdRef.current
+        const ids = notices
+          .filter((n) => typeof n.id === 'number' && !confirmedSeenIdsRef.current.has(n.id))
+          .map((n) => n.id)
+        if (!ids.length) return
+        for (const id of ids) shownStandardIdsRef.current.add(id)
+        if (reqUser) broadcastSeen(reqUser, ids)
+        scheduleMarkSeen(ids, { markDisplayed: true })
+      }
+      for (const [k, entry] of [...shownToastsRef.current.entries()]) {
+        if (!matchesEntry(k, entry)) continue
+        shownToastsRef.current.delete(k)
+        entry.dismiss()
+        markMatchedSeen(entry.notices)
+      }
+      for (const [k, entry] of [...queuedToastsRef.current.entries()]) {
+        if (!matchesEntry(k, entry)) continue
+        queuedToastsRef.current.delete(k)
+        entry.dismiss()
+        markMatchedSeen(entry.notices)
+      }
+    },
+    [broadcastSeen, scheduleMarkSeen],
+  )
+
+  const openCorraldChangelog = useCallback(
+    (version: string, qKey?: number) => {
+      dismissSuccessToastsForChangelog({ version, qKey })
+      setChangelogVersion(version)
+    },
+    [dismissSuccessToastsForChangelog],
+  )
+
   const buildSuccessToastNotice = useCallback(
     (
       reqUser: number,
@@ -476,7 +533,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
         body,
         action: {
           label: t('corrald.changelogLink'),
-          run: () => setChangelogVersion(ver),
+          run: () => openCorraldChangelog(ver, qKey),
         },
         onShown: () => {
           const entry = queuedToastsRef.current.get(qKey)
@@ -499,7 +556,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
         },
       }
     },
-    [broadcastSeen, scheduleMarkSeen],
+    [broadcastSeen, openCorraldChangelog, scheduleMarkSeen],
   )
 
   const buildFailureToastNotice = useCallback(
@@ -807,6 +864,10 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     }
 
     const onRefresh = () => void check(true)
+    const onChangelogOpened = (e: Event) => {
+      const detail = (e as CustomEvent<CorraldChangelogOpenedDetail | undefined>).detail
+      dismissSuccessToastsForChangelog(detail)
+    }
     const onVis = () => {
       if (document.visibilityState === 'hidden') {
         // Drop any queued standard notices that have not yet been displayed so
@@ -833,10 +894,12 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
     }, POLL_MS)
 
     window.addEventListener(CORRALD_NOTICES_EVENT, onRefresh)
+    window.addEventListener(CORRALD_CHANGELOG_OPENED_EVENT, onChangelogOpened)
     document.addEventListener('visibilitychange', onVis)
     return () => {
       window.clearInterval(timer)
       window.removeEventListener(CORRALD_NOTICES_EVENT, onRefresh)
+      window.removeEventListener(CORRALD_CHANGELOG_OPENED_EVENT, onChangelogOpened)
       document.removeEventListener('visibilitychange', onVis)
       activeControllerRef.current?.abort()
       activeControllerRef.current = null
@@ -847,7 +910,7 @@ export function CorraldUpdateNotices({ userId }: { userId?: number }) {
         // ignore
       }
     }
-  }, [userId, check, buildFailureToastNotice, buildSuccessToastNotice, effectiveConfirmedFor, enqueueFailureNotice, enqueueSuccessNotice, syncSeenRetryTimer])
+  }, [userId, check, buildFailureToastNotice, buildSuccessToastNotice, dismissSuccessToastsForChangelog, effectiveConfirmedFor, enqueueFailureNotice, enqueueSuccessNotice, syncSeenRetryTimer])
 
   const visibleScopeChanges = filterVisibleScopeChanges(scopeChanges, dismissedScopeMap)
   const consentBanner = collapsePendingScopeChanges(visibleScopeChanges)
