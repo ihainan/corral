@@ -19,6 +19,7 @@ const termCss = readFileSync(join(webDir, 'src/styles/terminal.css'), 'utf8')
 const convoPerfSrc = readFileSync(join(webDir, 'src/terminal/convoPerf.ts'), 'utf8')
 const agentsChatSrc = readFileSync(join(webDir, 'src/pages/AgentsChat.tsx'), 'utf8')
 const convoSrc = readFileSync(join(webDir, 'src/terminal/Conversation.tsx'), 'utf8')
+const uiSrc = readFileSync(join(webDir, 'src/components/ui.tsx'), 'utf8')
 
 function transpileEsm(src) {
   return ts.transpileModule(src, {
@@ -92,6 +93,11 @@ async function runUnitChecks() {
     convoSrc,
     /const onScroll = \(\) => \{\s*clearBottomCollapseTimer\(\)\s*if \(el\.clientHeight <= 0\) return/,
     'Conversation.tsx onScroll() must bail out when el.clientHeight <= 0',
+  )
+  assert.match(
+    uiSrc,
+    /const focusedPane = termRoot\.querySelector<HTMLElement>\('\.agent-pane-view\.is-focused'\)[\s\S]*?focusedPane\.querySelector<HTMLElement>\('\.convo-dock \.composer-input'\)/,
+    'ui.tsx restoreFocus() must scope fallback focus to .agent-pane-view.is-focused / .agent-group-bar.is-focused first',
   )
 
   const { orderDrawnSlotEntries, reconcileDrawnViewPool } = await import(toDataUrl(transpileEsm(convoPerfSrc)))
@@ -386,15 +392,17 @@ function openCdpSocket(wsUrl) {
 async function buildReactHarnessBundle() {
   const virtualId = join(webDir, '__split_scroll_harness__.js')
   const convoPerfPath = JSON.stringify(join(webDir, 'src/terminal/convoPerf.ts'))
+  const uiPath = JSON.stringify(join(webDir, 'src/components/ui.tsx'))
   const harnessSource = `
 import React, { Activity, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { orderDrawnSlotEntries } from ${convoPerfPath}
+import { restoreFocus } from ${uiPath}
 
 const ITEMS = Array.from({ length: 120 }, (_, i) => i + 1)
 
-function PaneConvo({ slotId, label, tracker }) {
+function PaneConvo({ slotId, label, disabledComposer, tracker }) {
   const scrollRef = useRef(null)
   const stuckRef = useRef(true)
   const [away, setAway] = useState(false)
@@ -489,12 +497,26 @@ function PaneConvo({ slotId, label, tracker }) {
             )
           : null,
       ),
+      React.createElement(
+        'div',
+        { className: 'convo-dock', style: { flex: 'none', padding: '6px 12px', display: 'flex', gap: '8px', alignItems: 'center' } },
+        React.createElement('textarea', {
+          className: 'composer-input',
+          'data-composer-id': slotId,
+          disabled: !!disabledComposer,
+          rows: 1,
+          style: { flex: 1, height: '28px' },
+        }),
+        React.createElement('button', { type: 'button', 'data-pane-btn': slotId }, 'Send'),
+      ),
     ),
   )
 }
 
 function SplitHarness({ mode, state, tracker }) {
   const committedOrderRef = useRef([])
+  const focusedSlot = state.focusedSlot ?? 0
+  const disabledSet = new Set(state.disabledComposers ?? [])
   const visibleMap = new Map()
   for (let i = 0; i < state.visible.length; i++) {
     visibleMap.set(state.visible[i], { slotIndex: i })
@@ -525,20 +547,42 @@ function SplitHarness({ mode, state, tracker }) {
         className: 'agent-groups is-split' + (state.splitCol ? ' is-split-col' : ''),
         style: { '--split-pct': '50%' },
       },
-      React.createElement('header', { className: 'term-bar agent-group-bar is-slot-0 is-focused' }, 'Left Group'),
-      React.createElement('header', { className: 'term-bar agent-group-bar is-slot-1' }, 'Right Group'),
+      React.createElement(
+        'header',
+        { className: 'term-bar agent-group-bar is-slot-0' + (focusedSlot === 0 ? ' is-focused' : '') },
+        React.createElement('button', { type: 'button', className: 'icon-btn', 'data-bar-extra': 'left' }, 'Menu'),
+        React.createElement('button', { type: 'button', className: 'term-tab', 'aria-current': 'page', 'data-bar-tab': 'left' }, 'Left Group'),
+      ),
+      React.createElement(
+        'header',
+        { className: 'term-bar agent-group-bar is-slot-1' + (focusedSlot === 1 ? ' is-focused' : '') },
+        React.createElement('button', { type: 'button', className: 'term-tab', 'aria-current': 'page', 'data-bar-tab': 'right' }, 'Right Group'),
+      ),
       React.createElement('div', { className: 'convo-split-grip agent-split-grip' + (state.splitCol ? ' is-col' : '') }),
       ordered.map(([slotId]) => {
         const slot = visibleMap.get(slotId)
         const isVis = !!slot
-        const cls = 'term-body agent-pane-view' + (slot ? ' is-slot-' + slot.slotIndex + (slot.slotIndex === 0 ? ' is-focused' : '') : '')
+        const isFocused = !!slot && slot.slotIndex === focusedSlot
+        const cls = 'term-body agent-pane-view' + (slot ? ' is-slot-' + slot.slotIndex + (isFocused ? ' is-focused' : '') : '')
         return React.createElement(
           Activity,
           { key: slotId, mode: isVis ? 'visible' : 'hidden' },
           React.createElement(
             'div',
-            { className: cls, 'data-pane-id': slotId, 'data-vis': isVis ? '1' : '0' },
-            React.createElement(PaneConvo, { slotId, label: 'Session ' + slotId, tracker }),
+            {
+              className: cls,
+              'data-pane-id': slotId,
+              'data-vis': isVis ? '1' : '0',
+              onFocusCapture: () => {
+                tracker.focusCaptured.push(slotId)
+              },
+            },
+            React.createElement(PaneConvo, {
+              slotId,
+              label: 'Session ' + slotId,
+              disabledComposer: disabledSet.has(slotId),
+              tracker,
+            }),
           ),
         )
       }),
@@ -548,8 +592,10 @@ function SplitHarness({ mode, state, tracker }) {
 
 let root = null
 let currentMode = 'fixed'
-let tracker = { scrollEvents: {}, controls: {}, domAddedIds: [] }
+let tracker = { scrollEvents: {}, controls: {}, domAddedIds: [], focusCaptured: [] }
 let groupsObserver = null
+let savedPalettePrev = null
+let mockPaletteEl = null
 
 function attachGroupsObserver() {
   if (groupsObserver) {
@@ -576,12 +622,16 @@ window.__mountHarness = (mode, initialState) => {
     groupsObserver.disconnect()
     groupsObserver = null
   }
+  if (mockPaletteEl) {
+    mockPaletteEl.remove()
+    mockPaletteEl = null
+  }
   if (root) {
     flushSync(() => root.unmount())
     root = null
   }
   currentMode = mode
-  tracker = { scrollEvents: {}, controls: {}, domAddedIds: [] }
+  tracker = { scrollEvents: {}, controls: {}, domAddedIds: [], focusCaptured: [] }
   root = createRoot(host)
   flushSync(() => {
     root.render(React.createElement(SplitHarness, { mode: currentMode, state: initialState, tracker }))
@@ -602,6 +652,42 @@ window.__setPaneScroll = (slotId, top, stuck) => {
 window.__resetScrollCounts = () => {
   tracker.scrollEvents = {}
   tracker.domAddedIds = []
+  tracker.focusCaptured = []
+}
+
+window.__openMockPaletteFromComposer = (slotId) => {
+  const composer = document.querySelector('[data-composer-id="' + slotId + '"]')
+  if (!composer) throw new Error('missing composer for ' + slotId)
+  composer.focus()
+  savedPalettePrev = document.activeElement
+  tracker.focusCaptured = []
+  if (mockPaletteEl) mockPaletteEl.remove()
+  mockPaletteEl = document.createElement('div')
+  mockPaletteEl.setAttribute('role', 'dialog')
+  const input = document.createElement('input')
+  input.type = 'text'
+  mockPaletteEl.appendChild(input)
+  document.body.appendChild(mockPaletteEl)
+  input.focus()
+}
+
+window.__closeMockPaletteAndRestoreFocus = () => {
+  const paletteRoot = mockPaletteEl
+  const prev = savedPalettePrev
+  mockPaletteEl = null
+  savedPalettePrev = null
+  restoreFocus(prev, paletteRoot)
+  if (paletteRoot) paletteRoot.remove()
+  const active = document.activeElement
+  return {
+    activeTag: active?.tagName ?? null,
+    activeComposerId: active?.getAttribute?.('data-composer-id') ?? null,
+    activeBarTab: active?.getAttribute?.('data-bar-tab') ?? null,
+    activePaneBtn: active?.getAttribute?.('data-pane-btn') ?? null,
+    inFocusedPane: !!active?.closest?.('.agent-pane-view.is-focused'),
+    inFocusedBar: !!active?.closest?.('.agent-group-bar.is-focused'),
+    focusCaptured: [...tracker.focusCaptured],
+  }
 }
 
 window.__measureHarness = () => {
@@ -613,6 +699,21 @@ window.__measureHarness = () => {
     slot0: el.classList.contains('is-slot-0'),
     slot1: el.classList.contains('is-slot-1'),
   }))
+  const paneRects = {}
+  for (const el of panes) {
+    const id = el.getAttribute('data-pane-id')
+    const r = el.getBoundingClientRect()
+    paneRects[id] = {
+      left: r.left,
+      right: r.right,
+      top: r.top,
+      bottom: r.bottom,
+      width: r.width,
+      height: r.height,
+      slot0: el.classList.contains('is-slot-0'),
+      slot1: el.classList.contains('is-slot-1'),
+    }
+  }
   const slot0El = groups.querySelector(':scope > .agent-pane-view.is-slot-0')
   const slot1El = groups.querySelector(':scope > .agent-pane-view.is-slot-1')
   const r0 = slot0El ? slot0El.getBoundingClientRect() : null
@@ -624,6 +725,7 @@ window.__measureHarness = () => {
   return {
     domOrder,
     domAddedIds: [...tracker.domAddedIds],
+    paneRects,
     slot0Rect: r0 ? { left: r0.left, right: r0.right, top: r0.top, bottom: r0.bottom, width: r0.width, height: r0.height } : null,
     slot1Rect: r1 ? { left: r1.left, right: r1.right, top: r1.top, bottom: r1.bottom, width: r1.width, height: r1.height } : null,
     states,
@@ -812,7 +914,6 @@ async function runBrowserChecks(bin) {
       await settleFrames()
       await evalJson(`window.__setPaneScroll('B', 640, false)`)
       await settleFrames()
-      await evalJson(`window.__resetScrollCounts()`)
 
       const transitions = [
         { label: 'A -> C (warm)', pool: ['A', 'B', 'C'], visible: ['C', 'B'] },
@@ -821,20 +922,30 @@ async function runBrowserChecks(bin) {
         { label: 'C -> A (remount, evict D)', pool: ['B', 'C', 'A'], visible: ['A', 'B'] },
       ]
 
+      let prevPoolSet = new Set(['A', 'B', 'C'])
       for (const tr of transitions) {
+        // Clear MutationObserver and scroll counters before EVERY individual switch
+        await evalJson(`window.__resetScrollCounts()`)
         await evalJson(`window.__updateHarness(${JSON.stringify({ ...tr, splitCol: false, theme: 'light' })})`)
         await settleFrames()
         const snap = await evalJson(`window.__measureHarness()`)
         const tag = `${vp.w}x${vp.h} mid-history [${tr.label}]`
 
-        // Right pane B untouched: exact scrollTop=640, 0 scroll events, 0 DOM insertBefore moves
+        // Right pane B untouched: exact scrollTop=640, 0 scroll events
         assert.equal(snap.states.B.scrollTop, 640, `${tag}: Right pane scrollTop jumped to ${snap.states.B.scrollTop}`)
         assert.equal(snap.states.B.scrollEvents, 0, `${tag}: Right pane fired ${snap.states.B.scrollEvents} spurious scroll event(s)`)
-        assert.equal(
-          snap.domAddedIds.includes('B'),
-          false,
-          `${tag}: Right pane B was DOM-moved (domAddedIds=${JSON.stringify(snap.domAddedIds)})`,
-        )
+
+        // P2-1: ZERO DOM insertBefore moves on EVERY slot that existed before the switch AND is visible after it
+        // (covers both still-visible pane B and promoted warm-pool pane C!)
+        for (const visId of tr.visible) {
+          if (prevPoolSet.has(visId)) {
+            assert.equal(
+              snap.domAddedIds.includes(visId),
+              false,
+              `${tag}: existing visible/promoted pane ${visId} was DOM-moved (domAddedIds=${JSON.stringify(snap.domAddedIds)})`,
+            )
+          }
+        }
 
         // All visible slots precede all hidden slots in DOM order
         let seenHid = false
@@ -850,6 +961,8 @@ async function runBrowserChecks(bin) {
           snap.slot0Rect.left < snap.slot1Rect.left && snap.slot0Rect.right <= snap.slot1Rect.left + 1,
           `${tag}: CSS Grid failed to place .is-slot-0 left of .is-slot-1: slot0=${JSON.stringify(snap.slot0Rect)} slot1=${JSON.stringify(snap.slot1Rect)}`,
         )
+
+        prevPoolSet = new Set(tr.pool)
       }
 
       // 2) Row split: Right pane stuck at bottom (scrollTop = maxScroll, stuck = true, away = false)
@@ -896,7 +1009,8 @@ async function runBrowserChecks(bin) {
       `col split: CSS Grid failed to place .is-slot-0 above .is-slot-1: slot0=${JSON.stringify(colSnap.slot0Rect)} slot1=${JSON.stringify(colSnap.slot1Rect)}`,
     )
 
-    // Swap split slots (C|B -> B|C) in row split: BOTH panes keep exact scrollTop & 0 scroll events, visual sides swap!
+    // Swap split slots (A|B -> B|A) in row split: BOTH panes keep exact scrollTop & 0 scroll events,
+    // 0 DOM moves, AND visual sides genuinely swap (B gets .is-slot-0 left of A's .is-slot-1)!
     await evalJson(`window.__mountHarness('fixed', { pool: ['A', 'B'], visible: ['A', 'B'], splitCol: false, theme: 'light' })`)
     await settleFrames()
     await evalJson(`window.__setPaneScroll('A', 480, false)`)
@@ -910,12 +1024,86 @@ async function runBrowserChecks(bin) {
     assert.equal(swapSnap.states.B.scrollTop, 640, `split swap: B scrollTop changed to ${swapSnap.states.B.scrollTop}`)
     assert.equal(swapSnap.states.A.scrollEvents, 0, `split swap: A fired spurious scroll event`)
     assert.equal(swapSnap.states.B.scrollEvents, 0, `split swap: B fired spurious scroll event`)
+    assert.deepEqual(swapSnap.domAddedIds, [], `split swap: expected 0 DOM moves, got ${JSON.stringify(swapSnap.domAddedIds)}`)
+    assert.equal(swapSnap.paneRects.B.slot0, true, 'split swap: B must have .is-slot-0')
+    assert.equal(swapSnap.paneRects.B.slot1, false, 'split swap: B must not have .is-slot-1')
+    assert.equal(swapSnap.paneRects.A.slot1, true, 'split swap: A must have .is-slot-1')
+    assert.equal(swapSnap.paneRects.A.slot0, false, 'split swap: A must not have .is-slot-0')
     assert.ok(
-      swapSnap.slot0Rect.left < swapSnap.slot1Rect.left && swapSnap.slot0Rect.right <= swapSnap.slot1Rect.left + 1,
-      `split swap: .is-slot-0 (B) must render strictly left of .is-slot-1 (A)`,
+      swapSnap.paneRects.B.left < swapSnap.paneRects.A.left &&
+        swapSnap.paneRects.B.right <= swapSnap.paneRects.A.left + 1,
+      `split swap: B must render strictly left of A: B=${JSON.stringify(swapSnap.paneRects.B)} A=${JSON.stringify(swapSnap.paneRects.A)}`,
     )
 
-    console.log('notion-split-scroll: headless Chromium React 19 <Activity> scroll-preservation checks (1280/1440/2560 + col split + swap) passed')
+    // 4) P1 regression: restoreFocus() after closing a Command Palette that switched the focused split pane
+    //    must keep focus inside the focused split group (NEVER jump to the other pane even when it precedes in DOM!)
+    //    4a) Left focused: A -> C (C composer enabled), DOM order becomes [B, C, A] -> focus lands on C's composer
+    await evalJson(`window.__mountHarness('fixed', { pool: ['A', 'B', 'C'], visible: ['A', 'B'], focusedSlot: 0, splitCol: false, theme: 'light' })`)
+    await settleFrames()
+    await evalJson(`window.__openMockPaletteFromComposer('A')`)
+    await evalJson(`window.__updateHarness({ pool: ['A', 'B', 'C'], visible: ['C', 'B'], focusedSlot: 0, splitCol: false, theme: 'light' })`)
+    await settleFrames()
+    const domBeforeRestore = await evalJson(`window.__measureHarness()`)
+    assert.deepEqual(
+      domBeforeRestore.domOrder.map((d) => d.id),
+      ['B', 'C', 'A'],
+      'P1-4a precondition: DOM order must put unfocused Right pane B before focused Left pane C',
+    )
+    const focusEnabled = await evalJson(`window.__closeMockPaletteAndRestoreFocus()`)
+    assert.equal(
+      focusEnabled.activeComposerId,
+      'C',
+      `P1-4a: restoreFocus must land on focused Left pane C composer, got ${JSON.stringify(focusEnabled)}`,
+    )
+    assert.equal(
+      focusEnabled.focusCaptured.includes('B'),
+      false,
+      `P1-4a: restoreFocus must NEVER hijack focus into Right pane B: ${JSON.stringify(focusEnabled)}`,
+    )
+
+    //    4b) Left focused: A -> C where C's composer is DISABLED (exited tab) while Right pane B's composer is ENABLED
+    //        -> focus must land in Left group's .agent-group-bar.is-focused (active tab), NEVER jump to B!
+    await evalJson(`window.__mountHarness('fixed', { pool: ['A', 'B', 'C'], visible: ['A', 'B'], focusedSlot: 0, splitCol: false, theme: 'light' })`)
+    await settleFrames()
+    await evalJson(`window.__openMockPaletteFromComposer('A')`)
+    await evalJson(`window.__updateHarness({ pool: ['A', 'B', 'C'], visible: ['C', 'B'], focusedSlot: 0, disabledComposers: ['C'], splitCol: false, theme: 'light' })`)
+    await settleFrames()
+    const focusDisabled = await evalJson(`window.__closeMockPaletteAndRestoreFocus()`)
+    assert.equal(
+      focusDisabled.activeBarTab,
+      'left',
+      `P1-4b: restoreFocus with disabled composer in C must land on Left group active tab, got ${JSON.stringify(focusDisabled)}`,
+    )
+    assert.equal(
+      focusDisabled.inFocusedBar || focusDisabled.inFocusedPane,
+      true,
+      `P1-4b: focus must remain inside Left focused split group: ${JSON.stringify(focusDisabled)}`,
+    )
+    assert.equal(
+      focusDisabled.focusCaptured.includes('B'),
+      false,
+      `P1-4b: restoreFocus must NEVER jump into Right pane B when Left pane C composer is disabled: ${JSON.stringify(focusDisabled)}`,
+    )
+
+    //    4c) Right focused: B -> D (brand-new), DOM order [A, D, B] -> focus lands on D's composer, never Left pane A
+    await evalJson(`window.__mountHarness('fixed', { pool: ['A', 'B'], visible: ['A', 'B'], focusedSlot: 1, splitCol: false, theme: 'light' })`)
+    await settleFrames()
+    await evalJson(`window.__openMockPaletteFromComposer('B')`)
+    await evalJson(`window.__updateHarness({ pool: ['A', 'B', 'D'], visible: ['A', 'D'], focusedSlot: 1, splitCol: false, theme: 'light' })`)
+    await settleFrames()
+    const focusRight = await evalJson(`window.__closeMockPaletteAndRestoreFocus()`)
+    assert.equal(
+      focusRight.activeComposerId,
+      'D',
+      `P1-4c: restoreFocus must land on focused Right pane D composer, got ${JSON.stringify(focusRight)}`,
+    )
+    assert.equal(
+      focusRight.focusCaptured.includes('A'),
+      false,
+      `P1-4c: restoreFocus must NEVER jump into Left pane A: ${JSON.stringify(focusRight)}`,
+    )
+
+    console.log('notion-split-scroll: headless Chromium React 19 <Activity> scroll-preservation + restoreFocus checks (1280/1440/2560 + col split + swap + palette focus) passed')
   } finally {
     try { ws?.close() } catch {}
     await stopProcessGroup(chrome)
