@@ -44,6 +44,8 @@ Build the standalone `corral` binary (which builds and embeds the web UI):
 make build
 ```
 
+Brand vector source files live in `docs/brand/`, and the app and PWA icons live in `web/public/icons/`.
+
 Build the `corrald` host helper binaries (`dist/corrald/linux-amd64/corrald` and `dist/corrald/linux-arm64/corrald`):
 
 ```sh
