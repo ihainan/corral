@@ -629,7 +629,7 @@ export function Alert(props: {
       >
         <div className="alert-scroll">
           {props.icon !== false && (
-            <img className="alert-icon" src="/icons/icon.svg" alt="" width={48} height={48} aria-hidden="true" />
+            <BrandMark size={48} className="alert-icon" />
           )}
           <h4 ref={titleRef} id={titleId} className="alert-title" tabIndex={-1}>
             {props.title}
@@ -2346,13 +2346,20 @@ export function LoadError({ onRetry, text, extra }: { onRetry: () => void; text?
   )
 }
 
-// The product mark: the same prompt glyph as the app icon.
-export function BrandMark() {
+// The product mark: border collie with terminal prompt collar, matching web/public/icons/icon.svg
+// with two optical-size paths (<=32px simplified .small vs >32px .regular).
+const BRAND_MARK_REGULAR_PATH =
+  'M 90 446 C 94 396 116 361 148 326 L 153 310 Q 131 316 107 329 Q 116 263 173 200 C 140 162 190 65 213 54 Q 220 50 224 59 Q 242 94 254 147 C 298 152 332 183 332 220 Q 332 245 300 253 C 249 266 240 301 275 322 C 312 344 383 357 396 446 Z M 262 140 Q 291 107 330 107 C 351 107 369 129 379 149 C 389 170 372 173 342 162 C 363 195 356 207 416 218 Q 446 223 433 250 C 414 291 402 297 353 297 Q 316 297 314 327 C 305 297 320 285 353 285 C 392 285 405 280 415 258 C 395 254 389 237 401 224 C 359 216 352 214 342 196 Q 319 149 262 140 Z M 314 207 a 10 10 0 1 0 -20 0 a 10 10 0 1 0 20 0 Z M 182 295 Q 182 275 196 284 L 252 323 Q 266 334 252 345 L 196 387 Q 182 397 182 379 V 369 Q 182 363 189 358 L 220 335 L 189 314 Q 182 309 182 303 Z'
+
+const BRAND_MARK_SMALL_PATH =
+  'M 76 453 C 82 356 112 262 160 195 Q 135 123 207 44 Q 222 28 232 57 L 252 146 Q 341 157 341 216 Q 341 247 290 261 Q 246 277 281 311 Q 393 360 406 453 Z M 272 120 Q 343 56 382 135 Q 402 175 345 157 Q 363 196 420 200 Q 464 204 439 254 Q 420 302 363 299 Q 331 298 317 318 Q 300 274 357 273 Q 395 272 401 257 Q 381 249 388 224 Q 350 219 335 184 Q 315 138 272 120 Z M 307 208 a 19 19 0 1 0 -38 0 a 19 19 0 1 0 38 0 Z M 166 290 Q 166 273 181 282 L 255 333 Q 267 343 255 354 L 181 405 Q 166 415 166 397 V 370 L 207 343 L 166 316 Z'
+
+export function BrandMark({ size = 22, className = 'brand-mark' }: { size?: number; className?: string }) {
   return (
-    <svg className="brand-mark" viewBox="0 0 512 512" aria-hidden="true">
-      <rect width="512" height="512" rx="112" fill="var(--accent)" />
-      <path d="M150 176l96 80-96 80" fill="none" stroke="#fff" strokeWidth="44" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M276 336h96" stroke="#fff" strokeWidth="44" strokeLinecap="round" />
+    <svg className={className} viewBox="0 0 512 512" width={size} height={size} aria-hidden="true">
+      <rect width="512" height="512" rx="112" fill="#E8EFF8" />
+      <rect x="4" y="4" width="504" height="504" rx="108" fill="none" stroke="#142540" strokeOpacity="0.08" strokeWidth="8" />
+      <path fill="#142540" fillRule="evenodd" d={size <= 32 ? BRAND_MARK_SMALL_PATH : BRAND_MARK_REGULAR_PATH} />
     </svg>
   )
 }

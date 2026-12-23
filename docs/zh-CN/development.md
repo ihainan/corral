@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/development.md sha256:ba4ee6bd44a6 -->
+<!-- i18n-source: docs/development.md sha256:2c91795d83a6 -->
 [English](../development.md) | **简体中文**
 
 # 开发指南
@@ -44,6 +44,8 @@ make corrald
 ```sh
 make build
 ```
+
+品牌矢量源文件位于 `docs/brand/`，应用与 PWA 图标位于 `web/public/icons/`。
 
 构建 `corrald` 辅助进程二进制（`dist/corrald/linux-amd64/corrald` 与 `dist/corrald/linux-arm64/corrald`）：
 
