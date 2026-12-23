@@ -2356,7 +2356,7 @@ const BRAND_MARK_SMALL_PATH =
 
 export function BrandMark({ size = 22, className = 'brand-mark' }: { size?: number; className?: string }) {
   return (
-    <svg className={className} viewBox="0 0 512 512" width={size} height={size} aria-hidden="true">
+    <svg className={className} style={{ width: size, height: size }} viewBox="0 0 512 512" width={size} height={size} aria-hidden="true">
       <rect width="512" height="512" rx="112" fill="#E8EFF8" />
       <rect x="4" y="4" width="504" height="504" rx="108" fill="none" stroke="#142540" strokeOpacity="0.08" strokeWidth="8" />
       <path fill="#142540" fillRule="evenodd" d={size <= 32 ? BRAND_MARK_SMALL_PATH : BRAND_MARK_REGULAR_PATH} />

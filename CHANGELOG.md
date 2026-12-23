@@ -9,8 +9,8 @@ Notable changes to Corral. Versions follow [Semantic Versioning](https://semver.
 ### 2026-12-23
 
 - **New border collie brand identity and optical-size app icons**: Replaced the product mark, favicon, PWA icons, and alert icons with the new border collie terminal-collar identity, featuring two optical-size paths for crisp 16–32 px favicons and large displays, plus light and dark brand lockups in `docs/brand/`.
-- **Dedicated collapsible Exited group in the Agents sidebar**: Normal exits and viewed error exits now collect in a standalone **Exited** section that starts collapsed by default, while unviewed error exits stay in **Needs you** until inspected.
-- **Accurate pending-message attribution, zero-turn auto-delivery, and safe draft undo**: Pending prompts now stay accurately attributed to their target pane, zero-turn new sessions automatically continue delivering queued prompts once ready, and unsent drafts can be safely undone or recovered without losing edits.
+- **Dedicated collapsible Exited group in the Agents sidebar**: In the default status grouping, normal exits and viewed error exits now collect in a standalone **Exited** section that starts collapsed by default, while unviewed error exits stay in **Needs you** until inspected.
+- **Accurate pending-message attribution, zero-turn auto-retry, and safe draft pull-back**: Pending prompts stay accurately attributed to their target pane; during a new session's initial zero-turn setup, an eligible single pending prompt automatically retries once after identity checks pass; and an eligible single unsent draft (Claude Code, Codex, Antigravity CLI) can be safely pulled back into the composer without losing edits.
 - **Faster tab switching and initial load**: Added a React `<Activity>` warm pool for preview tabs, stale-while-revalidate caches for session data, and on-demand bundle splitting for heavy views to speed up first paint and tab switching.
 
 ### 2026-12-22

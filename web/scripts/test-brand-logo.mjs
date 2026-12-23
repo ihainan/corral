@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { inflateSync } from 'node:zlib'
 import ts from 'typescript-api'
 
 const relPath = (rel) => fileURLToPath(new URL(rel, import.meta.url))
@@ -15,17 +16,98 @@ function extractPathD(svg, contextLabel) {
   return normPath(m[1])
 }
 
-function readPngDimensions(rel) {
+function paethPredictor(a, b, c) {
+  const p = a + b - c
+  const pa = Math.abs(p - a)
+  const pb = Math.abs(p - b)
+  const pc = Math.abs(p - c)
+  if (pa <= pb && pa <= pc) return a
+  if (pb <= pc) return b
+  return c
+}
+
+function decodePng(rel) {
   const buf = readBuf(rel)
   const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-  assert.ok(buf.length >= 24, `${rel}: PNG buffer too short`)
+  assert.ok(buf.length >= 33, `${rel}: PNG buffer too short`)
   assert.ok(buf.subarray(0, 8).equals(sig), `${rel}: invalid PNG signature`)
-  assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR', `${rel}: missing IHDR chunk`)
-  return {
-    width: buf.readUInt32BE(16),
-    height: buf.readUInt32BE(20),
+
+  let width = 0
+  let height = 0
+  let bitDepth = 0
+  let colorType = 0
+  const idatChunks = []
+  let offset = 8
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset)
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii')
+    const dataStart = offset + 8
+    const dataEnd = dataStart + length
+    assert.ok(dataEnd + 4 <= buf.length, `${rel}: truncated chunk ${type}`)
+    if (type === 'IHDR') {
+      width = buf.readUInt32BE(dataStart)
+      height = buf.readUInt32BE(dataStart + 4)
+      bitDepth = buf[dataStart + 8]
+      colorType = buf[dataStart + 9]
+    } else if (type === 'IDAT') {
+      idatChunks.push(buf.subarray(dataStart, dataEnd))
+    } else if (type === 'IEND') {
+      break
+    }
+    offset = dataEnd + 4
   }
+
+  assert.ok(width > 0 && height > 0, `${rel}: missing IHDR`)
+  assert.equal(bitDepth, 8, `${rel}: expected 8-bit PNG, got ${bitDepth}`)
+  assert.ok(colorType === 2 || colorType === 6, `${rel}: expected RGB(2) or RGBA(6), got colorType=${colorType}`)
+
+  const bpp = colorType === 6 ? 4 : 3
+  const stride = width * bpp
+  const raw = inflateSync(Buffer.concat(idatChunks))
+  assert.equal(raw.length, height * (stride + 1), `${rel}: unexpected inflated byte length`)
+
+  const rgba = new Uint8Array(width * height * 4)
+  const prev = new Uint8Array(stride)
+  const cur = new Uint8Array(stride)
+
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (stride + 1)
+    const filter = raw[rowOff]
+    for (let i = 0; i < stride; i++) {
+      const x = raw[rowOff + 1 + i]
+      const a = i >= bpp ? cur[i - bpp] : 0
+      const b = prev[i]
+      const c = i >= bpp ? prev[i - bpp] : 0
+      let v
+      if (filter === 0) v = x
+      else if (filter === 1) v = (x + a) & 0xff
+      else if (filter === 2) v = (x + b) & 0xff
+      else if (filter === 3) v = (x + ((a + b) >> 1)) & 0xff
+      else if (filter === 4) v = (x + paethPredictor(a, b, c)) & 0xff
+      else throw new Error(`${rel}: unsupported PNG filter ${filter} on row ${y}`)
+      cur[i] = v
+    }
+    for (let px = 0; px < width; px++) {
+      const si = px * bpp
+      const di = (y * width + px) * 4
+      rgba[di] = cur[si]
+      rgba[di + 1] = cur[si + 1]
+      rgba[di + 2] = cur[si + 2]
+      rgba[di + 3] = bpp === 4 ? cur[si + 3] : 255
+    }
+    prev.set(cur)
+  }
+
+  const pixelAt = (x, y) => {
+    const i = (y * width + x) * 4
+    return { r: rgba[i], g: rgba[i + 1], b: rgba[i + 2], a: rgba[i + 3] }
+  }
+
+  return { width, height, rgba, pixelAt }
 }
+
+const nearRgb = (p, r, g, b, tol) =>
+  Math.abs(p.r - r) <= tol && Math.abs(p.g - g) <= tol && Math.abs(p.b - b) <= tol
 
 // 1. All brand SVGs and icon assets must exist.
 const requiredBrandFiles = [
@@ -46,7 +128,7 @@ for (const f of [...requiredBrandFiles, ...requiredIconFiles]) {
   assert.ok(existsSync(relPath(f)), `missing required brand asset: ${f}`)
 }
 
-// 2. Verify docs/brand/*.svg and web/public/icons/icon.svg structure & optical refinements.
+// 2. Verify docs/brand/*.svg and web/public/icons/icon.svg structure, optical CSS rules & refinements.
 const corralSvg = readText('../../docs/brand/corral.svg')
 const corralSmallSvg = readText('../../docs/brand/corral-small.svg')
 const lockupLightSvg = readText('../../docs/brand/corral-lockup.svg')
@@ -62,11 +144,23 @@ assert.ok(smallPath.startsWith('M 76 453 C 82 356 112 262 160 195'), 'small path
 assert.ok(!smallPath.includes('L 101 328'), 'small path must not retain old jagged fur-spike notch')
 assert.ok(smallPath.includes('L 252 146') && smallPath.includes('M 272 120'), 'small path must keep widened ear separation')
 
-// icon.svg: unified high-contrast #E8EFF8 plate + inner stroke, no .night white-stroke branch, two optical sizes.
+// icon.svg: unified high-contrast #E8EFF8 plate + inner stroke, no .night white-stroke branch, precise <style> rules.
 assert.ok(!iconSvg.includes('.night'), 'icon.svg must not contain .night dark sticker branch')
 assert.ok(!iconSvg.includes('prefers-color-scheme: dark'), 'icon.svg must not contain prefers-color-scheme: dark branch')
 assert.ok(!iconSvg.includes('stroke="#F4F8FF"'), 'icon.svg must not use white sticker stroke')
-assert.ok(iconSvg.includes('@media (max-width: 32px)'), 'icon.svg must switch optical paths at max-width: 32px')
+
+const styleMatch = iconSvg.match(/<style>([\s\S]*?)<\/style>/)
+assert.ok(styleMatch, 'icon.svg must include a <style> block')
+const styleCss = styleMatch[1]
+const mediaMatch = styleCss.match(/@media\s*\(\s*max-width:\s*32px\s*\)\s*\{([\s\S]*?)\}\s*$/)
+assert.ok(mediaMatch, 'icon.svg <style> must declare @media (max-width: 32px) block')
+const baseCss = styleCss.slice(0, mediaMatch.index)
+const mediaCss = mediaMatch[1]
+assert.match(baseCss, /\.small\s*\{\s*display:\s*none\s*;?\s*\}/, 'default style must hide .small')
+assert.doesNotMatch(baseCss, /\.regular\s*\{\s*display:\s*none/, 'default style must not hide .regular')
+assert.match(mediaCss, /\.regular\s*\{\s*display:\s*none\s*;?\s*\}/, '@media (max-width: 32px) must hide .regular')
+assert.match(mediaCss, /\.small\s*\{\s*display:\s*inline\s*;?\s*\}/, '@media (max-width: 32px) must show .small inline')
+
 assert.ok(iconSvg.includes('<rect width="512" height="512" rx="112" fill="#E8EFF8"/>'), 'icon.svg must use unified #E8EFF8 rounded plate')
 assert.ok(
   iconSvg.includes('<rect x="4" y="4" width="504" height="504" rx="108" fill="none" stroke="#142540" stroke-opacity="0.08" stroke-width="8"/>'),
@@ -93,20 +187,55 @@ for (const [name, svg] of [
   assert.ok(svg.includes('M 323 40 V 32 H 341 V 102'), `${name}: letter a must use tightened kerning`)
 }
 
-// 3. Verify PNG IHDR dimensions for all 5 rasterized icons.
-const expectedPngSizes = [
-  ['../public/icons/favicon-32.png', 32, 32],
-  ['../public/icons/apple-touch-icon.png', 180, 180],
-  ['../public/icons/icon-192.png', 192, 192],
-  ['../public/icons/icon-512.png', 512, 512],
-  ['../public/icons/maskable-512.png', 512, 512],
+// 3. Verify PNG IHDR dimensions AND real decoded pixels for all 5 rasterized icons.
+const expectedPngSpecs = [
+  { rel: '../public/icons/favicon-32.png', w: 32, h: 32, transparentCorners: true },
+  { rel: '../public/icons/apple-touch-icon.png', w: 180, h: 180, transparentCorners: false },
+  { rel: '../public/icons/icon-192.png', w: 192, h: 192, transparentCorners: true },
+  { rel: '../public/icons/icon-512.png', w: 512, h: 512, transparentCorners: true },
+  { rel: '../public/icons/maskable-512.png', w: 512, h: 512, transparentCorners: false },
 ]
-for (const [rel, w, h] of expectedPngSizes) {
-  const dim = readPngDimensions(rel)
-  assert.deepEqual(dim, { width: w, height: h }, `${rel}: expected ${w}x${h}, got ${dim.width}x${dim.height}`)
+for (const spec of expectedPngSpecs) {
+  const img = decodePng(spec.rel)
+  assert.deepEqual(
+    { width: img.width, height: img.height },
+    { width: spec.w, height: spec.h },
+    `${spec.rel}: expected ${spec.w}x${spec.h}, got ${img.width}x${img.height}`,
+  )
+  const corners = [
+    img.pixelAt(0, 0),
+    img.pixelAt(img.width - 1, 0),
+    img.pixelAt(0, img.height - 1),
+    img.pixelAt(img.width - 1, img.height - 1),
+  ]
+  for (const [idx, px] of corners.entries()) {
+    if (spec.transparentCorners) {
+      assert.equal(px.a, 0, `${spec.rel}: corner ${idx} must be transparent, got rgba(${px.r},${px.g},${px.b},${px.a})`)
+    } else {
+      assert.equal(px.a, 255, `${spec.rel}: corner ${idx} must be opaque, got alpha=${px.a}`)
+      assert.ok(
+        nearRgb(px, 232, 239, 248, 2),
+        `${spec.rel}: corner ${idx} must be #E8EFF8, got rgb(${px.r},${px.g},${px.b})`,
+      )
+    }
+  }
+
+  let inkNavyPixels = 0
+  let platePixels = 0
+  let legacyBluePixels = 0
+  for (let i = 0; i < img.rgba.length; i += 4) {
+    const px = { r: img.rgba[i], g: img.rgba[i + 1], b: img.rgba[i + 2], a: img.rgba[i + 3] }
+    if (px.a < 250) continue
+    if (nearRgb(px, 20, 37, 64, 4)) inkNavyPixels++
+    if (nearRgb(px, 232, 239, 248, 2)) platePixels++
+    if (nearRgb(px, 44, 95, 204, 6)) legacyBluePixels++
+  }
+  assert.ok(inkNavyPixels > 0, `${spec.rel}: expected deep ink navy (#142540) silhouette pixels`)
+  assert.ok(platePixels > 0, `${spec.rel}: expected ice grey-blue (#E8EFF8) plate pixels`)
+  assert.equal(legacyBluePixels, 0, `${spec.rel}: must not contain legacy #2c5fcc blue pixels`)
 }
 
-// 4. Verify BrandMark optical-size switching (22px, 32px -> .small; 48px -> .regular) and Alert inline BrandMark usage.
+// 4. Verify BrandMark optical-size switching (22px, 32px -> .small; 48px -> .regular), explicit size style, and Alert inline BrandMark usage.
 const rawUiSrc = readText('../src/components/ui.tsx')
 const rawPopoverScrollSrc = readText('../src/components/popoverScroll.ts')
 assert.ok(!rawUiSrc.includes('src="/icons/icon.svg"'), 'Alert in ui.tsx must not render <img src="/icons/icon.svg">')
@@ -161,6 +290,7 @@ function assertBrandMarkTree(node, expectedSize, expectedClass, expectedPath) {
   assert.equal(node.props.viewBox, '0 0 512 512')
   assert.equal(node.props.width, expectedSize)
   assert.equal(node.props.height, expectedSize)
+  assert.deepEqual(node.props.style, { width: expectedSize, height: expectedSize })
   assert.equal(node.props.className, expectedClass)
   assert.equal(node.props['aria-hidden'], 'true')
   const children = node.props.children
@@ -179,6 +309,7 @@ function assertBrandMarkTree(node, expectedSize, expectedClass, expectedPath) {
 assertBrandMarkTree(uiMod.BrandMark({}), 22, 'brand-mark', smallPath)
 assertBrandMarkTree(uiMod.BrandMark({ size: 22 }), 22, 'brand-mark', smallPath)
 assertBrandMarkTree(uiMod.BrandMark({ size: 32 }), 32, 'brand-mark', smallPath)
+assertBrandMarkTree(uiMod.BrandMark({ size: 48 }), 48, 'brand-mark', regularPath)
 assertBrandMarkTree(uiMod.BrandMark({ size: 48, className: 'alert-icon' }), 48, 'alert-icon', regularPath)
 
 // 5. Verify index.html, manifest.webmanifest, README.md, and README.zh-CN.md references.
