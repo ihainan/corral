@@ -2171,12 +2171,11 @@ func (r *gatedRun) runAgyTrustGate() proto.PaneSendResult {
 		}
 		raw, rok := r.readANSIScreen(true)
 		if !rok {
-			if r.pg.agyTrustAction == "exit" {
-				return proto.PaneSendResult{Exit: 0, KeysSent: keysSent}
-			}
 			if r.paneMoved {
 				return r.refusalResult(exitTmuxPaneMoved, "after_key", keysSent, keysSent, "pane_moved", nil)
 			}
+			// P2-1: Do NOT treat a transient read error on exit as confirmed
+			// exit unless foreground (pid, start) is proven gone/changed above.
 			continue
 		}
 		if _, stillTrust := convo.ParseAgyWorkspaceTrust(string(raw)); !stillTrust {

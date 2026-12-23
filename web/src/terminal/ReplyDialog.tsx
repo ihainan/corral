@@ -171,6 +171,8 @@ interface Screen {
   digest: string
   cut?: boolean // (its start was cut: longer than the gateway keeps)
   waiting?: boolean
+  pid?: number
+  start?: number
   instance_id?: string
   instance_status?: string
   prompt_kind?: string
@@ -253,9 +255,10 @@ export interface ReplyTarget {
   // (A text only pasted into a prompt's row that takes words, no Enter:
   // the conversation's only — see ownWords.ts.)
   fill?: (body: { digest: string; text: string; instance_id?: string }) => Promise<unknown>
-  agyTrust?: (body: { workspace_path: string; trust_digest: string; action: 'trust' | 'exit' }) => Promise<{ ok?: boolean; action?: 'trust' | 'exit' }>
-  agyDismissSurvey?: (body: { survey_digest: string }) => Promise<{ ok?: boolean }>
-  agyCloseDialog?: (body: { screen_digest: string }) => Promise<unknown>
+  hasProc?: boolean
+  agyTrust?: (body: { workspace_path: string; trust_digest: string; action: 'trust' | 'exit'; pid?: number; start?: number }) => Promise<{ ok?: boolean; action?: 'trust' | 'exit' }>
+  agyDismissSurvey?: (body: { survey_digest: string; pid?: number; start?: number }) => Promise<{ ok?: boolean }>
+  agyCloseDialog?: (body: { screen_digest: string; pid?: number; start?: number }) => Promise<unknown>
   host?: { id: number; name: string } // (the host it runs on, where known: for AskHookHint)
   live?: { sid: string; allowPty?: boolean; press: () => Record<string, unknown> } // (Claude Code's / OpenCode's in the conversation: its terminal can be shown here: PanelWindow)
 }
@@ -264,10 +267,25 @@ export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
   const base = `/api/sessions/${sessionId}/herdr/panes/${encodeURIComponent(agent.pane_id)}`
   const convoBase = `/api/sessions/${sessionId}/conversation`
   const convoWho = { pane: agent.pane_id, ...(agent.session ? { session: agent.session } : {}) }
+  let lastPid: number | undefined
+  let lastStart: number | undefined
   const screen = async () => {
     const s = keepShown(await api<Screen>('GET', base + '/screen'))
+    lastPid = typeof s.pid === 'number' && s.pid > 0 ? s.pid : undefined
+    lastStart = typeof s.start === 'number' && s.start > 0 ? s.start : undefined
     noteKeptScreen(sessionId, agent.pane_id, s.text, agent.agent)
     return s
+  }
+  const withProc = <T extends { pid?: number; start?: number }>(b: T) => {
+    const { pid, start, ...rest } = b
+    const resolvedPid = typeof pid === 'number' && pid > 0 ? pid : lastPid
+    const resolvedStart = typeof start === 'number' && start > 0 ? start : lastStart
+    return {
+      ...convoWho,
+      ...rest,
+      ...(resolvedPid ? { pid: resolvedPid } : {}),
+      ...(resolvedStart ? { start: resolvedStart } : {}),
+    }
   }
   return {
     key: sessionId + ' ' + agent.pane_id,
@@ -278,9 +296,9 @@ export function herdrTarget(sessionId: string, agent: HerdrAgent): ReplyTarget {
       clearKeptScreen(sessionId, agent.pane_id)
       return res
     },
-    agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', convoBase + '/agy-trust', { ...convoWho, ...b }),
-    agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', convoBase + '/agy-dismiss-survey', { ...convoWho, ...b }),
-    agyCloseDialog: (b) => api('POST', convoBase + '/close-dialog', { ...convoWho, ...b }),
+    agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', convoBase + '/agy-trust', withProc(b)),
+    agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', convoBase + '/agy-dismiss-survey', withProc(b)),
+    agyCloseDialog: (b) => api('POST', convoBase + '/close-dialog', withProc(b)),
   }
 }
 
@@ -295,9 +313,19 @@ export function convoTarget(sessionId: string, bind: { pane: string; pid: number
     noteKeptScreen(sessionId, cachePane, s.text, bind.agent)
     return s
   }
+  const withWho = <T extends { pid?: number; start?: number }>(b: T) => {
+    const { pid, start, ...rest } = b
+    return {
+      ...who,
+      ...rest,
+      ...(typeof pid === 'number' && pid > 0 ? { pid } : {}),
+      ...(typeof start === 'number' && start > 0 ? { start } : {}),
+    }
+  }
   return {
     key: [sessionId, bind.pane, bind.pid, bind.start, bind.session].join(' '),
     agent: bind.agent,
+    hasProc: bind.pid > 0 && bind.start > 0,
     screen,
     // (Claude Code's alone count down: another's answers are not sent again — review587.)
     reply: async ({ alive, once, ...b }) => {
@@ -308,9 +336,9 @@ export function convoTarget(sessionId: string, bind: { pane: string; pid: number
     // (Claude Code's, in tmux and herdr: as tried — plans/5-claude-own-words.md.
     // Its tries made by ownWords.)
     fill: canFill && bind.agent === 'claude' ? (b) => api('POST', base + '/reply', { ...who, ...b, fill: true }) : undefined,
-    agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', base + '/agy-trust', { ...who, ...b }),
-    agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', base + '/agy-dismiss-survey', { ...who, ...b }),
-    agyCloseDialog: (b) => api('POST', base + '/close-dialog', { ...who, ...b }),
+    agyTrust: (b) => api<{ ok?: boolean; action?: 'trust' | 'exit' }>('POST', base + '/agy-trust', withWho(b)),
+    agyDismissSurvey: (b) => api<{ ok?: boolean }>('POST', base + '/agy-dismiss-survey', withWho(b)),
+    agyCloseDialog: (b) => api('POST', base + '/close-dialog', withWho(b)),
     live: (bind.agent ?? 'claude') === 'claude' ? { sid: sessionId, press: () => who } : undefined,
   }
 }
@@ -652,7 +680,13 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
       fastReloadTimersRef.current = []
     }
   }, [])
-  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(herdrTarget(sessionId, agent), {
+  const targetKey = `${sessionId}\0${agent.pane_id}\0${agent.agent}\0${agent.session ?? ''}`
+  const targetCacheRef = useRef<{ key: string; target: ReplyTarget } | null>(null)
+  if (!targetCacheRef.current || targetCacheRef.current.key !== targetKey) {
+    targetCacheRef.current = { key: targetKey, target: herdrTarget(sessionId, agent) }
+  }
+  const target = targetCacheRef.current.target
+  const { screen, setScreen, failed, reading, changed, notWaitingState, refusalCode, refusalRecorded, forcedReadonly, setForcedReadonly, handleNotWaiting, busy: replying, inFlight: replyInFlight, error, text, clearIf, setText, load, send, submit, opts } = useReply(target, {
     onLoaded,
     resizedAt,
     onSent: (meta) => {
@@ -775,7 +809,6 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
   const questionOnly = !!screen && folds(screen)
   // (A Codex question: the person's own words as "None of the above"'s, or as
   // a note to the choice clicked — as in the chat's card, codexAnswer.ts.)
-  const target = herdrTarget(sessionId, agent)
   const [own, setOwn] = useState<{ busy: boolean; error: string; stuck: string }>({ busy: false, error: '', stuck: '' })
   const ownBusyRef = useRef(false)
   const busy = replying || own.busy // (Enter, Esc and the rest wait for it too — review p11-5)
@@ -841,7 +874,11 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
         <AgyProactiveFeedbackCard
           surveyDigest={screen.survey_digest}
           onDismiss={async () => {
-            await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest! })
+            await target.agyDismissSurvey?.({
+              survey_digest: screen.survey_digest!,
+              ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
+              ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
+            })
             readSessionsNow()
             await load()
           }}
@@ -861,6 +898,8 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
               workspace_path: screen.workspace_path!,
               trust_digest: screen.trust_digest!,
               action,
+              ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
+              ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
             })
             readSessionsNow()
             onClose()
@@ -880,9 +919,18 @@ export function ReplyDialog({ sessionId, agent, onLoaded, onClose, onOpenTermina
             reason={agySpecialReadonlyReason}
             screenDigest={screen?.screen_digest}
             onCloseDialog={
-              target.agyCloseDialog
+              target.agyCloseDialog &&
+              screen?.screen_digest &&
+              typeof screen?.pid === 'number' &&
+              screen.pid > 0 &&
+              typeof screen?.start === 'number' &&
+              screen.start > 0
                 ? async (sd) => {
-                    await target.agyCloseDialog!({ screen_digest: sd })
+                    await target.agyCloseDialog!({
+                      screen_digest: sd,
+                      pid: screen.pid,
+                      start: screen.start,
+                    })
                     readSessionsNow()
                     void load()
                   }
@@ -2333,7 +2381,11 @@ export function InlineReply({
         surveyDigest={screen.survey_digest}
         onDismiss={async () => {
           act?.()
-          await target.agyDismissSurvey?.({ survey_digest: screen.survey_digest! })
+          await target.agyDismissSurvey?.({
+            survey_digest: screen.survey_digest!,
+            ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
+            ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
+          })
           onRefreshStatus?.()
           onRefreshConvo?.()
           await load()
@@ -2363,6 +2415,8 @@ export function InlineReply({
             workspace_path: screen.workspace_path!,
             trust_digest: screen.trust_digest!,
             action,
+            ...(typeof screen.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
+            ...(typeof screen.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
           })
           onRefreshStatus?.()
           onRefreshConvo?.()
@@ -2382,15 +2436,24 @@ export function InlineReply({
   if (readonlyApproval) {
     if (!screen && !failed) return <p className="convo-ask-sent" role="status">{t('common.loading')}</p>
     if (inlineAgySpecialReadonlyReason) {
+      const inlineScreenHasProc =
+        typeof screen?.pid === 'number' && screen.pid > 0 && typeof screen?.start === 'number' && screen.start > 0
+      const inlineCanCloseDialog = Boolean(
+        target.agyCloseDialog && screen?.screen_digest && (target.hasProc || inlineScreenHasProc),
+      )
       return (
         <AgySpecialReadonlyCard
           reason={inlineAgySpecialReadonlyReason}
           screenDigest={screen?.screen_digest}
           onCloseDialog={
-            target.agyCloseDialog
+            inlineCanCloseDialog
               ? async (sd) => {
                   act?.()
-                  await target.agyCloseDialog!({ screen_digest: sd })
+                  await target.agyCloseDialog!({
+                    screen_digest: sd,
+                    ...(typeof screen?.pid === 'number' && screen.pid > 0 ? { pid: screen.pid } : {}),
+                    ...(typeof screen?.start === 'number' && screen.start > 0 ? { start: screen.start } : {}),
+                  })
                   onRefreshStatus?.()
                   onRefreshConvo?.()
                   void load()

@@ -2920,8 +2920,8 @@ func TestAgyClassfixV3RuneSafeDraftAndPausedQueuedLifecycle(t *testing.T) {
 	if got := runGuard("Trajectory — sub (2 steps)\nRead-only trajectory view\nuse /bots to return\n"); got != "dialog" {
 		t.Fatalf("guard(subagent) = %q, want dialog", got)
 	}
-	if got := runGuard("● Running build...\nesc to cancel   auto · Gemini Carbon · high\n"); got != "working" {
-		t.Fatalf("guard(working) = %q, want working", got)
+	if got := runGuard("● Running build...\nesc to cancel   auto · Gemini Carbon · high\n"); got != "running" {
+		t.Fatalf("guard(working) = %q, want running", got)
 	}
 }
 

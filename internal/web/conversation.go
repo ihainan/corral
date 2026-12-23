@@ -7330,161 +7330,7 @@ agy_recover_mode() {
   [ -n "$box" ] && [ "$agy_chev" = '>' ] || exit 27
   if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then exit 27; fi
 }
-# (Antigravity CLI: two-stage non-interrupting, non-exiting multi-line draft
-# clear for abox:<digest> — never presses Ctrl+C or bare Esc during a turn.)
-_agy_clear_pass() {
-  _cn=$1 _cc=$2
-  case $_cn in ''|*[!0-9]*) _cn=2 ;; esac
-  [ "$_cn" -lt 2 ] && _cn=2
-  [ "$_cn" -gt 256 ] && _cn=256
-  if [ "$mode" = tmux ]; then
-    check_tmux_pane || exit 22
-    tcmd send-keys -t "$p" 'M->' 9>&- || exit 6
-    _rem=$_cn
-    while [ "$_rem" -gt 0 ]; do
-      _b=$_rem
-      [ "$_b" -gt 16 ] && _b=16
-      _rem=$((_rem - _b))
-      set --
-      _j=0
-      while [ "$_j" -lt "$_b" ]; do
-        _j=$((_j + 1))
-        set -- "$@" C-u BSpace
-      done
-      check_tmux_pane || exit 22
-      tcmd send-keys -t "$p" "$@" 9>&- || exit 6
-    done
-    if [ "$_cc" = '!' ]; then
-      check_tmux_pane || exit 22
-      tcmd send-keys -t "$p" BSpace 9>&- || exit 6
-    fi
-  else
-    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_esc}>" >/dev/null 2>&1 9>&- || exit 6
-    _rem=$_cn
-    while [ "$_rem" -gt 0 ]; do
-      _b=$_rem
-      [ "$_b" -gt 16 ] && _b=16
-      _rem=$((_rem - _b))
-      _chunk=
-      _j=0
-      while [ "$_j" -lt "$_b" ]; do
-        _j=$((_j + 1))
-        _chunk="${_chunk}${_cu}${_bs}"
-      done
-      HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$_chunk" >/dev/null 2>&1 9>&- || exit 6
-    done
-    if [ "$_cc" = '!' ]; then
-      HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_bs}" >/dev/null 2>&1 9>&- || exit 6
-    fi
-  fi
-}
-_agy_footer_has_vim() {
-  printf '%s\n' "$1" | tr -d '\000\r' | LC_ALL=C awk '
-  function strip_sgr(s,  p) { p = s; gsub(/\033\[[0-9;:]*m/, "", p); sub(/[ 	]+$/, "", p); return p }
-  function is_div(s) { return (s ~ /^(\342\224\200)(\342\224\200)+.*(\342\224\200)(\342\224\200)+$/ && length(s) >= 12) }
-  { pl[NR] = strip_sgr($0) }
-  END {
-    bot = 0
-    for (i = NR; i >= 2; i--) {
-      if (pl[i] ~ /^[>!:]([ 	]|$)/) {
-        for (j = i + 1; j <= NR && j - i <= 88; j++) { if (is_div(pl[j])) { bot = j; break } }
-        break
-      }
-    }
-    if (!bot) exit 1
-    for (i = bot + 1; i <= NR; i++) {
-      if (pl[i] ~ /-- (NORMAL|VISUAL|V-LINE|V-BLOCK) --|\[(NORMAL|VISUAL|V-LINE|V-BLOCK)\]/) exit 0
-    }
-    exit 1
-  }'
-}
-_agy_box_has_attach() {
-  _att=$(printf '\360\237\223\216')
-  case $1 in *"$_att"*) return 0 ;; esac
-  return 1
-}
-_agy_box_has_folded() {
-  printf '%s\n' "$1" | LC_ALL=C awk '{a[NR]=$0} END {pi=0; for(i=2;i<NR;i++) if(a[i]~/^[>!:]([ 	]|$)/){pi=i;break}; if(!pi)exit 1; for(i=2;i<pi;i++) if(a[i]~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; if(pi+1<NR&&a[pi]~/^[>!:][ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?\t$/)exit 0; for(i=pi+1;i<NR;i++) if(a[i]~/^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; exit 1}'
-}
-_agy_box_has_draft() {
-  [ -n "$box" ] && [ "$agy_chev" = '>' ] || return 1
-  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then return 0; fi
-  if _agy_box_has_folded "$box"; then return 0; fi
-  if _agy_box_has_attach "$box"; then return 0; fi
-  return 1
-}
-agy_clear_draft() {
-  [ "$gate" = abox ] || exit 4
-  front_or_exit 3
-  _init_box=$box
-  _init_chev=${agy_chev:-'>'}
-  if _agy_box_has_attach "$_init_box"; then exit 10; fi
-  _init_folded=0
-  if _agy_box_has_folded "$_init_box"; then _init_folded=1; fi
-  _esc=$(printf '\033')
-  _cu=$(printf '\025')
-  _bs=$(printf '\177')
-  typing=1
-  _agy_clear_pass "${agy_lines:-2}" "$_init_chev"
-  sleep 0.12
-  front_or_exit 27
-  _agy_read_box || exit 11
-  [ -n "$box" ] || exit 11
-  if _agy_box_has_attach "$box"; then exit 10; fi
-  _ht=0
-  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then _ht=1; fi
-  # Stage 2 (P0-8): NEVER guess residual draft ownership via prefix/suffix or
-  # send blind ggdG without an explicit Vim mode marker in the footer below the
-  # box. Only send Esc + ggdG when Vim mode marker is present, curBox == initBox,
-  # and no folded lines or attachments exist; otherwise stop immediately (exit 11).
-  if [ "$_ht" = 1 ] || [ "$agy_chev" != '>' ]; then
-    front_or_exit 27
-    _has_vim=0
-    if _agy_footer_has_vim "$ags" 2>/dev/null; then _has_vim=1; fi
-    _same_box=0
-    [ "$box" = "$_init_box" ] && _same_box=1
-    if [ "$_ht" = 1 ]; then
-      _cur_folded=0
-      if _agy_box_has_folded "$box"; then _cur_folded=1; fi
-      if [ "$_has_vim" = 1 ] && [ "$_same_box" = 1 ] && [ "$agy_chev" = "$_init_chev" ] && [ "$_init_folded" = 0 ] && [ "$_cur_folded" = 0 ]; then
-        if [ "$mode" = tmux ]; then
-          check_tmux_pane || exit 22
-          tcmd send-keys -t "$p" Escape 9>&- || exit 6
-          tcmd send-keys -t "$p" g g d G 9>&- || exit 6
-        else
-          HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6
-          HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "ggdG" >/dev/null 2>&1 9>&- || exit 6
-        fi
-      else
-        exit 11
-      fi
-    elif [ "$agy_chev" = '!' ] && [ "$_init_chev" = '!' ]; then
-      if [ "$mode" = tmux ]; then
-        check_tmux_pane || exit 22
-        tcmd send-keys -t "$p" BSpace 9>&- || exit 6
-      else
-        HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_bs}" >/dev/null 2>&1 9>&- || exit 6
-      fi
-    elif [ "$agy_chev" = ':' ] && [ "$_init_chev" = ':' ]; then
-      if [ "$mode" = tmux ]; then
-        check_tmux_pane || exit 22
-        tcmd send-keys -t "$p" Escape 9>&- || exit 6
-      else
-        HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6
-      fi
-    else
-      exit 11
-    fi
-    sleep 0.12
-    front_or_exit 27
-    _agy_read_box || exit 11
-    _ht=0
-    if [ -n "$box" ] && printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then _ht=1; fi
-  fi
-  [ -n "$box" ] && [ "$agy_chev" = '>' ] && [ "$_ht" = 0 ] || exit 11
-  screen
-  exit 0
-}
+AGYCLEARDRAFT_BLOCK
 # (Before the paste: its box as it was, empty or a greyed suggestion — only
 # where the screen shows Claude Code's own conversation box. When the greyed
 # suggestion already holds the exact words being pasted, plain-text boxread()
@@ -7554,287 +7400,8 @@ tmux_cap() {
   tcmd capture-pane -p "$@" -t "$p" >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; check_tmux_pane || exit 22; exit 10; }
   check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
 }
-check_claude_inst() {
-  [ -n "$instid" ] || return 0
-  [ -n "$instlog" ] || exit 26
-  [ -f "$instlog" ] && [ ! -L "$instlog" ] && [ ! -L "${instlog%/*}" ] || exit 26
-  _itail=524288
-  [ "$v2" = "1" ] && _itail=4194304
-  tail -c "$_itail" "$instlog" 2>/dev/null | LC_ALL=C awk -v id="$instid" -v cx="$cx" -v v2="$v2" '
-function rmap(m, k) { for (k in m) delete m[k] }
-function rcx() { rmap(pend); rmap(c2c); rmap(w2c); rmap(eord); en=0 }
-function jstr(l, k, r, i, c, e, o) {
- if (!match(l, "\"" k "\"[ \t]*:[ \t]*\"")) return ""
- r=substr(l, RSTART+RLENGTH); e=0; o=""
- for (i=1; i<=length(r); i++) {
-  c=substr(r, i, 1)
-  if (e) { o=o c; e=0 } else if (c=="\\") e=1; else if (c=="\"") return o; else o=o c
- }
- return ""
-}
-function estr(l, k, p, r, i, c, o) {
- p=index(l, "\\\"" k "\\\":\\\""); if (p<=0) return ""
- r=substr(l, p+length(k)+7); o=""
- for (i=1; i<=length(r); i++) {
-  c=substr(r, i, 1); if (c=="\\" && substr(r, i+1, 1)=="\"") return o; o=o c
- }
- return ""
-}
-function cidof(l, p, r, i, c, o) {
- p=index(l, "Script running with cell ID "); if (p<=0) return ""
- r=substr(l, p+28); o=""
- for (i=1; i<=length(r); i++) {
-  c=substr(r, i, 1)
-  if (c==" " || c=="\t" || c=="\r" || c=="\n" || c=="\"" || c=="\\") break
-  o=o c
- }
- return o
-}
-function scb(l, u, s, n, i, c, d, ad, q, e, b, ck, ev, bt, bi, bu, ht) {
- if (!match(l, /"content"[ \t]*:[ \t]*\[/)) return 0
- s=substr(l, RSTART+RLENGTH); n=length(s)
- d=0; ad=1; q=0; e=0; ck=""; ev=0; bt=""; bi=""; bu=""; ht=0
- for (i=1; i<=n; i++) {
-  c=substr(s, i, 1)
-  if (q) {
-   if (e) { if (d==1 && ad==1) b=b c; e=0 }
-   else if (c=="\\") e=1
-   else if (c=="\"") {
-    q=0
-    if (d==1 && ad==1) {
-     if (ev) { if (ck=="type") bt=b; else if (ck=="id") bi=b; else if (ck=="tool_use_id") bu=b; ev=0; ck="" }
-     else ck=b
-    }
-   } else if (d==1 && ad==1) b=b c
-  } else {
-   if (c=="\"") { q=1; e=0; b="" }
-   else if (c==":" && d==1 && ad==1 && ck!="") ev=1
-   else if (c=="," && d==1 && ad==1) { ev=0; ck="" }
-   else if (c=="{") {
-    if (d==0 && ad==1) { bt=""; bi=""; bu=""; ck=""; ev=0 }
-    else if (d==1 && ad==1) { ev=0; ck="" }
-    d++
-   } else if (c=="}") {
-    d--
-    if (d==0 && ad==1) {
-     if (u) {
-      if ((bt=="tool_result" || (length(bt)>12 && substr(bt, length(bt)-11)=="_tool_result")) && bu!="") {
-       ht=1; done[bu]=1; if (bu==id) answered=1
-      }
-     } else {
-      if ((bt=="tool_use" || (v2=="1" && bt=="server_tool_use")) && bi!="") {
-       pend[bi]=1; if (bi==id) { seen=1; interrupted=0 }
-      } else if (length(bt)>12 && substr(bt, length(bt)-11)=="_tool_result" && bu!="") {
-       done[bu]=1; if (bu==id) answered=1
-      }
-     }
-     bt=""; bi=""; bu=""
-    }
-   } else if (c=="[") { if (d==1 && ad==1) { ev=0; ck="" }; ad++ }
-   else if (c=="]") { ad--; if (ad==0) break }
-   else if (d==1 && ad==1 && ev && c!=" " && c!="\t") { ev=0; ck="" }
-  }
- }
- return ht
-}
-function cxex(nm) {
- return (nm=="exec_command" || nm=="shell" || nm=="shell_command" || nm=="container.exec" || nm=="local_shell" || nm=="exec")
-}
-function ptop(l, n, i, c, nc, d, q, e, b, ck, ev, vb) {
- tt=""; ts=""; tm=""; tc=""; n=length(l); d=0; q=0; e=0; ck=""; ev=0
- for (i=1; i<=n; i++) {
-  c=substr(l, i, 1)
-  if (q) {
-   if (e) { if (d==1) b=b c; e=0 }
-   else if (c=="\\") e=1
-   else if (c=="\"") {
-    q=0
-    if (d==1) {
-     if (ev) { if (ck=="type") tt=b; ev=0; ck="" } else ck=b
-    }
-   } else if (d==1) b=b c
-  } else {
-   if (d==0) { if (c==" " || c=="\t" || c=="\r") continue; if (c=="{") { d=1; continue }; return }
-   if (c=="\"") { q=1; e=0; b="" }
-   else if (c==":" && d==1 && ck!="") ev=1
-   else if (c=="," && d==1) { ev=0; ck="" }
-   else if (c=="{" || c=="[") { if (d==1) { ev=0; ck="" }; d++ }
-   else if (c=="}" || c=="]") { d--; if (d==0) break }
-   else if (d==1 && ev && c!=" " && c!="\t" && c!="\r") {
-    vb=c
-    while (i+1<=n) { nc=substr(l, i+1, 1); if (nc=="," || nc=="}" || nc==" " || nc=="\t" || nc=="\r") break; i++; vb=vb nc }
-    if (ck=="isSidechain") ts=vb; else if (ck=="isMeta") tm=vb; else if (ck=="isCompactSummary") tc=vb
-    ev=0; ck=""
-   }
-  }
- }
-}
-{
- ptop($0); norm=$0; gsub(/[ \t]*:[ \t]*/, ":", norm)
- if (cx=="1") {
-  if (tt=="event_msg") {
-   if (index(norm, "\"type\":\"task_started\"")>0 || index(norm, "\"type\":\"user_message\"")>0) rcx()
-   else if (index(norm, "\"type\":\"turn_aborted\"")>0 || index(norm, "\"type\":\"task_complete\"")>0 || index(norm, "\"type\":\"thread_rolled_back\"")>0) {
-    if (v2=="1" && seen) interrupted=1; rcx()
-   } else if (index(norm, "\"type\":\"item_completed\"")>0) {
-    if (index(norm, "\"item\":{\"type\":\"UserMessage\"")>0) rcx()
-    else if (index(norm, "\"type\":\"CommandExecution\"")>0 && index(norm, "\"status\":\"in_progress\"")==0) {
-     for (ei=1; ei<=en; ei++) {
-      ec=eord[ei]; if ((ec in pend) && !(ec in done)) { done[ec]=1; if (ec==id) answered=1; break }
-     }
-    }
-   }
-  } else if (tt=="response_item") {
-   if (index(norm, "\"type\":\"function_call\"")>0 || index(norm, "\"type\":\"custom_tool_call\"")>0) {
-    cid=jstr($0, "call_id")
-    if (cid!="") {
-     cn=jstr($0, "name")
-     if (index(norm, "\"type\":\"function_call\"")>0 && cn=="wait") {
-      wc=estr(norm, "cell_id")
-      if (wc!="") { w2c[cid]=wc; if ((wc in c2c) && !(c2c[wc] in done)) next }
-     }
-     if (!(cid in pend) && cxex(cn)) eord[++en]=cid
-     pend[cid]=1; if (cid==id) { seen=1; interrupted=0 }
-    }
-   } else if (index(norm, "\"type\":\"function_call_output\"")>0) {
-    cid=jstr($0, "call_id")
-    if (cid!="") {
-     done[cid]=1; if (cid==id) answered=1
-     if (cid in w2c) {
-      wc=w2c[cid]
-      if (wc in c2c) {
-       ec=c2c[wc]
-       if (index($0, "Script running with cell ID ")>0) { nc=cidof($0); if (nc!="") c2c[nc]=ec }
-       else { done[ec]=1; if (ec==id) answered=1 }
-      }
-     }
-    }
-   } else if (index(norm, "\"type\":\"custom_tool_call_output\"")>0) {
-    cid=jstr($0, "call_id")
-    if (cid!="") {
-     if (index($0, "Script running with cell ID ")>0) { nc=cidof($0); if (nc!="") c2c[nc]=cid }
-     else { done[cid]=1; if (cid==id) answered=1 }
-    }
-   }
-  }
- } else {
-  if (ts=="true" || tt=="progress") next
-  if (tt=="user") {
-   if (seen && index(norm, "Request interrupted by user")>0) interrupted=1
-   ht=0; if (index(norm, "tool_result")>0) ht=scb($0, 1)
-   if (!ht && tm!="true" && tc!="true") rmap(pend)
-  } else if (tt=="assistant") {
-   if (index(norm, "\"type\":\"tool_use\"")>0 || (v2=="1" && index(norm, "\"type\":\"server_tool_use\"")>0) || index(norm, "_tool_result\"")>0) scb($0, 0)
-  }
- }
-}
-END {
- for (k in done) delete pend[k]
- if (answered || interrupted) exit 25
- if (!seen || !(id in pend)) exit 26
- for (k in pend) if (k!=id) exit 26
- exit 0
-}'
-  _irc=$?
-  [ "$_irc" -eq 0 ] || exit "$_irc"
-}
-if [ "$gate" = asurvey ]; then
-  [ "$kind" = agy ] || exit 3
-  [ "$len" = keys ] && [ "$#" -eq 1 ] && [ "$1" = 0 ] || exit 4
-  case $agy in ''|*[!0-9a-f]*) exit 4 ;; esac
-  [ "${#agy}" -eq 16 ] || exit 4
-  command -v sha256sum >/dev/null 2>&1 || exit 11
-  _agy_verify_survey() {
-    _agy_read_box || return 11
-    [ -z "$box" ] || return 10
-    _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
-    [ "$_ag" = waiting ] && return 9
-    [ "$_ag" = survey ] || return 10
-    _sd=$(printf '%s\n' "$ags" | _agy_dig16_pipe)
-    [ "$_sd" = "$agy" ] || return 10
-    return 0
-  }
-  _agy_verify_survey || exit $?
-  sleep 0.08
-  front_or_exit 3
-  _agy_verify_survey || exit $?
-  typing=1
-  if [ "$mode" = tmux ]; then
-    check_tmux_pane || exit 22
-    tcmd send-keys -t "$p" -l '0' 9>&- || exit 6
-  else
-    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" '0' >/dev/null 2>&1 9>&- || exit 6
-  fi
-  _si=0
-  while [ "$_si" -lt 6 ]; do
-    _si=$((_si + 1))
-    sleep 0.1
-    _agy_read_ansi || continue
-    _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
-    [ "$_ag" != survey ] && exit 0
-  done
-  exit 5
-fi
-if [ "$gate" = atrust ]; then
-  [ "$kind" = agy ] || exit 3
-  [ "$len" = keys ] && [ "$#" -eq 0 ] || exit 4
-  case $agy in ''|*[!0-9a-f]*) exit 4 ;; esac
-  [ "${#agy}" -eq 16 ] || exit 4
-  command -v sha256sum >/dev/null 2>&1 || exit 11
-  _agy_read_trust() {
-    _agy_read_ansi || return 11
-    if ! _tr_out=$(printf '%s\n' "$ags" | _agy_trust_pipe 2>/dev/null); then
-      _ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
-      [ "$_ag" = waiting ] && return 9
-      return 10
-    fi
-    _tsel=$(printf '%s\n' "$_tr_out" | LC_ALL=C sed -n '1p')
-    _tdig=$(printf '%s\n' "$_tr_out" | LC_ALL=C sed '1d' | sha256sum | cut -c1-16)
-    [ "$_tdig" = "$agy" ] || return 10
-    return 0
-  }
-  _agy_send_tk() {
-    if [ "$mode" = tmux ]; then
-      check_tmux_pane || exit 22
-      tcmd send-keys -t "$p" "$1" 9>&- || exit 6
-    else
-      HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$2" >/dev/null 2>&1 9>&- || exit 6
-    fi
-  }
-  _agy_read_trust || exit $?
-  typing=1
-  if [ "$agy_tact" = exit ]; then
-    _agy_send_tk Escape esc
-  else
-    if [ "$_tsel" = 1 ]; then
-      _agy_send_tk Up up
-      _tm=0 _ti=0
-      while [ "$_ti" -lt 4 ]; do
-        _ti=$((_ti + 1))
-        sleep 0.1
-        front_or_exit 23
-        if _agy_read_trust && [ "$_tsel" = 0 ]; then _tm=1; break; fi
-      done
-      [ "$_tm" = 1 ] || exit 23
-    fi
-    front_or_exit 3
-    _agy_send_tk Enter enter
-  fi
-  _ti=0
-  while [ "$_ti" -lt 8 ]; do
-    _ti=$((_ti + 1))
-    sleep 0.1
-    if [ "$agy_tact" = exit ]; then
-      front || exit 0
-    fi
-    if ! _agy_read_ansi; then
-      [ "$agy_tact" = exit ] && exit 0
-      continue
-    fi
-    if ! printf '%s\n' "$ags" | _agy_trust_pipe >/dev/null 2>&1; then exit 0; fi
-  done
-  exit 5
-fi
+CHECKCLAUDEINST_BLOCK
+AGYSURVEYTRUST_BLOCK
 if [ -n "$gate" ]; then
   waiting
   case $gate in
@@ -8042,85 +7609,7 @@ if [ -n "$gate" ]; then
   # alone, its list out of sight, is a subagent's — review560.)
   case $len:$gate in keys:enter|keys:box:*|keys:rawbox:*) owned 1 0 ;; *) owned 0 0 ;; esac
 fi
-dv_check_enter() {
-  _dv_saved_k=$k
-  case $dvwant in ''|*[!0-9a-f]*) exit 20;; esac
-  if [ "$dv_moved" = 1 ]; then sleep 0.15; fi
-  front_or_exit 3
-  k=$_dv_saved_k
-  if [ "$mode" = tmux ]; then
-    check_tmux_pane || exit 22
-    dvs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 20
-    check_tmux_pane || exit 22
-  else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 20; fi
-  [ -n "$dvs" ] || exit 20
-  printf '%s\n' "$dvs" | DVSELPIPE 2>/dev/null || exit 20
-}
-_repdig_pipe() { REPLYDIGITPIPE; }
-reply_check_digit() {
-  _rd_saved_k=$k
-  _rd_digit=$1
-  [ "$dv" != reply ] || exit 21
-  front_or_exit 3
-  k=$_rd_saved_k
-  if [ "$mode" = tmux ]; then
-    lk=$(mktemp) || exit 21
-    check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
-    tcmd capture-pane -p -t "$p" >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; check_tmux_pane || exit 22; exit 21; }
-    check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
-  else
-    lk=$(mktemp) || exit 21
-    if [ -n "$agyreply" ] || [ "$kind" = agy ]; then
-      { ` + herdrTailSh(`"$p"`, false) + `; } >"$lk" || { rm -f "$lk"; lk=; exit 21; }
-    else
-      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 21; }
-    fi
-  fi
-  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 21; }
-  case $gate in
-  replycd:*)
-    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 21; }
-    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
-    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
-    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
-    rm -f "$lk2"; lk2=
-    case $_cs in ''|*[!0-9]*) rm -f "$lk"; lk=; exit 10;; esac
-    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || { rm -f "$lk"; lk=; exit 10; }
-    cat "$lk" | _repdig_pipe 2>/dev/null || { rm -f "$lk"; lk=; exit 21; } ;;
-  reply:*)
-    cat "$lk" | _repdig_pipe 2>/dev/null || { rm -f "$lk"; lk=; exit 21; }
-    d=$(cat "$lk" | steady_pipe | sha256sum)
-    [ "${d%% *}" = "${gate#reply:}" ] || { rm -f "$lk"; lk=; exit 20; } ;;
-  esac
-  rm -f "$lk"; lk=
-}
-# (Before the Ctrl+U that follows a Ctrl+E: the caret moved and no word changed.)
-reply_check_same() {
-  if [ "$mode" = tmux ]; then
-    tmux_cap
-  else
-    lk=$(mktemp) || exit 10
-    if [ -n "$agyreply" ] || [ "$kind" = agy ]; then
-      { ` + herdrTailSh(`"$p"`, false) + `; } >"$lk" || { rm -f "$lk"; lk=; exit 10; }
-    else
-      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 10; }
-    fi
-  fi
-  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
-  case $gate in
-  replycd:*)
-    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 10; }
-    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
-    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
-    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
-    rm -f "$lk2" "$lk"; lk2=; lk=
-    case $_cs in ''|*[!0-9]*) exit 10;; esac
-    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
-  *)
-    d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
-    [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
-  esac
-}
+REPLYCHECK_BLOCK
 if [ "$mode" = tmux ]; then
   check_tmux_pane || exit 22
   if [ "$len" = keys ]; then
@@ -8364,7 +7853,542 @@ fi`
 	isAgyBoxGate := strings.HasPrefix(gate, "afree:") || strings.HasPrefix(gate, "abox:") || strings.HasPrefix(gate, "amode:") || isAgySendNowGate
 	isAgyGuardGate := gate == "astop" || gate == "aescp" || strings.HasPrefix(gate, "aescp:") || isAgySurveyGate || isAgyTrustGate
 	isLookGate := gate == "look" || strings.HasPrefix(gate, "look:")
+	isReplyGate := strings.Contains(gate, "reply")
 	isAgyGate := isAgyBoxGate || isAgyGuardGate || strings.HasPrefix(gate, "areply:") || strings.HasPrefix(gate, "areplyv2:")
+
+	subAgyClearDraft := "agy_clear_draft() { exit 4; }"
+	if strings.HasPrefix(gate, "abox:") {
+		subAgyClearDraft = `_agy_clear_pass() {
+  _cn=$1 _cc=$2
+  case $_cn in ''|*[!0-9]*) _cn=2 ;; esac
+  [ "$_cn" -lt 2 ] && _cn=2
+  [ "$_cn" -gt 256 ] && _cn=256
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    tcmd send-keys -t "$p" 'M->' 9>&- || exit 6
+    _rem=$_cn
+    while [ "$_rem" -gt 0 ]; do
+      _b=$_rem
+      [ "$_b" -gt 16 ] && _b=16
+      _rem=$((_rem - _b))
+      set --
+      _j=0
+      while [ "$_j" -lt "$_b" ]; do
+        _j=$((_j + 1))
+        set -- "$@" C-u BSpace
+      done
+      check_tmux_pane || exit 22
+      tcmd send-keys -t "$p" "$@" 9>&- || exit 6
+    done
+    if [ "$_cc" = '!' ]; then
+      check_tmux_pane || exit 22
+      tcmd send-keys -t "$p" BSpace 9>&- || exit 6
+    fi
+  else
+    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_esc}>" >/dev/null 2>&1 9>&- || exit 6
+    _rem=$_cn
+    while [ "$_rem" -gt 0 ]; do
+      _b=$_rem
+      [ "$_b" -gt 16 ] && _b=16
+      _rem=$((_rem - _b))
+      _chunk=
+      _j=0
+      while [ "$_j" -lt "$_b" ]; do
+        _j=$((_j + 1))
+        _chunk="${_chunk}${_cu}${_bs}"
+      done
+      HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$_chunk" >/dev/null 2>&1 9>&- || exit 6
+    done
+    if [ "$_cc" = '!' ]; then
+      HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_bs}" >/dev/null 2>&1 9>&- || exit 6
+    fi
+  fi
+}
+_agy_footer_has_vim() {
+  printf '%s\n' "$1" | tr -d '\000\r' | LC_ALL=C awk '
+  function strip_sgr(s,  p) { p = s; gsub(/\033\[[0-9;:]*m/, "", p); sub(/[ 	]+$/, "", p); return p }
+  function is_div(s) { return (s ~ /^(\342\224\200)(\342\224\200)+.*(\342\224\200)(\342\224\200)+$/ && length(s) >= 12) }
+  { pl[NR] = strip_sgr($0) }
+  END {
+    bot = 0
+    for (i = NR; i >= 2; i--) {
+      if (pl[i] ~ /^[>!:]([ 	]|$)/) {
+        for (j = i + 1; j <= NR && j - i <= 88; j++) { if (is_div(pl[j])) { bot = j; break } }
+        break
+      }
+    }
+    if (!bot) exit 1
+    for (i = bot + 1; i <= NR; i++) {
+      if (pl[i] ~ /-- (NORMAL|VISUAL|V-LINE|V-BLOCK) --|\[(NORMAL|VISUAL|V-LINE|V-BLOCK)\]/) exit 0
+    }
+    exit 1
+  }'
+}
+_agy_box_has_attach() {
+  _att=$(printf '\360\237\223\216')
+  case $1 in *"$_att"*) return 0 ;; esac
+  return 1
+}
+_agy_box_has_folded() {
+  printf '%s\n' "$1" | LC_ALL=C awk '{a[NR]=$0} END {pi=0; for(i=2;i<NR;i++) if(a[i]~/^[>!:]([ 	]|$)/){pi=i;break}; if(!pi)exit 1; for(i=2;i<pi;i++) if(a[i]~/^[ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; if(pi+1<NR&&a[pi]~/^[>!:][ 	]*\342\206\221[ 	]+[0-9]+[ 	]+more[ 	]+lines?\t$/)exit 0; for(i=pi+1;i<NR;i++) if(a[i]~/^[ 	]*\342\206\223[ 	]+[0-9]+[ 	]+more[ 	]+lines?[ 	]*$/)exit 0; exit 1}'
+}
+_agy_box_has_draft() {
+  [ -n "$box" ] && [ "$agy_chev" = '>' ] || return 1
+  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then return 0; fi
+  if _agy_box_has_folded "$box"; then return 0; fi
+  if _agy_box_has_attach "$box"; then return 0; fi
+  return 1
+}
+agy_clear_draft() {
+  [ "$gate" = abox ] || exit 4
+  front_or_exit 3
+  _init_box=$box
+  _init_chev=${agy_chev:-'>'}
+  if _agy_box_has_attach "$_init_box"; then exit 10; fi
+  _init_folded=0
+  if _agy_box_has_folded "$_init_box"; then _init_folded=1; fi
+  _esc=$(printf '\033')
+  _cu=$(printf '\025')
+  _bs=$(printf '\177')
+  typing=1
+  _agy_clear_pass "${agy_lines:-2}" "$_init_chev"
+  sleep 0.12
+  front_or_exit 27
+  _agy_read_box || exit 11
+  [ -n "$box" ] || exit 11
+  if _agy_box_has_attach "$box"; then exit 10; fi
+  _ht=0
+  if printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then _ht=1; fi
+  if [ "$_ht" = 1 ] || [ "$agy_chev" != '>' ]; then
+    front_or_exit 27
+    _has_vim=0
+    if _agy_footer_has_vim "$ags" 2>/dev/null; then _has_vim=1; fi
+    _same_box=0
+    [ "$box" = "$_init_box" ] && _same_box=1
+    if [ "$_ht" = 1 ]; then
+      _cur_folded=0
+      if _agy_box_has_folded "$box"; then _cur_folded=1; fi
+      if [ "$_has_vim" = 1 ] && [ "$_same_box" = 1 ] && [ "$agy_chev" = "$_init_chev" ] && [ "$_init_folded" = 0 ] && [ "$_cur_folded" = 0 ]; then
+        if [ "$mode" = tmux ]; then
+          check_tmux_pane || exit 22
+          tcmd send-keys -t "$p" Escape 9>&- || exit 6
+          tcmd send-keys -t "$p" g g d G 9>&- || exit 6
+        else
+          HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6
+          HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "ggdG" >/dev/null 2>&1 9>&- || exit 6
+        fi
+      else
+        exit 11
+      fi
+    elif [ "$agy_chev" = '!' ] && [ "$_init_chev" = '!' ]; then
+      if [ "$mode" = tmux ]; then
+        check_tmux_pane || exit 22
+        tcmd send-keys -t "$p" BSpace 9>&- || exit 6
+      else
+        HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "${_bs}" >/dev/null 2>&1 9>&- || exit 6
+      fi
+    elif [ "$agy_chev" = ':' ] && [ "$_init_chev" = ':' ]; then
+      if [ "$mode" = tmux ]; then
+        check_tmux_pane || exit 22
+        tcmd send-keys -t "$p" Escape 9>&- || exit 6
+      else
+        HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6
+      fi
+    else
+      exit 11
+    fi
+    sleep 0.12
+    front_or_exit 27
+    _agy_read_box || exit 11
+    _ht=0
+    if [ -n "$box" ] && printf '%s\n' "$box" | _agybox_hastext 2>/dev/null; then _ht=1; fi
+  fi
+  [ -n "$box" ] && [ "$agy_chev" = '>' ] && [ "$_ht" = 0 ] || exit 11
+  screen
+  exit 0
+}`
+	}
+
+	subCheckClaudeInst := `check_claude_inst() { [ -z "$instid" ] || exit 26; }`
+	if isReplyGate && inst.ID != "" {
+		subCheckClaudeInst = `check_claude_inst() {
+  [ -n "$instid" ] || return 0
+  [ -n "$instlog" ] || exit 26
+  [ -f "$instlog" ] && [ ! -L "$instlog" ] && [ ! -L "${instlog%/*}" ] || exit 26
+  _itail=524288
+  [ "$v2" = "1" ] && _itail=4194304
+  tail -c "$_itail" "$instlog" 2>/dev/null | LC_ALL=C awk -v id="$instid" -v cx="$cx" -v v2="$v2" '
+function rmap(m, k) { for (k in m) delete m[k] }
+function rcx() { rmap(pend); rmap(c2c); rmap(w2c); rmap(eord); en=0 }
+function jstr(l, k, r, i, c, e, o) {
+ if (!match(l, "\"" k "\"[ \t]*:[ \t]*\"")) return ""
+ r=substr(l, RSTART+RLENGTH); e=0; o=""
+ for (i=1; i<=length(r); i++) {
+  c=substr(r, i, 1)
+  if (e) { o=o c; e=0 } else if (c=="\\") e=1; else if (c=="\"") return o; else o=o c
+ }
+ return ""
+}
+function estr(l, k, p, r, i, c, o) {
+ p=index(l, "\\\"" k "\\\":\\\""); if (p<=0) return ""
+ r=substr(l, p+length(k)+7); o=""
+ for (i=1; i<=length(r); i++) {
+  c=substr(r, i, 1); if (c=="\\" && substr(r, i+1, 1)=="\"") return o; o=o c
+ }
+ return ""
+}
+function cidof(l, p, r, i, c, o) {
+ p=index(l, "Script running with cell ID "); if (p<=0) return ""
+ r=substr(l, p+28); o=""
+ for (i=1; i<=length(r); i++) {
+  c=substr(r, i, 1)
+  if (c==" " || c=="\t" || c=="\r" || c=="\n" || c=="\"" || c=="\\") break
+  o=o c
+ }
+ return o
+}
+function scb(l, u, s, n, i, c, d, ad, q, e, b, ck, ev, bt, bi, bu, ht) {
+ if (!match(l, /"content"[ \t]*:[ \t]*\[/)) return 0
+ s=substr(l, RSTART+RLENGTH); n=length(s)
+ d=0; ad=1; q=0; e=0; ck=""; ev=0; bt=""; bi=""; bu=""; ht=0
+ for (i=1; i<=n; i++) {
+  c=substr(s, i, 1)
+  if (q) {
+   if (e) { if (d==1 && ad==1) b=b c; e=0 }
+   else if (c=="\\") e=1
+   else if (c=="\"") {
+    q=0
+    if (d==1 && ad==1) {
+     if (ev) { if (ck=="type") bt=b; else if (ck=="id") bi=b; else if (ck=="tool_use_id") bu=b; ev=0; ck="" }
+     else ck=b
+    }
+   } else if (d==1 && ad==1) b=b c
+  } else {
+   if (c=="\"") { q=1; e=0; b="" }
+   else if (c==":" && d==1 && ad==1 && ck!="") ev=1
+   else if (c=="," && d==1 && ad==1) { ev=0; ck="" }
+   else if (c=="{") {
+    if (d==0 && ad==1) { bt=""; bi=""; bu=""; ck=""; ev=0 }
+    else if (d==1 && ad==1) { ev=0; ck="" }
+    d++
+   } else if (c=="}") {
+    d--
+    if (d==0 && ad==1) {
+     if (u) {
+      if ((bt=="tool_result" || (length(bt)>12 && substr(bt, length(bt)-11)=="_tool_result")) && bu!="") {
+       ht=1; done[bu]=1; if (bu==id) answered=1
+      }
+     } else {
+      if ((bt=="tool_use" || (v2=="1" && bt=="server_tool_use")) && bi!="") {
+       pend[bi]=1; if (bi==id) { seen=1; interrupted=0 }
+      } else if (length(bt)>12 && substr(bt, length(bt)-11)=="_tool_result" && bu!="") {
+       done[bu]=1; if (bu==id) answered=1
+      }
+     }
+     bt=""; bi=""; bu=""
+    }
+   } else if (c=="[") { if (d==1 && ad==1) { ev=0; ck="" }; ad++ }
+   else if (c=="]") { ad--; if (ad==0) break }
+   else if (d==1 && ad==1 && ev && c!=" " && c!="\t") { ev=0; ck="" }
+  }
+ }
+ return ht
+}
+function cxex(nm) {
+ return (nm=="exec_command" || nm=="shell" || nm=="shell_command" || nm=="container.exec" || nm=="local_shell" || nm=="exec")
+}
+function ptop(l, n, i, c, nc, d, q, e, b, ck, ev, vb) {
+ tt=""; ts=""; tm=""; tc=""; n=length(l); d=0; q=0; e=0; ck=""; ev=0
+ for (i=1; i<=n; i++) {
+  c=substr(l, i, 1)
+  if (q) {
+   if (e) { if (d==1) b=b c; e=0 }
+   else if (c=="\\") e=1
+   else if (c=="\"") {
+    q=0
+    if (d==1) {
+     if (ev) { if (ck=="type") tt=b; ev=0; ck="" } else ck=b
+    }
+   } else if (d==1) b=b c
+  } else {
+   if (d==0) { if (c==" " || c=="\t" || c=="\r") continue; if (c=="{") { d=1; continue }; return }
+   if (c=="\"") { q=1; e=0; b="" }
+   else if (c==":" && d==1 && ck!="") ev=1
+   else if (c=="," && d==1) { ev=0; ck="" }
+   else if (c=="{" || c=="[") { if (d==1) { ev=0; ck="" }; d++ }
+   else if (c=="}" || c=="]") { d--; if (d==0) break }
+   else if (d==1 && ev && c!=" " && c!="\t" && c!="\r") {
+    vb=c
+    while (i+1<=n) { nc=substr(l, i+1, 1); if (nc=="," || nc=="}" || nc==" " || nc=="\t" || nc=="\r") break; i++; vb=vb nc }
+    if (ck=="isSidechain") ts=vb; else if (ck=="isMeta") tm=vb; else if (ck=="isCompactSummary") tc=vb
+    ev=0; ck=""
+   }
+  }
+ }
+}
+{
+ ptop($0); norm=$0; gsub(/[ \t]*:[ \t]*/, ":", norm)
+ if (cx=="1") {
+  if (tt=="event_msg") {
+   if (index(norm, "\"type\":\"task_started\"")>0 || index(norm, "\"type\":\"user_message\"")>0) rcx()
+   else if (index(norm, "\"type\":\"turn_aborted\"")>0 || index(norm, "\"type\":\"task_complete\"")>0 || index(norm, "\"type\":\"thread_rolled_back\"")>0) {
+    if (v2=="1" && seen) interrupted=1; rcx()
+   } else if (index(norm, "\"type\":\"item_completed\"")>0) {
+    if (index(norm, "\"item\":{\"type\":\"UserMessage\"")>0) rcx()
+    else if (index(norm, "\"type\":\"CommandExecution\"")>0 && index(norm, "\"status\":\"in_progress\"")==0) {
+     for (ei=1; ei<=en; ei++) {
+      ec=eord[ei]; if ((ec in pend) && !(ec in done)) { done[ec]=1; if (ec==id) answered=1; break }
+     }
+    }
+   }
+  } else if (tt=="response_item") {
+   if (index(norm, "\"type\":\"function_call\"")>0 || index(norm, "\"type\":\"custom_tool_call\"")>0) {
+    cid=jstr($0, "call_id")
+    if (cid!="") {
+     cn=jstr($0, "name")
+     if (index(norm, "\"type\":\"function_call\"")>0 && cn=="wait") {
+      wc=estr(norm, "cell_id")
+      if (wc!="") { w2c[cid]=wc; if ((wc in c2c) && !(c2c[wc] in done)) next }
+     }
+     if (!(cid in pend) && cxex(cn)) eord[++en]=cid
+     pend[cid]=1; if (cid==id) { seen=1; interrupted=0 }
+    }
+   } else if (index(norm, "\"type\":\"function_call_output\"")>0) {
+    cid=jstr($0, "call_id")
+    if (cid!="") {
+     done[cid]=1; if (cid==id) answered=1
+     if (cid in w2c) {
+      wc=w2c[cid]
+      if (wc in c2c) {
+       ec=c2c[wc]
+       if (index($0, "Script running with cell ID ")>0) { nc=cidof($0); if (nc!="") c2c[nc]=ec }
+       else { done[ec]=1; if (ec==id) answered=1 }
+      }
+     }
+    }
+   } else if (index(norm, "\"type\":\"custom_tool_call_output\"")>0) {
+    cid=jstr($0, "call_id")
+    if (cid!="") {
+     if (index($0, "Script running with cell ID ")>0) { nc=cidof($0); if (nc!="") c2c[nc]=cid }
+     else { done[cid]=1; if (cid==id) answered=1 }
+    }
+   }
+  }
+ } else {
+  if (ts=="true" || tt=="progress") next
+  if (tt=="user") {
+   if (seen && index(norm, "Request interrupted by user")>0) interrupted=1
+   ht=0; if (index(norm, "tool_result")>0) ht=scb($0, 1)
+   if (!ht && tm!="true" && tc!="true") rmap(pend)
+  } else if (tt=="assistant") {
+   if (index(norm, "\"type\":\"tool_use\"")>0 || (v2=="1" && index(norm, "\"type\":\"server_tool_use\"")>0) || index(norm, "_tool_result\"")>0) scb($0, 0)
+  }
+ }
+}
+END {
+ for (k in done) delete pend[k]
+ if (answered || interrupted) exit 25
+ if (!seen || !(id in pend)) exit 26
+ for (k in pend) if (k!=id) exit 26
+ exit 0
+}'
+  _irc=$?
+  [ "$_irc" -eq 0 ] || exit "$_irc"
+}`
+	}
+
+	subAgySurveyTrust := ""
+	if isAgySurveyGate {
+		subAgySurveyTrust = `if [ "$gate" = asurvey ]; then
+  [ "$kind" = agy ] || exit 3
+  [ "$len" = keys ] && [ "$#" -eq 1 ] && [ "$1" = 0 ] || exit 4
+  case $agy in ''|*[!0-9a-f]*) exit 4 ;; esac
+  [ "${#agy}" -eq 16 ] || exit 4
+  command -v sha256sum >/dev/null 2>&1 || exit 11
+  _agy_verify_survey() {
+    _agy_read_box || return 11
+    [ -z "$box" ] || return 10
+    _asurvey_ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+    [ "$_asurvey_ag" = waiting ] && return 9
+    [ "$_asurvey_ag" = survey ] || return 10
+    _asurvey_sd=$(printf '%s\n' "$ags" | _agy_dig16_pipe)
+    [ "$_asurvey_sd" = "$agy" ] || return 10
+    return 0
+  }
+  _agy_verify_survey || exit $?
+  sleep 0.08
+  front_or_exit 3
+  _agy_verify_survey || exit $?
+  typing=1
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    tcmd send-keys -t "$p" -l '0' 9>&- || exit 6
+  else
+    HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" '0' >/dev/null 2>&1 9>&- || exit 6
+  fi
+  _asurvey_i=0
+  while [ "$_asurvey_i" -lt 6 ]; do
+    _asurvey_i=$((_asurvey_i + 1))
+    sleep 0.1
+    _agy_read_ansi || continue
+    _asurvey_ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+    [ "$_asurvey_ag" != survey ] && exit 0
+  done
+  exit 5
+fi`
+	} else if isAgyTrustGate {
+		subAgySurveyTrust = `if [ "$gate" = atrust ]; then
+  [ "$kind" = agy ] || exit 3
+  [ "$len" = keys ] && [ "$#" -eq 0 ] || exit 4
+  case $agy in ''|*[!0-9a-f]*) exit 4 ;; esac
+  [ "${#agy}" -eq 16 ] || exit 4
+  command -v sha256sum >/dev/null 2>&1 || exit 11
+  _agy_read_trust() {
+    _agy_read_ansi || return 11
+    if ! _atrust_out=$(printf '%s\n' "$ags" | _agy_trust_pipe 2>/dev/null); then
+      _atrust_ag=$(printf '%s\n' "$ags" | _agy_guard_pipe 2>/dev/null)
+      [ "$_atrust_ag" = waiting ] && return 9
+      return 10
+    fi
+    _atrust_sel=$(printf '%s\n' "$_atrust_out" | LC_ALL=C sed -n '1p')
+    _atrust_dig=$(printf '%s\n' "$_atrust_out" | LC_ALL=C sed '1d' | sha256sum | cut -c1-16)
+    [ "$_atrust_dig" = "$agy" ] || return 10
+    return 0
+  }
+  _agy_send_tk() {
+    if [ "$mode" = tmux ]; then
+      check_tmux_pane || exit 22
+      tcmd send-keys -t "$p" "$1" 9>&- || exit 6
+    else
+      HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$2" >/dev/null 2>&1 9>&- || exit 6
+    fi
+  }
+  _agy_read_trust || exit $?
+  typing=1
+  if [ "$agy_tact" = exit ]; then
+    _agy_send_tk Escape esc
+  else
+    if [ "$_atrust_sel" = 1 ]; then
+      _agy_send_tk Up up
+      _atrust_m=0 _atrust_i=0
+      while [ "$_atrust_i" -lt 4 ]; do
+        _atrust_i=$((_atrust_i + 1))
+        sleep 0.1
+        front_or_exit 23
+        if _agy_read_trust && [ "$_atrust_sel" = 0 ]; then _atrust_m=1; break; fi
+      done
+      [ "$_atrust_m" = 1 ] || exit 23
+    fi
+    front_or_exit 3
+    _agy_send_tk Enter enter
+  fi
+  _atrust_i=0
+  while [ "$_atrust_i" -lt 8 ]; do
+    _atrust_i=$((_atrust_i + 1))
+    sleep 0.1
+    if [ "$agy_tact" = exit ]; then
+      front
+      _atrust_frc=$?
+      [ "$_atrust_frc" -eq 22 ] && exit 22
+      [ "$_atrust_frc" -ne 0 ] && exit 0
+    fi
+    if ! _agy_read_ansi; then
+      continue
+    fi
+    if ! printf '%s\n' "$ags" | _agy_trust_pipe >/dev/null 2>&1; then exit 0; fi
+  done
+  exit 5
+fi`
+	}
+
+	subReplyCheck := `dv_check_enter() { exit 20; }
+reply_check_digit() { exit 21; }
+reply_check_same() { exit 10; }`
+	if isReplyGate {
+		subReplyCheck = `dv_check_enter() {
+  _dv_saved_k=$k
+  case $dvwant in ''|*[!0-9a-f]*) exit 20;; esac
+  if [ "$dv_moved" = 1 ]; then sleep 0.15; fi
+  front_or_exit 3
+  k=$_dv_saved_k
+  if [ "$mode" = tmux ]; then
+    check_tmux_pane || exit 22
+    dvs=$(tcmd capture-pane -p -t "$p" 2>/dev/null 9>&-) || exit 20
+    check_tmux_pane || exit 22
+  else dvs=$(HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible 2>/dev/null 9>&-) || exit 20; fi
+  [ -n "$dvs" ] || exit 20
+  printf '%s\n' "$dvs" | DVSELPIPE 2>/dev/null || exit 20
+}
+_repdig_pipe() { REPLYDIGITPIPE; }
+reply_check_digit() {
+  _rd_saved_k=$k
+  _rd_digit=$1
+  [ "$dv" != reply ] || exit 21
+  front_or_exit 3
+  k=$_rd_saved_k
+  if [ "$mode" = tmux ]; then
+    lk=$(mktemp) || exit 21
+    check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+    tcmd capture-pane -p -t "$p" >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; check_tmux_pane || exit 22; exit 21; }
+    check_tmux_pane || { rm -f "$lk"; lk=; exit 22; }
+  else
+    lk=$(mktemp) || exit 21
+    if [ -n "$agyreply" ] || [ "$kind" = agy ]; then
+      { ` + herdrTailSh(`"$p"`, false) + `; } >"$lk" || { rm -f "$lk"; lk=; exit 21; }
+    else
+      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 21; }
+    fi
+  fi
+  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 21; }
+  case $gate in
+  replycd:*)
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 21; }
+    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2"; lk2=
+    case $_cs in ''|*[!0-9]*) rm -f "$lk"; lk=; exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | _repdig_pipe 2>/dev/null || { rm -f "$lk"; lk=; exit 21; } ;;
+  reply:*)
+    cat "$lk" | _repdig_pipe 2>/dev/null || { rm -f "$lk"; lk=; exit 21; }
+    d=$(cat "$lk" | steady_pipe | sha256sum)
+    [ "${d%% *}" = "${gate#reply:}" ] || { rm -f "$lk"; lk=; exit 20; } ;;
+  esac
+  rm -f "$lk"; lk=
+}
+reply_check_same() {
+  if [ "$mode" = tmux ]; then
+    tmux_cap
+  else
+    lk=$(mktemp) || exit 10
+    if [ -n "$agyreply" ] || [ "$kind" = agy ]; then
+      { ` + herdrTailSh(`"$p"`, false) + `; } >"$lk" || { rm -f "$lk"; lk=; exit 10; }
+    else
+      HERDR_SOCKET_PATH=$sock herdr pane read "$p" --source visible >"$lk" 2>/dev/null 9>&- || { rm -f "$lk"; lk=; exit 10; }
+    fi
+  fi
+  [ -s "$lk" ] || { rm -f "$lk"; lk=; exit 10; }
+  case $gate in
+  replycd:*)
+    lk2=$(mktemp) || { rm -f "$lk"; lk=; exit 10; }
+    cat "$lk" | steady_pipe | countdown_pipe >"$lk2"
+    _cs=$(LC_ALL=C sed -n '1p' "$lk2")
+    d=$(LC_ALL=C sed '1d' "$lk2" | sha256sum)
+    rm -f "$lk2" "$lk"; lk2=; lk=
+    case $_cs in ''|*[!0-9]*) exit 10;; esac
+    [ "$_cs" -ge "$_cdmin" ] && [ "$_cs" -le "$_cdmax" ] && [ "${d%% *}" = "$_cdhash" ] || exit 10 ;;
+  *)
+    d=$(cat "$lk" | steady_pipe | sha256sum); rm -f "$lk"; lk=
+    [ "${d%% *}" = "${gate#reply:}" ] || exit 10 ;;
+  esac
+}`
+	}
+
+	script = strings.ReplaceAll(script, "AGYCLEARDRAFT_BLOCK", subAgyClearDraft)
+	script = strings.ReplaceAll(script, "CHECKCLAUDEINST_BLOCK", subCheckClaudeInst)
+	script = strings.ReplaceAll(script, "AGYSURVEYTRUST_BLOCK", subAgySurveyTrust)
+	script = strings.ReplaceAll(script, "REPLYCHECK_BLOCK", subReplyCheck)
 	subAgyBox, subAgyHasText, subAgyMeta, subAgyGuard := compactAwkPipe(agyBoxPipe), compactAwkPipe(agyBoxHasTextPipe), compactAwkPipe(agyBoxMetaPipe), compactAwkPipe(agyScreenGuardPipe)
 	subAgyQDig := "return 1"
 	if isAgySendNowGate {
@@ -8396,11 +8420,24 @@ fi`
 			subAgyHasText = "return 1"
 		}
 	}
-	if gate == "" || isAgyGate {
+	if gate == "" || isAgyGate || isLookGate {
 		subOCBox, subDVBox, subDVSel, subCountdown = "return 1", "return 1", "return 1", "return 1"
+	} else {
+		if !strings.HasPrefix(gate, "ofree:") {
+			subOCBox = "return 1"
+		}
+		if !strings.HasPrefix(gate, "dfree:") && !strings.HasPrefix(gate, "dreply:") {
+			subDVBox, subDVSel = "return 1", "return 1"
+		}
+		if !strings.HasPrefix(gate, "replycd:") && !strings.HasPrefix(gate, "creplycd:") && !strings.HasPrefix(gate, "oreplycd:") && !strings.HasPrefix(gate, "lookcd:") {
+			subCountdown = "return 1"
+		}
 	}
 
-	subCardAwk := compactAwkPipe(cardRegionAwk)
+	subCardAwk := "exit 1"
+	if strings.HasPrefix(gate, "card:") {
+		subCardAwk = compactAwkPipe(cardRegionAwk)
+	}
 	subOwnerAwk := compactAwkPipe(claudeOwnerAwk)
 	subPaletteAwk := compactAwkPipe(claudePaletteAwk)
 	subBoxAwk := compactAwkPipe(claudeBoxAwk)
@@ -8413,12 +8450,18 @@ fi`
 	subSteady := compactAwkPipe(steadyPipe)
 	subLookDigest := compactAwkPipe(lookDigestPipe)
 	subLookNorm := compactAwkPipe(lookNormPipe)
-	subRawLook := compactAwkPipe(rawLookDigestPipe)
-	if isAgyBoxGate || isAgyGuardGate {
+	subRawLook := "return 1"
+	if strings.HasPrefix(gate, "rawlook:") {
+		subRawLook = compactAwkPipe(rawLookDigestPipe)
+	}
+	if isAgyBoxGate || isAgyGuardGate || isLookGate {
 		subCardAwk, subOwnerAwk, subPaletteAwk, subBoxAwk, subSqueezeAwk, subReplyDigit, subSteady, subLookNorm, subRawLook = "exit 1", "exit 1", "exit 1", "exit 1", "exit 1", "return 1", "return 1", "return 1", "return 1"
-		if !strings.HasPrefix(gate, "aescp:") || len(strings.TrimPrefix(gate, "aescp:")) == 16 {
+		if !isLookGate && (!strings.HasPrefix(gate, "aescp:") || len(strings.TrimPrefix(gate, "aescp:")) == 16) {
 			subLookDigest = "return 1"
 		}
+	}
+	if gate == "look" {
+		subLookDigest = "return 1"
 	}
 
 	script = strings.ReplaceAll(script, "CARDAWK", subCardAwk) // (see convo_card.go)
@@ -8444,7 +8487,7 @@ fi`
 	script = strings.ReplaceAll(script, "RAWBOXAWK", subRawBoxAwk)
 	script = strings.ReplaceAll(script, "BOXAWK", subBoxAwk)
 	script = strings.ReplaceAll(script, "SQUEEZEAWK", subSqueezeAwk)
-	script = stripShellCommentLines(script)
+	script = compactConvoShellScript(script)
 	cmd := "sh -c " + sshx.QuoteShell(script) + " corral " + sshx.QuoteShell(mode) + " " + sshx.QuoteShell(session) + " " + sshx.QuoteShell(pane) + " " +
 		strconv.FormatInt(pid, 10) + " " + strconv.FormatInt(start, 10) + " " + n + " " + sshx.QuoteShell(socket) + " " + sshx.QuoteShell(sid) + " " + strconv.Itoa(max(0, min(read, 60))) + " " + sshx.QuoteShell(gate) + " " + sshx.QuoteShell(inst.ID) + " " + sshx.QuoteShell(inst.LogPath)
 	for _, k := range keys {
@@ -11168,19 +11211,18 @@ func (s *Server) convoPressAttempt(w http.ResponseWriter, r *http.Request, what 
 		// proactive_feedback + survey_digest (0 keys); if screen read fails,
 		// fall through to host-side astop which still enforces strict running
 		// positive evidence and survey exclusion.
-		if sctx, scancel := context.WithTimeout(ctx, 5*time.Second); true {
-			if cleanOut, paneCols, _, serr := s.readAgyColorScreenWithCols(sctx, sess, b.Pane, socket); serr == nil {
-				if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); okSurvey {
-					scancel()
-					ended.Done()
-					reason = "proactive_feedback"
-					writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
-						"survey_digest": sd,
-					})
-					return
-				}
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		cleanOut, paneCols, _, serr := s.readAgyColorScreenWithCols(sctx, sess, b.Pane, socket)
+		scancel()
+		if serr == nil {
+			if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(cleanOut, paneCols); okSurvey {
+				ended.Done()
+				reason = "proactive_feedback"
+				writeErrorExtra(w, http.StatusConflict, "proactive_feedback", "Antigravity CLI is showing an experience survey; skip it to continue.", map[string]any{
+					"survey_digest": sd,
+				})
+				return
 			}
-			scancel()
 		}
 		gate = "astop"
 	case front.agent == "claude" && (what == "send" || what == "send_now" || what == "mode"):

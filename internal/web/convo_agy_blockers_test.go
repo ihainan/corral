@@ -50,7 +50,7 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 
 	t.Run("workspace_trust_blocker_fields_and_shell_awk_parity", func(t *testing.T) {
 		trustScr := strings.Join([]string{
-			"Accessing workspace: /home/ihainan/shared/Projects/AI/corral",
+			"Accessing workspace: /home/user/shared/Projects/AI/corral",
 			"",
 			"Do you trust the contents of this project?",
 			"",
@@ -68,16 +68,81 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 			t.Fatalf("inspectScreenBlocker(workspace_trust) = %+v, want path=%q digest=%q", sb, info.WorkspacePath, info.Digest)
 		}
 
-		// Verify SSH agyTrustPipe produces the EXACT same selected_index and 16-hex SHA-256 digest!
-		shCmd := exec.Command("sh", "-c", "out=$("+agyTrustPipe+") || exit 1; sel=$(printf '%s\n' \"$out\" | sed -n '1p'); dig=$(printf '%s\n' \"$out\" | sed '1d' | sha256sum | cut -c1-16); printf '%s %s' \"$sel\" \"$dig\"")
-		shCmd.Stdin = strings.NewReader(trustScr)
-		out, err := shCmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("agyTrustPipe failed: %v\n%s", err, string(out))
+		// Verify SSH agyTrustPipe produces the EXACT same selected_index and 16-hex SHA-256 digest
+		// across standard, narrow 47-col status bar, no-blank-line option, and space-wrapped path cases!
+		trustParityCases := []struct {
+			name     string
+			scr      string
+			wantPath string
+		}{
+			{"standard_80col", trustScr, "/home/user/shared/Projects/AI/corral"},
+			{
+				name: "narrow_47col_model_status_bar",
+				scr: strings.Join([]string{
+					"Accessing workspace:",
+					"",
+					"/tmp/agy-dbg-179",
+					"7844692",
+					"",
+					"Do you trust the contents of this project?",
+					"",
+					"Antigravity CLI requires permission to read,",
+					"edit, and execute files here.",
+					"",
+					"> Yes, I trust this folder",
+					"  No, exit",
+					"",
+					"  ↑/↓ Navigate · enter Confirm",
+					"                      Gemini Hydrogen · medium",
+				}, "\n") + "\n",
+				wantPath: "/tmp/agy-dbg-1797844692",
+			},
+			{
+				name: "narrow_47col_wrapped_status_bar",
+				scr: strings.Join([]string{
+					"Accessing workspace:",
+					"",
+					"/tmp/agy-dbg-1797844692",
+					"",
+					"Do you trust the contents of this project?",
+					"> Yes, I trust this folder",
+					"  No, exit",
+					"  ↑/↓ Navigate · enter Confirm",
+					"                      Gemini Hydrogen ·",
+					"  medium",
+				}, "\n") + "\n",
+				wantPath: "/tmp/agy-dbg-1797844692",
+			},
+			{
+				name: "space_wrapped_path_and_no_blank_line_before_option",
+				scr: strings.Join([]string{
+					"Accessing workspace: /work/My",
+					" Project",
+					"Do you trust the contents of this project?",
+					"  > Yes, I trust this folder",
+					"    No, exit",
+					"↑/↓ Navigate · enter Confirm",
+				}, "\n") + "\n",
+				wantPath: "/work/My Project",
+			},
 		}
-		want := "0 " + info.Digest
-		if strings.TrimSpace(string(out)) != want {
-			t.Fatalf("agyTrustPipe = %q, want %q", strings.TrimSpace(string(out)), want)
+		for _, tc := range trustParityCases {
+			t.Run(tc.name, func(t *testing.T) {
+				gi, gok := convo.ParseAgyWorkspaceTrust(tc.scr)
+				if !gok || gi.WorkspacePath != tc.wantPath {
+					t.Fatalf("Go ParseAgyWorkspaceTrust(%s): ok=%v info=%+v, want path=%q", tc.name, gok, gi, tc.wantPath)
+				}
+				shCmd := exec.Command("sh", "-c", "out=$("+agyTrustPipe+") || exit 1; sel=$(printf '%s\n' \"$out\" | sed -n '1p'); pth=$(printf '%s\n' \"$out\" | sed -n '3p'); dig=$(printf '%s\n' \"$out\" | sed '1d' | sha256sum | cut -c1-16); printf '%s|%s|%s' \"$sel\" \"$pth\" \"$dig\"")
+				shCmd.Stdin = strings.NewReader(tc.scr)
+				out, err := shCmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("agyTrustPipe(%s) failed: %v\n%s", tc.name, err, string(out))
+				}
+				want := "0|" + tc.wantPath + "|" + gi.Digest
+				if strings.TrimSpace(string(out)) != want {
+					t.Fatalf("agyTrustPipe(%s) = %q, want %q", tc.name, strings.TrimSpace(string(out)), want)
+				}
+			})
 		}
 	})
 
@@ -180,6 +245,214 @@ func TestAgyBlockersContractNuxResizeAndSubagentGuard(t *testing.T) {
 		echoLog := []byte(`{"type":"PLANNER_RESPONSE","text":"Example:\nHow's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip"}` + "\n")
 		if !agyTranscriptContainsSurveyEcho(echoLog) {
 			t.Fatal("assistant log echoing survey lines MUST trigger survey echo refusal")
+		}
+		// P1-5: Multi-line wrapped survey options in assistant JSONL must match.
+		wrappedEchoLog := []byte(`{"type":"PLANNER_RESPONSE","text":"How's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine\n[3] Bad  [0] Skip"}` + "\n")
+		if !agyTranscriptContainsSurveyEcho(wrappedEchoLog) {
+			t.Fatal("multi-line wrapped survey echo in transcript MUST trigger refusal")
+		}
+		// P1-5: >64 KiB truncated leading JSONL fragment must NOT be silently dropped.
+		hugePrefix := strings.Repeat("x", 90*1024)
+		truncFrag := []byte(hugePrefix + `How's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine\n[3] Bad  [0] Skip"}` + "\n")
+		if !agyTranscriptContainsSurveyEcho(truncFrag) {
+			t.Fatal("truncated >64 KiB JSONL fragment echoing survey MUST trigger refusal")
+		}
+	})
+
+	t.Run("p0_1_dangling_fence_p1_6_draft_p0_4_approval_vs_survey_p1_2_wrapped_survey_p1_7_astop", func(t *testing.T) {
+		r80 := strings.Repeat("─", 80)
+		idleBox := r80 + "\n> \n" + r80 + "\n? for shortcuts   auto · Gemini Carbon · high\n"
+		runGuard := func(scr string, boxed bool) string {
+			t.Helper()
+			awkExpr := strings.ReplaceAll(agyScreenGuardPipe, `awk "$@"`, "awk")
+			if boxed {
+				awkExpr = strings.ReplaceAll(agyScreenGuardPipe, `awk "$@"`, "awk -v boxed=1")
+			}
+			cmd := exec.Command("sh", "-c", awkExpr)
+			cmd.Stdin = strings.NewReader(scr)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("AWK guard err=%v\n%s", err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		// P0-1: Dangling closing fence at top of 90-line rolling buffer MUST NOT hide subagentApprovalCard.
+		danglingFenceCard := "```\nSome prior output\n╭─ Subagent approval ───────────────╮\n│ ↑/↓ navigate · 1-3 select · enter confirm · esc deny │\n╰───────────────────────────────────╯\n" + idleBox
+		if !agyHasSubagentApprovalOrUnboundApproval([]byte(danglingFenceCard), 80) {
+			t.Fatal("P0-1 Go: dangling top fence must NOT blind subagentApprovalCard")
+		}
+		if got := runGuard(danglingFenceCard, true); got != "waiting" {
+			t.Fatalf("P0-1 AWK: dangling top fence got %q, want waiting", got)
+		}
+
+		// P1-6: User draft "Explain subagent approval" inside PromptModel MUST NOT trip approval guard.
+		draftSubAppr := r80 + "\n> Explain subagent approval\n" + r80 + "\n? for shortcuts   auto · Gemini Carbon · high\n"
+		if agyHasSubagentApprovalOrUnboundApproval([]byte(draftSubAppr), 80) {
+			t.Fatal("P1-6 Go: input draft 'Explain subagent approval' must NOT trigger approval guard")
+		}
+		if got := runGuard(draftSubAppr, true); got == "waiting" {
+			t.Fatalf("P1-6 AWK: input draft 'Explain subagent approval' must NOT return waiting")
+		}
+
+		// P0-4: Unbound tool approval above survey MUST beat survey in BOTH Go and AWK.
+		apprPlusSurvey := strings.Join([]string{
+			"Run this command?",
+			"  rm -rf /tmp/demo",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+			"",
+			"How's the CLI experience so far? Help us improve:",
+			"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+			"",
+			"? for shortcuts   auto · Gemini Carbon · high",
+		}, "\n") + "\n"
+		if !agyHasSubagentApprovalOrUnboundApproval([]byte(apprPlusSurvey), 80) {
+			t.Fatal("P0-4 Go: unbound approval above survey MUST return true")
+		}
+		if _, _, _, okS := agyDetectFeedbackSurveyFromRaw([]byte(apprPlusSurvey), 80); okS {
+			t.Fatal("P0-4 Go: survey detector MUST reject screen containing unbound tool approval")
+		}
+		if got := runGuard(apprPlusSurvey, false); got != "waiting" {
+			t.Fatalf("P0-4 AWK: unbound approval above survey got %q, want waiting", got)
+		}
+
+		// P1-2: Narrow survey footer "accept edits · Gemini Carbon ·\nhigh" MUST be recognized by BOTH Go and AWK.
+		narrowSurveyWrappedFooter := strings.Join([]string{
+			"How's the CLI experience so far? Help us improve:",
+			"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+			"",
+			"accept edits · Gemini Carbon ·",
+			"high",
+		}, "\n") + "\n"
+		if _, _, _, okS := agyDetectFeedbackSurveyFromRaw([]byte(narrowSurveyWrappedFooter), 40); !okS {
+			t.Fatal("P1-2 Go: narrow survey with wrapped effort footer must parse")
+		}
+		if got := runGuard(narrowSurveyWrappedFooter, false); got != "survey" {
+			t.Fatalf("P1-2 AWK: narrow survey with wrapped effort footer got %q, want survey", got)
+		}
+
+		// P1-7: Completed "● Tests passed (4s)" and input draft "> timeout (4s)" MUST NOT pass astop!
+		for _, tc := range []struct {
+			name string
+			scr  string
+		}{
+			{"completed_assistant_4s", "● Tests passed (4s)\n" + r80 + "\n> \n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
+			{"draft_timeout_4s", r80 + "\n> timeout (4s)\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
+		} {
+			if got := runGuard(tc.scr, true); got == "running" {
+				t.Fatalf("P1-7 AWK(%s): got running, want dialog (refused)", tc.name)
+			}
+		}
+	})
+
+	t.Run("p0_2_convoHerdrPanelKey_stale_agy_false_blocks_approval_and_verifies_live_fg", func(t *testing.T) {
+		subApprScr := "Subagent Researcher wants to run shell command\n  rm -rf /tmp/x\n↑/↓ navigate · 1-3 select · enter confirm · esc deny\n"
+		toolApprScr := "Run this command?\n  rm -rf /tmp/x\n› 1. Allow once\n  2. Deny\nEnter confirm · Esc cancel\n"
+		h, admin, hd, _, id := setupHerdrAgyEnv(t, subApprScr, func() []byte { return nil })
+		hd.mu.Lock()
+		hd.paneCols = 80
+		hd.procInfo = map[string]herdr.PaneProcessInfoResult{
+			"w1:p1": {
+				PaneID: "w1:p1",
+				ForegroundProcesses: []herdr.ProcessEntry{
+					{PID: 501, Name: "agy", Cmdline: "agy"},
+				},
+			},
+		}
+		hd.mu.Unlock()
+		me := int64(admin.do("GET", "/api/me", nil).json()["id"].(float64))
+		sess, err := h.srv.terms.Get(me, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Even with cached agy=false (e.g. pane just switched from Claude/shell to agy),
+		// Esc and non-Esc keys on BOTH subagentApprovalCard and unbound tool approval MUST be blocked (0 keys).
+		for _, tc := range []struct {
+			name string
+			scr  string
+			key  string
+		}{
+			{"stale_cache_subagent_esc", subApprScr, "esc"},
+			{"stale_cache_subagent_digit", subApprScr, "1"},
+			{"stale_cache_tool_appr_enter", toolApprScr, "enter"},
+			{"stale_cache_tool_appr_esc", toolApprScr, "esc"},
+		} {
+			hd.setScreen(tc.scr)
+			hd.setRecent(tc.scr)
+			hd.mu.Lock()
+			hd.sent = nil
+			hd.mu.Unlock()
+			rec := httptest.NewRecorder()
+			outcome, reason := "", ""
+			released := false
+			handled := h.srv.convoHerdrPanelKey(rec, context.Background(), sess, "w1:p1", hd.path, true, false, false, tc.key, lookDigest([]byte(tc.scr)), 0, 0, &outcome, &reason, func() { released = true })
+			hd.mu.Lock()
+			sentN := len(hd.sent)
+			hd.mu.Unlock()
+			if !handled || rec.Code != http.StatusConflict || !released || sentN != 0 {
+				t.Fatalf("P0-2 %s: handled=%v code=%d reason=%q released=%v sent=%d", tc.name, handled, rec.Code, reason, released, sentN)
+			}
+		}
+	})
+
+	t.Run("p1_8_screen_subview_split_pid_start_and_mandatory_pid_start_on_actions", func(t *testing.T) {
+		subDetailScr := "Viewing subagent (research-1)\n  reading files...\nesc to return · ctrl+o\n"
+		transcriptScr := "Transcript · (1–20 of 50 lines)\n  ● Done.\nctrl+o to return · ↑/↓ scroll\n"
+		botListScr := "Trajectory — Codebase Researcher\nRead-only trajectory view\nuse /bots to return\n"
+
+		for _, tc := range []struct {
+			name         string
+			scr          string
+			wantReason   string
+			wantDigest16 bool
+		}{
+			{"subagent_detail_has_screen_digest", subDetailScr, "subagent_detail", true},
+			{"transcript_view_has_screen_digest", transcriptScr, "transcript_view", true},
+			{"subagent_view_bot_list_no_screen_digest", botListScr, "subagent_view", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, admin, _, base, _ := setupHerdrAgyEnv(t, tc.scr, func() []byte { return nil })
+				res := admin.do("GET", base+"/screen", nil)
+				if res.Status != 200 {
+					t.Fatalf("GET /screen status=%d body=%s", res.Status, string(res.Body))
+				}
+				body := res.json()
+				if body["approval_readonly"] != true || body["approval_readonly_reason"] != tc.wantReason {
+					t.Fatalf("got readonly=%v reason=%v, want true/%q (body=%v)", body["approval_readonly"], body["approval_readonly_reason"], tc.wantReason, body)
+				}
+				sd, hasSD := body["screen_digest"].(string)
+				if tc.wantDigest16 {
+					if !hasSD || !hex16Digest.MatchString(sd) {
+						t.Fatalf("expected 16-hex screen_digest for %s, got %v", tc.name, body["screen_digest"])
+					}
+				} else if hasSD && sd != "" {
+					t.Fatalf("did not expect screen_digest for %s, got %q", tc.name, sd)
+				}
+				if pidF, _ := body["pid"].(float64); pidF <= 0 {
+					t.Fatalf("expected pid > 0 in /screen response, got %v", body["pid"])
+				}
+				if startF, _ := body["start"].(float64); startF <= 0 {
+					t.Fatalf("expected start > 0 in /screen response, got %v", body["start"])
+				}
+			})
+		}
+
+		// Mandatory (pid, start) enforcement on agy-trust and agy-dismiss-survey: missing pid/start MUST return 400!
+		_, admin, _, _, id := setupHerdrAgyEnv(t, subDetailScr, func() []byte { return nil })
+		resTrustNoPID := admin.do("POST", "/api/sessions/"+id+"/conversation/agy-trust", map[string]any{
+			"pane": "w1:p1", "workspace_path": "/workspace/demo", "trust_digest": "0123456789abcdef", "action": "trust",
+		})
+		if resTrustNoPID.Status != http.StatusBadRequest {
+			t.Fatalf("agy-trust without pid/start: status=%d body=%s, want 400", resTrustNoPID.Status, string(resTrustNoPID.Body))
+		}
+		resSurveyNoStart := admin.do("POST", "/api/sessions/"+id+"/conversation/agy-dismiss-survey", map[string]any{
+			"pane": "w1:p1", "pid": 501, "survey_digest": "0123456789abcdef",
+		})
+		if resSurveyNoStart.Status != http.StatusBadRequest {
+			t.Fatalf("agy-dismiss-survey without start: status=%d body=%s, want 400", resSurveyNoStart.Status, string(resSurveyNoStart.Body))
 		}
 	})
 
@@ -306,5 +579,60 @@ func TestReadAgyColorScreenWithColsHerdrDirectAndResizeRetry(t *testing.T) {
 	}
 	if !bytes.Contains(gotScr, []byte(r80)) {
 		t.Fatalf("expected redrawn 80-col frame after resize retry, got %q", string(gotScr))
+	}
+}
+
+func TestConvoGatedSSHMaxArgStrlenAllGates(t *testing.T) {
+	const maxSafeLen = 110000 // strictly below Linux MAX_ARG_STRLEN (131072)
+	hex64 := strings.Repeat("a", 64)
+	hex16 := "0123456789abcdef"
+	gates := []struct {
+		name    string
+		gate    string
+		lenSpec string
+		keys    []string
+	}{
+		{"look", "look", "keys", []string{"1"}},
+		{"look_digest", "look:" + hex64, "keys", []string{"enter"}},
+		{"afree", "afree:" + hex64, "5", nil},
+		{"abox", "abox:" + hex64, "keys", []string{"agy_clear_draft"}},
+		{"amode", "amode:" + hex64, "keys", []string{"shift+tab"}},
+		{"asurvey", "asurvey:" + hex16, "keys", []string{"0"}},
+		{"atrust_trust", "atrust:" + hex16 + ":trust", "keys", nil},
+		{"atrust_exit", "atrust:" + hex16 + ":exit", "keys", nil},
+		{"aescp16", "aescp:" + hex16, "keys", []string{"esc"}},
+		{"aescp64", "aescp:" + hex64, "keys", []string{"esc"}},
+		{"astop", "astop", "keys", []string{"esc"}},
+		{"asendnow", "asendnow:" + hex64 + ":" + hex64, "keys", []string{"alt+m"}},
+		{"box", "box:" + hex64, "keys", []string{"enter"}},
+		{"rawbox", "rawbox:" + hex64, "keys", []string{"enter"}},
+		{"cscreen", "cscreen:" + hex64, "keys", []string{"enter"}},
+		{"creply", "creply:" + hex64, "keys", []string{"1"}},
+		{"reply", "reply:" + hex64, "keys", []string{"1"}},
+		{"panel_digest", "panel:" + hex64, "keys", []string{"enter"}},
+		{"card", "card:" + hex64, "keys", []string{"1"}},
+		{"ofree", "ofree:" + hex64, "5", nil},
+		{"dfree", "dfree:" + hex64, "5", nil},
+	}
+	for _, mode := range []string{"tmux", "herdr"} {
+		pane, sock := "%3", ""
+		if mode == "herdr" {
+			pane, sock = "w1:p1", "/tmp/herdr.sock"
+		}
+		for _, tc := range gates {
+			cmd := convoGatedWithTmuxAndInstance(
+				tc.gate, mode, "main-session", pane, sock,
+				12345, 67890, "11111111-2222-4333-8444-555555555501",
+				tc.lenSpec, tc.keys, 0,
+				tmuxTargetID{SessionID: "$0", ServerPID: "504", SocketPath: "/tmp/tmux-1000/default"},
+				claudeHostInstance{ID: "call_budget_1", LogPath: "/home/user/.codex/sessions/rollout.jsonl"},
+			)
+			if len(cmd) >= maxSafeLen {
+				t.Fatalf("mode=%s gate=%s script length=%d bytes >= %d (Linux MAX_ARG_STRLEN=131072)", mode, tc.name, len(cmd), maxSafeLen)
+			}
+			if out, err := exec.Command("sh", "-n", "-c", cmd).CombinedOutput(); err != nil {
+				t.Fatalf("mode=%s gate=%s sh -n syntax failed: %v\n%s", mode, tc.name, err, out)
+			}
+		}
 	}
 }

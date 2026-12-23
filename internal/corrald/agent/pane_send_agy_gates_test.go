@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,13 +25,32 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 	}
 	val := NewPathValidator(home, uid, procRoot)
 
+	var mu sync.Mutex
 	var curScreen string
+	var readErrOnce bool
 	var sentKeys []string
 	var sentText []string
 	var onWrite func()
+	setState := func(scr string, cb func()) {
+		mu.Lock()
+		curScreen = scr
+		onWrite = cb
+		readErrOnce = false
+		mu.Unlock()
+	}
+	getSent := func() ([]string, []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), sentKeys...), append([]string(nil), sentText...)
+	}
 	sock := startFakeHerdrSocketServer(t, func(method string, params map[string]any) (any, *struct{ Code, Message string }) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch method {
 		case "pane.read":
+			if readErrOnce {
+				return nil, &struct{ Code, Message string }{Code: "read_failed", Message: "transient read error"}
+			}
 			return map[string]any{"read": map[string]any{"text": curScreen}}, nil
 		case "pane.get":
 			return map[string]any{"cols": 80}, nil
@@ -65,8 +85,10 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 	ps.SetSleepForTest(func(context.Context, time.Duration) error { return nil })
 
 	send := func(gate, lenSpec string, keys []string, text string) proto.PaneSendResult {
+		mu.Lock()
 		sentKeys = nil
 		sentText = nil
+		mu.Unlock()
 		return ps.Send(context.Background(), proto.PaneSendParams{
 			OpID:    proto.NewOpID(time.Now()),
 			Mode:    "herdr",
@@ -102,37 +124,38 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 
 		// Reject rating keys '1'/'2'/'3' with exit 4 and 0 keys sent.
 		for _, badKey := range []string{"1", "2", "3"} {
-			curScreen = surveyWithCancel
-			onWrite = nil
+			setState(surveyWithCancel, nil)
 			res := send("asurvey:"+dig, "keys", []string{badKey}, "")
-			if res.Exit != 4 || len(sentText) != 0 || len(sentKeys) != 0 {
-				t.Fatalf("asurvey key=%q: got res=%+v text=%v keys=%v, want exit 4 + 0 keys", badKey, res, sentText, sentKeys)
+			sk, st := getSent()
+			if res.Exit != 4 || len(st) != 0 || len(sk) != 0 {
+				t.Fatalf("asurvey key=%q: got res=%+v text=%v keys=%v, want exit 4 + 0 keys", badKey, res, st, sk)
 			}
 		}
 
 		// Valid '0' dismisses survey and polls until screen clears.
-		curScreen = surveyWithCancel
-		onWrite = func() { curScreen = idleBox }
+		setState(surveyWithCancel, func() { curScreen = idleBox })
 		res := send("asurvey:"+dig, "keys", []string{"0"}, "")
-		if res.Exit != 0 || len(sentText) != 1 || sentText[0] != "0" {
-			t.Fatalf("asurvey valid 0: got res=%+v text=%v, want exit 0 + '0'", res, sentText)
+		_, st := getSent()
+		if res.Exit != 0 || len(st) != 1 || st[0] != "0" {
+			t.Fatalf("asurvey valid 0: got res=%+v text=%v, want exit 0 + '0'", res, st)
 		}
 
 		// Assistant-quoted survey MUST be refused with 0 keys.
 		quoted := "● Example:\n  How's the CLI experience so far? Help us improve:\n  [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n? for shortcuts\n"
 		qDig := agyScreenDigest16([]byte(quoted))
-		curScreen = quoted
-		onWrite = nil
+		setState(quoted, nil)
 		resQ := send("asurvey:"+qDig, "keys", []string{"0"}, "")
-		if resQ.Exit == 0 || len(sentText) != 0 || len(sentKeys) != 0 {
-			t.Fatalf("asurvey on assistant quote must refuse with 0 keys: res=%+v text=%v keys=%v", resQ, sentText, sentKeys)
+		sk, st := getSent()
+		if resQ.Exit == 0 || len(st) != 0 || len(sk) != 0 {
+			t.Fatalf("asurvey on assistant quote must refuse with 0 keys: res=%+v text=%v keys=%v", resQ, st, sk)
 		}
 
 		// Wrong digest MUST refuse with 0 keys.
-		curScreen = surveyWithCancel
+		setState(surveyWithCancel, nil)
 		resBad := send("asurvey:0000000000000000", "keys", []string{"0"}, "")
-		if resBad.Exit != 10 || len(sentText) != 0 {
-			t.Fatalf("asurvey wrong digest: res=%+v text=%v, want exit 10 + 0 keys", resBad, sentText)
+		_, st = getSent()
+		if resBad.Exit != 10 || len(st) != 0 {
+			t.Fatalf("asurvey wrong digest: res=%+v text=%v, want exit 10 + 0 keys", resBad, st)
 		}
 	})
 
@@ -154,52 +177,61 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 		}
 
 		// action=trust with sel=0 -> sends ONLY Enter (never '1'/'2').
-		curScreen = trust0
-		onWrite = func() { curScreen = idleBox }
+		setState(trust0, func() { curScreen = idleBox })
 		res := send("atrust:"+info.Digest+":trust", "keys", []string{}, "")
-		if res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "enter" || len(sentText) != 0 {
-			t.Fatalf("atrust(sel=0, trust) = res=%+v keys=%v text=%v, want exit 0 + [enter]", res, sentKeys, sentText)
+		sk, st := getSent()
+		if res.Exit != 0 || len(sk) != 1 || sk[0] != "enter" || len(st) != 0 {
+			t.Fatalf("atrust(sel=0, trust) = res=%+v keys=%v text=%v, want exit 0 + [enter]", res, sk, st)
 		}
 
 		// action=trust with sel=1 -> sends Up, verifies sel=0, then Enter.
-		curScreen = trust1
 		step := 0
-		onWrite = func() {
+		setState(trust1, func() {
 			step++
 			if step == 1 {
 				curScreen = trust0
 			} else {
 				curScreen = idleBox
 			}
-		}
+		})
 		res1 := send("atrust:"+info.Digest+":trust", "keys", []string{}, "")
-		if res1.Exit != 0 || len(sentKeys) != 2 || sentKeys[0] != "up" || sentKeys[1] != "enter" {
-			t.Fatalf("atrust(sel=1, trust) = res=%+v keys=%v, want exit 0 + [up enter]", res1, sentKeys)
+		sk, _ = getSent()
+		if res1.Exit != 0 || len(sk) != 2 || sk[0] != "up" || sk[1] != "enter" {
+			t.Fatalf("atrust(sel=1, trust) = res=%+v keys=%v, want exit 0 + [up enter]", res1, sk)
 		}
 
-		// action=exit -> sends ONLY Esc.
-		curScreen = trust0
-		onWrite = func() { curScreen = "" }
+		// action=exit -> sends ONLY Esc; succeeds when screen leaves trust prompt.
+		setState(trust0, func() { curScreen = "$ \n" })
 		resExit := send("atrust:"+info.Digest+":exit", "keys", []string{}, "")
-		if resExit.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "esc" {
-			t.Fatalf("atrust(exit) = res=%+v keys=%v, want exit 0 + [esc]", resExit, sentKeys)
+		sk, _ = getSent()
+		if resExit.Exit != 0 || len(sk) != 1 || sk[0] != "esc" {
+			t.Fatalf("atrust(exit) = res=%+v keys=%v, want exit 0 + [esc]", resExit, sk)
+		}
+
+		// P2-1: action=exit MUST NOT report success on persistent read error while
+		// foreground agy (pid, start) is still alive.
+		setState(trust0, func() { readErrOnce = true })
+		resExitErr := send("atrust:"+info.Digest+":exit", "keys", []string{}, "")
+		if resExitErr.Exit != 5 {
+			t.Fatalf("atrust(exit, read error while still alive) = %+v, want exit 5 (cannot_verify)", resExitErr)
 		}
 
 		// Digest mismatch -> 0 keys.
-		curScreen = trust0
-		onWrite = nil
+		setState(trust0, nil)
 		resBad := send("atrust:0000000000000000:trust", "keys", []string{}, "")
-		if resBad.Exit != 10 || len(sentKeys) != 0 {
-			t.Fatalf("atrust mismatch = res=%+v keys=%v, want exit 10 + 0 keys", resBad, sentKeys)
+		sk, _ = getSent()
+		if resBad.Exit != 10 || len(sk) != 0 {
+			t.Fatalf("atrust mismatch = res=%+v keys=%v, want exit 10 + 0 keys", resBad, sk)
 		}
 	})
 
 	t.Run("astop_strict_positive_running_evidence", func(t *testing.T) {
-		onWrite = nil
 		// Boxed running turn with positive indicator + esc to cancel -> allowed.
-		curScreen = "⠋ Thinking... (4s)\n" + r80 + "\n> \n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"
-		if res := send("astop", "keys", []string{"esc"}, ""); res.Exit != 0 || len(sentKeys) != 1 || sentKeys[0] != "esc" {
-			t.Fatalf("astop(boxed running) = res=%+v keys=%v, want exit 0 + [esc]", res, sentKeys)
+		setState("⠋ Thinking... (4s)\n"+r80+"\n> \n"+r80+"\nesc to cancel   auto · Gemini Carbon · high\n", nil)
+		resRun := send("astop", "keys", []string{"esc"}, "")
+		sk, _ := getSent()
+		if resRun.Exit != 0 || len(sk) != 1 || sk[0] != "esc" {
+			t.Fatalf("astop(boxed running) = res=%+v keys=%v, want exit 0 + [esc]", resRun, sk)
 		}
 
 		// Negative cases that MUST ALL refuse with 0 keys:
@@ -213,18 +245,20 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 			{"boxed_search_mode_colon", r80 + "\n: foo\n" + r80 + "\nesc to cancel · search mode\n"},
 			{"in_file_search_with_esc_cancel", "Search: foo (1 of 3 matches)\nesc to cancel\n"},
 			{"survey_with_esc_cancel", "How's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip\nesc to cancel   auto · Gemini Carbon\n"},
+			{"p1_7_completed_assistant_4s_not_running", "● Tests passed (4s)\n" + r80 + "\n> \n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
+			{"p1_7_input_draft_4s_not_running", r80 + "\n> timeout (4s)\n" + r80 + "\nesc to cancel   auto · Gemini Carbon · high\n"},
 		}
 		for _, tc := range refuseCases {
-			curScreen = tc.scr
+			setState(tc.scr, nil)
 			res := send("astop", "keys", []string{"esc"}, "")
-			if res.Exit == 0 || len(sentKeys) != 0 {
-				t.Fatalf("astop(%s) MUST refuse with 0 keys: res=%+v keys=%v", tc.name, res, sentKeys)
+			sk, _ := getSent()
+			if res.Exit == 0 || len(sk) != 0 {
+				t.Fatalf("astop(%s) MUST refuse with 0 keys: res=%+v keys=%v", tc.name, res, sk)
 			}
 		}
 	})
 
 	t.Run("subagent_approval_card_rejected_across_all_gates", func(t *testing.T) {
-		onWrite = nil
 		subagentCards := []struct {
 			name string
 			scr  string
@@ -245,9 +279,13 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 				name: "above_input_box",
 				scr:  "╭─ Subagent approval ───────────────╮\n│ ↑/↓ navigate · 1-3 select · enter confirm · esc deny │\n╰───────────────────────────────────╯\n" + idleBox,
 			},
+			{
+				name: "p0_1_dangling_closing_fence_at_top_of_window",
+				scr:  "```\nSome prior output\n╭─ Subagent approval ───────────────╮\n│ ↑/↓ navigate · 1-3 select · enter confirm · esc deny │\n╰───────────────────────────────────╯\n" + idleBox,
+			},
 		}
 		for _, sc := range subagentCards {
-			curScreen = sc.scr
+			setState(sc.scr, nil)
 			lDig64 := lookDigest([]byte(sc.scr))
 			sDig16 := agyScreenDigest16([]byte(sc.scr))
 			for _, g := range []struct {
@@ -266,9 +304,57 @@ func TestPaneSendAgySurveyTrustStrictStopAndSubagentGuard(t *testing.T) {
 				{"amode:" + idleBoxDig, "keys", []string{"shift+tab"}, ""},
 			} {
 				res := send(g.gate, g.lenSpec, g.keys, g.text)
-				if res.Exit == 0 || len(sentKeys) != 0 || len(sentText) != 0 {
-					t.Fatalf("subagentApprovalCard(%s) gate=%q MUST refuse with 0 keys: res=%+v keys=%v text=%v", sc.name, g.gate, res, sentKeys, sentText)
+				sk, st := getSent()
+				if res.Exit == 0 || len(sk) != 0 || len(st) != 0 {
+					t.Fatalf("subagentApprovalCard(%s) gate=%q MUST refuse with 0 keys: res=%+v keys=%v text=%v", sc.name, g.gate, res, sk, st)
 				}
+			}
+		}
+	})
+
+	t.Run("p1_6_draft_mentioning_subagent_approval_allowed_and_p0_4_approval_beats_survey", func(t *testing.T) {
+		// P1-6: User draft "Explain subagent approval" inside PromptModel MUST NOT
+		// trip subagentApprovalCard on abox:<digest> enter/clear or post-paste.
+		draftSubAppr := r80 + "\n> Explain subagent approval\n" + r80 + "\n? for shortcuts   auto · Gemini Carbon · high\n"
+		draftDig, ok := agyBoxDigestWithCols(draftSubAppr, 80)
+		if !ok {
+			t.Fatal("expected draftSubAppr to parse as valid input box")
+		}
+		setState(draftSubAppr, nil)
+		res := send("abox:"+draftDig, "keys", []string{"enter"}, "")
+		sk, _ := getSent()
+		if res.Exit != 0 || len(sk) != 1 || sk[0] != "enter" {
+			t.Fatalf("P1-6 abox enter on 'Explain subagent approval' draft MUST succeed: res=%+v keys=%v", res, sk)
+		}
+
+		// P0-4: Unbound tool approval above survey MUST beat survey (exit 9, 0 keys on asurvey/look).
+		apprPlusSurvey := strings.Join([]string{
+			"Run this command?",
+			"  rm -rf /tmp/demo",
+			"› 1. Allow once",
+			"  2. Deny",
+			"Enter confirm · Esc cancel",
+			"",
+			"How's the CLI experience so far? Help us improve:",
+			"[1] Good  [2] Fine  [3] Bad  [0] Skip",
+			"",
+			"? for shortcuts   auto · Gemini Carbon · high",
+		}, "\n")
+		setState(apprPlusSurvey, nil)
+		sDig := agyScreenDigest16([]byte(apprPlusSurvey))
+		lDig := lookDigest([]byte(apprPlusSurvey))
+		for _, g := range []struct {
+			gate string
+			keys []string
+		}{
+			{"asurvey:" + sDig, []string{"0"}},
+			{"look:" + lDig, []string{"1"}},
+			{"astop", []string{"esc"}},
+		} {
+			resP04 := send(g.gate, "keys", g.keys, "")
+			sk, st := getSent()
+			if resP04.Exit == 0 || len(sk) != 0 || len(st) != 0 {
+				t.Fatalf("P0-4 unbound approval + survey gate=%q MUST refuse with 0 keys: res=%+v keys=%v text=%v", g.gate, resP04, sk, st)
 			}
 		}
 	})

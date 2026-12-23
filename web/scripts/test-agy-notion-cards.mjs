@@ -4,9 +4,11 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
-import { homedir } from 'node:os'
+import net from 'node:net'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import React from 'react'
@@ -345,7 +347,7 @@ function findEls(node, pred, out = []) {
   let refreshCount = 0
   let resolveSubmit
   const props = {
-    workspacePath: '/home/ihainan/shared/Projects/AI/Corral',
+    workspacePath: '/home/user/projects/demo',
     trustDigest: HEX16,
     onSubmit: (action) => {
       calls.push(action)
@@ -452,9 +454,10 @@ function findEls(node, pred, out = []) {
   assert.equal(refreshCount, 1, '409 screen_changed on survey dismiss must auto-refresh')
 }
 
-// 4c. Source contract wiring checks in ReplyDialog.tsx and AgentsChat.tsx
+// 4c. Source contract wiring checks in ReplyDialog.tsx, PanelWindow.tsx, and AgentsChat.tsx
 {
   const replySrc = readSrc('../src/terminal/ReplyDialog.tsx')
+  const panelSrc = readSrc('../src/terminal/PanelWindow.tsx')
   const chatSrc = readSrc('../src/pages/AgentsChat.tsx')
   assert.match(replySrc, /\/agy-trust/, 'ReplyDialog must wire /conversation/agy-trust')
   assert.match(replySrc, /\/agy-dismiss-survey/, 'ReplyDialog must wire /conversation/agy-dismiss-survey')
@@ -466,6 +469,461 @@ function findEls(node, pred, out = []) {
   assert.match(chatSrc, /\/conversation\/agy-dismiss-survey/, 'AgentsChat must wire /conversation/agy-dismiss-survey')
   assert.match(chatSrc, /screen_digest:\s*screenDigest/, 'AgentsChat closeDialog must forward screen_digest')
   assert.match(chatSrc, /closeMenuButtonLabelKey\(activeBlocker\?\.reason\)/, 'AgentsChat must use semantic Esc button label for subagent_detail / transcript_view')
+  // P0-3: belt-and-suspenders PTY guard for inline agy panels vs full Terminal Mode
+  assert.match(
+    panelSrc,
+    /const canPty = allowPty && !!paneId && \(!!live\?\.main \|\| agent !== 'agy'\)/,
+    'PanelWindow must block raw PTY for inline agy panels while keeping live.main PTY enabled',
+  )
+  assert.match(
+    chatSrc,
+    /allowPty:\s*herdr && b\.agent !== 'agy'/,
+    'AgentsChat replyTo.live must disable PTY for agy',
+  )
+  const allowPtyGuards = chatSrc.match(/allowPty=\{herdr && convoBindAgent !== 'agy'\}/g) ?? []
+  assert.equal(allowPtyGuards.length, 2, 'AgentsChat panelOpen & showInlineLive PanelWindows must guard allowPty for agy')
+}
+
+// 4d. P0-3 behavioral verification: PanelWindow disables PTY for inline agy, enables for live.main & claude
+{
+  const panelSrc = readSrc('../src/terminal/PanelWindow.tsx')
+  const stubbedPanelSrc = panelSrc
+    .replace(
+      /^import \{[^}]+\} from 'react'\r?\n/m,
+      'const React = { createElement: (...a) => globalThis.__agyPwReact.createElement(...a), Fragment: globalThis.__agyPwReact.Fragment };\n' +
+        'const Fragment = React.Fragment;\n' +
+        'const useCallback = (...a) => globalThis.__agyPwReact.useCallback(...a);\n' +
+        'const useEffect = (...a) => globalThis.__agyPwReact.useEffect(...a);\n' +
+        'const useId = (...a) => globalThis.__agyPwReact.useId(...a);\n' +
+        'const useLayoutEffect = (...a) => globalThis.__agyPwReact.useLayoutEffect(...a);\n' +
+        'const useMemo = (...a) => globalThis.__agyPwReact.useMemo(...a);\n' +
+        'const useRef = (...a) => globalThis.__agyPwReact.useRef(...a);\n' +
+        'const useState = (...a) => globalThis.__agyPwReact.useState(...a);\n',
+    )
+    .replace(/^import \{ useWhenGone \} from '\.\.\/shown'\r?\n/m, 'const useWhenGone = () => ({ back() {}, gone() {} });\n')
+    .replace(/^import \{ shouldIgnorePanelPollError \} from '\.\/busyCode'\r?\n/m, 'const shouldIgnorePanelPollError = () => false;\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/api'\r?\n/m, 'const ApiError = globalThis.__TEST_API_ERROR__;\nconst errorText = (e) => String(e);\nconst api = (...args) => globalThis.__agyPwApi(...args);\n')
+    .replace(/^import \{[^}]+\} from '\.\.\/i18n'\r?\n/m, 'const t = (k) => k;\n')
+    .replace(/^import \{ isCoarse \} from '\.\.\/components\/ui'\r?\n/m, 'const isCoarse = () => false;\n')
+    .replace(/^import \{ AppLink \} from '\.\.\/components\/AppLink'\r?\n/m, 'const AppLink = (p) => React.createElement("a", p);\n')
+    .replace(/^import \{[^}]+\} from '\.\/ansi'\r?\n/m, 'const ansiLines = (txt) => (txt || "").split("\\n").map((line) => [{ text: line }]);\nconst trimAnsiLines = (ls) => ls;\nconst uniformAnsiBg = () => undefined;\n')
+    .replace(/^import \{[^}]+\} from '\.\/noticeDialog'\r?\n/m, 'const readNoticeDialog = () => null;\n')
+    .replace(/^import type \{[^}]+\} from '\.\/PaneTerminal'\r?\n/m, '')
+    .replace(/^import \{[^}]+\} from '\.\/panelSteady'\r?\n/m, 'const rememberPanelScreen = () => {};\nconst sendPanelKeySteadily = async ({ send, digest }) => send({ digest });\n')
+    .replace(/^import \{[^}]+\} from '\.\/panelTouchKeys'\r?\n/m, 'const TOUCH_KEYS = [{ id: "enter", label: "Enter" }];\nconst PanelTouchKeys = (p) => React.createElement("PanelTouchKeysStub", p);\n')
+    .replace(/^import \{ claimPaneTerminal \} from '\.\/termViewKeep'\r?\n/m, 'const claimPaneTerminal = () => {};\n')
+    .replace(/^import type \{ ScreenBlocker \} from '\.\/liveTerminalPolicy'\r?\n/m, '')
+
+  const js = ts.transpileModule(stubbedPanelSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText
+  const origDocAdd = globalThis.document.addEventListener
+  const origDocRem = globalThis.document.removeEventListener
+  globalThis.document.addEventListener = () => {}
+  globalThis.document.removeEventListener = () => {}
+  globalThis.__agyPwReact = { createElement: React.createElement, Fragment: React.Fragment }
+  const panelMod = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`)
+
+  function makePwHarness() {
+    let cursor = 0
+    const states = []
+    const refs = []
+    const callbacks = []
+    const effects = []
+    const pendingEffects = []
+    const hooks = {
+      createElement: React.createElement,
+      Fragment: React.Fragment,
+      useState(init) {
+        const idx = cursor++
+        if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+        return [states[idx], (n) => { states[idx] = typeof n === 'function' ? n(states[idx]) : n }]
+      },
+      useRef(init) {
+        const idx = cursor++
+        if (!(idx in refs)) refs[idx] = { current: init }
+        return refs[idx]
+      },
+      useCallback(fn, deps) {
+        const idx = cursor++
+        const prev = callbacks[idx]
+        if (prev && deps && prev.deps && deps.length === prev.deps.length && deps.every((d, i) => Object.is(d, prev.deps[i]))) {
+          return prev.fn
+        }
+        callbacks[idx] = { fn, deps }
+        return fn
+      },
+      useMemo: (fn) => fn(),
+      useId: () => 'agy-pw-id',
+      useLayoutEffect: () => {},
+      useEffect(fn, deps) {
+        const idx = cursor++
+        const prev = effects[idx]
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]))
+        if (changed) pendingEffects.push({ idx, fn, deps })
+      },
+    }
+    return {
+      hooks,
+      render(props) {
+        cursor = 0
+        pendingEffects.length = 0
+        const tree = panelMod.PanelWindow(props)
+        for (const eff of pendingEffects.splice(0)) {
+          effects[eff.idx]?.cleanup?.()
+          const cleanup = eff.fn()
+          effects[eff.idx] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+        }
+        return tree
+      },
+      cleanup() {
+        for (const e of effects) e?.cleanup?.()
+      },
+    }
+  }
+
+  const StubPaneTerminal = (p) => React.createElement('StubPaneTerminal', p)
+  globalThis.__agyPwApi = async () => ({ text: 'ANSI screen', digest: 'd1', look: 'd1' })
+  panelMod.__setPaneTerminalLoaderForTest(async () => ({ PaneTerminal: StubPaneTerminal }), true)
+  await panelMod.preloadPaneTerminal()
+
+  // Inline agy (!live.main) MUST NOT mount PaneTerminal even when allowPty=true.
+  const hInlineAgy = makePwHarness()
+  globalThis.__agyPwReact = hInlineAgy.hooks
+  const inlineAgyTree = hInlineAgy.render({
+    sid: 's-1',
+    agent: 'agy',
+    active: true,
+    allowPty: true,
+    press: () => ({ pane: 'p1' }),
+    onSettled: () => {},
+    toast: () => {},
+    live: { canNotice: false },
+  })
+  assert.equal(findEls(inlineAgyTree, (el) => el.type === StubPaneTerminal).length, 0, 'P0-3: inline agy PanelWindow must never mount PaneTerminal PTY')
+  assert.ok(findEls(inlineAgyTree, (el) => el.props?.className?.includes('convo-panelwin')).length > 0, 'P0-3: inline agy PanelWindow stays on ANSI view')
+  hInlineAgy.cleanup()
+
+  // Standalone full Terminal Mode (live.main === true) for agy MUST keep PTY enabled.
+  const hMainAgy = makePwHarness()
+  globalThis.__agyPwReact = hMainAgy.hooks
+  const mainAgyTree = hMainAgy.render({
+    sid: 's-1',
+    agent: 'agy',
+    active: true,
+    allowPty: true,
+    press: () => ({ pane: 'p1' }),
+    onSettled: () => {},
+    toast: () => {},
+    live: { main: true },
+  })
+  assert.equal(findEls(mainAgyTree, (el) => el.type === StubPaneTerminal).length, 1, 'P0-3: standalone Terminal Mode (live.main) must keep PTY enabled for agy')
+  hMainAgy.cleanup()
+
+  // Inline claude PanelWindow MUST keep PTY enabled.
+  const hInlineClaude = makePwHarness()
+  globalThis.__agyPwReact = hInlineClaude.hooks
+  const inlineClaudeTree = hInlineClaude.render({
+    sid: 's-1',
+    agent: 'claude',
+    active: true,
+    allowPty: true,
+    press: () => ({ pane: 'p1' }),
+    onSettled: () => {},
+    toast: () => {},
+    live: { canNotice: false },
+  })
+  assert.equal(findEls(inlineClaudeTree, (el) => el.type === StubPaneTerminal).length, 1, 'P0-3: inline claude PanelWindow must keep PTY enabled')
+  hInlineClaude.cleanup()
+}
+
+// 4e. P1-8 behavioral verification: herdrTarget/convoTarget pid/start binding + AgySpecialReadonlyCard close-dialog gating
+{
+  const replySrc = readSrc('../src/terminal/ReplyDialog.tsx')
+  const sf = ts.createSourceFile('ReplyDialog.tsx', replySrc, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+  function extractReplyDecl(name) {
+    for (const st of sf.statements) {
+      if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name?.text === name) {
+        const raw = replySrc.slice(st.getStart(sf), st.getEnd()).replace(/^export\s+/, '')
+        return ts.transpileModule(raw, {
+          compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+        }).outputText
+      }
+    }
+    throw new Error(`ReplyDialog decl not found: ${name}`)
+  }
+
+  // 4e-1: herdrTarget captures pid/start from GET .../screen and forwards to agy-trust, agy-dismiss-survey, close-dialog;
+  //       convoTarget preserves bind.pid/bind.start even if undefined pid/start are passed.
+  const apiCalls = []
+  let mockScreenResp = { text: 'screen', digest: 'd1', pid: 4242, start: 987654321 }
+  const targetMod = new Function(
+    'env',
+    `with (env) {\n${extractReplyDecl('herdrTarget')}\n${extractReplyDecl('convoTarget')}\nreturn { herdrTarget, convoTarget }\n}`,
+  )({
+    keepShown: (s) => s,
+    noteKeptScreen: () => {},
+    clearKeptScreen: () => {},
+    steadily: async (fn, _sc, b) => fn(b),
+    api: async (method, path, body) => {
+      apiCalls.push({ method, path, body })
+      if (method === 'GET' && path.endsWith('/screen')) return mockScreenResp
+      return { ok: true }
+    },
+  })
+
+  const ht = targetMod.herdrTarget('sess-1', { pane_id: 'w1:p2', agent: 'agy', session: 'conv-1' })
+  await ht.screen()
+  await ht.agyTrust({ workspace_path: '/home/user/projects/demo', trust_digest: HEX16, action: 'trust' })
+  await ht.agyDismissSurvey({ survey_digest: HEX16, pid: undefined, start: undefined })
+  await ht.agyCloseDialog({ screen_digest: HEX16 })
+
+  assert.equal(apiCalls.length, 4)
+  assert.equal(apiCalls[0].method, 'GET')
+  assert.equal(apiCalls[0].path, '/api/sessions/sess-1/herdr/panes/w1%3Ap2/screen')
+  assert.deepEqual(apiCalls[1], {
+    method: 'POST',
+    path: '/api/sessions/sess-1/conversation/agy-trust',
+    body: {
+      pane: 'w1:p2',
+      session: 'conv-1',
+      workspace_path: '/home/user/projects/demo',
+      trust_digest: HEX16,
+      action: 'trust',
+      pid: 4242,
+      start: 987654321,
+    },
+  })
+  assert.deepEqual(apiCalls[2], {
+    method: 'POST',
+    path: '/api/sessions/sess-1/conversation/agy-dismiss-survey',
+    body: {
+      pane: 'w1:p2',
+      session: 'conv-1',
+      survey_digest: HEX16,
+      pid: 4242,
+      start: 987654321,
+    },
+  })
+  assert.deepEqual(apiCalls[3], {
+    method: 'POST',
+    path: '/api/sessions/sess-1/conversation/close-dialog',
+    body: {
+      pane: 'w1:p2',
+      session: 'conv-1',
+      screen_digest: HEX16,
+      pid: 4242,
+      start: 987654321,
+    },
+  })
+
+  // Explicit positive pid/start overrides cached values; missing pid/start on a newer screen clears stale values.
+  apiCalls.length = 0
+  mockScreenResp = { text: 'exited', digest: 'd2' }
+  await ht.screen()
+  await ht.agyCloseDialog({ screen_digest: HEX16 })
+  assert.equal(apiCalls[1].body.pid, undefined, 'stale pid must be cleared when fresh screen omits pid')
+  assert.equal(apiCalls[1].body.start, undefined, 'stale start must be cleared when fresh screen omits start')
+
+  // convoTarget must never overwrite bind.pid / bind.start with undefined.
+  apiCalls.length = 0
+  const ct = targetMod.convoTarget('sess-2', { pane: 'w2:p1', pid: 777, start: 888999, session: 'conv-2', agent: 'agy' })
+  await ct.agyTrust({ workspace_path: '/home/user/projects/demo', trust_digest: HEX16, action: 'exit', pid: undefined, start: undefined })
+  await ct.agyDismissSurvey({ survey_digest: HEX16, pid: undefined, start: undefined })
+  await ct.agyCloseDialog({ screen_digest: HEX16, pid: undefined, start: undefined })
+  assert.equal(ct.hasProc, true)
+  for (const call of apiCalls) {
+    assert.equal(call.body.pid, 777, `convoTarget ${call.path} must retain bind.pid`)
+    assert.equal(call.body.start, 888999, `convoTarget ${call.path} must retain bind.start`)
+  }
+
+  // 4e-2: ReplyDialog + AgySpecialReadonlyCard renders close button for subagent_detail & transcript_view
+  //       when screen_digest + pid/start are present, hides it when pid/start missing or for subagent_view.
+  i18n.setLang('zh-CN')
+  async function runSpecialCardDialog(screenPayload) {
+    let cursor = 0
+    const states = []
+    const refs = []
+    const effects = []
+    const pendingEffects = []
+    const hooks = {
+      useState(init) {
+        const i = cursor++
+        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+        return [states[i], (n) => { states[i] = typeof n === 'function' ? n(states[i]) : n }]
+      },
+      useRef(init) {
+        const i = cursor++
+        if (!(i in refs)) refs[i] = { current: init }
+        return refs[i]
+      },
+      useEffect(fn, deps) {
+        const i = cursor++
+        const prev = effects[i]
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))
+        if (changed) pendingEffects.push({ i, fn, deps })
+      },
+      useLayoutEffect() {},
+      useContext: () => undefined,
+    }
+    const calls = []
+    const mod = new Function(
+      'env',
+      `with (env) {\n${extractReplyDecl('AgySpecialReadonlyCard')}\n${extractReplyDecl('herdrTarget')}\n${extractReplyDecl('useReply')}\n${extractReplyDecl('useConfirm')}\n${extractReplyDecl('ReplyDialog')}\nreturn { ReplyDialog, AgySpecialReadonlyCard }\n}`,
+    )({
+      React,
+      Fragment: React.Fragment,
+      ...hooks,
+      t: i18n.t,
+      ApiError: TestApiError,
+      errorText: (e) => (e instanceof Error ? e.message : String(e)),
+      keepShown: (s) => s,
+      noteKeptScreen: () => {},
+      clearKeptScreen: () => {},
+      steadily: async (fn, _sc, b) => fn(b),
+      api: async (method, path, body) => {
+        calls.push({ method, path, body })
+        if (method === 'GET' && path.endsWith('/screen')) return screenPayload
+        return { ok: true }
+      },
+      isCorraldUnknownResult: () => false,
+      isPaneOwnershipErrorCode: () => false,
+      readSessionsNow: () => {},
+      useToast: () => () => {},
+      useWhenGone: () => ({ back() {}, gone() {} }),
+      getReplyDraft: () => '',
+      keepReplyDraft: () => {},
+      normalizeInlineText: (s) => s,
+      choices: () => [],
+      asksQuestion: () => false,
+      question: () => '',
+      promptBlock: () => null,
+      promptRegion: (text) => ({ lines: text.split('\n'), found: true }),
+      trimPlainLines: (lines) => lines,
+      screenColsOf: () => 80,
+      ScreenText: ({ lines }) => React.createElement('span', null, lines.join('\n')),
+      shownLines: 40,
+      isTouchOnly: false,
+      folds: () => false,
+      isNonToolStartupMenu: () => false,
+      terminalOnlyStartupReason: () => null,
+      escActionOf: () => 'cancel',
+      escActionLabel: () => 'Esc',
+      codexAsk: () => null,
+      codexMenu: () => null,
+      codexOptions: () => [],
+      codexQuestionKey: () => null,
+      devinAsk: () => null,
+      Dialog: ({ children }) => React.createElement('div', { 'data-dialog': '1' }, children),
+      LoadError: () => React.createElement('div', { 'data-load-err': '1' }),
+      MessageCircleReply: () => null,
+      RotateCw: () => null,
+      ShieldAlert: () => null,
+      AgyProactiveFeedbackCard: agyCards.AgyProactiveFeedbackCard,
+      AgyWorkspaceTrustCard: agyCards.AgyWorkspaceTrustCard,
+      ReadonlyApprovalCard: () => React.createElement('div', { 'data-readonly-generic': '1' }),
+      shouldShowReadonlyApproval: () => true,
+      extractAgySecurityWarning: () => '',
+      isAgyWriteInOpen: () => false,
+      isAgyIntermediateReply: () => false,
+      isAskCooldownActive: () => false,
+      classifyNotWaitingScreen: () => 'dismissed',
+      choiceText: (l) => ({ text: l }),
+      lasting: () => '',
+      questionText: (q) => q,
+      formatScreenSubagentHeading: () => '',
+      askRefusalText: (e) => String(e),
+      isRefusalRecorded: () => false,
+      appendRefusalRecorded: (s) => s,
+      codexAnswerWith: async () => {},
+      MaybeAnswered: class {},
+      CodexNotAsShown: class {},
+      Asked: () => null,
+    })
+
+    const renderOnce = () => {
+      cursor = 0
+      pendingEffects.length = 0
+      const tree = mod.ReplyDialog({
+        sessionId: 'sess-rd',
+        agent: { pane_id: 'w1:p9', agent: 'agy', title: 'demo', session: 'conv-rd' },
+        onClose: () => {},
+        onOpenTerminal: () => {},
+      })
+      for (const eff of pendingEffects.splice(0)) {
+        effects[eff.i]?.cleanup?.()
+        const cleanup = eff.fn()
+        effects[eff.i] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+      }
+      return tree
+    }
+    renderOnce()
+    await Promise.resolve()
+    await Promise.resolve()
+    const tree = renderOnce()
+    const specialEl = findEls(tree, (el) => el.type === mod.AgySpecialReadonlyCard)[0]
+    assert.ok(specialEl, `expected AgySpecialReadonlyCard for ${screenPayload.approval_readonly_reason}`)
+    // Render AgySpecialReadonlyCard directly through our hook runner to inspect its buttons & click handler.
+    const cardRunner = makeHookRunner()
+    const cardTree = cardRunner.render(() => mod.AgySpecialReadonlyCard(specialEl.props))
+    for (const e of effects) e?.cleanup?.()
+    return { cardTree, calls, specialEl }
+  }
+
+  for (const reason of ['subagent_detail', 'transcript_view']) {
+    const { cardTree, calls } = await runSpecialCardDialog({
+      text: 'detail screen',
+      digest: 'd-sp',
+      pid: 5150,
+      start: 11223344,
+      approval_readonly: true,
+      approval_readonly_reason: reason,
+      screen_digest: HEX16,
+    })
+    const closeBtn = findEls(cardTree, (el) => el.type === 'button' && el.props?.['data-close-dialog-reason'] === reason)[0]
+    assert.ok(closeBtn, `P1-8: AgySpecialReadonlyCard must render close button for ${reason} when screen_digest + pid/start are present`)
+    await closeBtn.props.onClick()
+    const closePost = calls.find((c) => c.method === 'POST' && c.path.endsWith('/conversation/close-dialog'))
+    assert.deepEqual(closePost, {
+      method: 'POST',
+      path: '/api/sessions/sess-rd/conversation/close-dialog',
+      body: {
+        pane: 'w1:p9',
+        session: 'conv-rd',
+        screen_digest: HEX16,
+        pid: 5150,
+        start: 11223344,
+      },
+    })
+  }
+
+  // Missing pid/start in herdr screen -> close button MUST be hidden.
+  {
+    const { cardTree } = await runSpecialCardDialog({
+      text: 'detail screen without pid',
+      digest: 'd-nopid',
+      approval_readonly: true,
+      approval_readonly_reason: 'subagent_detail',
+      screen_digest: HEX16,
+    })
+    const closeBtns = findEls(cardTree, (el) => el.type === 'button' && !!el.props?.['data-close-dialog-reason'])
+    assert.equal(closeBtns.length, 0, 'P1-8: close button must be hidden when herdr screen omits pid/start')
+  }
+
+  // subagent_view -> close button MUST be hidden even when screen_digest + pid/start are present.
+  {
+    const { cardTree } = await runSpecialCardDialog({
+      text: 'subagent bot view',
+      digest: 'd-view',
+      pid: 5150,
+      start: 11223344,
+      approval_readonly: true,
+      approval_readonly_reason: 'subagent_view',
+      screen_digest: HEX16,
+    })
+    const closeBtns = findEls(cardTree, (el) => el.type === 'button' && !!el.props?.['data-close-dialog-reason'])
+    assert.equal(closeBtns.length, 0, 'P1-8: AgySpecialReadonlyCard must hide close button for subagent_view')
+  }
 }
 
 // ============================================================================
@@ -495,12 +953,150 @@ function findChromium() {
   return candidates.find((p) => existsSync(p))
 }
 
+// Minimal RFC 6455 text WebSocket fallback so Node 20 (without --experimental-websocket) can talk to local CDP.
+function openCdpSocket(wsUrl) {
+  if (typeof globalThis.WebSocket === 'function') {
+    return new Promise((resolve, reject) => {
+      const ws = new globalThis.WebSocket(wsUrl)
+      ws.addEventListener(
+        'open',
+        () =>
+          resolve({
+            send: (str) => ws.send(str),
+            onMessage: (fn) => ws.addEventListener('message', (ev) => fn(String(ev.data))),
+            close: () => {
+              try {
+                ws.close()
+              } catch {}
+            },
+          }),
+        { once: true },
+      )
+      ws.addEventListener('error', (ev) => reject(new Error(`CDP WS error: ${ev?.message || 'error'}`)), { once: true })
+    })
+  }
+  return new Promise((resolve, reject) => {
+    const u = new URL(wsUrl)
+    const key = randomBytes(16).toString('base64')
+    const sock = net.createConnection({ host: u.hostname, port: Number(u.port) }, () => {
+      sock.write(
+        `GET ${u.pathname}${u.search} HTTP/1.1\r\n` +
+          `Host: ${u.host}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`,
+      )
+    })
+    let upgraded = false
+    let buf = Buffer.alloc(0)
+    const listeners = []
+    const send = (str) => {
+      const payload = Buffer.from(str, 'utf8')
+      const mask = randomBytes(4)
+      let header
+      if (payload.length < 126) {
+        header = Buffer.alloc(2)
+        header[0] = 0x81
+        header[1] = 0x80 | payload.length
+      } else if (payload.length < 65536) {
+        header = Buffer.alloc(4)
+        header[0] = 0x81
+        header[1] = 0x80 | 126
+        header.writeUInt16BE(payload.length, 2)
+      } else {
+        header = Buffer.alloc(10)
+        header[0] = 0x81
+        header[1] = 0x80 | 127
+        header.writeBigUInt64BE(BigInt(payload.length), 2)
+      }
+      const masked = Buffer.alloc(payload.length)
+      for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3]
+      sock.write(Buffer.concat([header, mask, masked]))
+    }
+    let fragBuf = []
+    const drainFrames = () => {
+      while (buf.length >= 2) {
+        const b0 = buf[0]
+        const b1 = buf[1]
+        const fin = (b0 & 0x80) !== 0
+        const opcode = b0 & 0x0f
+        const masked = (b1 & 0x80) !== 0
+        let len = b1 & 0x7f
+        let off = 2
+        if (len === 126) {
+          if (buf.length < 4) return
+          len = buf.readUInt16BE(2)
+          off = 4
+        } else if (len === 127) {
+          if (buf.length < 10) return
+          len = Number(buf.readBigUInt64BE(2))
+          off = 10
+        }
+        const maskLen = masked ? 4 : 0
+        if (buf.length < off + maskLen + len) return
+        let payload = buf.subarray(off + maskLen, off + maskLen + len)
+        if (masked) {
+          const m = buf.subarray(off, off + 4)
+          payload = Buffer.from(payload)
+          for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3]
+        }
+        buf = buf.subarray(off + maskLen + len)
+        if (opcode === 0x8) {
+          sock.end()
+          return
+        }
+        if (opcode === 0x9) continue
+        if (opcode === 0x1 || opcode === 0x0) {
+          fragBuf.push(payload)
+          if (fin) {
+            const text = Buffer.concat(fragBuf).toString('utf8')
+            fragBuf = []
+            for (const fn of listeners) fn(text)
+          }
+        }
+      }
+    }
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      if (!upgraded) {
+        const end = buf.indexOf('\r\n\r\n')
+        if (end < 0) return
+        const head = buf.subarray(0, end).toString('utf8')
+        const expected = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+        if (!head.includes(expected)) {
+          sock.destroy()
+          return reject(new Error(`CDP WS handshake failed: ${head}`))
+        }
+        upgraded = true
+        buf = buf.subarray(end + 4)
+        resolve({
+          send,
+          onMessage: (fn) => listeners.push(fn),
+          close: () => {
+            try {
+              sock.destroy()
+            } catch {}
+          },
+        })
+        drainFrames()
+        return
+      }
+      drainFrames()
+    })
+    sock.on('error', (err) => {
+      if (!upgraded) reject(err)
+    })
+  })
+}
+
 async function runMultiViewportBrowserAudit() {
   const bin = findChromium()
   assert.ok(bin, 'headless Chrome/Chromium binary required for multi-viewport visual audit')
 
-  const shotsDir = '/home/ihainan/tmp/corral-devtools/shots/notion-agy-web'
-  mkdirSync(shotsDir, { recursive: true })
+  const customShotDir = process.env.CORRAL_SHOT_DIR?.trim()
+  const shotDir = customShotDir || mkdtempSync(join(tmpdir(), 'corral-agy-cards-'))
+  if (customShotDir) mkdirSync(shotDir, { recursive: true })
 
   const appCss = readSrc('../src/styles/app.css')
   const termCss = readSrc('../src/styles/terminal.css')
@@ -663,16 +1259,12 @@ html, body {
   let ws = null
   try {
     const target = await waitPageTarget(cdpPort, 25000)
-    ws = new WebSocket(target.webSocketDebuggerUrl)
-    await new Promise((resolveOpen, rejectOpen) => {
-      ws.addEventListener('open', resolveOpen, { once: true })
-      ws.addEventListener('error', rejectOpen, { once: true })
-    })
+    ws = await openCdpSocket(target.webSocketDebuggerUrl)
 
     let msgId = 0
     const pending = new Map()
-    ws.addEventListener('message', (ev) => {
-      const m = JSON.parse(String(ev.data))
+    ws.onMessage((raw) => {
+      const m = JSON.parse(raw)
       if (m.id && pending.has(m.id)) {
         const { res, rej } = pending.get(m.id)
         pending.delete(m.id)
@@ -802,7 +1394,7 @@ html, body {
 
         // Capture full-page PNG screenshot for visual inspection
         const shot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true })
-        const outPath = join(shotsDir, `agy-cards-${width}-${theme}.png`)
+        const outPath = join(shotDir, `agy-cards-${width}-${theme}.png`)
         writeFileSync(outPath, Buffer.from(shot.data, 'base64'))
       }
     }
@@ -815,6 +1407,11 @@ html, body {
     try {
       rmSync(userDataDir, { recursive: true, force: true })
     } catch {}
+    if (!customShotDir) {
+      try {
+        rmSync(shotDir, { recursive: true, force: true })
+      } catch {}
+    }
   }
 }
 

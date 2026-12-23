@@ -143,7 +143,15 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 			return
 		}
 		if agent == "agy" {
+			if pid > 0 {
+				resp["pid"] = pid
+			}
+			if start > 0 {
+				resp["start"] = start
+			}
 			evalScreen := string(shown)
+			paneCols := s.agyPaneCols(sess, pane)
+			plainScreen := sgr.ReplaceAllString(evalScreen, "")
 			rd := convo.CheckDialogReady("agy", evalScreen)
 			degradeAgyReadonly := func(roReason string, rawLog []byte) {
 				resp["approval_readonly"] = true
@@ -152,13 +160,22 @@ func (s *Server) convoScreenWithLocate(w http.ResponseWriter, ctx context.Contex
 				s.recordV2ScreenFallback(sess.OwnerID, sess.HostID, sess.HostName, agent, roReason, evalScreen)
 			}
 			if !rd.Ready {
+				topView := ""
 				if rd.Reason == "agy_subagent_view" {
+					topView = agySubagentBlockerCode(plainScreen)
+				} else if tv := agyTopLevelBlocker(plainScreen); tv == "subagent_detail" || tv == "transcript_view" {
+					topView = tv
+				}
+				if topView != "" {
 					resp["approval_readonly"] = true
-					resp["approval_readonly_reason"] = "subagent_view"
+					resp["approval_readonly_reason"] = topView
 					resp["approval_summary"] = readonlyApprovalSummary{Complete: false, Source: "none"}
+					if (topView == "subagent_detail" || topView == "transcript_view") && agyEscPanelSafe(shown, paneCols) {
+						resp["screen_digest"] = agyScreenDigest16(shown)
+					}
 				} else if rd.Reason == "agy_amend_active" || rd.Reason == "agy_expanded_view" {
 					degradeAgyReadonly(strings.TrimPrefix(rd.Reason, "agy_"), nil)
-				} else if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(shown, s.agyPaneCols(sess, pane)); okSurvey {
+				} else if sd, _, _, okSurvey := agyDetectFeedbackSurveyFromRaw(shown, paneCols); okSurvey {
 					resp["waiting"] = false
 					resp["proactive_feedback"] = true
 					resp["survey_digest"] = sd

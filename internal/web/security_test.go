@@ -722,6 +722,9 @@ func TestApprovalMenuEnterUsesSingleVerifier(t *testing.T) {
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" backspace >/dev/null 2>&1 9>&- || HERDR_SOCKET_PATH=$sock herdr pane send-text "$p" "$(printf '\177')" >/dev/null 2>&1 9>&- || exit 6`: true,
 		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6`:                                                                                                    true,
 		`web/conversation.go: if [ "$_is_vis" = 1 ]; then HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" esc >/dev/null 2>&1 9>&- || exit 6; fi`:                                                                    true,
+		// asurvey:<16-hex> sends single '0' (never approval-menu Enter); atrust:<16-hex>:<trust|exit> sends Esc or Up+Enter after strict WorkspaceTrustModel digest + selected_index verification (never digits '1'/'2')
+		`corrald/agent/pane_send.go: serr = r.tmuxSendKey(r.ctx, "0")`:                                               true,
+		`web/conversation.go: HERDR_SOCKET_PATH=$sock herdr pane send-keys "$p" "$2" >/dev/null 2>&1 9>&- || exit 6`: true,
 	}
 	// (tmuxSendKey and herdrSendKeys are corrald's own wrappers: their callers are the sites to review.)
 	keyRe := regexp.MustCompile(`\bSendKeys?\(|\btmuxSendKey\(|\bherdrSendKeys\(|tmux send-keys|herdr pane send-keys`)

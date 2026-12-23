@@ -400,7 +400,10 @@ export function PanelWindow({ sid, agent, active, keys, visible, press, onSettle
     () => (allowNotice && loaded ? readNoticeDialog(lines.map((runs) => runs.map((r) => r.text).join(''))) : null),
     [allowNotice, loaded, lines],
   )
-  const canPty = allowPty && !!paneId
+  // Keep inline chat-mode / ReplyDialog agy panels on server-gated ANSI panel
+  // mode so keystrokes never bypass /conversation/panel approval gates; only
+  // standalone full Terminal Mode (live.main) mounts raw /pane-ws PTY for agy.
+  const canPty = allowPty && !!paneId && (!!live?.main || agent !== 'agy')
   const loadedPane = paneComp ?? getLoadedPaneTerminal()
   const wantPty = canPty && !ptyFailed && (!needNoticeCheck || rawView || (loaded && !notice) || (lookGaveUp && !loaded))
   const hasPendingKeys = pumping || at.current.pumping || at.current.queue.length > 0

@@ -5435,7 +5435,7 @@ function AgentChat({ cur, tabId, onUploadingChange, entries, all, onPick, onOpen
       // made out, its terminal here as it is — not its screen as words.)
       const b = convo.bind
       if (to && !to.live && b && (b.agent === 'opencode' || b.agent === 'agy' || b.agent === 'devin') && (!herdr || b.pane === row?.a.pane_id)) {
-        to = { ...to, live: { sid, allowPty: herdr, press: () => ({ pane: b.pane, pid: b.pid, start: b.start, session: b.session }) } }
+        to = { ...to, live: { sid, allowPty: herdr && b.agent !== 'agy', press: () => ({ pane: b.pane, pid: b.pid, start: b.start, session: b.session }) } }
       }
       // (The host it runs on, for the card's offer of Claude Code's question hook
       // there — terminal/askHook.tsx: only for one whose log is read, so found
@@ -10416,7 +10416,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           active={active}
           keys={kActive}
           visible={active && !composerHidden}
-          allowPty={herdr}
+          allowPty={herdr && convoBindAgent !== 'agy'}
           press={pressBody}
           onSettled={onPanelSettled}
           onInput={onInteract}
@@ -10464,7 +10464,7 @@ const ComposerBox = memo(function ComposerBox(props: ComposerBoxProps) {
           active={active}
           keys={kActive}
           visible={active && !composerHidden}
-          allowPty={herdr}
+          allowPty={herdr && convoBindAgent !== 'agy'}
           press={pressBody}
           onSettled={onLiveSettled}
           onInput={onInteract}

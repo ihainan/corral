@@ -147,10 +147,10 @@ func (s *Server) locateAgyActionFront(ctx context.Context, sess *term.Session, p
 	if !front.fg {
 		return nil, http.StatusConflict, "agent_changed", "Antigravity CLI is not in front in its pane"
 	}
-	if wantPID > 0 && front.pid != wantPID {
-		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs the requested Antigravity CLI process"
+	if wantPID <= 0 || wantStart <= 0 {
+		return nil, http.StatusBadRequest, "bad_request", "pid and start are required"
 	}
-	if wantStart > 0 && front.start > 0 && front.start != wantStart {
+	if front.pid != wantPID || front.start <= 0 || front.start != wantStart {
 		return nil, http.StatusConflict, "agent_changed", "that pane no longer runs the requested Antigravity CLI process"
 	}
 	if realWant := normalizeRealSID(wantSID); realWant != "" {
@@ -161,6 +161,23 @@ func (s *Server) locateAgyActionFront(ctx context.Context, sess *term.Session, p
 	return front, 0, "", ""
 }
 
+// agyUnescapeRawJSONFragment lightly unescapes common JSON string escapes in a
+// truncated JSONL fragment so a giant (>64 KiB / >512 KiB) PLANNER_RESPONSE
+// line truncated at the start of the tail window still cannot evade survey
+// anti-echo detection.
+var agyRawJSONUnescaper = strings.NewReplacer(
+	`\\`, `\`,
+	`\"`, `"`,
+	`\n`, "\n",
+	`\r`, "\r",
+	`\t`, "\t",
+	`\u0027`, "'",
+	`\u0027`, "'",
+	`\u003e`, ">",
+	`\u003c`, "<",
+	`\/`, "/",
+)
+
 // agyTranscriptContainsSurveyEcho reports whether recent assistant output in
 // agy's transcript_full.jsonl verbatim echoes the ProactiveFeedbackModel survey
 // lines, so Corral fails closed rather than treating assistant-quoted survey
@@ -169,12 +186,9 @@ func agyTranscriptContainsSurveyEcho(tail []byte) bool {
 	if len(tail) == 0 {
 		return false
 	}
-	const maxInspect = 64 << 10
+	const maxInspect = 512 << 10
 	if len(tail) > maxInspect {
 		tail = tail[len(tail)-maxInspect:]
-		if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
-			tail = tail[idx+1:]
-		}
 	}
 	var assistantText strings.Builder
 	for _, rawLine := range bytes.Split(tail, []byte{'\n'}) {
@@ -184,6 +198,11 @@ func agyTranscriptContainsSurveyEcho(tail []byte) bool {
 		}
 		var obj map[string]any
 		if err := json.Unmarshal(line, &obj); err != nil {
+			// Truncated JSONL fragment (e.g. tail cut inside a huge
+			// PLANNER_RESPONSE line): fail-closed by unescaping raw text and
+			// scanning it directly rather than silently skipping it.
+			assistantText.WriteString(agyRawJSONUnescaper.Replace(string(line)))
+			assistantText.WriteByte('\n')
 			continue
 		}
 		if isAgyAssistantTranscriptRow(obj) {
@@ -259,6 +278,10 @@ func (s *Server) apiConversationAgyDismissSurvey(w http.ResponseWriter, r *http.
 	}
 	if !hex16Digest.MatchString(req.SurveyDigest) {
 		writeError(w, http.StatusBadRequest, "bad_request", "survey_digest must be 16 lowercase hex characters")
+		return
+	}
+	if req.PID <= 0 || int64(req.Start) <= 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "pid and start are required")
 		return
 	}
 
@@ -416,6 +439,10 @@ func (s *Server) apiConversationAgyTrust(w http.ResponseWriter, r *http.Request)
 	}
 	if !hex16Digest.MatchString(req.TrustDigest) || strings.TrimSpace(req.WorkspacePath) == "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "workspace_path and 16-hex trust_digest are required")
+		return
+	}
+	if req.PID <= 0 || int64(req.Start) <= 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "pid and start are required")
 		return
 	}
 

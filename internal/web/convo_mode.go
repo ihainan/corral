@@ -284,19 +284,26 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 			writeError(w, http.StatusBadGateway, "unknown", "it is not known whether the key arrived")
 			return
 		}
+		agyNeedsANSI := false
 		if agent == "agy" {
 			clean, cols := s.unwrapAndNoteAgyScreen(sess, pane, outBytes)
 			if cols >= 12 {
 				paneCols = cols
 			}
-			now = agyModeOnScreenWithCols(string(clean), paneCols)
 			if bytes.Contains(outBytes, []byte("\x1b[")) {
+				now = agyModeOnScreenWithCols(string(clean), paneCols)
 				if dig, ok := agyBoxDigestWithCols(clean, paneCols); ok {
 					agyBoxDig = dig
 				} else {
 					agyBoxDig = ""
 				}
 			} else {
+				// On narrow terminals, Auto/Plan modes are only visible in grey
+				// ANSI placeholder text; plain text falls back to "default".
+				// Always re-read ANSI via readAgyColorScreenWithColsOpts before
+				// accepting any mode (especially target == "default").
+				agyNeedsANSI = true
+				now = prev
 				agyBoxDig = ""
 			}
 		} else {
@@ -307,10 +314,11 @@ func (s *Server) convoModeTo(w http.ResponseWriter, ctx context.Context, sess *t
 		// missing, or pressing again, back where it began. For agy, if runGated
 		// returned plain text without ANSI or a fresh box digest is needed for
 		// the next Shift+Tab step, re-read via readAgyColorScreenWithCols.)
-		for j := 0; (agent == "codex" || agent == "agy") && (now == prev || (agent == "agy" && now != target && now != "" && agyBoxDig == "")) && j < 6; j++ {
-			if j > 0 || now == prev {
+		for j := 0; (agent == "codex" || agent == "agy") && (agyNeedsANSI || now == prev || (agent == "agy" && now != target && now != "" && agyBoxDig == "")) && j < 6; j++ {
+			if j > 0 || (now == prev && !agyNeedsANSI) {
 				time.Sleep(400 * time.Millisecond)
 			}
+			agyNeedsANSI = false
 			if agent == "agy" {
 				if clean, cols, _, rerr := s.readAgyColorScreenWithColsOpts(ctx, sess, pane, socket, agyReadScreenOpts{
 					Interactive: true,
