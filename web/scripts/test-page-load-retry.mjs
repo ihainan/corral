@@ -890,7 +890,12 @@ async function main() {
         // Now make subsequent GET /api/admin/reply-refusals fail with 403 and switch filter.
         activeRule = { endpoint: '/api/admin/reply-refusals', failCount: 99, status: 403, count: 0 }
         const clicked = await cdp.evalJs(`(() => {
-          const btn = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').includes('prompt_changed'))
+          const btn = Array.from(document.querySelectorAll('button')).find(
+            (b) =>
+              (b.textContent || '').includes('prompt_changed') ||
+              b.getAttribute('data-reason') === 'prompt_changed' ||
+              (b.title || '').includes('prompt_changed'),
+          )
           if (!btn) return false
           btn.click()
           return true
